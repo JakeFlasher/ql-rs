@@ -1366,3 +1366,166 @@ fn hedge_dp_releases_purchases_only_at_next_session_not_next_price_move() {
         1e-12,
     );
 }
+
+#[test]
+fn installment_redemptions_continue_with_principal_and_shareholder_cash_depletion() {
+    let mut s = spec(4);
+    s.maturity_redemption_pct = 100.0;
+    s.transfer_restrictions.restricted = true;
+    for (day, source) in [(9, "first"), (10, "second")] {
+        s.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date: d(day),
+                fraction: 0.5,
+                source_id: source.into(),
+            });
+    }
+    s.coupons.push(CouponPeriod {
+        start_date: d(8),
+        end_date: d(12),
+        payment_date: d(12),
+        kind: CouponKind::Fixed {
+            rate: 0.01 * 365.0 / 4.0,
+        },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+    let c = resolve(s);
+    for rate in [0.0, 0.02] {
+        let m = market(1.0, 0.0, rate, 0.0);
+        let expected = c
+            .event_book
+            .events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::Redemption | EventKind::Coupon))
+            .map(|e| e.cash_amount * m.discount_factor((e.date - d(8)) as f64 / 365.0))
+            .sum::<f64>();
+        let reference = price_joint_clause_reference(&c, &m, &grid()).unwrap();
+        let cfg = game_config();
+        let game = solve_cb_governance_game(&c, &m, &cfg).unwrap();
+        close(reference.total_price, expected, 1e-10);
+        close(game.holder_cb_value, expected, 1e-10);
+        close(
+            game.existing_shareholder_value_per_share,
+            (cfg.firm_asset_value - expected * cfg.outstanding_cb_units) / cfg.existing_shares,
+            1e-10,
+        );
+    }
+}
+
+#[test]
+fn amortization_preserves_only_the_remaining_conversion_entitlement() {
+    let mut s = spec(4);
+    s.maturity_redemption_pct = 100.0;
+    s.conversion.window_start = d(12);
+    for (day, source) in [(9, "first"), (10, "second")] {
+        s.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date: d(day),
+                fraction: 0.5,
+                source_id: source.into(),
+            });
+    }
+    let c = resolve(s);
+    let before = c.clone();
+    let m = market(20.0, 0.0, 0.0, 0.0);
+    let expected = 50.0 + 25.0 + 2.5 * 20.0;
+    close(
+        price_joint_clause_reference(&c, &m, &grid())
+            .unwrap()
+            .total_price,
+        expected,
+        1e-10,
+    );
+    close(
+        solve_cb_governance_game(&c, &m, &game_config())
+            .unwrap()
+            .holder_cb_value,
+        expected,
+        1e-10,
+    );
+    assert_eq!(c, before);
+}
+
+#[test]
+fn installments_during_call_notice_reduce_the_pending_redemption_entitlement() {
+    let mut s = spec(4);
+    s.maturity_redemption_pct = 100.0;
+    s.transfer_restrictions.restricted = true;
+    for (day, source) in [(9, "first"), (10, "second")] {
+        s.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date: d(day),
+                fraction: 0.5,
+                source_id: source.into(),
+            });
+    }
+    let mut call = call(d(9), None);
+    call.start_date = d(9);
+    call.price = 80.0;
+    call.notice_days = 1;
+    s.issuer_calls.push(call);
+    let c = resolve(s);
+    let m = market(1.0, 0.0, 0.0, 0.0);
+    // 50 paid at announcement; 25 at settlement, then 80% of the final 25.
+    let expected = 50.0 + 25.0 + 20.0;
+    close(
+        price_joint_clause_reference(&c, &m, &grid())
+            .unwrap()
+            .total_price,
+        expected,
+        1e-10,
+    );
+    close(
+        solve_cb_governance_game(&c, &m, &game_config())
+            .unwrap()
+            .holder_cb_value,
+        expected,
+        1e-10,
+    );
+}
+
+#[test]
+fn previously_redeemed_principal_is_not_restored_at_a_later_valuation() {
+    let mut s = spec(4);
+    s.maturity_redemption_pct = 100.0;
+    s.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: d(9),
+            fraction: 0.5,
+            source_id: "settled-installment".into(),
+        });
+    let c = resolve_contract(
+        s.clone().validate().unwrap(),
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+        d(10),
+        Some(&CbHistoricalState {
+            closes: &[],
+            corporate_actions: &s.corporate_actions,
+            observed_at: Timestamp("2024-01-10T15:00:00+08:00".into()),
+            missing_observation_policy: MissingObservationPolicy::Skip,
+        }),
+    )
+    .unwrap();
+    assert_eq!(c.state.outstanding_principal, 50.0);
+    let mut m = market(20.0, 0.0, 0.0, 0.0);
+    m.valuation_date = d(10);
+    m.discount_curve.reference_date = d(10);
+    m.credit_curve.as_mut().unwrap().reference_date = d(10);
+    m.equity_surface.as_mut().unwrap().valuation_date = d(10);
+    close(
+        price_joint_clause_reference(&c, &m, &grid())
+            .unwrap()
+            .total_price,
+        100.0,
+        1e-10,
+    );
+    close(
+        solve_cb_governance_game(&c, &m, &game_config())
+            .unwrap()
+            .holder_cb_value,
+        100.0,
+        1e-10,
+    );
+}

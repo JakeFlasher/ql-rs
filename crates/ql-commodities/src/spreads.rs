@@ -2034,6 +2034,7 @@ pub struct GortonHayashiRouwenhorstInventoryBasisAnalytics<T: Real> {
 /// generate a convex surge in marginal convenience yield $y(I_t)$, positive
 /// futures backwardation basis, elevated spot volatility, and a positive
 /// futures risk premium reinforced by prior momentum.
+#[inline(always)]
 pub fn evaluate_gorton_hayashi_rouwenhorst_commodity_inventory_basis<T: Real>(
     spec: &GortonHayashiRouwenhorstInventoryBasisSpec<T>,
 ) -> GortonHayashiRouwenhorstInventoryBasisAnalytics<T> {
@@ -2386,7 +2387,7 @@ pub struct HongYogoCommodityOpenInterestAnalytics<T: Real> {
 
 /// Evaluates the Hong & Yogo (2012) commodity market open-interest
 /// predictability model across commodity, inflation, and Treasury markets.
-#[inline]
+#[inline(always)]
 pub fn evaluate_hong_yogo_commodity_open_interest_predictability<T: Real>(
     spec: &HongYogoCommodityOpenInterestSpec<T>,
 ) -> HongYogoCommodityOpenInterestAnalytics<T> {
@@ -2996,7 +2997,7 @@ pub struct BenthKallsenMeyerBrandisPowerReport<S> {
 }
 
 /// Evaluates the Benth, Kallsen & Meyer-Brandis (2007) non-Gaussian OU electricity swap model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_benth_kallsen_meyer_brandis_non_gaussian_ou_electricity<S: Real>(
     cfg: &BenthKallsenMeyerBrandisPowerSpec<S>,
 ) -> BenthKallsenMeyerBrandisPowerReport<S> {

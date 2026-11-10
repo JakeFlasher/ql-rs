@@ -37,7 +37,14 @@ pub mod state;
 pub mod structural;
 pub use structural::*;
 pub mod hybrid_amc;
-pub use hybrid_amc::*;
+pub use hybrid_amc::{
+    HwGaussianStep, HwHazardCbModel, HybridCbChebyshevSlice, HybridCbConditionalState,
+    HybridCbEvaluatorValue, PreparedHybridCbModel, calibration_forward, default_jump_compensator,
+    factor_psd_covariance, fit_hybrid_cb_chebyshev_slice, hw_b_kernel, hw_c_kernel, hw_d_kernel,
+    hw_discount_shift, hw_e_kernel, hw_gaussian_step, interpolate_slv_leverage,
+    prepare_hybrid_cb_model, price_hybrid_amc_cb, price_hybrid_amc_cb_conditioned,
+    price_lsmc_cb_with_slv,
+};
 
 pub use afv::*;
 pub use analytics::*;

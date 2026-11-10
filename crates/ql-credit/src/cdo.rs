@@ -2365,6 +2365,7 @@ pub struct DuffieSaitaWangMultiPeriodDefaultAnalytics<T: Real> {
 /// $\lambda_t = \exp(\beta_0 - \beta_D \text{DD}_t)$ under Ornstein–Uhlenbeck covariate
 /// dynamics $d\text{DD}_t = \kappa_D(\bar{D} - \text{DD}_t)\,dt + \sigma_D\,dW_t$, computing
 /// the mean-reverting path average $\bar{\mu}_\Lambda(T)$ and integrated log-hazard variance $\Sigma_\Lambda^2(T)$.
+#[inline(always)]
 pub fn evaluate_duffie_saita_wang_stochastic_covariate_survival<T: Real>(
     spec: &DuffieSaitaWangMultiPeriodDefaultSpec<T>,
 ) -> DuffieSaitaWangMultiPeriodDefaultAnalytics<T> {
@@ -3027,7 +3028,7 @@ pub struct CremersDriessenMaenhoutOptionCreditAnalytics<T: Real> {
 
 /// Evaluates the Cremers–Driessen–Maenhout–Weinbaum (2008) option-implied
 /// volatility and put-skew corporate credit spread decomposition.
-#[inline]
+#[inline(always)]
 pub fn evaluate_cremers_driessen_maenhout_option_skew_credit_spread<T: Real>(
     spec: &CremersDriessenMaenhoutOptionCreditSpec<T>,
 ) -> CremersDriessenMaenhoutOptionCreditAnalytics<T> {
@@ -3485,7 +3486,7 @@ pub struct CousinLaurentLocalIntensityCdoReport<T> {
 }
 
 /// Evaluates the Cousin–Laurent (2008) local default intensity CDO tranche model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_cousin_laurent_local_intensity_cdo_tranche<T: Real>(
     cfg: &CousinLaurentLocalIntensityCdoConfig<T>,
 ) -> CousinLaurentLocalIntensityCdoReport<T> {
@@ -3554,7 +3555,7 @@ pub struct KalemanovaSchmidWernerNigCdoReport<T> {
 }
 
 /// Evaluates the Kalemanova–Schmid–Werner (2007) NIG factor copula CDO tranche model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_kalemanova_schmid_werner_nig_copula_cdo_tranche<T: Real>(
     cfg: &KalemanovaSchmidWernerNigCdoConfig<T>,
 ) -> KalemanovaSchmidWernerNigCdoReport<T> {
@@ -4068,7 +4069,7 @@ pub struct SchonbucherSchubertCopulaJumpMetrics<S> {
 /// Under a Clayton survival copula `C(u_i, u_j) = (u_i^{-theta} + u_j^{-theta} - 1)^{-1/theta}`,
 /// the default of obligor `j` at time `t` causes obligor `i`'s hazard rate to jump by the
 /// conditional copula density ratio `lambda_i^+ / lambda_i = (1 + theta) u_i^{-theta} / (u_i^{-theta} + u_j^{-theta} - 1)`.
-#[inline]
+#[inline(always)]
 pub fn evaluate_schonbucher_schubert_copula_intensity_jump<S: Real>(
     spec: &SchonbucherSchubertCopulaJumpSpec<S>,
 ) -> SchonbucherSchubertCopulaJumpMetrics<S> {
@@ -4143,7 +4144,7 @@ pub struct FreyBackhausInteractingCdoMetrics<S> {
 }
 
 /// Evaluates the Frey & Backhaus (2008) Markov-chain interacting default intensity CDO model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_frey_backhaus_interacting_intensity_cdo<S: Real>(
     spec: &FreyBackhausInteractingCdoSpec<S>,
 ) -> FreyBackhausInteractingCdoMetrics<S> {

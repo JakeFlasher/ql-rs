@@ -1532,6 +1532,7 @@ pub struct CarrMadanNeubergerLogContractReplicationAnalytics<T: Real> {
 /// $$K_{\text{var}} = \sigma_{\text{ATM}}^2\left(1 - \psi_{\text{skew}}\sigma_{\text{ATM}}\sqrt{T} + \frac{1}{4}\kappa_{\text{wing}}\sigma_{\text{ATM}}^2 T\right),$$
 /// decomposing $K_{\text{var}}$ into OTM put vs. OTM call wing contributions and computing
 /// the discrete strike-grid and delta-rebalancing tracking error $\text{RMSE}_{\text{rep}}$.
+#[inline(always)]
 pub fn evaluate_carr_madan_neuberger_log_contract_variance_replication<T: Real>(
     spec: &CarrMadanNeubergerLogContractReplicationSpec<T>,
 ) -> CarrMadanNeubergerLogContractReplicationAnalytics<T> {
@@ -2126,7 +2127,7 @@ pub struct AitSahaliaKaramanManciniVarSwapTermAnalytics<T: Real> {
 
 /// Evaluates the Aït-Sahalia, Karaman & Mancini (2020) two-factor + jump
 /// variance swap term structure and variance risk premium decomposition.
-#[inline]
+#[inline(always)]
 pub fn evaluate_ait_sahalia_karaman_mancini_varswap_term_structure<T: Real>(
     spec: &AitSahaliaKaramanManciniVarSwapTermSpec<T>,
 ) -> AitSahaliaKaramanManciniVarSwapTermAnalytics<T> {
@@ -2524,7 +2525,7 @@ pub struct GatheralJaissonRosenbaumRoughVolReport<T> {
 }
 
 /// Evaluates the Gatheral–Jaisson–Rosenbaum (2018) rough volatility scaling and skew engine.
-#[inline]
+#[inline(always)]
 pub fn evaluate_gatheral_jaisson_rosenbaum_rough_volatility_scaling<T: Real>(
     cfg: &GatheralJaissonRosenbaumRoughVolConfig<T>,
 ) -> GatheralJaissonRosenbaumRoughVolReport<T> {
@@ -2591,7 +2592,7 @@ pub struct EgloffLeippoldWuVarianceSwapTermReport<T> {
 }
 
 /// Evaluates the Egloff–Leippold–Wu (2010) two-factor variance swap term structure model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_egloff_leippold_wu_two_factor_variance_swap_allocation<T: Real>(
     cfg: &EgloffLeippoldWuVarianceSwapTermConfig<T>,
 ) -> EgloffLeippoldWuVarianceSwapTermReport<T> {

@@ -1079,6 +1079,7 @@ pub struct MedvedevScailletShortMaturitySmileExpansionAnalytics<T: Real> {
 /// early-exercise moneyness under stochastic volatility:
 /// $$\hat{\sigma}(\theta_m, \tau) = \sigma_0 + \frac{1}{2}\rho \nu \sigma_0 \theta_m \sqrt{\tau}
 ///   + \left[\frac{\mu_v}{2} + \frac{\nu^2}{24}\left((2 - 3\rho^2)\theta_m^2 + (4 - 3\rho^2)\right)\right]\tau.$$
+#[inline(always)]
 pub fn evaluate_medvedev_scaillet_short_maturity_smile_expansion<T: Real>(
     spec: &MedvedevScailletShortMaturitySmileExpansionSpec<T>,
 ) -> MedvedevScailletShortMaturitySmileExpansionAnalytics<T> {
@@ -1463,7 +1464,7 @@ pub struct BondarenkoPriceWeightedVarianceAnalytics<T: Real> {
 /// Evaluates the Bondarenko (2014) price-weighted and corridor variance
 /// contract strike and isolates the downside tail share of the variance
 /// risk premium.
-#[inline]
+#[inline(always)]
 pub fn evaluate_bondarenko_price_weighted_corridor_variance_contract<T: Real>(
     spec: &BondarenkoPriceWeightedVarianceSpec<T>,
 ) -> BondarenkoPriceWeightedVarianceAnalytics<T> {
@@ -2111,7 +2112,7 @@ pub struct AlosLeonVivesShortTimeSkewReport<S> {
 }
 
 /// Evaluates the Alòs, León & Vives (2007) Malliavin short-time implied volatility skew formula.
-#[inline]
+#[inline(always)]
 pub fn evaluate_alos_leon_vives_short_time_malliavin_skew<S: Real>(
     cfg: &AlosLeonVivesShortTimeSkewSpec<S>,
 ) -> AlosLeonVivesShortTimeSkewReport<S> {
@@ -2368,7 +2369,7 @@ pub struct FordeJacquierLeeSmallTimeSmileMetrics<S> {
 }
 
 /// Evaluates the Forde, Jacquier & Lee (2012) small-time Heston implied volatility expansion.
-#[inline]
+#[inline(always)]
 pub fn evaluate_forde_jacquier_lee_small_time_heston_smile<S: Real>(
     spec: &FordeJacquierLeeSmallTimeSmileSpec<S>,
 ) -> FordeJacquierLeeSmallTimeSmileMetrics<S> {
@@ -2450,7 +2451,7 @@ pub struct DeMarcoHillairetJacquierAtomSmileMetrics<S> {
 }
 
 /// Evaluates the De Marco, Hillairet & Jacquier (2017) implied volatility expansion with an atom at zero.
-#[inline]
+#[inline(always)]
 pub fn evaluate_de_marco_hillairet_jacquier_atom_zero_smile<S: Real>(
     spec: &DeMarcoHillairetJacquierAtomSmileSpec<S>,
 ) -> DeMarcoHillairetJacquierAtomSmileMetrics<S> {

@@ -8,6 +8,7 @@ use ql_rates::{BermudanSwaption, HullWhiteBermudanTreeEngine, SwaptionSettlement
 use ql_scripting::{BytecodeProgram, OpCode};
 use ql_time::{Date, DayCounter, Frequency};
 use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const TENORS: [f64; 3] = [1.0, 2.0, 5.0];
@@ -566,9 +567,10 @@ impl PortfolioDag {
         trades: &[PortfolioTrade],
         s: &MarketSnapshot,
     ) -> Result<PortfolioRiskSummary, PortfolioError> {
-        for (index, trade) in trades.iter().enumerate() {
+        let mut ids = BTreeSet::new();
+        for trade in trades {
             let id = trade_id(trade);
-            if trades[..index].iter().any(|prior| trade_id(prior) == id) {
+            if !ids.insert(id) {
                 return Err(PortfolioError::DuplicateTradeId(id));
             }
         }
@@ -617,10 +619,12 @@ impl PortfolioDag {
         // Stage the complete ordered result before mutating the cache.  This
         // keeps a previously valid cache intact when an aggregate (rather
         // than an individual trade) overflows.
+        let dirty_values: BTreeMap<_, _> =
+            vals.iter().map(|(_, value)| (value.id, value)).collect();
         let mut staged: Vec<(&PortfolioTrade, TradeValuation)> = Vec::with_capacity(trades.len());
         for trade in trades {
             let id = trade_id(trade);
-            if let Some((_, valuation)) = vals.iter().find(|(_, value)| value.id == id) {
+            if let Some(&valuation) = dirty_values.get(&id) {
                 staged.push((trade, valuation.clone()));
             } else if let Ok(index) = self
                 .cache
@@ -941,7 +945,7 @@ impl PortfolioDag {
                 use ql_ad::Dual;
                 use ql_fixed_income::{
                     ConvertibleBondSpec, NoticePeriodConvertibleSpec,
-                    price_convertible_bond_with_notice_shout,
+                    price_convertible_bond_with_notice,
                 };
 
                 let invalid = |message: &str| {
@@ -1026,8 +1030,7 @@ impl PortfolioDag {
                     dividend_time: None,
                     dividend_amount: Dual::zero(),
                 };
-                let price = price_convertible_bond_with_notice_shout(&spec, *steps, *steps)
-                    .total_price
+                let price = price_convertible_bond_with_notice(&spec, *steps, *steps).0
                     * (*notional / 100.0);
                 let par_dv01: Vec<_> = zero_rate_dv01.iter().map(|dz| dz * price.d[1]).collect();
                 if !price.val.is_finite() || price.d.iter().chain(&par_dv01).any(|x| !x.is_finite())
@@ -1095,7 +1098,7 @@ impl PortfolioDag {
 mod tests {
     use super::*;
     use ql_fixed_income::{
-        ConvertibleBondSpec, NoticePeriodConvertibleSpec, price_convertible_bond_with_notice_shout,
+        ConvertibleBondSpec, NoticePeriodConvertibleSpec, price_convertible_bond_with_notice,
     };
 
     fn market() -> MarketSnapshot {
@@ -1181,13 +1184,12 @@ mod tests {
                 params[..curves.ois_pillars].to_vec(),
             );
             let rate = -ois.discount_factor(5.0).ln() / 5.0;
-            price_convertible_bond_with_notice_shout(
+            price_convertible_bond_with_notice(
                 &notice_spec(ql_ad::TapeVar::from_f64(market.eq_spot), rate),
                 24,
                 24,
             )
-            .total_price
-                * 50_000.0
+            .0 * 50_000.0
         });
         assert_close(value.npv, pv, 1e-12);
         for (actual, expected) in value.par_dv01.iter().zip(risk) {
@@ -1197,8 +1199,7 @@ mod tests {
         let rate = -curves.curves[0].discount_factor(5.0).ln() / 5.0;
         let spot_bump = 1e-3;
         let price = |spot| {
-            price_convertible_bond_with_notice_shout(&notice_spec(spot, rate), 24, 24).total_price
-                * 50_000.0
+            price_convertible_bond_with_notice(&notice_spec(spot, rate), 24, 24).0 * 50_000.0
         };
         assert_close(value.npv, price(market.eq_spot), 1e-12);
         assert_close(

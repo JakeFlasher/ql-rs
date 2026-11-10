@@ -1177,6 +1177,7 @@ pub struct PelsserLaplaceDoubleBarrierKnockoutAnalytics<T: Real> {
 /// Evaluates the Pelsser (2000, *Finance and Stochastics* 4(1)) analytical
 /// Laplace-transform residue expansion for a double-barrier corridor survival
 /// claim and knock-out rebate on $[L, U]$.
+#[inline(always)]
 pub fn evaluate_pelsser_laplace_double_barrier_knockout_option<T: Real>(
     spec: &PelsserLaplaceDoubleBarrierKnockoutSpec<T>,
 ) -> PelsserLaplaceDoubleBarrierKnockoutAnalytics<T> {
@@ -1612,7 +1613,7 @@ pub struct FusaiAbrahamsSgarraWienerHopfBarrierAnalytics<T: Real> {
 /// Evaluates the Fusai, Abrahams & Sgarra (2006) Wiener–Hopf discrete
 /// down-and-out barrier call option price and its discrete-monitoring
 /// survival premium over continuous barrier monitoring.
-#[inline]
+#[inline(always)]
 pub fn evaluate_fusai_abrahams_sgarra_wiener_hopf_discrete_barrier<T: Real>(
     spec: &FusaiAbrahamsSgarraWienerHopfBarrierSpec<T>,
 ) -> FusaiAbrahamsSgarraWienerHopfBarrierAnalytics<T> {
@@ -2198,7 +2199,7 @@ pub struct VecerUnifiedAsianPdeReport<T> {
 }
 
 /// Evaluates the Vecer (2001) tradable-account 1D PDE reduction for arithmetic Asian options.
-#[inline]
+#[inline(always)]
 pub fn evaluate_vecer_tradable_account_asian_option<T: Real>(
     cfg: &VecerUnifiedAsianPdeConfig<T>,
 ) -> VecerUnifiedAsianPdeReport<T> {
@@ -2269,7 +2270,7 @@ pub struct HowisonSteinbergMatchedAsymptoticBarrierReport<T> {
 }
 
 /// Evaluates the Howison–Steinberg (2007) matched asymptotic expansion discrete barrier model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_howison_steinberg_matched_asymptotic_discrete_barrier<T: Real>(
     cfg: &HowisonSteinbergMatchedAsymptoticBarrierConfig<T>,
 ) -> HowisonSteinbergMatchedAsymptoticBarrierReport<T> {

@@ -3208,6 +3208,7 @@ pub struct BudishCramtonShimFrequentBatchAuctionAnalytics<T: Real> {
 /// $$\lambda_{\text{invest}} \frac{s_{\text{CLOB}}^*}{2}
 ///   = \lambda_{\text{jump}} \frac{N-1}{N}\left(\sigma_{\text{jump}} - \frac{s_{\text{CLOB}}^*}{2}\right) + c_{\text{speed}},$$
 /// whereas batching over interval $\tau_{\text{batch}}$ reduces the sniping zone to $\delta_{\text{lat}} / \tau_{\text{batch}}$.
+#[inline(always)]
 pub fn evaluate_budish_cramton_shim_frequent_batch_auction_sniping<T: Real>(
     spec: &BudishCramtonShimFrequentBatchAuctionSpec<T>,
 ) -> BudishCramtonShimFrequentBatchAuctionAnalytics<T> {
@@ -3566,7 +3567,7 @@ pub struct SchiedSchonebornCaraLiquidationAnalytics<T: Real> {
 
 /// Evaluates the Schied & Schöneborn (2009) CARA-utility optimal liquidation
 /// trajectory and certainty-equivalent execution shortfall.
-#[inline]
+#[inline(always)]
 pub fn evaluate_schied_schoneborn_cara_illiquid_liquidation<T: Real>(
     spec: &SchiedSchonebornCaraLiquidationSpec<T>,
 ) -> SchiedSchonebornCaraLiquidationAnalytics<T> {
@@ -4028,7 +4029,7 @@ pub struct BrogaardHendershottRiordanHftDiscoveryReport<T> {
 }
 
 /// Evaluates the Brogaard–Hendershott–Riordan (2014) HFT price discovery state-space model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_brogaard_hendershott_riordan_hft_price_discovery<T: Real>(
     cfg: &BrogaardHendershottRiordanHftDiscoveryConfig<T>,
 ) -> BrogaardHendershottRiordanHftDiscoveryReport<T> {
@@ -4094,7 +4095,7 @@ pub struct FoucaultKadanKandelDynamicLobResiliencyReport<T> {
 }
 
 /// Evaluates the Foucault–Kadan–Kandel (2005) dynamic limit order book resiliency model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_foucault_kadan_kandel_dynamic_lob_resiliency<T: Real>(
     cfg: &FoucaultKadanKandelDynamicLobResiliencyConfig<T>,
 ) -> FoucaultKadanKandelDynamicLobResiliencyReport<T> {
@@ -4696,7 +4697,7 @@ pub struct OHaraHighFrequencyToxicityMetrics<S> {
 }
 
 /// Evaluates the O'Hara (2015) high-frequency market microstructure model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_ohara_high_frequency_quote_to_trade_toxicity<S: Real>(
     spec: &OHaraHighFrequencyToxicitySpec<S>,
 ) -> OHaraHighFrequencyToxicityMetrics<S> {
@@ -4845,7 +4846,7 @@ pub struct ParlourQueueLimitOrderMetrics<S> {
 }
 
 /// Evaluates the Parlour (1998) dynamic queue-depth limit order submission game.
-#[inline]
+#[inline(always)]
 pub fn evaluate_parlour_queue_depth_limit_order_game<S: Real>(
     spec: &ParlourQueueLimitOrderSpec<S>,
 ) -> ParlourQueueLimitOrderMetrics<S> {

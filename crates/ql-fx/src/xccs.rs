@@ -1183,6 +1183,7 @@ pub struct LustigRoussanovVerdelhanFxCarryFactorAnalytics<T: Real> {
 /// cross-sectional FX asset pricing model with conditional carry loading
 /// $\beta_{i,\text{HML}}^{\text{cond}} = \beta_{i,\text{HML}} + \tfrac{1}{2}(r_i - r_{\text{USD}})$:
 /// $$\mathbb{E}\[rx_i\] = \beta_{i,\text{DOL}}\lambda_{\text{DOL}} + \beta_{i,\text{HML}}^{\text{cond}}\lambda_{\text{HML}} + \beta_{i,\text{VOL}}\lambda_{\text{VOL}}, \qquad \text{SR}_i = \frac{\mathbb{E}\[rx_i\]}{\sigma_{rx,i}}.$$
+#[inline(always)]
 pub fn evaluate_lustig_roussanov_verdelhan_fx_carry_factor_pricing<T: Real>(
     spec: &LustigRoussanovVerdelhanFxCarryFactorSpec<T>,
 ) -> LustigRoussanovVerdelhanFxCarryFactorAnalytics<T> {
@@ -1771,7 +1772,7 @@ pub struct JurekCrashNeutralFxCarryAnalytics<T: Real> {
 
 /// Evaluates the Jurek (2014) crash-neutral and delta-hedged FX carry trade
 /// excess return decomposition.
-#[inline]
+#[inline(always)]
 pub fn evaluate_jurek_crash_neutral_delta_hedged_fx_carry<T: Real>(
     spec: &JurekCrashNeutralFxCarrySpec<T>,
 ) -> JurekCrashNeutralFxCarryAnalytics<T> {
@@ -2171,7 +2172,7 @@ pub struct BakshiPanayotovCarryPredictabilityReport<T> {
 }
 
 /// Evaluates the Bakshi–Panayotov (2013) dynamic FX carry predictability model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_bakshi_panayotov_dynamic_fx_carry_predictability<T: Real>(
     cfg: &BakshiPanayotovCarryPredictabilityConfig<T>,
 ) -> BakshiPanayotovCarryPredictabilityReport<T> {
@@ -2240,7 +2241,7 @@ pub struct ColacitoRiddioughSarnoBusinessCycleFxReport<T> {
 }
 
 /// Evaluates the Colacito–Riddiough–Sarno (2020) business cycle output-gap FX model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_colacito_riddiough_sarno_output_gap_currency_factor<T: Real>(
     cfg: &ColacitoRiddioughSarnoBusinessCycleFxConfig<T>,
 ) -> ColacitoRiddioughSarnoBusinessCycleFxReport<T> {
@@ -2681,7 +2682,7 @@ pub struct CoffeyHrungSarkarCipBasisMetrics<S> {
 }
 
 /// Evaluates the Coffey, Hrung & Sarkar (2009) capital-constrained CIP deviation model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_coffey_hrung_sarkar_capital_constraint_cip<S: Real>(
     spec: &CoffeyHrungSarkarCipBasisSpec<S>,
 ) -> CoffeyHrungSarkarCipBasisMetrics<S> {
@@ -2763,7 +2764,7 @@ pub struct CenedeseDellaCorteWangDealerCipMetrics<S> {
 }
 
 /// Evaluates the Cenedese, Della Corte & Wang (2021) dealer balance-sheet CIP mispricing model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_cenedese_della_corte_wang_dealer_leverage_cip<S: Real>(
     spec: &CenedeseDellaCorteWangDealerCipSpec<S>,
 ) -> CenedeseDellaCorteWangDealerCipMetrics<S> {

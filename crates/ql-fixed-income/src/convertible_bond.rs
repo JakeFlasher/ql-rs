@@ -192,6 +192,48 @@ pub(crate) fn solve_tridiagonal<T: Real>(
     }
 }
 
+/// Parameter-dependent factors stay in T so repeated RHS solves retain AD risk.
+struct TridiagonalFactors<T: Real> {
+    lower: Vec<T>,
+    pivots: Vec<T>,
+    upper: Vec<T>,
+}
+
+impl<T: Real> TridiagonalFactors<T> {
+    fn new(lower: Vec<T>, mut pivots: Vec<T>, mut upper: Vec<T>) -> Self {
+        for i in 0..pivots.len() {
+            if i > 0 {
+                pivots[i] = pivots[i] - lower[i] * upper[i - 1];
+            }
+            assert!(
+                pivots[i].val().is_finite() && pivots[i].val().abs() > 1e-14,
+                "singular tridiagonal sweep"
+            );
+            upper[i] = upper[i] / pivots[i];
+        }
+        Self {
+            lower,
+            pivots,
+            upper,
+        }
+    }
+
+    fn solve(&self, rhs: &mut [T]) {
+        for i in 0..rhs.len() {
+            rhs[i] = (rhs[i]
+                - if i > 0 {
+                    self.lower[i] * rhs[i - 1]
+                } else {
+                    T::zero()
+                })
+                / self.pivots[i];
+        }
+        for i in (0..rhs.len().saturating_sub(1)).rev() {
+            rhs[i] = rhs[i] - self.upper[i] * rhs[i + 1];
+        }
+    }
+}
+
 pub fn price_convertible_bond_afv_pde<T: Real>(
     spec: &AfvConvertibleBondSpec<T>,
     n_spot_nodes: usize,
@@ -258,8 +300,6 @@ pub fn price_convertible_bond_afv_pde<T: Real>(
     let mut def_rhs_bf = vec![T::zero(); m];
     let mut rhs_cb = vec![T::zero(); m];
     let mut rhs_bf = vec![T::zero(); m];
-    let mut tri_c = vec![T::zero(); m];
-    let mut tri_x = vec![T::zero(); m];
     for i in 0..m {
         let lam = lambdas[i];
         let s_post_def = spots[i] * (T::one() - spec.equity_loss_on_default_eta);
@@ -295,24 +335,17 @@ pub fn price_convertible_bond_afv_pde<T: Real>(
         def_rhs_cb[i] = lam * def_payoff_cb * dt;
         def_rhs_bf[i] = lam * rec_debt * dt;
     }
+    let factors = TridiagonalFactors::new(l, d, u);
     for _step in 0..nt {
         for i in 0..m {
             rhs_cb[i] = u_cb[i] + coupon_dt + def_rhs_cb[i];
             rhs_bf[i] = u_bf[i] + coupon_dt + def_rhs_bf[i];
         }
 
-        solve_tridiagonal(
-            (0..m).map(|i| [l[i], d[i], u[i], rhs_cb[i]]),
-            &mut tri_c,
-            &mut tri_x,
-        );
-        u_cb.copy_from_slice(&tri_x);
-        solve_tridiagonal(
-            (0..m).map(|i| [l[i], d[i], u[i], rhs_bf[i]]),
-            &mut tri_c,
-            &mut tri_x,
-        );
-        u_bf.copy_from_slice(&tri_x);
+        factors.solve(&mut rhs_cb);
+        u_cb.copy_from_slice(&rhs_cb);
+        factors.solve(&mut rhs_bf);
+        u_bf.copy_from_slice(&rhs_bf);
 
         for i in 0..m {
             let conv = convs[i];
@@ -1959,7 +1992,7 @@ pub struct KorkeamakiMooreConvertibleCallDesignReport<T> {
 }
 
 /// Evaluates the Korkeamaki–Moore (2004) convertible call provision and investment timing model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_korkeamaki_moore_convertible_call_investment_timing<T: Real>(
     cfg: &KorkeamakiMooreConvertibleCallDesignConfig<T>,
 ) -> KorkeamakiMooreConvertibleCallDesignReport<T> {
@@ -2244,7 +2277,7 @@ pub struct ChakrabortyYilmazConvertibleMetrics<S> {
 }
 
 /// Evaluates the Chakraborty & Yilmaz (2011) adverse-selection convertible bond model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_chakraborty_yilmaz_adverse_selection_convertible<S: Real>(
     spec: &ChakrabortyYilmazConvertibleSpec<S>,
 ) -> ChakrabortyYilmazConvertibleMetrics<S> {
@@ -3069,9 +3102,19 @@ pub fn price_step_up_convertible_bond<T: Real>(
     let one_minus_p = T::one() - probability;
     let credit_spread = spec.credit_spread.max_val(T::zero());
     let recovery = spec.recovery_rate.max_val(T::zero()).min_val(T::one());
-    let (risk_free_discount, credit_discount) =
-        tf_step_discounts(spec.rate, credit_spread * (T::one() - recovery), dt);
-    let recovery_cash = spec.face_value * recovery * (T::one() - credit_discount);
+    let risk_free_discount = (-spec.rate * dt).exp();
+    let hazard_dt = credit_spread * (T::one() - recovery) * dt;
+    let survival = (-hazard_dt).exp();
+    let credit_discount = risk_free_discount * survival;
+    // Real has no expm1; this series retains small-intensity accuracy and AD tangents.
+    let default_probability = if hazard_dt.val().abs() < 1e-5 {
+        hazard_dt
+            * (T::one() - hazard_dt * 0.5 + hazard_dt * hazard_dt / 6.0
+                - hazard_dt * hazard_dt * hazard_dt / 24.0)
+    } else {
+        T::one() - survival
+    };
+    let recovery_cash = risk_free_discount * default_probability * spec.face_value * recovery;
     for k in (0..n).rev() {
         for i in 0..=k {
             let continuation = probability * values[i] + one_minus_p * values[i + 1];
@@ -3404,15 +3447,7 @@ fn notice_segment<T: Real>(
     let (u, d, p) = validated_crr_step(b.rate - b.div_yield, b.vol, dt);
     let q = T::one() - p;
     let (rf, credit) = tf_step_discounts(b.rate, b.credit_spread, dt);
-    let mut coupons = vec![T::zero(); steps + 1];
-    let mut previous = T::zero();
-    for &time in &b.coupon_times {
-        if time.val() > start.val() + 1e-12 && time.val() <= end.val() + 1e-12 {
-            let k = (((time - start) / dt).val().round() as usize).clamp(1, steps);
-            coupons[k] += b.face_value * b.coupon_rate * (time - previous);
-        }
-        previous = time;
-    }
+    let coupons = notice_segment_coupons(b, start, end, steps);
     let mut v = vec![(T::zero(), T::zero()); steps + 1];
     for (j, value) in v.iter_mut().enumerate() {
         let s = spot * u.powf((steps - j) as f64) * d.powf(j as f64);
@@ -3438,54 +3473,248 @@ fn notice_segment<T: Real>(
     v[0]
 }
 
-// Splitting at the actual dividend date preserves the cash jump and the
-// pre-dividend American decision, rather than replacing notice with a European call.
-fn notice_window<T: Real>(
-    spec: &NoticePeriodConvertibleSpec<T>,
-    spot: T,
+// A notice payoff is piecewise affine in spot. Roll its total/cash coefficients
+// back once, rather than solving the same countdown at every main-tree node.
+// Cash can jump at a conversion boundary, so retain both affine components.
+#[derive(Clone, Copy)]
+struct NoticePiece<T: Real> {
+    lower: T,
+    coefficients: [T; 4], // total slope/intercept, cash slope/intercept
+}
+
+struct NoticeSurface<T: Real> {
+    pieces: Vec<NoticePiece<T>>,
+}
+
+impl<T: Real> NoticeSurface<T> {
+    fn at(&self, spot: T) -> (T, T) {
+        let i = self
+            .pieces
+            .partition_point(|p| p.lower.val() < spot.val())
+            .saturating_sub(1);
+        let [a, b, c, d] = self.pieces[i].coefficients;
+        (a * spot + b, c * spot + d)
+    }
+
+    fn coupon_and_conversion(&mut self, coupon: T, ratio: T, american: bool) {
+        let mut pieces = Vec::with_capacity(self.pieces.len() + 1);
+        let mut previous_converted = false;
+        for (i, piece) in self.pieces.iter().enumerate() {
+            let [a, b, c, d] = piece.coefficients;
+            let b = b + coupon;
+            let d = d + coupon;
+            let upper = self.pieces.get(i + 1).map(|p| p.lower);
+            let slope = a - ratio;
+            let root = if american && slope.val() != 0.0 {
+                Some(-b / slope)
+            } else {
+                None
+            };
+            let root = root.filter(|r| {
+                r.val().is_finite()
+                    && r.val() > piece.lower.val()
+                    && upper.is_none_or(|u| r.val() < u.val())
+            });
+            let boundaries = [Some(piece.lower), root];
+            for (j, lower) in boundaries.into_iter().enumerate() {
+                let Some(lower) = lower else { continue };
+                let end = if j == 0 { root.or(upper) } else { upper };
+                let sample = end.map_or(lower * 2.0 + 1.0, |u| (lower + u) * 0.5);
+                let converted = american && (slope * sample + b).val() < 0.0;
+                let coefficients = if converted {
+                    [ratio, T::zero(), T::zero(), T::zero()]
+                } else {
+                    [a, b, c, d]
+                };
+                // Real equality compares primal values only, not AD tangents.
+                // Only merge regions known to be the identical conversion claim.
+                if !converted || !previous_converted {
+                    pieces.push(NoticePiece {
+                        lower,
+                        coefficients,
+                    });
+                }
+                previous_converted = converted;
+            }
+        }
+        self.pieces = pieces;
+    }
+
+    fn rollback(&mut self, b: &ConvertibleBondSpec<T>, dt: T, coupons: &[T], american: bool) {
+        let (u, d, p) = validated_crr_step(b.rate - b.div_yield, b.vol, dt);
+        let q = T::one() - p;
+        let (rf, credit) = tf_step_discounts(b.rate, b.credit_spread, dt);
+        for &coupon in coupons.iter().rev() {
+            let mut boundaries: Vec<_> = self
+                .pieces
+                .iter()
+                .flat_map(|piece| [piece.lower / u, piece.lower / d])
+                .collect();
+            boundaries.sort_by(|a, b| a.val().total_cmp(&b.val()));
+            // Algebraically identical CRR knots can differ by a few ulps after scaling.
+            boundaries.dedup_by(|a, b| {
+                (a.val() - b.val()).abs() <= 16.0 * f64::EPSILON * a.val().abs().max(b.val().abs())
+            });
+            let mut pieces = Vec::with_capacity(boundaries.len());
+            let (mut up, mut down) = (0, 0);
+            for (i, &lower) in boundaries.iter().enumerate() {
+                let sample = boundaries
+                    .get(i + 1)
+                    .map_or(lower * 2.0 + 1.0, |&hi| (lower + hi) * 0.5);
+                while up + 1 < self.pieces.len()
+                    && self.pieces[up + 1].lower.val() < (sample * u).val()
+                {
+                    up += 1;
+                }
+                while down + 1 < self.pieces.len()
+                    && self.pieces[down + 1].lower.val() < (sample * d).val()
+                {
+                    down += 1;
+                }
+                let [au, bu, cu, du] = self.pieces[up].coefficients;
+                let [ad, bd, cd, dd] = self.pieces[down].coefficients;
+                let cash_slope = credit * (p * cu * u + q * cd * d);
+                let cash_intercept = credit * (p * du + q * dd);
+                pieces.push(NoticePiece {
+                    lower,
+                    coefficients: [
+                        rf * (p * (au - cu) * u + q * (ad - cd) * d) + cash_slope,
+                        rf * (p * (bu - du) + q * (bd - dd)) + cash_intercept,
+                        cash_slope,
+                        cash_intercept,
+                    ],
+                });
+            }
+            self.pieces = pieces;
+            self.coupon_and_conversion(coupon, b.conversion_ratio, american);
+        }
+    }
+}
+
+fn notice_segment_coupons<T: Real>(
+    b: &ConvertibleBondSpec<T>,
     start: T,
     end: T,
     steps: usize,
+) -> Vec<T> {
+    let dt = (end - start) / steps as f64;
+    let mut coupons = vec![T::zero(); steps + 1];
+    let mut previous = T::zero();
+    for &time in &b.coupon_times {
+        if time.val() > start.val() + 1e-12 && time.val() <= end.val() + 1e-12 {
+            let k = (((time - start) / dt).val().round() as usize).clamp(1, steps);
+            coupons[k] += b.face_value * b.coupon_rate * (time - previous);
+        }
+        previous = time;
+    }
+    coupons
+}
+
+fn notice_surface<T: Real>(
+    spec: &NoticePeriodConvertibleSpec<T>,
+    start: T,
+    duration: T,
+    steps: usize,
     american: bool,
-) -> (T, T) {
+) -> NoticeSurface<T> {
     let b = &spec.bond;
     let call = b.call_price.expect("notice requires a call price");
-    if end.val() <= start.val() + 1e-12 {
-        return notice_conversion(spot, b.conversion_ratio, (call, call));
-    }
+    let end = start + duration;
     let split = spec
         .dividend_time
         .filter(|t| t.val() > start.val() + 1e-12 && t.val() <= end.val() + 1e-12);
     let stop = split.unwrap_or(end);
-    let mut terminal = |s: T, coupon: T| {
-        if split.is_some() {
-            let mut after = notice_window(
-                spec,
-                (s - spec.dividend_amount).max_val(T::zero()),
-                stop,
-                end,
-                steps,
-                american,
+    let mut surface = if split.is_some() {
+        let mut after = notice_surface(spec, stop, end - stop, steps, american);
+        let at_zero = after.at(T::zero());
+        for piece in &mut after.pieces {
+            piece.lower += spec.dividend_amount;
+            piece.coefficients[1] =
+                piece.coefficients[1] - piece.coefficients[0] * spec.dividend_amount;
+            piece.coefficients[3] =
+                piece.coefficients[3] - piece.coefficients[2] * spec.dividend_amount;
+        }
+        if spec.dividend_amount.val() > 0.0 {
+            after.pieces.insert(
+                0,
+                NoticePiece {
+                    lower: T::zero(),
+                    coefficients: [T::zero(), at_zero.0, T::zero(), at_zero.1],
+                },
             );
-            after.0 += coupon;
-            after.1 += coupon;
-            if american {
-                notice_conversion(s, b.conversion_ratio, after)
-            } else {
-                after
+        }
+        after
+    } else {
+        NoticeSurface {
+            pieces: vec![NoticePiece {
+                lower: T::zero(),
+                coefficients: [T::zero(), call, T::zero(), call],
+            }],
+        }
+    };
+    if duration.val() <= 1e-12 {
+        surface.coupon_and_conversion(T::zero(), b.conversion_ratio, true);
+        return surface;
+    }
+    let coupons = notice_segment_coupons(b, start, stop, steps);
+    surface.coupon_and_conversion(
+        coupons[steps],
+        b.conversion_ratio,
+        american || split.is_none(),
+    );
+    // Use the supplied duration directly on an unsplit window: identical full
+    // notices must have identical countdown kernels despite time subtraction noise.
+    let length = if split.is_some() {
+        stop - start
+    } else {
+        duration
+    };
+    surface.rollback(b, length / steps as f64, &coupons[..steps], american);
+    surface
+}
+
+type NoticeCache<T> =
+    std::cell::RefCell<std::collections::BTreeMap<Vec<u64>, std::rc::Rc<NoticeSurface<T>>>>;
+
+fn cached_notice_surface<T: Real>(
+    spec: &NoticePeriodConvertibleSpec<T>,
+    time: T,
+    steps: usize,
+    american: bool,
+    cache: &NoticeCache<T>,
+) -> std::rc::Rc<NoticeSurface<T>> {
+    let remaining = spec.bond.maturity - time;
+    let duration = spec.notice_period.min_val(remaining);
+    let end = time + duration;
+    let split = spec
+        .dividend_time
+        .filter(|t| t.val() > time.val() + 1e-12 && t.val() <= end.val() + 1e-12);
+    let mut key = vec![
+        duration.val().to_bits(),
+        u64::from(remaining.val() < spec.notice_period.val()),
+        split.map_or(0, |t| (t - time).val().to_bits()),
+    ];
+    for (start, stop) in [(time, split.unwrap_or(end))]
+        .into_iter()
+        .chain(split.map(|t| (t, end)))
+    {
+        // Key coupon provenance, not cash values: two zero coupons can carry
+        // different AD tangents and must not share a countdown surface.
+        key.push(u64::MAX);
+        let dt = (stop - start) / steps as f64;
+        for (i, &coupon_time) in spec.bond.coupon_times.iter().enumerate() {
+            if coupon_time.val() > start.val() + 1e-12 && coupon_time.val() <= stop.val() + 1e-12 {
+                let step = (((coupon_time - start) / dt).val().round() as usize).clamp(1, steps);
+                key.extend([i as u64, step as u64]);
             }
-        } else {
-            notice_conversion(s, b.conversion_ratio, (call + coupon, call + coupon))
         }
-    };
-    let mut exercise = |s, _, value| {
-        if american {
-            notice_conversion(s, b.conversion_ratio, value)
-        } else {
-            value
-        }
-    };
-    notice_segment(spec, spot, start, stop, steps, &mut terminal, &mut exercise)
+    }
+    if let Some(surface) = cache.borrow().get(&key) {
+        return surface.clone();
+    }
+    let surface = std::rc::Rc::new(notice_surface(spec, time, duration, steps, american));
+    cache.borrow_mut().insert(key, surface.clone());
+    surface
 }
 
 fn notice_main<T: Real>(
@@ -3495,6 +3724,7 @@ fn notice_main<T: Real>(
     main_steps: usize,
     notice_steps: usize,
     american_notice: bool,
+    cache: &NoticeCache<T>,
 ) -> (T, T) {
     let b = &spec.bond;
     let split = spec.dividend_time.filter(|t| t.val() > start.val() + 1e-12);
@@ -3511,6 +3741,7 @@ fn notice_main<T: Real>(
                 main_steps,
                 notice_steps,
                 american_notice,
+                cache,
             )
         } else {
             (b.face_value, b.face_value)
@@ -3519,10 +3750,19 @@ fn notice_main<T: Real>(
         value.1 += coupon;
         notice_conversion(s, b.conversion_ratio, value)
     };
+    let mut prepared: Option<(T, std::rc::Rc<NoticeSurface<T>>)> = None;
     let mut exercise = |s: T, time: T, mut value: (T, T)| {
         if b.call_price.is_some() && s.val() >= spec.soft_call_trigger_spot.val() {
-            let expiry = (time + spec.notice_period).min_val(b.maturity);
-            let ceiling = notice_window(spec, s, time, expiry, notice_steps, american_notice);
+            if prepared
+                .as_ref()
+                .is_none_or(|(at, _)| at.val() != time.val())
+            {
+                prepared = Some((
+                    time,
+                    cached_notice_surface(spec, time, notice_steps, american_notice, cache),
+                ));
+            }
+            let ceiling = prepared.as_ref().unwrap().1.at(s);
             if ceiling.0.val() < value.0.val() {
                 value = ceiling;
             }
@@ -3537,6 +3777,28 @@ fn notice_main<T: Real>(
     notice_segment(spec, spot, start, end, steps, &mut terminal, &mut exercise)
 }
 
+/// Price only the American notice contract, without the European diagnostic solve.
+pub fn price_convertible_bond_with_notice<T: Real>(
+    spec: &NoticePeriodConvertibleSpec<T>,
+    main_steps: usize,
+    notice_substeps: usize,
+) -> (T, T) {
+    validate_notice_spec(spec);
+    assert!(
+        main_steps > 0 && notice_substeps > 0,
+        "tree steps must be positive"
+    );
+    notice_main(
+        spec,
+        spec.bond.spot,
+        T::zero(),
+        main_steps,
+        notice_substeps,
+        true,
+        &NoticeCache::default(),
+    )
+}
+
 /// American notice-period conversion tree with an exact-date cash-dividend jump.
 /// Segment trees recombine; the dividend creates separate continuation subtrees.
 /// Panics on invalid terms or a time grid admitting CRR arbitrage.
@@ -3545,19 +3807,8 @@ pub fn price_convertible_bond_with_notice_shout<T: Real>(
     main_steps: usize,
     notice_substeps: usize,
 ) -> NoticePeriodConvertibleReport<T> {
-    validate_notice_spec(spec);
-    assert!(
-        main_steps > 0 && notice_substeps > 0,
-        "tree steps must be positive"
-    );
-    let (total_price, bond_floor) = notice_main(
-        spec,
-        spec.bond.spot,
-        T::zero(),
-        main_steps,
-        notice_substeps,
-        true,
-    );
+    let (total_price, bond_floor) =
+        price_convertible_bond_with_notice(spec, main_steps, notice_substeps);
     let european_notice_price = notice_main(
         spec,
         spec.bond.spot,
@@ -3565,6 +3816,7 @@ pub fn price_convertible_bond_with_notice_shout<T: Real>(
         main_steps,
         notice_substeps,
         false,
+        &NoticeCache::default(),
     )
     .0;
     NoticePeriodConvertibleReport {

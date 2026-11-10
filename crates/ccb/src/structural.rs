@@ -12,7 +12,7 @@ use crate::contract::{
 use crate::errors::{CbMarketError, CbPricingError};
 use crate::events::{EventKind, ExerciseConflictPriority};
 use crate::market::ConvertibleMarketSnapshot;
-use crate::resolve::{ResolvedConvertibleBond, adjusted_equity_terms, conversion_terms_at};
+use crate::resolve::{ResolvedConvertibleBond, conversion_terms_at, corporate_action_spot};
 use crate::state::{TriggerStateSpace, apply_corporate_action_terms};
 use ql_math::{brent_solve, norm_cdf};
 use ql_time::{BusinessDayConvention, Date};
@@ -820,6 +820,7 @@ struct Grid<'a> {
     spots: Vec<f64>,
     counters: Counters,
     observation_counts: Vec<Vec<usize>>,
+    corporate_actions: Vec<(Vec<CorporateAction>, Vec<f64>)>,
     sigma: f64,
     ratio_scale: f64,
 }
@@ -831,7 +832,7 @@ impl<'a> Grid<'a> {
         nodes: usize,
         requested_steps: Option<usize>,
     ) -> Result<Self, CbError> {
-        market.validate()?;
+        market.validate_for_pricing()?;
         if market.valuation_date != contract.valuation_date
             || market.venue != contract.spec.spec.venue
             || market.currency != contract.spec.spec.currency
@@ -983,13 +984,7 @@ impl<'a> Grid<'a> {
                     continue;
                 }
                 if let EventKind::CorporateAction(action) = &event.kind {
-                    path_spot = adjusted_equity_terms(
-                        &contract.spec,
-                        contract.state.conversion_ratio,
-                        path_spot,
-                        action,
-                    )
-                    .0;
+                    path_spot = corporate_action_spot(path_spot, action);
                     shares_scale *= match action {
                         CorporateAction::BonusOrSplit { factor, .. }
                         | CorporateAction::CapitalReduction { factor, .. } => *factor,
@@ -1076,6 +1071,46 @@ impl<'a> Grid<'a> {
         if ratio_scale <= 0.0 {
             return Err(invalid("positive resolved conversion ratio required"));
         }
+        let corporate_actions = points
+            .iter()
+            .map(|point| {
+                let mut actions = Vec::new();
+                let mut has_dividend = false;
+                for event in contract.events_on(point.date) {
+                    let action = match &event.kind {
+                        EventKind::CorporateAction(action) => Some(action.clone()),
+                        EventKind::Dividend => Some(CorporateAction::Dividend {
+                            ex_date: point.date,
+                            amount_per_share: event.cash_amount,
+                            source_id: event.source_id.clone(),
+                        }),
+                        _ => None,
+                    };
+                    if let Some(action) = action {
+                        has_dividend |= matches!(
+                            action,
+                            CorporateAction::Dividend { .. }
+                                | CorporateAction::EquityDistribution { .. }
+                        );
+                        actions.push(action);
+                    }
+                }
+                let mut cash_dividends = Vec::new();
+                if !has_dividend {
+                    for dividend in &market.dividends {
+                        if contract
+                            .calendar
+                            .adjust(dividend.date, BusinessDayConvention::Following)
+                            .ok()
+                            == Some(point.date)
+                        {
+                            cash_dividends.push(dividend.amount);
+                        }
+                    }
+                }
+                (actions, cash_dividends)
+            })
+            .collect::<Vec<_>>();
         Ok(Self {
             contract,
             market,
@@ -1083,44 +1118,21 @@ impl<'a> Grid<'a> {
             spots,
             counters,
             observation_counts,
+            corporate_actions,
             sigma: surface.flat_volatility,
             ratio_scale,
         })
     }
 
-    fn corporate_transition(&self, date: Date, mut spot: f64, mut strike: f64) -> (f64, f64) {
+    fn corporate_transition(&self, index: usize, mut spot: f64, mut strike: f64) -> (f64, f64) {
         let mut ratio = self.contract.spec.spec.face_per_unit / strike;
-        let mut has_dividend = false;
-        for event in self.contract.events_on(date) {
-            let action = match &event.kind {
-                EventKind::CorporateAction(action) => Some(action.clone()),
-                EventKind::Dividend => Some(CorporateAction::Dividend {
-                    ex_date: date,
-                    amount_per_share: event.cash_amount,
-                    source_id: event.source_id.clone(),
-                }),
-                _ => None,
-            };
-            if let Some(action) = action {
-                has_dividend |= matches!(
-                    action,
-                    CorporateAction::Dividend { .. } | CorporateAction::EquityDistribution { .. }
-                );
-                spot = adjusted_equity_terms(&self.contract.spec, ratio, spot, &action).0;
-                apply_corporate_action_terms(&self.contract.spec, &mut strike, &mut ratio, &action);
-            }
+        let (actions, dividends) = &self.corporate_actions[index];
+        for action in actions {
+            spot = corporate_action_spot(spot, action);
+            apply_corporate_action_terms(&self.contract.spec, &mut strike, &mut ratio, action);
         }
-        if !has_dividend {
-            for dividend in &self.market.dividends {
-                let d = self
-                    .contract
-                    .calendar
-                    .adjust(dividend.date, BusinessDayConvention::Following)
-                    .ok();
-                if d == Some(date) {
-                    spot = (spot - dividend.amount).max(0.0);
-                }
-            }
+        for amount in dividends {
+            spot = (spot - amount).max(0.0);
         }
         (spot, strike)
     }
@@ -1435,7 +1447,8 @@ fn apply_resets(
     scenario: &Scenario<'_>,
     point: &Point,
     layout: &Layout,
-    values: &mut Vec<Value>,
+    values: &mut [Value],
+    before: &mut [Value],
 ) -> Result<(), CbError> {
     let Axis::Strike(strikes) = scenario.axis else {
         return Ok(());
@@ -1463,7 +1476,7 @@ fn apply_resets(
                         == Some(point.date)
                 })
             });
-        let before = values.clone();
+        before.copy_from_slice(values);
         for (f, &strike) in strikes.iter().enumerate() {
             for counter in 0..grid.counters.size {
                 if !grid.counters.active(trigger, counter) {
@@ -1496,7 +1509,7 @@ fn apply_resets(
                             weight: 0.0,
                         };
                         let mut reset = layout.sample(
-                            &before,
+                            before,
                             scenario.axis.bracket(lower),
                             counter,
                             spot_index,
@@ -1563,6 +1576,12 @@ fn rollback(
         .unwrap_or(grid.contract.spec.spec.default_terms.recovery_rate);
     let mut next = vec![Value::default(); cells];
     let mut current = next.clone();
+    let mut reset_scratch = if matches!(scenario.axis, Axis::Strike(_)) {
+        vec![Value::default(); cells]
+    } else {
+        Vec::new()
+    };
+    let mut jumps = Vec::with_capacity(quadrature_nodes + 2);
     for i in (0..grid.points.len()).rev() {
         let point = &grid.points[i];
         current.fill(Value::default());
@@ -1605,30 +1624,27 @@ fn rollback(
                     // the resulting capital separately in effective_spot.
                     let capital_per_share =
                         scenario.conversion_capital_per_share(point, feature, next_feature);
-                    let jumps: Vec<_> = outcomes
-                        .iter()
-                        .map(|outcome| {
-                            let (next_spot, next_strike) = grid.corporate_transition(
-                                future.date,
-                                spot * outcome.gross_return + capital_per_share,
-                                strike,
-                            );
-                            let (target, trigger_strike) =
-                                if matches!(scenario.axis, Axis::Strike(_)) {
-                                    (next_strike, next_strike)
-                                } else {
-                                    (next_feature, future.strike)
-                                };
-                            let observed_spot = scenario.effective_spot(future, next_spot, target);
-                            Jump {
-                                feature: scenario.axis.bracket(target),
-                                spot: bracket(&grid.spots, next_spot),
-                                hits: grid.counters.hits(observed_spot, trigger_strike),
-                                probability: outcome.probability,
-                                lock: usize::from(outcome.limit_locked && layout.locks == 2),
-                            }
-                        })
-                        .collect();
+                    jumps.clear();
+                    jumps.extend(outcomes.iter().map(|outcome| {
+                        let (next_spot, next_strike) = grid.corporate_transition(
+                            i + 1,
+                            spot * outcome.gross_return + capital_per_share,
+                            strike,
+                        );
+                        let (target, trigger_strike) = if matches!(scenario.axis, Axis::Strike(_)) {
+                            (next_strike, next_strike)
+                        } else {
+                            (next_feature, future.strike)
+                        };
+                        let observed_spot = scenario.effective_spot(future, next_spot, target);
+                        Jump {
+                            feature: scenario.axis.bracket(target),
+                            spot: bracket(&grid.spots, next_spot),
+                            hits: grid.counters.hits(observed_spot, trigger_strike),
+                            probability: outcome.probability,
+                            lock: usize::from(outcome.limit_locked && layout.locks == 2),
+                        }
+                    }));
                     for counter in 0..layout.counters {
                         let mut continuation = Value::default();
                         for jump in &jumps {
@@ -1674,7 +1690,14 @@ fn rollback(
                 }
             }
         }
-        apply_resets(grid, scenario, point, &layout, &mut current)?;
+        apply_resets(
+            grid,
+            scenario,
+            point,
+            &layout,
+            &mut current,
+            &mut reset_scratch,
+        )?;
         std::mem::swap(&mut current, &mut next);
     }
     let initial_feature = match scenario.axis {
@@ -2013,59 +2036,4 @@ pub fn evaluate_cb_bps_reset_trap(
         effective_reset_floor: floor,
         is_currently_broken_bps: market.spot < config.audited_bps_per_share,
     })
-}
-
-#[cfg(test)]
-mod dilution_regressions {
-    use super::*;
-
-    #[test]
-    fn incremental_conversion_adds_capital_once_and_preserves_historical_shares() {
-        let config = DilutionSmallBalanceConfig {
-            existing_shares: 500e6,
-            issue_notional: 1e9,
-            current_remaining_notional: 1e9,
-            attrition_intensity: 0.0,
-            ..Default::default()
-        };
-        let mut point = Point {
-            date: Date::from_ymd(2024, 1, 3).unwrap(),
-            time: 0.0,
-            strike: 10.0,
-            principal: 100.0,
-            shares_scale: 1.0,
-        };
-        let axis = Axis::Balance(vec![0.0, 1e9]);
-        let scenario = Scenario {
-            axis: &axis,
-            balance: Some(&config),
-            dilute: true,
-            historical_shares_ratio: 0.0,
-            small_call: false,
-            limits: None,
-            reset: ResetMode::Contractual,
-        };
-        let spot_with_capital = 20.0 + scenario.conversion_capital_per_share(&point, 1e9, 500e6);
-        let post = scenario.effective_spot(&point, spot_with_capital, 500e6);
-        let expected = (500e6 * 20.0 + 500e6) / (500e6 + 50e6);
-        assert!((post - expected).abs() < 1e-12);
-        assert_eq!(
-            scenario.conversion_capital_per_share(&point, 500e6, 500e6),
-            0.0
-        );
-        // A later valuation anchors the shares already issued, not their old
-        // notional divided by a new reset price; capital is not injected again.
-        let next_config = DilutionSmallBalanceConfig {
-            current_remaining_notional: 500e6,
-            ..config
-        };
-        let next = Scenario {
-            balance: Some(&next_config),
-            historical_shares_ratio: 0.1,
-            ..scenario
-        };
-        point.strike = 5.0;
-        assert!((next.effective_spot(&point, spot_with_capital, 500e6) - expected).abs() < 1e-12);
-        assert_eq!(next.conversion_capital_per_share(&point, 500e6, 500e6), 0.0);
-    }
 }

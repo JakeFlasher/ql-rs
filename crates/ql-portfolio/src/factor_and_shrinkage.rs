@@ -2683,7 +2683,7 @@ pub struct ChamberlainRothschildApproximateFactorAnalytics<T: Real> {
 
 /// Evaluates the Chamberlain & Rothschild (1983) approximate factor structure
 /// eigenvalue separation and APT pricing-error bound.
-#[inline]
+#[inline(always)]
 pub fn evaluate_chamberlain_rothschild_approximate_factor_eigenvalue_bound<T: Real>(
     spec: &ChamberlainRothschildApproximateFactorSpec<T>,
 ) -> ChamberlainRothschildApproximateFactorAnalytics<T> {
@@ -3076,7 +3076,7 @@ pub struct ClarkeDeSilvaThorleyMinVarianceReport<T> {
 }
 
 /// Evaluates the Clarke–de Silva–Thorley (2006) analytic minimum-variance portfolio model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_clarke_de_silva_thorley_analytic_min_variance<T: Real>(
     cfg: &ClarkeDeSilvaThorleyMinVarianceConfig<T>,
 ) -> ClarkeDeSilvaThorleyMinVarianceReport<T> {
@@ -3145,7 +3145,7 @@ pub struct HouXueZhangInvestmentQFactorReport<T> {
 }
 
 /// Evaluates the Hou–Xue–Zhang (2015) investment $q$-factor expected return model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_hou_xue_zhang_q_factor_expected_return<T: Real>(
     cfg: &HouXueZhangInvestmentQFactorConfig<T>,
 ) -> HouXueZhangInvestmentQFactorReport<T> {
@@ -3453,7 +3453,7 @@ pub struct PukthuanthongRollSubrahmanyamCcaMetrics<S> {
 }
 
 /// Evaluates the Pukthuanthong, Roll & Subrahmanyam (2019) CCA factor identification protocol.
-#[inline]
+#[inline(always)]
 pub fn evaluate_pukthuanthong_roll_subrahmanyam_cca_factor_protocol<S: Real>(
     spec: &PukthuanthongRollSubrahmanyamCcaSpec<S>,
 ) -> PukthuanthongRollSubrahmanyamCcaMetrics<S> {

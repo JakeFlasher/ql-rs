@@ -4386,6 +4386,7 @@ pub struct McNeilFreyConditionalEvtGarchRiskAnalytics<T: Real> {
 /// risk estimator at confidence level $q = 0.99$:
 /// $$z_q = u_z + \frac{\beta_{\text{GPD}}}{\xi}\left(\left(\frac{1 - q}{p_u}\right)^{-\xi} - 1\right), \qquad s_q = \frac{z_q}{1 - \xi} + \frac{\beta_{\text{GPD}} - \xi u_z}{1 - \xi},$$
 /// scaling standardized tail risk by the 1-step GARCH volatility $\sigma_{t+1} = \sqrt{\omega + \alpha\epsilon_t^2 + \beta\sigma_t^2}$.
+#[inline(always)]
 pub fn evaluate_mcneil_frey_garch_filtered_evt_pot_tail_risk<T: Real>(
     spec: &McNeilFreyConditionalEvtGarchRiskSpec<T>,
 ) -> McNeilFreyConditionalEvtGarchRiskAnalytics<T> {
@@ -4954,7 +4955,7 @@ pub struct ChernyMadanAcceptabilityIndexAnalytics<T: Real> {
 
 /// Evaluates the Cherny & Madan (2009) `MINMAXVAR` acceptability index and
 /// conic distorted bid-ask capital spread incorporating skewness and kurtosis.
-#[inline]
+#[inline(always)]
 pub fn evaluate_cherny_madan_minmaxvar_acceptability_index<T: Real>(
     spec: &ChernyMadanAcceptabilityIndexSpec<T>,
 ) -> ChernyMadanAcceptabilityIndexAnalytics<T> {
@@ -5525,7 +5526,7 @@ pub struct BasakShapiroVarRiskManagementReport<S> {
 }
 
 /// Evaluates the Basak & Shapiro (2001) VaR vs Limited-Expected-Loss (LEL) risk management model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_basak_shapiro_var_risk_management_horizon<S: Real>(
     cfg: &BasakShapiroVarRiskManagementSpec<S>,
 ) -> BasakShapiroVarRiskManagementReport<S> {

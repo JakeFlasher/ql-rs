@@ -653,7 +653,7 @@ fn surrogate_hazard_units_and_full_state_identity_match_fallback() {
         fast.cs01,
         fallback.cs01
     );
-    for change in 0..7 {
+    for change in 0..12 {
         let mut changed = c.clone();
         match change {
             0 => changed.state.conversion_ratio *= 0.9,
@@ -669,7 +669,26 @@ fn surrogate_hazard_units_and_full_state_identity_match_fallback() {
                 window_qualifying_mask: vec![3],
                 audit: vec![],
             }),
-            _ => changed.valuation_date = changed.valuation_date.add_days(1),
+            6 => changed.valuation_date = changed.valuation_date.add_days(1),
+            7 => changed.spec.spec.transfer_restrictions.restricted = true,
+            8 => {
+                changed
+                    .spec
+                    .spec
+                    .transfer_restrictions
+                    .conversion_lockup_until = Some(changed.valuation_date.add_days(7))
+            }
+            9 => changed.spec.spec.conversion.window_start = changed.valuation_date.add_days(7),
+            10 => changed.spec.spec.conversion.window_end = changed.valuation_date.add_days(30),
+            _ => changed
+                .spec
+                .spec
+                .conversion
+                .suspension_windows
+                .push(ConversionSuspension {
+                    start_date: changed.valuation_date,
+                    end_date: changed.valuation_date.add_days(7),
+                }),
         }
         assert_eq!(changed.state.event_version, c.state.event_version);
         let mut matched_market = m.clone();
@@ -703,7 +722,7 @@ fn surrogate_hazard_units_and_full_state_identity_match_fallback() {
 
 #[test]
 fn mutated_and_deserialized_market_inputs_are_revalidated() {
-    let (_, m) = fixture(10.0);
+    let (c, m) = fixture(10.0);
     m.validate().unwrap();
     for change in 0..13 {
         let mut bad = m.clone();
@@ -729,15 +748,54 @@ fn mutated_and_deserialized_market_inputs_are_revalidated() {
                 .pop()
                 .map(|_| ())
                 .unwrap(),
-            _ => bad.discount_curve.reference_date = m.valuation_date.add_days(1),
+            _ => bad.credit_curve.as_mut().unwrap().hazard_rates[0] = f64::INFINITY,
         }
         assert!(bad.validate().is_err(), "change {change}");
+        for model in [
+            model(),
+            CbModel::AfvPde(AfvPdeConfig::default()),
+            CbModel::Lsmc(LsmcConfig::default()),
+            CbModel::TwoFactor(TwoFactorCbConfig::default()),
+            CbModel::Heston(HestonCbConfig::default()),
+        ] {
+            for include_greeks in [false, true] {
+                assert!(
+                    matches!(
+                        try_price_cb(&c, &bad, &request(model, include_greeks)),
+                        Err(CbPricingError::Market(_))
+                    ),
+                    "change {change}: {model:?}"
+                );
+            }
+        }
+        assert!(matches!(
+            evaluate_afv_ift_cb_risk(
+                &c,
+                &bad,
+                &AfvPdeConfig::default(),
+                None,
+                &DiagnosticsRequest::default()
+            ),
+            Err(CbPricingError::Market(_))
+        ));
     }
     let mut json = serde_json::to_value(&m).unwrap();
     json["credit_recovery"] = serde_json::json!(-0.1);
     let bad: ConvertibleMarketSnapshot = serde_json::from_value(json).unwrap();
     assert!(bad.validate().is_err());
     assert!(m.with_parallel_vol_shift(f64::NAN).is_err());
+    // Pricing uses relative curve times even when a caller changes the snapshot date.
+    let mut stale_dates = m.clone();
+    stale_dates.discount_curve.reference_date = m.valuation_date.add_days(-1);
+    stale_dates.credit_curve.as_mut().unwrap().reference_date = m.valuation_date.add_days(-1);
+    assert!(stale_dates.validate().is_err());
+    for model in [model(), CbModel::AfvPde(AfvPdeConfig::default())] {
+        let req = request(model, false);
+        assert_eq!(
+            try_price_cb(&c, &stale_dates, &req).unwrap().model_price,
+            try_price_cb(&c, &m, &req).unwrap().model_price
+        );
+    }
     // Increasing discount factors are valid under negative rates.
     let mut negative_rates = m;
     negative_rates.discount_curve.discounts = vec![1.01, 1.02, 1.04];
@@ -895,6 +953,29 @@ fn afv_smile_joint_price_and_bond_floor_calibration_uses_active_level() {
     assert!((fit.hazard_spread_shift - 0.012).abs() < 1e-7);
     assert!((fit.implied_volatility - 0.325).abs() < 1e-7);
     assert!(fit.ift_report.vega > 0.0);
+    let base = price_afv_pde(
+        &c,
+        &m,
+        &afv_config,
+        &DiagnosticsRequest {
+            include_convergence: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let already_fitted = calibrate_afv_joint_vol_hazard_with_ift(
+        &c,
+        &m,
+        base.total_price,
+        base.bond_floor,
+        &AfvIftJointCalibrationConfig {
+            afv_config,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(already_fitted.converged);
+    assert_eq!(already_fitted.pde_solves, 1);
     let repriced = price_afv_pde(
         &c,
         &fit.calibrated_market,
@@ -1084,4 +1165,472 @@ fn unrepresentable_bumps_are_rejected_instead_of_returning_nonfinite_greeks() {
             Err(CbPricingError::InvalidRequest(_))
         ));
     }
+}
+
+#[test]
+fn afv_ift_smile_vega_tracks_the_active_parallel_shift_in_one_solve() {
+    let (c, m) = fixture(11.0);
+    let config = AfvPdeConfig {
+        spot_nodes: 81,
+        time_steps: 80,
+        use_volatility_smile: true,
+        fallback_to_implicit: false,
+        ..Default::default()
+    };
+    let diagnostics = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    let sources = [
+        EquityVolSmileSource::Flat(0.30),
+        EquityVolSmileSource::Svi(AdSviSmile::new(10.0, 1.0, 0.07, 0.05, -0.2, 0.0, 0.4)),
+        EquityVolSmileSource::Sabr(AdSabrSmile::new(10.0, 1.0, 0.7, 0.6, -0.2, 0.3)),
+        EquityVolSmileSource::Essvi {
+            surface: AdEssviSurface::try_new(vec![
+                AdEssviSlice {
+                    forward: 10.0,
+                    expiry: 0.5,
+                    theta: 0.045,
+                    rho: -0.2,
+                    psi: 0.03,
+                },
+                AdEssviSlice {
+                    forward: 10.0,
+                    expiry: 2.0,
+                    theta: 0.24,
+                    rho: -0.1,
+                    psi: 0.08,
+                },
+            ])
+            .unwrap(),
+            expiry: 1.0,
+        },
+    ];
+    for source in sources {
+        for clipped_flat_field in [false, true] {
+            let mut market = m.clone().with_volatility_smile(source.clone());
+            if clipped_flat_field {
+                market.equity_surface.as_mut().unwrap().flat_volatility = 0.0;
+            }
+            let risk = evaluate_afv_ift_cb_risk(&c, &market, &config, None, &diagnostics).unwrap();
+            assert_eq!(risk.pde_solves, 1);
+            let direct = price_afv_pde_with_ift_greeks(&c, &market, &config, &diagnostics).unwrap();
+            assert_eq!(direct.pde_result, risk.ift_greeks.pde_result);
+            assert_eq!(direct.delta, risk.ift_greeks.delta);
+            assert_eq!(direct.vega, 0.0);
+            let bump = 1e-6;
+            let up = market.with_parallel_vol_shift(bump).unwrap();
+            let down = market.with_parallel_vol_shift(-bump).unwrap();
+            let span = up.equity_surface.as_ref().unwrap().flat_volatility
+                - down.equity_surface.as_ref().unwrap().flat_volatility;
+            let fd = (price_afv_pde(&c, &up, &config, &diagnostics)
+                .unwrap()
+                .total_price
+                - price_afv_pde(&c, &down, &config, &diagnostics)
+                    .unwrap()
+                    .total_price)
+                / span;
+            assert!(fd > 1.0, "{source:?}: {fd}");
+            assert!(
+                (risk.valuation.greeks.vega - fd).abs() < 2e-3 * fd.abs(),
+                "{source:?}: IFT={} FD={fd}",
+                risk.valuation.greeks.vega
+            );
+        }
+    }
+
+    // Quanto carry still depends on base volatility with an active smile.
+    let (base, mut market) = fixture(10.0);
+    let mut terms = base.spec.spec.clone();
+    terms.coupons.clear();
+    terms.default_terms.policy = DefaultResolutionPolicy::StockSettlement;
+    terms.default_terms.equity_loss = 0.6;
+    let contract = resolve_contract(
+        terms.validate().unwrap(),
+        &base.calendar,
+        base.valuation_date,
+        None,
+    )
+    .unwrap();
+    market.spot = 9.21;
+    market.equity_surface.as_mut().unwrap().spot = market.spot;
+    market.discount_curve.discounts = vec![0.985, 0.965, 0.93];
+    market.credit_curve.as_mut().unwrap().hazard_rates = vec![0.02, 0.025, 0.03];
+    market.cross_currency = Some(CrossCurrencyTerms {
+        fixed_fx_rate: 1.0,
+        spot_fx_rate: 1.0,
+        fx_volatility: 0.12,
+        fx_equity_correlation: 0.3,
+        foreign_interest_rate: 0.02,
+        floating_fx_parity: false,
+    });
+    market.equity_smile = Some(EquityVolSmileSource::Svi(AdSviSmile::new(
+        10.0, 1.0, 0.04, 0.1, -0.3, 0.0, 0.2,
+    )));
+    let config = AfvPdeConfig {
+        spot_nodes: 121,
+        time_steps: 120,
+        enable_extended_clauses: true,
+        use_volatility_smile: true,
+        jdcev: Some(JdcevParams {
+            reference_spot: 10.0,
+            cev_exponent: -0.2,
+            hazard_equity_elasticity: -0.4,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let raw = price_afv_pde_with_ift_greeks(&contract, &market, &config, &diagnostics).unwrap();
+    let risk = evaluate_afv_ift_cb_risk(&contract, &market, &config, None, &diagnostics).unwrap();
+    assert_eq!(risk.pde_solves, 1);
+    assert_eq!(raw.pde_result, risk.ift_greeks.pde_result);
+    for parallel in [false, true] {
+        let bump = 1e-5;
+        let price = |shift| {
+            let bumped = if parallel {
+                market.with_parallel_vol_shift(shift).unwrap()
+            } else {
+                let mut bumped = market.clone();
+                bumped.equity_surface.as_mut().unwrap().flat_volatility += shift;
+                bumped
+            };
+            price_afv_pde(&contract, &bumped, &config, &diagnostics)
+                .unwrap()
+                .total_price
+        };
+        let fd = (price(bump) - price(-bump)) / (2.0 * bump);
+        let vega = if parallel {
+            risk.valuation.greeks.vega
+        } else {
+            raw.vega
+        };
+        assert!(
+            (vega - fd).abs() < 3e-3 * (1.0 + fd.abs()),
+            "parallel={parallel}: {vega} vs {fd}"
+        );
+    }
+    // Credit-free ATM benchmark: the active smile differs from the flat backbone.
+    let mut atm = market.clone();
+    atm.spot = 10.0;
+    atm.equity_surface.as_mut().unwrap().spot = atm.spot;
+    atm.discount_curve.discounts.fill(1.0);
+    atm.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+    atm.cross_currency = None;
+    atm.equity_smile = Some(EquityVolSmileSource::Flat(0.32));
+    let risk = evaluate_afv_ift_cb_risk(
+        &contract,
+        &atm,
+        &AfvPdeConfig {
+            jdcev: None,
+            ..config
+        },
+        None,
+        &diagnostics,
+    )
+    .unwrap();
+    assert!(
+        (risk.valuation.greeks.vega - 39.41).abs() < 0.05,
+        "{}",
+        risk.valuation.greeks.vega
+    );
+}
+
+#[test]
+fn floating_fx_ift_greeks_are_in_raw_equity_spot_coordinates() {
+    let (c, mut m) = fixture(11.0);
+    m.spot = 5.0;
+    m.equity_surface.as_mut().unwrap().spot = m.spot;
+    m.cross_currency = Some(CrossCurrencyTerms {
+        fixed_fx_rate: 1.0,
+        spot_fx_rate: 2.0,
+        fx_volatility: 0.0,
+        fx_equity_correlation: 0.0,
+        foreign_interest_rate: 0.03,
+        floating_fx_parity: true,
+    });
+    let config = AfvPdeConfig {
+        spot_nodes: 121,
+        time_steps: 120,
+        ..Default::default()
+    };
+    let diagnostics = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    let risk = evaluate_afv_ift_cb_risk(&c, &m, &config, None, &diagnostics).unwrap();
+    let mut effective = m.clone();
+    effective.cross_currency = None;
+    effective.spot = m.effective_spot();
+    effective.equity_surface.as_mut().unwrap().spot = effective.spot;
+    let reference = price_afv_pde_with_ift_greeks(&c, &effective, &config, &diagnostics).unwrap();
+    assert_eq!(risk.valuation.model_price, reference.pde_result.total_price);
+    assert_eq!(risk.valuation.greeks.delta, 2.0 * reference.delta);
+    assert_eq!(risk.valuation.greeks.gamma, 4.0 * reference.gamma);
+    assert_eq!(
+        risk.ift_greeks.bond_floor_delta,
+        2.0 * reference.bond_floor_delta
+    );
+    let mut up = m.clone();
+    let mut down = m.clone();
+    up.spot += 1e-5;
+    down.spot -= 1e-5;
+    up.equity_surface.as_mut().unwrap().spot = up.spot;
+    down.equity_surface.as_mut().unwrap().spot = down.spot;
+    let fd = (price_afv_pde(&c, &up, &config, &diagnostics)
+        .unwrap()
+        .total_price
+        - price_afv_pde(&c, &down, &config, &diagnostics)
+            .unwrap()
+            .total_price)
+        / 2e-5;
+    assert!(
+        (risk.valuation.greeks.delta - fd).abs() < 1e-4,
+        "{fd} vs {risk:?}"
+    );
+}
+
+#[test]
+fn factor_price_only_dispatch_matches_public_diagnostic_wrappers() {
+    let (c, m) = fixture(11.0);
+    let two_factor = TwoFactorCbConfig {
+        spot_nodes: 31,
+        time_steps: 24,
+        rate_states: 3,
+        ..Default::default()
+    };
+    let heston = HestonCbConfig {
+        spot_nodes: 31,
+        time_steps: 24,
+        variance_states: 3,
+        ..Default::default()
+    };
+    let two_factor_report = price_two_factor_cb(&c, &m, &two_factor).unwrap().report;
+    let heston_report = price_heston_stochastic_vol_cb(&c, &m, &heston)
+        .unwrap()
+        .report;
+    for (model, price, floor, diagnostics) in [
+        (
+            CbModel::TwoFactor(two_factor),
+            two_factor_report.total_price,
+            two_factor_report.bond_floor,
+            two_factor_report.diagnostics,
+        ),
+        (
+            CbModel::Heston(heston),
+            heston_report.total_price,
+            heston_report.bond_floor,
+            heston_report.diagnostics,
+        ),
+    ] {
+        let result = try_price_cb(&c, &m, &request(model, false)).unwrap();
+        assert_eq!(result.model_price, price);
+        assert_eq!(result.bond_floor, floor);
+        assert_eq!(result.diagnostics, diagnostics);
+    }
+}
+
+#[test]
+fn valuation_cache_preserves_fifo_order_even_after_a_hit() {
+    let (c, m) = fixture(11.0);
+    let req = request(model(), false);
+    let mut cache = CbValuationCache::new(2);
+    let markets = [
+        m.clone(),
+        m.with_parallel_vol_shift(0.01).unwrap(),
+        m.with_parallel_vol_shift(0.02).unwrap(),
+    ];
+    for market in &markets[..2] {
+        assert!(!cache.price_cb_cached(&c, market, &req).unwrap().1);
+    }
+    assert!(cache.price_cb_cached(&c, &markets[0], &req).unwrap().1);
+    assert!(!cache.price_cb_cached(&c, &markets[2], &req).unwrap().1);
+    assert!(cache.price_cb_cached(&c, &markets[1], &req).unwrap().1);
+    assert!(!cache.price_cb_cached(&c, &markets[0], &req).unwrap().1);
+    assert_eq!(cache.len(), 2);
+    assert_eq!((cache.hits(), cache.misses()), (2, 4));
+}
+
+#[test]
+fn calibration_spectrum_is_scale_invariant_through_public_panel_fit() {
+    let (c, m) = fixture(11.0);
+    let target = value(&c, &m, model(), QuoteConvention::DirtyPrice);
+    let mut reference = None;
+    for scale in [1e-20, 1.0, 1e20] {
+        for weight in [1e-20, 1.0, 1e20] {
+            let rows = [QuoteConvention::Oas, QuoteConvention::DirtyPrice].map(|convention| {
+                CbPanelObservationRow {
+                    contract: &c,
+                    market: &m,
+                    quote: CalibrationQuote {
+                        weight,
+                        ..quote(
+                            if convention == QuoteConvention::Oas {
+                                0.0
+                            } else {
+                                target
+                            },
+                            convention,
+                        )
+                    },
+                    quote_scale: scale,
+                }
+            });
+            let fit = calibrate_cb_panel_joint(
+                &rows,
+                &CbPanelCalibrationConfig {
+                    model: model(),
+                    prior_weight: 1.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(fit.data_jacobian_rank, 2);
+            let expected = *reference.get_or_insert(fit.condition_number);
+            assert!((fit.condition_number / expected - 1.0).abs() < 1e-8);
+        }
+    }
+}
+
+#[test]
+fn nonmonotone_calibration_finds_an_interior_bracket_via_public_quotes() {
+    let (c, m) = fixture(11.0);
+    let model = CbModel::AfvPde(AfvPdeConfig {
+        spot_nodes: 61,
+        time_steps: 60,
+        jdcev: Some(JdcevParams::default()),
+        ..Default::default()
+    });
+    let target = value(
+        &c,
+        &shifted(&m, 0.012, 0.0),
+        model,
+        QuoteConvention::DirtyPrice,
+    );
+    let residual = |shift| {
+        value(
+            &c,
+            &shifted(&m, shift, 0.0),
+            model,
+            QuoteConvention::DirtyPrice,
+        ) - target
+    };
+    assert!(residual(-0.5) > 0.0 && residual(0.5) > 0.0 && residual(0.1) < 0.0);
+    let fit = CbCalibrator::implied_oas(
+        &c,
+        &m,
+        model,
+        &quote(target, QuoteConvention::DirtyPrice),
+        &CbCalibrationObjective {
+            convention: QuoteConvention::DirtyPrice,
+            oas_shift_mode: OasShiftMode::CreditOnly,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(fit.residual.abs() < 1e-8);
+    assert!(residual(fit.parameter).abs() < 1e-8);
+    assert!(fit.parameter > -0.5 && fit.parameter < 0.5);
+}
+
+#[test]
+fn huber_kink_declares_saturated_directional_curvature() {
+    let (c, m) = fixture(1000.0);
+    let rows = [-1.0, 1.0].map(|target| CbPanelObservationRow {
+        contract: &c,
+        market: &m,
+        quote: quote(target, QuoteConvention::Oas),
+        quote_scale: 1.0,
+    });
+    let fit = calibrate_cb_panel_joint(
+        &rows,
+        &CbPanelCalibrationConfig {
+            model: model(),
+            huber_delta: Some(1.0),
+            prior_weight: 1.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(fit.converged);
+    assert_eq!(fit.oas_shift, 0.0);
+    assert_eq!(fit.standardized_residuals, vec![1.0, -1.0]);
+    assert_eq!(fit.quote_sensitivities_doas_dy, vec![0.0, 0.0]);
+    assert_eq!(fit.quote_sensitivities_dvol_dy, vec![0.0, 0.0]);
+}
+
+#[test]
+fn joint_quote_ift_calibration_reuses_active_smile_tangents() {
+    let (c, m) = fixture(11.0);
+    let config = AfvPdeConfig {
+        spot_nodes: 61,
+        time_steps: 60,
+        use_volatility_smile: true,
+        ..Default::default()
+    };
+    let m = m.with_volatility_smile(EquityVolSmileSource::Svi(AdSviSmile::new(
+        10.0, 1.0, 0.07, 0.05, -0.2, 0.0, 0.4,
+    )));
+    let target = value(
+        &c,
+        &shifted(&m, 0.012, 0.025),
+        CbModel::AfvPde(config),
+        QuoteConvention::DirtyPrice,
+    );
+    let fit = CbCalibrator::calibrate_joint_oas_and_volatility_afv_ift(
+        &c,
+        &m,
+        config,
+        &[
+            quote(0.012, QuoteConvention::Oas),
+            quote(target, QuoteConvention::DirtyPrice),
+        ],
+        &CbCalibrationObjective {
+            oas_shift_mode: OasShiftMode::CreditOnly,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(fit.converged);
+    assert!((fit.oas - 0.012).abs() < 1e-8);
+    assert!((fit.volatility - 0.325).abs() < 1e-8);
+    assert!(fit.residuals.iter().all(|r| r.abs() < 1e-7));
+}
+
+#[test]
+fn constant_exercise_payoff_has_zero_data_rank_even_with_a_prior() {
+    let (c, m) = fixture(1000.0);
+    let mut terms = c.spec.spec.clone();
+    terms.holder_puts.push(HolderPutWindow {
+        start_date: c.valuation_date,
+        end_date: c.valuation_date,
+        price: 150.0,
+        notice_days: 0,
+        clean_price: false,
+        trigger: None,
+    });
+    let c = resolve_contract(
+        terms.validate().unwrap(),
+        &c.calendar,
+        c.valuation_date,
+        None,
+    )
+    .unwrap();
+    let rows = [CbPanelObservationRow {
+        contract: &c,
+        market: &m,
+        quote: quote(150.0, QuoteConvention::DirtyPrice),
+        quote_scale: 1.0,
+    }];
+    let fit = calibrate_cb_panel_joint(
+        &rows,
+        &CbPanelCalibrationConfig {
+            model: model(),
+            prior_weight: 1.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(fit.converged);
+    assert_eq!(fit.data_jacobian_rank, 0);
+    assert_eq!(fit.condition_number, f64::INFINITY);
 }

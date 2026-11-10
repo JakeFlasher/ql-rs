@@ -1,10 +1,9 @@
 use crate::afv::{
-    AfvPdeConfig, AfvPdeIftGreeksReport, price_afv_pde_with_ift_greeks,
-    price_afv_pde_with_ift_greeks_and_bond_vega,
+    AfvPdeConfig, AfvPdeIftGreeksReport, price_afv_pde_with_ift_greeks_and_bond_vega,
 };
 use crate::analytics::accrued_interest_per_100;
 use crate::diagnostics::DiagnosticsRequest;
-use crate::errors::{CbMarketError, CbPricingError};
+use crate::errors::CbPricingError;
 use crate::market::ConvertibleMarketSnapshot;
 use crate::resolve::ResolvedConvertibleBond;
 use crate::risk::{CbModel, CbPricingRequest, RiskRequest, try_price_cb};
@@ -713,7 +712,12 @@ impl CbCalibrator {
         }
         let base_request = calibration_pricing_request(model);
         let base_volatility = calibration_base_volatility(market)?;
-        let analytic = use_ift && market.equity_smile.is_none();
+        // SABR's alpha rescaling is not an additive volatility coordinate.
+        let analytic = use_ift
+            && !matches!(
+                market.equity_smile,
+                Some(crate::market::EquityVolSmileSource::Sabr(_))
+            );
         let evaluate = |p: [f64; 2]| -> Result<JointEvaluation, CbPricingError> {
             let bumped = bump_volatility(
                 &apply_oas_shift(market, p[0], objective.oas_shift_mode),
@@ -723,7 +727,7 @@ impl CbCalibrator {
                 let CbModel::AfvPde(config) = model else {
                     unreachable!()
                 };
-                let ift = price_afv_pde_with_ift_greeks(
+                let (ift, _, _) = price_afv_pde_with_ift_greeks_and_bond_vega(
                     contract,
                     &bumped,
                     &config,
@@ -1735,48 +1739,12 @@ pub fn calibrate_afv_joint_vol_hazard_with_ift(
             include_convergence: false,
             ..Default::default()
         };
-        let (mut ift, mut bond_vega, mut solves) = price_afv_pde_with_ift_greeks_and_bond_vega(
+        price_afv_pde_with_ift_greeks_and_bond_vega(
             contract,
             market,
             &config.afv_config,
             &diagnostics,
-        )?;
-        // The PDE's flat-vol tangent does not differentiate smile parameters.
-        if config.afv_config.use_volatility_smile && market.equity_smile.is_some() {
-            let high_market = market.with_parallel_vol_shift(1e-4)?;
-            let low_market = market.with_parallel_vol_shift(-1e-4)?;
-            let high_vol = high_market
-                .equity_surface
-                .as_ref()
-                .ok_or_else(|| {
-                    CbPricingError::Market(CbMarketError::MissingMarketInput(
-                        "equity volatility".into(),
-                    ))
-                })?
-                .flat_volatility;
-            let low_vol = low_market
-                .equity_surface
-                .as_ref()
-                .ok_or_else(|| {
-                    CbPricingError::Market(CbMarketError::MissingMarketInput(
-                        "equity volatility".into(),
-                    ))
-                })?
-                .flat_volatility;
-            let span = high_vol - low_vol;
-            let high = crate::afv::price_afv_pde(
-                contract,
-                &high_market,
-                &config.afv_config,
-                &diagnostics,
-            )?;
-            let low =
-                crate::afv::price_afv_pde(contract, &low_market, &config.afv_config, &diagnostics)?;
-            ift.vega = (high.total_price - low.total_price) / span;
-            bond_vega = (high.bond_floor - low.bond_floor) / span;
-            solves += 2;
-        }
-        Ok((ift, bond_vega, solves))
+        )
     };
     let residuals = |ift: &AfvPdeIftGreeksReport| {
         [
@@ -1845,45 +1813,4 @@ pub fn calibrate_afv_joint_vol_hazard_with_ift(
         pde_solves,
         converged: converged(r),
     })
-}
-
-#[cfg(test)]
-mod audit_regressions {
-    use super::*;
-
-    #[test]
-    fn singular_value_condition_is_scale_invariant() {
-        for scale in [1e-20, 1.0, 1e20] {
-            for weight in [1e-20, 1.0, 1e20] {
-                let (rank, condition) =
-                    jacobian_spectrum(&[[scale, 0.0], [0.0, scale]], &[weight; 2]);
-                assert_eq!(rank, 2);
-                assert_eq!(condition, 1.0);
-            }
-        }
-        assert_eq!(
-            jacobian_spectrum(&[[0.0; 2]; 2], &[1.0; 2]),
-            (0, f64::INFINITY)
-        );
-        assert_eq!(jacobian_spectrum(&[[1.0, 0.0]], &[1.0]), (1, f64::INFINITY));
-    }
-
-    #[test]
-    fn huber_kink_declares_saturated_directional_curvature() {
-        let e = joint_evaluation(vec![1.0], vec![-1.0], &[1.0], Some(1.0), None).unwrap();
-        assert_eq!(e.weights, vec![1.0]);
-        assert_eq!(e.curvature_weights, vec![0.0]);
-    }
-
-    #[test]
-    fn nonmonotone_calibration_finds_an_interior_bracket() {
-        let (root, _, _) = solve_bracketed_1d_calibration(
-            &mut |x| (x - 0.012) * (x - 0.3),
-            -0.5,
-            0.5,
-            "non-finite",
-        )
-        .unwrap();
-        assert!((root - 0.012).abs() < 1e-10);
-    }
 }

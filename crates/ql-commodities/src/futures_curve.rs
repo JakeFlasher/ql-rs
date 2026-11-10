@@ -1047,6 +1047,7 @@ pub struct CasassusCollinDufresneConvenienceYieldAnalytics<T: Real> {
 /// which induces endogenous risk-neutral mean-reversion speed $\alpha_x$ in log-spot:
 /// $$\ln F(0, T) = e^{-\alpha_x T} x_0 + (1 - e^{-\alpha_x T})\bar{x}^{\mathbb{Q}} + \frac{\sigma_S^2}{4\alpha_x}\big(1 - e^{-2\alpha_x T}\big),$$
 /// where $\bar{x}^{\mathbb{Q}} = \bar{x} + \frac{r_0(1 - \alpha_r) - \delta_0 - \lambda_S\sigma_S - \tfrac{1}{2}\sigma_S^2}{\alpha_x}$.
+#[inline(always)]
 pub fn evaluate_casassus_collin_dufresne_level_dependent_convenience_yield<T: Real>(
     spec: &CasassusCollinDufresneConvenienceYieldSpec<T>,
 ) -> CasassusCollinDufresneConvenienceYieldAnalytics<T> {
@@ -1632,7 +1633,7 @@ pub struct BessembinderFuturesMeanReversionAnalytics<T: Real> {
 
 /// Evaluates the Bessembinder, Coughenour, Seguin & Smoller (1995) commodity
 /// futures term-structure slope and spot mean-reversion elasticity.
-#[inline]
+#[inline(always)]
 pub fn evaluate_bessembinder_coughenour_seguin_smoller_futures_mean_reversion<T: Real>(
     spec: &BessembinderFuturesMeanReversionSpec<T>,
 ) -> BessembinderFuturesMeanReversionAnalytics<T> {
@@ -2018,7 +2019,7 @@ pub struct GemanNguyenInventoryForwardCurveReport<T> {
 }
 
 /// Evaluates the Geman–Nguyen (2005) physical inventory scarcity forward curve model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_geman_nguyen_scarcity_forward_curve_dynamics<T: Real>(
     cfg: &GemanNguyenInventoryForwardCurveConfig<T>,
 ) -> GemanNguyenInventoryForwardCurveReport<T> {
@@ -2080,7 +2081,7 @@ pub struct FamaFrenchCommodityStorageBasisReport<T> {
 }
 
 /// Evaluates the Fama–French (1987) commodity basis forecast power and theory of storage split.
-#[inline]
+#[inline(always)]
 pub fn evaluate_fama_french_commodity_basis_storage_split<T: Real>(
     cfg: &FamaFrenchCommodityStorageBasisConfig<T>,
 ) -> FamaFrenchCommodityStorageBasisReport<T> {
@@ -2531,7 +2532,7 @@ pub struct SockinXiongCommodityInfoMetrics<S> {
 /// `z_demand` from financial speculator flow `xi_flow` in the futures price, a higher futures
 /// price is partially interpreted as booming global demand, inducing higher physical input
 /// demand alongside higher prices.
-#[inline]
+#[inline(always)]
 pub fn evaluate_sockin_xiong_informational_friction_commodity_futures<S: Real>(
     spec: &SockinXiongCommodityInfoSpec<S>,
 ) -> SockinXiongCommodityInfoMetrics<S> {
@@ -2608,7 +2609,7 @@ pub struct BakerCommodityFinancializationMetrics<S> {
 }
 
 /// Evaluates the Baker (2021) commodity financialization and risk-sharing futures model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_baker_financialization_commodity_futures<S: Real>(
     spec: &BakerCommodityFinancializationSpec<S>,
 ) -> BakerCommodityFinancializationMetrics<S> {

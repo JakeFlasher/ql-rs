@@ -177,3 +177,587 @@ fn aggregate_overflow_is_typed_and_does_not_replace_valid_cache_entries() {
     assert!(matches!(error, PortfolioError::Numerical(_)));
     assert_eq!(dag.cached_trade_valuation(6), Some(&cached));
 }
+
+mod frontier_fixture {
+    use ccb::*;
+    pub(super) fn d(month: u8, day: u8) -> Date {
+        Date::from_ymd(2024, month, day).unwrap()
+    }
+
+    pub(super) fn spec(face: f64) -> ConvertibleBondSpec {
+        ConvertibleBondSpec {
+            schema_version: CbSchemaVersion::default(),
+            id: InstrumentId::new(format!("frontier-{face}")).unwrap(),
+            venue: Venue::Sse,
+            currency: Currency::Cny,
+            instrument_class: InstrumentClass::PublicOffering,
+            credit_support: CreditSupport::default(),
+            transfer_restrictions: Default::default(),
+            conversion_settlement: ConversionSettlementTerms::default(),
+            face_per_unit: face,
+            issue_date: d(1, 2),
+            accrual_start_date: None,
+            listing_date: d(1, 3),
+            maturity_date: d(4, 3),
+            coupons: vec![],
+            conversion: ConversionTerms {
+                exchangeable_dividend_rule: Default::default(),
+                window_start: d(1, 3),
+                window_end: d(4, 3),
+                initial_ratio: face / 10.0,
+                initial_price: 10.0,
+                minimum_units: 1.0,
+                fractional_cash_in_lieu: true,
+                settlement_lag_days: 0,
+                accrued_interest: false,
+                mandatory_conversion_date: None,
+                suspension_windows: vec![],
+            },
+            issuer_calls: vec![],
+            holder_puts: vec![],
+            resets: vec![],
+            make_whole: None,
+            corporate_actions: vec![],
+            default_terms: DefaultTerms::default(),
+            maturity_redemption_pct: 106.0,
+            final_coupon_included_in_redemption: false,
+        }
+    }
+
+    pub(super) fn resolve(s: ConvertibleBondSpec) -> ResolvedConvertibleBond {
+        resolve_contract(
+            s.validate().unwrap(),
+            &ChinaExchangeCalendar::sse_2024().unwrap(),
+            d(1, 3),
+            None,
+        )
+        .unwrap()
+    }
+
+    pub(super) fn market(
+        spot: f64,
+        vol: f64,
+        r: f64,
+        q: f64,
+        hazard: f64,
+    ) -> ConvertibleMarketSnapshot {
+        ConvertibleMarketSnapshot::try_new(
+            d(1, 3),
+            Venue::Sse,
+            Currency::Cny,
+            DiscountCurveSnapshot {
+                reference_date: d(1, 3),
+                times: vec![0.25, 1.0, 2.0],
+                discounts: vec![(-r * 0.25).exp(), (-r).exp(), (-2.0 * r).exp()],
+                extrapolation: CurveExtrapolation::FlatForward,
+            },
+            Some(CreditCurveSnapshot {
+                reference_date: d(1, 3),
+                pillar_times: vec![1.0, 2.0],
+                hazard_rates: vec![hazard, hazard],
+                recovery_rate: 0.4,
+                extrapolation: CurveExtrapolation::FlatForward,
+            }),
+            Some(EquityVolSnapshot {
+                valuation_date: d(1, 3),
+                spot,
+                flat_volatility: vol,
+                min_time: 0.0,
+                max_time: 2.0,
+            }),
+            spot,
+            vec![],
+            Some(CurveSnapshot {
+                times: vec![1.0],
+                values: vec![q],
+                extrapolation: CurveExtrapolation::FlatForward,
+            }),
+            None,
+        )
+        .unwrap()
+    }
+}
+
+fn cb_request() -> ccb::CbPricingRequest {
+    ccb::CbPricingRequest {
+        model: ccb::CbModel::TfLattice(ccb::TfLatticeConfig {
+            include_convergence: false,
+            future_trigger_mode: ccb::FutureTriggerMode::FrozenTriggerStatus,
+            steps_per_year: 80,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn zero_net_face_book_retains_cash_pv_and_gross_normalization() {
+    use ql_portfolio::{ResolvedConvertiblePosition as P, evaluate_resolved_convertible_book};
+    let a = frontier_fixture::resolve(frontier_fixture::spec(100.0));
+    let b = frontier_fixture::resolve(frontier_fixture::spec(250.0));
+    let ma = frontier_fixture::market(15.0, 0.0, 0.0, 0.0, 0.0);
+    let mb = frontier_fixture::market(1.0, 0.0, 0.0, 0.0, 0.0);
+    let book = evaluate_resolved_convertible_book(&[
+        P::new(&a, &ma, cb_request(), 100.0),
+        P::new(&b, &mb, cb_request(), -100.0),
+    ])
+    .unwrap();
+    assert_eq!(book.net_face_notional, 0.0);
+    assert_eq!(book.signed_face_notional, book.net_face_notional);
+    assert_eq!(book.gross_face_notional, 200.0);
+    assert!(book.total_cash_pv > 40.0);
+    assert_eq!(book.per_100(book.total_cash_pv), book.total_cash_pv / 2.0);
+    assert_eq!(book.cash_pv, book.total_cash_pv);
+}
+
+#[test]
+fn frontier_preserves_typed_matched_baselines_face_scaling_and_signed_basis() {
+    use ql_portfolio::*;
+    let small = frontier_fixture::resolve(frontier_fixture::spec(100.0));
+    let large = frontier_fixture::resolve(frontier_fixture::spec(250.0));
+    let market = frontier_fixture::market(12.0, 0.3, 0.02, 0.01, 0.02);
+    let dilution = ccb::DilutionSmallBalanceConfig {
+        balance_buckets: 3,
+        tree_steps: 8,
+        small_balance_threshold: 0.0,
+        attrition_intensity: 0.0,
+        ..Default::default()
+    };
+    let limits = ccb::PriceLimitCbConfig {
+        spot_nodes: 41,
+        quadrature_nodes: 7,
+        board_limit: ccb::BoardPriceLimit::StarChiNext20Pct,
+        ..Default::default()
+    };
+    let bps = ccb::BpsResetTrapConfig {
+        spot_nodes: 41,
+        steps_per_year: 20,
+        ..Default::default()
+    };
+    let governance = ccb::CbGovernanceGameConfig {
+        allow_discretionary_reset: false,
+        allow_call_waiver: false,
+        ..Default::default()
+    };
+    for spec in [
+        ConvertiblePositionFrontierSpec::DilutionSmallBalance(&dilution),
+        ConvertiblePositionFrontierSpec::DailyPriceLimits(&limits),
+        ConvertiblePositionFrontierSpec::BpsResetTrap(&bps),
+        ConvertiblePositionFrontierSpec::GovernanceGame(&governance),
+    ] {
+        let positions = [
+            ResolvedConvertiblePosition::new(&small, &market, cb_request(), 200.0),
+            ResolvedConvertiblePosition::new(&large, &market, cb_request(), -200.0),
+        ];
+        let result =
+            evaluate_resolved_convertible_book_with_frontier(&positions, &[Some(spec); 2], None)
+                .unwrap();
+        let a = result.frontier[0].as_ref().unwrap();
+        let b = result.frontier[1].as_ref().unwrap();
+        assert!(a.report.is_ok(), "{:?}", a.report);
+        assert!(b.report.is_ok(), "{:?}", b.report);
+        let ca = a.comparison.as_ref().unwrap();
+        let cb = b.comparison.as_ref().unwrap();
+        assert!((ca.feature_unit_cash / 100.0 - cb.feature_unit_cash / 250.0).abs() < 1e-9);
+        assert!((ca.signed_cash_basis + cb.signed_cash_basis).abs() < 1e-8);
+        assert_eq!(
+            ca.signed_cash_basis,
+            2.0 * (ca.feature_unit_cash - ca.baseline_unit_cash)
+        );
+        assert_eq!(
+            ca.canonical_unit_cash,
+            result.book.positions[0].report.model_price
+        );
+        match a.report.as_ref().unwrap() {
+            ConvertibleFrontierReport::DilutionSmallBalance { result, .. } => {
+                assert_eq!(ca.feature_unit_cash, result.diluted_cb_price);
+                assert_eq!(ca.baseline_unit_cash, result.undiluted_cb_price);
+                // No historical dilution, attrition, or small-balance call.
+                assert_eq!(result.dilution_haircut, 0.0);
+                assert_eq!(result.small_balance_call_haircut, 0.0);
+            }
+            ConvertibleFrontierReport::DailyPriceLimits { config, result } => {
+                assert_eq!(config.board_limit, ccb::BoardPriceLimit::StarChiNext20Pct);
+                assert_eq!(ca.signed_cash_basis, 2.0 * result.price_limit_basis);
+            }
+            ConvertibleFrontierReport::BpsResetTrap { result, .. } => {
+                assert_eq!(ca.feature_unit_cash, result.bps_constrained_price);
+                assert_eq!(ca.signed_cash_basis, -2.0 * result.reset_trap_value_loss);
+                assert_eq!(result.bps_constrained_price, result.no_reset_price);
+            }
+            ConvertibleFrontierReport::GovernanceGame {
+                result, reference, ..
+            } => {
+                assert_eq!(
+                    a.state_mode,
+                    ConvertibleFrontierStateMode::ExactGovernanceState
+                );
+                assert_eq!(
+                    result.holder_cb_value,
+                    reference.as_ref().unwrap().total_price
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn frontier_count_closure_and_unsupported_notice_are_not_hidden() {
+    use ql_portfolio::*;
+    let mut spec = frontier_fixture::spec(100.0);
+    spec.issuer_calls.push(ccb::IssuerCallWindow {
+        start_date: spec.conversion.window_start,
+        end_date: spec.maturity_date,
+        price: 100.0,
+        notice_days: 0,
+        hard_protection_until: None,
+        clean_price: true,
+        call_waivers: vec![],
+        trigger: Some(ccb::TriggerRule {
+            threshold: 1.3,
+            required_days: 15,
+            window_days: 30,
+            ..Default::default()
+        }),
+    });
+    let market = frontier_fixture::market(10.0, 0.3, 0.02, 0.0, 0.02);
+    let config = ccb::PriceLimitCbConfig {
+        spot_nodes: 21,
+        quadrature_nodes: 5,
+        ..Default::default()
+    };
+    for notice in [0, 2] {
+        spec.issuer_calls[0].notice_days = notice;
+        let contract = frontier_fixture::resolve(spec.clone());
+        let mut request = cb_request();
+        request.model = ccb::CbModel::Lsmc(ccb::LsmcConfig {
+            num_paths: 128,
+            steps_per_year: 80,
+            enable_extended_clauses: true,
+            ..Default::default()
+        });
+        let result = evaluate_resolved_convertible_book_with_frontier(
+            &[ResolvedConvertiblePosition::new(
+                &contract, &market, request, 100.0,
+            )],
+            &[Some(ConvertiblePositionFrontierSpec::DailyPriceLimits(
+                &config,
+            ))],
+            None,
+        )
+        .unwrap();
+        let frontier = result.frontier[0].as_ref().unwrap();
+        assert_eq!(
+            frontier.state_mode,
+            ConvertibleFrontierStateMode::ExchangeableCountClosure
+        );
+        if notice == 0 {
+            assert!(frontier.report.is_ok(), "{:?}", frontier.report);
+        } else {
+            assert!(frontier.report.is_err());
+            assert!(frontier.comparison.is_none());
+        }
+    }
+}
+
+fn panel_quote(target: f64, convention: ccb::QuoteConvention) -> ccb::CalibrationQuote {
+    ccb::CalibrationQuote {
+        target,
+        convention,
+        bid: None,
+        ask: None,
+        weight: 1.0,
+        stale: false,
+        limit_hit: false,
+    }
+}
+
+#[test]
+fn panel_fit_reprices_book_and_native_quote_risk_matches_bump_and_refit() {
+    use ql_portfolio::*;
+    let a = frontier_fixture::resolve(frontier_fixture::spec(100.0));
+    let b = frontier_fixture::resolve(frontier_fixture::spec(250.0));
+    let ma = frontier_fixture::market(9.0, 0.3, 0.02, 0.0, 0.03);
+    let mb = frontier_fixture::market(10.5, 0.3, 0.02, 0.0, 0.03);
+    let positions = [
+        ResolvedConvertiblePosition::new(&a, &ma, cb_request(), 200.0),
+        ResolvedConvertiblePosition::new(&b, &mb, cb_request(), -100.0),
+    ];
+    let target_market = ccb::apply_oas_shift(&mb, 0.007, ccb::OasShiftMode::CreditOnly)
+        .with_parallel_vol_shift(0.025)
+        .unwrap();
+    let price = ccb::try_price_cb(&b, &target_market, &cb_request())
+        .unwrap()
+        .model_price
+        / 2.5;
+    let rows = [
+        ccb::CbPanelObservationRow {
+            contract: &a,
+            market: &ma,
+            quote: panel_quote(0.007, ccb::QuoteConvention::Oas),
+            quote_scale: 0.01,
+        },
+        ccb::CbPanelObservationRow {
+            contract: &b,
+            market: &mb,
+            quote: panel_quote(price, ccb::QuoteConvention::DirtyPrice),
+            quote_scale: 1.0,
+        },
+    ];
+    let config = ccb::CbPanelCalibrationConfig {
+        model: cb_request().model,
+        tolerance: 1e-8,
+        ..Default::default()
+    };
+    let evaluate = |rows: &[ccb::CbPanelObservationRow<'_>],
+                    config: &ccb::CbPanelCalibrationConfig| {
+        evaluate_resolved_convertible_book_with_frontier(
+            &positions,
+            &[],
+            Some(ConvertiblePanelCalibrationSpec { rows, config }),
+        )
+        .unwrap()
+    };
+    let result = evaluate(&rows, &config);
+    let fit = result.calibration.as_ref().unwrap();
+    assert!(fit.report.converged, "{:?}", fit.report);
+    assert_eq!(fit.report.data_jacobian_rank, 2);
+    assert!((fit.report.oas_shift - 0.007).abs() < 1e-7);
+    assert!((fit.report.volatility_shift - 0.025).abs() < 1e-6);
+    let shifted: Vec<_> = positions
+        .iter()
+        .map(|p| {
+            ccb::apply_oas_shift(
+                p.market,
+                fit.report.oas_shift,
+                ccb::OasShiftMode::CreditOnly,
+            )
+            .with_parallel_vol_shift(fit.report.volatility_shift)
+            .unwrap()
+        })
+        .collect();
+    let direct = evaluate_resolved_convertible_book(
+        &positions
+            .iter()
+            .zip(&shifted)
+            .map(|(p, m)| ResolvedConvertiblePosition { market: m, ..*p })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert_eq!(result.book, direct);
+    let risks = fit.native_quote_cash_sensitivities.as_ref().unwrap();
+    for (i, bump) in [1e-5, 1e-3].into_iter().enumerate() {
+        let mut up = rows;
+        let mut down = rows;
+        up[i].quote.target += bump;
+        down[i].quote.target -= bump;
+        let fd = (evaluate(&up, &config).book.total_cash_pv
+            - evaluate(&down, &config).book.total_cash_pv)
+            / (2.0 * bump);
+        assert!(
+            (risks[i] - fd).abs() < 0.03 * fd.abs().max(1.0),
+            "{} vs {fd}",
+            risks[i]
+        );
+    }
+    let reverse = evaluate(&[rows[1], rows[0]], &config);
+    assert_eq!(reverse.book, result.book);
+    assert_eq!(
+        reverse.calibration.as_ref().unwrap().row_ids,
+        [b.spec.spec.id.clone(), a.spec.spec.id.clone()]
+    );
+    let incomplete = evaluate(
+        &rows,
+        &ccb::CbPanelCalibrationConfig {
+            max_iterations: 1,
+            tolerance: 1e-14,
+            ..config
+        },
+    );
+    assert!(!incomplete.calibration.as_ref().unwrap().report.converged);
+    assert!(
+        incomplete
+            .calibration
+            .as_ref()
+            .unwrap()
+            .native_quote_cash_sensitivities
+            .is_none()
+    );
+}
+
+#[test]
+fn indexed_dag_preserves_first_duplicate_and_caller_order() {
+    let mut dag = PortfolioDag::new();
+    let error = dag
+        .try_evaluate_portfolio_typed(&[trade(9), trade(2), trade(9), trade(2)], &market())
+        .unwrap_err();
+    assert_eq!(error, PortfolioError::DuplicateTradeId(9));
+    let trades = [trade(9), trade(2), trade(7)];
+    let result = dag
+        .try_evaluate_portfolio_typed(&trades, &market())
+        .unwrap();
+    let reversed = dag
+        .try_evaluate_portfolio_typed(
+            &[trades[2].clone(), trades[0].clone(), trades[1].clone()],
+            &market(),
+        )
+        .unwrap();
+    assert_eq!(reversed.trade_recomputes, 0);
+    assert_eq!(result.total_npv, reversed.total_npv);
+}
+
+#[test]
+fn frontier_small_balance_threshold_is_strict_and_daily_law_is_explicit() {
+    use ql_portfolio::*;
+    let mut spec = frontier_fixture::spec(100.0);
+    spec.issuer_calls.push(ccb::IssuerCallWindow {
+        start_date: frontier_fixture::d(1, 3),
+        end_date: frontier_fixture::d(1, 3),
+        price: 100.0,
+        notice_days: 0,
+        hard_protection_until: None,
+        clean_price: true,
+        call_waivers: vec![],
+        trigger: Some(ccb::TriggerRule {
+            threshold: 1.3,
+            ..Default::default()
+        }),
+    });
+    let contract = frontier_fixture::resolve(spec);
+    let market = frontier_fixture::market(12.0, 0.9, 0.02, 0.0, 0.0);
+    let positions = [ResolvedConvertiblePosition::new(
+        &contract,
+        &market,
+        cb_request(),
+        -200.0,
+    )];
+    for remaining in [30_000_000.0_f64, 30_000_000.0_f64.next_down()] {
+        let cfg = ccb::DilutionSmallBalanceConfig {
+            existing_shares: 1e26,
+            current_remaining_notional: remaining,
+            small_balance_threshold: 30_000_000.0,
+            attrition_intensity: 0.0,
+            balance_buckets: 3,
+            tree_steps: 8,
+            ..Default::default()
+        };
+        let output = evaluate_resolved_convertible_book_with_frontier(
+            &positions,
+            &[Some(ConvertiblePositionFrontierSpec::DilutionSmallBalance(
+                &cfg,
+            ))],
+            None,
+        )
+        .unwrap();
+        let frontier = output.frontier[0].as_ref().unwrap();
+        let ConvertibleFrontierReport::DilutionSmallBalance { result, .. } =
+            frontier.report.as_ref().unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            result.small_balance_already_active,
+            remaining < cfg.small_balance_threshold
+        );
+        assert!(
+            (frontier.comparison.as_ref().unwrap().signed_cash_basis
+                - 2.0 * (result.dilution_haircut + result.small_balance_call_haircut))
+                .abs()
+                < 1e-10
+        );
+    }
+    let mut masses = Vec::new();
+    for board_limit in [
+        ccb::BoardPriceLimit::MainBoard10Pct,
+        ccb::BoardPriceLimit::StarChiNext20Pct,
+    ] {
+        let cfg = ccb::PriceLimitCbConfig {
+            board_limit,
+            spot_nodes: 41,
+            quadrature_nodes: 7,
+            ..Default::default()
+        };
+        let output = evaluate_resolved_convertible_book_with_frontier(
+            &positions,
+            &[Some(ConvertiblePositionFrontierSpec::DailyPriceLimits(
+                &cfg,
+            ))],
+            None,
+        )
+        .unwrap();
+        let frontier = output.frontier[0].as_ref().unwrap();
+        let ConvertibleFrontierReport::DailyPriceLimits { config, result } =
+            frontier.report.as_ref().unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(config.board_limit, board_limit);
+        masses.push(result.daily_limit_up_prob);
+    }
+    assert!(masses[0] > masses[1]);
+}
+
+#[test]
+fn panel_rank_bounds_and_nonconvergence_do_not_masquerade_as_usable_quote_risk() {
+    use ql_portfolio::*;
+    let contract = frontier_fixture::resolve(frontier_fixture::spec(100.0));
+    let market = frontier_fixture::market(10.0, 0.3, 0.02, 0.0, 0.02);
+    let positions = [ResolvedConvertiblePosition::new(
+        &contract,
+        &market,
+        cb_request(),
+        100.0,
+    )];
+    let mut rows = [ccb::CbPanelObservationRow {
+        contract: &contract,
+        market: &market,
+        quote: panel_quote(0.0, ccb::QuoteConvention::Oas),
+        quote_scale: 1.0,
+    }; 2];
+    let mut config = ccb::CbPanelCalibrationConfig {
+        model: cb_request().model,
+        ..Default::default()
+    };
+    assert!(
+        evaluate_resolved_convertible_book_with_frontier(
+            &positions,
+            &[],
+            Some(ConvertiblePanelCalibrationSpec {
+                rows: &rows,
+                config: &config
+            })
+        )
+        .is_err()
+    );
+    config.prior_weight = 1.0;
+    config.huber_delta = Some(1.0);
+    let output = evaluate_resolved_convertible_book_with_frontier(
+        &positions,
+        &[],
+        Some(ConvertiblePanelCalibrationSpec {
+            rows: &rows,
+            config: &config,
+        }),
+    )
+    .unwrap();
+    let fit = output.calibration.unwrap();
+    assert_eq!(fit.report.data_jacobian_rank, 1);
+    assert!(fit.report.converged);
+    assert!(fit.native_quote_cash_sensitivities.is_some());
+    for row in &mut rows {
+        row.quote.target = -0.1;
+    }
+    let output = evaluate_resolved_convertible_book_with_frontier(
+        &positions,
+        &[],
+        Some(ConvertiblePanelCalibrationSpec {
+            rows: &rows,
+            config: &config,
+        }),
+    )
+    .unwrap();
+    let fit = output.calibration.unwrap();
+    assert!(fit.report.converged);
+    assert!(fit.quote_risk_status.starts_with("constrained branch"));
+    assert!(fit.native_quote_cash_sensitivities.is_none());
+}

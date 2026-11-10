@@ -296,7 +296,6 @@ fn apply_two_factor_event_projection(
     rf: f64,
     borrow: f64,
     base_sigma: f64,
-    face: f64,
     terminal: bool,
     trigger_mode: FutureTriggerMode,
 ) -> Result<(), CbPricingError> {
@@ -478,8 +477,13 @@ fn apply_two_factor_event_projection(
                         }
                     }
                     EventKind::CorporateAction(action) => {
-                        let (adjusted_spot, adjusted_ratio) =
-                            adjusted_equity_terms(&contract.spec, ratio_before, spot_i, action);
+                        let (adjusted_spot, adjusted_ratio) = adjusted_equity_terms(
+                            &contract.spec,
+                            current_conversion_price_before,
+                            ratio_before,
+                            spot_i,
+                            action,
+                        );
                         let transformed =
                             diluted(adjusted_ratio) * adjusted_spot + event.cash_amount;
                         if conversion_available && transformed > value {
@@ -497,7 +501,9 @@ fn apply_two_factor_event_projection(
                                 trigger_mode,
                             ));
                             if activation > 0.0 {
-                                let transformed = diluted(face / *price) * spot_i;
+                                let transformed = diluted(
+                                    ratio_before * (current_conversion_price_before / *price),
+                                ) * spot_i;
                                 if transformed > value {
                                     let reset_val = smooth_max(value, transformed, 1e-5);
                                     value = activation * reset_val + (1.0 - activation) * value;
@@ -563,6 +569,7 @@ fn two_factor_core_price(
     market: &ConvertibleMarketSnapshot,
     config: &TwoFactorCbConfig,
 ) -> Result<(CbPriceReport, f64, f64), CbPricingError> {
+    market.validate_for_pricing()?;
     if market.valuation_date != contract.valuation_date
         || market.venue != contract.spec.spec.venue
         || market.currency != contract.spec.spec.currency
@@ -661,7 +668,6 @@ fn two_factor_core_price(
         &rate_upper,
     )?;
     let diluted = |ratio: f64| diluted_conversion_ratio(ratio, config.dilution.as_ref());
-    let face = contract.spec.spec.face_per_unit;
     let terminal_date = contract.event_grid.dates.last().copied();
     let terminal_cash = terminal_date
         .map(|date| {
@@ -755,7 +761,6 @@ fn two_factor_core_price(
             terminal_rf,
             terminal_borrow,
             base_sigma,
-            face,
             true,
             FutureTriggerMode::ImpliedBarrierApproximation,
         )?;
@@ -1027,7 +1032,6 @@ fn two_factor_core_price(
             shifts[step],
             borrow,
             base_sigma,
-            face,
             false,
             FutureTriggerMode::ImpliedBarrierApproximation,
         )?;
@@ -1078,6 +1082,15 @@ fn two_factor_core_price(
         diagnostics,
     };
     Ok((report, grid[0], *grid.last().unwrap_or(&grid[0])))
+}
+
+pub(crate) fn price_two_factor_cb_only(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &TwoFactorCbConfig,
+) -> Result<CbPriceReport, CbPricingError> {
+    validate_two_factor_config(config)?;
+    Ok(two_factor_core_price(contract, market, config)?.0)
 }
 
 /// Price a convertible with a two-factor equity/short-rate/credit coupling.
@@ -1627,24 +1640,39 @@ pub struct AfvPdeIftGreeksReport {
 }
 
 /// Tangents to the discrete AFV equations. Rate and credit sensitivities are
-/// per unit parallel shift; delta is with respect to effective parity spot.
+/// per unit parallel shift; delta and gamma are in market.spot coordinates.
+/// Vega differentiates the base flat volatility, holding smile parameters fixed.
 pub fn price_afv_pde_with_ift_greeks(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
     config: &AfvPdeConfig,
     request: &DiagnosticsRequest,
 ) -> Result<AfvPdeIftGreeksReport, CbPricingError> {
-    Ok(price_afv_pde_with_ift_greeks_and_bond_vega(contract, market, config, request)?.0)
+    Ok(price_afv_pde_with_ift_seed(contract, market, config, request, false)?.0)
 }
 
+/// Desk/calibration vega shifts the active smile along with the flat backbone.
 pub(crate) fn price_afv_pde_with_ift_greeks_and_bond_vega(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
     config: &AfvPdeConfig,
     request: &DiagnosticsRequest,
 ) -> Result<(AfvPdeIftGreeksReport, f64, usize), CbPricingError> {
+    price_afv_pde_with_ift_seed(contract, market, config, request, true)
+}
+
+fn price_afv_pde_with_ift_seed(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &AfvPdeConfig,
+    request: &DiagnosticsRequest,
+    parallel_smile_vega: bool,
+) -> Result<(AfvPdeIftGreeksReport, f64, usize), CbPricingError> {
     let mut solve_count = 0;
-    let mut derivatives = ([0.0; 5], [0.0; 4], 0.0);
+    let mut output = IftOutput {
+        derivatives: ([0.0; 5], [0.0; 4], 0.0),
+        parallel_smile_vega,
+    };
     let pde_result = price_afv_pde_core(
         contract,
         market,
@@ -1652,10 +1680,14 @@ pub(crate) fn price_afv_pde_with_ift_greeks_and_bond_vega(
         request,
         None,
         None,
-        Some(&mut derivatives),
+        Some(&mut output),
         &mut solve_count,
     )?;
-    let (v, b, gamma) = derivatives;
+    let (mut v, mut b, mut gamma) = output.derivatives;
+    let spot_multiplier = market.effective_spot() / market.spot;
+    v[0] *= spot_multiplier;
+    b[0] *= spot_multiplier;
+    gamma *= spot_multiplier * spot_multiplier;
     if v.iter()
         .chain(b.iter())
         .chain(std::iter::once(&gamma))
@@ -1901,6 +1933,11 @@ pub(crate) fn price_afv_pde_with_solve_count(
 
 type IftDerivatives = ([f64; 5], [f64; 4], f64);
 
+struct IftOutput {
+    derivatives: IftDerivatives,
+    parallel_smile_vega: bool,
+}
+
 fn price_afv_pde_core(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -1908,9 +1945,10 @@ fn price_afv_pde_core(
     request: &DiagnosticsRequest,
     custom_log_grid: Option<&[f64]>,
     local_variance: Option<&LocalVarianceGrid>,
-    mut ift_output: Option<&mut IftDerivatives>,
+    mut ift_output: Option<&mut IftOutput>,
     solve_count: &mut usize,
 ) -> Result<AfvPdeResult, CbPricingError> {
+    market.validate_for_pricing()?;
     *solve_count += 1;
     if let Some(terms) = config.mandatory_terms.as_ref() {
         terms.validate()?;
@@ -2198,6 +2236,13 @@ fn price_afv_pde_core(
     let inv_dx2 = inv_dx * inv_dx;
     let inv_2dx = 0.5 * inv_dx;
     let times = pde_time_grid(contract, market, maturity, nt);
+    if m.checked_mul(times.len().saturating_sub(1))
+        .is_none_or(|cells| cells > config.max_working_cells)
+    {
+        return Err(CbPricingError::ResourceLimit(
+            "event-enriched PDE grid exceeds max_working_cells".into(),
+        ));
+    }
     let dt_values = times
         .windows(2)
         .map(|window| (window[1] - window[0]).max(1e-12))
@@ -2215,7 +2260,6 @@ fn price_afv_pde_core(
         }
     }
     let diluted = |ratio: f64| diluted_conversion_ratio(ratio, config.dilution.as_ref());
-    let face = contract.spec.spec.face_per_unit;
     let terminal_date = contract.event_grid.dates.last().copied();
     let terminal_cash = terminal_date
         .map(|date| {
@@ -2488,8 +2532,13 @@ fn price_afv_pde_core(
                         bond = 0.0;
                     }
                     EventKind::CorporateAction(action) => {
-                        let (adjusted_spot, adjusted_ratio) =
-                            adjusted_equity_terms(&contract.spec, ratio_before, spots[i], action);
+                        let (adjusted_spot, adjusted_ratio) = adjusted_equity_terms(
+                            &contract.spec,
+                            current_conversion_price_before,
+                            ratio_before,
+                            spots[i],
+                            action,
+                        );
                         let transformed =
                             diluted(adjusted_ratio) * adjusted_spot + event.cash_amount;
                         if conversion_available && transformed > value {
@@ -2523,7 +2572,9 @@ fn price_afv_pde_core(
                             ))
                         };
                         if conversion_available && activation > 0.0 {
-                            let transformed = diluted(face / *price) * spots[i];
+                            let transformed =
+                                diluted(ratio_before * (current_conversion_price_before / *price))
+                                    * spots[i];
                             if transformed > value {
                                 let reset_val =
                                     smooth_max(value, transformed, config.smoothing_width);
@@ -2553,14 +2604,17 @@ fn price_afv_pde_core(
             bond_values[i] = bond.clamp(0.0, values[i]);
         }
     }
-    let ift_model = ift::Model {
+    let ift_model = ift::Model::new(
         contract,
         market,
         config,
         base_sigma,
         effective_spot,
-        node_local: use_node_local_operator,
-    };
+        use_node_local_operator,
+        ift_output
+            .as_ref()
+            .is_some_and(|output| output.parallel_smile_vega),
+    );
     let mut tangents = if ift_output.is_some() {
         let rf = market.instantaneous_rate((maturity - 1.0 / 365.0).max(0.0), maturity);
         let borrow = market.borrow_rate(maturity).unwrap_or(0.0)
@@ -3000,8 +3054,13 @@ fn price_afv_pde_core(
                         }
                     }
                     EventKind::CorporateAction(action) => {
-                        let (adjusted_spot, adjusted_ratio) =
-                            adjusted_equity_terms(&contract.spec, ratio_before, spots[i], action);
+                        let (adjusted_spot, adjusted_ratio) = adjusted_equity_terms(
+                            &contract.spec,
+                            current_conversion_price_before,
+                            ratio_before,
+                            spots[i],
+                            action,
+                        );
                         let transformed =
                             diluted(adjusted_ratio) * adjusted_spot + event.cash_amount;
                         if conversion_available && transformed > value {
@@ -3038,7 +3097,9 @@ fn price_afv_pde_core(
                                 ))
                             };
                             if activation > 0.0 {
-                                let transformed = diluted(face / *price) * spots[i];
+                                let transformed = diluted(
+                                    ratio_before * (current_conversion_price_before / *price),
+                                ) * spots[i];
                                 if transformed > value {
                                     let reset_val =
                                         smooth_max(value, transformed, config.smoothing_width);
@@ -3141,7 +3202,7 @@ fn price_afv_pde_core(
         let gamma = ((values[mid + 1] - 2.0 * values[mid] + values[mid - 1]) / (dx * dx)
             - (values[mid + 1] - values[mid - 1]) / (2.0 * dx))
             / effective_spot.powi(2);
-        *output = (v, b, gamma);
+        output.derivatives = (v, b, gamma);
     }
     let (total, floor) = custom_log_grid.map_or((values[mid], bond_values[mid]), |grid| {
         (
@@ -3846,6 +3907,16 @@ fn heston_core_price(
     market: &ConvertibleMarketSnapshot,
     config: &HestonCbConfig,
 ) -> Result<(AfvPdeResult, Vec<f64>), CbPricingError> {
+    market.validate_for_pricing()?;
+    if market.valuation_date != contract.valuation_date
+        || market.venue != contract.spec.spec.venue
+        || market.currency != contract.spec.spec.currency
+    {
+        return Err(CbPricingError::InvalidRequest(
+            "market identity must match the resolved contract".into(),
+        ));
+    }
+
     let base_sigma = market
         .equity_surface
         .as_ref()
@@ -3912,7 +3983,6 @@ fn heston_core_price(
     if dt_values.is_empty() {
         return Err(CbPricingError::Solver("empty Heston time grid".into()));
     }
-    let face = contract.spec.spec.face_per_unit;
     let terminal_date = contract.event_grid.dates.last().copied();
     let terminal_cash = terminal_date
         .map(|date| {
@@ -4010,7 +4080,6 @@ fn heston_core_price(
             terminal_rf,
             terminal_borrow,
             sigma_0,
-            face,
             true,
             config.future_trigger_mode,
         )?;
@@ -4254,7 +4323,6 @@ fn heston_core_price(
             rf,
             borrow,
             sigma_0,
-            face,
             false,
             config.future_trigger_mode,
         )?;
@@ -4311,6 +4379,15 @@ fn heston_core_price(
         diagnostics,
     };
     Ok((report, variance_grid))
+}
+
+pub(crate) fn price_heston_cb_only(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &HestonCbConfig,
+) -> Result<AfvPdeResult, CbPricingError> {
+    validate_heston_config(config)?;
+    Ok(heston_core_price(contract, market, config)?.0)
 }
 
 /// Price a convertible with a Heston variance factor and Tsiveriotis--Fernandes
@@ -4547,7 +4624,7 @@ fn coupled_clause_grid(
     market: &ConvertibleMarketSnapshot,
     config: &CoupledClausePdeConfig,
 ) -> Result<CoupledClauseGrid, CbPricingError> {
-    market.validate()?;
+    market.validate_for_pricing()?;
     if config.spot_nodes < 21
         || config.spot_nodes % 2 == 0
         || config.time_steps_per_year < 8
@@ -4785,7 +4862,13 @@ fn coupled_clause_core(
             .fold(principal, |p, (_, fraction)| p * (1.0 - fraction))
     };
     let maturity_principal = principal_before(terminal_date);
-    let ratio = |k| diluted_conversion_ratio(spec.face_per_unit / k, config.dilution.as_ref());
+    let ratio_multiplier = contract.state.conversion_ratio_multiplier();
+    let ratio = |k| {
+        diluted_conversion_ratio(
+            ratio_multiplier * (spec.face_per_unit / k),
+            config.dilution.as_ref(),
+        )
+    };
     let mut v = vec![vec![0.0; m]; layers * states];
     let mut b = vec![vec![terminal_cash; m]; layers * states];
     for l in 0..layers {
@@ -5172,6 +5255,7 @@ fn coupled_clause_core(
                         for i in 0..m {
                             let (spot, adjusted_ratio) = adjusted_equity_terms(
                                 &contract.spec,
+                                strikes[l],
                                 (spec.face_per_unit / strikes[l]).max(1e-12),
                                 spots[i],
                                 &action,

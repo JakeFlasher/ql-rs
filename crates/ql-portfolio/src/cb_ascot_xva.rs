@@ -114,8 +114,8 @@ pub struct AscotXvaReport {
     pub peak_epe: f64,
 }
 
-/// Cash strike convention used for contractual recall settlement.  The
-/// legacy modeled floor remains the default and is intentionally unchanged.
+/// ASCOT exercise strike, independent of the issuer call redemption price.
+/// The modeled floor plus fee retains the legacy arithmetic convention.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AscotStrikeConvention {
     ModeledFloorPlusFee,
@@ -353,253 +353,7 @@ pub fn evaluate_convertible_ascot_xva(
     config: &AscotXvaConfig,
 ) -> Result<AscotXvaReport, AscotXvaError> {
     validate(bond, market, config)?;
-    let n = config.lattice_steps;
-    let dt = bond.maturity / n as f64;
-    let dx = market.volatility * dt.sqrt();
-    let scale = config.notional / bond.face_value;
-    let penalty = bond.face_value * config.recall_penalty_bps * 1e-4;
-    let spread_discount = (-config.asset_swap_spread_bps * 1e-4 * dt).exp();
-    let recovery = bond.face_value * market.issuer_recovery;
-    let discounts: Vec<_> = (0..=n)
-        .map(|i| market.discount_curve.discount_factor(i as f64 * dt))
-        .collect();
-    if discounts.iter().any(|d| !d.is_finite() || *d <= 0.0)
-        || !scale.is_finite()
-        || !penalty.is_finite()
-        || !spread_discount.is_finite()
-    {
-        return Err(AscotXvaError::Numerical(
-            "non-finite discounting or notional scale",
-        ));
-    }
-    let mut probabilities = Vec::with_capacity(n);
-    let mut rates = Vec::with_capacity(n);
-    let mut hazards = Vec::with_capacity(n);
-    for i in 0..n {
-        let rate = -(discounts[i + 1] / discounts[i]).ln() / dt;
-        let probability = if dx == 0.0 {
-            0.5
-        } else {
-            (((rate - market.dividend_yield) * dt).exp() - (-dx).exp()) / (dx.exp() - (-dx).exp())
-        };
-        if !rate.is_finite() || !(0.0..=1.0).contains(&probability) {
-            return Err(AscotXvaError::Numerical(
-                "CRR arbitrage; increase lattice_steps",
-            ));
-        }
-        rates.push(rate);
-        probabilities.push(probability);
-        // Integrate piecewise-constant base hazard exactly across pillar boundaries.
-        let (mut left, right) = (i as f64 * dt, (i + 1) as f64 * dt);
-        let mut hazard_dt = 0.0;
-        while left < right && !market.issuer_hazard_rates.is_empty() {
-            let j = market
-                .issuer_hazard_times
-                .partition_point(|t| *t <= left)
-                .min(market.issuer_hazard_rates.len() - 1);
-            let end = if j + 1 == market.issuer_hazard_rates.len() {
-                right
-            } else {
-                right.min(market.issuer_hazard_times[j])
-            };
-            hazard_dt += market.issuer_hazard_rates[j] * (end - left);
-            left = end;
-        }
-        hazards.push(hazard_dt / dt);
-    }
-    let log_spot = |i: usize, j: usize| {
-        market.spot.ln()
-            + if dx == 0.0 {
-                -discounts[i].ln() - market.dividend_yield * i as f64 * dt
-            } else {
-                (2.0 * j as f64 - i as f64) * dx
-            }
-    };
-    let mut coupons = vec![0.0; n + 1];
-    for (&time, &amount) in bond.coupon_times.iter().zip(bond.coupon_amounts) {
-        coupons[((time / dt).round() as usize).clamp(1, n)] += amount;
-    }
-    let mut values = vec![0.0; n + 1];
-    let mut floors = vec![0.0; n + 1];
-    let mut options = vec![0.0; n + 1];
-    let mut exposure: Vec<Vec<ExposureNode>> = (0..=n)
-        .map(|i| vec![ExposureNode::default(); i + 1])
-        .collect();
-    for i in (0..=n).rev() {
-        let time = i as f64 * dt;
-        let conversion_available =
-            time + 1e-12 >= bond.conversion_start && time <= bond.conversion_end + 1e-12;
-        for j in 0..=i {
-            let stock = log_spot(i, j).exp();
-            let conversion = if conversion_available {
-                bond.conversion_ratio * stock
-            } else {
-                0.0
-            };
-            let (mut value, mut floor, continuation) = if i == n {
-                let cash = bond.redemption_amount + coupons[i];
-                (cash.max(conversion), cash, 0.0)
-            } else {
-                let p = probabilities[i];
-                let expected = |xs: &[f64]| (1.0 - p) * xs[j] + p * xs[j + 1];
-                let h = intensity(
-                    hazards[i],
-                    market.issuer_wwr_elasticity,
-                    market.spot.ln() - log_spot(i, j),
-                )?;
-                let survival = (-h * dt).exp();
-                let default_cash = -(-h * dt).exp_m1() * recovery;
-                let discount = discounts[i + 1] / discounts[i];
-                (
-                    discount * (survival * expected(&values) + default_cash) + coupons[i],
-                    discount * (survival * spread_discount * expected(&floors) + default_cash)
-                        + coupons[i],
-                    discount * survival * expected(&options),
-                )
-            };
-            let mut forced = i == n;
-            let call_price = bond
-                .calls
-                .iter()
-                .filter(|call| {
-                    time + 1e-12 >= call.start
-                        && time <= call.end + 1e-12
-                        && call.trigger_spot.is_none_or(|trigger| stock >= trigger)
-                })
-                .map(|call| call.dirty_price)
-                .reduce(f64::min);
-            if let Some(call_price) = call_price {
-                let ceiling = call_price.max(conversion);
-                if value > ceiling {
-                    value = ceiling;
-                    floor = call_price;
-                    forced = true;
-                }
-            }
-            for put in bond.puts {
-                if time + 1e-12 >= put.start
-                    && time <= put.end + 1e-12
-                    && put.trigger_spot.is_none_or(|trigger| stock <= trigger)
-                    && put.dirty_price > value.max(conversion)
-                {
-                    value = put.dirty_price;
-                    floor = put.dirty_price;
-                    forced = true;
-                }
-            }
-            value = value.max(conversion);
-            let intrinsic = (value - floor - penalty).max(0.0);
-            let option = if forced {
-                intrinsic
-            } else {
-                continuation.max(intrinsic)
-            };
-            // Exercise only on a strict economic gain, not floating-point tie noise.
-            let exercise = intrinsic > continuation + 32.0 * f64::EPSILON * value.abs().max(1.0);
-            if !stock.is_finite()
-                || stock <= 0.0
-                || [value, floor, option].iter().any(|x| !x.is_finite())
-            {
-                return Err(AscotXvaError::Numerical("non-finite lattice value"));
-            }
-            values[j] = value;
-            floors[j] = floor;
-            options[j] = option;
-            exposure[i][j] = ExposureNode {
-                option,
-                terminated: forced || exercise,
-            };
-        }
-    }
-    let (mut alive, mut joint_alive) = (vec![1.0], vec![1.0]);
-    let (mut cva, mut fva, mut peak_epe): (f64, f64, f64) = (0.0, 0.0, 0.0);
-    for i in 0..=n {
-        let (mut next, mut joint_next) = (vec![0.0; i + 2], vec![0.0; i + 2]);
-        let mut epe = 0.0;
-        for j in 0..=i {
-            let node = exposure[i][j];
-            let unsecured = (scale * node.option - config.collateral_threshold).max(0.0);
-            if !unsecured.is_finite() {
-                return Err(AscotXvaError::Numerical("scaled exposure overflow"));
-            }
-            epe += alive[j] * unsecured;
-            // Maturity has no continuation/default interval. The terminal
-            // nodes are marked terminated during rollback, but keeping the
-            // guard here makes the exposure walk robust to future payoff
-            // extensions that add a terminal claim.
-            if i == n || node.terminated {
-                continue;
-            }
-            let log_ratio = market.spot.ln() - log_spot(i, j);
-            let issuer = intensity(hazards[i], market.issuer_wwr_elasticity, log_ratio)?;
-            let counterparty = intensity(
-                config.counterparty_base_hazard,
-                config.counterparty_wwr_elasticity,
-                log_ratio,
-            )?;
-            let total = issuer + counterparty + config.own_base_hazard;
-            if !total.is_finite() || !(rates[i] + total).is_finite() {
-                return Err(AscotXvaError::Numerical("combined intensity overflow"));
-            }
-            let weighted_exposure =
-                discounts[i] * joint_alive[j] * unsecured * annuity(rates[i] + total, dt);
-            cva += weighted_exposure * counterparty * (1.0 - config.counterparty_recovery);
-            fva += weighted_exposure * config.repo_funding_spread_bps * 1e-4;
-            let surviving = alive[j] * (-issuer * dt).exp();
-            let joint_surviving = joint_alive[j] * (-total * dt).exp();
-            for (offset, probability) in [(0, 1.0 - probabilities[i]), (1, probabilities[i])] {
-                next[j + offset] += surviving * probability;
-                joint_next[j + offset] += joint_surviving * probability;
-            }
-        }
-        peak_epe = peak_epe.max(epe);
-        alive = next;
-        joint_alive = joint_next;
-    }
-    let cb_dirty_value = scale * values[0];
-    let asset_swap_floor_value = scale * floors[0];
-    let ascot_option_value = scale * options[0];
-    let basis = cb_dirty_value - (asset_swap_floor_value + ascot_option_value);
-    let decomposition_basis = if basis.abs() <= 64.0 * f64::EPSILON * cb_dirty_value.abs().max(1.0)
-    {
-        0.0
-    } else {
-        basis
-    };
-    let crmw_hedged_net_carry_bps = config.asset_swap_spread_bps
-        - config.repo_funding_spread_bps
-        - config.crmw_protection_fee_bps;
-    let bilateral_xva_adjusted_ascot_value = ascot_option_value - cva - fva;
-    if [
-        cb_dirty_value,
-        asset_swap_floor_value,
-        ascot_option_value,
-        decomposition_basis,
-        cva,
-        fva,
-        peak_epe,
-        crmw_hedged_net_carry_bps,
-        bilateral_xva_adjusted_ascot_value,
-    ]
-    .iter()
-    .any(|x| !x.is_finite())
-    {
-        return Err(AscotXvaError::Numerical(
-            "report or scaled exposure overflow",
-        ));
-    }
-    Ok(AscotXvaReport {
-        cb_dirty_value,
-        asset_swap_floor_value,
-        ascot_option_value,
-        decomposition_basis,
-        cva,
-        dva: 0.0,
-        fva,
-        crmw_hedged_net_carry_bps,
-        bilateral_xva_adjusted_ascot_value,
-        peak_epe,
-    })
+    Ok(deterministic_with_options(bond, market, config, &AscotXvaOptions::default())?.report)
 }
 
 fn validate_options(
@@ -729,8 +483,7 @@ fn contractual_strike(
     }
 }
 
-fn integrated_hazard(market: &AscotMarketSnapshot<'_>, left: f64, right: f64) -> f64 {
-    let interval = right - left;
+fn integrated_hazard(market: &AscotMarketSnapshot<'_>, left: f64, right: f64, dt: f64) -> f64 {
     let mut left = left;
     let mut hazard_dt = 0.0;
     while left < right && !market.issuer_hazard_rates.is_empty() {
@@ -746,7 +499,7 @@ fn integrated_hazard(market: &AscotMarketSnapshot<'_>, left: f64, right: f64) ->
         hazard_dt += market.issuer_hazard_rates[j] * (end - left);
         left = end;
     }
-    hazard_dt / interval.max(1e-300)
+    hazard_dt / dt
 }
 
 #[derive(Clone)]
@@ -757,8 +510,35 @@ struct AscotLatticeState {
     hazards: Vec<f64>,
     rates: Vec<f64>,
     discounts: Vec<f64>,
-    log_spots: Vec<Vec<f64>>,
+    deterministic_log_spots: Vec<f64>,
+    log_initial_spot: f64,
+    dx: f64,
     dt: f64,
+}
+
+impl AscotLatticeState {
+    fn log_spot(&self, i: usize, j: usize) -> f64 {
+        lattice_log_spot(
+            self.log_initial_spot,
+            self.dx,
+            &self.deterministic_log_spots,
+            i,
+            j,
+        )
+    }
+}
+
+fn lattice_log_spot(initial: f64, dx: f64, deterministic: &[f64], i: usize, j: usize) -> f64 {
+    if dx == 0.0 {
+        deterministic[i]
+    } else {
+        initial + (2.0 * j as f64 - i as f64) * dx
+    }
+}
+
+fn branch_probability(probabilities: &[Vec<f64>], i: usize, j: usize) -> f64 {
+    let row = &probabilities[i];
+    row[if row.len() == 1 { 0 } else { j }]
 }
 
 fn deterministic_with_options(
@@ -771,6 +551,7 @@ fn deterministic_with_options(
     let dt = bond.maturity / n as f64;
     let dx = market.volatility * dt.sqrt();
     let scale = config.notional / bond.face_value;
+    let penalty = bond.face_value * config.recall_penalty_bps * 1e-4;
     let spread_discount = (-config.asset_swap_spread_bps * 1e-4 * dt).exp();
     let recovery = bond.face_value * market.issuer_recovery;
     let discounts: Vec<_> = (0..=n)
@@ -778,6 +559,7 @@ fn deterministic_with_options(
         .collect();
     if discounts.iter().any(|d| !d.is_finite() || *d <= 0.0)
         || !scale.is_finite()
+        || !penalty.is_finite()
         || !spread_discount.is_finite()
     {
         return Err(AscotXvaError::Numerical(
@@ -796,13 +578,19 @@ fn deterministic_with_options(
             market,
             i as f64 * dt,
             (i + 1) as f64 * dt,
+            dt,
         ));
     }
-    let mut log_spots: Vec<Vec<f64>> = (0..=n).map(|i| vec![0.0; i + 1]).collect();
-    if dx == 0.0 {
-        log_spots[0][0] = market.spot.ln();
+    let mut deterministic_log_spots = if dx == 0.0 { vec![0.0; n + 1] } else { vec![] };
+    if dx == 0.0 && options.issuer_default_stock_jump_fraction == 0.0 {
+        for i in 0..=n {
+            deterministic_log_spots[i] =
+                market.spot.ln() + (-discounts[i].ln() - market.dividend_yield * i as f64 * dt);
+        }
+    } else if dx == 0.0 {
+        deterministic_log_spots[0] = market.spot.ln();
         for i in 0..n {
-            let spot = log_spots[i][0].exp();
+            let spot = deterministic_log_spots[i].exp();
             let h = intensity(
                 hazards[i],
                 market.issuer_wwr_elasticity,
@@ -817,17 +605,11 @@ fn deterministic_with_options(
                     "non-finite deterministic spot trajectory",
                 ));
             }
-            for j in 0..=i + 1 {
-                log_spots[i + 1][j] = next.ln();
-            }
-        }
-    } else {
-        for i in 0..=n {
-            for j in 0..=i {
-                log_spots[i][j] = market.spot.ln() + (2.0 * j as f64 - i as f64) * dx;
-            }
+            deterministic_log_spots[i + 1] = next.ln();
         }
     }
+    let log_initial_spot = market.spot.ln();
+    let log_spot = |i, j| lattice_log_spot(log_initial_spot, dx, &deterministic_log_spots, i, j);
     let mut coupons = vec![0.0; n + 1];
     for (&time, &amount) in bond.coupon_times.iter().zip(bond.coupon_amounts) {
         coupons[((time / dt).round() as usize).clamp(1, n)] += amount;
@@ -838,22 +620,34 @@ fn deterministic_with_options(
     let mut exposure: Vec<Vec<ExposureNode>> = (0..=n)
         .map(|i| vec![ExposureNode::default(); i + 1])
         .collect();
-    let mut probabilities: Vec<Vec<f64>> = (0..n).map(|i| vec![0.5; i + 1]).collect();
     let eta = options.issuer_default_stock_jump_fraction;
-    let penalty = if matches!(
-        options.strike_convention,
-        AscotStrikeConvention::ModeledFloorPlusFee
-    ) {
-        bond.face_value * config.recall_penalty_bps * 1e-4
-    } else {
-        0.0
-    };
+    let mut probabilities: Vec<Vec<f64>> = Vec::with_capacity(n);
+    for (i, &rate) in rates.iter().enumerate() {
+        let p = if dx == 0.0 {
+            0.5
+        } else {
+            (((rate - market.dividend_yield) * dt).exp() - (-dx).exp()) / (dx.exp() - (-dx).exp())
+        };
+        if eta == 0.0 && !(0.0..=1.0).contains(&p) {
+            return Err(AscotXvaError::Numerical(
+                "CRR arbitrage; increase lattice_steps",
+            ));
+        }
+        probabilities.push(vec![p; if eta == 0.0 || dx == 0.0 { 1 } else { i + 1 }]);
+    }
     for i in (0..=n).rev() {
         let time = i as f64 * dt;
+        let strike = contractual_strike(
+            &options.strike_convention,
+            i,
+            n,
+            bond.maturity,
+            bond.face_value,
+        );
         let conversion_available =
             time + 1e-12 >= bond.conversion_start && time <= bond.conversion_end + 1e-12;
         for j in 0..=i {
-            let stock = log_spots[i][j].exp();
+            let stock = log_spot(i, j).exp();
             let conversion = if conversion_available {
                 bond.conversion_ratio * stock
             } else {
@@ -866,22 +660,23 @@ fn deterministic_with_options(
                 let h = intensity(
                     hazards[i],
                     market.issuer_wwr_elasticity,
-                    market.spot.ln() - log_spots[i][j],
+                    market.spot.ln() - log_spot(i, j),
                 )?;
                 let q = (-h * dt).exp();
-                let denominator = q + (1.0 - q) * (1.0 - eta);
-                let growth = ((rates[i] - market.dividend_yield) * dt).exp() / denominator;
-                let p = if dx == 0.0 {
-                    0.5
+                let p = if eta == 0.0 || dx == 0.0 {
+                    probabilities[i][0]
                 } else {
-                    (growth - (-dx).exp()) / (dx.exp() - (-dx).exp())
+                    let denominator = q + (1.0 - q) * (1.0 - eta);
+                    let growth = ((rates[i] - market.dividend_yield) * dt).exp() / denominator;
+                    let p = (growth - (-dx).exp()) / (dx.exp() - (-dx).exp());
+                    if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                        return Err(AscotXvaError::Numerical(
+                            "CRR arbitrage under issuer default jump; increase lattice_steps",
+                        ));
+                    }
+                    probabilities[i][j] = p;
+                    p
                 };
-                if !p.is_finite() || !(0.0..=1.0).contains(&p) {
-                    return Err(AscotXvaError::Numerical(
-                        "CRR arbitrage under issuer default jump; increase lattice_steps",
-                    ));
-                }
-                probabilities[i][j] = p;
                 let expected = |xs: &[f64]| (1.0 - p) * xs[j] + p * xs[j + 1];
                 let default_cash = -(-h * dt).exp_m1() * recovery;
                 let discount = discounts[i + 1] / discounts[i];
@@ -900,16 +695,7 @@ fn deterministic_with_options(
                         && time <= call.end + 1e-12
                         && call.trigger_spot.is_none_or(|trigger| stock >= trigger)
                 })
-                .map(|call| {
-                    contractual_strike(
-                        &options.strike_convention,
-                        i,
-                        n,
-                        bond.maturity,
-                        bond.face_value,
-                    )
-                    .unwrap_or(call.dirty_price)
-                })
+                .map(|call| call.dirty_price)
                 .reduce(f64::min);
             let mut forced = i == n;
             if let Some(call_price) = call_price {
@@ -932,14 +718,17 @@ fn deterministic_with_options(
                 }
             }
             value = value.max(conversion);
-            let intrinsic = (value - floor - penalty).max(0.0);
+            let intrinsic = match strike {
+                Some(strike) => (value - strike).max(0.0),
+                None => (value - floor - penalty).max(0.0),
+            };
             let option = if forced {
                 intrinsic
             } else {
                 continuation.max(intrinsic)
             };
             let exercise = intrinsic > continuation + 32.0 * f64::EPSILON * value.abs().max(1.0);
-            if [stock, value, floor, option].iter().any(|x| !x.is_finite()) {
+            if stock <= 0.0 || [stock, value, floor, option].iter().any(|x| !x.is_finite()) {
                 return Err(AscotXvaError::Numerical("non-finite lattice value"));
             }
             values[j] = value;
@@ -966,7 +755,7 @@ fn deterministic_with_options(
             if i == n || node.terminated {
                 continue;
             }
-            let log_ratio = market.spot.ln() - log_spots[i][j];
+            let log_ratio = market.spot.ln() - log_spot(i, j);
             let issuer = intensity(hazards[i], market.issuer_wwr_elasticity, log_ratio)?;
             let counterparty = intensity(
                 config.counterparty_base_hazard,
@@ -984,9 +773,8 @@ fn deterministic_with_options(
             let surviving = alive[j] * (-issuer * dt).exp();
             let joint_surviving = joint_alive[j] * (-total * dt).exp();
             if i < n {
-                for (offset, probability) in
-                    [(0, 1.0 - probabilities[i][j]), (1, probabilities[i][j])]
-                {
+                let p = branch_probability(&probabilities, i, j);
+                for (offset, probability) in [(0, 1.0 - p), (1, p)] {
                     next[j + offset] += surviving * probability;
                     joint_next[j + offset] += joint_surviving * probability;
                 }
@@ -1046,7 +834,9 @@ fn deterministic_with_options(
         hazards,
         rates,
         discounts,
-        log_spots,
+        deterministic_log_spots,
+        log_initial_spot,
+        dx,
         dt,
     })
 }
@@ -1081,14 +871,14 @@ fn calibration_shifts(
     let mut y = vec![0.0; path_count];
     let mut cumulative = vec![1.0; path_count];
     let mut shifts = Vec::with_capacity(n);
+    let mut y_step = vec![0.0; path_count];
+    let decay = (-mean_reversion * dt).exp();
+    let shock_scale = log_volatility * ou_variance(mean_reversion, dt).sqrt();
     for step in 0..n {
-        let mut y_step = vec![0.0; path_count];
         for pair in 0..calibration_pairs {
             let z = rng.normal4(pair as u64, step as u32)[0];
-            let variance = ou_variance(mean_reversion, dt);
-            let decay = (-mean_reversion * dt).exp();
-            y_step[2 * pair] = decay * y[2 * pair] + log_volatility * variance.sqrt() * z;
-            y_step[2 * pair + 1] = decay * y[2 * pair + 1] - log_volatility * variance.sqrt() * z;
+            y_step[2 * pair] = decay * y[2 * pair] + shock_scale * z;
+            y_step[2 * pair + 1] = decay * y[2 * pair + 1] - shock_scale * z;
         }
         let target = (-target_hazard * (step + 1) as f64 * dt).exp();
         let f = |a: f64| {
@@ -1112,22 +902,34 @@ fn calibration_shifts(
         for path in 0..y.len() {
             cumulative[path] *= (-a * y[path].exp() * dt).exp();
         }
-        y = y_step;
+        std::mem::swap(&mut y, &mut y_step);
     }
     Ok(shifts)
 }
 
-fn sample_mean_se(values: &[f64]) -> (f64, f64) {
-    if values.is_empty() {
-        return (0.0, 0.0);
+#[derive(Clone, Copy, Default)]
+struct PairMoments {
+    count: usize,
+    mean: f64,
+    m2: f64,
+}
+
+impl PairMoments {
+    fn push(&mut self, value: f64) {
+        self.count += 1;
+        let delta = value - self.mean;
+        self.mean += delta / self.count as f64;
+        self.m2 += delta * (value - self.mean);
     }
-    let mean = values.iter().sum::<f64>() / values.len() as f64;
-    if values.len() <= 1 {
-        return (mean, 0.0);
+
+    fn mean_se(self) -> (f64, f64) {
+        let se = if self.count <= 1 {
+            0.0
+        } else {
+            (self.m2.max(0.0) / (self.count - 1) as f64 / self.count as f64).sqrt()
+        };
+        (self.mean, se)
     }
-    let variance =
-        values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (values.len() - 1) as f64;
-    (mean, (variance / values.len() as f64).sqrt())
 }
 
 fn gaussian_xva_overlay(
@@ -1156,13 +958,15 @@ fn gaussian_xva_overlay(
     }
     let rng = PhiloxRng::new(seed ^ 0x9E37_79B9_7F4A_7C15);
     let independent_scale = (1.0 - latent_correlation * latent_correlation).sqrt();
-    let mut cva_samples = Vec::with_capacity(evaluation_pairs);
-    let mut fva_samples = Vec::with_capacity(evaluation_pairs);
-    let mut combined_samples = Vec::with_capacity(evaluation_pairs);
+    let mut cva_samples = PairMoments::default();
+    let mut fva_samples = PairMoments::default();
+    let mut combined_samples = PairMoments::default();
+    let decay = (-mean_reversion * state.dt).exp();
+    let shock_scale = log_volatility * ou_variance(mean_reversion, state.dt).sqrt();
     for pair in 0..evaluation_pairs {
         let mut outcomes = [(0.0, 0.0, 0.0), (0.0, 0.0, 0.0)];
         for antithetic in 0..2 {
-            let path = (2 * pair + antithetic) as u64;
+            let path = pair as u64;
             let sign = if antithetic == 0 { 1.0 } else { -1.0 };
             let mut y: f64 = 0.0;
             let mut issuer_survival = 1.0;
@@ -1172,41 +976,37 @@ fn gaussian_xva_overlay(
             let mut cva = 0.0;
             let mut fva = 0.0;
             for i in 0..config.lattice_steps {
+                let node = state.exposure[i][j];
+                if node.terminated {
+                    break;
+                }
                 let normal = rng.normal4(path, i as u32);
                 let z_h = sign * normal[0];
                 let z_ind = sign * normal[1];
-                let node = state.exposure[i][j];
-                if !node.terminated {
-                    let log_ratio = market.spot.ln() - state.log_spots[i][j];
-                    let issuer =
-                        intensity(state.hazards[i], market.issuer_wwr_elasticity, log_ratio)?;
-                    let cp = shifts[i] * y.exp();
-                    let total = issuer + cp + config.own_base_hazard;
-                    let unsecured = (config.notional / bond.face_value * node.option
-                        - config.collateral_threshold)
-                        .max(0.0);
-                    let weighted = state.discounts[i]
-                        * issuer_survival
-                        * counterparty_survival
-                        * own_survival
-                        * unsecured
-                        * annuity(state.rates[i] + total, state.dt);
-                    cva += weighted * cp * (1.0 - config.counterparty_recovery);
-                    fva += weighted * config.repo_funding_spread_bps * 1e-4;
-                    issuer_survival *= (-issuer * state.dt).exp();
-                    counterparty_survival *= (-cp * state.dt).exp();
-                    own_survival *= (-config.own_base_hazard * state.dt).exp();
-                    let p = state.probabilities[i][j];
-                    let z_s = latent_correlation * z_h + independent_scale * z_ind;
-                    if norm_cdf(z_s) > 1.0 - p {
-                        j += 1;
-                    }
+                let log_ratio = market.spot.ln() - state.log_spot(i, j);
+                let issuer = intensity(state.hazards[i], market.issuer_wwr_elasticity, log_ratio)?;
+                let cp = shifts[i] * y.exp();
+                let total = issuer + cp + config.own_base_hazard;
+                let unsecured = (config.notional / bond.face_value * node.option
+                    - config.collateral_threshold)
+                    .max(0.0);
+                let weighted = state.discounts[i]
+                    * issuer_survival
+                    * counterparty_survival
+                    * own_survival
+                    * unsecured
+                    * annuity(state.rates[i] + total, state.dt);
+                cva += weighted * cp * (1.0 - config.counterparty_recovery);
+                fva += weighted * config.repo_funding_spread_bps * 1e-4;
+                issuer_survival *= (-issuer * state.dt).exp();
+                counterparty_survival *= (-cp * state.dt).exp();
+                own_survival *= (-config.own_base_hazard * state.dt).exp();
+                let p = branch_probability(&state.probabilities, i, j);
+                let z_s = latent_correlation * z_h + independent_scale * z_ind;
+                if norm_cdf(z_s) > 1.0 - p {
+                    j += 1;
                 }
-                let variance = ou_variance(mean_reversion, state.dt);
-                y = (-mean_reversion * state.dt).exp() * y + log_volatility * variance.sqrt() * z_h;
-                if j > i + 1 {
-                    j = i + 1;
-                }
+                y = decay * y + shock_scale * z_h;
             }
             outcomes[antithetic] = (cva, fva, cva + fva);
         }
@@ -1214,9 +1014,9 @@ fn gaussian_xva_overlay(
         fva_samples.push(0.5 * (outcomes[0].1 + outcomes[1].1));
         combined_samples.push(0.5 * (outcomes[0].2 + outcomes[1].2));
     }
-    let (cva, cva_se) = sample_mean_se(&cva_samples);
-    let (fva, fva_se) = sample_mean_se(&fva_samples);
-    let (combined, combined_se) = sample_mean_se(&combined_samples);
+    let (cva, cva_se) = cva_samples.mean_se();
+    let (fva, fva_se) = fva_samples.mean_se();
+    let (combined, combined_se) = combined_samples.mean_se();
     if [cva, fva, combined, cva_se, fva_se, combined_se]
         .iter()
         .any(|x| !x.is_finite())
@@ -1238,14 +1038,6 @@ pub fn evaluate_convertible_ascot_xva_with_options(
 ) -> Result<AscotXvaEstimate, AscotXvaError> {
     validate(bond, market, config)?;
     validate_options(bond, config, options)?;
-    if options == &AscotXvaOptions::default() {
-        return Ok(AscotXvaEstimate {
-            report: evaluate_convertible_ascot_xva(bond, market, config)?,
-            cva_standard_error: None,
-            fva_standard_error: None,
-            combined_cost_standard_error: None,
-        });
-    }
     let mut state = deterministic_with_options(bond, market, config, options)?;
     let mut cva_se = None;
     let mut fva_se = None;

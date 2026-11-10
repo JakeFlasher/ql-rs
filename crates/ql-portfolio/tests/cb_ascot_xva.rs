@@ -64,6 +64,35 @@ fn legacy_entry_point_matches_default_options_bit_for_bit() {
     .unwrap();
     assert_eq!(legacy, estimate.report);
     assert_eq!(estimate.cva_standard_error, None);
+    // Independent pre-consolidation fixture, including a nonzero unwind fee.
+    let legacy = evaluate_convertible_ascot_xva(
+        &bond(),
+        &market,
+        &AscotXvaConfig {
+            notional: 123_456.0,
+            lattice_steps: 16,
+            recall_penalty_bps: 50.0,
+            repo_funding_spread_bps: 50.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        [
+            legacy.cb_dirty_value,
+            legacy.asset_swap_floor_value,
+            legacy.ascot_option_value,
+            legacy.fva,
+            legacy.peak_epe
+        ],
+        [
+            139348.28070409535,
+            121658.60431175456,
+            17478.95962158831,
+            130.1553422602658,
+            17876.693944936527
+        ]
+    );
 }
 
 #[test]
@@ -844,4 +873,180 @@ fn zero_credit_zero_coupon_ascot_converges_to_black_scholes_call() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn ascot_exercise_strikes_never_override_issuer_calls() {
+    let curve = curve(0.0);
+    let mut market = market(&curve);
+    market.spot = 1.0;
+    market.volatility = 0.0;
+    market.issuer_hazard_rates = &[0.0, 0.0];
+    let call = [AscotExerciseWindow {
+        start: 0.0,
+        end: 0.0,
+        dirty_price: 80.0,
+        trigger_spot: None,
+    }];
+    let config = AscotXvaConfig {
+        lattice_steps: 4,
+        ..Default::default()
+    };
+    for calls in [&[][..], &call[..]] {
+        let bond = ConvertibleAscotXvaSpec {
+            coupon_times: &[],
+            coupon_amounts: &[],
+            calls,
+            ..bond()
+        };
+        let cb = if calls.is_empty() { 100.0 } else { 80.0 };
+        for strike in [0.0, 50.0, 100.0, 150.0] {
+            let result = evaluate_convertible_ascot_xva_with_options(
+                &bond,
+                &market,
+                &config,
+                &AscotXvaOptions {
+                    strike_convention: AscotStrikeConvention::DirtyStrikeSchedule(vec![strike; 5]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(result.cb_dirty_value, cb);
+            assert_eq!(result.ascot_option_value, (cb - strike).max(0.0));
+        }
+    }
+    let no_calls = ConvertibleAscotXvaSpec {
+        coupon_times: &[],
+        coupon_amounts: &[],
+        ..bond()
+    };
+    // A cheap strike only at an intermediate exercise date must also be honored.
+    let result = evaluate_convertible_ascot_xva_with_options(
+        &no_calls,
+        &market,
+        &config,
+        &AscotXvaOptions {
+            strike_convention: AscotStrikeConvention::DirtyStrikeSchedule(vec![
+                150.0, 150.0, 50.0, 150.0, 150.0,
+            ]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(result.cb_dirty_value, 100.0);
+    assert_eq!(result.ascot_option_value, 50.0);
+}
+
+fn gaussian_options(log_volatility: f64, pairs: usize) -> AscotXvaOptions {
+    AscotXvaOptions {
+        counterparty_wwr_model: AscotCounterpartyWwrModel::GaussianCopulaLogOu {
+            latent_correlation: 0.0,
+            mean_reversion: 0.7,
+            log_volatility,
+            calibration_pairs: 32,
+            evaluation_pairs: pairs,
+            seed: 42,
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn gaussian_exposure_termination_is_absorbing_for_call_put_conversion_and_recall() {
+    let curve = curve(0.0);
+    let mut market = market(&curve);
+    market.issuer_hazard_rates = &[0.0, 0.0];
+    let config = AscotXvaConfig {
+        lattice_steps: 12,
+        counterparty_base_hazard: 0.1,
+        repo_funding_spread_bps: 100.0,
+        ..Default::default()
+    };
+    let call = [AscotExerciseWindow {
+        start: 0.0,
+        end: 0.0,
+        dirty_price: 1.0,
+        trigger_spot: None,
+    }];
+    let put = [AscotExerciseWindow {
+        start: 0.0,
+        end: 0.0,
+        dirty_price: 500.0,
+        trigger_spot: None,
+    }];
+    for mode in 0..4 {
+        let mut bond = ConvertibleAscotXvaSpec {
+            coupon_times: &[],
+            coupon_amounts: &[],
+            ..bond()
+        };
+        let mut options = gaussian_options(0.7, 32);
+        options.strike_convention = AscotStrikeConvention::DirtyStrikeSchedule(vec![50.0; 13]);
+        let mut local_market = market;
+        match mode {
+            0 => bond.calls = &call,
+            1 => bond.puts = &put,
+            2 => {
+                local_market.spot = 200.0;
+                local_market.volatility = 0.0;
+                local_market.dividend_yield = 0.5;
+            }
+            _ => {
+                local_market.spot = 1.0;
+                local_market.volatility = 0.0;
+                options.strike_convention = AscotStrikeConvention::DirtyStrikeSchedule(
+                    std::iter::once(0.0)
+                        .chain(std::iter::repeat_n(150.0, 12))
+                        .collect(),
+                );
+            }
+        }
+        let result =
+            evaluate_convertible_ascot_xva_with_options(&bond, &local_market, &config, &options)
+                .unwrap();
+        assert!(result.ascot_option_value > 0.0);
+        assert_eq!(result.cva, 0.0, "termination mode {mode}");
+        assert_eq!(result.fva, 0.0, "termination mode {mode}");
+        assert_eq!(result.combined_cost_standard_error, Some(0.0));
+    }
+}
+
+#[test]
+fn gaussian_pair_legs_share_shocks_and_tend_to_deterministic_exposure() {
+    let curve = curve(0.0);
+    let mut market = market(&curve);
+    market.issuer_hazard_rates = &[0.0, 0.0];
+    market.spot = 100.0;
+    let dt: f64 = 1.0;
+    let up = (market.volatility * dt.sqrt()).exp();
+    // Exactly symmetric branching: a single antithetic pair visits both level-one nodes.
+    market.dividend_yield = -((up + 1.0 / up) / 2.0).ln() / dt;
+    let bond = ConvertibleAscotXvaSpec {
+        coupon_times: &[],
+        coupon_amounts: &[],
+        ..bond()
+    };
+    let config = AscotXvaConfig {
+        lattice_steps: 2,
+        counterparty_base_hazard: 0.03,
+        repo_funding_spread_bps: 100.0,
+        ..Default::default()
+    };
+    let mut options = gaussian_options(1e-12, 1);
+    options.strike_convention = AscotStrikeConvention::DirtyStrikeSchedule(vec![0.0; 3]);
+    let deterministic = evaluate_convertible_ascot_xva_with_options(
+        &bond,
+        &market,
+        &config,
+        &AscotXvaOptions {
+            counterparty_wwr_model: AscotCounterpartyWwrModel::CoxElasticity,
+            ..options.clone()
+        },
+    )
+    .unwrap();
+    let gaussian =
+        evaluate_convertible_ascot_xva_with_options(&bond, &market, &config, &options).unwrap();
+    assert!(deterministic.cva > 0.0);
+    close(gaussian.cva, deterministic.cva, 1e-9);
+    close(gaussian.fva, deterministic.fva, 1e-9);
 }

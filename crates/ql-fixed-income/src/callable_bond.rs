@@ -65,7 +65,14 @@ impl<T: Real> CallableFixedRateBond<T> {
         } else {
             T::zero()
         };
-        (price0, rate, duration)
+        let accrued = ex_coupon_accrued_interest(
+            exercise,
+            self.coupon_times
+                .iter()
+                .enumerate()
+                .map(|(i, &t)| (t, self.coupon_amount(i))),
+        );
+        (price0 - accrued, rate, duration)
     }
     pub fn black_callable_bond_price(&self, rate: T, yield_vol: T) -> T {
         let p0 = self.straight_bond_npv(rate);
@@ -1954,6 +1961,7 @@ pub struct DuffieKrishnamurthySpecialRepoTreasuryAnalytics<T: Real> {
 /// of special repo financing cashflows over the auction cycle $[0, T_{\text{auc}}]$:
 /// $$\Delta P_{\text{OTR}} = 100 \left( s_0 \frac{1 - e^{-(r_{\text{GC}} + \kappa_s)T_{\text{auc}}}}{r_{\text{GC}} + \kappa_s} + \gamma_{\text{short}} q_{\text{short}} \frac{1 - e^{-(r_{\text{GC}} + \tfrac{1}{2}\kappa_s)T_{\text{auc}}}}{r_{\text{GC}} + \tfrac{1}{2}\kappa_s} \right),$$
 /// and the implied yield spread compression $\Delta y_{\text{OTR-OFR}}^{\text{bps}} = 100 \cdot \Delta P_{\text{OTR}} / D_{\text{mod}}$.
+#[inline(always)]
 pub fn evaluate_duffie_krishnamurthy_on_the_run_special_repo_premium<T: Real>(
     spec: &DuffieKrishnamurthySpecialRepoTreasurySpec<T>,
 ) -> DuffieKrishnamurthySpecialRepoTreasuryAnalytics<T> {
@@ -2096,6 +2104,7 @@ pub struct LongstaffMithalNeisCdsBondLiquidityBasisAnalytics<T: Real> {
 /// Evaluates the Longstaff, Mithal & Neis (2005, *JF* 60(5)) decomposition of
 /// corporate bond yield spreads into pure default risk (spanned by CDS spreads),
 /// state/local coupon tax asymmetry, and bond-specific market illiquidity.
+#[inline(always)]
 pub fn evaluate_longstaff_mithal_neis_cds_bond_liquidity_basis<T: Real>(
     spec: &LongstaffMithalNeisCdsBondLiquidityBasisSpec<T>,
 ) -> LongstaffMithalNeisCdsBondLiquidityBasisAnalytics<T> {
@@ -2448,7 +2457,7 @@ pub struct CampbellCoccoMortgageChoiceAnalytics<T: Real> {
 
 /// Evaluates the Campbell & Cocco (2003) FRM vs. ARM household mortgage
 /// welfare and certainty-equivalent spread decomposition.
-#[inline]
+#[inline(always)]
 pub fn evaluate_campbell_cocco_frm_arm_mortgage_welfare_spread<T: Real>(
     spec: &CampbellCoccoMortgageChoiceSpec<T>,
 ) -> CampbellCoccoMortgageChoiceAnalytics<T> {
@@ -2667,7 +2676,7 @@ pub struct HeMilbradtEndogenousBondLiquidityReport<T> {
 }
 
 /// Evaluates the He–Milbradt (2014) endogenous default-liquidity spiral model for corporate bonds.
-#[inline]
+#[inline(always)]
 pub fn evaluate_he_milbradt_endogenous_default_liquidity_spiral<T: Real>(
     cfg: &HeMilbradtEndogenousBondLiquidityConfig<T>,
 ) -> HeMilbradtEndogenousBondLiquidityReport<T> {

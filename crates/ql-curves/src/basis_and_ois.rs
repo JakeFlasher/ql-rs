@@ -1420,6 +1420,7 @@ pub struct KlinglerSyrstadSofrRepoSpecialnessSpikeAnalytics<T: Real> {
 /// (2019, *BIS*) secured reference rate model decomposing SOFR into Treasury
 /// collateral specialness, dealer inventory congestion, quarter-end G-SIB
 /// balance-sheet spikes, and the credit-sensitive funding wedge.
+#[inline(always)]
 pub fn evaluate_klingler_syrstad_sofr_repo_balance_sheet_spike<T: Real>(
     spec: &KlinglerSyrstadSofrRepoSpecialnessSpikeSpec<T>,
 ) -> KlinglerSyrstadSofrRepoSpecialnessSpikeAnalytics<T> {
@@ -1860,7 +1861,7 @@ pub struct BalduzziDasForesiSundaramCentralTendencyAnalytics<T: Real> {
 
 /// Evaluates the Balduzzi–Das–Foresi–Sundaram (1996) three-factor stochastic
 /// central-tendency and stochastic-volatility affine yield curve.
-#[inline]
+#[inline(always)]
 pub fn evaluate_balduzzi_das_foresi_sundaram_central_tendency_yield<T: Real>(
     spec: &BalduzziDasForesiSundaramCentralTendencySpec<T>,
 ) -> BalduzziDasForesiSundaramCentralTendencyAnalytics<T> {
@@ -2293,7 +2294,7 @@ pub struct HuPanWangYieldCurveNoiseReport<T> {
 }
 
 /// Evaluates the Hu–Pan–Wang (2013) Treasury yield-curve noise illiquidity factor model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_hu_pan_wang_treasury_noise_illiquidity_factor<T: Real>(
     cfg: &HuPanWangYieldCurveNoiseConfig<T>,
 ) -> HuPanWangYieldCurveNoiseReport<T> {
@@ -2360,7 +2361,7 @@ pub struct FilipovicTrolleInterbankRiskReport<T> {
 }
 
 /// Evaluates the Filipović–Trolle (2013) interbank risk term-structure decomposition.
-#[inline]
+#[inline(always)]
 pub fn evaluate_filipovic_trolle_interbank_basis_decomposition<T: Real>(
     cfg: &FilipovicTrolleInterbankRiskConfig<T>,
 ) -> FilipovicTrolleInterbankRiskReport<T> {
@@ -2823,7 +2824,7 @@ pub struct GefangKoopPotterLiborOisMetrics<S> {
 }
 
 /// Evaluates the Gefang, Koop & Potter (2011) LIBOR-OIS credit-liquidity decomposition.
-#[inline]
+#[inline(always)]
 pub fn evaluate_gefang_koop_potter_libor_ois_decomposition<S: Real>(
     spec: &GefangKoopPotterLiborOisSpec<S>,
 ) -> GefangKoopPotterLiborOisMetrics<S> {
@@ -2895,7 +2896,7 @@ pub struct SchwarzMindTheGapSpreadMetrics<S> {
 }
 
 /// Evaluates the Schwarz (2019) microfounded credit vs. liquidity spread decomposition.
-#[inline]
+#[inline(always)]
 pub fn evaluate_schwarz_mind_the_gap_liquidity_credit_spread<S: Real>(
     spec: &SchwarzMindTheGapSpreadSpec<S>,
 ) -> SchwarzMindTheGapSpreadMetrics<S> {

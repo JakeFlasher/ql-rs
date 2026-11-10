@@ -1450,6 +1450,7 @@ pub struct DellaCorteRamadoraiSarnoFxVolatilityPremiumAnalytics<T: Real> {
 /// volatility risk premium ($\text{VRP}_t^{\text{FX}} = RV_t - IV_t$) model in
 /// which currencies with cheap volatility insurance (high $\text{VRP}_t^{\text{FX}}$)
 /// appreciate in the spot market independently of traditional carry.
+#[inline(always)]
 pub fn evaluate_della_corte_ramadorai_sarno_fx_volatility_premium<T: Real>(
     spec: &DellaCorteRamadoraiSarnoFxVolatilityPremiumSpec<T>,
 ) -> DellaCorteRamadoraiSarnoFxVolatilityPremiumAnalytics<T> {
@@ -1805,7 +1806,7 @@ pub struct ReadyRoussanovWardCommodityFxAnalytics<T: Real> {
 /// Evaluates the Ready, Roussanov & Ward (2017) specialization-based currency
 /// pricing model explaining why commodity exporters have high interest rates
 /// and positive carry returns while manufactured-goods exporters act as safe havens.
-#[inline]
+#[inline(always)]
 pub fn evaluate_ready_roussanov_ward_commodity_importer_exporter_fx<T: Real>(
     spec: &ReadyRoussanovWardCommodityFxSpec<T>,
 ) -> ReadyRoussanovWardCommodityFxAnalytics<T> {
@@ -2439,7 +2440,7 @@ pub struct MaggioriNeimanSchregerCurrencyAllocReport<S> {
 }
 
 /// Evaluates the Maggiori, Neiman & Schreger (2020) currency-driven capital allocation model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_maggiori_neiman_schreger_currency_capital_allocation<S: Real>(
     cfg: &MaggioriNeimanSchregerCurrencyAllocSpec<S>,
 ) -> MaggioriNeimanSchregerCurrencyAllocReport<S> {

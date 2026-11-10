@@ -2066,6 +2066,7 @@ pub struct HullWhiteBurgardKjaerFvaWindfallAnalytics<T: Real> {
 /// funding spread $s_F = \lambda_B \text{LGD}_B + s_{\text{liq}}$ into bondholder default windfall
 /// $\text{DVA}_2 = \lambda_B \text{LGD}_B\,\text{EPE}\,A(T)$, desk net FVA $\text{FCA} - \text{FBA}$,
 /// and shareholder-borne pure liquidity funding cost $\text{FVA}_{\text{sh}} = s_{\text{liq}}(\text{EPE} - \text{ENE})A(T)$.
+#[inline(always)]
 pub fn evaluate_hull_white_burgard_kjaer_fva_dva2_separation<T: Real>(
     spec: &HullWhiteBurgardKjaerFvaWindfallSpec<T>,
 ) -> HullWhiteBurgardKjaerFvaWindfallAnalytics<T> {
@@ -2452,6 +2453,7 @@ pub struct DuffieZhuCentralClearingNettingEfficiencyAnalytics<T: Real> {
 /// multilateral netting across $N$ dealers scales variance by $N/(N-1)$ vs. $(N-1)$
 /// bilateral links, while carving out a single asset class into a standalone CCP
 /// fragments cross-asset netting unless $N$ is sufficiently large.
+#[inline(always)]
 pub fn evaluate_duffie_zhu_central_clearing_netting_efficiency<T: Real>(
     spec: &DuffieZhuCentralClearingNettingEfficiencySpec<T>,
 ) -> DuffieZhuCentralClearingNettingEfficiencyAnalytics<T> {
@@ -3209,7 +3211,7 @@ pub struct AcemogluOzdaglarTahbazSalehiNetworkXvaAnalytics<T: Real> {
 /// network phase-transition XVA model where high network density absorbs
 /// small shocks ($\varepsilon < \varepsilon^*$) but amplifies large shocks
 /// ($\varepsilon > \varepsilon^*$).
-#[inline]
+#[inline(always)]
 pub fn evaluate_acemoglu_ozdaglar_tahbaz_salehi_network_phase_transition_xva<T: Real>(
     spec: &AcemogluOzdaglarTahbazSalehiNetworkXvaSpec<T>,
 ) -> AcemogluOzdaglarTahbazSalehiNetworkXvaAnalytics<T> {
@@ -3274,7 +3276,7 @@ pub struct ElliottGolubJacksonCrossHoldingsXvaAnalytics<T: Real> {
 
 /// Evaluates the Elliott–Golub–Jackson (2014) cross-holdings integration vs.
 /// diversification cascade XVA valuation adjustment.
-#[inline]
+#[inline(always)]
 pub fn evaluate_elliott_golub_jackson_cross_holdings_cascade_xva<T: Real>(
     spec: &ElliottGolubJacksonCrossHoldingsXvaSpec<T>,
 ) -> ElliottGolubJacksonCrossHoldingsXvaAnalytics<T> {
@@ -4084,7 +4086,7 @@ pub struct ElKarouiPengQuenezNonlinearBsdeFundingReport<T> {
 }
 
 /// Evaluates the El Karoui–Peng–Quenez (1997) nonlinear BSDE asymmetric funding XVA model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_el_karoui_peng_quenez_asymmetric_rate_bsde_xva<T: Real>(
     cfg: &ElKarouiPengQuenezNonlinearBsdeFundingConfig<T>,
 ) -> ElKarouiPengQuenezNonlinearBsdeFundingReport<T> {
@@ -4232,7 +4234,7 @@ pub struct CherubiniContingentCdsCopulaCvaReport<T> {
 }
 
 /// Evaluates the Cherubini (2005) Contingent CDS copula CVA replication model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_cherubini_contingent_cds_copula_cva_replication<T: Real>(
     cfg: &CherubiniContingentCdsCopulaCvaConfig<T>,
 ) -> CherubiniContingentCdsCopulaCvaReport<T> {
@@ -4552,7 +4554,7 @@ pub struct DuffieHuangAsymmetricSwapReport<S> {
 }
 
 /// Evaluates the Duffie & Huang (1996) nonlinear switching-discount defaultable swap rate model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_duffie_huang_asymmetric_defaultable_swap<S: Real>(
     cfg: &DuffieHuangAsymmetricSwapSpec<S>,
 ) -> DuffieHuangAsymmetricSwapReport<S> {
@@ -5119,7 +5121,7 @@ pub struct BieleckiRutkowskiHedgerFundingMetrics<S> {
 }
 
 /// Evaluates the Bielecki & Rutkowski (2015) multi-account hedger funding and collateral BSDE.
-#[inline]
+#[inline(always)]
 pub fn evaluate_bielecki_rutkowski_hedger_funding_collateral_bsde<S: Real>(
     spec: &BieleckiRutkowskiHedgerFundingSpec<S>,
 ) -> BieleckiRutkowskiHedgerFundingMetrics<S> {
@@ -5255,7 +5257,7 @@ pub struct CastagnaFundingLiquidityXvaMetrics<S> {
 }
 
 /// Evaluates the Castagna (2014) asymmetric funding and liquidity value adjustment model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_castagna_asymmetric_funding_liquidity_value<S: Real>(
     spec: &CastagnaFundingLiquidityXvaSpec<S>,
 ) -> CastagnaFundingLiquidityXvaMetrics<S> {

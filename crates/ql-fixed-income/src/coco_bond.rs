@@ -58,7 +58,7 @@ pub fn analyze_acharya_feds_bank_run_and_optimal_coco<T: Real>(
     let fire = s.uninsured_deposits * run_pre * s.fire_sale_liquidation_haircut;
     let eq_no_run = e0 - loss + dfv;
     let eq_pre = e0 - loss + dfv_run_pre - fire;
-    let post_eq = eq_pre + s.coco_write_down_efficiency * s.at1_coco_principal;
+    let post_eq = e0 - loss + s.coco_write_down_efficiency * s.at1_coco_principal;
     let kpost = post_eq / assets_safe;
     let run_post =
         T::one() / (T::one() + (-s.run_sensitivity_steepness * (T::from_f64(0.06) - kpost)).exp());

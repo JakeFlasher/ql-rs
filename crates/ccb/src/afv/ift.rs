@@ -43,6 +43,87 @@ fn action_spot(spot: Jet, action: &CorporateAction) -> Jet {
     }
 }
 
+enum Smile {
+    Flat(Jet),
+    Svi(ql_vol::AdSviSmile<Jet>),
+    Sabr(ql_vol::AdSabrSmile<Jet>),
+    Essvi(ql_vol::AdEssviSurface<Jet>, f64),
+}
+
+fn vol_seed(value: f64, derivative: f64) -> Jet {
+    let mut value = c(value);
+    value.d[1] = derivative;
+    value
+}
+
+impl Smile {
+    fn prepare(smile: &crate::market::EquityVolSmileSource, parallel_vega: bool) -> Self {
+        use crate::market::EquityVolSmileSource;
+        let seed = f64::from(parallel_vega);
+        // Direction of with_parallel_vol_shift. At a clipping boundary use
+        // the admissible upward tangent, not an inactive flat-field bump.
+        match smile {
+            EquityVolSmileSource::Flat(v) => Self::Flat(vol_seed(*v, seed)),
+            EquityVolSmileSource::Svi(s) => Self::Svi(ql_vol::AdSviSmile {
+                forward: c(s.forward),
+                expiry: c(s.expiry),
+                a: vol_seed(s.a, seed * 2.0 * s.vol(s.forward) * s.expiry),
+                b: c(s.b),
+                rho: c(s.rho),
+                m: c(s.m),
+                sigma: c(s.sigma),
+            }),
+            EquityVolSmileSource::Sabr(s) => {
+                let atm = s.vol(s.forward);
+                Self::Sabr(ql_vol::AdSabrSmile {
+                    forward: c(s.forward),
+                    expiry: c(s.expiry),
+                    alpha: vol_seed(
+                        s.alpha,
+                        if atm >= 1e-8 {
+                            seed * s.alpha / atm
+                        } else {
+                            0.0
+                        },
+                    ),
+                    beta: c(s.beta),
+                    rho: c(s.rho),
+                    nu: c(s.nu),
+                })
+            }
+            EquityVolSmileSource::Essvi { surface, expiry } => Self::Essvi(
+                ql_vol::AdEssviSurface {
+                    slices: surface
+                        .slices
+                        .iter()
+                        .map(|s| ql_vol::AdEssviSlice {
+                            forward: c(s.forward),
+                            expiry: c(s.expiry),
+                            theta: vol_seed(
+                                s.theta,
+                                seed * 2.0 * (s.theta / s.expiry).sqrt() * s.expiry,
+                            ),
+                            rho: c(s.rho),
+                            psi: c(s.psi),
+                        })
+                        .collect(),
+                },
+                *expiry,
+            ),
+        }
+    }
+
+    fn vol(&self, spot: Jet) -> Jet {
+        let spot = spot.max_val(c(1e-8));
+        match self {
+            Self::Flat(v) => *v,
+            Self::Svi(s) => s.vol(spot),
+            Self::Sabr(s) => s.vol(spot),
+            Self::Essvi(s, expiry) => s.implied_vol(*expiry, spot),
+        }
+    }
+}
+
 pub(super) struct Model<'a> {
     pub contract: &'a ResolvedConvertibleBond,
     pub market: &'a ConvertibleMarketSnapshot,
@@ -50,9 +131,34 @@ pub(super) struct Model<'a> {
     pub base_sigma: f64,
     pub effective_spot: f64,
     pub node_local: bool,
+    smile: Option<Smile>,
 }
 
-impl Model<'_> {
+impl<'a> Model<'a> {
+    pub(super) fn new(
+        contract: &'a ResolvedConvertibleBond,
+        market: &'a ConvertibleMarketSnapshot,
+        config: &'a AfvPdeConfig,
+        base_sigma: f64,
+        effective_spot: f64,
+        node_local: bool,
+        parallel_smile_vega: bool,
+    ) -> Self {
+        Self {
+            contract,
+            market,
+            config,
+            base_sigma,
+            effective_spot,
+            node_local,
+            smile: market
+                .equity_smile
+                .as_ref()
+                .filter(|_| config.use_volatility_smile)
+                .map(|smile| Smile::prepare(smile, parallel_smile_vega)),
+        }
+    }
+
     fn spot(&self, spot: f64) -> Jet {
         Jet {
             val: spot,
@@ -60,48 +166,10 @@ impl Model<'_> {
         }
     }
     fn sigma(&self, spot: Jet) -> Jet {
-        use crate::market::EquityVolSmileSource;
-        let mut sigma = Jet::variable(self.base_sigma, 1);
-        if self.config.use_volatility_smile
-            && let Some(smile) = self.market.equity_smile.as_ref()
-        {
-            sigma = match smile {
-                EquityVolSmileSource::Flat(v) => c(*v),
-                EquityVolSmileSource::Svi(s) => ql_vol::AdSviSmile {
-                    forward: c(s.forward),
-                    expiry: c(s.expiry),
-                    a: c(s.a),
-                    b: c(s.b),
-                    rho: c(s.rho),
-                    m: c(s.m),
-                    sigma: c(s.sigma),
-                }
-                .vol(spot.max_val(c(1e-8))),
-                EquityVolSmileSource::Sabr(s) => ql_vol::AdSabrSmile {
-                    forward: c(s.forward),
-                    expiry: c(s.expiry),
-                    alpha: c(s.alpha),
-                    beta: c(s.beta),
-                    rho: c(s.rho),
-                    nu: c(s.nu),
-                }
-                .vol(spot.max_val(c(1e-8))),
-                EquityVolSmileSource::Essvi { surface, expiry } => ql_vol::AdEssviSurface {
-                    slices: surface
-                        .slices
-                        .iter()
-                        .map(|s| ql_vol::AdEssviSlice {
-                            forward: c(s.forward),
-                            expiry: c(s.expiry),
-                            theta: c(s.theta),
-                            rho: c(s.rho),
-                            psi: c(s.psi),
-                        })
-                        .collect(),
-                }
-                .implied_vol(*expiry, spot.max_val(c(1e-8))),
-            };
-        }
+        let mut sigma = self.smile.as_ref().map_or_else(
+            || Jet::variable(self.base_sigma, 1),
+            |smile| smile.vol(spot),
+        );
         if let Some(fx) = self.market.cross_currency
             && fx.floating_fx_parity
         {
@@ -242,8 +310,13 @@ impl Model<'_> {
             .trigger_counters
             .iter()
             .find(|counter| counter.rule == *rule);
-        let state = space.seed_state(counter);
-        let elapsed = ((date - self.contract.valuation_date).max(0) as usize).min(rule.window_days);
+        let (elapsed, reset_seed) =
+            crate::resolve::trigger_observation_progress(self.contract, rule, date);
+        let state = if reset_seed {
+            0
+        } else {
+            space.seed_state(counter)
+        };
         if elapsed == 0 {
             return c(primal);
         }
@@ -425,7 +498,7 @@ impl Model<'_> {
                 }
                 EventKind::CorporateAction(action) => {
                     let (_, adjusted_ratio) =
-                        adjusted_equity_terms(&contract.spec, before.1, spot.val, action);
+                        adjusted_equity_terms(&contract.spec, before.0, before.1, spot.val, action);
                     // Rounded contractual conversion prices are locally constant.
                     let adjusted = action_spot(spot, action);
                     let transformed =
@@ -457,8 +530,7 @@ impl Model<'_> {
                             config.future_trigger_mode,
                         )))
                     };
-                    let transformed =
-                        spot * self.diluted(c(contract.spec.spec.face_per_unit / price));
+                    let transformed = spot * self.diluted(c(before.1 * (before.0 / price)));
                     if available && activation.val > 0.0 && transformed.val > value.val {
                         value = activation * maximum(value, transformed, config.smoothing_width)
                             + (c(1.0) - activation) * value;

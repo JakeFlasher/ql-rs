@@ -730,6 +730,76 @@ impl CorporateAction {
         }
     }
 
+    pub(crate) fn validate(&self) -> Result<(), CbContractError> {
+        if self.source_id().trim().is_empty() {
+            return Err(CbContractError::InvalidCorporateAction);
+        }
+        match self {
+            CorporateAction::PartialRedemption { fraction, .. }
+                if !fraction.is_finite() || *fraction <= 0.0 || *fraction > 1.0 =>
+            {
+                return Err(CbContractError::InvalidCorporateAction);
+            }
+            CorporateAction::BonusOrSplit { factor, .. }
+            | CorporateAction::CapitalReduction { factor, .. }
+                if !factor.is_finite() || *factor <= 0.0 =>
+            {
+                return Err(CbContractError::InvalidCorporateAction);
+            }
+            CorporateAction::Dividend {
+                amount_per_share, ..
+            } if !amount_per_share.is_finite() || *amount_per_share < 0.0 => {
+                return Err(CbContractError::InvalidCorporateAction);
+            }
+            CorporateAction::EquityDistribution {
+                cash_dividend_per_share,
+                bonus_share_rate,
+                new_share_rate,
+                new_share_price,
+                ..
+            } if !cash_dividend_per_share.is_finite()
+                || *cash_dividend_per_share < 0.0
+                || !bonus_share_rate.is_finite()
+                || *bonus_share_rate < 0.0
+                || !new_share_rate.is_finite()
+                || *new_share_rate < 0.0
+                || !new_share_price.is_finite()
+                || *new_share_price <= 0.0 =>
+            {
+                return Err(CbContractError::InvalidCorporateAction);
+            }
+            CorporateAction::RightsIssue {
+                subscription_price,
+                rights_ratio,
+                ..
+            } if !subscription_price.is_finite()
+                || *subscription_price <= 0.0
+                || !rights_ratio.is_finite()
+                || *rights_ratio < 0.0 =>
+            {
+                return Err(CbContractError::InvalidCorporateAction);
+            }
+            CorporateAction::AdditionalIssue {
+                issue_price,
+                additional_ratio,
+                ..
+            } if !issue_price.is_finite()
+                || *issue_price <= 0.0
+                || !additional_ratio.is_finite()
+                || *additional_ratio < 0.0 =>
+            {
+                return Err(CbContractError::InvalidCorporateAction);
+            }
+            CorporateAction::DownwardReset { new_price, .. }
+                if !new_price.is_finite() || *new_price <= 0.0 =>
+            {
+                return Err(CbContractError::InvalidCorporateAction);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Whether two same-date actions cannot be applied independently.
     pub fn conflicts_on_same_date(&self, other: &Self) -> bool {
         if self.date() != other.date() {
@@ -1443,77 +1513,12 @@ impl ConvertibleBondSpec {
             }
         }
         for action in &self.corporate_actions {
-            if action.source_id().is_empty() {
-                return Err(CbContractError::InvalidCorporateAction);
-            }
             if action.date() < self.issue_date || action.date() > self.maturity_date {
                 return Err(CbContractError::EventOutsideLifetime {
                     date: action.date(),
                 });
             }
-            match action {
-                CorporateAction::PartialRedemption { fraction, .. }
-                    if !fraction.is_finite() || !(0.0..=1.0).contains(fraction) =>
-                {
-                    return Err(CbContractError::InvalidCorporateAction);
-                }
-                CorporateAction::BonusOrSplit { factor, .. }
-                | CorporateAction::CapitalReduction { factor, .. }
-                    if !factor.is_finite() || *factor <= 0.0 =>
-                {
-                    return Err(CbContractError::InvalidCorporateAction);
-                }
-                CorporateAction::Dividend {
-                    amount_per_share, ..
-                } if !amount_per_share.is_finite() || *amount_per_share < 0.0 => {
-                    return Err(CbContractError::InvalidCorporateAction);
-                }
-                CorporateAction::EquityDistribution {
-                    cash_dividend_per_share,
-                    bonus_share_rate,
-                    new_share_rate,
-                    new_share_price,
-                    ..
-                } if !cash_dividend_per_share.is_finite()
-                    || *cash_dividend_per_share < 0.0
-                    || !bonus_share_rate.is_finite()
-                    || *bonus_share_rate < 0.0
-                    || !new_share_rate.is_finite()
-                    || *new_share_rate < 0.0
-                    || !new_share_price.is_finite()
-                    || *new_share_price <= 0.0 =>
-                {
-                    return Err(CbContractError::InvalidCorporateAction);
-                }
-                CorporateAction::RightsIssue {
-                    subscription_price,
-                    rights_ratio,
-                    ..
-                } if !subscription_price.is_finite()
-                    || *subscription_price <= 0.0
-                    || !rights_ratio.is_finite()
-                    || *rights_ratio < 0.0 =>
-                {
-                    return Err(CbContractError::InvalidCorporateAction);
-                }
-                CorporateAction::AdditionalIssue {
-                    issue_price,
-                    additional_ratio,
-                    ..
-                } if !issue_price.is_finite()
-                    || *issue_price <= 0.0
-                    || !additional_ratio.is_finite()
-                    || *additional_ratio < 0.0 =>
-                {
-                    return Err(CbContractError::InvalidCorporateAction);
-                }
-                CorporateAction::DownwardReset { new_price, .. }
-                    if !new_price.is_finite() || *new_price <= 0.0 =>
-                {
-                    return Err(CbContractError::InvalidCorporateAction);
-                }
-                _ => {}
-            }
+            action.validate()?;
         }
         for (index, action) in self.corporate_actions.iter().enumerate() {
             if self.corporate_actions[index + 1..]

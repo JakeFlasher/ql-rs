@@ -6,8 +6,9 @@
 //! approximation hidden in the solver. Prices and cashflows are per CB unit.
 
 use crate::{
-    CbPricingError, ConvertibleMarketSnapshot, Date, EventKind, ExerciseConflictPriority,
-    InstrumentClass, MissingObservationPolicy, ResolvedConvertibleBond, TriggerRule,
+    CbPricingError, ConvertibleMarketSnapshot, CorporateAction, Date, EventKind,
+    ExerciseConflictPriority, InstrumentClass, MissingObservationPolicy, ResolvedConvertibleBond,
+    TriggerRule,
 };
 use std::collections::BTreeMap;
 
@@ -327,6 +328,8 @@ struct Point {
     probabilities: [f64; 3],
     discount: f64,
     cash_discount: f64,
+    principal: f64,
+    partial_cash: f64,
 }
 
 struct Game<'a> {
@@ -421,6 +424,16 @@ fn validate_game(config: &CbGovernanceGameConfig) -> Result<(), CbPricingError> 
     Ok(())
 }
 
+fn is_partial_redemption(
+    contract: &ResolvedConvertibleBond,
+    event: &crate::events::ResolvedEvent,
+) -> bool {
+    contract.spec.spec.corporate_actions.iter().any(|action| {
+        action.source_id() == event.source_id
+            && matches!(action, CorporateAction::PartialRedemption { .. })
+    })
+}
+
 impl<'a> Game<'a> {
     fn new(
         contract: &'a ResolvedConvertibleBond,
@@ -442,16 +455,13 @@ impl<'a> Game<'a> {
         {
             return Err(invalid("invalid discount or credit curve nodes"));
         }
-        if let Some(redemption) = contract
+        if let Some(redemption) = contract.event_book.events.iter().find(|e| {
+            matches!(e.kind, EventKind::Redemption) && !is_partial_redemption(contract, e)
+        }) && contract
             .event_book
             .events
             .iter()
-            .find(|e| matches!(e.kind, EventKind::Redemption))
-            && contract
-                .event_book
-                .events
-                .iter()
-                .any(|e| e.date > redemption.date && matches!(e.kind, EventKind::Coupon))
+            .any(|e| e.date > redemption.date && matches!(e.kind, EventKind::Coupon))
         {
             return Err(CbPricingError::UnsupportedClause(
                 "post-redemption coupon receivables need a separate cashflow state".into(),
@@ -547,6 +557,8 @@ impl<'a> Game<'a> {
             probabilities: [0.0; 3],
             discount: 1.0,
             cash_discount: 1.0,
+            principal: contract.state.outstanding_principal,
+            partial_cash: 0.0,
         }];
         for (close, pair) in dates.windows(2).enumerate() {
             let left = (pair[0] - contract.valuation_date) as f64 / 365.0;
@@ -568,8 +580,30 @@ impl<'a> Game<'a> {
                     probabilities: [0.0; 3],
                     discount: 1.0,
                     cash_discount: 1.0,
+                    principal: contract.state.outstanding_principal,
+                    partial_cash: 0.0,
                 });
             }
+        }
+        let mut principal = contract.state.outstanding_principal;
+        for point in &mut points {
+            if let Some(date) = point.date
+                && date > contract.valuation_date
+            {
+                for event in contract.events_on(date) {
+                    if let Some(CorporateAction::PartialRedemption { fraction, .. }) = contract
+                        .spec
+                        .spec
+                        .corporate_actions
+                        .iter()
+                        .find(|action| action.source_id() == event.source_id)
+                    {
+                        principal *= 1.0 - fraction;
+                        point.partial_cash += event.cash_amount;
+                    }
+                }
+            }
+            point.principal = principal;
         }
         let max_dt = points
             .windows(2)
@@ -940,8 +974,8 @@ impl<'a> Game<'a> {
     fn conversion(&self, state: GameState, spot: f64, date: Date) -> Outcome {
         let ratio = self.contract.state.conversion_ratio * self.contract.state.conversion_price
             / self.strikes[state.strike]
-            * self.contract.state.outstanding_principal
-            / self.contract.spec.spec.face_per_unit;
+            * self.points[state.step].principal
+            / self.contract.state.outstanding_principal;
         let cash = if self.contract.spec.spec.conversion.accrued_interest
             || self
                 .contract
@@ -967,6 +1001,14 @@ impl<'a> Game<'a> {
         }
     }
 
+    fn partial_scale(&self, step: usize) -> f64 {
+        if step == 0 {
+            1.0
+        } else {
+            self.points[step].principal / self.points[step - 1].principal.max(1e-12)
+        }
+    }
+
     fn continuation(&mut self, state: GameState) -> Result<Outcome, EvaluationError> {
         let point = self.points[state.step].clone();
         let mut result = Outcome::zero();
@@ -982,6 +1024,12 @@ impl<'a> Game<'a> {
                 spot: state.spot + branch as i32 - 1,
                 ..state
             };
+            let scale = self.partial_scale(next.step);
+            if scale != 1.0 {
+                for pending in [&mut next.call, &mut next.put].into_iter().flatten() {
+                    pending.cash = (f64::from_bits(pending.cash) * scale).to_bits();
+                }
+            }
             let spot = self.check_spot(next)?;
             if let Some(date) = self.points[next.step].date {
                 for kind in 0..3 {
@@ -1043,7 +1091,9 @@ impl<'a> Game<'a> {
         }
         let redemption = events
             .iter()
-            .find(|e| matches!(e.kind, EventKind::Redemption))
+            .find(|e| {
+                matches!(e.kind, EventKind::Redemption) && !is_partial_redemption(self.contract, e)
+            })
             .map(|e| e.cash_amount);
         let call_due = state.call.filter(|p| p.deadline <= state.step);
         let mut hold = if let Some(call) = call_due {
@@ -1080,6 +1130,7 @@ impl<'a> Game<'a> {
                     && self.active(state, 1, trigger)
                     && (trigger.is_none() || self.put_allowed(date))
                 {
+                    let price = price * self.partial_scale(state.step);
                     let deadline = self.deadline(&event.source_id)?;
                     let mut value = if deadline == state.step {
                         self.cash_exit(spot, price)
@@ -1178,6 +1229,7 @@ impl<'a> Game<'a> {
                 && self.active(state, 0, trigger)
                 && (state.waiver_until == 0 || self.points[state.step].close > state.waiver_until)
             {
+                let price = price * self.partial_scale(state.step);
                 let deadline = self.deadline(&event.source_id)?;
                 let value = self.holder(GameState {
                     call: Some(Pending {
@@ -1301,7 +1353,7 @@ impl<'a> Game<'a> {
 
     fn evaluate(&mut self, mut state: GameState) -> Result<Outcome, EvaluationError> {
         self.check_spot(state)?;
-        let result = if self.reference {
+        let mut result = if self.reference {
             if let Some(date) = self.points[state.step].date {
                 for event in self.contract.events_on(date) {
                     if let EventKind::Reset { price, trigger, .. } = event.kind
@@ -1336,6 +1388,18 @@ impl<'a> Game<'a> {
         } else {
             self.board(state, true)?
         };
+        if self.points[state.step].date.is_none_or(|date| {
+            !self
+                .contract
+                .events_on(date)
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::Default))
+        }) {
+            let cash = self.points[state.step].partial_cash;
+            result.cash += cash;
+            result.shareholder -=
+                cash * self.config.outstanding_cb_units / self.config.existing_shares;
+        }
         finite(&[
             result.cash,
             result.equity,

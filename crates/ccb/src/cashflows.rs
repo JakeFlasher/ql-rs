@@ -31,18 +31,27 @@ pub struct ForwardRateCurve {
 
 impl ForwardRateCurve {
     pub fn new(times: Vec<f64>, rates: Vec<f64>) -> Result<Self, CbContractError> {
-        if times.is_empty()
-            || times.len() != rates.len()
-            || times.iter().any(|time| !time.is_finite() || *time < 0.0)
-            || rates.iter().any(|rate| !rate.is_finite())
-            || times.windows(2).any(|window| window[1] <= window[0])
+        let curve = Self { times, rates };
+        curve.validate()?;
+        Ok(curve)
+    }
+
+    pub fn validate(&self) -> Result<(), CbContractError> {
+        if self.times.is_empty()
+            || self.times.len() != self.rates.len()
+            || self
+                .times
+                .iter()
+                .any(|time| !time.is_finite() || *time < 0.0)
+            || self.rates.iter().any(|rate| !rate.is_finite())
+            || self.times.windows(2).any(|window| window[1] <= window[0])
         {
             return Err(CbContractError::InvalidNumber {
                 field: "forward curve".into(),
                 rule: "finite, ordered, and non-empty".into(),
             });
         }
-        Ok(Self { times, rates })
+        Ok(())
     }
 
     pub fn rate_at(&self, time: f64) -> f64 {
@@ -92,14 +101,16 @@ pub fn resolve_coupons_with_curve(
 }
 
 /// Resolve coupons using an explicit valuation/reference date for floating
-/// fixings.  A fixing is therefore queried at its true time from valuation,
-/// rather than being silently anchored to each accrual period's start.
+/// fixings. Past fixings use the supplied curve's time-zero rate.
 pub fn resolve_coupons_with_curve_at(
     spec: &ValidatedContractSpec,
     calendar: &ChinaExchangeCalendar,
     reference_date: Date,
     forward_curve: Option<&ForwardRateCurve>,
 ) -> Result<Vec<ResolvedCoupon>, CbContractError> {
+    if let Some(curve) = forward_curve {
+        curve.validate()?;
+    }
     let mut coupons = Vec::with_capacity(spec.spec.coupons.len());
     for period in &spec.spec.coupons {
         let payment_date =
@@ -154,6 +165,14 @@ pub fn resolve_coupons_with_curve_at(
                 )
             }
         };
+        if rate.is_some_and(|value| !value.is_finite())
+            || amount.is_some_and(|value| !value.is_finite())
+        {
+            return Err(CbContractError::InvalidNumber {
+                field: "resolved coupon".into(),
+                rule: "finite rate and amount".into(),
+            });
+        }
         let ex_coupon_date = if period.ex_coupon_days == 0 {
             None
         } else {
@@ -256,13 +275,23 @@ pub fn clean_dirty_from_amount(
     accrued_amount: f64,
     face_per_unit: f64,
 ) -> Result<(f64, f64), CbContractError> {
-    if !clean_price.is_finite() || !accrued_amount.is_finite() || face_per_unit <= 0.0 {
+    if !clean_price.is_finite()
+        || !accrued_amount.is_finite()
+        || !face_per_unit.is_finite()
+        || face_per_unit <= 0.0
+    {
         return Err(CbContractError::InvalidNumber {
             field: "clean/dirty price".into(),
             rule: "finite with positive face".into(),
         });
     }
     let dirty = clean_price + accrued_amount / face_per_unit * 100.0;
+    if !dirty.is_finite() {
+        return Err(CbContractError::InvalidNumber {
+            field: "dirty price".into(),
+            rule: "finite".into(),
+        });
+    }
     Ok((clean_price, dirty))
 }
 

@@ -1838,6 +1838,7 @@ fn patton_sjc_copula_mod_logistic_cdf<T: Real>(x: T) -> T {
 /// $$\tau_t^L = \Lambda\big(\omega_L + \beta_L \tau_{t-1}^L + \alpha_{\text{SJC}}\bar{\Delta}_{t-1}\big), \qquad \tau_t^U = \Lambda\big(\omega_U + \beta_U \tau_{t-1}^U + \tfrac{1}{2}\alpha_{\text{SJC}}\bar{\Delta}_{t-1}\big),$$
 /// the Joe–Clayton parameter inversion $\gamma_t = -\frac{\ln 2}{\ln \tau_t^L}$, and the
 /// dynamic tail-dependence asymmetry wedge $\Delta\tau_t = \tau_t^L - \tau_t^U$.
+#[inline(always)]
 pub fn evaluate_patton_symmetrized_joe_clayton_tail_dependence<T: Real>(
     spec: &PattonSymmetrizedJoeClaytonCopulaSpec<T>,
 ) -> PattonSymmetrizedJoeClaytonCopulaAnalytics<T> {
@@ -2217,6 +2218,7 @@ pub struct AitSahaliaMyklandZhangTwoScalesRvAnalytics<T: Real> {
 ///   = \left(1 - \frac{\bar{n}}{n}\right)^{-1}\left([Y, Y]_T^{(\text{avg})} - \frac{\bar{n}}{n}[Y, Y]_T^{(\text{all})}\right),$$
 /// where $\bar{n} = (n - K + 1)/K$, alongside the microstructure noise variance
 /// $\hat{\epsilon}^2$ and theoretical MSE-optimal subsampling scale $K^*$.
+#[inline(always)]
 pub fn evaluate_ait_sahalia_mykland_zhang_two_scales_rv<T: Real>(
     spec: &AitSahaliaMyklandZhangTwoScalesRvSpec<T>,
 ) -> AitSahaliaMyklandZhangTwoScalesRvAnalytics<T> {
@@ -2950,7 +2952,7 @@ pub struct ZhangMyklandAitSahaliaTwoScalesRvAnalytics<T: Real> {
 /// Evaluates the Zhang, Mykland & Aït-Sahalia (2005) small-sample-adjusted
 /// Two-Scales Realized Variance (`TSRV`) estimator and its $n^{-1/6}$
 /// asymptotic standard error.
-#[inline]
+#[inline(always)]
 pub fn evaluate_zhang_mykland_ait_sahalia_two_scales_realized_variance<T: Real>(
     spec: &ZhangMyklandAitSahaliaTwoScalesRvSpec<T>,
 ) -> ZhangMyklandAitSahaliaTwoScalesRvAnalytics<T> {
@@ -3017,7 +3019,7 @@ pub struct PodolskijVetterModulatedBipowerAnalytics<T: Real> {
 
 /// Evaluates the Podolskij & Vetter (2009) Modulated Bipower Variation (MBV)
 /// jump- and noise-robust integrated volatility estimator.
-#[inline]
+#[inline(always)]
 pub fn evaluate_podolskij_vetter_modulated_bipower_variation<T: Real>(
     spec: &PodolskijVetterModulatedBipowerSpec<T>,
 ) -> PodolskijVetterModulatedBipowerAnalytics<T> {
@@ -3824,7 +3826,7 @@ pub struct ChristensenPodolskijVetterModulatedPreaverageReport<T> {
 }
 
 /// Evaluates the Christensen–Podolskij–Vetter (2013) pre-averaged Hayashi–Yoshida covariance estimator.
-#[inline]
+#[inline(always)]
 pub fn evaluate_christensen_podolskij_vetter_hy_preaveraged_cov<T: Real>(
     cfg: &ChristensenPodolskijVetterModulatedPreaverageConfig<T>,
 ) -> ChristensenPodolskijVetterModulatedPreaverageReport<T> {
@@ -3964,7 +3966,7 @@ pub struct CorsiRenoPersistentLeverageHarReport<T> {
 }
 
 /// Evaluates the Corsi–Renò (2012) LHAR-CJ persistent leverage and jump volatility forecast.
-#[inline]
+#[inline(always)]
 pub fn evaluate_corsi_reno_persistent_leverage_har_cj_forecast<T: Real>(
     cfg: &CorsiRenoPersistentLeverageHarConfig<T>,
 ) -> CorsiRenoPersistentLeverageHarReport<T> {
@@ -4264,7 +4266,7 @@ pub struct ChristensenKinnebrockPodolskijPreAvgReport<S> {
 }
 
 /// Evaluates the Christensen, Kinnebrock & Podolskij (2010) pre-averaged realized covariance model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_christensen_kinnebrock_podolskij_pre_averaging_cov<S: Real>(
     cfg: &ChristensenKinnebrockPodolskijPreAvgSpec<S>,
 ) -> ChristensenKinnebrockPodolskijPreAvgReport<S> {
@@ -4801,7 +4803,7 @@ pub struct BoswijkLaevenLaluSelfExcitingJumpMetrics<S> {
 }
 
 /// Evaluates the Boswijk, Laeven & Lalu (2018) test for self-excitation in jumps.
-#[inline]
+#[inline(always)]
 pub fn evaluate_boswijk_laeven_lalu_self_exciting_jump_test<S: Real>(
     spec: &BoswijkLaevenLaluSelfExcitingJumpSpec<S>,
 ) -> BoswijkLaevenLaluSelfExcitingJumpMetrics<S> {
@@ -4940,7 +4942,7 @@ pub struct PattonRobustVolatilityLossMetrics<S> {
 }
 
 /// Evaluates the Patton (2011) imperfect-proxy-robust volatility forecast loss family.
-#[inline]
+#[inline(always)]
 pub fn evaluate_patton_imperfect_proxy_robust_volatility_loss<S: Real>(
     spec: &PattonRobustVolatilityLossSpec<S>,
 ) -> PattonRobustVolatilityLossMetrics<S> {

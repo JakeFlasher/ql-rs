@@ -155,6 +155,7 @@ fn validate_lattice_inputs(
     config: &TfLatticeConfig,
     request: &DiagnosticsRequest,
 ) -> Result<(bool, bool), CbPricingError> {
+    market.validate_for_pricing()?;
     if let Some(terms) = config.mandatory_terms.as_ref() {
         terms.validate()?;
     }
@@ -537,7 +538,6 @@ pub fn price_tf_lattice(
             }
         }
     }
-    let face = contract.spec.spec.face_per_unit;
     let initial_ratio = contract.state.conversion_ratio;
     let mut values = vec![0.0; terminal_nodes];
     let mut bonds = vec![0.0; terminal_nodes];
@@ -756,8 +756,13 @@ pub fn price_tf_lattice(
                         bond = 0.0;
                     }
                     EventKind::CorporateAction(action) => {
-                        let (adjusted_spot, adjusted_ratio) =
-                            adjusted_equity_terms(&contract.spec, ratio_before, spot, action);
+                        let (adjusted_spot, adjusted_ratio) = adjusted_equity_terms(
+                            &contract.spec,
+                            current_conversion_price_before,
+                            ratio_before,
+                            spot,
+                            action,
+                        );
                         let transformed =
                             diluted(adjusted_ratio) * adjusted_spot + event.cash_amount;
                         if conversion_allowed && transformed > value {
@@ -776,7 +781,9 @@ pub fn price_tf_lattice(
                                 config.future_trigger_mode,
                             ) =>
                     {
-                        let transformed = diluted(face / *price) * spot;
+                        let transformed =
+                            diluted(ratio_before * (current_conversion_price_before / *price))
+                                * spot;
                         if transformed > value {
                             value = transformed;
                             bond = 0.0;
@@ -1147,8 +1154,13 @@ pub fn price_tf_lattice(
                         }
                     }
                     EventKind::CorporateAction(action) => {
-                        let (adjusted_spot, adjusted_ratio) =
-                            adjusted_equity_terms(&contract.spec, ratio_before, spot, action);
+                        let (adjusted_spot, adjusted_ratio) = adjusted_equity_terms(
+                            &contract.spec,
+                            current_conversion_price_before,
+                            ratio_before,
+                            spot,
+                            action,
+                        );
                         let conversion =
                             diluted(adjusted_ratio) * adjusted_spot + event.cash_amount;
                         if conversion_available && conversion > value {
@@ -1183,7 +1195,9 @@ pub fn price_tf_lattice(
                                 )
                             };
                             if trigger_mass > 0.0 {
-                                let conversion = diluted(face / *price) * spot;
+                                let conversion = diluted(
+                                    ratio_before * (current_conversion_price_before / *price),
+                                ) * spot;
                                 if conversion > value {
                                     value =
                                         trigger_mass * conversion + (1.0 - trigger_mass) * value;
@@ -1898,7 +1912,6 @@ pub fn price_willow_tree_cb(
         (effective_spot * (mu * time + vol_time * nodes[node]).exp() - dividend_pv[step]).max(1e-12)
     };
 
-    let face = contract.spec.spec.face_per_unit;
     let initial_ratio = contract.state.conversion_ratio;
     let terminal_date = contract.event_grid.dates.last().copied();
     let terminal_cash = event_cash(contract, terminal_date).max(0.0).max(
@@ -2121,8 +2134,13 @@ pub fn price_willow_tree_cb(
                     }
                 }
                 EventKind::CorporateAction(action) => {
-                    let (adjusted_spot, adjusted_ratio) =
-                        adjusted_equity_terms(&contract.spec, ratio_before_step, spot, action);
+                    let (adjusted_spot, adjusted_ratio) = adjusted_equity_terms(
+                        &contract.spec,
+                        current_conversion_price_before_step,
+                        ratio_before_step,
+                        spot,
+                        action,
+                    );
                     let transformed = diluted(adjusted_ratio) * adjusted_spot + event.cash_amount;
                     if conversion_available && transformed > value {
                         value = transformed;
@@ -2155,7 +2173,9 @@ pub fn price_willow_tree_cb(
                             )
                         };
                         if activation > 0.0 {
-                            let conversion = diluted(face / *price) * spot;
+                            let conversion = diluted(
+                                ratio_before_step * (current_conversion_price_before_step / *price),
+                            ) * spot;
                             if conversion > value {
                                 value = activation * conversion + (1.0 - activation) * value;
                                 bond *= 1.0 - activation;

@@ -1235,6 +1235,7 @@ pub struct FilipovicLarssonTrolleLinearRationalCurveAnalytics<T: Real> {
 /// deflator $\zeta_t = e^{-\alpha t}(1 + X_{1,t} + X_{2,t})$, yielding closed-form bond price:
 /// $$P(0, T) = e^{-\alpha T} \frac{1 + \mathbb{E}_0^\mathbb{P}[X_{1,T}] + \mathbb{E}_0^\mathbb{P}[X_{2,T}]}{1 + X_{1,0} + X_{2,0}}, \qquad r_0 = \alpha - \frac{\kappa_1(\theta_1 - X_{1,0}) + \kappa_2(\theta_2 - X_{2,0})}{1 + X_{1,0} + X_{2,0}},$$
 /// and state-dependent relative yield volatility $\sigma_{\text{Black}}(0, T) = \frac{\sqrt{(e^{-\kappa_1 T}\sigma_1)^2 X_{1,0} + (0.5 e^{-\kappa_2 T}\sigma_1)^2 X_{2,0}}}{T \, y(0, T)\big(1 + \mathbb{E}_0^\mathbb{P}[X_{1,T}] + \mathbb{E}_0^\mathbb{P}[X_{2,T}]\big)}$.
+#[inline(always)]
 pub fn evaluate_filipovic_larsson_trolle_linear_rational_zlb_curve<T: Real>(
     spec: &FilipovicLarssonTrolleLinearRationalCurveSpec<T>,
 ) -> FilipovicLarssonTrolleLinearRationalCurveAnalytics<T> {
@@ -1868,7 +1869,7 @@ pub struct FrootSurveyExpectationsHypothesisAnalytics<T: Real> {
 
 /// Evaluates the Froot (1989) survey-expectations decomposition of the
 /// expectations hypothesis slope anomaly.
-#[inline]
+#[inline(always)]
 pub fn evaluate_froot_survey_expectations_hypothesis_decomposition<T: Real>(
     spec: &FrootSurveyExpectationsHypothesisSpec<T>,
 ) -> FrootSurveyExpectationsHypothesisAnalytics<T> {
@@ -2539,7 +2540,7 @@ pub struct RudebuschWuMacroTaylorYieldReport<S> {
 }
 
 /// Evaluates the Rudebusch & Wu (2008) macro-Taylor-rule affine yield curve model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_rudebusch_wu_macro_taylor_yield_curve<S: Real>(
     cfg: &RudebuschWuMacroTaylorYieldSpec<S>,
 ) -> RudebuschWuMacroTaylorYieldReport<S> {

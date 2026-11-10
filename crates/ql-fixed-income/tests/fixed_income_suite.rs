@@ -2996,3 +2996,378 @@ fn adversarial_coco_adi_zero_cross_coefficient_retains_dual() {
     let fd = (-3.0 * price(0.0) + 4.0 * price(h) - price(2.0 * h)) / (2.0 * h);
     assert!((ad.d[0] - fd).abs() < 1e-5, "AD {ad:?}, one-sided FD {fd}");
 }
+
+#[test]
+fn step_up_recovery_uses_default_probability_not_discount_decay() {
+    let mut spec = step_up_spec();
+    spec.spot = 1e-6;
+    spec.conversion_ratio = 1e-6;
+    spec.vol = 0.0;
+    spec.coupon_rates.clear();
+    spec.coupon_times.clear();
+    spec.use_goldman_sachs_discounting = false;
+    for rate in [-0.03, 0.0, 0.07] {
+        spec.rate = rate;
+        for recovery in [0.0, 0.4, 1.0] {
+            spec.recovery_rate = recovery;
+            for spread in [0.0, 1e-12, 0.08] {
+                spec.credit_spread = spread;
+                for steps in [1, 37] {
+                    let dt = spec.maturity / steps as f64;
+                    let df = (-rate * dt).exp();
+                    let h = spread * (1.0 - recovery);
+                    let q = (-h * dt).exp();
+                    let mut oracle = spec.face_value;
+                    for _ in 0..steps {
+                        oracle =
+                            df * (q * oracle - (-h * dt).exp_m1() * recovery * spec.face_value);
+                    }
+                    let actual = price_step_up_convertible_bond(&spec, steps);
+                    assert!(
+                        (actual.total_price - oracle).abs() < 2e-11,
+                        "{actual:?} vs {oracle}"
+                    );
+                    if h == 0.0 {
+                        assert!(
+                            (actual.total_price - 100.0 * (-rate * spec.maturity).exp()).abs()
+                                < 2e-11
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn callable_black_and_tree_share_clean_forward_strikes() {
+    for is_call in [true, false] {
+        let bond = CallableFixedRateBond {
+            face_amount: 100.0,
+            coupon_rate: 0.10,
+            coupon_times: vec![1.0, 2.0],
+            maturity: 2.0,
+            schedule: vec![BondCallability {
+                exercise_time: 0.5,
+                clean_strike: if is_call { 100.0 } else { 130.0 },
+                is_call,
+            }],
+        };
+        let oracle = if is_call { 105.0 } else { 135.0 };
+        assert_eq!(bond.black_callable_bond_price(0.0, 0.0), oracle);
+        assert!((bond.tree_callable_bond_price(0.0, 0.0, 0.0, 40) - oracle).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn coco_zero_effect_action_conserves_equity_and_run_fraction() {
+    for uninsured in [0.0, 20.0] {
+        let spec = AcharyaFedsBankRunAndCocoSpec {
+            initial_securities_assets: 100.0,
+            asset_effective_duration: 3.0,
+            insured_deposits: 50.0,
+            uninsured_deposits: uninsured,
+            deposit_rate_beta: 0.4,
+            deposit_operating_cost_rate: 0.001,
+            at1_coco_principal: 10.0,
+            initial_short_rate: 0.02,
+            parallel_rate_shock: 0.0,
+            run_sensitivity_steepness: 20.0,
+            fire_sale_liquidation_haircut: 0.2,
+            coco_write_down_efficiency: 0.0,
+        };
+        let result = analyze_acharya_feds_bank_run_and_optimal_coco(&spec);
+        assert_eq!(
+            result.economic_equity_with_run_pre_coco,
+            result.economic_equity_post_coco_conversion
+        );
+        assert_eq!(
+            result.endogenous_uninsured_run_fraction,
+            result.post_coco_stabilized_run_fraction
+        );
+    }
+}
+
+mod notice_subtree_reference {
+    use super::*;
+    fn reference_crr_step<T: Real>(carry: T, vol: T, dt: T) -> (T, T, T) {
+        let growth = (carry * dt).exp();
+        if vol.val() == 0.0 {
+            return (growth, growth, T::from_f64(0.5));
+        }
+        let u = (vol * dt.sqrt()).exp();
+        let d = T::one() / u;
+        (u, d, (growth - d) / (u - d))
+    }
+    fn notice_conversion<T: Real>(spot: T, ratio: T, continuation: (T, T)) -> (T, T) {
+        let conversion = spot * ratio;
+        if conversion.val() > continuation.0.val() {
+            (conversion, T::zero())
+        } else {
+            continuation
+        }
+    }
+
+    /// Roll back a dividend-free segment, retaining the TF cash component.
+    fn notice_segment<T: Real>(
+        spec: &NoticePeriodConvertibleSpec<T>,
+        spot: T,
+        start: T,
+        end: T,
+        steps: usize,
+        terminal: &mut dyn FnMut(T, T) -> (T, T),
+        exercise: &mut dyn FnMut(T, T, (T, T)) -> (T, T),
+    ) -> (T, T) {
+        let b = &spec.bond;
+        let dt = (end - start) / steps as f64;
+        let (u, d, p) = reference_crr_step(b.rate - b.div_yield, b.vol, dt);
+        let q = T::one() - p;
+        let (rf, credit) = (
+            (-b.rate * dt).exp(),
+            (-(b.rate + b.credit_spread) * dt).exp(),
+        );
+        let mut coupons = vec![T::zero(); steps + 1];
+        let mut previous = T::zero();
+        for &time in &b.coupon_times {
+            if time.val() > start.val() + 1e-12 && time.val() <= end.val() + 1e-12 {
+                let k = (((time - start) / dt).val().round() as usize).clamp(1, steps);
+                coupons[k] += b.face_value * b.coupon_rate * (time - previous);
+            }
+            previous = time;
+        }
+        let mut v = vec![(T::zero(), T::zero()); steps + 1];
+        for (j, value) in v.iter_mut().enumerate() {
+            let s = spot * u.powf((steps - j) as f64) * d.powf(j as f64);
+            *value = terminal(s, coupons[steps]);
+        }
+        for k in (0..steps).rev() {
+            for j in 0..=k {
+                let cash = credit * (p * v[j].1 + q * v[j + 1].1);
+                let equity = rf * (p * (v[j].0 - v[j].1) + q * (v[j + 1].0 - v[j + 1].1));
+                let s = spot * u.powf((k - j) as f64) * d.powf(j as f64);
+                let value = exercise(
+                    s,
+                    start + dt * k as f64,
+                    (cash + equity + coupons[k], cash + coupons[k]),
+                );
+                assert!(
+                    value.0.val().is_finite() && value.1.val().is_finite(),
+                    "non-finite notice lattice value"
+                );
+                v[j] = value;
+            }
+        }
+        v[0]
+    }
+
+    // Splitting at the actual dividend date preserves the cash jump and the
+    // pre-dividend American decision, rather than replacing notice with a European call.
+    fn notice_window<T: Real>(
+        spec: &NoticePeriodConvertibleSpec<T>,
+        spot: T,
+        start: T,
+        end: T,
+        steps: usize,
+        american: bool,
+    ) -> (T, T) {
+        let b = &spec.bond;
+        let call = b.call_price.expect("notice requires a call price");
+        if end.val() <= start.val() + 1e-12 {
+            return notice_conversion(spot, b.conversion_ratio, (call, call));
+        }
+        let split = spec
+            .dividend_time
+            .filter(|t| t.val() > start.val() + 1e-12 && t.val() <= end.val() + 1e-12);
+        let stop = split.unwrap_or(end);
+        let mut terminal = |s: T, coupon: T| {
+            if split.is_some() {
+                let mut after = notice_window(
+                    spec,
+                    (s - spec.dividend_amount).max_val(T::zero()),
+                    stop,
+                    end,
+                    steps,
+                    american,
+                );
+                after.0 += coupon;
+                after.1 += coupon;
+                if american {
+                    notice_conversion(s, b.conversion_ratio, after)
+                } else {
+                    after
+                }
+            } else {
+                notice_conversion(s, b.conversion_ratio, (call + coupon, call + coupon))
+            }
+        };
+        let mut exercise = |s, _, value| {
+            if american {
+                notice_conversion(s, b.conversion_ratio, value)
+            } else {
+                value
+            }
+        };
+        notice_segment(spec, spot, start, stop, steps, &mut terminal, &mut exercise)
+    }
+
+    pub(super) fn notice_main<T: Real>(
+        spec: &NoticePeriodConvertibleSpec<T>,
+        spot: T,
+        start: T,
+        main_steps: usize,
+        notice_steps: usize,
+        american_notice: bool,
+    ) -> (T, T) {
+        let b = &spec.bond;
+        let split = spec.dividend_time.filter(|t| t.val() > start.val() + 1e-12);
+        let end = split.unwrap_or(b.maturity);
+        let steps = (((end - start) / b.maturity).val() * main_steps as f64)
+            .ceil()
+            .max(1.0) as usize;
+        let mut terminal = |s: T, coupon: T| {
+            let mut value = if split.is_some() {
+                notice_main(
+                    spec,
+                    (s - spec.dividend_amount).max_val(T::zero()),
+                    end,
+                    main_steps,
+                    notice_steps,
+                    american_notice,
+                )
+            } else {
+                (b.face_value, b.face_value)
+            };
+            value.0 += coupon;
+            value.1 += coupon;
+            notice_conversion(s, b.conversion_ratio, value)
+        };
+        let mut exercise = |s: T, time: T, mut value: (T, T)| {
+            if b.call_price.is_some() && s.val() >= spec.soft_call_trigger_spot.val() {
+                let expiry = (time + spec.notice_period).min_val(b.maturity);
+                let ceiling = notice_window(spec, s, time, expiry, notice_steps, american_notice);
+                if ceiling.0.val() < value.0.val() {
+                    value = ceiling;
+                }
+            }
+            if let Some(put) = b.put_price
+                && put.val() > value.0.val()
+            {
+                value = (put, put);
+            }
+            notice_conversion(s, b.conversion_ratio, value)
+        };
+        notice_segment(spec, spot, start, end, steps, &mut terminal, &mut exercise)
+    }
+}
+
+#[test]
+fn notice_surface_matches_independent_nested_trees_and_american_only_route() {
+    for dividend in [None, Some(0.37)] {
+        for vol in [0.0, 0.3] {
+            for spot in [6.0, 10.1, 14.0] {
+                let mut spec = NoticePeriodConvertibleSpec {
+                    bond: notice_bond(spot),
+                    notice_period: 0.35,
+                    soft_call_trigger_spot: 0.1,
+                    dividend_time: dividend,
+                    dividend_amount: if dividend.is_some() { 1.4 } else { 0.0 },
+                };
+                spec.bond.rate = 0.02;
+                spec.bond.credit_spread = 0.03;
+                spec.bond.div_yield = 0.08;
+                spec.bond.vol = vol;
+                spec.bond.coupon_rate = 0.04;
+                spec.bond.coupon_times = vec![0.4, 1.0];
+                for (n, m) in [(4, 3), (7, 5)] {
+                    let actual = price_convertible_bond_with_notice_shout(&spec, n, m);
+                    let american =
+                        notice_subtree_reference::notice_main(&spec, spot, 0.0, n, m, true);
+                    let european =
+                        notice_subtree_reference::notice_main(&spec, spot, 0.0, n, m, false);
+                    assert!(
+                        (actual.total_price - american.0).abs() < 1e-9,
+                        "{actual:?} vs {american:?}"
+                    );
+                    assert!((actual.bond_floor - american.1).abs() < 1e-9);
+                    assert!((actual.european_notice_price - european.0).abs() < 1e-9);
+                    assert_eq!(
+                        price_convertible_bond_with_notice(&spec, n, m),
+                        (actual.total_price, actual.bond_floor)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn notice_surface_cache_preserves_zero_coupon_and_rate_tangents() {
+    type D = Dual<2>;
+    let mut spec = NoticePeriodConvertibleSpec {
+        bond: notice_bond(D::from_value(10.7)),
+        notice_period: D::from_value(0.4),
+        soft_call_trigger_spot: D::from_value(0.1),
+        dividend_time: None,
+        dividend_amount: D::zero(),
+    };
+    spec.bond.coupon_rate = D::variable(0.0, 0);
+    spec.bond.rate = D::variable(0.02, 1);
+    spec.bond.coupon_times = [0.25, 0.75, 1.0].map(D::from_value).to_vec();
+    spec.bond.credit_spread = D::from_value(0.03);
+    let actual = price_convertible_bond_with_notice(&spec, 10, 6);
+    let expected =
+        notice_subtree_reference::notice_main(&spec, spec.bond.spot, D::zero(), 10, 6, true);
+    for (actual, expected) in [(actual.0, expected.0), (actual.1, expected.1)] {
+        assert!((actual.val - expected.val).abs() < 1e-10);
+        for i in 0..2 {
+            assert!(
+                (actual.d[i] - expected.d[i]).abs() < 1e-8,
+                "{actual:?} vs {expected:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reused_afv_factors_retain_cb_and_floor_rate_and_hazard_risk() {
+    fn spec<T: Real>(rate: T, hazard: T) -> AfvConvertibleBondSpec<T> {
+        AfvConvertibleBondSpec {
+            spot: T::from_f64(97.0),
+            conversion_ratio: T::one(),
+            face_value: T::from_f64(100.0),
+            coupon_rate: T::from_f64(0.02),
+            maturity: T::from_f64(2.0),
+            rate,
+            div_yield: T::from_f64(0.01),
+            vol: T::from_f64(0.3),
+            base_hazard_rate: hazard,
+            hazard_equity_elasticity: T::from_f64(0.7),
+            equity_loss_on_default_eta: T::one(),
+            bond_recovery_rate: T::from_f64(0.4),
+            call_price: None,
+            soft_call_trigger_spot: None,
+            put_price: None,
+        }
+    }
+    let actual = price_convertible_bond_afv_pde(
+        &spec(Dual::<2>::variable(0.02, 0), Dual::variable(0.03, 1)),
+        41,
+        50,
+    );
+    for i in 0..2 {
+        let bump = 1e-5;
+        let mut up = [0.02, 0.03];
+        let mut down = up;
+        up[i] += bump;
+        down[i] -= bump;
+        let up = price_convertible_bond_afv_pde(&spec(up[0], up[1]), 41, 50);
+        let down = price_convertible_bond_afv_pde(&spec(down[0], down[1]), 41, 50);
+        for (ad, high, low) in [
+            (actual.total_price, up.total_price, down.total_price),
+            (actual.bond_floor, up.bond_floor, down.bond_floor),
+        ] {
+            let fd = (high - low) / (2.0 * bump);
+            assert!((ad.d[i] - fd).abs() < 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

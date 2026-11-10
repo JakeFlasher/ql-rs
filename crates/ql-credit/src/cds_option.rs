@@ -1865,6 +1865,7 @@ pub struct PanSingletonSovereignCdsDistressRiskAnalytics<T: Real> {
 /// intensity term structure model identifying risk-neutral persistence distortion
 /// ($\kappa^{\mathbb{Q}} = \kappa^{\mathbb{P}} - \eta_{\text{distress}}\sigma_\lambda$),
 /// lognormal convexity, and the sovereign distress risk premium across 1Y and 5Y CDS tenors.
+#[inline(always)]
 pub fn evaluate_pan_singleton_sovereign_cds_distress_risk_premium<T: Real>(
     spec: &PanSingletonSovereignCdsDistressRiskSpec<T>,
 ) -> PanSingletonSovereignCdsDistressRiskAnalytics<T> {
@@ -2281,7 +2282,7 @@ pub struct EricssonJacobsOviedoCdsDeterminantsAnalytics<T: Real> {
 /// Evaluates the Ericsson, Jacobs & Oviedo (2009) three-determinant CDS
 /// spread model where leverage and volatility widen spreads while higher
 /// riskless yields increase risk-neutral asset drift and compress spreads.
-#[inline]
+#[inline(always)]
 pub fn evaluate_ericsson_jacobs_oviedo_cds_leverage_vol_rate_sensitivity<T: Real>(
     spec: &EricssonJacobsOviedoCdsDeterminantsSpec<T>,
 ) -> EricssonJacobsOviedoCdsDeterminantsAnalytics<T> {
@@ -2945,7 +2946,7 @@ pub struct BerndtDouglasDuffieFergusonCdsReport<S> {
 }
 
 /// Evaluates the Berndt, Douglas, Duffie & Ferguson (2018) corporate CDS risk premium model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_berndt_douglas_duffie_ferguson_cds_risk_premium<S: Real>(
     cfg: &BerndtDouglasDuffieFergusonCdsSpec<S>,
 ) -> BerndtDouglasDuffieFergusonCdsReport<S> {

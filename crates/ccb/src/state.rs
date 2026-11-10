@@ -41,7 +41,7 @@ impl TriggerObservation {
         status: ObservationStatus,
         rule: TriggerRule,
     ) -> Option<Self> {
-        if close.is_some_and(|value| !value.is_finite())
+        if close.is_some_and(|value| !value.is_finite() || value <= 0.0)
             || !conversion_price.is_finite()
             || conversion_price <= 0.0
             || !rule.threshold.is_finite()
@@ -455,7 +455,27 @@ pub struct EventStateKey {
     pub trigger_counters: Vec<TriggerCounterKey>,
 }
 
+impl EventStateKey {
+    /// Include conversion rights absent from the dated event ledger. Keep the
+    /// existing key layout; this is an exact context encoding, not a hash.
+    pub(crate) fn with_conversion_context(
+        mut self,
+        spec: &crate::contract::ConvertibleBondSpec,
+    ) -> Self {
+        self.event_version.0 = format!(
+            "{}|conversion={:?}|transfer_restrictions={:?}",
+            self.event_version.0, spec.conversion, spec.transfer_restrictions
+        );
+        self
+    }
+}
+
 impl ConvertibleState {
+    /// Preserve independently quoted ratio and price through principal/reset changes.
+    pub(crate) fn conversion_ratio_multiplier(&self) -> f64 {
+        self.conversion_ratio / (self.outstanding_principal / self.conversion_price)
+    }
+
     pub fn initial(spec: &ValidatedContractSpec) -> Self {
         Self {
             conversion_ratio: spec.spec.conversion.initial_ratio,
@@ -582,6 +602,26 @@ pub(crate) fn replay_historical_with_options(
             .then(left.source_id().cmp(right.source_id()))
     });
 
+    for (index, action) in corporate_actions.iter().enumerate() {
+        if action.validate().is_err()
+            || action.date() < spec.spec.issue_date
+            || action.date() > spec.spec.maturity_date
+        {
+            return Err(CbDataError::InvalidObservation {
+                date: action.date(),
+            });
+        }
+        if corporate_actions[index + 1..]
+            .iter()
+            .take_while(|other| other.date() == action.date())
+            .any(|other| action.conflicts_on_same_date(other))
+        {
+            return Err(CbDataError::ConflictingObservation {
+                date: action.date(),
+            });
+        }
+    }
+
     let mut previous_date = None;
     let mut prevailing_close = None;
     let mut action_idx = 0usize;
@@ -603,7 +643,10 @@ pub(crate) fn replay_historical_with_options(
             .observed_at
             .to_utc_nanos()
             .map_err(|_| CbDataError::InvalidTimestamp)?;
-        if close.close.is_some_and(|value| !value.is_finite()) {
+        if close
+            .close
+            .is_some_and(|value| !value.is_finite() || value <= 0.0)
+        {
             return Err(CbDataError::InvalidObservation { date: close.date });
         }
         if let Some(published_at) = &close.published_at {
@@ -641,7 +684,7 @@ pub(crate) fn replay_historical_with_options(
                 spec,
                 corporate_actions[action_idx],
                 &mut prevailing_close,
-            );
+            )?;
             action_idx += 1;
         }
         let observation = HistoricalObservation {
@@ -700,7 +743,7 @@ pub(crate) fn replay_historical_with_options(
             spec,
             corporate_actions[action_idx],
             &mut prevailing_close,
-        );
+        )?;
         action_idx += 1;
     }
 
@@ -799,20 +842,37 @@ fn apply_action(
     spec: &ValidatedContractSpec,
     action: &CorporateAction,
     prevailing_spot: &mut Option<f64>,
-) {
+) -> Result<(), CbDataError> {
     if let CorporateAction::PartialRedemption { fraction, .. } = action {
         state.outstanding_principal *= 1.0 - fraction;
+        state.conversion_ratio *= 1.0 - fraction;
     } else {
+        let principal_fraction = state.outstanding_principal / spec.spec.face_per_unit;
+        let mut ratio = state.conversion_ratio / principal_fraction;
         apply_corporate_action_terms_with_spot(
             spec,
             &mut state.conversion_price,
-            &mut state.conversion_ratio,
+            &mut ratio,
             action,
             *prevailing_spot,
         );
+        state.conversion_ratio = ratio * principal_fraction;
+    }
+    if [
+        state.outstanding_principal,
+        state.conversion_price,
+        state.conversion_ratio,
+    ]
+    .iter()
+    .any(|value| !value.is_finite() || *value <= 0.0)
+    {
+        return Err(CbDataError::InvalidObservation {
+            date: action.date(),
+        });
     }
     *prevailing_spot =
         prevailing_spot.map(|spot| crate::resolve::corporate_action_spot(spot, action));
+    Ok(())
 }
 
 /// Apply the CSRC conversion-price/ratio transform for one corporate action.
@@ -838,17 +898,18 @@ pub(crate) fn apply_corporate_action_terms_with_spot(
 ) {
     let decimals = spec.spec.conversion_settlement.price_decimals;
     let face = spec.spec.face_per_unit;
+    let ratio_multiplier = *conversion_ratio / (face / *conversion_price);
     match action {
         CorporateAction::PartialRedemption { .. } => {}
         CorporateAction::BonusOrSplit { factor, .. } if factor.is_finite() && *factor > 0.0 => {
             *conversion_price = round_half_up_decimals(*conversion_price / *factor, decimals)
                 .max(f64::MIN_POSITIVE);
-            *conversion_ratio = face / *conversion_price;
+            *conversion_ratio = ratio_multiplier * (face / *conversion_price);
         }
         CorporateAction::CapitalReduction { factor, .. } if factor.is_finite() && *factor > 0.0 => {
             *conversion_price = round_half_up_decimals(*conversion_price / *factor, decimals)
                 .max(f64::MIN_POSITIVE);
-            *conversion_ratio = face / *conversion_price;
+            *conversion_ratio = ratio_multiplier * (face / *conversion_price);
         }
         CorporateAction::DownwardReset { new_price, .. }
             if new_price.is_finite() && *new_price > 0.0 =>
@@ -857,7 +918,7 @@ pub(crate) fn apply_corporate_action_terms_with_spot(
                 .max(statutory_floor_for(spec))
                 .min(*conversion_price)
                 .max(f64::MIN_POSITIVE);
-            *conversion_ratio = face / *conversion_price;
+            *conversion_ratio = ratio_multiplier * (face / *conversion_price);
         }
         CorporateAction::RightsIssue {
             subscription_price,
@@ -871,7 +932,7 @@ pub(crate) fn apply_corporate_action_terms_with_spot(
                     decimals,
                 )
                 .max(f64::MIN_POSITIVE);
-                *conversion_ratio = face / *conversion_price;
+                *conversion_ratio = ratio_multiplier * (face / *conversion_price);
             }
         }
         CorporateAction::AdditionalIssue {
@@ -889,7 +950,7 @@ pub(crate) fn apply_corporate_action_terms_with_spot(
                     decimals,
                 )
                 .max(f64::MIN_POSITIVE);
-                *conversion_ratio = face / *conversion_price;
+                *conversion_ratio = ratio_multiplier * (face / *conversion_price);
             }
         }
         CorporateAction::Dividend {
@@ -912,7 +973,7 @@ pub(crate) fn apply_corporate_action_terms_with_spot(
                 round_half_up_decimals(adjusted.max(anti_dilution_floor(spec)), decimals)
                     .max(anti_dilution_floor(spec))
                     .max(f64::MIN_POSITIVE);
-            *conversion_ratio = face / *conversion_price;
+            *conversion_ratio = ratio_multiplier * (face / *conversion_price);
         }
         CorporateAction::EquityDistribution {
             cash_dividend_per_share,
@@ -937,7 +998,7 @@ pub(crate) fn apply_corporate_action_terms_with_spot(
                 )
                 .max(anti_dilution_floor(spec))
                 .max(f64::MIN_POSITIVE);
-                *conversion_ratio = face / *conversion_price;
+                *conversion_ratio = ratio_multiplier * (face / *conversion_price);
             }
         }
         _ => {}

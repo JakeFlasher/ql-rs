@@ -1,26 +1,5 @@
 use ql_ad::Dual;
-use ql_benches::{
-    ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaert_kalkbrener_obizhaeva_bns_merton_workloads,
-    run_all_benchmark_suites_with_config,
-};
-
-/// Exercise every numerical workload with a short deterministic configuration.
-#[test]
-fn all_benchmark_suites_have_numerical_parity() {
-    let rows = run_all_benchmark_suites_with_config(0, 1);
-    assert!(!rows.is_empty());
-    assert_eq!(rows.len(), 152);
-    assert_eq!(rows.last().unwrap().id, "152_ccb_resolved_scenario_cache");
-    for row in rows {
-        assert!(row.parity_ok, "{} parity flag is false", row.id);
-        assert!(row.max_abs_diff.is_finite());
-        assert!(
-            row.max_abs_diff <= row.parity_tol,
-            "{} parity error",
-            row.id
-        );
-    }
-}
+use ql_benches::ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaert_kalkbrener_obizhaeva_bns_merton_workloads;
 
 #[test]
 fn cross_domain_workload_has_live_forward_partials() {

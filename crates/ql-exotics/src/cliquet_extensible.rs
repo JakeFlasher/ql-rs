@@ -2005,6 +2005,7 @@ pub struct CarrLeeCorridorVarianceSwapAnalytics<T: Real> {
 /// Evaluates the Carr & Lee (2009, §4) static $2/K^2$ strip replication truncated to the
 /// corridor $[B_{\text{low}}, \infty)$, decomposing total variance $K_{\text{var}}^{\text{tot}} = K_{\text{var}}^{\text{up}} + K_{\text{var}}^{\text{down}}$:
 /// $$K_{\text{var}}^{\text{up}}(b) = K_{\text{var}}^{\text{tot}} \Phi(-d_2(b)) + 2\sigma_0\psi\sigma_0\sqrt{T}\phi(d_2(b)), \qquad b = \ln(B_{\text{low}} / F_0).$$
+#[inline(always)]
 pub fn evaluate_carr_lee_corridor_conditional_variance_swap<T: Real>(
     spec: &CarrLeeCorridorVarianceSwapSpec<T>,
 ) -> CarrLeeCorridorVarianceSwapAnalytics<T> {
@@ -2725,7 +2726,7 @@ pub struct GerberShiuDiscountedPenaltyLookbackAnalytics<T: Real> {
 
 /// Evaluates the Gerber & Shiu (1998) expected discounted penalty function
 /// and perpetual lookback/barrier value under jump-diffusion surplus.
-#[inline]
+#[inline(always)]
 pub fn evaluate_gerber_shiu_discounted_penalty_perpetual_lookback<T: Real>(
     spec: &GerberShiuDiscountedPenaltyLookbackSpec<T>,
 ) -> GerberShiuDiscountedPenaltyLookbackAnalytics<T> {
@@ -3450,7 +3451,7 @@ pub struct DiGrazianoRogersMarkovCliquetReport<S> {
 }
 
 /// Evaluates the Di Graziano & Rogers (2009) Markov-modulated forward-reset cliquet model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_di_graziano_rogers_markov_modulated_cliquet<S: Real>(
     cfg: &DiGrazianoRogersMarkovCliquetSpec<S>,
 ) -> DiGrazianoRogersMarkovCliquetReport<S> {
@@ -3737,7 +3738,7 @@ pub struct HardyRegimeSwitchingGmmbMetrics<S> {
 }
 
 /// Evaluates the Hardy (2001) Markov regime-switching GMMB and ratchet guarantee model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_hardy_regime_switching_gmmb_ratchet<S: Real>(
     spec: &HardyRegimeSwitchingGmmbSpec<S>,
 ) -> HardyRegimeSwitchingGmmbMetrics<S> {
@@ -3827,7 +3828,7 @@ pub struct MilevskySalisburyGmwbMetrics<S> {
 }
 
 /// Evaluates the Milevsky & Salisbury (2006) GMWB variable annuity guarantee valuation.
-#[inline]
+#[inline(always)]
 pub fn evaluate_milevsky_salisbury_gmwb_withdrawal_guarantee<S: Real>(
     spec: &MilevskySalisburyGmwbSpec<S>,
 ) -> MilevskySalisburyGmwbMetrics<S> {

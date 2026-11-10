@@ -1287,6 +1287,15 @@ impl ConvertibleMarketSnapshot {
 
     /// Revalidate public/deserialized fields, including curve node domains.
     pub fn validate(&self) -> Result<(), CbMarketError> {
+        self.validate_inputs(true)
+    }
+
+    /// Pricing consumes relative curve times, not their reference-date metadata.
+    pub(crate) fn validate_for_pricing(&self) -> Result<(), CbMarketError> {
+        self.validate_inputs(false)
+    }
+
+    fn validate_inputs(&self, check_reference_dates: bool) -> Result<(), CbMarketError> {
         let invalid = |message: &str| CbMarketError::InvalidMarketInput(message.into());
         if !self.spot.is_finite() || self.spot <= 0.0 {
             return Err(invalid("spot must be finite and positive"));
@@ -1299,7 +1308,7 @@ impl ConvertibleMarketSnapshot {
                 && values.iter().all(|v| v.is_finite())
         };
         let discount = &self.discount_curve;
-        if discount.reference_date != self.valuation_date
+        if (check_reference_dates && discount.reference_date != self.valuation_date)
             || !valid_nodes(&discount.times, &discount.discounts)
             || discount.times.first().is_some_and(|t| *t <= 0.0)
             || discount.discounts.iter().any(|v| *v <= 0.0)
@@ -1309,7 +1318,7 @@ impl ConvertibleMarketSnapshot {
             ));
         }
         if let Some(curve) = &self.credit_curve
-            && (curve.reference_date != self.valuation_date
+            && ((check_reference_dates && curve.reference_date != self.valuation_date)
                 || !valid_nodes(&curve.pillar_times, &curve.hazard_rates)
                 || curve.pillar_times.first().is_some_and(|t| *t <= 0.0)
                 || curve.hazard_rates.iter().any(|v| *v < 0.0))

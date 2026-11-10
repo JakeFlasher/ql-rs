@@ -4422,6 +4422,7 @@ pub struct GarlappiUppalWangMultiPriorPortfolioAnalytics<T: Real> {
 /// portfolio optimization:
 /// $$\max_{w^\top \mathbf{1} = 1} \min_{(\hat{\mu}-\mu)^\top \Sigma_{\hat{\mu}}^{-1}(\hat{\mu}-\mu) \le \varepsilon} \left(w^\top \mu - \frac{\gamma}{2}w^\top \Sigma w\right) = \max_{w^\top \mathbf{1} = 1} \left(w^\top \hat{\mu} - \sqrt{\frac{\varepsilon}{T_{\text{obs}}}}\sqrt{w^\top \Sigma w} - \frac{\gamma}{2}w^\top \Sigma w\right),$$
 /// which shrinks the classical Markowitz tilt toward the Global Minimum Variance (GMV) weight $w_1^{\text{GMV}}$.
+#[inline(always)]
 pub fn evaluate_garlappi_uppal_wang_multi_prior_ambiguity_portfolio<T: Real>(
     spec: &GarlappiUppalWangMultiPriorPortfolioSpec<T>,
 ) -> GarlappiUppalWangMultiPriorPortfolioAnalytics<T> {
@@ -4652,6 +4653,7 @@ pub struct MoreiraMuirVolatilityManagedPortfolioAnalytics<T: Real> {
 /// $f_t^\sigma = \frac{c}{RV_{t-1}^2} f_t$, computing the inverse-variance weight,
 /// spanning alpha $\alpha_{\text{MM}} = \mu_f c (\mathbb{E}[1/\sigma_t^2] - 1/\bar{\sigma}_f^2)$,
 /// and net-of-turnover appraisal ratio gain.
+#[inline(always)]
 pub fn evaluate_moreira_muir_volatility_managed_portfolio_alpha<T: Real>(
     spec: &MoreiraMuirVolatilityManagedPortfolioSpec<T>,
 ) -> MoreiraMuirVolatilityManagedPortfolioAnalytics<T> {
@@ -5018,7 +5020,7 @@ pub struct MaccheroniMarinacciRuffinoAmbiguityPortfolioAnalytics<T: Real> {
 
 /// Evaluates the Maccheroni, Marinacci & Ruffino (2013) ambiguity-averse
 /// mean-variance portfolio allocation and certainty-equivalent ambiguity penalty.
-#[inline]
+#[inline(always)]
 pub fn evaluate_maccheroni_marinacci_ruffino_alpha_ambiguity_portfolio<T: Real>(
     spec: &MaccheroniMarinacciRuffinoAmbiguityPortfolioSpec<T>,
 ) -> MaccheroniMarinacciRuffinoAmbiguityPortfolioAnalytics<T> {
@@ -5702,7 +5704,7 @@ pub struct ChopraZiembaEstimationSensitivityReport<S> {
 }
 
 /// Evaluates the Chopra & Ziemba (1993) mean/variance/covariance estimation error loss hierarchy.
-#[inline]
+#[inline(always)]
 pub fn evaluate_chopra_ziemba_mean_variance_estimation_sensitivity<S: Real>(
     cfg: &ChopraZiembaEstimationSensitivitySpec<S>,
 ) -> ChopraZiembaEstimationSensitivityReport<S> {
@@ -5985,7 +5987,7 @@ pub struct KoijenRodriguezSbuelzAllocationMetrics<S> {
 }
 
 /// Evaluates the Koijen, Rodriguez & Sbuelz (2009) momentum and mean-reversion strategic allocation model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_koijen_rodriguez_sbuelz_momentum_mean_reversion_allocation<S: Real>(
     spec: &KoijenRodriguezSbuelzAllocationSpec<S>,
 ) -> KoijenRodriguezSbuelzAllocationMetrics<S> {

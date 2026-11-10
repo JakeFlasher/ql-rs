@@ -1,7 +1,7 @@
 use crate::afv::{
     AfvPdeConfig, CoupledClausePdeConfig, CoupledClausePdeResult, CtmcConfig, HestonCbConfig,
     TwoFactorCbConfig, price_afv_pde, price_coupled_clause_afv_pde, price_ctmc_cb,
-    price_heston_stochastic_vol_cb, price_two_factor_cb,
+    price_heston_cb_only, price_two_factor_cb_only,
 };
 use crate::analytics::{
     ParityReport, ThreeLineZone, accrued_interest_per_100, bond_yield_analytics_with_tax,
@@ -24,7 +24,7 @@ use ql_math::brent_solve;
 use ql_time::DayCounter;
 use ql_vol::black_scholes_price;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CbModel {
@@ -421,7 +421,7 @@ impl CbValuationCacheKey {
 #[derive(Clone, Debug)]
 pub struct CbValuationCache {
     entries: BTreeMap<CbValuationCacheKey, ConvertibleBondReport>,
-    order: Vec<CbValuationCacheKey>,
+    order: VecDeque<CbValuationCacheKey>,
     max_entries: usize,
     hits: usize,
     misses: usize,
@@ -431,7 +431,7 @@ impl CbValuationCache {
     pub fn new(max_entries: usize) -> Self {
         Self {
             entries: BTreeMap::new(),
-            order: Vec::new(),
+            order: VecDeque::new(),
             max_entries,
             hits: 0,
             misses: 0,
@@ -474,14 +474,13 @@ impl CbValuationCache {
         self.misses += 1;
         if self.max_entries > 0 {
             while self.entries.len() >= self.max_entries {
-                let Some(oldest) = self.order.first().cloned() else {
+                let Some(oldest) = self.order.pop_front() else {
                     break;
                 };
-                self.order.remove(0);
                 self.entries.remove(&oldest);
             }
             self.entries.insert(key.clone(), report.clone());
-            self.order.push(key);
+            self.order.push_back(key);
         }
         Ok((report, false))
     }
@@ -1907,7 +1906,9 @@ fn eval_smooth_tf_lattice<T: Real>(
         .min_val(T::one());
     let df_rf = (-rf * dt).exp();
     let df_credit = (-(rf + hazard * (T::one() - recovery)) * dt).exp();
-    let base_ratio = T::from_f64(100.0) / conv_price.max_val(T::from_f64(1e-12));
+    let conversion_face =
+        T::from_f64(contract.state.conversion_ratio * contract.state.conversion_price * face_scale);
+    let base_ratio = conversion_face / conv_price.max_val(T::from_f64(1e-12));
 
     let conversion_value = |node_spot: T| {
         let effective_ratio = if let (Some(trigger_ratio), Some(floor_price)) =
@@ -1916,7 +1917,7 @@ fn eval_smooth_tf_lattice<T: Real>(
             let reset_weight = (T::from_f64(trigger_ratio) * conv_price - node_spot)
                 .smooth_heaviside(T::zero(), smoothing_width);
             let reset_ratio = smooth_max_lattice(
-                T::from_f64(100.0) / node_spot.max_val(T::from_f64(floor_price.max(1e-12))),
+                conversion_face / node_spot.max_val(T::from_f64(floor_price.max(1e-12))),
                 base_ratio,
                 smoothing_width,
             );
@@ -2003,6 +2004,7 @@ pub fn lattice_ad_cb_greeks(
     steps: usize,
     smoothing_width: f64,
 ) -> Result<LatticeAdCbGreeks, CbPricingError> {
+    market.validate_for_pricing()?;
     if steps < 2 {
         return Err(CbPricingError::InvalidRequest(
             "lattice steps must be at least two".into(),
@@ -2129,6 +2131,7 @@ pub fn smooth_ad_cb_greeks(
     market: &ConvertibleMarketSnapshot,
     smoothing_width: f64,
 ) -> Result<SmoothAdCbGreeks, CbPricingError> {
+    market.validate_for_pricing()?;
     if !smoothing_width.is_finite() || smoothing_width <= 0.0 {
         return Err(CbPricingError::InvalidRequest(
             "smoothing width must be finite and positive".into(),
@@ -2179,7 +2182,7 @@ pub fn smooth_ad_cb_greeks(
     let borrow = D::from_f64(borrow_value);
     let vol_call = black_scholes_price(spot, conversion_price, sigma, expiry, rf, borrow, true);
     let vol_put = black_scholes_price(spot, conversion_price, sigma, expiry, rf, borrow, false);
-    let ratio = D::from_f64(contract.spec.spec.face_per_unit)
+    let ratio = D::from_f64(contract.state.conversion_ratio * contract.state.conversion_price)
         / conversion_price.max_val(D::from_f64(1e-12));
     let conversion = ratio * spot;
     let option_raw = ratio * (vol_call + D::from_f64(0.5) * vol_put);
@@ -2226,6 +2229,7 @@ pub fn try_price_cb(
     market: &ConvertibleMarketSnapshot,
     request: &CbPricingRequest,
 ) -> Result<ConvertibleBondReport, CbPricingError> {
+    market.validate_for_pricing()?;
     if market.valuation_date != contract.valuation_date {
         return Err(CbPricingError::InvalidRequest(
             "market and resolved contract valuation dates must match".into(),
@@ -2498,7 +2502,7 @@ fn dispatch_cb_model(
             )
         }
         CbModel::TwoFactor(config) => {
-            let result = price_two_factor_cb(contract, market, config)?.report;
+            let result = price_two_factor_cb_only(contract, market, config)?;
             (
                 result.total_price,
                 result.bond_floor,
@@ -2507,7 +2511,7 @@ fn dispatch_cb_model(
             )
         }
         CbModel::Heston(config) => {
-            let result = price_heston_stochastic_vol_cb(contract, market, config)?.report;
+            let result = price_heston_cb_only(contract, market, config)?;
             (
                 result.total_price,
                 result.bond_floor,
@@ -2800,7 +2804,7 @@ pub fn price_cb_with_certified_surrogate(
     market: &ConvertibleMarketSnapshot,
     request: &CbPricingRequest,
 ) -> Result<CbSurrogateValuationReport, CbPricingError> {
-    market.validate()?;
+    market.validate_for_pricing()?;
     if market.valuation_date != contract.valuation_date
         || market.venue != contract.spec.spec.venue
         || market.currency != contract.spec.spec.currency
@@ -2847,7 +2851,7 @@ pub fn price_cb_with_certified_surrogate(
     if !(state_matches && inside_box && envelope_ok) {
         let mut reasons = Vec::new();
         if !state_matches {
-            reasons.push("event-state key/version mismatch".to_string());
+            reasons.push("event-state key/version or conversion-context mismatch".to_string());
         }
         if !inside_box {
             for (name, (value, (lower, upper))) in [
@@ -3249,7 +3253,8 @@ fn bump_borrow(market: &ConvertibleMarketSnapshot, bump: f64) -> ConvertibleMark
 fn bump_conversion_price(contract: &ResolvedConvertibleBond, bump: f64) -> ResolvedConvertibleBond {
     let mut bumped = contract.clone();
     bumped.state.conversion_price = (bumped.state.conversion_price + bump).max(1e-8);
-    bumped.state.conversion_ratio = bumped.spec.spec.face_per_unit / bumped.state.conversion_price;
+    bumped.state.conversion_ratio = contract.state.conversion_ratio
+        * (contract.state.conversion_price / bumped.state.conversion_price);
     bumped
 }
 
@@ -3395,6 +3400,7 @@ fn shift_contract(
             EventKind::CorporateAction(action) => match action {
                 CorporateAction::PartialRedemption { fraction, .. } => {
                     shifted_state.outstanding_principal *= (1.0 - fraction).max(0.0);
+                    shifted_state.conversion_ratio *= (1.0 - fraction).max(0.0);
                 }
                 _ => {
                     apply_corporate_action_terms(
@@ -3430,15 +3436,15 @@ fn shift_contract(
                     })
                 {
                     shifted_state.outstanding_principal *= (1.0 - fraction).max(0.0);
+                    shifted_state.conversion_ratio *= (1.0 - fraction).max(0.0);
                 }
             }
             EventKind::Reset { price, trigger, .. }
                 if trigger.is_none() || shifted_state.reset_active =>
             {
-                shifted_state.conversion_price =
-                    shifted_state.conversion_price.min(*price).max(1e-12);
-                shifted_state.conversion_ratio =
-                    contract.spec.spec.face_per_unit / shifted_state.conversion_price;
+                let new_price = shifted_state.conversion_price.min(*price).max(1e-12);
+                shifted_state.conversion_ratio *= shifted_state.conversion_price / new_price;
+                shifted_state.conversion_price = new_price;
             }
             _ => {}
         }
@@ -3801,6 +3807,53 @@ fn lower_convertible_market(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
 ) -> Result<LoweredConvertibleMarket, CbPricingError> {
+    if market.valuation_date != contract.valuation_date
+        || market.venue != contract.spec.spec.venue
+        || market.currency != contract.spec.spec.currency
+    {
+        return Err(CbPricingError::InvalidRequest(
+            "market identity must match the resolved contract".into(),
+        ));
+    }
+    let spec = &contract.spec.spec;
+    if spec.transfer_restrictions.restricted
+        || spec
+            .transfer_restrictions
+            .conversion_lockup_until
+            .is_some_and(|date| date >= contract.valuation_date)
+        || spec
+            .conversion
+            .suspension_windows
+            .iter()
+            .any(|window| window.end_date >= contract.valuation_date)
+    {
+        return Err(CbPricingError::UnsupportedClause(
+            "fixed-income bridge cannot represent transfer restrictions, lockups or suspensions"
+                .into(),
+        ));
+    }
+    if spec.issuer_calls.iter().any(|call| {
+        call.hard_protection_until
+            .is_some_and(|date| date >= contract.valuation_date)
+            || call
+                .call_waivers
+                .iter()
+                .any(|window| window.end_date >= contract.valuation_date)
+    }) {
+        return Err(CbPricingError::UnsupportedClause(
+            "fixed-income bridge cannot represent future call protection or waivers".into(),
+        ));
+    }
+    if spec
+        .corporate_actions
+        .iter()
+        .any(|action| matches!(action, CorporateAction::PartialRedemption { .. }))
+        || contract.state.outstanding_principal != spec.face_per_unit
+    {
+        return Err(CbPricingError::UnsupportedClause(
+            "fixed-income bridge cannot represent partial redemptions".into(),
+        ));
+    }
     let base_sigma = market
         .equity_surface
         .as_ref()
@@ -3872,7 +3925,9 @@ pub fn to_ql_step_up_convertible_spec(
     reset_floor_conversion_price: Option<f64>,
     use_goldman_sachs_discounting: bool,
 ) -> Result<ql_fixed_income::StepUpConvertibleBondSpec<f64>, CbPricingError> {
-    market.validate().map_err(CbPricingError::Market)?;
+    market
+        .validate_for_pricing()
+        .map_err(CbPricingError::Market)?;
     if let Some(terms) = dilution {
         terms.validate()?;
     }
@@ -3971,7 +4026,9 @@ pub fn to_ql_afv_convertible_spec(
     market: &ConvertibleMarketSnapshot,
     jdcev: Option<&crate::market::JdcevParams>,
 ) -> Result<ql_fixed_income::AfvConvertibleBondSpec<f64>, CbPricingError> {
-    market.validate().map_err(CbPricingError::Market)?;
+    market
+        .validate_for_pricing()
+        .map_err(CbPricingError::Market)?;
     if let Some(params) = jdcev {
         params.validate().map_err(CbPricingError::Market)?;
     }
@@ -4180,6 +4237,7 @@ pub fn price_jlt_rating_migration_cb(
     request: &CbPricingRequest,
     migration_spec: &RatingMigrationMatrixSpec,
 ) -> Result<MultiStateCreditCbReport, CbPricingError> {
+    market.validate_for_pricing()?;
     validate_rating_migration_spec(migration_spec)?;
     let maturity = contract.event_grid.times.last().copied().ok_or_else(|| {
         CbPricingError::InvalidRequest("resolved convertible has no maturity horizon".into())
@@ -4572,7 +4630,9 @@ pub fn price_convertible_asset_swap_schedule(
     market: &ConvertibleMarketSnapshot,
     spec: &AscotTermSheetSpec,
 ) -> Result<AscotCashflowScheduleReport, CbPricingError> {
-    market.validate().map_err(CbPricingError::Market)?;
+    market
+        .validate_for_pricing()
+        .map_err(CbPricingError::Market)?;
     let spec_values = [
         spec.cb_market_dirty_price,
         spec.asset_swap_spread_bps,
@@ -4911,6 +4971,7 @@ pub fn evaluate_afv_ift_cb_risk(
     theta_days: Option<f64>,
     diagnostics: &DiagnosticsRequest,
 ) -> Result<AfvIftCbRiskReport, CbPricingError> {
+    market.validate_for_pricing()?;
     if !contract.spec.spec.face_per_unit.is_finite() || contract.spec.spec.face_per_unit <= 0.0 {
         return Err(CbPricingError::InvalidRequest(
             "face_per_unit must be finite and positive".into(),

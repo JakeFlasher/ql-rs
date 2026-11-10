@@ -118,11 +118,13 @@ impl ResolvedConvertibleBond {
     }
 
     pub fn event_state_key(&self, calendar: &ChinaExchangeCalendar) -> crate::state::EventStateKey {
-        self.state.key(
-            self.valuation_date,
-            calendar.version.id.clone(),
-            self.spec.spec.venue.code(),
-        )
+        self.state
+            .key(
+                self.valuation_date,
+                calendar.version.id.clone(),
+                self.spec.spec.venue.code(),
+            )
+            .with_conversion_context(&self.spec.spec)
     }
 }
 
@@ -543,8 +545,8 @@ fn resolve_contract_inner(
                     );
                 }
                 if trigger.is_none() {
+                    prevailing_ratio *= prevailing_price / *price;
                     prevailing_price = *price;
-                    prevailing_ratio = spec.spec.face_per_unit / prevailing_price;
                 }
             }
             _ => {}
@@ -816,16 +818,11 @@ fn principal_after(partial_redemptions: &[(Date, f64)], initial: f64, target_dat
 
 pub(crate) fn adjusted_equity_terms(
     spec: &crate::contract::ValidatedContractSpec,
+    mut conversion_price: f64,
     ratio: f64,
     spot: f64,
     action: &CorporateAction,
 ) -> (f64, f64) {
-    let face = spec.spec.face_per_unit;
-    let mut conversion_price = if ratio.is_finite() && ratio > 0.0 {
-        face / ratio
-    } else {
-        spec.spec.conversion.initial_price
-    };
     let mut adjusted_ratio = ratio;
     apply_corporate_action_terms_with_spot(
         spec,
@@ -888,8 +885,10 @@ pub(crate) fn conversion_terms_at(
         );
     };
     let mut conversion_price = contract.state.conversion_price;
-    let mut ratio = contract.state.conversion_ratio;
     let face = contract.spec.spec.face_per_unit;
+    let mut principal_fraction = contract.state.outstanding_principal / face;
+    let mut ratio = contract.state.conversion_ratio / principal_fraction;
+    let ratio_multiplier = contract.state.conversion_ratio_multiplier();
     let end_idx = contract
         .event_book
         .events
@@ -901,6 +900,17 @@ pub(crate) fn conversion_terms_at(
             continue;
         }
         match &event.kind {
+            EventKind::Redemption => {
+                if let Some(CorporateAction::PartialRedemption { fraction, .. }) =
+                    contract.spec.spec.corporate_actions.iter().find(|action| {
+                        action.source_id() == event.source_id
+                            && matches!(action, CorporateAction::PartialRedemption { .. })
+                    })
+                {
+                    principal_fraction *= 1.0 - fraction;
+                }
+            }
+
             EventKind::CorporateAction(action) => {
                 apply_corporate_action_terms(
                     &contract.spec,
@@ -950,12 +960,12 @@ pub(crate) fn conversion_terms_at(
                 if *price > 0.0 && (trigger.is_none() || contract.state.reset_active) =>
             {
                 conversion_price = conversion_price.min(*price);
-                ratio = face / conversion_price;
+                ratio = ratio_multiplier * (face / conversion_price);
             }
             _ => {}
         }
     }
-    (conversion_price, ratio)
+    (conversion_price, ratio * principal_fraction)
 }
 
 pub(crate) fn default_settlement(
@@ -1118,6 +1128,49 @@ pub(crate) fn to_rolling_window_trigger(
     )
 }
 
+/// Eligible future closes for the scalar independent-hit mixture. Waivers
+/// reset the seed; cooldown closes still count toward rebuilding the window.
+pub(crate) fn trigger_observation_progress(
+    contract: &ResolvedConvertibleBond,
+    rule: &crate::contract::TriggerRule,
+    date: Date,
+) -> (usize, bool) {
+    let spec = &contract.spec.spec;
+    let call = spec.issuer_calls.iter().find(|call| {
+        call.trigger.as_ref() == Some(rule) && date >= call.start_date && date <= call.end_date
+    });
+    let put = spec.holder_puts.iter().find(|put| {
+        put.trigger.as_ref() == Some(rule) && date >= put.start_date && date <= put.end_date
+    });
+    let mut start = contract.valuation_date.add_days(1);
+    let mut reset_seed = false;
+    if let Some(call) = call {
+        let eligible_start = call
+            .hard_protection_until
+            .map_or(call.start_date, |end| call.start_date.max(end.add_days(1)));
+        start = start.max(eligible_start);
+        if let Some(end) = call
+            .call_waivers
+            .iter()
+            .filter(|window| window.start_date <= date)
+            .map(|window| window.end_date)
+            .max()
+        {
+            start = start.max(end.add_days(1));
+            reset_seed |= end >= contract.valuation_date;
+        }
+    } else if let Some(put) = put {
+        start = start.max(put.start_date);
+    }
+    let first = contract
+        .future_exchange_dates
+        .partition_point(|day| *day < start);
+    let end = contract
+        .future_exchange_dates
+        .partition_point(|day| *day <= date);
+    (end.saturating_sub(first).min(rule.window_days), reset_seed)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn trigger_event_probability_with_vol(
     trigger: Option<&crate::contract::TriggerRule>,
@@ -1146,8 +1199,12 @@ pub(crate) fn trigger_event_probability_with_vol(
         .trigger_counters
         .iter()
         .find(|counter| counter.rule == *rule);
-    let state = space.seed_state(counter);
-    let elapsed = ((date - contract.valuation_date).max(0) as usize).min(rule.window_days);
+    let (elapsed, reset_seed) = trigger_observation_progress(contract, rule, date);
+    let state = if reset_seed {
+        0
+    } else {
+        space.seed_state(counter)
+    };
     if elapsed == 0 {
         return f64::from(space.active(state));
     }

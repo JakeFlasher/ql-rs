@@ -1846,6 +1846,7 @@ pub struct PastorVeronesiPoliticalUncertaintyAnalytics<T: Real> {
 /// precision update $\hat{\sigma}_g^{-2} = \sigma_{g,0}^{-2} + \tau_{\text{learn}}\sigma_{\text{macro}}^{-2}$,
 /// policy adoption probability $p_{\text{change}} = \Phi\!\left(\frac{-\hat{g}_t}{\sqrt{\hat{\sigma}_g^2 + \sigma_{\text{pol}}^2}}\right)$,
 /// and equilibrium political uncertainty equity risk premium.
+#[inline(always)]
 pub fn evaluate_pastor_veronesi_political_uncertainty_risk_premium<T: Real>(
     spec: &PastorVeronesiPoliticalUncertaintySpec<T>,
 ) -> PastorVeronesiPoliticalUncertaintyAnalytics<T> {
@@ -2222,6 +2223,7 @@ pub struct GertlerKaradiUnconventionalMonetaryPolicyAnalytics<T: Real> {
 /// $\phi_t = \frac{\nu_t}{\lambda_{\text{div}} - \mu_t}$, and central bank asset
 /// purchases $\psi_{\text{CB}}$ expand total credit intermediation and compress
 /// the external finance premium during capital-quality crises.
+#[inline(always)]
 pub fn evaluate_gertler_karadi_intermediary_credit_policy<T: Real>(
     spec: &GertlerKaradiUnconventionalMonetaryPolicySpec<T>,
 ) -> GertlerKaradiUnconventionalMonetaryPolicyAnalytics<T> {
@@ -2970,7 +2972,7 @@ pub struct KaltenbrunnerLochstoerProductionLrrAnalytics<T: Real> {
 /// Evaluates the Kaltenbrunner & Lochstoer (2010) production-economy
 /// long-run risk model where optimal investment smooths short-run
 /// consumption and induces persistent expected consumption growth.
-#[inline]
+#[inline(always)]
 pub fn evaluate_kaltenbrunner_lochstoer_production_consumption_smoothing_lrr<T: Real>(
     spec: &KaltenbrunnerLochstoerProductionLrrSpec<T>,
 ) -> KaltenbrunnerLochstoerProductionLrrAnalytics<T> {
@@ -3034,7 +3036,7 @@ pub struct CroceLongRunProductivityQTheoryAnalytics<T: Real> {
 
 /// Evaluates the Croce (2014) long-run productivity risk and Tobin's $q$
 /// production asset pricing model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_croce_long_run_productivity_rd_q_theory_sdf<T: Real>(
     spec: &CroceLongRunProductivityQTheorySpec<T>,
 ) -> CroceLongRunProductivityQTheoryAnalytics<T> {
@@ -3848,7 +3850,7 @@ pub struct KuehnSimutinWangLaborSearchCapmReport<T> {
 }
 
 /// Evaluates the Kuehn–Simutin–Wang (2017) labor search tightness SDF and Labor CAPM model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_kuehn_simutin_wang_labor_search_tightness_sdf<T: Real>(
     cfg: &KuehnSimutinWangLaborSearchCapmConfig<T>,
 ) -> KuehnSimutinWangLaborSearchCapmReport<T> {
@@ -3989,7 +3991,7 @@ pub struct BeloLinVitorinoBrandCapitalSdfReport<T> {
 }
 
 /// Evaluates the Belo–Lin–Vitorino (2014) brand capital accumulation and equity return SDF model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_belo_lin_vitorino_brand_capital_intangible_sdf<T: Real>(
     cfg: &BeloLinVitorinoBrandCapitalSdfConfig<T>,
 ) -> BeloLinVitorinoBrandCapitalSdfReport<T> {
@@ -4304,7 +4306,7 @@ pub struct GourioDisasterBusinessCycleSdfReport<S> {
 }
 
 /// Evaluates the Gourio (2012) time-varying disaster probability business-cycle & SDF model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_gourio_time_varying_disaster_business_cycle_sdf<S: Real>(
     cfg: &GourioDisasterBusinessCycleSdfConfig<S>,
 ) -> GourioDisasterBusinessCycleSdfReport<S> {
@@ -4891,7 +4893,7 @@ pub struct ConstantinidesGhoshHouseholdSkewnessSdfReport<S> {
 /// Uninsurable, permanent, negatively skewed household consumption shocks in recessions
 /// add a third-cumulant term `gamma (gamma + 1)(gamma + 2) / 6 * Skew(Delta c_{i,t+1})`
 /// to the log SDF, matching the equity premium and low risk-free rate with moderate `gamma`.
-#[inline]
+#[inline(always)]
 pub fn evaluate_constantinides_ghosh_household_skewness_lrr_sdf<S: Real>(
     cfg: &ConstantinidesGhoshHouseholdSkewnessSdfConfig<S>,
 ) -> ConstantinidesGhoshHouseholdSkewnessSdfReport<S> {
@@ -5063,7 +5065,7 @@ pub struct KoijenLustigVanNieuwerburghCyclicalSdfReport<S> {
 }
 
 /// Evaluates the Koijen, Lustig & Van Nieuwerburgh (2017) joint stock and bond SDF model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_koijen_lustig_van_nieuwerburgh_bond_stock_cyclical_sdf<S: Real>(
     cfg: &KoijenLustigVanNieuwerburghCyclicalSdfConfig<S>,
 ) -> KoijenLustigVanNieuwerburghCyclicalSdfReport<S> {

@@ -69,6 +69,11 @@ pub struct ConvertibleDeskSnapshot {
     pub currency: ccb::Currency,
     pub face_per_unit: f64,
     pub signed_face_notional: f64,
+    pub net_face_notional: f64,
+    pub gross_face_notional: f64,
+    pub total_cash_pv: f64,
+    /// Typed, position-ordered detail behind the optional frontier display labels.
+    pub frontier_analysis: Option<std::sync::Arc<ql_portfolio::ConvertibleBookFrontierValuation>>,
     pub dirty_price_per_100: f64,
     pub clean_price_per_100: f64,
     pub accrued_interest_per_100: f64,
@@ -102,6 +107,10 @@ impl ConvertibleDeskSnapshot {
             currency,
             face_per_unit,
             signed_face_notional,
+            net_face_notional: signed_face_notional,
+            gross_face_notional: signed_face_notional.abs(),
+            total_cash_pv: dirty_price_per_100 / 100.0 * signed_face_notional,
+            frontier_analysis: None,
             dirty_price_per_100,
             clean_price_per_100: dirty_price_per_100 - accrued_interest_per_100,
             accrued_interest_per_100,
@@ -115,8 +124,9 @@ impl ConvertibleDeskSnapshot {
         }
     }
 
-    /// Construct the display values from cash PV and face units.  Both dirty
-    /// and accrued values are normalized exactly once to a per-100 quote.
+    /// Legacy cash constructor: accrued_cash is PER UNIT, cash_pv is the whole book.
+    /// With no gross notional supplied, zero-net displays use one face unit.
+    /// Book callers should use try_from_book_cash with their actual gross face.
     pub fn from_cash(
         as_of: ql_time::Date,
         scenario: ScenarioKind,
@@ -129,13 +139,23 @@ impl ConvertibleDeskSnapshot {
         accrued_cash: f64,
         hazard_cs01_per_bp: f64,
     ) -> Self {
-        let dirty = if signed_face_notional == 0.0 {
+        let gross = if signed_face_notional == 0.0 {
+            face_per_unit.abs()
+        } else {
+            signed_face_notional.abs()
+        };
+        let denominator = if signed_face_notional == 0.0 {
+            gross
+        } else {
+            signed_face_notional
+        };
+        let dirty = if denominator == 0.0 && cash_pv == 0.0 {
             0.0
         } else {
-            100.0 * cash_pv / signed_face_notional
+            100.0 * (cash_pv / denominator)
         };
         let accrued = 100.0 * accrued_cash / face_per_unit.max(f64::MIN_POSITIVE);
-        Self::new(
+        let mut snapshot = Self::new(
             as_of,
             scenario,
             model,
@@ -146,7 +166,75 @@ impl ConvertibleDeskSnapshot {
             dirty,
             accrued,
             hazard_cs01_per_bp,
-        )
+        );
+        snapshot.gross_face_notional = gross;
+        snapshot.total_cash_pv = cash_pv;
+        snapshot
+    }
+
+    /// Checked book-cash constructor. Accrued cash and PV are both signed BOOK totals.
+    pub fn try_from_book_cash(
+        as_of: ql_time::Date,
+        scenario: ScenarioKind,
+        model: impl Into<String>,
+        risk_method: impl Into<String>,
+        currency: ccb::Currency,
+        face_per_unit: f64,
+        net_face_notional: f64,
+        gross_face_notional: f64,
+        total_cash_pv: f64,
+        total_accrued_cash: f64,
+        hazard_cs01_per_bp: f64,
+    ) -> Result<Self, &'static str> {
+        if [
+            face_per_unit,
+            net_face_notional,
+            gross_face_notional,
+            total_cash_pv,
+            total_accrued_cash,
+            hazard_cs01_per_bp,
+        ]
+        .iter()
+        .any(|x| !x.is_finite())
+            || face_per_unit <= 0.0
+            || gross_face_notional < net_face_notional.abs()
+            || (gross_face_notional == 0.0 && (total_cash_pv != 0.0 || total_accrued_cash != 0.0))
+        {
+            return Err("invalid convertible book cash/notional units");
+        }
+        let denominator = if net_face_notional == 0.0 {
+            gross_face_notional
+        } else {
+            net_face_notional
+        };
+        let per_100 = |cash| {
+            if denominator == 0.0 {
+                0.0
+            } else {
+                100.0 * (cash / denominator)
+            }
+        };
+        let mut snapshot = Self::new(
+            as_of,
+            scenario,
+            model,
+            risk_method,
+            currency,
+            face_per_unit,
+            net_face_notional,
+            per_100(total_cash_pv),
+            per_100(total_accrued_cash),
+            hazard_cs01_per_bp,
+        );
+        if !snapshot.dirty_price_per_100.is_finite()
+            || !snapshot.clean_price_per_100.is_finite()
+            || !snapshot.accrued_interest_per_100.is_finite()
+        {
+            return Err("convertible per-100 diagnostic overflow");
+        }
+        snapshot.gross_face_notional = gross_face_notional;
+        snapshot.total_cash_pv = total_cash_pv;
+        Ok(snapshot)
     }
 }
 

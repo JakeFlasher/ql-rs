@@ -588,3 +588,535 @@ fn delayed_coupon_accrual_retains_unpaid_cash_and_respects_ex_coupon_entitlement
         100.0 + current.amount
     );
 }
+
+#[test]
+fn independent_conversion_ratio_and_principal_scaling_agree_across_engines() {
+    for face in [1e-8, 100.0, 250.0] {
+        let mut terms = spec(d(1, 12));
+        terms.face_per_unit = face;
+        terms.conversion.initial_price = 25.0;
+        terms.conversion.initial_ratio = face / 25.0;
+        terms.clone().validate().unwrap();
+        let mut rounded = terms.clone();
+        rounded.conversion.initial_ratio *= 1.0 + 0.5e-4;
+        rounded.validate().unwrap();
+        for multiplier in [0.5, 2.0] {
+            let mut independent = terms.clone();
+            independent.conversion.initial_ratio *= multiplier;
+            independent.validate().unwrap();
+        }
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut bad = terms.clone();
+            bad.conversion.initial_ratio = invalid;
+            assert!(bad.validate().is_err());
+            let mut bad = terms.clone();
+            bad.conversion.initial_price = invalid;
+            assert!(bad.validate().is_err());
+        }
+    }
+    for multiplier in [0.5, 1.0, 2.0] {
+        for repayment_date in [d(1, 4), d(1, 9)] {
+            let mut terms = spec(d(1, 12));
+            terms.face_per_unit = 250.0;
+            terms.conversion.initial_price = 25.0;
+            terms.conversion.initial_ratio = 10.0 * multiplier;
+            terms.corporate_actions = vec![
+                CorporateAction::BonusOrSplit {
+                    effective_date: d(1, 5),
+                    factor: 2.0,
+                    source_id: "split".into(),
+                },
+                CorporateAction::DownwardReset {
+                    effective_date: d(1, 8),
+                    new_price: 10.0,
+                    source_id: "reset".into(),
+                },
+                CorporateAction::PartialRedemption {
+                    effective_date: repayment_date,
+                    fraction: 0.5,
+                    source_id: "repayment".into(),
+                },
+            ];
+            let contract = resolve(terms.clone(), d(1, 2));
+            let snapshot = market(d(1, 2), 100.0, 0.0);
+            let afv = price_afv_pde(
+                &contract,
+                &snapshot,
+                &AfvPdeConfig {
+                    enable_extended_clauses: true,
+                    smoothing_width: 0.0,
+                    ..Default::default()
+                },
+                &DiagnosticsRequest {
+                    include_convergence: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            // Half of face is cash; surviving shares retain the independent ratio multiplier.
+            for actual in [afv.total_price, price(&contract, 100.0)] {
+                assert!(
+                    (actual - (125.0 + 625.0 * multiplier)).abs() < 1e-7,
+                    "{actual}"
+                );
+            }
+            let state = replay(&terms, &[], d(1, 10));
+            assert_eq!(state.outstanding_principal, 125.0);
+            assert_eq!(state.conversion_price, 10.0);
+            assert_eq!(state.conversion_ratio, 12.5 * multiplier);
+            let anchored = resolve_contract(
+                terms.validate().unwrap(),
+                &contract.calendar,
+                d(1, 10),
+                Some(&CbHistoricalState {
+                    closes: &[],
+                    corporate_actions: &contract.spec.spec.corporate_actions,
+                    observed_at: Timestamp("2024-01-10T15:00:00+08:00".into()),
+                    missing_observation_policy: MissingObservationPolicy::Skip,
+                }),
+            )
+            .unwrap();
+            let mut no_split = contract.spec.spec.clone();
+            no_split.corporate_actions.remove(0);
+            let mut scheduled_reset = no_split.clone();
+            scheduled_reset
+                .corporate_actions
+                .retain(|action| !matches!(action, CorporateAction::DownwardReset { .. }));
+            scheduled_reset.resets.push(ResetRule {
+                effective_date: d(1, 8),
+                lower_bound: 10.0,
+                upper_bound: None,
+                reset_price: 10.0,
+                trigger: None,
+                floor_ratio: None,
+                source_id: "scheduled-reset".into(),
+                statutory_floor: None,
+            });
+            let scheduled_reset = resolve(scheduled_reset, d(1, 2));
+            let no_split = resolve(no_split, d(1, 2));
+            // Compare share entitlements across all engines on a common stock path;
+            // the split itself is already reflected in the historical anchor's spot.
+            for (contract, spot, expected) in [
+                (&no_split, 100.0, 125.0 + 1250.0 * multiplier),
+                (&scheduled_reset, 100.0, 125.0 + 1250.0 * multiplier),
+                (&anchored, 50.0, 625.0 * multiplier),
+            ] {
+                let snapshot = market(contract.valuation_date, spot, 0.0);
+                let diagnostics = DiagnosticsRequest {
+                    include_convergence: false,
+                    ..Default::default()
+                };
+                let tf = price_tf_lattice(
+                    contract,
+                    &snapshot,
+                    &TfLatticeConfig {
+                        enable_extended_clauses: true,
+                        include_convergence: false,
+                        ..Default::default()
+                    },
+                    &diagnostics,
+                )
+                .unwrap();
+                let afv = price_afv_pde(
+                    contract,
+                    &snapshot,
+                    &AfvPdeConfig {
+                        enable_extended_clauses: true,
+                        smoothing_width: 0.0,
+                        ..Default::default()
+                    },
+                    &diagnostics,
+                )
+                .unwrap();
+                let hybrid = price_hybrid_amc_cb(
+                    contract,
+                    &snapshot,
+                    &HwHazardCbModel {
+                        rate_volatility: 0.0,
+                        hazard_log_volatility: 0.0,
+                        ..Default::default()
+                    },
+                    None,
+                    &LsmcConfig {
+                        num_paths: 16,
+                        enable_extended_clauses: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                for actual in [
+                    tf.total_price,
+                    afv.total_price,
+                    price(contract, spot),
+                    hybrid.total_price,
+                ] {
+                    assert!((actual - expected).abs() < 1e-7, "{actual} vs {expected}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn historical_actions_and_equity_closes_reject_invalid_domains() {
+    let terms = spec(d(1, 12)).validate().unwrap();
+    let replay = |actions: &[CorporateAction], closes: &[DailyClose]| {
+        replay_historical(
+            &terms,
+            &CbHistoricalState {
+                closes,
+                corporate_actions: actions,
+                observed_at: Timestamp("2024-01-12T15:00:00+08:00".into()),
+                missing_observation_policy: MissingObservationPolicy::Skip,
+            },
+            d(1, 12),
+        )
+    };
+    for fraction in [-1.0, 0.0, 1.0, 1.01, f64::NAN, f64::INFINITY] {
+        assert!(
+            replay(
+                &[CorporateAction::PartialRedemption {
+                    effective_date: d(1, 5),
+                    fraction,
+                    source_id: "invalid-redemption".into()
+                }],
+                &[]
+            )
+            .is_err(),
+            "{fraction}"
+        );
+    }
+    for action in [
+        CorporateAction::BonusOrSplit {
+            effective_date: d(1, 5),
+            factor: 0.0,
+            source_id: "bad".into(),
+        },
+        CorporateAction::Dividend {
+            ex_date: d(1, 5),
+            amount_per_share: -1.0,
+            source_id: "bad".into(),
+        },
+        CorporateAction::DownwardReset {
+            effective_date: d(1, 5),
+            new_price: f64::NAN,
+            source_id: "bad".into(),
+        },
+    ] {
+        assert!(replay(&[action], &[]).is_err());
+    }
+    let valid = CorporateAction::PartialRedemption {
+        effective_date: d(1, 5),
+        fraction: 0.5,
+        source_id: "valid".into(),
+    };
+    assert_eq!(
+        replay(std::slice::from_ref(&valid), &[])
+            .unwrap()
+            .0
+            .outstanding_principal,
+        50.0
+    );
+    assert!(matches!(
+        replay(&[valid.clone(), valid], &[]),
+        Err(CbDataError::ConflictingObservation { .. })
+    ));
+    for spot in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(replay(&[], &[close(d(1, 5), spot)]).is_err());
+    }
+    let suspended = DailyClose {
+        close: None,
+        status: ObservationStatus::Suspended,
+        ..close(d(1, 5), 1.0)
+    };
+    assert!(replay(&[], &[suspended]).is_ok());
+}
+
+#[test]
+fn clean_dirty_requires_finite_positive_face_and_finite_arithmetic() {
+    for face in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(clean_dirty_from_amount(100.0, 1.0, face).is_err());
+    }
+    assert!(clean_dirty_from_amount(100.0, f64::MAX, f64::MIN_POSITIVE).is_err());
+    assert!(clean_dirty_from_amount(f64::MAX, f64::MAX, 100.0).is_err());
+    assert_eq!(
+        clean_dirty_from_amount(100.0, -1.0, 250.0).unwrap(),
+        (100.0, 99.6)
+    );
+}
+
+#[test]
+fn floating_coupon_resolution_rejects_malformed_curves_and_clamps_past_fixings() {
+    let mut terms = spec(d(4, 1));
+    terms.coupons = vec![CouponPeriod {
+        start_date: d(1, 2),
+        end_date: d(4, 1),
+        payment_date: d(4, 1),
+        kind: CouponKind::Floating {
+            index: "SHIBOR-3M".into(),
+            spread: 0.001,
+        },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: Some(d(1, 2)),
+    }];
+    let terms = terms.validate().unwrap();
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    for curve in [
+        ForwardRateCurve {
+            times: vec![],
+            rates: vec![],
+        },
+        ForwardRateCurve {
+            times: vec![0.0],
+            rates: vec![],
+        },
+        ForwardRateCurve {
+            times: vec![0.0, 1.0],
+            rates: vec![0.02, f64::NAN],
+        },
+        ForwardRateCurve {
+            times: vec![0.0, f64::INFINITY],
+            rates: vec![0.02, 0.03],
+        },
+        ForwardRateCurve {
+            times: vec![1.0, 0.0],
+            rates: vec![0.02, 0.03],
+        },
+    ] {
+        assert!(curve.validate().is_err());
+        assert!(resolve_coupons_with_curve_at(&terms, &calendar, d(1, 2), Some(&curve)).is_err());
+        assert!(
+            resolve_contract_with_forward_curve(terms.clone(), &calendar, d(1, 2), None, &curve)
+                .is_err()
+        );
+    }
+    let curve = ForwardRateCurve::new(vec![0.0, 1.0], vec![-0.02, -0.01]).unwrap();
+    let today =
+        resolve_contract_with_forward_curve(terms.clone(), &calendar, d(1, 2), None, &curve)
+            .unwrap();
+    assert_eq!(today.coupons[0].rate, Some(-0.019));
+    for fixing_date in [None, Some(d(1, 2))] {
+        let mut past = terms.spec.clone();
+        past.coupons[0].fixing_date = fixing_date;
+        for forward in [&curve, &curve.bumped(0.05).unwrap()] {
+            let resolved = resolve_contract_with_forward_curve(
+                past.clone().validate().unwrap(),
+                &calendar,
+                d(1, 3),
+                None,
+                forward,
+            )
+            .unwrap();
+            assert_eq!(resolved.coupons[0].rate, Some(forward.rate_at(0.0) + 0.001));
+        }
+    }
+}
+
+#[test]
+fn scalar_trigger_mixtures_count_only_eligible_exchange_sessions() {
+    for (valuation, start, end, required, active) in [
+        (d(1, 5), d(1, 5), d(1, 8), 2, false),
+        (d(1, 5), d(1, 5), d(1, 9), 2, true),
+        (d(9, 30), d(9, 30), d(10, 8), 2, false),
+        (d(9, 30), d(9, 30), d(10, 9), 2, true),
+        (d(1, 2), d(1, 8), d(1, 9), 3, false),
+    ] {
+        let mut terms = spec(end.add_days(1));
+        let rule = TriggerRule {
+            window_days: 6,
+            required_days: required,
+            threshold: 1.0,
+            direction: TriggerDirection::Less,
+            missing_policy: MissingObservationPolicy::Skip,
+        };
+        terms.holder_puts.push(put(start, end, rule));
+        let contract = resolve(terms, valuation);
+        let snapshot = market(valuation, 1.0, 0.0);
+        let diagnostics = DiagnosticsRequest {
+            include_convergence: false,
+            ..Default::default()
+        };
+        for steps in [8, 64] {
+            let config = AfvPdeConfig {
+                spot_nodes: 31,
+                time_steps: steps,
+                future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+                smoothing_width: 0.0,
+                ..Default::default()
+            };
+            let ift =
+                price_afv_pde_with_ift_greeks(&contract, &snapshot, &config, &diagnostics).unwrap();
+            let expected = if active { 150.0 } else { 100.0 };
+            assert!(
+                (ift.pde_result.total_price - expected).abs() < 1e-8,
+                "{valuation:?} to {end:?}: {}",
+                ift.pde_result.total_price
+            );
+            assert_eq!(
+                ift.pde_result,
+                price_afv_pde(&contract, &snapshot, &config, &diagnostics).unwrap()
+            );
+            let tf = price_tf_lattice(
+                &contract,
+                &snapshot,
+                &TfLatticeConfig {
+                    steps_per_year: steps,
+                    future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+                    include_convergence: false,
+                    ..Default::default()
+                },
+                &diagnostics,
+            )
+            .unwrap();
+            assert!((tf.total_price - expected).abs() < 1e-8);
+        }
+    }
+}
+
+#[test]
+fn scalar_call_trigger_restarts_after_waiver_and_protection() {
+    for protected in [false, true] {
+        let mut terms = spec(d(1, 12));
+        let rule = TriggerRule {
+            window_days: 6,
+            required_days: 2,
+            threshold: 1.0,
+            direction: TriggerDirection::Less,
+            missing_policy: MissingObservationPolicy::Skip,
+        };
+        let mut window = call(d(1, 2), d(1, 8), rule);
+        if protected {
+            window.hard_protection_until = Some(d(1, 5));
+        } else {
+            window.call_waivers.push(CallWaiverWindow {
+                start_date: d(1, 2),
+                end_date: d(1, 5),
+                source_id: "waiver".into(),
+            });
+        }
+        terms.issuer_calls.push(window);
+        let contract = resolve(terms, d(1, 2));
+        let snapshot = market(d(1, 2), 1.0, 0.2);
+        let result = price_afv_pde_with_ift_greeks(
+            &contract,
+            &snapshot,
+            &AfvPdeConfig {
+                spot_nodes: 31,
+                time_steps: 32,
+                future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+                ..Default::default()
+            },
+            &DiagnosticsRequest {
+                include_convergence: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!((result.pde_result.total_price - 100.0).abs() < 1e-7);
+    }
+}
+
+#[test]
+fn fixed_income_bridges_allow_standard_schedules_but_reject_restrictions_and_redemptions() {
+    let valuation = d(1, 2);
+    let mut base = spec(d(4, 1));
+    base.conversion.window_start = valuation;
+    let snapshot = market(valuation, 10.0, 0.2);
+    let supported = resolve(base.clone(), valuation);
+    assert!(to_ql_step_up_convertible_spec(&supported, &snapshot, None, None, false).is_ok());
+    assert!(to_ql_afv_convertible_spec(&supported, &snapshot, None).is_ok());
+    for change in 0..7 {
+        let mut terms = base.clone();
+        match change {
+            0 => terms.transfer_restrictions.restricted = true,
+            1 => terms.transfer_restrictions.conversion_lockup_until = Some(d(1, 3)),
+            2 => terms.conversion.window_start = d(1, 3),
+            3 => terms
+                .conversion
+                .suspension_windows
+                .push(ConversionSuspension {
+                    start_date: valuation,
+                    end_date: d(1, 3),
+                }),
+            4 | 5 => {
+                let mut window = call(valuation, d(3, 29), TriggerRule::default());
+                window.trigger = None;
+                if change == 4 {
+                    window.start_date = d(1, 3);
+                } else {
+                    window.hard_protection_until = Some(d(1, 3));
+                }
+                terms.issuer_calls.push(window);
+            }
+            _ => terms
+                .corporate_actions
+                .push(CorporateAction::PartialRedemption {
+                    effective_date: d(1, 5),
+                    fraction: 0.5,
+                    source_id: "repayment".into(),
+                }),
+        }
+        let contract = resolve(terms, valuation);
+        if matches!(change, 2 | 4) {
+            assert!(
+                to_ql_step_up_convertible_spec(&contract, &snapshot, None, None, false).is_ok()
+            );
+            assert!(to_ql_afv_convertible_spec(&contract, &snapshot, None).is_ok());
+            continue;
+        }
+        assert!(
+            matches!(
+                to_ql_step_up_convertible_spec(&contract, &snapshot, None, None, false),
+                Err(CbPricingError::UnsupportedClause(_))
+            ),
+            "change {change}"
+        );
+        assert!(
+            matches!(
+                to_ql_afv_convertible_spec(&contract, &snapshot, None),
+                Err(CbPricingError::UnsupportedClause(_))
+            ),
+            "change {change}"
+        );
+    }
+    let mut bad = snapshot;
+    bad.currency = Currency::Usd;
+    assert!(matches!(
+        to_ql_afv_convertible_spec(&supported, &bad, None),
+        Err(CbPricingError::InvalidRequest(_))
+    ));
+}
+
+#[test]
+fn afv_resource_limit_counts_event_enriched_time_steps() {
+    let mut terms = spec(d(1, 31));
+    terms.holder_puts.push(HolderPutWindow {
+        start_date: d(1, 3),
+        end_date: d(1, 30),
+        price: 90.0,
+        clean_price: false,
+        notice_days: 0,
+        trigger: None,
+    });
+    let contract = resolve(terms, d(1, 2));
+    let snapshot = market(d(1, 2), 1.0, 0.2);
+    let config = AfvPdeConfig {
+        spot_nodes: 15,
+        time_steps: 8,
+        max_working_cells: 120,
+        ..Default::default()
+    };
+    let diagnostics = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    assert!(matches!(
+        price_afv_pde(&contract, &snapshot, &config, &diagnostics),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+    assert!(matches!(
+        price_afv_pde_with_ift_greeks(&contract, &snapshot, &config, &diagnostics),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+}

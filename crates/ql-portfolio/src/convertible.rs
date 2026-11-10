@@ -21,6 +21,10 @@ pub enum ConvertibleBookError {
         #[source]
         source: ccb::CbPricingError,
     },
+    #[error("invalid convertible frontier request: {0}")]
+    InvalidFrontier(&'static str),
+    #[error("convertible panel calibration failed: {0}")]
+    Calibration(#[source] ccb::CbPricingError),
     #[error("convertible book numerical overflow: {0}")]
     Numerical(&'static str),
 }
@@ -78,7 +82,10 @@ pub struct ResolvedConvertiblePositionValuation {
 pub struct ResolvedConvertibleBookValuation {
     pub currency: ccb::Currency,
     pub valuation_date: ql_time::Date,
+    /// Compatibility alias for net_face_notional.
     pub signed_face_notional: f64,
+    pub net_face_notional: f64,
+    pub gross_face_notional: f64,
     pub face_per_unit: f64,
     pub positions: Vec<ResolvedConvertiblePositionValuation>,
     pub total_cash_pv: f64,
@@ -96,6 +103,20 @@ pub struct ResolvedConvertibleBookValuation {
 }
 
 impl ResolvedConvertibleBookValuation {
+    /// Signed per-100 book statistic; a zero-net book uses gross face instead.
+    pub fn per_100(&self, cash: f64) -> f64 {
+        let denominator = if self.net_face_notional == 0.0 {
+            self.gross_face_notional
+        } else {
+            self.net_face_notional
+        };
+        if denominator == 0.0 {
+            0.0
+        } else {
+            100.0 * (cash / denominator)
+        }
+    }
+
     /// Explicit aliases make the aggregate unit labels hard to lose when a
     /// caller passes the report to a desk or risk serializer.
     pub fn cash_pv(&self) -> f64 {
@@ -139,6 +160,7 @@ pub fn evaluate_resolved_convertible_book(
     let mut total_parallel_rate_01 = 0.0;
     let mut total_parallel_hazard_01 = 0.0;
     let mut signed_face_notional = 0.0;
+    let mut gross_face_notional = 0.0;
 
     for (index, position) in positions.iter().enumerate() {
         if position.contract.valuation_date != valuation_date
@@ -205,6 +227,10 @@ pub fn evaluate_resolved_convertible_book(
         add_checked(&mut total_parallel_rate_01, parallel_rate_01)?;
         add_checked(&mut total_parallel_hazard_01, parallel_hazard_01)?;
         add_checked(&mut signed_face_notional, position.signed_face_notional)?;
+        add_checked(
+            &mut gross_face_notional,
+            position.signed_face_notional.abs(),
+        )?;
         reports.push(ResolvedConvertiblePositionValuation {
             report,
             face_per_unit: face,
@@ -222,6 +248,8 @@ pub fn evaluate_resolved_convertible_book(
         currency,
         valuation_date,
         signed_face_notional,
+        net_face_notional: signed_face_notional,
+        gross_face_notional,
         face_per_unit: first.contract.spec.spec.face_per_unit,
         positions: reports,
         total_cash_pv,
@@ -242,3 +270,367 @@ pub fn evaluate_resolved_convertible_book(
 pub type ResolvedConvertibleBookReport = ResolvedConvertibleBookValuation;
 pub type ResolvedConvertiblePositionReport = ResolvedConvertiblePositionValuation;
 pub type ResolvedConvertibleBookError = ConvertibleBookError;
+
+/// One side-by-side frontier analysis per position; never an additive price overlay.
+#[derive(Clone, Copy, Debug)]
+pub enum ConvertiblePositionFrontierSpec<'a> {
+    DilutionSmallBalance(&'a ccb::DilutionSmallBalanceConfig),
+    DailyPriceLimits(&'a ccb::PriceLimitCbConfig),
+    BpsResetTrap(&'a ccb::BpsResetTrapConfig),
+    GovernanceGame(&'a ccb::CbGovernanceGameConfig),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ConvertiblePanelCalibrationSpec<'a> {
+    pub rows: &'a [ccb::CbPanelObservationRow<'a>],
+    pub config: &'a ccb::CbPanelCalibrationConfig,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConvertibleFrontierReport {
+    DilutionSmallBalance {
+        config: ccb::DilutionSmallBalanceConfig,
+        result: ccb::DilutionSmallBalanceResult,
+    },
+    DailyPriceLimits {
+        config: ccb::PriceLimitCbConfig,
+        result: ccb::PriceLimitCbResult,
+    },
+    BpsResetTrap {
+        config: ccb::BpsResetTrapConfig,
+        result: ccb::BpsResetTrapResult,
+    },
+    GovernanceGame {
+        config: ccb::CbGovernanceGameConfig,
+        result: ccb::CbGovernanceGameReport,
+        reference: Result<ccb::JointClauseReferenceResult, ccb::CbPricingError>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConvertibleFrontierStateMode {
+    ExactTriggerState,
+    ExchangeableCountClosure,
+    ExactGovernanceState,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertibleFrontierComparison {
+    pub baseline: &'static str,
+    pub feature_unit_cash: f64,
+    pub baseline_unit_cash: f64,
+    pub canonical_unit_cash: f64,
+    pub signed_cash_basis: f64,
+    /// Baseline minus canonical: model/credit basis, not the feature's effect.
+    pub baseline_vs_canonical_cash_basis: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertiblePositionFrontierValuation {
+    pub engine: &'static str,
+    pub state_mode: ConvertibleFrontierStateMode,
+    /// Unsupported contracts/configurations remain explicitly unavailable.
+    pub report: Result<ConvertibleFrontierReport, ccb::CbPricingError>,
+    pub comparison: Option<ConvertibleFrontierComparison>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertiblePanelCalibrationValuation {
+    pub report: ccb::CbPanelCalibrationReport,
+    /// Row identity and native quote units retain the caller's panel order.
+    pub row_ids: Vec<ccb::InstrumentId>,
+    pub quote_conventions: Vec<ccb::QuoteConvention>,
+    /// Cash derivative per native quote unit, NOT CDS-quote CS01.
+    pub native_quote_cash_sensitivities: Option<Vec<f64>>,
+    pub quote_risk_status: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertibleBookFrontierValuation {
+    /// Canonical prices and same-model bump risks, repriced after any panel fit.
+    pub book: ResolvedConvertibleBookValuation,
+    pub frontier: Vec<Option<ConvertiblePositionFrontierValuation>>,
+    pub calibration: Option<ConvertiblePanelCalibrationValuation>,
+}
+
+fn frontier_state_mode(contract: &ccb::ResolvedConvertibleBond) -> ConvertibleFrontierStateMode {
+    let spec = &contract.spec.spec;
+    let count_closure = spec
+        .issuer_calls
+        .iter()
+        .filter_map(|c| c.trigger)
+        .chain(spec.holder_puts.iter().filter_map(|p| p.trigger))
+        .chain(spec.resets.iter().filter_map(|r| r.trigger))
+        .any(|r| r.window_days > 6 && r.required_days != r.window_days);
+    if count_closure {
+        ConvertibleFrontierStateMode::ExchangeableCountClosure
+    } else {
+        ConvertibleFrontierStateMode::ExactTriggerState
+    }
+}
+
+fn evaluate_frontier(
+    position: &ResolvedConvertiblePosition<'_>,
+    canonical_unit_cash: f64,
+    spec: ConvertiblePositionFrontierSpec<'_>,
+) -> Result<ConvertiblePositionFrontierValuation, ConvertibleBookError> {
+    use ConvertibleFrontierReport as R;
+    use ConvertiblePositionFrontierSpec as S;
+    let contract = position.contract;
+    let market = position.market;
+    let mut state_mode = frontier_state_mode(contract);
+    let (engine, report) = match spec {
+        S::DilutionSmallBalance(config) => (
+            "DilutionSmallBalance",
+            ccb::price_cb_with_dilution_and_small_balance_call(contract, market, config).map(
+                |result| R::DilutionSmallBalance {
+                    config: config.clone(),
+                    result,
+                },
+            ),
+        ),
+        S::DailyPriceLimits(config) => (
+            "DailyPriceLimits",
+            ccb::price_cb_with_daily_price_limits(contract, market, config).map(|result| {
+                R::DailyPriceLimits {
+                    config: config.clone(),
+                    result,
+                }
+            }),
+        ),
+        S::BpsResetTrap(config) => (
+            "BpsResetTrap",
+            ccb::evaluate_cb_bps_reset_trap(contract, market, config).map(|result| {
+                R::BpsResetTrap {
+                    config: config.clone(),
+                    result,
+                }
+            }),
+        ),
+        S::GovernanceGame(config) => {
+            state_mode = ConvertibleFrontierStateMode::ExactGovernanceState;
+            // The current game has no surviving-principal state for partial redemption.
+            let unsupported = contract.spec.spec.corporate_actions.iter().any(|a| {
+                matches!(a, ccb::CorporateAction::PartialRedemption { effective_date, .. }
+                    if *effective_date >= contract.valuation_date)
+            });
+            let result = if unsupported {
+                Err(ccb::CbPricingError::UnsupportedClause(
+                    "governance partial redemption".into(),
+                ))
+            } else {
+                ccb::solve_cb_governance_game(contract, market, config)
+            };
+            (
+                "GovernanceGame",
+                result.map(|result| R::GovernanceGame {
+                    config: config.clone(),
+                    result,
+                    reference: ccb::price_joint_clause_reference(
+                        contract,
+                        market,
+                        &config.reference,
+                    ),
+                }),
+            )
+        }
+    };
+    let prices = match &report {
+        Ok(R::DilutionSmallBalance { result, .. }) => Some((
+            "undiluted, no small-balance call; matched TF grid",
+            result.diluted_cb_price,
+            result.undiluted_cb_price,
+        )),
+        Ok(R::DailyPriceLimits { result, .. }) => Some((
+            "unbounded; matched TF grid",
+            result.clamped_cb_price,
+            result.unbounded_cb_price,
+        )),
+        Ok(R::BpsResetTrap { result, .. }) => Some((
+            "unconstrained reset; matched TF grid",
+            result.bps_constrained_price,
+            result.unconstrained_reset_price,
+        )),
+        Ok(R::GovernanceGame {
+            result,
+            reference: Ok(reference),
+            ..
+        }) => Some((
+            "contractual joint-clause reference; matched TF chain",
+            result.holder_cb_value,
+            reference.total_price,
+        )),
+        _ => None,
+    };
+    let comparison = prices.map(|(baseline, feature_unit_cash, baseline_unit_cash)| {
+        let units = position.signed_face_notional / contract.spec.spec.face_per_unit;
+        ConvertibleFrontierComparison {
+            baseline,
+            feature_unit_cash,
+            baseline_unit_cash,
+            canonical_unit_cash,
+            signed_cash_basis: units * (feature_unit_cash - baseline_unit_cash),
+            baseline_vs_canonical_cash_basis: units * (baseline_unit_cash - canonical_unit_cash),
+        }
+    });
+    if comparison.as_ref().is_some_and(|c| {
+        [c.signed_cash_basis, c.baseline_vs_canonical_cash_basis]
+            .iter()
+            .any(|x| !x.is_finite())
+    }) {
+        return Err(ConvertibleBookError::Numerical(
+            "frontier cash scaling overflow",
+        ));
+    }
+    Ok(ConvertiblePositionFrontierValuation {
+        engine,
+        state_mode,
+        report,
+        comparison,
+    })
+}
+
+/// Fit once, reprice the canonical book, then evaluate independent matched-baseline
+/// comparisons. Empty frontier_specs means no overlays; otherwise it is position-aligned.
+/// Every invocation fits the supplied panel anew. Frozen/scenario reuse is caller-owned.
+pub fn evaluate_resolved_convertible_book_with_frontier(
+    positions: &[ResolvedConvertiblePosition<'_>],
+    frontier_specs: &[Option<ConvertiblePositionFrontierSpec<'_>>],
+    panel: Option<ConvertiblePanelCalibrationSpec<'_>>,
+) -> Result<ConvertibleBookFrontierValuation, ConvertibleBookError> {
+    let first = positions.first().ok_or(ConvertibleBookError::EmptyBook)?;
+    if !frontier_specs.is_empty() && frontier_specs.len() != positions.len() {
+        return Err(ConvertibleBookError::InvalidFrontier(
+            "frontier specs must match position order/length",
+        ));
+    }
+    let fit = panel
+        .map(|panel| {
+            if panel.rows.iter().any(|r| {
+                r.market.valuation_date != first.market.valuation_date
+                    || r.contract.valuation_date != first.contract.valuation_date
+            }) {
+                return Err(ConvertibleBookError::MixedValuationDates);
+            }
+            if panel.rows.iter().any(|r| {
+                r.market.currency != first.market.currency
+                    || r.contract.spec.spec.currency != first.contract.spec.spec.currency
+            }) {
+                return Err(ConvertibleBookError::MixedCurrencies);
+            }
+            ccb::calibrate_cb_panel_joint(panel.rows, panel.config)
+                .map_err(ConvertibleBookError::Calibration)
+        })
+        .transpose()?;
+    let shifted = fit
+        .as_ref()
+        .map(|fit| {
+            positions
+                .iter()
+                .enumerate()
+                .map(|(index, p)| {
+                    if p.market
+                        .credit_curve
+                        .as_ref()
+                        .map_or(fit.oas_shift < 0.0, |curve| {
+                            curve.hazard_rates.iter().any(|h| h + fit.oas_shift < 0.0)
+                        })
+                    {
+                        return Err(ConvertibleBookError::InvalidPosition {
+                            index,
+                            message: "panel shift would clip this position's hazard curve".into(),
+                        });
+                    }
+                    ccb::apply_oas_shift(p.market, fit.oas_shift, ccb::OasShiftMode::CreditOnly)
+                        .with_parallel_vol_shift(fit.volatility_shift)
+                        .map_err(|e| ConvertibleBookError::Pricing {
+                            index,
+                            source: e.into(),
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    let repricing_positions: Vec<_> = positions
+        .iter()
+        .enumerate()
+        .map(|(i, p)| ResolvedConvertiblePosition {
+            market: shifted.as_ref().map_or(p.market, |m| &m[i]),
+            ..*p
+        })
+        .collect();
+    let book = evaluate_resolved_convertible_book(&repricing_positions)?;
+    let frontier = repricing_positions
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            frontier_specs
+                .get(i)
+                .copied()
+                .flatten()
+                .map(|s| evaluate_frontier(p, book.positions[i].report.model_price, s))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let calibration = fit.zip(panel).map(|(report, panel)| {
+        let at_bound = panel.rows.iter().any(|row| {
+            let hazard = row.market.credit_curve.as_ref().map_or(0.0, |c| {
+                c.hazard_rates.iter().copied().fold(f64::INFINITY, f64::min)
+            });
+            let vol = row
+                .market
+                .equity_surface
+                .as_ref()
+                .map_or(0.0, |v| v.flat_volatility);
+            hazard + report.oas_shift <= 1e-10 || vol + report.volatility_shift <= 1e-10
+        });
+        let quote_risk_status = if !report.converged {
+            "unconverged"
+        } else if report.data_jacobian_rank < 2 && panel.config.prior_weight == 0.0 {
+            "rank deficient"
+        } else if at_bound {
+            "constrained branch; two-sided risk unavailable"
+        } else {
+            "stationary interior branch; native quote units"
+        };
+        let native_quote_cash_sensitivities = (report.converged
+            && !at_bound
+            && (report.data_jacobian_rank == 2 || panel.config.prior_weight > 0.0))
+            .then(|| {
+                report
+                    .quote_sensitivities_doas_dy
+                    .iter()
+                    .zip(&report.quote_sensitivities_dvol_dy)
+                    .map(|(h, v)| {
+                        book.total_parallel_hazard_01 / 1e-4 * h
+                            + book.total_vega_1vol_point / 0.01 * v
+                    })
+                    .collect::<Vec<_>>()
+            });
+        ConvertiblePanelCalibrationValuation {
+            report,
+            row_ids: panel
+                .rows
+                .iter()
+                .map(|r| r.contract.spec.spec.id.clone())
+                .collect(),
+            quote_conventions: panel.rows.iter().map(|r| r.quote.convention).collect(),
+            native_quote_cash_sensitivities,
+            quote_risk_status,
+        }
+    });
+    if calibration
+        .as_ref()
+        .and_then(|c| c.native_quote_cash_sensitivities.as_ref())
+        .is_some_and(|xs| xs.iter().any(|x| !x.is_finite()))
+    {
+        return Err(ConvertibleBookError::Numerical(
+            "calibrated quote risk overflow",
+        ));
+    }
+    Ok(ConvertibleBookFrontierValuation {
+        book,
+        frontier,
+        calibration,
+    })
+}

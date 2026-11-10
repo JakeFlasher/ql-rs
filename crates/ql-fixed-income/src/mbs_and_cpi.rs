@@ -3171,7 +3171,7 @@ pub struct DengQuigleyVanOrderCompetingRisksMbsAnalytics<T: Real> {
 
 /// Evaluates the Deng, Quigley & Van Order (2000) competing-risks MBS
 /// prepayment and default proportional hazard model with borrower heterogeneity.
-#[inline]
+#[inline(always)]
 pub fn evaluate_deng_quigley_van_order_competing_risks_mbs_hazard<T: Real>(
     spec: &DengQuigleyVanOrderCompetingRisksMbsSpec<T>,
 ) -> DengQuigleyVanOrderCompetingRisksMbsAnalytics<T> {
@@ -3840,7 +3840,7 @@ pub struct DuarteMortgageConvexityVolReport<S> {
 }
 
 /// Evaluates the Duarte (2008) MBS negative-convexity hedging & rate volatility feedback model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_duarte_mortgage_convexity_hedging_volatility<S: Real>(
     cfg: &DuarteMortgageConvexityVolSpec<S>,
 ) -> DuarteMortgageConvexityVolReport<S> {
@@ -4044,7 +4044,7 @@ pub struct FusterLoWillenMortgageSpreadMetrics<S> {
 }
 
 /// Evaluates the Fuster, Lo & Willen (2017) mortgage intermediation spread model.
-#[inline]
+#[inline(always)]
 pub fn evaluate_fuster_lo_willen_intermediary_mortgage_spread<S: Real>(
     spec: &FusterLoWillenMortgageSpreadSpec<S>,
 ) -> FusterLoWillenMortgageSpreadMetrics<S> {

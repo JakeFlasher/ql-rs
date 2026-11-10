@@ -286,3 +286,288 @@ fn convertible_snapshot_is_opt_in_and_invalidated_by_scenario_shock() {
     desk.set_scenario(ScenarioKind::EquityCrashMinus15Pct);
     assert!(desk.step_tick().convertible_desk_snapshot().is_none());
 }
+
+mod frontier_fixture {
+    use ccb::*;
+    pub(super) fn d(month: u8, day: u8) -> Date {
+        Date::from_ymd(2024, month, day).unwrap()
+    }
+
+    pub(super) fn spec(face: f64) -> ConvertibleBondSpec {
+        ConvertibleBondSpec {
+            schema_version: CbSchemaVersion::default(),
+            id: InstrumentId::new(format!("frontier-{face}")).unwrap(),
+            venue: Venue::Sse,
+            currency: Currency::Cny,
+            instrument_class: InstrumentClass::PublicOffering,
+            credit_support: CreditSupport::default(),
+            transfer_restrictions: Default::default(),
+            conversion_settlement: ConversionSettlementTerms::default(),
+            face_per_unit: face,
+            issue_date: d(1, 2),
+            accrual_start_date: None,
+            listing_date: d(1, 3),
+            maturity_date: d(4, 3),
+            coupons: vec![],
+            conversion: ConversionTerms {
+                exchangeable_dividend_rule: Default::default(),
+                window_start: d(1, 3),
+                window_end: d(4, 3),
+                initial_ratio: face / 10.0,
+                initial_price: 10.0,
+                minimum_units: 1.0,
+                fractional_cash_in_lieu: true,
+                settlement_lag_days: 0,
+                accrued_interest: false,
+                mandatory_conversion_date: None,
+                suspension_windows: vec![],
+            },
+            issuer_calls: vec![],
+            holder_puts: vec![],
+            resets: vec![],
+            make_whole: None,
+            corporate_actions: vec![],
+            default_terms: DefaultTerms::default(),
+            maturity_redemption_pct: 106.0,
+            final_coupon_included_in_redemption: false,
+        }
+    }
+
+    pub(super) fn resolve(s: ConvertibleBondSpec) -> ResolvedConvertibleBond {
+        resolve_contract(
+            s.validate().unwrap(),
+            &ChinaExchangeCalendar::sse_2024().unwrap(),
+            d(1, 3),
+            None,
+        )
+        .unwrap()
+    }
+
+    pub(super) fn market(
+        spot: f64,
+        vol: f64,
+        r: f64,
+        q: f64,
+        hazard: f64,
+    ) -> ConvertibleMarketSnapshot {
+        ConvertibleMarketSnapshot::try_new(
+            d(1, 3),
+            Venue::Sse,
+            Currency::Cny,
+            DiscountCurveSnapshot {
+                reference_date: d(1, 3),
+                times: vec![0.25, 1.0, 2.0],
+                discounts: vec![(-r * 0.25).exp(), (-r).exp(), (-2.0 * r).exp()],
+                extrapolation: CurveExtrapolation::FlatForward,
+            },
+            Some(CreditCurveSnapshot {
+                reference_date: d(1, 3),
+                pillar_times: vec![1.0, 2.0],
+                hazard_rates: vec![hazard, hazard],
+                recovery_rate: 0.4,
+                extrapolation: CurveExtrapolation::FlatForward,
+            }),
+            Some(EquityVolSnapshot {
+                valuation_date: d(1, 3),
+                spot,
+                flat_volatility: vol,
+                min_time: 0.0,
+                max_time: 2.0,
+            }),
+            spot,
+            vec![],
+            Some(CurveSnapshot {
+                times: vec![1.0],
+                values: vec![q],
+                extrapolation: CurveExtrapolation::FlatForward,
+            }),
+            None,
+        )
+        .unwrap()
+    }
+}
+
+#[test]
+fn convertible_cash_constructor_preserves_market_neutral_book_value() {
+    use ql_terminal::ConvertibleDeskSnapshot;
+    let date = frontier_fixture::d(1, 3);
+    let panel = ConvertibleDeskSnapshot::try_from_book_cash(
+        date,
+        ScenarioKind::Normal,
+        "TF",
+        "bump",
+        ccb::Currency::Cny,
+        100.0,
+        0.0,
+        200.0,
+        10.0,
+        2.0,
+        -0.1,
+    )
+    .unwrap();
+    assert_eq!(panel.total_cash_pv, 10.0);
+    assert_eq!(panel.net_face_notional, 0.0);
+    assert_eq!(panel.gross_face_notional, 200.0);
+    assert_eq!(panel.dirty_price_per_100, 5.0);
+    assert_eq!(panel.accrued_interest_per_100, 1.0);
+    assert_eq!(panel.clean_price_per_100, 4.0);
+    let legacy = ConvertibleDeskSnapshot::from_cash(
+        date,
+        ScenarioKind::Normal,
+        "TF",
+        "bump",
+        ccb::Currency::Cny,
+        100.0,
+        0.0,
+        10.0,
+        2.0,
+        -0.1,
+    );
+    assert_eq!(legacy.total_cash_pv, 10.0);
+    assert_ne!(legacy.dirty_price_per_100, 0.0);
+    assert!(
+        ConvertibleDeskSnapshot::try_from_book_cash(
+            date,
+            ScenarioKind::Normal,
+            "TF",
+            "bump",
+            ccb::Currency::Cny,
+            100.0,
+            0.0,
+            0.0,
+            10.0,
+            2.0,
+            -0.1
+        )
+        .is_err()
+    );
+    assert!(
+        ConvertibleDeskSnapshot::try_from_book_cash(
+            date,
+            ScenarioKind::Normal,
+            "TF",
+            "bump",
+            ccb::Currency::Cny,
+            100.0,
+            100.0,
+            50.0,
+            10.0,
+            2.0,
+            -0.1
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn frontier_book_installer_populates_calibration_structural_and_governance_details() {
+    use ql_portfolio::*;
+    let contract = frontier_fixture::resolve(frontier_fixture::spec(100.0));
+    let high = frontier_fixture::market(15.0, 0.3, 0.02, 0.0, 0.02);
+    let low = frontier_fixture::market(8.0, 0.3, 0.02, 0.0, 0.02);
+    let request = ccb::CbPricingRequest {
+        model: ccb::CbModel::TfLattice(ccb::TfLatticeConfig {
+            include_convergence: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let positions = [
+        ResolvedConvertiblePosition::new(&contract, &high, request, 100.0),
+        ResolvedConvertiblePosition::new(&contract, &low, request, -100.0),
+        ResolvedConvertiblePosition::new(&contract, &high, request, 100.0),
+        ResolvedConvertiblePosition::new(&contract, &low, request, -100.0),
+    ];
+    let dilution = ccb::DilutionSmallBalanceConfig {
+        balance_buckets: 3,
+        tree_steps: 8,
+        ..Default::default()
+    };
+    let limits = ccb::PriceLimitCbConfig {
+        spot_nodes: 41,
+        quadrature_nodes: 7,
+        ..Default::default()
+    };
+    let bps = ccb::BpsResetTrapConfig {
+        spot_nodes: 41,
+        steps_per_year: 20,
+        ..Default::default()
+    };
+    let governance = ccb::CbGovernanceGameConfig::default();
+    let specs = [
+        Some(ConvertiblePositionFrontierSpec::DilutionSmallBalance(
+            &dilution,
+        )),
+        Some(ConvertiblePositionFrontierSpec::DailyPriceLimits(&limits)),
+        Some(ConvertiblePositionFrontierSpec::BpsResetTrap(&bps)),
+        Some(ConvertiblePositionFrontierSpec::GovernanceGame(&governance)),
+    ];
+    let rows = [ccb::CbPanelObservationRow {
+        contract: &contract,
+        market: &high,
+        quote_scale: 1.0,
+        quote: ccb::CalibrationQuote {
+            target: 0.01,
+            convention: ccb::QuoteConvention::Oas,
+            bid: None,
+            ask: None,
+            weight: 1.0,
+            stale: false,
+            limit_hit: false,
+        },
+    }];
+    let config = ccb::CbPanelCalibrationConfig {
+        model: request.model,
+        prior_weight: 1.0,
+        ..Default::default()
+    };
+    let mut desk = DeskWorkstation::new();
+    let analysis = desk
+        .install_convertible_book_with_frontier(
+            &positions,
+            &specs,
+            Some(ConvertiblePanelCalibrationSpec {
+                rows: &rows,
+                config: &config,
+            }),
+        )
+        .unwrap();
+    let snapshot = desk.convertible_desk_snapshot().unwrap();
+    assert_eq!(snapshot.net_face_notional, 0.0);
+    assert_eq!(snapshot.gross_face_notional, 400.0);
+    assert_eq!(snapshot.total_cash_pv, analysis.book.total_cash_pv);
+    assert!(snapshot.total_cash_pv > 0.0);
+    assert_eq!(snapshot.dirty_price_per_100, snapshot.total_cash_pv / 4.0);
+    assert_eq!(snapshot.calibration_rank, Some(1));
+    assert_eq!(snapshot.calibration_converged, Some(true));
+    assert!(
+        snapshot
+            .governance_action
+            .as_ref()
+            .unwrap()
+            .contains("holder")
+    );
+    let basis = snapshot.structural_comparison_basis.as_ref().unwrap();
+    for label in [
+        "DilutionSmallBalance",
+        "DailyPriceLimits",
+        "BpsResetTrap",
+        "Cny",
+        "matched TF",
+    ] {
+        assert!(basis.contains(label), "{basis}");
+    }
+    assert_eq!(snapshot.frontier_analysis.as_deref(), Some(&analysis));
+    assert_eq!(snapshot.cds_quote_cs01_per_bp, None);
+    desk.base_market.eq_spot += 1.0;
+    assert!(desk.convertible_desk_snapshot().is_none());
+    desk.install_resolved_convertible_book_snapshot(&analysis.book, "TF", "bump", 0.0, None);
+    let snapshot = desk.convertible_desk_snapshot().unwrap();
+    assert_eq!(snapshot.total_cash_pv, analysis.book.total_cash_pv);
+    assert_eq!(
+        snapshot.dirty_price_per_100,
+        analysis.book.total_cash_pv / 4.0
+    );
+    desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+    assert!(desk.convertible_desk_snapshot().is_none());
+}

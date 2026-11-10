@@ -1182,3 +1182,50 @@ fn excessive_seeded_trigger_rules_return_resource_limit_without_overflow() {
         Err(CbError::ResourceLimit(_))
     ));
 }
+
+#[test]
+fn incremental_conversion_capital_is_injected_once_in_the_public_rollback() {
+    // The former inline-only oracle now exercises the actual public solver.
+    let mut s = spec();
+    s.maturity_date = d(1, 4);
+    s.conversion.window_end = d(1, 4);
+    s.maturity_redemption_pct = 100.0;
+    let c = resolve(s);
+    let dt = 1.0 / 365.0;
+    let m = market(20.0, 0.0, 0.0, -1.2_f64.ln() / dt, 0.0);
+    let cfg = DilutionSmallBalanceConfig {
+        existing_shares: 500e6,
+        issue_notional: 1e9,
+        current_remaining_notional: 1e9,
+        attrition_intensity: 2.0_f64.ln() / dt,
+        balance_buckets: 3,
+        tree_steps: 1,
+        small_balance_threshold: 0.0,
+        supply_impact_bps_per_pct_float: 0.0,
+    };
+    let report = price_cb_with_dilution_and_small_balance_call(&c, &m, &cfg).unwrap();
+    let expected_spot = (500e6 * 24.0 + 500e6) / (500e6 + 50e6);
+    close(report.diluted_cb_price, 10.0 * expected_spot, 1e-8);
+    let stationary = price_cb_with_dilution_and_small_balance_call(
+        &c,
+        &m,
+        &DilutionSmallBalanceConfig {
+            attrition_intensity: 0.0,
+            ..cfg.clone()
+        },
+    )
+    .unwrap();
+    close(stationary.diluted_cb_price, 240.0, 1e-8);
+    // Historical issuance is already in the denominator and raises no new cash.
+    let history = price_cb_with_dilution_and_small_balance_call(
+        &c,
+        &m,
+        &DilutionSmallBalanceConfig {
+            current_remaining_notional: 500e6,
+            attrition_intensity: 0.0,
+            ..cfg
+        },
+    )
+    .unwrap();
+    close(history.diluted_cb_price, 240.0 / 1.1, 1e-8);
+}
