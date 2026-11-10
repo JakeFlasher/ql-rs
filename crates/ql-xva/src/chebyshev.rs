@@ -349,6 +349,221 @@ impl ChebyshevTensor2D {
     }
 }
 
+/// Dense Lobatto tensor, with y contiguous, then z, then x.
+/// Construction costs O(M (nx+nz+ny)); evaluation costs O(M).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChebyshevTensor3D {
+    degrees: [usize; 3],
+    bounds: [(f64, f64); 3],
+    coefficients: Vec<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Chebyshev3DEval {
+    pub value: f64,
+    pub dv_dx: f64,
+    pub d2v_dx2: f64,
+    pub dv_dz: f64,
+    pub dv_dy: f64,
+    pub d2v_dxz: f64,
+    pub d2v_dxy: f64,
+}
+
+impl ChebyshevTensor3D {
+    fn shape(degrees: [usize; 3], bounds: [(f64, f64); 3]) -> Result<usize, &'static str> {
+        let mut size = 1usize;
+        for (n, (a, b)) in degrees.into_iter().zip(bounds) {
+            if !a.is_finite()
+                || !b.is_finite()
+                || !(b - a).is_finite()
+                || a > b
+                || (n != 0 && (a == b || !(2.0 / (b - a)).is_finite()))
+            {
+                return Err("invalid Chebyshev axis (collapsed axes require degree zero)");
+            }
+            size = size
+                .checked_mul(n.checked_add(1).ok_or("degree overflow")?)
+                .ok_or("tensor size overflow")?;
+        }
+        // Bound both storage and the direct separable transform's work.
+        if size > 1_000_000 || degrees.iter().any(|n| *n > 256) {
+            return Err("Chebyshev tensor exceeds size/degree limit");
+        }
+        Ok(size)
+    }
+
+    pub fn nodes(
+        nx: usize,
+        nz: usize,
+        ny: usize,
+        bounds: [(f64, f64); 3],
+    ) -> Result<[Vec<f64>; 3], &'static str> {
+        let degrees = [nx, nz, ny];
+        Self::shape(degrees, bounds)?;
+        Ok(std::array::from_fn(|d| {
+            let (a, b) = bounds[d];
+            let n = degrees[d];
+            (0..=n)
+                .map(|j| {
+                    if n == 0 {
+                        a + 0.5 * (b - a)
+                    } else if j == 0 {
+                        b
+                    } else if j == n {
+                        a
+                    } else {
+                        a + 0.5
+                            * (b - a)
+                            * (1.0 + (std::f64::consts::PI * j as f64 / n as f64).cos())
+                    }
+                })
+                .collect()
+        }))
+    }
+
+    pub fn from_values(
+        nx: usize,
+        nz: usize,
+        ny: usize,
+        bounds: [(f64, f64); 3],
+        values: Vec<f64>,
+    ) -> Result<Self, &'static str> {
+        let degrees = [nx, nz, ny];
+        let size = Self::shape(degrees, bounds)?;
+        if values.len() != size || values.iter().any(|v| !v.is_finite()) {
+            return Err("invalid Chebyshev values");
+        }
+        let mut coefficients = values;
+        let lengths = [nx + 1, nz + 1, ny + 1];
+        for axis in 0..3 {
+            let n = degrees[axis];
+            if n == 0 {
+                continue;
+            }
+            let stride = lengths[axis + 1..].iter().product::<usize>();
+            let block = stride * (n + 1);
+            let mut output = vec![0.0; size];
+            for base in (0..size).step_by(block) {
+                for offset in 0..stride {
+                    for k in 0..=n {
+                        let mut sum = 0.0;
+                        for j in 0..=n {
+                            let w = if j == 0 || j == n { 0.5 } else { 1.0 };
+                            sum += w
+                                * coefficients[base + offset + j * stride]
+                                * (std::f64::consts::PI * (j * k) as f64 / n as f64).cos();
+                        }
+                        output[base + offset + k * stride] =
+                            sum * if k == 0 || k == n { 1.0 } else { 2.0 } / n as f64;
+                    }
+                }
+            }
+            coefficients = output;
+        }
+        if coefficients.iter().any(|v| !v.is_finite()) {
+            return Err("nonfinite Chebyshev coefficients");
+        }
+        Ok(Self {
+            degrees,
+            bounds,
+            coefficients,
+        })
+    }
+
+    pub fn fit(
+        nx: usize,
+        nz: usize,
+        ny: usize,
+        bounds: [(f64, f64); 3],
+        mut f: impl FnMut(f64, f64, f64) -> f64,
+    ) -> Result<Self, &'static str> {
+        let nodes = Self::nodes(nx, nz, ny, bounds)?;
+        let mut values = Vec::with_capacity(Self::shape([nx, nz, ny], bounds)?);
+        for &x in &nodes[0] {
+            for &z in &nodes[1] {
+                for &y in &nodes[2] {
+                    values.push(f(x, z, y));
+                }
+            }
+        }
+        Self::from_values(nx, nz, ny, bounds, values)
+    }
+
+    pub fn bounds(&self) -> [(f64, f64); 3] {
+        self.bounds
+    }
+    pub fn degrees(&self) -> [usize; 3] {
+        self.degrees
+    }
+    pub fn coefficient_count(&self) -> usize {
+        self.coefficients.len()
+    }
+    pub fn contains(&self, x: f64, z: f64, y: f64) -> bool {
+        [x, z, y]
+            .into_iter()
+            .zip(self.bounds)
+            .all(|(v, (a, b))| v.is_finite() && v >= a && v <= b)
+    }
+
+    /// Out-of-domain coordinates return NaN, never extrapolate.
+    pub fn eval(&self, x: f64, z: f64, y: f64) -> f64 {
+        self.eval_with_derivatives(x, z, y).value
+    }
+
+    /// Degree-zero axes have zero interpolation derivatives, not inferred model Greeks.
+    pub fn eval_with_derivatives(&self, x: f64, z: f64, y: f64) -> Chebyshev3DEval {
+        if !self.contains(x, z, y) {
+            return Chebyshev3DEval {
+                value: f64::NAN,
+                dv_dx: f64::NAN,
+                d2v_dx2: f64::NAN,
+                dv_dz: f64::NAN,
+                dv_dy: f64::NAN,
+                d2v_dxz: f64::NAN,
+                d2v_dxy: f64::NAN,
+            };
+        }
+        let coords = [x, z, y];
+        let basis: [Vec<[f64; 3]>; 3] = std::array::from_fn(|axis| {
+            let n = self.degrees[axis];
+            let mut t = vec![[1.0, 0.0, 0.0]; n + 1];
+            if n == 0 {
+                return t;
+            }
+            let (a, b) = self.bounds[axis];
+            let scale = 2.0 / (b - a);
+            let u = 2.0 * ((coords[axis] - a) / (b - a)) - 1.0;
+            t[1] = [u, scale, 0.0];
+            for k in 2..=n {
+                t[k] = [
+                    2.0 * u * t[k - 1][0] - t[k - 2][0],
+                    2.0 * scale * t[k - 1][0] + 2.0 * u * t[k - 1][1] - t[k - 2][1],
+                    4.0 * scale * t[k - 1][1] + 2.0 * u * t[k - 1][2] - t[k - 2][2],
+                ];
+            }
+            t
+        });
+        let mut result = Chebyshev3DEval::default();
+        let mut index = 0;
+        for a in &basis[0] {
+            for b in &basis[1] {
+                for c in &basis[2] {
+                    let w = self.coefficients[index];
+                    index += 1;
+                    result.value += w * a[0] * b[0] * c[0];
+                    result.dv_dx += w * a[1] * b[0] * c[0];
+                    result.d2v_dx2 += w * a[2] * b[0] * c[0];
+                    result.dv_dz += w * a[0] * b[1] * c[0];
+                    result.dv_dy += w * a[0] * b[0] * c[1];
+                    result.d2v_dxz += w * a[1] * b[1] * c[0];
+                    result.d2v_dxy += w * a[1] * b[0] * c[1];
+                }
+            }
+        }
+        result
+    }
+}
+
 #[inline]
 fn barycentric_eval_slice(nodes: &[f64], weights: &[f64], values: &[f64], u: f64) -> f64 {
     for (j, &node) in nodes.iter().enumerate() {

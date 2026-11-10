@@ -297,26 +297,18 @@ fn lattice_carry_rate(
     base_sigma: f64,
 ) -> Result<f64, CbPricingError> {
     let rf = market.instantaneous_rate(left, right);
-    let mut start = left;
-    let mut borrow_integral = 0.0;
-    // Borrow curves are piecewise linear, so split at their knots before midpoint integration.
-    if let Some(curve) = &market.borrow_curve {
-        for &end in curve.times.iter().filter(|&&t| t > left && t < right) {
-            borrow_integral += market
-                .borrow_rate(0.5 * (start + end))
-                .map_err(CbPricingError::Market)?
-                * (end - start);
-            start = end;
-        }
+    let borrow = market.average_borrow_rate(left, right);
+    if !borrow.is_finite() {
+        return Err(CbPricingError::Market(
+            crate::errors::CbMarketError::InvalidMarketInput(
+                "invalid interval borrow carry".into(),
+            ),
+        ));
     }
-    borrow_integral += market
-        .borrow_rate(0.5 * (start + right))
-        .map_err(CbPricingError::Market)?
-        * (right - start);
     let fx_carry = market
         .cross_currency
         .map_or(0.0, |fx| fx.effective_carry_adjustment(rf, base_sigma));
-    Ok(rf - borrow_integral / (right - left) - fx_carry)
+    Ok(rf - borrow - fx_carry)
 }
 
 struct LatticeGeometry {
@@ -488,6 +480,7 @@ pub fn price_tf_lattice(
     } else {
         flat_sigma
     };
+    let principal_schedule = crate::afv::IntervalPrincipal::new(contract)?;
     let mut times = build_time_grid(
         contract,
         market,
@@ -531,7 +524,7 @@ pub fn price_tf_lattice(
             dividend_pv[k] = 0.0;
             for dividend in &market.dividends {
                 let ex_time = (dividend.date - contract.valuation_date) as f64 / 365.0;
-                if ex_time > 0.0 && ex_time < time - 1e-10 {
+                if ex_time > 0.0 && ex_time < time - 1e-12 {
                     let carry = lattice_carry_rate(market, ex_time, time, base_sigma)?;
                     dividend_pv[k] += dividend.amount * (carry * (time - ex_time)).exp();
                 }
@@ -853,21 +846,22 @@ pub fn price_tf_lattice(
                 | DefaultResolutionPolicy::StockSettlement
         );
     for step in (0..steps).rev() {
-        let dt = (times[step + 1] - times[step]).max(1e-12);
-        let mid_t = (times[step] + times[step + 1]) * 0.5;
+        let dt = times[step + 1] - times[step];
         let rf = market.instantaneous_rate(times[step], times[step + 1]);
         let borrow = rf - geometry.carries[step];
-        let hazard = market.hazard_rate(mid_t).max(0.0);
+        let hazard = market
+            .average_hazard_rate(times[step], times[step + 1])
+            .max(0.0);
         let carry_rate = rf - borrow;
         let nodes = geometry.count(step);
         let df_rf = (-rf * dt).exp();
         let df_credit = (-(rf + hazard) * dt).exp();
         let default_probability = 1.0 - (-hazard * dt).exp();
         let recovery_cash =
-            df_rf * default_probability * contract.state.outstanding_principal * recovery;
+            df_rf * default_probability * principal_schedule.at(times[step]) * recovery;
         next_values[..nodes].fill(0.0);
         next_bonds[..nodes].fill(0.0);
-        let step_date = contract.event_date_at_time(times[step]);
+        let step_date = crate::afv::exact_event_date(contract, times[step]);
         let events = step_date
             .map(|date| contract.events_on(date))
             .unwrap_or(&[]);
@@ -912,7 +906,7 @@ pub fn price_tf_lattice(
                 let expected_bond = row.iter().map(|(k, p)| p * bonds[*k]).sum::<f64>();
                 let df_credit_local = (-(rf + local_hazard) * dt).exp();
                 let def_prob_local = 1.0 - (-local_hazard * dt).exp();
-                let cash_rec = contract.state.outstanding_principal * recovery;
+                let cash_rec = principal_schedule.at(times[step]) * recovery;
                 let post_default_equity = diluted(ratio_after) * (1.0 - equity_loss) * spot;
                 let default_payoff_val = match default_policy {
                     DefaultResolutionPolicy::StockSettlement => post_default_equity,
@@ -944,7 +938,7 @@ pub fn price_tf_lattice(
                 .iter()
                 .filter(|dividend| {
                     let dividend_time = (dividend.date - contract.valuation_date) as f64 / 365.0;
-                    (dividend_time - times[step]).abs() < 1e-10
+                    dividend_time == times[step]
                 })
                 .map(|dividend| dividend.amount)
                 .sum();
@@ -1475,10 +1469,11 @@ fn build_time_grid(
             .filter(|time| *time > 0.0 && *time < maturity),
     );
     times.extend(crate::afv::conversion_boundary_times(contract, maturity));
+    times.extend(market.curve_knot_times(maturity));
     times.push(0.0);
     times.push(maturity);
     times.sort_by(f64::total_cmp);
-    times.dedup_by(|left, right| (*left - *right).abs() < 1e-10);
+    times.dedup();
     times
 }
 
@@ -1527,22 +1522,22 @@ fn dividend_adjustments(
         .iter()
         .filter_map(|dividend| {
             let dividend_time = (dividend.date - contract.valuation_date) as f64 / 365.0;
-            (dividend_time > 0.0).then(|| {
-                (
-                    dividend_time,
-                    dividend.amount,
-                    market.discount_factor(dividend_time),
-                )
-            })
+            (dividend_time > 0.0).then(|| (dividend_time, dividend.amount))
         })
         .collect::<Vec<_>>();
     let mut result = Vec::with_capacity(times.len());
     for time in times {
         let mut value = 0.0;
         if policy != DiscreteDividendPolicy::JumpInterpolation {
-            for (dividend_time, amount, discount) in &future_dividends {
-                if *dividend_time < *time - 1e-10 {
-                    value += amount * discount;
+            for (dividend_time, amount) in &future_dividends {
+                if *dividend_time < *time - 1e-12 {
+                    let sigma = market
+                        .equity_surface
+                        .as_ref()
+                        .map_or(0.0, |s| s.flat_volatility);
+                    let carry = lattice_carry_rate(market, *dividend_time, *time, sigma)?;
+                    // exp(∫(r-b_eff)) = P(0,t_i)/P(0,t) exp(-∫b_eff).
+                    value += amount * (carry * (*time - *dividend_time)).exp();
                 }
             }
         }
@@ -1791,6 +1786,7 @@ pub fn price_willow_tree_cb(
     if !maturity.is_finite() || maturity <= 0.0 {
         return Err(CbPricingError::Solver("non-positive maturity".into()));
     }
+    let principal_schedule = crate::afv::IntervalPrincipal::new(contract)?;
     let times = build_time_grid(contract, market, maturity, config.steps_per_year, None);
     let time_steps = times.len().saturating_sub(1);
     if time_steps == 0 {
@@ -1890,19 +1886,9 @@ pub fn price_willow_tree_cb(
     let mut spot_params = vec![(0.0_f64, 0.0_f64); times.len()];
     for step in 1..times.len() {
         let time = times[step].max(0.0);
-        let rf = market.instantaneous_rate(0.0, time);
-        let borrow = if let Some(terms) = market.cross_currency {
-            market
-                .borrow_rate(0.5 * time)
-                .map_err(CbPricingError::Market)?
-                + terms.effective_carry_adjustment(rf, base_sigma)
-        } else {
-            market
-                .borrow_rate(0.5 * time)
-                .map_err(CbPricingError::Market)?
-        };
+        let carry = lattice_carry_rate(market, 0.0, time, base_sigma)?;
         spot_params[step] = (
-            rf - borrow - 0.5 * flat_sigma * flat_sigma,
+            carry - 0.5 * flat_sigma * flat_sigma,
             flat_sigma * time.sqrt(),
         );
     }
@@ -2297,26 +2283,22 @@ pub fn price_willow_tree_cb(
     let mut next_bonds = vec![0.0_f64; nodes.len()];
     let mut step_spots = vec![0.0; nodes.len()];
     for step in (1..time_steps).rev() {
-        let dt = (times[step + 1] - times[step]).max(1e-12);
+        let dt = times[step + 1] - times[step];
         let rf = market.instantaneous_rate(times[step], times[step + 1]);
-        let mid_t = (times[step] + times[step + 1]) * 0.5;
-        let borrow = if let Some(terms) = market.cross_currency {
-            market.borrow_rate(mid_t).map_err(CbPricingError::Market)?
-                + terms.effective_carry_adjustment(rf, base_sigma)
-        } else {
-            market.borrow_rate(mid_t).map_err(CbPricingError::Market)?
-        };
-        let hazard = market.hazard_rate(mid_t).max(0.0);
+        let borrow = rf - lattice_carry_rate(market, times[step], times[step + 1], base_sigma)?;
+        let hazard = market
+            .average_hazard_rate(times[step], times[step + 1])
+            .max(0.0);
         let df_rf = (-rf * dt).exp();
         let df_credit = (-(rf + hazard) * dt).exp();
         let default_probability = 1.0 - (-hazard * dt).exp();
         let recovery_cash =
-            df_rf * default_probability * contract.state.outstanding_principal * recovery;
+            df_rf * default_probability * principal_schedule.at(times[step]) * recovery;
         let rho = (times[step] / times[step + 1])
             .sqrt()
             .clamp(0.0, 1.0 - 1e-14);
         let variance = 1.0 - rho * rho;
-        let step_date = contract.event_date_at_time(times[step]);
+        let step_date = crate::afv::exact_event_date(contract, times[step]);
         let ratio_after_step = conversion_terms_at(
             contract,
             Some(crate::afv::numerical_date(contract, times[step])),
@@ -2383,7 +2365,7 @@ pub fn price_willow_tree_cb(
                     .sum::<f64>();
                 let df_credit_local = (-(rf + local_hazard) * dt).exp();
                 let def_prob_local = 1.0 - (-local_hazard * dt).exp();
-                let cash_rec = contract.state.outstanding_principal * recovery;
+                let cash_rec = principal_schedule.at(times[step]) * recovery;
                 let post_default_equity = diluted(ratio_after_step) * (1.0 - equity_loss) * spot;
                 let default_payoff_val = match default_policy {
                     DefaultResolutionPolicy::StockSettlement => post_default_equity,
@@ -2448,21 +2430,14 @@ pub fn price_willow_tree_cb(
 
     // The first interval starts at t=0.  Willow's fixed quantile grid is
     // initialized with equal masses, hence the arithmetic mean below.
-    let dt = (times[1] - times[0]).max(1e-12);
+    let dt = times[1] - times[0];
     let rf = market.instantaneous_rate(times[0], times[1]);
-    let mid_t = (times[0] + times[1]) * 0.5;
-    let borrow = if let Some(terms) = market.cross_currency {
-        market.borrow_rate(mid_t).map_err(CbPricingError::Market)?
-            + terms.effective_carry_adjustment(rf, base_sigma)
-    } else {
-        market.borrow_rate(mid_t).map_err(CbPricingError::Market)?
-    };
-    let hazard = market.hazard_rate(mid_t).max(0.0);
+    let borrow = rf - lattice_carry_rate(market, times[0], times[1], base_sigma)?;
+    let hazard = market.average_hazard_rate(times[0], times[1]).max(0.0);
     let df_rf = (-rf * dt).exp();
     let df_credit = (-(rf + hazard) * dt).exp();
     let default_probability = 1.0 - (-hazard * dt).exp();
-    let recovery_cash =
-        df_rf * default_probability * contract.state.outstanding_principal * recovery;
+    let recovery_cash = df_rf * default_probability * principal_schedule.at(times[0]) * recovery;
     let expected_value = values.iter().sum::<f64>() / nodes.len() as f64;
     let expected_bond = bonds.iter().sum::<f64>() / nodes.len() as f64;
     let spot = (effective_spot - dividend_pv[0]).max(1e-12);
@@ -2473,7 +2448,7 @@ pub fn price_willow_tree_cb(
     let local_hazard = config
         .jdcev
         .map_or(hazard, |params| params.local_hazard(spot, hazard));
-    let step_date = contract.event_date_at_time(times[0]);
+    let step_date = crate::afv::exact_event_date(contract, times[0]);
     let ratio_after_step = step_date
         .map(|date| conversion_terms_at(contract, Some(date), true).1)
         .unwrap_or(initial_ratio);
@@ -2486,7 +2461,7 @@ pub fn price_willow_tree_cb(
     } else {
         let df_credit_local = (-(rf + local_hazard) * dt).exp();
         let def_prob_local = 1.0 - (-local_hazard * dt).exp();
-        let cash_rec = contract.state.outstanding_principal * recovery;
+        let cash_rec = principal_schedule.at(times[0]) * recovery;
         let post_default_equity = diluted(ratio_after_step) * (1.0 - equity_loss) * spot;
         let default_payoff_val = match default_policy {
             DefaultResolutionPolicy::StockSettlement => post_default_equity,

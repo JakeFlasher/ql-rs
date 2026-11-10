@@ -635,3 +635,731 @@ fn sampled_dupire_rejects_shifted_butterfly_arbitrage() {
     };
     zero.validate().unwrap();
 }
+
+fn wave5_credit(
+    m: &mut ConvertibleMarketSnapshot,
+    times: Vec<f64>,
+    hazards: Vec<f64>,
+    recovery: f64,
+) {
+    m.credit_curve = Some(ql_credit::SurvivalProbabilityCurve::new(
+        valuation(),
+        times,
+        hazards,
+    ));
+    m.credit_recovery = Some(recovery);
+}
+
+fn wave5_debt(days: i32) -> ConvertibleBondSpec {
+    let mut s = spec(days);
+    s.conversion.initial_price = 1e9;
+    s.conversion.initial_ratio = 1e-7;
+    s
+}
+
+#[test]
+fn wave5_exact_curve_integrals_cover_narrow_pillars_tails_and_underflow() {
+    let mut m = market(1.0, 0.0, 0.0, 0.0);
+    wave5_credit(
+        &mut m,
+        vec![0.1234, 0.1235, 1.0],
+        vec![0.0, 100.0, 0.0],
+        0.0,
+    );
+    assert!((m.average_hazard_rate(0.0, 1.0) - 0.01).abs() < 1e-12);
+    assert_eq!(m.average_hazard_rate(0.1234, 0.1235), 100.0);
+    assert_eq!(m.average_hazard_rate(0.5, 2.0), 0.0);
+    assert_eq!(m.average_hazard_rate(0.12345, 0.12345), 100.0);
+    assert!(m.average_hazard_rate(f64::NAN, 1.0).is_nan());
+    m.borrow_curve = Some(CurveSnapshot {
+        times: vec![0.0, 0.2, 0.8, 1.0],
+        values: vec![0.01, 0.05, 0.02, 0.03],
+        extrapolation: CurveExtrapolation::FlatForward,
+    });
+    assert!((m.average_borrow_rate(0.0, 1.0) - 0.032).abs() < 1e-15);
+    assert!((m.average_borrow_rate(0.1, 0.9) - 0.0340625).abs() < 1e-15);
+    assert_eq!(m.average_borrow_rate(1.0, 2.0), 0.03);
+    assert_eq!(m.average_borrow_rate(0.2, 0.2), 0.05);
+    assert!(m.average_borrow_rate(0.0, f64::INFINITY).is_nan());
+    assert_eq!(m.curve_knot_times(1.0), vec![0.1234, 0.1235, 0.2, 0.8]);
+    wave5_credit(&mut m, vec![1.0, 2.0], vec![1_000.0, 2_000.0], 0.0);
+    assert_eq!(m.survival_probability(1.0), 0.0);
+    assert_eq!(m.survival_probability(2.0), 0.0);
+    assert_eq!(m.average_hazard_rate(1.5, 2.5), 2_000.0);
+    m.credit_curve = None;
+    m.borrow_curve = None;
+    assert_eq!(m.average_hazard_rate(0.0, 2.0), 0.0);
+    assert_eq!(m.average_borrow_rate(0.0, 2.0), 0.0);
+}
+
+#[test]
+fn wave5_narrow_hazard_bucket_is_not_missed_by_pde_or_trees() {
+    let c = resolve(wave5_debt(365));
+    let mut m = market(1.0, 0.0, 0.0, 0.0);
+    wave5_credit(
+        &mut m,
+        vec![0.1234, 0.1235, 1.0],
+        vec![0.0, 100.0, 0.0],
+        0.0,
+    );
+    let expected = 100.0 * (-0.01_f64).exp();
+    let config = AfvPdeConfig {
+        scheme: AfvPdeScheme::CrankNicolsonRannacher,
+        spot_nodes: 31,
+        time_steps: 24,
+        smoothing_width: 0.0,
+        fallback_to_implicit: false,
+        ..Default::default()
+    };
+    let ift = price_afv_pde_with_ift_greeks(&c, &m, &config, &diagnostics()).unwrap();
+    let primal = price_afv_pde(&c, &m, &config, &diagnostics()).unwrap();
+    assert_eq!(ift.pde_result, primal);
+    assert!((primal.total_price - expected).abs() < 1e-5, "{primal:?}");
+    assert!((ift.omicron_credit + expected).abs() < 1e-3);
+    let tf = price_tf_lattice(
+        &c,
+        &m,
+        &TfLatticeConfig {
+            steps_per_year: 24,
+            include_convergence: false,
+            ..Default::default()
+        },
+        &diagnostics(),
+    )
+    .unwrap();
+    let willow = price_willow_tree_cb(
+        &c,
+        &m,
+        &WillowTreeConfig {
+            steps_per_year: 24,
+            ..Default::default()
+        },
+        &diagnostics(),
+    )
+    .unwrap();
+    assert!(tf.grid_times.contains(&0.1234) && tf.grid_times.contains(&0.1235));
+    for actual in [
+        tf.total_price,
+        tf.bond_floor,
+        willow.total_price,
+        willow.bond_floor,
+    ] {
+        assert!((actual - expected).abs() < 1e-10, "{actual} vs {expected}");
+    }
+}
+
+#[test]
+fn wave5_amortization_recovery_uses_left_post_event_principal_in_all_engines() {
+    let mut s = wave5_debt(365);
+    // A Saturday is adjusted to the following Monday by the resolver.
+    s.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: valuation().add_days(178),
+            fraction: 0.5,
+            source_id: "half".into(),
+        });
+    let c = resolve(s);
+    let a = c
+        .event_book
+        .events
+        .iter()
+        .find(|e| e.source_id == "half")
+        .unwrap();
+    let ta = (a.date - valuation()) as f64 / 365.0;
+    let maturity = *c.event_grid.times.last().unwrap();
+    for (rate, node_local) in [(0.0, false), (0.03, false), (0.0, true), (0.03, true)] {
+        let jdcev = node_local.then_some(JdcevParams {
+            reference_spot: 1.0,
+            cev_exponent: 0.0,
+            hazard_equity_elasticity: 0.0,
+            compensate_default_drift: false,
+            ..Default::default()
+        });
+        let mut m = market(1.0, 0.2, rate, 0.0);
+        wave5_credit(&mut m, vec![2.0], vec![0.2], 0.4);
+        let d = |t: f64| (-(rate + 0.2) * t).exp();
+        let expected = 50.0 * d(ta)
+            + 50.0 * d(maturity)
+            + 0.2 * 0.4 / (rate + 0.2) * (100.0 * (1.0 - d(ta)) + 50.0 * (d(ta) - d(maturity)));
+        let afv = AfvPdeConfig {
+            spot_nodes: 61,
+            time_steps: 360,
+            smoothing_width: 0.0,
+            jdcev,
+            scheme: AfvPdeScheme::CrankNicolsonRannacher,
+            ..Default::default()
+        };
+        let ift = price_afv_pde_with_ift_greeks(&c, &m, &afv, &diagnostics()).unwrap();
+        assert_eq!(
+            ift.pde_result,
+            price_afv_pde(&c, &m, &afv, &diagnostics()).unwrap()
+        );
+        for actual in [ift.pde_result.total_price, ift.pde_result.bond_floor] {
+            assert!(
+                (actual - expected).abs() < 1e-4,
+                "AFV: {actual} vs {expected}"
+            );
+        }
+        assert!((ift.pde_result.diagnostics.boundaries.lower_value - expected).abs() < 1e-10);
+        let bump = 1e-5;
+        let price = |shift| {
+            price_afv_pde(
+                &c,
+                &apply_oas_shift(&m, shift, OasShiftMode::CreditOnly),
+                &afv,
+                &diagnostics(),
+            )
+            .unwrap()
+            .total_price
+        };
+        let fd = (price(bump) - price(-bump)) / (2.0 * bump);
+        assert!((ift.omicron_credit - fd).abs() < 1e-6);
+        let tf = price_tf_lattice(
+            &c,
+            &m,
+            &TfLatticeConfig {
+                steps_per_year: 180,
+                include_convergence: false,
+                jdcev,
+                ..Default::default()
+            },
+            &diagnostics(),
+        )
+        .unwrap();
+        let willow = price_willow_tree_cb(
+            &c,
+            &m,
+            &WillowTreeConfig {
+                steps_per_year: 180,
+                jdcev,
+                ..Default::default()
+            },
+            &diagnostics(),
+        )
+        .unwrap();
+        // Trees intentionally settle default cash at each interval's right end.
+        let discrete = tf
+            .grid_times
+            .windows(2)
+            .map(|w| {
+                let principal = if w[0] < ta { 100.0 } else { 50.0 };
+                principal
+                    * 0.4
+                    * (-rate * w[1] - 0.2 * w[0]).exp()
+                    * -(-0.2 * (w[1] - w[0])).exp_m1()
+            })
+            .sum::<f64>()
+            + 50.0 * d(ta)
+            + 50.0 * d(maturity);
+        for actual in [
+            tf.total_price,
+            tf.bond_floor,
+            willow.total_price,
+            willow.bond_floor,
+        ] {
+            assert!(
+                (actual - discrete).abs() < 1e-9,
+                "tree: {actual} vs {discrete}"
+            );
+            assert!((actual - expected).abs() < 0.003);
+        }
+        let two = price_two_factor_cb(
+            &c,
+            &m,
+            &TwoFactorCbConfig {
+                spot_nodes: 31,
+                rate_states: 3,
+                time_steps: 360,
+                rate_volatility: 0.0,
+                equity_credit_correlation: 0.0,
+                credit_rate_beta: 0.0,
+                jdcev,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let heston = price_heston_stochastic_vol_cb(
+            &c,
+            &m,
+            &HestonCbConfig {
+                spot_nodes: 31,
+                variance_states: 3,
+                time_steps: 360,
+                vol_of_vol_xi: 0.0,
+                long_run_variance_theta: 0.04,
+                jdcev,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for actual in [
+            two.report.total_price,
+            two.report.bond_floor,
+            heston.report.total_price,
+            heston.report.bond_floor,
+        ] {
+            assert!(
+                (actual - expected).abs() < 0.01,
+                "split PDE: {actual} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wave5_scheduled_default_cash_survives_pricing_unchanged() {
+    for day in [179, 180, 181] {
+        let mut s = wave5_debt(365);
+        s.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date: valuation().add_days(180),
+                fraction: 0.5,
+                source_id: "half".into(),
+            });
+        s.default_terms.default_date = Some(valuation().add_days(day));
+        s.default_terms.recovery_rate = 0.4;
+        let c = resolve(s);
+        let amort = c
+            .event_book
+            .events
+            .iter()
+            .find(|e| e.source_id == "half")
+            .unwrap();
+        let default = c
+            .event_book
+            .events
+            .iter()
+            .find(|e| matches!(e.kind, EventKind::Default))
+            .unwrap();
+        let expected = if default.date <= amort.date {
+            40.0
+        } else {
+            20.0
+        };
+        assert_eq!(default.cash_amount, expected);
+        let before = c.clone();
+        price_afv_pde(
+            &c,
+            &market(1.0, 0.2, 0.0, 0.0),
+            &AfvPdeConfig {
+                spot_nodes: 31,
+                time_steps: 24,
+                ..Default::default()
+            },
+            &diagnostics(),
+        )
+        .unwrap();
+        assert_eq!(c, before);
+    }
+}
+
+#[test]
+fn wave5_positive_shift_dividends_have_borrow_adjusted_forward_carry() {
+    let c = resolve(spec(365));
+    let terms = Some(MandatoryConversionTerms::Percs { cap_price: 1e50 });
+    for sigma in [0.0, 0.2] {
+        for borrow in [0.0, 0.04] {
+            let mut plain = market(1000.0, sigma, 0.1, borrow);
+            // Keep Willow's numerical quadrature grid identical in both legs.
+            plain.dividends = vec![DiscreteDividend {
+                date: valuation().add_days(180),
+                amount: 0.0,
+            }];
+            let mut m = plain.clone();
+            m.dividends[0].amount = 20.0;
+            let t = 180.0 / 365.0;
+            let loss = 20.0 * (-0.1 * t - borrow * (1.0 - t)).exp();
+            let tf = |m: &_| {
+                price_tf_lattice(
+                    &c,
+                    m,
+                    &TfLatticeConfig {
+                        steps_per_year: 80,
+                        include_convergence: false,
+                        mandatory_terms: terms,
+                        dividend_policy: DiscreteDividendPolicy::PositiveShift,
+                        ..Default::default()
+                    },
+                    &diagnostics(),
+                )
+                .unwrap()
+                .total_price
+            };
+            let willow = |m: &_| {
+                price_willow_tree_cb(
+                    &c,
+                    m,
+                    &WillowTreeConfig {
+                        steps_per_year: 80,
+                        mandatory_terms: terms,
+                        ..Default::default()
+                    },
+                    &diagnostics(),
+                )
+                .unwrap()
+                .total_price
+            };
+            let expected = 1000.0 * (-borrow).exp() - loss;
+            assert!((tf(&m) - expected).abs() < 1e-8);
+            assert!((willow(&plain) - willow(&m) - loss).abs() < 1e-8);
+            if sigma == 0.0 {
+                assert!((willow(&m) - expected).abs() < 1e-8);
+            }
+            // At the terminal ex-date the node is still pre-dividend.
+            m.dividends[0].date = c.spec.spec.maturity_date;
+            plain.dividends[0].date = c.spec.spec.maturity_date;
+            assert!((tf(&m) - tf(&plain)).abs() < 1e-8);
+            assert!((willow(&m) - willow(&plain)).abs() < 1e-8);
+        }
+    }
+}
+
+#[test]
+fn wave5_curve_knots_and_rannacher_half_steps_count_toward_limits() {
+    let c = resolve(wave5_debt(365));
+    let mut m = market(1.0, 0.0, 0.0, 0.0);
+    let be = AfvPdeConfig {
+        spot_nodes: 15,
+        time_steps: 8,
+        max_working_cells: 15 * 8,
+        smoothing_width: 0.0,
+        ..Default::default()
+    };
+    price_afv_pde(&c, &m, &be, &diagnostics()).unwrap();
+    let cn = AfvPdeConfig {
+        scheme: AfvPdeScheme::CrankNicolsonRannacher,
+        ..be
+    };
+    assert!(matches!(
+        price_afv_pde(&c, &m, &cn, &diagnostics()),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+    let count = price_afv_pde(
+        &c,
+        &m,
+        &AfvPdeConfig {
+            max_working_cells: 15 * 9,
+            ..cn
+        },
+        &diagnostics(),
+    )
+    .unwrap();
+    assert_eq!(count.diagnostics.convergence.time_steps, vec![9]);
+    wave5_credit(&mut m, vec![0.1234, 0.1235, 1.0], vec![0.0, 1.0, 0.0], 0.0);
+    assert!(matches!(
+        price_afv_pde(&c, &m, &be, &diagnostics()),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+    assert!(matches!(
+        price_tf_lattice(
+            &c,
+            &m,
+            &TfLatticeConfig {
+                steps_per_year: 8,
+                max_steps: 8,
+                include_convergence: false,
+                ..Default::default()
+            },
+            &diagnostics()
+        ),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+    assert!(matches!(
+        price_willow_tree_cb(
+            &c,
+            &m,
+            &WillowTreeConfig {
+                steps_per_year: 8,
+                max_steps: 8,
+                ..Default::default()
+            },
+            &diagnostics()
+        ),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+}
+
+#[test]
+fn wave5_rannacher_restarts_after_events_not_after_numerical_knots_or_daily_obstacles() {
+    let mut s = wave5_debt(365);
+    s.coupons.push(CouponPeriod {
+        start_date: s.issue_date,
+        end_date: valuation().add_days(90),
+        payment_date: valuation().add_days(90),
+        kind: CouponKind::Fixed { rate: 0.05 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+    s.resets.push(ResetRule {
+        effective_date: valuation().add_days(160),
+        lower_bound: 1e8,
+        upper_bound: None,
+        reset_price: 1e8,
+        trigger: None,
+        floor_ratio: None,
+        statutory_floor: None,
+        source_id: "damping-reset".into(),
+    });
+    s.holder_puts.push(HolderPutWindow {
+        start_date: valuation().add_days(210),
+        end_date: valuation().add_days(240),
+        price: 1.0,
+        notice_days: 0,
+        clean_price: false,
+        trigger: None,
+    });
+    let c = resolve(s);
+    let mut m = market(1.0, 0.0, 0.03, 0.03);
+    wave5_credit(&mut m, vec![0.1234, 0.1235, 2.0], vec![0.2; 3], 0.4);
+    let dividend_time = 130.0 / 365.0;
+    m.dividends.push(DiscreteDividend {
+        date: valuation().add_days(130),
+        amount: 0.1,
+    });
+    let config = AfvPdeConfig {
+        spot_nodes: 31,
+        time_steps: 16,
+        smoothing_width: 0.0,
+        scheme: AfvPdeScheme::CrankNicolsonRannacher,
+        enable_extended_clauses: true,
+        fallback_to_implicit: false,
+        ..Default::default()
+    };
+    let mut times = (0..=16).map(|i| i as f64 / 16.0).collect::<Vec<_>>();
+    times.extend(c.event_grid.times.iter().copied());
+    times.extend([0.1234, 0.1235, dividend_time]);
+    times.sort_by(f64::total_cmp);
+    times.dedup();
+    let puts = c
+        .event_book
+        .events
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::HolderPut { .. }))
+        .collect::<Vec<_>>();
+    let mut restarts = vec![
+        1.0,
+        dividend_time,
+        (puts.first().unwrap().date - valuation()) as f64 / 365.0,
+        (puts.last().unwrap().date - valuation()) as f64 / 365.0,
+    ];
+    restarts.extend(
+        c.event_book
+            .events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::Coupon | EventKind::Reset { .. }))
+            .map(|e| (e.date - valuation()) as f64 / 365.0),
+    );
+    restarts.sort_by(f64::total_cmp);
+    restarts.dedup();
+    let mut expected = 100.0;
+    for w in times.windows(2).rev() {
+        let dt = w[1] - w[0];
+        let (n, theta) = if restarts.contains(&w[1]) {
+            (2, 1.0)
+        } else {
+            (1, 0.5)
+        };
+        let step = dt / n as f64;
+        for _ in 0..n {
+            expected = ((1.0 - (1.0 - theta) * 0.23 * step) * expected + 8.0 * step)
+                / (1.0 + theta * 0.23 * step);
+        }
+        expected += c
+            .event_book
+            .events
+            .iter()
+            .filter(|e| {
+                (e.date - valuation()) as f64 / 365.0 == w[0] && matches!(e.kind, EventKind::Coupon)
+            })
+            .map(|e| e.cash_amount)
+            .sum::<f64>();
+    }
+    let ift = price_afv_pde_with_ift_greeks(&c, &m, &config, &diagnostics()).unwrap();
+    assert_eq!(
+        ift.pde_result,
+        price_afv_pde(&c, &m, &config, &diagnostics()).unwrap()
+    );
+    assert!(
+        (ift.pde_result.total_price - expected).abs() < 1e-10,
+        "{} vs {expected}",
+        ift.pde_result.total_price
+    );
+    let work = times.len() - 1 + restarts.len();
+    assert_eq!(
+        ift.pde_result.diagnostics.convergence.time_steps,
+        vec![work]
+    );
+    assert!(matches!(
+        price_afv_pde(
+            &c,
+            &m,
+            &AfvPdeConfig {
+                max_working_cells: 31 * (work - 1),
+                ..config
+            },
+            &diagnostics()
+        ),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+    price_afv_pde(
+        &c,
+        &m,
+        &AfvPdeConfig {
+            max_working_cells: 31 * work,
+            ..config
+        },
+        &diagnostics(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn wave5_historical_amortization_is_not_replayed_in_interval_principal() {
+    let calendar = resolve(wave5_debt(365)).calendar;
+    let mut s = wave5_debt(365);
+    s.issue_date = valuation().add_days(-365);
+    s.listing_date = valuation().add_days(-365);
+    s.corporate_actions = vec![
+        CorporateAction::PartialRedemption {
+            effective_date: valuation().add_days(-30),
+            fraction: 0.25,
+            source_id: "historical".into(),
+        },
+        CorporateAction::PartialRedemption {
+            effective_date: valuation().add_days(180),
+            fraction: 0.5,
+            source_id: "future".into(),
+        },
+    ];
+    let actions = s.corporate_actions.clone();
+    let closes = [DailyClose {
+        date: valuation(),
+        close: Some(1.0),
+        observed_at: Timestamp("2024-01-03T15:00:00+08:00".into()),
+        status: ObservationStatus::Traded,
+        published_at: None,
+        effective_at: None,
+        revision_of: None,
+    }];
+    let history = CbHistoricalState {
+        closes: &closes,
+        corporate_actions: &actions,
+        observed_at: Timestamp("2024-01-03T18:00:00+08:00".into()),
+        missing_observation_policy: MissingObservationPolicy::Fail,
+    };
+    let c = resolve_contract(
+        s.validate().unwrap(),
+        &calendar,
+        valuation(),
+        Some(&history),
+    )
+    .unwrap();
+    assert_eq!(c.state.outstanding_principal, 75.0);
+    let ta = (c
+        .event_book
+        .events
+        .iter()
+        .find(|e| e.source_id == "future")
+        .unwrap()
+        .date
+        - valuation()) as f64
+        / 365.0;
+    let mut m = market(1.0, 0.0, 0.0, 0.0);
+    wave5_credit(&mut m, vec![2.0], vec![0.2], 0.4);
+    let expected = 37.5 * ((-0.2 * ta).exp() + (-0.2_f64).exp())
+        + 0.4 * (75.0 * (1.0 - (-0.2 * ta).exp()) + 37.5 * ((-0.2 * ta).exp() - (-0.2_f64).exp()));
+    let tf = price_tf_lattice(
+        &c,
+        &m,
+        &TfLatticeConfig {
+            include_convergence: false,
+            ..Default::default()
+        },
+        &diagnostics(),
+    )
+    .unwrap();
+    let willow =
+        price_willow_tree_cb(&c, &m, &WillowTreeConfig::default(), &diagnostics()).unwrap();
+    let afv = price_afv_pde(
+        &c,
+        &m,
+        &AfvPdeConfig {
+            spot_nodes: 31,
+            time_steps: 200,
+            smoothing_width: 0.0,
+            scheme: AfvPdeScheme::CrankNicolsonRannacher,
+            ..Default::default()
+        },
+        &diagnostics(),
+    )
+    .unwrap();
+    for actual in [tf.total_price, willow.total_price, afv.total_price] {
+        assert!((actual - expected).abs() < 1e-4, "{actual} vs {expected}");
+    }
+}
+
+#[test]
+fn wave5_narrow_curve_knots_next_to_cash_events_do_not_replay_them() {
+    let mut s = wave5_debt(365);
+    s.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: valuation().add_days(180),
+            fraction: 0.5,
+            source_id: "half".into(),
+        });
+    let c = resolve(s);
+    let event = c
+        .event_book
+        .events
+        .iter()
+        .find(|e| e.source_id == "half")
+        .unwrap();
+    let t = (event.date - valuation()) as f64 / 365.0;
+    let mut m = market(1.0, 0.0, 0.0, 0.0);
+    // Each numerical knot used to fall inside the event lookup's tolerance.
+    wave5_credit(&mut m, vec![t - 5e-11, t + 5e-11, 2.0], vec![0.0; 3], 0.0);
+    let afv = price_afv_pde(
+        &c,
+        &m,
+        &AfvPdeConfig {
+            spot_nodes: 31,
+            time_steps: 24,
+            smoothing_width: 0.0,
+            scheme: AfvPdeScheme::CrankNicolsonRannacher,
+            ..Default::default()
+        },
+        &diagnostics(),
+    )
+    .unwrap();
+    let tf = price_tf_lattice(
+        &c,
+        &m,
+        &TfLatticeConfig {
+            include_convergence: false,
+            ..Default::default()
+        },
+        &diagnostics(),
+    )
+    .unwrap();
+    let willow =
+        price_willow_tree_cb(&c, &m, &WillowTreeConfig::default(), &diagnostics()).unwrap();
+    for actual in [afv.total_price, tf.total_price, willow.total_price] {
+        assert!((actual - 100.0).abs() < 1e-10, "{actual}");
+    }
+}
+
+#[test]
+fn wave5_interval_borrow_extrapolation_errors_are_not_silently_zeroed() {
+    let c = resolve(wave5_debt(365));
+    let mut m = market(1.0, 0.2, 0.03, 0.0);
+    m.borrow_curve = Some(CurveSnapshot {
+        times: vec![0.2, 1.0],
+        values: vec![0.01, 0.02],
+        extrapolation: CurveExtrapolation::Reject,
+    });
+    assert!(m.average_borrow_rate(0.0, 1.0).is_nan());
+    assert!(price_afv_pde(&c, &m, &AfvPdeConfig::default(), &diagnostics()).is_err());
+    assert!(price_tf_lattice(&c, &m, &TfLatticeConfig::default(), &diagnostics()).is_err());
+    assert!(price_willow_tree_cb(&c, &m, &WillowTreeConfig::default(), &diagnostics()).is_err());
+}

@@ -374,3 +374,121 @@ mod models_suite {
         assert!(slv_px > 5.0 && slv_px < 20.0);
     }
 }
+
+mod cheyette_regressions {
+    use ql_ad::{Dual, Real};
+    use ql_models::{
+        GairatPolalaCheyetteCapletSpec,
+        evaluate_gairat_polala_cheyette_local_vol_caplet as evaluate,
+    };
+
+    fn spec<T: Real>(
+        k: T,
+        fixing: f64,
+        accrual: f64,
+        offset: f64,
+    ) -> GairatPolalaCheyetteCapletSpec<T> {
+        GairatPolalaCheyetteCapletSpec {
+            forward_rate: T::from_f64(0.03),
+            strike_rate: T::from_f64(0.03 + offset),
+            fixing_time_t1: T::from_f64(fixing),
+            payment_time_t2: T::from_f64(fixing + accrual),
+            mean_reversion_kappa: k,
+            initial_sigma0: T::from_f64(0.01),
+            initial_skew_b: T::from_f64(0.2),
+            target_atm_normal_vol: T::from_f64(0.012),
+            target_otm_normal_vol: T::from_f64(if offset == 0.0 { 0.012 } else { 0.014 }),
+            discount_factor_t2: T::from_f64(0.95),
+        }
+    }
+
+    #[test]
+    fn fixing_clock_signed_skew_and_zero_expiry() {
+        for (t, tau) in [(2.0_f64, 0.5_f64), (0.25, 1.0), (4.0, 0.25)] {
+            let report = evaluate(&spec(0.0, t, tau, 0.0));
+            let expected = 0.95 * tau * 0.012 * t.sqrt() / (2.0 * std::f64::consts::PI).sqrt();
+            assert!((report.bachelier_caplet_pv - expected).abs() < 1e-14);
+            let mut dual = spec(Dual::<1>::zero(), t, tau, 0.0);
+            dual.fixing_time_t1 = Dual::variable(t, 0);
+            dual.payment_time_t2 = dual.fixing_time_t1 + tau;
+            let pv = evaluate(&dual).bachelier_caplet_pv;
+            assert!((pv.d[0] - expected / (2.0 * t)).abs() < 1e-14);
+        }
+        for offset in [-0.04, -0.005, -1e-9, 1e-9, 0.005] {
+            let s = spec(0.0, 2.0, 0.5, offset);
+            let report = evaluate(&s);
+            let relative_offset = (s.strike_rate - s.forward_rate) / s.forward_rate;
+            let expected = 0.012 + 0.002 * (relative_offset.abs() / 1e-6).min(1.0);
+            assert!((report.calibrated_normal_vol - expected).abs() < 1e-14);
+            assert_eq!(report.calibrated_skew_b.signum(), offset.signum());
+        }
+        for offset in [-0.005_f64, 0.0, 0.005] {
+            let report = evaluate(&spec(0.0, 0.0, 0.5, offset));
+            assert!((report.bachelier_caplet_pv - 0.95 * 0.5 * (-offset).max(0.0)).abs() < 1e-15);
+            assert!(report.calibrated_sigma0.is_finite());
+        }
+    }
+
+    #[test]
+    fn zero_mean_reversion_value_and_ad_limits() {
+        let (t, tau) = (2.0_f64, 0.5_f64);
+        let zero = evaluate(&spec(Dual::<1>::variable(0.0, 0), t, tau, 0.005));
+        assert!((zero.bond_vol_factor_b.val - tau).abs() < 1e-15);
+        assert!((zero.bond_vol_factor_b.d[0] + tau * tau / 2.0).abs() < 1e-15);
+        let sigma2 = 0.01_f64.powi(2);
+        let expected_y = sigma2 * t * (1.0 + 1.5 * 0.2_f64.powi(2) * sigma2 * t);
+        let expected_dy = -sigma2 * t * t * (1.0 + 3.0 * 0.2_f64.powi(2) * sigma2 * t);
+        assert!((zero.deterministic_auxiliary_y_bar.val - expected_y).abs() < 1e-15);
+        assert!((zero.deterministic_auxiliary_y_bar.d[0] - expected_dy).abs() < 1e-15);
+        for k in [
+            1e-10,
+            0.9999e-4 / (2.0 * t),
+            1.0001e-4 / (2.0 * t),
+            0.9999e-4 / tau,
+            1.0001e-4 / tau,
+            0.1,
+        ] {
+            let ad = evaluate(&spec(Dual::<1>::variable(k, 0), t, tau, 0.005));
+            let expected_b = -(-k * tau).exp_m1() / k;
+            let expected_q = -(-2.0 * k * t).exp_m1() / (2.0 * k);
+            let expected_y =
+                sigma2 * expected_q * (1.0 + 1.5 * 0.2_f64.powi(2) * sigma2 * expected_q);
+            assert!((ad.bond_vol_factor_b.val - expected_b).abs() < 1e-12);
+            assert!((ad.deterministic_auxiliary_y_bar.val - expected_y).abs() < 1e-15);
+            let h = if k < 1e-8 { 1e-11 } else { 1e-7 };
+            let up = evaluate(&spec(k + h, t, tau, 0.005));
+            let down = evaluate(&spec(k - h, t, tau, 0.005));
+            let fd = (up.calibrated_sigma0 - down.calibrated_sigma0) / (2.0 * h);
+            assert!(
+                (ad.calibrated_sigma0.d[0] - fd).abs() < 2e-7,
+                "{k}: {ad:?} FD {fd}"
+            );
+            assert!((ad.bachelier_caplet_pv.val - zero.bachelier_caplet_pv.val).abs() < 1e-14);
+            if k < 1e-8 {
+                assert!((ad.calibrated_sigma0.val - zero.calibrated_sigma0.val).abs() < 1e-10);
+                assert!((ad.calibrated_sigma0.d[0] - zero.calibrated_sigma0.d[0]).abs() < 1e-10);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_caplet_domain() {
+        let mutations: &[fn(&mut GairatPolalaCheyetteCapletSpec)] = &[
+            |s| s.forward_rate = 0.0,
+            |s| s.forward_rate = -0.01,
+            |s| s.strike_rate = f64::NAN,
+            |s| s.fixing_time_t1 = -1.0,
+            |s| s.payment_time_t2 = s.fixing_time_t1,
+            |s| s.mean_reversion_kappa = -0.01,
+            |s| s.initial_sigma0 = -0.01,
+            |s| s.target_atm_normal_vol = 0.0,
+            |s| s.target_otm_normal_vol = 0.0,
+            |s| s.discount_factor_t2 = f64::INFINITY,
+        ];
+        for mutate in mutations {
+            let mut s = spec(0.1, 2.0, 0.5, 0.005);
+            mutate(&mut s);
+            assert!(std::panic::catch_unwind(|| evaluate(&s)).is_err());
+        }
+    }
+}

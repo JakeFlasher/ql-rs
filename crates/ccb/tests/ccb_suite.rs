@@ -60893,6 +60893,7 @@ fn coupled_clause_partial_redemption_cash_recovery_and_conversion_limits() {
     let config = ccb::CoupledClausePdeConfig {
         spot_nodes: 81,
         time_steps_per_year: 512,
+        max_time_steps: 520, // Includes the resolved event and curve knots.
         strike_layers: 1,
         soft_call_buckets: 1,
         put_buckets: 1,

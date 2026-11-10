@@ -78,11 +78,8 @@ fn inlined_catalog_workloads_have_finite_ad_fd_partials() {
 fn all_benchmark_suites_have_numerical_parity() {
     let rows = ql_benches::run_all_benchmark_suites_with_config(0, 1);
     assert!(!rows.is_empty());
-    assert_eq!(rows.len(), 153);
-    assert_eq!(
-        rows.last().unwrap().id,
-        "153_ccb_hybrid_chebyshev_surrogate"
-    );
+    assert_eq!(rows.len(), 154);
+    assert_eq!(rows.last().unwrap().id, "154_ccb_panel_ift_calibration");
     for row in rows {
         assert!(row.parity_ok, "{} parity flag is false", row.id);
         assert!(row.max_abs_diff.is_finite());
@@ -92,4 +89,13 @@ fn all_benchmark_suites_have_numerical_parity() {
             row.id
         );
     }
+}
+
+#[test]
+fn panel_ift_calibration_has_native_quote_and_parameter_parity() {
+    let row = ql_benches::harness::with_config_override(0, 1, || {
+        ql_benches::benchmark_ccb_panel_ift_calibration(1)
+    });
+    assert_eq!(row.id, "154_ccb_panel_ift_calibration");
+    assert!(row.parity_ok && row.max_abs_diff <= 1e-6);
 }

@@ -369,6 +369,9 @@ fn frontier_preserves_typed_matched_baselines_face_scaling_and_signed_basis() {
             result.book.positions[0].report.model_price
         );
         match a.report.as_ref().unwrap() {
+            ConvertibleFrontierReport::ExchangeablePledge(_)
+            | ConvertibleFrontierReport::RedemptionNoticeWindow(_)
+            | ConvertibleFrontierReport::EndogenousBpsReset(_) => unreachable!("tested separately"),
             ConvertibleFrontierReport::DilutionSmallBalance { result, .. } => {
                 assert_eq!(ca.feature_unit_cash, result.diluted_cb_price);
                 assert_eq!(ca.baseline_unit_cash, result.undiluted_cb_price);
@@ -760,4 +763,129 @@ fn panel_rank_bounds_and_nonconvergence_do_not_masquerade_as_usable_quote_risk()
     assert!(fit.report.converged);
     assert!(fit.quote_risk_status.starts_with("constrained branch"));
     assert!(fit.native_quote_cash_sensitivities.is_none());
+}
+
+#[test]
+fn wave5_frontiers_keep_matched_baselines_signed_cash_and_unavailable_errors() {
+    use ql_portfolio::*;
+    let mut terms = frontier_fixture::spec(250.0);
+    terms.maturity_date = frontier_fixture::d(1, 10);
+    terms.conversion.window_end = terms.maturity_date;
+    let cb = frontier_fixture::resolve(terms.clone());
+    terms.instrument_class = ccb::InstrumentClass::Exchangeable;
+    let eb = frontier_fixture::resolve(terms);
+    let market = frontier_fixture::market(8.0, 0.15, 0.02, 0.01, 0.1);
+    let pledge = ccb::EbPledgeLockupConfig {
+        unrestricted_pledged_shares: 36.0,
+        sponsor_free_cash: 25.0,
+        lattice_steps: 4,
+        ..Default::default()
+    };
+    let notice = ccb::RedemptionNoticeWindowConfig {
+        notice_trade_sessions: 0,
+        notice_conversion_sessions: 2,
+        payment_settlement_sessions: 1,
+        redemption_cash_override: Some(250.0),
+        t1_delivery_lag_sessions: 1,
+        conversion_supply_impact_bps: 100.0,
+        ..Default::default()
+    };
+    let reset = ccb::EndogenousBpsResetConfig {
+        initial_close_history: vec![8.0; 20],
+        ..Default::default()
+    };
+    let mut request = cb_request();
+    if let ccb::CbModel::TfLattice(ref mut cfg) = request.model {
+        cfg.enable_extended_clauses = true;
+    }
+    for (contract, spec) in [
+        (
+            &eb,
+            ConvertiblePositionFrontierSpec::ExchangeablePledge(&pledge),
+        ),
+        (
+            &cb,
+            ConvertiblePositionFrontierSpec::RedemptionNoticeWindow(&notice),
+        ),
+        (
+            &cb,
+            ConvertiblePositionFrontierSpec::EndogenousBpsReset(&reset),
+        ),
+    ] {
+        let positions = [
+            ResolvedConvertiblePosition::new(contract, &market, request, 500.0),
+            ResolvedConvertiblePosition::new(contract, &market, request, -250.0),
+        ];
+        let result =
+            evaluate_resolved_convertible_book_with_frontier(&positions, &[Some(spec); 2], None)
+                .unwrap();
+        let frontier = result.frontier[0].as_ref().unwrap();
+        let comparison = frontier.comparison.as_ref().unwrap();
+        let (feature, baseline) = match frontier.report.as_ref().unwrap() {
+            ConvertibleFrontierReport::ExchangeablePledge(r) => {
+                assert_eq!(
+                    *r,
+                    ccb::price_eb_with_pledge_and_lockup(contract, &market, &pledge).unwrap()
+                );
+                (r.pledge_protected_price, r.unsecured_eb_price)
+            }
+            ConvertibleFrontierReport::RedemptionNoticeWindow(r) => {
+                let immediate = ccb::evaluate_cb_redemption_notice_window(
+                    contract,
+                    &market,
+                    &ccb::RedemptionNoticeWindowConfig {
+                        t1_delivery_lag_sessions: 0,
+                        conversion_supply_impact_bps: 0.0,
+                        ..notice.clone()
+                    },
+                )
+                .unwrap();
+                (
+                    r.irrevocable_notice_price,
+                    immediate.irrevocable_notice_price,
+                )
+            }
+            ConvertibleFrontierReport::EndogenousBpsReset(r) => {
+                assert_eq!(
+                    *r,
+                    ccb::evaluate_endogenous_bps_reset_equilibrium(contract, &market, &reset)
+                        .unwrap()
+                );
+                (r.equilibrium_cb_price, r.no_reset_cb_price)
+            }
+            _ => panic!("wrong frontier report"),
+        };
+        assert_eq!(comparison.feature_price(), feature);
+        assert!((comparison.matched_baseline_price() - baseline).abs() < 1e-12);
+        assert_eq!(
+            comparison.signed_cash_basis,
+            2.0 * comparison.feature_uplift_per_unit()
+        );
+        assert_eq!(
+            result.frontier[1]
+                .as_ref()
+                .unwrap()
+                .comparison
+                .as_ref()
+                .unwrap()
+                .signed_cash_basis,
+            -comparison.feature_uplift_per_unit()
+        );
+        assert_eq!(
+            comparison.canonical_unit_cash,
+            result.book.positions[0].report.model_price
+        );
+    }
+    let bad = evaluate_resolved_convertible_book_with_frontier(
+        &[ResolvedConvertiblePosition::new(
+            &cb, &market, request, 250.0,
+        )],
+        &[Some(ConvertiblePositionFrontierSpec::ExchangeablePledge(
+            &pledge,
+        ))],
+        None,
+    )
+    .unwrap();
+    assert!(bad.frontier[0].as_ref().unwrap().report.is_err());
+    assert!(bad.frontier[0].as_ref().unwrap().comparison.is_none());
 }

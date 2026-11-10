@@ -1529,3 +1529,186 @@ fn previously_redeemed_principal_is_not_restored_at_a_later_valuation() {
         1e-10,
     );
 }
+
+fn endogenous_config() -> EndogenousBpsResetConfig {
+    EndogenousBpsResetConfig {
+        governance: CbGovernanceGameConfig {
+            reset_floor_price: 1.0,
+            allow_call_waiver: false,
+            ..equity_game()
+        },
+        audited_bps_per_share: 7.0,
+        par_floor: 1.0,
+        initial_close_history: vec![8.0; 20],
+        annual_retained_earnings_per_share: 0.0,
+    }
+}
+
+fn endogenous_contract(reset_date: Date) -> ResolvedConvertibleBond {
+    let mut s = spec(3);
+    s.maturity_redemption_pct = 90.0;
+    s.resets.push(reset(reset_date, 8.0, None));
+    resolve(s)
+}
+
+#[test]
+fn endogenous_reset_votes_compare_dilution_with_cash_distress_and_recusal() {
+    let c = endogenous_contract(d(8));
+    let m = market(8.0, 0.0, 0.0, 0.0);
+    let mut cfg = endogenous_config();
+    let r = evaluate_endogenous_bps_reset_equilibrium(&c, &m, &cfg).unwrap();
+    close(r.initial_statutory_floor, 8.0, 1e-12);
+    close(r.no_reset_cb_price, 90.0, 1e-12);
+    close(r.equilibrium_cb_price, 100.0, 1e-12);
+    close(r.reset_option_value, 10.0, 1e-12);
+    close(
+        r.existing_shareholder_value_per_share,
+        2000.0 / (100.0 + 10.0 * 100.0 / 8.0),
+        1e-12,
+    );
+    assert_eq!(
+        r.initial_issuer_action,
+        IssuerGovernanceAction::ProposeReset {
+            new_conversion_price: 8.0
+        }
+    );
+    assert!(r.egm_reset_approved_at_spot);
+    assert_eq!(r.reset_approval_probability, 1.0);
+    assert!(r.max_unilateral_deviation_gain <= 1e-12);
+    cfg.governance.shareholders.controlling_holds_cb = true;
+    // The eligible minority alone is the denominator, not all attending shares.
+    assert_eq!(
+        evaluate_endogenous_bps_reset_equilibrium(&c, &m, &cfg)
+            .unwrap()
+            .reset_approval_probability,
+        1.0
+    );
+    cfg.governance.shareholders.minority_holds_cb_fraction = 1.0;
+    let recused = evaluate_endogenous_bps_reset_equilibrium(&c, &m, &cfg).unwrap();
+    assert_eq!(recused.reset_approval_probability, 0.0);
+    close(recused.equilibrium_cb_price, 90.0, 1e-12);
+    cfg = endogenous_config();
+    cfg.governance.available_redemption_cash = 1000.0;
+    cfg.governance.distress_penalty = 0.0;
+    let rejected = evaluate_endogenous_bps_reset_equilibrium(&c, &m, &cfg).unwrap();
+    // Without distress: cash exit leaves 11/share, reset dilution only 8.8889.
+    assert_eq!(
+        rejected.initial_issuer_action,
+        IssuerGovernanceAction::Continue
+    );
+    assert_eq!(rejected.reset_approval_probability, 0.0);
+    close(rejected.existing_shareholder_value_per_share, 11.0, 1e-12);
+}
+
+#[test]
+fn endogenous_egm_uses_ordered_ma20_not_just_its_current_average() {
+    let c = endogenous_contract(d(8));
+    let m = market(8.0, 0.0, 0.0, 0.0);
+    let mut cfg = endogenous_config();
+    cfg.governance.egm_notice_trading_days = 1;
+    cfg.initial_close_history[0] = 12.0;
+    cfg.initial_close_history[1] = 4.0;
+    let passes = evaluate_endogenous_bps_reset_equilibrium(&c, &m, &cfg).unwrap();
+    cfg.initial_close_history.swap(0, 1);
+    let fails = evaluate_endogenous_bps_reset_equilibrium(&c, &m, &cfg).unwrap();
+    assert_eq!(
+        passes.initial_statutory_floor,
+        fails.initial_statutory_floor
+    );
+    assert!(!passes.egm_reset_approved_at_spot);
+    assert_eq!(passes.reset_approval_probability, 1.0);
+    assert_eq!(fails.reset_approval_probability, 0.0);
+    close(passes.equilibrium_cb_price, 100.0, 1e-12);
+    close(fails.equilibrium_cb_price, 90.0, 1e-12);
+}
+
+#[test]
+fn endogenous_book_floor_evolves_and_is_rechecked_at_delayed_meeting() {
+    let c = endogenous_contract(d(8));
+    let m = market(8.0, 0.0, 0.0, 0.0);
+    let mut cfg = endogenous_config();
+    cfg.governance.egm_notice_trading_days = 1;
+    cfg.annual_retained_earnings_per_share = 1.1 * 365.0;
+    let r = evaluate_endogenous_bps_reset_equilibrium(&c, &m, &cfg).unwrap();
+    assert_eq!(r.initial_statutory_floor, 8.0);
+    assert_eq!(r.reset_approval_probability, 0.0); // BPS rises to 8.1 at the EGM.
+    let future = endogenous_contract(d(9));
+    cfg.governance.egm_notice_trading_days = 0;
+    cfg.audited_bps_per_share = 8.1;
+    cfg.annual_retained_earnings_per_share = -0.2 * 365.0;
+    let r = evaluate_endogenous_bps_reset_equilibrium(&future, &m, &cfg).unwrap();
+    close(r.initial_statutory_floor, 8.1, 1e-12);
+    assert_eq!(r.reset_approval_probability, 1.0); // BPS 7.9, so the price floor binds at 8.
+    assert_eq!(r.initial_issuer_action, IssuerGovernanceAction::Continue);
+    assert!(!r.egm_reset_approved_at_spot);
+    cfg.annual_retained_earnings_per_share = 0.0;
+    assert_eq!(
+        evaluate_endogenous_bps_reset_equilibrium(&future, &m, &cfg)
+            .unwrap()
+            .reset_approval_probability,
+        0.0
+    );
+}
+
+#[test]
+fn endogenous_statutory_floors_round_up_and_never_understate_par_or_bps() {
+    let c = endogenous_contract(d(8));
+    let m = market(8.0, 0.0, 0.0, 0.0);
+    let mut cfg = endogenous_config();
+    for (bps, par, floor) in [(8.00001, 1.0, 8.0001), (7.0, 9.0, 9.0), (9.0, 1.0, 9.0)] {
+        cfg.audited_bps_per_share = bps;
+        cfg.par_floor = par;
+        let r = evaluate_endogenous_bps_reset_equilibrium(&c, &m, &cfg).unwrap();
+        close(r.initial_statutory_floor, floor, 1e-12);
+        assert_eq!(r.reset_approval_probability, 0.0);
+        assert_eq!(r.reset_option_value, 0.0);
+    }
+    cfg = endogenous_config();
+    cfg.governance.reset_conversion_prices = vec![8.00001];
+    assert!(evaluate_endogenous_bps_reset_equilibrium(&c, &m, &cfg).is_err());
+}
+
+#[test]
+fn endogenous_stochastic_equilibrium_matches_the_same_chain_and_is_bounded() {
+    let c = endogenous_contract(d(8));
+    let m = market(8.0, 0.5, 0.0, 0.0);
+    let mut cfg = endogenous_config();
+    cfg.governance.egm_notice_trading_days = 1;
+    let r = evaluate_endogenous_bps_reset_equilibrium(&c, &m, &cfg).unwrap();
+    assert!(r.reset_approval_probability > 0.0 && r.reset_approval_probability < 1.0);
+    assert!(r.max_unilateral_deviation_gain <= 1e-10);
+    let no_reset = solve_cb_governance_game(
+        &c,
+        &m,
+        &CbGovernanceGameConfig {
+            allow_discretionary_reset: false,
+            ..cfg.governance.clone()
+        },
+    )
+    .unwrap();
+    close(r.no_reset_cb_price, no_reset.holder_cb_value, 1e-12);
+    assert_eq!(
+        r,
+        evaluate_endogenous_bps_reset_equilibrium(&c, &m, &cfg).unwrap()
+    );
+    cfg.governance.reference.max_joint_states = 1;
+    assert!(matches!(
+        evaluate_endogenous_bps_reset_equilibrium(&c, &m, &cfg),
+        Err(CbError::ResourceLimit(_))
+    ));
+    cfg = endogenous_config();
+    cfg.initial_close_history.pop();
+    assert!(evaluate_endogenous_bps_reset_equilibrium(&c, &m, &cfg).is_err());
+    cfg = endogenous_config();
+    cfg.initial_close_history[19] = 9.0;
+    assert!(evaluate_endogenous_bps_reset_equilibrium(&c, &m, &cfg).is_err());
+    cfg = endogenous_config();
+    cfg.annual_retained_earnings_per_share = f64::NAN;
+    assert!(evaluate_endogenous_bps_reset_equilibrium(&c, &m, &cfg).is_err());
+    let mut eb = spec(2);
+    eb.instrument_class = InstrumentClass::Exchangeable;
+    assert!(matches!(
+        evaluate_endogenous_bps_reset_equilibrium(&resolve(eb), &m, &endogenous_config()),
+        Err(CbError::UnsupportedClause(_))
+    ));
+}

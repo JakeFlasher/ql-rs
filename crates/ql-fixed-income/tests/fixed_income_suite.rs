@@ -1316,6 +1316,54 @@ fn cross_currency_spec<T: Real>(spot: T, fx: T, rho: T) -> CrossCurrencyConverti
     }
 }
 
+fn cross_currency_reference_law(s: &CrossCurrencyConvertibleSpec, dt: f64) -> (f64, f64, [f64; 4]) {
+    let us = (s.equity_vol * dt.sqrt()).exp();
+    let (ux, dx, px, rho) = if s.fx_vol == 0.0 {
+        let growth = ((s.domestic_rate - s.foreign_rate) * dt).exp();
+        (growth, growth, 0.5, 0.0)
+    } else {
+        let h = s.fx_vol * dt.sqrt();
+        let px = ((s.domestic_rate - s.foreign_rate) * dt + h).exp_m1() / (2.0 * h).exp_m1();
+        (h.exp(), (-h).exp(), px, s.eq_fx_correlation)
+    };
+    assert!((0.0..=1.0).contains(&px));
+    let weights = |p: f64| {
+        let q = 1.0 - p;
+        let qx = 1.0 - px;
+        let delta = (rho * (p * q * px * qx).sqrt())
+            .max(-(p * px).min(q * qx))
+            .min((p * qx).min(q * px));
+        [
+            p * px + delta,
+            p * qx - delta,
+            q * px - delta,
+            q * qx + delta,
+        ]
+    };
+    // Independent bisection of the four branch products, not the pricing solver.
+    let products = [us * ux, us * dx, ux / us, dx / us];
+    let moment = |p| {
+        weights(p)
+            .iter()
+            .zip(products)
+            .map(|(w, x)| w * x)
+            .sum::<f64>()
+    };
+    let target = ((s.domestic_rate - s.div_yield) * dt).exp();
+    assert!(moment(0.0) < target && target < moment(1.0));
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..60 {
+        let mid = (lo + hi) * 0.5;
+        if moment(mid) < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let ps = (lo + hi) * 0.5;
+    (ps, px, weights(ps))
+}
+
 #[test]
 fn cross_currency_correlation_fx_collar_and_dual3() {
     for quanto in [false, true] {
@@ -1422,14 +1470,19 @@ fn cross_currency_one_step_frechet_reference_and_exercise() {
         s.maturity = 1.0;
         s.foreign_rate = 0.1;
         s.domestic_rate = -0.05;
-        s.div_yield = 0.0;
+        s.div_yield = -0.02;
         s.equity_vol = 0.3;
         s.fx_vol = 0.22;
         let us = s.equity_vol.exp();
         let ux = s.fx_vol.exp();
-        let ps =
-            ((s.foreign_rate - rho * s.equity_vol * s.fx_vol).exp() - 1.0 / us) / (us - 1.0 / us);
-        let px = ((s.domestic_rate - s.foreign_rate).exp() - 1.0 / ux) / (ux - 1.0 / ux);
+        let (ps, px, probabilities) = cross_currency_reference_law(&s, s.maturity);
+        let products = [us * ux, us / ux, ux / us, 1.0 / (us * ux)];
+        let moment = probabilities
+            .iter()
+            .zip(products)
+            .map(|(w, x)| w * x)
+            .sum::<f64>();
+        assert!(((-s.domestic_rate).exp() * moment - (-s.div_yield).exp()).abs() < 1e-12);
         let qs = 1.0 - ps;
         let qx = 1.0 - px;
         let raw = rho * (ps * qs * px * qx).sqrt();
@@ -1438,12 +1491,6 @@ fn cross_currency_one_step_frechet_reference_and_exercise() {
             (raw - shift).abs() > 1e-3,
             "reference must exercise the clamp"
         );
-        let probabilities = [
-            ps * px + shift,
-            ps * qx - shift,
-            qs * px - shift,
-            qs * qx + shift,
-        ];
         assert!(probabilities.iter().all(|p| *p >= -1e-15));
         assert!((probabilities.iter().sum::<f64>() - 1.0).abs() < 1e-15);
         assert!((probabilities[0] + probabilities[1] - ps).abs() < 1e-15);
@@ -1473,6 +1520,12 @@ fn cross_currency_one_step_frechet_reference_and_exercise() {
             (result.total_price - result.debt_component - result.equity_option_component).abs()
                 < 1e-12
         );
+        // A negligible cash redemption exposes the production product-forward law.
+        s.face_value = 1e-6;
+        s.coupon_rate = 0.0;
+        let forward = price_cross_currency_convertible_2d(&s, 1).total_price
+            / (s.foreign_spot * s.fx_spot_dom_per_for);
+        assert!((forward - (-s.div_yield).exp()).abs() < 1e-12);
     }
     let mut s = cross_currency_spec(90.7, 1.1, 0.2);
     s.call_price = Some(80.0);
@@ -2104,13 +2157,20 @@ fn adversarial_step_coupons_match_discounted_cash_flows() {
 }
 
 #[test]
-fn adversarial_quanto_is_one_dimensional_with_quanto_adjusted_carry() {
-    for fx_vol in [1e-12, 0.2] {
+fn adversarial_quanto_is_one_dimensional_with_moment_matched_carry() {
+    for fx_vol in [0.0, 1e-12, 0.2] {
         let mut spec = cross_currency_spec(90.7, 1.1, 0.35);
         spec.maturity = 1.0;
         spec.fx_vol = fx_vol;
+        if fx_vol == 1e-12 {
+            spec.domestic_rate = spec.foreign_rate;
+        }
         spec.coupon_rate = 0.0;
         spec.mode = CrossCurrencyConvertibleMode::QuantoFixedFx { fixed_fx_rate: 1.2 };
+        let dt = spec.maturity / 12.0;
+        let (ps, _, _) = cross_currency_reference_law(&spec, dt);
+        let up = (spec.equity_vol * dt.sqrt()).exp();
+        let stock_carry = (ps * up + (1.0 - ps) / up).ln() / dt;
         let reference = NoticePeriodConvertibleSpec {
             bond: ConvertibleBondSpec {
                 spot: spec.foreign_spot,
@@ -2120,9 +2180,7 @@ fn adversarial_quanto_is_one_dimensional_with_quanto_adjusted_carry() {
                 coupon_times: vec![],
                 maturity: spec.maturity,
                 rate: spec.domestic_rate,
-                div_yield: spec.domestic_rate - spec.foreign_rate
-                    + spec.div_yield
-                    + spec.eq_fx_correlation * spec.equity_vol * spec.fx_vol,
+                div_yield: spec.domestic_rate - stock_carry,
                 credit_spread: spec.credit_spread,
                 vol: spec.equity_vol,
                 call_price: None,
@@ -2139,6 +2197,27 @@ fn adversarial_quanto_is_one_dimensional_with_quanto_adjusted_carry() {
         assert!((result.debt_component - expected.bond_floor).abs() < 1e-10);
         spec.fx_spot_dom_per_for = 3.0;
         assert_eq!(price_cross_currency_convertible_2d(&spec, 12), result);
+    }
+    // The auxiliary FX law must be feasible even for a fixed-FX payoff.
+    for mode in [
+        CrossCurrencyConvertibleMode::QuantoFixedFx { fixed_fx_rate: 1.2 },
+        CrossCurrencyConvertibleMode::CompositeStochasticFx {
+            fx_floor: None,
+            fx_cap: None,
+        },
+    ] {
+        let mut spec = cross_currency_spec(90.7, 1.1, 0.35);
+        spec.mode = mode;
+        spec.fx_vol = 1e-12;
+        assert!(
+            std::panic::catch_unwind(|| price_cross_currency_convertible_2d(&spec, 12)).is_err()
+        );
+        spec.fx_vol = 0.2;
+        spec.foreign_rate = spec.domestic_rate;
+        spec.div_yield = 2.0;
+        assert!(
+            std::panic::catch_unwind(|| price_cross_currency_convertible_2d(&spec, 12)).is_err()
+        );
     }
 }
 
@@ -3369,5 +3448,151 @@ fn reused_afv_factors_retain_cb_and_floor_rate_and_hazard_risk() {
             let fd = (high - low) / (2.0 * bump);
             assert!((ad.d[i] - fd).abs() < 1e-5 * fd.abs().max(1.0));
         }
+    }
+}
+
+#[test]
+fn legacy_convertibles_refine_cfl_and_bound_work() {
+    for carry in [-0.20_f64, 0.20] {
+        let mut step = step_up_spec();
+        step.maturity = 1.0;
+        step.rate = carry + 0.03;
+        step.div_yield = 0.03;
+        step.vol = 0.01;
+        step.coupon_times = vec![0.25, 0.75, 1.0];
+        step.coupon_rates = vec![0.02; 3];
+        let tf = ConvertibleBondSpec {
+            spot: step.spot,
+            conversion_ratio: step.conversion_ratio,
+            face_value: step.face_value,
+            coupon_rate: 0.02,
+            coupon_times: step.coupon_times.clone(),
+            maturity: step.maturity,
+            rate: step.rate,
+            div_yield: step.div_yield,
+            credit_spread: step.credit_spread,
+            vol: step.vol,
+            call_price: None,
+            put_price: None,
+        };
+        let n = ((tf.maturity * ((tf.rate - tf.div_yield) / tf.vol).powi(2)).ceil() as usize) + 1;
+        let dt = tf.maturity / n as f64;
+        let up = (tf.vol * dt.sqrt()).exp();
+        let p = (((tf.rate - tf.div_yield) * dt).exp() - 1.0 / up) / (up - 1.0 / up);
+        assert!(p > 0.0 && p < 1.0);
+        assert_eq!(
+            price_convertible_bond_tf(&tf, 1),
+            price_convertible_bond_tf(&tf, n)
+        );
+        assert_eq!(
+            price_step_up_convertible_bond(&step, 1),
+            price_step_up_convertible_bond(&step, n)
+        );
+        // Pure equity has the exact discounted forward on the refined grid.
+        let equity = ConvertibleBondSpec {
+            face_value: 0.0,
+            coupon_rate: 0.0,
+            credit_spread: 0.0,
+            // Negative dividends prevent early conversion from hiding the forward.
+            div_yield: -0.01,
+            ..tf.clone()
+        };
+        let actual = price_convertible_bond_tf(&equity, 1).0;
+        let expected = equity.spot * equity.conversion_ratio * (-equity.div_yield).exp();
+        assert!((actual - expected).abs() < 2e-10);
+        let step_equity = StepUpConvertibleBondSpec {
+            face_value: 0.0,
+            credit_spread: 0.0,
+            div_yield: equity.div_yield,
+            coupon_times: vec![],
+            coupon_rates: vec![],
+            ..step.clone()
+        };
+        for goldman in [false, true] {
+            let step_equity = StepUpConvertibleBondSpec {
+                use_goldman_sachs_discounting: goldman,
+                ..step_equity.clone()
+            };
+            let (step_ad, step_greeks) = step_up_convertible_greeks_dual6(&step_equity, 1);
+            let (tf_ad, tf_greeks) = convertible_bond_greeks_dual4(&equity, 1);
+            assert!((step_ad.total_price - expected).abs() < 2e-10);
+            assert!((tf_ad - expected).abs() < 2e-10);
+            for greeks in [&tf_greeks[..], &step_greeks[..4]] {
+                assert!((greeks[0] - expected / equity.spot).abs() < 1e-10);
+                assert!(greeks[1..].iter().all(|g| g.abs() < 1e-8));
+            }
+        }
+        for vol in [0.0, 5e-15] {
+            let deterministic = ConvertibleBondSpec {
+                vol,
+                ..equity.clone()
+            };
+            for n in [0, 1, 37] {
+                assert!((price_convertible_bond_tf(&deterministic, n).0 - expected).abs() < 2e-10);
+            }
+        }
+        for n in [4097, usize::MAX] {
+            assert!(std::panic::catch_unwind(|| price_convertible_bond_tf(&tf, n)).is_err());
+            assert!(std::panic::catch_unwind(|| price_step_up_convertible_bond(&step, n)).is_err());
+        }
+        let too_fine = ConvertibleBondSpec { vol: 1e-8, ..tf };
+        assert!(std::panic::catch_unwind(|| price_convertible_bond_tf(&too_fine, 1)).is_err());
+        step.vol = 1e-8;
+        assert!(std::panic::catch_unwind(|| price_step_up_convertible_bond(&step, 1)).is_err());
+        step.vol = 0.0;
+        assert!(
+            price_step_up_convertible_bond(&step, 1)
+                .total_price
+                .is_finite()
+        );
+        for maturity in [f64::NAN, f64::INFINITY, -1.0] {
+            step.maturity = maturity;
+            assert!(std::panic::catch_unwind(|| price_step_up_convertible_bond(&step, 1)).is_err());
+        }
+    }
+}
+
+#[test]
+fn cross_currency_moment_matched_rate_vol_and_clamped_ad() {
+    fn spec<T: Real>(x: [T; 5]) -> CrossCurrencyConvertibleSpec<T> {
+        let mut s = cross_currency_spec(T::from_f64(90.7), T::from_f64(1.1), x[4]);
+        s.maturity = T::one();
+        s.domestic_rate = x[0];
+        s.foreign_rate = x[1];
+        s.equity_vol = x[2];
+        s.fx_vol = x[3];
+        s.div_yield = T::zero();
+        s
+    }
+    for rho in [-0.998, 0.2, 0.998] {
+        let x = [-0.05, 0.1, 0.3, 0.22, rho];
+        let ad = price_cross_currency_convertible_2d(
+            &spec(std::array::from_fn(|i| Dual::<5>::variable(x[i], i))),
+            1,
+        )
+        .total_price;
+        let scalar = price_cross_currency_convertible_2d(&spec(x), 1).total_price;
+        assert!((ad.val - scalar).abs() < 1e-12);
+        for i in 0..5 {
+            let mut up = x;
+            let mut down = x;
+            up[i] += 1e-6;
+            down[i] -= 1e-6;
+            let fd = (price_cross_currency_convertible_2d(&spec(up), 1).total_price
+                - price_cross_currency_convertible_2d(&spec(down), 1).total_price)
+                / 2e-6;
+            assert!(
+                (ad.d[i] - fd).abs() < 2e-7,
+                "rho {rho}, lane {i}: {ad:?} FD {fd}"
+            );
+        }
+        let mut linear = spec(x);
+        linear.div_yield = -0.02;
+        linear.face_value = 1e-6;
+        linear.coupon_rate = 0.0;
+        let expected = linear.foreign_spot * linear.fx_spot_dom_per_for * 0.02_f64.exp();
+        assert!(
+            (price_cross_currency_convertible_2d(&linear, 1).total_price - expected).abs() < 1e-12
+        );
     }
 }

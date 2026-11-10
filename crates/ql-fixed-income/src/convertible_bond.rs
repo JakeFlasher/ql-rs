@@ -17,22 +17,14 @@ pub struct ConvertibleBondSpec<T: Real> {
     pub put_price: Option<T>,
 }
 /// TF lattice with clean call/put strikes; conversion forfeits the current coupon.
+/// Refines inadmissible CRR grids; panics if more than 4096 steps are required.
 pub fn price_convertible_bond_tf<T: Real>(s: &ConvertibleBondSpec<T>, steps: usize) -> (T, T) {
-    let n = steps.max(1);
-    let dt = s.maturity / n as f64;
     if s.maturity.val() == 0.0 {
         let [value, cash] = tf_redemption(s.conversion_ratio * s.spot, s.face_value);
         return (value, cash);
     }
-    let sigma = if s.vol.val().abs() < 1e-14 {
-        T::zero()
-    } else {
-        s.vol
-    };
-    let (u, d, mut p) = crr_step(s.rate - s.div_yield, sigma, dt);
-    if p.val() < 0.0 || p.val() > 1.0 {
-        p = p.max_val(T::zero()).min_val(T::one());
-    }
+    let (n, u, d, p) = refined_crr_step(s.rate - s.div_yield, s.vol, s.maturity, steps);
+    let dt = s.maturity / n as f64;
     let (df_rf, df_credit) = tf_step_discounts(s.rate, s.credit_spread, dt);
     let u_pows: Vec<T> = (0..=n).map(|m| u.powf(m as f64)).collect();
     let d_pows: Vec<T> = (0..=n).map(|m| d.powf(m as f64)).collect();
@@ -3056,24 +3048,19 @@ fn step_up_effective_ratio<T: Real>(spec: &StepUpConvertibleBondSpec<T>, spot: T
 /// state.  The former is the Tsiveriotis--Fernandes decomposition; when the
 /// Goldman Sachs switch is enabled, the probability-weighted effective rate is
 /// used for the full continuation value instead.
+/// Refines inadmissible CRR grids; panics if more than 4096 steps are required.
 pub fn price_step_up_convertible_bond<T: Real>(
     spec: &StepUpConvertibleBondSpec<T>,
     steps: usize,
 ) -> StepUpConvertibleValuation<T> {
-    let n = steps.max(1);
+    assert!(
+        spec.maturity.val().is_finite() && spec.maturity.val() >= 0.0,
+        "finite nonnegative maturity required"
+    );
     let maturity = spec.maturity.max_val(T::from_f64(1e-8));
+    let (n, u, d, probability) =
+        refined_crr_step(spec.rate - spec.div_yield, spec.vol, maturity, steps);
     let dt = maturity / n as f64;
-    let sigma = spec.vol.max_val(T::zero());
-    let sigma = if sigma.val().abs() < 1e-14 {
-        T::zero()
-    } else {
-        sigma
-    };
-    let (u, d, mut probability) = crr_step(spec.rate - spec.div_yield, sigma, dt);
-    if (u.val() - d.val()).abs() < 1e-14 {
-        probability = T::from_f64(0.5);
-    }
-    probability = probability.max_val(T::zero()).min_val(T::one());
 
     let dilution = spec
         .dilution_ratio
@@ -3262,6 +3249,46 @@ pub fn step_up_convertible_greeks_dual6(
     )
 }
 
+// Grid selection uses primal inputs; derivatives are conditional on this grid.
+fn refined_crr_step<T: Real>(carry: T, vol: T, maturity: T, steps: usize) -> (usize, T, T, T) {
+    assert!(
+        carry.val().is_finite()
+            && vol.val().is_finite()
+            && vol.val() >= 0.0
+            && maturity.val().is_finite()
+            && maturity.val() >= 0.0,
+        "finite carry, nonnegative volatility and maturity required"
+    );
+    let sigma = if vol.val().abs() < 1e-14 {
+        T::zero()
+    } else {
+        vol
+    };
+    let mut n = steps.max(1);
+    assert!(n <= 4096, "CRR grid exceeds 4096 steps");
+    let admissible = |p: T| p.val().is_finite() && p.val() > 0.0 && p.val() < 1.0;
+    let mut step = crr_step(carry, sigma, maturity / n as f64);
+    if !admissible(step.2) {
+        let required = (maturity.val() * (carry.val() / sigma.val()).powi(2)).ceil();
+        assert!(
+            required.is_finite() && required < 4096.0,
+            "CRR refinement exceeds 4096 steps"
+        );
+        n = n.max(required as usize + 1);
+        step = crr_step(carry, sigma, maturity / n as f64);
+        // Roundoff can put the sufficient mathematical bound on an endpoint.
+        while !admissible(step.2) && n < 4096 {
+            n += 1;
+            step = crr_step(carry, sigma, maturity / n as f64);
+        }
+        assert!(
+            admissible(step.2),
+            "CRR probability must be strictly between zero and one"
+        );
+    }
+    (n, step.0, step.1, step.2)
+}
+
 fn crr_step<T: Real>(carry: T, vol: T, dt: T) -> (T, T, T) {
     let growth = (carry * dt).exp();
     if vol.val() == 0.0 || dt.val() == 0.0 {
@@ -3269,7 +3296,15 @@ fn crr_step<T: Real>(carry: T, vol: T, dt: T) -> (T, T, T) {
     }
     let up = (vol * dt.sqrt()).exp();
     let down = T::one() / up;
-    (up, down, (growth - down) / (up - down))
+    let expm1 = |x: T| {
+        if x.val().abs() < 1e-5 {
+            x * (T::one() + x * 0.5 + x * x / 6.0 + x * x * x / 24.0)
+        } else {
+            x.exp() - T::one()
+        }
+    };
+    let h = vol * dt.sqrt();
+    (up, down, expm1(carry * dt + h) / expm1(h * 2.0))
 }
 
 pub(crate) fn validated_crr_step<T: Real>(carry: T, vol: T, dt: T) -> (T, T, T) {
@@ -4441,7 +4476,8 @@ pub struct CrossCurrencyConvertibleReport<T: Real = f64> {
 
 /// Domestic-measure equity/FX CRR lattice with TF credit splitting.
 /// Coupons and exercise follow `price_dual_listed_basket_convertible_2d`.
-/// Panics on invalid inputs or marginal CRR probabilities outside [0, 1].
+/// Both modes share the moment-matched stock law, using an auxiliary FX step.
+/// Panics on invalid inputs, infeasible product moments or FX probabilities.
 pub fn price_cross_currency_convertible_2d<T: Real>(
     spec: &CrossCurrencyConvertibleSpec<T>,
     steps: usize,
@@ -4505,31 +4541,96 @@ pub fn price_cross_currency_convertible_2d<T: Real>(
     }
 }
 
+// The clamped Bernoulli coupling is monotone in p. Bracket the unique
+// interior root, then apply generic Newton corrections to retain implicit AD
+// sensitivities (including on active Frechet faces). Clamp ties retain the raw
+// branch, as in correlated_crr_probabilities; derivatives are branch-local.
+fn domestic_stock_probability<T: Real>(us: T, ds: T, ux: T, dx: T, px: T, rho: T, target: T) -> T {
+    let fx_mean = dx + px * (ux - dx);
+    let moment = |p: T| {
+        let w = correlated_crr_probabilities(p, px, rho);
+        (ds + p * (us - ds)) * fx_mean + (w[0] - p * px) * (us - ds) * (ux - dx)
+    };
+    assert!(
+        target.val() > moment(T::zero()).val() && target.val() < moment(T::one()).val(),
+        "domestic product moment infeasible; refine the time grid"
+    );
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..60 {
+        let mid = (lo + hi) * 0.5;
+        if moment(T::from_f64(mid)).val() < target.val() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut p = T::from_f64((lo + hi) * 0.5);
+    for _ in 0..4 {
+        let q = T::one() - p;
+        let qx = T::one() - px;
+        let variance = p * q * px * qx;
+        let (raw, raw_slope) = if variance.val() > 0.0 {
+            let root = variance.sqrt();
+            (
+                rho * root,
+                rho * px * qx * (T::one() - p * 2.0) / (root * 2.0),
+            )
+        } else {
+            (T::zero(), T::zero())
+        };
+        let (lower, lower_slope) = if (p * px).val() <= (q * qx).val() {
+            (-p * px, -px)
+        } else {
+            (-q * qx, qx)
+        };
+        let (upper, upper_slope) = if (p * qx).val() <= (q * px).val() {
+            (p * qx, qx)
+        } else {
+            (q * px, -px)
+        };
+        let slope = if raw.val() < lower.val() {
+            lower_slope
+        } else if raw.val() > upper.val() {
+            upper_slope
+        } else {
+            raw_slope
+        };
+        p -= (moment(p) - target) / ((us - ds) * (fx_mean + slope * (ux - dx)));
+    }
+    assert!(
+        p.val().is_finite() && p.val() > 0.0 && p.val() < 1.0,
+        "invalid domestic stock probability"
+    );
+    p
+}
+
 fn cross_currency_convertible_value<T: Real>(
     spec: &CrossCurrencyConvertibleSpec<T>,
     steps: usize,
 ) -> [T; 2] {
     let dt = spec.maturity / steps as f64;
-    let equity_carry =
-        spec.foreign_rate - spec.div_yield - spec.eq_fx_correlation * spec.equity_vol * spec.fx_vol;
-    let (us, ds, ps) = validated_crr_step(equity_carry, spec.equity_vol, dt);
-    // Fixed-FX conversion has only one state dimension; FX volatility still
-    // enters the domestic-measure equity carry above.
-    let (ux, dx, probabilities) = match spec.mode {
-        CrossCurrencyConvertibleMode::QuantoFixedFx { .. } => (T::one(), T::one(), None),
+    let us = (spec.equity_vol * dt.sqrt()).exp();
+    let ds = T::one() / us;
+    // The auxiliary FX law is shared even when fixed-FX rollback is 1D.
+    let (ux, dx, px) = validated_crr_step(spec.domestic_rate - spec.foreign_rate, spec.fx_vol, dt);
+    let correlation = if spec.fx_vol.val() == 0.0 {
+        T::zero()
+    } else {
+        spec.eq_fx_correlation
+    };
+    let ps = domestic_stock_probability(
+        us,
+        ds,
+        ux,
+        dx,
+        px,
+        correlation,
+        ((spec.domestic_rate - spec.div_yield) * dt).exp(),
+    );
+    let probabilities = match spec.mode {
+        CrossCurrencyConvertibleMode::QuantoFixedFx { .. } => None,
         CrossCurrencyConvertibleMode::CompositeStochasticFx { .. } => {
-            let (ux, dx, px) =
-                validated_crr_step(spec.domestic_rate - spec.foreign_rate, spec.fx_vol, dt);
-            let correlation = if spec.fx_vol.val() <= 1e-14 {
-                T::zero()
-            } else {
-                spec.eq_fx_correlation
-            };
-            (
-                ux,
-                dx,
-                Some(correlated_crr_probabilities(ps, px, correlation)),
-            )
+            Some(correlated_crr_probabilities(ps, px, correlation))
         }
     };
     let (rf, risky) = tf_step_discounts(spec.domestic_rate, spec.credit_spread, dt);

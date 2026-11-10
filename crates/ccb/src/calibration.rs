@@ -1,5 +1,6 @@
 use crate::afv::{
-    AfvPdeConfig, AfvPdeIftGreeksReport, price_afv_pde_with_ift_greeks_and_bond_vega,
+    AfvPdeConfig, AfvPdeIftGreeksReport, price_afv_pde_with_ift_from_origin,
+    price_afv_pde_with_solve_count,
 };
 use crate::analytics::accrued_interest_per_100;
 use crate::diagnostics::DiagnosticsRequest;
@@ -712,12 +713,9 @@ impl CbCalibrator {
         }
         let base_request = calibration_pricing_request(model);
         let base_volatility = calibration_base_volatility(market)?;
-        // SABR's alpha rescaling is not an additive volatility coordinate.
         let analytic = use_ift
-            && !matches!(
-                market.equity_smile,
-                Some(crate::market::EquityVolSmileSource::Sabr(_))
-            );
+            && matches!(model, CbModel::AfvPde(config)
+            if analytic_afv_compatible(contract, &config));
         let evaluate = |p: [f64; 2]| -> Result<JointEvaluation, CbPricingError> {
             let bumped = bump_volatility(
                 &apply_oas_shift(market, p[0], objective.oas_shift_mode),
@@ -727,9 +725,10 @@ impl CbCalibrator {
                 let CbModel::AfvPde(config) = model else {
                     unreachable!()
                 };
-                let (ift, _, _) = price_afv_pde_with_ift_greeks_and_bond_vega(
+                let (ift, _, _) = price_afv_pde_with_ift_from_origin(
                     contract,
                     &bumped,
+                    market,
                     &config,
                     &base_request.diagnostics,
                 )?;
@@ -763,21 +762,7 @@ impl CbCalibrator {
                     let row = if quote.convention == QuoteConvention::Oas {
                         [1.0, 0.0]
                     } else {
-                        let slope = if quote.convention == QuoteConvention::Yield {
-                            (model_quote_value_with_market(
-                                contract,
-                                &bumped,
-                                price + 1e-4,
-                                QuoteConvention::Yield,
-                            )? - model_quote_value_with_market(
-                                contract,
-                                &bumped,
-                                price - 1e-4,
-                                QuoteConvention::Yield,
-                            )?) / 2e-4
-                        } else {
-                            100.0 / contract.spec.spec.face_per_unit
-                        };
+                        let slope = quote_price_slope(contract, &bumped, price, quote.convention)?;
                         [slope * doas, slope * dvol]
                     };
                     jacobian.push(row);
@@ -910,6 +895,9 @@ pub struct CbPanelCalibrationReport {
     /// Derivatives with respect to native (not standardized) quote targets.
     pub quote_sensitivities_doas_dy: Vec<f64>,
     pub quote_sensitivities_dvol_dy: Vec<f64>,
+    /// AFV-model primal solves, including fallback and residual-Hessian work.
+    #[serde(default)]
+    pub pde_solves: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -918,6 +906,14 @@ pub enum CbCalibrationHessian {
     /// Difference smooth residual Jacobians and assemble exact loss curvature.
     /// At a Huber kink use the saturated-side (zero) quote curvature.
     #[default]
+    FiniteDifference,
+}
+
+/// Panel residual Jacobian. Automatic uses analytic AFV tangents where supported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CbPanelJacobian {
+    #[default]
+    Automatic,
     FiniteDifference,
 }
 
@@ -931,9 +927,42 @@ pub fn calibrate_cb_panel_joint(
     calibrate_cb_panel_joint_with_hessian(rows, config, CbCalibrationHessian::FiniteDifference)
 }
 
+// Implied-barrier activation currently has no differentiated IFT branch.
+fn analytic_afv_compatible(contract: &ResolvedConvertibleBond, config: &AfvPdeConfig) -> bool {
+    contract.state.outstanding_principal > 0.0
+        && contract.event_grid.times.last().is_some_and(|t| *t > 0.0)
+        && (config.future_trigger_mode
+            != crate::state::FutureTriggerMode::ImpliedBarrierApproximation
+            || !contract.event_book.events.iter().any(|event| {
+                matches!(
+                    event.kind,
+                    crate::events::EventKind::IssuerCall {
+                        trigger: Some(_),
+                        ..
+                    } | crate::events::EventKind::HolderPut {
+                        trigger: Some(_),
+                        ..
+                    } | crate::events::EventKind::Reset {
+                        trigger: Some(_),
+                        ..
+                    }
+                )
+            }))
+}
+
 pub fn calibrate_cb_panel_joint_with_hessian(
     rows: &[CbPanelObservationRow<'_>],
     config: &CbPanelCalibrationConfig,
+    hessian: CbCalibrationHessian,
+) -> Result<CbPanelCalibrationReport, CbPricingError> {
+    calibrate_cb_panel_joint_with_derivatives(rows, config, CbPanelJacobian::Automatic, hessian)
+}
+
+/// Select derivatives without changing the panel objective, quote units or solver.
+pub fn calibrate_cb_panel_joint_with_derivatives(
+    rows: &[CbPanelObservationRow<'_>],
+    config: &CbPanelCalibrationConfig,
+    jacobian: CbPanelJacobian,
     hessian: CbCalibrationHessian,
 ) -> Result<CbPanelCalibrationReport, CbPricingError> {
     if rows.is_empty()
@@ -956,6 +985,16 @@ pub fn calibrate_cb_panel_joint_with_hessian(
     for row in rows {
         validate_joint_quote(&row.quote, &CbCalibrationObjective::default())?;
         row.market.validate()?;
+        let face = row.contract.spec.spec.face_per_unit;
+        let parity = row.contract.state.conversion_ratio * row.market.spot / face * 100.0;
+        if !face.is_finite() || face <= 0.0 {
+            return Err(CbPricingError::InvalidRequest(
+                "face_per_unit must be finite and positive".into(),
+            ));
+        }
+        if !parity.is_finite() {
+            return Err(CbPricingError::NonFiniteResult);
+        }
         if !row.quote_scale.is_finite() || row.quote_scale <= 0.0 {
             return Err(CbPricingError::InvalidRequest(
                 "quote_scale must be finite and positive".into(),
@@ -969,30 +1008,101 @@ pub fn calibrate_cb_panel_joint_with_hessian(
     }
     let request = calibration_pricing_request(config.model);
     let weights = rows.iter().map(|r| r.quote.weight).collect::<Vec<_>>();
+    let analytic_config = match config.model {
+        CbModel::AfvPde(afv)
+            if jacobian == CbPanelJacobian::Automatic
+                && rows
+                    .iter()
+                    .all(|row| analytic_afv_compatible(row.contract, &afv)) =>
+        {
+            Some(afv)
+        }
+        _ => None,
+    };
+    let pde_solves = std::cell::Cell::new(0usize);
     let evaluate = |p: [f64; 2]| -> Result<JointEvaluation, CbPricingError> {
         let mut values = Vec::with_capacity(rows.len());
         let mut residuals = Vec::with_capacity(rows.len());
-        for row in rows {
+        let mut jacobian = analytic_config.map(|_| Vec::with_capacity(rows.len()));
+        let mut solved: Vec<(usize, f64, Option<[f64; 2]>)> = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
             let market = apply_oas_shift(row.market, p[0], OasShiftMode::CreditOnly)
                 .with_parallel_vol_shift(p[1])?;
-            // Even OAS-only rows must have a valid contract/market pairing.
-            let price = try_price_cb(row.contract, &market, &request)?.model_price;
+            let previous = solved.iter().find(|(i, _, _)| {
+                rows[*i].contract == row.contract && rows[*i].market == row.market
+            });
+            let (price, derivatives) = if let Some((_, price, derivatives)) = previous {
+                (*price, *derivatives)
+            } else {
+                // Even OAS-only rows validate the contract/market pairing.
+                let result = if let Some(afv) = analytic_config {
+                    let (ift, _, count) = price_afv_pde_with_ift_from_origin(
+                        row.contract,
+                        &market,
+                        row.market,
+                        &afv,
+                        &request.diagnostics,
+                    )?;
+                    pde_solves.set(pde_solves.get() + count);
+                    (
+                        ift.pde_result.total_price,
+                        Some([ift.omicron_credit, ift.vega]),
+                    )
+                } else if let CbModel::AfvPde(afv) = config.model {
+                    let (result, count) = price_afv_pde_with_solve_count(
+                        row.contract,
+                        &market,
+                        &afv,
+                        &request.diagnostics,
+                    )?;
+                    pde_solves.set(pde_solves.get() + count);
+                    (result.total_price, None)
+                } else {
+                    (
+                        try_price_cb(row.contract, &market, &request)?.model_price,
+                        None,
+                    )
+                };
+                solved.push((index, result.0, result.1));
+                result
+            };
+            // Preserve report-level overflow checks even for native OAS rows.
+            let face = row.contract.spec.spec.face_per_unit;
+            let parity = row.contract.state.conversion_ratio * market.spot / face * 100.0;
+            if !(price * 100.0 / face - parity).is_finite() {
+                return Err(CbPricingError::NonFiniteResult);
+            }
             let value = if row.quote.convention == QuoteConvention::Oas {
                 p[0]
             } else {
                 model_quote_value_with_market(row.contract, &market, price, row.quote.convention)?
             };
+            if let Some(jacobian) = &mut jacobian {
+                let derivative = if row.quote.convention == QuoteConvention::Oas {
+                    [1.0, 0.0]
+                } else {
+                    let slope =
+                        quote_price_slope(row.contract, &market, price, row.quote.convention)?;
+                    derivatives
+                        .expect("analytic panel derivatives")
+                        .map(|d| d * slope)
+                };
+                jacobian.push(derivative.map(|d| d / row.quote_scale));
+            }
             values.push(value);
             residuals.push((value - row.quote.target) / row.quote_scale);
         }
-        let jacobian = rows
-            .iter()
-            .all(|row| row.quote.convention == QuoteConvention::Oas)
-            .then(|| {
+        if jacobian.is_none()
+            && rows
+                .iter()
+                .all(|row| row.quote.convention == QuoteConvention::Oas)
+        {
+            jacobian = Some(
                 rows.iter()
                     .map(|row| [row.quote_scale.recip(), 0.0])
-                    .collect()
-            });
+                    .collect(),
+            );
+        }
         joint_evaluation(values, residuals, &weights, config.huber_delta, jacobian)
     };
     let settings = JointFitSettings {
@@ -1024,6 +1134,7 @@ pub fn calibrate_cb_panel_joint_with_hessian(
         standardized_residuals: fit.evaluation.residuals,
         quote_sensitivities_doas_dy,
         quote_sensitivities_dvol_dy,
+        pde_solves: pde_solves.get(),
     })
 }
 
@@ -1227,7 +1338,11 @@ fn solve_joint_lm(
     settings: &JointFitSettings,
 ) -> Result<JointFit, CbPricingError> {
     let clamp = |p: [f64; 2]| {
-        std::array::from_fn(|k| p[k].clamp(settings.bounds[k].0, settings.bounds[k].1))
+        // Materialize both coordinates: the pinned LLVM 23 release optimizer
+        // otherwise loses a lane across the residual/Jacobian call sequence.
+        std::hint::black_box(std::array::from_fn(|k| {
+            p[k].clamp(settings.bounds[k].0, settings.bounds[k].1)
+        }))
     };
     let objective = |e: &JointEvaluation, p: [f64; 2]| {
         e.weighted_objective
@@ -1405,9 +1520,28 @@ pub fn model_quote_value(
     }
 }
 
+fn quote_price_slope(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    price: f64,
+    convention: QuoteConvention,
+) -> Result<f64, CbPricingError> {
+    let slope = if convention == QuoteConvention::Yield {
+        let bump = (price.abs() * 1e-6).max(1e-6).min(price * 0.25);
+        (model_quote_value_with_market(contract, market, price + bump, convention)?
+            - model_quote_value_with_market(contract, market, price - bump, convention)?)
+            / (2.0 * bump)
+    } else {
+        100.0 / contract.spec.spec.face_per_unit
+    };
+    if !slope.is_finite() || slope == 0.0 {
+        return Err(CbPricingError::Solver("singular quote-price slope".into()));
+    }
+    Ok(slope)
+}
+
 /// Convert a model dirty value to a market quote convention.  Yield quotes
-/// need the valuation-date market because the analytics use the discount and
-/// survival curves to build the implied cash-flow yield.
+/// use the analytics' annual effective pre-tax contractual cashflow YTM.
 pub fn model_quote_value_with_market(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -1728,19 +1862,30 @@ pub fn calibrate_afv_joint_vol_hazard_with_ift(
             )
         })?
         .flat_volatility;
+    let min_hazard = market.credit_curve.as_ref().map_or(0.0, |c| {
+        c.hazard_rates.iter().copied().fold(f64::INFINITY, f64::min)
+    });
+    // Unit hazard tangents are valid on this unclipped, upward-admissible domain.
+    let min_hazard_shift = config.min_hazard_shift.max(-min_hazard);
+    if min_hazard_shift >= config.max_hazard_shift {
+        return Err(CbPricingError::InvalidRequest(
+            "empty unclipped hazard shift interval".into(),
+        ));
+    }
     let candidate_market = |vol, hazard| {
         bump_volatility(
             &apply_oas_shift(market, hazard, OasShiftMode::CreditOnly),
             vol,
         )
     };
-    let evaluate = |market: &ConvertibleMarketSnapshot| -> Result<_, CbPricingError> {
+    let evaluate = |candidate: &ConvertibleMarketSnapshot| -> Result<_, CbPricingError> {
         let diagnostics = DiagnosticsRequest {
             include_convergence: false,
             ..Default::default()
         };
-        price_afv_pde_with_ift_greeks_and_bond_vega(
+        price_afv_pde_with_ift_from_origin(
             contract,
+            candidate,
             market,
             &config.afv_config,
             &diagnostics,
@@ -1754,7 +1899,7 @@ pub fn calibrate_afv_joint_vol_hazard_with_ift(
     };
     let converged = |r: [f64; 2]| r[0].abs().max(r[1].abs()) <= config.tolerance;
     let mut vol = base_vol.clamp(config.min_volatility, config.max_volatility);
-    let mut hazard = 0.0_f64.clamp(config.min_hazard_shift, config.max_hazard_shift);
+    let mut hazard = 0.0_f64.clamp(min_hazard_shift, config.max_hazard_shift);
     let mut calibrated_market = candidate_market(vol, hazard)?;
     let (mut current_ift, mut current_bond_vega, mut pde_solves) = evaluate(&calibrated_market)?;
     let mut r = residuals(&current_ift);
@@ -1784,7 +1929,7 @@ pub fn calibrate_afv_joint_vol_hazard_with_ift(
             return Err(CbPricingError::NonFiniteResult);
         }
         let trial_vol = (vol + dv).clamp(config.min_volatility, config.max_volatility);
-        let trial_hazard = (hazard + dh).clamp(config.min_hazard_shift, config.max_hazard_shift);
+        let trial_hazard = (hazard + dh).clamp(min_hazard_shift, config.max_hazard_shift);
         let trial_market = candidate_market(trial_vol, trial_hazard)?;
         let (trial, trial_bond_vega, trial_solves) = evaluate(&trial_market)?;
         pde_solves += trial_solves;

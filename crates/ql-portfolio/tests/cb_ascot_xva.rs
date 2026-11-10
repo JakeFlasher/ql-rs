@@ -1050,3 +1050,377 @@ fn gaussian_pair_legs_share_shocks_and_tend_to_deterministic_exposure() {
     close(gaussian.cva, deterministic.cva, 1e-9);
     close(gaussian.fva, deterministic.fva, 1e-9);
 }
+
+fn hybrid_fixture(
+    stochastic: bool,
+    early_conversion: bool,
+) -> (ccb::PreparedHybridCbModel, ccb::HybridCbChebyshevSurface) {
+    use ccb::*;
+    let date = Date::from_ymd(2024, 1, 3).unwrap();
+    let end = Date::from_ymd(2024, 4, 3).unwrap();
+    let terms = ConvertibleBondSpec {
+        schema_version: Default::default(),
+        id: InstrumentId::new("surface-ascot").unwrap(),
+        venue: Venue::Sse,
+        currency: Currency::Cny,
+        instrument_class: InstrumentClass::PublicOffering,
+        credit_support: Default::default(),
+        transfer_restrictions: Default::default(),
+        conversion_settlement: Default::default(),
+        face_per_unit: 100.0,
+        issue_date: date,
+        accrual_start_date: None,
+        listing_date: date,
+        maturity_date: end,
+        coupons: vec![],
+        conversion: ConversionTerms {
+            window_start: if early_conversion { date } else { end },
+            window_end: end,
+            initial_ratio: 1.0,
+            initial_price: 100.0,
+            minimum_units: 1.0,
+            fractional_cash_in_lieu: true,
+            settlement_lag_days: 0,
+            accrued_interest: false,
+            mandatory_conversion_date: None,
+            suspension_windows: vec![],
+            exchangeable_dividend_rule: Default::default(),
+        },
+        issuer_calls: vec![],
+        holder_puts: vec![],
+        resets: vec![],
+        make_whole: None,
+        corporate_actions: vec![],
+        default_terms: Default::default(),
+        maturity_redemption_pct: 100.0,
+        final_coupon_included_in_redemption: false,
+    };
+    let contract = resolve_contract(
+        terms.validate().unwrap(),
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+        date,
+        None,
+    )
+    .unwrap();
+    let spot = if early_conversion { 200.0 } else { 80.0 };
+    let market = ConvertibleMarketSnapshot::try_new(
+        date,
+        Venue::Sse,
+        Currency::Cny,
+        DiscountCurveSnapshot {
+            reference_date: date,
+            times: vec![1.0],
+            discounts: vec![(-0.02_f64).exp()],
+            extrapolation: CurveExtrapolation::FlatForward,
+        },
+        Some(CreditCurveSnapshot {
+            reference_date: date,
+            pillar_times: vec![1.0],
+            hazard_rates: vec![0.08],
+            recovery_rate: 0.4,
+            extrapolation: CurveExtrapolation::FlatForward,
+        }),
+        Some(EquityVolSnapshot {
+            valuation_date: date,
+            spot,
+            flat_volatility: if stochastic { 0.2 } else { 0.0 },
+            min_time: 0.0,
+            max_time: 2.0,
+        }),
+        spot,
+        vec![],
+        if early_conversion {
+            Some(CurveSnapshot {
+                times: vec![1.0],
+                values: vec![0.5],
+                extrapolation: CurveExtrapolation::FlatForward,
+            })
+        } else {
+            None
+        },
+        None,
+    )
+    .unwrap();
+    let model = HwHazardCbModel {
+        rate_volatility: if stochastic { 0.02 } else { 0.0 },
+        hazard_log_volatility: if stochastic { 0.2 } else { 0.0 },
+        equity_rate_correlation: 0.2,
+        equity_hazard_correlation: -0.3,
+        rate_hazard_correlation: 0.1,
+        ..Default::default()
+    };
+    let cfg = LsmcConfig {
+        num_paths: 2048,
+        steps_per_year: 12,
+        basis_degree: 2,
+        antithetic_control_variate: true,
+        ..Default::default()
+    };
+    let prepared = prepare_hybrid_cb_model(&contract, &market, &model, &cfg).unwrap();
+    let end = *prepared.times().last().unwrap();
+    let times = if stochastic {
+        vec![
+            0.0,
+            prepared.times()[prepared.times().len() / 3],
+            prepared.times()[2 * prepared.times().len() / 3],
+            end,
+        ]
+    } else {
+        vec![0.0, end]
+    };
+    let horizons = times
+        .into_iter()
+        .map(|t| {
+            if t == 0.0 {
+                HybridCbHorizonRequest {
+                    horizon_time: t,
+                    bounds: [(spot.ln(), spot.ln()), (0.0, 0.0), (0.0, 0.0)],
+                    degrees: [0; 3],
+                }
+            } else if t == end {
+                HybridCbHorizonRequest {
+                    horizon_time: t,
+                    bounds: [(1.0_f64.ln(), 1000.0_f64.ln()), (-1.0, 1.0), (-5.0, 5.0)],
+                    degrees: [0; 3],
+                }
+            } else {
+                HybridCbHorizonRequest {
+                    horizon_time: t,
+                    bounds: [
+                        (spot.ln() - 0.07 * t.sqrt(), spot.ln() + 0.07 * t.sqrt()),
+                        (-0.007 * t.sqrt(), 0.007 * t.sqrt()),
+                        (-0.07 * t.sqrt(), 0.07 * t.sqrt()),
+                    ],
+                    degrees: [2; 3],
+                }
+            }
+        })
+        .collect();
+    let surface = fit_hybrid_cb_chebyshev_surface(
+        &prepared,
+        &HybridCbSurfaceRequest {
+            horizons,
+            config: cfg,
+        },
+    )
+    .unwrap();
+    (prepared, surface)
+}
+
+fn hybrid_spec(prepared: &ccb::PreparedHybridCbModel) -> ConvertibleAscotXvaSpec<'static> {
+    let contract = prepared.contract();
+    let maturity = *prepared.times().last().unwrap();
+    ConvertibleAscotXvaSpec {
+        face_value: 100.0,
+        redemption_amount: 100.0,
+        conversion_ratio: 1.0,
+        maturity,
+        conversion_start: ((contract.spec.spec.conversion.window_start - contract.valuation_date)
+            as f64
+            / 365.0)
+            .max(0.0),
+        conversion_end: maturity,
+        coupon_times: &[],
+        coupon_amounts: &[],
+        calls: &[],
+        puts: &[],
+    }
+}
+
+fn hybrid_config(horizons: usize) -> ql_portfolio::HybridSurfaceAscotXvaConfig {
+    let mut strikes = vec![200.0; horizons];
+    strikes[horizons - 1] = 0.0;
+    ql_portfolio::HybridSurfaceAscotXvaConfig {
+        xva: AscotXvaConfig {
+            notional: 250.0,
+            counterparty_base_hazard: 0.12,
+            own_base_hazard: 0.07,
+            repo_funding_spread_bps: 50.0,
+            ..Default::default()
+        },
+        strike_convention: AscotStrikeConvention::DirtyStrikeSchedule(strikes),
+        training_paths: 128,
+        evaluation_paths: 128,
+        domain_policy: ql_portfolio::HybridAscotDomainPolicy::Clamp,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn hybrid_surface_multi_horizon_queries_are_pure_and_first_to_default_costs_agree() {
+    use ql_portfolio::*;
+    let (prepared, surface) = hybrid_fixture(true, false);
+    let spec = hybrid_spec(&prepared);
+    let config = hybrid_config(surface.slices().len());
+    let diagnostics = surface.diagnostics().clone();
+    let report = evaluate_convertible_ascot_xva_with_hybrid_surface_config(
+        &spec, &prepared, &surface, &config,
+    )
+    .unwrap();
+    assert_eq!(surface.diagnostics(), &diagnostics);
+    assert_eq!(diagnostics.conditional_amc_calls, 0);
+    assert_eq!(diagnostics.training_rollbacks, 1);
+    assert_eq!(
+        report.surface_queries,
+        (config.training_paths + config.evaluation_paths) * surface.slices().len()
+    );
+    assert!(report.out_of_domain_count > 0 && report.out_of_domain_count < report.surface_queries);
+    assert_eq!(report.expected_exposure_profile.len(), 4);
+    assert!(
+        report
+            .expected_exposure_profile
+            .iter()
+            .chain(&report.pfe_95_profile)
+            .all(|v| v.is_finite() && *v >= 0.0)
+    );
+    assert_eq!(report.expected_negative_exposure_profile, vec![0.0; 4]);
+    assert_eq!(report.dva, 0.0);
+    assert_eq!(*report.expected_exposure_profile.last().unwrap(), 0.0);
+    assert_eq!(*report.pfe_95_profile.last().unwrap(), 0.0);
+    assert!(report.cva > 0.0 && report.fva > 0.0 && report.time_weighted_epe > 0.0);
+    assert_eq!(
+        report.peak_epe,
+        report
+            .expected_exposure_profile
+            .iter()
+            .copied()
+            .fold(0.0, f64::max)
+    );
+    close(report.cva / (0.12 * 0.6), report.fva / 0.005, 1e-10);
+    let mut no_own = config.clone();
+    no_own.xva.own_base_hazard = 0.0;
+    let unilateral = evaluate_convertible_ascot_xva_with_hybrid_surface_config(
+        &spec, &prepared, &surface, &no_own,
+    )
+    .unwrap();
+    assert!(unilateral.cva > report.cva && unilateral.fva > report.fva);
+    assert_eq!(
+        unilateral.expected_exposure_profile,
+        report.expected_exposure_profile
+    );
+    let repeat = evaluate_convertible_ascot_xva_with_hybrid_surface_config(
+        &spec, &prepared, &surface, &config,
+    )
+    .unwrap();
+    assert_eq!(repeat, report);
+    let strict = HybridSurfaceAscotXvaConfig {
+        domain_policy: HybridAscotDomainPolicy::Reject,
+        ..config.clone()
+    };
+    assert!(
+        evaluate_convertible_ascot_xva_with_hybrid_surface_config(
+            &spec, &prepared, &surface, &strict
+        )
+        .is_err()
+    );
+    for mutate in 0..5 {
+        let mut invalid = config.clone();
+        match mutate {
+            0 => invalid.xva.counterparty_base_hazard = f64::NAN,
+            1 => invalid.xva.notional = -1.0,
+            2 => invalid.training_paths = usize::MAX,
+            3 => invalid.xva.asset_swap_spread_bps = 1.0,
+            _ => invalid.strike_convention = AscotStrikeConvention::DirtyStrikeSchedule(vec![0.0]),
+        }
+        assert!(
+            evaluate_convertible_ascot_xva_with_hybrid_surface_config(
+                &spec, &prepared, &surface, &invalid
+            )
+            .is_err()
+        );
+    }
+    let wrong = ConvertibleAscotXvaSpec {
+        conversion_ratio: 2.0,
+        ..spec
+    };
+    assert!(
+        evaluate_convertible_ascot_xva_with_hybrid_surface_config(
+            &wrong, &prepared, &surface, &config
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn hybrid_surface_deterministic_competing_risk_integral_and_contractual_strikes() {
+    use ql_portfolio::*;
+    let (prepared, surface) = hybrid_fixture(false, false);
+    let spec = hybrid_spec(&prepared);
+    let mut config = hybrid_config(2);
+    config.domain_policy = HybridAscotDomainPolicy::Reject;
+    let report = evaluate_convertible_ascot_xva_with_hybrid_surface_config(
+        &spec, &prepared, &surface, &config,
+    )
+    .unwrap();
+    let ee = 250.0 * (-0.10 * spec.maturity).exp();
+    let total = 0.02 + 0.08 + 0.12 + 0.07;
+    let integral = -(-total * spec.maturity).exp_m1() / total;
+    close(report.expected_exposure_profile[0], ee, 1e-9);
+    close(report.ascot_option_value, ee, 1e-9);
+    close(report.cva, ee * integral * 0.12 * 0.6, 1e-10);
+    close(report.fva, ee * integral * 0.005, 1e-10);
+    close(
+        report.time_weighted_epe,
+        ee * (-(-0.08 * spec.maturity).exp_m1()) / (0.08 * spec.maturity),
+        1e-9,
+    );
+    assert_eq!(report.out_of_domain_count, 0);
+    close(report.pfe_95_profile[0], ee, 1e-9);
+    config.strike_convention = AscotStrikeConvention::ParAccruedFunding {
+        accrued_cash_by_step: vec![100.0, -100.0],
+        recall_spread_bps: 0.0,
+    };
+    assert_eq!(
+        evaluate_convertible_ascot_xva_with_hybrid_surface_config(
+            &spec, &prepared, &surface, &config
+        )
+        .unwrap(),
+        report
+    );
+    let default =
+        evaluate_convertible_ascot_xva_with_hybrid_surface(&spec, &prepared, &surface).unwrap();
+    assert_eq!(default.cva, 0.0);
+    assert_eq!(default.fva, 0.0);
+}
+
+#[test]
+fn hybrid_surface_call_put_recall_and_conversion_terminate_absorbingly() {
+    use ql_portfolio::*;
+    let (prepared, surface) = hybrid_fixture(true, false);
+    let base = hybrid_spec(&prepared);
+    let t = surface.slices()[1].value.horizon_time();
+    for event in 0..3 {
+        let mut config = hybrid_config(4);
+        config.strike_convention =
+            AscotStrikeConvention::DirtyStrikeSchedule(vec![200.0, 0.0, 500.0, 500.0]);
+        let windows = [AscotExerciseWindow {
+            start: t,
+            end: t,
+            dirty_price: if event == 0 { 1.0 } else { 1000.0 },
+            trigger_spot: None,
+        }];
+        let spec = ConvertibleAscotXvaSpec {
+            calls: if event == 0 { &windows } else { &[] },
+            puts: if event == 1 { &windows } else { &[] },
+            ..base
+        };
+        let report = evaluate_convertible_ascot_xva_with_hybrid_surface_config(
+            &spec, &prepared, &surface, &config,
+        )
+        .unwrap();
+        assert!(report.expected_exposure_profile[0] > 0.0);
+        assert_eq!(&report.expected_exposure_profile[1..], &[0.0; 3]);
+        assert_eq!(&report.pfe_95_profile[1..], &[0.0; 3]);
+    }
+    let (prepared, surface) = hybrid_fixture(false, true);
+    let report = evaluate_convertible_ascot_xva_with_hybrid_surface_config(
+        &hybrid_spec(&prepared),
+        &prepared,
+        &surface,
+        &hybrid_config(2),
+    )
+    .unwrap();
+    assert_eq!(report.expected_exposure_profile, vec![0.0; 2]);
+    assert_eq!(report.cva, 0.0);
+    assert_eq!(report.fva, 0.0);
+}

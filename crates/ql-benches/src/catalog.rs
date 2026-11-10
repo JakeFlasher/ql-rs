@@ -3618,6 +3618,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_ccb_afv_ift_risk(scale),
         benchmark_ccb_resolved_scenario_cache(scale),
         benchmark_ccb_hybrid_chebyshev_surrogate(scale),
+        benchmark_ccb_panel_ift_calibration(scale),
     ]
 }
 
@@ -26842,7 +26843,9 @@ pub fn benchmark_ccb_hybrid_chebyshev_surrogate(scale: usize) -> ComparisonRow {
     // No rolling clauses need daily closes before exercise. Keep every exercise
     // session; the AMC grid also inserts diffusion steps and coupon events.
     for contract in [&mut original, &mut rolled] {
-        contract.future_exchange_dates.retain(|date| *date >= exercise);
+        contract
+            .future_exchange_dates
+            .retain(|date| *date >= exercise);
     }
     market.spot = 100.0;
     let surface = market.equity_surface.as_mut().expect("equity surface");
@@ -27008,5 +27011,142 @@ pub fn benchmark_ccb_hybrid_chebyshev_surrogate(scale: usize) -> ComparisonRow {
     row.parity_diff = row.max_abs_diff;
     row.parity_ok = row.max_abs_diff.is_finite() && row.max_abs_diff <= row.parity_tol;
     assert!(row.parity_ok);
+    row
+}
+
+pub fn benchmark_ccb_panel_ift_calibration(scale: usize) -> ComparisonRow {
+    use ccb::{CbCalibrationHessian, CbPanelJacobian, QuoteConvention};
+    let (contract, market) = ccb_afv_benchmark_inputs();
+    let mut markets = [market.clone(), market];
+    markets[0].spot = 8.5;
+    markets[1].spot = 11.5;
+    for market in &mut markets {
+        market.equity_surface.as_mut().unwrap().spot = market.spot;
+    }
+    let model = ccb::CbModel::AfvPde(ccb::AfvPdeConfig {
+        spot_nodes: 81,
+        time_steps: 80,
+        scheme: ccb::AfvPdeScheme::CrankNicolsonRannacher,
+        ..Default::default()
+    });
+    let request = ccb::CbPricingRequest {
+        model,
+        ..Default::default()
+    };
+    let truth = [0.008, 0.045];
+    let conventions = [
+        QuoteConvention::DirtyPrice,
+        QuoteConvention::CleanPrice,
+        QuoteConvention::Yield,
+        QuoteConvention::Oas,
+    ];
+    let scales = [1.0, 1.0, 0.01, 0.01];
+    let rows: Vec<_> = conventions
+        .iter()
+        .enumerate()
+        .map(|(i, &convention)| {
+            let market = &markets[i % 2];
+            let candidate = ccb::apply_oas_shift(market, truth[0], ccb::OasShiftMode::CreditOnly)
+                .with_parallel_vol_shift(truth[1])
+                .expect("panel target market");
+            let price = ccb::try_price_cb(&contract, &candidate, &request)
+                .expect("panel target price")
+                .model_price;
+            let target = if convention == QuoteConvention::Oas {
+                truth[0]
+            } else {
+                ccb::model_quote_value_with_market(&contract, &candidate, price, convention)
+                    .expect("native panel quote")
+            };
+            ccb::CbPanelObservationRow {
+                contract: &contract,
+                market,
+                quote: ccb::CalibrationQuote {
+                    target,
+                    convention,
+                    weight: 1.0,
+                    bid: None,
+                    ask: None,
+                    stale: false,
+                    limit_hit: false,
+                },
+                quote_scale: scales[i],
+            }
+        })
+        .collect();
+    let settings = ccb::CbPanelCalibrationConfig {
+        model,
+        tolerance: 1e-10,
+        ..Default::default()
+    };
+    let baseline = || {
+        ccb::calibrate_cb_panel_joint_with_derivatives(
+            std::hint::black_box(&rows),
+            &settings,
+            CbPanelJacobian::FiniteDifference,
+            CbCalibrationHessian::FiniteDifference,
+        )
+        .expect("finite-difference panel calibration")
+    };
+    let optimized = || {
+        ccb::calibrate_cb_panel_joint(std::hint::black_box(&rows), &settings)
+            .expect("analytic 9-lane AFV panel calibration")
+    };
+    let fd = baseline();
+    let ad = optimized();
+    assert!(
+        fd.converged && ad.converged,
+        "panel convergence: FD={fd:?}, IFT={ad:?}"
+    );
+    let mut max_error = (fd.oas_shift - ad.oas_shift)
+        .abs()
+        .max((fd.volatility_shift - ad.volatility_shift).abs());
+    for (a, b) in fd
+        .standardized_residuals
+        .iter()
+        .zip(&ad.standardized_residuals)
+        .chain(fd.repriced_quotes.iter().zip(&ad.repriced_quotes))
+    {
+        max_error = max_error.max((a - b).abs());
+    }
+    assert!(
+        max_error <= 1e-6,
+        "panel parameter/residual parity: {max_error:.3e}"
+    );
+    for report in [&fd, &ad] {
+        assert!(
+            (report.oas_shift - truth[0]).abs() <= 1e-6,
+            "OAS recovery: {report:?}"
+        );
+        assert!(
+            (report.volatility_shift - truth[1]).abs() <= 1e-6,
+            "volatility recovery: {report:?}"
+        );
+        assert!(
+            report
+                .standardized_residuals
+                .iter()
+                .all(|r| r.abs() <= 1e-6)
+        );
+    }
+    assert!(ad.pde_solves < fd.pde_solves);
+    eprintln!(
+        "154 panel IFT: 4 native quote rows, 2 markets; FD solves={}, IFT solves={}, max parameter/residual diff={max_error:.3e}",
+        fd.pde_solves, ad.pde_solves
+    );
+    let checksum = |r: ccb::CbPanelCalibrationReport| {
+        r.oas_shift + r.volatility_shift + r.standardized_residuals.iter().sum::<f64>()
+    };
+    let mut row = run_comparison(
+        "154_ccb_panel_ift_calibration",
+        "joint CB panel (dirty/clean/yield/OAS): finite-difference vs analytic 9-lane AFV IFT Jacobian",
+        config(scale),
+        1e-6,
+        || checksum(baseline()),
+        || checksum(optimized()),
+    );
+    row.max_abs_diff = row.max_abs_diff.max(max_error);
+    row.parity_diff = row.max_abs_diff;
+    row.parity_ok = row.max_abs_diff <= row.parity_tol;
     row
 }

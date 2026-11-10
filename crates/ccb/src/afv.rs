@@ -292,7 +292,7 @@ fn apply_two_factor_event_projection(
     bond_values: &mut [Vec<f64>],
     date: Option<Date>,
     conversion_date: Date,
-    mid_time: f64,
+    base_hazard: f64,
     rf: f64,
     borrow: f64,
     base_sigma: f64,
@@ -300,7 +300,6 @@ fn apply_two_factor_event_projection(
     trigger_mode: FutureTriggerMode,
 ) -> Result<(), CbPricingError> {
     let diluted = |ratio: f64| diluted_conversion_ratio(ratio, config.dilution.as_ref());
-    let base_hazard = market.hazard_rate(mid_time).max(0.0);
     let market_dividend_amount = date.map_or(0.0, |event_date| {
         market
             .dividends
@@ -651,10 +650,18 @@ fn two_factor_core_price(
         .iter()
         .map(|x| effective_spot * x.exp())
         .collect::<Vec<_>>();
+    let principal_schedule = IntervalPrincipal::new(contract)?;
     let times = pde_time_grid(contract, market, maturity, nt);
+    if m.checked_mul(times.len().saturating_sub(1))
+        .is_none_or(|cells| cells > 4_000_000)
+    {
+        return Err(CbPricingError::ResourceLimit(
+            "enriched two-factor time grid exceeds resource limit".into(),
+        ));
+    }
     let dt_values = times
         .windows(2)
-        .map(|window| (window[1] - window[0]).max(1e-12))
+        .map(|window| window[1] - window[0])
         .collect::<Vec<_>>();
     if dt_values.is_empty() {
         return Err(CbPricingError::Solver("empty two-factor time grid".into()));
@@ -757,7 +764,7 @@ fn two_factor_core_price(
             &mut bond_values,
             terminal_date,
             numerical_date(contract, maturity),
-            maturity,
+            market.hazard_rate(maturity).max(0.0),
             terminal_rf,
             terminal_borrow,
             base_sigma,
@@ -799,26 +806,21 @@ fn two_factor_core_price(
         let dt = dt_values[step];
         let left_time = times[step];
         let right_time = times[step + 1];
-        let mid_time = 0.5 * (left_time + right_time);
         let rf = market.instantaneous_rate(left_time, right_time);
         let borrow = if let Some(terms) = market.cross_currency {
-            market
-                .borrow_rate(mid_time)
-                .map_err(CbPricingError::Market)?
+            market.average_borrow_rate(left_time, right_time)
                 + terms.effective_carry_adjustment(rf, base_sigma)
         } else {
-            market
-                .borrow_rate(mid_time)
-                .map_err(CbPricingError::Market)?
+            market.average_borrow_rate(left_time, right_time)
         };
-        let date = contract.event_date_at_time(left_time);
+        let date = exact_event_date(contract, left_time);
         let conversion_date = numerical_date(contract, left_time);
         let terms_after = conversion_terms_at(contract, Some(conversion_date), true);
         let diluted_ratio_after = diluted(terms_after.1);
-        let cash_recovery = recovery * contract.state.outstanding_principal;
+        let cash_recovery = recovery * principal_schedule.at(left_time);
+        let base_hazard = market.average_hazard_rate(left_time, right_time).max(0.0);
         for r in 0..nr {
             let rf_slice = shifts[step] + grid[r];
-            let base_hazard = market.hazard_rate(mid_time).max(0.0);
             let mut bond_rhs = vec![0.0; m];
             for i in 0..m {
                 let spot_i = spots[i];
@@ -847,6 +849,16 @@ fn two_factor_core_price(
                     tri_d[i] = 1.0 + dt * hazard_slice_i;
                     rhs[i] = values[r][i];
                     bond_rhs[i] = bond_values[r][i];
+                    if i == 0 {
+                        let equity = diluted_ratio_after * (1.0 - equity_loss) * spot_i;
+                        let payoff = if default_policy == DefaultResolutionPolicy::StockSettlement {
+                            equity
+                        } else {
+                            bond_rhs[i] += dt * hazard_slice_i * cash_recovery;
+                            cash_recovery.max(equity)
+                        };
+                        rhs[i] += dt * hazard_slice_i * payoff;
+                    }
                 } else {
                     let half_variance = 0.5 * sigma_i * sigma_i;
                     let a_diff = half_variance * inv_dx2;
@@ -977,7 +989,7 @@ fn two_factor_core_price(
             .dividends
             .iter()
             .filter(|dividend| {
-                ((dividend.date - contract.valuation_date) as f64 / 365.0 - left_time).abs() < 1e-10
+                (dividend.date - contract.valuation_date) as f64 / 365.0 == left_time
             })
             .map(|dividend| dividend.amount)
             .sum::<f64>();
@@ -1028,7 +1040,7 @@ fn two_factor_core_price(
             &mut next_bonds,
             date,
             conversion_date,
-            mid_time,
+            base_hazard,
             shifts[step],
             borrow,
             base_sigma,
@@ -1473,15 +1485,14 @@ pub fn price_ctmc_cb(
     for step in 0..nt {
         let left = step as f64 * dt;
         let right = (step + 1) as f64 * dt;
-        let mid = 0.5 * (left + right);
         let rf = market.instantaneous_rate(left, right);
         let borrow = if let Some(terms) = market.cross_currency {
-            market.borrow_rate(mid).map_err(CbPricingError::Market)?
+            market.average_borrow_rate(left, right)
                 + terms.effective_carry_adjustment(rf, base_sigma)
         } else {
-            market.borrow_rate(mid).map_err(CbPricingError::Market)?
+            market.average_borrow_rate(left, right)
         };
-        let base_hazard = market.hazard_rate(mid).max(0.0);
+        let base_hazard = market.average_hazard_rate(left, right).max(0.0);
         for index in 1..m - 1 {
             let x = non_uniform_grid
                 .as_ref()
@@ -1631,6 +1642,10 @@ pub struct AfvPdeIftGreeksReport {
     pub delta: f64,
     pub gamma: f64,
     pub vega: f64,
+    /// Spatial derivative of this report's vega lane in raw market.spot coordinates.
+    /// The public IFT entry point holds any active smile fixed.
+    #[serde(default)]
+    pub vanna: f64,
     pub rho: f64,
     pub omicron_credit: f64,
     pub upsilon_recovery: f64,
@@ -1648,7 +1663,7 @@ pub fn price_afv_pde_with_ift_greeks(
     config: &AfvPdeConfig,
     request: &DiagnosticsRequest,
 ) -> Result<AfvPdeIftGreeksReport, CbPricingError> {
-    Ok(price_afv_pde_with_ift_seed(contract, market, config, request, false)?.0)
+    Ok(price_afv_pde_with_ift_seed(contract, market, config, request, false, None)?.0)
 }
 
 /// Desk/calibration vega shifts the active smile along with the flat backbone.
@@ -1658,7 +1673,19 @@ pub(crate) fn price_afv_pde_with_ift_greeks_and_bond_vega(
     config: &AfvPdeConfig,
     request: &DiagnosticsRequest,
 ) -> Result<(AfvPdeIftGreeksReport, f64, usize), CbPricingError> {
-    price_afv_pde_with_ift_seed(contract, market, config, request, true)
+    price_afv_pde_with_ift_seed(contract, market, config, request, true, None)
+}
+
+/// Calibration derivatives are seeded in the original market's shift coordinates.
+/// Callers keep hazard/backbone shifts in their unclipped admissible domain.
+pub(crate) fn price_afv_pde_with_ift_from_origin(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    origin: &ConvertibleMarketSnapshot,
+    config: &AfvPdeConfig,
+    request: &DiagnosticsRequest,
+) -> Result<(AfvPdeIftGreeksReport, f64, usize), CbPricingError> {
+    price_afv_pde_with_ift_seed(contract, market, config, request, true, Some(origin))
 }
 
 fn price_afv_pde_with_ift_seed(
@@ -1667,11 +1694,13 @@ fn price_afv_pde_with_ift_seed(
     config: &AfvPdeConfig,
     request: &DiagnosticsRequest,
     parallel_smile_vega: bool,
+    vega_origin: Option<&ConvertibleMarketSnapshot>,
 ) -> Result<(AfvPdeIftGreeksReport, f64, usize), CbPricingError> {
     let mut solve_count = 0;
     let mut output = IftOutput {
-        derivatives: ([0.0; 5], [0.0; 4], 0.0),
+        derivatives: ([0.0; 5], [0.0; 4], 0.0, 0.0),
         parallel_smile_vega,
+        vega_origin,
     };
     let pde_result = price_afv_pde_core(
         contract,
@@ -1683,14 +1712,14 @@ fn price_afv_pde_with_ift_seed(
         Some(&mut output),
         &mut solve_count,
     )?;
-    let (mut v, mut b, mut gamma) = output.derivatives;
+    let (mut v, mut b, mut gamma, vanna) = output.derivatives;
     let spot_multiplier = market.effective_spot() / market.spot;
     v[0] *= spot_multiplier;
     b[0] *= spot_multiplier;
     gamma *= spot_multiplier * spot_multiplier;
     if v.iter()
         .chain(b.iter())
-        .chain(std::iter::once(&gamma))
+        .chain([&gamma, &vanna])
         .any(|x| !x.is_finite())
     {
         return Err(CbPricingError::NonFiniteResult);
@@ -1701,6 +1730,7 @@ fn price_afv_pde_with_ift_seed(
             delta: v[0],
             gamma,
             vega: v[1],
+            vanna,
             rho: v[2],
             omicron_credit: v[3],
             upsilon_recovery: v[4],
@@ -1931,11 +1961,12 @@ pub(crate) fn price_afv_pde_with_solve_count(
     Ok((result, count))
 }
 
-type IftDerivatives = ([f64; 5], [f64; 4], f64);
+type IftDerivatives = ([f64; 5], [f64; 4], f64, f64);
 
-struct IftOutput {
+struct IftOutput<'a> {
     derivatives: IftDerivatives,
     parallel_smile_vega: bool,
+    vega_origin: Option<&'a ConvertibleMarketSnapshot>,
 }
 
 fn price_afv_pde_core(
@@ -1945,7 +1976,7 @@ fn price_afv_pde_core(
     request: &DiagnosticsRequest,
     custom_log_grid: Option<&[f64]>,
     local_variance: Option<&LocalVarianceGrid>,
-    mut ift_output: Option<&mut IftOutput>,
+    mut ift_output: Option<&mut IftOutput<'_>>,
     solve_count: &mut usize,
 ) -> Result<AfvPdeResult, CbPricingError> {
     market.validate_for_pricing()?;
@@ -2235,18 +2266,16 @@ fn price_afv_pde_core(
     let inv_dx = 1.0 / dx;
     let inv_dx2 = inv_dx * inv_dx;
     let inv_2dx = 0.5 * inv_dx;
+    let principal_schedule = IntervalPrincipal::new(contract)?;
     let times = pde_time_grid(contract, market, maturity, nt);
-    if m.checked_mul(times.len().saturating_sub(1))
+    let substeps = pde_substeps(contract, market, &times, config.scheme);
+    if m.checked_mul(substeps.len())
         .is_none_or(|cells| cells > config.max_working_cells)
     {
         return Err(CbPricingError::ResourceLimit(
-            "event-enriched PDE grid exceeds max_working_cells".into(),
+            "event-enriched PDE substeps exceed max_working_cells".into(),
         ));
     }
-    let dt_values = times
-        .windows(2)
-        .map(|window| (window[1] - window[0]).max(1e-12))
-        .collect::<Vec<_>>();
     let mid = m / 2;
     let mut spots = vec![0.0; m];
     if let Some(grid) = custom_log_grid {
@@ -2614,6 +2643,7 @@ fn price_afv_pde_core(
         ift_output
             .as_ref()
             .is_some_and(|output| output.parallel_smile_vega),
+        ift_output.as_ref().and_then(|output| output.vega_origin),
     );
     let mut tangents = if ift_output.is_some() {
         let rf = market.instantaneous_rate((maturity - 1.0 / 365.0).max(0.0), maturity);
@@ -2647,37 +2677,30 @@ fn price_afv_pde_core(
     let mut next_bond = vec![0.0; m];
     let mut jump_values = vec![0.0; m];
     let mut jump_bonds = vec![0.0; m];
-    for step in (0..dt_values.len()).rev() {
-        let dt = dt_values[step];
-        let left_time = times[step];
-        let right_time = times[step + 1];
+    for substep in substeps.iter().rev() {
+        let left_time = substep.left;
+        let right_time = substep.right;
+        let dt = right_time - left_time;
         let mid_time = (left_time + right_time) * 0.5;
         let rf = market.instantaneous_rate(left_time, right_time);
         let borrow = if let Some(terms) = market.cross_currency {
-            market
-                .borrow_rate(mid_time)
-                .map_err(CbPricingError::Market)?
+            market.average_borrow_rate(left_time, right_time)
                 + terms.effective_carry_adjustment(rf, base_sigma)
         } else {
-            market
-                .borrow_rate(mid_time)
-                .map_err(CbPricingError::Market)?
+            market.average_borrow_rate(left_time, right_time)
         };
-        let hazard = market.hazard_rate(mid_time).max(0.0);
-        // Rannacher startup uses two implicit steps before Crank–Nicolson.
-        let cn_step = config.scheme == AfvPdeScheme::CrankNicolsonRannacher
-            && dt_values.len().saturating_sub(step) > 2;
-        let theta = if cn_step { 0.5 } else { 1.0 };
+        let hazard = market.average_hazard_rate(left_time, right_time).max(0.0);
+        let theta = substep.theta;
         let theta_dt = theta * dt;
         let one_minus_theta_dt = (1.0 - theta) * dt;
-        let date = contract.event_date_at_time(left_time);
+        let date = exact_event_date(contract, left_time);
         let conversion_date = numerical_date(contract, left_time);
         let terms_after = conversion_terms_at(contract, Some(conversion_date), true);
         let ratio_after = terms_after.1;
         let diluted_ratio_after = diluted(ratio_after);
         let mu = (rf - borrow) - half_variance;
         let constant_operator = uniform_log_operator(a_diff, mu * inv_2dx, mu * inv_dx, rf, hazard);
-        let cash_recovery = recovery * contract.state.outstanding_principal;
+        let cash_recovery = recovery * principal_schedule.at(left_time);
         for i in 0..m {
             let hazard_i = config
                 .jdcev
@@ -2695,6 +2718,23 @@ fn price_afv_pde_core(
                 tri_u[i] = upper;
                 rhs[i] = weight * values[i];
                 bond_rhs[i] = weight * bond_values[i];
+                if i == 0 && config.boundary_policy == AfvBoundaryPolicy::Asymptotic {
+                    let discount = rf + hazard_i;
+                    let decay = (-discount * dt).exp();
+                    let annuity = recovery_annuity(discount, dt).0;
+                    let equity = diluted_ratio_after * (1.0 - equity_loss) * spots[i];
+                    let (payoff, bond_payoff) =
+                        if default_policy == DefaultResolutionPolicy::StockSettlement {
+                            (equity, 0.0)
+                        } else if use_node_local_operator {
+                            (cash_recovery.max(equity), cash_recovery)
+                        } else {
+                            (cash_recovery, cash_recovery)
+                        };
+                    tri_d[i] = 1.0;
+                    rhs[i] = decay * values[i] + hazard_i * payoff * annuity;
+                    bond_rhs[i] = decay * bond_values[i] + hazard_i * bond_payoff * annuity;
+                }
                 continue;
             }
             let ((left, right, diagonal), source, bond_source) = if use_node_local_operator {
@@ -2752,7 +2792,7 @@ fn price_afv_pde_core(
                     dt * hazard_i * bond_payoff,
                 )
             } else {
-                let source = dt * (hazard * recovery * contract.state.outstanding_principal);
+                let source = dt * hazard * cash_recovery;
                 (constant_operator, source, source)
             };
             tri_l[i] = -theta_dt * left;
@@ -2798,6 +2838,7 @@ fn price_afv_pde_core(
                 borrow,
                 hazard,
                 diluted_ratio_after,
+                principal_schedule.at(left_time),
                 &values,
                 &bond_values,
                 &next,
@@ -2808,13 +2849,18 @@ fn price_afv_pde_core(
                 &mut scratch_d,
             )?;
         }
+        if !substep.project {
+            values.copy_from_slice(&next);
+            bond_values.copy_from_slice(&next_bond);
+            continue;
+        }
         let (market_dividend_amount, market_time_dividend_amount, has_market_entry) =
             market.dividends.iter().fold(
                 (0.0, 0.0, false),
                 |(date_amount, time_amount, has_entry), dividend| {
                     let matches_date = date.is_some_and(|event_date| dividend.date == event_date);
                     let dividend_time = (dividend.date - contract.valuation_date) as f64 / 365.0;
-                    let matches_time = (dividend_time - left_time).abs() < 1e-10;
+                    let matches_time = dividend_time == left_time;
                     (
                         date_amount + if matches_date { dividend.amount } else { 0.0 },
                         time_amount + if matches_time { dividend.amount } else { 0.0 },
@@ -3202,7 +3248,9 @@ fn price_afv_pde_core(
         let gamma = ((values[mid + 1] - 2.0 * values[mid] + values[mid - 1]) / (dx * dx)
             - (values[mid + 1] - values[mid - 1]) / (2.0 * dx))
             / effective_spot.powi(2);
-        output.derivatives = (v, b, gamma);
+        let vanna = (tangents.result(mid + 1).0[1] - tangents.result(mid - 1).0[1])
+            / (2.0 * dx * market.spot);
+        output.derivatives = (v, b, gamma, vanna);
     }
     let (total, floor) = custom_log_grid.map_or((values[mid], bond_values[mid]), |grid| {
         (
@@ -3247,7 +3295,7 @@ fn price_afv_pde_core(
     }
     diagnostics.convergence = ConvergenceReport {
         grid_sizes: vec![m],
-        time_steps: vec![nt],
+        time_steps: vec![substeps.len()],
         values: vec![total],
         absolute_errors: vec![0.0],
         stable: obstacle_residual <= request.convergence_tolerance,
@@ -3287,7 +3335,7 @@ fn price_afv_pde_core(
         diagnostics
             .convergence
             .time_steps
-            .insert(0, coarse_config.time_steps);
+            .insert(0, coarse.diagnostics.convergence.time_steps[0]);
         diagnostics.convergence.values.insert(0, coarse.total_price);
         diagnostics.convergence.absolute_errors.insert(0, error);
         diagnostics.convergence.stable =
@@ -3393,6 +3441,16 @@ fn resample_log_grid(grid: &[f64], target_len: usize) -> Vec<f64> {
         .collect()
 }
 
+/// Numerical coefficient knots must not replay a nearby dated event.
+pub(crate) fn exact_event_date(contract: &ResolvedConvertibleBond, time: f64) -> Option<Date> {
+    contract
+        .event_grid
+        .times
+        .binary_search_by(|t| t.total_cmp(&time))
+        .ok()
+        .and_then(|_| contract.event_date_at_time(time))
+}
+
 pub(crate) fn numerical_date(contract: &ResolvedConvertibleBond, time: f64) -> Date {
     contract.event_date_at_time(time).unwrap_or_else(|| {
         contract
@@ -3433,6 +3491,182 @@ pub(crate) fn conversion_boundary_times(
         .collect()
 }
 
+/// Post-event principal on an open numerical interval. Dated Default cash is
+/// deliberately not involved. Historical redemptions are already in state.
+pub(crate) struct IntervalPrincipal(Vec<(f64, f64)>);
+
+impl IntervalPrincipal {
+    pub(crate) fn new(contract: &ResolvedConvertibleBond) -> Result<Self, CbPricingError> {
+        if !contract.state.outstanding_principal.is_finite()
+            || contract.state.outstanding_principal < 0.0
+        {
+            return Err(CbPricingError::InvalidRequest(
+                "outstanding principal must be finite and non-negative".into(),
+            ));
+        }
+        let mut redemptions = Vec::new();
+        for event in &contract.event_book.events {
+            if event.date <= contract.valuation_date || !matches!(event.kind, EventKind::Redemption)
+            {
+                continue;
+            }
+            if let Some(fraction) = contract
+                .spec
+                .spec
+                .corporate_actions
+                .iter()
+                .find_map(|action| match action {
+                    CorporateAction::PartialRedemption {
+                        fraction,
+                        source_id,
+                        ..
+                    } if *source_id == event.source_id => Some(*fraction),
+                    _ => None,
+                })
+            {
+                redemptions.push((
+                    (event.date - contract.valuation_date) as f64 / 365.0,
+                    fraction,
+                ));
+            }
+        }
+        redemptions.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Also protect manually assembled resolved contracts from ambiguous cash/principal.
+        if redemptions.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(CbPricingError::UnsupportedClause(
+                "colliding partial redemptions require reconciled principal settlement".into(),
+            ));
+        }
+        let mut principal = contract.state.outstanding_principal;
+        let mut schedule = vec![(0.0, principal)];
+        for (time, fraction) in redemptions {
+            principal *= 1.0 - fraction;
+            schedule.push((time, principal.max(0.0)));
+        }
+        Ok(Self(schedule))
+    }
+
+    pub(crate) fn at(&self, left: f64) -> f64 {
+        let index = self.0.partition_point(|&(time, _)| time <= left);
+        self.0[index.saturating_sub(1)].1
+    }
+}
+
+/// Integral of exp(-a t) and its derivative, stable also at a = 0.
+fn recovery_annuity(a: f64, dt: f64) -> (f64, f64) {
+    let x = a * dt;
+    if x.abs() < 1e-4 {
+        (
+            dt * (1.0 + x * (-0.5 + x * (1.0 / 6.0 + x * (-1.0 / 24.0 + x / 120.0)))),
+            dt * dt * (-0.5 + x * (1.0 / 3.0 + x * (-1.0 / 8.0 + x / 30.0))),
+        )
+    } else {
+        (-(-x).exp_m1() / a, ((1.0 + x) * (-x).exp() - 1.0) / (a * a))
+    }
+}
+
+struct PdeSubstep {
+    left: f64,
+    right: f64,
+    theta: f64,
+    project: bool,
+}
+
+fn pde_substeps(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    times: &[f64],
+    scheme: AfvPdeScheme,
+) -> Vec<PdeSubstep> {
+    let maturity = *times.last().unwrap_or(&0.0);
+    let mut restarts = conversion_boundary_times(contract, maturity);
+    restarts.push(maturity);
+    restarts.extend(
+        market
+            .dividends
+            .iter()
+            .map(|d| (d.date - contract.valuation_date) as f64 / 365.0),
+    );
+    for date in &contract.event_grid.dates {
+        if contract.events_on(*date).iter().any(|e| {
+            !matches!(
+                e.kind,
+                EventKind::IssuerCall { .. } | EventKind::HolderPut { .. }
+            )
+        }) {
+            restarts.push((*date - contract.valuation_date) as f64 / 365.0);
+        }
+    }
+    // Use resolved window edges (including adjusted/protected dates), not every
+    // daily American projection or a raw weekend endpoint.
+    for (prefix, count) in [
+        ("issuer-call", contract.spec.spec.issuer_calls.len()),
+        ("holder-put", contract.spec.spec.holder_puts.len()),
+    ] {
+        for index in 0..count {
+            let source = format!("{prefix}-{index}-");
+            let mut previous = None;
+            for event in contract
+                .event_book
+                .events
+                .iter()
+                .filter(|e| e.source_id.starts_with(&source))
+            {
+                if let Some(date) = previous {
+                    let next_close = contract
+                        .future_exchange_dates
+                        .partition_point(|d| *d <= date);
+                    if contract
+                        .future_exchange_dates
+                        .get(next_close)
+                        .is_some_and(|d| *d < event.date)
+                    {
+                        // Waivers/cooldowns create interior obstacle-window edges.
+                        restarts.push((date - contract.valuation_date) as f64 / 365.0);
+                        restarts.push((event.date - contract.valuation_date) as f64 / 365.0);
+                    }
+                } else {
+                    restarts.push((event.date - contract.valuation_date) as f64 / 365.0);
+                }
+                previous = Some(event.date);
+            }
+            if let Some(date) = previous {
+                restarts.push((date - contract.valuation_date) as f64 / 365.0);
+            }
+        }
+    }
+    restarts.sort_by(f64::total_cmp);
+    restarts.dedup();
+    let mut steps = Vec::with_capacity(times.len());
+    for w in times.windows(2) {
+        let cn = scheme == AfvPdeScheme::CrankNicolsonRannacher;
+        let restart = cn && restarts.binary_search_by(|t| t.total_cmp(&w[1])).is_ok();
+        let mid = w[0] + 0.5 * (w[1] - w[0]);
+        if restart && mid > w[0] && mid < w[1] {
+            steps.push(PdeSubstep {
+                left: w[0],
+                right: mid,
+                theta: 1.0,
+                project: true,
+            });
+            steps.push(PdeSubstep {
+                left: mid,
+                right: w[1],
+                theta: 1.0,
+                project: false,
+            });
+        } else {
+            steps.push(PdeSubstep {
+                left: w[0],
+                right: w[1],
+                theta: if cn && !restart { 0.5 } else { 1.0 },
+                project: true,
+            });
+        }
+    }
+    steps
+}
+
 fn pde_time_grid(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -3444,6 +3678,7 @@ fn pde_time_grid(
         .collect::<Vec<_>>();
     times.extend(contract.event_grid.times.iter().copied());
     times.extend(conversion_boundary_times(contract, maturity));
+    times.extend(market.curve_knot_times(maturity));
     times.extend(
         market
             .dividends
@@ -3452,7 +3687,7 @@ fn pde_time_grid(
             .filter(|time| *time > 0.0 && *time < maturity),
     );
     times.sort_by(f64::total_cmp);
-    times.dedup_by(|left, right| (*left - *right).abs() < 1e-10);
+    times.dedup();
     times
 }
 
@@ -3975,10 +4210,19 @@ fn heston_core_price(
         .iter()
         .map(|x| effective_spot * x.exp())
         .collect::<Vec<_>>();
+    let principal_schedule = IntervalPrincipal::new(contract)?;
     let times = pde_time_grid(contract, market, maturity, config.time_steps);
+    if m.checked_mul(states)
+        .and_then(|cells| cells.checked_mul(times.len().saturating_sub(1)))
+        .is_none_or(|cells| cells > 255 * 31 * 2_000)
+    {
+        return Err(CbPricingError::ResourceLimit(
+            "enriched Heston grid exceeds resource limit".into(),
+        ));
+    }
     let dt_values = times
         .windows(2)
-        .map(|window| (window[1] - window[0]).max(1e-12))
+        .map(|window| window[1] - window[0])
         .collect::<Vec<_>>();
     if dt_values.is_empty() {
         return Err(CbPricingError::Solver("empty Heston time grid".into()));
@@ -4076,7 +4320,7 @@ fn heston_core_price(
             &mut bond_values,
             terminal_date,
             numerical_date(contract, maturity),
-            maturity,
+            market.hazard_rate(maturity).max(0.0),
             terminal_rf,
             terminal_borrow,
             sigma_0,
@@ -4119,24 +4363,19 @@ fn heston_core_price(
         let dt = dt_values[step];
         let left_time = times[step];
         let right_time = times[step + 1];
-        let mid_time = 0.5 * (left_time + right_time);
         let rf = market.instantaneous_rate(left_time, right_time);
         let borrow = if let Some(terms) = market.cross_currency {
-            market
-                .borrow_rate(mid_time)
-                .map_err(CbPricingError::Market)?
+            market.average_borrow_rate(left_time, right_time)
                 + terms.effective_carry_adjustment(rf, sigma_0)
         } else {
-            market
-                .borrow_rate(mid_time)
-                .map_err(CbPricingError::Market)?
+            market.average_borrow_rate(left_time, right_time)
         };
-        let date = contract.event_date_at_time(left_time);
+        let date = exact_event_date(contract, left_time);
         let conversion_date = numerical_date(contract, left_time);
         let terms_after = conversion_terms_at(contract, Some(conversion_date), true);
         let diluted_ratio_after = diluted_conversion_ratio(terms_after.1, config.dilution.as_ref());
-        let base_hazard = market.hazard_rate(mid_time).max(0.0);
-        let cash_recovery = recovery * contract.state.outstanding_principal;
+        let base_hazard = market.average_hazard_rate(left_time, right_time).max(0.0);
+        let cash_recovery = recovery * principal_schedule.at(left_time);
 
         for variance_index in 0..states {
             let local_variance = variance_grid[variance_index].max(1e-12);
@@ -4157,6 +4396,16 @@ fn heston_core_price(
                     tri_d[spot_index] = 1.0 + dt * (rf + hazard_i);
                     rhs[spot_index] = values[variance_index][spot_index];
                     bond_rhs_slice[spot_index] = bond_values[variance_index][spot_index];
+                    if spot_index == 0 {
+                        let equity = diluted_ratio_after * (1.0 - equity_loss) * spot_i;
+                        let payoff = if default_policy == DefaultResolutionPolicy::StockSettlement {
+                            equity
+                        } else {
+                            bond_rhs_slice[spot_index] += dt * hazard_i * cash_recovery;
+                            cash_recovery.max(equity)
+                        };
+                        rhs[spot_index] += dt * hazard_i * payoff;
+                    }
                 } else {
                     let half_variance = 0.5 * sigma_i * sigma_i;
                     let a_diff = half_variance * inv_dx2;
@@ -4268,7 +4517,7 @@ fn heston_core_price(
             .dividends
             .iter()
             .filter(|dividend| {
-                ((dividend.date - contract.valuation_date) as f64 / 365.0 - left_time).abs() < 1e-10
+                (dividend.date - contract.valuation_date) as f64 / 365.0 == left_time
             })
             .map(|dividend| dividend.amount)
             .sum::<f64>();
@@ -4319,7 +4568,7 @@ fn heston_core_price(
             &mut next_bonds,
             date,
             conversion_date,
-            mid_time,
+            base_hazard,
             rf,
             borrow,
             sigma_0,
@@ -4833,7 +5082,13 @@ fn coupled_clause_core(
     let nt = ((maturity * config.time_steps_per_year as f64).ceil() as usize)
         .max(8)
         .min(config.max_time_steps);
+    let principal_schedule = IntervalPrincipal::new(contract)?;
     let times = pde_time_grid(contract, market, maturity, nt);
+    if times.len().saturating_sub(1) > config.max_time_steps {
+        return Err(CbPricingError::ResourceLimit(
+            "enriched coupled PDE grid exceeds max_time_steps".into(),
+        ));
+    }
     let dx = 2.0 * config.x_max / (m - 1) as f64;
     let spots: Vec<_> = (0..m)
         .map(|i| market.spot * (-config.x_max + i as f64 * dx).exp())
@@ -4940,10 +5195,10 @@ fn coupled_clause_core(
             .valuation_date
             .add_days((t * 365.0 + 1e-8).floor() as i32);
         // Recovery during the following interval uses post-redemption principal.
-        let principal_at_step = principal_before(current_date.add_days(1));
+        let principal_at_step = principal_schedule.at(t);
         let r = market.instantaneous_rate(t, next_t);
-        let borrow = market.borrow_rate((t + next_t) * 0.5)?;
-        let h = market.hazard_rate((t + next_t) * 0.5);
+        let borrow = market.average_borrow_rate(t, next_t);
+        let h = market.average_hazard_rate(t, next_t);
         let theta = if config.scheme == AfvPdeScheme::CrankNicolsonRannacher
             && times.len() - 1 - step > 2
         {
@@ -5216,7 +5471,7 @@ fn coupled_clause_core(
                 }
             }
         }
-        let event_date = contract.event_date_at_time(t).filter(|_| t > 0.0);
+        let event_date = exact_event_date(contract, t).filter(|_| t > 0.0);
         if let Some(event) = event_date.and_then(|date| {
             contract
                 .events_on(date)
@@ -5305,7 +5560,7 @@ fn coupled_clause_core(
         for dividend in &market.dividends {
             if t > 0.0
                 && !contract_dividend
-                && ((dividend.date - contract.valuation_date) as f64 / 365.0 - t).abs() < 1e-10
+                && (dividend.date - contract.valuation_date) as f64 / 365.0 == t
             {
                 for index in 0..v.len() {
                     apply_ex_dividend_jump(

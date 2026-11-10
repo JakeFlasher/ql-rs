@@ -1229,3 +1229,674 @@ fn incremental_conversion_capital_is_injected_once_in_the_public_rollback() {
     .unwrap();
     close(history.diluted_cb_price, 240.0 / 1.1, 1e-8);
 }
+
+fn micro_spec(end: Date, eb: bool) -> ConvertibleBondSpec {
+    let mut s = spec();
+    s.instrument_class = if eb {
+        InstrumentClass::Exchangeable
+    } else {
+        InstrumentClass::PublicOffering
+    };
+    s.maturity_date = end;
+    s.conversion.window_end = end;
+    s.maturity_redemption_pct = 100.0;
+    s
+}
+
+fn pledge() -> EbPledgeLockupConfig {
+    EbPledgeLockupConfig {
+        lattice_steps: 1,
+        ..Default::default()
+    }
+}
+
+fn notice() -> RedemptionNoticeWindowConfig {
+    RedemptionNoticeWindowConfig {
+        notice_trade_sessions: 0,
+        notice_conversion_sessions: 2,
+        payment_settlement_sessions: 1,
+        redemption_cash_override: Some(100.0),
+        t1_delivery_lag_sessions: 0,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn pledge_release_preserves_monetary_and_full_exchange_coverage() {
+    let mut cfg = ExchangeablePledgeSpec {
+        pledged_shares: 10.0,
+        escrow_cash: 100.0,
+        spot_price: 30.0,
+        conversion_price: 10.0,
+        outstanding_principal: 100.0,
+        unpaid_interest_reserve: 0.0,
+        initial_coverage_ratio: 1.3,
+        warning_coverage_ratio: 1.2,
+        maintenance_coverage_ratio: 1.1,
+        top_up_target_ratio: 1.3,
+        equity_volatility: 0.2,
+        risk_free_rate: 0.0,
+        dividend_yield: 0.0,
+        horizon_years: 1.0,
+    };
+    for (shares, release) in [(10.0, 0.0), (13.0, 3.0), (8.0, 0.0)] {
+        cfg.pledged_shares = shares;
+        let r = evaluate_exchangeable_bond_pledge_coverage(&cfg).unwrap();
+        close(r.releasable_excess_shares, release, 1e-12);
+        assert!(
+            (shares - release) * cfg.spot_price + cfg.escrow_cash
+                >= cfg.initial_coverage_ratio * cfg.outstanding_principal
+        );
+        assert!(shares - release >= (cfg.outstanding_principal / cfg.conversion_price).min(shares));
+    }
+    cfg.pledged_shares = 20.0;
+    cfg.escrow_cash = 0.0;
+    cfg.spot_price = 7.0;
+    close(
+        evaluate_exchangeable_bond_pledge_coverage(&cfg)
+            .unwrap()
+            .releasable_excess_shares,
+        10.0 / 7.0,
+        1e-12,
+    );
+}
+
+#[test]
+fn pledge_waterfall_excludes_locked_stock_and_legacy_secured_uplift() {
+    let mut s = micro_spec(d(1, 5), true);
+    s.credit_support.secured = true;
+    let c = resolve(s);
+    let cfg = EbPledgeLockupConfig {
+        unrestricted_pledged_shares: 4.0,
+        restricted_pledged_shares: 5.0,
+        restricted_covenant_weight: 0.5,
+        collateral_cash: 10.0,
+        cure_sessions: 0,
+        liquidation_haircut: 0.2,
+        ..pledge()
+    };
+    let r = price_eb_with_pledge_and_lockup(&c, &market(10.0, 0.0, 0.0, 0.0, 0.0), &cfg).unwrap();
+    // 10 cash + 4*10*80% sale + 40% unsecured deficiency, not R+25%(1-R).
+    close(r.pledge_protected_price, 65.2, 1e-12);
+    close(r.unsecured_eb_price, 40.0, 1e-12);
+    close(r.no_topup_eb_price, 65.2, 1e-12);
+    close(r.lockup_illiquidity_discount, 24.0, 1e-12);
+    close(r.collateral_protection_uplift, 25.2, 1e-12);
+    close(r.effective_recovery_rate, 0.652, 1e-12);
+    assert_eq!(r.liquidation_breach_probability, 1.0);
+    assert_eq!(r.expected_cure_topup_value, 0.0);
+}
+
+#[test]
+fn pledge_finite_capacity_is_consumed_across_cure_sessions_not_substeps() {
+    let mut s = micro_spec(d(1, 5), true);
+    s.conversion.window_start = d(1, 5);
+    let c = resolve(s);
+    let m = market(10.0, 0.0, 0.0, -(0.8_f64).ln() * 365.0, 0.0);
+    let mut cfg = EbPledgeLockupConfig {
+        unrestricted_pledged_shares: 11.0,
+        sponsor_free_cash: 20.0,
+        cure_sessions: 1,
+        liquidation_haircut: 0.0,
+        ..pledge()
+    };
+    let r = price_eb_with_pledge_and_lockup(&c, &m, &cfg).unwrap();
+    // First breach consumes all 20. On the next close the assets are 70.4+20.
+    close(r.expected_cure_topup_value, 20.0, 1e-10);
+    close(r.pledge_protected_price, 90.4 + 0.4 * 9.6, 1e-10);
+    close(r.no_topup_eb_price, 70.4 + 0.4 * 29.6, 1e-10);
+    assert_eq!(r.liquidation_breach_probability, 1.0);
+    cfg.lattice_steps = 4;
+    let refined = price_eb_with_pledge_and_lockup(&c, &m, &cfg).unwrap();
+    close(
+        refined.pledge_protected_price,
+        r.pledge_protected_price,
+        1e-10,
+    );
+    close(refined.expected_cure_topup_value, 20.0, 1e-10);
+    cfg.sponsor_free_cash = 0.0;
+    cfg.sponsor_free_shares = 2.5; // At the first breach these shares are worth 20.
+    let shares = price_eb_with_pledge_and_lockup(&c, &m, &cfg).unwrap();
+    close(shares.expected_cure_topup_value, 20.0, 1e-10);
+    close(shares.pledge_protected_price, 86.4 + 0.4 * 13.6, 1e-10);
+}
+
+#[test]
+fn pledge_locked_shares_are_not_deliverable_until_the_unlock_close() {
+    let c = resolve(micro_spec(d(1, 5), true));
+    let m = market(20.0, 0.0, 0.0, 0.0, 0.0);
+    let mut cfg = EbPledgeLockupConfig {
+        unrestricted_pledged_shares: 0.0,
+        restricted_pledged_shares: 10.0,
+        restricted_covenant_weight: 1.0,
+        collateral_cash: 100.0,
+        ..pledge()
+    };
+    let locked = price_eb_with_pledge_and_lockup(&c, &m, &cfg).unwrap();
+    close(locked.pledge_protected_price, 100.0, 1e-12);
+    close(locked.lockup_illiquidity_discount, 100.0, 1e-12);
+    for date in [d(1, 3), d(1, 5)] {
+        cfg.restricted_unlock_date = Some(date);
+        let r = price_eb_with_pledge_and_lockup(&c, &m, &cfg).unwrap();
+        close(r.pledge_protected_price, 200.0, 1e-12);
+        close(r.lockup_illiquidity_discount, 0.0, 1e-12);
+    }
+    cfg.restricted_unlock_date = Some(d(1, 8));
+    assert_eq!(
+        price_eb_with_pledge_and_lockup(&c, &m, &cfg).unwrap(),
+        locked
+    );
+}
+
+#[test]
+fn pledge_sponsor_default_preserves_stock_and_caps_explicit_recovery() {
+    let mut s = micro_spec(d(1, 4), true);
+    s.conversion.window_start = s.maturity_date;
+    s.conversion.initial_price = 1000.0;
+    s.conversion.initial_ratio = 0.1;
+    let c = resolve(s);
+    let mut cfg = EbPledgeLockupConfig {
+        sponsor_hazard_rate: 10.0,
+        equity_drop_on_sponsor_default: 0.8,
+        ..pledge()
+    };
+    let q = (-10.0_f64 / 365.0).exp();
+    let m = market(10.0, 0.0, 0.0, 0.0, 0.0);
+    let r = price_eb_with_pledge_and_lockup(&c, &m, &cfg).unwrap();
+    // E[S_next] = q*S_survive + (1-q)*20%*S_survive = S_today.
+    let stock_mass = q + (1.0 - q) * 0.2;
+    let sale = 23.4 / stock_mass;
+    let recovery = sale + 0.4 * (100.0 - sale);
+    close(
+        r.pledge_protected_price,
+        100.0 * q + recovery * (1.0 - q),
+        1e-10,
+    );
+    close(r.unsecured_eb_price, 100.0 * q + 40.0 * (1.0 - q), 1e-10);
+    close(r.effective_recovery_rate, recovery / 100.0, 1e-12);
+    assert_eq!(r.liquidation_breach_probability, 0.0);
+    cfg.equity_drop_on_sponsor_default = 0.0;
+    close(
+        price_eb_with_pledge_and_lockup(&c, &m, &cfg)
+            .unwrap()
+            .pledge_protected_price,
+        100.0,
+        1e-10,
+    );
+    for recovery in [0.0, 1.0] {
+        let mut m = m.clone();
+        m.credit_recovery = Some(recovery);
+        let r = price_eb_with_pledge_and_lockup(&c, &m, &cfg).unwrap();
+        close(
+            r.unsecured_eb_price,
+            100.0 * (q + recovery * (1.0 - q)),
+            1e-10,
+        );
+        assert!(r.effective_recovery_rate <= 1.0);
+    }
+}
+
+#[test]
+fn pledge_amortization_and_final_coupon_are_paid_exactly_once() {
+    let mut s = micro_spec(d(1, 5), true);
+    s.conversion.window_start = s.maturity_date;
+    s.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: d(1, 4),
+            fraction: 0.5,
+            source_id: "amortization".into(),
+        });
+    let cfg = EbPledgeLockupConfig {
+        unrestricted_pledged_shares: 0.0,
+        collateral_cash: 130.0,
+        ..pledge()
+    };
+    let m = market(1.0, 0.0, 0.0, 0.0, 20.0);
+    let r = price_eb_with_pledge_and_lockup(&resolve(s.clone()), &m, &cfg).unwrap();
+    let q = (-20.0_f64 / 365.0).exp();
+    close(r.pledge_protected_price, 100.0, 1e-10);
+    close(
+        r.unsecured_eb_price,
+        50.0 * q + 50.0 * q * q + 40.0 * (1.0 - q) + 20.0 * (q - q * q),
+        1e-10,
+    );
+    s.corporate_actions.clear();
+    s.maturity_redemption_pct = 106.0;
+    s.final_coupon_included_in_redemption = true;
+    s.coupons.push(CouponPeriod {
+        start_date: d(1, 2),
+        end_date: d(1, 5),
+        payment_date: d(1, 5),
+        kind: CouponKind::Fixed { rate: 0.05 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+    let r = price_eb_with_pledge_and_lockup(&resolve(s), &market(1.0, 0.0, 0.0, 0.0, 0.0), &cfg)
+        .unwrap();
+    close(r.pledge_protected_price, 106.0, 1e-12);
+}
+
+#[test]
+fn pledge_dividend_modes_conserve_entitlements_and_reconcile_sources() {
+    let mut s = micro_spec(d(1, 4), true);
+    s.conversion.window_start = s.maturity_date;
+    s.corporate_actions.push(CorporateAction::Dividend {
+        ex_date: d(1, 4),
+        amount_per_share: 1.0,
+        source_id: "dividend".into(),
+    });
+    let c = resolve(s);
+    let mut m = market(20.0, 0.0, 0.0, 0.0, 0.0);
+    m.dividends.push(DiscreteDividend {
+        date: d(1, 4),
+        amount: 1.0,
+    });
+    let mut cfg = EbPledgeLockupConfig {
+        unrestricted_pledged_shares: 20.0,
+        ..pledge()
+    };
+    for (mode, expected) in [
+        (EbDividendPassThroughMode::ConversionPriceAdjust, 200.0),
+        (EbDividendPassThroughMode::EscrowInCollateral, 190.0),
+        (EbDividendPassThroughMode::PassThroughToHolder, 210.0),
+    ] {
+        cfg.dividend_mode = mode;
+        let r = price_eb_with_pledge_and_lockup(&c, &m, &cfg).unwrap();
+        close(r.pledge_protected_price, expected, 1e-10);
+        close(r.pledge_protected_price, r.no_topup_eb_price, 1e-12);
+        close(r.pledge_protected_price, r.unsecured_eb_price, 1e-12);
+    }
+    m.dividends[0].amount = 2.0;
+    assert!(price_eb_with_pledge_and_lockup(&c, &m, &cfg).is_err());
+}
+
+#[test]
+fn notice_is_irrevocable_and_last_trade_does_not_end_conversion() {
+    let mut s = micro_spec(d(1, 12), false);
+    s.maturity_redemption_pct = 150.0; // Revoking the notice would restore this larger claim.
+    s.issuer_calls
+        .push(call(d(1, 3), d(1, 10), Some(rule(1, 1))));
+    let c = resolve(s);
+    let cfg = notice();
+    let low = market(5.0, 0.0, 0.0, 0.0, 0.0);
+    let r = evaluate_cb_redemption_notice_window(&c, &low, &cfg).unwrap();
+    close(r.irrevocable_notice_price, 100.0, 1e-12);
+    assert_eq!(
+        (
+            r.forced_conversion_probability,
+            r.redemption_cash_probability
+        ),
+        (0.0, 1.0)
+    );
+    assert!(
+        evaluate_cb_redemption_notice_window(
+            &c,
+            &low,
+            &RedemptionNoticeWindowConfig {
+                already_announced: false,
+                ..cfg.clone()
+            }
+        )
+        .is_err()
+    );
+    let rising = market(9.0, 0.0, 0.0, -(1.1_f64).ln() * 365.0, 0.0);
+    let r = evaluate_cb_redemption_notice_window(&c, &rising, &cfg).unwrap();
+    close(r.irrevocable_notice_price, 108.9, 1e-10); // Friday conversion after Wednesday last trade.
+    assert_eq!(r.forced_conversion_probability, 1.0);
+    let later_trade = evaluate_cb_redemption_notice_window(
+        &c,
+        &rising,
+        &RedemptionNoticeWindowConfig {
+            notice_trade_sessions: 2,
+            ..cfg.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(r, later_trade);
+    let cutoff = evaluate_cb_redemption_notice_window(
+        &c,
+        &rising,
+        &RedemptionNoticeWindowConfig {
+            notice_conversion_sessions: 0,
+            ..cfg
+        },
+    )
+    .unwrap();
+    close(cutoff.irrevocable_notice_price, 100.0, 1e-10);
+}
+
+#[test]
+fn notice_post_conversion_cash_is_defaultable_until_payment() {
+    let c = resolve(micro_spec(d(1, 12), false));
+    let cfg = RedemptionNoticeWindowConfig {
+        notice_conversion_sessions: 0,
+        payment_settlement_sessions: 2,
+        ..notice()
+    };
+    let r =
+        evaluate_cb_redemption_notice_window(&c, &market(0.1, 0.0, 0.0, 0.0, 20.0), &cfg).unwrap();
+    let q = (-20.0_f64 * 2.0 / 365.0).exp();
+    close(
+        r.irrevocable_notice_price,
+        100.0 * (q + 0.4 * (1.0 - q)),
+        1e-10,
+    );
+    close(r.redemption_cash_probability, q, 1e-12);
+    assert_eq!(r.forced_conversion_probability, 0.0);
+    close(r.bs_notice_proxy_price, 100.0, 1e-12);
+    close(
+        r.notice_path_dependency_gap,
+        r.irrevocable_notice_price - 100.0,
+        1e-12,
+    );
+}
+
+#[test]
+fn notice_t_plus_one_is_a_defaultable_delivery_claim_over_the_weekend() {
+    let c = resolve_contract(
+        micro_spec(d(1, 12), false).validate().unwrap(),
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+        d(1, 5),
+        None,
+    )
+    .unwrap();
+    let mut m = market(20.0, 0.0, 0.0, 0.0, 20.0);
+    m.valuation_date = d(1, 5);
+    m.discount_curve.reference_date = d(1, 5);
+    m.credit_curve.as_mut().unwrap().reference_date = d(1, 5);
+    m.equity_surface.as_mut().unwrap().valuation_date = d(1, 5);
+    let cfg = RedemptionNoticeWindowConfig {
+        notice_conversion_sessions: 0,
+        t1_delivery_lag_sessions: 1,
+        conversion_supply_impact_bps: 100.0,
+        ..notice()
+    };
+    let r = evaluate_cb_redemption_notice_window(&c, &m, &cfg).unwrap();
+    let delivery = 200.0 * (0.4 + 0.6 * (-20.0_f64 * 3.0 / 365.0).exp());
+    close(r.irrevocable_notice_price, 0.99 * delivery, 1e-10);
+    close(r.t1_delivery_execution_value, delivery - 200.0, 1e-10);
+    close(r.supply_impact_haircut, 0.01 * delivery, 1e-10);
+    assert_eq!(r.forced_conversion_probability, 1.0);
+    assert_eq!(r.redemption_cash_probability, 0.0);
+}
+
+#[test]
+fn microstructure_validation_and_exact_path_budgets_are_explicit() {
+    let c = resolve(micro_spec(d(1, 5), true));
+    let m = market(10.0, 0.2, 0.0, 0.0, 0.0);
+    for cfg in [
+        EbPledgeLockupConfig {
+            sponsor_free_cash: -1.0,
+            ..pledge()
+        },
+        EbPledgeLockupConfig {
+            liquidation_haircut: f64::NAN,
+            ..pledge()
+        },
+        EbPledgeLockupConfig {
+            restricted_covenant_weight: 1.1,
+            ..pledge()
+        },
+        EbPledgeLockupConfig {
+            topup_target_ratio: 1.0,
+            ..pledge()
+        },
+        EbPledgeLockupConfig {
+            lattice_steps: 0,
+            ..pledge()
+        },
+    ] {
+        assert!(price_eb_with_pledge_and_lockup(&c, &m, &cfg).is_err());
+    }
+    let long = resolve(micro_spec(d(2, 5), true));
+    assert!(matches!(
+        price_eb_with_pledge_and_lockup(
+            &long,
+            &m,
+            &EbPledgeLockupConfig {
+                collateral_cash: 1000.0,
+                ..pledge()
+            }
+        ),
+        Err(CbError::ResourceLimit(_))
+    ));
+    for cfg in [
+        RedemptionNoticeWindowConfig {
+            notice_trade_sessions: 3,
+            ..notice()
+        },
+        RedemptionNoticeWindowConfig {
+            redemption_cash_override: Some(f64::NAN),
+            ..notice()
+        },
+        RedemptionNoticeWindowConfig {
+            conversion_supply_impact_bps: 10001.0,
+            ..notice()
+        },
+        RedemptionNoticeWindowConfig {
+            payment_settlement_sessions: usize::MAX,
+            ..notice()
+        },
+    ] {
+        assert!(evaluate_cb_redemption_notice_window(&long, &m, &cfg).is_err());
+    }
+}
+
+#[test]
+fn pledge_stochastic_breach_matches_an_independent_four_path_waterfall() {
+    let mut s = micro_spec(d(1, 5), true);
+    s.conversion.window_start = s.maturity_date;
+    let c = resolve(s);
+    let m = market(10.0, 3.0, 0.0, 0.0, 0.0);
+    let cfg = EbPledgeLockupConfig {
+        cure_sessions: 0,
+        liquidation_haircut: 0.0,
+        ..pledge()
+    };
+    let r = price_eb_with_pledge_and_lockup(&c, &m, &cfg).unwrap();
+    let up = (3.0_f64 / (365.0_f64).sqrt()).exp();
+    let p = 1.0 / (1.0 + up);
+    let dd = 130.0 / (up * up);
+    let recovery = dd + 0.4 * (100.0 - dd);
+    let surviving = 2.0 * p * (1.0 - p) * 100.0 + p * p * 100.0 * up * up;
+    close(
+        r.pledge_protected_price,
+        (1.0 - p).powi(2) * recovery + surviving,
+        1e-10,
+    );
+    close(
+        r.unsecured_eb_price,
+        (1.0 - p).powi(2) * 40.0 + surviving,
+        1e-10,
+    );
+    close(r.liquidation_breach_probability, (1.0 - p).powi(2), 1e-12);
+    close(r.effective_recovery_rate, recovery / 100.0, 1e-12);
+    assert_eq!(r.no_topup_eb_price, r.pledge_protected_price);
+}
+
+#[test]
+fn notice_stochastic_election_matches_terminal_payoff_and_mass_conservation() {
+    let mut s = micro_spec(d(1, 12), false);
+    s.conversion.window_start = d(1, 4);
+    s.maturity_redemption_pct = 150.0;
+    s.issuer_calls.push(call(d(1, 3), d(1, 8), Some(rule(1, 1))));
+    let mut c = resolve(s);
+    c.state.soft_call_active = true; // Eligible board announcement at the initial close.
+    let m = market(13.0, 6.0, 0.0, 0.0, 0.0);
+    let cfg = RedemptionNoticeWindowConfig {
+        already_announced: false,
+        notice_conversion_sessions: 1,
+        payment_settlement_sessions: 0,
+        ..notice()
+    };
+    let r = evaluate_cb_redemption_notice_window(&c, &m, &cfg).unwrap();
+    let up = (6.0 / (365.0_f64).sqrt()).exp();
+    let p = 1.0 / (1.0 + up);
+    // The down branch fails the 130% trigger: cash is still 100, NOT restored maturity 150.
+    close(
+        r.irrevocable_notice_price,
+        (1.0 - p) * 100.0 + p * 130.0 * up,
+        1e-12,
+    );
+    close(r.forced_conversion_probability, p, 1e-12);
+    close(r.redemption_cash_probability, 1.0 - p, 1e-12);
+    close(
+        r.forced_conversion_probability + r.redemption_cash_probability,
+        1.0,
+        1e-12,
+    );
+    assert_eq!(
+        r,
+        evaluate_cb_redemption_notice_window(
+            &c,
+            &m,
+            &RedemptionNoticeWindowConfig {
+                already_announced: true,
+                ..cfg
+            }
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn notice_dividend_reset_and_coupon_are_ordered_and_entitlements_not_duplicated() {
+    let mut s = micro_spec(d(1, 12), false);
+    s.conversion.window_start = d(1, 4);
+    s.corporate_actions.push(CorporateAction::Dividend {
+        ex_date: d(1, 4),
+        amount_per_share: 1.0,
+        source_id: "div".into(),
+    });
+    let mut reset = reset(d(1, 4));
+    reset.reset_price = 8.0;
+    s.resets.push(reset);
+    s.coupons.push(CouponPeriod {
+        start_date: d(1, 2),
+        end_date: d(1, 4),
+        payment_date: d(1, 4),
+        kind: CouponKind::Fixed { rate: 0.365 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+    let c = resolve(s);
+    let cfg = RedemptionNoticeWindowConfig {
+        notice_conversion_sessions: 1,
+        ..notice()
+    };
+    let m = market(20.0, 0.0, 0.0, 0.0, 0.0);
+    let r = evaluate_cb_redemption_notice_window(&c, &m, &cfg).unwrap();
+    close(r.irrevocable_notice_price, 100.0 / 8.0 * 19.0 + 0.2, 1e-10);
+    assert!(matches!(
+        evaluate_cb_redemption_notice_window(
+            &c,
+            &m,
+            &RedemptionNoticeWindowConfig {
+                t1_delivery_lag_sessions: 1,
+                ..cfg
+            }
+        ),
+        Err(CbError::UnsupportedClause(_))
+    ));
+}
+
+#[test]
+fn pledge_liquidation_keeps_same_close_amortization_and_coupon_cash() {
+    let mut s = micro_spec(d(1, 5), true);
+    s.conversion.window_start = s.maturity_date;
+    s.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: d(1, 4),
+            fraction: 0.5,
+            source_id: "half".into(),
+        });
+    s.coupons.push(CouponPeriod {
+        start_date: d(1, 2),
+        end_date: d(1, 4),
+        payment_date: d(1, 4),
+        kind: CouponKind::Fixed { rate: 0.365 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+    let c = resolve(s);
+    // Below the covenant on day zero, but liquidation waits one close.
+    let cfg = EbPledgeLockupConfig {
+        unrestricted_pledged_shares: 4.0,
+        cure_sessions: 1,
+        liquidation_haircut: 0.0,
+        ..pledge()
+    };
+    let r = price_eb_with_pledge_and_lockup(&c, &market(10.0, 0.0, 0.0, 0.0, 0.0), &cfg).unwrap();
+    close(
+        r.pledge_protected_price,
+        50.0 + 0.2 + 40.0 + 0.4 * 10.0,
+        1e-12,
+    );
+    assert_eq!(r.liquidation_breach_probability, 1.0);
+}
+
+#[test]
+fn pledge_same_close_dividends_preserve_sequential_rounding() {
+    let mut s = micro_spec(d(1, 4), true);
+    s.conversion.window_start = s.maturity_date;
+    s.conversion_settlement.price_decimals = 2;
+    s.corporate_actions = ["a", "b"]
+        .into_iter()
+        .map(|id| CorporateAction::Dividend {
+            ex_date: d(1, 4),
+            amount_per_share: 0.011,
+            source_id: id.into(),
+        })
+        .collect();
+    let c = resolve(s);
+    let r =
+        price_eb_with_pledge_and_lockup(&c, &market(20.0, 0.0, 0.0, 0.0, 0.0), &pledge()).unwrap();
+    // Sequential K: 10 → 9.99 → 9.98; aggregating the two dividends gives 9.99.
+    close(
+        r.pledge_protected_price,
+        100.0 / 9.98 * (20.0 - 0.022),
+        1e-10,
+    );
+}
+
+#[test]
+fn pledge_accrual_uses_resolved_amounts_without_second_principal_scaling() {
+    let mut s = micro_spec(d(1, 5), true);
+    s.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: d(1, 2),
+            fraction: 0.5,
+            source_id: "historical".into(),
+        });
+    s.coupons.push(CouponPeriod {
+        start_date: d(1, 2),
+        end_date: d(1, 5),
+        payment_date: d(1, 5),
+        kind: CouponKind::Fixed { rate: 0.365 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+    let c = resolve_contract(
+        s.clone().validate().unwrap(),
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+        d(1, 3),
+        Some(&CbHistoricalState {
+            closes: &[],
+            corporate_actions: &s.corporate_actions,
+            observed_at: Timestamp("2024-01-03T16:00:00+08:00".into()),
+            missing_observation_policy: MissingObservationPolicy::Skip,
+        }),
+    )
+    .unwrap();
+    let cfg = EbPledgeLockupConfig {
+        unrestricted_pledged_shares: 0.0,
+        cure_sessions: 0,
+        ..pledge()
+    };
+    let r = price_eb_with_pledge_and_lockup(&c, &market(1.0, 0.0, 0.0, 0.0, 0.0), &cfg).unwrap();
+    close(r.pledge_protected_price, 0.4 * (50.0 + 0.05), 1e-12);
+}

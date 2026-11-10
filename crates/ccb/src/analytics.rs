@@ -3933,7 +3933,8 @@ pub fn evaluate_exchangeable_bond_pledge_coverage(
     let releasable_excess_shares = ((collateral_market_value
         - spec.initial_coverage_ratio * secured_liability_amount)
         / spec.spot_price)
-        .max(0.0);
+        .max(0.0)
+        .min((spec.pledged_shares - required_exchange_shares).max(0.0));
 
     let (terminal_probability, first_passage_probability) = if maintenance_trigger_spot <= 0.0 {
         (0.0, 0.0)

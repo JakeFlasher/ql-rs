@@ -412,6 +412,10 @@ pub struct ConvertibleState {
     pub conversion_ratio: f64,
     pub conversion_price: f64,
     pub outstanding_principal: f64,
+    /// Resolved adjusted amortization dates and post-event principal. Dated
+    /// storage survives valuation-origin shifts without replaying old fractions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub principal_schedule: Vec<(Date, f64)>,
     pub trigger_counters: Vec<TriggerCounterState>,
     pub soft_call_active: bool,
     #[serde(default)]
@@ -481,6 +485,7 @@ impl ConvertibleState {
             conversion_ratio: spec.spec.conversion.initial_ratio,
             conversion_price: spec.spec.conversion.initial_price,
             outstanding_principal: spec.spec.face_per_unit,
+            principal_schedule: Vec::new(),
             trigger_counters: Vec::new(),
             soft_call_active: false,
             reset_active: false,
@@ -849,13 +854,21 @@ fn apply_action(
     } else {
         let principal_fraction = state.outstanding_principal / spec.spec.face_per_unit;
         let mut ratio = state.conversion_ratio / principal_fraction;
-        apply_corporate_action_terms_with_spot(
+        try_apply_corporate_action_to_terms(
             spec,
             &mut state.conversion_price,
             &mut ratio,
             action,
             *prevailing_spot,
-        );
+        )
+        .map_err(|error| match error {
+            CbStateError::MissingDividendReference { date } => {
+                CbDataError::MissingObservation { date }
+            }
+            _ => CbDataError::InvalidObservation {
+                date: action.date(),
+            },
+        })?;
         state.conversion_ratio = ratio * principal_fraction;
     }
     if [
@@ -872,6 +885,62 @@ fn apply_action(
     }
     *prevailing_spot =
         prevailing_spot.map(|spot| crate::resolve::corporate_action_spot(spot, action));
+    Ok(())
+}
+
+/// Checked corporate-action failures, separate from the legacy infallible API.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum CbStateError {
+    #[error("missing positive finite cum-dividend spot for {date:?}")]
+    MissingDividendReference { date: Date },
+    #[error("non-positive or non-finite conversion terms for {date:?}")]
+    InvalidTerms { date: Date },
+    #[error("invalid corporate action for {date:?}")]
+    InvalidCorporateAction { date: Date },
+}
+
+/// Atomically adjust terms; proportional EB dividends require a known reference.
+pub fn try_apply_corporate_action_to_terms(
+    spec: &ValidatedContractSpec,
+    conversion_price: &mut f64,
+    conversion_ratio: &mut f64,
+    action: &CorporateAction,
+    cum_dividend_spot: Option<f64>,
+) -> Result<(), CbStateError> {
+    action
+        .validate()
+        .map_err(|_| CbStateError::InvalidCorporateAction {
+            date: action.date(),
+        })?;
+    let valid = |price: f64, ratio: f64| {
+        price.is_finite() && price > 0.0 && ratio.is_finite() && ratio > 0.0
+    };
+    if !valid(*conversion_price, *conversion_ratio) {
+        return Err(CbStateError::InvalidTerms {
+            date: action.date(),
+        });
+    }
+    if matches!(
+        spec.spec.instrument_class,
+        crate::contract::InstrumentClass::Exchangeable
+    ) && spec.spec.conversion.exchangeable_dividend_rule
+        == ExchangeableDividendRule::ProportionalSpot
+        && matches!(action, CorporateAction::Dividend { .. })
+        && !cum_dividend_spot.is_some_and(|spot| spot.is_finite() && spot > 0.0)
+    {
+        return Err(CbStateError::MissingDividendReference {
+            date: action.date(),
+        });
+    }
+    let (mut price, mut ratio) = (*conversion_price, *conversion_ratio);
+    apply_corporate_action_terms_with_spot(spec, &mut price, &mut ratio, action, cum_dividend_spot);
+    if !valid(price, ratio) {
+        return Err(CbStateError::InvalidTerms {
+            date: action.date(),
+        });
+    }
+    *conversion_price = price;
+    *conversion_ratio = ratio;
     Ok(())
 }
 

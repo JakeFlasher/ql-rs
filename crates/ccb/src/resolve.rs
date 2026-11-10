@@ -95,8 +95,24 @@ impl ResolvedConvertibleBond {
     /// The resolved state is anchored at the valuation date, so this helper
     /// replays only the dated conversion-term events that occur after that
     /// anchor and up to the requested date.
+    /// Legacy scalar query; proportional EB dividends without a spot reference
+    /// retain the historical K-as-spot fallback. Prefer the checked query below.
     pub fn current_conversion_price_on(&self, date: Date) -> f64 {
         conversion_terms_at(self, Some(date), true).0
+    }
+
+    /// Post-amortization principal on the open interval to the right of `time`.
+    pub fn outstanding_principal_after_events_at(&self, time: f64) -> f64 {
+        let schedule = &self.state.principal_schedule;
+        let end = schedule
+            .partition_point(|(date, _)| (*date - self.valuation_date) as f64 / 365.0 <= time);
+        end.checked_sub(1)
+            .filter(|&i| schedule[i].0 > self.valuation_date)
+            .map_or(self.state.outstanding_principal, |i| schedule[i].1)
+    }
+
+    pub fn try_current_conversion_price_on(&self, date: Date) -> Result<f64, CbResolveError> {
+        Ok(try_conversion_terms_at(self, Some(date), true)?.0)
     }
 
     pub fn conversion_settlement_date(
@@ -662,6 +678,14 @@ fn resolve_contract_inner(
     {
         capability_status.push("clean-exercise-price-accrual-approximation".into());
     }
+    let mut principal = state.outstanding_principal;
+    state.principal_schedule = future_partial_redemptions
+        .iter()
+        .map(|&(date, fraction)| {
+            principal *= 1.0 - fraction;
+            (date, principal)
+        })
+        .collect();
     Ok(ResolvedConvertibleBond {
         spec,
         calendar: calendar.clone(),
@@ -791,6 +815,11 @@ fn future_partial_redemption_fractions(
         .collect::<Result<Vec<_>, _>>()?;
     actions.retain(|(date, _)| *date > valuation_date);
     actions.sort_by_key(|(date, _)| *date);
+    if actions.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(CbContractError::UnsupportedClause(
+            "multiple partial redemptions on one adjusted date have ambiguous cash/principal semantics".into(),
+        ));
+    }
     Ok(actions)
 }
 
@@ -871,6 +900,52 @@ pub(crate) fn corporate_action_spot<T: Real>(spot: T, action: &CorporateAction) 
         }
         _ => spot,
     }
+}
+
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum CbResolveError {
+    #[error(transparent)]
+    State(#[from] crate::state::CbStateError),
+}
+
+/// Scalar future terms cannot infer an unknown future cum-dividend reference.
+/// Historical adjustments are already included in the resolved state.
+pub fn try_conversion_terms_at(
+    contract: &ResolvedConvertibleBond,
+    date: Option<Date>,
+    inclusive: bool,
+) -> Result<(f64, f64), CbResolveError> {
+    if let Some(date) = date {
+        for event in &contract.event_book.events {
+            if event.date <= contract.valuation_date
+                || event.date > date
+                || (!inclusive && event.date == date)
+            {
+                continue;
+            }
+            let action = match &event.kind {
+                EventKind::Dividend => Some(CorporateAction::Dividend {
+                    ex_date: event.date,
+                    amount_per_share: event.cash_amount,
+                    source_id: event.source_id.clone(),
+                }),
+                EventKind::CorporateAction(action) => Some(action.clone()),
+                _ => None,
+            };
+            if let Some(action) = action {
+                let mut price = contract.state.conversion_price;
+                let mut ratio = contract.state.conversion_ratio;
+                crate::state::try_apply_corporate_action_to_terms(
+                    &contract.spec,
+                    &mut price,
+                    &mut ratio,
+                    &action,
+                    None,
+                )?;
+            }
+        }
+    }
+    Ok(conversion_terms_at(contract, date, inclusive))
 }
 
 pub(crate) fn conversion_terms_at(

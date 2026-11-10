@@ -278,6 +278,9 @@ pub enum ConvertiblePositionFrontierSpec<'a> {
     DailyPriceLimits(&'a ccb::PriceLimitCbConfig),
     BpsResetTrap(&'a ccb::BpsResetTrapConfig),
     GovernanceGame(&'a ccb::CbGovernanceGameConfig),
+    ExchangeablePledge(&'a ccb::EbPledgeLockupConfig),
+    RedemptionNoticeWindow(&'a ccb::RedemptionNoticeWindowConfig),
+    EndogenousBpsReset(&'a ccb::EndogenousBpsResetConfig),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -288,6 +291,9 @@ pub struct ConvertiblePanelCalibrationSpec<'a> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConvertibleFrontierReport {
+    ExchangeablePledge(ccb::EbPledgeLockupReport),
+    RedemptionNoticeWindow(ccb::RedemptionNoticeWindowReport),
+    EndogenousBpsReset(ccb::EndogenousBpsResetReport),
     DilutionSmallBalance {
         config: ccb::DilutionSmallBalanceConfig,
         result: ccb::DilutionSmallBalanceResult,
@@ -312,6 +318,8 @@ pub enum ConvertibleFrontierStateMode {
     ExactTriggerState,
     ExchangeableCountClosure,
     ExactGovernanceState,
+    ExactPledgeState,
+    ExactNoticeState,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -323,6 +331,20 @@ pub struct ConvertibleFrontierComparison {
     pub signed_cash_basis: f64,
     /// Baseline minus canonical: model/credit basis, not the feature's effect.
     pub baseline_vs_canonical_cash_basis: f64,
+}
+
+impl ConvertibleFrontierComparison {
+    pub fn feature_price(&self) -> f64 {
+        self.feature_unit_cash
+    }
+
+    pub fn matched_baseline_price(&self) -> f64 {
+        self.baseline_unit_cash
+    }
+
+    pub fn feature_uplift_per_unit(&self) -> f64 {
+        self.feature_unit_cash - self.baseline_unit_cash
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -380,6 +402,30 @@ fn evaluate_frontier(
     let market = position.market;
     let mut state_mode = frontier_state_mode(contract);
     let (engine, report) = match spec {
+        S::ExchangeablePledge(config) => {
+            state_mode = ConvertibleFrontierStateMode::ExactPledgeState;
+            (
+                "ExchangeablePledge",
+                ccb::price_eb_with_pledge_and_lockup(contract, market, config)
+                    .map(R::ExchangeablePledge),
+            )
+        }
+        S::RedemptionNoticeWindow(config) => {
+            state_mode = ConvertibleFrontierStateMode::ExactNoticeState;
+            (
+                "RedemptionNoticeWindow",
+                ccb::evaluate_cb_redemption_notice_window(contract, market, config)
+                    .map(R::RedemptionNoticeWindow),
+            )
+        }
+        S::EndogenousBpsReset(config) => {
+            state_mode = ConvertibleFrontierStateMode::ExactGovernanceState;
+            (
+                "EndogenousBpsReset",
+                ccb::evaluate_endogenous_bps_reset_equilibrium(contract, market, config)
+                    .map(R::EndogenousBpsReset),
+            )
+        }
         S::DilutionSmallBalance(config) => (
             "DilutionSmallBalance",
             ccb::price_cb_with_dilution_and_small_balance_call(contract, market, config).map(
@@ -436,6 +482,22 @@ fn evaluate_frontier(
         }
     };
     let prices = match &report {
+        Ok(R::ExchangeablePledge(result)) => Some((
+            "unsecured EB; matched pledge/default tree",
+            result.pledge_protected_price,
+            result.unsecured_eb_price,
+        )),
+        Ok(R::RedemptionNoticeWindow(result)) => Some((
+            "immediate delivery, no supply impact; matched notice tree",
+            result.irrevocable_notice_price,
+            result.irrevocable_notice_price - result.t1_delivery_execution_value
+                + result.supply_impact_haircut,
+        )),
+        Ok(R::EndogenousBpsReset(result)) => Some((
+            "no discretionary reset; matched governance game",
+            result.equilibrium_cb_price,
+            result.no_reset_cb_price,
+        )),
         Ok(R::DilutionSmallBalance { result, .. }) => Some((
             "undiluted, no small-balance call; matched TF grid",
             result.diluted_cb_price,

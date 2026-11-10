@@ -1624,6 +1624,77 @@ impl ConvertibleMarketSnapshot {
             .map_or(0.0, |curve| curve.hazard_rate(time))
     }
 
+    /// Exact right-pillar hazard overlap, including the flat tail.
+    pub fn average_hazard_rate(&self, t_left: f64, t_right: f64) -> f64 {
+        if !t_left.is_finite() || !t_right.is_finite() {
+            return f64::NAN;
+        }
+        if t_right <= t_left + 1e-12 {
+            return self.hazard_rate(0.5 * (t_left + t_right));
+        }
+        let Some(curve) = &self.credit_curve else {
+            return 0.0;
+        };
+        let mut left = t_left;
+        let mut integral = 0.0;
+        for (&right, &hazard) in curve.pillar_times.iter().zip(&curve.hazard_rates) {
+            let end = right.min(t_right);
+            if end > left {
+                integral += (end - left) * hazard;
+                left = end;
+            }
+            if left >= t_right {
+                break;
+            }
+        }
+        integral += (t_right - left) * curve.hazard_rates.last().copied().unwrap_or(0.0);
+        integral / (t_right - t_left)
+    }
+
+    /// Exact piecewise-linear borrow integral. Invalid/extrapolated queries
+    /// remain nonfinite rather than silently substituting zero carry.
+    pub fn average_borrow_rate(&self, t_left: f64, t_right: f64) -> f64 {
+        if !t_left.is_finite() || !t_right.is_finite() {
+            return f64::NAN;
+        }
+        if t_right <= t_left + 1e-12 {
+            return self
+                .borrow_rate(0.5 * (t_left + t_right))
+                .unwrap_or(f64::NAN);
+        }
+        let Some(curve) = &self.borrow_curve else {
+            return 0.0;
+        };
+        let mut left = t_left;
+        let mut integral = 0.0;
+        for right in curve
+            .times
+            .iter()
+            .copied()
+            .filter(|&t| t > t_left && t < t_right)
+            .chain(std::iter::once(t_right))
+        {
+            integral += (right - left) * self.borrow_rate(0.5 * (left + right)).unwrap_or(f64::NAN);
+            left = right;
+        }
+        integral / (t_right - t_left)
+    }
+
+    /// Numerical coefficient knots, never additional legal/session dates.
+    pub fn curve_knot_times(&self, maturity: f64) -> Vec<f64> {
+        let mut times = Vec::new();
+        if let Some(curve) = &self.credit_curve {
+            times.extend(curve.pillar_times.iter().copied());
+        }
+        if let Some(curve) = &self.borrow_curve {
+            times.extend(curve.times.iter().copied());
+        }
+        times.retain(|t| t.is_finite() && *t > 0.0 && *t < maturity);
+        times.sort_by(f64::total_cmp);
+        times.dedup();
+        times
+    }
+
     /// Borrow carry for equity drift.  A missing borrow curve is explicitly
     /// equivalent to zero carry so legacy pricing fixtures remain unchanged.
     pub fn borrow_rate(&self, time: f64) -> Result<f64, CbMarketError> {

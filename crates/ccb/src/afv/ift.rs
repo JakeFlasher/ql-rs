@@ -57,17 +57,43 @@ fn vol_seed(value: f64, derivative: f64) -> Jet {
 }
 
 impl Smile {
-    fn prepare(smile: &crate::market::EquityVolSmileSource, parallel_vega: bool) -> Self {
+    fn prepare(
+        smile: &crate::market::EquityVolSmileSource,
+        parallel_vega: bool,
+        origin: Option<&crate::market::EquityVolSmileSource>,
+        shift: f64,
+    ) -> Self {
         use crate::market::EquityVolSmileSource;
         let seed = f64::from(parallel_vega);
         // Direction of with_parallel_vol_shift. At a clipping boundary use
         // the admissible upward tangent, not an inactive flat-field bump.
         match smile {
-            EquityVolSmileSource::Flat(v) => Self::Flat(vol_seed(*v, seed)),
+            EquityVolSmileSource::Flat(v) => {
+                let active = match origin {
+                    Some(EquityVolSmileSource::Flat(v0)) => v0 + shift >= 0.0,
+                    _ => true,
+                };
+                Self::Flat(vol_seed(*v, seed * f64::from(active)))
+            }
             EquityVolSmileSource::Svi(s) => Self::Svi(ql_vol::AdSviSmile {
                 forward: c(s.forward),
                 expiry: c(s.expiry),
-                a: vol_seed(s.a, seed * 2.0 * s.vol(s.forward) * s.expiry),
+                a: vol_seed(
+                    s.a,
+                    seed * match origin {
+                        Some(EquityVolSmileSource::Svi(s0)) => {
+                            let atm = s0.vol(s0.forward);
+                            let shifted = (atm + shift).max(0.0);
+                            let minimum = -s0.b * s0.sigma * (1.0 - s0.rho * s0.rho).sqrt();
+                            if s0.a + (shifted * shifted - atm * atm) * s0.expiry >= minimum {
+                                2.0 * shifted * s0.expiry
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => 2.0 * s.vol(s.forward) * s.expiry,
+                    },
+                ),
                 b: c(s.b),
                 rho: c(s.rho),
                 m: c(s.m),
@@ -80,10 +106,17 @@ impl Smile {
                     expiry: c(s.expiry),
                     alpha: vol_seed(
                         s.alpha,
-                        if atm >= 1e-8 {
-                            seed * s.alpha / atm
-                        } else {
-                            0.0
+                        seed * match origin {
+                            Some(EquityVolSmileSource::Sabr(s0)) => {
+                                let atm0 = s0.vol(s0.forward);
+                                if atm0 + shift >= 1e-8 {
+                                    s0.alpha / atm0.max(1e-8)
+                                } else {
+                                    0.0
+                                }
+                            }
+                            _ if atm >= 1e-8 => s.alpha / atm,
+                            _ => 0.0,
                         },
                     ),
                     beta: c(s.beta),
@@ -135,6 +168,7 @@ pub(super) struct Model<'a> {
 }
 
 impl<'a> Model<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         contract: &'a ResolvedConvertibleBond,
         market: &'a ConvertibleMarketSnapshot,
@@ -143,6 +177,7 @@ impl<'a> Model<'a> {
         effective_spot: f64,
         node_local: bool,
         parallel_smile_vega: bool,
+        vega_origin: Option<&ConvertibleMarketSnapshot>,
     ) -> Self {
         Self {
             contract,
@@ -155,7 +190,19 @@ impl<'a> Model<'a> {
                 .equity_smile
                 .as_ref()
                 .filter(|_| config.use_volatility_smile)
-                .map(|smile| Smile::prepare(smile, parallel_smile_vega)),
+                .map(|smile| {
+                    Smile::prepare(
+                        smile,
+                        parallel_smile_vega,
+                        vega_origin.and_then(|m| m.equity_smile.as_ref()),
+                        vega_origin.map_or(0.0, |m| {
+                            base_sigma
+                                - m.equity_surface
+                                    .as_ref()
+                                    .map_or(base_sigma, |s| s.flat_volatility)
+                        }),
+                    )
+                }),
         }
     }
 
@@ -668,6 +715,7 @@ impl Tangents {
         borrow: f64,
         hazard: f64,
         ratio: f64,
+        principal: f64,
         values: &[f64],
         bonds: &[f64],
         next: &[f64],
@@ -708,7 +756,7 @@ impl Tangents {
             .equity_loss
             .clamp(0.0, 1.0);
         let policy = model.contract.spec.spec.default_terms.policy;
-        let cash = model.recovery() * model.contract.state.outstanding_principal;
+        let cash = model.recovery() * principal;
         let constant_coeffs = if model.node_local {
             None
         } else {
@@ -782,6 +830,26 @@ impl Tangents {
                 constant_coeffs.expect("constant AFV coefficients")
             };
             if i == 0 || i + 1 == m {
+                if i == 0 && model.config.boundary_policy == AfvBoundaryPolicy::Asymptotic {
+                    let decay = (-discount * dt).exp();
+                    let (annuity, derivative) = recovery_annuity(discount.val, dt);
+                    let annuity = Jet {
+                        val: annuity,
+                        d: discount.d.map(|x| x * derivative),
+                    };
+                    let source = g * annuity;
+                    let bond_source = gb * annuity;
+                    for j in 0..5 {
+                        self.rhs_v[i][j] =
+                            decay.val * self.old_v[i][j] + decay.d[j] * values[i] + source.d[j];
+                    }
+                    for (j, lane) in BOND_LANES.iter().copied().enumerate() {
+                        self.rhs_b[i][j] = decay.val * self.old_b[i][j]
+                            + decay.d[lane] * bonds[i]
+                            + bond_source.d[lane];
+                    }
+                    continue;
+                }
                 let (_, diagonal, _, weight) = boundary_row(
                     model.config.boundary_policy,
                     i == 0,

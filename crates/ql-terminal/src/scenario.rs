@@ -87,6 +87,63 @@ pub struct ConvertibleDeskSnapshot {
 }
 
 impl ConvertibleDeskSnapshot {
+    pub(crate) fn set_frontier_analysis(
+        &mut self,
+        analysis: std::sync::Arc<ql_portfolio::ConvertibleBookFrontierValuation>,
+    ) {
+        if let Some(calibration) = &analysis.calibration {
+            self.calibration_rank = Some(calibration.report.data_jacobian_rank);
+            self.calibration_converged = Some(calibration.report.converged);
+            self.risk_method = format!("same-model bump; panel {}", calibration.quote_risk_status);
+        }
+        let mut bases = Vec::new();
+        let mut actions = Vec::new();
+        for (i, frontier) in analysis.frontier.iter().enumerate() {
+            let Some(frontier) = frontier else { continue };
+            if let Some(c) = &frontier.comparison {
+                bases.push(format!(
+                    "position {i} {}: {:+.6} {:?} vs {}; {:?}",
+                    frontier.engine,
+                    c.signed_cash_basis,
+                    self.currency,
+                    c.baseline,
+                    frontier.state_mode
+                ));
+            } else if let Err(reason) = &frontier.report {
+                bases.push(format!(
+                    "position {i} {} unavailable: {reason}",
+                    frontier.engine
+                ));
+            }
+            if let Ok(ql_portfolio::ConvertibleFrontierReport::GovernanceGame {
+                config,
+                result,
+                reference,
+            }) = &frontier.report
+            {
+                if let Err(reason) = reference {
+                    bases.push(format!(
+                        "position {i} governance reference unavailable: {reason}"
+                    ));
+                }
+                actions.push(format!("position {i}: issuer {:?}, holder {:?}; EGM {}; waiver {:?}; {:?}; bounded exact grid",
+                    result.initial_issuer_action, result.initial_holder_action,
+                    result.egm_reset_approved_at_spot, result.optimal_waiver_days_at_spot, config.issuer_objective));
+            }
+            if let Ok(ql_portfolio::ConvertibleFrontierReport::EndogenousBpsReset(result)) =
+                &frontier.report
+            {
+                actions.push(format!("position {i}: issuer {:?}, holder {:?}; EGM {}; BPS floor {:.6}; reset probability {:.6}",
+                    result.initial_issuer_action, result.initial_holder_action,
+                    result.egm_reset_approved_at_spot, result.initial_statutory_floor,
+                    result.reset_approval_probability));
+            }
+        }
+        self.structural_comparison_basis = (!bases.is_empty()).then(|| bases.join("; "));
+        self.governance_action = (!actions.is_empty()).then(|| actions.join("; "));
+        self.frontier_analysis = Some(analysis);
+    }
+
     pub fn new(
         as_of: ql_time::Date,
         scenario: ScenarioKind,

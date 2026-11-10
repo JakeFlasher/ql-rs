@@ -25,7 +25,9 @@ pub struct DoubleHestonKernelSlvReport<T: Real = f64> {
     pub fast_integrated_var_mean: T,
     pub slow_integrated_var_mean: T,
     pub total_integrated_var_mean: T,
+    /// Log-return variance, including stochastic-variance and correlation terms.
     pub cumulant_c2_variance: T,
+    /// Excess fourth log-return cumulant, mu4 - 3 * mu2^2 (not kurtosis).
     pub cumulant_c4_fourth: T,
     pub double_heston_atm_vol: T,
     pub double_heston_atm_skew: T,
@@ -34,18 +36,86 @@ pub struct DoubleHestonKernelSlvReport<T: Real = f64> {
     pub slv_reconstructed_local_vol: T,
     pub gyongy_reconstruction_error: T,
 }
+// Log-return CGF: K(z,t) = A(z,t) + v0 D(z,t), with
+// D' = (z²-z)/2 + (rho*sigma*z-kappa)D + sigma² D²/2, A'=kappa*theta*D.
+// Propagate ordinary z coefficients through degree four; cumulants are n! K_n.
+// RK4 avoids singular closed-form cancellations at kappa = 0.
+fn heston_log_cumulants<T: Real>(v: T, k: T, theta: T, sigma: T, rho: T, t: T) -> (T, T) {
+    let stiffness = k.val() * t.val();
+    assert!(
+        stiffness.is_finite() && stiffness <= 512.0,
+        "Heston cumulant time scale too large"
+    );
+    let steps = 256_usize.max((stiffness * 32.0).ceil() as usize);
+    let dt = t / steps as f64;
+    let rhs = |state: [T; 8]| -> [T; 8] {
+        let mut out = [T::zero(); 8];
+        for n in 0..4 {
+            out[n] = -k * state[n];
+            if n == 0 {
+                out[n] -= T::from_f64(0.5);
+            }
+            if n == 1 {
+                out[n] += T::from_f64(0.5);
+            }
+            if n > 0 {
+                out[n] += rho * sigma * state[n - 1];
+                for j in 0..n {
+                    out[n] += sigma * sigma * state[j] * state[n - 1 - j] * 0.5;
+                }
+            }
+            out[n + 4] = k * theta * state[n];
+        }
+        out
+    };
+    let mut state = [T::zero(); 8];
+    for _ in 0..steps {
+        let a = rhs(state);
+        let b = rhs(std::array::from_fn(|i| state[i] + dt * a[i] * 0.5));
+        let c = rhs(std::array::from_fn(|i| state[i] + dt * b[i] * 0.5));
+        let d = rhs(std::array::from_fn(|i| state[i] + dt * c[i]));
+        for i in 0..8 {
+            state[i] += dt * (a[i] + b[i] * 2.0 + c[i] * 2.0 + d[i]) / 6.0;
+        }
+    }
+    (
+        (state[5] + v * state[1]) * 2.0,
+        (state[7] + v * state[3]) * 24.0,
+    )
+}
+
 pub fn evaluate_double_heston_cumulants_and_kernel_slv<T: Real>(
     s: &DoubleHestonKernelSlvSpec<T>,
 ) -> DoubleHestonKernelSlvReport<T> {
-    let t = s.maturity.max_val(T::from_f64(1e-8));
+    assert!(
+        [
+            s.maturity, s.v1_0, s.kappa1, s.theta1, s.sigma1, s.v2_0, s.kappa2, s.theta2, s.sigma2
+        ]
+        .iter()
+        .all(|x| x.val().is_finite() && x.val() >= 0.0),
+        "finite nonnegative Heston time and variance parameters required"
+    );
+    assert!(
+        [s.rho1, s.rho2]
+            .iter()
+            .all(|x| (-1.0..=1.0).contains(&x.val())),
+        "invalid Heston correlation"
+    );
+    let t = s.maturity;
     let e1 = (-s.kappa1 * t).exp();
     let e2 = (-s.kappa2 * t).exp();
-    let m1 =
-        s.theta1 * t + (s.v1_0 - s.theta1) * (T::one() - e1) / s.kappa1.max_val(T::from_f64(1e-8));
-    let m2 =
-        s.theta2 * t + (s.v2_0 - s.theta2) * (T::one() - e2) / s.kappa2.max_val(T::from_f64(1e-8));
+    let m1 = s.theta1 * t
+        + (s.v1_0 - s.theta1) * t * crate::short_rate::decay_integral_ratio(s.kappa1 * t);
+    let m2 = s.theta2 * t
+        + (s.v2_0 - s.theta2) * t * crate::short_rate::decay_integral_ratio(s.kappa2 * t);
+    let (c21, c41) = heston_log_cumulants(s.v1_0, s.kappa1, s.theta1, s.sigma1, s.rho1, t);
+    let (c22, c42) = heston_log_cumulants(s.v2_0, s.kappa2, s.theta2, s.sigma2, s.rho2, t);
     let term = m1 + m2;
-    let vol = (term / t).max_val(T::from_f64(1e-12)).sqrt();
+    let vol = if t.val() == 0.0 {
+        (s.v1_0 + s.v2_0).max_val(T::from_f64(1e-12)).sqrt()
+    } else {
+        (term / t).max_val(T::from_f64(1e-12)).sqrt()
+    };
     let csv = |v: T, k: T, th: T, sig: T, rho: T, e: T| {
         rho * sig / k.max_val(T::from_f64(1e-8)).powf(2.0)
             * (th
@@ -115,8 +185,8 @@ pub fn evaluate_double_heston_cumulants_and_kernel_slv<T: Real>(
         fast_integrated_var_mean: m1,
         slow_integrated_var_mean: m2,
         total_integrated_var_mean: term,
-        cumulant_c2_variance: term,
-        cumulant_c4_fourth: T::from_f64(3.0) * term * term,
+        cumulant_c2_variance: c21 + c22,
+        cumulant_c4_fourth: c41 + c42,
         double_heston_atm_vol: vol,
         double_heston_atm_skew: skew,
         nadaraya_watson_conditional_var: cond,

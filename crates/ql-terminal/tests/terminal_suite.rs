@@ -571,3 +571,82 @@ fn frontier_book_installer_populates_calibration_structural_and_governance_detai
     desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
     assert!(desk.convertible_desk_snapshot().is_none());
 }
+
+#[test]
+fn workstation_wave5_frontiers_preserve_typed_reports_and_scenario_invalidation() {
+    use ql_portfolio::*;
+    let mut terms = frontier_fixture::spec(100.0);
+    terms.maturity_date = frontier_fixture::d(1, 10);
+    terms.conversion.window_end = terms.maturity_date;
+    let cb = frontier_fixture::resolve(terms.clone());
+    terms.instrument_class = ccb::InstrumentClass::Exchangeable;
+    let eb = frontier_fixture::resolve(terms);
+    let market = frontier_fixture::market(8.0, 0.15, 0.02, 0.01, 0.1);
+    let pledge = ccb::EbPledgeLockupConfig {
+        lattice_steps: 4,
+        ..Default::default()
+    };
+    let notice = ccb::RedemptionNoticeWindowConfig {
+        notice_trade_sessions: 0,
+        notice_conversion_sessions: 2,
+        payment_settlement_sessions: 1,
+        redemption_cash_override: Some(100.0),
+        ..Default::default()
+    };
+    let reset = ccb::EndogenousBpsResetConfig {
+        initial_close_history: vec![8.0; 20],
+        ..Default::default()
+    };
+    let request = ccb::CbPricingRequest {
+        model: ccb::CbModel::TfLattice(ccb::TfLatticeConfig {
+            include_convergence: false,
+            steps_per_year: 80,
+            enable_extended_clauses: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let positions = [
+        ResolvedConvertiblePosition::new(&eb, &market, request.clone(), 200.0),
+        ResolvedConvertiblePosition::new(&cb, &market, request.clone(), -100.0),
+        ResolvedConvertiblePosition::new(&cb, &market, request, 100.0),
+    ];
+    let mut desk = ql_terminal::DeskWorkstation::new();
+    let analysis = desk
+        .install_convertible_book_with_frontier(
+            &positions,
+            &[
+                Some(ConvertiblePositionFrontierSpec::ExchangeablePledge(&pledge)),
+                Some(ConvertiblePositionFrontierSpec::RedemptionNoticeWindow(
+                    &notice,
+                )),
+                Some(ConvertiblePositionFrontierSpec::EndogenousBpsReset(&reset)),
+            ],
+            None,
+        )
+        .unwrap();
+    for f in &analysis.frontier {
+        assert!(f.as_ref().unwrap().report.is_ok());
+    }
+    let snapshot = desk.convertible_desk_snapshot().unwrap();
+    assert_eq!(snapshot.frontier_analysis.as_deref(), Some(&analysis));
+    assert_eq!(snapshot.total_cash_pv, analysis.book.total_cash_pv);
+    let labels = snapshot.structural_comparison_basis.as_ref().unwrap();
+    for label in [
+        "ExchangeablePledge",
+        "RedemptionNoticeWindow",
+        "EndogenousBpsReset",
+        "matched",
+    ] {
+        assert!(labels.contains(label), "{labels}");
+    }
+    assert!(
+        snapshot
+            .governance_action
+            .as_ref()
+            .unwrap()
+            .contains("BPS floor")
+    );
+    desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+    assert!(desk.convertible_desk_snapshot().is_none());
+}

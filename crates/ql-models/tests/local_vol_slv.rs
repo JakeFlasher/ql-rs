@@ -225,3 +225,195 @@ fn slv_calibration_uses_both_addressed_factors() {
         assert!((leverage - expected).abs() < 1e-12);
     }
 }
+
+mod double_heston_cumulants {
+    use ql_ad::{Dual, Dual2, Real};
+    use ql_models::{
+        Complex, DoubleHestonKernelSlvSpec, HestonParams,
+        evaluate_double_heston_cumulants_and_kernel_slv as evaluate,
+    };
+
+    fn spec<T: Real>(a: [T; 5], b: [T; 5], t: f64) -> DoubleHestonKernelSlvSpec<T> {
+        DoubleHestonKernelSlvSpec {
+            spot: T::from_f64(100.0),
+            strike: T::from_f64(100.0),
+            maturity: T::from_f64(t),
+            risk_free_rate: T::from_f64(0.03),
+            dividend_yield: T::zero(),
+            v1_0: a[0],
+            kappa1: a[1],
+            theta1: a[2],
+            sigma1: a[3],
+            rho1: a[4],
+            v2_0: b[0],
+            kappa2: b[1],
+            theta2: b[2],
+            sigma2: b[3],
+            rho2: b[4],
+            target_dupire_local_vol: T::from_f64(0.2),
+        }
+    }
+
+    #[test]
+    fn gaussian_limit_and_non_gaussian_closed_form() {
+        let zero = [0.0; 5];
+        for k in [0.0, 1e-10, 1.5] {
+            let report = evaluate(&spec(
+                [0.04, k, 0.06, 0.0, -0.7],
+                [0.02, 0.8, 0.03, 0.0, 0.3],
+                1.0,
+            ));
+            let b = if k == 0.0 { 1.0 } else { -(-k).exp_m1() / k };
+            let variance = 0.06 - 0.02 * b + 0.03 + 0.01 * (-0.8_f64).exp_m1() / 0.8;
+            assert_eq!(report.cumulant_c4_fourth, 0.0);
+            assert!((report.cumulant_c2_variance - variance).abs() < 1e-11);
+            assert!((report.total_integrated_var_mean - variance).abs() < 1e-15);
+        }
+        // kappa=rho=0: K_I(w)=v0*sqrt(2w)/sigma*tan(sigma*t*sqrt(w/2)).
+        // Substitute w=(z²-z)/2 to obtain the log-return cumulants.
+        for (v, sigma, t) in [(0.04_f64, 0.3_f64, 1.0_f64), (0.09, 0.6, 2.0)] {
+            let report = evaluate(&spec([v, 0.0, 0.1, sigma, 0.0], zero, t));
+            let c2 = v * (t + sigma.powi(2) * t.powi(3) / 12.0);
+            let c4 = v
+                * (sigma.powi(2) * t.powi(3)
+                    + 0.3 * sigma.powi(4) * t.powi(5)
+                    + 17.0 * sigma.powi(6) * t.powi(7) / 1680.0);
+            assert!((report.cumulant_c2_variance - c2).abs() < 1e-11);
+            assert!((report.cumulant_c4_fourth - c4).abs() < 1e-10);
+            assert!(report.cumulant_c4_fourth > 0.0);
+        }
+    }
+
+    #[test]
+    fn correlated_cumulants_match_closed_characteristic_function() {
+        for factor in [
+            [0.04, 1.2, 0.05, 0.3, -0.7],
+            [0.02, 0.4, 0.03, 0.2, 0.3],
+            [0.09, 2.5, 0.02, 0.6, 0.8],
+        ] {
+            let model = HestonParams {
+                v0: Dual2::<1>::from_value(factor[0]),
+                kappa: Dual2::from_value(factor[1]),
+                theta: Dual2::from_value(factor[2]),
+                sigma_v: Dual2::from_value(factor[3]),
+                rho: Dual2::from_value(factor[4]),
+            };
+            for t in [0.25, 2.0, 6.0] {
+                let report = evaluate(&spec(factor, [0.0; 5], t));
+                // Re log(phi(u)) = -c2*u²/2 + c4*u⁴/24 + ... .
+                // Differentiate twice with AD before differencing to avoid h^-4 cancellation.
+                let curvature = |u| {
+                    model
+                        .char_func_unit_spot(
+                            Complex::from_real(Dual2::variable(u, 0)),
+                            Dual2::zero(),
+                            Dual2::zero(),
+                            Dual2::from_value(t),
+                        )
+                        .ln()
+                        .re
+                        .d2[0][0]
+                };
+                let at_zero = curvature(0.0);
+                assert!((report.cumulant_c2_variance + at_zero).abs() < 1e-9);
+                let fourth = |h: f64| 2.0 * (curvature(h) - at_zero) / h.powi(2);
+                let expected = (4.0 * fourth(0.01) - fourth(0.02)) / 3.0;
+                assert!(
+                    (report.cumulant_c4_fourth - expected).abs() < 1e-9,
+                    "{factor:?}, t={t}: {} vs {expected}",
+                    report.cumulant_c4_fourth
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_mean_reversion_cumulants_retain_ad_limits() {
+        let at_kappa = |k| {
+            evaluate(&spec(
+                [
+                    Dual::from_value(0.04),
+                    k,
+                    Dual::from_value(0.05),
+                    Dual::from_value(0.3),
+                    Dual::from_value(-0.7),
+                ],
+                [Dual::<1>::zero(); 5],
+                2.0,
+            ))
+        };
+        let zero = at_kappa(Dual::variable(0.0, 0));
+        let near = at_kappa(Dual::variable(1e-10, 0));
+        let h = 1e-5;
+        let one = at_kappa(Dual::from_value(h));
+        let two = at_kappa(Dual::from_value(2.0 * h));
+        for (a, b, c, d) in [
+            (
+                zero.cumulant_c2_variance,
+                near.cumulant_c2_variance,
+                one.cumulant_c2_variance,
+                two.cumulant_c2_variance,
+            ),
+            (
+                zero.cumulant_c4_fourth,
+                near.cumulant_c4_fourth,
+                one.cumulant_c4_fourth,
+                two.cumulant_c4_fourth,
+            ),
+        ] {
+            let fd = (-3.0 * a.val + 4.0 * c.val - d.val) / (2.0 * h);
+            assert!((a.d[0] - fd).abs() < 1e-8);
+            assert!((a.val - b.val).abs() < 1e-10);
+            assert!((a.d[0] - b.d[0]).abs() < 1e-10);
+        }
+        let expired = evaluate(&spec([0.04, 0.0, 0.05, 0.3, -0.7], [0.0; 5], 0.0));
+        assert_eq!(expired.cumulant_c2_variance, 0.0);
+        assert_eq!(expired.cumulant_c4_fourth, 0.0);
+    }
+
+    #[test]
+    fn independent_factor_additivity_swap_and_ad() {
+        let a = [0.04, 1.2, 0.05, 0.3, -0.7];
+        let b = [0.02, 0.4, 0.03, 0.2, 0.3];
+        let zero = [0.0; 5];
+        let combined = evaluate(&spec(a, b, 2.0));
+        let swapped = evaluate(&spec(b, a, 2.0));
+        let first = evaluate(&spec(a, zero, 2.0));
+        let second = evaluate(&spec(zero, b, 2.0));
+        assert!(first.cumulant_c4_fourth > 0.0 && second.cumulant_c4_fourth > 0.0);
+        assert_eq!(
+            combined.cumulant_c2_variance,
+            first.cumulant_c2_variance + second.cumulant_c2_variance
+        );
+        assert_eq!(
+            combined.cumulant_c4_fourth,
+            first.cumulant_c4_fourth + second.cumulant_c4_fourth
+        );
+        assert_eq!(combined.cumulant_c4_fourth, swapped.cumulant_c4_fourth);
+        let mut ad_spec = spec(
+            std::array::from_fn(|i| Dual::<6>::variable(a[i], i)),
+            b.map(Dual::from_value),
+            2.0,
+        );
+        ad_spec.maturity = Dual::variable(2.0, 5);
+        let ad = evaluate(&ad_spec);
+        assert!((ad.cumulant_c4_fourth.val - combined.cumulant_c4_fourth).abs() < 1e-14);
+        for i in 0..6 {
+            let mut up = a;
+            let mut down = a;
+            let mut dt = 0.0;
+            if i < 5 {
+                up[i] += 1e-6;
+                down[i] -= 1e-6;
+            } else {
+                dt = 1e-6;
+            }
+            let upper = evaluate(&spec(up, b, 2.0 + dt));
+            let lower = evaluate(&spec(down, b, 2.0 - dt));
+            let fd2 = (upper.cumulant_c2_variance - lower.cumulant_c2_variance) / 2e-6;
+            let fd4 = (upper.cumulant_c4_fourth - lower.cumulant_c4_fourth) / 2e-6;
+            assert!((ad.cumulant_c2_variance.d[i] - fd2).abs() < 1e-8);
+            assert!((ad.cumulant_c4_fourth.d[i] - fd4).abs() < 1e-8);
+        }
+    }
+}

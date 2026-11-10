@@ -1,10 +1,14 @@
-//! Deterministic ASCOT pricing with equity-linked Cox default intensities.
+//! Lattice and prepared three-factor surface ASCOT exposure/XVA engines.
 //!
-//! The equity follows GBM; issuer default terminates the CB at recovery of par
+//! In the legacy lattice the equity follows GBM; issuer default terminates the CB at recovery of par
 //! and the ASCOT at zero. Cashflows snap to the nearest grid date; exercise
 //! windows are observed on grid dates. Notice periods, rolling triggers, resets,
 //! discrete dividends and settlement lags must not be flattened into these views.
 
+use ccb::{
+    HybridCbChebyshevSurface, HybridCbConditionalState, HybridCbEventSide, HybridCbPathPoint,
+    PreparedHybridCbModel,
+};
 use ql_curves::{DiscountCurve, YieldTermStructure};
 use ql_math::{PhiloxRng, brent_solve, norm_cdf};
 
@@ -14,6 +18,8 @@ pub enum AscotXvaError {
     InvalidInput(&'static str),
     #[error("ASCOT numerical failure: {0}")]
     Numerical(&'static str),
+    #[error("hybrid ASCOT: {0}")]
+    Hybrid(#[from] ccb::CbPricingError),
 }
 
 /// Immediate exercise at a dirty cash price, in currency per bond.
@@ -59,7 +65,7 @@ pub struct AscotMarketSnapshot<'a> {
     pub issuer_wwr_elasticity: f64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AscotXvaConfig {
     /// Non-negative face notional. All report values except carry are currency amounts.
     pub notional: f64,
@@ -1077,4 +1083,639 @@ pub fn evaluate_convertible_ascot_xva_with_options(
         fva_standard_error: fva_se,
         combined_cost_standard_error: combined_se,
     })
+}
+
+/// Strict by default. Clamping is an explicit approximation, counted per query;
+/// it never invokes a pricing engine or extrapolates a tensor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HybridAscotDomainPolicy {
+    #[default]
+    Reject,
+    Clamp,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HybridSurfaceAscotXvaConfig {
+    /// `lattice_steps` is unused. The floor uses the surface's cash/recovery
+    /// convention; nonzero asset-swap spreads are not supported.
+    pub xva: AscotXvaConfig,
+    /// Schedules are indexed by surface horizon, including zero and maturity.
+    pub strike_convention: AscotStrikeConvention,
+    pub training_paths: usize,
+    pub evaluation_paths: usize,
+    pub seed: u64,
+    pub domain_policy: HybridAscotDomainPolicy,
+}
+
+impl Default for HybridSurfaceAscotXvaConfig {
+    fn default() -> Self {
+        Self {
+            xva: AscotXvaConfig::default(),
+            strike_convention: AscotStrikeConvention::default(),
+            training_paths: 1024,
+            evaluation_paths: 1024,
+            seed: 0x4153_434f_5435,
+            domain_policy: HybridAscotDomainPolicy::Reject,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertibleHybridSurfaceAscotXvaReport {
+    pub horizon_times: Vec<f64>,
+    /// Post-settlement exposure, with issuer default represented by absorbing
+    /// zero mass. Counterparty/own survival is reserved for the XVA integrals.
+    pub expected_exposure_profile: Vec<f64>,
+    /// A prepaid long ASCOT has no negative close-out exposure.
+    pub expected_negative_exposure_profile: Vec<f64>,
+    pub pfe_95_profile: Vec<f64>,
+    pub ascot_option_value: f64,
+    pub peak_epe: f64,
+    /// Left-horizon exposures, integrating issuer survival within each interval.
+    pub time_weighted_epe: f64,
+    pub cva: f64,
+    pub dva: f64,
+    pub fva: f64,
+    /// Combined V/F queries across training and independent evaluation paths.
+    pub surface_queries: usize,
+    pub out_of_domain_count: usize,
+}
+
+/// Default one-face-unit prepaid long ASCOT. Use the configured entry point for
+/// contractual recall schedules, counterparty credit, funding and path counts.
+pub fn evaluate_convertible_ascot_xva_with_hybrid_surface(
+    spec: &ConvertibleAscotXvaSpec<'_>,
+    prepared: &PreparedHybridCbModel,
+    surface: &HybridCbChebyshevSurface,
+) -> Result<ConvertibleHybridSurfaceAscotXvaReport, AscotXvaError> {
+    evaluate_convertible_ascot_xva_with_hybrid_surface_config(
+        spec,
+        prepared,
+        surface,
+        &HybridSurfaceAscotXvaConfig {
+            xva: AscotXvaConfig {
+                notional: spec.face_value,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+}
+
+fn surface_strike(
+    spec: &ConvertibleAscotXvaSpec<'_>,
+    config: &HybridSurfaceAscotXvaConfig,
+    index: usize,
+    time: f64,
+    floor: f64,
+) -> f64 {
+    match &config.strike_convention {
+        AscotStrikeConvention::ModeledFloorPlusFee => {
+            floor + spec.face_value * config.xva.recall_penalty_bps * 1e-4
+        }
+        AscotStrikeConvention::DirtyStrikeSchedule(values) => values[index],
+        AscotStrikeConvention::ParAccruedFunding {
+            accrued_cash_by_step,
+            recall_spread_bps,
+        } => {
+            spec.face_value
+                + accrued_cash_by_step[index]
+                + spec.face_value * recall_spread_bps * 1e-4 * (spec.maturity - time)
+        }
+    }
+}
+
+fn validate_surface_ascot(
+    spec: &ConvertibleAscotXvaSpec<'_>,
+    prepared: &PreparedHybridCbModel,
+    surface: &HybridCbChebyshevSurface,
+    config: &HybridSurfaceAscotXvaConfig,
+) -> Result<Vec<usize>, AscotXvaError> {
+    use AscotXvaError::InvalidInput;
+    let xva = &config.xva;
+    let slices = surface.slices();
+    if slices.len() < 2
+        || slices[0].value.horizon_time() != 0.0
+        || slices.last().unwrap().value.horizon_time() != spec.maturity
+        || prepared.times().last().copied() != Some(spec.maturity)
+        || !spec.maturity.is_finite()
+        || spec.maturity <= 0.0
+    {
+        return Err(InvalidInput(
+            "surface must include zero and the prepared maturity",
+        ));
+    }
+    if config.training_paths < 32
+        || config.evaluation_paths < 2
+        || config.training_paths % 2 != 0
+        || config.evaluation_paths % 2 != 0
+        || config
+            .training_paths
+            .checked_add(config.evaluation_paths)
+            .and_then(|n| n.checked_mul(slices.len()))
+            .is_none_or(|n| n > 2_000_000)
+    {
+        return Err(InvalidInput(
+            "invalid hybrid path counts or path/horizon storage bound",
+        ));
+    }
+    if ![spec.face_value, spec.conversion_ratio]
+        .into_iter()
+        .all(|x| x.is_finite() && x > 0.0)
+        || ![
+            spec.redemption_amount,
+            spec.conversion_start,
+            spec.conversion_end,
+            xva.notional,
+            xva.recall_penalty_bps,
+            xva.counterparty_base_hazard,
+            xva.own_base_hazard,
+            xva.collateral_threshold,
+        ]
+        .into_iter()
+        .all(nonnegative)
+        || ![xva.repo_funding_spread_bps, xva.counterparty_wwr_elasticity]
+            .into_iter()
+            .all(f64::is_finite)
+        || ![xva.counterparty_recovery, xva.own_recovery]
+            .into_iter()
+            .all(|x| (0.0..=1.0).contains(&x))
+        || xva.asset_swap_spread_bps != 0.0
+        || xva.crmw_protection_fee_bps != 0.0
+        || spec.conversion_end < spec.conversion_start
+        || spec.conversion_end > spec.maturity
+        || spec.coupon_times.len() != spec.coupon_amounts.len()
+        || !ordered_positive(spec.coupon_times)
+        || spec.coupon_times.last().is_some_and(|t| *t > spec.maturity)
+        || !spec.coupon_amounts.iter().copied().all(nonnegative)
+    {
+        return Err(InvalidInput(
+            "invalid hybrid ASCOT financial inputs or unsupported floor/carry spread",
+        ));
+    }
+    let contract = prepared.contract();
+    let terms = &contract.spec.spec;
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-10 * a.abs().max(b.abs()).max(1.0);
+    let time = |date: ccb::Date| (date - contract.valuation_date) as f64 / 365.0;
+    let coupons: Vec<_> = contract
+        .event_book
+        .events
+        .iter()
+        .filter(|e| matches!(e.kind, ccb::EventKind::Coupon) && e.date > contract.valuation_date)
+        .map(|e| (time(e.date), e.cash_amount))
+        .collect();
+    let redemption: f64 = contract
+        .event_book
+        .events
+        .iter()
+        .filter(|e| matches!(e.kind, ccb::EventKind::Redemption))
+        .map(|e| e.cash_amount)
+        .sum();
+    if !near(spec.face_value, terms.face_per_unit)
+        || !near(spec.conversion_ratio, contract.state.conversion_ratio)
+        || !near(
+            spec.conversion_start,
+            time(terms.conversion.window_start).max(0.0),
+        )
+        || !near(spec.conversion_end, time(terms.conversion.window_end))
+        || !near(spec.redemption_amount, redemption)
+        || coupons.len() != spec.coupon_times.len()
+        || coupons
+            .iter()
+            .zip(spec.coupon_times.iter().zip(spec.coupon_amounts))
+            .any(|(&(t, a), (&st, &sa))| !near(t, st) || !near(a, sa))
+    {
+        return Err(InvalidInput(
+            "ASCOT cashflows/conversion terms do not match the prepared contract",
+        ));
+    }
+    for window in spec.calls.iter().chain(spec.puts) {
+        if !nonnegative(window.start)
+            || !nonnegative(window.end)
+            || window.start > window.end
+            || window.end > spec.maturity
+            || !nonnegative(window.dirty_price)
+            || window
+                .trigger_spot
+                .is_some_and(|s| !s.is_finite() || s <= 0.0)
+            || !slices.iter().any(|s| {
+                let t = s.value.horizon_time();
+                t >= window.start && t <= window.end
+            })
+        {
+            return Err(InvalidInput("invalid or unobserved hybrid exercise window"));
+        }
+    }
+    match &config.strike_convention {
+        AscotStrikeConvention::ModeledFloorPlusFee => {}
+        AscotStrikeConvention::DirtyStrikeSchedule(v) => {
+            if xva.recall_penalty_bps != 0.0
+                || v.len() != slices.len()
+                || !v.iter().copied().all(nonnegative)
+            {
+                return Err(InvalidInput(
+                    "invalid horizon-indexed dirty strike schedule",
+                ));
+            }
+        }
+        AscotStrikeConvention::ParAccruedFunding {
+            accrued_cash_by_step,
+            recall_spread_bps,
+        } => {
+            if xva.recall_penalty_bps != 0.0
+                || accrued_cash_by_step.len() != slices.len()
+                || !accrued_cash_by_step.iter().copied().all(f64::is_finite)
+                || !recall_spread_bps.is_finite()
+            {
+                return Err(InvalidInput(
+                    "invalid horizon-indexed accrual/funding schedule",
+                ));
+            }
+        }
+    }
+    let mut indices = Vec::with_capacity(slices.len());
+    for (i, slice) in slices.iter().enumerate() {
+        let t = slice.value.horizon_time();
+        if !nonnegative(surface_strike(spec, config, i, t, 0.0)) {
+            return Err(InvalidInput("negative or non-finite contractual strike"));
+        }
+        let index = prepared
+            .times()
+            .binary_search_by(|x| x.total_cmp(&t))
+            .map_err(|_| InvalidInput("surface horizon is not on the prepared path grid"))?;
+        let rolled = ccb::resolve_contract(
+            contract.spec.clone(),
+            &contract.calendar,
+            contract
+                .valuation_date
+                .add_days((t * 365.0 + 1e-10).floor() as i32),
+            None,
+        )?;
+        let key = rolled.event_state_key(&rolled.calendar);
+        if slice.event_side != HybridCbEventSide::PostEvent
+            || slice.value.event_state_key() != &key
+            || slice.floor.event_state_key() != &key
+        {
+            return Err(InvalidInput(
+                "surface legal state does not match the prepared contract",
+            ));
+        }
+        indices.push(index);
+    }
+    Ok(indices)
+}
+
+type AscotBasis = nalgebra::SVector<f64, 10>;
+
+fn hybrid_continuation(
+    coefficients: &AscotBasis,
+    basis: &AscotBasis,
+) -> Result<f64, AscotXvaError> {
+    let value = coefficients.dot(basis);
+    if !value.is_finite() {
+        return Err(AscotXvaError::Numerical("hybrid continuation overflow"));
+    }
+    Ok(value.max(0.0))
+}
+
+#[derive(Clone)]
+struct HybridAscotNode {
+    point: HybridCbPathPoint,
+    basis: AscotBasis,
+    intrinsic: f64,
+    forced: bool,
+}
+
+fn hybrid_ascot_path(
+    spec: &ConvertibleAscotXvaSpec<'_>,
+    prepared: &PreparedHybridCbModel,
+    surface: &HybridCbChebyshevSurface,
+    config: &HybridSurfaceAscotXvaConfig,
+    indices: &[usize],
+    seed: u64,
+    path: usize,
+    queries: &mut usize,
+    outside: &mut usize,
+) -> Result<Vec<HybridAscotNode>, AscotXvaError> {
+    let trajectory = prepared.sample_path_trajectory(
+        HybridCbConditionalState {
+            horizon_time: 0.0,
+            log_spot: prepared.market().spot.ln(),
+            rate_z: 0.0,
+            hazard_y: 0.0,
+        },
+        seed,
+        path,
+    )?;
+    let mut nodes = Vec::with_capacity(indices.len());
+    for (i, (&index, slice)) in indices.iter().zip(surface.slices()).enumerate() {
+        let point = trajectory[index];
+        if point.discount <= 0.0 || point.survival <= 0.0 {
+            return Err(AscotXvaError::Numerical(
+                "hybrid discount/survival underflow",
+            ));
+        }
+        let mut state = point.state;
+        let mut coords = [state.log_spot, state.rate_z, state.hazard_y];
+        let bounds = slice.value.tensor().bounds();
+        if !slice
+            .value
+            .tensor()
+            .contains(coords[0], coords[1], coords[2])
+        {
+            *outside += 1;
+            if config.domain_policy == HybridAscotDomainPolicy::Reject {
+                return Err(AscotXvaError::InvalidInput(
+                    "hybrid exposure path left the surface domain",
+                ));
+            }
+            for d in 0..3 {
+                coords[d] = coords[d].clamp(bounds[d].0, bounds[d].1);
+            }
+            [state.log_spot, state.rate_z, state.hazard_y] = coords;
+        }
+        *queries += 1;
+        let evaluated = surface.eval(
+            state,
+            slice.value.event_state_key(),
+            HybridCbEventSide::PostEvent,
+        )?;
+        let t = point.state.horizon_time;
+        let spot = point.state.log_spot.exp();
+        let date = prepared
+            .contract()
+            .valuation_date
+            .add_days((t * 365.0 + 1e-10).floor() as i32);
+        let conversion = if prepared.contract().conversion_is_available(date) {
+            spec.conversion_ratio * spot
+        } else {
+            0.0
+        };
+        let terminal = i + 1 == indices.len();
+        let mut floor = evaluated.floor.value.max(0.0);
+        let mut value = evaluated.value.value.max(conversion).max(0.0);
+        if terminal {
+            // Surface maturity is post-settlement zero. Roll back the actual
+            // cum-redemption payoff, not that zero, then report zero exposure.
+            floor = spec.redemption_amount
+                + spec
+                    .coupon_times
+                    .iter()
+                    .zip(spec.coupon_amounts)
+                    .filter(|(time, _)| (**time - t).abs() < 1e-12)
+                    .map(|(_, cash)| cash)
+                    .sum::<f64>();
+            value = floor.max(conversion);
+        }
+        let tolerance = 64.0 * f64::EPSILON * value.abs().max(1.0);
+        let mut forced = terminal || (conversion > 0.0 && value <= conversion + tolerance);
+        if let Some(call) = spec
+            .calls
+            .iter()
+            .filter(|w| t >= w.start && t <= w.end && w.trigger_spot.is_none_or(|s| spot >= s))
+            .map(|w| w.dirty_price)
+            .reduce(f64::min)
+            && value > call.max(conversion)
+        {
+            value = call.max(conversion);
+            forced = true;
+        }
+        if let Some(put) = spec
+            .puts
+            .iter()
+            .filter(|w| t >= w.start && t <= w.end && w.trigger_spot.is_none_or(|s| spot <= s))
+            .map(|w| w.dirty_price)
+            .reduce(f64::max)
+            && put > value
+        {
+            value = put;
+            forced = true;
+        }
+        // The recall contract is independent of a CB call/put cash quote.
+        let strike = surface_strike(spec, config, i, t, floor);
+        let intrinsic = (value - strike).max(0.0);
+        // Regress on actual factors, not clamped factors. Axis normalization
+        // keeps the tiny rate factor comparable to log spot and log hazard.
+        let raw = [
+            point.state.log_spot,
+            point.state.rate_z,
+            point.state.hazard_y,
+        ];
+        let [x, z, y] = std::array::from_fn(|d| {
+            let (a, b) = bounds[d];
+            if a == b {
+                0.0
+            } else {
+                2.0 * (raw[d] - a) / (b - a) - 1.0
+            }
+        });
+        let basis =
+            AscotBasis::from_row_slice(&[1.0, x, z, y, x * x, z * z, y * y, x * z, x * y, z * y]);
+        if !strike.is_finite() || !intrinsic.is_finite() || basis.iter().any(|x| !x.is_finite()) {
+            return Err(AscotXvaError::Numerical(
+                "hybrid strike/value/basis overflow",
+            ));
+        }
+        nodes.push(HybridAscotNode {
+            point,
+            basis,
+            intrinsic,
+            forced,
+        });
+    }
+    Ok(nodes)
+}
+
+/// Bermudan recall on the supplied horizons. One flat outer training simulation
+/// fits quadratic continuation in (log S,z,y); independent paths evaluate that
+/// frozen policy. V/F queries never invoke conditional AMC. Immediate call/put
+/// overlays and conversion settle before horizon exposure; no notice/lag replay.
+/// Call/put overlays project the supplied marks, not a refitted callable CB surface.
+///
+/// Issuer default is Rao–Blackwellized: surviving exposures carry the trajectory
+/// survival weight, and its complement is absorbing zero exposure (also in PFE).
+/// The sampled default flag is NOT multiplied in again. Within an interval the
+/// path's integrated short rate/issuer hazard and left-state Cox counterparty
+/// hazard give a competing-risk CVA/FVA annuity. DVA/ENE are zero for this long.
+/// The caller must supply a surface trained from this same prepared model.
+pub fn evaluate_convertible_ascot_xva_with_hybrid_surface_config(
+    spec: &ConvertibleAscotXvaSpec<'_>,
+    prepared: &PreparedHybridCbModel,
+    surface: &HybridCbChebyshevSurface,
+    config: &HybridSurfaceAscotXvaConfig,
+) -> Result<ConvertibleHybridSurfaceAscotXvaReport, AscotXvaError> {
+    let indices = validate_surface_ascot(spec, prepared, surface, config)?;
+    let n = indices.len();
+    let mut queries = 0;
+    let mut outside = 0;
+    let mut training = Vec::with_capacity(config.training_paths);
+    for path in 0..config.training_paths {
+        training.push(hybrid_ascot_path(
+            spec,
+            prepared,
+            surface,
+            config,
+            &indices,
+            config.seed,
+            path,
+            &mut queries,
+            &mut outside,
+        )?);
+    }
+    let mut policy = vec![AscotBasis::zeros(); n];
+    let mut cash: Vec<_> = training.iter().map(|p| p[n - 1].intrinsic).collect();
+    for i in (0..n - 1).rev() {
+        let mut gram = nalgebra::SMatrix::<f64, 10, 10>::zeros();
+        let mut rhs = AscotBasis::zeros();
+        for (p, target) in training.iter().zip(&mut cash) {
+            let a = &p[i];
+            let b = &p[i + 1];
+            *target *= b.point.discount / a.point.discount * b.point.survival / a.point.survival;
+            let weight = a.point.survival;
+            gram += weight * a.basis * a.basis.transpose();
+            rhs += weight * a.basis * *target;
+        }
+        // Tiny slope-only ridge also admits collapsed/deterministic axes.
+        for d in 1..10 {
+            gram[(d, d)] += 1e-10 * gram[(0, 0)];
+        }
+        policy[i] = gram
+            .cholesky()
+            .ok_or(AscotXvaError::Numerical(
+                "hybrid continuation regression failed",
+            ))?
+            .solve(&rhs);
+        if policy[i].iter().any(|v| !v.is_finite()) {
+            return Err(AscotXvaError::Numerical(
+                "non-finite hybrid continuation fit",
+            ));
+        }
+        for (p, target) in training.iter().zip(&mut cash) {
+            let node = &p[i];
+            let continuation = hybrid_continuation(&policy[i], &node.basis)?;
+            if node.forced
+                || node.intrinsic > continuation + 64.0 * f64::EPSILON * node.intrinsic.max(1.0)
+            {
+                *target = node.intrinsic;
+            }
+        }
+    }
+    drop(training);
+    let mut report = ConvertibleHybridSurfaceAscotXvaReport {
+        horizon_times: surface
+            .slices()
+            .iter()
+            .map(|s| s.value.horizon_time())
+            .collect(),
+        expected_exposure_profile: vec![0.0; n],
+        expected_negative_exposure_profile: vec![0.0; n],
+        pfe_95_profile: vec![0.0; n],
+        ascot_option_value: 0.0,
+        peak_epe: 0.0,
+        time_weighted_epe: 0.0,
+        cva: 0.0,
+        dva: 0.0,
+        fva: 0.0,
+        surface_queries: 0,
+        out_of_domain_count: 0,
+    };
+    let mut distribution = vec![Vec::with_capacity(config.evaluation_paths); n];
+    let scale = config.xva.notional / spec.face_value;
+    let paths = config.evaluation_paths as f64;
+    for path in 0..config.evaluation_paths {
+        let nodes = hybrid_ascot_path(
+            spec,
+            prepared,
+            surface,
+            config,
+            &indices,
+            config.seed ^ 0x9e37_79b9_7f4a_7c15,
+            path,
+            &mut queries,
+            &mut outside,
+        )?;
+        let mut cp_own_survival = 1.0;
+        for i in 0..n {
+            let node = &nodes[i];
+            let continuation = hybrid_continuation(&policy[i], &node.basis)?;
+            let value = if node.forced {
+                node.intrinsic
+            } else {
+                node.intrinsic.max(continuation)
+            };
+            if i == 0 {
+                report.ascot_option_value += scale * value / paths;
+            }
+            if node.forced
+                || node.intrinsic > continuation + 64.0 * f64::EPSILON * node.intrinsic.max(1.0)
+            {
+                break;
+            }
+            let exposure = (scale * value - config.xva.collateral_threshold).max(0.0);
+            let survival = node.point.survival;
+            report.expected_exposure_profile[i] += survival * exposure / paths;
+            distribution[i].push((exposure, survival));
+            let next = &nodes[i + 1]; // Maturity is always forced/settled above.
+            let dt = next.point.state.horizon_time - node.point.state.horizon_time;
+            let rate = -(next.point.discount.ln() - node.point.discount.ln()) / dt;
+            let issuer = (-(next.point.survival.ln() - survival.ln()) / dt).max(0.0);
+            let cp = intensity(
+                config.xva.counterparty_base_hazard,
+                config.xva.counterparty_wwr_elasticity,
+                prepared.market().spot.ln() - node.point.state.log_spot,
+            )?;
+            let total = issuer + cp + config.xva.own_base_hazard;
+            let integral = node.point.discount
+                * survival
+                * cp_own_survival
+                * exposure
+                * annuity(rate + total, dt)
+                / paths;
+            report.cva += integral * cp * (1.0 - config.xva.counterparty_recovery);
+            report.fva += integral * config.xva.repo_funding_spread_bps * 1e-4;
+            report.time_weighted_epe +=
+                survival * exposure * annuity(issuer, dt) / (paths * spec.maturity);
+            cp_own_survival *= (-(cp + config.xva.own_base_hazard) * dt).exp();
+            if !(rate + total).is_finite()
+                || !total.is_finite()
+                || !integral.is_finite()
+                || !exposure.is_finite()
+            {
+                return Err(AscotXvaError::Numerical(
+                    "hybrid competing-risk exposure overflow",
+                ));
+            }
+        }
+    }
+    for (i, samples) in distribution.iter_mut().enumerate() {
+        samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut cumulative = paths - samples.iter().map(|x| x.1).sum::<f64>();
+        if cumulative < 0.95 * paths {
+            for &(value, weight) in samples.iter() {
+                cumulative += weight;
+                if cumulative >= 0.95 * paths {
+                    report.pfe_95_profile[i] = value;
+                    break;
+                }
+            }
+        }
+        report.peak_epe = report.peak_epe.max(report.expected_exposure_profile[i]);
+    }
+    report.surface_queries = queries;
+    report.out_of_domain_count = outside;
+    if [
+        report.ascot_option_value,
+        report.peak_epe,
+        report.time_weighted_epe,
+        report.cva,
+        report.fva,
+    ]
+    .into_iter()
+    .chain(report.expected_exposure_profile.iter().copied())
+    .chain(report.pfe_95_profile.iter().copied())
+    .any(|v| !v.is_finite())
+    {
+        return Err(AscotXvaError::Numerical("hybrid report overflow"));
+    }
+    Ok(report)
 }

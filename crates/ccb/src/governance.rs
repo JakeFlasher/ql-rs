@@ -237,6 +237,52 @@ pub struct CbGovernanceGameReport {
     pub max_unilateral_deviation_gain: f64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndogenousBpsResetConfig {
+    pub governance: CbGovernanceGameConfig,
+    pub audited_bps_per_share: f64,
+    /// Net retained earnings before modeled coupon expenses, per existing share/year.
+    pub annual_retained_earnings_per_share: f64,
+    pub par_floor: f64,
+    /// Exactly 20 completed closes, oldest first, including the valuation close.
+    /// EGMs take place immediately after a modeled close; that close is the
+    /// previous close for the meeting, and is included in its MA20.
+    pub initial_close_history: Vec<f64>,
+}
+
+impl Default for EndogenousBpsResetConfig {
+    fn default() -> Self {
+        Self {
+            governance: CbGovernanceGameConfig {
+                issuer_objective: IssuerGovernanceObjective::MaximizeExistingShareholderValue,
+                ..Default::default()
+            },
+            audited_bps_per_share: 10.0,
+            annual_retained_earnings_per_share: 0.0,
+            par_floor: 1.0,
+            initial_close_history: vec![10.0; 20],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndogenousBpsResetReport {
+    pub equilibrium_cb_price: f64,
+    pub no_reset_cb_price: f64,
+    /// Signed difference from the matched game with reset proposals disabled.
+    pub reset_option_value: f64,
+    pub existing_shareholder_value_per_share: f64,
+    pub initial_statutory_floor: f64,
+    pub initial_issuer_action: IssuerGovernanceAction,
+    pub initial_holder_action: HolderGovernanceAction,
+    pub egm_reset_approved_at_spot: bool,
+    /// Q-chain probability of at least one approved EGM on the chosen policy.
+    /// Votes themselves are deterministic, not independent approval coins.
+    pub reset_approval_probability: f64,
+    pub joint_state_count: usize,
+    pub max_unilateral_deviation_gain: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Pending {
     deadline: usize,
@@ -280,6 +326,8 @@ struct GameState {
     put: Option<Pending>,
     waiver_until: usize,
     reset: Option<(usize, usize)>,
+    // Zero in the legacy game; exact ordered closes in the dynamic-floor game.
+    closes: [u64; 20],
 }
 
 enum EvaluationError {
@@ -301,6 +349,7 @@ struct Outcome {
     issuer: IssuerGovernanceAction,
     holder: HolderGovernanceAction,
     approved: bool,
+    reset_probability: f64,
 }
 
 impl Outcome {
@@ -315,6 +364,7 @@ impl Outcome {
             issuer: IssuerGovernanceAction::Continue,
             holder: HolderGovernanceAction::Continue,
             approved: false,
+            reset_probability: 0.0,
         }
     }
 }
@@ -344,6 +394,7 @@ struct Game<'a> {
     memo: BTreeMap<GameState, Outcome>,
     visited: usize,
     deviation: f64,
+    bps: Option<&'a EndogenousBpsResetConfig>,
 }
 
 fn validate_grid(config: &JointClauseReferenceConfig) -> Result<(), CbPricingError> {
@@ -840,6 +891,7 @@ impl<'a> Game<'a> {
             memo: BTreeMap::new(),
             visited: 0,
             deviation: 0.0,
+            bps: None,
         };
         let mut root = GameState {
             step: 0,
@@ -850,6 +902,7 @@ impl<'a> Game<'a> {
             put: None,
             waiver_until: 0,
             reset: None,
+            closes: [0; 20],
         };
         for kind in 0..3 {
             if !game.observes(kind, contract.valuation_date) {
@@ -874,6 +927,49 @@ impl<'a> Game<'a> {
             return Err(CbPricingError::NonFiniteResult);
         }
         Ok(spot)
+    }
+
+    fn dynamic_floor(&self, state: GameState) -> Result<f64, CbPricingError> {
+        let Some(config) = self.bps else {
+            return Ok(0.0);
+        };
+        let time = self.points[state.step].time;
+        let paid_coupons: f64 = self
+            .contract
+            .event_book
+            .events
+            .iter()
+            .filter(|event| {
+                event.date > self.contract.valuation_date
+                    && (event.date - self.contract.valuation_date) as f64 / 365.0 <= time
+                    && matches!(event.kind, EventKind::Coupon)
+            })
+            .map(|event| event.cash_amount)
+            .sum();
+        // Debt principal repayment reduces assets and liabilities equally;
+        // coupons reduce book equity. Full conversion terminates this game,
+        // increases book equity by the retired principal and dilutes ownership.
+        let bps = config.audited_bps_per_share + config.annual_retained_earnings_per_share * time
+            - paid_coupons * self.config.outstanding_cb_units / self.config.existing_shares;
+        let ma20 = state.closes.iter().map(|&x| f64::from_bits(x)).sum::<f64>() / 20.0;
+        let raw = bps
+            .max(config.par_floor)
+            .max(ma20)
+            .max(f64::from_bits(state.closes[19]));
+        let scale = 10.0_f64.powi(i32::from(
+            self.contract.spec.spec.conversion_settlement.price_decimals,
+        ));
+        let ticks = raw * scale;
+        finite(&[bps, ma20, ticks])?;
+        // Do not turn floating-point noise at an exact tick into an extra tick.
+        let rounded = ticks.round();
+        Ok(
+            if (ticks - rounded).abs() <= 8.0 * f64::EPSILON * ticks.abs().max(1.0) {
+                rounded / scale
+            } else {
+                ticks.ceil() / scale
+            },
+        )
     }
 
     fn observes(&self, kind: usize, date: Date) -> bool {
@@ -1032,6 +1128,10 @@ impl<'a> Game<'a> {
             }
             let spot = self.check_spot(next)?;
             if let Some(date) = self.points[next.step].date {
+                if self.bps.is_some() {
+                    next.closes.rotate_left(1);
+                    next.closes[19] = spot.to_bits();
+                }
                 for kind in 0..3 {
                     if let Some(rule) = self.rules[kind] {
                         if !self.observes(kind, date)
@@ -1058,6 +1158,7 @@ impl<'a> Game<'a> {
             result.cash += probability * point.cash_discount * value.cash;
             result.equity += probability * point.discount * value.equity;
             result.shareholder += probability * point.discount * value.shareholder;
+            result.reset_probability += probability * value.reset_probability;
         }
         Ok(result)
     }
@@ -1198,6 +1299,11 @@ impl<'a> Game<'a> {
         }
         Ok(Outcome {
             approved: passes,
+            reset_probability: if passes {
+                1.0
+            } else {
+                selected.reset_probability
+            },
             ..selected
         })
     }
@@ -1272,27 +1378,34 @@ impl<'a> Game<'a> {
                 && self.active(state, 2, trigger)
                 && let Some(vote_step) = self.egm_step(state)
             {
-                let floor = self.config.reset_floor_price.max(lower_bound).max(
-                    self.contract
-                        .spec
-                        .spec
-                        .resets
-                        .iter()
-                        .filter(|r| {
-                            self.contract
-                                .calendar
-                                .adjust(r.effective_date, ql_time::BusinessDayConvention::Following)
-                                .ok()
-                                == Some(date)
-                        })
-                        .map(|r| {
-                            r.effective_floor().max(
-                                r.floor_ratio.unwrap_or(0.0)
-                                    * self.contract.spec.spec.conversion.initial_price,
-                            )
-                        })
-                        .fold(0.0, f64::max),
-                );
+                let floor = self
+                    .dynamic_floor(state)?
+                    .max(self.config.reset_floor_price)
+                    .max(lower_bound)
+                    .max(
+                        self.contract
+                            .spec
+                            .spec
+                            .resets
+                            .iter()
+                            .filter(|r| {
+                                self.contract
+                                    .calendar
+                                    .adjust(
+                                        r.effective_date,
+                                        ql_time::BusinessDayConvention::Following,
+                                    )
+                                    .ok()
+                                    == Some(date)
+                            })
+                            .map(|r| {
+                                r.effective_floor().max(
+                                    r.floor_ratio.unwrap_or(0.0)
+                                        * self.contract.spec.spec.conversion.initial_price,
+                                )
+                            })
+                            .fold(0.0, f64::max),
+                    );
                 let candidates = if self.config.reset_conversion_prices.is_empty() {
                     vec![price]
                 } else {
@@ -1383,8 +1496,14 @@ impl<'a> Game<'a> {
                 },
                 false,
             )?;
-            let approved = self.board(self.reset_state(state, strike), false)?;
-            self.vote(rejected, approved)?
+            if self.strikes[strike] < self.dynamic_floor(state)? {
+                // An announced proposal cannot override a floor that rose
+                // during the board-to-EGM delay. Rejection leaves histories intact.
+                rejected
+            } else {
+                let approved = self.board(self.reset_state(state, strike), false)?;
+                self.vote(rejected, approved)?
+            }
         } else {
             self.board(state, true)?
         };
@@ -1406,6 +1525,7 @@ impl<'a> Game<'a> {
             result.total(),
             result.shareholder,
             self.deviation,
+            result.reset_probability,
         ])?;
         Ok(result)
     }
@@ -1499,6 +1619,98 @@ pub fn solve_cb_governance_game(
             } => Some(waiver_trading_days),
             _ => None,
         },
+        max_unilateral_deviation_gain: game.deviation,
+    })
+}
+
+/// One bounded backward pass per matched policy, using the existing board → EGM
+/// → holder game. Non-recused equity holders compare dilution with future cash
+/// exits/distress; approval needs two thirds of eligible attending shares.
+/// Candidate strikes are supplied, tick-aligned, and tested against the dynamic
+/// BPS/par/MA20/previous-close floor both at proposal and at the delayed EGM.
+/// Book equity accrues supplied retained earnings less paid coupon expenses;
+/// principal amortization is book-neutral. There are no partial conversions of
+/// the modeled issue. EBs remain unsupported: their reset needs a pledge state.
+/// Credit retains the reference game's TF convention, not physical vote odds.
+pub fn evaluate_endogenous_bps_reset_equilibrium(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &EndogenousBpsResetConfig,
+) -> Result<EndogenousBpsResetReport, crate::structural::CbError> {
+    if !config.audited_bps_per_share.is_finite()
+        || config.audited_bps_per_share < 0.0
+        || !config.annual_retained_earnings_per_share.is_finite()
+        || !config.par_floor.is_finite()
+        || config.par_floor <= 0.0
+        || config.initial_close_history.len() != 20
+        || config
+            .initial_close_history
+            .iter()
+            .any(|x| !x.is_finite() || *x <= 0.0)
+        || config.initial_close_history.last().copied() != Some(market.spot)
+    {
+        return Err(invalid(
+            "dynamic reset requires finite book inputs and 20 ordered closes ending at market spot",
+        ));
+    }
+    let scale = 10.0_f64.powi(i32::from(
+        contract.spec.spec.conversion_settlement.price_decimals,
+    ));
+    let candidates = config
+        .governance
+        .reset_conversion_prices
+        .iter()
+        .copied()
+        .chain(
+            contract
+                .event_book
+                .events
+                .iter()
+                .filter_map(|e| match e.kind {
+                    EventKind::Reset { price, .. } => Some(price),
+                    _ => None,
+                }),
+        );
+    if candidates
+        .into_iter()
+        .any(|price| !price.is_finite() || ((price * scale).round() - price * scale).abs() > 1e-8)
+    {
+        return Err(invalid(
+            "reset candidate strikes must be tick-aligned; floors are rounded upward",
+        ));
+    }
+    let (mut game, mut root) = Game::new(contract, market, &config.governance, false)?;
+    game.bps = Some(config);
+    for (target, &close) in root.closes.iter_mut().zip(&config.initial_close_history) {
+        *target = close.to_bits();
+    }
+    for point in &game.points {
+        finite(&[
+            config.audited_bps_per_share + config.annual_retained_earnings_per_share * point.time
+        ])?;
+    }
+    let initial_statutory_floor = game
+        .dynamic_floor(root)?
+        .max(config.governance.reset_floor_price);
+    finite(&[initial_statutory_floor])?;
+    let value = game.value(root)?;
+    let no_reset_config = CbGovernanceGameConfig {
+        allow_discretionary_reset: false,
+        ..config.governance.clone()
+    };
+    let (mut baseline, baseline_root) = Game::new(contract, market, &no_reset_config, false)?;
+    let no_reset = baseline.value(baseline_root)?;
+    Ok(EndogenousBpsResetReport {
+        equilibrium_cb_price: value.total(),
+        no_reset_cb_price: no_reset.total(),
+        reset_option_value: value.total() - no_reset.total(),
+        existing_shareholder_value_per_share: value.shareholder,
+        initial_statutory_floor,
+        initial_issuer_action: value.issuer,
+        initial_holder_action: value.holder,
+        egm_reset_approved_at_spot: value.approved,
+        reset_approval_probability: value.reset_probability,
+        joint_state_count: game.visited,
         max_unilateral_deviation_gain: game.deviation,
     })
 }

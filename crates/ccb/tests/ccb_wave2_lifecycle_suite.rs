@@ -457,13 +457,67 @@ fn exchangeable_dividends_share_rules_spot_references_and_serde_defaults() {
     ];
     assert_eq!(replay(&s, &tape, d(1, 10)).conversion_price, 9.0);
     assert!((price(&resolve(s.clone(), d(1, 2)), 20.0) - 200.0).abs() < 1e-10);
-    // Without a cum-dividend close, each dividend falls back to the prevailing K.
-    assert_eq!(replay(&s, &[], d(1, 10)).conversion_price, 8.0);
+    // A scalar future path has no cum-dividend reference; K is not a spot proxy.
+    let proportional = resolve(s.clone(), d(1, 2));
+    assert_eq!(
+        proportional.try_current_conversion_price_on(d(1, 4)),
+        Ok(10.0)
+    );
+    assert_eq!(
+        try_conversion_terms_at(&proportional, Some(d(1, 5)), false),
+        Ok((10.0, 10.0))
+    );
+    assert_eq!(
+        proportional.try_current_conversion_price_on(d(1, 5)),
+        Err(CbResolveError::State(
+            CbStateError::MissingDividendReference { date: d(1, 5) }
+        ))
+    );
+    let validated = s.clone().validate().unwrap();
+    let history = CbHistoricalState {
+        closes: &[],
+        corporate_actions: &s.corporate_actions,
+        observed_at: Timestamp("2024-12-31T15:00:00+08:00".into()),
+        missing_observation_policy: MissingObservationPolicy::Skip,
+    };
+    assert_eq!(
+        replay_historical(&validated, &history, d(1, 10)).unwrap_err(),
+        CbDataError::MissingObservation { date: d(1, 5) }
+    );
+    for reference in [None, Some(0.0), Some(f64::NAN), Some(f64::INFINITY)] {
+        let (mut strike, mut ratio) = (10.0, 10.0);
+        assert_eq!(
+            try_apply_corporate_action_to_terms(
+                &validated,
+                &mut strike,
+                &mut ratio,
+                &s.corporate_actions[0],
+                reference
+            ),
+            Err(CbStateError::MissingDividendReference { date: d(1, 5) })
+        );
+        assert_eq!((strike, ratio), (10.0, 10.0));
+    }
+    let (mut strike, mut ratio) = (10.0, 10.0);
+    for (action, spot) in s.corporate_actions.iter().zip([20.0, 19.0]) {
+        try_apply_corporate_action_to_terms(
+            &validated,
+            &mut strike,
+            &mut ratio,
+            action,
+            Some(spot),
+        )
+        .unwrap();
+    }
+    assert_eq!(strike, 9.0);
+    assert!((strike * ratio - 100.0).abs() < 1e-12);
 
     s.conversion.exchangeable_dividend_rule = ExchangeableDividendRule::AdditiveConversionPrice;
     let contract = resolve(s.clone(), d(1, 2));
     assert_eq!(contract.current_conversion_price_on(d(1, 5)), 9.0);
     assert_eq!(contract.current_conversion_price_on(d(1, 9)), 8.0);
+    assert_eq!(contract.try_current_conversion_price_on(d(1, 9)), Ok(8.0));
+    assert_eq!(replay(&s, &[], d(1, 10)).conversion_price, 8.0);
     let historical = replay(&s, &tape, d(1, 10));
     assert_eq!(historical.conversion_price, 8.0);
     assert_eq!(historical.conversion_ratio, 12.5);
@@ -1118,5 +1172,113 @@ fn afv_resource_limit_counts_event_enriched_time_steps() {
     assert!(matches!(
         price_afv_pde_with_ift_greeks(&contract, &snapshot, &config, &diagnostics),
         Err(CbPricingError::ResourceLimit(_))
+    ));
+}
+
+#[test]
+fn interval_principal_uses_adjusted_future_events_and_historical_anchor() {
+    let mut s = spec(d(1, 12));
+    s.face_per_unit = 200.0;
+    s.conversion.initial_ratio = 20.0;
+    s.corporate_actions = vec![
+        CorporateAction::PartialRedemption {
+            effective_date: d(1, 3),
+            fraction: 0.2,
+            source_id: "past".into(),
+        },
+        CorporateAction::PartialRedemption {
+            effective_date: d(1, 7),
+            fraction: 0.25,
+            source_id: "future1".into(),
+        },
+        CorporateAction::PartialRedemption {
+            effective_date: d(1, 10),
+            fraction: 0.5,
+            source_id: "future2".into(),
+        },
+    ];
+    let c = resolve_contract(
+        s.clone().validate().unwrap(),
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+        d(1, 4),
+        Some(&CbHistoricalState {
+            closes: &[],
+            corporate_actions: &s.corporate_actions,
+            observed_at: Timestamp("2024-01-04T16:00:00+08:00".into()),
+            missing_observation_policy: MissingObservationPolicy::Skip,
+        }),
+    )
+    .unwrap();
+    assert_eq!(c.state.outstanding_principal, 160.0);
+    assert_eq!(
+        c.state.principal_schedule,
+        vec![(d(1, 8), 120.0), (d(1, 10), 60.0)]
+    );
+    for (time, expected) in [
+        (0.0, 160.0),
+        (4.0 / 365.0 - 1e-12, 160.0),
+        (4.0 / 365.0, 120.0),
+        (5.5 / 365.0, 120.0),
+        (6.0 / 365.0, 60.0),
+        (1.0, 60.0),
+    ] {
+        assert_eq!(c.outstanding_principal_after_events_at(time), expected);
+    }
+    let cash: f64 = c
+        .event_book
+        .events
+        .iter()
+        .filter(|e| e.date > c.valuation_date && matches!(e.kind, EventKind::Redemption))
+        .map(|e| e.cash_amount)
+        .sum();
+    assert_eq!(cash, 160.0);
+    // Dated storage remains correct after a theta-style origin shift and state clone.
+    let mut shifted = c.clone();
+    shifted.valuation_date = d(1, 9);
+    shifted.state.outstanding_principal = 120.0;
+    assert_eq!(shifted.outstanding_principal_after_events_at(0.0), 120.0);
+    assert_eq!(
+        shifted.outstanding_principal_after_events_at(1.0 / 365.0),
+        60.0
+    );
+}
+
+#[test]
+fn amortization_collisions_reject_ambiguity_without_changing_dated_default() {
+    let mut s = spec(d(1, 12));
+    s.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: d(1, 7),
+            fraction: 0.25,
+            source_id: "first".into(),
+        });
+    for (default_date, principal) in [(d(1, 5), 100.0), (d(1, 8), 100.0), (d(1, 9), 75.0)] {
+        s.default_terms.default_date = Some(default_date);
+        let c = resolve(s.clone(), d(1, 2));
+        let event = c
+            .events_on(default_date)
+            .iter()
+            .find(|e| matches!(e.kind, EventKind::Default))
+            .unwrap();
+        assert_eq!(event.cash_amount, principal * s.default_terms.recovery_rate);
+        assert_eq!(c.outstanding_principal_after_events_at(6.0 / 365.0), 75.0);
+    }
+    s.default_terms.default_date = None;
+    s.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: d(1, 8),
+            fraction: 0.5,
+            source_id: "second".into(),
+        });
+    assert!(matches!(
+        resolve_contract(
+            s.validate().unwrap(),
+            &ChinaExchangeCalendar::sse_2024().unwrap(),
+            d(1, 2),
+            None
+        ),
+        Err(CbPricingError::Contract(
+            CbContractError::UnsupportedClause(_)
+        ))
     ));
 }

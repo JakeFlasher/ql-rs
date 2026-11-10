@@ -158,6 +158,9 @@ pub struct LsmcConfig {
     pub daily_stock_price_limit_pct: Option<f64>,
     #[serde(default)]
     pub use_bond_floor_control_variate: bool,
+    /// Matched hybrid default-noise and conditional Hull--White controls.
+    #[serde(default)]
+    pub antithetic_control_variate: bool,
     #[serde(default)]
     pub out_of_sample_evaluation: bool,
     #[serde(default)]
@@ -184,6 +187,7 @@ impl Default for LsmcConfig {
             mandatory_terms: None,
             daily_stock_price_limit_pct: None,
             use_bond_floor_control_variate: false,
+            antithetic_control_variate: false,
             out_of_sample_evaluation: false,
             sampling_method: LsmcSamplingMethod::PhiloxAntithetic,
             daily_suspension_probability: None,
@@ -407,6 +411,26 @@ pub(crate) trait LsmcDynamics {
     ) -> Result<LsmcModelStep, CbPricingError>;
     fn equity_loss(&self) -> f64;
     fn label(&self) -> &'static str;
+    fn risk_free_discount(&self, _time: f64) -> Option<f64> {
+        None
+    }
+    fn needs_factor_tail(&self) -> bool {
+        false
+    }
+    fn capture_requested(&self, _time: f64) -> bool {
+        false
+    }
+    fn capture_continuation(
+        &self,
+        _time: f64,
+        _coordinates: &[[f64; 3]],
+        _values: &[f64],
+        _floors: &[f64],
+        _path_indices: &[usize],
+        _conversion_ratio: Option<f64>,
+    ) -> Result<(), CbPricingError> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -431,6 +455,7 @@ struct PathState {
     /// RNG stream exactly.
     step_normals: Vec<f64>,
     conversion_prices: Vec<f64>,
+    initial_conversion_price: f64,
     conversion_ratio_multiplier: f64,
     outstanding_principal: Vec<f64>,
     soft_call: Vec<bool>,
@@ -903,7 +928,7 @@ struct LsmcPathwiseLrStats {
 type EvaluatedPathSet = (Vec<f64>, Vec<StoppingAction>, Vec<usize>);
 
 struct LsmcStoppingPolicy {
-    coefficients: Vec<[f64; 17]>,
+    coefficients: Vec<[f64; 20]>,
     actions: Vec<StoppingAction>,
     steps: Vec<usize>,
 }
@@ -1150,7 +1175,6 @@ fn price_lsmc_cb_internal(
         let time = step_times[step];
         let left_time = step_times[step - 1];
         let dt = time - left_time;
-        let mid_time = (left_time + time) * 0.5;
         let date = contract
             .valuation_date
             .add_days(((time + calendar_offset) * 365.0 + 1e-10).floor() as i32);
@@ -1185,17 +1209,11 @@ fn price_lsmc_cb_internal(
             .map(|dividend| dividend.amount)
             .collect::<Vec<_>>();
         let rf = market.instantaneous_rate(left_time, time);
-        let borrow = if let Some(terms) = market.cross_currency {
-            market
-                .borrow_rate(mid_time)
-                .map_err(CbPricingError::Market)?
-                + terms.effective_carry_adjustment(rf, base_sigma)
-        } else {
-            market
-                .borrow_rate(mid_time)
-                .map_err(CbPricingError::Market)?
-        };
-        let hazard = market.hazard_rate(mid_time).max(0.0);
+        let borrow = crate::hybrid_amc::integrate_borrow(market, left_time, time)? / dt
+            + market.cross_currency.map_or(0.0, |terms| {
+                terms.effective_carry_adjustment(rf, base_sigma)
+            });
+        let hazard = crate::hybrid_amc::integrate_hazard(market, left_time, time) / dt;
         let call_notice_days = contract
             .spec
             .spec
@@ -1320,7 +1338,22 @@ fn price_lsmc_cb_internal(
     } else {
         Vec::new()
     };
-    let simulate_paths = |rng: &PhiloxRng, game_fit: Option<&[[f64; 17]]>| {
+    let legal_features = config.endogenous_reset.is_some()
+        || config.enable_auto_downward_reset
+        || !contract.spec.spec.resets.is_empty()
+        || contract
+            .spec
+            .spec
+            .issuer_calls
+            .iter()
+            .any(|c| c.trigger.is_some())
+        || contract
+            .spec
+            .spec
+            .holder_puts
+            .iter()
+            .any(|p| p.trigger.is_some());
+    let simulate_paths = |rng: &PhiloxRng, game_fit: Option<&[[f64; 20]]>| {
         let mut generated = Vec::with_capacity(config.num_paths);
 
         for path in 0..config.num_paths {
@@ -1357,8 +1390,14 @@ fn price_lsmc_cb_internal(
                 .any(FutureTriggerPathState::active);
             let game_steps = if game_config.is_some() { steps + 1 } else { 0 };
             let mut reset_active = vec![false; game_steps];
-            let mut put_progress = vec![0.0; game_steps];
-            let mut soft_call_progress = vec![0.0; game_steps];
+            let legal_steps = if legal_features || game_config.is_some() {
+                steps + 1
+            } else {
+                0
+            };
+            let mut put_progress = vec![trigger_progress(&initial_put_triggers); legal_steps];
+            let mut soft_call_progress =
+                vec![trigger_progress(&initial_call_triggers); legal_steps];
             let mut ma20_spots = vec![effective_spot; game_steps];
             let mut reset_executed = vec![false; game_steps];
             let mut conversion_price = contract.state.conversion_price;
@@ -1378,6 +1417,22 @@ fn price_lsmc_cb_internal(
 
             for step in 1..=steps {
                 if default_step.is_some_and(|default| default < step) {
+                    if let Some(model) = dynamics.filter(|m| m.needs_factor_tail()) {
+                        // Continue only exogenous factors, never terminated legal cashflows.
+                        let mut normals = rng.normal4(base_path, step as u32);
+                        if antithetic {
+                            normals.iter_mut().for_each(|n| *n = -*n);
+                        }
+                        let transition = model.step(
+                            step - 1,
+                            spots[step - 1],
+                            model_steps[step - 1].factors,
+                            normals,
+                        )?;
+                        model_steps[step] = transition;
+                        discounts[step] = discounts[step - 1] * transition.discount;
+                        continue;
+                    }
                     break;
                 }
                 let schedule = &step_schedules[step];
@@ -1726,7 +1781,7 @@ fn price_lsmc_cb_internal(
                     }
                     conditional_put[step] = put_state.iter().any(FutureTriggerPathState::active);
                 }
-                if game_config.is_some() {
+                if legal_features || game_config.is_some() {
                     put_progress[step] = trigger_progress(&put_state);
                     soft_call_progress[step] = trigger_progress(&soft_state);
                 }
@@ -1758,6 +1813,7 @@ fn price_lsmc_cb_internal(
                 spots,
                 step_normals,
                 conversion_prices,
+                initial_conversion_price: contract.spec.spec.conversion.initial_price,
                 conversion_ratio_multiplier: contract.state.conversion_ratio_multiplier(),
                 outstanding_principal,
                 soft_call,
@@ -1775,7 +1831,9 @@ fn price_lsmc_cb_internal(
     };
     let mut path_states = simulate_paths(&PhiloxRng::new(config.seed), None)?;
 
-    let degree = if dynamics.is_some() {
+    let degree = if legal_features {
+        20
+    } else if dynamics.is_some() {
         match config.basis_degree {
             0 => 1,
             1 => 4,
@@ -1785,7 +1843,7 @@ fn price_lsmc_cb_internal(
     } else {
         config.basis_degree.saturating_add(1).min(16)
     };
-    let mut fitted_coefficients = vec![[0.0_f64; 17]; steps + 1];
+    let mut fitted_coefficients = vec![[0.0_f64; 20]; steps + 1];
     let mut values = vec![0.0; config.num_paths];
     let mut stopping = vec![StoppingAction::Redemption; config.num_paths];
     // A path that never exercises is stopped at maturity; a path that
@@ -1831,6 +1889,29 @@ fn price_lsmc_cb_internal(
         }
     }
 
+    // Conditional cash-bond tails use the full exogenous factor paths, not
+    // sampled default indicators; current-date coupons are added after capture.
+    let capture_floors =
+        dynamics.is_some_and(|m| step_times.iter().any(|t| m.capture_requested(*t)));
+    let mut floor_values = if capture_floors {
+        vec![terminal_context.terminal_cash.max(0.0); path_states.len()]
+    } else {
+        Vec::new()
+    };
+    let mut sampled_floor_values = if capture_floors {
+        path_states
+            .iter()
+            .map(|path| match path.default_step {
+                Some(step) if step == steps => {
+                    recovery_bond_cash_at(path, step, recovery_rate, default_policy)
+                }
+                Some(_) => 0.0,
+                None => terminal_context.terminal_cash.max(0.0),
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let mut root_training_continuation = None;
     if let Some(policy) = frozen_policy {
         let coefficients = &policy.coefficients;
@@ -1916,7 +1997,7 @@ fn price_lsmc_cb_internal(
                 / config.num_paths as f64;
         }
     } else {
-        let mut basis_cache = vec![[0.0_f64; 17]; config.num_paths];
+        let mut basis_cache = vec![[0.0_f64; 20]; config.num_paths];
         for step in (1..steps).rev() {
             for (value, path) in values.iter_mut().zip(&path_states) {
                 *value *=
@@ -1939,9 +2020,68 @@ fn price_lsmc_cb_internal(
                     stopping[index] = StoppingAction::Default;
                 }
             }
+            for (floor_value, path) in floor_values.iter_mut().zip(&path_states) {
+                let next = path.model_steps[step + 1];
+                let q = (-next.hazard_integral).exp();
+                *floor_value = next.discount
+                    * (q * *floor_value
+                        + (1.0 - q) * deterministic_principal[step + 1] * recovery_rate);
+            }
+            for (floor_value, path) in sampled_floor_values.iter_mut().zip(&path_states) {
+                *floor_value *=
+                    path_discount(path, &step_dfs, step + 1) / path_discount(path, &step_dfs, step);
+                if path.default_step == Some(step) {
+                    *floor_value = recovery_bond_cash_at(path, step, recovery_rate, default_policy);
+                } else if path.default_step.is_some_and(|d| d < step) {
+                    *floor_value = 0.0;
+                }
+            }
+            if let Some(model) = dynamics.filter(|m| m.capture_requested(step_times[step])) {
+                let mut coordinates = Vec::new();
+                let mut targets = Vec::new();
+                let mut floors = Vec::new();
+                let mut path_indices = Vec::new();
+                for (i, path) in path_states.iter().enumerate() {
+                    if path.default_step.is_none_or(|d| d > step) {
+                        coordinates.push([
+                            path.spots[step].ln(),
+                            path.model_steps[step].factors[0],
+                            path.model_steps[step].factors[1],
+                        ]);
+                        // Fixed unit-weight matched default control; conditional
+                        // mean is unchanged, even for an exercised CB target.
+                        targets.push(values[i] - sampled_floor_values[i] + floor_values[i]);
+                        floors.push(floor_values[i]);
+                        path_indices.push(i);
+                    }
+                }
+                let conversion_ratio = (schedule.conv_avail
+                    && !contract.spec.spec.transfer_restrictions.restricted)
+                    .then(|| path_states[0].conversion_ratio(step));
+                model.capture_continuation(
+                    step_times[step],
+                    &coordinates,
+                    &targets,
+                    &floors,
+                    &path_indices,
+                    conversion_ratio,
+                )?;
+            }
+            for floor_value in &mut floor_values {
+                *floor_value += step_bond_cash[step];
+            }
+            for (floor_value, path) in sampled_floor_values.iter_mut().zip(&path_states) {
+                if path.default_step.is_none_or(|d| d > step) {
+                    *floor_value += step_bond_cash[step];
+                }
+            }
             // No stopping decision consumes this fit. Greek/frozen-policy and
             // dual diagnostics still retain their full continuation coefficients.
-            if !collect_dual_stats && !collect_pathwise_stats && !schedule.has_exercise() {
+            if !collect_dual_stats
+                && !collect_pathwise_stats
+                && !schedule.has_exercise()
+                && !dynamics.is_some_and(|m| m.capture_requested(step_times[step]))
+            {
                 for (value, path) in values.iter_mut().zip(&path_states) {
                     if path.default_step.is_none_or(|default| default > step) {
                         *value += step_bond_cash[step];
@@ -1949,15 +2089,15 @@ fn price_lsmc_cb_internal(
                 }
                 continue;
             }
-            let mut matrix = [[0.0_f64; 17]; 17];
-            let mut rhs = [0.0_f64; 17];
+            let mut matrix = [[0.0_f64; 20]; 20];
+            let mut rhs = [0.0_f64; 20];
             let mut target_sum = 0.0;
             let mut alive_count = 0usize;
             for (index, path) in path_states.iter().enumerate() {
                 if !path.default_step.is_none_or(|default| default > step) {
                     continue;
                 }
-                let basis = continuation_basis(path, step, degree);
+                let basis = continuation_basis(path, step, degree, config.basis_degree);
                 basis_cache[index] = basis;
                 let target = values[index];
                 target_sum += target;
@@ -1974,11 +2114,8 @@ fn price_lsmc_cb_internal(
                     matrix[j][i] = matrix[i][j];
                 }
             }
-            for (index, row) in matrix.iter_mut().enumerate().take(degree) {
-                row[index] += 1e-8;
-            }
-            let mut coefficients = [0.0_f64; 17];
-            if !solve_dense_stack(&mut matrix, &mut rhs, degree) {
+            let mut coefficients = [0.0_f64; 20];
+            if !solve_scaled_stack(&matrix, &mut rhs, degree) {
                 if degree > 0 {
                     coefficients[0] = target_sum / alive_count.max(1) as f64;
                 }
@@ -2196,25 +2333,82 @@ fn price_lsmc_cb_internal(
         }
         floor = analytical_floor;
     }
+    let raw_mean = values.iter().sum::<f64>() / values.len() as f64;
+    let raw_se = pair_mean_and_se(&values).1;
+    let use_hybrid_cv = config.antithetic_control_variate
+        && dynamics.is_some_and(|m| m.risk_free_discount(step_times[steps]).is_some())
+        && deterministic_default.is_none()
+        && config.face_value_delisting.is_none()
+        && config.endogenous_reset.is_none()
+        && equity_loss == 1.0
+        && matches!(
+            default_policy,
+            DefaultResolutionPolicy::BondRecovery | DefaultResolutionPolicy::CashSettlement
+        )
+        && !contract.spec.spec.credit_support.secured
+        && contract.spec.spec.credit_support.guarantor.is_none()
+        && stopped_step.iter().any(|s| *s > 0);
+    if use_hybrid_cv {
+        let model = dynamics.unwrap();
+        let mut expected_rf = step_bond_cash[0];
+        for step in 1..=steps {
+            let cash = if step == steps {
+                terminal_context.terminal_cash.max(0.0)
+            } else {
+                step_bond_cash[step]
+            };
+            expected_rf += cash
+                * model
+                    .risk_free_discount(step_times[step])
+                    .ok_or(CbPricingError::NonFiniteResult)?;
+        }
+        let controls = path_states
+            .iter()
+            .zip(&path_floors)
+            .map(|(path, sample)| {
+                let mut q = 1.0;
+                let mut rb = step_bond_cash[0];
+                let mut rf = step_bond_cash[0];
+                for step in 1..=steps {
+                    let survive = (-path.model_steps[step].hazard_integral).exp();
+                    let cash = if step == steps {
+                        terminal_context.terminal_cash.max(0.0)
+                    } else {
+                        step_bond_cash[step]
+                    };
+                    let df = path.discounts[step];
+                    // Match the simulator's right-end event/default settlement convention.
+                    rb += q
+                        * ((1.0 - survive) * deterministic_principal[step] * recovery_rate
+                            + survive * cash)
+                        * df;
+                    rf += cash * df;
+                    q *= survive;
+                }
+                [sample - rb, rf - expected_rf]
+            })
+            .collect::<Vec<_>>();
+        let corrected_floor = cross_fit_controls(&path_floors, &controls, &path_floors);
+        floor = corrected_floor.iter().sum::<f64>() / corrected_floor.len() as f64;
+        // In-sample exercise fits depend on all paths. Fit the control weights
+        // to the independent cash-bond proxy in that case, rather than leaking
+        // a held-out pair through the shared stopping-policy regression.
+        let fit_values = if config.out_of_sample_evaluation
+            || !step_schedules[..steps]
+                .iter()
+                .any(LsmcStepSchedule::has_exercise)
+        {
+            &values
+        } else {
+            &path_floors
+        };
+        values = cross_fit_controls(&values, &controls, fit_values);
+    }
     if values.iter().any(|v| !v.is_finite()) || !floor.is_finite() {
         return Err(CbPricingError::NonFiniteResult);
     }
-    let mean = values.iter().sum::<f64>() / config.num_paths as f64;
-    // Antithetic pairs are independent sampling units, not their individual paths.
-    // A final unpaired path retains its single-path weight in the clustered SE.
-    let clusters = values.len().div_ceil(2);
-    let standard_error = if clusters > 1 && values.iter().any(|v| *v != values[0]) {
-        let squared_residuals = values
-            .chunks(2)
-            .map(|pair| {
-                let residual = pair.iter().sum::<f64>() - pair.len() as f64 * mean;
-                residual * residual
-            })
-            .sum::<f64>();
-        (squared_residuals * clusters as f64 / (clusters - 1) as f64).sqrt() / values.len() as f64
-    } else {
-        0.0
-    };
+    // A final singleton retains its single-path weight in the clustered SE.
+    let (mean, standard_error) = pair_mean_and_se(&values);
     let ci_95_half_width = 1.959_963_984_540_054 * standard_error;
     let mut stopping_counts = [0usize; 4];
     for action in &stopping {
@@ -2245,6 +2439,7 @@ fn price_lsmc_cb_internal(
         details: vec![
             format!("paths:{}", config.num_paths),
             format!("steps:{}", steps),
+            format!("regression:unit-variance;legal-features:{legal_features}"),
             format!(
                 "exchange-closes:{}",
                 step_schedules
@@ -2256,6 +2451,11 @@ fn price_lsmc_cb_internal(
             format!("ci95:{ci_95_half_width:.6}"),
         ],
     };
+    if config.antithetic_control_variate {
+        diagnostics.capability.details.push(format!(
+            "cv:hybrid-matched:{};raw-mean:{raw_mean:.12};raw-se:{raw_se:.12};controlled-mean:{mean:.12};controlled-se:{standard_error:.12}",
+            use_hybrid_cv));
+    }
     if dynamics.is_some() {
         diagnostics
             .capability
@@ -2436,14 +2636,45 @@ fn path_discount(path: &PathState, deterministic: &[f64], step: usize) -> f64 {
         .unwrap_or(deterministic[step])
 }
 
-fn continuation_basis(path: &PathState, step: usize, degree: usize) -> [f64; 17] {
+fn continuation_basis(
+    path: &PathState,
+    step: usize,
+    degree: usize,
+    polynomial_degree: usize,
+) -> [f64; 20] {
     let moneyness = path.spots[step] / path.conversion_prices[step].max(1e-8);
+    let progress = [
+        path.soft_call_progress.get(step).copied().unwrap_or(0.0),
+        path.put_progress.get(step).copied().unwrap_or(0.0),
+        path.conversion_prices[step] / path.initial_conversion_price,
+    ];
     let Some(model) = path.model_steps.get(step) else {
-        return chebyshev_basis_stack(moneyness, degree).0;
+        let mut basis = chebyshev_basis_stack(moneyness, polynomial_degree.saturating_add(1)).0;
+        if degree == 20 {
+            basis[17..20].copy_from_slice(&progress);
+        }
+        return basis;
     };
-    let x = moneyness.max(1e-12).ln();
-    let z = 10.0 * model.factors[0];
-    let y = model.factors[1];
+    let mut basis = hybrid_continuation_basis(
+        moneyness.max(1e-12).ln(),
+        model.factors[0],
+        model.factors[1],
+    );
+    if degree == 20 {
+        let terms = match polynomial_degree {
+            0 => 1,
+            1 => 4,
+            2 => 10,
+            _ => 17,
+        };
+        basis[terms..17].fill(0.0);
+        basis[17..20].copy_from_slice(&progress);
+    }
+    basis
+}
+
+pub(crate) fn hybrid_continuation_basis(x: f64, rate_z: f64, y: f64) -> [f64; 20] {
+    let z = 10.0 * rate_z;
     [
         1.0,
         x,
@@ -2462,6 +2693,9 @@ fn continuation_basis(path: &PathState, step: usize, degree: usize) -> [f64; 17]
         x * x * y,
         x * z * z,
         x * y * y,
+        0.0,
+        0.0,
+        0.0,
     ]
 }
 
@@ -2742,7 +2976,7 @@ fn approximate_step_value(
     terminal_context: &TerminalPayoffContext<'_>,
     schedule: &LsmcStepSchedule<'_>,
     step_bond_cash: &[f64],
-    fitted_coefficients: &[[f64; 17]],
+    fitted_coefficients: &[[f64; 20]],
     degree: usize,
     sigma: f64,
     recovery_rate: f64,
@@ -2783,8 +3017,16 @@ fn approximate_step_value(
         return (value, Some(action));
     }
 
-    let coefficients = fitted_coefficients.get(step).copied().unwrap_or([0.0; 17]);
-    let (basis, _) = chebyshev_basis_stack(spot / path.conversion_prices[step].max(1e-8), degree);
+    let coefficients = fitted_coefficients.get(step).copied().unwrap_or([0.0; 20]);
+    let mut basis = chebyshev_basis_stack(
+        spot / path.conversion_prices[step].max(1e-8),
+        config.basis_degree.saturating_add(1),
+    )
+    .0;
+    if degree == 20 {
+        basis[17..20]
+            .copy_from_slice(&continuation_basis(path, step, degree, config.basis_degree)[17..20]);
+    }
     let continuation =
         (dot(&coefficients[..degree], &basis[..degree]) + step_bond_cash[step]).max(0.0);
     let obstacles = step_obstacles(contract, config, path, step, spot, schedule, sigma);
@@ -2807,7 +3049,7 @@ fn conditional_discounted_next_value(
     step_schedules: &[LsmcStepSchedule<'_>],
     step_bond_cash: &[f64],
     step_dfs: &[f64],
-    fitted_coefficients: &[[f64; 17]],
+    fitted_coefficients: &[[f64; 20]],
     degree: usize,
     sigma: f64,
 ) -> f64 {
@@ -2913,7 +3155,7 @@ fn compute_lsmc_dual_stats(
     step_schedules: &[LsmcStepSchedule<'_>],
     step_bond_cash: &[f64],
     step_dfs: &[f64],
-    fitted_coefficients: &[[f64; 17]],
+    fitted_coefficients: &[[f64; 20]],
     degree: usize,
     sigma: f64,
 ) -> LsmcDualStats {
@@ -3129,7 +3371,7 @@ fn evaluate_paths_with_coefficients(
     step_schedules: &[LsmcStepSchedule<'_>],
     step_bond_cash: &[f64],
     step_dfs: &[f64],
-    fitted_coefficients: &[[f64; 17]],
+    fitted_coefficients: &[[f64; 20]],
     degree: usize,
     sigma: f64,
     frozen_policy: Option<&LsmcStoppingPolicy>,
@@ -3195,7 +3437,7 @@ fn evaluate_paths_with_coefficients(
                 stopping[index] = StoppingAction::Default;
             }
         }
-        let coefficients = fitted_coefficients.get(step).copied().unwrap_or([0.0; 17]);
+        let coefficients = fitted_coefficients.get(step).copied().unwrap_or([0.0; 20]);
         let cash = step_bond_cash[step];
         for (index, path) in path_states.iter().enumerate() {
             if !path.default_step.is_none_or(|default| default > step) {
@@ -3207,7 +3449,7 @@ fn evaluate_paths_with_coefficients(
             }) {
                 continue;
             }
-            let basis = continuation_basis(path, step, degree);
+            let basis = continuation_basis(path, step, degree, config.basis_degree);
             let continuation = (dot(&coefficients[..degree], &basis[..degree]) + cash).max(0.0);
             let obstacles = step_obstacles(
                 contract,
@@ -3251,6 +3493,89 @@ fn evaluate_paths_with_coefficients(
 }
 
 #[inline]
+fn pair_mean_and_se(values: &[f64]) -> (f64, f64) {
+    let n = values.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let mean = values.iter().sum::<f64>() / n as f64;
+    if values.iter().all(|v| *v == values[0]) {
+        return (mean, 0.0);
+    }
+    let clusters = n.div_ceil(2);
+    let variance = values
+        .chunks(2)
+        .map(|p| (p.iter().sum::<f64>() - p.len() as f64 * mean).powi(2))
+        .sum::<f64>();
+    let se = if clusters > 1 {
+        (variance * clusters as f64 / (clusters - 1) as f64).sqrt() / n as f64
+    } else {
+        0.0
+    };
+    (mean, se)
+}
+
+/// Two-fold control fitting splits whole independent antithetic clusters.
+fn cross_fit_controls(values: &[f64], controls: &[[f64; 2]], fit_values: &[f64]) -> Vec<f64> {
+    let clusters = fit_values
+        .chunks(2)
+        .zip(controls.chunks(2))
+        .map(|(v, h)| {
+            let n = v.len() as f64;
+            (
+                n,
+                [
+                    v.iter().sum::<f64>() / n,
+                    h.iter().map(|h| h[0]).sum::<f64>() / n,
+                    h.iter().map(|h| h[1]).sum::<f64>() / n,
+                ],
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut result = values.to_vec();
+    for fold in 0..2 {
+        let train = clusters
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 2 != fold)
+            .map(|(_, x)| x)
+            .collect::<Vec<_>>();
+        if train.len() < 4 {
+            continue;
+        }
+        let weight = train.iter().map(|(w, _)| *w).sum::<f64>();
+        let means: [f64; 3] =
+            std::array::from_fn(|k| train.iter().map(|(w, x)| w * x[k]).sum::<f64>() / weight);
+        let cov = |i: usize, j: usize| {
+            train
+                .iter()
+                .map(|(w, x)| w * (x[i] - means[i]) * (x[j] - means[j]))
+                .sum::<f64>()
+        };
+        let a = cov(1, 1);
+        let b = cov(1, 2);
+        let c = cov(2, 2);
+        let u = cov(0, 1);
+        let v = cov(0, 2);
+        let det = a * c - b * b;
+        let beta = if a > 1e-18 && c > 1e-18 && det > 1e-10 * a * c {
+            [(u * c - v * b) / det, (v * a - u * b) / det]
+        } else if a >= c && a > 1e-18 {
+            [u / a, 0.0]
+        } else if c > 1e-18 {
+            [0.0, v / c]
+        } else {
+            [0.0; 2]
+        };
+        for i in 0..result.len() {
+            if (i / 2) % 2 == fold {
+                result[i] -= beta[0] * controls[i][0] + beta[1] * controls[i][1];
+            }
+        }
+    }
+    result
+}
+
 fn sample_mean_and_se(samples: &[f64]) -> (f64, f64) {
     if samples.is_empty() {
         return (0.0, 1e-12);
@@ -4010,7 +4335,7 @@ fn active_put_window(contract: &ResolvedConvertibleBond, date: ql_time::Date) ->
         .any(|window| date >= window.start_date && date <= window.end_date)
 }
 
-fn chebyshev_basis_stack(moneyness: f64, degree: usize) -> ([f64; 17], usize) {
+fn chebyshev_basis_stack(moneyness: f64, degree: usize) -> ([f64; 20], usize) {
     let m = if moneyness.is_finite() {
         moneyness.max(0.0)
     } else {
@@ -4018,7 +4343,7 @@ fn chebyshev_basis_stack(moneyness: f64, degree: usize) -> ([f64; 17], usize) {
     };
     let x = ((m - 1.0) / (m + 1.0)).clamp(-1.0, 1.0);
     let degree = degree.min(16);
-    let mut basis = [0.0_f64; 17];
+    let mut basis = [0.0_f64; 20];
     if degree == 0 {
         return (basis, degree);
     }
@@ -4032,7 +4357,58 @@ fn chebyshev_basis_stack(moneyness: f64, degree: usize) -> ([f64; 17], usize) {
     (basis, degree)
 }
 
-fn solve_dense_stack(matrix: &mut [[f64; 17]; 17], rhs: &mut [f64; 17], n: usize) -> bool {
+/// Standardize nonconstant columns before solving. Absorb the frozen affine
+/// scales into the returned raw-basis coefficients, so every policy evaluator
+/// (including out-of-sample paths) uses exactly the same fitted transformation.
+pub(crate) fn solve_scaled_stack(gram: &[[f64; 20]; 20], rhs: &mut [f64; 20], n: usize) -> bool {
+    if n == 0
+        || n > 20
+        || !gram[0][0].is_finite()
+        || gram[0][0] <= 0.0
+        || rhs[..n].iter().any(|x| !x.is_finite())
+        || gram[..n]
+            .iter()
+            .any(|row| row[..n].iter().any(|x| !x.is_finite()))
+    {
+        return false;
+    }
+    let count = gram[0][0];
+    let mut means = [0.0; 20];
+    let mut scales = [1.0; 20];
+    let mut active = vec![0];
+    for i in 1..n {
+        means[i] = gram[0][i] / count;
+        let var = (gram[i][i] / count - means[i] * means[i]).max(0.0);
+        if var > 1e-12 * (gram[i][i] / count).abs() {
+            scales[i] = var.sqrt();
+            active.push(i);
+        }
+    }
+    let mut matrix = [[0.0; 20]; 20];
+    let mut target = [0.0; 20];
+    for (ii, &i) in active.iter().enumerate() {
+        target[ii] = (rhs[i] - means[i] * rhs[0]) / scales[i];
+        for (jj, &j) in active.iter().enumerate() {
+            matrix[ii][jj] = (gram[i][j] - means[i] * gram[0][j] - means[j] * gram[0][i]
+                + count * means[i] * means[j])
+                / (scales[i] * scales[j]);
+        }
+        if i > 0 {
+            matrix[ii][ii] += 1e-10 * count;
+        }
+    }
+    if !solve_dense_stack(&mut matrix, &mut target, active.len()) {
+        return false;
+    }
+    *rhs = [0.0; 20];
+    for (ii, &i) in active.iter().enumerate() {
+        rhs[i] = target[ii] / scales[i];
+    }
+    rhs[0] -= (1..n).map(|i| rhs[i] * means[i]).sum::<f64>();
+    true
+}
+
+fn solve_dense_stack(matrix: &mut [[f64; 20]; 20], rhs: &mut [f64; 20], n: usize) -> bool {
     for pivot in 0..n {
         let mut best = pivot;
         for row in (pivot + 1)..n {
@@ -4083,7 +4459,7 @@ fn reset_game_basis(
     put: f64,
     call: f64,
     degree: usize,
-) -> [f64; 17] {
+) -> [f64; 20] {
     let n = degree.min(6) + 1;
     let (mut basis, _) = chebyshev_basis_stack(spot / strike.max(1e-12), n);
     let x = ((spot / strike - 1.0) / (spot / strike + 1.0)).clamp(-1.0, 1.0);
@@ -4171,10 +4547,10 @@ fn fit_reset_game(
     equity_loss: f64,
     policy: DefaultResolutionPolicy,
     sigma: f64,
-) -> Result<Vec<[f64; 17]>, CbPricingError> {
+) -> Result<Vec<[f64; 20]>, CbPricingError> {
     let steps = schedules.len() - 1;
     let n = config.basis_degree.min(6) + 6;
-    let mut fits = vec![[0.0; 17]; steps + 1];
+    let mut fits = vec![[0.0; 20]; steps + 1];
     let mut values = vec![0.0; paths.len()];
     let mut floors = vec![0.0; paths.len()];
     for (i, path) in paths.iter().enumerate() {
@@ -4205,9 +4581,8 @@ fn fit_reset_game(
     }
     for step in (1..steps).rev() {
         let discount = dfs[step + 1] / dfs[step].max(1e-12);
-        let mut matrix = [[0.0; 17]; 17];
-        let mut rhs = [0.0; 17];
-        let mut sums = [0.0; 17];
+        let mut matrix = [[0.0; 20]; 20];
+        let mut rhs = [0.0; 20];
         let mut count = 0.0;
         for (i, path) in paths.iter().enumerate() {
             debug_assert!(
@@ -4242,7 +4617,6 @@ fn fit_reset_game(
             let excess = (values[i] - floors[i]).max(0.0);
             count += 1.0;
             for j in 0..n {
-                sums[j] += basis[j];
                 rhs[j] += basis[j] * excess;
                 for k in 0..n {
                     matrix[j][k] += basis[j] * basis[k];
@@ -4251,20 +4625,7 @@ fn fit_reset_game(
         }
         if count > 0.0 {
             let mean = rhs[0] / count;
-            for j in 1..n {
-                let variance = (matrix[j][j] / count - (sums[j] / count).powi(2)).max(0.0);
-                if variance <= 1e-10 {
-                    for k in 0..n {
-                        matrix[j][k] = 0.0;
-                        matrix[k][j] = 0.0;
-                    }
-                    matrix[j][j] = 1.0;
-                    rhs[j] = 0.0;
-                } else {
-                    matrix[j][j] += 1e-8;
-                }
-            }
-            if solve_dense_stack(&mut matrix, &mut rhs, n) {
+            if solve_scaled_stack(&matrix, &mut rhs, n) {
                 fits[step] = rhs;
             } else {
                 fits[step][0] = mean;
@@ -4315,7 +4676,7 @@ fn evaluate_reset_game_paths(
     dfs: &[f64],
     conditional_floors: &[f64],
     terminal: &TerminalPayoffContext<'_>,
-    fits: &[[f64; 17]],
+    fits: &[[f64; 20]],
     recovery: f64,
     equity_loss: f64,
     policy: DefaultResolutionPolicy,

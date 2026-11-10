@@ -534,6 +534,7 @@ name = "ql-portfolio"
 version = "0.2.0"
 dependencies = [
  "ccb",
+ "nalgebra",
  "ql-ad",
  "ql-curves",
  "ql-fixed-income",

@@ -24,56 +24,92 @@ pub struct GairatPolalaCheyetteCapletReport<T: Real = f64> {
     pub bachelier_caplet_pv: T,
     pub calibration_rmse: T,
 }
+// (1 - exp(-x))/x, with generic tangents at x = 0.
+pub(crate) fn decay_integral_ratio<T: Real>(x: T) -> T {
+    if x.val().abs() < 1e-4 {
+        T::one() - x * 0.5 + x * x / 6.0 - x * x * x / 24.0
+    } else {
+        (T::one() - (-x).exp()) / x
+    }
+}
+
+/// Positive-forward local-vol approximation; finite strikes may lie on either side.
+/// Panics on invalid times, negative kappa or nonpositive calibration targets.
 pub fn evaluate_gairat_polala_cheyette_local_vol_caplet<T: Real>(
     s: &GairatPolalaCheyetteCapletSpec<T>,
 ) -> GairatPolalaCheyetteCapletReport<T> {
+    assert!(
+        [
+            s.forward_rate,
+            s.strike_rate,
+            s.fixing_time_t1,
+            s.payment_time_t2,
+            s.mean_reversion_kappa,
+            s.initial_sigma0,
+            s.initial_skew_b,
+            s.target_atm_normal_vol,
+            s.target_otm_normal_vol,
+            s.discount_factor_t2,
+        ]
+        .iter()
+        .all(|x| x.val().is_finite()),
+        "finite caplet inputs required"
+    );
+    assert!(
+        s.forward_rate.val() > 0.0
+            && s.fixing_time_t1.val() >= 0.0
+            && s.payment_time_t2.val() > s.fixing_time_t1.val()
+            && s.mean_reversion_kappa.val() >= 0.0
+            && s.initial_sigma0.val() >= 0.0
+            && s.target_atm_normal_vol.val() > 0.0
+            && s.target_otm_normal_vol.val() > 0.0
+            && s.discount_factor_t2.val() > 0.0,
+        "positive forward, accrual, target vols and discount; nonnegative fixing time, kappa and sigma required"
+    );
     let k = s.mean_reversion_kappa;
-    let t = s.fixing_time_t1.max_val(T::from_f64(1e-8));
-    let tau = (s.payment_time_t2 - s.fixing_time_t1).max_val(T::from_f64(1e-8));
-    let e = (-T::from_f64(2.0) * k * t).exp();
-    let q = (T::one() - e) / (T::from_f64(2.0) * k).max_val(T::from_f64(1e-8));
-    let y = s.initial_sigma0
+    let t = s.fixing_time_t1;
+    let tau = s.payment_time_t2 - t;
+    let q_over_t = decay_integral_ratio(k * t * 2.0);
+    let q = t * q_over_t;
+    let y_over_t = s.initial_sigma0
         * s.initial_sigma0
-        * q
+        * q_over_t
         * (T::one()
-            + T::from_f64(1.5)
-                * s.initial_skew_b
-                * s.initial_skew_b
-                * s.initial_sigma0
-                * s.initial_sigma0
-                * q);
-    let b = (T::one() - (-k * tau).exp()) / k.max_val(T::from_f64(1e-8));
-    let base = (T::one() + tau * s.forward_rate) / tau * b * (y / t).sqrt();
-    let skew = T::one()
-        + T::from_f64(0.5) * s.initial_skew_b * b * (s.strike_rate - s.forward_rate)
-            / s.forward_rate.max_val(T::from_f64(1e-8));
-    let pre = base * skew;
-    let f_safe = s.forward_rate.max_val(T::from_f64(1e-8));
-    let dk_rel = (s.strike_rate - s.forward_rate) / f_safe;
-    let dk_safe = if dk_rel.abs() < T::from_f64(1e-6) {
-        T::from_f64(1e-6)
+            + s.initial_skew_b * s.initial_skew_b * s.initial_sigma0 * s.initial_sigma0 * q * 1.5);
+    let y = t * y_over_t;
+    let b = tau * decay_integral_ratio(k * tau);
+    let scale = (T::one() + tau * s.forward_rate) / tau * b;
+    let dk_rel = (s.strike_rate - s.forward_rate) / s.forward_rate;
+    let pre = scale * y_over_t.sqrt() * (T::one() + s.initial_skew_b * b * dk_rel * 0.5);
+    // ATM does not identify skew. Nearby strikes use a signed denominator floor.
+    let dk_safe = if dk_rel.val().abs() < 1e-6 {
+        T::from_f64(if dk_rel.val() < 0.0 { -1e-6 } else { 1e-6 })
     } else {
         dk_rel
     };
-    let atm_target = s.target_atm_normal_vol.max_val(T::from_f64(1e-8));
-    let cal_skew = T::from_f64(2.0) * (s.target_otm_normal_vol / atm_target - T::one())
-        / (b * dk_safe).max_val(T::from_f64(1e-12));
-    let scale_factor = (T::one() + tau * s.forward_rate) / tau * b / t.sqrt();
-    let y_target_ratio = atm_target / scale_factor.max_val(T::from_f64(1e-8));
-    let y_target = y_target_ratio * y_target_ratio;
-    let disc_y = (T::one() + T::from_f64(6.0) * cal_skew * cal_skew * y_target).sqrt();
-    let u_cal = T::from_f64(2.0) * y_target / (T::one() + disc_y);
-    let cal_sigma = (u_cal / q.max_val(T::from_f64(1e-12)))
-        .max_val(T::from_f64(1e-12))
-        .sqrt();
-    let y_cal = u_cal * (T::one() + T::from_f64(1.5) * cal_skew * cal_skew * u_cal);
-    let atm_cal = scale_factor * y_cal.max_val(T::from_f64(1e-16)).sqrt();
-    let cal_vol = atm_cal * (T::one() + T::from_f64(0.5) * cal_skew * b * dk_rel);
-    let std_n = cal_vol * tau.sqrt();
-    let d = (s.forward_rate - s.strike_rate) / std_n.max_val(T::from_f64(1e-8));
+    let atm_target = s.target_atm_normal_vol;
+    let cal_skew = if dk_rel.val() == 0.0 {
+        T::zero()
+    } else {
+        (s.target_otm_normal_vol / atm_target - T::one()) * 2.0 / (b * dk_safe)
+    };
+    // Work per unit fixing time to retain the exact t1 = 0 limit.
+    let y_target_over_t = (atm_target / scale) * (atm_target / scale);
+    let disc_y = (T::one() + cal_skew * cal_skew * t * y_target_over_t * 6.0).sqrt();
+    let u_over_t = y_target_over_t * 2.0 / (T::one() + disc_y);
+    let cal_sigma = (u_over_t / q_over_t).sqrt();
+    let atm_cal = scale * (u_over_t * (T::one() + cal_skew * cal_skew * t * u_over_t * 1.5)).sqrt();
+    let cal_vol = atm_cal * (T::one() + cal_skew * b * dk_rel * 0.5);
+    let intrinsic = s.forward_rate - s.strike_rate;
     let pv = s.discount_factor_t2
         * tau
-        * ((s.forward_rate - s.strike_rate) * d.norm_cdf() + std_n * d.norm_pdf());
+        * if t.val() == 0.0 {
+            intrinsic.max_val(T::zero())
+        } else {
+            let std_n = cal_vol * t.sqrt();
+            let d = intrinsic / std_n;
+            intrinsic * d.norm_cdf() + std_n * d.norm_pdf()
+        };
     let rmse = (((cal_vol - s.target_otm_normal_vol) * (cal_vol - s.target_otm_normal_vol)
         + (atm_cal - s.target_atm_normal_vol) * (atm_cal - s.target_atm_normal_vol))
         / T::from_f64(2.0)

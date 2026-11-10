@@ -1459,3 +1459,942 @@ fn fractional_default_stock_settlement_obeys_discounted_equity_martingale() {
         );
     }
 }
+
+#[test]
+fn w5_post_dividend_conditioning_is_order_independent_and_preserves_calibration() {
+    let base = simple_contract(false);
+    let today = base.valuation_date;
+    let mut s = base.spec.spec;
+    s.conversion.window_start = s.maturity_date;
+    s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+    let c = resolve_spec(s.clone(), today);
+    let mut m = market(None);
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.0;
+    m.dividends = vec![
+        ccb::DiscreteDividend {
+            date: today.add_days(182),
+            amount: 2.0,
+        },
+        ccb::DiscreteDividend {
+            date: today.add_days(300),
+            amount: 3.0,
+        },
+    ];
+    let model = HwHazardCbModel {
+        rate_volatility: 0.0,
+        hazard_log_volatility: 0.0,
+        ..Default::default()
+    };
+    let cfg = LsmcConfig {
+        enable_extended_clauses: true,
+        ..config(32)
+    };
+    let prepared = ccb::prepare_hybrid_cb_model(&c, &m, &model, &cfg).unwrap();
+    let frozen_scales = prepared.survival_scales().to_vec();
+    let query = |day: f64| {
+        let rolled = resolve_spec(s.clone(), today.add_days(day.floor() as i32));
+        let t = day / 365.0;
+        let r = ccb::price_hybrid_amc_cb_conditioned(
+            &rolled,
+            &prepared,
+            ccb::HybridCbConditionalState {
+                horizon_time: t,
+                log_spot: 100.0f64.ln(),
+                rate_z: 0.0,
+                hazard_y: 0.0,
+            },
+            None,
+            &cfg,
+        )
+        .unwrap();
+        let expected = 100.0
+            - m.dividends
+                .iter()
+                .filter(|d| d.date > rolled.valuation_date)
+                .map(|d| {
+                    d.amount * m.discount_factor((d.date - today) as f64 / 365.0)
+                        / m.discount_factor(t)
+                })
+                .sum::<f64>();
+        assert_close(r.total_price, expected, 2e-10);
+        r.total_price
+    };
+    let days = [181.0, 181.75, 182.0, 182.25, 183.0, 301.0];
+    let first = days.map(query);
+    for i in (0..days.len()).rev() {
+        assert_eq!(query(days[i]), first[i]);
+    }
+    assert_eq!(prepared.market(), &m);
+    assert_eq!(prepared.survival_scales(), frozen_scales);
+}
+
+#[test]
+fn w5_newton_calibration_reproduces_every_target_with_frozen_independent_masses() {
+    let mut c = simple_contract(true);
+    c.future_exchange_dates.clear();
+    let cfg = config(257); // Odd calibration sample retains the unpaired path.
+    let model = HwHazardCbModel {
+        hazard_log_volatility: 1.2,
+        rate_volatility: 0.08,
+        equity_rate_correlation: 0.2,
+        equity_hazard_correlation: -0.2,
+        rate_hazard_correlation: 0.4,
+        ..Default::default()
+    };
+    for hazard in [0.0, 0.3, 45.0] {
+        let mut m = market(Some(hazard));
+        m.credit_curve.as_mut().unwrap().hazard_rates = vec![0.0, hazard, hazard];
+        let p = ccb::prepare_hybrid_cb_model(&c, &m, &model, &cfg).unwrap();
+        assert_eq!(p.contract(), &c);
+        assert_eq!(p.model(), &model);
+        let rng = ql_math::PhiloxRng::new(cfg.seed ^ 0xA57C_19D3_EB62_804F);
+        let mut ys = vec![0.0f64; cfg.num_paths];
+        let mut weights = vec![1.0; cfg.num_paths];
+        for (step, times) in p.times().windows(2).enumerate() {
+            let dt = times[1] - times[0];
+            let factor = factor_psd_covariance(
+                hw_gaussian_step(
+                    model.rate_mean_reversion,
+                    model.rate_volatility,
+                    model.hazard_mean_reversion,
+                    model.hazard_log_volatility,
+                    model.equity_rate_correlation,
+                    model.equity_hazard_correlation,
+                    model.rate_hazard_correlation,
+                    dt,
+                    0.0,
+                    0.0,
+                )
+                .unwrap()
+                .covariance,
+            )
+            .unwrap();
+            for i in 0..cfg.num_paths {
+                let normals = rng.normal4((i / 2) as u64, step as u32);
+                let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                let next = (-model.hazard_mean_reversion * dt).exp() * ys[i]
+                    + (0..4)
+                        .map(|j| factor[2][j] * normals[j] * sign)
+                        .sum::<f64>();
+                let mass = 0.5 * dt * (ys[i].exp() + next.exp());
+                weights[i] *= (-p.survival_scales()[step] * mass).exp();
+                ys[i] = next;
+            }
+            let q = weights.iter().sum::<f64>() / cfg.num_paths as f64;
+            assert_close(q, m.survival_probability(times[1]), 1e-13);
+            assert!(p.calibration_iterations()[step] <= 128);
+            if times[1] <= 0.5 || hazard == 0.0 {
+                assert_eq!(p.survival_scales()[step], 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn w5_lsmc_integrates_pillar_hazard_and_piecewise_linear_borrow_exactly() {
+    let mut spec = simple_contract(true).spec.spec;
+    let today = spec.issue_date;
+    spec.maturity_date = today.add_days(365);
+    spec.conversion.window_end = spec.maturity_date;
+    let mut c = resolve_spec(spec.clone(), today);
+    c.future_exchange_dates.clear();
+    let mut m = market(Some(0.1));
+    m.discount_curve.discounts.fill(1.0);
+    let credit = m.credit_curve.as_mut().unwrap();
+    credit.pillar_times = vec![0.17, 0.63, 1.0];
+    credit.hazard_rates = vec![0.02, 1.0, 0.1];
+    let cfg = LsmcConfig {
+        steps_per_year: 1,
+        use_bond_floor_control_variate: true,
+        ..config(512)
+    };
+    let r = ccb::price_lsmc_cb(&c, &m, &cfg).unwrap();
+    let q = (-0.17f64 * 0.02 - 0.46 * 1.0 - 0.37 * 0.1).exp();
+    assert_close(r.total_price, 100.0 * q + 40.0 * (1.0 - q), 1e-10);
+    spec.transfer_restrictions.restricted = false;
+    spec.conversion.window_start = spec.maturity_date;
+    spec.conversion.mandatory_conversion_date = Some(spec.maturity_date);
+    let mut c = resolve_spec(spec, today);
+    c.future_exchange_dates.clear();
+    m.credit_curve = None;
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.0;
+    m.borrow_curve = Some(ccb::CurveSnapshot {
+        times: vec![0.0, 0.17, 0.63, 1.0],
+        values: vec![0.01, 0.6, 0.03, 0.2],
+        extrapolation: CurveExtrapolation::FlatForward,
+    });
+    let r = ccb::price_lsmc_cb(
+        &c,
+        &m,
+        &LsmcConfig {
+            enable_extended_clauses: true,
+            ..cfg
+        },
+    )
+    .unwrap();
+    let integral =
+        0.17 * 0.5 * (0.01 + 0.6) + 0.46 * 0.5 * (0.6 + 0.03) + 0.37 * 0.5 * (0.03 + 0.2);
+    assert_close(r.total_price, 100.0 * f64::exp(-integral), 1e-10);
+}
+
+#[test]
+fn w5_prepared_trajectory_matches_sampled_default_cashflows_and_continues_factors() {
+    let mut c = simple_contract(true);
+    c.future_exchange_dates.clear();
+    let m = market(Some(0.8));
+    let model = HwHazardCbModel {
+        rate_volatility: 0.08,
+        hazard_log_volatility: 0.5,
+        rate_hazard_correlation: 0.5,
+        ..Default::default()
+    };
+    let cfg = config(65);
+    let p = ccb::prepare_hybrid_cb_model(&c, &m, &model, &cfg).unwrap();
+    let state = ccb::HybridCbConditionalState {
+        horizon_time: 0.0,
+        log_spot: m.spot.ln(),
+        rate_z: 0.0,
+        hazard_y: 0.0,
+    };
+    let report = ccb::price_hybrid_amc_cb_conditioned(&c, &p, state, None, &cfg).unwrap();
+    let mut values = Vec::new();
+    let mut observed_default = false;
+    for i in 0..cfg.num_paths {
+        let path = p.sample_path_trajectory(state, cfg.seed, i).unwrap();
+        assert_eq!(path.len(), p.times().len());
+        let first = path.iter().position(|x| x.defaulted);
+        if let Some(k) = first {
+            observed_default = true;
+            assert!(path[k..].iter().all(|x| x.defaulted));
+            assert!(
+                path[k..]
+                    .windows(2)
+                    .all(|w| w[0].state.rate_z != w[1].state.rate_z)
+            );
+        }
+        values.push(first.map_or(100.0 * path.last().unwrap().discount, |k| {
+            40.0 * path[k].discount
+        }));
+    }
+    assert!(observed_default);
+    assert_close(
+        report.total_price,
+        values.iter().sum::<f64>() / cfg.num_paths as f64,
+        1e-11,
+    );
+    assert!(
+        p.sample_path_trajectory(
+            ccb::HybridCbConditionalState {
+                horizon_time: 0.12345,
+                ..state
+            },
+            1,
+            0
+        )
+        .is_err()
+    );
+    assert!(
+        p.sample_path_trajectory(
+            ccb::HybridCbConditionalState {
+                hazard_y: f64::NAN,
+                ..state
+            },
+            1,
+            0
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn w5_matched_hybrid_controls_reduce_variance_without_bias_across_replications() {
+    let mut c = simple_contract(true);
+    c.future_exchange_dates.clear();
+    let m = market(Some(0.25));
+    let model = HwHazardCbModel {
+        rate_volatility: 0.1,
+        hazard_log_volatility: 0.4,
+        rate_hazard_correlation: 0.6,
+        ..Default::default()
+    };
+    let mut differences = Vec::new();
+    let mut raw_variance = 0.0;
+    let mut cv_variance = 0.0;
+    let p = ccb::prepare_hybrid_cb_model(&c, &m, &model, &config(1025)).unwrap();
+    let state = ccb::HybridCbConditionalState {
+        horizon_time: 0.0,
+        log_spot: m.spot.ln(),
+        rate_z: 0.0,
+        hazard_y: 0.0,
+    };
+    // Independent reference integrates out default uniforms and uses the exact
+    // risk-free conditional mean, under this same frozen calibrated law.
+    let rf_mean = 100.0 * m.discount_factor(*p.times().last().unwrap());
+    let references = (0..16_384)
+        .map(|i| {
+            let path = p.sample_path_trajectory(state, 718_937, i).unwrap();
+            let end = path.last().unwrap();
+            path.windows(2)
+                .map(|w| 40.0 * (w[0].survival - w[1].survival) * w[1].discount)
+                .sum::<f64>()
+                + 100.0 * end.survival * end.discount
+                - (100.0 * end.discount - rf_mean)
+        })
+        .collect::<Vec<_>>();
+    let reference = references.iter().sum::<f64>() / references.len() as f64;
+    let pair_means = references
+        .chunks(2)
+        .map(|v| 0.5 * (v[0] + v[1]))
+        .collect::<Vec<_>>();
+    let ref_se = (pair_means
+        .iter()
+        .map(|v| (v - reference).powi(2))
+        .sum::<f64>()
+        / ((pair_means.len() - 1) * pair_means.len()) as f64)
+        .sqrt();
+    let mut controlled_means = Vec::new();
+    let mut covered = 0;
+    for seed in [13, 29, 47, 89, 101, 137, 173, 211] {
+        let cfg = LsmcConfig {
+            seed,
+            ..config(1025)
+        };
+        let raw = ccb::price_hybrid_amc_cb_conditioned(&c, &p, state, None, &cfg).unwrap();
+        let cv = ccb::price_hybrid_amc_cb_conditioned(
+            &c,
+            &p,
+            state,
+            None,
+            &LsmcConfig {
+                antithetic_control_variate: true,
+                ..cfg
+            },
+        )
+        .unwrap();
+        let rse = raw.monte_carlo_confidence_interval().standard_error;
+        let cse = cv.monte_carlo_confidence_interval().standard_error;
+        assert!(
+            cv.diagnostics
+                .capability
+                .details
+                .iter()
+                .any(|d| d.starts_with("cv:hybrid-matched:true;raw-mean:"))
+        );
+        assert!(cse < rse * 0.4, "raw={rse}, controlled={cse}");
+        assert_close(cv.total_price, cv.bond_floor, 1e-10);
+        if (cv.total_price - reference).abs() <= 3.0 * (cse * cse + ref_se * ref_se).sqrt() {
+            covered += 1;
+        }
+        controlled_means.push(cv.total_price);
+        differences.push(cv.total_price - raw.total_price);
+        raw_variance += rse * rse;
+        cv_variance += cse * cse;
+    }
+    assert!(cv_variance < raw_variance * 0.1);
+    assert!(
+        covered >= 6,
+        "only {covered}/8 replications cover the independent matched-law reference"
+    );
+    assert_close(
+        controlled_means.iter().sum::<f64>() / 8.0,
+        reference,
+        4.0 * (cv_variance / 64.0 + ref_se * ref_se).sqrt(),
+    );
+    assert!(differences.iter().sum::<f64>().abs() < 4.0 * raw_variance.sqrt());
+}
+
+#[test]
+fn w5_controls_handle_single_rank_conditioned_mean_and_deterministic_root_exercise() {
+    let mut c = simple_contract(true);
+    c.future_exchange_dates.clear();
+    let m = market(None);
+    let model = HwHazardCbModel {
+        rate_volatility: 0.12,
+        ..Default::default()
+    };
+    let cfg = LsmcConfig {
+        antithetic_control_variate: true,
+        ..config(257)
+    };
+    let p = ccb::prepare_hybrid_cb_model(&c, &m, &model, &cfg).unwrap();
+    let t = p.times()[p.times().len() / 2];
+    let date = c
+        .valuation_date
+        .add_days((t * 365.0 + 1e-10).floor() as i32);
+    let rolled = resolve_spec(c.spec.spec.clone(), date);
+    let z = 0.031;
+    let r = ccb::price_hybrid_amc_cb_conditioned(
+        &rolled,
+        &p,
+        ccb::HybridCbConditionalState {
+            horizon_time: t,
+            log_spot: 100.0f64.ln(),
+            rate_z: z,
+            hazard_y: 0.2,
+        },
+        None,
+        &cfg,
+    )
+    .unwrap();
+    let end = *p.times().last().unwrap();
+    let expected = 100.0
+        * (-ccb::hw_discount_shift(&model, &m, t, end).unwrap()
+            - hw_b_kernel(model.rate_mean_reversion, end - t) * z
+            + 0.5
+                * model.rate_volatility.powi(2)
+                * hw_c_kernel(model.rate_mean_reversion, end - t))
+        .exp();
+    assert_close(r.total_price, expected, 2e-10);
+    assert!(r.monte_carlo_confidence_interval().standard_error < 1e-10);
+    let mut s = simple_contract(false).spec.spec;
+    s.holder_puts.push(put_on(s.issue_date, 200.0));
+    let root = resolve_spec(s, c.valuation_date);
+    let r = price_hybrid_amc_cb(&root, &market(Some(0.2)), &model, None, &cfg).unwrap();
+    assert_eq!(r.total_price, 200.0);
+    assert_eq!(r.monte_carlo_confidence_interval().standard_error, 0.0);
+    assert!(
+        r.diagnostics
+            .capability
+            .details
+            .iter()
+            .any(|d| d.starts_with("cv:hybrid-matched:false"))
+    );
+}
+
+#[test]
+fn w5_slice_3d_has_physical_greeks_strict_keys_and_no_evaluator_calls_on_query() {
+    use ccb::hybrid_amc::fit_hybrid_cb_chebyshev_slice_3d;
+    let key = event_state();
+    let bounds = [(80.0f64.ln(), 120.0f64.ln()), (-0.04, 0.04), (-0.3, 0.3)];
+    let calls = std::cell::Cell::new(0);
+    let f = |x: f64, z: f64, y: f64| {
+        3.0 + 2.0 * x * x + x.powi(3) + 4.0 * x * z + 5.0 * x * y + 6.0 * z * y + 7.0 * z * z
+    };
+    let slice = fit_hybrid_cb_chebyshev_slice_3d(0.5, key.clone(), bounds, [3, 2, 1], |x, z, y| {
+        calls.set(calls.get() + 1);
+        f(x, z, y)
+    })
+    .unwrap();
+    assert_eq!(calls.get(), 24 + 27);
+    assert!(slice.max_held_out_abs_error < 1e-10);
+    for (spot, z, y) in [(80.0, -0.04, -0.3), (97.5, 0.013, 0.11), (120.0, 0.04, 0.3)] {
+        let x = f64::ln(spot);
+        let state = ccb::HybridCbConditionalState {
+            horizon_time: 0.5,
+            log_spot: x,
+            rate_z: z,
+            hazard_y: y,
+        };
+        let e = slice.eval(state, &key).unwrap();
+        let vx = 4.0 * x + 3.0 * x * x + 4.0 * z + 5.0 * y;
+        assert_close(e.value, f(x, z, y), 1e-10);
+        assert_close(e.delta, vx / spot, 1e-10);
+        assert_close(e.gamma, (4.0 + 6.0 * x - vx) / (spot * spot), 1e-10);
+        assert_close(e.dv_dz, 4.0 * x + 6.0 * y + 14.0 * z, 1e-9);
+        assert_close(e.dv_dy, 5.0 * x + 6.0 * z, 1e-9);
+        assert_close(e.d2v_dsdz, 4.0 / spot, 1e-9);
+        assert_close(e.d2v_dsdy, 5.0 / spot, 1e-9);
+        let mut wrong = key.clone();
+        wrong.principal_bits = 99.0f64.to_bits();
+        assert!(slice.eval(state, &wrong).is_err());
+        assert!(
+            slice
+                .eval(
+                    ccb::HybridCbConditionalState {
+                        horizon_time: 0.51,
+                        ..state
+                    },
+                    &key
+                )
+                .is_err()
+        );
+        assert!(
+            slice
+                .eval(
+                    ccb::HybridCbConditionalState {
+                        hazard_y: 0.31,
+                        ..state
+                    },
+                    &key
+                )
+                .is_err()
+        );
+        assert!(
+            slice
+                .eval(
+                    ccb::HybridCbConditionalState {
+                        rate_z: f64::NAN,
+                        ..state
+                    },
+                    &key
+                )
+                .is_err()
+        );
+    }
+    assert_eq!(calls.get(), 51);
+    assert!(
+        fit_hybrid_cb_chebyshev_slice_3d(0.5, key, bounds, [2; 3], |_, _, _| Err::<f64, _>(
+            CbPricingError::NonFiniteResult
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn w5_surface_captures_one_rollback_and_prices_held_out_three_factor_states() {
+    use ccb::hybrid_amc::{
+        HybridCbEventSide, HybridCbHorizonRequest, HybridCbSurfaceRequest,
+        fit_hybrid_cb_chebyshev_surface,
+    };
+    let base = simple_contract(false);
+    let mut spec = base.spec.spec;
+    spec.conversion.window_start = spec.maturity_date;
+    let mut c = resolve_spec(spec, base.valuation_date);
+    c.future_exchange_dates.clear();
+    let m = market(Some(0.08));
+    let model = HwHazardCbModel {
+        rate_volatility: 0.025,
+        hazard_log_volatility: 0.2,
+        equity_rate_correlation: 0.2,
+        equity_hazard_correlation: -0.3,
+        rate_hazard_correlation: 0.4,
+        ..Default::default()
+    };
+    let cfg = LsmcConfig {
+        basis_degree: 3,
+        ..config(8192)
+    };
+    let p = ccb::prepare_hybrid_cb_model(&c, &m, &model, &cfg).unwrap();
+    let t1 = p.times()[p.times().len() / 3];
+    let t2 = p.times()[2 * p.times().len() / 3];
+    let end = *p.times().last().unwrap();
+    let bounds = [
+        (90.0f64.ln(), 115.0f64.ln()),
+        (-0.006, 0.006),
+        (-0.05, 0.05),
+    ];
+    let at = |t| HybridCbHorizonRequest {
+        horizon_time: t,
+        bounds,
+        degrees: [3; 3],
+    };
+    let request = HybridCbSurfaceRequest {
+        horizons: vec![
+            at(t2),
+            HybridCbHorizonRequest {
+                horizon_time: 0.0,
+                bounds: [(m.spot.ln(), m.spot.ln()), (0.0, 0.0), (0.0, 0.0)],
+                degrees: [0; 3],
+            },
+            at(end),
+            at(t1),
+        ],
+        config: cfg,
+    };
+    let surface = fit_hybrid_cb_chebyshev_surface(&p, &request).unwrap();
+    assert_eq!(
+        surface
+            .slices()
+            .iter()
+            .map(|s| s.value.horizon_time())
+            .collect::<Vec<_>>(),
+        vec![0.0, t1, t2, end]
+    );
+    let d = surface.diagnostics().clone();
+    assert_eq!(d.training_rollbacks, 1);
+    assert_eq!(d.training_paths, cfg.num_paths);
+    assert_eq!(d.regression_solves, 4);
+    assert_eq!(d.conditional_amc_calls, 0);
+    assert_eq!(
+        d.stored_coefficients,
+        surface
+            .slices()
+            .iter()
+            .map(|s| s.value.tensor().coefficient_count() + s.floor.tensor().coefficient_count())
+            .sum::<usize>()
+    );
+    for t in [t1, t2] {
+        let rolled = resolve_spec(
+            c.spec.spec.clone(),
+            c.valuation_date
+                .add_days((t * 365.0 + 1e-10).floor() as i32),
+        );
+        let key = rolled.event_state_key(&rolled.calendar);
+        for (spot, z, y) in [
+            (94.0, -0.004, -0.03),
+            (103.0, 0.002, 0.01),
+            (111.0, 0.004, 0.04),
+        ] {
+            let state = ccb::HybridCbConditionalState {
+                horizon_time: t,
+                log_spot: f64::ln(spot),
+                rate_z: z,
+                hazard_y: y,
+            };
+            let approx = surface
+                .eval(state, &key, HybridCbEventSide::PostEvent)
+                .unwrap();
+            let direct = ccb::price_hybrid_amc_cb_conditioned(
+                &rolled,
+                &p,
+                state,
+                None,
+                &LsmcConfig {
+                    seed: 88991,
+                    antithetic_control_variate: true,
+                    ..cfg
+                },
+            )
+            .unwrap();
+            let tolerance =
+                (4.0 * direct.monte_carlo_confidence_interval().standard_error).max(0.6);
+            assert_close(approx.value.value, direct.total_price, tolerance);
+            assert_close(approx.floor.value, direct.bond_floor, 0.25);
+            assert_eq!(approx.floor.delta, 0.0);
+            assert_eq!(approx.floor.gamma, 0.0);
+            assert_eq!(approx.floor.d2v_dsdz, 0.0);
+            assert_eq!(approx.floor.d2v_dsdy, 0.0);
+            assert!(
+                surface
+                    .eval(state, &key, HybridCbEventSide::PreEvent)
+                    .is_err()
+            );
+            assert!(
+                surface
+                    .eval(
+                        ccb::HybridCbConditionalState {
+                            rate_z: 0.2,
+                            ..state
+                        },
+                        &key,
+                        HybridCbEventSide::PostEvent
+                    )
+                    .is_err()
+            );
+            assert!(
+                surface
+                    .eval(
+                        ccb::HybridCbConditionalState {
+                            horizon_time: t + 1e-6,
+                            ..state
+                        },
+                        &key,
+                        HybridCbEventSide::PostEvent
+                    )
+                    .is_err()
+            );
+            let mut wrong = key.clone();
+            wrong.reset_active = true;
+            assert!(
+                surface
+                    .eval(state, &wrong, HybridCbEventSide::PostEvent)
+                    .is_err()
+            );
+        }
+    }
+    let terminal = &surface.slices()[3];
+    let at_end = surface
+        .eval(
+            ccb::HybridCbConditionalState {
+                horizon_time: end,
+                log_spot: m.spot.ln(),
+                rate_z: 0.0,
+                hazard_y: 0.0,
+            },
+            terminal.value.event_state_key(),
+            HybridCbEventSide::PostEvent,
+        )
+        .unwrap();
+    assert_eq!(at_end.value.value, 0.0);
+    assert_eq!(at_end.floor.value, 0.0);
+    for slice in &surface.slices()[1..3] {
+        assert!(slice.training_samples > 0 && slice.held_out_samples > 0);
+        assert!(slice.held_out_value_rmse.is_finite() && slice.held_out_floor_rmse.is_finite());
+        assert!(slice.value.max_held_out_abs_error < 1e-8);
+        assert!(slice.floor.max_held_out_abs_error < 1e-8);
+    }
+    assert_eq!(surface.diagnostics(), &d); // Queries cannot launch a fit/conditional simulation.
+    let mut bad = request.clone();
+    bad.horizons = vec![at(0.0)];
+    assert!(fit_hybrid_cb_chebyshev_surface(&p, &bad).is_err());
+    bad.horizons = vec![at(t1), at(t1)];
+    assert!(fit_hybrid_cb_chebyshev_surface(&p, &bad).is_err());
+    bad.horizons = vec![at(t1 + 1e-6)];
+    assert!(fit_hybrid_cb_chebyshev_surface(&p, &bad).is_err());
+    bad.horizons = vec![at(t1)];
+    bad.horizons[0].bounds[1] = (-1.0, 1.0);
+    bad.config.num_paths = 256;
+    assert!(fit_hybrid_cb_chebyshev_surface(&p, &bad).is_err());
+}
+
+#[test]
+fn w5_surface_collapsed_factors_and_exact_conversion_obstacle_are_not_smoothed() {
+    use ccb::hybrid_amc::{
+        HybridCbEventSide, HybridCbHorizonRequest, HybridCbSurfaceRequest,
+        fit_hybrid_cb_chebyshev_surface,
+    };
+    let c = simple_contract(false);
+    let mut m = market(None);
+    // Very high carry makes immediate conversion optimal, while the floor has
+    // nonzero time value. Its obstacle Greeks must not be a smoothed tensor kink.
+    m.borrow_curve = Some(ccb::CurveSnapshot {
+        times: vec![0.0, 2.0],
+        values: vec![0.5; 2],
+        extrapolation: CurveExtrapolation::FlatForward,
+    });
+    let model = HwHazardCbModel {
+        rate_volatility: 0.0,
+        hazard_log_volatility: 0.0,
+        ..Default::default()
+    };
+    let cfg = config(2048);
+    let p = ccb::prepare_hybrid_cb_model(&c, &m, &model, &cfg).unwrap();
+    let t = p.times()[p.times().len() / 2];
+    let req = HybridCbSurfaceRequest {
+        horizons: vec![HybridCbHorizonRequest {
+            horizon_time: t,
+            bounds: [(90.0f64.ln(), 115.0f64.ln()), (0.0, 0.0), (0.0, 0.0)],
+            degrees: [3, 0, 0],
+        }],
+        config: cfg,
+    };
+    let surface = fit_hybrid_cb_chebyshev_surface(&p, &req).unwrap();
+    let slice = &surface.slices()[0];
+    let point = ccb::HybridCbConditionalState {
+        horizon_time: t,
+        log_spot: 110.0f64.ln(),
+        rate_z: 0.0,
+        hazard_y: 0.0,
+    };
+    let e = surface
+        .eval(
+            point,
+            slice.value.event_state_key(),
+            HybridCbEventSide::PostEvent,
+        )
+        .unwrap();
+    assert_close(e.value.value, 110.0, 1e-10);
+    assert_eq!(e.value.delta, 1.0);
+    assert_eq!(e.value.gamma, 0.0);
+    assert_eq!(e.value.dv_dz, 0.0);
+    assert_eq!(e.value.dv_dy, 0.0);
+    assert_close(
+        e.floor.value,
+        100.0 * m.discount_factor(*p.times().last().unwrap()) / m.discount_factor(t),
+        1e-8,
+    );
+    assert!(
+        surface
+            .eval(
+                ccb::HybridCbConditionalState {
+                    rate_z: 1e-15,
+                    ..point
+                },
+                slice.value.event_state_key(),
+                HybridCbEventSide::PostEvent
+            )
+            .is_err()
+    );
+    let mut spec = c.spec.spec.clone();
+    spec.holder_puts.push(put_on(spec.maturity_date, 101.0));
+    let unsupported = resolve_spec(spec, c.valuation_date);
+    let p = ccb::prepare_hybrid_cb_model(&unsupported, &m, &model, &cfg).unwrap();
+    assert!(matches!(
+        fit_hybrid_cb_chebyshev_surface(&p, &req),
+        Err(CbPricingError::UnsupportedClause(_))
+    ));
+}
+
+#[test]
+fn w5_surface_coupon_horizons_are_post_cashflow_not_interpolated_across_events() {
+    use ccb::hybrid_amc::{
+        HybridCbEventSide, HybridCbHorizonRequest, HybridCbSurfaceRequest,
+        fit_hybrid_cb_chebyshev_surface,
+    };
+    let base = simple_contract(true);
+    let today = base.valuation_date;
+    let mut s = base.spec.spec;
+    s.coupons = vec![
+        fixed_coupon(today, today.add_days(182), 3.0),
+        fixed_coupon(today.add_days(182), today.add_days(183), 2.0),
+    ];
+    let c = resolve_spec(s, today);
+    let mut m = market(None);
+    m.dividends = vec![ccb::DiscreteDividend {
+        date: today.add_days(182),
+        amount: 1.0,
+    }];
+    let model = HwHazardCbModel {
+        rate_volatility: 0.0,
+        hazard_log_volatility: 0.0,
+        ..Default::default()
+    };
+    let cfg = config(512);
+    let p = ccb::prepare_hybrid_cb_model(&c, &m, &model, &cfg).unwrap();
+    let req = HybridCbSurfaceRequest {
+        horizons: [181, 182, 183]
+            .map(|d| HybridCbHorizonRequest {
+                horizon_time: d as f64 / 365.0,
+                bounds: [(95.0f64.ln(), 105.0f64.ln()), (0.0, 0.0), (0.0, 0.0)],
+                degrees: [2, 0, 0],
+            })
+            .to_vec(),
+        config: cfg,
+    };
+    let surface = fit_hybrid_cb_chebyshev_surface(&p, &req).unwrap();
+    for slice in surface.slices() {
+        let t = slice.value.horizon_time();
+        let remaining_coupons = [(182.0 / 365.0, 3.0), (183.0 / 365.0, 2.0)]
+            .iter()
+            .filter(|(u, _)| *u > t)
+            .map(|(u, cash)| cash * m.discount_factor(*u) / m.discount_factor(t))
+            .sum::<f64>();
+        let expected = remaining_coupons
+            + 100.0 * m.discount_factor(*p.times().last().unwrap()) / m.discount_factor(t);
+        let e = surface
+            .eval(
+                ccb::HybridCbConditionalState {
+                    horizon_time: t,
+                    log_spot: 100.0f64.ln(),
+                    rate_z: 0.0,
+                    hazard_y: 0.0,
+                },
+                slice.value.event_state_key(),
+                HybridCbEventSide::PostEvent,
+            )
+            .unwrap();
+        assert_close(e.value.value, expected, 1e-8);
+        assert_close(e.floor.value, expected, 1e-8);
+    }
+}
+
+#[test]
+fn w5_scaled_legal_features_are_reused_out_of_sample_with_nearly_collapsed_factors() {
+    let base = simple_contract(false);
+    let today = base.valuation_date;
+    let reset = today.add_days(182);
+    let mut s = base.spec.spec;
+    s.conversion.window_start = reset;
+    s.resets.push(ccb::ResetRule {
+        effective_date: reset,
+        lower_bound: 50.0,
+        upper_bound: None,
+        reset_price: 50.0,
+        trigger: None,
+        floor_ratio: None,
+        statutory_floor: None,
+        source_id: "reset-scaled".into(),
+    });
+    let c = resolve_spec(s, today);
+    let mut m = market(None);
+    m.spot = 200.0;
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.0;
+    m.borrow_curve = Some(ccb::CurveSnapshot {
+        times: vec![0.0, 2.0],
+        values: vec![0.5; 2],
+        extrapolation: CurveExtrapolation::FlatForward,
+    });
+    let model = HwHazardCbModel {
+        rate_volatility: 1e-8,
+        hazard_log_volatility: 0.0,
+        ..Default::default()
+    };
+    let cfg = LsmcConfig {
+        out_of_sample_evaluation: true,
+        basis_degree: 0,
+        ..config(128)
+    };
+    let p = ccb::prepare_hybrid_cb_model(&c, &m, &model, &cfg).unwrap();
+    let state = ccb::HybridCbConditionalState {
+        horizon_time: 0.0,
+        log_spot: m.spot.ln(),
+        rate_z: 0.0,
+        hazard_y: 0.0,
+    };
+    let r = ccb::price_hybrid_amc_cb_conditioned(&c, &p, state, None, &cfg).unwrap();
+    assert_close(
+        r.total_price,
+        400.0 * (-0.5 * (reset - today) as f64 / 365.0).exp(),
+        1e-6,
+    );
+    assert!(
+        r.diagnostics
+            .capability
+            .details
+            .iter()
+            .any(|d| d == "regression:unit-variance;legal-features:true")
+    );
+    assert_eq!(
+        r,
+        ccb::price_hybrid_amc_cb_conditioned(&c, &p, state, None, &cfg).unwrap()
+    );
+}
+
+#[test]
+fn w5_unmatched_hybrid_recovery_controls_are_disabled() {
+    let mut c = simple_contract(true);
+    c.future_exchange_dates.clear();
+    let m = market(Some(0.3));
+    let cfg = config(64);
+    let model = HwHazardCbModel {
+        default_stock_jump_fraction: 0.5,
+        ..Default::default()
+    };
+    let raw = price_hybrid_amc_cb(&c, &m, &model, None, &cfg).unwrap();
+    let cv = price_hybrid_amc_cb(
+        &c,
+        &m,
+        &model,
+        None,
+        &LsmcConfig {
+            antithetic_control_variate: true,
+            ..cfg
+        },
+    )
+    .unwrap();
+    assert_eq!(raw.total_price, cv.total_price);
+    assert_eq!(raw.bond_floor, cv.bond_floor);
+    assert!(
+        cv.diagnostics
+            .capability
+            .details
+            .iter()
+            .any(|d| d.starts_with("cv:hybrid-matched:false"))
+    );
+}
+
+#[test]
+fn w5_surface_rejects_unidentified_rectangles_in_singular_joint_factor_clouds() {
+    use ccb::hybrid_amc::{
+        HybridCbHorizonRequest, HybridCbSurfaceRequest, fit_hybrid_cb_chebyshev_surface,
+    };
+    let mut c = simple_contract(true);
+    c.future_exchange_dates.clear();
+    let m = market(Some(0.1));
+    let cfg = config(512);
+    let model = HwHazardCbModel {
+        rate_mean_reversion: 0.1,
+        hazard_mean_reversion: 0.1,
+        rate_volatility: 0.02,
+        hazard_log_volatility: 0.4,
+        rate_hazard_correlation: 1.0,
+        ..Default::default()
+    };
+    let p = ccb::prepare_hybrid_cb_model(&c, &m, &model, &cfg).unwrap();
+    let request = HybridCbSurfaceRequest {
+        horizons: vec![HybridCbHorizonRequest {
+            horizon_time: p.times()[p.times().len() / 2],
+            bounds: [
+                (99.0f64.ln(), 101.0f64.ln()),
+                (-0.001, 0.001),
+                (-0.02, 0.02),
+            ],
+            degrees: [2; 3],
+        }],
+        config: cfg,
+    };
+    let result = fit_hybrid_cb_chebyshev_surface(&p, &request);
+    assert!(
+        matches!(result,Err(CbPricingError::InvalidRequest(message)) if message.contains("joint factor cloud's rank"))
+    );
+}

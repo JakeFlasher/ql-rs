@@ -14,7 +14,7 @@ use crate::resolve::ResolvedConvertibleBond;
 pub use crate::state::EventStateKey;
 use ql_math::PhiloxRng;
 use ql_models::{CalibratedSlvModel, HullWhite1F, SlvLeverageSlice};
-use ql_xva::ChebyshevTensor2D;
+use ql_xva::{ChebyshevTensor2D, ChebyshevTensor3D};
 
 /// Flattened Hull--White/positive log-hazard model parameters.
 ///
@@ -464,28 +464,49 @@ fn calibration_forward_validated(
     Ok(forward)
 }
 
-fn integrate_borrow(
+pub(crate) fn integrate_borrow(
     market: &ConvertibleMarketSnapshot,
     left: f64,
     right: f64,
 ) -> Result<f64, CbPricingError> {
-    if right <= left {
-        return Ok(0.0);
+    if !left.is_finite() || !right.is_finite() || left < 0.0 || right < left {
+        return Err(invalid("invalid borrow interval"));
     }
-    let intervals = 16usize;
-    let h = (right - left) / intervals as f64;
     let mut integral = 0.0;
-    for index in 0..=intervals {
-        let time = left + index as f64 * h;
-        let rate = market.borrow_rate(time).map_err(CbPricingError::Market)?;
-        let weight = if index == 0 || index == intervals {
-            0.5
-        } else {
-            1.0
-        };
-        integral += weight * rate;
+    let mut l = left;
+    if let Some(curve) = &market.borrow_curve {
+        for r in curve
+            .times
+            .iter()
+            .copied()
+            .filter(|t| *t > left && *t < right)
+            .chain(std::iter::once(right))
+        {
+            integral += 0.5
+                * (r - l)
+                * (market.borrow_rate(l).map_err(CbPricingError::Market)?
+                    + market.borrow_rate(r).map_err(CbPricingError::Market)?);
+            l = r;
+        }
     }
-    Ok(integral * h)
+    Ok(integral)
+}
+
+/// Exact pillar overlap, without dividing two possibly underflowed survivals.
+pub(crate) fn integrate_hazard(market: &ConvertibleMarketSnapshot, left: f64, right: f64) -> f64 {
+    let Some(curve) = &market.credit_curve else {
+        return 0.0;
+    };
+    let mut start: f64 = 0.0;
+    let mut mass = 0.0;
+    for (&end, &hazard) in curve.pillar_times.iter().zip(&curve.hazard_rates) {
+        mass += (right.min(end) - left.max(start)).max(0.0) * hazard;
+        start = end;
+        if start >= right {
+            return mass;
+        }
+    }
+    mass + (right - left.max(start)).max(0.0) * curve.hazard_rates.last().copied().unwrap_or(0.0)
 }
 
 /// Interpolate a calibrated leverage surface in calendar time and in its
@@ -599,7 +620,7 @@ pub fn price_lsmc_cb_with_slv(
             forward: calibration_forward_validated(market, left)?,
             rate: market.instantaneous_rate(left, right),
             borrow: integrate_borrow(market, left, right)? / dt,
-            hazard: -(market_survival(market, right)? / market_survival(market, left)?).ln() / dt,
+            hazard: integrate_hazard(market, left, right) / dt,
         });
     }
     price_lsmc_cb_with_dynamics(
@@ -662,6 +683,7 @@ pub struct PreparedHybridCbModel {
     model: HwHazardCbModel,
     times: Vec<f64>,
     survival_scales: Vec<f64>,
+    calibration_iterations: Vec<usize>,
     intervals: Vec<HybridInterval>,
     steps_per_year: usize,
 }
@@ -784,6 +806,7 @@ pub fn prepare_hybrid_cb_model(
     let mut weights = vec![1.0; count];
     let mut masses = vec![0.0; count];
     let mut scales = Vec::with_capacity(intervals.len());
+    let mut calibration_iterations = Vec::with_capacity(intervals.len());
     for (step, interval) in intervals.iter_mut().enumerate() {
         for path in 0..count {
             let normals = rng.normal4((path / 2) as u64, step as u32);
@@ -802,40 +825,61 @@ pub fn prepare_hybrid_cb_model(
                 "hybrid survival targets must be positive and non-increasing",
             ));
         }
-        let mean_at = |scale: f64| {
-            weights
-                .iter()
-                .zip(&masses)
-                .map(|(w, m)| w * (-scale * m).exp())
-                .sum::<f64>()
-                / count as f64
+        if masses.iter().any(|m| !m.is_finite() || *m < 0.0) {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+        let residual = |scale: f64| {
+            let mut value = 0.0;
+            let mut derivative = 0.0;
+            for (&w, &m) in weights.iter().zip(&masses) {
+                let contribution = w * (-scale * m).exp();
+                value += contribution;
+                derivative -= m * contribution;
+            }
+            (value / count as f64 - target, derivative / count as f64)
         };
-        let scale = if (target - left).abs() <= 1e-14 {
+        let mut iterations = 0;
+        let scale = if target == left || residual(0.0).0.abs() <= 2e-14 {
             0.0
         } else {
             let mut lo = 0.0;
             let mut hi = 1.0;
-            while mean_at(hi) > target && hi < 1e12 {
+            while residual(hi).0 > 0.0 && hi < 1e12 {
                 hi *= 2.0;
             }
-            if mean_at(hi) > target {
+            if residual(hi).0 > 0.0 || residual(lo).0 < 0.0 {
                 return Err(invalid("cannot bracket survival calibration"));
             }
-            for _ in 0..64 {
-                let mid = 0.5 * (lo + hi);
-                if mean_at(mid) > target {
-                    lo = mid;
-                } else {
-                    hi = mid;
+            let mut c = 0.5 * (lo + hi);
+            for _ in 0..128 {
+                iterations += 1;
+                let (f, df) = residual(c);
+                if f.abs() <= 2e-14 {
+                    break;
                 }
+                if f > 0.0 {
+                    lo = c;
+                } else {
+                    hi = c;
+                }
+                let newton = c - f / df;
+                c = if df.abs() > 1e-18 && newton.is_finite() && newton > lo && newton < hi {
+                    newton
+                } else {
+                    0.5 * (lo + hi)
+                };
             }
-            0.5 * (lo + hi)
+            c
         };
+        if residual(scale).0.abs() > 1e-13 {
+            return Err(invalid("survival calibration failed residual tolerance"));
+        }
         for (w, m) in weights.iter_mut().zip(&masses) {
             *w *= (-scale * m).exp();
         }
         interval.hazard_scale = scale;
         scales.push(scale);
+        calibration_iterations.push(iterations);
     }
     Ok(PreparedHybridCbModel {
         contract: contract.clone(),
@@ -843,6 +887,7 @@ pub fn prepare_hybrid_cb_model(
         model: *model,
         times,
         survival_scales: scales,
+        calibration_iterations,
         intervals,
         steps_per_year: config.steps_per_year,
     })
@@ -916,6 +961,9 @@ pub fn price_hybrid_amc_cb_conditioned(
     let mut market = prepared.market.clone();
     market.valuation_date = horizon_contract.valuation_date;
     market.spot = state.log_spot.exp();
+    market
+        .dividends
+        .retain(|d| d.date > horizon_contract.valuation_date);
     // The shared engine needs horizon-relative discount/carry metadata. Model
     // transitions below still use the original absolute-time curves and scales.
     if let Some(surface) = &mut market.equity_surface {
@@ -1010,6 +1058,8 @@ pub fn price_hybrid_amc_cb_conditioned(
         times,
         intervals,
         local_variance,
+        capture: None,
+        factor_tail: config.antithetic_control_variate,
     };
     price_lsmc_cb_with_dynamics(horizon_contract, &market, config, &dynamics)
 }
@@ -1029,6 +1079,8 @@ struct HybridDynamics<'a> {
     times: Vec<f64>,
     intervals: Vec<HybridInterval>,
     local_variance: Option<&'a LocalVarianceGrid>,
+    capture: Option<&'a SurfaceCapture<'a>>,
+    factor_tail: bool,
 }
 
 impl LsmcDynamics for HybridDynamics<'_> {
@@ -1066,6 +1118,50 @@ impl LsmcDynamics for HybridDynamics<'_> {
     fn label(&self) -> &'static str {
         "hybrid-amc-logS-z-y"
     }
+    fn capture_requested(&self, time: f64) -> bool {
+        self.capture
+            .is_some_and(|c| c.request.horizons.iter().any(|h| h.horizon_time == time))
+    }
+    fn capture_continuation(
+        &self,
+        time: f64,
+        coordinates: &[[f64; 3]],
+        values: &[f64],
+        floors: &[f64],
+        path_indices: &[usize],
+        conversion_ratio: Option<f64>,
+    ) -> Result<(), CbPricingError> {
+        if let Some(capture) = self.capture {
+            capture.fit(
+                time,
+                coordinates,
+                values,
+                floors,
+                path_indices,
+                conversion_ratio,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn needs_factor_tail(&self) -> bool {
+        self.factor_tail || self.capture.is_some()
+    }
+
+    fn risk_free_discount(&self, time: f64) -> Option<f64> {
+        if time == 0.0 {
+            return Some(1.0);
+        }
+        let t = self.state.horizon_time;
+        let m = self.prepared.model;
+        let phi = hw_discount_shift(&m, &self.prepared.market, t, t + time).ok()?;
+        Some(
+            (-phi - hw_b_kernel(m.rate_mean_reversion, time) * self.state.rate_z
+                + 0.5 * m.rate_volatility.powi(2) * hw_c_kernel(m.rate_mean_reversion, time))
+            .exp(),
+        )
+    }
+
     fn step(
         &self,
         index: usize,
@@ -1469,4 +1565,824 @@ impl HybridCbChebyshevSlice {
         }
         Ok((value, false))
     }
+}
+
+/// Post-event slice. Zero-degree Greeks are interpolation derivatives only.
+#[derive(Clone, Debug)]
+pub struct HybridCbChebyshevSlice3D {
+    horizon_time: f64,
+    event_state_key: EventStateKey,
+    tensor: ChebyshevTensor3D,
+    pub max_held_out_abs_error: f64,
+    conversion_ratio: Option<f64>,
+    nonnegative: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HybridCb3DEval {
+    pub value: f64,
+    pub delta: f64,
+    pub gamma: f64,
+    pub dv_dz: f64,
+    pub dv_dy: f64,
+    pub d2v_dsdz: f64,
+    pub d2v_dsdy: f64,
+}
+
+pub fn fit_hybrid_cb_chebyshev_slice_3d<F, V>(
+    horizon_time: f64,
+    event_state_key: EventStateKey,
+    bounds: [(f64, f64); 3],
+    degrees: [usize; 3],
+    evaluator: F,
+) -> Result<HybridCbChebyshevSlice3D, CbPricingError>
+where
+    F: Fn(f64, f64, f64) -> V,
+    V: HybridCbEvaluatorValue,
+{
+    if !horizon_time.is_finite()
+        || horizon_time < 0.0
+        || bounds[0].0.exp() <= 0.0
+        || !bounds[0].1.exp().is_finite()
+    {
+        return Err(invalid("invalid 3D slice horizon/spot domain"));
+    }
+    let [nx, nz, ny] = degrees;
+    let nodes = ChebyshevTensor3D::nodes(nx, nz, ny, bounds).map_err(invalid)?;
+    let mut values = Vec::new();
+    for &x in &nodes[0] {
+        for &z in &nodes[1] {
+            for &y in &nodes[2] {
+                values.push(evaluator(x, z, y).into_hybrid_result()?);
+            }
+        }
+    }
+    let tensor = ChebyshevTensor3D::from_values(nx, nz, ny, bounds, values).map_err(invalid)?;
+    let mut max_error: f64 = 0.0;
+    // Independent interior coordinates in all three axes, not Lobatto nodes.
+    for i in 0..3 {
+        for j in 0..3 {
+            for k in 0..3 {
+                let coord: [f64; 3] = std::array::from_fn(|d| {
+                    let fraction = ([i, j, k][d] as f64 + [0.31, 0.53, 0.73][d]) / 3.0;
+                    bounds[d].0 + fraction * (bounds[d].1 - bounds[d].0)
+                });
+                let direct = evaluator(coord[0], coord[1], coord[2]).into_hybrid_result()?;
+                let approx = tensor.eval(coord[0], coord[1], coord[2]);
+                if !direct.is_finite() || !approx.is_finite() {
+                    return Err(CbPricingError::NonFiniteResult);
+                }
+                max_error = max_error.max((approx - direct).abs());
+            }
+        }
+    }
+    Ok(HybridCbChebyshevSlice3D {
+        horizon_time,
+        event_state_key,
+        tensor,
+        max_held_out_abs_error: max_error,
+        conversion_ratio: None,
+        nonnegative: false,
+    })
+}
+
+impl HybridCbChebyshevSlice3D {
+    pub fn horizon_time(&self) -> f64 {
+        self.horizon_time
+    }
+    pub fn event_state_key(&self) -> &EventStateKey {
+        &self.event_state_key
+    }
+    pub fn tensor(&self) -> &ChebyshevTensor3D {
+        &self.tensor
+    }
+
+    /// Exact stored horizon and event key required; no clipping, fallback or MC.
+    pub fn eval(
+        &self,
+        state: HybridCbConditionalState,
+        key: &EventStateKey,
+    ) -> Result<HybridCb3DEval, CbPricingError> {
+        if state.horizon_time != self.horizon_time
+            || key != &self.event_state_key
+            || !self
+                .tensor
+                .contains(state.log_spot, state.rate_z, state.hazard_y)
+        {
+            return Err(invalid("3D slice horizon, event state or domain mismatch"));
+        }
+        let v = self
+            .tensor
+            .eval_with_derivatives(state.log_spot, state.rate_z, state.hazard_y);
+        if [
+            v.value, v.dv_dx, v.d2v_dx2, v.dv_dz, v.dv_dy, v.d2v_dxz, v.d2v_dxy,
+        ]
+        .iter()
+        .any(|x| !x.is_finite())
+        {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+        let spot = state.log_spot.exp();
+        let mut result = HybridCb3DEval {
+            value: v.value,
+            delta: v.dv_dx / spot,
+            gamma: (v.d2v_dx2 - v.dv_dx) / (spot * spot),
+            dv_dz: v.dv_dz,
+            dv_dy: v.dv_dy,
+            d2v_dsdz: v.d2v_dxz / spot,
+            d2v_dsdy: v.d2v_dxy / spot,
+        };
+        if self.nonnegative && result.value < 0.0 {
+            result = HybridCb3DEval {
+                value: 0.0,
+                delta: 0.0,
+                gamma: 0.0,
+                dv_dz: 0.0,
+                dv_dy: 0.0,
+                d2v_dsdz: 0.0,
+                d2v_dsdy: 0.0,
+            };
+        }
+        if let Some(ratio) = self.conversion_ratio
+            && ratio * spot > result.value
+        {
+            result = HybridCb3DEval {
+                value: ratio * spot,
+                delta: ratio,
+                gamma: 0.0,
+                dv_dz: 0.0,
+                dv_dy: 0.0,
+                d2v_dsdz: 0.0,
+                d2v_dsdy: 0.0,
+            };
+        }
+        if [
+            result.value,
+            result.delta,
+            result.gamma,
+            result.dv_dz,
+            result.dv_dy,
+            result.d2v_dsdz,
+            result.d2v_dsdy,
+        ]
+        .iter()
+        .any(|v| !v.is_finite())
+        {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+        Ok(result)
+    }
+}
+
+/// Full exogenous path, including the tail after sampled default. Discount and
+/// survival are from the supplied horizon. Legal settlement is not simulated.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HybridCbPathPoint {
+    pub state: HybridCbConditionalState,
+    pub discount: f64,
+    pub survival: f64,
+    /// Sampled Cox default only; dated legal termination is caller-owned.
+    pub defaulted: bool,
+}
+
+impl PreparedHybridCbModel {
+    pub fn contract(&self) -> &ResolvedConvertibleBond {
+        &self.contract
+    }
+    pub fn market(&self) -> &ConvertibleMarketSnapshot {
+        &self.market
+    }
+    pub fn model(&self) -> &HwHazardCbModel {
+        &self.model
+    }
+    pub fn times(&self) -> &[f64] {
+        &self.times
+    }
+    pub fn survival_scales(&self) -> &[f64] {
+        &self.survival_scales
+    }
+    pub fn calibration_iterations(&self) -> &[usize] {
+        &self.calibration_iterations
+    }
+
+    /// Reuses the prepared four-innovation transition and absolute-grid antithetic RNG addresses.
+    /// `log_spot` is the alive (pre-default-jump) shadow stock; a defaulted
+    /// point is not a live equity/CB claim. Corporate-action spot maps require
+    /// legal replay and are rejected here. No optional local-variance override.
+    pub fn sample_path_trajectory(
+        &self,
+        state: HybridCbConditionalState,
+        seed: u64,
+        path: usize,
+    ) -> Result<Vec<HybridCbPathPoint>, CbPricingError> {
+        if !self.contract.spec.spec.corporate_actions.is_empty() {
+            return Err(CbPricingError::UnsupportedClause(
+                "trajectory requires external corporate-action replay".into(),
+            ));
+        }
+        let first = self
+            .times
+            .binary_search_by(|t| t.total_cmp(&state.horizon_time))
+            .map_err(|_| invalid("trajectory horizon must be on the prepared grid"))?;
+        if [state.log_spot, state.rate_z, state.hazard_y]
+            .iter()
+            .any(|x| !x.is_finite())
+            || !state.log_spot.exp().is_finite()
+            || state.log_spot.exp() <= 0.0
+        {
+            return Err(invalid("invalid trajectory initial state"));
+        }
+        let dynamics = HybridDynamics {
+            prepared: self,
+            state,
+            calendar_offset: 0.0,
+            times: self.times.clone(),
+            intervals: self.intervals.clone(),
+            local_variance: None,
+            capture: None,
+            factor_tail: true,
+        };
+        let mut result = vec![HybridCbPathPoint {
+            state,
+            discount: 1.0,
+            survival: 1.0,
+            defaulted: false,
+        }];
+        let rng = PhiloxRng::new(seed);
+        for i in first..self.intervals.len() {
+            let previous = *result.last().unwrap();
+            let mut normals = rng.normal4((path / 2) as u64, (i + 1) as u32);
+            if path % 2 == 1 {
+                normals.iter_mut().for_each(|v| *v = -*v);
+            }
+            let step = dynamics.step(
+                i,
+                previous.state.log_spot.exp(),
+                [previous.state.rate_z, previous.state.hazard_y],
+                normals,
+            )?;
+            let mut spot = (previous.state.log_spot + step.log_return).exp();
+            for dividend in &self.market.dividends {
+                let time = (dividend.date - self.market.valuation_date) as f64 / 365.0;
+                if time > self.times[i] + 1e-12 && time <= self.times[i + 1] + 1e-12 {
+                    spot = (spot - dividend.amount).max(1e-12);
+                }
+            }
+            if !spot.is_finite() || spot <= 0.0 {
+                return Err(CbPricingError::NonFiniteResult);
+            }
+            let discount = previous.discount * step.discount;
+            let survival = previous.survival * (-step.hazard_integral).exp();
+            if !discount.is_finite() || !survival.is_finite() {
+                return Err(CbPricingError::NonFiniteResult);
+            }
+            result.push(HybridCbPathPoint {
+                state: HybridCbConditionalState {
+                    horizon_time: self.times[i + 1],
+                    log_spot: spot.ln(),
+                    rate_z: step.factors[0],
+                    hazard_y: step.factors[1],
+                },
+                discount,
+                survival,
+                defaulted: previous.defaulted
+                    || rng.uniform4((path / 2) as u64, (i as u32 + 1).wrapping_add(0x4000))[1]
+                        < -(-step.hazard_integral).exp_m1(),
+            });
+        }
+        Ok(result)
+    }
+}
+
+/// For an alive, unexercised bond the surface is ex-cashflow/dividend and
+/// includes the current conversion obstacle. At maturity it is settled (zero),
+/// not the cum-redemption payoff or a pending settlement claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HybridCbEventSide {
+    PreEvent,
+    PostEvent,
+}
+
+#[derive(Clone, Debug)]
+pub struct HybridCbHorizonRequest {
+    /// Must already belong to the immutable prepared grid.
+    pub horizon_time: f64,
+    pub bounds: [(f64, f64); 3],
+    pub degrees: [usize; 3],
+}
+
+#[derive(Clone, Debug)]
+pub struct HybridCbSurfaceRequest {
+    pub horizons: Vec<HybridCbHorizonRequest>,
+    /// One training simulation/rollback; out-of-sample policy resimulation is
+    /// not supported here. Whole antithetic clusters are held out for diagnostics.
+    pub config: LsmcConfig,
+}
+
+#[derive(Clone, Debug)]
+pub struct HybridCbHorizonSlice {
+    pub value: HybridCbChebyshevSlice3D,
+    /// Straight cash-bond floor, independent of spot. This is an asset-swap
+    /// floor only when the swap uses this same cash/recovery convention.
+    pub floor: HybridCbChebyshevSlice3D,
+    pub event_side: HybridCbEventSide,
+    pub training_samples: usize,
+    pub held_out_samples: usize,
+    /// Against noisy held-out continuation targets, not an absolute price or
+    /// policy-error certificate. Tensor interpolation error is reported separately.
+    pub held_out_value_rmse: f64,
+    pub held_out_floor_rmse: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HybridCbSurfaceDiagnostics {
+    pub training_paths: usize,
+    pub training_rollbacks: usize,
+    /// Channel projection solves; excludes the LSMC exercise-policy fits.
+    pub regression_solves: usize,
+    pub conditional_amc_calls: usize,
+    pub legal_states: usize,
+    pub stored_coefficients: usize,
+    pub tensor_nodes: usize,
+    pub tensor_checks: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HybridCbSurfaceEval {
+    pub value: HybridCb3DEval,
+    pub floor: HybridCb3DEval,
+}
+
+/// Regression-derived approximation from one captured AMC rollback. No pricing
+/// engine, RNG or prepared model is retained: queries only evaluate two tensors
+/// and the exact conversion obstacle. There is no interpolation across time.
+#[derive(Clone, Debug)]
+pub struct HybridCbChebyshevSurface {
+    slices: Vec<HybridCbHorizonSlice>,
+    diagnostics: HybridCbSurfaceDiagnostics,
+}
+
+impl HybridCbChebyshevSurface {
+    pub fn slices(&self) -> &[HybridCbHorizonSlice] {
+        &self.slices
+    }
+    pub fn diagnostics(&self) -> &HybridCbSurfaceDiagnostics {
+        &self.diagnostics
+    }
+
+    pub fn eval(
+        &self,
+        state: HybridCbConditionalState,
+        key: &EventStateKey,
+        side: HybridCbEventSide,
+    ) -> Result<HybridCbSurfaceEval, CbPricingError> {
+        if side != HybridCbEventSide::PostEvent {
+            return Err(invalid("surface only supports post-event queries"));
+        }
+        let index = self
+            .slices
+            .binary_search_by(|s| s.value.horizon_time.total_cmp(&state.horizon_time))
+            .map_err(|_| invalid("surface horizon was not captured"))?;
+        let slice = &self.slices[index];
+        Ok(HybridCbSurfaceEval {
+            value: slice.value.eval(state, key)?,
+            floor: slice.floor.eval(state, key)?,
+        })
+    }
+}
+
+struct SurfaceCapture<'a> {
+    prepared: &'a PreparedHybridCbModel,
+    request: &'a HybridCbSurfaceRequest,
+    slices: std::cell::RefCell<Vec<HybridCbHorizonSlice>>,
+}
+
+impl SurfaceCapture<'_> {
+    fn key(&self, time: f64) -> Result<EventStateKey, CbPricingError> {
+        let c = &self.prepared.contract;
+        let date = c
+            .valuation_date
+            .add_days((time * 365.0 + 1e-10).floor() as i32);
+        // The admitted product has no path-dependent legal state. Resolve rather
+        // than forge a key: the dated conversion context remains authoritative.
+        let rolled = crate::resolve::resolve_contract(c.spec.clone(), &c.calendar, date, None)?;
+        Ok(rolled.event_state_key(&rolled.calendar))
+    }
+
+    fn fit(
+        &self,
+        time: f64,
+        coordinates: &[[f64; 3]],
+        values: &[f64],
+        floors: &[f64],
+        path_indices: &[usize],
+        conversion_ratio: Option<f64>,
+    ) -> Result<(), CbPricingError> {
+        let request = self
+            .request
+            .horizons
+            .iter()
+            .find(|h| h.horizon_time == time)
+            .ok_or_else(|| invalid("unrequested surface capture"))?;
+        if coordinates.len() < 80 {
+            return Err(invalid(
+                "insufficient surviving paths for surface regression",
+            ));
+        }
+        let n = coordinates.len() as f64;
+        let means: [f64; 3] =
+            std::array::from_fn(|d| coordinates.iter().map(|x| x[d]).sum::<f64>() / n);
+        let scales: [f64; 3] = std::array::from_fn(|d| {
+            (coordinates
+                .iter()
+                .map(|x| (x[d] - means[d]).powi(2))
+                .sum::<f64>()
+                / n)
+                .sqrt()
+        });
+        for d in 0..3 {
+            let (lo, hi) = request.bounds[d];
+            let min = coordinates
+                .iter()
+                .map(|x| x[d])
+                .fold(f64::INFINITY, f64::min);
+            let max = coordinates
+                .iter()
+                .map(|x| x[d])
+                .fold(f64::NEG_INFINITY, f64::max);
+            let tolerance = 1e-12 * means[d].abs().max(1.0);
+            if lo < min - tolerance
+                || hi > max + tolerance
+                || (scales[d] <= tolerance && (lo != hi || (lo - means[d]).abs() > tolerance))
+            {
+                return Err(invalid("surface domain exceeds observed factor coverage"));
+            }
+        }
+        // A rectangular domain may not vary along a direction absent from a
+        // singular joint cloud, even when every marginal has positive variance.
+        let mut row_space: Vec<[f64; 3]> = Vec::new();
+        for i in 0..3 {
+            let mut row: [f64; 3] = std::array::from_fn(|j| {
+                if scales[i] <= 1e-12 || scales[j] <= 1e-12 {
+                    0.0
+                } else {
+                    coordinates
+                        .iter()
+                        .map(|c| (c[i] - means[i]) * (c[j] - means[j]))
+                        .sum::<f64>()
+                        / (n * scales[i] * scales[j])
+                }
+            });
+            for b in &row_space {
+                let dot = (0..3).map(|j| row[j] * b[j]).sum::<f64>();
+                for j in 0..3 {
+                    row[j] -= dot * b[j];
+                }
+            }
+            let norm = row.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if norm > 1e-8 {
+                row_space.push(row.map(|v| v / norm));
+            }
+        }
+        for d in 0..3 {
+            if request.bounds[d].0 != request.bounds[d].1
+                && 1.0 - row_space.iter().map(|b| b[d] * b[d]).sum::<f64>() > 1e-8
+            {
+                return Err(invalid(
+                    "surface domain varies outside the joint factor cloud's rank",
+                ));
+            }
+        }
+        // Marginal bounds alone also admit unvisited tails. Require local joint
+        // support at nodes and rectangle corners, including degree-zero axes.
+        let [nx, nz, ny] = request.degrees;
+        let mut nodes = ChebyshevTensor3D::nodes(nx, nz, ny, request.bounds).map_err(invalid)?;
+        for (d, axis) in nodes.iter_mut().enumerate() {
+            if request.degrees[d] == 0 && request.bounds[d].0 != request.bounds[d].1 {
+                axis.extend([request.bounds[d].0, request.bounds[d].1]);
+            }
+        }
+        for &x in &nodes[0] {
+            for &z in &nodes[1] {
+                for &y in &nodes[2] {
+                    let point = [x, z, y];
+                    let nearby = coordinates
+                        .iter()
+                        .filter(|c| {
+                            (0..3)
+                                .filter(|d| scales[*d] > 1e-12)
+                                .map(|d| ((c[d] - point[d]) / scales[d]).powi(2))
+                                .sum::<f64>()
+                                <= 1.0
+                        })
+                        .take(8)
+                        .count();
+                    if nearby < 8 {
+                        return Err(invalid(
+                            "surface tensor node has insufficient joint path coverage",
+                        ));
+                    }
+                }
+            }
+        }
+        let log_k = self.prepared.contract.state.conversion_price.ln();
+        let basis = |c: [f64; 3], floor: bool| {
+            crate::lsmc::hybrid_continuation_basis(
+                if floor { 0.0 } else { c[0] - log_k },
+                c[1],
+                c[2],
+            )
+        };
+        let degree = match self.request.config.basis_degree {
+            0 => 1,
+            1 => 4,
+            2 => 10,
+            _ => 17,
+        };
+        let train = path_indices.iter().filter(|p| (*p / 2) % 5 != 0).count();
+        let held_out = coordinates.len() - train;
+        if train < 64 || held_out < 8 {
+            return Err(invalid("insufficient independent surface holdout clusters"));
+        }
+        let fit = |targets: &[f64], floor: bool| -> Result<([f64; 20], f64), CbPricingError> {
+            let mut gram = [[0.0; 20]; 20];
+            let mut rhs = [0.0; 20];
+            let mut squared_weight = 0.0;
+            for (i, c) in coordinates.iter().enumerate() {
+                if (path_indices[i] / 2) % 5 == 0 {
+                    continue;
+                }
+                let b = basis(*c, floor);
+                // Localize the convertible projection to its requested spot
+                // region: a global cubic fitted to far-tail terminal payoffs
+                // biases an otherwise well-covered near-strike continuation.
+                let (lo, hi) = request.bounds[0];
+                let weight = if floor || lo == hi {
+                    1.0
+                } else {
+                    (-0.5 * ((c[0] - (lo + 0.5 * (hi - lo))) / (0.5 * (hi - lo))).powi(2)).exp()
+                };
+                squared_weight += weight * weight;
+                for j in 0..degree {
+                    rhs[j] += weight * b[j] * targets[i];
+                    for k in 0..degree {
+                        gram[j][k] += weight * b[j] * b[k];
+                    }
+                }
+            }
+            if gram[0][0].powi(2) < 32.0 * squared_weight || squared_weight == 0.0 {
+                return Err(invalid(
+                    "insufficient effective paths for local surface regression",
+                ));
+            }
+            if !crate::lsmc::solve_scaled_stack(&gram, &mut rhs, degree) {
+                return Err(invalid("surface continuation regression is rank deficient"));
+            }
+            let squared = coordinates
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| (path_indices[*i] / 2) % 5 == 0)
+                .map(|(i, c)| {
+                    let b = basis(*c, floor);
+                    let predicted = (0..degree).map(|k| rhs[k] * b[k]).sum::<f64>();
+                    (predicted - targets[i]).powi(2)
+                })
+                .sum::<f64>();
+            if rhs.iter().any(|x| !x.is_finite()) || !squared.is_finite() {
+                return Err(CbPricingError::NonFiniteResult);
+            }
+            Ok((rhs, (squared / held_out as f64).sqrt()))
+        };
+        let (v, value_rmse) = fit(values, false)?;
+        let (f, floor_rmse) = fit(floors, true)?;
+        let eval = |coef: &[f64; 20], c: [f64; 3], floor: bool| {
+            let b = basis(c, floor);
+            (0..degree).map(|i| coef[i] * b[i]).sum::<f64>()
+        };
+        let key = self.key(time)?;
+        let mut value = fit_hybrid_cb_chebyshev_slice_3d(
+            time,
+            key.clone(),
+            request.bounds,
+            request.degrees,
+            |x, z, y| eval(&v, [x, z, y], false),
+        )?;
+        value.conversion_ratio = conversion_ratio;
+        value.nonnegative = true;
+        let mut floor =
+            fit_hybrid_cb_chebyshev_slice_3d(time, key, request.bounds, [0, nz, ny], |x, z, y| {
+                eval(&f, [x, z, y], true)
+            })?;
+        floor.nonnegative = true;
+        self.slices.borrow_mut().push(HybridCbHorizonSlice {
+            value,
+            floor,
+            event_side: HybridCbEventSide::PostEvent,
+            training_samples: train,
+            held_out_samples: held_out,
+            held_out_value_rmse: value_rmse,
+            held_out_floor_rmse: floor_rmse,
+        });
+        Ok(())
+    }
+}
+
+/// One shared forward simulation/backward captured-continuation pass, not MC at
+/// tensor nodes. Admits immediate-settlement vanilla conversion with deterministic
+/// legal state and cash recovery only. Triggers, notices, resets, corporate actions
+/// and collateral/settlement state require a future state-indexed backend.
+///
+/// Fits cost the AMC rollback, worst-case O(N*sum M) joint-coverage checks,
+/// and O(sum M*(nx+nz+ny)) tensor transforms;
+/// storage/query cost is O(sum M)/O(M). Regression/policy and tail-coverage errors
+/// are distinct from the held-out interpolation errors. Root domains must collapse
+/// to the initial state; maturity is post-settlement zero.
+pub fn fit_hybrid_cb_chebyshev_surface(
+    prepared: &PreparedHybridCbModel,
+    request: &HybridCbSurfaceRequest,
+) -> Result<HybridCbChebyshevSurface, CbPricingError> {
+    let s = &prepared.contract.spec.spec;
+    let cfg = &request.config;
+    validate_dynamics_config(&prepared.market, cfg)?;
+    if cfg.steps_per_year != prepared.steps_per_year
+        || cfg.out_of_sample_evaluation
+        || cfg.enable_auto_downward_reset
+        || cfg.endogenous_reset.is_some()
+        || cfg.face_value_delisting.is_some()
+        || cfg.daily_suspension_probability.is_some()
+        || cfg.dilution.is_some()
+        || cfg.mandatory_terms.is_some()
+        || !s.issuer_calls.is_empty()
+        || !s.holder_puts.is_empty()
+        || !s.resets.is_empty()
+        || !s.corporate_actions.is_empty()
+        || s.make_whole.is_some()
+        || s.default_terms.default_date.is_some()
+        || !s.default_terms.policy.deterministic_supported()
+        || prepared.model.default_stock_jump_fraction != 1.0
+        || s.credit_support.secured
+        || s.credit_support.guarantor.is_some()
+        || s.conversion.mandatory_conversion_date.is_some()
+        || s.conversion.settlement_lag_days != 0
+        || s.conversion_settlement.settlement_lag_days != 0
+        || s.conversion.accrued_interest
+        || s.conversion_settlement.accrued_interest_on_conversion
+        || !s.conversion.fractional_cash_in_lieu
+        || !s.conversion_settlement.fractional_cash_in_lieu
+        || prepared
+            .contract
+            .events_on(prepared.contract.valuation_date)
+            .iter()
+            .any(|e| e.cash_amount != 0.0)
+    {
+        return Err(CbPricingError::UnsupportedClause("captured surface requires deterministic legal state, immediate conversion, cash recovery and one training rollback".into()));
+    }
+    let fresh = crate::resolve::resolve_contract(
+        prepared.contract.spec.clone(),
+        &prepared.contract.calendar,
+        prepared.contract.valuation_date,
+        None,
+    )?;
+    if fresh.state != prepared.contract.state {
+        return Err(CbPricingError::UnsupportedClause(
+            "captured surface cannot replace historical legal state".into(),
+        ));
+    }
+    if request.horizons.is_empty() || request.horizons.len() > 512 {
+        return Err(invalid("surface requires 1..=512 horizons"));
+    }
+    let maturity = *prepared
+        .times
+        .last()
+        .ok_or_else(|| invalid("empty prepared grid"))?;
+    let root = [prepared.market.spot.ln(), 0.0, 0.0];
+    let mut horizons = request.horizons.iter().collect::<Vec<_>>();
+    horizons.sort_by(|a, b| a.horizon_time.total_cmp(&b.horizon_time));
+    let mut stored = 0usize;
+    let mut work = 0usize;
+    for (i, h) in horizons.iter().enumerate() {
+        if !h.horizon_time.is_finite()
+            || h.horizon_time < 0.0
+            || h.horizon_time > maturity
+            || prepared
+                .times
+                .binary_search_by(|t| t.total_cmp(&h.horizon_time))
+                .is_err()
+            || (i > 0 && horizons[i - 1].horizon_time == h.horizon_time)
+        {
+            return Err(invalid(
+                "surface horizons must be distinct members of the prepared grid",
+            ));
+        }
+        let [nx, nz, ny] = h.degrees;
+        ChebyshevTensor3D::nodes(nx, nz, ny, h.bounds).map_err(invalid)?;
+        if h.bounds[0].0.exp() <= 0.0 || !h.bounds[0].1.exp().is_finite() {
+            return Err(invalid("invalid surface spot domain"));
+        }
+        if h.horizon_time == 0.0
+            && (h.degrees != [0; 3] || (0..3).any(|d| h.bounds[d] != (root[d], root[d])))
+        {
+            return Err(invalid("one training pass identifies only the scalar root"));
+        }
+        let count = (nx + 2) * (nz + 1) * (ny + 1); // V plus the spot-independent F channel.
+        stored = stored
+            .checked_add(count)
+            .ok_or_else(|| invalid("surface size overflow"))?;
+        let capture_work = if h.horizon_time > 0.0 && h.horizon_time < maturity {
+            cfg.num_paths
+                .checked_mul(count + 800)
+                .ok_or_else(|| invalid("surface work overflow"))?
+        } else {
+            0
+        };
+        work = work
+            .checked_add(count * (nx + nz + ny + 3))
+            .and_then(|w| w.checked_add(capture_work))
+            .ok_or_else(|| invalid("surface work overflow"))?;
+        if stored > 1_000_000 || work > 128_000_000 {
+            return Err(CbPricingError::ResourceLimit(
+                "surface tensor storage/transform bound exceeded".into(),
+            ));
+        }
+    }
+    let capture = SurfaceCapture {
+        prepared,
+        request,
+        slices: std::cell::RefCell::new(Vec::new()),
+    };
+    let dynamics = HybridDynamics {
+        prepared,
+        state: HybridCbConditionalState {
+            horizon_time: 0.0,
+            log_spot: root[0],
+            rate_z: 0.0,
+            hazard_y: 0.0,
+        },
+        calendar_offset: 0.0,
+        times: prepared.times.clone(),
+        intervals: prepared.intervals.clone(),
+        local_variance: None,
+        capture: Some(&capture),
+        factor_tail: true,
+    };
+    let report = price_lsmc_cb_with_dynamics(&prepared.contract, &prepared.market, cfg, &dynamics)?;
+    for h in &horizons {
+        if h.horizon_time != 0.0 && h.horizon_time != maturity {
+            continue;
+        }
+        let key = capture.key(h.horizon_time)?;
+        let value = if h.horizon_time == 0.0 {
+            report.total_price
+        } else {
+            0.0
+        };
+        let floor = if h.horizon_time == 0.0 {
+            report.bond_floor
+        } else {
+            0.0
+        };
+        capture.slices.borrow_mut().push(HybridCbHorizonSlice {
+            value: fit_hybrid_cb_chebyshev_slice_3d(
+                h.horizon_time,
+                key.clone(),
+                h.bounds,
+                h.degrees,
+                |_, _, _| value,
+            )?,
+            floor: fit_hybrid_cb_chebyshev_slice_3d(
+                h.horizon_time,
+                key,
+                h.bounds,
+                [0, h.degrees[1], h.degrees[2]],
+                |_, _, _| floor,
+            )?,
+            event_side: HybridCbEventSide::PostEvent,
+            training_samples: cfg.num_paths,
+            held_out_samples: 0,
+            held_out_value_rmse: 0.0,
+            held_out_floor_rmse: 0.0,
+        });
+    }
+    let mut slices = capture.slices.into_inner();
+    slices.sort_by(|a, b| a.value.horizon_time.total_cmp(&b.value.horizon_time));
+    if slices.len() != horizons.len() {
+        return Err(invalid("not all requested horizons were captured"));
+    }
+    let interior = horizons
+        .iter()
+        .filter(|h| h.horizon_time > 0.0 && h.horizon_time < maturity)
+        .count();
+    Ok(HybridCbChebyshevSurface {
+        diagnostics: HybridCbSurfaceDiagnostics {
+            training_paths: cfg.num_paths,
+            training_rollbacks: 1,
+            regression_solves: 2 * interior,
+            conditional_amc_calls: 0,
+            legal_states: slices.len(),
+            stored_coefficients: stored,
+            tensor_nodes: stored,
+            tensor_checks: 54 * slices.len(),
+        },
+        slices,
+    })
 }
