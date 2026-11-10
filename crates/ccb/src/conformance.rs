@@ -290,6 +290,18 @@ pub fn evaluate_engine_capability(
             }
         }
         CbModel::Lsmc(config) => evaluate_lsmc_capability(contract, market, config, maturity),
+        CbModel::HwHazardAmc { model, lsmc } => {
+            if let Err(error) = model.validate() {
+                return configuration_error_capability(error);
+            }
+            evaluate_hybrid_capability(contract, market, lsmc, maturity)
+        }
+        CbModel::SlvLsmc(config) => {
+            if let Err(error) = config.validate() {
+                return configuration_error_capability(error);
+            }
+            evaluate_hybrid_capability(contract, market, &config.lsmc, maturity)
+        }
         CbModel::WillowTree(config) => {
             if !(5..=255).contains(&config.spatial_nodes)
                 || config.spatial_nodes % 2 == 0
@@ -382,6 +394,28 @@ pub fn evaluate_engine_capability(
             )
         }
     }
+}
+
+fn evaluate_hybrid_capability(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &LsmcConfig,
+    maturity: f64,
+) -> ComputedEngineCapability {
+    if market.cross_currency.is_some()
+        || market.equity_smile.is_some()
+        || config.jdcev.is_some()
+        || config.daily_stock_price_limit_pct.is_some()
+        || config.sampling_method != crate::lsmc::LsmcSamplingMethod::PhiloxAntithetic
+    {
+        return unsupported_capability(
+            "hybrid/SLV requires single-currency Philox paths without competing smile, JDCEV or price limits",
+        );
+    }
+    numerical_capability(
+        evaluate_lsmc_capability(contract, market, config, maturity),
+        "common-random-number Monte Carlo with fitted exercise regression",
+    )
 }
 
 fn configuration_error_capability(error: CbPricingError) -> ComputedEngineCapability {

@@ -1,7 +1,6 @@
 use crate::LevyModel;
 use ql_ad::Real;
 use ql_instruments::OptionType;
-use ql_math::norm_cdf;
 use ql_vol::black_scholes_price;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MertonJumpDiffusion<T: Real> {
@@ -11,7 +10,13 @@ pub struct MertonJumpDiffusion<T: Real> {
     pub delta_j: T,
 }
 impl<T: Real> LevyModel<T> for MertonJumpDiffusion<T> {
+    fn exponential_moment_is_finite(&self, beta: f64) -> Result<Option<bool>, &'static str> {
+        self.validate_martingale_domain()?;
+        Ok(Some(beta.is_finite()))
+    }
     fn martingale_compensator(&self) -> T {
+        self.validate_martingale_domain()
+            .expect("invalid Merton martingale domain");
         -self.sigma * self.sigma * 0.5
             - self.lambda_j * ((self.mu_j + self.delta_j * self.delta_j * 0.5).exp() - 1.0)
     }
@@ -44,7 +49,103 @@ impl<T: Real> LevyModel<T> for MertonJumpDiffusion<T> {
         (c1, c2, c4)
     }
 }
+// Each summand is bounded by one. Geometric bounds on both omitted tails
+// control option error under both the cash and stock-tilted Poisson laws.
+fn poisson_expectation<T: Real>(
+    mean: T,
+    max_terms: usize,
+    payoff: impl Fn(usize) -> T,
+) -> Result<T, &'static str> {
+    if !mean.val().is_finite() || mean.val() < 0.0 || mean.val() > (1_u64 << 52) as f64 {
+        return Err("unrepresentable Poisson mean");
+    }
+    if max_terms == 0 {
+        return Err("Poisson work budget exhausted");
+    }
+    let mode = mean.val().floor() as usize;
+    let log_weight = if mode == 0 {
+        -mean
+    } else if mode < 16 {
+        -mean + mean.ln() * mode as f64 - T::from_f64((2..=mode).map(|n| (n as f64).ln()).sum())
+    } else {
+        // Stirling's correction and the local log deviance avoid cancellation
+        // between terms of order mean*ln(mean), including parameter derivatives.
+        let n = mode as f64;
+        let z = (mean - n) / n;
+        let mut power = z * z;
+        let mut deviance = -power * 0.5;
+        for k in 3..=12 {
+            power *= z;
+            deviance += power * (if k % 2 == 0 { -1.0 } else { 1.0 }) / k as f64;
+        }
+        let inv = 1.0 / n;
+        let inv2 = inv * inv;
+        let correction = inv
+            * (1.0 / 12.0
+                + inv2
+                    * (-1.0 / 360.0
+                        + inv2 * (1.0 / 1260.0 + inv2 * (-1.0 / 1680.0 + inv2 / 1188.0))));
+        deviance * n - T::from_f64(0.5 * (std::f64::consts::TAU * n).ln() + correction)
+    };
+    let weight = log_weight.exp();
+    let mut sum = weight * payoff(mode);
+    let (mut lower, mut upper) = (mode, mode);
+    let (mut w_lower, mut w_upper) = (weight, weight);
+    let mut used = 1;
+    loop {
+        let lower_tail = if lower == 0 {
+            0.0
+        } else {
+            w_lower.val() * lower as f64 / mean.val() / (1.0 - (lower - 1) as f64 / mean.val())
+        };
+        let upper_tail = w_upper.val() * mean.val()
+            / (upper + 1) as f64
+            / (1.0 - mean.val() / (upper + 2) as f64);
+        // n=1,2 must be evaluated even at mean=0 to retain Dual2 intensity jets.
+        if lower_tail + upper_tail <= 2e-15 && upper >= 2 {
+            return Ok(sum);
+        }
+        if used == max_terms {
+            return Err("Poisson work budget exhausted before both tails converged");
+        }
+        if lower_tail > upper_tail && upper >= 2 {
+            w_lower *= T::from_f64(lower as f64) / mean;
+            lower -= 1;
+            sum += w_lower * payoff(lower);
+        } else {
+            upper += 1;
+            w_upper *= mean / upper as f64;
+            sum += w_upper * payoff(upper);
+        }
+        used += 1;
+    }
+}
+
 impl<T: Real> MertonJumpDiffusion<T> {
+    pub fn validate_martingale_domain(&self) -> Result<(), &'static str> {
+        if [self.sigma, self.lambda_j, self.mu_j, self.delta_j]
+            .iter()
+            .any(|x| !x.val().is_finite())
+            || self.sigma.val() < 0.0
+            || self.lambda_j.val() < 0.0
+            || self.delta_j.val() < 0.0
+        {
+            return Err(
+                "Merton requires finite parameters and nonnegative sigma, lambda and delta",
+            );
+        }
+        if !(self.mu_j + self.delta_j * self.delta_j * 0.5)
+            .exp()
+            .val()
+            .is_finite()
+        {
+            return Err("unrepresentable Merton stock moment");
+        }
+        Ok(())
+    }
+
+    /// `max_terms` is a work budget for each centered Poisson expectation, not
+    /// an upper jump count. Panics on invalid inputs or insufficient tail budget.
     #[allow(clippy::too_many_arguments)]
     pub fn merton_series_price(
         &self,
@@ -56,28 +157,69 @@ impl<T: Real> MertonJumpDiffusion<T> {
         kind: OptionType,
         max_terms: usize,
     ) -> T {
-        let kappa = (self.mu_j + self.delta_j * self.delta_j * 0.5).exp() - 1.0;
-        let lam = self.lambda_j;
-        let sig2 = self.sigma * self.sigma;
-        let del2 = self.delta_j * self.delta_j;
-        let inv_t = T::one() / expiry.max_val(T::from_f64(1e-12));
-        let base_r = rate - self.lambda_j * kappa;
-        let jump_drift = self.mu_j + del2 * 0.5;
-        let mut w = (-lam * expiry).exp();
-        let mut sum = T::zero();
-        for n in 0..max_terms {
-            let var = sig2 + del2 * (n as f64) * inv_t;
-            let sig = var.sqrt();
-            let rn = base_r + jump_drift * (n as f64) * inv_t;
-            let conditional =
-                black_scholes_price(spot, strike, sig, expiry, rn, div, kind.is_call());
-            // `black_scholes_price` discounts at r-lambda*kappa.  Convert it
-            // to the risk-neutral discount r before applying the Poisson
-            // probability.  The equivalent representation uses rn above.
-            sum += w * ((rn - rate) * expiry).exp() * conditional;
-            w *= lam * expiry / (n as f64 + 1.0);
+        self.try_merton_series_price(spot, strike, rate, div, expiry, kind, max_terms)
+            .expect("Merton series failed")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_merton_series_price(
+        &self,
+        spot: T,
+        strike: T,
+        rate: T,
+        div: T,
+        expiry: T,
+        kind: OptionType,
+        max_terms: usize,
+    ) -> Result<T, &'static str> {
+        self.validate_martingale_domain()?;
+        if [spot, strike, rate, div, expiry]
+            .iter()
+            .any(|x| !x.val().is_finite())
+            || spot.val() <= 0.0
+            || strike.val() <= 0.0
+            || expiry.val() < 0.0
+        {
+            return Err("invalid Merton option inputs");
         }
-        sum
+        if expiry.val() == 0.0 {
+            return Ok(if kind.is_call() {
+                (spot - strike).max_val(T::zero())
+            } else {
+                (strike - spot).max_val(T::zero())
+            });
+        }
+        let jump_moment = (self.mu_j + self.delta_j * self.delta_j * 0.5).exp();
+        let mean = self.lambda_j * expiry;
+        let variance = self.sigma * self.sigma * expiry;
+        let log_forward =
+            (spot / strike).ln() + (rate - div - self.lambda_j * (jump_moment - 1.0)) * expiry;
+        let sign = if kind.is_call() { 1.0 } else { -1.0 };
+        let probability = |n: usize, stock: bool| {
+            let var = variance + self.delta_j * self.delta_j * n as f64;
+            let log_mean = log_forward - variance * 0.5 + self.mu_j * n as f64;
+            if var.val() == 0.0 {
+                if sign * log_mean.val() > 0.0 {
+                    T::one()
+                } else {
+                    T::zero()
+                }
+            } else {
+                let st = var.sqrt();
+                let d = log_mean / st + if stock { st } else { T::zero() };
+                (d * sign).norm_cdf()
+            }
+        };
+        // w_n exp((r_n-r)T) equals the stock-tilted weight. Summing the two
+        // bounded CDF legs separately avoids 0*infinity in that adjustment.
+        let cash = poisson_expectation(mean, max_terms, |n| probability(n, false))?;
+        let stock = poisson_expectation(mean * jump_moment, max_terms, |n| probability(n, true))?;
+        let price =
+            (spot * (-div * expiry).exp() * stock - strike * (-rate * expiry).exp() * cash) * sign;
+        if !price.val().is_finite() {
+            return Err("non-finite Merton option price");
+        }
+        Ok(price)
     }
 }
 
@@ -404,54 +546,28 @@ pub struct ContTankovMertonJumpDiffusionReport<T: Real = f64> {
     pub jump_induced_excess_kurtosis: T,
 }
 
-fn evaluate_cont_tankov_merton_jump_diffusion_bs_call_mjd<T: Real>(
-    s0: T,
-    k: T,
-    sig: T,
-    r: T,
-    q: T,
-    mat: T,
-) -> T {
-    let st = (sig * mat.sqrt()).max_val(T::from_f64(1e-6));
-    let d1 = ((s0 / k).ln() + (r - q + T::from_f64(0.5) * sig * sig) * mat) / st;
-    let d2 = d1 - st;
-    s0 * (-q * mat).exp() * norm_cdf(d1) - k * (-r * mat).exp() * norm_cdf(d2)
-}
-
 pub fn evaluate_cont_tankov_merton_jump_diffusion<T: Real>(
     spec: &ContTankovMertonJumpDiffusionSpec<T>,
 ) -> ContTankovMertonJumpDiffusionReport<T> {
-    let s0 = spec.spot_price.max_val(T::from_f64(1e-4));
-    let k = spec.strike_price.max_val(T::from_f64(1e-4));
+    let s0 = spec.spot_price;
+    let k = spec.strike_price;
     let r = spec.risk_free_rate;
     let q = spec.dividend_yield;
-    let sig = spec.diffusion_vol_sigma.max_val(T::from_f64(0.01));
-    let lam = spec.jump_intensity_lambda.max_val(T::from_f64(1e-4));
+    let sig = spec.diffusion_vol_sigma;
+    let lam = spec.jump_intensity_lambda;
     let mu_j = spec.log_jump_mean_mu;
-    let del_j = spec.log_jump_std_delta.max_val(T::from_f64(1e-4));
-    let mat = spec.maturity_years.max_val(T::from_f64(1e-4));
-
-    let k_j = (mu_j + T::from_f64(0.5) * del_j * del_j).exp() - T::one();
+    let del_j = spec.log_jump_std_delta;
+    let mat = spec.maturity_years;
+    let model = MertonJumpDiffusion {
+        sigma: sig,
+        lambda_j: lam,
+        mu_j,
+        delta_j: del_j,
+    };
+    let mjd_call = model.merton_series_price(s0, k, r, q, mat, OptionType::Call, 16_384);
+    let bs_diff = black_scholes_price(s0, k, sig, mat, r, q, true);
+    let k_j = (mu_j + del_j * del_j * 0.5).exp() - T::one();
     let lam_prime = lam * (T::one() + k_j);
-    let ln_1pk = mu_j + T::from_f64(0.5) * del_j * del_j;
-
-    let mut p_n = (-lam_prime * mat).exp();
-    let mut p_sum = T::zero();
-    let mut call_sum = T::zero();
-    let bs_diff = evaluate_cont_tankov_merton_jump_diffusion_bs_call_mjd(s0, k, sig, r, q, mat);
-
-    for n in 0..7 {
-        let nf = T::from_f64(n as f64);
-        if n > 0 {
-            p_n = p_n * (lam_prime * mat) / nf;
-        }
-        let r_n = r - lam * k_j + (nf * ln_1pk) / mat;
-        let sig_n = (sig * sig + (nf * del_j * del_j) / mat).sqrt();
-        let c_n = evaluate_cont_tankov_merton_jump_diffusion_bs_call_mjd(s0, k, sig_n, r_n, q, mat);
-        p_sum += p_n;
-        call_sum += p_n * c_n;
-    }
-    let mjd_call = call_sum / p_sum.max_val(T::from_f64(1e-12));
 
     let mu2 = mu_j * mu_j;
     let del2 = del_j * del_j;

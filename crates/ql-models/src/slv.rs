@@ -117,11 +117,26 @@ pub fn evaluate_double_heston_cumulants_and_kernel_slv<T: Real>(
         (term / t).max_val(T::from_f64(1e-12)).sqrt()
     };
     let csv = |v: T, k: T, th: T, sig: T, rho: T, e: T| {
-        rho * sig / k.max_val(T::from_f64(1e-8)).powf(2.0)
-            * (th
-                * (k * t - T::from_f64(2.0) * (T::one() - e)
-                    + T::from_f64(0.5) * (T::one() - e * e))
-                + v * (T::one() - e - k * t * e))
+        let x = k * t;
+        let (b, c) = if x.val().abs() < 1e-2 {
+            (
+                T::from_f64(0.5)
+                    + x * (-T::from_f64(1.0 / 3.0)
+                        + x * (T::from_f64(1.0 / 8.0)
+                            + x * (-T::from_f64(1.0 / 30.0)
+                                + x * (T::from_f64(1.0 / 144.0) - x / 840.0)))),
+                x * (T::from_f64(1.0 / 3.0)
+                    + x * (-T::from_f64(1.0 / 4.0)
+                        + x * (T::from_f64(7.0 / 60.0)
+                            + x * (-T::from_f64(1.0 / 24.0) + x * T::from_f64(31.0 / 2520.0))))),
+            )
+        } else {
+            (
+                (T::one() - e - x * e) / (x * x),
+                (x - (T::one() - e) * 2.0 + (T::one() - e * e) * 0.5) / (x * x),
+            )
+        };
+        rho * sig * t * t * (th * c + v * b)
     };
     let skew = (csv(s.v1_0, s.kappa1, s.theta1, s.sigma1, s.rho1, e1)
         + csv(s.v2_0, s.kappa2, s.theta2, s.sigma2, s.rho2, e2))
@@ -152,15 +167,13 @@ pub fn evaluate_double_heston_cumulants_and_kernel_slv<T: Real>(
     let v1_bar_t = s.theta1 + (s.v1_0 - s.theta1) * e1;
     let v2_bar_t = s.theta2 + (s.v2_0 - s.theta2) * e2;
     let sv1 = s.sigma1.abs()
-        * (v1_bar_t.abs() * (T::one() - e1 * e1)
-            / (T::from_f64(2.0) * s.kappa1.max_val(T::from_f64(1e-8))))
-        .max_val(T::from_f64(1e-12))
-        .sqrt();
+        * (v1_bar_t.abs() * t * crate::short_rate::decay_integral_ratio(s.kappa1 * t * 2.0))
+            .max_val(T::from_f64(1e-12))
+            .sqrt();
     let sv2 = s.sigma2.abs()
-        * (v2_bar_t.abs() * (T::one() - e2 * e2)
-            / (T::from_f64(2.0) * s.kappa2.max_val(T::from_f64(1e-8))))
-        .max_val(T::from_f64(1e-12))
-        .sqrt();
+        * (v2_bar_t.abs() * t * crate::short_rate::decay_integral_ratio(s.kappa2 * t * 2.0))
+            .max_val(T::from_f64(1e-12))
+            .sqrt();
     let sig_x = term.abs().max_val(T::from_f64(1e-12)).sqrt();
     let h_nw = (T::from_f64(0.5) * sig_x).max_val(T::from_f64(1e-3));
     let log_s0 = s.spot.max_val(T::from_f64(1e-8)).ln();

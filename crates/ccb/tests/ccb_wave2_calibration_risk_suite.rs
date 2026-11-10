@@ -2058,3 +2058,360 @@ fn wave5_event_rannacher_spatial_vanna_matches_log_spot_vega_fd_in_raw_fx_coordi
         );
     }
 }
+
+#[test]
+fn wave6_copy_serde_dispatch_and_active_slv_vega() {
+    fn is_copy<T: Copy>(_: T) {}
+    let (mut c, m) = fixture(12.0);
+    c.spec.spec.conversion.window_start = c.spec.spec.maturity_date;
+    let lsmc = LsmcConfig {
+        num_paths: 128,
+        steps_per_year: 12,
+        enable_extended_clauses: true,
+        ..Default::default()
+    };
+    let hybrid = HwHazardCbModel {
+        rate_volatility: 0.0,
+        hazard_log_volatility: 0.0,
+        ..Default::default()
+    };
+    let compact = SlvLsmcCbConfig {
+        v0: 0.09,
+        kappa: 1.0,
+        theta: 0.09,
+        sigma_v: 0.15,
+        rho: -0.4,
+        mixing_fraction: 1.0,
+        leverage_scale: 1.0,
+        reference_volatility: 0.30,
+        lsmc,
+    };
+    let slv = ql_models::CalibratedSlvModel {
+        heston: ql_models::HestonParams {
+            v0: compact.v0,
+            kappa: compact.kappa,
+            theta: compact.theta,
+            sigma_v: compact.sigma_v,
+            rho: compact.rho,
+        },
+        mixing_fraction: 1.0,
+        slices: vec![ql_models::SlvLeverageSlice {
+            time: 0.0,
+            log_moneyness_grid: vec![0.0],
+            leverage: vec![1.0],
+        }],
+    };
+    for backend in [
+        CbModel::HwHazardAmc {
+            model: hybrid,
+            lsmc,
+        },
+        CbModel::SlvLsmc(compact),
+    ] {
+        let req = request(backend, false);
+        is_copy(backend);
+        is_copy(req);
+        let json = serde_json::to_string(&req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CbPricingRequest>(&json).unwrap(),
+            req
+        );
+        let report = try_price_cb(&c, &m, &req).unwrap();
+        let direct = match backend {
+            CbModel::HwHazardAmc { model, lsmc } => {
+                price_hybrid_amc_cb(&c, &m, &model, None, &lsmc).unwrap()
+            }
+            _ => price_lsmc_cb_with_slv(&c, &m, &lsmc, &slv).unwrap(),
+        };
+        assert_eq!(report.model_price, direct.total_price);
+        assert_eq!(report.bond_floor, direct.bond_floor);
+        let waterfall = decompose_cb_clause_attribution(&c, &m, &req).unwrap();
+        assert_eq!(waterfall.total_model_price, report.model_price);
+        assert_eq!(waterfall.downward_reset_value, 0.0);
+        assert_eq!(waterfall.holder_put_value, 0.0);
+        assert_eq!(waterfall.issuer_call_drag, 0.0);
+        let mut bad = m.clone();
+        bad.equity_smile = Some(EquityVolSmileSource::Flat(0.3));
+        assert!(try_price_cb(&c, &bad, &req).is_err());
+        assert!(matches!(
+            evaluate_engine_capability(&c, &bad, &backend),
+            ComputedEngineCapability::Unsupported { .. }
+        ));
+    }
+    let req = request(CbModel::SlvLsmc(compact), true);
+    let report = try_price_cb(&c, &m, &req).unwrap();
+    let up = m.with_parallel_vol_shift(req.risk.vol_bump).unwrap();
+    let down = m.with_parallel_vol_shift(-req.risk.vol_bump).unwrap();
+    let fd = (try_price_cb(&c, &up, &request(req.model, false))
+        .unwrap()
+        .model_price
+        - try_price_cb(&c, &down, &request(req.model, false))
+            .unwrap()
+            .model_price)
+        / (2.0 * req.risk.vol_bump);
+    assert!(report.greeks.vega > 1.0, "{}", report.greeks.vega);
+    assert!((fd - report.greeks.vega).abs() < 1e-8);
+    let adapted =
+        price_resolved_with_calibrated_slv(&c, &m, &slv, 0.30, &lsmc, &req.risk, &req.diagnostics)
+            .unwrap();
+    assert_eq!(adapted.model_price, report.model_price);
+    assert_eq!(adapted.greeks, report.greeks);
+}
+
+#[test]
+fn wave6_implicit_zero_parallel_risks_and_contractual_recovery() {
+    let (mut c, mut m) = fixture(12.0);
+    c.spec.spec.default_terms.recovery_rate = 0.73;
+    m.credit_recovery = None;
+    let req = request(model(), true);
+    let implicit = compute_extended_cb_greeks(&c, &m, &req).unwrap();
+    let mut explicit = m.clone();
+    explicit.credit_recovery = Some(0.73);
+    let centered = compute_extended_cb_greeks(&c, &explicit, &req).unwrap();
+    assert_eq!(implicit.upsilon_recovery, centered.upsilon_recovery);
+    assert_eq!(
+        evaluate_bucketed_credit_cs01(&c, &m, &req)
+            .unwrap()
+            .recovery_upsilon,
+        centered.upsilon_recovery
+    );
+    explicit.borrow_curve = Some(CurveSnapshot {
+        times: vec![0.0],
+        values: vec![0.0],
+        extrapolation: CurveExtrapolation::FlatForward,
+    });
+    let borrow = compute_extended_cb_greeks(&c, &explicit, &req).unwrap();
+    assert_eq!(implicit.phi_dividend_borrow, borrow.phi_dividend_borrow);
+    assert!(implicit.phi_dividend_borrow.abs() > 0.1);
+    m.credit_curve = None;
+    let absent = evaluate_bucketed_credit_cs01(&c, &m, &req).unwrap();
+    assert!(absent.pillar_times.is_empty() && absent.key_rate_cs01.is_empty());
+    assert!(
+        (absent.parallel_cs01 - try_price_cb(&c, &m, &req).unwrap().greeks.cs01_per_bp()).abs()
+            < 1e-10
+    );
+}
+
+#[test]
+fn wave6_sequential_residuals_all_use_the_final_parameter_pair() {
+    let (c, m) = fixture(12.0);
+    let backend = model();
+    let p = try_price_cb(&c, &m, &request(backend, false))
+        .unwrap()
+        .model_price;
+    let quotes = [
+        quote(p, QuoteConvention::DirtyPrice),
+        quote(p + 2.0, QuoteConvention::DirtyPrice),
+        quote(0.015, QuoteConvention::Oas),
+    ];
+    let objective = CbCalibrationObjective {
+        convention: QuoteConvention::DirtyPrice,
+        oas_shift_mode: OasShiftMode::CreditOnly,
+        ..Default::default()
+    };
+    let fitted = CbCalibrator::joint_two_parameter(&c, &m, backend, &quotes, &objective).unwrap();
+    let final_market = shifted(&m, fitted.oas, fitted.volatility - 0.30);
+    let final_price = try_price_cb(&c, &final_market, &request(backend, false))
+        .unwrap()
+        .model_price;
+    assert_eq!(fitted.iterations, 2);
+    assert_eq!(fitted.residuals.len(), 3);
+    assert!((fitted.residuals[0] - (final_price - p)).abs() < 1e-10);
+    assert!((fitted.residuals[1] - (final_price - p - 2.0)).abs() < 1e-10);
+    assert_eq!(fitted.residuals[2], fitted.oas - 0.015);
+    assert!(fitted.residuals[0].abs() > 1.0);
+    let joint_quotes = [
+        quote(0.0, QuoteConvention::Oas),
+        quote(p, QuoteConvention::DirtyPrice),
+    ];
+    let alias =
+        CbCalibrator::calibrate_cb_joint(&c, &m, backend, &joint_quotes, &objective).unwrap();
+    assert_eq!(
+        alias,
+        CbCalibrator::calibrate_joint_oas_and_volatility_lm(
+            &c,
+            &m,
+            backend,
+            &joint_quotes,
+            &objective
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn wave6_theta_retains_the_borrow_origin_and_settles_terminal_cash() {
+    let (c, mut m) = fixture(12.0);
+    m.borrow_curve = Some(CurveSnapshot {
+        times: vec![0.0, 0.01, 0.05, 1.0],
+        values: vec![0.0, 0.12, 0.02, 0.04],
+        extrapolation: CurveExtrapolation::FlatForward,
+    });
+    let mut req = request(model(), true);
+    req.risk.theta_days = 7.0;
+    let theta = decompose_cb_theta(&c, &m, &req).unwrap();
+    assert!(theta.shifted_model_price.is_finite());
+    for days in [365.0, 400.0] {
+        req.risk.theta_days = days;
+        let report = try_price_cb(&c, &m, &req).unwrap();
+        let decomposition = decompose_cb_theta(&c, &m, &req).unwrap();
+        assert_eq!(decomposition.shifted_model_price, 0.0);
+        assert_eq!(report.greeks.theta, -report.model_price / days);
+        assert!(decomposition.crossed_coupon_cash > 100.0);
+    }
+}
+
+#[test]
+fn wave6_attribution_preserves_history_and_independent_principal_ratio() {
+    let (mut c, m) = fixture(12.0);
+    c.state.outstanding_principal = 65.0;
+    c.state.conversion_ratio *= 0.72;
+    c.state.principal_schedule = vec![(c.valuation_date.add_days(90), 40.0)];
+    let req = request(model(), false);
+    let report = decompose_cb_clause_attribution(&c, &m, &req).unwrap();
+    assert_eq!(report.downward_reset_value, 0.0);
+    assert_eq!(report.holder_put_value, 0.0);
+    assert_eq!(report.issuer_call_drag, 0.0);
+    assert_eq!(
+        report.total_model_price,
+        try_price_cb(&c, &m, &req).unwrap().model_price
+    );
+    let sum = report.risk_free_straight_bond
+        + report.credit_default_drag
+        + report.voluntary_conversion_value
+        + report.holder_put_value
+        + report.issuer_call_drag
+        + report.downward_reset_value;
+    assert!((sum - report.total_model_price).abs() < 1e-12);
+    let mut debt = c.clone();
+    debt.spec
+        .spec
+        .conversion
+        .suspension_windows
+        .push(ConversionSuspension {
+            start_date: c.spec.spec.conversion.window_start,
+            end_date: c.spec.spec.conversion.window_end,
+        });
+    assert!(
+        (report.credit_risky_bond_floor - try_price_cb(&debt, &m, &req).unwrap().model_price).abs()
+            < 1e-10
+    );
+}
+
+#[test]
+fn wave6_hybrid_and_slv_joint_calibrations_reprice_the_same_dispatcher() {
+    let (mut c, m) = fixture(12.0);
+    c.spec.spec.conversion.window_start = c.spec.spec.maturity_date;
+    let lsmc = LsmcConfig {
+        num_paths: 128,
+        steps_per_year: 12,
+        enable_extended_clauses: true,
+        ..Default::default()
+    };
+    let backends = [
+        CbModel::HwHazardAmc {
+            model: HwHazardCbModel {
+                rate_volatility: 0.0,
+                hazard_log_volatility: 0.0,
+                ..Default::default()
+            },
+            lsmc,
+        },
+        CbModel::SlvLsmc(SlvLsmcCbConfig {
+            v0: 0.09,
+            kappa: 1.0,
+            theta: 0.09,
+            sigma_v: 0.1,
+            rho: -0.3,
+            mixing_fraction: 1.0,
+            leverage_scale: 1.0,
+            reference_volatility: 0.3,
+            lsmc,
+        }),
+    ];
+    for backend in backends {
+        let target_market = shifted(&m, 0.002, 0.005);
+        let target = try_price_cb(&c, &target_market, &request(backend, false))
+            .unwrap()
+            .model_price;
+        let quotes = [
+            quote(0.002, QuoteConvention::Oas),
+            quote(target, QuoteConvention::DirtyPrice),
+        ];
+        let objective = CbCalibrationObjective {
+            oas_shift_mode: OasShiftMode::CreditOnly,
+            ..Default::default()
+        };
+        let fit = CbCalibrator::calibrate_cb_joint(&c, &m, backend, &quotes, &objective).unwrap();
+        assert!(fit.converged, "{fit:?}");
+        assert!((fit.oas - 0.002).abs() < 1e-8);
+        assert!((fit.volatility - 0.305).abs() < 1e-6);
+        let rows = [
+            CbPanelObservationRow {
+                contract: &c,
+                market: &m,
+                quote: quotes[0],
+                quote_scale: 0.01,
+            },
+            CbPanelObservationRow {
+                contract: &c,
+                market: &m,
+                quote: quotes[1],
+                quote_scale: 1.0,
+            },
+        ];
+        let panel = calibrate_cb_panel_joint(
+            &rows,
+            &CbPanelCalibrationConfig {
+                model: backend,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(panel.converged, "{panel:?}");
+        assert!((panel.volatility_shift - 0.005).abs() < 1e-6);
+        assert!(panel.standardized_residuals.iter().all(|r| r.abs() < 1e-6));
+    }
+}
+#[test]
+fn wave6_borrow_roll_matches_the_remaining_exact_stock_carry() {
+    let (mut c, mut m) = fixture(12.0);
+    c.spec.spec.coupons.clear();
+    c.coupons.clear();
+    c.coupon_amounts.fill(0.0);
+    c.event_book
+        .events
+        .retain(|e| !matches!(e.kind, EventKind::Coupon));
+    m.credit_curve = None;
+    m.credit_recovery = Some(0.0);
+    m.borrow_curve = Some(CurveSnapshot {
+        times: vec![0.0, 0.01, 0.05, 1.0],
+        values: vec![0.0, 0.12, 0.02, 0.04],
+        extrapolation: CurveExtrapolation::FlatForward,
+    });
+    let req = CbPricingRequest {
+        model: CbModel::TfLattice(TfLatticeConfig {
+            steps_per_year: 48,
+            include_convergence: false,
+            mandatory_terms: Some(MandatoryConversionTerms::Percs { cap_price: 1e50 }),
+            ..Default::default()
+        }),
+        risk: RiskRequest {
+            include_greeks: false,
+            theta_days: 7.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let report = decompose_cb_theta(&c, &m, &req).unwrap();
+    let t = 7.0 / 365.0;
+    let maturity = *c.event_grid.times.last().unwrap();
+    let expected = c.state.conversion_ratio
+        * m.spot
+        * (-m.average_borrow_rate(t, maturity) * (maturity - t)).exp();
+    assert!(
+        (report.shifted_model_price - expected).abs() < 1e-9,
+        "{} vs {expected}",
+        report.shifted_model_price
+    );
+}

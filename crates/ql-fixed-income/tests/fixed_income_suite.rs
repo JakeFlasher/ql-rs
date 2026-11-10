@@ -3596,3 +3596,205 @@ fn cross_currency_moment_matched_rate_vol_and_clamped_ad() {
         );
     }
 }
+
+fn generic_oas_spec<T: Real>(rate: T, vol: T, price: T) -> CallableBondOasSpec<T> {
+    CallableBondOasSpec {
+        market_dirty_price: price,
+        face_amount: T::from_f64(100.0),
+        coupon_rate: T::zero(),
+        payment_times: vec![1.0],
+        call_price: None,
+        put_price: None,
+        short_rate: rate,
+        short_rate_vol: vol,
+        tree_steps: 20,
+        smoothing_eps: 1e-4,
+    }
+}
+
+#[test]
+fn generic_callable_curve_fit_preserves_snapped_cashflows_and_jets() {
+    type D = Dual2<3>;
+    for volatility in [0.0, 0.1, 0.4] {
+        let r = D::variable(0.03, 0);
+        let vol = D::variable(volatility, 1);
+        let oas = D::variable(0.007, 2);
+        let mut spec = generic_oas_spec(r, vol, D::from_value(98.0));
+        for coupons in [false, true] {
+            if coupons {
+                spec.coupon_rate = D::from_value(0.04);
+                spec.payment_times = vec![0.08, 0.53, 1.0];
+            }
+            let (callable, straight) = price_callable_tree_generic(&spec, oas);
+            let mut expected = D::from_value(100.0) * (-(r + oas)).exp();
+            let mut previous = 0.0;
+            for &t in &spec.payment_times {
+                let snapped = (t / 0.05).round() * 0.05;
+                expected += spec.face_amount
+                    * spec.coupon_rate
+                    * (t - previous)
+                    * (-(r + oas) * snapped).exp();
+                previous = t;
+            }
+            assert_eq!(callable, straight);
+            assert!((straight.val - expected.val).abs() < 1e-11);
+            for i in 0..3 {
+                assert!((straight.d1[i] - expected.d1[i]).abs() < 1e-10);
+                for j in 0..3 {
+                    assert!((straight.d2[i][j] - expected.d2[i][j]).abs() < 1e-9);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn generic_callable_oas_retains_implicit_mixed_curvature() {
+    type D = Dual2<3>;
+    for vol in [0.0, 0.1] {
+        let r = D::variable(0.03, 0);
+        let market = D::variable(98.0, 1);
+        let mut spec = generic_oas_spec(r, D::from_value(vol), market);
+        spec.face_amount = D::variable(100.0, 2);
+        let oas = analyze_callable_bond_oas_ad(&spec).oas;
+        let expected = (spec.face_amount / market).ln() - r;
+        assert!((oas.val - expected.val).abs() < 1e-12);
+        assert!((oas.d1[0] + 1.0).abs() < 1e-8);
+        for i in 0..3 {
+            assert!((oas.d1[i] - expected.d1[i]).abs() < 1e-8);
+            for j in 0..3 {
+                assert!(
+                    (oas.d2[i][j] - expected.d2[i][j]).abs() < 5e-5,
+                    "vol={vol}, ({i},{j}): {oas:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+    fn optioned<T: Real>(x: [T; 3]) -> T {
+        let mut spec = generic_oas_spec(x[0], x[1], x[2]);
+        spec.payment_times = vec![0.5, 1.0, 1.5, 2.0];
+        spec.coupon_rate = T::from_f64(0.04);
+        spec.call_price = Some(T::from_f64(102.0));
+        spec.put_price = Some(T::from_f64(96.0));
+        spec.smoothing_eps = 0.5;
+        analyze_callable_bond_oas_ad(&spec).oas
+    }
+    let x = [0.03, 0.08, 98.0];
+    let ad = optioned(std::array::from_fn(|i| D::variable(x[i], i)));
+    let h = [1e-5, 1e-5, 1e-3];
+    for i in 0..3 {
+        let mut up = x;
+        let mut dn = x;
+        up[i] += h[i];
+        dn[i] -= h[i];
+        assert!((ad.d1[i] - (optioned(up) - optioned(dn)) / (2.0 * h[i])).abs() < 1e-6);
+        for j in 0..3 {
+            let mut pp = up;
+            let mut pm = up;
+            let mut mp = dn;
+            let mut mm = dn;
+            pp[j] += h[j];
+            pm[j] -= h[j];
+            mp[j] += h[j];
+            mm[j] -= h[j];
+            let fd =
+                (optioned(pp) - optioned(pm) - optioned(mp) + optioned(mm)) / (4.0 * h[i] * h[j]);
+            assert!(
+                (ad.d2[i][j] - fd).abs() < 2e-3,
+                "({i},{j}): {} vs {fd}",
+                ad.d2[i][j]
+            );
+        }
+    }
+}
+
+#[test]
+fn tf_rejects_invalid_coupon_schedules_before_terminal_shortcut() {
+    let mut s = notice_bond(10.0);
+    s.maturity = 1.0;
+    for times in [
+        vec![f64::NAN],
+        vec![-0.1],
+        vec![0.0],
+        vec![0.5, 0.5],
+        vec![0.7, 0.4],
+        vec![1.01],
+        vec![f64::INFINITY],
+    ] {
+        s.coupon_times = times;
+        assert!(std::panic::catch_unwind(|| price_convertible_bond_tf(&s, 20)).is_err());
+    }
+    s.maturity = 0.0;
+    s.coupon_times = vec![0.1];
+    assert!(std::panic::catch_unwind(|| price_convertible_bond_tf(&s, 0)).is_err());
+    s.coupon_times.clear();
+    assert_eq!(price_convertible_bond_tf(&s, 0).0, 100.0);
+}
+
+#[test]
+fn coco_reflection_uses_combined_extreme_tails_and_retains_jets() {
+    fn spec<T: Real>(spot: T, sigma: f64, mu: f64, maturity: f64) -> CocoBondSpec<T> {
+        CocoBondSpec {
+            face_value: T::from_f64(100.0),
+            coupon_rate: T::zero(),
+            coupon_times: vec![],
+            maturity,
+            rate: T::from_f64(0.03),
+            credit_spread: T::zero(),
+            spot,
+            trigger_barrier: T::from_f64(80.0),
+            div_yield: T::from_f64(0.03 - sigma * sigma / 2.0 - mu),
+            eq_vol: T::from_f64(sigma),
+            trigger_payoff: CocoTriggerPayoff::EquityConversion {
+                conversion_price: T::from_f64(90.0),
+            },
+        }
+    }
+    let ell = 0.8_f64.ln();
+    for (sigma, mu, maturity) in [(0.01, ell, 1.0), (0.02, ell, 1.0), (0.03, 0.2, 2.0)] {
+        let st = sigma * maturity.sqrt();
+        let a = (ell - mu * maturity) / st;
+        let z = (ell + mu * maturity) / st;
+        let c = 2.0 * mu * ell / (sigma * sigma);
+        assert!(c.abs() > 80.0);
+        // Independent convergent continued fraction for the normal Mills ratio.
+        let reflected = if z < 0.0 {
+            let mut fraction = 0.0;
+            for n in (1..=100).rev() {
+                fraction = n as f64 / (-z + fraction);
+            }
+            a.norm_pdf() / (-z + fraction)
+        } else {
+            c.exp() * z.norm_cdf()
+        };
+        let expected = a.norm_cdf() + reflected;
+        let value = price_coco_bond_ds(&spec(100.0, sigma, mu, maturity));
+        assert!(
+            (value.trigger_probability / expected - 1.0).abs() < 2e-12,
+            "{c}: {} vs {expected}",
+            value.trigger_probability
+        );
+        let ad = price_coco_bond_ds(&spec(Dual2::<1>::variable(100.0, 0), sigma, mu, maturity));
+        let h = 1e-3;
+        let up = price_coco_bond_ds(&spec(100.0 + h, sigma, mu, maturity));
+        let dn = price_coco_bond_ds(&spec(100.0 - h, sigma, mu, maturity));
+        for (jet, mid, hi, lo) in [
+            (
+                ad.trigger_probability,
+                value.trigger_probability,
+                up.trigger_probability,
+                dn.trigger_probability,
+            ),
+            (
+                ad.conversion_or_recovery_pv,
+                value.conversion_or_recovery_pv,
+                up.conversion_or_recovery_pv,
+                dn.conversion_or_recovery_pv,
+            ),
+        ] {
+            assert!(jet.d1[0].is_finite() && jet.d2[0][0].is_finite());
+            assert!((jet.d1[0] - (hi - lo) / (2.0 * h)).abs() < 1e-5);
+            assert!((jet.d2[0][0] - (hi - 2.0 * mid + lo) / (h * h)).abs() < 1e-5);
+        }
+    }
+}

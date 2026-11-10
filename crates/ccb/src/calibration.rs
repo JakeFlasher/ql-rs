@@ -576,12 +576,45 @@ impl CbCalibrator {
                 },
             });
         }
-        let (parameter, low, high) = solve_bracketed_1d_calibration(
-            &mut objective_fn,
-            -4.0,
-            0.0,
-            "JDCEV elasticity objective returned a non-finite value",
-        )?;
+        // Extreme elasticities can put the compensated stock mean outside a
+        // bounded lattice. Bracket only within contiguous, finite price domains;
+        // never replace an infeasible transition by clipped probabilities.
+        let mut previous: Option<(f64, f64)> = None;
+        let mut bracket = None;
+        for index in 0..=64 {
+            let x = -4.0 + index as f64 / 16.0;
+            let y = objective_fn(x);
+            if !y.is_finite() {
+                previous = None;
+                continue;
+            }
+            if y.abs() <= 1e-10 {
+                bracket = Some((x, x));
+                break;
+            }
+            if let Some((left, value)) = previous
+                && value.signum() != y.signum()
+            {
+                bracket = Some((left, x));
+                break;
+            }
+            previous = Some((x, y));
+        }
+        let (left, right) = bracket.ok_or_else(|| {
+            CbPricingError::Solver(
+                "JDCEV quote has no bracket inside the lattice's feasible domain".into(),
+            )
+        })?;
+        let (parameter, low, high) = if left == right {
+            (left, 0.0, 0.0)
+        } else {
+            solve_bracketed_1d_calibration(
+                &mut objective_fn,
+                left,
+                right,
+                "JDCEV elasticity left its feasible lattice domain",
+            )?
+        };
         let config = crate::lattice::TfLatticeConfig {
             jdcev: Some(crate::market::JdcevParams {
                 hazard_equity_elasticity: parameter,
@@ -652,10 +685,30 @@ impl CbCalibrator {
         let bumped_market = apply_oas_shift(market, oas.parameter, objective.oas_shift_mode);
         let volatility =
             Self::implied_volatility(contract, &bumped_market, model, &quotes[1], objective)?;
+        let final_market = bump_volatility(&bumped_market, volatility.parameter)?;
+        let final_price =
+            try_price_cb(contract, &final_market, &calibration_pricing_request(model))?.model_price;
+        let residuals = quotes
+            .iter()
+            .map(|quote| {
+                validate_joint_quote(quote, objective)?;
+                let value = if quote.convention == QuoteConvention::Oas {
+                    oas.parameter
+                } else {
+                    model_quote_value_with_market(
+                        contract,
+                        &final_market,
+                        final_price,
+                        quote.convention,
+                    )?
+                };
+                Ok(value - quote.target)
+            })
+            .collect::<Result<Vec<_>, CbPricingError>>()?;
         Ok(JointCalibrationResult {
             oas: oas.parameter,
             volatility: volatility.parameter,
-            residuals: vec![oas.residual, volatility.residual],
+            residuals,
             iterations: 2,
         })
     }
@@ -671,6 +724,17 @@ impl CbCalibrator {
         objective: &CbCalibrationObjective,
     ) -> Result<JointLmCalibrationReport, CbPricingError> {
         Self::calibrate_joint_lm(contract, market, model, quotes, objective, false)
+    }
+
+    /// Alias for the simultaneous, rank-checked OAS/volatility fit.
+    pub fn calibrate_cb_joint(
+        contract: &ResolvedConvertibleBond,
+        market: &ConvertibleMarketSnapshot,
+        model: CbModel,
+        quotes: &[CalibrationQuote],
+        objective: &CbCalibrationObjective,
+    ) -> Result<JointLmCalibrationReport, CbPricingError> {
+        Self::calibrate_joint_oas_and_volatility_lm(contract, market, model, quotes, objective)
     }
 
     pub fn calibrate_joint_oas_and_volatility_afv_ift(

@@ -372,6 +372,76 @@ mod double_heston_cumulants {
     }
 
     #[test]
+    fn zero_mean_reversion_skew_and_conditional_variance_retain_curvature() {
+        type D = Dual2<1>;
+        let at = |k| {
+            let mut s = spec(
+                [
+                    D::from_value(0.04),
+                    k,
+                    D::from_value(0.05),
+                    D::from_value(0.1),
+                    D::from_value(-0.3),
+                ],
+                [D::zero(); 5],
+                1.3,
+            );
+            s.strike = D::from_value(105.0);
+            evaluate(&s)
+        };
+        let k = D::variable(0.0, 0);
+        let zero = at(k);
+        let t: f64 = 1.3;
+        let x = k * t;
+        let integrated =
+            D::from_value(0.04 * t) + k * (0.01 * t * t / 2.0) - k * k * (0.01 * t.powi(3) / 6.0);
+        let csv = (D::from_value(0.05) * (x / 3.0 - x * x / 4.0)
+            + D::from_value(0.04) * (D::from_value(0.5) - x / 3.0 + x * x / 8.0))
+            * (-0.3 * 0.1 * t * t);
+        let expected_skew = csv * t.sqrt() / (integrated.powf(1.5) * 2.0);
+        assert!((zero.double_heston_atm_skew.val - expected_skew.val).abs() < 1e-14);
+        assert!((zero.double_heston_atm_skew.d1[0] - expected_skew.d1[0]).abs() < 1e-13);
+        assert!((zero.double_heston_atm_skew.d2[0][0] - expected_skew.d2[0][0]).abs() < 1e-12);
+        let h = 1e-5;
+        let one = at(D::from_value(h));
+        let two = at(D::from_value(2.0 * h));
+        let three = at(D::from_value(3.0 * h));
+        for (a, b, c, d) in [
+            (
+                zero.double_heston_atm_skew,
+                one.double_heston_atm_skew,
+                two.double_heston_atm_skew,
+                three.double_heston_atm_skew,
+            ),
+            (
+                zero.nadaraya_watson_conditional_var,
+                one.nadaraya_watson_conditional_var,
+                two.nadaraya_watson_conditional_var,
+                three.nadaraya_watson_conditional_var,
+            ),
+        ] {
+            let d1 = (-3.0 * a.val + 4.0 * b.val - c.val) / (2.0 * h);
+            let d2 = (2.0 * a.val - 5.0 * b.val + 4.0 * c.val - d.val) / (h * h);
+            assert!((a.d1[0] - d1).abs() < 1e-8, "{a:?} vs {d1}");
+            assert!((a.d2[0][0] - d2).abs() < 1e-7, "{a:?} vs {d2}");
+        }
+        for k in [1e-12, 1e-10, 1e-8] {
+            let near = at(D::variable(k, 0));
+            for (a, b) in [
+                (zero.double_heston_atm_skew, near.double_heston_atm_skew),
+                (
+                    zero.nadaraya_watson_conditional_var,
+                    near.nadaraya_watson_conditional_var,
+                ),
+            ] {
+                assert!((a.val - b.val).abs() < 1e-9);
+                assert!((a.d1[0] - b.d1[0]).abs() < 1e-9);
+                assert!((a.d2[0][0] - b.d2[0][0]).abs() < 1e-8);
+            }
+        }
+    }
+
+    #[test]
     fn independent_factor_additivity_swap_and_ad() {
         let a = [0.04, 1.2, 0.05, 0.3, -0.7];
         let b = [0.02, 0.4, 0.03, 0.2, 0.3];
@@ -416,4 +486,31 @@ mod double_heston_cumulants {
             assert!((ad.cumulant_c4_fourth.d[i] - fd4).abs() < 1e-8);
         }
     }
+}
+
+#[test]
+fn dupire_small_positive_times_use_one_sided_parameter_jets() {
+    type D = Dual2<2>;
+    for t in [1e-10, 1e-7, 1e-5, 2e-5] {
+        let expiry = D::variable(t, 0);
+        let a = D::variable(0.04, 1);
+        let surface = |time: D, _: D| {
+            assert!(time.val >= 0.0, "surface queried at negative time");
+            a * time + time * time * 0.03
+        };
+        let vol = ql_models::DupireLocalVol::dupire_local_vol(surface, expiry, D::zero());
+        let expected = (a + expiry * 0.06).sqrt();
+        assert!((vol.val - expected.val).abs() < 1e-12);
+        for i in 0..2 {
+            assert!((vol.d1[i] - expected.d1[i]).abs() < 1e-9);
+            for j in 0..2 {
+                assert!((vol.d2[i][j] - expected.d2[i][j]).abs() < 1e-8);
+            }
+        }
+    }
+    let at_zero = ql_models::DupireLocalVol::dupire_local_vol(|t, _| 0.04 * t, 0.0, 0.0);
+    assert!(
+        at_zero.is_nan(),
+        "zero total variance has no assumed analytic limit"
+    );
 }

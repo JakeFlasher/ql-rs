@@ -327,6 +327,28 @@ pub fn price_callable_tree_generic<T: Real>(s: &CallableBondOasSpec<T>, oas: T) 
     let vol_step = s.short_rate_vol.max_val(T::zero()) * dt.sqrt();
     let eps = s.smoothing_eps.max(1e-8);
 
+    // Fit the base curve before adding OAS; state prices retain parameter jets.
+    let mut shifts = vec![T::zero(); n];
+    let mut state_prices = vec![T::zero(); n + 1];
+    let mut next_prices = vec![T::zero(); n + 1];
+    state_prices[0] = T::one();
+    for (j, shift) in shifts.iter_mut().enumerate() {
+        let mut z = T::zero();
+        for (i, &q) in state_prices[..=j].iter().enumerate() {
+            z += q * (-vol_step * (2.0 * i as f64 - j as f64) * dt).exp();
+        }
+        let target = (-s.short_rate * ((j + 1) as f64 * dt)).exp();
+        *shift = (z / target).ln() / dt;
+        next_prices.fill(T::zero());
+        for (i, &q) in state_prices[..=j].iter().enumerate() {
+            let rate = *shift + vol_step * (2.0 * i as f64 - j as f64);
+            let discounted = q * (-rate * dt).exp() * 0.5;
+            next_prices[i] += discounted;
+            next_prices[i + 1] += discounted;
+        }
+        std::mem::swap(&mut state_prices, &mut next_prices);
+    }
+
     let mut step_coupons = vec![T::zero(); n + 1];
     for (idx, &t) in s.payment_times.iter().enumerate() {
         let prev_t = if idx == 0 {
@@ -348,7 +370,7 @@ pub fn price_callable_tree_generic<T: Real>(s: &CallableBondOasSpec<T>, oas: T) 
     for j in (0..n).rev() {
         for i in 0..=j {
             let state_shift = 2.0 * (i as f64) - (j as f64);
-            let r_node = s.short_rate + oas + vol_step * state_shift;
+            let r_node = shifts[j] + oas + vol_step * state_shift;
             let df = (-r_node * dt).exp();
             let cont_str = (straight_vals[i] + straight_vals[i + 1]) * df * 0.5;
             let mut cont_call = (callable_vals[i] + callable_vals[i + 1]) * df * 0.5;
@@ -410,12 +432,13 @@ pub fn analyze_callable_bond_oas_ad<T: Real>(
     let r_up = eval_f64(x_root + h);
     let r_0 = eval_f64(x_root);
     let r_dn = eval_f64(x_root - h);
-    let f_x = (r_up - r_dn) / (2.0 * h);
     let f_xx = (r_up - 2.0 * r_0 + r_dn) / (h * h);
 
     let residual_at =
         |z_t: T| -> T { price_callable_tree_generic(s, z_t).0 - s.market_dirty_price };
-    let oas = ql_ad::ift_lift_1d(x_root, residual_at, T::from_f64(f_x), f_xx);
+    let f_x =
+        (residual_at(T::from_f64(x_root + h)) - residual_at(T::from_f64(x_root - h))) / (2.0 * h);
+    let oas = ql_ad::ift_lift_1d(x_root, residual_at, f_x, f_xx);
     let (cp, sp) = price_callable_tree_generic(s, oas);
     let dr = 1e-4;
     let mut s_up = s.clone();

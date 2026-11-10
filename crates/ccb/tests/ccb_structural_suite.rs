@@ -1720,7 +1720,8 @@ fn notice_stochastic_election_matches_terminal_payoff_and_mass_conservation() {
     let mut s = micro_spec(d(1, 12), false);
     s.conversion.window_start = d(1, 4);
     s.maturity_redemption_pct = 150.0;
-    s.issuer_calls.push(call(d(1, 3), d(1, 8), Some(rule(1, 1))));
+    s.issuer_calls
+        .push(call(d(1, 3), d(1, 8), Some(rule(1, 1))));
     let mut c = resolve(s);
     c.state.soft_call_active = true; // Eligible board announcement at the initial close.
     let m = market(13.0, 6.0, 0.0, 0.0, 0.0);
@@ -1865,6 +1866,7 @@ fn pledge_same_close_dividends_preserve_sequential_rounding() {
 #[test]
 fn pledge_accrual_uses_resolved_amounts_without_second_principal_scaling() {
     let mut s = micro_spec(d(1, 5), true);
+    s.default_terms.accrued_coupon = true;
     s.corporate_actions
         .push(CorporateAction::PartialRedemption {
             effective_date: d(1, 2),
@@ -1899,4 +1901,185 @@ fn pledge_accrual_uses_resolved_amounts_without_second_principal_scaling() {
     };
     let r = price_eb_with_pledge_and_lockup(&c, &market(1.0, 0.0, 0.0, 0.0, 0.0), &cfg).unwrap();
     close(r.pledge_protected_price, 0.4 * (50.0 + 0.05), 1e-12);
+    let mut without_accrual = c.clone();
+    without_accrual.spec.spec.default_terms.accrued_coupon = false;
+    let r =
+        price_eb_with_pledge_and_lockup(&without_accrual, &market(1.0, 0.0, 0.0, 0.0, 0.0), &cfg)
+            .unwrap();
+    close(r.pledge_protected_price, 0.4 * 50.0, 1e-12);
+}
+
+#[test]
+fn notice_root_resets_preserve_ratio_and_are_idempotent_with_history() {
+    for prices in [vec![], vec![8.0], vec![8.0, 5.0]] {
+        let mut s = micro_spec(d(1, 12), false);
+        s.conversion.initial_ratio = 12.0;
+        for (i, price) in prices.iter().enumerate() {
+            let mut r = reset(d(1, 3));
+            r.reset_price = *price;
+            r.source_id = format!("root-{i}");
+            s.resets.push(r);
+        }
+        let c = resolve(s);
+        let strike = prices.into_iter().fold(10.0, f64::min);
+        let mut replayed = c.clone();
+        replayed.state.conversion_price = strike;
+        replayed.state.conversion_ratio *= 10.0 / strike;
+        let m = market(20.0, 0.0, 0.0, 0.0, 0.0);
+        let a = evaluate_cb_redemption_notice_window(&c, &m, &notice()).unwrap();
+        let b = evaluate_cb_redemption_notice_window(&replayed, &m, &notice()).unwrap();
+        assert_eq!(a, b);
+        close(a.irrevocable_notice_price, 240.0 * 10.0 / strike, 1e-10);
+        close(a.bs_notice_proxy_price, a.irrevocable_notice_price, 1e-10);
+        let mut future = c.spec.spec.clone();
+        let mut r = reset(d(1, 4));
+        r.reset_price = 4.0;
+        r.source_id = "future".into();
+        future.resets.push(r);
+        let a = evaluate_cb_redemption_notice_window(&resolve(future), &m, &notice()).unwrap();
+        close(a.irrevocable_notice_price, 600.0, 1e-10);
+        close(a.bs_notice_proxy_price, 240.0 * 10.0 / strike, 1e-10);
+    }
+}
+
+#[test]
+fn pledge_sponsor_default_only_recovers_contractual_accrual() {
+    let mut s = micro_spec(d(1, 4), true);
+    s.conversion.window_start = s.maturity_date;
+    s.coupons.push(CouponPeriod {
+        start_date: d(1, 2),
+        end_date: d(1, 4),
+        payment_date: d(1, 4),
+        kind: CouponKind::Fixed { rate: 0.365 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+    let cfg = EbPledgeLockupConfig {
+        unrestricted_pledged_shares: 0.0,
+        cure_sessions: 10,
+        sponsor_hazard_rate: 365.0,
+        ..pledge()
+    };
+    for include in [false, true] {
+        s.default_terms.accrued_coupon = include;
+        let r = price_eb_with_pledge_and_lockup(
+            &resolve(s.clone()),
+            &market(1.0, 0.0, 0.0, 0.0, 0.0),
+            &cfg,
+        )
+        .unwrap();
+        let survival = (-1.0_f64).exp();
+        close(
+            r.pledge_protected_price,
+            survival * 100.2 + (1.0 - survival) * 0.4 * (100.0 + if include { 0.2 } else { 0.0 }),
+            1e-11,
+        );
+    }
+}
+
+#[test]
+fn structural_borrow_pillars_use_interval_mass_and_reject_bad_domains() {
+    let mut s = micro_spec(d(1, 4), false);
+    s.conversion.window_start = s.maturity_date;
+    let c = resolve(s);
+    let mut m = market(30.0, 0.0, 0.0, 0.0, 0.0);
+    let dt = 1.0 / 365.0;
+    m.borrow_curve = Some(CurveSnapshot {
+        times: vec![0.0, 0.1 * dt, 0.2 * dt, dt],
+        values: vec![0.0, 0.8, 0.0, 0.0],
+        extrapolation: CurveExtrapolation::FlatForward,
+    });
+    let q = m.average_borrow_rate(0.0, dt);
+    let flat = market(30.0, 0.0, 0.0, q, 0.0);
+    let a = price_cb_with_daily_price_limits(&c, &m, &limits()).unwrap();
+    let b = price_cb_with_daily_price_limits(&c, &flat, &limits()).unwrap();
+    close(a.clamped_cb_price, b.clamped_cb_price, 1e-10);
+    close(a.unbounded_cb_price, 300.0 * (-q * dt).exp(), 1e-9);
+    close(a.daily_limit_down_prob, b.daily_limit_down_prob, 1e-14);
+    m.borrow_curve.as_mut().unwrap().times[3] = 0.3 * dt;
+    m.borrow_curve.as_mut().unwrap().extrapolation = CurveExtrapolation::Reject;
+    assert!(price_cb_with_daily_price_limits(&c, &m, &limits()).is_err());
+}
+
+#[test]
+fn bps_floors_and_candidates_obey_legal_ticks() {
+    for decimals in [0_u8, 2, 4, 8] {
+        let scale = 10.0_f64.powi(i32::from(decimals));
+        for raw in [
+            5.0,
+            f64::from_bits(5.0_f64.to_bits() + 1),
+            5.0 + 0.23 / scale,
+        ] {
+            for source in 0..3 {
+                let mut s = micro_spec(d(1, 4), false);
+                s.conversion_settlement.price_decimals = decimals;
+                let mut rule = reset(d(1, 3));
+                rule.statutory_floor = Some(StatutoryResetFloor {
+                    avg_20d_spot: Some(if source == 2 { raw } else { 1.0 }),
+                    prev_1d_spot: Some(1.0),
+                    ..Default::default()
+                });
+                s.resets.push(rule);
+                let cfg = BpsResetTrapConfig {
+                    audited_bps_per_share: if source == 0 { raw } else { 1.0 },
+                    share_par_value: if source == 1 { raw } else { 1.0 },
+                    spot_nodes: 21,
+                    steps_per_year: 1,
+                    ..bps()
+                };
+                let r =
+                    evaluate_cb_bps_reset_trap(&resolve(s), &market(4.0, 0.0, 0.0, 0.0, 0.0), &cfg)
+                        .unwrap();
+                let expected = if raw > 5.0 + 0.1 / scale {
+                    5.0 + 1.0 / scale
+                } else {
+                    5.0
+                };
+                close(r.effective_reset_floor, expected, 1e-13);
+                assert!(r.bps_constrained_price <= 100.0_f64.max(400.0 / expected) + 1e-8);
+            }
+        }
+    }
+    let mut s = micro_spec(d(1, 4), false);
+    s.conversion_settlement.price_decimals = 255;
+    assert!(
+        evaluate_cb_bps_reset_trap(
+            &resolve(s),
+            &market(4.0, 0.0, 0.0, 0.0, 0.0),
+            &BpsResetTrapConfig {
+                audited_bps_per_share: 1e100,
+                ..bps()
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn bps_tick_projection_changes_the_executed_reset_not_only_the_report() {
+    for (decimals, expected_floor) in [(0, 6.0), (2, 5.24), (4, 5.2301)] {
+        let mut s = micro_spec(d(1, 4), false);
+        s.conversion_settlement.price_decimals = decimals;
+        let mut rule = reset(d(1, 3));
+        rule.statutory_floor = Some(StatutoryResetFloor {
+            avg_20d_spot: Some(1.0),
+            prev_1d_spot: Some(1.0),
+            ..Default::default()
+        });
+        s.resets.push(rule);
+        let r = evaluate_cb_bps_reset_trap(
+            &resolve(s),
+            &market(8.0, 0.0, 0.0, 0.0, 0.0),
+            &BpsResetTrapConfig {
+                audited_bps_per_share: 5.23001,
+                spot_nodes: 41,
+                steps_per_year: 1,
+                ..bps()
+            },
+        )
+        .unwrap();
+        close(r.effective_reset_floor, expected_floor, 1e-12);
+        close(r.bps_constrained_price, 800.0 / expected_floor, 1e-9);
+    }
 }

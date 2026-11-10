@@ -59868,6 +59868,7 @@ fn eight_backend_dispatch_matches_direct_prices_and_rejects_invalid_configs() {
                     .report
                     .total_price
             }
+            CbModel::HwHazardAmc { .. } | CbModel::SlvLsmc(_) => unreachable!(),
         };
         let request = CbPricingRequest {
             model,

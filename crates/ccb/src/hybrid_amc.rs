@@ -804,6 +804,7 @@ pub fn prepare_hybrid_cb_model(
     let rng = PhiloxRng::new(config.seed ^ 0xA57C_19D3_EB62_804F);
     let mut ys = vec![0.0; count];
     let mut weights = vec![1.0; count];
+    let mut log_weights = vec![0.0_f64; count];
     let mut masses = vec![0.0; count];
     let mut scales = Vec::with_capacity(intervals.len());
     let mut calibration_iterations = Vec::with_capacity(intervals.len());
@@ -820,9 +821,9 @@ pub fn prepare_hybrid_cb_model(
         }
         let target = market_survival(market, times[step + 1])?;
         let left = market_survival(market, times[step])?;
-        if target <= 0.0 || target > left + 1e-12 {
+        if target < 0.0 || target > left + 1e-12 {
             return Err(invalid(
-                "hybrid survival targets must be positive and non-increasing",
+                "hybrid survival targets must be nonnegative and non-increasing",
             ));
         }
         if masses.iter().any(|m| !m.is_finite() || *m < 0.0) {
@@ -839,7 +840,42 @@ pub fn prepare_hybrid_cb_model(
             (value / count as f64 - target, derivative / count as f64)
         };
         let mut iterations = 0;
-        let scale = if target == left || residual(0.0).0.abs() <= 2e-14 {
+        let scale = if target < 1e-10 {
+            let log_target = -integrate_hazard(market, 0.0, times[step + 1]);
+            let log_mean = |scale: f64| {
+                let max = log_weights
+                    .iter()
+                    .zip(&masses)
+                    .map(|(w, m)| w - scale * m)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                max + (log_weights
+                    .iter()
+                    .zip(&masses)
+                    .map(|(w, m)| (w - scale * m - max).exp())
+                    .sum::<f64>()
+                    / count as f64)
+                    .ln()
+            };
+            let (mut lo, mut hi) = (
+                0.0,
+                (integrate_hazard(market, times[step], times[step + 1]) / interval.dt).max(1.0),
+            );
+            while log_mean(hi) > log_target {
+                hi *= 2.0;
+                if !hi.is_finite() {
+                    return Err(CbPricingError::NonFiniteResult);
+                }
+            }
+            for _ in 0..100 {
+                let mid = lo + 0.5 * (hi - lo);
+                if log_mean(mid) > log_target {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo + 0.5 * (hi - lo)
+        } else if target == left || residual(0.0).0.abs() <= 2e-14 {
             0.0
         } else {
             let mut lo = 0.0;
@@ -874,8 +910,9 @@ pub fn prepare_hybrid_cb_model(
         if residual(scale).0.abs() > 1e-13 {
             return Err(invalid("survival calibration failed residual tolerance"));
         }
-        for (w, m) in weights.iter_mut().zip(&masses) {
+        for ((w, log_w), m) in weights.iter_mut().zip(&mut log_weights).zip(&masses) {
             *w *= (-scale * m).exp();
+            *log_w -= scale * m;
         }
         interval.hazard_scale = scale;
         scales.push(scale);
@@ -1066,7 +1103,7 @@ pub fn price_hybrid_amc_cb_conditioned(
 
 fn market_survival(market: &ConvertibleMarketSnapshot, time: f64) -> Result<f64, CbPricingError> {
     let q = market.survival_probability(time);
-    if !q.is_finite() || q <= 0.0 || q > 1.0 {
+    if !q.is_finite() || q < 0.0 || q > 1.0 {
         return Err(invalid("invalid market survival"));
     }
     Ok(q)
@@ -1657,6 +1694,38 @@ impl HybridCbChebyshevSlice3D {
         &self.tensor
     }
 
+    /// Value-only query with the same legal/domain checks and exact obstacles as `eval`.
+    pub fn eval_value(
+        &self,
+        state: HybridCbConditionalState,
+        key: &EventStateKey,
+    ) -> Result<f64, CbPricingError> {
+        if state.horizon_time != self.horizon_time
+            || key != &self.event_state_key
+            || !self
+                .tensor
+                .contains(state.log_spot, state.rate_z, state.hazard_y)
+        {
+            return Err(invalid("3D slice horizon, event state or domain mismatch"));
+        }
+        let mut value =
+            self.tensor
+                .eval_value_clenshaw(state.log_spot, state.rate_z, state.hazard_y);
+        if !value.is_finite() {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+        if self.nonnegative {
+            value = value.max(0.0);
+        }
+        if let Some(ratio) = self.conversion_ratio {
+            value = value.max(ratio * state.log_spot.exp());
+        }
+        if !value.is_finite() {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+        Ok(value)
+    }
+
     /// Exact stored horizon and event key required; no clipping, fallback or MC.
     pub fn eval(
         &self,
@@ -1761,6 +1830,19 @@ impl PreparedHybridCbModel {
     pub fn survival_scales(&self) -> &[f64] {
         &self.survival_scales
     }
+    pub fn steps_per_year(&self) -> usize {
+        self.steps_per_year
+    }
+
+    /// Frozen piecewise intensity scale at absolute time. Shared grids may
+    /// refine a calibrated cell without replacing its time-zero scale law.
+    pub fn hazard_scale_at(&self, time: f64) -> f64 {
+        if !time.is_finite() || time < 0.0 {
+            return f64::NAN;
+        }
+        let index = self.times.partition_point(|t| *t <= time).saturating_sub(1);
+        self.survival_scales.get(index).copied().unwrap_or(0.0)
+    }
     pub fn calibration_iterations(&self) -> &[usize] {
         &self.calibration_iterations
     }
@@ -1817,29 +1899,40 @@ impl PreparedHybridCbModel {
             }
             let step = dynamics.step(
                 i,
-                previous.state.log_spot.exp(),
+                // No local-variance override: spot is unused by this transition.
+                previous.state.log_spot.min(700.0).exp(),
                 [previous.state.rate_z, previous.state.hazard_y],
                 normals,
             )?;
-            let mut spot = (previous.state.log_spot + step.log_return).exp();
+            let survival = previous.survival * (-step.hazard_integral).exp();
+            let mut log_spot = previous.state.log_spot + step.log_return;
+            let mut spot = log_spot.exp();
             for dividend in &self.market.dividends {
                 let time = (dividend.date - self.market.valuation_date) as f64 / 365.0;
                 if time > self.times[i] + 1e-12 && time <= self.times[i + 1] + 1e-12 {
-                    spot = (spot - dividend.amount).max(1e-12);
+                    if spot.is_finite() {
+                        spot = (spot - dividend.amount).max(1e-12);
+                    } else {
+                        log_spot += (-dividend.amount * (-log_spot).exp()).ln_1p();
+                    }
                 }
             }
-            if !spot.is_finite() || spot <= 0.0 {
+            if spot.is_finite() {
+                log_spot = spot.ln();
+            }
+            // Retain finite log-factor tails even when the alive shadow stock
+            // exceeds f64 cash range. A zero-survival horizon never prices it.
+            if !log_spot.is_finite() {
                 return Err(CbPricingError::NonFiniteResult);
             }
             let discount = previous.discount * step.discount;
-            let survival = previous.survival * (-step.hazard_integral).exp();
             if !discount.is_finite() || !survival.is_finite() {
                 return Err(CbPricingError::NonFiniteResult);
             }
             result.push(HybridCbPathPoint {
                 state: HybridCbConditionalState {
                     horizon_time: self.times[i + 1],
-                    log_spot: spot.ln(),
+                    log_spot,
                     rate_z: step.factors[0],
                     hazard_y: step.factors[1],
                 },
@@ -1920,9 +2013,129 @@ pub struct HybridCbSurfaceEval {
 pub struct HybridCbChebyshevSurface {
     slices: Vec<HybridCbHorizonSlice>,
     diagnostics: HybridCbSurfaceDiagnostics,
+    provenance: HybridSurfaceProvenance,
+}
+
+// Typed immutable inputs, not a fingerprint or a retained pricing engine.
+#[derive(Clone, Debug)]
+struct HybridSurfaceProvenance {
+    contract: ResolvedConvertibleBond,
+    market: ConvertibleMarketSnapshot,
+    model: HwHazardCbModel,
+    times: Vec<f64>,
+    survival_scales: Vec<f64>,
+    steps_per_year: usize,
+}
+
+fn financial_near(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.0)
+}
+
+fn financial_slice_near(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| financial_near(x, y))
+}
+
+fn hybrid_parameters(m: &HwHazardCbModel) -> [f64; 8] {
+    [
+        m.rate_mean_reversion,
+        m.rate_volatility,
+        m.hazard_mean_reversion,
+        m.hazard_log_volatility,
+        m.equity_rate_correlation,
+        m.equity_hazard_correlation,
+        m.rate_hazard_correlation,
+        m.default_stock_jump_fraction,
+    ]
 }
 
 impl HybridCbChebyshevSurface {
+    /// Financial scalars use |a-b| <= 1e-12 max(1,|a|,|b|). Contract/legal state,
+    /// grid, optional-curve presence, dates and identifiers must match exactly.
+    pub fn validate_prepared_model(
+        &self,
+        prepared: &PreparedHybridCbModel,
+    ) -> Result<(), CbPricingError> {
+        let p = &self.provenance;
+        let a = &p.market;
+        let b = &prepared.market;
+        let mut normalized = a.clone();
+        let mut matches = financial_near(a.spot, b.spot)
+            && financial_slice_near(&a.discount_curve.times, &b.discount_curve.times)
+            && financial_slice_near(&a.discount_curve.discounts, &b.discount_curve.discounts);
+        normalized.spot = b.spot;
+        normalized
+            .discount_curve
+            .times
+            .clone_from(&b.discount_curve.times);
+        normalized
+            .discount_curve
+            .discounts
+            .clone_from(&b.discount_curve.discounts);
+        if let (Some(x), Some(y)) = (&mut normalized.credit_curve, &b.credit_curve) {
+            matches &= financial_slice_near(&x.pillar_times, &y.pillar_times)
+                && financial_slice_near(&x.hazard_rates, &y.hazard_rates);
+            x.pillar_times.clone_from(&y.pillar_times);
+            x.hazard_rates.clone_from(&y.hazard_rates);
+        }
+        if let (Some(x), Some(y)) = (&mut normalized.borrow_curve, &b.borrow_curve) {
+            matches &= financial_slice_near(&x.times, &y.times)
+                && financial_slice_near(&x.values, &y.values);
+            x.times.clone_from(&y.times);
+            x.values.clone_from(&y.values);
+        }
+        if let (Some(x), Some(y)) = (&mut normalized.credit_recovery, b.credit_recovery) {
+            matches &= financial_near(*x, y);
+            *x = y;
+        }
+        if let (Some(x), Some(y)) = (&mut normalized.equity_surface, &b.equity_surface) {
+            matches &= financial_near(x.spot, y.spot)
+                && financial_near(x.flat_volatility, y.flat_volatility);
+            x.spot = y.spot;
+            x.flat_volatility = y.flat_volatility;
+        }
+        if normalized.dividends.len() == b.dividends.len() {
+            for (x, y) in normalized.dividends.iter_mut().zip(&b.dividends) {
+                matches &= financial_near(x.amount, y.amount);
+                x.amount = y.amount;
+            }
+        }
+        if !matches
+            || normalized != *b
+            || p.contract != prepared.contract
+            || !financial_slice_near(
+                &hybrid_parameters(&p.model),
+                &hybrid_parameters(&prepared.model),
+            )
+            || p.times != prepared.times
+            || p.steps_per_year != prepared.steps_per_year
+            || !financial_slice_near(&p.survival_scales, &prepared.survival_scales)
+        {
+            return Err(invalid(
+                "surface financial provenance does not match prepared model",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn eval_values_at_horizon(
+        &self,
+        state: HybridCbConditionalState,
+        key: &EventStateKey,
+        side: HybridCbEventSide,
+    ) -> Result<(f64, f64), CbPricingError> {
+        if side != HybridCbEventSide::PostEvent {
+            return Err(invalid("surface only supports post-event queries"));
+        }
+        let index = self
+            .slices
+            .binary_search_by(|s| s.value.horizon_time.total_cmp(&state.horizon_time))
+            .map_err(|_| invalid("surface horizon was not captured"))?;
+        let slice = &self.slices[index];
+        Ok((
+            slice.value.eval_value(state, key)?,
+            slice.floor.eval_value(state, key)?,
+        ))
+    }
     pub fn slices(&self) -> &[HybridCbHorizonSlice] {
         &self.slices
     }
@@ -2373,6 +2586,14 @@ pub fn fit_hybrid_cb_chebyshev_surface(
         .filter(|h| h.horizon_time > 0.0 && h.horizon_time < maturity)
         .count();
     Ok(HybridCbChebyshevSurface {
+        provenance: HybridSurfaceProvenance {
+            contract: prepared.contract.clone(),
+            market: prepared.market.clone(),
+            model: prepared.model,
+            times: prepared.times.clone(),
+            survival_scales: prepared.survival_scales.clone(),
+            steps_per_year: prepared.steps_per_year,
+        },
         diagnostics: HybridCbSurfaceDiagnostics {
             training_paths: cfg.num_paths,
             training_rollbacks: 1,
@@ -2385,4 +2606,459 @@ pub fn fit_hybrid_cb_chebyshev_surface(
         },
         slices,
     })
+}
+
+/// One equity law in a joint simulation. Entities must be supplied in stable ID order.
+#[derive(Clone, Debug)]
+pub struct HybridCbJointEquity<'a> {
+    pub prepared: &'a PreparedHybridCbModel,
+    pub issuer_index: usize,
+    pub loadings: Vec<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HybridCbJointIssuer<'a> {
+    pub prepared: &'a PreparedHybridCbModel,
+    pub loadings: Vec<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HybridCbJointCounterparty {
+    pub base_hazard: f64,
+    pub mean_reversion: f64,
+    pub log_volatility: f64,
+    pub loadings: Vec<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HybridCbJointPoint {
+    pub discount: f64,
+    pub equity_states: Vec<HybridCbConditionalState>,
+    pub issuer_defaulted: Vec<bool>,
+    /// Integrated counterparty intensity over the cell ending at this point.
+    pub counterparty_hazard_integral: f64,
+}
+
+/// Exact joint Gaussian innovations; financial transitions stay in the hybrid backend.
+/// The common grid includes every prepared boundary; extra dates refine the
+/// same frozen intensity-scale law with the existing trapezoidal OU quadrature.
+/// Additional dates after maturity are permitted for collateral close-out.
+#[derive(Clone, Debug)]
+pub struct HybridCbJointSampler<'a> {
+    times: Vec<f64>,
+    issuers: Vec<HybridCbJointIssuer<'a>>,
+    equities: Vec<HybridCbJointEquity<'a>>,
+    counterparty: HybridCbJointCounterparty,
+    factors: Vec<Vec<Vec<f64>>>,
+    cp_scales: Vec<f64>,
+    issuer_scales: Vec<Vec<f64>>,
+    rate_shifts: Vec<f64>,
+}
+
+fn loading_dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn joint_covariance_factor(c: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, CbPricingError> {
+    let n = c.len();
+    let scales: Vec<_> = (0..n).map(|i| c[i][i].max(0.0).sqrt()).collect();
+    let mut l = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in 0..=i {
+            if scales[i] == 0.0 || scales[j] == 0.0 {
+                continue;
+            }
+            let residual =
+                c[i][j] / scales[i] / scales[j] - (0..j).map(|k| l[i][k] * l[j][k]).sum::<f64>();
+            if !residual.is_finite() {
+                return Err(CbPricingError::NonFiniteResult);
+            }
+            if i == j {
+                if residual < -1e-10 {
+                    return Err(invalid("joint Gaussian covariance is not PSD"));
+                }
+                l[i][j] = residual.max(0.0).sqrt();
+            } else if l[j][j] > 1e-12 {
+                l[i][j] = residual / l[j][j];
+            } else if residual.abs() > 1e-10 {
+                return Err(invalid("inconsistent singular joint covariance"));
+            }
+        }
+    }
+    for i in 0..n {
+        for x in &mut l[i] {
+            *x *= scales[i];
+        }
+    }
+    Ok(l)
+}
+
+// Weighted log-survival calibration, including finite hazards whose survival underflows.
+fn joint_cp_scales(
+    times: &[f64],
+    cp: &HybridCbJointCounterparty,
+    seed: u64,
+) -> Result<Vec<f64>, CbPricingError> {
+    let count = 2048;
+    let rng = PhiloxRng::new(seed ^ 0x4350_4341_4c49_4252);
+    let mut y = vec![0.0_f64; count];
+    let mut log_weight = vec![0.0_f64; count];
+    let mut result = Vec::with_capacity(times.len() - 1);
+    for (k, cell) in times.windows(2).enumerate() {
+        let dt = cell[1] - cell[0];
+        let decay = (-cp.mean_reversion * dt).exp();
+        let vol = cp.log_volatility * hw_b_kernel(2.0 * cp.mean_reversion, dt).sqrt();
+        let mut mass = Vec::with_capacity(count);
+        for (p, old) in y.iter_mut().enumerate() {
+            let z = rng.normal4((p / 2) as u64, k as u32)[0] * if p % 2 == 0 { 1.0 } else { -1.0 };
+            let next = decay * *old + vol * z;
+            mass.push(0.5 * dt * (old.exp() + next.exp()));
+            *old = next;
+        }
+        if mass.iter().any(|x| !x.is_finite()) {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+        let log_mean = |scale: f64| {
+            let max = log_weight
+                .iter()
+                .zip(&mass)
+                .map(|(w, m)| w - scale * m)
+                .fold(f64::NEG_INFINITY, f64::max);
+            max + (log_weight
+                .iter()
+                .zip(&mass)
+                .map(|(w, m)| (w - scale * m - max).exp())
+                .sum::<f64>()
+                / count as f64)
+                .ln()
+        };
+        let target = -cp.base_hazard * cell[1];
+        let scale = if cp.base_hazard == 0.0 {
+            0.0
+        } else if cp.log_volatility == 0.0 {
+            cp.base_hazard
+        } else {
+            let (mut lo, mut hi) = (0.0, cp.base_hazard.max(1.0));
+            while log_mean(hi) > target {
+                hi *= 2.0;
+                if !hi.is_finite() {
+                    return Err(invalid("cannot bracket counterparty survival"));
+                }
+            }
+            for _ in 0..100 {
+                let mid = lo + (hi - lo) * 0.5;
+                if log_mean(mid) > target {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo + (hi - lo) * 0.5
+        };
+        for (w, m) in log_weight.iter_mut().zip(mass) {
+            *w -= scale * m;
+        }
+        result.push(scale);
+    }
+    Ok(result)
+}
+
+impl<'a> HybridCbJointSampler<'a> {
+    pub fn new(
+        times: &[f64],
+        rate_loadings: &[f64],
+        issuers: Vec<HybridCbJointIssuer<'a>>,
+        equities: Vec<HybridCbJointEquity<'a>>,
+        counterparty: HybridCbJointCounterparty,
+        seed: u64,
+    ) -> Result<Self, CbPricingError> {
+        if times.len() < 2
+            || times[0] != 0.0
+            || times.iter().any(|t| !t.is_finite())
+            || times.windows(2).any(|w| w[0] >= w[1])
+            || issuers.is_empty()
+            || equities.is_empty()
+            || issuers.len() + equities.len() > 128
+        {
+            return Err(invalid("invalid joint hybrid grid/entity counts"));
+        }
+        let dimension = rate_loadings.len();
+        for l in std::iter::once(rate_loadings)
+            .chain(issuers.iter().map(|i| i.loadings.as_slice()))
+            .chain(equities.iter().map(|e| e.loadings.as_slice()))
+            .chain(std::iter::once(counterparty.loadings.as_slice()))
+        {
+            if l.len() != dimension
+                || l.iter().any(|x| !x.is_finite())
+                || loading_dot(l, l) > 1.0 + 1e-12
+            {
+                return Err(invalid(
+                    "factor loadings require one dimension and norm <= 1",
+                ));
+            }
+        }
+        if [
+            counterparty.base_hazard,
+            counterparty.mean_reversion,
+            counterparty.log_volatility,
+        ]
+        .iter()
+        .any(|x| !x.is_finite() || *x < 0.0)
+        {
+            return Err(invalid("invalid counterparty hazard dynamics"));
+        }
+        let base = equities[0].prepared;
+        let model = base.model;
+        let mut issuer_scales = Vec::new();
+        for issuer in &issuers {
+            let p = issuer.prepared;
+            let mut scales = Vec::new();
+            for cell in times.windows(2) {
+                let k = p.times.partition_point(|t| *t <= cell[0]).saturating_sub(1);
+                if cell[0] >= *p.times.last().unwrap() {
+                    scales.push(0.0);
+                    continue;
+                }
+                if p.times[k + 1] < cell[1] {
+                    return Err(invalid("joint grid omits a calibrated issuer boundary"));
+                }
+                scales.push(p.survival_scales[k]);
+            }
+            issuer_scales.push(scales);
+        }
+        for equity in &equities {
+            if equity.issuer_index >= issuers.len() {
+                return Err(invalid("invalid equity issuer index"));
+            }
+            let p = equity.prepared;
+            let h = &issuers[equity.issuer_index];
+            if p.market.valuation_date != base.market.valuation_date
+                || p.market.currency != base.market.currency
+                || p.market.discount_curve != base.market.discount_curve
+                || !financial_near(p.model.rate_mean_reversion, model.rate_mean_reversion)
+                || !financial_near(p.model.rate_volatility, model.rate_volatility)
+                || !financial_near(
+                    loading_dot(&equity.loadings, rate_loadings),
+                    p.model.equity_rate_correlation,
+                )
+                || !financial_near(
+                    loading_dot(&h.loadings, rate_loadings),
+                    p.model.rate_hazard_correlation,
+                )
+                || !financial_near(
+                    loading_dot(&equity.loadings, &h.loadings),
+                    p.model.equity_hazard_correlation,
+                )
+            {
+                return Err(invalid(
+                    "incompatible domestic model or hybrid loading correlations",
+                ));
+            }
+        }
+        let nh = issuers.len() + 1;
+        let n = 2 + nh + equities.len();
+        let hazard: Vec<_> = issuers
+            .iter()
+            .map(|i| {
+                (
+                    i.prepared.model.hazard_mean_reversion,
+                    i.prepared.model.hazard_log_volatility,
+                    i.loadings.as_slice(),
+                )
+            })
+            .chain(std::iter::once((
+                counterparty.mean_reversion,
+                counterparty.log_volatility,
+                counterparty.loadings.as_slice(),
+            )))
+            .collect();
+        let mut factors = Vec::new();
+        let mut rate_shifts = Vec::new();
+        for cell in times.windows(2) {
+            let dt = cell[1] - cell[0];
+            let a = model.rate_mean_reversion;
+            let sr = model.rate_volatility;
+            let mut c = vec![vec![0.0; n]; n];
+            let rate = hw_gaussian_step(a, sr, 0.0, 0.0, 0.0, 0.0, 0.0, dt, 0.0, 0.0)?;
+            for i in 0..2 {
+                for j in 0..2 {
+                    c[i][j] = rate.covariance[i][j];
+                }
+            }
+            for (i, &(b, sh, l)) in hazard.iter().enumerate() {
+                c[2 + i][0] = loading_dot(l, rate_loadings) * sr * sh * hw_b_kernel(a + b, dt);
+                c[2 + i][1] = loading_dot(l, rate_loadings) * sr * sh * hw_d_kernel(a, b, dt);
+                for (j, &(bj, sj, lj)) in hazard.iter().enumerate().take(i + 1) {
+                    c[2 + i][2 + j] = (if i == j { 1.0 } else { loading_dot(l, lj) })
+                        * sh
+                        * sj
+                        * hw_b_kernel(b + bj, dt);
+                }
+            }
+            for (i, e) in equities.iter().enumerate() {
+                let r = 2 + nh + i;
+                c[r][0] = loading_dot(&e.loadings, rate_loadings) * sr * hw_b_kernel(a, dt);
+                c[r][1] = loading_dot(&e.loadings, rate_loadings) * sr * hw_e_kernel(a, dt);
+                for (j, &(b, sh, l)) in hazard.iter().enumerate() {
+                    c[r][2 + j] = loading_dot(&e.loadings, l) * sh * hw_b_kernel(b, dt);
+                }
+                for (j, ej) in equities.iter().enumerate().take(i + 1) {
+                    c[r][2 + nh + j] = (if i == j {
+                        1.0
+                    } else {
+                        loading_dot(&e.loadings, &ej.loadings)
+                    }) * dt;
+                }
+            }
+            for i in 0..n {
+                for j in 0..i {
+                    c[j][i] = c[i][j];
+                }
+            }
+            factors.push(joint_covariance_factor(&c)?);
+            rate_shifts.push(hw_discount_shift(&model, &base.market, cell[0], cell[1])?);
+        }
+        let cp_scales = joint_cp_scales(times, &counterparty, seed)?;
+        Ok(Self {
+            times: times.to_vec(),
+            issuers,
+            equities,
+            counterparty,
+            factors,
+            cp_scales,
+            issuer_scales,
+            rate_shifts,
+        })
+    }
+
+    pub fn sample_path(
+        &self,
+        seed: u64,
+        path: usize,
+    ) -> Result<Vec<HybridCbJointPoint>, CbPricingError> {
+        let rng = PhiloxRng::new(seed);
+        let sign = if path % 2 == 0 { 1.0 } else { -1.0 };
+        let ni = self.issuers.len();
+        let nh = ni + 1;
+        let model = self.equities[0].prepared.model;
+        let mut ys = vec![0.0_f64; nh];
+        let mut cumulative = vec![0.0; ni];
+        let thresholds: Vec<_> = (0..ni)
+            .map(|i| {
+                let u = rng.uniform4((path / 2) as u64, 0x8000_0000 + i as u32)[0];
+                -(if path % 2 == 0 { u } else { 1.0 - u })
+                    .max(f64::MIN_POSITIVE)
+                    .ln()
+            })
+            .collect();
+        let mut z = 0.0;
+        let mut result = vec![HybridCbJointPoint {
+            discount: 1.0,
+            equity_states: self
+                .equities
+                .iter()
+                .map(|e| HybridCbConditionalState {
+                    horizon_time: 0.0,
+                    log_spot: e.prepared.market.spot.ln(),
+                    rate_z: 0.0,
+                    hazard_y: 0.0,
+                })
+                .collect(),
+            issuer_defaulted: vec![false; ni],
+            counterparty_hazard_integral: 0.0,
+        }];
+        for (k, cell) in self.times.windows(2).enumerate() {
+            let dt = cell[1] - cell[0];
+            let f = &self.factors[k];
+            let normals: Vec<_> = (0..f.len())
+                .map(|i| {
+                    rng.normal4(
+                        (path / 2) as u64,
+                        (k as u32).wrapping_mul(64).wrapping_add((i / 4) as u32),
+                    )[i % 4]
+                        * sign
+                })
+                .collect();
+            let noise: Vec<_> = f
+                .iter()
+                .map(|row| row.iter().zip(&normals).map(|(a, b)| a * b).sum::<f64>())
+                .collect();
+            let integral =
+                self.rate_shifts[k] + hw_b_kernel(model.rate_mean_reversion, dt) * z + noise[1];
+            z = (-model.rate_mean_reversion * dt).exp() * z + noise[0];
+            let mut masses = vec![0.0; nh];
+            for i in 0..nh {
+                let (b, scale) = if i < ni {
+                    (
+                        self.issuers[i].prepared.model.hazard_mean_reversion,
+                        self.issuer_scales[i][k],
+                    )
+                } else {
+                    (self.counterparty.mean_reversion, self.cp_scales[k])
+                };
+                let next = (-b * dt).exp() * ys[i] + noise[2 + i];
+                masses[i] = if scale == 0.0 {
+                    0.0
+                } else {
+                    0.5 * dt * scale * (ys[i].exp() + next.exp())
+                };
+                ys[i] = next;
+                if i < ni {
+                    cumulative[i] += masses[i];
+                }
+            }
+            let previous = result.last().unwrap();
+            let mut states = Vec::with_capacity(self.equities.len());
+            for (i, e) in self.equities.iter().enumerate() {
+                let p = e.prepared;
+                let sigma = p
+                    .market
+                    .equity_surface
+                    .as_ref()
+                    .map_or(0.0, |s| s.flat_volatility);
+                let defaulted = cumulative[e.issuer_index] >= thresholds[e.issuer_index];
+                let mut x = previous.equity_states[i].log_spot;
+                if !defaulted && cell[0] < *p.times.last().unwrap() {
+                    x += integral
+                        - integrate_borrow(&p.market, cell[0], cell[1])?
+                        - 0.5 * sigma * sigma * dt
+                        + sigma * noise[2 + nh + i]
+                        + default_jump_compensator(
+                            masses[e.issuer_index],
+                            p.model.default_stock_jump_fraction,
+                        );
+                    for d in &p.market.dividends {
+                        let time = (d.date - p.market.valuation_date) as f64 / 365.0;
+                        if time > cell[0] + 1e-12 && time <= cell[1] + 1e-12 {
+                            x = (x.exp() - d.amount).max(1e-12).ln();
+                        }
+                    }
+                    if !x.exp().is_finite() || x.exp() <= 0.0 {
+                        return Err(CbPricingError::NonFiniteResult);
+                    }
+                }
+                states.push(HybridCbConditionalState {
+                    horizon_time: cell[1],
+                    log_spot: x,
+                    rate_z: z,
+                    hazard_y: ys[e.issuer_index],
+                });
+            }
+            let discount = previous.discount * (-integral).exp();
+            if !discount.is_finite() || discount <= 0.0 || masses.iter().any(|m| !m.is_finite()) {
+                return Err(CbPricingError::NonFiniteResult);
+            }
+            result.push(HybridCbJointPoint {
+                discount,
+                equity_states: states,
+                issuer_defaulted: cumulative
+                    .iter()
+                    .zip(&thresholds)
+                    .map(|(m, t)| m >= t)
+                    .collect(),
+                counterparty_hazard_integral: masses[ni],
+            });
+        }
+        Ok(result)
+    }
 }

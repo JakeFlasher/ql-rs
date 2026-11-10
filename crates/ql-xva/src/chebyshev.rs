@@ -377,7 +377,8 @@ impl ChebyshevTensor3D {
                 || !b.is_finite()
                 || !(b - a).is_finite()
                 || a > b
-                || (n != 0 && (a == b || !(2.0 / (b - a)).is_finite()))
+                || (n != 0
+                    && (a == b || !((2.0 / (b - a)) * (n as f64).powi(2)).powi(2).is_finite()))
             {
                 return Err("invalid Chebyshev axis (collapsed axes require degree zero)");
             }
@@ -508,6 +509,50 @@ impl ChebyshevTensor3D {
     /// Out-of-domain coordinates return NaN, never extrapolate.
     pub fn eval(&self, x: f64, z: f64, y: f64) -> f64 {
         self.eval_with_derivatives(x, z, y).value
+    }
+
+    /// Full-coefficient nested Clenshaw: O(coefficients), scalar scratch, no allocations.
+    /// Degree-zero axes are constant; invalid/out-of-domain queries return NaN.
+    pub fn eval_value_clenshaw(&self, x: f64, z: f64, y: f64) -> f64 {
+        if !self.contains(x, z, y) {
+            return f64::NAN;
+        }
+        let coords = [x, z, y];
+        let u: [f64; 3] = std::array::from_fn(|d| {
+            let (a, b) = self.bounds[d];
+            if self.degrees[d] == 0 {
+                0.0
+            } else {
+                2.0 * ((coords[d] - a) / (b - a)) - 1.0
+            }
+        });
+        let [nx, nz, ny] = self.degrees;
+        let row = |i: usize, j: usize| {
+            let offset = (i * (nz + 1) + j) * (ny + 1);
+            let (mut b1, mut b2) = (0.0, 0.0);
+            for k in (1..=ny).rev() {
+                let b0 = 2.0 * u[2] * b1 - b2 + self.coefficients[offset + k];
+                b2 = b1;
+                b1 = b0;
+            }
+            u[2] * b1 - b2 + self.coefficients[offset]
+        };
+        let plane = |i: usize| {
+            let (mut b1, mut b2) = (0.0, 0.0);
+            for j in (1..=nz).rev() {
+                let b0 = 2.0 * u[1] * b1 - b2 + row(i, j);
+                b2 = b1;
+                b1 = b0;
+            }
+            u[1] * b1 - b2 + row(i, 0)
+        };
+        let (mut b1, mut b2) = (0.0, 0.0);
+        for i in (1..=nx).rev() {
+            let b0 = 2.0 * u[0] * b1 - b2 + plane(i);
+            b2 = b1;
+            b1 = b0;
+        }
+        u[0] * b1 - b2 + plane(0)
     }
 
     /// Degree-zero axes have zero interpolation derivatives, not inferred model Greeks.

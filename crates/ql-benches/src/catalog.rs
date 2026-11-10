@@ -3619,6 +3619,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_ccb_resolved_scenario_cache(scale),
         benchmark_ccb_hybrid_chebyshev_surrogate(scale),
         benchmark_ccb_panel_ift_calibration(scale),
+        benchmark_ccb_netting_set_surface_xva(scale),
     ]
 }
 
@@ -27146,6 +27147,269 @@ pub fn benchmark_ccb_panel_ift_calibration(scale: usize) -> ComparisonRow {
         || checksum(optimized()),
     );
     row.max_abs_diff = row.max_abs_diff.max(max_error);
+    row.parity_diff = row.max_abs_diff;
+    row.parity_ok = row.max_abs_diff <= row.parity_tol;
+    row
+}
+
+/// Warm conditional-query work only: surface fitting, outer states/defaults and
+/// the exercise policy are prepared once, outside both timed closures.
+pub fn benchmark_ccb_netting_set_surface_xva(scale: usize) -> ComparisonRow {
+    use ql_portfolio::*;
+    let (base, market) = ccb_afv_benchmark_inputs();
+    let amc = ccb::LsmcConfig {
+        num_paths: 2048,
+        steps_per_year: 12,
+        basis_degree: 2,
+        antithetic_control_variate: true,
+        seed: 155,
+        ..Default::default()
+    };
+    let model = ccb::HwHazardCbModel {
+        rate_volatility: 0.006,
+        hazard_log_volatility: 0.1,
+        ..Default::default()
+    };
+    let mut prepared = Vec::new();
+    for i in 0..4 {
+        let mut spec = base.spec.spec.clone();
+        spec.id = ccb::InstrumentId::new(format!("bench-155-{i}")).unwrap();
+        spec.maturity_date = base.valuation_date.add_days(28);
+        spec.coupons.clear();
+        spec.conversion.window_start = spec.maturity_date;
+        spec.conversion.window_end = spec.maturity_date;
+        spec.face_per_unit = if i % 2 == 0 { 100.0 } else { 250.0 };
+        spec.conversion.initial_ratio = spec.face_per_unit / spec.conversion.initial_price;
+        let contract = ccb::resolve_contract(
+            spec.validate().unwrap(),
+            &base.calendar,
+            base.valuation_date,
+            None,
+        )
+        .unwrap();
+        let mut m = market.clone();
+        m.spot = 6.0;
+        m.equity_surface.as_mut().unwrap().spot = 6.0;
+        m.equity_surface.as_mut().unwrap().flat_volatility = 0.15;
+        m.credit_curve
+            .as_mut()
+            .unwrap()
+            .hazard_rates
+            .fill(if i < 2 { 0.04 } else { 0.08 });
+        prepared.push(ccb::prepare_hybrid_cb_model(&contract, &m, &model, &amc).unwrap());
+    }
+    let times = vec![
+        0.0,
+        prepared[0].times()[prepared[0].times().len() / 2],
+        *prepared[0].times().last().unwrap(),
+    ];
+    let surfaces: Vec<_> = prepared
+        .iter()
+        .map(|p| {
+            let horizons = times
+                .iter()
+                .map(|&time| {
+                    if time == 0.0 {
+                        ccb::HybridCbHorizonRequest {
+                            horizon_time: time,
+                            bounds: [(6.0_f64.ln(), 6.0_f64.ln()), (0.0, 0.0), (0.0, 0.0)],
+                            degrees: [0; 3],
+                        }
+                    } else if time == times[2] {
+                        ccb::HybridCbHorizonRequest {
+                            horizon_time: time,
+                            bounds: [(1.0, 3.0), (-1.0, 1.0), (-1.0, 1.0)],
+                            degrees: [0; 3],
+                        }
+                    } else {
+                        let x = 6.0_f64.ln() - p.market().discount_factor(time).ln()
+                            + p.market().hazard_rate(0.0) * time;
+                        ccb::HybridCbHorizonRequest {
+                            horizon_time: time,
+                            bounds: [
+                                (x - 0.12 * time.sqrt(), x + 0.12 * time.sqrt()),
+                                (-0.004 * time.sqrt(), 0.004 * time.sqrt()),
+                                (-0.07 * time.sqrt(), 0.07 * time.sqrt()),
+                            ],
+                            degrees: [2; 3],
+                        }
+                    }
+                })
+                .collect();
+            ccb::fit_hybrid_cb_chebyshev_surface(
+                p,
+                &ccb::HybridCbSurfaceRequest {
+                    horizons,
+                    config: amc,
+                },
+            )
+            .unwrap()
+        })
+        .collect();
+    let ids = [
+        ("t0", "issuer-a", "equity-a"),
+        ("t1", "issuer-a", "equity-a"),
+        ("t2", "issuer-b", "equity-b"),
+        ("t3", "issuer-b", "equity-b"),
+    ];
+    let faces = [100.0, -80.0, -100.0, 120.0];
+    let trades: Vec<_> = (0..4)
+        .map(|i| ConvertibleNettingSetTradeSpec {
+            trade_id: ids[i].0,
+            issuer_id: ids[i].1,
+            equity_id: ids[i].2,
+            signed_face_notional: faces[i],
+            prepared: &prepared[i],
+            surface: &surfaces[i],
+            payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+        })
+        .collect();
+    let factors = ConvertibleNettingFactorConfig {
+        rate_loadings: vec![0.0],
+        equity_loadings: [
+            ("equity-a".into(), vec![0.0]),
+            ("equity-b".into(), vec![0.0]),
+        ]
+        .into(),
+        issuer_loadings: [
+            ("issuer-a".into(), vec![0.0]),
+            ("issuer-b".into(), vec![0.0]),
+        ]
+        .into(),
+        counterparty_loadings: vec![0.0],
+        counterparty_base_hazard: 0.12,
+        counterparty_mean_reversion: 0.4,
+        counterparty_log_volatility: 0.1,
+        counterparty_recovery: 0.4,
+        own_hazard_rate: 0.06,
+        own_recovery: 0.4,
+    };
+    let cfg = ConvertibleNettingSetXvaConfig {
+        csa: ConvertibleNettingSetCsaConfig {
+            netting_set_id: "benchmark-155",
+            counterparty_id: "cp",
+            own_entity_id: "own",
+            currency: &ccb::Currency::Cny,
+            vm_enabled: true,
+            threshold_receive: 15.0,
+            threshold_post: 10.0,
+            mta_receive: 2.0,
+            mta_post: 1.0,
+            coverage_receive: 0.5,
+            coverage_post: 0.7,
+            margin_period_of_risk_steps: 1,
+            opening_vm_received: 0.0,
+            initial_margin_received: 1.0,
+            initial_margin_posted: 1.0,
+            received_vm_reusable: true,
+        },
+        factors: &factors,
+        horizon_times: &times,
+        exposure_horizon_count: 2,
+        training_paths: 32,
+        evaluation_paths: 4,
+        seed: 155,
+        mark_mode: ConvertibleNettingMarkMode::SurfaceOnly,
+        conditional_lsmc: ccb::LsmcConfig {
+            num_paths: 256,
+            ..amc
+        },
+        domain_policy: HybridAscotDomainPolicy::Clamp,
+        funding_borrow_spread: 0.015,
+        funding_lend_spread: 0.005,
+        im_funding_spread: 0.01,
+    };
+    let paths =
+        prepare_convertible_netting_set_xva(&trades, &cfg).expect("shared benchmark states/policy");
+    let surface = || {
+        paths
+            .evaluate(ConvertibleNettingMarkMode::SurfaceOnly)
+            .expect("surface netting XVA")
+    };
+    let direct = || {
+        paths
+            .evaluate(ConvertibleNettingMarkMode::DirectConditionalAmc)
+            .expect("actual conditional AMC netting XVA")
+    };
+    let reference = direct();
+    let fast = surface();
+    assert_eq!(fast.conditional_amc_calls, 0);
+    assert!(fast.surface_queries > 0);
+    assert!(reference.conditional_amc_calls > 0);
+    assert_eq!(reference.surface_queries, 0);
+    assert_eq!(fast.surface_queries, reference.conditional_amc_calls);
+    // Four-sigma cash-loss sampling envelope for 256 inner paths, plus the
+    // measured tensor interpolation error. Credit/funding tolerances carry
+    // that cash error through their integrated loss/spread coefficients.
+    let interpolation = surfaces
+        .iter()
+        .flat_map(|s| s.slices())
+        .map(|s| {
+            s.value
+                .max_held_out_abs_error
+                .max(s.floor.max_held_out_abs_error)
+        })
+        .fold(0.0_f64, f64::max);
+    let total_notional = faces.iter().map(|n| n.abs()).sum::<f64>();
+    let cash_tolerance =
+        4.0 * 0.6 * total_notional * (0.08 * times[2] / 256.0).sqrt() + interpolation * 4.0;
+    let cva_tolerance = cash_tolerance * 0.12 * 0.6 * times[2];
+    let dva_tolerance = cash_tolerance * 0.06 * 0.6 * times[2];
+    let funding_tolerance = cash_tolerance * 0.015 * times[2];
+    let mut normalized_error = 0.0_f64;
+    let mut max_notional_error = 0.0_f64;
+    let mut compare = |a: f64, b: f64, tolerance: f64| {
+        assert!(a.is_finite() && b.is_finite());
+        normalized_error = normalized_error.max((a - b).abs() / tolerance.max(1e-10));
+        max_notional_error = max_notional_error.max((a - b).abs() / total_notional);
+    };
+    for (a, b) in reference
+        .expected_exposure
+        .iter()
+        .zip(&fast.expected_exposure)
+        .chain(
+            reference
+                .expected_negative_exposure
+                .iter()
+                .zip(&fast.expected_negative_exposure),
+        )
+        .chain(reference.pfe_95.iter().zip(&fast.pfe_95))
+    {
+        compare(*a, *b, cash_tolerance);
+    }
+    compare(reference.cva, fast.cva, cva_tolerance);
+    compare(reference.dva, fast.dva, dva_tolerance);
+    compare(reference.standalone_cva, fast.standalone_cva, cva_tolerance);
+    compare(
+        reference.uncollateralized_netting_cva,
+        fast.uncollateralized_netting_cva,
+        cva_tolerance,
+    );
+    for (a, b) in [
+        (reference.fca, fast.fca),
+        (reference.fba, fast.fba),
+        (reference.im_funding_cost, fast.im_funding_cost),
+        (reference.fva, fast.fva),
+    ] {
+        compare(a, b, funding_tolerance);
+    }
+    assert!(
+        normalized_error <= 1.0,
+        "component error/envelope={normalized_error}"
+    );
+    eprintln!(
+        "155 warm queries: four signed trades/two issuers; surfaces, shared outer states/defaults and policy excluded; surface calls={}, conditional calls={}, counted domain clamps={}; cash envelope={cash_tolerance:.4}, max component/envelope={normalized_error:.4}",
+        fast.surface_queries, reference.conditional_amc_calls, fast.out_of_domain_count
+    );
+    let mut row = run_comparison(
+        "155_ccb_netting_set_surface_xva",
+        "four signed CBs/shared CSA: conditional AMC vs pre-fitted value-only surfaces (warm states/policy)",
+        config(scale),
+        cash_tolerance / total_notional,
+        || direct().cva / total_notional,
+        || surface().cva / total_notional,
+    );
+    row.max_abs_diff = row.max_abs_diff.max(max_notional_error);
     row.parity_diff = row.max_abs_diff;
     row.parity_ok = row.max_abs_diff <= row.parity_tol;
     row

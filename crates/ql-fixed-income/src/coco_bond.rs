@@ -135,19 +135,23 @@ fn hit_probability<T: Real>(
             T::zero()
         };
     }
-    let sig = s.eq_vol * T::from_f64(t.sqrt());
     let drift_t = if stock_weight { drift + sig2 } else { drift };
     let exp_factor_t = if stock_weight {
-        (T::from_f64(2.0) * drift_t * ell / sig2)
-            .max_val(T::from_f64(-80.0))
-            .min_val(T::from_f64(80.0))
-            .exp()
+        (T::from_f64(2.0) * drift_t * ell / sig2).exp()
     } else {
         exp_factor
     };
-    let a = ((ell - drift_t * t) / sig).norm_cdf();
-    let b = exp_factor_t * ((ell + drift_t * t) / sig).norm_cdf();
-    (a + b).max_val(T::zero()).min_val(T::one())
+    hit_with_precomputed(
+        s.spot,
+        s.trigger_barrier,
+        drift_t,
+        s.eq_vol,
+        T::from_f64(t),
+        HitPrecomputed {
+            l: ell,
+            exp_factor: exp_factor_t,
+        },
+    )
 }
 pub fn price_coco_bond_ds<T: Real>(s: &CocoBondSpec<T>) -> CocoBondValuation<T> {
     if s.maturity <= 0.0 || s.face_value.val() <= 0.0 {
@@ -171,10 +175,7 @@ pub fn price_coco_bond_ds<T: Real>(s: &CocoBondSpec<T>) -> CocoBondValuation<T> 
         T::zero()
     };
     let exp_factor = if hit_params_valid {
-        (T::from_f64(2.0) * drift * ell / sig2)
-            .max_val(T::from_f64(-80.0))
-            .min_val(T::from_f64(80.0))
-            .exp()
+        (T::from_f64(2.0) * drift * ell / sig2).exp()
     } else {
         T::one()
     };
@@ -294,11 +295,11 @@ fn hit_with_precomputed<T: Real>(s: T, b: T, mu: T, sig: T, t: T, params: HitPre
     let st = sig * t.sqrt();
     let a = (params.l - mu * t) / st;
     let z = (params.l + mu * t) / st;
-    let reflected = if params.exp_factor.val().is_finite() {
+    let reflected = if z.val() > -32.0 && params.exp_factor.val().is_finite() {
         params.exp_factor * z.norm_cdf()
     } else {
-        // Overflow implies z < -37. Combine exponents before evaluating the
-        // normal-tail Mills expansion: exp(c) * phi(z) = phi(a).
+        // Combine before either the exponential or its tail derivatives lose
+        // range: exp(c) * phi(z) = phi(a).
         let inv = -T::one() / z;
         let inv2 = inv * inv;
         a.norm_pdf()

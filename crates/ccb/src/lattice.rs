@@ -329,10 +329,11 @@ impl LatticeGeometry {
         base_sigma: f64,
         market: &ConvertibleMarketSnapshot,
         strategy: TfTreeStrategy,
+        local_volatility: bool,
     ) -> Result<Self, CbPricingError> {
         let max_dt = times.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
         let mut carries = Vec::with_capacity(times.len() - 1);
-        let mut irregular = false;
+        let mut irregular = local_volatility;
         for w in times.windows(2) {
             let dt = w[1] - w[0];
             let carry = lattice_carry_rate(market, w[0], w[1], base_sigma)?;
@@ -390,7 +391,13 @@ impl LatticeGeometry {
         }
     }
 
-    fn row(&self, step: usize, node: usize, carry: f64, sigma: f64) -> [(usize, f64); 3] {
+    fn row(
+        &self,
+        step: usize,
+        node: usize,
+        carry: f64,
+        sigma: f64,
+    ) -> Result<[(usize, f64); 3], CbPricingError> {
         let dt = self.times[step + 1] - self.times[step];
         if let Some(h) = self.spacing {
             // Match E[S'/S] and E[(S'/S)^2] on the same spatial grid at every event step.
@@ -402,16 +409,50 @@ impl LatticeGeometry {
             let pu = (second - down * mean) / (up * (up - down));
             let pd = (second - up * mean) / (down * (down - up));
             if pu >= 0.0 && pd >= 0.0 && pu + pd <= 1.0 {
-                [(node, pd), (node + 1, 1.0 - pu - pd), (node + 2, pu)]
+                Ok([(node, pd), (node + 1, 1.0 - pu - pd), (node + 2, pu)])
             } else {
                 // An out-of-domain local volatility uses the widest admissible
                 // two-point row, retaining the conditional stock mean.
-                let p = ((mean - down) / (up - down)).clamp(0.0, 1.0);
-                [(node, 1.0 - p), (node + 1, 0.0), (node + 2, p)]
+                let p = (mean - down) / (up - down);
+                if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                    // Strong state-dependent default compensation can move the
+                    // mean beyond adjacent nodes, but still inside the next row.
+                    let mean_spot = self.spot(step, node) * (carry * dt).exp();
+                    let count = self.count(step + 1);
+                    if !mean_spot.is_finite()
+                        || mean_spot < self.spot(step + 1, 0)
+                        || mean_spot > self.spot(step + 1, count - 1)
+                    {
+                        return Err(CbPricingError::Solver("local-vol lattice mean is outside destination support; refine the time grid".into()));
+                    }
+                    let mut hi = 1;
+                    while hi + 1 < count && self.spot(step + 1, hi) < mean_spot {
+                        hi += 1;
+                    }
+                    let low = self.spot(step + 1, hi - 1);
+                    let high = self.spot(step + 1, hi);
+                    let weight = (mean_spot - low) / (high - low);
+                    return Ok([(hi - 1, 1.0 - weight), (hi, weight), (hi, 0.0)]);
+                }
+                Ok([(node, 1.0 - p), (node + 1, 0.0), (node + 2, p)])
             }
         } else {
-            let p = self.strategy.transition_probability(carry, sigma, dt);
-            [(node, 1.0 - p), (node + 1, p), (node + 1, 0.0)]
+            let p = if self.sigma <= 1e-8 {
+                0.5
+            } else if sigma == self.sigma {
+                self.strategy.transition_probability(carry, sigma, dt)
+            } else {
+                let spot = self.spot(step, node);
+                let down = self.spot(step + 1, node) / spot;
+                let up = self.spot(step + 1, node + 1) / spot;
+                ((carry * dt).exp() - down) / (up - down)
+            };
+            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                return Err(CbPricingError::Solver(
+                    "binomial mean is outside destination support".into(),
+                ));
+            }
+            Ok([(node, 1.0 - p), (node + 1, p), (node + 1, 0.0)])
         }
     }
 }
@@ -507,6 +548,15 @@ pub fn price_tf_lattice(
         base_sigma,
         market,
         config.strategy,
+        (use_smile
+            && !matches!(
+                market.equity_smile,
+                Some(crate::market::EquityVolSmileSource::Flat(_))
+            ))
+            || config.jdcev.is_some_and(|p| {
+                p.cev_exponent != 0.0
+                    || (p.compensate_default_drift && p.hazard_equity_elasticity != 0.0)
+            }),
     )?;
     let terminal_nodes = geometry.count(steps);
     let total_nodes = geometry.offset(steps + 1);
@@ -812,7 +862,8 @@ pub fn price_tf_lattice(
     let mut jump_spots = vec![0.0; terminal_nodes];
     let node_masses = request
         .include_probabilities
-        .then(|| forward_node_masses(&geometry));
+        .then(|| forward_node_masses(&geometry))
+        .transpose()?;
     let mut conversion_mass = 0.0;
     let mut call_mass = 0.0;
     let mut put_mass = 0.0;
@@ -885,7 +936,7 @@ pub fn price_tf_lattice(
                 .map_or(hazard, |params| params.local_hazard(spot, hazard));
             let ratio_after = terms_after_step.1;
             let (value, bond) = if !use_node_local_credit {
-                let row = geometry.row(step, j, carry_rate, sigma);
+                let row = geometry.row(step, j, carry_rate, sigma)?;
                 let expected_value = row.iter().map(|(k, p)| p * values[*k]).sum::<f64>();
                 let expected_bond = row.iter().map(|(k, p)| p * bonds[*k]).sum::<f64>();
                 let ce_bond = df_credit * expected_bond;
@@ -901,7 +952,7 @@ pub fn price_tf_lattice(
                 } else {
                     0.0
                 };
-                let row = geometry.row(step, j, carry_rate + comp_drift, local_sigma);
+                let row = geometry.row(step, j, carry_rate + comp_drift, local_sigma)?;
                 let expected_value = row.iter().map(|(k, p)| p * values[*k]).sum::<f64>();
                 let expected_bond = row.iter().map(|(k, p)| p * bonds[*k]).sum::<f64>();
                 let df_credit_local = (-(rf + local_hazard) * dt).exp();
@@ -1285,6 +1336,10 @@ pub fn price_tf_lattice(
             details
         },
     };
+    if use_smile || config.jdcev.is_some_and(|p| p.cev_exponent != 0.0) {
+        diagnostics.capability.status = CapabilityStatus::Approximation;
+        diagnostics.capability.details.push("local-volatility trinomial moments; out-of-grid variance uses a mean-preserving two-point closure".into());
+    }
     if use_smile {
         diagnostics
             .capability
@@ -1468,7 +1523,7 @@ fn build_time_grid(
             .map(|dividend| (dividend.date - contract.valuation_date) as f64 / 365.0)
             .filter(|time| *time > 0.0 && *time < maturity),
     );
-    times.extend(crate::afv::conversion_boundary_times(contract, maturity));
+    times.extend(crate::afv::conversion_grid_times(contract, maturity));
     times.extend(market.curve_knot_times(maturity));
     times.push(0.0);
     times.push(maturity);
@@ -1560,7 +1615,7 @@ fn make_whole_conversion(
     Ok((ratio + additional_ratio) * spot)
 }
 
-fn forward_node_masses(geometry: &LatticeGeometry) -> Vec<f64> {
+fn forward_node_masses(geometry: &LatticeGeometry) -> Result<Vec<f64>, CbPricingError> {
     let steps = geometry.times.len() - 1;
     let mut masses = vec![0.0; geometry.offset(steps + 1)];
     masses[0] = 1.0;
@@ -1568,13 +1623,13 @@ fn forward_node_masses(geometry: &LatticeGeometry) -> Vec<f64> {
         for node in 0..geometry.count(step) {
             let mass = masses[geometry.offset(step) + node];
             for (next, probability) in
-                geometry.row(step, node, geometry.carries[step], geometry.sigma)
+                geometry.row(step, node, geometry.carries[step], geometry.sigma)?
             {
                 masses[geometry.offset(step + 1) + next] += mass * probability;
             }
         }
     }
-    masses
+    Ok(masses)
 }
 
 /// Fixed-width spatial Willow Tree configuration.

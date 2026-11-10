@@ -522,6 +522,7 @@ fn frontier_book_installer_populates_calibration_structural_and_governance_detai
         ..Default::default()
     };
     let mut desk = DeskWorkstation::new();
+    desk.base_market.ref_date = contract.valuation_date;
     let analysis = desk
         .install_convertible_book_with_frontier(
             &positions,
@@ -612,6 +613,7 @@ fn workstation_wave5_frontiers_preserve_typed_reports_and_scenario_invalidation(
         ResolvedConvertiblePosition::new(&cb, &market, request, 100.0),
     ];
     let mut desk = ql_terminal::DeskWorkstation::new();
+    desk.base_market.ref_date = cb.valuation_date;
     let analysis = desk
         .install_convertible_book_with_frontier(
             &positions,
@@ -649,4 +651,87 @@ fn workstation_wave5_frontiers_preserve_typed_reports_and_scenario_invalidation(
     );
     desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
     assert!(desk.convertible_desk_snapshot().is_none());
+}
+
+#[test]
+fn checked_netting_snapshot_installation_is_atomic_and_preserves_zero_net_books() {
+    use ql_terminal::ConvertibleDeskSnapshot;
+    let mut desk = DeskWorkstation::new();
+    let date = desk.base_market.ref_date;
+    let snapshot = ConvertibleDeskSnapshot::try_from_book_cash(
+        date,
+        ScenarioKind::Normal,
+        "hybrid",
+        "XVA",
+        ccb::Currency::Cny,
+        250.0,
+        0.0,
+        1000.0,
+        25.0,
+        0.0,
+        0.0,
+    )
+    .unwrap();
+    assert!(snapshot.netting_set_xva.is_none());
+    let report = ql_portfolio::ConvertibleNettingSetXvaReport {
+        as_of: date,
+        currency: ccb::Currency::Cny,
+        netting_set_id: "csa".into(),
+        counterparty_id: "cp".into(),
+        own_entity_id: "own".into(),
+        net_face_notional: 0.0,
+        gross_face_notional: 1000.0,
+        horizon_times: vec![0.0],
+        expected_exposure: vec![0.0],
+        expected_negative_exposure: vec![0.0],
+        pfe_95: vec![0.0],
+        cva: 0.0,
+        dva: 0.0,
+        fca: 0.0,
+        fba: 0.0,
+        im_funding_cost: 0.0,
+        fva: 0.0,
+        standalone_cva: 1.0,
+        uncollateralized_netting_cva: 0.0,
+        cva_netting_benefit_ratio: Some(1.0),
+        uncollateralized_netting_ratio: Some(0.0),
+        trade_cva_contributions: vec![],
+        surface_queries: 0,
+        conditional_amc_calls: 0,
+        out_of_domain_count: 0,
+        cva_standard_error: None,
+    };
+    let attached = snapshot
+        .clone()
+        .with_netting_set_xva(std::sync::Arc::new(report.clone()))
+        .unwrap();
+    desk.try_install_convertible_desk_snapshot(attached.clone())
+        .unwrap();
+    for field in 0..4 {
+        let mut bad = report.clone();
+        match field {
+            0 => bad.as_of = bad.as_of.add_days(1),
+            1 => bad.currency = ccb::Currency::Usd,
+            2 => bad.net_face_notional = 1.0,
+            _ => bad.gross_face_notional = 999.0,
+        }
+        assert!(
+            snapshot
+                .clone()
+                .with_netting_set_xva(std::sync::Arc::new(bad))
+                .is_err()
+        );
+    }
+    let mut stale = attached.clone();
+    stale.as_of = stale.as_of.add_days(-1);
+    assert!(desk.try_install_convertible_desk_snapshot(stale).is_err());
+    assert_eq!(desk.convertible_desk_snapshot(), Some(&attached));
+    let mut wrong_scenario = attached.clone();
+    wrong_scenario.scenario = ScenarioKind::RatesPlus50Bp;
+    assert!(
+        desk.try_install_convertible_desk_snapshot(wrong_scenario)
+            .is_err()
+    );
+    assert_eq!(desk.convertible_desk_snapshot(), Some(&attached));
+    assert_eq!(attached.total_cash_pv, 25.0);
 }

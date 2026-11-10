@@ -102,6 +102,32 @@ fn radix2_fft_in_place<T: Real>(buf: &mut [(T, T)]) {
     }
 }
 
+fn validate_fft_inputs<T: Real>(
+    spot: T,
+    strikes: &[T],
+    rate: T,
+    div: T,
+    expiry: T,
+) -> Result<(), &'static str> {
+    if !spot.val().is_finite()
+        || spot.val() <= 0.0
+        || strikes
+            .iter()
+            .any(|k| !k.val().is_finite() || k.val() <= 0.0)
+        || !rate.val().is_finite()
+        || !div.val().is_finite()
+        || !expiry.val().is_finite()
+        || expiry.val() < 0.0
+    {
+        return Err(
+            "Fourier pricing requires finite inputs, positive spot/strikes and nonnegative expiry",
+        );
+    }
+    Ok(())
+}
+
+/// Legacy strip API: use Lewis' half-moment integral when Carr-Madan damping
+/// cannot be certified. Invalid process/financial inputs still fail explicitly.
 #[allow(clippy::too_many_arguments)]
 pub fn carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
     model: &M,
@@ -114,8 +140,65 @@ pub fn carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
     fft_power_of_two: usize,
     damping_alpha: f64,
 ) -> Vec<T> {
+    validate_fft_inputs(spot, strikes, rate, div_yield, expiry).expect("invalid Fourier inputs");
+    let moment = model
+        .exponential_moment_is_finite(1.0)
+        .expect("invalid Levy process");
+    assert_ne!(moment, Some(false), "Levy process has no stock moment");
+    assert!(
+        model.martingale_compensator().val().is_finite(),
+        "invalid Levy compensator"
+    );
+    try_carr_madan_fft_levy_price_strip(
+        model,
+        spot,
+        strikes,
+        rate,
+        div_yield,
+        expiry,
+        option_type,
+        fft_power_of_two,
+        damping_alpha,
+    )
+    .unwrap_or_else(|_| {
+        lewis_levy_price_strip(
+            model,
+            spot,
+            strikes,
+            rate,
+            div_yield,
+            expiry,
+            option_type,
+            1usize << fft_power_of_two.clamp(8, 13),
+        )
+    })
+}
+
+/// Checked Carr-Madan strip; alpha must be positive and beta=alpha+1 must
+/// lie strictly inside a known exponential-moment strip. No damping is clamped.
+#[allow(clippy::too_many_arguments)]
+pub fn try_carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
+    model: &M,
+    spot: T,
+    strikes: &[T],
+    rate: T,
+    div_yield: T,
+    expiry: T,
+    option_type: OptionType,
+    fft_power_of_two: usize,
+    damping_alpha: f64,
+) -> Result<Vec<T>, &'static str> {
+    validate_fft_inputs(spot, strikes, rate, div_yield, expiry)?;
+    if !damping_alpha.is_finite() || damping_alpha <= 0.0 {
+        return Err("Carr-Madan damping alpha must be finite and positive");
+    }
+    match model.exponential_moment_is_finite(damping_alpha + 1.0)? {
+        Some(true) => (),
+        Some(false) => return Err("Carr-Madan damping lies outside the open moment strip"),
+        None => return Err("Carr-Madan requires a known exponential-moment strip"),
+    }
     if expiry.val() <= 0.0 {
-        return strikes
+        return Ok(strikes
             .iter()
             .map(|&k| {
                 if option_type.is_call() {
@@ -124,15 +207,18 @@ pub fn carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
                     (k - spot).max_val(T::zero())
                 }
             })
-            .collect();
+            .collect());
     }
     let p = fft_power_of_two.clamp(8, 13);
     let n = 1usize << p;
-    let alpha = damping_alpha.clamp(0.25, 4.0);
+    let alpha = damping_alpha;
     let eta = 0.15_f64;
     let lambda = std::f64::consts::TAU / (n as f64 * eta);
     let b = 0.5 * n as f64 * lambda;
     let drift = rate - div_yield + model.martingale_compensator();
+    if !drift.val().is_finite() {
+        return Err("non-finite Levy drift");
+    }
     let beta = T::from_f64(alpha + 1.0);
     let drift_beta = drift * beta;
     let df_r = (-rate * expiry).exp();
@@ -144,6 +230,9 @@ pub fn carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
         let (re_psi, im_psi) = model.char_exponent_shifted(v, beta);
         let amp = df_r * ((drift_beta + re_psi) * expiry).exp();
         let ph = (v * drift + im_psi) * expiry + T::from_f64(b * v_f);
+        if !amp.val().is_finite() || !ph.val().is_finite() {
+            return Err("non-finite Carr-Madan transform");
+        }
         let phi_r = amp * ph.cos();
         let phi_i = amp * ph.sin();
         let den_r = alpha * alpha + alpha - v_f * v_f;
@@ -171,7 +260,7 @@ pub fn carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
         })
         .collect();
     let spot_df_q = spot * df_q;
-    strikes
+    let prices: Vec<T> = strikes
         .iter()
         .map(|&k| {
             let log_k = (k / spot).ln();
@@ -193,5 +282,9 @@ pub fn carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
                 (call - spot_df_q + k * df_r).max_val(T::zero())
             }
         })
-        .collect()
+        .collect();
+    if prices.iter().any(|p| !p.val().is_finite()) {
+        return Err("non-finite Carr-Madan price");
+    }
+    Ok(prices)
 }

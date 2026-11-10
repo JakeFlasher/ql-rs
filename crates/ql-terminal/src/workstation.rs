@@ -325,6 +325,21 @@ impl DeskWorkstation {
         self.convertible_desk_snapshot = Some(snapshot);
     }
 
+    /// Reject stale/scenario-mismatched panels atomically, without changing DAG totals.
+    pub fn try_install_convertible_desk_snapshot(
+        &mut self,
+        snapshot: ConvertibleDeskSnapshot,
+    ) -> Result<(), &'static str> {
+        if snapshot.as_of != self.scenario_market().ref_date || snapshot.scenario != self.scenario {
+            return Err("convertible snapshot date/scenario does not match live market");
+        }
+        if let Some(report) = &snapshot.netting_set_xva {
+            snapshot.clone().with_netting_set_xva(report.clone())?;
+        }
+        self.install_convertible_desk_snapshot(snapshot);
+        Ok(())
+    }
+
     /// Alias retained for integrations that use the shorter name.
     pub fn install_convertible_snapshot(&mut self, snapshot: ConvertibleDeskSnapshot) {
         self.install_convertible_desk_snapshot(snapshot);
@@ -399,7 +414,8 @@ impl DeskWorkstation {
         )
         .map_err(ql_portfolio::ConvertibleBookError::Numerical)?;
         snapshot.set_frontier_analysis(Arc::new(analysis.clone()));
-        self.install_convertible_desk_snapshot(snapshot);
+        self.try_install_convertible_desk_snapshot(snapshot)
+            .map_err(ql_portfolio::ConvertibleBookError::Numerical)?;
         Ok(analysis)
     }
 

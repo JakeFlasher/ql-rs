@@ -1,3 +1,34 @@
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+struct CountingAllocator;
+thread_local! { static ALLOCATION_COUNT: Cell<Option<usize>> = const { Cell::new(None) }; }
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATION_COUNT.with(|c| {
+            if let Some(n) = c.get() {
+                c.set(Some(n + 1));
+            }
+        });
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe {
+            System.dealloc(ptr, layout);
+        }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOCATION_COUNT.with(|c| {
+            if let Some(n) = c.get() {
+                c.set(Some(n + 1));
+            }
+        });
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
 use ql_xva::{Chebyshev3DEval, ChebyshevTensor3D};
 
 fn polynomial(x: f64, z: f64, y: f64) -> Chebyshev3DEval {
@@ -162,4 +193,49 @@ fn smooth_nonpolynomial_refines_in_three_dimensions() {
     {
         assert!((a - b).abs() < 1e-8, "{a} != {b}");
     }
+}
+
+#[test]
+fn value_only_clenshaw_matches_channels_and_rejects_unrepresentable_axes() {
+    let bounds = [(-2.0, 3.0), (-0.3, 0.2), (-1.0, 2.0)];
+    for degrees in [[3, 2, 2], [0, 2, 2], [3, 0, 2], [3, 2, 0], [0, 0, 0]] {
+        let [a, b, c] = degrees;
+        let tensor =
+            ChebyshevTensor3D::fit(a, b, c, bounds, |x, z, y| polynomial(x, z, y).value).unwrap();
+        for p in [[-2.0, -0.3, -1.0], [0.37, -0.1, 0.4], [3.0, 0.2, 2.0]] {
+            assert!(
+                (tensor.eval_value_clenshaw(p[0], p[1], p[2]) - tensor.eval(p[0], p[1], p[2]))
+                    .abs()
+                    < 1e-12
+            );
+        }
+        assert!(tensor.eval_value_clenshaw(f64::NAN, 0.0, 0.0).is_nan());
+        assert!(tensor.eval_value_clenshaw(4.0, 0.0, 0.0).is_nan());
+    }
+    let narrow = [(0.0, 1e-160), (0.0, 0.0), (0.0, 0.0)];
+    // Active unrepresentable derivative scales are rejected even for constant data.
+    assert!(ChebyshevTensor3D::fit(2, 0, 0, narrow, |_, _, _| 1.0).is_err());
+    assert!(ChebyshevTensor3D::fit(2, 0, 0, narrow, |x, _, _| x / 1e-160).is_err());
+    let constant = ChebyshevTensor3D::fit(0, 0, 0, narrow, |_, _, _| 1.0).unwrap();
+    assert_eq!(
+        channels(constant.eval_with_derivatives(0.0, 0.0, 0.0)),
+        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    );
+    assert_eq!(constant.eval_value_clenshaw(0.0, 0.0, 0.0), 1.0);
+}
+
+#[test]
+fn value_only_contraction_allocates_nothing() {
+    let tensor =
+        ChebyshevTensor3D::fit(7, 5, 6, [(-1.0, 1.0); 3], |x, z, y| (x + z + y).exp()).unwrap();
+    ALLOCATION_COUNT.with(|c| c.set(Some(0)));
+    for i in 0..100 {
+        std::hint::black_box(tensor.eval_value_clenshaw(
+            std::hint::black_box(i as f64 / 100.0),
+            0.13,
+            -0.27,
+        ));
+    }
+    let allocations = ALLOCATION_COUNT.with(|c| c.replace(None).unwrap());
+    assert_eq!(allocations, 0);
 }

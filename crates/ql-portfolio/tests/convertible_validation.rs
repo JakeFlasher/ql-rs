@@ -889,3 +889,115 @@ fn wave5_frontiers_keep_matched_baselines_signed_cash_and_unavailable_errors() {
     assert!(bad.frontier[0].as_ref().unwrap().report.is_err());
     assert!(bad.frontier[0].as_ref().unwrap().comparison.is_none());
 }
+
+#[test]
+fn netting_book_adapter_preserves_units_and_rejects_mismatched_rows() {
+    use ql_portfolio::*;
+    let mut spec = frontier_fixture::spec(250.0);
+    spec.conversion.window_start = spec.maturity_date;
+    let c = frontier_fixture::resolve(spec);
+    let market = frontier_fixture::market(8.0, 0.0, 0.02, 0.0, 0.0);
+    let cfg = ccb::LsmcConfig {
+        num_paths: 256,
+        steps_per_year: 12,
+        ..Default::default()
+    };
+    let p = ccb::prepare_hybrid_cb_model(
+        &c,
+        &market,
+        &ccb::HwHazardCbModel {
+            rate_volatility: 0.0,
+            hazard_log_volatility: 0.0,
+            ..Default::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    let times = [0.0, *p.times().last().unwrap()];
+    let surface = ccb::fit_hybrid_cb_chebyshev_surface(
+        &p,
+        &ccb::HybridCbSurfaceRequest {
+            config: cfg,
+            horizons: times
+                .iter()
+                .map(|&t| ccb::HybridCbHorizonRequest {
+                    horizon_time: t,
+                    bounds: [(market.spot.ln(), market.spot.ln()), (0.0, 0.0), (0.0, 0.0)],
+                    degrees: [0; 3],
+                })
+                .collect(),
+        },
+    )
+    .unwrap();
+    let factors = ConvertibleNettingFactorConfig {
+        rate_loadings: vec![],
+        equity_loadings: [("e".into(), vec![])].into(),
+        issuer_loadings: [("i".into(), vec![])].into(),
+        counterparty_loadings: vec![],
+        counterparty_base_hazard: 0.0,
+        counterparty_mean_reversion: 0.0,
+        counterparty_log_volatility: 0.0,
+        counterparty_recovery: 0.4,
+        own_hazard_rate: 0.0,
+        own_recovery: 0.4,
+    };
+    let xva = ConvertibleNettingSetXvaConfig {
+        csa: ConvertibleNettingSetCsaConfig {
+            netting_set_id: "book",
+            counterparty_id: "cp",
+            own_entity_id: "own",
+            currency: &ccb::Currency::Cny,
+            vm_enabled: false,
+            threshold_receive: 0.0,
+            threshold_post: 0.0,
+            mta_receive: 0.0,
+            mta_post: 0.0,
+            coverage_receive: 1.0,
+            coverage_post: 1.0,
+            margin_period_of_risk_steps: 0,
+            opening_vm_received: 0.0,
+            initial_margin_received: 0.0,
+            initial_margin_posted: 0.0,
+            received_vm_reusable: true,
+        },
+        factors: &factors,
+        horizon_times: &times,
+        exposure_horizon_count: 2,
+        training_paths: 32,
+        evaluation_paths: 2,
+        seed: 1,
+        mark_mode: ConvertibleNettingMarkMode::SurfaceOnly,
+        conditional_lsmc: cfg,
+        domain_policy: HybridAscotDomainPolicy::Reject,
+        funding_borrow_spread: 0.0,
+        funding_lend_spread: 0.0,
+        im_funding_spread: 0.0,
+    };
+    let position = ResolvedConvertiblePosition::new(&c, &market, Default::default(), -500.0);
+    let trade = ConvertibleNettingSetTradeSpec {
+        trade_id: "t",
+        issuer_id: "i",
+        equity_id: "e",
+        signed_face_notional: -500.0,
+        prepared: &p,
+        surface: &surface,
+        payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+    };
+    let report =
+        evaluate_convertible_book_netting_set_xva(&[position], &[trade.clone()], &xva).unwrap();
+    assert_eq!(report.net_face_notional, -500.0);
+    assert_eq!(report.gross_face_notional, 500.0);
+    assert!(report.expected_negative_exposure[0] > 0.0);
+    assert!(matches!(
+        evaluate_convertible_book_netting_set_xva(&[position], &[], &xva),
+        Err(ConvertibleBookError::InvalidPosition { .. })
+    ));
+    let bad = ResolvedConvertiblePosition {
+        signed_face_notional: 500.0,
+        ..position
+    };
+    assert!(matches!(
+        evaluate_convertible_book_netting_set_xva(&[bad], &[trade], &xva),
+        Err(ConvertibleBookError::InvalidPosition { index: 0, .. })
+    ));
+}

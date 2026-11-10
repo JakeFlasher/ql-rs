@@ -458,3 +458,484 @@ fn levy_dual_sensitivities_match_fd() {
         );
     }
 }
+
+#[test]
+fn cos_extreme_strikes_share_safe_density_support_and_jets() {
+    let strikes = [0.01, 1.0, 10.0, 100.0, 1000.0, 1e6];
+    let model = MertonJumpDiffusion {
+        sigma: 0.2,
+        lambda_j: 0.0,
+        mu_j: 0.0,
+        delta_j: 0.0,
+    };
+    for kind in [OptionType::Call, OptionType::Put] {
+        let strip =
+            ql_levy::cos_levy_price_strip(&model, 100.0, &strikes, 0.03, 0.01, 1.0, kind, 256);
+        for (&k, &value) in strikes.iter().zip(&strip) {
+            let expected = black_scholes_price(100.0, k, 0.2, 1.0, 0.03, 0.01, kind.is_call());
+            let scalar = cos_levy_price(&model, 100.0, k, 0.03, 0.01, 1.0, kind, 256);
+            assert!(
+                (value - expected).abs() < 2e-8,
+                "{kind:?} {k}: {value} vs {expected}"
+            );
+            assert!(
+                (scalar - value).abs() < 2e-8,
+                "{kind:?} {k}: {scalar} vs {value}"
+            );
+            assert!(value >= -2e-8);
+        }
+    }
+    type D = Dual2<2>;
+    let spot = D::variable(100.0, 0);
+    let sigma = D::variable(0.2, 1);
+    let model = MertonJumpDiffusion {
+        sigma,
+        lambda_j: D::zero(),
+        mu_j: D::zero(),
+        delta_j: D::zero(),
+    };
+    let ks = strikes.map(D::from_value);
+    let strip = ql_levy::cos_levy_price_strip(
+        &model,
+        spot,
+        &ks,
+        D::from_value(0.03),
+        D::from_value(0.01),
+        D::one(),
+        OptionType::Call,
+        256,
+    );
+    for (&k, value) in ks.iter().zip(strip) {
+        let expected = black_scholes_price(
+            spot,
+            k,
+            sigma,
+            D::one(),
+            D::from_value(0.03),
+            D::from_value(0.01),
+            true,
+        );
+        for i in 0..2 {
+            assert!(
+                (value.d1[i] - expected.d1[i]).abs() < 1e-6,
+                "{k}: {value:?} vs {expected:?}"
+            );
+            for j in 0..2 {
+                assert!((value.d2[i][j] - expected.d2[i][j]).abs() < 1e-5);
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_fft_certifies_open_moment_domains_and_legacy_falls_back() {
+    use ql_levy::{
+        carr_madan_fft_levy_price_strip as legacy, lewis_levy_price_strip as lewis,
+        try_carr_madan_fft_levy_price_strip as checked,
+    };
+    let kou = KouJumpDiffusion {
+        sigma: 0.2,
+        lambda_j: 0.01,
+        p_up: 0.3,
+        eta1: 1.05,
+        eta2: 5.0,
+    };
+    assert_eq!(kou.exponential_moment_is_finite(1.05), Ok(Some(false)));
+    assert_eq!(kou.exponential_moment_is_finite(-5.0), Ok(Some(false)));
+    assert!(
+        checked(
+            &kou,
+            100.0,
+            &[100.0],
+            0.03,
+            0.0,
+            1.0,
+            OptionType::Call,
+            11,
+            1.5
+        )
+        .is_err()
+    );
+    assert!(
+        checked(
+            &kou,
+            100.0,
+            &[100.0],
+            0.03,
+            0.0,
+            1.0,
+            OptionType::Call,
+            11,
+            0.01
+        )
+        .unwrap()[0]
+            .is_finite()
+    );
+    let ks = [80.0, 100.0, 120.0];
+    assert_eq!(
+        legacy(&kou, 100.0, &ks, 0.03, 0.0, 1.0, OptionType::Call, 11, 1.5),
+        lewis(&kou, 100.0, &ks, 0.03, 0.0, 1.0, OptionType::Call, 2048)
+    );
+    let cg = CgmyProcess {
+        m: 1.5,
+        ..cgmy(0.7)
+    };
+    assert_eq!(cg.exponential_moment_is_finite(-cg.g), Ok(Some(false)));
+    assert!(checked(&cg, 100.0, &ks, 0.03, 0.0, 1.0, OptionType::Call, 11, 0.5).is_err());
+    let vg = VarianceGamma {
+        sigma: 1.0,
+        nu: 1.0,
+        theta: 0.0,
+    };
+    assert_eq!(vg.exponential_moment_is_finite(1.4), Ok(Some(true)));
+    assert_eq!(vg.exponential_moment_is_finite(1.5), Ok(Some(false)));
+    assert!(checked(&vg, 100.0, &ks, 0.03, 0.0, 1.0, OptionType::Call, 11, 0.5).is_err());
+    let merton = MertonJumpDiffusion {
+        sigma: 0.2,
+        lambda_j: 0.1,
+        mu_j: -0.1,
+        delta_j: 0.2,
+    };
+    assert_eq!(merton.exponential_moment_is_finite(1e6), Ok(Some(true)));
+    assert_eq!(
+        VarianceGamma { nu: 0.0, ..vg }.exponential_moment_is_finite(1e6),
+        Ok(Some(true))
+    );
+    assert!(
+        checked(
+            &merton,
+            100.0,
+            &ks,
+            0.03,
+            0.0,
+            1.0,
+            OptionType::Call,
+            11,
+            1.5
+        )
+        .is_ok()
+    );
+    for alpha in [0.0, -0.1, f64::NAN, f64::INFINITY] {
+        assert!(
+            checked(
+                &merton,
+                100.0,
+                &ks,
+                0.03,
+                0.0,
+                1.0,
+                OptionType::Call,
+                11,
+                alpha
+            )
+            .is_err()
+        );
+    }
+    let invalid = KouJumpDiffusion { eta1: 1.0, ..kou };
+    assert!(
+        checked(
+            &invalid,
+            100.0,
+            &ks,
+            0.03,
+            0.0,
+            1.0,
+            OptionType::Call,
+            11,
+            1.5
+        )
+        .is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(|| legacy(
+            &invalid,
+            100.0,
+            &ks,
+            0.03,
+            0.0,
+            1.0,
+            OptionType::Call,
+            11,
+            1.5
+        ))
+        .is_err()
+    );
+    // An old external implementer does not acquire an implicitly unbounded strip.
+    struct Unknown(MertonJumpDiffusion<f64>);
+    impl LevyModel<f64> for Unknown {
+        fn martingale_compensator(&self) -> f64 {
+            self.0.martingale_compensator()
+        }
+        fn char_exponent(&self, u: f64) -> (f64, f64) {
+            self.0.char_exponent(u)
+        }
+        fn char_exponent_shifted(&self, u: f64, beta: f64) -> (f64, f64) {
+            self.0.char_exponent_shifted(u, beta)
+        }
+        fn cumulants(&self, r: f64, q: f64, t: f64) -> (f64, f64, f64) {
+            self.0.cumulants(r, q, t)
+        }
+    }
+    let unknown = Unknown(merton);
+    assert_eq!(unknown.exponential_moment_is_finite(2.5), Ok(None));
+    assert!(
+        checked(
+            &unknown,
+            100.0,
+            &ks,
+            0.03,
+            0.0,
+            1.0,
+            OptionType::Call,
+            11,
+            1.5
+        )
+        .is_err()
+    );
+    assert_eq!(
+        legacy(
+            &unknown,
+            100.0,
+            &ks,
+            0.03,
+            0.0,
+            1.0,
+            OptionType::Call,
+            11,
+            1.5
+        ),
+        lewis(&unknown, 100.0, &ks, 0.03, 0.0, 1.0, OptionType::Call, 2048)
+    );
+}
+
+#[test]
+fn fft_lewis_fallback_retains_parameter_derivatives_near_stock_moment_boundary() {
+    fn price<T: Real>(eta: T) -> T {
+        let kou = KouJumpDiffusion {
+            sigma: T::from_f64(0.2),
+            lambda_j: T::from_f64(0.01),
+            p_up: T::from_f64(0.3),
+            eta1: eta,
+            eta2: T::from_f64(5.0),
+        };
+        ql_levy::carr_madan_fft_levy_price_strip(
+            &kou,
+            T::from_f64(100.0),
+            &[T::from_f64(100.0)],
+            T::from_f64(0.03),
+            T::zero(),
+            T::one(),
+            OptionType::Call,
+            12,
+            1.5,
+        )[0]
+    }
+    let ad = price(Dual2::<1>::variable(1.05, 0));
+    let h = 1e-5;
+    let (mid, up, dn) = (price(1.05), price(1.05 + h), price(1.05 - h));
+    assert!((ad.val - mid).abs() < 1e-12);
+    assert!((ad.d1[0] - (up - dn) / (2.0 * h)).abs() < 1e-5);
+    // A wider fourth-order stencil avoids cancellation of the quadrature sum.
+    let h2 = 1e-4;
+    let fd2 = (-price(1.05 + 2.0 * h2) + 16.0 * price(1.05 + h2) - 30.0 * mid
+        + 16.0 * price(1.05 - h2)
+        - price(1.05 - 2.0 * h2))
+        / (12.0 * h2 * h2);
+    assert!((ad.d2[0][0] - fd2).abs() < 1e-3, "{} vs {fd2}", ad.d2[0][0]);
+}
+
+fn merton_report<T: Real>(
+    m: MertonJumpDiffusion<T>,
+    expiry: T,
+) -> ql_levy::ContTankovMertonJumpDiffusionReport<T> {
+    ql_levy::evaluate_cont_tankov_merton_jump_diffusion(
+        &ql_levy::ContTankovMertonJumpDiffusionSpec {
+            spot_price: T::from_f64(100.0),
+            strike_price: T::from_f64(100.0),
+            risk_free_rate: T::from_f64(0.03),
+            dividend_yield: T::zero(),
+            diffusion_vol_sigma: m.sigma,
+            jump_intensity_lambda: m.lambda_j,
+            log_jump_mean_mu: m.mu_j,
+            log_jump_std_delta: m.delta_j,
+            maturity_years: expiry,
+        },
+    )
+}
+
+#[test]
+fn merton_centered_series_controls_cash_and_stock_tails_without_renormalizing() {
+    for lambda in [20.0, 1000.0] {
+        let identity = MertonJumpDiffusion {
+            sigma: 0.2,
+            lambda_j: lambda,
+            mu_j: 0.0,
+            delta_j: 0.0,
+        };
+        let bs = black_scholes_price(100.0, 100.0, 0.2, 1.0, 0.03, 0.0, true);
+        assert!(
+            (identity.merton_series_price(100.0, 100.0, 0.03, 0.0, 1.0, OptionType::Call, 2000)
+                - bs)
+                .abs()
+                < 1e-10
+        );
+        assert!((merton_report(identity, 1.0).merton_jump_diffusion_call - bs).abs() < 1e-10);
+        for (mu, delta) in [(-0.02, 0.03), (0.2, 0.1)] {
+            let m = MertonJumpDiffusion {
+                mu_j: mu,
+                delta_j: delta,
+                ..identity
+            };
+            let jump_drift = mu + delta * delta * 0.5;
+            let base_r = 0.03 - lambda * (jump_drift.exp() - 1.0);
+            let mut log_factorial = 0.0;
+            let mut reference = [0.0; 2];
+            // Independent full log-factorial sum (no mode recurrence or normalization).
+            for n in 0..2200 {
+                if n > 0 {
+                    log_factorial += (n as f64).ln();
+                }
+                let log_weight = -lambda + n as f64 * lambda.ln() - log_factorial;
+                let rn = base_r + n as f64 * jump_drift;
+                let sigma = (0.04 + n as f64 * delta * delta).sqrt();
+                for (i, is_call) in [true, false].into_iter().enumerate() {
+                    reference[i] += (log_weight + rn - 0.03).exp()
+                        * black_scholes_price(100.0, 100.0, sigma, 1.0, rn, 0.0, is_call);
+                }
+            }
+            for (i, kind) in [OptionType::Call, OptionType::Put].into_iter().enumerate() {
+                let value = m.merton_series_price(100.0, 100.0, 0.03, 0.0, 1.0, kind, 2000);
+                assert!(
+                    (value - reference[i]).abs() < 2e-8,
+                    "{lambda} {mu} {kind:?}: {value} vs {}",
+                    reference[i]
+                );
+            }
+            let report = merton_report(m, 1.0);
+            assert!((report.merton_jump_diffusion_call - reference[0]).abs() < 2e-8);
+            assert!((report.risk_neutral_jump_intensity - lambda * jump_drift.exp()).abs() < 1e-12);
+            assert!(
+                m.try_merton_series_price(100.0, 100.0, 0.03, 0.0, 1.0, OptionType::Call, 7)
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn merton_zero_intensity_and_large_intensity_preserve_second_order_jets() {
+    type D = Dual2<2>;
+    let m = MertonJumpDiffusion {
+        sigma: D::from_value(0.2),
+        lambda_j: D::variable(0.0, 0),
+        mu_j: D::variable(-0.1, 1),
+        delta_j: D::from_value(0.2),
+    };
+    let jump_drift = m.mu_j + m.delta_j * m.delta_j * 0.5;
+    let base_rate = D::from_value(0.03) - m.lambda_j * (jump_drift.exp() - 1.0);
+    let mut reference = D::zero();
+    let mut weight = (-m.lambda_j).exp();
+    for n in 0..3 {
+        let rn = base_rate + jump_drift * n as f64;
+        let sigma = (m.sigma * m.sigma + m.delta_j * m.delta_j * n as f64).sqrt();
+        reference += weight
+            * (rn - 0.03).exp()
+            * black_scholes_price(
+                D::from_value(100.0),
+                D::from_value(100.0),
+                sigma,
+                D::one(),
+                rn,
+                D::zero(),
+                true,
+            );
+        weight *= m.lambda_j / (n + 1) as f64;
+    }
+    let series = m.merton_series_price(
+        D::from_value(100.0),
+        D::from_value(100.0),
+        D::from_value(0.03),
+        D::zero(),
+        D::one(),
+        OptionType::Call,
+        40,
+    );
+    for price in [
+        series,
+        merton_report(m, D::one()).merton_jump_diffusion_call,
+    ] {
+        assert!((price.val - reference.val).abs() < 1e-12);
+        for i in 0..2 {
+            assert!((price.d1[i] - reference.d1[i]).abs() < 1e-11);
+            for j in 0..2 {
+                assert!((price.d2[i][j] - reference.d2[i][j]).abs() < 1e-10);
+            }
+        }
+    }
+    let expired = m.merton_series_price(
+        D::variable(105.0, 1),
+        D::from_value(100.0),
+        D::from_value(0.03),
+        D::zero(),
+        D::zero(),
+        OptionType::Call,
+        0,
+    );
+    assert_eq!(expired.val, 5.0);
+    assert_eq!(expired.d1, [0.0, 1.0]);
+    fn at<T: Real>(lambda: T) -> T {
+        merton_report(
+            MertonJumpDiffusion {
+                sigma: T::from_f64(0.2),
+                lambda_j: lambda,
+                mu_j: T::from_f64(-0.002),
+                delta_j: T::from_f64(0.01),
+            },
+            T::one(),
+        )
+        .merton_jump_diffusion_call
+    }
+    let ad = at(Dual2::<1>::variable(1000.0, 0));
+    let h = 0.1;
+    let (mid, up, dn) = (at(1000.0), at(1000.0 + h), at(1000.0 - h));
+    assert!((ad.d1[0] - (up - dn) / (2.0 * h)).abs() < 1e-8);
+    assert!((ad.d2[0][0] - (up - 2.0 * mid + dn) / (h * h)).abs() < 1e-8);
+}
+
+#[test]
+fn vg_shifted_zero_nu_retains_analytic_curvature_and_one_sided_limits() {
+    let sigma = 0.3_f64;
+    let theta = -0.2;
+    let u = 1.3;
+    let beta = 0.7;
+    let cr = -theta * beta + sigma * sigma * (u * u - beta * beta) * 0.5;
+    let ci = -u * (theta + sigma * sigma * beta);
+    let c2 = (cr * cr - ci * ci, 2.0 * cr * ci);
+    let c3 = (c2.0 * cr - c2.1 * ci, c2.0 * ci + c2.1 * cr);
+    let eval = |nu| VarianceGamma { sigma, theta, nu }.char_exponent_shifted(u, beta);
+    for nu in [0.0, 1e-12] {
+        let m = VarianceGamma {
+            sigma: Dual2::<1>::from_value(sigma),
+            theta: Dual2::from_value(theta),
+            nu: Dual2::variable(nu, 0),
+        };
+        let (re, im) = m.char_exponent_shifted(Dual2::from_value(u), Dual2::from_value(beta));
+        for (jet, c, square, cube) in [(re, cr, c2.0, c3.0), (im, ci, c2.1, c3.1)] {
+            assert!((jet.val + c - nu * square / 2.0).abs() < 1e-14);
+            assert!((jet.d1[0] - square / 2.0 + 2.0 * nu * cube / 3.0).abs() < 1e-14);
+            assert!((jet.d2[0][0] + 2.0 * cube / 3.0).abs() < 1e-14);
+        }
+    }
+    let h = 0.002;
+    let values = [eval(0.0), eval(h), eval(2.0 * h), eval(3.0 * h)];
+    for (v, square, cube) in [
+        (values.map(|z| z.0), c2.0, c3.0),
+        (values.map(|z| z.1), c2.1, c3.1),
+    ] {
+        assert!(((-3.0 * v[0] + 4.0 * v[1] - v[2]) / (2.0 * h) - square / 2.0).abs() < 1e-7);
+        assert!(
+            ((2.0 * v[0] - 5.0 * v[1] + 4.0 * v[2] - v[3]) / (h * h) + 2.0 * cube / 3.0).abs()
+                < 2e-6
+        );
+    }
+}

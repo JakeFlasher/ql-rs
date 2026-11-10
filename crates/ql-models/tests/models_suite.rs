@@ -492,3 +492,68 @@ mod cheyette_regressions {
         }
     }
 }
+
+#[test]
+fn andreasen_huge_validates_prior_and_preserves_zero_time_identity() {
+    use ql_ad::{Dual, Real};
+    use ql_models::{AndreasenHugeGridSpec, solve_andreasen_huge_step};
+    let spec = AndreasenHugeGridSpec {
+        forward: 100.0,
+        rate: 0.03,
+        dt: 0.0,
+        strike_min: 80.0,
+        strike_max: 120.0,
+        n_grid: 3,
+        local_vol_atm: 0.2,
+        local_vol_skew: 0.0,
+        local_vol_smile: 0.0,
+    };
+    let prior = [20.0, 11.0, 5.0, 2.0, 1.0];
+    let result = solve_andreasen_huge_step(&spec, Some(&prior));
+    assert_eq!(result.undiscounted_calls, prior);
+    assert_eq!(result.call_prices, prior);
+    let initial = solve_andreasen_huge_step(&spec, None);
+    assert_eq!(initial.call_prices, initial.undiscounted_calls);
+    for dt in [-1e-10, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(
+            std::panic::catch_unwind(|| solve_andreasen_huge_step(
+                &AndreasenHugeGridSpec { dt, ..spec },
+                Some(&prior)
+            ))
+            .is_err()
+        );
+    }
+    for len in [0, 3, 4, 6] {
+        let invalid = vec![0.0; len];
+        assert!(
+            std::panic::catch_unwind(|| solve_andreasen_huge_step(&spec, Some(&invalid))).is_err()
+        );
+    }
+    // At zero dt the values are unchanged, but the forward PDE time jet is not zero.
+    type D = Dual<1>;
+    let ad_spec = AndreasenHugeGridSpec {
+        forward: D::from_value(100.0),
+        rate: D::from_value(0.03),
+        dt: D::variable(0.0, 0),
+        strike_min: D::from_value(80.0),
+        strike_max: D::from_value(120.0),
+        n_grid: 5,
+        local_vol_atm: D::from_value(0.2),
+        local_vol_skew: D::zero(),
+        local_vol_smile: D::zero(),
+    };
+    let ad_prior = prior.map(D::from_value);
+    let ad = solve_andreasen_huge_step(&ad_spec, Some(&ad_prior));
+    for i in 0..5 {
+        let diffusion = if i == 0 || i == 4 {
+            0.0
+        } else {
+            0.5 * 0.04
+                * (80.0 + i as f64 * 10.0).powi(2)
+                * (prior[i + 1] - 2.0 * prior[i] + prior[i - 1])
+                / 100.0
+        };
+        assert_eq!(ad.call_prices[i].val, prior[i]);
+        assert!((ad.call_prices[i].d[0] - (diffusion - 0.03 * prior[i])).abs() < 1e-12);
+    }
+}

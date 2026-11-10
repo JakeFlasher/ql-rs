@@ -31,6 +31,12 @@ impl<T: Real> KouJumpDiffusion<T> {
     }
 }
 impl<T: Real> LevyModel<T> for KouJumpDiffusion<T> {
+    fn exponential_moment_is_finite(&self, beta: f64) -> Result<Option<bool>, &'static str> {
+        self.validate_martingale_domain()?;
+        Ok(Some(
+            beta.is_finite() && beta > -self.eta2.val() && beta < self.eta1.val(),
+        ))
+    }
     fn martingale_compensator(&self) -> T {
         self.validate_martingale_domain()
             .expect("invalid Kou martingale domain");

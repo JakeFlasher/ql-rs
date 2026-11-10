@@ -7,6 +7,8 @@
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ConvertibleBookError {
+    #[error("convertible netting-set XVA: {0}")]
+    Xva(#[from] crate::AscotXvaError),
     #[error("convertible book is empty")]
     EmptyBook,
     #[error("invalid convertible position {index}: {message}")]
@@ -695,4 +697,34 @@ pub fn evaluate_resolved_convertible_book_with_frontier(
         frontier,
         calibration,
     })
+}
+
+/// Validate one-to-one book units and delegate without re-resolving or repricing the book.
+pub fn evaluate_convertible_book_netting_set_xva(
+    positions: &[ResolvedConvertiblePosition<'_>],
+    trades: &[crate::ConvertibleNettingSetTradeSpec<'_>],
+    config: &crate::ConvertibleNettingSetXvaConfig<'_>,
+) -> Result<crate::ConvertibleNettingSetXvaReport, ConvertibleBookError> {
+    if positions.is_empty() {
+        return Err(ConvertibleBookError::EmptyBook);
+    }
+    if positions.len() != trades.len() {
+        return Err(ConvertibleBookError::InvalidPosition {
+            index: positions.len().min(trades.len()),
+            message: "book/netting trade counts differ".into(),
+        });
+    }
+    for (index, (p, t)) in positions.iter().zip(trades).enumerate() {
+        if p.contract != t.prepared.contract()
+            || p.market != t.prepared.market()
+            || !p.signed_face_notional.is_finite()
+            || p.signed_face_notional != t.signed_face_notional
+        {
+            return Err(ConvertibleBookError::InvalidPosition {
+                index,
+                message: "book/netting contract, market or signed face mismatch".into(),
+            });
+        }
+    }
+    Ok(crate::evaluate_convertible_netting_set_xva(trades, config)?)
 }

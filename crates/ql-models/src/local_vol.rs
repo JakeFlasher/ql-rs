@@ -54,9 +54,14 @@ impl DupireLocalVol {
         let w = f(expiry, log_moneyness);
         let w_up = f(expiry, log_moneyness + T::from_f64(h));
         let w_dn = f(expiry, log_moneyness - T::from_f64(h));
-        let wt = (f(expiry + T::from_f64(h), log_moneyness)
-            - f(expiry - T::from_f64(h), log_moneyness))
-            / (2. * h);
+        let wt = if expiry.val() <= h {
+            (-w * 3.0 + f(expiry + T::from_f64(h), log_moneyness) * 4.0
+                - f(expiry + T::from_f64(2.0 * h), log_moneyness))
+                / (2.0 * h)
+        } else {
+            (f(expiry + T::from_f64(h), log_moneyness) - f(expiry - T::from_f64(h), log_moneyness))
+                / (2.0 * h)
+        };
         let wy = (w_up - w_dn) / (2. * h);
         let wyy = (w_up - T::from_f64(2.) * w + w_dn) / (h * h);
         dupire_local_vol_from_total_variance_derivatives(w, wt, log_moneyness, wy, wyy)
@@ -91,10 +96,21 @@ pub fn solve_andreasen_huge_step<T: Real>(
     prior_undiscounted_calls: Option<&[T]>,
 ) -> AndreasenHugeSliceResult<T> {
     let g = spec.n_grid.max(5);
+    assert!(
+        spec.dt.val().is_finite() && spec.dt.val() >= 0.0,
+        "Andreasen-Huge dt must be finite and nonnegative"
+    );
+    if let Some(prior) = prior_undiscounted_calls {
+        assert_eq!(
+            prior.len(),
+            g,
+            "Andreasen-Huge prior must match the effective grid"
+        );
+    }
     let dk = (spec.strike_max - spec.strike_min) / (g as f64 - 1.0);
     let dk_safe = dk.max_val(T::from_f64(1e-8));
     let fwd_safe = spec.forward.max_val(T::from_f64(1e-8));
-    let dt_safe = spec.dt.max_val(T::from_f64(1e-8));
+    let dt_safe = spec.dt;
     let eps = T::from_f64(1e-8);
     let dt_over_2dk2 = dt_safe / (dk_safe * dk_safe * 2.0);
     let inv_dk2 = T::one() / (dk_safe * dk_safe);
@@ -111,7 +127,7 @@ pub fn solve_andreasen_huge_step<T: Real>(
             + spec.local_vol_smile * m_i * m_i * 0.5)
             .max_val(T::from_f64(0.01));
         local_vols.push(lv);
-        if let Some(prev) = prior_undiscounted_calls.filter(|p| p.len() == g) {
+        if let Some(prev) = prior_undiscounted_calls {
             rhs.push(prev[i]);
         } else {
             let diff = spec.forward - k_i;

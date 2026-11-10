@@ -1408,6 +1408,32 @@ fn apply_exercise(
     v
 }
 
+pub(crate) fn interval_borrow_rate(
+    market: &ConvertibleMarketSnapshot,
+    left: f64,
+    right: f64,
+) -> Result<f64, CbError> {
+    let rate = market.average_borrow_rate(left, right);
+    if !rate.is_finite() {
+        return Err(CbMarketError::OutOfDomain.into());
+    }
+    Ok(rate)
+}
+
+pub(crate) fn legal_reset_tick(raw: f64, decimals: u8) -> Result<f64, CbError> {
+    let scale = 10.0_f64.powi(i32::from(decimals));
+    let ticks = raw * scale;
+    finite(&[scale, ticks])?;
+    let nearest = ticks.round();
+    let projected = if (ticks - nearest).abs() <= 8.0 * f64::EPSILON * ticks.abs().max(1.0) {
+        nearest
+    } else {
+        ticks.ceil()
+    } / scale;
+    finite(&[projected])?;
+    Ok(projected)
+}
+
 fn reset_floor(
     config: &BpsResetTrapConfig,
     constrained: bool,
@@ -1415,7 +1441,7 @@ fn reset_floor(
     point: &Point,
     spot: f64,
     rule: Option<&ResetRule>,
-) -> f64 {
+) -> Result<f64, CbError> {
     let legal = rule.and_then(|r| r.statutory_floor);
     let mut floor = config
         .share_par_value
@@ -1433,14 +1459,17 @@ fn reset_floor(
         floor = floor.max(bps);
     }
     if let Some(rule) = rule {
-        floor = floor.max(rule.lower_bound).max(
+        floor = floor.max(rule.reset_price).max(rule.lower_bound).max(
             rule.floor_ratio.unwrap_or(0.0) * grid.contract.spec.spec.conversion.initial_price,
         );
         if let Some(legal) = rule.statutory_floor {
             floor = floor.max(legal.par_floor.unwrap_or(0.0));
         }
     }
-    floor
+    legal_reset_tick(
+        floor,
+        grid.contract.spec.spec.conversion_settlement.price_decimals,
+    )
 }
 
 fn apply_resets(
@@ -1490,8 +1519,7 @@ fn apply_resets(
                                 invalid("resolved reset is missing its prospectus terms")
                             })?;
                             (
-                                reset_floor(config, constrained, grid, point, spot, Some(rule))
-                                    .max(rule.reset_price),
+                                reset_floor(config, constrained, grid, point, spot, Some(rule))?,
                                 rule.upper_bound.unwrap_or(strike).min(strike),
                                 point.principal * config.issuer_reset_cost_bps / 10_000.0,
                             )
@@ -1522,7 +1550,19 @@ fn apply_resets(
                             for k in strikes.partition_point(|x| *x < lower)
                                 ..strikes.partition_point(|x| *x <= upper)
                             {
-                                reset = reset.max(before[layout.index(k, counter, s, lock)]);
+                                let candidate = legal_reset_tick(
+                                    strikes[k],
+                                    grid.contract.spec.spec.conversion_settlement.price_decimals,
+                                )?;
+                                if candidate <= upper && candidate < strike {
+                                    reset = reset.max(layout.sample(
+                                        before,
+                                        scenario.axis.bracket(candidate),
+                                        counter,
+                                        spot_index,
+                                        lock,
+                                    ));
+                                }
                             }
                             if reset.total() > before[index].total() + hurdle {
                                 values[index] = reset;
@@ -1591,7 +1631,8 @@ fn rollback(
             let discount =
                 grid.market.discount_factor(future.time) / grid.market.discount_factor(point.time);
             let r = -discount.ln() / dt;
-            let carry = r - grid.market.borrow_rate((point.time + future.time) / 2.0)?;
+            let borrow = interval_borrow_rate(grid.market, point.time, future.time)?;
+            let carry = r - borrow;
             let survival = grid.market.survival_probability(future.time)
                 / grid.market.survival_probability(point.time);
             let cash_discount = discount * survival.powf(1.0 - recovery);
@@ -1946,7 +1987,8 @@ pub fn price_cb_with_daily_price_limits(
     let (up, down) = if let Some(next) = grid.points.get(1) {
         let dt = next.time;
         let r = -(market.discount_factor(dt) / market.discount_factor(0.0)).ln() / dt;
-        let step = config.one_step_transition(r, market.borrow_rate(dt / 2.0)?, grid.sigma, dt)?;
+        let borrow = interval_borrow_rate(market, 0.0, dt)?;
+        let step = config.one_step_transition(r, borrow, grid.sigma, dt)?;
         (step.limit_up_probability, step.limit_down_probability)
     } else {
         (0.0, 0.0)
@@ -2008,15 +2050,26 @@ pub fn evaluate_cb_bps_reset_trap(
     scenario.reset = ResetMode::Bps(config, true);
     let constrained = rollback(&grid, &scenario, 9)?.total();
     let point = &grid.points[0];
-    let floor = contract
+    let mut floor = reset_floor(config, true, &grid, point, market.spot, None)?;
+    let mut rules = contract
         .spec
         .spec
         .resets
         .iter()
-        .filter(|rule| rule.effective_date >= contract.valuation_date)
-        .map(|rule| reset_floor(config, true, &grid, point, market.spot, Some(rule)))
-        .reduce(f64::max)
-        .unwrap_or_else(|| reset_floor(config, true, &grid, point, market.spot, None));
+        .filter(|rule| rule.effective_date >= contract.valuation_date);
+    if let Some(rule) = rules.next() {
+        floor = reset_floor(config, true, &grid, point, market.spot, Some(rule))?;
+        for rule in rules {
+            floor = floor.max(reset_floor(
+                config,
+                true,
+                &grid,
+                point,
+                market.spot,
+                Some(rule),
+            )?);
+        }
+    }
     let put = contract
         .events_on(contract.valuation_date)
         .iter()
@@ -2245,6 +2298,17 @@ impl<'a> MicroGrid<'a> {
             return Err(CbError::NonFiniteResult);
         }
         Ok(d)
+    }
+
+    fn cash_discount(&self, left: f64, right: f64, rate: Option<f64>) -> Result<f64, CbError> {
+        let Some(rate) = rate else {
+            return self.discount(left, right);
+        };
+        let discount = (rate * (left - right)).exp();
+        if !discount.is_finite() || discount <= 0.0 {
+            return Err(CbError::NonFiniteResult);
+        }
+        Ok(discount)
     }
 
     fn survival(&self, left: f64, right: f64, extra_hazard: f64) -> Result<f64, CbError> {
@@ -2537,13 +2601,22 @@ impl PledgeTree<'_, '_> {
                     .is_some_and(|deadline| point.session >= deadline)
                 {
                     if collateral + 1e-12 * claim < self.config.maintenance_ratio_trigger * claim {
-                        let recovery = self.recovery(state, point.time, spot, claim);
+                        // Liquidation enforces the contractual recovery claim;
+                        // maintenance and cure above retain principal + accrued.
+                        let default_claim = contract
+                            .outstanding_principal_after_events_at(point.time)
+                            + if contract.spec.spec.default_terms.accrued_coupon {
+                                self.grid.accrued(point.time, false)
+                            } else {
+                                0.0
+                            };
+                        let recovery = self.recovery(state, point.time, spot, default_claim);
                         return Ok(PledgeValue {
                             price: recovery + distribution + event_cash,
                             transfers: transfer,
                             breach: 1.0,
                             recovery,
-                            claim,
+                            claim: default_claim,
                         });
                     }
                     state.deadline = None;
@@ -2565,7 +2638,11 @@ impl PledgeTree<'_, '_> {
                 self.grid
                     .survival(point.time, next.time, self.config.sponsor_hazard_rate)?;
             let default_claim = contract.outstanding_principal_after_events_at(point.time)
-                + self.grid.accrued(next.time, true);
+                + if contract.spec.spec.default_terms.accrued_coupon {
+                    self.grid.accrued(next.time, true)
+                } else {
+                    0.0
+                };
             finite(&[default_claim])?;
             // Compensate the discrete step-end default jump: the survival/default
             // stock mixture, not just the survivor stock, has the quoted forward.
@@ -2818,6 +2895,7 @@ struct NoticeTree<'a, 'b> {
     cash: f64,
     lag: usize,
     impact: f64,
+    cash_rate: Option<f64>,
     nodes: usize,
 }
 
@@ -2834,6 +2912,7 @@ impl NoticeTree<'_, '_> {
         // unsecured recovery of that receivable at delivery (independent credit).
         Ok(parity
             * (-self.grid.borrow_integral(time, t)?).exp()
+            * (self.grid.cash_discount(time, t, self.cash_rate)? / self.grid.discount(time, t)?)
             * (survival + self.grid.recovery() * (1.0 - survival))
             * (1.0 - self.impact))
     }
@@ -2883,7 +2962,9 @@ impl NoticeTree<'_, '_> {
             hold.cash = 1.0;
         } else {
             let next = self.grid.points[step + 1];
-            let discount = self.grid.discount(point.time, next.time)?;
+            let discount = self
+                .grid
+                .cash_discount(point.time, next.time, self.cash_rate)?;
             let survival = self.grid.survival(point.time, next.time, 0.0)?;
             for (s, p) in self.grid.branches(step, spot)? {
                 let child = self.value(step + 1, s, strike)?;
@@ -2901,9 +2982,9 @@ impl NoticeTree<'_, '_> {
                 && contract.calendar.is_business_day(date)?
                 && contract.conversion_is_available(date)
             {
-                let parity =
-                    spot * contract.state.conversion_ratio * contract.state.conversion_price
-                        / strike;
+                let parity = contract.state.conversion_ratio
+                    * (contract.state.conversion_price / strike)
+                    * spot;
                 let accrued = if contract.spec.spec.conversion.accrued_interest
                     || contract
                         .spec
@@ -2970,6 +3051,20 @@ pub fn evaluate_cb_redemption_notice_window(
     market: &ConvertibleMarketSnapshot,
     config: &RedemptionNoticeWindowConfig,
 ) -> Result<RedemptionNoticeWindowReport, CbError> {
+    notice_window_with_cash_rate(contract, market, config, None)
+}
+
+// Same stock/default law, but cash discounted at the execution account rate.
+// This lets the tail analyzer compare all action cashflows on one funded basis.
+pub(crate) fn notice_window_with_cash_rate(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &RedemptionNoticeWindowConfig,
+    cash_rate: Option<f64>,
+) -> Result<RedemptionNoticeWindowReport, CbError> {
+    if cash_rate.is_some_and(|rate| !rate.is_finite()) {
+        return Err(CbError::NonFiniteResult);
+    }
     let sessions = config
         .notice_conversion_sessions
         .checked_add(config.payment_settlement_sessions)
@@ -3077,6 +3172,17 @@ pub fn evaluate_cb_redemption_notice_window(
                 .into(),
         ));
     }
+    let root_strike = contract.events_on(contract.valuation_date).iter().fold(
+        contract.state.conversion_price,
+        |strike, event| match event.kind {
+            EventKind::Reset {
+                price,
+                trigger: None,
+                ..
+            } => strike.min(price),
+            _ => strike,
+        },
+    );
     let run = |lag, impact| {
         NoticeTree {
             grid: &grid,
@@ -3084,9 +3190,10 @@ pub fn evaluate_cb_redemption_notice_window(
             cash,
             lag,
             impact,
+            cash_rate,
             nodes: 0,
         }
-        .value(0, market.spot, contract.state.conversion_price)
+        .value(0, market.spot, root_strike)
     };
     let immediate = run(0, 0.0)?;
     let lagged = run(config.t1_delivery_lag_sessions, 0.0)?;
@@ -3096,9 +3203,12 @@ pub fn evaluate_cb_redemption_notice_window(
     )?;
     let t = (last_conversion - contract.valuation_date) as f64 / 365.0;
     let payment = (end - contract.valuation_date) as f64 / 365.0;
-    let bond = cash * grid.discount(0.0, payment)?;
-    let prepaid =
-        contract.state.conversion_ratio * market.spot * (-grid.borrow_integral(0.0, t)?).exp();
+    let bond = cash * grid.cash_discount(0.0, payment, cash_rate)?;
+    let prepaid = contract.state.conversion_ratio
+        * (contract.state.conversion_price / root_strike)
+        * market.spot
+        * (-grid.borrow_integral(0.0, t)?).exp()
+        * (grid.cash_discount(0.0, t, cash_rate)? / grid.discount(0.0, t)?);
     let sd = grid.sigma * t.sqrt();
     let option = if sd == 0.0 {
         (prepaid - bond).max(0.0)

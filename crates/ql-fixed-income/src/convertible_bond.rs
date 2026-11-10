@@ -19,6 +19,7 @@ pub struct ConvertibleBondSpec<T: Real> {
 /// TF lattice with clean call/put strikes; conversion forfeits the current coupon.
 /// Refines inadmissible CRR grids; panics if more than 4096 steps are required.
 pub fn price_convertible_bond_tf<T: Real>(s: &ConvertibleBondSpec<T>, steps: usize) -> (T, T) {
+    validate_coupon_times(&s.coupon_times, s.maturity);
     if s.maturity.val() == 0.0 {
         let [value, cash] = tf_redemption(s.conversion_ratio * s.spot, s.face_value);
         return (value, cash);

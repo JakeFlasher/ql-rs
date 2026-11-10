@@ -400,6 +400,7 @@ impl<'a> Model<'a> {
         spot: Jet,
         date: Option<Date>,
         conversion_date: Date,
+        available: bool,
         rf: f64,
         borrow: f64,
         hazard: f64,
@@ -415,7 +416,6 @@ impl<'a> Model<'a> {
         let before = conversion_terms_at(contract, Some(conversion_date), date.is_none());
         let after = conversion_terms_at(contract, Some(conversion_date), true);
         let ratio = self.diluted(c(after.1)).val;
-        let available = contract.conversion_is_available(conversion_date);
         let events = date.map_or(&[][..], |d| contract.events_on(d));
         let winner = date.and_then(|d| {
             exercise_winner(contract, d, spot.val, after.0, config.future_trigger_mode)
@@ -528,7 +528,14 @@ impl<'a> Model<'a> {
                     bond = recovery;
                 }
                 EventKind::MandatoryConversion => {
-                    value = self.mandatory(spot, after.1);
+                    value = self.mandatory(
+                        if terminal {
+                            terminal_spot(contract, self.market, date, spot)
+                        } else {
+                            spot
+                        },
+                        after.1,
+                    );
                     bond = c(0.0);
                 }
                 EventKind::Dividend => {
@@ -671,9 +678,10 @@ impl Tangents {
         };
         for (i, s) in spots.iter().enumerate() {
             let spot = model.spot(*s);
-            let conversion = spot * model.diluted(c(ratio));
+            let ex_spot = terminal_spot(model.contract, model.market, date, spot);
+            let conversion = ex_spot * model.diluted(c(ratio));
             let (value, bond) = if model.config.mandatory_terms.is_some() {
-                (model.mandatory(spot, ratio) + coupon, c(0.0))
+                (model.mandatory(ex_spot, ratio) + coupon, c(0.0))
             } else {
                 let value = if available {
                     conversion.max_val(c(cash))
@@ -691,12 +699,30 @@ impl Tangents {
                     spot,
                     date,
                     date.unwrap_or(model.contract.spec.spec.maturity_date),
+                    available,
                     rf,
                     borrow,
                     hazard,
                     true,
                     0.0,
                 )?
+            };
+            let (value, bond) = if model.config.mandatory_terms.is_none()
+                && available
+                && !date.is_some_and(|d| {
+                    model.contract.events_on(d).iter().any(|e| {
+                        matches!(e.kind, EventKind::MandatoryConversion | EventKind::Default)
+                    })
+                }) {
+                let before =
+                    spot * model.diluted(c(conversion_terms_at(model.contract, date, false).1));
+                if before.val > value.val {
+                    (before, c(0.0))
+                } else {
+                    (value, bond)
+                }
+            } else {
+                (value, bond)
             };
             result.values[i] = value.d;
             result.bonds[i] = BOND_LANES.map(|j| bond.d[j]);
@@ -972,7 +998,21 @@ impl Tangents {
         self.old_v.copy_from_slice(&self.values);
         self.old_b.copy_from_slice(&self.bonds);
         for i in 0..spots.len() {
-            let target = target(model.spot(spots[i]));
+            let target = target(model.spot(spots[i])).max_val(c(0.0));
+            if target.val < spots[0] {
+                let weight = target / model.spot(spots[0]);
+                for j in 0..5 {
+                    let zero_d = BOND_LANES
+                        .iter()
+                        .position(|lane| *lane == j)
+                        .map_or(0.0, |lane| self.old_b[0][lane]);
+                    self.values[i][j] = (1.0 - weight.val) * zero_d
+                        + weight.val * self.old_v[0][j]
+                        + weight.d[j] * (values[0] - bonds[0]);
+                }
+                self.bonds[i] = self.old_b[0];
+                continue;
+            }
             let (lower, upper) = interpolation_indices(spots, target.val);
             if lower == upper {
                 self.values[i] = self.old_v[lower];
@@ -1002,6 +1042,7 @@ impl Tangents {
         bonds: &[f64],
         date: Option<Date>,
         conversion_date: Date,
+        available: bool,
         rf: f64,
         borrow: f64,
         hazard: f64,
@@ -1022,6 +1063,7 @@ impl Tangents {
                 model.spot(spots[i]),
                 date,
                 conversion_date,
+                available,
                 rf,
                 borrow,
                 hazard,

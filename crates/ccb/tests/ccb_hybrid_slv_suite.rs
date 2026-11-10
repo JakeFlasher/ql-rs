@@ -2173,6 +2173,18 @@ fn w5_surface_collapsed_factors_and_exact_conversion_obstacle_are_not_smoothed()
             HybridCbEventSide::PostEvent,
         )
         .unwrap();
+    assert_close(
+        surface
+            .eval_values_at_horizon(
+                point,
+                slice.value.event_state_key(),
+                HybridCbEventSide::PostEvent,
+            )
+            .unwrap()
+            .0,
+        110.0,
+        1e-10,
+    );
     assert_close(e.value.value, 110.0, 1e-10);
     assert_eq!(e.value.delta, 1.0);
     assert_eq!(e.value.gamma, 0.0);
@@ -2396,5 +2408,213 @@ fn w5_surface_rejects_unidentified_rectangles_in_singular_joint_factor_clouds() 
     let result = fit_hybrid_cb_chebyshev_surface(&p, &request);
     assert!(
         matches!(result,Err(CbPricingError::InvalidRequest(message)) if message.contains("joint factor cloud's rank"))
+    );
+}
+
+#[test]
+fn w6_value_only_queries_bind_complete_financial_provenance() {
+    use ccb::hybrid_amc::*;
+    let c = simple_contract(false);
+    let m = market(Some(0.04));
+    let model = HwHazardCbModel::default();
+    let cfg = config(256);
+    let p = prepare_hybrid_cb_model(&c, &m, &model, &cfg).unwrap();
+    let root = HybridCbConditionalState {
+        horizon_time: 0.0,
+        log_spot: m.spot.ln(),
+        rate_z: 0.0,
+        hazard_y: 0.0,
+    };
+    let request = HybridCbSurfaceRequest {
+        horizons: vec![HybridCbHorizonRequest {
+            horizon_time: 0.0,
+            bounds: [(root.log_spot, root.log_spot), (0.0, 0.0), (0.0, 0.0)],
+            degrees: [0; 3],
+        }],
+        config: cfg,
+    };
+    let s = fit_hybrid_cb_chebyshev_surface(&p, &request).unwrap();
+    let key = c.event_state_key(&c.calendar);
+    let old = s.eval(root, &key, HybridCbEventSide::PostEvent).unwrap();
+    let new = s
+        .eval_values_at_horizon(root, &key, HybridCbEventSide::PostEvent)
+        .unwrap();
+    assert_eq!(new, (old.value.value, old.floor.value));
+    assert!(
+        s.eval_values_at_horizon(root, &key, HybridCbEventSide::PreEvent)
+            .is_err()
+    );
+    s.validate_prepared_model(&p).unwrap();
+    for field in 0..7 {
+        let mut changed = m.clone();
+        let mut changed_model = model;
+        match field {
+            0 => changed.spot += 1.0,
+            1 => changed.credit_recovery = Some(0.7),
+            2 => changed.equity_surface.as_mut().unwrap().flat_volatility += 0.01,
+            3 => changed.discount_curve.discounts[0] *= 0.99,
+            4 => changed.credit_curve.as_mut().unwrap().hazard_rates[0] += 0.01,
+            5 => changed_model.hazard_mean_reversion += 0.1,
+            _ => {
+                changed.borrow_curve = Some(ccb::CurveSnapshot {
+                    times: vec![0.0, 2.0],
+                    values: vec![0.0; 2],
+                    extrapolation: CurveExtrapolation::FlatForward,
+                })
+            }
+        }
+        let p2 = prepare_hybrid_cb_model(&c, &changed, &changed_model, &cfg).unwrap();
+        assert!(s.validate_prepared_model(&p2).is_err(), "field {field}");
+    }
+    let mut shifted = m.clone();
+    shifted.discount_curve.reference_date = shifted.valuation_date.add_days(1);
+    if let Ok(p2) = prepare_hybrid_cb_model(&c, &shifted, &model, &cfg) {
+        assert!(s.validate_prepared_model(&p2).is_err());
+    }
+    let mut tiny = m.clone();
+    tiny.spot += 1e-13;
+    let p2 = prepare_hybrid_cb_model(&c, &tiny, &model, &cfg).unwrap();
+    s.validate_prepared_model(&p2).unwrap();
+    assert_eq!(s.diagnostics().conditional_amc_calls, 0);
+}
+
+#[test]
+fn w6_joint_sampler_matches_integral_covariances_and_shared_cox_threshold() {
+    use ccb::hybrid_amc::*;
+    let c = simple_contract(false);
+    let m = market(Some(0.2));
+    let model = HwHazardCbModel {
+        rate_volatility: 0.03,
+        hazard_log_volatility: 0.4,
+        rate_mean_reversion: 0.1,
+        hazard_mean_reversion: 0.8,
+        equity_rate_correlation: 0.3,
+        equity_hazard_correlation: 0.12,
+        rate_hazard_correlation: 0.4,
+        ..Default::default()
+    };
+    let p = prepare_hybrid_cb_model(&c, &m, &model, &config(512)).unwrap();
+    let h = p.times()[1];
+    let sampler = HybridCbJointSampler::new(
+        &[0.0, h],
+        &[1.0],
+        vec![HybridCbJointIssuer {
+            prepared: &p,
+            loadings: vec![0.4],
+        }],
+        vec![
+            HybridCbJointEquity {
+                prepared: &p,
+                issuer_index: 0,
+                loadings: vec![0.3],
+            },
+            HybridCbJointEquity {
+                prepared: &p,
+                issuer_index: 0,
+                loadings: vec![0.3],
+            },
+        ],
+        HybridCbJointCounterparty {
+            base_hazard: 0.3,
+            mean_reversion: 0.6,
+            log_volatility: 0.2,
+            loadings: vec![0.5],
+        },
+        88,
+    )
+    .unwrap();
+    let target = hw_gaussian_step(0.1, 0.03, 0.8, 0.4, 0.3, 0.12, 0.4, h, 0.0, 0.0)
+        .unwrap()
+        .covariance;
+    let shift = hw_discount_shift(&model, &m, 0.0, h).unwrap();
+    let mut sum = [0.0; 4];
+    let mut squares = [[0.0; 4]; 4];
+    let count = 12000;
+    for path in 0..count {
+        let points = sampler.sample_path(990, path).unwrap();
+        let end = &points[1];
+        let state = end.equity_states[0];
+        let iz = -end.discount.ln() - shift;
+        let mass = 0.5 * h * p.survival_scales()[0] * (1.0 + state.hazard_y.exp());
+        if end.issuer_defaulted[0] {
+            continue;
+        }
+        let ws =
+            (state.log_spot - m.spot.ln() - shift - iz + 0.5 * 0.2_f64.powi(2) * h - mass) / 0.2;
+        let x = [state.rate_z, iz, state.hazard_y, ws];
+        for i in 0..4 {
+            sum[i] += x[i] / count as f64;
+            for j in 0..4 {
+                squares[i][j] += x[i] * x[j] / count as f64;
+            }
+        }
+    }
+    for i in 0..4 {
+        for j in 0..4 {
+            assert!(
+                (squares[i][j] - sum[i] * sum[j] - target[i][j]).abs()
+                    < 0.055 * (target[i][i] * target[j][j]).sqrt(),
+                "cov {i} {j}"
+            );
+        }
+    }
+}
+
+#[test]
+fn w6_joint_counterparty_log_ou_is_calibrated_to_survival_not_mean_intensity() {
+    use ccb::hybrid_amc::*;
+    let c = simple_contract(false);
+    let mut m = market(None);
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.0;
+    let model = HwHazardCbModel {
+        rate_volatility: 0.0,
+        hazard_log_volatility: 0.0,
+        ..Default::default()
+    };
+    let p = prepare_hybrid_cb_model(&c, &m, &model, &config(256)).unwrap();
+    let sampler = HybridCbJointSampler::new(
+        p.times(),
+        &[],
+        vec![HybridCbJointIssuer {
+            prepared: &p,
+            loadings: vec![],
+        }],
+        vec![HybridCbJointEquity {
+            prepared: &p,
+            issuer_index: 0,
+            loadings: vec![],
+        }],
+        HybridCbJointCounterparty {
+            base_hazard: 1.0,
+            mean_reversion: 0.3,
+            log_volatility: 0.8,
+            loadings: vec![],
+        },
+        15,
+    )
+    .unwrap();
+    let mut pairs = Vec::new();
+    for pair in 0..1024 {
+        let mut q = 0.0;
+        for leg in 0..2 {
+            let path = sampler.sample_path(71, 2 * pair + leg).unwrap();
+            q += 0.5
+                * (-path
+                    .iter()
+                    .map(|p| p.counterparty_hazard_integral)
+                    .sum::<f64>())
+                .exp();
+        }
+        pairs.push(q);
+    }
+    let mean = pairs.iter().sum::<f64>() / pairs.len() as f64;
+    let se = (pairs.iter().map(|x| (x - mean).powi(2)).sum::<f64>()
+        / (pairs.len() * (pairs.len() - 1)) as f64)
+        .sqrt();
+    let expected = (-p.times().last().unwrap()).exp();
+    // Independent calibration and evaluation use equal pair budgets.
+    assert!(
+        (mean - expected).abs() < 5.0 * 2.0_f64.sqrt() * se,
+        "survival {mean} versus {expected}, SE {se}"
     );
 }

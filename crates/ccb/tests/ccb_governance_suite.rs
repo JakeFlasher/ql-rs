@@ -1712,3 +1712,911 @@ fn endogenous_stochastic_equilibrium_matches_the_same_chain_and_is_bounded() {
         Err(CbError::UnsupportedClause(_))
     ));
 }
+
+fn policy_config(grid: CbConstrainedHedgeGridConfig, locate: f64) -> T0T1PolicyConfig {
+    let steps = grid.horizon_sessions * grid.periods_per_session;
+    let dt = 1.0 / grid.trading_sessions_per_year as f64 / grid.periods_per_session as f64;
+    let jump = grid.annual_stock_volatility * dt.sqrt();
+    let node_inputs = (0..=steps)
+        .map(|step| {
+            (0..=step)
+                .map(|i| {
+                    let spot = grid.initial_stock_price
+                        * if jump == 0.0 {
+                            (grid.annual_stock_drift * dt * step as f64).exp()
+                        } else {
+                            (jump * (2 * i as i32 - step as i32) as f64).exp()
+                        };
+                    T0T1NodeInput {
+                        cb_dirty_price: if step == steps {
+                            grid.terminal_cb_redemption
+                                .max(grid.terminal_conversion_ratio * spot)
+                        } else {
+                            100.0
+                        },
+                        cb_delta: 7.0,
+                        cb_gamma: 0.4,
+                        locate_capacity_shares: locate,
+                        ..Default::default()
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    T0T1PolicyConfig {
+        grid,
+        cb_trade_sizes: vec![0.0],
+        node_inputs,
+    }
+}
+
+fn policy_tape(config: &T0T1PolicyConfig, path: usize) -> (Vec<CbHedgeSessionBar>, f64) {
+    let grid = &config.grid;
+    let steps = grid.horizon_sessions * grid.periods_per_session;
+    let dt = 1.0 / grid.trading_sessions_per_year as f64 / grid.periods_per_session as f64;
+    let jump = grid.annual_stock_volatility * dt.sqrt();
+    let up = jump.exp();
+    let p = if jump == 0.0 {
+        1.0
+    } else {
+        ((grid.annual_stock_drift * dt).exp() - 1.0 / up) / (up - 1.0 / up)
+    };
+    let mut tape = Vec::new();
+    let mut node = 0_i32;
+    let mut probability = 1.0;
+    for step in 0..=steps {
+        if step > 0 && jump != 0.0 {
+            if path & (1 << (step - 1)) == 0 {
+                node -= 1;
+                probability *= 1.0 - p;
+            } else {
+                node += 1;
+                probability *= p;
+            }
+        }
+        let index = if jump == 0.0 {
+            0
+        } else {
+            ((node + step as i32) / 2) as usize
+        };
+        tape.push(CbHedgeSessionBar {
+            step,
+            session_index: step / grid.periods_per_session,
+            stock_price: grid.initial_stock_price
+                * if jump == 0.0 {
+                    (grid.annual_stock_drift * dt * step as f64).exp()
+                } else {
+                    (jump * f64::from(node)).exp()
+                },
+            node: config.node_inputs[step][index],
+        });
+    }
+    (tape, probability)
+}
+
+fn reconcile_policy(report: &T0T1OptimalReplayReport, initial: f64) {
+    close(
+        report.delta_hedge_pnl
+            + report.gamma_scalping_pnl
+            + report.carry_and_fees_pnl
+            + report.model_revaluation_residual_pnl
+            - report.t1_lockup_cost
+            + report.t0_proxy_alpha,
+        report.net_pnl,
+        1e-11,
+    );
+    close(report.net_pnl, report.final_wealth[2] - initial, 1e-11);
+    close(
+        report.t1_lockup_cost,
+        report.final_wealth[0] - report.final_wealth[1],
+        1e-13,
+    );
+    close(
+        report.t0_proxy_alpha,
+        report.final_wealth[2] - report.final_wealth[1],
+        1e-13,
+    );
+}
+
+#[test]
+fn policy_zero_proxy_reduces_to_legacy_and_all_key_coordinates_are_preserved() {
+    for vol in [0.0, 0.8] {
+        let initial = CbHedgeInventoryState {
+            cb_units: 1.0,
+            sellable_shares: 2.0,
+            locked_today_shares: 3.0,
+            pending_conversion_shares: 1.0,
+            short_borrowed_shares: 1.0,
+            locate_capacity_shares: 4.0,
+            cash: -30.0,
+        };
+        let grid = CbConstrainedHedgeGridConfig {
+            horizon_sessions: 2,
+            periods_per_session: 2,
+            annual_stock_volatility: vol,
+            stock_trade_sizes: vec![-2.0, 0.0, 2.0],
+            execution: CbHedgeExecutionConfig {
+                stock_commission_bps: 2.0,
+                annual_borrow_rate: 0.1,
+                annual_cash_rate: -0.01,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let legacy = solve_cb_t0_t1_constrained_hedge(&initial, &grid).unwrap();
+        let config = policy_config(grid, 4.0);
+        let solved = solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).unwrap();
+        assert_eq!(
+            solved.constrained_expected_squared_error,
+            legacy.min_expected_squared_hedging_error
+        );
+        assert_eq!(
+            solved.no_proxy_expected_squared_error,
+            solved.constrained_expected_squared_error
+        );
+        let key = T0T1PolicyStateKey::new(0, 0, &initial).unwrap();
+        assert_eq!(
+            solved.actions[solved.policy[&key].action_index].stock_shares,
+            legacy.optimal_initial_stock_trade
+        );
+        assert_eq!(
+            solved.state_counts,
+            [
+                solved.t1_relaxed_policy.len(),
+                solved.no_proxy_policy.len(),
+                solved.policy.len()
+            ]
+        );
+    }
+    let base = CbHedgeInventoryState::default();
+    let key = T0T1PolicyStateKey::new(0, 0, &base).unwrap();
+    for coordinate in 0..7 {
+        let mut state = base;
+        *[
+            &mut state.cb_units,
+            &mut state.sellable_shares,
+            &mut state.locked_today_shares,
+            &mut state.pending_conversion_shares,
+            &mut state.short_borrowed_shares,
+            &mut state.locate_capacity_shares,
+            &mut state.cash,
+        ][coordinate] = 1.0;
+        let next = T0T1PolicyStateKey::new(0, 0, &state).unwrap();
+        assert_ne!(next, key);
+        for i in 0..7 {
+            assert_eq!(
+                next.inventory_bits[i],
+                if i == coordinate {
+                    1.0_f64.to_bits()
+                } else {
+                    0
+                }
+            );
+        }
+    }
+    assert_eq!(
+        key,
+        T0T1PolicyStateKey::new(0, 0, &CbHedgeInventoryState { cash: -0.0, ..base }).unwrap()
+    );
+    assert!(
+        T0T1PolicyStateKey::new(
+            0,
+            0,
+            &CbHedgeInventoryState {
+                cash: f64::NAN,
+                ..base
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn policy_exhaustive_replay_matches_all_three_bellman_objectives_and_is_causal() {
+    let initial = CbHedgeInventoryState {
+        cash: 100.0,
+        ..Default::default()
+    };
+    let mut config = policy_config(
+        CbConstrainedHedgeGridConfig {
+            horizon_sessions: 2,
+            periods_per_session: 2,
+            annual_stock_volatility: 0.8,
+            stock_trade_sizes: vec![-2.0, 0.0, 2.0],
+            execution: no_fees(),
+            target_cash: 0.0,
+            target_cb_units: 1.0,
+            ..Default::default()
+        },
+        0.0,
+    );
+    config.cb_trade_sizes = vec![-0.5, 0.0, 0.5, 1.0];
+    let solved = solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).unwrap();
+    assert!(solved.constrained_expected_squared_error < 1e-20);
+    assert!(solved.no_proxy_expected_squared_error > 0.1);
+    let key = T0T1PolicyStateKey::new(0, 0, &initial).unwrap();
+    // Buying the proxy at any later observation is equally exact here;
+    // the mandated no-turnover tie break waits at the root.
+    assert_eq!(
+        solved.actions[solved.policy[&key].action_index],
+        T0T1HedgeAction::default()
+    );
+    for (action, value) in solved
+        .actions
+        .iter()
+        .zip(&solved.policy[&key].action_values)
+    {
+        if action.cb_units < 0.0 {
+            assert_eq!(*value, None);
+        }
+    }
+    let mut expected = [0.0; 3];
+    let mut root = None;
+    for path in 0..16 {
+        let (tape, p) = policy_tape(&config, path);
+        let report =
+            replay_cb_t0_t1_optimal_policy(&solved, &tape, T0T1ReplayMode::OnGridExact).unwrap();
+        assert_eq!(report.interpolation_count, 0);
+        for (e, r) in expected.iter_mut().zip(report.realized_squared_errors) {
+            *e += p * r;
+        }
+        reconcile_policy(&report, 100.0);
+        assert!(
+            report
+                .final_inventories
+                .iter()
+                .all(|s| s.cb_units >= 0.0 && s.short_borrowed_shares <= s.locate_capacity_shares)
+        );
+        let actions: Vec<_> = report.executions[..3].iter().map(|e| e.action).collect();
+        if let Some(prior) = &root {
+            assert_eq!(&actions, prior);
+        } else {
+            root = Some(actions);
+        }
+    }
+    for (actual, wanted) in expected.into_iter().zip([
+        solved.t1_relaxed_expected_squared_error,
+        solved.no_proxy_expected_squared_error,
+        solved.constrained_expected_squared_error,
+    ]) {
+        close(actual, wanted, 256.0 * f64::EPSILON * (1.0 + wanted));
+    }
+    let mut lookahead = policy_tape(&config, 0).0;
+    lookahead[2].node.cb_dirty_price += 0.001;
+    assert!(
+        replay_cb_t0_t1_optimal_policy(&solved, &lookahead, T0T1ReplayMode::OnGridExact).is_err()
+    );
+}
+
+#[test]
+fn policy_t1_relaxation_does_not_relax_locates_and_releases_only_at_sessions() {
+    let initial = CbHedgeInventoryState {
+        locked_today_shares: 10.0,
+        ..Default::default()
+    };
+    let config = policy_config(
+        CbConstrainedHedgeGridConfig {
+            horizon_sessions: 1,
+            periods_per_session: 2,
+            annual_stock_volatility: 0.0,
+            annual_stock_drift: 0.9_f64.ln() * 504.0,
+            stock_trade_sizes: vec![-10.0, 0.0, 10.0],
+            execution: no_fees(),
+            ..Default::default()
+        },
+        0.0,
+    );
+    let solved = solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).unwrap();
+    let report = replay_cb_t0_t1_optimal_policy(
+        &solved,
+        &policy_tape(&config, 0).0,
+        T0T1ReplayMode::OnGridExact,
+    )
+    .unwrap();
+    close(report.final_wealth[0], 100.0, 1e-12);
+    close(report.final_wealth[1], 81.0, 1e-12);
+    assert_eq!(report.final_inventories[1].locked_today_shares, 0.0);
+    assert_eq!(report.final_inventories[1].sellable_shares, 10.0);
+    assert!(
+        report
+            .final_inventories
+            .iter()
+            .all(|s| s.short_borrowed_shares == 0.0)
+    );
+    close(report.t1_lockup_cost, 19.0, 1e-12);
+    reconcile_policy(&report, 100.0);
+}
+
+#[test]
+fn policy_recalls_distributions_and_fees_are_shared_with_self_financing_replay() {
+    let initial = CbHedgeInventoryState {
+        cb_units: 1.0,
+        short_borrowed_shares: 5.0,
+        locate_capacity_shares: 10.0,
+        cash: 50.0,
+        ..Default::default()
+    };
+    let mut config = policy_config(
+        CbConstrainedHedgeGridConfig {
+            horizon_sessions: 1,
+            periods_per_session: 2,
+            annual_stock_volatility: 0.6,
+            stock_trade_sizes: vec![0.0],
+            execution: CbHedgeExecutionConfig {
+                stock_commission_bps: 3.0,
+                annual_cash_rate: 0.04,
+                annual_borrow_rate: 0.1,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        10.0,
+    );
+    config.node_inputs[0][0].borrow_recall_shares = 2.0;
+    config.node_inputs[0][0].limit_up_locked = true;
+    config.node_inputs[0][0].stock_dividend_per_share = 0.1;
+    config.node_inputs[0][0].cb_coupon_per_unit = 1.0;
+    for node in &mut config.node_inputs[1] {
+        node.locate_capacity_shares = 20.0;
+        node.cb_coupon_per_unit = 0.3;
+    }
+    for node in &mut config.node_inputs[2] {
+        node.locate_capacity_shares = 1.0;
+    }
+    let solved = solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).unwrap();
+    let mut expected = 0.0;
+    for path in 0..4 {
+        let (tape, p) = policy_tape(&config, path);
+        let report =
+            replay_cb_t0_t1_optimal_policy(&solved, &tape, T0T1ReplayMode::OnGridExact).unwrap();
+        reconcile_policy(&report, 100.0);
+        for e in &report.executions[..3] {
+            assert_eq!(e.blocked_recall_shares, 2.0);
+            assert_eq!(e.blocked_fill_count, 1);
+        }
+        for e in &report.executions[3..6] {
+            assert_eq!(e.recall_covered_shares, 2.0);
+        }
+        assert!(
+            report
+                .final_inventories
+                .iter()
+                .all(|s| s.short_borrowed_shares == 1.0)
+        );
+        expected += p * report.realized_squared_errors[2];
+        assert_ne!(report.model_revaluation_residual_pnl, 0.0);
+    }
+    close(
+        expected,
+        solved.constrained_expected_squared_error,
+        256.0 * f64::EPSILON * (1.0 + expected),
+    );
+}
+
+#[test]
+fn off_grid_replay_minimizes_interpolated_action_values_and_rejects_missing_stencils() {
+    let initial = CbHedgeInventoryState::default();
+    let mut config = policy_config(
+        CbConstrainedHedgeGridConfig {
+            horizon_sessions: 1,
+            periods_per_session: 2,
+            annual_stock_volatility: 0.02 * 504.0_f64.sqrt(),
+            annual_stock_drift: 0.019 * 504.0,
+            target_cash: 0.1064,
+            stock_trade_sizes: vec![0.0, 1.0],
+            execution: no_fees(),
+            ..Default::default()
+        },
+        0.0,
+    );
+    config.node_inputs[0][0].limit_up_locked = true;
+    let solved = solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).unwrap();
+    let (low, _) = policy_tape(&config, 0);
+    let (high, _) = policy_tape(&config, 1);
+    let mut tape = low.clone();
+    tape[1].stock_price = 0.4 * low[1].stock_price + 0.6 * high[1].stock_price;
+    tape[2].stock_price = config.grid.initial_stock_price;
+    tape[2].node = config.node_inputs[2][1];
+    let lower = &solved.policy[&T0T1PolicyStateKey::new(1, -1, &initial).unwrap()];
+    let upper = &solved.policy[&T0T1PolicyStateKey::new(1, 1, &initial).unwrap()];
+    assert_ne!(lower.action_index, upper.action_index);
+    let expected_action = (0..solved.actions.len())
+        .min_by(|&a, &b| {
+            let value = |i: usize| {
+                0.4 * lower.action_values[i].unwrap() + 0.6 * upper.action_values[i].unwrap()
+            };
+            value(a).total_cmp(&value(b))
+        })
+        .unwrap();
+    let report =
+        replay_cb_t0_t1_optimal_policy(&solved, &tape, T0T1ReplayMode::InterpolatedContinuation)
+            .unwrap();
+    assert_eq!(report.interpolation_count, 3);
+    assert_eq!(report.executions[5].action, solved.actions[expected_action]);
+    reconcile_policy(&report, 0.0);
+    assert!(replay_cb_t0_t1_optimal_policy(&solved, &tape, T0T1ReplayMode::OnGridExact).is_err());
+    let mut missing = solved.clone();
+    missing.initial.cash = 0.1;
+    assert!(matches!(
+        replay_cb_t0_t1_optimal_policy(&missing, &tape, T0T1ReplayMode::InterpolatedContinuation),
+        Err(CbPricingError::UnsupportedClause(_))
+    ));
+    tape[1].node.cb_dirty_price += 0.001;
+    assert!(
+        replay_cb_t0_t1_optimal_policy(&solved, &tape, T0T1ReplayMode::InterpolatedContinuation)
+            .is_err()
+    );
+}
+
+#[test]
+fn policy_validation_and_work_limits_fail_instead_of_truncating() {
+    let initial = CbHedgeInventoryState::default();
+    let config = policy_config(
+        CbConstrainedHedgeGridConfig {
+            horizon_sessions: 1,
+            execution: no_fees(),
+            ..Default::default()
+        },
+        0.0,
+    );
+    for change in 0..8 {
+        let mut bad = config.clone();
+        match change {
+            0 => {
+                bad.node_inputs[1].pop();
+            }
+            1 => bad.node_inputs[0][0].cb_dirty_price = 100.0001,
+            2 => bad.node_inputs[2][0].cb_dirty_price += 1.0,
+            3 => bad.node_inputs[1][0].cb_gamma = f64::NAN,
+            4 => bad.cb_trade_sizes = vec![1.0],
+            5 => bad.cb_trade_sizes = vec![0.0, 0.0],
+            6 => bad.grid.max_states = 1,
+            _ => bad.grid.periods_per_session = 65,
+        }
+        assert!(solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &bad).is_err());
+    }
+    let solved = solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).unwrap();
+    let mut tape = policy_tape(&config, 0).0;
+    tape[1].session_index = 1;
+    assert!(replay_cb_t0_t1_optimal_policy(&solved, &tape, T0T1ReplayMode::OnGridExact).is_err());
+}
+
+#[test]
+fn governance_borrow_integrates_narrow_pillars_between_exchange_closes() {
+    let mut s = spec(1);
+    s.conversion.window_start = s.maturity_date;
+    let c = resolve(s);
+    let mut m = market(30.0, 0.0, 0.0, 0.0);
+    let dt = 1.0 / 365.0;
+    m.borrow_curve = Some(CurveSnapshot {
+        times: vec![0.0, 0.1 * dt, 0.2 * dt, dt],
+        values: vec![0.0, 0.8, 0.0, 0.0],
+        extrapolation: CurveExtrapolation::FlatForward,
+    });
+    let q = m.average_borrow_rate(0.0, dt);
+    let result = price_joint_clause_reference(&c, &m, &grid()).unwrap();
+    close(result.total_price, 300.0 * (-q * dt).exp(), 1e-10);
+    m.borrow_curve.as_mut().unwrap().times[3] = 0.3 * dt;
+    m.borrow_curve.as_mut().unwrap().extrapolation = CurveExtrapolation::Reject;
+    assert!(price_joint_clause_reference(&c, &m, &grid()).is_err());
+}
+
+fn tail_config() -> ForcedRedemptionTailConfig {
+    ForcedRedemptionTailConfig {
+        as_of: d(8),
+        last_trading_session: d(8),
+        last_conversion_session: d(10),
+        share_listing_session: d(9),
+        redemption_payment_session: d(11),
+        cb_units: 1.0,
+        cb_dirty_bid: 100.0,
+        stock_bid: 11.0,
+        sellable_shares: 10.0,
+        borrowed_shares: 0.0,
+        locate_capacity_shares: 0.0,
+        expected_unwind_stock_price: 10.0,
+        stressed_unwind_stock_price: 8.0,
+        borrow_recall_shares: 0.0,
+        stock_limit_down_locked: false,
+        execution: no_fees(),
+        notice: RedemptionNoticeWindowConfig {
+            notice_trade_sessions: 0,
+            notice_conversion_sessions: 2,
+            payment_settlement_sessions: 1,
+            redemption_cash_override: Some(100.0),
+            t1_delivery_lag_sessions: 1,
+            ..Default::default()
+        },
+    }
+}
+
+fn tail_action(
+    report: &ForcedRedemptionTailReport,
+    action: ForcedRedemptionTailAction,
+) -> &ForcedRedemptionTailActionValue {
+    report.actions.iter().find(|r| r.action == action).unwrap()
+}
+
+#[test]
+fn tail_substitution_locates_recall_stress_and_residual_cash_are_not_free_stock() {
+    let c = resolve(spec(10));
+    let m = market(11.0, 0.0, 0.0, 0.0);
+    let mut cfg = tail_config();
+    let r = evaluate_cb_forced_redemption_tail_unwind(&c, &m, &cfg).unwrap();
+    assert_eq!(r.integer_share_entitlement, 10);
+    assert_eq!(r.residual_cash_entitlement, 0.0);
+    assert_eq!(
+        r.best_feasible_action,
+        Some(ForcedRedemptionTailAction::ConvertAndHedgeWithExistingOrLocate)
+    );
+    let hedge = tail_action(
+        &r,
+        ForcedRedemptionTailAction::ConvertAndHedgeWithExistingOrLocate,
+    );
+    close(hedge.expected_net_pv.unwrap(), 10.0, 1e-12);
+    close(hedge.stressed_pnl.unwrap(), 10.0, 1e-12);
+    close(
+        tail_action(&r, ForcedRedemptionTailAction::ConvertUnhedgedNextDayUnwind)
+            .stressed_pnl
+            .unwrap(),
+        -20.0,
+        1e-12,
+    );
+    // The existing ten shares must be replaced by ten of the delivered shares;
+    // there is no second 110 cash sale of that same entitlement.
+    assert_eq!(hedge.actually_hedged_shares, 10.0);
+    assert_eq!(hedge.residual_unhedged_shares, 0.0);
+    cfg.sellable_shares = 5.0;
+    cfg.borrowed_shares = 1.0;
+    cfg.locate_capacity_shares = 3.0;
+    cfg.borrow_recall_shares = 2.0;
+    let r = evaluate_cb_forced_redemption_tail_unwind(&c, &m, &cfg).unwrap();
+    let hedge = tail_action(
+        &r,
+        ForcedRedemptionTailAction::ConvertAndHedgeWithExistingOrLocate,
+    );
+    assert_eq!(hedge.actually_hedged_shares, 7.0);
+    assert_eq!(hedge.residual_unhedged_shares, 3.0);
+    assert_eq!(hedge.stressed_unhedged_shares, 5.0);
+    close(hedge.expected_net_pv.unwrap(), 7.0, 1e-12);
+    close(hedge.stressed_pnl.unwrap(), -5.0, 1e-12);
+    let mut s = spec(10);
+    s.face_per_unit = 50.0;
+    s.conversion.initial_price = 6.0;
+    s.conversion.initial_ratio = 50.0 / 6.0;
+    cfg.sellable_shares = 8.0;
+    cfg.borrowed_shares = 0.0;
+    cfg.locate_capacity_shares = 0.0;
+    cfg.cb_dirty_bid = 50.0;
+    cfg.notice.redemption_cash_override = Some(50.0);
+    let r = evaluate_cb_forced_redemption_tail_unwind(&resolve(s), &m, &cfg).unwrap();
+    assert_eq!(r.integer_share_entitlement, 8);
+    close(r.residual_cash_entitlement, 2.0, 1e-12);
+    assert_eq!(r.residual_cash_payment_date, d(11));
+    close(
+        tail_action(
+            &r,
+            ForcedRedemptionTailAction::ConvertAndHedgeWithExistingOrLocate,
+        )
+        .expected_net_pv
+        .unwrap(),
+        40.0,
+        1e-12,
+    );
+}
+
+#[test]
+fn tail_exchange_dates_limits_minimum_units_and_unsupported_terms_are_explicit() {
+    let c = resolve(spec(10));
+    let m = market(11.0, 0.0, 0.0, 0.0);
+    let mut cfg = tail_config();
+    cfg.stock_limit_down_locked = true;
+    let r = evaluate_cb_forced_redemption_tail_unwind(&c, &m, &cfg).unwrap();
+    let hedge = tail_action(
+        &r,
+        ForcedRedemptionTailAction::ConvertAndHedgeWithExistingOrLocate,
+    );
+    assert!(!hedge.feasible);
+    assert!(
+        hedge.expected_net_pv.is_none() && hedge.stressed_pnl.is_none() && hedge.reason.is_some()
+    );
+    let unhedged = tail_action(&r, ForcedRedemptionTailAction::ConvertUnhedgedNextDayUnwind);
+    assert!(unhedged.feasible && unhedged.stressed_unwind_blocked);
+    let mut small = c.clone();
+    small.spec.spec.conversion_settlement.minimum_units = 2.0;
+    let r = evaluate_cb_forced_redemption_tail_unwind(&small, &m, &cfg).unwrap();
+    assert!(!tail_action(&r, ForcedRedemptionTailAction::ConvertUnhedgedNextDayUnwind).feasible);
+    close(r.notice.irrevocable_notice_price, 100.0, 1e-12);
+    for change in 0..4 {
+        let mut bad = tail_config();
+        match change {
+            0 => bad.share_listing_session = d(8),
+            1 => bad.redemption_payment_session = d(13),
+            2 => bad.notice.notice_conversion_sessions = 1,
+            _ => bad.cb_dirty_bid = 100.0001,
+        }
+        assert!(evaluate_cb_forced_redemption_tail_unwind(&c, &m, &bad).is_err());
+    }
+    let mut independent = c.clone();
+    independent.state.conversion_ratio = 12.0;
+    assert!(matches!(
+        evaluate_cb_forced_redemption_tail_unwind(&independent, &m, &cfg),
+        Err(CbPricingError::UnsupportedClause(_))
+    ));
+    let mut fractional = c.clone();
+    fractional.state.conversion_price = 6.0;
+    fractional.state.conversion_ratio = 100.0 / 6.0;
+    fractional.spec.spec.conversion.fractional_cash_in_lieu = false;
+    assert!(evaluate_cb_forced_redemption_tail_unwind(&fractional, &m, &cfg).is_err());
+    let mut amortized = c.clone();
+    amortized.state.outstanding_principal = 50.0;
+    amortized.state.conversion_ratio = 5.0;
+    let r = evaluate_cb_forced_redemption_tail_unwind(&amortized, &m, &cfg).unwrap();
+    assert_eq!(r.integer_share_entitlement, 5);
+}
+
+#[test]
+fn tail_after_trading_stop_keeps_conversion_until_its_separate_cutoff() {
+    for day in [9_u8, 11] {
+        let as_of = d(day);
+        let c = resolve_contract(
+            spec(10).validate().unwrap(),
+            &ChinaExchangeCalendar::sse_2024().unwrap(),
+            as_of,
+            None,
+        )
+        .unwrap();
+        let mut m = market(11.0, 0.0, 0.0, 0.0);
+        m.valuation_date = as_of;
+        m.discount_curve.reference_date = as_of;
+        m.credit_curve.as_mut().unwrap().reference_date = as_of;
+        m.equity_surface.as_mut().unwrap().valuation_date = as_of;
+        let mut cfg = tail_config();
+        cfg.as_of = as_of;
+        cfg.share_listing_session = d(day + 1);
+        cfg.redemption_payment_session = d(12);
+        cfg.notice.notice_conversion_sessions = usize::from(day == 9);
+        cfg.notice.payment_settlement_sessions = if day == 9 { 2 } else { 1 };
+        let r = evaluate_cb_forced_redemption_tail_unwind(&c, &m, &cfg).unwrap();
+        assert!(!tail_action(&r, ForcedRedemptionTailAction::SellCbBeforeTradingStop).feasible);
+        assert_eq!(
+            tail_action(
+                &r,
+                ForcedRedemptionTailAction::ConvertAndHedgeWithExistingOrLocate
+            )
+            .feasible,
+            day == 9
+        );
+        assert!(tail_action(&r, ForcedRedemptionTailAction::AcceptForcedRedemptionCash).feasible);
+        if day == 11 {
+            assert_eq!(
+                r.best_feasible_action,
+                Some(ForcedRedemptionTailAction::AcceptForcedRedemptionCash)
+            );
+        }
+    }
+}
+
+#[test]
+fn tail_fees_credit_accrual_and_funding_have_cash_ledger_oracles() {
+    let mut s = spec(10);
+    s.conversion.accrued_interest = true;
+    s.coupons.push(CouponPeriod {
+        start_date: d(3),
+        end_date: d(18),
+        payment_date: d(18),
+        kind: CouponKind::Fixed { rate: 0.365 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+    let c = resolve(s);
+    let m = market(11.0, 0.0, 0.03, 0.2);
+    let mut cfg = tail_config();
+    cfg.sellable_shares = 5.0;
+    cfg.locate_capacity_shares = 5.0;
+    cfg.execution = CbHedgeExecutionConfig {
+        stock_commission_bps: 2.0,
+        stock_stamp_duty_sell_bps: 5.0,
+        cb_commission_bps: 1.0,
+        annual_borrow_rate: 0.1,
+        annual_cash_rate: 0.04,
+    };
+    let r = evaluate_cb_forced_redemption_tail_unwind(&c, &m, &cfg).unwrap();
+    let h = 3.0 / 365.0;
+    let t = 1.0 / 365.0;
+    let pv = |cash: f64, time: f64| cash * (0.04 * (h - time)).exp() * (-0.03 * h).exp();
+    let survival = (-0.2_f64 * t).exp();
+    let default_cash = 0.4 * 10.0 * 10.0 - 10.0 * 10.0 * 1.0002;
+    let expected = pv(110.0 * (1.0 - 0.0007) + 0.5, 0.0)
+        + pv((1.0 - survival) * default_cash - 5.0 * 11.0 * 0.1 * t, t)
+        - pv(100.0, 0.0);
+    close(
+        tail_action(
+            &r,
+            ForcedRedemptionTailAction::ConvertAndHedgeWithExistingOrLocate,
+        )
+        .expected_net_pv
+        .unwrap(),
+        expected,
+        1e-11,
+    );
+    close(
+        tail_action(&r, ForcedRedemptionTailAction::SellCbBeforeTradingStop)
+            .expected_net_pv
+            .unwrap(),
+        pv(-0.01, 0.0),
+        1e-11,
+    );
+}
+
+#[test]
+fn policy_a_relaxes_only_t1_while_legacy_relaxes_both_constraints() {
+    let initial = CbHedgeInventoryState {
+        locked_today_shares: 10.0,
+        ..Default::default()
+    };
+    let config = policy_config(
+        CbConstrainedHedgeGridConfig {
+            horizon_sessions: 1,
+            periods_per_session: 2,
+            annual_stock_volatility: 0.0,
+            annual_stock_drift: 0.9_f64.ln() * 504.0,
+            target_cash: 119.0,
+            stock_trade_sizes: vec![-20.0, -10.0, 0.0],
+            execution: no_fees(),
+            ..Default::default()
+        },
+        0.0,
+    );
+    let old = solve_cb_t0_t1_constrained_hedge(&initial, &config.grid).unwrap();
+    let solved = solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).unwrap();
+    assert!(old.unconstrained_hedging_error < 1e-20);
+    assert!(solved.t1_relaxed_expected_squared_error > 300.0);
+    let key = T0T1PolicyStateKey::new(0, 0, &initial).unwrap();
+    let short = solved
+        .actions
+        .iter()
+        .position(|a| a.stock_shares == -20.0)
+        .unwrap();
+    assert_eq!(solved.t1_relaxed_policy[&key].action_values[short], None);
+}
+
+#[test]
+fn malformed_exported_policy_returns_errors_without_indexing_invalid_nodes() {
+    let initial = CbHedgeInventoryState::default();
+    let config = policy_config(
+        CbConstrainedHedgeGridConfig {
+            horizon_sessions: 1,
+            stock_trade_sizes: vec![0.0],
+            ..Default::default()
+        },
+        0.0,
+    );
+    let solved = solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).unwrap();
+    let tape = policy_tape(&config, 0).0;
+    for change in 0..3 {
+        let mut bad = solved.clone();
+        let key = T0T1PolicyStateKey::new(0, 0, &initial).unwrap();
+        match change {
+            0 => {
+                let value = bad.policy.remove(&key).unwrap();
+                bad.policy.insert(
+                    T0T1PolicyStateKey {
+                        spot_node: -2,
+                        ..key
+                    },
+                    value,
+                );
+            }
+            1 => bad.policy.get_mut(&key).unwrap().action_index = 1,
+            _ => bad.actions[0].cb_units = 1.0,
+        }
+        assert!(replay_cb_t0_t1_optimal_policy(&bad, &tape, T0T1ReplayMode::OnGridExact).is_err());
+    }
+}
+
+#[test]
+fn tail_root_reset_weekend_listing_and_cash_funding_use_actual_session_dates() {
+    let mut s = spec(10);
+    s.resets.push(reset(d(12), 6.0, None));
+    let date = d(12); // Friday: next exchange session is Monday, not Saturday.
+    let c = resolve_contract(
+        s.validate().unwrap(),
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+        date,
+        None,
+    )
+    .unwrap();
+    let mut m = market(11.0, 0.0, 0.03, 0.0);
+    m.valuation_date = date;
+    m.discount_curve.reference_date = date;
+    m.credit_curve.as_mut().unwrap().reference_date = date;
+    m.equity_surface.as_mut().unwrap().valuation_date = date;
+    let mut cfg = tail_config();
+    cfg.as_of = date;
+    cfg.last_trading_session = date;
+    cfg.last_conversion_session = d(15);
+    cfg.share_listing_session = d(15);
+    cfg.redemption_payment_session = d(16);
+    cfg.notice.notice_conversion_sessions = 1;
+    cfg.execution.annual_cash_rate = 0.07;
+    let r = evaluate_cb_forced_redemption_tail_unwind(&c, &m, &cfg).unwrap();
+    assert_eq!(r.integer_share_entitlement, 16);
+    close(r.residual_cash_entitlement, 4.0, 1e-12);
+    let mut replayed = c.clone();
+    replayed.state.conversion_price = 6.0;
+    replayed.state.conversion_ratio = 100.0 / 6.0;
+    let from_history = evaluate_cb_forced_redemption_tail_unwind(&replayed, &m, &cfg).unwrap();
+    assert_eq!(r, from_history);
+    let horizon = 4.0 / 365.0;
+    close(
+        tail_action(&r, ForcedRedemptionTailAction::AcceptForcedRedemptionCash)
+            .expected_net_pv
+            .unwrap(),
+        (100.0 - 100.0 * (0.07_f64 * horizon).exp()) * (-0.03_f64 * horizon).exp(),
+        1e-11,
+    );
+    cfg.share_listing_session = d(13);
+    assert!(evaluate_cb_forced_redemption_tail_unwind(&c, &m, &cfg).is_err());
+}
+
+#[test]
+fn tail_entitlement_floors_large_lots_and_supply_impact_only_hits_unwound_shares() {
+    let c = resolve(spec(10));
+    let m = market(11.0, 0.0, 0.0, 0.0);
+    let mut cfg = tail_config();
+    cfg.cb_units = 1e12 + 0.06;
+    let r = evaluate_cb_forced_redemption_tail_unwind(&c, &m, &cfg).unwrap();
+    assert_eq!(
+        r.integer_share_entitlement,
+        (cfg.cb_units * 100.0 / 10.0).floor() as u64
+    );
+    assert!(r.residual_cash_entitlement > 0.0 && r.residual_cash_entitlement < 10.0);
+    cfg = tail_config();
+    cfg.notice.conversion_supply_impact_bps = 100.0;
+    let r = evaluate_cb_forced_redemption_tail_unwind(&c, &m, &cfg).unwrap();
+    close(
+        tail_action(&r, ForcedRedemptionTailAction::ConvertUnhedgedNextDayUnwind)
+            .expected_net_pv
+            .unwrap(),
+        -1.0,
+        1e-12,
+    );
+    close(
+        tail_action(
+            &r,
+            ForcedRedemptionTailAction::ConvertAndHedgeWithExistingOrLocate,
+        )
+        .expected_net_pv
+        .unwrap(),
+        10.0,
+        1e-12,
+    );
+}
+
+#[test]
+fn tail_minimum_conversion_lot_and_zero_stock_do_not_erase_senior_put_rights() {
+    let mut s = spec(10);
+    s.conversion.minimum_units = 2.0;
+    s.holder_puts.push(put(d(12), None));
+    let mut c = resolve(s);
+    let mut priority = c.event_book.conflict_policy.clone();
+    priority.priority.swap(1, 2); // Contractually senior put over the announced call.
+    c.event_book = ResolvedEventBook::new(c.event_book.events.clone(), priority).unwrap();
+    let mut cfg = tail_config();
+    cfg.stressed_unwind_stock_price = 0.0;
+    let r =
+        evaluate_cb_forced_redemption_tail_unwind(&c, &market(30.0, 0.0, 0.0, 0.0), &cfg).unwrap();
+    close(r.notice.irrevocable_notice_price, 110.0, 1e-12);
+    let hold = tail_action(&r, ForcedRedemptionTailAction::HoldInNoticeWindow);
+    close(hold.expected_net_pv.unwrap(), 10.0, 1e-12);
+    close(hold.stressed_pnl.unwrap(), 10.0, 1e-12);
+    close(
+        tail_action(&r, ForcedRedemptionTailAction::AcceptForcedRedemptionCash)
+            .expected_net_pv
+            .unwrap(),
+        0.0,
+        1e-12,
+    );
+}

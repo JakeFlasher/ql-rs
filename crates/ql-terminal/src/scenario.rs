@@ -74,6 +74,7 @@ pub struct ConvertibleDeskSnapshot {
     pub total_cash_pv: f64,
     /// Typed, position-ordered detail behind the optional frontier display labels.
     pub frontier_analysis: Option<std::sync::Arc<ql_portfolio::ConvertibleBookFrontierValuation>>,
+    pub netting_set_xva: Option<std::sync::Arc<ql_portfolio::ConvertibleNettingSetXvaReport>>,
     pub dirty_price_per_100: f64,
     pub clean_price_per_100: f64,
     pub accrued_interest_per_100: f64,
@@ -87,6 +88,25 @@ pub struct ConvertibleDeskSnapshot {
 }
 
 impl ConvertibleDeskSnapshot {
+    pub fn with_netting_set_xva(
+        mut self,
+        report: std::sync::Arc<ql_portfolio::ConvertibleNettingSetXvaReport>,
+    ) -> Result<Self, &'static str> {
+        let near = |a: f64, b: f64| {
+            a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.0)
+        };
+        if report.gross_face_notional < report.net_face_notional.abs()
+            || self.as_of != report.as_of
+            || self.currency != report.currency
+            || !near(self.net_face_notional, report.net_face_notional)
+            || !near(self.gross_face_notional, report.gross_face_notional)
+        {
+            return Err("netting XVA does not match snapshot date, currency or book notionals");
+        }
+        self.netting_set_xva = Some(report);
+        Ok(self)
+    }
+
     pub(crate) fn set_frontier_analysis(
         &mut self,
         analysis: std::sync::Arc<ql_portfolio::ConvertibleBookFrontierValuation>,
@@ -168,6 +188,7 @@ impl ConvertibleDeskSnapshot {
             gross_face_notional: signed_face_notional.abs(),
             total_cash_pv: dirty_price_per_100 / 100.0 * signed_face_notional,
             frontier_analysis: None,
+            netting_set_xva: None,
             dirty_price_per_100,
             clean_price_per_100: dirty_price_per_100 - accrued_interest_per_100,
             accrued_interest_per_100,
