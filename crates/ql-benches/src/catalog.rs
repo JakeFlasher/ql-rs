@@ -26489,6 +26489,8 @@ pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
     let pde_config = ccb::AfvPdeConfig {
         spot_nodes: 121,
         time_steps: 120,
+        log_half_width: 3.0,
+        smoothing_width: 1e-3,
         ..Default::default()
     };
     let diagnostics = ccb::DiagnosticsRequest {
@@ -26522,29 +26524,59 @@ pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
             .expect("AFV benchmark price")
             .total_price
     };
-    // A multi-cell spot stencil avoids sub-grid interpolation artifacts in PDE gamma.
-    let bumps = [
-        market.spot * 6.0 * pde_config.log_half_width / (pde_config.spot_nodes - 1) as f64,
-        1e-4,
-        1e-4,
-        1e-4,
-    ];
+    // Resolve the nearby smoothed conversion transition without crossing it.
+    let delta_bump = 1e-7 * market.spot;
+    let parameter_bump = 1e-5;
+    let dx = 2.0 * pde_config.log_half_width / (pde_config.spot_nodes - 1) as f64;
+    let gamma_up_spot = market.spot * dx.exp();
+    let gamma_down_spot = market.spot * (-dx).exp();
     let baseline = || {
         let pv = price(inputs);
-        let mut result = [pv, 0.0, 0.0, 0.0, 0.0, 0.0];
-        for i in 0..4 {
-            let mut up = inputs;
-            let mut down = inputs;
-            up[i] += bumps[i];
-            down[i] -= bumps[i];
-            let up_pv = price(up);
-            let down_pv = price(down);
-            result[i + 1] = (up_pv - down_pv) / (2.0 * bumps[i]);
-            if i == 0 {
-                result[5] = (up_pv - 2.0 * pv + down_pv) / bumps[i].powi(2);
-            }
-        }
-        result
+        let mut delta_up = inputs;
+        let mut delta_down = inputs;
+        delta_up[0] += delta_bump;
+        delta_down[0] -= delta_bump;
+        let delta_up_pv = price(delta_up);
+        let delta_down_pv = price(delta_down);
+
+        let mut gamma_up = inputs;
+        let mut gamma_down = inputs;
+        gamma_up[0] = gamma_up_spot;
+        gamma_down[0] = gamma_down_spot;
+        let gamma_up_pv = price(gamma_up);
+        let gamma_down_pv = price(gamma_down);
+
+        let mut vega_up = inputs;
+        let mut vega_down = inputs;
+        vega_up[1] += parameter_bump;
+        vega_down[1] -= parameter_bump;
+        let vega_up_pv = price(vega_up);
+        let vega_down_pv = price(vega_down);
+
+        let mut rho_up = inputs;
+        let mut rho_down = inputs;
+        rho_up[2] += parameter_bump;
+        rho_down[2] -= parameter_bump;
+        let rho_up_pv = price(rho_up);
+        let rho_down_pv = price(rho_down);
+
+        let mut hazard_up = inputs;
+        let mut hazard_down = inputs;
+        hazard_up[3] += parameter_bump;
+        hazard_down[3] -= parameter_bump;
+        let hazard_up_pv = price(hazard_up);
+        let hazard_down_pv = price(hazard_down);
+
+        [
+            pv,
+            (delta_up_pv - delta_down_pv) / (2.0 * delta_bump),
+            (vega_up_pv - vega_down_pv) / (2.0 * parameter_bump),
+            (rho_up_pv - rho_down_pv) / (2.0 * parameter_bump),
+            (hazard_up_pv - hazard_down_pv) / (2.0 * parameter_bump),
+            ((gamma_up_pv - 2.0 * pv + gamma_down_pv) / (dx * dx)
+                - (gamma_up_pv - gamma_down_pv) / (2.0 * dx))
+                / market.spot.powi(2),
+        ]
     };
     let sota = || {
         let report =
@@ -26562,7 +26594,7 @@ pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
             greeks.gamma,
         ]
     };
-    let tolerance = 0.5;
+    let tolerance = 1e-3;
     let mut max_component_diff: f64 = 0.0;
     for ((name, fd), ift) in [
         "price",
@@ -26577,20 +26609,16 @@ pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
     .zip(sota())
     {
         let difference = (fd - ift).abs();
-        let component_tolerance = if name == "hazard sensitivity" {
-            0.05
-        } else {
-            tolerance
-        };
+        let component_tolerance = 1e-4;
         assert!(
-            fd.is_finite() && ift.is_finite() && difference <= component_tolerance,
+            fd.is_finite() && ift.is_finite() && difference < component_tolerance,
             "AFV {name} parity: finite difference {fd}, IFT {ift}"
         );
         max_component_diff = max_component_diff.max(difference);
     }
     let mut row = run_comparison(
         "151_ccb_afv_ift_risk",
-        "AFV PDE price/delta/gamma/vega/rho/credit: nine repricings vs single-pass IFT",
+        "AFV PDE price/delta/gamma/vega/rho/credit: finite-difference repricings vs single-pass IFT",
         config(scale),
         tolerance,
         || baseline().iter().sum(),
@@ -26598,6 +26626,11 @@ pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
     );
     // Do not let cancellation in the timed checksum hide a mismatched Greek.
     row.max_abs_diff = row.max_abs_diff.max(max_component_diff);
+    assert!(
+        row.max_abs_diff < 1e-4,
+        "AFV aggregate parity exceeded strict threshold: {:.3e}",
+        row.max_abs_diff
+    );
     row.parity_diff = row.max_abs_diff;
     row.parity_ok = row.max_abs_diff.is_finite() && row.max_abs_diff <= row.parity_tol;
     let report = ccb::evaluate_afv_ift_cb_risk(&contract, &market, &pde_config, None, &diagnostics)
@@ -26605,7 +26638,7 @@ pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
     let hazard_fd = baseline()[4];
     let hazard_bp = report.valuation.greeks.cs01_per_bp();
     assert!(
-        (hazard_bp - hazard_fd * 1e-4).abs() <= 0.01,
+        (hazard_bp - hazard_fd * 1e-4).abs() < 1e-8,
         "hazard CS01 per bp ratio mismatch: raw FD={hazard_fd}, per-bp={hazard_bp}"
     );
     assert!(

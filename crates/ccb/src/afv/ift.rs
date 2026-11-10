@@ -511,7 +511,15 @@ impl Model<'_> {
 pub(super) struct Tangents {
     values: Vec<[f64; 5]>,
     bonds: Vec<[f64; 4]>,
+    rhs_v: Vec<[f64; 5]>,
+    rhs_b: Vec<[f64; 4]>,
+    d_prime_v: Vec<[f64; 5]>,
+    d_prime_b: Vec<[f64; 4]>,
+    old_v: Vec<[f64; 5]>,
+    old_b: Vec<[f64; 4]>,
+    local_coeffs: Vec<Coefficients>,
 }
+type Coefficients = (Jet, Jet, Jet, Jet, Jet, Jet);
 const BOND_LANES: [usize; 4] = [0, 1, 2, 3];
 impl Tangents {
     #[allow(clippy::too_many_arguments)]
@@ -530,6 +538,17 @@ impl Tangents {
         let mut result = Self {
             values: vec![[0.0; 5]; spots.len()],
             bonds: vec![[0.0; 4]; spots.len()],
+            rhs_v: vec![[0.0; 5]; spots.len()],
+            rhs_b: vec![[0.0; 4]; spots.len()],
+            d_prime_v: vec![[0.0; 5]; spots.len()],
+            d_prime_b: vec![[0.0; 4]; spots.len()],
+            old_v: vec![[0.0; 5]; spots.len()],
+            old_b: vec![[0.0; 4]; spots.len()],
+            local_coeffs: if model.node_local {
+                vec![Coefficients::default(); spots.len()]
+            } else {
+                Vec::new()
+            },
         };
         for (i, s) in spots.iter().enumerate() {
             let spot = model.spot(*s);
@@ -584,10 +603,29 @@ impl Tangents {
         tri_l: &[f64],
         tri_d: &[f64],
         scratch_c: &[f64],
-        scratch_d: &mut [f64],
+        _scratch_d: &mut [f64],
     ) -> Result<(), CbPricingError> {
         let m = spots.len();
-        let mut coefficients = Vec::with_capacity(m);
+        if m == 0
+            || self.values.len() != m
+            || self.bonds.len() != m
+            || self.rhs_v.len() != m
+            || self.rhs_b.len() != m
+            || self.d_prime_v.len() != m
+            || self.d_prime_b.len() != m
+            || self.old_v.len() != m
+            || self.old_b.len() != m
+            || (model.node_local && self.local_coeffs.len() != m)
+            || tri_l.len() != m
+            || tri_d.len() != m
+            || scratch_c.len() != m
+            || values.len() != m
+            || bonds.len() != m
+            || next.len() != m
+            || next_bond.len() != m
+        {
+            return Err(CbPricingError::Solver("tridiagonal dimensions".into()));
+        }
         let rf = Jet::variable(rf, 2);
         let borrow = model.borrow(borrow);
         let equity_loss = model
@@ -599,8 +637,10 @@ impl Tangents {
             .clamp(0.0, 1.0);
         let policy = model.contract.spec.spec.default_terms.policy;
         let cash = model.recovery() * model.contract.state.outstanding_principal;
-        for s in spots {
-            let spot = model.spot(*s);
+        let constant_coeffs = if model.node_local {
+            None
+        } else {
+            let spot = model.spot(spots[0]);
             let sigma = model.sigma(spot);
             let hazard = model.hazard(spot, hazard);
             let half_var = sigma * sigma * 0.5;
@@ -618,80 +658,145 @@ impl Tangents {
             let advection = mu / (2.0 * dx);
             let (left, right, diag) =
                 uniform_log_operator(diffusion, advection, mu / dx, rf, hazard);
-            let equity = spot * (ratio * (1.0 - equity_loss));
-            let payoff = if !model.node_local {
-                cash
-            } else if policy == DefaultResolutionPolicy::StockSettlement {
-                equity
-            } else {
-                cash.max_val(equity)
-            };
-            let bond_payoff =
-                if model.node_local && policy == DefaultResolutionPolicy::StockSettlement {
+            Some((left, right, diag, hazard * cash, hazard * cash, rf + hazard))
+        };
+        if model.node_local {
+            for (i, s) in spots.iter().enumerate() {
+                let spot = model.spot(*s);
+                let sigma = model.sigma(spot);
+                let hazard = model.hazard(spot, hazard);
+                let half_var = sigma * sigma * 0.5;
+                let diffusion = half_var / (dx * dx);
+                let compensation = if model
+                    .config
+                    .jdcev
+                    .is_some_and(|j| j.compensate_default_drift)
+                {
+                    hazard * equity_loss
+                } else {
+                    c(0.0)
+                };
+                let mu = rf - borrow + compensation - half_var;
+                let advection = mu / (2.0 * dx);
+                let (left, right, diag) =
+                    uniform_log_operator(diffusion, advection, mu / dx, rf, hazard);
+                let equity = spot * (ratio * (1.0 - equity_loss));
+                let payoff = if policy == DefaultResolutionPolicy::StockSettlement {
+                    equity
+                } else {
+                    cash.max_val(equity)
+                };
+                let bond_payoff = if policy == DefaultResolutionPolicy::StockSettlement {
                     c(0.0)
                 } else {
                     cash
                 };
-            coefficients.push((
-                left,
-                right,
-                diag,
-                hazard * payoff,
-                hazard * bond_payoff,
-                rf + hazard,
-            ));
+                self.local_coeffs[i] = (
+                    left,
+                    right,
+                    diag,
+                    hazard * payoff,
+                    hazard * bond_payoff,
+                    rf + hazard,
+                );
+            }
         }
-        let mut rhs = vec![0.0; m];
-        let mut solved = vec![0.0; m];
-        let mut new_values = vec![[0.0; 5]; m];
-        let mut new_bonds = vec![[0.0; 4]; m];
-        for lane in 0..9 {
-            let is_bond = lane >= 5;
-            let j = if is_bond { BOND_LANES[lane - 5] } else { lane };
-            let old = if is_bond { bonds } else { values };
-            let new = if is_bond { next_bond } else { next };
-            let tangent = |i: usize| {
-                if is_bond {
-                    self.bonds[i][lane - 5]
-                } else {
-                    self.values[i][j]
-                }
+        self.old_v.copy_from_slice(&self.values);
+        self.old_b.copy_from_slice(&self.bonds);
+        for i in 0..m {
+            let (l, r, d, g, gb, discount) = if model.node_local {
+                self.local_coeffs[i]
+            } else {
+                constant_coeffs.expect("constant AFV coefficients")
             };
-            for i in 0..m {
-                let (l, r, d, g, gb, discount) = coefficients[i];
-                if i == 0 || i + 1 == m {
-                    let (_, diagonal, _, weight) = boundary_row(
-                        model.config.boundary_policy,
-                        i == 0,
-                        theta * dt,
-                        (1.0 - theta) * dt,
-                        discount,
-                    );
-                    rhs[i] =
-                        weight.val * tangent(i) + weight.d[j] * old[i] - diagonal.d[j] * new[i];
-                } else {
-                    let mix = |k: usize| theta * new[k] + (1.0 - theta) * old[k];
-                    rhs[i] = tangent(i)
+            if i == 0 || i + 1 == m {
+                let (_, diagonal, _, weight) = boundary_row(
+                    model.config.boundary_policy,
+                    i == 0,
+                    theta * dt,
+                    (1.0 - theta) * dt,
+                    discount,
+                );
+                for j in 0..5 {
+                    self.rhs_v[i][j] = weight.val * self.old_v[i][j] + weight.d[j] * values[i]
+                        - diagonal.d[j] * next[i];
+                }
+                for (j, lane) in BOND_LANES.iter().copied().enumerate() {
+                    self.rhs_b[i][j] = weight.val * self.old_b[i][j] + weight.d[lane] * bonds[i]
+                        - diagonal.d[lane] * next_bond[i];
+                }
+            } else {
+                let mix_v = [
+                    theta * next[i - 1] + (1.0 - theta) * values[i - 1],
+                    theta * next[i] + (1.0 - theta) * values[i],
+                    theta * next[i + 1] + (1.0 - theta) * values[i + 1],
+                ];
+                let mix_b = [
+                    theta * next_bond[i - 1] + (1.0 - theta) * bonds[i - 1],
+                    theta * next_bond[i] + (1.0 - theta) * bonds[i],
+                    theta * next_bond[i + 1] + (1.0 - theta) * bonds[i + 1],
+                ];
+                for j in 0..5 {
+                    self.rhs_v[i][j] = self.old_v[i][j]
                         + (1.0 - theta)
                             * dt
-                            * (l.val * tangent(i - 1)
-                                + d.val * tangent(i)
-                                + r.val * tangent(i + 1))
-                        + dt * (l.d[j] * mix(i - 1) + d.d[j] * mix(i) + r.d[j] * mix(i + 1))
-                        + dt * if is_bond { gb.d[j] } else { g.d[j] };
+                            * (l.val * self.old_v[i - 1][j]
+                                + d.val * self.old_v[i][j]
+                                + r.val * self.old_v[i + 1][j])
+                        + dt * (l.d[j] * mix_v[0] + d.d[j] * mix_v[1] + r.d[j] * mix_v[2])
+                        + dt * g.d[j];
                 }
-            }
-            solve_tridiagonal_rhs(tri_l, tri_d, &rhs, scratch_c, scratch_d, &mut solved)?;
-            for i in 0..m {
-                if is_bond {
-                    new_bonds[i][lane - 5] = solved[i];
-                } else {
-                    new_values[i][j] = solved[i];
+                for (j, lane) in BOND_LANES.iter().copied().enumerate() {
+                    self.rhs_b[i][j] = self.old_b[i][j]
+                        + (1.0 - theta)
+                            * dt
+                            * (l.val * self.old_b[i - 1][j]
+                                + d.val * self.old_b[i][j]
+                                + r.val * self.old_b[i + 1][j])
+                        + dt * (l.d[lane] * mix_b[0] + d.d[lane] * mix_b[1] + r.d[lane] * mix_b[2])
+                        + dt * gb.d[lane];
                 }
             }
         }
-        self.values = new_values;
-        self.bonds = new_bonds;
+        for j in 0..5 {
+            self.d_prime_v[0][j] = self.rhs_v[0][j] * tri_d[0];
+        }
+        for j in 0..4 {
+            self.d_prime_b[0][j] = self.rhs_b[0][j] * tri_d[0];
+        }
+        for i in 1..m {
+            for j in 0..5 {
+                self.d_prime_v[i][j] =
+                    (self.rhs_v[i][j] - tri_l[i] * self.d_prime_v[i - 1][j]) * tri_d[i];
+            }
+            for j in 0..4 {
+                self.d_prime_b[i][j] =
+                    (self.rhs_b[i][j] - tri_l[i] * self.d_prime_b[i - 1][j]) * tri_d[i];
+            }
+        }
+        for j in 0..5 {
+            self.values[m - 1][j] = self.d_prime_v[m - 1][j];
+        }
+        for j in 0..4 {
+            self.bonds[m - 1][j] = self.d_prime_b[m - 1][j];
+        }
+        for i in (0..m - 1).rev() {
+            for j in 0..5 {
+                self.values[i][j] = self.d_prime_v[i][j] - scratch_c[i] * self.values[i + 1][j];
+            }
+            for j in 0..4 {
+                self.bonds[i][j] = self.d_prime_b[i][j] - scratch_c[i] * self.bonds[i + 1][j];
+            }
+        }
+        if self
+            .values
+            .iter()
+            .flat_map(|row| row.iter())
+            .chain(self.bonds.iter().flat_map(|row| row.iter()))
+            .any(|value| !value.is_finite())
+        {
+            return Err(CbPricingError::NonFiniteResult);
+        }
         Ok(())
     }
     pub fn jump(
@@ -724,26 +829,26 @@ impl Tangents {
         bonds: &[f64],
         target: impl Fn(Jet) -> Jet,
     ) {
-        let old_v = self.values.clone();
-        let old_b = self.bonds.clone();
+        self.old_v.copy_from_slice(&self.values);
+        self.old_b.copy_from_slice(&self.bonds);
         for i in 0..spots.len() {
             let target = target(model.spot(spots[i]));
             let (lower, upper) = interpolation_indices(spots, target.val);
             if lower == upper {
-                self.values[i] = old_v[lower];
-                self.bonds[i] = old_b[lower];
+                self.values[i] = self.old_v[lower];
+                self.bonds[i] = self.old_b[lower];
                 continue;
             }
             let weight = (target - model.spot(spots[lower]))
                 / (model.spot(spots[upper]) - model.spot(spots[lower]));
             for j in 0..5 {
-                self.values[i][j] = (1.0 - weight.val) * old_v[lower][j]
-                    + weight.val * old_v[upper][j]
+                self.values[i][j] = (1.0 - weight.val) * self.old_v[lower][j]
+                    + weight.val * self.old_v[upper][j]
                     + weight.d[j] * (values[upper] - values[lower]);
             }
             for (j, lane) in BOND_LANES.iter().enumerate() {
-                self.bonds[i][j] = (1.0 - weight.val) * old_b[lower][j]
-                    + weight.val * old_b[upper][j]
+                self.bonds[i][j] = (1.0 - weight.val) * self.old_b[lower][j]
+                    + weight.val * self.old_b[upper][j]
                     + weight.d[*lane] * (bonds[upper] - bonds[lower]);
             }
         }
