@@ -76,6 +76,12 @@ pub(crate) struct JumpLaw {
     pub(crate) rollbacks: std::cell::Cell<usize>,
     tangent_output: std::cell::RefCell<Option<JumpGridTangents>>,
     topology_kink: std::cell::Cell<bool>,
+    geometry: Option<PreparedJumpGeometry>,
+    pending_recovery_lane: Option<usize>,
+    separate_pending_recovery: bool,
+    aggregate_work: bool,
+    transport_steps: std::cell::Cell<usize>,
+    work_used: std::cell::Cell<usize>,
 }
 fn normal_bins(mu: f64, sigma: f64, n: usize, tail: f64) -> Vec<(f64, f64)> {
     if sigma == 0.0 {
@@ -211,6 +217,12 @@ impl JumpLaw {
             rollbacks: std::cell::Cell::new(0),
             tangent_output: std::cell::RefCell::new(None),
             topology_kink: std::cell::Cell::new(false),
+            geometry: None,
+            pending_recovery_lane: None,
+            separate_pending_recovery: false,
+            aggregate_work: false,
+            transport_steps: std::cell::Cell::new(0),
+            work_used: std::cell::Cell::new(0),
         })
     }
     fn identity(&self) -> bool {
@@ -224,7 +236,14 @@ impl JumpLaw {
     ) -> Result<Vec<f64>, CbPricingError> {
         let mut refined = vec![times[0]];
         for w in times.windows(2) {
-            let n = (self.grid_intensity * (w[1] - w[0]) / 0.1).ceil().max(1.0);
+            let raw = self.grid_intensity * (w[1] - w[0]) / 0.1;
+            if self.geometry.is_none()
+                && raw >= 1.0
+                && (raw - raw.round()).abs() <= 32.0 * f64::EPSILON.sqrt() * raw.max(1.0)
+            {
+                self.topology_kink.set(true);
+            }
+            let n = raw.ceil().max(1.0);
             if !n.is_finite()
                 || n > max_cells as f64
                 || (refined.len().saturating_add(n as usize)).saturating_mul(nodes) > max_cells
@@ -247,9 +266,9 @@ impl JumpLaw {
         if self.has_tangents()
             && (nodes
                 .checked_mul(steps)
-                .and_then(|n| n.checked_mul(2 * (self.parameters.len() + 1)))
+                .and_then(|n| n.checked_mul(2 * 33))
                 .is_none_or(|n| n > max_cells)
-                || nodes.checked_mul(32 * 12).is_none_or(|n| n > max_cells))
+                || nodes.checked_mul(33 * 16).is_none_or(|n| n > max_cells))
         {
             return Err(limit(
                 "jump value/cash tangent lanes exceed max_working_cells",
@@ -260,13 +279,7 @@ impl JumpLaw {
     pub(crate) fn check_work(&self, nodes: usize, steps: usize) -> Result<(), CbPricingError> {
         if nodes
             .checked_mul(steps)
-            .and_then(|x| {
-                x.checked_mul(if self.has_tangents() {
-                    self.parameters.len() + 1
-                } else {
-                    1
-                })
-            })
+            .and_then(|x| x.checked_mul(if self.has_tangents() { 33 } else { 1 }))
             .and_then(|x| x.checked_mul((self.bins.len() + 1) * 9))
             .is_none_or(|n| n > self.max_work)
         {
@@ -289,13 +302,14 @@ impl JumpLaw {
         sigma: f64,
         recovery: f64,
     ) -> Result<(), CbPricingError> {
+        self.record_transport(spots.len(), false)?;
         let prob = self.lambda * dt;
         let jump_mean: f64 = self.bins.iter().map(|(x, p)| x * p).sum();
         // Normalize the stock moment, never the row mass. The Bernoulli jump
         // step converges to the compound-Poisson generator as dt -> 0.
         let forward = ((r - q + h) * dt).exp() / (1.0 + prob * (jump_mean - 1.0));
         let dx = (spots[1] / spots[0]).ln();
-        let diffusion = jump_diffusion_row(forward, sigma, dt, dx)?;
+        let diffusion = self.diffusion_row(forward, sigma, dt, dx)?;
         let df = (-(r + h) * dt).exp();
         let annuity = annuity(r + h, dt);
         if ![prob, forward, df, annuity].iter().all(|x| x.is_finite())
@@ -415,6 +429,93 @@ fn price_jump_with_law(
 ) -> Result<(JumpAfvPideReport, Option<JumpGridTangents>), CbPricingError> {
     let anchored = root_reset_anchor(contract);
     let contract = &anchored;
+    validate_jump_contract(contract, market, config)?;
+    let price = |c: &ResolvedConvertibleBond,
+                 m: &ConvertibleMarketSnapshot,
+                 d: &DiagnosticsRequest,
+                 straight: bool|
+     -> Result<PriceComponents, CbPricingError> {
+        let mut afv = config.afv;
+        if straight {
+            afv.mandatory_terms = None;
+        }
+        let mut r = price_afv_with_jumps(c, m, &afv, d, &law)?;
+        {
+            r.diagnostics.capability.status = CapabilityStatus::Approximation;
+            r.diagnostics.capability.mode = "resolved AFV jump PIDE".into();
+            r.diagnostics.capability.details.push("spot-linear bin quadrature, moment-normalized first-order jump transport; cash-component zero-stock boundary".into());
+        }
+        Ok((r.total_price, r.bond_floor, r.equity_value, r.diagnostics))
+    };
+    let request = CbPricingRequest {
+        risk: config.risk,
+        diagnostics: config.diagnostics,
+        ..Default::default()
+    };
+    let valuation =
+        price_with_callback(contract, market, &request, &|c, m, d| price(c, m, d, false))?;
+    let tangent_result = law.tangent_output.borrow().clone();
+    law.tangent_enabled.set(false);
+    let clause_attribution = clause_attribution_with(contract, market, &|c, m, straight| {
+        price(c, m, &config.diagnostics, straight).map(|p| p.0)
+    })?;
+    let control = if law.identity() {
+        valuation.model_price
+    } else {
+        let no_jumps = JumpLaw {
+            lambda: 0.0,
+            grid_intensity: law.grid_intensity,
+            bins: vec![(1.0, 1.0)],
+            max_work: config.max_jump_work,
+            parameters: Vec::new(),
+            tangent_enabled: std::cell::Cell::new(false),
+            tangent_bins: Vec::new(),
+            rollbacks: std::cell::Cell::new(0),
+            tangent_output: std::cell::RefCell::new(None),
+            topology_kink: std::cell::Cell::new(false),
+            geometry: None,
+            pending_recovery_lane: None,
+            separate_pending_recovery: false,
+            aggregate_work: false,
+            transport_steps: std::cell::Cell::new(0),
+            work_used: std::cell::Cell::new(0),
+        };
+        let control = price_afv_with_jumps(
+            contract,
+            market,
+            &config.afv,
+            &config.diagnostics,
+            &no_jumps,
+        )?
+        .total_price;
+        law.rollbacks
+            .set(law.rollbacks.get() + no_jumps.rollbacks.get());
+        control
+    };
+    Ok((
+        JumpAfvPideReport {
+            jump_convexity_uplift: valuation.model_price - control,
+            valuation,
+            clause_attribution,
+        },
+        tangent_result,
+    ))
+}
+
+fn validate_jump_contract(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &JumpAfvPideConfig,
+) -> Result<(), CbPricingError> {
+    if contract.valuation_date != market.valuation_date
+        || contract.spec.spec.currency != market.currency
+        || contract.spec.spec.venue != market.venue
+    {
+        return Err(invalid(
+            "jump market identity must match the resolved contract",
+        ));
+    }
+    crate::resolve::validate_clause_owners(contract)?;
     // The 1D bridge retains AFV's explicitly selected trigger approximation;
     // persistent path-dependent strike/notice states are not a spot dimension.
     if config.afv.jdcev.is_some()
@@ -473,70 +574,7 @@ fn price_jump_with_law(
     {
         return Err(CbPricingError::UnsupportedClause("jump PIDE requires deterministic resets and immediate exercise; persistent notice/reset state is not approximated".into()));
     }
-    let price = |c: &ResolvedConvertibleBond,
-                 m: &ConvertibleMarketSnapshot,
-                 d: &DiagnosticsRequest,
-                 straight: bool|
-     -> Result<PriceComponents, CbPricingError> {
-        let mut afv = config.afv;
-        if straight {
-            afv.mandatory_terms = None;
-        }
-        let mut r = price_afv_with_jumps(c, m, &afv, d, &law)?;
-        {
-            r.diagnostics.capability.status = CapabilityStatus::Approximation;
-            r.diagnostics.capability.mode = "resolved AFV jump PIDE".into();
-            r.diagnostics.capability.details.push("spot-linear bin quadrature, moment-normalized first-order jump transport; cash-component zero-stock boundary".into());
-        }
-        Ok((r.total_price, r.bond_floor, r.equity_value, r.diagnostics))
-    };
-    let request = CbPricingRequest {
-        risk: config.risk,
-        diagnostics: config.diagnostics,
-        ..Default::default()
-    };
-    let valuation =
-        price_with_callback(contract, market, &request, &|c, m, d| price(c, m, d, false))?;
-    let tangent_result = law.tangent_output.borrow().clone();
-    law.tangent_enabled.set(false);
-    let clause_attribution = clause_attribution_with(contract, market, &|c, m, straight| {
-        price(c, m, &config.diagnostics, straight).map(|p| p.0)
-    })?;
-    let control = if law.identity() {
-        valuation.model_price
-    } else {
-        let no_jumps = JumpLaw {
-            lambda: 0.0,
-            grid_intensity: law.grid_intensity,
-            bins: vec![(1.0, 1.0)],
-            max_work: config.max_jump_work,
-            parameters: Vec::new(),
-            tangent_enabled: std::cell::Cell::new(false),
-            tangent_bins: Vec::new(),
-            rollbacks: std::cell::Cell::new(0),
-            tangent_output: std::cell::RefCell::new(None),
-            topology_kink: std::cell::Cell::new(false),
-        };
-        let control = price_afv_with_jumps(
-            contract,
-            market,
-            &config.afv,
-            &config.diagnostics,
-            &no_jumps,
-        )?
-        .total_price;
-        law.rollbacks
-            .set(law.rollbacks.get() + no_jumps.rollbacks.get());
-        control
-    };
-    Ok((
-        JumpAfvPideReport {
-            jump_convexity_uplift: valuation.model_price - control,
-            valuation,
-            clause_attribution,
-        },
-        tangent_result,
-    ))
+    Ok(())
 }
 
 use crate::contract::{CorporateAction, TriggerRule};
@@ -913,7 +951,7 @@ impl LegalLayers {
             } else {
                 index + n_resets
             };
-            let counter = c.state.trigger_counters.get(offset);
+            let counter = crate::resolve::owning_counter(c, offset)?;
             out.initial += stride * space.seed_state(counter);
             out.triggers.push(TriggerLayer {
                 space,
@@ -1296,6 +1334,7 @@ fn root_reset_anchor(contract: &ResolvedConvertibleBond) -> ResolvedConvertibleB
             trigger: None,
             ..
         } = event.kind
+            && price > 0.0
         {
             let strike = anchored.state.conversion_price.min(price);
             anchored.state.conversion_ratio *= anchored.state.conversion_price / strike;
@@ -1852,7 +1891,12 @@ impl JumpLaw {
     fn seed(&self, x: f64, parameter: JumpRiskParameter) -> JumpJet {
         JumpJet {
             val: x,
-            d: std::array::from_fn(|j| f64::from(self.parameters.get(j) == Some(&parameter))),
+            d: std::array::from_fn(|j| {
+                f64::from(
+                    self.parameters.get(j) == Some(&parameter)
+                        && self.pending_recovery_lane != Some(j),
+                )
+            }),
         }
     }
 
@@ -1911,6 +1955,23 @@ impl JumpLaw {
                 mean = (mu + sigma * sigma * 0.5).exp();
                 if sigma_j == 0.0 {
                     bins.push((mu.exp(), jc(1.0)));
+                } else if let Some(edges) =
+                    self.geometry.as_ref().and_then(|g| g.merton_edges.as_ref())
+                {
+                    let cdf = |x: f64, shift: JumpJet| {
+                        if x.is_infinite() {
+                            jc(if x > 0.0 { 1.0 } else { 0.0 })
+                        } else {
+                            ((jc(x) - mu) / sigma - shift).norm_cdf()
+                        }
+                    };
+                    for edges in edges.windows(2) {
+                        let mass = cdf(edges[1], jc(0.0)) - cdf(edges[0], jc(0.0));
+                        let moment = mean * (cdf(edges[1], sigma) - cdf(edges[0], sigma));
+                        if mass.val > 1e-300 && moment.val > 0.0 {
+                            bins.push((moment / mass, mass));
+                        }
+                    }
                 } else {
                     let n = config.jump_nodes;
                     let width =
@@ -1951,9 +2012,12 @@ impl JumpLaw {
                 let down = self.seed(eta_down, JumpRiskParameter::KouDownDecay);
                 mean = p * up / (up - 1.0) + (jc(1.0) - p) * down / (down + 1.0);
                 let n = config.jump_nodes / 2;
-                for (eta, sign, weight) in [(up, 1.0, p), (down, -1.0, jc(1.0) - p)] {
-                    // Signed-log bin endpoints are frozen at the base point.
-                    let end = -config.jump_tail_tolerance.ln() / (eta.val - sign).min(eta.val);
+                for (eta, sign, weight) in [(up, 1.0_f64, p), (down, -1.0_f64, jc(1.0) - p)] {
+                    // Finite adaptive endpoints move with eta; the infinite tail is analytic.
+                    let end = self.geometry.as_ref().map_or_else(
+                        || jc(-config.jump_tail_tolerance.ln()) / (eta - sign.max(0.0)),
+                        |g| jc(g.kou_ends[usize::from(sign < 0.0)]),
+                    );
                     for i in 0..n {
                         let lo = end * i as f64 / n as f64;
                         let hi = (i + 1 < n).then_some(end * (i + 1) as f64 / n as f64);
@@ -1993,6 +2057,9 @@ impl JumpLaw {
     ) -> [[f64; 32]; 6] {
         let mut seeds = [[0.0; 32]; 6];
         for (lane, p) in self.parameters.iter().enumerate() {
+            if self.pending_recovery_lane == Some(lane) {
+                continue;
+            }
             match p {
                 JumpRiskParameter::FlatVolatility => seeds[1][lane] = 1.0,
                 JumpRiskParameter::ParallelRate => seeds[2][lane] = 1.0,
@@ -2084,6 +2151,7 @@ impl JumpLaw {
         sigma: JumpJet,
         recovery: JumpJet,
     ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError> {
+        self.record_transport(spots.len(), true)?;
         let probability = self.seed(self.lambda, JumpRiskParameter::JumpIntensity) * dt;
         let mean = self
             .tangent_bins
@@ -2091,7 +2159,7 @@ impl JumpLaw {
             .fold(jc(0.0), |a, (x, p)| a + *x * *p);
         let forward = ((r - q + h) * dt).exp() / (jc(1.0) + probability * (mean - 1.0));
         let dx = (spots[1] / spots[0]).ln();
-        let diffusion = jump_diffusion_row(forward, sigma, dt, dx)?;
+        let diffusion = self.diffusion_row(forward, sigma, dt, dx)?;
         let discount = (-(r + h) * dt).exp();
         let source = h * recovery * jet_annuity(r + h, dt);
         let mut out = vec![jc(0.0); spots.len()];
@@ -2099,14 +2167,20 @@ impl JumpLaw {
         for (i, &s) in spots.iter().enumerate() {
             for &(d, p) in &diffusion {
                 let target = d * s;
-                out[i] += p * (jc(1.0) - probability) * jet_linear(spots, values, bonds[0], target);
-                cash[i] += p * (jc(1.0) - probability) * jet_linear(spots, bonds, bonds[0], target);
+                out[i] +=
+                    p * (jc(1.0) - probability) * self.interpolate(spots, values, bonds[0], target);
+                cash[i] +=
+                    p * (jc(1.0) - probability) * self.interpolate(spots, bonds, bonds[0], target);
                 // Keep zero-intensity and zero-side-mass derivatives alive.
                 for &(jump, mass) in &self.tangent_bins {
-                    out[i] +=
-                        p * probability * mass * jet_linear(spots, values, bonds[0], target * jump);
-                    cash[i] +=
-                        p * probability * mass * jet_linear(spots, bonds, bonds[0], target * jump);
+                    out[i] += p
+                        * probability
+                        * mass
+                        * self.interpolate(spots, values, bonds[0], target * jump);
+                    cash[i] += p
+                        * probability
+                        * mass
+                        * self.interpolate(spots, bonds, bonds[0], target * jump);
                 }
             }
             out[i] = discount * out[i] + source;
@@ -2327,6 +2401,26 @@ pub fn resolve_conversion_delivery(
     election_spot: f64,
     policy: &ConversionDeliveryPolicy,
 ) -> Result<ResolvedConversionDelivery, CbPricingError> {
+    resolve_delivery_election(
+        contract,
+        election_date,
+        units,
+        election_spot,
+        policy,
+        false,
+        None,
+    )
+}
+
+fn resolve_delivery_election(
+    contract: &ResolvedConvertibleBond,
+    election_date: Date,
+    units: f64,
+    election_spot: f64,
+    policy: &ConversionDeliveryPolicy,
+    authorized_forced: bool,
+    terms: Option<(f64, f64)>,
+) -> Result<ResolvedConversionDelivery, CbPricingError> {
     validate_delivery_policy(contract, policy)?;
     let spec = &contract.spec.spec;
     if !units.is_finite()
@@ -2336,7 +2430,7 @@ pub fn resolve_conversion_delivery(
                 .minimum_units
                 .max(spec.conversion_settlement.minimum_units)
         || !nonnegative(election_spot)
-        || !contract.conversion_is_available(election_date)
+        || (!authorized_forced && !contract.conversion_is_available(election_date))
     {
         return Err(invalid("invalid conversion election date, units or spot"));
     }
@@ -2354,7 +2448,8 @@ pub fn resolve_conversion_delivery(
             .adjust(election_date, ql_time::BusinessDayConvention::Following)?;
         contract.calendar.advance_business_days(adjusted, lag)?
     };
-    let (strike, ratio) = conversion_terms_at(contract, Some(election_date), true);
+    let (strike, ratio) =
+        terms.unwrap_or_else(|| conversion_terms_at(contract, Some(election_date), true));
     let raw_shares = units * ratio;
     if !raw_shares.is_finite() || raw_shares >= (1_u64 << 53) as f64 {
         return Err(limit("conversion share count exceeds exact integer range"));
@@ -2399,6 +2494,13 @@ fn delivery_spots(
     market: &ConvertibleMarketSnapshot,
     config: &JumpAfvPideConfig,
 ) -> Result<Vec<f64>, CbPricingError> {
+    if config.afv.spot_nodes < 3
+        || config.afv.time_steps == 0
+        || !config.afv.smoothing_width.is_finite()
+        || config.afv.smoothing_width < 0.0
+    {
+        return Err(invalid("invalid delivery grid or smoothing parameters"));
+    }
     let n = config.afv.spot_nodes.max(15) | 1;
     if n > config.afv.max_working_cells
         || !positive(config.afv.log_half_width)
@@ -2502,49 +2604,33 @@ fn delivery_basis_cohort(
             .into_iter()
             .filter(|t| *t > start_time),
     );
-    let mut actions: std::collections::BTreeMap<Date, Vec<&CorporateAction>> =
-        std::collections::BTreeMap::new();
-    for action in &contract.spec.spec.corporate_actions {
-        let date = contract
-            .calendar
-            .adjust(action.date(), ql_time::BusinessDayConvention::Following)?;
-        if date > start && date <= settlement {
-            pending_action_factor(action, policy)?;
-            actions.entry(date).or_default().push(action);
-            times.push((date - market.valuation_date) as f64 / 365.0);
-        }
-    }
-    for d in &market.dividends {
-        if d.date > start && d.date <= settlement {
-            times.push((d.date - market.valuation_date) as f64 / 365.0);
-        }
-    }
+    let actions = delivery_passive_maps(contract, market, start, settlement)?;
+    times.extend(
+        actions
+            .keys()
+            .map(|date| (*date - market.valuation_date) as f64 / 365.0),
+    );
     if let Some(date) = pending_default_date(contract)?.filter(|d| *d > start && *d <= settlement) {
         times.push((date - market.valuation_date) as f64 / 365.0);
     }
     times.sort_by(f64::total_cmp);
     times.dedup();
-    let times = law.refine_times(
-        &times,
-        n * (law.parameters.len() + 1) * 4,
-        config.afv.max_working_cells,
-    )?;
+    let times = law.refine_times(&times, n * 33 * 4, config.afv.max_working_cells)?;
     law.check_work(n * 3, times.len())?;
     let pending_recovery = match policy.default_settlement {
         PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(r) => {
-            law.seed(r, JumpRiskParameter::Recovery)
+            if let Some(lane) = law.pending_recovery_lane {
+                let mut value = jc(r);
+                value.d[lane] = 1.0;
+                value
+            } else if law.separate_pending_recovery {
+                jc(r)
+            } else {
+                law.seed(r, JumpRiskParameter::Recovery)
+            }
         }
         _ => jc(0.0),
     };
-    for (&date, actions) in &mut actions {
-        actions.sort_by_key(|action| {
-            contract
-                .events_on(date)
-                .iter()
-                .position(|event| event.source_id == action.source_id())
-                .unwrap_or(usize::MAX)
-        });
-    }
     let default_date = pending_default_date(contract)?;
     let mut output = std::collections::BTreeMap::new();
     for index in (0..times.len()).rev() {
@@ -2562,91 +2648,33 @@ fn delivery_basis_cohort(
                 basis.cash.fill(jc(0.0));
                 basis.recovery.fill(pending_recovery);
             } else {
-                let market_dividend: f64 = market
-                    .dividends
-                    .iter()
-                    .filter(|d| d.date == date)
-                    .map(|d| d.amount)
-                    .sum();
-                let has_market_dividend = market.dividends.iter().any(|d| d.date == date);
-                let day_actions = actions.get(&date).map_or(&[][..], Vec::as_slice);
-                let contract_dividend: f64 = day_actions
-                    .iter()
-                    .filter_map(|a| match a {
-                        CorporateAction::Dividend {
-                            amount_per_share, ..
-                        } => Some(*amount_per_share),
-                        _ => None,
-                    })
-                    .sum();
-                let embedded_dividend: f64 = day_actions
-                    .iter()
-                    .filter_map(|action| match action {
-                        CorporateAction::EquityDistribution {
-                            cash_dividend_per_share,
-                            ..
-                        } => Some(*cash_dividend_per_share),
-                        _ => None,
-                    })
-                    .sum();
-                if has_market_dividend && market_dividend < embedded_dividend {
-                    return Err(invalid(
-                        "market dividend conflicts with embedded distribution cash",
-                    ));
-                }
-                let dividend = if has_market_dividend {
-                    market_dividend - embedded_dividend
-                } else {
-                    contract_dividend
-                };
-                if dividend > 0.0 {
-                    let old = basis.clone();
-                    for (i, &spot) in spots.iter().enumerate() {
-                        let target = jc((spot - dividend).max(0.0));
-                        let entitled = if policy.dividend_entitlement
-                            == PendingDividendEntitlement::FromElection
-                        {
-                            dividend
-                        } else {
-                            0.0
-                        };
-                        basis.share[i] =
-                            jet_linear(spots, &old.share, old.share_cash[0], target) + entitled;
-                        basis.share_cash[i] =
-                            jet_linear(spots, &old.share_cash, old.share_cash[0], target)
-                                + entitled;
-                    }
-                }
-                for action in day_actions.iter().rev() {
-                    if matches!(
-                        action,
-                        CorporateAction::Dividend { .. }
-                            | CorporateAction::DownwardReset { .. }
-                            | CorporateAction::PartialRedemption { .. }
-                    ) {
-                        continue;
-                    }
+                for action in actions.get(&date).into_iter().flatten().rev() {
                     let factor = pending_action_factor(action, policy)?;
-                    let entitled_cash = match action {
-                        CorporateAction::EquityDistribution {
-                            cash_dividend_per_share,
-                            ..
-                        } if policy.dividend_entitlement
-                            == PendingDividendEntitlement::FromElection =>
-                        {
-                            *cash_dividend_per_share
+                    let entitled = if policy.dividend_entitlement
+                        == PendingDividendEntitlement::FromElection
+                    {
+                        match action {
+                            CorporateAction::Dividend {
+                                amount_per_share, ..
+                            } => *amount_per_share,
+                            CorporateAction::EquityDistribution {
+                                cash_dividend_per_share,
+                                ..
+                            } => *cash_dividend_per_share,
+                            _ => 0.0,
                         }
-                        _ => 0.0,
+                    } else {
+                        0.0
                     };
                     let old = basis.clone();
                     for (i, &spot) in spots.iter().enumerate() {
                         let target = jc(corporate_action_spot(spot, action));
                         basis.share[i] = jet_linear(spots, &old.share, old.share_cash[0], target)
                             * factor
-                            + entitled_cash;
+                            + entitled;
                         basis.share_cash[i] =
                             jet_linear(spots, &old.share_cash, old.share_cash[0], target) * factor
-                                + entitled_cash;
+                                + entitled;
                     }
                 }
             }
@@ -2903,212 +2931,1418 @@ fn delivery_cb_core(
     policy: &ConversionDeliveryPolicy,
     diagnostics: &DiagnosticsRequest,
 ) -> Result<PriceComponents, CbPricingError> {
-    validate_delivery_policy(contract, policy)?;
-    let spec = &contract.spec.spec;
-    if config.afv.jdcev.is_some()
-        || config.afv.use_volatility_smile
-        || market.cross_currency.is_some()
-        || config.afv.mandatory_terms.is_some()
-        || config.afv.dilution.is_some()
-        || spec
+    let result = delivery_engine(
+        contract,
+        market,
+        jumps,
+        config,
+        policy,
+        &DeliveryClauseConfig::default(),
+        &[],
+    )?;
+    Ok(delivery_components(contract, diagnostics, &result))
+}
+
+/// Immutable numerical geometry for one admitted calibration box. Translated
+/// diffusion support avoids the adaptive centred/fallback switch entirely.
+#[derive(Clone)]
+pub(crate) struct PreparedJumpGeometry {
+    merton_edges: Option<Vec<f64>>,
+    kou_ends: [f64; 2],
+    sigma_max: f64,
+    lambda_max: f64,
+}
+impl PreparedJumpGeometry {
+    pub(crate) fn new(
+        low: CcbJumpModel,
+        high: CcbJumpModel,
+        sigma_max: f64,
+        config: &JumpAfvPideConfig,
+    ) -> Result<Self, CbPricingError> {
+        JumpLaw::new(low, config)?;
+        JumpLaw::new(high, config)?;
+        if !nonnegative(sigma_max) {
+            return Err(invalid("invalid prepared volatility bound"));
+        }
+        let mut g = Self {
+            merton_edges: None,
+            kou_ends: [0.0; 2],
+            sigma_max,
+            lambda_max: 0.0,
+        };
+        match (low, high) {
+            (
+                CcbJumpModel::Merton { mu_j: lo, .. },
+                CcbJumpModel::Merton {
+                    lambda,
+                    mu_j: hi,
+                    sigma_j,
+                },
+            ) => {
+                g.lambda_max = lambda;
+                let w = ql_math::inv_norm_cdf(1.0 - config.jump_tail_tolerance * 0.5).max(4.0)
+                    * sigma_j;
+                let n = config.jump_nodes;
+                let mut edges = vec![f64::NEG_INFINITY];
+                for i in 0..n - 1 {
+                    edges.push(lo - w + (hi - lo + 2.0 * w).max(1e-8) * i as f64 / (n - 2) as f64);
+                }
+                edges.push(f64::INFINITY);
+                g.merton_edges = Some(edges);
+            }
+            (
+                CcbJumpModel::Kou {
+                    eta_up, eta_down, ..
+                },
+                CcbJumpModel::Kou { lambda, .. },
+            ) => {
+                g.lambda_max = lambda;
+                g.kou_ends = [
+                    -config.jump_tail_tolerance.ln() / (eta_up - 1.0),
+                    -config.jump_tail_tolerance.ln() / eta_down,
+                ];
+            }
+            _ => return Err(invalid("calibration must use one jump family")),
+        }
+        Ok(g)
+    }
+}
+impl JumpLaw {
+    fn diffusion_row<T: Real>(
+        &self,
+        forward: T,
+        sigma: T,
+        dt: f64,
+        dx: f64,
+    ) -> Result<Vec<(T, T)>, CbPricingError> {
+        if let Some(g) = &self.geometry {
+            if sigma.val() > g.sigma_max + 1e-12 || sigma.val() < 0.0 {
+                return Err(invalid("trial leaves prepared diffusion domain"));
+            }
+            let variance = g.sigma_max.powi(2) * dt;
+            let width = ((2.02 * (0.5 * variance.exp_m1().sqrt()).asinh())
+                .max((3.0 * variance).sqrt())
+                / dx)
+                .ceil()
+                .max(1.0)
+                * dx;
+            let up = width.exp_m1();
+            let down = (-width).exp_m1();
+            let second = (sigma * sigma * dt).exp() - T::one();
+            let pu = second / (up * (up - down));
+            let pd = second / (down * (down - up));
+            if ![pu.val(), pd.val(), forward.val()]
+                .iter()
+                .all(|v| v.is_finite())
+                || pu.val() < 0.0
+                || pd.val() < 0.0
+                || pu.val() + pd.val() > 1.0
+                || forward.val() <= 0.0
+            {
+                return Err(invalid("trial leaves positive prepared transition domain"));
+            }
+            return Ok(vec![
+                (forward * (1.0 + down), pd),
+                (forward, T::one() - pu - pd),
+                (forward * (1.0 + up), pu),
+            ]);
+        }
+        let raw = (sigma.val() * (3.0 * dt).sqrt()).max(forward.val().ln().abs() * 1.1) / dx;
+        if sigma.val() == 0.0
+            || (raw - raw.round()).abs() <= 32.0 * f64::EPSILON.sqrt() * raw.abs().max(1.0)
+        {
+            self.topology_kink.set(true);
+        }
+        if sigma.val() > 0.0 {
+            let width = raw.ceil().max(1.0) * dx;
+            let up = width.exp_m1();
+            let down = (-width).exp_m1();
+            let mean = forward.val() - 1.0;
+            let second =
+                forward.val().powi(2) * (sigma.val().powi(2) * dt).exp() - 1.0 - 2.0 * mean;
+            let pu = (second - mean * down) / (up * (up - down));
+            let pd = (second - mean * up) / (down * (down - up));
+            if [pu, pd, 1.0 - pu - pd]
+                .iter()
+                .any(|p| p.abs() < 32.0 * f64::EPSILON.sqrt())
+            {
+                self.topology_kink.set(true);
+            }
+        }
+        let row = jump_diffusion_row(forward, sigma, dt, dx)?;
+        if row
+            .iter()
+            .any(|(_, p)| p.val().abs() < 1e-12 || (p.val() - 1.0).abs() < 1e-12)
+        {
+            self.topology_kink.set(true);
+        }
+        Ok(row)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PreparedJumpResult {
+    pub price: f64,
+    pub cash: f64,
+    pub jacobian: Vec<f64>,
+    pub cash_jacobian: Vec<f64>,
+    pub kink: bool,
+    pub solves: usize,
+}
+pub(crate) fn price_prepared_jump_core(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    model: CcbJumpModel,
+    config: &JumpAfvPideConfig,
+    parameters: &[JumpRiskParameter],
+    geometry: &PreparedJumpGeometry,
+) -> Result<PreparedJumpResult, CbPricingError> {
+    validate_jump_contract(contract, market, config)?;
+    let anchored = root_reset_anchor(contract);
+    let mut law = JumpLaw::new(model, config)?;
+    law.geometry = Some(geometry.clone());
+    law.grid_intensity = geometry.lambda_max;
+    if law.lambda > geometry.lambda_max + 1e-12 {
+        return Err(invalid("trial leaves prepared intensity domain"));
+    }
+    law.prepare_tangents(model, config, market, parameters)?;
+    let diagnostics = DiagnosticsRequest {
+        include_convergence: false,
+        ..config.diagnostics
+    };
+    let price = price_afv_with_jumps(&anchored, market, &config.afv, &diagnostics, &law)?;
+    let grid = law.tangent_output.borrow();
+    let grid = grid
+        .as_ref()
+        .ok_or_else(|| invalid("missing prepared tangent grid"))?;
+    let mid = grid.spots.len() / 2;
+    Ok(PreparedJumpResult {
+        price: price.total_price,
+        cash: price.bond_floor,
+        jacobian: grid.derivatives[mid][..parameters.len()].to_vec(),
+        cash_jacobian: grid.cash_derivatives[mid][..parameters.len()].to_vec(),
+        kink: grid.kink,
+        solves: law.rollbacks.get(),
+    })
+}
+
+/// One canonical forward sequence, including actions beyond bond maturity.
+/// Backward callers reverse this sequence as a whole, never by action class.
+fn delivery_passive_maps(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    start: Date,
+    end: Date,
+) -> Result<std::collections::BTreeMap<Date, Vec<CorporateAction>>, CbPricingError> {
+    let mut maps: std::collections::BTreeMap<Date, Vec<CorporateAction>> =
+        std::collections::BTreeMap::new();
+    for action in &contract.spec.spec.corporate_actions {
+        action.validate()?;
+        let date = contract
+            .calendar
+            .adjust(action.date(), ql_time::BusinessDayConvention::Following)?;
+        if date > start
+            && date <= end
+            && !matches!(
+                action,
+                CorporateAction::DownwardReset { .. } | CorporateAction::PartialRedemption { .. }
+            )
+        {
+            maps.entry(date).or_default().push(action.clone());
+        }
+    }
+    for event in &contract.event_book.events {
+        if event.date <= start || event.date > end {
+            continue;
+        }
+        let actions = maps.entry(event.date).or_default();
+        if actions.iter().any(|a| a.source_id() == event.source_id) {
+            continue;
+        }
+        match &event.kind {
+            EventKind::Dividend => actions.push(CorporateAction::Dividend {
+                source_id: event.source_id.clone(),
+                ex_date: event.date,
+                amount_per_share: event.cash_amount,
+            }),
+            EventKind::CorporateAction(action)
+                if !matches!(
+                    action,
+                    CorporateAction::DownwardReset { .. }
+                        | CorporateAction::PartialRedemption { .. }
+                ) =>
+            {
+                actions.push(action.clone())
+            }
+            _ => {}
+        }
+    }
+    for dividend in &market.dividends {
+        if dividend.date > start && dividend.date <= end {
+            maps.entry(dividend.date).or_default();
+        }
+    }
+    for (&date, actions) in &mut maps {
+        if market.dividends.iter().any(|d| d.date == date) {
+            let total: f64 = market
+                .dividends
+                .iter()
+                .filter(|d| d.date == date)
+                .map(|d| d.amount)
+                .sum();
+            let embedded: f64 = actions
+                .iter()
+                .filter_map(|a| match a {
+                    CorporateAction::EquityDistribution {
+                        cash_dividend_per_share,
+                        ..
+                    } => Some(*cash_dividend_per_share),
+                    _ => None,
+                })
+                .sum();
+            if total < embedded {
+                return Err(invalid(
+                    "market dividend conflicts with embedded distribution cash",
+                ));
+            }
+            actions.retain(|a| !matches!(a, CorporateAction::Dividend { .. }));
+            if total > embedded {
+                actions.push(CorporateAction::Dividend {
+                    source_id: "market-dividend".into(),
+                    ex_date: date,
+                    amount_per_share: total - embedded,
+                });
+            }
+        }
+        actions.sort_by(|a, b| {
+            (a.canonical_rank(), a.source_id()).cmp(&(b.canonical_rank(), b.source_id()))
+        });
+    }
+    Ok(maps)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeClock {
+    ExchangeSessions,
+    CalendarDays {
+        adjustment: ql_time::BusinessDayConvention,
+    },
+    ResolvedSchedules,
+}
+#[derive(Clone, Debug)]
+pub struct DeliveryClauseConfig {
+    pub notice_clock: NoticeClock,
+    /// Optional source-ID-specific deadlines, superseding the selected clock.
+    pub resolved_deadlines: Vec<(String, Date)>,
+    pub conversion_during_notice: bool,
+    pub puts_during_notice: bool,
+    pub resets_during_notice: bool,
+    pub conversion_at_call_deadline: bool,
+    pub allow_post_maturity_deadlines: bool,
+}
+impl Default for DeliveryClauseConfig {
+    fn default() -> Self {
+        Self {
+            notice_clock: NoticeClock::ResolvedSchedules,
+            resolved_deadlines: vec![],
+            conversion_during_notice: true,
+            puts_during_notice: true,
+            resets_during_notice: true,
+            conversion_at_call_deadline: true,
+            allow_post_maturity_deadlines: false,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryRiskParameter {
+    Market(JumpRiskParameter),
+    PendingRecovery,
+}
+pub struct DeliveryTangentRequest<'a> {
+    pub parameters: &'a [DeliveryRiskParameter],
+    pub include_spatial_greeks: bool,
+}
+pub struct ConversionDeliveryTangentReport {
+    pub valuation: ConvertibleBondReport,
+    pub price_tangents: Vec<f64>,
+    pub cash_component_tangents: Vec<f64>,
+    pub spatial_delta: f64,
+    pub spatial_gamma: f64,
+    pub spatial_vanna: Option<f64>,
+    pub active_set_kink: bool,
+    pub primal_rollbacks: usize,
+    pub transport_steps: usize,
+    pub legal_states: usize,
+}
+
+pub fn price_cb_with_conversion_delivery_policy_and_clauses(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    jumps: Option<CcbJumpModel>,
+    config: &JumpAfvPideConfig,
+    delivery: &ConversionDeliveryPolicy,
+    clauses: &DeliveryClauseConfig,
+) -> Result<ConvertibleBondReport, CbPricingError> {
+    let request = CbPricingRequest {
+        risk: config.risk,
+        diagnostics: config.diagnostics,
+        ..Default::default()
+    };
+    price_with_callback(contract, market, &request, &|c, m, d| {
+        let r = delivery_engine(c, m, jumps, config, delivery, clauses, &[])?;
+        Ok(delivery_components(c, d, &r))
+    })
+}
+
+pub fn price_cb_with_conversion_delivery_policy_and_tangents(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    jumps: Option<CcbJumpModel>,
+    config: &JumpAfvPideConfig,
+    delivery: &ConversionDeliveryPolicy,
+    clauses: &DeliveryClauseConfig,
+    risk: &DeliveryTangentRequest<'_>,
+) -> Result<ConversionDeliveryTangentReport, CbPricingError> {
+    let output = std::cell::RefCell::new(None);
+    let request = CbPricingRequest {
+        risk: RiskRequest {
+            include_greeks: false,
+            ..config.risk
+        },
+        diagnostics: config.diagnostics,
+        ..Default::default()
+    };
+    let mut valuation = price_with_callback(contract, market, &request, &|c, m, d| {
+        let r = delivery_engine(c, m, jumps, config, delivery, clauses, risk.parameters)?;
+        let result = delivery_components(c, d, &r);
+        *output.borrow_mut() = Some(r);
+        Ok(result)
+    })?;
+    let r = output
+        .into_inner()
+        .ok_or_else(|| invalid("missing delivery tangent result"))?;
+    let mid = r.spots.len() / 2;
+    let (delta, gamma) = if risk.include_spatial_greeks {
+        stock_reconstruction(
+            &r.spots,
+            &r.value.iter().map(|v| v.val).collect::<Vec<_>>(),
+            mid,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let vanna = risk
+        .parameters
+        .iter()
+        .position(|p| *p == DeliveryRiskParameter::Market(JumpRiskParameter::FlatVolatility))
+        .filter(|_| risk.include_spatial_greeks)
+        .map(|j| {
+            stock_reconstruction(
+                &r.spots,
+                &r.value.iter().map(|v| v.d[j]).collect::<Vec<_>>(),
+                mid,
+            )
+            .0
+        });
+    valuation.greeks.delta = delta;
+    valuation.greeks.gamma = gamma;
+    Ok(ConversionDeliveryTangentReport {
+        valuation,
+        price_tangents: r.value[mid].d[..risk.parameters.len()].to_vec(),
+        cash_component_tangents: r.cash[mid].d[..risk.parameters.len()].to_vec(),
+        spatial_delta: delta,
+        spatial_gamma: gamma,
+        spatial_vanna: vanna,
+        active_set_kink: r.kink,
+        primal_rollbacks: r.rollbacks,
+        transport_steps: r.steps,
+        legal_states: r.states,
+    })
+}
+
+type DeliveryGrid = (Vec<Vec<JumpJet>>, Vec<Vec<JumpJet>>);
+#[derive(Clone)]
+struct NoticeClaim {
+    start: Date,
+    end: Date,
+    price: f64,
+    put: bool,
+}
+struct DeliveryEngineResult {
+    spots: Vec<f64>,
+    value: Vec<JumpJet>,
+    cash: Vec<JumpJet>,
+    kink: bool,
+    rollbacks: usize,
+    steps: usize,
+    states: usize,
+}
+struct DeliveryEngine<'a> {
+    contract: &'a ResolvedConvertibleBond,
+    market: &'a ConvertibleMarketSnapshot,
+    config: &'a JumpAfvPideConfig,
+    policy: &'a ConversionDeliveryPolicy,
+    clauses: &'a DeliveryClauseConfig,
+    law: JumpLaw,
+    spots: Vec<f64>,
+    times: Vec<f64>,
+    legal: LegalLayers,
+    resets: Vec<(usize, String)>,
+    variants: Vec<ResolvedConvertibleBond>,
+    maps: std::collections::BTreeMap<Date, Vec<CorporateAction>>,
+    projection_times: Vec<f64>,
+    bases: std::cell::RefCell<std::collections::BTreeMap<(Date, Date), DeliveryBasis>>,
+    notices: std::collections::BTreeMap<String, DeliveryGrid>,
+    kink: std::cell::Cell<bool>,
+    rollbacks: std::cell::Cell<usize>,
+}
+impl LegalLayers {
+    fn for_delivery(c: &ResolvedConvertibleBond, max: usize) -> Result<Self, CbPricingError> {
+        let mut legal = Self::new(c, max)?;
+        let calls = c
+            .spec
+            .spec
             .issuer_calls
             .iter()
-            .any(|c| c.notice_days > 0 || c.trigger.is_some())
-        || spec
-            .holder_puts
+            .filter(|x| x.trigger.is_some())
+            .count();
+        for (j, (i, reset)) in c
+            .spec
+            .spec
+            .resets
             .iter()
-            .any(|c| c.notice_days > 0 || c.trigger.is_some())
-        || spec.resets.iter().any(|r| r.trigger.is_some())
-        || spec.make_whole.is_some()
-        || spec.default_terms.accrued_coupon
-        || !spec.default_terms.policy.deterministic_supported()
-    {
-        return Err(CbPricingError::UnsupportedClause("delivery exercise adapter supports flat single-currency diffusion, hard exercise and deterministic actions".into()));
+            .enumerate()
+            .filter(|(_, x)| x.trigger.is_some())
+            .enumerate()
+        {
+            let space = TriggerStateSpace::new(reset.trigger.unwrap(), max)
+                .map_err(|_| limit("delivery reset mask exceeds state bound"))?;
+            let stride = legal.count;
+            legal.count = legal
+                .count
+                .checked_mul(space.state_count)
+                .filter(|n| *n <= max)
+                .ok_or_else(|| limit("delivery joint masks exceed state bound"))?;
+            let counter = crate::resolve::owning_counter(c, calls + j)?;
+            legal.initial += stride * space.seed_state(counter);
+            legal.triggers.push(TriggerLayer {
+                space,
+                start: c.valuation_date.add_days(1),
+                end: c.calendar.adjust(
+                    reset.effective_date,
+                    ql_time::BusinessDayConvention::Following,
+                )?,
+                protection: None,
+                waivers: vec![],
+                prefix: if reset.source_id.is_empty() {
+                    format!("reset-{i}")
+                } else {
+                    reset.source_id.clone()
+                },
+                stride,
+            });
+        }
+        Ok(legal)
     }
-    let spots = delivery_spots(market, config)?;
-    let n = spots.len();
-    let maturity = contract
-        .event_grid
-        .times
-        .last()
-        .copied()
-        .ok_or_else(|| invalid("missing delivery CB horizon"))?;
-    crate::afv::afv_working_cells(contract, market, &config.afv)?;
-    let mut times =
-        crate::afv::pde_time_grid(contract, market, maturity, config.afv.time_steps.max(8))?;
-    times.extend(
-        contract
-            .future_exchange_dates
+}
+fn delivery_components(
+    c: &ResolvedConvertibleBond,
+    d: &DiagnosticsRequest,
+    r: &DeliveryEngineResult,
+) -> PriceComponents {
+    let mid = r.spots.len() / 2;
+    let mut diagnostics =
+        crate::diagnostics::ModelDiagnostics::baseline(c.state.event_version.clone());
+    diagnostics.capability.status = CapabilityStatus::Approximation;
+    diagnostics.capability.mode = "clause-coupled conversion delivery transport".into();
+    diagnostics.capability.details.push("post-action exercise; frozen elected claims; backward conditional notice values; exact masks only in ExactDiscreteState mode".into());
+    diagnostics.convergence.grid_sizes = vec![r.spots.len()];
+    diagnostics.convergence.time_steps = vec![r.steps];
+    diagnostics.convergence.values = vec![r.value[mid].val];
+    diagnostics.convergence.tolerance = d.convergence_tolerance;
+    (
+        r.value[mid].val,
+        r.cash[mid].val,
+        r.value[mid].val - r.cash[mid].val,
+        diagnostics,
+    )
+}
+fn notice_deadline(
+    c: &ResolvedConvertibleBond,
+    event: &ResolvedEvent,
+    days: u32,
+    clauses: &DeliveryClauseConfig,
+) -> Result<Date, CbPricingError> {
+    let date = if let Some((_, date)) = clauses
+        .resolved_deadlines
+        .iter()
+        .find(|(id, _)| id == &event.source_id)
+    {
+        *date
+    } else {
+        match clauses.notice_clock {
+            NoticeClock::ExchangeSessions => c.calendar.advance_business_days(event.date, days)?,
+            NoticeClock::CalendarDays { adjustment } => {
+                let days = i32::try_from(days).map_err(|_| invalid("notice days overflow"))?;
+                c.calendar.adjust(event.date.add_days(days), adjustment)?
+            }
+            NoticeClock::ResolvedSchedules => c
+                .exercise_schedules
+                .iter()
+                .find(|s| s.source_id == event.source_id)
+                .map(|s| s.exercise_date)
+                .ok_or_else(|| invalid("missing resolved notice deadline"))?,
+        }
+    };
+    if date < event.date
+        || (!clauses.allow_post_maturity_deadlines
+            && date
+                > c.calendar.adjust(
+                    c.spec.spec.maturity_date,
+                    ql_time::BusinessDayConvention::Following,
+                )?)
+    {
+        return Err(invalid("unauthorized notice deadline"));
+    }
+    Ok(date)
+}
+fn delivery_engine(
+    c: &ResolvedConvertibleBond,
+    m: &ConvertibleMarketSnapshot,
+    jumps: Option<CcbJumpModel>,
+    cfg: &JumpAfvPideConfig,
+    policy: &ConversionDeliveryPolicy,
+    clauses: &DeliveryClauseConfig,
+    risk: &[DeliveryRiskParameter],
+) -> Result<DeliveryEngineResult, CbPricingError> {
+    crate::resolve::validate_clause_owners(c)?;
+    validate_delivery_policy(c, policy)?;
+    m.validate_for_pricing()?;
+    if c.valuation_date != m.valuation_date
+        || c.spec.spec.venue != m.venue
+        || c.spec.spec.currency != m.currency
+    {
+        return Err(invalid("delivery market identity mismatch"));
+    }
+    let s = &c.spec.spec;
+    if cfg.afv.jdcev.is_some()
+        || cfg.afv.use_volatility_smile
+        || m.cross_currency.is_some()
+        || cfg.afv.mandatory_terms.is_some()
+        || cfg.afv.dilution.is_some()
+        || s.make_whole.is_some()
+        || (s.default_terms.accrued_coupon
+            && (m
+                .credit_curve
+                .as_ref()
+                .is_some_and(|c| c.hazard_rates.iter().any(|h| *h > 0.0))
+                || risk.iter().any(|p| {
+                    matches!(
+                        p,
+                        DeliveryRiskParameter::Market(
+                            JumpRiskParameter::ParallelHazard | JumpRiskParameter::HazardPillar(_)
+                        )
+                    )
+                })))
+        || !s.default_terms.policy.deterministic_supported()
+        || s.resets.iter().any(|r| r.statutory_floor.is_some())
+    {
+        return Err(CbPricingError::UnsupportedClause("delivery requires flat total-loss dynamics and finite prescribed resets without governance or dilution".into()));
+    }
+    if risk.len() > 32 {
+        return Err(limit("delivery market and pending lanes exceed 32"));
+    }
+    if risk
+        .iter()
+        .filter(|p| **p == DeliveryRiskParameter::PendingRecovery)
+        .count()
+        > 1
+    {
+        return Err(invalid("duplicate pending recovery direction"));
+    }
+    if risk.contains(&DeliveryRiskParameter::PendingRecovery)
+        && !matches!(
+            policy.default_settlement,
+            PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(_)
+        )
+    {
+        return Err(invalid(
+            "pending recovery direction requires cash-recovery policy",
+        ));
+    }
+    for (i, (id, _)) in clauses.resolved_deadlines.iter().enumerate() {
+        if clauses.resolved_deadlines[..i]
             .iter()
-            .filter(|d| contract.conversion_is_available(**d))
-            .map(|d| (*d - contract.valuation_date) as f64 / 365.0),
-    );
-    times.sort_by(f64::total_cmp);
-    times.dedup();
+            .any(|(old, _)| old == id)
+            || !c.event_book.events.iter().any(|e| {
+                &e.source_id == id
+                    && matches!(
+                        e.kind,
+                        EventKind::IssuerCall { .. } | EventKind::HolderPut { .. }
+                    )
+            })
+        {
+            return Err(invalid("invalid or duplicate notice deadline owner"));
+        }
+    }
+    let exact = cfg.afv.future_trigger_mode == crate::state::FutureTriggerMode::ExactDiscreteState;
+    if cfg.afv.future_trigger_mode == crate::state::FutureTriggerMode::UnsupportedClause
+        && s.issuer_calls.iter().any(|x| x.trigger.is_some())
+    {
+        return Err(CbPricingError::UnsupportedClause(
+            "trigger mode rejects clauses".into(),
+        ));
+    }
+    let legal = if exact {
+        LegalLayers::for_delivery(c, cfg.max_legal_states)?
+    } else {
+        LegalLayers {
+            triggers: vec![],
+            count: 1,
+            initial: 0,
+        }
+    };
+    let resets: Vec<_> = s
+        .resets
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.trigger.is_some())
+        .map(|(i, r)| {
+            (
+                i,
+                if r.source_id.is_empty() {
+                    format!("reset-{i}")
+                } else {
+                    r.source_id.clone()
+                },
+            )
+        })
+        .collect();
+    let variants_count = 1usize
+        .checked_shl(resets.len() as u32)
+        .ok_or_else(|| limit("reset-state product overflow"))?;
+    let states = variants_count
+        .checked_mul(legal.count)
+        .filter(|n| *n <= cfg.max_legal_states)
+        .ok_or_else(|| limit("persistent reset/mask product exceeds legal-state bound"))?;
+    let spots = delivery_spots(m, cfg)?;
+    if states
+        .checked_mul(spots.len())
+        .and_then(|n| n.checked_mul(33 * 8))
+        .is_none_or(|n| n > cfg.afv.max_working_cells)
+    {
+        return Err(limit(
+            "delivery 32-lane state storage exceeds working-cell bound",
+        ));
+    }
+    let mut variants = Vec::with_capacity(variants_count);
+    for mask in 0..variants_count {
+        let mut variant = root_reset_anchor(c);
+        variant.state.reset_active = false;
+        for event in &mut variant.event_book.events {
+            if let Some(j) = resets.iter().position(|(_, id)| id == &event.source_id) {
+                if let EventKind::Reset { price, trigger, .. } = &mut event.kind {
+                    if mask & (1 << j) == 0 {
+                        *price = 0.0;
+                    }
+                    *trigger = None;
+                }
+            }
+        }
+        variants.push(root_reset_anchor(&variant));
+    }
+    let maturity = c
+        .calendar
+        .adjust(s.maturity_date, ql_time::BusinessDayConvention::Following)?;
+    let mut claims = Vec::new();
+    let mut end = maturity;
+    for event in &c.event_book.events {
+        if pending_default_date(c)?.is_some_and(|d| event.date >= d) {
+            continue;
+        }
+        let (days, price, put) = match event.kind {
+            EventKind::IssuerCall {
+                notice_days, price, ..
+            } => (notice_days, price, false),
+            EventKind::HolderPut { price, .. } => {
+                let owner = crate::resolve::clause_owner(c, event)?;
+                let crate::resolve::ClauseOwner::Put(i) = owner else {
+                    return Err(invalid("invalid put owner"));
+                };
+                (s.holder_puts[i].notice_days, price, true)
+            }
+            _ => continue,
+        };
+        if days == 0
+            && !clauses
+                .resolved_deadlines
+                .iter()
+                .any(|(id, _)| id == &event.source_id)
+        {
+            continue;
+        }
+        let deadline = notice_deadline(c, event, days, clauses)?;
+        end = end.max(deadline);
+        claims.push((
+            event.source_id.clone(),
+            NoticeClaim {
+                start: event.date,
+                end: deadline,
+                price,
+                put,
+            },
+        ));
+    }
     let model = jumps.unwrap_or(CcbJumpModel::Merton {
         lambda: 0.0,
         mu_j: 0.0,
         sigma_j: 0.0,
     });
-    let mut law = JumpLaw::new(model, config)?;
-    law.prepare_tangents(model, config, market, &[])?;
-    let times = law.refine_times(&times, n, config.afv.max_working_cells)?;
-    law.check_work(n, times.len())?;
-    let sigma = market
-        .equity_surface
-        .ok_or_else(|| invalid("delivery CB volatility missing"))?
-        .flat_volatility;
-    let recovery = market
-        .credit_recovery
-        .unwrap_or(spec.default_terms.recovery_rate);
-    let recovery = if spec.credit_support.secured || spec.credit_support.guarantor.is_some() {
-        0.25 + 0.75 * recovery
-    } else {
-        recovery
-    };
-    let mut values = vec![jc(0.0); n];
-    let mut cash = values.clone();
-    for k in (0..times.len()).rev() {
-        let t = times[k];
-        let date = contract.valuation_date.add_days((t * 365.0).round() as i32);
-        let exact = (date - contract.valuation_date) as f64 / 365.0 == t;
-        let events = if exact { contract.events_on(date) } else { &[] };
-        let available = exact
-            && contract.conversion_is_available(date)
-            && (contract.calendar.is_business_day(date)?
-                || effective_conversion_lag(contract)? == 0);
-        let dividend: f64 = if exact && market.dividends.iter().any(|d| d.date == date) {
-            market
-                .dividends
-                .iter()
-                .filter(|d| d.date == date)
-                .map(|d| d.amount)
-                .sum()
-        } else {
-            events
-                .iter()
-                .filter(|e| matches!(e.kind, EventKind::Dividend))
-                .map(|e| e.cash_amount)
-                .sum()
-        };
-        let terminal = k + 1 == times.len();
-        let default = events.iter().find(|e| matches!(e.kind, EventKind::Default));
-        let slices = if available && default.is_none() {
-            Some(price_conversion_delivery_slices(
-                contract,
-                market,
-                jumps,
-                config,
-                policy,
-                &[date],
-                &[],
-            )?)
-        } else {
-            None
-        };
-        let delivery_values: Vec<_> = slices
-            .as_ref()
-            .map_or_else(Vec::new, |s| s.values[0].iter().map(|v| jc(*v)).collect());
-        let delivery_cash: Vec<_> = slices.as_ref().map_or_else(Vec::new, |s| {
-            s.cash_components[0].iter().map(|v| jc(*v)).collect()
-        });
-        let ratio = conversion_terms_at(contract, Some(date), true).1;
-        let mut projection = crate::afv::ift::Model::<32>::new(
-            contract,
-            market,
-            &config.afv,
-            sigma,
-            market.spot,
-            false,
-            false,
-            None,
-        );
-        projection.seeds = Some([[0.0; 32]; 6]);
-        if slices.is_some() {
-            projection.delivery = Some((&spots, &delivery_values, &delivery_cash, ratio));
+    let mut law = JumpLaw::new(model, cfg)?;
+    let parameters: Vec<_> = risk
+        .iter()
+        .map(|p| match p {
+            DeliveryRiskParameter::Market(p) => *p,
+            DeliveryRiskParameter::PendingRecovery => JumpRiskParameter::Recovery,
+        })
+        .collect();
+    law.prepare_tangents(model, cfg, m, &parameters)?;
+    // Reserve a separate lane even when market recovery was also requested.
+    law.separate_pending_recovery = true;
+    law.aggregate_work = true;
+    law.pending_recovery_lane = risk
+        .iter()
+        .position(|p| *p == DeliveryRiskParameter::PendingRecovery);
+    let horizon = (end - c.valuation_date) as f64 / 365.0;
+    if horizon < 0.0 {
+        return Err(invalid("delivery bond has matured"));
+    }
+    let mut times = vec![0.0, horizon];
+    let nt = cfg.afv.time_steps.max(8);
+    for j in 1..nt {
+        times.push(horizon * j as f64 / nt as f64);
+    }
+    times.extend(
+        c.event_grid
+            .times
+            .iter()
+            .copied()
+            .filter(|t| *t >= 0.0 && *t <= horizon),
+    );
+    times.extend(m.curve_knot_times(horizon));
+    times.extend(crate::afv::conversion_grid_times(c, horizon));
+    let maps = delivery_passive_maps(c, m, c.valuation_date, end)?;
+    times.extend(maps.keys().map(|d| (*d - c.valuation_date) as f64 / 365.0));
+    for day in 1..=(end - c.valuation_date) {
+        let date = c.valuation_date.add_days(day);
+        if (effective_conversion_lag(c)? > 0 || !legal.triggers.is_empty())
+            && c.calendar.is_business_day(date)?
+        {
+            times.push(day as f64 / 365.0);
         }
-        if terminal {
-            let terminal_cash: f64 = events
-                .iter()
-                .filter(|e| matches!(e.kind, EventKind::Coupon | EventKind::Redemption))
-                .map(|e| e.cash_amount)
-                .sum();
-            for i in 0..n {
-                values[i] = jc(terminal_cash);
-                cash[i] = values[i];
-                if available && delivery_values[i].val > values[i].val {
-                    values[i] = delivery_values[i];
-                    cash[i] = delivery_cash[i];
+    }
+    times.extend(
+        claims
+            .iter()
+            .map(|(_, cl)| (cl.end - c.valuation_date) as f64 / 365.0),
+    );
+    times.sort_by(f64::total_cmp);
+    times.dedup();
+    let times = law.refine_times(&times, spots.len(), cfg.afv.max_working_cells)?;
+    let substeps = crate::afv::pde_substeps(c, m, &times, cfg.afv.scheme);
+    let projection_times = times.clone();
+    let mut times = times;
+    times.extend(substeps.iter().flat_map(|s| [s.left, s.right]));
+    times.sort_by(f64::total_cmp);
+    times.dedup();
+    if claims
+        .len()
+        .checked_add(4)
+        .and_then(|n| n.checked_mul(states))
+        .and_then(|n| n.checked_mul(66))
+        .and_then(|n| n.checked_add(6 * 33))
+        .and_then(|n| n.checked_mul(spots.len()))
+        .is_none_or(|n| n > cfg.afv.max_working_cells)
+    {
+        return Err(limit("notice cohort storage exceeds working-cell bound"));
+    }
+    let mut engine = DeliveryEngine {
+        contract: c,
+        market: m,
+        config: cfg,
+        policy,
+        clauses,
+        law,
+        spots,
+        times,
+        legal,
+        resets,
+        variants,
+        maps,
+        projection_times,
+        bases: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+        notices: std::collections::BTreeMap::new(),
+        kink: std::cell::Cell::new(false),
+        rollbacks: std::cell::Cell::new(0),
+    };
+    // Deferred puts are fixed cash claims; solve them before optional call notices.
+    claims.sort_by_key(|(_, cl)| !cl.put);
+    for (id, claim) in claims {
+        let grid = engine.rollback(claim.start, claim.end, Some(&claim))?;
+        engine.notices.insert(id, grid);
+    }
+    let (values, cash) = engine.rollback(c.valuation_date, maturity, None)?;
+    Ok(DeliveryEngineResult {
+        value: values[engine.legal.initial].clone(),
+        cash: cash[engine.legal.initial].clone(),
+        spots: engine.spots,
+        kink: engine.kink.get() || engine.law.topology_kink.get(),
+        rollbacks: engine.rollbacks.get(),
+        steps: engine.law.transport_steps.get(),
+        states,
+    })
+}
+impl DeliveryEngine<'_> {
+    fn terms(
+        &self,
+        mask: usize,
+        date: Date,
+        inclusive: bool,
+        notice: Option<&NoticeClaim>,
+    ) -> (f64, f64) {
+        if let Some(claim) = notice.filter(|_| !self.clauses.resets_during_notice) {
+            let mut c = self.variants[mask].clone();
+            for e in &mut c.event_book.events {
+                if e.date > claim.start
+                    && matches!(
+                        e.kind,
+                        EventKind::Reset { .. }
+                            | EventKind::CorporateAction(CorporateAction::DownwardReset { .. })
+                    )
+                {
+                    e.kind = EventKind::MakeWhole;
                 }
             }
-        } else if t > 0.0 {
-            for event in events.iter().rev() {
-                if let Some(action) = crate::afv::continuation_action(&event.kind) {
+            conversion_terms_at(&c, Some(date), inclusive)
+        } else {
+            conversion_terms_at(&self.variants[mask], Some(date), inclusive)
+        }
+    }
+    fn active(
+        &self,
+        state: usize,
+        event: &ResolvedEvent,
+        rule: Option<&TriggerRule>,
+        spot: f64,
+        strike: f64,
+    ) -> Result<bool, CbPricingError> {
+        let Some(rule) = rule else {
+            return Ok(true);
+        };
+        match self.config.afv.future_trigger_mode {
+            crate::state::FutureTriggerMode::ExactDiscreteState => {
+                let layer = self
+                    .legal
+                    .triggers
+                    .iter()
+                    .find(|t| {
+                        if matches!(event.kind, EventKind::Reset { .. }) {
+                            event.source_id == t.prefix
+                        } else {
+                            event.source_id.starts_with(&t.prefix)
+                        }
+                    })
+                    .ok_or_else(|| invalid("missing delivery clause owner"))?;
+                Ok(layer
+                    .space
+                    .active((state / layer.stride) % layer.space.state_count))
+            }
+            crate::state::FutureTriggerMode::FrozenTriggerStatus => {
+                crate::resolve::frozen_clause_active(self.contract, event)
+            }
+            crate::state::FutureTriggerMode::ImpliedBarrierApproximation => {
+                Ok(rule.qualifies(spot, strike))
+            }
+            _ => Err(CbPricingError::UnsupportedClause(
+                "delivery trigger mode rejects clause".into(),
+            )),
+        }
+    }
+    fn election(
+        &self,
+        date: Date,
+        terms: (f64, f64),
+        forced: bool,
+    ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError> {
+        let delivery = resolve_delivery_election(
+            self.contract,
+            date,
+            1.0,
+            self.market.spot,
+            self.policy,
+            forced,
+            Some(terms),
+        )?;
+        self.bases.borrow_mut().retain(|(e, _), _| *e == date);
+        let key = (date, delivery.settlement_date);
+        if !self.bases.borrow().contains_key(&key) {
+            self.rollbacks.set(self.rollbacks.get() + 1);
+            let basis = delivery_basis_cohort(
+                self.contract,
+                self.market,
+                self.config,
+                &self.law,
+                self.policy,
+                &self.spots,
+                delivery.settlement_date,
+                &[date],
+            )?
+            .remove(&date)
+            .ok_or_else(|| invalid("missing election basis"))?;
+            self.bases.borrow_mut().insert(key, basis);
+        }
+        let bases = self.bases.borrow();
+        let b = &bases[&key];
+        let mut v = Vec::new();
+        let mut cash = Vec::new();
+        for (i, &spot) in self.spots.iter().enumerate() {
+            let common = b.cash[i] * delivery.fixed_cash
+                + b.recovery[i] * (delivery.shares * spot + delivery.fixed_cash);
+            v.push(b.share[i] * delivery.shares + common);
+            cash.push(b.share_cash[i] * delivery.shares + common);
+        }
+        Ok((v, cash))
+    }
+    fn choose(
+        &self,
+        a: JumpJet,
+        ab: JumpJet,
+        b: JumpJet,
+        bb: JumpJet,
+        maximum: bool,
+    ) -> (JumpJet, JumpJet) {
+        let hard = self.choose_hard(a, ab, b, bb, maximum);
+        let width = self.config.afv.smoothing_width;
+        if width == 0.0 {
+            return hard;
+        }
+        let difference = a - b;
+        let sign = if maximum { 1.0 } else { -1.0 };
+        let value = (a + b + (difference * difference + width * width).sqrt() * sign) * 0.5;
+        (
+            value,
+            hard.1.max_val(jc(0.0)).min_val(value.max_val(jc(0.0))),
+        )
+    }
+    fn choose_hard(
+        &self,
+        a: JumpJet,
+        ab: JumpJet,
+        b: JumpJet,
+        bb: JumpJet,
+        maximum: bool,
+    ) -> (JumpJet, JumpJet) {
+        if (a.val - b.val).abs() <= 8.0 * f64::EPSILON * (1.0 + a.val.abs()) && a.d != b.d {
+            self.kink.set(true);
+        }
+        if (b.val > a.val) == maximum && a.val != b.val {
+            (b, bb)
+        } else {
+            (a, ab)
+        }
+    }
+    fn rollback(
+        &self,
+        start: Date,
+        end: Date,
+        notice: Option<&NoticeClaim>,
+    ) -> Result<DeliveryGrid, CbPricingError> {
+        self.rollbacks.set(self.rollbacks.get() + 1);
+        let default = pending_default_date(self.contract)?;
+        let end = default.filter(|d| *d >= start).map_or(end, |d| end.min(d));
+        let start_time = (start - self.contract.valuation_date) as f64 / 365.0;
+        let end_time = (end - self.contract.valuation_date) as f64 / 365.0;
+        let mut times: Vec<_> = self
+            .times
+            .iter()
+            .copied()
+            .filter(|t| *t >= start_time && *t <= end_time)
+            .collect();
+        times.extend([start_time, end_time]);
+        times.sort_by(f64::total_cmp);
+        times.dedup();
+        let n = self.spots.len();
+        let states = self.variants.len() * self.legal.count;
+
+        let mut values = vec![vec![jc(0.0); n]; states];
+        let mut cash = values.clone();
+        for k in (0..times.len()).rev() {
+            let t = times[k];
+            let date = self
+                .contract
+                .valuation_date
+                .add_days((t * 365.0).round() as i32);
+            let exact = (date - self.contract.valuation_date) as f64 / 365.0 == t;
+            let legal_date = crate::afv::conversion_eligibility_date(self.contract, t);
+            let terminal = k + 1 == times.len();
+            // A notice is elected AFTER announcement-date coupons/actions/close.
+            if notice.is_some() && k == 0 && !terminal {
+                break;
+            }
+            let events = if exact {
+                self.contract.events_on(date)
+            } else {
+                &[]
+            };
+            let dated_default = exact && default == Some(date);
+            if dated_default {
+                let amount = if let Some(claim) = notice.filter(|c| c.put) {
+                    claim.price * self.contract.spec.spec.default_terms.recovery_rate
+                } else if let Some(e) = events.iter().find(|e| matches!(e.kind, EventKind::Default))
+                {
+                    default_settlement(self.contract, date, e.cash_amount)
+                } else {
+                    self.contract.outstanding_principal_after_events_at(t)
+                        * self.contract.spec.spec.default_terms.recovery_rate
+                };
+                for row in &mut values {
+                    row.fill(jc(amount));
+                }
+                for row in &mut cash {
+                    row.fill(jc(amount));
+                }
+            } else if terminal
+                || self
+                    .projection_times
+                    .binary_search_by(|x| x.total_cmp(&t))
+                    .is_ok()
+            {
+                let put_claim = notice.is_some_and(|cl| cl.put);
+                let mandatory = events
+                    .iter()
+                    .any(|e| matches!(e.kind, EventKind::MandatoryConversion));
+                let deadline = terminal && notice.is_some_and(|cl| !cl.put);
+                let forced = mandatory || (deadline && self.clauses.conversion_at_call_deadline);
+                let voluntary = !put_claim
+                    && self.contract.conversion_is_available(legal_date)
+                    && (effective_conversion_lag(self.contract)? == 0
+                        || (exact && self.contract.calendar.is_business_day(date)?))
+                    && notice.is_none_or(|_| self.clauses.conversion_during_notice);
+                let available = !put_claim && forced || voluntary;
+                let common: f64 = if put_claim || (notice.is_some() && k == 0) {
+                    0.0
+                } else {
+                    events
+                        .iter()
+                        .filter(|e| {
+                            matches!(e.kind, EventKind::Coupon)
+                                || (matches!(e.kind, EventKind::Redemption)
+                                    && e.source_id != "redemption")
+                        })
+                        .map(|e| e.cash_amount)
+                        .sum()
+                };
+                let redemption: f64 = events
+                    .iter()
+                    .filter(|e| {
+                        matches!(e.kind, EventKind::Redemption) && e.source_id == "redemption"
+                    })
+                    .map(|e| e.cash_amount)
+                    .sum();
+                for mask in 0..self.variants.len() {
+                    let terms = self.terms(mask, legal_date, true, notice);
+                    let election = if available {
+                        Some(self.election(legal_date, terms, forced)?)
+                    } else {
+                        None
+                    };
+                    for history in 0..self.legal.count {
+                        let row = mask * self.legal.count + history;
+                        for i in 0..n {
+                            let (mut v, mut b) = if terminal {
+                                let amount = notice.map_or(redemption, |cl| cl.price);
+                                (jc(amount), jc(amount))
+                            } else {
+                                (values[row][i], cash[row][i])
+                            };
+                            let mut winner = None;
+                            for priority in &self.contract.event_book.conflict_policy.priority {
+                                for e in events {
+                                    if exercise_priority(&e.kind) != Some(*priority) {
+                                        continue;
+                                    }
+                                    let active = match &e.kind {
+                                        EventKind::IssuerCall { trigger, .. } => {
+                                            notice.is_none()
+                                                && self.active(
+                                                    history,
+                                                    e,
+                                                    trigger.as_ref(),
+                                                    self.spots[i],
+                                                    terms.0,
+                                                )?
+                                        }
+                                        EventKind::HolderPut { trigger, .. } => {
+                                            !put_claim
+                                                && notice
+                                                    .is_none_or(|_| self.clauses.puts_during_notice)
+                                                && self.active(
+                                                    history,
+                                                    e,
+                                                    trigger.as_ref(),
+                                                    self.spots[i],
+                                                    terms.0,
+                                                )?
+                                        }
+                                        EventKind::MandatoryConversion => !put_claim,
+                                        _ => false,
+                                    };
+                                    if active {
+                                        winner = Some(*priority);
+                                        break;
+                                    }
+                                }
+                                if winner.is_some() {
+                                    break;
+                                }
+                            }
+                            let active_election = election.as_ref().filter(|_| voluntary
+                                || deadline && self.clauses.conversion_at_call_deadline
+                                || winner == Some(crate::events::ExerciseConflictPriority::MandatoryConversion));
+                            if winner
+                                == Some(
+                                    crate::events::ExerciseConflictPriority::MandatoryConversion,
+                                )
+                            {
+                                let (dv, db) = active_election.ok_or_else(|| {
+                                    invalid("mandatory election has no lawful delivery")
+                                })?;
+                                v = dv[i];
+                                b = db[i];
+                            } else {
+                                for e in events {
+                                    if exercise_priority(&e.kind) != winner {
+                                        continue;
+                                    }
+                                    match &e.kind {
+                                        EventKind::IssuerCall { price, trigger, .. }
+                                            if notice.is_none()
+                                                && self.active(
+                                                    history,
+                                                    e,
+                                                    trigger.as_ref(),
+                                                    self.spots[i],
+                                                    terms.0,
+                                                )? =>
+                                        {
+                                            let (ceiling, cb) = if let Some((nv, nb)) =
+                                                self.notices.get(&e.source_id)
+                                            {
+                                                (nv[row][i], nb[row][i])
+                                            } else if let Some((dv, db)) = active_election {
+                                                self.choose(
+                                                    jc(*price),
+                                                    jc(*price),
+                                                    dv[i],
+                                                    db[i],
+                                                    true,
+                                                )
+                                            } else {
+                                                (jc(*price), jc(*price))
+                                            };
+                                            (v, b) = self.choose(v, b, ceiling, cb, false);
+                                        }
+                                        EventKind::HolderPut { price, trigger, .. }
+                                            if !put_claim
+                                                && notice.is_none_or(|_| {
+                                                    self.clauses.puts_during_notice
+                                                })
+                                                && self.active(
+                                                    history,
+                                                    e,
+                                                    trigger.as_ref(),
+                                                    self.spots[i],
+                                                    terms.0,
+                                                )? =>
+                                        {
+                                            let (pv, pb) =
+                                                self.notices.get(&e.source_id).map_or(
+                                                    (jc(*price), jc(*price)),
+                                                    |(nv, nb)| (nv[row][i], nb[row][i]),
+                                                );
+                                            (v, b) = self.choose(v, b, pv, pb, true);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if let Some((dv, db)) = active_election {
+                                    (v, b) = if terminal {
+                                        self.choose_hard(v, b, dv[i], db[i], true)
+                                    } else {
+                                        self.choose(v, b, dv[i], db[i], true)
+                                    };
+                                }
+                            }
+                            values[row][i] = (v + common).max_val(jc(0.0));
+                            cash[row][i] = (b + common).max_val(jc(0.0)).min_val(values[row][i]);
+                        }
+                    }
+                }
+                // Pull persistent legal states back on the same post-action spot grid.
+                if exact && !(notice.is_some() && k == 0) && !put_claim {
                     let old = values.clone();
-                    let old_b = cash.clone();
-                    for (i, &s) in spots.iter().enumerate() {
-                        let target = jc(corporate_action_spot(s, action));
-                        values[i] = jet_linear(&spots, &old, old_b[0], target) + event.cash_amount;
-                        cash[i] = jet_linear(&spots, &old_b, old_b[0], target) + event.cash_amount;
+                    let old_cash = cash.clone();
+                    for mask in 0..self.variants.len() {
+                        let strike = self.terms(mask, date, false, notice).0;
+                        for history in 0..self.legal.count {
+                            let row = mask * self.legal.count + history;
+                            for (i, &spot) in self.spots.iter().enumerate() {
+                                let observed = if self.contract.calendar.is_business_day(date)? {
+                                    self.legal.observe(
+                                        history,
+                                        date,
+                                        spot,
+                                        strike,
+                                        date == self.contract.valuation_date,
+                                    )
+                                } else {
+                                    history
+                                };
+                                let mut next_mask = mask;
+                                if notice.is_none() || self.clauses.resets_during_notice {
+                                    for e in events {
+                                        if let EventKind::Reset {
+                                            trigger: Some(rule),
+                                            ..
+                                        } = &e.kind
+                                        {
+                                            if self.active(observed, e, Some(rule), spot, strike)? {
+                                                let j = self
+                                                    .resets
+                                                    .iter()
+                                                    .position(|(_, id)| id == &e.source_id)
+                                                    .ok_or_else(|| {
+                                                        invalid("missing persistent reset owner")
+                                                    })?;
+                                                next_mask |= 1 << j;
+                                            }
+                                        }
+                                    }
+                                }
+                                let dest = next_mask * self.legal.count + observed;
+                                values[row][i] = old[dest][i];
+                                cash[row][i] = old_cash[dest][i];
+                            }
+                        }
+                    }
+                    if date > self.contract.valuation_date {
+                        for action in self.maps.get(&date).into_iter().flatten().rev() {
+                            for row in 0..states {
+                                let old = values[row].clone();
+                                let old_cash = cash[row].clone();
+                                for (i, &spot) in self.spots.iter().enumerate() {
+                                    let target = jc(corporate_action_spot(spot, action));
+                                    values[row][i] =
+                                        jet_linear(&self.spots, &old, old_cash[0], target);
+                                    cash[row][i] =
+                                        jet_linear(&self.spots, &old_cash, old_cash[0], target);
+                                }
+                            }
+                        }
                     }
                 }
             }
-            if dividend > 0.0 {
-                let old = values.clone();
-                let old_b = cash.clone();
-                for (i, &s) in spots.iter().enumerate() {
-                    let target = jc((s - dividend).max(0.0));
-                    values[i] = jet_linear(&spots, &old, old_b[0], target);
-                    cash[i] = jet_linear(&spots, &old_b, old_b[0], target);
+            if k > 0 {
+                let left = times[k - 1];
+                let dt = t - left;
+                let seeds = self.law.event_seeds(self.market, left, t);
+                let jet = |v, j: usize| JumpJet {
+                    val: v,
+                    d: seeds[j],
+                };
+                let r = jet(self.market.instantaneous_rate(left, t), 2);
+                let h = jet(self.market.average_hazard_rate(left, t), 3);
+                let q = jet(self.market.average_borrow_rate(left, t), 5);
+                let sigma = jet(
+                    self.market
+                        .equity_surface
+                        .ok_or_else(|| invalid("delivery volatility missing"))?
+                        .flat_volatility,
+                    1,
+                );
+                let mut recovery = jet(
+                    self.market
+                        .credit_recovery
+                        .unwrap_or(self.contract.spec.spec.default_terms.recovery_rate),
+                    4,
+                );
+                if self.contract.spec.spec.credit_support.secured
+                    || self.contract.spec.spec.credit_support.guarantor.is_some()
+                {
+                    recovery = jc(0.25) + recovery * 0.75;
+                }
+                let principal = notice.filter(|cl| cl.put).map_or_else(
+                    || self.contract.outstanding_principal_after_events_at(left),
+                    |cl| cl.price,
+                );
+                for row in 0..states {
+                    (values[row], cash[row]) = self.law.transport_jets(
+                        &self.spots,
+                        &values[row],
+                        &cash[row],
+                        dt,
+                        r,
+                        q,
+                        h,
+                        sigma,
+                        recovery * principal,
+                    )?;
                 }
             }
         }
-        let left = if k == 0 { 0.0 } else { times[k - 1] };
-        let rf = market.instantaneous_rate(left, t.max(left + 1e-12));
-        let borrow = market.average_borrow_rate(left, t.max(left + 1e-12));
-        let hazard = market.average_hazard_rate(left, t.max(left + 1e-12));
-        for i in 0..n {
-            (values[i], cash[i]) = projection.project(
-                values[i],
-                cash[i],
-                jc(spots[i]),
-                exact.then_some(date),
-                crate::afv::conversion_eligibility_date(contract, t),
-                available,
-                rf,
-                borrow,
-                hazard,
-                terminal,
-                dividend,
-            )?;
-        }
-        if k > 0 {
-            (values, cash) = law.transport_jets(
-                &spots,
-                &values,
-                &cash,
-                t - left,
-                jc(rf),
-                jc(borrow),
-                jc(hazard),
-                jc(sigma),
-                jc(recovery * contract.outstanding_principal_after_events_at(left)),
-            )?;
-        }
+        Ok((values, cash))
     }
-    let mut report =
-        crate::diagnostics::ModelDiagnostics::baseline(contract.state.event_version.clone());
-    report.capability.status = CapabilityStatus::Approximation;
-    report.capability.mode = "explicit-policy conversion delivery transport".into();
-    report.capability.details.push("session-date elections, frozen whole shares and cash; post-action election side; defaultable cash".into());
-    report.convergence.grid_sizes = vec![n];
-    report.convergence.time_steps = vec![times.len() - 1];
-    report.convergence.values = vec![values[n / 2].val];
-    report.convergence.tolerance = diagnostics.convergence_tolerance;
-    Ok((
-        values[n / 2].val,
-        cash[n / 2].val,
-        values[n / 2].val - cash[n / 2].val,
-        report,
-    ))
+}
+
+impl JumpLaw {
+    fn record_transport(&self, nodes: usize, jets: bool) -> Result<(), CbPricingError> {
+        self.transport_steps.set(self.transport_steps.get() + 1);
+        if self.aggregate_work {
+            let work = nodes
+                .checked_mul(if jets { 33 } else { 1 })
+                .and_then(|n| n.checked_mul(3 * (self.bins.len() + 1)))
+                .and_then(|n| n.checked_add(self.work_used.get()))
+                .filter(|n| *n <= self.max_work)
+                .ok_or_else(|| {
+                    limit("aggregate delivery/notice transport exceeds max_jump_work")
+                })?;
+            self.work_used.set(work);
+        }
+        Ok(())
+    }
+    fn interpolate(
+        &self,
+        spots: &[f64],
+        values: &[JumpJet],
+        zero: JumpJet,
+        target: JumpJet,
+    ) -> JumpJet {
+        if target.d.iter().any(|d| *d != 0.0) {
+            let index = spots.partition_point(|s| *s < target.val);
+            for k in [index.saturating_sub(1), index] {
+                if k > 0
+                    && k + 1 < spots.len()
+                    && (target.val - spots[k]).abs()
+                        <= 32.0 * f64::EPSILON * (1.0 + target.val.abs())
+                {
+                    let left = (values[k].val - values[k - 1].val) / (spots[k] - spots[k - 1]);
+                    let right = (values[k + 1].val - values[k].val) / (spots[k + 1] - spots[k]);
+                    if (left - right).abs() > 1e-10 * (1.0 + left.abs() + right.abs()) {
+                        self.topology_kink.set(true);
+                    }
+                }
+            }
+        }
+        jet_linear(spots, values, zero, target)
+    }
 }

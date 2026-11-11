@@ -2135,3 +2135,784 @@ impl CbCalibrator {
         })
     }
 }
+
+use crate::pide::{
+    CcbJumpModel, JumpAfvPideConfig, JumpRiskParameter, PreparedJumpGeometry,
+    price_prepared_jump_core,
+};
+
+/// Physical coordinates: flat volatility/recovery and jump-law levels; rate,
+/// borrow and hazard coordinates are additive annual shifts of the row market.
+#[derive(Clone, Copy, Debug)]
+pub struct JumpOasReference {
+    pub model: CcbJumpModel,
+    pub shift_mode: OasShiftMode,
+    pub bracket: (f64, f64),
+}
+
+#[derive(Clone, Debug)]
+pub struct JumpAfvCalibrationConfig {
+    pub initial_model: CcbJumpModel,
+    pub parameters: Vec<JumpRiskParameter>,
+    pub initial_values: Vec<f64>,
+    pub bounds: Vec<(f64, f64)>,
+    pub scales: Vec<f64>,
+    pub prior_center: Vec<f64>,
+    /// Diagonal precision in scaled physical coordinates; never adds data rank.
+    pub prior_precision: Vec<f64>,
+    pub huber_delta: Option<f64>,
+    pub max_iterations: usize,
+    pub gradient_tolerance: f64,
+    pub objective_tolerance: f64,
+    pub rank_tolerance: f64,
+    pub initial_damping: f64,
+    pub pide: JumpAfvPideConfig,
+    pub validate_refinement: bool,
+    pub oas_reference: Option<JumpOasReference>,
+}
+impl Default for JumpAfvCalibrationConfig {
+    fn default() -> Self {
+        Self {
+            initial_model: CcbJumpModel::Merton {
+                lambda: 0.1,
+                mu_j: -0.1,
+                sigma_j: 0.2,
+            },
+            parameters: vec![JumpRiskParameter::JumpIntensity],
+            initial_values: vec![0.1],
+            bounds: vec![(0.0, 2.0)],
+            scales: vec![1.0],
+            prior_center: vec![0.1],
+            prior_precision: vec![0.0],
+            huber_delta: None,
+            max_iterations: 60,
+            gradient_tolerance: 1e-8,
+            objective_tolerance: 1e-12,
+            rank_tolerance: 1e-8,
+            initial_damping: 1e-3,
+            pide: JumpAfvPideConfig::default(),
+            validate_refinement: false,
+            oas_reference: None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JumpCalibrationTermination {
+    ProjectedGradient,
+    IterationLimit,
+    NoDescent,
+}
+#[derive(Clone, Debug)]
+pub struct JumpAfvCalibrationReport {
+    pub fitted_model: CcbJumpModel,
+    pub parameters: Vec<JumpRiskParameter>,
+    pub physical_values: Vec<f64>,
+    pub repriced_quotes: Vec<f64>,
+    pub standardized_residuals: Vec<f64>,
+    pub cash_components: Vec<f64>,
+    /// Native quote and cash derivatives, in caller row/parameter order.
+    pub quote_jacobian: Vec<Vec<f64>>,
+    pub cash_jacobian: Vec<Vec<f64>>,
+    /// Adaptive public-map validation is separate from the prepared fit objective.
+    pub adaptive_validation_prices: Vec<f64>,
+    pub data_jacobian_rank: usize,
+    pub condition_number: f64,
+    pub active_bounds: Vec<bool>,
+    pub prior_used: bool,
+    pub active_set_kink: bool,
+    pub termination: JumpCalibrationTermination,
+    pub converged: bool,
+    pub iterations: usize,
+    pub weighted_objective: f64,
+    pub primal_solves: usize,
+    pub validation_solves: usize,
+    pub refinement_price_changes: Vec<f64>,
+}
+fn jump_fit_invalid(message: &str) -> CbPricingError {
+    CbPricingError::InvalidRequest(message.into())
+}
+
+fn jump_fit_market(
+    model: CcbJumpModel,
+    market: &ConvertibleMarketSnapshot,
+    parameters: &[JumpRiskParameter],
+    values: &[f64],
+) -> Result<(CcbJumpModel, ConvertibleMarketSnapshot), CbPricingError> {
+    let mut model = model;
+    let mut market = market.clone();
+    for (&p, &x) in parameters.iter().zip(values) {
+        match p {
+            JumpRiskParameter::FlatVolatility => {
+                market
+                    .equity_surface
+                    .as_mut()
+                    .ok_or_else(|| jump_fit_invalid("missing calibration volatility"))?
+                    .flat_volatility = x
+            }
+            JumpRiskParameter::ParallelRate => {
+                for (&t, d) in market
+                    .discount_curve
+                    .times
+                    .iter()
+                    .zip(&mut market.discount_curve.discounts)
+                {
+                    *d *= (-x * t).exp();
+                }
+            }
+            JumpRiskParameter::DiscountPillar(i) => {
+                let t = *market
+                    .discount_curve
+                    .times
+                    .get(i)
+                    .ok_or_else(|| jump_fit_invalid("discount pillar out of range"))?;
+                market.discount_curve.discounts[i] *= (-x * t).exp();
+            }
+            JumpRiskParameter::ParallelHazard => {
+                if market
+                    .credit_curve
+                    .as_ref()
+                    .is_some_and(|c| c.hazard_rates.iter().any(|h| h + x < 0.0))
+                    || (market.credit_curve.is_none() && x < 0.0)
+                {
+                    return Err(jump_fit_invalid("negative calibration hazard"));
+                }
+                market = apply_oas_shift(&market, x, OasShiftMode::CreditOnly);
+            }
+            JumpRiskParameter::HazardPillar(i) => {
+                let h = market
+                    .credit_curve
+                    .as_mut()
+                    .and_then(|c| c.hazard_rates.get_mut(i))
+                    .ok_or_else(|| jump_fit_invalid("hazard pillar out of range"))?;
+                *h += x;
+                if *h < 0.0 {
+                    return Err(jump_fit_invalid("negative calibration hazard pillar"));
+                }
+            }
+            JumpRiskParameter::ParallelBorrow => {
+                if let Some(c) = &mut market.borrow_curve {
+                    for y in &mut c.values {
+                        *y += x;
+                    }
+                } else {
+                    market.borrow_curve = Some(crate::market::CurveSnapshot {
+                        times: vec![1.0],
+                        values: vec![x],
+                        extrapolation: crate::market::CurveExtrapolation::FlatForward,
+                    });
+                }
+            }
+            JumpRiskParameter::Recovery => market.credit_recovery = Some(x),
+            JumpRiskParameter::JumpIntensity => match &mut model {
+                CcbJumpModel::Merton { lambda, .. } | CcbJumpModel::Kou { lambda, .. } => {
+                    *lambda = x
+                }
+            },
+            JumpRiskParameter::MertonMean => match &mut model {
+                CcbJumpModel::Merton { mu_j, .. } => *mu_j = x,
+                _ => return Err(jump_fit_invalid("Merton coordinate on Kou law")),
+            },
+            JumpRiskParameter::MertonStdDev => match &mut model {
+                CcbJumpModel::Merton { sigma_j, .. } => *sigma_j = x,
+                _ => return Err(jump_fit_invalid("Merton coordinate on Kou law")),
+            },
+            JumpRiskParameter::KouUpProbability => match &mut model {
+                CcbJumpModel::Kou { p_up, .. } => *p_up = x,
+                _ => return Err(jump_fit_invalid("Kou coordinate on Merton law")),
+            },
+            JumpRiskParameter::KouUpDecay => match &mut model {
+                CcbJumpModel::Kou { eta_up, .. } => *eta_up = x,
+                _ => return Err(jump_fit_invalid("Kou coordinate on Merton law")),
+            },
+            JumpRiskParameter::KouDownDecay => match &mut model {
+                CcbJumpModel::Kou { eta_down, .. } => *eta_down = x,
+                _ => return Err(jump_fit_invalid("Kou coordinate on Merton law")),
+            },
+        }
+    }
+    market.validate_for_pricing()?;
+    Ok((model, market))
+}
+
+/// Column-pivoted, twice-reorthogonalized QR of the scaled DATA Jacobian.
+fn jump_data_rank(rows: &[Vec<f64>], tolerance: f64) -> (usize, f64) {
+    let n = rows.first().map_or(0, Vec::len);
+    let mut cols: Vec<Vec<f64>> = (0..n)
+        .map(|j| rows.iter().map(|r| r[j]).collect())
+        .collect();
+    let norm = |v: &[f64]| ordered_sum(v.iter().map(|x| x * x)).sqrt();
+    let mut diagonals = Vec::new();
+    for k in 0..n {
+        let pivot = (k..n)
+            .max_by(|&a, &b| norm(&cols[a]).total_cmp(&norm(&cols[b])))
+            .unwrap();
+        cols.swap(k, pivot);
+        let d = norm(&cols[k]);
+        let first = diagonals.first().copied().unwrap_or(d);
+        if d <= tolerance * first.max(1e-14) {
+            break;
+        }
+        diagonals.push(d);
+        for v in &mut cols[k] {
+            *v /= d;
+        }
+        for j in k + 1..n {
+            for _ in 0..2 {
+                let dot = ordered_sum(cols[k].iter().zip(&cols[j]).map(|(x, y)| x * y));
+                for i in 0..rows.len() {
+                    cols[j][i] -= dot * cols[k][i];
+                }
+            }
+        }
+    }
+    let rank = diagonals.len();
+    (
+        rank,
+        if rank < n || rank == 0 {
+            f64::INFINITY
+        } else {
+            diagonals[0] / diagonals[rank - 1]
+        },
+    )
+}
+fn jump_linear_solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    let n = b.len();
+    for k in 0..n {
+        let p = (k..n).max_by(|&i, &j| a[i][k].abs().total_cmp(&a[j][k].abs()))?;
+        if a[p][k].abs() < 1e-20 {
+            return None;
+        }
+        a.swap(p, k);
+        b.swap(p, k);
+        for i in k + 1..n {
+            let f = a[i][k] / a[k][k];
+            for j in k..n {
+                a[i][j] -= f * a[k][j];
+            }
+            b[i] -= f * b[k];
+        }
+    }
+    let mut x = vec![0.0; n];
+    for i in (0..n).rev() {
+        x[i] = (b[i] - (i + 1..n).map(|j| a[i][j] * x[j]).sum::<f64>()) / a[i][i];
+    }
+    x.iter().all(|x| x.is_finite()).then_some(x)
+}
+
+struct JumpFitEvaluation {
+    quotes: Vec<f64>,
+    residuals: Vec<f64>,
+    cash: Vec<f64>,
+    jacobian: Vec<Vec<f64>>,
+    cash_jacobian: Vec<Vec<f64>>,
+    data: Vec<Vec<f64>>,
+    weights: Vec<f64>,
+    objective: f64,
+    kink: bool,
+}
+fn jump_fit_evaluate(
+    rows: &[CbPanelObservationRow<'_>],
+    config: &JumpAfvCalibrationConfig,
+    geometry: &[PreparedJumpGeometry],
+    x: &[f64],
+    solves: &mut usize,
+) -> Result<JumpFitEvaluation, CbPricingError> {
+    let mut e = JumpFitEvaluation {
+        quotes: vec![],
+        residuals: vec![],
+        cash: vec![],
+        jacobian: vec![],
+        cash_jacobian: vec![],
+        data: vec![],
+        weights: vec![],
+        objective: 0.0,
+        kink: false,
+    };
+    let mut losses = Vec::new();
+    let mut prices: Vec<crate::pide::PreparedJumpResult> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let (law, market) =
+            jump_fit_market(config.initial_model, row.market, &config.parameters, x)?;
+        let r = if let Some(j) = rows[..i]
+            .iter()
+            .position(|old| old.contract == row.contract && old.market == row.market)
+        {
+            prices[j].clone()
+        } else {
+            let r = price_prepared_jump_core(
+                row.contract,
+                &market,
+                law,
+                &config.pide,
+                &config.parameters,
+                &geometry[i],
+            )?;
+            *solves += r.solves;
+            r
+        };
+        prices.push(r.clone());
+        let mut q = model_quote_value(row.contract, r.price, row.quote.convention);
+        let slope = match row.quote.convention {
+            QuoteConvention::DirtyPrice | QuoteConvention::CleanPrice => {
+                100.0 / row.contract.spec.spec.face_per_unit
+            }
+            QuoteConvention::Yield => {
+                let gross = 1.0 + q;
+                let duration = ordered_sum(
+                    row.contract
+                        .event_book
+                        .events
+                        .iter()
+                        .filter(|e| {
+                            e.date > row.contract.valuation_date
+                                && matches!(
+                                    e.kind,
+                                    crate::events::EventKind::Coupon
+                                        | crate::events::EventKind::Redemption
+                                )
+                        })
+                        .map(|e| {
+                            let t = (e.date - row.contract.valuation_date) as f64 / 365.0;
+                            t * e.cash_amount * (-t * gross.ln()).exp()
+                        }),
+                );
+                -gross / duration
+            }
+            QuoteConvention::Oas => {
+                let (value, derivative) = jump_oas_quote(row, config, r.price, solves)?;
+                q = value;
+                derivative
+            }
+        };
+        if !q.is_finite() || !slope.is_finite() {
+            return Err(CbPricingError::Solver("undefined native jump quote".into()));
+        }
+        let residual = (q - row.quote.target) / row.quote_scale;
+        let d = config.huber_delta.unwrap_or(f64::INFINITY);
+        let robust = if residual.abs() > d {
+            d / residual.abs()
+        } else {
+            1.0
+        };
+        losses.push(
+            row.quote.weight
+                * if residual.abs() > d {
+                    d * (residual.abs() - 0.5 * d)
+                } else {
+                    0.5 * residual * residual
+                },
+        );
+        e.quotes.push(q);
+        e.residuals.push(residual);
+        e.cash.push(r.cash);
+        e.kink |= r.kink;
+        e.data.push(
+            r.jacobian
+                .iter()
+                .zip(&config.scales)
+                .map(|(v, s)| v * slope * s / row.quote_scale * row.quote.weight.sqrt())
+                .collect(),
+        );
+        e.jacobian
+            .push(r.jacobian.iter().map(|v| v * slope).collect());
+        e.cash_jacobian.push(r.cash_jacobian);
+        e.weights.push(robust);
+    }
+    for j in 0..x.len() {
+        losses.push(
+            0.5 * config.prior_precision[j]
+                * ((x[j] - config.prior_center[j]) / config.scales[j]).powi(2),
+        );
+    }
+    e.objective = ordered_sum(losses.into_iter());
+    Ok(e)
+}
+
+// OAS is an inverse quote against an explicit, fixed reference law, never
+// an alias for the fitted hazard coordinate. Reference inversions are counted.
+fn jump_oas_quote(
+    row: &CbPanelObservationRow<'_>,
+    config: &JumpAfvCalibrationConfig,
+    target: f64,
+    solves: &mut usize,
+) -> Result<(f64, f64), CbPricingError> {
+    let reference = config.oas_reference.ok_or_else(|| {
+        CbPricingError::UnsupportedClause(
+            "native jump OAS quotes require a fixed reference model and shift convention".into(),
+        )
+    })?;
+    let (mut lo, mut hi) = reference.bracket;
+    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+        return Err(jump_fit_invalid("invalid OAS reference bracket"));
+    }
+    let parameter = match reference.shift_mode {
+        OasShiftMode::CreditOnly => JumpRiskParameter::ParallelHazard,
+        OasShiftMode::ParallelRatesAndCredit => JumpRiskParameter::ParallelRate,
+    };
+    let geometry = PreparedJumpGeometry::new(
+        reference.model,
+        reference.model,
+        calibration_base_volatility(row.market)?,
+        &config.pide,
+    )?;
+    let mut eval = |shift| {
+        let (_, m) = jump_fit_market(reference.model, row.market, &[parameter], &[shift])?;
+        let p = price_prepared_jump_core(
+            row.contract,
+            &m,
+            reference.model,
+            &config.pide,
+            &[parameter],
+            &geometry,
+        )?;
+        *solves += p.solves;
+        Ok::<_, CbPricingError>((p.price - target, p.jacobian[0]))
+    };
+    let (mut fl, _) = eval(lo)?;
+    let (fh, _) = eval(hi)?;
+    if fl * fh > 0.0 {
+        return Err(CbPricingError::Solver(
+            "native OAS price is not bracketed by reference law".into(),
+        ));
+    }
+    let mut point = 0.5 * (lo + hi);
+    for _ in 0..80 {
+        let (f, d) = eval(point)?;
+        if !d.is_finite() || d.abs() < 1e-14 {
+            return Err(CbPricingError::Solver(
+                "singular native OAS reference slope".into(),
+            ));
+        }
+        if f.abs() <= 1e-11 * (1.0 + target.abs()) || hi - lo < 1e-12 {
+            return Ok((point, 1.0 / d));
+        }
+        if f * fl > 0.0 {
+            lo = point;
+            fl = f;
+        } else {
+            hi = point;
+        }
+        let candidate = point - f / d;
+        point = if candidate > lo && candidate < hi {
+            candidate
+        } else {
+            0.5 * (lo + hi)
+        };
+    }
+    Err(CbPricingError::Solver(
+        "native OAS reference inversion did not converge".into(),
+    ))
+}
+
+pub fn calibrate_jump_afv_pide(
+    row: &CbPanelObservationRow<'_>,
+    config: &JumpAfvCalibrationConfig,
+) -> Result<JumpAfvCalibrationReport, CbPricingError> {
+    calibrate_cb_jump_panel_joint(std::slice::from_ref(row), config)
+}
+
+pub fn calibrate_cb_jump_panel_joint(
+    rows: &[CbPanelObservationRow<'_>],
+    config: &JumpAfvCalibrationConfig,
+) -> Result<JumpAfvCalibrationReport, CbPricingError> {
+    if config.pide.risk.include_greeks
+        && (!config.pide.risk.theta_days.is_finite()
+            || config.pide.risk.theta_days <= 0.0
+            || config.pide.risk.theta_days.fract() != 0.0
+            || config.pide.risk.theta_days > i32::MAX as f64)
+    {
+        return Err(jump_fit_invalid(
+            "final jump theta requires positive integral calendar days",
+        ));
+    }
+    let n = config.parameters.len();
+    if rows.is_empty()
+        || n == 0
+        || n > 32
+        || [
+            config.initial_values.len(),
+            config.bounds.len(),
+            config.scales.len(),
+            config.prior_center.len(),
+            config.prior_precision.len(),
+        ]
+        .iter()
+        .any(|m| *m != n)
+        || config.max_iterations == 0
+        || ![
+            config.gradient_tolerance,
+            config.objective_tolerance,
+            config.rank_tolerance,
+            config.initial_damping,
+        ]
+        .iter()
+        .all(|x| x.is_finite() && *x > 0.0)
+        || config
+            .huber_delta
+            .is_some_and(|d| !d.is_finite() || d <= 0.0)
+    {
+        return Err(jump_fit_invalid(
+            "invalid jump calibration dimensions or controls",
+        ));
+    }
+    for j in 0..n {
+        let (lo, hi) = config.bounds[j];
+        let x = config.initial_values[j];
+        if config.parameters[..j].contains(&config.parameters[j])
+            || ![
+                lo,
+                hi,
+                x,
+                config.scales[j],
+                config.prior_center[j],
+                config.prior_precision[j],
+            ]
+            .iter()
+            .all(|x| x.is_finite())
+            || lo >= hi
+            || x < lo
+            || x > hi
+            || config.scales[j] <= 0.0
+            || config.prior_precision[j] < 0.0
+        {
+            return Err(jump_fit_invalid(
+                "invalid or duplicate jump calibration coordinate",
+            ));
+        }
+    }
+    if config
+        .parameters
+        .contains(&JumpRiskParameter::ParallelHazard)
+        && rows[0].market.credit_curve.as_ref().is_some_and(|c| {
+            (0..c.hazard_rates.len()).all(|j| {
+                config
+                    .parameters
+                    .contains(&JumpRiskParameter::HazardPillar(j))
+            })
+        })
+    {
+        return Err(jump_fit_invalid(
+            "parallel hazard aliases the complete free hazard-pillar basis",
+        ));
+    }
+    let low: Vec<_> = config.bounds.iter().map(|b| b.0).collect();
+    let high: Vec<_> = config.bounds.iter().map(|b| b.1).collect();
+    let mut geometry = Vec::new();
+    for row in rows {
+        validate_joint_quote(&row.quote, &CbCalibrationObjective::default())?;
+        if !row.quote_scale.is_finite() || row.quote_scale <= 0.0 {
+            return Err(jump_fit_invalid("quote scale must be finite and positive"));
+        }
+        if config
+            .parameters
+            .iter()
+            .any(|p| matches!(p, JumpRiskParameter::HazardPillar(_)))
+            && row.market.credit_curve.as_ref().map(|c| &c.pillar_times)
+                != rows[0]
+                    .market
+                    .credit_curve
+                    .as_ref()
+                    .map(|c| &c.pillar_times)
+        {
+            return Err(jump_fit_invalid(
+                "hazard pillars require a common knot schema",
+            ));
+        }
+        if config
+            .parameters
+            .iter()
+            .any(|p| matches!(p, JumpRiskParameter::DiscountPillar(_)))
+            && row.market.discount_curve.times != rows[0].market.discount_curve.times
+        {
+            return Err(jump_fit_invalid(
+                "discount pillars require a common knot schema",
+            ));
+        }
+        let (lo, _) = jump_fit_market(config.initial_model, row.market, &config.parameters, &low)?;
+        let (hi, m) = jump_fit_market(config.initial_model, row.market, &config.parameters, &high)?;
+        geometry.push(PreparedJumpGeometry::new(
+            lo,
+            hi,
+            calibration_base_volatility(&m)?,
+            &config.pide,
+        )?);
+    }
+    let prior = config.prior_precision.iter().any(|p| *p > 0.0);
+    let mut solves = 0;
+    let mut x = config.initial_values.clone();
+    let mut e = jump_fit_evaluate(rows, config, &geometry, &x, &mut solves)?;
+    let mut damping = config.initial_damping;
+    let mut termination = JumpCalibrationTermination::IterationLimit;
+    let mut iterations = 0;
+    for iteration in 0..config.max_iterations {
+        iterations = iteration + 1;
+        let (rank, _) = jump_data_rank(&e.data, config.rank_tolerance);
+        if rank < n {
+            let mut augmented = e.data.clone();
+            for j in 0..n {
+                let mut row = vec![0.0; n];
+                row[j] = config.prior_precision[j].sqrt();
+                augmented.push(row);
+            }
+            if !prior || jump_data_rank(&augmented, config.rank_tolerance).0 < n {
+                return Err(CbPricingError::Solver(format!(
+                    "jump data Jacobian rank {rank} < {n}; the prior must identify every remaining direction"
+                )));
+            }
+        }
+        let mut g = vec![0.0; n];
+        let mut h = vec![vec![0.0; n]; n];
+        for j in 0..n {
+            g[j] = ordered_sum((0..rows.len()).map(|i| {
+                e.weights[i] * e.data[i][j] * e.residuals[i] * rows[i].quote.weight.sqrt()
+            })) + config.prior_precision[j] * (x[j] - config.prior_center[j])
+                / config.scales[j];
+            for k in 0..n {
+                h[j][k] = ordered_sum(
+                    (0..rows.len()).map(|i| e.weights[i] * e.data[i][j] * e.data[i][k]),
+                );
+            }
+            h[j][j] += config.prior_precision[j];
+        }
+        let active: Vec<_> = (0..n)
+            .map(|j| {
+                (x[j] <= config.bounds[j].0 && g[j] > 0.0)
+                    || (x[j] >= config.bounds[j].1 && g[j] < 0.0)
+            })
+            .collect();
+        let pg = (0..n)
+            .filter(|&j| !active[j])
+            .map(|j| g[j].abs())
+            .fold(0.0, f64::max);
+        if pg <= config.gradient_tolerance {
+            termination = JumpCalibrationTermination::ProjectedGradient;
+            break;
+        }
+        let mut accepted = false;
+        for _ in 0..30 {
+            let mut matrix = h.clone();
+            let mut rhs: Vec<_> = g.iter().map(|g| -g).collect();
+            for j in 0..n {
+                matrix[j][j] += damping;
+                if active[j] {
+                    for k in 0..n {
+                        matrix[j][k] = 0.0;
+                        matrix[k][j] = 0.0;
+                    }
+                    matrix[j][j] = 1.0;
+                    rhs[j] = 0.0;
+                }
+            }
+            let Some(step) = jump_linear_solve(matrix, rhs) else {
+                damping *= 10.0;
+                continue;
+            };
+            let trial: Vec<_> = (0..n)
+                .map(|j| {
+                    (x[j] + step[j] * config.scales[j])
+                        .clamp(config.bounds[j].0, config.bounds[j].1)
+                })
+                .collect();
+            let candidate = jump_fit_evaluate(rows, config, &geometry, &trial, &mut solves)?;
+            if candidate.objective < e.objective
+                && e.objective - candidate.objective > config.objective_tolerance * f64::EPSILON
+            {
+                x = trial;
+                e = candidate;
+                damping = (damping * 0.3).max(1e-14);
+                accepted = true;
+                break;
+            }
+            damping *= 10.0;
+        }
+        if !accepted {
+            termination = JumpCalibrationTermination::NoDescent;
+            break;
+        }
+    }
+    let (rank, condition) = jump_data_rank(&e.data, config.rank_tolerance);
+    if rank < n && !prior {
+        return Err(CbPricingError::Solver(
+            "rank-deficient final jump fit".into(),
+        ));
+    }
+    let mut validation_solves = 0;
+    let mut changes = Vec::new();
+    if config.validate_refinement {
+        let mut fine = config.pide;
+        fine.afv.spot_nodes = 2 * fine.afv.spot_nodes - 1;
+        fine.afv.time_steps *= 2;
+        fine.jump_nodes = 2 * fine.jump_nodes - 1;
+        for (i, row) in rows.iter().enumerate() {
+            let (law, m) =
+                jump_fit_market(config.initial_model, row.market, &config.parameters, &x)?;
+            let (lo, _) =
+                jump_fit_market(config.initial_model, row.market, &config.parameters, &low)?;
+            let (hi, upper) =
+                jump_fit_market(config.initial_model, row.market, &config.parameters, &high)?;
+            let g = PreparedJumpGeometry::new(lo, hi, calibration_base_volatility(&upper)?, &fine)?;
+            let r = price_prepared_jump_core(row.contract, &m, law, &fine, &config.parameters, &g)?;
+            let base = price_prepared_jump_core(
+                row.contract,
+                &m,
+                law,
+                &config.pide,
+                &config.parameters,
+                &geometry[i],
+            )?;
+            validation_solves += r.solves + base.solves;
+            changes.push(r.price - base.price);
+        }
+    }
+    let mut adaptive_validation_prices = Vec::new();
+    if config.pide.diagnostics.include_convergence || config.pide.risk.include_greeks {
+        for row in rows {
+            let (model, market) =
+                jump_fit_market(config.initial_model, row.market, &config.parameters, &x)?;
+            let result = crate::pide::price_jump_diffusion_afv_pide_with_tangents(
+                row.contract,
+                &market,
+                model,
+                &config.pide,
+                &crate::pide::JumpTangentRequest {
+                    parameters: &config.parameters,
+                    include_spatial_greeks: config.pide.risk.include_greeks,
+                    theta_days: config
+                        .pide
+                        .risk
+                        .include_greeks
+                        .then_some(config.pide.risk.theta_days as u32),
+                },
+            )?;
+            validation_solves += result.primal_rollbacks;
+            adaptive_validation_prices.push(result.valuation.valuation.model_price);
+        }
+    }
+    let fitted_model =
+        jump_fit_market(config.initial_model, rows[0].market, &config.parameters, &x)?.0;
+    Ok(JumpAfvCalibrationReport {
+        fitted_model,
+        parameters: config.parameters.clone(),
+        active_bounds: (0..n)
+            .map(|j| x[j] == config.bounds[j].0 || x[j] == config.bounds[j].1)
+            .collect(),
+        physical_values: x,
+        repriced_quotes: e.quotes,
+        standardized_residuals: e.residuals,
+        cash_components: e.cash,
+        quote_jacobian: e.jacobian,
+        cash_jacobian: e.cash_jacobian,
+        adaptive_validation_prices,
+        data_jacobian_rank: rank,
+        condition_number: condition,
+        prior_used: prior,
+        active_set_kink: e.kink,
+        termination,
+        converged: termination == JumpCalibrationTermination::ProjectedGradient,
+        iterations,
+        weighted_objective: e.objective,
+        primal_solves: solves + validation_solves,
+        validation_solves,
+        refinement_price_changes: changes,
+    })
+}

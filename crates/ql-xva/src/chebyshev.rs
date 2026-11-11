@@ -150,7 +150,13 @@ impl ChebyshevInterpolant1D {
             };
         }
         for j in 0..=n {
-            let x = a + (b - a) * 0.5 * (1.0 + (std::f64::consts::PI * j as f64 / n as f64).cos());
+            let x = if j == 0 {
+                b
+            } else if j == n {
+                a
+            } else {
+                a + (b - a) * 0.5 * (1.0 + (std::f64::consts::PI * j as f64 / n as f64).cos())
+            };
             nodes.push(x);
             values.push(f(x));
         }
@@ -194,7 +200,15 @@ impl ChebyshevInterpolant1D {
             };
         }
         let nodes = (0..=n)
-            .map(|j| a + (b - a) * 0.5 * (1.0 + (std::f64::consts::PI * j as f64 / n as f64).cos()))
+            .map(|j| {
+                if j == 0 {
+                    b
+                } else if j == n {
+                    a
+                } else {
+                    a + (b - a) * 0.5 * (1.0 + (std::f64::consts::PI * j as f64 / n as f64).cos())
+                }
+            })
             .collect::<Vec<_>>();
         let weights = (0..=n)
             .map(|j| {
@@ -413,6 +427,53 @@ fn lobatto_coefficients(values: &[f64]) -> Vec<f64> {
 pub struct Chebyshev3DValueGradient {
     pub value: f64,
     pub gradient: [f64; 3],
+}
+
+/// Full spatial jet in [x, z, y]; Hessian order [xx, xz, xy, zz, zy, yy].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ChebyshevJet3D {
+    pub value: f64,
+    pub gradient: [f64; 3],
+    pub hessian_upper: [f64; 6],
+}
+
+fn clenshaw_jet(
+    degree: usize,
+    u: f64,
+    scale: f64,
+    axis: usize,
+    coefficient: impl Fn(usize) -> ChebyshevJet3D,
+) -> ChebyshevJet3D {
+    let mut b1 = ChebyshevJet3D::default();
+    let mut b2 = b1;
+    for k in (0..=degree).rev() {
+        let c = coefficient(k);
+        let m = if k == 0 { 1.0 } else { 2.0 };
+        let mut b0 = ChebyshevJet3D {
+            value: m * u * b1.value - b2.value + c.value,
+            gradient: std::array::from_fn(|d| {
+                m * u * b1.gradient[d] - b2.gradient[d] + c.gradient[d]
+            }),
+            hessian_upper: std::array::from_fn(|d| {
+                m * u * b1.hessian_upper[d] - b2.hessian_upper[d] + c.hessian_upper[d]
+            }),
+        };
+        b0.gradient[axis] += m * scale * b1.value;
+        for (h, (i, j)) in [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)]
+            .into_iter()
+            .enumerate()
+        {
+            if i == axis {
+                b0.hessian_upper[h] += m * scale * b1.gradient[j];
+            }
+            if j == axis {
+                b0.hessian_upper[h] += m * scale * b1.gradient[i];
+            }
+        }
+        b2 = b1;
+        b1 = b0;
+    }
+    b1
 }
 
 // Full-weight Clenshaw, carrying inner-contraction derivatives without buffers.
@@ -680,6 +741,41 @@ impl ChebyshevTensor3D {
         })
     }
 
+    /// Nested constant-stack-space Clenshaw, including all six physical-axis second derivatives.
+    pub fn eval_jet_clenshaw(&self, coordinates: [f64; 3]) -> ChebyshevJet3D {
+        if !self.contains(coordinates[0], coordinates[1], coordinates[2]) {
+            return ChebyshevJet3D {
+                value: f64::NAN,
+                gradient: [f64::NAN; 3],
+                hessian_upper: [f64::NAN; 6],
+            };
+        }
+        let scale: [f64; 3] = std::array::from_fn(|d| {
+            if self.degrees[d] == 0 {
+                0.0
+            } else {
+                2.0 / (self.bounds[d].1 - self.bounds[d].0)
+            }
+        });
+        let u: [f64; 3] = std::array::from_fn(|d| {
+            if self.degrees[d] == 0 {
+                0.0
+            } else {
+                2.0 * ((coordinates[d] - self.bounds[d].0) / (self.bounds[d].1 - self.bounds[d].0))
+                    - 1.0
+            }
+        });
+        let [nx, nz, ny] = self.degrees;
+        clenshaw_jet(nx, u[0], scale[0], 0, |i| {
+            clenshaw_jet(nz, u[1], scale[1], 1, |j| {
+                clenshaw_jet(ny, u[2], scale[2], 2, |k| ChebyshevJet3D {
+                    value: self.coefficients[(i * (nz + 1) + j) * (ny + 1) + k],
+                    ..Default::default()
+                })
+            })
+        })
+    }
+
     /// Degree-zero axes have zero interpolation derivatives, not inferred model Greeks.
     pub fn eval_with_derivatives(&self, x: f64, z: f64, y: f64) -> Chebyshev3DEval {
         if !self.contains(x, z, y) {
@@ -740,14 +836,20 @@ fn barycentric_eval_slice(nodes: &[f64], weights: &[f64], values: &[f64], u: f64
         return values[0];
     }
     for (j, &node) in nodes.iter().enumerate() {
-        if (u - node).abs() < 1e-14 {
+        if u == node {
             return values[j];
         }
     }
+    // Scale by the nearest distance: exact hits only, and no reciprocal overflow
+    // even one ULP from a node on a subnormal or very narrow interval.
+    let distance = nodes
+        .iter()
+        .map(|node| (u - node).abs())
+        .fold(f64::INFINITY, f64::min);
     let mut num = 0.0;
     let mut den = 0.0;
     for j in 0..nodes.len() {
-        let q = weights[j] / (u - nodes[j]);
+        let q = weights[j] * (distance / (u - nodes[j]));
         num += q * values[j];
         den += q;
     }

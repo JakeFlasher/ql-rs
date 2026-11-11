@@ -542,6 +542,7 @@ fn checked_fft_certifies_open_moment_domains_and_legacy_falls_back() {
     };
     assert_eq!(kou.exponential_moment_is_finite(1.05), Ok(Some(false)));
     assert_eq!(kou.exponential_moment_is_finite(-5.0), Ok(Some(false)));
+    assert_eq!(kou.exponential_moment_is_finite(1.01), Ok(Some(true)));
     assert!(
         checked(
             &kou,
@@ -568,14 +569,25 @@ fn checked_fft_certifies_open_moment_domains_and_legacy_falls_back() {
             11,
             0.01
         )
-        .unwrap()[0]
-            .is_finite()
+        .is_err()
     );
     let ks = [80.0, 100.0, 120.0];
-    assert_eq!(
-        legacy(&kou, 100.0, &ks, 0.03, 0.0, 1.0, OptionType::Call, 11, 1.5),
-        lewis(&kou, 100.0, &ks, 0.03, 0.0, 1.0, OptionType::Call, 2048)
-    );
+    for alpha in [1.5, 0.01] {
+        assert_eq!(
+            legacy(
+                &kou,
+                100.0,
+                &ks,
+                0.03,
+                0.0,
+                1.0,
+                OptionType::Call,
+                11,
+                alpha
+            ),
+            lewis(&kou, 100.0, &ks, 0.03, 0.0, 1.0, OptionType::Call, 2048)
+        );
+    }
     let cg = CgmyProcess {
         m: 1.5,
         ..cgmy(0.7)
@@ -971,7 +983,7 @@ fn checked_fft_rejects_grid_escape_and_keeps_black_prices_and_parity() {
     let lambda = std::f64::consts::TAU / (n * 0.15);
     let b = n * lambda / 2.0;
     for (x, accepted) in [
-        (-b + 1.01 * lambda, true),
+        (-b + 1.01 * lambda, false), // In-stencil, but catastrophic undamping.
         (-b + 0.99 * lambda, false),
         (-b + (n - 2.01) * lambda, true),
         (-b + (n - 1.99) * lambda, false),
@@ -1350,4 +1362,301 @@ fn cgmy_chirp_z_matches_direct_independent_spacing_quadrature_and_jets() {
     let (up, mid, down) = (quote(0.03 + h), quote(0.03), quote(0.03 - h));
     assert!((ad.d1[0] - (up - down) / (2.0 * h)).abs() < 2e-6);
     assert!((ad.d2[0][0] - (up - 2.0 * mid + down) / (h * h)).abs() < 2e-4);
+}
+
+#[test]
+fn checked_fourier_rejects_requested_arbitrage_but_not_unused_ordinates() {
+    use ql_levy::{QlError, try_carr_madan_fft_levy_price_strip as price};
+    let m = MertonJumpDiffusion {
+        sigma: 0.2,
+        lambda_j: 0.0,
+        mu_j: 0.0,
+        delta_j: 0.0,
+    };
+    for scale in [0.01, 1.0, 1e6] {
+        for strike in [1e-7, 1e-6] {
+            for kind in [OptionType::Call, OptionType::Put] {
+                assert!(matches!(
+                    price(
+                        &m,
+                        100.0 * scale,
+                        &[strike * scale],
+                        0.0,
+                        0.0,
+                        1.0,
+                        kind,
+                        10,
+                        1.5
+                    ),
+                    Err(QlError::InvalidArgument(
+                        "Carr-Madan price violates no-arbitrage bounds"
+                    ))
+                ));
+            }
+        }
+    }
+    for kind in [OptionType::Call, OptionType::Put] {
+        for (spot, rate, div) in [
+            (1e308, 0.0, -1.0),
+            (1e308, -1.0, 0.0),
+            (100.0, 0.0, -1000.0),
+            (100.0, -1000.0, 0.0),
+        ] {
+            assert!(matches!(
+                price(&m, spot, &[spot], rate, div, 1.0, kind, 10, 1.5),
+                Err(QlError::InvalidArgument(
+                    "non-finite discounted spot or strike"
+                ))
+            ));
+        }
+    }
+    // Same shared check on a fractional grid, including the original witness.
+    let mut s = cgmy_cutoff_spec(1.5, 0.01);
+    s.process.c = 0.0;
+    s.fourier_step_eta = 0.15;
+    s.log_strike_step_lambda = std::f64::consts::TAU / (1024.0 * 0.15);
+    s.strikes = vec![1e-7];
+    assert!(matches!(
+        ql_levy::try_evaluate_cgmy_fractional_fft_and_pide(&s),
+        Err(QlError::InvalidArgument(
+            "Carr-Madan price violates no-arbitrage bounds"
+        ))
+    ));
+    // At this wide grid's unused extreme nodes exp(-alpha*k) overflows.
+    // The four nodes used by the ATM request remain representable.
+    s.strikes = vec![100.0];
+    s.log_strike_step_lambda = 8.0;
+    let report = ql_levy::try_evaluate_cgmy_fractional_fft_and_pide(&s).unwrap();
+    let bs = black_scholes_price(100.0, 100.0, 0.2, 1.0, 0.02, 0.0, true);
+    assert!((report.frft_call_prices[0] - bs).abs() < 1e-7);
+}
+
+#[test]
+fn checked_fft_refinement_and_ad_match_black_on_admitted_strikes() {
+    use ql_levy::try_carr_madan_fft_levy_price_strip as price;
+    fn quote<T: Real>(sigma: T, power: usize, kind: OptionType) -> Vec<T> {
+        let m = MertonJumpDiffusion {
+            sigma,
+            lambda_j: T::zero(),
+            mu_j: T::zero(),
+            delta_j: T::zero(),
+        };
+        price(
+            &m,
+            T::from_f64(100.0),
+            &[T::from_f64(80.0), T::from_f64(100.0), T::from_f64(120.0)],
+            T::from_f64(-0.02),
+            T::from_f64(0.01),
+            T::one(),
+            kind,
+            power,
+            1.5,
+        )
+        .unwrap()
+    }
+    for kind in [OptionType::Call, OptionType::Put] {
+        let oracle: Vec<_> = [80.0, 100.0, 120.0]
+            .into_iter()
+            .map(|k| black_scholes_price(100.0, k, 0.2, 1.0, -0.02, 0.01, kind.is_call()))
+            .collect();
+        let errors: Vec<f64> = [10, 11, 13]
+            .into_iter()
+            .map(|n| {
+                quote(0.2, n, kind)
+                    .iter()
+                    .zip(&oracle)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f64::max)
+            })
+            .collect();
+        assert!(errors[2] < errors[1] && errors[1] < errors[0], "{errors:?}");
+        assert!(errors[2] < 1e-4);
+        let d1 = quote(Dual::<1>::variable(0.2, 0), 13, kind);
+        let d2 = quote(Dual2::<1>::variable(0.2, 0), 13, kind);
+        for (i, k) in [80.0, 100.0, 120.0].into_iter().enumerate() {
+            let exact: Dual2<1> = black_scholes_price(
+                Dual2::from_value(100.0),
+                Dual2::from_value(k),
+                Dual2::variable(0.2, 0),
+                Dual2::one(),
+                Dual2::from_value(-0.02),
+                Dual2::from_value(0.01),
+                kind.is_call(),
+            );
+            assert!((d1[i].val - d2[i].val).abs() < 1e-12);
+            assert!((d1[i].d[0] - d2[i].d1[0]).abs() < 1e-12);
+            assert!((d2[i].d1[0] - exact.d1[0]).abs() < 1e-3);
+            assert!((d2[i].d2[0][0] - exact.d2[0][0]).abs() < 0.02);
+        }
+    }
+}
+
+fn cgmy_cutoff_spec<T: Real>(y: T, eps: T) -> ql_levy::CgmyFractionalFftAndPideSpec<T> {
+    ql_levy::CgmyFractionalFftAndPideSpec {
+        process: CgmyProcess {
+            sigma: T::from_f64(0.2),
+            c: T::from_f64(0.05),
+            g: T::from_f64(5.0),
+            m: T::from_f64(6.0),
+            y,
+        },
+        spot: T::from_f64(100.0),
+        strikes: vec![T::from_f64(100.0)],
+        risk_free_rate: T::from_f64(0.02),
+        dividend_yield: T::zero(),
+        expiry: T::one(),
+        damping_alpha: 1.5,
+        fourier_step_eta: 0.15,
+        log_strike_step_lambda: 0.01,
+        small_jump_cutoff_eps: eps,
+    }
+}
+
+#[test]
+fn cgmy_actual_small_cutoff_preserves_variance_and_parameter_jets() {
+    use ql_levy::try_evaluate_cgmy_fractional_fft_and_pide_with_jets as checked;
+    for y in [1.0 - 1e-7, 1.0, 1.0 + 1e-7, 1.5, 1.99, 2.0 - 1e-8] {
+        // Scale C near two so the Fourier problem stays centrally admissible.
+        let c = if y > 1.9 { 0.01 * (2.0 - y) } else { 0.05 };
+        let mut s = cgmy_cutoff_spec(y, 1e-20);
+        s.process.c = c;
+        let got = checked(&s).unwrap();
+        let p = 2.0 - y;
+        let leading = 2.0 * c * 1e-20_f64.powf(p) / p;
+        assert!((got.small_jump_diffusion_variance / leading - 1.0).abs() < 2e-10);
+        s.small_jump_cutoff_eps = 1e-12;
+        let larger = checked(&s).unwrap();
+        assert!(
+            (larger.small_jump_diffusion_variance
+                / got.small_jump_diffusion_variance
+                / 1e8_f64.powf(p)
+                - 1.0)
+                .abs()
+                < 1e-10
+        );
+        assert_eq!(larger.frft_call_prices, got.frft_call_prices);
+
+        let mut ad_spec = cgmy_cutoff_spec(Dual2::<2>::variable(y, 1), Dual2::variable(1e-20, 0));
+        ad_spec.process.c = Dual2::from_value(c);
+        let ad = checked(&ad_spec).unwrap().small_jump_diffusion_variance;
+        let log_eps = 1e-20_f64.ln();
+        let expected_first = [leading * p / 1e-20, leading * (1.0 / p - log_eps)];
+        let expected_second = [
+            [
+                leading * p * (p - 1.0) / 1e-40,
+                -leading * p * log_eps / 1e-20,
+            ],
+            [
+                -leading * p * log_eps / 1e-20,
+                leading * ((1.0 / p - log_eps).powi(2) + 1.0 / (p * p)),
+            ],
+        ];
+        for i in 0..2 {
+            assert!((ad.d1[i] / expected_first[i] - 1.0).abs() < 3e-10);
+            for j in 0..2 {
+                if expected_second[i][j] != 0.0 {
+                    assert!(
+                        (ad.d2[i][j] / expected_second[i][j] - 1.0).abs() < 3e-9,
+                        "Y={y} ({i},{j}) {ad:?}"
+                    );
+                } else {
+                    // At Y=1 the next (tempering) term supplies the curvature.
+                    assert!((ad.d2[0][0] + c * (5.0 + 6.0)).abs() < 1e-9);
+                }
+            }
+        }
+        let mut first_spec = cgmy_cutoff_spec(Dual::<1>::from_value(y), Dual::variable(1e-20, 0));
+        first_spec.process.c = Dual::from_value(c);
+        let first = checked(&first_spec).unwrap().small_jump_diffusion_variance;
+        assert!((first.d[0] / ad.d1[0] - 1.0).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn cgmy_cutoff_diagnostics_match_integrals_fd_and_zero_intensity() {
+    use ql_levy::try_evaluate_cgmy_fractional_fft_and_pide_with_jets as checked;
+    let eps = 0.2;
+    let s = cgmy_cutoff_spec(1.0, eps);
+    let q = checked(&s).unwrap();
+    // At Y=1 the local variance integral has an elementary exact oracle.
+    let exact = s.process.c * (-(-5.0_f64 * eps).exp_m1() / 5.0 - (-6.0_f64 * eps).exp_m1() / 6.0);
+    assert!((q.small_jump_diffusion_variance - exact).abs() < 3e-12);
+    let ad = checked(&cgmy_cutoff_spec(
+        Dual2::<1>::one(),
+        Dual2::variable(eps, 0),
+    ))
+    .unwrap();
+    let d1 = 0.05 * ((-5.0_f64 * eps).exp() + (-6.0_f64 * eps).exp());
+    let d2 = -0.05 * (5.0 * (-5.0_f64 * eps).exp() + 6.0 * (-6.0_f64 * eps).exp());
+    assert!((ad.small_jump_diffusion_variance.d1[0] - d1).abs() < 1e-11);
+    assert!((ad.small_jump_diffusion_variance.d2[0][0] - d2).abs() < 1e-10);
+    for h in [1e-4, 2e-4, 4e-4] {
+        let up = checked(&cgmy_cutoff_spec(1.0, eps + h)).unwrap();
+        let dn = checked(&cgmy_cutoff_spec(1.0, eps - h)).unwrap();
+        assert!(up.small_jump_diffusion_variance > dn.small_jump_diffusion_variance);
+        assert!(up.pide_nonlocal_jump_generator_atm < dn.pide_nonlocal_jump_generator_atm);
+        let (u, d, m) = (
+            up.pide_nonlocal_jump_generator_atm,
+            dn.pide_nonlocal_jump_generator_atm,
+            q.pide_nonlocal_jump_generator_atm,
+        );
+        assert!((ad.pide_nonlocal_jump_generator_atm.d1[0] - (u - d) / (2.0 * h)).abs() < 2e-5);
+        assert!(
+            (ad.pide_nonlocal_jump_generator_atm.d2[0][0] - (u - 2.0 * m + d) / (h * h)).abs()
+                < 2e-4
+        );
+    }
+    let full = checked(&cgmy_cutoff_spec(1.0, 3.0)).unwrap();
+    assert_eq!(full.pide_nonlocal_jump_generator_atm, 0.0);
+    let mut zero = cgmy_cutoff_spec(Dual2::<1>::from_value(1.5), Dual2::from_value(1e-20));
+    zero.process.c = Dual2::variable(0.0, 0);
+    let zero = checked(&zero).unwrap();
+    assert_eq!(zero.small_jump_diffusion_variance.val, 0.0);
+    assert!((zero.small_jump_diffusion_variance.d1[0] / 4e-10 - 1.0).abs() < 2e-10);
+    assert_eq!(zero.pide_nonlocal_jump_generator_atm.val, 0.0);
+    assert!(zero.pide_nonlocal_jump_generator_atm.d1[0] > 0.0);
+}
+
+#[test]
+fn cgmy_checked_cutoff_distinguishes_underflow_and_derivative_overflow() {
+    use ql_levy::{
+        try_evaluate_cgmy_fractional_fft_and_pide as checked,
+        try_evaluate_cgmy_fractional_fft_and_pide_with_jets as jets,
+    };
+    for eps in [0.0, -1.0, 3.01, f64::NAN, f64::INFINITY] {
+        assert!(checked(&cgmy_cutoff_spec(1.5, eps)).is_err());
+    }
+    assert!(checked(&cgmy_cutoff_spec(0.5, 1e-300)).is_err()); // Positive variance underflows.
+    assert!(jets(&cgmy_cutoff_spec(1.5, 1e-220)).is_ok());
+    assert!(
+        jets(&cgmy_cutoff_spec(
+            Dual::<1>::from_value(1.5),
+            Dual::variable(1e-220, 0)
+        ))
+        .is_ok()
+    );
+    assert!(
+        jets(&cgmy_cutoff_spec(
+            Dual2::<1>::from_value(1.5),
+            Dual2::variable(1e-220, 0)
+        ))
+        .is_err()
+    ); // Finite primal, overflowing epsilon curvature.
+    let mut bad = cgmy_cutoff_spec(Dual2::<1>::from_value(1.5), Dual2::from_value(1e-20));
+    bad.process.c.d2[0][0] = f64::NAN;
+    assert!(jets(&bad).is_err());
+    bad.process.c = Dual2::from_value(0.05);
+    bad.small_jump_cutoff_eps.d1[0] = 1e308;
+    assert!(jets(&bad).is_err());
+    let mut zero = cgmy_cutoff_spec(0.5, 1e-300);
+    zero.process.c = 0.0;
+    assert_eq!(checked(&zero).unwrap().small_jump_diffusion_variance, 0.0);
+    let mut zero_ad = cgmy_cutoff_spec(Dual2::<1>::from_value(0.5), Dual2::from_value(1e-300));
+    zero_ad.process.c = Dual2::zero();
+    assert_eq!(
+        jets(&zero_ad).unwrap().small_jump_diffusion_variance.val,
+        0.0
+    );
+    zero_ad.process.c = Dual2::variable(0.0, 0);
+    assert!(jets(&zero_ad).is_err()); // A required C derivative, not the zero-C value, underflows.
 }

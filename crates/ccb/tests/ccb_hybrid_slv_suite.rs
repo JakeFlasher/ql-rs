@@ -3021,3 +3021,143 @@ fn w7_cash_dividend_path_jacobian_and_unique_shared_issuer_score() {
         }
     }
 }
+
+#[test]
+fn w8_full_hybrid_jet_physical_hessian_and_collapsed_identification() {
+    use ccb::*;
+    let key = event_state();
+    let bounds = [(3.0, 5.0), (-0.1, 0.1), (-0.5, 0.5)];
+    let slice = fit_hybrid_cb_chebyshev_slice_3d(0.5, key.clone(), bounds, [2, 2, 2], |x, z, y| {
+        10.0 + x * x + 3.0 * x * z - 2.0 * x * y + z * y + 4.0 * z * z + 5.0 * y * y
+    })
+    .unwrap();
+    let state = HybridCbConditionalState {
+        horizon_time: 0.5,
+        log_spot: 4.1,
+        rate_z: 0.02,
+        hazard_y: 0.3,
+    };
+    let j = slice.eval_value_gradient_hessian(state, &key).unwrap();
+    for (a, b) in j
+        .hessian_upper
+        .into_iter()
+        .zip([2.0, 3.0, -2.0, 8.0, 1.0, 10.0])
+    {
+        assert!((a - b).abs() < 1e-9);
+    }
+    assert_eq!(j.identified_axes, [true; 3]);
+    let spot = state.log_spot.exp();
+    let hazard = 0.2 * state.hazard_y.exp();
+    let m = j.market_jet(spot, 2.0, hazard).unwrap();
+    let expected = [
+        (2.0 - j.gradient[0]) / spot / spot,
+        6.0 / spot,
+        -2.0 / spot / hazard,
+        32.0,
+        2.0 / hazard,
+        (10.0 - j.gradient[2]) / hazard / hazard,
+    ];
+    for (a, b) in m.hessian_upper.into_iter().zip(expected) {
+        assert!((a - b).abs() < 1e-8);
+    }
+    assert!(j.market_jet(spot, 1.0, 0.0).is_err());
+    assert!(
+        slice
+            .eval_value_gradient_hessian(
+                HybridCbConditionalState {
+                    rate_z: 0.11,
+                    ..state
+                },
+                &key
+            )
+            .is_err()
+    );
+    let collapsed = fit_hybrid_cb_chebyshev_slice_3d(
+        0.5,
+        key.clone(),
+        [(4.1, 4.1), (0.02, 0.02), (0.3, 0.3)],
+        [0; 3],
+        |_, _, _| 100.0,
+    )
+    .unwrap();
+    let j = collapsed.eval_value_gradient_hessian(state, &key).unwrap();
+    assert_eq!(j.identified_axes, [false; 3]);
+    assert!(j.market_jet(spot, 1.0, hazard).is_err());
+}
+
+#[test]
+fn w8_conditioned_root_patch_is_prepared_not_a_clamped_query() {
+    use ccb::*;
+    let base = simple_contract(false);
+    let mut spec = base.spec.spec.clone();
+    spec.conversion.window_start = spec.maturity_date;
+    let c = resolve_contract(
+        spec.validate().unwrap(),
+        &base.calendar,
+        base.valuation_date,
+        None,
+    )
+    .unwrap();
+    let mut m = market(Some(0.02));
+    m.spot = 10.0;
+    m.equity_surface.as_mut().unwrap().spot = 10.0;
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.0;
+    let cfg = LsmcConfig {
+        num_paths: 128,
+        steps_per_year: 4,
+        basis_degree: 0,
+        antithetic_control_variate: true,
+        ..Default::default()
+    };
+    let model = HwHazardCbModel {
+        rate_volatility: 0.0,
+        hazard_log_volatility: 0.0,
+        ..Default::default()
+    };
+    let p = prepare_hybrid_cb_model(&c, &m, &model, &cfg).unwrap();
+    let root = HybridCbHorizonRequest {
+        horizon_time: 0.0,
+        bounds: [(10.0_f64.ln(), 10.0_f64.ln()), (0.0, 0.0), (0.0, 0.0)],
+        degrees: [0; 3],
+    };
+    let surface = fit_hybrid_cb_chebyshev_surface(
+        &p,
+        &HybridCbSurfaceRequest {
+            config: cfg,
+            horizons: vec![root],
+        },
+    )
+    .unwrap();
+    let patch = surface
+        .with_conditioned_risk_patch(
+            &p,
+            0.0,
+            [(2.2, 2.4), (-0.01, 0.01), (-0.1, 0.1)],
+            [2, 2, 2],
+            &cfg,
+        )
+        .unwrap();
+    assert!(patch.diagnostics().conditional_amc_calls > 0);
+    let s = &patch.slices()[0].value;
+    let state = HybridCbConditionalState {
+        horizon_time: 0.0,
+        log_spot: 10.0_f64.ln(),
+        rate_z: 0.0,
+        hazard_y: 0.0,
+    };
+    let jet = s
+        .eval_value_gradient_hessian(state, s.event_state_key())
+        .unwrap();
+    assert_eq!(jet.identified_axes, [true; 3]);
+    assert!(jet.gradient[1] < -1.0);
+    assert!(
+        s.eval_value_gradient_hessian(
+            HybridCbConditionalState {
+                rate_z: 0.02,
+                ..state
+            },
+            s.event_state_key()
+        )
+        .is_err()
+    );
+}

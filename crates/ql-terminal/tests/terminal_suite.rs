@@ -931,6 +931,137 @@ fn w7_risk_snapshot_binds_typed_book_validates_atomically_and_labels_units() {
         );
         assert_eq!(desk.convertible_desk_snapshot(), Some(&attached));
     }
+    // The additive margin wrapper retains legacy snapshot literals and synthetic DAG totals.
+    let root = &surface.slices()[0].value;
+    let state = ccb::HybridCbConditionalState {
+        horizon_time: 0.0,
+        log_spot: 8.0_f64.ln(),
+        rate_z: 0.0,
+        hazard_y: 0.0,
+    };
+    let anchor = root.eval_value(state, root.event_state_key()).unwrap();
+    let bounds = [
+        (state.log_spot - 0.1, state.log_spot + 0.1),
+        (-0.02, 0.02),
+        (-0.2, 0.2),
+    ];
+    let value = ccb::fit_hybrid_cb_chebyshev_slice_3d(
+        0.0,
+        root.event_state_key().clone(),
+        bounds,
+        [2; 3],
+        |x, z, y| anchor + 0.2 * (x - state.log_spot).powi(2) - 10.0 * z + 2.0 * y,
+    )
+    .unwrap();
+    let floor = ccb::fit_hybrid_cb_chebyshev_slice_3d(
+        0.0,
+        root.event_state_key().clone(),
+        bounds,
+        [0, 2, 2],
+        |_, z, y| anchor - 10.0 * z + 2.0 * y,
+    )
+    .unwrap();
+    let margin_surface = surface
+        .with_local_risk_patch(&prepared, value, floor)
+        .unwrap();
+    let margin_trades: Vec<_> = trades
+        .iter()
+        .map(|t| ConvertibleNettingSetTradeSpec {
+            surface: &margin_surface,
+            ..t.clone()
+        })
+        .collect();
+    let mut margin_xva = cfg.clone();
+    margin_xva.csa.margin_period_of_risk_steps = 0;
+    margin_xva.exposure_horizon_count = times.len();
+    margin_xva.domain_policy = HybridAscotDomainPolicy::Reject;
+    let im = ccb::CheckedSensitivityImModel::new(
+        vec![ccb::SensitivityImFactor {
+            id: "rate".into(),
+            risk_weight: 0.01,
+            concentration_threshold: None,
+        }],
+        &[vec![1.0]],
+    )
+    .unwrap();
+    let mapping = [ConvertibleImFactor::DomesticRateState];
+    let terms = ConvertibleImAccountTerms {
+        opening_balance: 0.0,
+        multiplier: 1.0,
+        threshold: 0.0,
+        addon: 0.0,
+        minimum_transfer: 0.0,
+        call_times: &times[..1],
+        release_time: times[1],
+    };
+    let margin = ConvertibleMarginCapitalConfig {
+        im_model: &im,
+        factor_mapping: &mapping,
+        posted: terms.clone(),
+        received: terms,
+        funding_convention: ConvertibleImFundingConvention::AccruingOisAccount,
+        im_funding_spread: 0.02,
+        capital: ConvertibleCapitalRule::ExposureProxy {
+            exposure_multiplier: 0.1,
+            posted_im_multiplier: 0.1,
+            floor: 0.0,
+        },
+        capital_cost_rate: 0.12,
+        ascot_risk_patches: &[],
+    };
+    let dynamic = evaluate_convertible_netting_set_xva_with_mva_kva(
+        &margin_trades,
+        &margin_xva,
+        &margin,
+        &NettingXvaRiskConfig {
+            factors: vec![],
+            scope: NettingXvaRiskScope::ConditionalUnitClaims,
+            include_trade_marginals: true,
+            include_removals: true,
+        },
+    )
+    .unwrap();
+    let wrapped = attached
+        .clone()
+        .with_netting_set_margin_risk(Arc::new(dynamic.clone()))
+        .unwrap();
+    desk.try_install_convertible_netting_margin_snapshot(wrapped.clone())
+        .unwrap();
+    assert_eq!(
+        desk.convertible_netting_margin_snapshot(),
+        Some(wrapped.clone())
+    );
+    let expected = reference.step_tick();
+    let frame = desk.step_tick();
+    assert_eq!(frame.total_npv, expected.total_npv);
+    assert_eq!(frame.fva, expected.fva);
+    assert!(
+        wrapped
+            .margin_risk_rows()
+            .iter()
+            .any(|(k, _)| k.contains("exogenous KVA"))
+    );
+    for field in 0..4 {
+        let mut bad = dynamic.clone();
+        match field {
+            0 => bad.total_cost += 1.0,
+            1 => bad.expected_posted_im.pop().map(|_| ()).unwrap(),
+            2 => bad.allocations[0].marginal_per_face.xva.fva += 1.0,
+            _ => bad.xva_risk.trade_bindings[0].market.spot += 1.0,
+        }
+        let invalid = ql_terminal::ConvertibleMarginDeskSnapshot {
+            snapshot: wrapped.snapshot.clone(),
+            margin_risk: Arc::new(bad),
+        };
+        assert!(
+            desk.try_install_convertible_netting_margin_snapshot(invalid)
+                .is_err()
+        );
+        assert_eq!(
+            desk.convertible_netting_margin_snapshot(),
+            Some(wrapped.clone())
+        );
+    }
     desk.set_scenario(ScenarioKind::RatesPlus50Bp);
     assert!(desk.convertible_desk_snapshot().is_none());
 }

@@ -4122,3 +4122,91 @@ fn checked_tf_and_coco_reject_invalid_financial_inputs_before_terminal_shortcuts
     coco.face_value = 0.0;
     assert_eq!(try_price_coco_bond_ds(&coco).unwrap().dirty_price, 0.0);
 }
+
+#[test]
+fn tiny_maturity_oas_and_tree_jets_match_zero_coupon_oracles() {
+    type D = Dual2<3>;
+    let t = 1e-8;
+    for vol in [0.0, 0.1] {
+        let mut s = generic_oas_spec(
+            D::variable(0.0, 0),
+            D::from_value(vol),
+            D::variable(99.99999, 1),
+        );
+        s.face_amount = D::variable(100.0, 2);
+        s.payment_times = vec![t];
+        s.tree_steps = 4;
+        s.smoothing_eps = 0.0;
+        let r = try_analyze_callable_bond_oas_ad(&s).unwrap();
+        let expected = (s.face_amount / s.market_dirty_price).ln() / t - s.short_rate;
+        assert!((r.oas.val - 10.000000505039328).abs() < 1e-7, "{:?}", r.oas);
+        let price = price_callable_tree_generic(&s, r.oas).0;
+        assert!((price.val - s.market_dirty_price.val).abs() < 6e-14);
+        for i in 0..3 {
+            assert!((r.oas.d1[i] - expected.d1[i]).abs() < 2e-9 * expected.d1[i].abs().max(1.0));
+            assert!((price.d1[i] - s.market_dirty_price.d1[i]).abs() < 1e-13);
+            for j in 0..3 {
+                assert!(
+                    (r.oas.d2[i][j] - expected.d2[i][j]).abs()
+                        < 2e-9 * expected.d2[i][j].abs().max(1.0),
+                    "({i},{j}) {:?} {:?}",
+                    r.oas,
+                    expected
+                );
+                assert!(price.d2[i][j].abs() < 1e-12);
+            }
+        }
+        assert!((r.effective_duration.val / t - 1.0).abs() < 1e-14);
+        assert!((r.effective_convexity.val / (t * t) - 1.0).abs() < 1e-14);
+
+        let mut direct = generic_oas_spec(
+            D::variable(0.03, 0),
+            D::from_value(vol),
+            D::from_value(99.99999),
+        );
+        direct.payment_times = vec![t];
+        direct.tree_steps = 4;
+        let spread = D::variable(10.0, 1);
+        let got = price_callable_tree_generic(&direct, spread).0;
+        let exact = direct.face_amount * (-(direct.short_rate + spread) * t).exp();
+        assert!((got.val - exact.val).abs() < 5e-14);
+        for i in 0..2 {
+            assert!((got.d1[i] / exact.d1[i] - 1.0).abs() < 1e-14);
+            for j in 0..2 {
+                assert!((got.d2[i][j] / exact.d2[i][j] - 1.0).abs() < 1e-14);
+            }
+        }
+    }
+    let mut first = generic_oas_spec(
+        Dual::<2>::variable(0.0, 0),
+        Dual::from_value(0.0),
+        Dual::variable(99.99999, 1),
+    );
+    first.payment_times = vec![t];
+    first.tree_steps = 4;
+    let first = try_analyze_callable_bond_oas_ad(&first).unwrap().oas;
+    assert!((first.d[0] + 1.0).abs() < 1e-14);
+    assert!((first.d[1] * (t * 99.99999) + 1.0).abs() < 1e-14);
+}
+
+#[test]
+fn generic_oas_rejects_unrepresentable_time_and_state_prices() {
+    let mut s = generic_oas_spec(0.0, 0.0, 99.99999);
+    s.payment_times = vec![f64::from_bits(1)];
+    s.tree_steps = 4;
+    assert!(matches!(
+        try_analyze_callable_bond_oas_ad(&s),
+        Err(CallableBondError::InvalidInput(
+            "unrepresentable tree time step"
+        ))
+    ));
+    s.payment_times = vec![1.0];
+    for (rate, vol) in [(1e308, 0.0), (-1e308, 0.0), (0.0, 1e308)] {
+        s.short_rate = rate;
+        s.short_rate_vol = vol;
+        assert!(try_analyze_callable_bond_oas_ad(&s).is_err());
+    }
+    s.payment_times.clear();
+    assert_eq!(price_callable_tree_generic(&s, 0.0), (0.0, 0.0));
+    assert!(try_analyze_callable_bond_oas_ad(&s).is_err());
+}

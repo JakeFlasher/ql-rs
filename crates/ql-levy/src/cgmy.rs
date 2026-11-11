@@ -216,12 +216,33 @@ pub struct CgmyFractionalFftAndPideReport<T: Real = f64> {
     pub small_jump_diffusion_variance: T,
     pub pide_nonlocal_jump_generator_atm: T,
 }
+impl<T: Real> CgmyFractionalFftAndPideReport<T> {
+    fn outputs(&self) -> impl Iterator<Item = T> + '_ {
+        [
+            self.cumulant_c1,
+            self.cumulant_c2,
+            self.cumulant_c3,
+            self.cumulant_c4,
+            self.max_frft_vs_cos_abs_error,
+            self.exact_variance_swap_rate,
+            self.return_skewness,
+            self.return_excess_kurtosis,
+            self.small_jump_diffusion_variance,
+            self.pide_nonlocal_jump_generator_atm,
+        ]
+        .into_iter()
+        .chain(self.frft_call_prices.iter().copied())
+        .chain(self.cos_reference_call_prices.iter().copied())
+    }
+}
 pub fn evaluate_cgmy_fractional_fft_and_pide<T: Real>(
     s: &CgmyFractionalFftAndPideSpec<T>,
 ) -> CgmyFractionalFftAndPideReport<T> {
     try_evaluate_cgmy_fractional_fft_and_pide(s).expect("invalid CGMY fractional FFT inputs")
 }
 
+/// Value-checked generic evaluator. For validation of stored derivative lanes
+/// as well, use [`try_evaluate_cgmy_fractional_fft_and_pide_with_jets`].
 pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
     s: &CgmyFractionalFftAndPideSpec<T>,
 ) -> Result<CgmyFractionalFftAndPideReport<T>, crate::QlError> {
@@ -283,8 +304,15 @@ pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
         .map(|(a, b)| (*a - *b).abs())
         .fold(T::zero(), |a, b| a.max_val(b));
     let mut sj = T::zero();
-    let eps = s.small_jump_cutoff_eps.max_val(T::from_f64(1e-12));
+    let eps = s.small_jump_cutoff_eps;
     let c_eps_factor = p.c * eps.pow(two_m_y) / two_m_y;
+    // A positive jump intensity has strictly positive small-jump variance.
+    // Finiteness alone does not detect loss of this quantity to underflow.
+    if !c_eps_factor.val().is_finite() || (p.c.val() > 0.0 && c_eps_factor.val() == 0.0) {
+        return Err(crate::QlError::InvalidArgument(
+            "unrepresentable CGMY small-jump variance",
+        ));
+    }
     for i in 0..8 {
         let x = GL8_NODES[i];
         let w = GL8_WEIGHTS[i];
@@ -334,7 +362,7 @@ pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
         non += (comp_p * nu_p + comp_m * nu_m) * (zmax - eps) * T::from_f64(0.5 * w);
     }
     let c2_safe = c2.max_val(T::from_f64(1e-12));
-    Ok(CgmyFractionalFftAndPideReport {
+    let report = CgmyFractionalFftAndPideReport {
         cumulant_c1: c1,
         cumulant_c2: c2,
         cumulant_c3: c3,
@@ -347,5 +375,94 @@ pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
         return_excess_kurtosis: c4 / (c2_safe * c2_safe),
         small_jump_diffusion_variance: sj,
         pide_nonlocal_jump_generator_atm: non,
-    })
+    };
+    if report.outputs().any(|x| !x.val().is_finite())
+        || (p.c.val() > 0.0 && report.small_jump_diffusion_variance.val() == 0.0)
+    {
+        return Err(crate::QlError::InvalidArgument(
+            "unrepresentable CGMY report",
+        ));
+    }
+    Ok(report)
+}
+
+/// Scalars whose stored forward-AD coefficients can all be checked. `Real`
+/// exposes only the primal, so this additive API leaves generic callers intact.
+pub trait CgmyCheckedScalar: Real {
+    fn coefficients_are_finite(self) -> bool;
+    fn coefficients_are_zero(self) -> bool;
+}
+impl CgmyCheckedScalar for f64 {
+    fn coefficients_are_finite(self) -> bool {
+        self.is_finite()
+    }
+    fn coefficients_are_zero(self) -> bool {
+        self == 0.0
+    }
+}
+impl<const N: usize> CgmyCheckedScalar for ql_ad::Dual<N> {
+    fn coefficients_are_finite(self) -> bool {
+        self.val.is_finite() && self.d.iter().all(|x| x.is_finite())
+    }
+    fn coefficients_are_zero(self) -> bool {
+        self.val == 0.0 && self.d.iter().all(|&x| x == 0.0)
+    }
+}
+impl<const N: usize> CgmyCheckedScalar for ql_ad::Dual2<N> {
+    fn coefficients_are_finite(self) -> bool {
+        self.val.is_finite()
+            && self
+                .d1
+                .iter()
+                .chain(self.d2.iter().flatten())
+                .all(|x| x.is_finite())
+    }
+    fn coefficients_are_zero(self) -> bool {
+        self.val == 0.0
+            && self
+                .d1
+                .iter()
+                .chain(self.d2.iter().flatten())
+                .all(|&x| x == 0.0)
+    }
+}
+
+/// Reject non-finite input/output derivative lanes, including cutoff curvature
+/// overflow even when the scalar variance remains representable.
+pub fn try_evaluate_cgmy_fractional_fft_and_pide_with_jets<T: CgmyCheckedScalar>(
+    s: &CgmyFractionalFftAndPideSpec<T>,
+) -> Result<CgmyFractionalFftAndPideReport<T>, crate::QlError> {
+    let p = &s.process;
+    if [
+        p.sigma,
+        p.c,
+        p.g,
+        p.m,
+        p.y,
+        s.spot,
+        s.risk_free_rate,
+        s.dividend_yield,
+        s.expiry,
+        s.small_jump_cutoff_eps,
+    ]
+    .into_iter()
+    .chain(s.strikes.iter().copied())
+    .any(|x| !x.coefficients_are_finite())
+    {
+        return Err(crate::QlError::InvalidArgument(
+            "non-finite CGMY input coefficients",
+        ));
+    }
+    let report = try_evaluate_cgmy_fractional_fft_and_pide(s)?;
+    if !p.c.coefficients_are_zero() && s.small_jump_cutoff_eps.val().powf(2.0 - p.y.val()) == 0.0 {
+        return Err(crate::QlError::InvalidArgument(
+            "underflowed CGMY small-jump coefficients",
+        ));
+    }
+    if report.outputs().any(|x| !x.coefficients_are_finite()) {
+        return Err(crate::QlError::InvalidArgument(
+            "non-finite CGMY output coefficients",
+        ));
+    }
+    Ok(report)
 }

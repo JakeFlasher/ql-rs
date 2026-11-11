@@ -17,7 +17,7 @@ use crate::resolve::{
     corporate_action_spot, default_settlement, diluted_conversion_ratio,
     effective_call_ceiling_with_notice, effective_put_floor_with_notice, exercise_priority,
     exercise_winner, put_cash_component, put_notice_days_on, put_trigger_is_active,
-    reset_trigger_is_active, trigger_event_probability_with_vol, trigger_is_active,
+    trigger_event_probability_for_event,
 };
 use crate::state::{FutureTriggerMode, TriggerStateSpace};
 use ql_ad::Real;
@@ -303,6 +303,7 @@ fn apply_two_factor_event_projection(
     terminal: bool,
     trigger_mode: FutureTriggerMode,
 ) -> Result<(), CbPricingError> {
+    crate::resolve::validate_clause_owners(contract)?;
     let diluted = |ratio: f64| diluted_conversion_ratio(ratio, config.dilution.as_ref());
     let market_dividend_amount = date.map_or(0.0, |event_date| {
         market
@@ -313,6 +314,10 @@ fn apply_two_factor_event_projection(
             .sum::<f64>()
     });
     let date_events = date.map_or(&[][..], |event_date| contract.events_on(event_date));
+    let coupon = crate::resolve::common_due_cash(contract, date_events);
+    let mandatory = date_events
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::MandatoryConversion));
     let has_exercise_event = date_events.iter().any(|event| event.kind.is_exercise());
     let terms_after = conversion_terms_at(contract, Some(conversion_date), true);
     let terms_before = conversion_terms_at(contract, Some(conversion_date), date.is_none());
@@ -379,15 +384,15 @@ fn apply_two_factor_event_projection(
                 bond_r[i] = cash;
                 continue;
             }
-            let mut value = values_r[i];
-            let mut bond = bond_r[i];
+            let mut value = values_r[i] - if terminal { coupon } else { 0.0 };
+            let mut bond = bond_r[i] - if terminal { coupon } else { 0.0 };
             for event in date_events {
                 if event.kind.is_exercise() && exercise_priority(&event.kind) != exercise_winner {
                     continue;
                 }
                 match &event.kind {
                     EventKind::Coupon | EventKind::Redemption => {
-                        if !terminal {
+                        if !terminal && !crate::resolve::is_common_due_cash(contract, event) {
                             value += event.cash_amount;
                             bond += event.cash_amount;
                         }
@@ -409,19 +414,18 @@ fn apply_two_factor_event_projection(
                             hazard_i,
                             local_sigma,
                         );
-                        let activation = date.map_or(0.0, |event_date| {
-                            trigger_event_probability_with_vol(
-                                trigger.as_ref(),
-                                contract,
-                                event_date,
-                                spot_i,
-                                current_conversion_price_after,
-                                carry_rate,
-                                local_sigma,
-                                trigger_mode,
-                                two_factor_max_trigger_states(config),
-                            )
-                        });
+                        let activation = trigger_event_probability_for_event(
+                            trigger.as_ref(),
+                            event,
+                            contract,
+                            event.date,
+                            spot_i,
+                            current_conversion_price_after,
+                            carry_rate,
+                            local_sigma,
+                            trigger_mode,
+                            two_factor_max_trigger_states(config),
+                        )?;
                         if activation > 0.0 {
                             let called_bond = call_cash_component(
                                 value,
@@ -442,19 +446,18 @@ fn apply_two_factor_event_projection(
                             date.map_or(0, |event_date| put_notice_days_on(contract, event_date));
                         let effective_put =
                             effective_put_floor_with_notice(*price, put_notice, rf_slice, hazard_i);
-                        let activation = date.map_or(1.0, |event_date| {
-                            trigger_event_probability_with_vol(
-                                trigger.as_ref(),
-                                contract,
-                                event_date,
-                                spot_i,
-                                current_conversion_price_after,
-                                carry_rate,
-                                local_sigma,
-                                trigger_mode,
-                                two_factor_max_trigger_states(config),
-                            )
-                        });
+                        let activation = trigger_event_probability_for_event(
+                            trigger.as_ref(),
+                            event,
+                            contract,
+                            event.date,
+                            spot_i,
+                            current_conversion_price_after,
+                            carry_rate,
+                            local_sigma,
+                            trigger_mode,
+                            two_factor_max_trigger_states(config),
+                        )?;
                         if activation > 0.0 {
                             bond = activation * put_cash_component(value, bond, effective_put)
                                 + (1.0 - activation) * bond;
@@ -499,13 +502,18 @@ fn apply_two_factor_event_projection(
                     }
                     EventKind::Reset { price, trigger, .. } => {
                         if conversion_available && *price > 0.0 {
-                            let activation = f64::from(reset_trigger_is_active(
+                            let activation = trigger_event_probability_for_event(
                                 trigger.as_ref(),
+                                event,
                                 contract,
+                                event.date,
                                 spot_i,
                                 current_conversion_price_before,
+                                carry_rate,
+                                local_sigma,
                                 trigger_mode,
-                            ));
+                                two_factor_max_trigger_states(config),
+                            )?;
                             if activation > 0.0 {
                                 let transformed = diluted(
                                     ratio_before * (current_conversion_price_before / *price),
@@ -568,7 +576,7 @@ fn apply_two_factor_event_projection(
                     bond = 0.0;
                 }
             }
-            if !terminal && config.mandatory_terms.is_none() && conversion_available {
+            if !terminal && !mandatory && config.mandatory_terms.is_none() && conversion_available {
                 let conversion = conversion_ratio * spot_i;
                 let pre_obstacle = value;
                 value = smooth_max(value, conversion, 1e-5);
@@ -576,8 +584,8 @@ fn apply_two_factor_event_projection(
                     bond = 0.0;
                 }
             }
-            values_r[i] = value.max(0.0);
-            bond_r[i] = bond.clamp(0.0, values_r[i]);
+            values_r[i] = (value + coupon).max(0.0);
+            bond_r[i] = (bond + coupon).clamp(0.0, values_r[i]);
         }
     }
     Ok(())
@@ -738,7 +746,7 @@ fn two_factor_core_price(
                 .events_on(date)
                 .iter()
                 .filter_map(|event| {
-                    matches!(event.kind, EventKind::Coupon).then_some(event.cash_amount)
+                    crate::resolve::is_common_due_cash(contract, event).then_some(event.cash_amount)
                 })
                 .sum::<f64>()
         })
@@ -762,12 +770,13 @@ fn two_factor_core_price(
                 } else {
                     f64::NEG_INFINITY
                 };
-                conversion.max(terminal_cash)
+                conversion.max(terminal_cash - terminal_coupon) + terminal_coupon
             };
             bond_values[r][i] = if config.mandatory_terms.is_some()
-                || (terminal_conversion_allowed && terminal_ratio * spot > terminal_cash)
+                || (terminal_conversion_allowed
+                    && terminal_ratio * spot > terminal_cash - terminal_coupon)
             {
-                0.0
+                terminal_coupon
             } else {
                 terminal_cash
             };
@@ -844,7 +853,7 @@ fn two_factor_core_price(
             market.average_borrow_rate(left_time, right_time)
         };
         let date = exact_event_date(contract, left_time);
-        let conversion_date = numerical_date(contract, left_time);
+        let conversion_date = conversion_eligibility_date(contract, left_time);
         let terms_after = conversion_terms_at(contract, Some(conversion_date), true);
         let diluted_ratio_after = diluted(terms_after.1);
         let cash_recovery = recovery * principal_schedule.at(left_time);
@@ -2074,6 +2083,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
     jumps: Option<&crate::pide::JumpLaw>,
 ) -> Result<AfvPdeResult, CbPricingError> {
     crate::pide::require_immediate_conversion(contract)?;
+    crate::resolve::validate_clause_owners(contract)?;
     market.validate_for_pricing()?;
     *solve_count += 1;
     if let Some(law) = jumps {
@@ -2457,7 +2467,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                 .events_on(date)
                 .iter()
                 .filter_map(|event| {
-                    matches!(event.kind, EventKind::Coupon).then_some(event.cash_amount)
+                    crate::resolve::is_common_due_cash(contract, event).then_some(event.cash_amount)
                 })
                 .sum::<f64>()
         })
@@ -2480,7 +2490,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                 } else {
                     f64::NEG_INFINITY
                 };
-                conversion.max(terminal_cash)
+                conversion.max(terminal_cash - terminal_coupon) + terminal_coupon
             }
         })
         .collect::<Vec<_>>();
@@ -2489,9 +2499,10 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
         .map(|spot| {
             let spot = &terminal_spot(contract, market, terminal_date, *spot);
             if config.mandatory_terms.is_some()
-                || (terminal_conversion_allowed && terminal_ratio * *spot > terminal_cash)
+                || (terminal_conversion_allowed
+                    && terminal_ratio * *spot > terminal_cash - terminal_coupon)
             {
-                0.0
+                terminal_coupon
             } else {
                 terminal_cash
             }
@@ -2546,8 +2557,8 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                 bond_values[i] = cash;
                 continue;
             }
-            let mut value = values[i];
-            let mut bond = bond_values[i];
+            let mut value = values[i] - terminal_coupon;
+            let mut bond = bond_values[i] - terminal_coupon;
             for event in terminal_events {
                 if event.kind.is_exercise() && exercise_priority(&event.kind) != winner {
                     continue;
@@ -2581,8 +2592,9 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                             local_hazard,
                             local_sigma,
                         );
-                        let activation = trigger_event_probability_with_vol(
+                        let activation = trigger_event_probability_for_event(
                             trigger.as_ref(),
+                            event,
                             contract,
                             date,
                             spots[i],
@@ -2591,7 +2603,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                             local_sigma,
                             config.future_trigger_mode,
                             afv_max_trigger_states(config),
-                        );
+                        )?;
                         let called_bond = call_cash_component(
                             value,
                             bond,
@@ -2623,29 +2635,18 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                             terminal_rf,
                             local_hazard,
                         );
-                        let activation = if config.future_trigger_mode
-                            == FutureTriggerMode::FrozenTriggerStatus
-                        {
-                            f64::from(put_trigger_is_active(
-                                trigger.as_ref(),
-                                contract,
-                                spots[i],
-                                current_conversion_price_after,
-                                config.future_trigger_mode,
-                            ))
-                        } else {
-                            trigger_event_probability_with_vol(
-                                trigger.as_ref(),
-                                contract,
-                                date,
-                                spots[i],
-                                current_conversion_price_after,
-                                carry_rate,
-                                local_sigma,
-                                config.future_trigger_mode,
-                                afv_max_trigger_states(config),
-                            )
-                        };
+                        let activation = trigger_event_probability_for_event(
+                            trigger.as_ref(),
+                            event,
+                            contract,
+                            date,
+                            spots[i],
+                            current_conversion_price_after,
+                            carry_rate,
+                            local_sigma,
+                            config.future_trigger_mode,
+                            afv_max_trigger_states(config),
+                        )?;
                         if activation > 0.0 {
                             let put_bond = put_cash_component(value, bond, effective_put);
                             if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
@@ -2695,30 +2696,18 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                         }
                     }
                     EventKind::Reset { price, trigger, .. } if *price > 0.0 => {
-                        let activation = if config.future_trigger_mode
-                            == FutureTriggerMode::ExactDiscreteState
-                            && trigger.is_some()
-                        {
-                            trigger_event_probability_with_vol(
-                                trigger.as_ref(),
-                                contract,
-                                date,
-                                spots[i],
-                                current_conversion_price_before,
-                                carry_rate,
-                                local_sigma,
-                                config.future_trigger_mode,
-                                afv_max_trigger_states(config),
-                            )
-                        } else {
-                            f64::from(reset_trigger_is_active(
-                                trigger.as_ref(),
-                                contract,
-                                spots[i],
-                                current_conversion_price_before,
-                                config.future_trigger_mode,
-                            ))
-                        };
+                        let activation = trigger_event_probability_for_event(
+                            trigger.as_ref(),
+                            event,
+                            contract,
+                            date,
+                            spots[i],
+                            current_conversion_price_before,
+                            carry_rate,
+                            local_sigma,
+                            config.future_trigger_mode,
+                            afv_max_trigger_states(config),
+                        )?;
                         if conversion_available && activation > 0.0 {
                             let transformed =
                                 diluted(ratio_before * (current_conversion_price_before / *price))
@@ -2748,8 +2737,8 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                     EventKind::Reset { .. } => {}
                 }
             }
-            values[i] = value.max(0.0);
-            bond_values[i] = bond.clamp(0.0, values[i]);
+            values[i] = (value + terminal_coupon).max(0.0);
+            bond_values[i] = (bond + terminal_coupon).clamp(0.0, values[i]);
         }
     }
     if config.mandatory_terms.is_none()
@@ -2764,9 +2753,9 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
     {
         let before_ratio = diluted(conversion_terms_at(contract, terminal_date, false).1);
         for i in 0..m {
-            if before_ratio * spots[i] > values[i] {
-                values[i] = before_ratio * spots[i];
-                bond_values[i] = 0.0;
+            if before_ratio * spots[i] + terminal_coupon > values[i] {
+                values[i] = before_ratio * spots[i] + terminal_coupon;
+                bond_values[i] = terminal_coupon;
             }
         }
     }
@@ -2809,6 +2798,27 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
     } else {
         None
     };
+    let mut affine_boundary_state =
+        if jumps.is_none() && config.boundary_policy == AfvBoundaryPolicy::Asymptotic {
+            Some(ift::AffineBoundary::new(
+                &spots,
+                &values,
+                &bond_values,
+                tangents.as_ref(),
+            ))
+        } else {
+            None
+        };
+    if let Some(boundary) = &mut affine_boundary_state {
+        boundary.admit_terminal(
+            &ift_model,
+            terminal_date,
+            terminal_coupon,
+            terminal_cash,
+            terminal_base_ratio,
+            terminal_conversion_allowed,
+        );
+    }
     let mut tri_l = vec![0.0; m];
     let mut tri_d = vec![0.0; m];
     let mut tri_u = vec![0.0; m];
@@ -2844,13 +2854,25 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
         let theta_dt = theta * dt;
         let one_minus_theta_dt = (1.0 - theta) * dt;
         let date = exact_event_date(contract, left_time);
-        let conversion_date = numerical_date(contract, left_time);
+        let conversion_date = conversion_eligibility_date(contract, left_time);
         let terms_after = conversion_terms_at(contract, Some(conversion_date), true);
         let ratio_after = terms_after.1;
         let diluted_ratio_after = diluted(ratio_after);
         let mu = (rf - borrow) - half_variance;
         let constant_operator = uniform_log_operator(a_diff, mu * inv_2dx, mu * inv_dx, rf, hazard);
         let cash_recovery = recovery * principal_schedule.at(left_time);
+        if let Some(boundary) = &mut affine_boundary_state {
+            boundary.advance(
+                &ift_model,
+                dt,
+                rf,
+                borrow,
+                hazard,
+                diluted_ratio_after,
+                principal_schedule.at(left_time),
+            );
+        }
+
         if let Some(jumps) = jumps {
             if jumps.has_tangents() {
                 ift_model.seeds = Some(
@@ -2908,22 +2930,11 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                     tri_u[i] = upper;
                     rhs[i] = weight * values[i];
                     bond_rhs[i] = weight * bond_values[i];
-                    if config.boundary_policy == AfvBoundaryPolicy::Asymptotic {
-                        let discount = rf + hazard_i;
-                        let decay = (-discount * dt).exp();
-                        let annuity = recovery_annuity(discount, dt).0;
-                        let equity = diluted_ratio_after * (1.0 - equity_loss) * spots[i];
-                        let (payoff, bond_payoff) =
-                            if default_policy == DefaultResolutionPolicy::StockSettlement {
-                                (equity, 0.0)
-                            } else if use_node_local_operator {
-                                (cash_recovery.max(equity), cash_recovery)
-                            } else {
-                                (cash_recovery, cash_recovery)
-                            };
+                    if let Some(boundary) = &affine_boundary_state {
+                        let (value, cash) = boundary.edge(i != 0);
                         tri_d[i] = 1.0;
-                        rhs[i] = decay * values[i] + hazard_i * payoff * annuity;
-                        bond_rhs[i] = decay * bond_values[i] + hazard_i * bond_payoff * annuity;
+                        rhs[i] = value.val;
+                        bond_rhs[i] = cash.val;
                     }
                     continue;
                 }
@@ -3037,6 +3048,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                     &tri_d,
                     &scratch_c,
                     &mut scratch_d,
+                    affine_boundary_state.as_ref(),
                 )?;
             }
         }
@@ -3139,6 +3151,10 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
         }
         let has_exercise_event = events.iter().any(|event| event.kind.is_exercise());
         let carry_rate = rf - borrow;
+        let coupon = crate::resolve::common_due_cash(contract, events);
+        let mandatory = events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::MandatoryConversion));
         for i in 0..m {
             let base_s = node_base_sigma(left_time, spots[i]);
             let local_sigma = config
@@ -3173,9 +3189,12 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                     continue;
                 }
                 match &event.kind {
-                    EventKind::Coupon | EventKind::Redemption => {
-                        value += event.cash_amount;
-                        bond += event.cash_amount;
+                    EventKind::Coupon => {}
+                    EventKind::Redemption => {
+                        if !crate::resolve::is_common_due_cash(contract, event) {
+                            value += event.cash_amount;
+                            bond += event.cash_amount;
+                        }
                     }
                     EventKind::IssuerCall {
                         price,
@@ -3194,31 +3213,18 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                             local_hazard,
                             local_sigma,
                         );
-                        let activation = if config.future_trigger_mode
-                            == FutureTriggerMode::FrozenTriggerStatus
-                        {
-                            f64::from(trigger_is_active(
-                                trigger.as_ref(),
-                                contract,
-                                spots[i],
-                                current_conversion_price_after,
-                                config.future_trigger_mode,
-                            ))
-                        } else {
-                            date.map_or(0.0, |event_date| {
-                                trigger_event_probability_with_vol(
-                                    trigger.as_ref(),
-                                    contract,
-                                    event_date,
-                                    spots[i],
-                                    current_conversion_price_after,
-                                    carry_rate,
-                                    local_sigma,
-                                    config.future_trigger_mode,
-                                    afv_max_trigger_states(config),
-                                )
-                            })
-                        };
+                        let activation = trigger_event_probability_for_event(
+                            trigger.as_ref(),
+                            event,
+                            contract,
+                            event.date,
+                            spots[i],
+                            current_conversion_price_after,
+                            carry_rate,
+                            local_sigma,
+                            config.future_trigger_mode,
+                            afv_max_trigger_states(config),
+                        )?;
                         let called_bond = call_cash_component(
                             value,
                             bond,
@@ -3243,31 +3249,18 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                         let put_notice = date.map_or(0, |d| put_notice_days_on(contract, d));
                         let effective_put =
                             effective_put_floor_with_notice(*price, put_notice, rf, local_hazard);
-                        let activation = if config.future_trigger_mode
-                            == FutureTriggerMode::FrozenTriggerStatus
-                        {
-                            f64::from(put_trigger_is_active(
-                                trigger.as_ref(),
-                                contract,
-                                spots[i],
-                                current_conversion_price_after,
-                                config.future_trigger_mode,
-                            ))
-                        } else {
-                            date.map_or(1.0, |event_date| {
-                                trigger_event_probability_with_vol(
-                                    trigger.as_ref(),
-                                    contract,
-                                    event_date,
-                                    spots[i],
-                                    current_conversion_price_after,
-                                    carry_rate,
-                                    local_sigma,
-                                    config.future_trigger_mode,
-                                    afv_max_trigger_states(config),
-                                )
-                            })
-                        };
+                        let activation = trigger_event_probability_for_event(
+                            trigger.as_ref(),
+                            event,
+                            contract,
+                            event.date,
+                            spots[i],
+                            current_conversion_price_after,
+                            carry_rate,
+                            local_sigma,
+                            config.future_trigger_mode,
+                            afv_max_trigger_states(config),
+                        )?;
                         if activation > 0.0 {
                             let put_bond = put_cash_component(value, bond, effective_put);
                             if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
@@ -3315,32 +3308,18 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                     }
                     EventKind::Reset { price, trigger, .. } => {
                         if conversion_available && *price > 0.0 {
-                            let activation = if config.future_trigger_mode
-                                == FutureTriggerMode::ExactDiscreteState
-                                && trigger.is_some()
-                            {
-                                date.map_or(0.0, |event_date| {
-                                    trigger_event_probability_with_vol(
-                                        trigger.as_ref(),
-                                        contract,
-                                        event_date,
-                                        spots[i],
-                                        current_conversion_price_before,
-                                        carry_rate,
-                                        local_sigma,
-                                        config.future_trigger_mode,
-                                        afv_max_trigger_states(config),
-                                    )
-                                })
-                            } else {
-                                f64::from(reset_trigger_is_active(
-                                    trigger.as_ref(),
-                                    contract,
-                                    spots[i],
-                                    current_conversion_price_before,
-                                    config.future_trigger_mode,
-                                ))
-                            };
+                            let activation = trigger_event_probability_for_event(
+                                trigger.as_ref(),
+                                event,
+                                contract,
+                                event.date,
+                                spots[i],
+                                current_conversion_price_before,
+                                carry_rate,
+                                local_sigma,
+                                config.future_trigger_mode,
+                                afv_max_trigger_states(config),
+                            )?;
                             if activation > 0.0 {
                                 let transformed = diluted(
                                     ratio_before * (current_conversion_price_before / *price),
@@ -3428,7 +3407,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                 }
             }
             let conversion = conversion_ratio * spots[i];
-            if config.mandatory_terms.is_none() && conversion_available {
+            if !mandatory && config.mandatory_terms.is_none() && conversion_available {
                 let pre_obstacle = value;
                 value = smooth_max(value, conversion, config.smoothing_width);
                 if conversion > pre_obstacle {
@@ -3436,8 +3415,23 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                 }
                 obstacle_residual = obstacle_residual.max((conversion - value).max(0.0));
             }
-            next[i] = value.max(0.0);
-            next_bond[i] = bond.clamp(0.0, next[i]);
+            next[i] = (value + coupon).max(0.0);
+            next_bond[i] = (bond + coupon).clamp(0.0, next[i]);
+        }
+        if let Some(boundary) = &mut affine_boundary_state {
+            boundary.add_cash(coupon);
+            let remapped = left_time > 0.0
+                && (div_amount > 0.0
+                    || events
+                        .iter()
+                        .any(|e| continuation_action(&e.kind).is_some()));
+            for side in 0..2 {
+                let i = if side == 0 { 0 } else { m - 1 };
+                let (v, b) = boundary.edge(side != 0);
+                if remapped || v.val != next[i] || b.val != next_bond[i] {
+                    boundary.resync(side, &next, &next_bond, tangents.as_ref());
+                }
+            }
         }
         values.copy_from_slice(&next);
         bond_values.copy_from_slice(&next_bond);
@@ -3673,9 +3667,16 @@ pub(crate) fn numerical_date(contract: &ResolvedConvertibleBond, time: f64) -> D
 /// Open numerical steps must not activate tomorrow's conversion rights.
 pub(crate) fn conversion_eligibility_date(contract: &ResolvedConvertibleBond, time: f64) -> Date {
     exact_event_date(contract, time).unwrap_or_else(|| {
-        contract
-            .valuation_date
-            .add_days((time.max(0.0) * 365.0 + 1e-9).floor() as i32)
+        let time = time.max(0.0);
+        let mut days = (time * 365.0).floor() as i32;
+        // Correct floating multiplication at an exact calendar boundary, never
+        // by a tolerance that could grant a future right before its date.
+        if days as f64 / 365.0 > time {
+            days -= 1;
+        } else if days.saturating_add(1) as f64 / 365.0 <= time {
+            days = days.saturating_add(1);
+        }
+        contract.valuation_date.add_days(days)
     })
 }
 
@@ -3801,14 +3802,14 @@ pub(crate) fn recovery_annuity(a: f64, dt: f64) -> (f64, f64) {
     }
 }
 
-struct PdeSubstep {
-    left: f64,
-    right: f64,
+pub(crate) struct PdeSubstep {
+    pub(crate) left: f64,
+    pub(crate) right: f64,
     theta: f64,
-    project: bool,
+    pub(crate) project: bool,
 }
 
-fn pde_substeps(
+pub(crate) fn pde_substeps(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
     times: &[f64],
@@ -4576,7 +4577,7 @@ fn heston_core_price(
                 .events_on(date)
                 .iter()
                 .filter_map(|event| {
-                    matches!(event.kind, EventKind::Coupon).then_some(event.cash_amount)
+                    crate::resolve::is_common_due_cash(contract, event).then_some(event.cash_amount)
                 })
                 .sum::<f64>()
         })
@@ -4601,12 +4602,13 @@ fn heston_core_price(
                     } else {
                         f64::NEG_INFINITY
                     };
-                    conversion.max(terminal_cash)
+                    conversion.max(terminal_cash - terminal_coupon) + terminal_coupon
                 };
             bond_values[variance_slice][spot_index] = if config.mandatory_terms.is_some()
-                || (terminal_conversion_allowed && terminal_ratio * spot > terminal_cash)
+                || (terminal_conversion_allowed
+                    && terminal_ratio * spot > terminal_cash - terminal_coupon)
             {
-                0.0
+                terminal_coupon
             } else {
                 terminal_cash
             };
@@ -4691,7 +4693,7 @@ fn heston_core_price(
             market.average_borrow_rate(left_time, right_time)
         };
         let date = exact_event_date(contract, left_time);
-        let conversion_date = numerical_date(contract, left_time);
+        let conversion_date = conversion_eligibility_date(contract, left_time);
         let terms_after = conversion_terms_at(contract, Some(conversion_date), true);
         let diluted_ratio_after = diluted_conversion_ratio(terms_after.1, config.dilution.as_ref());
         let base_hazard = market.average_hazard_rate(left_time, right_time).max(0.0);
@@ -6311,4 +6313,35 @@ pub(crate) fn afv_working_cells(
                 "event-enriched PDE substeps exceed max_working_cells".into(),
             )
         })
+}
+
+/// Exact frozen-generator evolution of a*S+b and affine recovery sources.
+#[allow(clippy::too_many_arguments)]
+fn affine_boundary<T: ql_ad::Real>(
+    value: T,
+    adjacent: T,
+    stock_weight: f64,
+    stock_rate: T,
+    cash_rate: T,
+    stock_source: T,
+    cash_source: T,
+    dt: f64,
+) -> T {
+    let annuity = |rate: T| {
+        if (rate.val() * dt).abs() < 1e-3 {
+            let x = rate * dt;
+            T::from_f64(dt)
+                * (T::one()
+                    + x * (T::from_f64(-0.5)
+                        + x * (T::from_f64(1.0 / 6.0)
+                            + x * (T::from_f64(-1.0 / 24.0) + x / 120.0))))
+        } else {
+            (T::one() - (-rate * dt).exp()) / rate
+        }
+    };
+    let stock = (value - adjacent) * stock_weight;
+    stock * (-stock_rate * dt).exp()
+        + (value - stock) * (-cash_rate * dt).exp()
+        + stock_source * annuity(stock_rate)
+        + cash_source * annuity(cash_rate)
 }

@@ -170,6 +170,8 @@ pub struct DeskWorkstation {
     /// A small vector keeps iteration deterministic and avoids hash overhead.
     pub(super) scenario_frame_cache: Vec<ScenarioFrameCacheEntry>,
     convertible_desk_snapshot: Option<ConvertibleDeskSnapshot>,
+    convertible_margin_risk:
+        Option<std::sync::Arc<ql_portfolio::ConvertibleNettingSetMarginRiskReport>>,
     convertible_snapshot_market: Option<MarketSnapshot>,
     convertible_snapshot_base_market: Option<MarketSnapshot>,
 }
@@ -283,6 +285,7 @@ impl DeskWorkstation {
             chart_cache: RefCell::new(Vec::new()),
             scenario_frame_cache: Vec::new(),
             convertible_desk_snapshot: None,
+            convertible_margin_risk: None,
             convertible_snapshot_market: None,
             convertible_snapshot_base_market: None,
         }
@@ -307,6 +310,7 @@ impl DeskWorkstation {
     pub fn set_scenario(&mut self, scenario: ScenarioKind) {
         if self.scenario != scenario {
             self.convertible_desk_snapshot = None;
+            self.convertible_margin_risk = None;
             self.convertible_snapshot_market = None;
             self.convertible_snapshot_base_market = None;
         }
@@ -322,6 +326,7 @@ impl DeskWorkstation {
         let market = self.scenario_market();
         self.convertible_snapshot_market = Some(market);
         self.convertible_snapshot_base_market = Some(self.base_market.clone());
+        self.convertible_margin_risk = None;
         self.convertible_desk_snapshot = Some(snapshot);
     }
 
@@ -341,6 +346,33 @@ impl DeskWorkstation {
         }
         self.install_convertible_desk_snapshot(snapshot);
         Ok(())
+    }
+
+    pub fn try_install_convertible_netting_margin_snapshot(
+        &mut self,
+        wrapped: crate::scenario::ConvertibleMarginDeskSnapshot,
+    ) -> Result<(), &'static str> {
+        let checked = wrapped
+            .snapshot
+            .clone()
+            .with_netting_set_margin_risk(wrapped.margin_risk.clone())?;
+        if checked.snapshot != wrapped.snapshot {
+            return Err("margin payload differs from installed XVA risk");
+        }
+        self.try_install_convertible_desk_snapshot(wrapped.snapshot)?;
+        self.convertible_margin_risk = Some(wrapped.margin_risk);
+        Ok(())
+    }
+
+    pub fn convertible_netting_margin_snapshot(
+        &self,
+    ) -> Option<crate::scenario::ConvertibleMarginDeskSnapshot> {
+        let snapshot = self.convertible_desk_snapshot()?.clone();
+        let margin_risk = self.convertible_margin_risk.as_ref()?.clone();
+        Some(crate::scenario::ConvertibleMarginDeskSnapshot {
+            snapshot,
+            margin_risk,
+        })
     }
 
     pub fn try_install_convertible_netting_risk_snapshot(
@@ -434,6 +466,7 @@ impl DeskWorkstation {
 
     pub fn invalidate_convertible_desk_snapshot(&mut self) {
         self.convertible_desk_snapshot = None;
+        self.convertible_margin_risk = None;
         self.convertible_snapshot_market = None;
         self.convertible_snapshot_base_market = None;
     }

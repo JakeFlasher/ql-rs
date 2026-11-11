@@ -427,35 +427,62 @@ pub fn price_callable_tree_generic<T: Real>(s: &CallableBondOasSpec<T>, oas: T) 
     if s.payment_times.is_empty() {
         return (T::zero(), T::zero());
     }
-    let maturity = s
-        .payment_times
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max)
-        .max(1e-6);
+    let (price, straight, _, _) =
+        callable_tree_with_spread_derivatives(s, oas).expect("invalid callable bond tree");
+    (price, straight)
+}
+
+// The last two outputs are analytic OAS derivatives, themselves in T so
+// mixed parameter derivatives survive the implicit root lift.
+fn callable_tree_with_spread_derivatives<T: Real>(
+    s: &CallableBondOasSpec<T>,
+    oas: T,
+) -> Result<(T, T, T, T), CallableBondError> {
+    let maturity = s.payment_times.iter().copied().fold(0.0_f64, f64::max);
     let n = s.tree_steps.max(4);
     let dt = maturity / (n as f64);
+    if !dt.is_finite() || dt <= 0.0 {
+        return Err(CallableBondError::InvalidInput(
+            "unrepresentable tree time step",
+        ));
+    }
     let vol_step = s.short_rate_vol.max_val(T::zero()) * dt.sqrt();
     let eps = s.smoothing_eps.max(1e-8);
 
-    // Fit the base curve before adding OAS; state prices retain parameter jets.
-    let mut shifts = vec![T::zero(); n];
+    // Strip the deterministic base discount from state prices. Normalizing
+    // each level avoids subtracting nearly equal log discounts at tiny dt.
+    let base_discount = (-s.short_rate * dt).exp();
+    let mut discounts = vec![T::zero(); n];
     let mut state_prices = vec![T::zero(); n + 1];
     let mut next_prices = vec![T::zero(); n + 1];
     state_prices[0] = T::one();
-    for (j, shift) in shifts.iter_mut().enumerate() {
+    if !vol_step.val().is_finite() || !base_discount.val().is_finite() || base_discount.val() <= 0.0
+    {
+        return Err(CallableBondError::NonFiniteValue);
+    }
+    for (j, discount) in discounts.iter_mut().enumerate() {
         let mut z = T::zero();
         for (i, &q) in state_prices[..=j].iter().enumerate() {
             z += q * (-vol_step * (2.0 * i as f64 - j as f64) * dt).exp();
         }
-        let target = (-s.short_rate * ((j + 1) as f64 * dt)).exp();
-        *shift = (z / target).ln() / dt;
+        if !z.val().is_finite() || z.val() <= 0.0 {
+            return Err(CallableBondError::NonFiniteValue);
+        }
+        *discount = base_discount / z;
+        if !discount.val().is_finite() || discount.val() <= 0.0 {
+            return Err(CallableBondError::NonFiniteValue);
+        }
         next_prices.fill(T::zero());
         for (i, &q) in state_prices[..=j].iter().enumerate() {
-            let rate = *shift + vol_step * (2.0 * i as f64 - j as f64);
-            let discounted = q * (-rate * dt).exp() * 0.5;
+            let discounted = q * (-vol_step * (2.0 * i as f64 - j as f64) * dt).exp() / z * 0.5;
             next_prices[i] += discounted;
             next_prices[i + 1] += discounted;
+        }
+        if next_prices[..=j + 1]
+            .iter()
+            .any(|q| !q.val().is_finite() || q.val() < 0.0)
+        {
+            return Err(CallableBondError::NonFiniteValue);
         }
         std::mem::swap(&mut state_prices, &mut next_prices);
     }
@@ -477,29 +504,51 @@ pub fn price_callable_tree_generic<T: Real>(s: &CallableBondOasSpec<T>, oas: T) 
     let mut straight_vals = vec![term_val; n + 1];
     let mut next_call = vec![T::zero(); n + 1];
     let mut next_str = vec![T::zero(); n + 1];
+    let mut first = vec![T::zero(); n + 1];
+    let mut second = first.clone();
 
     for j in (0..n).rev() {
         for i in 0..=j {
             let state_shift = 2.0 * (i as f64) - (j as f64);
-            let r_node = shifts[j] + oas + vol_step * state_shift;
-            let df = (-r_node * dt).exp();
+            let df = discounts[j] * (-(oas + vol_step * state_shift) * dt).exp();
+            if !df.val().is_finite() || df.val() <= 0.0 {
+                return Err(CallableBondError::NonFiniteValue);
+            }
             let cont_str = (straight_vals[i] + straight_vals[i + 1]) * df * 0.5;
             let mut cont_call = (callable_vals[i] + callable_vals[i + 1]) * df * 0.5;
+            let discounted_first = (first[i] + first[i + 1]) * df * 0.5;
+            let mut d2 = (second[i] + second[i + 1]) * df * 0.5 - discounted_first * (2.0 * dt)
+                + cont_call * dt * dt;
+            let mut d1 = discounted_first - cont_call * dt;
             if j > 0 {
-                if let Some(k_call) = s.call_price {
-                    cont_call -= smooth_pos(cont_call - k_call, eps);
-                }
-                if let Some(k_put) = s.put_price {
-                    cont_call += smooth_pos(k_put - cont_call, eps);
+                for (strike, sign) in [(s.call_price, -1.0), (s.put_price, 1.0)] {
+                    if let Some(k) = strike {
+                        let x = (k - cont_call) * sign;
+                        let norm = (x * x + T::from_f64(eps * eps)).sqrt();
+                        let slope = (T::one() + x / norm) * 0.5;
+                        let curvature = T::from_f64(0.5 * eps * eps) / (norm * norm * norm);
+                        cont_call += smooth_pos(x, eps) * sign;
+                        d2 = (T::one() - slope) * d2 + curvature * d1 * d1 * sign;
+                        d1 *= T::one() - slope;
+                    }
                 }
             }
             next_str[i] = cont_str + step_coupons[j];
             next_call[i] = cont_call + step_coupons[j];
+            // Ascending i leaves the i+1 derivatives available for this row.
+            first[i] = d1;
+            second[i] = d2;
+            if [next_str[i], next_call[i], d1, d2]
+                .iter()
+                .any(|x| !x.val().is_finite())
+            {
+                return Err(CallableBondError::NonFiniteValue);
+            }
         }
         std::mem::swap(&mut straight_vals, &mut next_str);
         std::mem::swap(&mut callable_vals, &mut next_call);
     }
-    (callable_vals[0], straight_vals[0])
+    Ok((callable_vals[0], straight_vals[0], first[0], second[0]))
 }
 
 pub fn analyze_callable_bond_oas_ad<T: Real>(
@@ -541,31 +590,40 @@ pub fn try_analyze_callable_bond_oas_ad<T: Real>(
         tree_steps: s.tree_steps,
         smoothing_eps: s.smoothing_eps,
     };
-    let eval_f64 =
-        |z: f64| -> f64 { price_callable_tree_generic(&s_f64, z).0 - s_f64.market_dirty_price };
-    let x_root = solve_bracketed_oas(s_f64.market_dirty_price, |x| Ok(eval_f64(x)))?;
-    let h = 1e-5;
-    let r_up = eval_f64(x_root + h);
-    let r_0 = eval_f64(x_root);
-    let r_dn = eval_f64(x_root - h);
-    let f_xx = (r_up - 2.0 * r_0 + r_dn) / (h * h);
-
-    let residual_at =
-        |z_t: T| -> T { price_callable_tree_generic(s, z_t).0 - s.market_dirty_price };
-    let f_x =
-        (residual_at(T::from_f64(x_root + h)) - residual_at(T::from_f64(x_root - h))) / (2.0 * h);
-    let oas = ql_ad::ift_lift_1d(x_root, residual_at, f_x, f_xx);
-    let (cp, sp) = price_callable_tree_generic(s, oas);
-    let dr = 1e-4;
-    let mut s_up = s.clone();
-    s_up.short_rate += T::from_f64(dr);
-    let mut s_dn = s.clone();
-    s_dn.short_rate -= T::from_f64(dr);
-    let p_plus = price_callable_tree_generic(&s_up, oas).0;
-    let p_minus = price_callable_tree_generic(&s_dn, oas).0;
-    let cp_safe = cp.max_val(T::from_f64(1e-12));
-    let dur = -(p_plus - p_minus) / (cp_safe * (2.0 * dr));
-    let conv = (p_plus + p_minus - cp * 2.0) / (cp_safe * (dr * dr));
+    let maturity = *s.payment_times.last().unwrap();
+    // Bracket in dimensionless spread*time, avoiding tiny-time FD cancellation
+    // in the shared bracket solver's identifiability check.
+    let mut x_root = solve_bracketed_oas(s_f64.market_dirty_price, |x| {
+        Ok(
+            callable_tree_with_spread_derivatives(&s_f64, x / maturity)?.0
+                - s_f64.market_dirty_price,
+        )
+    })? / maturity;
+    for _ in 0..3 {
+        let (price, _, slope, _) = callable_tree_with_spread_derivatives(&s_f64, x_root)?;
+        if !slope.is_finite() || slope.abs() <= 1e-14 {
+            return Err(CallableBondError::UnidentifiableRoot);
+        }
+        x_root -= (price - s_f64.market_dirty_price) / slope;
+    }
+    let (root_price, _, f_x, f_xx) = callable_tree_with_spread_derivatives(s, T::from_f64(x_root))?;
+    let oas = ql_ad::try_ift_lift_1d(
+        x_root,
+        |_| root_price - s.market_dirty_price,
+        f_x,
+        f_xx.val(),
+    )
+    .map_err(|_| CallableBondError::UnidentifiableRoot)?;
+    let (cp, sp, first, second) = callable_tree_with_spread_derivatives(s, oas)?;
+    if cp.val() <= 0.0
+        || (cp.val() - s.market_dirty_price.val()).abs()
+            > 1e-10 * s.market_dirty_price.val().max(1.0)
+    {
+        return Err(CallableBondError::RootNotConverged);
+    }
+    // A parallel base-rate shift is exactly an OAS shift on this fitted tree.
+    let dur = -first / cp;
+    let conv = second / cp;
     Ok(CallableBondOasReport {
         oas,
         straight_bond_price: sp,

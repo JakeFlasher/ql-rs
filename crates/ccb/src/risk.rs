@@ -1115,15 +1115,6 @@ pub(crate) fn clause_attribution_with(
                 None,
             )?;
             r.state = contract.state.clone();
-            let rules = r
-                .spec
-                .spec
-                .issuer_calls
-                .iter()
-                .filter_map(|x| x.trigger)
-                .chain(r.spec.spec.holder_puts.iter().filter_map(|x| x.trigger))
-                .chain(r.spec.spec.resets.iter().filter_map(|x| x.trigger))
-                .collect::<Vec<_>>();
             let retained = contract
                 .spec
                 .spec
@@ -1150,21 +1141,19 @@ pub(crate) fn clause_attribution_with(
                         .map(|rule| (rule, !r.spec.spec.holder_puts.is_empty())),
                 )
                 .collect::<Vec<_>>();
-            if retained.len() == r.state.trigger_counters.len()
-                && retained
-                    .iter()
-                    .zip(&r.state.trigger_counters)
-                    .all(|((rule, _), c)| *rule == c.rule)
-            {
+            if !r.state.trigger_counters.is_empty() {
+                if retained.len() != r.state.trigger_counters.len() {
+                    return Err(CbPricingError::InvalidRequest(
+                        "incomplete owning trigger histories in attribution".into(),
+                    ));
+                }
                 r.state.trigger_counters = r
                     .state
                     .trigger_counters
                     .into_iter()
                     .zip(retained)
-                    .filter_map(|(c, (_, keep))| keep.then_some(c))
+                    .filter_map(|(counter, (_, keep))| keep.then_some(counter))
                     .collect();
-            } else {
-                r.state.trigger_counters.retain(|c| rules.contains(&c.rule));
             }
             r.state.soft_call_active &= !r.spec.spec.issuer_calls.is_empty();
             r.state.conditional_put_active &= !r.spec.spec.holder_puts.is_empty();
@@ -2214,6 +2203,51 @@ pub fn lattice_ad_cb_greeks(
 ) -> Result<LatticeAdCbGreeks, CbPricingError> {
     crate::pide::require_immediate_conversion(contract)?;
     market.validate_for_pricing()?;
+    let spec = &contract.spec.spec;
+    if spec.default_terms.default_date.is_some()
+        || spec.conversion.mandatory_conversion_date.is_some()
+        || !spec.resets.is_empty()
+        || !spec.corporate_actions.is_empty()
+        || !market.dividends.is_empty()
+        || spec.make_whole.is_some()
+        || spec.credit_support.secured
+        || spec.credit_support.guarantor.is_some()
+        || spec.issuer_calls.iter().any(|x| {
+            x.start_date <= contract.valuation_date && x.end_date >= contract.valuation_date
+                || x.end_date >= spec.maturity_date
+        })
+        || spec.holder_puts.iter().any(|x| {
+            x.start_date <= contract.valuation_date && x.end_date >= contract.valuation_date
+                || x.end_date >= spec.maturity_date
+        })
+        || spec.issuer_calls.len() > 1
+        || spec.holder_puts.len() > 1
+        || spec.issuer_calls.iter().any(|x| {
+            x.trigger.is_some() || x.notice_days > 0 || x.clean_price || !x.call_waivers.is_empty()
+        })
+        || spec
+            .holder_puts
+            .iter()
+            .any(|x| x.trigger.is_some() || x.notice_days > 0 || x.clean_price)
+        || spec.conversion.accrued_interest
+        || spec.conversion_settlement.accrued_interest_on_conversion
+        || spec.default_terms.accrued_coupon
+        || spec.default_terms.equity_loss != 1.0
+        || !spec.default_terms.policy.deterministic_supported()
+        || contract.event_book.events.iter().any(|e| {
+            !matches!(
+                e.kind,
+                EventKind::Coupon
+                    | EventKind::Redemption
+                    | EventKind::IssuerCall { .. }
+                    | EventKind::HolderPut { .. }
+            )
+        })
+    {
+        return Err(CbPricingError::UnsupportedClause(
+            "legacy lattice AD requires plain fixed-strike, immediate untriggered rights without actions, notices or dated default".into()));
+    }
+
     if steps < 2 {
         return Err(CbPricingError::InvalidRequest(
             "lattice steps must be at least two".into(),

@@ -760,6 +760,23 @@ pub fn evaluate_lsmc_pathwise_lr_greeks(
     config: &LsmcConfig,
     request: &DiagnosticsRequest,
 ) -> Result<LsmcGreeksReport, CbPricingError> {
+    evaluate_lsmc_pathwise_lr_greeks_with_credit_bump(contract, market, config, request, 1e-4)
+}
+
+/// Validation bump size is an annual hazard shift; both CS01 columns retain
+/// one-basis-point units. The pathwise/weak estimate is independent of this bump.
+pub fn evaluate_lsmc_pathwise_lr_greeks_with_credit_bump(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &LsmcConfig,
+    request: &DiagnosticsRequest,
+    credit_bump: f64,
+) -> Result<LsmcGreeksReport, CbPricingError> {
+    if !credit_bump.is_finite() || credit_bump <= 0.0 {
+        return Err(CbPricingError::InvalidRequest(
+            "credit validation bump must be finite and positive".into(),
+        ));
+    }
     if config.jdcev.is_some()
         || config.endogenous_reset.is_some()
         || config.enable_auto_downward_reset
@@ -788,7 +805,6 @@ pub fn evaluate_lsmc_pathwise_lr_greeks(
     let spot_bump = 0.01 * market.spot;
     let vol_bump = 0.01;
     let rate_bump = 1e-4;
-    let credit_bump = 1e-4;
     let frozen_price = |bumped: ConvertibleMarketSnapshot| {
         price_lsmc_cb_internal(
             contract,
@@ -836,11 +852,11 @@ pub fn evaluate_lsmc_pathwise_lr_greeks(
     let credit_boundary = market
         .credit_curve
         .as_ref()
-        .is_some_and(|c| c.hazard_rates.iter().any(|h| *h < credit_bump));
+        .is_none_or(|c| c.hazard_rates.iter().any(|h| *h < credit_bump));
     let bump_cs01 = if credit_boundary {
-        up_credit - base_price
+        (up_credit - base_price) * (1e-4 / credit_bump)
     } else {
-        0.5 * (up_credit - down_credit)
+        (up_credit - down_credit) * (0.5e-4 / credit_bump)
     };
 
     // These columns come from the same simulated paths used for the base
@@ -941,13 +957,7 @@ fn lsmc_bump_discount(market: &ConvertibleMarketSnapshot, bump: f64) -> Converti
 }
 
 fn lsmc_bump_credit(market: &ConvertibleMarketSnapshot, bump: f64) -> ConvertibleMarketSnapshot {
-    let mut bumped = market.clone();
-    if let Some(curve) = &mut bumped.credit_curve {
-        for rate in &mut curve.hazard_rates {
-            *rate = (*rate + bump).max(0.0);
-        }
-    }
-    bumped
+    crate::calibration::apply_oas_shift(market, bump, crate::calibration::OasShiftMode::CreditOnly)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3940,9 +3950,10 @@ fn compute_lsmc_pathwise_lr_stats(
         rho_samples[index] =
             -coupon_rate_term - t * (values[index] - coupon_value) + t * discounted_equity[index];
 
-        if market.credit_curve.is_some() {
+        {
             let path = &path_states[index];
             let mut cs01 = 0.0;
+            let mut earned_cash = 0.0;
             for (step, schedule) in step_schedules.iter().enumerate().take(k + 1).skip(1) {
                 // Once a path has defaulted there is no later survival score;
                 // stopping at k likewise limits the LR sum to the observed
@@ -3955,11 +3966,10 @@ fn compute_lsmc_pathwise_lr_stats(
                 });
                 let hazard = hazard.max(0.0);
                 let dt = schedule.dt;
-                let mut default_probability =
-                    (1.0 - (-hazard * dt).exp()).clamp(1e-12, 1.0 - 1e-12);
-                if path.default_step == Some(step) && schedule.default_prob >= 1.0 - 1e-12 {
-                    default_probability = 1.0 - 1e-12;
+                if schedule.default_prob >= 1.0 - 1e-12 {
+                    break;
                 }
+                let default_probability = -(-hazard * dt).exp_m1();
                 let is_default = path.default_step == Some(step);
                 let recovery = recovery_value_at(
                     path,
@@ -3969,9 +3979,20 @@ fn compute_lsmc_pathwise_lr_stats(
                     default_policy,
                     config.dilution.as_ref(),
                 );
-                let continuation_or_stopped_value = values[index]
+                let continuation_or_stopped_value = (values[index] - earned_cash)
                     / (step_dfs.get(step).copied().unwrap_or(1.0).max(1e-12) / base_discount);
                 let jump = recovery - continuation_or_stopped_value;
+                let discount = step_dfs.get(step).copied().unwrap_or(0.0) / base_discount;
+                if default_probability == 0.0 {
+                    // Weak derivative of this zero-intensity interval, conditional
+                    // on its surviving path. Past cash and later stopped exposure
+                    // are excluded; recovery is paid at the engine's step date.
+                    cs01 += 1e-4 * dt * discount * jump;
+                    if step < k {
+                        earned_cash += discount * step_bond_cash[step];
+                    }
+                    continue;
+                }
                 let poisson_score = if is_default {
                     (1.0 - default_probability) / default_probability
                 } else {
@@ -3982,6 +4003,9 @@ fn compute_lsmc_pathwise_lr_stats(
                 let realised = continuation_or_stopped_value + if is_default { jump } else { 0.0 };
                 let discount = step_dfs.get(step).copied().unwrap_or(0.0) / base_discount;
                 cs01 += 1e-4 * dt * discount * realised * poisson_score;
+                if step < k {
+                    earned_cash += discount * step_bond_cash[step];
+                }
                 if is_default {
                     break;
                 }
@@ -3993,10 +4017,7 @@ fn compute_lsmc_pathwise_lr_stats(
     let (lr_gamma, lr_gamma_se) = pair_mean_and_se(&gamma_samples);
     let (pathwise_lr_vega, pathwise_lr_vega_se) = pair_mean_and_se(&vega_samples);
     let (pathwise_rho, pathwise_rho_se) = pair_mean_and_se(&rho_samples);
-    let (lr_cs01, mut lr_cs01_se) = pair_mean_and_se(&cs01_samples);
-    if market.credit_curve.is_none() {
-        lr_cs01_se = 0.0;
-    }
+    let (lr_cs01, lr_cs01_se) = pair_mean_and_se(&cs01_samples);
     LsmcPathwiseLrStats {
         pathwise_delta,
         pathwise_delta_se,

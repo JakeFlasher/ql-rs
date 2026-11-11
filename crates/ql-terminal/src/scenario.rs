@@ -92,6 +92,28 @@ pub struct ConvertibleDeskSnapshot {
     pub lsmc_standard_error: Option<f64>,
 }
 
+/// Additive wrapper preserves the public `ConvertibleDeskSnapshot` literal contract.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertibleMarginDeskSnapshot {
+    pub snapshot: ConvertibleDeskSnapshot,
+    pub margin_risk: std::sync::Arc<ql_portfolio::ConvertibleNettingSetMarginRiskReport>,
+}
+impl ConvertibleMarginDeskSnapshot {
+    pub fn margin_risk_rows(&self) -> Vec<(String, String)> {
+        let m = &self.margin_risk;
+        vec![
+            (
+                "SensitivityDeltaProxy MVA / exogenous KVA (cash)".into(),
+                format!("{} / {}", m.mva, m.kva),
+            ),
+            (
+                "Dynamic total cost / all-in (MVA counted once)".into(),
+                format!("{} / {}", m.total_cost, m.all_in_value),
+            ),
+        ]
+    }
+}
+
 impl ConvertibleDeskSnapshot {
     pub fn with_netting_set_xva(
         mut self,
@@ -198,6 +220,30 @@ impl ConvertibleDeskSnapshot {
         Ok(self)
     }
 
+    /// Opt-in nonregulatory sensitivity-IM and exogenous capital. Validate the
+    /// complete typed binding before replacing any installed payload.
+    pub fn with_netting_set_margin_risk(
+        mut self,
+        report: std::sync::Arc<ql_portfolio::ConvertibleNettingSetMarginRiskReport>,
+    ) -> Result<ConvertibleMarginDeskSnapshot, &'static str> {
+        report
+            .validate()
+            .map_err(|_| "invalid dynamic margin/capital report")?;
+        if self
+            .netting_trade_bindings
+            .as_deref()
+            .is_none_or(|b| *b != report.xva_risk.trade_bindings)
+        {
+            return Err("margin risk requires the same typed resolved book binding");
+        }
+        self.netting_set_xva = None;
+        self = self.with_netting_set_xva_risk(std::sync::Arc::new(report.xva_risk.clone()))?;
+        Ok(ConvertibleMarginDeskSnapshot {
+            snapshot: self,
+            margin_risk: report,
+        })
+    }
+
     /// Frozen, separately labelled diagnostics; never added to legacy DAG Greeks or totals.
     pub fn netting_risk_rows(&self) -> Vec<(String, String)> {
         let Some(r) = &self.netting_set_xva_risk else {
@@ -229,7 +275,8 @@ impl ConvertibleDeskSnapshot {
                 F::DomesticParallelZeroRate
                 | F::BorrowFundingSpread
                 | F::LendFundingSpread
-                | F::ImFundingSpread => ("per rate/spread bp", 1e-4),
+                | F::ImFundingSpread
+                | F::CapitalCostRate => ("per rate/spread bp", 1e-4),
                 F::LogSpot { .. } => ("per log spot", 1.0),
             };
             rows.push((

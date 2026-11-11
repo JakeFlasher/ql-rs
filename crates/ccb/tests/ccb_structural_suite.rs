@@ -2350,7 +2350,10 @@ fn w7_k3b_unlock_does_not_release_freeze_or_erase_delayed_reservation() {
     assert!(b.state.lots[0].unlock_date.is_none());
     let c = advance_eb_pledge_pool(&cfg, &b.state, &w7_session(d(1, 5)), &[], &cal).unwrap();
     assert_eq!(c.shares_delivered_by_tranche, vec![10, 0]);
-    assert_eq!(c.state.lots[0].pledged_shares, 5);
+    // The other tranche now matures in the shared transition: its unpaid debt
+    // realizes the five unreserved shares, never the protected delivery.
+    assert_eq!(c.state.lots[0].pledged_shares, 0);
+    assert_eq!(c.cash_paid_by_tranche, vec![0.0, 50.0]);
 }
 
 #[test]
@@ -2453,6 +2456,7 @@ fn w7_k3b_conditional_pricing_retains_realization_tail_and_separates_defaults() 
     let mut contracts = vec![resolve(micro_spec(d(1, 5), true)); 2];
     for (c, t) in contracts.iter_mut().zip(&cfg.tranches) {
         c.spec.spec.id = InstrumentId::new(&t.id).unwrap();
+        c.spec.spec.conversion.settlement_lag_days = t.delivery_lag_sessions;
     }
     let nodes = vec![
         EbPoolScenarioNode {
@@ -2541,4 +2545,837 @@ fn w7_k3b_storage_permutations_preserve_ids_allocations_and_reserved_dividends()
     let settled = advance_eb_pledge_pool(&cfg, &a.state, &session, &[], &cal).unwrap();
     assert_eq!(settled.cash_paid_by_tranche, vec![0.0, 1.0]);
     assert_eq!(settled.state.collateral_cash_minor_units, 50);
+}
+
+fn w8_pool_contracts(cfg: &EbPledgePoolConfig) -> Vec<ResolvedConvertibleBond> {
+    cfg.tranches
+        .iter()
+        .map(|t| {
+            let mut s = micro_spec(t.maturity_date, true);
+            s.id = InstrumentId::new(&t.id).unwrap();
+            s.conversion.window_start = t.conversion_start;
+            s.conversion.window_end = t.conversion_end;
+            s.conversion.settlement_lag_days = t.delivery_lag_sessions;
+            s.face_per_unit = t.principal_minor_units as f64 / 100.0;
+            s.conversion.initial_price = t.exchange_price_minor_units as f64 / 100.0;
+            s.conversion.initial_ratio = s.face_per_unit / s.conversion.initial_price;
+            resolve(s)
+        })
+        .collect()
+}
+fn w8_one_pool() -> EbPledgePoolConfig {
+    let mut cfg = w7_pool();
+    cfg.tranches.truncate(1);
+    cfg.initial.active_units.truncate(1);
+    cfg.initial.liquidation_claims_minor_units.truncate(1);
+    cfg
+}
+fn w8_node(date: Date, stock: f64, successors: Vec<(usize, f64)>) -> EbPoolScenarioNode {
+    EbPoolScenarioNode {
+        session: EbPoolSession {
+            stock_price: stock,
+            ..w7_session(date)
+        },
+        submissions: vec![],
+        issuer_default: false,
+        underlying_default: false,
+        successors,
+    }
+}
+fn w8_game(cfg: EbPledgePoolConfig) -> EbTopupDividendGameConfig {
+    let n = cfg.tranches.len();
+    let initial = EbGamePoolState::from_pool(&cfg, vec![]).unwrap();
+    EbTopupDividendGameConfig {
+        pool: cfg,
+        initial,
+        settlement: EbGameSettlementConvention::AtomicAtDelivery,
+        security: EbGameSecurityConvention::SharedCrossDefault,
+        allow_strategic_default: true,
+        sponsor_actions: vec![EbSponsorCureAction::Defer],
+        holder_submission_choices: vec![],
+        holder_move_order: (0..n).collect(),
+        dividend_rules: vec![EbGameDividendRule::EscrowRetention; n],
+        dividends: vec![],
+        fund_dividend_shortfall_from_sponsor: false,
+        breach_window_sessions: 1,
+        breach_required_sessions: 1,
+        max_joint_states: 100000,
+    }
+}
+
+#[test]
+fn w8_r2_f13_f14_funded_maturity_and_inclusive_final_exchange_share_one_transition() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = w7_pool();
+    cfg.tranches[0].maturity_date = d(1, 4);
+    cfg.tranches[0].conversion_end = d(1, 4);
+    cfg.initial.collateral_cash_minor_units = 10000;
+    let t = advance_eb_pledge_pool(&cfg, &cfg.initial, &w7_session(d(1, 4)), &[], &cal).unwrap();
+    assert_eq!(t.cash_paid_by_tranche, vec![100.0, 0.0]);
+    assert_eq!(t.state.active_units, vec![0, 1]);
+    assert!(!t.state.liquidation_started);
+    assert_eq!(t.state.lots[0].pledged_shares, 15);
+    let contracts = w8_pool_contracts(&cfg);
+    let nodes = vec![
+        w8_node(d(1, 3), 10.0, vec![(1, 1.0)]),
+        w8_node(d(1, 4), 10.0, vec![]),
+    ];
+    assert!(
+        price_eb_multi_tranche_pledge_pool(
+            &contracts,
+            &market(10.0, 0.0, 0.0, 0.0, 0.0),
+            &cfg,
+            &nodes
+        )
+        .is_err()
+    );
+    let mut nodes = nodes;
+    nodes[1].successors = vec![(2, 1.0)];
+    nodes.push(w8_node(d(1, 5), 10.0, vec![]));
+    assert_eq!(
+        price_eb_multi_tranche_pledge_pool(
+            &contracts,
+            &market(10.0, 0.0, 0.0, 0.0, 0.0),
+            &cfg,
+            &nodes
+        )
+        .unwrap()
+        .price_per_unit_by_tranche,
+        vec![100.0, 100.0]
+    );
+    for lag in [0, 1] {
+        let mut cfg = w8_one_pool();
+        cfg.tranches[0].maturity_date = d(1, 3);
+        cfg.tranches[0].conversion_end = d(1, 3);
+        cfg.tranches[0].delivery_lag_sessions = lag;
+        let sub = EbExchangeSubmission {
+            date: d(1, 3),
+            sequence: 1,
+            tranche: 0,
+            units: 1,
+        };
+        let mut nodes = vec![w8_node(d(1, 3), 20.0, vec![])];
+        nodes[0].submissions = vec![sub];
+        if lag > 0 {
+            nodes[0].successors = vec![(1, 1.0)];
+            nodes.push(w8_node(d(1, 4), 20.0, vec![]));
+        }
+        let r = price_eb_multi_tranche_pledge_pool(
+            &w8_pool_contracts(&cfg),
+            &market(20.0, 0.0, 0.0, 0.0, 0.0),
+            &cfg,
+            &nodes,
+        )
+        .unwrap();
+        assert_eq!(r.price_per_unit_by_tranche, vec![200.0]);
+        assert_eq!(r.exchange_shortfall_probability, 0.0);
+        nodes[0].issuer_default = true;
+        assert_eq!(
+            price_eb_multi_tranche_pledge_pool(
+                &w8_pool_contracts(&cfg),
+                &market(20.0, 0.0, 0.0, 0.0, 0.0),
+                &cfg,
+                &nodes
+            )
+            .unwrap()
+            .price_per_unit_by_tranche,
+            vec![100.0]
+        );
+    }
+}
+
+#[test]
+fn w8_r2_f15_explicit_sequence_reservations_preserve_legacy_fifo() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = w7_pool();
+    cfg.initial.lots[0].pledged_shares = 10;
+    let mut b = cfg.initial.lots[0].clone();
+    b.id = "lot-b".into();
+    cfg.initial.lots.push(b);
+    cfg.legal_events = vec![EbLegalEvent::Freeze {
+        date: d(1, 4),
+        lot: 0,
+    }];
+    let subs = vec![
+        EbExchangeSubmission {
+            date: d(1, 3),
+            sequence: 1,
+            tranche: 1,
+            units: 1,
+        },
+        EbExchangeSubmission {
+            date: d(1, 3),
+            sequence: 2,
+            tranche: 0,
+            units: 1,
+        },
+    ];
+    for (rule, oracle) in [
+        (EbAllocationRule::SubmissionFifo, vec![0, 10]),
+        (
+            EbAllocationRule::SubmissionSequenceReservations,
+            vec![10, 0],
+        ),
+    ] {
+        cfg.allocation = rule;
+        let a =
+            advance_eb_pledge_pool(&cfg, &cfg.initial, &w7_session(d(1, 3)), &subs, &cal).unwrap();
+        let b = advance_eb_pledge_pool(&cfg, &a.state, &w7_session(d(1, 4)), &[], &cal).unwrap();
+        assert_eq!(b.shares_delivered_by_tranche, oracle);
+        let mut permuted = subs.clone();
+        permuted.reverse();
+        assert_eq!(
+            a,
+            advance_eb_pledge_pool(&cfg, &cfg.initial, &w7_session(d(1, 3)), &permuted, &cal)
+                .unwrap()
+        );
+    }
+    let mut cfg = w8_one_pool();
+    cfg.tranches[0].units = 2;
+    cfg.tranches[0].exchange_price_minor_units = 3000;
+    cfg.initial.active_units[0] = 2;
+    cfg.initial.collateral_cash_minor_units = 2000;
+    cfg.allocation = EbAllocationRule::SubmissionSequenceReservations;
+    let subs = (0..2)
+        .map(|i| EbExchangeSubmission {
+            date: d(1, 3),
+            sequence: i,
+            tranche: 0,
+            units: 1,
+        })
+        .collect::<Vec<_>>();
+    let a = advance_eb_pledge_pool(&cfg, &cfg.initial, &w7_session(d(1, 3)), &subs, &cal).unwrap();
+    assert_eq!(a.newly_reserved_shares_by_tranche, vec![6]);
+    assert_eq!(a.state.pending_deliveries.len(), 1);
+    assert_eq!(a.state.pending_deliveries[0].residual_minor_units, 2000);
+}
+
+#[test]
+fn w8_r2_f16_f17_residual_bounds_and_nonoverlapping_claim_phases() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = w8_one_pool();
+    cfg.initial.active_units[0] = 0;
+    cfg.initial.pending_deliveries.push(EbPendingDelivery {
+        tranche: 0,
+        units: 1,
+        lot_shares: vec![(0, 10)],
+        delivery_date: d(1, 3),
+        residual_minor_units: 999,
+        residual_payment_date: d(1, 3),
+        shares_delivered: true,
+        residual_paid: false,
+    });
+    assert!(advance_eb_pledge_pool(&cfg, &cfg.initial, &w7_session(d(1, 3)), &[], &cal).is_err());
+    cfg.tranches[0].exchange_price_minor_units = 3000;
+    cfg.initial.pending_deliveries[0].lot_shares = vec![(0, 3)];
+    cfg.initial.pending_deliveries[0].residual_minor_units = 500;
+    cfg.initial.collateral_cash_minor_units = 300;
+    let paid = advance_eb_pledge_pool(&cfg, &cfg.initial, &w7_session(d(1, 3)), &[], &cal).unwrap();
+    assert_eq!(paid.cash_paid_by_tranche, vec![3.0]);
+    assert_eq!(paid.state.pending_deliveries[0].residual_minor_units, 200);
+    cfg.initial.pending_deliveries[0].residual_paid = true;
+    assert!(advance_eb_pledge_pool(&cfg, &cfg.initial, &w7_session(d(1, 3)), &[], &cal).is_err());
+    let mut cfg = w8_one_pool();
+    cfg.initial.liquidation_claims_minor_units[0] = 10000;
+    cfg.initial.collateral_cash_minor_units = 20000;
+    for started in [false, true] {
+        cfg.initial.liquidation_started = started;
+        assert!(
+            advance_eb_pledge_pool(&cfg, &cfg.initial, &w7_session(d(1, 3)), &[], &cal).is_err()
+        );
+    }
+    cfg.initial.liquidation_claims_minor_units[0] = 0;
+    let a = advance_eb_pledge_pool(&cfg, &cfg.initial, &w7_session(d(1, 3)), &[], &cal).unwrap();
+    assert_eq!(a.cash_paid_by_tranche, vec![100.0]);
+    let b = advance_eb_pledge_pool(&cfg, &a.state, &w7_session(d(1, 4)), &[], &cal).unwrap();
+    assert_eq!(b.cash_paid_by_tranche, vec![0.0]);
+}
+
+#[test]
+fn w8_r2_f18_adapter_rejects_unrepresented_contract_rights_and_mismatches() {
+    let cfg = w8_one_pool();
+    let contracts = w8_pool_contracts(&cfg);
+    let m = market(20.0, 0.0, 0.0, 0.0, 0.0);
+    let nodes = vec![
+        w8_node(d(1, 3), 20.0, vec![(1, 1.0)]),
+        w8_node(d(1, 5), 20.0, vec![]),
+    ];
+    assert!(price_eb_multi_tranche_pledge_pool(&contracts, &m, &cfg, &nodes).is_ok());
+    for change in 0..8 {
+        let mut bad = contracts.clone();
+        let s = &mut bad[0].spec.spec;
+        match change {
+            0 => s.holder_puts.push(HolderPutWindow {
+                start_date: d(1, 3),
+                end_date: d(1, 5),
+                price: 200.0,
+                notice_days: 0,
+                trigger: None,
+                clean_price: false,
+            }),
+            1 => s.conversion.mandatory_conversion_date = Some(d(1, 4)),
+            2 => s.conversion.settlement_lag_days = 2,
+            3 => s.conversion.window_start = d(1, 4),
+            4 => s.conversion.fractional_cash_in_lieu = false,
+            5 => s.transfer_restrictions.restricted = true,
+            6 => s.id = InstrumentId::new("wrong-id").unwrap(),
+            _ => s.currency = Currency::Usd,
+        }
+        assert!(price_eb_multi_tranche_pledge_pool(&bad, &m, &cfg, &nodes).is_err());
+    }
+}
+
+#[test]
+fn w8_r2_f19_delayed_metric_counts_only_delivered_overdue_shares() {
+    let mut cfg = w8_one_pool();
+    cfg.initial.active_units[0] = 0;
+    cfg.initial.lots[0].pledged_shares = 10;
+    cfg.initial.lots[0].reserved_shares = 10;
+    cfg.initial.lots[0].judicially_frozen = true;
+    cfg.initial.pending_deliveries.push(EbPendingDelivery {
+        tranche: 0,
+        units: 1,
+        lot_shares: vec![(0, 10)],
+        delivery_date: d(1, 2),
+        residual_minor_units: 0,
+        residual_payment_date: d(1, 2),
+        shares_delivered: false,
+        residual_paid: true,
+    });
+    cfg.legal_events = vec![EbLegalEvent::ReleaseFreeze {
+        date: d(1, 4),
+        lot: 0,
+    }];
+    let mut nodes = vec![
+        w8_node(d(1, 3), 10.0, vec![(1, 1.0)]),
+        w8_node(d(1, 4), 10.0, vec![]),
+    ];
+    nodes[0].session.dividend_minor_units_per_share = 100;
+    let r = price_eb_multi_tranche_pledge_pool(
+        &w8_pool_contracts(&cfg),
+        &market(10.0, 0.0, 0.0, 0.0, 0.0),
+        &cfg,
+        &nodes,
+    )
+    .unwrap();
+    assert_eq!(r.total_active_and_pending_value, 110.0);
+    assert_eq!(r.delayed_frozen_recovery_value, 100.0);
+}
+
+#[test]
+fn w8_r2_f20_residual_cash_is_funded_and_reserved_atomically() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = w8_one_pool();
+    cfg.tranches[0].exchange_price_minor_units = 3000;
+    cfg.tranches[0].delivery_lag_sessions = 0;
+    let sub = EbExchangeSubmission {
+        date: d(1, 3),
+        sequence: 1,
+        tranche: 0,
+        units: 1,
+    };
+    for cash in [0, 999, 1000] {
+        cfg.initial.collateral_cash_minor_units = cash;
+        let original = cfg.initial.clone();
+        let r = advance_eb_pledge_pool(
+            &cfg,
+            &cfg.initial,
+            &w7_session(d(1, 3)),
+            &[sub.clone()],
+            &cal,
+        )
+        .unwrap();
+        assert_eq!(cfg.initial, original);
+        if cash < 1000 {
+            assert_eq!(r.state.active_units, vec![1]);
+            assert_eq!(r.shares_delivered_by_tranche, vec![0]);
+            assert_eq!(r.state.collateral_cash_minor_units, cash);
+            assert!(r.state.pending_deliveries.is_empty());
+        } else {
+            assert_eq!(r.state.active_units, vec![0]);
+            assert_eq!(r.shares_delivered_by_tranche, vec![3]);
+            assert_eq!(r.cash_paid_by_tranche, vec![10.0]);
+        }
+    }
+    cfg.initial.collateral_cash_minor_units = 0;
+    cfg.initial.sponsor_free_cash_minor_units = 1000;
+    cfg.tranches[0].delivery_lag_sessions = 1;
+    let a = advance_eb_pledge_pool(&cfg, &cfg.initial, &w7_session(d(1, 3)), &[sub], &cal).unwrap();
+    assert_eq!(a.state.sponsor_free_cash_minor_units, 0);
+    assert_eq!(a.state.collateral_cash_minor_units, 1000);
+    assert_eq!(a.sponsor_cash_topup, 10.0);
+    cfg.legal_events = vec![
+        EbLegalEvent::Freeze {
+            date: d(1, 4),
+            lot: 0,
+        },
+        EbLegalEvent::StartLiquidation { date: d(1, 4) },
+    ];
+    let b = advance_eb_pledge_pool(&cfg, &a.state, &w7_session(d(1, 4)), &[], &cal).unwrap();
+    assert_eq!(b.state.collateral_cash_minor_units, 1000);
+    assert_eq!(b.cash_paid_by_tranche, vec![0.0]);
+    assert_eq!(b.shares_delivered_by_tranche, vec![0]);
+}
+
+#[test]
+fn w8_k3b_two_branch_sponsor_game_has_independent_wealth_oracle() {
+    let mut pool = w8_one_pool();
+    pool.tranches[0].maturity_date = d(1, 4);
+    pool.tranches[0].conversion_end = d(1, 4);
+    pool.initial.lots[0].pledged_shares = 10;
+    pool.initial.sponsor_free_cash_minor_units = 3500;
+    pool.maintenance_ratio = 1.2;
+    pool.topup_target_ratio = 1.2;
+    let mut cfg = w8_game(pool);
+    let mut nodes = vec![
+        w8_node(d(1, 3), 10.0, vec![(1, 0.5), (2, 0.5)]),
+        w8_node(d(1, 4), 6.0, vec![]),
+        w8_node(d(1, 4), 14.0, vec![]),
+    ];
+    nodes[0].session.liquidation_haircut = 0.2;
+    for (fee, wealth, price) in [(100, 44.0, 90.0), (1500, 35.0, 80.0)] {
+        cfg.sponsor_actions = vec![
+            EbSponsorCureAction::StrategicDefault,
+            EbSponsorCureAction::TopUp {
+                cash_minor_units: 2000,
+                share_lots: vec![],
+                fee_minor_units: fee,
+            },
+            EbSponsorCureAction::Defer,
+        ];
+        // Defer is legally possible, but the deadline is immediate here.
+        cfg.pool.cure_sessions = 0;
+        let r = solve_eb_topup_dividend_game(
+            &w8_pool_contracts(&cfg.pool),
+            &market(10.0, 0.0, 0.0, 0.0, 0.0),
+            &cfg,
+            &nodes,
+        )
+        .unwrap();
+        assert_eq!(r.sponsor_wealth, wealth);
+        assert_eq!(r.price_per_unit_by_tranche, vec![price]);
+        assert_eq!(r.maximum_unilateral_deviation_residual, 0.0);
+        assert_eq!(
+            matches!(r.initial_sponsor_action, EbSponsorCureAction::TopUp { .. }),
+            fee == 100
+        );
+    }
+    cfg.max_joint_states = 1;
+    assert!(matches!(
+        solve_eb_topup_dividend_game(
+            &w8_pool_contracts(&cfg.pool),
+            &market(10.0, 0.0, 0.0, 0.0, 0.0),
+            &cfg,
+            &nodes
+        ),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+}
+
+#[test]
+fn w8_k3b_mixed_cure_lot_eligibility_capacity_and_completion_target() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut pool = w8_one_pool();
+    pool.initial.lots[0].pledged_shares = 10;
+    pool.initial.sponsor_free_cash_minor_units = 1000;
+    pool.maintenance_ratio = 1.2;
+    pool.topup_target_ratio = 1.3;
+    let mut cfg = w8_game(pool);
+    cfg.initial.unpledged_lots = vec![EbShareLot {
+        id: "source".into(),
+        pledged_shares: 2,
+        reserved_shares: 0,
+        unlock_date: None,
+        judicially_frozen: false,
+        freeze_release_date: None,
+        covenant_weight: 1.0,
+    }];
+    let node = w8_node(d(1, 3), 10.0, vec![]);
+    let mixed = EbSponsorCureAction::TopUp {
+        cash_minor_units: 1000,
+        share_lots: vec![("source".into(), 2)],
+        fee_minor_units: 0,
+    };
+    let r = advance_eb_pool_with_action(&cfg, &cfg.initial, &node, &mixed, &cal).unwrap();
+    assert_eq!(r.state.pool.cure_deadline, None);
+    assert_eq!(r.state.pool.collateral_cash_minor_units, 1000);
+    assert_eq!(r.state.unpledged_lots[0].pledged_shares, 0);
+    assert_eq!(
+        r.state
+            .pool
+            .lots
+            .iter()
+            .map(|l| l.pledged_shares)
+            .sum::<u64>(),
+        12
+    );
+    let partial = EbSponsorCureAction::TopUp {
+        cash_minor_units: 500,
+        share_lots: vec![("source".into(), 2)],
+        fee_minor_units: 0,
+    };
+    let r = advance_eb_pool_with_action(&cfg, &cfg.initial, &node, &partial, &cal).unwrap();
+    assert!(r.state.pool.cure_deadline.is_some()); // 125% does not complete 130%.
+    let original = cfg.initial.clone();
+    cfg.initial.unpledged_lots[0].judicially_frozen = true;
+    assert!(advance_eb_pool_with_action(&cfg, &cfg.initial, &node, &mixed, &cal).is_err());
+    assert_eq!(cfg.initial.pool, original.pool);
+    cfg.initial = original;
+    let over = EbSponsorCureAction::TopUp {
+        cash_minor_units: 1001,
+        share_lots: vec![],
+        fee_minor_units: 0,
+    };
+    assert!(advance_eb_pool_with_action(&cfg, &cfg.initial, &node, &over, &cal).is_err());
+}
+
+#[test]
+fn w8_k3b_four_dividend_ledgers_record_ex_pay_and_threshold_equality() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    for rule in [
+        EbGameDividendRule::FullPassThrough,
+        EbGameDividendRule::CumulativeExcess {
+            threshold_minor_units_per_share: 100,
+        },
+        EbGameDividendRule::ConversionPriceAdjust,
+        EbGameDividendRule::EscrowRetention,
+    ] {
+        let mut pool = w8_one_pool();
+        pool.initial.lots[0].pledged_shares = 10;
+        let mut cfg = w8_game(pool);
+        cfg.dividend_rules = vec![rule.clone()];
+        cfg.dividends = vec![EbGameDividendEvent {
+            record_date: d(1, 3),
+            ex_date: d(1, 4),
+            payment_date: d(1, 5),
+            minor_units_per_share: 100,
+        }];
+        let a = advance_eb_pool_with_action(
+            &cfg,
+            &cfg.initial,
+            &w8_node(d(1, 3), 10.0, vec![]),
+            &EbSponsorCureAction::Defer,
+            &cal,
+        )
+        .unwrap();
+        assert_eq!(a.dividend_source_minor_units, 0);
+        assert_eq!(
+            a.state.dividend_receivables[0].pool_source_minor_units,
+            1000
+        );
+        assert_eq!(a.state.exchange_prices_minor_units, vec![1000]);
+        let b = advance_eb_pool_with_action(
+            &cfg,
+            &a.state,
+            &w8_node(d(1, 4), 9.0, vec![]),
+            &EbSponsorCureAction::Defer,
+            &cal,
+        )
+        .unwrap();
+        assert_eq!(
+            b.state.exchange_prices_minor_units,
+            vec![if rule == EbGameDividendRule::ConversionPriceAdjust {
+                900
+            } else {
+                1000
+            }]
+        );
+        let c = advance_eb_pool_with_action(
+            &cfg,
+            &b.state,
+            &w8_node(d(1, 5), 9.0, vec![]),
+            &EbSponsorCureAction::Defer,
+            &cal,
+        )
+        .unwrap();
+        assert_eq!(c.dividend_source_minor_units, 1000);
+        assert_eq!(
+            c.dividend_cash_by_tranche_minor_units,
+            vec![if rule == EbGameDividendRule::FullPassThrough {
+                1000
+            } else {
+                0
+            }]
+        );
+        let total = c.pool_transition.cash_paid_by_tranche[0]
+            + c.dividend_cash_by_tranche_minor_units[0] as f64 / 100.0;
+        assert_eq!(total, 100.0);
+        assert!(c.state.dividend_receivables.is_empty());
+    }
+}
+
+#[test]
+fn w8_k3b_provisional_default_and_frozen_strike_entitlements_are_distinct() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut pool = w8_one_pool();
+    pool.initial.lots[0].pledged_shares = 10;
+    pool.tranches[0].delivery_lag_sessions = 2;
+    let mut cfg = w8_game(pool);
+    let mut node = w8_node(d(1, 3), 20.0, vec![]);
+    node.submissions = vec![EbExchangeSubmission {
+        date: d(1, 3),
+        sequence: 1,
+        tranche: 0,
+        units: 1,
+    }];
+    let a =
+        advance_eb_pool_with_action(&cfg, &cfg.initial, &node, &EbSponsorCureAction::Defer, &cal)
+            .unwrap();
+    assert_eq!(a.state.provisional_exchanges.len(), 1);
+    assert_eq!(a.pool_transition.shares_delivered_by_tranche, vec![0]);
+    let mut default = w8_node(d(1, 4), 20.0, vec![]);
+    default.issuer_default = true;
+    let b =
+        advance_eb_pool_with_action(&cfg, &a.state, &default, &EbSponsorCureAction::Defer, &cal)
+            .unwrap();
+    assert_eq!(b.pool_transition.cash_paid_by_tranche, vec![100.0]);
+    assert_eq!(b.pool_transition.shares_delivered_by_tranche, vec![0]);
+    assert!(b.state.provisional_exchanges.is_empty());
+    cfg.settlement = EbGameSettlementConvention::ConfirmedProtectedAtElection;
+    cfg.dividend_rules = vec![EbGameDividendRule::ConversionPriceAdjust];
+    cfg.dividends = vec![EbGameDividendEvent {
+        record_date: d(1, 4),
+        ex_date: d(1, 4),
+        payment_date: d(1, 4),
+        minor_units_per_share: 100,
+    }];
+    let a =
+        advance_eb_pool_with_action(&cfg, &cfg.initial, &node, &EbSponsorCureAction::Defer, &cal)
+            .unwrap();
+    let b = advance_eb_pool_with_action(
+        &cfg,
+        &a.state,
+        &w8_node(d(1, 4), 19.0, vec![]),
+        &EbSponsorCureAction::Defer,
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(b.state.exchange_prices_minor_units, vec![900]);
+    assert_eq!(b.state.frozen_entitlements[0].original_shares, 10);
+    let c = advance_eb_pool_with_action(
+        &cfg,
+        &b.state,
+        &w8_node(d(1, 5), 19.0, vec![]),
+        &EbSponsorCureAction::Defer,
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(c.pool_transition.shares_delivered_by_tranche, vec![10]);
+}
+
+#[test]
+fn w8_k3b_mixed_plan_beats_both_pure_endpoints_in_finite_game() {
+    let mut pool = w8_one_pool();
+    pool.tranches[0].maturity_date = d(1, 4);
+    pool.tranches[0].conversion_end = d(1, 4);
+    pool.initial.lots[0].pledged_shares = 10;
+    pool.initial.sponsor_free_cash_minor_units = 1000;
+    pool.maintenance_ratio = 1.3;
+    pool.topup_target_ratio = 1.3;
+    pool.cure_sessions = 0;
+    let mut cfg = w8_game(pool);
+    cfg.initial.unpledged_lots = vec![EbShareLot {
+        id: "source".into(),
+        pledged_shares: 2,
+        reserved_shares: 0,
+        unlock_date: None,
+        judicially_frozen: false,
+        freeze_release_date: None,
+        covenant_weight: 1.0,
+    }];
+    let cash = EbSponsorCureAction::TopUp {
+        cash_minor_units: 1000,
+        share_lots: vec![],
+        fee_minor_units: 0,
+    };
+    let shares = EbSponsorCureAction::TopUp {
+        cash_minor_units: 0,
+        share_lots: vec![("source".into(), 2)],
+        fee_minor_units: 0,
+    };
+    let mixed = EbSponsorCureAction::TopUp {
+        cash_minor_units: 1000,
+        share_lots: vec![("source".into(), 2)],
+        fee_minor_units: 0,
+    };
+    cfg.sponsor_actions = vec![EbSponsorCureAction::Defer, cash, shares, mixed.clone()];
+    let mut nodes = vec![
+        w8_node(d(1, 3), 10.0, vec![(1, 1.0)]),
+        w8_node(d(1, 4), 20.0, vec![]),
+    ];
+    nodes[0].session.liquidation_haircut = 1.0;
+    let r = solve_eb_topup_dividend_game(
+        &w8_pool_contracts(&cfg.pool),
+        &market(10.0, 0.0, 0.0, 0.0, 0.0),
+        &cfg,
+        &nodes,
+    )
+    .unwrap();
+    assert_eq!(r.initial_sponsor_action, mixed);
+    assert_eq!(r.sponsor_wealth, 150.0);
+    assert_eq!(r.price_per_unit_by_tranche, vec![100.0]);
+}
+
+#[test]
+fn w8_k3b_n_of_m_latch_and_sequential_holder_grid_have_oracles() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut pool = w8_one_pool();
+    pool.initial.lots[0].pledged_shares = 10;
+    pool.maintenance_ratio = 1.2;
+    pool.topup_target_ratio = 1.3;
+    let mut cfg = w8_game(pool);
+    cfg.breach_window_sessions = 3;
+    cfg.breach_required_sessions = 2;
+    let a = advance_eb_pool_with_action(
+        &cfg,
+        &cfg.initial,
+        &w8_node(d(1, 3), 10.0, vec![]),
+        &EbSponsorCureAction::Defer,
+        &cal,
+    )
+    .unwrap();
+    assert!(a.state.pool.cure_deadline.is_none());
+    let b = advance_eb_pool_with_action(
+        &cfg,
+        &a.state,
+        &w8_node(d(1, 4), 10.0, vec![]),
+        &EbSponsorCureAction::Defer,
+        &cal,
+    )
+    .unwrap();
+    assert!(b.state.pool.cure_deadline.is_some());
+    let mut pool = w8_one_pool();
+    pool.tranches[0].delivery_lag_sessions = 0;
+    pool.tranches[0].maturity_date = d(1, 3);
+    pool.tranches[0].conversion_end = d(1, 3);
+    pool.initial.lots[0].pledged_shares = 10;
+    let mut cfg = w8_game(pool);
+    cfg.holder_submission_choices = vec![vec![0, 1]];
+    let nodes = vec![w8_node(d(1, 3), 20.0, vec![])];
+    let r = solve_eb_topup_dividend_game(
+        &w8_pool_contracts(&cfg.pool),
+        &market(20.0, 0.0, 0.0, 0.0, 0.0),
+        &cfg,
+        &nodes,
+    )
+    .unwrap();
+    assert_eq!(r.price_per_unit_by_tranche, vec![200.0]);
+    assert_eq!(r.initial_holder_submissions[0].units, 1);
+    assert_eq!(r.sponsor_wealth, 0.0);
+    assert_eq!(r.maximum_unilateral_deviation_residual, 0.0);
+}
+
+#[test]
+fn w8_k3b_cumulative_excess_pays_only_new_excess_and_preserves_source_cash() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut pool = w8_one_pool();
+    pool.initial.lots[0].pledged_shares = 10;
+    let mut cfg = w8_game(pool);
+    cfg.dividend_rules = vec![EbGameDividendRule::CumulativeExcess {
+        threshold_minor_units_per_share: 100,
+    }];
+    cfg.dividends = [(d(1, 3), 100), (d(1, 4), 50)]
+        .into_iter()
+        .map(|(date, amount)| EbGameDividendEvent {
+            record_date: date,
+            ex_date: date,
+            payment_date: date,
+            minor_units_per_share: amount,
+        })
+        .collect();
+    let a = advance_eb_pool_with_action(
+        &cfg,
+        &cfg.initial,
+        &w8_node(d(1, 3), 10.0, vec![]),
+        &EbSponsorCureAction::Defer,
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(a.dividend_cash_by_tranche_minor_units, vec![0]);
+    assert_eq!(a.state.pool.collateral_cash_minor_units, 1000);
+    let b = advance_eb_pool_with_action(
+        &cfg,
+        &a.state,
+        &w8_node(d(1, 4), 10.0, vec![]),
+        &EbSponsorCureAction::Defer,
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(b.dividend_cash_by_tranche_minor_units, vec![500]);
+    assert_eq!(b.state.pool.collateral_cash_minor_units, 1000);
+    assert_eq!(
+        b.state.cumulative_dividends_minor_units_per_share,
+        vec![150]
+    );
+}
+
+#[test]
+fn w8_r2_f19_release_normal_delivery_dividend_and_residual_do_not_mix_diagnostics() {
+    let mut cfg = w7_pool();
+    cfg.tranches[0].exchange_price_minor_units = 3000;
+    cfg.tranches[1].delivery_lag_sessions = 0;
+    cfg.initial.active_units[0] = 0;
+    cfg.initial.lots[0].pledged_shares = 13;
+    cfg.initial.lots[0].reserved_shares = 3;
+    cfg.initial.lots[0].judicially_frozen = true;
+    cfg.initial.collateral_cash_minor_units = 1000;
+    cfg.initial.pending_deliveries.push(EbPendingDelivery {
+        tranche: 0,
+        units: 1,
+        lot_shares: vec![(0, 3)],
+        delivery_date: d(1, 2),
+        residual_minor_units: 1000,
+        residual_payment_date: d(1, 2),
+        shares_delivered: false,
+        residual_paid: false,
+    });
+    cfg.legal_events = vec![EbLegalEvent::ReleaseFreeze {
+        date: d(1, 4),
+        lot: 0,
+    }];
+    let mut nodes = vec![
+        w8_node(d(1, 3), 10.0, vec![(1, 1.0)]),
+        w8_node(d(1, 4), 10.0, vec![]),
+    ];
+    nodes[1].session.dividend_minor_units_per_share = 100;
+    nodes[1].submissions = vec![EbExchangeSubmission {
+        date: d(1, 4),
+        sequence: 1,
+        tranche: 1,
+        units: 1,
+    }];
+    let r = price_eb_multi_tranche_pledge_pool(
+        &w8_pool_contracts(&cfg),
+        &market(10.0, 0.0, 0.0, 0.0, 0.0),
+        &cfg,
+        &nodes,
+    )
+    .unwrap();
+    assert_eq!(r.price_per_unit_by_tranche, vec![43.0, 100.0]);
+    assert_eq!(r.delayed_frozen_recovery_value, 30.0);
+}
+
+#[test]
+fn w8_k3b_blocked_realization_keeps_fixed_cash_discounting_and_requires_tail() {
+    let mut pool = w8_one_pool();
+    pool.initial.lots[0].judicially_frozen = true;
+    pool.legal_events = vec![EbLegalEvent::ReleaseFreeze {
+        date: d(1, 5),
+        lot: 0,
+    }];
+    let cfg = w8_game(pool);
+    let mut nodes = vec![
+        w8_node(d(1, 3), 10.0, vec![(1, 1.0)]),
+        w8_node(d(1, 5), 10.0, vec![]),
+    ];
+    nodes[0].issuer_default = true;
+    let m = market(10.0, 0.0, 0.1, 0.0, 8.0);
+    let r = solve_eb_topup_dividend_game(&w8_pool_contracts(&cfg.pool), &m, &cfg, &nodes).unwrap();
+    let df = (-0.2_f64 / 365.0).exp();
+    close(r.price_per_unit_by_tranche[0], 100.0 * df, 1e-12);
+    close(r.sponsor_wealth, 50.0 * df, 1e-12);
+    assert_eq!(r.delayed_frozen_recovery_value, 0.0);
+    nodes.truncate(1);
+    nodes[0].successors.clear();
+    assert!(solve_eb_topup_dividend_game(&w8_pool_contracts(&cfg.pool), &m, &cfg, &nodes).is_err());
 }

@@ -2788,3 +2788,428 @@ fn w7_f30_future_action_reset_belongs_to_the_reset_attribution_leg() {
         r.voluntary_conversion_value
     );
 }
+
+fn w8_fit_config(
+    parameters: Vec<JumpRiskParameter>,
+    values: Vec<f64>,
+    bounds: Vec<(f64, f64)>,
+) -> JumpAfvCalibrationConfig {
+    let n = parameters.len();
+    JumpAfvCalibrationConfig {
+        parameters,
+        initial_values: values.clone(),
+        bounds,
+        scales: vec![1.0; n],
+        prior_center: values,
+        prior_precision: vec![1e-6; n],
+        gradient_tolerance: 1e100,
+        pide: JumpAfvPideConfig {
+            afv: AfvPdeConfig {
+                spot_nodes: 61,
+                time_steps: 24,
+                smoothing_width: 0.0,
+                ..Default::default()
+            },
+            diagnostics: DiagnosticsRequest {
+                include_convergence: false,
+                ..Default::default()
+            },
+            risk: RiskRequest {
+                include_greeks: false,
+                ..Default::default()
+            },
+            jump_nodes: 15,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+#[test]
+fn w8_k1_prepared_merton_jacobian_and_cash_lanes_match_the_same_box_map() {
+    let (c, m) = fixture(12.0);
+    let row = CbPanelObservationRow {
+        contract: &c,
+        market: &m,
+        quote: quote(100.0, QuoteConvention::DirtyPrice),
+        quote_scale: 1.0,
+    };
+    let config = w8_fit_config(
+        vec![
+            JumpRiskParameter::FlatVolatility,
+            JumpRiskParameter::ParallelRate,
+            JumpRiskParameter::ParallelHazard,
+            JumpRiskParameter::ParallelBorrow,
+            JumpRiskParameter::Recovery,
+            JumpRiskParameter::JumpIntensity,
+            JumpRiskParameter::MertonMean,
+            JumpRiskParameter::MertonStdDev,
+        ],
+        vec![0.27, 0.0, 0.0, 0.0, 0.4, 0.45, -0.12, 0.18],
+        vec![
+            (0.2, 0.4),
+            (-0.01, 0.02),
+            (-0.01, 0.03),
+            (-0.02, 0.02),
+            (0.0, 1.0),
+            (0.0, 1.0),
+            (-0.3, 0.1),
+            (0.05, 0.3),
+        ],
+    );
+    let base = calibrate_jump_afv_pide(&row, &config).unwrap();
+    assert_eq!(base.primal_solves, 1);
+    assert_eq!(base.data_jacobian_rank, 1);
+    for lane in 0..config.parameters.len() {
+        for eps in [1e-4, 1e-5] {
+            let eval = |sign: f64| {
+                let mut config = config.clone();
+                config.initial_values[lane] += sign * eps;
+                calibrate_jump_afv_pide(&row, &config).unwrap()
+            };
+            let up = eval(1.0);
+            let down = eval(-1.0);
+            let fd = (up.repriced_quotes[0] - down.repriced_quotes[0]) / (2.0 * eps);
+            let cash = (up.cash_components[0] - down.cash_components[0]) / (2.0 * eps);
+            assert!(
+                (base.quote_jacobian[0][lane] - fd).abs() < 1e-4 * (1.0 + fd.abs()),
+                "lane={lane} AD={} FD={fd}",
+                base.quote_jacobian[0][lane]
+            );
+            assert!(
+                (base.cash_jacobian[0][lane] - cash).abs() < 1e-4 * (1.0 + cash.abs()),
+                "cash lane={lane}"
+            );
+        }
+    }
+}
+#[test]
+fn w8_k1_frozen_kou_geometry_including_zero_side_mass() {
+    let (c, m) = fixture(12.0);
+    let row = CbPanelObservationRow {
+        contract: &c,
+        market: &m,
+        quote: quote(100.0, QuoteConvention::Yield),
+        quote_scale: 0.01,
+    };
+    let mut cfg = w8_fit_config(
+        vec![
+            JumpRiskParameter::KouUpProbability,
+            JumpRiskParameter::KouUpDecay,
+            JumpRiskParameter::KouDownDecay,
+        ],
+        vec![0.3, 2.0, 3.0],
+        vec![(0.0, 1.0), (1.2, 5.0), (0.5, 6.0)],
+    );
+    cfg.initial_model = CcbJumpModel::Kou {
+        lambda: 0.5,
+        p_up: 0.3,
+        eta_up: 2.0,
+        eta_down: 3.0,
+    };
+    for p in [0.0, 0.3, 1.0] {
+        cfg.initial_values[0] = p;
+        let base = calibrate_jump_afv_pide(&row, &cfg).unwrap();
+        for lane in 0..3 {
+            let eps = 1e-5;
+            let mut low = cfg.clone();
+            let mut high = cfg.clone();
+            low.initial_values[lane] = (low.initial_values[lane] - eps).max(cfg.bounds[lane].0);
+            high.initial_values[lane] = (high.initial_values[lane] + eps).min(cfg.bounds[lane].1);
+            let down = calibrate_jump_afv_pide(&row, &low).unwrap();
+            let up = calibrate_jump_afv_pide(&row, &high).unwrap();
+            let fd = (up.repriced_quotes[0] - down.repriced_quotes[0])
+                / (high.initial_values[lane] - low.initial_values[lane]);
+            assert!(
+                (base.quote_jacobian[0][lane] - fd).abs() < 2e-4 * (1.0 + fd.abs()),
+                "p={p} lane={lane}"
+            );
+        }
+    }
+}
+#[test]
+fn w8_k1_rank_is_data_only_and_coordinate_boundaries_are_honest() {
+    let (c, m) = fixture(12.0);
+    let rows = [
+        QuoteConvention::DirtyPrice,
+        QuoteConvention::CleanPrice,
+        QuoteConvention::Yield,
+    ]
+    .map(|convention| CbPanelObservationRow {
+        contract: &c,
+        market: &m,
+        quote: quote(
+            if convention == QuoteConvention::Yield {
+                0.03
+            } else {
+                100.0
+            },
+            convention,
+        ),
+        quote_scale: 1.0,
+    });
+    let mut cfg = w8_fit_config(
+        vec![
+            JumpRiskParameter::FlatVolatility,
+            JumpRiskParameter::JumpIntensity,
+        ],
+        vec![0.3, 0.4],
+        vec![(0.1, 0.6), (0.0, 1.0)],
+    );
+    let r = calibrate_cb_jump_panel_joint(&rows, &cfg).unwrap();
+    assert_eq!(r.data_jacobian_rank, 1);
+    assert!(r.prior_used);
+    assert!(r.condition_number.is_infinite());
+    cfg.prior_precision.fill(0.0);
+    assert!(matches!(
+        calibrate_cb_jump_panel_joint(&rows, &cfg),
+        Err(CbPricingError::Solver(_))
+    ));
+    let mut zero = w8_fit_config(
+        vec![
+            JumpRiskParameter::JumpIntensity,
+            JumpRiskParameter::MertonMean,
+            JumpRiskParameter::MertonStdDev,
+        ],
+        vec![0.0, -0.1, 0.2],
+        vec![(0.0, 1.0), (-0.3, 0.1), (0.0, 0.5)],
+    );
+    let r = calibrate_jump_afv_pide(&rows[0], &zero).unwrap();
+    assert_eq!(r.data_jacobian_rank, 1);
+    assert!(r.quote_jacobian[0][1].abs() < 1e-10 && r.quote_jacobian[0][2].abs() < 1e-10);
+    assert!(r.active_bounds[0]);
+    zero.parameters[2] = JumpRiskParameter::MertonMean;
+    assert!(matches!(
+        calibrate_jump_afv_pide(&rows[0], &zero),
+        Err(CbPricingError::InvalidRequest(_))
+    ));
+}
+#[test]
+fn w8_k1_identifiable_panel_recovers_coordinates_and_preserves_row_order() {
+    let contracts = [fixture(8.0), fixture(12.0), fixture(18.0)];
+    let mut rows: Vec<_> = contracts
+        .iter()
+        .map(|(c, m)| CbPanelObservationRow {
+            contract: c,
+            market: m,
+            quote: quote(100.0, QuoteConvention::DirtyPrice),
+            quote_scale: 1.0,
+        })
+        .collect();
+    let mut cfg = w8_fit_config(
+        vec![
+            JumpRiskParameter::FlatVolatility,
+            JumpRiskParameter::JumpIntensity,
+        ],
+        vec![0.29, 0.6],
+        vec![(0.1, 0.6), (0.0, 1.0)],
+    );
+    let truth = calibrate_cb_jump_panel_joint(&rows, &cfg).unwrap();
+    for (row, target) in rows.iter_mut().zip(truth.repriced_quotes) {
+        row.quote.target = target;
+    }
+    cfg.prior_precision.fill(0.0);
+    cfg.initial_values = vec![0.22, 0.2];
+    cfg.gradient_tolerance = 1e-7;
+    cfg.max_iterations = 80;
+    let fit = calibrate_cb_jump_panel_joint(&rows, &cfg).unwrap();
+    assert!(fit.converged, "{fit:?}");
+    assert_eq!(fit.data_jacobian_rank, 2);
+    assert!((fit.physical_values[0] - 0.29).abs() < 1e-6);
+    assert!((fit.physical_values[1] - 0.6).abs() < 1e-5);
+    assert!(fit.standardized_residuals.iter().all(|r| r.abs() < 1e-6));
+    assert_eq!(fit.primal_solves % rows.len(), 0);
+    rows.reverse();
+    let reverse = calibrate_cb_jump_panel_joint(&rows, &cfg).unwrap();
+    for j in 0..2 {
+        assert!((reverse.physical_values[j] - fit.physical_values[j]).abs() < 1e-10);
+    }
+    let mut expected = fit.repriced_quotes.clone();
+    expected.reverse();
+    assert_eq!(expected, reverse.repriced_quotes);
+    cfg.validate_refinement = true;
+    let validated = calibrate_cb_jump_panel_joint(&rows, &cfg).unwrap();
+    assert_eq!(validated.validation_solves, 6);
+    assert_eq!(validated.primal_solves, reverse.primal_solves + 6);
+    assert!(
+        validated
+            .refinement_price_changes
+            .iter()
+            .all(|x| x.is_finite())
+    );
+}
+#[test]
+fn w8_k1_scalar_inversion_and_native_oas_have_explicit_reference_semantics() {
+    let (c, m) = fixture(12.0);
+    let mut row = CbPanelObservationRow {
+        contract: &c,
+        market: &m,
+        quote: quote(100.0, QuoteConvention::DirtyPrice),
+        quote_scale: 1.0,
+    };
+    let mut cfg = w8_fit_config(
+        vec![JumpRiskParameter::JumpIntensity],
+        vec![0.6],
+        vec![(0.0, 1.0)],
+    );
+    row.quote.target = calibrate_jump_afv_pide(&row, &cfg).unwrap().repriced_quotes[0];
+    cfg.initial_values[0] = 0.2;
+    cfg.prior_precision[0] = 0.0;
+    cfg.gradient_tolerance = 1e-8;
+    let r = calibrate_jump_afv_pide(&row, &cfg).unwrap();
+    assert!(r.converged);
+    assert!((r.physical_values[0] - 0.6).abs() < 1e-6);
+    row.quote.convention = QuoteConvention::Oas;
+    row.quote.target = 0.0;
+    cfg.gradient_tolerance = 1e100;
+    assert!(matches!(
+        calibrate_jump_afv_pide(&row, &cfg),
+        Err(CbPricingError::UnsupportedClause(_))
+    ));
+    cfg.oas_reference = Some(JumpOasReference {
+        model: cfg.initial_model,
+        shift_mode: OasShiftMode::ParallelRatesAndCredit,
+        bracket: (-0.1, 0.5),
+    });
+    let r = calibrate_jump_afv_pide(&row, &cfg).unwrap();
+    assert!(r.repriced_quotes[0].is_finite());
+    assert!(r.primal_solves > 2);
+}
+#[test]
+fn w8_f11_zero_hazard_lr_includes_recovery_and_none_equals_zero() {
+    let (c, mut m) = w7_cash_debt();
+    m.discount_curve.discounts.fill(1.0);
+    let cfg = LsmcConfig {
+        num_paths: 256,
+        steps_per_year: 12,
+        ..Default::default()
+    };
+    let t = (c.spec.spec.maturity_date - c.valuation_date) as f64 / 365.0;
+    for recovery in [0.0, 0.4, 1.0] {
+        m.credit_curve = None;
+        m.credit_recovery = Some(recovery);
+        let none =
+            evaluate_lsmc_pathwise_lr_greeks(&c, &m, &cfg, &DiagnosticsRequest::default()).unwrap();
+        m.credit_curve = Some(ql_credit::SurvivalProbabilityCurve::new(
+            c.valuation_date,
+            vec![0.5, 1.0],
+            vec![0.0, 0.0],
+        ));
+        let zero =
+            evaluate_lsmc_pathwise_lr_greeks(&c, &m, &cfg, &DiagnosticsRequest::default()).unwrap();
+        let oracle = 1e-4 * 100.0 * (recovery - 1.0) * t;
+        assert!(
+            (none.lr_cs01 - oracle).abs() < 1e-12,
+            "{} {oracle}",
+            none.lr_cs01
+        );
+        assert_eq!(none.lr_cs01, zero.lr_cs01);
+        assert_eq!(none.bump_cs01, zero.bump_cs01);
+    }
+}
+
+#[test]
+fn w8_f11_weak_credit_risk_uses_discounted_future_cash_and_stopping_exposure() {
+    let (c, mut m) = w7_cash_debt();
+    m.credit_curve = None;
+    m.credit_recovery = Some(0.4);
+    let mut s = c.spec.spec.clone();
+    let date = c.valuation_date.add_days(60);
+    s.maturity_date = date;
+    s.conversion.window_end = date;
+    s.conversion.suspension_windows[0].end_date = date;
+    s.coupons = vec![CouponPeriod {
+        start_date: c.valuation_date,
+        end_date: date,
+        payment_date: date,
+        kind: CouponKind::Fixed { rate: 0.05 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    }];
+    let c = w7_resolve_from(&c, s);
+    let cfg = LsmcConfig {
+        num_paths: 512,
+        steps_per_year: 12,
+        ..Default::default()
+    };
+    let a = evaluate_lsmc_pathwise_lr_greeks_with_credit_bump(
+        &c,
+        &m,
+        &cfg,
+        &DiagnosticsRequest::default(),
+        1e-3,
+    )
+    .unwrap();
+    let b = evaluate_lsmc_pathwise_lr_greeks_with_credit_bump(
+        &c,
+        &m,
+        &cfg,
+        &DiagnosticsRequest::default(),
+        1e-4,
+    )
+    .unwrap();
+    assert_eq!(a.lr_cs01, b.lr_cs01);
+    assert!(a.lr_cs01 < 0.0);
+    m.credit_curve = Some(ql_credit::SurvivalProbabilityCurve::new(
+        c.valuation_date,
+        vec![0.05, 1.0],
+        vec![0.0, 0.2],
+    ));
+    let mixed =
+        evaluate_lsmc_pathwise_lr_greeks(&c, &m, &cfg, &DiagnosticsRequest::default()).unwrap();
+    assert!(mixed.lr_cs01.is_finite() && mixed.lr_cs01 < 0.0);
+    let mut s = c.spec.spec.clone();
+    s.holder_puts.push(HolderPutWindow {
+        start_date: c.valuation_date,
+        end_date: c.valuation_date,
+        price: 120.0,
+        notice_days: 0,
+        clean_price: false,
+        trigger: None,
+    });
+    let stopped = w7_resolve_from(&c, s);
+    let p = evaluate_lsmc_pathwise_lr_greeks(&stopped, &m, &cfg, &DiagnosticsRequest::default())
+        .unwrap();
+    assert_eq!(p.lr_cs01, 0.0);
+    assert!((p.base_price - 120.0).abs() < 1e-10);
+}
+
+#[test]
+fn w8_k1_prepared_geometry_is_continuous_across_the_adaptive_support_ceiling() {
+    let (c, mut m) = fixture(100.0);
+    m.spot = 100.0;
+    m.equity_surface.as_mut().unwrap().spot = 100.0;
+    let threshold = 0.1 / (3.0 / 24.0_f64).sqrt();
+    let mut cfg = w8_fit_config(
+        vec![JumpRiskParameter::FlatVolatility],
+        vec![threshold],
+        vec![(0.25, 0.35)],
+    );
+    cfg.initial_model = CcbJumpModel::Merton {
+        lambda: 0.37,
+        mu_j: -0.13,
+        sigma_j: 0.19,
+    };
+    cfg.pide.afv.log_half_width = 3.0;
+    cfg.pide.afv.mandatory_terms = Some(MandatoryConversionTerms::Percs { cap_price: 110.0 });
+    let row = CbPanelObservationRow {
+        contract: &c,
+        market: &m,
+        quote: quote(100.0, QuoteConvention::DirtyPrice),
+        quote_scale: 1.0,
+    };
+    let base = calibrate_jump_afv_pide(&row, &cfg).unwrap();
+    let eps = 1e-7;
+    cfg.initial_values[0] = threshold - eps;
+    let low = calibrate_jump_afv_pide(&row, &cfg).unwrap();
+    cfg.initial_values[0] = threshold + eps;
+    let high = calibrate_jump_afv_pide(&row, &cfg).unwrap();
+    assert!((high.repriced_quotes[0] - low.repriced_quotes[0]).abs() < 1e-4);
+    let fd = (high.repriced_quotes[0] - low.repriced_quotes[0]) / (2.0 * eps);
+    assert!((fd - base.quote_jacobian[0][0]).abs() < 1e-5);
+    cfg.pide.diagnostics.include_convergence = true;
+    let validated = calibrate_jump_afv_pide(&row, &cfg).unwrap();
+    assert_eq!(validated.adaptive_validation_prices.len(), 1);
+    assert!(validated.validation_solves >= 2);
+    assert_eq!(validated.primal_solves, 1 + validated.validation_solves);
+}

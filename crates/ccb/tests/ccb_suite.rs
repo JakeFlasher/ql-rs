@@ -3152,6 +3152,23 @@ fn lattice_ad_cb_greeks_and_ipo_subscription_placement_analytics() {
     )
     .expect("resolved fixture");
     let market = fixture_market(0.2);
+    assert!(matches!(
+        lattice_ad_cb_greeks(&contract, &market, 24, 0.5),
+        Err(ccb::CbPricingError::UnsupportedClause(_))
+    ));
+    let mut supported = fixture_spec();
+    supported.resets.clear();
+    supported.corporate_actions.clear();
+    supported.issuer_calls.clear();
+    supported.holder_puts.clear();
+    supported.make_whole = None;
+    let contract = resolve_contract(
+        supported.validate().unwrap(),
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+        market.valuation_date,
+        None,
+    )
+    .unwrap();
     let greeks = lattice_ad_cb_greeks(&contract, &market, 24, 0.5).expect("lattice AD");
     assert!(greeks.total_price.is_finite());
     assert!(greeks.bond_floor.is_finite());
@@ -3719,7 +3736,8 @@ fn conformance_report_captures_prices_and_canonical_trace() {
     let case = ccb::ConformanceCase::new(
         "conformance-fixture",
         Some(107.7423399664987),
-        Some(111.29852549161002),
+        // Floor-based legal dates remove the former pre-split early-election gain.
+        Some(106.66133053249425),
         1e-10,
         conformance_expected_trace(),
     )
@@ -60339,7 +60357,14 @@ fn afv_ift_primal_and_tangents_match_central_differences() {
         );
         assert!(report.bond_floor_rho < 0.0 && report.bond_floor_omicron < 0.0);
         for lane in 0..5 {
-            let bump = if lane == 0 { 1e-4 } else { 1e-5 };
+            // The cash active set switches inside a 1e-5 hazard bump after common-coupon separation.
+            let bump = if lane == 0 {
+                1e-4
+            } else if lane == 3 {
+                1e-6
+            } else {
+                1e-5
+            };
             let (up, down) = afv_bump_pair(&contract, &market, &config, &request, lane, bump);
             let fd = (up.total_price - down.total_price) / (2.0 * bump);
             assert!(

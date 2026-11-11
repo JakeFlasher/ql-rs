@@ -433,3 +433,111 @@ fn frtb_sa_ima_and_bilateral_xva_invariants() {
     assert!(rep.fixed_point_iterations >= 4);
     assert!(rep.total_xva > 0.0 && rep.total_xva < rf.total_xva);
 }
+
+#[test]
+fn w8_checked_sensitivity_im_nets_ids_and_preserves_first_second_derivatives() {
+    use ql_ad::{Dual, Dual2, Real};
+    use ql_xva::{CheckedSensitivityImModel, SensitivityImFactor, SensitivityImStatus};
+    let factor = |id: &str, weight, threshold| SensitivityImFactor {
+        id: id.into(),
+        risk_weight: weight,
+        concentration_threshold: threshold,
+    };
+    let concentrated =
+        CheckedSensitivityImModel::new(vec![factor("equity", 2.0, Some(4.0))], &[vec![1.0]])
+            .unwrap();
+    let exact = concentrated
+        .evaluate(&[("equity", Dual::<1>::variable(16.0, 0))])
+        .unwrap();
+    assert_eq!(exact.margin.val, 64.0);
+    assert_eq!(exact.margin.d[0], 6.0);
+    let x = Dual2::<1>::variable(16.0, 0);
+    let second = concentrated.evaluate(&[("equity", x)]).unwrap().margin;
+    assert!((second.val() - 64.0).abs() < 1e-12);
+    assert!((second.d2[0][0] - 0.1875).abs() < 1e-13);
+    for h in [1e-3, 5e-4, 2e-3] {
+        let up = concentrated
+            .evaluate(&[("equity", 16.0 + h)])
+            .unwrap()
+            .margin;
+        let dn = concentrated
+            .evaluate(&[("equity", 16.0 - h)])
+            .unwrap()
+            .margin;
+        assert!(((up - dn) / (2.0 * h) - 6.0).abs() < 1e-8);
+    }
+    let hedge = concentrated
+        .evaluate(&[("equity", 16.0), ("equity", -16.0)])
+        .unwrap();
+    assert_eq!(hedge.margin, 0.0);
+    assert_eq!(hedge.status, SensitivityImStatus::AtKink);
+    assert_eq!(
+        concentrated.directional_derivative_at_zero(&[3.0]).unwrap(),
+        6.0
+    );
+    assert_eq!(
+        concentrated
+            .directional_derivative_at_zero(&[-3.0])
+            .unwrap(),
+        6.0
+    );
+    assert!(!concentrated.is_homogeneous());
+    let scaled = concentrated.evaluate_netted(&[32.0]).unwrap().margin;
+    assert!((scaled / 64.0 - 2.0_f64.powf(1.5)).abs() < 1e-14);
+    assert_eq!(
+        concentrated.evaluate_netted(&[4.0]).unwrap().status,
+        SensitivityImStatus::AtKink
+    );
+    for rho in [-1.0, -0.3, 0.5, 1.0] {
+        let m = CheckedSensitivityImModel::new(
+            vec![factor("a", 2.0, None), factor("b", 3.0, None)],
+            &[vec![1.0, rho], vec![rho, 1.0]],
+        )
+        .unwrap();
+        let v = m.evaluate(&[("a", 5.0), ("b", -2.0)]).unwrap().margin;
+        assert!((v - (136.0 - 120.0 * rho).sqrt()).abs() < 1e-13);
+        assert!(m.is_homogeneous());
+    }
+    let singular = CheckedSensitivityImModel::new(
+        vec![factor("a", 1.0, None), factor("b", 1.0, None)],
+        &[vec![1.0, 1.0], vec![1.0, 1.0]],
+    )
+    .unwrap();
+    assert_eq!(
+        singular.evaluate_netted(&[1e150, -1e150]).unwrap().margin,
+        0.0
+    );
+    assert!(concentrated.evaluate(&[("unknown", 1.0)]).is_err());
+    for bad in [
+        vec![
+            vec![1.0, 0.9, 0.9],
+            vec![0.9, 1.0, -0.9],
+            vec![0.9, -0.9, 1.0],
+        ],
+        vec![vec![1.0, 0.1], vec![0.2, 1.0]],
+        vec![vec![2.0]],
+    ] {
+        let factors = (0..bad.len())
+            .map(|i| factor(&format!("f{i}"), 1.0, None))
+            .collect();
+        assert!(CheckedSensitivityImModel::new(factors, &bad).is_err());
+    }
+    for (weight, threshold) in [
+        (-1.0, None),
+        (f64::NAN, None),
+        (1.0, Some(0.0)),
+        (1.0, Some(f64::INFINITY)),
+    ] {
+        assert!(
+            CheckedSensitivityImModel::new(vec![factor("a", weight, threshold)], &[vec![1.0]])
+                .is_err()
+        );
+    }
+    assert!(
+        CheckedSensitivityImModel::new(
+            vec![factor("a", 1.0, None), factor("a", 1.0, None)],
+            &[vec![1.0, 0.0], vec![0.0, 1.0]]
+        )
+        .is_err()
+    );
+}

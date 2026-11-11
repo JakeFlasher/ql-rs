@@ -719,7 +719,36 @@ fn zabr_exact_normal_and_log_distance_limits_preserve_parameter_jets() {
     assert!((atm.normal_vol.val - scale * 4.0).abs() < 1e-14);
     assert!((atm.normal_vol.d1[0] - scale / 2.0).abs() < 1e-14);
     assert!((atm.normal_vol.d2[0][0] + scale / 24.0).abs() < 1e-14);
-    assert!(atm.black_vol.d1[0].abs() < 1e-14 && atm.black_vol.d2[0][0].abs() < 1e-14);
+    let inverted = ql_vol::implied_black_vol(
+        Dual2::<1>::variable(4.0, 0),
+        Dual2::from_value(4.0),
+        Dual2::from_value(0.7),
+        atm.call_price,
+        true,
+    )
+    .unwrap();
+    assert!((atm.black_vol.val - inverted.val).abs() < 1e-14);
+    assert!((atm.black_vol.d1[0] - inverted.d1[0]).abs() < 1e-14);
+    assert!((atm.black_vol.d2[0][0] - inverted.d2[0][0]).abs() < 1e-14);
+    assert!((atm.black_vol.d2[0][0] + 8.22763e-7).abs() < 1e-12);
+    let reprice = ql_vol::black76_undiscounted(
+        Dual2::<1>::variable(4.0, 0),
+        Dual2::from_value(4.0),
+        atm.black_vol,
+        Dual2::from_value(0.7),
+        true,
+    );
+    assert!((reprice.val - atm.call_price.val).abs() < 1e-14);
+    assert!((reprice.d1[0] - atm.call_price.d1[0]).abs() < 1e-14);
+    assert!((reprice.d2[0][0] - atm.call_price.d2[0][0]).abs() < 1e-14);
+    for h in [0.001, 0.002, 0.004] {
+        let up = evaluate_zabr_smile(&p, 4.0 + h, 4.0, 0.7).black_vol;
+        let dn = evaluate_zabr_smile(&p, 4.0 - h, 4.0, 0.7).black_vol;
+        assert!((atm.black_vol.d1[0] - (up - dn) / (2.0 * h)).abs() < 1e-10);
+        assert!(
+            (atm.black_vol.d2[0][0] - (up - 2.0 * atm.black_vol.val + dn) / (h * h)).abs() < 2e-9
+        );
+    }
     for beta in [1.0 - 1e-7, 1.0, 1.0 + 1e-7] {
         let pd = ZabrParams {
             alpha: Dual2::from_value(0.3),
@@ -755,5 +784,141 @@ fn zabr_exact_normal_and_log_distance_limits_preserve_parameter_jets() {
             (ad.d2[0][0] - (value(beta + h) - 2.0 * value(beta) + value(beta - h)) / (h * h)).abs()
                 < 2e-6
         );
+    }
+}
+
+#[test]
+fn zabr_normal_prices_and_equivalent_black_jets_reprice_exactly() {
+    use ql_models::{ZabrParams, try_evaluate_zabr_smile};
+    let p = ZabrParams {
+        alpha: 0.7,
+        beta: 0.0,
+        nu: 0.0,
+        rho: 0.0,
+        gamma: 1.0,
+    };
+    let atm = try_evaluate_zabr_smile(&p, 1.0, 1.0, 1.0).unwrap();
+    assert!((atm.call_price - 0.2792595962810029).abs() < 1e-15);
+    assert!(atm.black_vol.unwrap() > p.alpha);
+    for (f, k, t) in [
+        (1.0, 1.0, 1.0),
+        (4.0, 1.0, 1.0),
+        (1.0, 4.0, 1.0),
+        (1e-10, 1e-10, 1.0),
+        (1.0, 1.0, 1e-10),
+    ] {
+        let p = ZabrParams {
+            alpha: if f < 1e-8 { 1e-11 } else { 0.7 },
+            ..p
+        };
+        let quote = try_evaluate_zabr_smile(&p, f, k, t).unwrap();
+        let exact = ql_vol::bachelier_price(f, k, p.alpha, t, 1.0, true);
+        assert!((quote.call_price - exact).abs() < 2e-15);
+        let iv = quote.black_vol.unwrap();
+        assert!((ql_vol::black76_undiscounted(f, k, iv, t, true) - exact).abs() < 2e-15);
+    }
+    type D = Dual2<3>;
+    let p = ZabrParams {
+        alpha: D::variable(0.7, 0),
+        beta: D::zero(),
+        nu: D::zero(),
+        rho: D::zero(),
+        gamma: D::one(),
+    };
+    let f = D::variable(1.0, 1);
+    let t = D::variable(0.8, 2);
+    let q = try_evaluate_zabr_smile(&p, f, D::one(), t).unwrap();
+    let iv = q.black_vol.unwrap();
+    let exact = ql_vol::bachelier_price(f, D::one(), p.alpha, t, D::one(), true);
+    let repriced = ql_vol::black76_undiscounted(f, D::one(), iv, t, true);
+    for v in [exact, repriced] {
+        assert!((v.val - q.call_price.val).abs() < 1e-14);
+        for i in 0..3 {
+            assert!((v.d1[i] - q.call_price.d1[i]).abs() < 1e-13);
+            for j in 0..3 {
+                assert!((v.d2[i][j] - q.call_price.d2[i][j]).abs() < 1e-12);
+            }
+        }
+    }
+    let value = |x: [f64; 3]| {
+        try_evaluate_zabr_smile(
+            &ZabrParams {
+                alpha: x[0],
+                beta: 0.0,
+                nu: 0.0,
+                rho: 0.0,
+                gamma: 1.0,
+            },
+            x[1],
+            1.0,
+            x[2],
+        )
+        .unwrap()
+        .black_vol
+        .unwrap()
+    };
+    let x = [0.7, 1.0, 0.8];
+    for h in [1e-4, 2e-4, 4e-4] {
+        for i in 0..3 {
+            let mut up = x;
+            up[i] += h;
+            let mut dn = x;
+            dn[i] -= h;
+            assert!((iv.d1[i] - (value(up) - value(dn)) / (2.0 * h)).abs() < 2e-7);
+            assert!(
+                (iv.d2[i][i] - (value(up) - 2.0 * value(x) + value(dn)) / (h * h)).abs() < 5e-7
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_zabr_marks_unavailable_iv_and_rejects_invalid_inputs_without_floors() {
+    use ql_models::{ZabrParams, evaluate_zabr_smile, try_evaluate_zabr_smile as quote};
+    let p = ZabrParams {
+        alpha: 3.0,
+        beta: 0.0,
+        nu: 0.0,
+        rho: 0.0,
+        gamma: 1.0,
+    };
+    let above = quote(&p, 1.0, 1.0, 1.0).unwrap();
+    assert!(above.call_price > 1.0 && above.black_vol.is_none());
+    let legacy = evaluate_zabr_smile(&p, 1.0, 1.0, 1.0);
+    assert_eq!(legacy.call_price, above.call_price);
+    assert!(legacy.black_vol.is_nan());
+    for (alpha, t, f, k) in [
+        (0.0, 1.0, 2.0, 1.0),
+        (0.7, 0.0, 1.0, 2.0),
+        (0.01, 1.0, 10.0, 1.0),
+    ] {
+        let q = quote(&ZabrParams { alpha, ..p }, f, k, t).unwrap();
+        assert_eq!(q.call_price, (f - k).max(0.0));
+        assert!(q.black_vol.is_none());
+    }
+    for (f, k, t) in [
+        (0.0, 1.0, 1.0),
+        (1.0, -1.0, 1.0),
+        (1.0, 1.0, -1.0),
+        (f64::NAN, 1.0, 1.0),
+        (1.0, 1.0, f64::INFINITY),
+    ] {
+        assert!(quote(&p, f, k, t).is_err());
+    }
+    for bad in [
+        ZabrParams { alpha: -0.1, ..p },
+        ZabrParams { rho: 1.0, ..p },
+        ZabrParams { nu: -0.1, ..p },
+        ZabrParams {
+            gamma: f64::NAN,
+            ..p
+        },
+        ZabrParams {
+            beta: 1.0,
+            alpha: 20.0,
+            ..p
+        },
+    ] {
+        assert!(quote(&bad, 1.0, 1.0, 1.0).is_err());
     }
 }

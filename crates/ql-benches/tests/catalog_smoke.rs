@@ -78,10 +78,10 @@ fn inlined_catalog_workloads_have_finite_ad_fd_partials() {
 fn all_benchmark_suites_have_numerical_parity() {
     let rows = ql_benches::run_all_benchmark_suites_with_config(0, 1);
     assert!(!rows.is_empty());
-    assert_eq!(rows.len(), 156);
+    assert_eq!(rows.len(), 157);
     assert_eq!(
         rows.last().unwrap().id,
-        "156_ccb_netting_set_xva_greeks_and_allocation"
+        "157_ccb_dynamic_im_mva_and_incremental_xva"
     );
     for row in rows {
         assert!(row.parity_ok, "{} parity flag is false", row.id);
@@ -119,4 +119,13 @@ fn netting_greeks_and_allocation_have_componentwise_cached_ledger_parity() {
     });
     assert_eq!(row.id, "156_ccb_netting_set_xva_greeks_and_allocation");
     assert!(row.parity_ok && row.max_abs_diff <= 1e-7);
+}
+
+#[test]
+fn dynamic_margin_incremental_suite_is_componentwise_checked() {
+    let row = ql_benches::harness::with_config_override(0, 1, || {
+        ql_benches::benchmark_ccb_dynamic_im_mva_and_incremental_xva(1)
+    });
+    assert_eq!(row.id, "157_ccb_dynamic_im_mva_and_incremental_xva");
+    assert!(row.parity_ok && row.max_abs_diff <= row.parity_tol);
 }

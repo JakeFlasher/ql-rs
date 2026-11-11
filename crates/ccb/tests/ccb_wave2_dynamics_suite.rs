@@ -3065,3 +3065,1293 @@ fn w7_f11_heston_cash_boundary_has_the_same_recovery_source_in_every_slice() {
     let expected = 100.0 * (-0.23_f64).exp() + 8.0 * (1.0 - (-0.23_f64).exp()) / 0.23;
     assert!((prices[0] - expected).abs() < 0.02);
 }
+
+fn w8_config() -> JumpAfvPideConfig {
+    let mut c = wave6_jump_config();
+    c.afv.spot_nodes = 61;
+    c.afv.time_steps = 24;
+    c.jump_nodes = 15;
+    c
+}
+fn w8_coupon(s: &mut ConvertibleBondSpec, date: Date) {
+    s.coupons.push(CouponPeriod {
+        start_date: valuation(),
+        end_date: date,
+        payment_date: date,
+        kind: CouponKind::Fixed {
+            rate: 365.0 / (100.0 * (date - valuation()) as f64),
+        },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+}
+#[test]
+fn w8_f01_nonlinear_kou_decay_tangents_follow_adaptive_endpoints() {
+    let c = resolve(spec(60));
+    let mut cfg = w8_config();
+    for nodes in [7, 15, 41] {
+        cfg.jump_nodes = nodes;
+        for spot in [80.0, 120.0] {
+            let m = market(spot, 0.27, 0.031, 0.018);
+            let law = CcbJumpModel::Kou {
+                lambda: 0.7,
+                p_up: 0.3,
+                eta_up: 2.0,
+                eta_down: 3.0,
+            };
+            let ad = price_jump_diffusion_afv_pide_with_tangents(
+                &c,
+                &m,
+                law,
+                &cfg,
+                &JumpTangentRequest {
+                    parameters: &[
+                        JumpRiskParameter::KouUpDecay,
+                        JumpRiskParameter::KouDownDecay,
+                    ],
+                    include_spatial_greeks: false,
+                    theta_days: None,
+                },
+            )
+            .unwrap();
+            for lane in 0..2 {
+                for bump in [1e-4, 1e-5] {
+                    let price = |x| {
+                        price_jump_diffusion_afv_pide(
+                            &c,
+                            &m,
+                            CcbJumpModel::Kou {
+                                lambda: 0.7,
+                                p_up: 0.3,
+                                eta_up: 2.0 + if lane == 0 { x } else { 0.0 },
+                                eta_down: 3.0 + if lane == 1 { x } else { 0.0 },
+                            },
+                            &cfg,
+                        )
+                        .unwrap()
+                        .valuation
+                        .model_price
+                    };
+                    let fd = (price(bump) - price(-bump)) / (2.0 * bump);
+                    assert!(
+                        (fd - ad.price_tangents[lane]).abs() < 2e-5 * (1.0 + fd.abs()),
+                        "nodes={nodes} spot={spot} lane={lane} AD={} FD={fd}",
+                        ad.price_tangents[lane]
+                    );
+                }
+            }
+        }
+    }
+}
+#[test]
+fn w8_f02_support_boundary_is_not_a_classical_derivative() {
+    let c = resolve(spec(365));
+    let mut cfg = w8_config();
+    cfg.afv.mandatory_terms = Some(MandatoryConversionTerms::Percs { cap_price: 110.0 });
+    let threshold = 0.1 / (3.0 / 24.0_f64).sqrt();
+    let mut prices = Vec::new();
+    for sigma in [threshold - 1e-9, threshold, threshold + 1e-9] {
+        let mut m = market(100.0, sigma, 0.031, 0.018);
+        w7_credit(&mut m, 0.11, 0.0);
+        let r = price_jump_diffusion_afv_pide_with_tangents(
+            &c,
+            &m,
+            CcbJumpModel::Merton {
+                lambda: 0.37,
+                mu_j: -0.13,
+                sigma_j: 0.19,
+            },
+            &cfg,
+            &JumpTangentRequest {
+                parameters: &[JumpRiskParameter::FlatVolatility],
+                include_spatial_greeks: false,
+                theta_days: None,
+            },
+        )
+        .unwrap();
+        assert!(r.active_set_kink);
+        prices.push(r.valuation.valuation.model_price);
+    }
+    assert!((prices[2] - prices[0]).abs() > 0.1);
+    let m = market(137.0, 0.273, 0.031, 0.018);
+    let r = price_jump_diffusion_afv_pide_with_tangents(
+        &c,
+        &m,
+        CcbJumpModel::Merton {
+            lambda: 0.37,
+            mu_j: -0.13,
+            sigma_j: 0.19,
+        },
+        &cfg,
+        &JumpTangentRequest {
+            parameters: &[JumpRiskParameter::JumpIntensity],
+            include_spatial_greeks: false,
+            theta_days: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        !r.active_set_kink,
+        "a mandatory cap is not a voluntary conversion tie"
+    );
+}
+#[test]
+fn w8_f03_f12_delivery_default_is_absorbing_before_any_election_lookup() {
+    for day in [0, 1, 2] {
+        let mut s = spec(2);
+        s.conversion.window_start = valuation();
+        s.conversion.mandatory_conversion_date = Some(valuation().add_days(2));
+        s.default_terms.default_date = Some(valuation().add_days(day));
+        s.default_terms.recovery_rate = 0.4;
+        s.default_terms.accrued_coupon = day == 2;
+        s.conversion_settlement.settlement_lag_days = 2;
+        let mat = s.maturity_date;
+        w8_coupon(&mut s, mat);
+        s.corporate_actions.push(CorporateAction::BonusOrSplit {
+            source_id: "default-split".into(),
+            effective_date: mat,
+            factor: 2.0,
+        });
+        let c = resolve(s);
+        let m = market(200.0, 0.0, 0.0, 0.0);
+        let cfg = w8_config();
+        let scalar =
+            price_cb_with_conversion_delivery_policy(&c, &m, None, &cfg, &w7_policy(false))
+                .unwrap();
+        let ad = price_cb_with_conversion_delivery_policy_and_tangents(
+            &c,
+            &m,
+            None,
+            &cfg,
+            &w7_policy(false),
+            &DeliveryClauseConfig::default(),
+            &DeliveryTangentRequest {
+                parameters: &[DeliveryRiskParameter::Market(JumpRiskParameter::Recovery)],
+                include_spatial_greeks: true,
+            },
+        )
+        .unwrap();
+        let expected = if day == 2 { 41.0 } else { 40.0 };
+        assert!((scalar.model_price - expected).abs() < 1e-8);
+        assert!((ad.valuation.model_price - expected).abs() < 1e-8);
+        assert!((ad.valuation.bond_floor - expected).abs() < 1e-8);
+        assert!(ad.spatial_delta.abs() < 1e-10);
+        assert!(
+            ad.price_tangents[0].abs() < 1e-10,
+            "dated settlement is contractual, not a market recovery bump"
+        );
+    }
+}
+#[test]
+fn w8_f04_f05_f12_post_action_and_forced_elections_keep_common_coupon() {
+    for day in [1, 2] {
+        for split in [false, true] {
+            let mut s = spec(2);
+            let election = valuation().add_days(day);
+            s.conversion.mandatory_conversion_date = Some(election);
+            s.conversion_settlement.settlement_lag_days = 2;
+            w8_coupon(&mut s, election);
+            if split {
+                s.corporate_actions.push(CorporateAction::BonusOrSplit {
+                    source_id: "split".into(),
+                    effective_date: election,
+                    factor: 2.0,
+                });
+            }
+            let c = resolve(s);
+            let mut m = market(200.0, 0.0, 0.0, 0.0);
+            if !split {
+                m.dividends.push(DiscreteDividend {
+                    date: election,
+                    amount: 20.0,
+                });
+            }
+            let cfg = w8_config();
+            let r = price_cb_with_conversion_delivery_policy_and_tangents(
+                &c,
+                &m,
+                None,
+                &cfg,
+                &w7_policy(false),
+                &DeliveryClauseConfig::default(),
+                &DeliveryTangentRequest {
+                    parameters: &[DeliveryRiskParameter::Market(JumpRiskParameter::Recovery)],
+                    include_spatial_greeks: true,
+                },
+            )
+            .unwrap();
+            let expected = if split { 201.0 } else { 181.0 };
+            assert!(
+                (r.valuation.model_price - expected).abs() < 1e-8,
+                "day={day} split={split}: {}",
+                r.valuation.model_price
+            );
+            assert!((r.valuation.bond_floor - 1.0).abs() < 1e-8);
+        }
+    }
+    let mut s = spec(365);
+    s.conversion.mandatory_conversion_date = Some(valuation().add_days(2));
+    s.conversion_settlement.settlement_lag_days = 2;
+    let c = resolve(s);
+    let m = market(200.0, 0.0, 0.0, 0.2);
+    let r = price_cb_with_conversion_delivery_policy(&c, &m, None, &w8_config(), &w7_policy(false))
+        .unwrap();
+    let expected = 200.0 * (-0.2 * 6.0 / 365.0_f64).exp();
+    assert!(
+        (r.model_price - expected).abs() < 1e-8,
+        "{} {expected}",
+        r.model_price
+    );
+}
+#[test]
+fn w8_f06_passive_composition_is_reversed_as_a_whole_after_maturity() {
+    for reverse in [false, true] {
+        for entitled in [false, true] {
+            let mut s = spec(2);
+            let date = valuation().add_days(5);
+            s.corporate_actions = vec![
+                CorporateAction::Dividend {
+                    source_id: "div".into(),
+                    ex_date: date,
+                    amount_per_share: 10.0,
+                },
+                CorporateAction::BonusOrSplit {
+                    source_id: "split".into(),
+                    effective_date: date,
+                    factor: 2.0,
+                },
+            ];
+            if reverse {
+                s.corporate_actions.reverse();
+            }
+            // Pending-tail actions are supplied independently of the expired live bond.
+            let actions = std::mem::take(&mut s.corporate_actions);
+            let mut c = resolve(s);
+            c.spec.spec.corporate_actions = actions;
+            let m = market(200.0, 0.0, 0.0, 0.0);
+            let pending = ResolvedConversionDelivery {
+                election_date: valuation(),
+                settlement_date: date,
+                shares: 1.0,
+                fixed_cash: 7.0,
+                election_value_for_recovery: 207.0,
+            };
+            let r = price_resolved_conversion_delivery(
+                &c,
+                &m,
+                &pending,
+                None,
+                &w8_config(),
+                &w7_policy(entitled),
+                &[],
+            )
+            .unwrap();
+            assert!(
+                (r.0 - if entitled { 207.0 } else { 197.0 }).abs() < 1e-8,
+                "{}",
+                r.0
+            );
+        }
+    }
+}
+#[test]
+fn w8_f07_no_subday_borrowing_of_tomorrows_reset_terms() {
+    let mut s = spec(2);
+    s.conversion.window_start = valuation();
+    s.corporate_actions.push(CorporateAction::DownwardReset {
+        source_id: "tomorrow".into(),
+        effective_date: s.maturity_date,
+        new_price: 50.0,
+    });
+    let c = resolve(s);
+    let m = market(100.0, 0.0, 0.0, 0.2);
+    for steps in [365, 730] {
+        let mut cfg = w8_config();
+        cfg.afv.time_steps = steps;
+        let r = price_jump_diffusion_afv_pide(
+            &c,
+            &m,
+            CcbJumpModel::Merton {
+                lambda: 0.0,
+                mu_j: 0.0,
+                sigma_j: 0.0,
+            },
+            &cfg,
+        )
+        .unwrap();
+        let expected = 200.0 * (-0.2 * 2.0 / 365.0_f64).exp();
+        assert!(
+            (r.valuation.model_price - expected).abs() < 1e-8,
+            "{} {expected}",
+            r.valuation.model_price
+        );
+        let afv = price_afv_pde(&c, &m, &cfg.afv, &diagnostics()).unwrap();
+        assert!((afv.total_price - expected).abs() < 0.02);
+    }
+    // An arbitrary epsilon in the floor would grant the split at this knot.
+    let mut s = spec(2);
+    s.conversion.window_start = valuation();
+    s.corporate_actions.push(CorporateAction::BonusOrSplit {
+        source_id: "narrow-split".into(),
+        effective_date: s.maturity_date,
+        factor: 2.0,
+    });
+    let c = resolve(s);
+    let mut m = market(200.0, 0.0, 0.0, 0.0);
+    m.borrow_curve.as_mut().unwrap().times = vec![2.0 / 365.0 - 1e-12, 8.0];
+    m.borrow_curve.as_mut().unwrap().values = vec![0.0, 0.0];
+    let p = price_jump_diffusion_afv_pide(
+        &c,
+        &m,
+        CcbJumpModel::Merton {
+            lambda: 0.0,
+            mu_j: 0.0,
+            sigma_j: 0.0,
+        },
+        &w8_config(),
+    )
+    .unwrap();
+    assert!((p.valuation.model_price - 200.0).abs() < 1e-8);
+}
+#[test]
+fn w8_f08_affine_and_capped_upper_boundaries_and_recovery_ift() {
+    let c = resolve(spec(365));
+    let mut m = market(100.0, 0.5, 0.03, 0.02);
+    for width in [0.1, 1.0, 3.0] {
+        let cfg = AfvPdeConfig {
+            spot_nodes: 121,
+            time_steps: 240,
+            log_half_width: width,
+            mandatory_terms: Some(MandatoryConversionTerms::Percs { cap_price: 1e50 }),
+            smoothing_width: 0.0,
+            ..Default::default()
+        };
+        let p = price_afv_pde(&c, &m, &cfg, &diagnostics()).unwrap();
+        assert!(
+            (p.total_price - 100.0 * (-0.02_f64).exp()).abs() < 0.01,
+            "width={width}: {}",
+            p.total_price
+        );
+        let capped = price_afv_pde(
+            &c,
+            &m,
+            &AfvPdeConfig {
+                mandatory_terms: Some(MandatoryConversionTerms::Percs { cap_price: 1.0 }),
+                ..cfg
+            },
+            &diagnostics(),
+        )
+        .unwrap();
+        assert!((capped.total_price - (-0.03_f64).exp()).abs() < 1e-5);
+    }
+    // The last physical pair straddles the cap; its secant is NOT the
+    // admitted constant upper asymptote.
+    let cap = 100.0 * 0.1_f64.exp() * (1.0 - 1e-5);
+    let narrow = AfvPdeConfig {
+        spot_nodes: 121,
+        time_steps: 120,
+        log_half_width: 0.1,
+        mandatory_terms: Some(MandatoryConversionTerms::Percs { cap_price: cap }),
+        smoothing_width: 0.0,
+        ..Default::default()
+    };
+    let p = price_afv_pde(&c, &m, &narrow, &diagnostics()).unwrap();
+    assert!((p.diagnostics.boundaries.upper_value - cap * (-0.03_f64).exp()).abs() < 1e-9);
+    let c = w7_debt(365);
+    w7_credit(&mut m, 0.2, 0.4);
+    let cfg = AfvPdeConfig {
+        spot_nodes: 81,
+        time_steps: 120,
+        log_half_width: 0.2,
+        smoothing_width: 0.0,
+        ..Default::default()
+    };
+    let ad = price_afv_pde_with_ift_greeks(&c, &m, &cfg, &diagnostics()).unwrap();
+    let mut up = m.clone();
+    up.credit_recovery = Some(0.40001);
+    let mut down = m.clone();
+    down.credit_recovery = Some(0.39999);
+    let fd = (price_afv_pde(&c, &up, &cfg, &diagnostics())
+        .unwrap()
+        .total_price
+        - price_afv_pde(&c, &down, &cfg, &diagnostics())
+            .unwrap()
+            .total_price)
+        / 2e-5;
+    assert!((ad.upsilon_recovery - fd).abs() < 1e-6);
+}
+#[test]
+fn w8_f12_mandatory_coupon_survives_in_afv_jump_and_cash_lanes() {
+    for configured in [false, true] {
+        let mut s = spec(2);
+        let maturity = s.maturity_date;
+        w8_coupon(&mut s, maturity);
+        if !configured {
+            s.conversion.mandatory_conversion_date = Some(maturity);
+        }
+        let c = resolve(s);
+        let m = market(200.0, 0.0, 0.0, 0.0);
+        let mut cfg = w8_config();
+        if configured {
+            cfg.afv.mandatory_terms = Some(MandatoryConversionTerms::Percs { cap_price: 1e50 });
+        }
+        let a = price_afv_pde_with_ift_greeks(&c, &m, &cfg.afv, &diagnostics()).unwrap();
+        let j = price_jump_diffusion_afv_pide_with_tangents(
+            &c,
+            &m,
+            CcbJumpModel::Merton {
+                lambda: 0.0,
+                mu_j: 0.0,
+                sigma_j: 0.0,
+            },
+            &cfg,
+            &JumpTangentRequest {
+                parameters: &[JumpRiskParameter::ParallelRate],
+                include_spatial_greeks: false,
+                theta_days: None,
+            },
+        )
+        .unwrap();
+        assert!((a.pde_result.total_price - 201.0).abs() < 1e-8);
+        assert!((a.pde_result.bond_floor - 1.0).abs() < 1e-8);
+        assert!((j.valuation.valuation.model_price - 201.0).abs() < 1e-8);
+        assert!((j.valuation.valuation.bond_floor - 1.0).abs() < 1e-8);
+        assert!((j.cash_component_tangents[0] + 2.0 / 365.0).abs() < 1e-8);
+    }
+}
+#[test]
+fn w8_k2_zero_lag_identity_and_separate_pending_recovery_lane() {
+    let c = resolve(spec(60));
+    let m = market(113.0, 0.27, 0.031, 0.018);
+    let cfg = w8_config();
+    let law = CcbJumpModel::Merton {
+        lambda: 0.4,
+        mu_j: -0.12,
+        sigma_j: 0.18,
+    };
+    let a = price_jump_diffusion_afv_pide_with_tangents(
+        &c,
+        &m,
+        law,
+        &cfg,
+        &JumpTangentRequest {
+            parameters: &[
+                JumpRiskParameter::FlatVolatility,
+                JumpRiskParameter::ParallelRate,
+            ],
+            include_spatial_greeks: true,
+            theta_days: None,
+        },
+    )
+    .unwrap();
+    let b = price_cb_with_conversion_delivery_policy_and_tangents(
+        &c,
+        &m,
+        Some(law),
+        &cfg,
+        &w7_policy(false),
+        &DeliveryClauseConfig::default(),
+        &DeliveryTangentRequest {
+            parameters: &[
+                DeliveryRiskParameter::Market(JumpRiskParameter::FlatVolatility),
+                DeliveryRiskParameter::Market(JumpRiskParameter::ParallelRate),
+            ],
+            include_spatial_greeks: true,
+        },
+    )
+    .unwrap();
+    assert!(
+        (a.valuation.valuation.model_price - b.valuation.model_price).abs() < 1e-9,
+        "{} {}",
+        a.valuation.valuation.model_price,
+        b.valuation.model_price
+    );
+    for j in 0..2 {
+        assert!((a.price_tangents[j] - b.price_tangents[j]).abs() < 1e-8);
+    }
+    let mut s = spec(2);
+    s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+    s.conversion_settlement.settlement_lag_days = 2;
+    let c = resolve(s);
+    let mut m = market(200.0, 0.0, 0.03, 0.02);
+    w7_credit(&mut m, 0.7, 0.4);
+    let policy = ConversionDeliveryPolicy {
+        default_settlement: PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(0.35),
+        ..w7_policy(false)
+    };
+    let params = [
+        DeliveryRiskParameter::PendingRecovery,
+        DeliveryRiskParameter::Market(JumpRiskParameter::Recovery),
+        DeliveryRiskParameter::Market(JumpRiskParameter::ParallelHazard),
+    ];
+    let r = price_cb_with_conversion_delivery_policy_and_tangents(
+        &c,
+        &m,
+        None,
+        &cfg,
+        &policy,
+        &DeliveryClauseConfig::default(),
+        &DeliveryTangentRequest {
+            parameters: &params,
+            include_spatial_greeks: true,
+        },
+    )
+    .unwrap();
+    for j in 0..3 {
+        let price = |sign: f64| {
+            let mut mm = m.clone();
+            let mut pp = policy;
+            if j == 0 {
+                pp.default_settlement =
+                    PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(
+                        0.35 + sign * 1e-5,
+                    );
+            }
+            if j == 1 {
+                mm.credit_recovery = Some(0.4 + sign * 1e-5);
+            }
+            if j == 2 {
+                mm.credit_curve.as_mut().unwrap().hazard_rates[0] += sign * 1e-5;
+            }
+            price_cb_with_conversion_delivery_policy_and_clauses(
+                &c,
+                &mm,
+                None,
+                &cfg,
+                &pp,
+                &DeliveryClauseConfig::default(),
+            )
+            .unwrap()
+        };
+        let up = price(1.0);
+        let down = price(-1.0);
+        assert!(
+            ((up.model_price - down.model_price) / 2e-5 - r.price_tangents[j]).abs() < 1e-5,
+            "lane={j}"
+        );
+        assert!(
+            ((up.bond_floor - down.bond_floor) / 2e-5 - r.cash_component_tangents[j]).abs() < 1e-5
+        );
+    }
+    assert!((r.price_tangents[0] - r.price_tangents[1]).abs() > 0.1);
+}
+#[test]
+fn w8_k2_notice_is_a_conditional_value_and_defaults_during_notice() {
+    let mut s = spec(30);
+    s.issuer_calls.push(IssuerCallWindow {
+        start_date: valuation(),
+        end_date: valuation(),
+        price: 100.0,
+        notice_days: 2,
+        hard_protection_until: None,
+        trigger: None,
+        clean_price: false,
+        call_waivers: vec![],
+    });
+    let c = resolve(s.clone());
+    let m = market(100.0, 0.3, 0.03, 0.02);
+    let mut cfg = w8_config();
+    cfg.afv.spot_nodes = 401;
+    cfg.afv.log_half_width = 1.0;
+    cfg.afv.time_steps = 240;
+    let clauses = DeliveryClauseConfig {
+        notice_clock: NoticeClock::ExchangeSessions,
+        conversion_during_notice: false,
+        ..Default::default()
+    };
+    let r = price_cb_with_conversion_delivery_policy_and_clauses(
+        &c,
+        &m,
+        None,
+        &cfg,
+        &w7_policy(false),
+        &clauses,
+    )
+    .unwrap();
+    let t = 2.0 / 365.0_f64;
+    let d1 = ((0.03 - 0.02 + 0.5 * 0.3 * 0.3) * t) / (0.3 * t.sqrt());
+    let d2 = d1 - 0.3 * t.sqrt();
+    let oracle = 100.0 * (-0.03 * t).exp() + 100.0 * (-0.02 * t).exp() * ql_math::norm_cdf(d1)
+        - 100.0 * (-0.03 * t).exp() * ql_math::norm_cdf(d2);
+    assert!(
+        (r.model_price - oracle).abs() < 0.15,
+        "{} {oracle}",
+        r.model_price
+    );
+    assert!(r.model_price > 100.5);
+    s.default_terms.default_date = Some(valuation().add_days(1));
+    s.default_terms.recovery_rate = 0.4;
+    let c = resolve(s);
+    let r = price_cb_with_conversion_delivery_policy_and_clauses(
+        &c,
+        &m,
+        None,
+        &cfg,
+        &w7_policy(false),
+        &clauses,
+    )
+    .unwrap();
+    assert!((r.model_price - 40.0 * (-0.03 / 365.0_f64).exp()).abs() < 1e-8);
+}
+#[test]
+fn w8_k2_exact_short_masks_and_persistent_prescribed_reset() {
+    let rule = TriggerRule {
+        required_days: 2,
+        window_days: 4,
+        threshold: 1.0,
+        direction: TriggerDirection::AtLeast,
+        missing_policy: MissingObservationPolicy::CountAsNonQualifying,
+    };
+    let mut s = spec(2);
+    s.conversion.suspension_windows.push(ConversionSuspension {
+        start_date: valuation(),
+        end_date: s.maturity_date,
+    });
+    s.issuer_calls.push(IssuerCallWindow {
+        start_date: valuation().add_days(1),
+        end_date: s.maturity_date,
+        price: 70.0,
+        notice_days: 0,
+        hard_protection_until: None,
+        trigger: Some(rule),
+        clean_price: false,
+        call_waivers: vec![],
+    });
+    let mut c = resolve(s);
+    let mut cfg = w8_config();
+    cfg.afv.spot_nodes = 15;
+    cfg.afv.future_trigger_mode = FutureTriggerMode::ExactDiscreteState;
+    for mask in 0..16usize {
+        c.state.trigger_counters = vec![TriggerCounterState {
+            rule,
+            qualifying_days: mask.count_ones() as usize,
+            window_observations: 4,
+            active: mask.count_ones() >= 2,
+            window_qualifying_mask: (0..4).rev().map(|j| 2 + ((mask >> j) & 1) as u8).collect(),
+            audit: vec![],
+        }];
+        let mut next = mask;
+        let mut called = false;
+        for _ in 0..2 {
+            next = (next << 1) & 15;
+            called |= next.count_ones() >= 2;
+        }
+        let r = price_cb_with_conversion_delivery_policy_and_clauses(
+            &c,
+            &market(1.0, 0.0, 0.0, 0.0),
+            None,
+            &cfg,
+            &w7_policy(false),
+            &DeliveryClauseConfig::default(),
+        )
+        .unwrap();
+        assert!(
+            (r.model_price - if called { 70.0 } else { 100.0 }).abs() < 1e-8,
+            "mask={mask}: {}",
+            r.model_price
+        );
+    }
+    let mut s = spec(2);
+    s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+    s.resets.push(ResetRule {
+        effective_date: valuation().add_days(1),
+        lower_bound: 50.0,
+        upper_bound: None,
+        reset_price: 50.0,
+        trigger: Some(TriggerRule {
+            required_days: 1,
+            window_days: 2,
+            threshold: 0.7,
+            ..rule
+        }),
+        floor_ratio: None,
+        statutory_floor: None,
+        source_id: "persistent".into(),
+    });
+    let c = resolve(s);
+    let r = price_cb_with_conversion_delivery_policy_and_clauses(
+        &c,
+        &market(80.0, 0.0, 0.0, 0.0),
+        None,
+        &cfg,
+        &w7_policy(false),
+        &DeliveryClauseConfig::default(),
+    )
+    .unwrap();
+    assert!((r.model_price - 160.0).abs() < 1e-8, "{}", r.model_price);
+    cfg.max_legal_states = 4;
+    assert!(matches!(
+        price_cb_with_conversion_delivery_policy_and_clauses(
+            &c,
+            &market(80.0, 0.0, 0.0, 0.0),
+            None,
+            &cfg,
+            &w7_policy(false),
+            &DeliveryClauseConfig::default()
+        ),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+}
+
+#[test]
+fn w8_f09_equal_rules_keep_call_reset_put_owner_slots_in_scalar_and_delivery_paths() {
+    let rule = TriggerRule {
+        required_days: 2,
+        window_days: 4,
+        threshold: 1.0,
+        direction: TriggerDirection::AtLeast,
+        missing_policy: MissingObservationPolicy::CountAsNonQualifying,
+    };
+    let counter = |active| TriggerCounterState {
+        rule,
+        qualifying_days: if active { 2 } else { 0 },
+        window_observations: 4,
+        active,
+        window_qualifying_mask: if active { vec![2, 2, 3, 3] } else { vec![2; 4] },
+        audit: vec![],
+    };
+    let call = |price, day, trigger| IssuerCallWindow {
+        start_date: valuation().add_days(day),
+        end_date: valuation().add_days(day),
+        price,
+        notice_days: 0,
+        hard_protection_until: None,
+        trigger,
+        clean_price: false,
+        call_waivers: vec![],
+    };
+    let mut s = spec(2);
+    s.issuer_calls = vec![call(1000.0, 0, None), call(80.0, 1, Some(rule))];
+    s.resets.push(ResetRule {
+        effective_date: valuation().add_days(1),
+        lower_bound: 80.0,
+        upper_bound: None,
+        reset_price: 80.0,
+        trigger: Some(rule),
+        floor_ratio: None,
+        statutory_floor: None,
+        source_id: "owned-reset".into(),
+    });
+    s.holder_puts = vec![
+        HolderPutWindow {
+            start_date: valuation(),
+            end_date: valuation(),
+            price: 90.0,
+            notice_days: 0,
+            clean_price: false,
+            trigger: None,
+        },
+        HolderPutWindow {
+            start_date: valuation().add_days(2),
+            end_date: valuation().add_days(2),
+            price: 130.0,
+            notice_days: 0,
+            clean_price: false,
+            trigger: Some(rule),
+        },
+    ];
+    let mut c = resolve(s);
+    c.state.trigger_counters = vec![counter(false), counter(false), counter(true)];
+    let m = market(1.0, 0.0, 0.0, 0.0);
+    let mut cfg = w8_config();
+    cfg.afv.future_trigger_mode = FutureTriggerMode::ExactDiscreteState;
+    cfg.afv.enable_extended_clauses = true;
+    for swap in [false, true] {
+        if swap {
+            c.state.trigger_counters.swap(0, 2);
+        }
+        let expected = if swap { 80.0 } else { 130.0 };
+        let p = price_afv_pde(&c, &m, &cfg.afv, &diagnostics()).unwrap();
+        assert!((p.total_price - expected).abs() < 1e-8, "{}", p.total_price);
+        let p = price_afv_pde_with_ift_greeks(&c, &m, &cfg.afv, &diagnostics()).unwrap();
+        assert!((p.pde_result.total_price - expected).abs() < 1e-8);
+    }
+    // Two equal call rules retain independent masks in the exact delivery grid.
+    let mut s = spec(2);
+    s.issuer_calls = vec![call(90.0, 2, Some(rule)), call(80.0, 1, Some(rule))];
+    let mut c = resolve(s);
+    c.state.trigger_counters = vec![counter(false), counter(true)];
+    cfg.afv.spot_nodes = 15;
+    for swap in [false, true] {
+        if swap {
+            c.state.trigger_counters.swap(0, 1);
+        }
+        let j = price_jump_diffusion_afv_pide_with_tangents(
+            &c,
+            &m,
+            CcbJumpModel::Merton {
+                lambda: 0.0,
+                mu_j: 0.0,
+                sigma_j: 0.0,
+            },
+            &cfg,
+            &JumpTangentRequest {
+                parameters: &[JumpRiskParameter::ParallelRate],
+                include_spatial_greeks: false,
+                theta_days: None,
+            },
+        )
+        .unwrap();
+        assert!((j.valuation.valuation.model_price - if swap { 90.0 } else { 80.0 }).abs() < 1e-8);
+        let p = price_cb_with_conversion_delivery_policy_and_clauses(
+            &c,
+            &m,
+            None,
+            &cfg,
+            &w7_policy(false),
+            &DeliveryClauseConfig::default(),
+        )
+        .unwrap();
+        assert!(
+            (p.model_price - if swap { 90.0 } else { 80.0 }).abs() < 1e-8,
+            "{}",
+            p.model_price
+        );
+    }
+}
+#[test]
+fn w8_f10_legacy_ad_rejects_unrepresented_events_and_rights() {
+    let m = market(100.0, 0.2, 0.03, 0.0);
+    assert!(lattice_ad_cb_greeks(&resolve(spec(30)), &m, 24, 1e-4).is_ok());
+    for kind in 0..6 {
+        let mut s = spec(30);
+        match kind {
+            0 => s.default_terms.default_date = Some(valuation().add_days(2)),
+            1 => s.conversion.mandatory_conversion_date = Some(valuation().add_days(2)),
+            2 => s.corporate_actions.push(CorporateAction::BonusOrSplit {
+                source_id: "split".into(),
+                effective_date: valuation().add_days(2),
+                factor: 2.0,
+            }),
+            _ => {
+                s.issuer_calls.push(IssuerCallWindow {
+                    start_date: valuation().add_days(1),
+                    end_date: valuation().add_days(2),
+                    price: 100.0,
+                    notice_days: if kind == 3 { 1 } else { 0 },
+                    hard_protection_until: None,
+                    trigger: if kind == 4 {
+                        Some(TriggerRule {
+                            required_days: 1,
+                            window_days: 2,
+                            ..Default::default()
+                        })
+                    } else {
+                        None
+                    },
+                    clean_price: false,
+                    call_waivers: vec![],
+                });
+                if kind == 5 {
+                    s.issuer_calls.push(IssuerCallWindow {
+                        start_date: valuation().add_days(5),
+                        end_date: valuation().add_days(5),
+                        price: 105.0,
+                        ..s.issuer_calls[0].clone()
+                    });
+                }
+            }
+        }
+        assert!(
+            matches!(
+                lattice_ad_cb_greeks(&resolve(s), &m, 24, 1e-4),
+                Err(CbPricingError::UnsupportedClause(_))
+            ),
+            "kind={kind}"
+        );
+    }
+    let mut dividends = m.clone();
+    dividends.dividends.push(DiscreteDividend {
+        date: valuation().add_days(2),
+        amount: 10.0,
+    });
+    assert!(matches!(
+        lattice_ad_cb_greeks(&resolve(spec(30)), &dividends, 24, 1e-4),
+        Err(CbPricingError::UnsupportedClause(_))
+    ));
+}
+#[test]
+fn w8_f12_partial_redemption_and_due_coupon_are_common_not_alternative_principal() {
+    let mut s = spec(2);
+    let d = valuation().add_days(1);
+    w8_coupon(&mut s, d);
+    s.conversion.mandatory_conversion_date = Some(d);
+    s.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            source_id: "half".into(),
+            effective_date: d,
+            fraction: 0.5,
+        });
+    let c = resolve(s);
+    let m = market(200.0, 0.0, 0.0, 0.0);
+    let cfg = w8_config();
+    let p = price_jump_diffusion_afv_pide(
+        &c,
+        &m,
+        CcbJumpModel::Merton {
+            lambda: 0.0,
+            mu_j: 0.0,
+            sigma_j: 0.0,
+        },
+        &cfg,
+    )
+    .unwrap();
+    assert!(
+        (p.valuation.model_price - 151.0).abs() < 1e-8,
+        "{}",
+        p.valuation.model_price
+    );
+    assert!((p.valuation.bond_floor - 51.0).abs() < 1e-8);
+}
+
+#[test]
+fn w8_k2_market_pillars_and_jump_lanes_cross_notice_and_delivery_in_one_map() {
+    let mut s = spec(30);
+    s.conversion.window_start = valuation();
+    s.conversion_settlement.settlement_lag_days = 2;
+    s.issuer_calls.push(IssuerCallWindow {
+        start_date: valuation().add_days(1),
+        end_date: valuation().add_days(1),
+        price: 90.0,
+        notice_days: 3,
+        hard_protection_until: None,
+        trigger: None,
+        clean_price: false,
+        call_waivers: vec![],
+    });
+    let c = resolve(s);
+    let mut m = market(90.0, 0.27, 0.031, 0.018);
+    w7_credit(&mut m, 0.11, 0.4);
+    m.credit_curve = Some(ql_credit::SurvivalProbabilityCurve::new(
+        valuation(),
+        vec![0.01, 8.0],
+        vec![0.11, 0.08],
+    ));
+    let cfg = w8_config();
+    let policy = ConversionDeliveryPolicy {
+        default_settlement: PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(0.3),
+        ..w7_policy(false)
+    };
+    let parameters = [
+        JumpRiskParameter::FlatVolatility,
+        JumpRiskParameter::ParallelRate,
+        JumpRiskParameter::ParallelHazard,
+        JumpRiskParameter::DiscountPillar(0),
+        JumpRiskParameter::HazardPillar(0),
+        JumpRiskParameter::HazardPillar(1),
+        JumpRiskParameter::ParallelBorrow,
+        JumpRiskParameter::Recovery,
+        JumpRiskParameter::JumpIntensity,
+        JumpRiskParameter::MertonMean,
+        JumpRiskParameter::MertonStdDev,
+    ];
+    let directions: Vec<_> = parameters
+        .iter()
+        .copied()
+        .map(DeliveryRiskParameter::Market)
+        .chain([DeliveryRiskParameter::PendingRecovery])
+        .collect();
+    let law = CcbJumpModel::Merton {
+        lambda: 0.4,
+        mu_j: -0.1,
+        sigma_j: 0.2,
+    };
+    let clauses = DeliveryClauseConfig::default();
+    let ad = price_cb_with_conversion_delivery_policy_and_tangents(
+        &c,
+        &m,
+        Some(law),
+        &cfg,
+        &policy,
+        &clauses,
+        &DeliveryTangentRequest {
+            parameters: &directions,
+            include_spatial_greeks: true,
+        },
+    )
+    .unwrap();
+    assert!(ad.primal_rollbacks > 1 && ad.transport_steps > 1);
+    for lane in 0..directions.len() {
+        let eps = 1e-5;
+        let price = |shift: f64| {
+            let mut m = m.clone();
+            let mut p = policy;
+            let mut lambda = 0.4;
+            let mut mu_j = -0.1;
+            let mut sigma_j = 0.2;
+            match directions[lane] {
+                DeliveryRiskParameter::PendingRecovery => {
+                    p.default_settlement =
+                        PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(0.3 + shift)
+                }
+                DeliveryRiskParameter::Market(parameter) => match parameter {
+                    JumpRiskParameter::FlatVolatility => {
+                        m.equity_surface.as_mut().unwrap().flat_volatility += shift
+                    }
+                    JumpRiskParameter::ParallelRate => {
+                        for (&t, d) in m
+                            .discount_curve
+                            .times
+                            .iter()
+                            .zip(&mut m.discount_curve.discounts)
+                        {
+                            *d *= (-shift * t).exp();
+                        }
+                    }
+                    JumpRiskParameter::DiscountPillar(i) => {
+                        m.discount_curve.discounts[i] *= (-shift * m.discount_curve.times[i]).exp()
+                    }
+                    JumpRiskParameter::ParallelHazard => {
+                        for h in &mut m.credit_curve.as_mut().unwrap().hazard_rates {
+                            *h += shift;
+                        }
+                    }
+                    JumpRiskParameter::HazardPillar(i) => {
+                        m.credit_curve.as_mut().unwrap().hazard_rates[i] += shift
+                    }
+                    JumpRiskParameter::ParallelBorrow => {
+                        m.borrow_curve.as_mut().unwrap().values[0] += shift
+                    }
+                    JumpRiskParameter::Recovery => *m.credit_recovery.as_mut().unwrap() += shift,
+                    JumpRiskParameter::JumpIntensity => lambda += shift,
+                    JumpRiskParameter::MertonMean => mu_j += shift,
+                    JumpRiskParameter::MertonStdDev => sigma_j += shift,
+                    _ => unreachable!(),
+                },
+            }
+            price_cb_with_conversion_delivery_policy_and_clauses(
+                &c,
+                &m,
+                Some(CcbJumpModel::Merton {
+                    lambda,
+                    mu_j,
+                    sigma_j,
+                }),
+                &cfg,
+                &p,
+                &clauses,
+            )
+            .unwrap()
+        };
+        let up = price(eps);
+        let down = price(-eps);
+        let fd = (up.model_price - down.model_price) / (2.0 * eps);
+        let cash = (up.bond_floor - down.bond_floor) / (2.0 * eps);
+        assert!(
+            (ad.price_tangents[lane] - fd).abs() < 2e-4 * (1.0 + fd.abs()),
+            "lane={lane} AD={} FD={fd}",
+            ad.price_tangents[lane]
+        );
+        assert!(
+            (ad.cash_component_tangents[lane] - cash).abs() < 2e-4 * (1.0 + cash.abs()),
+            "cash lane={lane} AD={} FD={cash}",
+            ad.cash_component_tangents[lane]
+        );
+    }
+    assert!(matches!(
+        price_cb_with_conversion_delivery_policy_and_tangents(
+            &c,
+            &m,
+            Some(law),
+            &cfg,
+            &policy,
+            &clauses,
+            &DeliveryTangentRequest {
+                parameters: &[DeliveryRiskParameter::Market(JumpRiskParameter::Recovery); 33],
+                include_spatial_greeks: false
+            }
+        ),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+}
+#[test]
+fn w8_k2_pending_and_new_election_deltas_differ_by_the_recovery_basis() {
+    let mut s = spec(2);
+    s.conversion.window_start = valuation();
+    s.conversion.mandatory_conversion_date = Some(valuation());
+    s.conversion_settlement.settlement_lag_days = 2;
+    let c = resolve(s);
+    let mut m = market(200.0, 0.2, 0.03, 0.02);
+    w7_credit(&mut m, 0.7, 0.4);
+    let cfg = w8_config();
+    let policy = ConversionDeliveryPolicy {
+        default_settlement: PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(0.35),
+        ..w7_policy(false)
+    };
+    let elected = resolve_conversion_delivery(&c, valuation(), 1.0, m.spot, &policy).unwrap();
+    let new = price_cb_with_conversion_delivery_policy_and_tangents(
+        &c,
+        &m,
+        None,
+        &cfg,
+        &policy,
+        &DeliveryClauseConfig::default(),
+        &DeliveryTangentRequest {
+            parameters: &[],
+            include_spatial_greeks: true,
+        },
+    )
+    .unwrap();
+    let pv = |shift| {
+        let mut m = m.clone();
+        m.spot += shift;
+        m.equity_surface.as_mut().unwrap().spot = m.spot;
+        price_resolved_conversion_delivery(&c, &m, &elected, None, &cfg, &policy, &[])
+            .unwrap()
+            .0
+    };
+    let pending_delta = (pv(1e-3) - pv(-1e-3)) / 2e-3;
+    let t = 2.0 / 365.0_f64;
+    let g = 0.35 * 0.7 * (-(-0.73 * t).exp_m1()) / 0.73;
+    assert!((new.spatial_delta - pending_delta - g).abs() < 1e-8);
+    assert!((pending_delta - (-0.02 * t).exp()).abs() < 1e-8);
+}
+
+#[test]
+fn w8_k2_notice_clocks_tail_authority_and_reset_rights_are_explicit() {
+    let mut s = spec(30);
+    let announcement = valuation().add_days(2);
+    w8_coupon(&mut s, announcement);
+    s.issuer_calls.push(IssuerCallWindow {
+        start_date: announcement,
+        end_date: announcement,
+        price: 100.0,
+        notice_days: 2,
+        hard_protection_until: None,
+        trigger: None,
+        clean_price: false,
+        call_waivers: vec![],
+    });
+    let c = resolve(s);
+    let m = market(200.0, 0.0, 0.0, -0.2);
+    let cfg = w8_config();
+    for (clock, days) in [
+        (NoticeClock::ExchangeSessions, 6.0),
+        (
+            NoticeClock::CalendarDays {
+                adjustment: ql_time::BusinessDayConvention::Following,
+            },
+            5.0,
+        ),
+    ] {
+        let clauses = DeliveryClauseConfig {
+            notice_clock: clock,
+            conversion_during_notice: false,
+            ..Default::default()
+        };
+        let p = price_cb_with_conversion_delivery_policy_and_clauses(
+            &c,
+            &m,
+            None,
+            &cfg,
+            &w7_policy(false),
+            &clauses,
+        )
+        .unwrap();
+        assert!(
+            (p.model_price - 1.0 - 200.0 * (0.2 * days / 365.0_f64).exp()).abs() < 1e-8,
+            "{}",
+            p.model_price
+        );
+        assert!((p.bond_floor - 1.0).abs() < 1e-8);
+    }
+    let mut s = spec(2);
+    s.issuer_calls.push(IssuerCallWindow {
+        start_date: valuation(),
+        end_date: valuation(),
+        price: 100.0,
+        notice_days: 0,
+        hard_protection_until: None,
+        trigger: None,
+        clean_price: false,
+        call_waivers: vec![],
+    });
+    let c = resolve(s);
+    let id = c
+        .events_on(valuation())
+        .iter()
+        .find(|e| matches!(e.kind, EventKind::IssuerCall { .. }))
+        .unwrap()
+        .source_id
+        .clone();
+    let mut clauses = DeliveryClauseConfig {
+        conversion_during_notice: false,
+        resolved_deadlines: vec![(id, valuation().add_days(5))],
+        ..Default::default()
+    };
+    let m = market(200.0, 0.0, 0.0, 0.2);
+    assert!(matches!(
+        price_cb_with_conversion_delivery_policy_and_clauses(
+            &c,
+            &m,
+            None,
+            &cfg,
+            &w7_policy(false),
+            &clauses
+        ),
+        Err(CbPricingError::InvalidRequest(_))
+    ));
+    clauses.allow_post_maturity_deadlines = true;
+    let p = price_cb_with_conversion_delivery_policy_and_clauses(
+        &c,
+        &m,
+        None,
+        &cfg,
+        &w7_policy(false),
+        &clauses,
+    )
+    .unwrap();
+    assert!((p.model_price - 200.0 * (-0.2 * 5.0 / 365.0_f64).exp()).abs() < 1e-8);
+    let mut s = spec(30);
+    s.issuer_calls.push(IssuerCallWindow {
+        start_date: valuation(),
+        end_date: valuation(),
+        price: 100.0,
+        notice_days: 5,
+        hard_protection_until: None,
+        trigger: None,
+        clean_price: false,
+        call_waivers: vec![],
+    });
+    s.resets.push(ResetRule {
+        effective_date: valuation().add_days(1),
+        lower_bound: 50.0,
+        upper_bound: None,
+        reset_price: 50.0,
+        trigger: Some(TriggerRule {
+            required_days: 1,
+            window_days: 2,
+            threshold: 1.0,
+            ..Default::default()
+        }),
+        floor_ratio: None,
+        statutory_floor: None,
+        source_id: "notice-reset".into(),
+    });
+    let c = resolve(s);
+    let m = market(200.0, 0.0, 0.0, 0.0);
+    let mut cfg = cfg;
+    cfg.afv.future_trigger_mode = FutureTriggerMode::ExactDiscreteState;
+    for reset in [false, true] {
+        let clauses = DeliveryClauseConfig {
+            conversion_during_notice: false,
+            resets_during_notice: reset,
+            ..Default::default()
+        };
+        let p = price_cb_with_conversion_delivery_policy_and_clauses(
+            &c,
+            &m,
+            None,
+            &cfg,
+            &w7_policy(false),
+            &clauses,
+        )
+        .unwrap();
+        assert!(
+            (p.model_price - if reset { 400.0 } else { 200.0 }).abs() < 1e-8,
+            "reset={reset}: {}",
+            p.model_price
+        );
+    }
+}

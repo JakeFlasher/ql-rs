@@ -211,6 +211,15 @@ pub struct ZabrSmileQuote<T: Real> {
     pub call_price: T,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CheckedZabrSmileQuote<T: Real> {
+    pub normal_vol: T,
+    /// None at zero time/volatility, rounded intrinsic, the Black upper bound,
+    /// or unrepresentable vega: no differentiable finite Black IV is available.
+    pub black_vol: Option<T>,
+    pub call_price: T,
+}
+
 fn pow_real<T: Real>(base: T, exp: T) -> T {
     (base.max_val(T::from_f64(1e-12)).ln() * exp).exp()
 }
@@ -227,23 +236,70 @@ fn sinhc<T: Real>(x: T) -> T {
     }
 }
 
+/// Undiscounted normal-model quote with an exactly repricing Black IV.
+/// Compatibility API: unavailable Black IV is NaN; invalid checked inputs
+/// produce an all-NaN quote. No financial input is silently floored.
 pub fn evaluate_zabr_smile<T: Real>(
     p: &ZabrParams<T>,
     forward: T,
     strike: T,
     expiry: T,
 ) -> ZabrSmileQuote<T> {
-    let f = forward.max_val(T::from_f64(1e-8));
-    let k = strike.max_val(T::from_f64(1e-8));
-    let t = expiry.max_val(T::from_f64(1e-8));
-    let alpha = p.alpha.max_val(T::from_f64(1e-8));
+    let nan = T::from_f64(f64::NAN);
+    match try_evaluate_zabr_smile(p, forward, strike, expiry) {
+        Ok(q) => ZabrSmileQuote {
+            normal_vol: q.normal_vol,
+            black_vol: q.black_vol.unwrap_or(nan),
+            call_price: q.call_price,
+        },
+        Err(_) => ZabrSmileQuote {
+            normal_vol: nan,
+            black_vol: nan,
+            call_price: nan,
+        },
+    }
+}
+
+/// Checked CEV normal-volatility expansion, without input floors. A valid
+/// normal call may exceed F; its price is retained and Black IV is unavailable.
+pub fn try_evaluate_zabr_smile<T: Real>(
+    p: &ZabrParams<T>,
+    forward: T,
+    strike: T,
+    expiry: T,
+) -> Result<CheckedZabrSmileQuote<T>, &'static str> {
+    if [
+        forward, strike, expiry, p.alpha, p.beta, p.nu, p.rho, p.gamma,
+    ]
+    .iter()
+    .any(|x| !x.val().is_finite())
+        || forward.val() <= 0.0
+        || strike.val() <= 0.0
+        || expiry.val() < 0.0
+        || p.alpha.val() < 0.0
+        || p.nu.val() < 0.0
+        || p.rho.val().abs() >= 1.0
+    {
+        return Err("invalid ZABR inputs");
+    }
+    if p.alpha.val() == 0.0 {
+        if p.nu.val() != 0.0 {
+            return Err("ZABR zero-alpha stochastic-volatility expansion is singular");
+        }
+        return Ok(CheckedZabrSmileQuote {
+            normal_vol: T::zero(),
+            black_vol: None,
+            call_price: ql_vol::bachelier_price(forward, strike, T::zero(), expiry, T::one(), true),
+        });
+    }
+    let (f, k, t, alpha) = (forward, strike, expiry, p.alpha);
     let beta = p.beta;
     let one_m_beta = T::one() - beta;
     let f_mid = ((f.ln() + k.ln()) * 0.5).exp();
     let log_fk = f.ln() - k.ln();
-    let f_mid_beta = pow_real(f_mid, beta);
+    let f_mid_beta = (f_mid.ln() * beta).exp();
     let f_mid_one_m_beta = f_mid / f_mid_beta;
-    let alpha_gm1 = pow_real(alpha, p.gamma - T::one());
+    let alpha_gm1 = (alpha.ln() * (p.gamma - T::one())).exp();
     let alpha_gm2 = alpha_gm1 / alpha;
 
     // Exact CEV distance and divided difference, smooth at beta=1 and F=K.
@@ -253,15 +309,13 @@ pub fn evaluate_zabr_smile<T: Real>(
     let i_cev = f_mid_one_m_beta * log_fk * sinh_over_u;
 
     let y = alpha_gm2 * i_cev;
-    let nu_tilde = (T::from_f64(2.0) - p.gamma).max_val(T::from_f64(0.05)) * p.nu * alpha_gm1;
+    let nu_tilde = (T::from_f64(2.0) - p.gamma) * p.nu * alpha_gm1;
     let z = nu_tilde * y;
     let y_over_x = if z.val().abs() < 1e-4 {
         T::one() - p.rho * z * 0.5 + (T::from_f64(2.0) - p.rho * p.rho * 3.0) * z * z / 12.0
     } else {
-        let j = (T::one() - p.rho * z * 2.0 + z * z)
-            .max_val(T::from_f64(1e-14))
-            .sqrt();
-        let x_z = ((j + z - p.rho) / (T::one() - p.rho).max_val(T::from_f64(1e-12))).ln();
+        let j = (T::one() - p.rho * z * 2.0 + z * z).sqrt();
+        let x_z = ((j + z - p.rho) / (T::one() - p.rho)).ln();
         z / x_z
     };
 
@@ -272,19 +326,42 @@ pub fn evaluate_zabr_smile<T: Real>(
             + p.rho * beta * alpha * nu_tilde / (f_mid_one_m_beta * 4.0)
             + (T::from_f64(2.0) - p.rho * p.rho * 3.0) * nu_tilde * nu_tilde / 24.0)
             * t;
-    let normal_vol = (alpha * f_m_over_i * y_over_x * time_corr).max_val(T::from_f64(1e-8));
-    let fk_ratio = T::one() / (f_mid * log_sinhc);
-    let black_vol = (normal_vol * fk_ratio).max_val(T::from_f64(1e-8));
-    let st = black_vol * t.sqrt();
-    let d1 = (log_fk + black_vol * black_vol * t * 0.5) / st;
-    let d2 = d1 - st;
-    let call_price = (f * d1.norm_cdf() - k * d2.norm_cdf()).max_val(T::zero());
+    let normal_vol = alpha * f_m_over_i * y_over_x * time_corr;
+    if !normal_vol.val().is_finite() || normal_vol.val() < 0.0 {
+        return Err("invalid ZABR normal-volatility expansion");
+    }
+    let call_price = ql_vol::bachelier_price(forward, k, normal_vol, t, T::one(), true);
+    if !call_price.val().is_finite() {
+        return Err("non-finite ZABR normal call price");
+    }
+    let intrinsic = (f.val() - k.val()).max(0.0);
+    let black_vol = if t.val() > 0.0 && call_price.val() > intrinsic && call_price.val() < f.val() {
+        // Check the scalar inversion/vega before the generic IFT primitive,
+        // whose legacy singular-Jacobian behavior would drop parameter jets.
+        let sigma = ql_vol::implied_black_vol(f.val(), k.val(), t.val(), call_price.val(), true)
+            .map_err(|_| "ZABR equivalent Black IV inversion failed")?;
+        let st = sigma * t.val().sqrt();
+        let d1 = (log_fk.val() + 0.5 * st * st) / st;
+        let vega = f.val() * d1.norm_pdf() * t.val().sqrt();
+        if sigma.is_finite() && sigma > 0.0 && vega.is_finite() && vega > 1e-14 {
+            let iv = ql_vol::implied_black_vol(f, k, t, call_price, true)
+                .map_err(|_| "ZABR equivalent Black IV inversion failed")?;
+            if !iv.val().is_finite() || iv.val() <= 0.0 {
+                return Err("non-finite ZABR equivalent Black IV");
+            }
+            Some(iv)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
-    ZabrSmileQuote {
+    Ok(CheckedZabrSmileQuote {
         normal_vol,
         black_vol,
         call_price,
-    }
+    })
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]

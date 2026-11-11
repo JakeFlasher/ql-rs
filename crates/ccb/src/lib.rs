@@ -40,15 +40,16 @@ pub mod structural;
 pub use structural::*;
 pub mod hybrid_amc;
 pub use hybrid_amc::{
-    HybridCb3DValueGradient, HybridCbGradientBranch, HybridCbSurfaceValueGradientEval,
-    HybridCbRiskDirection, HybridCbPathTangents, HybridCbJointPathWithTangents,
-    HwGaussianStep, HwHazardCbModel, HybridCb3DEval, HybridCbChebyshevSlice,
-    HybridCbChebyshevSlice3D, HybridCbChebyshevSurface, HybridCbConditionalState,
-    HybridCbEvaluatorValue, HybridCbEventSide, HybridCbHorizonRequest, HybridCbHorizonSlice,
-    HybridCbJointCounterparty, HybridCbJointEquity, HybridCbJointIssuer, HybridCbJointPoint,
-    HybridCbJointSampler, HybridCbPathPoint, HybridCbSurfaceDiagnostics, HybridCbSurfaceEval,
-    HybridCbSurfaceRequest, PreparedHybridCbModel, calibration_forward, default_jump_compensator,
-    factor_psd_covariance, fit_hybrid_cb_chebyshev_slice, fit_hybrid_cb_chebyshev_slice_3d,
+    HwGaussianStep, HwHazardCbModel, HybridCb3DEval, HybridCb3DValueGradient,
+    HybridCb3DValueGradientHessian, HybridCbChebyshevSlice, HybridCbChebyshevSlice3D,
+    HybridCbChebyshevSurface, HybridCbConditionalState, HybridCbEvaluatorValue, HybridCbEventSide,
+    HybridCbGradientBranch, HybridCbHorizonRequest, HybridCbHorizonSlice,
+    HybridCbJointCounterparty, HybridCbJointEquity, HybridCbJointIssuer,
+    HybridCbJointPathWithTangents, HybridCbJointPoint, HybridCbJointSampler, HybridCbPathPoint,
+    HybridCbPathTangents, HybridCbRiskDirection, HybridCbSurfaceDiagnostics, HybridCbSurfaceEval,
+    HybridCbSurfaceRequest, HybridCbSurfaceValueGradientEval, PreparedHybridCbModel,
+    calibration_forward, default_jump_compensator, factor_psd_covariance,
+    fit_hybrid_cb_chebyshev_slice, fit_hybrid_cb_chebyshev_slice_3d,
     fit_hybrid_cb_chebyshev_surface, hw_b_kernel, hw_c_kernel, hw_d_kernel, hw_discount_shift,
     hw_e_kernel, hw_gaussian_step, interpolate_slv_leverage, prepare_hybrid_cb_model,
     price_hybrid_amc_cb, price_hybrid_amc_cb_conditioned, price_lsmc_cb_with_slv,
@@ -608,4 +609,9 @@ pub use analytics::{
     CbMandatoryConversionSuspensionWindowAndArbitrageLockSpec,
     evaluate_cb_exchange_regulatory_inquiry_letter_and_clause_proposal_withdrawal,
     evaluate_cb_mandatory_conversion_suspension_window_and_arbitrage_lock,
+};
+
+// Shared checked risk primitives for portfolio adapters without another dependency edge.
+pub use ql_xva::{
+    ChebyshevJet3D, CheckedSensitivityImModel, SensitivityImFactor, SensitivityImStatus,
 };

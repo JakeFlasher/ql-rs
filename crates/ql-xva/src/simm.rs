@@ -327,3 +327,205 @@ pub fn evaluate_gregory_bilateral_simm_vs_ccp_mva<T: Real>(
         central_clearing_xva_savings: tot_b - tot_c,
     }
 }
+
+/// Caller-supplied, nonregulatory sensitivity-IM factor. Weights already include
+/// the declared shock/MPoR units; no additional square-root-of-time is applied.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SensitivityImFactor {
+    pub id: String,
+    pub risk_weight: f64,
+    pub concentration_threshold: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SensitivityImStatus {
+    Smooth,
+    AtKink,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SensitivityImResult<T: Real> {
+    pub margin: T,
+    pub status: SensitivityImStatus,
+}
+
+/// Validated delta proxy, not a regulatory SIMM parameter set. Concentration is
+/// max(1, sqrt(|net sensitivity|/threshold)); correlations are fixed thereafter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckedSensitivityImModel {
+    factors: Vec<SensitivityImFactor>,
+    lower: Vec<Vec<f64>>,
+}
+
+impl CheckedSensitivityImModel {
+    pub fn new(
+        factors: Vec<SensitivityImFactor>,
+        correlation: &[Vec<f64>],
+    ) -> Result<Self, &'static str> {
+        let n = factors.len();
+        if n == 0 || n > 256 || correlation.len() != n || correlation.iter().any(|r| r.len() != n) {
+            return Err("invalid sensitivity IM dimensions");
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        if factors.iter().any(|f| {
+            f.id.trim().is_empty()
+                || !ids.insert(&f.id)
+                || !f.risk_weight.is_finite()
+                || f.risk_weight < 0.0
+                || f.concentration_threshold
+                    .is_some_and(|x| !x.is_finite() || x <= 0.0)
+        }) {
+            return Err("invalid sensitivity IM factor IDs, weights or concentration thresholds");
+        }
+        // Roundoff tolerance is proportional to the factorization dimension, not
+        // to portfolio size. Zero pivots are admitted only with a zero residual row.
+        let tolerance = 64.0 * f64::EPSILON * n as f64;
+        let mut lower = vec![vec![0.0; n]; n];
+        for i in 0..n {
+            for j in 0..n {
+                let v = correlation[i][j];
+                if !v.is_finite()
+                    || v.abs() > 1.0
+                    || (v - correlation[j][i]).abs() > tolerance
+                    || (i == j && (v - 1.0).abs() > tolerance)
+                {
+                    return Err("IM correlation must be symmetric with unit diagonal");
+                }
+            }
+            for j in 0..=i {
+                let residual = 0.5 * (correlation[i][j] + correlation[j][i])
+                    - (0..j).map(|k| lower[i][k] * lower[j][k]).sum::<f64>();
+                if i == j {
+                    if residual < -tolerance {
+                        return Err("IM correlation is not PSD");
+                    }
+                    lower[i][j] = residual.max(0.0).sqrt();
+                } else if lower[j][j] > 0.0 {
+                    lower[i][j] = residual / lower[j][j];
+                } else if residual.abs() > tolerance {
+                    return Err("IM correlation has an inconsistent singular pivot");
+                }
+            }
+        }
+        Ok(Self { factors, lower })
+    }
+
+    pub fn factors(&self) -> &[SensitivityImFactor] {
+        &self.factors
+    }
+    pub fn is_homogeneous(&self) -> bool {
+        self.factors
+            .iter()
+            .all(|f| f.concentration_threshold.is_none())
+    }
+
+    /// Duplicate input IDs are deliberately netted before weighting/concentration.
+    pub fn evaluate<T: Real>(
+        &self,
+        sensitivities: &[(&str, T)],
+    ) -> Result<SensitivityImResult<T>, &'static str> {
+        let mut net = vec![T::zero(); self.factors.len()];
+        for &(id, value) in sensitivities {
+            let i = self
+                .factors
+                .iter()
+                .position(|f| f.id == id)
+                .ok_or("unknown IM factor ID")?;
+            if !value.val().is_finite() {
+                return Err("nonfinite sensitivity");
+            }
+            net[i] += value;
+        }
+        self.evaluate_netted(&net)
+    }
+
+    /// Input order is the validated factor registry, one net amount per factor.
+    pub fn evaluate_netted<T: Real>(
+        &self,
+        net: &[T],
+    ) -> Result<SensitivityImResult<T>, &'static str> {
+        if net.len() != self.factors.len() || net.iter().any(|x| !x.val().is_finite()) {
+            return Err("invalid net sensitivity vector");
+        }
+        let mut kink = false;
+        let weighted: Vec<_> = net
+            .iter()
+            .zip(&self.factors)
+            .map(|(&s, f)| {
+                if f.risk_weight == 0.0 {
+                    return T::zero();
+                }
+                let concentration = if let Some(threshold) = f.concentration_threshold {
+                    // Select the unconcentrated branch at the threshold and report
+                    // the kink. Taking square roots separately avoids ratio overflow.
+                    kink |= s.val().abs() == threshold;
+                    if s.val().abs() > threshold {
+                        s.abs().sqrt() / threshold.sqrt()
+                    } else {
+                        T::one()
+                    }
+                } else {
+                    T::one()
+                };
+                s * concentration * f.risk_weight
+            })
+            .collect();
+        let margin = self.norm(&weighted)?;
+        Ok(SensitivityImResult {
+            margin,
+            status: if kink || margin.val() == 0.0 {
+                SensitivityImStatus::AtKink
+            } else {
+                SensitivityImStatus::Smooth
+            },
+        })
+    }
+
+    /// At an exact hedge ordinary gradients do not exist; the right directional
+    /// derivative is this norm, not the zero AD lane chosen by `evaluate_netted`.
+    pub fn directional_derivative_at_zero(&self, direction: &[f64]) -> Result<f64, &'static str> {
+        if direction.len() != self.factors.len() || direction.iter().any(|x| !x.is_finite()) {
+            return Err("invalid IM direction");
+        }
+        self.norm(
+            &direction
+                .iter()
+                .zip(&self.factors)
+                .map(|(x, f)| x * f.risk_weight)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn norm<T: Real>(&self, weighted: &[T]) -> Result<T, &'static str> {
+        // Scaling before L^T avoids overflowing squares (or underflowing small norms).
+        let scale = weighted.iter().map(|v| v.val().abs()).fold(0.0, f64::max);
+        if !scale.is_finite() {
+            return Err("weighted sensitivity overflow");
+        }
+        if scale == 0.0 {
+            return Ok(T::zero());
+        }
+        let transformed: Vec<T> = (0..weighted.len())
+            .map(|j| {
+                (j..weighted.len())
+                    .fold(T::zero(), |s, i| s + weighted[i] / scale * self.lower[i][j])
+            })
+            .collect();
+        let inner_scale = transformed
+            .iter()
+            .map(|x| x.val().abs())
+            .fold(0.0, f64::max);
+        if inner_scale == 0.0 {
+            return Ok(T::zero());
+        }
+        let square = transformed.iter().fold(T::zero(), |s, &x| {
+            let z = x / inner_scale;
+            s + z * z
+        });
+        let margin = square.sqrt() * inner_scale * scale;
+        if !margin.val().is_finite() {
+            return Err("IM norm overflow");
+        }
+        Ok(margin)
+    }
+}

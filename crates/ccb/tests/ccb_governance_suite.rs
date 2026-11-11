@@ -3057,3 +3057,783 @@ fn w7_f16_failed_recall_is_not_an_unused_locate_withdrawal() {
             .all(|e| e.blocked_recall_shares == 2.0)
     );
 }
+
+#[test]
+fn w8_r2_f01_strict_pre_meeting_snapshot_survives_insertion_and_rotation() {
+    let mut s = spec(2);
+    s.conversion.window_start = d(10);
+    s.resets.push(reset(d(8), 5.0, None));
+    let c = resolve(s);
+    let m = market(8.0, 0.0, 0.0, 0.0);
+    let mut cfg = w7_institutional_config(&c, &[8.0; 3]);
+    cfg.candidate_reset_ticks = vec![50000];
+    cfg.board_to_meeting_dates = vec![(d(8), d(8))];
+    cfg.initial_state.averages[19].turnover_minor_units = 1200;
+    for today in [100, 400, 99999] {
+        cfg.market_nodes[0].observation.turnover_minor_units = today;
+        let r = solve_cb_institutional_governance_game(&c, &m, &cfg).unwrap();
+        assert_eq!(r.initial_legal_floor_ticks, Some(120000));
+        assert_eq!(r.reset_approval_probability, 0.0);
+        assert_eq!(r.holder_price_per_unit, 106.0);
+    }
+    cfg.initial_state.averages[19].turnover_minor_units = 400;
+    cfg.market_nodes[0].observation.turnover_minor_units = 400;
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .reset_approval_probability,
+        1.0
+    );
+    cfg.board_to_meeting_dates = vec![(d(8), d(9))];
+    cfg.market_nodes[0].observation.turnover_minor_units = 1200;
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .reset_approval_probability,
+        0.0
+    );
+    cfg.initial_state.averages.remove(0);
+    assert!(solve_cb_institutional_governance_game(&c, &m, &cfg).is_err());
+}
+
+#[test]
+fn w8_r2_f02_contract_audit_seed_is_superseded_not_maxed() {
+    let mut s = spec(2);
+    s.conversion.window_start = d(10);
+    s.resets.push(reset(d(8), 5.0, None));
+    s.resets[0].statutory_floor.as_mut().unwrap().audited_bps = Some(7.0);
+    let c = resolve(s);
+    let m = market(8.0, 0.0, 0.0, 0.0);
+    let mut cfg = w7_institutional_config(&c, &[8.0; 3]);
+    cfg.initial_state.audited_bps = None;
+    cfg.candidate_reset_ticks = vec![50000];
+    cfg.board_to_meeting_dates = vec![(d(8), d(9))];
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        106.0
+    );
+    cfg.market_nodes[1].audited_bps_update = Some(4.0);
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        160.0
+    );
+    cfg.market_nodes[1].audited_bps_update = Some(6.0);
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        106.0
+    );
+}
+
+#[test]
+fn w8_r2_f03_unmapped_signal_still_requires_refusal_and_restart() {
+    let mut s = spec(2);
+    s.conversion.window_start = d(10);
+    s.resets.push(reset(
+        d(8),
+        5.0,
+        Some(TriggerRule {
+            window_days: 3,
+            required_days: 2,
+            threshold: 1.0,
+            direction: TriggerDirection::Less,
+            missing_policy: MissingObservationPolicy::Skip,
+        }),
+    ));
+    let c = resolve(s);
+    let mut cfg = w7_institutional_config(&c, &[8.0; 3]);
+    cfg.initial_state.histories[1] = vec![true];
+    cfg.candidate_reset_ticks = vec![50000];
+    cfg.board_to_meeting_dates = vec![(d(9), d(9))];
+    let r = solve_cb_institutional_governance_game(&c, &market(8.0, 0.0, 0.0, 0.0), &cfg).unwrap();
+    assert_eq!(r.holder_price_per_unit, 106.0);
+    assert_eq!(r.reset_approval_probability, 0.0);
+    assert!(matches!(
+        r.initial_board_action,
+        CbInstitutionalBoardAction::DeclineReset { .. }
+    ));
+    cfg.board_to_meeting_dates = vec![(d(10), d(10))];
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &market(8.0, 0.0, 0.0, 0.0), &cfg)
+            .unwrap()
+            .reset_approval_probability,
+        1.0
+    );
+    cfg.lawful_decline_reset_end_dates = vec![(d(8), d(10))];
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &market(8.0, 0.0, 0.0, 0.0), &cfg)
+            .unwrap()
+            .reset_approval_probability,
+        0.0
+    );
+}
+
+#[test]
+fn w8_r2_f04_executed_amendment_provenance_respects_regime_and_commitment() {
+    let mut s = spec(1);
+    s.instrument_class = InstrumentClass::PrivatePlacement;
+    s.corporate_actions.push(CorporateAction::DownwardReset {
+        effective_date: d(9),
+        new_price: 5.0,
+        source_id: "executed".into(),
+    });
+    let c = resolve(s);
+    let mut cfg = w7_institutional_config(&c, &[8.0; 2]);
+    cfg.issuance_regime = CbIssuanceRegime::OrdinaryListedTargeted;
+    let m = market(8.0, 0.0, 0.0, 0.0);
+    assert!(solve_cb_institutional_governance_game(&c, &m, &cfg).is_err());
+    cfg.issuance_regime = CbIssuanceRegime::RestructuringException {
+        reset_eligible_from: d(8),
+    };
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        160.0
+    );
+    cfg.initial_state.nonreset_through = Some(d(9));
+    assert!(solve_cb_institutional_governance_game(&c, &m, &cfg).is_err());
+    let mut c = c.clone();
+    c.event_book
+        .events
+        .retain(|e| !matches!(e.kind, EventKind::CorporateAction(_)));
+    c.event_book.events.push(ResolvedEvent {
+        date: d(9),
+        phase: EventPhase::PreCashflow,
+        priority: EventPriority(50),
+        kind: EventKind::Reset {
+            price: 5.0,
+            lower_bound: 1.0,
+            upper_bound: None,
+            trigger: None,
+        },
+        cash_amount: 0.0,
+        source_id: "independently-executed".into(),
+    });
+    assert!(solve_cb_institutional_governance_game(&c, &m, &cfg).is_err());
+}
+
+fn w8_pending_call() -> CbPendingInstitutionalClaim {
+    CbPendingInstitutionalClaim::Call {
+        dates: CbResolvedNoticeDates {
+            announcement: d(8),
+            last_trade: d(8),
+            last_conversion: d(10),
+            registration: d(10),
+            payment: d(10),
+        },
+        cash_per_unit: 110.0,
+    }
+}
+#[test]
+fn w8_r2_f05_f06_one_principal_and_default_before_all_cash_settlement() {
+    let mut s = spec(2);
+    s.conversion.window_start = d(10);
+    let c = resolve(s.clone());
+    let m = market(5.0, 0.0, 0.0, 0.0);
+    let mut cfg = w7_institutional_config(&c, &[5.0; 3]);
+    cfg.initial_state.pending.push(w8_pending_call());
+    cfg.market_nodes[0].interval_default_probability = 1.0;
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        40.0
+    );
+    s.default_terms.default_date = Some(d(9));
+    let defaulted = resolve(s);
+    cfg.market_nodes[0].interval_default_probability = 0.0;
+    assert_eq!(
+        solve_cb_institutional_governance_game(&defaulted, &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        40.0
+    );
+    cfg.initial_state.principal_per_unit = 0.0;
+    for claim in [
+        CbPendingInstitutionalClaim::Put {
+            payment: d(9),
+            cash_per_unit: 100.0,
+        },
+        CbPendingInstitutionalClaim::EarnedCoupon {
+            payment: d(9),
+            cash_per_unit: 100.0,
+        },
+        CbPendingInstitutionalClaim::Conversion {
+            delivery: d(9),
+            shares: 0,
+            residual_minor_units: 10000,
+            residual_payment: d(9),
+        },
+        CbPendingInstitutionalClaim::Call {
+            dates: CbResolvedNoticeDates {
+                announcement: d(8),
+                last_trade: d(8),
+                last_conversion: d(9),
+                registration: d(9),
+                payment: d(9),
+            },
+            cash_per_unit: 100.0,
+        },
+    ] {
+        cfg.initial_state.pending = vec![claim];
+        assert_eq!(
+            solve_cb_institutional_governance_game(&defaulted, &m, &cfg)
+                .unwrap()
+                .holder_price_per_unit,
+            40.0
+        );
+    }
+    cfg.initial_state.pending = vec![CbPendingInstitutionalClaim::Put {
+        payment: d(8),
+        cash_per_unit: 100.0,
+    }];
+    assert_eq!(
+        solve_cb_institutional_governance_game(&defaulted, &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        100.0
+    );
+}
+
+#[test]
+fn w8_r2_f07_earned_tail_uses_scenario_discount_and_default_law() {
+    let c = resolve(spec(1));
+    let mut cfg = w7_institutional_config(&c, &[5.0; 3]);
+    cfg.initial_state
+        .pending
+        .push(CbPendingInstitutionalClaim::EarnedCoupon {
+            payment: d(10),
+            cash_per_unit: 10.0,
+        });
+    let mut m = market(5.0, 0.0, 0.0, 9.0);
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        116.0
+    );
+    cfg.market_nodes[1].interval_default_probability = 1.0;
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        110.0
+    );
+    m = market(5.0, 0.0, 0.1, 0.0);
+    close(
+        solve_cb_institutional_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        106.0 * (-0.1_f64 / 365.0).exp() + 4.0 * (-0.2_f64 / 365.0).exp(),
+        1e-10,
+    );
+    cfg.market_nodes[1].successors.clear();
+    cfg.market_nodes[1].interval_default_probability = 0.0;
+    assert!(solve_cb_institutional_governance_game(&c, &m, &cfg).is_err());
+}
+
+#[test]
+fn w8_r2_f08_coverage_is_per_live_edge_not_union_of_dates() {
+    let mut s = spec(2);
+    s.coupons.push(CouponPeriod {
+        start_date: d(2),
+        end_date: d(9),
+        payment_date: d(9),
+        kind: CouponKind::Fixed { rate: 3.65 / 7.0 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+    let c = resolve(s);
+    let m = market(5.0, 0.0, 0.0, 0.0);
+    let mut cfg = w7_institutional_config(&c, &[5.0; 3]);
+    cfg.market_nodes[0].successors = vec![(1, 0.5), (2, 0.5)];
+    assert!(solve_cb_institutional_governance_game(&c, &m, &cfg).is_err());
+    cfg.market_nodes[0].successors = vec![(1, 1.0), (2, 0.0)];
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        107.0
+    );
+    let mut s = spec(2);
+    s.conversion.settlement_lag_days = 1;
+    let c = resolve(s);
+    let mut cfg = w7_institutional_config(&c, &[20.0; 3]);
+    cfg.market_nodes[0].successors = vec![(2, 1.0)];
+    assert!(
+        solve_cb_institutional_governance_game(&c, &market(20.0, 0.0, 0.0, 0.0), &cfg).is_err()
+    );
+}
+
+#[test]
+fn w8_r2_f09_f10_voluntary_restrictions_and_resolved_fractional_convention() {
+    let mut s = spec(1);
+    s.transfer_restrictions.restricted = true;
+    let c = resolve(s.clone());
+    let cfg = w7_institutional_config(&c, &[20.0; 2]);
+    let m = market(20.0, 0.0, 0.0, 0.0);
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        106.0
+    );
+    s.conversion.mandatory_conversion_date = Some(d(9));
+    assert_eq!(
+        solve_cb_institutional_governance_game(&resolve(s), &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        200.0
+    );
+    let mut s = spec(1);
+    s.conversion.initial_price = 30.0;
+    s.conversion.initial_ratio = 100.0 / 30.0;
+    for flag in [false, true] {
+        s.conversion.fractional_cash_in_lieu = flag;
+        s.conversion_settlement.fractional_cash_in_lieu = flag;
+        let c = resolve(s.clone());
+        let mut cfg = w7_institutional_config(&c, &[100.0; 2]);
+        cfg.initial_state.strike_ticks = 300000;
+        assert_eq!(
+            solve_cb_institutional_governance_game(&c, &market(100.0, 0.0, 0.0, 0.0), &cfg)
+                .unwrap()
+                .holder_price_per_unit,
+            if flag { 310.0 } else { 300.0 }
+        );
+        let mut conflict = c;
+        conflict
+            .spec
+            .spec
+            .conversion_settlement
+            .fractional_cash_in_lieu = !flag;
+        assert!(
+            solve_cb_institutional_governance_game(&conflict, &market(100.0, 0.0, 0.0, 0.0), &cfg)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn w8_r2_f11_split_preserves_current_share_and_audited_basis() {
+    let mut s = spec(1);
+    s.conversion.window_start = d(9);
+    s.corporate_actions.push(CorporateAction::BonusOrSplit {
+        effective_date: d(9),
+        factor: 2.0,
+        source_id: "w8-split".into(),
+    });
+    let c = resolve(s);
+    let mut cfg = w7_institutional_config(&c, &[22.0, 11.0]);
+    cfg.initial_state.existing_shares = 10.0;
+    cfg.initial_state.firm_assets = 440.0;
+    let r = solve_cb_institutional_governance_game(&c, &market(22.0, 0.0, 0.0, 0.0), &cfg).unwrap();
+    assert_eq!(r.shareholder_utility_per_share, 11.0);
+    assert_eq!(r.holder_price_per_unit, 220.0);
+}
+
+#[test]
+fn w8_r2_f12_market_identity_and_default_admission() {
+    let c = resolve(spec(1));
+    let cfg = w7_institutional_config(&c, &[5.0; 2]);
+    let m = market(5.0, 0.0, 0.0, 0.0);
+    for change in 0..5 {
+        let mut bad = m.clone();
+        match change {
+            0 => bad.credit_recovery = Some(2.0),
+            1 => bad.spot = f64::NAN,
+            2 => bad.currency = Currency::Usd,
+            3 => bad.venue = Venue::Szse,
+            _ => bad.valuation_date = d(9),
+        };
+        assert!(solve_cb_institutional_governance_game(&c, &bad, &cfg).is_err());
+    }
+    let mut bad = c.clone();
+    bad.spec.spec.default_terms.policy = DefaultResolutionPolicy::StockSettlement;
+    assert!(solve_cb_institutional_governance_game(&bad, &m, &cfg).is_err());
+}
+
+fn w8_coupled(
+    c: &ResolvedConvertibleBond,
+    units: &[u64],
+    assets: f64,
+) -> CoupledInstitutionalGameConfig {
+    let mut institutional = w7_institutional_config(c, &[20.0; 2]);
+    institutional.initial_state.firm_assets = assets;
+    institutional.initial_state.existing_shares = 10.0;
+    institutional.initial_state.issue_cb_units = units.iter().sum::<u64>() as f64;
+    CoupledInstitutionalGameConfig {
+        institutional,
+        holder_blocks: units
+            .iter()
+            .enumerate()
+            .map(|(i, u)| CoupledInstitutionalHolderBlock {
+                id: format!("block-{i}"),
+                cb_units: *u,
+                registered_shares: 0,
+                move_rank: i as u16,
+                conversion_lot_units: 1,
+                conversion_choices: vec![*u],
+                conversion_dates: vec![],
+                conversion_fee: 0.0,
+                attends_vote: true,
+            })
+            .collect(),
+        small_balance_call: false,
+        board_action_cost: 0.0,
+        max_joint_states: 100000,
+    }
+}
+#[test]
+fn w8_k3a_dilution_and_independent_two_block_exhaustive_oracles() {
+    let m = market(20.0, 0.0, 0.0, 0.0);
+    for (k, holder, old) in [(10.0, 150.0, 150.0), (5.0, 200.0, 100.0)] {
+        let mut s = spec(1);
+        s.conversion.initial_price = k;
+        s.conversion.initial_ratio = 100.0 / k;
+        let c = resolve(s);
+        let mut cfg = w8_coupled(&c, &[1], 300.0);
+        cfg.institutional.initial_state.strike_ticks = (k * 10000.0) as u64;
+        let r = solve_cb_coupled_institutional_game(&c, &m, &cfg).unwrap();
+        assert_eq!(r.aggregate_holder_wealth, holder);
+        assert_eq!(r.old_shareholder_wealth, old);
+        assert_eq!(r.aggregate_cash_paid, 0.0);
+        assert_eq!(r.maximum_unilateral_deviation_residual, 0.0);
+    }
+    let c = resolve(spec(1));
+    let cfg = w8_coupled(&c, &[1, 1], 500.0);
+    // Independent one-date sequential enumeration of all four conversion profiles.
+    let payoff = |a: bool, b: bool| {
+        let debt = 106.0 * (usize::from(!a) + usize::from(!b)) as f64;
+        let quote = (500.0 - debt) / (10.0 + 10.0 * (usize::from(a) + usize::from(b)) as f64);
+        [
+            if a { 10.0 * quote } else { 106.0 },
+            if b { 10.0 * quote } else { 106.0 },
+            10.0 * quote,
+        ]
+    };
+    let responses = [false, true].map(|a| {
+        let no = payoff(a, false);
+        let yes = payoff(a, true);
+        if yes[1] > no[1] { yes } else { no }
+    });
+    let oracle = if responses[1][0] > responses[0][0] {
+        responses[1]
+    } else {
+        responses[0]
+    };
+    let r = solve_cb_coupled_institutional_game(&c, &m, &cfg).unwrap();
+    close(r.holder_wealth_by_block[0].1, oracle[0], 1e-10);
+    close(r.holder_wealth_by_block[1].1, oracle[1], 1e-10);
+    close(r.old_shareholder_wealth, oracle[2], 1e-10);
+    let mut reversed = cfg.clone();
+    reversed.holder_blocks.reverse();
+    let rr = solve_cb_coupled_institutional_game(&c, &m, &reversed).unwrap();
+    for (id, v) in &r.holder_wealth_by_block {
+        close(
+            *v,
+            rr.holder_wealth_by_block
+                .iter()
+                .find(|(i, _)| i == id)
+                .unwrap()
+                .1,
+            1e-10,
+        );
+    }
+    reversed.max_joint_states = 1;
+    assert!(matches!(
+        solve_cb_coupled_institutional_game(&c, &m, &reversed),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+}
+#[test]
+fn w8_k3a_historical_strikes_are_not_retroactively_reissued() {
+    let mut s = spec(1);
+    s.corporate_actions.push(CorporateAction::DownwardReset {
+        effective_date: d(9),
+        new_price: 5.0,
+        source_id: "authorized".into(),
+    });
+    let c = resolve(s);
+    let mut cfg = w8_coupled(&c, &[1, 1], 500.0);
+    cfg.holder_blocks[0].conversion_dates = vec![d(8)];
+    cfg.holder_blocks[1].conversion_dates = vec![d(9)];
+    let r = solve_cb_coupled_institutional_game(&c, &market(20.0, 0.0, 0.0, 0.0), &cfg).unwrap();
+    assert_eq!(
+        r.expected_registered_shares_by_block,
+        vec![("block-0".into(), 10.0), ("block-1".into(), 20.0)]
+    );
+    assert_eq!(r.aggregate_holder_wealth + r.old_shareholder_wealth, 500.0);
+    assert_eq!(r.expected_live_units, 0.0);
+}
+
+#[test]
+fn w8_k3a_strict_small_balance_is_optional_and_commitments_bind_crossings() {
+    let mut s = spec(1);
+    s.issuer_calls.push(call(
+        d(9),
+        Some(TriggerRule {
+            window_days: 1,
+            required_days: 1,
+            threshold: 100.0,
+            direction: TriggerDirection::Greater,
+            missing_policy: MissingObservationPolicy::Skip,
+        }),
+    ));
+    let c = resolve(s);
+    let m = market(20.0, 0.0, 0.0, 0.0);
+    for units in [300000, 299999] {
+        let mut cfg = w8_coupled(&c, &[units], units as f64 * 200.0);
+        cfg.small_balance_call = true;
+        cfg.holder_blocks[0].conversion_choices.clear();
+        cfg.institutional.objective = IssuerGovernanceObjective::MinimizeFinancingCost;
+        cfg.institutional.lawful_decline_call_end_dates = vec![(d(8), d(9)), (d(9), d(10))];
+        cfg.institutional.call_notice_dates = vec![CbResolvedNoticeDates {
+            announcement: d(8),
+            last_trade: d(8),
+            last_conversion: d(8),
+            registration: d(8),
+            payment: d(8),
+        }];
+        let r = solve_cb_coupled_institutional_game(&c, &m, &cfg).unwrap();
+        assert_eq!(
+            r.small_balance_probability,
+            if units < 300000 { 1.0 } else { 0.0 }
+        );
+        assert_eq!(
+            r.call_announcement_probability,
+            if units < 300000 { 1.0 } else { 0.0 }
+        );
+        cfg.institutional.initial_state.noncall_through = Some(d(9));
+        assert_eq!(
+            solve_cb_coupled_institutional_game(&c, &m, &cfg)
+                .unwrap()
+                .call_announcement_probability,
+            0.0
+        );
+        cfg.institutional.initial_state.noncall_through = None;
+        cfg.small_balance_call = false;
+        assert_eq!(
+            solve_cb_coupled_institutional_game(&c, &m, &cfg)
+                .unwrap()
+                .call_announcement_probability,
+            0.0
+        );
+    }
+    let mut zero = w8_coupled(&c, &[0], 300.0);
+    zero.holder_blocks[0].conversion_choices.clear();
+    zero.small_balance_call = true;
+    let r = solve_cb_coupled_institutional_game(&c, &m, &zero).unwrap();
+    assert_eq!(r.expected_live_units, 0.0);
+    assert_eq!(r.small_balance_probability, 0.0);
+    assert_eq!(r.call_announcement_probability, 0.0);
+}
+
+#[test]
+fn w8_k3a_joint_decision_does_not_discard_simultaneous_reset_obligation() {
+    let mut s = spec(1);
+    s.issuer_calls.push(call(d(9), None));
+    s.resets.push(reset(d(8), 5.0, None));
+    let c = resolve(s);
+    let mut cfg = w8_coupled(&c, &[1], 300.0);
+    cfg.institutional.candidate_reset_ticks = vec![50000];
+    cfg.institutional.board_to_meeting_dates = vec![(d(8), d(8))];
+    cfg.institutional.lawful_decline_call_end_dates = vec![(d(8), d(9))];
+    cfg.institutional.lawful_decline_reset_end_dates = vec![(d(8), d(9))];
+    cfg.institutional.call_notice_dates = vec![CbResolvedNoticeDates {
+        announcement: d(8),
+        last_trade: d(8),
+        last_conversion: d(8),
+        registration: d(8),
+        payment: d(8),
+    }];
+    let r = solve_cb_coupled_institutional_game(&c, &market(20.0, 0.0, 0.0, 0.0), &cfg).unwrap();
+    assert!(!matches!(
+        r.initial_board_decision.call,
+        CbInstitutionalBoardAction::Continue
+    ));
+    assert!(!matches!(
+        r.initial_board_decision.reset,
+        CbInstitutionalBoardAction::Continue
+    ));
+    assert_eq!(r.aggregate_holder_wealth + r.old_shareholder_wealth, 300.0);
+}
+
+#[test]
+fn w8_r2_f02_split_adjusted_audit_publication_and_floor_report_share_one_basis() {
+    let mut s = spec(1);
+    s.conversion.window_start = d(9);
+    s.resets.push(reset(d(8), 2.0, None));
+    s.resets[0].statutory_floor.as_mut().unwrap().audited_bps = Some(7.0);
+    s.corporate_actions.push(CorporateAction::BonusOrSplit {
+        effective_date: d(8),
+        factor: 2.0,
+        source_id: "root-split".into(),
+    });
+    let c = resolve(s);
+    let mut cfg = w7_institutional_config(&c, &[4.0; 2]);
+    cfg.initial_state.audited_bps = None;
+    cfg.candidate_reset_ticks = vec![30000];
+    cfg.board_to_meeting_dates = vec![(d(8), d(8))];
+    let m = market(4.0, 0.0, 0.0, 0.0);
+    let r = solve_cb_institutional_governance_game(&c, &m, &cfg).unwrap();
+    assert_eq!(r.initial_legal_floor_ticks, Some(35000));
+    assert_eq!(r.reset_approval_probability, 0.0);
+    cfg.market_nodes[0].audited_bps_update = Some(2.5);
+    let r = solve_cb_institutional_governance_game(&c, &m, &cfg).unwrap();
+    assert_eq!(r.initial_legal_floor_ticks, Some(25000));
+    assert_eq!(r.reset_approval_probability, 1.0);
+}
+
+#[test]
+fn w8_k3a_reset_attrition_changes_future_threshold_and_earlier_board_policy() {
+    let mut s = spec(1);
+    s.issuer_calls.push(IssuerCallWindow {
+        start_date: d(9),
+        price: 100.0,
+        ..call(
+            d(9),
+            Some(TriggerRule {
+                window_days: 1,
+                required_days: 1,
+                threshold: 100.0,
+                direction: TriggerDirection::Greater,
+                missing_policy: MissingObservationPolicy::Skip,
+            }),
+        )
+    });
+    s.resets.push(reset(d(8), 5.0, None));
+    let c = resolve(s);
+    let mut cfg = w8_coupled(&c, &[1, 299999], 100_000_000.0);
+    cfg.small_balance_call = true;
+    cfg.institutional.initial_state.existing_shares = 10_000_000.0;
+    cfg.holder_blocks[0].conversion_dates = vec![d(8)];
+    cfg.holder_blocks[1].conversion_choices.clear();
+    cfg.institutional.candidate_reset_ticks = vec![50000];
+    cfg.institutional.board_to_meeting_dates = vec![(d(8), d(8))];
+    cfg.institutional.lawful_decline_call_end_dates = vec![(d(9), d(10))];
+    cfg.institutional.call_notice_dates = vec![CbResolvedNoticeDates {
+        announcement: d(9),
+        last_trade: d(9),
+        last_conversion: d(9),
+        registration: d(9),
+        payment: d(9),
+    }];
+    let m = market(20.0, 0.0, 0.0, 0.0);
+    let r = solve_cb_coupled_institutional_game(&c, &m, &cfg).unwrap();
+    // Independent two-block recursion: without reset the first account prefers
+    // 106 to ten shares worth 68.2. At K=5 it prefers twenty shares worth ~140;
+    // that one cancellation permits the later contractual small-balance call.
+    let no_reset_old = 100_000_000.0 - 300000.0 * 106.0;
+    let yes_quote = (100_000_000.0 - 299999.0 * 100.0) / (10_000_000.0 + 20.0);
+    assert!(yes_quote * 20.0 > 106.0 && yes_quote * 10_000_000.0 > no_reset_old);
+    close(r.holder_wealth_by_block[0].1, 20.0 * yes_quote, 1e-8);
+    close(r.old_shareholder_wealth, 10_000_000.0 * yes_quote, 1e-8);
+    assert_eq!(r.reset_approval_probability, 1.0);
+    assert_eq!(r.call_announcement_probability, 1.0);
+    assert!(matches!(
+        r.initial_board_decision.reset,
+        CbInstitutionalBoardAction::ProposeFixedReset { .. }
+    ));
+    let mut waived = cfg.clone();
+    waived.institutional.initial_state.noncall_through = Some(d(9));
+    let w = solve_cb_coupled_institutional_game(&c, &m, &waived).unwrap();
+    assert_eq!(w.call_announcement_probability, 0.0);
+    assert_eq!(w.reset_approval_probability, 0.0);
+    close(w.old_shareholder_wealth, no_reset_old, 1e-8);
+    cfg.institutional.shareholders.controlling_holds_cb = true;
+    cfg.institutional.shareholders.minority_holds_cb_fraction = 1.0;
+    assert_eq!(
+        solve_cb_coupled_institutional_game(&c, &m, &cfg)
+            .unwrap()
+            .reset_approval_probability,
+        0.0
+    );
+}
+
+#[test]
+fn w8_r2_f08_sparse_edge_cannot_skip_reachable_declaration_window() {
+    let mut s = spec(2);
+    s.conversion.window_start = d(10);
+    s.holder_puts.push(put(d(10), None));
+    let c = resolve(s);
+    let mut cfg = w7_institutional_config(&c, &[5.0; 3]);
+    cfg.put_declaration_windows = vec![(d(9), d(9), d(9))];
+    cfg.market_nodes[0].successors = vec![(2, 1.0)];
+    assert!(solve_cb_institutional_governance_game(&c, &market(5.0, 0.0, 0.0, 0.0), &cfg).is_err());
+    cfg.initial_state.annual_put = AnnualPutState::Used;
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &market(5.0, 0.0, 0.0, 0.0), &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        106.0
+    );
+}
+
+#[test]
+fn w8_k3a_registration_unlock_and_deferred_cash_have_separate_accounts() {
+    let mut s = spec(1);
+    s.conversion.initial_price = 30.0;
+    s.conversion.initial_ratio = 100.0 / 30.0;
+    s.conversion.settlement_lag_days = 1;
+    let c = resolve(s);
+    let mut cfg = w8_coupled(&c, &[1], 1000.0);
+    cfg.institutional.initial_state.strike_ticks = 300000;
+    cfg.holder_blocks[0].conversion_dates = vec![d(8)];
+    let m = market(20.0, 0.0, 0.0, 0.0);
+    let r = solve_cb_coupled_institutional_game(&c, &m, &cfg).unwrap();
+    assert_eq!(r.pending_cash_value, 10.0);
+    assert_eq!(r.aggregate_cash_paid, 10.0);
+    assert_eq!(
+        r.expected_registered_shares_by_block,
+        vec![("block-0".into(), 3.0)]
+    );
+    close(
+        r.aggregate_holder_wealth + r.old_shareholder_wealth,
+        1000.0,
+        1e-10,
+    );
+    cfg.institutional.delivered_shares_transferable_from = d(10);
+    assert!(solve_cb_coupled_institutional_game(&c, &m, &cfg).is_err());
+    let mut tail = cfg.institutional.market_nodes[1].clone();
+    tail.observation.date = d(10);
+    cfg.institutional.market_nodes[1].successors = vec![(2, 1.0)];
+    cfg.institutional.market_nodes.push(tail);
+    let r = solve_cb_coupled_institutional_game(&c, &m, &cfg).unwrap();
+    assert_eq!(r.pending_cash_value, 10.0);
+    assert_eq!(r.expected_registered_shares_by_block[0].1, 3.0);
+}
+
+#[test]
+fn w8_r2_f08_call_registration_clock_survives_conversion_cutoff() {
+    let mut s = spec(2);
+    s.conversion.window_start = d(10);
+    let c = resolve(s);
+    let mut cfg = w7_institutional_config(&c, &[5.0; 3]);
+    cfg.initial_state.pending = vec![CbPendingInstitutionalClaim::Call {
+        dates: CbResolvedNoticeDates {
+            announcement: d(8),
+            last_trade: d(8),
+            last_conversion: d(8),
+            registration: d(9),
+            payment: d(10),
+        },
+        cash_per_unit: 110.0,
+    }];
+    cfg.market_nodes[0].successors = vec![(2, 1.0)];
+    let m = market(5.0, 0.0, 0.0, 0.0);
+    assert!(solve_cb_institutional_governance_game(&c, &m, &cfg).is_err());
+    cfg.market_nodes[0].successors = vec![(1, 1.0)];
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        110.0
+    );
+}

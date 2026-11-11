@@ -352,3 +352,133 @@ fn malformed_legacy_chebyshev_storage_is_rejected_without_panics() {
         assert!(bad.eval_barycentric(0.5, 0.5).is_nan());
     }
 }
+
+#[test]
+fn w8_barycentric_node_hits_are_scale_invariant() {
+    use ql_xva::{ChebyshevInterpolant1D, ChebyshevTensor2D};
+    for (a, width) in [(0.0, 1e-16), (0.0, 1e-310), (1.0, 1e-12), (-2e12, 1e6)] {
+        let b = a + width;
+        let width = b - a;
+        let p = ChebyshevInterpolant1D::from_fn(a, b, 2, |x| (x - a) / width);
+        for x in [a, b, a + 0.5 * width, a.next_up(), b.next_down()] {
+            let exact = (x - a) / width;
+            assert!(
+                (p.eval_barycentric(x) - exact).abs() < 2e-14,
+                "a={a} b={b} x={x}"
+            );
+        }
+        for (&x, &v) in p.nodes.iter().zip(&p.values) {
+            assert_eq!(p.eval_barycentric(x), v);
+        }
+    }
+    let t = ChebyshevTensor2D::from_fn(0.0, 1e-16, -1e-16, 1e-16, 2, |x, y| {
+        (x / 1e-16) * (y / 1e-16)
+    });
+    assert!((t.eval_barycentric(0.5e-16, 0.3e-16) - 0.15).abs() < 1e-14);
+}
+
+#[test]
+fn w8_full_jet_polynomial_and_all_high_mode_axis_permutations() {
+    let bounds = [(-2.0, 3.0), (-0.3, 0.2), (-1.0, 2.0)];
+    let t = ChebyshevTensor3D::fit(3, 2, 2, bounds, |x, z, y| polynomial(x, z, y).value).unwrap();
+    for [x, z, y] in [[-2.0, -0.3, -1.0], [3.0, 0.2, 2.0], [0.13, -0.07, 0.2]] {
+        let e = polynomial(x, z, y);
+        ALLOCATION_COUNT.with(|c| c.set(Some(0)));
+        let j = t.eval_jet_clenshaw([x, z, y]);
+        assert_eq!(ALLOCATION_COUNT.with(|c| c.take().unwrap()), 0);
+        let expected = [
+            e.d2v_dx2,
+            e.d2v_dxz,
+            e.d2v_dxy,
+            0.6 * x * x,
+            0.5 * x + 0.8 * y,
+            0.8 * z,
+        ];
+        for (a, b) in j.hessian_upper.into_iter().zip(expected) {
+            assert!((a - b).abs() < 1e-10, "{a} != {b}");
+        }
+        for (a, b) in j.gradient.into_iter().zip([e.dv_dx, e.dv_dz, e.dv_dy]) {
+            assert!((a - b).abs() < 1e-11);
+        }
+    }
+    fn mode(n: usize, u: f64) -> [f64; 3] {
+        let mut a = [1.0, 0.0, 0.0];
+        let mut b = [u, 1.0, 0.0];
+        for _ in 2..=n {
+            let c = [
+                2.0 * u * b[0] - a[0],
+                2.0 * b[0] + 2.0 * u * b[1] - a[1],
+                4.0 * b[1] + 2.0 * u * b[2] - a[2],
+            ];
+            a = b;
+            b = c;
+        }
+        b
+    }
+    for n in [32, 256] {
+        for axis in 0..3 {
+            let mut degrees = [1; 3];
+            degrees[axis] = n;
+            let t = ChebyshevTensor3D::fit(
+                degrees[0],
+                degrees[1],
+                degrees[2],
+                [(-1.0, 1.0); 3],
+                |x, z, y| {
+                    let q = [x, z, y];
+                    mode(n, q[axis])[0] * (1.0 + q[(axis + 1) % 3]) * (1.0 + q[(axis + 2) % 3])
+                },
+            )
+            .unwrap();
+            for u in [-1.0, -0.013, 0.4, 1.0] {
+                let mut q = [0.17, 0.23, -0.29];
+                q[axis] = u;
+                let m = mode(n, u);
+                let a = (axis + 1) % 3;
+                let b = (axis + 2) % 3;
+                let v = t.eval_jet_clenshaw(q);
+                for (k, (i, j)) in [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let exact = if i == axis && j == axis {
+                        m[2] * (1.0 + q[a]) * (1.0 + q[b])
+                    } else if i == j {
+                        0.0
+                    } else if i == axis {
+                        m[1] * (1.0 + q[3 - i - j])
+                    } else if j == axis {
+                        m[1] * (1.0 + q[3 - i - j])
+                    } else {
+                        m[0]
+                    };
+                    // DCT coefficient rounding is amplified by n^4 at endpoints for pure second derivatives.
+                    let tolerance = if i == axis && j == axis {
+                        3e-12 * (n as f64).powi(4)
+                    } else {
+                        3e-12 * (n as f64).powi(2)
+                    };
+                    assert!(
+                        (v.hessian_upper[k] - exact).abs() < tolerance,
+                        "n={n} axis={axis} u={u}: {} vs {exact}",
+                        v.hessian_upper[k]
+                    );
+                }
+            }
+        }
+    }
+    let t = ChebyshevTensor3D::fit(0, 2, 0, [(0.0, 0.0), (-1.0, 1.0), (1.0, 1.0)], |_, z, _| {
+        z * z
+    })
+    .unwrap();
+    assert_eq!(
+        t.eval_jet_clenshaw([0.0, 0.25, 1.0]).hessian_upper,
+        [0.0, 0.0, 0.0, 2.0, 0.0, 0.0]
+    );
+    assert!(
+        t.eval_jet_clenshaw([1.0, 0.25, 1.0])
+            .hessian_upper
+            .iter()
+            .all(|x| x.is_nan())
+    );
+}

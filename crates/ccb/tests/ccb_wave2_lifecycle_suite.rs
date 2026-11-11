@@ -1760,3 +1760,225 @@ fn w7_f12_nested_child_trigger_matches_one_step_digital_stock_oracle() {
     );
     assert!((r.primal_lower_bound - oracle).abs() < 5.0 * r.primal_standard_error + 0.05);
 }
+
+fn w8_lifecycle_game(c: &ResolvedConvertibleBond) -> CbInstitutionalGameConfig {
+    let policy = CbResetHistoryPolicy {
+        call: CounterRestart::PreserveContemporaneousComparisons,
+        reset: CounterRestart::NextEligibleClose,
+        put: CounterRestart::PreserveContemporaneousComparisons,
+    };
+    CbInstitutionalGameConfig {
+        initial_state: CbInstitutionalState {
+            market_node: 0,
+            strike_ticks: 100000,
+            principal_per_unit: 100.0,
+            issue_cb_units: 1.0,
+            existing_shares: 10.0,
+            economic_book_equity: 500.0,
+            audited_bps: None,
+            firm_assets: 500.0,
+            histories: Default::default(),
+            averages: vec![],
+            call_decision_due: false,
+            reset_decision_due: false,
+            noncall_through: None,
+            nonreset_through: None,
+            pending_vote: None,
+            interest_year: 0,
+            annual_put: AnnualPutState::NotTriggered,
+            pending: vec![],
+        },
+        market_nodes: (0..3)
+            .map(|i| CbInstitutionalMarketNode {
+                observation: TradingAverageObservation {
+                    date: c.valuation_date.add_days(i),
+                    close: 5.0,
+                    turnover_minor_units: 500,
+                    volume_shares: 1,
+                },
+                audited_bps_update: None,
+                asset_gross_return: 1.0,
+                stock_trading_open: true,
+                conversion_service_open: true,
+                successors: if i < 2 {
+                    vec![(i as usize + 1, 1.0)]
+                } else {
+                    vec![]
+                },
+                interval_default_probability: 0.0,
+            })
+            .collect(),
+        issuance_regime: CbIssuanceRegime::Public,
+        conversion_eligible_from: c.valuation_date,
+        delivered_shares_transferable_from: c.valuation_date,
+        history_policy: policy,
+        adjustment_history_policy: policy,
+        average_normalizations: vec![],
+        shareholders: ShareholderVoteStructure::default(),
+        objective: IssuerGovernanceObjective::MaximizeExistingShareholderValue,
+        candidate_reset_ticks: vec![],
+        board_to_meeting_dates: vec![],
+        lawful_decline_call_end_dates: vec![],
+        lawful_decline_reset_end_dates: vec![],
+        call_notice_dates: vec![],
+        put_declaration_windows: vec![],
+        par_floor: None,
+        max_joint_states: 10000,
+    }
+}
+#[test]
+fn w8_r2_f05_f06_amortized_notice_default_and_post_call_claim_oracles() {
+    let mut s = spec(d(1, 5));
+    s.default_terms.default_date = Some(d(1, 5));
+    s.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: d(1, 4),
+            fraction: 0.5,
+            source_id: "notice-amortization".into(),
+        });
+    s.coupons.push(CouponPeriod {
+        start_date: d(1, 2),
+        end_date: d(1, 4),
+        payment_date: d(1, 4),
+        kind: CouponKind::Fixed { rate: 1.825 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+    let c = resolve(s, d(1, 3));
+    let mut cfg = w8_lifecycle_game(&c);
+    let dates = CbResolvedNoticeDates {
+        announcement: d(1, 3),
+        last_trade: d(1, 3),
+        last_conversion: d(1, 5),
+        registration: d(1, 5),
+        payment: d(1, 5),
+    };
+    cfg.initial_state.pending = vec![
+        CbPendingInstitutionalClaim::Call {
+            dates,
+            cash_per_unit: 110.0,
+        },
+        CbPendingInstitutionalClaim::EarnedCoupon {
+            payment: d(1, 4),
+            cash_per_unit: 2.0,
+        },
+    ];
+    let r = solve_cb_institutional_governance_game(&c, &market(d(1, 3), 5.0, 0.0), &cfg).unwrap();
+    assert!((r.holder_price_per_unit - 73.0).abs() < 1e-12); // 50 amortization + 1 coupon + 2 earned + .4*50 remaining debt.
+    let mut s = spec(d(1, 5));
+    s.default_terms.default_date = Some(d(1, 4));
+    let c = resolve(s, d(1, 3));
+    let mut cfg = w8_lifecycle_game(&c);
+    cfg.initial_state.pending = vec![CbPendingInstitutionalClaim::Call {
+        dates: CbResolvedNoticeDates {
+            announcement: d(1, 3),
+            last_trade: d(1, 3),
+            last_conversion: d(1, 3),
+            registration: d(1, 4),
+            payment: d(1, 4),
+        },
+        cash_per_unit: 110.0,
+    }];
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &market(d(1, 3), 5.0, 0.0), &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        44.0
+    );
+}
+#[test]
+fn w8_r2_f06_same_day_default_recovers_coupon_and_residual_before_payment() {
+    let mut s = spec(d(1, 5));
+    s.default_terms.default_date = Some(d(1, 4));
+    let c = resolve(s, d(1, 3));
+    let mut cfg = w8_lifecycle_game(&c);
+    cfg.initial_state.principal_per_unit = 0.0;
+    cfg.initial_state.pending = vec![
+        CbPendingInstitutionalClaim::EarnedCoupon {
+            payment: d(1, 4),
+            cash_per_unit: 5.0,
+        },
+        CbPendingInstitutionalClaim::Conversion {
+            delivery: d(1, 4),
+            shares: 0,
+            residual_minor_units: 1000,
+            residual_payment: d(1, 4),
+        },
+    ];
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &market(d(1, 3), 5.0, 0.0), &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        6.0
+    );
+    cfg.market_nodes[0].interval_default_probability = 1.0;
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &market(d(1, 3), 5.0, 0.0), &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        6.0
+    );
+}
+
+#[test]
+fn w8_r2_f07_resolved_final_coupon_is_earned_once_and_follows_scenario_tail() {
+    for included in [false, true] {
+        let mut s = spec(d(1, 4));
+        s.final_coupon_included_in_redemption = included;
+        s.coupons.push(CouponPeriod {
+            start_date: d(1, 2),
+            end_date: d(1, 4),
+            payment_date: d(1, 4),
+            kind: CouponKind::Fixed { rate: 1.825 },
+            day_count: DayCountConvention::Act365Fixed,
+            ex_coupon_days: 0,
+            fixing_date: None,
+        });
+        let mut c = resolve(s, d(1, 3));
+        // A resolved payment postponement, not an invalid raw coupon schedule.
+        c.coupons[0].payment_date = d(1, 5);
+        let mut events = c.event_book.events.clone();
+        for e in &mut events {
+            if matches!(e.kind, EventKind::Coupon) {
+                e.date = d(1, 5);
+            }
+        }
+        c.event_book =
+            ResolvedEventBook::new(events, c.event_book.conflict_policy.clone()).unwrap();
+        let mut cfg = w8_lifecycle_game(&c);
+        let m = market(d(1, 3), 5.0, 0.0);
+        let cash = if included { 100.0 } else { 101.0 };
+        assert!(
+            (solve_cb_institutional_governance_game(&c, &m, &cfg)
+                .unwrap()
+                .holder_price_per_unit
+                - cash)
+                .abs()
+                < 1e-12
+        );
+        cfg.market_nodes[1].interval_default_probability = 1.0;
+        assert!(
+            (solve_cb_institutional_governance_game(&c, &m, &cfg)
+                .unwrap()
+                .holder_price_per_unit
+                - (cash - 0.6))
+                .abs()
+                < 1e-12
+        );
+    }
+}
+#[test]
+fn w8_r2_f08_maturity_coverage_uses_resolved_payment_not_weekend_label() {
+    let c = resolve(spec(d(1, 6)), d(1, 5));
+    let mut cfg = w8_lifecycle_game(&c);
+    cfg.market_nodes.truncate(2);
+    cfg.market_nodes[1].observation.date = d(1, 8);
+    cfg.market_nodes[1].successors.clear();
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &market(d(1, 5), 5.0, 0.0), &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        100.0
+    );
+}

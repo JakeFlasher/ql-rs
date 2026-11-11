@@ -3621,6 +3621,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_ccb_panel_ift_calibration(scale),
         benchmark_ccb_netting_set_surface_xva(scale),
         benchmark_ccb_netting_set_xva_greeks_and_allocation(scale),
+        benchmark_ccb_dynamic_im_mva_and_incremental_xva(scale),
     ]
 }
 
@@ -27933,6 +27934,407 @@ pub fn benchmark_ccb_netting_set_xva_greeks_and_allocation(scale: usize) -> Comp
                 .map(|a| a.marginal_per_face.cva)
                 .sum()
         },
+    );
+    row.max_abs_diff = row.max_abs_diff.max(max_error);
+    row.parity_diff = row.max_abs_diff;
+    row.parity_ok = row.max_abs_diff <= row.parity_tol;
+    row
+}
+
+/// Nonregulatory sensitivity IM, frozen pricing maps/actions, and exogenous capital.
+/// Cold/strong-FD preparation is separate from the candidate-only aggregate replay.
+pub fn benchmark_ccb_dynamic_im_mva_and_incremental_xva(scale: usize) -> ComparisonRow {
+    use ql_portfolio::*;
+    let timing = config(scale);
+    let smoke = timing.samples == 1 && timing.warmup_iters == 0;
+    let paths = if smoke { 64 } else { 1024 };
+    let start = std::time::Instant::now();
+    let (base, market) = ccb_afv_benchmark_inputs();
+    let fit = ccb::LsmcConfig {
+        num_paths: if smoke { 256 } else { 4096 },
+        steps_per_year: 128,
+        basis_degree: 3,
+        antithetic_control_variate: true,
+        seed: 157,
+        ..Default::default()
+    };
+    let model = ccb::HwHazardCbModel {
+        rate_volatility: 0.015,
+        hazard_log_volatility: 0.2,
+        ..Default::default()
+    };
+    let issuers = ["i0", "i1", "i2", "i3"];
+    let equities = ["e0", "e1", "e2", "e3"];
+    let mut prepared = Vec::new();
+    for i in 0..8 {
+        let mut spec = base.spec.spec.clone();
+        spec.id = ccb::InstrumentId::new(format!("bench-157-{i}")).unwrap();
+        spec.maturity_date = base.valuation_date.add_days(28);
+        spec.coupons.clear();
+        spec.conversion.window_start = if i / 2 == 0 {
+            base.valuation_date
+        } else {
+            spec.maturity_date
+        };
+        spec.conversion.window_end = spec.maturity_date;
+        spec.face_per_unit = if i % 2 == 0 { 100.0 } else { 250.0 };
+        spec.conversion.initial_ratio = spec.face_per_unit / spec.conversion.initial_price;
+        let strike = spec.conversion.initial_price;
+        let c = ccb::resolve_contract(
+            spec.validate().unwrap(),
+            &base.calendar,
+            base.valuation_date,
+            None,
+        )
+        .unwrap();
+        let mut m = market.clone();
+        m.spot = if i / 2 == 0 {
+            2.0 * strike
+        } else {
+            strike * 0.95
+        };
+        m.equity_surface.as_mut().unwrap().spot = m.spot;
+        m.equity_surface.as_mut().unwrap().flat_volatility = 0.25;
+        m.credit_curve
+            .as_mut()
+            .unwrap()
+            .hazard_rates
+            .fill(0.03 + 0.02 * (i / 2) as f64);
+        if i / 2 == 0 {
+            m.borrow_curve = Some(ccb::CurveSnapshot {
+                times: vec![1.0],
+                values: vec![0.5],
+                extrapolation: ccb::CurveExtrapolation::FlatForward,
+            });
+        }
+        prepared.push(ccb::prepare_hybrid_cb_model(&c, &m, &model, &fit).unwrap());
+    }
+    let calibration_time = start.elapsed();
+    let times = prepared[0].times().to_vec();
+    assert!(times.len() >= 9);
+    let fit_start = std::time::Instant::now();
+    let surfaces: Vec<_> = prepared
+        .iter()
+        .map(|p| {
+            let x = p.market().spot.ln();
+            let horizons = [0.0, *times.last().unwrap()]
+                .into_iter()
+                .map(|t| ccb::HybridCbHorizonRequest {
+                    horizon_time: t,
+                    bounds: [(x, x), (0.0, 0.0), (0.0, 0.0)],
+                    degrees: [0; 3],
+                })
+                .collect();
+            let mut s = ccb::fit_hybrid_cb_chebyshev_surface(
+                p,
+                &ccb::HybridCbSurfaceRequest {
+                    config: fit,
+                    horizons,
+                },
+            )
+            .unwrap();
+            // A captured cloud cannot cover every evaluation tail. Explicit conditioned
+            // patches price those domains during preparation; no gradient is clamped.
+            for &t in &times[..times.len() - 1] {
+                let degrees = if smoke || t == 0.0 { [2; 3] } else { [6, 4, 4] };
+                s = s
+                    .with_conditioned_risk_patch(
+                        p,
+                        t,
+                        [(x - 1.0, x + 1.0), (-0.15, 0.15), (-1.5, 1.5)],
+                        degrees,
+                        &fit,
+                    )
+                    .unwrap();
+            }
+            s
+        })
+        .collect();
+    let fitting_time = fit_start.elapsed();
+    let root = &surfaces[2].slices()[0].value;
+    let root_jet = root
+        .eval_value_gradient_hessian(
+            ccb::HybridCbConditionalState {
+                horizon_time: 0.0,
+                log_spot: prepared[2].market().spot.ln(),
+                rate_z: 0.0,
+                hazard_y: 0.0,
+            },
+            root.event_state_key(),
+        )
+        .unwrap();
+    assert_eq!(root_jet.identified_axes, [true; 3]);
+    assert!(root_jet.gradient.iter().all(|g| g.abs() > 1e-8));
+    let factors = ConvertibleNettingFactorConfig {
+        rate_loadings: vec![],
+        equity_loadings: equities.iter().map(|id| (id.to_string(), vec![])).collect(),
+        issuer_loadings: issuers.iter().map(|id| (id.to_string(), vec![])).collect(),
+        counterparty_loadings: vec![],
+        counterparty_base_hazard: 0.12,
+        counterparty_mean_reversion: 0.3,
+        counterparty_log_volatility: 0.15,
+        counterparty_recovery: 0.4,
+        own_hazard_rate: 0.06,
+        own_recovery: 0.4,
+    };
+    let cfg = ConvertibleNettingSetXvaConfig {
+        csa: ConvertibleNettingSetCsaConfig {
+            netting_set_id: "benchmark-157",
+            counterparty_id: "cp",
+            own_entity_id: "own",
+            currency: &ccb::Currency::Cny,
+            vm_enabled: true,
+            threshold_receive: 0.0,
+            threshold_post: 0.0,
+            mta_receive: 0.0,
+            mta_post: 0.0,
+            coverage_receive: 0.4,
+            coverage_post: 0.6,
+            margin_period_of_risk_steps: 0,
+            opening_vm_received: 0.0,
+            initial_margin_received: 0.0,
+            initial_margin_posted: 0.0,
+            received_vm_reusable: true,
+        },
+        factors: &factors,
+        horizon_times: &times,
+        exposure_horizon_count: times.len(),
+        training_paths: if smoke { 32 } else { 512 },
+        evaluation_paths: paths,
+        seed: 157,
+        mark_mode: ConvertibleNettingMarkMode::SurfaceOnly,
+        conditional_lsmc: fit,
+        domain_policy: HybridAscotDomainPolicy::Reject,
+        funding_borrow_spread: 0.03,
+        funding_lend_spread: 0.01,
+        im_funding_spread: 0.02,
+    };
+    let mut mapping = equities
+        .iter()
+        .map(|id| ConvertibleImFactor::EquityLogSpot(id.to_string()))
+        .collect::<Vec<_>>();
+    mapping.push(ConvertibleImFactor::DomesticRateState);
+    mapping.extend(
+        issuers
+            .iter()
+            .map(|id| ConvertibleImFactor::IssuerLogHazard(id.to_string())),
+    );
+    let im = ccb::CheckedSensitivityImModel::new(
+        (0..9)
+            .map(|i| ccb::SensitivityImFactor {
+                id: format!("proxy-{i}"),
+                risk_weight: if i == 4 { 0.01 } else { 0.2 },
+                concentration_threshold: None,
+            })
+            .collect(),
+        &(0..9)
+            .map(|i| (0..9).map(|j| if i == j { 1.0 } else { 0.1 }).collect())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let posted = ConvertibleImAccountTerms {
+        opening_balance: 0.0,
+        multiplier: 1.0,
+        threshold: 0.0,
+        addon: 0.0,
+        minimum_transfer: 0.0,
+        call_times: &times[..times.len() - 1],
+        release_time: *times.last().unwrap(),
+    };
+    let mut received = posted.clone();
+    received.multiplier = 0.6;
+    let margin = ConvertibleMarginCapitalConfig {
+        im_model: &im,
+        factor_mapping: &mapping,
+        posted,
+        received,
+        funding_convention: ConvertibleImFundingConvention::AccruingOisAccount,
+        im_funding_spread: 0.02,
+        capital: ConvertibleCapitalRule::ExposureProxy {
+            exposure_multiplier: 0.08,
+            posted_im_multiplier: 0.1,
+            floor: 0.0,
+        },
+        capital_cost_rate: 0.12,
+        ascot_risk_patches: &[],
+    };
+    let risk = NettingXvaRiskConfig {
+        factors: vec![],
+        scope: NettingXvaRiskScope::ConditionalUnitClaims,
+        include_trade_marginals: false,
+        include_removals: false,
+    };
+    let ids: Vec<_> = (0..64).map(|i| format!("trade-{i:02}")).collect();
+    let make_trades = |n: usize| {
+        (0..n)
+            .map(|i| {
+                let issuer = i % 4;
+                let index = 2 * issuer + (i / 4) % 2;
+                ConvertibleNettingSetTradeSpec {
+                    trade_id: &ids[i],
+                    issuer_id: issuers[issuer],
+                    equity_id: equities[issuer],
+                    signed_face_notional: [100.0, -70.0, 50.0, -20.0][i % 4],
+                    prepared: &prepared[index],
+                    surface: &surfaces[index],
+                    payoff: if issuer == 0 {
+                        ConvertibleExposurePayoff::Ascot {
+                            strike_convention: AscotStrikeConvention::DirtyStrikeSchedule(
+                                vec![0.0; times.len()],
+                            ),
+                            recall_penalty_bps: 0.0,
+                        }
+                    } else {
+                        ConvertibleExposurePayoff::CbLinkedClaim
+                    },
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let trades = make_trades(16);
+    let prep_start = std::time::Instant::now();
+    let book = prepare_convertible_netting_set_xva(&trades, &cfg).unwrap();
+    let outer_time = prep_start.elapsed();
+    let cache_start = std::time::Instant::now();
+    let cache = book.prepare_margin_cache(&margin, &risk).unwrap();
+    let cache_time = cache_start.elapsed();
+    assert!(
+        cache.report().mva > 0.0
+            && cache.report().kva > 0.0
+            && cache.report().work.value_gradient_hessian_queries > 0
+    );
+    assert!(cache.report().xva_risk.base.dva > 0.0 && cache.report().xva_risk.base.fba > 0.0);
+    let asset_trades: Vec<_> = trades
+        .iter()
+        .map(|t| ConvertibleNettingSetTradeSpec {
+            signed_face_notional: -t.signed_face_notional,
+            ..t.clone()
+        })
+        .collect();
+    let assets =
+        evaluate_convertible_netting_set_xva_with_mva_kva(&asset_trades, &cfg, &margin, &risk)
+            .unwrap();
+    assert!(assets.xva_risk.base.cva > 0.0 && assets.xva_risk.base.fca > 0.0);
+    let mut candidate = trades[1].clone();
+    candidate.trade_id = "aaa-candidate";
+    candidate.signed_face_notional = 35.0;
+    // Degree-six patches need smaller central differences; half/double steps
+    // below check truncation without relaxing componentwise parity.
+    let fd_steps = [1e-5, 1e-6, 1e-5];
+    let optimized = || book.evaluate_incremental_trade(&cache, &candidate).unwrap();
+    let strong = |steps| {
+        let fd = book
+            .prepare_margin_cache_with_state_fd(&margin, &risk, steps)
+            .unwrap();
+        book.evaluate_incremental_trade(&fd, &candidate).unwrap()
+    };
+    let cold = || {
+        let b = prepare_convertible_netting_set_xva(&trades, &cfg).unwrap();
+        let fd = b
+            .prepare_margin_cache_with_state_fd(&margin, &risk, fd_steps)
+            .unwrap();
+        b.evaluate_incremental_trade(&fd, &candidate).unwrap()
+    };
+    let fast = optimized();
+    let strong_start = std::time::Instant::now();
+    let reference = strong(fd_steps);
+    let strong_time = strong_start.elapsed();
+    let mut max_error: f64 = 0.0;
+    for h in [0.5, 1.0, 2.0] {
+        let fd = strong(fd_steps.map(|step| h * step));
+        for (a, b) in fd
+            .incremental
+            .components()
+            .into_iter()
+            .zip(fast.incremental.components())
+        {
+            max_error = max_error.max((a - b).abs() / a.abs().max(b.abs()).max(1.0));
+        }
+        for (a, b) in fd
+            .expected_posted_im_change
+            .iter()
+            .zip(&fast.expected_posted_im_change)
+        {
+            max_error = max_error.max((a - b).abs() / a.abs().max(b.abs()).max(1.0));
+        }
+    }
+    for n in [4, 16, 64] {
+        let trades = make_trades(n);
+        let b = prepare_convertible_netting_set_xva(&trades, &cfg).unwrap();
+        let c = b.prepare_margin_cache(&margin, &risk).unwrap();
+        let q = b.evaluate_incremental_trade(&c, &candidate).unwrap();
+        assert_eq!(q.work.new_outer_paths, 0);
+        assert_eq!(q.work.incumbent_queries, 0);
+        assert_eq!(q.work.ledger_sweeps, 1);
+        assert_eq!(q.work.bumped_full_evaluations, 0);
+        assert_eq!(
+            q.work.value_gradient_hessian_queries,
+            fast.work.value_gradient_hessian_queries
+        );
+        assert_eq!(q.work.scalar_queries, fast.work.scalar_queries);
+        let mut full = trades;
+        if n == 64 {
+            // An identical candidate expressed as a face change preserves the
+            // existing 64-trade full-report resource limit.
+            full[1].signed_face_notional += candidate.signed_face_notional;
+        } else {
+            full.push(candidate.clone());
+        }
+        let r =
+            evaluate_convertible_netting_set_xva_with_mva_kva(&full, &cfg, &margin, &risk).unwrap();
+        for (a, b) in q
+            .augmented
+            .components()
+            .into_iter()
+            .zip(r.values().components())
+        {
+            assert!((a - b).abs() <= 1e-10 * a.abs().max(b.abs()).max(1.0));
+        }
+        for (change, base, full) in [
+            (
+                &q.expected_posted_im_change,
+                &c.report().expected_posted_im,
+                &r.expected_posted_im,
+            ),
+            (
+                &q.expected_received_im_change,
+                &c.report().expected_received_im,
+                &r.expected_received_im,
+            ),
+            (
+                &q.expected_capital_change,
+                &c.report().expected_capital,
+                &r.expected_capital,
+            ),
+            (
+                &q.expected_exposure_change,
+                &c.report().xva_risk.base.expected_exposure,
+                &r.xva_risk.base.expected_exposure,
+            ),
+            (
+                &q.expected_negative_exposure_change,
+                &c.report().xva_risk.base.expected_negative_exposure,
+                &r.xva_risk.base.expected_negative_exposure,
+            ),
+        ] {
+            for ((delta, base), full) in change.iter().zip(base).zip(full) {
+                assert!((base + delta - full).abs() <= 1e-10 * full.abs().max(base.abs()).max(1.0));
+            }
+        }
+    }
+    assert!(max_error < 1e-8, "157 state-FD component error {max_error}");
+    eprintln!(
+        "157 {} paths: calibration={calibration_time:?}, surface/root={fitting_time:?}, outer/policy={outer_time:?}, analytic cache={cache_time:?}, strong full-book scalar-FD={strong_time:?}; warm candidate jet/scalar queries={}/{}, incumbent/new-path/bumped-full=0/0/0, ledger=1; root-settled ASCOTs plus live nonconstant CBs, nonregulatory proxy, no financial-fit accuracy claim",
+        paths, fast.work.value_gradient_hessian_queries, fast.work.scalar_queries
+    );
+    assert!(reference.work.scalar_queries > fast.work.scalar_queries);
+    let mut row = run_comparison(
+        "157_ccb_dynamic_im_mva_and_incremental_xva",
+        "Shared-factor CB/ASCOT sensitivity-IM proxy: cold full-book scalar-state FD versus fused jets/candidate aggregate replay (strong cached-state FD checked separately)",
+        timing,
+        1e-8,
+        || cold().incremental.total_cost(),
+        || optimized().incremental.total_cost(),
     );
     row.max_abs_diff = row.max_abs_diff.max(max_error);
     row.parity_diff = row.max_abs_diff;

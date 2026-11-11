@@ -1052,6 +1052,25 @@ pub(crate) fn conversion_terms_at(
     (conversion_price, ratio * principal_fraction)
 }
 
+pub(crate) fn is_common_due_cash(
+    contract: &ResolvedConvertibleBond,
+    event: &ResolvedEvent,
+) -> bool {
+    matches!(event.kind, EventKind::Coupon)
+        || (matches!(event.kind, EventKind::Redemption)
+            && contract.spec.spec.corporate_actions.iter().any(|a| {
+                matches!(a,
+            CorporateAction::PartialRedemption {source_id, ..} if *source_id == event.source_id)
+            }))
+}
+pub(crate) fn common_due_cash(contract: &ResolvedConvertibleBond, events: &[ResolvedEvent]) -> f64 {
+    events
+        .iter()
+        .filter(|e| is_common_due_cash(contract, e))
+        .map(|e| e.cash_amount)
+        .sum()
+}
+
 pub(crate) fn default_settlement(
     contract: &ResolvedConvertibleBond,
     date: ql_time::Date,
@@ -1118,7 +1137,7 @@ pub(crate) fn exercise_winner(
                             ),
                             FutureTriggerMode::ExactDiscreteState => true,
                             FutureTriggerMode::FrozenTriggerStatus => {
-                                contract.state.soft_call_active
+                                frozen_clause_active(contract, event).unwrap_or(true)
                             }
                             FutureTriggerMode::UnsupportedClause => false,
                         })
@@ -1136,7 +1155,7 @@ pub(crate) fn exercise_winner(
                             }
                             FutureTriggerMode::ExactDiscreteState => true,
                             FutureTriggerMode::FrozenTriggerStatus => {
-                                contract.state.conditional_put_active
+                                frozen_clause_active(contract, event).unwrap_or(true)
                             }
                             FutureTriggerMode::UnsupportedClause => false,
                         })
@@ -1212,39 +1231,151 @@ pub(crate) fn to_rolling_window_trigger(
     )
 }
 
-/// Eligible future closes for the scalar independent-hit mixture. Waivers
-/// reset the seed; cooldown closes still count toward rebuilding the window.
+/// Stable clause ownership, distinct from filtered historical-counter slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClauseOwner {
+    Call(usize),
+    Reset(usize),
+    Put(usize),
+}
+
+pub(crate) fn clause_owner(
+    contract: &ResolvedConvertibleBond,
+    event: &ResolvedEvent,
+) -> Result<ClauseOwner, CbPricingError> {
+    let index = |prefix: &str| {
+        event
+            .source_id
+            .strip_prefix(prefix)
+            .and_then(|s| s.split('-').next())
+            .and_then(|s| s.parse::<usize>().ok())
+    };
+    let owner = match event.kind {
+        EventKind::IssuerCall { .. } => index("issuer-call-").map(ClauseOwner::Call),
+        EventKind::HolderPut { .. } => index("holder-put-").map(ClauseOwner::Put),
+        EventKind::Reset { .. } => {
+            reset_rule_index(&contract.spec, &contract.calendar, event).map(ClauseOwner::Reset)
+        }
+        _ => None,
+    };
+    owner.ok_or_else(|| CbPricingError::InvalidRequest("missing stable clause owner".into()))
+}
+
+pub(crate) fn clause_counter_slot(
+    contract: &ResolvedConvertibleBond,
+    owner: ClauseOwner,
+) -> Result<usize, CbPricingError> {
+    let s = &contract.spec.spec;
+    let calls = s
+        .issuer_calls
+        .iter()
+        .filter(|x| x.trigger.is_some())
+        .count();
+    let resets = s.resets.iter().filter(|x| x.trigger.is_some()).count();
+    let slot = match owner {
+        ClauseOwner::Call(i) if s.issuer_calls.get(i).is_some_and(|x| x.trigger.is_some()) => Some(
+            s.issuer_calls[..i]
+                .iter()
+                .filter(|x| x.trigger.is_some())
+                .count(),
+        ),
+        ClauseOwner::Reset(i) if s.resets.get(i).is_some_and(|x| x.trigger.is_some()) => {
+            Some(calls + s.resets[..i].iter().filter(|x| x.trigger.is_some()).count())
+        }
+        ClauseOwner::Put(i) if s.holder_puts.get(i).is_some_and(|x| x.trigger.is_some()) => Some(
+            calls
+                + resets
+                + s.holder_puts[..i]
+                    .iter()
+                    .filter(|x| x.trigger.is_some())
+                    .count(),
+        ),
+        _ => None,
+    };
+    slot.ok_or_else(|| CbPricingError::InvalidRequest("invalid triggered clause owner".into()))
+}
+
+// An entirely absent historical tape is the explicit empty seed. A partial
+// owner tape is malformed, not a license to borrow another clause's history.
+pub(crate) fn owning_counter(
+    contract: &ResolvedConvertibleBond,
+    slot: usize,
+) -> Result<Option<&crate::state::TriggerCounterState>, CbPricingError> {
+    if contract.state.trigger_counters.is_empty() {
+        return Ok(None);
+    }
+    contract
+        .state
+        .trigger_counters
+        .get(slot)
+        .map(Some)
+        .ok_or_else(|| CbPricingError::InvalidRequest("missing owning trigger history".into()))
+}
+
+pub(crate) fn validate_clause_owners(
+    contract: &ResolvedConvertibleBond,
+) -> Result<(), CbPricingError> {
+    for event in &contract.event_book.events {
+        let trigger = match &event.kind {
+            EventKind::IssuerCall { trigger, .. }
+            | EventKind::HolderPut { trigger, .. }
+            | EventKind::Reset { trigger, .. } => trigger,
+            _ => continue,
+        };
+        if trigger.is_some() {
+            let owner = clause_owner(contract, event)?;
+            owning_counter(contract, clause_counter_slot(contract, owner)?)?;
+        }
+    }
+    Ok(())
+}
+pub(crate) fn frozen_clause_active(
+    contract: &ResolvedConvertibleBond,
+    event: &ResolvedEvent,
+) -> Result<bool, CbPricingError> {
+    let owner = clause_owner(contract, event)?;
+    let counter = owning_counter(contract, clause_counter_slot(contract, owner)?)?;
+    Ok(counter.map_or_else(
+        || match owner {
+            ClauseOwner::Call(_) => contract.state.soft_call_active,
+            ClauseOwner::Reset(_) => contract.state.reset_active,
+            ClauseOwner::Put(_) => contract.state.conditional_put_active,
+        },
+        |c| c.active,
+    ))
+}
+
+/// Scalar independent-hit approximation, using only the owning clause's history.
 pub(crate) fn trigger_observation_progress(
     contract: &ResolvedConvertibleBond,
+    owner: ClauseOwner,
     rule: &crate::contract::TriggerRule,
     date: Date,
-) -> (usize, bool) {
+) -> Result<(usize, bool), CbPricingError> {
+    clause_counter_slot(contract, owner)?;
     let spec = &contract.spec.spec;
-    let call = spec.issuer_calls.iter().find(|call| {
-        call.trigger.as_ref() == Some(rule) && date >= call.start_date && date <= call.end_date
-    });
-    let put = spec.holder_puts.iter().find(|put| {
-        put.trigger.as_ref() == Some(rule) && date >= put.start_date && date <= put.end_date
-    });
     let mut start = contract.valuation_date.add_days(1);
     let mut reset_seed = false;
-    if let Some(call) = call {
-        let eligible_start = call
-            .hard_protection_until
-            .map_or(call.start_date, |end| call.start_date.max(end.add_days(1)));
-        start = start.max(eligible_start);
-        if let Some(end) = call
-            .call_waivers
-            .iter()
-            .filter(|window| window.start_date <= date)
-            .map(|window| window.end_date)
-            .max()
-        {
-            start = start.max(end.add_days(1));
-            reset_seed |= end >= contract.valuation_date;
+    match owner {
+        ClauseOwner::Call(i) => {
+            let call = &spec.issuer_calls[i];
+            start = start.max(
+                call.hard_protection_until
+                    .map_or(call.start_date, |end| call.start_date.max(end.add_days(1))),
+            );
+            if let Some(end) = call
+                .call_waivers
+                .iter()
+                .filter(|w| w.start_date <= date)
+                .map(|w| w.end_date)
+                .max()
+            {
+                start = start.max(end.add_days(1));
+                reset_seed = end >= contract.valuation_date;
+            }
         }
-    } else if let Some(put) = put {
-        start = start.max(put.start_date);
+        ClauseOwner::Put(i) => start = start.max(spec.holder_puts[i].start_date),
+        ClauseOwner::Reset(_) => {}
     }
     let first = contract
         .future_exchange_dates
@@ -1252,12 +1383,13 @@ pub(crate) fn trigger_observation_progress(
     let end = contract
         .future_exchange_dates
         .partition_point(|day| *day <= date);
-    (end.saturating_sub(first).min(rule.window_days), reset_seed)
+    Ok((end.saturating_sub(first).min(rule.window_days), reset_seed))
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn trigger_event_probability_with_vol(
+pub(crate) fn trigger_event_probability_for_event(
     trigger: Option<&crate::contract::TriggerRule>,
+    event: &ResolvedEvent,
     contract: &ResolvedConvertibleBond,
     date: ql_time::Date,
     spot: f64,
@@ -1266,31 +1398,41 @@ pub(crate) fn trigger_event_probability_with_vol(
     sigma: f64,
     mode: FutureTriggerMode,
     max_trigger_states: usize,
-) -> f64 {
-    let Some(rule) = trigger else { return 1.0 };
-    if mode != FutureTriggerMode::ExactDiscreteState {
-        return if trigger_is_active(trigger, contract, spot, current_conversion_price, mode) {
-            1.0
-        } else {
-            0.0
-        };
+) -> Result<f64, CbPricingError> {
+    let Some(rule) = trigger else { return Ok(1.0) };
+    let owner = clause_owner(contract, event)?;
+    let slot = clause_counter_slot(contract, owner)?;
+    let counter = owning_counter(contract, slot)?;
+    if mode == FutureTriggerMode::FrozenTriggerStatus {
+        let active = counter.map_or_else(
+            || match owner {
+                ClauseOwner::Call(_) => contract.state.soft_call_active,
+                ClauseOwner::Reset(_) => contract.state.reset_active,
+                ClauseOwner::Put(_) => contract.state.conditional_put_active,
+            },
+            |c| c.active,
+        );
+        return Ok(f64::from(active));
     }
-    let Ok(space) = TriggerStateSpace::new(*rule, max_trigger_states) else {
-        return 0.0;
-    };
-    let counter = contract
-        .state
-        .trigger_counters
-        .iter()
-        .find(|counter| counter.rule == *rule);
-    let (elapsed, reset_seed) = trigger_observation_progress(contract, rule, date);
+    if mode != FutureTriggerMode::ExactDiscreteState {
+        return Ok(f64::from(trigger_is_active(
+            trigger,
+            contract,
+            spot,
+            current_conversion_price,
+            mode,
+        )));
+    }
+    let space = TriggerStateSpace::new(*rule, max_trigger_states)
+        .map_err(|e| CbPricingError::ResourceLimit(format!("trigger state space: {e}")))?;
+    let (elapsed, reset_seed) = trigger_observation_progress(contract, owner, rule, date)?;
     let state = if reset_seed {
         0
     } else {
         space.seed_state(counter)
     };
     if elapsed == 0 {
-        return f64::from(space.active(state));
+        return Ok(f64::from(space.active(state)));
     }
     let daily_prob = if sigma <= 1e-12 {
         f64::from(rule.qualifies(spot, current_conversion_price))
@@ -1322,14 +1464,48 @@ pub(crate) fn trigger_event_probability_with_vol(
         }
     }
     let min_new_ones = rule.required_days.saturating_sub(kept_ones);
-    if min_new_ones > elapsed {
+    Ok(if min_new_ones > elapsed {
         0.0
     } else {
         dp[min_new_ones..=elapsed]
             .iter()
             .sum::<f64>()
             .clamp(0.0, 1.0)
-    }
+    })
+}
+
+// Compatibility for the unmodified lattice backend. Its borrowed rule is an
+// event-book field: pointer identity locates the owner without equating rules.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trigger_event_probability_with_vol(
+    trigger: Option<&crate::contract::TriggerRule>,
+    contract: &ResolvedConvertibleBond,
+    date: Date,
+    spot: f64,
+    strike: f64,
+    carry: f64,
+    sigma: f64,
+    mode: FutureTriggerMode,
+    max_states: usize,
+) -> f64 {
+    let Some(rule) = trigger else { return 1.0 };
+    let event = contract.events_on(date).iter().find(|e| {
+        let candidate = match &e.kind {
+            EventKind::IssuerCall { trigger, .. }
+            | EventKind::HolderPut { trigger, .. }
+            | EventKind::Reset { trigger, .. } => trigger.as_ref(),
+            _ => None,
+        };
+        candidate.is_some_and(|r| std::ptr::eq(r, rule))
+    });
+    event
+        .and_then(|e| {
+            trigger_event_probability_for_event(
+                trigger, e, contract, date, spot, strike, carry, sigma, mode, max_states,
+            )
+            .ok()
+        })
+        .unwrap_or(f64::NAN)
 }
 
 /// Apply dilution only at payoff boundaries; contractual prices and trigger

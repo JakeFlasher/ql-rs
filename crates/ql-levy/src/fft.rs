@@ -177,8 +177,9 @@ pub(crate) fn validate_fft_inputs<T: Real>(
     Ok(())
 }
 
-/// Legacy strip API: use Lewis' half-moment integral when Carr-Madan damping
-/// cannot be certified. Invalid process/financial inputs still fail explicitly.
+/// Legacy strip API: use Lewis' half-moment integral when Carr-Madan is rejected.
+/// This fallback is not a certification of FFT accuracy. Invalid
+/// process/financial inputs still fail explicitly.
 #[allow(clippy::too_many_arguments)]
 pub fn carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
     model: &M,
@@ -339,6 +340,12 @@ pub(crate) fn try_carr_madan_on_grid<T: Real, M: LevyModel<T>>(
     let drift_beta = drift * beta;
     let df_r = (-rate * expiry).exp();
     let df_q = (-div_yield * expiry).exp();
+    let spot_df_q = spot * df_q;
+    if !spot_df_q.val().is_finite() || strikes.iter().any(|&k| !(k * df_r).val().is_finite()) {
+        return Err(QlError::InvalidArgument(
+            "non-finite discounted spot or strike",
+        ));
+    }
     let mut buf = vec![(T::zero(), T::zero()); n];
     for (j, slot) in buf.iter_mut().enumerate() {
         let v_f = j as f64 * eta;
@@ -373,41 +380,54 @@ pub(crate) fn try_carr_madan_on_grid<T: Real, M: LevyModel<T>>(
         radix2_fft_in_place(&mut buf);
     }
     let inv_pi = 1.0 / std::f64::consts::PI;
-    let grid_calls: Vec<T> = (0..n)
-        .map(|m| {
-            let km = -b + m as f64 * lambda;
-            buf[m].0 * T::from_f64((-alpha * km).exp() * inv_pi)
-        })
-        .collect();
-    if grid_calls.iter().any(|v| !v.val().is_finite()) {
-        return Err(QlError::InvalidArgument("non-finite Carr-Madan price grid"));
-    }
-    let spot_df_q = spot * df_q;
-    let prices: Vec<T> = strikes
+    // Only undamp requested stencils: unused extreme ordinates can overflow.
+    let grid_call = |m: usize| {
+        let km = -b + m as f64 * lambda;
+        buf[m].0 * T::from_f64((-alpha * km).exp() * inv_pi)
+    };
+    strikes
         .iter()
         .map(|&k| {
             let log_k = k.ln() - spot.ln();
             let u = (log_k + T::from_f64(b)) / T::from_f64(lambda);
             let idx = (u.val().floor() as isize).clamp(1, n as isize - 3) as usize;
             let t = u - T::from_f64(idx as f64);
-            let y0 = grid_calls[idx - 1];
-            let y1 = grid_calls[idx];
-            let y2 = grid_calls[idx + 1];
-            let y3 = grid_calls[idx + 2];
+            let y0 = grid_call(idx - 1);
+            let y1 = grid_call(idx);
+            let y2 = grid_call(idx + 1);
+            let y3 = grid_call(idx + 2);
             let c0 = y1;
             let c1 = (y2 - y0) * 0.5;
             let c2 = y0 - y1 * 2.5 + y2 * 2.0 - y3 * 0.5;
             let c3 = (y3 - y0) * 0.5 + (y1 - y2) * 1.5;
             let call = spot * (c0 + t * (c1 + t * (c2 + t * c3)));
-            if option_type.is_call() {
-                call
+            let strike_df_r = k * df_r;
+            let (price, lower, upper) = if option_type.is_call() {
+                (
+                    call,
+                    (spot_df_q - strike_df_r).val().max(0.0),
+                    spot_df_q.val(),
+                )
             } else {
-                call - spot_df_q + k * df_r
+                (
+                    call - spot_df_q + strike_df_r,
+                    (strike_df_r - spot_df_q).val().max(0.0),
+                    strike_df_r.val(),
+                )
+            };
+            // Admission, not an accuracy certificate. Never scale by the
+            // computed price, the undamping factor, or an unrelated payoff.
+            let tolerance = 1e-8 * upper.max(1.0);
+            if !price.val().is_finite()
+                || price.val() < lower - tolerance
+                || price.val() > upper + tolerance
+            {
+                Err(QlError::InvalidArgument(
+                    "Carr-Madan price violates no-arbitrage bounds",
+                ))
+            } else {
+                Ok(price)
             }
         })
-        .collect();
-    if prices.iter().any(|p| !p.val().is_finite()) {
-        return Err(QlError::InvalidArgument("non-finite Carr-Madan price"));
-    }
-    Ok(prices)
+        .collect()
 }
