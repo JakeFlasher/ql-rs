@@ -282,16 +282,6 @@ pub fn try_evaluate_zabr_smile<T: Real>(
     {
         return Err("invalid ZABR inputs");
     }
-    if p.alpha.val() == 0.0 {
-        if p.nu.val() != 0.0 {
-            return Err("ZABR zero-alpha stochastic-volatility expansion is singular");
-        }
-        return Ok(CheckedZabrSmileQuote {
-            normal_vol: T::zero(),
-            black_vol: None,
-            call_price: ql_vol::bachelier_price(forward, strike, T::zero(), expiry, T::one(), true),
-        });
-    }
     let (f, k, t, alpha) = (forward, strike, expiry, p.alpha);
     let beta = p.beta;
     let one_m_beta = T::one() - beta;
@@ -299,14 +289,31 @@ pub fn try_evaluate_zabr_smile<T: Real>(
     let log_fk = f.ln() - k.ln();
     let f_mid_beta = (f_mid.ln() * beta).exp();
     let f_mid_one_m_beta = f_mid / f_mid_beta;
-    let alpha_gm1 = (alpha.ln() * (p.gamma - T::one())).exp();
-    let alpha_gm2 = alpha_gm1 / alpha;
 
     // Exact CEV distance and divided difference, smooth at beta=1 and F=K.
     let u = one_m_beta * log_fk * 0.5;
     let sinh_over_u = sinhc(u);
     let log_sinhc = sinhc(log_fk * 0.5);
     let i_cev = f_mid_one_m_beta * log_fk * sinh_over_u;
+    let f_m_over_i = f_mid_beta * log_sinhc / sinh_over_u;
+    if alpha.val() == 0.0 {
+        if p.nu.val() != 0.0 {
+            return Err("ZABR zero-alpha stochastic-volatility expansion is singular");
+        }
+        // Right alpha derivative of the deterministic CEV limit, including
+        // mixed derivatives of its smooth divided-difference factor.
+        let normal_vol = alpha * f_m_over_i;
+        if !normal_vol.val().is_finite() {
+            return Err("invalid ZABR normal-volatility expansion");
+        }
+        return Ok(CheckedZabrSmileQuote {
+            normal_vol,
+            black_vol: None,
+            call_price: ql_vol::bachelier_price(f, k, normal_vol, t, T::one(), true),
+        });
+    }
+    let alpha_gm1 = (alpha.ln() * (p.gamma - T::one())).exp();
+    let alpha_gm2 = alpha_gm1 / alpha;
 
     let y = alpha_gm2 * i_cev;
     let nu_tilde = (T::from_f64(2.0) - p.gamma) * p.nu * alpha_gm1;
@@ -319,7 +326,6 @@ pub fn try_evaluate_zabr_smile<T: Real>(
         z / x_z
     };
 
-    let f_m_over_i = f_mid_beta * log_sinhc / sinh_over_u;
     let sig_atm_n = alpha * f_mid_beta;
     let time_corr = T::one()
         + (beta * (beta - T::from_f64(2.0)) * sig_atm_n * sig_atm_n / (f_mid * f_mid * 24.0)

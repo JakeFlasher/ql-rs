@@ -305,14 +305,6 @@ fn apply_two_factor_event_projection(
 ) -> Result<(), CbPricingError> {
     crate::resolve::validate_clause_owners(contract)?;
     let diluted = |ratio: f64| diluted_conversion_ratio(ratio, config.dilution.as_ref());
-    let market_dividend_amount = date.map_or(0.0, |event_date| {
-        market
-            .dividends
-            .iter()
-            .filter(|dividend| dividend.date == event_date)
-            .map(|dividend| dividend.amount)
-            .sum::<f64>()
-    });
     let date_events = date.map_or(&[][..], |event_date| contract.events_on(event_date));
     let coupon = crate::resolve::common_due_cash(contract, date_events);
     let mandatory = date_events
@@ -326,23 +318,18 @@ fn apply_two_factor_event_projection(
     let ratio_before = terms_before.1;
     let current_conversion_price_after = terms_after.0;
     let current_conversion_price_before = terms_before.0;
-    let remap = !terminal && date.is_some_and(|d| d > contract.valuation_date);
-    let conversion_ratio = if remap
-        && date_events
-            .iter()
-            .any(|e| continuation_action(&e.kind).is_some())
-    {
-        diluted(ratio_before)
-    } else {
-        diluted_ratio_after
-    };
+    let conversion_ratio = diluted_ratio_after;
     let carry_rate_for_slice = |rf_slice: f64| rf_slice - borrow;
     for (r, (values_r, bond_r)) in values.iter_mut().zip(bond_values.iter_mut()).enumerate() {
         let rf_slice = rf + grid[r];
         let base_sigma = slice_sigmas.map_or(base_sigma, |sigmas| sigmas[r]);
         let carry_rate = carry_rate_for_slice(rf_slice);
         for i in 0..spots.len() {
-            let spot_i = spots[i];
+            let spot_i = if terminal {
+                terminal_spot(contract, market, date, spots[i])
+            } else {
+                spots[i]
+            };
             let sigma_i = if config.use_volatility_smile && market.equity_smile.is_some() {
                 market.local_smile_volatility(spot_i, base_sigma)
             } else {
@@ -471,35 +458,7 @@ fn apply_two_factor_event_projection(
                         value = recovery_cash;
                         bond = recovery_cash;
                     }
-                    EventKind::Dividend => {
-                        if conversion_available {
-                            let amount = if terminal {
-                                event.cash_amount
-                            } else {
-                                market_dividend_amount.max(event.cash_amount)
-                            };
-                            let transformed = diluted_ratio_after * (spot_i - amount).max(0.0);
-                            if transformed > value {
-                                value = smooth_max(value, transformed, 1e-5);
-                                bond = 0.0;
-                            }
-                        }
-                    }
-                    EventKind::CorporateAction(action) => {
-                        let (adjusted_spot, adjusted_ratio) = adjusted_equity_terms(
-                            &contract.spec,
-                            current_conversion_price_before,
-                            ratio_before,
-                            spot_i,
-                            action,
-                        );
-                        let transformed =
-                            diluted(adjusted_ratio) * adjusted_spot + event.cash_amount;
-                        if conversion_available && transformed > value {
-                            value = smooth_max(value, transformed, 1e-5);
-                            bond = 0.0;
-                        }
-                    }
+                    EventKind::Dividend | EventKind::CorporateAction(_) => {}
                     EventKind::Reset { price, trigger, .. } => {
                         if conversion_available && *price > 0.0 {
                             let activation = trigger_event_probability_for_event(
@@ -543,11 +502,7 @@ fn apply_two_factor_event_projection(
                         }
                     }
                     EventKind::MandatoryConversion => {
-                        let settlement_spot = if terminal {
-                            terminal_spot(contract, market, date, spot_i)
-                        } else {
-                            spot_i
-                        };
+                        let settlement_spot = spot_i;
                         value = config.mandatory_terms.as_ref().map_or(
                             diluted_ratio_after * settlement_spot,
                             |terms| {
@@ -561,19 +516,6 @@ fn apply_two_factor_event_projection(
                         );
                         bond = 0.0;
                     }
-                }
-            }
-            if terminal
-                && config.mandatory_terms.is_none()
-                && conversion_available
-                && !date_events
-                    .iter()
-                    .any(|e| matches!(e.kind, EventKind::MandatoryConversion | EventKind::Default))
-            {
-                let conversion = diluted(ratio_before) * spot_i;
-                if conversion > value {
-                    value = conversion;
-                    bond = 0.0;
                 }
             }
             if !terminal && !mandatory && config.mandatory_terms.is_none() && conversion_available {
@@ -820,10 +762,10 @@ fn two_factor_core_price(
     let mut rhs = vec![0.0; m];
     let mut scratch_c = vec![0.0; m];
     let mut scratch_d = vec![0.0; m];
-    let mut spot_result = vec![0.0; m];
-    let mut bond_result = vec![0.0; m];
     let mut jump_values = vec![0.0; m];
     let mut jump_bonds = vec![0.0; m];
+    let mut spot_result = vec![0.0; m];
+    let mut bond_result = vec![0.0; m];
     let mid = m / 2;
     let inv_dx = 1.0 / dx;
     let inv_2dx = 0.5 * inv_dx;
@@ -1049,14 +991,7 @@ fn two_factor_core_price(
                     .sum::<f64>();
             }
         }
-        if left_time > 0.0
-            && let Some(date) = date
-        {
-            for (values, bonds) in next_values.iter_mut().zip(&mut next_bonds) {
-                apply_corporate_action_jumps(contract, date, &spots, values, bonds);
-            }
-        }
-        if left_time > 0.0 && div_amount > 0.0 {
+        if left_time > 0.0 && date.is_none() && div_amount > 0.0 {
             for r in 0..nr {
                 apply_ex_dividend_jump(
                     &mut next_values[r],
@@ -1088,6 +1023,30 @@ fn two_factor_core_price(
             false,
             FutureTriggerMode::ImpliedBarrierApproximation,
         )?;
+        if let Some(date) = date.filter(|_| left_time > 0.0) {
+            if !contract
+                .events_on(date)
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::Default))
+            {
+                for action in crate::resolve::passive_actions_on(contract, market, date)
+                    .iter()
+                    .rev()
+                {
+                    let cash = contract
+                        .events_on(date)
+                        .iter()
+                        .find(|e| {
+                            e.source_id == action.source_id()
+                                && matches!(e.kind, EventKind::CorporateAction(_))
+                        })
+                        .map_or(0.0, |e| e.cash_amount);
+                    for (v, b) in next_values.iter_mut().zip(&mut next_bonds) {
+                        apply_corporate_action_jump(action, cash, &spots, v, b);
+                    }
+                }
+            }
+        }
         values = next_values;
         bond_values = next_bonds;
         next_values = vec![vec![0.0; m]; nr];
@@ -2529,19 +2488,20 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
         let terminal_hazard = market.hazard_rate(maturity).max(0.0);
         let has_exercise_event = terminal_events.iter().any(|event| event.kind.is_exercise());
         for i in 0..m {
-            let base_s = node_base_sigma(maturity, spots[i]);
+            let spot = terminal_spot(contract, market, terminal_date, spots[i]);
+            let base_s = node_base_sigma(maturity, spot);
             let local_sigma = config
                 .jdcev
-                .map_or(base_s, |params| params.local_volatility(spots[i], base_s));
+                .map_or(base_s, |params| params.local_volatility(spot, base_s));
             let local_hazard = config.jdcev.map_or(terminal_hazard, |params| {
-                params.local_hazard(spots[i], terminal_hazard)
+                params.local_hazard(spot, terminal_hazard)
             });
             let carry_rate = terminal_rf - terminal_borrow;
             let winner = if has_exercise_event {
                 exercise_winner(
                     contract,
                     date,
-                    spots[i],
+                    spot,
                     current_conversion_price_after,
                     config.future_trigger_mode,
                 )
@@ -2565,16 +2525,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                 }
                 match &event.kind {
                     EventKind::Coupon | EventKind::Redemption => {}
-                    EventKind::Dividend => {
-                        if conversion_available {
-                            let transformed =
-                                diluted_ratio_after * (spots[i] - event.cash_amount).max(0.0);
-                            if transformed > value {
-                                value = smooth_max(value, transformed, config.smoothing_width);
-                                bond = 0.0;
-                            }
-                        }
-                    }
+                    EventKind::Dividend => {}
                     EventKind::IssuerCall {
                         price,
                         notice_days,
@@ -2586,7 +2537,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                             *notice_days,
                             conversion_available,
                             diluted_ratio_after,
-                            spots[i],
+                            spot,
                             terminal_rf,
                             terminal_borrow,
                             local_hazard,
@@ -2597,7 +2548,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                             event,
                             contract,
                             date,
-                            spots[i],
+                            spot,
                             current_conversion_price_after,
                             carry_rate,
                             local_sigma,
@@ -2608,7 +2559,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                             value,
                             bond,
                             conversion_available,
-                            diluted_ratio_after * spots[i],
+                            diluted_ratio_after * spot,
                             *price,
                             *notice_days,
                             effective_call,
@@ -2640,7 +2591,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                             event,
                             contract,
                             date,
-                            spots[i],
+                            spot,
                             current_conversion_price_after,
                             carry_rate,
                             local_sigma,
@@ -2667,41 +2618,26 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                     }
                     EventKind::MandatoryConversion => {
                         value = config.mandatory_terms.as_ref().map_or(
-                            diluted_ratio_after
-                                * terminal_spot(contract, market, terminal_date, spots[i]),
+                            diluted_ratio_after * spot,
                             |terms| {
                                 terms.mandatory_payoff(
                                     contract.state.outstanding_principal,
                                     ratio_after,
-                                    spots[i],
+                                    spot,
                                     config.dilution.as_ref(),
                                 )
                             },
                         );
                         bond = 0.0;
                     }
-                    EventKind::CorporateAction(action) => {
-                        let (adjusted_spot, adjusted_ratio) = adjusted_equity_terms(
-                            &contract.spec,
-                            current_conversion_price_before,
-                            ratio_before,
-                            spots[i],
-                            action,
-                        );
-                        let transformed =
-                            diluted(adjusted_ratio) * adjusted_spot + event.cash_amount;
-                        if conversion_available && transformed > value {
-                            value = smooth_max(value, transformed, config.smoothing_width);
-                            bond = 0.0;
-                        }
-                    }
+                    EventKind::CorporateAction(_) => {}
                     EventKind::Reset { price, trigger, .. } if *price > 0.0 => {
                         let activation = trigger_event_probability_for_event(
                             trigger.as_ref(),
                             event,
                             contract,
                             date,
-                            spots[i],
+                            spot,
                             current_conversion_price_before,
                             carry_rate,
                             local_sigma,
@@ -2711,7 +2647,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                         if conversion_available && activation > 0.0 {
                             let transformed =
                                 diluted(ratio_before * (current_conversion_price_before / *price))
-                                    * spots[i];
+                                    * spot;
                             if transformed > value {
                                 let reset_val =
                                     smooth_max(value, transformed, config.smoothing_width);
@@ -2727,7 +2663,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                             Some(rule) => rule.additional_ratio(remaining_years)?,
                             None => 0.0,
                         };
-                        let transformed = diluted(ratio_after + additional_ratio) * spots[i]
+                        let transformed = diluted(ratio_after + additional_ratio) * spot
                             + event.cash_amount.max(0.0);
                         if conversion_available && transformed > value {
                             value = smooth_max(value, transformed, config.smoothing_width);
@@ -2739,24 +2675,6 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
             }
             values[i] = (value + terminal_coupon).max(0.0);
             bond_values[i] = (bond + terminal_coupon).clamp(0.0, values[i]);
-        }
-    }
-    if config.mandatory_terms.is_none()
-        && terminal_conversion_allowed
-        && !explicit_mandatory_conversion
-        && !terminal_date.is_some_and(|d| {
-            contract
-                .events_on(d)
-                .iter()
-                .any(|e| matches!(e.kind, EventKind::Default))
-        })
-    {
-        let before_ratio = diluted(conversion_terms_at(contract, terminal_date, false).1);
-        for i in 0..m {
-            if before_ratio * spots[i] + terminal_coupon > values[i] {
-                values[i] = before_ratio * spots[i] + terminal_coupon;
-                bond_values[i] = terminal_coupon;
-            }
         }
     }
     let mut ift_model = ift::Model::<N>::new(
@@ -2828,8 +2746,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
     let mut scratch_d = vec![0.0; m];
     let mut next = vec![0.0; m];
     let mut next_bond = vec![0.0; m];
-    let mut jump_values = vec![0.0; m];
-    let mut jump_bonds = vec![0.0; m];
+
     for substep in substeps.iter().rev() {
         let left_time = substep.left;
         let right_time = substep.right;
@@ -3057,83 +2974,29 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
             bond_values.copy_from_slice(&next_bond);
             continue;
         }
-        let (market_dividend_amount, market_time_dividend_amount, has_market_entry) =
-            market.dividends.iter().fold(
-                (0.0, 0.0, false),
-                |(date_amount, time_amount, has_entry), dividend| {
-                    let matches_date = date.is_some_and(|event_date| dividend.date == event_date);
-                    let dividend_time = (dividend.date - contract.valuation_date) as f64 / 365.0;
-                    let matches_time = dividend_time == left_time;
-                    (
-                        date_amount + if matches_date { dividend.amount } else { 0.0 },
-                        time_amount + if matches_time { dividend.amount } else { 0.0 },
-                        has_entry || matches_date,
-                    )
-                },
-            );
-        let mut div_amount = market_time_dividend_amount;
-        if let Some(event_date) = date
-            && !has_market_entry
-        {
-            div_amount += contract
-                .events_on(event_date)
-                .iter()
-                .filter_map(|event| match event.kind {
-                    EventKind::Dividend => Some(event.cash_amount),
-                    _ => None,
-                })
-                .sum::<f64>();
-        }
         let terms_before = conversion_terms_at(contract, Some(conversion_date), date.is_none());
         let ratio_before = terms_before.1;
         let current_conversion_price_before = terms_before.0;
         let current_conversion_price_after = terms_after.0;
         let conversion_available =
             contract.conversion_is_available(conversion_eligibility_date(contract, left_time));
-        let events = date
-            .map(|event_date| contract.events_on(event_date))
-            .unwrap_or(&[]);
-        let remap = left_time > 0.0;
-        if remap {
-            for event in events.iter().rev() {
-                if let Some(action) = continuation_action(&event.kind) {
-                    if let Some(tangents) = tangents.as_mut() {
-                        tangents
-                            .corporate_action_jump(&ift_model, &spots, action, &next, &next_bond);
-                    }
-                    apply_corporate_action_jump(
-                        action,
-                        event.cash_amount,
-                        &spots,
-                        &mut next,
-                        &mut next_bond,
-                    );
-                }
-            }
-        }
-        if left_time > 0.0 && div_amount > 0.0 {
-            if let Some(tangents) = tangents.as_mut() {
-                tangents.jump(&ift_model, &spots, div_amount, &next, &next_bond);
-            }
-            apply_ex_dividend_jump(
-                &mut next,
-                &mut next_bond,
-                &mut jump_values,
-                &mut jump_bonds,
-                &spots,
-                div_amount,
-            );
-        }
-        // This grid is now pre-event: voluntary conversion uses pre-event terms.
-        let conversion_ratio = if remap
-            && events
-                .iter()
-                .any(|e| continuation_action(&e.kind).is_some())
+        let events = date.map(|d| contract.events_on(d)).unwrap_or(&[]);
+        let action_date = contract
+            .valuation_date
+            .add_days((left_time * 365.0).round() as i32);
+        let actions = if left_time > 0.0
+            && (action_date - contract.valuation_date) as f64 / 365.0 == left_time
         {
-            diluted(ratio_before)
+            crate::resolve::passive_actions_on(contract, market, action_date)
         } else {
-            diluted_ratio_after
+            Vec::new()
         };
+        // A market-only dividend knot retains the legacy pre-dividend
+        // election side; resolved contractual closes use post-action exercise.
+        let market_only_exercise = date.is_none() && !actions.is_empty();
+        let pre_action_available = market_only_exercise && conversion_available;
+        let conversion_available = conversion_available && !market_only_exercise;
+        let conversion_ratio = diluted_ratio_after;
         if let Some(tangents) = tangents.as_mut() {
             tangents.project(
                 &ift_model,
@@ -3146,7 +3009,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                 rf,
                 borrow,
                 hazard,
-                market_dividend_amount,
+                0.0,
             )?;
         }
         let has_exercise_event = events.iter().any(|event| event.kind.is_exercise());
@@ -3281,31 +3144,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                         value = recovery_cash;
                         bond = recovery_cash;
                     }
-                    EventKind::Dividend => {
-                        if conversion_available {
-                            let amount = market_dividend_amount.max(event.cash_amount);
-                            let transformed = diluted_ratio_after * (spots[i] - amount).max(0.0);
-                            if transformed > value {
-                                value = smooth_max(value, transformed, config.smoothing_width);
-                                bond = 0.0;
-                            }
-                        }
-                    }
-                    EventKind::CorporateAction(action) => {
-                        let (adjusted_spot, adjusted_ratio) = adjusted_equity_terms(
-                            &contract.spec,
-                            current_conversion_price_before,
-                            ratio_before,
-                            spots[i],
-                            action,
-                        );
-                        let transformed =
-                            diluted(adjusted_ratio) * adjusted_spot + event.cash_amount;
-                        if conversion_available && transformed > value {
-                            value = smooth_max(value, transformed, config.smoothing_width);
-                            bond = 0.0;
-                        }
-                    }
+                    EventKind::Dividend | EventKind::CorporateAction(_) => {}
                     EventKind::Reset { price, trigger, .. } => {
                         if conversion_available && *price > 0.0 {
                             let activation = trigger_event_probability_for_event(
@@ -3418,13 +3257,48 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
             next[i] = (value + coupon).max(0.0);
             next_bond[i] = (bond + coupon).clamp(0.0, next[i]);
         }
+        if !events.iter().any(|e| matches!(e.kind, EventKind::Default)) {
+            for action in actions.iter().rev() {
+                if let Some(tangents) = tangents.as_mut() {
+                    tangents.corporate_action_jump(&ift_model, &spots, action, &next, &next_bond);
+                }
+                let cash = events
+                    .iter()
+                    .find(|e| {
+                        e.source_id == action.source_id()
+                            && matches!(e.kind, EventKind::CorporateAction(_))
+                    })
+                    .map_or(0.0, |e| e.cash_amount);
+                apply_corporate_action_jump(action, cash, &spots, &mut next, &mut next_bond);
+            }
+        }
+        if pre_action_available {
+            if let Some(tangents) = tangents.as_mut() {
+                tangents.project(
+                    &ift_model,
+                    &spots,
+                    &next,
+                    &next_bond,
+                    None,
+                    conversion_date,
+                    true,
+                    rf,
+                    borrow,
+                    hazard,
+                    0.0,
+                )?;
+            }
+            for i in 0..m {
+                let conversion = conversion_ratio * spots[i];
+                if conversion > next[i] {
+                    next_bond[i] = 0.0;
+                }
+                next[i] = smooth_max(next[i], conversion, config.smoothing_width);
+            }
+        }
         if let Some(boundary) = &mut affine_boundary_state {
             boundary.add_cash(coupon);
-            let remapped = left_time > 0.0
-                && (div_amount > 0.0
-                    || events
-                        .iter()
-                        .any(|e| continuation_action(&e.kind).is_some()));
+            let remapped = !actions.is_empty();
             for side in 0..2 {
                 let i = if side == 0 { 0 } else { m - 1 };
                 let (v, b) = boundary.edge(side != 0);
@@ -4011,28 +3885,10 @@ fn terminal_spot<T: Real>(
     let Some(date) = date else {
         return spot;
     };
-    for event in contract.events_on(date) {
-        if let Some(action) = continuation_action(&event.kind) {
-            spot = corporate_action_spot(spot, action);
-        }
+    for action in crate::resolve::passive_actions_on(contract, market, date) {
+        spot = corporate_action_spot(spot, &action);
     }
-    let market_cash: f64 = market
-        .dividends
-        .iter()
-        .filter(|d| d.date == date)
-        .map(|d| d.amount)
-        .sum();
-    let cash = if market.dividends.iter().any(|d| d.date == date) {
-        market_cash
-    } else {
-        contract
-            .events_on(date)
-            .iter()
-            .filter(|e| matches!(e.kind, EventKind::Dividend))
-            .map(|e| e.cash_amount)
-            .sum()
-    };
-    (spot - T::from_f64(cash)).max_val(T::zero())
+    spot
 }
 
 pub(crate) fn apply_ex_dividend_jump(
@@ -4860,14 +4716,7 @@ fn heston_core_price(
                     .sum::<f64>();
             }
         }
-        if left_time > 0.0
-            && let Some(date) = date
-        {
-            for (values, bonds) in next_values.iter_mut().zip(&mut next_bonds) {
-                apply_corporate_action_jumps(contract, date, &spots, values, bonds);
-            }
-        }
-        if left_time > 0.0 && dividend_amount > 0.0 {
+        if left_time > 0.0 && date.is_none() && dividend_amount > 0.0 {
             for variance_index in 0..states {
                 apply_ex_dividend_jump(
                     &mut next_values[variance_index],
@@ -4904,6 +4753,30 @@ fn heston_core_price(
             false,
             config.future_trigger_mode,
         )?;
+        if let Some(date) = date.filter(|_| left_time > 0.0) {
+            if !contract
+                .events_on(date)
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::Default))
+            {
+                for action in crate::resolve::passive_actions_on(contract, market, date)
+                    .iter()
+                    .rev()
+                {
+                    let cash = contract
+                        .events_on(date)
+                        .iter()
+                        .find(|e| {
+                            e.source_id == action.source_id()
+                                && matches!(e.kind, EventKind::CorporateAction(_))
+                        })
+                        .map_or(0.0, |e| e.cash_amount);
+                    for (v, b) in next_values.iter_mut().zip(&mut next_bonds) {
+                        apply_corporate_action_jump(action, cash, &spots, v, b);
+                    }
+                }
+            }
+        }
         values = next_values;
         bond_values = next_bonds;
         next_values = vec![vec![0.0; m]; states];

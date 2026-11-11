@@ -4210,3 +4210,40 @@ fn generic_oas_rejects_unrepresentable_time_and_state_prices() {
     assert_eq!(price_callable_tree_generic(&s, 0.0), (0.0, 0.0));
     assert!(try_analyze_callable_bond_oas_ad(&s).is_err());
 }
+
+#[test]
+fn callable_black_maturity_exercise_includes_only_residual_principal() {
+    for coupon_rate in [0.0, 0.1] {
+        for rate in [-0.02_f64, 0.0, 0.03] {
+            for (is_call, strike) in [(true, 90.0), (false, 110.0)] {
+                let mut bond = CallableFixedRateBond {
+                    face_amount: 100.0,
+                    coupon_rate,
+                    coupon_times: if coupon_rate == 0.0 {
+                        vec![]
+                    } else {
+                        vec![0.5, 1.0]
+                    },
+                    maturity: 1.0,
+                    schedule: vec![BondCallability {
+                        exercise_time: 1.0,
+                        clean_strike: strike,
+                        is_call,
+                    }],
+                };
+                let expected = strike * (-rate).exp()
+                    + 50.0 * coupon_rate * ((-0.5 * rate).exp() + (-rate).exp());
+                let black = bond.black_callable_bond_price(rate, 0.2);
+                let tree = bond.tree_callable_bond_price(rate, 0.0, 0.0, 40);
+                assert!((black - expected).abs() < 1e-12);
+                assert!((tree - expected).abs() < 1e-11);
+                // The clean forward approaches redemption from before maturity;
+                // admitted roundoff after maturity must not create negative tenor.
+                for time in [1.0 - 1e-8, 1.0 + 5e-13] {
+                    bond.schedule[0].exercise_time = time;
+                    assert!((bond.black_callable_bond_price(rate, 0.2) - expected).abs() < 2e-7);
+                }
+            }
+        }
+    }
+}

@@ -1417,10 +1417,18 @@ fn solve_joint_lm(
             converged = true;
             break;
         }
+        // Huber's saturated score has zero local curvature. IRLS weights
+        // overstate that curvature and can stall when opposite outliers cancel.
+        let (a, b, c, _, _) = assemble_normal_equations(
+            &jacobian,
+            &evaluation.curvature_weights,
+            &evaluation.residuals,
+        );
+        let curvature = [a + settings.prior_weight, b, c + settings.prior_weight];
         let damped = [
-            h[0] + damping * h[0].max(1e-6),
-            h[1],
-            h[2] + damping * h[2].max(1e-6),
+            curvature[0] + damping * h[0].max(1e-6),
+            curvature[1],
+            curvature[2] + damping * h[2].max(1e-6),
         ];
         iterations = iteration + 1;
         if let Some(step) = solve_two(damped, [-g[0], -g[1]], active) {
@@ -2334,46 +2342,109 @@ fn jump_fit_market(
     Ok((model, market))
 }
 
-/// Column-pivoted, twice-reorthogonalized QR of the scaled DATA Jacobian.
-fn jump_data_rank(rows: &[Vec<f64>], tolerance: f64) -> (usize, f64) {
-    let n = rows.first().map_or(0, Vec::len);
-    let mut cols: Vec<Vec<f64>> = (0..n)
-        .map(|j| rows.iter().map(|r| r[j]).collect())
-        .collect();
-    let norm = |v: &[f64]| ordered_sum(v.iter().map(|x| x * x)).sqrt();
-    let mut diagonals = Vec::new();
-    for k in 0..n {
-        let pivot = (k..n)
-            .max_by(|&a, &b| norm(&cols[a]).total_cmp(&norm(&cols[b])))
-            .unwrap();
-        cols.swap(k, pivot);
-        let d = norm(&cols[k]);
-        let first = diagonals.first().copied().unwrap_or(d);
-        if d <= tolerance * first.max(1e-14) {
-            break;
-        }
-        diagonals.push(d);
-        for v in &mut cols[k] {
-            *v /= d;
-        }
-        for j in k + 1..n {
-            for _ in 0..2 {
-                let dot = ordered_sum(cols[k].iter().zip(&cols[j]).map(|(x, y)| x * y));
-                for i in 0..rows.len() {
-                    cols[j][i] -= dot * cols[k][i];
+/// Deterministic one-sided Jacobi SVD; never forms the normal matrix.
+struct DataSvd {
+    singular: Vec<f64>,
+    left: Vec<Vec<f64>>,
+    right: Vec<Vec<f64>>,
+}
+impl DataSvd {
+    fn new(rows: &[Vec<f64>]) -> Self {
+        let n = rows.first().map_or(0, Vec::len);
+        let scale = rows.iter().flatten().map(|x| x.abs()).fold(0.0, f64::max);
+        let mut columns: Vec<Vec<f64>> = (0..n)
+            .map(|j| {
+                rows.iter()
+                    .map(|r| if scale > 0.0 { r[j] / scale } else { 0.0 })
+                    .collect()
+            })
+            .collect();
+        let mut right: Vec<Vec<f64>> = (0..n)
+            .map(|j| (0..n).map(|i| f64::from(i == j)).collect())
+            .collect();
+        for _ in 0..128 {
+            let mut changed = false;
+            for p in 0..n {
+                for q in p + 1..n {
+                    let dot =
+                        |a: &[f64], b: &[f64]| ordered_sum(a.iter().zip(b).map(|(x, y)| x * y));
+                    let a = dot(&columns[p], &columns[p]);
+                    let b = dot(&columns[q], &columns[q]);
+                    let c = dot(&columns[p], &columns[q]);
+                    if c.abs() <= 8.0 * f64::EPSILON * a.sqrt() * b.sqrt() || c == 0.0 {
+                        continue;
+                    }
+                    let zeta = (b - a) / (2.0 * c);
+                    let t = zeta.signum() / (zeta.abs() + zeta.hypot(1.0));
+                    let t = if zeta == 0.0 { 1.0 } else { t };
+                    let cos = 1.0 / t.hypot(1.0);
+                    let sin = cos * t;
+                    for i in 0..rows.len() {
+                        let (x, y) = (columns[p][i], columns[q][i]);
+                        columns[p][i] = cos * x - sin * y;
+                        columns[q][i] = sin * x + cos * y;
+                    }
+                    for i in 0..n {
+                        let (x, y) = (right[p][i], right[q][i]);
+                        right[p][i] = cos * x - sin * y;
+                        right[q][i] = sin * x + cos * y;
+                    }
+                    changed = true;
                 }
             }
+            if !changed {
+                break;
+            }
+        }
+        let norms: Vec<f64> = columns
+            .iter()
+            .map(|c| c.iter().fold(0.0_f64, |a, x| a.hypot(*x)))
+            .collect();
+        let mut order: Vec<_> = (0..n).collect();
+        order.sort_by(|&i, &j| norms[j].total_cmp(&norms[i]).then(i.cmp(&j)));
+        Self {
+            singular: order.iter().map(|&j| norms[j] * scale).collect(),
+            left: order
+                .iter()
+                .map(|&j| {
+                    columns[j]
+                        .iter()
+                        .map(|x| if norms[j] > 0.0 { x / norms[j] } else { 0.0 })
+                        .collect()
+                })
+                .collect(),
+            right: order.iter().map(|&j| right[j].clone()).collect(),
         }
     }
-    let rank = diagonals.len();
-    (
-        rank,
-        if rank < n || rank == 0 {
+    fn rank(&self, tolerance: f64) -> usize {
+        let largest = self.singular.first().copied().unwrap_or(0.0);
+        self.singular
+            .iter()
+            .filter(|s| **s > tolerance * largest && **s > 0.0)
+            .count()
+    }
+    fn condition(&self, tolerance: f64) -> f64 {
+        if self.singular.is_empty() || self.rank(tolerance) < self.singular.len() {
             f64::INFINITY
         } else {
-            diagonals[0] / diagonals[rank - 1]
-        },
-    )
+            self.singular[0] / self.singular[self.singular.len() - 1]
+        }
+    }
+    fn solve(&self, rhs: &[f64], tolerance: f64) -> Vec<f64> {
+        let mut x = vec![0.0; self.singular.len()];
+        for j in 0..self.rank(tolerance) {
+            let coefficient =
+                ordered_sum(self.left[j].iter().zip(rhs).map(|(u, b)| u * b)) / self.singular[j];
+            for (i, value) in x.iter_mut().enumerate() {
+                *value += self.right[j][i] * coefficient;
+            }
+        }
+        x
+    }
+}
+fn jump_data_rank(rows: &[Vec<f64>], tolerance: f64) -> (usize, f64) {
+    let svd = DataSvd::new(rows);
+    (svd.rank(tolerance), svd.condition(tolerance))
 }
 fn jump_linear_solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
     let n = b.len();
@@ -2914,5 +2985,1127 @@ pub fn calibrate_cb_jump_panel_joint(
         primal_solves: solves + validation_solves,
         validation_solves,
         refinement_price_changes: changes,
+    })
+}
+
+pub use crate::pide::DeliverySpreads;
+use crate::pide::{
+    ConversionDeliveryPolicy, DeliveryClauseConfig, DeliveryDirection, PendingDefaultSettlement,
+    ResolvedConversionDelivery, prepared_delivery_value,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryFitParameter {
+    Market(JumpRiskParameter),
+    PendingRecovery,
+    DeliveryBorrow,
+    LiquidityOas,
+}
+impl DeliveryFitParameter {
+    fn direction(self) -> DeliveryDirection {
+        match self {
+            Self::Market(p) => DeliveryDirection::Market(p),
+            Self::PendingRecovery => DeliveryDirection::PendingRecovery,
+            Self::DeliveryBorrow => DeliveryDirection::PendingBorrowShift,
+            Self::LiquidityOas => DeliveryDirection::LiquidityOas,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct DeliveryParameterLoading {
+    pub column: usize,
+    pub parameter: DeliveryFitParameter,
+    pub coefficient: f64,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum DeliveryPanelClaim<'a> {
+    LiveConvertible,
+    FrozenDelivery(&'a ResolvedConversionDelivery),
+}
+#[derive(Clone, Copy, Debug)]
+pub enum DeliveryFitQuote {
+    Bond {
+        quote: CalibrationQuote,
+        scale: f64,
+    },
+    CashPerPosition {
+        target: f64,
+        weight: f64,
+        scale: f64,
+    },
+}
+impl DeliveryFitQuote {
+    fn data(self) -> (f64, f64, f64) {
+        match self {
+            Self::Bond { quote, scale } => (quote.target, quote.weight, scale),
+            Self::CashPerPosition {
+                target,
+                weight,
+                scale,
+            } => (target, weight, scale),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct DeliveryOasReference<'a> {
+    pub market: &'a ConvertibleMarketSnapshot,
+    pub jumps: Option<CcbJumpModel>,
+    pub spreads: DeliverySpreads,
+    pub bracket: (f64, f64),
+}
+#[derive(Clone, Copy, Debug)]
+pub struct CbDeliveryPanelRow<'a> {
+    pub contract: &'a ResolvedConvertibleBond,
+    pub market: &'a ConvertibleMarketSnapshot,
+    pub jumps: Option<CcbJumpModel>,
+    pub delivery: &'a ConversionDeliveryPolicy,
+    pub clauses: &'a DeliveryClauseConfig,
+    pub claim: DeliveryPanelClaim<'a>,
+    pub quote: DeliveryFitQuote,
+    pub spreads: DeliverySpreads,
+    pub loadings: &'a [DeliveryParameterLoading],
+    pub oas_reference: Option<DeliveryOasReference<'a>>,
+}
+#[derive(Clone, Debug)]
+pub struct CbDeliveryCalibrationConfig {
+    pub initial_shifts: Vec<f64>,
+    pub bounds: Vec<(f64, f64)>,
+    pub scales: Vec<f64>,
+    pub prior_center: Vec<f64>,
+    pub prior_precision: Vec<f64>,
+    pub huber_delta: Option<f64>,
+    pub max_iterations: usize,
+    pub gradient_tolerance: f64,
+    pub step_tolerance: f64,
+    pub rank_tolerance: f64,
+    pub initial_damping: f64,
+    pub pide: JumpAfvPideConfig,
+    pub validate_refinement: bool,
+}
+impl Default for CbDeliveryCalibrationConfig {
+    fn default() -> Self {
+        Self {
+            initial_shifts: vec![0.0],
+            bounds: vec![(-0.2, 0.5)],
+            scales: vec![1.0],
+            prior_center: vec![0.0],
+            prior_precision: vec![0.0],
+            huber_delta: None,
+            max_iterations: 60,
+            gradient_tolerance: 1e-8,
+            step_tolerance: 1e-12,
+            rank_tolerance: 1e-8,
+            initial_damping: 1e-3,
+            pide: JumpAfvPideConfig::default(),
+            validate_refinement: false,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryDerivativeStatus {
+    SmoothBranch,
+    ExerciseTie,
+    InterpolationKnot,
+    ParameterBoundary,
+    NumericalDomainBoundary,
+}
+#[derive(Clone, Debug)]
+pub struct CbDeliveryCalibrationReport {
+    pub fitted_shifts: Vec<f64>,
+    pub model_quotes: Vec<f64>,
+    pub standardized_residuals: Vec<f64>,
+    pub cash_components: Vec<f64>,
+    pub quote_jacobian: Vec<Vec<f64>>,
+    pub cash_jacobian: Vec<Vec<f64>>,
+    pub data_singular_values: Vec<f64>,
+    pub effective_rank: usize,
+    pub identifiable: bool,
+    pub condition_number: f64,
+    pub active_bounds: Vec<bool>,
+    pub prior_used: bool,
+    pub branch_status: Vec<DeliveryDerivativeStatus>,
+    pub projected_gradient_inf_norm: f64,
+    pub weighted_objective: f64,
+    pub termination: JumpCalibrationTermination,
+    pub converged: bool,
+    pub iterations: usize,
+    pub primal_rollbacks: usize,
+    pub transport_steps: usize,
+    pub validation_rollbacks: usize,
+    pub refinement_quote_changes: Vec<f64>,
+}
+fn delivery_fit_error(s: &str) -> CbPricingError {
+    CbPricingError::InvalidInput(s.into())
+}
+fn zero_jump() -> CcbJumpModel {
+    CcbJumpModel::Merton {
+        lambda: 0.0,
+        mu_j: 0.0,
+        sigma_j: 0.0,
+    }
+}
+
+// Aggregate every primitive before validating: cancelling pillar/parallel shifts
+// must not depend on loading order.
+fn delivery_trial(
+    row: &CbDeliveryPanelRow<'_>,
+    x: &[f64],
+) -> Result<
+    (
+        ConvertibleMarketSnapshot,
+        CcbJumpModel,
+        ConversionDeliveryPolicy,
+        DeliverySpreads,
+    ),
+    CbPricingError,
+> {
+    delivery_trial_checked(row, x, true)
+}
+fn delivery_trial_checked(
+    row: &CbDeliveryPanelRow<'_>,
+    x: &[f64],
+    validate: bool,
+) -> Result<
+    (
+        ConvertibleMarketSnapshot,
+        CcbJumpModel,
+        ConversionDeliveryPolicy,
+        DeliverySpreads,
+    ),
+    CbPricingError,
+> {
+    let mut m = row.market.clone();
+    let mut law = row.jumps.unwrap_or_else(zero_jump);
+    let mut policy = *row.delivery;
+    let mut spreads = row.spreads;
+    let mut shifts: Vec<(DeliveryFitParameter, f64)> = Vec::new();
+    for l in row.loadings {
+        let value = l.coefficient * x[l.column];
+        if let Some((_, sum)) = shifts.iter_mut().find(|(p, _)| *p == l.parameter) {
+            *sum += value;
+        } else {
+            shifts.push((l.parameter, value));
+        }
+    }
+    if shifts.iter().any(|(p, _)| {
+        matches!(
+            p,
+            DeliveryFitParameter::Market(JumpRiskParameter::ParallelHazard)
+        )
+    }) && m.credit_curve.is_none()
+    {
+        m.credit_curve = Some(
+            SurvivalProbabilityCurve::try_new(m.valuation_date, vec![1.0], vec![0.0])
+                .map_err(|e| delivery_fit_error(&format!("invalid hazard curve: {e}")))?,
+        );
+    }
+    for (p, v) in shifts {
+        match p {
+            DeliveryFitParameter::LiquidityOas => spreads.liquidity_oas += v,
+            DeliveryFitParameter::DeliveryBorrow => spreads.pending_borrow_shift += v,
+            DeliveryFitParameter::PendingRecovery => match &mut policy.default_settlement {
+                PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(r) => *r += v,
+                _ => {
+                    return Err(delivery_fit_error(
+                        "pending recovery loading requires cash recovery",
+                    ));
+                }
+            },
+            DeliveryFitParameter::Market(p) => match p {
+                JumpRiskParameter::FlatVolatility => {
+                    m.equity_surface
+                        .as_mut()
+                        .ok_or_else(|| delivery_fit_error("missing volatility"))?
+                        .flat_volatility += v
+                }
+                JumpRiskParameter::ParallelRate => {
+                    for (t, d) in m
+                        .discount_curve
+                        .times
+                        .iter()
+                        .zip(&mut m.discount_curve.discounts)
+                    {
+                        *d *= (-v * t).exp();
+                    }
+                }
+                JumpRiskParameter::DiscountPillar(i) => {
+                    let t = *m
+                        .discount_curve
+                        .times
+                        .get(i)
+                        .ok_or_else(|| delivery_fit_error("discount pillar out of range"))?;
+                    m.discount_curve.discounts[i] *= (-v * t).exp();
+                }
+                JumpRiskParameter::ParallelHazard => {
+                    for h in &mut m.credit_curve.as_mut().unwrap().hazard_rates {
+                        *h += v;
+                    }
+                }
+                JumpRiskParameter::HazardPillar(i) => {
+                    *m.credit_curve
+                        .as_mut()
+                        .and_then(|c| c.hazard_rates.get_mut(i))
+                        .ok_or_else(|| delivery_fit_error("hazard pillar out of range"))? += v
+                }
+                JumpRiskParameter::ParallelBorrow => {
+                    let c = m.borrow_curve.get_or_insert(crate::market::CurveSnapshot {
+                        times: vec![1.0],
+                        values: vec![0.0],
+                        extrapolation: crate::market::CurveExtrapolation::FlatForward,
+                    });
+                    for b in &mut c.values {
+                        *b += v;
+                    }
+                }
+                JumpRiskParameter::Recovery => {
+                    m.credit_recovery = Some(
+                        m.credit_recovery
+                            .unwrap_or(row.contract.spec.spec.default_terms.recovery_rate)
+                            + v,
+                    )
+                }
+                JumpRiskParameter::JumpIntensity => match &mut law {
+                    CcbJumpModel::Merton { lambda, .. } | CcbJumpModel::Kou { lambda, .. } => {
+                        *lambda += v
+                    }
+                },
+                JumpRiskParameter::MertonMean => match &mut law {
+                    CcbJumpModel::Merton { mu_j, .. } => *mu_j += v,
+                    _ => return Err(delivery_fit_error("Merton loading on Kou law")),
+                },
+                JumpRiskParameter::MertonStdDev => match &mut law {
+                    CcbJumpModel::Merton { sigma_j, .. } => *sigma_j += v,
+                    _ => return Err(delivery_fit_error("Merton loading on Kou law")),
+                },
+                JumpRiskParameter::KouUpProbability => match &mut law {
+                    CcbJumpModel::Kou { p_up, .. } => *p_up += v,
+                    _ => return Err(delivery_fit_error("Kou loading on Merton law")),
+                },
+                JumpRiskParameter::KouUpDecay => match &mut law {
+                    CcbJumpModel::Kou { eta_up, .. } => *eta_up += v,
+                    _ => return Err(delivery_fit_error("Kou loading on Merton law")),
+                },
+                JumpRiskParameter::KouDownDecay => match &mut law {
+                    CcbJumpModel::Kou { eta_down, .. } => *eta_down += v,
+                    _ => return Err(delivery_fit_error("Kou loading on Merton law")),
+                },
+            },
+        }
+    }
+    if validate {
+        m.validate()?;
+        if !spreads.liquidity_oas.is_finite()
+            || !spreads.pending_borrow_shift.is_finite()
+            || matches!(policy.default_settlement, PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(r) if !r.is_finite() || !(0.0..=1.0).contains(&r))
+        {
+            return Err(delivery_fit_error("delivery trial leaves financial domain"));
+        }
+    }
+    Ok((m, law, policy, spreads))
+}
+
+fn delivery_geometry(
+    row: &CbDeliveryPanelRow<'_>,
+    cfg: &CbDeliveryCalibrationConfig,
+) -> Result<PreparedJumpGeometry, CbPricingError> {
+    // Coordinate extrema include coupled loadings, with a common frozen support
+    // for every live, notice and post-maturity pending rollback.
+    let mut low = row.jumps.unwrap_or_else(zero_jump);
+    let mut high = low;
+    let mut sigma = row
+        .market
+        .equity_surface
+        .ok_or_else(|| delivery_fit_error("missing volatility"))?
+        .flat_volatility;
+    let mut primitives = Vec::new();
+    for l in row.loadings {
+        if !primitives.contains(&l.parameter) {
+            primitives.push(l.parameter);
+        }
+    }
+    let mut physical = primitives.clone();
+    if primitives.contains(&DeliveryFitParameter::Market(
+        JumpRiskParameter::ParallelHazard,
+    )) {
+        let count = row
+            .market
+            .credit_curve
+            .as_ref()
+            .map_or(1, |c| c.hazard_rates.len());
+        physical.extend(
+            (0..count).map(|i| DeliveryFitParameter::Market(JumpRiskParameter::HazardPillar(i))),
+        );
+    }
+    if primitives.contains(&DeliveryFitParameter::Market(
+        JumpRiskParameter::ParallelRate,
+    )) {
+        physical.extend(
+            (0..row.market.discount_curve.times.len())
+                .map(|i| DeliveryFitParameter::Market(JumpRiskParameter::DiscountPillar(i))),
+        );
+    }
+    for p in physical {
+        // Check extrema of each physical input under the complete loading map,
+        // including cancellation of parallel and pillar shifts.
+        for upper in [false, true] {
+            let point: Vec<_> = (0..cfg.bounds.len())
+                .map(|j| {
+                    let coefficient: f64 = row
+                        .loadings
+                        .iter()
+                        .filter(|l| {
+                            l.column == j
+                                && (l.parameter == p
+                                    || matches!(
+                                        (p, l.parameter),
+                                        (
+                                            DeliveryFitParameter::Market(
+                                                JumpRiskParameter::HazardPillar(_)
+                                            ),
+                                            DeliveryFitParameter::Market(
+                                                JumpRiskParameter::ParallelHazard
+                                            )
+                                        ) | (
+                                            DeliveryFitParameter::Market(
+                                                JumpRiskParameter::DiscountPillar(_)
+                                            ),
+                                            DeliveryFitParameter::Market(
+                                                JumpRiskParameter::ParallelRate
+                                            )
+                                        )
+                                    ))
+                        })
+                        .map(|l| l.coefficient)
+                        .sum();
+                    if (coefficient >= 0.0) == upper {
+                        cfg.bounds[j].1
+                    } else {
+                        cfg.bounds[j].0
+                    }
+                })
+                .collect();
+            delivery_trial(row, &point)?;
+        }
+    }
+    for p in primitives {
+        let mut min = vec![0.0; cfg.bounds.len()];
+        let mut max = min.clone();
+        for j in 0..min.len() {
+            let coefficient: f64 = row
+                .loadings
+                .iter()
+                .filter(|l| l.column == j && l.parameter == p)
+                .map(|l| l.coefficient)
+                .sum();
+            min[j] = if coefficient >= 0.0 {
+                cfg.bounds[j].0
+            } else {
+                cfg.bounds[j].1
+            };
+            max[j] = if coefficient >= 0.0 {
+                cfg.bounds[j].1
+            } else {
+                cfg.bounds[j].0
+            };
+        }
+        let only: Vec<_> = row
+            .loadings
+            .iter()
+            .copied()
+            .filter(|l| l.parameter == p)
+            .collect();
+        let restricted = CbDeliveryPanelRow {
+            loadings: &only,
+            ..*row
+        };
+        // Primitive extrema also validate physical domains and moment existence.
+        let (lo_m, lo, _, _) = delivery_trial_checked(&restricted, &min, false)?;
+        let (hi_m, hi, _, _) = delivery_trial_checked(&restricted, &max, false)?;
+        if p == DeliveryFitParameter::Market(JumpRiskParameter::FlatVolatility) {
+            sigma = hi_m
+                .equity_surface
+                .unwrap()
+                .flat_volatility
+                .max(lo_m.equity_surface.unwrap().flat_volatility);
+        }
+        match (&mut low, &mut high, lo, hi, p) {
+            (
+                CcbJumpModel::Merton {
+                    lambda: l,
+                    mu_j: m,
+                    sigma_j: s,
+                },
+                CcbJumpModel::Merton {
+                    lambda: h,
+                    mu_j: n,
+                    sigma_j: t,
+                },
+                CcbJumpModel::Merton {
+                    lambda: a,
+                    mu_j: b,
+                    sigma_j: c,
+                },
+                CcbJumpModel::Merton {
+                    lambda: d,
+                    mu_j: e,
+                    sigma_j: f,
+                },
+                DeliveryFitParameter::Market(p),
+            ) => match p {
+                JumpRiskParameter::JumpIntensity => {
+                    *l = a;
+                    *h = d;
+                }
+                JumpRiskParameter::MertonMean => {
+                    *m = b;
+                    *n = e;
+                }
+                JumpRiskParameter::MertonStdDev => {
+                    *s = c;
+                    *t = f;
+                }
+                _ => {}
+            },
+            (
+                CcbJumpModel::Kou {
+                    lambda: l,
+                    p_up: p,
+                    eta_up: u,
+                    eta_down: d,
+                },
+                CcbJumpModel::Kou {
+                    lambda: h,
+                    p_up: q,
+                    eta_up: v,
+                    eta_down: e,
+                },
+                CcbJumpModel::Kou {
+                    lambda: a,
+                    p_up: b,
+                    eta_up: c,
+                    eta_down: f,
+                },
+                CcbJumpModel::Kou {
+                    lambda: g,
+                    p_up: i,
+                    eta_up: j,
+                    eta_down: k,
+                },
+                DeliveryFitParameter::Market(r),
+            ) => match r {
+                JumpRiskParameter::JumpIntensity => {
+                    *l = a;
+                    *h = g;
+                }
+                JumpRiskParameter::KouUpProbability => {
+                    *p = b;
+                    *q = i;
+                }
+                JumpRiskParameter::KouUpDecay => {
+                    *u = c;
+                    *v = j;
+                }
+                JumpRiskParameter::KouDownDecay => {
+                    *d = f;
+                    *e = k;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    PreparedJumpGeometry::new(low, high, sigma, &cfg.pide)
+}
+
+fn delivery_native_quote(
+    row: &CbDeliveryPanelRow<'_>,
+    cfg: &CbDeliveryCalibrationConfig,
+    price: f64,
+    work: &mut [usize; 2],
+) -> Result<(f64, f64), CbPricingError> {
+    let DeliveryFitQuote::Bond { quote, .. } = row.quote else {
+        return Ok((price, 1.0));
+    };
+    if quote.convention != QuoteConvention::Oas {
+        let q = model_quote_value(row.contract, price, quote.convention);
+        let slope = if quote.convention == QuoteConvention::Yield {
+            let gross = 1.0 + q;
+            let duration = ordered_sum(
+                row.contract
+                    .event_book
+                    .events
+                    .iter()
+                    .filter(|e| {
+                        e.date > row.contract.valuation_date
+                            && matches!(
+                                e.kind,
+                                crate::events::EventKind::Coupon
+                                    | crate::events::EventKind::Redemption
+                            )
+                    })
+                    .map(|e| {
+                        let t = (e.date - row.contract.valuation_date) as f64 / 365.0;
+                        t * e.cash_amount * (-t * gross.ln()).exp()
+                    }),
+            );
+            -gross / duration
+        } else {
+            100.0 / row.contract.spec.spec.face_per_unit
+        };
+        if !q.is_finite() || !slope.is_finite() {
+            return Err(delivery_fit_error("undefined delivery native quote"));
+        }
+        return Ok((q, slope));
+    }
+    let reference = row
+        .oas_reference
+        .ok_or_else(|| delivery_fit_error("OAS quote needs immutable delivery reference"))?;
+    let (mut lo, mut hi) = reference.bracket;
+    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+        return Err(delivery_fit_error("invalid delivery OAS bracket"));
+    }
+    let model = reference.jumps.unwrap_or_else(zero_jump);
+    let sigma = reference
+        .market
+        .equity_surface
+        .ok_or_else(|| delivery_fit_error("missing reference volatility"))?
+        .flat_volatility;
+    let geometry = PreparedJumpGeometry::new(model, model, sigma, &cfg.pide)?;
+    let mut evaluate = |z| {
+        let r = prepared_delivery_value(
+            row.contract,
+            reference.market,
+            reference.jumps,
+            &cfg.pide,
+            row.delivery,
+            row.clauses,
+            None,
+            &[DeliveryDirection::LiquidityOas],
+            DeliverySpreads {
+                liquidity_oas: reference.spreads.liquidity_oas + z,
+                ..reference.spreads
+            },
+            &geometry,
+        )?;
+        work[0] += r.rollbacks;
+        work[1] += r.steps;
+        Ok::<_, CbPricingError>((r.price - price, r.jacobian[0]))
+    };
+    let mut left = evaluate(lo)?.0;
+    let right = evaluate(hi)?.0;
+    if left * right > 0.0 {
+        return Err(delivery_fit_error("delivery OAS root is not bracketed"));
+    }
+    for _ in 0..80 {
+        let mid = (lo + hi) * 0.5;
+        let (f, slope) = evaluate(mid)?;
+        if f.abs() <= 1e-11 * (1.0 + price.abs()) || hi - lo <= 1e-13 {
+            if !slope.is_finite() || slope.abs() < 1e-12 {
+                return Err(delivery_fit_error("singular delivery OAS reference slope"));
+            }
+            return Ok((mid, 1.0 / slope));
+        }
+        if f.signum() == left.signum() {
+            lo = mid;
+            left = f;
+        } else {
+            hi = mid;
+        }
+    }
+    Err(CbPricingError::Solver(
+        "delivery OAS reference exhausted bracket iterations".into(),
+    ))
+}
+
+struct DeliveryEvaluation {
+    quotes: Vec<f64>,
+    residuals: Vec<f64>,
+    cash: Vec<f64>,
+    jac: Vec<Vec<f64>>,
+    cash_jac: Vec<Vec<f64>>,
+    data: Vec<Vec<f64>>,
+    robust: Vec<f64>,
+    status: Vec<DeliveryDerivativeStatus>,
+    objective: f64,
+}
+fn delivery_evaluate(
+    rows: &[CbDeliveryPanelRow<'_>],
+    cfg: &CbDeliveryCalibrationConfig,
+    geometry: &[PreparedJumpGeometry],
+    x: &[f64],
+    work: &mut [usize; 2],
+) -> Result<DeliveryEvaluation, CbPricingError> {
+    let n = x.len();
+    let mut e = DeliveryEvaluation {
+        quotes: vec![],
+        residuals: vec![],
+        cash: vec![],
+        jac: vec![],
+        cash_jac: vec![],
+        data: vec![],
+        robust: vec![],
+        status: vec![],
+        objective: 0.0,
+    };
+    let mut losses = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let (m, law, policy, spreads) = delivery_trial(row, x)?;
+        let mut parameters = Vec::new();
+        for l in row.loadings {
+            let p = l.parameter.direction();
+            if !parameters.contains(&p) {
+                parameters.push(p);
+            }
+        }
+        let claim = match row.claim {
+            DeliveryPanelClaim::LiveConvertible => None,
+            DeliveryPanelClaim::FrozenDelivery(c) => Some(c),
+        };
+        let r = prepared_delivery_value(
+            row.contract,
+            &m,
+            Some(law),
+            &cfg.pide,
+            &policy,
+            row.clauses,
+            claim,
+            &parameters,
+            spreads,
+            &geometry[i],
+        )?;
+        work[0] += r.rollbacks;
+        work[1] += r.steps;
+        let (quote, slope) = delivery_native_quote(row, cfg, r.price, work)?;
+        let (target, weight, scale) = row.quote.data();
+        let residual = (quote - target) / scale;
+        let mut jac = vec![0.0; n];
+        let mut cash_jac = jac.clone();
+        for l in row.loadings {
+            let k = parameters
+                .iter()
+                .position(|p| *p == l.parameter.direction())
+                .unwrap();
+            jac[l.column] += slope * r.jacobian[k] * l.coefficient;
+            cash_jac[l.column] += r.cash_jacobian[k] * l.coefficient;
+        }
+        let delta = cfg.huber_delta.unwrap_or(f64::INFINITY);
+        let robust = if residual.abs() > delta {
+            delta / residual.abs()
+        } else {
+            1.0
+        };
+        losses.push(
+            weight
+                * if residual.abs() > delta {
+                    delta * (residual.abs() - 0.5 * delta)
+                } else {
+                    0.5 * residual * residual
+                },
+        );
+        e.data.push(
+            jac.iter()
+                .zip(&cfg.scales)
+                .map(|(j, a)| weight.sqrt() * j * a / scale)
+                .collect(),
+        );
+        e.quotes.push(quote);
+        e.residuals.push(residual);
+        e.cash.push(r.cash);
+        e.jac.push(jac);
+        e.cash_jac.push(cash_jac);
+        e.robust.push(robust);
+        e.status.push(r.status);
+    }
+    losses.extend((0..n).map(|j| {
+        0.5 * cfg.prior_precision[j] * ((x[j] - cfg.prior_center[j]) / cfg.scales[j]).powi(2)
+    }));
+    e.objective = ordered_sum(losses.into_iter());
+    if !e.objective.is_finite() || e.data.iter().flatten().any(|x| !x.is_finite()) {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    Ok(e)
+}
+
+pub fn calibrate_cb_delivery_clause_panel_joint(
+    rows: &[CbDeliveryPanelRow<'_>],
+    cfg: &CbDeliveryCalibrationConfig,
+) -> Result<CbDeliveryCalibrationReport, CbPricingError> {
+    let n = cfg.initial_shifts.len();
+    if rows.is_empty()
+        || n > 32
+        || [
+            cfg.bounds.len(),
+            cfg.scales.len(),
+            cfg.prior_center.len(),
+            cfg.prior_precision.len(),
+        ]
+        .iter()
+        .any(|k| *k != n)
+        || cfg.max_iterations == 0
+        || cfg.max_iterations > 10_000
+        || [
+            cfg.gradient_tolerance,
+            cfg.step_tolerance,
+            cfg.rank_tolerance,
+            cfg.initial_damping,
+        ]
+        .iter()
+        .any(|x| !x.is_finite() || *x <= 0.0)
+        || cfg.rank_tolerance >= 1.0
+        || cfg.huber_delta.is_some_and(|x| !x.is_finite() || x <= 0.0)
+        || (0..n).any(|j| {
+            let (lo, hi) = cfg.bounds[j];
+            !lo.is_finite()
+                || !hi.is_finite()
+                || lo > hi
+                || !cfg.initial_shifts[j].is_finite()
+                || cfg.initial_shifts[j] < lo
+                || cfg.initial_shifts[j] > hi
+                || !cfg.scales[j].is_finite()
+                || cfg.scales[j] <= 0.0
+                || !cfg.prior_center[j].is_finite()
+                || !cfg.prior_precision[j].is_finite()
+                || cfg.prior_precision[j] < 0.0
+        })
+    {
+        return Err(delivery_fit_error(
+            "invalid delivery calibration dimensions/bounds/tolerances",
+        ));
+    }
+    for row in rows {
+        let (target, weight, scale) = row.quote.data();
+        if !target.is_finite()
+            || !weight.is_finite()
+            || weight < 0.0
+            || !scale.is_finite()
+            || scale <= 0.0
+            || row
+                .loadings
+                .iter()
+                .any(|l| l.column >= n || !l.coefficient.is_finite())
+            || matches!(
+                (row.claim, row.quote),
+                (
+                    DeliveryPanelClaim::FrozenDelivery(_),
+                    DeliveryFitQuote::Bond { .. }
+                )
+            )
+        {
+            return Err(delivery_fit_error(
+                "invalid delivery row, loading or quote units",
+            ));
+        }
+        if let DeliveryFitQuote::Bond { quote, .. } = row.quote {
+            validate_joint_quote(&quote, &CbCalibrationObjective::default())?;
+        }
+    }
+    if !rows.iter().any(|r| r.quote.data().1 > 0.0) {
+        return Err(delivery_fit_error("empty delivery data information"));
+    }
+    let geometry = rows
+        .iter()
+        .map(|r| delivery_geometry(r, cfg))
+        .collect::<Result<Vec<_>, _>>()?;
+    let free: Vec<_> = (0..n)
+        .filter(|&j| cfg.bounds[j].0 < cfg.bounds[j].1)
+        .collect();
+    let mut work = [0, 0];
+    let mut x = cfg.initial_shifts.clone();
+    let mut e = delivery_evaluate(rows, cfg, &geometry, &x, &mut work)?;
+    let mut damping = cfg.initial_damping;
+    let mut iterations = 0;
+    let mut termination = JumpCalibrationTermination::IterationLimit;
+    let mut pg = f64::INFINITY;
+    for iteration in 0..=cfg.max_iterations {
+        let data: Vec<Vec<_>> = e
+            .data
+            .iter()
+            .map(|r| free.iter().map(|&j| r[j]).collect())
+            .collect();
+        let mut information = data.clone();
+        for (k, &j) in free.iter().enumerate() {
+            let mut row = vec![0.0; free.len()];
+            row[k] = cfg.prior_precision[j].sqrt();
+            information.push(row);
+        }
+        if DataSvd::new(&information).rank(cfg.rank_tolerance) < free.len() {
+            return Err(delivery_fit_error(
+                "unidentified delivery panel: independent quotes or nullspace prior precision required",
+            ));
+        }
+        let mut gradient = vec![0.0; n];
+        for j in 0..n {
+            gradient[j] = ordered_sum((0..rows.len()).map(|i| {
+                e.data[i][j] * rows[i].quote.data().1.sqrt() * e.robust[i] * e.residuals[i]
+            })) + cfg.prior_precision[j] * (x[j] - cfg.prior_center[j])
+                / cfg.scales[j];
+        }
+        let active: Vec<_> = (0..n)
+            .map(|j| {
+                (x[j] <= cfg.bounds[j].0 && gradient[j] >= 0.0)
+                    || (x[j] >= cfg.bounds[j].1 && gradient[j] <= 0.0)
+                    || cfg.bounds[j].0 == cfg.bounds[j].1
+            })
+            .collect();
+        pg = (0..n)
+            .filter(|&j| !active[j])
+            .map(|j| gradient[j].abs())
+            .fold(0.0, f64::max);
+        if pg <= cfg.gradient_tolerance {
+            termination = JumpCalibrationTermination::ProjectedGradient;
+            break;
+        }
+        if iteration == cfg.max_iterations {
+            break;
+        }
+        iterations = iteration + 1;
+        let moving: Vec<_> = (0..n).filter(|&j| !active[j]).collect();
+        let mut accepted = false;
+        for _ in 0..16 {
+            let mut a: Vec<Vec<_>> = e
+                .data
+                .iter()
+                .zip(&e.robust)
+                .map(|(r, w)| moving.iter().map(|&j| r[j] * w.sqrt()).collect())
+                .collect();
+            let mut rhs: Vec<_> = (0..rows.len())
+                .map(|i| -rows[i].quote.data().1.sqrt() * e.robust[i].sqrt() * e.residuals[i])
+                .collect();
+            for (k, &j) in moving.iter().enumerate() {
+                let mut row = vec![0.0; moving.len()];
+                row[k] = cfg.prior_precision[j].sqrt();
+                a.push(row);
+                rhs.push(
+                    -cfg.prior_precision[j].sqrt() * (x[j] - cfg.prior_center[j]) / cfg.scales[j],
+                );
+                let mut row = vec![0.0; moving.len()];
+                row[k] = damping.sqrt();
+                a.push(row);
+                rhs.push(0.0);
+            }
+            let step = DataSvd::new(&a).solve(&rhs, 1e-14);
+            let mut trial = x.clone();
+            for (k, &j) in moving.iter().enumerate() {
+                trial[j] = (x[j] + cfg.scales[j] * step[k]).clamp(cfg.bounds[j].0, cfg.bounds[j].1);
+            }
+            let step_size = (0..n)
+                .map(|j| ((trial[j] - x[j]) / cfg.scales[j]).abs())
+                .fold(0.0, f64::max);
+            if trial == x || step_size <= cfg.step_tolerance {
+                break;
+            }
+            let candidate = delivery_evaluate(rows, cfg, &geometry, &trial, &mut work)?;
+            if candidate.objective < e.objective {
+                x = trial;
+                e = candidate;
+                damping = (damping * 0.25).max(1e-14);
+                accepted = true;
+                break;
+            }
+            damping *= 10.0;
+        }
+        if !accepted {
+            termination = JumpCalibrationTermination::NoDescent;
+            break;
+        }
+    }
+    let data: Vec<Vec<_>> = e
+        .data
+        .iter()
+        .map(|r| free.iter().map(|&j| r[j]).collect())
+        .collect();
+    let svd = DataSvd::new(&data);
+    let rank = svd.rank(cfg.rank_tolerance);
+    let active_bounds: Vec<_> = (0..n)
+        .map(|j| x[j] <= cfg.bounds[j].0 || x[j] >= cfg.bounds[j].1)
+        .collect();
+    let mut validation_work = [0, 0];
+    let mut refinement_quote_changes = vec![];
+    if cfg.validate_refinement {
+        let mut fine = cfg.clone();
+        fine.validate_refinement = false;
+        fine.pide.afv.spot_nodes = cfg
+            .pide
+            .afv
+            .spot_nodes
+            .checked_mul(2)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or_else(|| delivery_fit_error("refinement overflow"))?;
+        fine.pide.afv.time_steps = cfg
+            .pide
+            .afv
+            .time_steps
+            .checked_mul(2)
+            .ok_or_else(|| delivery_fit_error("refinement overflow"))?;
+        let fine_geometry = rows
+            .iter()
+            .map(|r| delivery_geometry(r, &fine))
+            .collect::<Result<Vec<_>, _>>()?;
+        let result = delivery_evaluate(rows, &fine, &fine_geometry, &x, &mut validation_work)?;
+        refinement_quote_changes = result
+            .quotes
+            .iter()
+            .zip(&e.quotes)
+            .map(|(a, b)| a - b)
+            .collect();
+    }
+    Ok(CbDeliveryCalibrationReport {
+        fitted_shifts: x,
+        model_quotes: e.quotes,
+        standardized_residuals: e.residuals,
+        cash_components: e.cash,
+        quote_jacobian: e.jac,
+        cash_jacobian: e.cash_jac,
+        data_singular_values: svd.singular.clone(),
+        effective_rank: rank,
+        identifiable: rank == free.len(),
+        condition_number: svd.condition(cfg.rank_tolerance),
+        active_bounds,
+        prior_used: cfg.prior_precision.iter().any(|p| *p > 0.0),
+        branch_status: e.status,
+        projected_gradient_inf_norm: pg,
+        weighted_objective: e.objective,
+        termination,
+        converged: termination == JumpCalibrationTermination::ProjectedGradient,
+        iterations,
+        primal_rollbacks: work[0],
+        transport_steps: work[1] + validation_work[1],
+        validation_rollbacks: validation_work[0],
+        refinement_quote_changes,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct CbDeliveryOasBorrowConfig {
+    pub initial: [f64; 2],
+    pub bounds: [(f64, f64); 2],
+    pub fixed: [Option<f64>; 2],
+    pub scales: [f64; 2],
+    pub max_iterations: usize,
+    pub gradient_tolerance: f64,
+    pub quote_tolerance: f64,
+    pub rank_tolerance: f64,
+    pub pide: JumpAfvPideConfig,
+}
+impl Default for CbDeliveryOasBorrowConfig {
+    fn default() -> Self {
+        Self {
+            initial: [0.0; 2],
+            bounds: [(-0.2, 0.5); 2],
+            fixed: [None; 2],
+            scales: [1.0; 2],
+            max_iterations: 60,
+            gradient_tolerance: 1e-8,
+            quote_tolerance: 1e-7,
+            rank_tolerance: 1e-8,
+            pide: JumpAfvPideConfig::default(),
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct CbDeliveryOasBorrowReport {
+    pub liquidity_oas: f64,
+    pub implied_delivery_borrow: f64,
+    pub residuals: Vec<f64>,
+    pub effective_rank: usize,
+    pub data_singular_values: Vec<f64>,
+    pub identifiable: bool,
+    pub condition_number: f64,
+    /// Exact local inverse only for a square, interior, exact fit. No robust/GN IFT claim.
+    pub quote_sensitivities: Option<Vec<[f64; 2]>>,
+    pub active_bounds: [bool; 2],
+    pub branch_status: Vec<DeliveryDerivativeStatus>,
+    pub converged: bool,
+    pub iterations: usize,
+    pub primal_rollbacks: usize,
+}
+pub fn solve_cb_delivery_oas_and_implied_borrow(
+    rows: &[CbDeliveryPanelRow<'_>],
+    config: &CbDeliveryOasBorrowConfig,
+) -> Result<CbDeliveryOasBorrowReport, CbPricingError> {
+    if !config.quote_tolerance.is_finite()
+        || config.quote_tolerance <= 0.0
+        || rows.iter().flat_map(|r| r.loadings).any(|l| {
+            !matches!(
+                (l.column, l.parameter),
+                (0, DeliveryFitParameter::LiquidityOas) | (1, DeliveryFitParameter::DeliveryBorrow)
+            )
+        })
+    {
+        return Err(delivery_fit_error(
+            "OAS/borrow solver accepts only declared spread columns",
+        ));
+    }
+    let mut cfg = CbDeliveryCalibrationConfig {
+        initial_shifts: config.initial.to_vec(),
+        bounds: config.bounds.to_vec(),
+        scales: config.scales.to_vec(),
+        prior_center: vec![0.0; 2],
+        prior_precision: vec![0.0; 2],
+        max_iterations: config.max_iterations,
+        gradient_tolerance: config.gradient_tolerance,
+        rank_tolerance: config.rank_tolerance,
+        pide: config.pide,
+        ..Default::default()
+    };
+    for j in 0..2 {
+        if let Some(x) = config.fixed[j] {
+            if !x.is_finite() || x < config.bounds[j].0 || x > config.bounds[j].1 {
+                return Err(delivery_fit_error("fixed spread outside bounds"));
+            }
+            cfg.bounds[j] = (x, x);
+            cfg.initial_shifts[j] = x;
+        }
+    }
+    let fit = calibrate_cb_delivery_clause_panel_joint(rows, &cfg)?;
+    let free: Vec<_> = (0..2).filter(|&j| config.fixed[j].is_none()).collect();
+    let interior = free.iter().all(|&j| !fit.active_bounds[j]);
+    let exact = fit
+        .standardized_residuals
+        .iter()
+        .all(|r| r.abs() <= config.quote_tolerance);
+    let smooth = fit
+        .branch_status
+        .iter()
+        .all(|s| *s == DeliveryDerivativeStatus::SmoothBranch);
+    let quote_sensitivities =
+        if exact && interior && smooth && rows.len() == free.len() && !free.is_empty() {
+            let matrix: Vec<Vec<_>> = fit
+                .quote_jacobian
+                .iter()
+                .map(|r| free.iter().map(|&j| r[j]).collect())
+                .collect();
+            let svd = DataSvd::new(&matrix);
+            Some(
+                (0..rows.len())
+                    .map(|i| {
+                        let mut rhs = vec![0.0; rows.len()];
+                        rhs[i] = 1.0;
+                        let x = svd.solve(&rhs, config.rank_tolerance);
+                        let mut result = [0.0; 2];
+                        for (k, &j) in free.iter().enumerate() {
+                            result[j] = x[k];
+                        }
+                        result
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+    Ok(CbDeliveryOasBorrowReport {
+        liquidity_oas: fit.fitted_shifts[0],
+        implied_delivery_borrow: fit.fitted_shifts[1],
+        residuals: fit.standardized_residuals,
+        effective_rank: fit.effective_rank,
+        data_singular_values: fit.data_singular_values,
+        identifiable: fit.identifiable,
+        condition_number: fit.condition_number,
+        quote_sensitivities,
+        active_bounds: [fit.active_bounds[0], fit.active_bounds[1]],
+        branch_status: fit.branch_status,
+        converged: fit.converged && exact,
+        iterations: fit.iterations,
+        primal_rollbacks: fit.primal_rollbacks,
     })
 }

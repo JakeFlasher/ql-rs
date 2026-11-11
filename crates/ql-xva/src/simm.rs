@@ -357,6 +357,69 @@ pub struct CheckedSensitivityImModel {
     lower: Vec<Vec<f64>>,
 }
 
+/// Scalar storage admitted by the checked IM kernel. Hidden from the financial API.
+#[doc(hidden)]
+pub trait SensitivityImScalar: Real {
+    const LANES: usize;
+    const ORDER: usize;
+    fn first(self, lane: usize) -> f64;
+    fn second(self, i: usize, j: usize) -> f64;
+    fn jet(value: f64, first: impl Fn(usize) -> f64, second: impl Fn(usize, usize) -> f64) -> Self;
+    fn finite(self) -> bool {
+        self.val().is_finite()
+            && (0..Self::LANES).all(|i| {
+                self.first(i).is_finite()
+                    && (Self::ORDER < 2 || (0..Self::LANES).all(|j| self.second(i, j).is_finite()))
+            })
+    }
+}
+impl SensitivityImScalar for f64 {
+    const LANES: usize = 0;
+    const ORDER: usize = 0;
+    fn first(self, _: usize) -> f64 {
+        0.0
+    }
+    fn second(self, _: usize, _: usize) -> f64 {
+        0.0
+    }
+    fn jet(value: f64, _: impl Fn(usize) -> f64, _: impl Fn(usize, usize) -> f64) -> Self {
+        value
+    }
+}
+impl<const N: usize> SensitivityImScalar for ql_ad::Dual<N> {
+    const LANES: usize = N;
+    const ORDER: usize = 1;
+    fn first(self, i: usize) -> f64 {
+        self.d[i]
+    }
+    fn second(self, _: usize, _: usize) -> f64 {
+        0.0
+    }
+    fn jet(value: f64, first: impl Fn(usize) -> f64, _: impl Fn(usize, usize) -> f64) -> Self {
+        Self {
+            val: value,
+            d: std::array::from_fn(first),
+        }
+    }
+}
+impl<const N: usize> SensitivityImScalar for ql_ad::Dual2<N> {
+    const LANES: usize = N;
+    const ORDER: usize = 2;
+    fn first(self, i: usize) -> f64 {
+        self.d1[i]
+    }
+    fn second(self, i: usize, j: usize) -> f64 {
+        self.d2[i][j]
+    }
+    fn jet(value: f64, first: impl Fn(usize) -> f64, second: impl Fn(usize, usize) -> f64) -> Self {
+        Self {
+            val: value,
+            d1: std::array::from_fn(first),
+            d2: std::array::from_fn(|i| std::array::from_fn(|j| second(i, j))),
+        }
+    }
+}
+
 impl CheckedSensitivityImModel {
     pub fn new(
         factors: Vec<SensitivityImFactor>,
@@ -420,7 +483,7 @@ impl CheckedSensitivityImModel {
     }
 
     /// Duplicate input IDs are deliberately netted before weighting/concentration.
-    pub fn evaluate<T: Real>(
+    pub fn evaluate<T: SensitivityImScalar>(
         &self,
         sensitivities: &[(&str, T)],
     ) -> Result<SensitivityImResult<T>, &'static str> {
@@ -431,7 +494,7 @@ impl CheckedSensitivityImModel {
                 .iter()
                 .position(|f| f.id == id)
                 .ok_or("unknown IM factor ID")?;
-            if !value.val().is_finite() {
+            if !value.finite() {
                 return Err("nonfinite sensitivity");
             }
             net[i] += value;
@@ -440,11 +503,11 @@ impl CheckedSensitivityImModel {
     }
 
     /// Input order is the validated factor registry, one net amount per factor.
-    pub fn evaluate_netted<T: Real>(
+    pub fn evaluate_netted<T: SensitivityImScalar>(
         &self,
         net: &[T],
     ) -> Result<SensitivityImResult<T>, &'static str> {
-        if net.len() != self.factors.len() || net.iter().any(|x| !x.val().is_finite()) {
+        if net.len() != self.factors.len() || net.iter().any(|x| !x.finite()) {
             return Err("invalid net sensitivity vector");
         }
         let mut kink = false;
@@ -455,19 +518,26 @@ impl CheckedSensitivityImModel {
                 if f.risk_weight == 0.0 {
                     return T::zero();
                 }
-                let concentration = if let Some(threshold) = f.concentration_threshold {
-                    // Select the unconcentrated branch at the threshold and report
-                    // the kink. Taking square roots separately avoids ratio overflow.
-                    kink |= s.val().abs() == threshold;
-                    if s.val().abs() > threshold {
-                        s.abs().sqrt() / threshold.sqrt()
-                    } else {
-                        T::one()
-                    }
+                let threshold = f.concentration_threshold;
+                kink |= threshold.is_some_and(|t| s.val().abs() == t);
+                if let Some(t) = threshold.filter(|t| s.val().abs() > *t) {
+                    let c = s.val().abs().sqrt() / t.sqrt();
+                    let slope = 1.5 * f.risk_weight * c;
+                    T::jet(
+                        s.val() * c * f.risk_weight,
+                        |i| slope * s.first(i),
+                        |i, j| {
+                            slope * s.second(i, j)
+                                + if s.first(i) == 0.0 || s.first(j) == 0.0 {
+                                    0.0
+                                } else {
+                                    (0.75 * f.risk_weight * c * s.first(i)) * (s.first(j) / s.val())
+                                }
+                        },
+                    )
                 } else {
-                    T::one()
-                };
-                s * concentration * f.risk_weight
+                    s * f.risk_weight
+                }
             })
             .collect();
         let margin = self.norm(&weighted)?;
@@ -496,36 +566,109 @@ impl CheckedSensitivityImModel {
         )
     }
 
-    fn norm<T: Real>(&self, weighted: &[T]) -> Result<T, &'static str> {
-        // Scaling before L^T avoids overflowing squares (or underflowing small norms).
-        let scale = weighted.iter().map(|v| v.val().abs()).fold(0.0, f64::max);
-        if !scale.is_finite() {
+    /// Right derivative at any zero-margin vector, including a nonzero PSD nullspace.
+    pub fn directional_derivative_at_nullspace(
+        &self,
+        net: &[f64],
+        direction: &[f64],
+    ) -> Result<f64, &'static str> {
+        if direction.len() != self.factors.len()
+            || direction.iter().any(|x| !x.is_finite())
+            || self.evaluate_netted(net)?.margin != 0.0
+        {
+            return Err("directional IM requires a zero-margin base and finite direction");
+        }
+        let weighted: Vec<_> = net
+            .iter()
+            .zip(direction)
+            .zip(&self.factors)
+            .map(|((&s, &d), f)| {
+                let c = f.concentration_threshold.map_or(1.0, |t| {
+                    if s.abs() > t {
+                        1.5 * (s.abs().sqrt() / t.sqrt())
+                    } else if s.abs() == t && s * d > 0.0 {
+                        1.5
+                    } else {
+                        1.0
+                    }
+                });
+                d * f.risk_weight * c
+            })
+            .collect();
+        self.norm(&weighted)
+    }
+
+    fn norm<T: SensitivityImScalar>(&self, weighted: &[T]) -> Result<T, &'static str> {
+        if weighted.iter().any(|x| !x.finite()) {
             return Err("weighted sensitivity overflow");
         }
+        let scale = weighted.iter().map(|v| v.val().abs()).fold(0.0, f64::max);
         if scale == 0.0 {
             return Ok(T::zero());
         }
-        let transformed: Vec<T> = (0..weighted.len())
+        // Only primals are normalized. Scaling an active jet before squaring
+        // overflows perfectly representable derivatives near a tiny positive norm.
+        let u: Vec<f64> = (0..weighted.len())
             .map(|j| {
                 (j..weighted.len())
-                    .fold(T::zero(), |s, i| s + weighted[i] / scale * self.lower[i][j])
+                    .map(|i| weighted[i].val() / scale * self.lower[i][j])
+                    .sum()
             })
             .collect();
-        let inner_scale = transformed
-            .iter()
-            .map(|x| x.val().abs())
-            .fold(0.0, f64::max);
-        if inner_scale == 0.0 {
+        let length = u.iter().fold(0.0_f64, |s, x| s.hypot(*x));
+        if length == 0.0 {
             return Ok(T::zero());
         }
-        let square = transformed.iter().fold(T::zero(), |s, &x| {
-            let z = x / inner_scale;
-            s + z * z
-        });
-        let margin = square.sqrt() * inner_scale * scale;
-        if !margin.val().is_finite() {
-            return Err("IM norm overflow");
+        let margin = scale * length;
+        let e: Vec<_> = u.iter().map(|x| x / length).collect();
+        let g: Vec<f64> = (0..weighted.len())
+            .map(|i| (0..=i).map(|j| self.lower[i][j] * e[j]).sum())
+            .collect();
+        let dm: Vec<f64> = (0..T::LANES)
+            .map(|a| weighted.iter().zip(&g).map(|(w, g)| w.first(a) * g).sum())
+            .collect();
+        let du: Vec<Vec<f64>> = if T::ORDER == 2 {
+            (0..T::LANES)
+                .map(|a| {
+                    (0..weighted.len())
+                        .map(|j| {
+                            (j..weighted.len())
+                                .map(|i| weighted[i].first(a) * self.lower[i][j])
+                                .sum()
+                        })
+                        .collect()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let result = T::jet(
+            margin,
+            |a| dm[a],
+            |a, b| {
+                let mut linear = 0.0;
+                let mut curvature = 0.0;
+                for j in 0..weighted.len() {
+                    linear += e[j]
+                        * (j..weighted.len())
+                            .map(|i| weighted[i].second(a, b) * self.lower[i][j])
+                            .sum::<f64>();
+                    // Exterior-product projection avoids subtracting almost equal
+                    // squared norms, and is exactly zero for parallel rank-one jets.
+                    for k in j + 1..weighted.len() {
+                        let da = e[j] * du[a][k] - e[k] * du[a][j];
+                        let db = e[j] * du[b][k] - e[k] * du[b][j];
+                        if da != 0.0 && db != 0.0 {
+                            curvature += (da / margin.sqrt()) * (db / margin.sqrt());
+                        }
+                    }
+                }
+                linear + curvature
+            },
+        );
+        if !result.finite() {
+            return Err("IM norm jet overflow");
         }
-        Ok(margin)
+        Ok(result)
     }
 }

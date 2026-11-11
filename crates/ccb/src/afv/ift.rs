@@ -443,7 +443,7 @@ impl<'a, const N: usize> Model<'a, N> {
         borrow: f64,
         hazard: f64,
         terminal: bool,
-        dividend: f64,
+        _dividend: f64,
     ) -> Result<(Jet<N>, Jet<N>), CbPricingError> {
         let config = self.config;
         let contract = self.contract;
@@ -582,42 +582,10 @@ impl<'a, const N: usize> Model<'a, N> {
                     bond = recovery;
                 }
                 EventKind::MandatoryConversion => {
-                    value = self.mandatory(
-                        if terminal {
-                            terminal_spot(contract, self.market, date, spot)
-                        } else {
-                            spot
-                        },
-                        after.1,
-                    );
+                    value = self.mandatory(spot, after.1);
                     bond = self.conversion(spot, ratio).1;
                 }
-                EventKind::Dividend => {
-                    let amount = if terminal {
-                        event.cash_amount
-                    } else {
-                        dividend.max(event.cash_amount)
-                    };
-                    let transformed = self.conversion((spot - amount).max_val(c(0.0)), ratio).0;
-                    if available && transformed.val > value.val {
-                        value = maximum(value, transformed, config.smoothing_width);
-                        bond = self.conversion(spot, ratio).1;
-                    }
-                }
-                EventKind::CorporateAction(action) => {
-                    let (_, adjusted_ratio) =
-                        adjusted_equity_terms(&contract.spec, before.0, before.1, spot.val, action);
-                    // Rounded contractual conversion prices are locally constant.
-                    let adjusted = action_spot(spot, action);
-                    let transformed = self
-                        .conversion(adjusted, self.diluted(c(adjusted_ratio)).val)
-                        .0
-                        + event.cash_amount;
-                    if available && transformed.val > value.val {
-                        value = maximum(value, transformed, config.smoothing_width);
-                        bond = self.conversion(spot, ratio).1;
-                    }
-                }
+                EventKind::Dividend | EventKind::CorporateAction(_) => {}
                 EventKind::Reset { price, trigger, .. } if *price > 0.0 => {
                     let activation = self.activation(
                         trigger.as_ref(),
@@ -661,20 +629,7 @@ impl<'a, const N: usize> Model<'a, N> {
             }
         }
         if !terminal && !mandatory && config.mandatory_terms.is_none() && available {
-            let remapped = date.is_some_and(|d| d > contract.valuation_date)
-                && events
-                    .iter()
-                    .any(|e| continuation_action(&e.kind).is_some());
-            let conversion = self
-                .conversion(
-                    spot,
-                    if remapped {
-                        self.diluted(c(before.1)).val
-                    } else {
-                        ratio
-                    },
-                )
-                .0;
+            let conversion = self.conversion(spot, ratio).0;
             if config.smoothing_width == 0.0
                 && (unprojected_residual - conversion.val).abs()
                     <= 8.0 * f64::EPSILON * (1.0 + unprojected_residual.abs())
@@ -786,7 +741,7 @@ impl<const N: usize, const B: usize> Tangents<N, B> {
                 model.project(
                     value,
                     bond,
-                    spot,
+                    ex_spot,
                     date,
                     date.unwrap_or(model.contract.spec.spec.maturity_date),
                     available,
@@ -796,23 +751,6 @@ impl<const N: usize, const B: usize> Tangents<N, B> {
                     true,
                     0.0,
                 )?
-            };
-            let (value, bond) = if model.config.mandatory_terms.is_none()
-                && available
-                && !date.is_some_and(|d| {
-                    model.contract.events_on(d).iter().any(|e| {
-                        matches!(e.kind, EventKind::MandatoryConversion | EventKind::Default)
-                    })
-                }) {
-                let before =
-                    spot * model.diluted(c(conversion_terms_at(model.contract, date, false).1));
-                if before.val + coupon > value.val {
-                    (before + coupon, c(coupon))
-                } else {
-                    (value, bond)
-                }
-            } else {
-                (value, bond)
             };
             result.values[i] = value.d;
             result.bonds[i] = std::array::from_fn(|j| bond.d[j]);
@@ -1041,16 +979,6 @@ impl<const N: usize, const B: usize> Tangents<N, B> {
             return Err(CbPricingError::NonFiniteResult);
         }
         Ok(())
-    }
-    pub fn jump(
-        &mut self,
-        model: &Model<'_, N>,
-        spots: &[f64],
-        amount: f64,
-        values: &[f64],
-        bonds: &[f64],
-    ) {
-        self.pullback(model, spots, values, bonds, |spot| spot - amount);
     }
     pub fn corporate_action_jump(
         &mut self,

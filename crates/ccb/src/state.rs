@@ -1369,3 +1369,61 @@ pub(crate) fn whole_share_entitlement(
     let residual = (numerator % denominator) as f64 / money_scale as f64;
     Some((shares, residual))
 }
+
+/// Multiply canonical decimal factors before one downward cash-settlement rounding.
+/// Cancellation keeps large exact quantities usable without lossy float products.
+pub(crate) fn rational_product_floor(numerators: &[u128], denominators: &[u128]) -> Option<u128> {
+    fn gcd(mut a: u128, mut b: u128) -> u128 {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    }
+    if denominators.contains(&0) {
+        return None;
+    }
+    if numerators.contains(&0) {
+        return Some(0);
+    }
+    let mut ns = numerators.to_vec();
+    let mut ds = denominators.to_vec();
+    for n in &mut ns {
+        for d in &mut ds {
+            let g = gcd(*n, *d);
+            *n /= g;
+            *d /= g;
+        }
+    }
+    let n = ns.into_iter().try_fold(1u128, |a, n| a.checked_mul(n))?;
+    let d = ds.into_iter().try_fold(1u128, |a, d| a.checked_mul(d))?;
+    Some(n / d)
+}
+
+pub(crate) fn cash_proceeds_fen(quantity: u64, price: f64, haircut: f64) -> Option<u128> {
+    let (pn, pd) = decimal_ratio(price)?;
+    let (hn, hd) = decimal_ratio(haircut)?;
+    rational_product_floor(
+        &[u128::from(quantity), pn, hd.checked_sub(hn)?, 100],
+        &[pd, hd],
+    )
+}
+
+/// Compare gross sources and uses without overflowing their cancelling totals.
+pub(crate) fn exact_balance_residual(positive: &[u128], negative: &[u128]) -> Option<i128> {
+    let mut pos = positive.to_vec();
+    let mut neg = negative.to_vec();
+    for p in &mut pos {
+        for n in &mut neg {
+            let common = (*p).min(*n);
+            *p -= common;
+            *n -= common;
+        }
+    }
+    let p = pos.into_iter().try_fold(0u128, |a, n| a.checked_add(n))?;
+    let n = neg.into_iter().try_fold(0u128, |a, n| a.checked_add(n))?;
+    if p >= n {
+        i128::try_from(p - n).ok()
+    } else {
+        i128::try_from(n - p).ok()?.checked_neg()
+    }
+}

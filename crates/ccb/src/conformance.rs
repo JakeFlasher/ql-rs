@@ -125,12 +125,15 @@ impl ConformanceCase {
                 self.tolerance,
             )
         });
-        let event_state_version_matches = match (tf, afv) {
-            (Some(left), Some(right)) => {
-                Some(left.diagnostics.event_state_version == right.diagnostics.event_state_version)
-            }
-            _ => None,
-        };
+        let versions = tf
+            .map(|r| &r.diagnostics.event_state_version)
+            .into_iter()
+            .chain(afv.map(|r| &r.diagnostics.event_state_version));
+        let event_state_version_matches = (tf.is_some() || afv.is_some()).then(|| {
+            versions
+                .into_iter()
+                .all(|v| *v == contract.state.event_version)
+        });
         let passed = event_trace_matches
             && event_state_version_matches.unwrap_or(true)
             && tf_observation
@@ -1029,8 +1032,8 @@ pub fn evaluate_cross_engine_conformance(
         &lsmc.diagnostics.event_state_version,
         &two_factor.report.diagnostics.event_state_version,
     ]
-    .windows(2)
-    .all(|pair| pair[0] == pair[1]);
+    .iter()
+    .all(|version| **version == contract.state.event_version);
     let no_arbitrage_bounds_satisfied = tf.total_price >= tf.bond_floor - 1e-8
         && afv.total_price >= afv.bond_floor - 1e-8
         && ctmc.total_price >= ctmc.bond_floor - 1e-8

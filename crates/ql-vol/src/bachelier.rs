@@ -1,6 +1,7 @@
 use crate::black::VolError;
 use implied_vol::{DefaultSpecialFn, ImpliedNormalVolatility};
 use ql_ad::{Real, ift_lift_1d};
+const FRAC_1_SQRT_2PI: f64 = 0.3989422804014327;
 pub fn bachelier_price<T: Real>(
     forward: T,
     strike: T,
@@ -18,6 +19,10 @@ pub fn bachelier_price<T: Real>(
         return T::from_f64(f64::NAN);
     }
     if expiry.val() <= 0.0 || normal_vol.val() <= 0.0 {
+        // Fixed-ATM right volatility derivative, not a joint F/K/vol Hessian.
+        if expiry.val() > 0.0 && normal_vol.val() == 0.0 && forward.val() == strike.val() {
+            return discount * normal_vol * expiry.sqrt() * FRAC_1_SQRT_2PI;
+        }
         return discount
             * if is_call {
                 (forward - strike).max_val(T::zero())
@@ -69,6 +74,11 @@ pub fn bachelier_greeks<T: Real>(
 ) -> (T, T, T, T, T, T, T, T) {
     if expiry.val() <= 0.0 || vol.val() <= 0.0 {
         let price = bachelier_price(forward, strike, vol, expiry, discount, is_call);
+        let vega = if expiry.val() > 0.0 && vol.val() == 0.0 && forward.val() == strike.val() {
+            discount * expiry.sqrt() * FRAC_1_SQRT_2PI
+        } else {
+            T::zero()
+        };
         let delta_undisc = if is_call {
             if forward.val() > strike.val() {
                 1.0
@@ -88,7 +98,7 @@ pub fn bachelier_greeks<T: Real>(
             price,
             discount * T::from_f64(delta_undisc),
             T::zero(),
-            T::zero(),
+            vega,
             T::zero(),
             -expiry * price,
             T::zero(),

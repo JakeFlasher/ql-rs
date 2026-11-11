@@ -596,3 +596,217 @@ fn fomc_bernoulli_standard_deviation_has_exact_deterministic_endpoints() {
         }
     }
 }
+
+#[test]
+fn heston_family_cos_shifted_windows_match_black_across_wide_strips() {
+    use ql_models::*;
+    let h = HestonParams {
+        v0: 0.04,
+        kappa: 1.0,
+        theta: 0.04,
+        sigma_v: 0.0,
+        rho: 0.0,
+    };
+    let b = BatesParams {
+        heston: h,
+        lambda: 0.0,
+        mu_j: -0.1,
+        sigma_j: 0.2,
+    };
+    let double = DoubleHestonParams {
+        factor1: HestonParams {
+            v0: 0.015,
+            theta: 0.015,
+            ..h
+        },
+        factor2: HestonParams {
+            v0: 0.025,
+            theta: 0.025,
+            ..h
+        },
+    };
+    let hybrid = HestonHullWhiteParams {
+        v0: h.v0,
+        kappa_v: h.kappa,
+        theta_v: h.theta,
+        xi_v: 0.0,
+        kappa_r: 0.1,
+        eta_r: 0.0,
+        rho_sv: 0.0,
+        rho_sr: 0.0,
+    };
+    let rough = LiftedHestonParams {
+        v0: h.v0,
+        lambda: 0.0,
+        theta: h.theta,
+        nu: 0.0,
+        rho: 0.0,
+        hurst: 0.15,
+        n_factors: 4,
+        r_n: 2.5,
+    };
+    // Unsorted, on both sides of the payoff boundary and beyond the return window.
+    let strikes = [100.0, 10000.0, 1.0, 100000.0, 10.0, 1000.0, 80.0, 120.0];
+    for n in [64, 256] {
+        let e = CosHestonEngine {
+            n_terms: n,
+            l_trunc: 12.0,
+        };
+        let hw = CosHestonHullWhiteEngine {
+            n_terms: n,
+            l_trunc: 12.0,
+        };
+        for r in [-0.02, 0.03] {
+            for is_call in [true, false] {
+                let strips = [
+                    e.price_strikes(&h, 100.0, r, 0.01, 1.0, &strikes, is_call),
+                    e.price_bates_strikes(&b, 100.0, r, 0.01, 1.0, &strikes, is_call),
+                    double_heston_cos_strip_prices(
+                        100.0, &strikes, 1.0, r, 0.01, &double, n, 12.0, is_call,
+                    ),
+                    hw.price_strip(&hybrid, 100.0, &strikes, r, 0.01, 1.0, is_call),
+                    lifted_heston_cos_price_strip(
+                        100.0, &strikes, 1.0, r, 0.01, &rough, n, 12.0, 64, is_call,
+                    ),
+                ];
+                for (i, &k) in strikes.iter().enumerate() {
+                    let exact = ql_vol::black_scholes_price(100.0, k, 0.2, 1.0, r, 0.01, is_call);
+                    let singles = [
+                        e.price(&h, 100.0, k, r, 0.01, 1.0, is_call),
+                        e.price_bates(&b, 100.0, k, r, 0.01, 1.0, is_call),
+                        double_heston_cos_price(100.0, k, 1.0, r, 0.01, &double, n, 12.0, is_call),
+                        hw.price(&hybrid, 100.0, k, r, 0.01, 1.0, is_call),
+                        lifted_heston_cos_price(
+                            100.0, k, 1.0, r, 0.01, &rough, n, 12.0, 64, is_call,
+                        ),
+                    ];
+                    for (family, (&single, strip)) in singles.iter().zip(&strips).enumerate() {
+                        assert!(
+                            (single - exact).abs() < 1e-8,
+                            "single {family}, N={n}, K={k}: {single} vs {exact}"
+                        );
+                        assert!(
+                            (strip[i] - exact).abs() < 1e-8,
+                            "strip {family}, N={n}, K={k}: {} vs {exact}",
+                            strip[i]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cos_moving_single_and_union_bounds_preserve_spot_strike_and_variance_jets() {
+    use ql_ad::{Dual2, Real};
+    use ql_models::{CosHestonEngine, HestonParams};
+    type D = Dual2<3>;
+    let sigma = D::variable(0.2, 2);
+    let p = HestonParams {
+        v0: sigma * sigma,
+        theta: sigma * sigma,
+        kappa: D::one(),
+        sigma_v: D::zero(),
+        rho: D::zero(),
+    };
+    let e = CosHestonEngine {
+        n_terms: 256,
+        l_trunc: 12.0,
+    };
+    for strike in [60.0, 120.0, 180.0] {
+        for is_call in [true, false] {
+            let (s, k, r, q, t) = (
+                D::variable(100.0, 0),
+                D::variable(strike, 1),
+                D::from_value(-0.02),
+                D::from_value(0.01),
+                D::one(),
+            );
+            let single = e.price(&p, s, k, r, q, t, is_call);
+            let strip = e.price_strikes(
+                &p,
+                s,
+                r,
+                q,
+                t,
+                &[k, D::from_value(80.0), D::from_value(140.0)],
+                is_call,
+            );
+            let exact = ql_vol::black_scholes_price(s, k, sigma, t, r, q, is_call);
+            for got in [single, strip[0]] {
+                assert!((got.val - exact.val).abs() < 1e-11);
+                for i in 0..3 {
+                    assert!((got.d1[i] - exact.d1[i]).abs() < 1e-10);
+                    for j in 0..3 {
+                        assert!((got.d2[i][j] - exact.d2[i][j]).abs() < 1e-9);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        e.price_strikes(
+            &p,
+            D::from_value(100.0),
+            D::zero(),
+            D::zero(),
+            D::one(),
+            &[],
+            true
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn heston_zero_kappa_cf_matches_independent_riccati_and_martingale() {
+    use ql_models::{Complex, CosHestonEngine, HestonParams};
+    fn riccati(p: &HestonParams<f64>, u: f64, t: f64) -> Complex<f64> {
+        let u = Complex::from_real(u);
+        let xi = Complex::from_real(p.kappa) - Complex::i() * u * (p.rho * p.sigma_v);
+        let q = u * u + Complex::i() * u;
+        let rhs = |b: Complex<f64>| b * b * (0.5 * p.sigma_v * p.sigma_v) - xi * b - q * 0.5;
+        let dt = t / 2048.0;
+        let (mut a, mut b) = (Complex::zero(), Complex::zero());
+        for _ in 0..2048 {
+            let k1 = rhs(b);
+            let b2 = b + k1 * (0.5 * dt);
+            let k2 = rhs(b2);
+            let b3 = b + k2 * (0.5 * dt);
+            let k3 = rhs(b3);
+            let b4 = b + k3 * dt;
+            a = a + (b + b2 * 2.0 + b3 * 2.0 + b4) * (p.kappa * p.theta * dt / 6.0);
+            b = b + (k1 + k2 * 2.0 + k3 * 2.0 + rhs(b4)) * (dt / 6.0);
+        }
+        (Complex::i() * u * (0.02 * t) + a + b * p.v0).exp()
+    }
+    for kappa in [0.0, 1e-10, 1e-5] {
+        let p = HestonParams {
+            v0: 0.04,
+            kappa,
+            theta: 0.06,
+            sigma_v: 0.3,
+            rho: -0.5,
+        };
+        for t in [0.25, 2.0] {
+            for u in [0.0, 1e-12, 1e-9, 1e-6, 0.1, 1.0, 10.0] {
+                let got = p.char_func_unit_spot(Complex::from_real(u), 0.02, 0.0, t);
+                let exact = riccati(&p, u, t);
+                assert!(
+                    (got.re - exact.re).abs() < 2e-11,
+                    "{kappa}, {u}: {got:?} vs {exact:?}"
+                );
+                assert!((got.im - exact.im).abs() < 2e-11);
+            }
+            let stock = p.char_func_unit_spot(Complex::from_f64(0.0, -1.0), 0.02, 0.0, t);
+            assert!((stock.re - (0.02 * t).exp()).abs() < 1e-14);
+            assert_eq!(stock.im, 0.0);
+            assert!(
+                CosHestonEngine::default()
+                    .price(&p, 100.0, 100.0, 0.02, 0.0, t, true)
+                    .is_finite()
+            );
+        }
+    }
+}

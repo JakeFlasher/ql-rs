@@ -747,3 +747,15 @@ fn validate_netting_book(
     }
     Ok(())
 }
+
+/// Pre-deal proposals use the same checked cash-unit ledger as the resolved book.
+/// No position, execution venue or collateral account is mutated.
+pub fn evaluate_convertible_book_predeal(
+    cache: &crate::PreparedConvertibleXvaGreekCache<'_, '_, '_>,
+    legs: &[(&crate::PreparedIncrementalConvertibleTrade<'_>, f64)],
+    limits: &[crate::ConvertiblePreDealLimit],
+) -> Result<crate::ConvertibleCombinedPreDealReport, ConvertibleBookError> {
+    Ok(crate::evaluate_combined_incremental_convertible_xva(
+        cache, legs, limits,
+    )?)
+}

@@ -1634,3 +1634,91 @@ pub(crate) fn recovery_conservation_error(contract: &ResolvedConvertibleBond) ->
         })
         .fold(0.0, f64::max)
 }
+
+/// Passive actions use the event book's priority/source order, not formula rank.
+pub(crate) fn passive_priority(action: &CorporateAction) -> u16 {
+    match action {
+        CorporateAction::Dividend { .. } | CorporateAction::EquityDistribution { .. } => 20,
+        _ => 30,
+    }
+}
+
+pub(crate) fn passive_event_key(
+    contract: &ResolvedConvertibleBond,
+    date: Date,
+    action: &CorporateAction,
+) -> (EventPhase, EventPriority) {
+    contract
+        .events_on(date)
+        .iter()
+        .find(|e| {
+            e.source_id == action.source_id()
+                && matches!(e.kind, EventKind::Dividend | EventKind::CorporateAction(_))
+        })
+        .map_or(
+            (
+                EventPhase::PreCashflow,
+                EventPriority(passive_priority(action)),
+            ),
+            |e| (e.phase, e.priority),
+        )
+}
+
+pub(crate) fn passive_actions_on(
+    contract: &ResolvedConvertibleBond,
+    market: &crate::market::ConvertibleMarketSnapshot,
+    date: Date,
+) -> Vec<CorporateAction> {
+    let mut actions: Vec<_> = contract
+        .events_on(date)
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Dividend => Some(CorporateAction::Dividend {
+                source_id: e.source_id.clone(),
+                ex_date: date,
+                amount_per_share: e.cash_amount,
+            }),
+            EventKind::CorporateAction(a)
+                if !matches!(
+                    a,
+                    CorporateAction::DownwardReset { .. }
+                        | CorporateAction::PartialRedemption { .. }
+                ) =>
+            {
+                Some(a.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    if market.dividends.iter().any(|d| d.date == date) {
+        let total: f64 = market
+            .dividends
+            .iter()
+            .filter(|d| d.date == date)
+            .map(|d| d.amount)
+            .sum();
+        let embedded: f64 = actions
+            .iter()
+            .filter_map(|a| match a {
+                CorporateAction::EquityDistribution {
+                    cash_dividend_per_share,
+                    ..
+                } => Some(*cash_dividend_per_share),
+                _ => None,
+            })
+            .sum();
+        actions.retain(|a| !matches!(a, CorporateAction::Dividend { .. }));
+        if total > embedded {
+            actions.push(CorporateAction::Dividend {
+                source_id: "market-dividend".into(),
+                ex_date: date,
+                amount_per_share: total - embedded,
+            });
+        }
+        actions.sort_by(|a, b| {
+            (passive_event_key(contract, date, a), a.source_id())
+                .cmp(&(passive_event_key(contract, date, b), b.source_id()))
+        });
+    }
+    actions
+}

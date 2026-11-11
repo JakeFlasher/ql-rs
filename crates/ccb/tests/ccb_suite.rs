@@ -62455,9 +62455,13 @@ fn adversarial_coupled_deterministic_default_absorbs_continuation() {
 
 #[test]
 fn adversarial_same_date_noncommuting_corporate_jumps_use_reverse_order() {
-    for dividend in [0.0, 1.0] {
-        let date = Date::from_ymd(2024, 6, 11).unwrap();
+    for (dividend, terminal) in [(0.0, false), (1.0, false), (0.0, true), (1.0, true)] {
         let mut spec = hand_spec();
+        let date = if terminal {
+            spec.maturity_date
+        } else {
+            Date::from_ymd(2024, 6, 11).unwrap()
+        };
         spec.conversion.window_start = spec.maturity_date;
         spec.corporate_actions = vec![
             CorporateAction::BonusOrSplit {

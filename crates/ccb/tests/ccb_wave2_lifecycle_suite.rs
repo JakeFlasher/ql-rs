@@ -1982,3 +1982,43 @@ fn w8_r2_f08_maturity_coverage_uses_resolved_payment_not_weekend_label() {
         100.0
     );
 }
+
+#[test]
+fn w9_f12_every_supplied_result_is_bound_to_the_contract() {
+    let c = resolve(spec(d(1, 5)), d(1, 2));
+    let m = market(d(1, 2), 5.0, 0.0);
+    let mut tf = price_tf_lattice(
+        &c,
+        &m,
+        &TfLatticeConfig::default(),
+        &DiagnosticsRequest::default(),
+    )
+    .unwrap();
+    let case = ConformanceCase::new(
+        "version",
+        Some(tf.total_price),
+        None,
+        1e-12,
+        canonical_event_trace(&c),
+    )
+    .unwrap();
+    assert_eq!(
+        case.evaluate(&c, Some(&tf), None)
+            .event_state_version_matches,
+        Some(true)
+    );
+    tf.diagnostics.event_state_version = EventLedgerVersion("stale".into());
+    assert!(!case.evaluate(&c, Some(&tf), None).passed);
+    let mut afv = AfvPdeResult {
+        total_price: tf.total_price,
+        bond_floor: tf.bond_floor,
+        equity_value: tf.equity_value,
+        diagnostics: tf.diagnostics.clone(),
+    };
+    assert!(!case.evaluate(&c, Some(&tf), Some(&afv)).passed);
+    tf.diagnostics.event_state_version = c.state.event_version.clone();
+    assert!(!case.evaluate(&c, Some(&tf), Some(&afv)).passed); // supplied, even though not priced by this case
+    afv.diagnostics.event_state_version = c.state.event_version.clone();
+    assert!(case.evaluate(&c, Some(&tf), Some(&afv)).passed);
+    assert!(!case.evaluate(&c, None, None).passed);
+}

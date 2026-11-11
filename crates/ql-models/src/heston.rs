@@ -23,8 +23,12 @@ impl<T: Real> HestonParams<T> {
         let i = Complex::i();
         if self.sigma_v.val().abs() < 1e-12 {
             let kappa_tau = self.kappa * tau;
-            let integrated_variance = if self.kappa.val().abs() < 1e-12 {
+            let integrated_variance = if kappa_tau.val().abs() < 1e-5 {
                 self.v0 * tau
+                    + (self.theta - self.v0)
+                        * tau
+                        * kappa_tau
+                        * (T::from_f64(0.5) - kappa_tau / 6.0 + kappa_tau * kappa_tau / 24.0)
             } else {
                 self.theta * tau
                     + (self.v0 - self.theta) * (T::one() - (-kappa_tau).exp()) / self.kappa
@@ -40,7 +44,26 @@ impl<T: Real> HestonParams<T> {
         let xi = Complex::from_real(self.kappa) - i * self.rho * self.sigma_v * u;
         let sig2 = self.sigma_v * self.sigma_v;
         let u2iu = u * u + i * u;
-        let d = (xi * xi + Complex::from_real(sig2) * u2iu).sqrt();
+        let d2 = xi * xi + Complex::from_real(sig2) * u2iu;
+        let z = d2 * tau * tau;
+        if z.re.val().hypot(z.im.val()) < 1e-10 {
+            // Entire functions of d² retain frequency jets at d=0, unlike
+            // taking Complex::sqrt first. B = -q*sinh(dt/2)/(d*psi_plus).
+            let one = Complex::one();
+            let sinhc = one
+                + z * (one / T::from_f64(24.0)
+                    + z * (one / T::from_f64(1920.0) + z / T::from_f64(322560.0)));
+            let cosh = one
+                + z * (one / T::from_f64(8.0)
+                    + z * (one / T::from_f64(384.0) + z / T::from_f64(46080.0)));
+            let psi_minus = sinhc * tau;
+            let psi_plus = cosh + xi * psi_minus * T::from_f64(0.5);
+            let a =
+                (xi * tau - psi_plus.ln() * T::from_f64(2.0)) * (self.kappa * self.theta / sig2);
+            let b = -u2iu * psi_minus / (psi_plus * T::from_f64(2.0));
+            return (i * u * (rate - div) * tau + a + b * self.v0).exp();
+        }
+        let d = d2.sqrt();
         let dot = xi.re.val() * d.re.val() + xi.im.val() * d.im.val();
         let r = if dot > 0.0 {
             (Complex::from_real(-sig2) * u2iu) / (xi + d)

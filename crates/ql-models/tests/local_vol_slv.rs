@@ -287,6 +287,9 @@ mod double_heston_cumulants {
     #[test]
     fn correlated_cumulants_match_closed_characteristic_function() {
         for factor in [
+            [0.04, 0.0, 0.05, 0.3, -0.7],
+            [0.04, 0.0, 0.05, 0.3, 0.0],
+            [0.04, 1e-8, 0.05, 0.3, -0.7],
             [0.04, 1.2, 0.05, 0.3, -0.7],
             [0.02, 0.4, 0.03, 0.2, 0.3],
             [0.09, 2.5, 0.02, 0.6, 0.8],
@@ -317,7 +320,8 @@ mod double_heston_cumulants {
                 let at_zero = curvature(0.0);
                 assert!((report.cumulant_c2_variance + at_zero).abs() < 1e-9);
                 let fourth = |h: f64| 2.0 * (curvature(h) - at_zero) / h.powi(2);
-                let expected = (4.0 * fourth(0.01) - fourth(0.02)) / 3.0;
+                let richardson = |h| (4.0 * fourth(h) - fourth(2.0 * h)) / 3.0;
+                let expected = (16.0 * richardson(0.005) - richardson(0.01)) / 15.0;
                 assert!(
                     (report.cumulant_c4_fourth - expected).abs() < 1e-9,
                     "{factor:?}, t={t}: {} vs {expected}",
@@ -920,5 +924,142 @@ fn checked_zabr_marks_unavailable_iv_and_rejects_invalid_inputs_without_floors()
         },
     ] {
         assert!(quote(&bad, 1.0, 1.0, 1.0).is_err());
+    }
+}
+
+#[test]
+fn zabr_zero_alpha_cev_limit_preserves_right_and_mixed_jets() {
+    use ql_models::{ZabrParams, try_evaluate_zabr_smile as quote};
+    fn factor(f: f64, k: f64, beta: f64) -> f64 {
+        if f == k {
+            f.powf(beta)
+        } else if beta == 1.0 {
+            (f - k) / (f / k).ln()
+        } else {
+            (f - k) * (1.0 - beta) / (k.powf(1.0 - beta) * ((1.0 - beta) * (f / k).ln()).exp_m1())
+        }
+    }
+    for beta in [0.0, 0.5, 1.0 - 1e-7, 1.0, 1.0 + 1e-7] {
+        for (f, k) in [(4.0, 4.0), (4.0, 1.0), (1.0, 4.0), (4.000001, 4.0)] {
+            type D = Dual2<3>;
+            let p = ZabrParams {
+                alpha: D::variable(0.0, 0),
+                beta: D::variable(beta, 1),
+                nu: D::zero(),
+                rho: D::zero(),
+                gamma: D::one(),
+            };
+            let q = quote(&p, D::variable(f, 2), D::from_value(k), D::one()).unwrap();
+            let expected = factor(f, k, beta);
+            assert_eq!(q.normal_vol.val, 0.0);
+            assert!((q.normal_vol.d1[0] - expected).abs() < 1e-13);
+            assert_eq!(q.normal_vol.d2[0][0], 0.0);
+            assert!(q.black_vol.is_none());
+            let h = 1e-4;
+            let db = (factor(f, k, beta + h) - factor(f, k, beta - h)) / (2.0 * h);
+            let df = (factor(f + h, k, beta) - factor(f - h, k, beta)) / (2.0 * h);
+            assert!((q.normal_vol.d2[0][1] - db).abs() < 3e-8);
+            assert!((q.normal_vol.d2[0][2] - df).abs() < 3e-8);
+            let call_slope = if f == k {
+                expected / std::f64::consts::TAU.sqrt()
+            } else {
+                0.0
+            };
+            assert!((q.call_price.d1[0] - call_slope).abs() < 1e-14);
+            let scalar = ZabrParams {
+                alpha: 0.0,
+                beta,
+                nu: 0.0,
+                rho: 0.0,
+                gamma: 1.0,
+            };
+            for alpha in [1e-7, 2e-7] {
+                let bumped = quote(&ZabrParams { alpha, ..scalar }, f, k, 1.0).unwrap();
+                assert!((bumped.normal_vol / alpha - expected).abs() < 1e-12);
+                if f == k {
+                    assert!((bumped.call_price / alpha - call_slope).abs() < 1e-12);
+                }
+            }
+            let zero_time = quote(&p, D::from_value(f), D::from_value(k), D::zero()).unwrap();
+            assert_eq!(zero_time.call_price.d1[0], 0.0);
+            assert!(quote(&ZabrParams { nu: 0.1, ..scalar }, f, k, 1.0).is_err());
+        }
+    }
+    let p = ZabrParams {
+        alpha: Dual::<1>::variable(0.0, 0),
+        beta: Dual::zero(),
+        nu: Dual::zero(),
+        rho: Dual::zero(),
+        gamma: Dual::one(),
+    };
+    let q = quote(&p, Dual::one(), Dual::one(), Dual::one()).unwrap();
+    assert_eq!(q.normal_vol.d[0], 1.0);
+    assert!((q.call_price.d[0] - 1.0 / std::f64::consts::TAU.sqrt()).abs() < 1e-15);
+}
+
+#[test]
+fn heston_zero_frequency_and_kappa_retain_parameter_and_frequency_jets() {
+    use ql_models::Complex;
+    for t in [0.25_f64, 1.0, 2.0] {
+        type D = Dual2<2>;
+        for sigma in [0.0, 0.3] {
+            let p = HestonParams {
+                v0: D::from_value(0.04),
+                kappa: D::variable(0.0, 1),
+                theta: D::from_value(0.06),
+                sigma_v: D::from_value(sigma),
+                rho: D::from_value(-0.5),
+            };
+            let log_phi = p
+                .char_func_unit_spot(
+                    Complex::from_real(D::variable(0.0, 0)),
+                    D::from_value(0.02),
+                    D::zero(),
+                    D::from_value(t),
+                )
+                .ln();
+            let variance =
+                0.04 * (t + 0.5 * sigma * t * t / 2.0 + sigma * sigma * t.powi(3) / 12.0);
+            assert_eq!(log_phi.re.val, 0.0);
+            assert_eq!(log_phi.im.val, 0.0);
+            assert!((log_phi.im.d1[0] - (0.02 - 0.5 * 0.04) * t).abs() < 1e-15);
+            assert!((log_phi.re.d2[0][0] + variance).abs() < 1e-14);
+            assert!((log_phi.im.d2[0][1] + (0.06 - 0.04) * t * t / 4.0).abs() < 1e-14);
+        }
+        type P = Dual2<5>;
+        let p = HestonParams {
+            v0: P::variable(0.04, 0),
+            kappa: P::variable(0.0, 1),
+            theta: P::variable(0.06, 2),
+            sigma_v: P::variable(0.3, 3),
+            rho: P::variable(-0.5, 4),
+        };
+        let phi = p.char_func_unit_spot(
+            Complex::zero(),
+            P::from_value(0.02),
+            P::zero(),
+            P::from_value(t),
+        );
+        assert_eq!(phi.re.val, 1.0);
+        assert_eq!(phi.im.val, 0.0);
+        for part in [phi.re, phi.im] {
+            assert_eq!(part.d1, [0.0; 5]);
+            assert_eq!(part.d2, [[0.0; 5]; 5]);
+        }
+        let p = HestonParams {
+            v0: Dual::from_value(0.04),
+            kappa: Dual::zero(),
+            theta: Dual::from_value(0.06),
+            sigma_v: Dual::from_value(0.3),
+            rho: Dual::from_value(-0.5),
+        };
+        let phi = p.char_func_unit_spot(
+            Complex::from_real(Dual::<1>::variable(0.0, 0)),
+            Dual::from_value(0.03),
+            Dual::zero(),
+            Dual::from_value(t),
+        );
+        assert_eq!(phi.re.val, 1.0);
+        assert!((phi.im.d[0] - 0.01 * t).abs() < 1e-15);
     }
 }

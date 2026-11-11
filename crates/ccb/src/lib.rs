@@ -42,13 +42,13 @@ pub mod hybrid_amc;
 pub use hybrid_amc::{
     HwGaussianStep, HwHazardCbModel, HybridCb3DEval, HybridCb3DValueGradient,
     HybridCb3DValueGradientHessian, HybridCbChebyshevSlice, HybridCbChebyshevSlice3D,
-    HybridCbChebyshevSurface, HybridCbConditionalState, HybridCbEvaluatorValue, HybridCbEventSide,
-    HybridCbGradientBranch, HybridCbHorizonRequest, HybridCbHorizonSlice,
-    HybridCbJointCounterparty, HybridCbJointEquity, HybridCbJointIssuer,
+    HybridCbChebyshevSurface, HybridCbCoefficientResponsePatch, HybridCbConditionalState,
+    HybridCbEvaluatorValue, HybridCbEventSide, HybridCbGradientBranch, HybridCbHorizonRequest,
+    HybridCbHorizonSlice, HybridCbJointCounterparty, HybridCbJointEquity, HybridCbJointIssuer,
     HybridCbJointPathWithTangents, HybridCbJointPoint, HybridCbJointSampler, HybridCbPathPoint,
     HybridCbPathTangents, HybridCbRiskDirection, HybridCbSurfaceDiagnostics, HybridCbSurfaceEval,
-    HybridCbSurfaceRequest, HybridCbSurfaceValueGradientEval, PreparedHybridCbModel,
-    calibration_forward, default_jump_compensator, factor_psd_covariance,
+    HybridCbSurfaceRequest, HybridCbSurfaceValueGradientEval, ParameterResponseSource,
+    PreparedHybridCbModel, calibration_forward, default_jump_compensator, factor_psd_covariance,
     fit_hybrid_cb_chebyshev_slice, fit_hybrid_cb_chebyshev_slice_3d,
     fit_hybrid_cb_chebyshev_surface, hw_b_kernel, hw_c_kernel, hw_d_kernel, hw_discount_shift,
     hw_e_kernel, hw_gaussian_step, interpolate_slv_leverage, prepare_hybrid_cb_model,
@@ -316,6 +316,12 @@ pub use analytics::{
 };
 pub use calendar::*;
 pub use calibration::*;
+pub use calibration::{
+    CbDeliveryCalibrationConfig, CbDeliveryCalibrationReport, CbDeliveryOasBorrowConfig,
+    CbDeliveryOasBorrowReport, CbDeliveryPanelRow, DeliveryDerivativeStatus, DeliveryFitParameter,
+    DeliveryFitQuote, DeliveryOasReference, DeliveryPanelClaim, DeliveryParameterLoading,
+    calibrate_cb_delivery_clause_panel_joint, solve_cb_delivery_oas_and_implied_borrow,
+};
 pub use cashflows::*;
 pub use conformance::*;
 pub use contract::*;
@@ -613,5 +619,6 @@ pub use analytics::{
 
 // Shared checked risk primitives for portfolio adapters without another dependency edge.
 pub use ql_xva::{
-    ChebyshevJet3D, CheckedSensitivityImModel, SensitivityImFactor, SensitivityImStatus,
+    ChebyshevJet3D, CheckedSensitivityImModel, SensitivityImFactor, SensitivityImScalar,
+    SensitivityImStatus,
 };

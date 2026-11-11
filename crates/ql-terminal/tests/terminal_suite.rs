@@ -1062,6 +1062,128 @@ fn w7_risk_snapshot_binds_typed_book_validates_atomically_and_labels_units() {
             Some(wrapped.clone())
         );
     }
+    let universe = PreparedConvertibleXvaRoutingUniverse::new(vec![
+        prepare_convertible_netting_set_xva(&margin_trades, &margin_xva).unwrap(),
+    ])
+    .unwrap();
+    let risk = NettingXvaRiskConfig {
+        factors: vec![
+            NettingXvaRiskFactor::LogSpot {
+                equity_id: "e".into(),
+            },
+            NettingXvaRiskFactor::EquityFlatVolatility {
+                equity_id: "e".into(),
+            },
+        ],
+        scope: NettingXvaRiskScope::FrozenSurfacePathLaw,
+        include_trade_marginals: false,
+        include_removals: false,
+    };
+    let margins = [universe.sets()[0]
+        .prepare_margin_cache(&margin, &risk)
+        .unwrap()];
+    let nodes = [prepare_convertible_xva_greek_cache(
+        &margins[0],
+        &ConvertibleGreekPreparation {
+            equity_id: "e",
+            issuer_id: "i",
+            scope: ConvertibleGreekScope::FrozenSurrogatePathLaw,
+            responses: &[],
+        },
+    )
+    .unwrap()];
+    let routing = PreparedConvertibleXvaRoutingCache::new(&universe, &nodes).unwrap();
+    let routes = [ConvertiblePreDealRoute {
+        route_id: "offset".into(),
+        source: None,
+        destination: 0,
+        signed_face: -50.0,
+        execution_fee: 0.01,
+    }];
+    let candidates = [ConvertibleAuctionCandidate {
+        candidate_id: "offset",
+        rfq_group: "rfq",
+        spec: IncrementalConvertibleCandidateSpec {
+            trade: ConvertibleNettingSetTradeSpec {
+                trade_id: "offset",
+                ..margin_trades[0].clone()
+            },
+            ascot_risk_patches: &[],
+            parameter_responses: &[],
+        },
+        routes: &routes,
+    }];
+    let predeal = evaluate_batch_predeal_convertible_xva_and_novation(
+        &routing,
+        &candidates,
+        &ConvertibleAuctionRequest {
+            mode: ConvertibleAuctionMode::BestSingle,
+            required_groups: &["rfq".into()],
+            max_selected: 1,
+            max_evaluations: 4,
+            limits: &[vec![]],
+        },
+    )
+    .unwrap();
+    assert!(
+        predeal
+            .selected
+            .as_ref()
+            .unwrap()
+            .incremental
+            .xva
+            .im_funding_cost
+            < 0.0
+    );
+    let wrapped = attached
+        .clone()
+        .with_netting_set_margin_risk(margins[0].report().clone())
+        .unwrap();
+    let snapshot = ql_terminal::ConvertiblePreDealDeskSnapshot {
+        desks: vec![wrapped],
+        predeal: Arc::new(predeal),
+    };
+    desk.try_install_convertible_predeal_snapshot(snapshot.clone())
+        .unwrap();
+    assert_eq!(desk.convertible_predeal_snapshot(), Some(&snapshot));
+    assert!(
+        snapshot
+            .predeal_rows()
+            .iter()
+            .any(|(label, _)| label.contains("MVA"))
+    );
+    for field in 0..7 {
+        let mut bad = snapshot.clone();
+        let r = Arc::make_mut(&mut bad.predeal);
+        match field {
+            0 => r.selected.as_mut().unwrap().objective += 1.0,
+            1 => r.rows[0].route.signed_face += 1.0,
+            2 => r.rows[0].route.destination = 1,
+            3 => {
+                r.selected.as_mut().unwrap().sets[0].sensitivities[0].standard_error =
+                    Some([-1.0; 10])
+            }
+            4 => r.selected.as_mut().unwrap().sets[0]
+                .expected_posted_im_change
+                .pop()
+                .map(|_| ())
+                .unwrap(),
+            5 => r.total_bundles = Some(100),
+            _ => bad.desks[0].snapshot.scenario = ScenarioKind::RatesPlus50Bp,
+        }
+        assert!(
+            desk.try_install_convertible_predeal_snapshot(bad).is_err(),
+            "corruption {field}"
+        );
+        assert_eq!(desk.convertible_predeal_snapshot(), Some(&snapshot));
+    }
+    desk.step_tick();
+    assert!(desk.convertible_predeal_snapshot().is_none());
+    assert!(desk.convertible_desk_snapshot().is_some()); // legacy frozen panel is unchanged
+    desk.try_install_convertible_predeal_snapshot(snapshot.clone())
+        .unwrap();
+    desk.base_market.eq_spot += 1.0;
+    assert!(desk.convertible_predeal_snapshot().is_none());
     desk.set_scenario(ScenarioKind::RatesPlus50Bp);
     assert!(desk.convertible_desk_snapshot().is_none());
 }

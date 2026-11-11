@@ -541,3 +541,102 @@ fn w8_checked_sensitivity_im_nets_ids_and_preserves_first_second_derivatives() {
         .is_err()
     );
 }
+
+#[test]
+fn w9_checked_im_tiny_jets_nullspace_and_nonfinite_lanes() {
+    use ql_ad::Dual2;
+    use ql_xva::{CheckedSensitivityImModel, SensitivityImFactor, SensitivityImStatus};
+    let factors = |n, threshold| {
+        (0..n)
+            .map(|i| SensitivityImFactor {
+                id: format!("f{i}"),
+                risk_weight: 1.0,
+                concentration_threshold: threshold,
+            })
+            .collect()
+    };
+    let one = CheckedSensitivityImModel::new(factors(1, None), &[vec![1.0]]).unwrap();
+    for s in [1e-300, 1e-160, 1e-154, 1e-80, 1.0, 1e160] {
+        for sign in [-1.0, 1.0] {
+            let x = one
+                .evaluate_netted(&[Dual2::<1>::variable(sign * s, 0)])
+                .unwrap();
+            assert_eq!(x.status, SensitivityImStatus::Smooth);
+            assert_eq!(x.margin.val, s);
+            assert_eq!(x.margin.d1, [sign]);
+            assert_eq!(x.margin.d2, [[0.0]]);
+            assert_eq!(
+                one.evaluate_netted(&[Dual::<1>::variable(sign * s, 0)])
+                    .unwrap()
+                    .margin
+                    .d,
+                [sign]
+            );
+        }
+    }
+    let independent =
+        CheckedSensitivityImModel::new(factors(2, None), &[vec![1.0, 0.0], vec![0.0, 1.0]])
+            .unwrap();
+    let x = independent
+        .evaluate_netted(&[
+            Dual2::<2>::variable(1e-160, 0),
+            Dual2::<2>::variable(0.0, 1),
+        ])
+        .unwrap()
+        .margin;
+    assert_eq!(x.d1, [1.0, 0.0]);
+    assert_eq!(x.d2[0], [0.0, 0.0]);
+    assert!((x.d2[1][1] / 1e160 - 1.0).abs() < 1e-14);
+    assert!(
+        independent
+            .evaluate_netted(&[
+                Dual2::<2>::variable(1e-320, 0),
+                Dual2::<2>::variable(0.0, 1)
+            ])
+            .is_err()
+    );
+    for rho in [0.5, 1.0] {
+        let correlated =
+            CheckedSensitivityImModel::new(factors(2, None), &[vec![1.0, rho], vec![rho, 1.0]])
+                .unwrap();
+        for s in [1e-160, 1e-150] {
+            let j = correlated
+                .evaluate_netted(&[Dual2::<2>::variable(s, 0), Dual2::<2>::variable(0.0, 1)])
+                .unwrap()
+                .margin;
+            assert_eq!(j.d1, [1.0, rho]);
+            assert_eq!(j.d2[0], [0.0, 0.0]);
+            assert!((j.d2[1][1] * s - (1.0 - rho * rho)).abs() < 1e-14);
+        }
+    }
+    let singular =
+        CheckedSensitivityImModel::new(factors(2, Some(1.0)), &[vec![1.0, 1.0], vec![1.0, 1.0]])
+            .unwrap();
+    assert_eq!(
+        singular.evaluate_netted(&[4.0, -4.0]).unwrap().status,
+        SensitivityImStatus::AtKink
+    );
+    assert_eq!(
+        singular
+            .directional_derivative_at_nullspace(&[4.0, -4.0], &[1.0, 0.0])
+            .unwrap(),
+        3.0
+    );
+    assert_eq!(
+        singular
+            .directional_derivative_at_nullspace(&[4.0, -4.0], &[1.0, -1.0])
+            .unwrap(),
+        0.0
+    );
+    let concentrated =
+        CheckedSensitivityImModel::new(factors(1, Some(2.5e-161)), &[vec![1.0]]).unwrap();
+    let c = concentrated
+        .evaluate_netted(&[Dual2::<1>::variable(1e-160, 0)])
+        .unwrap()
+        .margin;
+    assert!((c.d1[0] - 3.0).abs() < 1e-14);
+    assert!((c.d2[0][0] / 1.5e160 - 1.0).abs() < 1e-14);
+    let mut invalid = Dual2::<1>::from_value(0.0);
+    invalid.d2[0][0] = f64::NAN;
+    assert!(one.evaluate_netted(&[invalid]).is_err());
+}

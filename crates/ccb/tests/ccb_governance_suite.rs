@@ -882,6 +882,7 @@ fn dividend_coupon_stamp_commission_and_calendar_funding_accounting() {
         locked_today_shares: 2.0,
         pending_conversion_shares: 3.0,
         short_borrowed_shares: 4.0,
+        same_day_borrowed_shares: 0.0,
         locate_capacity_shares: 4.0,
         cash: 100.0,
     };
@@ -1827,6 +1828,7 @@ fn policy_zero_proxy_reduces_to_legacy_and_all_key_coordinates_are_preserved() {
             locked_today_shares: 3.0,
             pending_conversion_shares: 1.0,
             short_borrowed_shares: 1.0,
+            same_day_borrowed_shares: 0.0,
             locate_capacity_shares: 4.0,
             cash: -30.0,
         };
@@ -3835,5 +3837,716 @@ fn w8_r2_f08_call_registration_clock_survives_conversion_cutoff() {
             .unwrap()
             .holder_price_per_unit,
         110.0
+    );
+}
+
+#[test]
+fn w9_f01_coupled_call_respects_senior_put() {
+    let mut s = spec(1);
+    s.issuer_calls.push(call(d(9), None));
+    let mut p = put(d(9), None);
+    p.price = 150.0;
+    s.holder_puts.push(p);
+    let mut c = resolve(s);
+    let mut policy = c.event_book.conflict_policy.clone();
+    policy.priority.swap(1, 2);
+    c.event_book = ResolvedEventBook::new(c.event_book.events.clone(), policy).unwrap();
+    let mut cfg = w8_coupled(&c, &[1], 300.0);
+    cfg.holder_blocks[0].conversion_choices.clear();
+    cfg.institutional.initial_state.annual_put = AnnualPutState::DeclarationOpen {
+        first: d(8),
+        last: d(9),
+    };
+    cfg.institutional.lawful_decline_call_end_dates = vec![(d(8), d(10))];
+    cfg.institutional.call_notice_dates = vec![CbResolvedNoticeDates {
+        announcement: d(8),
+        last_trade: d(8),
+        last_conversion: d(8),
+        registration: d(8),
+        payment: d(8),
+    }];
+    let r = solve_cb_coupled_institutional_game(&c, &market(5.0, 0.0, 0.0, 0.0), &cfg).unwrap();
+    assert_eq!(r.aggregate_holder_wealth, 150.0);
+}
+#[test]
+fn w9_f02_total_equity_loss_wipes_scalar_equity() {
+    let mut s = spec(1);
+    s.default_terms.default_date = Some(d(8));
+    assert_eq!(s.default_terms.equity_loss, 1.0);
+    let c = resolve(s);
+    let mut cfg = w7_institutional_config(&c, &[5.0; 2]);
+    cfg.initial_state.existing_shares = 10.0;
+    cfg.initial_state.firm_assets = 300.0;
+    let r = solve_cb_institutional_governance_game(&c, &market(5.0, 0.0, 0.0, 0.0), &cfg).unwrap();
+    assert_eq!(r.holder_price_per_unit, 40.0);
+    assert_eq!(r.shareholder_utility_per_share, 0.0);
+}
+fn w9_replay(orders: Vec<CbHedgeOrder>) -> CbHedgeReplayReport {
+    let initial = CbHedgeInventoryState {
+        cb_units: 0.0,
+        sellable_shares: 0.0,
+        locked_today_shares: 0.0,
+        pending_conversion_shares: 0.0,
+        short_borrowed_shares: 0.0,
+        locate_capacity_shares: 100.0,
+        cash: 0.0,
+        ..Default::default()
+    };
+    let bar = CbMarketSessionBar {
+        date: d(8),
+        stock_open: 10.0,
+        stock_close: 10.0,
+        cb_dirty_close: 100.0,
+        cb_model_delta: 0.0,
+        stock_dividend_per_share: 0.0,
+        cb_coupon_per_unit: 0.0,
+        limit_up_locked: false,
+        limit_down_locked: false,
+        borrow_recall_shares: 0.0,
+    };
+    replay_cb_t0_t1_hedge_book_with_orders(
+        &initial,
+        &[bar],
+        &[CbHedgeSessionOrders {
+            date: d(8),
+            close_orders: orders,
+        }],
+        &CbHedgeExecutionConfig {
+            stock_stamp_duty_sell_bps: 0.0,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+#[test]
+fn w9_f10_same_day_short_repayment() {
+    let r = w9_replay(vec![
+        CbHedgeOrder::TradeStock { shares: -100.0 },
+        CbHedgeOrder::TradeStock { shares: 100.0 },
+    ]);
+    assert_eq!(r.final_state.short_borrowed_shares, 100.0);
+    assert_eq!(r.final_state.locked_today_shares, 100.0);
+    assert_eq!(r.blocked_trade_count, 0);
+}
+
+fn w9_lending_state() -> CbInstitutionalLendingState {
+    CbInstitutionalLendingState {
+        conversion_price_fen: 1000,
+        active_bonds: 0,
+        external_bonds: 0,
+        owned_shares: Default::default(),
+        borrow_lots: vec![],
+        cash: CbLendingCashAccounts {
+            free_cash_fen: 100_000,
+            ..Default::default()
+        },
+        call_notice_deadline: None,
+        call_cash_per_bond_fen: 0,
+        legal_history_mask: 0,
+        halted_reason: None,
+        last_session: None,
+        last_stock_price_fen: 1000,
+        pending_reset: None,
+        issuer_cash_fen: 100_000,
+        issuer_assets_fen: 100_000,
+        original_shares: 10,
+        issued_conversion_shares: 0,
+        issuer_defaulted: false,
+    }
+}
+fn w9_lending_node(day: u8) -> CbInstitutionalLendingNode {
+    CbInstitutionalLendingNode {
+        date: d(day),
+        stock_bid_fen: 1000,
+        stock_ask_fen: 1000,
+        cb_bid_fen: 10000,
+        cb_ask_fen: 10000,
+        session_locate_supply_shares: 100,
+        session_ask_depth_shares: 100,
+        session_bid_depth_shares: 100,
+        cb_depth_bonds: 100,
+        stock_trading_halted: false,
+        cb_trading_halted: false,
+        conversion_suspended: false,
+        limit_up: false,
+        limit_down: false,
+        dividend_fen_per_share: 0,
+        borrow_offers: vec![CbLendingBorrowOffer {
+            offer_id: "broker".into(),
+            lender_source: CbLenderSource::BrokerInventory,
+            available_shares: 100,
+            maturity_date: d(12),
+            annual_fee_bps: 0,
+        }],
+        recalls: vec![],
+        call_eligible: false,
+        reset_eligible: false,
+        put_eligible: false,
+        other_attending_shares: 0,
+        other_yes_shares: 0,
+        legal_history_mask: 0,
+        issuer_default: false,
+        successors: vec![],
+    }
+}
+fn w9_short() -> CbInstitutionalLendingAction {
+    CbInstitutionalLendingAction {
+        action_id: "short".into(),
+        short_sell_new_shares: 10,
+        borrow_offer_id: Some("broker".into()),
+        ..Default::default()
+    }
+}
+#[test]
+fn w9_k3a_gross_loans_locks_segregation_and_credit_conserve_exactly() {
+    let c = resolve(spec(4));
+    let terms = CbInstitutionalLendingTerms::default();
+    let mut a = w9_short();
+    a.buy_stock_shares = 10;
+    let t = advance_cb_institutional_lending_state(
+        &c,
+        &terms,
+        &w9_lending_state(),
+        &w9_lending_node(8),
+        &a,
+    )
+    .unwrap();
+    assert_eq!(t.state.borrow_lots[0].shares, 10);
+    assert_eq!(t.state.owned_shares.locked_today_shares, 10);
+    assert_eq!(t.state.cash.free_cash_fen, 80_000);
+    assert_eq!(t.state.cash.restricted_short_proceeds_fen, 10_000);
+    assert_eq!(t.state.cash.margin_collateral_fen, 10_000);
+    assert_eq!(
+        (
+            t.cash_conservation_residual_fen,
+            t.share_conservation_residual,
+            t.loan_conservation_residual
+        ),
+        (0, 0, 0)
+    );
+    let mut illegal = w9_short();
+    illegal.return_shares_by_buy = 10;
+    assert!(
+        advance_cb_institutional_lending_state(
+            &c,
+            &terms,
+            &w9_lending_state(),
+            &w9_lending_node(8),
+            &illegal
+        )
+        .is_err()
+    );
+    let returned = advance_cb_institutional_lending_state(
+        &c,
+        &terms,
+        &t.state,
+        &w9_lending_node(9),
+        &CbInstitutionalLendingAction {
+            return_shares_from_inventory: 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(returned.state.borrow_lots.is_empty());
+    assert_eq!(returned.state.cash.free_cash_fen, 100_000);
+    assert_eq!(returned.state.owned_shares.sellable_shares, 0);
+    let mut empty = w9_lending_state();
+    empty.cash.free_cash_fen = 0;
+    empty.external_bonds = 1;
+    let mut buy = w9_short();
+    buy.buy_cb_bonds = 1;
+    assert!(
+        advance_cb_institutional_lending_state(&c, &terms, &empty, &w9_lending_node(8), &buy)
+            .is_err()
+    );
+    empty.cash.credit_facility_limit_fen = 20_000;
+    let funded =
+        advance_cb_institutional_lending_state(&c, &terms, &empty, &w9_lending_node(8), &buy)
+            .unwrap();
+    assert_eq!(funded.state.cash.credit_facility_drawn_fen, 20_000);
+    assert_eq!(funded.state.cash.restricted_short_proceeds_fen, 10_000);
+}
+#[test]
+fn w9_k3a_source_pause_real_session_clock_and_recall_information_phase() {
+    let mut s = spec(10);
+    s.issuer_calls.push(call(d(18), None));
+    let c = resolve(s);
+    let terms = CbInstitutionalLendingTerms {
+        csf_paused: true,
+        ..Default::default()
+    };
+    let mut n = w9_lending_node(12);
+    n.borrow_offers[0].maturity_date = d(18);
+    n.call_eligible = true;
+    let mut a = w9_short();
+    a.board = CbLendingBoardAction::Call { deadline: d(17) };
+    let t =
+        advance_cb_institutional_lending_state(&c, &terms, &w9_lending_state(), &n, &a).unwrap();
+    assert_eq!(t.state.borrow_lots[0].earliest_return_date, d(15));
+    assert_eq!(t.state.borrow_lots[0].recall_deadline, Some(d(15)));
+    assert_eq!(t.forced_buyin_shares, 0); // after-close call cannot buy at today's quote
+    n.borrow_offers[0].lender_source = CbLenderSource::CsfTransfer;
+    assert!(
+        advance_cb_institutional_lending_state(&c, &terms, &w9_lending_state(), &n, &a).is_err()
+    );
+    let mut next = w9_lending_node(15);
+    next.limit_up = true;
+    let blocked =
+        advance_cb_institutional_lending_state(&c, &terms, &t.state, &next, &Default::default())
+            .unwrap();
+    assert_eq!(blocked.missed_return_shares, 10);
+    assert!(blocked.state.halted_reason.is_some());
+    assert_eq!(blocked.state.borrow_lots[0].shares, 10);
+    let mut next = w9_lending_node(16);
+    next.stock_ask_fen = 1200;
+    next.stock_bid_fen = 1200;
+    let filled = advance_cb_institutional_lending_state(
+        &c,
+        &terms,
+        &blocked.state,
+        &next,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(filled.forced_buyin_shares, 10);
+    assert!(filled.state.borrow_lots.is_empty());
+    assert_eq!(filled.state.cash.free_cash_fen, 98_000);
+}
+#[test]
+fn w9_k3a_frozen_conversion_cohorts_and_registered_share_votes() {
+    let c = resolve(spec(10));
+    let terms = CbInstitutionalLendingTerms {
+        conversion_settlement_lag_days: 2,
+        ..Default::default()
+    };
+    let mut state = w9_lending_state();
+    state.active_bonds = 2;
+    let first = advance_cb_institutional_lending_state(
+        &c,
+        &terms,
+        &state,
+        &w9_lending_node(8),
+        &CbInstitutionalLendingAction {
+            holder_convert_bonds: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        first.state.owned_shares.pending_cohorts[0].shares_deliverable,
+        10
+    );
+    let mut n = w9_lending_node(9);
+    n.reset_eligible = true;
+    n.other_attending_shares = 3;
+    n.other_yes_shares = 2;
+    let reset = advance_cb_institutional_lending_state(
+        &c,
+        &terms,
+        &first.state,
+        &n,
+        &CbInstitutionalLendingAction {
+            board: CbLendingBoardAction::Reset {
+                conversion_price_fen: 500,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(reset.state.conversion_price_fen, 500); // exact two-thirds
+    assert_eq!(
+        reset.state.owned_shares.pending_cohorts[0].shares_deliverable,
+        10
+    );
+    let second = advance_cb_institutional_lending_state(
+        &c,
+        &terms,
+        &reset.state,
+        &w9_lending_node(10),
+        &CbInstitutionalLendingAction {
+            holder_convert_bonds: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(second.state.owned_shares.sellable_shares, 10);
+    assert_eq!(
+        second.state.owned_shares.pending_cohorts[0].shares_deliverable,
+        20
+    );
+    assert_eq!(
+        second.state.owned_shares.pending_cohorts[0].available_date,
+        d(12)
+    );
+    assert!(
+        advance_cb_institutional_lending_state(
+            &c,
+            &terms,
+            &second.state,
+            &w9_lending_node(15),
+            &Default::default()
+        )
+        .is_err()
+    );
+}
+#[test]
+fn w9_k3a_dividend_recall_is_future_and_cash_compensation_is_not_a_second_dividend() {
+    let c = resolve(spec(4));
+    let terms = CbInstitutionalLendingTerms {
+        dividend_triggers_lender_recall: true,
+        ..Default::default()
+    };
+    let borrowed = advance_cb_institutional_lending_state(
+        &c,
+        &terms,
+        &w9_lending_state(),
+        &w9_lending_node(8),
+        &w9_short(),
+    )
+    .unwrap();
+    let mut n = w9_lending_node(9);
+    n.dividend_fen_per_share = 10;
+    let t = advance_cb_institutional_lending_state(
+        &c,
+        &terms,
+        &borrowed.state,
+        &n,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(t.manufactured_dividends_fen, 100);
+    assert_eq!(t.external_cash_received_fen, 0);
+    assert_eq!(t.state.borrow_lots[0].recall_deadline, Some(d(10)));
+    assert_eq!(t.forced_buyin_shares, 0);
+    assert_eq!(t.state.cash.restricted_short_proceeds_fen, 9900);
+}
+#[test]
+fn w9_f11_segregated_compatibility_rejects_short_proceeds_as_cb_funding() {
+    let initial = CbSegregatedHedgeState {
+        inventory: CbHedgeInventoryState {
+            locate_capacity_shares: 100.0,
+            ..Default::default()
+        },
+        cash: Default::default(),
+    };
+    let config = CbSegregatedHedgeConfig {
+        execution: no_fees(),
+        initial_short_margin_ratio: 0.0,
+        maintenance_margin_ratio: 0.0,
+    };
+    let orders = vec![CbHedgeSessionOrders {
+        date: d(8),
+        close_orders: vec![
+            CbHedgeOrder::TradeStock { shares: -100.0 },
+            CbHedgeOrder::TradeCb { units: 10.0 },
+        ],
+    }];
+    let r = replay_cb_t0_t1_hedge_book_segregated(
+        &initial,
+        &[bar(8, 10.0, 10.0, 0.0)],
+        &orders,
+        &config,
+    )
+    .unwrap();
+    assert_eq!(r.final_state.inventory.cb_units, 0.0);
+    assert_eq!(r.final_state.cash.restricted_short_proceeds_fen, 100_000);
+    assert_eq!(r.blocked_trade_count, 1);
+    let mut funded = initial;
+    funded.cash.credit_facility_limit_fen = 100_000;
+    let r = replay_cb_t0_t1_hedge_book_segregated(
+        &funded,
+        &[bar(8, 10.0, 10.0, 0.0)],
+        &orders,
+        &config,
+    )
+    .unwrap();
+    assert_eq!(r.final_state.inventory.cb_units, 10.0);
+    assert_eq!(r.final_state.cash.credit_facility_drawn_fen, 100_000);
+    assert_eq!(r.final_state.cash.restricted_short_proceeds_fen, 100_000);
+}
+#[test]
+fn w9_k3a_finite_game_matches_independent_short_profit_oracle_and_budget() {
+    let c = resolve(spec(1));
+    let mut nodes = vec![w9_lending_node(8), w9_lending_node(9)];
+    nodes[0].successors = vec![(1, 1.0)];
+    nodes[0].borrow_offers[0].maturity_date = d(9);
+    nodes[1].stock_bid_fen = 900;
+    nodes[1].stock_ask_fen = 900;
+    let wait = CbInstitutionalLendingAction {
+        action_id: "wait".into(),
+        ..Default::default()
+    };
+    let mut cfg = CbInstitutionalLendingGameConfig {
+        terms: Default::default(),
+        initial: w9_lending_state(),
+        holder_actions: vec![vec![wait.clone(), w9_short()], vec![wait]],
+        board_actions: vec![vec![CbLendingBoardAction::Hold]; 2],
+        max_actions_per_state: 10,
+        max_depth: 8,
+    };
+    let r = solve_cb_institutional_game_with_securities_lending_and_t1_hedge(
+        &c,
+        &market(10.0, 0.0, 0.0, 0.0),
+        &cfg,
+        &nodes,
+    )
+    .unwrap();
+    // Independent complete strategy enumeration: hold = 1000; short = 1000+10*(10-9).
+    assert_eq!(r.holder_wealth, 1010.0);
+    assert_eq!(r.initial_action.action_id, "short");
+    assert_eq!(r.independent_deviation_residual, None);
+    cfg.terms.max_explored_states = 1;
+    assert!(matches!(
+        solve_cb_institutional_game_with_securities_lending_and_t1_hedge(
+            &c,
+            &market(10.0, 0.0, 0.0, 0.0),
+            &cfg,
+            &nodes
+        ),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+}
+#[test]
+fn w9_f10_mixed_old_new_loans_return_only_the_old_vintage_and_preserve_policy_key() {
+    let initial = CbHedgeInventoryState {
+        short_borrowed_shares: 5.0,
+        locate_capacity_shares: 20.0,
+        ..Default::default()
+    };
+    let orders = [CbHedgeSessionOrders {
+        date: d(8),
+        close_orders: vec![
+            CbHedgeOrder::TradeStock { shares: -5.0 },
+            CbHedgeOrder::TradeStock { shares: 10.0 },
+        ],
+    }];
+    let t = replay_cb_t0_t1_hedge_book_with_orders(
+        &initial,
+        &[bar(8, 10.0, 10.0, 0.0)],
+        &orders,
+        &no_fees(),
+    )
+    .unwrap();
+    assert_eq!(t.final_state.short_borrowed_shares, 5.0);
+    assert_eq!(t.final_state.same_day_borrowed_shares, 5.0);
+    assert_eq!(t.final_state.locked_today_shares, 5.0);
+    let mut old = t.final_state;
+    old.same_day_borrowed_shares = 0.0;
+    assert_ne!(
+        T0T1PolicyStateKey::new(0, 0, &old).unwrap(),
+        T0T1PolicyStateKey::new(0, 0, &t.final_state).unwrap()
+    );
+}
+
+#[test]
+fn w9_k3a_default_precedes_election_without_confiscating_broker_cash() {
+    let c = resolve(spec(1));
+    let terms = CbInstitutionalLendingTerms::default();
+    let mut initial = w9_lending_state();
+    initial.active_bonds = 1;
+    let mut n = w9_lending_node(8);
+    n.issuer_default = true;
+    n.stock_bid_fen = 0;
+    n.stock_ask_fen = 0;
+    let t = advance_cb_institutional_lending_state(&c, &terms, &initial, &n, &Default::default())
+        .unwrap();
+    assert_eq!(t.state.active_bonds, 0);
+    assert!(t.state.issuer_defaulted);
+    assert_eq!(t.state.cash.free_cash_fen, 104000);
+    assert_eq!(t.cash_conservation_residual_fen, 0);
+    assert!(
+        advance_cb_institutional_lending_state(
+            &c,
+            &terms,
+            &initial,
+            &n,
+            &CbInstitutionalLendingAction {
+                holder_convert_bonds: 1,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+}
+#[test]
+fn w9_k3a_no_lending_cash_exit_reduces_to_repaired_coupled_game() {
+    let c = resolve(spec(1));
+    let mut coupled = w8_coupled(&c, &[1], 300.0);
+    coupled.holder_blocks[0].conversion_choices.clear();
+    let market = market(5.0, 0.0, 0.0, 0.0);
+    let base = solve_cb_coupled_institutional_game(&c, &market, &coupled).unwrap();
+    let mut initial = w9_lending_state();
+    initial.active_bonds = 1;
+    initial.cash.free_cash_fen = 0;
+    initial.issuer_assets_fen = 30000;
+    initial.issuer_cash_fen = 30000;
+    let mut nodes = vec![w9_lending_node(8), w9_lending_node(9)];
+    nodes[0].successors = vec![(1, 1.0)];
+    let cfg = CbInstitutionalLendingGameConfig {
+        terms: Default::default(),
+        initial,
+        holder_actions: vec![
+            vec![CbInstitutionalLendingAction {
+                action_id: "hold".into(),
+                ..Default::default()
+            }];
+            2
+        ],
+        board_actions: vec![vec![CbLendingBoardAction::Hold]; 2],
+        max_actions_per_state: 1,
+        max_depth: 4,
+    };
+    let actual =
+        solve_cb_institutional_game_with_securities_lending_and_t1_hedge(&c, &market, &cfg, &nodes)
+            .unwrap();
+    assert_eq!(actual.holder_wealth, base.aggregate_holder_wealth);
+    assert_eq!(actual.issuer_wealth, 194.0); // a successful cash exit does not destroy equity
+}
+
+#[test]
+fn w9_coupled_call_seniority_and_inactive_put_are_not_promoted_by_the_fix() {
+    let mut s = spec(1);
+    s.issuer_calls.push(call(d(9), None));
+    let mut p = put(d(9), None);
+    p.price = 150.0;
+    s.holder_puts.push(p);
+    let mut c = resolve(s);
+    let mut cfg = w8_coupled(&c, &[1], 300.0);
+    cfg.holder_blocks[0].conversion_choices.clear();
+    cfg.institutional.initial_state.annual_put = AnnualPutState::DeclarationOpen {
+        first: d(8),
+        last: d(9),
+    };
+    cfg.institutional.lawful_decline_call_end_dates = vec![(d(8), d(10))];
+    cfg.institutional.call_notice_dates = vec![CbResolvedNoticeDates {
+        announcement: d(8),
+        last_trade: d(8),
+        last_conversion: d(8),
+        registration: d(8),
+        payment: d(8),
+    }];
+    let m = market(5.0, 0.0, 0.0, 0.0);
+    assert_eq!(
+        solve_cb_coupled_institutional_game(&c, &m, &cfg)
+            .unwrap()
+            .aggregate_holder_wealth,
+        100.0
+    );
+    let mut policy = c.event_book.conflict_policy.clone();
+    policy.priority.swap(1, 2);
+    c.event_book = ResolvedEventBook::new(c.event_book.events.clone(), policy).unwrap();
+    cfg.institutional.initial_state.annual_put = AnnualPutState::Used;
+    assert_eq!(
+        solve_cb_coupled_institutional_game(&c, &m, &cfg)
+            .unwrap()
+            .aggregate_holder_wealth,
+        100.0
+    );
+}
+
+#[test]
+fn w9_k3a_outside_cb_sales_keep_issuer_principal_and_partial_buyins_keep_loan_debt() {
+    let c = resolve(spec(1));
+    let mut initial = w9_lending_state();
+    initial.active_bonds = 1;
+    let terms = CbInstitutionalLendingTerms::default();
+    let sold = advance_cb_institutional_lending_state(
+        &c,
+        &terms,
+        &initial,
+        &w9_lending_node(8),
+        &CbInstitutionalLendingAction {
+            sell_cb_bonds: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sold.state.active_bonds, 0);
+    assert_eq!(sold.state.external_bonds, 1);
+    assert_eq!(sold.cb_bond_conservation_residual, 0);
+    let matured = advance_cb_institutional_lending_state(
+        &c,
+        &terms,
+        &sold.state,
+        &w9_lending_node(9),
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(matured.external_cash_paid_fen, 10600);
+    assert_eq!(matured.state.issuer_assets_fen, 89400);
+    assert_eq!(matured.cb_bond_conservation_residual, 0);
+    let terms = CbInstitutionalLendingTerms {
+        initial_short_margin_ratio: 0.0,
+        maintenance_margin_ratio: 0.0,
+        ..Default::default()
+    };
+    let mut initial = w9_lending_state();
+    initial.cash.free_cash_fen = 0;
+    let short = advance_cb_institutional_lending_state(
+        &c,
+        &terms,
+        &initial,
+        &w9_lending_node(8),
+        &w9_short(),
+    )
+    .unwrap();
+    let mut n = w9_lending_node(9);
+    n.stock_bid_fen = 1200;
+    n.stock_ask_fen = 1200;
+    n.recalls = vec![(short.state.borrow_lots[0].lot_id.clone(), d(9))];
+    let t =
+        advance_cb_institutional_lending_state(&c, &terms, &short.state, &n, &Default::default())
+            .unwrap();
+    assert_eq!(t.forced_buyin_shares, 8);
+    assert_eq!(t.missed_return_shares, 2);
+    assert_eq!(t.state.borrow_lots[0].shares, 2);
+    assert_eq!(t.external_cash_paid_fen, 9600);
+    assert_eq!(t.cash_conservation_residual_fen, 0);
+    assert_eq!(t.loan_conservation_residual, 0);
+}
+
+#[test]
+fn w9_k3a_contract_minimum_conversion_and_delivery_lag_are_not_overridden() {
+    let mut s = spec(4);
+    s.conversion.minimum_units = 2.0;
+    s.conversion.settlement_lag_days = 2;
+    let c = resolve(s);
+    let mut initial = w9_lending_state();
+    initial.active_bonds = 2;
+    let terms = CbInstitutionalLendingTerms {
+        conversion_settlement_lag_days: 1,
+        ..Default::default()
+    };
+    assert!(
+        advance_cb_institutional_lending_state(
+            &c,
+            &terms,
+            &initial,
+            &w9_lending_node(8),
+            &CbInstitutionalLendingAction {
+                holder_convert_bonds: 1,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    let t = advance_cb_institutional_lending_state(
+        &c,
+        &terms,
+        &initial,
+        &w9_lending_node(8),
+        &CbInstitutionalLendingAction {
+            holder_convert_bonds: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        t.state.owned_shares.pending_cohorts[0].available_date,
+        d(10)
+    );
+    assert_eq!(
+        t.state.owned_shares.pending_cohorts[0].shares_deliverable,
+        20
     );
 }

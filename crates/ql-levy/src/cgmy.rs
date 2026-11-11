@@ -4,24 +4,24 @@ use ql_instruments::OptionType;
 use ql_vol::black_scholes_price;
 
 const GL8_NODES: [f64; 8] = [
-    -0.9602898565,
-    -0.7966664774,
-    -0.5255324099,
-    -0.1834346425,
-    0.1834346425,
-    0.5255324099,
-    0.7966664774,
-    0.9602898565,
+    -0.9602898564975363,
+    -0.7966664774136267,
+    -0.525532409916329,
+    -0.1834346424956498,
+    0.1834346424956498,
+    0.525532409916329,
+    0.7966664774136267,
+    0.9602898564975363,
 ];
 const GL8_WEIGHTS: [f64; 8] = [
-    0.1012285363,
-    0.2223810345,
-    0.3137066459,
-    0.3626837834,
-    0.3626837834,
-    0.3137066459,
-    0.2223810345,
-    0.1012285363,
+    0.1012285362903763,
+    0.2223810344533745,
+    0.3137066458778873,
+    0.362683783378362,
+    0.362683783378362,
+    0.3137066458778873,
+    0.2223810344533745,
+    0.1012285362903763,
 ];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CgmyProcess<T: Real> {
@@ -211,6 +211,7 @@ pub struct CgmyFractionalFftAndPideReport<T: Real = f64> {
     pub cos_reference_call_prices: Vec<T>,
     pub max_frft_vs_cos_abs_error: T,
     pub exact_variance_swap_rate: T,
+    /// Standardized moments use zero by convention at zero time/variance.
     pub return_skewness: T,
     pub return_excess_kurtosis: T,
     pub small_jump_diffusion_variance: T,
@@ -285,9 +286,11 @@ pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
     let p = &s.process;
     let two_m_y = T::from_f64(2.0) - p.y;
     let gy = CgmyProcess::<T>::gamma_lanczos(two_m_y);
-    let (c1, c2, c4) = p.cumulants(s.risk_free_rate, s.dividend_yield, s.expiry);
-    let mg_ym2 = p.m.pow(p.y - 2.0) + p.g.pow(p.y - 2.0);
-    let c3 = s.expiry * p.c * two_m_y * gy * (p.m.pow(p.y - 3.0) - p.g.pow(p.y - 3.0));
+    // Unit-time cumulants are the stationary rates, without dividing by T.
+    let (kappa1, kappa2, kappa4) = p.cumulants(s.risk_free_rate, s.dividend_yield, T::one());
+    let (c1, c2, c4) = (kappa1 * s.expiry, kappa2 * s.expiry, kappa4 * s.expiry);
+    let kappa3 = p.c * two_m_y * gy * (p.m.pow(p.y - 3.0) - p.g.pow(p.y - 3.0));
+    let c3 = s.expiry * kappa3;
     let cos = crate::try_cos_levy_price_strip(
         p,
         s.spot,
@@ -324,9 +327,7 @@ pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
     // Compensated two-sided non-local PIDE jump generator on a smooth
     // Black--Scholes call profile.
     let k0 = s.strikes.first().copied().unwrap_or(atm);
-    let sigma_eff = (p.sigma * p.sigma + p.c * gy * mg_ym2)
-        .max_val(T::from_f64(1e-10))
-        .sqrt();
+    let sigma_eff = kappa2.max_val(T::from_f64(1e-10)).sqrt();
     let x0 = atm.ln();
     let profile = |x: T| {
         black_scholes_price(
@@ -340,28 +341,111 @@ pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
         )
     };
     let v0 = profile(x0);
-    let sqrt_t = s.expiry.max_val(T::from_f64(1e-8)).sqrt();
-    let d1_bs = ((atm / k0).ln()
-        + (s.risk_free_rate - s.dividend_yield + T::from_f64(0.5) * sigma_eff * sigma_eff)
-            * s.expiry)
-        / (sigma_eff * sqrt_t);
-    let vx = atm * (-s.dividend_yield * s.expiry).exp() * d1_bs.norm_cdf();
-    let mut non = T::zero();
-    let zmax = T::from_f64(3.0);
-    for i in 0..8 {
-        let x = GL8_NODES[i];
-        let w = GL8_WEIGHTS[i];
-        let z = eps + (zmax - eps) * (x + 1.0) * 0.5;
-        let vp = profile(x0 + z);
-        let vm = profile(x0 - z);
-        let comp_p = vp - v0 - (z.exp() - T::one()) * vx;
-        let comp_m = vm - v0 - ((-z).exp() - T::one()) * vx;
-        let z_pow = z.pow(-(p.y + T::one()));
-        let nu_p = p.c * (-p.m * z).exp() * z_pow;
-        let nu_m = p.c * (-p.g * z).exp() * z_pow;
-        non += (comp_p * nu_p + comp_m * nu_m) * (zmax - eps) * T::from_f64(0.5 * w);
+    let std_dev = sigma_eff * s.expiry.sqrt();
+    let mut taylor = [T::zero(); 5];
+    let mut taylor_limit = 0.0;
+    let vx = if s.expiry.val() > 0.0 {
+        let d1 = ((atm / k0).ln()
+            + (s.risk_free_rate - s.dividend_yield + sigma_eff * sigma_eff * 0.5) * s.expiry)
+            / std_dev;
+        taylor_limit = (0.01 * std_dev.val() / (1.0 + d1.val().abs())).min(1e-3);
+        let discounted_spot = atm * (-s.dividend_yield * s.expiry).exp();
+        // H = v_xx-v_x. For the log-price profile, the coefficient of z^n
+        // is (v^(n)-v_x)/n!, not the nth spot derivative.
+        let h0 = discounted_spot * d1.norm_pdf() / std_dev;
+        let h = T::one() - d1 / std_dev;
+        let inv_var = T::one() / (std_dev * std_dev);
+        let derivatives = [
+            h0,
+            h0 * h,
+            h0 * (h * h - inv_var),
+            h0 * h * (h * h - inv_var * 3.0),
+            h0 * (h * h * h * h - h * h * inv_var * 6.0 + inv_var * inv_var * 3.0),
+        ];
+        let mut sum = T::zero();
+        for (i, factorial) in [2.0, 6.0, 24.0, 120.0, 720.0].into_iter().enumerate() {
+            sum += derivatives[i];
+            taylor[i] = sum / factorial;
+        }
+        discounted_spot * d1.norm_cdf()
+    } else {
+        atm * T::from_f64(if atm.val() > k0.val() {
+            1.0
+        } else if atm.val() < k0.val() {
+            0.0
+        } else {
+            0.5
+        })
+    };
+    let bracket_over_z2 = |z: T| {
+        if z.val().abs() < taylor_limit {
+            taylor.iter().rev().fold(T::zero(), |sum, &c| c + z * sum)
+        } else {
+            (profile(x0 + z) - v0 - (z.exp() - T::one()) * vx) / z / z
+        }
+    };
+    // Power-transform each log-spaced panel. Factoring out z² before applying
+    // the Levy density avoids both cancellation and z^(-1-Y) overflow.
+    // The bounded exponent and log panels also resolve the Y -> 2 log limit.
+    let power = two_m_y.max_val(T::from_f64(0.25));
+    let log_eps = eps.ln();
+    let log_span = T::from_f64(3.0_f64.ln()) - log_eps;
+    let integrate = |panels: usize| {
+        let step = log_span.val() / panels as f64;
+        let mut total = T::zero();
+        for panel in 0..panels {
+            // Fixed interior endpoints cancel between panels. Moving only the
+            // lower endpoint avoids cancelling O(1/eps) jets across the grid.
+            let log_lo = if panel == 0 {
+                log_eps
+            } else {
+                T::from_f64(log_eps.val() + step * panel as f64)
+            };
+            let log_hi = T::from_f64(if panel + 1 == panels {
+                3.0_f64.ln()
+            } else {
+                log_eps.val() + step * (panel + 1) as f64
+            });
+            let ps = power * (log_hi - log_lo);
+            let increment = (ps * 0.5).exp() * (ps * 0.5).sinh() * 2.0;
+            for (&node, &weight) in GL8_NODES.iter().zip(&GL8_WEIGHTS) {
+                let log_relative = (T::one() + increment * ((node + 1.0) * 0.5)).ln() / power;
+                let z = (log_lo + log_relative).exp();
+                let jacobian =
+                    (two_m_y * log_lo + (two_m_y - power) * log_relative).exp() * increment / power;
+                total += p.c
+                    * jacobian
+                    * (0.5 * weight)
+                    * ((-p.m * z).exp() * bracket_over_z2(z)
+                        + (-p.g * z).exp() * bracket_over_z2(-z));
+            }
+        }
+        total
+    };
+    let mut panels = (log_span.val() / std::f64::consts::LN_2).ceil().max(1.0) as usize;
+    let mut non = integrate(panels);
+    loop {
+        panels *= 2;
+        if panels > 4096 {
+            return Err(crate::QlError::InvalidArgument(
+                "CGMY nonlocal quadrature did not converge",
+            ));
+        }
+        let refined = integrate(panels);
+        if (refined.val() - non.val()).abs() <= 1e-11 * (1.0 + refined.val().abs()) {
+            non = refined;
+            break;
+        }
+        non = refined;
     }
-    let c2_safe = c2.max_val(T::from_f64(1e-12));
+    let (skewness, excess_kurtosis) = if kappa2.val() > 0.0 && s.expiry.val() > 0.0 {
+        (
+            (kappa3 / kappa2) / kappa2.sqrt() / s.expiry.sqrt(),
+            (kappa4 / kappa2) / kappa2 / s.expiry,
+        )
+    } else {
+        (T::zero(), T::zero())
+    };
     let report = CgmyFractionalFftAndPideReport {
         cumulant_c1: c1,
         cumulant_c2: c2,
@@ -370,9 +454,9 @@ pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
         frft_call_prices: frft,
         cos_reference_call_prices: cos,
         max_frft_vs_cos_abs_error: max_err,
-        exact_variance_swap_rate: c2 / s.expiry.max_val(T::from_f64(1e-12)),
-        return_skewness: c3 / c2.max_val(T::from_f64(1e-12)).powf(1.5),
-        return_excess_kurtosis: c4 / (c2_safe * c2_safe),
+        exact_variance_swap_rate: kappa2,
+        return_skewness: skewness,
+        return_excess_kurtosis: excess_kurtosis,
         small_jump_diffusion_variance: sj,
         pide_nonlocal_jump_generator_atm: non,
     };

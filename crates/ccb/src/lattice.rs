@@ -602,10 +602,7 @@ pub fn price_tf_lattice(
     let terminal_events = terminal_date
         .map(|date| contract.events_on(date))
         .unwrap_or(&[]);
-    let terminal_coupon = terminal_events
-        .iter()
-        .filter_map(|event| matches!(event.kind, EventKind::Coupon).then_some(event.cash_amount))
-        .sum::<f64>();
+    let terminal_common = crate::resolve::common_due_cash(contract, terminal_events);
     let (current_conversion_price_before, ratio_before) =
         terms_before.unwrap_or((contract.state.conversion_price, initial_ratio));
     let (current_conversion_price_after, ratio_after) =
@@ -645,16 +642,15 @@ pub fn price_tf_lattice(
             record_stop(&mut stopping, geometry.offset(steps) + j, 3, 1.0);
             continue;
         }
-        let mut value = terminal_cash;
-        let mut bond = terminal_cash;
+        let mut value = terminal_cash - terminal_common;
+        let mut bond = terminal_cash - terminal_common;
         if let Some(terms) = config.mandatory_terms.as_ref() {
-            value = terminal_coupon
-                + terms.mandatory_payoff(
-                    contract.state.outstanding_principal,
-                    ratio_after,
-                    spot,
-                    config.dilution.as_ref(),
-                );
+            value = terms.mandatory_payoff(
+                contract.state.outstanding_principal,
+                ratio_after,
+                spot,
+                config.dilution.as_ref(),
+            );
             bond = 0.0;
             record_stop(&mut stopping, geometry.offset(steps) + j, 0, 1.0);
         } else if let Some(date) = terminal_date {
@@ -878,8 +874,8 @@ pub fn price_tf_lattice(
             bond = 0.0;
             record_stop(&mut stopping, geometry.offset(steps) + j, 0, 1.0);
         }
-        values[j] = value;
-        bonds[j] = bond;
+        values[j] = value + terminal_common;
+        bonds[j] = bond + terminal_common;
     }
     let mut next_values = vec![0.0; terminal_nodes];
     let mut next_bonds = vec![0.0; terminal_nodes];
@@ -1101,8 +1097,10 @@ pub fn price_tf_lattice(
                 }
                 match &event.kind {
                     EventKind::Coupon | EventKind::Redemption => {
-                        value += event.cash_amount;
-                        bond += event.cash_amount;
+                        if !crate::resolve::is_common_due_cash(contract, event) {
+                            value += event.cash_amount;
+                            bond += event.cash_amount;
+                        }
                     }
                     EventKind::Dividend => {
                         if conversion_available {
@@ -1353,6 +1351,9 @@ pub fn price_tf_lattice(
             if !value.is_finite() || !bond.is_finite() {
                 return Err(CbPricingError::NonFiniteResult);
             }
+            let common = crate::resolve::common_due_cash(contract, events);
+            value += common;
+            bond += common;
             next_values[j] = value;
             next_bonds[j] = bond.clamp(0.0, value.max(0.0));
         }
@@ -2183,10 +2184,7 @@ pub fn price_willow_tree_cb(
     let terminal_events = terminal_date
         .map(|date| contract.events_on(date))
         .unwrap_or(&[]);
-    let terminal_coupon = terminal_events
-        .iter()
-        .filter_map(|event| matches!(event.kind, EventKind::Coupon).then_some(event.cash_amount))
-        .sum::<f64>();
+    let terminal_common = crate::resolve::common_due_cash(contract, terminal_events);
     let ratio_after = terms_after
         .unwrap_or((contract.state.conversion_price, initial_ratio))
         .1;
@@ -2265,7 +2263,7 @@ pub fn price_willow_tree_cb(
             }
             match &event.kind {
                 EventKind::Coupon | EventKind::Redemption => {
-                    if !terminal {
+                    if !terminal && !crate::resolve::is_common_due_cash(contract, event) {
                         value += event.cash_amount;
                         bond += event.cash_amount;
                     }
@@ -2485,7 +2483,8 @@ pub fn price_willow_tree_cb(
                 bond = 0.0;
             }
         }
-        Ok((value, bond))
+        let common = crate::resolve::common_due_cash(contract, events);
+        Ok((value + common, bond + common))
     };
 
     let mut values = vec![0.0_f64; nodes.len()];
@@ -2501,17 +2500,19 @@ pub fn price_willow_tree_cb(
         });
         let (mut value, mut bond) = if let Some(terms) = config.mandatory_terms.as_ref() {
             (
-                terminal_coupon
-                    + terms.mandatory_payoff(
-                        contract.state.outstanding_principal,
-                        ratio_after,
-                        spot,
-                        config.dilution.as_ref(),
-                    ),
+                terms.mandatory_payoff(
+                    contract.state.outstanding_principal,
+                    ratio_after,
+                    spot,
+                    config.dilution.as_ref(),
+                ),
                 0.0,
             )
         } else {
-            (terminal_cash, terminal_cash)
+            (
+                terminal_cash - terminal_common,
+                terminal_cash - terminal_common,
+            )
         };
         {
             (value, bond) = apply_willow_events(
@@ -2526,18 +2527,6 @@ pub fn price_willow_tree_cb(
                 local_hazard,
                 local_sigma,
             )?;
-        }
-        if config.mandatory_terms.is_none()
-            && conversion_allowed
-            && !terminal_events
-                .iter()
-                .any(|e| matches!(e.kind, EventKind::Default))
-        {
-            let conversion = diluted(ratio_after) * spot;
-            if conversion > value {
-                value = conversion;
-                bond = 0.0;
-            }
         }
         values[node] = value;
         bonds[node] = bond.clamp(0.0, value.max(0.0));

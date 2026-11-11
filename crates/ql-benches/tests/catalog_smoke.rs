@@ -78,10 +78,10 @@ fn inlined_catalog_workloads_have_finite_ad_fd_partials() {
 fn all_benchmark_suites_have_numerical_parity() {
     let rows = ql_benches::run_all_benchmark_suites_with_config(0, 1);
     assert!(!rows.is_empty());
-    assert_eq!(rows.len(), 157);
+    assert_eq!(rows.len(), 158);
     assert_eq!(
         rows.last().unwrap().id,
-        "157_ccb_dynamic_im_mva_and_incremental_xva"
+        "158_ccb_batch_predeal_xva_greeks_and_hedge_sizing"
     );
     for row in rows {
         assert!(row.parity_ok, "{} parity flag is false", row.id);
@@ -128,4 +128,21 @@ fn dynamic_margin_incremental_suite_is_componentwise_checked() {
     });
     assert_eq!(row.id, "157_ccb_dynamic_im_mva_and_incremental_xva");
     assert!(row.parity_ok && row.max_abs_diff <= row.parity_tol);
+}
+
+#[test]
+fn predeal_routing_greeks_and_hedge_sizing_have_full_vector_parity() {
+    let row = ql_benches::harness::with_config_override(0, 1, || {
+        ql_benches::benchmark_ccb_batch_predeal_xva_greeks_and_hedge_sizing(1)
+    });
+    assert_eq!(row.id, "158_ccb_batch_predeal_xva_greeks_and_hedge_sizing");
+    assert_eq!(row.category, "8");
+    assert!(row.parity_ok && row.max_abs_diff <= 1e-10);
+}
+#[test]
+#[ignore = "release timing, 16 timed invocations per side; does not publish"]
+fn predeal_primary_scale_five_timing() {
+    let row = ql_benches::benchmark_ccb_batch_predeal_xva_greeks_and_hedge_sizing(5);
+    assert!(row.parity_ok);
+    eprintln!("158 primary matched warm speedup: {}", row.speedup);
 }

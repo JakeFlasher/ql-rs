@@ -278,6 +278,7 @@ impl ConvertibleDeskSnapshot {
                 | F::ImFundingSpread
                 | F::CapitalCostRate => ("per rate/spread bp", 1e-4),
                 F::LogSpot { .. } => ("per log spot", 1.0),
+                F::EquityFlatVolatility { .. } => ("per volatility point", 0.01),
             };
             rows.push((
                 format!("{:?} ({unit}, {:?})", s.factor, s.status),
@@ -933,5 +934,145 @@ impl WorkstationFrameData {
             TabId::HoSaundersDealerInterestRateMarginInterbankSpreadMikkelsonConvertibleDebtForcedConversionSignalingFreyMcNeilDependentDefaultsLatentVariableCdoRubinsteinImpliedBinomialTreeEdgeworthSmile => Some(self.ho_saunders_dealer_interest_rate_margin_interbank_spread_mikkelson_convertible_debt_forced_conversion_signaling_frey_mcneil_dependent_defaults_latent_variable_cdo_rubinstein_implied_binomial_tree_edgeworth_smile_metric),
             TabId::AngPiazzesiBergomiGordyPykhtinKunitomoGibsonBauerBekaertKalkbrenerObizhaevaBnsMerton => Some(self.ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaert_kalkbrener_obizhaeva_bns_merton_metric),
         }
+    }
+}
+
+/// Proposal only: installation never executes trades, collateral calls or novations.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertiblePreDealDeskSnapshot {
+    pub desks: Vec<ConvertibleMarginDeskSnapshot>,
+    pub predeal: std::sync::Arc<ql_portfolio::ConvertibleBatchPreDealXvaReport>,
+}
+impl ConvertiblePreDealDeskSnapshot {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.predeal
+            .validate()
+            .map_err(|_| "invalid pre-deal financial report")?;
+        if self.desks.len() != self.predeal.bases.len() || self.desks.is_empty() {
+            return Err("pre-deal desk count mismatch");
+        }
+        let first = &self.desks[0].snapshot;
+        for (desk, base) in self.desks.iter().zip(&self.predeal.bases) {
+            let checked = desk
+                .snapshot
+                .clone()
+                .with_netting_set_margin_risk(desk.margin_risk.clone())?;
+            if checked != *desk
+                || desk.margin_risk != *base
+                || desk.snapshot.as_of != first.as_of
+                || desk.snapshot.scenario != first.scenario
+                || desk.snapshot.currency != first.currency
+            {
+                return Err("pre-deal base, currency, scenario or financial binding mismatch");
+            }
+        }
+        Ok(())
+    }
+    pub fn predeal_rows(&self) -> Vec<(String, String)> {
+        let mut rows = vec![(
+            "Pre-deal proposal / search".into(),
+            format!("{:?}", self.predeal.status),
+        )];
+        if let Some(selected) = &self.predeal.selected {
+            rows.push((
+                "Selected routes (joint ledger, not standalone sum)".into(),
+                selected.selected_route_ids.join(", "),
+            ));
+            for (label, value) in [
+                "CVA",
+                "DVA benefit",
+                "FCA",
+                "FBA benefit",
+                "MVA",
+                "FVA = FCA - FBA + MVA",
+                "KVA",
+                "Clean PV",
+                "Total XVA cost",
+                "All-in before fees",
+            ]
+            .into_iter()
+            .zip(selected.incremental.components())
+            {
+                rows.push((format!("Incremental {label} (cash)"), format!("{value:.8}")));
+            }
+            rows.push((
+                "Execution fees / all-in after fees (cash)".into(),
+                format!("{} / {}", selected.execution_fee, selected.all_in_value),
+            ));
+            for row in &self.predeal.rows {
+                if selected.selected_route_ids.contains(&row.route.route_id) {
+                    let source = row.route.source.as_ref().map_or("new deal", |(s, _)| {
+                        self.predeal.bases[*s].xva_risk.base.netting_set_id.as_str()
+                    });
+                    let destination = &self.predeal.bases[row.route.destination]
+                        .xva_risk
+                        .base
+                        .netting_set_id;
+                    rows.push((
+                        format!("{}: {source} → {destination}", row.candidate_id),
+                        format!(
+                            "signed face {}; fee {}",
+                            row.route.signed_face, row.route.execution_fee
+                        ),
+                    ));
+                }
+            }
+            for set in &selected.sets {
+                rows.push((
+                    format!(
+                        "{}: base → augmented cost (cash)",
+                        set.base.xva_risk.base.netting_set_id
+                    ),
+                    format!("{} → {}", set.base.total_cost, set.augmented.total_cost()),
+                ));
+                for (id, face) in &set.signed_movements {
+                    rows.push((
+                        format!(
+                            "{} / {id}: signed face",
+                            set.base.xva_risk.base.netting_set_id
+                        ),
+                        face.to_string(),
+                    ));
+                }
+                for greek in &set.sensitivities {
+                    use ql_portfolio::NettingXvaRiskFactor as F;
+                    let (units, numerator, denominator) = match &greek.factor {
+                        F::LogSpot { equity_id } => (
+                            "delta / spot unit",
+                            1.0,
+                            set.base
+                                .xva_risk
+                                .trade_bindings
+                                .iter()
+                                .find(|t| &t.equity_id == equity_id)
+                                .map_or(f64::NAN, |t| t.market.spot),
+                        ),
+                        F::EquityFlatVolatility { .. } => ("vega / vol point", 0.01, 1.0),
+                        F::IssuerParallelHazard { .. }
+                        | F::CounterpartyBaseHazard
+                        | F::OwnHazardRate => ("hazard CS01 / bp; not CDS", 1e-4, 1.0),
+                        _ => ("rate/spread / bp", 1e-4, 1.0),
+                    };
+                    rows.push((
+                        format!(
+                            "{} / {:?} ({units})",
+                            set.base.xva_risk.base.netting_set_id, greek.factor
+                        ),
+                        greek.derivative.map_or_else(
+                            || "unavailable".into(),
+                            |v| {
+                                let value = v.total_cost() / denominator * numerator;
+                                if value.is_finite() {
+                                    format!("{} ({:?})", value, greek.status)
+                                } else {
+                                    "unavailable (unit overflow)".into()
+                                }
+                            },
+                        ),
+                    ));
+                }
+            }
+        }
+        rows
     }
 }

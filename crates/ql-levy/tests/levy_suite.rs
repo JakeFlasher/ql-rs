@@ -1660,3 +1660,180 @@ fn cgmy_checked_cutoff_distinguishes_underflow_and_derivative_overflow() {
     zero_ad.process.c = Dual2::variable(0.0, 0);
     assert!(jets(&zero_ad).is_err()); // A required C derivative, not the zero-C value, underflows.
 }
+
+#[test]
+fn cgmy_stationary_moments_are_unfloored_at_short_times_and_small_scales() {
+    use ql_levy::try_evaluate_cgmy_fractional_fft_and_pide_with_jets as checked;
+    let gamma = std::f64::consts::PI.sqrt();
+    let k2 = 0.04 + 0.05 * gamma * (6.0_f64.powf(-0.5) + 5.0_f64.powf(-0.5));
+    let k3 = 0.05 * 0.5 * gamma * (6.0_f64.powf(-1.5) - 5.0_f64.powf(-1.5));
+    let k4 = 0.05 * 0.75 * gamma * (6.0_f64.powf(-2.5) + 5.0_f64.powf(-2.5));
+    for t in [0.0, 1e-200, 1e-14, 0.3, 1.0] {
+        let mut s = cgmy_cutoff_spec(1.5, 1e-4);
+        s.expiry = t;
+        let r = checked(&s).unwrap();
+        assert!((r.exact_variance_swap_rate / k2 - 1.0).abs() < 2e-14);
+        if t > 0.0 {
+            assert!((r.return_skewness * t.sqrt() / (k3 / k2.powf(1.5)) - 1.0).abs() < 2e-14);
+            assert!((r.return_excess_kurtosis * t / (k4 / k2 / k2) - 1.0).abs() < 2e-14);
+        } else {
+            // Explicit point-mass convention; the stationary variance rate is not zero.
+            assert_eq!(r.return_skewness, 0.0);
+            assert_eq!(r.return_excess_kurtosis, 0.0);
+        }
+    }
+    for sigma in [0.0, 1e-100, 0.2] {
+        let mut s = cgmy_cutoff_spec(1.5, 1e-4);
+        s.process.c = 0.0;
+        s.process.sigma = sigma;
+        let r = checked(&s).unwrap();
+        assert_eq!(r.exact_variance_swap_rate, sigma * sigma);
+        assert_eq!(r.return_skewness, 0.0);
+        assert_eq!(r.return_excess_kurtosis, 0.0);
+    }
+    type D = Dual2<2>;
+    let mut s = cgmy_cutoff_spec(D::from_value(1.5), D::from_value(1e-4));
+    s.expiry = D::variable(1e-14, 0);
+    s.process.c = D::variable(0.05, 1);
+    let r = checked(&s).unwrap();
+    let k2_ad =
+        D::from_value(0.04) + s.process.c * (gamma * (6.0_f64.powf(-0.5) + 5.0_f64.powf(-0.5)));
+    let k3_ad = s.process.c * (k3 / 0.05);
+    let k4_ad = s.process.c * (k4 / 0.05);
+    for (got, exact) in [
+        (r.exact_variance_swap_rate, k2_ad),
+        (r.return_skewness, k3_ad / k2_ad.powf(1.5) / s.expiry.sqrt()),
+        (r.return_excess_kurtosis, k4_ad / (k2_ad * k2_ad) / s.expiry),
+    ] {
+        assert!((got.val - exact.val).abs() < 1e-13 * (1.0 + exact.val.abs()));
+        for i in 0..2 {
+            assert!((got.d1[i] - exact.d1[i]).abs() < 1e-13 * (1.0 + exact.d1[i].abs()));
+            for j in 0..2 {
+                assert!(
+                    (got.d2[i][j] - exact.d2[i][j]).abs() < 1e-12 * (1.0 + exact.d2[i][j].abs())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cgmy_nonlocal_option_generator_matches_independent_finite_cutoff_integral() {
+    use ql_levy::try_evaluate_cgmy_fractional_fft_and_pide_with_jets as checked;
+    let variance = 0.11581333570397351_f64;
+    let sigma = variance.sqrt();
+    let v0 = black_scholes_price(100.0, 100.0, sigma, 1.0, 0.02, 0.0, true);
+    let vx = 100.0 * ((0.02 + 0.5 * variance) / sigma).norm_cdf();
+    // Independent composite Simpson oracle after z=u², using the original
+    // option values (no production GL nodes, power panels or Taylor branch).
+    let reference = |eps: f64, panels: usize| {
+        let lower = eps.sqrt();
+        let du = (3.0_f64.sqrt() - lower) / panels as f64;
+        let integrand = |u: f64| {
+            let z = u * u;
+            let plus = black_scholes_price(100.0 * z.exp(), 100.0, sigma, 1.0, 0.02, 0.0, true)
+                - v0
+                - z.exp_m1() * vx;
+            let minus = black_scholes_price(100.0 * (-z).exp(), 100.0, sigma, 1.0, 0.02, 0.0, true)
+                - v0
+                - (-z).exp_m1() * vx;
+            0.1 * u * z.powf(-2.5) * ((-6.0 * z).exp() * plus + (-5.0 * z).exp() * minus)
+        };
+        let mut sum = integrand(lower) + integrand(3.0_f64.sqrt());
+        for i in 1..panels {
+            sum += if i % 2 == 0 { 2.0 } else { 4.0 } * integrand(lower + du * i as f64);
+        }
+        sum * du / 3.0
+    };
+    for (eps, golden) in [(1e-2, 3.1320637564959686), (1e-4, 4.139238009113337)] {
+        let coarse = reference(eps, 16384);
+        let fine = reference(eps, 32768);
+        assert!((fine - coarse).abs() < 2e-10);
+        assert!((fine - golden).abs() < 2e-10);
+        let actual = checked(&cgmy_cutoff_spec(1.5, eps))
+            .unwrap()
+            .pide_nonlocal_jump_generator_atm;
+        assert!(
+            (actual / fine - 1.0).abs() < 1e-9,
+            "eps={eps}: {actual} vs {fine}"
+        );
+    }
+    let total = |eps| {
+        let r = checked(&cgmy_cutoff_spec(1.5, eps)).unwrap();
+        let h = 100.0 * ((0.02 + 0.5 * variance) / sigma).norm_pdf() / sigma;
+        r.pide_nonlocal_jump_generator_atm + 0.5 * r.small_jump_diffusion_variance * h
+    };
+    // Only the omitted small-jump replacement error is compared; the cutoff at 3 stays fixed.
+    let fine = total(1e-8);
+    assert!((total(1e-4) - fine).abs() < 1e-7);
+    assert!((total(1e-4) - fine).abs() < (total(1e-2) - fine).abs() * 1e-3);
+}
+
+#[test]
+fn cgmy_resolved_nonlocal_generator_preserves_activity_and_intensity_jets() {
+    use ql_levy::try_evaluate_cgmy_fractional_fft_and_pide_with_jets as checked;
+    type D = Dual2<2>;
+    let mut s = cgmy_cutoff_spec(D::variable(1.5, 0), D::from_value(1e-4));
+    s.process.c = D::variable(0.05, 1);
+    let ad = checked(&s).unwrap().pide_nonlocal_jump_generator_atm;
+    let value = |y, c| {
+        let mut s = cgmy_cutoff_spec(y, 1e-4);
+        s.process.c = c;
+        checked(&s).unwrap().pide_nonlocal_jump_generator_atm
+    };
+    let x = [1.5, 0.05];
+    // Fourth-order stencils avoid amplifying Black-profile roundoff by tiny h².
+    for h in [5e-4, 1e-3] {
+        for i in 0..2 {
+            let at = |step: f64| {
+                let mut bumped = x;
+                bumped[i] += step;
+                value(bumped[0], bumped[1])
+            };
+            let first = (at(-2.0 * h) - 8.0 * at(-h) + 8.0 * at(h) - at(2.0 * h)) / (12.0 * h);
+            let second = (-at(2.0 * h) + 16.0 * at(h) - 30.0 * ad.val + 16.0 * at(-h)
+                - at(-2.0 * h))
+                / (12.0 * h * h);
+            assert!(
+                (ad.d1[i] - first).abs() < 2e-6 * (1.0 + first.abs()),
+                "{i}: {ad:?} vs {first}"
+            );
+            assert!(
+                (ad.d2[i][i] - second).abs() < 2e-4 * (1.0 + second.abs()),
+                "{i}: {ad:?} vs {second}"
+            );
+        }
+        let mixed = |h: f64| {
+            (value(x[0] + h, x[1] + h) - value(x[0] + h, x[1] - h) - value(x[0] - h, x[1] + h)
+                + value(x[0] - h, x[1] - h))
+                / (4.0 * h * h)
+        };
+        let mixed = (4.0 * mixed(h / 2.0) - mixed(h)) / 3.0;
+        assert!((ad.d2[0][1] - mixed).abs() < 2e-4 * (1.0 + mixed.abs()));
+    }
+}
+
+#[test]
+fn cgmy_tiny_cutoff_nonlocal_jets_match_the_compensated_boundary_density() {
+    use ql_levy::try_evaluate_cgmy_fractional_fft_and_pide_with_jets as checked;
+    let variance = 0.11581333570397351_f64;
+    let sigma = variance.sqrt();
+    let c_h = 0.05 * 100.0 * ((0.02 + 0.5 * variance) / sigma).norm_pdf() / sigma;
+    for eps in [1e-20_f64, 1e-220] {
+        let r = checked(&cgmy_cutoff_spec(
+            Dual::<1>::from_value(1.5),
+            Dual::variable(eps, 0),
+        ))
+        .unwrap();
+        let expected = -c_h * eps.powf(-0.5);
+        assert!((r.pide_nonlocal_jump_generator_atm.d[0] / expected - 1.0).abs() < 1e-10);
+    }
+    let eps = 1e-20_f64;
+    let r = checked(&cgmy_cutoff_spec(
+        Dual2::<1>::from_value(1.5),
+        Dual2::variable(eps, 0),
+    ))
+    .unwrap();
+    let expected = 0.5 * c_h * eps.powf(-1.5);
+    assert!((r.pide_nonlocal_jump_generator_atm.d2[0][0] / expected - 1.0).abs() < 1e-10);
+}

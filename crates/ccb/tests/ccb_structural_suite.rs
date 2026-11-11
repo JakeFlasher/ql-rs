@@ -3379,3 +3379,928 @@ fn w8_k3b_blocked_realization_keeps_fixed_cash_discounting_and_requires_tail() {
     nodes[0].successors.clear();
     assert!(solve_eb_topup_dividend_game(&w8_pool_contracts(&cfg.pool), &m, &cfg, &nodes).is_err());
 }
+
+fn w9_sub(day: u8) -> Vec<EbExchangeSubmission> {
+    vec![EbExchangeSubmission {
+        date: d(1, day),
+        sequence: 1,
+        tranche: 0,
+        units: 1,
+    }]
+}
+#[test]
+fn w9_f03_same_rank_maturity_is_pari_passu() {
+    let mut cfg = w7_pool();
+    cfg.initial.lots[0].pledged_shares = 0;
+    cfg.initial.collateral_cash_minor_units = 10000;
+    for t in &mut cfg.tranches {
+        t.waterfall_rank = 0;
+    }
+    let r = advance_eb_pledge_pool(
+        &cfg,
+        &cfg.initial,
+        &w7_session(d(1, 5)),
+        &[],
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r.cash_paid_by_tranche, vec![50.0, 50.0]);
+    let mut initial = cfg.initial.clone();
+    initial.liquidation_started = true;
+    let control = advance_eb_pledge_pool(
+        &cfg,
+        &initial,
+        &w7_session(d(1, 5)),
+        &[],
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(control.cash_paid_by_tranche, vec![50.0, 50.0]);
+}
+#[test]
+fn w9_f04_legal_default_restores_provisional_debt() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut pool = w8_one_pool();
+    pool.initial.lots[0].pledged_shares = 10;
+    pool.tranches[0].delivery_lag_sessions = 1;
+    pool.legal_events
+        .push(EbLegalEvent::StartLiquidation { date: d(1, 4) });
+    let cfg = w8_game(pool);
+    let mut node = w8_node(d(1, 3), 20.0, vec![]);
+    node.submissions = w9_sub(3);
+    let a =
+        advance_eb_pool_with_action(&cfg, &cfg.initial, &node, &EbSponsorCureAction::Defer, &cal)
+            .unwrap();
+    let b = advance_eb_pool_with_action(
+        &cfg,
+        &a.state,
+        &w8_node(d(1, 4), 20.0, vec![]),
+        &EbSponsorCureAction::Defer,
+        &cal,
+    )
+    .unwrap();
+    assert!(b.state.pool.liquidation_started);
+    assert_eq!(b.pool_transition.shares_delivered_by_tranche, vec![0]);
+    assert_eq!(b.pool_transition.cash_paid_by_tranche, vec![100.0]);
+    let mut direct = w8_node(d(1, 4), 20.0, vec![]);
+    direct.issuer_default = true;
+    let control =
+        advance_eb_pool_with_action(&cfg, &a.state, &direct, &EbSponsorCureAction::Defer, &cal)
+            .unwrap();
+    assert_eq!(control.pool_transition.cash_paid_by_tranche, vec![100.0]);
+}
+#[test]
+fn w9_f05_same_close_cross_default_restores_new_provisional_debt() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut pool = w7_pool();
+    pool.initial.lots[0].pledged_shares = 10;
+    pool.tranches[1].conversion_end = d(1, 3);
+    pool.tranches[1].maturity_date = d(1, 3);
+    let cfg = w8_game(pool);
+    let mut node = w8_node(d(1, 3), 20.0, vec![]);
+    node.submissions = w9_sub(3);
+    let a =
+        advance_eb_pool_with_action(&cfg, &cfg.initial, &node, &EbSponsorCureAction::Defer, &cal)
+            .unwrap();
+    assert!(a.state.pool.liquidation_started);
+    assert!(a.state.provisional_exchanges.is_empty());
+    let b = advance_eb_pool_with_action(
+        &cfg,
+        &a.state,
+        &w8_node(d(1, 4), 10.0, vec![]),
+        &EbSponsorCureAction::Defer,
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(a.state.pool.liquidation_claims_minor_units, vec![0, 0]);
+    assert_eq!(a.pool_transition.cash_paid_by_tranche, vec![100.0, 100.0]);
+    assert_eq!(a.state.pool.active_units, vec![0, 0]);
+    assert_eq!(b.pool_transition.cash_paid_by_tranche, vec![0.0, 0.0]);
+}
+#[test]
+fn w9_f06_skipped_cure_deadline_cannot_be_healed_late() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut pool = w8_one_pool();
+    pool.tranches[0].conversion_end = d(1, 8);
+    pool.tranches[0].maturity_date = d(1, 8);
+    pool.initial.lots[0].pledged_shares = 10;
+    pool.initial.last_session = Some(d(1, 3));
+    pool.initial.cure_deadline = Some(d(1, 4));
+    let cfg = w8_game(pool);
+    let late = advance_eb_pool_with_action(
+        &cfg,
+        &cfg.initial,
+        &w8_node(d(1, 5), 20.0, vec![]),
+        &EbSponsorCureAction::Defer,
+        &cal,
+    );
+    assert!(matches!(late, Err(CbPricingError::InvalidInput(_))));
+    let mut due = w8_node(d(1, 4), 4.0, vec![]);
+    due.session.max_sale_shares = 0;
+    let on_time =
+        advance_eb_pool_with_action(&cfg, &cfg.initial, &due, &EbSponsorCureAction::Defer, &cal)
+            .unwrap();
+    assert!(on_time.state.pool.liquidation_started);
+}
+#[test]
+fn w9_f07_fen_sale_proceeds_preserve_exact_ticks() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = w8_one_pool();
+    cfg.initial.lots[0].pledged_shares = 3;
+    cfg.initial.liquidation_started = true;
+    let mut s = w7_session(d(1, 3));
+    s.stock_price = 0.29;
+    let r = advance_eb_pledge_pool(&cfg, &cfg.initial, &s, &[], &cal).unwrap();
+    assert_eq!(r.sold_shares, 3);
+    assert_eq!(r.cash_paid_by_tranche, vec![0.87]);
+}
+#[test]
+fn w9_f08_atomic_debt_remains_in_covenant() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut pool = w8_one_pool();
+    pool.include_reserved_in_coverage = false;
+    pool.initial.lots[0].pledged_shares = 10;
+    pool.tranches[0].delivery_lag_sessions = 2;
+    let cfg = w8_game(pool);
+    let mut node = w8_node(d(1, 3), 4.0, vec![]);
+    node.submissions = w9_sub(3);
+    let r =
+        advance_eb_pool_with_action(&cfg, &cfg.initial, &node, &EbSponsorCureAction::Defer, &cal)
+            .unwrap();
+    assert_eq!(r.state.provisional_exchanges.len(), 1);
+    assert_eq!(r.state.pool.cure_deadline, Some(d(1, 5)));
+    node.submissions.clear();
+    let control =
+        advance_eb_pool_with_action(&cfg, &cfg.initial, &node, &EbSponsorCureAction::Defer, &cal)
+            .unwrap();
+    assert_eq!(control.state.pool.cure_deadline, Some(d(1, 5)));
+}
+#[test]
+fn w9_f09_ambiguous_unnamed_overlapping_freezes_are_rejected() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = w8_one_pool();
+    cfg.tranches[0].conversion_end = d(1, 8);
+    cfg.tranches[0].maturity_date = d(1, 8);
+    cfg.legal_events = vec![
+        EbLegalEvent::Freeze {
+            date: d(1, 3),
+            lot: 0,
+        },
+        EbLegalEvent::Freeze {
+            date: d(1, 4),
+            lot: 0,
+        },
+        EbLegalEvent::ReleaseFreeze {
+            date: d(1, 5),
+            lot: 0,
+        },
+    ];
+    let a = advance_eb_pledge_pool(&cfg, &cfg.initial, &w7_session(d(1, 3)), &[], &cal).unwrap();
+    let b = advance_eb_pledge_pool(&cfg, &a.state, &w7_session(d(1, 4)), &[], &cal);
+    assert!(matches!(b, Err(CbPricingError::InvalidInput(_))));
+}
+#[test]
+fn w9_f13_absorbing_worthless_frozen_stock_finishes_without_tail() {
+    let mut cfg = w8_one_pool();
+    cfg.initial.lots[0].judicially_frozen = true;
+    let mut node = w8_node(d(1, 3), 10.0, vec![]);
+    node.issuer_default = true;
+    node.underlying_default = true;
+    let r = price_eb_multi_tranche_pledge_pool(
+        &w8_pool_contracts(&cfg),
+        &market(10.0, 0.0, 0.0, 0.0, 0.0),
+        &cfg,
+        &[node],
+    );
+    assert_eq!(r.unwrap().price_per_unit_by_tranche, vec![0.0]);
+}
+
+fn w9_judicial() -> (EbJudicialFreezeRolloverTerms, EbJudicialFreezeRolloverState) {
+    let mut p = w8_one_pool();
+    p.initial.lots[0].pledged_shares = 10;
+    p.tranches[0].maturity_date = d(1, 12);
+    p.tranches[0].conversion_end = d(1, 12);
+    let pool = w8_game(p);
+    let state = EbJudicialFreezeRolloverState::from_pool(&pool).unwrap();
+    (
+        EbJudicialFreezeRolloverTerms {
+            pool,
+            max_slices: 100,
+            max_rolls: 3,
+            max_explored_states: 10000,
+        },
+        state,
+    )
+}
+fn w9_jnode(day: u8) -> EbJudicialFreezeRolloverNode {
+    EbJudicialFreezeRolloverNode {
+        pool_node: w8_node(d(1, day), 10.0, vec![]),
+        legal_events: vec![],
+        auction_bids: vec![],
+        auction_settlement_date: d(1, day),
+        court_release_date: d(1, day),
+        authorized_disposal_cost_fen: 0,
+        rollover_market_open: true,
+        facility_offers: vec![],
+    }
+}
+fn w9_jaction() -> EbJudicialFreezeRolloverAction {
+    EbJudicialFreezeRolloverAction {
+        action_id: "wait".into(),
+        cure: EbSponsorCureAction::Defer,
+        disposal_slice_id: None,
+        disposal_quantity: 0,
+        reserve_price_fen: 0,
+        facility_offer_id: None,
+    }
+}
+fn w9_order(id: &str, kind: EbJudicialOrderKind) -> EbJudicialOrder {
+    EbJudicialOrder {
+        order_id: id.into(),
+        slice_id: "lot-a".into(),
+        share_range: (0, 10),
+        creditor_id: id.into(),
+        kind,
+        claim_cap_fen: 10000,
+        freezes_fruits: false,
+        pledgee_priority_recognized: true,
+        expiry: EbJudicialExpiryRule::Never,
+    }
+}
+fn w9_active(s: &EbJudicialFreezeRolloverState, id: &str) -> i64 {
+    s.orders
+        .iter()
+        .filter(|o| o.order_id == id && o.kind == EbJudicialOrderKind::EffectiveFreeze)
+        .map(|o| o.share_range.1 - o.share_range.0)
+        .sum()
+}
+#[test]
+fn w9_k3b_partial_queue_cascade_matches_independent_per_share_oracle_and_resume() {
+    let (terms, initial) = w9_judicial();
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut node = w9_jnode(3);
+    node.legal_events = vec![
+        EbJudicialLegalEvent::Issue(w9_order("A", EbJudicialOrderKind::EffectiveFreeze)),
+        EbJudicialLegalEvent::Issue(w9_order(
+            "C",
+            EbJudicialOrderKind::WaitingFreeze { queue_order: 2 },
+        )),
+        EbJudicialLegalEvent::Issue(w9_order(
+            "B",
+            EbJudicialOrderKind::WaitingFreeze { queue_order: 1 },
+        )),
+    ];
+    let start =
+        advance_eb_judicial_freeze_rollover_state(&terms, &initial, &node, &w9_jaction(), &cal)
+            .unwrap();
+    let mut oracle = vec![vec!["A", "B", "C"]; 10];
+    let mut state = start.state;
+    for (day, id, end) in [(4, "A", 4), (5, "A", 10), (8, "B", 3)] {
+        let mut node = w9_jnode(day);
+        node.legal_events = vec![EbJudicialLegalEvent::Release {
+            order_id: id.into(),
+            share_range: (0, end),
+        }];
+        let clone = state.clone();
+        let t =
+            advance_eb_judicial_freeze_rollover_state(&terms, &state, &node, &w9_jaction(), &cal)
+                .unwrap();
+        assert_eq!(
+            t,
+            advance_eb_judicial_freeze_rollover_state(&terms, &clone, &node, &w9_jaction(), &cal)
+                .unwrap()
+        );
+        for share in &mut oracle[..end as usize] {
+            share.retain(|o| *o != id);
+        }
+        for id in ["A", "B", "C"] {
+            assert_eq!(
+                w9_active(&t.state, id),
+                oracle.iter().filter(|q| q.first() == Some(&id)).count() as i64
+            );
+        }
+        assert!(t.state.pool.pool.lots.iter().all(|l| l.judicially_frozen));
+        assert_eq!(t.share_conservation_residual, 0);
+        assert_eq!(t.cash_conservation_residual_fen, 0);
+        state = t.state;
+    }
+    assert_eq!(w9_active(&state, "B"), 7);
+    assert_eq!(w9_active(&state, "C"), 3);
+}
+#[test]
+fn w9_k3b_expiry_renewal_partial_scope_and_sparse_tail_admission() {
+    let (terms, initial) = w9_judicial();
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut a = w9_order("A", EbJudicialOrderKind::EffectiveFreeze);
+    a.expiry = EbJudicialExpiryRule::Through(d(1, 4));
+    let mut n = w9_jnode(3);
+    n.legal_events = vec![
+        EbJudicialLegalEvent::Issue(a),
+        EbJudicialLegalEvent::Issue(w9_order(
+            "B",
+            EbJudicialOrderKind::WaitingFreeze { queue_order: 1 },
+        )),
+    ];
+    let s = advance_eb_judicial_freeze_rollover_state(&terms, &initial, &n, &w9_jaction(), &cal)
+        .unwrap()
+        .state;
+    let t =
+        advance_eb_judicial_freeze_rollover_state(&terms, &s, &w9_jnode(4), &w9_jaction(), &cal)
+            .unwrap();
+    assert_eq!(w9_active(&t.state, "A"), 10); // inclusive through expiry
+    let next = advance_eb_judicial_freeze_rollover_state(
+        &terms,
+        &t.state,
+        &w9_jnode(5),
+        &w9_jaction(),
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(w9_active(&next.state, "B"), 10);
+    assert_eq!(next.promoted_shares, 10);
+    assert!(
+        advance_eb_judicial_freeze_rollover_state(&terms, &s, &w9_jnode(8), &w9_jaction(), &cal)
+            .is_err()
+    );
+    let mut renew = w9_jnode(5);
+    renew.legal_events = vec![EbJudicialLegalEvent::Renew {
+        order_id: "A".into(),
+        expiry: EbJudicialExpiryRule::Through(d(1, 7)),
+    }];
+    let renewed =
+        advance_eb_judicial_freeze_rollover_state(&terms, &t.state, &renew, &w9_jaction(), &cal)
+            .unwrap();
+    assert_eq!(w9_active(&renewed.state, "A"), 10);
+    let monday = advance_eb_judicial_freeze_rollover_state(
+        &terms,
+        &renewed.state,
+        &w9_jnode(8),
+        &w9_jaction(),
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(w9_active(&monday.state, "B"), 10);
+    let mut partial = w9_jnode(3);
+    let mut p = w9_order("partial", EbJudicialOrderKind::EffectiveFreeze);
+    p.share_range = (2, 7);
+    partial.legal_events = vec![EbJudicialLegalEvent::Issue(p)];
+    let p =
+        advance_eb_judicial_freeze_rollover_state(&terms, &initial, &partial, &w9_jaction(), &cal)
+            .unwrap();
+    assert_eq!(w9_active(&p.state, "partial"), 5);
+    assert_eq!(p.state.slices.len(), 3);
+    assert_eq!(
+        p.state
+            .pool
+            .pool
+            .lots
+            .iter()
+            .filter(|l| !l.judicially_frozen)
+            .map(|l| l.pledged_shares)
+            .sum::<u64>(),
+        5
+    );
+}
+#[test]
+fn w9_k3b_authorized_uniform_price_auction_controlled_proceeds_and_failed_settlement() {
+    let (mut terms, mut initial) = w9_judicial();
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    terms.pool.pool.tranches[0].principal_minor_units = 6000;
+    terms.pool.initial.pool.active_units = vec![1];
+    initial.tranches[0].principal_minor_units = 6000;
+    let mut node = w9_jnode(3);
+    let mut order = w9_order(
+        "court",
+        EbJudicialOrderKind::JudicialMark {
+            disposal_authorized: true,
+        },
+    );
+    order.claim_cap_fen = 4000;
+    node.legal_events = vec![EbJudicialLegalEvent::Issue(order)];
+    node.auction_bids = vec![
+        EbJudicialAuctionBid {
+            bidder_id: "one".into(),
+            quantity: 5,
+            price_fen: 1200,
+            funded_cash_fen: 6000,
+            pays_on_settlement: true,
+        },
+        EbJudicialAuctionBid {
+            bidder_id: "two".into(),
+            quantity: 5,
+            price_fen: 1000,
+            funded_cash_fen: 5000,
+            pays_on_settlement: true,
+        },
+    ];
+    node.authorized_disposal_cost_fen = 1000;
+    node.auction_settlement_date = d(1, 4);
+    node.court_release_date = d(1, 5);
+    let action = EbJudicialFreezeRolloverAction {
+        disposal_slice_id: Some("lot-a".into()),
+        disposal_quantity: 8,
+        ..w9_jaction()
+    };
+    let auction =
+        advance_eb_judicial_freeze_rollover_state(&terms, &initial, &node, &action, &cal).unwrap();
+    assert_eq!(
+        auction.auction_fills,
+        vec![("one".into(), 5), ("two".into(), 3)]
+    );
+    assert_eq!(auction.settled_auction_fen, 0);
+    assert_eq!(auction.state.pool.pool.collateral_cash_minor_units, 0);
+    assert_eq!(auction.state.pool.pool.lots[0].pledged_shares, 10); // title has not passed
+    let settled = advance_eb_judicial_freeze_rollover_state(
+        &terms,
+        &auction.state,
+        &w9_jnode(4),
+        &w9_jaction(),
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(settled.settled_auction_fen, 8000);
+    assert_eq!(settled.auction_costs_fen, 1000);
+    assert_eq!(settled.state.court_cash[0].controlled_proceeds_fen, 7000);
+    assert_eq!(settled.state.pool.pool.lots[0].pledged_shares, 2);
+    let mut release = w9_jnode(5);
+    release.pool_node.issuer_default = true;
+    release.legal_events = vec![EbJudicialLegalEvent::ReleaseControlledCash {
+        cash_id: "lot-a:19725".into(),
+    }];
+    if let EbJudicialLegalEvent::ReleaseControlledCash { cash_id } = &mut release.legal_events[0] {
+        *cash_id = settled.state.court_cash[0].cash_id.clone();
+    }
+    let paid = advance_eb_judicial_freeze_rollover_state(
+        &terms,
+        &settled.state,
+        &release,
+        &w9_jaction(),
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(
+        paid.pool_transition
+            .pool_transition
+            .cash_paid_minor_units_by_tranche,
+        vec![6000]
+    );
+    assert_eq!(paid.state.competing_creditor_recoveries_fen["court"], 1000);
+    assert_eq!(paid.cash_conservation_residual_fen, 0);
+    node.auction_bids[1].pays_on_settlement = false;
+    let failed =
+        advance_eb_judicial_freeze_rollover_state(&terms, &initial, &node, &action, &cal).unwrap();
+    let failed = advance_eb_judicial_freeze_rollover_state(
+        &terms,
+        &failed.state,
+        &w9_jnode(4),
+        &w9_jaction(),
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(failed.state.pool.pool.lots[0].pledged_shares, 10);
+    assert!(failed.state.court_cash.is_empty());
+}
+#[test]
+fn w9_k3b_mark_permission_fruits_and_escrow_do_not_cure_free_cash() {
+    let (terms, initial) = w9_judicial();
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut n = w9_jnode(3);
+    let mut mark = w9_order(
+        "mark",
+        EbJudicialOrderKind::JudicialMark {
+            disposal_authorized: false,
+        },
+    );
+    mark.freezes_fruits = true;
+    n.legal_events = vec![EbJudicialLegalEvent::Issue(mark)];
+    n.pool_node.session.dividend_minor_units_per_share = 10;
+    let t = advance_eb_judicial_freeze_rollover_state(&terms, &initial, &n, &w9_jaction(), &cal)
+        .unwrap();
+    assert_eq!(t.state.court_cash[0].controlled_proceeds_fen, 100);
+    assert_eq!(t.state.pool.pool.collateral_cash_minor_units, 0);
+    let sell = EbJudicialFreezeRolloverAction {
+        disposal_slice_id: Some("lot-a".into()),
+        disposal_quantity: 1,
+        ..w9_jaction()
+    };
+    assert!(
+        advance_eb_judicial_freeze_rollover_state(&terms, &t.state, &w9_jnode(4), &sell, &cal)
+            .is_err()
+    );
+}
+fn w9_offer(kind: EbRolloverFacilityKind) -> EbRolloverFacilityOffer {
+    EbRolloverFacilityOffer {
+        offer_id: "fund".into(),
+        lender_id: "bank".into(),
+        tranche: 0,
+        kind,
+        advance_fen: if kind == EbRolloverFacilityKind::Refinancing {
+            10000
+        } else {
+            0
+        },
+        repayment_fen: 10600,
+        fee_fen: 100,
+        max_ltv: 1.0,
+        spread_bps: 500,
+        new_maturity: d(1, 5),
+        waterfall_rank: 0,
+    }
+}
+#[test]
+fn w9_k3b_rollover_is_not_cash_refinancing_is_funded_and_new_debt_survives() {
+    let (mut terms, mut initial) = w9_judicial();
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    terms.pool.pool.tranches[0].maturity_date = d(1, 3);
+    terms.pool.pool.tranches[0].conversion_end = d(1, 3);
+    initial.tranches = terms.pool.pool.tranches.clone();
+    initial.pool.pool.sponsor_free_cash_minor_units = 500;
+    initial.lender_cash_fen.insert("bank".into(), 10000);
+    let mut n = w9_jnode(3);
+    n.facility_offers = vec![w9_offer(EbRolloverFacilityKind::Rollover)];
+    let action = EbJudicialFreezeRolloverAction {
+        facility_offer_id: Some("fund".into()),
+        ..w9_jaction()
+    };
+    let roll =
+        advance_eb_judicial_freeze_rollover_state(&terms, &initial, &n, &action, &cal).unwrap();
+    assert_eq!(roll.state.pool.pool.collateral_cash_minor_units, 0);
+    assert_eq!(roll.state.pool.pool.active_units, vec![1]);
+    assert_eq!(roll.state.tranches[0].principal_minor_units, 10600);
+    assert_eq!(roll.state.tranches[0].maturity_date, d(1, 5));
+    assert_eq!(roll.state.pool.pool.sponsor_free_cash_minor_units, 400);
+    n.facility_offers = vec![w9_offer(EbRolloverFacilityKind::Refinancing)];
+    let refinance =
+        advance_eb_judicial_freeze_rollover_state(&terms, &initial, &n, &action, &cal).unwrap();
+    assert_eq!(refinance.state.pool.pool.active_units, vec![0, 1]);
+    assert_eq!(refinance.state.lender_cash_fen["bank"], 0);
+    assert_eq!(refinance.state.paid_by_tranche_fen[0], 10000);
+    assert_eq!(refinance.refinanced_principal_fen, 10000);
+    assert_eq!(refinance.cash_conservation_residual_fen, 0);
+    initial.lender_cash_fen.insert("bank".into(), 9999);
+    assert!(
+        advance_eb_judicial_freeze_rollover_state(&terms, &initial, &n, &action, &cal).is_err()
+    );
+    n.rollover_market_open = false;
+    assert!(
+        advance_eb_judicial_freeze_rollover_state(&terms, &roll.state, &n, &action, &cal).is_err()
+    );
+}
+#[test]
+fn w9_exact_proceeds_cover_haircut_impact_and_prices_immediately_below_ticks() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    for (price, haircut, impact, expected) in [
+        (0.29, 0.0, 0.0, 87),
+        (0.29, 0.1, 0.0, 78),
+        (f64::from_bits(0.29f64.to_bits() - 1), 0.0, 0.0, 86),
+        (0.001, 0.0, 0.0, 0),
+    ] {
+        let mut cfg = w8_one_pool();
+        cfg.initial.lots[0].pledged_shares = 3;
+        cfg.initial.liquidation_started = true;
+        let mut n = w7_session(d(1, 3));
+        n.stock_price = price;
+        n.liquidation_haircut = haircut;
+        n.impact_per_float = impact;
+        let t = advance_eb_pledge_pool(&cfg, &cfg.initial, &n, &[], &cal).unwrap();
+        assert_eq!(t.cash_paid_minor_units_by_tranche, vec![expected]);
+    }
+    let mut cfg = w8_one_pool();
+    cfg.initial.lots[0].pledged_shares = 3;
+    cfg.initial.liquidation_started = true;
+    let mut n = w7_session(d(1, 3));
+    n.stock_price = 0.29;
+    n.impact_per_float = 10.0;
+    let t = advance_eb_pledge_pool(&cfg, &cfg.initial, &n, &[], &cal).unwrap();
+    assert_eq!(t.cash_paid_minor_units_by_tranche, vec![84]);
+}
+
+#[test]
+fn w9_k3b_finite_refinancing_game_selects_funded_rollover_by_independent_wealth_oracle() {
+    let (mut terms, mut initial) = w9_judicial();
+    terms.pool.pool.tranches[0].maturity_date = d(1, 3);
+    terms.pool.pool.tranches[0].conversion_end = d(1, 3);
+    initial.tranches = terms.pool.pool.tranches.clone();
+    initial.pool.pool.sponsor_free_cash_minor_units = 500;
+    initial.lender_cash_fen.insert("bank".into(), 10000);
+    let mut root = w9_jnode(3);
+    root.pool_node.successors = vec![(1, 1.0)];
+    let mut roll = w9_offer(EbRolloverFacilityKind::Rollover);
+    roll.offer_id = "roll".into();
+    let mut refinance = w9_offer(EbRolloverFacilityKind::Refinancing);
+    refinance.offer_id = "refinance".into();
+    refinance.repayment_fen = 11000;
+    refinance.fee_fen = 200;
+    root.facility_offers = vec![refinance, roll];
+    let mut end = w9_jnode(5);
+    end.pool_node.session.stock_price = 12.0;
+    end.auction_bids = vec![EbJudicialAuctionBid {
+        bidder_id: "buyer".into(),
+        quantity: 10,
+        price_fen: 1200,
+        funded_cash_fen: 12000,
+        pays_on_settlement: true,
+    }];
+    let roll_action = EbJudicialFreezeRolloverAction {
+        action_id: "roll".into(),
+        facility_offer_id: Some("roll".into()),
+        ..w9_jaction()
+    };
+    let refinance_action = EbJudicialFreezeRolloverAction {
+        action_id: "refinance".into(),
+        facility_offer_id: Some("refinance".into()),
+        ..w9_jaction()
+    };
+    let sale = EbJudicialFreezeRolloverAction {
+        disposal_slice_id: Some("lot-a".into()),
+        disposal_quantity: 10,
+        ..w9_jaction()
+    };
+    let contracts = w8_pool_contracts(&terms.pool.pool);
+    let mut cfg = EbJudicialFreezeRolloverGameConfig {
+        terms,
+        initial,
+        sponsor_actions: vec![vec![refinance_action, roll_action], vec![sale]],
+        max_actions_per_state: 4,
+        max_depth: 8,
+    };
+    let m = market(10.0, 0.0, 0.0, 0.0, 0.0);
+    let report = solve_eb_judicial_freeze_disposal_and_rollover_game(
+        &contracts,
+        &m,
+        &cfg,
+        &[root.clone(), end.clone()],
+    )
+    .unwrap();
+    // Independent terminal arithmetic over the supplied two-offer menu:
+    // refinance: 5-2+120-110 = 13; rollover: 5-1+120-106 = 18.
+    assert_eq!(report.sponsor_wealth, 18.0);
+    assert_eq!(report.value_by_tranche, vec![106.0]);
+    assert_eq!(report.policy.last().unwrap().action.action_id, "roll");
+    assert!(report.policy.last().unwrap().facility_accepted);
+    assert_eq!(report.lender_wealth["bank"], 100.0);
+    cfg.terms.max_explored_states = 1;
+    assert!(matches!(
+        solve_eb_judicial_freeze_disposal_and_rollover_game(&contracts, &m, &cfg, &[root, end]),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+}
+#[test]
+fn w9_atomic_zero_lag_default_restores_same_close_claims_and_all_ingress_agree() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    for lag in [0, 1] {
+        let mut p = w7_pool();
+        p.initial.lots[0].pledged_shares = 10;
+        p.tranches[0].delivery_lag_sessions = lag;
+        p.tranches[1].conversion_end = d(1, 3);
+        p.tranches[1].maturity_date = d(1, 3);
+        let cfg = w8_game(p);
+        let mut n = w8_node(d(1, 3), 20.0, vec![]);
+        n.submissions = w9_sub(3);
+        let t =
+            advance_eb_pool_with_action(&cfg, &cfg.initial, &n, &EbSponsorCureAction::Defer, &cal)
+                .unwrap();
+        assert_eq!(
+            t.pool_transition.cash_paid_minor_units_by_tranche,
+            vec![10000, 10000]
+        );
+        assert_eq!(t.pool_transition.shares_delivered_by_tranche, vec![0, 0]);
+        assert!(t.state.provisional_exchanges.is_empty());
+    }
+    let mut p = w8_one_pool();
+    p.initial.lots[0].pledged_shares = 10;
+    p.tranches[0].delivery_lag_sessions = 1;
+    let mut cfg = w8_game(p);
+    let mut n = w8_node(d(1, 3), 20.0, vec![]);
+    n.submissions = w9_sub(3);
+    let pending =
+        advance_eb_pool_with_action(&cfg, &cfg.initial, &n, &EbSponsorCureAction::Defer, &cal)
+            .unwrap()
+            .state;
+    let mut direct = w8_node(d(1, 4), 20.0, vec![]);
+    direct.issuer_default = true;
+    let a = advance_eb_pool_with_action(&cfg, &pending, &direct, &EbSponsorCureAction::Defer, &cal)
+        .unwrap();
+    cfg.pool
+        .legal_events
+        .push(EbLegalEvent::StartLiquidation { date: d(1, 4) });
+    direct.issuer_default = false;
+    let b = advance_eb_pool_with_action(&cfg, &pending, &direct, &EbSponsorCureAction::Defer, &cal)
+        .unwrap();
+    assert_eq!(a.state, b.state);
+    assert_eq!(a.pool_transition, b.pool_transition);
+}
+
+#[test]
+fn w9_equal_rank_remainder_is_stable_under_ids_and_large_exact_proceeds() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = w7_pool();
+    cfg.initial.lots[0].pledged_shares = 0;
+    cfg.initial.collateral_cash_minor_units = 10001;
+    for t in &mut cfg.tranches {
+        t.waterfall_rank = 0;
+    }
+    let a = advance_eb_pledge_pool(&cfg, &cfg.initial, &w7_session(d(1, 5)), &[], &cal).unwrap();
+    assert_eq!(a.cash_paid_minor_units_by_tranche, vec![5001, 5000]);
+    cfg.tranches.swap(0, 1);
+    let b = advance_eb_pledge_pool(&cfg, &cfg.initial, &w7_session(d(1, 5)), &[], &cal).unwrap();
+    assert_eq!(b.cash_paid_minor_units_by_tranche, vec![5000, 5001]);
+    let mut cfg = w8_one_pool();
+    let shares = 30_000_000_000_000_003u64;
+    cfg.initial.lots[0].pledged_shares = shares;
+    cfg.initial.liquidation_started = true;
+    cfg.tranches[0].principal_minor_units = 10u128.pow(25);
+    let mut session = w7_session(d(1, 3));
+    session.max_sale_shares = shares;
+    session.stock_price = 0.29;
+    let t = advance_eb_pledge_pool(&cfg, &cfg.initial, &session, &[], &cal).unwrap();
+    assert_eq!(
+        t.cash_paid_minor_units_by_tranche,
+        vec![u128::from(shares) * 29]
+    );
+}
+#[test]
+fn w9_coverage_conventions_do_not_confuse_protected_and_provisional_property() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    for include in [false, true] {
+        for settlement in [
+            EbGameSettlementConvention::AtomicAtDelivery,
+            EbGameSettlementConvention::ConfirmedProtectedAtElection,
+        ] {
+            let mut p = w8_one_pool();
+            p.initial.lots[0].pledged_shares = 10;
+            p.include_reserved_in_coverage = include;
+            p.tranches[0].delivery_lag_sessions = 1;
+            let mut cfg = w8_game(p);
+            cfg.settlement = settlement;
+            let mut n = w8_node(d(1, 3), 4.0, vec![]);
+            n.submissions = w9_sub(3);
+            let first = advance_eb_pool_with_action(
+                &cfg,
+                &cfg.initial,
+                &n,
+                &EbSponsorCureAction::Defer,
+                &cal,
+            )
+            .unwrap();
+            let counted = include || settlement == EbGameSettlementConvention::AtomicAtDelivery;
+            assert_eq!(
+                first.state.pool.cure_deadline,
+                if counted { Some(d(1, 5)) } else { None }
+            );
+            let done = advance_eb_pool_with_action(
+                &cfg,
+                &first.state,
+                &w8_node(d(1, 4), 4.0, vec![]),
+                &EbSponsorCureAction::Defer,
+                &cal,
+            )
+            .unwrap();
+            assert_eq!(done.pool_transition.shares_delivered_by_tranche, vec![10]);
+            assert!(done.state.pool.cure_deadline.is_none());
+            assert!(done.state.provisional_exchanges.is_empty());
+        }
+    }
+}
+#[test]
+fn w9_cure_strategic_and_explicit_default_share_the_same_atomic_barrier() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut p = w8_one_pool();
+    p.initial.lots[0].pledged_shares = 10;
+    p.tranches[0].delivery_lag_sessions = 1;
+    let cfg = w8_game(p);
+    let mut n = w8_node(d(1, 3), 20.0, vec![]);
+    n.submissions = w9_sub(3);
+    let mut state =
+        advance_eb_pool_with_action(&cfg, &cfg.initial, &n, &EbSponsorCureAction::Defer, &cal)
+            .unwrap()
+            .state;
+    state.pool.cure_deadline = Some(d(1, 4));
+    let mut n = w8_node(d(1, 4), 4.0, vec![]);
+    let cure =
+        advance_eb_pool_with_action(&cfg, &state, &n, &EbSponsorCureAction::Defer, &cal).unwrap();
+    let strategic = advance_eb_pool_with_action(
+        &cfg,
+        &state,
+        &n,
+        &EbSponsorCureAction::StrategicDefault,
+        &cal,
+    )
+    .unwrap();
+    n.issuer_default = true;
+    let explicit =
+        advance_eb_pool_with_action(&cfg, &state, &n, &EbSponsorCureAction::Defer, &cal).unwrap();
+    assert_eq!(cure.pool_transition, strategic.pool_transition);
+    assert_eq!(cure.pool_transition, explicit.pool_transition);
+    assert_eq!(
+        cure.pool_transition.cash_paid_minor_units_by_tranche,
+        vec![4000]
+    );
+    assert_eq!(cure.pool_transition.shares_delivered_by_tranche, vec![0]);
+}
+#[test]
+fn w9_legacy_initial_freeze_and_same_day_release_renewal_are_unambiguous() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut p = w8_one_pool();
+    p.initial.lots[0].judicially_frozen = true;
+    p.legal_events = vec![EbLegalEvent::Freeze {
+        date: d(1, 3),
+        lot: 0,
+    }];
+    assert!(advance_eb_pledge_pool(&p, &p.initial, &w7_session(d(1, 3)), &[], &cal).is_err());
+    p.legal_events.push(EbLegalEvent::ReleaseFreeze {
+        date: d(1, 3),
+        lot: 0,
+    });
+    let t = advance_eb_pledge_pool(&p, &p.initial, &w7_session(d(1, 3)), &[], &cal).unwrap();
+    assert!(t.state.lots[0].judicially_frozen);
+}
+
+#[test]
+fn w9_k3b_partial_overlaps_promote_only_free_subranges_and_preserve_pending_claims() {
+    let (mut terms, mut initial) = w9_judicial();
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    terms.pool.pool.tranches[0].units = 2;
+    terms.pool.pool.tranches[0].delivery_lag_sessions = 2;
+    initial.tranches = terms.pool.pool.tranches.clone();
+    initial.pool.pool.active_units[0] = 2;
+    initial.pool.pool.lots[0].pledged_shares = 30;
+    initial.slices[0].share_end = 30;
+    let mut n = w9_jnode(3);
+    n.pool_node.submissions = w9_sub(3);
+    let pending =
+        advance_eb_judicial_freeze_rollover_state(&terms, &initial, &n, &w9_jaction(), &cal)
+            .unwrap();
+    assert_eq!(pending.state.pool.provisional_exchanges.len(), 1);
+    let mut n = w9_jnode(4);
+    let mut a = w9_order("A", EbJudicialOrderKind::EffectiveFreeze);
+    a.share_range = (10, 20);
+    let mut b = w9_order("B", EbJudicialOrderKind::WaitingFreeze { queue_order: 1 });
+    b.share_range = (15, 25);
+    n.legal_events = vec![
+        EbJudicialLegalEvent::Issue(a),
+        EbJudicialLegalEvent::Issue(b),
+    ];
+    let split =
+        advance_eb_judicial_freeze_rollover_state(&terms, &pending.state, &n, &w9_jaction(), &cal)
+            .unwrap();
+    assert_eq!(w9_active(&split.state, "A"), 10);
+    assert_eq!(w9_active(&split.state, "B"), 5);
+    assert_eq!(
+        split
+            .state
+            .pool
+            .pool
+            .lots
+            .iter()
+            .map(|l| l.reserved_shares)
+            .sum::<u64>(),
+        10
+    );
+    assert_eq!(split.debt_conservation_residual_fen, 0);
+    let delivered = advance_eb_judicial_freeze_rollover_state(
+        &terms,
+        &split.state,
+        &w9_jnode(5),
+        &w9_jaction(),
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(
+        delivered
+            .pool_transition
+            .pool_transition
+            .shares_delivered_by_tranche,
+        vec![10]
+    );
+    assert_eq!(delivered.debt_conservation_residual_fen, 0);
+    assert_eq!(delivered.share_conservation_residual, 0);
+    assert_eq!(
+        delivered
+            .state
+            .pool
+            .pool
+            .lots
+            .iter()
+            .map(|l| l.pledged_shares)
+            .sum::<u64>(),
+        20
+    );
+}
+
+#[test]
+fn w9_f13_transient_zero_quote_does_not_erase_frozen_property() {
+    let mut cfg = w8_one_pool();
+    cfg.initial.lots[0].judicially_frozen = true;
+    let mut n = w8_node(d(1, 3), 0.0, vec![]);
+    n.issuer_default = true;
+    assert!(matches!(
+        price_eb_multi_tranche_pledge_pool(
+            &w8_pool_contracts(&cfg),
+            &market(10.0, 0.0, 0.0, 0.0, 0.0),
+            &cfg,
+            &[n]
+        ),
+        Err(CbPricingError::UnsupportedClause(_))
+    ));
+}

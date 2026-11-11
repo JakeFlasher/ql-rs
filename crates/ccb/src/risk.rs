@@ -234,7 +234,7 @@ impl Default for RiskRequest {
 }
 
 impl RiskRequest {
-    fn validate(&self) -> Result<(), CbPricingError> {
+    pub(crate) fn validate(&self) -> Result<(), CbPricingError> {
         if !self.spot_bump.is_finite() || self.spot_bump <= 0.0 || self.spot_bump >= 1.0 {
             return Err(CbPricingError::InvalidRequest(
                 "spot_bump must be finite and in (0, 1)".into(),
@@ -2019,6 +2019,7 @@ fn eval_smooth_tf_lattice<T: Real>(
         .collect::<Vec<_>>();
     let face_scale = 100.0 / contract.spec.spec.face_per_unit.max(1e-12);
     let mut step_cash = vec![0.0; steps + 1];
+    let mut step_common = vec![0.0; steps + 1];
     for event in &contract.event_book.events {
         if event.date <= contract.valuation_date
             || !matches!(event.kind, EventKind::Coupon | EventKind::Redemption)
@@ -2035,6 +2036,9 @@ fn eval_smooth_tf_lattice<T: Real>(
             .unwrap_or_else(|| (event.date - contract.valuation_date) as f64 / 365.0);
         let step = (t_event / dt).round().clamp(1.0, steps as f64) as usize;
         step_cash[step] += event.cash_amount * face_scale;
+        if crate::resolve::is_common_due_cash(contract, event) {
+            step_common[step] += event.cash_amount * face_scale;
+        }
     }
 
     let call_price_100 = contract
@@ -2115,7 +2119,8 @@ fn eval_smooth_tf_lattice<T: Real>(
     let node_spot =
         |step: usize, index: usize| spot * u.powf((step - index) as f64) * d.powf(index as f64);
 
-    let terminal_cash = T::from_f64(step_cash[steps].max(100.0));
+    let terminal_cash = T::from_f64(step_cash[steps] - step_common[steps]);
+    let terminal_common = T::from_f64(step_common[steps]);
     let mut values = vec![T::zero(); steps + 1];
     let mut debt = vec![T::zero(); steps + 1];
     for index in 0..=steps {
@@ -2124,10 +2129,11 @@ fn eval_smooth_tf_lattice<T: Real>(
         } else {
             T::from_f64(-1e100)
         };
-        values[index] = smooth_max_lattice(terminal_cash, conversion, smoothing_width);
+        values[index] =
+            smooth_max_lattice(terminal_cash, conversion, smoothing_width) + terminal_common;
         let conversion_weight =
             (conversion - terminal_cash).smooth_heaviside(T::zero(), smoothing_width);
-        debt[index] = (T::one() - conversion_weight) * terminal_cash;
+        debt[index] = (T::one() - conversion_weight) * terminal_cash + terminal_common;
     }
 
     for step in (0..steps).rev() {
@@ -2173,7 +2179,7 @@ fn eval_smooth_tf_lattice<T: Real>(
             }
 
             if step > 0 {
-                let cash = T::from_f64(step_cash[step]);
+                let cash = T::from_f64(step_cash[step] - step_common[step]);
                 adjusted_value += cash;
                 adjusted_debt += cash;
             }
@@ -2188,8 +2194,10 @@ fn eval_smooth_tf_lattice<T: Real>(
             };
             let conversion_weight =
                 (conversion - adjusted_value).smooth_heaviside(T::zero(), smoothing_width);
-            values[index] = smooth_max_lattice(adjusted_value, conversion, smoothing_width);
-            debt[index] = (T::one() - conversion_weight) * adjusted_debt;
+            let common = T::from_f64(step_common[step]);
+            values[index] =
+                smooth_max_lattice(adjusted_value, conversion, smoothing_width) + common;
+            debt[index] = (T::one() - conversion_weight) * adjusted_debt + common;
         }
     }
     (values[0], debt[0])
@@ -3710,6 +3718,11 @@ pub(crate) fn rolled_price_with(
     days: i32,
     price: &impl Fn(&ResolvedConvertibleBond, &ConvertibleMarketSnapshot) -> Result<f64, CbPricingError>,
 ) -> Result<f64, CbPricingError> {
+    crate::pide::guard_pending_delivery_theta(
+        contract,
+        days,
+        &crate::pide::DeliveryClauseConfig::default(),
+    )?;
     let shifted = shift_contract(contract, days)?;
     if claims_settled(&shifted) {
         return Ok(0.0);

@@ -3083,11 +3083,14 @@ pub struct HybridCbJointPoint {
     pub issuer_defaulted: Vec<bool>,
     /// Integrated counterparty intensity over the cell ending at this point.
     pub counterparty_hazard_integral: f64,
+    /// Canonically ordered routing counterparties; the scalar selects one legal set.
+    pub counterparty_hazard_integrals: Vec<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HybridCbRiskDirection {
     InitialLogSpot { equity_index: usize },
+    EquityFlatVolatility { equity_index: usize },
     DomesticParallelZeroRate,
     IssuerParallelHazard { issuer_index: usize },
     CounterpartyBaseHazard,
@@ -3096,12 +3099,15 @@ pub enum HybridCbRiskDirection {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HybridCbPathTangents {
     pub equity_coordinates: Vec<[f64; 3]>,
+    /// Initial-log-spot curvature through cash dividends (other law curvatures are not exposed).
+    pub equity_log_spot_second: Vec<f64>,
     pub log_discount: f64,
     /// Cell integral derivative, not cumulative.
     pub counterparty_hazard_integral: f64,
     /// Cumulative likelihood score, with each issuer counted once through its first default.
     pub issuer_default_score: f64,
     pub at_dividend_kink: bool,
+    pub counterparty_hazard_integrals: Vec<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -3120,10 +3126,11 @@ pub struct HybridCbJointSampler<'a> {
     times: Vec<f64>,
     issuers: Vec<HybridCbJointIssuer<'a>>,
     equities: Vec<HybridCbJointEquity<'a>>,
-    counterparty: HybridCbJointCounterparty,
+    counterparties: Vec<HybridCbJointCounterparty>,
+    counterparty_index: usize,
     factors: Vec<Vec<Vec<f64>>>,
-    cp_scales: Vec<f64>,
-    cp_scale_tangents: Vec<f64>,
+    cp_scales: Vec<Vec<f64>>,
+    cp_scale_tangents: Vec<Vec<f64>>,
     issuer_scales: Vec<Vec<f64>>,
     issuer_scale_tangents: Vec<Vec<f64>>,
     rate_shifts: Vec<f64>,
@@ -3278,13 +3285,33 @@ impl<'a> HybridCbJointSampler<'a> {
         counterparty: HybridCbJointCounterparty,
         seed: u64,
     ) -> Result<Self, CbPricingError> {
+        Self::new_routing(
+            times,
+            rate_loadings,
+            issuers,
+            equities,
+            vec![counterparty],
+            seed,
+        )
+    }
+
+    /// One canonical Gaussian law and one issuer threshold per path for every destination.
+    pub fn new_routing(
+        times: &[f64],
+        rate_loadings: &[f64],
+        issuers: Vec<HybridCbJointIssuer<'a>>,
+        equities: Vec<HybridCbJointEquity<'a>>,
+        counterparties: Vec<HybridCbJointCounterparty>,
+        seed: u64,
+    ) -> Result<Self, CbPricingError> {
         if times.len() < 2
             || times[0] != 0.0
             || times.iter().any(|t| !t.is_finite())
             || times.windows(2).any(|w| w[0] >= w[1])
             || issuers.is_empty()
             || equities.is_empty()
-            || issuers.len() + equities.len() > 128
+            || counterparties.is_empty()
+            || issuers.len() + equities.len() + counterparties.len() > 128
         {
             return Err(invalid("invalid joint hybrid grid/entity counts"));
         }
@@ -3292,7 +3319,7 @@ impl<'a> HybridCbJointSampler<'a> {
         for l in std::iter::once(rate_loadings)
             .chain(issuers.iter().map(|i| i.loadings.as_slice()))
             .chain(equities.iter().map(|e| e.loadings.as_slice()))
-            .chain(std::iter::once(counterparty.loadings.as_slice()))
+            .chain(counterparties.iter().map(|c| c.loadings.as_slice()))
         {
             if l.len() != dimension
                 || l.iter().any(|x| !x.is_finite())
@@ -3303,14 +3330,11 @@ impl<'a> HybridCbJointSampler<'a> {
                 ));
             }
         }
-        if [
-            counterparty.base_hazard,
-            counterparty.mean_reversion,
-            counterparty.log_volatility,
-        ]
-        .iter()
-        .any(|x| !x.is_finite() || *x < 0.0)
-        {
+        if counterparties.iter().any(|c| {
+            [c.base_hazard, c.mean_reversion, c.log_volatility]
+                .iter()
+                .any(|x| !x.is_finite() || *x < 0.0)
+        }) {
             return Err(invalid("invalid counterparty hazard dynamics"));
         }
         let base = equities[0].prepared;
@@ -3377,7 +3401,7 @@ impl<'a> HybridCbJointSampler<'a> {
                 ));
             }
         }
-        let nh = issuers.len() + 1;
+        let nh = issuers.len() + counterparties.len();
         let n = 2 + nh + equities.len();
         let hazard: Vec<_> = issuers
             .iter()
@@ -3388,11 +3412,11 @@ impl<'a> HybridCbJointSampler<'a> {
                     i.loadings.as_slice(),
                 )
             })
-            .chain(std::iter::once((
-                counterparty.mean_reversion,
-                counterparty.log_volatility,
-                counterparty.loadings.as_slice(),
-            )))
+            .chain(
+                counterparties
+                    .iter()
+                    .map(|c| (c.mean_reversion, c.log_volatility, c.loadings.as_slice())),
+            )
             .collect();
         let mut factors = Vec::new();
         let mut rate_shifts = Vec::new();
@@ -3440,12 +3464,19 @@ impl<'a> HybridCbJointSampler<'a> {
             factors.push(joint_covariance_factor(&c)?);
             rate_shifts.push(hw_discount_shift(&model, &base.market, cell[0], cell[1])?);
         }
-        let (cp_scales, cp_scale_tangents) = joint_cp_scales(times, &counterparty, seed)?;
+        let mut cp_scales = Vec::new();
+        let mut cp_scale_tangents = Vec::new();
+        for c in &counterparties {
+            let (scales, tangents) = joint_cp_scales(times, c, seed)?;
+            cp_scales.push(scales);
+            cp_scale_tangents.push(tangents);
+        }
         Ok(Self {
             times: times.to_vec(),
             issuers,
             equities,
-            counterparty,
+            counterparties,
+            counterparty_index: 0,
             factors,
             cp_scales,
             cp_scale_tangents,
@@ -3453,6 +3484,15 @@ impl<'a> HybridCbJointSampler<'a> {
             issuer_scale_tangents,
             rate_shifts,
         })
+    }
+
+    pub fn for_counterparty(&self, index: usize) -> Result<Self, CbPricingError> {
+        if index >= self.counterparties.len() {
+            return Err(invalid("unknown routing counterparty"));
+        }
+        let mut out = self.clone();
+        out.counterparty_index = index;
+        Ok(out)
     }
 
     pub fn sample_path(
@@ -3475,14 +3515,17 @@ impl<'a> HybridCbJointSampler<'a> {
             || directions
                 .len()
                 .checked_mul(self.times.len())
-                .and_then(|n| n.checked_mul(self.equities.len()))
-                .is_none_or(|n| n > 4_000_000)
+                .and_then(|n| {
+                    n.checked_mul(4 * self.equities.len() + self.counterparties.len() + 5)
+                })
+                .is_none_or(|n| n > 16_000_000)
         {
             return Err(invalid("hybrid tangent workspace exceeds resource bound"));
         }
         for d in directions {
             match *d {
                 HybridCbRiskDirection::InitialLogSpot { equity_index }
+                | HybridCbRiskDirection::EquityFlatVolatility { equity_index }
                     if equity_index >= self.equities.len() =>
                 {
                     return Err(invalid("invalid tangent equity index"));
@@ -3505,7 +3548,8 @@ impl<'a> HybridCbJointSampler<'a> {
         let rng = PhiloxRng::new(seed);
         let sign = if path % 2 == 0 { 1.0 } else { -1.0 };
         let ni = self.issuers.len();
-        let nh = ni + 1;
+        let nh = ni + self.counterparties.len();
+        let cp_index = self.counterparty_index;
         let model = self.equities[0].prepared.model;
         let mut ys = vec![0.0_f64; nh];
         let mut cumulative = vec![0.0; ni];
@@ -3532,6 +3576,7 @@ impl<'a> HybridCbJointSampler<'a> {
                 .collect(),
             issuer_defaulted: vec![false; ni],
             counterparty_hazard_integral: 0.0,
+            counterparty_hazard_integrals: vec![0.0; self.counterparties.len()],
         }];
         let mut tangents = vec![
             directions
@@ -3552,10 +3597,12 @@ impl<'a> HybridCbJointSampler<'a> {
                             ]
                         })
                         .collect(),
+                    equity_log_spot_second: vec![0.0; self.equities.len()],
                     log_discount: 0.0,
                     counterparty_hazard_integral: 0.0,
                     issuer_default_score: 0.0,
                     at_dividend_kink: false,
+                    counterparty_hazard_integrals: vec![0.0; self.counterparties.len()],
                 })
                 .collect::<Vec<_>>(),
         ];
@@ -3587,7 +3634,10 @@ impl<'a> HybridCbJointSampler<'a> {
                         self.issuer_scales[i][k],
                     )
                 } else {
-                    (self.counterparty.mean_reversion, self.cp_scales[k])
+                    (
+                        self.counterparties[i - ni].mean_reversion,
+                        self.cp_scales[i - ni][k],
+                    )
                 };
                 let next = (-b * dt).exp() * ys[i] + noise[2 + i];
                 unit_masses[i] = 0.5 * dt * (ys[i].exp() + next.exp());
@@ -3609,10 +3659,19 @@ impl<'a> HybridCbJointSampler<'a> {
                 }
                 lane.counterparty_hazard_integral =
                     if *direction == HybridCbRiskDirection::CounterpartyBaseHazard {
-                        self.cp_scale_tangents[k] * unit_masses[ni]
+                        self.cp_scale_tangents[cp_index][k] * unit_masses[ni + cp_index]
                     } else {
                         0.0
                     };
+                lane.counterparty_hazard_integrals = (0..self.counterparties.len())
+                    .map(|c| {
+                        if *direction == HybridCbRiskDirection::CounterpartyBaseHazard {
+                            self.cp_scale_tangents[c][k] * unit_masses[ni + c]
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
                 if let HybridCbRiskDirection::IssuerParallelHazard { issuer_index: i } = *direction
                 {
                     if !previous.issuer_defaulted[i] {
@@ -3649,6 +3708,11 @@ impl<'a> HybridCbJointSampler<'a> {
                             lane.equity_coordinates[i][0] += dt;
                         }
                         if *direction
+                            == (HybridCbRiskDirection::EquityFlatVolatility { equity_index: i })
+                        {
+                            lane.equity_coordinates[i][0] += -sigma * dt + noise[2 + nh + i];
+                        }
+                        if *direction
                             == (HybridCbRiskDirection::IssuerParallelHazard {
                                 issuer_index: e.issuer_index,
                             })
@@ -3672,8 +3736,10 @@ impl<'a> HybridCbJointSampler<'a> {
                             let cash = spot - d.amount;
                             for lane in &mut next_tangents {
                                 lane.at_dividend_kink |= cash == 1e-12;
-                                lane.equity_coordinates[i][0] *=
-                                    if cash > 1e-12 { spot / cash } else { 0.0 };
+                                let a = if cash > 1e-12 { spot / cash } else { 0.0 };
+                                lane.equity_log_spot_second[i] = a * lane.equity_log_spot_second[i]
+                                    + a * (1.0 - a) * lane.equity_coordinates[i][0].powi(2);
+                                lane.equity_coordinates[i][0] *= a;
                             }
                             x = cash.max(1e-12).ln();
                         }
@@ -3713,12 +3779,102 @@ impl<'a> HybridCbJointSampler<'a> {
                     .zip(&thresholds)
                     .map(|(m, t)| m >= t)
                     .collect(),
-                counterparty_hazard_integral: masses[ni],
+                counterparty_hazard_integral: masses[ni + cp_index],
+                counterparty_hazard_integrals: masses[ni..].to_vec(),
             });
         }
         Ok(HybridCbJointPathWithTangents {
             points: result,
             tangents,
         })
+    }
+}
+
+/// Fixed-node response of the continuation coefficients, without price obstacles.
+#[derive(Clone, Debug)]
+pub struct HybridCbCoefficientResponsePatch {
+    horizon_time: f64,
+    event_state_key: EventStateKey,
+    tensor: ChebyshevTensor3D,
+    pub source: ParameterResponseSource,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParameterResponseSource {
+    AnalyticCoefficientTangents,
+    FiniteDifferenceBumpedSurrogate,
+    FrozenSurfaceMap,
+}
+impl HybridCbCoefficientResponsePatch {
+    pub fn from_analytic_response(
+        reference: &HybridCbChebyshevSlice3D,
+        response: impl FnMut(f64, f64, f64) -> f64,
+    ) -> Result<Self, CbPricingError> {
+        let [nx, nz, ny] = reference.tensor.degrees();
+        let tensor = ChebyshevTensor3D::fit(nx, nz, ny, reference.tensor.bounds(), response)
+            .map_err(invalid)?;
+        Ok(Self {
+            horizon_time: reference.horizon_time,
+            event_state_key: reference.event_state_key.clone(),
+            tensor,
+            source: ParameterResponseSource::AnalyticCoefficientTangents,
+        })
+    }
+    /// This is a finite-difference map, not an analytic pricing response.
+    pub fn from_bumped_surrogates(
+        down: &HybridCbChebyshevSlice3D,
+        up: &HybridCbChebyshevSlice3D,
+        half_step: f64,
+    ) -> Result<Self, CbPricingError> {
+        if !half_step.is_finite()
+            || half_step <= 0.0
+            || !(2.0 * half_step).is_finite()
+            || down.horizon_time != up.horizon_time
+            || down.event_state_key != up.event_state_key
+            || down.tensor.bounds() != up.tensor.bounds()
+            || down.tensor.degrees() != up.tensor.degrees()
+        {
+            return Err(invalid(
+                "response bumps require identical fixed geometry/legal state and positive step",
+            ));
+        }
+        let mut result = Self::from_analytic_response(down, |x, z, y| {
+            (up.tensor.eval_value_clenshaw(x, z, y) - down.tensor.eval_value_clenshaw(x, z, y))
+                / (2.0 * half_step)
+        })?;
+        result.source = ParameterResponseSource::FiniteDifferenceBumpedSurrogate;
+        Ok(result)
+    }
+    pub fn horizon_time(&self) -> f64 {
+        self.horizon_time
+    }
+    pub fn event_state_key(&self) -> &EventStateKey {
+        &self.event_state_key
+    }
+    pub fn evaluate(
+        &self,
+        state: HybridCbConditionalState,
+        key: &EventStateKey,
+    ) -> Result<ql_xva::ChebyshevJet3D, CbPricingError> {
+        if state.horizon_time != self.horizon_time
+            || key != &self.event_state_key
+            || !self
+                .tensor
+                .contains(state.log_spot, state.rate_z, state.hazard_y)
+        {
+            return Err(invalid(
+                "coefficient response horizon, legal state or domain mismatch",
+            ));
+        }
+        let jet = self
+            .tensor
+            .eval_jet_clenshaw([state.log_spot, state.rate_z, state.hazard_y]);
+        if std::iter::once(&jet.value)
+            .chain(&jet.gradient)
+            .chain(&jet.hessian_upper)
+            .any(|x| !x.is_finite())
+        {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+        Ok(jet)
     }
 }

@@ -129,8 +129,8 @@ impl<T: Real> CallableFixedRateBond<T> {
     fn forward_bond_data(&self, exercise: T, rate: T) -> (T, T, T) {
         let mut price0 = T::zero();
         let mut weighted = T::zero();
-        if self.maturity.val() > exercise.val() {
-            let tau = self.maturity - exercise;
+        if self.maturity.val() >= exercise.val() - 1e-12 {
+            let tau = (self.maturity - exercise).max_val(T::zero());
             price0 = self.face_amount * (-rate * tau).exp();
             weighted = tau * price0;
         }

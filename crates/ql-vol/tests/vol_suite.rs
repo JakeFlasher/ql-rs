@@ -323,3 +323,59 @@ fn close_return_validation_order_and_rolling_windows() {
     );
     assert_eq!(*calls.borrow(), vec![1.0, 2.0, -1.0]);
 }
+
+#[test]
+fn bachelier_zero_volatility_retains_fixed_atm_right_vega() {
+    type D = Dual2<3>;
+    let inv_sqrt_2pi = 1.0 / std::f64::consts::TAU.sqrt();
+    for is_call in [true, false] {
+        let p = bachelier_price(
+            D::from_value(100.0),
+            D::from_value(100.0),
+            D::variable(0.0, 0),
+            D::variable(2.0, 1),
+            D::variable(0.97, 2),
+            is_call,
+        );
+        let vega = 0.97 * 2.0_f64.sqrt() * inv_sqrt_2pi;
+        assert_eq!(p.val, 0.0);
+        assert!((p.d1[0] - vega).abs() < 1e-15);
+        assert_eq!(p.d2[0][0], 0.0);
+        assert!((p.d2[0][1] - vega / 4.0).abs() < 1e-15);
+        assert!((p.d2[0][2] - vega / 0.97).abs() < 1e-15);
+        let greeks = bachelier_greeks(100.0, 100.0, 0.0, 2.0, 0.97, is_call);
+        assert!((greeks.3 - vega).abs() < 1e-15);
+        let first = bachelier_price(
+            Dual::from_value(100.0),
+            Dual::from_value(100.0),
+            Dual::<1>::variable(0.0, 0),
+            Dual::from_value(2.0),
+            Dual::from_value(0.97),
+            is_call,
+        );
+        assert!((first.d[0] - vega).abs() < 1e-15);
+        for h in [1e-6, 2e-6] {
+            assert!(
+                (bachelier_price(100.0, 100.0, h, 2.0, 0.97, is_call) / h - vega).abs() < 1e-15
+            );
+        }
+        for (f, t) in [(90.0, 2.0), (110.0, 2.0), (100.0, 0.0)] {
+            let p = bachelier_price(
+                D::from_value(f),
+                D::from_value(100.0),
+                D::variable(0.0, 0),
+                D::from_value(t),
+                D::from_value(0.97),
+                is_call,
+            );
+            let intrinsic = if is_call {
+                (f - 100.0).max(0.0)
+            } else {
+                (100.0 - f).max(0.0)
+            };
+            assert_eq!(p.val, 0.97 * intrinsic);
+            assert_eq!(p.d1[0], 0.0);
+            assert_eq!(bachelier_greeks(f, 100.0, 0.0, t, 0.97, is_call).3, 0.0);
+        }
+    }
+}

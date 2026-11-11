@@ -3161,3 +3161,132 @@ fn w8_conditioned_root_patch_is_prepared_not_a_clamped_query() {
         .is_err()
     );
 }
+
+#[test]
+fn w9_indexed_equity_vega_preserves_rng_and_dividend_chain_rule() {
+    use ccb::*;
+    fn joint(p: &PreparedHybridCbModel) -> HybridCbJointSampler<'_> {
+        HybridCbJointSampler::new(
+            p.times(),
+            &[0.0],
+            vec![HybridCbJointIssuer {
+                prepared: p,
+                loadings: vec![0.0],
+            }],
+            vec![HybridCbJointEquity {
+                prepared: p,
+                issuer_index: 0,
+                loadings: vec![0.0],
+            }],
+            HybridCbJointCounterparty {
+                base_hazard: 0.2,
+                mean_reversion: 0.4,
+                log_volatility: 0.0,
+                loadings: vec![0.0],
+            },
+            17,
+        )
+        .unwrap()
+    }
+    let c = simple_contract(false);
+    let mut m = market(Some(0.01));
+    m.dividends = vec![DiscreteDividend {
+        date: c.valuation_date.add_days(60),
+        amount: 2.0,
+    }];
+    let model = HwHazardCbModel {
+        rate_volatility: 0.0,
+        hazard_log_volatility: 0.0,
+        ..Default::default()
+    };
+    let config = LsmcConfig {
+        num_paths: 256,
+        steps_per_year: 4,
+        ..Default::default()
+    };
+    for sigma in [0.0, 0.25] {
+        m.equity_surface.as_mut().unwrap().flat_volatility = sigma;
+        let p = prepare_hybrid_cb_model(&c, &m, &model, &config).unwrap();
+        let sampler = joint(&p);
+        let direction = [HybridCbRiskDirection::EquityFlatVolatility { equity_index: 0 }];
+        assert!(
+            sampler
+                .sample_path_with_tangents(
+                    77,
+                    0,
+                    &[HybridCbRiskDirection::EquityFlatVolatility { equity_index: 5 }]
+                )
+                .is_err()
+        );
+        for path in 0..8 {
+            let exact = sampler
+                .sample_path_with_tangents(77, path, &direction)
+                .unwrap();
+            let plain = sampler.sample_path(77, path).unwrap();
+            for (a, b) in exact.points.iter().zip(&plain) {
+                assert_eq!(a.equity_states, b.equity_states);
+                assert_eq!(a.issuer_defaulted, b.issuer_defaulted);
+            }
+            for h in [1e-5, 5e-6, 2e-5] {
+                let mut up = m.clone();
+                up.equity_surface.as_mut().unwrap().flat_volatility += h;
+                let up = prepare_hybrid_cb_model(&c, &up, &model, &config).unwrap();
+                let up = joint(&up).sample_path(77, path).unwrap();
+                let mut dn = m.clone();
+                dn.equity_surface.as_mut().unwrap().flat_volatility = (sigma - h).max(0.0);
+                let dn = prepare_hybrid_cb_model(&c, &dn, &model, &config).unwrap();
+                let dn = joint(&dn).sample_path(77, path).unwrap();
+                for k in 0..exact.points.len() {
+                    let fd = (up[k].equity_states[0].log_spot - dn[k].equity_states[0].log_spot)
+                        / (if sigma == 0.0 { h } else { 2.0 * h });
+                    assert!(
+                        (fd - exact.tangents[k][0].equity_coordinates[0][0]).abs() < 5e-5,
+                        "{sigma} {k}: {fd}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn w9_coefficient_response_preserves_fixed_state_parameter_gradient_and_source() {
+    use ccb::*;
+    let key = event_state();
+    let bounds = [(3.0, 5.0), (-0.1, 0.1), (-0.5, 0.5)];
+    let fit = |sigma| {
+        fit_hybrid_cb_chebyshev_slice_3d(0.0, key.clone(), bounds, [4; 3], |x, z, y| {
+            10.0 + x * x + sigma * (3.0 + x * z + y * y)
+        })
+        .unwrap()
+    };
+    let base = fit(0.2);
+    let response = HybridCbCoefficientResponsePatch::from_analytic_response(&base, |x, z, y| {
+        3.0 + x * z + y * y
+    })
+    .unwrap();
+    let state = HybridCbConditionalState {
+        horizon_time: 0.0,
+        log_spot: 4.0,
+        rate_z: 0.03,
+        hazard_y: 0.2,
+    };
+    let jet = response.evaluate(state, &key).unwrap();
+    assert!((jet.value - 3.16).abs() < 1e-12);
+    assert!((jet.gradient[0] - 0.03).abs() < 1e-12);
+    assert!((jet.gradient[1] - 4.0).abs() < 1e-12);
+    assert!((jet.gradient[2] - 0.4).abs() < 1e-12);
+    assert_eq!(
+        response.source,
+        ParameterResponseSource::AnalyticCoefficientTangents
+    );
+    let fd =
+        HybridCbCoefficientResponsePatch::from_bumped_surrogates(&fit(0.199), &fit(0.201), 0.001)
+            .unwrap();
+    assert_eq!(
+        fd.source,
+        ParameterResponseSource::FiniteDifferenceBumpedSurrogate
+    );
+    assert!((fd.evaluate(state, &key).unwrap().value - jet.value).abs() < 1e-10);
+    assert!(HybridCbCoefficientResponsePatch::from_bumped_surrogates(&base, &base, 0.0).is_err());
+}

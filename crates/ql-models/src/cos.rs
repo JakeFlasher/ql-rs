@@ -92,12 +92,15 @@ fn bates_jump_cumulants<T: Real>(p: &BatesParams<T>, expiry: T) -> (T, T) {
     )
 }
 
-fn cos_put_vk<T: Real>(a: T, a_exp: T, width: T, n: usize, om: T) -> T {
-    let neg_om_a = -om * a;
-    let sin_a = neg_om_a.sin();
-    let cos_a = neg_om_a.cos();
-    let psi = if n == 0 { -a } else { sin_a / om };
-    let chi = (cos_a - a_exp + om * sin_a) / (T::one() + om * om);
+fn cos_put_vk<T: Real>(a: T, b: T, a_exp: T, width: T, n: usize, om: T) -> T {
+    if a.val() >= 0.0 {
+        return T::zero();
+    }
+    let upper = b.min_val(T::zero());
+    let angle = om * (upper - a);
+    let sin = angle.sin();
+    let psi = if n == 0 { upper - a } else { sin / om };
+    let chi = (upper.exp() * (angle.cos() + om * sin) - a_exp) / (T::one() + om * om);
     T::from_f64(2.0) / width * (-chi + psi)
 }
 
@@ -112,15 +115,15 @@ fn cos_price_single_kernel<T: Real, F: FnMut(Complex<T>) -> Complex<T>>(
     df_q: T,
     is_call: bool,
 ) -> T {
-    let (a, b) = window;
-    let width = b - a;
     let x0 = (spot / strike).ln();
+    let (a, b) = (window.0 + x0, window.1 + x0);
+    let width = b - a;
     let a_exp = a.exp();
     let mut put = T::zero();
     for n in 0..n_terms {
         let om = T::from_f64(n as f64 * std::f64::consts::PI) / width;
         let ph_n = cf(Complex::from_real(om));
-        let vk = cos_put_vk(a, a_exp, width, n, om);
+        let vk = cos_put_vk(a, b, a_exp, width, n, om);
         let phase = Complex::new(T::zero(), om * (x0 - a)).exp();
         let term = (ph_n * phase).re * vk;
         put += if n == 0 { term * 0.5 } else { term };
@@ -145,14 +148,37 @@ fn cos_price_strip_kernel<T: Real, F: FnMut(Complex<T>) -> Complex<T>>(
     window: (T, T),
     is_call: bool,
 ) -> Vec<T> {
-    let (a, b) = window;
+    let Some(&first) = strikes.first() else {
+        return Vec::new();
+    };
+    let mut min_x0 = (spot / first).ln();
+    let mut max_x0 = min_x0;
+    for &strike in &strikes[1..] {
+        let x0 = (spot / strike).ln();
+        min_x0 = min_x0.min_val(x0);
+        max_x0 = max_x0.max_val(x0);
+    }
+    // Endpoints remain in T; only the discrete work count uses primal values.
+    let (a, b) = (window.0 + min_x0, window.1 + max_x0);
     let width = b - a;
+    let required = (n_terms as f64 * (width / (window.1 - window.0)).val()).ceil();
+    // Do not silently undersample an excessively wide union.
+    if !required.is_finite() || required > 65_536.0 {
+        return vec![T::from_f64(f64::NAN); strikes.len()];
+    }
+    let n_terms = (required as usize).max(n_terms);
+    if n_terms
+        .checked_mul(strikes.len())
+        .is_none_or(|work| work > 16_777_216)
+    {
+        return vec![T::from_f64(f64::NAN); strikes.len()];
+    }
     let a_exp = a.exp();
     let mut terms = Vec::with_capacity(n_terms);
     for n in 0..n_terms {
         let om = T::from_f64(n as f64 * std::f64::consts::PI) / width;
         let ph_n = cf(Complex::from_real(om));
-        let vk = cos_put_vk(a, a_exp, width, n, om);
+        let vk = cos_put_vk(a, b, a_exp, width, n, om);
         terms.push((om, ph_n, vk));
     }
     let df_r = (-rate * expiry).exp();

@@ -78,6 +78,10 @@ pub(crate) struct JumpLaw {
     topology_kink: std::cell::Cell<bool>,
     geometry: Option<PreparedJumpGeometry>,
     pending_recovery_lane: Option<usize>,
+    nonmarket_lanes: [bool; 32],
+    liquidity_oas: JumpJet,
+    pending_borrow: JumpJet,
+    include_pending_share_oas: bool,
     separate_pending_recovery: bool,
     aggregate_work: bool,
     transport_steps: std::cell::Cell<usize>,
@@ -219,6 +223,10 @@ impl JumpLaw {
             topology_kink: std::cell::Cell::new(false),
             geometry: None,
             pending_recovery_lane: None,
+            nonmarket_lanes: [false; 32],
+            liquidity_oas: jc(0.0),
+            pending_borrow: jc(0.0),
+            include_pending_share_oas: false,
             separate_pending_recovery: false,
             aggregate_work: false,
             transport_steps: std::cell::Cell::new(0),
@@ -475,6 +483,10 @@ fn price_jump_with_law(
             topology_kink: std::cell::Cell::new(false),
             geometry: None,
             pending_recovery_lane: None,
+            nonmarket_lanes: [false; 32],
+            liquidity_oas: jc(0.0),
+            pending_borrow: jc(0.0),
+            include_pending_share_oas: false,
             separate_pending_recovery: false,
             aggregate_work: false,
             transport_steps: std::cell::Cell::new(0),
@@ -867,7 +879,7 @@ struct TriggerLayer {
     end: Date,
     protection: Option<Date>,
     waivers: Vec<(Date, Date)>,
-    prefix: String,
+    owner: crate::resolve::ClauseOwner,
     stride: usize,
 }
 struct LegalLayers {
@@ -899,7 +911,7 @@ impl LegalLayers {
                             .iter()
                             .map(|w| (w.start_date, w.end_date))
                             .collect(),
-                        format!("issuer-call-{i}-"),
+                        crate::resolve::ClauseOwner::Call(i),
                     )
                 })
             });
@@ -917,7 +929,7 @@ impl LegalLayers {
                         x.end_date,
                         None,
                         vec![],
-                        format!("holder-put-{i}-"),
+                        crate::resolve::ClauseOwner::Put(i),
                     )
                 })
             });
@@ -935,8 +947,7 @@ impl LegalLayers {
             .iter()
             .filter(|c| c.trigger.is_some())
             .count();
-        for (index, (rule, start, end, protection, waivers, prefix)) in
-            calls.chain(puts).enumerate()
+        for (index, (rule, start, end, protection, waivers, owner)) in calls.chain(puts).enumerate()
         {
             let space = TriggerStateSpace::new(rule, max)
                 .map_err(|_| limit("rolling trigger state space exceeds max_legal_states"))?;
@@ -959,7 +970,7 @@ impl LegalLayers {
                 end,
                 protection,
                 waivers,
-                prefix,
+                owner,
                 stride,
             });
         }
@@ -986,12 +997,18 @@ impl LegalLayers {
         }
         next
     }
-    fn active(&self, state: usize, event: &ResolvedEvent, rule: Option<&TriggerRule>) -> bool {
+    fn active(
+        &self,
+        contract: &ResolvedConvertibleBond,
+        state: usize,
+        event: &ResolvedEvent,
+        rule: Option<&TriggerRule>,
+    ) -> bool {
         rule.is_none()
             || self
                 .triggers
                 .iter()
-                .find(|t| event.source_id.starts_with(&t.prefix))
+                .find(|t| crate::resolve::clause_owner(contract, event).ok() == Some(t.owner))
                 .is_some_and(|t| t.space.active((state / t.stride) % t.space.state_count))
     }
 }
@@ -1568,7 +1585,7 @@ fn pair_price(
                         let active = |e: &ResolvedEvent| match &e.kind {
                             EventKind::IssuerCall { trigger, .. }
                             | EventKind::HolderPut { trigger, .. } => {
-                                legal.active(next_state, e, trigger.as_ref())
+                                legal.active(contract, next_state, e, trigger.as_ref())
                             }
                             _ => true,
                         };
@@ -1894,6 +1911,7 @@ impl JumpLaw {
             d: std::array::from_fn(|j| {
                 f64::from(
                     self.parameters.get(j) == Some(&parameter)
+                        && !self.nonmarket_lanes[j]
                         && self.pending_recovery_lane != Some(j),
                 )
             }),
@@ -1943,8 +1961,15 @@ impl JumpLaw {
         self.topology_kink.set(match model {
             CcbJumpModel::Merton {
                 lambda, sigma_j, ..
-            } => lambda == 0.0 || sigma_j == 0.0,
-            CcbJumpModel::Kou { lambda, p_up, .. } => lambda == 0.0 || p_up == 0.0 || p_up == 1.0,
+            } => {
+                (lambda == 0.0 && parameters.contains(&JumpRiskParameter::JumpIntensity))
+                    || (sigma_j == 0.0 && parameters.contains(&JumpRiskParameter::MertonStdDev))
+            }
+            CcbJumpModel::Kou { lambda, p_up, .. } => {
+                (lambda == 0.0 && parameters.contains(&JumpRiskParameter::JumpIntensity))
+                    || ((p_up == 0.0 || p_up == 1.0)
+                        && parameters.contains(&JumpRiskParameter::KouUpProbability))
+            }
         });
         let mut bins = Vec::new();
         let mean;
@@ -1953,25 +1978,61 @@ impl JumpLaw {
                 let mu = self.seed(mu_j, JumpRiskParameter::MertonMean);
                 let sigma = self.seed(sigma_j, JumpRiskParameter::MertonStdDev);
                 mean = (mu + sigma * sigma * 0.5).exp();
-                if sigma_j == 0.0 {
-                    bins.push((mu.exp(), jc(1.0)));
-                } else if let Some(edges) =
-                    self.geometry.as_ref().and_then(|g| g.merton_edges.as_ref())
-                {
-                    let cdf = |x: f64, shift: JumpJet| {
-                        if x.is_infinite() {
-                            jc(if x > 0.0 { 1.0 } else { 0.0 })
-                        } else {
-                            ((jc(x) - mu) / sigma - shift).norm_cdf()
+                if let Some(edges) = self.geometry.as_ref().and_then(|g| g.merton_edges.as_ref()) {
+                    for interval in edges.windows(2) {
+                        if sigma_j == 0.0 {
+                            let mass = f64::from(mu_j >= interval[0] && mu_j < interval[1]);
+                            bins.push((mu.exp(), jc(mass)));
+                            continue;
                         }
-                    };
-                    for edges in edges.windows(2) {
-                        let mass = cdf(edges[1], jc(0.0)) - cdf(edges[0], jc(0.0));
-                        let moment = mean * (cdf(edges[1], sigma) - cdf(edges[0], sigma));
-                        if mass.val > 1e-300 && moment.val > 0.0 {
-                            bins.push((moment / mass, mass));
+                        let normal_interval = |shift: JumpJet| {
+                            let z = |x: f64| {
+                                if x.is_infinite() {
+                                    jc(x)
+                                } else {
+                                    (jc(x) - mu) / sigma - shift
+                                }
+                            };
+                            let lo = z(interval[0]);
+                            let hi = z(interval[1]);
+                            let cdf = |x: JumpJet| {
+                                if x.val.is_infinite() {
+                                    jc(f64::from(x.val > 0.0))
+                                } else {
+                                    x.norm_cdf()
+                                }
+                            };
+                            if lo.val > 0.0 {
+                                cdf(-lo) - cdf(-hi)
+                            } else {
+                                cdf(hi) - cdf(lo)
+                            }
+                        };
+                        let mass = normal_interval(jc(0.0));
+                        let moment = mean * normal_interval(sigma);
+                        if mass.val > 0.0 && moment.val > 0.0 {
+                            let ratio = moment.val / mass.val;
+                            let representative = JumpJet {
+                                val: ratio,
+                                d: std::array::from_fn(|j| {
+                                    (moment.d[j] - ratio * mass.d[j]) / mass.val
+                                }),
+                            };
+                            bins.push((representative, mass));
+                        } else if mass.val == 0.0
+                            && moment.val == 0.0
+                            && mass.d.iter().chain(&moment.d).all(|d| *d == 0.0)
+                        {
+                            // Keep the prepared zero-mass cell; never drop support.
+                            bins.push((jc(1.0), jc(0.0)));
+                        } else {
+                            return Err(invalid(
+                                "prepared Merton tail is outside representable moment domain",
+                            ));
                         }
                     }
+                } else if sigma_j == 0.0 {
+                    bins.push((mu.exp(), jc(1.0)));
                 } else {
                     let n = config.jump_nodes;
                     let width =
@@ -2029,6 +2090,15 @@ impl JumpLaw {
                         let moment = eta / (eta - sign) * difference(eta - sign);
                         if mass.val > 0.0 {
                             bins.push((moment / mass, mass * weight));
+                        } else if self.geometry.is_some() {
+                            if mass.d.iter().chain(&moment.d).any(|d| *d != 0.0)
+                                || moment.val != 0.0
+                            {
+                                return Err(invalid(
+                                    "prepared Kou tail is outside representable moment domain",
+                                ));
+                            }
+                            bins.push((jc(1.0), jc(0.0)));
                         }
                     }
                 }
@@ -2057,7 +2127,7 @@ impl JumpLaw {
     ) -> [[f64; 32]; 6] {
         let mut seeds = [[0.0; 32]; 6];
         for (lane, p) in self.parameters.iter().enumerate() {
-            if self.pending_recovery_lane == Some(lane) {
+            if self.nonmarket_lanes[lane] || self.pending_recovery_lane == Some(lane) {
                 continue;
             }
             match p {
@@ -2151,6 +2221,34 @@ impl JumpLaw {
         sigma: JumpJet,
         recovery: JumpJet,
     ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError> {
+        self.transport_jets_discount(
+            spots,
+            values,
+            bonds,
+            dt,
+            r,
+            q,
+            h,
+            sigma,
+            recovery,
+            self.liquidity_oas,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transport_jets_discount(
+        &self,
+        spots: &[f64],
+        values: &[JumpJet],
+        bonds: &[JumpJet],
+        dt: f64,
+        r: JumpJet,
+        q: JumpJet,
+        h: JumpJet,
+        sigma: JumpJet,
+        recovery: JumpJet,
+        z: JumpJet,
+    ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError> {
         self.record_transport(spots.len(), true)?;
         let probability = self.seed(self.lambda, JumpRiskParameter::JumpIntensity) * dt;
         let mean = self
@@ -2160,8 +2258,8 @@ impl JumpLaw {
         let forward = ((r - q + h) * dt).exp() / (jc(1.0) + probability * (mean - 1.0));
         let dx = (spots[1] / spots[0]).ln();
         let diffusion = self.diffusion_row(forward, sigma, dt, dx)?;
-        let discount = (-(r + h) * dt).exp();
-        let source = h * recovery * jet_annuity(r + h, dt);
+        let discount = (-(r + h + z) * dt).exp();
+        let source = h * recovery * jet_annuity(r + h + z, dt);
         let mut out = vec![jc(0.0); spots.len()];
         let mut cash = out.clone();
         for (i, &s) in spots.iter().enumerate() {
@@ -2688,7 +2786,7 @@ fn delivery_basis_cohort(
         let jet = |val, row: usize| JumpJet { val, d: seeds[row] };
         let r = jet(market.instantaneous_rate(left, t), 2);
         let h = jet(market.average_hazard_rate(left, t), 3);
-        let q = jet(market.average_borrow_rate(left, t), 5);
+        let q = jet(market.average_borrow_rate(left, t), 5) + law.pending_borrow;
         let sigma = jet(
             market
                 .equity_surface
@@ -2696,9 +2794,33 @@ fn delivery_basis_cohort(
                 .flat_volatility,
             1,
         );
-        (basis.share, basis.share_cash) = law.transport_jets(
+        let share_oas = if law.include_pending_share_oas {
+            law.liquidity_oas
+        } else {
+            jc(0.0)
+        };
+        let stock: Vec<_> = basis
+            .share
+            .iter()
+            .zip(&basis.share_cash)
+            .map(|(v, b)| *v - *b)
+            .collect();
+        let zero = vec![jc(0.0); n];
+        let (stock, _) = law.transport_jets_discount(
             spots,
-            &basis.share,
+            &stock,
+            &zero,
+            dt,
+            r,
+            q,
+            h,
+            sigma,
+            jc(0.0),
+            share_oas,
+        )?;
+        let (_, share_cash) = law.transport_jets_discount(
+            spots,
+            &basis.share_cash,
             &basis.share_cash,
             dt,
             r,
@@ -2706,15 +2828,33 @@ fn delivery_basis_cohort(
             h,
             sigma,
             jc(0.0),
+            law.liquidity_oas,
         )?;
-        let discount = (-(r + h) * dt).exp();
-        let source = h * pending_recovery * jet_annuity(r + h, dt);
+        basis.share = stock
+            .iter()
+            .zip(&share_cash)
+            .map(|(s, b)| *s + *b)
+            .collect();
+        basis.share_cash = share_cash;
+        let discount = (-(r + h + law.liquidity_oas) * dt).exp();
+        let source = h * pending_recovery * jet_annuity(r + h + law.liquidity_oas, dt);
         for i in 0..n {
             basis.cash[i] *= discount;
             basis.recovery[i] = discount * basis.recovery[i] + source;
         }
     }
     Ok(output)
+}
+
+fn validate_delivery_market(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+) -> Result<(), CbPricingError> {
+    market.validate()?;
+    if market.currency != contract.spec.spec.currency || market.venue != contract.spec.spec.venue {
+        return Err(invalid("delivery market currency/venue mismatch"));
+    }
+    Ok(())
 }
 
 pub fn price_conversion_delivery_slices(
@@ -2727,7 +2867,13 @@ pub fn price_conversion_delivery_slices(
     risk_parameters: &[JumpRiskParameter],
 ) -> Result<ConversionDeliverySlices, CbPricingError> {
     validate_delivery_policy(contract, policy)?;
-    market.validate_for_pricing()?;
+    validate_delivery_market(contract, market)?;
+    if market.valuation_date != contract.valuation_date {
+        return Err(invalid(
+            "delivery slices require the live contract valuation anchor",
+        ));
+    }
+
     if market.cross_currency.is_some()
         || config.afv.jdcev.is_some()
         || config.afv.use_volatility_smile
@@ -2832,7 +2978,7 @@ pub fn price_resolved_conversion_delivery(
     risk_parameters: &[JumpRiskParameter],
 ) -> Result<(f64, Vec<f64>), CbPricingError> {
     validate_delivery_policy(contract, policy)?;
-    market.validate_for_pricing()?;
+    validate_delivery_market(contract, market)?;
     if market.cross_currency.is_some()
         || config.afv.jdcev.is_some()
         || config.afv.use_volatility_smile
@@ -2904,14 +3050,13 @@ pub fn price_cb_with_conversion_delivery_policy(
     policy: &ConversionDeliveryPolicy,
 ) -> Result<ConvertibleBondReport, CbPricingError> {
     validate_delivery_policy(contract, policy)?;
-    if config.risk.include_greeks
-        && effective_conversion_lag(contract)? > 0
-        && contract
-            .valuation_date
-            .add_days(config.risk.theta_days as i32)
-            >= contract.spec.spec.maturity_date
-    {
-        return Err(CbPricingError::UnsupportedClause("theta crossing conversion election requires the explicit frozen pending-delivery state".into()));
+    config.risk.validate()?;
+    if config.risk.include_greeks {
+        guard_pending_delivery_theta(
+            contract,
+            config.risk.theta_days as i32,
+            &DeliveryClauseConfig::default(),
+        )?;
     }
     let request = CbPricingRequest {
         risk: config.risk,
@@ -2921,6 +3066,54 @@ pub fn price_cb_with_conversion_delivery_policy(
     price_with_callback(contract, market, &request, &|c, m, d| {
         delivery_cb_core(c, m, jumps, config, policy, d)
     })
+}
+
+/// A live-bond roll cannot manufacture the frozen state of a pending election.
+pub(crate) fn guard_pending_delivery_theta(
+    c: &ResolvedConvertibleBond,
+    days: i32,
+    clauses: &DeliveryClauseConfig,
+) -> Result<(), CbPricingError> {
+    let lag = effective_conversion_lag(c)?;
+    if lag == 0 || days <= 0 {
+        return Ok(());
+    }
+    let rolled = c.valuation_date.add_days(days);
+    let mut elections = Vec::new();
+    let last = days.min((c.spec.spec.conversion.window_end - c.valuation_date).max(0));
+    for day in 1..=last {
+        let date = c.valuation_date.add_days(day);
+        if c.conversion_is_available(date) && c.calendar.is_business_day(date)? {
+            elections.push(date);
+        }
+    }
+    for e in &c.event_book.events {
+        match e.kind {
+            EventKind::MandatoryConversion => elections.push(e.date),
+            EventKind::IssuerCall { notice_days, .. }
+                if clauses.conversion_at_call_deadline && e.date <= rolled =>
+            {
+                elections.push(notice_deadline(c, e, notice_days, clauses)?);
+            }
+            _ => {}
+        }
+    }
+    let default = pending_default_date(c)?;
+    for election in elections {
+        if election > c.valuation_date && election <= rolled && default.is_none_or(|d| d > election)
+        {
+            let settlement = c.calendar.advance_business_days(
+                c.calendar
+                    .adjust(election, ql_time::BusinessDayConvention::Following)?,
+                lag,
+            )?;
+            if settlement > rolled {
+                return Err(CbPricingError::UnsupportedClause(
+                    "theta crossing conversion election requires the explicit frozen pending-delivery state".into()));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn delivery_cb_core(
@@ -3156,8 +3349,11 @@ fn delivery_passive_maps(
             continue;
         }
         let actions = maps.entry(event.date).or_default();
-        if actions.iter().any(|a| a.source_id() == event.source_id) {
-            continue;
+        if matches!(
+            event.kind,
+            EventKind::Dividend | EventKind::CorporateAction(_)
+        ) {
+            actions.retain(|a| a.source_id() != event.source_id);
         }
         match &event.kind {
             EventKind::Dividend => actions.push(CorporateAction::Dividend {
@@ -3215,7 +3411,14 @@ fn delivery_passive_maps(
             }
         }
         actions.sort_by(|a, b| {
-            (a.canonical_rank(), a.source_id()).cmp(&(b.canonical_rank(), b.source_id()))
+            (
+                crate::resolve::passive_event_key(contract, date, a),
+                a.source_id(),
+            )
+                .cmp(&(
+                    crate::resolve::passive_event_key(contract, date, b),
+                    b.source_id(),
+                ))
         });
     }
     Ok(maps)
@@ -3258,6 +3461,21 @@ pub enum DeliveryRiskParameter {
     Market(JumpRiskParameter),
     PendingRecovery,
 }
+impl From<DeliveryRiskParameter> for DeliveryDirection {
+    fn from(p: DeliveryRiskParameter) -> Self {
+        match p {
+            DeliveryRiskParameter::Market(p) => Self::Market(p),
+            DeliveryRiskParameter::PendingRecovery => Self::PendingRecovery,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeliveryDirection {
+    Market(JumpRiskParameter),
+    PendingRecovery,
+    LiquidityOas,
+    PendingBorrowShift,
+}
 pub struct DeliveryTangentRequest<'a> {
     pub parameters: &'a [DeliveryRiskParameter],
     pub include_spatial_greeks: bool,
@@ -3283,6 +3501,10 @@ pub fn price_cb_with_conversion_delivery_policy_and_clauses(
     delivery: &ConversionDeliveryPolicy,
     clauses: &DeliveryClauseConfig,
 ) -> Result<ConvertibleBondReport, CbPricingError> {
+    config.risk.validate()?;
+    if config.risk.include_greeks {
+        guard_pending_delivery_theta(contract, config.risk.theta_days as i32, clauses)?;
+    }
     let request = CbPricingRequest {
         risk: config.risk,
         diagnostics: config.diagnostics,
@@ -3303,6 +3525,25 @@ pub fn price_cb_with_conversion_delivery_policy_and_tangents(
     clauses: &DeliveryClauseConfig,
     risk: &DeliveryTangentRequest<'_>,
 ) -> Result<ConversionDeliveryTangentReport, CbPricingError> {
+    config.risk.validate()?;
+    if config.risk.include_greeks {
+        guard_pending_delivery_theta(contract, config.risk.theta_days as i32, clauses)?;
+    }
+    let requested: Vec<DeliveryDirection> =
+        risk.parameters.iter().copied().map(Into::into).collect();
+    let mut parameters = requested.clone();
+    if !parameters.is_empty() {
+        for p in [
+            JumpRiskParameter::FlatVolatility,
+            JumpRiskParameter::ParallelRate,
+            JumpRiskParameter::ParallelHazard,
+        ] {
+            let p = DeliveryDirection::Market(p);
+            if !parameters.contains(&p) {
+                parameters.push(p);
+            }
+        }
+    }
     let output = std::cell::RefCell::new(None);
     let request = CbPricingRequest {
         risk: RiskRequest {
@@ -3313,12 +3554,12 @@ pub fn price_cb_with_conversion_delivery_policy_and_tangents(
         ..Default::default()
     };
     let mut valuation = price_with_callback(contract, market, &request, &|c, m, d| {
-        let r = delivery_engine(c, m, jumps, config, delivery, clauses, risk.parameters)?;
+        let r = delivery_engine(c, m, jumps, config, delivery, clauses, &parameters)?;
         let result = delivery_components(c, d, &r);
         *output.borrow_mut() = Some(r);
         Ok(result)
     })?;
-    let r = output
+    let mut r = output
         .into_inner()
         .ok_or_else(|| invalid("missing delivery tangent result"))?;
     let mid = r.spots.len() / 2;
@@ -3331,10 +3572,9 @@ pub fn price_cb_with_conversion_delivery_policy_and_tangents(
     } else {
         (0.0, 0.0)
     };
-    let vanna = risk
-        .parameters
+    let vanna = requested
         .iter()
-        .position(|p| *p == DeliveryRiskParameter::Market(JumpRiskParameter::FlatVolatility))
+        .position(|p| *p == DeliveryDirection::Market(JumpRiskParameter::FlatVolatility))
         .filter(|_| risk.include_spatial_greeks)
         .map(|j| {
             stock_reconstruction(
@@ -3344,6 +3584,36 @@ pub fn price_cb_with_conversion_delivery_policy_and_tangents(
             )
             .0
         });
+    for (p, field) in [
+        (
+            JumpRiskParameter::FlatVolatility,
+            &mut valuation.greeks.vega,
+        ),
+        (JumpRiskParameter::ParallelRate, &mut valuation.greeks.rho),
+        (
+            JumpRiskParameter::ParallelHazard,
+            &mut valuation.greeks.cs01,
+        ),
+    ] {
+        if let Some(j) = parameters
+            .iter()
+            .position(|x| *x == DeliveryDirection::Market(p))
+        {
+            *field = r.value[mid].d[j];
+        }
+    }
+    if config.risk.include_greeks {
+        let days = config.risk.theta_days as i32;
+        let theta_work = std::cell::Cell::new((0, 0));
+        let rolled = crate::risk::rolled_price_with(contract, market, days, &|c, m| {
+            let result = delivery_engine(c, m, jumps, config, delivery, clauses, &[])?;
+            theta_work.set((result.rollbacks, result.steps));
+            Ok(result.value[result.spots.len() / 2].val)
+        })?;
+        r.rollbacks += theta_work.get().0;
+        r.steps += theta_work.get().1;
+        valuation.greeks.theta = (rolled - valuation.model_price) / f64::from(days);
+    }
     valuation.greeks.delta = delta;
     valuation.greeks.gamma = gamma;
     Ok(ConversionDeliveryTangentReport {
@@ -3373,6 +3643,7 @@ struct DeliveryEngineResult {
     value: Vec<JumpJet>,
     cash: Vec<JumpJet>,
     kink: bool,
+    status: DeliveryDerivativeStatus,
     rollbacks: usize,
     steps: usize,
     states: usize,
@@ -3383,6 +3654,7 @@ struct DeliveryEngine<'a> {
     config: &'a JumpAfvPideConfig,
     policy: &'a ConversionDeliveryPolicy,
     clauses: &'a DeliveryClauseConfig,
+    hybrid: Option<&'a HybridContext<'a>>,
     law: JumpLaw,
     spots: Vec<f64>,
     times: Vec<f64>,
@@ -3434,11 +3706,7 @@ impl LegalLayers {
                 )?,
                 protection: None,
                 waivers: vec![],
-                prefix: if reset.source_id.is_empty() {
-                    format!("reset-{i}")
-                } else {
-                    reset.source_id.clone()
-                },
+                owner: crate::resolve::ClauseOwner::Reset(i),
                 stride,
             });
         }
@@ -3479,6 +3747,8 @@ fn notice_deadline(
         .find(|(id, _)| id == &event.source_id)
     {
         *date
+    } else if days == 0 {
+        event.date
     } else {
         match clauses.notice_clock {
             NoticeClock::ExchangeSessions => c.calendar.advance_business_days(event.date, days)?,
@@ -3513,7 +3783,49 @@ fn delivery_engine(
     cfg: &JumpAfvPideConfig,
     policy: &ConversionDeliveryPolicy,
     clauses: &DeliveryClauseConfig,
-    risk: &[DeliveryRiskParameter],
+    risk: &[DeliveryDirection],
+) -> Result<DeliveryEngineResult, CbPricingError> {
+    delivery_engine_prepared(
+        c,
+        m,
+        jumps,
+        cfg,
+        policy,
+        clauses,
+        risk,
+        DeliverySpreads::default(),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delivery_engine_prepared(
+    c: &ResolvedConvertibleBond,
+    m: &ConvertibleMarketSnapshot,
+    jumps: Option<CcbJumpModel>,
+    cfg: &JumpAfvPideConfig,
+    policy: &ConversionDeliveryPolicy,
+    clauses: &DeliveryClauseConfig,
+    risk: &[DeliveryDirection],
+    spreads: DeliverySpreads,
+    geometry: Option<&PreparedJumpGeometry>,
+) -> Result<DeliveryEngineResult, CbPricingError> {
+    delivery_engine_full(
+        c, m, jumps, cfg, policy, clauses, risk, spreads, geometry, None,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn delivery_engine_full<'a>(
+    c: &'a ResolvedConvertibleBond,
+    m: &'a ConvertibleMarketSnapshot,
+    jumps: Option<CcbJumpModel>,
+    cfg: &'a JumpAfvPideConfig,
+    policy: &'a ConversionDeliveryPolicy,
+    clauses: &'a DeliveryClauseConfig,
+    risk: &[DeliveryDirection],
+    spreads: DeliverySpreads,
+    geometry: Option<&PreparedJumpGeometry>,
+    hybrid: Option<&'a HybridContext<'a>>,
 ) -> Result<DeliveryEngineResult, CbPricingError> {
     crate::resolve::validate_clause_owners(c)?;
     validate_delivery_policy(c, policy)?;
@@ -3531,19 +3843,6 @@ fn delivery_engine(
         || cfg.afv.mandatory_terms.is_some()
         || cfg.afv.dilution.is_some()
         || s.make_whole.is_some()
-        || (s.default_terms.accrued_coupon
-            && (m
-                .credit_curve
-                .as_ref()
-                .is_some_and(|c| c.hazard_rates.iter().any(|h| *h > 0.0))
-                || risk.iter().any(|p| {
-                    matches!(
-                        p,
-                        DeliveryRiskParameter::Market(
-                            JumpRiskParameter::ParallelHazard | JumpRiskParameter::HazardPillar(_)
-                        )
-                    )
-                })))
         || !s.default_terms.policy.deterministic_supported()
         || s.resets.iter().any(|r| r.statutory_floor.is_some())
     {
@@ -3554,13 +3853,13 @@ fn delivery_engine(
     }
     if risk
         .iter()
-        .filter(|p| **p == DeliveryRiskParameter::PendingRecovery)
+        .filter(|p| **p == DeliveryDirection::PendingRecovery)
         .count()
         > 1
     {
         return Err(invalid("duplicate pending recovery direction"));
     }
-    if risk.contains(&DeliveryRiskParameter::PendingRecovery)
+    if risk.contains(&DeliveryDirection::PendingRecovery)
         && !matches!(
             policy.default_settlement,
             PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(_)
@@ -3625,7 +3924,11 @@ fn delivery_engine(
         .checked_mul(legal.count)
         .filter(|n| *n <= cfg.max_legal_states)
         .ok_or_else(|| limit("persistent reset/mask product exceeds legal-state bound"))?;
-    let spots = delivery_spots(m, cfg)?;
+    let spots = if let Some(h) = hybrid {
+        (0..h.dimensions()).map(|i| h.coords(i).0).collect()
+    } else {
+        delivery_spots(m, cfg)?
+    };
     if states
         .checked_mul(spots.len())
         .and_then(|n| n.checked_mul(33 * 8))
@@ -3674,6 +3977,7 @@ fn delivery_engine(
             _ => continue,
         };
         if days == 0
+            && (put || !clauses.conversion_at_call_deadline)
             && !clauses
                 .resolved_deadlines
                 .iter()
@@ -3693,26 +3997,15 @@ fn delivery_engine(
             },
         ));
     }
+    if let Some(h) = hybrid {
+        h.reserve(states, claims.len())?;
+    }
     let model = jumps.unwrap_or(CcbJumpModel::Merton {
         lambda: 0.0,
         mu_j: 0.0,
         sigma_j: 0.0,
     });
-    let mut law = JumpLaw::new(model, cfg)?;
-    let parameters: Vec<_> = risk
-        .iter()
-        .map(|p| match p {
-            DeliveryRiskParameter::Market(p) => *p,
-            DeliveryRiskParameter::PendingRecovery => JumpRiskParameter::Recovery,
-        })
-        .collect();
-    law.prepare_tangents(model, cfg, m, &parameters)?;
-    // Reserve a separate lane even when market recovery was also requested.
-    law.separate_pending_recovery = true;
-    law.aggregate_work = true;
-    law.pending_recovery_lane = risk
-        .iter()
-        .position(|p| *p == DeliveryRiskParameter::PendingRecovery);
+    let law = delivery_law(model, m, cfg, policy, risk, spreads, geometry)?;
     let horizon = (end - c.valuation_date) as f64 / 365.0;
     if horizon < 0.0 {
         return Err(invalid("delivery bond has matured"));
@@ -3746,6 +4039,46 @@ fn delivery_engine(
             .iter()
             .map(|(_, cl)| (cl.end - c.valuation_date) as f64 / 365.0),
     );
+    if let Some(h) = hybrid {
+        times.extend(
+            h.schedule(0)
+                .dates
+                .iter()
+                .map(|d| (d.election_date - c.valuation_date) as f64 / 365.0)
+                .filter(|t| *t >= 0.0 && *t <= horizon),
+        );
+        times.extend(
+            h.foreign()
+                .times
+                .iter()
+                .copied()
+                .filter(|t| *t >= 0.0 && *t <= horizon),
+        );
+        if let HybridKind::Ah(config) = h.kind {
+            times.extend(
+                config
+                    .h_carry_curve
+                    .times
+                    .iter()
+                    .copied()
+                    .filter(|t| *t >= 0.0 && *t <= horizon),
+            );
+            times.extend(
+                config
+                    .h_corporate_actions
+                    .iter()
+                    .map(|a| (a.date() - c.valuation_date) as f64 / 365.0)
+                    .filter(|t| *t > 0.0 && *t <= horizon),
+            );
+            times.extend(
+                config
+                    .h_conversion_terms
+                    .iter()
+                    .map(|a| (a.effective_date - c.valuation_date) as f64 / 365.0)
+                    .filter(|t| *t > 0.0 && *t <= horizon),
+            );
+        }
+    }
     times.sort_by(f64::total_cmp);
     times.dedup();
     let times = law.refine_times(&times, spots.len(), cfg.afv.max_working_cells)?;
@@ -3772,6 +4105,7 @@ fn delivery_engine(
         config: cfg,
         policy,
         clauses,
+        hybrid,
         law,
         spots,
         times,
@@ -3797,36 +4131,60 @@ fn delivery_engine(
         cash: cash[engine.legal.initial].clone(),
         spots: engine.spots,
         kink: engine.kink.get() || engine.law.topology_kink.get(),
+        status: if engine.kink.get() {
+            DeliveryDerivativeStatus::ExerciseTie
+        } else if engine.law.topology_kink.get() {
+            DeliveryDerivativeStatus::InterpolationKnot
+        } else {
+            DeliveryDerivativeStatus::SmoothBranch
+        },
         rollbacks: engine.rollbacks.get(),
-        steps: engine.law.transport_steps.get(),
+        steps: hybrid.map_or(engine.law.transport_steps.get(), |h| h.steps.get()),
         states,
     })
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TermsStage {
+    PreAction,
+    CloseObservation,
+    PostAction,
 }
 impl DeliveryEngine<'_> {
     fn terms(
         &self,
         mask: usize,
         date: Date,
-        inclusive: bool,
+        stage: TermsStage,
         notice: Option<&NoticeClaim>,
     ) -> (f64, f64) {
-        if let Some(claim) = notice.filter(|_| !self.clauses.resets_during_notice) {
-            let mut c = self.variants[mask].clone();
-            for e in &mut c.event_book.events {
-                if e.date > claim.start
+        let mut c = self.variants[mask].clone();
+        for e in &mut c.event_book.events {
+            let conditional_close = stage == TermsStage::CloseObservation
+                && e.date == date
+                && self.contract.events_on(date).iter().any(|original| {
+                    original.source_id == e.source_id
+                        && matches!(
+                            original.kind,
+                            EventKind::Reset {
+                                trigger: Some(_),
+                                ..
+                            }
+                        )
+                });
+            let disabled_notice_reset = notice.is_some_and(|claim| {
+                !self.clauses.resets_during_notice
+                    && e.date > claim.start
                     && matches!(
                         e.kind,
                         EventKind::Reset { .. }
                             | EventKind::CorporateAction(CorporateAction::DownwardReset { .. })
                     )
-                {
-                    e.kind = EventKind::MakeWhole;
-                }
+            });
+            if conditional_close || disabled_notice_reset {
+                e.kind = EventKind::MakeWhole;
             }
-            conversion_terms_at(&c, Some(date), inclusive)
-        } else {
-            conversion_terms_at(&self.variants[mask], Some(date), inclusive)
         }
+        conversion_terms_at(&c, Some(date), stage != TermsStage::PreAction)
     }
     fn active(
         &self,
@@ -3846,11 +4204,7 @@ impl DeliveryEngine<'_> {
                     .triggers
                     .iter()
                     .find(|t| {
-                        if matches!(event.kind, EventKind::Reset { .. }) {
-                            event.source_id == t.prefix
-                        } else {
-                            event.source_id.starts_with(&t.prefix)
-                        }
+                        crate::resolve::clause_owner(self.contract, event).ok() == Some(t.owner)
                     })
                     .ok_or_else(|| invalid("missing delivery clause owner"))?;
                 Ok(layer
@@ -3874,6 +4228,9 @@ impl DeliveryEngine<'_> {
         terms: (f64, f64),
         forced: bool,
     ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError> {
+        if let Some(h) = self.hybrid {
+            return h.election(self, date, terms);
+        }
         let delivery = resolve_delivery_election(
             self.contract,
             date,
@@ -4025,8 +4382,12 @@ impl DeliveryEngine<'_> {
                 let forced = mandatory || (deadline && self.clauses.conversion_at_call_deadline);
                 let voluntary = !put_claim
                     && self.contract.conversion_is_available(legal_date)
-                    && (effective_conversion_lag(self.contract)? == 0
-                        || (exact && self.contract.calendar.is_business_day(date)?))
+                    && if let Some(h) = self.hybrid {
+                        exact && h.has_election(date)
+                    } else {
+                        effective_conversion_lag(self.contract)? == 0
+                            || (exact && self.contract.calendar.is_business_day(date)?)
+                    }
                     && notice.is_none_or(|_| self.clauses.conversion_during_notice);
                 let available = !put_claim && forced || voluntary;
                 let common: f64 = if put_claim || (notice.is_some() && k == 0) {
@@ -4050,7 +4411,7 @@ impl DeliveryEngine<'_> {
                     .map(|e| e.cash_amount)
                     .sum();
                 for mask in 0..self.variants.len() {
-                    let terms = self.terms(mask, legal_date, true, notice);
+                    let terms = self.terms(mask, legal_date, TermsStage::PostAction, notice);
                     let election = if available {
                         Some(self.election(legal_date, terms, forced)?)
                     } else {
@@ -4193,7 +4554,9 @@ impl DeliveryEngine<'_> {
                     let old = values.clone();
                     let old_cash = cash.clone();
                     for mask in 0..self.variants.len() {
-                        let strike = self.terms(mask, date, false, notice).0;
+                        let strike = self
+                            .terms(mask, date, TermsStage::CloseObservation, notice)
+                            .0;
                         for history in 0..self.legal.count {
                             let row = mask * self.legal.count + history;
                             for (i, &spot) in self.spots.iter().enumerate() {
@@ -4236,16 +4599,50 @@ impl DeliveryEngine<'_> {
                         }
                     }
                     if date > self.contract.valuation_date {
+                        if let Some(hybrid) = self.hybrid {
+                            if let HybridKind::Ah(config) = hybrid.kind {
+                                let mut actions: Vec<_> = config
+                                    .h_corporate_actions
+                                    .iter()
+                                    .filter(|a| a.date() == date)
+                                    .collect();
+                                actions.sort_by(|a, b| {
+                                    (crate::resolve::passive_priority(a), a.source_id())
+                                        .cmp(&(crate::resolve::passive_priority(b), b.source_id()))
+                                });
+                                for action in actions.into_iter().rev() {
+                                    for row in 0..states {
+                                        let old = values[row].clone();
+                                        let old_cash = cash[row].clone();
+                                        for i in 0..n {
+                                            let (s, x) = hybrid.node(i);
+                                            let target = corporate_action_spot(x, action);
+                                            values[row][i] = hybrid.interp(&old, s, target);
+                                            cash[row][i] = hybrid.interp(&old_cash, s, target);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if date > self.contract.valuation_date {
                         for action in self.maps.get(&date).into_iter().flatten().rev() {
                             for row in 0..states {
                                 let old = values[row].clone();
                                 let old_cash = cash[row].clone();
                                 for (i, &spot) in self.spots.iter().enumerate() {
                                     let target = jc(corporate_action_spot(spot, action));
-                                    values[row][i] =
-                                        jet_linear(&self.spots, &old, old_cash[0], target);
-                                    cash[row][i] =
-                                        jet_linear(&self.spots, &old_cash, old_cash[0], target);
+                                    if let Some(h) = self.hybrid {
+                                        let (s, x) = h.node(i);
+                                        let target = corporate_action_spot(s, action);
+                                        values[row][i] = h.interp(&old, target, x);
+                                        cash[row][i] = h.interp(&old_cash, target, x);
+                                    } else {
+                                        values[row][i] =
+                                            jet_linear(&self.spots, &old, old_cash[0], target);
+                                        cash[row][i] =
+                                            jet_linear(&self.spots, &old_cash, old_cash[0], target);
+                                    }
                                 }
                             }
                         }
@@ -4286,17 +4683,30 @@ impl DeliveryEngine<'_> {
                     |cl| cl.price,
                 );
                 for row in 0..states {
-                    (values[row], cash[row]) = self.law.transport_jets(
-                        &self.spots,
-                        &values[row],
-                        &cash[row],
-                        dt,
-                        r,
-                        q,
-                        h,
-                        sigma,
-                        recovery * principal,
-                    )?;
+                    if let Some(hybrid) = self.hybrid {
+                        (values[row], cash[row]) = hybrid.transport(
+                            self.market,
+                            &values[row],
+                            &cash[row],
+                            left,
+                            t,
+                            principal,
+                            None,
+                            true,
+                        )?;
+                    } else {
+                        (values[row], cash[row]) = self.law.transport_jets(
+                            &self.spots,
+                            &values[row],
+                            &cash[row],
+                            dt,
+                            r,
+                            q,
+                            h,
+                            sigma,
+                            recovery * principal,
+                        )?;
+                    }
                 }
             }
         }
@@ -4345,4 +4755,1488 @@ impl JumpLaw {
         }
         jet_linear(spots, values, zero, target)
     }
+}
+
+/// OAS is discount-only; pending borrow changes only election-to-delivery carry.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DeliverySpreads {
+    pub liquidity_oas: f64,
+    pub pending_borrow_shift: f64,
+    pub include_pending_share_oas: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delivery_law(
+    model: CcbJumpModel,
+    market: &ConvertibleMarketSnapshot,
+    cfg: &JumpAfvPideConfig,
+    policy: &ConversionDeliveryPolicy,
+    risk: &[DeliveryDirection],
+    spreads: DeliverySpreads,
+    geometry: Option<&PreparedJumpGeometry>,
+) -> Result<JumpLaw, CbPricingError> {
+    if !spreads.liquidity_oas.is_finite()
+        || !spreads.pending_borrow_shift.is_finite()
+        || risk.len() > 32
+        || risk.iter().enumerate().any(|(i, p)| risk[..i].contains(p))
+    {
+        return Err(invalid(
+            "invalid delivery spreads or duplicate/excess tangent lanes",
+        ));
+    }
+    if risk.contains(&DeliveryDirection::PendingRecovery)
+        && !matches!(
+            policy.default_settlement,
+            PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(_)
+        )
+    {
+        return Err(invalid("pending recovery direction requires cash recovery"));
+    }
+    let mut law = JumpLaw::new(model, cfg)?;
+    if let Some(g) = geometry {
+        law.geometry = Some(g.clone());
+        law.grid_intensity = g.lambda_max;
+        if law.lambda > g.lambda_max + 1e-12 {
+            return Err(invalid("delivery trial leaves prepared jump domain"));
+        }
+    }
+    for (i, p) in risk.iter().enumerate() {
+        law.nonmarket_lanes[i] = !matches!(p, DeliveryDirection::Market(_));
+    }
+    let parameters: Vec<_> = risk
+        .iter()
+        .map(|p| match p {
+            DeliveryDirection::Market(p) => *p,
+            _ => JumpRiskParameter::Recovery,
+        })
+        .collect();
+    law.prepare_tangents(model, cfg, market, &parameters)?;
+    let seed = |value, p| JumpJet {
+        val: value,
+        d: std::array::from_fn(|j| f64::from(risk.get(j) == Some(&p))),
+    };
+    law.liquidity_oas = seed(spreads.liquidity_oas, DeliveryDirection::LiquidityOas);
+    law.pending_borrow = seed(
+        spreads.pending_borrow_shift,
+        DeliveryDirection::PendingBorrowShift,
+    );
+    law.include_pending_share_oas = spreads.include_pending_share_oas;
+    law.separate_pending_recovery = true;
+    law.aggregate_work = true;
+    law.pending_recovery_lane = risk
+        .iter()
+        .position(|p| *p == DeliveryDirection::PendingRecovery);
+    Ok(law)
+}
+
+pub(crate) struct PreparedDeliveryResult {
+    pub price: f64,
+    pub cash: f64,
+    pub jacobian: Vec<f64>,
+    pub cash_jacobian: Vec<f64>,
+    pub status: DeliveryDerivativeStatus,
+    pub rollbacks: usize,
+    pub steps: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepared_delivery_value(
+    c: &ResolvedConvertibleBond,
+    m: &ConvertibleMarketSnapshot,
+    jumps: Option<CcbJumpModel>,
+    cfg: &JumpAfvPideConfig,
+    policy: &ConversionDeliveryPolicy,
+    clauses: &DeliveryClauseConfig,
+    claim: Option<&ResolvedConversionDelivery>,
+    risk: &[DeliveryDirection],
+    spreads: DeliverySpreads,
+    geometry: &PreparedJumpGeometry,
+) -> Result<PreparedDeliveryResult, CbPricingError> {
+    if let Some(claim) = claim {
+        validate_delivery_market(c, m)?;
+        validate_delivery_policy(c, policy)?;
+        if m.valuation_date < claim.election_date
+            || claim.settlement_date < claim.election_date
+            || ![
+                claim.shares,
+                claim.fixed_cash,
+                claim.election_value_for_recovery,
+            ]
+            .iter()
+            .all(|x| nonnegative(*x))
+        {
+            return Err(invalid("invalid frozen delivery panel claim"));
+        }
+        if m.cross_currency.is_some() || cfg.afv.jdcev.is_some() || cfg.afv.use_volatility_smile {
+            return Err(CbPricingError::UnsupportedClause(
+                "frozen delivery requires flat single-currency dynamics".into(),
+            ));
+        }
+        let model = jumps.unwrap_or(CcbJumpModel::Merton {
+            lambda: 0.0,
+            mu_j: 0.0,
+            sigma_j: 0.0,
+        });
+        let law = delivery_law(model, m, cfg, policy, risk, spreads, Some(geometry))?;
+        let (mut value, mut cash) = (jc(0.0), jc(0.0));
+        let mut rollbacks = 0;
+        if m.valuation_date < claim.settlement_date
+            && pending_default_date(c)?.is_none_or(|d| d > m.valuation_date)
+        {
+            rollbacks = 1;
+            let spots = delivery_spots(m, cfg)?;
+            let mut shares = claim.shares;
+            for action in &c.spec.spec.corporate_actions {
+                let date = c
+                    .calendar
+                    .adjust(action.date(), ql_time::BusinessDayConvention::Following)?;
+                if date > claim.election_date && date <= m.valuation_date {
+                    shares *= pending_action_factor(action, policy)?;
+                }
+            }
+            let bases = delivery_basis_cohort(
+                c,
+                m,
+                cfg,
+                &law,
+                policy,
+                &spots,
+                claim.settlement_date,
+                &[m.valuation_date],
+            )?;
+            let b = &bases[&m.valuation_date];
+            let i = spots.len() / 2;
+            let fixed =
+                b.cash[i] * claim.fixed_cash + b.recovery[i] * claim.election_value_for_recovery;
+            value = b.share[i] * shares + fixed;
+            cash = b.share_cash[i] * shares + fixed;
+        }
+        Ok(PreparedDeliveryResult {
+            price: value.val,
+            cash: cash.val,
+            jacobian: value.d[..risk.len()].to_vec(),
+            cash_jacobian: cash.d[..risk.len()].to_vec(),
+            status: if law.topology_kink.get() {
+                DeliveryDerivativeStatus::InterpolationKnot
+            } else {
+                DeliveryDerivativeStatus::SmoothBranch
+            },
+            rollbacks,
+            steps: law.transport_steps.get(),
+        })
+    } else {
+        let result = delivery_engine_prepared(
+            c,
+            m,
+            jumps,
+            cfg,
+            policy,
+            clauses,
+            risk,
+            spreads,
+            Some(geometry),
+        )?;
+        let i = result.spots.len() / 2;
+        Ok(PreparedDeliveryResult {
+            price: result.value[i].val,
+            cash: result.cash[i].val,
+            jacobian: result.value[i].d[..risk.len()].to_vec(),
+            cash_jacobian: result.cash[i].d[..risk.len()].to_vec(),
+            status: result.status,
+            rollbacks: result.rollbacks,
+            steps: result.steps,
+        })
+    }
+}
+
+pub use crate::calibration::DeliveryDerivativeStatus;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StockConnectRoute {
+    Local,
+    Northbound,
+    Southbound,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct ResolvedDeliveryDates {
+    pub election_date: Date,
+    pub share_delivery_date: Date,
+    pub first_sellable_date: Date,
+    pub cash_settlement_date: Date,
+}
+#[derive(Clone, Debug)]
+pub struct ResolvedHybridDeliverySchedule {
+    pub route: StockConnectRoute,
+    pub dates: Vec<ResolvedDeliveryDates>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DeliveryFxSettlement {
+    DeliveryDateFx,
+    ElectionSpotLocked,
+    ContractualFixed { domestic_per_foreign: f64 },
+}
+#[derive(Clone, Debug)]
+pub struct HybridDeliveryPideConfig {
+    pub primary_nodes: usize,
+    pub secondary_nodes: usize,
+    pub primary_log_half_width: f64,
+    pub secondary_log_half_width: f64,
+    pub time_steps: usize,
+    pub axis_volatility_caps: [f64; 2],
+    pub max_legal_states: usize,
+    pub max_working_cells: usize,
+    pub max_transport_work: usize,
+    pub future_trigger_mode: crate::state::FutureTriggerMode,
+    pub smoothing_width: f64,
+}
+impl Default for HybridDeliveryPideConfig {
+    fn default() -> Self {
+        Self {
+            primary_nodes: 31,
+            secondary_nodes: 31,
+            primary_log_half_width: 2.0,
+            secondary_log_half_width: 2.0,
+            time_steps: 32,
+            axis_volatility_caps: [0.6, 0.6],
+            max_legal_states: 64,
+            max_working_cells: 20_000_000,
+            max_transport_work: 200_000_000,
+            future_trigger_mode: crate::state::FutureTriggerMode::ExactDiscreteState,
+            smoothing_width: 0.0,
+        }
+    }
+}
+pub struct CrossCurrencyDeliveryConfig<'a> {
+    pub foreign_discount_curve: &'a ql_curves::DiscountCurve<f64>,
+    pub fx_spot_dom_per_for: f64,
+    pub fx_volatility: f64,
+    pub equity_fx_correlation: f64,
+    pub conversion_fx_dom_per_for: f64,
+    pub fx_settlement: DeliveryFxSettlement,
+    pub schedule: &'a ResolvedHybridDeliverySchedule,
+    pub spreads: DeliverySpreads,
+    pub numerics: &'a HybridDeliveryPideConfig,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct ResolvedHConversionTerms {
+    pub effective_date: Date,
+    pub shares_per_unit: f64,
+    pub fixed_domestic_cash_per_unit: f64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AhDualConversionChoice {
+    AOnly,
+    HOnly,
+    BestOfAOrH,
+}
+pub struct AhDeliveryConfig<'a> {
+    pub h_spot_hkd: f64,
+    pub h_volatility: f64,
+    pub h_carry_curve: &'a crate::market::CurveSnapshot,
+    pub hkd_discount_curve: &'a ql_curves::DiscountCurve<f64>,
+    pub fx_spot_cny_per_hkd: f64,
+    pub fx_volatility: f64,
+    pub correlations: [[f64; 3]; 3],
+    pub h_conversion_terms: &'a [ResolvedHConversionTerms],
+    pub h_corporate_actions: &'a [CorporateAction],
+    pub choice: AhDualConversionChoice,
+    pub h_fx_settlement: DeliveryFxSettlement,
+    pub a_schedule: &'a ResolvedHybridDeliverySchedule,
+    pub h_schedule: &'a ResolvedHybridDeliverySchedule,
+    pub a_delivery: &'a ConversionDeliveryPolicy,
+    pub h_delivery: &'a ConversionDeliveryPolicy,
+    pub spreads: DeliverySpreads,
+    pub h_delivery_borrow: f64,
+    pub numerics: &'a HybridDeliveryPideConfig,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HybridDeliveryRiskParameter {
+    PrimarySpot,
+    HSpot,
+    FxSpot,
+    PrimaryVolatility,
+    HVolatility,
+    FxVolatility,
+    EquityFxCorrelation,
+    AhCorrelation,
+    AFxCorrelation,
+    HFxCorrelation,
+    DomesticParallelRate,
+    ForeignParallelRate,
+    PrimaryCarry,
+    HCarry,
+    ParallelHazard,
+    MarketRecovery,
+    PrimaryPendingRecovery,
+    HPendingRecovery,
+    PrimaryDeliveryBorrow,
+    HDeliveryBorrow,
+    LiquidityOas,
+}
+pub struct HybridDeliveryTangentRequest<'a> {
+    pub parameters: &'a [HybridDeliveryRiskParameter],
+}
+pub struct HybridDeliveryTangentReport {
+    /// Only requested delta/vega/rho/cs01 are populated; gamma/theta are not computed.
+    pub valuation: ConvertibleBondReport,
+    pub parameters: Vec<HybridDeliveryRiskParameter>,
+    pub price_tangents: Vec<f64>,
+    pub cash_component_tangents: Vec<f64>,
+    pub derivative_status: Vec<DeliveryDerivativeStatus>,
+    pub legal_states: usize,
+    pub primal_rollbacks: usize,
+    pub transport_steps: usize,
+    pub peak_working_cells: usize,
+}
+
+enum HybridKind<'a> {
+    Cross(&'a CrossCurrencyDeliveryConfig<'a>),
+    Ah(&'a AhDeliveryConfig<'a>),
+}
+struct HybridContext<'a> {
+    kind: HybridKind<'a>,
+    cfg: &'a HybridDeliveryPideConfig,
+    risk: &'a [HybridDeliveryRiskParameter],
+    axes: [Vec<f64>; 2],
+    primary_root: f64,
+    kink: std::cell::Cell<bool>,
+    work: std::cell::Cell<usize>,
+    steps: std::cell::Cell<usize>,
+    peak: std::cell::Cell<usize>,
+    recovery_base: f64,
+    supported_credit: bool,
+    homogeneous: bool,
+    bases: std::cell::RefCell<std::collections::BTreeMap<(Date, usize), HybridPendingBasis>>,
+}
+#[derive(Clone)]
+struct HybridPendingBasis {
+    shares: Vec<JumpJet>,
+    share_cash: Vec<JumpJet>,
+    cash: JumpJet,
+    recovery: JumpJet,
+}
+impl HybridContext<'_> {
+    fn seed(&self, x: f64, p: HybridDeliveryRiskParameter) -> JumpJet {
+        JumpJet {
+            val: x,
+            d: std::array::from_fn(|j| f64::from(self.risk.get(j) == Some(&p))),
+        }
+    }
+    fn spreads(&self) -> DeliverySpreads {
+        match self.kind {
+            HybridKind::Cross(c) => c.spreads,
+            HybridKind::Ah(c) => c.spreads,
+        }
+    }
+    fn foreign(&self) -> &ql_curves::DiscountCurve<f64> {
+        match self.kind {
+            HybridKind::Cross(c) => c.foreign_discount_curve,
+            HybridKind::Ah(c) => c.hkd_discount_curve,
+        }
+    }
+    fn schedule(&self, leg: usize) -> &ResolvedHybridDeliverySchedule {
+        match self.kind {
+            HybridKind::Cross(c) => c.schedule,
+            HybridKind::Ah(c) => {
+                if leg == 0 {
+                    c.a_schedule
+                } else {
+                    c.h_schedule
+                }
+            }
+        }
+    }
+    fn fx_rule(&self) -> DeliveryFxSettlement {
+        match self.kind {
+            HybridKind::Cross(c) => c.fx_settlement,
+            HybridKind::Ah(c) => c.h_fx_settlement,
+        }
+    }
+    fn fixed_h(&self) -> bool {
+        matches!(
+            self.fx_rule(),
+            DeliveryFxSettlement::ContractualFixed { .. }
+        )
+    }
+    fn dimensions(&self) -> usize {
+        self.axes[0].len() * self.axes[1].len()
+    }
+    fn coords(&self, i: usize) -> (f64, f64) {
+        (
+            self.axes[0][i / self.axes[1].len()],
+            self.axes[1][i % self.axes[1].len()],
+        )
+    }
+    fn axis_jet(&self, axis: usize, index: usize) -> JumpJet {
+        use HybridDeliveryRiskParameter::*;
+        let value = self.axes[axis][index];
+        let root = if axis == 0 {
+            self.seed(self.primary_root, PrimarySpot)
+        } else {
+            match self.kind {
+                HybridKind::Cross(c) => self.seed(c.fx_spot_dom_per_for, FxSpot),
+                HybridKind::Ah(c) => {
+                    let h = self.seed(c.h_spot_hkd, HSpot);
+                    if self.fixed_h() {
+                        h
+                    } else {
+                        h * self.seed(c.fx_spot_cny_per_hkd, FxSpot)
+                    }
+                }
+            }
+        };
+        JumpJet {
+            val: value,
+            d: root.d.map(|d| d * value / root.val),
+        }
+    }
+    fn node(&self, i: usize) -> (JumpJet, JumpJet) {
+        (
+            self.axis_jet(0, i / self.axes[1].len()),
+            self.axis_jet(1, i % self.axes[1].len()),
+        )
+    }
+    fn has_election(&self, date: Date) -> bool {
+        self.schedule(0)
+            .dates
+            .iter()
+            .any(|r| r.election_date == date)
+    }
+    fn reserve(&self, states: usize, notices: usize) -> Result<(), CbPricingError> {
+        let layers = notices
+            .checked_add(6)
+            .and_then(|n| n.checked_mul(states))
+            .and_then(|n| n.checked_mul(2))
+            .and_then(|n| n.checked_add(12))
+            .ok_or_else(|| limit("hybrid layer product overflow"))?;
+        let cells=self.dimensions().checked_mul(33).and_then(|n| n.checked_mul(layers))
+            .filter(|n| *n<=self.cfg.max_working_cells).ok_or_else(||limit("hybrid value/cash, pending, legal and tangent grids exceed working-cell budget"))?;
+        self.peak.set(cells);
+        Ok(())
+    }
+    fn interp(&self, values: &[JumpJet], s: JumpJet, x: JumpJet) -> JumpJet {
+        let bracket = |axis: &[f64], v: f64| {
+            let hi = axis.partition_point(|a| *a < v).clamp(1, axis.len() - 1);
+            (hi - 1, hi)
+        };
+        // For an admitted homogeneous terminal A/H claim, interpolate the
+        // ratio and radial scale separately. The origin carries the uniform
+        // default-cash source (including its tangent), not an equity boundary.
+        if self.homogeneous && matches!(self.kind, HybridKind::Ah(_)) && s.val > 0.0 {
+            let row = self.axes[0].len() / 2;
+            let anchor = self.axis_jet(0, row);
+            let target = x * anchor / s;
+            let (lo, hi) = bracket(&self.axes[1], target.val);
+            let w = (target - self.axis_jet(1, lo)) / (self.axis_jet(1, hi) - self.axis_jet(1, lo));
+            let left = values[row * self.axes[1].len() + lo];
+            let right = values[row * self.axes[1].len() + hi];
+            let at = left + w * (right - left);
+            return values[0] + (at - values[0]) * s / anchor;
+        }
+        let (a, b) = bracket(&self.axes[0], s.val);
+        let (c, d) = bracket(&self.axes[1], x.val);
+        let ws = (s - self.axis_jet(0, a)) / (self.axis_jet(0, b) - self.axis_jet(0, a));
+        let wx = (x - self.axis_jet(1, c)) / (self.axis_jet(1, d) - self.axis_jet(1, c));
+        let at = |i, j| values[i * self.axes[1].len() + j];
+        let low = at(a, c) * (jc(1.0) - wx) + at(a, d) * wx;
+        let high = at(b, c) * (jc(1.0) - wx) + at(b, d) * wx;
+        low * (jc(1.0) - ws) + high * ws
+    }
+    fn root(&self, m: &ConvertibleMarketSnapshot, values: &[JumpJet]) -> JumpJet {
+        use HybridDeliveryRiskParameter::*;
+        let s = self.seed(m.spot, PrimarySpot);
+        let x = match self.kind {
+            HybridKind::Cross(c) => self.seed(c.fx_spot_dom_per_for, FxSpot),
+            HybridKind::Ah(c) => {
+                let h = self.seed(c.h_spot_hkd, HSpot);
+                if self.fixed_h() {
+                    h
+                } else {
+                    h * self.seed(c.fx_spot_cny_per_hkd, FxSpot)
+                }
+            }
+        };
+        self.interp(values, s, x)
+    }
+    // Variances/covariance, not an effective correlation divided by sigma_Z.
+    fn dynamics(
+        &self,
+        m: &ConvertibleMarketSnapshot,
+        left: f64,
+        right: f64,
+        pending: Option<usize>,
+    ) -> Result<([JumpJet; 2], [JumpJet; 2], JumpJet, JumpJet, JumpJet), CbPricingError> {
+        use HybridDeliveryRiskParameter::*;
+        let dt = right - left;
+        let rd = self.seed(m.instantaneous_rate(left, right), DomesticParallelRate);
+        let rf = self.seed(
+            -(self.foreign().discount_factor(right) / self.foreign().discount_factor(left)).ln()
+                / dt,
+            ForeignParallelRate,
+        );
+        let h = self.seed(m.average_hazard_rate(left, right), ParallelHazard);
+        let q = self.seed(m.average_borrow_rate(left, right), PrimaryCarry);
+        let sigma = self.seed(
+            m.equity_surface
+                .ok_or_else(|| invalid("hybrid volatility missing"))?
+                .flat_volatility,
+            PrimaryVolatility,
+        );
+        let borrow = self.seed(self.spreads().pending_borrow_shift, PrimaryDeliveryBorrow);
+        let out = match self.kind {
+            HybridKind::Cross(c) => {
+                let fx = self.seed(c.fx_volatility, FxVolatility);
+                let covariance =
+                    self.seed(c.equity_fx_correlation, EquityFxCorrelation) * sigma * fx;
+                (
+                    [
+                        rf - q + h - covariance - if pending.is_some() { borrow } else { jc(0.0) },
+                        rd - rf,
+                    ],
+                    [sigma * sigma, fx * fx],
+                    covariance,
+                    rd,
+                    h,
+                )
+            }
+            HybridKind::Ah(c) => {
+                let sh = self.seed(c.h_volatility, HVolatility);
+                let sx = self.seed(c.fx_volatility, FxVolatility);
+                let rhx = self.seed(c.correlations[1][2], HFxCorrelation);
+                let mut proxy = m.clone();
+                proxy.borrow_curve = Some(c.h_carry_curve.clone());
+                let qh = self.seed(proxy.average_borrow_rate(left, right), HCarry);
+                let bh = self.seed(c.h_delivery_borrow, HDeliveryBorrow);
+                let covariance = if self.fixed_h() {
+                    sigma * sh * self.seed(c.correlations[0][1], AhCorrelation)
+                } else {
+                    sigma
+                        * (sh * self.seed(c.correlations[0][1], AhCorrelation)
+                            + sx * self.seed(c.correlations[0][2], AFxCorrelation))
+                };
+                let var = if self.fixed_h() {
+                    sh * sh
+                } else {
+                    sh * sh + sx * sx + rhx * sh * sx * 2.0
+                };
+                (
+                    [
+                        rd - q + h - if pending == Some(0) { borrow } else { jc(0.0) },
+                        if self.fixed_h() {
+                            rf - qh + h - rhx * sh * sx
+                        } else {
+                            rd - qh + h
+                        } - if pending == Some(1) { bh } else { jc(0.0) },
+                    ],
+                    [sigma * sigma, var],
+                    covariance,
+                    rd,
+                    h,
+                )
+            }
+        };
+        Ok(out)
+    }
+    fn transport(
+        &self,
+        m: &ConvertibleMarketSnapshot,
+        v: &[JumpJet],
+        b: &[JumpJet],
+        left: f64,
+        right: f64,
+        principal: f64,
+        pending: Option<usize>,
+        share_oas: bool,
+    ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError> {
+        use HybridDeliveryRiskParameter::*;
+        let work = self
+            .dimensions()
+            .checked_mul(33 * 9 * 8)
+            .and_then(|n| n.checked_add(self.work.get()))
+            .filter(|n| *n <= self.cfg.max_transport_work)
+            .ok_or_else(|| limit("hybrid transport work budget exceeded"))?;
+        self.work.set(work);
+        self.steps.set(self.steps.get() + 1);
+        let (drift, var, cov, rd, h) = self.dynamics(m, left, right, pending)?;
+        let dt = right - left;
+        let mut p = [[jc(0.0); 3]; 2];
+        let mut factors = [[1.0; 3]; 2];
+        for k in 0..2 {
+            if var[k].val < -1e-12 || var[k].val > self.cfg.axis_volatility_caps[k].powi(2) + 1e-12
+            {
+                return Err(invalid("hybrid trial leaves prepared variance support"));
+            }
+            let cap = self.cfg.axis_volatility_caps[k];
+            let width = (3.0 * cap * cap * dt).sqrt().max(1e-5);
+            let up = width.exp_m1();
+            let down = (-width).exp_m1();
+            let second = (var[k] * dt).exp() - 1.0;
+            p[k][2] = second / (up * (up - down));
+            p[k][0] = second / (down * (down - up));
+            p[k][1] = jc(1.0) - p[k][0] - p[k][2];
+            factors[k] = [1.0 + down, 1.0, 1.0 + up];
+            if p[k].iter().any(|v| v.val < -1e-12 || !v.val.is_finite()) {
+                return Err(invalid("hybrid marginal support is not positive"));
+            }
+        }
+        let weights = hybrid_joint_row(p, factors, cov * dt, &self.kink)?;
+        let z = if share_oas {
+            self.seed(self.spreads().liquidity_oas, LiquidityOas)
+        } else {
+            jc(0.0)
+        };
+        let recovery = self.seed(
+            m.credit_recovery.unwrap_or(self.recovery_base),
+            MarketRecovery,
+        );
+        let recovery = if self.supported_credit {
+            jc(0.25) + recovery * 0.75
+        } else {
+            recovery
+        };
+        let forward = drift.map(|d| (d * dt).exp());
+        let discount = (-(rd + h + z) * dt).exp();
+        let source = h * recovery * principal * jet_annuity(rd + h + z, dt);
+        let mut out = vec![jc(0.0); v.len()];
+        let mut cash = out.clone();
+        for i in 0..v.len() {
+            let (s, x) = self.node(i);
+            for a in 0..3 {
+                for d in 0..3 {
+                    let target_s = forward[0] * (s * factors[0][a]);
+                    let target_x = forward[1] * (x * factors[1][d]);
+                    out[i] += weights[a][d] * self.interp(v, target_s, target_x);
+                    cash[i] += weights[a][d] * self.interp(b, target_s, target_x);
+                }
+            }
+            out[i] = discount * out[i] + source;
+            cash[i] = discount * cash[i] + source;
+        }
+        if out
+            .iter()
+            .chain(&cash)
+            .any(|v| !v.val.is_finite() || v.d.iter().any(|d| !d.is_finite()))
+        {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+        Ok((out, cash))
+    }
+    fn pending_basis(
+        &self,
+        engine: &DeliveryEngine<'_>,
+        date: Date,
+        leg: usize,
+    ) -> Result<HybridPendingBasis, CbPricingError> {
+        if let Some(b) = self.bases.borrow().get(&(date, leg)) {
+            return Ok(b.clone());
+        }
+        let settlement = self
+            .schedule(leg)
+            .dates
+            .iter()
+            .find(|d| d.election_date == date)
+            .ok_or_else(|| invalid("hybrid schedule does not cover election"))?
+            .share_delivery_date;
+        let policy = match self.kind {
+            HybridKind::Cross(_) => engine.policy,
+            HybridKind::Ah(c) => {
+                if leg == 0 {
+                    c.a_delivery
+                } else {
+                    c.h_delivery
+                }
+            }
+        };
+        let mut shares: Vec<_> = (0..self.dimensions())
+            .map(|i| {
+                let (s, x) = self.node(i);
+                match self.kind {
+                    HybridKind::Cross(c) => match c.fx_settlement {
+                        DeliveryFxSettlement::DeliveryDateFx => s * x,
+                        DeliveryFxSettlement::ElectionSpotLocked => s,
+                        DeliveryFxSettlement::ContractualFixed {
+                            domestic_per_foreign,
+                        } => s * domestic_per_foreign,
+                    },
+                    HybridKind::Ah(c) => {
+                        if leg == 0 {
+                            s
+                        } else {
+                            match c.h_fx_settlement {
+                                DeliveryFxSettlement::ContractualFixed {
+                                    domestic_per_foreign,
+                                } => x * domestic_per_foreign,
+                                _ => x,
+                            }
+                        }
+                    }
+                }
+            })
+            .collect();
+        let mut share_cash = vec![jc(0.0); shares.len()];
+        let mut cash = jc(1.0);
+        let mut recovery = jc(0.0);
+        let start = (date - engine.market.valuation_date) as f64 / 365.0;
+        let end = (settlement - engine.market.valuation_date) as f64 / 365.0;
+        let mut times = vec![start, end];
+        let count = ((end - start) * self.cfg.time_steps as f64).ceil().max(1.0) as usize;
+        if count > self.cfg.max_transport_work {
+            return Err(limit("hybrid pending mesh too large"));
+        }
+        times.extend((1..count).map(|i| start + (end - start) * i as f64 / count as f64));
+        times.extend(
+            engine
+                .market
+                .curve_knot_times(end)
+                .into_iter()
+                .filter(|t| *t > start),
+        );
+        times.extend(
+            self.foreign()
+                .times
+                .iter()
+                .copied()
+                .filter(|t| *t > start && *t < end),
+        );
+        let default = pending_default_date(engine.contract)?;
+        if let Some(d) = default.filter(|d| *d > date && *d <= settlement) {
+            times.push((d - engine.market.valuation_date) as f64 / 365.0);
+        }
+        let actions = if leg == 0 {
+            delivery_passive_maps(engine.contract, engine.market, date, settlement)?
+        } else {
+            let mut maps: std::collections::BTreeMap<Date, Vec<CorporateAction>> =
+                std::collections::BTreeMap::new();
+            if let HybridKind::Ah(c) = self.kind {
+                for a in c.h_corporate_actions {
+                    if a.date() > date && a.date() <= settlement {
+                        maps.entry(a.date()).or_default().push(a.clone());
+                    }
+                }
+            }
+            for actions in maps.values_mut() {
+                actions.sort_by(|a, b| {
+                    (crate::resolve::passive_priority(a), a.source_id())
+                        .cmp(&(crate::resolve::passive_priority(b), b.source_id()))
+                });
+            }
+            maps
+        };
+        times.extend(
+            actions
+                .keys()
+                .map(|d| (*d - engine.market.valuation_date) as f64 / 365.0),
+        );
+        if let HybridKind::Ah(c) = self.kind {
+            times.extend(
+                c.h_carry_curve
+                    .times
+                    .iter()
+                    .copied()
+                    .filter(|t| *t > start && *t < end),
+            );
+        }
+        times.sort_by(f64::total_cmp);
+        times.dedup();
+        let rp = match policy.default_settlement {
+            PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(r) => self.seed(
+                r,
+                if leg == 0 {
+                    HybridDeliveryRiskParameter::PrimaryPendingRecovery
+                } else {
+                    HybridDeliveryRiskParameter::HPendingRecovery
+                },
+            ),
+            _ => jc(0.0),
+        };
+        for k in (1..times.len()).rev() {
+            let t = times[k];
+            let left = times[k - 1];
+            let dt = t - left;
+            let event_date = engine
+                .market
+                .valuation_date
+                .add_days((t * 365.0).round() as i32);
+            if default.is_some_and(|d| (d - engine.market.valuation_date) as f64 / 365.0 == t) {
+                shares.fill(jc(0.0));
+                share_cash.fill(jc(0.0));
+                cash = jc(0.0);
+                recovery = rp;
+            } else if (event_date - engine.market.valuation_date) as f64 / 365.0 == t {
+                for action in actions.get(&event_date).into_iter().flatten().rev() {
+                    let factor = pending_action_factor(action, policy)?;
+                    let entitled = if policy.dividend_entitlement
+                        == PendingDividendEntitlement::FromElection
+                    {
+                        match action {
+                            CorporateAction::Dividend {
+                                amount_per_share, ..
+                            } => *amount_per_share,
+                            CorporateAction::EquityDistribution {
+                                cash_dividend_per_share,
+                                ..
+                            } => *cash_dividend_per_share,
+                            _ => 0.0,
+                        }
+                    } else {
+                        0.0
+                    };
+                    let old = shares.clone();
+                    let old_cash = share_cash.clone();
+                    for i in 0..shares.len() {
+                        let (s, x) = self.node(i);
+                        let (s1, x1) = if leg == 0 {
+                            (corporate_action_spot(s, action), x)
+                        } else {
+                            (s, corporate_action_spot(x, action))
+                        };
+                        let fx = match self.kind {
+                            HybridKind::Cross(c) => match c.fx_settlement {
+                                DeliveryFxSettlement::DeliveryDateFx => x,
+                                DeliveryFxSettlement::ElectionSpotLocked => jc(1.0),
+                                DeliveryFxSettlement::ContractualFixed {
+                                    domestic_per_foreign,
+                                } => jc(domestic_per_foreign),
+                            },
+                            HybridKind::Ah(c) => {
+                                if leg == 0 {
+                                    jc(1.0)
+                                } else {
+                                    match c.h_fx_settlement {
+                                        DeliveryFxSettlement::ContractualFixed {
+                                            domestic_per_foreign,
+                                        } => jc(domestic_per_foreign),
+                                        _ => jc(1.0),
+                                    }
+                                }
+                            }
+                        };
+                        shares[i] = self.interp(&old, s1, x1) * factor + fx * entitled;
+                        share_cash[i] = self.interp(&old_cash, s1, x1) * factor + fx * entitled;
+                    }
+                }
+            }
+            let effective_pending = Some(leg);
+            let stock: Vec<_> = shares
+                .iter()
+                .zip(&share_cash)
+                .map(|(v, b)| *v - *b)
+                .collect();
+            let (stock, _) = self.transport(
+                engine.market,
+                &stock,
+                &vec![jc(0.0); shares.len()],
+                left,
+                t,
+                0.0,
+                effective_pending,
+                self.spreads().include_pending_share_oas,
+            )?;
+            let (paid, _) = self.transport(
+                engine.market,
+                &share_cash,
+                &share_cash,
+                left,
+                t,
+                0.0,
+                effective_pending,
+                true,
+            )?;
+            shares = stock.iter().zip(&paid).map(|(s, b)| *s + *b).collect();
+            share_cash = paid;
+            let (_, _, _, rd, h) = self.dynamics(engine.market, left, t, effective_pending)?;
+            let z = self.seed(
+                self.spreads().liquidity_oas,
+                HybridDeliveryRiskParameter::LiquidityOas,
+            );
+            let df = (-(rd + h + z) * dt).exp();
+            cash *= df;
+            recovery = df * recovery + h * rp * jet_annuity(rd + h + z, dt);
+        }
+        if matches!(self.kind,HybridKind::Cross(c) if c.fx_settlement==DeliveryFxSettlement::ElectionSpotLocked)
+        {
+            for (i, v) in shares.iter_mut().enumerate() {
+                *v *= self.node(i).1;
+                share_cash[i] *= self.node(i).1;
+            }
+        }
+        // In (A,Z), an election FX lock differs from floating delivery only by
+        // the pending quanto/rate differential, not by the live Z drift.
+        if let HybridKind::Ah(c) = self.kind {
+            if leg == 1 && c.h_fx_settlement == DeliveryFxSettlement::ElectionSpotLocked {
+                use HybridDeliveryRiskParameter::*;
+                let rd = self.seed(
+                    engine.market.instantaneous_rate(start, end),
+                    DomesticParallelRate,
+                );
+                let rf = if end > start {
+                    self.seed(
+                        -(self.foreign().discount_factor(end)
+                            / self.foreign().discount_factor(start))
+                        .ln()
+                            / (end - start),
+                        ForeignParallelRate,
+                    )
+                } else {
+                    jc(0.0)
+                };
+                let quanto = self.seed(c.correlations[1][2], HFxCorrelation)
+                    * self.seed(c.h_volatility, HVolatility)
+                    * self.seed(c.fx_volatility, FxVolatility);
+                let factor = (-(rd - rf + quanto) * (end - start)).exp();
+                for v in &mut shares {
+                    *v *= factor;
+                }
+            }
+        }
+        let b = HybridPendingBasis {
+            shares,
+            share_cash,
+            cash,
+            recovery,
+        };
+        self.bases.borrow_mut().retain(|(d, _), _| *d == date);
+        self.bases.borrow_mut().insert((date, leg), b.clone());
+        engine.rollbacks.set(engine.rollbacks.get() + 1);
+        Ok(b)
+    }
+    fn election(
+        &self,
+        engine: &DeliveryEngine<'_>,
+        date: Date,
+        terms: (f64, f64),
+    ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError> {
+        let legs: Vec<_> = match self.kind {
+            HybridKind::Cross(_) => vec![0],
+            HybridKind::Ah(c) => match c.choice {
+                AhDualConversionChoice::AOnly => vec![0],
+                AhDualConversionChoice::HOnly => vec![1],
+                AhDualConversionChoice::BestOfAOrH => vec![0, 1],
+            },
+        };
+        let mut value = vec![jc(0.0); self.dimensions()];
+        let mut cash = value.clone();
+        for leg in legs {
+            let b = self.pending_basis(engine, date, leg)?;
+            let (shares, fixed) = match self.kind {
+                HybridKind::Cross(c) => (terms.1 / c.conversion_fx_dom_per_for, 0.0),
+                HybridKind::Ah(c) => {
+                    if leg == 0 {
+                        (terms.1.floor(), terms.1.fract() * terms.0)
+                    } else {
+                        let terms = c
+                            .h_conversion_terms
+                            .iter()
+                            .rev()
+                            .find(|r| r.effective_date <= date)
+                            .ok_or_else(|| invalid("missing H conversion terms"))?;
+                        (terms.shares_per_unit, terms.fixed_domestic_cash_per_unit)
+                    }
+                }
+            };
+            if matches!(self.kind, HybridKind::Cross(_)) && shares.fract() != 0.0 {
+                return Err(CbPricingError::UnsupportedClause(
+                    "foreign fractional cash-in-lieu needs explicit foreign cash terms".into(),
+                ));
+            }
+            for i in 0..value.len() {
+                let (s, x) = self.node(i);
+                let election = match self.kind {
+                    HybridKind::Cross(c) => {
+                        s * match c.fx_settlement {
+                            DeliveryFxSettlement::ContractualFixed {
+                                domestic_per_foreign,
+                            } => jc(domestic_per_foreign),
+                            _ => x,
+                        }
+                    }
+                    HybridKind::Ah(c) => {
+                        if leg == 0 {
+                            s
+                        } else {
+                            match c.h_fx_settlement {
+                                DeliveryFxSettlement::ContractualFixed {
+                                    domestic_per_foreign,
+                                } => x * domestic_per_foreign,
+                                _ => x,
+                            }
+                        }
+                    }
+                };
+                let common = b.cash * fixed + b.recovery * (election * shares + fixed);
+                let v = b.shares[i] * shares + common;
+                // Choice is made now, between conditional delivery marks.
+                if v.val > value[i].val {
+                    value[i] = v;
+                    cash[i] = b.share_cash[i] * shares + common;
+                } else if (v.val - value[i].val).abs() < 1e-12 {
+                    self.kink.set(true);
+                }
+            }
+        }
+        Ok((value, cash))
+    }
+}
+
+fn hybrid_joint_row(
+    p: [[JumpJet; 3]; 2],
+    f: [[f64; 3]; 2],
+    cov: JumpJet,
+    kink: &std::cell::Cell<bool>,
+) -> Result<[[JumpJet; 3]; 3], CbPricingError> {
+    let base =
+        std::array::from_fn::<_, 3, _>(|i| std::array::from_fn::<_, 3, _>(|j| p[0][i] * p[1][j]));
+    let mean = |row: &[[JumpJet; 3]; 3]| {
+        let mut out = jc(0.0);
+        for i in 0..3 {
+            for j in 0..3 {
+                out += row[i][j] * (f[0][i] * f[1][j]);
+            }
+        }
+        out
+    };
+    let mut extreme = [[jc(0.0); 3]; 3];
+    let mut left = p[0];
+    let mut right = p[1];
+    let (mut i, mut jj) = (0, 0);
+    while i < 3 && jj < 3 {
+        let j = if cov.val >= 0.0 { jj } else { 2 - jj };
+        if (left[i].val - right[j].val).abs() < 1e-14 {
+            kink.set(true);
+        }
+        let mass = left[i].min_val(right[j]);
+        extreme[i][j] += mass;
+        left[i] = left[i] - mass;
+        right[j] = right[j] - mass;
+        if left[i].val <= 1e-15 {
+            i += 1;
+        }
+        if right[j].val <= 1e-15 {
+            jj += 1;
+        }
+    }
+    let baseline = mean(&base);
+    let span = mean(&extreme) - baseline;
+    if span.val.abs() < 1e-15 {
+        if cov.val.abs() > 1e-14 || cov.d.iter().any(|d| d.abs() > 1e-14) {
+            return Err(invalid(
+                "hybrid covariance has no feasible finite-stencil direction",
+            ));
+        }
+        return Ok(base);
+    }
+    let weight = baseline * (cov.exp() - 1.0) / span;
+    if !weight.val.is_finite() || weight.val < -1e-10 || weight.val > 1.0 + 1e-10 {
+        return Err(invalid(
+            "hybrid covariance outside positive fixed transport support",
+        ));
+    }
+    Ok(std::array::from_fn(|i| {
+        std::array::from_fn(|j| base[i][j] * (jc(1.0) - weight) + extreme[i][j] * weight)
+    }))
+}
+
+fn validate_hybrid_schedule(
+    c: &ResolvedConvertibleBond,
+    s: &ResolvedHybridDeliverySchedule,
+    clauses: &DeliveryClauseConfig,
+) -> Result<(), CbPricingError> {
+    if s.dates.is_empty()
+        || s.dates
+            .windows(2)
+            .any(|w| w[0].election_date >= w[1].election_date)
+        || s.dates.iter().any(|r| {
+            r.election_date < c.valuation_date
+                || r.share_delivery_date < r.election_date
+                || r.first_sellable_date < r.share_delivery_date
+                || r.cash_settlement_date < r.first_sellable_date
+        })
+    {
+        return Err(invalid(
+            "hybrid delivery dates must be ordered, covered and chronological",
+        ));
+    }
+    let mut elections = Vec::new();
+    for day in 0..=(c.spec.spec.maturity_date - c.valuation_date) {
+        let date = c.valuation_date.add_days(day);
+        if c.conversion_is_available(date) && c.calendar.is_business_day(date)? {
+            elections.push(date);
+        }
+    }
+    for event in &c.event_book.events {
+        match event.kind {
+            EventKind::MandatoryConversion => elections.push(event.date),
+            EventKind::IssuerCall { notice_days, .. } if clauses.conversion_at_call_deadline => {
+                elections.push(notice_deadline(c, event, notice_days, clauses)?)
+            }
+            _ => {}
+        }
+    }
+    let default = pending_default_date(c)?;
+    if elections
+        .iter()
+        .any(|e| default.is_none_or(|d| *e < d) && !s.dates.iter().any(|r| r.election_date == *e))
+    {
+        return Err(invalid(
+            "hybrid schedule missing authorized election/deadline",
+        ));
+    }
+    Ok(())
+}
+fn validate_hybrid_numerics(n: &HybridDeliveryPideConfig) -> Result<(), CbPricingError> {
+    if n.primary_nodes < 3
+        || n.secondary_nodes < 3
+        || n.time_steps == 0
+        || n.max_legal_states == 0
+        || !positive(n.primary_log_half_width)
+        || !positive(n.secondary_log_half_width)
+        || n.axis_volatility_caps.iter().any(|s| !nonnegative(*s))
+        || !nonnegative(n.smoothing_width)
+        || n.primary_nodes
+            .checked_add(1)
+            .and_then(|a| {
+                n.secondary_nodes
+                    .checked_add(1)
+                    .and_then(|b| a.checked_mul(b))
+            })
+            .and_then(|a| a.checked_mul(33 * 20))
+            .is_none_or(|a| a > n.max_working_cells)
+    {
+        return Err(limit("invalid or excessive hybrid grid dimensions"));
+    }
+    Ok(())
+}
+fn hybrid_axis(root: f64, n: usize, width: f64) -> Result<Vec<f64>, CbPricingError> {
+    let mut out = vec![0.0];
+    out.extend((0..n).map(|i| root * (-width + 2.0 * width * i as f64 / (n - 1) as f64).exp()));
+    if out.iter().skip(1).any(|x| !positive(*x)) {
+        return Err(invalid("hybrid axis overflows"));
+    }
+    Ok(out)
+}
+fn hybrid_report(
+    c: &ResolvedConvertibleBond,
+    m: &ConvertibleMarketSnapshot,
+    context: &HybridContext<'_>,
+    delivery: &ConversionDeliveryPolicy,
+    clauses: &DeliveryClauseConfig,
+) -> Result<HybridDeliveryTangentReport, CbPricingError> {
+    validate_delivery_market(c, m)?;
+    if m.valuation_date != c.valuation_date
+        || m.cross_currency.is_some()
+        || m.equity_smile.is_some()
+        || c.spec.spec.default_terms.equity_loss != 1.0
+    {
+        return Err(CbPricingError::UnsupportedClause(
+            "hybrid delivery requires explicit diffusion/common total-loss default inputs".into(),
+        ));
+    }
+    if context.risk.len() > 32
+        || context
+            .risk
+            .iter()
+            .enumerate()
+            .any(|(i, p)| context.risk[..i].contains(p))
+    {
+        return Err(invalid("duplicate or excess hybrid directions"));
+    }
+    for (parameter, policy) in [
+        (
+            HybridDeliveryRiskParameter::PrimaryPendingRecovery,
+            delivery,
+        ),
+        (
+            HybridDeliveryRiskParameter::HPendingRecovery,
+            match context.kind {
+                HybridKind::Ah(c) => c.h_delivery,
+                _ => delivery,
+            },
+        ),
+    ] {
+        if context.risk.contains(&parameter)
+            && !matches!(
+                policy.default_settlement,
+                PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(_)
+            )
+        {
+            return Err(invalid(
+                "hybrid pending recovery direction requires cash-recovery policy",
+            ));
+        }
+        validate_delivery_policy(c, policy)?;
+    }
+    let cfg = JumpAfvPideConfig {
+        afv: AfvPdeConfig {
+            spot_nodes: context.cfg.primary_nodes,
+            time_steps: context.cfg.time_steps,
+            log_half_width: context.cfg.primary_log_half_width,
+            max_working_cells: context.cfg.max_working_cells,
+            future_trigger_mode: context.cfg.future_trigger_mode,
+            smoothing_width: context.cfg.smoothing_width,
+            ..Default::default()
+        },
+        risk: RiskRequest {
+            include_greeks: false,
+            ..Default::default()
+        },
+        diagnostics: DiagnosticsRequest {
+            include_convergence: false,
+            ..Default::default()
+        },
+        max_legal_states: context.cfg.max_legal_states,
+        max_jump_work: context.cfg.max_transport_work,
+        ..Default::default()
+    };
+    let result = delivery_engine_full(
+        c,
+        m,
+        None,
+        &cfg,
+        delivery,
+        clauses,
+        &[],
+        context.spreads(),
+        None,
+        Some(context),
+    )?;
+    let price = context.root(m, &result.value);
+    let cash = context.root(m, &result.cash);
+    let request = CbPricingRequest {
+        risk: cfg.risk,
+        diagnostics: cfg.diagnostics,
+        ..Default::default()
+    };
+    let mut valuation = price_with_callback(c, m, &request, &|c, _, d| {
+        let mut components = delivery_components(c, d, &result);
+        components.0 = price.val;
+        components.1 = cash.val;
+        components.2 = price.val - cash.val;
+        components.3.capability.mode =
+            "two-factor delivery transport with common-default domestic measure".into();
+        Ok(components)
+    })?;
+    use HybridDeliveryRiskParameter::*;
+    for (p, field) in [
+        (PrimarySpot, &mut valuation.greeks.delta),
+        (PrimaryVolatility, &mut valuation.greeks.vega),
+        (DomesticParallelRate, &mut valuation.greeks.rho),
+        (ParallelHazard, &mut valuation.greeks.cs01),
+    ] {
+        if let Some(j) = context.risk.iter().position(|q| *q == p) {
+            *field = price.d[j];
+        }
+    }
+    Ok(HybridDeliveryTangentReport {
+        valuation,
+        parameters: context.risk.to_vec(),
+        price_tangents: price.d[..context.risk.len()].to_vec(),
+        cash_component_tangents: cash.d[..context.risk.len()].to_vec(),
+        derivative_status: vec![
+            if result.kink || context.kink.get() {
+                DeliveryDerivativeStatus::InterpolationKnot
+            } else {
+                DeliveryDerivativeStatus::SmoothBranch
+            };
+            context.risk.len()
+        ],
+        legal_states: result.states,
+        primal_rollbacks: result.rollbacks,
+        transport_steps: context.steps.get(),
+        peak_working_cells: context.peak.get(),
+    })
+}
+pub fn price_cross_currency_ccb_with_delivery_and_tangents(
+    c: &ResolvedConvertibleBond,
+    m: &ConvertibleMarketSnapshot,
+    config: &CrossCurrencyDeliveryConfig<'_>,
+    delivery: &ConversionDeliveryPolicy,
+    clauses: &DeliveryClauseConfig,
+    risk: &HybridDeliveryTangentRequest<'_>,
+) -> Result<HybridDeliveryTangentReport, CbPricingError> {
+    validate_hybrid_numerics(config.numerics)?;
+    validate_curve(config.foreign_discount_curve, m.valuation_date)?;
+    validate_hybrid_schedule(c, config.schedule, clauses)?;
+    if !positive(config.fx_spot_dom_per_for)
+        || !positive(config.conversion_fx_dom_per_for)
+        || !nonnegative(config.fx_volatility)
+        || !config.equity_fx_correlation.is_finite()
+        || config.equity_fx_correlation.abs() > 1.0
+        || matches!(config.fx_settlement,DeliveryFxSettlement::ContractualFixed{domestic_per_foreign} if !positive(domestic_per_foreign))
+        || risk.parameters.iter().any(|p| {
+            matches!(
+                p,
+                HybridDeliveryRiskParameter::HSpot
+                    | HybridDeliveryRiskParameter::HVolatility
+                    | HybridDeliveryRiskParameter::AhCorrelation
+                    | HybridDeliveryRiskParameter::AFxCorrelation
+                    | HybridDeliveryRiskParameter::HFxCorrelation
+                    | HybridDeliveryRiskParameter::HCarry
+                    | HybridDeliveryRiskParameter::HPendingRecovery
+                    | HybridDeliveryRiskParameter::HDeliveryBorrow
+            )
+        })
+    {
+        return Err(invalid("invalid cross-currency delivery inputs/directions"));
+    }
+    let context = HybridContext {
+        kind: HybridKind::Cross(config),
+        primary_root: m.spot,
+        cfg: config.numerics,
+        risk: risk.parameters,
+        axes: [
+            hybrid_axis(
+                m.spot,
+                config.numerics.primary_nodes,
+                config.numerics.primary_log_half_width,
+            )?,
+            hybrid_axis(
+                config.fx_spot_dom_per_for,
+                config.numerics.secondary_nodes,
+                config.numerics.secondary_log_half_width,
+            )?,
+        ],
+        kink: std::cell::Cell::new(false),
+        work: std::cell::Cell::new(0),
+        steps: std::cell::Cell::new(0),
+        peak: std::cell::Cell::new(0),
+        recovery_base: c.spec.spec.default_terms.recovery_rate,
+        supported_credit: c.spec.spec.credit_support.secured
+            || c.spec.spec.credit_support.guarantor.is_some(),
+        homogeneous: c.spec.spec.coupons.is_empty()
+            && c.spec.spec.corporate_actions.is_empty()
+            && c.spec.spec.issuer_calls.is_empty()
+            && c.spec.spec.holder_puts.is_empty()
+            && c.spec.spec.resets.is_empty()
+            && c.state.conversion_ratio.fract() == 0.0
+            && c.spec.spec.conversion.window_start >= c.spec.spec.maturity_date
+            && c.spec.spec.conversion.mandatory_conversion_date == Some(c.spec.spec.maturity_date),
+        bases: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+    };
+    hybrid_report(c, m, &context, delivery, clauses)
+}
+pub fn price_ah_dual_listed_cb_with_delivery_and_tangents(
+    c: &ResolvedConvertibleBond,
+    m: &ConvertibleMarketSnapshot,
+    config: &AhDeliveryConfig<'_>,
+    clauses: &DeliveryClauseConfig,
+    risk: &HybridDeliveryTangentRequest<'_>,
+) -> Result<HybridDeliveryTangentReport, CbPricingError> {
+    validate_hybrid_numerics(config.numerics)?;
+    validate_curve(config.hkd_discount_curve, m.valuation_date)?;
+    validate_hybrid_schedule(c, config.a_schedule, clauses)?;
+    if config.choice != AhDualConversionChoice::AOnly {
+        validate_hybrid_schedule(c, config.h_schedule, clauses)?;
+    }
+    let r = &config.correlations;
+    for i in 0..3 {
+        for j in 0..3 {
+            if !r[i][j].is_finite()
+                || r[i][j].abs() > 1.0
+                || (r[i][j] - r[j][i]).abs() > 1e-12
+                || (i == j && r[i][j] != 1.0)
+            {
+                return Err(invalid(
+                    "A/H/FX matrix must be symmetric with unit diagonal",
+                ));
+            }
+        }
+    }
+    let determinant = 1.0 + 2.0 * r[0][1] * r[0][2] * r[1][2]
+        - r[0][1].powi(2)
+        - r[0][2].powi(2)
+        - r[1][2].powi(2);
+    if determinant < -1e-12 {
+        return Err(invalid("A/H/FX correlation matrix is not PSD"));
+    }
+    let mut proxy = m.clone();
+    proxy.borrow_curve = Some(config.h_carry_curve.clone());
+    proxy.validate()?;
+    if !positive(config.h_spot_hkd)
+        || !positive(config.fx_spot_cny_per_hkd)
+        || !nonnegative(config.h_volatility)
+        || !nonnegative(config.fx_volatility)
+        || !config.h_delivery_borrow.is_finite()
+        || config.h_conversion_terms.is_empty()
+        || config.h_conversion_terms[0].effective_date > c.valuation_date
+        || config
+            .h_conversion_terms
+            .windows(2)
+            .any(|w| w[0].effective_date >= w[1].effective_date)
+        || config
+            .h_conversion_terms
+            .iter()
+            .any(|t| !positive(t.shares_per_unit) || !nonnegative(t.fixed_domestic_cash_per_unit))
+        || matches!(config.h_fx_settlement,DeliveryFxSettlement::ContractualFixed{domestic_per_foreign} if !positive(domestic_per_foreign))
+        || risk
+            .parameters
+            .contains(&HybridDeliveryRiskParameter::EquityFxCorrelation)
+    {
+        return Err(invalid("invalid A/H delivery inputs/directions"));
+    }
+    // Prescribed H terms are a separate schedule. Raw-H cash actions cannot be
+    // recovered from (A,H*X), nor can mixed fixed/floating H settlement rules.
+    for action in config.h_corporate_actions {
+        action.validate()?;
+        let homogeneous = matches!(
+            action,
+            CorporateAction::BonusOrSplit { .. } | CorporateAction::CapitalReduction { .. }
+        ) || matches!(action,CorporateAction::EquityDistribution{cash_dividend_per_share, new_share_rate,..} if *cash_dividend_per_share==0.0 && *new_share_rate==0.0);
+        if !homogeneous
+            && !(matches!(
+                config.h_fx_settlement,
+                DeliveryFxSettlement::ContractualFixed { .. }
+            ) && matches!(action, CorporateAction::Dividend { .. }))
+        {
+            return Err(CbPricingError::UnsupportedClause("H action is not Markov in the admitted 2D state (fixed-HKD dividends require raw H)".into()));
+        }
+    }
+    let fixed = matches!(
+        config.h_fx_settlement,
+        DeliveryFxSettlement::ContractualFixed { .. }
+    );
+    let root = config.h_spot_hkd
+        * if fixed {
+            1.0
+        } else {
+            config.fx_spot_cny_per_hkd
+        };
+    let context = HybridContext {
+        kind: HybridKind::Ah(config),
+        primary_root: m.spot,
+        cfg: config.numerics,
+        risk: risk.parameters,
+        axes: [
+            hybrid_axis(
+                m.spot,
+                config.numerics.primary_nodes,
+                config.numerics.primary_log_half_width,
+            )?,
+            hybrid_axis(
+                root,
+                config.numerics.secondary_nodes,
+                config.numerics.secondary_log_half_width,
+            )?,
+        ],
+        kink: std::cell::Cell::new(determinant.abs() < 1e-12),
+        work: std::cell::Cell::new(0),
+        steps: std::cell::Cell::new(0),
+        peak: std::cell::Cell::new(0),
+        recovery_base: c.spec.spec.default_terms.recovery_rate,
+        supported_credit: c.spec.spec.credit_support.secured
+            || c.spec.spec.credit_support.guarantor.is_some(),
+        homogeneous: config
+            .h_conversion_terms
+            .iter()
+            .all(|t| t.fixed_domestic_cash_per_unit == 0.0)
+            && config.h_corporate_actions.is_empty()
+            && c.spec.spec.coupons.is_empty()
+            && c.spec.spec.corporate_actions.is_empty()
+            && c.spec.spec.issuer_calls.is_empty()
+            && c.spec.spec.holder_puts.is_empty()
+            && c.spec.spec.resets.is_empty()
+            && c.state.conversion_ratio.fract() == 0.0
+            && c.spec.spec.conversion.window_start >= c.spec.spec.maturity_date
+            && c.spec.spec.conversion.mandatory_conversion_date == Some(c.spec.spec.maturity_date),
+        bases: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+    };
+    hybrid_report(c, m, &context, config.a_delivery, clauses)
 }

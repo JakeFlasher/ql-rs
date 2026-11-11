@@ -170,6 +170,7 @@ pub struct DeskWorkstation {
     /// A small vector keeps iteration deterministic and avoids hash overhead.
     pub(super) scenario_frame_cache: Vec<ScenarioFrameCacheEntry>,
     convertible_desk_snapshot: Option<ConvertibleDeskSnapshot>,
+    convertible_predeal_snapshot: Option<crate::scenario::ConvertiblePreDealDeskSnapshot>,
     convertible_margin_risk:
         Option<std::sync::Arc<ql_portfolio::ConvertibleNettingSetMarginRiskReport>>,
     convertible_snapshot_market: Option<MarketSnapshot>,
@@ -285,6 +286,7 @@ impl DeskWorkstation {
             chart_cache: RefCell::new(Vec::new()),
             scenario_frame_cache: Vec::new(),
             convertible_desk_snapshot: None,
+            convertible_predeal_snapshot: None,
             convertible_margin_risk: None,
             convertible_snapshot_market: None,
             convertible_snapshot_base_market: None,
@@ -311,6 +313,7 @@ impl DeskWorkstation {
         if self.scenario != scenario {
             self.convertible_desk_snapshot = None;
             self.convertible_margin_risk = None;
+            self.convertible_predeal_snapshot = None;
             self.convertible_snapshot_market = None;
             self.convertible_snapshot_base_market = None;
         }
@@ -327,6 +330,7 @@ impl DeskWorkstation {
         self.convertible_snapshot_market = Some(market);
         self.convertible_snapshot_base_market = Some(self.base_market.clone());
         self.convertible_margin_risk = None;
+        self.convertible_predeal_snapshot = None;
         self.convertible_desk_snapshot = Some(snapshot);
     }
 
@@ -362,6 +366,36 @@ impl DeskWorkstation {
         self.try_install_convertible_desk_snapshot(wrapped.snapshot)?;
         self.convertible_margin_risk = Some(wrapped.margin_risk);
         Ok(())
+    }
+
+    pub fn try_install_convertible_predeal_snapshot(
+        &mut self,
+        snapshot: crate::scenario::ConvertiblePreDealDeskSnapshot,
+    ) -> Result<(), &'static str> {
+        snapshot.validate()?;
+        if snapshot.desks.iter().any(|d| {
+            d.snapshot.as_of != self.scenario_market().ref_date
+                || d.snapshot.scenario != self.scenario
+        }) {
+            return Err("pre-deal date/scenario differs from live market");
+        }
+        self.try_install_convertible_netting_margin_snapshot(snapshot.desks[0].clone())?;
+        self.convertible_predeal_snapshot = Some(snapshot);
+        Ok(())
+    }
+
+    pub fn convertible_predeal_snapshot(
+        &self,
+    ) -> Option<&crate::scenario::ConvertiblePreDealDeskSnapshot> {
+        self.convertible_desk_snapshot()?;
+        if self
+            .convertible_snapshot_market
+            .as_ref()
+            .is_none_or(|bound| !ql_portfolio::same_market_snapshot(bound, &self.scenario_market()))
+        {
+            return None;
+        }
+        self.convertible_predeal_snapshot.as_ref()
     }
 
     pub fn convertible_netting_margin_snapshot(
@@ -467,6 +501,7 @@ impl DeskWorkstation {
     pub fn invalidate_convertible_desk_snapshot(&mut self) {
         self.convertible_desk_snapshot = None;
         self.convertible_margin_risk = None;
+        self.convertible_predeal_snapshot = None;
         self.convertible_snapshot_market = None;
         self.convertible_snapshot_base_market = None;
     }
@@ -505,6 +540,13 @@ impl DeskWorkstation {
         &mut self,
         market: &MarketSnapshot,
     ) -> Option<ConvertibleDeskSnapshot> {
+        if self
+            .convertible_snapshot_market
+            .as_ref()
+            .is_some_and(|bound| !ql_portfolio::same_market_snapshot(bound, market))
+        {
+            self.convertible_predeal_snapshot = None;
+        }
         let stale = self
             .convertible_snapshot_market
             .as_ref()
