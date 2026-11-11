@@ -78,10 +78,10 @@ fn inlined_catalog_workloads_have_finite_ad_fd_partials() {
 fn all_benchmark_suites_have_numerical_parity() {
     let rows = ql_benches::run_all_benchmark_suites_with_config(0, 1);
     assert!(!rows.is_empty());
-    assert_eq!(rows.len(), 159);
+    assert_eq!(rows.len(), 160);
     assert_eq!(
         rows.last().unwrap().id,
-        "159_ccb_third_order_im_gamma_and_downgrade_csa_xva"
+        "160_ccb_multiequity_curvature_and_exact_compression"
     );
     for row in rows {
         assert!(row.parity_ok, "{} parity flag is false", row.id);
@@ -163,5 +163,47 @@ fn third_order_downgrade_primary_scale_five_timing() {
         let row = ql_benches::benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva(scale);
         assert!(row.parity_ok);
         eprintln!("159 scale {scale}: {}x", row.speedup);
+    }
+}
+
+#[test]
+fn multiequity_compression_has_complete_bitwise_parity() {
+    let row = ql_benches::harness::with_config_override(0, 1, || {
+        ql_benches::benchmark_ccb_multiequity_curvature_and_exact_compression(1)
+    });
+    assert_eq!(
+        row.id,
+        "160_ccb_multiequity_curvature_and_exact_compression"
+    );
+    assert_eq!(row.category, "8");
+    assert!(row.parity_ok);
+    assert_eq!(
+        (row.max_abs_diff, row.parity_diff, row.parity_tol),
+        (0.0, 0.0, 0.0)
+    );
+}
+#[test]
+#[ignore = "controlled release timing, both real orders; does not publish"]
+fn multiequity_compression_primary_scale_five_timing() {
+    assert!(
+        !cfg!(debug_assertions),
+        "run this timing acceptance in release mode"
+    );
+    for reversed in [false, true] {
+        let row = ql_benches::benchmark_ccb_multiequity_curvature_and_exact_compression_ordered(
+            5, reversed,
+        );
+        assert!(row.parity_ok);
+        assert_eq!(
+            (row.max_abs_diff, row.parity_diff, row.parity_tol),
+            (0.0, 0.0, 0.0)
+        );
+        assert!(row.baseline_median_ns.is_finite() && row.baseline_median_ns > 0.0);
+        assert!(row.sota_median_ns.is_finite() && row.sota_median_ns > 0.0);
+        assert!(row.speedup >= 1.05, "hard timing floor missed: {row:?}");
+        assert!(
+            row.speedup >= 1.15,
+            "controlled primary target missed: {row:?}"
+        );
     }
 }

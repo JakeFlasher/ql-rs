@@ -2051,3 +2051,145 @@ fn w10_r2_f11_released_exchange_metadata_reconstructs_session_mask() {
         );
     }
 }
+
+#[test]
+fn w11_all_builtin_calendar_profiles_round_trip_every_date() {
+    let mut profiles = vec![
+        ChinaExchangeCalendar::sse_2024().unwrap(),
+        ChinaExchangeCalendar::szse_2024().unwrap(),
+        ChinaExchangeCalendar::sse_2026().unwrap(),
+        ChinaExchangeCalendar::szse_2026().unwrap(),
+        ChinaExchangeCalendar::sse_2012_2026().unwrap(),
+        ChinaExchangeCalendar::szse_2012_2026().unwrap(),
+        ChinaExchangeCalendar::sse_2005_2026().unwrap(),
+        ChinaExchangeCalendar::szse_2005_2026().unwrap(),
+        ChinaExchangeCalendar::sse_2005_2035().unwrap(),
+        ChinaExchangeCalendar::szse_2005_2035().unwrap(),
+    ];
+    for (id, mut calendar) in [
+        ("sse-2024", ChinaExchangeCalendar::sse_2024().unwrap()),
+        ("szse-2024", ChinaExchangeCalendar::szse_2024().unwrap()),
+    ] {
+        calendar.version.id = id.into();
+        profiles.push(calendar);
+    }
+    for venue in [Venue::Sse, Venue::Szse] {
+        for (start, end, policy) in [
+            (2024, 2026, CalendarHorizonPolicy::StrictReleasedOnly),
+            (
+                2026,
+                2030,
+                CalendarHorizonPolicy::ProvisionalWeekdayBeyondReleased { max_year: 2030 },
+            ),
+            (
+                2027,
+                2035,
+                CalendarHorizonPolicy::StatutoryProjectedHoliday { max_year: 2035 },
+            ),
+        ] {
+            profiles.push(ChinaExchangeCalendar::for_horizon(venue, start, end, policy).unwrap());
+        }
+    }
+    for calendar in profiles {
+        let copy = ChinaExchangeCalendar::from_version(calendar.version.clone()).unwrap();
+        let mut date = calendar.version.valid_from;
+        while date <= calendar.version.valid_to {
+            assert_eq!(
+                calendar.is_business_day(date),
+                copy.is_business_day(date),
+                "{} {date:?}",
+                calendar.version.id
+            );
+            date = date.add_days(1);
+        }
+        let mut bad = calendar.version;
+        bad.valid_from = bad.valid_from.add_days(1);
+        assert!(ChinaExchangeCalendar::from_version(bad).is_err());
+    }
+    let mut bad = ChinaExchangeCalendar::sse_2026().unwrap().version;
+    bad.venue = Venue::Szse;
+    assert!(ChinaExchangeCalendar::from_version(bad).is_err());
+}
+
+#[test]
+fn w11_trigger_distribution_validates_probability_and_discards_serialized_workspace() {
+    let rule = TriggerRule {
+        required_days: 1,
+        window_days: 1,
+        ..Default::default()
+    };
+    let initial = TriggerStateDistribution::new(TriggerStateSpace::new(rule, 2).unwrap());
+    for masses in [
+        serde_json::json!([-1.0, 2.0]),
+        serde_json::json!([0.0, 0.0]),
+        serde_json::json!([1.0]),
+        serde_json::json!([0.5, 0.50000001]),
+    ] {
+        let mut raw = serde_json::to_value(&initial).unwrap();
+        raw["masses"] = masses;
+        assert!(serde_json::from_value::<TriggerStateDistribution>(raw).is_err());
+    }
+    let mut raw = serde_json::to_value(&initial).unwrap();
+    raw["masses"] = serde_json::json!([0.25, 0.75]);
+    raw["scratch"] = serde_json::json!([900, -700, 400]);
+    let mut restored: TriggerStateDistribution = serde_json::from_value(raw).unwrap();
+    assert_eq!(
+        serde_json::to_value(&restored).unwrap()["scratch"],
+        serde_json::json!([0.0, 0.0])
+    );
+    assert_eq!(restored.active_probability(), 0.75);
+    restored.advance(0.25);
+    assert_eq!(restored.total_probability(), 1.0);
+    assert_eq!(restored.active_probability(), 0.25);
+}
+
+#[test]
+fn w11_non_json_distribution_decoder_rejects_nonfinite_mass() {
+    use serde::de::{
+        IntoDeserializer, Visitor,
+        value::{Error, MapDeserializer, SeqDeserializer},
+    };
+    use serde::{Deserialize, Deserializer};
+    enum Field {
+        Space(serde_json::Value),
+        Masses(Vec<f64>),
+    }
+    impl<'de> IntoDeserializer<'de, Error> for Field {
+        type Deserializer = Self;
+        fn into_deserializer(self) -> Self {
+            self
+        }
+    }
+    impl<'de> Deserializer<'de> for Field {
+        type Error = Error;
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+            match self {
+                Self::Space(s) => s
+                    .into_deserializer()
+                    .deserialize_any(visitor)
+                    .map_err(serde::de::Error::custom),
+                Self::Masses(m) => visitor.visit_seq(SeqDeserializer::new(m.into_iter())),
+            }
+        }
+        serde::forward_to_deserialize_any! {bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any}
+    }
+    let space = TriggerStateSpace::new(
+        TriggerRule {
+            required_days: 1,
+            window_days: 1,
+            ..Default::default()
+        },
+        2,
+    )
+    .unwrap();
+    for nonfinite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let raw = MapDeserializer::new(
+            vec![
+                ("space", Field::Space(serde_json::to_value(space).unwrap())),
+                ("masses", Field::Masses(vec![nonfinite, 1.0])),
+            ]
+            .into_iter(),
+        );
+        assert!(TriggerStateDistribution::deserialize(raw).is_err());
+    }
+}

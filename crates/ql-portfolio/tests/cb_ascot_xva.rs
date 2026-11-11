@@ -4798,7 +4798,53 @@ fn w10_credit_native_notice_shapley_compression_capacity_and_statuses() {
         scenario_weights: &weights,
         max_evaluations: 9,
     };
-    let solved = solve_convertible_portfolio_compression_and_unwind(&cache, &request).unwrap();
+    for budget in 1..9 {
+        w11_compression_parity(
+            &cache,
+            &ConvertibleCompressionRequest {
+                max_evaluations: budget,
+                ..request
+            },
+        )
+        .unwrap();
+    }
+    let unavailable = [ConvertibleStressLimit {
+        id: "gamma".into(),
+        scenario_id: "s0".into(),
+        netting_set_id: None,
+        metric: ConvertibleStressLimitMetric::SpotGammaTotalXva {
+            equity_id: "e".into(),
+        },
+        lower: Some(-1e6),
+        upper: Some(1e6),
+    }];
+    w11_compression_parity(
+        &cache,
+        &ConvertibleCompressionRequest {
+            limits: &unavailable,
+            ..request
+        },
+    )
+    .unwrap();
+    let wrong_time = [ConvertibleStressLimit {
+        id: "native".into(),
+        scenario_id: "s0".into(),
+        netting_set_id: None,
+        metric: ConvertibleStressLimitMetric::PostedIm { time: 0.5 },
+        lower: Some(0.0),
+        upper: None,
+    }];
+    assert!(
+        w11_compression_parity(
+            &cache,
+            &ConvertibleCompressionRequest {
+                limits: &wrong_time,
+                ..request
+            }
+        )
+        .is_err()
+    );
+    let solved = w11_compression_parity(&cache, &request).unwrap();
     assert_eq!(solved.status, HedgeSearchStatus::GlobalGridOptimum);
     assert_eq!(solved.evaluated_points, 9);
     assert_eq!(solved.feasible_points, 6);
@@ -4824,7 +4870,7 @@ fn w10_credit_native_notice_shapley_compression_capacity_and_statuses() {
         upper: None,
     }];
     for budget in [1, 9] {
-        let result = solve_convertible_portfolio_compression_and_unwind(
+        let result = w11_compression_parity(
             &cache,
             &ConvertibleCompressionRequest {
                 limits: &impossible,
@@ -5062,6 +5108,52 @@ fn w10_responsive_root_settlement_tape_is_bound_complete_and_atomic() {
         binding: &binding,
         paths: &paths,
     }];
+    let spot_risk = NettingXvaRiskConfig {
+        factors: vec![NettingXvaRiskFactor::LogSpot {
+            equity_id: "e".into(),
+        }],
+        scope: NettingXvaRiskScope::FrozenSurfacePathLaw,
+        include_trade_marginals: false,
+        include_removals: false,
+    };
+    let spot_base = owner.prepare_margin_cache(&margin, &spot_risk).unwrap();
+    assert!(
+        prepare_convertible_spot_block_cache(
+            &spot_base,
+            &ConvertibleSpotBlockPreparation {
+                equity_ids: ["e"],
+                settlement_cash: &tape
+            }
+        )
+        .is_err()
+    );
+    let mut spatial_paths = paths.clone();
+    for row in spatial_paths.iter_mut().flatten() {
+        row.parameter_tangents.clear();
+    }
+    let spatial_tape = [ConvertibleSettlementCashTape {
+        binding: &binding,
+        paths: &spatial_paths,
+    }];
+    let spot_cache = prepare_convertible_spot_block_cache(
+        &spot_base,
+        &ConvertibleSpotBlockPreparation {
+            equity_ids: ["e"],
+            settlement_cash: &spatial_tape,
+        },
+    )
+    .unwrap();
+    let spot_report = evaluate_convertible_spot_block(&spot_cache, &[]).unwrap();
+    close(spot_report.proposed.values.clean_value, 170.0, 1e-10);
+    close(spot_report.proposed.values.xva.im_funding_cost, 0.0, 1e-12);
+    close(
+        spot_report.proposed.gammas[0][0]
+            .derivative
+            .unwrap()
+            .clean_value,
+        0.0,
+        1e-12,
+    );
     let cache = prepare_convertible_xva_greek_cache_order3(
         &base,
         &ConvertibleGreekPreparationOrder3 {
@@ -5133,4 +5225,760 @@ fn w10_responsive_root_settlement_tape_is_bound_complete_and_atomic() {
         cache.report().values().clean_value
     );
     assert_eq!(base_surface.slices()[0].value.horizon_time(), 0.0);
+}
+
+fn w11_compression_parity(
+    cache: &ql_portfolio::PreparedConvertibleCreditStressCache<'_, '_>,
+    request: &ql_portfolio::ConvertibleCompressionRequest<'_>,
+) -> Result<ql_portfolio::ConvertibleCompressionReport, ql_portfolio::AscotXvaError> {
+    use ql_portfolio::*;
+    let reference = solve_convertible_portfolio_compression_and_unwind(cache, request);
+    let optimized = prepare_convertible_compression_grid(cache, request)
+        .and_then(|g| solve_convertible_compression_grid_exact(&g));
+    match (&reference, &optimized) {
+        (Ok(a), Ok(b)) => {
+            let normalize = |mut r: ConvertibleCompressionReport| {
+                assert_eq!(r.work.incumbent_queries, 0);
+                assert_eq!(r.work.new_outer_paths, 0);
+                assert_eq!(r.work.bumped_full_evaluations, 0);
+                r.work = Default::default();
+                if let Some(s) = &mut r.selected_stress {
+                    s.work = Default::default();
+                }
+                r
+            };
+            w11_assert_bits(&normalize(a.clone()), &normalize(b.clone()));
+            if let Some(selected) = &b.selected_stress {
+                let mut uncached =
+                    evaluate_convertible_credit_stress_attribution(cache, &b.selected_unwinds)
+                        .unwrap();
+                let mut selected = selected.clone();
+                uncached.work = Default::default();
+                selected.work = Default::default();
+                w11_assert_bits(&selected, &uncached);
+            }
+        }
+        _ => assert_eq!(reference, optimized),
+    }
+    reference
+}
+fn w11_assert_bits(a: &impl std::fmt::Debug, b: &impl std::fmt::Debug) {
+    // Derived Debug is lossless for these finite public reports and includes every
+    // field. Compare metadata verbatim and round-trip every numeric token to bits.
+    let (a, b) = (format!("{a:?}"), format!("{b:?}"));
+    assert!(
+        a == b,
+        "complete report metadata/numeric representation differs"
+    );
+    let split = |c: char| c.is_whitespace() || "[](),:{}".contains(c);
+    let a: Vec<_> = a.split(split).collect();
+    let b: Vec<_> = b.split(split).collect();
+    assert_eq!(a.len(), b.len());
+    for (a, b) in a.into_iter().zip(b) {
+        match (a.parse::<f64>(), b.parse::<f64>()) {
+            (Ok(a), Ok(b)) => assert_eq!(a.to_bits(), b.to_bits(), "{a} != {b}"),
+            _ => assert_eq!(a, b),
+        }
+    }
+}
+
+fn w11_spot_fixture(
+    spot: f64,
+    anchor: f64,
+    coefficients: [f64; 3],
+    times: &[f64],
+    dividend: f64,
+) -> (ccb::PreparedHybridCbModel, ccb::HybridCbChebyshevSurface) {
+    let (base, _) = w8_margin_fixture(100.0, 0.0, 0.0, false);
+    let mut spec = base.contract().spec.spec.clone();
+    spec.id = ccb::InstrumentId::new(format!("w11-{:x}", anchor.to_bits())).unwrap();
+    spec.maturity_date = spec.issue_date.add_days(365);
+    spec.conversion.window_start = spec.maturity_date;
+    spec.conversion.window_end = spec.maturity_date;
+    let c = ccb::resolve_contract(
+        spec.validate().unwrap(),
+        &base.contract().calendar,
+        base.contract().valuation_date,
+        None,
+    )
+    .unwrap();
+    let mut market = base.market().clone();
+    market.spot = spot;
+    market.equity_surface.as_mut().unwrap().spot = spot;
+    if dividend != 0.0 {
+        market.dividends = vec![ccb::DiscreteDividend {
+            date: c.valuation_date.add_days(73),
+            amount: dividend,
+        }];
+    }
+    let cfg = ccb::LsmcConfig {
+        num_paths: 256,
+        steps_per_year: 10,
+        basis_degree: 2,
+        antithetic_control_variate: true,
+        ..Default::default()
+    };
+    let p = ccb::prepare_hybrid_cb_model(&c, &market, base.model(), &cfg).unwrap();
+    let mut s = ccb::fit_hybrid_cb_chebyshev_surface(
+        &p,
+        &ccb::HybridCbSurfaceRequest {
+            config: cfg,
+            horizons: times
+                .iter()
+                .copied()
+                .map(|t| ccb::HybridCbHorizonRequest {
+                    horizon_time: t,
+                    bounds: [
+                        (
+                            (spot - if t >= 0.2 { dividend } else { 0.0 }).ln(),
+                            (spot - if t >= 0.2 { dividend } else { 0.0 }).ln(),
+                        ),
+                        (0.0, 0.0),
+                        (0.0, 0.0),
+                    ],
+                    degrees: [0; 3],
+                })
+                .collect(),
+        },
+    )
+    .unwrap();
+    for &time in &times[..times.len() - 1] {
+        let key = s
+            .slices()
+            .iter()
+            .find(|s| s.value.horizon_time() == time)
+            .unwrap()
+            .value
+            .event_state_key()
+            .clone();
+        let bounds = [
+            (anchor.ln() - 0.5, anchor.ln() + 0.5),
+            (-0.1, 0.1),
+            (-0.5, 0.5),
+        ];
+        let value = ccb::fit_hybrid_cb_chebyshev_slice_3d(
+            time,
+            key.clone(),
+            bounds,
+            [3, 1, 1],
+            |x, _, _| {
+                let x = x - anchor.ln();
+                100.0 + coefficients[0] * x + coefficients[1] * x * x + coefficients[2] * x * x * x
+            },
+        )
+        .unwrap();
+        let floor =
+            ccb::fit_hybrid_cb_chebyshev_slice_3d(time, key, bounds, [1; 3], |_, _, _| 90.0)
+                .unwrap();
+        s = s.with_local_risk_patch(&p, value, floor).unwrap();
+    }
+    (p, s)
+}
+
+#[test]
+fn w11_two_equity_spot_hessian_analytic_bumps_and_single_lane_bits() {
+    use ql_portfolio::*;
+    let times = [0.0, 1.0];
+    let factors = netting_factors(&[("i", "e"), ("j", "a")]);
+    let mut cfg = netting_config(&times, &factors);
+    cfg.domain_policy = HybridAscotDomainPolicy::Reject;
+    cfg.conditional_lsmc.steps_per_year = 10;
+    let mapping = [
+        ConvertibleImFactor::EquityLogSpot("e".into()),
+        ConvertibleImFactor::EquityLogSpot("a".into()),
+    ];
+    let model = ccb::CheckedSensitivityImModel::new(
+        (0..2)
+            .map(|i| ccb::SensitivityImFactor {
+                id: i.to_string(),
+                risk_weight: 0.1,
+                concentration_threshold: None,
+            })
+            .collect(),
+        &[vec![1.0, 0.0], vec![0.0, 1.0]],
+    )
+    .unwrap();
+    let mut margin = w8_margin_config(&model, &mapping, &times[..1], 1.0);
+    margin.received.multiplier = 0.0;
+    let risk = NettingXvaRiskConfig {
+        factors: vec![
+            NettingXvaRiskFactor::LogSpot {
+                equity_id: "e".into(),
+            },
+            NettingXvaRiskFactor::LogSpot {
+                equity_id: "a".into(),
+            },
+        ],
+        scope: NettingXvaRiskScope::FrozenSurfacePathLaw,
+        include_trade_marginals: false,
+        include_removals: false,
+    };
+    let (p1, s1) = w11_spot_fixture(100.0, 100.0, [3.0, 2.0, 1.0], &times, 0.0);
+    let (p2, s2) = w11_spot_fixture(200.0, 200.0, [4.0, 2.5, 2.0], &times, 0.0);
+    fn trade<'a>(
+        id: &'a str,
+        e: &'a str,
+        i: &'a str,
+        p: &'a ccb::PreparedHybridCbModel,
+        s: &'a ccb::HybridCbChebyshevSurface,
+    ) -> ConvertibleNettingSetTradeSpec<'a> {
+        ConvertibleNettingSetTradeSpec {
+            trade_id: id,
+            equity_id: e,
+            issuer_id: i,
+            signed_face_notional: 100.0,
+            prepared: p,
+            surface: s,
+            payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+        }
+    }
+    let trades = [
+        trade("one", "e", "i", &p1, &s1),
+        trade("two", "a", "j", &p2, &s2),
+    ];
+    let owner = prepare_convertible_netting_set_xva(&trades, &cfg).unwrap();
+    let base = owner.prepare_margin_cache(&margin, &risk).unwrap();
+    let cache = prepare_convertible_spot_block_cache(
+        &base,
+        &ConvertibleSpotBlockPreparation {
+            equity_ids: ["e", "a"],
+            settlement_cash: &[],
+        },
+    )
+    .unwrap();
+    let r = evaluate_convertible_spot_block(&cache, &[]).unwrap();
+    for (i, j, expected) in [
+        (0, 0, 5.612149461505202e-7),
+        (0, 1, -1.6587633876370058e-7),
+        (1, 0, -1.6587633876370058e-7),
+        (1, 1, 3.196575278258813e-7),
+    ] {
+        let channel = &r.proposed.gammas[i][j];
+        assert_eq!(channel.status, RiskChannelStatus::Smooth);
+        close(
+            channel.derivative.unwrap().xva.im_funding_cost,
+            expected,
+            1e-16,
+        );
+    }
+    w11_assert_bits(&r.proposed.gammas[0][1], &r.proposed.gammas[1][0]);
+    let scalar = |spots: [f64; 2]| {
+        let (p, s) = w11_spot_fixture(spots[0], 100.0, [3.0, 2.0, 1.0], &times, 0.0);
+        let (q, t) = w11_spot_fixture(spots[1], 200.0, [4.0, 2.5, 2.0], &times, 0.0);
+        evaluate_convertible_netting_set_xva_with_mva_kva(
+            &[
+                trade("one", "e", "i", &p, &s),
+                trade("two", "a", "j", &q, &t),
+            ],
+            &cfg,
+            &margin,
+            &NettingXvaRiskConfig {
+                factors: vec![],
+                ..risk.clone()
+            },
+        )
+        .unwrap()
+        .mva
+    };
+    let mut errors = Vec::new();
+    for h in [0.4, 0.2, 0.1] {
+        let cross = (scalar([100.0 + h, 200.0 + h])
+            - scalar([100.0 + h, 200.0 - h])
+            - scalar([100.0 - h, 200.0 + h])
+            + scalar([100.0 - h, 200.0 - h]))
+            / (4.0 * h * h);
+        errors.push((cross + 1.6587633876370058e-7).abs());
+    }
+    assert!(errors[2] < errors[0] && errors[2] < 2e-12, "{errors:?}");
+    // The one-lane path must preserve W10 subtraction/division/reduction ordering.
+    let one_risk = NettingXvaRiskConfig {
+        factors: vec![risk.factors[0].clone()],
+        ..risk.clone()
+    };
+    let base = owner.prepare_margin_cache(&margin, &one_risk).unwrap();
+    let block = prepare_convertible_spot_block_cache(
+        &base,
+        &ConvertibleSpotBlockPreparation {
+            equity_ids: ["e"],
+            settlement_cash: &[],
+        },
+    )
+    .unwrap();
+    let old = prepare_convertible_xva_greek_cache_order3(
+        &base,
+        &ConvertibleGreekPreparationOrder3 {
+            first_order: ConvertibleGreekPreparation {
+                equity_id: "e",
+                issuer_id: "i",
+                scope: ConvertibleGreekScope::FrozenSurrogatePathLaw,
+                responses: &[],
+            },
+            settlement_cash: &[],
+        },
+    )
+    .unwrap();
+    let candidate = prepare_incremental_convertible_trade_order3(
+        &old,
+        &IncrementalConvertibleCandidateSpec {
+            trade: ConvertibleNettingSetTradeSpec {
+                trade_id: "new",
+                ..trades[0].clone()
+            },
+            ascot_risk_patches: &[],
+            parameter_responses: &[],
+        },
+        &[],
+    )
+    .unwrap();
+    for face in [0.0, 25.0, 100.0] {
+        let r = evaluate_convertible_spot_block(
+            &block,
+            &[ConvertibleUnwindInstruction {
+                netting_set_id: "csa".into(),
+                trade_id: "one".into(),
+                signed_face_removed: face,
+                settlement_cash: face,
+            }],
+        )
+        .unwrap();
+        let old = evaluate_incremental_convertible_trade_xva_order3(&old, &candidate, -face, &[])
+            .unwrap();
+        w11_assert_bits(&r.proposed.values, &old.greeks.quote.augmented);
+        w11_assert_bits(&r.incremental.values, &old.greeks.quote.incremental);
+        w11_assert_bits(&r.incremental.deltas[0], &old.greeks.delta_s0);
+        w11_assert_bits(&r.incremental.gammas[0][0], &old.greeks.gamma_s0);
+        w11_assert_bits(&r.gamma_standard_errors[0][0], &old.gamma_standard_error);
+    }
+    assert!(
+        prepare_convertible_spot_block_cache(
+            &base,
+            &ConvertibleSpotBlockPreparation {
+                equity_ids: ["unknown"],
+                settlement_cash: &[]
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        prepare_convertible_spot_block_cache(
+            &base,
+            &ConvertibleSpotBlockPreparation {
+                equity_ids: ["e", "e"],
+                settlement_cash: &[]
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        prepare_convertible_spot_block_cache(
+            &base,
+            &ConvertibleSpotBlockPreparation {
+                equity_ids: [],
+                settlement_cash: &[]
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        prepare_convertible_spot_block_cache(
+            &base,
+            &ConvertibleSpotBlockPreparation {
+                equity_ids: ["e"; 9],
+                settlement_cash: &[]
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn w11_notice_native_day_counts_and_exact_face_conservation() {
+    use ql_portfolio::*;
+    let times = [0.0, 219.0 / 365.0, 1.0];
+    let (p, s) = w11_spot_fixture(100.0, 100.0, [3.0, 2.0, 1.0], &times, 0.0);
+    let f = netting_factors(&[("i", "e")]);
+    let mut cfg = netting_config(&times, &f);
+    cfg.domain_policy = HybridAscotDomainPolicy::Reject;
+    cfg.conditional_lsmc.steps_per_year = 10;
+    cfg.csa.vm_enabled = true;
+    cfg.csa.threshold_receive = 50.0;
+    let model = w8_im_model(None);
+    let mapping = w9_mapping();
+    let mut margin = w8_margin_config(&model, &mapping, &times[..2], 1.0);
+    margin.posted.multiplier = 0.0;
+    margin.received.multiplier = 0.0;
+    let trade = |id, face| ConvertibleNettingSetTradeSpec {
+        trade_id: id,
+        issuer_id: "i",
+        equity_id: "e",
+        signed_face_notional: face,
+        prepared: &p,
+        surface: &s,
+        payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+    };
+    let configs = [cfg];
+    let margins = [margin];
+    let observations = [73.0 / 365.0];
+    let drivers = [ConvertibleCreditDriver {
+        party: ConvertibleCreditParty::Counterparty("cp".into()),
+        grade_law: ConvertibleCreditGradeLaw::Constant(2),
+    }];
+    let ids: Vec<_> = (0..8).map(|i| format!("s{i}")).collect();
+    for lag in [
+        146.0 / 365.0,
+        146.0 / 365.0 + 1e-9,
+        146.0 / 365.0 - 1e-9,
+        147.0 / 365.0,
+    ] {
+        let steps = [ConvertibleCsaStepDown {
+            netting_set_id: "csa".into(),
+            receive: Some(ConvertibleCsaThresholdSchedule {
+                party: ConvertibleCreditParty::Counterparty("cp".into()),
+                notice_lag_years: lag,
+                stages: vec![ConvertibleCsaThresholdStage {
+                    trigger: ConvertibleCsaCreditTrigger::RatingAtOrWorse(2),
+                    threshold: 10.0,
+                }],
+            }),
+            post: None,
+        }];
+        let mut scenes: Vec<_> = (0..8)
+            .map(|i| ConvertibleCreditStressScenario {
+                scenario_id: &ids[i],
+                toggle_mask: i as u8,
+                observation_times: &observations,
+                netting_configs: &configs,
+                margin_terms: &margins,
+                credit_drivers: &drivers,
+                step_downs: if i & 2 != 0 { &steps } else { &[] },
+            })
+            .collect();
+        scenes.reverse();
+        let universe =
+            prepare_convertible_credit_stress_universe(&[vec![trade("one", 100.0)]], &scenes)
+                .unwrap();
+        let requests: Vec<_> = (0..8)
+            .map(|_| {
+                vec![ConvertibleGreekPreparationOrder3 {
+                    first_order: ConvertibleGreekPreparation {
+                        equity_id: "e",
+                        issuer_id: "i",
+                        scope: ConvertibleGreekScope::FrozenSurrogatePathLaw,
+                        responses: &[],
+                    },
+                    settlement_cash: &[],
+                }]
+            })
+            .collect();
+        let cache = prepare_convertible_credit_stress_cache(&universe, &requests).unwrap();
+        let r = evaluate_convertible_credit_stress_attribution(&cache, &[]).unwrap();
+        let on_call = lag <= 146.0 / 365.0;
+        assert_eq!(
+            r.scenarios[2].baseline_profiles[0].expected_receive_threshold,
+            vec![50.0, if on_call { 10.0 } else { 50.0 }, 10.0]
+        );
+        close(
+            r.scenarios[2].baseline.xva.cva,
+            if on_call {
+                3.6724037346927756
+            } else {
+                5.183635586365634
+            },
+            1e-12,
+        );
+    }
+    // Both exact-zero and genuine unit residual, independent of enumeration order.
+    for faces in [[10.0, 20.0, -30.0], [1e16, 1.0, -1e16]] {
+        let scenes: Vec<_> = (0..8)
+            .map(|i| ConvertibleCreditStressScenario {
+                scenario_id: &ids[i],
+                toggle_mask: i as u8,
+                observation_times: &[],
+                netting_configs: &configs,
+                margin_terms: &margins,
+                credit_drivers: &[],
+                step_downs: &[],
+            })
+            .collect();
+        let book: Vec<_> = faces
+            .iter()
+            .enumerate()
+            .map(|(i, &face)| trade(["a", "b", "c"][i], face))
+            .collect();
+        let universe = prepare_convertible_credit_stress_universe(&[book], &scenes).unwrap();
+        let requests: Vec<_> = (0..8)
+            .map(|_| {
+                vec![ConvertibleGreekPreparationOrder3 {
+                    first_order: ConvertibleGreekPreparation {
+                        equity_id: "e",
+                        issuer_id: "i",
+                        scope: ConvertibleGreekScope::FrozenSurrogatePathLaw,
+                        responses: &[],
+                    },
+                    settlement_cash: &[],
+                }]
+            })
+            .collect();
+        let cache = prepare_convertible_credit_stress_cache(&universe, &requests).unwrap();
+        let legs: Vec<_> = faces
+            .iter()
+            .enumerate()
+            .map(|(i, face)| ConvertibleCompressionLeg {
+                netting_set_id: "csa".into(),
+                trade_id: ["a", "b", "c"][i].into(),
+                face_per_lot: face.abs(),
+                max_removed_lots: 1,
+                cash_price_per_face: 1.0,
+                execution: Default::default(),
+            })
+            .collect();
+        let limit = [ConvertibleStressLimit {
+            id: "flat".into(),
+            scenario_id: "s0".into(),
+            netting_set_id: None,
+            metric: ConvertibleStressLimitMetric::GrossFace,
+            lower: None,
+            upper: Some(0.0),
+        }];
+        let weights = [("s0".into(), 1.0)];
+        for order in [
+            vec![0, 1, 2],
+            vec![0, 2, 1],
+            vec![1, 0, 2],
+            vec![1, 2, 0],
+            vec![2, 0, 1],
+            vec![2, 1, 0],
+        ] {
+            let groups = [ConvertibleCompressionGroup {
+                id: "exact".into(),
+                leg_indices: order,
+                preserve_net_claim: true,
+            }];
+            let r = w11_compression_parity(
+                &cache,
+                &ConvertibleCompressionRequest {
+                    legs: &legs,
+                    groups: &groups,
+                    limits: &limit,
+                    scenario_weights: &weights,
+                    max_evaluations: 8,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                r.status,
+                if faces[0] == 10.0 {
+                    HedgeSearchStatus::GlobalGridOptimum
+                } else {
+                    HedgeSearchStatus::InfeasibleGrid
+                }
+            );
+            if faces[0] == 10.0 {
+                assert_eq!(r.selected_removed_lots, Some(vec![1, 1, 1]));
+                r.validate().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn w11_dividend_spot_pullback_and_cached_remaining_book() {
+    use ql_portfolio::*;
+    let times = [0.0, 0.6, 1.0];
+    let (p, s) = w11_spot_fixture(100.0, 100.0, [3.0, 2.0, 1.0], &times, 10.0);
+    let f = netting_factors(&[("i", "e")]);
+    let mut cfg = netting_config(&times, &f);
+    cfg.conditional_lsmc.steps_per_year = 10;
+    cfg.csa.opening_vm_received = 7.0;
+    cfg.domain_policy = HybridAscotDomainPolicy::Reject;
+    let trade = ConvertibleNettingSetTradeSpec {
+        trade_id: "one",
+        issuer_id: "i",
+        equity_id: "e",
+        signed_face_notional: 100.0,
+        prepared: &p,
+        surface: &s,
+        payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+    };
+    let model = ccb::CheckedSensitivityImModel::new(
+        vec![ccb::SensitivityImFactor {
+            id: "e".into(),
+            risk_weight: 0.1,
+            concentration_threshold: None,
+        }],
+        &[vec![1.0]],
+    )
+    .unwrap();
+    let mapping = [ConvertibleImFactor::EquityLogSpot("e".into())];
+    let mut margin = w8_margin_config(&model, &mapping, &times[..2], 1.0);
+    margin.received.multiplier = 0.0;
+    let risk = NettingXvaRiskConfig {
+        factors: vec![NettingXvaRiskFactor::LogSpot {
+            equity_id: "e".into(),
+        }],
+        scope: NettingXvaRiskScope::FrozenSurfacePathLaw,
+        include_trade_marginals: false,
+        include_removals: false,
+    };
+    let owner = prepare_convertible_netting_set_xva(&[trade.clone()], &cfg).unwrap();
+    let base = owner.prepare_margin_cache(&margin, &risk).unwrap();
+    let cache = prepare_convertible_spot_block_cache(
+        &base,
+        &ConvertibleSpotBlockPreparation {
+            equity_ids: ["e"],
+            settlement_cash: &[],
+        },
+    )
+    .unwrap();
+    let r = evaluate_convertible_spot_block(&cache, &[]).unwrap();
+    let q = 0.9_f64.ln();
+    let j = 100.0 / 90.0;
+    let k = -1000.0 / (90.0 * 90.0);
+    let h = 4.0 + 6.0 * q;
+    let a0 = 0.02 * (-(-0.18_f64).exp_m1()) / 0.3;
+    let a1 = 0.02 * ((-0.18_f64).exp() - (-0.3_f64).exp()) / 0.3;
+    let expected = 0.1 * (a0 * (6.0 - 4.0) + a1 * (6.0 * j * j + h * k - h * j)) / 10000.0;
+    close(
+        r.proposed.gammas[0][0]
+            .derivative
+            .unwrap()
+            .xva
+            .im_funding_cost,
+        expected,
+        1e-16,
+    );
+    for face in [25.0, 100.0] {
+        let warm = evaluate_convertible_spot_block(
+            &cache,
+            &[ConvertibleUnwindInstruction {
+                netting_set_id: "csa".into(),
+                trade_id: "one".into(),
+                signed_face_removed: face,
+                settlement_cash: face,
+            }],
+        )
+        .unwrap();
+        let cold = prepare_convertible_netting_set_xva(
+            &[ConvertibleNettingSetTradeSpec {
+                signed_face_notional: 100.0 - face,
+                ..trade.clone()
+            }],
+            &cfg,
+        )
+        .unwrap();
+        let cold = cold.prepare_margin_cache(&margin, &risk).unwrap();
+        let cold = prepare_convertible_spot_block_cache(
+            &cold,
+            &ConvertibleSpotBlockPreparation {
+                equity_ids: ["e"],
+                settlement_cash: &[],
+            },
+        )
+        .unwrap();
+        let cold = evaluate_convertible_spot_block(&cold, &[]).unwrap();
+        for (a, b) in warm
+            .proposed
+            .values
+            .components()
+            .into_iter()
+            .zip(cold.proposed.values.components())
+        {
+            close(a, b, 1e-12);
+        }
+        for (a, b) in warm.proposed.gammas[0][0]
+            .derivative
+            .unwrap()
+            .components()
+            .into_iter()
+            .zip(cold.proposed.gammas[0][0].derivative.unwrap().components())
+        {
+            close(a, b, 1e-12);
+        }
+    }
+}
+
+#[test]
+fn w11_score_first_retains_losing_unrequested_gamma_overflow() {
+    use ql_portfolio::*;
+    let times = [0.0, 1.0];
+    let (p, s) = w11_spot_fixture(1e-160, 1e-160, [3.0, 2.0, 1.0], &times, 0.0);
+    let f = netting_factors(&[("i", "e")]);
+    let mut cfg = netting_config(&times, &f);
+    cfg.domain_policy = HybridAscotDomainPolicy::Reject;
+    cfg.conditional_lsmc.steps_per_year = 10;
+    let model = w8_im_model(None);
+    let mapping = w9_mapping();
+    let margin = w8_margin_config(&model, &mapping, &times[..1], 1.0);
+    let configs = [cfg];
+    let margins = [margin];
+    let ids: Vec<_> = (0..8).map(|i| format!("s{i}")).collect();
+    let scenes: Vec<_> = (0..8)
+        .map(|i| ConvertibleCreditStressScenario {
+            scenario_id: &ids[i],
+            toggle_mask: i as u8,
+            observation_times: &[],
+            netting_configs: &configs,
+            margin_terms: &margins,
+            credit_drivers: &[],
+            step_downs: &[],
+        })
+        .collect();
+    let book: Vec<_> = [("long", 100.0), ("short", -100.0)]
+        .into_iter()
+        .map(|(id, face)| ConvertibleNettingSetTradeSpec {
+            trade_id: id,
+            issuer_id: "i",
+            equity_id: "e",
+            signed_face_notional: face,
+            prepared: &p,
+            surface: &s,
+            payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+        })
+        .collect();
+    let universe = prepare_convertible_credit_stress_universe(&[book], &scenes).unwrap();
+    let requests: Vec<_> = (0..8)
+        .map(|_| {
+            vec![ConvertibleGreekPreparationOrder3 {
+                first_order: ConvertibleGreekPreparation {
+                    equity_id: "e",
+                    issuer_id: "i",
+                    scope: ConvertibleGreekScope::FrozenSurrogatePathLaw,
+                    responses: &[],
+                },
+                settlement_cash: &[],
+            }]
+        })
+        .collect();
+    let cache = prepare_convertible_credit_stress_cache(&universe, &requests).unwrap();
+    let legs = [ConvertibleCompressionLeg {
+        netting_set_id: "csa".into(),
+        trade_id: "long".into(),
+        face_per_lot: 50.0,
+        max_removed_lots: 1,
+        cash_price_per_face: 0.0,
+        execution: Default::default(),
+    }];
+    let limits = [ConvertibleStressLimit {
+        id: "impossible".into(),
+        scenario_id: "s0".into(),
+        netting_set_id: None,
+        metric: ConvertibleStressLimitMetric::GrossFace,
+        lower: None,
+        upper: Some(0.0),
+    }];
+    let weights = [("s0".into(), 1.0)];
+    let r = w11_compression_parity(
+        &cache,
+        &ConvertibleCompressionRequest {
+            legs: &legs,
+            groups: &[],
+            limits: &limits,
+            scenario_weights: &weights,
+            max_evaluations: 2,
+        },
+    );
+    assert_eq!(
+        r.unwrap_err(),
+        AscotXvaError::InvalidInput("invalid stress gamma")
+    );
 }

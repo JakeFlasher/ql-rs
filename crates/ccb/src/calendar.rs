@@ -104,15 +104,73 @@ pub enum CalendarHorizonPolicy {
 }
 
 impl ChinaExchangeCalendar {
-    fn released_exchange_profile(version: &CalendarVersion) -> bool {
-        matches!(version.venue, Venue::Sse | Venue::Szse)
-            && ["2024", "2026", "2012-2026", "2005-2026"]
-                .iter()
-                .any(|years| version.id == format!("CN-{}-{years}-v1", version.venue.code()))
-    }
-
     pub fn from_version(version: CalendarVersion) -> Result<Self, CbContractError> {
         version.validate()?;
+        // Built-in identifiers describe a full mask, not merely a holiday year.
+        let profile = if version.id.starts_with("CN-") {
+            let prefix = format!("CN-{}-", version.venue.code());
+            let years = version
+                .id
+                .strip_prefix(&prefix)
+                .and_then(|s| s.strip_suffix("-v1"));
+            match years {
+                Some("2024") => Some(Self::exchange_2024(version.venue)?),
+                Some("2026") => Some(Self::exchange_2026(version.venue)?),
+                Some("2012-2026") => Some(Self::exchange_2012_2026(version.venue)?),
+                Some("2005-2026") => Some(Self::exchange_2005_2026(version.venue)?),
+                _ => {
+                    return Err(CbContractError::Calendar(
+                        "unknown built-in calendar profile".into(),
+                    ));
+                }
+            }
+        } else if version.id.starts_with("cn-exchange-") {
+            let parts: Vec<_> = version.id.split('-').collect();
+            let start = parts.get(2).and_then(|s| s.parse::<i32>().ok());
+            let end = parts.get(3).and_then(|s| s.parse::<i32>().ok());
+            let (Some(start), Some(end)) = (start, end) else {
+                return Err(CbContractError::Calendar("invalid horizon profile".into()));
+            };
+            let policy = if version.id.ends_with("-released-v1") {
+                CalendarHorizonPolicy::StrictReleasedOnly
+            } else if version.id.ends_with("-provisional-weekday-v1") {
+                CalendarHorizonPolicy::ProvisionalWeekdayBeyondReleased { max_year: end }
+            } else if version.id.ends_with("-statutory-projected-v1") {
+                CalendarHorizonPolicy::StatutoryProjectedHoliday { max_year: end }
+            } else {
+                return Err(CbContractError::Calendar("unknown horizon profile".into()));
+            };
+            let built = Self::for_horizon(version.venue, start, end, policy)?;
+            if built.version.id != version.id {
+                return Err(CbContractError::Calendar(
+                    "inconsistent horizon profile".into(),
+                ));
+            }
+            Some(built)
+        } else if matches!(version.id.as_str(), "sse-2024" | "szse-2024") {
+            let venue = if version.id == "sse-2024" {
+                Venue::Sse
+            } else {
+                Venue::Szse
+            };
+            if version.venue != venue {
+                return Err(CbContractError::Calendar("calendar venue mismatch".into()));
+            }
+            Some(Self::exchange_2024(venue)?)
+        } else {
+            None
+        };
+        if let Some(mut built) = profile {
+            if built.version.valid_from != version.valid_from
+                || built.version.valid_to != version.valid_to
+            {
+                return Err(CbContractError::Calendar(
+                    "calendar profile range mismatch".into(),
+                ));
+            }
+            built.version = version;
+            return Ok(built);
+        }
         let session = TradingSession::default();
         session.validate()?;
         let mut mask =
@@ -125,7 +183,7 @@ impl ChinaExchangeCalendar {
             }
             // Released exchange profiles are reproducible; custom/raw versions
             // retain the historical civil-calendar makeup-workday convention.
-            if working_weekend(date, &version.venue) && !Self::released_exchange_profile(&version) {
+            if working_weekend(date, &version.venue) {
                 business = true;
             }
             mask.push(business);

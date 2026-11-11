@@ -215,11 +215,37 @@ impl<'de> Deserialize<'de> for TriggerStateSpace {
 
 /// Probability mass over a bounded trigger state space. The vector is
 /// allocated once and reused for every observation/date transition.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TriggerStateDistribution {
     pub space: TriggerStateSpace,
     masses: Vec<f64>,
     scratch: Vec<f64>,
+}
+
+impl<'de> Deserialize<'de> for TriggerStateDistribution {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            space: TriggerStateSpace,
+            masses: Vec<f64>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let sum: f64 = raw.masses.iter().sum();
+        if raw.masses.len() != raw.space.state_count
+            || raw.masses.iter().any(|x| !x.is_finite() || *x < 0.0)
+            || !sum.is_finite()
+            || (sum - 1.0).abs() > 1e-9
+        {
+            return Err(serde::de::Error::custom(
+                "invalid trigger probability distribution",
+            ));
+        }
+        Ok(Self {
+            space: raw.space,
+            scratch: vec![0.0; raw.masses.len()],
+            masses: raw.masses,
+        })
+    }
 }
 
 impl TriggerStateDistribution {

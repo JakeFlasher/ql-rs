@@ -1,5 +1,5 @@
 use crate::LevyModel;
-use ql_ad::Real;
+use ql_ad::{Dual, Dual2, Real};
 use ql_instruments::OptionType;
 use ql_vol::black_scholes_price;
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,7 +54,8 @@ impl<T: Real> LevyModel<T> for MertonJumpDiffusion<T> {
 fn poisson_expectation<T: Real>(
     mean: T,
     max_terms: usize,
-    payoff: impl Fn(usize) -> T,
+    tail_tolerance: f64,
+    payoff: impl Fn(usize) -> Result<T, &'static str>,
 ) -> Result<T, &'static str> {
     if !mean.val().is_finite() || mean.val() < 0.0 || mean.val() > (1_u64 << 52) as f64 {
         return Err("unrepresentable Poisson mean");
@@ -88,7 +89,7 @@ fn poisson_expectation<T: Real>(
         deviance * n - T::from_f64(0.5 * (std::f64::consts::TAU * n).ln() + correction)
     };
     let weight = log_weight.exp();
-    let mut sum = weight * payoff(mode);
+    let mut sum = weight * payoff(mode)?;
     let (mut lower, mut upper) = (mode, mode);
     let (mut w_lower, mut w_upper) = (weight, weight);
     let mut used = 1;
@@ -102,7 +103,7 @@ fn poisson_expectation<T: Real>(
             / (upper + 1) as f64
             / (1.0 - mean.val() / (upper + 2) as f64);
         // n=1,2 must be evaluated even at mean=0 to retain Dual2 intensity jets.
-        if lower_tail + upper_tail <= 2e-15 && upper >= 2 {
+        if lower_tail + upper_tail <= tail_tolerance && upper >= 2 {
             return Ok(sum);
         }
         if used == max_terms {
@@ -111,11 +112,11 @@ fn poisson_expectation<T: Real>(
         if lower_tail > upper_tail && upper >= 2 {
             w_lower *= T::from_f64(lower as f64) / mean;
             lower -= 1;
-            sum += w_lower * payoff(lower);
+            sum += w_lower * payoff(lower)?;
         } else {
             upper += 1;
             w_upper *= mean / upper as f64;
-            sum += w_upper * payoff(upper);
+            sum += w_upper * payoff(upper)?;
         }
         used += 1;
     }
@@ -161,6 +162,9 @@ impl<T: Real> MertonJumpDiffusion<T> {
             .expect("Merton series failed")
     }
 
+    /// Generic compatibility API: zero-variance ATM jets retain the legacy
+    /// diffusion-only convention. Use the concrete checked methods below for
+    /// jump-volatility activity detection or an explicitly declared right ray.
     #[allow(clippy::too_many_arguments)]
     pub fn try_merton_series_price(
         &self,
@@ -171,6 +175,36 @@ impl<T: Real> MertonJumpDiffusion<T> {
         expiry: T,
         kind: OptionType,
         max_terms: usize,
+    ) -> Result<T, &'static str> {
+        let sign = if kind.is_call() { 1.0 } else { -1.0 };
+        self.series_price_with_boundary(
+            spot,
+            strike,
+            rate,
+            div,
+            expiry,
+            kind,
+            max_terms,
+            2e-15,
+            |_, stock| {
+                let d = self.sigma * expiry.sqrt() * if stock { 0.5 } else { -0.5 };
+                Ok((d * sign).norm_cdf())
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn series_price_with_boundary(
+        &self,
+        spot: T,
+        strike: T,
+        rate: T,
+        div: T,
+        expiry: T,
+        kind: OptionType,
+        max_terms: usize,
+        tail_tolerance: f64,
+        boundary_probability: impl Fn(usize, bool) -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
         self.validate_martingale_domain()?;
         if [spot, strike, rate, div, expiry]
@@ -202,31 +236,292 @@ impl<T: Real> MertonJumpDiffusion<T> {
                 if log_mean.val() == 0.0
                     || (spot * (log_drift + self.mu_j * n as f64).exp()).val() == strike.val()
                 {
-                    // Fixed-forward ATM right diffusion vega, not a joint
-                    // spot/volatility Hessian. Keep both Poisson laws active.
-                    let d = self.sigma * expiry.sqrt() * if stock { 0.5 } else { -0.5 };
-                    (d * sign).norm_cdf()
+                    boundary_probability(n, stock)
                 } else if sign * log_mean.val() > 0.0 {
-                    T::one()
+                    Ok(T::one())
                 } else {
-                    T::zero()
+                    Ok(T::zero())
                 }
             } else {
                 let st = var.sqrt();
                 let d = log_mean / st + if stock { st } else { T::zero() };
-                (d * sign).norm_cdf()
+                Ok((d * sign).norm_cdf())
             }
         };
         // w_n exp((r_n-r)T) equals the stock-tilted weight. Summing the two
         // bounded CDF legs separately avoids 0*infinity in that adjustment.
-        let cash = poisson_expectation(mean, max_terms, |n| probability(n, false))?;
-        let stock = poisson_expectation(mean * jump_moment, max_terms, |n| probability(n, true))?;
+        let cash = poisson_expectation(mean, max_terms, tail_tolerance, |n| probability(n, false))?;
+        let stock = poisson_expectation(mean * jump_moment, max_terms, tail_tolerance, |n| {
+            probability(n, true)
+        })?;
         let price =
             (spot * (-div * expiry).exp() * stock - strike * (-rate * expiry).exp() * cash) * sign;
         if !price.val().is_finite() {
             return Err("non-finite Merton option price");
         }
         Ok(price)
+    }
+}
+
+fn merton_has_jet<const N: usize>(x: Dual2<N>, second_order: bool) -> bool {
+    x.d1.iter().any(|d| *d != 0.0) || (second_order && x.d2.iter().flatten().any(|d| *d != 0.0))
+}
+
+// One lane-aware adapter; both concrete AD APIs and the declared scalar ray
+// share the generic centered cash/stock Poisson expectations above.
+#[allow(clippy::too_many_arguments)]
+fn checked_merton_boundary<const N: usize>(
+    model: &MertonJumpDiffusion<Dual2<N>>,
+    spot: Dual2<N>,
+    strike: Dual2<N>,
+    rate: Dual2<N>,
+    div: Dual2<N>,
+    expiry: Dual2<N>,
+    kind: OptionType,
+    max_terms: usize,
+    second_order: bool,
+    ray: Option<[f64; 2]>,
+) -> Result<Dual2<N>, &'static str> {
+    let finite_jet = |x: Dual2<N>| {
+        x.d1.iter().all(|d| d.is_finite())
+            && (!second_order || x.d2.iter().flatten().all(|d| d.is_finite()))
+    };
+    if [
+        model.sigma,
+        model.delta_j,
+        model.mu_j,
+        model.lambda_j,
+        spot,
+        strike,
+        rate,
+        div,
+        expiry,
+    ]
+    .into_iter()
+    .any(|x| !finite_jet(x))
+    {
+        return Err("Merton requires finite derivative lanes");
+    }
+    for v in [model.sigma, model.delta_j] {
+        if v.val == 0.0 && v.d1.iter().any(|d| *d < 0.0) {
+            return Err("zero-volatility jets must point into the nonnegative right domain");
+        }
+    }
+    if expiry.val == 0.0
+        && (merton_has_jet(expiry, second_order)
+            || (spot.val == strike.val && merton_has_jet(spot - strike, second_order)))
+    {
+        return Err("zero-expiry Merton time/moneyness jets are not identified");
+    }
+    let sigma_active = merton_has_jet(model.sigma, second_order);
+    let delta_active = merton_has_jet(model.delta_j, second_order);
+    let sign = if kind.is_call() { 1.0 } else { -1.0 };
+    // Origin jet coefficients carry jump-count factors; retain a few more
+    // tail terms there without changing the interior/legacy stopping rule.
+    let tail_tolerance = if model.sigma.val == 0.0 && model.delta_j.val == 0.0 {
+        2e-18
+    } else {
+        2e-15
+    };
+    let result = model.series_price_with_boundary(
+        spot,
+        strike,
+        rate,
+        div,
+        expiry,
+        kind,
+        max_terms,
+        tail_tolerance,
+        |n, stock| {
+            if model.sigma.val == 0.0
+                && model.delta_j.val == 0.0
+                && sigma_active
+                && delta_active
+                && ray.is_none()
+            {
+                return Err(
+                    "joint sigma/delta jets at zero variance do not exist; declare a right ray",
+                );
+            }
+            // Remove only the zero jump-volatility activity from the base
+            // forward. Its compensator starts at order delta^2 and is handled
+            // below, not misclassified as an independent moneyness direction.
+            let base_delta = if model.delta_j.val == 0.0 {
+                Dual2::zero()
+            } else {
+                model.delta_j
+            };
+            let moment = (model.mu_j + base_delta * base_delta * 0.5).exp();
+            let drift =
+                (rate - div - model.lambda_j * (moment - 1.0)) * expiry + model.mu_j * n as f64;
+            if merton_has_jet(spot * drift.exp() - strike, second_order) {
+                return Err(
+                    "zero-variance Merton jets require fixed conditional forward moneyness",
+                );
+            }
+            let d = if let Some([sigma_dot, delta_dot]) = ray {
+                let speed = (expiry * (sigma_dot * sigma_dot)
+                    + Dual2::from_value(n as f64 * delta_dot * delta_dot))
+                .sqrt();
+                if speed.val == 0.0 {
+                    // n=0 on a pure jump-volatility ray: the compensator
+                    // moves the forward BELOW strike, not along a half hinge.
+                    return Ok(Dual2::from_value(if kind.is_call() { 0.0 } else { 1.0 }));
+                }
+                let h = if sigma_dot > 0.0 {
+                    model.sigma / sigma_dot
+                } else {
+                    model.delta_j / delta_dot
+                };
+                let shift = -(model.lambda_j * moment * expiry * (delta_dot * delta_dot)
+                    + expiry * (sigma_dot * sigma_dot))
+                    * 0.5;
+                h * (shift / speed + if stock { speed } else { Dual2::zero() })
+            } else if delta_active && model.sigma.val == 0.0 && !sigma_active {
+                if n == 0 {
+                    return Ok(Dual2::from_value(if kind.is_call() { 0.0 } else { 1.0 }));
+                }
+                let sqrt_n = (n as f64).sqrt();
+                model.delta_j
+                    * (-model.lambda_j * moment * expiry / (2.0 * sqrt_n)
+                        + if stock {
+                            Dual2::from_value(sqrt_n)
+                        } else {
+                            Dual2::zero()
+                        })
+            } else {
+                model.sigma * expiry.sqrt() * if stock { 0.5 } else { -0.5 }
+            };
+            Ok((d * sign).norm_cdf())
+        },
+    )?;
+    if !finite_jet(result) {
+        return Err("non-finite Merton option derivatives");
+    }
+    Ok(result)
+}
+
+impl<const N: usize> MertonJumpDiffusion<Dual2<N>> {
+    /// Checked fixed-conditional-forward right jets at zero variance. Supports
+    /// one active volatility component with other smooth parameter lanes;
+    /// rejects joint sigma/delta Hessians and independent moneyness kinks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_merton_series_price_dual2(
+        &self,
+        spot: Dual2<N>,
+        strike: Dual2<N>,
+        rate: Dual2<N>,
+        div: Dual2<N>,
+        expiry: Dual2<N>,
+        kind: OptionType,
+        max_terms: usize,
+    ) -> Result<Dual2<N>, &'static str> {
+        checked_merton_boundary(
+            self, spot, strike, rate, div, expiry, kind, max_terms, true, None,
+        )
+    }
+}
+
+impl<const N: usize> MertonJumpDiffusion<Dual<N>> {
+    /// First-order counterpart of [`MertonJumpDiffusion::try_merton_series_price_dual2`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_merton_series_price_dual(
+        &self,
+        spot: Dual<N>,
+        strike: Dual<N>,
+        rate: Dual<N>,
+        div: Dual<N>,
+        expiry: Dual<N>,
+        kind: OptionType,
+        max_terms: usize,
+    ) -> Result<Dual<N>, &'static str> {
+        let [
+            sigma,
+            lambda_j,
+            mu_j,
+            delta_j,
+            spot,
+            strike,
+            rate,
+            div,
+            expiry,
+        ] = [
+            self.sigma,
+            self.lambda_j,
+            self.mu_j,
+            self.delta_j,
+            spot,
+            strike,
+            rate,
+            div,
+            expiry,
+        ]
+        .map(|x| Dual2 {
+            val: x.val,
+            d1: x.d,
+            d2: [[0.0; N]; N],
+        });
+        let model = MertonJumpDiffusion {
+            sigma,
+            lambda_j,
+            mu_j,
+            delta_j,
+        };
+        let result = checked_merton_boundary(
+            &model, spot, strike, rate, div, expiry, kind, max_terms, false, None,
+        )?;
+        Ok(Dual {
+            val: result.val,
+            d: result.d1,
+        })
+    }
+}
+
+impl MertonJumpDiffusion<f64> {
+    /// Price and first/second RIGHT derivatives along the straight ray
+    /// (sigma, delta) = h * volatility_direction, h >= 0, at (0, 0).
+    /// This directional result is not a joint volatility gradient/Hessian.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_merton_series_price_right_ray(
+        &self,
+        spot: f64,
+        strike: f64,
+        rate: f64,
+        div: f64,
+        expiry: f64,
+        kind: OptionType,
+        max_terms: usize,
+        volatility_direction: [f64; 2],
+    ) -> Result<Dual2<1>, &'static str> {
+        if self.sigma != 0.0
+            || self.delta_j != 0.0
+            || volatility_direction
+                .iter()
+                .any(|d| !d.is_finite() || *d < 0.0)
+            || volatility_direction == [0.0; 2]
+        {
+            return Err(
+                "Merton right ray requires zero volatilities and a nonzero nonnegative direction",
+            );
+        }
+        let model = MertonJumpDiffusion {
+            sigma: Dual2::variable(0.0, 0) * volatility_direction[0],
+            delta_j: Dual2::variable(0.0, 0) * volatility_direction[1],
+            lambda_j: Dual2::from_value(self.lambda_j),
+            mu_j: Dual2::from_value(self.mu_j),
+        };
+        checked_merton_boundary(
+            &model,
+            Dual2::from_value(spot),
+            Dual2::from_value(strike),
+            Dual2::from_value(rate),
+            Dual2::from_value(div),
+            Dual2::from_value(expiry),
+            kind,
+            max_terms,
+            true,
+            Some(volatility_direction),
+        )
     }
 }
 

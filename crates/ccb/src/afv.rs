@@ -1991,22 +1991,33 @@ fn price_afv_pde_core(
                     && (matches!(event.kind, EventKind::Dividend) && event.cash_amount > 0.0
                         || continuation_action(&event.kind).is_some())
             }));
-    let core = if remaps_cash_boundary {
-        price_afv_pde_core_impl::<5, 5>
+    if remaps_cash_boundary {
+        price_afv_pde_core_impl::<5, 5>(
+            contract,
+            market,
+            config,
+            request,
+            custom_log_grid,
+            local_variance,
+            ift_output,
+            solve_count,
+            None,
+            None,
+        )
     } else {
-        price_afv_pde_core_impl::<5, 4>
-    };
-    core(
-        contract,
-        market,
-        config,
-        request,
-        custom_log_grid,
-        local_variance,
-        ift_output,
-        solve_count,
-        None,
-    )
+        price_afv_pde_core_impl::<5, 4>(
+            contract,
+            market,
+            config,
+            request,
+            custom_log_grid,
+            local_variance,
+            ift_output,
+            solve_count,
+            None,
+            None,
+        )
+    }
 }
 
 pub(crate) fn price_afv_with_jumps(
@@ -2026,7 +2037,245 @@ pub(crate) fn price_afv_with_jumps(
         None,
         &mut 0,
         Some(jumps),
+        None,
     )
+}
+
+struct AfvResetSlice<const N: usize, const B: usize> {
+    values: Vec<f64>,
+    cash: Vec<f64>,
+    dv: Vec<[f64; N]>,
+    db: Vec<[f64; B]>,
+}
+struct AfvResetTape<'a, const N: usize, const B: usize> {
+    contract: &'a ResolvedConvertibleBond,
+    layers: crate::lattice::LatticeResetLayers,
+    mask: std::cell::Cell<usize>,
+    slices: std::cell::RefCell<std::collections::BTreeMap<(usize, Date), AfvResetSlice<N, B>>>,
+}
+impl<const N: usize, const B: usize> AfvResetTape<'_, N, B> {
+    fn select(
+        &self,
+        date: Date,
+        spots: &[f64],
+        values: &mut [f64],
+        cash: &mut [f64],
+        mut tangents: Option<&mut ift::Tangents<N, B>>,
+        mode: FutureTriggerMode,
+        model: &ift::Model<'_, N>,
+    ) -> Result<(), CbPricingError> {
+        let events: Vec<_> = self
+            .contract
+            .events_on(date)
+            .iter()
+            .filter(|e| self.layers.resets.contains(&e.source_id))
+            .collect();
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mask = self.mask.get();
+        let strike = self.layers.terms(mask, date, true).0;
+        for (i, &spot) in spots.iter().enumerate() {
+            let mut distribution = vec![(mask, ift::Jet::<N>::from_value(1.0))];
+            for e in &events {
+                let EventKind::Reset {
+                    trigger: Some(rule),
+                    ..
+                } = &e.kind
+                else {
+                    continue;
+                };
+                let bit = 1
+                    << self
+                        .layers
+                        .resets
+                        .iter()
+                        .position(|id| *id == e.source_id)
+                        .unwrap();
+                if mask & bit != 0 {
+                    continue;
+                }
+                let owner = crate::resolve::clause_owner(self.contract, e)?;
+                let (elapsed, reset) =
+                    crate::resolve::trigger_observation_progress(self.contract, owner, rule, date)?;
+                let probability = if mode == FutureTriggerMode::FrozenTriggerStatus {
+                    ift::Jet::from_value(f64::from(crate::resolve::frozen_clause_active(
+                        self.contract,
+                        e,
+                    )?))
+                } else if rule.window_days == 1 {
+                    ift::Jet::from_value(f64::from(
+                        rule.qualifies(spot.max(f64::MIN_POSITIVE), strike),
+                    ))
+                } else if elapsed <= 1 {
+                    let slot = crate::resolve::clause_counter_slot(self.contract, owner)?;
+                    let counter = crate::resolve::owning_counter(self.contract, slot)?;
+                    let space = TriggerStateSpace::new(*rule, 1_048_576).map_err(|e| {
+                        CbPricingError::ResourceLimit(format!("reset history: {e}"))
+                    })?;
+                    let state = if reset { 0 } else { space.seed_state(counter) };
+                    let state = if elapsed == 0 {
+                        state
+                    } else {
+                        space.transition(state, rule.qualifies(spot.max(f64::MIN_POSITIVE), strike))
+                    };
+                    ift::Jet::from_value(f64::from(space.active(state)))
+                } else {
+                    // Preserve the existing explicitly reported scalar mixture
+                    // for rolling histories; the executed strike now persists.
+                    model.reset_probability(spot, e, strike)?
+                };
+                let old = std::mem::take(&mut distribution);
+                for (state, p) in old {
+                    distribution.push((state, p * (ift::Jet::from_value(1.0) - probability)));
+                    distribution.push((state | bit, p * probability));
+                }
+            }
+            let slices = self.slices.borrow();
+            let mut v = ift::Jet::<N>::from_value(0.0);
+            let mut b = v;
+            for (dest, p) in distribution {
+                if p.val == 0.0 && p.d.iter().all(|d| *d == 0.0) {
+                    continue;
+                }
+                let (value, cash, dv, db) = if dest == mask {
+                    (
+                        values[i],
+                        cash[i],
+                        tangents.as_ref().map_or([0.0; N], |t| t.values[i]),
+                        tangents.as_ref().map_or([0.0; B], |t| t.bonds[i]),
+                    )
+                } else {
+                    let slice = slices.get(&(dest, date)).ok_or_else(|| {
+                        CbPricingError::Solver("missing executed reset continuation".into())
+                    })?;
+                    (slice.values[i], slice.cash[i], slice.dv[i], slice.db[i])
+                };
+                v += p * ift::Jet { val: value, d: dv };
+                b += p * ift::Jet {
+                    val: cash,
+                    d: std::array::from_fn(|j| if j < B { db[j] } else { 0.0 }),
+                };
+            }
+            values[i] = v.val;
+            cash[i] = b.val;
+            if let Some(t) = tangents.as_deref_mut() {
+                t.copy_reset_node(i, &v.d, &std::array::from_fn(|j| b.d[j]));
+            }
+        }
+        self.slices.borrow_mut().insert(
+            (mask, date),
+            AfvResetSlice {
+                values: values.to_vec(),
+                cash: cash.to_vec(),
+                dv: tangents
+                    .as_ref()
+                    .map_or_else(|| vec![[0.0; N]; spots.len()], |t| t.values.clone()),
+                db: tangents
+                    .as_ref()
+                    .map_or_else(|| vec![[0.0; B]; spots.len()], |t| t.bonds.clone()),
+            },
+        );
+        Ok(())
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn price_afv_reset_layers<const N: usize, const B: usize>(
+    c: &ResolvedConvertibleBond,
+    m: &ConvertibleMarketSnapshot,
+    cfg: &AfvPdeConfig,
+    d: &DiagnosticsRequest,
+    grid: Option<&[f64]>,
+    local: Option<&LocalVarianceGrid>,
+    mut output: Option<&mut IftOutput<'_>>,
+    solves: &mut usize,
+    jumps: Option<&crate::pide::JumpLaw>,
+) -> Result<AfvPdeResult, CbPricingError> {
+    let reset_count = c
+        .event_book
+        .events
+        .iter()
+        .filter(|e| {
+            e.date >= c.valuation_date
+                && matches!(
+                    e.kind,
+                    EventKind::Reset {
+                        trigger: Some(_),
+                        ..
+                    }
+                )
+        })
+        .count();
+    let states = 1usize
+        .checked_shl(reset_count as u32)
+        .filter(|s| *s <= 1_048_576)
+        .ok_or_else(|| CbPricingError::ResourceLimit("AFV reset state product".into()))?;
+    let horizon = c
+        .event_grid
+        .times
+        .last()
+        .copied()
+        .unwrap_or((c.spec.spec.maturity_date - c.valuation_date) as f64 / 365.0);
+    let enriched = pde_time_grid(c, m, horizon, cfg.time_steps.max(8))?;
+    let steps = pde_substeps(c, m, &enriched, cfg.scheme).len();
+    if states
+        .checked_mul(cfg.spot_nodes.max(15) | 1)
+        .and_then(|n| n.checked_mul(steps + reset_count + 1))
+        .and_then(|n| n.checked_mul(2 + N + B))
+        .is_none_or(|n| n > cfg.max_working_cells)
+    {
+        return Err(CbPricingError::ResourceLimit(
+            "AFV executed-reset state/work product".into(),
+        ));
+    }
+    let layers = crate::lattice::LatticeResetLayers::new(c, 1_048_576, false)?;
+    let tape = AfvResetTape {
+        contract: c,
+        layers,
+        mask: std::cell::Cell::new(0),
+        slices: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+    };
+    let request = DiagnosticsRequest {
+        include_convergence: false,
+        ..*d
+    };
+    let mut result = None;
+    for mask in (0..states).rev() {
+        tape.mask.set(mask);
+        result = Some(price_afv_pde_core_impl::<N, B>(
+            &tape.layers.variants[mask],
+            m,
+            cfg,
+            &request,
+            grid,
+            local,
+            output.as_deref_mut(),
+            solves,
+            jumps,
+            Some(&tape),
+        )?);
+    }
+    let mut result = result.unwrap();
+    if let Some(reason) =
+        crate::conformance::trigger_approximation_reason(c, cfg.future_trigger_mode)
+    {
+        result.diagnostics.capability.status = CapabilityStatus::Approximation;
+        if !result
+            .diagnostics
+            .capability
+            .details
+            .iter()
+            .any(|d| d == reason)
+        {
+            result.diagnostics.capability.details.push(reason.into());
+        }
+    }
+    result
+        .diagnostics
+        .capability
+        .details
+        .push(format!("{states} persistent executed-reset strike layers"));
+    Ok(result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2040,6 +2289,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
     mut ift_output: Option<&mut IftOutput<'_>>,
     solve_count: &mut usize,
     jumps: Option<&crate::pide::JumpLaw>,
+    reset_tape: Option<&AfvResetTape<'_, N, B>>,
 ) -> Result<AfvPdeResult, CbPricingError> {
     crate::pide::require_immediate_conversion(contract)?;
     crate::resolve::validate_clause_owners(contract)?;
@@ -2259,6 +2509,31 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
         return Err(CbPricingError::UnsupportedClause(
             "AFV/PDE make-whole transform is not in the v1 capability subset".into(),
         ));
+    }
+    if reset_tape.is_none()
+        && config.enable_extended_clauses
+        && contract.event_book.events.iter().any(|e| {
+            e.date > contract.valuation_date
+                && matches!(
+                    e.kind,
+                    EventKind::Reset {
+                        trigger: Some(_),
+                        ..
+                    }
+                )
+        })
+    {
+        return price_afv_reset_layers::<N, B>(
+            contract,
+            market,
+            config,
+            request,
+            custom_log_grid,
+            local_variance,
+            ift_output,
+            solve_count,
+            jumps,
+        );
     }
     let maturity = contract
         .event_grid
@@ -2716,6 +2991,17 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
     } else {
         None
     };
+    if let (Some(tape), Some(date)) = (reset_tape, terminal_date) {
+        tape.select(
+            date,
+            &spots,
+            &mut values,
+            &mut bond_values,
+            tangents.as_mut(),
+            config.future_trigger_mode,
+            &ift_model,
+        )?;
+    }
     let mut affine_boundary_state =
         if jumps.is_none() && config.boundary_policy == AfvBoundaryPolicy::Asymptotic {
             Some(ift::AffineBoundary::new(
@@ -3257,6 +3543,17 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
             next[i] = (value + coupon).max(0.0);
             next_bond[i] = (bond + coupon).clamp(0.0, next[i]);
         }
+        if let (Some(tape), Some(date)) = (reset_tape, date) {
+            tape.select(
+                date,
+                &spots,
+                &mut next,
+                &mut next_bond,
+                tangents.as_mut(),
+                config.future_trigger_mode,
+                &ift_model,
+            )?;
+        }
         if !events.iter().any(|e| matches!(e.kind, EventKind::Default)) {
             for action in actions.iter().rev() {
                 if let Some(tangents) = tangents.as_mut() {
@@ -3394,6 +3691,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
             None,
             solve_count,
             jumps,
+            None,
         )?;
         let error = (total - coarse.total_price).abs();
         diagnostics

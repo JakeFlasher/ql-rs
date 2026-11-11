@@ -2118,3 +2118,273 @@ fn merton_atm_right_vega_does_not_erase_poisson_intensity_jets() {
         assert_eq!(got.d2[1][1], 0.0);
     }
 }
+
+#[test]
+fn w11_merton_checked_jump_volatility_right_slope_curvature_and_mixed_jets() {
+    type D = Dual2<3>;
+    let delta = D::variable(0.0, 0);
+    let lambda = D::variable(1.0, 1);
+    let time = D::variable(1.0, 2);
+    let model = MertonJumpDiffusion {
+        sigma: D::zero(),
+        lambda_j: lambda,
+        mu_j: D::zero(),
+        delta_j: delta,
+    };
+    let mean = lambda * time;
+    let mut weight = (-mean).exp();
+    let mut root_count = D::zero();
+    for n in 1..80 {
+        weight *= mean / n as f64;
+        root_count += weight * (n as f64).sqrt();
+    }
+    let expected = delta * root_count * (100.0 / std::f64::consts::TAU.sqrt())
+        + delta * delta * mean * (-mean).exp() * 25.0;
+    for kind in [OptionType::Call, OptionType::Put] {
+        let got = model
+            .try_merton_series_price_dual2(
+                D::from_value(100.0),
+                D::from_value(100.0),
+                D::zero(),
+                D::zero(),
+                time,
+                kind,
+                128,
+            )
+            .unwrap();
+        assert!(got.val.abs() < 2e-14);
+        assert!((got.d1[0] - 30.845924152559377).abs() < 2e-13);
+        assert!(
+            (got.d2[0][0] - 18.393972058572118).abs() < 2e-13,
+            "{kind:?}: {got:?}"
+        );
+        for i in 0..3 {
+            assert!((got.d1[i] - expected.d1[i]).abs() < 2e-13);
+            for j in 0..3 {
+                assert!(
+                    (got.d2[i][j] - expected.d2[i][j]).abs() < 2e-13,
+                    "{kind:?}: {got:?} vs {expected:?}"
+                );
+            }
+        }
+        let first_model = MertonJumpDiffusion {
+            sigma: Dual::zero(),
+            lambda_j: Dual::one(),
+            mu_j: Dual::zero(),
+            delta_j: Dual::<1>::variable(0.0, 0),
+        };
+        let first = first_model
+            .try_merton_series_price_dual(
+                Dual::from_value(100.0),
+                Dual::from_value(100.0),
+                Dual::zero(),
+                Dual::zero(),
+                Dual::one(),
+                kind,
+                128,
+            )
+            .unwrap();
+        assert!((first.d[0] - got.d1[0]).abs() < 1e-13);
+        for h in [1e-3, 3e-4] {
+            let scalar = MertonJumpDiffusion {
+                sigma: 0.0,
+                lambda_j: 1.0,
+                mu_j: 0.0,
+                delta_j: h,
+            };
+            let up = scalar.merton_series_price(100.0, 100.0, 0.0, 0.0, 1.0, kind, 128);
+            let curvature = 2.0 * (up - h * got.d1[0]) / (h * h);
+            assert!((curvature - got.d2[0][0]).abs() < 0.012);
+        }
+    }
+}
+
+#[test]
+fn w11_merton_right_ray_uses_conditional_norm_not_sum_of_volatilities() {
+    for lambda in [0.0_f64, 1.0] {
+        let model = MertonJumpDiffusion {
+            sigma: 0.0,
+            lambda_j: lambda,
+            mu_j: 0.0,
+            delta_j: 0.0,
+        };
+        for time in [0.25_f64, 1.0, 2.0] {
+            for direction in [[1.0, 0.0], [0.0, 1.0], [0.6, 0.8]] {
+                let [sigma_dot, delta_dot] = direction;
+                let mut weight = (-lambda * time).exp();
+                let mut speed = weight * time.sqrt() * sigma_dot;
+                for n in 1..80 {
+                    weight *= lambda * time / n as f64;
+                    speed += weight
+                        * (time * sigma_dot * sigma_dot + n as f64 * delta_dot * delta_dot).sqrt();
+                }
+                let slope = 100.0 * speed / std::f64::consts::TAU.sqrt();
+                let curvature = if sigma_dot == 0.0 {
+                    50.0 * lambda * time * (-lambda * time).exp() * delta_dot * delta_dot
+                } else {
+                    0.0
+                };
+                for kind in [OptionType::Call, OptionType::Put] {
+                    let got = model
+                        .try_merton_series_price_right_ray(
+                            100.0, 100.0, 0.0, 0.0, time, kind, 128, direction,
+                        )
+                        .unwrap();
+                    assert!(got.val.abs() < 2e-14);
+                    assert!((got.d1[0] - slope).abs() < 3e-13);
+                    assert!(
+                        (got.d2[0][0] - curvature).abs() < 3e-13,
+                        "lambda={lambda}, time={time}, direction={direction:?}, {got:?} vs {curvature}"
+                    );
+                    let h = 3e-4;
+                    let bumped = MertonJumpDiffusion {
+                        sigma: h * sigma_dot,
+                        delta_j: h * delta_dot,
+                        ..model
+                    };
+                    let up = bumped.merton_series_price(100.0, 100.0, 0.0, 0.0, time, kind, 128);
+                    assert!((2.0 * (up - slope * h) / (h * h) - curvature).abs() < 0.03);
+                }
+            }
+        }
+        for direction in [[-1.0, 0.0], [0.0, 0.0], [1.0, f64::NAN]] {
+            assert!(
+                model
+                    .try_merton_series_price_right_ray(
+                        100.0,
+                        100.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                        OptionType::Call,
+                        128,
+                        direction
+                    )
+                    .is_err()
+            );
+        }
+        assert!(
+            model
+                .try_merton_series_price_right_ray(
+                    100.0,
+                    100.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    OptionType::Call,
+                    1,
+                    [0.6, 0.8]
+                )
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn w11_merton_checked_boundary_rejects_joint_and_moneyness_kinks_only() {
+    type D = Dual2<2>;
+    let price = |m: MertonJumpDiffusion<D>, spot: D| {
+        m.try_merton_series_price_dual2(
+            spot,
+            D::from_value(100.0),
+            D::zero(),
+            D::zero(),
+            D::one(),
+            OptionType::Call,
+            128,
+        )
+    };
+    let mut model = MertonJumpDiffusion {
+        sigma: D::variable(0.0, 0),
+        lambda_j: D::one(),
+        mu_j: D::zero(),
+        delta_j: D::variable(0.0, 1),
+    };
+    assert!(price(model, D::from_value(100.0)).is_err());
+    model.delta_j = D::variable(0.0, 0); // A shared lane is not an implicit ray declaration.
+    assert!(price(model, D::from_value(100.0)).is_err());
+    model.delta_j = D::zero();
+    model.delta_j.d2[1][1] = 2.0;
+    assert!(price(model, D::from_value(100.0)).is_err());
+    model.delta_j = D::zero();
+    assert!(price(model, D::variable(100.0, 1)).is_err());
+    assert!(price(model, D::from_value(90.0)).is_ok());
+    model.sigma = D::variable(0.2, 0);
+    model.delta_j = D::variable(0.3, 1);
+    let checked = price(model, D::variable(100.0, 1)).unwrap();
+    let generic = model
+        .try_merton_series_price(
+            D::variable(100.0, 1),
+            D::from_value(100.0),
+            D::zero(),
+            D::zero(),
+            D::one(),
+            OptionType::Call,
+            128,
+        )
+        .unwrap();
+    assert_eq!(checked.val, generic.val);
+    assert_eq!(checked.d1, generic.d1);
+    assert_eq!(checked.d2, generic.d2);
+    for lambda in [0.0, 0.3] {
+        let model = MertonJumpDiffusion {
+            sigma: D::variable(0.0, 0),
+            lambda_j: D::variable(lambda, 1),
+            mu_j: D::from_value(-0.02),
+            delta_j: D::from_value(0.2),
+        };
+        let checked = price(model, D::from_value(100.0)).unwrap();
+        let generic = model.merton_series_price(
+            D::from_value(100.0),
+            D::from_value(100.0),
+            D::zero(),
+            D::zero(),
+            D::one(),
+            OptionType::Call,
+            128,
+        );
+        assert_eq!(checked.d1, generic.d1);
+        assert_eq!(checked.d2, generic.d2);
+    }
+    let time = D::variable(2.0, 1);
+    let model = MertonJumpDiffusion {
+        sigma: D::variable(0.0, 0),
+        lambda_j: D::zero(),
+        mu_j: D::zero(),
+        delta_j: D::zero(),
+    };
+    let strike = D::from_value(100.0) * (time * (0.03 - 0.01)).exp();
+    let checked = model
+        .try_merton_series_price_dual2(
+            D::from_value(100.0),
+            strike,
+            D::from_value(0.03),
+            D::from_value(0.01),
+            time,
+            OptionType::Call,
+            40,
+        )
+        .unwrap();
+    let expected = 100.0 * (-0.02_f64).exp() * (2.0 / std::f64::consts::TAU).sqrt();
+    assert!((checked.d1[0] - expected).abs() < 1e-13);
+    assert!((checked.d2[0][1] - expected * 0.24).abs() < 1e-13);
+    let first = MertonJumpDiffusion {
+        sigma: Dual::<2>::variable(0.0, 0),
+        lambda_j: Dual::one(),
+        mu_j: Dual::zero(),
+        delta_j: Dual::variable(0.0, 1),
+    };
+    assert!(
+        first
+            .try_merton_series_price_dual(
+                Dual::from_value(100.0),
+                Dual::from_value(100.0),
+                Dual::zero(),
+                Dual::zero(),
+                Dual::one(),
+                OptionType::Call,
+                128
+            )
+            .is_err()
+    );
+}

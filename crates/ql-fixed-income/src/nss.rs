@@ -31,15 +31,17 @@ pub struct NelsonSiegelSvensson<T: Real> {
 }
 impl<T: Real> NelsonSiegelSvensson<T> {
     fn loadings(x: T) -> (T, T) {
-        if x.val().abs() < 1e-4 {
-            let x2 = x * x;
-            let x3 = x2 * x;
-            let x4 = x3 * x;
-            let x5 = x4 * x;
-            (
-                T::one() - x * 0.5 + x2 / 6.0 - x3 / 24.0 + x4 / 120.0,
-                x * 0.5 - x2 / 3.0 + x3 / 8.0 - x4 / 30.0 + x5 / 144.0,
-            )
+        if x.val().abs() < 1.0 {
+            // h1 = sum (-x)^n/(n+1)!, h2 = sum -n*(-x)^n/(n+1)!.
+            let mut term = T::one();
+            let mut h1 = term;
+            let mut h2 = T::zero();
+            for n in 1..=24 {
+                term *= -x / (n + 1) as f64;
+                h1 += term;
+                h2 -= term * n as f64;
+            }
+            (h1, h2)
         } else {
             let e = (-x).exp();
             let h1 = (T::one() - e) / x;
@@ -48,26 +50,14 @@ impl<T: Real> NelsonSiegelSvensson<T> {
     }
 
     fn loadings_f64(x: f64) -> (f64, f64) {
-        if x.abs() < 1e-4 {
-            let x2 = x * x;
-            let x3 = x2 * x;
-            let x4 = x3 * x;
-            let x5 = x4 * x;
-            (
-                1.0 - x * 0.5 + x2 / 6.0 - x3 / 24.0 + x4 / 120.0,
-                x * 0.5 - x2 / 3.0 + x3 / 8.0 - x4 / 30.0 + x5 / 144.0,
-            )
-        } else {
-            let e = (-x).exp();
-            let h1 = (1.0 - e) / x;
-            (h1, h1 - e)
-        }
+        NelsonSiegelSvensson::<f64>::loadings(x)
     }
+    /// Time jets at zero are right derivatives; negative times retain the flat extension.
     pub fn zero_rate(&self, t: T) -> T {
         if t.val().is_nan() {
             return T::from_f64(f64::NAN);
         }
-        if t.val() <= 0.0 {
+        if t.val() < 0.0 {
             return self.beta0 + self.beta1;
         }
         let tau1 = self.tau1.max_val(T::from_f64(1e-12));
@@ -82,7 +72,7 @@ impl<T: Real> NelsonSiegelSvensson<T> {
         if t.val().is_nan() {
             return T::from_f64(f64::NAN);
         }
-        if t.val() <= 0.0 {
+        if t.val() < 0.0 {
             return self.beta0 + self.beta1;
         }
         let tau1 = self.tau1.max_val(T::from_f64(1e-12));
@@ -97,7 +87,7 @@ impl<T: Real> NelsonSiegelSvensson<T> {
         if t.val().is_nan() {
             return T::from_f64(f64::NAN);
         }
-        if t.val() <= 0.0 {
+        if t.val() < 0.0 {
             return T::one();
         }
         (-self.zero_rate(t) * t).exp()

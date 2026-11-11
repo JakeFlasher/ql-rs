@@ -329,9 +329,29 @@ fn evaluate_lando_jlt_markov_rating_migration_matmul4<T: Real>(
     })
 }
 
+/// Panics on nonfinite inputs, negative rates/multiplier/horizon, or recovery
+/// outside [0, 1]. Risk-free rates may be negative. No probability/price floors.
 pub fn evaluate_lando_jlt_markov_rating_migration<T: Real>(
     spec: &LandoJltMarkovMigrationSpec<T>,
 ) -> LandoJltMarkovMigrationReport<T> {
+    let rates = [
+        spec.ig_to_hy_rate,
+        spec.ig_to_default_rate,
+        spec.hy_to_ig_rate,
+        spec.hy_to_ccc_rate,
+        spec.hy_to_default_rate,
+        spec.ccc_to_hy_rate,
+        spec.ccc_to_default_rate,
+        spec.risk_premium_multiplier_pi,
+    ];
+    assert!(
+        rates.iter().all(|r| r.val().is_finite() && r.val() >= 0.0)
+            && spec.horizon_years.val().is_finite()
+            && spec.horizon_years.val() >= 0.0
+            && spec.risk_free_rate.val().is_finite()
+            && (0.0..=1.0).contains(&spec.recovery_rate.val()),
+        "migration requires finite nonnegative generator inputs/horizon and recovery in [0, 1]"
+    );
     let pi = spec.risk_premium_multiplier_pi;
     let l01 = pi * spec.ig_to_hy_rate;
     let l03 = pi * spec.ig_to_default_rate;
@@ -348,30 +368,47 @@ pub fn evaluate_lando_jlt_markov_rating_migration<T: Real>(
         [z, l21, -(l21 + l23), l23],
         [z, z, z, z],
     ];
-    let scale = spec.horizon_years.max_val(T::from_f64(1e-6)) * T::from_f64(0.25);
-    let mut a = [[z; 4]; 4];
-    let mut e0 = [[z; 4]; 4];
-    let mut term = [[z; 4]; 4];
-    for i in 0..4 {
-        e0[i][i] = T::one();
-        term[i][i] = T::one();
-        for j in 0..4 {
-            a[i][j] = generator[i][j] * scale;
-        }
+    assert!(
+        generator.iter().flatten().all(|x| x.val().is_finite()),
+        "unrepresentable migration generator"
+    );
+    let mat = spec.horizon_years;
+    let norm = generator
+        .iter()
+        .map(|row| row.iter().map(|x| x.val().abs() * mat.val()).sum::<f64>())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        norm.is_finite(),
+        "unrepresentable migration generator horizon"
+    );
+    let squarings = (norm.log2() + 2.0).ceil().max(0.0) as i32;
+    let scale = mat * 2.0_f64.powi(-squarings);
+    let a = generator.map(|row| row.map(|x| x * scale));
+    let mut p_q = a;
+    let mut term = a;
+    for (i, row) in p_q.iter_mut().enumerate() {
+        row[i] += T::one();
     }
-    for m in 1..=8 {
+    // The first Taylor term is B itself, avoiding a redundant I*B multiply.
+    for m in 2..=12 {
         let next = evaluate_lando_jlt_markov_rating_migration_matmul4(&term, &a);
-        let inv_m = T::one() / T::from_f64(m as f64);
         for i in 0..4 {
             for j in 0..4 {
-                term[i][j] = next[i][j] * inv_m;
-                e0[i][j] += term[i][j];
+                term[i][j] = next[i][j] / m as f64;
+                p_q[i][j] += term[i][j];
             }
         }
     }
-    let e1 = evaluate_lando_jlt_markov_rating_migration_matmul4(&e0, &e0);
-    let p_q = evaluate_lando_jlt_markov_rating_migration_matmul4(&e1, &e1);
+    for _ in 0..squarings {
+        p_q = evaluate_lando_jlt_markov_rating_migration_matmul4(&p_q, &p_q);
+    }
 
+    assert!(
+        p_q.iter()
+            .flatten()
+            .all(|p| p.val().is_finite() && (0.0..=1.0 + 1e-12).contains(&p.val())),
+        "unstable migration transition probabilities"
+    );
     let mut max_err = T::zero();
     for row in &p_q {
         let row_sum = row
@@ -383,18 +420,31 @@ pub fn evaluate_lando_jlt_markov_rating_migration<T: Real>(
         max_err = max_err.max_val(err_i);
     }
 
-    let mat = spec.horizon_years.max_val(T::from_f64(1e-6));
     let df_rf = (-spec.risk_free_rate * mat).exp();
     let lgd = T::one() - spec.recovery_rate;
-    let surv_ig = (T::one() - lgd * p_q[0][3]).max_val(T::from_f64(1e-8));
-    let surv_hy = (T::one() - lgd * p_q[1][3]).max_val(T::from_f64(1e-8));
-    let surv_ccc = (T::one() - lgd * p_q[2][3]).max_val(T::from_f64(1e-8));
-
+    // Sum live states rather than subtract default from one: with R=0 this
+    // preserves tiny surviving bond values, including deep-default horizons.
+    let risky_survival =
+        |i: usize| p_q[i][0] + p_q[i][1] + p_q[i][2] + spec.recovery_rate * p_q[i][3];
+    let surv_ig = risky_survival(0);
+    let surv_hy = risky_survival(1);
+    let surv_ccc = risky_survival(2);
     let b_ig = df_rf * surv_ig;
     let b_hy = df_rf * surv_hy;
     let b_ccc = df_rf * surv_ccc;
-    let s_ig_bps = -surv_ig.ln() / mat * T::from_f64(1e4);
-    let s_hy_bps = -surv_hy.ln() / mat * T::from_f64(1e4);
+    let (s_ig_bps, s_hy_bps) = if mat.val().abs() < 1e-4 {
+        let q2 = evaluate_lando_jlt_markov_rating_migration_matmul4(&generator, &generator);
+        let q3 = evaluate_lando_jlt_markov_rating_migration_matmul4(&q2, &generator);
+        let spread = |i: usize| {
+            let a = lgd * generator[i][3];
+            let b = lgd * q2[i][3] * 0.5;
+            let c = lgd * q3[i][3] / 6.0;
+            (a + (b + a * a * 0.5) * mat + (c + a * b + a * a * a / 3.0) * mat * mat) * 1e4
+        };
+        (spread(0), spread(1))
+    } else {
+        (-surv_ig.ln() / mat * 1e4, -surv_hy.ln() / mat * 1e4)
+    };
 
     LandoJltMarkovMigrationReport {
         ig_transition_probs_q: p_q[0],
@@ -433,9 +483,41 @@ pub struct SchonbucherLandoRecoveryConventionReport<T: Real = f64> {
     pub rfv_coupon_bond_fair_value: T,
 }
 
+// Entire phi1(z) = (exp(z)-1)/z, including stable second-order jets at zero.
+fn recovery_phi1<T: Real>(z: T) -> T {
+    if z.val().abs() < 1.0 {
+        let mut sum = T::one();
+        for n in (2..=24).rev() {
+            sum = T::one() + z * sum / n as f64;
+        }
+        sum
+    } else {
+        (z.exp() - T::one()) / z
+    }
+}
+
+/// Panics on invalid par, hazard, recovery, maturity or nonfinite inputs;
+/// signed risk-free rates are admitted. Retains the legacy maturity floor.
 pub fn evaluate_schonbucher_lando_rmv_rt_rfv_recovery_triangle<T: Real>(
     spec: &SchonbucherLandoRecoveryConventionSpec<T>,
 ) -> SchonbucherLandoRecoveryConventionReport<T> {
+    assert!(
+        [
+            spec.par_amount,
+            spec.risk_free_rate,
+            spec.hazard_rate_lambda,
+            spec.recovery_rate,
+            spec.coupon_rate,
+            spec.maturity_years
+        ]
+        .iter()
+        .all(|x| x.val().is_finite())
+            && spec.par_amount.val() > 0.0
+            && spec.hazard_rate_lambda.val() >= 0.0
+            && spec.maturity_years.val() >= 0.0
+            && (0.0..=1.0).contains(&spec.recovery_rate.val()),
+        "recovery pricing requires finite positive par, nonnegative hazard/maturity and recovery in [0, 1]"
+    );
     let f = spec.par_amount;
     let r = spec.risk_free_rate;
     let lam = spec.hazard_rate_lambda;
@@ -450,16 +532,18 @@ pub fn evaluate_schonbucher_lando_rmv_rt_rfv_recovery_triangle<T: Real>(
     let df_rf = (-r * mat).exp();
     let b_rt = f * df_rf * surv_rt;
 
-    let r_plus_l = (r + lam).max_val(T::from_f64(1e-8));
-    let df_rl = (-r_plus_l * mat).exp();
-    let b_rfv = f * df_rl + rec * f * (lam / r_plus_l) * (T::one() - df_rl);
+    let r_plus_l = r + lam;
+    let z = -r_plus_l * mat;
+    let df_rl = z.exp();
+    let annuity = mat * recovery_phi1(z);
+    let b_rfv = f * df_rl + rec * f * lam * annuity;
 
     let bps = T::from_f64(1e4);
     let s_rmv_bps = s_rmv * bps;
     let s_rt_bps = -surv_rt.ln() / mat * bps;
     let s_rfv_bps = -(b_rfv / (f * df_rf)).ln() / mat * bps;
 
-    let cpn_pv = f * spec.coupon_rate * (T::one() - df_rl) / r_plus_l;
+    let cpn_pv = f * spec.coupon_rate * annuity;
 
     SchonbucherLandoRecoveryConventionReport {
         rmv_zero_bond_price: b_rmv,

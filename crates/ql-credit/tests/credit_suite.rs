@@ -279,3 +279,276 @@ mod structured_credit_suite {
         assert!((asb - lhp).abs() < 2e-3);
     }
 }
+
+mod w11_foundation_regressions {
+    use ql_ad::{Dual, Dual2, Real};
+    use ql_credit::*;
+
+    fn close<const N: usize>(got: Dual2<N>, expected: Dual2<N>, tol: f64) {
+        assert!(
+            (got.val - expected.val).abs() < tol,
+            "{got:?} vs {expected:?}"
+        );
+        for i in 0..N {
+            assert!(
+                (got.d1[i] - expected.d1[i]).abs() < tol,
+                "{got:?} vs {expected:?}"
+            );
+            for j in 0..N {
+                assert!(
+                    (got.d2[i][j] - expected.d2[i][j]).abs() < tol,
+                    "{got:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+
+    fn migration<T: Real>(time: T, ig_default: T) -> LandoJltMarkovMigrationSpec<T> {
+        LandoJltMarkovMigrationSpec {
+            ig_to_hy_rate: T::from_f64(0.12),
+            ig_to_default_rate: ig_default,
+            hy_to_ig_rate: T::from_f64(0.07),
+            hy_to_ccc_rate: T::from_f64(0.16),
+            hy_to_default_rate: T::from_f64(0.22),
+            ccc_to_hy_rate: T::from_f64(0.08),
+            ccc_to_default_rate: T::from_f64(0.4),
+            risk_premium_multiplier_pi: T::from_f64(1.3),
+            recovery_rate: T::from_f64(0.4),
+            risk_free_rate: T::from_f64(-0.02),
+            horizon_years: time,
+        }
+    }
+
+    fn matmul(a: [[f64; 4]; 4], b: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+        std::array::from_fn(|i| std::array::from_fn(|j| (0..4).map(|k| a[i][k] * b[k][j]).sum()))
+    }
+
+    fn transition(time: f64) -> [[f64; 4]; 4] {
+        let r = evaluate_lando_jlt_markov_rating_migration(&migration(time, 0.05));
+        [
+            r.ig_transition_probs_q,
+            r.hy_transition_probs_q,
+            r.ccc_transition_probs_q,
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    }
+
+    #[test]
+    fn migration_exact_default_stress_semigroup_and_unfloored_bonds() {
+        for (lambda, time, recovery) in [
+            (1.0, 0.0, 0.4),
+            (1.0, 5.0, 0.4),
+            (4.0, 5.0, 0.4),
+            (4.0, 25.0, 0.0),
+        ] {
+            let mut s = migration(time, lambda);
+            s.ig_to_hy_rate = 0.0;
+            s.risk_premium_multiplier_pi = 1.0;
+            s.risk_free_rate = 0.0;
+            s.recovery_rate = recovery;
+            let r = evaluate_lando_jlt_markov_rating_migration(&s);
+            let surv = (-lambda * time).exp();
+            assert!((r.ig_transition_probs_q[0] / surv - 1.0).abs() < 2e-13);
+            assert!((r.ig_transition_probs_q[3] - (1.0 - surv)).abs() < 2e-13);
+            let exact = recovery + (1.0 - recovery) * surv;
+            assert!((r.ig_risky_zero_bond_price / exact - 1.0).abs() < 2e-13);
+            if recovery == 0.0 {
+                assert!((r.ig_credit_spread_bps - 1e4 * lambda).abs() < 1e-10);
+            }
+        }
+        for time in [0.0, 0.1, 1.0, 5.0, 30.0] {
+            let p = transition(time);
+            for (i, row) in p.iter().enumerate() {
+                assert!(row.iter().all(|p| *p >= 0.0 && *p <= 1.0 + 2e-14));
+                assert!((row.iter().sum::<f64>() - 1.0).abs() < 3e-14);
+                if time == 0.0 {
+                    for (j, value) in row.iter().enumerate() {
+                        assert_eq!(*value, if i == j { 1.0 } else { 0.0 });
+                    }
+                }
+            }
+            let product = matmul(transition(time * 0.3), transition(time * 0.7));
+            for i in 0..4 {
+                for j in 0..4 {
+                    assert!((p[i][j] - product[i][j]).abs() < 3e-14);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn migration_zero_time_transition_bond_and_spread_jets_are_generator_powers() {
+        type D = Dual2<2>;
+        let s = migration(D::variable(0.0, 0), D::variable(0.05, 1));
+        let r = evaluate_lando_jlt_markov_rating_migration(&s);
+        let q = [
+            [-0.17, 0.12, 0.0, 0.05],
+            [0.07, -0.45, 0.16, 0.22],
+            [0.0, 0.08, -0.48, 0.4],
+            [0.0; 4],
+        ]
+        .map(|row| row.map(|v| v * 1.3));
+        let dq = [[-1.3, 0.0, 0.0, 1.3], [0.0; 4], [0.0; 4], [0.0; 4]];
+        let q2 = matmul(q, q);
+        let q3 = matmul(q2, q);
+        let dqq = matmul(dq, q);
+        let qdq = matmul(q, dq);
+        let rows = [
+            r.ig_transition_probs_q,
+            r.hy_transition_probs_q,
+            r.ccc_transition_probs_q,
+        ];
+        let bonds = [
+            r.ig_risky_zero_bond_price,
+            r.hy_risky_zero_bond_price,
+            r.ccc_risky_zero_bond_price,
+        ];
+        for i in 0..3 {
+            for j in 0..4 {
+                let expected = D {
+                    val: if i == j { 1.0 } else { 0.0 },
+                    d1: [q[i][j], 0.0],
+                    d2: [[q2[i][j], dq[i][j]], [dq[i][j], 0.0]],
+                };
+                close(rows[i][j], expected, 2e-15);
+            }
+            let expected_bond = D {
+                val: 1.0,
+                d1: [0.02 - 0.6 * q[i][3], 0.0],
+                d2: [
+                    [0.0004 - 0.024 * q[i][3] - 0.6 * q2[i][3], -0.6 * dq[i][3]],
+                    [-0.6 * dq[i][3], 0.0],
+                ],
+            };
+            close(bonds[i], expected_bond, 2e-15);
+            if i < 2 {
+                let (a, b, c) = (0.6 * q[i][3], 0.3 * q2[i][3], 0.1 * q3[i][3]);
+                let da = 0.6 * dq[i][3];
+                let mixed = 0.3 * (dqq[i][3] + qdq[i][3]) + a * da;
+                let expected_spread = D {
+                    val: a * 1e4,
+                    d1: [(b + a * a / 2.0) * 1e4, da * 1e4],
+                    d2: [
+                        [2e4 * (c + a * b + a * a * a / 3.0), mixed * 1e4],
+                        [mixed * 1e4, 0.0],
+                    ],
+                };
+                close(
+                    [r.ig_credit_spread_bps, r.hy_credit_spread_bps][i],
+                    expected_spread,
+                    3e-12,
+                );
+            }
+        }
+        let first = evaluate_lando_jlt_markov_rating_migration(&migration(
+            Dual::<1>::variable(0.0, 0),
+            Dual::from_value(0.05),
+        ));
+        assert!((first.ig_credit_spread_bps.d[0] - r.ig_credit_spread_bps.d1[0]).abs() < 1e-13);
+        assert!(
+            (first.hy_risky_zero_bond_price.d[0] - r.hy_risky_zero_bond_price.d1[0]).abs() < 1e-15
+        );
+        for t in [1e-8, 0.999e-4, 1e-4, 1.001e-4] {
+            let got = evaluate_lando_jlt_markov_rating_migration(&migration(t, 0.05));
+            let limit = r.ig_credit_spread_bps;
+            let series = limit.val + limit.d1[0] * t + 0.5 * limit.d2[0][0] * t * t;
+            assert!((got.ig_credit_spread_bps - series).abs() < 4e-8);
+        }
+    }
+
+    fn recovery<T: Real>(rate: T, lambda: T, time: T) -> SchonbucherLandoRecoveryConventionSpec<T> {
+        SchonbucherLandoRecoveryConventionSpec {
+            par_amount: T::from_f64(100.0),
+            risk_free_rate: rate,
+            hazard_rate_lambda: lambda,
+            recovery_rate: T::from_f64(0.4),
+            coupon_rate: T::from_f64(0.03),
+            maturity_years: time,
+        }
+    }
+
+    #[test]
+    fn recovery_signed_discount_rate_and_phi1_crossover_jets() {
+        type D = Dual2<3>;
+        let neg =
+            evaluate_schonbucher_lando_rmv_rt_rfv_recovery_triangle(&recovery(-0.05, 0.02, 5.0));
+        assert!((neg.rfv_zero_bond_price - 120.49900407891586).abs() < 3e-14);
+        for z in [
+            0.0, -0.0001001, -0.0001, -0.0000999, 0.0000999, 0.0001, 0.0001001, -1.000001, -1.0,
+            -0.999999, 0.999999, 1.0, 1.000001,
+        ] {
+            let time = D::variable(2.0, 2);
+            let lambda = D::variable(0.02, 1);
+            let rate = D::variable(-z / 2.0 - 0.02, 0);
+            let k = rate + lambda;
+            let got = evaluate_schonbucher_lando_rmv_rt_rfv_recovery_triangle(&recovery(
+                rate, lambda, time,
+            ));
+            // Independent integration of the discount ODE using Simpson's rule.
+            let mut annuity = D::zero();
+            for n in 0..=2048 {
+                let weight = if n == 0 || n == 2048 {
+                    1.0
+                } else if n % 2 == 0 {
+                    2.0
+                } else {
+                    4.0
+                };
+                annuity += (-k * time * (n as f64 / 2048.0)).exp() * weight;
+            }
+            annuity *= time / (3.0 * 2048.0);
+            let exact = (-k * time).exp() * 100.0 + lambda * annuity * 40.0;
+            close(got.rfv_zero_bond_price, exact, 4e-11);
+            close(got.rfv_coupon_bond_fair_value, exact + annuity * 3.0, 4e-11);
+        }
+        for lambda in [0.0, 0.02] {
+            for rec in [0.0, 1.0] {
+                let mut s = recovery(-lambda, lambda, 5.0);
+                s.recovery_rate = rec;
+                s.coupon_rate = 0.0;
+                let got = evaluate_schonbucher_lando_rmv_rt_rfv_recovery_triangle(&s);
+                assert!(
+                    (got.rfv_zero_bond_price - (100.0 + rec * 100.0 * lambda * 5.0)).abs() < 3e-14
+                );
+                assert_eq!(got.rfv_coupon_bond_fair_value, got.rfv_zero_bond_price);
+            }
+        }
+        let first = evaluate_schonbucher_lando_rmv_rt_rfv_recovery_triangle(&recovery(
+            Dual::<1>::variable(-0.02, 0),
+            Dual::from_value(0.02),
+            Dual::from_value(2.0),
+        ));
+        assert!((first.rfv_zero_bond_price.d[0] + 201.6).abs() < 3e-14);
+    }
+
+    #[test]
+    fn migration_and_recovery_reject_invalid_financial_inputs() {
+        for value in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                std::panic::catch_unwind(|| evaluate_lando_jlt_markov_rating_migration(
+                    &migration(value, 0.05)
+                ))
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(|| evaluate_lando_jlt_markov_rating_migration(
+                    &migration(1.0, value)
+                ))
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(|| {
+                    evaluate_schonbucher_lando_rmv_rt_rfv_recovery_triangle(&recovery(
+                        0.02, value, 1.0,
+                    ))
+                })
+                .is_err()
+            );
+        }
+        let mut s = migration(1.0, 0.05);
+        s.recovery_rate = 1.1;
+        assert!(
+            std::panic::catch_unwind(|| evaluate_lando_jlt_markov_rating_migration(&s)).is_err()
+        );
+    }
+}

@@ -5739,10 +5739,15 @@ enum AmcPending {
     Regression(AmcPendingFit),
 }
 impl AmcPending {
-    fn value(&self, p: &DeliveryAmcPoint, root: f64, hybrid: bool) -> [DeliveryJet; 4] {
-        match self {
+    fn value(
+        &self,
+        p: &DeliveryAmcPoint,
+        root: f64,
+        hybrid: bool,
+    ) -> Result<[DeliveryJet; 4], CbPricingError> {
+        Ok(match self {
             Self::Bridge { basis, lanes } => {
-                let (v, d, s) = basis.evaluate(p.spot.val);
+                let (v, d, s) = basis.evaluate(p.spot.val)?;
                 std::array::from_fn(|i| {
                     let mut out = dc(v[i]);
                     for j in 0..9 {
@@ -5758,7 +5763,7 @@ impl AmcPending {
                 let b = amc_features(p, root, f.degree, hybrid);
                 std::array::from_fn(|i| f.fits[i].value(&b))
             }
-        }
+        })
     }
 }
 fn amc_pending_sample(
@@ -5957,7 +5962,7 @@ fn amc_election(
         .pending
         .get(&k)
         .ok_or_else(|| amc_error("missing conditional pending cohort"))?
-        .value(p, problem.m.spot, problem.hybrid);
+        .value(p, problem.m.spot, problem.hybrid)?;
     let election = p.spot * claim.shares + claim.fixed_cash;
     let cash = b[2] * claim.fixed_cash + b[3] * election;
     Ok((b[0] * claim.shares + cash, b[1] * claim.shares + cash))
@@ -5991,6 +5996,7 @@ fn amc_backward(
     {
         recovery = dc(0.25) + recovery * 0.75;
     }
+    recovery = recovery * crate::resolve::default_cash_recovery_fraction(problem.c);
     let z = ds(
         problem.spreads.liquidity_oas,
         DeliveryAmcRiskParameter::LiquidityOas,
@@ -6542,6 +6548,34 @@ fn delivery_amc_run(
     } else {
         None
     };
+    let eval = amc_paths(
+        c,
+        m,
+        model,
+        &grid,
+        &intervals,
+        &layers,
+        cfg.evaluation_paths,
+        cfg.evaluation_seed,
+        4,
+        frozen.is_none(),
+    )?;
+    let train = if frozen.is_none() && fixed.is_none() {
+        Some(amc_paths(
+            c,
+            m,
+            model,
+            &grid,
+            &intervals,
+            &layers,
+            cfg.lsmc.num_paths,
+            cfg.lsmc.seed,
+            2,
+            true,
+        )?)
+    } else {
+        None
+    };
     for (&e, &end) in &grid.elections {
         let estimator = match &cfg.pending_estimator {
             DeliveryPendingEstimator::PideBridge(pide) => {
@@ -6579,6 +6613,12 @@ fn delivery_amc_run(
                     &directions,
                     grid.dates[e].unwrap(),
                     grid.dates[end].unwrap(),
+                    eval.iter()
+                        .chain(train.iter().flatten())
+                        .map(|p| p[e].spot.val)
+                        .fold((f64::INFINITY, 0.0_f64), |(lo, hi), s| {
+                            (lo.min(s), hi.max(s))
+                        }),
                 )?;
                 bridge_work += basis.work;
                 AmcPending::Bridge { basis, lanes }
@@ -6620,18 +6660,6 @@ fn delivery_amc_run(
         };
         pending.insert(e, estimator);
     }
-    let eval = amc_paths(
-        c,
-        m,
-        model,
-        &grid,
-        &intervals,
-        &layers,
-        cfg.evaluation_paths,
-        cfg.evaluation_seed,
-        4,
-        frozen.is_none(),
-    )?;
     let mut notices = vec![];
     if frozen.is_none() {
         for e in &c.event_book.events {
@@ -6718,7 +6746,7 @@ fn delivery_amc_run(
                 pending
                     .get(&0)
                     .ok_or_else(|| amc_error("missing frozen pending basis"))?
-                    .value(&p[0], m.spot, hybrid)
+                    .value(&p[0], m.spot, hybrid)?
             };
             let fixed = b[2] * claim.fixed_cash + b[3] * claim.election_value_for_recovery;
             total.push(b[0] * shares + fixed);
@@ -6734,19 +6762,7 @@ fn delivery_amc_run(
         let trained = if let Some(f) = fixed {
             f.policy.clone()
         } else {
-            let train = amc_paths(
-                c,
-                m,
-                model,
-                &grid,
-                &intervals,
-                &layers,
-                cfg.lsmc.num_paths,
-                cfg.lsmc.seed,
-                2,
-                true,
-            )?;
-            let fit = amc_backward(&problem, &train, None, None)?;
+            let fit = amc_backward(&problem, train.as_ref().unwrap(), None, None)?;
             ranks.extend(fit.ranks);
             for j in 0..9 {
                 rank_change[j] |= fit.rank_change[j];

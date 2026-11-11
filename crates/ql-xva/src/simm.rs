@@ -420,19 +420,129 @@ impl<const N: usize> SensitivityImScalar for ql_ad::Dual2<N> {
     }
 }
 
-// Neumaier retains the residual of a cancelled, differently scaled hedge.
-fn compensated(values: impl IntoIterator<Item = f64>) -> f64 {
-    let (mut sum, mut correction) = (0.0_f64, 0.0);
-    for x in values {
-        let next = sum + x;
-        correction += if sum.abs() >= x.abs() {
-            (sum - next) + x
-        } else {
-            (x - next) + sum
-        };
-        sum = next;
+// Exact binary64 products occupy bits -2148..2047. Two sign bins leave
+// another 156 carry bits, more than a usize-sized input can consume. Round once,
+// after cancellation; in particular no common input scale can erase a small hedge.
+struct ExactDot {
+    positive: [u64; 68],
+    negative: [u64; 68],
+}
+impl ExactDot {
+    fn new() -> Self {
+        Self {
+            positive: [0; 68],
+            negative: [0; 68],
+        }
     }
-    sum + correction
+    fn add(&mut self, x: f64, y: f64) {
+        if x == 0.0 || y == 0.0 {
+            return;
+        }
+        let parts = |x: f64| {
+            let b = x.to_bits();
+            let e = ((b >> 52) & 2047) as i32;
+            (
+                (b & ((1u64 << 52) - 1)) | if e == 0 { 0 } else { 1u64 << 52 },
+                if e == 0 { -1074 } else { e - 1075 },
+            )
+        };
+        let (a, ae) = parts(x);
+        let (b, be) = parts(y);
+        let product = u128::from(a) * u128::from(b);
+        let shift = (ae + be + 2148) as usize;
+        let bins = if x.is_sign_negative() == y.is_sign_negative() {
+            &mut self.positive
+        } else {
+            &mut self.negative
+        };
+        let mut add_word = |word: u64, shift: usize| {
+            let mut i = shift / 64;
+            let offset = shift % 64;
+            let mut carry = u128::from(word) << offset;
+            while carry != 0 {
+                carry += u128::from(bins[i]);
+                bins[i] = carry as u64;
+                carry >>= 64;
+                i += 1;
+            }
+        };
+        add_word(product as u64, shift);
+        add_word((product >> 64) as u64, shift + 64);
+    }
+    fn finish(self) -> f64 {
+        let negative = self
+            .positive
+            .iter()
+            .rev()
+            .cmp(self.negative.iter().rev())
+            .is_lt();
+        let (mut a, b) = if negative {
+            (self.negative, self.positive)
+        } else {
+            (self.positive, self.negative)
+        };
+        let mut borrow = false;
+        for (a, b) in a.iter_mut().zip(b) {
+            let (v, b1) = a.overflowing_sub(b);
+            let (v, b2) = v.overflowing_sub(u64::from(borrow));
+            *a = v;
+            borrow = b1 || b2;
+        }
+        let Some(last) = a.iter().rposition(|x| *x != 0) else {
+            return 0.0;
+        };
+        let high = last * 64 + 63 - a[last].leading_zeros() as usize;
+        let shift = high.saturating_sub(52).max(1074);
+        let word = shift / 64;
+        let offset = shift % 64;
+        let mut q = a[word] >> offset;
+        if offset != 0 {
+            q |= a[word + 1] << (64 - offset);
+        }
+        let half = shift - 1;
+        let guard = a[half / 64] & (1u64 << (half % 64)) != 0;
+        let sticky = a[..half / 64].iter().any(|x| *x != 0)
+            || a[half / 64] & ((1u64 << (half % 64)) - 1) != 0;
+        q += u64::from(guard && (sticky || q & 1 != 0));
+        let sign = u64::from(negative) << 63;
+        if q < 1u64 << 52 {
+            return f64::from_bits(sign | q);
+        }
+        let top = 63 - q.leading_zeros() as usize;
+        let exponent = (shift + top) as i32 - 2148;
+        if exponent > 1023 {
+            return f64::from_bits(sign | (2047u64 << 52));
+        }
+        let significand = q >> (top - 52);
+        f64::from_bits(
+            sign | (((exponent + 1023) as u64) << 52) | (significand & ((1u64 << 52) - 1)),
+        )
+    }
+}
+fn exact_dot(values: impl IntoIterator<Item = (f64, f64)>) -> f64 {
+    let mut terms = values.into_iter().filter(|(x, y)| *x != 0.0 && *y != 0.0);
+    let Some((x, y)) = terms.next() else {
+        return 0.0;
+    };
+    if !x.is_finite() || !y.is_finite() {
+        return f64::NAN;
+    }
+    // A lone product needs no summation; IEEE multiplication already rounds it once.
+    let Some(second) = terms.next() else {
+        return x * y;
+    };
+    let mut sum = ExactDot::new();
+    sum.add(x, y);
+    for (x, y) in std::iter::once(second).chain(terms) {
+        if !x.is_finite() || !y.is_finite() {
+            return f64::NAN;
+        }
+        sum.add(x, y);
+    }
+    sum.finish()
+}
+fn compensated(values: impl IntoIterator<Item = f64>) -> f64 {
+    exact_dot(values.into_iter().map(|x| (x, 1.0)))
 }
 
 fn binary_parts(x: f64) -> (f64, i32) {
@@ -685,63 +795,40 @@ impl CheckedSensitivityImModel {
         if weighted.iter().any(|x| !x.finite()) {
             return Err("weighted sensitivity overflow");
         }
-        let scale = weighted.iter().map(|v| v.val().abs()).fold(0.0, f64::max);
-        if scale == 0.0 {
-            return Ok(T::zero());
-        }
-        // Only primals are normalized. Scaling an active jet before squaring
-        // overflows perfectly representable derivatives near a tiny positive norm.
-        let u: Vec<f64> = (0..weighted.len())
-            .map(|j| {
-                compensated(
-                    (j..weighted.len()).map(|i| weighted[i].val() / scale * self.lower[i][j]),
-                )
-            })
-            .collect();
-        let length = u.iter().fold(0.0_f64, |s, x| s.hypot(*x));
-        if length == 0.0 {
-            return Ok(T::zero());
-        }
-        let margin = scale * length;
-        let e: Vec<_> = u.iter().map(|x| x / length).collect();
-        let g: Vec<f64> = (0..weighted.len())
-            .map(|i| compensated((0..=i).map(|j| self.lower[i][j] * e[j])))
-            .collect();
-        let dm: Vec<f64> = (0..T::LANES)
-            .map(|a| compensated(weighted.iter().zip(&g).map(|(w, g)| w.first(a) * g)))
-            .collect();
-        let du: Vec<Vec<f64>> = if T::ORDER == 2 {
-            (0..T::LANES)
-                .map(|a| {
-                    (0..weighted.len())
-                        .map(|j| {
-                            compensated(
-                                (j..weighted.len())
-                                    .map(|i| weighted[i].first(a) * self.lower[i][j]),
-                            )
-                        })
-                        .collect()
+        let project = |lane: &dyn Fn(T) -> f64| -> Vec<f64> {
+            (0..weighted.len())
+                .map(|j| {
+                    exact_dot((j..weighted.len()).map(|i| (lane(weighted[i]), self.lower[i][j])))
                 })
                 .collect()
-        } else {
-            Vec::new()
         };
+        let u = project(&|x| x.val());
+        let margin = u.iter().fold(0.0_f64, |s, x| s.hypot(*x));
+        if !margin.is_finite() {
+            return Err("IM norm jet overflow");
+        }
+        if margin == 0.0 {
+            return Ok(T::zero());
+        }
+        let e: Vec<_> = u.iter().map(|x| x / margin).collect();
+        let du: Vec<_> = (0..T::LANES).map(|a| project(&|x| x.first(a))).collect();
+        let dm: Vec<_> = du
+            .iter()
+            .map(|d| exact_dot(d.iter().copied().zip(e.iter().copied())))
+            .collect();
         let result = T::jet(
             margin,
             |a| dm[a],
             |a, b| {
-                let linear = compensated((0..weighted.len()).map(|j| {
-                    e[j] * compensated(
-                        (j..weighted.len()).map(|i| weighted[i].second(a, b) * self.lower[i][j]),
-                    )
-                }));
+                let second = project(&|x| x.second(a, b));
+                let linear = exact_dot(e.iter().copied().zip(second));
                 // Exterior products avoid cancellation of parallel squared norms.
                 let curvature = compensated((0..weighted.len()).flat_map(|j| {
                     let du = &du;
                     let e = &e;
                     (j + 1..weighted.len()).map(move |k| {
-                        let da = compensated([e[j] * du[a][k], -e[k] * du[a][j]]);
-                        let db = compensated([e[j] * du[b][k], -e[k] * du[b][j]]);
+                        let da = exact_dot([(e[j], du[a][k]), (-e[k], du[a][j])]);
+                        let db = exact_dot([(e[j], du[b][k]), (-e[k], du[b][j])]);
                         balanced_product(&[da, db], &[margin])
                     })
                 }));
@@ -752,5 +839,37 @@ impl CheckedSensitivityImModel {
             return Err("IM norm jet overflow");
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod exact_reduction_tests {
+    use super::exact_dot;
+
+    #[test]
+    fn products_keep_overflow_underflow_and_rounding_residuals_until_cancellation() {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let terms = [(1e308, 1e308), (1e-100, 1.0), (-1e308, 1e308)];
+            assert_eq!(
+                exact_dot(order.map(|i| terms[i])).to_bits(),
+                1e-100_f64.to_bits()
+            );
+        }
+        let tiny = f64::from_bits(1);
+        assert_eq!(
+            exact_dot([(tiny, 0.5), (tiny, 0.5)]).to_bits(),
+            tiny.to_bits()
+        );
+        assert_eq!(
+            exact_dot([(1.0 + f64::EPSILON, 1.0 - f64::EPSILON), (-1.0, 1.0)]),
+            -f64::EPSILON.powi(2)
+        );
     }
 }

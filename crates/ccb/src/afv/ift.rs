@@ -360,6 +360,33 @@ impl<'a, const N: usize> Model<'a, N> {
         };
         self.diluted(ratio) * spot
     }
+    pub(super) fn reset_probability(
+        &self,
+        spot: f64,
+        event: &crate::events::ResolvedEvent,
+        strike: f64,
+    ) -> Result<Jet<N>, CbPricingError> {
+        let EventKind::Reset { trigger, .. } = &event.kind else {
+            return Ok(c(0.0));
+        };
+        let t = (event.date - self.contract.valuation_date) as f64 / 365.0;
+        let rf = self.seed(
+            self.market
+                .instantaneous_rate((t - 1.0 / 365.0).max(0.0), t),
+            2,
+        );
+        let carry = rf - self.borrow(self.market.borrow_rate(t)?);
+        let spot = self.spot(spot);
+        self.activation(
+            trigger.as_ref(),
+            event,
+            event.date,
+            spot,
+            strike,
+            carry,
+            self.sigma(spot),
+        )
+    }
     fn activation(
         &self,
         trigger: Option<&crate::contract::TriggerRule>,
@@ -1076,6 +1103,10 @@ impl<const N: usize, const B: usize> Tangents<N, B> {
             self.bonds[i] = std::array::from_fn(|j| b.d[j]);
         }
         Ok(())
+    }
+    pub(super) fn copy_reset_node(&mut self, index: usize, value: &[f64; N], cash: &[f64; B]) {
+        self.values[index] = *value;
+        self.bonds[index] = *cash;
     }
     pub fn result(&self, mid: usize) -> ([f64; 5], [f64; 4]) {
         (

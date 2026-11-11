@@ -1062,4 +1062,48 @@ mod smooth_boundary_regressions {
             });
         assert!((first.pre_calibration_normal_vol.d[0] - right.val).abs() < 1e-15);
     }
+
+    #[test]
+    fn w11_hull_white1f_decay_and_affine_jets_match_ode_and_series() {
+        use ql_curves::DiscountCurve;
+        use ql_time::Date;
+        type D = Dual2<2>;
+        let curve = DiscountCurve::new(Date(0), vec![1.0, 5.0], vec![D::one(); 2]);
+        for a0 in [0.0, 0.999e-6, 1e-6, 1.001e-6, 1e-5, 1e-4] {
+            let a = D::variable(a0, 0);
+            let sigma = D::variable(0.03, 1);
+            let hw = HullWhite1F { a, sigma };
+            for (t, maturity) in [(0.0, 1.0), (1.0, 3.0), (2.0, 2.5), (1.0, 1.0)] {
+                let dt = maturity - t;
+                let b = hw.b_factor(t, maturity);
+                let ode_b = hw_integrals(a, D::zero(), D::from_value(dt))[0];
+                close(b, ode_b, 2e-13);
+                // Integrals of (-u)^j exp(-a*u), j=0,1,2, independently
+                // differentiated before summing (not an AD quotient oracle).
+                for (j, got) in [b.val, b.d1[0], b.d2[0][0]].into_iter().enumerate() {
+                    let mut term = 1.0;
+                    let mut exact = 0.0;
+                    for n in 0..16 {
+                        exact += term * dt.powi(j as i32 + 1) / (n + j + 1) as f64;
+                        term *= -a0 * dt / (n + 1) as f64;
+                    }
+                    exact *= if j % 2 == 0 { 1.0 } else { -1.0 };
+                    assert!(
+                        (got - exact).abs() < 2e-14,
+                        "a={a0}, j={j}: {got} vs {exact}"
+                    );
+                }
+                let unit_variance = hw_integrals(a * 2.0, D::zero(), D::from_value(t))[0];
+                let expected_a = (-sigma * sigma * ode_b * ode_b * unit_variance * 0.5).exp();
+                let (affine_a, affine_b) = hw.zcb_affine_coeffs(&curve, t, maturity);
+                close(affine_b, ode_b, 2e-13);
+                close(affine_a, expected_a, 2e-13);
+                close(
+                    hw.zcb_price(&curve, t, maturity, D::from_value(0.02)),
+                    expected_a * (-ode_b * 0.02).exp(),
+                    2e-13,
+                );
+            }
+        }
+    }
 }

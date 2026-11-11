@@ -1840,7 +1840,7 @@ pub fn convertible_break_even_metrics(
         ));
     }
     let face = contract.spec.spec.face_per_unit.max(1e-12);
-    let parity = contract.state.conversion_ratio * market.spot / face * 100.0;
+    let parity = contract.state.conversion_ratio * market.effective_spot() / face * 100.0;
     let dirty_price_per_100 = cash_to_per_100(contract, dirty_cb_price);
     let conversion_premium_per_100 = dirty_price_per_100 - parity;
     let conversion_premium_rate = if parity > 0.0 {
@@ -2526,8 +2526,9 @@ pub(crate) fn price_with_callback(
     if !model_price.is_finite() {
         return Err(CbPricingError::NonFiniteResult);
     }
-    let parity =
-        contract.state.conversion_ratio * market.spot / contract.spec.spec.face_per_unit * 100.0;
+    let parity = contract.state.conversion_ratio * market.effective_spot()
+        / contract.spec.spec.face_per_unit
+        * 100.0;
     let premium = cash_to_per_100(contract, model_price) - parity;
     if !parity.is_finite() || !premium.is_finite() {
         return Err(CbPricingError::NonFiniteResult);
@@ -5430,8 +5431,9 @@ pub fn evaluate_afv_ift_cb_risk(
         pde_solves += count.get();
         theta = (rolled - result.total_price) / days;
     }
-    let parity =
-        contract.state.conversion_ratio * market.spot / contract.spec.spec.face_per_unit * 100.0;
+    let parity = contract.state.conversion_ratio * market.effective_spot()
+        / contract.spec.spec.face_per_unit
+        * 100.0;
     let capability = match result.diagnostics.capability.status {
         crate::diagnostics::CapabilityStatus::Supported => ModelCapability::Exact,
         crate::diagnostics::CapabilityStatus::Approximation => ModelCapability::Approximate,

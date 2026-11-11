@@ -4247,3 +4247,108 @@ fn callable_black_maturity_exercise_includes_only_residual_principal() {
         }
     }
 }
+
+#[test]
+fn w11_nss_zero_time_right_jets_and_parameter_time_mixed_derivatives() {
+    type D = Dual2<7>;
+    let curve = NelsonSiegelSvensson {
+        reference_date: Date(0),
+        beta0: D::variable(0.03, 0),
+        beta1: D::variable(-0.01, 1),
+        beta2: D::variable(0.02, 2),
+        beta3: D::variable(0.01, 3),
+        tau1: D::variable(1.0, 4),
+        tau2: D::variable(2.0, 5),
+    };
+    let time = D::variable(0.0, 6);
+    let z = curve.zero_rate(time);
+    let f = curve.forward_rate(time);
+    let df = curve.discount_factor(time);
+    let z0 = 0.02;
+    let z1 = 0.0175;
+    let z2 = (-0.01 - 2.0 * 0.02) / 3.0 - 2.0 * 0.01 / 12.0;
+    assert!((z.val - z0).abs() < 1e-16);
+    assert_eq!(f.val, z.val);
+    assert_eq!(df.val, 1.0);
+    assert!((z.d1[6] - z1).abs() < 1e-16);
+    assert!((f.d1[6] - 2.0 * z1).abs() < 1e-16);
+    assert!((df.d1[6] + z0).abs() < 1e-16);
+    assert!((z.d2[6][6] - z2).abs() < 1e-16);
+    assert!((f.d2[6][6] - 3.0 * z2).abs() < 1e-16);
+    assert!((df.d2[6][6] - (z0 * z0 - 2.0 * z1)).abs() < 1e-16);
+    for (i, mixed) in [0.0, -0.5, 0.5, 0.25, -0.015, -0.00125]
+        .into_iter()
+        .enumerate()
+    {
+        assert!((z.d2[i][6] - mixed).abs() < 1e-16);
+        assert!((f.d2[i][6] - 2.0 * mixed).abs() < 1e-16);
+        assert!((df.d2[i][6] - if i < 2 { -1.0 } else { 0.0 }).abs() < 1e-16);
+        assert_eq!(z.d2[i][6], z.d2[6][i]);
+        assert_eq!(f.d2[i][6], f.d2[6][i]);
+        assert_eq!(df.d2[i][6], df.d2[6][i]);
+    }
+    assert_eq!(curve.discount_factor(D::variable(-1.0, 6)).val, 1.0);
+    assert_eq!(curve.discount_factor(D::variable(-1.0, 6)).d1, [0.0; 7]);
+    let first = NelsonSiegelSvensson {
+        reference_date: Date(0),
+        beta0: Dual::from_value(0.03),
+        beta1: Dual::from_value(-0.01),
+        beta2: Dual::from_value(0.02),
+        beta3: Dual::from_value(0.01),
+        tau1: Dual::one(),
+        tau2: Dual::from_value(2.0),
+    };
+    let t = Dual::<1>::variable(0.0, 0);
+    assert!((first.zero_rate(t).d[0] - z1).abs() < 1e-16);
+    assert!((first.forward_rate(t).d[0] - 2.0 * z1).abs() < 1e-16);
+    assert!((first.discount_factor(t).d[0] + z0).abs() < 1e-16);
+}
+
+#[test]
+fn w11_nss_loading_crossover_jets_match_integrated_forward() {
+    type D = Dual2<3>;
+    let curve = NelsonSiegelSvensson {
+        reference_date: Date(0),
+        beta0: D::from_value(0.03),
+        beta1: D::variable(-0.01, 0),
+        beta2: D::from_value(0.02),
+        beta3: D::from_value(0.01),
+        tau1: D::variable(1.0, 1),
+        tau2: D::from_value(2.0),
+    };
+    for time in [
+        0.0, 1e-8, 0.999e-4, 1e-4, 1.001e-4, 0.999999, 1.0, 1.000001, 2.0,
+    ] {
+        let t = D::variable(time, 2);
+        let got = curve.zero_rate(t);
+        // z(t) = integral_0^1 f(u*t) du; this independent oracle avoids
+        // the cancellation-prone loading quotient altogether.
+        let mut expected = D::zero();
+        for n in 0..=1024 {
+            let weight = if n == 0 || n == 1024 {
+                1.0
+            } else if n % 2 == 0 {
+                2.0
+            } else {
+                4.0
+            };
+            expected += curve.forward_rate(t * (n as f64 / 1024.0)) * weight;
+        }
+        expected /= D::from_value(3.0 * 1024.0);
+        assert!((got.val - expected.val).abs() < 2e-14);
+        for i in 0..3 {
+            assert!((got.d1[i] - expected.d1[i]).abs() < 2e-13);
+            for j in 0..3 {
+                assert!(
+                    (got.d2[i][j] - expected.d2[i][j]).abs() < 2e-12,
+                    "t={time}, {got:?} vs {expected:?}"
+                );
+            }
+        }
+        let df = curve.discount_factor(t);
+        let f = curve.forward_rate(t);
+        assert!((f.val - got.val - time * got.d1[2]).abs() < 1e-15);
+        assert!((df.d1[2] + f.val * df.val).abs() < 1e-15);
+        assert!((df.d2[2][2] - (f.val * f.val - f.d1[2]) * df.val).abs() < 1e-15);
+    }
+}

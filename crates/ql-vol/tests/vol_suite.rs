@@ -448,3 +448,154 @@ fn normal_iv_zero_price_preserves_fixed_atm_right_and_time_mixed_jets() {
         assert!(zero_time.is_err() || zero_time.unwrap().d1[0] == 0.0);
     }
 }
+
+#[test]
+fn w11_zero_vol_black_scholes_delta_uses_forward_moneyness_and_carry() {
+    type D = Dual2<2>;
+    for (spot, strike, rate, div) in [
+        (100.0, 105.0, 0.10, 0.02),
+        (105.0, 100.0, -0.04, 0.07),
+        (100.0, 100.0, 0.02, 0.02),
+    ] {
+        let t = D::variable(1.0, 0);
+        let q = D::variable(div, 1);
+        let carry = (-q * t).exp();
+        let call = black_scholes_delta(
+            D::from_value(spot),
+            D::from_value(strike),
+            D::zero(),
+            t,
+            D::from_value(rate),
+            q,
+            true,
+        );
+        let put = black_scholes_delta(
+            D::from_value(spot),
+            D::from_value(strike),
+            D::zero(),
+            t,
+            D::from_value(rate),
+            q,
+            false,
+        );
+        let parity = call - put;
+        assert!((parity.val - carry.val).abs() < 1e-15);
+        for i in 0..2 {
+            assert!((parity.d1[i] - carry.d1[i]).abs() < 1e-15);
+            for j in 0..2 {
+                assert!((parity.d2[i][j] - carry.d2[i][j]).abs() < 1e-15);
+            }
+        }
+        let call_weight = if rate == div {
+            0.5
+        } else if rate > div {
+            1.0
+        } else {
+            0.0
+        };
+        assert!((call.val - call_weight * carry.val).abs() < 1e-15);
+        for is_call in [true, false] {
+            let delta = black_scholes_delta(spot, strike, 0.0, 1.0, rate, div, is_call);
+            let h = 1e-3;
+            let fd = (black_scholes_price(spot + h, strike, 0.0, 1.0, rate, div, is_call)
+                - black_scholes_price(spot - h, strike, 0.0, 1.0, rate, div, is_call))
+                / (2.0 * h);
+            assert!((delta - fd).abs() < 2e-11);
+        }
+    }
+    assert_eq!(
+        black_scholes_delta(100.0, 105.0, 0.0, 0.0, 0.1, 0.02, true),
+        0.0
+    );
+    assert_eq!(
+        black_scholes_delta(100.0, 100.0, 0.0, 0.0, 0.1, 0.02, false),
+        -0.5
+    );
+}
+
+#[test]
+fn w11_black_fixed_atm_zero_vol_right_jets_and_explicit_vega() {
+    type D = Dual2<4>;
+    for call in [true, false] {
+        for t0 in [0.25_f64, 1.0, 2.0] {
+            let f = D::variable(100.0, 2);
+            let t = D::variable(t0, 1);
+            let discount = D::variable(0.97, 3);
+            let vol = D::variable(0.0, 0);
+            let vega = discount * f * t.sqrt() / std::f64::consts::TAU.sqrt();
+            let got = black76_price(f, f, vol, t, discount, call);
+            assert_eq!(got.val, 0.0);
+            assert!((got.d1[0] - vega.val).abs() < 2e-14);
+            assert_eq!(got.d2[0][0], 0.0);
+            for i in 1..4 {
+                assert_eq!(got.d1[i], 0.0);
+                assert!((got.d2[0][i] - vega.d1[i]).abs() < 2e-14);
+                assert_eq!(got.d2[0][i], got.d2[i][0]);
+            }
+            let greeks = black76_greeks(f, f, vol, t, discount, call);
+            assert!(greeks.2.val.is_nan()); // No ordinary deterministic spot gamma.
+            assert!((greeks.3.val - vega.val).abs() < 2e-14);
+            assert!((greeks.3.d2[0][0] + vega.val * t0 / 4.0).abs() < 2e-14);
+            let first = black76_undiscounted(
+                Dual::from_value(100.0),
+                Dual::from_value(100.0),
+                Dual::<1>::variable(0.0, 0),
+                Dual::from_value(t0),
+                call,
+            );
+            assert!((first.d[0] - vega.val / 0.97).abs() < 2e-14);
+            for h in [1e-4, 1e-5] {
+                let price = black76_price(100.0, 100.0, h, t0, 0.97, call);
+                assert!((price / h - vega.val).abs() < 1e-7);
+            }
+        }
+        for (f, t) in [(90.0, 1.0), (110.0, 1.0), (100.0, 0.0)] {
+            let price = black76_undiscounted(
+                D::from_value(f),
+                D::from_value(100.0),
+                D::variable(0.0, 0),
+                D::from_value(t),
+                call,
+            );
+            assert_eq!(price.d1[0], 0.0);
+            assert_eq!(black76_greeks(f, 100.0, 0.0, t, 0.97, call).3, 0.0);
+        }
+    }
+}
+
+#[test]
+fn w11_black_zero_price_inverse_right_and_mixed_jets() {
+    type D = Dual2<3>;
+    for call in [true, false] {
+        for t0 in [0.25_f64, 1.0, 4.0] {
+            let f = D::variable(100.0, 2);
+            let t = D::variable(t0, 1);
+            let got = implied_black_vol(f, f, t, D::variable(0.0, 0), call).unwrap();
+            let slope = std::f64::consts::TAU.sqrt() / (100.0 * t0.sqrt());
+            assert_eq!(got.val, 0.0);
+            assert!((got.d1[0] - slope).abs() < 1e-16);
+            assert_eq!(got.d2[0][0], 0.0);
+            assert!((got.d2[0][1] + slope / (2.0 * t0)).abs() < 1e-16);
+            assert!((got.d2[0][2] + slope / 100.0).abs() < 1e-16);
+            assert_eq!(implied_black_vol(100.0, 100.0, t0, 0.0, call).unwrap(), 0.0);
+            let first = implied_black_vol(
+                Dual::from_value(100.0),
+                Dual::from_value(100.0),
+                Dual::from_value(t0),
+                Dual::<1>::variable(0.0, 0),
+                call,
+            )
+            .unwrap();
+            assert!((first.d[0] - slope).abs() < 1e-16);
+            for price in [0.01, 0.1] {
+                let u = price * slope;
+                let expansion = u + t0 * u * u * u / 24.0;
+                assert!(
+                    (implied_black_vol(100.0, 100.0, t0, price, call).unwrap() - expansion).abs()
+                        < 2e-15
+                );
+            }
+        }
+        assert!(implied_black_vol(100.0, 100.0, 0.0, 0.0, call).is_err());
+    }
+}

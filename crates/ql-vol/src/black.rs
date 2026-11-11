@@ -8,6 +8,20 @@ pub enum VolError {
     #[error("implied volatility solver failed")]
     SolverFailed,
 }
+fn intrinsic_delta(forward: f64, strike: f64, is_call: bool) -> f64 {
+    let call = if forward > strike {
+        1.0
+    } else if forward < strike {
+        0.0
+    } else {
+        0.5
+    };
+    if is_call { call } else { call - 1.0 }
+}
+
+/// At zero volatility and positive-time ATM, returns fixed-forward/strike
+/// right volatility jets. The caller must keep F and K equal in every lane;
+/// primal equality alone does not identify a joint F/K/volatility Hessian.
 #[inline]
 pub fn black76_undiscounted<T: Real>(forward: T, strike: T, vol: T, expiry: T, is_call: bool) -> T {
     if forward.val().is_nan()
@@ -22,7 +36,14 @@ pub fn black76_undiscounted<T: Real>(forward: T, strike: T, vol: T, expiry: T, i
     } else {
         (strike - forward).max_val(T::zero())
     };
-    if expiry.val() <= 0.0 || vol.val() <= 0.0 || forward.val() <= 0.0 || strike.val() <= 0.0 {
+    if expiry.val() <= 0.0 || forward.val() <= 0.0 || strike.val() <= 0.0 {
+        return intrinsic;
+    }
+    if vol.val() <= 0.0 {
+        if vol.val() == 0.0 && forward.val() == strike.val() {
+            let v = vol * expiry.sqrt();
+            return forward * (v - v * v * v / 24.0) / std::f64::consts::TAU.sqrt();
+        }
         return intrinsic;
     }
     let s = expiry.sqrt();
@@ -74,23 +95,13 @@ pub fn black_scholes_delta<T: Real>(
     dividend: T,
     is_call: bool,
 ) -> T {
-    if expiry.val() <= 0.0 || vol.val() <= 0.0 || spot.val() <= 0.0 || strike.val() <= 0.0 {
-        let intrinsic_sign = if is_call {
-            if spot.val() > strike.val() {
-                1.0
-            } else if spot.val() < strike.val() {
-                0.0
-            } else {
-                0.5
-            }
-        } else if spot.val() < strike.val() {
-            -1.0
-        } else if spot.val() > strike.val() {
-            0.0
-        } else {
-            -0.5
-        };
-        return T::from_f64(intrinsic_sign);
+    if expiry.val() <= 0.0 || spot.val() <= 0.0 || strike.val() <= 0.0 {
+        return T::from_f64(intrinsic_delta(spot.val(), strike.val(), is_call));
+    }
+    if vol.val() <= 0.0 {
+        let carry = (-dividend * expiry).exp();
+        let discounted_strike = strike * (-rate * expiry).exp();
+        return carry * intrinsic_delta((spot * carry).val(), discounted_strike.val(), is_call);
     }
     let sqrt_t = expiry.sqrt();
     let d1 = ((spot / strike).ln() + (rate - dividend + T::from_f64(0.5) * vol * vol) * expiry)
@@ -102,6 +113,8 @@ pub fn black_scholes_delta<T: Real>(
         discount * (d1.norm_cdf() - T::one())
     }
 }
+/// Zero-price ATM uses the same fixed-ATM right-jet convention as
+/// [`black76_undiscounted`]; zero-expiry volatility is unidentifiable.
 pub fn implied_black_vol<T: Real>(
     forward: T,
     strike: T,
@@ -109,6 +122,9 @@ pub fn implied_black_vol<T: Real>(
     undiscounted_price: T,
     is_call: bool,
 ) -> Result<T, VolError> {
+    if expiry.val() <= 0.0 {
+        return Err(VolError::InvalidInput);
+    }
     let sigma = ImpliedBlackVolatility::builder()
         .forward(forward.val())
         .strike(strike.val())
@@ -118,6 +134,10 @@ pub fn implied_black_vol<T: Real>(
         .build()
         .and_then(|x| x.calculate::<DefaultSpecialFn>())
         .ok_or(VolError::SolverFailed)?;
+    if forward.val() == strike.val() && undiscounted_price.val() == 0.0 {
+        let u = undiscounted_price * std::f64::consts::TAU.sqrt() / (forward * expiry.sqrt());
+        return Ok(u + expiry * u * u * u / 24.0);
+    }
     let residual =
         |v: T| black76_undiscounted(forward, strike, v, expiry, is_call) - undiscounted_price;
     let ss = T::from_f64(sigma);
@@ -139,6 +159,9 @@ pub fn implied_black_vol_dual2(
     implied_black_vol(forward, strike, expiry, undiscounted_price, is_call)
 }
 
+/// Returns (price, delta, gamma, vega, theta, rho, vanna, volga).
+/// At positive-time zero-vol ATM, vega is a fixed-ATM right derivative and
+/// gamma is NaN (the deterministic forward payoff has a kink).
 pub fn black76_greeks<T: Real>(
     forward: T,
     strike: T,
@@ -149,26 +172,25 @@ pub fn black76_greeks<T: Real>(
 ) -> (T, T, T, T, T, T, T, T) {
     if expiry.val() <= 0.0 || vol.val() <= 0.0 || forward.val() <= 0.0 || strike.val() <= 0.0 {
         let p = black76_price(forward, strike, vol, expiry, discount, is_call);
-        let delta_undisc = if is_call {
-            if forward.val() > strike.val() {
-                1.0
-            } else if forward.val() < strike.val() {
-                0.0
-            } else {
-                0.5
-            }
-        } else if forward.val() < strike.val() {
-            -1.0
-        } else if forward.val() > strike.val() {
-            0.0
+        let delta_undisc = intrinsic_delta(forward.val(), strike.val(), is_call);
+        let right_atm = expiry.val() > 0.0
+            && vol.val() == 0.0
+            && forward.val() > 0.0
+            && forward.val() == strike.val();
+        let vega = if right_atm {
+            discount * forward * expiry.sqrt() * (vol * expiry.sqrt() * 0.5).norm_pdf()
         } else {
-            -0.5
+            T::zero()
         };
         return (
             p,
             discount * T::from_f64(delta_undisc),
-            T::zero(),
-            T::zero(),
+            if right_atm {
+                T::from_f64(f64::NAN)
+            } else {
+                T::zero()
+            },
+            vega,
             T::zero(),
             -expiry * p,
             T::zero(),

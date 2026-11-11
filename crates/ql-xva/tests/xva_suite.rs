@@ -750,3 +750,102 @@ fn w10_checked_im_compensates_all_lanes_and_balances_concentration() {
         .unwrap();
     assert!((directional / 1e175 - 1.5).abs() < 1e-14);
 }
+
+#[test]
+fn w11_exact_im_full_exponent_span_and_all_jet_lanes() {
+    use ql_ad::{Dual, Dual2};
+    use ql_xva::*;
+    let model = |n, identity| {
+        CheckedSensitivityImModel::new(
+            (0..n)
+                .map(|i| SensitivityImFactor {
+                    id: i.to_string(),
+                    risk_weight: 1.0,
+                    concentration_threshold: None,
+                })
+                .collect(),
+            &(0..n)
+                .map(|i| {
+                    (0..n)
+                        .map(|j| if !identity || i == j { 1.0 } else { 0.0 })
+                        .collect()
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    let m = model(3, false);
+    for (v, expected) in [
+        ([1e16 + 2.0, 1.0, -1e16], 3.0_f64),
+        ([1e16, 3.0, -1e16 + 2.0], 5.0),
+        ([1e308, 1e-100, -1e308], 1e-100),
+    ] {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let v = order.map(|i| v[i]);
+            let scalar = m.evaluate_netted(&v).unwrap();
+            assert_eq!(scalar.margin.to_bits(), expected.to_bits());
+            assert_eq!(scalar.status, SensitivityImStatus::Smooth);
+            let first = m
+                .evaluate_netted(&v.map(|x| Dual::<2> { val: x, d: [x; 2] }))
+                .unwrap();
+            assert_eq!(first.margin.d, [expected; 2]);
+            assert_eq!(first.status, SensitivityImStatus::Smooth);
+            let jets = v.map(|x| Dual2::<2> {
+                val: x,
+                d1: [x; 2],
+                d2: [[x; 2]; 2],
+            });
+            for r in [
+                m.evaluate_netted(&jets),
+                m.evaluate(&jets.map(|x| ("0", x))),
+            ] {
+                let r = r.unwrap();
+                assert_eq!(r.margin.val.to_bits(), expected.to_bits());
+                assert_eq!(r.margin.d1, [expected; 2]);
+                assert_eq!(r.margin.d2, [[expected; 2]; 2]);
+                assert_eq!(r.status, SensitivityImStatus::Smooth);
+            }
+        }
+    }
+    for identity in [true, false] {
+        let m = model(2, identity);
+        let v = [1e308; 2];
+        let scalar = m.evaluate_netted(&v);
+        let first = m.evaluate_netted(&v.map(|x| Dual::<2> { val: x, d: [x; 2] }));
+        let second = m.evaluate_netted(&v.map(|x| Dual2::<2> {
+            val: x,
+            d1: [x; 2],
+            d2: [[x; 2]; 2],
+        }));
+        if identity {
+            let expected = 2.0_f64.sqrt() * 1e308;
+            assert!((scalar.unwrap().margin / expected - 1.0).abs() < 3e-16);
+            assert!(
+                first
+                    .unwrap()
+                    .margin
+                    .d
+                    .iter()
+                    .all(|x| (x / expected - 1.0).abs() < 5e-16)
+            );
+            assert!(
+                second
+                    .unwrap()
+                    .margin
+                    .d2
+                    .iter()
+                    .flatten()
+                    .all(|x| (x / expected - 1.0).abs() < 5e-16)
+            );
+        } else {
+            assert!(scalar.is_err() && first.is_err() && second.is_err());
+        }
+    }
+}

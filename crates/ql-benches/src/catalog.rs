@@ -1,6 +1,7 @@
 use crate::harness::{
     BenchConfig, ComparisonRow, configured_counts, run_comparison, with_config_override,
 };
+use crate::suites::ccb_suite::benchmark_ccb_multiequity_curvature_and_exact_compression;
 use ql_ad::{Dual, Dual2, Real, TapeVar};
 use ql_credit::asb_recursive_expected_tranche_loss;
 use ql_credit::{
@@ -3624,6 +3625,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_ccb_dynamic_im_mva_and_incremental_xva(scale),
         benchmark_ccb_batch_predeal_xva_greeks_and_hedge_sizing(scale),
         benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva(scale),
+        benchmark_ccb_multiequity_curvature_and_exact_compression(scale),
     ]
 }
 

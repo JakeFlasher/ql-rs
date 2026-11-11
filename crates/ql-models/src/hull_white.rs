@@ -1,3 +1,4 @@
+use crate::short_rate::decay_integral_ratio;
 use ql_ad::Real;
 use ql_curves::YieldTermStructure;
 use ql_math::MathError;
@@ -27,20 +28,11 @@ pub struct HullWhite1F<T: Real> {
 impl<T: Real> HullWhite1F<T> {
     pub fn b_factor(&self, t: f64, big_t: f64) -> T {
         let dt = big_t - t;
-        if (self.a * dt).val().abs() < 1e-6 {
-            let d = T::from_f64(dt);
-            d - self.a * d * d * 0.5 + self.a * self.a * d * d * d / 6.0
-        } else {
-            (T::one() - (-self.a * dt).exp()) / self.a
-        }
+        decay_integral_ratio(self.a * dt) * dt
     }
     fn short_rate_variance(&self, t: f64) -> T {
-        if (self.a * t).val().abs() < 1e-6 {
-            let tt = T::from_f64(t);
-            tt - self.a * tt * tt + self.a * self.a * tt * tt * tt * 2.0 / 3.0
-        } else {
-            (T::one() - (-self.a * T::from_f64(2.0 * t)).exp()) / (self.a * T::from_f64(2.0))
-        }
+        // Unit-sigma variance factor; callers supply sigma squared.
+        decay_integral_ratio(self.a * (2.0 * t)) * t
     }
     pub fn zcb_affine_coeffs(
         &self,

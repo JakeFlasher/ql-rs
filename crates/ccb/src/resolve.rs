@@ -1052,6 +1052,98 @@ pub(crate) fn conversion_terms_at(
     (conversion_price, ratio * principal_fraction)
 }
 
+/// Preserve nominal quotient provenance; a separately quoted ratio remains a
+/// multiplier. All entitlement factors are reduced before the single flooring.
+pub(crate) fn conversion_entitlement(
+    c: &ResolvedConvertibleBond,
+    date: ql_time::Date,
+    units: f64,
+    strike: f64,
+) -> Result<(f64, f64), CbPricingError> {
+    use crate::state::{decimal_ratio, rational_product_floor, whole_share_entitlement};
+    let error = || CbPricingError::ResourceLimit("exact conversion entitlement arithmetic".into());
+    let spec = &c.spec.spec;
+    let nominal = spec.conversion.initial_ratio
+        == spec.face_per_unit / spec.conversion.initial_price
+        || (|| {
+            let (rn, rd) = decimal_ratio(spec.conversion.initial_ratio)?;
+            let (kn, kd) = decimal_ratio(spec.conversion.initial_price)?;
+            let (fn_, fd) = decimal_ratio(spec.face_per_unit)?;
+            Some(rn.checked_mul(kn)?.checked_mul(fd)? == fn_.checked_mul(rd)?.checked_mul(kd)?)
+        })()
+        .unwrap_or(false);
+    let mut ns = Vec::new();
+    let mut ds = Vec::new();
+    let mut factor = |x: f64, inverse: bool| -> Result<(), CbPricingError> {
+        let (n, d) = decimal_ratio(x).ok_or_else(error)?;
+        ns.push(if inverse { d } else { n });
+        ds.push(if inverse { n } else { d });
+        Ok(())
+    };
+    factor(units, false)?;
+    factor(c.state.outstanding_principal, false)?;
+    factor(strike, true)?;
+    if !nominal {
+        factor(spec.conversion.initial_ratio, false)?;
+        factor(spec.conversion.initial_price, false)?;
+        factor(spec.face_per_unit, true)?;
+    }
+    // Partial redemption fractions are contractual decimals, not rounded
+    // products of the outstanding principal. Strike already includes all
+    // split/distribution/reset price projections in the selected term layer.
+    for e in &c.event_book.events {
+        if e.date <= c.valuation_date || e.date > date || !matches!(e.kind, EventKind::Redemption) {
+            continue;
+        }
+        if let Some(CorporateAction::PartialRedemption { fraction, .. }) = spec
+            .corporate_actions
+            .iter()
+            .find(|a| a.source_id() == e.source_id)
+        {
+            let (n, d) = decimal_ratio(*fraction).ok_or_else(error)?;
+            ns.push(d.checked_sub(n).ok_or_else(error)?);
+            ds.push(d);
+        }
+    }
+    fn gcd(mut a: u128, mut b: u128) -> u128 {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    }
+    for n in &mut ns {
+        for d in &mut ds {
+            let g = gcd(*n, *d);
+            if g > 0 {
+                *n /= g;
+                *d /= g;
+            }
+        }
+    }
+    let n = ns
+        .iter()
+        .try_fold(1u128, |a, b| a.checked_mul(*b))
+        .ok_or_else(error)?;
+    let d = ds
+        .iter()
+        .try_fold(1u128, |a, b| a.checked_mul(*b))
+        .filter(|d| *d > 0)
+        .ok_or_else(error)?;
+    let whole = rational_product_floor(&ns, &ds).ok_or_else(error)?;
+    if whole >= 1u128 << 53 {
+        return Err(error());
+    }
+    // Fast ordinary nominal path also shares the institutional entitlement helper.
+    if nominal && ns.len() == 3 {
+        if let Some((shares, cash)) =
+            whole_share_entitlement(units, c.state.outstanding_principal, strike)
+        {
+            return Ok((shares as f64, cash));
+        }
+    }
+    Ok((whole as f64, (n % d) as f64 / d as f64 * strike))
+}
+
 pub(crate) fn is_common_due_cash(
     contract: &ResolvedConvertibleBond,
     event: &ResolvedEvent,
@@ -1071,17 +1163,20 @@ pub(crate) fn common_due_cash(contract: &ResolvedConvertibleBond, events: &[Reso
         .sum()
 }
 
+pub(crate) fn default_cash_recovery_fraction(contract: &ResolvedConvertibleBond) -> f64 {
+    f64::from(matches!(
+        contract.spec.spec.default_terms.policy,
+        crate::contract::DefaultResolutionPolicy::BondRecovery
+            | crate::contract::DefaultResolutionPolicy::CashSettlement
+    ))
+}
+
 pub(crate) fn default_settlement(
     contract: &ResolvedConvertibleBond,
     date: ql_time::Date,
     recovery_cash: f64,
 ) -> f64 {
-    let recovery_cash = match contract.spec.spec.default_terms.policy {
-        crate::contract::DefaultResolutionPolicy::BondRecovery
-        | crate::contract::DefaultResolutionPolicy::CashSettlement => recovery_cash,
-        crate::contract::DefaultResolutionPolicy::EquityAndBondRecovery
-        | crate::contract::DefaultResolutionPolicy::StockSettlement => 0.0,
-    };
+    let recovery_cash = recovery_cash * default_cash_recovery_fraction(contract);
     let accrued_coupon = if contract.spec.spec.default_terms.accrued_coupon {
         contract
             .events_on(date)

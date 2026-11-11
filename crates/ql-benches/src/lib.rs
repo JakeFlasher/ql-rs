@@ -8,3 +8,9 @@ pub use harness::{
     BenchConfig, ComparisonRow, format_benchmark_report, format_markdown_table, publish_benchmarks,
     run_comparison, write_benchmark_report,
 };
+
+mod suites;
+pub use suites::ccb_suite::{
+    benchmark_ccb_multiequity_curvature_and_exact_compression,
+    benchmark_ccb_multiequity_curvature_and_exact_compression_ordered,
+};

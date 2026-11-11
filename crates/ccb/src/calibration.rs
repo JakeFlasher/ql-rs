@@ -4171,6 +4171,9 @@ pub struct HybridDeliveryParameterLoading {
 
 #[derive(Clone, Copy)]
 pub enum HybridDeliveryPanelModel<'a> {
+    RawAh {
+        config: &'a crate::pide::AhRawAfxDeliveryConfig<'a>,
+    },
     CrossCurrency {
         config: &'a CrossCurrencyDeliveryConfig<'a>,
         delivery: &'a ConversionDeliveryPolicy,
@@ -4489,6 +4492,88 @@ fn hybrid_trial_price(
                 &request,
             )
         }
+        HybridDeliveryPanelModel::RawAh { config: c } => {
+            let foreign = curve(c.hkd_discount_curve);
+            let mut carry = c.h_carry_curve.clone();
+            for v in &mut carry.values {
+                *v += get(HCarry);
+            }
+            let mut n = c.numerics.clone();
+            n.validate_refinement = false;
+            if refine {
+                for axis in &mut n.nodes {
+                    *axis = axis
+                        .checked_mul(2)
+                        .and_then(|n| n.checked_sub(1))
+                        .ok_or_else(|| delivery_fit_error("raw refinement overflow"))?;
+                }
+                n.time_steps_per_year = n
+                    .time_steps_per_year
+                    .checked_mul(2)
+                    .ok_or_else(|| delivery_fit_error("raw refinement time overflow"))?;
+            }
+            let a = policy(c.a_delivery, get(PrimaryPendingRecovery), primary_requested)?;
+            let h = policy(
+                c.h_delivery,
+                get(HPendingRecovery),
+                shifts.iter().any(|(p, _)| *p == HPendingRecovery),
+            )?;
+            let c = crate::pide::AhRawAfxDeliveryConfig {
+                h_spot_hkd: c.h_spot_hkd,
+                h_volatility: c.h_volatility + get(HVolatility),
+                h_carry_curve: &carry,
+                hkd_discount_curve: &foreign,
+                fx_spot_cny_per_hkd: c.fx_spot_cny_per_hkd,
+                fx_volatility: c.fx_volatility + get(FxVolatility),
+                correlations: c.correlations,
+                h_conversion_terms: c.h_conversion_terms,
+                h_corporate_actions: c.h_corporate_actions,
+                choice: c.choice,
+                h_fx_settlement: c.h_fx_settlement,
+                a_schedule: c.a_schedule,
+                h_schedule: c.h_schedule,
+                a_delivery: &a,
+                h_delivery: &h,
+                spreads: spreads(c.spreads),
+                h_delivery_borrow: c.h_delivery_borrow + get(HDeliveryBorrow),
+                numerics: &n,
+            };
+            let r = crate::pide::price_ah_raw_afx_delivery_with_tangents(
+                row.contract,
+                &m,
+                &c,
+                row.clauses,
+                &request,
+            )?;
+            let price_tangents = r
+                .sensitivities
+                .iter()
+                .map(|s| {
+                    s.price.ok_or_else(|| {
+                        delivery_fit_error("raw panel direction unavailable on this support chart")
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let cash_component_tangents = r
+                .sensitivities
+                .iter()
+                .map(|s| {
+                    s.cash_component
+                        .ok_or_else(|| delivery_fit_error("raw panel cash direction unavailable"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(HybridDeliveryTangentReport {
+                valuation: r.valuation,
+                parameters: parameters.to_vec(),
+                price_tangents,
+                cash_component_tangents,
+                derivative_status: r.sensitivities.iter().map(|s| s.status).collect(),
+                legal_states: r.legal_states,
+                primal_rollbacks: r.primal_rollbacks,
+                transport_steps: r.transport_steps,
+                peak_working_cells: r.peak_working_cells,
+            })
+        }
     }
 }
 fn hybrid_native_quote(
@@ -4504,6 +4589,7 @@ fn hybrid_native_quote(
             ..match row.model {
                 HybridDeliveryPanelModel::CrossCurrency { delivery, .. } => *delivery,
                 HybridDeliveryPanelModel::Ah { config } => *config.a_delivery,
+                HybridDeliveryPanelModel::RawAh { config } => *config.a_delivery,
             }
         };
         let r = CbDeliveryPanelRow {
@@ -4910,4 +4996,43 @@ impl DataSvd {
         }
         false
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct AhRawAfxOasReference<'a> {
+    pub market: &'a ConvertibleMarketSnapshot,
+    pub config: &'a crate::pide::AhRawAfxDeliveryConfig<'a>,
+    pub bracket: (f64, f64),
+}
+#[derive(Clone, Copy)]
+pub struct CbAhRawAfxPanelRow<'a> {
+    pub contract: &'a ResolvedConvertibleBond,
+    pub market: &'a ConvertibleMarketSnapshot,
+    pub config: &'a crate::pide::AhRawAfxDeliveryConfig<'a>,
+    pub clauses: &'a DeliveryClauseConfig,
+    pub quote: DeliveryFitQuote,
+    pub loadings: &'a [HybridDeliveryParameterLoading],
+    pub oas_reference: Option<AhRawAfxOasReference<'a>>,
+}
+pub fn calibrate_cb_ah_raw_afx_delivery_panel_joint(
+    rows: &[CbAhRawAfxPanelRow<'_>],
+    config: &CbHybridDeliveryCalibrationConfig,
+) -> Result<CbDeliveryCalibrationReport, CbPricingError> {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|r| CbHybridDeliveryPanelRow {
+            contract: r.contract,
+            market: r.market,
+            model: HybridDeliveryPanelModel::RawAh { config: r.config },
+            clauses: r.clauses,
+            quote: r.quote,
+            loadings: r.loadings,
+            oas_reference: r.oas_reference.map(|o| HybridDeliveryOasReference {
+                market: o.market,
+                model: HybridDeliveryPanelModel::RawAh { config: o.config },
+                bracket: o.bracket,
+            }),
+        })
+        .collect();
+    calibrate_cb_cross_currency_ah_delivery_panel_joint(&rows, config)
 }

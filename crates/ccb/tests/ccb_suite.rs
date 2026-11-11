@@ -62782,3 +62782,38 @@ fn w10_persistent_reset_layers_keep_owner_specific_strikes_and_budgets() {
         "{bounds:?}"
     );
 }
+
+#[test]
+fn w11_delivery_exact_decimal_entitlement_keeps_independent_ratios() {
+    let mut raw = hand_spec();
+    raw.coupons.clear();
+    raw.issuer_calls.clear();
+    raw.holder_puts.clear();
+    raw.resets.clear();
+    raw.corporate_actions.clear();
+    raw.conversion.minimum_units = 1.0;
+    raw.conversion.window_start = raw.issue_date;
+    raw.conversion.window_end = raw.maturity_date;
+    raw.conversion.initial_price = 30.0;
+    raw.conversion.initial_ratio = 100.0 / 30.0;
+    let date = Date::from_ymd(2024, 1, 3).unwrap();
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    let policy = ccb::ConversionDeliveryPolicy {
+        dividend_entitlement: ccb::PendingDividendEntitlement::NoneBeforeDelivery,
+        default_settlement: ccb::PendingDefaultSettlement::Zero,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    for ratio in [100.0 / 30.0, 3.333333333333333, 3.4] {
+        raw.conversion.initial_ratio = ratio;
+        let c = resolve_contract(raw.clone().validate().unwrap(), &calendar, date, None).unwrap();
+        let d = ccb::resolve_conversion_delivery(&c, date, 30.0, 10.0, &policy).unwrap();
+        if ratio == 100.0 / 30.0 {
+            assert_eq!((d.shares, d.fixed_cash), (100.0, 0.0));
+        } else if ratio < 100.0 / 30.0 {
+            assert_eq!(d.shares, 99.0);
+            assert!(d.fixed_cash > 29.999999999);
+        } else {
+            assert_eq!((d.shares, d.fixed_cash), (102.0, 0.0));
+        }
+    }
+}

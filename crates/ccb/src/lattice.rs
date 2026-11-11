@@ -566,11 +566,7 @@ pub fn price_tf_lattice(
                     .map(|j| geometry.spot(k, j))
                     .collect()
             },
-            |k, j| {
-                geometry
-                    .row(k, j, geometry.carries[k], sigma)
-                    .map(|r| r.to_vec())
-            },
+            |k, j, carry, local_sigma| geometry.row(k, j, carry, local_sigma).map(|r| r.to_vec()),
         );
     }
     let steps = times.len() - 1;
@@ -2212,7 +2208,31 @@ pub fn price_willow_tree_cb(
                         .collect()
                 }
             },
-            |k, j| {
+            |k, j, carry, local_sigma| {
+                let dt = times[k + 1] - times[k];
+                if use_smile
+                    || config.jdcev.is_some()
+                    || contract.spec.spec.default_terms.equity_loss != 1.0
+                    || matches!(
+                        contract.spec.spec.default_terms.policy,
+                        DefaultResolutionPolicy::StockSettlement
+                            | DefaultResolutionPolicy::EquityAndBondRecovery
+                    )
+                {
+                    let destinations: Vec<_> =
+                        (0..nodes.len()).map(|i| willow_spot(k + 1, i)).collect();
+                    let spot = if k == 0 {
+                        effective_spot
+                    } else {
+                        willow_spot(k, j)
+                    };
+                    let forward = spot * (carry * dt).exp();
+                    return Ok(willow_three_point_row(
+                        &destinations,
+                        forward,
+                        forward * forward * (local_sigma * local_sigma * dt).exp(),
+                    ));
+                }
                 if k == 0 {
                     Ok((0..nodes.len())
                         .map(|i| (i, 1.0 / nodes.len() as f64))
@@ -3131,7 +3151,7 @@ fn needs_persistent_event_lattice(
 /// a complete conversion-term layer, so later observations use the executed strike.
 pub(crate) struct LatticeResetLayers {
     pub(crate) legal: crate::pide::LegalLayers,
-    variants: Vec<ResolvedConvertibleBond>,
+    pub(crate) variants: Vec<ResolvedConvertibleBond>,
     pub(crate) resets: Vec<String>,
 }
 impl LatticeResetLayers {
@@ -3301,7 +3321,7 @@ fn persistent_event_lattice(
     request: &DiagnosticsRequest,
     times: &[f64],
     spots: impl Fn(usize) -> Vec<f64>,
-    row: impl Fn(usize, usize) -> Result<Vec<(usize, f64)>, CbPricingError>,
+    row: impl Fn(usize, usize, f64, f64) -> Result<Vec<(usize, f64)>, CbPricingError>,
 ) -> Result<TfLatticeResult, CbPricingError> {
     if cfg.dividend_policy == DiscreteDividendPolicy::StrictReject && !m.dividends.is_empty() {
         return Err(CbPricingError::UnsupportedClause(
@@ -3361,9 +3381,24 @@ fn persistent_event_lattice(
         }
         Ok(out)
     };
-    let recovery = m
+    let base_recovery = m
         .credit_recovery
         .unwrap_or(c.spec.spec.default_terms.recovery_rate);
+    let recovery =
+        if c.spec.spec.credit_support.secured || c.spec.spec.credit_support.guarantor.is_some() {
+            base_recovery + 0.25 * (1.0 - base_recovery)
+        } else {
+            base_recovery
+        };
+    let equity_loss = c.spec.spec.default_terms.equity_loss;
+    let local_credit = cfg.use_volatility_smile && m.equity_smile.is_some()
+        || cfg.jdcev.is_some()
+        || equity_loss != 1.0
+        || matches!(
+            c.spec.spec.default_terms.policy,
+            DefaultResolutionPolicy::StockSettlement
+                | DefaultResolutionPolicy::EquityAndBondRecovery
+        );
     let mut next = vec![LayerValue::default(); states * counts.last().copied().unwrap_or(1)];
     for k in (0..times.len()).rev() {
         let terminal = k + 1 == times.len();
@@ -3401,7 +3436,11 @@ fn persistent_event_lattice(
             )
         };
         let df = (-rf * dt).exp();
-        let survival = (-h * dt).exp();
+        let carry = if terminal {
+            0.0
+        } else {
+            lattice_carry_rate(m, t, times[k + 1], sigma)?
+        };
         for mask in 0..layers.variants.len() {
             let observation_strike = layers.terms(mask, legal_date, true).0;
             for history in 0..layers.legal.count {
@@ -3429,6 +3468,23 @@ fn persistent_event_lattice(
                         }
                     }
                     let (strike, ratio) = layers.terms(executed, legal_date, false);
+                    let base_sigma = if cfg.use_volatility_smile && m.equity_smile.is_some() {
+                        m.local_smile_volatility(stock, sigma)
+                    } else {
+                        m.effective_volatility(sigma)
+                    };
+                    let local_sigma = cfg
+                        .jdcev
+                        .map_or(base_sigma, |p| p.local_volatility(stock, base_sigma));
+                    let local_hazard = cfg.jdcev.map_or(h, |p| p.local_hazard(stock, h));
+                    let survival = (-local_hazard * dt).exp();
+                    let compensated = cfg.jdcev.is_some_and(|p| p.compensate_default_drift);
+                    let drift = carry
+                        + if compensated {
+                            local_hazard * equity_loss
+                        } else {
+                            0.0
+                        };
                     let idx = executed * layers.legal.count + observed;
                     let common = crate::resolve::common_due_cash(c, events);
                     let mut v = if terminal {
@@ -3440,7 +3496,7 @@ fn persistent_event_lattice(
                         }
                     } else {
                         let mut v = LayerValue::default();
-                        for (q, p) in row(k, j)? {
+                        for (q, p) in row(k, j, drift, local_sigma)? {
                             let child = if interpolate_actions && stocks[j] != raw[j] {
                                 interpolate_layer_value(
                                     &destinations,
@@ -3456,14 +3512,30 @@ fn persistent_event_lattice(
                                 v.outcomes[a] += p * child.outcomes[a] * survival;
                             }
                         }
-                        v.value = df * (v.value - v.cash + survival * v.cash);
+                        let equity_df = if compensated { df * survival } else { df };
+                        v.value = equity_df * (v.value - v.cash) + df * survival * v.cash;
                         v.cash *= df * survival;
-                        let rec = df
-                            * (1.0 - survival)
-                            * c.outstanding_principal_after_events_at(t)
-                            * recovery;
-                        v.value += rec;
-                        v.cash += rec;
+                        let cash_rec = c.outstanding_principal_after_events_at(t) * recovery;
+                        let stock_rec = diluted_conversion_ratio(ratio, cfg.dilution.as_ref())
+                            * (1.0 - equity_loss)
+                            * stock;
+                        let (default_total, default_cash) = if matches!(
+                            c.spec.spec.default_terms.policy,
+                            DefaultResolutionPolicy::StockSettlement
+                        ) {
+                            (stock_rec, 0.0)
+                        } else {
+                            (
+                                if local_credit {
+                                    cash_rec.max(stock_rec)
+                                } else {
+                                    cash_rec
+                                },
+                                cash_rec,
+                            )
+                        };
+                        v.value += df * (1.0 - survival) * default_total;
+                        v.cash += df * (1.0 - survival) * default_cash;
                         v.outcomes[3] += 1.0 - survival;
                         v
                     };
@@ -3495,7 +3567,9 @@ fn persistent_event_lattice(
                             }
                         }
                         for e in events {
-                            if exercise_priority(&e.kind) != winner {
+                            if !matches!(e.kind, EventKind::MakeWhole)
+                                && exercise_priority(&e.kind) != winner
+                            {
                                 continue;
                             }
                             match &e.kind {
@@ -3513,8 +3587,8 @@ fn persistent_event_lattice(
                                         stock,
                                         rf,
                                         m.borrow_rate(t)?,
-                                        h,
-                                        sigma,
+                                        local_hazard,
+                                        local_sigma,
                                     );
                                     if v.value >= ceiling {
                                         v = if available && parity >= ceiling {
@@ -3524,12 +3598,22 @@ fn persistent_event_lattice(
                                         };
                                     }
                                 }
+                                EventKind::MakeWhole if available => {
+                                    let conversion = make_whole_conversion(c, ratio, stock, date)?
+                                        * cfg.dilution.as_ref().map_or(1.0, |terms| {
+                                            terms.effective_ratio_multiplier(ratio)
+                                        })
+                                        + e.cash_amount.max(0.0);
+                                    if conversion > v.value {
+                                        v = LayerValue::stop(conversion, 0.0, 0);
+                                    }
+                                }
                                 EventKind::HolderPut { price, .. } => {
                                     let put = effective_put_floor_with_notice(
                                         *price,
                                         put_notice_days_on(c, date),
                                         rf,
-                                        h,
+                                        local_hazard,
                                     );
                                     if put > v.value {
                                         v = LayerValue::stop(put, put, 2);

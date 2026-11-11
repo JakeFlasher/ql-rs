@@ -201,12 +201,19 @@ fn price_observation(expected: f64, actual: Option<f64>, tolerance: f64) -> Pric
         Some(value) if value.is_finite() => {
             let absolute = (value - expected).abs();
             let scale = 1.0 + expected.abs();
-            let relative = absolute / scale;
-            (
-                Some(absolute),
-                Some(relative),
-                absolute <= tolerance * scale,
-            )
+            let bound = tolerance * scale;
+            if absolute.is_finite() && bound.is_finite() {
+                (Some(absolute), Some(absolute / scale), absolute <= bound)
+            } else {
+                let unit = 1.0_f64.max(expected.abs());
+                let relative =
+                    (value / unit - expected / unit).abs() / (1.0 / unit + expected.abs() / unit);
+                (
+                    absolute.is_finite().then_some(absolute),
+                    Some(relative),
+                    relative.is_finite() && relative <= tolerance,
+                )
+            }
         }
         _ => (None, None, false),
     };
