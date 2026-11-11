@@ -554,6 +554,25 @@ pub fn price_tf_lattice(
         use_smile,
         node_base_sigma,
     )?;
+    if needs_persistent_event_lattice(contract, market, config.future_trigger_mode) {
+        return persistent_event_lattice(
+            contract,
+            market,
+            config,
+            request,
+            &times,
+            |k| {
+                (0..geometry.count(k))
+                    .map(|j| geometry.spot(k, j))
+                    .collect()
+            },
+            |k, j| {
+                geometry
+                    .row(k, j, geometry.carries[k], sigma)
+                    .map(|r| r.to_vec())
+            },
+        );
+    }
     let steps = times.len() - 1;
     let terminal_nodes = geometry.count(steps);
     let total_nodes = geometry.offset(steps + 1);
@@ -1670,6 +1689,20 @@ fn build_time_grid(
             .filter(|time| *time > 0.0 && *time < maturity),
     );
     times.extend(crate::afv::conversion_grid_times(contract, maturity));
+    if contract
+        .spec
+        .spec
+        .resets
+        .iter()
+        .any(|r| r.trigger.is_some())
+    {
+        for day in 1..=(maturity * 365.0).ceil() as i32 {
+            let date = contract.valuation_date.add_days(day);
+            if contract.calendar.is_business_day(date).unwrap_or(false) {
+                times.push(day as f64 / 365.0);
+            }
+        }
+    }
     times.extend(market.curve_knot_times(maturity));
     times.push(0.0);
     times.push(maturity);
@@ -2161,6 +2194,54 @@ pub fn price_willow_tree_cb(
         (effective_spot * (mu * time + vol_time * nodes[node]).exp() - dividend_pv[step]).max(1e-12)
     };
 
+    if needs_persistent_event_lattice(contract, market, config.future_trigger_mode) {
+        let result = persistent_event_lattice(
+            contract,
+            market,
+            &tf_config,
+            request,
+            &times,
+            |k| {
+                if k == 0 {
+                    vec![effective_spot]
+                } else {
+                    let (mu, v) = spot_params[k];
+                    nodes
+                        .iter()
+                        .map(|z| effective_spot * (mu * times[k] + v * z).exp())
+                        .collect()
+                }
+            },
+            |k, j| {
+                if k == 0 {
+                    Ok((0..nodes.len())
+                        .map(|i| (i, 1.0 / nodes.len() as f64))
+                        .collect())
+                } else {
+                    let rho = (times[k] / times[k + 1]).sqrt();
+                    let mean = rho * nodes[j];
+                    Ok(willow_three_point_row(
+                        &nodes,
+                        mean,
+                        mean * mean + 1.0 - rho * rho,
+                    ))
+                }
+            },
+        )?;
+        return Ok(WillowTreeCbResult {
+            total_price: result.total_price,
+            clean_price: result.total_price
+                - crate::analytics::accrued_interest_per_100(contract)
+                    * contract.spec.spec.face_per_unit
+                    / 100.0,
+            bond_floor: result.bond_floor,
+            option_value: result.equity_value,
+            spatial_nodes: nodes.len(),
+            time_steps,
+            max_transition_moment_error,
+            diagnostics: result.diagnostics,
+        });
+    }
     let initial_ratio = contract.state.conversion_ratio;
     let terminal_date = contract.event_grid.dates.last().copied();
     let terminal_cash = event_cash(contract, terminal_date).max(0.0).max(
@@ -3031,4 +3112,532 @@ pub(crate) fn check_tf_geometry(
         contract, &market, config, maturity, sigma, spot, base, smile, local,
     )
     .map(|_| ())
+}
+
+fn needs_persistent_event_lattice(
+    c: &ResolvedConvertibleBond,
+    m: &ConvertibleMarketSnapshot,
+    mode: FutureTriggerMode,
+) -> bool {
+    (mode == FutureTriggerMode::ExactDiscreteState
+        && c.spec.spec.resets.iter().any(|r| r.trigger.is_some()))
+        || c.event_grid
+            .dates
+            .iter()
+            .any(|d| crate::resolve::passive_actions_on(c, m, *d).len() > 1)
+}
+
+/// Executed reset bits are distinct from rolling close histories. Each bit selects
+/// a complete conversion-term layer, so later observations use the executed strike.
+pub(crate) struct LatticeResetLayers {
+    pub(crate) legal: crate::pide::LegalLayers,
+    variants: Vec<ResolvedConvertibleBond>,
+    pub(crate) resets: Vec<String>,
+}
+impl LatticeResetLayers {
+    pub(crate) fn new(
+        c: &ResolvedConvertibleBond,
+        max: usize,
+        exact: bool,
+    ) -> Result<Self, CbPricingError> {
+        let legal = if exact {
+            crate::pide::LegalLayers::for_delivery(c, max)?
+        } else {
+            crate::pide::LegalLayers {
+                triggers: vec![],
+                count: 1,
+                initial: 0,
+            }
+        };
+        let resets: Vec<_> = c
+            .event_book
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::Reset {
+                        trigger: Some(_),
+                        ..
+                    }
+                ) && e.date >= c.valuation_date
+            })
+            .map(|e| e.source_id.clone())
+            .collect();
+        let count = 1usize
+            .checked_shl(resets.len() as u32)
+            .filter(|n| n.checked_mul(legal.count).is_some_and(|v| v <= max))
+            .ok_or_else(|| {
+                CbPricingError::ResourceLimit("persistent lattice reset/history product".into())
+            })?;
+        if count
+            .checked_mul(c.event_book.events.len().max(1))
+            .is_none_or(|n| n > 4_000_000)
+        {
+            return Err(CbPricingError::ResourceLimit(
+                "persistent reset term storage".into(),
+            ));
+        }
+        let mut variants = Vec::with_capacity(count);
+        for mask in 0..count {
+            let mut v = crate::pide::root_reset_anchor(c);
+            v.state.reset_active = false;
+            for event in &mut v.event_book.events {
+                if let Some(j) = resets.iter().position(|id| *id == event.source_id) {
+                    if let EventKind::Reset { price, trigger, .. } = &mut event.kind {
+                        if mask & (1 << j) == 0 {
+                            *price = 0.0;
+                        }
+                        *trigger = None;
+                    }
+                }
+            }
+            variants.push(crate::pide::root_reset_anchor(&v));
+        }
+        Ok(Self {
+            legal,
+            variants,
+            resets,
+        })
+    }
+    pub(crate) fn terms(&self, mask: usize, date: ql_time::Date, close: bool) -> (f64, f64) {
+        if !close {
+            return conversion_terms_at(&self.variants[mask], Some(date), true);
+        }
+        let mut c = self.variants[mask].clone();
+        for e in &mut c.event_book.events {
+            if e.date == date && self.resets.contains(&e.source_id) {
+                e.kind = EventKind::MakeWhole;
+            }
+        }
+        conversion_terms_at(&c, Some(date), true)
+    }
+    pub(crate) fn notice_terms(
+        &self,
+        mask: usize,
+        date: ql_time::Date,
+        start: ql_time::Date,
+        close: bool,
+    ) -> (f64, f64) {
+        let mut c = self.variants[mask].clone();
+        for e in &mut c.event_book.events {
+            if (e.date > start
+                && matches!(
+                    e.kind,
+                    EventKind::Reset { .. }
+                        | EventKind::CorporateAction(
+                            crate::contract::CorporateAction::DownwardReset { .. }
+                        )
+                ))
+                || (close && e.date == date && self.resets.contains(&e.source_id))
+            {
+                e.kind = EventKind::MakeWhole;
+            }
+        }
+        conversion_terms_at(&c, Some(date), true)
+    }
+    pub(crate) fn active(
+        &self,
+        c: &ResolvedConvertibleBond,
+        history: usize,
+        e: &crate::events::ResolvedEvent,
+        spot: f64,
+        strike: f64,
+        mode: FutureTriggerMode,
+    ) -> Result<bool, CbPricingError> {
+        let rule = match &e.kind {
+            EventKind::Reset { trigger, .. }
+            | EventKind::IssuerCall { trigger, .. }
+            | EventKind::HolderPut { trigger, .. } => trigger.as_ref(),
+            _ => None,
+        };
+        let Some(rule) = rule else {
+            return Ok(true);
+        };
+        if mode == FutureTriggerMode::ExactDiscreteState {
+            let owner = crate::resolve::clause_owner(c, e)?;
+            let layer = self
+                .legal
+                .triggers
+                .iter()
+                .find(|t| t.owner == owner)
+                .ok_or_else(|| {
+                    CbPricingError::InvalidRequest("missing lattice clause owner".into())
+                })?;
+            Ok(layer
+                .space
+                .active(history / layer.stride % layer.space.state_count))
+        } else if mode == FutureTriggerMode::FrozenTriggerStatus {
+            crate::resolve::frozen_clause_active(c, e)
+        } else {
+            Ok(rule.qualifies(spot.max(f64::MIN_POSITIVE), strike))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct LayerValue {
+    value: f64,
+    cash: f64,
+    outcomes: [f64; 4],
+}
+impl LayerValue {
+    fn stop(value: f64, cash: f64, action: usize) -> Self {
+        let mut outcomes = [0.0; 4];
+        outcomes[action] = 1.0;
+        Self {
+            value,
+            cash,
+            outcomes,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persistent_event_lattice(
+    c: &ResolvedConvertibleBond,
+    m: &ConvertibleMarketSnapshot,
+    cfg: &TfLatticeConfig,
+    request: &DiagnosticsRequest,
+    times: &[f64],
+    spots: impl Fn(usize) -> Vec<f64>,
+    row: impl Fn(usize, usize) -> Result<Vec<(usize, f64)>, CbPricingError>,
+) -> Result<TfLatticeResult, CbPricingError> {
+    if cfg.dividend_policy == DiscreteDividendPolicy::StrictReject && !m.dividends.is_empty() {
+        return Err(CbPricingError::UnsupportedClause(
+            "discrete dividends rejected by strict lattice policy".into(),
+        ));
+    }
+    let layers = LatticeResetLayers::new(
+        c,
+        cfg.max_trigger_states,
+        cfg.future_trigger_mode == FutureTriggerMode::ExactDiscreteState,
+    )?;
+    let states = layers.legal.count * layers.variants.len();
+    let counts: Vec<_> = (0..times.len()).map(|k| spots(k).len()).collect();
+    let nodes = counts.iter().try_fold(0usize, |a, n| a.checked_add(*n));
+    if nodes
+        .and_then(|n| n.checked_mul(states))
+        .and_then(|n| n.checked_mul(6))
+        .is_none_or(|n| n > cfg.max_nodes.saturating_mul(6))
+    {
+        return Err(CbPricingError::ResourceLimit(
+            "lattice node/history/reset work product".into(),
+        ));
+    }
+    let sigma = m.equity_surface.as_ref().unwrap().flat_volatility;
+    let mut actions = std::collections::BTreeMap::new();
+    for &t in times {
+        let date = c.valuation_date.add_days((365.0 * t).round() as i32);
+        if (date - c.valuation_date) as f64 / 365.0 == t && t > 0.0 {
+            actions.insert(date, crate::resolve::passive_actions_on(c, m, date));
+        }
+    }
+    // The coordinate map is carried forward once; no post-action term ever
+    // multiplies a cum-action spot. Affine maps commute with deterministic carry.
+    let interpolate_actions =
+        cfg.dividend_policy == DiscreteDividendPolicy::JumpInterpolation && sigma > 1e-8;
+    let mapped_spots = |k: usize, inclusive: bool| -> Result<Vec<f64>, CbPricingError> {
+        let t = times[k];
+        let mut out = spots(k);
+        for (&date, maps) in &actions {
+            let at = (date - c.valuation_date) as f64 / 365.0;
+            if at > t || (!inclusive && at == t) {
+                break;
+            }
+            if interpolate_actions && at < t {
+                continue;
+            }
+            let growth = if t > at {
+                (lattice_carry_rate(m, at, t, sigma)? * (t - at)).exp()
+            } else {
+                1.0
+            };
+            for s in &mut out {
+                for a in maps {
+                    *s = crate::resolve::corporate_action_spot(*s / growth, a) * growth;
+                }
+            }
+        }
+        Ok(out)
+    };
+    let recovery = m
+        .credit_recovery
+        .unwrap_or(c.spec.spec.default_terms.recovery_rate);
+    let mut next = vec![LayerValue::default(); states * counts.last().copied().unwrap_or(1)];
+    for k in (0..times.len()).rev() {
+        let terminal = k + 1 == times.len();
+        let t = times[k];
+        let date = c.valuation_date.add_days((t * 365.0).round() as i32);
+        let exact = (date - c.valuation_date) as f64 / 365.0 == t;
+        let legal_date = crate::afv::conversion_eligibility_date(c, t);
+        let events = if exact { c.events_on(date) } else { &[] };
+        let stocks = mapped_spots(k, true)?;
+        let raw = spots(k);
+        let destinations = if !terminal && interpolate_actions {
+            spots(k + 1)
+        } else {
+            vec![]
+        };
+        let pre_market = if exact
+            && !events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::Dividend | EventKind::CorporateAction(_)))
+            && m.dividends.iter().any(|d| d.date == date)
+        {
+            Some(mapped_spots(k, false)?)
+        } else {
+            None
+        };
+        let n = stocks.len();
+        let mut current = vec![LayerValue::default(); states * n];
+        let (dt, rf, h) = if terminal {
+            (0.0, 0.0, 0.0)
+        } else {
+            (
+                times[k + 1] - t,
+                m.instantaneous_rate(t, times[k + 1]),
+                m.average_hazard_rate(t, times[k + 1]),
+            )
+        };
+        let df = (-rf * dt).exp();
+        let survival = (-h * dt).exp();
+        for mask in 0..layers.variants.len() {
+            let observation_strike = layers.terms(mask, legal_date, true).0;
+            for history in 0..layers.legal.count {
+                for (j, &stock) in stocks.iter().enumerate() {
+                    let observed = if exact && c.calendar.is_business_day(date)? {
+                        layers
+                            .legal
+                            .observe(history, date, stock, observation_strike, k == 0)
+                    } else {
+                        history
+                    };
+                    let mut executed = mask;
+                    for e in events {
+                        if let Some(bit) = layers.resets.iter().position(|id| *id == e.source_id) {
+                            if layers.active(
+                                c,
+                                observed,
+                                e,
+                                stock,
+                                observation_strike,
+                                cfg.future_trigger_mode,
+                            )? {
+                                executed |= 1 << bit;
+                            }
+                        }
+                    }
+                    let (strike, ratio) = layers.terms(executed, legal_date, false);
+                    let idx = executed * layers.legal.count + observed;
+                    let common = crate::resolve::common_due_cash(c, events);
+                    let mut v = if terminal {
+                        let cash = event_cash(c, Some(date)) - common;
+                        LayerValue {
+                            value: cash,
+                            cash,
+                            ..Default::default()
+                        }
+                    } else {
+                        let mut v = LayerValue::default();
+                        for (q, p) in row(k, j)? {
+                            let child = if interpolate_actions && stocks[j] != raw[j] {
+                                interpolate_layer_value(
+                                    &destinations,
+                                    &next[idx * counts[k + 1]..(idx + 1) * counts[k + 1]],
+                                    destinations[q] * stocks[j] / raw[j],
+                                )
+                            } else {
+                                next[idx * counts[k + 1] + q]
+                            };
+                            v.value += p * child.value;
+                            v.cash += p * child.cash;
+                            for a in 0..4 {
+                                v.outcomes[a] += p * child.outcomes[a] * survival;
+                            }
+                        }
+                        v.value = df * (v.value - v.cash + survival * v.cash);
+                        v.cash *= df * survival;
+                        let rec = df
+                            * (1.0 - survival)
+                            * c.outstanding_principal_after_events_at(t)
+                            * recovery;
+                        v.value += rec;
+                        v.cash += rec;
+                        v.outcomes[3] += 1.0 - survival;
+                        v
+                    };
+                    if let Some(e) = events.iter().find(|e| matches!(e.kind, EventKind::Default)) {
+                        let cash = default_settlement(c, date, e.cash_amount);
+                        v = LayerValue::stop(cash, cash, 3);
+                    } else {
+                        let available = c.conversion_is_available(legal_date);
+                        let parity = diluted_conversion_ratio(ratio, cfg.dilution.as_ref()) * stock;
+                        let mut winner = None;
+                        for priority in &c.event_book.conflict_policy.priority {
+                            for e in events {
+                                if exercise_priority(&e.kind) == Some(*priority)
+                                    && layers.active(
+                                        c,
+                                        observed,
+                                        e,
+                                        stock,
+                                        strike,
+                                        cfg.future_trigger_mode,
+                                    )?
+                                {
+                                    winner = Some(*priority);
+                                    break;
+                                }
+                            }
+                            if winner.is_some() {
+                                break;
+                            }
+                        }
+                        for e in events {
+                            if exercise_priority(&e.kind) != winner {
+                                continue;
+                            }
+                            match &e.kind {
+                                EventKind::MandatoryConversion => {
+                                    v = LayerValue::stop(parity, 0.0, 0)
+                                }
+                                EventKind::IssuerCall {
+                                    price, notice_days, ..
+                                } => {
+                                    let ceiling = effective_call_ceiling_with_notice(
+                                        *price,
+                                        *notice_days,
+                                        available,
+                                        diluted_conversion_ratio(ratio, cfg.dilution.as_ref()),
+                                        stock,
+                                        rf,
+                                        m.borrow_rate(t)?,
+                                        h,
+                                        sigma,
+                                    );
+                                    if v.value >= ceiling {
+                                        v = if available && parity >= ceiling {
+                                            LayerValue::stop(ceiling, 0.0, 0)
+                                        } else {
+                                            LayerValue::stop(ceiling, ceiling, 1)
+                                        };
+                                    }
+                                }
+                                EventKind::HolderPut { price, .. } => {
+                                    let put = effective_put_floor_with_notice(
+                                        *price,
+                                        put_notice_days_on(c, date),
+                                        rf,
+                                        h,
+                                    );
+                                    if put > v.value {
+                                        v = LayerValue::stop(put, put, 2);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if available && parity > v.value {
+                            v = LayerValue::stop(parity, 0.0, 0);
+                        }
+                        if let Some(terms) = cfg.mandatory_terms.as_ref().filter(|_| terminal) {
+                            v = LayerValue::stop(
+                                terms.mandatory_payoff(
+                                    c.state.outstanding_principal,
+                                    ratio,
+                                    stock,
+                                    cfg.dilution.as_ref(),
+                                ),
+                                0.0,
+                                0,
+                            );
+                        }
+                        if available && let Some(pre) = &pre_market {
+                            let cum =
+                                diluted_conversion_ratio(ratio, cfg.dilution.as_ref()) * pre[j];
+                            if cum > v.value {
+                                v = LayerValue::stop(cum, 0.0, 0);
+                            }
+                        }
+                        v.value += common;
+                        v.cash += common;
+                    }
+                    current[(mask * layers.legal.count + history) * n + j] = v;
+                }
+            }
+        }
+        next = current;
+    }
+    let v = next[layers.legal.initial * counts[0]];
+    if !v.value.is_finite() || !v.cash.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    let mut diagnostics = ModelDiagnostics::baseline(c.state.event_version.clone());
+    diagnostics.capability.mode = match cfg.dividend_policy {
+        DiscreteDividendPolicy::JumpInterpolation => "jump-interpolation",
+        DiscreteDividendPolicy::PositiveShift => "positive-shift",
+        DiscreteDividendPolicy::StrictReject => "strict",
+    }
+    .into();
+    diagnostics.capability.status = CapabilityStatus::Approximation;
+    if let Some(reason) =
+        crate::conformance::trigger_approximation_reason(c, cfg.future_trigger_mode)
+    {
+        diagnostics.capability.details.push(reason.into());
+    }
+    diagnostics.capability.details.push(
+        "composed passive equity maps; finite persistent reset and rolling-close layers".into(),
+    );
+    diagnostics.probabilities = ProbabilityDiagnostics {
+        conversion: v.outcomes[0],
+        issuer_call: v.outcomes[1],
+        holder_put: v.outcomes[2],
+        default: v.outcomes[3],
+    };
+    diagnostics.action_trace.event_count = c.event_book.events.len();
+    diagnostics.action_trace.probabilities = diagnostics.probabilities;
+    diagnostics.convergence.values = vec![v.value];
+    diagnostics.convergence.grid_sizes = vec![*counts.last().unwrap()];
+    diagnostics.convergence.time_steps = vec![times.len() - 1];
+    diagnostics.convergence.tolerance = request.convergence_tolerance;
+    Ok(TfLatticeResult {
+        total_price: v.value,
+        bond_floor: v.cash,
+        equity_value: (v.value - v.cash).max(0.0),
+        conversion_probability: v.outcomes[0],
+        issuer_call_probability: v.outcomes[1],
+        holder_put_probability: v.outcomes[2],
+        grid_times: times.to_vec(),
+        node_counts: if request.include_lattice_summary {
+            counts
+        } else {
+            vec![]
+        },
+        diagnostics,
+    })
+}
+
+fn interpolate_layer_value(spots: &[f64], values: &[LayerValue], target: f64) -> LayerValue {
+    if target < spots[0] {
+        let first = values[0];
+        return LayerValue {
+            value: first.cash + target.max(0.0) / spots[0] * (first.value - first.cash),
+            ..first
+        };
+    }
+    let hi = spots
+        .partition_point(|s| *s < target)
+        .clamp(1, spots.len() - 1);
+    let lo = hi - 1;
+    let w = (target - spots[lo]) / (spots[hi] - spots[lo]);
+    let a = values[lo];
+    let b = values[hi];
+    LayerValue {
+        value: a.value * (1.0 - w) + b.value * w,
+        cash: a.cash * (1.0 - w) + b.cash * w,
+        outcomes: std::array::from_fn(|i| {
+            a.outcomes[i] * (1.0 - w.clamp(0.0, 1.0)) + b.outcomes[i] * w.clamp(0.0, 1.0)
+        }),
+    }
 }

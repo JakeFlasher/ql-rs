@@ -104,6 +104,13 @@ pub enum CalendarHorizonPolicy {
 }
 
 impl ChinaExchangeCalendar {
+    fn released_exchange_profile(version: &CalendarVersion) -> bool {
+        matches!(version.venue, Venue::Sse | Venue::Szse)
+            && ["2024", "2026", "2012-2026", "2005-2026"]
+                .iter()
+                .any(|years| version.id == format!("CN-{}-{years}-v1", version.venue.code()))
+    }
+
     pub fn from_version(version: CalendarVersion) -> Result<Self, CbContractError> {
         version.validate()?;
         let session = TradingSession::default();
@@ -116,7 +123,9 @@ impl ChinaExchangeCalendar {
             if holiday(date, &version.venue) {
                 business = false;
             }
-            if working_weekend(date, &version.venue) {
+            // Released exchange profiles are reproducible; custom/raw versions
+            // retain the historical civil-calendar makeup-workday convention.
+            if working_weekend(date, &version.venue) && !Self::released_exchange_profile(&version) {
                 business = true;
             }
             mask.push(business);

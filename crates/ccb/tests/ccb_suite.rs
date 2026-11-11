@@ -62703,3 +62703,82 @@ fn adversarial_lsmc_respects_exchange_holidays_and_inclusive_call_protection() {
         assert_eq!(result.exercise_summary.prob_call, 0.0);
     }
 }
+
+#[test]
+fn w10_persistent_reset_layers_keep_owner_specific_strikes_and_budgets() {
+    use ccb::{CbPricingError, FutureTriggerMode, TriggerDirection};
+    let valuation = Date::from_ymd(2024, 1, 3).unwrap();
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut s = hand_spec();
+    s.maturity_date = valuation.add_days(5);
+    s.conversion.window_start = s.maturity_date;
+    s.conversion.window_end = s.maturity_date;
+    s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+    for (day, price) in [(1, 5.0), (2, 2.5)] {
+        s.resets.push(ResetRule {
+            effective_date: valuation.add_days(day),
+            lower_bound: price,
+            upper_bound: None,
+            reset_price: price,
+            trigger: Some(TriggerRule {
+                threshold: 1.0,
+                required_days: 1,
+                window_days: 1,
+                missing_policy: MissingObservationPolicy::CountAsNonQualifying,
+                direction: TriggerDirection::Less,
+            }),
+            floor_ratio: None,
+            source_id: format!("owned-reset-{day}"),
+            statutory_floor: None,
+        });
+    }
+    let c = resolve_contract(s.validate().unwrap(), &calendar, valuation, None).unwrap();
+    let m = hand_market(8.0, 0.0);
+    let request = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    let cfg = TfLatticeConfig {
+        future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+        include_convergence: false,
+        ..Default::default()
+    };
+    let tf = price_tf_lattice(&c, &m, &cfg, &request).unwrap();
+    let willow = price_willow_tree_cb(
+        &c,
+        &m,
+        &WillowTreeConfig {
+            future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+            ..Default::default()
+        },
+        &request,
+    )
+    .unwrap();
+    // Reset 1 qualifies at strike 10; reset 2 must observe the persisted strike 5.
+    assert!((tf.total_price - 160.0).abs() < 1e-8 && (willow.total_price - 160.0).abs() < 1e-8);
+    assert!((tf.conversion_probability - 1.0).abs() < 1e-12);
+    assert!(matches!(
+        price_tf_lattice(
+            &c,
+            &m,
+            &TfLatticeConfig {
+                max_trigger_states: 8,
+                ..cfg
+            },
+            &request
+        ),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+    let config = LsmcConfig {
+        num_paths: 64,
+        out_of_sample_evaluation: true,
+        enable_extended_clauses: true,
+        ..Default::default()
+    };
+    assert!((price_lsmc_cb(&c, &m, &config).unwrap().total_price - 160.0).abs() < 1e-8);
+    let bounds = evaluate_lsmc_primal_dual_bounds(&c, &m, &config).unwrap();
+    assert!(
+        (bounds.primal_lower_bound - 160.0).abs() < 1e-8,
+        "{bounds:?}"
+    );
+}

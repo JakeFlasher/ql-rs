@@ -1736,6 +1736,56 @@ impl HybridCb3DValueGradientHessian {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HybridCb3DJetOrder3 {
+    pub jet: ql_xva::ChebyshevJet3DOrder3,
+    pub branch: HybridCbGradientBranch,
+    pub identified_axes: [bool; 3],
+}
+impl HybridCb3DJetOrder3 {
+    pub fn market_jet(
+        &self,
+        spot: f64,
+        dz_dr: f64,
+        hazard: f64,
+    ) -> Result<ql_xva::ChebyshevJet3DOrder3, CbPricingError> {
+        let j = self.jet;
+        let lower = HybridCb3DValueGradientHessian {
+            value: j.value,
+            gradient: j.gradient,
+            hessian_upper: j.hessian_upper,
+            branch: self.branch,
+            identified_axes: self.identified_axes,
+        }
+        .market_jet(spot, dz_dr, hazard)?;
+        let t = j.third_upper;
+        let h = j.hessian_upper;
+        let g = j.gradient;
+        let a = dz_dr;
+        let out = ql_xva::ChebyshevJet3DOrder3 {
+            value: lower.value,
+            gradient: lower.gradient,
+            hessian_upper: lower.hessian_upper,
+            third_upper: [
+                ((t[0] - h[0]) - 2.0 * (h[0] - g[0])) / spot / spot / spot,
+                (t[1] - h[1]) / spot / spot * a,
+                (t[2] - h[2]) / spot / spot / hazard,
+                t[3] / spot * a * a,
+                t[4] / spot / hazard * a,
+                (t[5] - h[2]) / spot / hazard / hazard,
+                t[6] * a * a * a,
+                t[7] / hazard * a * a,
+                (t[8] - h[4]) / hazard / hazard * a,
+                ((t[9] - h[5]) - 2.0 * (h[5] - g[2])) / hazard / hazard / hazard,
+            ],
+        };
+        if out.third_upper.iter().any(|x| !x.is_finite()) {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HybridCbSurfaceValueGradientEval {
     pub value: HybridCb3DValueGradient,
     pub floor: HybridCb3DValueGradient,
@@ -1874,6 +1924,7 @@ impl HybridCbChebyshevSlice3D {
                 result.value = 0.0;
                 result.gradient = [0.0; 3];
                 result.branch = HybridCbGradientBranch::Zero;
+                result.identified_axes = [true; 3];
             }
         }
         if let Some(ratio) = self.conversion_ratio {
@@ -1885,12 +1936,73 @@ impl HybridCbChebyshevSlice3D {
                 result.value = parity;
                 result.gradient = [parity, 0.0, 0.0];
                 result.branch = HybridCbGradientBranch::Conversion;
+                result.identified_axes = [true; 3];
             }
         }
         if !result.value.is_finite() || result.gradient.iter().any(|x| !x.is_finite()) {
             return Err(CbPricingError::NonFiniteResult);
         }
         Ok(result)
+    }
+
+    pub fn eval_jet3_clenshaw(
+        &self,
+        state: HybridCbConditionalState,
+        key: &EventStateKey,
+    ) -> Result<HybridCb3DJetOrder3, CbPricingError> {
+        if state.horizon_time != self.horizon_time
+            || key != &self.event_state_key
+            || !self
+                .tensor
+                .contains(state.log_spot, state.rate_z, state.hazard_y)
+        {
+            return Err(invalid("3D slice horizon, event state or domain mismatch"));
+        }
+        let mut out = HybridCb3DJetOrder3 {
+            jet: self
+                .tensor
+                .eval_jet3_clenshaw([state.log_spot, state.rate_z, state.hazard_y]),
+            branch: HybridCbGradientBranch::Continuation,
+            identified_axes: std::array::from_fn(|i| {
+                self.tensor.degrees()[i] != 0 || self.independent_axes[i]
+            }),
+        };
+        if self.nonnegative && out.jet.value <= 0.0 {
+            if out.jet.value == 0.0 {
+                out.branch = HybridCbGradientBranch::Tie;
+            } else {
+                out.jet = Default::default();
+                out.branch = HybridCbGradientBranch::Zero;
+                out.identified_axes = [true; 3];
+            }
+        }
+        if let Some(ratio) = self.conversion_ratio {
+            let parity = ratio * state.log_spot.exp();
+            if parity == out.jet.value {
+                out.branch = HybridCbGradientBranch::Tie;
+            }
+            if parity > out.jet.value {
+                out.jet = Default::default();
+                out.jet.value = parity;
+                out.jet.gradient[0] = parity;
+                out.jet.hessian_upper[0] = parity;
+                out.jet.third_upper[0] = parity;
+                out.branch = HybridCbGradientBranch::Conversion;
+                out.identified_axes = [true; 3];
+            }
+        }
+        if !out.jet.value.is_finite()
+            || out
+                .jet
+                .gradient
+                .iter()
+                .chain(&out.jet.hessian_upper)
+                .chain(&out.jet.third_upper)
+                .any(|v| !v.is_finite())
+        {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+        Ok(out)
     }
 
     pub fn eval_value_gradient_hessian(
@@ -2561,6 +2673,26 @@ impl HybridCbChebyshevSurface {
             slice.floor.eval_value(state, key)?,
         ))
     }
+    pub fn eval_jets3_at_horizon(
+        &self,
+        state: HybridCbConditionalState,
+        key: &EventStateKey,
+        side: HybridCbEventSide,
+    ) -> Result<(HybridCb3DJetOrder3, HybridCb3DJetOrder3), CbPricingError> {
+        if side != HybridCbEventSide::PostEvent {
+            return Err(invalid("surface only supports post-event queries"));
+        }
+        let index = self
+            .slices
+            .binary_search_by(|s| s.value.horizon_time.total_cmp(&state.horizon_time))
+            .map_err(|_| invalid("surface horizon was not captured"))?;
+        let slice = &self.slices[index];
+        Ok((
+            slice.value.eval_jet3_clenshaw(state, key)?,
+            slice.floor.eval_jet3_clenshaw(state, key)?,
+        ))
+    }
+
     pub fn eval_value_gradients_at_horizon(
         &self,
         state: HybridCbConditionalState,
@@ -3117,6 +3249,16 @@ pub struct HybridCbJointPathWithTangents {
     pub tangents: Vec<Vec<HybridCbPathTangents>>,
 }
 
+#[derive(Clone, Debug)]
+pub struct HybridCbCreditPoint {
+    pub counterparty_intensities: Vec<f64>,
+}
+#[derive(Clone, Debug)]
+pub struct HybridCbJointPathWithCreditStates {
+    pub path: HybridCbJointPathWithTangents,
+    pub credit: Vec<HybridCbCreditPoint>,
+}
+
 /// Exact joint Gaussian innovations; financial transitions stay in the hybrid backend.
 /// The common grid includes every prepared boundary; extra dates refine the
 /// same frozen intensity-scale law with the existing trapezoidal OU quadrature.
@@ -3511,6 +3653,25 @@ impl<'a> HybridCbJointSampler<'a> {
         path: usize,
         directions: &[HybridCbRiskDirection],
     ) -> Result<HybridCbJointPathWithTangents, CbPricingError> {
+        self.sample_path_internal(seed, path, directions, None)
+    }
+    pub fn sample_path_with_credit_states(
+        &self,
+        seed: u64,
+        path: usize,
+        directions: &[HybridCbRiskDirection],
+    ) -> Result<HybridCbJointPathWithCreditStates, CbPricingError> {
+        let mut credit = Vec::with_capacity(self.times.len());
+        let path = self.sample_path_internal(seed, path, directions, Some(&mut credit))?;
+        Ok(HybridCbJointPathWithCreditStates { path, credit })
+    }
+    fn sample_path_internal(
+        &self,
+        seed: u64,
+        path: usize,
+        directions: &[HybridCbRiskDirection],
+        mut credit: Option<&mut Vec<HybridCbCreditPoint>>,
+    ) -> Result<HybridCbJointPathWithTangents, CbPricingError> {
         if directions.len() > 256
             || directions
                 .len()
@@ -3606,6 +3767,11 @@ impl<'a> HybridCbJointSampler<'a> {
                 })
                 .collect::<Vec<_>>(),
         ];
+        if let Some(rows) = credit.as_mut() {
+            rows.push(HybridCbCreditPoint {
+                counterparty_intensities: self.cp_scales.iter().map(|s| s[0]).collect(),
+            });
+        }
         for (k, cell) in self.times.windows(2).enumerate() {
             let dt = cell[1] - cell[0];
             let f = &self.factors[k];
@@ -3650,6 +3816,20 @@ impl<'a> HybridCbJointSampler<'a> {
                 if i < ni {
                     cumulative[i] += masses[i];
                 }
+            }
+            if let Some(rows) = credit.as_mut() {
+                let observed: Vec<_> = self
+                    .cp_scales
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| s[(k + 1).min(s.len() - 1)] * ys[ni + i].exp())
+                    .collect();
+                if observed.iter().any(|v| !v.is_finite()) {
+                    return Err(CbPricingError::NonFiniteResult);
+                }
+                rows.push(HybridCbCreditPoint {
+                    counterparty_intensities: observed,
+                });
             }
             let previous = result.last().unwrap();
             let mut next_tangents = tangents.last().unwrap().clone();
@@ -3791,7 +3971,7 @@ impl<'a> HybridCbJointSampler<'a> {
 }
 
 /// Fixed-node response of the continuation coefficients, without price obstacles.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HybridCbCoefficientResponsePatch {
     horizon_time: f64,
     event_state_key: EventStateKey,

@@ -4304,3 +4304,1439 @@ fn w9_f13_transient_zero_quote_does_not_erase_frozen_property() {
         Err(CbPricingError::UnsupportedClause(_))
     ));
 }
+
+#[test]
+fn w10_r2_f06_authorization_keeps_queue_occupancy_until_sale() {
+    let (terms, s) = w9_judicial();
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut n = w9_jnode(3);
+    n.legal_events = vec![
+        EbJudicialLegalEvent::Issue(w9_order("A", EbJudicialOrderKind::EffectiveFreeze)),
+        EbJudicialLegalEvent::Issue(w9_order(
+            "B",
+            EbJudicialOrderKind::WaitingFreeze { queue_order: 1 },
+        )),
+    ];
+    let t = advance_eb_judicial_freeze_rollover_state(&terms, &s, &n, &w9_jaction(), &cal).unwrap();
+    let mut n = w9_jnode(4);
+    n.legal_events = vec![EbJudicialLegalEvent::AuthorizeDisposal {
+        order_id: "A".into(),
+        pledgee_priority_recognized: true,
+    }];
+    let t = advance_eb_judicial_freeze_rollover_state(&terms, &t.state, &n, &w9_jaction(), &cal)
+        .unwrap();
+    assert_eq!(t.promoted_shares, 0);
+    assert_eq!(w9_active(&t.state, "B"), 0);
+    let mut n = w9_jnode(5);
+    n.auction_bids = vec![EbJudicialAuctionBid {
+        bidder_id: "buyer".into(),
+        quantity: 10,
+        price_fen: 1000,
+        funded_cash_fen: 10000,
+        pays_on_settlement: true,
+    }];
+    let a = EbJudicialFreezeRolloverAction {
+        disposal_slice_id: Some("lot-a".into()),
+        disposal_quantity: 10,
+        ..w9_jaction()
+    };
+    let u = advance_eb_judicial_freeze_rollover_state(&terms, &t.state, &n, &a, &cal).unwrap();
+    assert_eq!(u.settled_auction_fen, 10000);
+    assert_eq!(u.share_conservation_residual, 0);
+    assert_eq!(w9_active(&u.state, "B"), 0);
+}
+#[test]
+fn w10_r2_f07_storage_order_cannot_select_competing_fruit_creditor() {
+    let (terms, s) = w9_judicial();
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    for reverse in [false, true] {
+        let mut a = w9_order("A", EbJudicialOrderKind::EffectiveFreeze);
+        a.freezes_fruits = true;
+        a.pledgee_priority_recognized = false;
+        let mut b = w9_order("B", EbJudicialOrderKind::WaitingFreeze { queue_order: 1 });
+        b.freezes_fruits = true;
+        b.pledgee_priority_recognized = false;
+        let mut n = w9_jnode(3);
+        n.legal_events = vec![
+            EbJudicialLegalEvent::Issue(a),
+            EbJudicialLegalEvent::Issue(b),
+        ];
+        if reverse {
+            n.legal_events.reverse();
+        }
+        n.pool_node.session.dividend_minor_units_per_share = 10;
+        assert!(matches!(
+            advance_eb_judicial_freeze_rollover_state(&terms, &s, &n, &w9_jaction(), &cal),
+            Err(CbPricingError::UnsupportedClause(_))
+        ));
+        for event in &mut n.legal_events {
+            if let EbJudicialLegalEvent::Issue(order) = event {
+                order.creditor_id = "shared".into();
+            }
+        }
+        let t =
+            advance_eb_judicial_freeze_rollover_state(&terms, &s, &n, &w9_jaction(), &cal).unwrap();
+        assert_eq!(t.state.court_cash[0].order_id, "A");
+        let mut next = w9_jnode(4);
+        next.legal_events = vec![EbJudicialLegalEvent::ReleaseControlledCash {
+            cash_id: t.state.court_cash[0].cash_id.clone(),
+        }];
+        let released =
+            advance_eb_judicial_freeze_rollover_state(&terms, &t.state, &next, &w9_jaction(), &cal)
+                .unwrap();
+        assert_eq!(
+            released.state.competing_creditor_recoveries_fen["shared"],
+            100
+        );
+        assert_eq!(released.cash_conservation_residual_fen, 0);
+    }
+}
+#[test]
+fn w10_r2_f08_released_order_cannot_be_resurrected() {
+    let (terms, s) = w9_judicial();
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut a = w9_order("A", EbJudicialOrderKind::EffectiveFreeze);
+    a.expiry = EbJudicialExpiryRule::Through(d(1, 3));
+    let mut n = w9_jnode(3);
+    n.legal_events = vec![
+        EbJudicialLegalEvent::Issue(a),
+        EbJudicialLegalEvent::Issue(w9_order(
+            "B",
+            EbJudicialOrderKind::WaitingFreeze { queue_order: 1 },
+        )),
+    ];
+    let t = advance_eb_judicial_freeze_rollover_state(&terms, &s, &n, &w9_jaction(), &cal).unwrap();
+    let u = advance_eb_judicial_freeze_rollover_state(
+        &terms,
+        &t.state,
+        &w9_jnode(4),
+        &w9_jaction(),
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(w9_active(&u.state, "B"), 10);
+    let mut n = w9_jnode(5);
+    n.legal_events = vec![EbJudicialLegalEvent::Renew {
+        order_id: "A".into(),
+        expiry: EbJudicialExpiryRule::Through(d(1, 8)),
+    }];
+    assert!(
+        advance_eb_judicial_freeze_rollover_state(&terms, &u.state, &n, &w9_jaction(), &cal)
+            .is_err()
+    );
+}
+#[test]
+fn w10_r2_f09_absorbing_default_delivers_title_but_no_stale_value() {
+    let (mut terms, initial) = w9_judicial();
+    terms.pool.settlement = EbGameSettlementConvention::ConfirmedProtectedAtElection;
+    let mut root = w9_jnode(3);
+    root.pool_node.submissions = vec![EbExchangeSubmission {
+        date: d(1, 3),
+        sequence: 1,
+        tranche: 0,
+        units: 1,
+    }];
+    root.pool_node.successors = vec![(1, 1.0)];
+    let mut end = w9_jnode(4);
+    end.pool_node.underlying_default = true;
+    let contracts = w8_pool_contracts(&terms.pool.pool);
+    let cfg = EbJudicialFreezeRolloverGameConfig {
+        terms,
+        initial,
+        sponsor_actions: vec![vec![w9_jaction()]; 2],
+        max_actions_per_state: 2,
+        max_depth: 8,
+    };
+    let r = solve_eb_judicial_freeze_disposal_and_rollover_game(
+        &contracts,
+        &market(10.0, 0.0, 0.0, 0.0, 0.0),
+        &cfg,
+        &[root, end],
+    )
+    .unwrap();
+    assert_eq!(r.value_by_tranche, vec![0.0]);
+}
+#[test]
+fn w10_r2_f10_unresolved_competing_terminal_property_is_not_free_surplus() {
+    let (mut terms, mut initial) = w9_judicial();
+    terms.pool.pool.tranches[0].maturity_date = d(1, 3);
+    terms.pool.pool.tranches[0].conversion_end = d(1, 3);
+    initial.tranches = terms.pool.pool.tranches.clone();
+    initial.pool.pool.collateral_cash_minor_units = 10000;
+    let mut n = w9_jnode(3);
+    n.legal_events = vec![EbJudicialLegalEvent::Issue(w9_order(
+        "court",
+        EbJudicialOrderKind::EffectiveFreeze,
+    ))];
+    let contracts = w8_pool_contracts(&terms.pool.pool);
+    let cfg = EbJudicialFreezeRolloverGameConfig {
+        terms,
+        initial,
+        sponsor_actions: vec![vec![w9_jaction()]],
+        max_actions_per_state: 2,
+        max_depth: 8,
+    };
+    assert!(
+        matches!(solve_eb_judicial_freeze_disposal_and_rollover_game(&contracts,&market(10.0,0.0,0.0,0.0,0.0),&cfg,&[n]),Err(CbPricingError::UnsupportedClause(e)) if e=="terminal sponsor property remains under an unresolved competing judicial freeze claim")
+    );
+}
+fn w10_eat(day: u8, phase: u16) -> InstitutionalInstant {
+    InstitutionalInstant {
+        date: d(1, day),
+        phase,
+        sequence: 0,
+    }
+}
+fn w10_eratio(n: u128, d: u128) -> ExactRatio {
+    ExactRatio {
+        numerator: n,
+        denominator: d,
+    }
+}
+fn w10_property(start: i64, end: i64) -> EbPropertyIntervalV10 {
+    EbPropertyIntervalV10 {
+        lot_id: "lot-a".into(),
+        start,
+        end,
+    }
+}
+fn w10_eb_cfg() -> EbJudicialFreezeRolloverGameConfigV10 {
+    let (mut base, s) = w9_judicial();
+    base.pool.pool.maintenance_ratio = 0.01;
+    base.pool.pool.liquidation_ratio = 0.0;
+    EbJudicialFreezeRolloverGameConfigV10 {
+        base,
+        initial: EbJudicialFreezeRolloverStateV10 {
+            pool: s.pool,
+            tranches: s.tranches,
+            slices: s.slices,
+            unpledged_slices: vec![],
+            orders: vec![],
+            activations: vec![],
+            permissions: vec![],
+            court_claims: Default::default(),
+            court_cash: vec![],
+            fruit_entitlements: vec![],
+            awards: vec![],
+            bidder_accounts: Default::default(),
+            lender_cash_fen: Default::default(),
+            refinancing_lenders: Default::default(),
+            holder_cash_accounts_fen: vec![0],
+            holder_delivered_property: vec![vec![]],
+            last_processed: None,
+            last_interest_accrual_date: d(1, 3),
+            rolls: 0,
+        },
+        activation_expiry_table: vec![],
+        max_auctions_per_node: 8,
+        max_awards: 100,
+        max_actions_per_stage: 16,
+        max_depth: 100,
+    }
+}
+fn w10_enode(day: u8, phase: u16, kind: EbNodeKindV10) -> EbJudicialFreezeRolloverNodeV10 {
+    let exchange = matches!(kind, EbNodeKindV10::ExchangeSession);
+    EbJudicialFreezeRolloverNodeV10 {
+        at: w10_eat(day, phase),
+        kind,
+        exchange_session: exchange.then(|| w7_session(d(1, day))),
+        observed_mark_fen: w10_eratio(1000, 1),
+        issuer_default: false,
+        underlying_default: false,
+        cash_settlement_open: true,
+        securities_settlement_open: true,
+        cash_account_gross_growth: w10_eratio(1, 1),
+        legal_events: vec![],
+        auctions: vec![],
+        auction_settlements: vec![],
+        facilities: vec![],
+        stages: vec![],
+        successors: vec![],
+    }
+}
+fn w10_order(
+    cfg: &mut EbJudicialFreezeRolloverGameConfigV10,
+    id: &str,
+    status: EbOrderStatusV10,
+    expiry: EbFreezeExpiryV10,
+) -> EbJudicialOrderV10 {
+    cfg.initial.court_claims.insert(
+        id.into(),
+        EbCourtClaimV10 {
+            claim_id: id.into(),
+            creditor_id: format!("creditor-{id}"),
+            cap_fen: 5000,
+            recovered_fen: 0,
+        },
+    );
+    EbJudicialOrderV10 {
+        order_id: id.into(),
+        claim_id: id.into(),
+        registered_at: w10_eat(3, 0),
+        scope: vec![w10_property(0, 10)],
+        requested_shares: 10,
+        initial_status: status,
+        expiry,
+        freezes_fruits: true,
+    }
+}
+fn w10_plan() -> EbSponsorPlanV10 {
+    EbSponsorPlanV10 {
+        cash_topup_fen: 0,
+        share_topups: vec![],
+        fee_fen: 0,
+        strategic_default: false,
+        disposals: vec![],
+        financing_package_id: None,
+    }
+}
+fn w10_ezero(t: &EbJudicialFreezeRolloverTransitionV10) {
+    assert_eq!(
+        (t.cash_residual_fen, t.title_residual, t.debt_residual_fen),
+        (0, 0, 0)
+    );
+}
+fn w10_active(s: &EbJudicialFreezeRolloverStateV10, id: &str) -> i64 {
+    s.activations
+        .iter()
+        .filter(|a| a.order_id == id && matches!(a.status, EbOrderStatusV10::EffectiveFreeze))
+        .map(|a| a.property.end - a.property.start)
+        .sum()
+}
+#[test]
+fn w10_k3b_fragment_activation_clocks_and_branch_resume() {
+    let mut cfg = w10_eb_cfg();
+    let a = w10_order(
+        &mut cfg,
+        "A",
+        EbOrderStatusV10::EffectiveFreeze,
+        EbFreezeExpiryV10::Never,
+    );
+    let b = w10_order(
+        &mut cfg,
+        "B",
+        EbOrderStatusV10::Waiting { queue_order: 1 },
+        EbFreezeExpiryV10::ActivationRelative {
+            rule_id: "duration".into(),
+        },
+    );
+    for (start, end) in [(4, 6), (5, 8)] {
+        cfg.activation_expiry_table.push(EbActivationExpiryRowV10 {
+            rule_id: "duration".into(),
+            activated_at: w10_eat(start, 0),
+            legal_through: d(1, end),
+            registry_release_at: w10_eat(end, 0),
+        });
+    }
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut n = w10_enode(3, 0, EbNodeKindV10::LegalOnly);
+    n.legal_events = vec![
+        EbJudicialLegalEventV10::Issue(a),
+        EbJudicialLegalEventV10::Issue(b),
+    ];
+    let t =
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &cfg.initial, &n, &[], &cal).unwrap();
+    assert_eq!(w10_active(&t.state, "B"), 0);
+    let mut n = w10_enode(4, 0, EbNodeKindV10::LegalOnly);
+    n.legal_events = vec![EbJudicialLegalEventV10::Release {
+        order_id: "A".into(),
+        scope: vec![w10_property(0, 4)],
+    }];
+    let u = advance_eb_judicial_freeze_rollover_state_v10(&cfg, &t.state, &n, &[], &cal).unwrap();
+    assert_eq!(w10_active(&u.state, "B"), 4);
+    w10_ezero(&u);
+    let mut n = w10_enode(5, 0, EbNodeKindV10::LegalOnly);
+    n.legal_events = vec![EbJudicialLegalEventV10::Release {
+        order_id: "A".into(),
+        scope: vec![w10_property(4, 10)],
+    }];
+    let v = advance_eb_judicial_freeze_rollover_state_v10(&cfg, &u.state, &n, &[], &cal).unwrap();
+    let replay =
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &u.state.clone(), &n, &[], &cal)
+            .unwrap();
+    assert_eq!(format!("{:?}", v.state), format!("{:?}", replay.state));
+    assert_eq!(w10_active(&v.state, "B"), 10);
+    let final_state = advance_eb_judicial_freeze_rollover_state_v10(
+        &cfg,
+        &v.state,
+        &w10_enode(6, 0, EbNodeKindV10::LegalOnly),
+        &[],
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(w10_active(&final_state.state, "B"), 6);
+    assert!(final_state.state.pool.covenant_history.is_empty());
+}
+#[test]
+fn w10_k3b_sunday_nominal_expiry_releases_at_monday_registry_close() {
+    let mut cfg = w10_eb_cfg();
+    let a = w10_order(
+        &mut cfg,
+        "A",
+        EbOrderStatusV10::EffectiveFreeze,
+        EbFreezeExpiryV10::Absolute {
+            legal_through: d(1, 7),
+            registry_release_at: w10_eat(8, 3),
+        },
+    );
+    let b = w10_order(
+        &mut cfg,
+        "B",
+        EbOrderStatusV10::Waiting { queue_order: 1 },
+        EbFreezeExpiryV10::Never,
+    );
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut n = w10_enode(3, 0, EbNodeKindV10::LegalOnly);
+    n.legal_events = vec![
+        EbJudicialLegalEventV10::Issue(a),
+        EbJudicialLegalEventV10::Issue(b),
+    ];
+    let t =
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &cfg.initial, &n, &[], &cal).unwrap();
+    let monday = advance_eb_judicial_freeze_rollover_state_v10(
+        &cfg,
+        &t.state,
+        &w10_enode(8, 1, EbNodeKindV10::ExchangeSession),
+        &[],
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(w10_active(&monday.state, "A"), 10);
+    assert_eq!(w10_active(&monday.state, "B"), 0);
+    let close = advance_eb_judicial_freeze_rollover_state_v10(
+        &cfg,
+        &monday.state,
+        &w10_enode(8, 3, EbNodeKindV10::LegalOnly),
+        &[],
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(w10_active(&close.state, "A"), 0);
+    assert_eq!(w10_active(&close.state, "B"), 10);
+    assert_eq!(
+        close.state.pool.covenant_history,
+        monday.state.pool.covenant_history
+    );
+    let mut renew = w10_enode(9, 0, EbNodeKindV10::LegalOnly);
+    renew.legal_events = vec![EbJudicialLegalEventV10::Renew {
+        order_id: "A".into(),
+        scope: vec![w10_property(0, 10)],
+        registered_at: w10_eat(9, 0),
+        expiry: EbFreezeExpiryV10::Never,
+    }];
+    assert!(
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &close.state, &renew, &[], &cal)
+            .is_err()
+    );
+}
+#[test]
+fn w10_k3b_saturday_legal_nodes_cannot_trade_or_double_accrue() {
+    let cfg = w10_eb_cfg();
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let n = w10_enode(6, 0, EbNodeKindV10::LegalOnly);
+    let t =
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &cfg.initial, &n, &[], &cal).unwrap();
+    assert_eq!(t.state.pool.pool.last_session, None);
+    assert!(t.state.pool.covenant_history.is_empty());
+    let mut p = w10_plan();
+    p.cash_topup_fen = 1;
+    assert!(
+        advance_eb_judicial_freeze_rollover_state_v10(
+            &cfg,
+            &cfg.initial,
+            &n,
+            &[EbJudicialActionV10::Sponsor(p)],
+            &cal
+        )
+        .is_err()
+    );
+    let mut next = w10_enode(6, 1, EbNodeKindV10::LegalOnly);
+    next.cash_account_gross_growth = w10_eratio(2, 1);
+    assert!(
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &t.state, &next, &[], &cal).is_err()
+    );
+    assert!(
+        advance_eb_judicial_freeze_rollover_state_v10(
+            &cfg,
+            &cfg.initial,
+            &w10_enode(6, 0, EbNodeKindV10::ExchangeSession),
+            &[],
+            &cal
+        )
+        .is_err()
+    );
+}
+fn w10_auction_cfg() -> (
+    EbJudicialFreezeRolloverGameConfigV10,
+    EbJudicialFreezeRolloverNodeV10,
+    EbSponsorPlanV10,
+) {
+    let mut cfg = w10_eb_cfg();
+    cfg.initial.bidder_accounts.insert(
+        "buyer".into(),
+        EbBidderAccountV10 {
+            bidder_id: "buyer".into(),
+            cash_fen: 10000,
+            committed_cash_fen: 0,
+            purchased_property: vec![],
+        },
+    );
+    let order = w10_order(
+        &mut cfg,
+        "A",
+        EbOrderStatusV10::EffectiveFreeze,
+        EbFreezeExpiryV10::Never,
+    );
+    let rule = EbControlledProceedsRuleV10 {
+        instruction_id: "permission".into(),
+        controlling_order_id: "A".into(),
+        property: vec![w10_property(0, 10)],
+        ranked_claim_groups: vec![
+            vec![EbCashClaimRefV10::CourtClaim("A".into())],
+            vec![EbCashClaimRefV10::SponsorSurplus],
+        ],
+    };
+    let mut n = w10_enode(3, 0, EbNodeKindV10::ExchangeSession);
+    n.legal_events = vec![
+        EbJudicialLegalEventV10::Issue(order),
+        EbJudicialLegalEventV10::AuthorizeDisposal(rule),
+    ];
+    n.auctions = vec![EbAuctionBookV10 {
+        auction_id: "auction".into(),
+        sequence: 1,
+        bids: vec![EbJudicialAuctionBid {
+            bidder_id: "buyer".into(),
+            quantity: 8,
+            price_fen: 1000,
+            funded_cash_fen: 10000,
+            pays_on_settlement: true,
+        }],
+        settlement_deadline: w10_eat(5, 1),
+        earliest_court_release: w10_eat(5, 2),
+        cost_per_settled_share_fen: 125,
+        nonrefundable_cost_fen: 0,
+    }];
+    let mut p = w10_plan();
+    p.disposals = vec![EbDisposalRequestV10 {
+        auction_id: "auction".into(),
+        property: vec![w10_property(0, 10)],
+        reserve_price_fen: 1000,
+        authorization_id: Some("permission".into()),
+    }];
+    (cfg, n, p)
+}
+#[test]
+fn w10_k3b_partial_dvp_exact_3_3000_375_2625_7_and_failure() {
+    let (cfg, n, p) = w10_auction_cfg();
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let t = advance_eb_judicial_freeze_rollover_state_v10(
+        &cfg,
+        &cfg.initial,
+        &n,
+        &[EbJudicialActionV10::Sponsor(p)],
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(t.state.bidder_accounts["buyer"].committed_cash_fen, 8000);
+    assert_eq!(t.state.pool.pool.collateral_cash_minor_units, 0);
+    let mut settle = w10_enode(4, 1, EbNodeKindV10::SettlementOnly);
+    settle.auction_settlements = vec![EbAuctionSettlementV10 {
+        award_id: t.state.awards[0].award_id.clone(),
+        settled_property: vec![w10_property(0, 3)],
+        cash_paid_fen: 3000,
+        final_attempt: false,
+    }];
+    let u =
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &t.state, &settle, &[], &cal).unwrap();
+    w10_ezero(&u);
+    assert_eq!(u.newly_settled_shares, 3);
+    assert_eq!(u.state.court_cash[0].balance_fen, 2625);
+    assert_eq!(
+        u.state
+            .pool
+            .pool
+            .lots
+            .iter()
+            .map(|l| l.pledged_shares)
+            .sum::<u64>(),
+        7
+    );
+    assert_eq!(u.state.bidder_accounts["buyer"].cash_fen, 7000);
+    assert_eq!(u.state.bidder_accounts["buyer"].committed_cash_fen, 5000);
+    settle.at = w10_eat(5, 1);
+    settle.auction_settlements[0].settled_property = vec![w10_property(3, 4)];
+    settle.auction_settlements[0].cash_paid_fen = 1000;
+    settle.auction_settlements[0].final_attempt = true;
+    let v =
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &u.state, &settle, &[], &cal).unwrap();
+    assert_eq!(
+        v.state
+            .court_cash
+            .iter()
+            .map(|c| c.balance_fen)
+            .sum::<u128>(),
+        3500
+    );
+    assert_eq!(v.state.bidder_accounts["buyer"].committed_cash_fen, 0);
+    assert_eq!(
+        v.state
+            .pool
+            .pool
+            .lots
+            .iter()
+            .map(|l| l.pledged_shares)
+            .sum::<u64>(),
+        6
+    );
+    w10_ezero(&v);
+    let mut duplicate = settle;
+    duplicate.at = w10_eat(5, 2);
+    assert!(
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &v.state, &duplicate, &[], &cal)
+            .is_err()
+    );
+}
+#[test]
+fn w10_k3b_dvp_rejects_underpayment_closed_settlement_and_overlap() {
+    let (cfg, n, p) = w10_auction_cfg();
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let t = advance_eb_judicial_freeze_rollover_state_v10(
+        &cfg,
+        &cfg.initial,
+        &n,
+        &[EbJudicialActionV10::Sponsor(p.clone())],
+        &cal,
+    )
+    .unwrap();
+    let mut settle = w10_enode(4, 1, EbNodeKindV10::SettlementOnly);
+    settle.auction_settlements = vec![EbAuctionSettlementV10 {
+        award_id: t.state.awards[0].award_id.clone(),
+        settled_property: vec![w10_property(0, 3)],
+        cash_paid_fen: 2999,
+        final_attempt: false,
+    }];
+    assert!(
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &t.state, &settle, &[], &cal).is_err()
+    );
+    settle.auction_settlements[0].cash_paid_fen = 3000;
+    settle.securities_settlement_open = false;
+    assert!(
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &t.state, &settle, &[], &cal).is_err()
+    );
+    let mut p = p;
+    p.disposals.push(p.disposals[0].clone());
+    assert!(
+        advance_eb_judicial_freeze_rollover_state_v10(
+            &cfg,
+            &cfg.initial,
+            &n,
+            &[EbJudicialActionV10::Sponsor(p)],
+            &cal
+        )
+        .is_err()
+    );
+}
+#[test]
+fn w10_k3b_shared_bidder_budget_and_explicit_auction_sequence() {
+    let (mut cfg, mut n, mut p) = w10_auction_cfg();
+    cfg.initial
+        .bidder_accounts
+        .get_mut("buyer")
+        .unwrap()
+        .cash_fen = 5000;
+    n.auctions[0].bids[0].quantity = 4;
+    n.auctions[0].cost_per_settled_share_fen = 0;
+    let mut second = n.auctions[0].clone();
+    second.auction_id = "second".into();
+    second.sequence = 2;
+    n.auctions.push(second);
+    p.disposals[0].property = vec![w10_property(0, 4)];
+    let mut r = p.disposals[0].clone();
+    r.auction_id = "second".into();
+    r.property = vec![w10_property(4, 10)];
+    p.disposals.push(r);
+    p.disposals.reverse();
+    let t = advance_eb_judicial_freeze_rollover_state_v10(
+        &cfg,
+        &cfg.initial,
+        &n,
+        &[EbJudicialActionV10::Sponsor(p)],
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(t.state.bidder_accounts["buyer"].committed_cash_fen, 5000);
+    assert_eq!(t.state.awards[0].auction_id, "auction");
+    assert_eq!(t.state.awards[0].property, vec![w10_property(0, 4)]);
+    assert_eq!(t.state.awards[1].property, vec![w10_property(4, 5)]);
+    w10_ezero(&t);
+}
+#[test]
+fn w10_k3b_shared_court_cap_and_equal_rank_one_fen_remainders() {
+    let mut cfg = w10_eb_cfg();
+    let a = w10_order(
+        &mut cfg,
+        "A",
+        EbOrderStatusV10::EffectiveFreeze,
+        EbFreezeExpiryV10::Never,
+    );
+    let mut n = w10_enode(3, 0, EbNodeKindV10::LegalOnly);
+    n.legal_events = vec![EbJudicialLegalEventV10::Issue(a)];
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut s = advance_eb_judicial_freeze_rollover_state_v10(&cfg, &cfg.initial, &n, &[], &cal)
+        .unwrap()
+        .state;
+    let rule = EbControlledProceedsRuleV10 {
+        instruction_id: "distribution".into(),
+        controlling_order_id: "A".into(),
+        property: vec![w10_property(0, 10)],
+        ranked_claim_groups: vec![
+            vec![EbCashClaimRefV10::CourtClaim("A".into())],
+            vec![EbCashClaimRefV10::SponsorSurplus],
+        ],
+    };
+    for id in ["cash1", "cash2"] {
+        s.court_cash.push(EbControlledCashV10 {
+            cash_id: id.into(),
+            balance_fen: 3000,
+            earliest_release: w10_eat(4, 0),
+            restraining_orders: vec!["A".into()],
+            proceeds_rule: Some(rule.clone()),
+        });
+    }
+    let mut n = w10_enode(4, 0, EbNodeKindV10::LegalOnly);
+    n.legal_events = ["cash1", "cash2"]
+        .iter()
+        .map(|id| EbJudicialLegalEventV10::ReleaseControlledCash {
+            cash_id: (*id).into(),
+            amount_fen: 3000,
+            instruction_id: "distribution".into(),
+        })
+        .collect();
+    let t = advance_eb_judicial_freeze_rollover_state_v10(&cfg, &s, &n, &[], &cal).unwrap();
+    assert_eq!(t.state.court_claims["A"].recovered_fen, 5000);
+    assert_eq!(t.state.pool.pool.sponsor_free_cash_minor_units, 1000);
+    w10_ezero(&t);
+    s.court_claims.insert(
+        "B".into(),
+        EbCourtClaimV10 {
+            claim_id: "B".into(),
+            creditor_id: "different".into(),
+            cap_fen: 5000,
+            recovered_fen: 0,
+        },
+    );
+    s.court_cash.truncate(1);
+    s.court_cash[0].balance_fen = 1;
+    s.court_cash[0]
+        .proceeds_rule
+        .as_mut()
+        .unwrap()
+        .ranked_claim_groups = vec![vec![
+        EbCashClaimRefV10::CourtClaim("B".into()),
+        EbCashClaimRefV10::CourtClaim("A".into()),
+    ]];
+    n.legal_events.truncate(1);
+    if let EbJudicialLegalEventV10::ReleaseControlledCash { amount_fen, .. } =
+        &mut n.legal_events[0]
+    {
+        *amount_fen = 1;
+    }
+    let t = advance_eb_judicial_freeze_rollover_state_v10(&cfg, &s, &n, &[], &cal).unwrap();
+    assert_eq!(t.state.court_claims["B"].recovered_fen, 1);
+    assert_eq!(t.state.court_claims["A"].recovered_fen, 0);
+    w10_ezero(&t);
+}
+
+fn w10_financing_fixture(
+    cash: u128,
+) -> (
+    EbJudicialFreezeRolloverGameConfigV10,
+    EbJudicialFreezeRolloverNodeV10,
+    Vec<EbJudicialActionV10>,
+) {
+    let mut cfg = w10_eb_cfg();
+    let mut second = cfg.initial.tranches[0].clone();
+    second.id = "second".into();
+    cfg.initial.tranches.push(second.clone());
+    cfg.base.pool.pool.tranches.push(second);
+    cfg.initial.pool.pool.active_units.push(1);
+    cfg.initial.pool.pool.liquidation_claims_minor_units.push(0);
+    cfg.initial.pool.exchange_prices_minor_units.push(1000);
+    cfg.initial
+        .pool
+        .cumulative_dividends_minor_units_per_share
+        .push(0);
+    cfg.initial.holder_cash_accounts_fen.push(0);
+    cfg.initial.holder_delivered_property.push(vec![]);
+    cfg.initial.slices[0].share_end = 30;
+    cfg.initial.pool.pool.lots[0].pledged_shares = 30;
+    cfg.initial.lender_cash_fen.insert("bank".into(), cash);
+    cfg.base
+        .pool
+        .dividend_rules
+        .push(EbGameDividendRule::EscrowRetention);
+    let offers = (0..2)
+        .map(|i| EbRolloverFacilityOffer {
+            offer_id: format!("fund-{i}"),
+            lender_id: "bank".into(),
+            tranche: i,
+            kind: EbRolloverFacilityKind::Refinancing,
+            advance_fen: 10000,
+            repayment_fen: 10600 + 200 * i as u128,
+            fee_fen: 0,
+            max_ltv: 1.0,
+            spread_bps: 600,
+            new_maturity: d(1, 15),
+            waterfall_rank: 0,
+        })
+        .collect();
+    let mut n = w10_enode(3, 0, EbNodeKindV10::ExchangeSession);
+    n.facilities = vec![EbRefinancingPackageV10 {
+        package_id: "joint".into(),
+        offers,
+        consent_order: vec![InstitutionalActor::EbLender("bank".into())],
+        eligible_collateral: vec![w10_property(0, 30)],
+        joint_max_ltv: w10_eratio(1, 1),
+    }];
+    let mut p = w10_plan();
+    p.financing_package_id = Some("joint".into());
+    let actions = vec![
+        EbJudicialActionV10::Sponsor(p),
+        EbJudicialActionV10::Consent {
+            actor: InstitutionalActor::EbLender("bank".into()),
+            package_id: "joint".into(),
+            accept: true,
+        },
+    ];
+    (cfg, n, actions)
+}
+#[test]
+fn w10_k3b_joint_refinancing_15000_20000_21400_and_atomic_duplicate_rejection() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let (cfg, n, a) = w10_financing_fixture(15000);
+    assert!(
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &cfg.initial, &n, &a, &cal).is_err()
+    );
+    assert_eq!(cfg.initial.lender_cash_fen["bank"], 15000);
+    let (cfg, n, a) = w10_financing_fixture(20000);
+    let t =
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &cfg.initial, &n, &a, &cal).unwrap();
+    assert_eq!(t.state.lender_cash_fen["bank"], 0);
+    assert_eq!(t.state.holder_cash_accounts_fen, vec![10000, 10000]);
+    assert_eq!(
+        t.state
+            .tranches
+            .iter()
+            .map(|t| t.principal_minor_units)
+            .sum::<u128>(),
+        21400
+    );
+    w10_ezero(&t);
+    let mut bad = n;
+    bad.facilities[0].offers[1].tranche = 0;
+    assert!(
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &cfg.initial, &bad, &a, &cal).is_err()
+    );
+}
+#[test]
+fn w10_k3b_second_refinance_pays_current_lender_not_original_holder() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let (cfg, n, a) = w10_financing_fixture(20000);
+    let t =
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &cfg.initial, &n, &a, &cal).unwrap();
+    let mut s = t.state;
+    s.lender_cash_fen.insert("new-bank".into(), 22000);
+    let mut n = w10_enode(4, 0, EbNodeKindV10::ExchangeSession);
+    let offers = (0..2)
+        .map(|i| EbRolloverFacilityOffer {
+            offer_id: format!("new-{i}"),
+            lender_id: "new-bank".into(),
+            tranche: i,
+            kind: EbRolloverFacilityKind::Refinancing,
+            advance_fen: s.tranches[i].principal_minor_units,
+            repayment_fen: 11000,
+            fee_fen: 0,
+            max_ltv: 1.0,
+            spread_bps: 100,
+            new_maturity: d(1, 16),
+            waterfall_rank: 0,
+        })
+        .collect();
+    n.facilities = vec![EbRefinancingPackageV10 {
+        package_id: "again".into(),
+        offers,
+        consent_order: vec![InstitutionalActor::EbLender("new-bank".into())],
+        eligible_collateral: vec![w10_property(0, 30)],
+        joint_max_ltv: w10_eratio(1, 1),
+    }];
+    let mut p = w10_plan();
+    p.financing_package_id = Some("again".into());
+    let a = [
+        EbJudicialActionV10::Sponsor(p),
+        EbJudicialActionV10::Consent {
+            actor: InstitutionalActor::EbLender("new-bank".into()),
+            package_id: "again".into(),
+            accept: true,
+        },
+    ];
+    let u = advance_eb_judicial_freeze_rollover_state_v10(&cfg, &s, &n, &a, &cal).unwrap();
+    assert_eq!(u.state.lender_cash_fen["bank"], 21400);
+    assert_eq!(u.state.lender_cash_fen["new-bank"], 600);
+    assert_eq!(u.state.holder_cash_accounts_fen, vec![10000, 10000]);
+    w10_ezero(&u);
+}
+fn w10_eb_deviation_config() -> InstitutionalDeviationConfig {
+    InstitutionalDeviationConfig {
+        scope: DeviationScope::RootAndAllFeasibleSubgames,
+        epsilon_cny: 1e-8,
+        max_histories: 10000,
+        max_action_evaluations: 10000,
+        max_depth: 100,
+    }
+}
+#[test]
+fn w10_k3b_solver_independent_sponsor_deviation_and_nonzero_rate_cash() {
+    let mut cfg = w10_eb_cfg();
+    cfg.initial.pool.pool.active_units[0] = 0;
+    cfg.initial.pool.pool.sponsor_free_cash_minor_units = 1000;
+    let mut n = w10_enode(3, 0, EbNodeKindV10::ExchangeSession);
+    let mut fee = w10_plan();
+    fee.fee_fen = 100;
+    n.stages = vec![EbJudicialStageV10 {
+        actor: InstitutionalActor::EbSponsor,
+        actions: vec![
+            ("free".into(), EbJudicialActionV10::Sponsor(w10_plan())),
+            ("fee".into(), EbJudicialActionV10::Sponsor(fee)),
+        ],
+    }];
+    let contracts = w8_pool_contracts(&cfg.base.pool.pool);
+    let m = market(10.0, 0.0, 0.05, 0.0, 0.0);
+    let nodes = [n];
+    let r = solve_eb_judicial_freeze_disposal_and_rollover_game_v10(&contracts, &m, &cfg, &nodes)
+        .unwrap();
+    assert!(r.independent_deviation_residual.is_none());
+    assert!((r.actor_values_cny[&InstitutionalActor::EbSponsor] - 110.0).abs() < 1e-8);
+    let verify = |p: &FrozenInstitutionalPolicy| {
+        verify_eb_judicial_freeze_rollover_equilibrium_deviation(
+            &contracts,
+            &m,
+            EbJudicialDeviationProblem::Extended {
+                config: &cfg,
+                nodes: &nodes,
+                policy: p,
+            },
+            &w10_eb_deviation_config(),
+        )
+        .unwrap()
+    };
+    assert_eq!(verify(&r.policy).epsilon_equilibrium, Some(true));
+    let mut bad = r.policy;
+    bad.decisions[0].action_id = "fee".into();
+    let v = verify(&bad);
+    assert_eq!(v.epsilon_equilibrium, Some(false));
+    let gain = v.maximum_root_gain.unwrap();
+    assert!(gain.lower_cny <= 1.0 && gain.upper_cny >= 1.0);
+    bad.decisions.clear();
+    assert!(matches!(
+        verify(&bad).coverage,
+        DeviationCoverage::Incomplete { .. }
+    ));
+}
+#[test]
+fn w10_k3b_unvalued_financing_tail_budget_and_missing_activation_are_not_certified() {
+    let (cfg, n, _) = w10_financing_fixture(20000);
+    let contracts = w8_pool_contracts(&cfg.base.pool.pool);
+    let m = market(10.0, 0.0, 0.0, 0.0, 0.0);
+    let p = FrozenInstitutionalPolicy { decisions: vec![] };
+    let v = verify_eb_judicial_freeze_rollover_equilibrium_deviation(
+        &contracts,
+        &m,
+        EbJudicialDeviationProblem::Extended {
+            config: &cfg,
+            nodes: &[n],
+            policy: &p,
+        },
+        &w10_eb_deviation_config(),
+    )
+    .unwrap();
+    assert!(matches!(v.coverage, DeviationCoverage::Incomplete { .. }));
+    assert_eq!(v.epsilon_equilibrium, None);
+    let mut cfg = w10_eb_cfg();
+    let a = w10_order(
+        &mut cfg,
+        "A",
+        EbOrderStatusV10::EffectiveFreeze,
+        EbFreezeExpiryV10::ActivationRelative {
+            rule_id: "missing".into(),
+        },
+    );
+    let mut n = w10_enode(3, 0, EbNodeKindV10::LegalOnly);
+    n.legal_events.push(EbJudicialLegalEventV10::Issue(a));
+    assert!(matches!(
+        advance_eb_judicial_freeze_rollover_state_v10(
+            &cfg,
+            &cfg.initial,
+            &n,
+            &[],
+            &ChinaExchangeCalendar::sse_2024().unwrap()
+        ),
+        Err(CbPricingError::UnsupportedClause(_))
+    ));
+}
+
+#[test]
+fn w10_k3b_repaired_w9_reduction_13_vs_18_and_offpath_lender_consent() {
+    let mut cfg = w10_eb_cfg();
+    cfg.initial.tranches[0].maturity_date = d(1, 3);
+    cfg.initial.tranches[0].conversion_end = d(1, 3);
+    cfg.base.pool.pool.tranches = cfg.initial.tranches.clone();
+    cfg.initial.pool.pool.sponsor_free_cash_minor_units = 500;
+    cfg.initial.lender_cash_fen.insert("bank".into(), 10000);
+    cfg.initial.bidder_accounts.insert(
+        "buyer".into(),
+        EbBidderAccountV10 {
+            bidder_id: "buyer".into(),
+            cash_fen: 12000,
+            committed_cash_fen: 0,
+            purchased_property: vec![],
+        },
+    );
+    let mut root = w10_enode(3, 0, EbNodeKindV10::ExchangeSession);
+    root.successors = vec![(1, 1.0)];
+    for kind in [
+        EbRolloverFacilityKind::Rollover,
+        EbRolloverFacilityKind::Refinancing,
+    ] {
+        let mut o = w9_offer(kind);
+        let id = if kind == EbRolloverFacilityKind::Rollover {
+            "roll"
+        } else {
+            "refinance"
+        };
+        o.offer_id = id.into();
+        if kind == EbRolloverFacilityKind::Refinancing {
+            o.repayment_fen = 11000;
+            o.fee_fen = 200;
+        }
+        root.facilities.push(EbRefinancingPackageV10 {
+            package_id: id.into(),
+            offers: vec![o],
+            consent_order: if kind == EbRolloverFacilityKind::Rollover {
+                vec![InstitutionalActor::EbHolder(0)]
+            } else {
+                vec![InstitutionalActor::EbLender("bank".into())]
+            },
+            eligible_collateral: vec![w10_property(0, 10)],
+            joint_max_ltv: w10_eratio(1, 1),
+        });
+    }
+    root.stages.push(EbJudicialStageV10 {
+        actor: InstitutionalActor::EbSponsor,
+        actions: ["roll", "refinance"]
+            .iter()
+            .map(|id| {
+                let mut p = w10_plan();
+                p.financing_package_id = Some((*id).into());
+                ((*id).into(), EbJudicialActionV10::Sponsor(p))
+            })
+            .collect(),
+    });
+    for actor in [
+        InstitutionalActor::EbLender("bank".into()),
+        InstitutionalActor::EbHolder(0),
+    ] {
+        let actions = ["roll", "refinance"]
+            .iter()
+            .flat_map(|id| {
+                [false, true].map(|accept| {
+                    (
+                        format!("{id}-{accept}"),
+                        EbJudicialActionV10::Consent {
+                            actor: actor.clone(),
+                            package_id: (*id).into(),
+                            accept,
+                        },
+                    )
+                })
+            })
+            .collect();
+        root.stages.push(EbJudicialStageV10 { actor, actions });
+    }
+    let mut tail = w10_enode(5, 0, EbNodeKindV10::ExchangeSession);
+    tail.observed_mark_fen = w10_eratio(1200, 1);
+    tail.auctions = vec![EbAuctionBookV10 {
+        auction_id: "sale".into(),
+        sequence: 0,
+        bids: vec![EbJudicialAuctionBid {
+            bidder_id: "buyer".into(),
+            quantity: 10,
+            price_fen: 1200,
+            funded_cash_fen: 12000,
+            pays_on_settlement: true,
+        }],
+        settlement_deadline: tail.at.clone(),
+        earliest_court_release: tail.at.clone(),
+        cost_per_settled_share_fen: 0,
+        nonrefundable_cost_fen: 0,
+    }];
+    tail.auction_settlements = vec![EbAuctionSettlementV10 {
+        award_id: "sale:buyer:fee=0".into(),
+        settled_property: vec![w10_property(0, 10)],
+        cash_paid_fen: 12000,
+        final_attempt: true,
+    }];
+    let mut sale = w10_plan();
+    sale.disposals = vec![EbDisposalRequestV10 {
+        auction_id: "sale".into(),
+        property: vec![w10_property(0, 10)],
+        reserve_price_fen: 1200,
+        authorization_id: None,
+    }];
+    tail.stages = vec![EbJudicialStageV10 {
+        actor: InstitutionalActor::EbSponsor,
+        actions: vec![("sale".into(), EbJudicialActionV10::Sponsor(sale))],
+    }];
+    let contracts = w8_pool_contracts(&cfg.base.pool.pool);
+    let m = market(10.0, 0.0, 0.0, 0.0, 0.0);
+    let nodes = [root, tail];
+    let r = solve_eb_judicial_freeze_disposal_and_rollover_game_v10(&contracts, &m, &cfg, &nodes)
+        .unwrap();
+    assert!(
+        (r.actor_values_cny[&InstitutionalActor::EbSponsor] - 18.0).abs() < 1e-8,
+        "{:?} {:?}",
+        r.actor_values_cny,
+        r.policy
+            .decisions
+            .iter()
+            .filter(|d| d.node == 0)
+            .collect::<Vec<_>>()
+    );
+    assert!((r.actor_values_cny[&InstitutionalActor::EbHolder(0)] - 106.0).abs() < 1e-8);
+    let budget = w10_eb_deviation_config();
+    let verify = |p: &FrozenInstitutionalPolicy| {
+        verify_eb_judicial_freeze_rollover_equilibrium_deviation(
+            &contracts,
+            &m,
+            EbJudicialDeviationProblem::Extended {
+                config: &cfg,
+                nodes: &nodes,
+                policy: p,
+            },
+            &budget,
+        )
+        .unwrap()
+    };
+    assert_eq!(verify(&r.policy).epsilon_equilibrium, Some(true));
+    let mut bad = r.policy.clone();
+    for d in &mut bad.decisions {
+        if d.node == 0
+            && d.actor == InstitutionalActor::EbLender("bank".into())
+            && d.action_id == "refinance-true"
+        {
+            d.action_id = "refinance-false".into();
+        }
+    }
+    let v = verify(&bad);
+    assert_eq!(v.epsilon_equilibrium, Some(false));
+    assert!(
+        v.actors
+            .iter()
+            .find(|a| a.actor == InstitutionalActor::EbLender("bank".into()))
+            .unwrap()
+            .maximum_subgame_gain
+            .as_ref()
+            .unwrap()
+            .lower_cny
+            > 9.99
+    );
+}
+#[test]
+fn w10_k3b_legal_settlement_delivery_and_default_restore_do_not_count_closes() {
+    let cfg = w10_eb_cfg();
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let root = w10_enode(3, 0, EbNodeKindV10::ExchangeSession);
+    let t = advance_eb_judicial_freeze_rollover_state_v10(
+        &cfg,
+        &cfg.initial,
+        &root,
+        &[EbJudicialActionV10::Exchange {
+            tranche: 0,
+            units: 1,
+        }],
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(t.state.pool.pool.pending_deliveries.len(), 1);
+    let settle = w10_enode(4, 0, EbNodeKindV10::SettlementOnly);
+    let u =
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &t.state, &settle, &[], &cal).unwrap();
+    assert_eq!(u.newly_settled_shares, 10);
+    assert_eq!(u.state.pool.covenant_history, t.state.pool.covenant_history);
+    assert_eq!(u.state.pool.pool.last_session, Some(d(1, 3)));
+    w10_ezero(&u);
+    let mut default = settle;
+    default.issuer_default = true;
+    let v =
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &t.state, &default, &[], &cal).unwrap();
+    assert!(v.state.holder_delivered_property[0].is_empty());
+    assert_eq!(v.state.pool.pool.liquidation_claims_minor_units[0], 10000);
+    assert_eq!(v.state.pool.pool.lots[0].pledged_shares, 10);
+    assert!(v.state.pool.provisional_exchanges.is_empty());
+    w10_ezero(&v);
+}
+
+#[test]
+fn w10_k3b_recorded_fruit_survives_partial_sale_and_waiting_restraint() {
+    let (mut cfg, n, p) = w10_auction_cfg();
+    cfg.base.pool.dividends = vec![EbGameDividendEvent {
+        record_date: d(1, 3),
+        ex_date: d(1, 4),
+        payment_date: d(1, 5),
+        minor_units_per_share: 10,
+    }];
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let t = advance_eb_judicial_freeze_rollover_state_v10(
+        &cfg,
+        &cfg.initial,
+        &n,
+        &[EbJudicialActionV10::Sponsor(p)],
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(t.state.fruit_entitlements[0].amount_fen, 100);
+    let mut settle = w10_enode(4, 0, EbNodeKindV10::SettlementOnly);
+    settle.auction_settlements = vec![EbAuctionSettlementV10 {
+        award_id: t.state.awards[0].award_id.clone(),
+        settled_property: vec![w10_property(0, 3)],
+        cash_paid_fen: 3000,
+        final_attempt: true,
+    }];
+    let u =
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &t.state, &settle, &[], &cal).unwrap();
+    let v = advance_eb_judicial_freeze_rollover_state_v10(
+        &cfg,
+        &u.state,
+        &w10_enode(5, 0, EbNodeKindV10::LegalOnly),
+        &[],
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(
+        v.state
+            .court_cash
+            .iter()
+            .filter(|c| c.cash_id.starts_with("dividend:"))
+            .map(|c| c.balance_fen)
+            .sum::<u128>(),
+        100
+    );
+    assert_eq!(v.state.pool.pool.collateral_cash_minor_units, 0);
+    w10_ezero(&v);
+}
+#[test]
+fn w10_k3b_timely_weekend_renewal_and_exact_cash_growth_discount() {
+    let mut cfg = w10_eb_cfg();
+    let a = w10_order(
+        &mut cfg,
+        "A",
+        EbOrderStatusV10::EffectiveFreeze,
+        EbFreezeExpiryV10::Absolute {
+            legal_through: d(1, 7),
+            registry_release_at: w10_eat(8, 3),
+        },
+    );
+    let b = w10_order(
+        &mut cfg,
+        "B",
+        EbOrderStatusV10::Waiting { queue_order: 1 },
+        EbFreezeExpiryV10::Never,
+    );
+    let mut root = w10_enode(3, 0, EbNodeKindV10::LegalOnly);
+    root.legal_events = vec![
+        EbJudicialLegalEventV10::Issue(a),
+        EbJudicialLegalEventV10::Issue(b),
+    ];
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let t = advance_eb_judicial_freeze_rollover_state_v10(&cfg, &cfg.initial, &root, &[], &cal)
+        .unwrap();
+    let mut renewal = w10_enode(7, 0, EbNodeKindV10::LegalOnly);
+    renewal.legal_events = vec![EbJudicialLegalEventV10::Renew {
+        order_id: "A".into(),
+        scope: vec![w10_property(0, 10)],
+        registered_at: w10_eat(7, 0),
+        expiry: EbFreezeExpiryV10::Never,
+    }];
+    let u =
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &t.state, &renewal, &[], &cal).unwrap();
+    let v = advance_eb_judicial_freeze_rollover_state_v10(
+        &cfg,
+        &u.state,
+        &w10_enode(8, 3, EbNodeKindV10::LegalOnly),
+        &[],
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(w10_active(&v.state, "A"), 10);
+    assert_eq!(w10_active(&v.state, "B"), 0);
+    let mut cfg = w10_eb_cfg();
+    cfg.initial.pool.pool.active_units[0] = 0;
+    cfg.initial.pool.pool.lots[0].pledged_shares = 0;
+    cfg.initial.slices[0].share_end = 0;
+    cfg.initial.pool.pool.sponsor_free_cash_minor_units = 1000;
+    let mut root = w10_enode(3, 0, EbNodeKindV10::LegalOnly);
+    root.successors = vec![(1, 1.0)];
+    let mut tail = w10_enode(4, 0, EbNodeKindV10::LegalOnly);
+    tail.cash_account_gross_growth = w10_eratio(11, 10);
+    let m = market(10.0, 0.0, 0.05, 0.0, 0.0);
+    let contracts = w8_pool_contracts(&cfg.base.pool.pool);
+    let r = solve_eb_judicial_freeze_disposal_and_rollover_game_v10(
+        &contracts,
+        &m,
+        &cfg,
+        &[root, tail],
+    )
+    .unwrap();
+    let oracle = 11.0 * (-0.05_f64 / 365.0).exp();
+    assert!((r.actor_values_cny[&InstitutionalActor::EbSponsor] - oracle).abs() < 1e-10);
+}
+
+#[test]
+fn w10_k3b_deliveries_keep_exact_tranche_and_lot_identity_across_splits() {
+    for lag in [0, 1] {
+        let (mut cfg, mut node, _) = w10_financing_fixture(20000);
+        node.facilities.clear();
+        for t in &mut cfg.initial.tranches {
+            t.delivery_lag_sessions = lag;
+        }
+        cfg.base.pool.pool.tranches = cfg.initial.tranches.clone();
+        cfg.initial.slices[0].share_end = 4;
+        cfg.initial.pool.pool.lots[0].pledged_shares = 4;
+        let mut second = cfg.initial.slices[0].clone();
+        second.slice_id = "lot-b".into();
+        second.lot_id = "lot-b".into();
+        second.share_end = 16;
+        cfg.initial.slices.push(second);
+        let mut lot = cfg.initial.pool.pool.lots[0].clone();
+        lot.id = "lot-b".into();
+        lot.pledged_shares = 16;
+        cfg.initial.pool.pool.lots.push(lot);
+        let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+        let t = advance_eb_judicial_freeze_rollover_state_v10(
+            &cfg,
+            &cfg.initial,
+            &node,
+            &[
+                EbJudicialActionV10::Exchange {
+                    tranche: 1,
+                    units: 1,
+                },
+                EbJudicialActionV10::Exchange {
+                    tranche: 0,
+                    units: 1,
+                },
+            ],
+            &cal,
+        )
+        .unwrap();
+        let state = if lag == 0 {
+            t.state
+        } else {
+            advance_eb_judicial_freeze_rollover_state_v10(
+                &cfg,
+                &t.state,
+                &w10_enode(4, 0, EbNodeKindV10::SettlementOnly),
+                &[],
+                &cal,
+            )
+            .unwrap()
+            .state
+        };
+        for h in &state.holder_delivered_property {
+            assert_eq!(
+                h.iter()
+                    .map(|l| l.property.end - l.property.start)
+                    .sum::<i64>(),
+                10
+            );
+        }
+        assert_eq!(
+            state.holder_delivered_property[1][0].property,
+            w10_property(0, 4)
+        );
+        assert_eq!(
+            state.holder_delivered_property[0][0].property.lot_id,
+            "lot-b"
+        );
+        assert_eq!(
+            state.holder_delivered_property[0][0].property.end
+                - state.holder_delivered_property[0][0].property.start,
+            10
+        );
+    }
+}
+
+#[test]
+fn w10_k3b_dividend_pass_through_is_recorded_once_and_cannot_spend_frozen_fruits() {
+    let mut cfg = w10_eb_cfg();
+    cfg.base.pool.dividends = vec![EbGameDividendEvent {
+        record_date: d(1, 3),
+        ex_date: d(1, 4),
+        payment_date: d(1, 5),
+        minor_units_per_share: 10,
+    }];
+    cfg.base.pool.dividend_rules = vec![EbGameDividendRule::FullPassThrough];
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let t = advance_eb_judicial_freeze_rollover_state_v10(
+        &cfg,
+        &cfg.initial,
+        &w10_enode(3, 0, EbNodeKindV10::ExchangeSession),
+        &[],
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(
+        t.state.pool.dividend_receivables[0].holder_cash_minor_units,
+        vec![100]
+    );
+    let u = advance_eb_judicial_freeze_rollover_state_v10(
+        &cfg,
+        &t.state,
+        &w10_enode(4, 0, EbNodeKindV10::LegalOnly),
+        &[],
+        &cal,
+    )
+    .unwrap();
+    let v = advance_eb_judicial_freeze_rollover_state_v10(
+        &cfg,
+        &u.state,
+        &w10_enode(5, 0, EbNodeKindV10::SettlementOnly),
+        &[],
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(v.state.holder_cash_accounts_fen[0], 100);
+    assert_eq!(v.state.pool.pool.collateral_cash_minor_units, 0);
+    w10_ezero(&v);
+    let a = w10_order(
+        &mut cfg,
+        "A",
+        EbOrderStatusV10::EffectiveFreeze,
+        EbFreezeExpiryV10::Never,
+    );
+    let mut node = w10_enode(3, 0, EbNodeKindV10::ExchangeSession);
+    node.legal_events.push(EbJudicialLegalEventV10::Issue(a));
+    assert!(
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &cfg.initial, &node, &[], &cal)
+            .is_err()
+    );
+    cfg.base.pool.fund_dividend_shortfall_from_sponsor = true;
+    cfg.initial.pool.pool.sponsor_free_cash_minor_units = 100;
+    let t = advance_eb_judicial_freeze_rollover_state_v10(&cfg, &cfg.initial, &node, &[], &cal)
+        .unwrap();
+    assert_eq!(t.state.pool.pool.sponsor_free_cash_minor_units, 0);
+    assert_eq!(
+        t.state.pool.dividend_receivables[0].funded_shortfall_minor_units,
+        100
+    );
+    w10_ezero(&t);
+}

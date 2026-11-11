@@ -192,14 +192,21 @@ impl<T: Real> MertonJumpDiffusion<T> {
         let jump_moment = (self.mu_j + self.delta_j * self.delta_j * 0.5).exp();
         let mean = self.lambda_j * expiry;
         let variance = self.sigma * self.sigma * expiry;
-        let log_forward =
-            (spot / strike).ln() + (rate - div - self.lambda_j * (jump_moment - 1.0)) * expiry;
+        let log_drift = (rate - div - self.lambda_j * (jump_moment - 1.0)) * expiry;
+        let log_forward = (spot / strike).ln() + log_drift;
         let sign = if kind.is_call() { 1.0 } else { -1.0 };
         let probability = |n: usize, stock: bool| {
             let var = variance + self.delta_j * self.delta_j * n as f64;
             let log_mean = log_forward - variance * 0.5 + self.mu_j * n as f64;
             if var.val() == 0.0 {
-                if sign * log_mean.val() > 0.0 {
+                if log_mean.val() == 0.0
+                    || (spot * (log_drift + self.mu_j * n as f64).exp()).val() == strike.val()
+                {
+                    // Fixed-forward ATM right diffusion vega, not a joint
+                    // spot/volatility Hessian. Keep both Poisson laws active.
+                    let d = self.sigma * expiry.sqrt() * if stock { 0.5 } else { -0.5 };
+                    (d * sign).norm_cdf()
+                } else if sign * log_mean.val() > 0.0 {
                     T::one()
                 } else {
                     T::zero()

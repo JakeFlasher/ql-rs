@@ -1076,3 +1076,140 @@ impl ConvertiblePreDealDeskSnapshot {
         rows
     }
 }
+
+/// Immutable proposal, bound to the full workstation market rather than its date alone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertibleCreditStressDeskSnapshot {
+    pub market_binding: ql_portfolio::MarketSnapshot,
+    pub desks: Vec<ConvertibleMarginDeskSnapshot>,
+    pub stress: std::sync::Arc<ql_portfolio::ConvertibleCreditStressReport>,
+    pub compression: Option<std::sync::Arc<ql_portfolio::ConvertibleCompressionReport>>,
+}
+impl ConvertibleCreditStressDeskSnapshot {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.stress
+            .validate()
+            .map_err(|_| "invalid credit stress report")?;
+        if self.desks.is_empty() || self.desks.len() != self.stress.bases.len() {
+            return Err("credit desk dimension mismatch");
+        }
+        let first = &self.desks[0].snapshot;
+        for (desk, base) in self.desks.iter().zip(&self.stress.bases) {
+            if desk
+                .snapshot
+                .clone()
+                .with_netting_set_margin_risk(desk.margin_risk.clone())?
+                != *desk
+                || desk.margin_risk != *base
+                || desk.snapshot.as_of != self.market_binding.ref_date
+                || desk.snapshot.scenario != first.scenario
+                || desk.snapshot.currency != first.currency
+            {
+                return Err("credit desk baseline or market binding mismatch");
+            }
+        }
+        if let Some(c) = &self.compression {
+            c.validate().map_err(|_| "invalid compression proposal")?;
+            if c.selected_stress
+                .as_ref()
+                .is_some_and(|r| r != self.stress.as_ref())
+            {
+                return Err("compression selection differs from displayed stress");
+            }
+        }
+        Ok(())
+    }
+    pub fn credit_stress_rows(&self) -> Vec<(String, String)> {
+        let mut rows = vec![(
+            "Credit stress (proposal only; no trades/collateral executed)".into(),
+            "W/C/I Shapley, signed cash cost changes".into(),
+        )];
+        for s in &self.stress.scenarios {
+            rows.push((
+                format!("{} mask {} credit source", s.scenario_id, s.toggle_mask),
+                format!("{:?}", s.grade_sources),
+            ));
+            rows.push((
+                format!("{} MVA / KVA / total cost change", s.scenario_id),
+                format!(
+                    "{} / {} / {}",
+                    s.incremental.xva.im_funding_cost,
+                    s.incremental.kva,
+                    s.incremental.total_cost()
+                ),
+            ));
+            for p in &s.proposed_profiles {
+                rows.push((
+                    format!(
+                        "{} {} effective receive/post thresholds; native times",
+                        s.scenario_id, p.netting_set_id
+                    ),
+                    format!(
+                        "{:?} / {:?}; {:?}",
+                        p.expected_receive_threshold, p.expected_post_threshold, p.times
+                    ),
+                ));
+                rows.push((
+                    format!("{} VM transfers (cash)", p.netting_set_id),
+                    format!("{:?}", p.expected_vm_transfer),
+                ));
+                rows.push((
+                    format!("{} VM; posted/received IM; stages", p.netting_set_id),
+                    format!(
+                        "{:?}; {:?}/{:?}; {:?}/{:?}",
+                        p.expected_vm_received,
+                        p.expected_posted_im,
+                        p.expected_received_im,
+                        p.receive_stage_probability,
+                        p.post_stage_probability
+                    ),
+                ));
+            }
+            rows.push((
+                format!("{} contractual notice/stages", s.scenario_id),
+                format!("{:?}", s.step_downs),
+            ));
+            for ((id, g), (_, se)) in s
+                .incremental_spot_gammas
+                .iter()
+                .zip(&s.gamma_standard_errors)
+            {
+                rows.push((
+                    format!("{} {} spot gamma cash/spot-unit²", s.scenario_id, id),
+                    format!(
+                        "{:?}; {:?}; paired SE {:?}",
+                        g.derivative.map(|v| v.total_cost()),
+                        g.status,
+                        se
+                    ),
+                ));
+            }
+        }
+        for a in &self.stress.attributions {
+            rows.push((
+                format!(
+                    "{:?} incremental attribution (negative = benefit)",
+                    a.switch
+                ),
+                format!("{:?}", a.incremental.components()),
+            ));
+        }
+        if let Some(c) = &self.compression {
+            rows.push((
+                "Compression removals / capacities / completeness".into(),
+                format!(
+                    "{:?} / {:?} / {:?}",
+                    c.selected_removed_lots, c.capacity_slack_by_leg, c.status
+                ),
+            ));
+            rows.push((
+                "Settlement cash / fees / objective".into(),
+                format!(
+                    "{:?} / {:?} / {:?}",
+                    c.settlement_cash, c.execution_cost, c.objective
+                ),
+            ));
+        }
+        rows
+    }
+}

@@ -810,3 +810,256 @@ fn heston_zero_kappa_cf_matches_independent_riccati_and_martingale() {
         }
     }
 }
+
+mod smooth_boundary_regressions {
+    use ql_ad::{Dual, Dual2, Real};
+    use ql_models::*;
+
+    // Independent time-domain ODE: B'=1-kB, I0'=B, Ic'=B-cIc, I2'=B².
+    fn hw_integrals<T: Real>(k: T, c: T, t: T) -> [T; 4] {
+        let rhs = |v: [T; 4]| [T::one() - k * v[0], v[0], v[0] - c * v[2], v[0] * v[0]];
+        let dt = t / 2048.0;
+        let mut v = [T::zero(); 4];
+        for _ in 0..2048 {
+            let a = rhs(v);
+            let b = rhs(std::array::from_fn(|i| v[i] + a[i] * dt * 0.5));
+            let c = rhs(std::array::from_fn(|i| v[i] + b[i] * dt * 0.5));
+            let d = rhs(std::array::from_fn(|i| v[i] + c[i] * dt));
+            v = std::array::from_fn(|i| v[i] + (a[i] + b[i] * 2.0 + c[i] * 2.0 + d[i]) * dt / 6.0);
+        }
+        v
+    }
+
+    fn close<const N: usize>(a: Dual2<N>, b: Dual2<N>, tol: f64) {
+        assert!((a.val - b.val).abs() < tol, "{a:?} vs {b:?}");
+        for i in 0..N {
+            assert!((a.d1[i] - b.d1[i]).abs() < tol, "{a:?} vs {b:?}");
+            for j in 0..N {
+                assert!((a.d2[i][j] - b.d2[i][j]).abs() < tol, "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn hull_white_variance_zero_and_dimensionless_switch_jets_match_ode() {
+        type D = Dual2<3>;
+        for t in [0.0, 1e-8, 5.0] {
+            for k in [
+                -0.2000001, -0.1999999, -1e-6, 0.0, 0.999e-6, 1e-6, 1.001e-6, 0.0019999, 0.0020001,
+                0.1999999, 0.2000001,
+            ] {
+                let (k, t, rho) = (D::variable(k, 0), D::variable(t, 1), D::variable(0.5, 2));
+                let got = AnalyticBsmHullWhiteEngine::effective_variance(
+                    D::from_value(0.2),
+                    k,
+                    D::from_value(0.03),
+                    rho,
+                    t,
+                );
+                let ints = hw_integrals(k, D::zero(), t);
+                let expected = t * 0.04 + ints[3] * 0.0009 + ints[1] * rho * 0.012;
+                close(got, expected, 2e-11);
+            }
+        }
+        let got = AnalyticBsmHullWhiteEngine::effective_variance(
+            D::from_value(0.2),
+            D::variable(0.0, 0),
+            D::from_value(0.03),
+            D::from_value(0.5),
+            D::from_value(5.0),
+        );
+        assert!((got.val - 0.3125).abs() < 1e-15);
+        assert!((got.d1[0] + 0.265625).abs() < 1e-15);
+        assert!((got.d2[0][0] - 0.96875).abs() < 1e-15);
+        let first = AnalyticBsmHullWhiteEngine::effective_variance(
+            Dual::from_value(0.2),
+            Dual::<1>::variable(0.0, 0),
+            Dual::from_value(0.03),
+            Dual::from_value(0.5),
+            Dual::from_value(5.0),
+        );
+        assert!((first.d[0] - got.d1[0]).abs() < 1e-15);
+        let at_old_jump = AnalyticBsmHullWhiteEngine::effective_variance(0.2, 1e-6, 0.03, 0.5, 5.0);
+        assert!((at_old_jump - 0.31249973437548534).abs() < 1e-14);
+    }
+
+    #[test]
+    fn hybrid_cross_covariance_small_and_coincident_rates_match_ode() {
+        type D = Dual2<3>;
+        for (kr, c) in [
+            (0.0, 1e-6),
+            (1e-6, 1e-6),
+            (0.0019999, 0.0020001),
+            (0.0, 0.3),
+            (0.3, 0.3),
+            (0.3, 0.30000001),
+            (0.1999999, 0.1999999),
+            (0.2000001, 0.2000001),
+            (0.3, 0.1999999),
+            (0.3, 0.2000001),
+        ] {
+            let t = D::variable(5.0, 2);
+            let p = HestonHullWhiteParams {
+                v0: D::from_value(0.06),
+                theta_v: D::from_value(0.04),
+                kappa_v: D::variable(c, 1),
+                xi_v: D::zero(),
+                kappa_r: D::variable(kr, 0),
+                eta_r: D::from_value(0.03),
+                rho_sv: D::from_value(-0.7),
+                rho_sr: D::from_value(0.5),
+            };
+            let h = HestonParams {
+                v0: p.v0,
+                theta: p.theta_v,
+                kappa: p.kappa_v,
+                sigma_v: p.xi_v,
+                rho: p.rho_sv,
+            };
+            let base = h.char_func_unit_spot(Complex::from_real(D::one()), D::zero(), D::zero(), t);
+            let (re, im) = h1_hw_char_func_unit_spot(1.0, t, D::zero(), D::zero(), &p);
+            let extra = (Complex::new(re, im) / base).ln().re * -2.0;
+            let a = ((p.theta_v + (p.theta_v * p.theta_v + 1e-12).sqrt()) * 0.5).sqrt();
+            let b = p.v0.sqrt() - a;
+            let ints = hw_integrals(p.kappa_r, p.kappa_v, t);
+            close(
+                extra,
+                ints[3] * 0.0009 + (a * ints[1] + b * ints[2]) * 0.03,
+                3e-10,
+            );
+        }
+    }
+
+    fn qrh<T: Real>(lambda: T, nu: T, t: T) -> GatheralRosenbaumJointSpxVixQrhReport<T> {
+        evaluate_gatheral_rosenbaum_joint_spx_vix_qrh(&GatheralRosenbaumJointSpxVixQrhSpec {
+            params: QuadraticRoughHestonParams {
+                hurst: 0.1,
+                nu,
+                lambda,
+                a: T::from_f64(0.8),
+                b: T::from_f64(0.1),
+                c: T::from_f64(0.04),
+                z0: T::from_f64(0.2),
+            },
+            spot: T::from_f64(100.0),
+            spx_strike: T::from_f64(100.0),
+            vix_strike: T::from_f64(0.25),
+            expiry: t,
+            rate: T::from_f64(0.02),
+        })
+    }
+
+    #[test]
+    fn qrh_zero_lambda_is_continuous_with_mixed_jets_and_zero_time() {
+        type D = Dual2<2>;
+        let select = |r: GatheralRosenbaumJointSpxVixQrhReport<_>| {
+            [
+                r.vix_futures_fair_value,
+                r.vix_variance_swap_strike,
+                r.vix_call_option_price,
+            ]
+        };
+        let got = qrh(D::variable(0.0, 0), D::variable(0.6, 1), D::one());
+        let jets = [
+            got.vix_futures_fair_value,
+            got.vix_variance_swap_strike,
+            got.vix_call_option_price,
+        ];
+        let zero = select(qrh(0.0, 0.6, 1.0));
+        assert!((zero[0] - 0.3046961623).abs() < 2e-9);
+        for lambda in [1e-8, 1e-6] {
+            for (a, b) in select(qrh(lambda, 0.6, 1.0)).into_iter().zip(zero) {
+                assert!((a - b).abs() < lambda * 0.2);
+            }
+        }
+        let h = 1e-4;
+        let up = select(qrh(h, 0.6, 1.0));
+        let down = select(qrh(-h, 0.6, 1.0));
+        let pp = select(qrh(h, 0.6 + h, 1.0));
+        let pm = select(qrh(h, 0.6 - h, 1.0));
+        let mp = select(qrh(-h, 0.6 + h, 1.0));
+        let mm = select(qrh(-h, 0.6 - h, 1.0));
+        for i in 0..3 {
+            assert!((jets[i].d1[0] - (up[i] - down[i]) / (2.0 * h)).abs() < 2e-8);
+            assert!((jets[i].d2[0][0] - (up[i] - 2.0 * zero[i] + down[i]) / (h * h)).abs() < 2e-7);
+            assert!(
+                (jets[i].d2[0][1] - (pp[i] - pm[i] - mp[i] + mm[i]) / (4.0 * h * h)).abs() < 2e-7
+            );
+        }
+        let first = qrh(
+            Dual::<1>::variable(0.0, 0),
+            Dual::from_value(0.6),
+            Dual::one(),
+        )
+        .vix_futures_fair_value;
+        assert!((first.d[0] - jets[0].d1[0]).abs() < 1e-14);
+        let expired = qrh(D::variable(0.0, 0), D::variable(0.6, 1), D::zero());
+        for x in [
+            expired.vix_futures_fair_value,
+            expired.vix_call_option_price,
+            expired.zumbach_time_reversal_asymmetry,
+        ] {
+            assert!(x.val.is_finite());
+            assert!(
+                x.d1.iter()
+                    .chain(x.d2.iter().flatten())
+                    .all(|x| x.is_finite())
+            );
+        }
+    }
+
+    #[test]
+    fn cheyette_zero_initial_sigma_preserves_right_and_mixed_derivatives() {
+        type D = Dual2<3>;
+        let s = GairatPolalaCheyetteCapletSpec {
+            forward_rate: D::from_value(0.03),
+            strike_rate: D::from_value(0.04),
+            fixing_time_t1: D::one(),
+            payment_time_t2: D::from_value(1.5),
+            mean_reversion_kappa: D::variable(0.2, 1),
+            initial_sigma0: D::variable(0.0, 0),
+            initial_skew_b: D::variable(0.3, 2),
+            target_atm_normal_vol: D::from_value(0.01),
+            target_otm_normal_vol: D::from_value(0.011),
+            discount_factor_t2: D::from_value(0.95),
+        };
+        let r = evaluate_gairat_polala_cheyette_local_vol_caplet(&s);
+        let k = s.mean_reversion_kappa;
+        let b = (D::one() - (-k * 0.5).exp()) / k;
+        let right = b
+            * 2.03
+            * ((D::one() - (-k * 2.0).exp()) / (k * 2.0)).sqrt()
+            * (D::one() + s.initial_skew_b * b / 6.0);
+        close(
+            r.pre_calibration_normal_vol,
+            s.initial_sigma0 * right,
+            2e-14,
+        );
+        assert!((r.pre_calibration_normal_vol.d1[0] - 0.8977588414577461).abs() < 1e-15);
+        assert_eq!(r.deterministic_auxiliary_y_bar.d1[0], 0.0);
+        assert_eq!(r.calibrated_normal_vol.d1[0], 0.0);
+        for sigma in [1e-8, 1e-6] {
+            let bumped =
+                evaluate_gairat_polala_cheyette_local_vol_caplet(&GairatPolalaCheyetteCapletSpec {
+                    initial_sigma0: D::from_value(sigma),
+                    ..s
+                });
+            assert!((bumped.pre_calibration_normal_vol.val / sigma - right.val).abs() < 1e-12);
+            assert_eq!(bumped.calibrated_normal_vol, r.calibrated_normal_vol);
+        }
+        let first =
+            evaluate_gairat_polala_cheyette_local_vol_caplet(&GairatPolalaCheyetteCapletSpec {
+                forward_rate: Dual::from_value(0.03),
+                strike_rate: Dual::from_value(0.04),
+                fixing_time_t1: Dual::one(),
+                payment_time_t2: Dual::from_value(1.5),
+                mean_reversion_kappa: Dual::from_value(0.2),
+                initial_sigma0: Dual::<1>::variable(0.0, 0),
+                initial_skew_b: Dual::from_value(0.3),
+                target_atm_normal_vol: Dual::from_value(0.01),
+                target_otm_normal_vol: Dual::from_value(0.011),
+                discount_factor_t2: Dual::from_value(0.95),
+            });
+        assert!((first.pre_calibration_normal_vol.d[0] - right.val).abs() < 1e-15);
+    }
+}

@@ -5315,3 +5315,1476 @@ fn w9_k2_secondary_pending_actions_and_zero_primary_face_keep_h_property() {
         Err(CbPricingError::UnsupportedClause(_))
     ));
 }
+
+fn val_or(x: &Result<f64, CbPricingError>) -> f64 {
+    *x.as_ref().unwrap()
+}
+fn w10_repair_engines(label: &str, c: &ResolvedConvertibleBond, m: &ConvertibleMarketSnapshot) {
+    let mut cfg = w8_config();
+    cfg.afv.future_trigger_mode = FutureTriggerMode::ExactDiscreteState;
+    let p = price_cb_with_conversion_delivery_policy(c, m, None, &cfg, &w7_policy(false))
+        .map(|r| r.model_price);
+    let a = price_afv_pde(c, m, &cfg.afv, &diagnostics()).map(|r| r.total_price);
+    let t = price_tf_lattice(
+        c,
+        m,
+        &TfLatticeConfig {
+            steps_per_year: 100,
+            future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+            ..Default::default()
+        },
+        &diagnostics(),
+    )
+    .map(|r| r.total_price);
+    let w = price_willow_tree_cb(
+        c,
+        m,
+        &WillowTreeConfig {
+            steps_per_year: 100,
+            future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+            ..Default::default()
+        },
+        &diagnostics(),
+    )
+    .map(|r| r.total_price);
+    let l = price_lsmc_cb(
+        c,
+        m,
+        &LsmcConfig {
+            num_paths: 256,
+            steps_per_year: 365,
+            enable_extended_clauses: true,
+            ..Default::default()
+        },
+    )
+    .map(|r| r.total_price);
+    for estimator in [
+        DeliveryPendingEstimator::PideBridge(w8_config()),
+        DeliveryPendingEstimator::ConditionalRegression {
+            training_paths: 64,
+            seed: 3,
+            basis_degree: 2,
+        },
+    ] {
+        let r = price_cb_delivery_amc_with_tangents(
+            c,
+            m,
+            DeliveryAmcModel::Gbm,
+            DeliveryAmcClaim::LiveConvertible,
+            &w7_policy(false),
+            &DeliveryClauseConfig::default(),
+            DeliverySpreads::default(),
+            &CbDeliveryAmcConfig {
+                lsmc: LsmcConfig {
+                    num_paths: 64,
+                    steps_per_year: 365,
+                    ..Default::default()
+                },
+                evaluation_paths: 64,
+                pending_estimator: estimator,
+                ..Default::default()
+            },
+            &DeliveryAmcTangentRequest {
+                parameters: &[],
+                mode: DeliveryAmcDerivativeMode::FrozenPolicyWeak,
+                validate_with_crn_bumps: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            (r.dirty_value - val_or(&p)).abs() < 1e-8,
+            "{label}: {} vs {:?}",
+            r.dirty_value,
+            p
+        );
+    }
+    println!("{label}: PIDE={p:?} AFV={a:?} TF={t:?} Willow={w:?} LSMC={l:?}");
+    let val = |r: &Result<f64, CbPricingError>| *r.as_ref().unwrap();
+    if label.starts_with("dividend_split") {
+        assert!((val(&p) - 190.0).abs() < 1e-8);
+        assert!((val(&a) - 190.0).abs() < 1e-8);
+        assert!((val(&l) - 190.0).abs() < 1e-8);
+        assert!((val(&t) - 190.0).abs() < 1e-8);
+        assert!((val(&w) - 190.0).abs() < 1e-8);
+    }
+    if label.starts_with("conditional_reset") {
+        assert!((val(&p) - 160.0).abs() < 1e-8);
+        assert!(a.is_err());
+        assert!((val(&t) - 160.0).abs() < 1e-8);
+        assert!((val(&w) - 160.0).abs() < 1e-8);
+        assert!((val(&l) - 160.0).abs() < 1e-8);
+    }
+    if label == "call_outside_window" {
+        assert!((val(&p) - 200.0).abs() < 1e-8);
+        for r in [&a, &t, &w, &l] {
+            assert!((val(r) - 70.0).abs() < 1e-8);
+        }
+    }
+    if label == "positive_lag" {
+        assert!(a.is_err() && t.is_err() && w.is_err());
+        assert!((val(&p) - 200.0 * (-0.2_f64 * 6.0 / 365.0).exp()).abs() < 1e-8);
+        assert!(l.is_err());
+    }
+}
+#[test]
+fn w10_f01_f02_f03_f04_f07_event_oracles() {
+    let m = market(200.0, 0.0, 0.0, 0.0);
+    for terminal in [false, true] {
+        let mut s = spec(2);
+        let d = if terminal {
+            s.maturity_date
+        } else {
+            valuation().add_days(1)
+        };
+        s.conversion.window_start = d;
+        s.conversion.mandatory_conversion_date = Some(d);
+        s.corporate_actions.push(CorporateAction::BonusOrSplit {
+            source_id: "split".into(),
+            effective_date: d,
+            factor: 2.0,
+        });
+        let mut mm = m.clone();
+        mm.dividends.push(DiscreteDividend {
+            date: d,
+            amount: 10.0,
+        });
+        w10_repair_engines(
+            &format!("dividend_split terminal={terminal}"),
+            &resolve(s),
+            &mm,
+        );
+    }
+    for date in [valuation().add_days(1), valuation().add_days(2)] {
+        let mut s = spec(2);
+        s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+        s.resets.push(ResetRule {
+            source_id: "reset".into(),
+            effective_date: date,
+            reset_price: 50.0,
+            lower_bound: 50.0,
+            upper_bound: None,
+            trigger: Some(TriggerRule {
+                required_days: 1,
+                window_days: 1,
+                threshold: 1.0,
+                direction: TriggerDirection::AtMost,
+                missing_policy: MissingObservationPolicy::CountAsNonQualifying,
+            }),
+            floor_ratio: None,
+            statutory_floor: None,
+        });
+        w10_repair_engines(
+            &format!("conditional_reset date={date:?}"),
+            &resolve(s),
+            &market(80.0, 0.0, 0.0, 0.0),
+        );
+    }
+    let mut s = spec(2);
+    s.issuer_calls.push(w9_call(valuation().add_days(1), None));
+    w10_repair_engines("call_outside_window", &resolve(s), &m);
+    let mut s = spec(2);
+    s.conversion_settlement.settlement_lag_days = 2;
+    w10_repair_engines("positive_lag", &resolve(s), &market(200.0, 0.0, 0.0, 0.2));
+}
+
+fn ah_eval(
+    dividend: f64,
+    fixed_cash: f64,
+    nodes: usize,
+    vol: f64,
+    rate: f64,
+    carry_rate: f64,
+) -> HybridDeliveryTangentReport {
+    let mut s = spec(365);
+    s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+    let c = resolve(s);
+    let mut m = market(200.0, vol, rate, carry_rate);
+    if dividend != 0.0 {
+        m.dividends.push(DiscreteDividend {
+            date: valuation().add_days(180),
+            amount: dividend,
+        });
+    }
+    let curve = DiscountCurve::new(valuation(), vec![1.0], vec![1.0]);
+    let carry = CurveSnapshot {
+        times: vec![1.0],
+        values: vec![0.0],
+        extrapolation: CurveExtrapolation::FlatForward,
+    };
+    let schedule = w9_schedule(c.spec.spec.maturity_date, c.spec.spec.maturity_date);
+    let terms = [ResolvedHConversionTerms {
+        effective_date: valuation(),
+        shares_per_unit: 1.0,
+        fixed_domestic_cash_per_unit: fixed_cash,
+    }];
+    let policy = w7_policy(false);
+    let n = HybridDeliveryPideConfig {
+        primary_nodes: nodes,
+        secondary_nodes: nodes,
+        time_steps: 8,
+        max_transport_work: 2_000_000_000,
+        ..Default::default()
+    };
+    let cfg = AhDeliveryConfig {
+        h_spot_hkd: 1.0,
+        h_volatility: 0.0,
+        h_carry_curve: &carry,
+        hkd_discount_curve: &curve,
+        fx_spot_cny_per_hkd: 1.0,
+        fx_volatility: 0.0,
+        correlations: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        h_conversion_terms: &terms,
+        h_corporate_actions: &[],
+        choice: AhDualConversionChoice::AOnly,
+        h_fx_settlement: DeliveryFxSettlement::DeliveryDateFx,
+        a_schedule: &schedule,
+        h_schedule: &schedule,
+        a_delivery: &policy,
+        h_delivery: &policy,
+        spreads: DeliverySpreads::default(),
+        h_delivery_borrow: 0.0,
+        numerics: &n,
+    };
+    price_ah_dual_listed_cb_with_delivery_and_tangents(
+        &c,
+        &m,
+        &cfg,
+        &DeliveryClauseConfig::default(),
+        &HybridDeliveryTangentRequest {
+            parameters: &[
+                HybridDeliveryRiskParameter::PrimarySpot,
+                HybridDeliveryRiskParameter::PrimaryVolatility,
+                HybridDeliveryRiskParameter::DomesticParallelRate,
+                HybridDeliveryRiskParameter::PrimaryCarry,
+            ],
+        },
+    )
+    .unwrap()
+}
+#[test]
+fn w10_f05_active_ah_homogeneity_oracle() {
+    for nodes in [9, 21] {
+        for vol in [0.0, 0.2] {
+            let a = ah_eval(20.0, 0.0, nodes, vol, 0.1, 0.2);
+            let b = ah_eval(20.0, 1e-9, nodes, vol, 0.1, 0.2);
+            assert!((a.valuation.model_price - b.valuation.model_price).abs() < 1e-10);
+            assert!((a.valuation.model_price - 146.543777570392564).abs() < 1e-9);
+            println!(
+                "AH_dividend nodes={nodes} vol={vol} homogeneous={:.15} nonhomogeneous={:.15} homogeneous_AD={:?} nonhomogeneous_AD={:?}",
+                a.valuation.model_price,
+                b.valuation.model_price,
+                a.price_tangents,
+                b.price_tangents
+            );
+        }
+    }
+    let a = ah_eval(20.0, 0.0, 9, 0.0, 0.1, 0.2);
+    let expected = 200.0 * (-0.2_f64).exp()
+        - 20.0 * (-0.1_f64 * 180.0 / 365.0 - 0.2_f64 * 185.0 / 365.0).exp();
+    let mut fd = [0.0; 2];
+    for (j, (dr, dq)) in [(1e-5, 0.0), (0.0, 1e-5)].into_iter().enumerate() {
+        fd[j] = (ah_eval(20.0, 0.0, 9, 0.0, 0.1 + dr, 0.2 + dq)
+            .valuation
+            .model_price
+            - ah_eval(20.0, 0.0, 9, 0.0, 0.1 - dr, 0.2 - dq)
+                .valuation
+                .model_price)
+            / 2e-5;
+    }
+    assert!((a.valuation.model_price - expected).abs() < 1e-9);
+    assert!((a.price_tangents[2] - 8.483362049689557).abs() < 1e-9);
+    assert!((a.price_tangents[3] + 155.0271396200822).abs() < 1e-9);
+    println!(
+        "AH_oracle expected={expected:.15} actual={:.15} AD_rate_carry={:?} FD_rate_carry={fd:?} status={:?}",
+        a.valuation.model_price,
+        &a.price_tangents[2..],
+        a.derivative_status
+    );
+}
+
+#[test]
+fn w10_f06_exact_rate_tangent_with_dividend() {
+    let mut s = spec(365);
+    s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+    let c = resolve(s);
+    let mut m = market(200.0, 0.0, 0.1, 0.2);
+    m.dividends.push(DiscreteDividend {
+        date: valuation().add_days(180),
+        amount: 20.0,
+    });
+    let cfg = LsmcConfig {
+        num_paths: 256,
+        steps_per_year: 365,
+        enable_extended_clauses: true,
+        ..Default::default()
+    };
+    let g = evaluate_lsmc_pathwise_lr_greeks(&c, &m, &cfg, &diagnostics()).unwrap();
+    let expected =
+        20.0 * (180.0 / 365.0) * (-0.1_f64 * 180.0 / 365.0 - 0.2_f64 * 185.0 / 365.0).exp();
+    assert!(
+        (g.pathwise_rho - expected).abs() < 1e-9
+            && (g.bump_rho - expected).abs() < 1e-6
+            && g.validated_within_tolerance,
+        "{g:?}"
+    );
+    println!(
+        "LSMC_dividend_rho price={:.15} pathwise={:.15} bump={:.15} oracle={expected:.15} se={:.15} validates={}",
+        g.base_price, g.pathwise_rho, g.bump_rho, g.pathwise_rho_se, g.validated_within_tolerance
+    );
+    for h in [1e-3, 1e-4, 1e-5] {
+        let mut a = market(200.0, 0.0, 0.1 + h, 0.2);
+        let mut b = market(200.0, 0.0, 0.1 - h, 0.2);
+        a.dividends = m.dividends.clone();
+        b.dividends = m.dividends.clone();
+        let x = price_lsmc_cb(&c, &a, &cfg).unwrap().total_price;
+        let y = price_lsmc_cb(&c, &b, &cfg).unwrap().total_price;
+        println!("LSMC_rho_ladder h={h:.6} fd={:.15}", (x - y) / (2.0 * h));
+    }
+}
+
+#[test]
+fn w10_f08_smooth_cross_currency_directional_jets() {
+    let mut s = spec(2);
+    s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+    let c = resolve(s);
+    let mut m = market(200.0, 0.22, 0.04, 0.015);
+    w7_credit(&mut m, 0.12, 0.0);
+    let foreign = DiscountCurve::new(valuation(), vec![1.0], vec![(-0.025_f64).exp()]);
+    let schedule = w9_schedule(c.spec.spec.maturity_date, valuation().add_days(6));
+    let numerics = HybridDeliveryPideConfig {
+        primary_nodes: 9,
+        secondary_nodes: 9,
+        time_steps: 8,
+        axis_volatility_caps: [0.3, 0.2],
+        ..Default::default()
+    };
+    let policy = w7_policy(false);
+    let clauses = DeliveryClauseConfig::default();
+    let parameters = [
+        HybridDeliveryRiskParameter::FxSpot,
+        HybridDeliveryRiskParameter::PrimaryVolatility,
+        HybridDeliveryRiskParameter::FxVolatility,
+        HybridDeliveryRiskParameter::EquityFxCorrelation,
+        HybridDeliveryRiskParameter::ParallelHazard,
+        HybridDeliveryRiskParameter::LiquidityOas,
+        HybridDeliveryRiskParameter::PrimaryDeliveryBorrow,
+    ];
+    for rule in [
+        DeliveryFxSettlement::DeliveryDateFx,
+        DeliveryFxSettlement::ElectionSpotLocked,
+        DeliveryFxSettlement::ContractualFixed {
+            domestic_per_foreign: 1.3,
+        },
+    ] {
+        let cfg = CrossCurrencyDeliveryConfig {
+            foreign_discount_curve: &foreign,
+            fx_spot_dom_per_for: 1.2,
+            fx_volatility: 0.13,
+            equity_fx_correlation: -0.2,
+            conversion_fx_dom_per_for: 1.0,
+            fx_settlement: rule,
+            schedule: &schedule,
+            spreads: DeliverySpreads {
+                liquidity_oas: 0.01,
+                pending_borrow_shift: 0.03,
+                include_pending_share_oas: true,
+            },
+            numerics: &numerics,
+        };
+        let p = price_cross_currency_ccb_with_delivery_and_tangents(
+            &c,
+            &m,
+            &cfg,
+            &policy,
+            &clauses,
+            &HybridDeliveryTangentRequest {
+                parameters: &parameters,
+            },
+        )
+        .unwrap();
+        assert!(
+            p.derivative_status
+                .iter()
+                .all(|s| *s == DeliveryDerivativeStatus::SmoothBranch)
+        );
+        let t = 2.0 / 365.0_f64;
+        let lag = 4.0 / 365.0_f64;
+        let quanto = -0.2 * 0.22 * 0.13;
+        let extra = match rule {
+            DeliveryFxSettlement::DeliveryDateFx => 0.0,
+            DeliveryFxSettlement::ElectionSpotLocked => (0.04 - 0.025 + quanto) * lag,
+            DeliveryFxSettlement::ContractualFixed { .. } => (0.04 - 0.025 + quanto) * (t + lag),
+        };
+        let fx = if matches!(rule, DeliveryFxSettlement::ContractualFixed { .. }) {
+            1.3
+        } else {
+            1.2
+        };
+        let oracle = 200.0 * fx * (-(0.015 + 0.01) * (t + lag) - 0.03 * lag - extra).exp();
+        println!(
+            "K2_cross rule={rule:?} value={:.15} oracle={oracle:.15} tangents={:?} status={:?}",
+            p.valuation.model_price, p.price_tangents, p.derivative_status
+        );
+        assert!(
+            (p.valuation.model_price - oracle).abs() < 1e-7,
+            "{:?}: {} vs {oracle}",
+            rule,
+            p.valuation.model_price
+        );
+        assert!(
+            (p.price_tangents[0]
+                - if matches!(rule, DeliveryFxSettlement::ContractualFixed { .. }) {
+                    0.0
+                } else {
+                    oracle / 1.2
+                })
+            .abs()
+                < 1e-7
+        );
+        assert!(
+            p.price_tangents[4].abs() < 1e-7,
+            "hazard should cancel: {:?}",
+            p.price_tangents
+        );
+        assert!((p.price_tangents[5] + oracle * (t + lag)).abs() < 1e-7);
+        assert!((p.price_tangents[6] + oracle * lag).abs() < 1e-7);
+        let duration = match rule {
+            DeliveryFxSettlement::DeliveryDateFx => 0.0,
+            DeliveryFxSettlement::ElectionSpotLocked => lag,
+            _ => t + lag,
+        };
+        assert!((p.price_tangents[3] + oracle * 0.22 * 0.13 * duration).abs() < 1e-7);
+    }
+}
+
+fn w10_amc_config(regression: bool, paths: usize) -> CbDeliveryAmcConfig {
+    CbDeliveryAmcConfig {
+        lsmc: LsmcConfig {
+            num_paths: paths,
+            steps_per_year: 365,
+            basis_degree: 2,
+            ..Default::default()
+        },
+        evaluation_paths: paths,
+        pending_estimator: if regression {
+            DeliveryPendingEstimator::ConditionalRegression {
+                training_paths: paths,
+                seed: 71,
+                basis_degree: 2,
+            }
+        } else {
+            DeliveryPendingEstimator::PideBridge(w8_config())
+        },
+        max_transport_work: 2_000_000_000,
+        ..Default::default()
+    }
+}
+const W10_RISK: [DeliveryAmcRiskParameter; 9] = [
+    DeliveryAmcRiskParameter::Spot,
+    DeliveryAmcRiskParameter::FlatVolatility,
+    DeliveryAmcRiskParameter::ParallelRate,
+    DeliveryAmcRiskParameter::ParallelHazard,
+    DeliveryAmcRiskParameter::MarketRecovery,
+    DeliveryAmcRiskParameter::PendingRecovery,
+    DeliveryAmcRiskParameter::Carry,
+    DeliveryAmcRiskParameter::PendingBorrow,
+    DeliveryAmcRiskParameter::LiquidityOas,
+];
+
+#[test]
+fn w10_k2_frozen_affine_bases_all_raw_tangents_and_hybrid_reduction() {
+    for lag in [1, 2, 5, 20] {
+        let mut s = spec(2);
+        s.conversion.window_start = valuation();
+        s.conversion_settlement.settlement_lag_days = lag;
+        let c = resolve(s);
+        let mut m = market(200.0, 0.0, 0.04, 0.015);
+        w7_credit(&mut m, 0.12, 0.4);
+        let mut policy = w7_policy(false);
+        policy.default_settlement =
+            PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(0.35);
+        let mut frozen = resolve_conversion_delivery(&c, valuation(), 1.0, 200.0, &policy).unwrap();
+        frozen.shares = 1.25;
+        frozen.fixed_cash = 17.0;
+        frozen.election_value_for_recovery = 267.0;
+        let l = (frozen.settlement_date - valuation()) as f64 / 365.0;
+        let spreads = DeliverySpreads {
+            liquidity_oas: 0.008,
+            pending_borrow_shift: 0.04,
+            include_pending_share_oas: true,
+        };
+        let price = |r: f64, h: f64, q: f64, b: f64, z: f64, rp: f64, spot: f64| {
+            let k = r + h + z;
+            let ann = if k.abs() < 1e-12 {
+                l
+            } else {
+                -(-k * l).exp_m1() / k
+            };
+            1.25 * spot * (-(q + b + z) * l).exp() + 17.0 * (-k * l).exp() + 267.0 * rp * h * ann
+        };
+        let expected = price(0.04, 0.12, 0.015, 0.04, 0.008, 0.35, 200.0);
+        for regression in [false, true] {
+            let cfg = w10_amc_config(regression, 64);
+            let hybrid = HwHazardCbModel {
+                rate_volatility: 0.0,
+                hazard_log_volatility: 0.0,
+                ..Default::default()
+            };
+            for model in [
+                DeliveryAmcModel::Gbm,
+                DeliveryAmcModel::HullWhiteHazard(&hybrid),
+            ] {
+                if !regression && matches!(model, DeliveryAmcModel::HullWhiteHazard(_)) {
+                    continue;
+                }
+                for mode in [
+                    DeliveryAmcDerivativeMode::FrozenPolicyWeak,
+                    DeliveryAmcDerivativeMode::DifferentiatedRegression,
+                ] {
+                    let r = price_cb_delivery_amc_with_tangents(
+                        &c,
+                        &m,
+                        model,
+                        DeliveryAmcClaim::FrozenDelivery(&frozen),
+                        &policy,
+                        &DeliveryClauseConfig::default(),
+                        spreads,
+                        &cfg,
+                        &DeliveryAmcTangentRequest {
+                            parameters: &W10_RISK,
+                            mode,
+                            validate_with_crn_bumps: true,
+                        },
+                    )
+                    .unwrap();
+                    assert!(
+                        (r.dirty_value - expected).abs() < 1e-8,
+                        "lag={lag} regression={regression}: {} vs {expected}",
+                        r.dirty_value
+                    );
+                    let share = 250.0 * (-(0.015 + 0.04 + 0.008) * l).exp();
+                    assert!((r.cash_component - (expected - share)).abs() < 1e-8);
+                    for (i, greek) in r.sensitivities.iter().enumerate() {
+                        let mut x = [0.04, 0.12, 0.015, 0.04, 0.008, 0.35, 200.0];
+                        let coordinate = match i {
+                            0 => Some(6),
+                            2 => Some(0),
+                            3 => Some(1),
+                            5 => Some(5),
+                            6 => Some(2),
+                            7 => Some(3),
+                            8 => Some(4),
+                            _ => None,
+                        };
+                        let oracle = if let Some(j) = coordinate {
+                            let h = 1e-5;
+                            x[j] += h;
+                            let a = price(x[0], x[1], x[2], x[3], x[4], x[5], x[6]);
+                            x[j] -= 2.0 * h;
+                            let b = price(x[0], x[1], x[2], x[3], x[4], x[5], x[6]);
+                            (a - b) / (2.0 * h)
+                        } else {
+                            0.0
+                        };
+                        if i != 1 {
+                            assert!(
+                                (greek.value.unwrap() - oracle).abs() < 1e-7 + 1e-6 * oracle.abs(),
+                                "{greek:?} vs {oracle}"
+                            );
+                        }
+                        if i != 1 {
+                            assert!(
+                                (greek.value.unwrap() - greek.crn_validation_value.unwrap()).abs()
+                                    < 1e-7 + 1e-6 * oracle.abs(),
+                                "{greek:?}"
+                            );
+                        }
+                    }
+                    assert_eq!(r.last_delivery_date, frozen.settlement_date);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn w10_k2_zero_hazard_weak_derivative_annuity_limit_and_deadline_rights() {
+    let mut s = spec(2);
+    s.conversion.window_start = valuation();
+    s.conversion_settlement.settlement_lag_days = 5;
+    let c = resolve(s);
+    let mut policy = w7_policy(false);
+    policy.default_settlement = PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(0.4);
+    let mut frozen = resolve_conversion_delivery(&c, valuation(), 1.0, 200.0, &policy).unwrap();
+    frozen.fixed_cash = 10.0;
+    frozen.election_value_for_recovery = 210.0;
+    let m = market(200.0, 0.0, 0.0, 0.0);
+    let l = (frozen.settlement_date - valuation()) as f64 / 365.0;
+    for regression in [false, true] {
+        let r = price_cb_delivery_amc_with_tangents(
+            &c,
+            &m,
+            DeliveryAmcModel::Gbm,
+            DeliveryAmcClaim::FrozenDelivery(&frozen),
+            &policy,
+            &DeliveryClauseConfig::default(),
+            DeliverySpreads::default(),
+            &w10_amc_config(regression, 64),
+            &DeliveryAmcTangentRequest {
+                parameters: &[DeliveryAmcRiskParameter::ParallelHazard],
+                mode: DeliveryAmcDerivativeMode::FrozenPolicyWeak,
+                validate_with_crn_bumps: true,
+            },
+        )
+        .unwrap();
+        assert!((r.dirty_value - 210.0).abs() < 1e-9);
+        assert!((r.sensitivities[0].value.unwrap() - 74.0 * l).abs() < 1e-9);
+        assert_eq!(
+            r.sensitivities[0].status,
+            DeliveryAmcDerivativeStatus::WeakDefault
+        );
+    }
+    // Nonzero hazard with r+h+z exactly zero exercises the annuity limit,
+    // rather than only the trivial zero-intensity corner.
+    let mut zero_k = market(200.0, 0.0, -0.12, 0.0);
+    w7_credit(&mut zero_k, 0.12, 0.4);
+    for regression in [false, true] {
+        let r = price_cb_delivery_amc_with_tangents(
+            &c,
+            &zero_k,
+            DeliveryAmcModel::Gbm,
+            DeliveryAmcClaim::FrozenDelivery(&frozen),
+            &policy,
+            &DeliveryClauseConfig::default(),
+            DeliverySpreads::default(),
+            &w10_amc_config(regression, 64),
+            &DeliveryAmcTangentRequest {
+                parameters: &[
+                    DeliveryAmcRiskParameter::ParallelRate,
+                    DeliveryAmcRiskParameter::ParallelHazard,
+                ],
+                mode: DeliveryAmcDerivativeMode::FrozenPolicyWeak,
+                validate_with_crn_bumps: true,
+            },
+        )
+        .unwrap();
+        assert!((r.dirty_value - (210.0 + 10.08 * l)).abs() < 1e-9);
+        assert!((r.sensitivities[0].value.unwrap() - (-10.0 * l - 5.04 * l * l)).abs() < 1e-9);
+        assert!((r.sensitivities[1].value.unwrap() - (74.0 * l - 5.04 * l * l)).abs() < 1e-9);
+    }
+    for right in [false, true] {
+        let mut s = spec(2);
+        s.issuer_calls.push(w9_call(valuation().add_days(1), None));
+        let c = resolve(s);
+        let clauses = DeliveryClauseConfig {
+            conversion_at_call_deadline: right,
+            ..Default::default()
+        };
+        let r = price_cb_delivery_amc_with_tangents(
+            &c,
+            &m,
+            DeliveryAmcModel::Gbm,
+            DeliveryAmcClaim::LiveConvertible,
+            &w7_policy(false),
+            &clauses,
+            DeliverySpreads::default(),
+            &w10_amc_config(false, 64),
+            &DeliveryAmcTangentRequest {
+                parameters: &[],
+                mode: DeliveryAmcDerivativeMode::FrozenPolicyWeak,
+                validate_with_crn_bumps: false,
+            },
+        )
+        .unwrap();
+        assert!((r.dirty_value - if right { 200.0 } else { 70.0 }).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn w10_f02_legacy_lag_ingress_matrix_and_delivery_resource_guards() {
+    let m = market(200.0, 0.0, 0.0, 0.0);
+    let cfg = LsmcConfig {
+        num_paths: 16,
+        ..Default::default()
+    };
+    for (old, new) in [(2, 0), (0, 2), (2, 2), (1, 2)] {
+        let mut s = spec(2);
+        s.conversion.settlement_lag_days = old;
+        s.conversion_settlement.settlement_lag_days = new;
+        // Conflicting legacy fields are rejected either by resolution or common ingress.
+        let validated = s.clone().validate();
+        if validated.is_err() {
+            assert_eq!((old, new), (1, 2));
+            continue;
+        }
+        let c = resolve(s);
+        assert!(price_lsmc_cb(&c, &m, &cfg).is_err());
+        assert!(evaluate_lsmc_pathwise_lr_greeks(&c, &m, &cfg, &diagnostics()).is_err());
+        assert!(evaluate_lsmc_primal_dual_bounds(&c, &m, &cfg).is_err());
+    }
+    let c = resolve(spec(2));
+    let mut config = w10_amc_config(false, 64);
+    config.max_working_cells = 1;
+    assert!(matches!(
+        price_cb_delivery_amc_with_tangents(
+            &c,
+            &m,
+            DeliveryAmcModel::Gbm,
+            DeliveryAmcClaim::LiveConvertible,
+            &w7_policy(false),
+            &DeliveryClauseConfig::default(),
+            DeliverySpreads::default(),
+            &config,
+            &DeliveryAmcTangentRequest {
+                parameters: &[],
+                mode: DeliveryAmcDerivativeMode::FrozenPolicyWeak,
+                validate_with_crn_bumps: false
+            }
+        ),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+}
+
+#[test]
+fn w10_k2_hybrid_pending_tail_default_cash_and_gaussian_tangents() {
+    let mut s = spec(2);
+    s.conversion.window_start = valuation();
+    s.conversion_settlement.settlement_lag_days = 20;
+    let c = resolve(s);
+    let mut m = market(200.0, 0.15, 0.03, 0.02);
+    w7_credit(&mut m, 0.15, 0.4);
+    let mut policy = w7_policy(true);
+    policy.default_settlement = PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(0.4);
+    let mut frozen = resolve_conversion_delivery(&c, valuation(), 1.0, 200.0, &policy).unwrap();
+    frozen.fixed_cash = 20.0;
+    frozen.election_value_for_recovery = 220.0;
+    let model = HwHazardCbModel {
+        rate_volatility: 0.02,
+        hazard_log_volatility: 0.25,
+        equity_rate_correlation: 0.2,
+        equity_hazard_correlation: -0.1,
+        rate_hazard_correlation: 0.1,
+        ..Default::default()
+    };
+    let risk = [
+        DeliveryAmcRiskParameter::ParallelRate,
+        DeliveryAmcRiskParameter::ParallelHazard,
+        DeliveryAmcRiskParameter::PendingRecovery,
+    ];
+    let reference_coarse = w10_independent_pending_hybrid_reference(&m, &model, &frozen, 365);
+    let reference_fine = w10_independent_pending_hybrid_reference(&m, &model, &frozen, 730);
+    // Predeclared refinement rule, using only independent reference estimates.
+    let mesh_allowance = (reference_coarse.0 - reference_fine.0).abs()
+        + 4.0 * reference_coarse.1.hypot(reference_fine.1);
+    let mut estimates = vec![];
+    for (paths, steps, seed) in [(128, 128, 91), (512, 365, 94), (2048, 730, 97)] {
+        let mut cfg = w10_amc_config(true, paths);
+        cfg.lsmc.steps_per_year = steps;
+        cfg.evaluation_seed = seed;
+        let r = price_cb_delivery_amc_with_tangents(
+            &c,
+            &m,
+            DeliveryAmcModel::HullWhiteHazard(&model),
+            DeliveryAmcClaim::FrozenDelivery(&frozen),
+            &policy,
+            &DeliveryClauseConfig::default(),
+            DeliverySpreads::default(),
+            &cfg,
+            &DeliveryAmcTangentRequest {
+                parameters: &risk,
+                mode: DeliveryAmcDerivativeMode::DifferentiatedRegression,
+                validate_with_crn_bumps: true,
+            },
+        )
+        .unwrap();
+        assert!(r.last_delivery_date > c.spec.spec.maturity_date);
+        for g in &r.sensitivities {
+            assert!(
+                (g.value.unwrap() - g.crn_validation_value.unwrap()).abs()
+                    < 1e-5 + 1e-5 * g.value.unwrap().abs(),
+                "{g:?}"
+            );
+        }
+        estimates.push(r);
+    }
+    let l = (frozen.settlement_date - valuation()) as f64 / 365.0;
+    let oracle = 200.0 * (-0.02 * l).exp()
+        + 20.0 * (-0.18 * l).exp()
+        + 220.0 * 0.4 * 0.15 * (-(-0.18 * l).exp_m1()) / 0.18;
+    // Factor convexity and daily default quadrature allowance fixed before sampling.
+    for r in &estimates {
+        assert!(
+            (r.dirty_value - oracle).abs() < 4.0 * r.standard_error + 0.03,
+            "{} {} se={}",
+            r.dirty_value,
+            oracle,
+            r.standard_error
+        );
+    }
+    for r in &estimates {
+        assert!(
+            (r.dirty_value - reference_fine.0).abs()
+                <= 4.0 * r.standard_error.hypot(reference_fine.1) + mesh_allowance
+        );
+        assert!(
+            (r.cash_component - (r.dirty_value - 200.0 * (-0.02 * l).exp())).abs()
+                < 4.0 * r.standard_error + 0.03
+        );
+    }
+    println!(
+        "independent hybrid pending references: coarse={reference_coarse:?}, fine={reference_fine:?}, mesh allowance={mesh_allowance}"
+    );
+    let mut later = m.clone();
+    later.valuation_date = valuation().add_days(5);
+    later.discount_curve.reference_date = later.valuation_date;
+    later.credit_curve.as_mut().unwrap().reference_date = later.valuation_date;
+    later.equity_surface.as_mut().unwrap().valuation_date = later.valuation_date;
+    let tail = price_cb_delivery_amc_with_tangents(
+        &c,
+        &later,
+        DeliveryAmcModel::HullWhiteHazard(&model),
+        DeliveryAmcClaim::FrozenDelivery(&frozen),
+        &policy,
+        &DeliveryClauseConfig::default(),
+        DeliverySpreads::default(),
+        &w10_amc_config(true, 256),
+        &DeliveryAmcTangentRequest {
+            parameters: &risk,
+            mode: DeliveryAmcDerivativeMode::FrozenPolicyWeak,
+            validate_with_crn_bumps: false,
+        },
+    )
+    .unwrap();
+    assert!(tail.cash_component > 19.0 && tail.sensitivities[2].value.unwrap() > 0.0);
+    println!(
+        "W10 hybrid tail values/SE={:?}, post-maturity cash={}",
+        estimates
+            .iter()
+            .map(|r| (r.dirty_value, r.standard_error))
+            .collect::<Vec<_>>(),
+        tail.cash_component
+    );
+}
+
+#[test]
+fn w10_k2_frozen_entitlements_no_re_election_and_ex_claim_zero() {
+    let mut s = spec(2);
+    s.conversion.window_start = valuation();
+    s.conversion_settlement.settlement_lag_days = 5;
+    s.corporate_actions.push(CorporateAction::BonusOrSplit {
+        source_id: "pending-split".into(),
+        effective_date: valuation().add_days(1),
+        factor: 2.0,
+    });
+    s.resets.push(ResetRule {
+        source_id: "later-reset".into(),
+        effective_date: valuation().add_days(1),
+        reset_price: 10.0,
+        lower_bound: 10.0,
+        upper_bound: None,
+        trigger: None,
+        floor_ratio: None,
+        statutory_floor: None,
+    });
+    let c = resolve(s);
+    let policy = w7_policy(false);
+    let claim = resolve_conversion_delivery(&c, valuation(), 1.0, 200.0, &policy).unwrap();
+    for regression in [false, true] {
+        for (date, spot, expected) in [
+            (valuation(), 200.0, 200.0),
+            (valuation().add_days(1), 100.0, 200.0),
+            (claim.settlement_date, 100.0, 0.0),
+        ] {
+            let mut m = market(spot, 0.0, 0.0, 0.0);
+            m.valuation_date = date;
+            m.discount_curve.reference_date = date;
+            m.equity_surface.as_mut().unwrap().valuation_date = date;
+            let r = price_cb_delivery_amc_with_tangents(
+                &c,
+                &m,
+                DeliveryAmcModel::Gbm,
+                DeliveryAmcClaim::FrozenDelivery(&claim),
+                &policy,
+                &DeliveryClauseConfig::default(),
+                DeliverySpreads::default(),
+                &w10_amc_config(regression, 64),
+                &DeliveryAmcTangentRequest {
+                    parameters: &[],
+                    mode: DeliveryAmcDerivativeMode::FrozenPolicyWeak,
+                    validate_with_crn_bumps: false,
+                },
+            )
+            .unwrap();
+            assert!(
+                (r.dirty_value - expected).abs() < 1e-9,
+                "{date:?}: {}",
+                r.dirty_value
+            );
+        }
+    }
+}
+
+#[test]
+fn w10_k2_no_foresight_and_independent_stream_refinement() {
+    let mut s = spec(2);
+    s.conversion.window_start = valuation();
+    s.conversion.window_end = valuation();
+    s.conversion_settlement.settlement_lag_days = 20;
+    let c = resolve(s);
+    let m = market(100.0, 0.5, 0.0, 0.0);
+    for regression in [false, true] {
+        let r = price_cb_delivery_amc_with_tangents(
+            &c,
+            &m,
+            DeliveryAmcModel::Gbm,
+            DeliveryAmcClaim::LiveConvertible,
+            &w7_policy(false),
+            &DeliveryClauseConfig::default(),
+            DeliverySpreads::default(),
+            &w10_amc_config(regression, 2048),
+            &DeliveryAmcTangentRequest {
+                parameters: &[],
+                mode: DeliveryAmcDerivativeMode::DifferentiatedRegression,
+                validate_with_crn_bumps: false,
+            },
+        )
+        .unwrap();
+        // The only election is today: both conditional choices are worth 100.
+        // Ex-post selection max(S_delivery,100) would instead exceed 105.
+        assert!((r.dirty_value - 100.0).abs() < 0.15, "{}", r.dirty_value);
+    }
+    let mut s = spec(30);
+    s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+    s.conversion_settlement.settlement_lag_days = 5;
+    let c = resolve(s);
+    let m = market(200.0, 0.25, 0.03, 0.02);
+    let policy = w7_policy(false);
+    let d =
+        resolve_conversion_delivery(&c, c.spec.spec.maturity_date, 1.0, 200.0, &policy).unwrap();
+    let oracle = 200.0 * (-0.02 * (d.settlement_date - valuation()) as f64 / 365.0).exp();
+    for (count, steps, seed) in [(128, 128, 83), (512, 365, 85), (2048, 730, 87)] {
+        let mut cfg = w10_amc_config(false, count);
+        cfg.lsmc.steps_per_year = steps;
+        cfg.evaluation_seed = seed;
+        let r = price_cb_delivery_amc_with_tangents(
+            &c,
+            &m,
+            DeliveryAmcModel::Gbm,
+            DeliveryAmcClaim::LiveConvertible,
+            &policy,
+            &DeliveryClauseConfig::default(),
+            DeliverySpreads::default(),
+            &cfg,
+            &DeliveryAmcTangentRequest {
+                parameters: &[
+                    DeliveryAmcRiskParameter::Spot,
+                    DeliveryAmcRiskParameter::FlatVolatility,
+                ],
+                mode: DeliveryAmcDerivativeMode::DifferentiatedRegression,
+                validate_with_crn_bumps: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            (r.dirty_value - oracle).abs() <= 4.0 * r.standard_error + 1e-8,
+            "{} vs {oracle} se {}",
+            r.dirty_value,
+            r.standard_error
+        );
+        for g in &r.sensitivities {
+            assert!(
+                (g.value.unwrap() - g.crn_validation_value.unwrap()).abs() < 1e-5,
+                "{g:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn w10_k2_notice_reset_policy_cash_and_rank_status() {
+    let mut s = spec(2);
+    let mut call = w9_call(valuation(), None);
+    call.notice_days = 2;
+    s.issuer_calls.push(call);
+    s.conversion.window_start = valuation();
+    s.resets.push(ResetRule {
+        source_id: "notice-reset".into(),
+        effective_date: valuation().add_days(1),
+        reset_price: 50.0,
+        lower_bound: 50.0,
+        upper_bound: None,
+        trigger: None,
+        floor_ratio: None,
+        statutory_floor: None,
+    });
+    let c = resolve(s);
+    let m = market(80.0, 0.0, 0.0, 0.0);
+    for resets in [false, true] {
+        let clauses = DeliveryClauseConfig {
+            resets_during_notice: resets,
+            ..Default::default()
+        };
+        let r = price_cb_delivery_amc_with_tangents(
+            &c,
+            &m,
+            DeliveryAmcModel::Gbm,
+            DeliveryAmcClaim::LiveConvertible,
+            &w7_policy(false),
+            &clauses,
+            DeliverySpreads::default(),
+            &w10_amc_config(false, 64),
+            &DeliveryAmcTangentRequest {
+                parameters: &[],
+                mode: DeliveryAmcDerivativeMode::FrozenPolicyWeak,
+                validate_with_crn_bumps: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            (r.dirty_value - if resets { 160.0 } else { 80.0 }).abs() < 1e-8,
+            "{}",
+            r.dirty_value
+        );
+    }
+    let mut s = spec(2);
+    s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+    w8_coupon(&mut s, valuation().add_days(2));
+    let c = resolve(s);
+    let m = market(200.0, 0.0, 0.0, 0.0);
+    let r = price_cb_delivery_amc_with_tangents(
+        &c,
+        &m,
+        DeliveryAmcModel::Gbm,
+        DeliveryAmcClaim::LiveConvertible,
+        &w7_policy(false),
+        &DeliveryClauseConfig::default(),
+        DeliverySpreads::default(),
+        &w10_amc_config(true, 64),
+        &DeliveryAmcTangentRequest {
+            parameters: &[DeliveryAmcRiskParameter::FlatVolatility],
+            mode: DeliveryAmcDerivativeMode::DifferentiatedRegression,
+            validate_with_crn_bumps: false,
+        },
+    )
+    .unwrap();
+    assert!((r.dirty_value - 201.0).abs() < 1e-8 && (r.cash_component - 1.0).abs() < 1e-8);
+    assert_eq!(
+        r.sensitivities[0].status,
+        DeliveryAmcDerivativeStatus::RegressionRankChange
+    );
+    assert!(r.sensitivities[0].value.is_none());
+}
+
+#[test]
+fn w10_f06_multiple_cash_actions_extinction_and_amc_rho() {
+    for extinguish in [false, true] {
+        let mut s = spec(365);
+        s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+        s.corporate_actions.push(CorporateAction::BonusOrSplit {
+            source_id: "rate-split".into(),
+            effective_date: valuation().add_days(200),
+            factor: 2.0,
+        });
+        let c = resolve(s);
+        let mut m = market(200.0, 0.0, 0.1, 0.2);
+        m.dividends = vec![
+            DiscreteDividend {
+                date: valuation().add_days(180),
+                amount: if extinguish { 500.0 } else { 20.0 },
+            },
+            DiscreteDividend {
+                date: valuation().add_days(270),
+                amount: 10.0,
+            },
+        ];
+        let config = LsmcConfig {
+            num_paths: 64,
+            steps_per_year: 365,
+            enable_extended_clauses: true,
+            ..Default::default()
+        };
+        let g = evaluate_lsmc_pathwise_lr_greeks(&c, &m, &config, &diagnostics()).unwrap();
+        let mut spot = 200.0;
+        let mut u = 0.0;
+        let mut prev = 0;
+        for (day, cash, split) in [
+            (180, if extinguish { 500.0 } else { 20.0 }, 1.0),
+            (200, 0.0, 2.0),
+            (270, 10.0, 1.0),
+            (365, 0.0, 1.0),
+        ] {
+            let dt = (day - prev) as f64 / 365.0;
+            let growth = (-0.1 * dt).exp();
+            u = growth * (u + spot * dt);
+            spot *= growth;
+            if spot <= cash {
+                spot = 0.0;
+                u = 0.0;
+            } else {
+                spot -= cash;
+            }
+            spot /= split;
+            u /= split;
+            prev = day;
+        }
+        let expected = 2.0 * (-0.1_f64).exp() * (u - spot);
+        assert!(
+            (g.pathwise_rho - expected).abs() < 1e-8,
+            "{g:?} oracle {expected}"
+        );
+        let r = price_cb_delivery_amc_with_tangents(
+            &c,
+            &m,
+            DeliveryAmcModel::Gbm,
+            DeliveryAmcClaim::LiveConvertible,
+            &w7_policy(false),
+            &DeliveryClauseConfig::default(),
+            DeliverySpreads::default(),
+            &w10_amc_config(false, 64),
+            &DeliveryAmcTangentRequest {
+                parameters: &[DeliveryAmcRiskParameter::ParallelRate],
+                mode: DeliveryAmcDerivativeMode::FrozenPolicyWeak,
+                validate_with_crn_bumps: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            (r.sensitivities[0].value.unwrap() - expected).abs() < 1e-8,
+            "{:?} oracle {expected}",
+            r.sensitivities
+        );
+    }
+}
+
+#[test]
+fn w10_k1_nonlinear_mixed_panel_refinement_and_basis_bump_ladder() {
+    use ccb::calibration::*;
+    let mut s = spec(2);
+    s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+    let c = resolve(s);
+    let m = market(100.0, 0.22, 0.04, 0.015);
+    let policy = w7_policy(false);
+    let clauses = DeliveryClauseConfig::default();
+    let foreign = DiscountCurve::new(valuation(), vec![1.0], vec![(-0.025_f64).exp()]);
+    let carry = CurveSnapshot {
+        times: vec![1.0],
+        values: vec![0.02],
+        extrapolation: CurveExtrapolation::FlatForward,
+    };
+    let schedule = w9_schedule(c.spec.spec.maturity_date, valuation().add_days(6));
+    let terms = [ResolvedHConversionTerms {
+        effective_date: valuation(),
+        shares_per_unit: 1.0,
+        fixed_domestic_cash_per_unit: 0.0,
+    }];
+    let coarse = HybridDeliveryPideConfig {
+        primary_nodes: 9,
+        secondary_nodes: 9,
+        time_steps: 8,
+        ..Default::default()
+    };
+    let fine = HybridDeliveryPideConfig {
+        primary_nodes: 17,
+        secondary_nodes: 17,
+        time_steps: 16,
+        ..coarse.clone()
+    };
+    let configs: Vec<_> = [
+        AhDualConversionChoice::AOnly,
+        AhDualConversionChoice::HOnly,
+        AhDualConversionChoice::BestOfAOrH,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, choice)| AhDeliveryConfig {
+        h_spot_hkd: 100.0,
+        h_volatility: 0.2,
+        h_carry_curve: &carry,
+        hkd_discount_curve: &foreign,
+        fx_spot_cny_per_hkd: 1.0,
+        fx_volatility: 0.1,
+        correlations: [[1.0, 0.1, 0.0], [0.1, 1.0, -0.2], [0.0, -0.2, 1.0]],
+        h_conversion_terms: &terms,
+        h_corporate_actions: &[],
+        choice,
+        h_fx_settlement: if i == 1 {
+            DeliveryFxSettlement::ElectionSpotLocked
+        } else {
+            DeliveryFxSettlement::DeliveryDateFx
+        },
+        a_schedule: &schedule,
+        h_schedule: &schedule,
+        a_delivery: &policy,
+        h_delivery: &policy,
+        spreads: DeliverySpreads {
+            include_pending_share_oas: true,
+            ..Default::default()
+        },
+        h_delivery_borrow: 0.0,
+        numerics: &coarse,
+    })
+    .collect();
+    let risk = HybridDeliveryTangentRequest {
+        parameters: &[HybridDeliveryRiskParameter::LiquidityOas],
+    };
+    let mut mesh = 0.0_f64;
+    let mut targets = vec![];
+    for config in &configs {
+        let trial = AhDeliveryConfig {
+            spreads: DeliverySpreads {
+                liquidity_oas: 0.01,
+                ..config.spreads
+            },
+            ..*config
+        };
+        let a = price_ah_dual_listed_cb_with_delivery_and_tangents(&c, &m, &trial, &clauses, &risk)
+            .unwrap();
+        let trial = AhDeliveryConfig {
+            numerics: &fine,
+            ..trial
+        };
+        let b = price_ah_dual_listed_cb_with_delivery_and_tangents(&c, &m, &trial, &clauses, &risk)
+            .unwrap();
+        mesh = mesh.max((a.valuation.model_price - b.valuation.model_price).abs());
+        targets.push(b.valuation.model_price);
+    }
+    let loadings = [HybridDeliveryParameterLoading {
+        column: 0,
+        parameter: HybridDeliveryFitParameter::LiquidityOas,
+        coefficient: 1.0,
+    }];
+    let rows: Vec<_> = configs
+        .iter()
+        .zip(&targets)
+        .map(|(config, &target)| CbHybridDeliveryPanelRow {
+            contract: &c,
+            market: &m,
+            model: HybridDeliveryPanelModel::Ah { config },
+            clauses: &clauses,
+            quote: DeliveryFitQuote::CashPerPosition {
+                target,
+                weight: 1.0,
+                scale: 1.0,
+            },
+            loadings: &loadings,
+            oas_reference: None,
+        })
+        .collect();
+    let fit = calibrate_cb_cross_currency_ah_delivery_panel_joint(
+        &rows,
+        &CbHybridDeliveryCalibrationConfig {
+            initial_shifts: vec![0.01],
+            bounds: vec![(-0.1, 0.2)],
+            validate_refinement: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (quote, target) in fit.model_quotes.iter().zip(&targets) {
+        assert!(
+            (quote - target).abs() <= 2.0 * mesh + 1e-8,
+            "{fit:?} mesh {mesh}"
+        );
+    }
+    assert_eq!(fit.refinement_quote_changes.len(), 3);
+    assert!(fit.validation_rollbacks > 0);
+    let basis = [HybridDeliveryRiskParameter::ForeignParallelRate];
+    let target = price_ah_dual_listed_cb_with_delivery_and_tangents(
+        &c,
+        &m,
+        &configs[1],
+        &clauses,
+        &HybridDeliveryTangentRequest { parameters: &basis },
+    )
+    .unwrap();
+    let lag = 4.0 / 365.0;
+    assert!((target.price_tangents[0] - lag * target.valuation.model_price).abs() < 1e-8);
+    for bump in [1e-3, 1e-4, 1e-5] {
+        let mut prices = vec![];
+        for sign in [-1.0, 1.0] {
+            let curve = DiscountCurve::new(
+                valuation(),
+                vec![1.0],
+                vec![(-0.025_f64 + sign * bump).exp()],
+            );
+            let trial = AhDeliveryConfig {
+                hkd_discount_curve: &curve,
+                ..configs[1]
+            };
+            prices.push(
+                price_ah_dual_listed_cb_with_delivery_and_tangents(
+                    &c,
+                    &m,
+                    &trial,
+                    &clauses,
+                    &HybridDeliveryTangentRequest { parameters: &[] },
+                )
+                .unwrap()
+                .valuation
+                .model_price,
+            );
+        }
+        assert!(
+            ((prices[1] - prices[0]) / (2.0 * bump) + target.price_tangents[0]).abs()
+                < 1e-7 + 1e-6 * target.price_tangents[0].abs()
+        );
+    }
+}
+
+#[test]
+fn w10_k2_pending_cash_oas_scope_and_dated_default_payment() {
+    for dated_default in [false, true] {
+        let mut s = spec(7);
+        s.conversion.window_start = valuation();
+        s.conversion_settlement.settlement_lag_days = 5;
+        s.corporate_actions.push(CorporateAction::BonusOrSplit {
+            source_id: "pending-cash-split".into(),
+            effective_date: valuation().add_days(2),
+            factor: 2.0,
+        });
+        if dated_default {
+            s.default_terms.default_date = Some(valuation().add_days(5));
+        }
+        let c = resolve(s);
+        let mut m = market(200.0, 0.0, 0.03, 0.02);
+        w7_credit(&mut m, 0.12, 0.4);
+        m.dividends.push(DiscreteDividend {
+            date: valuation().add_days(1),
+            amount: 20.0,
+        });
+        let mut policy = w7_policy(true);
+        policy.default_settlement =
+            PendingDefaultSettlement::CashRecoveryFractionOfElectionValue(0.35);
+        let mut claim = resolve_conversion_delivery(&c, valuation(), 1.0, 200.0, &policy).unwrap();
+        claim.fixed_cash = 17.0;
+        claim.election_value_for_recovery = 217.0;
+        let l = (claim.settlement_date - valuation()) as f64 / 365.0;
+        let a = 1.0 / 365.0;
+        let k: f64 = 0.03 + 0.12 + 0.01;
+        let horizon = if dated_default { 5.0 / 365.0 } else { l };
+        let dividend = 20.0 * (-k * a).exp();
+        let recovery = 217.0
+            * 0.35
+            * (0.12 * (-(-k * horizon).exp_m1()) / k
+                + if dated_default {
+                    (-k * horizon).exp()
+                } else {
+                    0.0
+                });
+        let share = if dated_default {
+            0.0
+        } else {
+            200.0 * (-0.06 * l).exp() - 20.0 * (-0.15 * a - 0.06 * (l - a)).exp()
+        };
+        let fixed = if dated_default {
+            0.0
+        } else {
+            17.0 * (-k * l).exp()
+        };
+        let expected = share + fixed + dividend + recovery;
+        for regression in [false, true] {
+            let cfg = w10_amc_config(regression, 64);
+            let spread = DeliverySpreads {
+                liquidity_oas: 0.01,
+                pending_borrow_shift: 0.04,
+                include_pending_share_oas: false,
+            };
+            let r = price_cb_delivery_amc_with_tangents(
+                &c,
+                &m,
+                DeliveryAmcModel::Gbm,
+                DeliveryAmcClaim::FrozenDelivery(&claim),
+                &policy,
+                &DeliveryClauseConfig::default(),
+                spread,
+                &cfg,
+                &DeliveryAmcTangentRequest {
+                    parameters: &[DeliveryAmcRiskParameter::LiquidityOas],
+                    mode: DeliveryAmcDerivativeMode::DifferentiatedRegression,
+                    validate_with_crn_bumps: true,
+                },
+            )
+            .unwrap();
+            assert!(
+                (r.dirty_value - expected).abs() < 1e-8,
+                "default={dated_default} regression={regression}: {} {expected}",
+                r.dirty_value
+            );
+            assert!((r.cash_component - (expected - share)).abs() < 1e-8);
+            assert!(
+                (r.sensitivities[0].value.unwrap()
+                    - r.sensitivities[0].crn_validation_value.unwrap())
+                .abs()
+                    < 1e-7
+            );
+        }
+    }
+}
+
+fn w10_independent_pending_hybrid_reference(
+    market: &ConvertibleMarketSnapshot,
+    model: &HwHazardCbModel,
+    claim: &ResolvedConversionDelivery,
+    steps: usize,
+) -> (f64, f64) {
+    // A separate reference instrument supplies only the public financial-law
+    // sampler. The original CB's maturity and exercise rights are never changed.
+    let reference = resolve(spec(claim.settlement_date - valuation()));
+    let prepared = prepare_hybrid_cb_model(
+        &reference,
+        market,
+        model,
+        &LsmcConfig {
+            num_paths: 4096,
+            steps_per_year: steps,
+            seed: 0x9051,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rh = model.rate_hazard_correlation;
+    let sr = model.equity_rate_correlation;
+    let h2 = (1.0 - rh * rh).sqrt();
+    let s2 = (model.equity_hazard_correlation - sr * rh) / h2;
+    let sampler = HybridCbJointSampler::new(
+        prepared.times(),
+        &[1.0, 0.0, 0.0],
+        vec![HybridCbJointIssuer {
+            prepared: &prepared,
+            loadings: vec![rh, h2, 0.0],
+        }],
+        vec![HybridCbJointEquity {
+            prepared: &prepared,
+            issuer_index: 0,
+            loadings: vec![sr, s2, (1.0 - sr * sr - s2 * s2).sqrt()],
+        }],
+        HybridCbJointCounterparty {
+            base_hazard: 0.0,
+            mean_reversion: 0.5,
+            log_volatility: 0.0,
+            loadings: vec![0.0; 3],
+        },
+        0x9052,
+    )
+    .unwrap();
+    let values: Vec<_> = (0..4096)
+        .map(|i| {
+            let path = sampler.sample_path(0x9053, i).unwrap();
+            if let Some(default) = path.iter().find(|p| p.issuer_defaulted[0]) {
+                default.discount * 0.4 * claim.election_value_for_recovery
+            } else {
+                let p = path.last().unwrap();
+                p.discount * (claim.shares * p.equity_states[0].log_spot.exp() + claim.fixed_cash)
+            }
+        })
+        .collect();
+    let pairs: Vec<_> = values
+        .chunks_exact(2)
+        .map(|p| (p[0] + p[1]) * 0.5)
+        .collect();
+    let mean = pairs.iter().sum::<f64>() / pairs.len() as f64;
+    let se = (pairs.iter().map(|v| (v - mean).powi(2)).sum::<f64>()
+        / ((pairs.len() - 1) * pairs.len()) as f64)
+        .sqrt();
+    (mean, se)
+}

@@ -482,3 +482,127 @@ fn w8_full_jet_polynomial_and_all_high_mode_axis_permutations() {
             .all(|x| x.is_nan())
     );
 }
+
+#[test]
+fn w10_third_jet_monomials_endpoints_domains_and_zero_allocations() {
+    const MULTI: [[usize; 3]; 20] = [
+        [0, 0, 0],
+        [1, 0, 0],
+        [0, 1, 0],
+        [0, 0, 1],
+        [2, 0, 0],
+        [1, 1, 0],
+        [1, 0, 1],
+        [0, 2, 0],
+        [0, 1, 1],
+        [0, 0, 2],
+        [3, 0, 0],
+        [2, 1, 0],
+        [2, 0, 1],
+        [1, 2, 0],
+        [1, 1, 1],
+        [1, 0, 2],
+        [0, 3, 0],
+        [0, 2, 1],
+        [0, 1, 2],
+        [0, 0, 3],
+    ];
+    let flatten = |j: ql_xva::ChebyshevJet3DOrder3| {
+        let mut v = vec![j.value];
+        v.extend(j.gradient);
+        v.extend(j.hessian_upper);
+        v.extend(j.third_upper);
+        v
+    };
+    let bounds = [(-0.7, 1.3), (-0.2, 0.8), (-1.6, 0.6)];
+    let q = [0.31, 0.17, -0.43];
+    for a in 0..=4usize {
+        for b in 0..=4usize {
+            for c in 0..=4usize {
+                let powers = [a, b, c];
+                let t = ChebyshevTensor3D::fit(a, b, c, bounds, |x, z, y| {
+                    x.powi(a as i32) * z.powi(b as i32) * y.powi(c as i32)
+                })
+                .unwrap();
+                let jet = t.eval_jet3_clenshaw(q);
+                for (actual, m) in flatten(jet).into_iter().zip(MULTI) {
+                    let exact = (0..3)
+                        .map(|d| {
+                            if m[d] > powers[d] {
+                                0.0
+                            } else {
+                                (0..m[d]).fold(1.0, |v, i| v * (powers[d] - i) as f64)
+                                    * q[d].powi((powers[d] - m[d]) as i32)
+                            }
+                        })
+                        .product::<f64>();
+                    assert!(
+                        (actual - exact).abs() <= 5e-11 * (1.0 + exact.abs()),
+                        "{powers:?} {m:?}: {actual} vs {exact}"
+                    );
+                }
+                let old = t.eval_jet_clenshaw(q);
+                assert!((old.value - jet.value).abs() < 1e-12);
+                for (a, b) in old
+                    .gradient
+                    .iter()
+                    .chain(&old.hessian_upper)
+                    .zip(jet.gradient.iter().chain(&jet.hessian_upper))
+                {
+                    assert!((a - b).abs() < 1e-10);
+                }
+            }
+        }
+    }
+    for axis in 0..3 {
+        let mut degrees = [0; 3];
+        degrees[axis] = 256;
+        let t = ChebyshevTensor3D::fit(
+            degrees[0],
+            degrees[1],
+            degrees[2],
+            [(-1.0, 1.0); 3],
+            |x, z, y| (256.0 * [x, z, y][axis].acos()).cos(),
+        )
+        .unwrap();
+        for sign in [-1.0, 1.0] {
+            let mut q = [0.0; 3];
+            q[axis] = sign;
+            let j = t.eval_jet3_clenshaw(q);
+            let exact = 65536.0 * 65535.0 * 65532.0 / 15.0;
+            assert!((j.third_upper[[0, 6, 9][axis]] / exact - sign).abs() < 5e-10);
+        }
+        ALLOCATION_COUNT.with(|c| c.set(Some(0)));
+        for _ in 0..10_000 {
+            std::hint::black_box(t.eval_jet3_clenshaw([0.1, 0.2, 0.3]));
+        }
+        assert_eq!(ALLOCATION_COUNT.with(|c| c.replace(None)), Some(0));
+    }
+    for mask in 0..8 {
+        let bounds = std::array::from_fn(|i| {
+            if mask & (1 << i) != 0 {
+                (0.2, 0.2)
+            } else {
+                (-1.0, 1.0)
+            }
+        });
+        let t = ChebyshevTensor3D::fit(0, 0, 0, bounds, |_, _, _| 7.0).unwrap();
+        let j = t.eval_jet3_clenshaw([0.2; 3]);
+        assert_eq!(j.third_upper, [0.0; 10]);
+        assert!(
+            flatten(t.eval_jet3_clenshaw([2.0; 3]))
+                .iter()
+                .all(|v| v.is_nan())
+        );
+    }
+    let tiny = ChebyshevTensor3D::fit(
+        3,
+        0,
+        0,
+        [(0.0, 1e-110), (0.0, 0.0), (0.0, 0.0)],
+        |x, _, _| (x / 1e-110).powi(3),
+    )
+    .unwrap();
+    assert!(tiny.eval_jet_clenshaw([0.5e-110, 0.0, 0.0]).hessian_upper[0].is_finite());
+    assert!(!tiny.eval_jet3_clenshaw([0.5e-110, 0.0, 0.0]).third_upper[0].is_finite());
+}

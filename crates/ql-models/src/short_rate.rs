@@ -26,8 +26,14 @@ pub struct GairatPolalaCheyetteCapletReport<T: Real = f64> {
 }
 // (1 - exp(-x))/x, with generic tangents at x = 0.
 pub(crate) fn decay_integral_ratio<T: Real>(x: T) -> T {
-    if x.val().abs() < 1e-4 {
-        T::one() - x * 0.5 + x * x / 6.0 - x * x * x / 24.0
+    if x.val().abs() < 1.0 {
+        let mut term = T::one();
+        let mut sum = term;
+        for n in 1..=24 {
+            term *= -x / (n + 1) as f64;
+            sum += term;
+        }
+        sum
     } else {
         (T::one() - (-x).exp()) / x
     }
@@ -71,16 +77,17 @@ pub fn evaluate_gairat_polala_cheyette_local_vol_caplet<T: Real>(
     let tau = s.payment_time_t2 - t;
     let q_over_t = decay_integral_ratio(k * t * 2.0);
     let q = t * q_over_t;
-    let y_over_t = s.initial_sigma0
-        * s.initial_sigma0
-        * q_over_t
+    let unit_y_over_t = q_over_t
         * (T::one()
             + s.initial_skew_b * s.initial_skew_b * s.initial_sigma0 * s.initial_sigma0 * q * 1.5);
-    let y = t * y_over_t;
+    let y = t * s.initial_sigma0 * s.initial_sigma0 * unit_y_over_t;
     let b = tau * decay_integral_ratio(k * tau);
     let scale = (T::one() + tau * s.forward_rate) / tau * b;
     let dk_rel = (s.strike_rate - s.forward_rate) / s.forward_rate;
-    let pre = scale * y_over_t.sqrt() * (T::one() + s.initial_skew_b * b * dk_rel * 0.5);
+    let pre = scale
+        * s.initial_sigma0
+        * unit_y_over_t.sqrt()
+        * (T::one() + s.initial_skew_b * b * dk_rel * 0.5);
     // ATM does not identify skew. Nearby strikes use a signed denominator floor.
     let dk_safe = if dk_rel.val().abs() < 1e-6 {
         T::from_f64(if dk_rel.val() < 0.0 { -1e-6 } else { 1e-6 })

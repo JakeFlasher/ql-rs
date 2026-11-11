@@ -3671,3 +3671,264 @@ fn w9_k1_native_reference_oas_and_loading_domain_guards() {
     };
     assert!(calibrate_cb_delivery_clause_panel_joint(&[bad], &cfg).is_err());
 }
+
+#[test]
+fn w10_k1_three_spread_identification_native_inverse_and_loading_order() {
+    use ccb::calibration::*;
+    let (base, mut m) = fixture(100.0);
+    let today = base.valuation_date;
+    m.spot = 200.0;
+    m.equity_surface.as_mut().unwrap().spot = 200.0;
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.0;
+    m.credit_curve = None;
+    m.credit_recovery = Some(0.0);
+    for (t, d) in m
+        .discount_curve
+        .times
+        .iter()
+        .zip(&mut m.discount_curve.discounts)
+    {
+        *d = (-0.04 * t).exp();
+    }
+    let foreign = ql_curves::DiscountCurve::new(today, vec![2.0], vec![(-0.025_f64 * 2.0).exp()]);
+    let carry = CurveSnapshot {
+        times: vec![2.0],
+        values: vec![0.015],
+        extrapolation: CurveExtrapolation::FlatForward,
+    };
+    let policy = ConversionDeliveryPolicy {
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        default_settlement: PendingDefaultSettlement::Zero,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    let clauses = DeliveryClauseConfig::default();
+    let numerics = HybridDeliveryPideConfig {
+        primary_nodes: 5,
+        secondary_nodes: 5,
+        time_steps: 8,
+        axis_volatility_caps: [0.0; 2],
+        ..Default::default()
+    };
+    let terms = [ResolvedHConversionTerms {
+        effective_date: today,
+        shares_per_unit: 1.0,
+        fixed_domestic_cash_per_unit: 0.0,
+    }];
+    let contracts: Vec<_> = [180, 180, 180]
+        .into_iter()
+        .enumerate()
+        .map(|(i, days)| {
+            let mut s = base.spec.spec.clone();
+            s.face_per_unit = if i == 1 { 250.0 } else { 100.0 };
+            s.conversion.initial_ratio = s.face_per_unit / s.conversion.initial_price;
+            s.coupons.clear();
+            s.maturity_date = today.add_days(days);
+            s.conversion.window_start = s.maturity_date;
+            s.conversion.window_end = s.maturity_date;
+            s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+            resolve_contract(s.validate().unwrap(), &base.calendar, today, None).unwrap()
+        })
+        .collect();
+    let schedules: Vec<_> = [(180, 216), (180, 216), (180, 252)]
+        .into_iter()
+        .map(|(e, d)| ResolvedHybridDeliverySchedule {
+            route: StockConnectRoute::Local,
+            dates: vec![ResolvedDeliveryDates {
+                election_date: today.add_days(e),
+                share_delivery_date: today.add_days(d),
+                first_sellable_date: today.add_days(d),
+                cash_settlement_date: today.add_days(d),
+            }],
+        })
+        .collect();
+    let configs: Vec<_> = (0..3)
+        .map(|i| AhDeliveryConfig {
+            h_spot_hkd: 200.0,
+            h_volatility: 0.0,
+            h_carry_curve: &carry,
+            hkd_discount_curve: &foreign,
+            fx_spot_cny_per_hkd: 1.2,
+            fx_volatility: 0.0,
+            correlations: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            h_conversion_terms: &terms,
+            h_corporate_actions: &[],
+            choice: AhDualConversionChoice::HOnly,
+            h_fx_settlement: if i == 1 {
+                DeliveryFxSettlement::ElectionSpotLocked
+            } else {
+                DeliveryFxSettlement::DeliveryDateFx
+            },
+            a_schedule: &schedules[i],
+            h_schedule: &schedules[i],
+            a_delivery: &policy,
+            h_delivery: &policy,
+            spreads: DeliverySpreads {
+                include_pending_share_oas: true,
+                ..Default::default()
+            },
+            h_delivery_borrow: 0.0,
+            numerics: &numerics,
+        })
+        .collect();
+    let loadings = [
+        HybridDeliveryParameterLoading {
+            column: 0,
+            parameter: HybridDeliveryFitParameter::FxFundingBasis,
+            coefficient: 1.0,
+        },
+        HybridDeliveryParameterLoading {
+            column: 1,
+            parameter: HybridDeliveryFitParameter::HDeliveryBorrow,
+            coefficient: 1.0,
+        },
+        HybridDeliveryParameterLoading {
+            column: 2,
+            parameter: HybridDeliveryFitParameter::LiquidityOas,
+            coefficient: 1.0,
+        },
+    ];
+    let durations: [[f64; 3]; 3] = [
+        [0.0, 36.0 / 365.0, 216.0 / 365.0],
+        [36.0 / 365.0, 36.0 / 365.0, 216.0 / 365.0],
+        [0.0, 72.0 / 365.0, 252.0 / 365.0],
+    ];
+    let rows: Vec<_> = (0..3)
+        .map(|i| {
+            let [basis, lag, d] = durations[i];
+            let target = 240.0
+                * (-0.015 * d - 0.04 * lag - 0.008 * d - (0.04 - 0.025 + 0.012) * basis).exp();
+            CbHybridDeliveryPanelRow {
+                contract: &contracts[i],
+                market: &m,
+                model: HybridDeliveryPanelModel::Ah {
+                    config: &configs[i],
+                },
+                clauses: &clauses,
+                quote: DeliveryFitQuote::CashPerPosition {
+                    target,
+                    weight: 1.0,
+                    scale: 1.0,
+                },
+                loadings: &loadings,
+                oas_reference: None,
+            }
+        })
+        .collect();
+    let cfg = CbHybridDeliveryDecompositionConfig {
+        bounds: [(-0.05, 0.1); 3],
+        ..Default::default()
+    };
+    let fit = solve_cb_delivery_fx_basis_h_borrow_and_oas(&rows, &cfg).unwrap();
+    assert!(fit.fit.converged, "{:?}", fit.fit);
+    for (x, y) in fit.fit.fitted_shifts.iter().zip([0.012, 0.04, 0.008]) {
+        assert!((x - y).abs() < 1e-8, "{x} {y}");
+    }
+    let inverse = fit
+        .quote_sensitivities
+        .as_ref()
+        .expect("smooth exact native inverse");
+    for i in 0..3 {
+        for j in 0..3 {
+            let oracle = -fit.fit.model_quotes[i] * durations[i][j];
+            assert!((fit.fit.quote_jacobian[i][j] - oracle).abs() < 1e-8);
+            let product: f64 = (0..3)
+                .map(|k| fit.fit.quote_jacobian[i][k] * inverse[j][k])
+                .sum();
+            assert!((product - f64::from(i == j)).abs() < 1e-9);
+        }
+    }
+    assert!(
+        solve_cb_delivery_fx_basis_h_borrow_and_oas(&[rows[0], rows[0], rows[2]], &cfg).is_err()
+    );
+    let fixed = solve_cb_delivery_fx_basis_h_borrow_and_oas(
+        &[rows[0], rows[2]],
+        &CbHybridDeliveryDecompositionConfig {
+            fixed: [Some(0.012), None, None],
+            ..cfg.clone()
+        },
+    )
+    .unwrap();
+    assert!(
+        fixed
+            .quote_sensitivities
+            .unwrap()
+            .iter()
+            .all(|v| v[0] == 0.0)
+    );
+    let reversed =
+        solve_cb_delivery_fx_basis_h_borrow_and_oas(&[rows[2], rows[1], rows[0]], &cfg).unwrap();
+    for (x, y) in fit
+        .fit
+        .fitted_shifts
+        .iter()
+        .zip(&reversed.fit.fitted_shifts)
+    {
+        assert!((x - y).abs() < 1e-10);
+    }
+    let prior = calibrate_cb_cross_currency_ah_delivery_panel_joint(
+        &[rows[0], rows[2]],
+        &CbHybridDeliveryCalibrationConfig {
+            initial_shifts: vec![0.012, 0.04, 0.008],
+            bounds: cfg.bounds.to_vec(),
+            scales: vec![1.0; 3],
+            prior_center: vec![0.012, 0.0, 0.0],
+            prior_precision: vec![1.0, 0.0, 0.0],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!prior.identifiable && prior.prior_used);
+    for convention in [
+        QuoteConvention::DirtyPrice,
+        QuoteConvention::CleanPrice,
+        QuoteConvention::Yield,
+        QuoteConvention::Oas,
+    ] {
+        let native: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let [beta, lag, d] = durations[i];
+                let target = if convention == QuoteConvention::Oas {
+                    0.008 + 0.04 * lag / d + 0.012 * beta / d
+                } else {
+                    model_quote_value(row.contract, fit.fit.model_quotes[i], convention)
+                };
+                CbHybridDeliveryPanelRow {
+                    quote: DeliveryFitQuote::Bond {
+                        quote: CalibrationQuote {
+                            convention,
+                            target,
+                            weight: 1.0,
+                            bid: None,
+                            ask: None,
+                            stale: false,
+                            limit_hit: false,
+                        },
+                        scale: 1.0,
+                    },
+                    oas_reference: Some(HybridDeliveryOasReference {
+                        market: &m,
+                        model: row.model,
+                        bracket: (-0.5, 0.5),
+                    }),
+                    ..*row
+                }
+            })
+            .collect();
+        let r = solve_cb_delivery_fx_basis_h_borrow_and_oas(&native, &cfg).unwrap();
+        for (x, y) in r.fit.fitted_shifts.iter().zip([0.012, 0.04, 0.008]) {
+            assert!((x - y).abs() < 1e-8, "{convention:?}: {:?}", r.fit);
+        }
+        assert!(r.quote_sensitivities.is_some());
+        if convention == QuoteConvention::Oas {
+            let mut invalid = native.clone();
+            invalid[0].oas_reference = None;
+            assert!(solve_cb_delivery_fx_basis_h_borrow_and_oas(&invalid, &cfg).is_err());
+        }
+    }
+    println!(
+        "W10 K1 shifts={:?} residuals={:?} singular={:?} inverse={inverse:?}",
+        fit.fit.fitted_shifts, fit.fit.standardized_residuals, fit.fit.data_singular_values
+    );
+}

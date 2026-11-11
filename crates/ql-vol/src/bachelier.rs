@@ -55,6 +55,11 @@ pub fn implied_normal_vol<T: Real>(
         .build()
         .and_then(|x| x.calculate::<DefaultSpecialFn>())
         .ok_or(VolError::SolverFailed)?;
+    // The validated fixed-ATM inverse is linear in undiscounted price,
+    // including its positive-time right derivative at zero price.
+    if expiry.val() > 0.0 && forward.val() == strike.val() && undiscounted_price.val() == 0.0 {
+        return Ok(undiscounted_price * (T::from_f64(std::f64::consts::TAU) / expiry).sqrt());
+    }
     let residual =
         |v: T| bachelier_price(forward, strike, v, expiry, T::one(), is_call) - undiscounted_price;
     let ss = T::from_f64(sigma);

@@ -171,6 +171,8 @@ pub struct DeskWorkstation {
     pub(super) scenario_frame_cache: Vec<ScenarioFrameCacheEntry>,
     convertible_desk_snapshot: Option<ConvertibleDeskSnapshot>,
     convertible_predeal_snapshot: Option<crate::scenario::ConvertiblePreDealDeskSnapshot>,
+    convertible_credit_stress_snapshot:
+        Option<crate::scenario::ConvertibleCreditStressDeskSnapshot>,
     convertible_margin_risk:
         Option<std::sync::Arc<ql_portfolio::ConvertibleNettingSetMarginRiskReport>>,
     convertible_snapshot_market: Option<MarketSnapshot>,
@@ -287,6 +289,7 @@ impl DeskWorkstation {
             scenario_frame_cache: Vec::new(),
             convertible_desk_snapshot: None,
             convertible_predeal_snapshot: None,
+            convertible_credit_stress_snapshot: None,
             convertible_margin_risk: None,
             convertible_snapshot_market: None,
             convertible_snapshot_base_market: None,
@@ -314,6 +317,7 @@ impl DeskWorkstation {
             self.convertible_desk_snapshot = None;
             self.convertible_margin_risk = None;
             self.convertible_predeal_snapshot = None;
+            self.convertible_credit_stress_snapshot = None;
             self.convertible_snapshot_market = None;
             self.convertible_snapshot_base_market = None;
         }
@@ -331,6 +335,7 @@ impl DeskWorkstation {
         self.convertible_snapshot_base_market = Some(self.base_market.clone());
         self.convertible_margin_risk = None;
         self.convertible_predeal_snapshot = None;
+        self.convertible_credit_stress_snapshot = None;
         self.convertible_desk_snapshot = Some(snapshot);
     }
 
@@ -382,6 +387,37 @@ impl DeskWorkstation {
         self.try_install_convertible_netting_margin_snapshot(snapshot.desks[0].clone())?;
         self.convertible_predeal_snapshot = Some(snapshot);
         Ok(())
+    }
+
+    pub fn clear_convertible_credit_stress_snapshot(&mut self) {
+        self.convertible_credit_stress_snapshot = None;
+    }
+    pub fn try_install_convertible_credit_stress_snapshot(
+        &mut self,
+        snapshot: crate::scenario::ConvertibleCreditStressDeskSnapshot,
+    ) -> Result<(), &'static str> {
+        snapshot.validate()?;
+        if !ql_portfolio::same_market_snapshot(&snapshot.market_binding, &self.scenario_market())
+            || snapshot
+                .desks
+                .iter()
+                .any(|d| d.snapshot.scenario != self.scenario)
+        {
+            return Err("credit stress differs from current market/scenario");
+        }
+        self.try_install_convertible_netting_margin_snapshot(snapshot.desks[0].clone())?;
+        self.convertible_credit_stress_snapshot = Some(snapshot);
+        Ok(())
+    }
+    pub fn convertible_credit_stress_snapshot(
+        &self,
+    ) -> Option<&crate::scenario::ConvertibleCreditStressDeskSnapshot> {
+        self.convertible_desk_snapshot()?;
+        self.convertible_credit_stress_snapshot
+            .as_ref()
+            .filter(|s| {
+                ql_portfolio::same_market_snapshot(&s.market_binding, &self.scenario_market())
+            })
     }
 
     pub fn convertible_predeal_snapshot(
@@ -502,6 +538,7 @@ impl DeskWorkstation {
         self.convertible_desk_snapshot = None;
         self.convertible_margin_risk = None;
         self.convertible_predeal_snapshot = None;
+        self.convertible_credit_stress_snapshot = None;
         self.convertible_snapshot_market = None;
         self.convertible_snapshot_base_market = None;
     }
@@ -546,6 +583,7 @@ impl DeskWorkstation {
             .is_some_and(|bound| !ql_portfolio::same_market_snapshot(bound, market))
         {
             self.convertible_predeal_snapshot = None;
+            self.convertible_credit_stress_snapshot = None;
         }
         let stale = self
             .convertible_snapshot_market

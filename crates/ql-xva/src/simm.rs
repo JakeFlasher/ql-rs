@@ -420,6 +420,70 @@ impl<const N: usize> SensitivityImScalar for ql_ad::Dual2<N> {
     }
 }
 
+// Neumaier retains the residual of a cancelled, differently scaled hedge.
+fn compensated(values: impl IntoIterator<Item = f64>) -> f64 {
+    let (mut sum, mut correction) = (0.0_f64, 0.0);
+    for x in values {
+        let next = sum + x;
+        correction += if sum.abs() >= x.abs() {
+            (sum - next) + x
+        } else {
+            (x - next) + sum
+        };
+        sum = next;
+    }
+    sum + correction
+}
+
+fn binary_parts(x: f64) -> (f64, i32) {
+    if x == 0.0 {
+        return (x, 0);
+    }
+    let bits = x.to_bits();
+    let e = ((bits >> 52) & 0x7ff) as i32;
+    if e == 0 {
+        let (m, e) = binary_parts(x * 18014398509481984.0);
+        return (m, e - 54);
+    }
+    (
+        f64::from_bits((bits & !(0x7ff_u64 << 52)) | (1022_u64 << 52)),
+        e - 1022,
+    )
+}
+// Balance the complete expression, including derivative lanes and divisors.
+// No intermediate ratio/concentration must be representable independently.
+fn balanced_product(numerator: &[f64], denominator: &[f64]) -> f64 {
+    if numerator.contains(&0.0) {
+        return 0.0;
+    }
+    let (mut m, mut e) = (1.0, 0);
+    for &x in numerator {
+        let (a, b) = binary_parts(x);
+        let (c, d) = binary_parts(m * a);
+        m = c;
+        e += b + d;
+    }
+    for &x in denominator {
+        let (a, b) = binary_parts(x);
+        let (c, d) = binary_parts(m / a);
+        m = c;
+        e += d - b;
+    }
+    if e > 1024 {
+        return m.signum() * f64::INFINITY;
+    }
+    if e < -1074 {
+        return m.signum() * 0.0;
+    }
+    if e > 1023 {
+        return (m * 2.0) * f64::from_bits(2046_u64 << 52);
+    }
+    if e < -1022 {
+        return (m * f64::from_bits(((e + 2045) as u64) << 52)) * f64::from_bits(1_u64 << 52);
+    }
+    m * f64::from_bits(((e + 1023) as u64) << 52)
+}
+
 impl CheckedSensitivityImModel {
     pub fn new(
         factors: Vec<SensitivityImFactor>,
@@ -487,7 +551,7 @@ impl CheckedSensitivityImModel {
         &self,
         sensitivities: &[(&str, T)],
     ) -> Result<SensitivityImResult<T>, &'static str> {
-        let mut net = vec![T::zero(); self.factors.len()];
+        let mut groups = vec![Vec::new(); self.factors.len()];
         for &(id, value) in sensitivities {
             let i = self
                 .factors
@@ -497,8 +561,18 @@ impl CheckedSensitivityImModel {
             if !value.finite() {
                 return Err("nonfinite sensitivity");
             }
-            net[i] += value;
+            groups[i].push(value);
         }
+        let net: Vec<T> = groups
+            .iter()
+            .map(|g| {
+                T::jet(
+                    compensated(g.iter().map(|x| x.val())),
+                    |i| compensated(g.iter().map(|x| x.first(i))),
+                    |i, j| compensated(g.iter().map(|x| x.second(i, j))),
+                )
+            })
+            .collect();
         self.evaluate_netted(&net)
     }
 
@@ -521,18 +595,22 @@ impl CheckedSensitivityImModel {
                 let threshold = f.concentration_threshold;
                 kink |= threshold.is_some_and(|t| s.val().abs() == t);
                 if let Some(t) = threshold.filter(|t| s.val().abs() > *t) {
-                    let c = s.val().abs().sqrt() / t.sqrt();
-                    let slope = 1.5 * f.risk_weight * c;
+                    let root = s.val().abs().sqrt();
+                    let divisor = t.sqrt();
                     T::jet(
-                        s.val() * c * f.risk_weight,
-                        |i| slope * s.first(i),
+                        balanced_product(&[s.val(), root, f.risk_weight], &[divisor]),
+                        |i| balanced_product(&[1.5, f.risk_weight, root, s.first(i)], &[divisor]),
                         |i, j| {
-                            slope * s.second(i, j)
-                                + if s.first(i) == 0.0 || s.first(j) == 0.0 {
-                                    0.0
-                                } else {
-                                    (0.75 * f.risk_weight * c * s.first(i)) * (s.first(j) / s.val())
-                                }
+                            compensated([
+                                balanced_product(
+                                    &[1.5, f.risk_weight, root, s.second(i, j)],
+                                    &[divisor],
+                                ),
+                                balanced_product(
+                                    &[0.75, f.risk_weight, root, s.first(i), s.first(j)],
+                                    &[divisor, s.val()],
+                                ),
+                            ])
                         },
                     )
                 } else {
@@ -583,16 +661,21 @@ impl CheckedSensitivityImModel {
             .zip(direction)
             .zip(&self.factors)
             .map(|((&s, &d), f)| {
-                let c = f.concentration_threshold.map_or(1.0, |t| {
+                if f.risk_weight == 0.0 {
+                    return 0.0;
+                }
+                if let Some(t) = f.concentration_threshold {
                     if s.abs() > t {
-                        1.5 * (s.abs().sqrt() / t.sqrt())
-                    } else if s.abs() == t && s * d > 0.0 {
-                        1.5
-                    } else {
-                        1.0
+                        return balanced_product(
+                            &[1.5, d, f.risk_weight, s.abs().sqrt()],
+                            &[t.sqrt()],
+                        );
                     }
-                });
-                d * f.risk_weight * c
+                    if s.abs() == t && s.signum() == d.signum() {
+                        return balanced_product(&[1.5, d, f.risk_weight], &[]);
+                    }
+                }
+                balanced_product(&[d, f.risk_weight], &[])
             })
             .collect();
         self.norm(&weighted)
@@ -610,9 +693,9 @@ impl CheckedSensitivityImModel {
         // overflows perfectly representable derivatives near a tiny positive norm.
         let u: Vec<f64> = (0..weighted.len())
             .map(|j| {
-                (j..weighted.len())
-                    .map(|i| weighted[i].val() / scale * self.lower[i][j])
-                    .sum()
+                compensated(
+                    (j..weighted.len()).map(|i| weighted[i].val() / scale * self.lower[i][j]),
+                )
             })
             .collect();
         let length = u.iter().fold(0.0_f64, |s, x| s.hypot(*x));
@@ -622,19 +705,20 @@ impl CheckedSensitivityImModel {
         let margin = scale * length;
         let e: Vec<_> = u.iter().map(|x| x / length).collect();
         let g: Vec<f64> = (0..weighted.len())
-            .map(|i| (0..=i).map(|j| self.lower[i][j] * e[j]).sum())
+            .map(|i| compensated((0..=i).map(|j| self.lower[i][j] * e[j])))
             .collect();
         let dm: Vec<f64> = (0..T::LANES)
-            .map(|a| weighted.iter().zip(&g).map(|(w, g)| w.first(a) * g).sum())
+            .map(|a| compensated(weighted.iter().zip(&g).map(|(w, g)| w.first(a) * g)))
             .collect();
         let du: Vec<Vec<f64>> = if T::ORDER == 2 {
             (0..T::LANES)
                 .map(|a| {
                     (0..weighted.len())
                         .map(|j| {
-                            (j..weighted.len())
-                                .map(|i| weighted[i].first(a) * self.lower[i][j])
-                                .sum()
+                            compensated(
+                                (j..weighted.len())
+                                    .map(|i| weighted[i].first(a) * self.lower[i][j]),
+                            )
                         })
                         .collect()
                 })
@@ -646,24 +730,22 @@ impl CheckedSensitivityImModel {
             margin,
             |a| dm[a],
             |a, b| {
-                let mut linear = 0.0;
-                let mut curvature = 0.0;
-                for j in 0..weighted.len() {
-                    linear += e[j]
-                        * (j..weighted.len())
-                            .map(|i| weighted[i].second(a, b) * self.lower[i][j])
-                            .sum::<f64>();
-                    // Exterior-product projection avoids subtracting almost equal
-                    // squared norms, and is exactly zero for parallel rank-one jets.
-                    for k in j + 1..weighted.len() {
-                        let da = e[j] * du[a][k] - e[k] * du[a][j];
-                        let db = e[j] * du[b][k] - e[k] * du[b][j];
-                        if da != 0.0 && db != 0.0 {
-                            curvature += (da / margin.sqrt()) * (db / margin.sqrt());
-                        }
-                    }
-                }
-                linear + curvature
+                let linear = compensated((0..weighted.len()).map(|j| {
+                    e[j] * compensated(
+                        (j..weighted.len()).map(|i| weighted[i].second(a, b) * self.lower[i][j]),
+                    )
+                }));
+                // Exterior products avoid cancellation of parallel squared norms.
+                let curvature = compensated((0..weighted.len()).flat_map(|j| {
+                    let du = &du;
+                    let e = &e;
+                    (j + 1..weighted.len()).map(move |k| {
+                        let da = compensated([e[j] * du[a][k], -e[k] * du[a][j]]);
+                        let db = compensated([e[j] * du[b][k], -e[k] * du[b][j]]);
+                        balanced_product(&[da, db], &[margin])
+                    })
+                }));
+                compensated([linear, curvature])
             },
         );
         if !result.finite() {

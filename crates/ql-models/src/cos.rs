@@ -15,40 +15,23 @@ impl Default for CosHestonEngine {
     }
 }
 
-/// CIR integrated-variance cumulants used by every Heston-family COS path.
+/// Integrated variance mean and log-return variance for every Heston-family COS path.
 /// Keeping this in one helper prevents the single-strike, strip, and double
 /// Heston implementations from drifting apart at the small-kappa boundary.
+/// COS widths still use the c4=c2²/4 proxy, not an exact fourth cumulant.
 fn cir_cumulants_params<T: Real>(v0: T, theta: T, sigma_v: T, kappa: T, rho: T, t: T) -> (T, T) {
-    let delta = v0 - theta;
-    let ek = if kappa.val().abs() >= 1e-8 {
-        Some((-kappa * t).exp())
+    let x = kappa * t;
+    let [g1, h1, _, _, g11, h11] = crate::heston::cir_riccati_integrals(x);
+    let decay = crate::short_rate::decay_integral_ratio(x);
+    let mean_var = t * if x.val().abs() < 1.0 {
+        v0 + (theta - v0) * x * (decay - g1)
     } else {
-        None
+        theta + (v0 - theta) * decay
     };
-    let mean_var = if kappa.val().abs() < 1e-8 {
-        v0 * t - delta * kappa * t * t * 0.5 + delta * kappa * kappa * t * t * t / 6.0
-    } else {
-        theta * t + delta * (T::one() - ek.unwrap_or_else(|| (-kappa * t).exp())) / kappa
-    };
-    let c2 = if kappa.val().abs() * t.val() < 1e-4 {
-        v0 * t
-    } else {
-        let ek = ek.unwrap_or_else(|| (-kappa * t).exp());
-        let e2k = ek * ek;
-        let sv2 = sigma_v * sigma_v;
-        let c2c = T::from_f64(2.0);
-        let c4c = T::from_f64(4.0);
-        let c6c = T::from_f64(6.0);
-        let c7c = T::from_f64(7.0);
-        let c8c = T::from_f64(8.0);
-        let c16c = T::from_f64(16.0);
-        let num = sigma_v * kappa * t * ek * delta * (c8c * kappa * rho - c4c * sigma_v)
-            + kappa * rho * sigma_v * (T::one() - ek) * (c16c * theta - c8c * v0)
-            + c2c * theta * kappa * t * (-c4c * kappa * rho * sigma_v + sv2 + c4c * kappa * kappa)
-            + sv2 * ((theta - c2c * v0) * e2k + theta * (c6c * ek - c7c) + c2c * v0)
-            + c8c * kappa * kappa * delta * (T::one() - ek);
-        num / (c8c * kappa * kappa * kappa)
-    };
+    // Only the sigma and sigma² Riccati coefficients contribute to u².
+    // In particular c2(0)=v0*T-rho*sigma*v0*T²/2+sigma²*v0*T³/12.
+    let c2 = mean_var - rho * sigma_v * t * t * (v0 * g1 + x * theta * h1)
+        + sigma_v * sigma_v * t * t * t * (v0 * g11 + x * theta * h11) * 0.25;
     (mean_var, c2)
 }
 
@@ -548,4 +531,104 @@ pub fn double_heston_cos_strip_prices<T: Real>(
         window,
         is_call,
     )
+}
+
+#[cfg(test)]
+mod cumulant_tests {
+    use super::*;
+    use ql_ad::{Dual, Dual2};
+
+    fn variance_ode<T: Real>(v0: T, theta: T, sigma: T, k: T, rho: T, t: T) -> T {
+        // Coefficients of iu and u² in the Riccati equation, independently
+        // integrated in time rather than expanding in kappa.
+        let rhs = |v: [T; 3]| {
+            let b2 = -k * v[1] - rho * sigma * v[0] - sigma * sigma * v[0] * v[0] * 0.5 - 0.5;
+            [-k * v[0] - 0.5, b2, k * theta * v[1]]
+        };
+        let dt = t / 2048.0;
+        let mut v = [T::zero(); 3];
+        for _ in 0..2048 {
+            let a = rhs(v);
+            let b = rhs(std::array::from_fn(|i| v[i] + a[i] * dt * 0.5));
+            let c = rhs(std::array::from_fn(|i| v[i] + b[i] * dt * 0.5));
+            let d = rhs(std::array::from_fn(|i| v[i] + c[i] * dt));
+            v = std::array::from_fn(|i| v[i] + (a[i] + b[i] * 2.0 + c[i] * 2.0 + d[i]) * dt / 6.0);
+        }
+        (v[2] + v0 * v[1]) * -2.0
+    }
+
+    #[test]
+    fn cir_variance_zero_kappa_and_switch_jets_match_cumulant_ode() {
+        type D = Dual2<4>;
+        for x in [
+            0.0, 0.999e-4, 1.001e-4, 0.009999, 0.010001, 0.999999, 1.000001, 3.0,
+        ] {
+            let (k, sigma, rho, theta) = (
+                D::variable(x / 5.0, 0),
+                D::variable(0.9, 1),
+                D::variable(-0.8, 2),
+                D::variable(0.06, 3),
+            );
+            let got = cir_cumulants_params(
+                D::from_value(0.04),
+                theta,
+                sigma,
+                k,
+                rho,
+                D::from_value(5.0),
+            )
+            .1;
+            let expected = variance_ode(
+                D::from_value(0.04),
+                theta,
+                sigma,
+                k,
+                rho,
+                D::from_value(5.0),
+            );
+            assert!((got.val - expected.val).abs() < 2e-12);
+            for i in 0..4 {
+                assert!(
+                    (got.d1[i] - expected.d1[i]).abs() < 2e-10,
+                    "x={x}: {got:?} vs {expected:?}"
+                );
+                for j in 0..4 {
+                    assert!(
+                        (got.d2[i][j] - expected.d2[i][j]).abs() < 2e-9,
+                        "x={x}: {got:?} vs {expected:?}"
+                    );
+                }
+            }
+            if x == 0.0 {
+                assert!((got.val - 0.8975).abs() < 2e-16);
+                assert_eq!(got.d1[3], 0.0);
+                let first = cir_cumulants_params(
+                    Dual::from_value(0.04),
+                    Dual::from_value(0.06),
+                    Dual::from_value(0.9),
+                    Dual::<1>::variable(0.0, 0),
+                    Dual::from_value(-0.8),
+                    Dual::from_value(5.0),
+                )
+                .1;
+                assert!((first.d[0] - got.d1[0]).abs() < 2e-15);
+            }
+        }
+        let e = CosHestonEngine::default();
+        let (a, b) = e.heston_cos_window(0.04, 0.04, 0.9, 0.0, -0.8, 0.0, 0.0, 5.0, 0.0, 0.0);
+        assert!(((b - a) * 0.5 - e.l_trunc * (1.5_f64 * 0.8975).sqrt()).abs() < 1e-14);
+        let factor = HestonParams {
+            v0: 0.04,
+            theta: 0.04,
+            sigma_v: 0.9,
+            kappa: 0.0,
+            rho: -0.8,
+        };
+        let double = DoubleHestonParams {
+            factor1: factor,
+            factor2: factor,
+        };
+        let (a, b) = double_heston_cos_window(&double, 0.0, 0.0, 5.0, e.l_trunc);
+        assert!(((b - a) * 0.5 - e.l_trunc * (3.0_f64 * 0.8975).sqrt()).abs() < 1e-14);
+    }
 }

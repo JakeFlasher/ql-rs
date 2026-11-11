@@ -1063,3 +1063,147 @@ fn heston_zero_frequency_and_kappa_retain_parameter_and_frequency_jets() {
         assert!((phi.im.d[0] - 0.01 * t).abs() < 1e-15);
     }
 }
+
+fn boundary_riccati<T: Real>(p: &HestonParams<T>, u: T, t: T) -> ql_models::Complex<T> {
+    use ql_models::Complex;
+    let u = Complex::from_real(u);
+    let xi = Complex::from_real(p.kappa) - Complex::i() * u * (p.rho * p.sigma_v);
+    let q = u * u + Complex::i() * u;
+    let rhs = |b: Complex<T>| b * b * (p.sigma_v * p.sigma_v * 0.5) - xi * b - q * T::from_f64(0.5);
+    let dt = t / 2048.0;
+    let (mut a, mut b) = (Complex::zero(), Complex::zero());
+    for _ in 0..2048 {
+        let k1 = rhs(b);
+        let b2 = b + k1 * (dt * 0.5);
+        let k2 = rhs(b2);
+        let b3 = b + k2 * (dt * 0.5);
+        let k3 = rhs(b3);
+        let b4 = b + k3 * dt;
+        a = a
+            + (b + b2 * T::from_f64(2.0) + b3 * T::from_f64(2.0) + b4)
+                * (p.kappa * p.theta * dt / 6.0);
+        b = b + (k1 + k2 * T::from_f64(2.0) + k3 * T::from_f64(2.0) + rhs(b4)) * (dt / 6.0);
+    }
+    (a + b * p.v0).exp()
+}
+
+#[test]
+fn heston_zero_vol_of_vol_retains_riccati_first_second_and_mixed_jets() {
+    use ql_models::Complex;
+    type D = Dual2<4>;
+    for kappa in [0.0, 1e-5, 0.0499999, 0.0500001, 0.4999999, 0.5000001, 1.1] {
+        for rho in [-0.7, 0.7] {
+            for sigma in [0.0, 0.999e-12, 1.001e-12, 1e-6] {
+                let p = HestonParams {
+                    v0: D::from_value(0.04),
+                    theta: D::from_value(0.06),
+                    kappa: D::variable(kappa, 2),
+                    sigma_v: D::variable(sigma, 0),
+                    rho: D::variable(rho, 1),
+                };
+                let t = D::variable(2.0, 3);
+                let got = p.char_func_unit_spot(
+                    Complex::from_real(D::from_value(1.3)),
+                    D::zero(),
+                    D::zero(),
+                    t,
+                );
+                let expected = boundary_riccati(&p, D::from_value(1.3), t);
+                for (a, b) in [(got.re, expected.re), (got.im, expected.im)] {
+                    assert!(
+                        (a.val - b.val).abs() < 3e-12,
+                        "k={kappa} sigma={sigma}: {a:?} vs {b:?}"
+                    );
+                    for i in 0..4 {
+                        assert!(
+                            (a.d1[i] - b.d1[i]).abs() < 3e-11,
+                            "k={kappa} sigma={sigma}: {a:?} vs {b:?}"
+                        );
+                        for j in 0..4 {
+                            assert!(
+                                (a.d2[i][j] - b.d2[i][j]).abs() < 3e-10,
+                                "k={kappa} sigma={sigma}: {a:?} vs {b:?}"
+                            );
+                        }
+                    }
+                }
+                if kappa == 1.1 && rho == -0.7 && sigma == 0.0 {
+                    for (got, expected) in [
+                        (got.re.d1[0], -0.026789078871714538),
+                        (got.re.d2[0][0], 0.04319567490632362),
+                        (got.im.d1[0], 0.04016606160797167),
+                        (got.im.d2[0][0], 0.05269669180386357),
+                    ] {
+                        assert!((got - expected).abs() < 2e-13);
+                    }
+                }
+            }
+        }
+    }
+    let p = HestonParams {
+        v0: Dual::from_value(0.04),
+        theta: Dual::from_value(0.06),
+        kappa: Dual::from_value(1.1),
+        sigma_v: Dual::<1>::variable(0.0, 0),
+        rho: Dual::from_value(-0.7),
+    };
+    let cf = p.char_func_unit_spot(
+        Complex::from_real(Dual::from_value(1.3)),
+        Dual::zero(),
+        Dual::zero(),
+        Dual::from_value(2.0),
+    );
+    assert!((cf.re.d[0] + 0.026789078871714538).abs() < 2e-13);
+    assert!((cf.im.d[0] - 0.04016606160797167).abs() < 2e-13);
+    for t in [0.0, 1e-10, 5.0] {
+        // Also check the master plan's distinct deterministic fixture.
+        let p = HestonParams {
+            v0: D::from_value(0.04),
+            theta: D::from_value(0.04),
+            kappa: D::one(),
+            sigma_v: D::variable(0.0, 0),
+            rho: D::from_value(-0.7),
+        };
+        let cf = p.char_func_unit_spot(
+            Complex::from_real(D::one()),
+            D::zero(),
+            D::zero(),
+            D::from_value(t),
+        );
+        let expected = boundary_riccati(&p, D::one(), D::from_value(t));
+        assert!((cf.re.d1[0] - expected.re.d1[0]).abs() < 1e-11);
+        assert!((cf.im.d2[0][0] - expected.im.d2[0][0]).abs() < 1e-11);
+    }
+}
+
+#[test]
+fn stochastic_zero_kappa_cos_strips_refine_with_corrected_window() {
+    use ql_models::CosHestonEngine;
+    let p = HestonParams {
+        v0: 0.04,
+        theta: 0.04,
+        kappa: 0.0,
+        sigma_v: 0.9,
+        rho: -0.8,
+    };
+    let strikes = [80.0, 100.0, 120.0];
+    let quote = |n_terms, l_trunc| {
+        CosHestonEngine { n_terms, l_trunc }.price_strikes(&p, 100.0, 0.0, 0.0, 5.0, &strikes, true)
+    };
+    let coarse = quote(4096, 12.0);
+    let fine = quote(8192, 24.0);
+    let wider = quote(16384, 48.0);
+    let reference = quote(32768, 96.0);
+    // Window refinement, not a claim that the largest window is an exact oracle.
+    for i in 0..strikes.len() {
+        assert!((wider[i] - reference[i]).abs() < (coarse[i] - reference[i]).abs());
+        assert!((wider[i] - reference[i]).abs() < (fine[i] - reference[i]).abs());
+        assert!((wider[i] - reference[i]).abs() < 2e-6);
+        let put = CosHestonEngine {
+            n_terms: 16384,
+            l_trunc: 48.0,
+        }
+        .price(&p, 100.0, strikes[i], 0.0, 0.0, 5.0, false);
+        assert!((wider[i] - put - 100.0 + strikes[i]).abs() < 2e-6);
+    }
+}

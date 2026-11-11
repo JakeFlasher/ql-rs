@@ -8,19 +8,25 @@ pub struct AnalyticBsmHullWhiteEngine;
 impl AnalyticBsmHullWhiteEngine {
     pub fn effective_variance<T: Real>(vol_s: T, kappa_r: T, eta_r: T, rho_sr: T, expiry: T) -> T {
         let t = expiry.max_val(T::zero());
-        let k = kappa_r;
-        let (rate_var, cross) = if k.val().abs() < 1e-6 {
-            (
-                eta_r * eta_r * t * t * t / 3.0,
-                rho_sr * vol_s * eta_r * t * t,
-            )
+        let x = kappa_r * t;
+        let b_squared = if x.val().abs() < 1.0 {
+            // Integral B(k,s)^2 ds / T^3. Keep enough terms for second jets
+            // at the switch, not just the primal value near k=0.
+            let mut term = T::from_f64(1.0 / 6.0);
+            let mut two_power = 4.0;
+            let mut sum = term * (two_power - 2.0);
+            for n in 1..=24 {
+                term *= -x / (n + 3) as f64;
+                two_power *= 2.0;
+                sum += term * (two_power - 2.0);
+            }
+            sum
         } else {
-            let e_kt = (-k * t).exp();
-            (
-                eta_r * eta_r / (k * k * k * 2.0) * (k * t * 2.0 + e_kt * 4.0 - e_kt * e_kt - 3.0),
-                rho_sr * vol_s * eta_r / (k * k) * (k * t - T::from_f64(1.0) + e_kt) * 2.0,
-            )
+            let e = (-x).exp();
+            (x * 2.0 + e * 4.0 - e * e - 3.0) / (x * x * x * 2.0)
         };
+        let rate_var = eta_r * eta_r * t * t * t * b_squared;
+        let cross = rho_sr * vol_s * eta_r * hw_cross_integral(kappa_r, T::zero(), t) * 2.0;
         vol_s * vol_s * t + rate_var + cross
     }
 
@@ -72,38 +78,51 @@ fn go_sqrt_moment_params<T: Real>(p: &HestonHullWhiteParams<T>) -> (T, T, T) {
 }
 
 fn hw_cross_integral<T: Real>(kappa_r: T, c: T, t: T) -> T {
-    if kappa_r.val().abs() < 1e-6 {
-        if c.val().abs() < 1e-6 {
-            t * t * 0.5 - c * t * t * t / 6.0
-        } else {
-            (c * t - T::one() + (-c * t).exp()) / (c * c)
+    let (x, y) = (kappa_r * t, c * t);
+    let ratio = if x.val().abs().max(y.val().abs()) < 1.0 {
+        // The symmetric divided difference (f(y)-f(x))/(x-y), f(z)=(1-e^-z)/z.
+        // Its bivariate entire series also covers x=y=0 without frozen jets.
+        let (mut previous, mut current) = (T::zero(), T::one());
+        let mut coefficient = 0.5;
+        let mut sum = current * coefficient;
+        for n in 1..=24 {
+            let next = (x + y) * current - x * y * previous;
+            previous = current;
+            current = next;
+            coefficient /= -((n + 2) as f64);
+            sum += current * coefficient;
         }
+        sum
+    } else if (x - y).val().abs() < 0.5 {
+        let (a, d) = if x.val().abs() >= y.val().abs() {
+            (x, y - x)
+        } else {
+            (y, x - y)
+        };
+        // Expand only the separation. E_n(a)=integral_0^1 s^n exp(-a*s) ds;
+        // |a|>=1 makes the moment recurrence stable after factorial scaling.
+        let e = (-a).exp();
+        let mut moment = crate::short_rate::decay_integral_ratio(a);
+        let mut term = T::one();
+        let mut sum = T::zero();
+        for n in 0..=24 {
+            moment = (moment * (n + 1) as f64 - e) / a;
+            sum += term * moment;
+            term *= -d / (n + 2) as f64;
+        }
+        sum
     } else {
-        let first = if c.val().abs() < 1e-7 {
-            t - c * t * t * 0.5 + c * c * t * t * t / 6.0
-        } else {
-            (T::one() - (-c * t).exp()) / c
-        };
-        let d = kappa_r - c;
-        let second = if d.val().abs() < 1e-7 {
-            t * (-c * t).exp() * (T::one() - d * t * 0.5 + d * d * t * t / 6.0)
-        } else {
-            ((-c * t).exp() - (-kappa_r * t).exp()) / d
-        };
-        (first - second) / kappa_r
-    }
+        (crate::short_rate::decay_integral_ratio(y) - crate::short_rate::decay_integral_ratio(x))
+            / (x - y)
+    };
+    t * t * ratio
 }
 
 fn heston_hw_cross_covariance<T: Real>(p: &HestonHullWhiteParams<T>, t: T) -> T {
     let (a_go, b_go, c_go) = go_sqrt_moment_params(p);
-    if p.kappa_r.val().abs() < 1e-8 {
-        p.rho_sr * p.eta_r * (a_go * t * t + b_go * hw_cross_integral(p.kappa_r, c_go, t) * 2.0)
-    } else {
-        let kr = p.kappa_r;
-        let int0 = (kr * t - T::one() + (-kr * t).exp()) / (kr * kr);
-        let int1 = hw_cross_integral(kr, c_go, t);
-        p.rho_sr * p.eta_r * 2.0 * (a_go * int0 + b_go * int1)
-    }
+    let int0 = hw_cross_integral(p.kappa_r, T::zero(), t);
+    let int1 = hw_cross_integral(p.kappa_r, c_go, t);
+    p.rho_sr * p.eta_r * 2.0 * (a_go * int0 + b_go * int1)
 }
 
 fn heston_hw_hybrid_setup<T: Real>(

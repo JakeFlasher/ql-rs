@@ -2194,6 +2194,36 @@ fn w5_surface_collapsed_factors_and_exact_conversion_obstacle_are_not_smoothed()
         .unwrap();
     assert_close(fused.value.value, e.value.value, 1e-12);
     assert_eq!(fused.value.branch, ccb::HybridCbGradientBranch::Conversion);
+    assert_eq!(fused.value.identified_axes, [true; 3]);
+    assert!(fused.value.market_gradient(110.0, 1.0, 0.02).is_ok());
+    let (third, _) = surface
+        .eval_jets3_at_horizon(
+            point,
+            slice.value.event_state_key(),
+            HybridCbEventSide::PostEvent,
+        )
+        .unwrap();
+    assert_eq!(third.identified_axes, [true; 3]);
+    assert_eq!(
+        third.jet.third_upper,
+        [
+            point.log_spot.exp(),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+        ]
+    );
+    assert_eq!(
+        third.market_jet(110.0, 1.0, 0.02).unwrap().third_upper,
+        [0.0; 10]
+    );
+
     assert_eq!(fused.value.gradient, [point.log_spot.exp(), 0.0, 0.0]);
     assert!(
         surface
@@ -2843,6 +2873,21 @@ fn w7_joint_path_tangents_match_calibrated_crn_bumps_and_default_scores() {
     let path = sampler
         .sample_path_with_tangents(29, 0, &directions)
         .unwrap();
+    let observed = sampler
+        .sample_path_with_credit_states(29, 0, &directions)
+        .unwrap();
+    let other = sampler
+        .sample_path_with_credit_states(29, 1, &directions)
+        .unwrap();
+    assert_eq!(observed.path.tangents, path.tangents);
+    assert_eq!(
+        observed.credit[0].counterparty_intensities,
+        other.credit[0].counterparty_intensities
+    );
+    assert_ne!(
+        observed.credit[0].counterparty_intensities[0],
+        path.points[1].counterparty_hazard_integral / (p.times()[1] - p.times()[0])
+    );
     let plain = sampler.sample_path(29, 0).unwrap();
     for (a, b) in path.points.iter().zip(&plain) {
         assert_eq!(a.discount, b.discount);
@@ -3003,6 +3048,25 @@ fn w7_cash_dividend_path_jacobian_and_unique_shared_issuer_score() {
     ];
     for path in 0..64 {
         let a = one.sample_path_with_tangents(77, path, &dirs).unwrap();
+        let sidecar = one.sample_path_with_credit_states(77, path, &dirs).unwrap();
+        assert_eq!(sidecar.path.tangents, a.tangents);
+        for (a, b) in a.points.iter().zip(&sidecar.path.points) {
+            assert_eq!(a.discount.to_bits(), b.discount.to_bits());
+            assert_eq!(a.equity_states, b.equity_states);
+            assert_eq!(
+                a.counterparty_hazard_integrals,
+                b.counterparty_hazard_integrals
+            );
+        }
+        assert_eq!(sidecar.credit.len(), a.points.len());
+        assert!(
+            sidecar
+                .credit
+                .iter()
+                .flat_map(|c| &c.counterparty_intensities)
+                .all(|x| x.is_finite() && *x >= 0.0)
+        );
+
         let b = two.sample_path_with_tangents(77, path, &dirs).unwrap();
         for k in 0..a.points.len() {
             assert_eq!(a.points[k].issuer_defaulted, b.points[k].issuer_defaulted);
@@ -3289,4 +3353,77 @@ fn w9_coefficient_response_preserves_fixed_state_parameter_gradient_and_source()
     );
     assert!((fd.evaluate(state, &key).unwrap().value - jet.value).abs() < 1e-10);
     assert!(HybridCbCoefficientResponsePatch::from_bumped_surrogates(&base, &base, 0.0).is_err());
+}
+
+#[test]
+fn w10_third_hybrid_jet_pullbacks_and_unidentified_axes() {
+    use ccb::*;
+    let key = event_state();
+    let q = HybridCbConditionalState {
+        horizon_time: 0.5,
+        log_spot: 4.1,
+        rate_z: 0.02,
+        hazard_y: 0.3,
+    };
+    let slice = fit_hybrid_cb_chebyshev_slice_3d(
+        0.5,
+        key.clone(),
+        [(3.0, 5.0), (-0.1, 0.1), (-0.5, 0.5)],
+        [3; 3],
+        |x, z, y| {
+            100.0
+                + x * x * x
+                + 2.0 * x * x * z
+                + 3.0 * x * x * y
+                + 4.0 * x * z * z
+                + 5.0 * x * z * y
+                + 6.0 * x * y * y
+                + 7.0 * z * z * z
+                + 8.0 * z * z * y
+                + 9.0 * z * y * y
+                + 10.0 * y * y * y
+        },
+    )
+    .unwrap();
+    let j = slice.eval_jet3_clenshaw(q, &key).unwrap();
+    for (a, b) in j
+        .jet
+        .third_upper
+        .into_iter()
+        .zip([6.0, 4.0, 6.0, 8.0, 5.0, 12.0, 42.0, 16.0, 18.0, 60.0])
+    {
+        assert!((a - b).abs() < 1e-7);
+    }
+    let m = j.market_jet(q.log_spot.exp(), 2.0, 0.2).unwrap();
+    assert!(m.third_upper.iter().all(|x| x.is_finite()));
+    assert!(j.market_jet(100.0, 1.0, 0.0).is_err());
+    let constant = fit_hybrid_cb_chebyshev_slice_3d(
+        0.5,
+        key.clone(),
+        [(4.1, 4.1), (0.02, 0.02), (0.3, 0.3)],
+        [0; 3],
+        |_, _, _| 100.0,
+    )
+    .unwrap();
+    assert_eq!(
+        constant
+            .eval_jet3_clenshaw(q, &key)
+            .unwrap()
+            .identified_axes,
+        [false; 3]
+    );
+    let exact = HybridCb3DJetOrder3 {
+        jet: ChebyshevJet3DOrder3 {
+            value: 100.0,
+            gradient: [100.0, 0.0, 0.0],
+            hessian_upper: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            third_upper: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        },
+        branch: HybridCbGradientBranch::Conversion,
+        identified_axes: [true; 3],
+    };
+    assert_eq!(
+        exact.market_jet(100.0, 1.0, 0.2).unwrap().third_upper,
+        [0.0; 10]
+    );
 }

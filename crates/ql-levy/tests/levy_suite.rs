@@ -1837,3 +1837,284 @@ fn cgmy_tiny_cutoff_nonlocal_jets_match_the_compensated_boundary_density() {
     let expected = 0.5 * c_h * eps.powf(-1.5);
     assert!((r.pide_nonlocal_jump_generator_atm.d2[0][0] / expected - 1.0).abs() < 1e-10);
 }
+
+#[test]
+fn cgmy_full_cutoff_variance_matches_convergent_independent_integral() {
+    use ql_levy::try_evaluate_cgmy_fractional_fft_and_pide_with_jets as checked;
+    // Separate the analytically integrated singular leading term and apply
+    // Simpson to the remainder with z=eps*u^4 (no production gamma series).
+    let oracle = |y: f64, eps: f64, c: f64| {
+        let p = 2.0 - y;
+        let n = 16384;
+        let mut sum = 0.0;
+        for i in 1..=n {
+            let u = i as f64 / n as f64;
+            let z = eps * u.powi(4);
+            let f = u.powf(4.0 * p - 1.0) * ((-5.0 * z).exp_m1() + (-7.0 * z).exp_m1());
+            sum += f * if i == n {
+                1.0
+            } else if i % 2 == 0 {
+                2.0
+            } else {
+                4.0
+            };
+        }
+        c * eps.powf(p) * (2.0 / p + 4.0 * sum / (3.0 * n as f64))
+    };
+    for y in [0.01, 0.5, 1.0, 1.5, 1.99, 2.0 - 1e-8] {
+        for eps in [1e-12, 1e-4, 0.2, 1.0, 3.0] {
+            let mut s = cgmy_cutoff_spec(y, eps);
+            s.process.c = if y > 1.9 { 0.2 * (2.0 - y) } else { 0.2 };
+            s.process.m = 7.0;
+            let got = checked(&s).unwrap().small_jump_diffusion_variance;
+            let expected = oracle(y, eps, s.process.c);
+            assert!(
+                (got / expected - 1.0).abs() < 8e-13,
+                "Y={y} eps={eps}: {got} vs {expected}"
+            );
+            if y == 0.5 && eps == 3.0 {
+                assert!((got / 0.025423638497708317 - 1.0).abs() < 1e-13);
+            }
+        }
+    }
+}
+
+#[test]
+fn cgmy_large_cutoff_preserves_all_parameter_and_boundary_jets() {
+    use ql_levy::try_evaluate_cgmy_fractional_fft_and_pide_with_jets as checked;
+    type D = Dual2<5>; // epsilon, Y, C, G, M
+    let mut s = cgmy_cutoff_spec(D::variable(0.5, 1), D::variable(3.0, 0));
+    s.process.c = D::variable(0.2, 2);
+    s.process.g = D::variable(5.0, 3);
+    s.process.m = D::variable(7.0, 4);
+    let got = checked(&s).unwrap().small_jump_diffusion_variance;
+    // Independent Simpson after z=u², with log moments for Y derivatives.
+    let mut expected = D::zero();
+    let n = 32768;
+    let end = 3.0_f64.sqrt();
+    for i in 1..=n {
+        let u = end * i as f64 / n as f64;
+        let z = u * u;
+        let value = s.process.c
+            * D::from_value(z).pow(D::one() - s.process.y)
+            * ((-s.process.g * z).exp() + (-s.process.m * z).exp())
+            * (2.0 * u);
+        expected += value
+            * if i == n {
+                1.0
+            } else if i % 2 == 0 {
+                2.0
+            } else {
+                4.0
+            };
+    }
+    expected *= D::from_value(end / (3.0 * n as f64));
+    for i in 1..5 {
+        assert!(
+            (got.d1[i] - expected.d1[i]).abs() < 2e-11,
+            "{got:?} vs {expected:?}"
+        );
+        for j in 1..5 {
+            assert!((got.d2[i][j] - expected.d2[i][j]).abs() < 2e-10);
+        }
+    }
+    let boundary = s.process.c
+        * s.small_jump_cutoff_eps.pow(D::one() - s.process.y)
+        * ((-s.process.g * s.small_jump_cutoff_eps).exp()
+            + (-s.process.m * s.small_jump_cutoff_eps).exp());
+    assert!((got.d1[0] - boundary.val).abs() < 2e-15);
+    for i in 0..5 {
+        assert!((got.d2[0][i] - boundary.d1[i]).abs() < 2e-14);
+    }
+    let mut first = cgmy_cutoff_spec(Dual::<1>::variable(0.5, 0), Dual::from_value(3.0));
+    first.process.c = Dual::from_value(0.2);
+    first.process.m = Dual::from_value(7.0);
+    assert!(
+        (checked(&first).unwrap().small_jump_diffusion_variance.d[0] - got.d1[1]).abs() < 1e-14
+    );
+}
+
+#[test]
+fn cgmy_large_tempering_gamma_switch_matches_elementary_value_and_jets() {
+    use ql_levy::try_evaluate_cgmy_fractional_fft_and_pide_with_jets as checked;
+    type D = Dual2<2>;
+    for y in [0.5, 1.0, 1.5] {
+        for a in [39.99999 / 3.0, 40.00001 / 3.0, 100.0, 10000.0] {
+            let mut s = cgmy_cutoff_spec(D::from_value(y), D::variable(3.0, 0));
+            s.process.g = D::variable(a, 1);
+            s.process.m = s.process.g + 2.0;
+            let got = checked(&s).unwrap().small_jump_diffusion_variance;
+            let integral = |a: D| {
+                let eps = s.small_jump_cutoff_eps;
+                if y == 1.0 {
+                    (D::one() - (-a * eps).exp()) / a
+                } else {
+                    let erf = (a * eps * 2.0).sqrt().norm_cdf() * 2.0 - 1.0;
+                    let half_gamma = erf * std::f64::consts::PI.sqrt() / a.sqrt();
+                    if y == 1.5 {
+                        half_gamma
+                    } else {
+                        (half_gamma * 0.5 - eps.sqrt() * (-a * eps).exp()) / a
+                    }
+                }
+            };
+            let exact = s.process.c * (integral(s.process.g) + integral(s.process.m));
+            assert!((got.val / exact.val - 1.0).abs() < 2e-14);
+            for i in 0..2 {
+                assert!((got.d1[i] - exact.d1[i]).abs() < 1e-14);
+                for j in 0..2 {
+                    assert!((got.d2[i][j] - exact.d2[i][j]).abs() < 1e-13);
+                }
+            }
+            if a > 40.0 / 3.0 && a < 100.0 {
+                assert!((got.d1[0] / exact.d1[0] - 1.0).abs() < 1e-13);
+            }
+        }
+    }
+}
+
+#[test]
+fn merton_zero_variance_retains_fixed_forward_atm_right_vega() {
+    type D = Dual2<2>;
+    for kind in [OptionType::Call, OptionType::Put] {
+        for (r, q, t) in [(0.0, 0.0, 1.0), (0.03, 0.01, 2.0), (-0.02, 0.03, 0.25)] {
+            let time = D::variable(t, 1);
+            let strike = D::from_value(100.0) * (time * (r - q)).exp();
+            let m = MertonJumpDiffusion {
+                sigma: D::variable(0.0, 0),
+                lambda_j: D::zero(),
+                mu_j: D::zero(),
+                delta_j: D::zero(),
+            };
+            let got = m
+                .try_merton_series_price(
+                    D::from_value(100.0),
+                    strike,
+                    D::from_value(r),
+                    D::from_value(q),
+                    time,
+                    kind,
+                    40,
+                )
+                .unwrap();
+            let vega = 100.0 * (-q * t).exp() * (t / std::f64::consts::TAU).sqrt();
+            assert!(got.val.abs() < 2e-14);
+            assert!((got.d1[0] - vega).abs() < 1e-13);
+            assert_eq!(got.d2[0][0], 0.0);
+            assert!((got.d2[0][1] - vega * (0.5 / t - q)).abs() < 1e-13);
+            let scalar = MertonJumpDiffusion {
+                sigma: 1e-5,
+                lambda_j: 0.0,
+                mu_j: 0.0,
+                delta_j: 0.0,
+            };
+            let up = scalar.merton_series_price(100.0, strike.val, r, q, t, kind, 40);
+            assert!((up / 1e-5 - vega).abs() < 3e-9);
+            assert!(
+                m.try_merton_series_price(
+                    D::from_value(100.0),
+                    strike,
+                    D::from_value(r),
+                    D::from_value(q),
+                    time,
+                    kind,
+                    1
+                )
+                .is_err()
+            );
+        }
+        let m = MertonJumpDiffusion {
+            sigma: Dual::<1>::variable(0.0, 0),
+            lambda_j: Dual::zero(),
+            mu_j: Dual::zero(),
+            delta_j: Dual::zero(),
+        };
+        let got = m.merton_series_price(
+            Dual::from_value(100.0),
+            Dual::from_value(100.0),
+            Dual::zero(),
+            Dual::zero(),
+            Dual::one(),
+            kind,
+            40,
+        );
+        assert!((got.d[0] - 39.894228040143275).abs() < 1e-13);
+        for (spot, t) in [(90.0, 1.0), (110.0, 1.0), (100.0, 0.0)] {
+            assert_eq!(
+                m.merton_series_price(
+                    Dual::from_value(spot),
+                    Dual::from_value(100.0),
+                    Dual::zero(),
+                    Dual::zero(),
+                    Dual::from_value(t),
+                    kind,
+                    40
+                )
+                .d[0],
+                0.0
+            );
+        }
+    }
+}
+
+#[test]
+fn merton_atm_right_vega_does_not_erase_poisson_intensity_jets() {
+    type D = Dual2<2>;
+    for kind in [OptionType::Call, OptionType::Put] {
+        // Unit jump stock moment keeps every component forward ATM while
+        // intensity changes; the mixed sigma/lambda derivative exists here.
+        for lambda in [0.0, 0.3] {
+            let m = MertonJumpDiffusion {
+                sigma: D::variable(0.0, 0),
+                lambda_j: D::variable(lambda, 1),
+                mu_j: D::from_value(-0.02),
+                delta_j: D::from_value(0.2),
+            };
+            let got = m.merton_series_price(
+                D::from_value(100.0),
+                D::from_value(100.0),
+                D::zero(),
+                D::zero(),
+                D::one(),
+                kind,
+                80,
+            );
+            let vega = (-lambda).exp() * 100.0 / std::f64::consts::TAU.sqrt();
+            assert!((got.d1[0] - vega).abs() < 1e-13);
+            assert!((got.d2[0][1] + vega).abs() < 1e-13);
+            if lambda == 0.0 {
+                let c1 = black_scholes_price(100.0, 100.0, 0.2, 1.0, 0.0, 0.0, kind.is_call());
+                let c2 = black_scholes_price(
+                    100.0,
+                    100.0,
+                    0.2 * 2.0_f64.sqrt(),
+                    1.0,
+                    0.0,
+                    0.0,
+                    kind.is_call(),
+                );
+                assert!((got.d1[1] - c1).abs() < 2e-14);
+                assert!((got.d2[1][1] - c2 + 2.0 * c1).abs() < 3e-14);
+            }
+        }
+        let m = MertonJumpDiffusion {
+            sigma: D::variable(0.0, 0),
+            lambda_j: D::variable(0.0, 1),
+            mu_j: D::zero(),
+            delta_j: D::zero(),
+        };
+        let got = m.merton_series_price(
+            D::from_value(100.0),
+            D::from_value(100.0),
+            D::zero(),
+            D::zero(),
+            D::one(),
+            kind,
+            40,
+        );
+        assert!((got.d1[0] - 39.894228040143275).abs() < 1e-13);
+        assert_eq!(got.d1[1], 0.0);
+        assert!(got.d2[0][1].abs() < 1e-13);
+        assert_eq!(got.d2[1][1], 0.0);
+    }
+}

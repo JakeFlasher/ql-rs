@@ -1186,4 +1186,90 @@ fn w7_risk_snapshot_binds_typed_book_validates_atomically_and_labels_units() {
     assert!(desk.convertible_predeal_snapshot().is_none());
     desk.set_scenario(ScenarioKind::RatesPlus50Bp);
     assert!(desk.convertible_desk_snapshot().is_none());
+    desk.set_scenario(ScenarioKind::Normal);
+    let configs = [margin_xva.clone()];
+    let terms = [margin.clone()];
+    let ids: Vec<_> = (0..8).map(|i| format!("credit-{i}")).collect();
+    let scenes: Vec<_> = (0..8)
+        .map(|i| ConvertibleCreditStressScenario {
+            scenario_id: &ids[i],
+            toggle_mask: i as u8,
+            observation_times: &[],
+            netting_configs: &configs,
+            margin_terms: &terms,
+            credit_drivers: &[],
+            step_downs: &[],
+        })
+        .collect();
+    let credit_universe =
+        prepare_convertible_credit_stress_universe(&[margin_trades.clone()], &scenes).unwrap();
+    let requests: Vec<_> = (0..8)
+        .map(|_| {
+            vec![ConvertibleGreekPreparationOrder3 {
+                first_order: ConvertibleGreekPreparation {
+                    equity_id: "e",
+                    issuer_id: "i",
+                    scope: ConvertibleGreekScope::FrozenSurrogatePathLaw,
+                    responses: &[],
+                },
+                settlement_cash: &[],
+            }]
+        })
+        .collect();
+    let credit_cache =
+        prepare_convertible_credit_stress_cache(&credit_universe, &requests).unwrap();
+    let stress = evaluate_convertible_credit_stress_attribution(&credit_cache, &[]).unwrap();
+    let wrapped = attached
+        .clone()
+        .with_netting_set_margin_risk(stress.bases[0].clone())
+        .unwrap();
+    let mut fresh = DeskWorkstation::new();
+    fresh.base_market = desk.base_market.clone();
+    let credit = ql_terminal::ConvertibleCreditStressDeskSnapshot {
+        market_binding: fresh.base_market.clone(),
+        desks: vec![wrapped],
+        stress: Arc::new(stress),
+        compression: None,
+    };
+    fresh
+        .try_install_convertible_credit_stress_snapshot(credit.clone())
+        .unwrap();
+    assert_eq!(fresh.convertible_credit_stress_snapshot(), Some(&credit));
+    assert!(
+        credit
+            .credit_stress_rows()
+            .iter()
+            .any(|(k, _)| k.contains("spot gamma"))
+    );
+    for corruption in 0..5 {
+        let mut bad = credit.clone();
+        match corruption {
+            0 => bad.market_binding.eq_spot += 1.0,
+            1 => Arc::make_mut(&mut bad.stress).scenarios[0].toggle_mask = 1,
+            2 => {
+                Arc::make_mut(&mut bad.stress).scenarios[0]
+                    .proposed
+                    .clean_value += 1.0
+            }
+            3 => {
+                Arc::make_mut(&mut bad.stress).scenarios[0].proposed_profiles[0]
+                    .expected_capital
+                    .pop();
+            }
+            _ => {
+                Arc::make_mut(&mut bad.stress).attributions[0]
+                    .incremental
+                    .kva += 1.0
+            }
+        }
+        assert!(
+            fresh
+                .try_install_convertible_credit_stress_snapshot(bad)
+                .is_err()
+        );
+        assert_eq!(fresh.convertible_credit_stress_snapshot(), Some(&credit));
+    }
+    fresh.step_tick();
+    assert!(fresh.convertible_credit_stress_snapshot().is_none());
+    fresh.clear_convertible_credit_stress_snapshot();
 }

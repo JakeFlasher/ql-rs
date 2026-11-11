@@ -556,7 +556,9 @@ fn exchange_calendars_close_makeup_weekends_but_raw_calendars_remain_configurabl
                 "{date:?}"
             );
         }
-        let raw = ChinaExchangeCalendar::from_version(calendar.version.clone()).unwrap();
+        let mut raw_version = calendar.version.clone();
+        raw_version.id = "raw-2024".into();
+        let raw = ChinaExchangeCalendar::from_version(raw_version).unwrap();
         assert!(raw.is_business_day(d(10, 12)).unwrap());
         let custom =
             ChinaExchangeCalendar::from_released_snapshot(calendar.version, &[], &[d(10, 12)])
@@ -2021,4 +2023,31 @@ fn w9_f12_every_supplied_result_is_bound_to_the_contract() {
     afv.diagnostics.event_state_version = c.state.event_version.clone();
     assert!(case.evaluate(&c, Some(&tf), Some(&afv)).passed);
     assert!(!case.evaluate(&c, None, None).passed);
+}
+
+#[test]
+fn w10_r2_f11_released_exchange_metadata_reconstructs_session_mask() {
+    for released in [
+        ChinaExchangeCalendar::sse_2024().unwrap(),
+        ChinaExchangeCalendar::szse_2024().unwrap(),
+    ] {
+        let rebuilt = ChinaExchangeCalendar::from_version(released.version.clone()).unwrap();
+        for day in 0..366 {
+            let date = d(1, 1).add_days(day);
+            assert_eq!(
+                released.is_business_day(date).unwrap(),
+                rebuilt.is_business_day(date).unwrap(),
+                "{date:?}"
+            );
+        }
+        assert_eq!(rebuilt.advance_business_days(d(2, 2), 1).unwrap(), d(2, 5));
+        let mut raw = released.version;
+        raw.id = "raw-2024".into();
+        assert!(
+            ChinaExchangeCalendar::from_version(raw)
+                .unwrap()
+                .is_business_day(d(10, 12))
+                .unwrap()
+        );
+    }
 }

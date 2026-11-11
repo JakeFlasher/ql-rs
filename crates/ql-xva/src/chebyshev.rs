@@ -437,6 +437,88 @@ pub struct ChebyshevJet3D {
     pub hessian_upper: [f64; 6],
 }
 
+/// Third spatial jet; symmetric entries use xx,xz,xy,zz,zy,yy and
+/// xxx,xxz,xxy,xzz,xzy,xyy,zzz,zzy,zyy,yyy order.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ChebyshevJet3DOrder3 {
+    pub value: f64,
+    pub gradient: [f64; 3],
+    pub hessian_upper: [f64; 6],
+    pub third_upper: [f64; 10],
+}
+
+const JET3_MULTI: [[usize; 3]; 20] = [
+    [0, 0, 0],
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+    [2, 0, 0],
+    [1, 1, 0],
+    [1, 0, 1],
+    [0, 2, 0],
+    [0, 1, 1],
+    [0, 0, 2],
+    [3, 0, 0],
+    [2, 1, 0],
+    [2, 0, 1],
+    [1, 2, 0],
+    [1, 1, 1],
+    [1, 0, 2],
+    [0, 3, 0],
+    [0, 2, 1],
+    [0, 1, 2],
+    [0, 0, 3],
+];
+const JET3_LOWER: [[usize; 20]; 3] = {
+    let mut out = [[0; 20]; 3];
+    let mut d = 0;
+    while d < 3 {
+        let mut i = 0;
+        while i < 20 {
+            if JET3_MULTI[i][d] > 0 {
+                let mut a = JET3_MULTI[i];
+                a[d] -= 1;
+                let mut j = 0;
+                while j < i {
+                    if a[0] == JET3_MULTI[j][0]
+                        && a[1] == JET3_MULTI[j][1]
+                        && a[2] == JET3_MULTI[j][2]
+                    {
+                        out[d][i] = j;
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        d += 1;
+    }
+    out
+};
+fn clenshaw_jet3(
+    n: usize,
+    u: f64,
+    scale: f64,
+    axis: usize,
+    c: impl Fn(usize) -> [f64; 20],
+) -> [f64; 20] {
+    let mut b1 = [0.0; 20];
+    let mut b2 = b1;
+    for k in (0..=n).rev() {
+        let mut b0 = c(k);
+        let m = if k == 0 { 1.0 } else { 2.0 };
+        for i in 0..20 {
+            b0[i] += m * u * b1[i] - b2[i];
+            if JET3_MULTI[i][axis] != 0 {
+                b0[i] += (m * JET3_MULTI[i][axis] as f64 * b1[JET3_LOWER[axis][i]]) * scale;
+            }
+        }
+        b2 = b1;
+        b1 = b0;
+    }
+    b1
+}
+
 fn clenshaw_jet(
     degree: usize,
     u: f64,
@@ -774,6 +856,46 @@ impl ChebyshevTensor3D {
                 })
             })
         })
+    }
+
+    /// Full-weight nested Clenshaw with twenty channels and no query allocations.
+    pub fn eval_jet3_clenshaw(&self, coordinates: [f64; 3]) -> ChebyshevJet3DOrder3 {
+        let v = if !self.contains(coordinates[0], coordinates[1], coordinates[2]) {
+            [f64::NAN; 20]
+        } else {
+            let scale: [f64; 3] = std::array::from_fn(|d| {
+                if self.degrees[d] == 0 {
+                    0.0
+                } else {
+                    2.0 / (self.bounds[d].1 - self.bounds[d].0)
+                }
+            });
+            let u: [f64; 3] = std::array::from_fn(|d| {
+                if self.degrees[d] == 0 {
+                    0.0
+                } else {
+                    2.0 * ((coordinates[d] - self.bounds[d].0)
+                        / (self.bounds[d].1 - self.bounds[d].0))
+                        - 1.0
+                }
+            });
+            let [nx, nz, ny] = self.degrees;
+            clenshaw_jet3(nx, u[0], scale[0], 0, |i| {
+                clenshaw_jet3(nz, u[1], scale[1], 1, |j| {
+                    clenshaw_jet3(ny, u[2], scale[2], 2, |k| {
+                        let mut c = [0.0; 20];
+                        c[0] = self.coefficients[(i * (nz + 1) + j) * (ny + 1) + k];
+                        c
+                    })
+                })
+            })
+        };
+        ChebyshevJet3DOrder3 {
+            value: v[0],
+            gradient: std::array::from_fn(|i| v[1 + i]),
+            hessian_upper: std::array::from_fn(|i| v[4 + i]),
+            third_upper: std::array::from_fn(|i| v[10 + i]),
+        }
     }
 
     /// Degree-zero axes have zero interpolation derivatives, not inferred model Greeks.

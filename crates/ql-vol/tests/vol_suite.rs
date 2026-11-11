@@ -379,3 +379,72 @@ fn bachelier_zero_volatility_retains_fixed_atm_right_vega() {
         }
     }
 }
+
+#[test]
+fn normal_iv_zero_price_preserves_fixed_atm_right_and_time_mixed_jets() {
+    type D = Dual2<2>;
+    for call in [true, false] {
+        for t in [0.25_f64, 1.0, 2.0] {
+            let got = implied_normal_vol(
+                D::from_value(100.0),
+                D::from_value(100.0),
+                D::variable(t, 1),
+                D::variable(0.0, 0),
+                call,
+            )
+            .unwrap();
+            let slope = (std::f64::consts::TAU / t).sqrt();
+            assert_eq!(got.val, 0.0);
+            assert!((got.d1[0] - slope).abs() < 1e-15);
+            assert_eq!(got.d1[1], 0.0);
+            assert_eq!(got.d2[0][0], 0.0);
+            assert!((got.d2[0][1] + slope / (2.0 * t)).abs() < 2e-15);
+            let first = implied_normal_vol(
+                Dual::from_value(100.0),
+                Dual::from_value(100.0),
+                Dual::from_value(t),
+                Dual::<1>::variable(0.0, 0),
+                call,
+            )
+            .unwrap();
+            assert!((first.d[0] - slope).abs() < 1e-15);
+            for p in [1e-8, 1e-6] {
+                assert!(
+                    (implied_normal_vol(100.0, 100.0, t, p, call).unwrap() / p - slope).abs()
+                        < 1e-14
+                );
+            }
+        }
+        for f in [90.0_f64, 110.0] {
+            let intrinsic = if call {
+                (f - 100.0).max(0.0)
+            } else {
+                (100.0 - f).max(0.0)
+            };
+            let iv = implied_normal_vol(
+                D::from_value(f),
+                D::from_value(100.0),
+                D::one(),
+                D::variable(intrinsic, 0),
+                call,
+            )
+            .unwrap();
+            assert_eq!(iv.d1[0], 0.0);
+        }
+        for (f, k, t, p) in [
+            (100.0, 100.0, -1.0, 0.0),
+            (100.0, 100.0, 1.0, -1.0),
+            (f64::NAN, 100.0, 1.0, 0.0),
+        ] {
+            assert!(implied_normal_vol(f, k, t, p, call).is_err());
+        }
+        let zero_time = implied_normal_vol(
+            D::from_value(100.0),
+            D::from_value(100.0),
+            D::zero(),
+            D::variable(0.0, 0),
+            call,
+        );
+        assert!(zero_time.is_err() || zero_time.unwrap().d1[0] == 0.0);
+    }
+}

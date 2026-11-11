@@ -640,3 +640,113 @@ fn w9_checked_im_tiny_jets_nullspace_and_nonfinite_lanes() {
     invalid.d2[0][0] = f64::NAN;
     assert!(one.evaluate_netted(&[invalid]).is_err());
 }
+
+#[test]
+fn w10_checked_im_compensates_all_lanes_and_balances_concentration() {
+    use ql_ad::{Dual, Dual2};
+    use ql_xva::*;
+    let model = CheckedSensitivityImModel::new(
+        (0..3)
+            .map(|i| SensitivityImFactor {
+                id: i.to_string(),
+                risk_weight: 1.0,
+                concentration_threshold: None,
+            })
+            .collect(),
+        &vec![vec![1.0; 3]; 3],
+    )
+    .unwrap();
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let v = order.map(|i| [1e16, 1.0, -1e16][i]);
+        let r = model.evaluate_netted(&v).unwrap();
+        assert!((r.margin - 1.0).abs() < 4e-16);
+        assert_eq!(r.status, SensitivityImStatus::Smooth);
+        let r = model
+            .evaluate_netted(&v.map(|x| Dual::<1> { val: x, d: [x] }))
+            .unwrap();
+        assert_eq!(r.margin.d, [1.0]);
+        let r = model
+            .evaluate_netted(&v.map(|x| Dual2::<1> {
+                val: x,
+                d1: [x],
+                d2: [[x]],
+            }))
+            .unwrap();
+        assert_eq!(r.margin.d1, [1.0]);
+        assert_eq!(r.margin.d2, [[1.0]]);
+        let r = model
+            .evaluate(&v.map(|x| {
+                (
+                    "0",
+                    Dual2::<1> {
+                        val: x,
+                        d1: [x],
+                        d2: [[x]],
+                    },
+                )
+            }))
+            .unwrap();
+        assert_eq!(r.margin.val, 1.0);
+        assert_eq!(r.margin.d2, [[1.0]]);
+    }
+    for (s, t, rw, first, second) in [
+        (1e250, 1.0, 1e-200, 1e250, 1e250),
+        (1e-100, 1e-300, 1e200, 1e-100, 1e-100),
+        (1e100, 1e-300, 1e-200, 1e100, 1e100),
+    ] {
+        let m = CheckedSensitivityImModel::new(
+            vec![SensitivityImFactor {
+                id: "x".into(),
+                risk_weight: rw,
+                concentration_threshold: Some(t),
+            }],
+            &[vec![1.0]],
+        )
+        .unwrap();
+        let r = m
+            .evaluate_netted(&[Dual2::<1> {
+                val: s,
+                d1: [first],
+                d2: [[second]],
+            }])
+            .unwrap()
+            .margin;
+        let exact = 10.0_f64.powf(1.5 * s.log10() - 0.5 * t.log10() + rw.log10());
+        assert!((r.val / exact - 1.0).abs() < 1e-13);
+        assert!((r.d1[0] / exact - 1.5).abs() < 1e-13);
+        assert!((r.d2[0][0] / exact - 2.25).abs() < 1e-13);
+    }
+    let m = CheckedSensitivityImModel::new(
+        vec![SensitivityImFactor {
+            id: "x".into(),
+            risk_weight: 1.0,
+            concentration_threshold: Some(1.0),
+        }],
+        &[vec![1.0]],
+    )
+    .unwrap();
+    assert!(m.evaluate_netted(&[1e250]).is_err());
+    let m = CheckedSensitivityImModel::new(
+        ["a", "b"]
+            .into_iter()
+            .map(|id| SensitivityImFactor {
+                id: id.into(),
+                risk_weight: 1e-200,
+                concentration_threshold: Some(1.0),
+            })
+            .collect(),
+        &[vec![1.0, 1.0], vec![1.0, 1.0]],
+    )
+    .unwrap();
+    let directional = m
+        .directional_derivative_at_nullspace(&[1e250, -1e250], &[1e250, 0.0])
+        .unwrap();
+    assert!((directional / 1e175 - 1.5).abs() < 1e-14);
+}

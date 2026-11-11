@@ -78,10 +78,10 @@ fn inlined_catalog_workloads_have_finite_ad_fd_partials() {
 fn all_benchmark_suites_have_numerical_parity() {
     let rows = ql_benches::run_all_benchmark_suites_with_config(0, 1);
     assert!(!rows.is_empty());
-    assert_eq!(rows.len(), 158);
+    assert_eq!(rows.len(), 159);
     assert_eq!(
         rows.last().unwrap().id,
-        "158_ccb_batch_predeal_xva_greeks_and_hedge_sizing"
+        "159_ccb_third_order_im_gamma_and_downgrade_csa_xva"
     );
     for row in rows {
         assert!(row.parity_ok, "{} parity flag is false", row.id);
@@ -145,4 +145,23 @@ fn predeal_primary_scale_five_timing() {
     let row = ql_benches::benchmark_ccb_batch_predeal_xva_greeks_and_hedge_sizing(5);
     assert!(row.parity_ok);
     eprintln!("158 primary matched warm speedup: {}", row.speedup);
+}
+
+#[test]
+fn third_order_im_gamma_and_downgrade_csa_have_full_vector_parity() {
+    let row = ql_benches::harness::with_config_override(0, 1, || {
+        ql_benches::benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva(1)
+    });
+    assert_eq!(row.id, "159_ccb_third_order_im_gamma_and_downgrade_csa_xva");
+    assert_eq!(row.category, "8");
+    assert!(row.parity_ok && row.max_abs_diff <= 1e-10);
+}
+#[test]
+#[ignore = "release timing only; does not publish"]
+fn third_order_downgrade_primary_scale_five_timing() {
+    for scale in [1, 5] {
+        let row = ql_benches::benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva(scale);
+        assert!(row.parity_ok);
+        eprintln!("159 scale {scale}: {}x", row.speedup);
+    }
 }

@@ -89,6 +89,53 @@ impl<T: Real> CgmyProcess<T> {
         Self::gamma_lanczos(T::from_f64(2.0) - self.y) / (self.y * (self.y - 1.0))
     }
 
+    // C * integral_0^eps z^(p-1) exp(-a*z) dz, p=2-Y in (0,2).
+    fn small_jump_integral(&self, a: T, eps: T, factor: T) -> Result<T, crate::QlError> {
+        let p = T::from_f64(2.0) - self.y;
+        let x = a * eps;
+        if !x.val().is_finite() {
+            return Err(crate::QlError::InvalidArgument(
+                "unrepresentable CGMY tempering scale",
+            ));
+        }
+        if x.val() <= 40.0 {
+            // Positive lower incomplete-gamma series; unlike exp(-a*z)
+            // quadrature it resolves both Y->2 and the tempering boundary layer.
+            let mut term = T::one();
+            let mut sum = term;
+            for n in 1..=256 {
+                term *= x / (p + n as f64);
+                sum += term;
+                // Extra terms retain parameter jets even at tiny primal x.
+                if n >= 8 && term.val() <= 1e-17 * sum.val() {
+                    return Ok(factor * (-x).exp() * sum);
+                }
+            }
+        } else {
+            // Upper-gamma continued fraction, subtracted from the complete
+            // integral. Retain the exponentially small cutoff derivatives.
+            let fraction = |depth| {
+                let mut tail = T::zero();
+                for n in (1..=depth).rev() {
+                    tail = (p - n as f64) * n as f64 / (x + (2 * n + 1) as f64 - p + tail);
+                }
+                T::one() / (x + 1.0 - p + tail)
+            };
+            let mut previous = fraction(16);
+            for depth in [32, 64, 128, 256] {
+                let next = fraction(depth);
+                if (next.val() - previous.val()).abs() <= 2e-16 * next.val().abs() {
+                    let full = self.c * (-p * a.ln()).exp() * Self::gamma_lanczos(p);
+                    return Ok(full - factor * p * (-x).exp() * next);
+                }
+                previous = next;
+            }
+        }
+        Err(crate::QlError::InvalidArgument(
+            "CGMY small-jump integral did not converge",
+        ))
+    }
+
     // (exp((Y-1) z)-1)/(Y-1), including its parameter derivatives at Y=1.
     // Used only for |Y-1| < 1e-3; z is a real or complex logarithm.
     fn expm1_over_y_minus_one(&self, re: T, im: T) -> (T, T) {
@@ -306,7 +353,6 @@ pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
         .zip(cos.iter())
         .map(|(a, b)| (*a - *b).abs())
         .fold(T::zero(), |a, b| a.max_val(b));
-    let mut sj = T::zero();
     let eps = s.small_jump_cutoff_eps;
     let c_eps_factor = p.c * eps.pow(two_m_y) / two_m_y;
     // A positive jump intensity has strictly positive small-jump variance.
@@ -316,13 +362,8 @@ pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
             "unrepresentable CGMY small-jump variance",
         ));
     }
-    for i in 0..8 {
-        let x = GL8_NODES[i];
-        let w = GL8_WEIGHTS[i];
-        let u = T::from_f64((x + 1.0) * 0.5);
-        let z = eps * u.pow(T::one() / two_m_y);
-        sj += c_eps_factor * ((-p.g * z).exp() + (-p.m * z).exp()) * (0.5 * w);
-    }
+    let sj = p.small_jump_integral(p.g, eps, c_eps_factor)?
+        + p.small_jump_integral(p.m, eps, c_eps_factor)?;
     let atm = s.spot;
     // Compensated two-sided non-local PIDE jump generator on a smooth
     // Black--Scholes call profile.

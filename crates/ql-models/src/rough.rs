@@ -555,9 +555,15 @@ pub fn evaluate_gatheral_rosenbaum_joint_spx_vix_qrh<T: Real>(
     let v0 = (p.a * zb * zb + p.c).max_val(T::from_f64(1e-8));
     let h = p.hurst.clamp(0.02, 0.49);
     let gh = T::from_f64(libm::tgamma(h + 0.5));
-    let varz = p.nu * p.nu * v0 * s.expiry.powf(2.0 * h) / (T::from_f64(2.0 * h) * gh * gh)
-        * (T::one() - (-T::from_f64(2.0) * p.lambda * s.expiry).exp())
-        / (T::from_f64(2.0) * p.lambda * s.expiry).max_val(T::from_f64(1e-12));
+    // At zero expiry the state is deterministic; fractional time derivatives
+    // are not identified there. Do not manufacture NaNs in unrelated lanes.
+    let t_h = if s.expiry.val() == 0.0 {
+        T::zero()
+    } else {
+        s.expiry.powf(h)
+    };
+    let varz = p.nu * p.nu * v0 * t_h * t_h / (T::from_f64(2.0 * h) * gh * gh)
+        * crate::short_rate::decay_integral_ratio(T::from_f64(2.0) * p.lambda * s.expiry);
     let muz = p.z0 * (-p.lambda * s.expiry).exp();
     let nodes = [
         -4.512_745_863_399_783,
@@ -603,7 +609,7 @@ pub fn evaluate_gatheral_rosenbaum_joint_spx_vix_qrh<T: Real>(
     }
     let call = (-s.rate * s.expiry).exp() * call_sum;
     let vf_safe = vf.max_val(T::from_f64(1e-8));
-    let zshock = p.nu * v0.sqrt() * s.expiry.powf(h);
+    let zshock = p.nu * v0.sqrt() * t_h;
     let asym = T::from_f64(4.0) * p.a * p.b * zshock;
     let eta_h = p.nu * t_safe.powf(h - 0.5) / gh;
     GatheralRosenbaumJointSpxVixQrhReport {
