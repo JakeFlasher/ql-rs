@@ -4,13 +4,25 @@ use ql_curves::YieldTermStructure;
 use ql_math::MathError;
 
 fn zcb_option_from_factors<T: Real>(pe: T, pm: T, strike: T, sigma_p: T, is_call: bool) -> T {
-    if sigma_p.val().abs() < 1e-14 {
-        let intrinsic = pm - strike * pe;
-        return if is_call {
-            intrinsic.max_val(T::zero())
+    if sigma_p.val() <= 0.0 {
+        let intrinsic = if is_call {
+            pm - strike * pe
         } else {
-            (-intrinsic).max_val(T::zero())
+            strike * pe - pm
         };
+        if intrinsic.val() != 0.0 {
+            return intrinsic.max_val(T::zero());
+        }
+        // 1^NaN = 1: zero primal correction, NaN only on moving moneyness
+        // jets. Real equality compares primals, not derivative lanes.
+        let kink = (T::one() + intrinsic).powf(f64::NAN) - T::one();
+        if sigma_p.val() == 0.0 {
+            // Fixed-ATM right-volatility jet, including mixed factor risk.
+            return pm * (sigma_p - sigma_p * sigma_p * sigma_p / 24.0)
+                / std::f64::consts::TAU.sqrt()
+                + kink;
+        }
+        return kink;
     }
     let h = ((pm / (pe * strike)).ln() + T::from_f64(0.5) * sigma_p * sigma_p) / sigma_p;
     if is_call {

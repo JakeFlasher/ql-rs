@@ -474,6 +474,16 @@ fn resolve_contract_inner(
         });
     }
     let mut corporate_actions = spec.spec.corporate_actions.iter().collect::<Vec<_>>();
+    if let Some(hist) = historical {
+        for action in hist.corporate_actions {
+            if matches!(action, CorporateAction::PartialRedemption { .. })
+                && action.date() <= valuation_date
+                && !corporate_actions.contains(&action)
+            {
+                corporate_actions.push(action);
+            }
+        }
+    }
     corporate_actions.sort_by(|left, right| {
         left.date()
             .cmp(&right.date())
@@ -481,8 +491,20 @@ fn resolve_contract_inner(
             .then(left.source_id().cmp(right.source_id()))
     });
     for action in corporate_actions {
-        let date = calendar.adjust(action.date(), BusinessDayConvention::Following)?;
+        let date = if matches!(action, CorporateAction::PartialRedemption { .. })
+            && action.date() <= valuation_date
+        {
+            action.date()
+        } else {
+            calendar.adjust(action.date(), BusinessDayConvention::Following)?
+        };
         let (phase, priority, cash_amount, kind) = match action {
+            CorporateAction::PartialRedemption { .. } if action.date() <= valuation_date => (
+                EventPhase::Cashflow,
+                EventPriority(120),
+                0.0,
+                EventKind::CorporateAction(action.clone()),
+            ),
             CorporateAction::PartialRedemption { fraction, .. } => (
                 EventPhase::Cashflow,
                 EventPriority(120),
@@ -1080,13 +1102,45 @@ pub(crate) fn conversion_entitlement(
         ds.push(if inverse { n } else { d });
         Ok(())
     };
+    let hist_fracs: Vec<_> = c
+        .event_book
+        .events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::CorporateAction(CorporateAction::PartialRedemption {
+                effective_date,
+                fraction,
+                ..
+            }) if *effective_date <= c.valuation_date => Some(*fraction),
+            _ => None,
+        })
+        .collect();
+    let replayed = hist_fracs
+        .iter()
+        .fold(spec.face_per_unit, |p, f| p * (1.0 - f));
+    let exact_history =
+        !hist_fracs.is_empty() && replayed.to_bits() == c.state.outstanding_principal.to_bits();
     factor(units, false)?;
-    factor(c.state.outstanding_principal, false)?;
+    factor(
+        if exact_history {
+            spec.face_per_unit
+        } else {
+            c.state.outstanding_principal
+        },
+        false,
+    )?;
     factor(strike, true)?;
     if !nominal {
         factor(spec.conversion.initial_ratio, false)?;
         factor(spec.conversion.initial_price, false)?;
         factor(spec.face_per_unit, true)?;
+    }
+    if exact_history {
+        for fraction in hist_fracs {
+            let (n, d) = decimal_ratio(fraction).ok_or_else(error)?;
+            ns.push(d.checked_sub(n).ok_or_else(error)?);
+            ds.push(d);
+        }
     }
     // Partial redemption fractions are contractual decimals, not rounded
     // products of the outstanding principal. Strike already includes all

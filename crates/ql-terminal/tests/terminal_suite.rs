@@ -1273,3 +1273,73 @@ fn w7_risk_snapshot_binds_typed_book_validates_atomically_and_labels_units() {
     assert!(fresh.convertible_credit_stress_snapshot().is_none());
     fresh.clear_convertible_credit_stress_snapshot();
 }
+
+#[test]
+fn w12_checked_fields_and_cross_factor_installation_are_atomic() {
+    use ql_terminal::{ConvertibleCrossFactorStressDeskSnapshot, ConvertibleDeskSnapshot};
+    let mut desk = DeskWorkstation::new();
+    let base = ConvertibleDeskSnapshot::try_from_book_cash(
+        desk.base_market.ref_date,
+        ScenarioKind::Normal,
+        "hybrid",
+        "cross-factor",
+        ccb::Currency::Cny,
+        100.0,
+        0.0,
+        200.0,
+        10.0,
+        2.0,
+        0.0,
+    )
+    .unwrap();
+    desk.try_install_convertible_desk_snapshot(base.clone())
+        .unwrap();
+    for field in 0..8 {
+        let mut bad = base.clone();
+        match field {
+            0 => bad.total_cash_pv = f64::NAN,
+            1 => bad.gross_face_notional = -1.0,
+            2 => bad.model = " ".into(),
+            3 => bad.risk_method = "".into(),
+            4 => bad.dirty_price_per_100 = 100.0,
+            5 => bad.accrued_interest_per_100 = 5.0,
+            6 => bad.face_per_unit = 0.0,
+            _ => bad.signed_face_notional = 1.0,
+        };
+        assert!(desk.try_install_convertible_desk_snapshot(bad).is_err());
+        assert_eq!(desk.convertible_desk_snapshot(), Some(&base));
+    }
+    let snapshot = ConvertibleCrossFactorStressDeskSnapshot {
+        market_binding: desk.base_market.clone(),
+        snapshot: base.clone(),
+        spot_block: None,
+        compression: None,
+        curvature: None,
+        compression_hedge: None,
+    };
+    snapshot.validate().unwrap();
+    let mut invalid_market = snapshot.clone();
+    invalid_market.market_binding.heston_params.rho = f64::NAN;
+    assert!(invalid_market.validate().is_err());
+    assert!(
+        snapshot.cross_factor_rows()[0]
+            .1
+            .contains("Proposal only; no trades/collateral executed")
+    );
+    desk.try_install_convertible_cross_factor_stress_snapshot(snapshot.clone())
+        .unwrap();
+    let mut bad = snapshot.clone();
+    bad.market_binding.eq_spot += 1.0;
+    assert!(
+        desk.try_install_convertible_cross_factor_stress_snapshot(bad)
+            .is_err()
+    );
+    assert_eq!(
+        desk.convertible_cross_factor_stress_snapshot(),
+        Some(&snapshot)
+    );
+    desk.base_market.eq_spot += 0.1;
+    assert!(desk.convertible_cross_factor_stress_snapshot().is_none());
+    desk.set_scenario(ScenarioKind::RatesPlus50Bp);
+    assert!(desk.convertible_cross_factor_stress_snapshot().is_none());
+}

@@ -1107,3 +1107,117 @@ mod smooth_boundary_regressions {
         }
     }
 }
+
+mod w12_bond_option_boundary {
+    use ql_ad::{Dual, Dual2, Real};
+    use ql_curves::DiscountCurve;
+    use ql_models::HullWhite1F;
+    use ql_time::Date;
+
+    fn price<T: Real>(a: T, sigma: T, strike: T, expiry: f64, maturity: f64, call: bool) -> T {
+        let curve = DiscountCurve::new(Date(0), vec![1.0, 2.0], vec![T::one(); 2]);
+        HullWhite1F { a, sigma }.zcb_call_put(&curve, expiry, maturity, strike, call)
+    }
+
+    #[test]
+    fn w12_hw_fixed_atm_right_volatility_and_mixed_jets() {
+        type D = Dual2<2>;
+        let c = D::from_value;
+        let inv_tau = 1.0 / std::f64::consts::TAU.sqrt();
+        let mut residual = 0.0_f64;
+        for call in [true, false] {
+            let zero = price(c(0.0), D::variable(0.0, 0), c(1.0), 1.0, 2.0, call);
+            assert_eq!(zero.val, 0.0);
+            assert_eq!(zero.d1, [inv_tau, 0.0]);
+            assert_eq!(zero.d2, [[0.0; 2]; 2]);
+            for a in [0.0_f64, 0.2] {
+                let (q, dq) = if a == 0.0 {
+                    (1.0, -1.0)
+                } else {
+                    let b = -(-a).exp_m1() / a;
+                    let db = ((a + 1.0) * (-a).exp() - 1.0) / (a * a);
+                    let v = -(-2.0 * a).exp_m1() / (2.0 * a);
+                    let dv = ((2.0 * a + 1.0) * (-2.0 * a).exp() - 1.0) / (2.0 * a * a);
+                    (b * v.sqrt(), db * v.sqrt() + b * dv / (2.0 * v.sqrt()))
+                };
+                let got = price(
+                    D::variable(a, 1),
+                    D::variable(0.0, 0),
+                    c(1.0),
+                    1.0,
+                    2.0,
+                    call,
+                );
+                residual = residual.max((got.d1[0] - q * inv_tau).abs());
+                residual = residual.max((got.d2[0][1] - dq * inv_tau).abs());
+                assert_eq!(got.d1[1], 0.0);
+                assert_eq!(got.d2[0][0], 0.0);
+                assert_eq!(got.d2[1][1], 0.0);
+                assert_eq!(got.d2[0][1], got.d2[1][0]);
+                let d = Dual::<1>::from_value;
+                let first = price(d(a), Dual::variable(0.0, 0), d(1.0), 1.0, 2.0, call);
+                residual = residual.max((first.d[0] - q * inv_tau).abs());
+                for sigma in [1e-16, 1e-15, 1e-14, 1e-8] {
+                    let positive = price(c(a), D::variable(sigma, 0), c(1.0), 1.0, 2.0, call);
+                    assert!(positive.d1[0] > 0.3, "{positive:?}");
+                    assert!(
+                        positive
+                            .d1
+                            .iter()
+                            .chain(positive.d2.iter().flatten())
+                            .all(|v| v.is_finite())
+                    );
+                    let curvature = -sigma * q.powi(3) * inv_tau / 4.0;
+                    assert!(
+                        (positive.d2[0][0] - curvature).abs() < 2e-15,
+                        "{positive:?} vs {curvature:e}"
+                    );
+                    residual = residual.max((positive.d1[0] - q * inv_tau).abs());
+                    let primal = price(a, sigma, 1.0, 1.0, 2.0, call);
+                    assert!((primal - sigma * q * inv_tau).abs() < 2e-16);
+                }
+            }
+        }
+        assert!(residual < 2e-15, "{residual:e}");
+        println!("F05 fixed-ATM first/mixed jet residual={residual:.17e}");
+    }
+
+    #[test]
+    fn w12_hw_moneyness_kinks_and_deterministic_controls() {
+        type D = Dual2<2>;
+        let c = D::from_value;
+        for call in [true, false] {
+            let strike = price(
+                c(0.2),
+                D::variable(0.0, 1),
+                D::variable(1.0, 0),
+                1.0,
+                2.0,
+                call,
+            );
+            assert_eq!(strike.val, 0.0);
+            assert!(strike.d1[0].is_nan() && strike.d2[0][0].is_nan());
+            let curve =
+                DiscountCurve::new(Date(0), vec![1.0, 2.0], vec![D::variable(1.0, 0), c(1.0)]);
+            let curve_kink = HullWhite1F {
+                a: c(0.2),
+                sigma: c(0.0),
+            }
+            .zcb_call_put(&curve, 1.0, 2.0, c(1.0), call);
+            assert!(curve_kink.d1[0].is_nan());
+            for k in [0.8_f64, 1.2] {
+                let got = price(c(0.2), D::variable(0.0, 0), c(k), 1.0, 2.0, call);
+                let intrinsic = if call { 1.0 - k } else { k - 1.0 };
+                assert_eq!(got.val, intrinsic.max(0.0));
+                assert_eq!(got.d1, [0.0; 2]);
+                assert_eq!(got.d2, [[0.0; 2]; 2]);
+            }
+            for (expiry, maturity) in [(0.0, 2.0), (1.0, 1.0)] {
+                let got = price(c(0.2), D::variable(0.0, 0), c(1.0), expiry, maturity, call);
+                assert_eq!(got.val, 0.0);
+                assert_eq!(got.d1, [0.0; 2]);
+                assert_eq!(got.d2, [[0.0; 2]; 2]);
+            }
+        }
+    }
+}

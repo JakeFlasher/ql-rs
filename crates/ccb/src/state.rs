@@ -228,6 +228,8 @@ impl<'de> Deserialize<'de> for TriggerStateDistribution {
         struct Raw {
             space: TriggerStateSpace,
             masses: Vec<f64>,
+            #[serde(default, rename = "scratch")]
+            _scratch: Option<serde::de::IgnoredAny>,
         }
         let raw = Raw::deserialize(deserializer)?;
         let sum: f64 = raw.masses.iter().sum();

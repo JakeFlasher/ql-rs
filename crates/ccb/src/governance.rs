@@ -8613,7 +8613,11 @@ fn inst_gcd(mut a: u128, mut b: u128) -> u128 {
     a
 }
 impl ExactRatio {
-    pub(crate) fn new(numerator: u128, denominator: u128) -> Result<Self, CbPricingError> {
+    /// Overflow-free comparison of nonnegative rational values.
+    pub fn checked_cmp(&self, other: &Self) -> Result<std::cmp::Ordering, CbPricingError> {
+        v11_ratio_cmp(self, other)
+    }
+    pub fn new(numerator: u128, denominator: u128) -> Result<Self, CbPricingError> {
         if denominator == 0 {
             return Err(invalid("zero rational denominator"));
         }
@@ -8623,16 +8627,16 @@ impl ExactRatio {
             denominator: denominator / g,
         })
     }
-    pub(crate) fn integer(n: u128) -> Self {
+    pub fn integer(n: u128) -> Self {
         Self {
             numerator: n,
             denominator: 1,
         }
     }
-    pub(crate) fn checked(&self) -> Result<Self, CbPricingError> {
+    pub fn checked(&self) -> Result<Self, CbPricingError> {
         Self::new(self.numerator, self.denominator)
     }
-    pub(crate) fn times(&self, other: &Self) -> Result<Self, CbPricingError> {
+    pub fn times(&self, other: &Self) -> Result<Self, CbPricingError> {
         let a = self.checked()?;
         let b = other.checked()?;
         let g = inst_gcd(a.numerator, b.denominator);
@@ -8642,7 +8646,7 @@ impl ExactRatio {
             inst_mul(a.denominator / h, b.denominator / g)?,
         )
     }
-    pub(crate) fn plus(&self, other: &Self) -> Result<Self, CbPricingError> {
+    pub fn plus(&self, other: &Self) -> Result<Self, CbPricingError> {
         let a = self.checked()?;
         let b = other.checked()?;
         let g = inst_gcd(a.denominator, b.denominator);
@@ -8654,7 +8658,7 @@ impl ExactRatio {
             inst_mul(a.denominator, b.denominator / g)?,
         )
     }
-    pub(crate) fn minus(&self, other: &Self) -> Result<Self, CbPricingError> {
+    pub fn minus(&self, other: &Self) -> Result<Self, CbPricingError> {
         let a = self.checked()?;
         let b = other.checked()?;
         let g = inst_gcd(a.denominator, b.denominator);
@@ -8666,10 +8670,10 @@ impl ExactRatio {
             inst_mul(a.denominator, b.denominator / g)?,
         )
     }
-    pub(crate) fn floor(&self) -> Result<u128, CbPricingError> {
+    pub fn floor(&self) -> Result<u128, CbPricingError> {
         Ok(self.checked()?.numerator / self.checked()?.denominator)
     }
-    pub(crate) fn whole(&self) -> Result<u64, CbPricingError> {
+    pub fn whole(&self) -> Result<u64, CbPricingError> {
         let r = self.checked()?;
         if r.denominator != 1 {
             return Err(invalid(
@@ -9132,10 +9136,7 @@ pub(crate) fn inst_verify(
         let mut start = 0;
         let mut witnessed = gain.clone();
         if matches!(config.scope, DeviationScope::RootAndAllFeasibleSubgames) {
-            for (i, n) in tree.iter().enumerate() {
-                if n.actor.is_none() {
-                    continue;
-                }
+            for i in 0..tree.len() {
                 let g = response[i].minus(&incumbent[i]).nonnegative();
                 sub = sub.max(&g);
                 if g.lower_cny > witnessed.lower_cny {
@@ -9927,6 +9928,17 @@ fn cb10_corporate(
             let ratio = inst_decimal(factor)?;
             if ratio.numerator == 0 {
                 return Err(invalid("zero corporate share factor"));
+            }
+            // Already effective bonus title participates in subsequent splits even
+            // before its delayed registry entry is available.
+            if matches!(e.action, CorporateAction::BonusOrSplit { .. }) {
+                for b in s
+                    .bonus_entitlements
+                    .iter_mut()
+                    .filter(|b| b.effective && b.event_id != e.source_id)
+                {
+                    b.shares = b.shares.times(&ratio)?;
+                }
             }
             let delayed = e.stock_registration_at > e.effective_at && factor > 1.0;
             if delayed {
@@ -13187,11 +13199,7 @@ pub(crate) fn v11_verify<G: V11Game>(
             limits.scope,
             CertificateScopeV11::RootAndEveryFeasibleSubgame
         ) {
-            for (i, t) in tree
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.decision.is_some())
-            {
+            for i in 0..tree.len() {
                 let gain = v11_gain(
                     &v11_value(&response[i], &actor),
                     &v11_value(&incumbent[i], &actor),
@@ -13200,7 +13208,6 @@ pub(crate) fn v11_verify<G: V11Game>(
                     max_gain = gain;
                     start = i;
                 }
-                let _ = t;
             }
         }
         equilibrium &= !v11_ratio_cmp(&max_gain, &limits.epsilon_fen)?.is_gt();
@@ -13352,6 +13359,35 @@ fn joint_validate(cfg: &DualCbEbConfigV11, s: &DualCbEbStateV11) -> Result<(), C
     {
         return Err(invalid("joint title/debt register does not close"));
     }
+    let delivered_cb = v11_sum(
+        s.share_lots
+            .iter()
+            .filter(|l| {
+                l.lot_id.starts_with("cb:")
+                    && !cfg
+                        .initial
+                        .share_lots
+                        .iter()
+                        .any(|old| old.lot_id == l.lot_id)
+            })
+            .map(|l| u128::from(l.shares)),
+    )?;
+    let initial_pending = v11_sum(
+        cfg.initial
+            .pending_deliveries
+            .iter()
+            .filter(|d| matches!(d.kind, JointDeliveryKindV11::CbNewIssue))
+            .map(|d| u128::from(d.shares)),
+    )?;
+    let initial_delivered = v11_sub(
+        u128::from(cfg.initial.issued_cb_conversion_shares),
+        initial_pending,
+    )?;
+    if v11_add(v11_add(delivered_cb, pending_cb)?, initial_delivered)?
+        != u128::from(s.issued_cb_conversion_shares)
+    {
+        return Err(invalid("CB conversion title does not close"));
+    }
     let mut reserved = BTreeMap::<String, u128>::new();
     for d in &s.pending_deliveries {
         if !s.actor_cash_fen.contains_key(&d.owner)
@@ -13382,6 +13418,20 @@ fn joint_validate(cfg: &DualCbEbConfigV11, s: &DualCbEbStateV11) -> Result<(), C
         }
         inst_unique(d.source_lots.iter().map(|(id, _)| id.as_str()))?;
         if matches!(d.kind, JointDeliveryKindV11::CbNewIssue) {
+            // The only V11 reset becomes effective after the configured meeting.
+            let admissible = [cfg.initial.cb_strike_fen, s.cb_strike_fen];
+            let valid = admissible.into_iter().any(|k| {
+                k > 0
+                    && (k == cfg.initial.cb_strike_fen || d.elected_at > cfg.meeting_at)
+                    && d.principal_fen / k == u128::from(d.shares)
+                    && d.principal_fen % k == d.remainder_fen
+                    && (k == cfg.initial.cb_strike_fen
+                        || v11_ratio_cmp(&ExactRatio::integer(k), &cfg.lawful_reset_floor_fen)
+                            .is_ok_and(|o| !o.is_lt()))
+            });
+            if !valid {
+                return Err(invalid("CB delivery lacks an admissible frozen strike"));
+            }
             if !d.source_lots.is_empty() {
                 return Err(invalid("CB issuance cannot consume trust title"));
             }
@@ -13628,9 +13678,10 @@ fn joint_mandatory(
     cfg: &DualCbEbConfigV11,
     s: &mut DualCbEbStateV11,
     node: &DualCbEbNodeV11,
+    maturity_cutoff: [bool; 2],
 ) -> Result<(), CbPricingError> {
-    let cb_due = node.at.date >= lending_maturity(cb)?.0;
-    let eb_due = node.at.date >= lending_maturity(eb)?.0;
+    let cb_due = node.at.date >= lending_maturity(cb)?.0 && maturity_cutoff[0];
+    let eb_due = node.at.date >= lending_maturity(eb)?.0 && maturity_cutoff[1];
     let cb_cash = if cb_due {
         v11_mul(
             v11_sum(s.cb_units.values().map(|q| u128::from(*q)))?,
@@ -13808,7 +13859,7 @@ fn joint_enter(
     }
     let mut s = input.clone();
     s.issuer_noncash_value_fen = node.issuer_noncash_value_fen;
-    joint_mandatory(cb, eb, cfg, &mut s, node)?;
+    joint_mandatory(cb, eb, cfg, &mut s, node, [false; 2])?;
     joint_settle(&mut s, cfg, node, &cb.calendar)?;
     if node.at == cfg.record_at {
         if s.vote_snapshot.is_some() {
@@ -13889,6 +13940,13 @@ fn joint_action(
                 || *strike_fen < v11_ceil(&cfg.lawful_reset_floor_fen)?
                 || *strike_fen >= s.cb_strike_fen
                 || *strike_fen == 0
+                || *strike_fen
+                    % match cb.spec.spec.conversion_settlement.price_decimals {
+                        0 => 100,
+                        1 => 10,
+                        _ => 1,
+                    }
+                    != 0
                 || s.reset_proposal_fen.is_some()
             {
                 return Err(inst_action("reset lacks proposal authority or live bounds"));
@@ -14085,7 +14143,10 @@ fn joint_action(
                 ));
             }
             if *accept {
-                if !node.cash_open || s.actor_cash_fen[actor] < f.advance_fen {
+                if !node.cash_open
+                    || !node.securities_open
+                    || s.actor_cash_fen[actor] < f.advance_fen
+                {
                     return Err(inst_action("closed/unfunded facility advance"));
                 }
                 let mut shares = 0u128;
@@ -14312,7 +14373,15 @@ impl V11Game for JointGame<'_> {
         Ok(s)
     }
     fn finish(&self, s: &Self::State, n: usize) -> Result<Self::State, CbPricingError> {
-        joint_finish(self.cfg, s, &self.nodes[n], &self.cb.calendar)
+        let mut s = s.clone();
+        let cutoff = [lending_maturity(self.cb)?.0, lending_maturity(self.eb)?.0].map(|date| {
+            self.nodes[n]
+                .successors
+                .iter()
+                .all(|e| self.nodes[e.child].at.date > date)
+        });
+        joint_mandatory(self.cb, self.eb, self.cfg, &mut s, &self.nodes[n], cutoff)?;
+        joint_finish(self.cfg, &s, &self.nodes[n], &self.cb.calendar)
     }
     fn terminal(&self, s: &Self::State, n: usize) -> Result<V11Values, CbPricingError> {
         joint_terminal(self.cfg, s, &self.nodes[n])
@@ -14361,6 +14430,9 @@ pub fn advance_dual_cb_eb_control_state_v11(
     for (actor, action) in choices {
         joint_action(cb, eb, cfg, &mut s, node, actor, action)?;
     }
+    // A standalone node cannot resolve successor dates; a nonempty successor
+    // list conservatively leaves the final-day election window open.
+    joint_mandatory(cb, eb, cfg, &mut s, node, [node.successors.is_empty(); 2])?;
     let state = joint_finish(cfg, &s, node, &cb.calendar)?;
     if before != joint_cash(&state)? {
         return Err(invalid("joint cash conservation failure"));
@@ -14551,3 +14623,6 @@ mod exact_strategy_tests {
         );
     }
 }
+
+mod cliff_v12;
+pub use cliff_v12::*;

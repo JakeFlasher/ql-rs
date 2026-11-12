@@ -599,3 +599,59 @@ fn w11_black_zero_price_inverse_right_and_mixed_jets() {
         assert!(implied_black_vol(100.0, 100.0, 0.0, 0.0, call).is_err());
     }
 }
+
+#[test]
+fn w12_bachelier_deterministic_kink_keeps_right_vega_jets() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let mut residual = 0.0_f64;
+    for call in [true, false] {
+        for vol in [-0.1, 0.0] {
+            let got = bachelier_greeks(100.0, 100.0, vol, 2.0, 0.97, call);
+            assert!(got.1.is_nan() && got.2.is_nan());
+            let vega = 0.97 * (2.0 / std::f64::consts::TAU).sqrt();
+            residual = residual.max((got.3 - vega).abs());
+            let got = bachelier_greeks(
+                c(100.0),
+                c(100.0),
+                c(vol),
+                D::variable(2.0, 0),
+                D::variable(0.97, 1),
+                call,
+            );
+            assert!(got.1.val.is_nan() && got.2.val.is_nan());
+            residual = residual.max((got.3.d1[0] - vega / 4.0).abs());
+            residual = residual.max((got.3.d1[1] - vega / 0.97).abs());
+            residual = residual.max((got.3.d2[0][0] + vega / 16.0).abs());
+            residual = residual.max((got.3.d2[0][1] - vega / (4.0 * 0.97)).abs());
+            let d = Dual::<1>::from_value;
+            let first = bachelier_greeks(
+                d(100.0),
+                d(100.0),
+                d(vol),
+                Dual::variable(2.0, 0),
+                d(0.97),
+                call,
+            );
+            assert!(first.1.val.is_nan() && first.2.val.is_nan());
+            residual = residual.max((first.3.d[0] - vega / 4.0).abs());
+            for f in [90.0, 110.0] {
+                let off = bachelier_greeks(f, 100.0, vol, 2.0, 0.97, call);
+                assert_eq!(
+                    off.1,
+                    if call {
+                        if f > 100.0 { 0.97 } else { 0.0 }
+                    } else if f < 100.0 {
+                        -0.97
+                    } else {
+                        0.0
+                    }
+                );
+                assert_eq!(off.2, 0.0);
+                assert_eq!(off.3, 0.0);
+            }
+        }
+    }
+    assert!(residual < 2e-16);
+    println!("F08 right-vega jet residual={residual:.17e}; ATM delta/gamma NaN");
+}

@@ -4268,6 +4268,9 @@ fn paired_margin_se(paths: &[[f64; 10]]) -> Option<[f64; 10]> {
 }
 fn margin_annuity<T: SensitivityImScalar>(x: T, dt: f64) -> T {
     let v = x.val();
+    if T::ORDER == 0 {
+        return T::from_f64(annuity(v, dt));
+    }
     let slope = annuity_derivative(v, dt);
     let curvature = if (v * dt).abs() < 0.05 {
         let mut term = dt * dt * dt;
@@ -4512,6 +4515,19 @@ impl PreparedConvertibleNettingSetXva<'_> {
         slots: &[Option<usize>],
         diagnostics: bool,
     ) -> Result<LedgerRun<T>, AscotXvaError> {
+        self.run_margin_impl(tape, cfg, risk, laws, slots, diagnostics, 0, None)
+    }
+    fn run_margin_impl<T: SensitivityImScalar>(
+        &self,
+        tape: &[Vec<LedgerNode<T>>],
+        cfg: &OwnedMarginConfig,
+        risk: &NettingXvaRiskConfig,
+        laws: &[MarginPathLaw],
+        slots: &[Option<usize>],
+        diagnostics: bool,
+        path_offset: usize,
+        cross: Option<&cross_factor_v12::CrossFactorLedgerPath<T>>,
+    ) -> Result<LedgerRun<T>, AscotXvaError> {
         use NettingXvaRiskFactor as F;
         let c = &self.config.csa;
         let f = self.config.factors;
@@ -4537,9 +4553,22 @@ impl PreparedConvertibleNettingSetXva<'_> {
         let capital_cost: T = margin_parameter(cfg.capital_cost, risk, F::CapitalCostRate);
         for (p, tape) in tape.iter().enumerate() {
             out.kink |= tape.iter().any(|node| node.kink);
-            let law = &laws[p];
+            let p = p + path_offset;
+            let empty_law = MarginPathLaw {
+                tangents: Vec::new(),
+            };
+            let law = laws.get(p).unwrap_or(&empty_law);
             let outer = &self.paths[p];
+            let scored = |value: T, horizon: usize| {
+                cross.map_or_else(
+                    || with_score(value, law, horizon, slots),
+                    |c| value * c.likelihood[horizon],
+                )
+            };
             let discount = |node: usize| {
+                if let Some(c) = cross {
+                    return c.discounts[node];
+                }
                 let slope = |i: usize| {
                     slots
                         .get(i)
@@ -4659,17 +4688,13 @@ impl PreparedConvertibleNettingSetXva<'_> {
                 };
                 let credit_weight = survival * margin_annuity(credit_rate, dt);
                 let horizon = close_sim.max(end);
-                totals[0] += with_score(
+                totals[0] += scored(
                     credit_weight * cp * (1.0 - f.counterparty_recovery) * eplus,
-                    law,
                     horizon,
-                    slots,
                 );
-                totals[1] += with_score(
+                totals[1] += scored(
                     credit_weight * own * (1.0 - f.own_recovery) * eminus,
-                    law,
                     horizon,
-                    slots,
                 );
                 let reusable = if collateral.val() < 0.0 || c.received_vm_reusable {
                     collateral
@@ -4678,17 +4703,13 @@ impl PreparedConvertibleNettingSetXva<'_> {
                 };
                 let funding = node.value - reusable;
                 let weight = df * survival * margin_annuity(rate + gamma, dt);
-                totals[2] += with_score(
+                totals[2] += scored(
                     weight * borrow * margin_positive(funding, &mut out.kink),
-                    law,
                     end,
-                    slots,
                 );
-                totals[3] += with_score(
+                totals[3] += scored(
                     weight * lend * margin_positive(-funding, &mut out.kink),
-                    law,
                     end,
-                    slots,
                 );
                 let im_weight = if cfg.funding == ConvertibleImFundingConvention::AccruingOisAccount
                 {
@@ -4696,8 +4717,8 @@ impl PreparedConvertibleNettingSetXva<'_> {
                 } else {
                     weight
                 };
-                totals[4] += with_score(im_weight * im_spread * posted, law, end, slots);
-                totals[6] += with_score(weight * capital_cost * capital, law, end, slots);
+                totals[4] += scored(im_weight * im_spread * posted, end);
+                totals[6] += scored(weight * capital_cost * capital, end);
                 survival *= (-gamma * dt).exp();
             }
             totals[5] = totals[2] - totals[3] + totals[4];
@@ -12298,3 +12319,6 @@ mod canonical_clock_tests {
         assert_eq!(aliases[&(-0.0_f64).to_bits()], aliases[&0.0_f64.to_bits()]);
     }
 }
+
+mod cross_factor_v12;
+pub use cross_factor_v12::*;

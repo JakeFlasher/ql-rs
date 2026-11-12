@@ -176,6 +176,9 @@ pub fn halley_solve<F: FnMut(f64) -> (f64, f64, f64)>(
     }
     Err(MathError::MaxIterations)
 }
+/// Scale-invariant implicit lifting of a simple root.
+/// `Real` exposes only primal values; callers requiring runtime derivative
+/// finiteness checks must inspect the concrete AD lanes.
 pub fn brent_solve_ad<T: Real, F: FnMut(T) -> T>(
     mut f: F,
     a: f64,
@@ -200,65 +203,73 @@ pub fn brent_solve_ad<T: Real, F: FnMut(T) -> T>(
         tol,
         max_iter,
     )?;
-    let h_nom = (1e-5_f64).max(root.abs() * 1e-5);
     let lo = a.min(b);
     let hi = a.max(b);
-    let centered = |f: &mut F, step: f64| {
-        let fp_ad = f(T::from_f64(root + step));
-        let f0_ad = f(T::from_f64(root));
-        let fm_ad = f(T::from_f64(root - step));
-        (
-            (fp_ad - fm_ad) / (2.0 * step),
-            (fp_ad.val() - 2.0 * f0_ad.val() + fm_ad.val()) / (step * step),
-        )
-    };
-    let (fx, fxx) = if root - h_nom >= lo && root + h_nom <= hi {
-        centered(&mut f, h_nom)
-    } else {
+    let derivatives = |f: &mut F, h_nom: f64| {
         let span = hi - lo;
-        if span > 0.0 {
-            let h = h_nom.min(0.25 * span);
-            if root - h >= lo && root + h <= hi {
-                centered(&mut f, h)
-            } else if root - lo < h {
-                // Near the lower boundary, a relative step avoids a large
-                // one-sided truncation error for square-root/log domains.
-                let h = if root > lo {
-                    h.min(0.01 * (root - lo))
-                } else {
-                    h
-                };
-                let f0_ad = f(T::from_f64(root));
-                let f1_ad = f(T::from_f64(root + h));
-                let f2_ad = f(T::from_f64(root + 2.0 * h));
-                (
-                    (-T::from_f64(3.0) * f0_ad + T::from_f64(4.0) * f1_ad - f2_ad) / (2.0 * h),
-                    (f0_ad.val() - 2.0 * f1_ad.val() + f2_ad.val()) / (h * h),
-                )
-            } else {
-                // Apply the same boundary-relative refinement at the upper
-                // edge for the backward stencil.
-                let h = if root < hi {
-                    h.min(0.01 * (hi - root))
-                } else {
-                    h
-                };
-                let f0_ad = f(T::from_f64(root - 2.0 * h));
-                let f1_ad = f(T::from_f64(root - h));
-                let f2_ad = f(T::from_f64(root));
-                (
-                    (f2_ad - T::from_f64(4.0) * f1_ad + T::from_f64(3.0) * f0_ad) / (2.0 * h),
-                    (f0_ad.val() - 2.0 * f1_ad.val() + f2_ad.val()) / (h * h),
-                )
-            }
+        let mut h = if span > 0.0 {
+            h_nom.min(0.25 * span)
         } else {
-            centered(&mut f, h_nom)
+            h_nom
+        };
+        // Keep probes inside the bracket, including sqrt/log domain edges.
+        if root > lo && root < hi {
+            h = h.min(0.01 * (root - lo).min(hi - root));
         }
+        let (x0, x1, x2) = if root == lo {
+            (root, root + h, root + 2.0 * h)
+        } else if root == hi {
+            (root - 2.0 * h, root - h, root)
+        } else {
+            (root - h, root, root + h)
+        };
+        let f0 = f(T::from_f64(x0));
+        let f1 = f(T::from_f64(x1));
+        let f2 = f(T::from_f64(x2));
+        // Use the actual representable spacing, not the nominal h.
+        let left = (f1 - f0) / (x1 - x0);
+        let right = (f2 - f1) / (x2 - x1);
+        let curvature = (right - left) / (x2 - x0);
+        let slope = left + curvature * (2.0 * root - x0 - x1);
+        (slope, 2.0 * curvature.val())
     };
-    if !fx.val().is_finite() || fx.val().abs() < f64::EPSILON || !fxx.is_finite() {
+    let h = 1e-7 * (1.0 + root.abs());
+    let (fx, _) = derivatives(&mut f, h);
+    let (fx_half, _) = derivatives(&mut f, 0.5 * h);
+    let scale = fx.val().abs();
+    if !fx.val().is_finite()
+        || scale == 0.0
+        || !fx_half.val().is_finite()
+        || (fx_half.val() - fx.val()).abs() > 0.25 * scale.max(fx_half.val().abs())
+    {
         return Err(MathError::Singular);
     }
-    Ok(ift_lift_1d(root, f, fx, fxx))
+    // A wider stencil avoids cancellation in the second difference; the
+    // smaller full/half steps above discriminate simple from multiple roots.
+    let (_, fxx) = derivatives(&mut f, 1e-4 * (1.0 + root.abs()));
+    if !fxx.is_finite() {
+        return Err(MathError::Singular);
+    }
+    // Balance exponents before IFT's absolute slope guard (and its reciprocal
+    // powers). A single 1/scale can overflow for subnormal residual units.
+    let first = if scale < 1e-150 {
+        1e150
+    } else if scale > 1e150 {
+        1e-150
+    } else {
+        1.0
+    };
+    let second = 1.0 / (scale * first);
+    let fx = (fx * first) * second;
+    let fxx = (fxx * first) * second;
+    if !fxx.is_finite() {
+        return Err(MathError::Singular);
+    }
+    let lifted = ift_lift_1d(root, |x| (f(x) * first) * second, fx, fxx);
+    if !lifted.val().is_finite() {
+        return Err(MathError::Singular);
+    }
+    Ok(lifted)
 }
 pub fn levenberg_marquardt<F>(
     mut theta: DVector<f64>,

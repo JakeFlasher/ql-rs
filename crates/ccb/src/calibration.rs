@@ -1,3 +1,4 @@
+mod eb_panel;
 use crate::afv::{
     AfvPdeConfig, AfvPdeIftGreeksReport, price_afv_pde_with_ift_from_origin,
     price_afv_pde_with_solve_count,
@@ -8,6 +9,7 @@ use crate::errors::CbPricingError;
 use crate::market::ConvertibleMarketSnapshot;
 use crate::resolve::ResolvedConvertibleBond;
 use crate::risk::{CbModel, CbPricingRequest, RiskRequest, try_price_cb};
+pub use eb_panel::*;
 use ql_credit::SurvivalProbabilityCurve;
 use ql_math::brent_solve;
 use serde::{Deserialize, Serialize};

@@ -37,16 +37,20 @@ impl<T: Real> LevyModel<T> for VarianceGamma<T> {
     fn martingale_compensator(&self) -> T {
         self.validate_martingale_domain()
             .expect("invalid VG martingale domain");
-        if self.nu.val().abs() < 1e-10 {
-            // Taylor expansion of log(1-nu*theta-nu*sigma²/2)/nu;
-            // retaining nu terms keeps the VG->Black limit differentiable.
-            let a = self.theta + self.sigma * self.sigma * 0.5;
-            -a - self.nu * a * a * 0.5 - self.nu * self.nu * a * a * a / 3.0
+        let a = self.theta + self.sigma * self.sigma * 0.5;
+        let x = a * self.nu;
+        if x.val().abs() <= 0.05 {
+            // log(1-x)/nu, retaining all first/second jets at nu = 0.
+            let mut sum = T::from_f64(1.0 / 25.0);
+            for k in (0..24).rev() {
+                sum = sum * x + 1.0 / (k + 1) as f64;
+            }
+            -a * sum
         } else {
-            (T::one() - self.theta * self.nu - self.sigma * self.sigma * self.nu * 0.5).ln()
-                / self.nu
+            (T::one() - x).ln() / self.nu
         }
     }
+
     fn char_exponent(&self, u: T) -> (T, T) {
         if self.nu.val().abs() < 1e-10 {
             // Polar-form VG exponent expanded around nu=0.  This is the

@@ -253,3 +253,137 @@ mod xccs_suite {
         }
     }
 }
+
+mod w12_deterministic_delta {
+    use ql_ad::{Dual, Dual2};
+    use ql_fx::{garman_kohlhagen_price, garman_kohlhagen_spot_delta};
+
+    #[test]
+    fn w12_fx_deterministic_delta_matches_price_and_parity() {
+        let mut residual = 0.0_f64;
+        for (rd, rf) in [(0.03_f64, 0.01_f64), (-0.03, -0.01)] {
+            for t in [-1.0_f64, 0.0, 2.0] {
+                for vol in [-0.1, 0.0] {
+                    for s in [80.0, 120.0] {
+                        let carry = if t <= 0.0 { 1.0 } else { (-rf * t).exp() };
+                        let m = if t <= 0.0 {
+                            s - 100.0
+                        } else {
+                            s * carry - 100.0 * (-rd * t).exp()
+                        };
+                        let call = garman_kohlhagen_spot_delta(s, 100.0, vol, t, rd, rf, true);
+                        let put = garman_kohlhagen_spot_delta(s, 100.0, vol, t, rd, rf, false);
+                        assert_eq!(call, if m > 0.0 { carry } else { 0.0 });
+                        assert_eq!(put, if m < 0.0 { -carry } else { 0.0 });
+                        assert_eq!(call - put, carry);
+                        for is_call in [true, false] {
+                            let c = Dual::<1>::from_value;
+                            let price = garman_kohlhagen_price(
+                                Dual::variable(s, 0),
+                                c(100.0),
+                                c(vol),
+                                c(t),
+                                c(rd),
+                                c(rf),
+                                is_call,
+                            );
+                            let delta = garman_kohlhagen_spot_delta(
+                                Dual::variable(s, 0),
+                                c(100.0),
+                                c(vol),
+                                c(t),
+                                c(rd),
+                                c(rf),
+                                is_call,
+                            );
+                            residual = residual.max((price.d[0] - delta.val).abs());
+                            assert_eq!(delta.d, [0.0]);
+                        }
+                    }
+                }
+            }
+        }
+        for t in [-1.0, 0.0, 1.0] {
+            for call in [true, false] {
+                assert!(garman_kohlhagen_spot_delta(100.0, 100.0, 0.0, t, 0.0, 0.0, call).is_nan());
+            }
+        }
+        assert!(residual < 5e-16);
+        println!("F04 price/delta residual={residual:.17e}; parity residual=0");
+    }
+
+    #[test]
+    fn w12_fx_discount_first_second_and_mixed_jets() {
+        type D = Dual2<2>;
+        let c = D::from_value;
+        let mut residual = 0.0_f64;
+        for rf in [-0.01_f64, 0.01] {
+            let t = 2.0_f64;
+            let carry = (-rf * t).exp();
+            for spot in [80.0, 120.0] {
+                let delta = |call| {
+                    garman_kohlhagen_spot_delta(
+                        c(spot),
+                        c(100.0),
+                        c(0.0),
+                        D::variable(t, 1),
+                        c(0.03),
+                        D::variable(rf, 0),
+                        call,
+                    )
+                };
+                let parity = delta(true) - delta(false);
+                assert!(
+                    parity
+                        .d1
+                        .iter()
+                        .chain(parity.d2.iter().flatten())
+                        .all(|v| v.is_finite())
+                );
+                let expected = D {
+                    val: carry,
+                    d1: [-t * carry, -rf * carry],
+                    d2: [
+                        [t * t * carry, (rf * t - 1.0) * carry],
+                        [(rf * t - 1.0) * carry, rf * rf * carry],
+                    ],
+                };
+                residual = residual.max((parity.val - expected.val).abs());
+                for i in 0..2 {
+                    residual = residual.max((parity.d1[i] - expected.d1[i]).abs());
+                    for j in 0..2 {
+                        residual = residual.max((parity.d2[i][j] - expected.d2[i][j]).abs());
+                    }
+                }
+                for call in [true, false] {
+                    let expired = garman_kohlhagen_spot_delta(
+                        c(spot),
+                        c(100.0),
+                        c(0.0),
+                        D::variable(0.0, 1),
+                        c(0.03),
+                        D::variable(rf, 0),
+                        call,
+                    );
+                    assert_eq!(expired.d1, [0.0; 2]);
+                    assert_eq!(expired.d2, [[0.0; 2]; 2]);
+                    assert!(
+                        garman_kohlhagen_spot_delta(
+                            c(100.0),
+                            c(100.0),
+                            c(0.0),
+                            c(1.0),
+                            c(0.0),
+                            c(0.0),
+                            call
+                        )
+                        .val
+                        .is_nan()
+                    );
+                }
+            }
+        }
+        assert!(residual < 5e-16);
+        println!("F04 carried Dual2 maximum residual={residual:.17e}");
+    }
+}

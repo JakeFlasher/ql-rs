@@ -69,6 +69,8 @@ pub fn implied_normal_vol<T: Real>(
     let volga = vega * d * d / ss;
     Ok(ift_lift_1d(sigma, residual, vega, volga.val()))
 }
+/// At positive-time deterministic ATM, delta/gamma are undefined; vega
+/// retains the fixed-ATM right-volatility derivative.
 pub fn bachelier_greeks<T: Real>(
     forward: T,
     strike: T,
@@ -79,7 +81,8 @@ pub fn bachelier_greeks<T: Real>(
 ) -> (T, T, T, T, T, T, T, T) {
     if expiry.val() <= 0.0 || vol.val() <= 0.0 {
         let price = bachelier_price(forward, strike, vol, expiry, discount, is_call);
-        let vega = if expiry.val() > 0.0 && vol.val() == 0.0 && forward.val() == strike.val() {
+        let atm_kink = expiry.val() > 0.0 && forward.val() == strike.val();
+        let vega = if atm_kink {
             discount * expiry.sqrt() * FRAC_1_SQRT_2PI
         } else {
             T::zero()
@@ -101,8 +104,8 @@ pub fn bachelier_greeks<T: Real>(
         };
         return (
             price,
-            discount * T::from_f64(delta_undisc),
-            T::zero(),
+            if atm_kink { T::from_f64(f64::NAN) } else { discount * delta_undisc },
+            if atm_kink { T::from_f64(f64::NAN) } else { T::zero() },
             vega,
             T::zero(),
             -expiry * price,

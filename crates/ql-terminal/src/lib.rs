@@ -1,4 +1,4 @@
-//! A dependency-free terminal dashboard and umbrella SDK for ql-rs.
+//! Terminal dashboard and umbrella SDK, including opt-in, proposal-only convertible stress snapshots.
 
 pub mod prelude;
 

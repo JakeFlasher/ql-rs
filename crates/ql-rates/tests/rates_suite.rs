@@ -521,3 +521,193 @@ mod rfr_suite {
         assert!(f.is_finite());
     }
 }
+
+mod w12_g2_variance {
+    use ql_ad::{Dual, Dual2};
+    use ql_curves::DiscountCurve;
+    use ql_rates::G2PlusPlus;
+    use ql_time::Date;
+
+    fn model<T: ql_ad::Real>(a: T, b: T) -> G2PlusPlus<T> {
+        G2PlusPlus {
+            a,
+            b,
+            sigma: T::from_f64(0.2),
+            eta: T::from_f64(0.3),
+            rho: T::from_f64(-0.25),
+        }
+    }
+
+    fn max_error(a: Dual2<2>, b: Dual2<2>) -> f64 {
+        assert!(a.val.is_finite() && b.val.is_finite());
+        assert!(
+            a.d1.iter()
+                .chain(a.d2.iter().flatten())
+                .chain(b.d1.iter())
+                .chain(b.d2.iter().flatten())
+                .all(|v| v.is_finite()),
+            "{a:?} vs {b:?}"
+        );
+        let mut error = (a.val - b.val).abs();
+        for i in 0..2 {
+            error = error.max((a.d1[i] - b.d1[i]).abs());
+            for j in 0..2 {
+                error = error.max((a.d2[i][j] - b.d2[i][j]).abs());
+            }
+        }
+        error
+    }
+
+    fn gauss() -> Vec<(f64, f64)> {
+        let n = 32;
+        (0..n)
+            .map(|i| {
+                let mut z = (std::f64::consts::PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
+                let mut derivative = 0.0;
+                for _ in 0..10 {
+                    let (mut p0, mut p1) = (1.0, z);
+                    for k in 2..=n {
+                        (p0, p1) = (
+                            p1,
+                            ((2 * k - 1) as f64 * z * p1 - (k - 1) as f64 * p0) / k as f64,
+                        );
+                    }
+                    derivative = n as f64 * (z * p1 - p0) / (z * z - 1.0);
+                    z -= p1 / derivative;
+                }
+                (
+                    (1.0 + z) * 0.5,
+                    1.0 / ((1.0 - z * z) * derivative * derivative),
+                )
+            })
+            .collect()
+    }
+
+    // Independent nested time integrals for B, dB/da, d²B/da²;
+    // no decay-ratio formula or differentiated quotient.
+    fn oracle(a: f64, b: f64, t: f64) -> Dual2<2> {
+        let nodes = gauss();
+        let mut result = Dual2::from_value(0.0);
+        for &(w, weight) in &nodes {
+            let s = t * w;
+            let moments = |rate: f64| {
+                let mut out = [0.0; 3];
+                for &(z, wz) in &nodes {
+                    let u = s * z;
+                    let value = (-rate * u).exp() * s * wz;
+                    out[0] += value;
+                    out[1] -= u * value;
+                    out[2] += u * u * value;
+                }
+                out
+            };
+            let aa = moments(a);
+            let bb = moments(b);
+            let av = Dual2 {
+                val: aa[0],
+                d1: [aa[1], 0.0],
+                d2: [[aa[2], 0.0], [0.0, 0.0]],
+            };
+            let bv = Dual2 {
+                val: bb[0],
+                d1: [0.0, bb[1]],
+                d2: [[0.0, 0.0], [0.0, bb[2]]],
+            };
+            result += (av * av * 0.04 + bv * bv * 0.09 - av * bv * 0.03) * (t * weight);
+        }
+        result
+    }
+
+    #[test]
+    fn w12_g2_zero_and_all_regimes_match_independent_integrals() {
+        let mut residual = 0.0_f64;
+        let exact = Dual2 {
+            val: 0.26666666666666666,
+            d1: [-0.1, -0.3],
+            d2: [[0.2346666666666667, -0.048], [-0.048, 0.608]],
+        };
+        let zero = model(Dual2::variable(0.0, 0), Dual2::variable(0.0, 1)).v_fn(2.0);
+        let zero_error = max_error(zero, exact);
+        assert!(zero_error < 2e-16, "{zero:?}");
+        for (a, b) in [
+            (0.0, 0.0),
+            (1e-12, -1e-12),
+            (0.01, -0.03),
+            (0.0, 0.2),
+            (0.2, 0.0),
+            (0.0, -0.2),
+            (0.02, 0.75),
+            (0.75, 0.02),
+            (0.02, 1.0),
+            (0.02, -1.0),
+            (0.02, 3.0),
+            (0.02, 20.0),
+            (0.2, -0.2),
+            (-0.2, 0.2),
+            (0.8, -0.8),
+            (0.2, 0.3),
+        ] {
+            let want = oracle(a, b, 2.0);
+            let got = model(Dual2::variable(a, 0), Dual2::variable(b, 1)).v_fn(2.0);
+            let error = max_error(got, want);
+            residual = residual.max(error);
+            assert!(
+                error < 2e-12,
+                "a={a}, b={b}, error={error:e}, {got:?} vs {want:?}"
+            );
+            let first = model(Dual::variable(a, 0), Dual::<2>::variable(b, 1)).v_fn(2.0);
+            assert!((first.val - want.val).abs() < 2e-13);
+            for i in 0..2 {
+                assert!((first.d[i] - want.d1[i]).abs() < 2e-13);
+            }
+            assert!((model(a, b).v_fn(2.0) - want.val).abs() < 2e-13);
+        }
+        println!(
+            "F06 zero oracle residual={zero_error:.17e}; quadrature jet residual={residual:.17e}"
+        );
+    }
+
+    #[test]
+    fn w12_g2_regime_switches_and_affine_bond_jets() {
+        let mut jump = 0.0_f64;
+        for boundary in [-0.5_f64, -0.05, 0.05, 0.5] {
+            for other in [-1.0, -0.2, -0.01, 0.0, 0.01, 0.2, 0.75, 1.0] {
+                for swap in [false, true] {
+                    let value = |x| {
+                        let (a, b) = if swap { (other, x) } else { (x, other) };
+                        model(Dual2::variable(a, 0), Dual2::variable(b, 1)).v_fn(2.0)
+                    };
+                    let error = max_error(value(boundary.next_down()), value(boundary.next_up()));
+                    jump = jump.max(error);
+                    assert!(
+                        error < 1e-14,
+                        "boundary={boundary}, other={other}, swap={swap}, jump={error:e}"
+                    );
+                }
+            }
+        }
+        for boundary in [-0.75_f64, 0.75, 16.0] {
+            let value = |x| model(Dual2::variable(0.02, 0), Dual2::variable(x, 1)).v_fn(2.0);
+            let error = max_error(value(boundary.next_down()), value(boundary.next_up()));
+            jump = jump.max(error);
+            assert!(error < 1e-14, "moment crossover {boundary}: {error:e}");
+        }
+        // The a+b decay ratio also crosses its small-argument threshold.
+        for b in [-0.25_f64, -0.15] {
+            let value = |x| model(Dual2::variable(0.2, 0), Dual2::variable(x, 1)).v_fn(2.0);
+            let error = max_error(value(b.next_down()), value(b.next_up()));
+            jump = jump.max(error);
+            assert!(error < 1e-14, "sum crossover {b}: {error:e}");
+        }
+        let c = Dual2::from_value;
+        let curve = DiscountCurve::new(Date(0), vec![1.0, 3.0], vec![c(1.0); 2]);
+        let m = model(Dual2::variable(0.0, 0), Dual2::variable(0.2, 1));
+        let got = m.discount_bond(&curve, 1.0, 3.0, c(0.0), c(0.0));
+        use ql_ad::Real;
+        let want =
+            ((oracle(0.0, 0.2, 2.0) - oracle(0.0, 0.2, 3.0) + oracle(0.0, 0.2, 1.0)) * 0.5).exp();
+        let affine_error = max_error(got, want);
+        assert!(affine_error < 2e-12, "{got:?} vs {want:?}");
+        println!("F06 maximum crossover jump={jump:.17e}; affine jet residual={affine_error:.17e}");
+    }
+}

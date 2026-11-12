@@ -1,5 +1,8 @@
 //! Resolved jump and multi-currency kernels. Prices and risks are cash per
 //! contract unit; primary deltas are with respect to the raw primary share.
+mod eb_panel;
+pub use eb_panel::*;
+mod rolling_delivery;
 use crate::afv::ift::Jet;
 use crate::afv::{AfvPdeConfig, price_afv_with_jumps};
 use crate::diagnostics::{CapabilityStatus, DiagnosticsRequest};
@@ -10,6 +13,7 @@ use crate::risk::{
     CbClauseAttributionReport, CbPricingRequest, ConvertibleBondReport, PriceComponents,
     RiskRequest, clause_attribution_with, price_with_callback,
 };
+pub use rolling_delivery::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -876,6 +880,7 @@ fn joint_row(
 
 pub(crate) struct TriggerLayer {
     pub(crate) space: TriggerStateSpace,
+    quotient: Option<rolling_delivery::HistoryDfa>,
     start: Date,
     end: Date,
     protection: Option<Date>,
@@ -967,6 +972,7 @@ impl LegalLayers {
             out.initial += stride * space.seed_state(counter);
             out.triggers.push(TriggerLayer {
                 space,
+                quotient: None,
                 start,
                 end,
                 protection,
@@ -994,7 +1000,7 @@ impl LegalLayers {
             let new = if t.waivers.iter().any(|(a, b)| date >= *a && date <= *b) {
                 0
             } else if date >= t.start && date <= t.end && t.protection.is_none_or(|p| date > p) {
-                t.space.transition(
+                t.transition(
                     old,
                     t.space.rule.qualifies(spot.max(f64::MIN_POSITIVE), strike),
                 )
@@ -1017,7 +1023,7 @@ impl LegalLayers {
                 .triggers
                 .iter()
                 .find(|t| crate::resolve::clause_owner(contract, event).ok() == Some(t.owner))
-                .is_some_and(|t| t.space.active((state / t.stride) % t.space.state_count))
+                .is_some_and(|t| t.active((state / t.stride) % t.space.state_count))
     }
 }
 
@@ -3707,6 +3713,7 @@ impl LegalLayers {
             legal.initial += stride * space.seed_state(counter);
             legal.triggers.push(TriggerLayer {
                 space,
+                quotient: None,
                 start: c.valuation_date.add_days(1),
                 end: c.calendar.adjust(
                     reset.effective_date,
@@ -3901,7 +3908,15 @@ fn delivery_engine_full<'a>(
         ));
     }
     let legal = if exact {
-        LegalLayers::for_delivery(c, cfg.max_legal_states)?
+        if let Some(legal) = hybrid
+            .map(|h| h.legal_layers(c, cfg.max_legal_states))
+            .transpose()?
+            .flatten()
+        {
+            legal
+        } else {
+            LegalLayers::for_delivery(c, cfg.max_legal_states)?
+        }
     } else {
         LegalLayers {
             triggers: vec![],
@@ -3909,7 +3924,7 @@ fn delivery_engine_full<'a>(
             initial: 0,
         }
     };
-    let resets: Vec<_> = s
+    let mut resets: Vec<_> = s
         .resets
         .iter()
         .enumerate()
@@ -3925,6 +3940,9 @@ fn delivery_engine_full<'a>(
             )
         })
         .collect();
+    if hybrid.is_some_and(|h| h.chronological_reset_layers()) {
+        resets.sort_by_key(|(i, id)| (s.resets[*i].effective_date, id.clone()));
+    }
     let variants_count = 1usize
         .checked_shl(resets.len() as u32)
         .ok_or_else(|| limit("reset-state product overflow"))?;
@@ -4178,9 +4196,7 @@ impl DeliveryEngine<'_> {
                         crate::resolve::clause_owner(self.contract, event).ok() == Some(t.owner)
                     })
                     .ok_or_else(|| invalid("missing delivery clause owner"))?;
-                Ok(layer
-                    .space
-                    .active((state / layer.stride) % layer.space.state_count))
+                Ok(layer.active((state / layer.stride) % layer.space.state_count))
             }
             crate::state::FutureTriggerMode::FrozenTriggerStatus => {
                 crate::resolve::frozen_clause_active(self.contract, event)
@@ -4270,8 +4286,16 @@ impl DeliveryEngine<'_> {
         bb: JumpJet,
         maximum: bool,
     ) -> (JumpJet, JumpJet) {
-        if (a.val - b.val).abs() <= 8.0 * f64::EPSILON * (1.0 + a.val.abs()) && a.d != b.d {
+        if (a.val - b.val).abs() <= 8.0 * f64::EPSILON * (1.0 + a.val.abs())
+            && (a.d != b.d || ab.d != bb.d)
+        {
             self.kink.set(true);
+            if self
+                .hybrid
+                .is_some_and(|h| h.reverse_exercise_tie(a, ab, b, bb))
+            {
+                return (b, bb);
+            }
         }
         if (b.val > a.val) == maximum && a.val != b.val {
             (b, bb)
@@ -4525,50 +4549,68 @@ impl DeliveryEngine<'_> {
                 }
                 // Pull persistent legal states back on the same post-action spot grid.
                 if exact && !(notice.is_some() && k == 0) && !put_claim {
-                    let old = values.clone();
-                    let old_cash = cash.clone();
-                    for mask in 0..self.variants.len() {
-                        let strike = self
-                            .terms(mask, date, TermsStage::CloseObservation, notice)
-                            .0;
-                        for history in 0..self.legal.count {
-                            let row = mask * self.legal.count + history;
-                            for (i, &spot) in self.spots.iter().enumerate() {
-                                let observed = if self.contract.calendar.is_business_day(date)? {
-                                    self.legal.observe(
-                                        history,
-                                        date,
-                                        spot,
-                                        strike,
-                                        date == self.contract.valuation_date,
-                                    )
-                                } else {
-                                    history
-                                };
-                                let mut next_mask = mask;
-                                if notice.is_none() || self.clauses.resets_during_notice {
-                                    for e in events {
-                                        if let EventKind::Reset {
-                                            trigger: Some(rule),
-                                            ..
-                                        } = &e.kind
-                                        {
-                                            if self.active(observed, e, Some(rule), spot, strike)? {
-                                                let j = self
-                                                    .resets
-                                                    .iter()
-                                                    .position(|(_, id)| id == &e.source_id)
-                                                    .ok_or_else(|| {
-                                                        invalid("missing persistent reset owner")
-                                                    })?;
-                                                next_mask |= 1 << j;
+                    let previous = (values.clone(), cash.clone());
+                    if let Some(projected) = self
+                        .hybrid
+                        .map(|h| h.project_history(self, &previous, date, notice))
+                        .transpose()?
+                        .flatten()
+                    {
+                        (values, cash) = projected;
+                    } else {
+                        let (old, old_cash) = previous;
+                        for mask in 0..self.variants.len() {
+                            let strike = self
+                                .terms(mask, date, TermsStage::CloseObservation, notice)
+                                .0;
+                            for history in 0..self.legal.count {
+                                let row = mask * self.legal.count + history;
+                                for (i, &spot) in self.spots.iter().enumerate() {
+                                    let observed =
+                                        if self.contract.calendar.is_business_day(date)? {
+                                            self.legal.observe(
+                                                history,
+                                                date,
+                                                spot,
+                                                strike,
+                                                date == self.contract.valuation_date,
+                                            )
+                                        } else {
+                                            history
+                                        };
+                                    let mut next_mask = mask;
+                                    if notice.is_none() || self.clauses.resets_during_notice {
+                                        for e in events {
+                                            if let EventKind::Reset {
+                                                trigger: Some(rule),
+                                                ..
+                                            } = &e.kind
+                                            {
+                                                if self.active(
+                                                    observed,
+                                                    e,
+                                                    Some(rule),
+                                                    spot,
+                                                    strike,
+                                                )? {
+                                                    let j = self
+                                                        .resets
+                                                        .iter()
+                                                        .position(|(_, id)| id == &e.source_id)
+                                                        .ok_or_else(|| {
+                                                            invalid(
+                                                                "missing persistent reset owner",
+                                                            )
+                                                        })?;
+                                                    next_mask |= 1 << j;
+                                                }
                                             }
                                         }
                                     }
+                                    let dest = next_mask * self.legal.count + observed;
+                                    values[row][i] = old[dest][i];
+                                    cash[row][i] = old_cash[dest][i];
                                 }
-                                let dest = next_mask * self.legal.count + observed;
-                                values[row][i] = old[dest][i];
-                                cash[row][i] = old_cash[dest][i];
                             }
                         }
                     }
@@ -6590,7 +6632,59 @@ pub(crate) fn prepare_pending_basis_bridge(
     })
 }
 
+fn action_floor_shadow(
+    spot: JumpJet,
+    action: &CorporateAction,
+    positive_side: bool,
+) -> (JumpJet, bool) {
+    let (offset, divisor) = match action {
+        CorporateAction::Dividend {
+            amount_per_share, ..
+        } => (-amount_per_share, 1.0),
+        CorporateAction::EquityDistribution {
+            cash_dividend_per_share,
+            bonus_share_rate,
+            new_share_rate,
+            new_share_price,
+            ..
+        } if *bonus_share_rate >= 0.0 && *new_share_rate >= 0.0 => (
+            new_share_price * new_share_rate - cash_dividend_per_share,
+            1.0 + bonus_share_rate + new_share_rate,
+        ),
+        _ => return (corporate_action_spot(spot, action), false),
+    };
+    let raw = spot + offset;
+    let tie = raw.val.abs() <= 1e-12 * (1.0 + offset.abs()) && raw.d.iter().any(|d| *d != 0.0);
+    let mut result = corporate_action_spot(spot, action);
+    if tie && positive_side {
+        result.d = raw.d.map(|d| d / divisor);
+    }
+    (result, tie)
+}
+
 trait DeliveryTransport {
+    fn chronological_reset_layers(&self) -> bool {
+        false
+    }
+    fn legal_layers(
+        &self,
+        _c: &ResolvedConvertibleBond,
+        _max: usize,
+    ) -> Result<Option<LegalLayers>, CbPricingError> {
+        Ok(None)
+    }
+    fn project_history(
+        &self,
+        _e: &DeliveryEngine<'_>,
+        _old: &DeliveryGrid,
+        _date: Date,
+        _notice: Option<&NoticeClaim>,
+    ) -> Result<Option<DeliveryGrid>, CbPricingError> {
+        Ok(None)
+    }
+    fn reverse_exercise_tie(&self, _a: JumpJet, _ab: JumpJet, _b: JumpJet, _bb: JumpJet) -> bool {
+        false
+    }
     fn dimensions(&self) -> usize;
     fn primary_spot(&self, index: usize) -> f64;
     fn reserve(&self, states: usize, notices: usize) -> Result<(), CbPricingError>;
@@ -7525,7 +7619,9 @@ impl RawAfxContext<'_> {
                     for i in 0..n {
                         let mut x = self.node(i);
                         let fx = self.fx(x, leg, true);
-                        x[leg] = corporate_action_spot(x[leg], action);
+                        let (mapped, tie) = action_floor_shadow(x[leg], action, self.left.get());
+                        self.knot.set(self.knot.get() || tie);
+                        x[leg] = mapped;
                         shares[i] = self.interp(&old, x)? * factor + fx * amount;
                         share_cash[i] = self.interp(&old_cash, x)? * factor + fx * amount;
                     }
@@ -8357,7 +8453,14 @@ struct EbContext<'a> {
     spreads: DeliverySpreads,
     numerics: &'a EbTwoNamePideConfig,
     risk: &'a [EbTwoNameRiskParameter],
+    pledge: Option<&'a EbPledgeCloseoutTerms>,
+    pledge_risk: &'a [EbPledgeRiskParameter],
+    geometry: Option<&'a EbPanelGeometry>,
+    rolling_law: Option<&'a JumpLaw>,
     spots: Vec<f64>,
+    coordinates: Vec<JumpJet>,
+    left: std::cell::Cell<bool>,
+    exercise_ties: std::cell::Cell<[bool; 32]>,
     jumps: Vec<(JumpJet, JumpJet)>,
     jump_rate: JumpJet,
     affine: std::cell::RefCell<std::collections::BTreeMap<(usize, usize), EbAffineContinuation>>,
@@ -8376,6 +8479,25 @@ impl EbContext<'_> {
             d: std::array::from_fn(|i| f64::from(self.risk.get(i) == Some(&p))),
         }
     }
+    fn pledge_seed(&self, x: f64, p: EbPledgeRiskParameter) -> JumpJet {
+        JumpJet {
+            val: x,
+            d: std::array::from_fn(|i| {
+                f64::from(
+                    i >= self.risk.len()
+                        && self.pledge_risk.get(i.wrapping_sub(self.risk.len())) == Some(&p),
+                )
+            }),
+        }
+    }
+    fn gamma(&self) -> JumpJet {
+        self.pledge.map_or(jc(1.0), |p| {
+            self.pledge_seed(
+                p.pending_segregated_fraction,
+                EbPledgeRiskParameter::PendingSegregatedFraction,
+            )
+        })
+    }
     fn mark(&self, x: JumpJet) {
         let mut k = self.kinks.get();
         for j in 0..32 {
@@ -8384,8 +8506,7 @@ impl EbContext<'_> {
         self.kinks.set(k);
     }
     fn stock(&self, i: usize) -> JumpJet {
-        self.seed(self.market.spot, EbTwoNameRiskParameter::Spot)
-            * (self.spots[i] / self.market.spot)
+        self.coordinates[i]
     }
     fn intensity(&self, t: f64) -> [JumpJet; 3] {
         let c = &self.model.intensities;
@@ -8417,6 +8538,17 @@ impl EbContext<'_> {
                 .adjust_elected_shares_for_corporate_actions,
         }
     }
+    fn live_recovery(&self, recovery: f64) -> JumpJet {
+        let r = self.seed(recovery, EbTwoNameRiskParameter::LiveCashRecovery);
+        if self.rolling_law.is_some() {
+            let supported = self.contract.spec.spec.credit_support.secured
+                || self.contract.spec.spec.credit_support.guarantor.is_some();
+            (if supported { jc(0.25) + r * 0.75 } else { r })
+                * crate::resolve::default_cash_recovery_fraction(self.contract)
+        } else {
+            r
+        }
+    }
     fn closeout(
         &self,
         stock: JumpJet,
@@ -8425,6 +8557,34 @@ impl EbContext<'_> {
         cash_only: bool,
         tail: bool,
     ) -> JumpJet {
+        if let Some(p) = self.pledge {
+            let EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery } =
+                self.model.live_default
+            else {
+                unreachable!()
+            };
+            let r = self.live_recovery(recovery);
+            let coverage = self.pledge_seed(p.live_coverage, EbPledgeRiskParameter::LiveCoverage);
+            let haircut = self.pledge_seed(
+                p.liquidation_haircut,
+                EbPledgeRiskParameter::LiquidationHaircut,
+            );
+            let collateral = (jc(1.0) - haircut) * coverage * ratio * stock;
+            let tie = (collateral.val - principal).abs() <= 1e-12 * (1.0 + principal);
+            if tie && r.val < 1.0 {
+                self.mark(collateral);
+            }
+            let capped = if if tie {
+                self.left.get()
+            } else {
+                collateral.val < principal
+            } {
+                collateral
+            } else {
+                jc(principal)
+            };
+            return r * principal + (jc(1.0) - r) * capped;
+        }
         let (recovery, fraction, greater) = match self.model.live_default {
             EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery } => (recovery, 0.0, false),
             EbLiveDefaultSettlement::PostDefaultShares {
@@ -8435,7 +8595,7 @@ impl EbContext<'_> {
                 fraction_of_conversion_shares,
             } => (cash_recovery, fraction_of_conversion_shares, true),
         };
-        let cash = self.seed(recovery, EbTwoNameRiskParameter::LiveCashRecovery) * principal;
+        let cash = self.live_recovery(recovery) * principal;
         let shares = stock * (ratio * fraction);
         let use_shares = if tail {
             fraction * ratio > 0.0
@@ -8453,6 +8613,74 @@ impl EbContext<'_> {
             cash
         }
     }
+    fn closeout_tail(
+        &self,
+        retention: JumpJet,
+        principal: f64,
+        ratio: f64,
+        cash_only: bool,
+    ) -> [JumpJet; 2] {
+        if let Some(p) = self.pledge {
+            let EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery } =
+                self.model.live_default
+            else {
+                unreachable!()
+            };
+            let retained = retention * (ratio * p.live_coverage * (1.0 - p.liquidation_haircut));
+            return [
+                jc(0.0),
+                if retained.val > 0.0 {
+                    jc(principal)
+                } else {
+                    self.live_recovery(recovery) * principal
+                },
+            ];
+        }
+        let (recovery, fraction, greater) = match self.model.live_default {
+            EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery } => (recovery, 0.0, false),
+            EbLiveDefaultSettlement::PostDefaultShares {
+                fraction_of_conversion_shares,
+            } => (0.0, fraction_of_conversion_shares, false),
+            EbLiveDefaultSettlement::GreaterOfCashAndShares {
+                cash_recovery,
+                fraction_of_conversion_shares,
+            } => (cash_recovery, fraction_of_conversion_shares, true),
+        };
+        let slope = retention * (ratio * fraction);
+        if slope.val > 0.0 || !greater && fraction > 0.0 {
+            [
+                if cash_only {
+                    jc(0.0)
+                } else {
+                    slope * self.stock(self.spots.len() - 1)
+                },
+                jc(0.0),
+            ]
+        } else {
+            [jc(0.0), self.live_recovery(recovery) * principal]
+        }
+    }
+    fn interval(&self, x: JumpJet) -> usize {
+        let n = self.spots.len();
+        let hi = self.spots.partition_point(|s| *s < x.val).clamp(1, n - 1);
+        if (x.val - self.spots[hi]).abs() <= 1e-12 * (1.0 + x.val.abs()) {
+            let relative = x - self.stock(hi);
+            if relative.d.iter().any(|d| d.abs() > 1e-14) {
+                self.mark(relative);
+                if self.left.get() && hi + 1 < n {
+                    return hi + 1;
+                }
+            }
+        }
+        hi
+    }
+    fn action_spot(&self, x: JumpJet, a: &CorporateAction) -> JumpJet {
+        let (mapped, tie) = action_floor_shadow(x, a, self.left.get());
+        if tie {
+            self.mark(x);
+        }
+        mapped
+    }
     fn matrix(
         &self,
         l: f64,
@@ -8465,11 +8693,11 @@ impl EbContext<'_> {
         let tail = 4 * n;
         let source = tail + 8;
         let mut rows = vec![vec![]; source + 1];
-        let rd = self.seed(
+        let mut rd = self.seed(
             self.market.instantaneous_rate(l, r),
             EbTwoNameRiskParameter::ParallelRate,
         );
-        let q = self.seed(
+        let mut q = self.seed(
             self.market.average_borrow_rate(l, r),
             EbTwoNameRiskParameter::Carry,
         ) + if matches!(component, EbComponent::Live { .. } | EbComponent::Equity) {
@@ -8480,11 +8708,32 @@ impl EbContext<'_> {
                 EbTwoNameRiskParameter::PendingBorrow,
             )
         };
-        let sigma = self.seed(
+        let mut sigma = self.seed(
             self.market.equity_surface.unwrap().flat_volatility,
             EbTwoNameRiskParameter::FlatVolatility,
         );
-        let [li, le, lc] = self.intensity((l + r) * 0.5);
+        let [mut li, le, lc] = self.intensity((l + r) * 0.5);
+        if let Some(law) = self.rolling_law {
+            let seeds = law.event_seeds(self.market, l, r);
+            rd.d = seeds[2];
+            sigma.d = seeds[1];
+            q.d = std::array::from_fn(|j| {
+                seeds[5][j]
+                    + if matches!(component, EbComponent::Live { .. } | EbComponent::Equity) {
+                        0.0
+                    } else {
+                        self.seed(
+                            self.spreads.pending_borrow_shift,
+                            EbTwoNameRiskParameter::PendingBorrow,
+                        )
+                        .d[j]
+                    }
+            });
+            li = JumpJet {
+                val: self.market.average_hazard_rate(l, r),
+                d: seeds[3],
+            };
+        }
         let alpha = jc(1.0)
             - self.seed(
                 self.model.issuer_only_stock_loss,
@@ -8500,30 +8749,41 @@ impl EbContext<'_> {
                 fixed_cash_recovery,
             } => fixed_cash_recovery,
         };
-        let pending_rec = self.seed(recovery, EbTwoNameRiskParameter::PendingCashRecovery);
-        let unsecured = !matches!(component, EbComponent::Equity)
+        let pending_rec = if let Some(p) = self.pledge {
+            if matches!(component, EbComponent::Recovery) {
+                (jc(1.0) - self.gamma())
+                    * self.pledge_seed(
+                        p.pending_unsecured_recovery,
+                        EbPledgeRiskParameter::PendingUnsecuredRecovery,
+                    )
+            } else {
+                self.pledge_seed(
+                    p.pending_fixed_cash_recovery,
+                    EbPledgeRiskParameter::PendingFixedCashRecovery,
+                )
+            }
+        } else {
+            self.seed(recovery, EbTwoNameRiskParameter::PendingCashRecovery)
+        };
+        let unsecured = self.pledge.is_none()
+            && !matches!(component, EbComponent::Equity)
             && matches!(
                 self.policy.issuer_default,
                 EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { .. }
             );
-        let top = self.spots[n - 1];
+        let top = self.stock(n - 1);
         // All extrapolation is through these explicit coupled affine tail
         // coordinates (a*Smax,b), never through negative grid weights.
         let interpolate = |state: usize, x: JumpJet| -> Vec<(usize, JumpJet)> {
             if state >= 2 {
                 return vec![(state * n, jc(1.0))];
             }
-            if x.val > top {
+            if x.val > top.val {
                 return vec![(tail + 2 * state, x / top), (tail + 2 * state + 1, jc(1.0))];
             }
-            let hi = self.spots.partition_point(|s| *s < x.val).clamp(1, n - 1);
+            let hi = self.interval(x);
             let lo = hi - 1;
-            let w = (x - self.spots[lo]) / (self.spots[hi] - self.spots[lo]);
-            if self.spots.binary_search_by(|s| s.total_cmp(&x.val)).is_ok()
-                && x.d.iter().any(|d| *d != 0.0)
-            {
-                self.mark(x);
-            }
+            let w = (x - self.stock(lo)) / (self.stock(hi) - self.stock(lo));
             vec![(state * n + lo, jc(1.0) - w), (state * n + hi, w)]
         };
         for state in 0..4 {
@@ -8547,27 +8807,36 @@ impl EbContext<'_> {
                 - self.jump_rate * kappa;
             for i in 0..n {
                 let row = state * n + i;
-                let s = if equity { self.spots[i] } else { 0.0 };
+                let s = if equity { self.stock(i) } else { jc(0.0) };
                 let mut add = |col, rate: JumpJet| {
                     rows[row].push((col, rate));
                 };
                 if equity && i > 0 {
-                    let down = self.spots[i] - self.spots[i - 1];
+                    let down = self.stock(i) - self.stock(i - 1);
                     let up = if i + 1 < n {
-                        self.spots[i + 1] - self.spots[i]
+                        self.stock(i + 1) - self.stock(i)
                     } else {
                         down
                     };
                     let variance = sigma * sigma * (s * s);
                     let diffusion_down = variance / (down * (down + up));
                     let diffusion_up = variance / (up * (down + up));
-                    let positive = if drift.val >= 0.0 { drift } else { jc(0.0) };
-                    let negative = if drift.val < 0.0 { -drift } else { jc(0.0) };
+                    let tie = drift.val.abs() <= 1e-14 && drift.d.iter().any(|d| *d != 0.0);
+                    if tie {
+                        self.mark(drift);
+                    }
+                    let upwind = if tie {
+                        !self.left.get()
+                    } else {
+                        drift.val >= 0.0
+                    };
+                    let positive = if upwind { drift } else { jc(0.0) };
+                    let negative = if !upwind { -drift } else { jc(0.0) };
                     let lower = diffusion_down + negative * (s / down);
                     let upper = diffusion_up + positive * (s / up);
                     add(row, -lower - upper - self.jump_rate);
                     add(state * n + i - 1, lower);
-                    for (col, w) in interpolate(state, jc(s + up)) {
+                    for (col, w) in interpolate(state, s + up) {
                         add(col, upper * w);
                     }
                     for (x, p) in &self.jumps {
@@ -8586,17 +8855,9 @@ impl EbContext<'_> {
                                 cash,
                             } => add(
                                 source,
-                                rate * self.closeout(
-                                    post * self
-                                        .seed(self.market.spot, EbTwoNameRiskParameter::Spot)
-                                        / self.market.spot,
-                                    principal,
-                                    ratio,
-                                    cash,
-                                    false,
-                                ) / scale,
+                                rate * self.closeout(post, principal, ratio, cash, false) / scale,
                             ),
-                            EbComponent::Recovery if unsecured => {
+                            EbComponent::Recovery if unsecured || self.pledge.is_some() => {
                                 add(source, rate * pending_rec / scale)
                             }
                             EbComponent::Cash if !unsecured => {
@@ -8643,30 +8904,13 @@ impl EbContext<'_> {
                                     ratio,
                                     cash,
                                 } => {
-                                    let hi = self.closeout(
-                                        retention * self.stock(n - 1),
-                                        principal,
-                                        ratio,
-                                        cash,
-                                        true,
-                                    );
-                                    let intercept = self.closeout(
-                                        jc(0.0),
-                                        principal,
-                                        ratio,
-                                        cash,
-                                        retention.val > 0.0,
-                                    );
-                                    add(
-                                        source,
-                                        rate * if part == 0 {
-                                            (hi - intercept) / scale
-                                        } else {
-                                            intercept / scale
-                                        },
-                                    );
+                                    let coefficients =
+                                        self.closeout_tail(retention, principal, ratio, cash);
+                                    add(source, rate * coefficients[part] / scale);
                                 }
-                                EbComponent::Recovery if unsecured && part == 1 => {
+                                EbComponent::Recovery
+                                    if (unsecured || self.pledge.is_some()) && part == 1 =>
+                                {
                                     add(source, rate * pending_rec / scale)
                                 }
                                 EbComponent::Cash if !unsecured && part == 1 => {
@@ -8733,7 +8977,7 @@ impl EbContext<'_> {
     ) -> Result<Vec<JumpJet>, CbPricingError> {
         let n = self.spots.len();
         let mut initial = values.to_vec();
-        let top = self.spots[n - 1];
+        let top = self.stock(n - 1);
         let edges: [JumpJet; 8] = std::array::from_fn(|i| values[(i / 2) * n + n - 2 + i % 2]);
         let prior = self.affine.borrow();
         if let Some(tail) = prior.get(&key).filter(|tail| {
@@ -8748,7 +8992,7 @@ impl EbContext<'_> {
         } else {
             for state in 0..4 {
                 let slope = (values[state * n + n - 1] - values[state * n + n - 2])
-                    / (self.spots[n - 1] - self.spots[n - 2]);
+                    / (self.stock(n - 1) - self.stock(n - 2));
                 initial.push(slope * top);
                 initial.push(values[state * n + n - 1] - slope * top);
             }
@@ -8758,7 +9002,7 @@ impl EbContext<'_> {
             + match component {
                 EbComponent::Live {
                     principal, ratio, ..
-                } => principal + ratio * top,
+                } => principal + ratio * top.val,
                 _ => 1.0,
             };
         initial.push(jc(scale));
@@ -8767,7 +9011,7 @@ impl EbContext<'_> {
         let mut stock = vec![0.0; 4 * n + 9];
         for state in 0..2 {
             stock[state * n..(state + 1) * n].copy_from_slice(&self.spots);
-            stock[4 * n + 2 * state] = top;
+            stock[4 * n + 2 * state] = top.val;
         }
         let carry = self.market.instantaneous_rate(l, r) - self.market.average_borrow_rate(l, r);
         let mut constant = vec![1.0; 4 * n + 9];
@@ -8798,7 +9042,7 @@ impl EbContext<'_> {
             }
         }
         self.martingale.set(self.martingale.get().max(residual));
-        if residual > 1e-10 * (1.0 + top) {
+        if residual > 1e-10 * (1.0 + top.val) {
             return Err(CbPricingError::Solver(
                 "EB lifted stock martingale residual".into(),
             ));
@@ -8814,7 +9058,11 @@ impl EbContext<'_> {
         }
         // Freeze a strict local dominance neighborhood, including the discount
         // source coordinate. No derivative of a max/dominating-rate selection.
-        nu = 1.25 * (nu + discount.val.abs() + 1.0);
+        nu = self
+            .geometry
+            .map_or(1.25 * (nu + discount.val.abs() + 1.0), |g| {
+                g.uniformization_rate
+            });
         let mut p = rows;
         for (i, row) in p.iter_mut().enumerate() {
             for (_, v) in row.iter_mut() {
@@ -8830,7 +9078,7 @@ impl EbContext<'_> {
             .iter()
             .map(|r| r.iter().map(|(_, x)| x.val.abs()).sum::<f64>())
             .fold(1.0_f64, f64::max);
-        let dnorm = (0..self.risk.len())
+        let dnorm = (0..self.risk.len() + self.pledge_risk.len())
             .map(|j| {
                 p.iter()
                     .map(|r| r.iter().map(|(_, x)| x.d[j].abs()).sum::<f64>())
@@ -8929,7 +9177,7 @@ impl EbContext<'_> {
         if state >= 2 {
             return Ok(slice[0]);
         }
-        let hi = self.spots.partition_point(|x| *x < s.val).clamp(1, n - 1);
+        let hi = self.interval(s);
         let lo = hi - 1;
         let value = slice[lo]
             + (s - self.stock(lo)) / (self.stock(hi) - self.stock(lo)) * (slice[hi] - slice[lo]);
@@ -8946,14 +9194,15 @@ impl EbContext<'_> {
             .retain(|(component, _), _| *component < 2);
         self.cohorts.set(self.cohorts.get() + 1);
         let n = self.spots.len();
-        let unsecured = matches!(
-            self.policy.issuer_default,
-            EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { .. }
-        );
+        let unsecured = self.pledge.is_none()
+            && matches!(
+                self.policy.issuer_default,
+                EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { .. }
+            );
         let mut share: Vec<_> = (0..4 * n)
             .map(|i| {
                 if i / n < 2 && (!unsecured || i / n == 0) {
-                    self.stock(i % n)
+                    self.stock(i % n) * if i / n == 1 { self.gamma() } else { jc(1.0) }
                 } else {
                     jc(0.0)
                 }
@@ -8978,6 +9227,14 @@ impl EbContext<'_> {
         for k in 1..count {
             times.push(left + (right - left) * k as f64 / count as f64);
         }
+        let dated_default = if self.rolling_law.is_some() {
+            pending_default_date(self.contract)?
+        } else {
+            None
+        };
+        if let Some(d) = dated_default {
+            times.push((d - self.market.valuation_date) as f64 / 365.0);
+        }
         let maps = delivery_passive_maps(self.contract, self.market, start, end)?;
         times.extend(
             maps.keys()
@@ -8992,6 +9249,24 @@ impl EbContext<'_> {
                 .valuation_date
                 .add_days((w[1] * 365.0).round() as i32);
             if (date - self.market.valuation_date) as f64 / 365.0 == w[1] {
+                if dated_default == Some(date) {
+                    share.fill(jc(0.0));
+                    share_cash.fill(jc(0.0));
+                    cash.fill(jc(0.0));
+                    let rec = match self.policy.issuer_default {
+                        EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { recovery } => {
+                            self.seed(recovery, EbTwoNameRiskParameter::PendingCashRecovery)
+                        }
+                        _ => jc(0.0),
+                    };
+                    for (i, r) in recovery.iter_mut().enumerate() {
+                        *r = if i / n == 0 || i / n == 2 {
+                            rec
+                        } else {
+                            jc(0.0)
+                        };
+                    }
+                }
                 for a in maps.get(&date).into_iter().flatten().rev() {
                     let factor = pending_action_factor(a, &self.pending_policy())?;
                     let amount = if self.policy.dividend_entitlement
@@ -9015,14 +9290,14 @@ impl EbContext<'_> {
                     for i in 0..4 * n {
                         let state = i / n;
                         let x = if state < 2 {
-                            corporate_action_spot(self.stock(i % n), a)
+                            self.action_spot(self.stock(i % n), a)
                         } else {
                             jc(0.0)
                         };
                         let entitled = if state < 2 && (!unsecured || state == 0) {
-                            amount
+                            jc(amount) * if state == 1 { self.gamma() } else { jc(1.0) }
                         } else {
-                            0.0
+                            jc(0.0)
                         };
                         share[i] = self.interpolate(&old, state, x)? * factor + entitled;
                         share_cash[i] = self.interpolate(&oldcash, state, x)? * factor + entitled;
@@ -9063,6 +9338,15 @@ impl EbContext<'_> {
     }
 }
 impl DeliveryTransport for EbContext<'_> {
+    fn reverse_exercise_tie(&self, a: JumpJet, ab: JumpJet, b: JumpJet, bb: JumpJet) -> bool {
+        let mut ties = self.exercise_ties.get();
+        for (j, tie) in ties.iter_mut().enumerate() {
+            *tie |= (a.d[j] - b.d[j]).abs() > 1e-10 * (1.0 + a.d[j].abs().max(b.d[j].abs()))
+                || (ab.d[j] - bb.d[j]).abs() > 1e-10 * (1.0 + ab.d[j].abs().max(bb.d[j].abs()));
+        }
+        self.exercise_ties.set(ties);
+        self.left.get()
+    }
     fn dimensions(&self) -> usize {
         4 * self.spots.len()
     }
@@ -9119,7 +9403,7 @@ impl DeliveryTransport for EbContext<'_> {
             v,
             state,
             if state < 2 {
-                corporate_action_spot(self.stock(i % self.spots.len()), a)
+                self.action_spot(self.stock(i % self.spots.len()), a)
             } else {
                 jc(0.0)
             },
@@ -9152,7 +9436,13 @@ impl DeliveryTransport for EbContext<'_> {
                     jc(0.0)
                 };
                 let election = spot * d.shares + d.fixed_cash;
-                let fixed = basis.cash[i] * d.fixed_cash + basis.recovery[i] * election;
+                let fixed = basis.cash[i] * d.fixed_cash
+                    + basis.recovery[i]
+                        * if self.pledge.is_some() {
+                            election - d.fixed_cash
+                        } else {
+                            election
+                        };
                 value[i] = basis.share[i] * d.shares + fixed;
                 cash[i] = basis.share_cash[i] * d.shares + fixed;
             }
@@ -9266,6 +9556,48 @@ pub fn price_eb_two_name_jump_delivery_with_tangents(
     numerics: &EbTwoNamePideConfig,
     risk: &EbTwoNameTangentRequest<'_>,
 ) -> Result<EbTwoNameDeliveryReport, CbPricingError> {
+    Ok(eb_price(
+        c,
+        m,
+        model,
+        claim,
+        delivery,
+        None,
+        clauses,
+        spreads,
+        numerics,
+        risk,
+        &[],
+        None,
+    )?
+    .pricing)
+}
+
+pub(crate) fn eb_price(
+    c: &ResolvedConvertibleBond,
+    m: &ConvertibleMarketSnapshot,
+    model: &EbTwoNameJumpModel,
+    claim: EbTwoNameClaim<'_>,
+    delivery: &EbTwoNameDeliveryPolicy,
+    pledge: Option<&EbPledgeCloseoutTerms>,
+    clauses: &DeliveryClauseConfig,
+    spreads: DeliverySpreads,
+    numerics: &EbTwoNamePideConfig,
+    risk: &EbTwoNameTangentRequest<'_>,
+    pledge_risk: &[EbPledgeRiskParameter],
+    geometry: Option<&EbPanelGeometry>,
+) -> Result<EbPledgedDeliveryReport, CbPricingError> {
+    if let Some(p) = pledge {
+        p.validate(model, delivery)?;
+    }
+    if risk.parameters.len() + pledge_risk.len() > 32
+        || pledge_risk
+            .iter()
+            .enumerate()
+            .any(|(i, p)| pledge_risk[..i].contains(p))
+    {
+        return Err(invalid("duplicate or excessive EB tangent lanes"));
+    }
     let dead = matches!(
         claim,
         EbTwoNameClaim::FrozenDelivery {
@@ -9276,8 +9608,16 @@ pub fn price_eb_two_name_jump_delivery_with_tangents(
     if dead && m.spot != 0.0 {
         return Err(invalid("equity-dead EB frozen state requires S=0"));
     }
+    let volatility = m
+        .equity_surface
+        .as_ref()
+        .ok_or_else(|| invalid("delivery volatility missing"))?
+        .flat_volatility;
+    if !nonnegative(volatility) {
+        return Err(invalid("invalid delivery volatility"));
+    }
     let mut market = m.clone();
-    if dead {
+    if dead || market.spot == 0.0 {
         market.spot = 1.0;
         if let Some(s) = &mut market.equity_surface {
             s.spot = 1.0;
@@ -9426,6 +9766,7 @@ pub fn price_eb_two_name_jump_delivery_with_tangents(
         sigma_j: 0.0,
     });
     let mut law = JumpLaw::new(jump, &cfg)?;
+    law.geometry = geometry.map(|g| g.jumps.clone());
     let jump_parameters: Vec<_> = risk
         .parameters
         .iter()
@@ -9463,7 +9804,7 @@ pub fn price_eb_two_name_jump_delivery_with_tangents(
     // Select a fixed integer-width chart whose last two positive nodes lie
     // beyond every admitted terminal/closeout cash-to-share switch and cash
     // action floor. A cash-only finite grid is not an equity tail closure.
-    let mut tail_threshold = market.spot;
+    let mut tail_threshold = c.spec.spec.conversion.initial_price.max(f64::MIN_POSITIVE);
     if matches!(claim, EbTwoNameClaim::LiveConvertible) {
         let cash = c
             .event_book
@@ -9481,18 +9822,6 @@ pub fn price_eb_two_name_jump_delivery_with_tangents(
         if ratio > 0.0 {
             tail_threshold = tail_threshold.max(cash / ratio);
         }
-        if let EbLiveDefaultSettlement::GreaterOfCashAndShares {
-            cash_recovery,
-            fraction_of_conversion_shares,
-        } = model.live_default
-        {
-            let retained =
-                ratio * fraction_of_conversion_shares * (1.0 - model.issuer_only_stock_loss);
-            if retained > 0.0 {
-                tail_threshold =
-                    tail_threshold.max(cash_recovery * c.spec.spec.face_per_unit / retained);
-            }
-        }
     }
     for a in &c.spec.spec.corporate_actions {
         tail_threshold += match a {
@@ -9507,16 +9836,27 @@ pub fn price_eb_two_name_jump_delivery_with_tangents(
         };
     }
     tail_threshold += m.dividends.iter().map(|d| d.amount).sum::<f64>();
-    let required = (4.0 * tail_threshold / market.spot).ln().max(0.0).ceil();
-    let width = n.log_half_width.max(required);
-    if !width.is_finite() {
-        return Err(invalid("EB affine tail domain is unrepresentable"));
+    let root = JumpJet {
+        val: market.spot,
+        d: std::array::from_fn(|i| {
+            f64::from(risk.parameters.get(i) == Some(&EbTwoNameRiskParameter::Spot) && m.spot > 0.0)
+        }),
+    };
+    let a = jc(n.log_half_width);
+    let b = jc(4.0_f64.ln());
+    let d = jc((4.0 * tail_threshold).ln()) - root.ln();
+    let shift = a.val.max(b.val).max(d.val);
+    let width = jc(shift) + ((a - shift).exp() + (b - shift).exp() + (d - shift).exp()).ln();
+    let mut coordinates = vec![jc(0.0)];
+    coordinates.extend(
+        (0..n.spot_nodes)
+            .map(|i| root * (width * (-1.0 + 2.0 * i as f64 / (n.spot_nodes - 1) as f64)).exp()),
+    );
+    if let Some(g) = geometry {
+        coordinates = g.spots.iter().map(|s| jc(*s)).collect();
     }
-    let mut spots = vec![0.0];
-    spots.extend((0..n.spot_nodes).map(|i| {
-        market.spot * (-width + 2.0 * width * i as f64 / (n.spot_nodes - 1) as f64).exp()
-    }));
-    if spots.iter().any(|x| !x.is_finite()) {
+    let spots: Vec<_> = coordinates.iter().map(|s| s.val).collect();
+    if spots.iter().any(|x| !x.is_finite()) || spots.windows(2).any(|w| w[1] <= w[0]) {
         return Err(invalid("EB stock grid overflow"));
     }
     let context = EbContext {
@@ -9527,7 +9867,14 @@ pub fn price_eb_two_name_jump_delivery_with_tangents(
         spreads,
         numerics: n,
         risk: risk.parameters,
+        pledge,
+        pledge_risk,
+        geometry,
+        rolling_law: None,
         spots,
+        coordinates,
+        left: std::cell::Cell::new(false),
+        exercise_ties: std::cell::Cell::new([false; 32]),
         jumps: law.tangent_bins,
         jump_rate: JumpJet {
             val: law.lambda,
@@ -9545,82 +9892,104 @@ pub fn price_eb_two_name_jump_delivery_with_tangents(
         cohorts: std::cell::Cell::new(0),
     };
     context.reserve(1, 0)?;
-    let (price, cash, states) = match claim {
-        EbTwoNameClaim::FrozenDelivery { delivery: d, state } => {
-            if d.election_date > m.valuation_date
-                || d.settlement_date < d.election_date
-                || [d.shares, d.fixed_cash, d.election_value_for_recovery]
-                    .iter()
-                    .any(|x| !nonnegative(*x))
-            {
-                return Err(invalid("invalid frozen EB chronology/entitlement"));
-            }
-            if d.settlement_date <= m.valuation_date {
-                (jc(0.0), jc(0.0), 4)
-            } else {
-                let b = context.pending(m.valuation_date, d.settlement_date)?;
-                let mut shares = d.shares;
-                for (_, actions) in
-                    delivery_passive_maps(c, &market, d.election_date, m.valuation_date)?
+    let run = || -> Result<_, CbPricingError> {
+        Ok(match claim {
+            EbTwoNameClaim::FrozenDelivery { delivery: d, state } => {
+                if d.election_date > m.valuation_date
+                    || d.settlement_date < d.election_date
+                    || [d.shares, d.fixed_cash, d.election_value_for_recovery]
+                        .iter()
+                        .any(|x| !nonnegative(*x))
                 {
-                    for action in actions {
-                        shares *= pending_action_factor(&action, &context.pending_policy())?;
-                    }
+                    return Err(invalid("invalid frozen EB chronology/entitlement"));
                 }
-                let stock = if dead {
-                    jc(0.0)
+                if d.settlement_date <= m.valuation_date {
+                    (jc(0.0), jc(0.0), 4)
                 } else {
-                    context.seed(m.spot, EbTwoNameRiskParameter::Spot)
+                    let b = context.pending(m.valuation_date, d.settlement_date)?;
+                    let mut shares = d.shares;
+                    for (_, actions) in
+                        delivery_passive_maps(c, &market, d.election_date, m.valuation_date)?
+                    {
+                        for action in actions {
+                            shares *= pending_action_factor(&action, &context.pending_policy())?;
+                        }
+                    }
+                    let stock = if dead {
+                        jc(0.0)
+                    } else {
+                        context.seed(m.spot, EbTwoNameRiskParameter::Spot)
+                    };
+                    let s = state.index();
+                    let fixed = context.interpolate(&b.cash, s, stock)? * d.fixed_cash
+                        + context.interpolate(&b.recovery, s, stock)?
+                            * if pledge.is_some() {
+                                (d.election_value_for_recovery - d.fixed_cash).max(0.0)
+                            } else {
+                                d.election_value_for_recovery
+                            };
+                    (
+                        context.interpolate(&b.share, s, stock)? * shares + fixed,
+                        context.interpolate(&b.share_cash, s, stock)? * shares + fixed,
+                        4,
+                    )
+                }
+            }
+            EbTwoNameClaim::LiveConvertible => {
+                let horizon = (c.spec.spec.maturity_date - c.valuation_date) as f64 / 365.0;
+                let steps = (horizon * n.time_steps_per_year as f64).ceil().max(1.0);
+                if steps > n.max_transport_work as f64 {
+                    return Err(limit("EB time budget"));
+                }
+                let cfg = JumpAfvPideConfig {
+                    afv: AfvPdeConfig {
+                        spot_nodes: n.spot_nodes,
+                        time_steps: steps as usize,
+                        log_half_width: n.log_half_width,
+                        max_working_cells: n.max_working_cells,
+                        smoothing_width: n.smoothing_width,
+                        future_trigger_mode: crate::state::FutureTriggerMode::ExactDiscreteState,
+                        ..Default::default()
+                    },
+                    ..cfg
                 };
-                let s = state.index();
-                let fixed = context.interpolate(&b.cash, s, stock)? * d.fixed_cash
-                    + context.interpolate(&b.recovery, s, stock)? * d.election_value_for_recovery;
+                let policy = context.pending_policy();
+                let result = delivery_engine_full(
+                    c,
+                    &market,
+                    None,
+                    &cfg,
+                    &policy,
+                    clauses,
+                    &[],
+                    spreads,
+                    None,
+                    Some(&context),
+                )?;
+                let spot = context.seed(m.spot, EbTwoNameRiskParameter::Spot);
                 (
-                    context.interpolate(&b.share, s, stock)? * shares + fixed,
-                    context.interpolate(&b.share_cash, s, stock)? * shares + fixed,
-                    4,
+                    context.interpolate(&result.value, 0, spot)?,
+                    context.interpolate(&result.cash, 0, spot)?,
+                    result.states * 4,
                 )
             }
-        }
-        EbTwoNameClaim::LiveConvertible => {
-            let horizon = (c.spec.spec.maturity_date - c.valuation_date) as f64 / 365.0;
-            let steps = (horizon * n.time_steps_per_year as f64).ceil().max(1.0);
-            if steps > n.max_transport_work as f64 {
-                return Err(limit("EB time budget"));
-            }
-            let cfg = JumpAfvPideConfig {
-                afv: AfvPdeConfig {
-                    spot_nodes: n.spot_nodes,
-                    time_steps: steps as usize,
-                    log_half_width: n.log_half_width,
-                    max_working_cells: n.max_working_cells,
-                    smoothing_width: n.smoothing_width,
-                    future_trigger_mode: crate::state::FutureTriggerMode::ExactDiscreteState,
-                    ..Default::default()
-                },
-                ..cfg
-            };
-            let policy = context.pending_policy();
-            let result = delivery_engine_full(
-                c,
-                &market,
-                None,
-                &cfg,
-                &policy,
-                clauses,
-                &[],
-                spreads,
-                None,
-                Some(&context),
-            )?;
-            let spot = context.seed(m.spot, EbTwoNameRiskParameter::Spot);
-            (
-                context.interpolate(&result.value, 0, spot)?,
-                context.interpolate(&result.cash, 0, spot)?,
-                result.states * 4,
-            )
-        }
+        })
     };
+    let (price, cash, states) = run()?;
+    let candidates = context.kinks.get();
+    let ties = context.exercise_ties.get();
+    let mut unavailable = [false; 32];
+    if candidates.iter().chain(&ties).any(|v| *v) {
+        context.left.set(true);
+        context.affine.borrow_mut().clear();
+        let (other, other_cash, _) = run()?;
+        for j in 0..risk.parameters.len() + pledge_risk.len() {
+            let scale = 1.0 + price.val.abs() + price.d[j].abs().max(other.d[j].abs());
+            let cash_scale = 1.0 + cash.val.abs() + cash.d[j].abs().max(other_cash.d[j].abs());
+            unavailable[j] = (price.d[j] - other.d[j]).abs() > 1e-10 * scale
+                || (cash.d[j] - other_cash.d[j]).abs() > 1e-10 * cash_scale;
+        }
+    }
     if price.val < -1e-9 || cash.val < -1e-9 || cash.val > price.val + 1e-8 {
         return Err(invalid("EB positive total/cash decomposition failed"));
     }
@@ -9629,8 +9998,7 @@ pub fn price_eb_two_name_jump_delivery_with_tangents(
         .iter()
         .enumerate()
         .map(|(j, &parameter)| {
-            let unavailable =
-                dead && parameter == EbTwoNameRiskParameter::Spot || context.kinks.get()[j];
+            let unavailable = dead && parameter == EbTwoNameRiskParameter::Spot || unavailable[j];
             use EbTwoNameRiskParameter::*;
             let boundary = match parameter {
                 IssuerIntensityPillar(i) => model.intensities.issuer_only[i] == 0.0,
@@ -9678,7 +10046,11 @@ pub fn price_eb_two_name_jump_delivery_with_tangents(
                 _ => false,
             };
             let status = if unavailable {
-                DeliveryDerivativeStatus::InterpolationKnot
+                if ties[j] && !candidates[j] {
+                    DeliveryDerivativeStatus::ExerciseTie
+                } else {
+                    DeliveryDerivativeStatus::InterpolationKnot
+                }
             } else if boundary {
                 DeliveryDerivativeStatus::ParameterBoundary
             } else {
@@ -9705,34 +10077,78 @@ pub fn price_eb_two_name_jump_delivery_with_tangents(
             .ok_or_else(|| limit("EB refinement time"))?;
         refine.validate_refinement = false;
         Some(
-            price_eb_two_name_jump_delivery_with_tangents(
+            eb_price(
                 c,
                 m,
                 model,
                 claim,
                 delivery,
+                pledge,
                 clauses,
                 spreads,
                 &refine,
                 &EbTwoNameTangentRequest { parameters: &[] },
+                &[],
+                None,
             )?
+            .pricing
             .dirty_value
                 - price.val,
         )
     } else {
         None
     };
-    Ok(EbTwoNameDeliveryReport {
-        dirty_value: price.val,
-        cash_component: cash.val,
-        sensitivities,
-        legal_states: states,
-        pending_cohorts: context.cohorts.get(),
-        transport_steps: context.steps.get(),
-        max_martingale_residual: context.martingale.get(),
-        uniformization_tail_bound: context.tail.get(),
-        peak_working_cells: context.peak.get(),
-        refinement_price_change,
+    let pledge_sensitivities = pledge_risk
+        .iter()
+        .enumerate()
+        .map(|(k, &parameter)| {
+            let j = risk.parameters.len() + k;
+            EbPledgeSensitivity {
+                parameter,
+                price: (!unavailable[j]).then_some(price.d[j]),
+                cash_component: (!unavailable[j]).then_some(cash.d[j]),
+                status: if unavailable[j] {
+                    if ties[j] && !candidates[j] {
+                        DeliveryDerivativeStatus::ExerciseTie
+                    } else {
+                        DeliveryDerivativeStatus::InterpolationKnot
+                    }
+                } else if pledge.is_some_and(|p| match parameter {
+                    EbPledgeRiskParameter::LiveCoverage => p.live_coverage == 0.0,
+                    EbPledgeRiskParameter::LiquidationHaircut => {
+                        p.liquidation_haircut == 0.0 || p.liquidation_haircut == 1.0
+                    }
+                    EbPledgeRiskParameter::PendingSegregatedFraction => {
+                        p.pending_segregated_fraction == 0.0 || p.pending_segregated_fraction == 1.0
+                    }
+                    EbPledgeRiskParameter::PendingUnsecuredRecovery => {
+                        p.pending_unsecured_recovery == 0.0 || p.pending_unsecured_recovery == 1.0
+                    }
+                    EbPledgeRiskParameter::PendingFixedCashRecovery => {
+                        p.pending_fixed_cash_recovery == 0.0 || p.pending_fixed_cash_recovery == 1.0
+                    }
+                }) {
+                    DeliveryDerivativeStatus::ParameterBoundary
+                } else {
+                    DeliveryDerivativeStatus::SmoothBranch
+                },
+            }
+        })
+        .collect();
+    Ok(EbPledgedDeliveryReport {
+        pledge_sensitivities,
+        pricing: EbTwoNameDeliveryReport {
+            dirty_value: price.val,
+            cash_component: cash.val,
+            sensitivities,
+            legal_states: states,
+            pending_cohorts: context.cohorts.get(),
+            transport_steps: context.steps.get(),
+            max_martingale_residual: context.martingale.get(),
+            uniformization_tail_bound: context.tail.get(),
+            peak_working_cells: context.peak.get(),
+            refinement_price_change,
+        },
     })
 }
 

@@ -2193,3 +2193,36 @@ fn w11_non_json_distribution_decoder_rejects_nonfinite_mass() {
         assert!(TriggerStateDistribution::deserialize(raw).is_err());
     }
 }
+
+
+#[test]
+fn w12_repair_distribution_sequence_schema() {
+    let d = TriggerStateDistribution::new(
+        TriggerStateSpace::new(
+            TriggerRule {
+                required_days: 1,
+                window_days: 1,
+                ..Default::default()
+            },
+            2,
+        )
+        .unwrap(),
+    );
+    let wire = serde_json::to_value(&d).unwrap();
+    let sequence = serde_json::json!([wire["space"], wire["masses"], wire["scratch"]]);
+    let actual = serde_json::from_value::<TriggerStateDistribution>(sequence.clone());
+
+    assert!(actual.is_ok());
+    let mut wire = sequence.as_array().unwrap().clone();
+    wire[2] = serde_json::json!([900.0, -700.0, 400.0]);
+    let restored: TriggerStateDistribution =
+        serde_json::from_value(serde_json::Value::Array(wire.clone())).unwrap();
+    assert_eq!(
+        serde_json::to_value(&restored).unwrap()["scratch"],
+        serde_json::json!([0.0, 0.0])
+    );
+    wire.pop();
+    assert!(
+        serde_json::from_value::<TriggerStateDistribution>(serde_json::Value::Array(wire)).is_ok()
+    );
+}

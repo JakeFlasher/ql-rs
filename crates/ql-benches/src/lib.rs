@@ -11,6 +11,8 @@ pub use harness::{
 
 mod suites;
 pub use suites::ccb_suite::{
+    benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt,
+    benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt_ordered,
     benchmark_ccb_multiequity_curvature_and_exact_compression,
     benchmark_ccb_multiequity_curvature_and_exact_compression_ordered,
 };

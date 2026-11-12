@@ -4095,3 +4095,357 @@ fn w11_raw_afx_joint_panel_recovers_three_spreads_and_native_jacobian() {
         }
     }
 }
+
+#[test]
+fn w12_eb_survival_panel_fixed_marginal_rank_and_box() {
+    let (c, mut m) = fixture(100.0);
+    m.credit_curve = None;
+    m.credit_recovery = None;
+    let model = EbTwoNameJumpModel {
+        intensities: EbMarkedIntensityCurve {
+            end_times: vec![1.0],
+            issuer_only: vec![0.2],
+            underlying_only: vec![0.3],
+            common: vec![0.05],
+        },
+        issuer_only_stock_loss: 0.0,
+        nondefault_jumps: None,
+        live_default: EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery: 0.4 },
+    };
+    let policy = EbTwoNameDeliveryPolicy {
+        issuer_default: EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { recovery: 0.0 },
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    let clauses = DeliveryClauseConfig::default();
+    let loadings = [
+        EbTwoNameParameterLoading {
+            column: 0,
+            parameter: EbTwoNameFitParameter::IssuerMarginalHazardPillar(0),
+            coefficient: 1.0,
+        },
+        EbTwoNameParameterLoading {
+            column: 1,
+            parameter: EbTwoNameFitParameter::UnderlyingMarginalHazardPillar(0),
+            coefficient: 1.0,
+        },
+        EbTwoNameParameterLoading {
+            column: 2,
+            parameter: EbTwoNameFitParameter::CoJumpHazardPillar(0),
+            coefficient: 1.0,
+        },
+    ];
+    let anchors = [
+        EbTwoNameAnchor::Survival {
+            name: EbCreditName::Issuer,
+            time: 1.0,
+        },
+        EbTwoNameAnchor::Survival {
+            name: EbCreditName::Underlying,
+            time: 1.0,
+        },
+        EbTwoNameAnchor::JointSurvival { time: 1.0 },
+    ];
+    let targets = [(-0.27_f64).exp(), (-0.34_f64).exp(), (-0.545_f64).exp()];
+    let rows: Vec<_> = anchors
+        .into_iter()
+        .zip(targets)
+        .map(|(anchor, target)| EbTwoNameDeliveryPanelRow {
+            contract: &c,
+            market: &m,
+            model: &model,
+            delivery: &policy,
+            pledge: None,
+            clauses: &clauses,
+            spreads: DeliverySpreads::default(),
+            instrument: EbTwoNamePanelInstrument::Anchor(anchor),
+            quote: DeliveryFitQuote::CashPerPosition {
+                target,
+                weight: 1.0,
+                scale: 1.0,
+            },
+            loadings: &loadings,
+            oas_reference: None,
+        })
+        .collect();
+    let mut cfg = EbTwoNameDeliveryCalibrationConfig {
+        solver: CbHybridDeliveryCalibrationConfig {
+            initial_shifts: vec![0.0; 3],
+            bounds: vec![(-0.025, 0.025); 3],
+            scales: vec![1.0; 3],
+            prior_center: vec![0.0; 3],
+            prior_precision: vec![0.0; 3],
+            gradient_tolerance: 1e-12,
+            ..Default::default()
+        },
+        numerics: EbTwoNamePideConfig {
+            spot_nodes: 9,
+            time_steps_per_year: 4,
+            ..Default::default()
+        },
+    };
+    let r = calibrate_eb_two_name_delivery_panel_joint(&rows, &cfg).unwrap();
+    assert_eq!(r.effective_rank, 3);
+    assert!(r.converged);
+    eprintln!(
+        "W12 K1 fitted={:?} quote-errors={:?}",
+        r.fitted_shifts, r.standardized_residuals
+    );
+    let reversed: Vec<_> = rows.iter().rev().copied().collect();
+    let permuted = calibrate_eb_two_name_delivery_panel_joint(&reversed, &cfg).unwrap();
+    for (a, b) in r.fitted_shifts.iter().zip(&permuted.fitted_shifts) {
+        assert!((a - b).abs() < 1e-10);
+    }
+    for (x, want) in r.fitted_shifts.iter().zip([0.02, -0.01, 0.015]) {
+        assert!((x - want).abs() < 1e-8, "{r:?}");
+    }
+    assert!(calibrate_eb_two_name_delivery_panel_joint(&rows[..2], &cfg).is_err());
+    cfg.solver.bounds[2] = (-0.025, 0.4);
+    assert!(calibrate_eb_two_name_delivery_panel_joint(&rows, &cfg).is_err());
+    // Thirty-two coordinates exercise affine extrema, not 2^32 corner enumeration.
+    cfg.solver.initial_shifts = vec![0.0; 32];
+    cfg.solver.bounds = vec![(0.0, 0.0); 32];
+    cfg.solver.scales = vec![1.0; 32];
+    cfg.solver.prior_center = vec![0.0; 32];
+    cfg.solver.prior_precision = vec![0.0; 32];
+    assert!(calibrate_eb_two_name_delivery_panel_joint(&rows, &cfg).is_ok());
+}
+
+#[test]
+fn w12_eb_anchor_credit_and_forward_oracles() {
+    let (_, mut m) = fixture(100.0);
+    m.credit_curve = None;
+    m.credit_recovery = None;
+    let model = EbTwoNameJumpModel {
+        intensities: EbMarkedIntensityCurve {
+            end_times: vec![1.0],
+            issuer_only: vec![0.2],
+            underlying_only: vec![0.3],
+            common: vec![0.05],
+        },
+        issuer_only_stock_loss: 0.3,
+        nondefault_jumps: Some(CcbJumpModel::Merton {
+            lambda: 0.2,
+            mu_j: -0.1,
+            sigma_j: 0.2,
+        }),
+        live_default: EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery: 0.4 },
+    };
+    let n = EbTwoNamePideConfig {
+        spot_nodes: 15,
+        time_steps_per_year: 4,
+        ..Default::default()
+    };
+    let request = EbTwoNameTangentRequest {
+        parameters: &[
+            EbTwoNameRiskParameter::Spot,
+            EbTwoNameRiskParameter::IssuerIntensityPillar(0),
+            EbTwoNameRiskParameter::UnderlyingIntensityPillar(0),
+            EbTwoNameRiskParameter::CommonIntensityPillar(0),
+        ],
+    };
+    let r = price_eb_two_name_anchor_with_tangents(
+        &m,
+        &model,
+        EbTwoNameAnchor::EquityForward { time: 1.0 },
+        &n,
+        &request,
+    )
+    .unwrap();
+    assert!((r.dirty_value - m.spot).abs() < 1e-8, "{r:?}");
+    assert!((r.sensitivities[0].price.unwrap() - 1.0).abs() < 1e-8);
+    for s in &r.sensitivities[1..] {
+        assert!(s.price.unwrap().abs() < 1e-8);
+    }
+    let r = price_eb_two_name_anchor_with_tangents(
+        &m,
+        &model,
+        EbTwoNameAnchor::CreditZeroCoupon {
+            name: EbCreditName::Issuer,
+            time: 1.0,
+            recovery: 0.4,
+        },
+        &n,
+        &request,
+    )
+    .unwrap();
+    let expected = (-0.28_f64).exp() + 0.1 * (1.0 - (-0.28_f64).exp()) / 0.28;
+    assert!((r.dirty_value - expected).abs() < 1e-12, "{r:?}");
+    assert!(r.sensitivities[2].price.unwrap().abs() < 1e-12);
+}
+
+#[test]
+fn w12_eb_five_stage_basis_telescopes_on_frozen_row_geometry() {
+    let (c, mut m) = fixture(100.0);
+    m.credit_curve = None;
+    m.credit_recovery = None;
+    let model = EbTwoNameJumpModel {
+        intensities: EbMarkedIntensityCurve {
+            end_times: vec![1.0],
+            issuer_only: vec![0.2],
+            underlying_only: vec![0.3],
+            common: vec![0.05],
+        },
+        issuer_only_stock_loss: 0.1,
+        nondefault_jumps: None,
+        live_default: EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery: 0.4 },
+    };
+    let policy = EbTwoNameDeliveryPolicy {
+        issuer_default: EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { recovery: 0.0 },
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    let pledge = EbPledgeCloseoutTerms {
+        live_coverage: 1.0,
+        liquidation_haircut: 0.2,
+        pending_segregated_fraction: 0.4,
+        pending_unsecured_recovery: 0.3,
+        pending_fixed_cash_recovery: 0.4,
+    };
+    let clauses = DeliveryClauseConfig::default();
+    let loadings = [
+        EbTwoNameParameterLoading {
+            column: 0,
+            parameter: EbTwoNameFitParameter::Pledge(EbPledgeRiskParameter::LiveCoverage),
+            coefficient: 1.0,
+        },
+        EbTwoNameParameterLoading {
+            column: 1,
+            parameter: EbTwoNameFitParameter::CoJumpHazardPillar(0),
+            coefficient: 1.0,
+        },
+        EbTwoNameParameterLoading {
+            column: 2,
+            parameter: EbTwoNameFitParameter::LiquidityOas,
+            coefficient: 1.0,
+        },
+    ];
+    let mut rows = [EbTwoNameDeliveryPanelRow {
+        contract: &c,
+        market: &m,
+        model: &model,
+        delivery: &policy,
+        pledge: Some(&pledge),
+        clauses: &clauses,
+        spreads: DeliverySpreads {
+            liquidity_oas: 0.01,
+            ..Default::default()
+        },
+        instrument: EbTwoNamePanelInstrument::Bond(EbTwoNameClaim::LiveConvertible),
+        quote: DeliveryFitQuote::CashPerPosition {
+            target: 0.0,
+            weight: 1.0,
+            scale: 1.0,
+        },
+        loadings: &loadings,
+        oas_reference: None,
+    }];
+    let cfg = EbTwoNameBasisConfig {
+        calibration: EbTwoNameDeliveryCalibrationConfig {
+            solver: CbHybridDeliveryCalibrationConfig {
+                initial_shifts: vec![0.0; 3],
+                bounds: vec![(0.0, 0.0); 3],
+                scales: vec![1.0; 3],
+                prior_center: vec![0.0; 3],
+                prior_precision: vec![0.0; 3],
+                ..Default::default()
+            },
+            numerics: EbTwoNamePideConfig {
+                spot_nodes: 9,
+                time_steps_per_year: 4,
+                ..Default::default()
+            },
+        },
+        pledge_axis: EbPledgeBasisAxis::LiveCoverage,
+        quote_tolerance: 1e-9,
+        attribution_oas_bracket: (-1.0, 2.0),
+    };
+    let prepared = calibrate_eb_two_name_delivery_panel_joint(&rows, &cfg.calibration).unwrap();
+    rows[0].quote = DeliveryFitQuote::CashPerPosition {
+        target: prepared.model_quotes[0],
+        weight: 1.0,
+        scale: 1.0,
+    };
+    let r = solve_eb_two_name_oas_pledge_and_cojump_basis(&rows, &cfg).unwrap();
+    assert_eq!(r.attribution.len(), 1);
+    let a = &r.attribution[0];
+    assert!(a.price_identity_residual <= 1e-12);
+    assert!(a.spread_identity_residual <= 1e-12);
+    eprintln!(
+        "W12 K1 price-residual={} spread-residual={}",
+        a.price_identity_residual, a.spread_identity_residual
+    );
+    assert!(a.stage_values[2] >= a.stage_values[1]);
+    assert!(a.stage_values[4] < a.stage_values[3]);
+    assert!(r.quote_sensitivities.is_none());
+}
+
+#[test]
+fn w12_eb_immutable_native_oas_quote_jacobian() {
+    let (c, mut m) = fixture(100.0);
+    m.credit_curve = None;
+    m.credit_recovery = None;
+    let model = EbTwoNameJumpModel {
+        intensities: EbMarkedIntensityCurve {
+            end_times: vec![1.0],
+            issuer_only: vec![0.2],
+            underlying_only: vec![0.3],
+            common: vec![0.05],
+        },
+        issuer_only_stock_loss: 0.1,
+        nondefault_jumps: None,
+        live_default: EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery: 0.4 },
+    };
+    let policy = EbTwoNameDeliveryPolicy {
+        issuer_default: EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { recovery: 0.0 },
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    let clauses = DeliveryClauseConfig::default();
+    let loadings = [EbTwoNameParameterLoading {
+        column: 0,
+        parameter: EbTwoNameFitParameter::LiquidityOas,
+        coefficient: 1.0,
+    }];
+    let rows = [EbTwoNameDeliveryPanelRow {
+        contract: &c,
+        market: &m,
+        model: &model,
+        delivery: &policy,
+        pledge: None,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        instrument: EbTwoNamePanelInstrument::Bond(EbTwoNameClaim::LiveConvertible),
+        quote: DeliveryFitQuote::Bond {
+            quote: quote(0.0, QuoteConvention::Oas),
+            scale: 1.0,
+        },
+        loadings: &loadings,
+        oas_reference: Some(EbTwoNameOasReference {
+            market: &m,
+            model: &model,
+            delivery: &policy,
+            pledge: None,
+            spreads: DeliverySpreads::default(),
+            bracket: (-0.2, 0.2),
+        }),
+    }];
+    let cfg = EbTwoNameDeliveryCalibrationConfig {
+        solver: CbHybridDeliveryCalibrationConfig {
+            initial_shifts: vec![0.0],
+            bounds: vec![(0.0, 0.0)],
+            scales: vec![1.0],
+            prior_center: vec![0.0],
+            prior_precision: vec![0.0],
+            ..Default::default()
+        },
+        numerics: EbTwoNamePideConfig {
+            spot_nodes: 9,
+            time_steps_per_year: 4,
+            ..Default::default()
+        },
+    };
+    let r = calibrate_eb_two_name_delivery_panel_joint(&rows, &cfg).unwrap();
+    assert!(r.model_quotes[0].abs() < 1e-12);
+    assert!((r.quote_jacobian[0][0] - 1.0).abs() < 1e-10);
+}

@@ -100,8 +100,47 @@ where
     B: FnMut() -> f64,
     S: FnMut() -> f64,
 {
-    let (base_median, base_iqr, base_value) = measure_ns(cfg, baseline);
-    let (sota_median, sota_iqr, sota_value) = measure_ns(cfg, sota);
+    run_comparison_ordered(id, description, cfg, tol, false, baseline, sota)
+}
+
+pub(crate) fn run_comparison_ordered<B, S>(
+    id: &'static str,
+    description: &'static str,
+    cfg: BenchConfig,
+    tol: f64,
+    reversed: bool,
+    baseline: B,
+    sota: S,
+) -> ComparisonRow
+where
+    B: FnMut() -> f64,
+    S: FnMut() -> f64,
+{
+    if cfg.samples == 0 || cfg.iters_per_sample == 0 {
+        return ComparisonRow {
+            id,
+            description,
+            baseline_median_ns: 0.0,
+            baseline_iqr_ns: 0.0,
+            sota_median_ns: 0.0,
+            sota_iqr_ns: 0.0,
+            speedup: 0.0,
+            max_abs_diff: f64::NAN,
+            parity_diff: f64::NAN,
+            parity_ok: false,
+            parity_tol: tol,
+            category: id.split('_').next().unwrap_or_default().to_string(),
+        };
+    }
+    let (base, optimized) = if reversed {
+        let optimized = measure_ns(cfg, sota);
+        (measure_ns(cfg, baseline), optimized)
+    } else {
+        let base = measure_ns(cfg, baseline);
+        (base, measure_ns(cfg, sota))
+    };
+    let (base_median, base_iqr, base_value) = base;
+    let (sota_median, sota_iqr, sota_value) = optimized;
     let diff = (base_value - sota_value).abs();
     assert!(
         diff <= tol,
@@ -186,4 +225,54 @@ pub fn publish_benchmarks(rows: &[ComparisonRow], write: bool) -> Result<(), Str
             .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comparison_order_and_empty_input_preserve_semantics() {
+        for reversed in [false, true] {
+            for (samples, iters_per_sample) in [(2, 3), (0, 3), (2, 0)] {
+                let calls = std::cell::RefCell::new(Vec::new());
+                let row = run_comparison_ordered(
+                    "ordered",
+                    "ordered",
+                    BenchConfig {
+                        warmup_iters: 1,
+                        samples,
+                        iters_per_sample,
+                    },
+                    0.0,
+                    reversed,
+                    || {
+                        calls.borrow_mut().push('B');
+                        7.0
+                    },
+                    || {
+                        calls.borrow_mut().push('O');
+                        7.0
+                    },
+                );
+                if samples == 0 || iters_per_sample == 0 {
+                    assert!(calls.borrow().is_empty());
+                    assert!(!row.parity_ok && row.parity_diff.is_nan());
+                    assert_eq!(row.speedup, 0.0);
+                } else {
+                    let order = if reversed { ['O', 'B'] } else { ['B', 'O'] };
+                    let expected: Vec<_> = order
+                        .into_iter()
+                        .flat_map(|side| std::iter::repeat_n(side, 7))
+                        .collect();
+                    assert_eq!(*calls.borrow(), expected);
+                    assert!(row.parity_ok);
+                    assert_eq!((row.max_abs_diff, row.parity_diff), (0.0, 0.0));
+                    assert!(row.baseline_median_ns > 0.0 && row.sota_median_ns > 0.0);
+                    assert_eq!(row.speedup, row.baseline_median_ns / row.sota_median_ns);
+                }
+            }
+        }
+    }
 }

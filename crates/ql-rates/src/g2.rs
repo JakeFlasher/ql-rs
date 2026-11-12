@@ -233,62 +233,103 @@ pub struct G2PlusPlus<T: Real> {
     pub rho: T,
 }
 impl<T: Real> G2PlusPlus<T> {
-    fn variance_term(z: T, t: f64) -> T {
-        let x = z.val() * t;
-        if x.abs() < 1e-5 {
-            // The apparent cancellation in
-            // t + (2e^{-zt} - .5e^{-2zt} - 1.5)/z starts at z².
-            z * z * T::from_f64(t * t * t / 3.0) - z * z * z * T::from_f64(t * t * t * t / 4.0)
+    fn phi1(z: T) -> T {
+        if z.val().abs() <= 1.0 {
+            let mut sum = T::one();
+            // The overlap beyond 0.1 avoids cancellation in second jets.
+            for k in (1..=24).rev() {
+                sum = T::one() - z * sum / (k + 1) as f64;
+            }
+            sum
         } else {
-            T::from_f64(t) + ((-z * t).exp() * 2.0 - (-z * 2.0 * t).exp() * 0.5 - 1.5) / z
+            (T::one() - (-z).exp()) / z
         }
     }
 
     pub fn b_fn(z: T, tau: f64) -> T {
-        let x = z.val() * tau;
-        if x.abs() < 1e-6 {
-            T::from_f64(tau) - z * T::from_f64(0.5 * tau * tau)
-                + z * z * T::from_f64(tau * tau * tau / 6.)
+        Self::phi1(z * tau) * tau
+    }
+
+    // M_m(v) = integral_0^1 w^m exp(-v*w) dw.
+    fn exponential_moment(m: usize, v: T) -> T {
+        let ev = (-v).exp();
+        if v.val().abs() > 32.0 {
+            let mut moment = Self::phi1(v);
+            for k in 1..=m {
+                moment = (moment * k as f64 - ev) / v;
+            }
+            moment
+        } else if v.val() > 0.0 {
+            // Expand about w = 1, so every term is positive. Upward
+            // recurrence would amplify roundoff when m is larger than v.
+            let mut sum = T::one();
+            for k in (1..=128).rev() {
+                sum = T::one() + v * sum / (m + k + 1) as f64;
+            }
+            ev * sum / (m + 1) as f64
         } else {
-            (T::one() - (-z * tau).exp()) / z
+            let mut sum = T::zero();
+            for k in (0..=128).rev() {
+                sum = T::one() / (m + k + 1) as f64 - v * sum / (k + 1) as f64;
+            }
+            sum
         }
     }
-    pub fn v_fn(&self, t: f64) -> T {
-        let a = self.a;
-        let b = self.b;
-        let ta = Self::variance_term(a, t);
-        let tb = Self::variance_term(b, t);
-        let aa = if a.val().abs() < 1e-10 {
-            T::from_f64(t * t * t / 3.0)
-        } else {
-            ta / (a * a)
-        };
-        let bb = if b.val().abs() < 1e-10 {
-            T::from_f64(t * t * t / 3.0)
-        } else {
-            tb / (b * b)
-        };
-        let ab = a + b;
-        let bprime = |z: T| {
-            if z.val().abs() < 1e-7 {
-                -T::from_f64(t * t * 0.5) + z * T::from_f64(t * t * t / 3.0)
-            } else {
-                (z * t * (-z * t).exp() - (T::one() - (-z * t).exp())) / (z * z)
+
+    fn integrated_b_product(x: T, y: T, t: f64) -> T {
+        let u = x * t;
+        let v = y * t;
+        let mut inv_fact = [1.0; 18];
+        for k in 2..18 {
+            inv_fact[k] = inv_fact[k - 1] / k as f64;
+        }
+        let small_u = u.val().abs() <= 0.1;
+        let small_v = v.val().abs() <= 0.1;
+        let integral = if small_u && small_v {
+            // Total degree 16, including both mean-reversion jets at zero.
+            let mut sum = T::zero();
+            for p in (0..=16).rev() {
+                let mut row = T::zero();
+                for q in (0..=16 - p).rev() {
+                    row = -v * row + inv_fact[q + 1] / (p + q + 3) as f64;
+                }
+                sum = -u * sum + row * inv_fact[p + 1];
             }
-        };
-        let cross_scale = if a.val().abs() < 1e-8 && b.val().abs() < 1e-8 {
-            T::from_f64(t * t * t / 3.0)
-        } else if a.val().abs() < 1e-8 {
-            (T::from_f64(t * t * 0.5) + bprime(b)) / b
-        } else if b.val().abs() < 1e-8 {
-            (T::from_f64(t * t * 0.5) + bprime(a)) / a
+            sum
+        } else if u.val().abs().min(v.val().abs()) <= 1.0 {
+            // Extend the one-small series into the overlap: the closed
+            // divided difference still loses Hessian digits just above 0.1.
+            let (u, v) = if u.val().abs() <= v.val().abs() {
+                (u, v)
+            } else {
+                (v, u)
+            };
+            let mut sum = T::zero();
+            for p in (0..=16).rev() {
+                let coefficient = if v.val().abs() <= 1.5 {
+                    // (1/(p+2) - M_(p+1)(v))/v without subtracting
+                    // nearly equal moments.
+                    let mut row = T::zero();
+                    for q in (0..=24).rev() {
+                        row = T::one() / (p + q + 3) as f64 - v * row / (q + 2) as f64;
+                    }
+                    row
+                } else {
+                    (T::one() / (p + 2) as f64 - Self::exponential_moment(p + 1, v)) / v
+                };
+                sum = -u * sum + coefficient * inv_fact[p + 1];
+            }
+            sum
         } else {
-            let cross = T::from_f64(t) - Self::b_fn(a, t) - Self::b_fn(b, t) + Self::b_fn(ab, t);
-            cross / (a * b)
+            (T::one() - Self::phi1(u) - Self::phi1(v) + Self::phi1(u + v)) / (u * v)
         };
-        self.sigma * self.sigma * aa
-            + self.eta * self.eta * bb
-            + T::from_f64(2.) * self.rho * self.sigma * self.eta * cross_scale
+        integral * (t * t * t)
+    }
+
+    pub fn v_fn(&self, t: f64) -> T {
+        self.sigma * self.sigma * Self::integrated_b_product(self.a, self.a, t)
+            + self.eta * self.eta * Self::integrated_b_product(self.b, self.b, t)
+            + self.rho * self.sigma * self.eta * 2.0 * Self::integrated_b_product(self.a, self.b, t)
     }
     pub fn a_factor<C: YieldTermStructure<T>>(&self, curve: &C, t: f64, big_t: f64) -> T {
         curve.discount_factor(big_t) / curve.discount_factor(t)

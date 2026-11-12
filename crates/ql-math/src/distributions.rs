@@ -20,28 +20,57 @@ fn norm_pdf_f64(x: f64) -> f64 {
     (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
 }
 
+// 1^NaN has primal one and NaN derivatives only in active lanes. This
+// preserves constant-correlation endpoint values without inventing rho jets.
+fn correlation_boundary_jet<T: Real>(rho: T) -> T {
+    (T::one() + (rho - T::from_f64(rho.val()))).powf(f64::NAN) - T::one()
+}
+
 /// Standard bivariate normal density with correlation `rho`.
+/// At |rho| = 1 the density is undefined on its support, zero elsewhere.
 pub fn bivariate_normal_pdf<T: Real>(a: T, b: T, rho: T) -> T {
-    let one_minus = (T::one() - rho * rho).max_val(T::from_f64(1e-15));
-    let exponent =
-        -(a * a - T::from_f64(2.0) * rho * a * b + b * b) / (T::from_f64(2.0) * one_minus);
-    exponent.exp() / (T::from_f64(2.0 * std::f64::consts::PI) * one_minus.sqrt())
+    if !a.val().is_finite()
+        || !b.val().is_finite()
+        || !rho.val().is_finite()
+        || rho.val().abs() > 1.0
+    {
+        return T::from_f64(f64::NAN);
+    }
+    if rho.val().abs() == 1.0 {
+        if a.val() == rho.val() * b.val() {
+            return T::from_f64(f64::NAN);
+        }
+        return correlation_boundary_jet(rho);
+    }
+    let one_minus = (T::one() - rho) * (T::one() + rho);
+    let difference = a - rho * b;
+    let exponent = -(difference * difference / one_minus + b * b) * 0.5;
+    exponent.exp() / (one_minus.sqrt() * std::f64::consts::TAU)
 }
 
 /// Bivariate standard-normal CDF using the 20-point Genz/Drezner rule.
 /// The quadrature nodes and weights are constants; all arithmetic involving
 /// inputs remains in `T`, preserving Dual/Tape derivatives.
 pub fn bivariate_normal_cdf<T: Real>(a: T, b: T, rho: T) -> T {
-    if a.val().is_nan() || b.val().is_nan() || rho.val().is_nan() {
+    if a.val().is_nan() || b.val().is_nan() || !rho.val().is_finite() || rho.val().abs() > 1.0 {
         return T::from_f64(f64::NAN);
+    }
+    if a.val() == f64::NEG_INFINITY || b.val() == f64::NEG_INFINITY {
+        return T::zero();
+    }
+    if a.val() == f64::INFINITY {
+        return b.norm_cdf();
+    }
+    if b.val() == f64::INFINITY {
+        return a.norm_cdf();
     }
     let pa = a.norm_cdf();
     let pb = b.norm_cdf();
-    if rho.val() >= 1.0 - 1e-12 {
-        return pa.min_val(pb);
+    if rho.val() == 1.0 {
+        return a.min_val(b).norm_cdf() + correlation_boundary_jet(rho);
     }
-    if rho.val() <= -1.0 + 1e-12 {
-        return (pa + pb - T::one()).max_val(T::zero());
+    if rho.val() == -1.0 {
+        return (pa + pb - T::one()).max_val(T::zero()) + correlation_boundary_jet(rho);
     }
     const X: [f64; 10] = [
         0.9931285991850949,
@@ -112,7 +141,7 @@ pub fn bivariate_normal_cdf<T: Real>(a: T, b: T, rho: T) -> T {
                     value += T::from_f64(W[i])
                         * half_a
                         * ar.exp()
-                        * (((-hk * (T::one() - rs) / (T::from_f64(2.0) * (T::one() + rs))).exp()
+                        * (((-hk * xs2 / (T::from_f64(2.0) * (T::one() + rs) * (T::one() + rs))).exp()
                             / rs)
                             - (T::one() + c * xs2 * (T::one() + d * xs2)));
                 }
@@ -133,8 +162,9 @@ pub fn bivariate_normal_cdf<T: Real>(a: T, b: T, rho: T) -> T {
         }
         return value;
     }
-    // asin(rho) expressed through Real's atan/sqrt primitives.
-    let angle = (rho / (T::one() - rho * rho).sqrt()).atan();
+    // atan2(rho, sqrt(1-rho²)); Real exposes only atan, and the second
+    // argument is strictly positive and bounded away from zero here.
+    let angle = (rho / ((T::one() - rho) * (T::one() + rho)).sqrt()).atan();
     let half_ab2 = T::from_f64(0.5) * (a * a + b * b);
     let mut sum = T::zero();
     for i in 0..10 {

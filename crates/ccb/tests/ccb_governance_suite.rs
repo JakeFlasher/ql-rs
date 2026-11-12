@@ -7089,3 +7089,1119 @@ fn w11_joint_rejects_unmodeled_default_and_respects_contractual_conversion_admis
         .is_err()
     );
 }
+
+
+#[test]
+fn w12_repair_chance_subgame_false_certificate() {
+    let (cb, eb, mut cfg, mut nodes) = v11_joint_fixture(1000);
+    cfg.issued_eb_units = 0;
+    cfg.initial.eb_units.clear();
+    cfg.initial.issuer_cash_fen = 20000;
+    cfg.initial.issuer_noncash_value_fen = 100006;
+    for n in &mut nodes {
+        n.issuer_noncash_value_fen = 100006;
+    }
+    nodes[0].successors[0].discount = w10_ratio(1, 100);
+    nodes[1].successors[0].discount = w10_ratio(10, 1);
+    nodes[2].stages = vec![DualCbEbStageV11 {
+        actor: v11_actor("H"),
+        actions: vec![
+            ("convert".into(), DualCbEbActionV11::ConvertCb { units: 2 }),
+            ("wait".into(), DualCbEbActionV11::Wait),
+        ],
+    }];
+    nodes[3].at = w10_at(12, 0);
+    let mut p = solve_dual_cb_eb_control_refinancing_game_v11(&cb, &eb, &cfg, &nodes)
+        .unwrap()
+        .policy;
+    for (k, v) in &mut p.choices {
+        if k.actor == v11_actor("H") {
+            *v = "wait".into();
+        }
+    }
+    let mut limits = v11_limits();
+    limits.epsilon_fen = w10_ratio(2, 1);
+    let cert =
+        verify_dual_cb_eb_control_deviation_v11(&cb, &eb, &cfg, &nodes, &p, &limits).unwrap();
+    let dev = cert
+        .actors
+        .iter()
+        .find(|a| a.actor == v11_actor("H"))
+        .unwrap();
+
+    assert_eq!(dev.root_gain_fen, w10_ratio(1, 10));
+    assert_eq!(dev.max_subgame_gain_fen, w10_ratio(10, 1));
+    assert_eq!(cert.epsilon_equilibrium, Some(false));
+}
+#[test]
+fn w12_repair_pending_bonus_second_split() {
+    let c = resolve(spec(4));
+    let mut cfg = w10_cb_config();
+    cfg.initial.issuer.external_registered_shares = 0;
+    cfg.initial.holders[0].registered_lots = vec![w10_registered(10)];
+    let mut first = w10_corporate(
+        CorporateAction::BonusOrSplit {
+            effective_date: d(8),
+            factor: 2.0,
+            source_id: "first".into(),
+        },
+        8,
+    );
+    first.stock_registration_at = w10_at(10, 3);
+    let second = w10_corporate(
+        CorporateAction::BonusOrSplit {
+            effective_date: d(9),
+            factor: 2.0,
+            source_id: "second".into(),
+        },
+        9,
+    );
+    cfg.corporate_actions = vec![first, second];
+    let mut s = cfg.initial.clone();
+    for day in [8, 9, 10] {
+        let t = advance_cb_multi_block_lending_state(&c, &cfg, &s, &w10_cb_node(day), &[]).unwrap();
+        w10_zero(&t);
+        s = t.state;
+    }
+    let shares = s.holders[0]
+        .registered_lots
+        .iter()
+        .map(|l| l.shares)
+        .sum::<u64>();
+
+    assert_eq!(shares, 40);
+    assert_eq!(s.issuer.conversion_price_fen, 250);
+}
+#[test]
+fn w12_repair_legacy_chance_subgame() {
+    let c = resolve(spec(4));
+    let mut cfg = w10_cb_config();
+    cfg.initial.issuer.external_registered_shares = 0;
+    cfg.initial.holders[0].registered_lots = vec![w10_registered(10)];
+    let mut nodes = [8, 9, 10, 11].map(w10_cb_node);
+    for (i, n) in nodes.iter_mut().enumerate().take(3) {
+        n.execution.successors = vec![(i + 1, 1.0)];
+    }
+    nodes[2].execution.stock_bid_fen = 1100;
+    nodes[2].execution.stock_ask_fen = 1100;
+    nodes[3].execution.stock_bid_fen = 1000;
+    nodes[3].execution.stock_ask_fen = 1000;
+    nodes[2].stages = vec![CbLendingStageV10 {
+        actor: InstitutionalActor::CbHolder("H".into()),
+        actions: vec![
+            (
+                "sell".into(),
+                w10_trade(
+                    "H",
+                    CbInstitutionalLendingAction {
+                        sell_owned_shares: 10,
+                        ..Default::default()
+                    },
+                ),
+            ),
+            ("wait".into(), w10_trade("H", Default::default())),
+        ],
+    }];
+    let mut wire = serde_json::to_value(market(10.0, 0.0, 0.0, 0.0)).unwrap();
+    wire["discount_curve"][1] = serde_json::json!([1.0 / 365.0, 2.0 / 365.0, 3.0 / 365.0, 1.0]);
+    wire["discount_curve"][2] = serde_json::json!([0.01, 0.1, 0.1, 0.1]);
+    let m: ConvertibleMarketSnapshot = serde_json::from_value(wire).unwrap();
+    let mut solved =
+        solve_cb_multi_block_lending_and_corporate_action_game(&c, &m, &cfg, &nodes).unwrap();
+    for d in &mut solved.policy.decisions {
+        if d.actor == InstitutionalActor::CbHolder("H".into()) {
+            d.action_id = "wait".into();
+        }
+    }
+    let cert = verify_cb_institutional_lending_equilibrium_deviation(
+        &c,
+        &m,
+        CbLendingDeviationProblem::MultiBlock {
+            config: &cfg,
+            nodes: &nodes,
+            policy: &solved.policy,
+        },
+        &InstitutionalDeviationConfig {
+            scope: DeviationScope::RootAndAllFeasibleSubgames,
+            epsilon_cny: 20.0,
+            max_histories: 10000,
+            max_action_evaluations: 10000,
+            max_depth: 64,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(cert.epsilon_equilibrium, Some(false));
+}
+#[test]
+fn w12_repair_maturity_conversion_preempted() {
+    let (cb, eb, mut cfg, nodes) = v11_joint_fixture(1000);
+    cfg.initial.issuer_cash_fen = 20000;
+    cfg.initial.trust_cash_fen = 10000;
+    let mut s = cfg.initial.clone();
+    for n in &nodes[..2] {
+        s = advance_dual_cb_eb_control_state_v11(&cb, &eb, &cfg, &s, n, &[])
+            .unwrap()
+            .state;
+    }
+    let mut last = nodes[2].clone();
+    last.at = w10_at(12, 0);
+    last.successors.clear();
+    assert!(cb.conversion_is_available(d(12)) && eb.conversion_is_available(d(12)));
+    for (a, x) in [
+        (v11_actor("H"), DualCbEbActionV11::ConvertCb { units: 2 }),
+        (v11_actor("E"), DualCbEbActionV11::ExchangeEb { units: 1 }),
+    ] {
+        let r = advance_dual_cb_eb_control_state_v11(&cb, &eb, &cfg, &s, &last, &[(a, x)]);
+
+        assert!(r.is_ok(), "{r:?}");
+    }
+    let t = advance_dual_cb_eb_control_state_v11(&cb, &eb, &cfg, &s, &last, &[]).unwrap();
+    assert_eq!(t.state.actor_cash_fen[&v11_actor("H")], 20000);
+    assert_eq!(t.state.actor_cash_fen[&v11_actor("E")], 10000);
+}
+#[test]
+fn w12_repair_closed_pledge_registration() {
+    let (cb, eb, mut cfg, mut nodes) = v11_joint_fixture(1000);
+    cfg.facilities.push(JointFacilityOfferV11 {
+        facility_id: "F".into(),
+        lender: v11_actor("L"),
+        borrower: v11_actor("C"),
+        advance_fen: 100,
+        repayment_fen: 100,
+        funding_at: nodes[2].at.clone(),
+        repayment_at: w10_at(9, 0),
+        collateral_lots: vec!["free30".into()],
+        max_ltv: w10_ratio(1, 2),
+    });
+    let mut s = cfg.initial.clone();
+    for n in &nodes[..2] {
+        s = advance_dual_cb_eb_control_state_v11(&cb, &eb, &cfg, &s, n, &[])
+            .unwrap()
+            .state;
+    }
+    nodes[2].securities_open = false;
+    let result = advance_dual_cb_eb_control_state_v11(
+        &cb,
+        &eb,
+        &cfg,
+        &s,
+        &nodes[2],
+        &[
+            (
+                v11_actor("C"),
+                DualCbEbActionV11::RequestFacility {
+                    facility_id: "F".into(),
+                },
+            ),
+            (
+                v11_actor("L"),
+                DualCbEbActionV11::ConsentFacility {
+                    facility_id: "F".into(),
+                    accept: true,
+                },
+            ),
+        ],
+    );
+    assert!(result.is_err());
+}
+#[test]
+fn w12_repair_reset_tick_grid() {
+    let (_, eb, cfg, nodes) = v11_joint_fixture(1000);
+    let mut sp = spec(4);
+    sp.maturity_redemption_pct = 100.0;
+    sp.conversion_settlement.price_decimals = 1;
+    let cb = resolve(sp);
+    let s = advance_dual_cb_eb_control_state_v11(&cb, &eb, &cfg, &cfg.initial, &nodes[0], &[])
+        .unwrap()
+        .state;
+    let result = advance_dual_cb_eb_control_state_v11(
+        &cb,
+        &eb,
+        &cfg,
+        &s,
+        &nodes[1],
+        &[
+            (
+                v11_actor("C"),
+                DualCbEbActionV11::ProposeReset { strike_fen: 505 },
+            ),
+            (
+                v11_actor("C"),
+                DualCbEbActionV11::VoteReset { approve: true },
+            ),
+            (
+                v11_actor("O"),
+                DualCbEbActionV11::VoteReset { approve: true },
+            ),
+        ],
+    );
+    assert!(result.is_err());
+}
+#[test]
+fn w12_repair_resumed_cb_frozen_basis() {
+    let (_, eb, cfg, nodes) = v11_joint_fixture(1000);
+    let mut sp = spec(4);
+    sp.maturity_redemption_pct = 100.0;
+    sp.conversion.settlement_lag_days = 1;
+    let cb = resolve(sp);
+    let mut s = cfg.initial.clone();
+    for n in &nodes[..2] {
+        s = advance_dual_cb_eb_control_state_v11(&cb, &eb, &cfg, &s, n, &[])
+            .unwrap()
+            .state;
+    }
+    s = advance_dual_cb_eb_control_state_v11(
+        &cb,
+        &eb,
+        &cfg,
+        &s,
+        &nodes[2],
+        &[(v11_actor("H"), DualCbEbActionV11::ConvertCb { units: 1 })],
+    )
+    .unwrap()
+    .state;
+    assert_eq!(s.pending_deliveries[0].shares, 10);
+    s.pending_deliveries[0].shares = 20;
+    s.issued_cb_conversion_shares = 20;
+    let mut n = nodes[3].clone();
+    n.at = w10_at(9, 2);
+    assert!(advance_dual_cb_eb_control_state_v11(&cb, &eb, &cfg, &s, &n, &[]).is_err());
+}
+
+fn c12_at(day: u8, minute: u16) -> CbCliffInstantV12 {
+    CbCliffInstantV12 {
+        date: d(day),
+        minute,
+        phase_order: 0,
+        sequence: 0,
+    }
+}
+fn c12_cash(free: u128) -> CbCliffCashAccountV12 {
+    CbCliffCashAccountV12 {
+        free: ExactRatio::integer(free),
+        ..Default::default()
+    }
+}
+fn c12_rules() -> CbCliffTradingRulesV12 {
+    CbCliffTradingRulesV12 {
+        regime: CbCliffRegimeV12::SsePublic2025,
+        listing_date: d(3),
+        issue_price_fen: ExactRatio::integer(10000),
+        reference_price_fen: ExactRatio::integer(12500),
+        cb_tick_fen: ExactRatio::new(1, 10).unwrap(),
+        stock_tick_fen: ExactRatio::integer(1),
+        bond_buy_lot: 10,
+        odd_lot_sale: true,
+        conversion_lot: 1,
+        allow_broker_inventory: true,
+        allow_historical_csf: false,
+        deterministic_halts: true,
+    }
+}
+fn c12_node(day: u8, minute: u16) -> CbCliffNodeV12 {
+    CbCliffNodeV12 {
+        at: c12_at(day, minute),
+        phase: CbCliffPhaseV12::Continuous,
+        bond_trading: true,
+        stock_trading: true,
+        conversion_open: true,
+        securities_open: true,
+        cash_open: true,
+        reference_price_fen: None,
+        announced_resume_at: None,
+        quotes: vec![],
+        buyin_quote_id: None,
+        stock_mark_fen: ExactRatio::integer(1300),
+        stages: vec![],
+        successors: vec![],
+    }
+}
+fn c12_quote(
+    id: &str,
+    bond: bool,
+    ask: bool,
+    price: ExactRatio,
+    at: CbCliffInstantV12,
+) -> CbCliffQuoteV12 {
+    CbCliffQuoteV12 {
+        quote_id: id.into(),
+        counterparty: v11_actor("M"),
+        bond,
+        ask,
+        price_fen: price,
+        depth: 1000,
+        from: at.clone(),
+        through: at,
+    }
+}
+fn c12_fixture() -> (
+    ResolvedConvertibleBond,
+    CbCliffConfigV12,
+    Vec<CbCliffNodeV12>,
+) {
+    let mut sp = spec(8);
+    sp.maturity_redemption_pct = 100.0;
+    let c = resolve(sp);
+    let rules = c12_rules();
+    let schedule = build_cb_redemption_cliff_schedule_v12(
+        &c.calendar,
+        &rules,
+        c12_at(12, 900),
+        c12_at(15, 900),
+        c12_at(15, 900),
+    )
+    .unwrap();
+    let mut cash = std::collections::BTreeMap::from([
+        (v11_actor("H"), c12_cash(5000)),
+        (v11_actor("L"), c12_cash(3000)),
+        (v11_actor("M"), c12_cash(1000000)),
+        (v11_actor("issuer"), c12_cash(1000000)),
+        (v11_actor("service"), c12_cash(0)),
+        (v11_actor("R"), c12_cash(0)),
+    ]);
+    cash.get_mut(&v11_actor("H")).unwrap().restricted = ExactRatio::integer(130000);
+    let loan = CbCliffLoanV12 {
+        loan_id: "loan".into(),
+        borrower: v11_actor("H"),
+        lender: v11_actor("L"),
+        source: CbLenderSource::BrokerInventory,
+        shares: 100,
+        returned: 0,
+        restricted_proceeds_fen: ExactRatio::integer(130000),
+        margin_fen: ExactRatio::integer(0),
+        earliest_return: c12_at(11, 900),
+        maturity_at: c12_at(15, 900),
+        decision_at: c12_at(10, 790),
+        recall_due: c12_at(11, 900),
+        extension_due: c12_at(15, 900),
+        extension_fee_fen: ExactRatio::integer(1000),
+        service_actor: v11_actor("service"),
+        extension_service_fee_fen: ExactRatio::integer(3000),
+        buyin_charge_fen: ExactRatio::integer(5000),
+        recalled: false,
+        extended: false,
+        forced_buyin: false,
+        defaulted: false,
+    };
+    let initial = CbCliffStateV12 {
+        last_at: None,
+        issued_bond_units: 11,
+        active_units: std::collections::BTreeMap::from([(v11_actor("H"), 10), (v11_actor("R"), 1)]),
+        conversions: vec![],
+        redemptions: vec![],
+        retired_converted: 0,
+        retired_redeemed: 0,
+        original_shares: 100,
+        committed_new_shares: 0,
+        share_lots: vec![CbCliffShareLotV12 {
+            lot_id: "market100".into(),
+            owner: v11_actor("M"),
+            beneficial_owner: v11_actor("M"),
+            shares: 100,
+            source: "short-sale".into(),
+            registered_at: c12_at(8, 900),
+            sale_eligible_at: c12_at(9, 0),
+            return_eligible_at: c12_at(9, 0),
+            encumbered: false,
+        }],
+        loans: vec![loan],
+        orders: vec![],
+        quote_filled: Default::default(),
+        halt: CbCliffHaltStateV12 {
+            session_date: d(9),
+            up20: false,
+            down20: false,
+            up30: false,
+            down30: false,
+            reason: None,
+            stopped_at: None,
+            resume_at: None,
+            phase: CbCliffPhaseV12::Continuous,
+            last_matched_price_fen: None,
+        },
+        cash,
+        processed_events: Default::default(),
+        passive_loss_fen: Default::default(),
+        unresolved: Default::default(),
+    };
+    let clocks = std::collections::BTreeMap::from([
+        (
+            c12_at(10, 790),
+            (c12_at(11, 0), c12_at(11, 0), c12_at(11, 0)),
+        ),
+        (
+            c12_at(12, 900),
+            (c12_at(15, 0), c12_at(15, 0), c12_at(15, 0)),
+        ),
+    ]);
+    let cfg = CbCliffConfigV12 {
+        initial,
+        rules,
+        schedule,
+        issuer: v11_actor("issuer"),
+        fee_recipient: v11_actor("service"),
+        actors: vec![v11_actor("H"), v11_actor("L")],
+        passive_blocks: vec![CbCliffPassiveBlockV12 {
+            owner: v11_actor("R"),
+            units: 1,
+            election_at: None,
+        }],
+        principal_per_unit_fen: ExactRatio::integer(10000),
+        strike_fen: ExactRatio::integer(1000),
+        redemption_per_unit_fen: ExactRatio::integer(10000),
+        redemption_tax_fee_per_unit_fen: ExactRatio::integer(0),
+        conversion_clocks: clocks,
+        loan_offers: vec![],
+        credit_lines: Default::default(),
+        max_histories: 100000,
+        max_actions_per_stage: 8,
+        max_depth: 128,
+    };
+    let mut nodes = vec![
+        c12_node(9, 790),
+        c12_node(10, 790),
+        c12_node(11, 900),
+        c12_node(12, 900),
+        c12_node(15, 900),
+        c12_node(15, 901),
+    ];
+    for i in 0..nodes.len() - 1 {
+        nodes[i].successors = vec![ExactEdgeV11 {
+            child: i + 1,
+            probability: ExactRatio::integer(1),
+            discount: ExactRatio::integer(1),
+        }];
+    }
+    nodes[0].quotes = vec![
+        c12_quote(
+            "exit",
+            true,
+            false,
+            ExactRatio::integer(12500),
+            nodes[0].at.clone(),
+        ),
+        c12_quote(
+            "early-cover",
+            false,
+            true,
+            ExactRatio::integer(1300),
+            nodes[0].at.clone(),
+        ),
+    ];
+    nodes[0].stages = vec![
+        CbCliffStageV12 {
+            actor: v11_actor("H"),
+            actions: vec![
+                ("hold".into(), CbCliffActionV12::Wait),
+                (
+                    "sell".into(),
+                    CbCliffActionV12::HitQuote {
+                        quote_id: "exit".into(),
+                        units: 10,
+                    },
+                ),
+            ],
+        },
+        CbCliffStageV12 {
+            actor: v11_actor("H"),
+            actions: vec![
+                (
+                    "cover".into(),
+                    CbCliffActionV12::HitQuote {
+                        quote_id: "early-cover".into(),
+                        units: 100,
+                    },
+                ),
+                ("wait".into(), CbCliffActionV12::Wait),
+            ],
+        },
+    ];
+    nodes[1].stages = vec![
+        CbCliffStageV12 {
+            actor: v11_actor("L"),
+            actions: vec![
+                (
+                    "recall".into(),
+                    CbCliffActionV12::Recall {
+                        loan_id: "loan".into(),
+                    },
+                ),
+                (
+                    "extend".into(),
+                    CbCliffActionV12::Extend {
+                        loan_id: "loan".into(),
+                    },
+                ),
+            ],
+        },
+        CbCliffStageV12 {
+            actor: v11_actor("H"),
+            actions: vec![
+                (
+                    "early".into(),
+                    CbCliffActionV12::Convert {
+                        election_id: "early".into(),
+                        units: 10,
+                    },
+                ),
+                ("late".into(), CbCliffActionV12::Wait),
+            ],
+        },
+    ];
+    nodes[2].quotes = vec![c12_quote(
+        "buyin",
+        false,
+        true,
+        ExactRatio::integer(1300),
+        nodes[2].at.clone(),
+    )];
+    nodes[2].buyin_quote_id = Some("buyin".into());
+    nodes[3].stages = vec![CbCliffStageV12 {
+        actor: v11_actor("H"),
+        actions: vec![
+            (
+                "convert".into(),
+                CbCliffActionV12::Convert {
+                    election_id: "late".into(),
+                    units: 10,
+                },
+            ),
+            ("wait".into(), CbCliffActionV12::Wait),
+        ],
+    }];
+    nodes[4].quotes = vec![c12_quote(
+        "late-cover",
+        false,
+        true,
+        ExactRatio::integer(1300),
+        nodes[4].at.clone(),
+    )];
+    nodes[4].buyin_quote_id = Some("late-cover".into());
+    nodes[5].quotes = vec![c12_quote(
+        "sale",
+        false,
+        false,
+        ExactRatio::integer(1300),
+        nodes[5].at.clone(),
+    )];
+    nodes[5].stages = vec![CbCliffStageV12 {
+        actor: v11_actor("H"),
+        actions: vec![
+            (
+                "sell".into(),
+                CbCliffActionV12::HitQuote {
+                    quote_id: "sale".into(),
+                    units: 100,
+                },
+            ),
+            ("wait".into(), CbCliffActionV12::Wait),
+        ],
+    }];
+    (c, cfg, nodes)
+}
+#[test]
+fn w12_cliff_exact_forced_unwind_equilibrium_and_whole_strategy_deviation() {
+    let (c, cfg, nodes) = c12_fixture();
+    let result = solve_cb_redemption_cliff_unwind_game_v12(&c, &cfg, &nodes).unwrap();
+    assert_eq!(
+        result.values_fen[&v11_actor("H")],
+        ExactValueV11::new(135000, 1).unwrap()
+    );
+    assert_eq!(
+        result.values_fen[&v11_actor("L")],
+        ExactValueV11::new(133000, 1).unwrap()
+    );
+    assert_eq!(
+        result.values_fen[&v11_actor("R")],
+        ExactValueV11::new(10000, 1).unwrap()
+    );
+    let mut limits = v11_limits();
+    limits.max_histories = 100000;
+    limits.max_action_evaluations = 100000;
+    limits.max_depth = 128;
+    let cert = verify_cb_redemption_cliff_deviation_v12(&c, &cfg, &nodes, &result.policy, &limits)
+        .unwrap();
+    assert_eq!(cert.epsilon_equilibrium, Some(true));
+    assert!(!cert.actors.iter().any(|a| a.actor == v11_actor("R")));
+    let mut bad = result.policy.clone();
+    for (key, action) in &mut bad.choices {
+        if key.node == 0 && key.stage == 0 {
+            *action = "sell".into();
+        }
+    }
+    limits.scope = CertificateScopeV11::Root;
+    let deviation =
+        verify_cb_redemption_cliff_deviation_v12(&c, &cfg, &nodes, &bad, &limits).unwrap();
+    assert_eq!(
+        deviation
+            .actors
+            .iter()
+            .find(|a| a.actor == v11_actor("H"))
+            .unwrap()
+            .root_gain_fen,
+        ExactRatio::integer(5000)
+    );
+    for (eps, expected) in [(4999, false), (5000, true)] {
+        limits.epsilon_fen = ExactRatio::integer(eps);
+        assert_eq!(
+            verify_cb_redemption_cliff_deviation_v12(&c, &cfg, &nodes, &bad, &limits)
+                .unwrap()
+                .epsilon_equilibrium,
+            Some(expected)
+        );
+    }
+    let mut bad = result.policy.clone();
+    for (key, action) in &mut bad.choices {
+        if key.actor == v11_actor("L") {
+            *action = "extend".into();
+        }
+    }
+    limits.epsilon_fen = ExactRatio::integer(0);
+    let cert = verify_cb_redemption_cliff_deviation_v12(&c, &cfg, &nodes, &bad, &limits).unwrap();
+    assert_eq!(
+        cert.actors
+            .iter()
+            .find(|a| a.actor == v11_actor("L"))
+            .unwrap()
+            .root_gain_fen,
+        ExactRatio::integer(2000)
+    );
+    let key = bad
+        .choices
+        .keys()
+        .find(|k| {
+            k.history
+                .iter()
+                .any(|h| matches!(h,HistoryStepV11::Choose{action_id,..} if action_id=="extend"))
+        })
+        .unwrap()
+        .clone();
+    bad.choices.remove(&key);
+    assert_eq!(
+        verify_cb_redemption_cliff_deviation_v12(&c, &cfg, &nodes, &bad, &limits)
+            .unwrap()
+            .epsilon_equilibrium,
+        None
+    );
+}
+#[test]
+fn w12_cliff_transition_conservation_retail_diagnostic_and_cutoff() {
+    let (c, cfg, nodes) = c12_fixture();
+    let mut s = cfg.initial.clone();
+    let choices = [
+        vec![],
+        vec![
+            (
+                v11_actor("L"),
+                CbCliffActionV12::Recall {
+                    loan_id: "loan".into(),
+                },
+            ),
+            (
+                v11_actor("H"),
+                CbCliffActionV12::Convert {
+                    election_id: "early".into(),
+                    units: 10,
+                },
+            ),
+        ],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    ];
+    for (n, acts) in nodes.iter().zip(choices) {
+        let t = advance_cb_redemption_cliff_state_v12(&c, &cfg, &s, n, &acts).unwrap();
+        assert_eq!(
+            (
+                t.cash_residual_fen.numerator,
+                t.title_residual,
+                t.bond_residual,
+                t.loan_residual
+            ),
+            (0, 0, 0, 0)
+        );
+        s = t.state;
+    }
+    assert_eq!(
+        s.passive_loss_fen[&v11_actor("R")],
+        ExactRatio::integer(3000)
+    );
+    assert_eq!(s.cash[&v11_actor("H")].free, ExactRatio::integer(135000));
+    let mut n = nodes[0].clone();
+    n.at = c12_at(10, 790);
+    n.quotes[0].from = n.at.clone();
+    n.quotes[0].through = n.at.clone();
+    assert!(
+        advance_cb_redemption_cliff_state_v12(
+            &c,
+            &cfg,
+            &cfg.initial,
+            &n,
+            &[(
+                v11_actor("H"),
+                CbCliffActionV12::HitQuote {
+                    quote_id: "exit".into(),
+                    units: 10
+                }
+            )]
+        )
+        .is_err()
+    );
+}
+#[test]
+fn w12_cliff_calendar_2022_tick_halves_and_price_admission() {
+    let cal = ChinaExchangeCalendar::sse_2005_2026().unwrap();
+    let at = |day, minute| CbCliffInstantV12 {
+        date: Date::from_ymd(2022, 9, day).unwrap(),
+        minute,
+        phase_order: 0,
+        sequence: 0,
+    };
+    let mut rules = c12_rules();
+    rules.listing_date = Date::from_ymd(2022, 1, 4).unwrap();
+    let s =
+        build_cb_redemption_cliff_schedule_v12(&cal, &rules, at(22, 900), at(23, 900), at(23, 901))
+            .unwrap();
+    assert_eq!(s.last_trade_at.date, at(19, 0).date);
+    assert_eq!(s.stop_trade_at.date, at(20, 0).date);
+    let (c, mut cfg, mut nodes) = c12_fixture();
+    cfg.initial.loans.clear();
+    cfg.initial
+        .cash
+        .get_mut(&v11_actor("H"))
+        .unwrap()
+        .restricted = ExactRatio::integer(0);
+    cfg.rules.reference_price_fen = ExactRatio::new(100001, 10).unwrap();
+    // 1.2 * 10000.1 = 12000.12 rounds to 12000.1, not 12000.2.
+    for (price, ok) in [
+        (ExactRatio::new(120001, 10).unwrap(), true),
+        (ExactRatio::new(120002, 10).unwrap(), false),
+        (ExactRatio::new(1000001, 100).unwrap(), false),
+    ] {
+        nodes[0].quotes[0].price_fen = price;
+        assert_eq!(
+            advance_cb_redemption_cliff_state_v12(
+                &c,
+                &cfg,
+                &cfg.initial,
+                &nodes[0],
+                &[(
+                    v11_actor("H"),
+                    CbCliffActionV12::HitQuote {
+                        quote_id: "exit".into(),
+                        units: 10
+                    }
+                )]
+            )
+            .is_ok(),
+            ok
+        );
+    }
+    let a = ExactRatio::new(u128::MAX - 1, u128::MAX).unwrap();
+    let b = ExactRatio::new(u128::MAX - 2, u128::MAX - 1).unwrap();
+    assert!(a.checked_cmp(&b).unwrap().is_gt());
+    assert!(
+        ExactValueV11::new(i128::MAX, u128::MAX)
+            .unwrap()
+            .checked_cmp(&ExactValueV11::new(i128::MAX - 1, u128::MAX - 1).unwrap())
+            .unwrap()
+            .is_gt()
+    );
+    assert!(
+        ExactValueV11::new(i128::MAX, 1)
+            .unwrap()
+            .checked_add(&ExactValueV11::new(1, 1).unwrap())
+            .is_err()
+    );
+}
+#[test]
+fn w12_cliff_first_day_single_fire_halts_and_szse_bounds() {
+    let (c, mut cfg, mut nodes) = c12_fixture();
+    cfg.initial.loans.clear();
+    cfg.initial
+        .cash
+        .get_mut(&v11_actor("H"))
+        .unwrap()
+        .restricted = ExactRatio::integer(0);
+    cfg.initial.active_units.insert(v11_actor("H"), 100);
+    cfg.initial.issued_bond_units = 101;
+    cfg.rules.listing_date = d(9);
+    cfg.rules.reference_price_fen = ExactRatio::integer(10000);
+    let action = |id: &str| {
+        vec![(
+            v11_actor("H"),
+            CbCliffActionV12::HitQuote {
+                quote_id: id.into(),
+                units: 10,
+            },
+        )]
+    };
+    for (price, halt, thirty) in [
+        (119999, false, false),
+        (120000, true, false),
+        (130000, true, true),
+        (80000, true, false),
+        (70000, true, true),
+    ] {
+        nodes[0].quotes = vec![c12_quote(
+            "q",
+            true,
+            false,
+            ExactRatio::new(price, 10).unwrap(),
+            nodes[0].at.clone(),
+        )];
+        let t =
+            advance_cb_redemption_cliff_state_v12(&c, &cfg, &cfg.initial, &nodes[0], &action("q"))
+                .unwrap();
+        assert_eq!(t.state.halt.resume_at.is_some(), halt);
+        if halt {
+            assert_eq!(
+                t.state.halt.resume_at.as_ref().unwrap().minute,
+                if thirty { 897 } else { 820 }
+            );
+        }
+    }
+    nodes[0].quotes = vec![c12_quote(
+        "q",
+        true,
+        false,
+        ExactRatio::integer(12000),
+        nodes[0].at.clone(),
+    )];
+    let t = advance_cb_redemption_cliff_state_v12(&c, &cfg, &cfg.initial, &nodes[0], &action("q"))
+        .unwrap();
+    let mut next = nodes[0].clone();
+    next.at = c12_at(9, 800);
+    next.quotes = vec![c12_quote(
+        "q2",
+        true,
+        false,
+        ExactRatio::integer(12000),
+        next.at.clone(),
+    )];
+    assert!(
+        advance_cb_redemption_cliff_state_v12(&c, &cfg, &t.state, &next, &action("q2")).is_err()
+    );
+    next.at = c12_at(9, 820);
+    next.quotes[0].from = next.at.clone();
+    next.quotes[0].through = next.at.clone();
+    let t =
+        advance_cb_redemption_cliff_state_v12(&c, &cfg, &t.state, &next, &action("q2")).unwrap();
+    assert!(t.state.halt.resume_at.is_none());
+    assert!(t.state.halt.up20);
+    cfg.rules.regime = CbCliffRegimeV12::SzsePublic2025;
+    let mut sp = c.spec.spec.clone();
+    sp.venue = Venue::Szse;
+    let c = resolve(sp);
+    assert!(
+        advance_cb_redemption_cliff_state_v12(&c, &cfg, &cfg.initial, &nodes[0], &action("q"))
+            .is_err()
+    );
+    nodes[0].phase = CbCliffPhaseV12::OpeningAuction;
+    nodes[0].at = c12_at(9, 560);
+    nodes[0].quotes[0].from = nodes[0].at.clone();
+    nodes[0].quotes[0].through = nodes[0].at.clone();
+    assert!(
+        advance_cb_redemption_cliff_state_v12(&c, &cfg, &cfg.initial, &nodes[0], &action("q"))
+            .is_ok()
+    );
+}
+
+#[test]
+fn w12_joint_same_day_successors_preserve_final_elections_without_cash() {
+    let (cb, eb, mut cfg, mut nodes) = v11_joint_fixture(1000);
+    cfg.initial.issuer_cash_fen = 0;
+    cfg.initial.trust_cash_fen = 0;
+    nodes[2].at = w10_at(12, 0);
+    nodes[2].stages = vec![DualCbEbStageV11 {
+        actor: v11_actor("H"),
+        actions: vec![("convert".into(), DualCbEbActionV11::ConvertCb { units: 2 })],
+    }];
+    nodes[3].at = w10_at(12, 1);
+    nodes[3].stages = vec![DualCbEbStageV11 {
+        actor: v11_actor("E"),
+        actions: vec![(
+            "exchange".into(),
+            DualCbEbActionV11::ExchangeEb { units: 1 },
+        )],
+    }];
+    let mut terminal = nodes[3].clone();
+    terminal.at = w10_at(15, 0);
+    terminal.stages.clear();
+    terminal.successors.clear();
+    nodes[3].successors = vec![ExactEdgeV11 {
+        child: 4,
+        probability: ExactRatio::integer(1),
+        discount: ExactRatio::integer(1),
+    }];
+    nodes.push(terminal);
+    let solved = solve_dual_cb_eb_control_refinancing_game_v11(&cb, &eb, &cfg, &nodes).unwrap();
+    assert_eq!(
+        verify_dual_cb_eb_control_deviation_v11(
+            &cb,
+            &eb,
+            &cfg,
+            &nodes,
+            &solved.policy,
+            &v11_limits()
+        )
+        .unwrap()
+        .epsilon_equilibrium,
+        Some(true)
+    );
+    let mut s = cfg.initial.clone();
+    for n in &nodes[..2] {
+        s = advance_dual_cb_eb_control_state_v11(&cb, &eb, &cfg, &s, n, &[])
+            .unwrap()
+            .state;
+    }
+    let mut last = nodes[2].clone();
+    last.successors.clear();
+    assert!(advance_dual_cb_eb_control_state_v11(&cb, &eb, &cfg, &s, &last, &[]).is_err());
+    let t = advance_dual_cb_eb_control_state_v11(
+        &cb,
+        &eb,
+        &cfg,
+        &s,
+        &last,
+        &[
+            (v11_actor("H"), DualCbEbActionV11::ConvertCb { units: 2 }),
+            (v11_actor("E"), DualCbEbActionV11::ExchangeEb { units: 1 }),
+        ],
+    )
+    .unwrap();
+    assert_eq!(t.state.issued_cb_conversion_shares, 20);
+}
+#[test]
+fn w12_cliff_t0_bonds_t1_shares_and_checkpoint_authentication() {
+    let (c, mut cfg, mut nodes) = c12_fixture();
+    cfg.initial.loans.clear();
+    cfg.initial.cash.insert(v11_actor("H"), c12_cash(200000));
+    cfg.initial.active_units.insert(v11_actor("H"), 0);
+    cfg.initial.active_units.insert(v11_actor("M"), 10);
+    nodes[0].quotes = vec![
+        c12_quote(
+            "buy",
+            true,
+            true,
+            ExactRatio::integer(10000),
+            nodes[0].at.clone(),
+        ),
+        c12_quote(
+            "sell",
+            true,
+            false,
+            ExactRatio::integer(10000),
+            nodes[0].at.clone(),
+        ),
+    ];
+    let t = advance_cb_redemption_cliff_state_v12(
+        &c,
+        &cfg,
+        &cfg.initial,
+        &nodes[0],
+        &[
+            (
+                v11_actor("H"),
+                CbCliffActionV12::HitQuote {
+                    quote_id: "buy".into(),
+                    units: 10,
+                },
+            ),
+            (
+                v11_actor("H"),
+                CbCliffActionV12::HitQuote {
+                    quote_id: "sell".into(),
+                    units: 10,
+                },
+            ),
+        ],
+    )
+    .unwrap();
+    assert_eq!(t.state.active_units[&v11_actor("H")], 0);
+    assert_eq!(
+        t.state.cash[&v11_actor("H")].free,
+        ExactRatio::integer(200000)
+    );
+    cfg.initial.active_units.insert(v11_actor("H"), 10);
+    cfg.initial.active_units.insert(v11_actor("M"), 0);
+    cfg.conversion_clocks.insert(
+        nodes[0].at.clone(),
+        (nodes[0].at.clone(), c12_at(10, 0), c12_at(10, 0)),
+    );
+    let t = advance_cb_redemption_cliff_state_v12(
+        &c,
+        &cfg,
+        &cfg.initial,
+        &nodes[0],
+        &[(
+            v11_actor("H"),
+            CbCliffActionV12::Convert {
+                election_id: "t0".into(),
+                units: 10,
+            },
+        )],
+    )
+    .unwrap();
+    let mut n = c12_node(9, 820);
+    n.quotes = vec![c12_quote(
+        "stock",
+        false,
+        false,
+        ExactRatio::integer(1300),
+        n.at.clone(),
+    )];
+    let sell = vec![(
+        v11_actor("H"),
+        CbCliffActionV12::HitQuote {
+            quote_id: "stock".into(),
+            units: 100,
+        },
+    )];
+    assert!(advance_cb_redemption_cliff_state_v12(&c, &cfg, &t.state, &n, &sell).is_err());
+    n.at = c12_at(10, 790);
+    n.quotes[0].from = n.at.clone();
+    n.quotes[0].through = n.at.clone();
+    let sold = advance_cb_redemption_cliff_state_v12(&c, &cfg, &t.state, &n, &sell).unwrap();
+    assert_eq!(
+        sold.state.cash[&v11_actor("H")].free,
+        ExactRatio::integer(330000)
+    );
+    let mut forged = t.state.clone();
+    forged.conversions[0].shares += 1;
+    assert!(advance_cb_redemption_cliff_state_v12(&c, &cfg, &forged, &n, &[]).is_err());
+    let mut normal = t.state.clone();
+    normal.cash.get_mut(&v11_actor("H")).unwrap().free = ExactRatio {
+        numerator: 400000,
+        denominator: 2,
+    };
+    let normal = advance_cb_redemption_cliff_state_v12(&c, &cfg, &normal, &n, &[]).unwrap();
+    assert_eq!(normal.state.cash[&v11_actor("H")].free.denominator, 1);
+}
+
+#[test]
+fn w12_cliff_exact_quarter_half_tick_rounding() {
+    let rules = c12_rules();
+    for (n, d, expected) in [
+        (400001, 40, 100000),
+        (200001, 20, 100001),
+        (400003, 40, 100001),
+    ] {
+        assert_eq!(
+            rules
+                .round_derived_cb_bound_fen(&ExactRatio::new(n, d).unwrap())
+                .unwrap(),
+            ExactRatio::new(expected, 10).unwrap()
+        );
+    }
+    assert!(
+        rules
+            .round_derived_cb_bound_fen(&ExactRatio {
+                numerator: 1,
+                denominator: 0
+            })
+            .is_err()
+    );
+}

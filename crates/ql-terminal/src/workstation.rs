@@ -170,6 +170,8 @@ pub struct DeskWorkstation {
     /// A small vector keeps iteration deterministic and avoids hash overhead.
     pub(super) scenario_frame_cache: Vec<ScenarioFrameCacheEntry>,
     convertible_desk_snapshot: Option<ConvertibleDeskSnapshot>,
+    convertible_cross_factor_stress_snapshot:
+        Option<crate::scenario::ConvertibleCrossFactorStressDeskSnapshot>,
     convertible_predeal_snapshot: Option<crate::scenario::ConvertiblePreDealDeskSnapshot>,
     convertible_credit_stress_snapshot:
         Option<crate::scenario::ConvertibleCreditStressDeskSnapshot>,
@@ -288,6 +290,7 @@ impl DeskWorkstation {
             chart_cache: RefCell::new(Vec::new()),
             scenario_frame_cache: Vec::new(),
             convertible_desk_snapshot: None,
+            convertible_cross_factor_stress_snapshot: None,
             convertible_predeal_snapshot: None,
             convertible_credit_stress_snapshot: None,
             convertible_margin_risk: None,
@@ -318,6 +321,7 @@ impl DeskWorkstation {
             self.convertible_margin_risk = None;
             self.convertible_predeal_snapshot = None;
             self.convertible_credit_stress_snapshot = None;
+            self.convertible_cross_factor_stress_snapshot = None;
             self.convertible_snapshot_market = None;
             self.convertible_snapshot_base_market = None;
         }
@@ -336,6 +340,7 @@ impl DeskWorkstation {
         self.convertible_margin_risk = None;
         self.convertible_predeal_snapshot = None;
         self.convertible_credit_stress_snapshot = None;
+        self.convertible_cross_factor_stress_snapshot = None;
         self.convertible_desk_snapshot = Some(snapshot);
     }
 
@@ -344,6 +349,7 @@ impl DeskWorkstation {
         &mut self,
         snapshot: ConvertibleDeskSnapshot,
     ) -> Result<(), &'static str> {
+        snapshot.validate()?;
         if snapshot.as_of != self.scenario_market().ref_date || snapshot.scenario != self.scenario {
             return Err("convertible snapshot date/scenario does not match live market");
         }
@@ -389,8 +395,34 @@ impl DeskWorkstation {
         Ok(())
     }
 
+    pub fn try_install_convertible_cross_factor_stress_snapshot(
+        &mut self,
+        snapshot: crate::scenario::ConvertibleCrossFactorStressDeskSnapshot,
+    ) -> Result<(), &'static str> {
+        snapshot.validate()?;
+        if !ql_portfolio::same_market_snapshot(&snapshot.market_binding, &self.scenario_market())
+            || snapshot.snapshot.scenario != self.scenario
+        {
+            return Err("cross-factor proposal differs from current market/scenario");
+        }
+        self.try_install_convertible_desk_snapshot(snapshot.snapshot.clone())?;
+        self.convertible_cross_factor_stress_snapshot = Some(snapshot);
+        Ok(())
+    }
+    pub fn convertible_cross_factor_stress_snapshot(
+        &self,
+    ) -> Option<&crate::scenario::ConvertibleCrossFactorStressDeskSnapshot> {
+        self.convertible_desk_snapshot()?;
+        self.convertible_cross_factor_stress_snapshot
+            .as_ref()
+            .filter(|s| {
+                ql_portfolio::same_market_snapshot(&s.market_binding, &self.scenario_market())
+            })
+    }
+
     pub fn clear_convertible_credit_stress_snapshot(&mut self) {
         self.convertible_credit_stress_snapshot = None;
+        self.convertible_cross_factor_stress_snapshot = None;
     }
     pub fn try_install_convertible_credit_stress_snapshot(
         &mut self,
@@ -539,6 +571,7 @@ impl DeskWorkstation {
         self.convertible_margin_risk = None;
         self.convertible_predeal_snapshot = None;
         self.convertible_credit_stress_snapshot = None;
+        self.convertible_cross_factor_stress_snapshot = None;
         self.convertible_snapshot_market = None;
         self.convertible_snapshot_base_market = None;
     }
@@ -584,6 +617,7 @@ impl DeskWorkstation {
         {
             self.convertible_predeal_snapshot = None;
             self.convertible_credit_stress_snapshot = None;
+            self.convertible_cross_factor_stress_snapshot = None;
         }
         let stale = self
             .convertible_snapshot_market

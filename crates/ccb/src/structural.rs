@@ -10646,8 +10646,8 @@ fn reorg_liquidation(
             reorg_realize(&mut s, a)?;
             sources = v11_add(sources, a.cash_realization_fen)?;
             costs = v11_add(costs, a.disposal_cost_fen)?;
+            reorg_asset_distribution(&mut s, a, &mut paid)?;
         }
-        reorg_asset_distribution(&mut s, a, &mut paid)?;
     }
     let mut deficiency = BTreeMap::new();
     for c in &s.claims {
@@ -10726,24 +10726,24 @@ fn reorg_votes(
     s: &ReorgStateV11,
     plan: &str,
 ) -> Result<BTreeMap<ReorgClassV11, bool>, CbPricingError> {
-    let round = s
-        .voting_claims_fen
-        .keys()
-        .filter(|(p, _, _, _)| p == plan)
-        .map(|(_, r, _, _)| *r)
-        .max()
-        .unwrap_or(1);
-    let mut groups = BTreeMap::<ReorgClassV11, BTreeMap<ActorIdV11, Fen>>::new();
+    let mut groups = BTreeMap::<(ReorgClassV11, u8), BTreeMap<ActorIdV11, Fen>>::new();
     for ((p, r, class, actor), q) in &s.voting_claims_fen {
-        if p == plan && *r == round && *q > 0 {
-            groups
-                .entry(class.clone())
-                .or_default()
-                .insert(actor.clone(), *q);
+        if p == plan && *q > 0 {
+            let revotes = s
+                .ballots
+                .iter()
+                .any(|b| b.plan_id == plan && b.round == 2 && &b.class == class);
+            let round = if revotes { 2 } else { 1 };
+            if *r == round {
+                groups
+                    .entry((class.clone(), round))
+                    .or_default()
+                    .insert(actor.clone(), *q);
+            }
         }
     }
     let mut result = BTreeMap::new();
-    for (class, claims) in groups {
+    for ((class, round), claims) in groups {
         let total = v11_sum(claims.values().copied())?;
         let mut yes = 0;
         let mut attending = 0u128;
@@ -10778,7 +10778,7 @@ fn reorg_votes(
             attending > 0
                 && !v11_unsigned_cmp(
                     yes,
-                    total,
+                    attending,
                     cfg.equity_pass_fraction.numerator,
                     cfg.equity_pass_fraction.denominator,
                 )?
@@ -10816,6 +10816,13 @@ fn reorg_protections(
     passes: &BTreeMap<ReorgClassV11, bool>,
 ) -> Result<bool, CbPricingError> {
     if !court.approves || !court.business_feasible {
+        return Ok(false);
+    }
+    let creditors = expected_voting_classes(cfg, s)
+        .into_iter()
+        .filter(|c| *c != ReorgClassV11::Equity)
+        .collect::<BTreeSet<_>>();
+    if creditors.len() >= 2 && !creditors.iter().any(|c| passes.get(c) == Some(&true)) {
         return Ok(false);
     }
     let liquidation = liquidate_segregated_reorg_estate_v11(cfg, s)?;
@@ -10910,6 +10917,18 @@ fn reorg_refund(s: &mut ReorgStateV11, except: Option<&str>) -> Result<(), CbPri
     }
     Ok(())
 }
+fn expected_voting_classes(cfg: &ReorgConfigV11, s: &ReorgStateV11) -> BTreeSet<ReorgClassV11> {
+    let mut classes = s
+        .claims
+        .iter()
+        .filter(|c| c.voting_eligible && c.class != ReorgClassV11::NonVotingSocialInsurance)
+        .map(|c| reorg_class(s, c))
+        .collect::<BTreeSet<_>>();
+    if !cfg.old_equity_votes.is_empty() {
+        classes.insert(ReorgClassV11::Equity);
+    }
+    classes
+}
 fn reorg_enter(
     cfg: &ReorgConfigV11,
     input: &ReorgStateV11,
@@ -10958,6 +10977,10 @@ fn reorg_enter(
             .voting_claims_fen
             .keys()
             .any(|(p, r, _, _)| p == plan && r == round);
+        let recorded = recorded
+            || (expected_voting_classes(cfg, &s).is_empty()
+                && input.last_processed.as_ref().is_some_and(|last| last >= at)
+                && rank(&input.phase) >= *round);
         if at < &node.at && !recorded {
             return Err(v11_tail("missing frozen class vote record"));
         }
@@ -11149,6 +11172,11 @@ fn reorg_execute(
     s: &mut ReorgStateV11,
     node: &ReorgNodeV11,
 ) -> Result<(), CbPricingError> {
+    if !node.cash_open && s.investment_escrow_fen.values().any(|q| *q > 0) {
+        return Err(v11_tail(
+            "escrow transfer/refund requires open cash settlement",
+        ));
+    }
     if let Some(id) = s.confirmed_plan_id.clone() {
         if !s.issued_equity_units.is_empty() || reorg_debt(s)? == 0 {
             return Err(invalid("duplicate plan execution"));
@@ -11173,7 +11201,12 @@ fn reorg_execute(
         )?;
         if escrow != p.new_money_fen
             || v11_add(cash, escrow)? < due
-            || (due > 0 && !node.cash_open)
+            || (!node.cash_open
+                && (due > 0
+                    || (equity == 0 && cash > 0)
+                    || s.domain_cash_fen
+                        .iter()
+                        .any(|(d, q)| *q > 0 && matches!(d, PropertyDomainV11::EbTrust(_)))))
             || (equity > 0 && !node.securities_open)
             || cfg
                 .assets
@@ -11617,3 +11650,6 @@ pub fn verify_cb_eb_reorganization_deviation_v11(
         profile,
     )
 }
+
+mod reorg_execution_v12;
+pub use reorg_execution_v12::*;

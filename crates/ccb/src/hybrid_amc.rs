@@ -322,74 +322,80 @@ pub fn factor_psd_covariance(covariance: [[f64; 4]; 4]) -> Result<[[f64; 4]; 4],
     if a.iter().flatten().any(|x| !x.is_finite()) {
         return Err(CbPricingError::NonFiniteResult);
     }
-    let scale = a
-        .iter()
-        .flatten()
-        .map(|x| x.abs())
-        .fold(0.0, f64::max)
-        .max(1.0);
-    if (0..4).any(|i| ((i + 1)..4).any(|j| (a[i][j] - a[j][i]).abs() > 1e-12 * scale)) {
+    let scale = a.iter().flatten().map(|x| x.abs()).fold(0.0, f64::max);
+    if scale == 0.0 {
+        return Ok([[0.0; 4]; 4]);
+    }
+    if (0..4).any(|i| ((i + 1)..4).any(|j| (a[i][j] - a[j][i]).abs() / scale > 1e-12)) {
         return Err(invalid("innovation covariance must be symmetric"));
     }
-    for _ in 0..64 {
-        let mut p = 0;
-        let mut q = 1;
-        let mut largest = 0.0;
-        for i in 0..4 {
-            for j in (i + 1)..4 {
-                if a[i][j].abs() > largest {
-                    largest = a[i][j].abs();
-                    p = i;
-                    q = j;
-                }
-            }
+    for i in 0..4 {
+        for j in i..4 {
+            let value = 0.5 * (a[i][j] / scale) + 0.5 * (a[j][i] / scale);
+            a[i][j] = value;
+            a[j][i] = value;
         }
-        if largest <= 1e-14 * scale {
+    }
+    for _ in 0..64 {
+        let largest = (0..4)
+            .flat_map(|i| (i + 1..4).map(move |j| (i, j)))
+            .map(|(i, j)| a[i][j].abs())
+            .fold(0.0, f64::max);
+        if largest <= 1e-15 {
             break;
         }
-        let tau = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
-        let t = if tau >= 0.0 {
-            1.0 / (tau + (1.0 + tau * tau).sqrt())
-        } else {
-            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-        };
-        let c = 1.0 / (1.0 + t * t).sqrt();
-        let s = t * c;
-        let app = a[p][p];
-        let aqq = a[q][q];
-        let apq = a[p][q];
-        a[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
-        a[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
-        a[p][q] = 0.0;
-        a[q][p] = 0.0;
-        for k in 0..4 {
-            if k == p || k == q {
-                continue;
+        for p in 0..4 {
+            for q in p + 1..4 {
+                if a[p][q].abs() <= 1e-16 {
+                    continue;
+                }
+                let tau = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+                let t = tau.signum() / (tau.abs() + tau.hypot(1.0));
+                let c = 1.0 / t.hypot(1.0);
+                let s = t * c;
+                let apq = a[p][q];
+                a[p][p] -= t * apq;
+                a[q][q] += t * apq;
+                a[p][q] = 0.0;
+                a[q][p] = 0.0;
+                for k in 0..4 {
+                    if k != p && k != q {
+                        let (akp, akq) = (a[k][p], a[k][q]);
+                        a[k][p] = c * akp - s * akq;
+                        a[p][k] = a[k][p];
+                        a[k][q] = s * akp + c * akq;
+                        a[q][k] = a[k][q];
+                    }
+                    let (vkp, vkq) = (vectors[k][p], vectors[k][q]);
+                    vectors[k][p] = c * vkp - s * vkq;
+                    vectors[k][q] = s * vkp + c * vkq;
+                }
             }
-            let akp = a[k][p];
-            let akq = a[k][q];
-            a[k][p] = c * akp - s * akq;
-            a[p][k] = a[k][p];
-            a[k][q] = s * akp + c * akq;
-            a[q][k] = a[k][q];
-        }
-        for k in 0..4 {
-            let vkp = vectors[k][p];
-            let vkq = vectors[k][q];
-            vectors[k][p] = c * vkp - s * vkq;
-            vectors[k][q] = s * vkp + c * vkq;
         }
     }
     let mut result = [[0.0; 4]; 4];
     for i in 0..4 {
         let eigenvalue = a[i][i];
-        let tolerance = 1e-10 * scale;
-        if eigenvalue < -tolerance {
+        if eigenvalue < -1e-11 {
             return Err(invalid("hybrid innovation covariance is not PSD"));
         }
-        let root = eigenvalue.max(0.0).sqrt();
+        let root = if eigenvalue <= 1e-14 {
+            0.0
+        } else {
+            eigenvalue.sqrt() * scale.sqrt()
+        };
         for row in 0..4 {
             result[row][i] = vectors[row][i] * root;
+        }
+    }
+    for i in 0..4 {
+        for j in 0..4 {
+            let reconstructed: f64 = (0..4).map(|k| result[i][k] * result[j][k]).sum();
+            if !reconstructed.is_finite()
+                || (reconstructed - covariance[i][j]).abs() / scale > 1e-10
+            {
+                return Err(invalid("hybrid covariance reconstruction failed"));
+            }
         }
     }
     Ok(result)

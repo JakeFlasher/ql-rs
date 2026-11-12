@@ -539,21 +539,27 @@ pub fn garman_kohlhagen_spot_delta<T: Real>(
     r_for: T,
     is_call: bool,
 ) -> T {
-    let f = spot * ((r_dom - r_for) * expiry).exp();
-    let sign = if is_call { 1.0 } else { -1.0 };
-    let sign_t = T::from_f64(sign);
     if expiry.val() <= 0.0 || vol.val() <= 0.0 {
-        // Deterministic terminal payoff delta; at the kink use the symmetric
-        // one-sided convention.  Avoid evaluating d1/vol when vol is zero.
-        let indicator = if f.val() > strike.val() {
-            1.0
-        } else if f.val() < strike.val() {
-            0.0
+        let (moneyness, carry) = if expiry.val() <= 0.0 {
+            (spot.val() - strike.val(), T::one())
         } else {
-            0.5
+            let carry = (-r_for * expiry).exp();
+            ((spot * carry - strike * (-r_dom * expiry).exp()).val(), carry)
         };
-        return sign_t * T::from_f64(indicator) * (-r_for * expiry).exp();
+        // The deterministic payoff has no classical delta at exact ATM.
+        if moneyness == 0.0 {
+            return T::from_f64(f64::NAN);
+        }
+        return if is_call {
+            if moneyness > 0.0 { carry } else { T::zero() }
+        } else if moneyness < 0.0 {
+            -carry
+        } else {
+            T::zero()
+        };
     }
+    let f = spot * ((r_dom - r_for) * expiry).exp();
+    let sign_t = T::from_f64(if is_call { 1.0 } else { -1.0 });
     let s = vol * expiry.sqrt();
     let d1 = ((f / strike).ln() + vol * vol * expiry * 0.5) / s;
     sign_t * (-r_for * expiry).exp() * (sign_t * d1).norm_cdf()

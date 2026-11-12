@@ -62817,3 +62817,56 @@ fn w11_delivery_exact_decimal_entitlement_keeps_independent_ratios() {
         }
     }
 }
+
+#[test]
+fn w12_historical_partial_redemption_retains_exact_entitlement() {
+    let mut raw = hand_spec();
+    raw.coupons.clear();
+    raw.issuer_calls.clear();
+    raw.holder_puts.clear();
+    raw.resets.clear();
+    raw.corporate_actions.clear();
+    raw.conversion.minimum_units = 1.0;
+    raw.conversion.window_start = raw.issue_date;
+    raw.conversion.window_end = raw.maturity_date;
+    raw.conversion.initial_price = 100.0;
+    raw.conversion.initial_ratio = 1.0;
+    let date = Date::from_ymd(2024, 1, 3).unwrap();
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    let actions = vec![CorporateAction::PartialRedemption {
+        effective_date: date.add_days(-1),
+        fraction: 0.8,
+        source_id: "historical-80pct".into(),
+    }];
+    let history = ccb::CbHistoricalState {
+        closes: &[],
+        corporate_actions: &actions,
+        observed_at: ccb::Timestamp("2024-01-03T09:00:00Z".into()),
+        missing_observation_policy: ccb::MissingObservationPolicy::Skip,
+    };
+    let policy = ccb::ConversionDeliveryPolicy {
+        dividend_entitlement: ccb::PendingDividendEntitlement::NoneBeforeDelivery,
+        default_settlement: ccb::PendingDefaultSettlement::Zero,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    for embedded in [false, true] {
+        raw.corporate_actions = if embedded { actions.clone() } else { vec![] };
+        let c = resolve_contract(
+            raw.clone().validate().unwrap(),
+            &calendar,
+            date,
+            Some(&history),
+        )
+        .unwrap();
+        let d = ccb::resolve_conversion_delivery(&c, date, 5.0, 150.0, &policy).unwrap();
+        assert_eq!((d.shares, d.fixed_cash), (1.0, 0.0));
+        assert_eq!(
+            c.event_book
+                .events
+                .iter()
+                .filter(|e| e.source_id == "historical-80pct")
+                .count(),
+            1
+        );
+    }
+}

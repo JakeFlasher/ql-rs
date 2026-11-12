@@ -127,3 +127,32 @@ fn resolved_convertible_adapter_preserves_order_and_signed_units() {
         Err(ql_portfolio::ConvertibleBookError::MixedCurrencies)
     ));
 }
+
+#[test]
+fn w12_empty_comparisons_do_not_run_or_claim_parity() {
+    use ql_benches::{BenchConfig, run_comparison};
+    let called = std::cell::Cell::new(0);
+    for (samples, iters_per_sample) in [(0, 1), (1, 0)] {
+        let r = run_comparison(
+            "empty",
+            "empty",
+            BenchConfig {
+                warmup_iters: 3,
+                samples,
+                iters_per_sample,
+            },
+            0.0,
+            || {
+                called.set(called.get() + 1);
+                1.0
+            },
+            || {
+                called.set(called.get() + 1);
+                2.0
+            },
+        );
+        assert_eq!(called.get(), 0);
+        assert!(!r.parity_ok && r.parity_diff.is_nan());
+        assert_eq!(r.speedup, 0.0);
+    }
+}

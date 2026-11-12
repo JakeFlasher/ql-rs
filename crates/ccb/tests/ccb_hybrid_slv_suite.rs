@@ -3427,3 +3427,23 @@ fn w10_third_hybrid_jet_pullbacks_and_unidentified_axes() {
         [0.0; 10]
     );
 }
+
+#[test]
+fn w12_covariance_factor_is_scale_invariant() {
+    for scale in [1e-16_f64, 1.0, 1e16] {
+        let l = ccb::factor_psd_covariance([[scale; 4]; 4]).unwrap();
+        for i in 0..4 {
+            for j in 0..4 {
+                let value: f64 = (0..4).map(|k| l[i][k] * l[j][k]).sum();
+                assert!((value / scale - 1.0).abs() < 1e-12);
+            }
+        }
+    }
+    assert_eq!(
+        ccb::factor_psd_covariance([[0.0; 4]; 4]).unwrap(),
+        [[0.0; 4]; 4]
+    );
+    let mut bad = [[1e-16; 4]; 4];
+    bad[0][1] = 0.0;
+    assert!(ccb::factor_psd_covariance(bad).is_err());
+}

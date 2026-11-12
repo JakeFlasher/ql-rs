@@ -849,3 +849,132 @@ fn w11_exact_im_full_exponent_span_and_all_jet_lanes() {
         }
     }
 }
+
+#[test]
+fn w12_six_class_range_nan_and_infinity() {
+    use ql_xva::compute_isda_simm_6_risk_classes as im;
+    for x in [f64::from_bits(1), 1e-200, 1.0, 1e200] {
+        assert_eq!(im(&[x, 0.0, 0.0, 0.0, 0.0, 0.0]).to_bits(), x.to_bits());
+    }
+    for x in [f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(im(&[x, 0.0, 0.0, 0.0, 0.0, 0.0]), f64::INFINITY);
+    }
+    assert!(im(&[f64::INFINITY, f64::NEG_INFINITY, 0.0, 0.0, 0.0, 0.0]).is_nan());
+    assert!(im(&[0.0, f64::NAN, 0.0, 0.0, 0.0, 0.0]).is_nan());
+    assert_eq!(im(&[0.0; 6]), 0.0);
+}
+#[test]
+fn w12_three_class_psi_exact_jets_and_nullspace_status() {
+    use ql_ad::Dual2;
+    use ql_xva::{
+        CheckedCrossClassImModel, CheckedSensitivityImModel, SensitivityImFactor,
+        SensitivityImStatus,
+    };
+    let class = |id: &str| {
+        CheckedSensitivityImModel::new(
+            vec![SensitivityImFactor {
+                id: id.into(),
+                risk_weight: 1.0,
+                concentration_threshold: None,
+            }],
+            &[vec![1.0]],
+        )
+        .unwrap()
+    };
+    let classes = [class("ir"), class("cr"), class("eq")];
+    let model = CheckedCrossClassImModel::with_isda_v2_6_correlations(classes.clone()).unwrap();
+    let x = [
+        Dual2::<3>::variable(2.0, 0),
+        Dual2::variable(3.0, 1),
+        Dual2::variable(4.0, 2),
+    ];
+    let got = model.evaluate_netted(&x).unwrap();
+    let want = (x[0] * x[0]
+        + x[1] * x[1]
+        + x[2] * x[2]
+        + x[0] * x[1] * 0.08
+        + x[0] * x[2] * 0.14
+        + x[1] * x[2] * 1.4)
+        .sqrt();
+    assert!((got.margin.val - want.val).abs() < 2e-15);
+    for i in 0..3 {
+        for j in 0..3 {
+            assert!((got.margin.d2[i][j] - want.d2[i][j]).abs() < 1e-15);
+        }
+    }
+    assert_eq!(got.status, SensitivityImStatus::Smooth);
+    let scalar = model.evaluate_netted(&[2.0, 3.0, 4.0]).unwrap();
+    let first = model
+        .evaluate_netted(&x.map(|v| Dual::<3> {
+            val: v.val,
+            d: v.d1,
+        }))
+        .unwrap();
+    assert_eq!(scalar.margin.to_bits(), got.margin.val.to_bits());
+    assert_eq!(first.margin.val.to_bits(), got.margin.val.to_bits());
+    for i in 0..3 {
+        assert_eq!(first.margin.d[i].to_bits(), got.margin.d1[i].to_bits());
+    }
+    let singular = CheckedSensitivityImModel::new(
+        ["ir-a", "ir-b"]
+            .map(|id| SensitivityImFactor {
+                id: id.into(),
+                risk_weight: 1.0,
+                concentration_threshold: None,
+            })
+            .to_vec(),
+        &[vec![1.0, 1.0], vec![1.0, 1.0]],
+    )
+    .unwrap();
+    let singular =
+        CheckedCrossClassImModel::with_isda_v2_6_correlations([singular, class("cr"), class("eq")])
+            .unwrap();
+    let cancelled = singular
+        .evaluate_netted(&[
+            Dual2::<3>::variable(1.0, 0),
+            Dual2::from_value(-1.0),
+            Dual2::from_value(3.0),
+            Dual2::from_value(4.0),
+        ])
+        .unwrap();
+    assert!(cancelled.nullspace[0] && cancelled.non_differentiable && !cancelled.outer_nullspace);
+    let adapter = model.clone().into_sensitivity_model().unwrap();
+    assert_eq!(adapter.evaluate_netted(&x).unwrap().margin, got.margin);
+    let zero = [
+        Dual2::<3>::variable(0.0, 0),
+        Dual2::from_value(0.0),
+        Dual2::from_value(0.0),
+    ];
+    let at_zero = model.evaluate_netted(&zero).unwrap();
+    assert!(at_zero.non_differentiable && at_zero.outer_nullspace && at_zero.nullspace[0]);
+    assert_eq!(
+        adapter
+            .directional_derivative_at_zero(&[1.0, 0.0, 0.0])
+            .unwrap(),
+        1.0
+    );
+    for psi in [
+        [[1.0, 0.9, 0.9], [0.9, 1.0, -0.9], [0.9, -0.9, 1.0]],
+        [[1.0, 0.2, 0.0], [0.1, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [[0.9, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    ] {
+        assert!(CheckedCrossClassImModel::new(classes.clone(), psi).is_err());
+    }
+    let concentrated = CheckedSensitivityImModel::new(
+        vec![SensitivityImFactor {
+            id: "ir".into(),
+            risk_weight: 1.0,
+            concentration_threshold: Some(2.0),
+        }],
+        &[vec![1.0]],
+    )
+    .unwrap();
+    let model = CheckedCrossClassImModel::with_isda_v2_6_correlations([
+        concentrated,
+        class("cr"),
+        class("eq"),
+    ])
+    .unwrap();
+    assert!(model.evaluate_netted(&x).unwrap().concentration_boundary);
+    assert!(got.margin.d2[1][2].abs() > 1e-4);
+}

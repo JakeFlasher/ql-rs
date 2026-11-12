@@ -115,6 +115,72 @@ impl ConvertibleMarginDeskSnapshot {
 }
 
 impl ConvertibleDeskSnapshot {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.model.trim().is_empty()
+            || self.risk_method.trim().is_empty()
+            || [
+                self.face_per_unit,
+                self.signed_face_notional,
+                self.net_face_notional,
+                self.gross_face_notional,
+                self.total_cash_pv,
+                self.dirty_price_per_100,
+                self.clean_price_per_100,
+                self.accrued_interest_per_100,
+                self.hazard_cs01_per_bp,
+            ]
+            .iter()
+            .any(|x| !x.is_finite())
+            || self.face_per_unit <= 0.0
+            || self.gross_face_notional < self.net_face_notional.abs()
+            || self.signed_face_notional != self.net_face_notional
+            || self.cds_quote_cs01_per_bp.is_some_and(|x| !x.is_finite())
+            || self
+                .lsmc_standard_error
+                .is_some_and(|x| !x.is_finite() || x < 0.0)
+        {
+            return Err("invalid convertible desk fields");
+        }
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * (1.0 + a.abs().max(b.abs()));
+        let denominator = if self.net_face_notional == 0.0 {
+            self.gross_face_notional
+        } else {
+            self.net_face_notional
+        };
+        let dirty = if denominator == 0.0 {
+            0.0
+        } else {
+            100.0 * (self.total_cash_pv / denominator)
+        };
+        if !near(
+            self.dirty_price_per_100 - self.clean_price_per_100,
+            self.accrued_interest_per_100,
+        ) || !near(self.dirty_price_per_100, dirty)
+            || (self.gross_face_notional == 0.0 && self.total_cash_pv != 0.0)
+        {
+            return Err("inconsistent convertible cash/per-100 normalization");
+        }
+        if let Some(frontier) = &self.frontier_analysis {
+            let b = &frontier.book;
+            if b.valuation_date != self.as_of
+                || b.currency != self.currency
+                || !near(b.net_face_notional, self.net_face_notional)
+                || !near(b.gross_face_notional, self.gross_face_notional)
+                || !b.total_cash_pv.is_finite()
+                || !near(b.total_cash_pv, self.total_cash_pv)
+            {
+                return Err("frontier report differs from desk book");
+            }
+        }
+        if let Some(report) = &self.netting_set_xva {
+            self.clone().with_netting_set_xva(report.clone())?;
+        }
+        if let Some(report) = &self.netting_set_xva_risk {
+            self.clone().with_netting_set_xva_risk(report.clone())?;
+        }
+        Ok(())
+    }
+
     pub fn with_netting_set_xva(
         mut self,
         report: std::sync::Arc<ql_portfolio::ConvertibleNettingSetXvaReport>,
@@ -1207,6 +1273,134 @@ impl ConvertibleCreditStressDeskSnapshot {
                 format!(
                     "{:?} / {:?} / {:?}",
                     c.settlement_cash, c.execution_cost, c.objective
+                ),
+            ));
+        }
+        rows
+    }
+}
+
+/// Frozen proposal bound to the complete live market; never an executed book.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertibleCrossFactorStressDeskSnapshot {
+    pub market_binding: ql_portfolio::MarketSnapshot,
+    pub snapshot: ConvertibleDeskSnapshot,
+    pub spot_block: Option<std::sync::Arc<ql_portfolio::ConvertibleSpotBlockReport<2>>>,
+    pub compression: Option<std::sync::Arc<ql_portfolio::ConvertibleCompressionReport>>,
+    pub curvature: Option<std::sync::Arc<ql_portfolio::ConvertibleCrossFactorCurvatureSummary>>,
+    pub compression_hedge: Option<std::sync::Arc<ql_portfolio::ConvertibleCompressionHedgeReport>>,
+}
+impl ConvertibleCrossFactorStressDeskSnapshot {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.snapshot.validate()?;
+        let h = &self.market_binding.heston_params;
+        if [h.v0, h.kappa, h.theta, h.sigma_v]
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.0)
+            || !h.rho.is_finite()
+            || h.rho.abs() > 1.0
+            || self
+                .market_binding
+                .inflation_quotes
+                .iter()
+                .any(|(id, v)| id.trim().is_empty() || !v.is_finite())
+        {
+            return Err("invalid cross-factor market parameters");
+        }
+        if self.market_binding.ref_date != self.snapshot.as_of
+            || !self.market_binding.eq_spot.is_finite()
+            || self.market_binding.eq_spot <= 0.0
+            || !self.market_binding.eq_vol.is_finite()
+            || self.market_binding.eq_vol < 0.0
+            || self
+                .market_binding
+                .ois_quotes
+                .iter()
+                .chain(&self.market_binding.fwd_quotes)
+                .any(|x| !x.is_finite())
+        {
+            return Err("invalid cross-factor market binding");
+        }
+        let check = |r: &ql_portfolio::ConvertibleCrossFactorCurvatureSummary| {
+            r.validate().map_err(|_| "invalid cross-factor curvature")?;
+            if r.as_of != self.snapshot.as_of || r.currency != self.snapshot.currency {
+                return Err("cross-factor date/currency mismatch");
+            }
+            Ok(())
+        };
+        if let Some(r) = &self.curvature {
+            check(r)?;
+            if self
+                .snapshot
+                .netting_set_xva
+                .as_ref()
+                .is_none_or(|b| b.netting_set_id != r.netting_set_id)
+            {
+                return Err("curvature requires the bound legal netting set");
+            }
+        }
+        if let Some(r) = &self.spot_block {
+            if self
+                .snapshot
+                .netting_set_xva
+                .as_ref()
+                .is_none_or(|b| b.netting_set_id != r.netting_set_id)
+                || [r.baseline.values, r.proposed.values, r.incremental.values]
+                    .iter()
+                    .flat_map(|v| v.components())
+                    .any(|v| !v.is_finite())
+                || [&r.baseline, &r.proposed, &r.incremental].iter().any(|v| {
+                    v.deltas.iter().chain(v.gammas.iter().flatten()).any(|c| {
+                        c.derivative
+                            .is_some_and(|v| v.components().iter().any(|x| !x.is_finite()))
+                    })
+                })
+            {
+                return Err("invalid or unbound spot block");
+            }
+        }
+        if let Some(r) = &self.compression {
+            r.validate().map_err(|_| "invalid compression proposal")?;
+            if r.selected_stress.as_ref().is_some_and(|s| {
+                s.bases.iter().any(|b| {
+                    b.xva_risk.base.as_of != self.snapshot.as_of
+                        || b.xva_risk.base.currency != self.snapshot.currency
+                })
+            }) {
+                return Err("compression date/currency mismatch");
+            }
+        }
+        if let Some(r) = &self.compression_hedge {
+            r.validate()
+                .map_err(|_| "invalid compression/hedge proposal")?;
+            for winner in &r.winner {
+                check(winner)?;
+            }
+            if let Some(curvature) = &self.curvature {
+                if !r.winner.iter().any(|w| w == curvature.as_ref()) {
+                    return Err("displayed curvature differs from selected proposal");
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn cross_factor_rows(&self) -> Vec<(String, String)> {
+        let mut rows = vec![(
+            "Cross-factor stress".into(),
+            "Proposal only; no trades/collateral executed".into(),
+        )];
+        if let Some(r) = &self.curvature {
+            rows.push((
+                "Joint factors / total cost / all-in".into(),
+                format!("{:?} / {} / {}", r.factors, r.values[8], r.values[9]),
+            ));
+        }
+        if let Some(r) = &self.compression_hedge {
+            rows.push((
+                "Removed lots / hedge quantities / objective".into(),
+                format!(
+                    "{:?} / {:?} / {:?}",
+                    r.selected_removed_lots, r.selected_hedge_quantities, r.objective
                 ),
             ));
         }

@@ -1,3 +1,4 @@
+use crate::suites::ccb_suite::benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt;
 use crate::harness::{
     BenchConfig, ComparisonRow, configured_counts, run_comparison, with_config_override,
 };
@@ -3626,6 +3627,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_ccb_batch_predeal_xva_greeks_and_hedge_sizing(scale),
         benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva(scale),
         benchmark_ccb_multiequity_curvature_and_exact_compression(scale),
+        benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt(scale),
     ]
 }
 
@@ -28349,6 +28351,14 @@ pub fn benchmark_ccb_dynamic_im_mva_and_incremental_xva(scale: usize) -> Compari
 /// Same-surrogate computational parity; financial cash/IM/lot-grid oracles live in
 /// the portfolio suite. The headline is matched warm analytic, not cold-versus-warm.
 pub fn benchmark_ccb_batch_predeal_xva_greeks_and_hedge_sizing(scale: usize) -> ComparisonRow {
+    benchmark_ccb_batch_predeal_xva_greeks_and_hedge_sizing_ordered(scale, false)
+}
+
+/// Same complete workload, with actual measurement order reversed when requested.
+pub fn benchmark_ccb_batch_predeal_xva_greeks_and_hedge_sizing_ordered(
+    scale: usize,
+    reversed: bool,
+) -> ComparisonRow {
     use ql_portfolio::*;
     use std::hint::black_box;
     let timing = config(scale);
@@ -28862,11 +28872,12 @@ pub fn benchmark_ccb_batch_predeal_xva_greeks_and_hedge_sizing(scale: usize) -> 
     eprintln!(
         "158 K=3 Q=4 paths={paths} incumbents/set={incumbents}, 9 hedge lots: preparation={prep_time:?}; all route/component/status/profile/Greek/novation/hedge vectors checked; candidate jets shared once, no incumbent queries/new paths. Analytic coefficient responses of a manufactured frozen-action map, not a hybrid fit accuracy claim."
     );
-    let mut row = run_comparison(
+    let mut row = crate::harness::run_comparison_ordered(
         "158_ccb_batch_predeal_xva_greeks_and_hedge_sizing",
         "Matched warm sequential analytic route preparation + exhaustive sizing versus shared-universe batch + bounded-grid sizing",
         timing,
         1e-10,
+        reversed,
         || {
             let r = sequential();
             let h = brute();
@@ -28893,6 +28904,14 @@ pub fn benchmark_ccb_batch_predeal_xva_greeks_and_hedge_sizing(scale: usize) -> 
 /// Matched warm replay/aggregation benchmark. Fitting and third-jet construction
 /// are excluded on both sides; independent polynomial/cash oracles are untimed.
 pub fn benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva(scale: usize) -> ComparisonRow {
+    benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva_ordered(scale, false)
+}
+
+/// Same complete workload, with actual measurement order reversed when requested.
+pub fn benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva_ordered(
+    scale: usize,
+    reversed: bool,
+) -> ComparisonRow {
     use ql_portfolio::*;
     use std::hint::black_box;
     let timing = config(scale);
@@ -29509,11 +29528,12 @@ pub fn benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva(scale: usize) ->
         "159 paths={paths}, incumbents/set={count}, K=3, two equities (one selected per set), 8 masks, {} complete lots; preparation {prep:?}; cubic/mixed+quadratic maps, responsive root ASCOT cash, notice/MTA, paired full-vector parity",
         choices.pow(3)
     );
-    let mut row = run_comparison(
+    let mut row = crate::harness::run_comparison_ordered(
         "159_ccb_third_order_im_gamma_and_downgrade_csa_xva",
         "Matched warm 8-scene complete compression replay versus cached legal-set replay; third jets prepared equally, 32/512 paths",
         timing,
         1e-10,
+        reversed,
         || {
             let r = brute();
             let x = r.1;

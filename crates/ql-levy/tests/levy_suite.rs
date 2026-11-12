@@ -2388,3 +2388,99 @@ fn w11_merton_checked_boundary_rejects_joint_and_moneyness_kinks_only() {
             .is_err()
     );
 }
+
+#[test]
+fn w12_vg_compensator_small_nu_and_crossover_jets() {
+    use ql_ad::{Dual, Dual2};
+    type D = Dual2<3>;
+    fn oracle(sigma: f64, theta: f64, nu: f64) -> D {
+        let a = theta + 0.5 * sigma * sigma;
+        let x = a * nu;
+        let mut value = 0.0;
+        let mut dn = 0.0;
+        let mut dnn = 0.0;
+        for k in 0..64_i32 {
+            value -= a * x.powi(k) / (k + 1) as f64;
+            if k >= 1 {
+                dn -= k as f64 / (k + 1) as f64 * a.powi(k + 1) * nu.powi(k - 1);
+            }
+            if k >= 2 {
+                dnn -= (k * (k - 1)) as f64 / (k + 1) as f64 * a.powi(k + 1) * nu.powi(k - 2);
+            }
+        }
+        let da = -1.0 / (1.0 - x);
+        let daa = -nu / (1.0 - x).powi(2);
+        let dan = -a / (1.0 - x).powi(2);
+        D {
+            val: value,
+            d1: [da * sigma, da, dn],
+            d2: [
+                [daa * sigma * sigma + da, daa * sigma, dan * sigma],
+                [daa * sigma, daa, dan],
+                [dan * sigma, dan, dnn],
+            ],
+        }
+    }
+    fn error(a: D, b: D) -> f64 {
+        assert!(a.val.is_finite() && b.val.is_finite());
+        assert!(
+            a.d1.iter()
+                .chain(a.d2.iter().flatten())
+                .chain(b.d1.iter())
+                .chain(b.d2.iter().flatten())
+                .all(|v| v.is_finite())
+        );
+        let mut e = (a.val - b.val).abs();
+        for i in 0..3 {
+            e = e.max((a.d1[i] - b.d1[i]).abs());
+            for j in 0..3 {
+                e = e.max((a.d2[i][j] - b.d2[i][j]).abs());
+            }
+        }
+        e
+    }
+    let eval = |sigma, theta, nu| {
+        VarianceGamma {
+            sigma: D::variable(sigma, 0),
+            theta: D::variable(theta, 1),
+            nu: D::variable(nu, 2),
+        }
+        .martingale_compensator()
+    };
+    let mut residual = 0.0_f64;
+    for nu in [0.0, 1e-11, 1e-10, 1e-9, 1e-8, 1e-6, 0.05] {
+        let got = eval(0.2, 0.1, nu);
+        residual = residual.max(error(got, oracle(0.2, 0.1, nu)));
+        let first = VarianceGamma {
+            sigma: Dual::<1>::from_value(0.2),
+            theta: Dual::from_value(0.1),
+            nu: Dual::variable(nu, 0),
+        }
+        .martingale_compensator();
+        assert!((first.d[0] - got.d1[2]).abs() < 1e-15);
+        assert!(
+            (VarianceGamma {
+                sigma: 0.2,
+                theta: 0.1,
+                nu
+            }
+            .martingale_compensator()
+                - got.val)
+                .abs()
+                < 1e-15
+        );
+    }
+    assert!(residual < 5e-16, "{residual:e}");
+    let mut crossover = 0.0_f64;
+    for theta in [0.1_f64, -0.14] {
+        let boundary = 0.05 / (theta + 0.02).abs();
+        let lo = eval(0.2, theta, boundary.next_down());
+        let hi = eval(0.2, theta, boundary.next_up());
+        crossover = crossover.max(error(lo, hi));
+        residual = residual.max(error(lo, oracle(0.2, theta, boundary.next_down())));
+        residual = residual.max(error(hi, oracle(0.2, theta, boundary.next_up())));
+    }
+    assert!(crossover < 1e-14, "{crossover:e}");
+    assert!(residual < 1e-14, "{residual:e}");
+    println!("F07 maximum analytic jet residual={residual:.17e}; crossover jump={crossover:.17e}");
+}

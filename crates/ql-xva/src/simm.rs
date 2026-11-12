@@ -13,6 +13,12 @@ pub enum SimmRiskClass {
     Fx = 5,
 }
 
+impl SimmRiskClass {
+    /// Short spelling used by the three-class sensitivity proxy.
+    #[allow(non_upper_case_globals)]
+    pub const Ir: Self = Self::InterestRate;
+}
+
 /// Aggregate class margins using the ISDA SIMM v2.6 cross-risk-class matrix.
 /// The input ordering is `[IR, CreditQ, CreditNQ, Equity, Commodity, FX]`.
 pub fn compute_isda_simm_6_risk_classes<T: Real>(class_margins: &[T; 6]) -> T {
@@ -25,15 +31,32 @@ pub fn compute_isda_simm_6_risk_classes<T: Real>(class_margins: &[T; 6]) -> T {
         [0.37, 0.27, 0.24, 0.35, 1.00, 0.35],
         [0.14, 0.37, 0.15, 0.39, 0.35, 1.00],
     ];
+    if class_margins.iter().any(|x| x.val().is_nan()) {
+        return T::from_f64(f64::NAN);
+    }
+    let positive = class_margins.iter().any(|x| x.val() == f64::INFINITY);
+    let negative = class_margins.iter().any(|x| x.val() == f64::NEG_INFINITY);
+    if positive || negative {
+        return T::from_f64(if positive && negative {
+            f64::NAN
+        } else {
+            f64::INFINITY
+        });
+    }
+    let scale = class_margins
+        .iter()
+        .fold(0.0_f64, |s, x| s.max(x.val().abs()));
+    if scale == 0.0 {
+        return T::zero();
+    }
+    let u = class_margins.map(|x| x / scale);
     let mut total = T::zero();
     for i in 0..6 {
         for j in 0..6 {
-            total += T::from_f64(PSI[i][j]) * class_margins[i] * class_margins[j];
+            total += T::from_f64(PSI[i][j]) * u[i] * u[j];
         }
     }
-    // Numerical roundoff can make a nearly-zero portfolio marginally negative
-    // for scalar f64.  Keep AD values in-domain without stripping tangents.
-    total.max_val(T::zero()).sqrt()
+    total.max_val(T::zero()).sqrt() * scale
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimmBucket<T: Real> {
@@ -355,6 +378,7 @@ pub struct SensitivityImResult<T: Real> {
 pub struct CheckedSensitivityImModel {
     factors: Vec<SensitivityImFactor>,
     lower: Vec<Vec<f64>>,
+    cross_class: Option<Box<CheckedCrossClassImModel>>,
 }
 
 /// Scalar storage admitted by the checked IM kernel. Hidden from the financial API.
@@ -644,7 +668,11 @@ impl CheckedSensitivityImModel {
                 }
             }
         }
-        Ok(Self { factors, lower })
+        Ok(Self {
+            factors,
+            lower,
+            cross_class: None,
+        })
     }
 
     pub fn factors(&self) -> &[SensitivityImFactor] {
@@ -693,6 +721,13 @@ impl CheckedSensitivityImModel {
     ) -> Result<SensitivityImResult<T>, &'static str> {
         if net.len() != self.factors.len() || net.iter().any(|x| !x.finite()) {
             return Err("invalid net sensitivity vector");
+        }
+        if let Some(model) = &self.cross_class {
+            let result = model.evaluate_netted(net)?;
+            return Ok(SensitivityImResult {
+                margin: result.margin,
+                status: result.status,
+            });
         }
         let mut kink = false;
         let weighted: Vec<_> = net
@@ -745,6 +780,10 @@ impl CheckedSensitivityImModel {
         if direction.len() != self.factors.len() || direction.iter().any(|x| !x.is_finite()) {
             return Err("invalid IM direction");
         }
+        if self.cross_class.is_some() {
+            return self
+                .directional_derivative_at_nullspace(&vec![0.0; direction.len()], direction);
+        }
         self.norm(
             &direction
                 .iter()
@@ -765,6 +804,27 @@ impl CheckedSensitivityImModel {
             || self.evaluate_netted(net)?.margin != 0.0
         {
             return Err("directional IM requires a zero-margin base and finite direction");
+        }
+        if let Some(cross) = &self.cross_class {
+            let mut offset = 0;
+            let mut d = [0.0; 3];
+            for (r, model) in cross.classes.iter().enumerate() {
+                let end = offset + model.factors.len();
+                let base = &net[offset..end];
+                let direction = &direction[offset..end];
+                d[r] = if model.evaluate_netted(base)?.margin == 0.0 {
+                    model.directional_derivative_at_nullspace(base, direction)?
+                } else {
+                    let jets: Vec<_> = base
+                        .iter()
+                        .zip(direction)
+                        .map(|(&v, &d)| ql_ad::Dual::<1> { val: v, d: [d] })
+                        .collect();
+                    model.evaluate_netted(&jets)?.margin.d[0]
+                };
+                offset = end;
+            }
+            return cross.outer.norm(&d);
         }
         let weighted: Vec<_> = net
             .iter()
@@ -871,5 +931,176 @@ mod exact_reduction_tests {
             exact_dot([(1.0 + f64::EPSILON, 1.0 - f64::EPSILON), (-1.0, 1.0)]),
             -f64::EPSILON.powi(2)
         );
+    }
+}
+
+/// Three-class delta proxy; not a complete regulatory SIMM implementation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckedCrossClassImModel {
+    classes: [CheckedSensitivityImModel; 3],
+    outer: CheckedSensitivityImModel,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrossClassImResult<T: Real> {
+    pub margin: T,
+    pub class_margins: [T; 3],
+    pub status: SensitivityImStatus,
+    pub non_differentiable: bool,
+    pub nullspace: [bool; 3],
+    pub concentration_boundary: bool,
+    pub outer_nullspace: bool,
+}
+impl CheckedCrossClassImModel {
+    pub const LABEL: &'static str = "SensitivityDeltaProxy";
+    pub const CLASSES: [SimmRiskClass; 3] = [
+        SimmRiskClass::Ir,
+        SimmRiskClass::CreditQualifying,
+        SimmRiskClass::Equity,
+    ];
+    pub fn new(
+        classes: [CheckedSensitivityImModel; 3],
+        psi: [[f64; 3]; 3],
+    ) -> Result<Self, &'static str> {
+        if classes.iter().any(|c| c.cross_class.is_some()) {
+            return Err("nested cross-class IM is not supported");
+        }
+        let outer = CheckedSensitivityImModel::new(
+            ["IR", "CreditQ", "Equity"]
+                .map(|id| SensitivityImFactor {
+                    id: id.into(),
+                    risk_weight: 1.0,
+                    concentration_threshold: None,
+                })
+                .to_vec(),
+            &psi.map(|r| r.to_vec()),
+        )?;
+        Ok(Self { classes, outer })
+    }
+    pub fn with_isda_v2_6_correlations(
+        classes: [CheckedSensitivityImModel; 3],
+    ) -> Result<Self, &'static str> {
+        Self::new(
+            classes,
+            [[1.0, 0.04, 0.07], [0.04, 1.0, 0.70], [0.07, 0.70, 1.0]],
+        )
+    }
+    pub fn classes(&self) -> &[CheckedSensitivityImModel; 3] {
+        &self.classes
+    }
+    pub fn evaluate<T: SensitivityImScalar>(
+        &self,
+        inputs: [&[(&str, T)]; 3],
+    ) -> Result<CrossClassImResult<T>, &'static str> {
+        let mut net = Vec::new();
+        for (model, inputs) in self.classes.iter().zip(inputs) {
+            if inputs
+                .iter()
+                .any(|(id, x)| !x.finite() || !model.factors.iter().any(|f| f.id == *id))
+            {
+                return Err("invalid cross-class sensitivity");
+            }
+            for f in &model.factors {
+                let rows: Vec<_> = inputs
+                    .iter()
+                    .filter(|(id, _)| *id == f.id)
+                    .map(|(_, x)| *x)
+                    .collect();
+                net.push(T::jet(
+                    compensated(rows.iter().map(|x| x.val())),
+                    |i| compensated(rows.iter().map(|x| x.first(i))),
+                    |i, j| compensated(rows.iter().map(|x| x.second(i, j))),
+                ));
+            }
+        }
+        self.evaluate_netted(&net)
+    }
+    /// Flattened class-major order: IR, CreditQ, Equity, each in its factor registry order.
+    pub fn evaluate_netted<T: SensitivityImScalar>(
+        &self,
+        net: &[T],
+    ) -> Result<CrossClassImResult<T>, &'static str> {
+        if net.len() != self.classes.iter().map(|c| c.factors.len()).sum::<usize>()
+            || net.iter().any(|x| !x.finite())
+        {
+            return Err("invalid cross-class sensitivity dimensions");
+        }
+        let mut offset = 0;
+        let mut margins = [T::zero(); 3];
+        let mut nullspace = [false; 3];
+        let mut boundary = false;
+        let mut nondiff = false;
+        for (r, model) in self.classes.iter().enumerate() {
+            let xs = &net[offset..offset + model.factors.len()];
+            offset += xs.len();
+            margins[r] = model.evaluate_netted(xs)?.margin;
+            nullspace[r] = margins[r].val() == 0.0;
+            boundary |= xs.iter().zip(&model.factors).any(|(x, f)| {
+                f.risk_weight != 0.0 && f.concentration_threshold == Some(x.val().abs())
+            });
+            if nullspace[r] {
+                // A zero norm can hide an active direction even when its selected AD jet is zero.
+                for i in 0..T::LANES {
+                    let direction: Vec<_> = xs.iter().map(|x| x.first(i)).collect();
+                    let base: Vec<_> = xs.iter().map(|x| x.val()).collect();
+                    nondiff |= model.directional_derivative_at_nullspace(&base, &direction)? != 0.0;
+                    if T::ORDER == 2 {
+                        for j in 0..T::LANES {
+                            let d: Vec<_> = xs.iter().map(|x| x.second(i, j)).collect();
+                            nondiff |= model.directional_derivative_at_nullspace(&base, &d)? != 0.0;
+                        }
+                    }
+                }
+            }
+        }
+        let margin = self.outer.evaluate_netted(&margins)?.margin;
+        let outer_nullspace = margin.val() == 0.0;
+        if outer_nullspace {
+            let base = margins.map(|x| x.val());
+            for i in 0..T::LANES {
+                nondiff |= self
+                    .outer
+                    .directional_derivative_at_nullspace(&base, &margins.map(|x| x.first(i)))?
+                    != 0.0;
+            }
+        }
+        nondiff |= boundary;
+        Ok(CrossClassImResult {
+            margin,
+            class_margins: margins,
+            status: if nondiff {
+                SensitivityImStatus::AtKink
+            } else {
+                SensitivityImStatus::Smooth
+            },
+            non_differentiable: nondiff,
+            nullspace,
+            concentration_boundary: boundary,
+            outer_nullspace,
+        })
+    }
+    /// Adapter for consumers already accepting a checked sensitivity model.
+    pub fn into_sensitivity_model(self) -> Result<CheckedSensitivityImModel, &'static str> {
+        let factors: Vec<_> = self
+            .classes
+            .iter()
+            .flat_map(|c| c.factors.clone())
+            .collect();
+        let mut ids = std::collections::BTreeSet::new();
+        if factors.iter().any(|f| !ids.insert(&f.id)) {
+            return Err("cross-class adapter requires globally unique factor IDs");
+        }
+        Ok(CheckedSensitivityImModel {
+            factors,
+            lower: Vec::new(),
+            cross_class: Some(Box::new(self)),
+        })
+    }
+}
+impl CheckedSensitivityImModel {
+    pub fn cross_class_with_isda_v2_6(classes: [Self; 3]) -> Result<Self, &'static str> {
+        CheckedCrossClassImModel::with_isda_v2_6_correlations(classes)?.into_sensitivity_model()
+    }
+    pub fn cross_class(classes: [Self; 3], psi: [[f64; 3]; 3]) -> Result<Self, &'static str> {
+        CheckedCrossClassImModel::new(classes, psi)?.into_sensitivity_model()
     }
 }

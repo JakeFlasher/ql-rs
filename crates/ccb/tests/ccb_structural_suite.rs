@@ -6422,7 +6422,10 @@ fn w11_reorg_unified_d2e_denominator_and_atomic_execution() {
             .insert(("plan".into(), 1), w10_eat(3, 0));
         let mut record = r11_node(3, ReorgPhaseV11::FirstBallot);
         record.realize_assets = vec!["trust-asset".into(), "estate-asset".into()];
-        let state = advance_cb_eb_reorganization_state_v11(&cfg, &cfg.initial, &record, &[], &cal)
+        let state = advance_cb_eb_reorganization_state_v11(&cfg, &cfg.initial, &record,
+            &[(r11_actor("employees"), ReorgActionV11::Vote {
+                class: ReorgClassV11::Employee, attends: true, yes: true,
+            })], &cal)
             .unwrap()
             .state;
         assert_eq!(state.claims[0].prior_recovered_fen, 6000);
@@ -6864,5 +6867,1216 @@ fn w11_reorg_completed_liquidation_resumes_without_duplicate_costs_or_receipts()
     assert_eq!(
         solved.values_fen[&r11_actor("eb")],
         ExactValueV11::new(7400, 1).unwrap()
+    );
+}
+
+
+#[test]
+fn w12_repair_asset_distribution_replayed() {
+    let mut cfg = r11_voting_fixture(&[900]);
+    cfg.ballot_record_at.clear();
+    cfg.plans.clear();
+    cfg.initial.selected_plan_id = None;
+    cfg.liquidation_estate_cost_fen = 0;
+    let mut sec = r11_claim("secured", 200, ReorgClassV11::Secured("mortgage".into()));
+    sec.collateral_asset_ids = vec!["A".into()];
+    cfg.initial.actor_cash_fen.insert(sec.creditor.clone(), 0);
+    cfg.initial.claims.push(sec);
+    cfg.assets[0].asset_id = "B".into();
+    cfg.assets[0].cash_realization_fen = 900;
+    cfg.assets.push(ReorgAssetV11 {
+        asset_id: "A".into(),
+        domain: PropertyDomainV11::DebtorEstate("estate".into()),
+        cash_realization_fen: 100,
+        disposal_cost_fen: 0,
+        beneficiary_claim_ids: vec!["secured".into()],
+        resolved_rank_groups: vec![vec!["secured".into()]],
+        statutory_exception_authority: None,
+    });
+    let w = liquidate_segregated_reorg_estate_v11(&cfg, &cfg.initial).unwrap();
+    assert_eq!(w.paid_fen_by_claim["secured"], 100);
+    assert_eq!(w.paid_fen_by_claim["c0"], 900);
+    let mut n = r11_node(3, ReorgPhaseV11::Execution);
+    n.realize_assets = vec!["A".into(), "B".into()];
+    let t = advance_cb_eb_reorganization_state_v11(
+        &cfg,
+        &cfg.initial,
+        &n,
+        &[],
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(t.state.actor_cash_fen[&r11_actor("secured")], 100);
+    assert_eq!(t.state.actor_cash_fen[&r11_actor("c0")], 900);
+}
+#[test]
+fn w12_repair_equity_attending_denominator() {
+    let mut cfg = r11_voting_fixture(&[100]);
+    cfg.old_equity_votes =
+        std::collections::BTreeMap::from([(r11_actor("owner"), 60), (r11_actor("investor"), 40)]);
+    let t = advance_cb_eb_reorganization_state_v11(
+        &cfg,
+        &cfg.initial,
+        &r11_node(3, ReorgPhaseV11::FirstBallot),
+        &[(
+            r11_actor("owner"),
+            ReorgActionV11::Vote {
+                class: ReorgClassV11::Equity,
+                attends: true,
+                yes: true,
+            },
+        )],
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+    )
+    .unwrap();
+
+    assert!(t.class_passes[&ReorgClassV11::Equity]);
+}
+#[test]
+fn w12_repair_second_round_discards_passed_class() {
+    let mut cfg = r11_voting_fixture(&[100]);
+    cfg.ballot_record_at
+        .insert(("plan".into(), 2), w10_eat(4, 0));
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let t = advance_cb_eb_reorganization_state_v11(
+        &cfg,
+        &cfg.initial,
+        &r11_node(3, ReorgPhaseV11::FirstBallot),
+        &[
+            (
+                r11_actor("c0"),
+                ReorgActionV11::Vote {
+                    class: ReorgClassV11::Ordinary,
+                    attends: true,
+                    yes: true,
+                },
+            ),
+            (
+                r11_actor("owner"),
+                ReorgActionV11::Vote {
+                    class: ReorgClassV11::Equity,
+                    attends: true,
+                    yes: false,
+                },
+            ),
+        ],
+        &cal,
+    )
+    .unwrap();
+    assert!(t.class_passes[&ReorgClassV11::Ordinary]);
+    let u = advance_cb_eb_reorganization_state_v11(
+        &cfg,
+        &t.state,
+        &r11_node(4, ReorgPhaseV11::SecondBallot),
+        &[(
+            r11_actor("owner"),
+            ReorgActionV11::Vote {
+                class: ReorgClassV11::Equity,
+                attends: true,
+                yes: true,
+            },
+        )],
+        &cal,
+    )
+    .unwrap();
+
+    assert!(u.class_passes[&ReorgClassV11::Ordinary]);
+}
+#[test]
+fn w12_repair_empty_vote_record_unrepresentable() {
+    let mut cfg = r11_voting_fixture(&[100]);
+    cfg.old_equity_votes.clear();
+    cfg.initial.claims[0].class = ReorgClassV11::NonVotingSocialInsurance;
+    cfg.initial.claims[0].voting_eligible = false;
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let t = advance_cb_eb_reorganization_state_v11(
+        &cfg,
+        &cfg.initial,
+        &r11_node(3, ReorgPhaseV11::FirstBallot),
+        &[],
+        &cal,
+    )
+    .unwrap();
+    let u = advance_cb_eb_reorganization_state_v11(
+        &cfg,
+        &t.state,
+        &r11_node(4, ReorgPhaseV11::SecondBallot),
+        &[],
+        &cal,
+    );
+
+    assert!(u.is_ok());
+}
+#[test]
+fn w12_repair_cramdown_no_class_passed() {
+    let mut cfg = r11_voting_fixture(&[100, 100]);
+    cfg.initial.claims[0].class = ReorgClassV11::Employee;
+    cfg.plans[0].distributions[0].cash_fen = 100;
+    cfg.plans[0].distributions[1].cash_fen = 40;
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let t = advance_cb_eb_reorganization_state_v11(
+        &cfg,
+        &cfg.initial,
+        &r11_node(3, ReorgPhaseV11::FirstBallot),
+        &[
+            (
+                r11_actor("c0"),
+                ReorgActionV11::Vote {
+                    class: ReorgClassV11::Employee,
+                    attends: true,
+                    yes: false,
+                },
+            ),
+            (
+                r11_actor("c1"),
+                ReorgActionV11::Vote {
+                    class: ReorgClassV11::Ordinary,
+                    attends: true,
+                    yes: false,
+                },
+            ),
+        ],
+        &cal,
+    )
+    .unwrap();
+    let mut n = r11_node(4, ReorgPhaseV11::CourtDecision);
+    n.court = Some(r11_court(4));
+    let u = advance_cb_eb_reorganization_state_v11(&cfg, &t.state, &n, &[], &cal).unwrap();
+
+    assert!(!u.cramdown_eligible);
+    assert!(u.class_passes.values().all(|x| !*x));
+}
+#[test]
+fn w12_repair_cash_closed_execution_refunds() {
+    let mut cfg = r11_voting_fixture(&[100]);
+    cfg.assets[0].cash_realization_fen = 0;
+    cfg.initial
+        .actor_cash_fen
+        .insert(r11_actor("investor"), 200);
+    let p = &mut cfg.plans[0];
+    p.new_money_fen = 100;
+    p.investor_equity_units = 1;
+    p.post_plan_equity_value_fen = w10_eratio(100, 1);
+    p.distributions[0].cash_fen = 0;
+    p.distributions[0].new_equity_units = 1;
+    let mut other = cfg.plans[0].clone();
+    other.plan_id = "other".into();
+    cfg.plans.push(other);
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let t = advance_cb_eb_reorganization_state_v11(
+        &cfg,
+        &cfg.initial,
+        &r11_node(3, ReorgPhaseV11::FirstBallot),
+        &[
+            (
+                r11_actor("investor"),
+                ReorgActionV11::CommitInvestment {
+                    plan_id: "plan".into(),
+                    accept: true,
+                },
+            ),
+            (
+                r11_actor("investor"),
+                ReorgActionV11::CommitInvestment {
+                    plan_id: "other".into(),
+                    accept: true,
+                },
+            ),
+            (
+                r11_actor("c0"),
+                ReorgActionV11::Vote {
+                    class: ReorgClassV11::Ordinary,
+                    attends: true,
+                    yes: true,
+                },
+            ),
+        ],
+        &cal,
+    )
+    .unwrap();
+    let mut court = r11_node(4, ReorgPhaseV11::CourtDecision);
+    court.court = Some(r11_court(4));
+    court.realize_assets = vec![cfg.assets[0].asset_id.clone()];
+    let t = advance_cb_eb_reorganization_state_v11(&cfg, &t.state, &court, &[], &cal).unwrap();
+    assert_eq!(t.state.confirmed_plan_id.as_deref(), Some("plan"));
+    let mut n = r11_node(5, ReorgPhaseV11::Execution);
+    n.cash_open = false;
+    assert!(advance_cb_eb_reorganization_state_v11(&cfg, &t.state, &n, &[], &cal).is_err());
+    n.cash_open = true;
+    let u = advance_cb_eb_reorganization_state_v11(&cfg, &t.state, &n, &[], &cal).unwrap();
+    assert_eq!(u.state.actor_cash_fen[&r11_actor("investor")], 100);
+}
+
+fn r12_node(day: u8, phase: ReorgExecutionPhaseV12) -> ReorgExecutionNodeV12 {
+    ReorgExecutionNodeV12 {
+        at: w10_eat(day, 0),
+        phase,
+        cash_open: true,
+        securities_open: true,
+        realize_assets: vec![],
+        court: None,
+        complete_if_performed: false,
+        operating_conditions_met: true,
+        stages: vec![],
+        successors: vec![],
+    }
+}
+fn r12_installment(
+    id: &str,
+    claim: &str,
+    cash: u128,
+    day: u8,
+    payer: PropertyDomainV11,
+) -> ReorgExecutionInstallmentV12 {
+    ReorgExecutionInstallmentV12 {
+        obligation_id: id.into(),
+        version: "plan".into(),
+        payer,
+        claim_id: claim.into(),
+        beneficiary_actor: None,
+        cash_fen: cash,
+        due_at: w10_eat(day, 0),
+        cure_through: Date::from_ymd(2025, 1, 3).unwrap(),
+        predecessors: vec![],
+    }
+}
+fn r12_config(
+    amounts: &[u128],
+    receipts: &[u128],
+    cash: u128,
+    promises: &[u128],
+) -> ReorgExecutionConfigV12 {
+    let mut base = r11_voting_fixture(amounts);
+    base.assets.clear();
+    base.initial.domain_cash_fen = std::collections::BTreeMap::from([(
+        PropertyDomainV11::DebtorEstate("estate".into()),
+        cash,
+    )]);
+    base.initial.confirmed_plan_id = Some("plan".into());
+    base.initial.phase = ReorgPhaseV11::CourtDecision;
+    base.initial.last_processed = Some(w10_eat(2, 0));
+    base.initial.actor_cash_fen.insert(r11_actor("cost"), 0);
+    base.initial.actor_cash_fen.insert(r11_actor("investor"), 0);
+    for (i, c) in base.initial.claims.iter_mut().enumerate() {
+        c.prior_recovered_fen = receipts[i];
+        base.initial
+            .actor_cash_fen
+            .insert(c.creditor.clone(), receipts[i]);
+        base.plans[0].distributions[i].cash_fen = promises[i];
+    }
+    let installments = promises
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| **q > 0)
+        .map(|(i, q)| {
+            r12_installment(
+                &format!("pay{i}"),
+                &format!("c{i}"),
+                *q,
+                3,
+                PropertyDomainV11::DebtorEstate("estate".into()),
+            )
+        })
+        .collect();
+    ReorgExecutionConfigV12 {
+        base,
+        confirmed_plan_id: "plan".into(),
+        regime: ReorgExecutionRegimeV12::GeneralEbl2018,
+        installments,
+        equity_lots: vec![],
+        assets: vec![],
+        securities: vec![],
+        modifications: vec![],
+        optional_investment: true,
+        performance_actors: Default::default(),
+        listed_reference_price_fen: None,
+        listed_subscription_price_fen: None,
+        listed_reserve_units: None,
+        listed_original_shares: None,
+        listed_control_actors: Default::default(),
+        equity_recused: Default::default(),
+        actors: vec![
+            r11_actor("owner"),
+            r11_actor("investor"),
+            r11_actor("c0"),
+            r11_actor("c1"),
+        ],
+        cost_recipient: r11_actor("cost"),
+        max_histories: 100000,
+        max_actions_per_stage: 16,
+        max_depth: 128,
+    }
+}
+fn r12_failure(day: u8) -> ReorgExecutionNodeV12 {
+    let mut n = r12_node(day, ReorgExecutionPhaseV12::Liquidating);
+    n.court = Some(
+        ReorgExecutionCourtEventV12::TerminateExecutionAndDeclareBankruptcy {
+            version: "plan".into(),
+            at: n.at.clone(),
+            authority_id: "court-93".into(),
+        },
+    );
+    n
+}
+#[test]
+fn w12_execution_confirmation_installments_failure_and_completion() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = r12_config(&[100], &[0], 60, &[60]);
+    cfg.actors.retain(|a| a != &r11_actor("c1"));
+    cfg.installments = vec![
+        r12_installment(
+            "first",
+            "c0",
+            30,
+            3,
+            PropertyDomainV11::DebtorEstate("estate".into()),
+        ),
+        r12_installment(
+            "second",
+            "c0",
+            30,
+            4,
+            PropertyDomainV11::DebtorEstate("estate".into()),
+        ),
+    ];
+    cfg.installments[1].predecessors = vec!["first".into()];
+    let initial = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+    assert_eq!(initial.claims[0].discharged_fen, 0);
+    let mut n = r12_node(3, ReorgExecutionPhaseV12::Performing);
+    n.complete_if_performed = true;
+    let t = advance_cb_eb_reorg_execution_state_v12(
+        &cfg,
+        &initial,
+        &n,
+        &[(
+            r11_actor("owner"),
+            ReorgExecutionActionV12::Perform {
+                obligation_id: "first".into(),
+            },
+        )],
+        &cal,
+    )
+    .unwrap();
+    let claim = &t.state.claims[0];
+    assert_eq!(
+        (
+            claim.cash_satisfied_fen,
+            claim.restorable_fen,
+            claim.discharged_fen
+        ),
+        (30, 70, 0)
+    );
+    let failure =
+        advance_cb_eb_reorg_execution_state_v12(&cfg, &t.state, &r12_failure(4), &[], &cal)
+            .unwrap();
+    assert_eq!(failure.reinstated_fen_by_claim["c0"], 70);
+    n.at = w10_eat(4, 0);
+    let done = advance_cb_eb_reorg_execution_state_v12(
+        &cfg,
+        &t.state,
+        &n,
+        &[(
+            r11_actor("owner"),
+            ReorgExecutionActionV12::Perform {
+                obligation_id: "second".into(),
+            },
+        )],
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(done.state.phase, ReorgExecutionPhaseV12::Completed);
+    assert_eq!(
+        (
+            done.state.claims[0].cash_satisfied_fen,
+            done.state.claims[0].discharged_fen
+        ),
+        (60, 40)
+    );
+    assert_eq!(
+        (
+            done.cash_residual_fen,
+            done.claim_residual_fen,
+            done.asset_residual_fen
+        ),
+        (0, 0, 0)
+    );
+    n.at = w10_eat(5, 0);
+    let again = advance_cb_eb_reorg_execution_state_v12(&cfg, &done.state, &n, &[], &cal).unwrap();
+    assert_eq!(again.state.claims[0].cash_satisfied_fen, 60);
+    let mut bad = cfg.base.initial.clone();
+    bad.phase = ReorgPhaseV11::Execution;
+    assert!(import_confirmed_reorg_execution_state_v12(&cfg, &bad).is_err());
+}
+#[test]
+fn w12_execution_article93_waterfill_exact_tiny_remainders_and_permutation() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    for (cash, expected) in [
+        (0, (0, 0)),
+        (20, (0, 20)),
+        (60, (0, 60)),
+        (80, (10, 70)),
+        (140, (40, 100)),
+    ] {
+        let mut cfg = r12_config(&[100, 100], &[60, 0], cash, &[0, 0]);
+        for reverse in [false, true] {
+            if reverse {
+                cfg.base.initial.claims.reverse();
+            }
+            let initial =
+                import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+            let failed =
+                advance_cb_eb_reorg_execution_state_v12(&cfg, &initial, &r12_failure(3), &[], &cal)
+                    .unwrap()
+                    .state;
+            let result =
+                liquidate_failed_reorg_execution_v12(&cfg, &failed, &w10_eat(4, 0), &cal).unwrap();
+            assert_eq!(
+                (
+                    result.estate_paid_fen.get("c0").copied().unwrap_or(0),
+                    result.estate_paid_fen.get("c1").copied().unwrap_or(0)
+                ),
+                expected
+            );
+            assert_eq!(
+                (result.cash_residual_fen, result.recovery_residual_fen),
+                (0, 0)
+            );
+            let repeat =
+                liquidate_failed_reorg_execution_v12(&cfg, &result.state, &w10_eat(5, 0), &cal)
+                    .unwrap();
+            assert!(repeat.estate_paid_fen.is_empty());
+        }
+    }
+    // c0 is already capped and sorts first. Its zero fractional remainder must
+    // never steal the extra fen from c1/c2.
+    let mut cfg = r12_config(&[1, 2, 2], &[1, 0, 0], 1, &[0, 0, 0]);
+    cfg.actors.push(r11_actor("c2"));
+    let s = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+    let s = advance_cb_eb_reorg_execution_state_v12(&cfg, &s, &r12_failure(3), &[], &cal)
+        .unwrap()
+        .state;
+    let w = liquidate_failed_reorg_execution_v12(&cfg, &s, &w10_eat(4, 0), &cal).unwrap();
+    assert_eq!(w.estate_paid_fen.get("c0"), None);
+    assert_eq!(w.estate_paid_fen["c1"], 1);
+    assert_eq!(w.estate_paid_fen["c2"], 0);
+    assert_eq!(w.catch_up_targets_fen["c1"], ExactRatio::new(1, 2).unwrap());
+}
+fn r12_rescue() -> (
+    ReorgExecutionConfigV12,
+    ReorgExecutionStateV12,
+    Vec<ReorgExecutionNodeV12>,
+) {
+    let mut cfg = r12_config(&[100, 100], &[0, 0], 40, &[60, 60]);
+    cfg.base
+        .initial
+        .actor_cash_fen
+        .insert(r11_actor("owner"), 20);
+    cfg.base
+        .initial
+        .actor_cash_fen
+        .insert(r11_actor("investor"), 60);
+    cfg.base.plans[0].new_money_fen = 60;
+    cfg.base.plans[0].investor_equity_units = 8;
+    cfg.base.plans[0].retained_equity_units = 2;
+    cfg.base.plans[0].post_plan_equity_value_fen = ExactRatio::integer(200);
+    cfg.installments = vec![
+        r12_installment(
+            "trust",
+            "c0",
+            20,
+            3,
+            PropertyDomainV11::EbTrust("performance".into()),
+        ),
+        r12_installment(
+            "a",
+            "c0",
+            40,
+            3,
+            PropertyDomainV11::DebtorEstate("estate".into()),
+        ),
+        r12_installment(
+            "b",
+            "c1",
+            60,
+            3,
+            PropertyDomainV11::DebtorEstate("estate".into()),
+        ),
+    ];
+    cfg.installments[1].predecessors = vec!["trust".into()];
+    cfg.performance_actors = std::collections::BTreeMap::from([
+        ("a".into(), r11_actor("c0")),
+        ("b".into(), r11_actor("c1")),
+    ]);
+    cfg.equity_lots = vec![
+        ReorgExecutionEquityLotV12 {
+            lot_id: "retained".into(),
+            owner: r11_actor("owner"),
+            units: 2,
+            retained: true,
+            claim_id: None,
+            satisfaction_credit_fen: 0,
+            subscription_required_fen: 0,
+            registration_at: w10_eat(2, 0),
+            locked_through: d(1, 2),
+            transferable_from: d(1, 3),
+            registered: true,
+        },
+        ReorgExecutionEquityLotV12 {
+            lot_id: "investor".into(),
+            owner: r11_actor("investor"),
+            units: 8,
+            retained: false,
+            claim_id: None,
+            satisfaction_credit_fen: 0,
+            subscription_required_fen: 60,
+            registration_at: w10_eat(3, 0),
+            locked_through: d(1, 3),
+            transferable_from: d(1, 4),
+            registered: false,
+        },
+    ];
+    cfg.securities = vec![ReorgExecutionSecurityV12 {
+        security_id: "performance".into(),
+        provider: r11_actor("owner"),
+        trustee: r11_actor("c0"),
+        beneficiary_claim_ids: vec!["c0".into()],
+        obligation_ids: vec!["trust".into()],
+        property_ids: vec![],
+        required_cash_fen: 20,
+        posted_cash_fen: 0,
+        paid_cash_fen: 0,
+        released_cash_fen: 0,
+        perfection_at: w10_eat(3, 0),
+        perfected: false,
+        judicially_blocked: false,
+        survives_failure: true,
+        secures_original_claim: false,
+        release_consented: false,
+        permitted_substitute: None,
+    }];
+    let initial = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+    let stage = |a: &str, id: &str, action| ReorgExecutionStageV12 {
+        actor: r11_actor(a),
+        actions: vec![
+            (id.into(), action),
+            ("wait".into(), ReorgExecutionActionV12::Wait),
+        ],
+    };
+    let mut n = r12_node(3, ReorgExecutionPhaseV12::Performing);
+    n.complete_if_performed = true;
+    n.stages = vec![
+        stage(
+            "owner",
+            "post",
+            ReorgExecutionActionV12::PostSecurity {
+                security_id: "performance".into(),
+            },
+        ),
+        stage("investor", "fund", ReorgExecutionActionV12::FundInvestment),
+        stage(
+            "investor",
+            "register",
+            ReorgExecutionActionV12::RegisterEquity {
+                lot_id: "investor".into(),
+            },
+        ),
+        stage(
+            "c0",
+            "perform",
+            ReorgExecutionActionV12::Perform {
+                obligation_id: "trust".into(),
+            },
+        ),
+        stage(
+            "c0",
+            "perform",
+            ReorgExecutionActionV12::Perform {
+                obligation_id: "a".into(),
+            },
+        ),
+        stage(
+            "c1",
+            "perform",
+            ReorgExecutionActionV12::Perform {
+                obligation_id: "b".into(),
+            },
+        ),
+    ];
+    n.successors = vec![ExactEdgeV11 {
+        child: 1,
+        probability: ExactRatio::integer(1),
+        discount: ExactRatio::integer(1),
+    }];
+    (cfg, initial, vec![n, r12_failure(4)])
+}
+#[test]
+fn w12_execution_four_actor_rescue_game_and_frozen_strategy_oracles() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let (cfg, initial, nodes) = r12_rescue();
+    let solved = solve_cb_eb_reorg_execution_game_v12(&cfg, &initial, &nodes, &cal).unwrap();
+    for (a, q) in [("owner", 40), ("investor", 160), ("c0", 60), ("c1", 60)] {
+        assert_eq!(
+            solved.values_fen[&r11_actor(a)],
+            ExactValueV11::new(q, 1).unwrap(),
+            "{a}"
+        );
+    }
+    let mut limits = r11_limits();
+    limits.max_histories = 100000;
+    limits.max_action_evaluations = 100000;
+    limits.max_depth = 128;
+    assert_eq!(
+        verify_cb_eb_reorg_execution_deviation_v12(
+            &cfg,
+            &initial,
+            &nodes,
+            &cal,
+            &solved.policy,
+            &limits
+        )
+        .unwrap()
+        .epsilon_equilibrium,
+        Some(true)
+    );
+    let mut bad = solved.policy.clone();
+    for (k, a) in &mut bad.choices {
+        if k.actor == r11_actor("owner") {
+            *a = "wait".into();
+        }
+    }
+    limits.scope = CertificateScopeV11::Root;
+    let cert =
+        verify_cb_eb_reorg_execution_deviation_v12(&cfg, &initial, &nodes, &cal, &bad, &limits)
+            .unwrap();
+    assert_eq!(
+        cert.actors
+            .iter()
+            .find(|a| a.actor == r11_actor("owner"))
+            .unwrap()
+            .root_gain_fen,
+        ExactRatio::integer(20)
+    );
+    let mut bad = solved.policy.clone();
+    for (k, a) in &mut bad.choices {
+        if k.actor == r11_actor("investor") && k.stage == 1 {
+            *a = "wait".into();
+        }
+    }
+    limits.scope = CertificateScopeV11::RootAndEveryFeasibleSubgame;
+    let cert =
+        verify_cb_eb_reorg_execution_deviation_v12(&cfg, &initial, &nodes, &cal, &bad, &limits)
+            .unwrap();
+    assert_eq!(
+        cert.actors
+            .iter()
+            .find(|a| a.actor == r11_actor("investor"))
+            .unwrap()
+            .max_subgame_gain_fen,
+        ExactRatio::integer(100)
+    );
+    limits.max_histories = 1;
+    assert_eq!(
+        verify_cb_eb_reorg_execution_deviation_v12(&cfg, &initial, &nodes, &cal, &bad, &limits)
+            .unwrap()
+            .epsilon_equilibrium,
+        None
+    );
+}
+#[test]
+fn w12_execution_security_survives_failure_and_capability_closures() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let (cfg, initial, nodes) = r12_rescue();
+    let post = vec![(
+        r11_actor("owner"),
+        ReorgExecutionActionV12::PostSecurity {
+            security_id: "performance".into(),
+        },
+    )];
+    let mut n = nodes[0].clone();
+    n.cash_open = false;
+    assert!(advance_cb_eb_reorg_execution_state_v12(&cfg, &initial, &n, &post, &cal).is_err());
+    n.cash_open = true;
+    n.securities_open = false;
+    assert!(advance_cb_eb_reorg_execution_state_v12(&cfg, &initial, &n, &post, &cal).is_err());
+    n.securities_open = true;
+    let s = advance_cb_eb_reorg_execution_state_v12(&cfg, &initial, &n, &post, &cal)
+        .unwrap()
+        .state;
+    let mut n = r12_node(4, ReorgExecutionPhaseV12::Performing);
+    let release = vec![
+        (
+            r11_actor("c0"),
+            ReorgExecutionActionV12::ConsentRelease {
+                security_id: "performance".into(),
+                approve: true,
+            },
+        ),
+        (
+            r11_actor("owner"),
+            ReorgExecutionActionV12::ReleaseSecurity {
+                security_id: "performance".into(),
+            },
+        ),
+    ];
+    assert!(advance_cb_eb_reorg_execution_state_v12(&cfg, &s, &n, &release, &cal).is_err());
+    n.court = r12_failure(4).court;
+    let failed = advance_cb_eb_reorg_execution_state_v12(&cfg, &s, &n, &[], &cal)
+        .unwrap()
+        .state;
+    let w = liquidate_failed_reorg_execution_v12(&cfg, &failed, &w10_eat(5, 0), &cal).unwrap();
+    assert_eq!(w.security_paid_fen["c0"], 20);
+    assert_eq!(w.estate_paid_fen["c0"], 18);
+    assert_eq!(w.estate_paid_fen["c1"], 22);
+    assert_eq!(w.state.cash.actors[&r11_actor("c0")], 38);
+}
+
+#[test]
+fn w12_execution_one_time_modification_civil_clocks_and_affected_revote() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = r12_config(&[100, 100], &[0, 0], 120, &[60, 60]);
+    cfg.base.initial.claims[1].class = ReorgClassV11::Employee;
+    cfg.base.initial.voting_claims_fen.insert(
+        ("plan".into(), 1, ReorgClassV11::Employee, r11_actor("c1")),
+        100,
+    );
+    cfg.base.initial.ballots.push(ReorgBallotV11 {
+        plan_id: "plan".into(),
+        round: 1,
+        class: ReorgClassV11::Employee,
+        creditor: r11_actor("c1"),
+        attends: true,
+        yes: true,
+    });
+    cfg.installments = vec![
+        r12_installment(
+            "past",
+            "c0",
+            30,
+            3,
+            PropertyDomainV11::DebtorEstate("estate".into()),
+        ),
+        r12_installment(
+            "future",
+            "c0",
+            30,
+            5,
+            PropertyDomainV11::DebtorEstate("estate".into()),
+        ),
+        r12_installment(
+            "employee",
+            "c1",
+            60,
+            9,
+            PropertyDomainV11::DebtorEstate("estate".into()),
+        ),
+    ];
+    let mut replacement = vec![
+        r12_installment(
+            "replacement",
+            "c0",
+            20,
+            9,
+            PropertyDomainV11::DebtorEstate("estate".into()),
+        ),
+        r12_installment(
+            "employee2",
+            "c1",
+            60,
+            9,
+            PropertyDomainV11::DebtorEstate("estate".into()),
+        ),
+    ];
+    for o in &mut replacement {
+        o.version = "modified".into();
+    }
+    cfg.modifications = vec![ReorgExecutionModificationV12 {
+        old_version: "plan".into(),
+        new_version: "modified".into(),
+        applicant: r11_actor("owner"),
+        exceptional_ground: true,
+        authority_id: "2018-exception".into(),
+        meeting_at: w10_eat(4, 0),
+        affected_classes: [ReorgClassV11::Ordinary].into_iter().collect(),
+        installments: replacement,
+        equity_lots: vec![],
+        equity_value_fen: ExactRatio::integer(0),
+    }];
+    let s = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+    let s = advance_cb_eb_reorg_execution_state_v12(
+        &cfg,
+        &s,
+        &r12_node(3, ReorgExecutionPhaseV12::Performing),
+        &[(
+            r11_actor("owner"),
+            ReorgExecutionActionV12::Perform {
+                obligation_id: "past".into(),
+            },
+        )],
+        &cal,
+    )
+    .unwrap()
+    .state;
+    let choices = vec![
+        (
+            r11_actor("owner"),
+            ReorgExecutionActionV12::ProposeModification {
+                version: "modified".into(),
+            },
+        ),
+        (
+            r11_actor("c0"),
+            ReorgExecutionActionV12::Vote {
+                class: ReorgClassV11::Ordinary,
+                attends: true,
+                yes: true,
+            },
+        ),
+        (
+            r11_actor("c1"),
+            ReorgExecutionActionV12::Vote {
+                class: ReorgClassV11::Employee,
+                attends: true,
+                yes: true,
+            },
+        ),
+    ];
+    let proposal = advance_cb_eb_reorg_execution_state_v12(
+        &cfg,
+        &s,
+        &r12_node(4, ReorgExecutionPhaseV12::ModificationRequested),
+        &choices,
+        &cal,
+    )
+    .unwrap()
+    .state;
+    let mut late = r12_node(15, ReorgExecutionPhaseV12::ModificationRequested);
+    assert!(
+        advance_cb_eb_reorg_execution_state_v12(
+            &cfg,
+            &proposal,
+            &late,
+            &[(
+                r11_actor("owner"),
+                ReorgExecutionActionV12::ApplyModification
+            )],
+            &cal
+        )
+        .is_err()
+    );
+    // Civil day 9 is Saturday: application is legal with both settlement systems closed.
+    late.at = w10_eat(13, 0);
+    late.cash_open = false;
+    late.securities_open = false;
+    let timely = advance_cb_eb_reorg_execution_state_v12(
+        &cfg,
+        &proposal,
+        &late,
+        &[(
+            r11_actor("owner"),
+            ReorgExecutionActionV12::ApplyModification,
+        )],
+        &cal,
+    )
+    .unwrap()
+    .state;
+    assert_eq!(timely.application_at.unwrap().date, d(1, 13));
+    let mut permission = r12_node(5, ReorgExecutionPhaseV12::ModificationPermitted);
+    permission.court = Some(ReorgExecutionCourtEventV12::PermitModification {
+        version: "modified".into(),
+        at: permission.at.clone(),
+        authority_id: "court-permit".into(),
+    });
+    let applied = advance_cb_eb_reorg_execution_state_v12(
+        &cfg,
+        &proposal,
+        &permission,
+        &[(
+            r11_actor("owner"),
+            ReorgExecutionActionV12::ApplyModification,
+        )],
+        &cal,
+    )
+    .unwrap()
+    .state;
+    assert_eq!(applied.active_version, "plan");
+    assert_eq!(applied.claims[0].cash_satisfied_fen, 30);
+    let mut approval = r12_node(8, ReorgExecutionPhaseV12::ReplacementVoting);
+    approval.court = Some(ReorgExecutionCourtEventV12::ApproveReplacement {
+        version: "modified".into(),
+        at: approval.at.clone(),
+        authority_id: "court-adopt".into(),
+        protected_floors_satisfied: true,
+    });
+    assert!(advance_cb_eb_reorg_execution_state_v12(&cfg, &applied, &approval, &[], &cal).is_err());
+    let approved = advance_cb_eb_reorg_execution_state_v12(
+        &cfg,
+        &applied,
+        &approval,
+        &[(
+            r11_actor("c0"),
+            ReorgExecutionActionV12::Vote {
+                class: ReorgClassV11::Ordinary,
+                attends: true,
+                yes: true,
+            },
+        )],
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(approved.state.active_version, "modified");
+    assert_eq!(approved.state.claims[0].promised_fen, 50);
+    assert_eq!(approved.state.claims[0].unpaid_promise_fen, 20);
+    assert!(approved.class_passes[&ReorgClassV11::Employee]);
+    assert!(approved.state.performed.contains("past"));
+    assert_eq!(approved.state.claims[0].cash_satisfied_fen, 30);
+    assert!(
+        advance_cb_eb_reorg_execution_state_v12(
+            &cfg,
+            &approved.state,
+            &r12_node(9, ReorgExecutionPhaseV12::Performing),
+            &[(
+                r11_actor("owner"),
+                ReorgExecutionActionV12::ProposeModification {
+                    version: "modified".into()
+                }
+            )],
+            &cal
+        )
+        .is_err()
+    );
+    approval.at.date = d(7, 8);
+    approval.court = Some(ReorgExecutionCourtEventV12::ApproveReplacement {
+        version: "modified".into(),
+        at: approval.at.clone(),
+        authority_id: "late-adopt".into(),
+        protected_floors_satisfied: true,
+    });
+    assert!(
+        advance_cb_eb_reorg_execution_state_v12(
+            &cfg,
+            &applied,
+            &approval,
+            &[(
+                r11_actor("c0"),
+                ReorgExecutionActionV12::Vote {
+                    class: ReorgClassV11::Ordinary,
+                    attends: true,
+                    yes: true
+                }
+            )],
+            &cal
+        )
+        .is_err()
+    );
+}
+#[test]
+fn w12_execution_asset_provenance_and_uncapped_zero_fraction() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = r12_config(&[200, 900], &[0, 0], 0, &[0, 0]);
+    cfg.base.initial.claims[0].class = ReorgClassV11::Secured("mortgage".into());
+    cfg.base.initial.claims[0].collateral_asset_ids = vec!["A".into()];
+    cfg.base.assets = vec![
+        ReorgAssetV11 {
+            asset_id: "A".into(),
+            domain: PropertyDomainV11::DebtorEstate("estate".into()),
+            cash_realization_fen: 100,
+            disposal_cost_fen: 0,
+            beneficiary_claim_ids: vec!["c0".into()],
+            resolved_rank_groups: vec![vec!["c0".into()]],
+            statutory_exception_authority: None,
+        },
+        ReorgAssetV11 {
+            asset_id: "B".into(),
+            domain: PropertyDomainV11::DebtorEstate("estate".into()),
+            cash_realization_fen: 900,
+            disposal_cost_fen: 0,
+            beneficiary_claim_ids: vec![],
+            resolved_rank_groups: vec![],
+            statutory_exception_authority: None,
+        },
+    ];
+    cfg.assets = cfg
+        .base
+        .assets
+        .iter()
+        .map(|a| ReorgExecutionAssetV12 {
+            asset_id: a.asset_id.clone(),
+            domain: a.domain.clone(),
+            residual_owner: r11_actor("owner"),
+            gross_fen: a.cash_realization_fen,
+            costs_fen: 0,
+            rank_groups: a.resolved_rank_groups.clone(),
+            realized: false,
+            secured_paid_fen: 0,
+            residual_transferred_fen: 0,
+            remaining_proceeds_fen: 0,
+        })
+        .collect();
+    let initial = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+    let mut n = r12_node(3, ReorgExecutionPhaseV12::Performing);
+    n.realize_assets = vec!["A".into(), "B".into()];
+    let realized = advance_cb_eb_reorg_execution_state_v12(&cfg, &initial, &n, &[], &cal).unwrap();
+    assert_eq!(realized.state.cash.actors[&r11_actor("c0")], 100);
+    let failed =
+        advance_cb_eb_reorg_execution_state_v12(&cfg, &realized.state, &r12_failure(4), &[], &cal)
+            .unwrap()
+            .state;
+    let w = liquidate_failed_reorg_execution_v12(&cfg, &failed, &w10_eat(5, 0), &cal).unwrap();
+    assert_eq!(w.state.cash.actors[&r11_actor("c0")], 100);
+    assert_eq!(w.state.cash.actors[&r11_actor("c1")], 900);
+    for a in &w.state.assets {
+        assert_eq!(
+            a.gross_fen,
+            a.costs_fen
+                + a.secured_paid_fen
+                + a.residual_transferred_fen
+                + a.remaining_proceeds_fen
+        );
+    }
+    let cfg = r12_config(&[100, 100, 100], &[60, 0, 0], 1, &[0, 0, 0]);
+    let s = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+    let s = advance_cb_eb_reorg_execution_state_v12(&cfg, &s, &r12_failure(3), &[], &cal)
+        .unwrap()
+        .state;
+    let w = liquidate_failed_reorg_execution_v12(&cfg, &s, &w10_eat(4, 0), &cal).unwrap();
+    assert_eq!(
+        (
+            w.estate_paid_fen["c0"],
+            w.estate_paid_fen["c1"],
+            w.estate_paid_fen["c2"]
+        ),
+        (0, 1, 0)
+    );
+}
+
+#[test]
+fn w12_execution_noncash_credit_and_listed_funding_locks_are_distinct() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = r12_config(&[100], &[0], 0, &[0]);
+    cfg.actors.retain(|a| a != &r11_actor("c1"));
+    cfg.base.plans[0].distributions[0].new_equity_units = 10;
+    cfg.base.plans[0].post_plan_equity_value_fen = ExactRatio::integer(20);
+    cfg.equity_lots = vec![ReorgExecutionEquityLotV12 {
+        lot_id: "d2e".into(),
+        owner: r11_actor("c0"),
+        units: 10,
+        retained: false,
+        claim_id: Some("c0".into()),
+        satisfaction_credit_fen: 60,
+        subscription_required_fen: 0,
+        registration_at: w10_eat(3, 0),
+        locked_through: d(1, 3),
+        transferable_from: d(1, 4),
+        registered: false,
+    }];
+    let initial = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+    assert_eq!(initial.claims[0].conditional_reduction_fen, 40);
+    let n = r12_node(3, ReorgExecutionPhaseV12::Performing);
+    let s = advance_cb_eb_reorg_execution_state_v12(
+        &cfg,
+        &initial,
+        &n,
+        &[(
+            r11_actor("c0"),
+            ReorgExecutionActionV12::RegisterEquity {
+                lot_id: "d2e".into(),
+            },
+        )],
+        &cal,
+    )
+    .unwrap()
+    .state;
+    assert_eq!(
+        (
+            s.claims[0].cash_satisfied_fen,
+            s.claims[0].noncash_satisfied_fen,
+            s.claims[0].restorable_fen
+        ),
+        (0, 60, 40)
+    );
+    let failed = advance_cb_eb_reorg_execution_state_v12(&cfg, &s, &r12_failure(4), &[], &cal)
+        .unwrap()
+        .state;
+    assert_eq!(failed.claims[0].restorable_fen, 40);
+    let (mut cfg, _, _) = r12_rescue();
+    cfg.regime = ReorgExecutionRegimeV12::ListedEbl2018And2025;
+    assert!(import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).is_err());
+    cfg.listed_reference_price_fen = Some(ExactRatio::integer(10));
+    cfg.listed_subscription_price_fen = Some(ExactRatio::new(15, 2).unwrap());
+    cfg.listed_reserve_units = Some(8);
+    cfg.listed_original_shares = Some(100);
+    cfg.listed_control_actors.insert(r11_actor("investor"));
+    assert!(import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).is_err());
+    cfg.equity_lots[1].locked_through = Date::from_ymd(2027, 1, 3).unwrap();
+    cfg.equity_lots[1].transferable_from = Date::from_ymd(2027, 1, 4).unwrap();
+    assert!(import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).is_ok());
+}
+
+#[test]
+fn w12_execution_original_security_does_not_release_on_debtor_discharge() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = r12_config(&[100], &[0], 60, &[60]);
+    cfg.actors.retain(|a| a != &r11_actor("c1"));
+    cfg.base
+        .initial
+        .actor_cash_fen
+        .insert(r11_actor("owner"), 20);
+    let (template, _, _) = r12_rescue();
+    let mut sec = template.securities[0].clone();
+    sec.secures_original_claim = true;
+    sec.obligation_ids.clear();
+    cfg.securities = vec![sec];
+    let initial = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+    let mut n = r12_node(3, ReorgExecutionPhaseV12::Performing);
+    n.complete_if_performed = true;
+    let s = advance_cb_eb_reorg_execution_state_v12(
+        &cfg,
+        &initial,
+        &n,
+        &[
+            (
+                r11_actor("owner"),
+                ReorgExecutionActionV12::PostSecurity {
+                    security_id: "performance".into(),
+                },
+            ),
+            (
+                r11_actor("owner"),
+                ReorgExecutionActionV12::Perform {
+                    obligation_id: "pay0".into(),
+                },
+            ),
+        ],
+        &cal,
+    )
+    .unwrap()
+    .state;
+    assert_eq!(s.claims[0].discharged_fen, 40);
+    assert_eq!(s.cash.trusts["performance"], 20);
+    let n = r12_node(4, ReorgExecutionPhaseV12::Completed);
+    assert!(
+        advance_cb_eb_reorg_execution_state_v12(
+            &cfg,
+            &s,
+            &n,
+            &[
+                (
+                    r11_actor("c0"),
+                    ReorgExecutionActionV12::ConsentRelease {
+                        security_id: "performance".into(),
+                        approve: true
+                    }
+                ),
+                (
+                    r11_actor("owner"),
+                    ReorgExecutionActionV12::ReleaseSecurity {
+                        security_id: "performance".into()
+                    }
+                )
+            ],
+            &cal
+        )
+        .is_err()
     );
 }

@@ -330,3 +330,299 @@ mod math_suite {
         assert!(values.iter().all(|value| value.is_finite()));
     }
 }
+
+mod w12_boundary_repairs {
+    use ql_ad::{Dual, Dual2, Real};
+    use ql_math::{SolverError, bivariate_normal_cdf, bivariate_normal_pdf, brent_solve_ad};
+
+    #[test]
+    fn w12_brent_residual_units_do_not_change_simple_root_jets() {
+        type D = Dual2<2>;
+        let mut residual = 0.0_f64;
+        for scale in [1.0, 1e-20, 1e-200, 1e-250, 1e-300, 1e20, 1e200, 1e300] {
+            for sign in [-1.0, 1.0] {
+                let scale = scale * sign;
+                for p in [0.0, 0.3, 1.0] {
+                    let parameter = D::variable(p, 0);
+                    let got = brent_solve_ad(
+                        |x: D| {
+                            assert!((0.0..=1.0).contains(&x.val));
+                            (x - parameter) * scale
+                        },
+                        0.0,
+                        1.0,
+                        1e-12,
+                        100,
+                    )
+                    .unwrap();
+                    residual = residual
+                        .max((got.val - p).abs())
+                        .max((got.d1[0] - 1.0).abs());
+                    assert_eq!(got.d1[1], 0.0);
+                    for row in got.d2 {
+                        for h in row {
+                            residual = residual.max(h.abs());
+                            assert!(h.is_finite());
+                        }
+                    }
+                    assert!(got.d1.iter().all(|x| x.is_finite()));
+                    let first = brent_solve_ad(
+                        |x: Dual<2>| (x - Dual::variable(p, 0)) * scale,
+                        0.0,
+                        1.0,
+                        1e-12,
+                        100,
+                    )
+                    .unwrap();
+                    residual = residual.max((first.d[0] - 1.0).abs());
+                    assert_eq!(first.d[1], 0.0);
+                    let primal =
+                        brent_solve_ad(|x: f64| (x - p) * scale, 0.0, 1.0, 1e-12, 100).unwrap();
+                    residual = residual.max((primal - p).abs());
+                }
+            }
+        }
+        assert!(residual < 2e-12, "{residual:e}");
+        println!("F09 scaled/edge simple-root maximum jet residual={residual:.17e}");
+    }
+
+    #[test]
+    fn w12_brent_rejects_multiple_roots_and_retains_nonlinear_jets() {
+        type D = Dual2<2>;
+        for p in [0.0, 0.3, 1.0] {
+            for scale in [1.0, 1e-200, 1e200] {
+                let got = brent_solve_ad(
+                    |x: D| {
+                        let d = x - D::variable(p, 0);
+                        d * d * d * scale
+                    },
+                    0.0,
+                    1.0,
+                    1e-12,
+                    300,
+                );
+                assert_eq!(got, Err(SolverError::Singular), "{p}, {scale}: {got:?}");
+                let got = brent_solve_ad(|x: f64| (x - p).powi(3) * scale, 0.0, 1.0, 1e-12, 300);
+                assert_eq!(got, Err(SolverError::Singular));
+            }
+        }
+        assert_eq!(
+            brent_solve_ad(|_: D| D::from_value(0.0), 0.0, 1.0, 1e-12, 100),
+            Err(SolverError::Singular)
+        );
+        let mut residual = 0.0_f64;
+        for scale in [1.0, 1e-200, 1e200] {
+            let p = D::variable(0.36, 0);
+            let got = brent_solve_ad(|x: D| (x * x - p) * scale, 0.0, 1.0, 1e-13, 100).unwrap();
+            residual = residual
+                .max((got.val - 0.6).abs())
+                .max((got.d1[0] - 1.0 / 1.2).abs())
+                .max((got.d2[0][0] + 1.0 / (4.0 * 0.6_f64.powi(3))).abs());
+            assert!(
+                got.d1
+                    .iter()
+                    .chain(got.d2.iter().flatten())
+                    .all(|x| x.is_finite())
+            );
+        }
+        assert!(residual < 2e-8, "{residual:e}");
+        println!("F09 nonlinear root jet residual={residual:.17e}; singular roots rejected");
+    }
+
+    #[test]
+    fn w12_bvn_origin_interior_near_unit_jets() {
+        let mut value_error = 0.0_f64;
+        let mut relative_jet_error = 0.0_f64;
+        for r in [0.0_f64, 0.5, 0.924999, 0.925, 0.99, 1.0 - 5e-13] {
+            for sign in [-1.0, 1.0] {
+                let r = sign * r;
+                let xs = (1.0 - r) * (1.0 + r);
+                let angle = xs.sqrt().atan2(r.abs());
+                let value = if r >= 0.0 {
+                    0.5 - angle / std::f64::consts::TAU
+                } else {
+                    angle / std::f64::consts::TAU
+                };
+                let d1 = 1.0 / (std::f64::consts::TAU * xs.sqrt());
+                let d2 = r / (std::f64::consts::TAU * xs * xs.sqrt());
+                let zero = Dual2::<1>::from_value(0.0);
+                let got = bivariate_normal_cdf(zero, zero, Dual2::variable(r, 0));
+                assert!(got.val.is_finite() && got.d1[0].is_finite() && got.d2[0][0].is_finite());
+                value_error = value_error.max((got.val - value).abs());
+                relative_jet_error = relative_jet_error
+                    .max((got.d1[0] - d1).abs() / d1)
+                    .max((got.d2[0][0] - d2).abs() / d2.abs().max(1.0));
+                assert!((bivariate_normal_cdf(0.0, 0.0, r) - value).abs() < 1e-15);
+                let density = bivariate_normal_pdf(zero, zero, Dual2::variable(r, 0));
+                let density_second =
+                    (1.0 + 2.0 * r * r) / (std::f64::consts::TAU * xs * xs * xs.sqrt());
+                assert!((density.val - d1).abs() / d1 < 2e-14);
+                assert!((density.d1[0] - d2).abs() / d2.abs().max(1.0) < 2e-14);
+                assert!((density.d2[0][0] - density_second).abs() / density_second < 2e-14);
+                let zero = Dual::<1>::from_value(0.0);
+                let first_density = bivariate_normal_pdf(zero, zero, Dual::variable(r, 0));
+                assert!((first_density.d[0] - d2).abs() / d2.abs().max(1.0) < 2e-14);
+                let first = bivariate_normal_cdf(zero, zero, Dual::variable(r, 0));
+                assert!((first.d[0] - d1).abs() / d1 < 2e-14);
+                if r.abs() > 0.999 {
+                    println!(
+                        "F10 rho={r:.17e}: value={:.17e}, d1={:.17e}, d2={:.17e}",
+                        got.val, got.d1[0], got.d2[0][0]
+                    );
+                    assert!((got.d1[0] / 1.59147869079993e5 - 1.0).abs() < 5e-13);
+                    assert!((got.d2[0][0] / (sign * 1.591337219993576e17) - 1.0).abs() < 5e-13);
+                }
+            }
+        }
+        assert!(value_error < 1e-15, "{value_error:e}");
+        assert!(relative_jet_error < 2e-14, "{relative_jet_error:e}");
+        println!(
+            "F10 origin value residual={value_error:.17e}; relative jet residual={relative_jet_error:.17e}"
+        );
+    }
+
+    #[test]
+    fn w12_bvn_asymmetric_and_diagonal_hessians_and_crossover() {
+        let mut residual = 0.0_f64;
+        for (a, b) in [(-0.3_f64, 0.6_f64), (0.5, 0.5), (-0.3, 0.3)] {
+            for r in [-0.999, -0.925, -0.924999, 0.0, 0.924999, 0.925, 0.999] {
+                let xs: f64 = (1.0 - r) * (1.0 + r);
+                let s = xs.sqrt();
+                let za = (b - r * a) / s;
+                let zb = (a - r * b) / s;
+                let density = bivariate_normal_pdf(a, b, r);
+                let da = a.norm_pdf() * za.norm_cdf();
+                let db = b.norm_pdf() * zb.norm_cdf();
+                let difference = a - r * b;
+                let dr_density =
+                    density * ((r + difference * b) / xs - r * difference * difference / (xs * xs));
+                let expected = [
+                    [-a * da - r * density, density, density * (r * b - a) / xs],
+                    [density, -b * db - r * density, density * (r * a - b) / xs],
+                    [
+                        density * (r * b - a) / xs,
+                        density * (r * a - b) / xs,
+                        dr_density,
+                    ],
+                ];
+                let got = bivariate_normal_cdf(
+                    Dual2::<3>::variable(a, 0),
+                    Dual2::variable(b, 1),
+                    Dual2::variable(r, 2),
+                );
+                for (i, first) in [da, db, density].into_iter().enumerate() {
+                    residual = residual.max((got.d1[i] - first).abs() / (1.0 + first.abs()));
+                    for j in 0..3 {
+                        let error =
+                            (got.d2[i][j] - expected[i][j]).abs() / (1.0 + expected[i][j].abs());
+                        assert!(
+                            error < 2e-11,
+                            "{a}, {b}, {r}, ({i},{j}): {:?} vs {expected:?}",
+                            got.d2
+                        );
+                        residual = residual.max(error);
+                    }
+                }
+                let reflected = got.val + bivariate_normal_cdf(a, -b, -r);
+                assert!((reflected - a.norm_cdf()).abs() < 1e-14);
+            }
+        }
+        for r in [-0.925_f64, 0.925] {
+            let eval = |rho| {
+                bivariate_normal_cdf(
+                    Dual2::<1>::from_value(-0.3),
+                    Dual2::from_value(0.6),
+                    Dual2::variable(rho, 0),
+                )
+            };
+            let lo = eval(r.next_down());
+            let hi = eval(r.next_up());
+            assert!((lo.val - hi.val).abs() < 1e-14);
+            assert!((lo.d1[0] - hi.d1[0]).abs() < 1e-13);
+            assert!((lo.d2[0][0] - hi.d2[0][0]).abs() < 2e-11);
+        }
+        println!("F10 asymmetric/diagonal maximum scaled jet residual={residual:.17e}");
+    }
+
+    #[test]
+    fn w12_bvn_invalid_domains_and_exact_endpoint_lanes() {
+        type D = Dual2<2>;
+        let c = D::from_value;
+        for rho in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1.0_f64.next_up(),
+            (-1.0_f64).next_down(),
+            2.0,
+            -2.0,
+        ] {
+            assert!(bivariate_normal_cdf(0.0, 0.0, rho).is_nan());
+            assert!(bivariate_normal_pdf(0.0, 0.0, rho).is_nan());
+            assert!(
+                bivariate_normal_cdf(c(0.0), c(0.0), D::variable(rho, 0))
+                    .val
+                    .is_nan()
+            );
+            assert!(
+                bivariate_normal_pdf(c(0.0), c(0.0), D::variable(rho, 0))
+                    .val
+                    .is_nan()
+            );
+            let d = Dual::<1>::from_value;
+            assert!(
+                bivariate_normal_cdf(d(0.0), d(0.0), Dual::variable(rho, 0))
+                    .val
+                    .is_nan()
+            );
+            assert!(
+                bivariate_normal_pdf(d(0.0), d(0.0), Dual::variable(rho, 0))
+                    .val
+                    .is_nan()
+            );
+        }
+        for rho in [-1.0, 1.0] {
+            let a = D::variable(0.2, 0);
+            let b = c(0.7);
+            let expected = if rho > 0.0 {
+                a.norm_cdf()
+            } else {
+                a.norm_cdf() + b.norm_cdf() - 1.0
+            };
+            let fixed = bivariate_normal_cdf(a, b, c(rho));
+            assert_eq!(fixed.val, expected.val);
+            assert_eq!(fixed.d1, expected.d1);
+            assert_eq!(fixed.d2, expected.d2);
+            let moving = bivariate_normal_cdf(a, b, D::variable(rho, 1));
+            assert_eq!(moving.val, expected.val);
+            assert_eq!(moving.d1[0], expected.d1[0]);
+            assert!(moving.d1[1].is_nan() && moving.d2[1][1].is_nan());
+            assert_eq!(bivariate_normal_pdf(0.2, 0.7, rho), 0.0);
+            assert!(bivariate_normal_pdf(0.2, rho * 0.2, rho).is_nan());
+            let density = bivariate_normal_pdf(a, b, D::variable(rho, 1));
+            assert_eq!(density.val, 0.0);
+            assert_eq!(density.d1[0], 0.0);
+            assert!(density.d1[1].is_nan() && density.d2[1][1].is_nan());
+            let second_only = D {
+                val: rho,
+                d1: [0.0; 2],
+                d2: [[1.0, 0.0], [0.0, 0.0]],
+            };
+            assert!(bivariate_normal_cdf(c(0.0), c(0.0), second_only).d2[0][0].is_nan());
+            let d = Dual::<1>::from_value;
+            assert!(bivariate_normal_cdf(d(0.2), d(0.7), Dual::variable(rho, 0)).d[0].is_nan());
+            assert!(bivariate_normal_pdf(d(0.2), d(0.7), Dual::variable(rho, 0)).d[0].is_nan());
+        }
+        assert_eq!(bivariate_normal_cdf(f64::NEG_INFINITY, 0.3, 0.5), 0.0);
+        assert_eq!(
+            bivariate_normal_cdf(f64::INFINITY, 0.3, 0.5),
+            0.3_f64.norm_cdf()
+        );
+        assert_eq!(
+            bivariate_normal_cdf(0.3, f64::INFINITY, 0.5),
+            0.3_f64.norm_cdf()
+        );
+        assert!(bivariate_normal_cdf(f64::NAN, 0.3, 0.5).is_nan());
+        assert!(bivariate_normal_pdf(f64::NAN, 0.3, 0.5).is_nan());
+    }
+}

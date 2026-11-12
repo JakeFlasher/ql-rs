@@ -675,3 +675,473 @@ fn check_complete(a: &CcbFrontier160Result, b: &CcbFrontier160Result) {
         }
     }
 }
+
+pub fn benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt(
+    scale: usize,
+) -> ComparisonRow {
+    benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt_ordered(scale, false)
+}
+/// Identical strong unit-tape leaf evaluator; only invocation-local memoization differs.
+pub fn benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt_ordered(
+    scale: usize,
+    reversed: bool,
+) -> ComparisonRow {
+    let (warmup_iters, samples) = harness::configured_counts(2, 7);
+    let timing = BenchConfig {
+        warmup_iters,
+        samples,
+        iters_per_sample: scale.max(1),
+    };
+    let paths = 16;
+    let start = std::time::Instant::now();
+    let (base, market) = ccb_afv_benchmark_inputs();
+    let fit = ccb::LsmcConfig {
+        num_paths: 128,
+        steps_per_year: 26,
+        basis_degree: 2,
+        seed: 161,
+        antithetic_control_variate: true,
+        ..Default::default()
+    };
+    let model = ccb::HwHazardCbModel {
+        rate_volatility: 0.0,
+        hazard_log_volatility: 0.0,
+        ..Default::default()
+    };
+    let mut prepared = Vec::new();
+    for i in 0..2 {
+        let mut spec = base.spec.spec.clone();
+        spec.id = ccb::InstrumentId::new(format!("bench161-{i}")).unwrap();
+        spec.maturity_date = base.valuation_date.add_days(28);
+        spec.coupons.clear();
+        spec.face_per_unit = 100.0;
+        spec.conversion.initial_price = 200.0;
+        spec.conversion.initial_ratio = 100.0 / spec.conversion.initial_price;
+        spec.conversion.window_start = spec.maturity_date;
+        spec.conversion.window_end = spec.maturity_date;
+        let c = ccb::resolve_contract(
+            spec.validate().unwrap(),
+            &base.calendar,
+            base.valuation_date,
+            None,
+        )
+        .unwrap();
+        let mut m = market.clone();
+        m.spot = if i == 0 { 80.0 } else { 120.0 };
+        m.equity_surface.as_mut().unwrap().spot = m.spot;
+        m.dividends = vec![ccb::DiscreteDividend {
+            date: base.valuation_date.add_days(7),
+            amount: if i == 0 { 1.0 } else { 2.0 },
+        }];
+        m.equity_surface.as_mut().unwrap().flat_volatility = 0.12;
+        m.discount_curve.discounts.fill(1.0);
+        m.credit_curve.as_mut().unwrap().hazard_rates.fill(0.01);
+        m.credit_recovery = Some(0.0);
+        m.borrow_curve = Some(ccb::CurveSnapshot {
+            times: vec![0.0, 1.0],
+            values: vec![1.0; 2],
+            extrapolation: ccb::CurveExtrapolation::FlatForward,
+        });
+        prepared.push(ccb::prepare_hybrid_cb_model(&c, &m, &model, &fit).unwrap());
+    }
+    let end = *prepared[0].times().last().unwrap();
+    let times = vec![
+        0.0,
+        7.0 / 365.0,
+        9.0 / 365.0,
+        14.0 / 365.0,
+        21.0 / 365.0,
+        23.0 / 365.0,
+        end,
+    ];
+    let surfaces: Vec<_> = prepared
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let x = p.market().spot.ln();
+            let mut s = ccb::fit_hybrid_cb_chebyshev_surface(
+                p,
+                &ccb::HybridCbSurfaceRequest {
+                    config: fit,
+                    horizons: times
+                        .iter()
+                        .map(|&t| {
+                            let center = (p.market().spot * (-0.99 * t).exp()
+                                - if t >= 7.0 / 365.0 {
+                                    p.market().dividends[0].amount
+                                } else {
+                                    0.0
+                                })
+                            .ln();
+                            ccb::HybridCbHorizonRequest {
+                                horizon_time: t,
+                                bounds: [(center, center), (0.0, 0.0), (0.0, 0.0)],
+                                degrees: [0; 3],
+                            }
+                        })
+                        .collect(),
+                },
+            )
+            .unwrap();
+            {
+                for &t in &times[..times.len() - 1] {
+                    let key = s
+                        .slices()
+                        .iter()
+                        .find(|s| s.value.horizon_time() == t)
+                        .unwrap()
+                        .value
+                        .event_state_key()
+                        .clone();
+                    let bounds = [(x - 1.0, x + 1.0), (-0.1, 0.1), (-0.6, 0.6)];
+                    let value = ccb::fit_hybrid_cb_chebyshev_slice_3d(
+                        t,
+                        key.clone(),
+                        bounds,
+                        [3; 3],
+                        |xx, z, y| {
+                            let q = xx - x;
+                            100.0
+                                + 3.0 * q
+                                + 2.0 * q * q
+                                + (1.0 + i as f64) * q * q * q
+                                + 4.0 * z
+                                + 2.0 * y
+                                + q * z * y
+                                + 0.3 * z * z * z
+                                + 0.2 * y * y * y
+                                + 0.4 * q * q * z
+                                + 0.2 * q * q * y
+                                + 0.3 * q * z * z
+                                + 0.4 * q * y * y
+                                + 0.2 * z * z * y
+                                + 0.1 * z * y * y
+                                + 0.3 * z * z
+                                + 0.2 * y * y
+                                + 0.4 * z * y
+                        },
+                    )
+                    .unwrap();
+                    let floor =
+                        ccb::fit_hybrid_cb_chebyshev_slice_3d(t, key, bounds, [1; 3], |_, _, _| {
+                            90.0
+                        })
+                        .unwrap();
+                    s = s.with_local_risk_patch(p, value, floor).unwrap();
+                }
+            }
+            s
+        })
+        .collect();
+
+    let books: Vec<Vec<_>> = (0..3)
+        .map(|_| {
+            (0..2)
+                .map(|i| ConvertibleNettingSetTradeSpec {
+                    trade_id: if i == 0 { "long" } else { "short" },
+                    issuer_id: if i == 0 { "i" } else { "j" },
+                    equity_id: if i == 0 { "e" } else { "a" },
+                    signed_face_notional: if i == 0 { 800.0 } else { -300.0 },
+                    prepared: &prepared[i],
+                    surface: &surfaces[i],
+                    payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+                })
+                .collect()
+        })
+        .collect();
+    let factors = ConvertibleNettingFactorConfig {
+        rate_loadings: vec![0.0; 3],
+        equity_loadings: [
+            ("e".into(), vec![1.0, 0.0, 0.0]),
+            ("a".into(), vec![0.0, 1.0, 0.0]),
+        ]
+        .into(),
+        issuer_loadings: [("i".into(), vec![0.0; 3]), ("j".into(), vec![0.0; 3])].into(),
+        counterparty_loadings: vec![0.2, -0.2, 0.4],
+        counterparty_base_hazard: 0.12,
+        counterparty_mean_reversion: 0.3,
+        counterparty_log_volatility: 0.2,
+        counterparty_recovery: 0.4,
+        own_hazard_rate: 0.06,
+        own_recovery: 0.4,
+    };
+    let names = ["A", "B", "C"];
+    let configs: Vec<_> = names
+        .iter()
+        .map(|id| ConvertibleNettingSetXvaConfig {
+            csa: ConvertibleNettingSetCsaConfig {
+                netting_set_id: id,
+                counterparty_id: "cp",
+                own_entity_id: "own",
+                currency: &ccb::Currency::Cny,
+                vm_enabled: true,
+                threshold_receive: 50.0,
+                threshold_post: 50.0,
+                mta_receive: 15.0,
+                mta_post: 15.0,
+                coverage_receive: 0.8,
+                coverage_post: 0.7,
+                margin_period_of_risk_steps: 0,
+                opening_vm_received: 0.0,
+                initial_margin_received: 0.0,
+                initial_margin_posted: 0.0,
+                received_vm_reusable: true,
+            },
+            factors: &factors,
+            horizon_times: &times,
+            exposure_horizon_count: times.len(),
+            training_paths: 32,
+            evaluation_paths: paths,
+            seed: 161,
+            mark_mode: ConvertibleNettingMarkMode::SurfaceOnly,
+            conditional_lsmc: fit,
+            domain_policy: HybridAscotDomainPolicy::Reject,
+            funding_borrow_spread: 0.03,
+            funding_lend_spread: 0.01,
+            im_funding_spread: 0.02,
+        })
+        .collect();
+    let model = ccb::CheckedSensitivityImModel::cross_class_with_isda_v2_6([
+        bench161_class(&["rate"], 0.01),
+        bench161_class(&["credit-i", "credit-j"], 0.2),
+        bench161_class(&["equity-e", "equity-a"], 0.1),
+    ])
+    .unwrap();
+    let mapping = [
+        ConvertibleImFactor::DomesticRateState,
+        ConvertibleImFactor::IssuerLogHazard("i".into()),
+        ConvertibleImFactor::IssuerLogHazard("j".into()),
+        ConvertibleImFactor::EquityLogSpot("e".into()),
+        ConvertibleImFactor::EquityLogSpot("a".into()),
+    ];
+    let im_mapping = [
+        ConvertibleImFactorMapping::DomesticRateState,
+        ConvertibleImFactorMapping::IssuerLogHazard("i".into()),
+        ConvertibleImFactorMapping::IssuerLogHazard("j".into()),
+        ConvertibleImFactorMapping::EquityLogSpot("e".into()),
+        ConvertibleImFactorMapping::EquityLogSpot("a".into()),
+    ];
+    let terms = ConvertibleImAccountTerms {
+        opening_balance: 0.0,
+        multiplier: 1.0,
+        threshold: 0.0,
+        addon: 0.0,
+        minimum_transfer: 0.1,
+        call_times: &times[..times.len() - 1],
+        release_time: end,
+    };
+    let margin = ConvertibleMarginCapitalConfig {
+        im_model: &model,
+        factor_mapping: &mapping,
+        posted: terms.clone(),
+        received: ConvertibleImAccountTerms {
+            multiplier: 0.6,
+            ..terms
+        },
+        funding_convention: ConvertibleImFundingConvention::AccruingOisAccount,
+        im_funding_spread: 0.02,
+        capital: ConvertibleCapitalRule::ExposureProxy {
+            exposure_multiplier: 0.08,
+            posted_im_multiplier: 0.1,
+            floor: 0.0,
+        },
+        capital_cost_rate: 0.12,
+        ascot_risk_patches: &[],
+    };
+    let owners = books
+        .iter()
+        .zip(&configs)
+        .map(|(b, c)| prepare_convertible_netting_set_xva(b, c).unwrap())
+        .collect::<Vec<_>>();
+    let caches = owners
+        .iter()
+        .map(|o| {
+            prepare_convertible_cross_factor_curvature(
+                o,
+                &ConvertibleCrossFactorPreparation {
+                    factors: [
+                        ConvertibleCrossFactor::EquitySpot {
+                            equity_id: "e".into(),
+                        },
+                        ConvertibleCrossFactor::EquitySpot {
+                            equity_id: "a".into(),
+                        },
+                        ConvertibleCrossFactor::DomesticShortRate,
+                        ConvertibleCrossFactor::IssuerLogHazard {
+                            issuer_id: "i".into(),
+                        },
+                        ConvertibleCrossFactor::IssuerLogHazard {
+                            issuer_id: "j".into(),
+                        },
+                    ],
+                    scope: ConvertibleCrossFactorScope::FrozenSurrogatePathLaw,
+                    margin: margin.clone(),
+                    im_mapping: &im_mapping,
+                    settlement_cash: &[],
+                },
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let im_limit = caches
+        .iter()
+        .map(|c| {
+            evaluate_convertible_cross_factor_curvature(c)
+                .unwrap()
+                .expected_posted_im[0]
+        })
+        .sum::<f64>()
+        * 0.98;
+    let scenes = [ConvertibleCompressionHedgeScenario {
+        scenario_id: "base",
+        sets: &caches,
+    }];
+    let legs = names.map(|id| ConvertibleCompressionLeg {
+        netting_set_id: id.into(),
+        trade_id: "long".into(),
+        face_per_lot: 50.0,
+        max_removed_lots: 4,
+        cash_price_per_face: 1.001,
+        execution: ConvertibleHedgeExecutionCost {
+            half_spread: 0.0001,
+            ..Default::default()
+        },
+    });
+    let instruments = [
+        ConvertibleCrossFactorHedgeInstrument::EquitySpotUnit {
+            equity_id: "e".into(),
+        },
+        ConvertibleCrossFactorHedgeInstrument::DomesticRateSwapProxy {
+            fixed_rate: 0.015,
+            dv01_scale: 300.0,
+        },
+        ConvertibleCrossFactorHedgeInstrument::IssuerHazardCdsProxy {
+            issuer_id: "i".into(),
+            strike_intensity: 0.01,
+            loss_given_default: 0.6,
+        },
+    ];
+    let hedges = instruments
+        .into_iter()
+        .enumerate()
+        .map(|(i, instrument)| ConvertibleHedgeAxisSpec {
+            hedge: ConvertibleHedgeInstrumentSpec {
+                id: format!("hedge-{i}"),
+                netting_set_id: names[i].into(),
+                instrument,
+                purchase_cash_per_unit: [80.0, -4.5, 0.0][i],
+                execution: ConvertibleHedgeExecutionCost {
+                    half_spread: 0.001,
+                    impact: 0.0001,
+                    ..Default::default()
+                },
+                maturity: end,
+                payments: vec![(end, 1.0)],
+            },
+            quantities: vec![-1.0, 0.0, 1.0],
+        })
+        .collect::<Vec<_>>();
+    let limits = [ConvertibleStressLimit {
+        id: "IM-cap".into(),
+        scenario_id: "base".into(),
+        netting_set_id: None,
+        metric: ConvertibleStressLimitMetric::PostedIm { time: 0.0 },
+        lower: None,
+        upper: Some(im_limit),
+    }];
+    let weights = [("base".into(), 1.0)];
+    let request = ConvertibleCompressionHedgeRequest {
+        compression: ConvertibleCompressionRequest {
+            legs: &legs,
+            groups: &[],
+            limits: &limits,
+            scenario_weights: &weights,
+            max_evaluations: 3375,
+        },
+        hedges: &hedges,
+    };
+    let prep = start.elapsed();
+    let baseline = || {
+        let grid = prepare_convertible_compression_and_hedge_grid(&scenes, &request).unwrap();
+        solve_convertible_compression_and_hedge_exhaustive_reference(&grid).unwrap()
+    };
+    let optimized = || {
+        let grid = prepare_convertible_compression_and_hedge_grid(&scenes, &request).unwrap();
+        solve_convertible_compression_and_hedge_exact(&grid).unwrap()
+    };
+    let a = baseline();
+    let b = optimized();
+    let parity = a.financial_bits_equal(&b);
+    assert_eq!(a.evaluated_points, 3375);
+    assert_eq!(a.local_set_evaluations, 10125);
+    assert_eq!(b.local_set_evaluations, 45);
+    assert!(a.feasible_points > 0 && a.feasible_points < 3375);
+    let measure_base = || {
+        harness::measure_ns(timing, || {
+            let r = baseline();
+            black_box(r);
+            if parity { 0.0 } else { f64::NAN }
+        })
+    };
+    let measure_opt = || {
+        harness::measure_ns(timing, || {
+            let r = optimized();
+            black_box(r);
+            0.0
+        })
+    };
+    let (base, opt) = if reversed {
+        let o = measure_opt();
+        (measure_base(), o)
+    } else {
+        let b = measure_base();
+        (b, measure_opt())
+    };
+    let diff = (base.2 - opt.2).abs();
+    let row = ComparisonRow {
+        id: "161_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt",
+        description: "Strong shared unit-tape exhaustive versus invocation-local exact memoized compression/hedge grid; joint winner Hessian in both",
+        baseline_median_ns: base.0,
+        baseline_iqr_ns: base.1,
+        sota_median_ns: opt.0,
+        sota_iqr_ns: opt.1,
+        speedup: base.0 / opt.0,
+        max_abs_diff: diff,
+        parity_diff: diff,
+        parity_ok: parity && diff == 0.0,
+        parity_tol: 0.0,
+        category: "8".into(),
+    };
+    eprintln!(
+        "161 prep={prep:?} paths={paths} steps={} F=5 candidates=3375 cells={}/{} feasible={} reversed={reversed}: baseline {:.6} ms (IQR {:.6}), optimized {:.6} ms (IQR {:.6}), {:.6}x parity_diff={diff} all_bits={parity}",
+        times.len() - 1,
+        a.local_set_evaluations,
+        b.local_set_evaluations,
+        a.feasible_points,
+        base.0 / 1e6,
+        base.1 / 1e6,
+        opt.0 / 1e6,
+        opt.1 / 1e6,
+        row.speedup
+    );
+    row
+}
+fn bench161_class(ids: &[&str], weight: f64) -> ccb::CheckedSensitivityImModel {
+    ccb::CheckedSensitivityImModel::new(
+        ids.iter()
+            .map(|id| ccb::SensitivityImFactor {
+                id: (*id).into(),
+                risk_weight: weight,
+                concentration_threshold: Some(100.0),
+            })
+            .collect(),
+        &(0..ids.len())
+            .map(|i| {
+                (0..ids.len())
+                    .map(|j| if i == j { 1.0 } else { 0.1 })
+                    .collect()
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap()
+}

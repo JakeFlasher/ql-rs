@@ -78,10 +78,10 @@ fn inlined_catalog_workloads_have_finite_ad_fd_partials() {
 fn all_benchmark_suites_have_numerical_parity() {
     let rows = ql_benches::run_all_benchmark_suites_with_config(0, 1);
     assert!(!rows.is_empty());
-    assert_eq!(rows.len(), 160);
+    assert_eq!(rows.len(), 161);
     assert_eq!(
         rows.last().unwrap().id,
-        "160_ccb_multiequity_curvature_and_exact_compression"
+        "161_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt"
     );
     for row in rows {
         assert!(row.parity_ok, "{} parity flag is false", row.id);
@@ -139,12 +139,39 @@ fn predeal_routing_greeks_and_hedge_sizing_have_full_vector_parity() {
     assert_eq!(row.category, "8");
     assert!(row.parity_ok && row.max_abs_diff <= 1e-10);
 }
-#[test]
-#[ignore = "release timing, 16 timed invocations per side; does not publish"]
-fn predeal_primary_scale_five_timing() {
-    let row = ql_benches::benchmark_ccb_batch_predeal_xva_greeks_and_hedge_sizing(5);
+fn check_primary_timing(row: ql_benches::ComparisonRow, reversed: bool, target: f64) {
+    assert!(!cfg!(debug_assertions), "run timing acceptance in release mode");
     assert!(row.parity_ok);
-    eprintln!("158 primary matched warm speedup: {}", row.speedup);
+    assert_eq!((row.max_abs_diff, row.parity_diff), (0.0, 0.0));
+    assert!(row.baseline_median_ns.is_finite() && row.baseline_median_ns > 0.0);
+    assert!(row.sota_median_ns.is_finite() && row.sota_median_ns > 0.0);
+    assert!(row.speedup >= 1.05, "hard timing floor missed: {row:?}");
+    assert!(row.speedup >= target, "controlled target missed: {row:?}");
+    eprintln!(
+        "guard {} reversed={reversed}: baseline {:.6} ms (IQR {:.6}), optimized {:.6} ms (IQR {:.6}), {:.6}x parity_ok={} parity_diff={}",
+        row.id,
+        row.baseline_median_ns / 1e6,
+        row.baseline_iqr_ns / 1e6,
+        row.sota_median_ns / 1e6,
+        row.sota_iqr_ns / 1e6,
+        row.speedup,
+        row.parity_ok,
+        row.parity_diff,
+    );
+}
+
+#[test]
+#[ignore = "release timing, both real orders, 16 invocations per side; does not publish"]
+fn predeal_primary_scale_five_timing() {
+    for reversed in [false, true] {
+        check_primary_timing(
+            ql_benches::benchmark_ccb_batch_predeal_xva_greeks_and_hedge_sizing_ordered(
+                5, reversed,
+            ),
+            reversed,
+            1.05,
+        );
+    }
 }
 
 #[test]
@@ -160,9 +187,14 @@ fn third_order_im_gamma_and_downgrade_csa_have_full_vector_parity() {
 #[ignore = "release timing only; does not publish"]
 fn third_order_downgrade_primary_scale_five_timing() {
     for scale in [1, 5] {
-        let row = ql_benches::benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva(scale);
-        assert!(row.parity_ok);
-        eprintln!("159 scale {scale}: {}x", row.speedup);
+        for reversed in [false, true] {
+            let row =
+                ql_benches::benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva_ordered(
+                    scale, reversed,
+                );
+            eprintln!("159 scale {scale}");
+            check_primary_timing(row, reversed, 1.05);
+        }
     }
 }
 
@@ -185,25 +217,33 @@ fn multiequity_compression_has_complete_bitwise_parity() {
 #[test]
 #[ignore = "controlled release timing, both real orders; does not publish"]
 fn multiequity_compression_primary_scale_five_timing() {
-    assert!(
-        !cfg!(debug_assertions),
-        "run this timing acceptance in release mode"
-    );
     for reversed in [false, true] {
         let row = ql_benches::benchmark_ccb_multiequity_curvature_and_exact_compression_ordered(
             5, reversed,
         );
-        assert!(row.parity_ok);
-        assert_eq!(
-            (row.max_abs_diff, row.parity_diff, row.parity_tol),
-            (0.0, 0.0, 0.0)
-        );
-        assert!(row.baseline_median_ns.is_finite() && row.baseline_median_ns > 0.0);
-        assert!(row.sota_median_ns.is_finite() && row.sota_median_ns > 0.0);
-        assert!(row.speedup >= 1.05, "hard timing floor missed: {row:?}");
-        assert!(
-            row.speedup >= 1.15,
-            "controlled primary target missed: {row:?}"
+        assert_eq!(row.parity_tol, 0.0);
+        check_primary_timing(row, reversed, 1.15);
+    }
+}
+
+#[test]
+fn crossfactor_compression_hedge_complete_bitwise_parity() {
+    let r = ql_benches::harness::with_config_override(0, 1, || {
+        ql_benches::benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt(1)
+    });
+    assert!(r.parity_ok);
+    assert_eq!(r.parity_diff, 0.0);
+}
+#[test]
+#[ignore = "release scale-five timing in both actual orders; does not publish"]
+fn crossfactor_compression_hedge_primary_scale_five_timing() {
+    for reversed in [false, true] {
+        check_primary_timing(
+            ql_benches::benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt_ordered(
+                5, reversed,
+            ),
+            reversed,
+            1.50,
         );
     }
 }
