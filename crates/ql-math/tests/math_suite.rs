@@ -626,3 +626,205 @@ mod w12_boundary_repairs {
         assert!(bivariate_normal_pdf(f64::NAN, 0.3, 0.5).is_nan());
     }
 }
+
+mod stable_frank_and_checked_roots {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_math::{FrankCopula, brent_solve_ad};
+
+    #[test]
+    fn frank_independence_series_and_conditional_jets() {
+        // 85-digit decimal evaluations of the defining formula and its derivatives.
+        let fixtures = [
+            (0.0, [0.21, 0.02205, -0.001176], [0.7, 0.042, 0.00364]),
+            (
+                -0.01,
+                [
+                    0.20977944148561287,
+                    0.02206167430965585,
+                    -0.001158859348151298,
+                ],
+                [
+                    0.699580182352417,
+                    0.04196349431321844,
+                    0.0036611220211940658,
+                ],
+            ),
+            (
+                0.0001,
+                [
+                    0.2100022049941197,
+                    0.0220498823914336,
+                    -0.001176171327709152,
+                ],
+                [
+                    0.7000042000181996,
+                    0.04200036398941585,
+                    0.0036397883154074932,
+                ],
+            ),
+            (
+                0.01,
+                [
+                    0.2102204409145189,
+                    0.022038154362371925,
+                    -0.0011931248370425317,
+                ],
+                [0.7004201816468175, 0.04203629400704851, 0.00361878612797482],
+            ),
+            (
+                0.0101,
+                [
+                    0.21022264472398924,
+                    0.02203803504132989,
+                    -0.0011932960034057643,
+                ],
+                [
+                    0.7004243852943118,
+                    0.04203665587503131,
+                    0.0036185735264955307,
+                ],
+            ),
+            (
+                -0.0101,
+                [
+                    0.2097772353123879,
+                    0.022061790187016463,
+                    -0.0011586878639113193,
+                ],
+                [
+                    0.6995759860212917,
+                    0.04196312819047848,
+                    0.0036613327764792136,
+                ],
+            ),
+            (
+                2.0,
+                [
+                    0.24972133337304847,
+                    0.016849624617052927,
+                    -0.0035954852747661762,
+                ],
+                [
+                    0.787967188218383,
+                    0.04414232562924771,
+                    -0.0017454821270897303,
+                ],
+            ),
+        ];
+        let mut residual = 0.0_f64;
+        for (theta, cdf, conditional) in fixtures {
+            let copula = FrankCopula {
+                theta: Dual2::<3>::variable(theta, 2),
+            };
+            let u = Dual2::variable(0.3, 0);
+            let v = Dual2::variable(0.7, 1);
+            let c = copula.cdf(u, v);
+            let d = copula.conditional_cdf_v_given_u(u, v);
+            for (got, expected) in [(c, cdf), (d, conditional)] {
+                for (a, b) in [got.val, got.d1[2], got.d2[2][2]].into_iter().zip(expected) {
+                    residual = residual.max((a - b).abs());
+                    assert!(
+                        (a - b).abs() < if theta.abs() <= 0.01 { 2e-15 } else { 2e-9 },
+                        "theta={theta}, {a} != {b}"
+                    );
+                }
+            }
+            assert!((c.d1[0] - d.val).abs() < 1e-12);
+            assert!((c.d2[0][2] - d.d1[2]).abs() < 1e-10);
+            let first = FrankCopula {
+                theta: Dual::<1>::variable(theta, 0),
+            }
+            .cdf(Dual::from_value(0.3), Dual::from_value(0.7));
+            assert!((first.d[0] - cdf[1]).abs() < 1e-11);
+            assert!((FrankCopula { theta }.cdf(0.3, 0.7) - cdf[0]).abs() < 1e-13);
+            TapeScope::start_recording();
+            let t = TapeScope::with_active(|t| t.input(theta));
+            let c = FrankCopula { theta: t }.cdf(TapeVar::from_f64(0.3), TapeVar::from_f64(0.7));
+            let d = FrankCopula { theta: t }
+                .conditional_cdf_v_given_u(TapeVar::from_f64(0.3), TapeVar::from_f64(0.7));
+            assert!((TapeScope::gradient_from(c).gradient(t) - cdf[1]).abs() < 1e-11);
+            assert!((TapeScope::gradient_from(d).gradient(t) - conditional[1]).abs() < 1e-11);
+            TapeScope::stop_recording();
+        }
+        let mixed = FrankCopula {
+            theta: Dual2::<3>::variable(0.0, 2),
+        }
+        .cdf(Dual2::variable(0.3, 0), Dual2::variable(0.7, 1));
+        assert!((mixed.d2[0][1] - 1.0).abs() < 1e-15);
+        assert!((mixed.d2[0][2] - 0.042).abs() < 1e-15);
+        for theta in [-0.01, 0.0, 0.01] {
+            for u in [0.0, 1.0] {
+                let c = FrankCopula { theta };
+                assert!((c.cdf(u, 0.7) - c.cdf(u.clamp(1e-14, 1.0 - 1e-14), 0.7)).abs() < 1e-15);
+                assert!(c.conditional_cdf_v_given_u(u, 0.7).is_finite());
+            }
+        }
+        println!("Frank maximum value/gradient/Hessian residual={residual:e}");
+    }
+
+    #[test]
+    fn brent_rejects_poisoned_stored_lanes_and_restores_all_error_checkpoints() {
+        for poison in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for lane in 0..4 {
+                let mut p = Dual2::<2>::from_value(0.3);
+                match lane {
+                    0 => p.val = poison,
+                    1 => p.d1[0] = poison,
+                    2 => p.d2[0][0] = poison,
+                    _ => p.d2[0][1] = poison,
+                }
+                assert!(brent_solve_ad(|x: Dual2<2>| x - p, 0.0, 1.0, 1e-12, 100).is_err());
+            }
+            assert!(
+                brent_solve_ad(
+                    |x: Dual<1>| x - Dual::<1> {
+                        val: 0.3,
+                        d: [poison]
+                    },
+                    0.0,
+                    1.0,
+                    1e-12,
+                    100
+                )
+                .is_err()
+            );
+        }
+        // The primal solve is valid, but finite derivative seeds overflow the lift.
+        let p = Dual::<1> {
+            val: 0.0,
+            d: [1e308],
+        };
+        assert!(brent_solve_ad(|x: Dual<1>| x * 1e-10 - p, -1.0, 1.0, 1e-12, 100).is_err());
+        TapeScope::start_recording();
+        let p = TapeScope::with_active(|t| {
+            let p = t.input(0.3);
+            t.set_mark();
+            p
+        });
+        let saved = TapeScope::with_active(|t| (t.len(), t.mark()));
+        assert!(brent_solve_ad(|x: TapeVar| x - p, 2.0, 3.0, 1e-12, 100).is_err());
+        assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), saved);
+        let mut calls = 0;
+        assert!(
+            brent_solve_ad(
+                |x: TapeVar| {
+                    calls += 1;
+                    if calls > 4 { x + f64::NAN } else { x - p }
+                },
+                0.0,
+                1.0,
+                1e-12,
+                100
+            )
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), saved);
+        assert!(brent_solve_ad(|x: TapeVar| (x - p).powf(3.0), 0.0, 1.0, 1e-12, 200).is_err());
+        assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), saved);
+        let root = brent_solve_ad(|x: TapeVar| x - p, 0.0, 1.0, 1e-12, 100).unwrap();
+        let residual = (TapeScope::gradient_from(root).gradient(p) - 1.0).abs();
+        assert!(residual < 2e-12);
+        TapeScope::stop_recording();
+        println!("Brent TapeVar gradient residual={residual:e}");
+    }
+}

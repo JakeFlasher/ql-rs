@@ -387,3 +387,77 @@ mod w12_deterministic_delta {
         println!("F04 carried Dual2 maximum residual={residual:.17e}");
     }
 }
+
+#[test]
+fn zero_volatility_gk_fixed_atm_right_jets_do_not_extend_to_moving_moneyness() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_fx::{garman_kohlhagen_price, garman_kohlhagen_vega};
+    let expected = 39.89422804014327;
+    let c = Dual2::<2>::from_value;
+    for call in [true, false] {
+        let price = garman_kohlhagen_price(
+            c(100.0),
+            c(100.0),
+            Dual2::variable(0.0, 0),
+            Dual2::variable(1.0, 1),
+            c(0.0),
+            c(0.0),
+            call,
+        );
+        assert_eq!(price.val, 0.0);
+        assert!((price.d1[0] - expected).abs() < 1e-13);
+        assert_eq!(price.d2[0][0], 0.0);
+        assert!((price.d2[0][1] - 0.5 * expected).abs() < 1e-13);
+        let first = garman_kohlhagen_price(
+            Dual::from_value(100.0),
+            Dual::from_value(100.0),
+            Dual::<1>::variable(0.0, 0),
+            Dual::one(),
+            Dual::zero(),
+            Dual::zero(),
+            call,
+        );
+        assert!((first.d[0] - expected).abs() < 1e-13);
+        for curvature_only in [false, true] {
+            let mut spot = c(100.0);
+            if curvature_only {
+                spot.d2[1][1] = 1.0;
+            } else {
+                spot.d1[1] = 1.0;
+            }
+            let moving = garman_kohlhagen_price(
+                spot,
+                c(100.0),
+                Dual2::variable(0.0, 0),
+                c(1.0),
+                c(0.0),
+                c(0.0),
+                call,
+            );
+            assert_eq!((moving.d1[0], moving.d2[0][1]), (0.0, 0.0));
+        }
+    }
+    assert!((garman_kohlhagen_vega(100.0, 100.0, 0.0, 1.0, 0.0, 0.0) - expected).abs() < 1e-13);
+    for (spot, strike, time) in [(99.0, 100.0, 1.0), (101.0, 100.0, 1.0), (100.0, 100.0, 0.0)] {
+        assert_eq!(
+            garman_kohlhagen_vega(spot, strike, 0.0, time, 0.0, 0.0),
+            0.0
+        );
+    }
+    let f = 100.0 * (0.02_f64).exp();
+    let carry_vega = garman_kohlhagen_vega(100.0, f, 0.0, 1.0, 0.03, 0.01);
+    assert!((carry_vega - expected * (-0.01_f64).exp()).abs() < 1e-13);
+    TapeScope::start_recording();
+    let v = TapeScope::with_active(|t| t.input(0.0));
+    let price = garman_kohlhagen_price(
+        TapeVar::from_f64(100.0),
+        TapeVar::from_f64(100.0),
+        v,
+        TapeVar::one(),
+        TapeVar::zero(),
+        TapeVar::zero(),
+        true,
+    );
+    assert!((TapeScope::gradient_from(price).gradient(v) - expected).abs() < 1e-13);
+    TapeScope::stop_recording();
+}

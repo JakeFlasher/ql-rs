@@ -78,10 +78,10 @@ fn inlined_catalog_workloads_have_finite_ad_fd_partials() {
 fn all_benchmark_suites_have_numerical_parity() {
     let rows = ql_benches::run_all_benchmark_suites_with_config(0, 1);
     assert!(!rows.is_empty());
-    assert_eq!(rows.len(), 161);
+    assert_eq!(rows.len(), 162);
     assert_eq!(
         rows.last().unwrap().id,
-        "161_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt"
+        "162_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge"
     );
     for row in rows {
         assert!(row.parity_ok, "{} parity flag is false", row.id);
@@ -140,7 +140,10 @@ fn predeal_routing_greeks_and_hedge_sizing_have_full_vector_parity() {
     assert!(row.parity_ok && row.max_abs_diff <= 1e-10);
 }
 fn check_primary_timing(row: ql_benches::ComparisonRow, reversed: bool, target: f64) {
-    assert!(!cfg!(debug_assertions), "run timing acceptance in release mode");
+    assert!(
+        !cfg!(debug_assertions),
+        "run timing acceptance in release mode"
+    );
     assert!(row.parity_ok);
     assert_eq!((row.max_abs_diff, row.parity_diff), (0.0, 0.0));
     assert!(row.baseline_median_ns.is_finite() && row.baseline_median_ns > 0.0);
@@ -188,10 +191,9 @@ fn third_order_im_gamma_and_downgrade_csa_have_full_vector_parity() {
 fn third_order_downgrade_primary_scale_five_timing() {
     for scale in [1, 5] {
         for reversed in [false, true] {
-            let row =
-                ql_benches::benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva_ordered(
-                    scale, reversed,
-                );
+            let row = ql_benches::benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva_ordered(
+                scale, reversed,
+            );
             eprintln!("159 scale {scale}");
             check_primary_timing(row, reversed, 1.05);
         }
@@ -245,5 +247,22 @@ fn crossfactor_compression_hedge_primary_scale_five_timing() {
             reversed,
             1.50,
         );
+    }
+}
+
+#[test]
+fn quote_novation_bnb_production_bitwise_parity() {
+    let row = ql_benches::harness::with_config_override(0, 1, || {
+        ql_benches::benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge(1)
+    });
+    assert!(row.parity_ok);
+    assert_eq!(row.parity_diff, 0.0);
+}
+#[test]
+#[ignore = "release two warmups/seven paired samples, both orders; never publishes"]
+fn quote_novation_bnb_primary_timing() {
+    for reversed in [false, true] {
+        let row = ql_benches::benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge_ordered(5, reversed);
+        check_primary_timing(row, reversed, 1.5);
     }
 }

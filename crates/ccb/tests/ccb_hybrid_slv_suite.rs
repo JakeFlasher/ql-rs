@@ -3447,3 +3447,30 @@ fn w12_covariance_factor_is_scale_invariant() {
     bad[0][1] = 0.0;
     assert!(ccb::factor_psd_covariance(bad).is_err());
 }
+
+#[test]
+fn w13_zero_a_ou_kernel_retains_dimensionful_and_extreme_limits() {
+    for b in [0.0_f64, 1e-10, 1.0, 2.0] {
+        for h in [0.0, 1.0, 1e100] {
+            let expected = if h == 0.0 {
+                0.0
+            } else if b == 0.0 {
+                h * h * 0.5
+            } else if h == 1e100 {
+                1.0 / (b * b)
+            } else if b == 1e-10 {
+                0.5 - b / 3.0
+            } else {
+                (1.0 - (1.0 + b * h) * (-b * h).exp()) / (b * b)
+            };
+            let actual = hw_d_kernel(0.0, b, h);
+            assert!(actual.is_finite());
+            assert!(
+                (actual - expected).abs() <= 2e-15 * expected.abs().max(1.0),
+                "b={b} h={h}: {actual} != {expected}"
+            );
+        }
+    }
+    assert_close(hw_d_kernel(0.0, -1.0, 1.0), 1.0, 1e-14);
+    assert_close(hw_d_kernel(1e-110, 1.0, 1e100), 1.0, 1e-14);
+}

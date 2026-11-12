@@ -2194,7 +2194,6 @@ fn w11_non_json_distribution_decoder_rejects_nonfinite_mass() {
     }
 }
 
-
 #[test]
 fn w12_repair_distribution_sequence_schema() {
     let d = TriggerStateDistribution::new(
@@ -2224,5 +2223,19 @@ fn w12_repair_distribution_sequence_schema() {
     wire.pop();
     assert!(
         serde_json::from_value::<TriggerStateDistribution>(serde_json::Value::Array(wire)).is_ok()
+    );
+}
+
+#[test]
+fn w13_reset_caps_are_validated_before_projection() {
+    for cap in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+        assert_eq!(
+            ccb::state::project_reset_price(9.0, 1.0, Some(cap), 10.0, 2),
+            None
+        );
+    }
+    assert_eq!(
+        ccb::state::project_reset_price(9.0, 1.0, Some(9.5), 10.0, 2),
+        Some(9.0)
     );
 }

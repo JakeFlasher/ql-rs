@@ -514,6 +514,16 @@ pub fn garman_kohlhagen_price<T: Real>(
     let f = spot * ((r_dom - r_for) * expiry).exp();
     let df = (-r_dom * expiry).exp();
     if vol.val() <= 0. {
+        let moneyness = f - strike;
+        if vol.val() == 0.0
+            && spot.val() > 0.0
+            && strike.val() > 0.0
+            && moneyness.val() == 0.0
+            && !moneyness.has_nonzero_derivative_lanes()
+        {
+            // Fixed-ATM right-volatility jet, not a joint spot/vol Hessian.
+            return vol * spot * (-r_for * expiry).exp() * (expiry / std::f64::consts::TAU).sqrt();
+        }
         // With zero volatility the terminal spot is deterministic.  The
         // payoff is therefore evaluated at the forward and discounted at the
         // domestic rate; using max(spot - strike) * DF_for would incorrectly
@@ -544,7 +554,10 @@ pub fn garman_kohlhagen_spot_delta<T: Real>(
             (spot.val() - strike.val(), T::one())
         } else {
             let carry = (-r_for * expiry).exp();
-            ((spot * carry - strike * (-r_dom * expiry).exp()).val(), carry)
+            (
+                (spot * carry - strike * (-r_dom * expiry).exp()).val(),
+                carry,
+            )
         };
         // The deterministic payoff has no classical delta at exact ATM.
         if moneyness == 0.0 {
@@ -573,10 +586,17 @@ pub fn garman_kohlhagen_vega<T: Real>(
     r_dom: T,
     r_for: T,
 ) -> T {
-    if expiry.val() <= 0.0 || vol.val() <= 0.0 {
+    if expiry.val() <= 0.0 || vol.val() < 0.0 {
         return T::zero();
     }
     let f = spot * ((r_dom - r_for) * expiry).exp();
+    if vol.val() == 0.0 {
+        return if spot.val() > 0.0 && strike.val() > 0.0 && f.val() == strike.val() {
+            spot * (-r_for * expiry).exp() * (expiry / std::f64::consts::TAU).sqrt()
+        } else {
+            T::zero()
+        };
+    }
     let sqrt_t = expiry.sqrt();
     let s = vol * sqrt_t;
     let d1 = ((f / strike).ln() + vol * vol * expiry * 0.5) / s;

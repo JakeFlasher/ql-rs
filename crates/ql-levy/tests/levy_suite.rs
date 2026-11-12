@@ -2484,3 +2484,101 @@ fn w12_vg_compensator_small_nu_and_crossover_jets() {
     assert!(residual < 1e-14, "{residual:e}");
     println!("F07 maximum analytic jet residual={residual:.17e}; crossover jump={crossover:.17e}");
 }
+
+#[test]
+fn vg_dimensionless_series_retains_small_nu_and_shifted_jets() {
+    // Independent power-sum derivatives of -log(1+nu*c)/nu (40 terms).
+    fn oracle(cr: f64, ci: f64, nu: f64) -> [[f64; 3]; 2] {
+        let mut out = [[0.0; 3]; 2];
+        let (mut pr, mut pi) = (1.0, 0.0);
+        for n in 1_i32..=40 {
+            (pr, pi) = (pr * cr - pi * ci, pr * ci + pi * cr);
+            for order in 0..3 {
+                if n > order as i32 {
+                    let mut coefficient = if n % 2 == 0 { 1.0 } else { -1.0 } / n as f64;
+                    for j in 0..order {
+                        coefficient *= (n - 1 - j as i32) as f64;
+                    }
+                    coefficient *= nu.powi(n - 1 - order as i32);
+                    out[0][order] += pr * coefficient;
+                    out[1][order] += pi * coefficient;
+                }
+            }
+        }
+        out
+    }
+    let mut residual = 0.0_f64;
+    for u in [1.0_f64, 100.0] {
+        for beta in [0.0, 0.7, 1.0] {
+            let cr = 0.02 * (u * u - beta * beta) + 0.1 * beta;
+            let ci = u * (0.1 - 0.04 * beta);
+            let boundary = 0.05 / cr.hypot(ci);
+            for nu in [0.0, 1e-9, boundary * (1.0 - 1e-8), boundary * (1.0 + 1e-8)] {
+                let model = VarianceGamma {
+                    sigma: Dual2::<1>::from_value(0.2),
+                    theta: Dual2::from_value(-0.1),
+                    nu: Dual2::variable(nu, 0),
+                };
+                let got = if beta == 0.0 {
+                    model.char_exponent(Dual2::from_value(u))
+                } else {
+                    model.char_exponent_shifted(Dual2::from_value(u), Dual2::from_value(beta))
+                };
+                let expected = oracle(cr, ci, nu);
+                for (jet, expected) in [got.0, got.1].into_iter().zip(expected) {
+                    for (actual, expected) in
+                        [jet.val, jet.d1[0], jet.d2[0][0]].into_iter().zip(expected)
+                    {
+                        let error = (actual - expected).abs() / expected.abs().max(1.0);
+                        residual = residual.max(error);
+                        assert!(
+                            error < 2e-11,
+                            "u={u}, beta={beta}, nu={nu}, {actual} != {expected}"
+                        );
+                        if u == 1.0 && nu <= 1e-9 {
+                            assert!((actual - expected).abs() < 1e-15);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let nu = 1e-9;
+    let model = VarianceGamma {
+        sigma: Dual2::<1>::from_value(0.2),
+        theta: Dual2::from_value(-0.1),
+        nu: Dual2::variable(nu, 0),
+    };
+    let re = model.char_exponent(Dual2::one()).0;
+    assert!((re.d2[0][0] - 0.00039466666678090675).abs() < 1e-15);
+    let martingale =
+        model.char_exponent_shifted(Dual2::zero(), Dual2::one()).0 + model.martingale_compensator();
+    assert!(
+        martingale.val.abs() < 1e-15
+            && martingale.d1[0].abs() < 1e-15
+            && martingale.d2[0][0].abs() < 1e-15
+    );
+    let first = VarianceGamma {
+        sigma: Dual::<1>::from_value(0.2),
+        theta: Dual::from_value(-0.1),
+        nu: Dual::variable(nu, 0),
+    }
+    .char_exponent(Dual::one())
+    .0;
+    assert!((first.d[0] - re.d1[0]).abs() < 1e-15);
+    ql_ad::TapeScope::start_recording();
+    let n = ql_ad::TapeScope::with_active(|t| t.input(nu));
+    let output = VarianceGamma {
+        sigma: ql_ad::TapeVar::from_f64(0.2),
+        theta: ql_ad::TapeVar::from_f64(-0.1),
+        nu: n,
+    }
+    .char_exponent(ql_ad::TapeVar::one())
+    .0;
+    assert!((ql_ad::TapeScope::gradient_from(output).gradient(n) - re.d1[0]).abs() < 1e-15);
+    ql_ad::TapeScope::stop_recording();
+    println!(
+        "VG switch maximum normalized jet residual={residual:e}; small-nu Hessian={:.17e}",
+        re.d2[0][0]
+    );
+}

@@ -57,9 +57,9 @@ struct SpatialNode {
 }
 type SpatialTape = Vec<Vec<SpatialNode>>;
 pub struct PreparedConvertibleCrossFactorCache<'a, const F: usize> {
-    owner: &'a PreparedConvertibleNettingSetXva<'a>,
-    factors: [ConvertibleCrossFactor; F],
-    mapping: Vec<ConvertibleImFactorMapping>,
+    pub(super) owner: &'a PreparedConvertibleNettingSetXva<'a>,
+    pub(super) factors: [ConvertibleCrossFactor; F],
+    pub(super) mapping: Vec<ConvertibleImFactorMapping>,
     config: OwnedMarginConfig,
     units: Vec<Arc<SpatialTape>>,
     scalar_units: Vec<Arc<Vec<Vec<LedgerNode<f64>>>>>,
@@ -513,7 +513,7 @@ fn spatial_unit(
 pub(super) struct CrossFactorLedgerPath<T: SensitivityImScalar> {
     pub(super) discounts: Vec<T>,
     pub(super) likelihood: Vec<T>,
-    states: Vec<Vec<[T; 3]>>,
+    pub(super) states: Vec<Vec<[T; 3]>>,
 }
 fn recenter<T: SensitivityImScalar>(x: T, value: f64) -> T {
     T::jet(value, |i| x.first(i), |i, j| x.second(i, j))
@@ -575,7 +575,14 @@ impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
                 o.trades
                     .iter()
                     .enumerate()
-                    .find(|(i, _)| o.equity_indices[*i] == e)
+                    .filter(|(i, _)| o.equity_indices[*i] == e)
+                    .reduce(|a, b| {
+                        if b.1.prepared.times().last() > a.1.prepared.times().last() {
+                            b
+                        } else {
+                            a
+                        }
+                    })
                     .unwrap()
                     .0
             })
@@ -864,10 +871,15 @@ fn cross_risk() -> NettingXvaRiskConfig {
     }
 }
 impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
-    fn run<T: SensitivityImScalar>(
+    fn run_augmented<T: SensitivityImScalar>(
         &self,
         remaining: &[f64],
         hedges: &[(&ConvertibleHedgeInstrumentSpec, f64)],
+        extra: &impl Fn(
+            &mut [LedgerNode<T>],
+            &CrossFactorLedgerPath<T>,
+            usize,
+        ) -> Result<(), AscotXvaError>,
     ) -> Result<LedgerRun<T>, AscotXvaError> {
         if remaining.len() != self.owner.trades.len() || remaining.iter().any(|q| !q.is_finite()) {
             return Err(netting_input("invalid remaining source quantities"));
@@ -888,6 +900,7 @@ impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
             for &(spec, quantity) in hedges {
                 self.add_hedge(&mut tape, &law, p, spec, quantity)?;
             }
+            extra(&mut tape, &law, p)?;
             let run = self.owner.run_margin_impl(
                 &[tape],
                 &self.config,
@@ -920,6 +933,18 @@ impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
         remaining: &[f64],
         hedges: &[(&ConvertibleHedgeInstrumentSpec, f64)],
     ) -> Result<LedgerRun<f64>, AscotXvaError> {
+        self.run_scalar_augmented(remaining, hedges, &|_, _, _| Ok(()))
+    }
+    pub(super) fn run_scalar_augmented(
+        &self,
+        remaining: &[f64],
+        hedges: &[(&ConvertibleHedgeInstrumentSpec, f64)],
+        extra: &impl Fn(
+            &mut [LedgerNode<f64>],
+            &CrossFactorLedgerPath<f64>,
+            usize,
+        ) -> Result<(), AscotXvaError>,
+    ) -> Result<LedgerRun<f64>, AscotXvaError> {
         if remaining.len() != self.owner.trades.len() || remaining.iter().any(|q| !q.is_finite()) {
             return Err(netting_input("invalid remaining source quantities"));
         }
@@ -946,6 +971,7 @@ impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
             for &(spec, quantity) in hedges {
                 self.add_hedge(&mut tape, law, p, spec, quantity)?;
             }
+            extra(&mut tape, law, p)?;
             let run = self.owner.run_margin_impl(
                 &[tape],
                 &self.config,
@@ -978,7 +1004,19 @@ impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
         remaining: &[f64],
         hedges: &[(&ConvertibleHedgeInstrumentSpec, f64)],
     ) -> Result<ConvertibleCrossFactorCurvatureReport<F>, AscotXvaError> {
-        let run = self.run::<Dual2<F>>(remaining, hedges)?;
+        self.report_augmented(remaining, hedges, &|_, _, _| Ok(()))
+    }
+    pub(super) fn report_augmented(
+        &self,
+        remaining: &[f64],
+        hedges: &[(&ConvertibleHedgeInstrumentSpec, f64)],
+        extra: &impl Fn(
+            &mut [LedgerNode<Dual2<F>>],
+            &CrossFactorLedgerPath<Dual2<F>>,
+            usize,
+        ) -> Result<(), AscotXvaError>,
+    ) -> Result<ConvertibleCrossFactorCurvatureReport<F>, AscotXvaError> {
+        let run = self.run_augmented::<Dual2<F>>(remaining, hedges, extra)?;
         let mut channels = [Dual2::zero(); 10];
         for row in &run.paths {
             for k in 0..10 {

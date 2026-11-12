@@ -12322,3 +12322,6 @@ mod canonical_clock_tests {
 
 mod cross_factor_v12;
 pub use cross_factor_v12::*;
+
+mod quote_novation_v13;
+pub use quote_novation_v13::*;

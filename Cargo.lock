@@ -536,6 +536,7 @@ dependencies = [
  "ccb",
  "nalgebra",
  "ql-ad",
+ "ql-credit",
  "ql-curves",
  "ql-fixed-income",
  "ql-instruments",

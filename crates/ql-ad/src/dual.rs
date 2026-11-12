@@ -13,6 +13,46 @@ fn pdf0(x: f64) -> f64 {
     (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
 }
 
+// Sum quotient-recurrence products in separate binary scales. In particular,
+// neither 1/b nor a derivative times the primal quotient need be representable.
+fn quotient_lane<const M: usize>(terms: [(f64, f64); M], b: f64) -> f64 {
+    let mut products = [(0.0, 0); M];
+    for (out, (x, y)) in products.iter_mut().zip(terms) {
+        if x == 0.0 || y == 0.0 {
+            continue;
+        }
+        if !x.is_finite() || !y.is_finite() {
+            return terms.iter().map(|(x, y)| x * y).sum::<f64>() / b;
+        }
+        let (mx, ex) = libm::frexp(x);
+        let (my, ey) = libm::frexp(y);
+        *out = (mx * my, ex + ey);
+    }
+    // Cancel large terms before adding smaller ones; renormalize after each sum.
+    products.sort_by_key(|&(_, e)| core::cmp::Reverse(e));
+    let (mut sum, mut exponent) = (0.0, 0);
+    for (m, e) in products {
+        if m == 0.0 {
+            continue;
+        }
+        if sum == 0.0 {
+            (sum, exponent) = (m, e);
+        } else {
+            let common = exponent.max(e);
+            sum = libm::scalbn(sum, exponent - common) + libm::scalbn(m, e - common);
+            let (mantissa, shift) = libm::frexp(sum);
+            (sum, exponent) = (mantissa, common + shift);
+        }
+    }
+    let (mb, eb) = libm::frexp(b);
+    // scalbn uses staged powers of two, including for subnormal denominators.
+    libm::scalbn(sum / mb, exponent - eb)
+}
+
+fn legacy_division_range(b: f64, lanes: impl Iterator<Item = f64>) -> bool {
+    (1e-95..=1e95).contains(&b.abs()) && lanes.into_iter().all(|x| x.abs() < 1e150)
+}
+
 #[repr(C, align(32))]
 #[derive(Copy, Clone, Debug)]
 pub struct Dual<const N: usize> {
@@ -141,6 +181,19 @@ impl<const N: usize> Mul for Dual<N> {
 impl<const N: usize> Div for Dual<N> {
     type Output = Self;
     fn div(self, o: Self) -> Self {
+        if o.val != 0.0
+            && self.all_lanes_finite()
+            && o.all_lanes_finite()
+            && !legacy_division_range(
+                o.val,
+                [self.val, o.val].into_iter().chain(self.d).chain(o.d),
+            )
+        {
+            let val = self.val / o.val;
+            let d =
+                core::array::from_fn(|i| quotient_lane([(self.d[i], 1.0), (-val, o.d[i])], o.val));
+            return Self { val, d };
+        }
         let inv = 1.0 / o.val;
         let mut d = [0.0; N];
         for i in 0..N {
@@ -208,7 +261,17 @@ impl<const N: usize> Mul<f64> for Dual<N> {
 impl<const N: usize> Div<f64> for Dual<N> {
     type Output = Self;
     fn div(self, o: f64) -> Self {
-        self * (1.0 / o)
+        if o.is_finite()
+            && o != 0.0
+            && !legacy_division_range(o, core::iter::once(self.val).chain(self.d))
+        {
+            Self {
+                val: self.val / o,
+                d: self.d.map(|x| x / o),
+            }
+        } else {
+            self * (1.0 / o)
+        }
     }
 }
 impl<const N: usize> AddAssign for Dual<N> {
@@ -237,6 +300,12 @@ impl<const N: usize> Real for Dual<N> {
     }
     fn val(self) -> f64 {
         self.val
+    }
+    fn all_lanes_finite(&self) -> bool {
+        self.val.is_finite() && self.d.iter().all(|x| x.is_finite())
+    }
+    fn has_nonzero_derivative_lanes(&self) -> bool {
+        self.d.iter().any(|&x| x != 0.0)
     }
     fn abs(self) -> Self {
         let s = if self.val >= 0.0 { 1.0 } else { -1.0 };
@@ -533,9 +602,44 @@ impl<const N: usize> Mul for Dual2<N> {
 impl<const N: usize> Div for Dual2<N> {
     type Output = Self;
     fn div(self, o: Self) -> Self {
-        let inv = 1.0 / o.val;
-        let inv2 = inv * inv;
-        self * o.unary(inv, -inv2, 2.0 * inv2 * inv)
+        let safe = legacy_division_range(
+            o.val,
+            [self.val, o.val]
+                .into_iter()
+                .chain(self.d1)
+                .chain(o.d1)
+                .chain(self.d2.into_iter().flatten())
+                .chain(o.d2.into_iter().flatten()),
+        );
+        if safe || o.val == 0.0 || !self.all_lanes_finite() || !o.all_lanes_finite() {
+            let inv = 1.0 / o.val;
+            let inv2 = inv * inv;
+            let legacy = self * o.unary(inv, -inv2, 2.0 * inv2 * inv);
+            if legacy.all_lanes_finite()
+                || o.val == 0.0
+                || !self.all_lanes_finite()
+                || !o.all_lanes_finite()
+            {
+                return legacy;
+            }
+        }
+        let val = self.val / o.val;
+        let d1: [f64; N] =
+            core::array::from_fn(|i| quotient_lane([(self.d1[i], 1.0), (-val, o.d1[i])], o.val));
+        let d2 = core::array::from_fn(|i| {
+            core::array::from_fn(|j| {
+                quotient_lane(
+                    [
+                        (self.d2[i][j], 1.0),
+                        (-val, o.d2[i][j]),
+                        (-d1[i], o.d1[j]),
+                        (-d1[j], o.d1[i]),
+                    ],
+                    o.val,
+                )
+            })
+        });
+        Self { val, d1, d2 }
     }
 }
 impl<const N: usize> Neg for Dual2<N> {
@@ -601,7 +705,23 @@ impl<const N: usize> Mul<f64> for Dual2<N> {
 impl<const N: usize> Div<f64> for Dual2<N> {
     type Output = Self;
     fn div(self, o: f64) -> Self {
-        self * (1.0 / o)
+        if o.is_finite()
+            && o != 0.0
+            && !legacy_division_range(
+                o,
+                core::iter::once(self.val)
+                    .chain(self.d1)
+                    .chain(self.d2.into_iter().flatten()),
+            )
+        {
+            Self {
+                val: self.val / o,
+                d1: self.d1.map(|x| x / o),
+                d2: self.d2.map(|row| row.map(|x| x / o)),
+            }
+        } else {
+            self * (1.0 / o)
+        }
     }
 }
 impl<const N: usize> AddAssign for Dual2<N> {
@@ -630,6 +750,20 @@ impl<const N: usize> Real for Dual2<N> {
     }
     fn val(self) -> f64 {
         self.val
+    }
+    fn all_lanes_finite(&self) -> bool {
+        self.val.is_finite()
+            && self
+                .d1
+                .iter()
+                .chain(self.d2.iter().flatten())
+                .all(|x| x.is_finite())
+    }
+    fn has_nonzero_derivative_lanes(&self) -> bool {
+        self.d1
+            .iter()
+            .chain(self.d2.iter().flatten())
+            .any(|&x| x != 0.0)
     }
     fn abs(self) -> Self {
         self.unary(

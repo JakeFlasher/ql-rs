@@ -12,6 +12,7 @@ ql-ad.workspace = true
 ql-math.workspace = true
 ql-time.workspace = true
 ql-curves.workspace = true
+ql-credit.workspace = true
 ql-models.workspace = true
 ql-scripting.workspace = true
 ql-instruments.workspace = true

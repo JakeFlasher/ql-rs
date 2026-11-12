@@ -202,7 +202,12 @@ fn integrated_power_exp(n: usize, b: f64, h: f64) -> f64 {
     }
     let mut previous = hw_b_kernel(b, h);
     for power in 1..=n {
-        previous = (power as f64 * previous - h.powi(power as i32) * (-x).exp()) / b;
+        let endpoint = if (-x).exp() == 0.0 {
+            0.0
+        } else {
+            h.powi(power as i32) * (-x).exp()
+        };
+        previous = (power as f64 * previous - endpoint) / b;
     }
     previous
 }
@@ -212,6 +217,21 @@ fn integrated_power_exp(n: usize, b: f64, h: f64) -> f64 {
 pub fn hw_d_kernel(a: f64, b: f64, h: f64) -> f64 {
     if !a.is_finite() || !b.is_finite() || !h.is_finite() || h < 0.0 {
         return f64::NAN;
+    }
+    if a == 0.0 {
+        let x = b * h;
+        return if b == 0.0 {
+            h * h * 0.5
+        } else if x.abs() <= 1e-3 {
+            h * h
+                * (0.5
+                    + x * (-1.0 / 3.0
+                        + x * (1.0 / 8.0 + x * (-1.0 / 30.0 + x * (1.0 / 144.0 - x / 840.0)))))
+        } else if (-x).exp() == 0.0 {
+            1.0 / (b * b)
+        } else {
+            (1.0 - (1.0 + x) * (-x).exp()) / (b * b)
+        };
     }
     if (a * h).abs() <= 1e-4 {
         let i1 = integrated_power_exp(1, b, h);

@@ -8,6 +8,7 @@ pub enum CbRollingSubgrid {
     HardNodes,
     CellAverage,
 }
+#[derive(Clone)]
 pub struct CbRollingDeliveryPideConfig {
     pub pide: JumpAfvPideConfig,
     pub positive_spot_bounds: (f64, f64),
@@ -49,9 +50,9 @@ pub struct CbRollingDeliveryPideReport {
 
 #[derive(Clone)]
 pub(super) struct HistoryDfa {
-    next: Vec<[usize; 2]>,
-    active: Vec<bool>,
-    initial: usize,
+    pub(super) next: Vec<[usize; 2]>,
+    pub(super) active: Vec<bool>,
+    pub(super) initial: usize,
 }
 impl TriggerLayer {
     pub(super) fn transition(&self, state: usize, bit: bool) -> usize {
@@ -69,7 +70,7 @@ impl TriggerLayer {
 impl HistoryDfa {
     /// Youngest hits (or failures) are sufficient; Moore refinement removes
     /// equivalent ages without ever merging histories by their current count.
-    fn new(
+    pub(super) fn new(
         rule: TriggerRule,
         counter: Option<&crate::state::TriggerCounterState>,
         max: usize,
@@ -179,7 +180,7 @@ impl HistoryDfa {
         }
         Ok(out)
     }
-    fn observation(
+    pub(super) fn observation(
         &self,
         state: usize,
         qualifies: bool,
@@ -198,7 +199,10 @@ impl HistoryDfa {
         }
     }
 }
-fn legal(c: &ResolvedConvertibleBond, max: usize) -> Result<LegalLayers, CbPricingError> {
+pub(super) fn legal(
+    c: &ResolvedConvertibleBond,
+    max: usize,
+) -> Result<LegalLayers, CbPricingError> {
     crate::resolve::validate_clause_owners(c)?;
     let mut out = LegalLayers {
         triggers: vec![],
@@ -301,16 +305,32 @@ fn legal(c: &ResolvedConvertibleBond, max: usize) -> Result<LegalLayers, CbPrici
     Ok(out)
 }
 
-struct RollingContext<'a> {
-    eb: EbContext<'a>,
-    config: &'a CbRollingDeliveryPideConfig,
-    risk: &'a [CbRollingDeliveryRiskParameter],
-    mass_error: std::cell::Cell<f64>,
+pub(super) struct RollingContext<'a> {
+    pub(super) eb: EbContext<'a>,
+    pub(super) config: &'a CbRollingDeliveryPideConfig,
+    pub(super) risk: &'a [CbRollingDeliveryRiskParameter],
+    pub(super) thresholds: &'a [f64],
+    pub(super) sessions: &'a [crate::calibration::CbRollingObservationSession],
+    pub(super) conversion: bool,
+    pub(super) clauses: bool,
+    pub(super) mass_error: std::cell::Cell<f64>,
 }
 impl RollingContext<'_> {
-    fn barrier(&self, index: usize, rule: TriggerRule, strike: f64) -> JumpJet {
+    pub(super) fn rule(&self, index: usize, mut rule: TriggerRule) -> TriggerRule {
+        if let Some(&alpha) = self.thresholds.get(index) {
+            rule.threshold = alpha;
+        }
+        rule
+    }
+    pub(super) fn status(&self, date: Date) -> crate::state::ObservationStatus {
+        self.sessions
+            .iter()
+            .find(|s| s.date == date)
+            .map_or(crate::state::ObservationStatus::Traded, |s| s.status)
+    }
+    pub(super) fn barrier(&self, index: usize, rule: TriggerRule, strike: f64) -> JumpJet {
         JumpJet {
-            val: rule.threshold * strike,
+            val: self.rule(index, rule).threshold * strike,
             d: std::array::from_fn(|j| {
                 if self.risk.get(j)
                     == Some(&CbRollingDeliveryRiskParameter::OwnerThresholdMultiplier(
@@ -324,7 +344,7 @@ impl RollingContext<'_> {
             }),
         }
     }
-    fn destination(
+    pub(super) fn destination(
         &self,
         e: &DeliveryEngine<'_>,
         mask: usize,
@@ -347,8 +367,11 @@ impl RollingContext<'_> {
                         old,
                         observation
                             .filter(|(index, _)| *index == owner)
-                            .map_or_else(|| t.space.rule.qualifies(spot, strike), |(_, bit)| bit),
-                        crate::state::ObservationStatus::Traded,
+                            .map_or_else(
+                                || self.rule(owner, t.space.rule).qualifies(spot, strike),
+                                |(_, bit)| bit,
+                            ),
+                        self.status(date),
                         t.space.rule.missing_policy,
                     )?
                 } else {
@@ -358,7 +381,7 @@ impl RollingContext<'_> {
             }
         }
         let mut next = mask;
-        if notice.is_none() || e.clauses.resets_during_notice {
+        if self.clauses && (notice.is_none() || e.clauses.resets_during_notice) {
             for event in e.contract.events_on(date) {
                 if let EventKind::Reset {
                     trigger: Some(rule),
@@ -378,7 +401,13 @@ impl RollingContext<'_> {
         }
         Ok(next * e.legal.count + observed)
     }
-    fn integral(&self, values: &[JumpJet], state: usize, a: JumpJet, b: JumpJet) -> JumpJet {
+    pub(super) fn integral(
+        &self,
+        values: &[JumpJet],
+        state: usize,
+        a: JumpJet,
+        b: JumpJet,
+    ) -> JumpJet {
         let n = self.eb.spots.len();
         let mut cuts = vec![a];
         cuts.extend(
@@ -424,6 +453,12 @@ impl RollingContext<'_> {
                 .enumerate()
                 .filter(|(_, t)| {
                     traded
+                        && self.clauses
+                        && matches!(
+                            self.status(date),
+                            crate::state::ObservationStatus::Traded
+                                | crate::state::ObservationStatus::LimitHit
+                        )
                         && date >= t.start
                         && date <= t.end
                         && t.protection.is_none_or(|p| date > p)
@@ -560,6 +595,12 @@ impl RollingContext<'_> {
     }
 }
 impl DeliveryTransport for RollingContext<'_> {
+    fn conversion_enabled(&self) -> bool {
+        self.conversion
+    }
+    fn clauses_enabled(&self) -> bool {
+        self.clauses
+    }
     fn chronological_reset_layers(&self) -> bool {
         true
     }
@@ -661,6 +702,60 @@ pub fn price_cb_rolling_window_jump_delivery_with_tangents(
     config: &CbRollingDeliveryPideConfig,
     risk: &CbRollingDeliveryTangentRequest<'_>,
 ) -> Result<CbRollingDeliveryPideReport, CbPricingError> {
+    rolling_price(
+        contract,
+        market,
+        jumps,
+        delivery,
+        clauses,
+        spreads,
+        config,
+        risk,
+        &[],
+        &[],
+        None,
+        (true, true),
+        None,
+        None,
+    )
+}
+
+pub(crate) fn validate_rolling_sessions(
+    c: &ResolvedConvertibleBond,
+    sessions: &[crate::calibration::CbRollingObservationSession],
+) -> Result<(), CbPricingError> {
+    for (i, s) in sessions.iter().enumerate() {
+        if s.date <= c.valuation_date
+            || s.date > c.spec.spec.maturity_date
+            || sessions[..i].iter().any(|old| old.date == s.date)
+            || !c.calendar.is_business_day(s.date)?
+        {
+            return Err(invalid(
+                "future rolling session must be unique and inside the released business-day horizon",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rolling_price(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    jumps: Option<CcbJumpModel>,
+    delivery: &ConversionDeliveryPolicy,
+    clauses: &DeliveryClauseConfig,
+    spreads: DeliverySpreads,
+    config: &CbRollingDeliveryPideConfig,
+    risk: &CbRollingDeliveryTangentRequest<'_>,
+    thresholds: &[f64],
+    sessions: &[crate::calibration::CbRollingObservationSession],
+    geometry: Option<&EbPanelGeometry>,
+    features: (bool, bool),
+    anchor: Option<EbTwoNameAnchor>,
+    work: Option<&mut [usize; 2]>,
+) -> Result<CbRollingDeliveryPideReport, CbPricingError> {
+    validate_rolling_sessions(contract, sessions)?;
     let (lo, hi) = config.positive_spot_bounds;
     let cfg = &config.pide;
     if !positive(lo)
@@ -728,6 +823,12 @@ pub fn price_cb_rolling_window_jump_delivery_with_tangents(
             )
         })
         .collect();
+    if !thresholds.is_empty()
+        && (thresholds.len() != owner_history_states.len()
+            || thresholds.iter().any(|a| !positive(*a)))
+    {
+        return Err(invalid("invalid future-only rolling threshold overrides"));
+    }
     for p in risk.parameters {
         if matches!(p,CbRollingDeliveryRiskParameter::OwnerThresholdMultiplier(i) if *i>=owner_history_states.len())
         {
@@ -757,16 +858,21 @@ pub fn price_cb_rolling_window_jump_delivery_with_tangents(
         .ok_or_else(|| limit("rolling working-cell budget"))?;
     let mut directions = vec![];
     let mut erisk = vec![];
-    for p in risk.parameters {
+    let mut transport_lanes = vec![];
+    for (lane, p) in risk.parameters.iter().enumerate() {
         use CbRollingDeliveryRiskParameter as R;
         use EbTwoNameRiskParameter as E;
-        directions.push(match p {
-            R::Market(p) => DeliveryDirection::Market(*p),
-            R::PendingRecovery => DeliveryDirection::PendingRecovery,
-            R::LiquidityOas => DeliveryDirection::LiquidityOas,
-            R::PendingBorrow => DeliveryDirection::PendingBorrowShift,
-            _ => DeliveryDirection::LiquidityOas,
-        });
+        let direction = match p {
+            R::Market(p) => Some(DeliveryDirection::Market(*p)),
+            R::PendingRecovery => Some(DeliveryDirection::PendingRecovery),
+            R::LiquidityOas => Some(DeliveryDirection::LiquidityOas),
+            R::PendingBorrow => Some(DeliveryDirection::PendingBorrowShift),
+            R::Spot | R::OwnerThresholdMultiplier(_) => None,
+        };
+        if let Some(direction) = direction {
+            directions.push(direction);
+            transport_lanes.push(lane);
+        }
         erisk.push(match p {
             R::Spot => E::Spot,
             R::PendingRecovery => E::PendingCashRecovery,
@@ -788,7 +894,7 @@ pub fn price_cb_rolling_window_jump_delivery_with_tangents(
             _ => E::CommonIntensityPillar(usize::MAX),
         });
     }
-    let law = delivery_law(
+    let mut law = delivery_law(
         jumps.unwrap_or(CcbJumpModel::Merton {
             lambda: 0.0,
             mu_j: 0.0,
@@ -799,8 +905,9 @@ pub fn price_cb_rolling_window_jump_delivery_with_tangents(
         delivery,
         &directions,
         spreads,
-        None,
+        geometry.map(|g| &g.jumps),
     )?;
+    law.scatter_lanes(&transport_lanes, risk.parameters.len());
     let (end_times, issuer_only) = market
         .credit_curve
         .as_ref()
@@ -851,9 +958,14 @@ pub fn price_cb_rolling_window_jump_delivery_with_tangents(
                 .map(|i| lo + (hi - lo) * (i as f64 / (cfg.afv.spot_nodes - 1) as f64)),
         )
         .collect();
+    let spots = geometry.map_or(spots, |g| g.spots.clone());
     let context = RollingContext {
         config,
         risk: risk.parameters,
+        thresholds,
+        sessions,
+        conversion: features.0,
+        clauses: features.1,
         mass_error: Default::default(),
         eb: EbContext {
             contract,
@@ -865,7 +977,9 @@ pub fn price_cb_rolling_window_jump_delivery_with_tangents(
             risk: &erisk,
             pledge: None,
             pledge_risk: &[],
-            geometry: None,
+            collateral_shares: Default::default(),
+            segregated_fraction: Default::default(),
+            geometry,
             rolling_law: Some(&law),
             coordinates: spots.iter().map(|s| jc(*s)).collect(),
             spots,
@@ -893,7 +1007,10 @@ pub fn price_cb_rolling_window_jump_delivery_with_tangents(
             cohorts: Default::default(),
         },
     };
-    let run = || {
+    let solve = || {
+        if let Some(anchor) = anchor {
+            return rolling_anchor(&context, anchor, &law);
+        }
         delivery_engine_full(
             contract,
             market,
@@ -903,9 +1020,15 @@ pub fn price_cb_rolling_window_jump_delivery_with_tangents(
             clauses,
             &[],
             spreads,
-            None,
+            geometry.map(|g| &g.jumps),
             Some(&context),
         )
+    };
+    let rollbacks = std::cell::Cell::new(0usize);
+    let run = || -> Result<DeliveryEngineResult, CbPricingError> {
+        let r = solve()?;
+        rollbacks.set(rollbacks.get() + r.rollbacks);
+        Ok(r)
     };
     let result = run()?;
     let root = context.eb.seed(input_spot, EbTwoNameRiskParameter::Spot);
@@ -978,6 +1101,10 @@ pub fn price_cb_rolling_window_jump_delivery_with_tangents(
             }
         })
         .collect();
+    if let Some(work) = work {
+        work[0] += rollbacks.get() + context.eb.cohorts.get();
+        work[1] += context.eb.steps.get();
+    }
     Ok(CbRollingDeliveryPideReport {
         valuation,
         sensitivities,
@@ -991,5 +1118,115 @@ pub fn price_cb_rolling_window_jump_delivery_with_tangents(
         max_transition_mass_error: context.mass_error.get(),
         max_martingale_residual: context.eb.martingale.get(),
         local_series_tail_bound: context.eb.tail.get(),
+    })
+}
+
+fn rolling_anchor(
+    context: &RollingContext<'_>,
+    anchor: EbTwoNameAnchor,
+    law: &JumpLaw,
+) -> Result<DeliveryEngineResult, CbPricingError> {
+    let eb = &context.eb;
+    let (time, strike, recovery, equity, discount) = match anchor {
+        EbTwoNameAnchor::Survival {
+            name: EbCreditName::Issuer,
+            time,
+        } => (time, 0.0, 0.0, false, false),
+        EbTwoNameAnchor::CreditZeroCoupon {
+            name: EbCreditName::Issuer,
+            time,
+            recovery,
+        } => (time, 0.0, recovery, false, true),
+        EbTwoNameAnchor::EquityForward { time } => (time, 0.0, 0.0, true, true),
+        EbTwoNameAnchor::EquityCall { time, strike } => (time, strike, 0.0, true, true),
+        _ => return Err(invalid("rolling panel supports only single-name anchors")),
+    };
+    if !nonnegative(time)
+        || !nonnegative(strike)
+        || !(0.0..=1.0).contains(&recovery)
+        || time > i32::MAX as f64 / 730.0
+    {
+        return Err(invalid("invalid rolling anchor"));
+    }
+    let mut times = vec![0.0, time];
+    times.extend(eb.market.curve_knot_times(time));
+    eb.append_times(eb.market.valuation_date, time, &mut times);
+    let steps = (time * eb.numerics.time_steps_per_year as f64)
+        .ceil()
+        .max(1.0) as usize;
+    if steps > eb.numerics.max_transport_work {
+        return Err(limit("rolling anchor clock"));
+    }
+    if equity {
+        times.extend((1..steps).map(|i| time * i as f64 / steps as f64));
+    }
+    let dividends: Vec<_> = eb
+        .market
+        .dividends
+        .iter()
+        .map(|d| ((d.date - eb.market.valuation_date) as f64 / 365.0, d.amount))
+        .filter(|(t, _)| *t > 0.0 && *t <= time)
+        .collect();
+    if equity {
+        times.extend(dividends.iter().map(|(t, _)| *t));
+    }
+    times.sort_by(f64::total_cmp);
+    times.dedup();
+    let n = eb.spots.len();
+    let mut value = vec![jc(1.0); 4 * n];
+    if equity {
+        for (i, v) in value.iter_mut().enumerate() {
+            let s = eb.primary_spot(i);
+            *v = jc((s - strike).max(0.0));
+        }
+        for w in times.windows(2).rev() {
+            for (_, amount) in dividends.iter().filter(|(t, _)| *t == w[1]) {
+                let old = value.clone();
+                for (i, v) in value.iter_mut().enumerate() {
+                    let action = CorporateAction::Dividend {
+                        ex_date: eb.market.valuation_date,
+                        amount_per_share: *amount,
+                        source_id: String::new(),
+                    };
+                    *v = eb.action_value(&old, i, &action, 0)?;
+                }
+            }
+            value = eb.evolve(&value, (0, 0), w[0], w[1], EbComponent::Equity, false)?;
+        }
+    } else {
+        let mut v = jc(1.0);
+        for w in times.windows(2).rev() {
+            let seeds = law.event_seeds(eb.market, w[0], w[1]);
+            let h = JumpJet {
+                val: eb.market.average_hazard_rate(w[0], w[1]),
+                d: seeds[3],
+            };
+            let r = if discount {
+                JumpJet {
+                    val: eb.market.instantaneous_rate(w[0], w[1]),
+                    d: seeds[2],
+                }
+            } else {
+                jc(0.0)
+            };
+            let dt = w[1] - w[0];
+            v = v * (-(h + r) * dt).exp() + h * recovery * eb_panel::annuity(h + r, dt);
+        }
+        value.fill(v);
+    }
+    let cash = if equity {
+        vec![jc(0.0); value.len()]
+    } else {
+        value.clone()
+    };
+    Ok(DeliveryEngineResult {
+        spots: (0..4 * n).map(|i| eb.primary_spot(i)).collect(),
+        value,
+        cash,
+        kink: false,
+        status: DeliveryDerivativeStatus::SmoothBranch,
+        rollbacks: 1,
+        steps: eb.steps.get(),
+        states: 1,
     })
 }

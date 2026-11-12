@@ -1,28 +1,88 @@
 #![allow(clippy::excessive_precision)]
 use ql_ad::Real;
 
-/// Hagan's normal SABR approximation, generic over the AD scalar.
-pub fn normal_sabr_vol<T: Real>(f: T, k: T, expiry: T, alpha: T, beta: T, rho: T, nu: T) -> T {
-    let fk = (f * k).max_val(T::from_f64(1e-14));
-    let omb = T::one() - beta;
-    let mid = fk.pow(omb * 0.5);
-    let z = nu / alpha.max_val(T::from_f64(1e-12)) * mid * (f - k);
-    let ratio = if z.val().abs() < 1e-4 {
-        T::one() - rho * z * 0.5
-            + (T::from_f64(2.0) - T::from_f64(3.0) * rho * rho) * z * z / 12.0
-            + rho * (T::from_f64(5.0) * rho * rho - T::from_f64(3.0)) * z * z * z / 24.0
+// Integral of x^(-beta) over the CEV chord, divided by F-K.
+fn inverse_cev_chord<T: Real>(f: T, k: T, beta: T) -> T {
+    let h = (f - k) / k;
+    if h.val().abs() <= 0.05 {
+        let mut coefficients = [T::one(); 17];
+        let mut binomial = T::one();
+        for (n, coefficient) in coefficients.iter_mut().enumerate().skip(1) {
+            binomial = binomial * (-beta - (n - 1) as f64) / n as f64;
+            *coefficient = binomial / (n + 1) as f64;
+        }
+        let mut p = coefficients[16];
+        for &coefficient in coefficients[..16].iter().rev() {
+            p = p * h + coefficient;
+        }
+        k.pow(-beta) * p
     } else {
-        let d = (T::one() - T::from_f64(2.0) * rho * z + z * z).sqrt();
-        z / ((d + z - rho) / (T::one() - rho)).ln()
+        let log_fk = h.ln_1p();
+        let x = (T::one() - beta) * log_fk;
+        let exprel = if x.val().abs() <= 0.05 {
+            let mut p = T::one();
+            for n in (2..=17).rev() {
+                p = T::one() + x * p / n as f64;
+            }
+            p
+        } else {
+            x.exp_m1() / x
+        };
+        k.pow(T::one() - beta) * log_fk * exprel / (f - k)
+    }
+}
+
+fn normal_sabr_z_over_chi<T: Real>(z: T, rho: T) -> T {
+    if z.val().abs() <= 0.05 {
+        // chi'(z) = sum P_n(rho) z^n (Legendre generating function).
+        let mut coefficients = [T::one(); 17];
+        let (mut prev, mut current) = (T::one(), rho);
+        coefficients[1] = rho * 0.5;
+        for (n, coefficient) in coefficients.iter_mut().enumerate().skip(2) {
+            let next = (rho * current * (2 * n - 1) as f64 - prev * (n - 1) as f64) / n as f64;
+            *coefficient = next / (n + 1) as f64;
+            (prev, current) = (current, next);
+        }
+        let mut p = coefficients[16];
+        for &coefficient in coefficients[..16].iter().rev() {
+            p = p * z + coefficient;
+        }
+        T::one() / p
+    } else {
+        let d_minus_one_numerator = z * (z - rho * 2.0);
+        let d = (T::one() + d_minus_one_numerator).sqrt();
+        let dm1 = d_minus_one_numerator / (d + 1.0);
+        let chi = if z.val() >= rho.val() {
+            ((dm1 + z) / (T::one() - rho)).ln_1p()
+        } else {
+            -((dm1 - z) / (T::one() + rho)).ln_1p()
+        };
+        z / chi
+    }
+}
+
+/// Hagan normal SABR using the exact CEV chord and smooth ATM/nu=0 limits.
+/// Nonpositive forwards/strikes are admitted for constant beta = 0 only.
+pub fn normal_sabr_vol<T: Real>(f: T, k: T, expiry: T, alpha: T, beta: T, rho: T, nu: T) -> T {
+    let normal_boundary = beta.val() == 0.0
+        && !beta.has_nonzero_derivative_lanes()
+        && (f.val() <= 0.0 || k.val() <= 0.0);
+    let inverse_chord = if normal_boundary {
+        T::one()
+    } else {
+        inverse_cev_chord(f, k, beta)
     };
-    alpha
-        * mid
-        * ratio
-        * (T::one()
-            + expiry
-                * (-(beta * (T::from_f64(2.0) - beta)) * alpha * alpha / (mid * mid * 24.0)
-                    + rho * beta * nu * alpha / (mid * 4.0)
-                    + (T::from_f64(2.0) - T::from_f64(3.0) * rho * rho) * nu * nu / 24.0))
+    let z = nu / alpha * (f - k) * inverse_chord;
+    let vol_of_vol_corr = (T::from_f64(2.0) - rho * rho * 3.0) * nu * nu / 24.0;
+    let corr = if normal_boundary {
+        vol_of_vol_corr
+    } else {
+        let mid = (f * k).pow((T::one() - beta) * 0.5);
+        -(beta * (T::from_f64(2.0) - beta)) * alpha * alpha / (mid * mid * 24.0)
+            + rho * beta * nu * alpha / (mid * 4.0)
+            + vol_of_vol_corr
+    };
+    alpha / inverse_chord * normal_sabr_z_over_chi(z, rho) * (T::one() + expiry * corr)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]

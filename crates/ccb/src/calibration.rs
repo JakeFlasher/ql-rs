@@ -1,4 +1,5 @@
 mod eb_panel;
+mod rolling_panel;
 use crate::afv::{
     AfvPdeConfig, AfvPdeIftGreeksReport, price_afv_pde_with_ift_from_origin,
     price_afv_pde_with_solve_count,
@@ -12,6 +13,7 @@ use crate::risk::{CbModel, CbPricingRequest, RiskRequest, try_price_cb};
 pub use eb_panel::*;
 use ql_credit::SurvivalProbabilityCurve;
 use ql_math::brent_solve;
+pub use rolling_panel::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3136,6 +3138,92 @@ pub struct CbDeliveryCalibrationReport {
     pub validation_rollbacks: usize,
     pub refinement_quote_changes: Vec<f64>,
 }
+/// Classical square-fit IFT in the same weighted/scaled coordinates as rank.
+fn delivery_quote_inverse(
+    fit: &CbDeliveryCalibrationReport,
+    quotes: &[DeliveryFitQuote],
+    cfg: &CbHybridDeliveryCalibrationConfig,
+    exact_tolerance: f64,
+) -> Option<Vec<Vec<f64>>> {
+    let n = cfg.scales.len();
+    if n == 0
+        || quotes.len() != n
+        || !fit.converged
+        || !fit.identifiable
+        || fit.prior_used
+        || cfg.huber_delta.is_some()
+        || fit.active_bounds.iter().any(|b| *b)
+        || fit
+            .branch_status
+            .iter()
+            .any(|s| *s != DeliveryDerivativeStatus::SmoothBranch)
+        || fit
+            .model_quotes
+            .iter()
+            .zip(quotes)
+            .any(|(v, q)| (v - q.data().0).abs() > exact_tolerance)
+        || fit
+            .standardized_residuals
+            .iter()
+            .any(|r| !r.is_finite() || r.abs() > 1e-8)
+    {
+        return None;
+    }
+    let weights: Vec<_> = quotes
+        .iter()
+        .map(|q| q.data().1.sqrt() / q.data().2)
+        .collect();
+    let a: Vec<Vec<_>> = fit
+        .quote_jacobian
+        .iter()
+        .zip(&weights)
+        .map(|(row, w)| {
+            row.iter()
+                .zip(&cfg.scales)
+                .map(|(j, d)| w * j * d)
+                .collect()
+        })
+        .collect();
+    if a.iter().flatten().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let svd = DataSvd::new(&a);
+    if svd.rank(cfg.rank_tolerance) != n {
+        return None;
+    }
+    let mut inverse = vec![];
+    for k in 0..n {
+        let mut rhs = vec![0.0; n];
+        rhs[k] = weights[k];
+        let mut y = svd.solve(&rhs, cfg.rank_tolerance);
+        // Residual correction retains the scaled factorization and improves
+        // quote-risk accuracy for moderately conditioned exact fits.
+        for _ in 0..2 {
+            let residual: Vec<_> = a
+                .iter()
+                .zip(&rhs)
+                .map(|(row, b)| b - ordered_sum(row.iter().zip(&y).map(|(a, y)| a * y)))
+                .collect();
+            let correction = svd.solve(&residual, cfg.rank_tolerance);
+            for (v, d) in y.iter_mut().zip(correction) {
+                *v += d;
+            }
+        }
+        let residual = a
+            .iter()
+            .zip(&rhs)
+            .map(|(row, b)| (ordered_sum(row.iter().zip(&y).map(|(a, y)| a * y)) - b).abs())
+            .fold(0.0, f64::max)
+            / weights[k].abs().max(1.0);
+        let g: Vec<_> = y.iter().zip(&cfg.scales).map(|(y, d)| y * d).collect();
+        if residual > 1e-11 || !residual.is_finite() || g.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        inverse.push(g);
+    }
+    Some(inverse)
+}
+
 fn delivery_fit_error(s: &str) -> CbPricingError {
     CbPricingError::InvalidInput(s.into())
 }

@@ -655,3 +655,171 @@ fn w12_bachelier_deterministic_kink_keeps_right_vega_jets() {
     assert!(residual < 2e-16);
     println!("F08 right-vega jet residual={residual:.17e}; ATM delta/gamma NaN");
 }
+
+#[test]
+fn normal_sabr_exact_cev_chord_and_normal_boundary() {
+    use ql_vol::sabr::normal_sabr_vol;
+    for (f, k) in [(0.04, 0.04), (-0.04, -0.04), (-0.04, 0.01), (0.0, 0.0)] {
+        let c = Dual2::<1>::from_value;
+        let vol = normal_sabr_vol(
+            c(f),
+            c(k),
+            c(1.0),
+            Dual2::variable(0.01, 0),
+            c(0.0),
+            c(0.0),
+            c(0.0),
+        );
+        assert!((vol.val - 0.01).abs() < 1e-17);
+        assert!((vol.d1[0] - 1.0).abs() < 1e-15 && vol.d2[0][0].abs() < 1e-15);
+    }
+    let f = 0.06_f64;
+    let k = 0.02_f64;
+    for beta in [0.0, 0.5, 1.0 - 1e-12, 1.0] {
+        let alpha = 0.01;
+        let integral = if beta == 1.0 || beta == 1.0 - 1e-12 {
+            (f / k).ln()
+        } else {
+            (f.powf(1.0 - beta) - k.powf(1.0 - beta)) / (1.0 - beta)
+        };
+        let value = normal_sabr_vol(f, k, 0.0, alpha, beta, -0.3, 0.0);
+        assert!((value - alpha * (f - k) / integral).abs() < 2e-15);
+    }
+    for h in [-0.050000001, -0.049999999, 0.049999999, 0.050000001] {
+        let f = 0.04 * (1.0 + h);
+        let c = Dual2::<1>::from_value;
+        let y = normal_sabr_vol(
+            Dual2::variable(f, 0),
+            c(0.04),
+            c(0.0),
+            c(0.01),
+            c(0.5),
+            c(-0.3),
+            c(0.0),
+        );
+        assert!((y.val - 0.005 * (f.sqrt() + 0.2)).abs() < 1e-16);
+        assert!((y.d1[0] - 0.0025 / f.sqrt()).abs() < 1e-14);
+        assert!((y.d2[0][0] + 0.00125 / f.powf(1.5)).abs() < 2e-12);
+    }
+    for (z, value, slope, curvature) in [
+        (
+            -0.05,
+            0.9928672519535103,
+            0.13517608624231334,
+            0.30438555333148437,
+        ),
+        (
+            0.05,
+            1.007853334330432,
+            0.16398965041822122,
+            0.271094341819971,
+        ),
+    ] {
+        let c = Dual2::<1>::from_value;
+        let y = normal_sabr_vol(
+            Dual2::variable(z, 0),
+            c(0.0),
+            c(0.0),
+            c(1.0),
+            c(0.0),
+            c(-0.3),
+            c(1.0),
+        );
+        assert!((y.val - value).abs() < 3e-16);
+        assert!((y.d1[0] - slope).abs() < 3e-16);
+        assert!((y.d2[0][0] - curvature).abs() < 3e-16);
+        for offset in [-1e-10, 1e-10] {
+            let y = normal_sabr_vol(
+                Dual2::variable(z + offset, 0),
+                c(0.0),
+                c(0.0),
+                c(1.0),
+                c(0.0),
+                c(-0.3),
+                c(1.0),
+            );
+            assert!((y.d2[0][0] - curvature).abs() < 1e-9);
+        }
+    }
+    // The time correction at beta=0 must not depend on the rate level.
+    let expected = 0.01 * (1.0 + (2.0 - 3.0 * 0.3_f64.powi(2)) * 0.2_f64.powi(2) * 1.3 / 24.0);
+    assert!((normal_sabr_vol(-0.02, -0.02, 1.3, 0.01, 0.0, -0.3, 0.2) - expected).abs() < 1e-17);
+}
+
+#[test]
+fn normal_sabr_atm_zero_nu_mixed_hessian_is_smooth() {
+    use ql_vol::sabr::normal_sabr_vol;
+    // 140-digit CEV-integral oracle at F=K=.04, alpha=.01, nu=0.
+    let expected_gradient = [0.01250126953125, 0.01250126953125, 0.1999390625, -4.875e-6];
+    let expected_hessian = [
+        [-0.156297607421875, 0.0, 1.250380859375, 0.149984765625],
+        [0.0, -0.156297607421875, 1.250380859375, -0.149984765625],
+        [1.250380859375, 1.250380859375, -0.0121875, -0.000975],
+        [
+            0.149984765625,
+            -0.149984765625,
+            -0.000975,
+            0.00037483333333333336,
+        ],
+    ];
+    let c = Dual2::<4>::from_value;
+    let out = normal_sabr_vol(
+        Dual2::variable(0.04, 0),
+        Dual2::variable(0.04, 1),
+        c(1.3),
+        Dual2::variable(0.01, 2),
+        c(0.5),
+        c(-0.3),
+        Dual2::variable(0.0, 3),
+    );
+    let mut residual = (out.val - 0.001999796875).abs();
+    for i in 0..4 {
+        residual = residual.max((out.d1[i] - expected_gradient[i]).abs());
+        for j in 0..4 {
+            residual = residual.max((out.d2[i][j] - expected_hessian[i][j]).abs());
+        }
+    }
+    assert!(residual < 2e-14, "SABR residual={residual:e}");
+    for shift in [-1e-10, 0.0, 1e-10] {
+        for nu in [0.0, 1e-12] {
+            let near = normal_sabr_vol(
+                Dual2::variable(0.04 + shift, 0),
+                Dual2::variable(0.04, 1),
+                c(1.3),
+                Dual2::variable(0.01, 2),
+                c(0.5),
+                c(-0.3),
+                Dual2::variable(nu, 3),
+            );
+            assert!(near.all_lanes_finite());
+            for i in 0..4 {
+                for j in 0..4 {
+                    assert!((near.d2[i][j] - out.d2[i][j]).abs() < 2e-7);
+                }
+            }
+        }
+    }
+    TapeScope::start_recording();
+    let f = TapeScope::with_active(|t| t.input(0.04));
+    let a = TapeScope::with_active(|t| t.input(0.01));
+    let n = TapeScope::with_active(|t| t.input(0.0));
+    let y = normal_sabr_vol(
+        f,
+        TapeVar::from_f64(0.04),
+        TapeVar::from_f64(1.3),
+        a,
+        TapeVar::from_f64(0.5),
+        TapeVar::from_f64(-0.3),
+        n,
+    );
+    let g = TapeScope::gradient_from(y);
+    for (x, expected) in [
+        (f, expected_gradient[0]),
+        (a, expected_gradient[2]),
+        (n, expected_gradient[3]),
+    ] {
+        assert!((g.gradient(x) - expected).abs() < 1e-14);
+    }
+    TapeScope::stop_recording();
+    println!("normal SABR ATM maximum jet residual={residual:e}");
+}

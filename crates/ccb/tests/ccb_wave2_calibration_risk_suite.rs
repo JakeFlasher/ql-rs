@@ -4449,3 +4449,612 @@ fn w12_eb_immutable_native_oas_quote_jacobian() {
     assert!(r.model_quotes[0].abs() < 1e-12);
     assert!((r.quote_jacobian[0][0] - 1.0).abs() < 1e-10);
 }
+
+fn w13_panel_numerics() -> CbRollingDeliveryPideConfig {
+    CbRollingDeliveryPideConfig {
+        positive_spot_bounds: (40.0, 200.0),
+        volatility_cap: 0.5,
+        subgrid: CbRollingSubgrid::CellAverage,
+        pide: JumpAfvPideConfig {
+            afv: AfvPdeConfig {
+                spot_nodes: 9,
+                time_steps: 2,
+                smoothing_width: 0.0,
+                future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+                max_working_cells: 80_000_000,
+                ..Default::default()
+            },
+            max_jump_work: 2_000_000_000,
+            ..Default::default()
+        },
+    }
+}
+#[test]
+fn w13_rolling_panel_chunks_33_primitives_and_scaled_quote_inverse() {
+    let (c, mut m) = fixture(100.0);
+    m.spot = 100.0;
+    m.equity_surface.as_mut().unwrap().spot = 100.0;
+    m.credit_curve = Some(
+        ql_credit::SurvivalProbabilityCurve::try_new(
+            c.valuation_date,
+            (1..=33).map(|i| i as f64 / 33.0).collect(),
+            vec![0.2; 33],
+        )
+        .unwrap(),
+    );
+    m.credit_recovery = Some(0.4);
+    let policy = ConversionDeliveryPolicy {
+        default_settlement: PendingDefaultSettlement::Zero,
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    let clauses = DeliveryClauseConfig::default();
+    let numerics = w13_panel_numerics();
+    for a in [1e-10, 1.0, 1e10] {
+        let loadings: Vec<_> = (0..33)
+            .flat_map(|i| {
+                [0.25, 0.75].map(move |b| CbRollingPanelLoading {
+                    column: 0,
+                    parameter: CbRollingDeliveryRiskParameter::Market(
+                        JumpRiskParameter::HazardPillar(i),
+                    ),
+                    coefficient: a * b,
+                })
+            })
+            .collect();
+        let rows = [CbRollingDeliveryPanelRow {
+            contract: &c,
+            market: &m,
+            jumps: None,
+            delivery: &policy,
+            clauses: &clauses,
+            spreads: DeliverySpreads::default(),
+            numerics: &numerics,
+            future_sessions: &[],
+            instrument: CbRollingPanelInstrument::Anchor(EbTwoNameAnchor::Survival {
+                name: EbCreditName::Issuer,
+                time: 1.0,
+            }),
+            quote: DeliveryFitQuote::CashPerPosition {
+                target: (-0.21_f64).exp(),
+                weight: 4.0,
+                scale: 0.5,
+            },
+            loadings: &loadings,
+            oas_reference: None,
+        }];
+        let config = CbRollingClauseDeliveryBasisConfig {
+            calibration: CbRollingPanelCalibrationConfig {
+                solver: CbHybridDeliveryCalibrationConfig {
+                    initial_shifts: vec![0.0],
+                    bounds: vec![(-0.03 / a, 0.03 / a)],
+                    scales: vec![1.0 / a],
+                    gradient_tolerance: 1e-12,
+                    ..Default::default()
+                },
+            },
+            quote_tolerance: 1e-9,
+            attribution_oas_bracket: (-5.0, 5.0),
+        };
+        let fit = solve_cb_rolling_clause_delivery_basis(&rows, &config).unwrap();
+        assert!(fit.fit.converged);
+        assert!((fit.fit.fitted_shifts[0] * a - 0.01).abs() < 1e-9);
+        assert!(fit.fit.primal_rollbacks >= 2);
+        let g = fit.quote_sensitivities.unwrap();
+        assert!((fit.fit.quote_jacobian[0][0] * g[0][0] - 1.0).abs() < 1e-12);
+        assert!((g[0][0] * a + 0.21_f64.exp()).abs() < 1e-9);
+        let mut reversed = loadings.clone();
+        reversed.reverse();
+        let reordered = [CbRollingDeliveryPanelRow {
+            loadings: &reversed,
+            ..rows[0]
+        }];
+        let r = calibrate_cb_rolling_delivery_panel_joint(&reordered, &config.calibration).unwrap();
+        assert_eq!(r.model_quotes, fit.fit.model_quotes);
+        assert_eq!(r.quote_jacobian, fit.fit.quote_jacobian);
+    }
+}
+#[test]
+fn w13_rolling_future_thresholds_keep_history_and_validate_sessions() {
+    let (base, mut m) = fixture(100.0);
+    let d = base.valuation_date;
+    let mut s = base.spec.spec.clone();
+    s.coupons.clear();
+    s.maturity_date = d.add_days(2);
+    s.conversion.window_start = s.maturity_date;
+    s.conversion.window_end = s.maturity_date;
+    s.issuer_calls.push(IssuerCallWindow {
+        start_date: d.add_days(1),
+        end_date: d.add_days(1),
+        price: 90.0,
+        notice_days: 0,
+        hard_protection_until: None,
+        clean_price: false,
+        call_waivers: vec![],
+        trigger: Some(TriggerRule {
+            threshold: 1.0,
+            required_days: 2,
+            window_days: 3,
+            direction: TriggerDirection::AtLeast,
+            missing_policy: MissingObservationPolicy::CountAsNonQualifying,
+        }),
+    });
+    let mut c = resolve_contract(s.validate().unwrap(), &base.calendar, d, None).unwrap();
+    c.state.trigger_counters = vec![TriggerCounterState {
+        rule: c.spec.spec.issuer_calls[0].trigger.unwrap(),
+        qualifying_days: 1,
+        window_observations: 2,
+        active: false,
+        window_qualifying_mask: vec![2, 3],
+        audit: vec![],
+    }];
+    m.spot = 100.0;
+    m.equity_surface.as_mut().unwrap().spot = 100.0;
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.0;
+    m.credit_curve = None;
+    m.credit_recovery = None;
+    m.discount_curve = ql_curves::DiscountCurve::new(d, vec![1.0], vec![1.0]);
+    m.borrow_curve = None;
+    let policy = ConversionDeliveryPolicy {
+        default_settlement: PendingDefaultSettlement::Zero,
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    let clauses = DeliveryClauseConfig {
+        conversion_at_call_deadline: false,
+        ..Default::default()
+    };
+    let n = w13_panel_numerics();
+    let loading = [CbRollingPanelLoading {
+        column: 0,
+        parameter: CbRollingDeliveryRiskParameter::OwnerThresholdMultiplier(0),
+        coefficient: 1.0,
+    }];
+    let mut row = CbRollingDeliveryPanelRow {
+        contract: &c,
+        market: &m,
+        jumps: None,
+        delivery: &policy,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        numerics: &n,
+        future_sessions: &[],
+        instrument: CbRollingPanelInstrument::Bond,
+        quote: DeliveryFitQuote::CashPerPosition {
+            target: 100.0,
+            weight: 1.0,
+            scale: 1.0,
+        },
+        loadings: &loading,
+        oas_reference: None,
+    };
+    let mut cfg = CbRollingPanelCalibrationConfig {
+        solver: CbHybridDeliveryCalibrationConfig {
+            initial_shifts: vec![0.03],
+            bounds: vec![(0.03, 0.03)],
+            ..Default::default()
+        },
+    };
+    let fitted = calibrate_cb_rolling_delivery_panel_joint(&[row], &cfg).unwrap();
+    assert_ne!(fitted.quote_jacobian[0][0], 0.0);
+    row.quote = DeliveryFitQuote::CashPerPosition {
+        target: fitted.model_quotes[0],
+        weight: 1.0,
+        scale: 1.0,
+    };
+    let basis = solve_cb_rolling_clause_delivery_basis(
+        &[row],
+        &CbRollingClauseDeliveryBasisConfig {
+            calibration: cfg,
+            quote_tolerance: 1e-8,
+            attribution_oas_bracket: (-100.0, 100.0),
+        },
+    )
+    .unwrap();
+    let a = &basis.attribution[0];
+    assert!(a.price_identity_residual < 1e-12 && a.spread_identity_residual < 1e-12);
+    assert_ne!(a.price_components[3], 0.0);
+    assert!(basis.quote_sensitivities.is_none());
+    cfg = CbRollingPanelCalibrationConfig {
+        solver: CbHybridDeliveryCalibrationConfig {
+            initial_shifts: vec![0.03],
+            bounds: vec![(0.03, 0.03)],
+            ..Default::default()
+        },
+    };
+    let suspended = [CbRollingObservationSession {
+        date: d.add_days(1),
+        status: ObservationStatus::Suspended,
+    }];
+    let nohit = calibrate_cb_rolling_delivery_panel_joint(
+        &[CbRollingDeliveryPanelRow {
+            future_sessions: &suspended,
+            ..row
+        }],
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(nohit.quote_jacobian[0][0], 0.0);
+    assert!(nohit.model_quotes[0] > fitted.model_quotes[0]);
+    for sessions in [
+        vec![CbRollingObservationSession {
+            date: d,
+            status: ObservationStatus::Traded,
+        }],
+        vec![CbRollingObservationSession {
+            date: d.add_days(3),
+            status: ObservationStatus::Traded,
+        }],
+        vec![suspended[0], suspended[0]],
+    ] {
+        assert!(
+            calibrate_cb_rolling_delivery_panel_joint(
+                &[CbRollingDeliveryPanelRow {
+                    future_sessions: &sessions,
+                    ..row
+                }],
+                &cfg
+            )
+            .is_err()
+        );
+    }
+}
+#[test]
+fn w13_eb_quote_ift_is_invariant_under_coordinate_units_and_row_permutations() {
+    let (c, mut m) = fixture(100.0);
+    m.credit_curve = None;
+    m.credit_recovery = None;
+    m.spot = 100.0;
+    m.equity_surface.as_mut().unwrap().spot = 100.0;
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.0;
+    let model = EbTwoNameJumpModel {
+        intensities: EbMarkedIntensityCurve {
+            end_times: vec![1.0],
+            issuer_only: vec![0.2],
+            underlying_only: vec![0.3],
+            common: vec![0.05],
+        },
+        issuer_only_stock_loss: 0.0,
+        nondefault_jumps: None,
+        live_default: EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery: 0.4 },
+    };
+    let policy = EbTwoNameDeliveryPolicy {
+        issuer_default: EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { recovery: 0.0 },
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    let clauses = DeliveryClauseConfig::default();
+    let pledge = EbPledgeCloseoutTerms {
+        live_coverage: 1.0,
+        liquidation_haircut: 0.2,
+        pending_segregated_fraction: 0.4,
+        pending_unsecured_recovery: 0.3,
+        pending_fixed_cash_recovery: 0.4,
+    };
+    let deliveries =
+        [(30, 1.0, 5.0), (90, 2.0, 1.0), (180, 0.5, 30.0)].map(|(days, shares, fixed_cash)| {
+            ResolvedConversionDelivery {
+                election_date: c.valuation_date,
+                settlement_date: c.valuation_date.add_days(days),
+                shares,
+                fixed_cash,
+                election_value_for_recovery: 100.0 * shares + fixed_cash,
+            }
+        });
+    let mut reference: Option<Vec<[f64; 3]>> = None;
+    for a in [1.0, 1e-10, 1e10] {
+        for reverse in [false, true] {
+            let loads = [
+                EbTwoNameParameterLoading {
+                    column: 0,
+                    parameter: EbTwoNameFitParameter::Pledge(
+                        EbPledgeRiskParameter::PendingSegregatedFraction,
+                    ),
+                    coefficient: a,
+                },
+                EbTwoNameParameterLoading {
+                    column: 1,
+                    parameter: EbTwoNameFitParameter::CoJumpHazardPillar(0),
+                    coefficient: 1.0,
+                },
+                EbTwoNameParameterLoading {
+                    column: 2,
+                    parameter: EbTwoNameFitParameter::LiquidityOas,
+                    coefficient: 1.0,
+                },
+            ];
+            let mut rows: Vec<_> = deliveries
+                .iter()
+                .map(|d| EbTwoNameDeliveryPanelRow {
+                    contract: &c,
+                    market: &m,
+                    model: &model,
+                    delivery: &policy,
+                    pledge: Some(&pledge),
+                    clauses: &clauses,
+                    spreads: DeliverySpreads {
+                        liquidity_oas: 0.01,
+                        include_pending_share_oas: true,
+                        ..Default::default()
+                    },
+                    instrument: EbTwoNamePanelInstrument::Bond(EbTwoNameClaim::FrozenDelivery {
+                        delivery: d,
+                        state: EbNameState::BothAlive,
+                    }),
+                    quote: DeliveryFitQuote::CashPerPosition {
+                        target: 100.0,
+                        weight: 1.0,
+                        scale: 1.0,
+                    },
+                    loadings: &loads,
+                    oas_reference: None,
+                })
+                .collect();
+            if reverse {
+                rows.reverse();
+            }
+            let cfg = EbTwoNameBasisConfig {
+                calibration: EbTwoNameDeliveryCalibrationConfig {
+                    solver: CbHybridDeliveryCalibrationConfig {
+                        initial_shifts: vec![0.0; 3],
+                        bounds: vec![(-0.02 / a, 0.02 / a), (-0.02, 0.02), (-0.02, 0.02)],
+                        scales: vec![1.0 / a, 1.0, 1.0],
+                        prior_center: vec![0.0; 3],
+                        prior_precision: vec![0.0; 3],
+                        gradient_tolerance: 1e-11,
+                        ..Default::default()
+                    },
+                    numerics: EbTwoNamePideConfig {
+                        spot_nodes: 9,
+                        time_steps_per_year: 4,
+                        ..Default::default()
+                    },
+                },
+                pledge_axis: EbPledgeBasisAxis::PendingSegregatedFraction,
+                quote_tolerance: 1e-7,
+                attribution_oas_bracket: (-5.0, 5.0),
+            };
+            let mut fixed = cfg.calibration.solver.clone();
+            fixed.bounds = vec![(0.0, 0.0); 3];
+            let base = calibrate_eb_two_name_delivery_panel_joint(
+                &rows,
+                &EbTwoNameDeliveryCalibrationConfig {
+                    solver: fixed,
+                    numerics: cfg.calibration.numerics.clone(),
+                },
+            )
+            .unwrap();
+            for (r, q) in rows.iter_mut().zip(base.model_quotes) {
+                r.quote = DeliveryFitQuote::CashPerPosition {
+                    target: q,
+                    weight: 1.0,
+                    scale: 1.0,
+                };
+            }
+            let out = solve_eb_two_name_oas_pledge_and_cojump_basis(&rows, &cfg).unwrap();
+            if a == 1.0 && !reverse {
+                assert!(
+                    solve_eb_two_name_oas_pledge_and_cojump_basis(&[rows[0]; 3], &cfg).is_err()
+                );
+                let regularized = EbTwoNameBasisConfig {
+                    calibration: EbTwoNameDeliveryCalibrationConfig {
+                        solver: CbHybridDeliveryCalibrationConfig {
+                            prior_precision: vec![1.0; 3],
+                            ..cfg.calibration.solver.clone()
+                        },
+                        numerics: cfg.calibration.numerics.clone(),
+                    },
+                    pledge_axis: cfg.pledge_axis,
+                    quote_tolerance: cfg.quote_tolerance,
+                    attribution_oas_bracket: cfg.attribution_oas_bracket,
+                };
+                let deficient =
+                    solve_eb_two_name_oas_pledge_and_cojump_basis(&[rows[0]; 3], &regularized)
+                        .unwrap();
+                assert!(!deficient.fit.identifiable);
+                assert!(deficient.quote_sensitivities.is_none());
+            }
+            let inv = out.quote_sensitivities.unwrap();
+            let mut residual = 0.0_f64;
+            for (k, g) in inv.iter().enumerate() {
+                for (i, j) in out.fit.quote_jacobian.iter().enumerate() {
+                    residual = residual.max(
+                        (j.iter().zip(g).map(|(j, g)| j * g).sum::<f64>() - f64::from(k == i))
+                            .abs(),
+                    );
+                }
+            }
+            assert!(residual < 1e-11, "a={a} inverse residual={residual}");
+            let physical: Vec<_> = if reverse {
+                inv.iter().rev().map(|g| [g[0] * a, g[1], g[2]]).collect()
+            } else {
+                inv.iter().map(|g| [g[0] * a, g[1], g[2]]).collect()
+            };
+            if let Some(ref r) = reference {
+                for (x, y) in physical.iter().flatten().zip(r.iter().flatten()) {
+                    assert!((x - y).abs() < 2e-6);
+                }
+            } else {
+                reference = Some(physical);
+            }
+            eprintln!("W13 scaled IFT a={a:e} reversed={reverse} max|JG-I|={residual:e}");
+        }
+    }
+}
+
+#[test]
+fn w13_rolling_attribution_put_reset_and_immutable_oas_stages() {
+    let (base, mut m) = fixture(100.0);
+    let d = base.valuation_date;
+    m.spot = 100.0;
+    m.equity_surface.as_mut().unwrap().spot = 100.0;
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.0;
+    m.credit_curve = None;
+    m.credit_recovery = None;
+    m.borrow_curve = None;
+    m.discount_curve = ql_curves::DiscountCurve::new(d, vec![1.0], vec![1.0]);
+    let policy = ConversionDeliveryPolicy {
+        default_settlement: PendingDefaultSettlement::Zero,
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    let clauses = DeliveryClauseConfig::default();
+    let n = w13_panel_numerics();
+    for reset in [false, true] {
+        let mut s = base.spec.spec.clone();
+        s.coupons.clear();
+        s.maturity_date = d.add_days(2);
+        s.conversion.window_start = s.maturity_date;
+        s.conversion.window_end = s.maturity_date;
+        let trigger = Some(TriggerRule {
+            threshold: 1.0,
+            window_days: 1,
+            required_days: 1,
+            direction: TriggerDirection::AtMost,
+            missing_policy: MissingObservationPolicy::CountAsNonQualifying,
+        });
+        if reset {
+            s.resets.push(ResetRule {
+                effective_date: d.add_days(1),
+                reset_price: 80.0,
+                trigger,
+                lower_bound: 1.0,
+                upper_bound: None,
+                floor_ratio: None,
+                statutory_floor: None,
+                source_id: "rolling-reset".into(),
+            });
+        } else {
+            s.holder_puts.push(HolderPutWindow {
+                start_date: d.add_days(1),
+                end_date: d.add_days(1),
+                price: 110.0,
+                notice_days: 0,
+                clean_price: false,
+                trigger,
+            });
+        }
+        let c = resolve_contract(s.validate().unwrap(), &base.calendar, d, None).unwrap();
+        let loading = [CbRollingPanelLoading {
+            column: 0,
+            parameter: CbRollingDeliveryRiskParameter::OwnerThresholdMultiplier(0),
+            coefficient: 1.0,
+        }];
+        let mut row = CbRollingDeliveryPanelRow {
+            contract: &c,
+            market: &m,
+            jumps: None,
+            delivery: &policy,
+            clauses: &clauses,
+            spreads: DeliverySpreads::default(),
+            numerics: &n,
+            future_sessions: &[],
+            instrument: CbRollingPanelInstrument::Bond,
+            quote: DeliveryFitQuote::CashPerPosition {
+                target: 100.0,
+                weight: 1.0,
+                scale: 1.0,
+            },
+            loadings: &loading,
+            oas_reference: None,
+        };
+        let cfg = CbRollingPanelCalibrationConfig {
+            solver: CbHybridDeliveryCalibrationConfig {
+                initial_shifts: vec![-0.03],
+                bounds: vec![(-0.03, -0.03)],
+                ..Default::default()
+            },
+        };
+        let fit = calibrate_cb_rolling_delivery_panel_joint(&[row], &cfg).unwrap();
+        row.quote = DeliveryFitQuote::CashPerPosition {
+            target: fit.model_quotes[0],
+            weight: 1.0,
+            scale: 1.0,
+        };
+        let report = solve_cb_rolling_clause_delivery_basis(
+            &[row],
+            &CbRollingClauseDeliveryBasisConfig {
+                calibration: cfg,
+                quote_tolerance: 1e-9,
+                attribution_oas_bracket: (-100.0, 100.0),
+            },
+        )
+        .unwrap();
+        let a = &report.attribution[0];
+        assert!(a.price_components[2] > 0.0);
+        assert_eq!(a.price_components[3], 0.0);
+        assert_eq!(a.price_components[4], 0.0);
+        assert!((a.stage_values[2] - fit.model_quotes[0]).abs() < 1e-10);
+        assert!((a.stage_values[0] - 100.0).abs() < 1e-10);
+    }
+    let mut s = base.spec.spec.clone();
+    s.coupons.clear();
+    s.maturity_date = d.add_days(2);
+    s.conversion.window_start = s.maturity_date;
+    s.conversion.window_end = s.maturity_date;
+    s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+    s.conversion.settlement_lag_days = 2;
+    let c = resolve_contract(s.validate().unwrap(), &base.calendar, d, None).unwrap();
+    m.spot = 150.0;
+    m.equity_surface.as_mut().unwrap().spot = 150.0;
+    let loads = [CbRollingPanelLoading {
+        column: 0,
+        parameter: CbRollingDeliveryRiskParameter::LiquidityOas,
+        coefficient: 1.0,
+    }];
+    let spreads = DeliverySpreads {
+        include_pending_share_oas: true,
+        ..Default::default()
+    };
+    let quote = DeliveryFitQuote::Bond {
+        quote: CalibrationQuote {
+            convention: QuoteConvention::Oas,
+            target: 0.01,
+            weight: 1.0,
+            bid: None,
+            ask: None,
+            stale: false,
+            limit_hit: false,
+        },
+        scale: 1.0,
+    };
+    let row = CbRollingDeliveryPanelRow {
+        contract: &c,
+        market: &m,
+        jumps: None,
+        delivery: &policy,
+        clauses: &clauses,
+        spreads,
+        numerics: &n,
+        future_sessions: &[],
+        instrument: CbRollingPanelInstrument::Bond,
+        quote,
+        loadings: &loads,
+        oas_reference: Some(CbRollingPanelOasReference {
+            market: &m,
+            jumps: None,
+            delivery: &policy,
+            clauses: &clauses,
+            spreads,
+            bracket: (-0.1, 0.1),
+        }),
+    };
+    let cfg = CbRollingClauseDeliveryBasisConfig {
+        calibration: CbRollingPanelCalibrationConfig {
+            solver: CbHybridDeliveryCalibrationConfig {
+                bounds: vec![(-0.05, 0.05)],
+                gradient_tolerance: 1e-12,
+                ..Default::default()
+            },
+        },
+        quote_tolerance: 1e-9,
+        attribution_oas_bracket: (-100.0, 100.0),
+    };
+    let r = solve_cb_rolling_clause_delivery_basis(&[row], &cfg).unwrap();
+    assert!((r.fit.fitted_shifts[0] - 0.01).abs() < 1e-9);
+    assert!((r.quote_sensitivities.unwrap()[0][0] - 1.0).abs() < 1e-9);
+    let a = &r.attribution[0];
+    assert!((a.stage_values[0] - 100.0).abs() < 1e-9);
+    assert!((a.stage_values[1] - 150.0).abs() < 1e-9);
+    assert!(a.price_components[4] < 0.0);
+}

@@ -481,3 +481,206 @@ mod risk_measures_suite {
         assert!(gaussian_expected_shortfall(0.0, 1.0, 0.975) > gaussian_var(0.0, 1.0, 0.975));
     }
 }
+
+#[test]
+fn w13_quote_ift_block_pairs_units_boundaries_and_order_barrier() {
+    use ql_ad::{Dual2, Real};
+    use ql_portfolio::*;
+    let payments = |n: usize| (1..=n * 4).map(|i| (i as f64 * 0.25, 0.25)).collect();
+    let calibration = ConvertibleMarketQuoteCalibration {
+        as_of: ql_time::Date::from_ymd(2024, 1, 2).unwrap(),
+        currency: ccb::Currency::Cny,
+        equity_ids: vec!["e".into()],
+        discount_times: vec![1.0, 2.0],
+        credit_curves: vec![ConvertibleQuoteCreditCurve {
+            issuer_id: "i".into(),
+            times: vec![1.0, 2.0],
+            recovery: 0.4,
+        }],
+        quote_ids: ["spot", "deposit", "irs", "cds1", "cds2"]
+            .map(String::from)
+            .to_vec(),
+        instruments: vec![
+            ConvertibleMarketQuoteInstrument::EquitySpot { equity: 0 },
+            ConvertibleMarketQuoteInstrument::Deposit {
+                maturity: 1.0,
+                accrual: 1.0,
+            },
+            ConvertibleMarketQuoteInstrument::ParIrs {
+                payments: vec![(1.0, 1.0), (2.0, 1.0)],
+            },
+            ConvertibleMarketQuoteInstrument::ParCds {
+                credit_curve: 0,
+                payments: payments(1),
+            },
+            ConvertibleMarketQuoteInstrument::ParCds {
+                credit_curve: 0,
+                payments: payments(2),
+            },
+        ],
+    };
+    let k = [100.0, (-0.02_f64).exp(), (-0.05_f64).exp(), 0.015, 0.025];
+    let q = calibration.quotes(&k).unwrap();
+    let block = calibration
+        .pullback::<4>(&k, &q, |k, q| {
+            Ok(vec![k[0], -k[1].ln(), k[3].ln(), k[4].ln() + q[1] * q[2]])
+        })
+        .unwrap();
+    let full = calibration
+        .pullback::<16>(&k, &q, |k, q| {
+            Ok(vec![k[0], -k[1].ln(), k[3].ln(), k[4].ln() + q[1] * q[2]])
+        })
+        .unwrap();
+    for (a, b) in block
+        .states
+        .iter()
+        .chain(&block.calibration)
+        .zip(full.states.iter().chain(&full.calibration))
+    {
+        for (a, b) in std::iter::once(&a.value)
+            .chain(&a.gradient)
+            .chain(a.hessian.iter().flatten())
+            .zip(
+                std::iter::once(&b.value)
+                    .chain(&b.gradient)
+                    .chain(b.hessian.iter().flatten()),
+            )
+        {
+            assert!((a - b).abs() < 2e-11, "{a} != {b}");
+        }
+    }
+    assert!(block.calibration[4].hessian[1][4].abs() > 1e-4);
+    // Independent rebootstrap ladder, including IR -> CDS mixed curvature.
+    let bootstrap = |quotes: &[f64]| {
+        let d1 = 1.0 / (1.0 + quotes[1]);
+        let d2 = (1.0 - quotes[2] * d1) / (1.0 + quotes[2]);
+        let mut x = [quotes[0], d1, d2, 0.015, 0.025];
+        for i in [3, 4] {
+            x[i] = ql_math::brent_solve(
+                |h| {
+                    let mut a = x;
+                    a[i] = h;
+                    calibration.quotes(&a).unwrap()[i] - quotes[i]
+                },
+                0.0,
+                0.3,
+                1e-14,
+                150,
+            )
+            .unwrap();
+        }
+        x
+    };
+    let exact = block.calibration[4].hessian[1][4];
+    let mut errors = Vec::new();
+    for h in [0.003, 0.001, 0.0003] {
+        let mut sum = 0.0;
+        for a in [-1.0, 1.0] {
+            for b in [-1.0, 1.0] {
+                let mut q = q.clone();
+                q[1] += a * h;
+                q[4] += b * h;
+                sum += a * b * bootstrap(&q)[4];
+            }
+        }
+        errors.push((sum / (4.0 * h * h) - exact).abs());
+    }
+    assert!(errors[2] < errors[0] && errors[2] < 1e-5, "{errors:?}");
+    let p = Dual2::<4> {
+        val: 3.0,
+        d1: [1.0; 4],
+        d2: [[2.0; 4]; 4],
+    };
+    let risk = block.pullback(p).unwrap();
+    let desk = risk.desk_units(&block.quote_units).unwrap();
+    assert_eq!(desk.hessian[0][1], risk.hessian[0][1] * 1e-4);
+    assert_eq!(desk.hessian[1][2], risk.hessian[1][2] * 1e-8);
+    assert_eq!(desk.hessian[0][0], risk.hessian[0][0]);
+    for rate in [-0.03_f64, 0.0, 0.03] {
+        let x = [100.0, (-rate).exp(), (-2.0 * rate).exp(), 0.0, 0.0];
+        let q = calibration.quotes(&x).unwrap();
+        assert_eq!((q[3], q[4]), (0.0, 0.0));
+        let b = calibration
+            .pullback::<2>(&x, &q, |x, _| Ok(x.to_vec()))
+            .unwrap();
+        assert!(b.calibration[3].hessian[1][3].abs() > 1e-4);
+    }
+    let ids = vec!["q".into()];
+    assert!(
+        implicit_convertible_quote_pullback::<2>(
+            &[1.0],
+            &ids,
+            &[1.0],
+            &[1.0],
+            |_, q| Ok(vec![q[0] - 1.0]),
+            |k, _| Ok(k.to_vec())
+        )
+        .is_err()
+    );
+    assert!(
+        convertible_quote_jets::<2>(&[1.0], |_| Ok(vec![Dual2 {
+            val: 1.0,
+            d1: [f64::NAN, 0.0],
+            d2: [[0.0; 2]; 2]
+        }]))
+        .is_err()
+    );
+    // Independent rational oracle exercises R_kq and direct phi(q) across blocks.
+    let rational = implicit_convertible_quote_pullback::<2>(
+        &[2.0],
+        &["a".into(), "b".into()],
+        &[2.0, 3.0],
+        &[1.0, 1.0],
+        |k, q| Ok(vec![k[0] * q[0] - q[1] - 1.0]),
+        |k, q| Ok(vec![k[0] + q[0] * q[1]]),
+    )
+    .unwrap();
+    assert_eq!(rational.states[0].gradient, vec![2.0, 2.5]);
+    assert_eq!(
+        rational.states[0].hessian,
+        vec![vec![1.0, 0.75], vec![0.75, 0.0]]
+    );
+    // Equal theta/T/U cannot determine the quote-delta margin Hessian.
+    let q = Dual2::<1>::variable(0.0, 0);
+    let a = q;
+    let b = q + q * q * q;
+    assert_eq!(a, b);
+    assert_ne!(
+        Dual2::<1>::from_value(1.0).d2[0][0],
+        (q * q * 3.0 + 1.0).d2[0][0]
+    );
+}
+
+#[test]
+fn w13_interval_arithmetic_is_outward_and_never_certifies_undefined_nodes() {
+    use ql_portfolio::ConvertibleCertifiedInterval as I;
+    let xs = [
+        -1e308,
+        -1.0,
+        -f64::from_bits(1),
+        -0.0,
+        0.0,
+        f64::from_bits(1),
+        1.0,
+        1e308,
+    ];
+    for a in xs {
+        for b in xs {
+            for (interval, v) in [
+                (I::point(a).plus(I::point(b)), a + b),
+                (I::point(a).minus(I::point(b)), a - b),
+                (I::point(a).times(I::point(b)), a * b),
+            ] {
+                if let I::Enclosure { lower, upper } = interval {
+                    assert!(v.is_finite() && lower <= v && v <= upper);
+                }
+            }
+        }
+    }
+    for x in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        assert_eq!(I::point(0.0).times(I::point(x)), I::Uncertified);
+        assert_eq!(I::point(x).plus(I::point(-x)), I::Uncertified);
+    }
+    assert_eq!(I::point(1e308).times(I::point(2.0)), I::Uncertified);
+    assert_eq!(I::new(2.0, 1.0), I::Uncertified);
+}

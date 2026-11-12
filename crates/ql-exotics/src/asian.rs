@@ -20,6 +20,75 @@ pub struct CurranRogersShiArithmeticAsianReport<T: Real = f64> {
     pub delta: T,
     pub vega: T,
 }
+// At deterministic ATM the spot delta/gamma do not exist. The report marks
+// delta unavailable (NaN); a fixed-moneyness price can still carry right vega.
+fn deterministic_curran_asian<T: Real>(
+    s: &CurranRogersShiArithmeticAsianSpec<T>,
+    times: &[T],
+    df: T,
+) -> CurranRogersShiArithmeticAsianReport<T> {
+    let n = times.len() as f64;
+    let carry = s.risk_free_rate - s.dividend_yield;
+    let forwards: Vec<T> = times.iter().map(|&t| s.spot * (carry * t).exp()).collect();
+    let carry_average = times
+        .iter()
+        .fold(T::zero(), |sum, &t| sum + (carry * t).exp())
+        / n;
+    let arithmetic = s.spot * carry_average;
+    let mean_time = times.iter().copied().fold(T::zero(), |sum, t| sum + t) / n;
+    let geometric = s.spot * (carry * mean_time).exp();
+    let mut arithmetic_variance = T::zero();
+    let mut geometric_time = T::zero();
+    for (i, &ti) in times.iter().enumerate() {
+        for (j, &tj) in times.iter().enumerate() {
+            let cov = ti.min_val(tj);
+            arithmetic_variance += forwards[i] * forwards[j] * cov / (n * n);
+            geometric_time += cov / (n * n);
+        }
+    }
+    let diff = arithmetic - s.strike;
+    let geo_diff = geometric - s.strike;
+    let right_vega = df * (arithmetic_variance / std::f64::consts::TAU).sqrt();
+    let mut price = df * diff.max_val(T::zero());
+    let geo_forward = geometric * (s.vol * s.vol * (geometric_time - mean_time) * 0.5).exp();
+    let mut geo_price = if geo_diff.val() > 0.0 {
+        df * (geo_forward - s.strike)
+    } else {
+        df * geo_diff.max_val(T::zero())
+    };
+    if diff.val() == 0.0 && !diff.has_nonzero_derivative_lanes() {
+        price += s.vol * right_vega;
+    }
+    if geo_diff.val() == 0.0 && !geo_diff.has_nonzero_derivative_lanes() {
+        geo_price += s.vol * df * geometric * (geometric_time / std::f64::consts::TAU).sqrt()
+            + s.vol * s.vol * df * geometric * (geometric_time - mean_time) * 0.25;
+    }
+    let (delta, vega, z_star) = if diff.val() > 0.0 {
+        (df * carry_average, T::zero(), f64::NEG_INFINITY)
+    } else if diff.val() < 0.0 {
+        (T::zero(), T::zero(), f64::INFINITY)
+    } else {
+        let vega = if geometric_time.val() == 0.0 {
+            T::zero()
+        } else if diff.has_nonzero_derivative_lanes() {
+            T::from_f64(f64::NAN)
+        } else {
+            right_vega
+        };
+        (T::from_f64(f64::NAN), vega, 0.0)
+    };
+    CurranRogersShiArithmeticAsianReport {
+        geometric_asian_call_price: geo_price,
+        curran_jensen_lower_bound_i1: price,
+        curran_full_conditioned_price: price,
+        rogers_shi_upper_bound: price,
+        rogers_shi_bound_spread: T::zero(),
+        critical_conditioning_z_star: T::from_f64(z_star),
+        delta,
+        vega,
+    }
+}
+
 pub fn price_curran_rogers_shi_arithmetic_asian<T: Real>(
     s: &CurranRogersShiArithmeticAsianSpec<T>,
 ) -> CurranRogersShiArithmeticAsianReport<T> {
@@ -46,16 +115,35 @@ pub fn price_curran_rogers_shi_arithmetic_asian<T: Real>(
     let n = s.fixing_times.len().max(1);
     let nf = T::from_f64(n as f64);
     let t_end = *s.fixing_times.last().unwrap_or(&T::one());
-    let times: Vec<T> = (0..n)
+    let raw_times: Vec<T> = (0..n)
         .map(|i| {
             s.fixing_times
                 .get(i)
                 .copied()
                 .unwrap_or(T::one())
-                .max_val(T::from_f64(1e-8))
+                .max_val(T::zero())
         })
         .collect();
     let df = (-s.risk_free_rate * t_end).exp();
+    let fixing_variance = raw_times
+        .iter()
+        .map(|ti| {
+            raw_times
+                .iter()
+                .map(|tj| ti.val().min(tj.val()))
+                .sum::<f64>()
+        })
+        .sum::<f64>()
+        / (n as f64 * n as f64)
+        * s.vol.val().powi(2);
+    if s.vol.val() == 0.0 || fixing_variance == 0.0 {
+        return deterministic_curran_asian(s, &raw_times, df);
+    }
+    // Preserve the existing stochastic approximation away from zero variance.
+    let times: Vec<T> = raw_times
+        .into_iter()
+        .map(|t| t.max_val(T::from_f64(1e-8)))
+        .collect();
     let sig = s.vol.abs().max_val(T::from_f64(1e-8));
     let sig2 = sig * sig;
     let ln_s0 = s.spot.max_val(T::from_f64(1e-8)).ln();

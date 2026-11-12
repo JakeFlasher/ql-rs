@@ -579,6 +579,7 @@ fn geometry(
         spots,
         uniformization_rate,
         jumps,
+        coefficient_times: vec![],
     })
 }
 fn price(
@@ -1061,30 +1062,14 @@ pub fn solve_eb_two_name_oas_pledge_and_cojump_basis(
             spread_identity_residual,
         });
     }
-    let quote_sensitivities = if rows.len() == 3
-        && fit.identifiable
-        && !fit.prior_used
-        && fit.active_bounds.iter().all(|b| !*b)
-        && config.calibration.solver.huber_delta.is_none()
-        && fit
-            .branch_status
-            .iter()
-            .all(|s| *s == DeliveryDerivativeStatus::SmoothBranch)
-    {
-        let svd = DataSvd::new(&fit.quote_jacobian);
-        Some(
-            (0..3)
-                .map(|j| {
-                    let mut rhs = vec![0.0; 3];
-                    rhs[j] = 1.0;
-                    let v = svd.solve(&rhs, config.calibration.solver.rank_tolerance);
-                    [v[0], v[1], v[2]]
-                })
-                .collect(),
-        )
-    } else {
-        None
-    };
+    let quotes: Vec<_> = rows.iter().map(|r| r.quote).collect();
+    let quote_sensitivities = delivery_quote_inverse(
+        &fit,
+        &quotes,
+        &config.calibration.solver,
+        config.quote_tolerance,
+    )
+    .map(|columns| columns.into_iter().map(|v| [v[0], v[1], v[2]]).collect());
     Ok(EbTwoNameBasisReport {
         fitted_basis_coordinates: [
             fit.fitted_shifts[0],

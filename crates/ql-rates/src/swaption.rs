@@ -3,22 +3,7 @@ use ql_curves::YieldTermStructure;
 use ql_math::solve_tridiagonal;
 
 fn normal_sabr_vol<T: Real>(f: T, k: T, expiry: f64, alpha: T, beta: f64, rho: T, nu: T) -> T {
-    let fk = f * k;
-    let fb = fk.powf((1.0 - beta) * 0.5);
-    let z = nu / alpha * fb * (f - k);
-    let ratio = if z.val().abs() < 1e-7 {
-        T::one() - rho * z * 0.5 + (T::from_f64(2.0) - rho * rho * 3.0) * z * z / 12.0
-    } else {
-        let disc = (T::one() - rho * z * 2.0 + z * z).sqrt();
-        z / ((disc + z - rho) / (T::one() - rho)).ln()
-    };
-    let fb_sq = fb * fb;
-    let corr = T::one()
-        + T::from_f64(expiry)
-            * (-T::from_f64(beta * (2.0 - beta)) * alpha * alpha / (fb_sq * 24.0)
-                + rho * T::from_f64(beta) * nu * alpha / (fb * 4.0)
-                + (T::from_f64(2.0) - rho * rho * 3.0) * nu * nu / 24.0);
-    alpha * fk.powf(beta * 0.5) * ratio * corr
+    ql_vol::sabr::normal_sabr_vol(f, k, T::from_f64(expiry), alpha, T::from_f64(beta), rho, nu)
 }
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SwaptionSettlement {
@@ -40,6 +25,15 @@ impl EuropeanSwaption {
         ois: &D,
         fwd: &F,
     ) -> (T, T, T) {
+        assert!(
+            self.notional.is_finite()
+                && self.strike.is_finite()
+                && self.expiry.is_finite()
+                && self.expiry >= 0.0
+                && self.swap_times.iter().all(|t| t.is_finite())
+                && self.swap_times.windows(2).all(|w| w[1] > w[0]),
+            "swaption requires finite inputs and strictly increasing swap dates"
+        );
         if self.swap_times.len() < 2 {
             return (T::zero(), T::zero(), T::zero());
         }
@@ -52,17 +46,32 @@ impl EuropeanSwaption {
             a += T::from_f64(tau) * df;
             num += T::from_f64(tau) * ff * df;
         }
+        assert!(
+            a.all_lanes_finite() && a.val() > 0.0 && num.all_lanes_finite(),
+            "swaption requires finite forwards and a positive annuity"
+        );
         let s = num / a;
+        assert!(s.all_lanes_finite(), "swaption forward must be finite");
         let ann = match self.settlement {
             SwaptionSettlement::Physical => a,
             SwaptionSettlement::CashParYield => {
-                let df0 = ois.discount_factor(self.swap_times[0]);
+                let mut df = ois.discount_factor(self.swap_times[0]);
+                assert!(
+                    df.all_lanes_finite() && df.val() > 0.0,
+                    "invalid cash discount factor"
+                );
                 let mut x = T::zero();
-                for (i, w) in self.swap_times.windows(2).enumerate() {
+                for w in self.swap_times.windows(2) {
                     let tau = w[1] - w[0];
-                    x += df0 * T::from_f64(tau)
-                        / (T::one() + T::from_f64(tau) * s).powf((i + 1) as f64);
+                    let denominator = T::one() + s * tau;
+                    assert!(
+                        denominator.all_lanes_finite() && denominator.val() > 0.0,
+                        "cash annuity requires positive finite period denominators"
+                    );
+                    df /= denominator;
+                    x += df * tau;
                 }
+                assert!(x.all_lanes_finite(), "cash annuity must be finite");
                 x
             }
         };
@@ -74,6 +83,10 @@ impl EuropeanSwaption {
         fwd: &F,
         normal_vol: T,
     ) -> T {
+        assert!(
+            normal_vol.all_lanes_finite(),
+            "swaption volatility must be finite"
+        );
         let (s, a, _) = self.forward_annuity(ois, fwd);
         let st = normal_vol * self.expiry.sqrt();
         let om = if self.is_payer { 1.0 } else { -1.0 };
@@ -99,6 +112,10 @@ impl EuropeanSwaption {
         vol: T,
         shift: f64,
     ) -> T {
+        assert!(
+            vol.all_lanes_finite() && shift.is_finite(),
+            "swaption volatility and shift must be finite"
+        );
         let (s, a, _) = self.forward_annuity(ois, fwd);
         let st = vol * self.expiry.sqrt();
         let f = s + shift;

@@ -120,6 +120,7 @@ pub(crate) struct EbPanelGeometry {
     pub spots: Vec<f64>,
     pub uniformization_rate: f64,
     pub jumps: PreparedJumpGeometry,
+    pub coefficient_times: Vec<f64>,
 }
 
 fn empty_report(
@@ -186,6 +187,11 @@ pub(crate) fn anchor_price(
         || risk.parameters.iter().enumerate().any(|(i,p)| risk.parameters[..i].contains(p))
         || risk.parameters.iter().any(|p| matches!(p, EbTwoNameRiskParameter::IssuerIntensityPillar(k) | EbTwoNameRiskParameter::UnderlyingIntensityPillar(k) | EbTwoNameRiskParameter::CommonIntensityPillar(k) if *k >= len))
     { return Err(invalid("invalid EB anchor horizon, curves, or tangent lanes")); }
+    if let EbTwoNameAnchor::CreditZeroCoupon { recovery, .. } = anchor
+        && (!recovery.is_finite() || !(0.0..=1.0).contains(&recovery))
+    {
+        return Err(invalid("invalid anchor recovery"));
+    }
     market.validate_for_pricing()?;
     if market.credit_curve.is_some()
         || market.credit_recovery.is_some()
@@ -243,9 +249,6 @@ pub(crate) fn anchor_price(
         };
         let dt = w[1] - w[0];
         if let EbTwoNameAnchor::CreditZeroCoupon { recovery, .. } = anchor {
-            if !recovery.is_finite() || !(0.0..=1.0).contains(&recovery) {
-                return Err(invalid("invalid anchor recovery"));
-            }
             let rate = seed(
                 market.instantaneous_rate(w[0], w[1]),
                 EbTwoNameRiskParameter::ParallelRate,
@@ -258,7 +261,7 @@ pub(crate) fn anchor_price(
     }
     Ok(empty_report(value, value, risk.parameters))
 }
-fn annuity(rate: JumpJet, dt: f64) -> JumpJet {
+pub(super) fn annuity(rate: JumpJet, dt: f64) -> JumpJet {
     if (rate.val * dt).abs() < 1e-6 {
         let x = rate * dt;
         jc(dt) * (jc(1.0) - x * 0.5 + x * x / 6.0 - x * x * x / 24.0 + x * x * x * x / 120.0)
@@ -412,7 +415,9 @@ fn equity_anchor(
     let root = JumpJet {
         val: m.spot.max(1e-10),
         d: std::array::from_fn(|j| {
-            f64::from(risk.parameters.get(j) == Some(&EbTwoNameRiskParameter::Spot))
+            f64::from(
+                m.spot > 1e-10 && risk.parameters.get(j) == Some(&EbTwoNameRiskParameter::Spot),
+            )
         }),
     };
     let a = n.log_half_width;
@@ -442,6 +447,8 @@ fn equity_anchor(
         risk: risk.parameters,
         pledge: None,
         pledge_risk: &[],
+        collateral_shares: Default::default(),
+        segregated_fraction: Default::default(),
         geometry,
         rolling_law: None,
         spots: coordinates.iter().map(|x| x.val).collect(),

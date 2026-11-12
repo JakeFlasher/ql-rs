@@ -681,7 +681,10 @@ fn wave5_exact_curve_integrals_cover_narrow_pillars_tails_and_underflow() {
     assert_eq!(m.average_borrow_rate(1.0, 2.0), 0.03);
     assert_eq!(m.average_borrow_rate(0.2, 0.2), 0.05);
     assert!(m.average_borrow_rate(0.0, f64::INFINITY).is_nan());
-    assert_eq!(m.curve_knot_times(1.0), vec![0.1234, 0.1235, 0.2, 0.8]);
+    assert_eq!(
+        m.curve_knot_times(1.0),
+        vec![0.1234, 0.1235, 0.2, 0.25, 0.8]
+    );
     wave5_credit(&mut m, vec![1.0, 2.0], vec![1_000.0, 2_000.0], 0.0);
     assert_eq!(m.survival_probability(1.0), 0.0);
     assert_eq!(m.survival_probability(2.0), 0.0);
@@ -8627,4 +8630,650 @@ fn w12_rolling_merton_kou_affine_delivery_and_market_tangents() {
     )
     .unwrap();
     assert_eq!(r.valuation.model_price, 0.0);
+}
+
+fn w13_rolling_config(subgrid: CbRollingSubgrid) -> CbRollingDeliveryPideConfig {
+    CbRollingDeliveryPideConfig {
+        positive_spot_bounds: (40.0, 160.0),
+        volatility_cap: 0.3,
+        subgrid,
+        pide: JumpAfvPideConfig {
+            afv: AfvPdeConfig {
+                spot_nodes: 7,
+                time_steps: 2,
+                smoothing_width: 0.0,
+                future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+                max_working_cells: 80_000_000,
+                ..Default::default()
+            },
+            max_legal_states: 4096,
+            max_jump_work: 2_000_000_000,
+            ..Default::default()
+        },
+    }
+}
+fn w13_model() -> EbTwoNameJumpModel {
+    EbTwoNameJumpModel {
+        intensities: EbMarkedIntensityCurve {
+            end_times: vec![1.0],
+            issuer_only: vec![0.2],
+            underlying_only: vec![0.1],
+            common: vec![0.05],
+        },
+        issuer_only_stock_loss: 0.0,
+        nondefault_jumps: None,
+        live_default: EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery: 0.4 },
+    }
+}
+fn w13_policy() -> EbTwoNameDeliveryPolicy {
+    EbTwoNameDeliveryPolicy {
+        issuer_default: EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { recovery: 0.0 },
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        adjust_elected_shares_for_corporate_actions: true,
+    }
+}
+fn w13_owners(alpha: f64, beta: f64) -> ResolvedConvertibleBond {
+    let mut s = spec(2);
+    s.issuer_calls.push(IssuerCallWindow {
+        start_date: valuation().add_days(1),
+        end_date: valuation().add_days(1),
+        price: 90.0,
+        notice_days: 0,
+        hard_protection_until: None,
+        clean_price: false,
+        call_waivers: vec![],
+        trigger: Some(TriggerRule {
+            threshold: alpha,
+            required_days: 1,
+            window_days: 1,
+            missing_policy: MissingObservationPolicy::CountAsNonQualifying,
+            direction: TriggerDirection::AtLeast,
+        }),
+    });
+    s.holder_puts.push(HolderPutWindow {
+        start_date: valuation().add_days(1),
+        end_date: valuation().add_days(1),
+        price: 105.0,
+        notice_days: 0,
+        clean_price: false,
+        trigger: Some(TriggerRule {
+            threshold: beta,
+            required_days: 1,
+            window_days: 1,
+            missing_policy: MissingObservationPolicy::CountAsNonQualifying,
+            direction: TriggerDirection::AtMost,
+        }),
+    });
+    resolve(s)
+}
+#[test]
+fn w13_rolling_lanes_are_independent_and_primal_preserving() {
+    use CbRollingDeliveryRiskParameter as R;
+    let cfg = w13_rolling_config(CbRollingSubgrid::CellAverage);
+    let clauses = DeliveryClauseConfig {
+        conversion_at_call_deadline: false,
+        ..Default::default()
+    };
+    let mut m = market(101.23, 0.1, 0.02, 0.01);
+    wave5_credit(&mut m, vec![1.0], vec![0.2], 0.4);
+    let policy = ConversionDeliveryPolicy {
+        default_settlement: PendingDefaultSettlement::Zero,
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    let c = w13_owners(1.03, 0.97);
+    let price =
+        |c: &ResolvedConvertibleBond, m: &ConvertibleMarketSnapshot, spreads, parameters: &[R]| {
+            price_cb_rolling_window_jump_delivery_with_tangents(
+                c,
+                m,
+                None,
+                &policy,
+                &clauses,
+                spreads,
+                &cfg,
+                &CbRollingDeliveryTangentRequest { parameters },
+            )
+            .unwrap()
+        };
+    let spreads = DeliverySpreads::default();
+    let base = price(&c, &m, spreads, &[]);
+    let parameters = [
+        R::Spot,
+        R::OwnerThresholdMultiplier(0),
+        R::OwnerThresholdMultiplier(1),
+        R::LiquidityOas,
+        R::Market(JumpRiskParameter::FlatVolatility),
+        R::Market(JumpRiskParameter::ParallelHazard),
+    ];
+    for lanes in [
+        parameters[1..3].to_vec(),
+        vec![R::Spot, R::LiquidityOas],
+        parameters.to_vec(),
+    ] {
+        let joint = price(&c, &m, spreads, &lanes);
+        assert!((joint.valuation.model_price - base.valuation.model_price).abs() < 1e-10);
+        for (lane, &p) in lanes.iter().enumerate() {
+            let single = price(&c, &m, spreads, &[p]);
+            assert_eq!(
+                joint.sensitivities[lane].status,
+                single.sensitivities[0].status
+            );
+            let ad = joint.sensitivities[lane].price.unwrap();
+            assert!((ad - single.sensitivities[0].price.unwrap()).abs() < 1e-9);
+            let h = 1e-5;
+            let bumped = |sign: f64| {
+                let mut m = m.clone();
+                let mut c = c.clone();
+                let mut s = spreads;
+                match p {
+                    R::Spot => {
+                        m.spot += sign * h;
+                        m.equity_surface.as_mut().unwrap().spot = m.spot;
+                    }
+                    R::OwnerThresholdMultiplier(0) => c = w13_owners(1.03 + sign * h, 0.97),
+                    R::OwnerThresholdMultiplier(1) => c = w13_owners(1.03, 0.97 + sign * h),
+                    R::LiquidityOas => s.liquidity_oas += sign * h,
+                    R::Market(JumpRiskParameter::FlatVolatility) => {
+                        m.equity_surface.as_mut().unwrap().flat_volatility += sign * h
+                    }
+                    R::Market(JumpRiskParameter::ParallelHazard) => {
+                        m.credit_curve.as_mut().unwrap().hazard_rates[0] += sign * h
+                    }
+                    _ => unreachable!(),
+                }
+                price(&c, &m, s, &[]).valuation.model_price
+            };
+            let fd = (bumped(1.0) - bumped(-1.0)) / (2.0 * h);
+            assert!((ad - fd).abs() < 3e-6, "{p:?} AD={ad} FD={fd}");
+        }
+    }
+}
+#[test]
+fn w13_short_rates_discount_knots_tiny_stock_and_recovery_domain() {
+    for r in [-0.03_f64, 0.03] {
+        let m = market(100.0, 0.0, r, 0.0);
+        for t in [0.0, 1e-16, 1e-14, 1e-12, 1e-10, 0.1] {
+            assert!(
+                (m.discount_view(CurveExtrapolation::FlatForward)
+                    .zero_rate(t)
+                    .unwrap()
+                    - r)
+                    .abs()
+                    < 3e-16
+            );
+            assert!(
+                (m.forward_view(CurveExtrapolation::FlatForward)
+                    .instantaneous_forward(0.0, t)
+                    .unwrap()
+                    - r)
+                    .abs()
+                    < 3e-16
+            );
+        }
+    }
+    let mut m = market(100.0, 0.0, 0.0, 0.0);
+    m.discount_curve = DiscountCurve::new(
+        valuation(),
+        vec![0.5, 1.0, 8.0],
+        vec![1.0, (-0.1_f64).exp(), (-1.5_f64).exp()],
+    );
+    for t in [0.5, 1.0, 8.0] {
+        assert!(
+            (m.forward_view(CurveExtrapolation::FlatForward)
+                .instantaneous_forward(t, t)
+                .unwrap()
+                - 0.2)
+                .abs()
+                < 1e-15
+        );
+    }
+    assert_eq!(m.curve_knot_times(1.0), vec![0.5]);
+    let n = EbTwoNamePideConfig {
+        spot_nodes: 9,
+        time_steps_per_year: 4,
+        ..Default::default()
+    };
+    let mut md = w13_model();
+    md.intensities.issuer_only = vec![0.4];
+    md.intensities.common = vec![0.0];
+    for ends in [vec![1.0], vec![0.5, 1.0]] {
+        md.intensities = EbMarkedIntensityCurve {
+            issuer_only: vec![0.4; ends.len()],
+            underlying_only: vec![0.0; ends.len()],
+            common: vec![0.0; ends.len()],
+            end_times: ends,
+        };
+        let p = price_eb_two_name_anchor_with_tangents(
+            &m,
+            &md,
+            EbTwoNameAnchor::CreditZeroCoupon {
+                name: EbCreditName::Issuer,
+                time: 1.0,
+                recovery: 1.0,
+            },
+            &n,
+            &EbTwoNameTangentRequest { parameters: &[] },
+        )
+        .unwrap();
+        assert!((p.dirty_value - 0.9292666355448839).abs() < 1e-14);
+    }
+    for recovery in [f64::NAN, -0.1, 1.1, 0.0, 0.4, 1.0] {
+        let p = price_eb_two_name_anchor_with_tangents(
+            &m,
+            &md,
+            EbTwoNameAnchor::CreditZeroCoupon {
+                name: EbCreditName::Issuer,
+                time: 0.0,
+                recovery,
+            },
+            &n,
+            &EbTwoNameTangentRequest {
+                parameters: &[
+                    EbTwoNameRiskParameter::ParallelRate,
+                    EbTwoNameRiskParameter::IssuerIntensityPillar(0),
+                ],
+            },
+        );
+        if (0.0..=1.0).contains(&recovery) {
+            let p = p.unwrap();
+            assert_eq!(p.dirty_value, 1.0);
+            assert!(p.sensitivities.iter().all(|s| s.price == Some(0.0)));
+        } else {
+            assert!(p.is_err());
+        }
+    }
+    for s in [1e-12, 1e-10, 1e-8, 1e-6] {
+        let m = market(s, 0.0, 0.01, 0.0);
+        let md = w13_model();
+        let p = price_eb_two_name_anchor_with_tangents(
+            &m,
+            &md,
+            EbTwoNameAnchor::EquityForward { time: 0.01 },
+            &n,
+            &EbTwoNameTangentRequest {
+                parameters: &[EbTwoNameRiskParameter::Spot],
+            },
+        )
+        .unwrap();
+        assert!(
+            (p.dirty_value / s - 1.0).abs() < 1e-10,
+            "S={s}: {}",
+            p.dirty_value
+        );
+        assert!((p.sensitivities[0].price.unwrap() - 1.0).abs() < 1e-10);
+    }
+}
+
+fn w13_collateral<'a>(levels: &'a [f64], dates: &'a [Date]) -> EbRollingCollateralTerms<'a> {
+    EbRollingCollateralTerms {
+        share_levels: levels,
+        initial_level: 0,
+        observation_dates: dates,
+        maintenance_rule: TriggerRule {
+            threshold: 0.8,
+            window_days: 1,
+            required_days: 1,
+            missing_policy: MissingObservationPolicy::CountAsNonQualifying,
+            direction: TriggerDirection::AtMost,
+        },
+        initial_maintenance_history: None,
+        restore_coverage: 1.0,
+        liquidation_haircut: 0.2,
+        pending_segregated_fraction: 0.4,
+        pending_unsecured_recovery: 0.3,
+        pending_fixed_cash_recovery: 0.4,
+    }
+}
+fn w13_pledge_config(subgrid: CbRollingSubgrid) -> EbRollingPledgePideConfig {
+    EbRollingPledgePideConfig {
+        rolling: w13_rolling_config(subgrid),
+        poisson_tail_tolerance: 1e-12,
+        max_uniformization_terms: 512,
+        max_collateral_states: 8,
+    }
+}
+#[test]
+fn w13_finite_collateral_enumeration_seed_and_capacity() {
+    let c = resolve(spec(2));
+    let m = market(100.0, 0.0, 0.0, 0.0);
+    let mut md = w13_model();
+    md.intensities.issuer_only[0] = 0.0;
+    md.intensities.underlying_only[0] = 0.0;
+    md.intensities.common[0] = 0.0;
+    let cfg = w13_pledge_config(CbRollingSubgrid::HardNodes);
+    let policy = w13_policy();
+    let dates = [valuation().add_days(1)];
+    for (levels, expected) in [
+        (vec![0.5], 64.0),
+        (vec![0.5, 1.5], 100.0),
+        (vec![0.0], 40.0),
+    ] {
+        let mut terms = w13_collateral(&levels, &dates);
+        let run = |terms: &EbRollingCollateralTerms<'_>| {
+            price_eb_rolling_window_pledge_delivery_with_tangents(
+                &c,
+                &m,
+                &md,
+                EbRollingPledgeClaim::LiveConvertible,
+                &policy,
+                terms,
+                &[],
+                &DeliveryClauseConfig::default(),
+                DeliverySpreads::default(),
+                &cfg,
+                &EbRollingPledgeTangentRequest { parameters: &[] },
+            )
+            .unwrap()
+        };
+        let p = run(&terms);
+        assert!(
+            (p.dirty_value - expected).abs() < 1e-9,
+            "{} != {expected}",
+            p.dirty_value
+        );
+        assert_eq!(p.collateral_states, levels.len());
+        assert!(p.max_transition_mass_error < 1e-12);
+        assert!(p.max_martingale_residual < 1e-10);
+        // Exhaust every seasoned two-observation history. A 2-of-3 breach
+        // at tomorrow's low close depends on both age positions, not hit count.
+        terms.maintenance_rule.window_days = 3;
+        terms.maintenance_rule.required_days = 2;
+        for mask in 0..8 {
+            let bits = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
+            let seeded = EbRollingCollateralTerms {
+                initial_maintenance_history: Some(&bits),
+                ..terms
+            };
+            let active = bits[1] || bits[2];
+            let p = run(&seeded);
+            let oracle = if active { expected } else { 100.0 };
+            assert!(
+                (p.dirty_value - oracle).abs() < 1e-9,
+                "history={bits:?}: {} != {oracle}",
+                p.dirty_value
+            );
+        }
+    }
+}
+#[test]
+fn w13_joint_collateral_cut_tangents_and_admission() {
+    use EbRollingPledgeRiskParameter as R;
+    let c = w13_owners(1.03, 0.97);
+    let m = market(100.0, 0.0, 0.0, 0.0);
+    let mut md = w13_model();
+    md.intensities.issuer_only[0] = 0.0;
+    md.intensities.underlying_only[0] = 0.0;
+    md.intensities.common[0] = 0.0;
+    let cfg = w13_pledge_config(CbRollingSubgrid::CellAverage);
+    let dates = [valuation().add_days(1)];
+    let levels = [0.9, 1.25];
+    let mut terms = w13_collateral(&levels, &dates);
+    terms.maintenance_rule.threshold = 0.74;
+    terms.restore_coverage = 1.05;
+    let policy = w13_policy();
+    let clauses = DeliveryClauseConfig {
+        conversion_at_call_deadline: false,
+        ..Default::default()
+    };
+    let run = |terms: &EbRollingCollateralTerms<'_>, lanes: &[R]| {
+        price_eb_rolling_window_pledge_delivery_with_tangents(
+            &c,
+            &m,
+            &md,
+            EbRollingPledgeClaim::LiveConvertible,
+            &policy,
+            terms,
+            &[],
+            &clauses,
+            DeliverySpreads::default(),
+            &cfg,
+            &EbRollingPledgeTangentRequest { parameters: lanes },
+        )
+    };
+    let lanes = [
+        R::MaintenanceThreshold,
+        R::RestoreCoverage,
+        R::Pledge(EbPledgeRiskParameter::LiquidationHaircut),
+        R::OwnerThresholdMultiplier(0),
+        R::OwnerThresholdMultiplier(1),
+    ];
+    let p = run(&terms, &lanes).unwrap();
+    let base = run(&terms, &[]).unwrap();
+    assert!((p.dirty_value - base.dirty_value).abs() < 1e-10);
+    for (i, param) in lanes[..3].iter().enumerate() {
+        let original = match param {
+            R::MaintenanceThreshold => terms.maintenance_rule.threshold,
+            R::RestoreCoverage => terms.restore_coverage,
+            _ => terms.liquidation_haircut,
+        };
+        let mut prices = vec![];
+        for sign in [-1.0, 1.0] {
+            match param {
+                R::MaintenanceThreshold => {
+                    terms.maintenance_rule.threshold = original + sign * 1e-6
+                }
+                R::RestoreCoverage => terms.restore_coverage = original + sign * 1e-6,
+                _ => terms.liquidation_haircut = original + sign * 1e-6,
+            };
+            prices.push(run(&terms, &[]).unwrap().dirty_value);
+        }
+        match param {
+            R::MaintenanceThreshold => terms.maintenance_rule.threshold = original,
+            R::RestoreCoverage => terms.restore_coverage = original,
+            _ => terms.liquidation_haircut = original,
+        };
+        let fd = (prices[1] - prices[0]) / 2e-6;
+        let ad = p.sensitivities[i].price.unwrap();
+        assert!((ad - fd).abs() < 2e-5, "{param:?}: {ad} != {fd}");
+    }
+    for bad in [
+        R::Pledge(EbPledgeRiskParameter::LiveCoverage),
+        R::Market(EbTwoNameRiskParameter::PendingCashRecovery),
+        R::Market(EbTwoNameRiskParameter::MertonMean),
+        R::Market(EbTwoNameRiskParameter::IssuerIntensityPillar(9)),
+    ] {
+        assert!(run(&terms, &[bad]).is_err());
+    }
+    // Coincident owner/restoration cuts retain different velocities rather than
+    // collapsing derivative identities with their equal primal positions.
+    terms.maintenance_rule.threshold = 0.76;
+    terms.restore_coverage = 1.03 * (1.0 - terms.liquidation_haircut) * levels[1];
+    let tie = run(
+        &terms,
+        &[R::RestoreCoverage, R::OwnerThresholdMultiplier(0)],
+    )
+    .unwrap();
+    assert!(tie.sensitivities.iter().any(|s| s.price.is_none()));
+}
+
+#[test]
+fn w13_frozen_collateral_split_ledger_all_name_states_and_risk_matrix() {
+    use EbRollingPledgeRiskParameter as R;
+    let mut raw = spec(8);
+    raw.corporate_actions = vec![
+        CorporateAction::BonusOrSplit {
+            effective_date: valuation(),
+            factor: 2.0,
+            source_id: "past-split".into(),
+        },
+        CorporateAction::BonusOrSplit {
+            effective_date: valuation().add_days(1),
+            factor: 3.0,
+            source_id: "future-split".into(),
+        },
+    ];
+    let c = resolve(raw);
+    let policy = w13_policy();
+    let mut md = w13_model();
+    md.intensities.issuer_only[0] = 0.0;
+    md.intensities.underlying_only[0] = 0.0;
+    md.intensities.common[0] = 0.0;
+    let frozen = ResolvedConversionDelivery {
+        election_date: valuation().add_days(-1),
+        settlement_date: valuation().add_days(2),
+        shares: 1.0,
+        fixed_cash: 5.0,
+        election_value_for_recovery: 205.0,
+    };
+    let levels = [0.5, 1.5];
+    let mut terms = w13_collateral(&levels, &[]);
+    terms.pending_segregated_fraction = 0.99;
+    let cfg = w13_pledge_config(CbRollingSubgrid::HardNodes);
+    let clauses = DeliveryClauseConfig::default();
+    for (state, expected) in [
+        (EbNameState::BothAlive, 205.0),
+        (EbNameState::IssuerDefaulted, 80.0),
+        (EbNameState::UnderlyingDefaulted, 5.0),
+        (EbNameState::BothDefaulted, 0.0),
+    ] {
+        let mut m = market(100.0, 0.0, 0.0, 0.0);
+        if matches!(
+            state,
+            EbNameState::UnderlyingDefaulted | EbNameState::BothDefaulted
+        ) {
+            m.spot = 0.0;
+            m.equity_surface.as_mut().unwrap().spot = 0.0;
+        }
+        let claim = EbRollingPledgeClaim::FrozenDelivery {
+            delivery: &frozen,
+            state,
+            segregated_shares_at_election: 0.4,
+        };
+        let run = |parameters: &[R]| {
+            price_eb_rolling_window_pledge_delivery_with_tangents(
+                &c,
+                &m,
+                &md,
+                claim,
+                &policy,
+                &terms,
+                &[],
+                &clauses,
+                DeliverySpreads::default(),
+                &cfg,
+                &EbRollingPledgeTangentRequest { parameters },
+            )
+        };
+        let p = run(&[
+            R::Pledge(EbPledgeRiskParameter::PendingUnsecuredRecovery),
+            R::Pledge(EbPledgeRiskParameter::PendingFixedCashRecovery),
+        ])
+        .unwrap();
+        assert!(
+            (p.dirty_value - expected).abs() < 1e-9,
+            "{state:?}: {} != {expected}",
+            p.dirty_value
+        );
+        for bad in [
+            R::Pledge(EbPledgeRiskParameter::LiveCoverage),
+            R::Pledge(EbPledgeRiskParameter::LiquidationHaircut),
+            R::Pledge(EbPledgeRiskParameter::PendingSegregatedFraction),
+            R::OwnerThresholdMultiplier(0),
+            R::MaintenanceThreshold,
+            R::RestoreCoverage,
+            R::Market(EbTwoNameRiskParameter::PendingCashRecovery),
+            R::Market(EbTwoNameRiskParameter::LiveCashRecovery),
+            R::Market(EbTwoNameRiskParameter::KouUpProbability),
+        ] {
+            assert!(run(&[bad]).is_err(), "{bad:?}");
+        }
+        // Legacy pledge transport is an independent public reduction with the
+        // historical fraction, not today's 99% election policy.
+        let legacy = EbPledgeCloseoutTerms {
+            live_coverage: 0.5,
+            liquidation_haircut: 0.2,
+            pending_segregated_fraction: 0.4,
+            pending_unsecured_recovery: 0.3,
+            pending_fixed_cash_recovery: 0.4,
+        };
+        let old = price_eb_two_name_pledged_delivery_with_tangents(
+            &c,
+            &m,
+            &md,
+            EbTwoNameClaim::FrozenDelivery {
+                delivery: &frozen,
+                state,
+            },
+            &policy,
+            &legacy,
+            &clauses,
+            DeliverySpreads::default(),
+            &EbTwoNamePideConfig {
+                spot_nodes: 9,
+                time_steps_per_year: 4,
+                ..Default::default()
+            },
+            &EbTwoNameTangentRequest { parameters: &[] },
+            &[],
+        )
+        .unwrap();
+        assert!((p.dirty_value - old.pricing.dirty_value).abs() < 1e-9);
+    }
+}
+#[test]
+fn w13_rolling_pledge_reduces_to_one_name_rolling_delivery() {
+    let c = w13_owners(1.03, 0.97);
+    let mut m = market(101.23, 0.1, 0.02, 0.01);
+    let mut md = w13_model();
+    md.issuer_only_stock_loss = 1.0;
+    md.intensities.underlying_only[0] = 0.0;
+    md.intensities.common[0] = 0.0;
+    let cfg = w13_pledge_config(CbRollingSubgrid::CellAverage);
+    let terms = w13_collateral(&[0.0], &[]);
+    let clauses = DeliveryClauseConfig {
+        conversion_at_call_deadline: false,
+        ..Default::default()
+    };
+    let risk = [
+        EbRollingPledgeRiskParameter::Market(EbTwoNameRiskParameter::Spot),
+        EbRollingPledgeRiskParameter::OwnerThresholdMultiplier(0),
+        EbRollingPledgeRiskParameter::OwnerThresholdMultiplier(1),
+    ];
+    let new = price_eb_rolling_window_pledge_delivery_with_tangents(
+        &c,
+        &m,
+        &md,
+        EbRollingPledgeClaim::LiveConvertible,
+        &w13_policy(),
+        &terms,
+        &[],
+        &clauses,
+        DeliverySpreads::default(),
+        &cfg,
+        &EbRollingPledgeTangentRequest { parameters: &risk },
+    )
+    .unwrap();
+    wave5_credit(&mut m, vec![1.0], vec![0.2], 0.4);
+    let policy = ConversionDeliveryPolicy {
+        default_settlement: PendingDefaultSettlement::Zero,
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    let old = price_cb_rolling_window_jump_delivery_with_tangents(
+        &c,
+        &m,
+        None,
+        &policy,
+        &clauses,
+        DeliverySpreads::default(),
+        &cfg.rolling,
+        &CbRollingDeliveryTangentRequest {
+            parameters: &[
+                CbRollingDeliveryRiskParameter::Spot,
+                CbRollingDeliveryRiskParameter::OwnerThresholdMultiplier(0),
+                CbRollingDeliveryRiskParameter::OwnerThresholdMultiplier(1),
+            ],
+        },
+    )
+    .unwrap();
+    assert!(
+        (new.dirty_value - old.valuation.model_price).abs() < 1e-9,
+        "{} != {}",
+        new.dirty_value,
+        old.valuation.model_price
+    );
+    for (x, y) in new.sensitivities.iter().zip(&old.sensitivities) {
+        assert!((x.price.unwrap() - y.price.unwrap()).abs() < 1e-8);
+    }
 }

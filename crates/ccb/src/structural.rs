@@ -7898,10 +7898,17 @@ fn eb10_validate(
     }
     Ok(())
 }
+/// Exact registry overlay shared by V10 and V13; title and cash remain separate.
+#[derive(Clone, Debug, Default)]
+pub struct EbJudicialRegistryCoreV13 {
+    pub orders: Vec<EbJudicialOrderV10>,
+    pub activations: Vec<EbOrderActivationV10>,
+    pub last_processed: Option<InstitutionalInstant>,
+}
 fn eb10_expiry(
     rule: &EbFreezeExpiryV10,
     at: &InstitutionalInstant,
-    cfg: &EbJudicialFreezeRolloverGameConfigV10,
+    rows: &[EbActivationExpiryRowV10],
 ) -> Result<(Option<Date>, Option<InstitutionalInstant>), CbPricingError> {
     let clocks = match rule {
         EbFreezeExpiryV10::Never => (None, None),
@@ -7910,8 +7917,7 @@ fn eb10_expiry(
             registry_release_at,
         } => (Some(*legal_through), Some(registry_release_at.clone())),
         EbFreezeExpiryV10::ActivationRelative { rule_id } => {
-            let rows = cfg
-                .activation_expiry_table
+            let rows = rows
                 .iter()
                 .filter(|r| r.rule_id == *rule_id && r.activated_at == *at)
                 .collect::<Vec<_>>();
@@ -7936,10 +7942,10 @@ fn eb10_expiry(
     }
     Ok(clocks)
 }
-fn eb10_promote(
-    s: &mut EbJudicialFreezeRolloverStateV10,
+fn eb13_promote(
+    s: &mut EbJudicialRegistryCoreV13,
     at: &InstitutionalInstant,
-    cfg: &EbJudicialFreezeRolloverGameConfigV10,
+    rows: &[EbActivationExpiryRowV10],
 ) -> Result<(), CbPricingError> {
     let mut waiting = s
         .activations
@@ -7999,7 +8005,7 @@ fn eb10_promote(
             });
         }
         if !free.is_empty() {
-            let (legal, release) = eb10_expiry(&o.expiry, at, cfg)?;
+            let (legal, release) = eb10_expiry(&o.expiry, at, rows)?;
             for p in free {
                 s.activations.push(EbOrderActivationV10 {
                     order_id: a.order_id.clone(),
@@ -8012,6 +8018,220 @@ fn eb10_promote(
             }
         }
     }
+    Ok(())
+}
+fn eb13_validate_issue(
+    s: &EbJudicialRegistryCoreV13,
+    at: &InstitutionalInstant,
+    physical: &[EbPropertyIntervalV10],
+    claims: &BTreeSet<String>,
+    o: &EbJudicialOrderV10,
+) -> Result<(), CbPricingError> {
+    if o.registered_at != *at
+        || s.orders.iter().any(|x| x.order_id == o.order_id)
+        || !claims.contains(&o.claim_id)
+        || o.requested_shares == 0
+        || o.requested_shares > eb10_count(&o.scope)?
+    {
+        return Err(invalid("unknown/duplicate/misdated judicial registration"));
+    }
+    eb10_disjoint(&o.scope)?;
+    for p in &o.scope {
+        let covered = physical
+            .iter()
+            .filter(|x| eb10_overlap(x, p))
+            .cloned()
+            .map(|x| EbPropertyIntervalV10 {
+                start: x.start.max(p.start),
+                end: x.end.min(p.end),
+                lot_id: x.lot_id,
+            })
+            .collect::<Vec<_>>();
+        if eb10_count(&covered)? != eb10_quantity(p)? {
+            return Err(invalid("order scope exceeds surviving property"));
+        }
+    }
+    Ok(())
+}
+pub(crate) fn advance_eb_judicial_registry_core_v13(
+    input: &EbJudicialRegistryCoreV13,
+    at: &InstitutionalInstant,
+    rows: &[EbActivationExpiryRowV10],
+    physical: &[EbPropertyIntervalV10],
+    claims: &BTreeSet<String>,
+    events: &[EbJudicialLegalEventV10],
+    expire: bool,
+) -> Result<EbJudicialRegistryCoreV13, CbPricingError> {
+    let mut state = input.clone();
+    let s = &mut state;
+    if expire {
+        s.activations
+            .retain(|a| a.registry_release_at.as_ref().is_none_or(|d| d > at));
+        eb13_promote(s, at, rows)?;
+    }
+    for event in events {
+        match event {
+            EbJudicialLegalEventV10::Issue(o) => {
+                eb13_validate_issue(s, at, physical, claims, o)?;
+                let scope = if matches!(o.initial_status, EbOrderStatusV10::Waiting { .. }) {
+                    o.scope.clone()
+                } else {
+                    eb10_take(&o.scope, o.requested_shares)?
+                };
+                let (legal, release) =
+                    if matches!(o.initial_status, EbOrderStatusV10::Waiting { .. }) {
+                        (None, None)
+                    } else {
+                        eb10_expiry(&o.expiry, at, rows)?
+                    };
+                for p in scope {
+                    if matches!(o.initial_status, EbOrderStatusV10::EffectiveFreeze)
+                        && s.activations.iter().any(|a| {
+                            matches!(a.status, EbOrderStatusV10::EffectiveFreeze)
+                                && eb10_overlap(&a.property, &p)
+                        })
+                    {
+                        return Err(invalid("competing effective freeze registration"));
+                    }
+                    s.activations.push(EbOrderActivationV10 {
+                        order_id: o.order_id.clone(),
+                        property: p,
+                        status: o.initial_status.clone(),
+                        activated_at: (!matches!(
+                            o.initial_status,
+                            EbOrderStatusV10::Waiting { .. }
+                        ))
+                        .then(|| at.clone()),
+                        legal_through: legal,
+                        registry_release_at: release.clone(),
+                    });
+                }
+                s.orders.push(o.clone());
+            }
+            EbJudicialLegalEventV10::Release { order_id, scope } => {
+                eb10_disjoint(scope)?;
+                let existing = s
+                    .activations
+                    .iter()
+                    .filter(|a| a.order_id == *order_id)
+                    .map(|a| a.property.clone())
+                    .collect::<Vec<_>>();
+                if scope.is_empty() || eb10_count(&eb10_subtract(scope, &existing))? > 0 {
+                    return Err(invalid("release names unknown live order scope"));
+                }
+                let mut fragments = vec![];
+                for a in std::mem::take(&mut s.activations) {
+                    if a.order_id == *order_id {
+                        for p in eb10_subtract(std::slice::from_ref(&a.property), scope) {
+                            fragments.push(EbOrderActivationV10 {
+                                property: p,
+                                ..a.clone()
+                            });
+                        }
+                    } else {
+                        fragments.push(a);
+                    }
+                }
+                s.activations = fragments;
+            }
+            EbJudicialLegalEventV10::Renew {
+                order_id,
+                scope,
+                registered_at,
+                expiry,
+            } => {
+                if registered_at != at {
+                    return Err(CbPricingError::UnsupportedClause(
+                        "retrospective renewal requires replay from its registration instant"
+                            .into(),
+                    ));
+                }
+                eb10_disjoint(scope)?;
+                let live = s
+                    .activations
+                    .iter()
+                    .filter(|a| {
+                        a.order_id == *order_id
+                            && !matches!(a.status, EbOrderStatusV10::Waiting { .. })
+                    })
+                    .map(|a| a.property.clone())
+                    .collect::<Vec<_>>();
+                if scope.is_empty() || eb10_count(&eb10_subtract(scope, &live))? > 0 {
+                    return Err(invalid("renewal cannot resurrect released/unknown scope"));
+                }
+                let (legal, release) = eb10_expiry(expiry, registered_at, rows)?;
+                let mut fragments = vec![];
+                for a in std::mem::take(&mut s.activations) {
+                    if a.order_id != *order_id {
+                        fragments.push(a);
+                        continue;
+                    }
+                    for p in eb10_subtract(std::slice::from_ref(&a.property), scope) {
+                        fragments.push(EbOrderActivationV10 {
+                            property: p,
+                            ..a.clone()
+                        });
+                    }
+                    for p in scope.iter().filter(|p| eb10_overlap(p, &a.property)) {
+                        if a.legal_through.is_some_and(|d| registered_at.date > d)
+                            || a.registry_release_at
+                                .as_ref()
+                                .is_some_and(|d| registered_at >= d)
+                        {
+                            return Err(invalid("renewal registered after legal cutoff"));
+                        }
+                        fragments.push(EbOrderActivationV10 {
+                            property: EbPropertyIntervalV10 {
+                                lot_id: p.lot_id.clone(),
+                                start: p.start.max(a.property.start),
+                                end: p.end.min(a.property.end),
+                            },
+                            legal_through: legal,
+                            registry_release_at: release.clone(),
+                            ..a.clone()
+                        });
+                    }
+                }
+                s.activations = fragments;
+            }
+            _ => {
+                return Err(invalid(
+                    "cash/disposition event requires its settlement wrapper",
+                ));
+            }
+        }
+    }
+    if events.is_empty() && !expire {
+        eb13_promote(s, at, rows)?;
+    }
+    s.last_processed = Some(at.clone());
+    Ok(state)
+}
+fn eb10_registry(
+    s: &mut EbJudicialFreezeRolloverStateV10,
+    at: &InstitutionalInstant,
+    cfg: &EbJudicialFreezeRolloverGameConfigV10,
+    events: &[EbJudicialLegalEventV10],
+    expire: bool,
+) -> Result<(), CbPricingError> {
+    let core = EbJudicialRegistryCoreV13 {
+        orders: s.orders.clone(),
+        activations: s.activations.clone(),
+        last_processed: None,
+    };
+    let physical = s.slices.iter().map(eb10_property).collect::<Vec<_>>();
+    let claims = s.court_claims.keys().cloned().collect();
+    let core = advance_eb_judicial_registry_core_v13(
+        &core,
+        at,
+        &cfg.activation_expiry_table,
+        &physical,
+        &claims,
+        events,
+        expire,
+    )?;
+    s.orders = core.orders;
+    s.activations = core.activations;
     Ok(())
 }
 fn eb10_rule(
@@ -8224,10 +8444,17 @@ fn eb10_disposal_authority(
     rule: Option<&EbControlledProceedsRuleV10>,
     at: &InstitutionalInstant,
 ) -> Result<(), CbPricingError> {
+    eb13_disposal_authority(&s.activations, property, rule, at)
+}
+fn eb13_disposal_authority(
+    activations: &[EbOrderActivationV10],
+    property: &[EbPropertyIntervalV10],
+    rule: Option<&EbControlledProceedsRuleV10>,
+    at: &InstitutionalInstant,
+) -> Result<(), CbPricingError> {
     for p in property {
         if let Some(r) = rule {
-            let active = s
-                .activations
+            let active = activations
                 .iter()
                 .filter(|a| {
                     a.order_id == r.controlling_order_id
@@ -8241,7 +8468,7 @@ fn eb10_disposal_authority(
             {
                 return Err(inst_action("stale disposal controller or scope"));
             }
-        } else if s.activations.iter().any(|a| eb10_overlap(&a.property, p)) {
+        } else if activations.iter().any(|a| eb10_overlap(&a.property, p)) {
             return Err(inst_action("court has not authorized disposal scope"));
         }
     }
@@ -8257,162 +8484,35 @@ fn eb10_legal(
     let at = &node.at;
     let mut retired = 0;
     // Registry effects precede new applications at the supplied instant.
-    s.activations
-        .retain(|a| a.registry_release_at.as_ref().is_none_or(|d| d > at));
-    eb10_promote(s, at, cfg)?;
+    eb10_registry(s, at, cfg, &[], true)?;
     eb10_clip_permissions(s, at);
     for event in &node.legal_events {
         match event {
             EbJudicialLegalEventV10::Issue(o) => {
-                if o.registered_at != *at
-                    || s.orders.iter().any(|x| x.order_id == o.order_id)
-                    || !s.court_claims.contains_key(&o.claim_id)
-                    || o.requested_shares == 0
-                    || o.requested_shares > eb10_count(&o.scope)?
-                {
-                    return Err(invalid("unknown/duplicate/misdated judicial registration"));
-                }
-                eb10_disjoint(&o.scope)?;
-                for p in &o.scope {
-                    let covered = s
-                        .slices
-                        .iter()
-                        .map(eb10_property)
-                        .filter(|x| eb10_overlap(x, p))
-                        .map(|x| EbPropertyIntervalV10 {
-                            start: x.start.max(p.start),
-                            end: x.end.min(p.end),
-                            lot_id: x.lot_id,
-                        })
-                        .collect::<Vec<_>>();
-                    if eb10_count(&covered)? != eb10_quantity(p)? {
-                        return Err(invalid("order scope exceeds surviving property"));
-                    }
-                }
-                eb10_partition(s, &o.scope, cfg.base.max_slices)?;
-                let scope = if matches!(o.initial_status, EbOrderStatusV10::Waiting { .. }) {
-                    o.scope.clone()
-                } else {
-                    eb10_take(&o.scope, o.requested_shares)?
+                let core = EbJudicialRegistryCoreV13 {
+                    orders: s.orders.clone(),
+                    activations: s.activations.clone(),
+                    last_processed: None,
                 };
-                let (legal, release) =
-                    if matches!(o.initial_status, EbOrderStatusV10::Waiting { .. }) {
-                        (None, None)
-                    } else {
-                        eb10_expiry(&o.expiry, at, cfg)?
-                    };
-                for p in scope {
-                    if matches!(o.initial_status, EbOrderStatusV10::EffectiveFreeze)
-                        && s.activations.iter().any(|a| {
-                            matches!(a.status, EbOrderStatusV10::EffectiveFreeze)
-                                && eb10_overlap(&a.property, &p)
-                        })
-                    {
-                        return Err(invalid("competing effective freeze registration"));
-                    }
-                    s.activations.push(EbOrderActivationV10 {
-                        order_id: o.order_id.clone(),
-                        property: p,
-                        status: o.initial_status.clone(),
-                        activated_at: (!matches!(
-                            o.initial_status,
-                            EbOrderStatusV10::Waiting { .. }
-                        ))
-                        .then(|| at.clone()),
-                        legal_through: legal,
-                        registry_release_at: release.clone(),
-                    });
-                }
-                s.orders.push(o.clone());
+                eb13_validate_issue(
+                    &core,
+                    at,
+                    &s.slices.iter().map(eb10_property).collect::<Vec<_>>(),
+                    &s.court_claims.keys().cloned().collect(),
+                    o,
+                )?;
+                // Preserve the original partition-before-activation error ordering.
+                eb10_partition(s, &o.scope, cfg.base.max_slices)?;
+                eb10_registry(s, at, cfg, std::slice::from_ref(event), false)?;
                 eb10_validate(s, cfg)?;
             }
-            EbJudicialLegalEventV10::Release { order_id, scope } => {
-                eb10_disjoint(scope)?;
-                let existing = s
-                    .activations
-                    .iter()
-                    .filter(|a| a.order_id == *order_id)
-                    .map(|a| a.property.clone())
-                    .collect::<Vec<_>>();
-                if scope.is_empty() || eb10_count(&eb10_subtract(scope, &existing))? > 0 {
-                    return Err(invalid("release names unknown live order scope"));
-                }
-                let mut fragments = vec![];
-                for a in std::mem::take(&mut s.activations) {
-                    if a.order_id == *order_id {
-                        for p in eb10_subtract(std::slice::from_ref(&a.property), scope) {
-                            fragments.push(EbOrderActivationV10 {
-                                property: p,
-                                ..a.clone()
-                            });
-                        }
-                    } else {
-                        fragments.push(a);
-                    }
-                }
-                s.activations = fragments;
+            EbJudicialLegalEventV10::Release { scope, .. } => {
+                eb10_registry(s, at, cfg, std::slice::from_ref(event), false)?;
                 eb10_clip_permissions(s, at);
                 eb10_partition(s, scope, cfg.base.max_slices)?;
             }
-            EbJudicialLegalEventV10::Renew {
-                order_id,
-                scope,
-                registered_at,
-                expiry,
-            } => {
-                if registered_at != at {
-                    return Err(CbPricingError::UnsupportedClause(
-                        "retrospective renewal requires replay from its registration instant"
-                            .into(),
-                    ));
-                }
-                eb10_disjoint(scope)?;
-                let live = s
-                    .activations
-                    .iter()
-                    .filter(|a| {
-                        a.order_id == *order_id
-                            && !matches!(a.status, EbOrderStatusV10::Waiting { .. })
-                    })
-                    .map(|a| a.property.clone())
-                    .collect::<Vec<_>>();
-                if scope.is_empty() || eb10_count(&eb10_subtract(scope, &live))? > 0 {
-                    return Err(invalid("renewal cannot resurrect released/unknown scope"));
-                }
-                let (legal, release) = eb10_expiry(expiry, registered_at, cfg)?;
-                let mut fragments = vec![];
-                for a in std::mem::take(&mut s.activations) {
-                    if a.order_id != *order_id {
-                        fragments.push(a);
-                        continue;
-                    }
-                    for p in eb10_subtract(std::slice::from_ref(&a.property), scope) {
-                        fragments.push(EbOrderActivationV10 {
-                            property: p,
-                            ..a.clone()
-                        });
-                    }
-                    for p in scope.iter().filter(|p| eb10_overlap(p, &a.property)) {
-                        if a.legal_through.is_some_and(|d| registered_at.date > d)
-                            || a.registry_release_at
-                                .as_ref()
-                                .is_some_and(|d| registered_at >= d)
-                        {
-                            return Err(invalid("renewal registered after legal cutoff"));
-                        }
-                        fragments.push(EbOrderActivationV10 {
-                            property: EbPropertyIntervalV10 {
-                                lot_id: p.lot_id.clone(),
-                                start: p.start.max(a.property.start),
-                                end: p.end.min(a.property.end),
-                            },
-                            legal_through: legal,
-                            registry_release_at: release.clone(),
-                            ..a.clone()
-                        });
-                    }
-                }
-                s.activations = fragments;
+            EbJudicialLegalEventV10::Renew { .. } => {
+                eb10_registry(s, at, cfg, std::slice::from_ref(event), false)?;
             }
             EbJudicialLegalEventV10::AuthorizeDisposal(rule) => {
                 eb10_rule(s, rule)?;
@@ -8452,7 +8552,7 @@ fn eb10_legal(
             }
         }
     }
-    eb10_promote(s, at, cfg)?;
+    eb10_registry(s, at, cfg, &[], false)?;
     eb10_clip_permissions(s, at);
     Ok(retired)
 }
@@ -11653,3 +11753,6 @@ pub fn verify_cb_eb_reorganization_deviation_v11(
 
 mod reorg_execution_v12;
 pub use reorg_execution_v12::*;
+
+mod eb_trust_margin_v13;
+pub use eb_trust_margin_v13::*;

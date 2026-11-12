@@ -31,6 +31,14 @@ pub trait Real:
 {
     fn from_f64(v: f64) -> Self;
     fn val(self) -> f64;
+    /// Forward scalars override this to inspect every stored derivative lane.
+    /// For reverse scalars the default checks only the stored primal.
+    fn all_lanes_finite(&self) -> bool {
+        self.val().is_finite()
+    }
+    fn has_nonzero_derivative_lanes(&self) -> bool {
+        false
+    }
     fn to_f64(self) -> f64 {
         self.val()
     }
@@ -44,6 +52,29 @@ pub trait Real:
     fn sqrt(self) -> Self;
     fn exp(self) -> Self;
     fn ln(self) -> Self;
+    fn exp_m1(self) -> Self {
+        if self.val().abs() <= 1e-3 {
+            // x * (1 + x/2! + ... + x^15/16!), including the zero jet.
+            let mut p = Self::one();
+            for k in (2..=16).rev() {
+                p = Self::one() + self * p / k as f64;
+            }
+            self * p
+        } else {
+            self.exp() - Self::one()
+        }
+    }
+    fn ln_1p(self) -> Self {
+        if self.val().abs() <= 1e-3 {
+            let mut p = Self::from_f64(-1.0 / 16.0);
+            for k in (1..16).rev() {
+                p = self * p + if k % 2 == 0 { -1.0 } else { 1.0 } / k as f64;
+            }
+            self * p
+        } else {
+            (Self::one() + self).ln()
+        }
+    }
     fn sin(self) -> Self;
     fn cos(self) -> Self;
     fn tan(self) -> Self;
@@ -160,6 +191,12 @@ impl Real for f64 {
     }
     fn ln(self) -> Self {
         self.ln()
+    }
+    fn exp_m1(self) -> Self {
+        self.exp_m1()
+    }
+    fn ln_1p(self) -> Self {
+        self.ln_1p()
     }
     fn sin(self) -> Self {
         self.sin()

@@ -204,6 +204,11 @@ pub enum CbCliffActionV12 {
         units: u64,
     },
     SubmitOrder(CbCliffOrderV12),
+    BuyToReturnLoan {
+        loan_id: String,
+        quote_id: String,
+        shares: u64,
+    },
     CancelOrder {
         order_id: String,
     },
@@ -484,7 +489,50 @@ fn residuals(s: &CbCliffStateV12) -> Result<(i128, i128, i128), CbPricingError> 
     })?;
     Ok((title, bonds, loans))
 }
-fn check(cfg: &CbCliffConfigV12, s: &CbCliffStateV12) -> Result<(), CbPricingError> {
+fn conversion_clocks<'a>(
+    c: &ResolvedConvertibleBond,
+    cfg: &'a CbCliffConfigV12,
+    accepted: &CbCliffInstantV12,
+) -> Result<&'a (CbCliffInstantV12, CbCliffInstantV12, CbCliffInstantV12), CbPricingError> {
+    let clocks = cfg
+        .conversion_clocks
+        .get(accepted)
+        .ok_or_else(|| invalid("missing resolved conversion clocks"))?;
+    let (reg, sale, ret) = clocks;
+    for at in [accepted, reg, sale, ret] {
+        instant(at)?;
+    }
+    if accepted > &cfg.schedule.last_conversion_at
+        || !c.conversion_is_available(accepted.date)
+        || !c.calendar.is_business_day(accepted.date)?
+        || reg < accepted
+        || reg.date
+            < c.calendar
+                .advance_business_days(accepted.date, c.effective_conversion_settlement_lag()?)?
+        || sale < reg
+        || ret < reg
+        || sale.date < c.calendar.advance_business_days(accepted.date, 1)?
+        || ret.date < c.calendar.advance_business_days(accepted.date, 1)?
+        || !c.calendar.is_business_day(reg.date)?
+        || !c.calendar.is_business_day(sale.date)?
+        || !c.calendar.is_business_day(ret.date)?
+    {
+        return Err(invalid("conversion violates resolved registration/T+1"));
+    }
+    Ok(clocks)
+}
+fn lunch(c: &ResolvedConvertibleBond, minute: u16) -> bool {
+    c.calendar
+        .session
+        .lunch_start_minute
+        .zip(c.calendar.session.lunch_end_minute)
+        .is_some_and(|(start, end)| (start..end).contains(&minute))
+}
+fn check(
+    c: &ResolvedConvertibleBond,
+    cfg: &CbCliffConfigV12,
+    s: &CbCliffStateV12,
+) -> Result<(), CbPricingError> {
     if s.issued_bond_units != cfg.initial.issued_bond_units
         || s.original_shares != cfg.initial.original_shares
     {
@@ -566,9 +614,17 @@ fn check(cfg: &CbCliffConfigV12, s: &CbCliffStateV12) -> Result<(), CbPricingErr
             return Err(invalid("ambiguous passive/strategic ownership"));
         }
     }
-    for c in &s.conversions {
-        if c.principal_fen.checked()?
-            != cfg.principal_per_unit_fen.times(&q(u128::from(c.units)))?
+    for pending in &s.conversions {
+        conversion_clocks(c, cfg, &pending.accepted_at)?;
+        let c = pending;
+        if cfg.conversion_clocks.get(&c.accepted_at)
+            != Some(&(
+                c.registration_at.clone(),
+                c.sale_eligible_at.clone(),
+                c.return_eligible_at.clone(),
+            ))
+            || c.principal_fen.checked()?
+                != cfg.principal_per_unit_fen.times(&q(u128::from(c.units)))?
             || c.strike_fen.checked()? != cfg.strike_fen.checked()?
             || c.shares
                 != u64::try_from(div(&c.principal_fen, &c.strike_fen)?.floor()?)
@@ -912,6 +968,7 @@ fn price_check(
     )
 }
 fn halt(
+    c: &ResolvedConvertibleBond,
     cfg: &CbCliffConfigV12,
     s: &mut CbCliffStateV12,
     n: &CbCliffNodeV12,
@@ -957,7 +1014,11 @@ fn halt(
                 ..n.at.clone()
             }
         };
-        if resume <= n.at || resume.date != n.at.date || resume.minute > 897 {
+        if resume <= n.at
+            || resume.date != n.at.date
+            || resume.minute > 897
+            || lunch(c, resume.minute)
+        {
             return Err(invalid("invalid announced halt resumption"));
         }
         s.halt.stopped_at = Some(n.at.clone());
@@ -967,7 +1028,9 @@ fn halt(
     }
     Ok(())
 }
+#[allow(clippy::too_many_arguments)]
 fn fill(
+    c: &ResolvedConvertibleBond,
     cfg: &CbCliffConfigV12,
     s: &mut CbCliffStateV12,
     n: &CbCliffNodeV12,
@@ -1003,7 +1066,9 @@ fn fill(
             CbCliffPhaseV12::Continuous => {
                 (570..=690).contains(&n.at.minute) || (780..897).contains(&n.at.minute)
             }
-            CbCliffPhaseV12::ResumptionAuction => (570..=900).contains(&n.at.minute),
+            CbCliffPhaseV12::ResumptionAuction => {
+                (570..=900).contains(&n.at.minute) && !lunch(c, n.at.minute)
+            }
             CbCliffPhaseV12::ClosingAuction => (897..=900).contains(&n.at.minute),
             CbCliffPhaseV12::PostCloseSettlement => (905..=930).contains(&n.at.minute),
             _ => false,
@@ -1062,7 +1127,7 @@ fn fill(
         s.active_units.insert(seller.clone(), held - units);
         let b = s.active_units.entry(buyer.clone()).or_default();
         *b = b.checked_add(units).ok_or_else(v11_numeric)?;
-        halt(cfg, s, n, &quote.price_fen)?;
+        halt(c, cfg, s, n, &quote.price_fen)?;
     } else {
         title(s, seller, buyer, units, &n.at, false, false)?;
         if let Some(l) = s
@@ -1168,8 +1233,14 @@ fn enter(
     input: &CbCliffStateV12,
     n: &CbCliffNodeV12,
 ) -> Result<CbCliffStateV12, CbPricingError> {
-    check(cfg, input)?;
+    check(c, cfg, input)?;
     node_check(cfg, n)?;
+    if n.announced_resume_at
+        .as_ref()
+        .is_some_and(|t| lunch(c, t.minute))
+    {
+        return Err(invalid("resumption inside resolved lunch break"));
+    }
     if input.last_at.as_ref().is_some_and(|t| t >= &n.at)
         || n.at.date < c.valuation_date
         || ((n.cash_open
@@ -1278,6 +1349,15 @@ fn return_loan(
     i: usize,
     shares: u64,
 ) -> Result<(), CbPricingError> {
+    return_loan_release(s, n, i, shares, None)
+}
+fn return_loan_release(
+    s: &mut CbCliffStateV12,
+    n: &CbCliffNodeV12,
+    i: usize,
+    shares: u64,
+    proceeds_release: Option<ExactRatio>,
+) -> Result<(), CbPricingError> {
     let l = s.loans[i].clone();
     let left = l.shares - l.returned;
     if !n.securities_open
@@ -1290,7 +1370,7 @@ fn return_loan(
     }
     title(s, &l.borrower, &l.lender, shares, &n.at, true, true)?;
     let f = ExactRatio::new(u128::from(shares), u128::from(left))?;
-    let r = l.restricted_proceeds_fen.times(&f)?;
+    let r = proceeds_release.unwrap_or(l.restricted_proceeds_fen.times(&f)?);
     let m = l.margin_fen.times(&f)?;
     let a = s.cash.get_mut(&l.borrower).expect("validated borrower");
     a.restricted = a.restricted.minus(&r)?;
@@ -1335,7 +1415,7 @@ fn act(
     match action {
         CbCliffActionV12::Wait => {}
         CbCliffActionV12::HitQuote { quote_id, units } => {
-            fill(cfg, s, n, a, quote_id, *units, false)?
+            fill(c, cfg, s, n, a, quote_id, *units, false)?
         }
         CbCliffActionV12::SubmitOrder(o) => {
             if &o.actor != a
@@ -1355,14 +1435,83 @@ fn act(
                 return Err(inst_action("IOC side/asset mismatch"));
             }
             price_check(cfg, s, n, &o.limit_price_fen, o.bond)?;
-            let cmp = v11_ratio_cmp(&quote.price_fen, &o.limit_price_fen)?;
-            if (o.buy && cmp.is_gt()) || (!o.buy && cmp.is_lt()) {
-                return Err(inst_action("IOC limit not executable"));
+            let held = s.active_units.get(a).copied().unwrap_or(0);
+            if o.units == 0
+                || (o.bond
+                    && (o.units > 1_000_000
+                        || (o.units % cfg.rules.bond_buy_lot != 0
+                            && !(!o.buy && cfg.rules.odd_lot_sale && o.units == held))))
+            {
+                return Err(inst_action("invalid IOC admission lot"));
             }
-            fill(cfg, s, n, a, &o.quote_id, o.units, false)?;
+            let cmp = v11_ratio_cmp(&quote.price_fen, &o.limit_price_fen)?;
+            let marketable = !((o.buy && cmp.is_gt()) || (!o.buy && cmp.is_lt()));
+            let available = quote
+                .depth
+                .saturating_sub(s.quote_filled.get(&o.quote_id).copied().unwrap_or(0));
+            let mut exec_units = if marketable {
+                o.units.min(available)
+            } else {
+                0
+            };
+            if o.bond && !(cfg.rules.odd_lot_sale && !o.buy && exec_units == held) {
+                exec_units -= exec_units % cfg.rules.bond_buy_lot;
+            }
+            if exec_units > 0 {
+                fill(c, cfg, s, n, a, &o.quote_id, exec_units, false)?;
+            }
             let mut done = o.clone();
-            done.remaining = 0;
+            // A cancelled IOC retains its unfilled quantity; it is never a live order.
+            done.remaining = o.units - exec_units;
+            done.cancelled = done.remaining > 0;
             s.orders.push(done);
+        }
+        CbCliffActionV12::BuyToReturnLoan {
+            loan_id,
+            quote_id,
+            shares,
+        } => {
+            let i = s
+                .loans
+                .iter()
+                .position(|l| &l.loan_id == loan_id)
+                .ok_or_else(|| invalid("unknown buy-to-return loan"))?;
+            let l = s.loans[i].clone();
+            let quote = n
+                .quotes
+                .iter()
+                .find(|q| &q.quote_id == quote_id)
+                .ok_or_else(|| invalid("unknown buy-to-return quote"))?;
+            if &l.borrower != a
+                || *shares == 0
+                || *shares > l.shares - l.returned
+                || n.at < l.earliest_return
+                || quote.bond
+                || !quote.ask
+            {
+                return Err(inst_action("unavailable loan-bound buy-to-return"));
+            }
+            let amount = quote.price_fen.times(&q(u128::from(*shares)))?;
+            let take = if v11_ratio_cmp(&amount, &l.restricted_proceeds_fen)?.is_lt() {
+                amount
+            } else {
+                l.restricted_proceeds_fen.clone()
+            };
+            let cash = s.cash.get_mut(a).expect("validated borrower");
+            cash.restricted = cash.restricted.minus(&take)?;
+            cash.free = cash.free.plus(&take)?;
+            s.loans[i].restricted_proceeds_fen = l.restricted_proceeds_fen.minus(&take)?;
+            fill(c, cfg, s, n, a, quote_id, *shares, false)?;
+            let allocation = l.restricted_proceeds_fen.times(&ExactRatio::new(
+                u128::from(*shares),
+                u128::from(l.shares - l.returned),
+            )?)?;
+            let release = if v11_ratio_cmp(&allocation, &take)?.is_gt() {
+                allocation.minus(&take)?
+            } else {
+                z()
+            };
+            return_loan_release(s, n, i, *shares, Some(release))?;
         }
         CbCliffActionV12::CancelOrder { .. } => {
             return Err(inst_action("IOC order has no live cancellation"));
@@ -1393,22 +1542,7 @@ fn act(
             {
                 return Err(inst_action("unavailable conversion election"));
             }
-            let (reg, sale, ret) = cfg
-                .conversion_clocks
-                .get(&n.at)
-                .ok_or_else(|| v11_tail("missing resolved conversion clocks"))?;
-            if reg < &n.at
-                || reg.date
-                    < c.calendar.advance_business_days(
-                        n.at.date,
-                        c.effective_conversion_settlement_lag()?,
-                    )?
-                || sale < reg
-                || ret < reg
-                || sale.date < c.calendar.advance_business_days(n.at.date, 1)?
-            {
-                return Err(invalid("conversion violates resolved registration/T+1"));
-            }
+            let (reg, sale, ret) = conversion_clocks(c, cfg, &n.at)?;
             let principal = cfg.principal_per_unit_fen.times(&q(u128::from(*units)))?;
             let shares = u64::try_from(div(&principal, &cfg.strike_fen)?.floor()?)
                 .map_err(|_| v11_numeric())?;
@@ -1536,6 +1670,7 @@ fn act(
     Ok(())
 }
 fn finish(
+    c: &ResolvedConvertibleBond,
     cfg: &CbCliffConfigV12,
     input: &CbCliffStateV12,
     n: &CbCliffNodeV12,
@@ -1605,7 +1740,7 @@ fn finish(
         if quote.bond || !quote.ask {
             return Err(invalid("buy-in requires stock ask"));
         }
-        fill(cfg, &mut s, n, &l.borrower, id, qty, true)
+        fill(c, cfg, &mut s, n, &l.borrower, id, qty, true)
             .map_err(|_| v11_tail("unfunded/exhausted mandatory buy-in"))?;
         return_loan(&mut s, n, i, qty).map_err(|_| v11_tail("buy-in title cannot meet return"))?;
         transfer(&mut s, &l.borrower, &l.service_actor, &l.buyin_charge_fen)
@@ -1614,7 +1749,7 @@ fn finish(
     }
     s.last_at = Some(n.at.clone());
     normalize(&mut s)?;
-    check(cfg, &s)?;
+    check(c, cfg, &s)?;
     Ok(s)
 }
 pub fn advance_cb_redemption_cliff_state_v12(
@@ -1632,7 +1767,7 @@ pub fn advance_cb_redemption_cliff_state_v12(
         }
         act(c, cfg, &mut s, n, a, action)?;
     }
-    let state = finish(cfg, &s, n)?;
+    let state = finish(c, cfg, &s, n)?;
     let cash_residual_fen = cv(&cash_total(&state)?)?.checked_sub(&cv(&before)?)?;
     let (title_residual, bond_residual, loan_residual) = residuals(&state)?;
     if cash_residual_fen.numerator != 0 {
@@ -1697,7 +1832,7 @@ impl V11Game for CliffGame<'_> {
         Ok(s)
     }
     fn finish(&self, s: &Self::State, n: usize) -> Result<Self::State, CbPricingError> {
-        finish(self.cfg, s, &self.nodes[n])
+        finish(self.c, self.cfg, s, &self.nodes[n])
     }
     fn actors(&self) -> Vec<ActorIdV11> {
         self.cfg.actors.clone()
@@ -1772,7 +1907,7 @@ fn game<'a>(
     cfg: &'a CbCliffConfigV12,
     nodes: &'a [CbCliffNodeV12],
 ) -> Result<CliffGame<'a>, CbPricingError> {
-    check(cfg, &cfg.initial)?;
+    check(c, cfg, &cfg.initial)?;
     let mut times = nodes.iter().map(|n| n.at.clone()).collect::<Vec<_>>();
     times.sort();
     times.dedup();

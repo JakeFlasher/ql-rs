@@ -1,7 +1,8 @@
-use crate::suites::ccb_suite::benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt;
 use crate::harness::{
     BenchConfig, ComparisonRow, configured_counts, run_comparison, with_config_override,
 };
+use crate::suites::ccb_quote_pullback_bnb_v13::benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge;
+use crate::suites::ccb_suite::benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt;
 use crate::suites::ccb_suite::benchmark_ccb_multiequity_curvature_and_exact_compression;
 use ql_ad::{Dual, Dual2, Real, TapeVar};
 use ql_credit::asb_recursive_expected_tranche_loss;
@@ -3628,6 +3629,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva(scale),
         benchmark_ccb_multiequity_curvature_and_exact_compression(scale),
         benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt(scale),
+        benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge(scale),
     ]
 }
 

@@ -1407,3 +1407,87 @@ impl ConvertibleCrossFactorStressDeskSnapshot {
         rows
     }
 }
+
+/// Reduced-state market-quote risk and an optional, unexecuted legal-set proposal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertibleQuoteNovationDeskSnapshot {
+    pub base: ConvertibleCrossFactorStressDeskSnapshot,
+    pub pullback: std::sync::Arc<ql_portfolio::ConvertibleQuotePullback>,
+    pub channels: Option<[ql_portfolio::ConvertibleQuoteJet; 10]>,
+    pub proposal: Option<std::sync::Arc<ql_portfolio::ConvertibleQuoteNovationReport>>,
+    /// Original legal books, not the proposed residual books.
+    pub legal_sets: Vec<std::sync::Arc<ql_portfolio::ConvertibleNettingSetXvaRiskReport>>,
+}
+impl ConvertibleQuoteNovationDeskSnapshot {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.base.validate()?;
+        self.pullback
+            .validate()
+            .map_err(|_| "invalid quote pullback")?;
+        if self.pullback.as_of != Some(self.base.snapshot.as_of)
+            || self.pullback.currency.as_ref() != Some(&self.base.snapshot.currency)
+        {
+            return Err("quote map date/currency differs from desk binding");
+        }
+        if let Some(channels) = &self.channels {
+            for c in channels {
+                c.validate(self.pullback.quote_ids.len())
+                    .map_err(|_| "invalid quote channel")?;
+            }
+        }
+        if let (Some(channels), Some(primitive)) = (&self.channels, &self.base.curvature) {
+            if self
+                .pullback
+                .summary_channels(primitive)
+                .map_err(|_| "invalid displayed quote map")?
+                != *channels
+            {
+                return Err("displayed channels do not pull back the bound primitive report");
+            }
+        } else if self.channels.is_some() && self.proposal.is_none() {
+            return Err("quote channels require a bound primitive report or proposal");
+        }
+        for set in &self.legal_sets {
+            set.validate().map_err(|_| "invalid quote legal book")?;
+            if set.base.as_of != self.base.snapshot.as_of
+                || set.base.currency != self.base.snapshot.currency
+            {
+                return Err("quote legal book date/currency mismatch");
+            }
+        }
+        if let Some(proposal) = &self.proposal {
+            proposal
+                .validate()
+                .map_err(|_| "invalid quote novation proposal")?;
+            if !proposal
+                .pullbacks
+                .iter()
+                .any(|p| p == self.pullback.as_ref())
+            {
+                return Err("displayed pullback not bound to proposal");
+            }
+            if let Some(w) = &proposal.winner {
+                for set in &w.sets {
+                    if set.primitive.as_of != self.base.snapshot.as_of
+                        || set.primitive.currency != self.base.snapshot.currency
+                        || !self.legal_sets.iter().any(|b| {
+                            b.base.netting_set_id == set.primitive.netting_set_id
+                                && b.base.counterparty_id == set.counterparty_id
+                                && b.trade_bindings == set.original_bindings
+                        })
+                    {
+                        return Err("quote proposal requires the complete original legal books");
+                    }
+                }
+                if self
+                    .channels
+                    .as_ref()
+                    .is_some_and(|c| !w.sets.iter().any(|s| &s.quotes == c))
+                {
+                    return Err("displayed quote channels differ from selected proposal");
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,5 +1,5 @@
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Real, ift_lift_1d};
+use ql_ad::{Real, try_ift_lift_1d};
 use thiserror::Error;
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum MathError {
@@ -177,8 +177,7 @@ pub fn halley_solve<F: FnMut(f64) -> (f64, f64, f64)>(
     Err(MathError::MaxIterations)
 }
 /// Scale-invariant implicit lifting of a simple root.
-/// `Real` exposes only primal values; callers requiring runtime derivative
-/// finiteness checks must inspect the concrete AD lanes.
+/// Checks all stored forward lanes; reverse scalars check primal storage only.
 pub fn brent_solve_ad<T: Real, F: FnMut(T) -> T>(
     mut f: F,
     a: f64,
@@ -187,89 +186,116 @@ pub fn brent_solve_ad<T: Real, F: FnMut(T) -> T>(
     max_iter: usize,
 ) -> Result<T, MathError> {
     let saved = ql_ad::TapeScope::try_with_active(|t| (t.len(), t.mark()));
-    let root = brent_solve(
-        |x| {
-            let y = f(T::from_f64(x)).val();
-            if let Some((len, mark)) = saved {
-                ql_ad::TapeScope::try_with_active(|t| {
-                    t.ops.truncate(len);
-                    t.mark = mark;
-                });
-            }
-            y
-        },
-        a,
-        b,
-        tol,
-        max_iter,
-    )?;
-    let lo = a.min(b);
-    let hi = a.max(b);
-    let derivatives = |f: &mut F, h_nom: f64| {
-        let span = hi - lo;
-        let mut h = if span > 0.0 {
-            h_nom.min(0.25 * span)
-        } else {
-            h_nom
-        };
-        // Keep probes inside the bracket, including sqrt/log domain edges.
-        if root > lo && root < hi {
-            h = h.min(0.01 * (root - lo).min(hi - root));
+    let result = (|| {
+        let mut nonfinite = false;
+        let root = brent_solve(
+            |x| {
+                let y = f(T::from_f64(x));
+                nonfinite |= !y.all_lanes_finite();
+                if let Some((len, mark)) = saved {
+                    ql_ad::TapeScope::try_with_active(|t| {
+                        t.ops.truncate(len);
+                        t.mark = mark;
+                    });
+                }
+                if y.all_lanes_finite() {
+                    y.val()
+                } else {
+                    f64::NAN
+                }
+            },
+            a,
+            b,
+            tol,
+            max_iter,
+        );
+        if nonfinite {
+            return Err(MathError::NonFiniteEvaluation);
         }
-        let (x0, x1, x2) = if root == lo {
-            (root, root + h, root + 2.0 * h)
-        } else if root == hi {
-            (root - 2.0 * h, root - h, root)
-        } else {
-            (root - h, root, root + h)
+        let root = root?;
+        let lo = a.min(b);
+        let hi = a.max(b);
+        let derivatives = |f: &mut F, h_nom: f64| {
+            let span = hi - lo;
+            let mut h = if span > 0.0 {
+                h_nom.min(0.25 * span)
+            } else {
+                h_nom
+            };
+            // Keep probes inside the bracket, including sqrt/log domain edges.
+            if root > lo && root < hi {
+                h = h.min(0.01 * (root - lo).min(hi - root));
+            }
+            let (x0, x1, x2) = if root == lo {
+                (root, root + h, root + 2.0 * h)
+            } else if root == hi {
+                (root - 2.0 * h, root - h, root)
+            } else {
+                (root - h, root, root + h)
+            };
+            let f0 = f(T::from_f64(x0));
+            let f1 = f(T::from_f64(x1));
+            let f2 = f(T::from_f64(x2));
+            if !f0.all_lanes_finite() || !f1.all_lanes_finite() || !f2.all_lanes_finite() {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            // Use the actual representable spacing, not the nominal h.
+            let left = (f1 - f0) / (x1 - x0);
+            let right = (f2 - f1) / (x2 - x1);
+            let curvature = (right - left) / (x2 - x0);
+            let slope = left + curvature * (2.0 * root - x0 - x1);
+            let curvature = curvature * 2.0;
+            if !slope.all_lanes_finite() || !curvature.all_lanes_finite() {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            Ok((slope, curvature.val()))
         };
-        let f0 = f(T::from_f64(x0));
-        let f1 = f(T::from_f64(x1));
-        let f2 = f(T::from_f64(x2));
-        // Use the actual representable spacing, not the nominal h.
-        let left = (f1 - f0) / (x1 - x0);
-        let right = (f2 - f1) / (x2 - x1);
-        let curvature = (right - left) / (x2 - x0);
-        let slope = left + curvature * (2.0 * root - x0 - x1);
-        (slope, 2.0 * curvature.val())
-    };
-    let h = 1e-7 * (1.0 + root.abs());
-    let (fx, _) = derivatives(&mut f, h);
-    let (fx_half, _) = derivatives(&mut f, 0.5 * h);
-    let scale = fx.val().abs();
-    if !fx.val().is_finite()
-        || scale == 0.0
-        || !fx_half.val().is_finite()
-        || (fx_half.val() - fx.val()).abs() > 0.25 * scale.max(fx_half.val().abs())
+        let h = 1e-7 * (1.0 + root.abs());
+        let (fx, _) = derivatives(&mut f, h)?;
+        let (fx_half, _) = derivatives(&mut f, 0.5 * h)?;
+        let scale = fx.val().abs();
+        if !fx.val().is_finite()
+            || scale == 0.0
+            || !fx_half.val().is_finite()
+            || (fx_half.val() - fx.val()).abs() > 0.25 * scale.max(fx_half.val().abs())
+        {
+            return Err(MathError::Singular);
+        }
+        // A wider stencil avoids cancellation in the second difference; the
+        // smaller full/half steps above discriminate simple from multiple roots.
+        let (_, fxx) = derivatives(&mut f, 1e-4 * (1.0 + root.abs()))?;
+        if !fxx.is_finite() {
+            return Err(MathError::Singular);
+        }
+        // Balance exponents before IFT's absolute slope guard (and its reciprocal
+        // powers). A single 1/scale can overflow for subnormal residual units.
+        let first = if scale < 1e-150 {
+            1e150
+        } else if scale > 1e150 {
+            1e-150
+        } else {
+            1.0
+        };
+        let second = 1.0 / (scale * first);
+        let fx = (fx * first) * second;
+        let fxx = (fxx * first) * second;
+        if !fxx.is_finite() {
+            return Err(MathError::Singular);
+        }
+        try_ift_lift_1d(root, |x| (f(x) * first) * second, fx, fxx).map_err(|e| match e {
+            ql_ad::AdError::SingularJacobian => MathError::Singular,
+            ql_ad::AdError::NonFiniteJacobian => MathError::NonFiniteEvaluation,
+        })
+    })();
+    if result.is_err()
+        && let Some((len, mark)) = saved
     {
-        return Err(MathError::Singular);
+        ql_ad::TapeScope::try_with_active(|t| {
+            t.ops.truncate(len);
+            t.mark = mark;
+        });
     }
-    // A wider stencil avoids cancellation in the second difference; the
-    // smaller full/half steps above discriminate simple from multiple roots.
-    let (_, fxx) = derivatives(&mut f, 1e-4 * (1.0 + root.abs()));
-    if !fxx.is_finite() {
-        return Err(MathError::Singular);
-    }
-    // Balance exponents before IFT's absolute slope guard (and its reciprocal
-    // powers). A single 1/scale can overflow for subnormal residual units.
-    let first = if scale < 1e-150 {
-        1e150
-    } else if scale > 1e150 {
-        1e-150
-    } else {
-        1.0
-    };
-    let second = 1.0 / (scale * first);
-    let fx = (fx * first) * second;
-    let fxx = (fxx * first) * second;
-    if !fxx.is_finite() {
-        return Err(MathError::Singular);
-    }
-    let lifted = ift_lift_1d(root, |x| (f(x) * first) * second, fx, fxx);
-    if !lifted.val().is_finite() {
-        return Err(MathError::Singular);
-    }
-    Ok(lifted)
+    result
 }
 pub fn levenberg_marquardt<F>(
     mut theta: DVector<f64>,

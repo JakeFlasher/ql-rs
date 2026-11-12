@@ -26,6 +26,22 @@ impl<T: Real> VarianceGamma<T> {
         Ok(())
     }
 }
+// -log(1 + nu*c)/nu. The dimensionless switch also covers shifted frequencies.
+fn small_nu_exponent<T: Real>(nu: T, cr: T, ci: T) -> Option<(T, T)> {
+    let zr = nu * cr;
+    let zi = nu * ci;
+    if zr.val().hypot(zi.val()) > 0.05 {
+        return None;
+    }
+    let (mut sr, mut si) = (T::from_f64(1.0 / 25.0), T::zero());
+    for k in (0..24).rev() {
+        let real = sr * zr - si * zi;
+        si = sr * zi + si * zr;
+        sr = real + if k % 2 == 0 { 1.0 } else { -1.0 } / (k + 1) as f64;
+    }
+    Some((-cr * sr + ci * si, -cr * si - ci * sr))
+}
+
 impl<T: Real> LevyModel<T> for VarianceGamma<T> {
     fn exponential_moment_is_finite(&self, beta: f64) -> Result<Option<bool>, &'static str> {
         self.validate_martingale_domain()?;
@@ -52,19 +68,10 @@ impl<T: Real> LevyModel<T> for VarianceGamma<T> {
     }
 
     fn char_exponent(&self, u: T) -> (T, T) {
-        if self.nu.val().abs() < 1e-10 {
-            // Polar-form VG exponent expanded around nu=0.  This is the
-            // Brownian limit plus its first two variance-gamma corrections.
-            let cr = self.sigma * self.sigma * u * u * 0.5;
-            let ci = -self.theta * u;
-            let c2r = cr * cr - ci * ci;
-            let c2i = cr * ci * 2.0;
-            let c3r = c2r * cr - c2i * ci;
-            let c3i = c2r * ci + c2i * cr;
-            return (
-                -cr + self.nu * c2r * 0.5 - self.nu * self.nu * c3r / 3.0,
-                -ci + self.nu * c2i * 0.5 - self.nu * self.nu * c3i / 3.0,
-            );
+        let cr = self.sigma * self.sigma * u * u * 0.5;
+        let ci = -self.theta * u;
+        if let Some(value) = small_nu_exponent(self.nu, cr, ci) {
+            return value;
         }
         let a = T::one() + self.sigma * self.sigma * self.nu * u * u * 0.5;
         let b = -self.theta * self.nu * u;
@@ -75,17 +82,10 @@ impl<T: Real> LevyModel<T> for VarianceGamma<T> {
     fn char_exponent_shifted(&self, u: T, beta: T) -> (T, T) {
         let sig2 = self.sigma * self.sigma;
         let u2_b2 = u * u - beta * beta;
-        if self.nu.val().abs() < 1e-10 {
-            let cr = -self.theta * beta + sig2 * u2_b2 * 0.5;
-            let ci = -u * (self.theta + sig2 * beta);
-            let c2r = cr * cr - ci * ci;
-            let c2i = cr * ci * 2.0;
-            let c3r = c2r * cr - c2i * ci;
-            let c3i = c2r * ci + c2i * cr;
-            return (
-                -cr + self.nu * c2r * 0.5 - self.nu * self.nu * c3r / 3.0,
-                -ci + self.nu * c2i * 0.5 - self.nu * self.nu * c3i / 3.0,
-            );
+        let cr = -self.theta * beta + sig2 * u2_b2 * 0.5;
+        let ci = -u * (self.theta + sig2 * beta);
+        if let Some(value) = small_nu_exponent(self.nu, cr, ci) {
+            return value;
         }
         let a = T::one() - self.theta * self.nu * beta + sig2 * self.nu * u2_b2 * 0.5;
         let b = -u * self.nu * (self.theta + sig2 * beta);

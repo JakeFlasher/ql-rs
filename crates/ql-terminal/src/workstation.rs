@@ -170,6 +170,8 @@ pub struct DeskWorkstation {
     /// A small vector keeps iteration deterministic and avoids hash overhead.
     pub(super) scenario_frame_cache: Vec<ScenarioFrameCacheEntry>,
     convertible_desk_snapshot: Option<ConvertibleDeskSnapshot>,
+    convertible_quote_novation_snapshot:
+        Option<crate::scenario::ConvertibleQuoteNovationDeskSnapshot>,
     convertible_cross_factor_stress_snapshot:
         Option<crate::scenario::ConvertibleCrossFactorStressDeskSnapshot>,
     convertible_predeal_snapshot: Option<crate::scenario::ConvertiblePreDealDeskSnapshot>,
@@ -291,6 +293,7 @@ impl DeskWorkstation {
             scenario_frame_cache: Vec::new(),
             convertible_desk_snapshot: None,
             convertible_cross_factor_stress_snapshot: None,
+            convertible_quote_novation_snapshot: None,
             convertible_predeal_snapshot: None,
             convertible_credit_stress_snapshot: None,
             convertible_margin_risk: None,
@@ -322,6 +325,7 @@ impl DeskWorkstation {
             self.convertible_predeal_snapshot = None;
             self.convertible_credit_stress_snapshot = None;
             self.convertible_cross_factor_stress_snapshot = None;
+            self.convertible_quote_novation_snapshot = None;
             self.convertible_snapshot_market = None;
             self.convertible_snapshot_base_market = None;
         }
@@ -341,6 +345,7 @@ impl DeskWorkstation {
         self.convertible_predeal_snapshot = None;
         self.convertible_credit_stress_snapshot = None;
         self.convertible_cross_factor_stress_snapshot = None;
+        self.convertible_quote_novation_snapshot = None;
         self.convertible_desk_snapshot = Some(snapshot);
     }
 
@@ -420,9 +425,32 @@ impl DeskWorkstation {
             })
     }
 
+    /// Atomic, proposal-only install: validation precedes any replacement.
+    pub fn try_install_convertible_quote_novation_snapshot(
+        &mut self,
+        snapshot: crate::scenario::ConvertibleQuoteNovationDeskSnapshot,
+    ) -> Result<(), &'static str> {
+        snapshot.validate()?;
+        self.try_install_convertible_cross_factor_stress_snapshot(snapshot.base.clone())?;
+        self.convertible_quote_novation_snapshot = Some(snapshot);
+        Ok(())
+    }
+    pub fn convertible_quote_novation_snapshot(
+        &self,
+    ) -> Option<&crate::scenario::ConvertibleQuoteNovationDeskSnapshot> {
+        let base = self.convertible_cross_factor_stress_snapshot()?;
+        self.convertible_quote_novation_snapshot
+            .as_ref()
+            .filter(|s| &s.base == base)
+    }
+    pub fn clear_convertible_quote_novation_snapshot(&mut self) {
+        self.convertible_quote_novation_snapshot = None;
+    }
+
     pub fn clear_convertible_credit_stress_snapshot(&mut self) {
         self.convertible_credit_stress_snapshot = None;
         self.convertible_cross_factor_stress_snapshot = None;
+        self.convertible_quote_novation_snapshot = None;
     }
     pub fn try_install_convertible_credit_stress_snapshot(
         &mut self,
@@ -572,6 +600,7 @@ impl DeskWorkstation {
         self.convertible_predeal_snapshot = None;
         self.convertible_credit_stress_snapshot = None;
         self.convertible_cross_factor_stress_snapshot = None;
+        self.convertible_quote_novation_snapshot = None;
         self.convertible_snapshot_market = None;
         self.convertible_snapshot_base_market = None;
     }
@@ -618,6 +647,7 @@ impl DeskWorkstation {
             self.convertible_predeal_snapshot = None;
             self.convertible_credit_stress_snapshot = None;
             self.convertible_cross_factor_stress_snapshot = None;
+            self.convertible_quote_novation_snapshot = None;
         }
         let stale = self
             .convertible_snapshot_market

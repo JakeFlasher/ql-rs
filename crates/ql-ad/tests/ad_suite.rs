@@ -185,3 +185,266 @@ fn simd_erfc_extreme_tails_are_finite() {
     assert_eq!(y[6], 0.0);
     assert_eq!(y[7], 0.0);
 }
+
+#[test]
+fn stable_elementary_functions_and_lane_capabilities() {
+    let mut residual = 0.0_f64;
+    for x in [-1e-3_f64, -1e-18, 0.0, 1e-18, 1e-3] {
+        let d = Dual2::<1>::variable(x, 0);
+        for (got, first, value, slope, curvature) in [
+            (
+                d.exp_m1(),
+                Dual::<1>::variable(x, 0).exp_m1(),
+                x.exp_m1(),
+                x.exp(),
+                x.exp(),
+            ),
+            (
+                d.ln_1p(),
+                Dual::<1>::variable(x, 0).ln_1p(),
+                x.ln_1p(),
+                1.0 / (1.0 + x),
+                -1.0 / (1.0 + x).powi(2),
+            ),
+        ] {
+            assert!((got.val - value).abs() <= value.abs() * 3e-16 + 1e-320);
+            residual = residual
+                .max((got.d1[0] - slope).abs())
+                .max((got.d2[0][0] - curvature).abs());
+            assert!((first.d[0] - slope).abs() < 5e-16);
+        }
+        TapeScope::start_recording();
+        let t = TapeScope::with_active(|t| t.input(x));
+        let e = t.exp_m1();
+        let l = t.ln_1p();
+        residual = residual
+            .max((TapeScope::gradient_from(e).gradient(t) - x.exp()).abs())
+            .max((TapeScope::gradient_from(l).gradient(t) - 1.0 / (1.0 + x)).abs());
+        assert!(t.all_lanes_finite());
+        assert!(!t.has_nonzero_derivative_lanes()); // No forward lanes on TapeVar.
+        TapeScope::stop_recording();
+    }
+    assert!(residual < 1e-15, "elementary jet residual={residual:e}");
+    assert!(
+        !Dual::<2> {
+            val: 1.0,
+            d: [0.0, f64::NAN]
+        }
+        .all_lanes_finite()
+    );
+    let mut mixed = Dual2::<2>::from_value(1.0);
+    assert!(!mixed.has_nonzero_derivative_lanes());
+    mixed.d2[0][1] = f64::INFINITY;
+    assert!(!mixed.all_lanes_finite());
+    assert!(mixed.has_nonzero_derivative_lanes());
+    println!("elementary Dual/Dual2/TapeVar maximum jet residual={residual:e}");
+}
+
+#[test]
+fn quotient_extreme_scales_preserve_cancellation_and_independent_lanes() {
+    let mut residual = 0.0_f64;
+    for x in [1e200, 1e-200, 1e-310, f64::from_bits(1)] {
+        let first = Dual::<1>::variable(x, 0);
+        let second = Dual2::<1>::variable(x, 0);
+        let y = first / first;
+        let z = second / second;
+        assert_eq!(
+            (y.val, y.d[0], z.val, z.d1[0], z.d2[0][0]),
+            (1.0, 0.0, 1.0, 0.0, 0.0)
+        );
+        let a = Dual2 {
+            val: 2.0 * x,
+            d1: [3.0 * x, 5.0 * x],
+            d2: [[7.0 * x, 11.0 * x], [11.0 * x, 13.0 * x]],
+        };
+        let b = Dual2 {
+            val: x,
+            d1: [x, 2.0 * x],
+            d2: [[3.0 * x, 4.0 * x], [4.0 * x, 6.0 * x]],
+        };
+        let q = a / b;
+        let q1 = Dual {
+            val: a.val,
+            d: a.d1,
+        } / Dual {
+            val: b.val,
+            d: b.d1,
+        };
+        for (got, expected) in [
+            (q.val, 2.0),
+            (q.d1[0], 1.0),
+            (q.d1[1], 1.0),
+            (q.d2[0][0], -1.0),
+            (q.d2[0][1], 0.0),
+            (q.d2[1][0], 0.0),
+            (q.d2[1][1], -3.0),
+            (q1.d[0], 1.0),
+            (q1.d[1], 1.0),
+        ] {
+            assert!(got.is_finite());
+            residual = residual.max((got - expected).abs());
+        }
+        let scalar = a / x;
+        let scalar1 = Dual {
+            val: a.val,
+            d: a.d1,
+        } / x;
+        assert!((scalar.d2[1][1] - 13.0).abs() < 1e-12);
+        assert!((scalar1.d[1] - 5.0).abs() < 1e-12);
+    }
+    let a = Dual {
+        val: 1e308,
+        d: [1e308],
+    };
+    let b = Dual { val: 1.0, d: [2.0] };
+    let q = a / b;
+    assert_eq!((q.val, q.d[0]), (1e308, -1e308));
+    let q2 = Dual2 {
+        val: a.val,
+        d1: a.d,
+        d2: [[-1e308]],
+    } / Dual2 {
+        val: b.val,
+        d1: b.d,
+        d2: [[2.0]],
+    };
+    assert_eq!(q2.d1[0], -1e308);
+    assert!((q2.d2[0][0] / 1e308 - 1.0).abs() < 1e-15);
+    assert!(residual < 2e-12, "extreme quotient residual={residual:e}");
+    println!("extreme quotient normalized maximum residual={residual:e}");
+}
+
+#[test]
+fn quotient_safe_box_retains_legacy_bits_and_nonfinite_semantics() {
+    for b in [1e-90, 0.3, 1.0, 7.0, 1e90] {
+        let a = Dual2 {
+            val: 1.3,
+            d1: [0.7, -0.2],
+            d2: [[0.1, 0.05], [0.05, -0.3]],
+        };
+        let b = Dual2 {
+            val: b,
+            d1: [0.03, 0.02],
+            d2: [[0.01, 0.04], [0.04, -0.02]],
+        };
+        let inv = 1.0 / b.val;
+        let inv2 = inv * inv;
+        let g1 = -inv2;
+        let g2 = 2.0 * inv2 * inv;
+        let reciprocal = Dual2 {
+            val: inv,
+            d1: b.d1.map(|x| g1 * x),
+            d2: core::array::from_fn(|i| {
+                core::array::from_fn(|j| g1 * b.d2[i][j] + g2 * b.d1[i] * b.d1[j])
+            }),
+        };
+        let expected = a * reciprocal;
+        let got = a / b;
+        assert_eq!(got.val.to_bits(), expected.val.to_bits());
+        assert_eq!(got.d1.map(f64::to_bits), expected.d1.map(f64::to_bits));
+        assert_eq!(
+            got.d2.map(|r| r.map(f64::to_bits)),
+            expected.d2.map(|r| r.map(f64::to_bits))
+        );
+        let a1 = Dual {
+            val: a.val,
+            d: a.d1,
+        };
+        let b1 = Dual {
+            val: b.val,
+            d: b.d1,
+        };
+        let q = a1 / b1;
+        assert_eq!(q.val.to_bits(), (a.val * inv).to_bits());
+        for i in 0..2 {
+            assert_eq!(
+                q.d[i].to_bits(),
+                ((a1.d[i] * b.val - a.val * b1.d[i]) * inv * inv).to_bits()
+            );
+        }
+        assert_eq!(
+            (a / b.val).d2.map(|r| r.map(f64::to_bits)),
+            (a * inv).d2.map(|r| r.map(f64::to_bits))
+        );
+        assert_eq!(
+            (a1 / b.val).d.map(f64::to_bits),
+            (a1 * inv).d.map(f64::to_bits)
+        );
+    }
+    for b in [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let a = Dual2::<1>::variable(1.0, 0);
+        let q = a / Dual2::from_value(b);
+        let expected = 1.0 / b;
+        assert!(q.val.to_bits() == expected.to_bits() || (q.val.is_nan() && expected.is_nan()));
+        let q1 = Dual::<1>::variable(1.0, 0) / b;
+        assert!(q1.val.to_bits() == expected.to_bits() || (q1.val.is_nan() && expected.is_nan()));
+    }
+    for a in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let first = Dual::<1>::from_value(a) / Dual::from_value(2.0);
+        let second = Dual2::<1>::from_value(a) / Dual2::from_value(2.0);
+        for value in [first.val, second.val, (Dual2::<1>::from_value(a) / 2.0).val] {
+            assert!(value.to_bits() == (a / 2.0).to_bits() || (value.is_nan() && a.is_nan()));
+        }
+    }
+}
+
+#[test]
+fn checked_ift_rejects_poisoned_jets_and_rewinds_tape() {
+    for poison in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for lane in 0..4 {
+            let mut p = Dual2::<2>::from_value(0.3);
+            match lane {
+                0 => p.val = poison,
+                1 => p.d1[0] = poison,
+                2 => p.d2[0][0] = poison,
+                _ => p.d2[0][1] = poison,
+            }
+            assert!(try_ift_lift_1d(0.3, |x| x - p, Dual2::from_value(1.0), 0.0).is_err());
+            assert!(try_ift_lift_1d(0.3, |_| Dual2::zero(), p, 0.0).is_err());
+        }
+        assert!(try_ift_lift_1d(0.3, |_| 0.0, 1.0, poison).is_err());
+        assert!(try_ift_lift_1d(poison, |_| 0.0, 1.0, 0.0).is_err());
+    }
+    let count = std::cell::Cell::new(0);
+    let p = Dual2::<1>::variable(0.3, 0);
+    let root = try_ift_lift_1d(
+        0.3,
+        |x| {
+            count.set(count.get() + 1);
+            x - p
+        },
+        Dual2::one(),
+        0.0,
+    )
+    .unwrap();
+    assert_eq!(
+        (root.val, root.d1[0], root.d2[0][0], count.get()),
+        (0.3, 1.0, 0.0, 1)
+    );
+    let overflow = Dual::<1> {
+        val: 0.0,
+        d: [1e308],
+    };
+    assert!(try_ift_lift_1d(0.0, |_| overflow, Dual::from_value(1e-10), 0.0).is_err());
+    TapeScope::start_recording();
+    let p = TapeScope::with_active(|t| {
+        let p = t.input(2.0);
+        t.set_mark();
+        p
+    });
+    let slope = TapeVar::from_f64(1.0);
+    let saved = TapeScope::with_active(|t| (t.len(), t.mark()));
+    for (fx, fxx, scale) in [
+        (slope, 0.0, 1e308),
+        (slope, f64::INFINITY, 1.0),
+        (TapeVar::from_f64(0.0), 0.0, 1.0),
+    ] {
+        let checkpoint = TapeScope::with_active(|t| (t.len(), t.mark()));
+        assert!(try_ift_lift_1d(0.0, |_| p * scale, fx, fxx).is_err());
+        assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), checkpoint);
+    }
+    assert!(TapeScope::with_active(|t| t.len()) >= saved.0);
+    let lifted = try_ift_lift_1d(2.0, |x| x - p, slope, 0.0).unwrap();
+    assert_eq!(TapeScope::gradient_from(lifted).gradient(p), 1.0);
+    TapeScope::stop_recording();
+}

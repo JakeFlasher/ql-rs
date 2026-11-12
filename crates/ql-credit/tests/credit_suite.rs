@@ -552,3 +552,165 @@ mod w11_foundation_regressions {
         );
     }
 }
+
+#[test]
+fn default_probability_integrates_tiny_hazards_and_preserves_antisymmetry() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_credit::SurvivalProbabilityCurve;
+    use ql_time::Date;
+    let date = Date::from_ymd(2024, 1, 1).unwrap();
+    let h = 1e-18_f64;
+    let curve = SurvivalProbabilityCurve::new(date, vec![1.0, 2.0], vec![0.2, h]);
+    let expected = (-0.2_f64).exp() * (-(-h).exp_m1());
+    assert!((curve.default_probability(1.0, 2.0) / expected - 1.0).abs() < 3e-16);
+    for (lo, hi) in [
+        (-1.0, 0.0),
+        (-1.0, 1.0),
+        (0.5, 1.5),
+        (1.0, 2.0),
+        (2.0, 3.0),
+        (3.0, 3.0),
+    ] {
+        let forward = curve.default_probability(lo, hi);
+        let reverse = curve.default_probability(hi, lo);
+        assert_eq!(forward, -reverse);
+        if forward > 1e-10 {
+            assert!(
+                (forward - (curve.survival_probability(lo) - curve.survival_probability(hi))).abs()
+                    < 1e-15
+            );
+        }
+    }
+    assert!(curve.default_probability(f64::NAN, 1.0).is_nan());
+    let c = Dual2::<2>::from_value;
+    let dual = SurvivalProbabilityCurve::new(
+        date,
+        vec![1.0, 2.0],
+        vec![Dual2::<2>::variable(0.2, 0), Dual2::variable(h, 1)],
+    );
+    let got = dual.default_probability(1.0, 2.0);
+    let survival = (-0.2_f64).exp();
+    assert!((got.val / expected - 1.0).abs() < 3e-16);
+    assert!((got.d1[1] - survival).abs() < 2e-16);
+    assert!((got.d2[1][1] + survival).abs() < 2e-16);
+    assert!((got.d2[0][1] + survival).abs() < 2e-16);
+    let reverse = dual.default_probability(2.0, 1.0);
+    assert_eq!(reverse.d1, got.d1.map(|x| -x));
+    assert_eq!(reverse.d2, got.d2.map(|r| r.map(|x| -x)));
+    let tiny =
+        SurvivalProbabilityCurve::new(date, vec![1.0], vec![c(h)]).default_probability(0.0, 1.0);
+    assert_eq!(tiny.val, h);
+    let first = SurvivalProbabilityCurve::new(date, vec![1.0], vec![Dual::<1>::variable(h, 0)])
+        .default_probability(0.0, 1.0);
+    assert_eq!(first.d[0], 1.0);
+    TapeScope::start_recording();
+    let hazard = TapeScope::with_active(|t| t.input(h));
+    let curve =
+        SurvivalProbabilityCurve::new(date, vec![1.0, 2.0], vec![TapeVar::from_f64(0.2), hazard]);
+    let probability = curve.default_probability(1.0, 2.0);
+    assert!((TapeScope::gradient_from(probability).gradient(hazard) - survival).abs() < 2e-16);
+    TapeScope::stop_recording();
+}
+
+#[test]
+fn cds_option_fixed_atm_zero_vol_vega_preserves_fep_and_knockout() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_credit::black_cds_option_price;
+    let expected = 31915.382432114617;
+    let c = Dual2::<2>::from_value;
+    for payer in [true, false] {
+        for knockout in [true, false] {
+            let got = black_cds_option_price(
+                c(0.02),
+                c(0.02),
+                Dual2::variable(4.0, 1),
+                Dual2::variable(0.0, 0),
+                c(1.0),
+                c(0.02),
+                c(0.97),
+                c(0.4),
+                c(1e6),
+                payer,
+                knockout,
+            );
+            let fep = if payer && !knockout { 11640.0 } else { 0.0 };
+            assert!((got.val - fep).abs() < 1e-10);
+            assert!((got.d1[0] - expected).abs() < 1e-10);
+            assert_eq!(got.d2[0][0], 0.0);
+            assert!((got.d2[0][1] - expected / 4.0).abs() < 1e-10);
+            for curvature_only in [true, false] {
+                let mut forward = c(0.02);
+                if curvature_only {
+                    forward.d2[1][1] = 1.0;
+                } else {
+                    forward.d1[1] = 1.0;
+                }
+                let moving = black_cds_option_price(
+                    forward,
+                    c(0.02),
+                    c(4.0),
+                    Dual2::variable(0.0, 0),
+                    c(1.0),
+                    c(0.02),
+                    c(0.97),
+                    c(0.4),
+                    c(1e6),
+                    payer,
+                    knockout,
+                );
+                assert_eq!((moving.d1[0], moving.d2[0][1]), (0.0, 0.0));
+            }
+        }
+    }
+    for vol in [0.0, 1e-15] {
+        let c = Dual::<1>::from_value;
+        let first = black_cds_option_price(
+            c(0.02),
+            c(0.02),
+            c(4.0),
+            Dual::variable(vol, 0),
+            c(1.0),
+            c(0.0),
+            c(1.0),
+            c(0.4),
+            c(1e6),
+            true,
+            true,
+        );
+        assert!((first.d[0] - expected).abs() < 1e-10);
+    }
+    for (forward, time) in [(0.03, 1.0), (0.01, 1.0), (0.02, 0.0)] {
+        let price = black_cds_option_price(
+            c(forward),
+            c(0.02),
+            c(4.0),
+            Dual2::variable(0.0, 0),
+            c(time),
+            c(0.0),
+            c(1.0),
+            c(0.4),
+            c(1e6),
+            true,
+            true,
+        );
+        assert_eq!(price.d1[0], 0.0);
+    }
+    TapeScope::start_recording();
+    let v = TapeScope::with_active(|t| t.input(0.0));
+    let c = TapeVar::from_f64;
+    let price = black_cds_option_price(
+        c(0.02),
+        c(0.02),
+        c(4.0),
+        v,
+        c(1.0),
+        c(0.0),
+        c(1.0),
+        c(0.4),
+        c(1e6),
+        true,
+        true,
+    );
+    assert!((TapeScope::gradient_from(price).gradient(v) - expected).abs() < 1e-10);
+    TapeScope::stop_recording();
+}

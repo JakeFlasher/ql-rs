@@ -925,3 +925,119 @@ fn autocallable_ordered_shape_errors_and_compatibility_clamps() {
     let ad = price_worst_of_autocallable_aad(&nonfinite, 2, 1, 7);
     assert!(scalar.is_ok() && ad.is_ok());
 }
+
+#[test]
+fn curran_zero_variance_prices_exact_fixing_averages_and_marks_atm_delta() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_exotics::{
+        CurranRogersShiArithmeticAsianSpec, price_curran_rogers_shi_arithmetic_asian,
+    };
+    let c = Dual2::<2>::from_value;
+    for spot in [80.0, 120.0] {
+        let spec = CurranRogersShiArithmeticAsianSpec {
+            spot: Dual2::variable(spot, 0),
+            strike: c(100.0),
+            risk_free_rate: c(0.03),
+            dividend_yield: c(0.01),
+            vol: Dual2::variable(0.0, 1),
+            fixing_times: vec![c(0.0), c(0.5), c(1.0)],
+        };
+        let got = price_curran_rogers_shi_arithmetic_asian(&spec);
+        let average = (1.0 + 0.01_f64.exp() + 0.02_f64.exp()) / 3.0;
+        let df = (-0.03_f64).exp();
+        let expected = df * (spot * average - 100.0).max(0.0);
+        let delta = if spot > 100.0 { df * average } else { 0.0 };
+        for price in [
+            got.curran_jensen_lower_bound_i1,
+            got.curran_full_conditioned_price,
+            got.rogers_shi_upper_bound,
+        ] {
+            assert!((price.val - expected).abs() < 1e-13);
+            assert!((price.d1[0] - delta).abs() < 1e-15);
+            assert_eq!(price.d1[1], 0.0);
+            assert_eq!(price.d2, [[0.0; 2]; 2]);
+        }
+        assert!(
+            (got.geometric_asian_call_price.val - df * (spot * 0.01_f64.exp() - 100.0).max(0.0))
+                .abs()
+                < 1e-13
+        );
+        assert!((got.delta.val - delta).abs() < 1e-15);
+        assert_eq!(got.vega.val, 0.0);
+        assert_eq!(got.rogers_shi_bound_spread.val, 0.0);
+    }
+    let spec = CurranRogersShiArithmeticAsianSpec {
+        spot: c(100.0),
+        strike: c(100.0),
+        risk_free_rate: c(0.0),
+        dividend_yield: c(0.0),
+        vol: Dual2::variable(0.0, 0),
+        fixing_times: vec![c(0.25), c(1.0)],
+    };
+    let got = price_curran_rogers_shi_arithmetic_asian(&spec);
+    let expected = 100.0 * (0.4375 / std::f64::consts::TAU).sqrt();
+    assert_eq!(got.curran_full_conditioned_price.val, 0.0);
+    assert_eq!(got.geometric_asian_call_price.val, 0.0);
+    assert!((got.curran_full_conditioned_price.d1[0] - expected).abs() < 1e-13);
+    assert_eq!(got.curran_full_conditioned_price.d2[0][0], 0.0);
+    assert!((got.vega.val - expected).abs() < 1e-13);
+    assert!(got.delta.val.is_nan());
+    let mut moving = spec.clone();
+    moving.spot.d2[1][1] = 1.0;
+    let moving = price_curran_rogers_shi_arithmetic_asian(&moving);
+    assert!(moving.delta.val.is_nan() && moving.vega.val.is_nan());
+    assert_eq!(moving.curran_full_conditioned_price.d1[0], 0.0);
+    for vol in [0.0, 0.2] {
+        let instant = CurranRogersShiArithmeticAsianSpec {
+            vol: Dual2::variable(vol, 0),
+            fixing_times: vec![c(0.0), c(0.0)],
+            ..spec.clone()
+        };
+        let instant = price_curran_rogers_shi_arithmetic_asian(&instant);
+        assert_eq!(
+            (
+                instant.curran_full_conditioned_price.val,
+                instant.geometric_asian_call_price.val,
+                instant.vega.val
+            ),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(instant.curran_full_conditioned_price.d1, [0.0; 2]);
+    }
+    let first = price_curran_rogers_shi_arithmetic_asian(&CurranRogersShiArithmeticAsianSpec {
+        spot: Dual::<1>::from_value(100.0),
+        strike: Dual::from_value(100.0),
+        risk_free_rate: Dual::zero(),
+        dividend_yield: Dual::zero(),
+        vol: Dual::variable(0.0, 0),
+        fixing_times: vec![Dual::from_value(0.25), Dual::one()],
+    });
+    assert!((first.curran_full_conditioned_price.d[0] - expected).abs() < 1e-13);
+    let scalar = price_curran_rogers_shi_arithmetic_asian(&CurranRogersShiArithmeticAsianSpec {
+        spot: 100.0,
+        strike: 100.0,
+        risk_free_rate: 0.0,
+        dividend_yield: 0.0,
+        vol: 0.0,
+        fixing_times: vec![1.0],
+    });
+    assert_eq!(scalar.curran_full_conditioned_price, 0.0);
+    assert_eq!(scalar.geometric_asian_call_price, 0.0);
+    TapeScope::start_recording();
+    let v = TapeScope::with_active(|t| t.input(0.0));
+    let c = TapeVar::from_f64;
+    let taped = price_curran_rogers_shi_arithmetic_asian(&CurranRogersShiArithmeticAsianSpec {
+        spot: c(100.0),
+        strike: c(100.0),
+        risk_free_rate: c(0.0),
+        dividend_yield: c(0.0),
+        vol: v,
+        fixing_times: vec![c(0.25), c(1.0)],
+    });
+    assert!(
+        (TapeScope::gradient_from(taped.curran_full_conditioned_price).gradient(v) - expected)
+            .abs()
+            < 1e-13
+    );
+    TapeScope::stop_recording();
+}

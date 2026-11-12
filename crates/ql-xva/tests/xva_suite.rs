@@ -978,3 +978,94 @@ fn w12_three_class_psi_exact_jets_and_nullspace_status() {
     assert!(model.evaluate_netted(&x).unwrap().concentration_boundary);
     assert!(got.margin.d2[1][2].abs() > 1e-4);
 }
+
+#[test]
+fn checked_vega_curvature_proxy_requires_vol_quotes_and_preserves_diagnostics() {
+    use ql_ad::Dual2;
+    use ql_xva::*;
+    let class = |id: &str| {
+        CheckedSensitivityImModel::new(
+            vec![SensitivityImFactor {
+                id: id.into(),
+                risk_weight: 1.0,
+                concentration_threshold: Some(1.0),
+            }],
+            &[vec![1.0]],
+        )
+        .unwrap()
+    };
+    let model = CheckedCrossClassImModel::new(
+        [class("IR"), class("Credit"), class("Equity")],
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    )
+    .unwrap();
+    let checked = CheckedVegaCurvatureImModel {
+        delta: model.clone(),
+        vega: Some(model.clone()),
+        curvature: Some(model),
+    };
+    let xs = [
+        Dual2::<1>::variable(1.0, 0),
+        Dual2::from_value(0.0),
+        Dual2::from_value(0.0),
+    ];
+    let v = xs
+        .iter()
+        .enumerate()
+        .map(|(i, x)| VolatilityQuoteSensitivity {
+            quote_id: format!("vol-{i}"),
+            sensitivity: *x,
+            shock: 1.0,
+        })
+        .collect::<Vec<_>>();
+    let c = xs.map(|x| CurvatureMarginProxy {
+        factor_ids: ["S".into(), "r".into()],
+        units: [MarginShockUnit::SpotCurrency, MarginShockUnit::DecimalRate],
+        shocks: [1.0, 1e-4],
+        hessian: x,
+    });
+    assert!(
+        checked
+            .evaluate(
+                &xs,
+                None,
+                Some(&c),
+                MarginDerivativeScope::PrimitiveScalarChannels
+            )
+            .is_err()
+    );
+    assert!(
+        checked
+            .evaluate(
+                &xs,
+                Some(&v),
+                Some(&c),
+                MarginDerivativeScope::QuoteRedefinedMargin
+            )
+            .is_err()
+    );
+    let r = checked
+        .evaluate(
+            &xs,
+            Some(&v),
+            Some(&c),
+            MarginDerivativeScope::PrimitiveScalarChannels,
+        )
+        .unwrap();
+    assert!(r.delta.concentration_boundary && r.delta.non_differentiable);
+    assert!(r.vega.unwrap().concentration_boundary);
+    assert_eq!(r.delta.nullspace, [false, true, true]);
+    assert_eq!(r.curvature_margin_proxy.unwrap().margin.val, 0.00005);
+    let mut poisoned = v.clone();
+    poisoned[0].sensitivity.d2[0][0] = f64::INFINITY;
+    assert!(
+        checked
+            .evaluate(
+                &xs,
+                Some(&poisoned),
+                Some(&c),
+                MarginDerivativeScope::PrimitiveScalarChannels
+            )
+            .is_err()
+    );
+}

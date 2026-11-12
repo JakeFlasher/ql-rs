@@ -1294,19 +1294,47 @@ fn build_counter(
 }
 
 pub fn round_half_up_decimals(value: f64, decimals: u8) -> f64 {
-    if !value.is_finite() {
+    if !value.is_finite() || value == 0.0 {
         return value;
     }
-    let scale = 10_f64.powi(i32::from(decimals));
-    if !scale.is_finite() || scale == 0.0 {
+    // Work on the shortest round-trip decimal, not an epsilon-shifted binary product.
+    let text = value.abs().to_string();
+    let (mantissa, exponent) = text.split_once('e').map_or((text.as_str(), 0), |(m, e)| {
+        (m, e.parse::<i32>().expect("float decimal exponent"))
+    });
+    let places = mantissa.split_once('.').map_or(0, |(_, f)| f.len() as i32);
+    let mut digits = mantissa.replace('.', "").into_bytes();
+    let keep = digits.len() as i32 - places + exponent + i32::from(decimals);
+    if keep >= digits.len() as i32 {
         return value;
     }
-    let scaled = value * scale;
-    if !scaled.is_finite() {
-        return value;
+    let up = keep >= 0 && digits[keep as usize] >= b'5';
+    digits.truncate(keep.max(0) as usize);
+    if up {
+        let mut carry = true;
+        for digit in digits.iter_mut().rev() {
+            if *digit < b'9' {
+                *digit += 1;
+                carry = false;
+                break;
+            }
+            *digit = b'0';
+        }
+        if carry {
+            digits.insert(0, b'1');
+        }
     }
-    let magnitude = (scaled.abs() + 0.5 + 1e-12).floor();
-    magnitude.copysign(scaled) / scale
+    if digits.is_empty() {
+        return 0.0f64.copysign(value);
+    }
+    let rounded = format!(
+        "{}e-{}",
+        String::from_utf8(digits).expect("decimal digits"),
+        decimals
+    )
+    .parse::<f64>()
+    .expect("rounded decimal float");
+    rounded.copysign(value)
 }
 
 pub fn round_adjusted_conversion_price(value: f64, decimals: u8) -> f64 {
@@ -1365,6 +1393,9 @@ pub fn project_reset_price(
     prevailing: f64,
     decimals: u8,
 ) -> Option<f64> {
+    if cap.is_some_and(|cap| !cap.is_finite() || cap <= 0.0) {
+        return None;
+    }
     let scale = 10u128.checked_pow(u32::from(decimals))?;
     let (q, r, _) = tick_quotient(floor, decimals)?;
     let floor_ticks = q.checked_add(u128::from(r != 0))?;

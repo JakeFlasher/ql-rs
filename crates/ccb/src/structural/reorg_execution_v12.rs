@@ -393,6 +393,14 @@ fn validate(
             || c.class != old.class
             || c.catch_up_received_fen > c.catch_up_basis_fen
             || c.catch_up_received_fen > c.cash_satisfied_fen
+            || c.cash_satisfied_fen
+                .checked_sub(c.catch_up_received_fen)
+                .and_then(|separate| {
+                    c.admitted_fen
+                        .checked_sub(c.noncash_satisfied_fen)?
+                        .checked_sub(separate)
+                })
+                != Some(c.catch_up_basis_fen)
             || c.conditional_reduction_fen > c.restorable_fen
             || (s.phase != ReorgExecutionPhaseV12::Completed && c.discharged_fen > 0)
             || inst_balance(
@@ -411,6 +419,70 @@ fn validate(
     if s.assets.len() != cfg.assets.len() || s.securities.len() != cfg.securities.len() {
         return Err(invalid("missing property/security checkpoint ledger"));
     }
+    let replacement = if s.active_version == p.plan_id {
+        None
+    } else {
+        let m = cfg
+            .modifications
+            .iter()
+            .find(|m| m.new_version == s.active_version && m.old_version == p.plan_id)
+            .ok_or_else(|| invalid("unknown active replacement lineage"))?;
+        let vote = s
+            .votes
+            .iter()
+            .find(|r| r.version == m.new_version && !r.permission_meeting)
+            .ok_or_else(|| invalid("replacement lacks approval vote evidence"))?;
+        if !s.modification_used
+            || s.proposed_version.as_ref() != Some(&m.new_version)
+            || s.application_at.is_none()
+            || s.permission_at.is_none()
+            || s.application_at > s.permission_at
+            || s.permission_at > s.last_at
+            || m.affected_classes
+                .iter()
+                .any(|c| passes(cfg, vote).ok().and_then(|p| p.get(c).copied()) != Some(true))
+            || s.equity_value_fen.checked()? != m.equity_value_fen.checked()?
+        {
+            return Err(invalid("unapproved active replacement checkpoint"));
+        }
+        Some(m)
+    };
+    let expected = cfg
+        .installments
+        .iter()
+        .filter(|o| replacement.is_none() || s.performed.contains(&o.obligation_id))
+        .chain(replacement.into_iter().flat_map(|m| m.installments.iter()))
+        .collect::<Vec<_>>();
+    inst_unique(expected.iter().map(|o| o.obligation_id.as_str()))?;
+    if expected.len() != s.installments.len()
+        || expected.iter().any(|o| {
+            !s.installments
+                .iter()
+                .any(|x| x.obligation_id == o.obligation_id)
+        })
+    {
+        return Err(invalid("incomplete active execution obligations"));
+    }
+    let lots = cfg
+        .equity_lots
+        .iter()
+        .filter(|l| {
+            replacement.is_none()
+                || l.registered
+                || s.equity_lots
+                    .iter()
+                    .any(|x| x.lot_id == l.lot_id && x.registered)
+        })
+        .chain(replacement.into_iter().flat_map(|m| m.equity_lots.iter()))
+        .collect::<Vec<_>>();
+    inst_unique(lots.iter().map(|l| l.lot_id.as_str()))?;
+    if lots.len() != s.equity_lots.len()
+        || lots
+            .iter()
+            .any(|l| !s.equity_lots.iter().any(|x| x.lot_id == l.lot_id))
+    {
+        return Err(invalid("incomplete active execution equity"));
+    }
     for o in &s.installments {
         if o.claim_id.is_empty() {
             if o.beneficiary_actor.as_ref() != Some(&cfg.cost_recipient) || o.payer != estate(cfg) {
@@ -422,21 +494,17 @@ fn validate(
                 return Err(invalid("ambiguous installment beneficiary"));
             }
         }
-        let known = cfg
-            .installments
-            .iter()
-            .chain(cfg.modifications.iter().flat_map(|m| m.installments.iter()))
-            .any(|base| {
-                base.obligation_id == o.obligation_id
-                    && base.version == o.version
-                    && base.claim_id == o.claim_id
-                    && base.beneficiary_actor == o.beneficiary_actor
-                    && base.cash_fen == o.cash_fen
-                    && base.payer == o.payer
-                    && base.due_at == o.due_at
-                    && base.cure_through == o.cure_through
-                    && base.predecessors == o.predecessors
-            });
+        let known = expected.iter().any(|base| {
+            base.obligation_id == o.obligation_id
+                && base.version == o.version
+                && base.claim_id == o.claim_id
+                && base.beneficiary_actor == o.beneficiary_actor
+                && base.cash_fen == o.cash_fen
+                && base.payer == o.payer
+                && base.due_at == o.due_at
+                && base.cure_through == o.cure_through
+                && base.predecessors == o.predecessors
+        });
         if !known || o.cure_through < o.due_at.date {
             return Err(invalid("unbound execution installment"));
         }
@@ -524,22 +592,18 @@ fn validate(
         }
     }
     for l in &s.equity_lots {
-        let known = cfg
-            .equity_lots
-            .iter()
-            .chain(cfg.modifications.iter().flat_map(|m| m.equity_lots.iter()))
-            .any(|old| {
-                old.lot_id == l.lot_id
-                    && old.owner == l.owner
-                    && old.units == l.units
-                    && old.retained == l.retained
-                    && old.claim_id == l.claim_id
-                    && old.satisfaction_credit_fen == l.satisfaction_credit_fen
-                    && old.subscription_required_fen == l.subscription_required_fen
-                    && old.registration_at == l.registration_at
-                    && old.locked_through == l.locked_through
-                    && old.transferable_from == l.transferable_from
-            });
+        let known = lots.iter().any(|old| {
+            old.lot_id == l.lot_id
+                && old.owner == l.owner
+                && old.units == l.units
+                && old.retained == l.retained
+                && old.claim_id == l.claim_id
+                && old.satisfaction_credit_fen == l.satisfaction_credit_fen
+                && old.subscription_required_fen == l.subscription_required_fen
+                && old.registration_at == l.registration_at
+                && old.locked_through == l.locked_through
+                && old.transferable_from == l.transferable_from
+        });
         if !known {
             return Err(invalid("unbound execution equity lot"));
         }
@@ -674,9 +738,21 @@ pub fn import_confirmed_reorg_execution_state_v12(
     cfg: &ReorgExecutionConfigV12,
     confirmed: &ReorgStateV11,
 ) -> Result<ReorgExecutionStateV12, CbPricingError> {
+    import_execution(cfg, confirmed, &[])
+}
+fn import_execution(
+    cfg: &ReorgExecutionConfigV12,
+    confirmed: &ReorgStateV11,
+    splits: &[ReorgPriorReceiptSplitV12],
+) -> Result<ReorgExecutionStateV12, CbPricingError> {
     reorg_validate(&cfg.base, confirmed)?;
     if confirmed.confirmed_plan_id.as_deref() != Some(cfg.confirmed_plan_id.as_str())
-        || matches!(confirmed.phase, ReorgPhaseV11::Execution)
+        || !matches!(confirmed.phase, ReorgPhaseV11::CourtDecision)
+        || confirmed.last_processed.is_none()
+        || confirmed
+            .selected_plan_id
+            .as_ref()
+            .is_some_and(|id| id != &cfg.confirmed_plan_id)
         || !confirmed.issued_equity_units.is_empty()
         || confirmed.extinguished_fen_by_claim.values().any(|q| *q > 0)
     {
@@ -735,6 +811,40 @@ pub fn import_confirmed_reorg_execution_state_v12(
             "execution subscription/retained cap table mismatch",
         ));
     }
+    for o in &cfg.installments {
+        if o.version != p.plan_id
+            || (!o.claim_id.is_empty() && !p.distributions.iter().any(|d| d.claim_id == o.claim_id))
+        {
+            return Err(invalid("extra/unapproved execution obligation"));
+        }
+    }
+    for l in &cfg.equity_lots {
+        let owner = if let Some(id) = &l.claim_id {
+            if l.retained || !p.distributions.iter().any(|d| &d.claim_id == id) {
+                return Err(invalid("extra/unapproved claim equity"));
+            }
+            &confirmed
+                .claims
+                .iter()
+                .find(|c| &c.claim_id == id)
+                .ok_or_else(|| invalid("unknown equity claim"))?
+                .creditor
+        } else if l.retained {
+            &cfg.base.proposer
+        } else {
+            &p.investor
+        };
+        if &l.owner != owner {
+            return Err(invalid("execution equity beneficiary mismatch"));
+        }
+    }
+    inst_unique(splits.iter().map(|x| x.claim_id.as_str()))?;
+    if splits
+        .iter()
+        .any(|x| !confirmed.claims.iter().any(|c| c.claim_id == x.claim_id))
+    {
+        return Err(invalid("unknown prior-receipt split"));
+    }
     let mut claims = vec![];
     for c in &confirmed.claims {
         let promise = v11_add(
@@ -753,6 +863,36 @@ pub fn import_confirmed_reorg_execution_state_v12(
         if promise > remaining {
             return Err(invalid("promise exceeds original remaining claim"));
         }
+        let evidence = cfg
+            .assets
+            .iter()
+            .filter(|a| a.realized && c.collateral_asset_ids.contains(&a.asset_id))
+            .try_fold(0, |sum, a| {
+                if a.secured_paid_fen > 0
+                    && a.rank_groups.iter().flatten().any(|id| id != &c.claim_id)
+                {
+                    return Err(invalid("ambiguous per-claim collateral receipts"));
+                }
+                v11_add(sum, a.secured_paid_fen)
+            })?;
+        let (collateral, group) =
+            if let Some(split) = splits.iter().find(|x| x.claim_id == c.claim_id) {
+                if v11_add(split.collateral_fen, split.group_fen)? != c.prior_recovered_fen
+                    || split.collateral_fen != evidence
+                {
+                    return Err(invalid("prior-receipt split disagrees with asset evidence"));
+                }
+                (split.collateral_fen, split.group_fen)
+            } else if c.collateral_asset_ids.is_empty() {
+                (0, c.prior_recovered_fen)
+            } else {
+                if evidence != c.prior_recovered_fen {
+                    return Err(invalid(
+                        "mixed prior receipts require explicit decomposition",
+                    ));
+                }
+                (evidence, 0)
+            };
         claims.push(ReorgExecutionClaimV12 {
             claim_id: c.claim_id.clone(),
             creditor: c.creditor.clone(),
@@ -766,16 +906,8 @@ pub fn import_confirmed_reorg_execution_state_v12(
             promised_fen: promise,
             unpaid_promise_fen: promise,
             conditional_reduction_fen: remaining - promise,
-            catch_up_basis_fen: if c.collateral_asset_ids.is_empty() {
-                c.admitted_fen
-            } else {
-                remaining
-            },
-            catch_up_received_fen: if c.collateral_asset_ids.is_empty() {
-                c.prior_recovered_fen
-            } else {
-                0
-            },
+            catch_up_basis_fen: v11_sub(c.admitted_fen, collateral)?,
+            catch_up_received_fen: group,
             deficiency_to_ordinary: c.deficiency_to_ordinary,
             voting_eligible: c.voting_eligible,
         });
@@ -1538,6 +1670,7 @@ fn act(
     Ok(())
 }
 fn court(
+    submission: Option<&InstitutionalInstant>,
     cfg: &ReorgExecutionConfigV12,
     s: &mut ReorgExecutionStateV12,
     n: &ReorgExecutionNodeV12,
@@ -1621,7 +1754,11 @@ fn court(
                 .ok_or_else(|| v11_tail("missing affected-class revote"))?;
             let passes = passes(cfg, r)?;
             if version != &m.new_version
-                || n.at.date > deadline
+                || submission.unwrap_or(&n.at).date > deadline
+                || submission.unwrap_or(&n.at) > &n.at
+                || s.permission_at
+                    .as_ref()
+                    .is_some_and(|t| submission.unwrap_or(&n.at) < t)
                 || !*protected_floors_satisfied
                 || m.affected_classes
                     .iter()
@@ -1807,9 +1944,17 @@ fn finish(
     input: &ReorgExecutionStateV12,
     n: &ReorgExecutionNodeV12,
 ) -> Result<ReorgExecutionStateV12, CbPricingError> {
+    finish_with_submission(cfg, input, n, None)
+}
+fn finish_with_submission(
+    cfg: &ReorgExecutionConfigV12,
+    input: &ReorgExecutionStateV12,
+    n: &ReorgExecutionNodeV12,
+    submission: Option<&InstitutionalInstant>,
+) -> Result<ReorgExecutionStateV12, CbPricingError> {
     let mut s = input.clone();
     complete(cfg, &mut s, n)?;
-    court(cfg, &mut s, n)?;
+    court(submission, cfg, &mut s, n)?;
     for c in &mut s.claims {
         c.promised_fen = v11_add(
             v11_sum(
@@ -1920,6 +2065,16 @@ pub fn liquidate_failed_reorg_execution_v12(
     at: &InstitutionalInstant,
     calendar: &ChinaExchangeCalendar,
 ) -> Result<ReorgExecutionWaterfallV12, CbPricingError> {
+    liquidate_with_recourse(cfg, input, at, calendar, &[], &mut BTreeMap::new())
+}
+fn liquidate_with_recourse(
+    cfg: &ReorgExecutionConfigV12,
+    input: &ReorgExecutionStateV12,
+    at: &InstitutionalInstant,
+    calendar: &ChinaExchangeCalendar,
+    recourse: &[ReorgSecurityRecourseTermsV12],
+    recovered: &mut BTreeMap<String, Fen>,
+) -> Result<ReorgExecutionWaterfallV12, CbPricingError> {
     validate(cfg, input)?;
     if !matches!(
         input.phase,
@@ -2023,11 +2178,45 @@ pub fn liquidate_failed_reorg_execution_v12(
                 .map(|c| c.claim_id.clone())
                 .collect::<Vec<_>>();
             let cash = *account(&mut s, &domain);
-            let (amounts, exact) = catch_up(&s, &ids, cash)?;
+            // A recourse guarantor substitutes in the original participation, never
+            // alongside a duplicate estate claim. Partial satisfaction refunds excess.
+            let mut participation = s.clone();
+            for r in recourse {
+                let sec = s
+                    .securities
+                    .iter()
+                    .find(|x| x.security_id == r.security_id)
+                    .ok_or_else(|| invalid("unknown recourse security"))?;
+                let refund = recovered.get(&r.security_id).copied().unwrap_or(0);
+                let i = claim_index(&participation, &r.claim_id)?;
+                let c = &mut participation.claims[i];
+                c.catch_up_basis_fen = v11_add(c.catch_up_basis_fen, sec.paid_cash_fen)?;
+                c.catch_up_received_fen = v11_add(c.catch_up_received_fen, refund)?;
+                c.restorable_fen = v11_add(c.restorable_fen, v11_sub(sec.paid_cash_fen, refund)?)?;
+            }
+            let (amounts, exact) = catch_up(&participation, &ids, cash)?;
             targets.extend(exact);
             for (id, q) in amounts {
                 *account(&mut s, &domain) -= q;
-                paid(&mut s, &id, q, false)?;
+                let creditor_payment = q.min(s.claims[claim_index(&s, &id)?].restorable_fen);
+                paid(&mut s, &id, creditor_payment, false)?;
+                if q > creditor_payment {
+                    let r = recourse
+                        .iter()
+                        .find(|r| r.claim_id == id)
+                        .ok_or_else(|| invalid("excess estate receipt lacks recourse owner"))?;
+                    let provider = s
+                        .securities
+                        .iter()
+                        .find(|x| x.security_id == r.security_id)
+                        .expect("validated recourse")
+                        .provider
+                        .clone();
+                    let refund = q - creditor_payment;
+                    credit(&mut s, &provider, refund)?;
+                    let paid = recovered.entry(r.security_id.clone()).or_default();
+                    *paid = v11_add(*paid, refund)?;
+                }
                 estate_paid_fen.insert(id, q);
             }
         }
@@ -2222,4 +2411,185 @@ pub fn verify_cb_eb_reorg_execution_deviation_v12(
         cfg.max_actions_per_stage,
         profile,
     )
+}
+
+/// Explicit source split; aggregate V11 receipts alone cannot identify a mixed history.
+#[derive(Clone, Debug)]
+pub struct ReorgPriorReceiptSplitV12 {
+    pub claim_id: String,
+    pub collateral_fen: Fen,
+    pub group_fen: Fen,
+}
+/// Timely asserted Art. 51 substitution and excess-receipt refund rights.
+/// One resolved beneficiary per security avoids guessing allocation of past payments.
+#[derive(Clone, Debug)]
+pub struct ReorgSecurityRecourseTermsV12 {
+    pub security_id: String,
+    pub claim_id: String,
+    pub authority_id: String,
+}
+#[derive(Clone, Debug)]
+pub struct ReorgExecutionExtendedConfigV12 {
+    pub base: ReorgExecutionConfigV12,
+    pub prior_receipts: Vec<ReorgPriorReceiptSplitV12>,
+    pub recourse: Vec<ReorgSecurityRecourseTermsV12>,
+}
+#[derive(Clone, Debug)]
+pub struct ReorgExecutionExtendedStateV12 {
+    pub execution: ReorgExecutionStateV12,
+    pub replacement_submissions: BTreeMap<String, InstitutionalInstant>,
+    pub recourse_recovered_fen: BTreeMap<String, Fen>,
+}
+#[derive(Clone, Debug)]
+pub struct ReorgExecutionExtendedWaterfallV12 {
+    pub state: ReorgExecutionExtendedStateV12,
+    pub waterfall: ReorgExecutionWaterfallV12,
+}
+pub fn import_confirmed_reorg_execution_state_with_court_v12(
+    cfg: &ReorgExecutionConfigV12,
+    confirmed: &ReorgStateV11,
+    court: &ResolvedCourtAssessmentV11,
+) -> Result<ReorgExecutionStateV12, CbPricingError> {
+    if court.authority_id.is_empty()
+        || !court.approves
+        || !court.business_feasible
+        || !court.equity_adjustment_fair
+        || court.plan_id != cfg.confirmed_plan_id
+        || confirmed.last_processed.as_ref() != Some(&court.at)
+    {
+        return Err(invalid(
+            "confirmation order does not bind trusted V11 checkpoint",
+        ));
+    }
+    import_confirmed_reorg_execution_state_v12(cfg, confirmed)
+}
+fn validate_extended(
+    cfg: &ReorgExecutionExtendedConfigV12,
+    s: &ReorgExecutionExtendedStateV12,
+) -> Result<(), CbPricingError> {
+    validate(&cfg.base, &s.execution)?;
+    inst_unique(cfg.recourse.iter().map(|r| r.security_id.as_str()))?;
+    inst_unique(cfg.recourse.iter().map(|r| r.claim_id.as_str()))?;
+    for r in &cfg.recourse {
+        let sec = s
+            .execution
+            .securities
+            .iter()
+            .find(|x| x.security_id == r.security_id)
+            .ok_or_else(|| invalid("unknown recourse security"))?;
+        if r.authority_id.is_empty()
+            || sec.beneficiary_claim_ids != [r.claim_id.clone()]
+            || s.recourse_recovered_fen
+                .get(&r.security_id)
+                .copied()
+                .unwrap_or(0)
+                > sec.paid_cash_fen
+        {
+            return Err(invalid("unresolved recourse allocation/authority"));
+        }
+    }
+    if s.recourse_recovered_fen
+        .keys()
+        .any(|id| !cfg.recourse.iter().any(|r| &r.security_id == id))
+        || (s.execution.phase == ReorgExecutionPhaseV12::Completed
+            && s.recourse_recovered_fen.values().any(|v| *v > 0))
+    {
+        return Err(invalid("unknown or post-completion recourse"));
+    }
+    for (version, at) in &s.replacement_submissions {
+        let permission = s
+            .execution
+            .permission_at
+            .as_ref()
+            .ok_or_else(|| invalid("submission lacks permission"))?;
+        if Some(version) != s.execution.proposed_version.as_ref()
+            || !cfg
+                .base
+                .modifications
+                .iter()
+                .any(|m| &m.new_version == version)
+            || at < permission
+            || at.date > permission.date.add_months(6, false)
+            || s.execution.last_at.as_ref().is_none_or(|last| at > last)
+        {
+            return Err(invalid("invalid version-bound replacement submission"));
+        }
+    }
+    Ok(())
+}
+pub fn import_confirmed_reorg_execution_state_extended_v12(
+    cfg: &ReorgExecutionExtendedConfigV12,
+    confirmed: &ReorgStateV11,
+) -> Result<ReorgExecutionExtendedStateV12, CbPricingError> {
+    let s = ReorgExecutionExtendedStateV12 {
+        execution: import_execution(&cfg.base, confirmed, &cfg.prior_receipts)?,
+        replacement_submissions: BTreeMap::new(),
+        recourse_recovered_fen: BTreeMap::new(),
+    };
+    validate_extended(cfg, &s)?;
+    Ok(s)
+}
+pub fn submit_reorg_replacement_plan_v12(
+    cfg: &ReorgExecutionExtendedConfigV12,
+    input: &ReorgExecutionExtendedStateV12,
+    version: &str,
+    at: &InstitutionalInstant,
+) -> Result<ReorgExecutionExtendedStateV12, CbPricingError> {
+    validate_extended(cfg, input)?;
+    let mut s = input.clone();
+    if s.replacement_submissions.contains_key(version)
+        || s.execution.last_at.as_ref().is_some_and(|t| at < t)
+        || !matches!(
+            s.execution.phase,
+            ReorgExecutionPhaseV12::ModificationPermitted
+                | ReorgExecutionPhaseV12::ReplacementVoting
+        )
+    {
+        return Err(invalid("duplicate/retroactive replacement submission"));
+    }
+    s.replacement_submissions.insert(version.into(), at.clone());
+    s.execution.last_at = Some(at.clone());
+    validate_extended(cfg, &s)?;
+    Ok(s)
+}
+pub fn advance_reorg_execution_state_extended_v12(
+    cfg: &ReorgExecutionExtendedConfigV12,
+    input: &ReorgExecutionExtendedStateV12,
+    node: &ReorgExecutionNodeV12,
+    choices: &[(ActorIdV11, ReorgExecutionActionV12)],
+    calendar: &ChinaExchangeCalendar,
+) -> Result<ReorgExecutionExtendedStateV12, CbPricingError> {
+    validate_extended(cfg, input)?;
+    let mut s = input.clone();
+    let mut execution = enter(&cfg.base, &s.execution, node, calendar)?;
+    for (actor, action) in choices {
+        act(&cfg.base, &mut execution, node, actor, action)?;
+    }
+    let submission = execution
+        .proposed_version
+        .as_ref()
+        .and_then(|v| s.replacement_submissions.get(v));
+    s.execution = finish_with_submission(&cfg.base, &execution, node, submission)?;
+    validate_extended(cfg, &s)?;
+    Ok(s)
+}
+pub fn liquidate_failed_reorg_execution_extended_v12(
+    cfg: &ReorgExecutionExtendedConfigV12,
+    input: &ReorgExecutionExtendedStateV12,
+    at: &InstitutionalInstant,
+    calendar: &ChinaExchangeCalendar,
+) -> Result<ReorgExecutionExtendedWaterfallV12, CbPricingError> {
+    validate_extended(cfg, input)?;
+    let mut state = input.clone();
+    let waterfall = liquidate_with_recourse(
+        &cfg.base,
+        &state.execution,
+        at,
+        calendar,
+        &cfg.recourse,
+        &mut state.recourse_recovered_fen,
+    )?;
+    state.execution = waterfall.state.clone();
+    validate_extended(cfg, &state)?;
+    Ok(ReorgExecutionExtendedWaterfallV12 { state, waterfall })
 }

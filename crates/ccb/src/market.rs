@@ -439,8 +439,56 @@ impl DiscountCurveView<'_> {
     }
 
     pub fn zero_rate(&self, time: f64) -> Result<f64, CbMarketError> {
-        let discount = self.discount_factor(time)?;
-        Ok(-discount.ln() / time.max(1e-8))
+        self.validate_time(time)?;
+        self.average_log_slope(0.0, time)
+    }
+
+    // Integrate node log-slopes directly: forming DF first loses short-tenor rates.
+    // Equal endpoints use the outgoing slab, including at the first knot.
+    fn average_log_slope(&self, left: f64, right: f64) -> Result<f64, CbMarketError> {
+        let times = &self.curve.times;
+        let discounts = &self.curve.discounts;
+        if times.is_empty()
+            || times.len() != discounts.len()
+            || times.iter().any(|t| !t.is_finite() || *t <= 0.0)
+            || times.windows(2).any(|w| w[0] >= w[1])
+            || discounts.iter().any(|d| !d.is_finite() || *d <= 0.0)
+        {
+            return Err(CbMarketError::InvalidMarketInput(
+                "invalid discount nodes".into(),
+            ));
+        }
+        let slope = |t| {
+            let k = times.partition_point(|x| *x <= t);
+            if k == 0 || times.len() == 1 {
+                -discounts[0].ln() / times[0]
+            } else {
+                let k = k.min(times.len() - 1);
+                (discounts[k - 1].ln() - discounts[k].ln()) / (times[k] - times[k - 1])
+            }
+        };
+        let rate = if right == left {
+            slope(left)
+        } else {
+            let mut start = left;
+            let mut average = 0.0;
+            for end in times
+                .iter()
+                .copied()
+                .filter(|t| *t > left && *t < right)
+                .chain(std::iter::once(right))
+            {
+                average += ((end - start) / (right - left)) * slope(start);
+                start = end;
+            }
+            average
+        };
+        if !rate.is_finite() {
+            return Err(CbMarketError::InvalidMarketInput(
+                "nonfinite discount slope".into(),
+            ));
+        }
+        Ok(rate)
     }
 }
 
@@ -465,9 +513,9 @@ impl ForwardCurveView<'_> {
                 "forward query times must be finite with 0 <= left <= right".into(),
             ));
         }
-        let left = self.discount_view.discount_factor(left_time)?;
-        let right = self.discount_view.discount_factor(right_time)?;
-        Ok((left / right).ln() / (right_time - left_time).max(1e-8))
+        self.discount_view.validate_time(left_time)?;
+        self.discount_view.validate_time(right_time)?;
+        self.discount_view.average_log_slope(left_time, right_time)
     }
 }
 
@@ -1682,7 +1730,7 @@ impl ConvertibleMarketSnapshot {
 
     /// Numerical coefficient knots, never additional legal/session dates.
     pub fn curve_knot_times(&self, maturity: f64) -> Vec<f64> {
-        let mut times = Vec::new();
+        let mut times = self.discount_curve.times.clone();
         if let Some(curve) = &self.credit_curve {
             times.extend(curve.pillar_times.iter().copied());
         }

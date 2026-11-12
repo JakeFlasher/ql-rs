@@ -62870,3 +62870,31 @@ fn w12_historical_partial_redemption_retains_exact_entitlement() {
         );
     }
 }
+
+#[test]
+fn w13_shortest_decimal_half_up_neighbors_and_signed_extremes() {
+    for (x, want) in [
+        (f64::from_bits(1.005f64.to_bits() - 1), 1.00),
+        (1.005, 1.01),
+        (f64::from_bits(1.005f64.to_bits() + 1), 1.01),
+        (1.235, 1.24),
+    ] {
+        assert_eq!(ccb::state::round_half_up_decimals(x, 2), want);
+        assert_eq!(ccb::state::round_half_up_decimals(-x, 2), -want);
+    }
+    assert_eq!(
+        ccb::state::round_half_up_decimals(-0.0, 2).to_bits(),
+        (-0.0f64).to_bits()
+    );
+    for d in [0, 2, 100, 255] {
+        for x in [1e200, -1e200, f64::MAX, -f64::MAX] {
+            assert_eq!(ccb::state::round_half_up_decimals(x, d), x);
+        }
+    }
+    assert!(ccb::state::round_half_up_decimals(f64::NAN, 2).is_nan());
+    assert_eq!(
+        ccb::state::round_half_up_decimals(f64::INFINITY, 2),
+        f64::INFINITY
+    );
+    assert_eq!(ccb::state::round_half_up_decimals(1e-100, 100), 1e-100);
+}

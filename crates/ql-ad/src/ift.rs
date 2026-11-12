@@ -256,44 +256,50 @@ impl std::error::Error for AdError {}
 /// Lift a converged scalar root into an AD scalar. The residual is evaluated once
 /// at the converged root; `f_x` is the scalar derivative with respect to the root.
 pub fn ift_lift_1d<T: Real, F: FnOnce(T) -> T>(x_star: f64, residual: F, f_x: T, f_xx: f64) -> T {
-    // A singular/non-finite Jacobian cannot be lifted reliably.  Returning a
-    // primal constant is preferable to injecting infinities/NaNs into every
-    // sensitivity lane.
-    let fx0 = f_x.val();
-    if !fx0.is_finite() || fx0.abs() <= 1e-14 {
-        return T::from_f64(x_star);
-    }
-
-    // Evaluate the graph once.  The primal component performs one Newton
-    // polish while the tangent/adjoint components provide the exact implicit
-    // lift; evaluating the residual repeatedly would duplicate a TapeVar
-    // pricing graph on the active reverse tape.
-    let x = T::from_f64(x_star);
-    let r_eval = residual(x);
-    let r0 = r_eval.val();
-    let x_polished = T::from_f64(x_star - r0 / fx0);
-    let d_tan = -(r_eval - T::from_f64(r0)) / f_x;
-    x_polished + d_tan - T::from_f64(0.5 * f_xx) * d_tan * d_tan / f_x
+    // The compatibility API returns a primal constant when a lift is invalid.
+    try_ift_lift_1d(x_star, residual, f_x, f_xx).unwrap_or_else(|_| T::from_f64(x_star))
 }
 
-/// Fallible counterpart to [`ift_lift_1d`].  Existing callers retain the
-/// backwards-compatible infallible API above; new solvers can surface a typed
-/// domain error instead of silently returning a constant when the Jacobian is
-/// unusable.
+/// Checked implicit lift. Rejects non-finite stored lanes and restores the active
+/// tape checkpoint on error. Reverse scalars check primal storage, not adjoints.
 pub fn try_ift_lift_1d<T: Real, F: FnOnce(T) -> T>(
     x_star: f64,
     residual: F,
     f_x: T,
     f_xx: f64,
 ) -> Result<T, AdError> {
-    let fx0 = f_x.val();
-    if !fx0.is_finite() {
-        return Err(AdError::NonFiniteJacobian);
+    let saved = crate::TapeScope::try_with_active(|t| (t.len(), t.mark()));
+    let result = (|| {
+        let fx0 = f_x.val();
+        if !x_star.is_finite() || !f_x.all_lanes_finite() || !f_xx.is_finite() {
+            return Err(AdError::NonFiniteJacobian);
+        }
+        if fx0.abs() <= 1e-14 {
+            return Err(AdError::SingularJacobian);
+        }
+        // Evaluate the residual once: repeated calls would duplicate tape graphs.
+        let r_eval = residual(T::from_f64(x_star));
+        if !r_eval.all_lanes_finite() {
+            return Err(AdError::NonFiniteJacobian);
+        }
+        let r0 = r_eval.val();
+        let x_polished = T::from_f64(x_star - r0 / fx0);
+        let d_tan = -(r_eval - T::from_f64(r0)) / f_x;
+        let lifted = x_polished + d_tan - T::from_f64(0.5 * f_xx) * d_tan * d_tan / f_x;
+        if !lifted.all_lanes_finite() {
+            return Err(AdError::NonFiniteJacobian);
+        }
+        Ok(lifted)
+    })();
+    if result.is_err()
+        && let Some((len, mark)) = saved
+    {
+        crate::TapeScope::try_with_active(|t| {
+            t.ops.truncate(len);
+            t.mark = mark;
+        });
     }
-    if fx0.abs() <= 1e-14 {
-        return Err(AdError::SingularJacobian);
-    }
-    Ok(ift_lift_1d(x_star, residual, f_x, f_xx))
+    result
 }
 
 #[derive(Debug, Clone)]

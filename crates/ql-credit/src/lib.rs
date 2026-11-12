@@ -245,7 +245,32 @@ impl<T: Real> SurvivalProbabilityCurve<T> {
         (-acc).exp()
     }
     pub fn default_probability(&self, t1: f64, t2: f64) -> T {
-        self.survival_probability(t1) - self.survival_probability(t2)
+        if t1.is_nan() || t2.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
+        let lo = t1.min(t2).max(0.0);
+        let hi = t1.max(t2).max(0.0);
+        if lo == hi {
+            return T::zero();
+        }
+        let n = self.pillar_times.len().min(self.hazard_rates.len());
+        let mut increment = T::zero();
+        let mut left = lo;
+        for (i, &right) in self.pillar_times[..n].iter().enumerate() {
+            if right > left {
+                let end = right.min(hi);
+                increment += self.hazard_rates[i] * (end - left);
+                left = end;
+                if left == hi {
+                    break;
+                }
+            }
+        }
+        if left < hi && n > 0 {
+            increment += self.hazard_rates[n - 1] * (hi - left);
+        }
+        let p = self.survival_probability(lo) * (-(-increment).exp_m1());
+        if t1 > t2 { -p } else { p }
     }
     pub fn to_ad<S: Real>(&self, nodes: &[S]) -> SurvivalProbabilityCurve<S> {
         SurvivalProbabilityCurve::new(

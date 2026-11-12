@@ -14626,3 +14626,6 @@ mod exact_strategy_tests {
 
 mod cliff_v12;
 pub use cliff_v12::*;
+
+mod mna_compensation_v13;
+pub use mna_compensation_v13::*;

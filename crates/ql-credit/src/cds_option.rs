@@ -29,8 +29,20 @@ pub fn black_cds_option_price<T: Real>(
     } else {
         (strike_spread - forward_spread).max_val(T::zero())
     };
-    let option = if std.val() < 1e-14 || forward_spread.val() <= 0.0 || strike_spread.val() <= 0.0 {
-        risky_annuity * intrinsic
+    let option = if std.val() == 0.0 || forward_spread.val() <= 0.0 || strike_spread.val() <= 0.0 {
+        let moneyness = forward_spread - strike_spread;
+        if vol.val() == 0.0
+            && expiry.val() > 0.0
+            && forward_spread.val() > 0.0
+            && strike_spread.val() > 0.0
+            && moneyness.val() == 0.0
+            && !moneyness.has_nonzero_derivative_lanes()
+        {
+            // Fixed-ATM right vega of the spread leg; FEP is unchanged below.
+            risky_annuity * vol * forward_spread * (expiry / std::f64::consts::TAU).sqrt()
+        } else {
+            risky_annuity * intrinsic
+        }
     } else {
         let d1 = ((forward_spread / strike_spread).ln() + std * std * 0.5) / std;
         let d2 = d1 - std;

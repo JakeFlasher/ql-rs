@@ -1343,3 +1343,95 @@ fn w12_checked_fields_and_cross_factor_installation_are_atomic() {
     desk.set_scenario(ScenarioKind::RatesPlus50Bp);
     assert!(desk.convertible_cross_factor_stress_snapshot().is_none());
 }
+
+#[test]
+fn quote_novation_snapshot_atomic_install_and_eight_invalidation_axes() {
+    use ql_terminal::*;
+    let pullback = ql_portfolio::implicit_convertible_quote_pullback::<2>(
+        &[100.0],
+        &["spot".into()],
+        &[100.0],
+        &[1.0],
+        |k, q| Ok(vec![k[0] - q[0]]),
+        |k, _| Ok(k.to_vec()),
+    )
+    .unwrap();
+    for axis in 0..8 {
+        let mut desk = DeskWorkstation::new();
+        let mut pullback = pullback.clone();
+        pullback.as_of = Some(desk.base_market.ref_date);
+        pullback.currency = Some(ccb::Currency::Cny);
+
+        let snapshot = ConvertibleDeskSnapshot::try_from_book_cash(
+            desk.base_market.ref_date,
+            ScenarioKind::Normal,
+            "quote-test",
+            "FrozenSurrogateInitialStateQuotePullback",
+            ccb::Currency::Cny,
+            100.0,
+            100.0,
+            100.0,
+            100.0,
+            0.0,
+            1.0,
+        )
+        .unwrap();
+        let base = ConvertibleCrossFactorStressDeskSnapshot {
+            market_binding: desk.base_market.clone(),
+            snapshot,
+            spot_block: None,
+            compression: None,
+            curvature: None,
+            compression_hedge: None,
+        };
+        let wrapped = ConvertibleQuoteNovationDeskSnapshot {
+            base,
+            pullback: std::sync::Arc::new(pullback.clone()),
+            channels: None,
+            proposal: None,
+            legal_sets: Vec::new(),
+        };
+        let before = (
+            desk.dag.total_curve_recomputes,
+            desk.dag.total_trade_recomputes,
+            desk.dag.cached_trade_count(),
+        );
+        desk.try_install_convertible_quote_novation_snapshot(wrapped.clone())
+            .unwrap();
+        let mut bad = wrapped.clone();
+        std::sync::Arc::make_mut(&mut bad.pullback).states[0].hessian[0][0] = f64::NAN;
+        assert!(
+            desk.try_install_convertible_quote_novation_snapshot(bad)
+                .is_err()
+        );
+        assert_eq!(desk.convertible_quote_novation_snapshot(), Some(&wrapped));
+        assert_eq!(
+            before,
+            (
+                desk.dag.total_curve_recomputes,
+                desk.dag.total_trade_recomputes,
+                desk.dag.cached_trade_count()
+            )
+        );
+        if axis == 7 {
+            desk.clear_convertible_quote_novation_snapshot();
+            assert!(desk.convertible_quote_novation_snapshot().is_none());
+            desk.try_install_convertible_quote_novation_snapshot(wrapped.clone())
+                .unwrap();
+        }
+        match axis {
+            0 => desk.base_market.eq_spot += 1.0,
+            1 => desk.base_market.eq_vol += 0.01,
+            2 => desk.base_market.ois_quotes[0] += 1e-4,
+            3 => desk.base_market.fwd_quotes[0] += 1e-4,
+            4 => desk.base_market.heston_params.rho += 0.01,
+            5 => desk
+                .base_market
+                .inflation_quotes
+                .push(("quote-test".into(), 0.02)),
+            6 => desk.set_scenario(ScenarioKind::RatesPlus50Bp),
+            _ => desk.clear_convertible_desk_snapshot(),
+        }
+        assert!(desk.convertible_quote_novation_snapshot().is_none());
+    }
+}

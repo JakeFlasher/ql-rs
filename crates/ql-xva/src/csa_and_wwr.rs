@@ -7539,3 +7539,122 @@ pub fn evaluate_pykhtin_mpor_exposure<S: Real>(
         collateral_benefit,
     }
 }
+
+/// Units of a declared shock, not a regulatory SIMM parameter set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarginShockUnit {
+    SpotCurrency,
+    DecimalRate,
+    DecimalVolatility,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarginDerivativeScope {
+    /// Inputs already carry derivatives of primitive scalar margin ingredients.
+    PrimitiveScalarChannels,
+    /// A new quote-delta/quote-Hessian definition cannot supply margin risk from T/U alone.
+    QuoteRedefinedMargin,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct VolatilityQuoteSensitivity<T> {
+    pub quote_id: String,
+    /// Cash per unit decimal volatility, measured rather than inferred from absent factors.
+    pub sensitivity: T,
+    pub shock: f64,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurvatureMarginProxy<T> {
+    pub factor_ids: [String; 2],
+    pub units: [MarginShockUnit; 2],
+    pub shocks: [f64; 2],
+    pub hessian: T,
+}
+/// Additive component evaluator using the public checked SIMM norm machinery.
+/// Curvature is the norm of supplied `0.5 * H_ab * shock_a * shock_b` terms,
+/// not regulatory stressed-repricing curvature. Component margins are added.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckedVegaCurvatureImModel {
+    pub delta: crate::CheckedCrossClassImModel,
+    pub vega: Option<crate::CheckedCrossClassImModel>,
+    pub curvature: Option<crate::CheckedCrossClassImModel>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckedVegaCurvatureImResult<T: Real> {
+    pub delta: crate::CrossClassImResult<T>,
+    pub vega: Option<crate::CrossClassImResult<T>>,
+    pub curvature_margin_proxy: Option<crate::CrossClassImResult<T>>,
+    pub total: T,
+    pub scope: MarginDerivativeScope,
+}
+impl CheckedVegaCurvatureImModel {
+    pub fn evaluate<T: crate::SensitivityImScalar>(
+        &self,
+        delta: &[T],
+        vega: Option<&[VolatilityQuoteSensitivity<T>]>,
+        curvature: Option<&[CurvatureMarginProxy<T>]>,
+        scope: MarginDerivativeScope,
+    ) -> Result<CheckedVegaCurvatureImResult<T>, &'static str> {
+        if scope == MarginDerivativeScope::QuoteRedefinedMargin && T::ORDER > 0 {
+            return Err(
+                "quote-redefined margin risk requires third/fourth-order pricing and map jets",
+            );
+        }
+        let delta = self.delta.evaluate_netted(delta)?;
+        let vega = match (&self.vega, vega) {
+            (Some(model), Some(xs)) if !xs.is_empty() => {
+                if xs.iter().enumerate().any(|(i, x)| {
+                    x.quote_id.trim().is_empty()
+                        || xs[..i].iter().any(|p| p.quote_id == x.quote_id)
+                        || !x.shock.is_finite()
+                        || x.shock <= 0.0
+                        || !x.sensitivity.finite()
+                }) {
+                    return Err("invalid genuine volatility quote sensitivities");
+                }
+                Some(
+                    model.evaluate_netted(
+                        &xs.iter()
+                            .map(|x| x.sensitivity * x.shock)
+                            .collect::<Vec<_>>(),
+                    )?,
+                )
+            }
+            (None, None) => None,
+            _ => return Err("vega requires genuine volatility quote factors; missing is not zero"),
+        };
+        let curvature_margin_proxy = match (&self.curvature, curvature) {
+            (Some(model), Some(xs)) if !xs.is_empty() => {
+                if xs.iter().any(|x| {
+                    x.factor_ids.iter().any(|id| id.trim().is_empty())
+                        || x.shocks.iter().any(|s| !s.is_finite() || *s <= 0.0)
+                        || !x.hessian.finite()
+                }) {
+                    return Err("invalid curvature proxy shock units or Hessian");
+                }
+                Some(
+                    model.evaluate_netted(
+                        &xs.iter()
+                            .map(|x| x.hessian * 0.5 * x.shocks[0] * x.shocks[1])
+                            .collect::<Vec<_>>(),
+                    )?,
+                )
+            }
+            (None, None) => None,
+            _ => return Err("curvature proxy requires explicitly unit-tagged shock terms"),
+        };
+        let total = delta.margin
+            + vega.as_ref().map_or(T::zero(), |v| v.margin)
+            + curvature_margin_proxy
+                .as_ref()
+                .map_or(T::zero(), |v| v.margin);
+        if !total.finite() {
+            return Err("margin component aggregation overflow");
+        }
+        Ok(CheckedVegaCurvatureImResult {
+            delta,
+            vega,
+            curvature_margin_proxy,
+            total,
+            scope,
+        })
+    }
+}

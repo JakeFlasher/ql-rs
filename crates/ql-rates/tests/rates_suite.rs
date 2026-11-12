@@ -711,3 +711,99 @@ mod w12_g2_variance {
         println!("F06 maximum crossover jump={jump:.17e}; affine jet residual={affine_error:.17e}");
     }
 }
+
+#[test]
+fn cash_swaption_stub_annuity_matches_product_oracle_and_guards() {
+    use ql_ad::{Dual2, Real};
+    use ql_curves::FlatForwardCurve;
+    use ql_rates::{EuropeanSwaption, SwaptionSettlement};
+    use ql_time::Date;
+    let date = Date::from_ymd(2024, 1, 1).unwrap();
+    let rate = 0.03_f64;
+    let par = ((-rate).exp() - (-2.0 * rate).exp())
+        / (0.25 * (-1.25 * rate).exp() + 0.75 * (-2.0 * rate).exp());
+    let s = EuropeanSwaption {
+        notional: 1e6,
+        strike: par,
+        expiry: 1.0,
+        swap_times: vec![1.0, 1.25, 2.0],
+        is_payer: true,
+        settlement: SwaptionSettlement::CashParYield,
+    };
+    let curve = FlatForwardCurve::new(date, rate);
+    let price = s.price_bachelier(&curve, &curve, 0.01);
+    assert!((price - 3778.430622850719).abs() < 1e-9);
+    let r = Dual2::<2>::variable(rate, 0);
+    let v = Dual2::<2>::variable(0.01, 1);
+    let curve_ad = FlatForwardCurve::new(date, r);
+    let got = s.price_bachelier(&curve_ad, &curve_ad, v);
+    let forward =
+        ((-r).exp() - (-r * 2.0).exp()) / ((-r * 1.25).exp() * 0.25 + (-r * 2.0).exp() * 0.75);
+    let d1 = Dual2::one() + forward * 0.25;
+    let d2 = Dual2::one() + forward * 0.75;
+    let annuity = (-r).exp() * (Dual2::from_value(0.25) / d1 + Dual2::from_value(0.75) / (d1 * d2));
+    let d = (forward - par) / v;
+    let expected = annuity * ((forward - par) * d.norm_cdf() + v * d.norm_pdf()) * 1e6;
+    for (a, b) in got.d1.into_iter().chain(got.d2.into_iter().flatten()).zip(
+        expected
+            .d1
+            .into_iter()
+            .chain(expected.d2.into_iter().flatten()),
+    ) {
+        assert!(
+            (a - b).abs() < 1e-8 * b.abs().max(1.0),
+            "stub jet {a} != {b}"
+        );
+    }
+    assert!((s.price_sabr_bachelier(&curve, &curve, 0.01, 0.0, 0.0, 0.0) - price).abs() < 1e-9);
+    for times in [
+        vec![1.0, 1.0, 2.0],
+        vec![1.0, 2.0, 1.5],
+        vec![1.0, f64::NAN, 2.0],
+    ] {
+        let bad = EuropeanSwaption {
+            swap_times: times,
+            ..s.clone()
+        };
+        assert!(std::panic::catch_unwind(|| bad.price_bachelier(&curve, &curve, 0.01)).is_err());
+    }
+    let bad = EuropeanSwaption {
+        notional: f64::INFINITY,
+        ..s.clone()
+    };
+    assert!(std::panic::catch_unwind(|| bad.price_bachelier(&curve, &curve, 0.01)).is_err());
+    let discount = FlatForwardCurve::new(date, 100.0);
+    let negative = FlatForwardCurve::new(date, -10.0);
+    assert!(std::panic::catch_unwind(|| s.price_bachelier(&discount, &negative, 0.01)).is_err());
+    let nonfinite = FlatForwardCurve::new(date, f64::NAN);
+    assert!(std::panic::catch_unwind(|| s.price_bachelier(&nonfinite, &curve, 0.01)).is_err());
+    println!("irregular cash swaption={price:.15}");
+}
+
+#[test]
+fn normal_swaption_cube_delegates_to_correct_normal_sabr() {
+    use ql_ad::Dual2;
+    use ql_rates::{SwaptionSabrCube, SwaptionSabrNode};
+    let c = Dual2::<1>::from_value;
+    let node = SwaptionSabrNode {
+        expiry: 1.0,
+        swap_tenor: 5.0,
+        forward: c(-0.02),
+        alpha: Dual2::variable(0.01, 0),
+        beta: 0.0,
+        rho: c(-0.3),
+        nu: c(0.2),
+    };
+    let cube = SwaptionSabrCube {
+        expiries: vec![1.0],
+        swap_tenors: vec![5.0],
+        beta: 0.0,
+        nodes: vec![vec![node]],
+        use_normal_vol: true,
+    };
+    let got = cube.implied_vol(1.0, 5.0, c(-0.02), c(-0.02));
+    let factor = 1.0 + (2.0 - 3.0 * 0.3_f64.powi(2)) * 0.2_f64.powi(2) / 24.0;
+    assert!((got.val - 0.01 * factor).abs() < 1e-17);
+    assert!((got.d1[0] - factor).abs() < 1e-15);
+    assert!(got.d2[0][0].abs() < 1e-15);
+}
