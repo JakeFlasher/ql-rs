@@ -1,6 +1,8 @@
 # Workspace rules
 
-- Main session plans and reviews before implementations or execution 
+- Main session plans and reviews before implementations or execution
+- Main session always spawns multiple parallel `codex` agents (`codex exec --yolo -c model="gpt-6-astra" -c model_reasoning_effort="max"`), each responsible for a smaller, pairwise-disjoint component with its own separate component-specific prompt; worker agents execute only their assigned slice without spawning nested workers.
+- Before `codex` agents return, the main session actively reviews all previous work/diffs and drafts, splits, reviews, and polishes the next-round component prompts until nothing remains to prepare, finalizing them when `codex` returns.
 - Make the final smallest and maintainable codebase; makeuseful change; prefer deletion and reuse, however, conduct full speculative
   abstractions, dependencies or infrastructure if code refactoring benefits more!
 - Keep mathematical/functional correctness tests and essential runtime guards,
