@@ -56,7 +56,10 @@ pub fn brent_solve<F: FnMut(f64) -> f64>(
             fc = fa;
         }
         let tol1 = 2.0 * f64::EPSILON * b.abs() + 0.5 * tol;
-        let xm = 0.5 * (c - b);
+        // Form the half-distance after scaling each endpoint.  Computing
+        // `c - b` first overflows for a perfectly valid bracket such as
+        // `[-1e308, 1e308]`.
+        let xm = 0.5 * c - 0.5 * b;
         if xm.abs() <= tol1 || fb == 0.0 {
             return Ok(b);
         }
@@ -115,25 +118,41 @@ pub fn newton_solve<F: FnMut(f64) -> (f64, f64)>(
         if !v.is_finite() || !d.is_finite() {
             return Err(MathError::Singular);
         }
-        if v.abs() < tol {
-            return Ok(x);
-        };
-        if d.abs() < f64::EPSILON {
+        if d == 0.0 {
             return Err(MathError::Singular);
-        };
-        let n = x - v / d;
+        }
+        if v == 0.0 {
+            return Ok(x);
+        }
+        let step = v / d;
+        if !step.is_finite() || step.abs() > f64::MAX * 0.5 {
+            return Err(MathError::Singular);
+        }
+        let n = x - step;
         if !n.is_finite() {
             return Err(MathError::Singular);
         }
-        if (n - x).abs() < tol {
-            let (v_next, _) = f(n);
-            if !v_next.is_finite() {
-                return Err(MathError::Singular);
-            }
-            if v_next.abs() <= tol.max(1e-12) || v_next.abs() < v.abs() {
-                return Ok(n);
-            }
+        let (v_next, d_next) = f(n);
+        if !v_next.is_finite() {
+            return Err(MathError::Singular);
+        }
+        let step_small = step.abs() <= tol * (1.0 + n.abs());
+        let roundoff_step =
+            v_next.abs() <= v.abs() && step.abs() <= 4.0 * f64::EPSILON * (1.0 + n.abs());
+        let next_disp = if d_next.is_finite() && d_next != 0.0 {
+            (v_next / d_next).abs()
+        } else {
+            f64::INFINITY
         };
+        let displacement_small = next_disp <= tol.max(4.0 * f64::EPSILON) * (1.0 + n.abs());
+        if (step_small || n == x || displacement_small)
+            && (v_next == 0.0 || v_next.abs() < v.abs() || roundoff_step || displacement_small)
+        {
+            return Ok(n);
+        }
+        if n == x {
+            return Err(MathError::Singular);
+        }
         x = n;
     }
     Err(MathError::MaxIterations)
@@ -152,25 +171,52 @@ pub fn halley_solve<F: FnMut(f64) -> (f64, f64, f64)>(
         if !v.is_finite() || !d.is_finite() || !dd.is_finite() {
             return Err(MathError::Singular);
         }
-        if v.abs() < tol {
+        if v == 0.0 {
             return Ok(x);
         }
-        let den = 2.0 * d * d - v * dd;
-        if !den.is_finite() || den.abs() < f64::EPSILON {
+        // The Halley denominator is homogeneous of degree two in the
+        // residual scale.  Normalize all three terms before forming it so a
+        // residual multiplied by 1e-200 or 1e200 follows the same path.
+        let cross_scale = v.abs().sqrt() * dd.abs().sqrt();
+        let scale = d.abs().max(cross_scale);
+        if scale == 0.0 || !scale.is_finite() {
             return Err(MathError::Singular);
-        };
-        let n = x - 2.0 * v * d / den;
+        }
+        let vn = v / scale;
+        let dn = d / scale;
+        let ddn = dd / scale;
+        let den = 2.0 * dn * dn - vn * ddn;
+        if !den.is_finite() || den == 0.0 {
+            return Err(MathError::Singular);
+        }
+        let step = 2.0 * vn * dn / den;
+        if !step.is_finite() || step.abs() > f64::MAX * 0.5 {
+            return Err(MathError::Singular);
+        }
+        let n = x - step;
         if !n.is_finite() {
             return Err(MathError::Singular);
         }
-        if (n - x).abs() < tol {
-            let (v_next, ..) = f(n);
-            if !v_next.is_finite() {
-                return Err(MathError::Singular);
-            }
-            if v_next.abs() <= tol.max(1e-12) || v_next.abs() < v.abs() {
-                return Ok(n);
-            }
+        let (v_next, d_next, ..) = f(n);
+        if !v_next.is_finite() {
+            return Err(MathError::Singular);
+        }
+        let step_small = step.abs() <= tol * (1.0 + n.abs());
+        let roundoff_step =
+            v_next.abs() <= v.abs() && step.abs() <= 4.0 * f64::EPSILON * (1.0 + n.abs());
+        let next_disp = if d_next.is_finite() && d_next != 0.0 {
+            (v_next / d_next).abs()
+        } else {
+            f64::INFINITY
+        };
+        let displacement_small = next_disp <= tol.max(4.0 * f64::EPSILON) * (1.0 + n.abs());
+        if (step_small || n == x || displacement_small)
+            && (v_next == 0.0 || v_next.abs() < v.abs() || roundoff_step || displacement_small)
+        {
+            return Ok(n);
+        }
+        if n == x {
+            return Err(MathError::Singular);
         }
         x = n;
     }
@@ -226,13 +272,31 @@ pub fn brent_solve_ad<T: Real, F: FnMut(T) -> T>(
             if root > lo && root < hi {
                 h = h.min(0.01 * (root - lo).min(hi - root));
             }
-            let (x0, x1, x2) = if root == lo {
+            let mut points = if root == lo {
                 (root, root + h, root + 2.0 * h)
             } else if root == hi {
                 (root - 2.0 * h, root - h, root)
             } else {
                 (root - h, root, root + h)
             };
+            // A tiny bracket can contain three distinct f64 abscissae even
+            // though the nominal step rounds to zero.  Use adjacent
+            // representable points before giving up on the derivative jet.
+            if points.0 == points.1 || points.1 == points.2 {
+                points = if root > lo && root < hi {
+                    (root.next_down(), root, root.next_up())
+                } else if root == lo {
+                    let x1 = root.next_up();
+                    (root, x1, x1.next_up())
+                } else {
+                    let x1 = root.next_down();
+                    (x1.next_down(), x1, root)
+                };
+            }
+            let (x0, x1, x2) = points;
+            if x0 == x1 || x1 == x2 || !x0.is_finite() || !x1.is_finite() || !x2.is_finite() {
+                return Err(MathError::NonFiniteEvaluation);
+            }
             let f0 = f(T::from_f64(x0));
             let f1 = f(T::from_f64(x1));
             let f2 = f(T::from_f64(x2));
@@ -287,9 +351,7 @@ pub fn brent_solve_ad<T: Real, F: FnMut(T) -> T>(
             ql_ad::AdError::NonFiniteJacobian => MathError::NonFiniteEvaluation,
         })
     })();
-    if result.is_err()
-        && let Some((len, mark)) = saved
-    {
+    if let Some((len, mark)) = saved.filter(|_| result.is_err()) {
         ql_ad::TapeScope::try_with_active(|t| {
             t.ops.truncate(len);
             t.mark = mark;

@@ -7547,8 +7547,57 @@ pub enum MarginShockUnit {
     DecimalRate,
     DecimalVolatility,
 }
+/// Unit tag attached to a named volatility quote.  Normal and lognormal
+/// decimal volatilities are deliberately distinct registry keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolQuoteUnit {
+    DecimalNormal,
+    DecimalLognormal,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VegaFactorDescriptor {
+    pub quote_id: String,
+    pub unit: VolQuoteUnit,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurvatureFactorDescriptor {
+    pub factor_ids: [String; 2],
+    pub units: [MarginShockUnit; 2],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckedVegaCurvatureFactorRegistry {
+    pub vega: Vec<VegaFactorDescriptor>,
+    pub curvature: Vec<CurvatureFactorDescriptor>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum VegaCurvatureRegistryError {
+    InvalidDescriptor,
+    UnknownFactor,
+    MismatchedUnit,
+    DuplicateFactor,
+    MissingFactor,
+}
+impl std::fmt::Display for VegaCurvatureRegistryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidDescriptor => "invalid vega/curvature factor descriptor",
+            Self::UnknownFactor => "unknown named quote factor",
+            Self::MismatchedUnit => "named quote unit differs from its registry",
+            Self::DuplicateFactor => "duplicate or unordered symmetric factor pair",
+            Self::MissingFactor => "incomplete named quote factor registry",
+        })
+    }
+}
+impl std::error::Error for VegaCurvatureRegistryError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarginDerivativeScope {
+    /// Primitive inputs are fixed quote-space values; evaluate the checked
+    /// margin convention without redefining the quote itself.
+    FixedPrimitiveInputs,
     /// Inputs already carry derivatives of primitive scalar margin ingredients.
     PrimitiveScalarChannels,
     /// A new quote-delta/quote-Hessian definition cannot supply margin risk from T/U alone.
@@ -7568,6 +7617,22 @@ pub struct CurvatureMarginProxy<T> {
     pub shocks: [f64; 2],
     pub hessian: T,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedVolatilityQuoteSensitivity<T> {
+    pub quote_id: String,
+    pub unit: VolQuoteUnit,
+    pub sensitivity: T,
+    pub shock: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedCurvatureMarginProxy<T> {
+    pub factor_ids: [String; 2],
+    pub units: [MarginShockUnit; 2],
+    pub shocks: [f64; 2],
+    pub hessian: T,
+}
 /// Additive component evaluator using the public checked SIMM norm machinery.
 /// Curvature is the norm of supplied `0.5 * H_ab * shock_a * shock_b` terms,
 /// not regulatory stressed-repricing curvature. Component margins are added.
@@ -7576,6 +7641,15 @@ pub struct CheckedVegaCurvatureImModel {
     pub delta: crate::CheckedCrossClassImModel,
     pub vega: Option<crate::CheckedCrossClassImModel>,
     pub curvature: Option<crate::CheckedCrossClassImModel>,
+}
+
+/// Registry-bound adapter.  The original three-field model remains constructible
+/// for legacy callers; new named-quote callers use this typed binding so IDs,
+/// units, unordered pairs and completeness are checked before evaluation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckedVegaCurvatureImModelBinding {
+    model: CheckedVegaCurvatureImModel,
+    registry: CheckedVegaCurvatureFactorRegistry,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckedVegaCurvatureImResult<T: Real> {
@@ -7586,6 +7660,77 @@ pub struct CheckedVegaCurvatureImResult<T: Real> {
     pub scope: MarginDerivativeScope,
 }
 impl CheckedVegaCurvatureImModel {
+    fn factor_ids(model: Option<&crate::CheckedCrossClassImModel>) -> Vec<String> {
+        model
+            .map(|m| {
+                m.classes()
+                    .iter()
+                    .flat_map(|c| c.factors().iter().map(|f| f.id.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Bind named quote descriptors without changing the legacy struct shape.
+    pub fn bind_registry(
+        self,
+        registry: CheckedVegaCurvatureFactorRegistry,
+    ) -> Result<CheckedVegaCurvatureImModelBinding, VegaCurvatureRegistryError> {
+        let expected_vega = Self::factor_ids(self.vega.as_ref());
+        if registry.vega.len() != expected_vega.len()
+            || registry.vega.iter().any(|d| d.quote_id.trim().is_empty())
+            || registry
+                .vega
+                .iter()
+                .enumerate()
+                .any(|(i, d)| registry.vega[..i].iter().any(|p| p.quote_id == d.quote_id))
+        {
+            return Err(VegaCurvatureRegistryError::MissingFactor);
+        }
+        let expected_curvature = Self::factor_ids(self.curvature.as_ref());
+        let mut pairs = std::collections::BTreeSet::new();
+        if self.curvature.is_none() && !registry.curvature.is_empty() {
+            return Err(VegaCurvatureRegistryError::UnknownFactor);
+        }
+        if registry.curvature.len() != expected_curvature.len() && self.curvature.is_some() {
+            return Err(VegaCurvatureRegistryError::MissingFactor);
+        }
+        for d in &registry.curvature {
+            if d.factor_ids.iter().any(|x| x.trim().is_empty()) {
+                return Err(VegaCurvatureRegistryError::InvalidDescriptor);
+            }
+            let key = if d.factor_ids[0] <= d.factor_ids[1] {
+                (d.factor_ids[0].clone(), d.factor_ids[1].clone())
+            } else {
+                (d.factor_ids[1].clone(), d.factor_ids[0].clone())
+            };
+            if !pairs.insert(key) {
+                return Err(VegaCurvatureRegistryError::DuplicateFactor);
+            }
+        }
+        if self.curvature.is_some() && registry.curvature.is_empty() {
+            return Err(VegaCurvatureRegistryError::MissingFactor);
+        }
+        Ok(CheckedVegaCurvatureImModelBinding {
+            model: self,
+            registry,
+        })
+    }
+
+    pub fn try_new_with_registry(
+        self,
+        registry: CheckedVegaCurvatureFactorRegistry,
+    ) -> Result<CheckedVegaCurvatureImModelBinding, VegaCurvatureRegistryError> {
+        self.bind_registry(registry)
+    }
+
+    pub fn with_registry(
+        self,
+        registry: CheckedVegaCurvatureFactorRegistry,
+    ) -> Result<CheckedVegaCurvatureImModelBinding, VegaCurvatureRegistryError> {
+        self.bind_registry(registry)
+    }
+
     pub fn evaluate<T: crate::SensitivityImScalar>(
         &self,
         delta: &[T],
@@ -7656,5 +7801,129 @@ impl CheckedVegaCurvatureImModel {
             total,
             scope,
         })
+    }
+}
+
+impl CheckedVegaCurvatureImModelBinding {
+    pub fn model(&self) -> &CheckedVegaCurvatureImModel {
+        &self.model
+    }
+
+    pub fn registry(&self) -> &CheckedVegaCurvatureFactorRegistry {
+        &self.registry
+    }
+
+    pub fn evaluate_named<T: crate::SensitivityImScalar>(
+        &self,
+        delta: &[T],
+        vega: Option<&[NamedVolatilityQuoteSensitivity<T>]>,
+        curvature: Option<&[NamedCurvatureMarginProxy<T>]>,
+        scope: MarginDerivativeScope,
+    ) -> Result<CheckedVegaCurvatureImResult<T>, VegaCurvatureRegistryError> {
+        let old_vega = match (vega, self.registry.vega.is_empty()) {
+            (None, true) => None,
+            (None, false) => return Err(VegaCurvatureRegistryError::MissingFactor),
+            (Some(xs), false) => {
+                if xs.len() != self.registry.vega.len() {
+                    return Err(VegaCurvatureRegistryError::MissingFactor);
+                }
+                if xs
+                    .iter()
+                    .any(|x| !self.registry.vega.iter().any(|d| d.quote_id == x.quote_id))
+                {
+                    return Err(VegaCurvatureRegistryError::UnknownFactor);
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                let mut ordered = Vec::with_capacity(xs.len());
+                for descriptor in &self.registry.vega {
+                    let Some(x) = xs.iter().find(|x| x.quote_id == descriptor.quote_id) else {
+                        return Err(VegaCurvatureRegistryError::MissingFactor);
+                    };
+                    if !seen.insert(x.quote_id.clone()) {
+                        return Err(VegaCurvatureRegistryError::DuplicateFactor);
+                    }
+                    if x.unit != descriptor.unit {
+                        return Err(VegaCurvatureRegistryError::MismatchedUnit);
+                    }
+                    if x.shock <= 0.0 || !x.shock.is_finite() || !x.sensitivity.finite() {
+                        return Err(VegaCurvatureRegistryError::InvalidDescriptor);
+                    }
+                    ordered.push(VolatilityQuoteSensitivity {
+                        quote_id: x.quote_id.clone(),
+                        sensitivity: x.sensitivity,
+                        shock: x.shock,
+                    });
+                }
+                if xs.iter().any(|x| !seen.contains(&x.quote_id)) {
+                    return Err(VegaCurvatureRegistryError::UnknownFactor);
+                }
+                Some(ordered)
+            }
+            (Some(_), true) => return Err(VegaCurvatureRegistryError::UnknownFactor),
+        };
+        let old_curvature = match (curvature, self.registry.curvature.is_empty()) {
+            (None, true) => None,
+            (None, false) => return Err(VegaCurvatureRegistryError::MissingFactor),
+            (Some(xs), false) => {
+                if xs.len() != self.registry.curvature.len() {
+                    return Err(VegaCurvatureRegistryError::MissingFactor);
+                }
+                let canonical = |ids: &[String; 2]| {
+                    if ids[0] <= ids[1] {
+                        (ids[0].clone(), ids[1].clone())
+                    } else {
+                        (ids[1].clone(), ids[0].clone())
+                    }
+                };
+                if xs.iter().any(|x| {
+                    !self
+                        .registry
+                        .curvature
+                        .iter()
+                        .any(|d| canonical(&d.factor_ids) == canonical(&x.factor_ids))
+                }) {
+                    return Err(VegaCurvatureRegistryError::UnknownFactor);
+                }
+                let mut input_pairs = std::collections::BTreeSet::new();
+                for x in xs {
+                    if !input_pairs.insert(canonical(&x.factor_ids)) {
+                        return Err(VegaCurvatureRegistryError::DuplicateFactor);
+                    }
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                let mut ordered = Vec::with_capacity(xs.len());
+                for descriptor in &self.registry.curvature {
+                    let key = canonical(&descriptor.factor_ids);
+                    let Some(x) = xs.iter().find(|x| canonical(&x.factor_ids) == key) else {
+                        return Err(VegaCurvatureRegistryError::MissingFactor);
+                    };
+                    if !seen.insert(canonical(&x.factor_ids)) {
+                        return Err(VegaCurvatureRegistryError::DuplicateFactor);
+                    }
+                    if x.units != descriptor.units
+                        && x.units != [descriptor.units[1], descriptor.units[0]]
+                    {
+                        return Err(VegaCurvatureRegistryError::MismatchedUnit);
+                    }
+                    if x.shocks.iter().any(|s| !s.is_finite() || *s <= 0.0) || !x.hessian.finite() {
+                        return Err(VegaCurvatureRegistryError::InvalidDescriptor);
+                    }
+                    ordered.push(CurvatureMarginProxy {
+                        factor_ids: x.factor_ids.clone(),
+                        units: x.units,
+                        shocks: x.shocks,
+                        hessian: x.hessian,
+                    });
+                }
+                if xs.iter().any(|x| !seen.contains(&canonical(&x.factor_ids))) {
+                    return Err(VegaCurvatureRegistryError::UnknownFactor);
+                }
+                Some(ordered)
+            }
+            (Some(_), true) => return Err(VegaCurvatureRegistryError::UnknownFactor),
+        };
+        self.model
+            .evaluate(delta, old_vega.as_deref(), old_curvature.as_deref(), scope)
+            .map_err(|_| VegaCurvatureRegistryError::InvalidDescriptor)
     }
 }

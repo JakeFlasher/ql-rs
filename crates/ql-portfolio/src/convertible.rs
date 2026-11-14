@@ -121,12 +121,15 @@ impl ResolvedConvertibleBookValuation {
 
     /// Explicit aliases make the aggregate unit labels hard to lose when a
     /// caller passes the report to a desk or risk serializer.
+    #[allow(clippy::misnamed_getters)]
     pub fn cash_pv(&self) -> f64 {
         self.total_cash_pv
     }
+    #[allow(clippy::misnamed_getters)]
     pub fn cash_delta(&self) -> f64 {
         self.total_cash_delta
     }
+    #[allow(clippy::misnamed_getters)]
     pub fn parallel_hazard_01(&self) -> f64 {
         self.total_parallel_hazard_01
     }

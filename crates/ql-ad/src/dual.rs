@@ -16,6 +16,27 @@ fn pdf0(x: f64) -> f64 {
 // Sum quotient-recurrence products in separate binary scales. In particular,
 // neither 1/b nor a derivative times the primal quotient need be representable.
 fn quotient_lane<const M: usize>(terms: [(f64, f64); M], b: f64) -> f64 {
+    let mut single = None;
+    for &(x, y) in &terms {
+        if x != 0.0 && y != 0.0 {
+            if single.is_some() {
+                single = None;
+                break;
+            }
+            single = Some((x, y));
+        }
+    }
+    if let Some((x, y)) = single {
+        let divided = x / b;
+        let candidate = divided * y;
+        if divided.is_finite()
+            && divided.abs() >= f64::MIN_POSITIVE
+            && candidate.is_finite()
+            && candidate.abs() >= f64::MIN_POSITIVE
+        {
+            return candidate;
+        }
+    }
     let mut products = [(0.0, 0); M];
     for (out, (x, y)) in products.iter_mut().zip(terms) {
         if x == 0.0 || y == 0.0 {
@@ -49,8 +70,150 @@ fn quotient_lane<const M: usize>(terms: [(f64, f64); M], b: f64) -> f64 {
     libm::scalbn(sum / mb, exponent - eb)
 }
 
-fn legacy_division_range(b: f64, lanes: impl Iterator<Item = f64>) -> bool {
-    (1e-95..=1e95).contains(&b.abs()) && lanes.into_iter().all(|x| x.abs() < 1e150)
+const DIVISION_LOWER_BITS: u64 = 0x37f0_0000_0000_0000;
+const DIVISION_UPPER_BITS: u64 = 0x47f0_0000_0000_0000;
+const ABS_BITS_MASK: u64 = 0x7fff_ffff_ffff_ffff;
+const DIVISION_SPAN_BITS: u64 = DIVISION_UPPER_BITS - DIVISION_LOWER_BITS;
+
+#[inline(always)]
+fn denominator_in_division_box(x: f64) -> bool {
+    let abs_bits = x.to_bits() & ABS_BITS_MASK;
+    abs_bits.wrapping_sub(DIVISION_LOWER_BITS) <= DIVISION_SPAN_BITS
+}
+
+#[inline(always)]
+fn lane_in_division_box(x: f64) -> bool {
+    let abs_bits = x.to_bits() & ABS_BITS_MASK;
+    (abs_bits == 0) | (abs_bits.wrapping_sub(DIVISION_LOWER_BITS) <= DIVISION_SPAN_BITS)
+}
+
+#[inline(always)]
+fn dual_division_in_fast_box<const N: usize>(a: &Dual<N>, b: &Dual<N>) -> bool {
+    if N == 4 {
+        let ok = denominator_in_division_box(b.val)
+            & lane_in_division_box(a.val)
+            & lane_in_division_box(a.d[0])
+            & lane_in_division_box(a.d[1])
+            & lane_in_division_box(a.d[2])
+            & lane_in_division_box(a.d[3])
+            & lane_in_division_box(b.d[0])
+            & lane_in_division_box(b.d[1])
+            & lane_in_division_box(b.d[2])
+            & lane_in_division_box(b.d[3]);
+        return ok;
+    }
+    let mut valid = denominator_in_division_box(b.val) & lane_in_division_box(a.val);
+    for i in 0..N {
+        valid &= lane_in_division_box(a.d[i]);
+        valid &= lane_in_division_box(b.d[i]);
+    }
+    valid
+}
+
+#[inline(always)]
+fn dual2_division_in_fast_box<const N: usize>(a: &Dual2<N>, b: &Dual2<N>) -> bool {
+    let mut valid = denominator_in_division_box(b.val) & lane_in_division_box(a.val);
+    for i in 0..N {
+        valid &= lane_in_division_box(a.d1[i]);
+        valid &= lane_in_division_box(b.d1[i]);
+        for j in 0..N {
+            valid &= lane_in_division_box(a.d2[i][j]);
+            valid &= lane_in_division_box(b.d2[i][j]);
+        }
+    }
+    valid
+}
+
+#[inline(always)]
+fn dual_scalar_division_in_fast_box<const N: usize>(a: &Dual<N>, b: f64) -> bool {
+    let mut valid = denominator_in_division_box(b) & lane_in_division_box(a.val);
+    for &lane in &a.d {
+        valid &= lane_in_division_box(lane);
+    }
+    valid
+}
+
+#[inline(always)]
+fn dual2_scalar_division_in_fast_box<const N: usize>(a: &Dual2<N>, b: f64) -> bool {
+    let mut valid = denominator_in_division_box(b) & lane_in_division_box(a.val);
+    for i in 0..N {
+        valid &= lane_in_division_box(a.d1[i]);
+        for &lane in &a.d2[i] {
+            valid &= lane_in_division_box(lane);
+        }
+    }
+    valid
+}
+
+#[inline]
+fn product_lost_scale(a: f64, b: f64) -> bool {
+    a != 0.0 && b != 0.0 && {
+        let product = a * b;
+        product == 0.0 || !product.is_finite()
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn dual_division_slow<const N: usize>(a: Dual<N>, b: Dual<N>) -> Dual<N> {
+    // Preserve IEEE behaviour for zero/non-finite inputs.  The scaled
+    // recurrence is only meaningful for a finite, non-zero denominator and
+    // finite jets.
+    if b.val == 0.0 || !b.val.is_finite() || !a.all_lanes_finite() || !b.all_lanes_finite() {
+        let inv = 1.0 / b.val;
+        let mut d = [0.0; N];
+        for i in 0..N {
+            let lhs = if a.d[i] == 0.0 { 0.0 } else { a.d[i] * b.val };
+            let rhs = if b.d[i] == 0.0 { 0.0 } else { a.val * b.d[i] };
+            d[i] = (lhs - rhs) * inv * inv;
+        }
+        return Dual {
+            val: a.val * inv,
+            d,
+        };
+    }
+
+    let inv = 1.0 / b.val;
+    let mut needs_scaled = !inv.is_finite() || product_lost_scale(a.val, inv);
+    let mut direct = [0.0; N];
+    for i in 0..N {
+        let lhs = if a.d[i] == 0.0 { 0.0 } else { a.d[i] * b.val };
+        let rhs = if b.d[i] == 0.0 { 0.0 } else { a.val * b.d[i] };
+        needs_scaled |= product_lost_scale(a.d[i], b.val)
+            || product_lost_scale(a.val, b.d[i])
+            || product_lost_scale(lhs - rhs, inv)
+            || product_lost_scale((lhs - rhs) * inv, inv);
+        direct[i] = (lhs - rhs) * inv * inv;
+    }
+    if !needs_scaled {
+        return Dual {
+            val: a.val * inv,
+            d: direct,
+        };
+    }
+
+    let val = quotient_lane([(a.val, 1.0)], b.val);
+    let d = core::array::from_fn(|i| quotient_lane([(a.d[i], 1.0), (-val, b.d[i])], b.val));
+    Dual { val, d }
+}
+
+#[cold]
+#[inline(never)]
+fn dual_scalar_division_slow<const N: usize>(a: Dual<N>, b: f64) -> Dual<N> {
+    if b == 0.0 || !b.is_finite() || !a.all_lanes_finite() {
+        return a * (1.0 / b);
+    }
+    let inv = 1.0 / b;
+    let needs_scaled = !inv.is_finite()
+        || product_lost_scale(a.val, inv)
+        || a.d.iter().copied().any(|x| product_lost_scale(x, inv));
+    if !needs_scaled {
+        return a * inv;
+    }
+    Dual {
+        val: quotient_lane([(a.val, 1.0)], b),
+        d: a.d.map(|x| quotient_lane([(x, 1.0)], b)),
+    }
 }
 
 #[repr(C, align(32))]
@@ -180,39 +343,18 @@ impl<const N: usize> Mul for Dual<N> {
 }
 impl<const N: usize> Div for Dual<N> {
     type Output = Self;
+    #[inline(always)]
     fn div(self, o: Self) -> Self {
-        if o.val != 0.0
-            && self.all_lanes_finite()
-            && o.all_lanes_finite()
-            && !legacy_division_range(
-                o.val,
-                [self.val, o.val].into_iter().chain(self.d).chain(o.d),
-            )
-        {
-            let val = self.val / o.val;
+        if dual_division_in_fast_box(&self, &o) {
+            let inv_b = 1.0 / o.val;
             let d =
-                core::array::from_fn(|i| quotient_lane([(self.d[i], 1.0), (-val, o.d[i])], o.val));
-            return Self { val, d };
-        }
-        let inv = 1.0 / o.val;
-        let mut d = [0.0; N];
-        for i in 0..N {
-            let lhs = if self.d[i] == 0.0 {
-                0.0
-            } else {
-                self.d[i] * o.val
+                core::array::from_fn(|i| (self.d[i] * o.val - self.val * o.d[i]) * inv_b * inv_b);
+            return Self {
+                val: self.val * inv_b,
+                d,
             };
-            let rhs = if o.d[i] == 0.0 {
-                0.0
-            } else {
-                self.val * o.d[i]
-            };
-            d[i] = (lhs - rhs) * inv * inv;
         }
-        Self {
-            val: self.val * inv,
-            d,
-        }
+        dual_division_slow(self, o)
     }
 }
 impl<const N: usize> Neg for Dual<N> {
@@ -260,17 +402,12 @@ impl<const N: usize> Mul<f64> for Dual<N> {
 }
 impl<const N: usize> Div<f64> for Dual<N> {
     type Output = Self;
+    #[inline(always)]
     fn div(self, o: f64) -> Self {
-        if o.is_finite()
-            && o != 0.0
-            && !legacy_division_range(o, core::iter::once(self.val).chain(self.d))
-        {
-            Self {
-                val: self.val / o,
-                d: self.d.map(|x| x / o),
-            }
-        } else {
+        if dual_scalar_division_in_fast_box(&self, o) {
             self * (1.0 / o)
+        } else {
+            dual_scalar_division_slow(self, o)
         }
     }
 }
@@ -599,47 +736,103 @@ impl<const N: usize> Mul for Dual2<N> {
         }
     }
 }
+
+#[cold]
+#[inline(never)]
+fn dual2_division_slow<const N: usize>(a: Dual2<N>, b: Dual2<N>) -> Dual2<N> {
+    if b.val == 0.0 || !b.val.is_finite() || !a.all_lanes_finite() || !b.all_lanes_finite() {
+        let inv_b = 1.0 / b.val;
+        let inv_b2 = inv_b * inv_b;
+        return a * b.unary(inv_b, -inv_b2, 2.0 * inv_b2 * inv_b);
+    }
+
+    let inv_b = 1.0 / b.val;
+    let inv_b2 = inv_b * inv_b;
+    let _inv_b3 = inv_b2 * inv_b;
+    let reciprocal = b.unary(inv_b, -inv_b2, 2.0 * inv_b2 * inv_b);
+    let mut needs_scaled = !inv_b.is_finite()
+        || product_lost_scale(inv_b, inv_b)
+        || product_lost_scale(inv_b2, inv_b)
+        || !reciprocal.all_lanes_finite();
+    for i in 0..N {
+        needs_scaled |= product_lost_scale(b.d1[i], -inv_b2);
+        for j in 0..N {
+            needs_scaled |= product_lost_scale(b.d2[i][j], -inv_b2)
+                || product_lost_scale(inv_b2 * 2.0, inv_b)
+                || product_lost_scale(b.d1[i], b.d1[j])
+                || product_lost_scale(2.0 * inv_b2 * inv_b, b.d1[i])
+                || product_lost_scale(2.0 * inv_b2 * inv_b * b.d1[i], b.d1[j]);
+        }
+    }
+    let legacy = a * reciprocal;
+    for i in 0..N {
+        needs_scaled |= product_lost_scale(a.d1[i], reciprocal.val)
+            || product_lost_scale(a.val, reciprocal.d1[i]);
+        for j in 0..N {
+            needs_scaled |= product_lost_scale(a.d2[i][j], reciprocal.val)
+                || product_lost_scale(a.d1[i], reciprocal.d1[j])
+                || product_lost_scale(a.d1[j], reciprocal.d1[i])
+                || product_lost_scale(a.val, reciprocal.d2[i][j]);
+        }
+    }
+    if !needs_scaled && legacy.all_lanes_finite() {
+        return legacy;
+    }
+
+    let val = quotient_lane([(a.val, 1.0)], b.val);
+    let d1 = core::array::from_fn(|i| quotient_lane([(a.d1[i], 1.0), (-val, b.d1[i])], b.val));
+    let d2 = core::array::from_fn(|i| {
+        core::array::from_fn(|j| {
+            quotient_lane(
+                [
+                    (a.d2[i][j], 1.0),
+                    (-val, b.d2[i][j]),
+                    (-d1[i], b.d1[j]),
+                    (-d1[j], b.d1[i]),
+                ],
+                b.val,
+            )
+        })
+    });
+    Dual2 { val, d1, d2 }
+}
+
+#[cold]
+#[inline(never)]
+fn dual2_scalar_division_slow<const N: usize>(a: Dual2<N>, b: f64) -> Dual2<N> {
+    if b == 0.0 || !b.is_finite() || !a.all_lanes_finite() {
+        return a * (1.0 / b);
+    }
+    let inv = 1.0 / b;
+    let needs_scaled = !inv.is_finite()
+        || product_lost_scale(a.val, inv)
+        || a.d1.iter().copied().any(|x| product_lost_scale(x, inv))
+        || a.d2
+            .iter()
+            .flatten()
+            .copied()
+            .any(|x| product_lost_scale(x, inv));
+    if !needs_scaled {
+        return a * inv;
+    }
+    Dual2 {
+        val: quotient_lane([(a.val, 1.0)], b),
+        d1: a.d1.map(|x| quotient_lane([(x, 1.0)], b)),
+        d2: a.d2.map(|row| row.map(|x| quotient_lane([(x, 1.0)], b))),
+    }
+}
+
 impl<const N: usize> Div for Dual2<N> {
     type Output = Self;
+    #[inline(always)]
     fn div(self, o: Self) -> Self {
-        let safe = legacy_division_range(
-            o.val,
-            [self.val, o.val]
-                .into_iter()
-                .chain(self.d1)
-                .chain(o.d1)
-                .chain(self.d2.into_iter().flatten())
-                .chain(o.d2.into_iter().flatten()),
-        );
-        if safe || o.val == 0.0 || !self.all_lanes_finite() || !o.all_lanes_finite() {
-            let inv = 1.0 / o.val;
-            let inv2 = inv * inv;
-            let legacy = self * o.unary(inv, -inv2, 2.0 * inv2 * inv);
-            if legacy.all_lanes_finite()
-                || o.val == 0.0
-                || !self.all_lanes_finite()
-                || !o.all_lanes_finite()
-            {
-                return legacy;
-            }
+        if dual2_division_in_fast_box(&self, &o) {
+            let inv_b = 1.0 / o.val;
+            let inv_b2 = inv_b * inv_b;
+            let _inv_b3 = inv_b2 * inv_b;
+            return self * o.unary(inv_b, -inv_b2, 2.0 * inv_b2 * inv_b);
         }
-        let val = self.val / o.val;
-        let d1: [f64; N] =
-            core::array::from_fn(|i| quotient_lane([(self.d1[i], 1.0), (-val, o.d1[i])], o.val));
-        let d2 = core::array::from_fn(|i| {
-            core::array::from_fn(|j| {
-                quotient_lane(
-                    [
-                        (self.d2[i][j], 1.0),
-                        (-val, o.d2[i][j]),
-                        (-d1[i], o.d1[j]),
-                        (-d1[j], o.d1[i]),
-                    ],
-                    o.val,
-                )
-            })
-        });
-        Self { val, d1, d2 }
+        dual2_division_slow(self, o)
     }
 }
 impl<const N: usize> Neg for Dual2<N> {
@@ -704,23 +897,12 @@ impl<const N: usize> Mul<f64> for Dual2<N> {
 }
 impl<const N: usize> Div<f64> for Dual2<N> {
     type Output = Self;
+    #[inline(always)]
     fn div(self, o: f64) -> Self {
-        if o.is_finite()
-            && o != 0.0
-            && !legacy_division_range(
-                o,
-                core::iter::once(self.val)
-                    .chain(self.d1)
-                    .chain(self.d2.into_iter().flatten()),
-            )
-        {
-            Self {
-                val: self.val / o,
-                d1: self.d1.map(|x| x / o),
-                d2: self.d2.map(|row| row.map(|x| x / o)),
-            }
-        } else {
+        if dual2_scalar_division_in_fast_box(&self, o) {
             self * (1.0 / o)
+        } else {
+            dual2_scalar_division_slow(self, o)
         }
     }
 }

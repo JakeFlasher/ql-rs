@@ -545,6 +545,7 @@ dependencies = [
  "ql-rates",
  "ql-scripting",
  "ql-time",
+ "ql-xva",
  "rayon",
  "thiserror",
 ]

@@ -1,4 +1,5 @@
 use ccb::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn d(month: u8, day: u8) -> Date {
     Date::from_ymd(2024, month, day).unwrap()
@@ -2428,7 +2429,7 @@ fn w7_k3b_pro_rata_ids_overflow_and_exact_7500_share_quotient() {
         &cfg,
         &cfg.initial,
         &w7_session(d(1, 3)),
-        &[sub.clone()],
+        std::slice::from_ref(&sub),
         &cal,
     )
     .unwrap();
@@ -2881,7 +2882,7 @@ fn w8_r2_f20_residual_cash_is_funded_and_reserved_atomically() {
             &cfg,
             &cfg.initial,
             &w7_session(d(1, 3)),
-            &[sub.clone()],
+            std::slice::from_ref(&sub),
             &cal,
         )
         .unwrap();
@@ -5043,8 +5044,8 @@ fn w10_k3b_shared_court_cap_and_equal_rank_one_fen_remainders() {
         *amount_fen = 1;
     }
     let t = advance_eb_judicial_freeze_rollover_state_v10(&cfg, &s, &n, &[], &cal).unwrap();
-    assert_eq!(t.state.court_claims["B"].recovered_fen, 1);
-    assert_eq!(t.state.court_claims["A"].recovered_fen, 0);
+    assert_eq!(t.state.court_claims["A"].recovered_fen, 1);
+    assert_eq!(t.state.court_claims["B"].recovered_fen, 0);
     w10_ezero(&t);
 }
 
@@ -6170,7 +6171,7 @@ fn w11_reorg_segregation_deficiency_and_conservation_oracle() {
     assert!(cfg.initial.asset_realized.is_empty());
     let cal = ChinaExchangeCalendar::sse_2024().unwrap();
     let n = r11_node(3, ReorgPhaseV11::Execution);
-    let result = solve_cb_eb_reorganization_game_v11(&cfg, &[n.clone()], &cal).unwrap();
+    let result = solve_cb_eb_reorganization_game_v11(&cfg, std::slice::from_ref(&n), &cal).unwrap();
     assert_eq!(
         result.values_fen[&r11_actor("eb")],
         ExactValueV11::new(7400, 1).unwrap()
@@ -8088,6 +8089,735 @@ fn w12_execution_original_security_does_not_release_on_debtor_discharge() {
         )
         .is_err()
     );
+}
+
+fn w14_t_at(day: u8) -> InstitutionalInstant {
+    InstitutionalInstant {
+        date: d(1, day),
+        phase: 0,
+        sequence: 0,
+    }
+}
+
+fn w14_t_p(start: i64, end: i64) -> EbPropertyIntervalV10 {
+    EbPropertyIntervalV10 {
+        lot_id: "lot-a".into(),
+        start,
+        end,
+    }
+}
+
+fn w14_trust_fixture() -> EbTrustConfigV13 {
+    let lot = |property, trust| EbTrustLotV13 {
+        property,
+        domain: if trust {
+            EbTrustPropertyDomainV13::SegregatedTrust("trust".into())
+        } else {
+            EbTrustPropertyDomainV13::SponsorOwn
+        },
+        registered_owner: ActorIdV11(if trust { "T" } else { "S" }.into()),
+        residual_owner: ActorIdV11("S".into()),
+        registered_at: w14_t_at(2),
+        sale_from: d(1, 2),
+        security_id: trust.then(|| "trust".into()),
+        perfected_at: trust.then(|| w14_t_at(2)),
+        eligible: true,
+    };
+    EbTrustConfigV13 {
+        regime: EbTrustRegimeV13::SzsePublic,
+        rule_date: Date::from_ymd(2023, 1, 1).unwrap(),
+        csdc_profile: "wave14".into(),
+        trust_id: "trust".into(),
+        calendar: ChinaExchangeCalendar::sse_2024().unwrap(),
+        roles: EbTrustRolesV13 {
+            sponsor: ActorIdV11("S".into()),
+            trustee: ActorIdV11("T".into()),
+            trust_account: ActorIdV11("trust".into()),
+            dividend_payer: ActorIdV11("payer".into()),
+            tax_recipient: ActorIdV11("tax".into()),
+        },
+        tranches: vec![EbTrustTrancheV13 {
+            tranche_id: "eb".into(),
+            principal_per_unit_fen: ExactRatio::integer(100),
+            exchange_price_fen: ExactRatio::integer(100),
+            issue_date: Date::from_ymd(2023, 1, 1).unwrap(),
+            exchange_from: d(1, 2),
+            exchange_through: Date::from_ymd(2025, 12, 31).unwrap(),
+            put_from: d(1, 2),
+            put_through: Date::from_ymd(2025, 12, 31).unwrap(),
+            put_per_unit_fen: 100,
+            holdings: BTreeMap::from([(ActorIdV11("H".into()), 1)]),
+        }],
+        opening_lots: vec![lot(w14_t_p(0, 100), true), lot(w14_t_p(100, 120), false)],
+        opening_cash: [
+            ("S", 1000),
+            ("T", 0),
+            ("trust", 0),
+            ("H", 0),
+            ("buyer", 20_000),
+            ("payer", 10_000),
+            ("tax", 0),
+        ]
+        .into_iter()
+        .map(|(id, cash)| (ActorIdV11(id.into()), cash))
+        .collect(),
+        maintenance: EbTrustMaintenanceTermsV13 {
+            trigger: ExactRatio::new(3, 2).unwrap(),
+            target: ExactRatio::new(3, 2).unwrap(),
+            haircut: ExactRatio::integer(1),
+            include_cash: true,
+            trigger_on_equal: false,
+            required_hits: 1,
+            window: 1,
+            cure_business_days: 1,
+            permit_cash: true,
+            permit_shares: true,
+        },
+        dividends: vec![],
+        authorities: vec![],
+        expiry_rows: vec![],
+        share_topups: BTreeMap::new(),
+        facilities: vec![],
+        trades: vec![
+            EbTrustTradeV13 {
+                trade_id: "sale".into(),
+                buyer: ActorIdV11("buyer".into()),
+                property: vec![w14_t_p(0, 100)],
+                total_fen: 10_000,
+                at: w14_t_at(3),
+            },
+            EbTrustTradeV13 {
+                trade_id: "sale-sponsor".into(),
+                buyer: ActorIdV11("buyer".into()),
+                property: vec![w14_t_p(100, 120)],
+                total_fen: 1_000,
+                at: w14_t_at(3),
+            },
+        ],
+        default_trade_id: Some("sale".into()),
+        default_discharge_authority: Some("resolved".into()),
+        put_trade_id: Some("sale".into()),
+        processing_fee_fen: 0,
+        max_histories: 1000,
+        max_actions_per_stage: 8,
+        max_depth: 32,
+    }
+}
+
+fn w14_trust_node(day: u8) -> EbTrustNodeV13 {
+    EbTrustNodeV13 {
+        at: w14_t_at(day),
+        cash_open: true,
+        securities_open: true,
+        exchange_open: true,
+        observe: false,
+        mark_fen: ExactRatio::integer(130),
+        authority_ids: vec![],
+        stages: vec![],
+        successors: vec![],
+        require_closed: false,
+        sponsor_going_concern_fen: ExactRatio::integer(6000),
+    }
+}
+
+#[test]
+fn w14_r2_f03_unperfected_and_pre_sale_put_default_rejected() {
+    let c = w14_trust_fixture();
+    let s = initialize_eb_trust_margin_state_v13(&c).unwrap();
+    let mut before_put = w14_trust_node(1);
+    before_put.exchange_open = true;
+    assert!(
+        advance_eb_trust_margin_state_v13(
+            &c,
+            &s,
+            &before_put,
+            &[(
+                ActorIdV11("H".into()),
+                EbTrustActionV13::Elect {
+                    election_id: "put-before-open".into(),
+                    tranche_id: "eb".into(),
+                    kind: EbTrustElectionKindV13::Put,
+                    units: 1,
+                    settle_at: w14_t_at(1),
+                },
+            )]
+        )
+        .is_err()
+    );
+    assert!(
+        advance_eb_trust_margin_state_v13(
+            &c,
+            &s,
+            &before_put,
+            &[(ActorIdV11("S".into()), EbTrustActionV13::DeclareDefault,)]
+        )
+        .is_err()
+    );
+    assert!(
+        advance_eb_trust_margin_state_v13(
+            &c,
+            &s,
+            &w14_trust_node(3),
+            &[(
+                ActorIdV11("S".into()),
+                EbTrustActionV13::Realize {
+                    trade_id: "sale-sponsor".into(),
+                },
+            )]
+        )
+        .is_err()
+    );
+    let mut locked = c.clone();
+    locked.trades[0].at = w14_t_at(3);
+    locked.opening_lots[0].sale_from = d(1, 4);
+    let locked_state = initialize_eb_trust_margin_state_v13(&locked).unwrap();
+    assert!(
+        advance_eb_trust_margin_state_v13(
+            &locked,
+            &locked_state,
+            &w14_trust_node(3),
+            &[(
+                ActorIdV11("S".into()),
+                EbTrustActionV13::Realize {
+                    trade_id: "sale".into(),
+                },
+            )]
+        )
+        .is_err()
+    );
+    let sale = advance_eb_trust_margin_state_v13(
+        &c,
+        &s,
+        &w14_trust_node(3),
+        &[(
+            ActorIdV11("S".into()),
+            EbTrustActionV13::Realize {
+                trade_id: "sale".into(),
+            },
+        )],
+    )
+    .unwrap();
+    assert!(
+        sale.state.lots.iter().any(|lot| lot.domain
+            == EbTrustPropertyDomainV13::BuyerDelivered(ActorIdV11("buyer".into())))
+    );
+}
+#[test]
+fn w14_r2_f04_partial_fruit_freeze_splits_claim() {
+    let mut c = w14_trust_fixture();
+    c.opening_lots.retain(|lot| lot.property == w14_t_p(0, 100));
+    c.dividends = vec![EbTrustDividendTermsV13 {
+        event_id: "div".into(),
+        record_at: w14_t_at(3),
+        ex_at: w14_t_at(3),
+        pay_at: w14_t_at(6),
+        gross_per_share_fen: 1,
+        tax_per_share_fen: 0,
+        record_beneficiaries: vec![(w14_t_p(0, 100), ActorIdV11("H".into()))],
+        rule: EbGameDividendRule::FullPassThrough,
+    }];
+    let freeze = EbJudicialOrderV10 {
+        order_id: "freeze".into(),
+        claim_id: "court".into(),
+        registered_at: w14_t_at(3),
+        scope: vec![w14_t_p(0, 40)],
+        requested_shares: 40,
+        initial_status: EbOrderStatusV10::EffectiveFreeze,
+        expiry: EbFreezeExpiryV10::Never,
+        freezes_fruits: true,
+    };
+    c.authorities = vec![
+        EbTrustAuthorityV13 {
+            authority_id: "freeze".into(),
+            at: w14_t_at(3),
+            property: vec![w14_t_p(0, 40)],
+            statutory_trust_exception: true,
+            court_claim_ids: BTreeSet::from(["court".into()]),
+            events: vec![EbJudicialLegalEventV10::Issue(freeze)],
+        },
+        EbTrustAuthorityV13 {
+            authority_id: "release".into(),
+            at: w14_t_at(4),
+            property: vec![w14_t_p(0, 40)],
+            statutory_trust_exception: true,
+            court_claim_ids: BTreeSet::from(["court".into()]),
+            events: vec![EbJudicialLegalEventV10::Release {
+                order_id: "freeze".into(),
+                scope: vec![w14_t_p(0, 40)],
+            }],
+        },
+    ];
+    let s = initialize_eb_trust_margin_state_v13(&c).unwrap();
+    let mut record = w14_trust_node(3);
+    record.authority_ids = vec!["freeze".into()];
+    let t = advance_eb_trust_margin_state_v13(&c, &s, &record, &[]).unwrap();
+    let mut claims = t.state.dividend_claims.clone();
+    claims.sort_by_key(|claim| claim.source.start);
+    assert_eq!(claims.len(), 2);
+    assert_eq!((claims[0].gross_fen, claims[1].gross_fen), (40, 60));
+    assert_eq!(
+        claims.iter().map(|claim| claim.gross_fen).sum::<u128>(),
+        100
+    );
+    assert_eq!(
+        claims[0].controlling_orders,
+        BTreeSet::from(["freeze".into()])
+    );
+    assert!(claims[1].controlling_orders.is_empty());
+    let mut release = w14_trust_node(4);
+    release.authority_ids = vec!["release".into()];
+    let released = advance_eb_trust_margin_state_v13(&c, &t.state, &release, &[]).unwrap();
+    assert!(
+        released
+            .state
+            .registry
+            .activations
+            .iter()
+            .all(|activation| {
+                activation.order_id != "freeze" || activation.property == w14_t_p(40, 100)
+            })
+    );
+}
+#[test]
+fn w14_r2_f05_judicial_mark_blocks_waiting_promotion() {
+    let mut cfg = w10_eb_cfg();
+    let mark = w10_order(
+        &mut cfg,
+        "mark",
+        EbOrderStatusV10::JudicialMark,
+        EbFreezeExpiryV10::Never,
+    );
+    let wait = w10_order(
+        &mut cfg,
+        "wait",
+        EbOrderStatusV10::Waiting { queue_order: 1 },
+        EbFreezeExpiryV10::Never,
+    );
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut issue = w10_enode(3, 0, EbNodeKindV10::LegalOnly);
+    issue.legal_events = vec![
+        EbJudicialLegalEventV10::Issue(mark),
+        EbJudicialLegalEventV10::Issue(wait),
+    ];
+    let held = advance_eb_judicial_freeze_rollover_state_v10(&cfg, &cfg.initial, &issue, &[], &cal)
+        .unwrap();
+    assert!(held.state.activations.iter().any(|activation| {
+        activation.order_id == "mark" && matches!(activation.status, EbOrderStatusV10::JudicialMark)
+    }));
+    assert!(held.state.activations.iter().any(|activation| {
+        activation.order_id == "wait"
+            && matches!(activation.status, EbOrderStatusV10::Waiting { .. })
+    }));
+    let mut release = w10_enode(4, 0, EbNodeKindV10::LegalOnly);
+    release.legal_events = vec![EbJudicialLegalEventV10::Release {
+        order_id: "mark".into(),
+        scope: vec![w10_property(0, 10)],
+    }];
+    let promoted =
+        advance_eb_judicial_freeze_rollover_state_v10(&cfg, &held.state, &release, &[], &cal)
+            .unwrap();
+    assert!(promoted.state.activations.iter().any(|activation| {
+        activation.order_id == "wait"
+            && matches!(activation.status, EbOrderStatusV10::EffectiveFreeze)
+    }));
+}
+#[test]
+fn w14_r2_f06_equal_queue_order_is_rejected_in_both_profiles() {
+    let mut cfg = w10_eb_cfg();
+    let a = w10_order(
+        &mut cfg,
+        "a",
+        EbOrderStatusV10::Waiting { queue_order: 1 },
+        EbFreezeExpiryV10::Never,
+    );
+    let b = w10_order(
+        &mut cfg,
+        "b",
+        EbOrderStatusV10::Waiting { queue_order: 1 },
+        EbFreezeExpiryV10::Never,
+    );
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut n = w10_enode(3, 0, EbNodeKindV10::LegalOnly);
+    n.legal_events = vec![
+        EbJudicialLegalEventV10::Issue(a),
+        EbJudicialLegalEventV10::Issue(b),
+    ];
+    let err = advance_eb_judicial_freeze_rollover_state_v10(&cfg, &cfg.initial, &n, &[], &cal)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("overlapping waiting orders have unresolved equal priority")
+    );
+    let mut distinct_cfg = w10_eb_cfg();
+    let a = w10_order(
+        &mut distinct_cfg,
+        "a",
+        EbOrderStatusV10::Waiting { queue_order: 1 },
+        EbFreezeExpiryV10::Never,
+    );
+    let b = w10_order(
+        &mut distinct_cfg,
+        "b",
+        EbOrderStatusV10::Waiting { queue_order: 2 },
+        EbFreezeExpiryV10::Never,
+    );
+    let mut distinct = w10_enode(3, 0, EbNodeKindV10::LegalOnly);
+    distinct.legal_events = vec![
+        EbJudicialLegalEventV10::Issue(a),
+        EbJudicialLegalEventV10::Issue(b),
+    ];
+    assert!(
+        advance_eb_judicial_freeze_rollover_state_v10(
+            &distinct_cfg,
+            &distinct_cfg.initial,
+            &distinct,
+            &[],
+            &cal
+        )
+        .is_ok()
+    );
+    let mut trust = w14_trust_fixture();
+    let order = |id: &str, queue_order: u32| EbJudicialOrderV10 {
+        order_id: id.into(),
+        claim_id: "court".into(),
+        registered_at: w14_t_at(3),
+        scope: vec![w14_t_p(0, 100)],
+        requested_shares: 100,
+        initial_status: EbOrderStatusV10::Waiting { queue_order },
+        expiry: EbFreezeExpiryV10::Never,
+        freezes_fruits: false,
+    };
+    trust.authorities = vec![EbTrustAuthorityV13 {
+        authority_id: "equal".into(),
+        at: w14_t_at(3),
+        property: vec![w14_t_p(0, 100)],
+        statutory_trust_exception: true,
+        court_claim_ids: BTreeSet::from(["court".into()]),
+        events: vec![
+            EbJudicialLegalEventV10::Issue(order("a", 1)),
+            EbJudicialLegalEventV10::Issue(order("b", 1)),
+        ],
+    }];
+    let state = initialize_eb_trust_margin_state_v13(&trust).unwrap();
+    let mut tn = w14_trust_node(3);
+    tn.authority_ids = vec!["equal".into()];
+    let err = advance_eb_trust_margin_state_v13(&trust, &state, &tn, &[]).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("overlapping waiting orders have unresolved equal priority")
+    );
+    trust.authorities[0].events[1] = EbJudicialLegalEventV10::Issue(order("b", 2));
+    assert!(advance_eb_trust_margin_state_v13(&trust, &state, &tn, &[]).is_ok());
+}
+#[test]
+fn w14_r2_f07_reorg_and_eb10_allocator_row_permutation() {
+    for ids in [
+        vec!["c0".to_string(), "c1".to_string(), "c2".to_string()],
+        vec!["c2".to_string(), "c1".to_string(), "c0".to_string()],
+    ] {
+        let mut cfg = r11_voting_fixture(&[2, 1, 1]);
+        cfg.assets[0].cash_realization_fen = 2;
+        cfg.assets[0].statutory_exception_authority = Some("resolved".into());
+        cfg.assets[0].beneficiary_claim_ids = ids.clone();
+        cfg.assets[0].resolved_rank_groups = vec![ids];
+        let liquidation = liquidate_segregated_reorg_estate_v11(&cfg, &cfg.initial).unwrap();
+        assert_eq!(
+            (
+                liquidation.paid_fen_by_claim["c0"],
+                liquidation.paid_fen_by_claim["c1"],
+                liquidation.paid_fen_by_claim["c2"]
+            ),
+            (1, 1, 0)
+        );
+    }
+    for claims in [
+        vec!["a".to_string(), "b".to_string(), "c".to_string()],
+        vec!["c".to_string(), "b".to_string(), "a".to_string()],
+    ] {
+        let mut cfg = w10_eb_cfg();
+        let controlling = w10_order(
+            &mut cfg,
+            "ctrl",
+            EbOrderStatusV10::EffectiveFreeze,
+            EbFreezeExpiryV10::Never,
+        );
+        cfg.initial.court_claims.extend([
+            (
+                "a".into(),
+                EbCourtClaimV10 {
+                    claim_id: "a".into(),
+                    creditor_id: "a".into(),
+                    cap_fen: 2,
+                    recovered_fen: 0,
+                },
+            ),
+            (
+                "b".into(),
+                EbCourtClaimV10 {
+                    claim_id: "b".into(),
+                    creditor_id: "b".into(),
+                    cap_fen: 1,
+                    recovered_fen: 0,
+                },
+            ),
+            (
+                "c".into(),
+                EbCourtClaimV10 {
+                    claim_id: "c".into(),
+                    creditor_id: "c".into(),
+                    cap_fen: 1,
+                    recovered_fen: 0,
+                },
+            ),
+        ]);
+        cfg.initial.court_cash.push(EbControlledCashV10 {
+            cash_id: "cash".into(),
+            balance_fen: 2,
+            earliest_release: w14_t_at(3),
+            restraining_orders: vec![],
+            proceeds_rule: Some(EbControlledProceedsRuleV10 {
+                instruction_id: "release".into(),
+                controlling_order_id: "ctrl".into(),
+                property: vec![w10_property(0, 10)],
+                ranked_claim_groups: vec![
+                    claims
+                        .iter()
+                        .map(|id| EbCashClaimRefV10::CourtClaim(id.clone()))
+                        .collect(),
+                ],
+            }),
+        });
+        let mut n = w10_enode(3, 0, EbNodeKindV10::LegalOnly);
+        n.legal_events = vec![
+            EbJudicialLegalEventV10::Issue(controlling),
+            EbJudicialLegalEventV10::ReleaseControlledCash {
+                cash_id: "cash".into(),
+                amount_fen: 2,
+                instruction_id: "release".into(),
+            },
+        ];
+        let result = advance_eb_judicial_freeze_rollover_state_v10(
+            &cfg,
+            &cfg.initial,
+            &n,
+            &[],
+            &ChinaExchangeCalendar::sse_2024().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                result.state.court_claims["a"].recovered_fen,
+                result.state.court_claims["b"].recovered_fen,
+                result.state.court_claims["c"].recovered_fen
+            ),
+            (1, 1, 0)
+        );
+    }
+}
+#[test]
+fn w14_r2_f08_security_pari_passu_is_not_lexicographic() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = r12_config(&[100, 100], &[0, 0], 0, &[0, 0]);
+    cfg.base
+        .initial
+        .actor_cash_fen
+        .insert(r11_actor("owner"), 100);
+    cfg.securities = vec![ReorgExecutionSecurityV12 {
+        security_id: "shared".into(),
+        provider: r11_actor("owner"),
+        trustee: r11_actor("c0"),
+        beneficiary_claim_ids: vec!["c0".into(), "c1".into()],
+        obligation_ids: vec![],
+        property_ids: vec![],
+        required_cash_fen: 100,
+        posted_cash_fen: 0,
+        paid_cash_fen: 0,
+        released_cash_fen: 0,
+        perfection_at: w10_eat(3, 0),
+        perfected: false,
+        judicially_blocked: false,
+        survives_failure: true,
+        secures_original_claim: true,
+        release_consented: false,
+        permitted_substitute: None,
+    }];
+    let initial = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+    let posted = advance_cb_eb_reorg_execution_state_v12(
+        &cfg,
+        &initial,
+        &r12_node(3, ReorgExecutionPhaseV12::Performing),
+        &[(
+            r11_actor("owner"),
+            ReorgExecutionActionV12::PostSecurity {
+                security_id: "shared".into(),
+            },
+        )],
+        &cal,
+    )
+    .unwrap()
+    .state;
+    let mut failed = posted;
+    failed.phase = ReorgExecutionPhaseV12::FailedByCourt;
+    let waterfall =
+        liquidate_failed_reorg_execution_v12(&cfg, &failed, &w10_eat(4, 0), &cal).unwrap();
+    assert_eq!(waterfall.security_paid_fen["c0"], 50);
+    assert_eq!(waterfall.security_paid_fen["c1"], 50);
+}
+#[test]
+fn w14_r2_f09_self_substitution_is_rejected() {
+    let (mut cfg, _, _) = r12_rescue();
+    cfg.securities[0].permitted_substitute = Some("performance".into());
+    assert!(import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).is_err());
+}
+#[test]
+fn w14_r2_f10_failed_plan_old_equity_payout() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut cfg = r12_config(&[100, 100], &[0, 0], 300, &[0, 0]);
+    cfg.base.old_equity_votes =
+        BTreeMap::from([(r11_actor("old-a"), 50), (r11_actor("old-b"), 50)]);
+    cfg.base
+        .initial
+        .actor_cash_fen
+        .insert(r11_actor("old-a"), 0);
+    cfg.base
+        .initial
+        .actor_cash_fen
+        .insert(r11_actor("old-b"), 0);
+    let mut failed = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+    failed.phase = ReorgExecutionPhaseV12::FailedByCourt;
+    let waterfall =
+        liquidate_failed_reorg_execution_v12(&cfg, &failed, &w10_eat(3, 0), &cal).unwrap();
+    assert_eq!(waterfall.state.cash.actors[&r11_actor("old-a")], 50);
+    assert_eq!(waterfall.state.cash.actors[&r11_actor("old-b")], 50);
+    let mut no_equity = cfg.clone();
+    no_equity.base.old_equity_votes.clear();
+    let failed =
+        import_confirmed_reorg_execution_state_v12(&no_equity, &no_equity.base.initial).unwrap();
+    let mut failed = failed;
+    failed.phase = ReorgExecutionPhaseV12::FailedByCourt;
+    assert!(
+        liquidate_failed_reorg_execution_v12(&no_equity, &failed, &w10_eat(3, 0), &cal).is_err()
+    );
+}
+#[test]
+fn w14_r2_f12_intermediate_installment_delay_requires_classes() {
+    let cal = ChinaExchangeCalendar::sse_2024().unwrap();
+    let build = |affected_classes: BTreeSet<ReorgClassV11>| {
+        let mut cfg = r12_config(&[100], &[0], 0, &[60]);
+        cfg.actors.retain(|actor| actor != &r11_actor("c1"));
+        let mut replacement = r12_installment(
+            "replacement",
+            "c0",
+            60,
+            4,
+            PropertyDomainV11::DebtorEstate("estate".into()),
+        );
+        replacement.version = "new".into();
+        cfg.modifications = vec![ReorgExecutionModificationV12 {
+            old_version: "plan".into(),
+            new_version: "new".into(),
+            applicant: r11_actor("owner"),
+            exceptional_ground: true,
+            authority_id: "authority".into(),
+            meeting_at: w10_eat(3, 0),
+            affected_classes,
+            installments: vec![replacement],
+            equity_lots: vec![],
+            equity_value_fen: ExactRatio::integer(0),
+        }];
+        let initial = import_confirmed_reorg_execution_state_v12(&cfg, &cfg.base.initial).unwrap();
+        let proposed = advance_cb_eb_reorg_execution_state_v12(
+            &cfg,
+            &initial,
+            &r12_node(3, ReorgExecutionPhaseV12::Performing),
+            &[
+                (
+                    r11_actor("owner"),
+                    ReorgExecutionActionV12::ProposeModification {
+                        version: "new".into(),
+                    },
+                ),
+                (
+                    r11_actor("c0"),
+                    ReorgExecutionActionV12::Vote {
+                        class: ReorgClassV11::Ordinary,
+                        attends: true,
+                        yes: true,
+                    },
+                ),
+            ],
+            &cal,
+        )
+        .unwrap()
+        .state;
+        (cfg, proposed)
+    };
+    let (empty_cfg, empty_proposed) = build(BTreeSet::new());
+    let mut permit = r12_node(5, ReorgExecutionPhaseV12::ModificationPermitted);
+    permit.court = Some(ReorgExecutionCourtEventV12::PermitModification {
+        version: "new".into(),
+        at: permit.at.clone(),
+        authority_id: "permission".into(),
+    });
+    let empty_applied = advance_cb_eb_reorg_execution_state_v12(
+        &empty_cfg,
+        &empty_proposed,
+        &permit,
+        &[(
+            r11_actor("owner"),
+            ReorgExecutionActionV12::ApplyModification,
+        )],
+        &cal,
+    )
+    .unwrap()
+    .state;
+    let mut reject = r12_node(6, ReorgExecutionPhaseV12::ReplacementVoting);
+    reject.court = Some(ReorgExecutionCourtEventV12::ApproveReplacement {
+        version: "new".into(),
+        at: reject.at.clone(),
+        authority_id: "approval".into(),
+        protected_floors_satisfied: true,
+    });
+    assert!(
+        advance_cb_eb_reorg_execution_state_v12(&empty_cfg, &empty_applied, &reject, &[], &cal)
+            .is_err()
+    );
+    let (consented_cfg, consented_proposed) = build(BTreeSet::from([ReorgClassV11::Ordinary]));
+    let consented_applied = advance_cb_eb_reorg_execution_state_v12(
+        &consented_cfg,
+        &consented_proposed,
+        &permit,
+        &[(
+            r11_actor("owner"),
+            ReorgExecutionActionV12::ApplyModification,
+        )],
+        &cal,
+    )
+    .unwrap()
+    .state;
+    let mut approve = r12_node(8, ReorgExecutionPhaseV12::ReplacementVoting);
+    approve.court = Some(ReorgExecutionCourtEventV12::ApproveReplacement {
+        version: "new".into(),
+        at: approve.at.clone(),
+        authority_id: "approval".into(),
+        protected_floors_satisfied: true,
+    });
+    let approved = advance_cb_eb_reorg_execution_state_v12(
+        &consented_cfg,
+        &consented_applied,
+        &approve,
+        &[(
+            r11_actor("c0"),
+            ReorgExecutionActionV12::Vote {
+                class: ReorgClassV11::Ordinary,
+                attends: true,
+                yes: true,
+            },
+        )],
+        &cal,
+    )
+    .unwrap();
+    assert_eq!(approved.state.active_version, "new");
 }
 
 #[test]

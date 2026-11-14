@@ -238,3 +238,12 @@ fn single_curve_swap_residual_schedule_and_ad_equivalence() {
         }
     }
 }
+
+#[test]
+fn discount_curve_exposes_integration_knots() {
+    let reference = Date::from_ymd(2024, 1, 2).unwrap();
+    let curve = DiscountCurve::new(reference, vec![1.0, 3.0], vec![0.98, 0.91]);
+    assert_eq!(curve.integration_knots(), &[1.0, 3.0]);
+    let slice = DiscountCurveSlice::new(reference, &curve.times, &curve.discounts);
+    assert_eq!(slice.integration_knots(), &[1.0, 3.0]);
+}

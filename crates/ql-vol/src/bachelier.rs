@@ -104,8 +104,16 @@ pub fn bachelier_greeks<T: Real>(
         };
         return (
             price,
-            if atm_kink { T::from_f64(f64::NAN) } else { discount * delta_undisc },
-            if atm_kink { T::from_f64(f64::NAN) } else { T::zero() },
+            if atm_kink {
+                T::from_f64(f64::NAN)
+            } else {
+                discount * delta_undisc
+            },
+            if atm_kink {
+                T::from_f64(f64::NAN)
+            } else {
+                T::zero()
+            },
             vega,
             T::zero(),
             -expiry * price,

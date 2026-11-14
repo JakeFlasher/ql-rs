@@ -5067,13 +5067,16 @@ pub fn price_convertible_asset_swap_schedule(
     }
 
     let face_per_unit = contract.spec.spec.face_per_unit;
-    let face = contract.state.outstanding_principal.max(face_per_unit);
+    // Resolved event amounts and the outstanding principal are already in
+    // contract-currency units.  In particular, after a historical partial
+    // redemption the ASCOT is written on the remaining notional, not on the
+    // original face (and certainly not on the larger of the two).
+    let face = contract.state.outstanding_principal;
     if !face.is_finite() || face <= 0.0 || !face_per_unit.is_finite() || face_per_unit <= 0.0 {
         return Err(CbPricingError::InvalidRequest(
             "contract face must be finite and positive".into(),
         ));
     }
-    let face_scale = face / face_per_unit;
     let mut cashflows = Vec::new();
     for event in &contract.event_book.events {
         if event.date <= contract.valuation_date
@@ -5089,7 +5092,10 @@ pub fn price_convertible_asset_swap_schedule(
             .find(|(date, _)| **date == event.date)
             .map(|(_, time)| *time)
             .unwrap_or_else(|| (event.date - contract.valuation_date) as f64 / 365.0);
-        let cash = event.cash_amount * face_scale;
+        // `resolve_contract` has already applied the post-redemption
+        // principal schedule to every event.  Scaling once more here used to
+        // replay amortisation and distorted both the strip and the option.
+        let cash = event.cash_amount;
         if !time.is_finite() || time <= 0.0 || !cash.is_finite() {
             return Err(CbPricingError::InvalidRequest(
                 "future bond cashflows must be finite and positive-dated".into(),
@@ -5148,8 +5154,8 @@ pub fn price_convertible_asset_swap_schedule(
         .equity_surface
         .as_ref()
         .map_or(0.0, |surface| surface.flat_volatility);
-    let sigma = market.effective_volatility(base_sigma).max(1e-4);
-    if !sigma.is_finite() {
+    let sigma = market.effective_volatility(base_sigma);
+    if !sigma.is_finite() || sigma < 0.0 {
         return Err(CbPricingError::Market(CbMarketError::InvalidMarketInput(
             "effective volatility must be finite".into(),
         )));
@@ -5160,15 +5166,19 @@ pub fn price_convertible_asset_swap_schedule(
     let steps = spec.american_exercise_steps;
     let dt = maturity / steps as f64;
     let root_dt = dt.sqrt();
-    let u = (sigma * root_dt).exp();
-    let d = 1.0 / u;
-    let denominator = u - d;
-    let p = if denominator.abs() > 1e-14 {
-        (((r - q) * dt).exp() - d) / denominator
-    } else {
-        0.5
-    }
-    .clamp(1e-6, 1.0 - 1e-6);
+    // Symmetric two-point step with an exact discounted first moment.  Unlike
+    // a clipped CRR probability this remains a martingale for very small
+    // volatility and for either sign of the carry.
+    let shock = sigma * root_dt;
+    // Use distinct up/down factors.  A reciprocal pair is only a martingale
+    // when carry is zero; with non-zero carry it would replace
+    // E[S_{t+dt}/S_t] by cosh((r-q)dt), producing a material zero-vol bias.
+    // The common log shift keeps the two-point first moment exactly at the
+    // discounted forward for every sigma, including sigma -> 0.
+    let forward_log = (r - q) * dt - shock.cosh().ln();
+    let up = (forward_log + shock).exp();
+    let down = (forward_log - shock).exp();
+    let p = 0.5;
     let cb_discount = (-(r + market.hazard_rate(0.5 * maturity).max(0.0)) * dt).exp();
     let option_discount = (-r_opt * dt).exp();
 
@@ -5226,8 +5236,9 @@ pub fn price_convertible_asset_swap_schedule(
         let mut remaining_bond_floor = vec![0.0; steps + 1];
         for (step, floor_slot) in remaining_bond_floor.iter_mut().enumerate() {
             let time = step as f64 * dt;
+            let remaining_notional = contract.outstanding_principal_after_events_at(time);
             if step == steps {
-                *floor_slot = face;
+                *floor_slot = remaining_notional;
                 continue;
             }
             let discount_time = market.discount_factor(time);
@@ -5251,11 +5262,14 @@ pub fn price_convertible_asset_swap_schedule(
 
         let mut cb_values = vec![0.0; steps + 1];
         let mut ascot_values = vec![0.0; steps + 1];
-        let final_strike = face;
+        let final_strike = contract.outstanding_principal_after_events_at(maturity);
+        let node_spot = |level: usize, index: usize| {
+            spot_override * up.powi(index as i32) * down.powi((level - index) as i32)
+        };
         for j in 0..=steps {
-            let node_spot = spot_override * u.powi((2 * j) as i32 - steps as i32);
+            let node_spot = node_spot(steps, j);
             let parity = contract.state.conversion_ratio * node_spot;
-            let cb_value = parity.max(face);
+            let cb_value = parity.max(final_strike);
             cb_values[j] = cb_value;
             ascot_values[j] = (cb_value - final_strike).max(0.0);
         }
@@ -5266,14 +5280,17 @@ pub fn price_convertible_asset_swap_schedule(
             .issuer_calls
             .iter()
             .filter_map(|call| {
-                let price = call.price * face_scale;
+                // Call prices in the resolved specification are scaled by the
+                // principal schedule in the same way as cashflow events.
+                let price = call.price * face / face_per_unit;
                 price.is_finite().then_some(price)
             })
             .min_by(f64::total_cmp);
         for step in (0..steps).rev() {
             let time = step as f64 * dt;
             let remaining_floor = remaining_bond_floor[step];
-            let recall_strike = face
+            let remaining_notional = contract.outstanding_principal_after_events_at(time);
+            let recall_strike = remaining_notional
                 + initial_swap_penalty
                     * (1.0 - time / maturity)
                         .max(0.0)
@@ -5285,7 +5302,7 @@ pub fn price_convertible_asset_swap_schedule(
                     time + 0.5 * dt >= start && time - 0.5 * dt <= end
                 });
             for j in 0..=step {
-                let node_spot = spot_override * u.powi((2 * j) as i32 - step as i32);
+                let node_spot = node_spot(step, j);
                 let parity = contract.state.conversion_ratio * node_spot;
                 let cb_cont = cb_discount * (p * cb_values[j + 1] + (1.0 - p) * cb_values[j]);
                 let mut cb_value = cb_cont.max(parity).max(remaining_floor);

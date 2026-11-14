@@ -3089,6 +3089,7 @@ fn w8_coupon(s: &mut ConvertibleBondSpec, date: Date) {
         fixing_date: None,
     });
 }
+#[allow(clippy::needless_range_loop)]
 #[test]
 fn w8_f01_nonlinear_kou_decay_tangents_follow_adaptive_endpoints() {
     let c = resolve(spec(60));
@@ -5564,6 +5565,7 @@ fn ah_eval(
     )
     .unwrap()
 }
+#[allow(clippy::excessive_precision)]
 #[test]
 fn w10_f05_active_ah_homogeneity_oracle() {
     for nodes in [9, 21] {
@@ -6782,7 +6784,9 @@ fn w10_independent_pending_hybrid_reference(
         })
         .collect();
     let pairs: Vec<_> = values
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| (p[0] + p[1]) * 0.5)
         .collect();
     let mean = pairs.iter().sum::<f64>() / pairs.len() as f64;
@@ -6859,24 +6863,13 @@ fn w11_repairs_persistent_reset_makewhole_credit_and_entitlements() {
             mode: DilutionMode::BlockDilution,
         });
         for price in [
-            price_tf_lattice(
-                &c,
-                &m,
-                &TfLatticeConfig {
-                    dilution,
-                    ..tf.clone()
-                },
-                &diagnostics(),
-            )
-            .unwrap()
-            .total_price,
+            price_tf_lattice(&c, &m, &TfLatticeConfig { dilution, ..tf }, &diagnostics())
+                .unwrap()
+                .total_price,
             price_willow_tree_cb(
                 &c,
                 &m,
-                &WillowTreeConfig {
-                    dilution,
-                    ..willow.clone()
-                },
+                &WillowTreeConfig { dilution, ..willow },
                 &diagnostics(),
             )
             .unwrap()
@@ -6931,24 +6924,13 @@ fn w11_repairs_persistent_reset_makewhole_credit_and_entitlements() {
                 _ => 100.0 * (-0.2_f64).exp(),
             };
             for price in [
-                price_tf_lattice(
-                    &c,
-                    &m,
-                    &TfLatticeConfig {
-                        jdcev,
-                        ..tf.clone()
-                    },
-                    &diagnostics(),
-                )
-                .unwrap()
-                .total_price,
+                price_tf_lattice(&c, &m, &TfLatticeConfig { jdcev, ..tf }, &diagnostics())
+                    .unwrap()
+                    .total_price,
                 price_willow_tree_cb(
                     &c,
                     &m,
-                    &WillowTreeConfig {
-                        jdcev,
-                        ..willow.clone()
-                    },
+                    &WillowTreeConfig { jdcev, ..willow },
                     &diagnostics(),
                 )
                 .unwrap()
@@ -7727,12 +7709,6 @@ fn w12_eb_tail_ties_extinction_and_grid_derivatives() {
         "{r:?}"
     );
     assert!((r.sensitivities[0].price.unwrap() - 40.0 * (-0.2_f64).exp()).abs() < 1e-9);
-    eprintln!(
-        "W12 F01 price={} error={} derivative-error={}",
-        r.dirty_value,
-        (r.dirty_value - (100.0 + 40.0 * (1.0 - (-0.2_f64).exp()))).abs(),
-        (r.sensitivities[0].price.unwrap() - 40.0 * (-0.2_f64).exp()).abs()
-    );
     model.intensities.common[0] = 0.0;
     model.live_default = EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery: 0.4 };
     n.spot_nodes = 9;
@@ -7800,10 +7776,6 @@ fn w12_eb_tail_ties_extinction_and_grid_derivatives() {
         DeliveryDerivativeStatus::SmoothBranch
     );
     assert!(affine.sensitivities[0].price.unwrap().abs() < 1e-8);
-    eprintln!(
-        "W12 F06 left-rho={left} right-rho={right} affine-rho={}",
-        affine.sensitivities[0].price.unwrap()
-    );
     let s = 400.0 * (-2.0_f64).exp();
     let h = 1e-5;
     let at = price(
@@ -7929,8 +7901,10 @@ fn w12_rolling_exact_history_and_leibniz_threshold_signs() {
         default_settlement: PendingDefaultSettlement::Zero,
         adjust_elected_shares_for_corporate_actions: true,
     };
-    let mut clauses = DeliveryClauseConfig::default();
-    clauses.conversion_at_call_deadline = false;
+    let clauses = DeliveryClauseConfig {
+        conversion_at_call_deadline: false,
+        ..Default::default()
+    };
     let price = |c: &ResolvedConvertibleBond,
                  m: &ConvertibleMarketSnapshot,
                  cfg: &CbRollingDeliveryPideConfig,
@@ -7990,11 +7964,6 @@ fn w12_rolling_exact_history_and_leibniz_threshold_signs() {
         assert!((ad - fd).abs() < 1e-6, "AD={ad} FD={fd}");
         assert!(sign * ad > 0.0, "{ad}");
         assert!(r.max_transition_mass_error <= 1e-14);
-        eprintln!(
-            "W12 K2 {direction:?} AD-FD={} mass-error={}",
-            (ad - fd).abs(),
-            r.max_transition_mass_error
-        );
         for threshold in [0.9, 1.1] {
             let edge = price(
                 &make(threshold, 1, 1, direction),
@@ -8207,8 +8176,10 @@ fn w12_raw_pending_extinction_is_lane_aware() {
 #[test]
 fn w12_rolling_missing_history_policies_and_long_extreme_window() {
     let policy = w7_policy(false);
-    let mut clauses = DeliveryClauseConfig::default();
-    clauses.conversion_at_call_deadline = false;
+    let clauses = DeliveryClauseConfig {
+        conversion_at_call_deadline: false,
+        ..Default::default()
+    };
     let config = CbRollingDeliveryPideConfig {
         pide: JumpAfvPideConfig {
             afv: AfvPdeConfig {
@@ -8364,12 +8335,6 @@ fn w12_eb_smooth_chart_refines_to_black_scholes_delta() {
         assert!((ad - fd).abs() < 1e-6, "nodes={nodes}: AD={ad} FD={fd}");
         assert!((price(s + 1e-7, &[]).dirty_value - price(s - 1e-7, &[]).dirty_value).abs() < 1e-6);
         errors.push((ad - oracle).abs());
-        eprintln!(
-            "W12 F05 nodes={nodes} AD-FD={} BS-delta-error={} martingale={}",
-            (ad - fd).abs(),
-            (ad - oracle).abs(),
-            r.max_martingale_residual
-        );
     }
     assert!(errors[2] < errors[0], "{errors:?}");
     assert!(errors[2] < 2e-4, "{errors:?}");
@@ -9275,5 +9240,2432 @@ fn w13_rolling_pledge_reduces_to_one_name_rolling_delivery() {
     );
     for (x, y) in new.sensitivities.iter().zip(&old.sensitivities) {
         assert!((x.price.unwrap() - y.price.unwrap()).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn w14_r1_f01_cell_average_noop_sessions_preserve_payoff_kinks() {
+    let c = resolve(spec(2));
+    let mut m = market(100.0, 0.0, 0.0, 0.0);
+    m.discount_curve.discounts.fill(1.0);
+    let policy = ConversionDeliveryPolicy {
+        default_settlement: PendingDefaultSettlement::Zero,
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    let clauses = DeliveryClauseConfig::default();
+    let config = w13_rolling_config(CbRollingSubgrid::CellAverage);
+    let base = price_cb_rolling_window_jump_delivery_with_tangents(
+        &c,
+        &m,
+        None,
+        &policy,
+        &clauses,
+        DeliverySpreads::default(),
+        &config,
+        &CbRollingDeliveryTangentRequest { parameters: &[] },
+    )
+    .unwrap();
+    let session = CbRollingObservationSession {
+        date: valuation().add_days(1),
+        status: ObservationStatus::Suspended,
+    };
+    let with_session = price_cb_rolling_window_jump_delivery_with_sessions_and_tangents(
+        &c,
+        &m,
+        None,
+        &policy,
+        &clauses,
+        DeliverySpreads::default(),
+        &config,
+        &[session],
+        &CbRollingDeliveryTangentRequest { parameters: &[] },
+    )
+    .unwrap();
+    assert!((base.valuation.model_price - 100.0).abs() < 1e-10);
+    assert!((with_session.valuation.model_price - base.valuation.model_price).abs() < 1e-10);
+
+    let levels = [2.0];
+    let no_dates: [Date; 0] = [];
+    let terms0 = w13_collateral(&levels, &no_dates);
+    let maintenance_dates = [session.date];
+    let terms1 = w13_collateral(&levels, &maintenance_dates);
+    let model = EbTwoNameJumpModel {
+        intensities: EbMarkedIntensityCurve {
+            end_times: vec![1.0],
+            issuer_only: vec![0.0],
+            underlying_only: vec![0.0],
+            common: vec![0.0],
+        },
+        issuer_only_stock_loss: 0.0,
+        nondefault_jumps: None,
+        live_default: EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery: 0.4 },
+    };
+    let pledge0 = price_eb_rolling_window_pledge_delivery_with_tangents(
+        &c,
+        &m,
+        &model,
+        EbRollingPledgeClaim::LiveConvertible,
+        &w13_policy(),
+        &terms0,
+        &[],
+        &clauses,
+        DeliverySpreads::default(),
+        &w13_pledge_config(CbRollingSubgrid::CellAverage),
+        &EbRollingPledgeTangentRequest { parameters: &[] },
+    )
+    .unwrap();
+    let pledge1 = price_eb_rolling_window_pledge_delivery_with_tangents(
+        &c,
+        &m,
+        &model,
+        EbRollingPledgeClaim::LiveConvertible,
+        &w13_policy(),
+        &terms1,
+        &[],
+        &clauses,
+        DeliverySpreads::default(),
+        &w13_pledge_config(CbRollingSubgrid::CellAverage),
+        &EbRollingPledgeTangentRequest { parameters: &[] },
+    )
+    .unwrap();
+    assert!((pledge1.dirty_value - pledge0.dirty_value).abs() < 1e-10);
+}
+
+#[test]
+fn w14_r1_f02_pledged_closeout_tiny_collateral_continuity_and_jump_cap() {
+    let c = resolve(spec(2));
+    let m = market(100.0, 0.25, 0.02, 0.0);
+    let clauses = DeliveryClauseConfig::default();
+    let cfg = w13_pledge_config(CbRollingSubgrid::HardNodes);
+    let model = EbTwoNameJumpModel {
+        intensities: EbMarkedIntensityCurve {
+            end_times: vec![1.0],
+            issuer_only: vec![0.5],
+            underlying_only: vec![0.0],
+            common: vec![0.0],
+        },
+        issuer_only_stock_loss: 0.0,
+        nondefault_jumps: Some(CcbJumpModel::Merton {
+            lambda: 0.2,
+            mu_j: 1.5,
+            sigma_j: 0.2,
+        }),
+        live_default: EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery: 0.4 },
+    };
+    let policy = w13_policy();
+    let price = |q: f64| {
+        let shares = [q];
+        let terms = w13_collateral(&shares, &[]);
+        price_eb_rolling_window_pledge_delivery_with_tangents(
+            &c,
+            &m,
+            &model,
+            EbRollingPledgeClaim::LiveConvertible,
+            &policy,
+            &terms,
+            &[],
+            &clauses,
+            DeliverySpreads::default(),
+            &cfg,
+            &EbRollingPledgeTangentRequest { parameters: &[] },
+        )
+        .unwrap()
+    };
+    let v0 = price(0.0).dirty_value;
+    for q in [1e-12, 1e-9, 1e-6, 1e-3] {
+        let value = price(q).dirty_value;
+        assert!(value >= v0 - 1e-12, "q={q}: {value} < {v0}");
+        assert!(value - v0 <= 500.0 * q, "q={q}: {}", value - v0);
+    }
+    // The finite upper support is intentionally below the collateral cap for
+    // a small but nonzero lot; the affine out-of-grid continuation must remain
+    // continuous as that cap enters the support.
+    let below_cap = price(0.20).dirty_value;
+    let above_cap = price(0.21).dirty_value;
+    assert!((above_cap - below_cap).abs() < 5.0);
+    let capped_terms = w13_collateral(&[0.694], &[]);
+    let capped = price_eb_rolling_window_pledge_delivery_with_tangents(
+        &c,
+        &m,
+        &model,
+        EbRollingPledgeClaim::LiveConvertible,
+        &policy,
+        &capped_terms,
+        &[],
+        &clauses,
+        DeliverySpreads::default(),
+        &cfg,
+        &EbRollingPledgeTangentRequest { parameters: &[] },
+    )
+    .unwrap();
+    assert!(capped.dirty_value >= 0.0);
+}
+
+#[test]
+fn w14_k2_vwap_rolling_reset_streamed_pide_rebases_and_forward_tangents() {
+    let mut raw = spec(365);
+    let anchor = valuation().add_days(30);
+    raw.resets.push(ResetRule {
+        effective_date: anchor.add_days(1),
+        lower_bound: 50.0,
+        upper_bound: Some(100.0),
+        reset_price: 90.0,
+        trigger: None,
+        floor_ratio: None,
+        statutory_floor: None,
+        source_id: "w14-vwap-reset".into(),
+    });
+    let c = resolve(raw);
+    let m = market(100.0, 0.2, 0.03, 0.0);
+    let dates = [
+        (2024, 1, 4),
+        (2024, 1, 5),
+        (2024, 1, 8),
+        (2024, 1, 9),
+        (2024, 1, 10),
+        (2024, 1, 11),
+        (2024, 1, 12),
+        (2024, 1, 15),
+        (2024, 1, 16),
+        (2024, 1, 17),
+        (2024, 1, 18),
+        (2024, 1, 19),
+        (2024, 1, 22),
+        (2024, 1, 23),
+        (2024, 1, 24),
+        (2024, 1, 25),
+        (2024, 1, 26),
+        (2024, 1, 29),
+        (2024, 1, 30),
+        (2024, 1, 31),
+    ]
+    .map(|(y, m, d)| Date::from_ymd(y, m, d).unwrap());
+    let slice_storage: Vec<Vec<CbVwapRollingVolumeSlice>> = dates
+        .iter()
+        .map(|date| {
+            let day = (*date - valuation()) as f64 / 365.0;
+            vec![CbVwapRollingVolumeSlice {
+                start_time: (day - 1.0 / 365.0) + 0.1 / 365.0,
+                end_time: (day - 1.0 / 365.0) + 0.2 / 365.0,
+                volume_rate: 2.0,
+            }]
+        })
+        .collect();
+    let sessions: Vec<_> = dates
+        .iter()
+        .enumerate()
+        .map(|(index, date)| CbVwapRollingSession {
+            date: *date,
+            realized: None,
+            future_volume: slice_storage[index].as_slice(),
+        })
+        .collect();
+    let fixing = CbVwapRollingResetFixing {
+        reset_index: 0,
+        board_notice_date: valuation().add_days(1),
+        anchor: CbVwapRollingFixingAnchor::ContractualDate {
+            fixing_date: anchor,
+        },
+        effective_date: anchor.add_days(1),
+        sessions: &sessions,
+        rebases: &[],
+        audited_bps: 0.0,
+        contractual_price_floor: 0.0,
+        candidate: CbVwapRollingResetCandidate::AtFloor,
+        rounding: CbVwapRollingResetRounding::ContinuousModel,
+        approval: CbVwapRollingResetApproval::ExogenousProbability { probability: 0.5 },
+    };
+    let delivery = w7_policy(false);
+    let clauses = DeliveryClauseConfig::default();
+    let problem = CbVwapRollingResetProblem {
+        contract: &c,
+        market: &m,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: std::slice::from_ref(&fixing),
+    };
+    let numerics = CbVwapRollingResetNumerics {
+        pide: JumpAfvPideConfig {
+            afv: AfvPdeConfig {
+                spot_nodes: 9,
+                time_steps: 4,
+                smoothing_width: 0.0,
+                future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        positive_spot_bounds: (40.0, 160.0),
+        volatility_cap: 0.5,
+        numerator19_nodes: vec![0.0, 1_000.0, 4_000.0],
+        numerator1_nodes: vec![0.0, 100.0, 400.0],
+        strike_nodes: vec![50.0, 90.0, 100.0],
+        frozen_floor_nodes: vec![0.0, 100.0, 200.0],
+        projection: CbVwapRollingProjection::LinearInterp,
+        poisson_tail_tolerance: 1e-10,
+        max_uniformization_terms: 256,
+        max_tangent_lanes: 16,
+    };
+    let prepared = prepare_cb_vwap_rolling_reset(&problem, &numerics).unwrap();
+    let request = CbVwapRollingResetTangentRequest {
+        parameters: &[
+            CbVwapRollingResetRiskParameter::Rolling(CbRollingDeliveryRiskParameter::Spot),
+            CbVwapRollingResetRiskParameter::InitialConversionPrice,
+            CbVwapRollingResetRiskParameter::AuditedBps { fixing: 0 },
+            CbVwapRollingResetRiskParameter::ContractualPriceFloor { fixing: 0 },
+            CbVwapRollingResetRiskParameter::CandidateFraction { fixing: 0 },
+            CbVwapRollingResetRiskParameter::ApprovalProbability { fixing: 0 },
+            CbVwapRollingResetRiskParameter::FutureVolumeScale {
+                fixing: 0,
+                session: 19,
+            },
+        ],
+    };
+    let report = price_cb_vwap_rolling_reset_with_tangents(&problem, &prepared, &request);
+    let report = report.unwrap_or_else(|error| panic!("{error:?}"));
+    assert!(report.dirty_value.is_finite());
+    assert_eq!(report.sensitivities.len(), request.parameters.len());
+    assert!(report.history_states >= 1);
+    assert!(report.max_accumulator_moment_residual < 1e-13);
+    assert!(report.max_mass_residual < 1e-13);
+}
+
+#[test]
+fn w14_k2_vwap_rolling_reset_oracles() {
+    let anchor = valuation().add_days(30);
+    let dates = [
+        (2024, 1, 4),
+        (2024, 1, 5),
+        (2024, 1, 8),
+        (2024, 1, 9),
+        (2024, 1, 10),
+        (2024, 1, 11),
+        (2024, 1, 12),
+        (2024, 1, 15),
+        (2024, 1, 16),
+        (2024, 1, 17),
+        (2024, 1, 18),
+        (2024, 1, 19),
+        (2024, 1, 22),
+        (2024, 1, 23),
+        (2024, 1, 24),
+        (2024, 1, 25),
+        (2024, 1, 26),
+        (2024, 1, 29),
+        (2024, 1, 30),
+        (2024, 1, 31),
+    ]
+    .map(|(y, m, d)| Date::from_ymd(y, m, d).unwrap());
+    let slices: Vec<Vec<CbVwapRollingVolumeSlice>> = dates
+        .iter()
+        .map(|date| {
+            let day = (*date - valuation()) as f64 / 365.0;
+            vec![CbVwapRollingVolumeSlice {
+                start_time: day - 0.9 / 365.0,
+                end_time: day - 0.8 / 365.0,
+                volume_rate: 100.0,
+            }]
+        })
+        .collect();
+    let sessions: Vec<_> = dates
+        .iter()
+        .enumerate()
+        .map(|(i, date)| CbVwapRollingSession {
+            date: *date,
+            realized: None,
+            future_volume: slices[i].as_slice(),
+        })
+        .collect();
+    let price = |lower_bound: f64, audited_bps: f64, projection| {
+        let mut raw = spec(365);
+        raw.conversion.initial_price = 10.0;
+        raw.conversion.initial_ratio = 10.0;
+        raw.resets.push(ResetRule {
+            effective_date: anchor.add_days(1),
+            lower_bound,
+            upper_bound: Some(10.0),
+            reset_price: 10.0,
+            trigger: None,
+            floor_ratio: None,
+            statutory_floor: None,
+            source_id: "w14-k2-oracle".into(),
+        });
+        let contract = resolve(raw);
+        let market = market(10.0, 0.35, 0.0, 0.0);
+        let fixing = CbVwapRollingResetFixing {
+            reset_index: 0,
+            board_notice_date: valuation().add_days(1),
+            anchor: CbVwapRollingFixingAnchor::ContractualDate {
+                fixing_date: anchor,
+            },
+            effective_date: anchor.add_days(1),
+            sessions: &sessions,
+            rebases: &[],
+            audited_bps,
+            contractual_price_floor: 0.0,
+            candidate: CbVwapRollingResetCandidate::AtFloor,
+            rounding: CbVwapRollingResetRounding::ContinuousModel,
+            approval: CbVwapRollingResetApproval::Deterministic { approved: true },
+        };
+        let delivery = w7_policy(false);
+        let clauses = DeliveryClauseConfig::default();
+        let problem = CbVwapRollingResetProblem {
+            contract: &contract,
+            market: &market,
+            jumps: None,
+            delivery: &delivery,
+            clauses: &clauses,
+            spreads: DeliverySpreads::default(),
+            future_sessions: &[],
+            fixings: std::slice::from_ref(&fixing),
+        };
+        let numerics = CbVwapRollingResetNumerics {
+            pide: JumpAfvPideConfig {
+                afv: AfvPdeConfig {
+                    spot_nodes: 11,
+                    time_steps: 8,
+                    smoothing_width: 0.0,
+                    future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            positive_spot_bounds: (5.0, 15.0),
+            volatility_cap: 0.8,
+            numerator19_nodes: vec![0.0, 100.0, 300.0],
+            numerator1_nodes: vec![0.0, 10.0, 30.0],
+            strike_nodes: vec![4.0, 7.0, 10.0],
+            frozen_floor_nodes: vec![0.0, 10.0, 20.0],
+            projection,
+            poisson_tail_tolerance: 1e-9,
+            max_uniformization_terms: 128,
+            max_tangent_lanes: 8,
+        };
+        let prepared = prepare_cb_vwap_rolling_reset(&problem, &numerics).unwrap();
+        price_cb_vwap_rolling_reset_with_tangents(
+            &problem,
+            &prepared,
+            &CbVwapRollingResetTangentRequest { parameters: &[] },
+        )
+        .unwrap()
+    };
+    let no_reset = price(10.0, 0.0, CbVwapRollingProjection::LinearInterp);
+    let with_reset = price(4.0, 0.0, CbVwapRollingProjection::LinearInterp);
+    let blocked = price(4.0, 15.0, CbVwapRollingProjection::LinearInterp);
+    assert!(with_reset.dirty_value > no_reset.dirty_value + 2.0);
+    assert!((blocked.dirty_value - no_reset.dirty_value).abs() < 1e-10);
+    let cell_average = price(4.0, 0.0, CbVwapRollingProjection::CellAverage);
+    assert!(cell_average.max_accumulator_moment_residual < 1e-13);
+    assert!(cell_average.max_mass_residual < 1e-13);
+}
+
+#[test]
+fn w14_k2_vwap_rolling_reset_frozen_prepared_all_tangent_fd_oracle() {
+    use CbVwapRollingResetRiskParameter as P;
+
+    let anchor = valuation().add_days(30);
+    let dates = [
+        (2023, 12, 26),
+        (2023, 12, 27),
+        (2023, 12, 28),
+        (2023, 12, 29),
+        (2024, 1, 2),
+        (2024, 1, 4),
+        (2024, 1, 5),
+        (2024, 1, 8),
+        (2024, 1, 9),
+        (2024, 1, 10),
+        (2024, 1, 11),
+        (2024, 1, 12),
+        (2024, 1, 15),
+        (2024, 1, 16),
+        (2024, 1, 17),
+        (2024, 1, 18),
+        (2024, 1, 19),
+        (2024, 1, 22),
+        (2024, 1, 23),
+        (2024, 1, 24),
+    ]
+    .map(|(y, m, d)| Date::from_ymd(y, m, d).unwrap());
+    let base_volumes: Vec<Vec<CbVwapRollingVolumeSlice>> = dates
+        .iter()
+        .enumerate()
+        .map(|(i, date)| {
+            if i < 5 {
+                Vec::new()
+            } else {
+                let day = (*date - valuation()) as f64 / 365.0;
+                vec![CbVwapRollingVolumeSlice {
+                    start_time: day - 0.8 / 365.0,
+                    end_time: day - 0.3 / 365.0,
+                    volume_rate: 100.0,
+                }]
+            }
+        })
+        .collect();
+    let base_realized: Vec<Option<CbVwapRollingRealizedSession>> = (0..20)
+        .map(|i| {
+            (i < 5).then_some(CbVwapRollingRealizedSession {
+                turnover_amount: 100.0,
+                traded_volume: 10.0,
+            })
+        })
+        .collect();
+    let numerics = CbVwapRollingResetNumerics {
+        pide: JumpAfvPideConfig {
+            max_jump_work: 2_000_000_000,
+            afv: AfvPdeConfig {
+                spot_nodes: 5,
+                time_steps: 2,
+                smoothing_width: 0.0,
+                future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        positive_spot_bounds: (5.0, 16.0),
+        volatility_cap: 0.8,
+        numerator19_nodes: vec![0.0, 250.0, 600.0, 900.0],
+        numerator1_nodes: vec![0.0, 20.0, 60.0, 100.0],
+        strike_nodes: vec![4.0, 8.0, 10.0, 12.0, 14.0],
+        frozen_floor_nodes: vec![6.0, 10.0, 14.0, 18.0, 22.0],
+        projection: CbVwapRollingProjection::LinearInterp,
+        poisson_tail_tolerance: 1e-7,
+        max_uniformization_terms: 64,
+        max_tangent_lanes: 16,
+    };
+    let build_contract = |initial: f64| {
+        let mut raw = spec(365);
+        raw.conversion.initial_price = initial;
+        raw.conversion.initial_ratio = 100.0 / initial;
+        raw.resets.push(ResetRule {
+            effective_date: anchor.add_days(2),
+            lower_bound: 4.0,
+            upper_bound: Some(initial),
+            reset_price: initial,
+            trigger: None,
+            floor_ratio: None,
+            statutory_floor: None,
+            source_id: "w14-k2-fd".into(),
+        });
+        resolve(raw)
+    };
+    fn build_sessions<'a>(
+        dates: &[Date],
+        volumes: &'a [Vec<CbVwapRollingVolumeSlice>],
+        realized: &'a [Option<CbVwapRollingRealizedSession>],
+    ) -> Vec<CbVwapRollingSession<'a>> {
+        dates
+            .iter()
+            .enumerate()
+            .map(|(i, date)| CbVwapRollingSession {
+                date: *date,
+                realized: realized[i],
+                future_volume: volumes[i].as_slice(),
+            })
+            .collect()
+    }
+    let base_contract = build_contract(11.3);
+    let base_market = market(10.35, 0.35, 0.01, 0.0);
+    let base_sessions = build_sessions(&dates, &base_volumes, &base_realized);
+    let base_fixing = CbVwapRollingResetFixing {
+        reset_index: 0,
+        board_notice_date: valuation().add_days(1),
+        anchor: CbVwapRollingFixingAnchor::ContractualDate {
+            fixing_date: anchor,
+        },
+        effective_date: anchor.add_days(2),
+        sessions: base_sessions.as_slice(),
+        rebases: &[],
+        audited_bps: 8.0,
+        contractual_price_floor: 7.0,
+        candidate: CbVwapRollingResetCandidate::FractionOfCurrent { fraction: 0.85 },
+        rounding: CbVwapRollingResetRounding::ContinuousModel,
+        approval: CbVwapRollingResetApproval::ExogenousProbability { probability: 0.60 },
+    };
+    let base_delivery = w7_policy(false);
+    let base_clauses = DeliveryClauseConfig::default();
+    let base_problem = CbVwapRollingResetProblem {
+        contract: &base_contract,
+        market: &base_market,
+        jumps: None,
+        delivery: &base_delivery,
+        clauses: &base_clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: std::slice::from_ref(&base_fixing),
+    };
+    let prepared = prepare_cb_vwap_rolling_reset(&base_problem, &numerics).unwrap();
+    let parameters = [
+        P::Rolling(CbRollingDeliveryRiskParameter::Spot),
+        P::Rolling(CbRollingDeliveryRiskParameter::Market(
+            JumpRiskParameter::FlatVolatility,
+        )),
+        P::Rolling(CbRollingDeliveryRiskParameter::Market(
+            JumpRiskParameter::ParallelRate,
+        )),
+        P::InitialConversionPrice,
+        P::AuditedBps { fixing: 0 },
+        P::ContractualPriceFloor { fixing: 0 },
+        P::CandidateFraction { fixing: 0 },
+        P::ApprovalProbability { fixing: 0 },
+        P::RealizedTurnover {
+            fixing: 0,
+            session: 0,
+        },
+        P::RealizedVolume {
+            fixing: 0,
+            session: 0,
+        },
+        P::FutureVolumeScale {
+            fixing: 0,
+            session: 19,
+        },
+    ];
+    let base_report = price_cb_vwap_rolling_reset_with_tangents(
+        &base_problem,
+        &prepared,
+        &CbVwapRollingResetTangentRequest {
+            parameters: &parameters,
+        },
+    )
+    .unwrap();
+    let eval = |parameter: P, bump: f64| {
+        let initial = if matches!(parameter, P::InitialConversionPrice) {
+            11.3 + bump
+        } else {
+            11.3
+        };
+        let contract = build_contract(initial);
+        let mut market = market(10.35, 0.35, 0.01, 0.0);
+        match parameter {
+            P::Rolling(CbRollingDeliveryRiskParameter::Spot) => {
+                market.spot += bump;
+                market.equity_surface.as_mut().unwrap().spot += bump;
+            }
+            P::Rolling(CbRollingDeliveryRiskParameter::Market(
+                JumpRiskParameter::FlatVolatility,
+            )) => market.equity_surface.as_mut().unwrap().flat_volatility += bump,
+            P::Rolling(CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::ParallelRate)) => {
+                for (time, discount) in market
+                    .discount_curve
+                    .times
+                    .iter()
+                    .zip(&mut market.discount_curve.discounts)
+                {
+                    *discount *= (-bump * *time).exp();
+                }
+            }
+            _ => {}
+        }
+        let mut realized = base_realized.clone();
+        if matches!(parameter, P::RealizedTurnover { .. }) {
+            realized[0].as_mut().unwrap().turnover_amount += bump;
+        }
+        if matches!(parameter, P::RealizedVolume { .. }) {
+            realized[0].as_mut().unwrap().traded_volume += bump;
+        }
+        let mut volumes = base_volumes.clone();
+        if matches!(parameter, P::FutureVolumeScale { .. }) {
+            for slice in &mut volumes[19] {
+                slice.volume_rate *= 1.0 + bump;
+            }
+        }
+        let sessions = build_sessions(&dates, &volumes, &realized);
+        let fixing = CbVwapRollingResetFixing {
+            reset_index: 0,
+            board_notice_date: valuation().add_days(1),
+            anchor: CbVwapRollingFixingAnchor::ContractualDate {
+                fixing_date: anchor,
+            },
+            effective_date: anchor.add_days(2),
+            sessions: sessions.as_slice(),
+            rebases: &[],
+            audited_bps: if matches!(parameter, P::AuditedBps { .. }) {
+                8.0 + bump
+            } else {
+                8.0
+            },
+            contractual_price_floor: if matches!(parameter, P::ContractualPriceFloor { .. }) {
+                7.0 + bump
+            } else {
+                7.0
+            },
+            candidate: CbVwapRollingResetCandidate::FractionOfCurrent {
+                fraction: if matches!(parameter, P::CandidateFraction { .. }) {
+                    0.85 + bump
+                } else {
+                    0.85
+                },
+            },
+            rounding: CbVwapRollingResetRounding::ContinuousModel,
+            approval: CbVwapRollingResetApproval::ExogenousProbability {
+                probability: if matches!(parameter, P::ApprovalProbability { .. }) {
+                    0.60 + bump
+                } else {
+                    0.60
+                },
+            },
+        };
+        let delivery = w7_policy(false);
+        let clauses = DeliveryClauseConfig::default();
+        let problem = CbVwapRollingResetProblem {
+            contract: &contract,
+            market: &market,
+            jumps: None,
+            delivery: &delivery,
+            clauses: &clauses,
+            spreads: DeliverySpreads::default(),
+            future_sessions: &[],
+            fixings: std::slice::from_ref(&fixing),
+        };
+        let report = price_cb_vwap_rolling_reset_with_tangents(
+            &problem,
+            &prepared,
+            &CbVwapRollingResetTangentRequest {
+                parameters: std::slice::from_ref(&parameter),
+            },
+        )
+        .unwrap();
+        (report.dirty_value, report.cash_component)
+    };
+    let h = 1e-6;
+    for (lane, parameter) in parameters.iter().copied().enumerate() {
+        let plus = eval(parameter, h);
+        let minus = eval(parameter, -h);
+        let fd_dirty = (plus.0 - minus.0) / (2.0 * h);
+        let fd_cash = (plus.1 - minus.1) / (2.0 * h);
+        let sensitivity = &base_report.sensitivities[lane];
+        assert_eq!(sensitivity.status, DeliveryDerivativeStatus::SmoothBranch);
+        let ad_dirty = sensitivity.dirty_value.unwrap();
+        let ad_cash = sensitivity.cash_component.unwrap();
+        let dirty_residual = (ad_dirty - fd_dirty).abs();
+        let cash_residual = (ad_cash - fd_cash).abs();
+        assert!(
+            dirty_residual < 5e-5 * (1.0 + fd_dirty.abs()),
+            "{parameter:?} dirty AD={ad_dirty} FD={fd_dirty} residual={dirty_residual}"
+        );
+        assert!(
+            cash_residual < 5e-5 * (1.0 + fd_cash.abs()),
+            "{parameter:?} cash AD={ad_cash} FD={fd_cash} residual={cash_residual}"
+        );
+    }
+}
+
+fn w14_k2_calendar() -> ChinaExchangeCalendar {
+    ChinaExchangeCalendar::from_version(CalendarVersion {
+        id: "wave2-weekdays".into(),
+        venue: Venue::Sse,
+        valid_from: valuation().add_days(-365),
+        valid_to: valuation().add_days(365 * 8),
+        release_date: valuation(),
+        revision: 1,
+        source: "test".into(),
+    })
+    .unwrap()
+}
+
+fn w14_k2_business_days_before(anchor: Date, count: usize) -> Vec<Date> {
+    let calendar = w14_k2_calendar();
+    let mut dates = Vec::with_capacity(count);
+    let mut date = anchor.add_days(-1);
+    while dates.len() < count {
+        if calendar.is_business_day(date).unwrap() {
+            dates.push(date);
+        }
+        date = date.add_days(-1);
+    }
+    dates.reverse();
+    dates
+}
+
+fn w14_k2_business_days_after(start: Date, count: usize) -> Vec<Date> {
+    let calendar = w14_k2_calendar();
+    let mut dates = Vec::with_capacity(count);
+    let mut date = start.add_days(1);
+    while dates.len() < count {
+        if calendar.is_business_day(date).unwrap() {
+            dates.push(date);
+        }
+        date = date.add_days(1);
+    }
+    dates
+}
+
+#[test]
+fn w14_k2_delayed_effective_approval_blend_linearity_and_floor_ratio_fd() {
+    use CbVwapRollingResetRiskParameter as P;
+
+    let anchor = valuation().add_days(30);
+    let dates = w14_k2_business_days_before(anchor, 20);
+    let volume_storage: Vec<Vec<CbVwapRollingVolumeSlice>> = dates
+        .iter()
+        .map(|date| {
+            let day = (*date - valuation()) as f64 / 365.0;
+            vec![CbVwapRollingVolumeSlice {
+                start_time: day - 0.8 / 365.0,
+                end_time: day - 0.3 / 365.0,
+                volume_rate: 100.0,
+            }]
+        })
+        .collect();
+    let sessions: Vec<_> = dates
+        .iter()
+        .enumerate()
+        .map(|(i, date)| CbVwapRollingSession {
+            date: *date,
+            realized: None,
+            future_volume: volume_storage[i].as_slice(),
+        })
+        .collect();
+
+    let mut raw = spec(180);
+    raw.conversion.window_start = valuation();
+    raw.conversion.initial_price = 11.0;
+    raw.conversion.initial_ratio = 100.0 / 11.0;
+    raw.resets.push(ResetRule {
+        effective_date: anchor.add_days(7),
+        lower_bound: 4.0,
+        upper_bound: Some(11.0),
+        reset_price: 11.0,
+        trigger: None,
+        floor_ratio: Some(0.70),
+        statutory_floor: None,
+        source_id: "w14-k2-delayed-blend".into(),
+    });
+    let contract = resolve(raw.clone());
+    let market = market(8.0, 0.20, 0.06, 0.0);
+    let delivery = w7_policy(false);
+    let clauses = DeliveryClauseConfig::default();
+    let fixing_for_prepare = CbVwapRollingResetFixing {
+        reset_index: 0,
+        board_notice_date: valuation().add_days(1),
+        anchor: CbVwapRollingFixingAnchor::ContractualDate {
+            fixing_date: anchor,
+        },
+        effective_date: anchor.add_days(7),
+        sessions: &sessions,
+        rebases: &[],
+        audited_bps: 0.0,
+        contractual_price_floor: 0.0,
+        candidate: CbVwapRollingResetCandidate::AtFloor,
+        rounding: CbVwapRollingResetRounding::ContinuousModel,
+        approval: CbVwapRollingResetApproval::ExogenousProbability { probability: 0.35 },
+    };
+    let numerics = CbVwapRollingResetNumerics {
+        pide: JumpAfvPideConfig {
+            afv: AfvPdeConfig {
+                spot_nodes: 7,
+                time_steps: 4,
+                smoothing_width: 0.0,
+                future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+                ..Default::default()
+            },
+            max_jump_work: 2_000_000_000,
+            ..Default::default()
+        },
+        positive_spot_bounds: (5.0, 16.0),
+        volatility_cap: 0.5,
+        numerator19_nodes: vec![0.0, 100.0, 300.0],
+        numerator1_nodes: vec![0.0, 10.0, 30.0],
+        strike_nodes: vec![4.0, 7.0, 10.0, 12.0],
+        frozen_floor_nodes: vec![0.0, 8.0, 16.0, 24.0],
+        projection: CbVwapRollingProjection::LinearInterp,
+        poisson_tail_tolerance: 1e-9,
+        max_uniformization_terms: 128,
+        max_tangent_lanes: 8,
+    };
+    let problem_for_prepare = CbVwapRollingResetProblem {
+        contract: &contract,
+        market: &market,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: std::slice::from_ref(&fixing_for_prepare),
+    };
+    let prepared = prepare_cb_vwap_rolling_reset(&problem_for_prepare, &numerics).unwrap();
+
+    let eval_approval = |approval: CbVwapRollingResetApproval| {
+        let fixing = CbVwapRollingResetFixing {
+            approval,
+            ..fixing_for_prepare
+        };
+        let problem = CbVwapRollingResetProblem {
+            contract: &contract,
+            market: &market,
+            jumps: None,
+            delivery: &delivery,
+            clauses: &clauses,
+            spreads: DeliverySpreads::default(),
+            future_sessions: &[],
+            fixings: std::slice::from_ref(&fixing),
+        };
+        price_cb_vwap_rolling_reset_with_tangents(
+            &problem,
+            &prepared,
+            &CbVwapRollingResetTangentRequest {
+                parameters: &[P::ApprovalProbability { fixing: 0 }],
+            },
+        )
+        .unwrap()
+    };
+    let r0 = eval_approval(CbVwapRollingResetApproval::ExogenousProbability { probability: 0.0 });
+    let r035 =
+        eval_approval(CbVwapRollingResetApproval::ExogenousProbability { probability: 0.35 });
+    let r1 = eval_approval(CbVwapRollingResetApproval::ExogenousProbability { probability: 1.0 });
+    assert!((r035.dirty_value - (0.65 * r0.dirty_value + 0.35 * r1.dirty_value)).abs() < 1e-11);
+    assert!(
+        (r035.cash_component - (0.65 * r0.cash_component + 0.35 * r1.cash_component)).abs() < 1e-11
+    );
+    assert!(r1.dirty_value > r0.dirty_value + 0.5);
+    assert!(
+        (r035.sensitivities[0].dirty_value.unwrap() - (r1.dirty_value - r0.dirty_value)).abs()
+            < 1e-10
+    );
+    assert!(
+        (r035.sensitivities[0].cash_component.unwrap() - (r1.cash_component - r0.cash_component))
+            .abs()
+            < 1e-10
+    );
+
+    let mut fd_raw = raw.clone();
+    fd_raw.resets[0].floor_ratio = Some(0.78);
+    let fd_contract = resolve(fd_raw.clone());
+    let fd_fixing = CbVwapRollingResetFixing {
+        approval: CbVwapRollingResetApproval::Deterministic { approved: true },
+        ..fixing_for_prepare
+    };
+    let fd_problem = CbVwapRollingResetProblem {
+        contract: &fd_contract,
+        market: &market,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: std::slice::from_ref(&fd_fixing),
+    };
+    let fd_prepared = prepare_cb_vwap_rolling_reset(&fd_problem, &numerics).unwrap();
+    let fd_report = price_cb_vwap_rolling_reset_with_tangents(
+        &fd_problem,
+        &fd_prepared,
+        &CbVwapRollingResetTangentRequest {
+            parameters: &[P::InitialConversionPrice],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fd_report.sensitivities[0].status,
+        DeliveryDerivativeStatus::SmoothBranch
+    );
+    let eval_initial = |initial_price: f64| {
+        let mut bumped_raw = fd_raw.clone();
+        bumped_raw.conversion.initial_price = initial_price;
+        bumped_raw.conversion.initial_ratio = 100.0 / initial_price;
+        let bumped_contract = resolve(bumped_raw);
+        let problem = CbVwapRollingResetProblem {
+            contract: &bumped_contract,
+            market: &market,
+            jumps: None,
+            delivery: &delivery,
+            clauses: &clauses,
+            spreads: DeliverySpreads::default(),
+            future_sessions: &[],
+            fixings: std::slice::from_ref(&fd_fixing),
+        };
+        price_cb_vwap_rolling_reset_with_tangents(
+            &problem,
+            &fd_prepared,
+            &CbVwapRollingResetTangentRequest { parameters: &[] },
+        )
+        .unwrap()
+    };
+    let h = 1e-6;
+    let plus = eval_initial(11.0 + h);
+    let minus = eval_initial(11.0 - h);
+    let fd_dirty = (plus.dirty_value - minus.dirty_value) / (2.0 * h);
+    let fd_cash = (plus.cash_component - minus.cash_component) / (2.0 * h);
+    let ad_dirty = fd_report.sensitivities[0].dirty_value.unwrap();
+    let ad_cash = fd_report.sensitivities[0].cash_component.unwrap();
+    assert!((ad_dirty - fd_dirty).abs() < 5e-5 * (1.0 + fd_dirty.abs()));
+    assert!((ad_cash - fd_cash).abs() < 5e-5 * (1.0 + fd_cash.abs()));
+
+    let mut triggered_raw = raw;
+    triggered_raw.resets[0].trigger = Some(TriggerRule {
+        threshold: 1.25,
+        required_days: 1,
+        window_days: 1,
+        missing_policy: MissingObservationPolicy::Skip,
+        direction: TriggerDirection::AtLeast,
+    });
+    let triggered_contract = resolve(triggered_raw);
+    let triggered_fixing = CbVwapRollingResetFixing {
+        approval: CbVwapRollingResetApproval::Deterministic { approved: false },
+        ..fixing_for_prepare
+    };
+    let triggered_problem = CbVwapRollingResetProblem {
+        contract: &triggered_contract,
+        market: &market,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: std::slice::from_ref(&triggered_fixing),
+    };
+    let triggered_prepared = prepare_cb_vwap_rolling_reset(&triggered_problem, &numerics).unwrap();
+    let triggered_report = price_cb_vwap_rolling_reset_with_tangents(
+        &triggered_problem,
+        &triggered_prepared,
+        &CbVwapRollingResetTangentRequest { parameters: &[] },
+    )
+    .unwrap();
+    let no_trigger_fixing = CbVwapRollingResetFixing {
+        approval: CbVwapRollingResetApproval::Deterministic { approved: false },
+        ..fixing_for_prepare
+    };
+    let no_trigger_problem = CbVwapRollingResetProblem {
+        contract: &contract,
+        market: &market,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: std::slice::from_ref(&no_trigger_fixing),
+    };
+    let no_trigger_prepared =
+        prepare_cb_vwap_rolling_reset(&no_trigger_problem, &numerics).unwrap();
+    let no_trigger_report = price_cb_vwap_rolling_reset_with_tangents(
+        &no_trigger_problem,
+        &no_trigger_prepared,
+        &CbVwapRollingResetTangentRequest { parameters: &[] },
+    )
+    .unwrap();
+    // Deterministic rejection is the unreset bond; a trigger must not change its
+    // effective-date discounting path.
+    assert!((triggered_report.dirty_value - no_trigger_report.dirty_value).abs() < 1e-10);
+    assert!((triggered_report.cash_component - no_trigger_report.cash_component).abs() < 1e-10);
+}
+
+fn w14_k2_make_fixing<'a>(
+    reset_index: usize,
+    anchor: Date,
+    effective_date: Date,
+    sessions: &'a [CbVwapRollingSession<'a>],
+    approval: CbVwapRollingResetApproval,
+    candidate: CbVwapRollingResetCandidate,
+) -> CbVwapRollingResetFixing<'a> {
+    CbVwapRollingResetFixing {
+        reset_index,
+        board_notice_date: valuation().add_days(1),
+        anchor: CbVwapRollingFixingAnchor::ContractualDate {
+            fixing_date: anchor,
+        },
+        effective_date,
+        sessions,
+        rebases: &[],
+        audited_bps: 0.0,
+        contractual_price_floor: 0.0,
+        candidate,
+        rounding: CbVwapRollingResetRounding::ContinuousModel,
+        approval,
+    }
+}
+
+#[test]
+fn w14_k2_two_cycle_non_overlapping_fixings_backward_induction_and_fd() {
+    use CbVwapRollingResetRiskParameter as P;
+
+    let anchor0 = valuation().add_days(29);
+    let dates0 = w14_k2_business_days_before(anchor0, 20);
+    let effective0 = anchor0.add_days(1);
+    let dates1 = w14_k2_business_days_after(effective0, 20);
+    let anchor1 = w14_k2_business_days_after(*dates1.last().unwrap(), 1)[0];
+    let effective1 = anchor1.add_days(1);
+    assert!(dates0.iter().all(|date| *date < anchor0));
+    assert!(
+        dates1
+            .iter()
+            .all(|date| *date > effective0 && *date < anchor1)
+    );
+    assert!(
+        dates0
+            .iter()
+            .all(|date| dates1.binary_search(date).is_err())
+    );
+
+    let volumes0: Vec<Vec<CbVwapRollingVolumeSlice>> = dates0
+        .iter()
+        .map(|date| {
+            let day = (*date - valuation()) as f64 / 365.0;
+            vec![CbVwapRollingVolumeSlice {
+                start_time: day - 0.8 / 365.0,
+                end_time: day - 0.3 / 365.0,
+                volume_rate: 100.0,
+            }]
+        })
+        .collect();
+    let volumes1: Vec<Vec<CbVwapRollingVolumeSlice>> = dates1
+        .iter()
+        .map(|date| {
+            let day = (*date - valuation()) as f64 / 365.0;
+            vec![CbVwapRollingVolumeSlice {
+                start_time: day - 0.8 / 365.0,
+                end_time: day - 0.3 / 365.0,
+                volume_rate: 100.0,
+            }]
+        })
+        .collect();
+    fn sessions<'a>(
+        dates: &[Date],
+        volumes: &'a [Vec<CbVwapRollingVolumeSlice>],
+    ) -> Vec<CbVwapRollingSession<'a>> {
+        dates
+            .iter()
+            .enumerate()
+            .map(|(i, date)| CbVwapRollingSession {
+                date: *date,
+                realized: None,
+                future_volume: volumes[i].as_slice(),
+            })
+            .collect()
+    }
+    let sessions0 = sessions(&dates0, &volumes0);
+    let sessions1 = sessions(&dates1, &volumes1);
+
+    let mut raw = spec(180);
+    raw.conversion.window_start = valuation();
+    raw.conversion.initial_price = 10.0;
+    raw.conversion.initial_ratio = 10.0;
+    raw.resets.extend([
+        ResetRule {
+            effective_date: effective0,
+            lower_bound: 4.0,
+            upper_bound: Some(20.0),
+            reset_price: 10.0,
+            trigger: None,
+            floor_ratio: None,
+            statutory_floor: None,
+            source_id: "w14-k2-cycle-0".into(),
+        },
+        ResetRule {
+            effective_date: effective1,
+            lower_bound: 4.0,
+            upper_bound: Some(20.0),
+            reset_price: 10.0,
+            trigger: None,
+            floor_ratio: None,
+            statutory_floor: None,
+            source_id: "w14-k2-cycle-1".into(),
+        },
+    ]);
+    let contract = resolve(raw.clone());
+    let market = market(8.0, 0.50, 0.03, 0.0);
+    let delivery = w7_policy(false);
+    let clauses = DeliveryClauseConfig::default();
+    let fixing0_false = w14_k2_make_fixing(
+        0,
+        anchor0,
+        effective0,
+        &sessions0,
+        CbVwapRollingResetApproval::Deterministic { approved: false },
+        CbVwapRollingResetCandidate::AtFloor,
+    );
+    let fixing1_false = w14_k2_make_fixing(
+        1,
+        anchor1,
+        effective1,
+        &sessions1,
+        CbVwapRollingResetApproval::Deterministic { approved: false },
+        CbVwapRollingResetCandidate::AtFloor,
+    );
+    let numerics = CbVwapRollingResetNumerics {
+        pide: JumpAfvPideConfig {
+            afv: AfvPdeConfig {
+                spot_nodes: 5,
+                time_steps: 4,
+                smoothing_width: 0.0,
+                future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+                ..Default::default()
+            },
+            max_jump_work: 2_000_000_000,
+            ..Default::default()
+        },
+        positive_spot_bounds: (5.0, 16.0),
+        volatility_cap: 0.5,
+        numerator19_nodes: vec![0.0, 100.0, 300.0],
+        numerator1_nodes: vec![0.0, 10.0, 30.0],
+        strike_nodes: vec![4.0, 7.0, 10.0],
+        frozen_floor_nodes: vec![0.0, 8.0, 16.0, 24.0],
+        projection: CbVwapRollingProjection::LinearInterp,
+        poisson_tail_tolerance: 1e-9,
+        max_uniformization_terms: 128,
+        max_tangent_lanes: 8,
+    };
+    let problem00 = CbVwapRollingResetProblem {
+        contract: &contract,
+        market: &market,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: &[fixing0_false, fixing1_false],
+    };
+    let prepared_two = prepare_cb_vwap_rolling_reset(&problem00, &numerics).unwrap();
+    let v_00 = price_cb_vwap_rolling_reset_with_tangents(
+        &problem00,
+        &prepared_two,
+        &CbVwapRollingResetTangentRequest { parameters: &[] },
+    )
+    .unwrap();
+
+    let fixing0_false = w14_k2_make_fixing(
+        0,
+        anchor0,
+        effective0,
+        &sessions0,
+        CbVwapRollingResetApproval::Deterministic { approved: false },
+        CbVwapRollingResetCandidate::AtFloor,
+    );
+    let fixing1_true = w14_k2_make_fixing(
+        1,
+        anchor1,
+        effective1,
+        &sessions1,
+        CbVwapRollingResetApproval::Deterministic { approved: true },
+        CbVwapRollingResetCandidate::AtFloor,
+    );
+    let problem01 = CbVwapRollingResetProblem {
+        contract: &contract,
+        market: &market,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: &[fixing0_false, fixing1_true],
+    };
+    let v_01 = price_cb_vwap_rolling_reset_with_tangents(
+        &problem01,
+        &prepared_two,
+        &CbVwapRollingResetTangentRequest { parameters: &[] },
+    )
+    .unwrap();
+    assert!(v_01.dirty_value > v_00.dirty_value + 1.0);
+
+    let mut raw_only1 = raw.clone();
+    raw_only1.resets.remove(0);
+    let contract_only1 = resolve(raw_only1);
+    let fixing_only1 = w14_k2_make_fixing(
+        0,
+        anchor1,
+        effective1,
+        &sessions1,
+        CbVwapRollingResetApproval::Deterministic { approved: true },
+        CbVwapRollingResetCandidate::AtFloor,
+    );
+    let problem_only1 = CbVwapRollingResetProblem {
+        contract: &contract_only1,
+        market: &market,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: std::slice::from_ref(&fixing_only1),
+    };
+    let prepared_only1 = prepare_cb_vwap_rolling_reset(&problem_only1, &numerics).unwrap();
+    let v_only1 = price_cb_vwap_rolling_reset_with_tangents(
+        &problem_only1,
+        &prepared_only1,
+        &CbVwapRollingResetTangentRequest { parameters: &[] },
+    )
+    .unwrap();
+    assert!((v_01.dirty_value - v_only1.dirty_value).abs() < 1e-10);
+
+    let numerics_half = CbVwapRollingResetNumerics {
+        strike_nodes: vec![4.0, 6.0, 8.0, 10.0],
+        ..numerics.clone()
+    };
+    let fixing0_half = w14_k2_make_fixing(
+        0,
+        anchor0,
+        effective0,
+        &sessions0,
+        CbVwapRollingResetApproval::ExogenousProbability { probability: 0.5 },
+        CbVwapRollingResetCandidate::FractionOfCurrent { fraction: 0.85 },
+    );
+    let fixing1_half = w14_k2_make_fixing(
+        1,
+        anchor1,
+        effective1,
+        &sessions1,
+        CbVwapRollingResetApproval::ExogenousProbability { probability: 0.5 },
+        CbVwapRollingResetCandidate::FractionOfCurrent { fraction: 0.85 },
+    );
+    let problem_half = CbVwapRollingResetProblem {
+        contract: &contract,
+        market: &market,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: &[fixing0_half, fixing1_half],
+    };
+    let prepared_half = prepare_cb_vwap_rolling_reset(&problem_half, &numerics_half).unwrap();
+    let v_half = price_cb_vwap_rolling_reset_with_tangents(
+        &problem_half,
+        &prepared_half,
+        &CbVwapRollingResetTangentRequest {
+            parameters: &[
+                P::ApprovalProbability { fixing: 0 },
+                P::ApprovalProbability { fixing: 1 },
+                P::InitialConversionPrice,
+            ],
+        },
+    )
+    .unwrap();
+    let v_half_initial = price_cb_vwap_rolling_reset_with_tangents(
+        &problem_half,
+        &prepared_half,
+        &CbVwapRollingResetTangentRequest {
+            parameters: &[P::InitialConversionPrice],
+        },
+    )
+    .unwrap();
+    assert!(v_half.dirty_value > v_00.dirty_value);
+
+    let eval_half = |lane: P, bump: f64| {
+        let mut bumped_raw = raw.clone();
+        if lane == P::InitialConversionPrice {
+            bumped_raw.conversion.initial_price += bump;
+            bumped_raw.conversion.initial_ratio = 100.0 / bumped_raw.conversion.initial_price;
+        }
+        let bumped_contract = resolve(bumped_raw);
+        let approval = |fixing: usize| {
+            if lane == (P::ApprovalProbability { fixing }) {
+                0.5 + bump
+            } else {
+                0.5
+            }
+        };
+        let f0 = w14_k2_make_fixing(
+            0,
+            anchor0,
+            effective0,
+            &sessions0,
+            CbVwapRollingResetApproval::ExogenousProbability {
+                probability: approval(0),
+            },
+            CbVwapRollingResetCandidate::FractionOfCurrent { fraction: 0.85 },
+        );
+        let f1 = w14_k2_make_fixing(
+            1,
+            anchor1,
+            effective1,
+            &sessions1,
+            CbVwapRollingResetApproval::ExogenousProbability {
+                probability: approval(1),
+            },
+            CbVwapRollingResetCandidate::FractionOfCurrent { fraction: 0.85 },
+        );
+        let problem = CbVwapRollingResetProblem {
+            contract: &bumped_contract,
+            market: &market,
+            jumps: None,
+            delivery: &delivery,
+            clauses: &clauses,
+            spreads: DeliverySpreads::default(),
+            future_sessions: &[],
+            fixings: &[f0, f1],
+        };
+        price_cb_vwap_rolling_reset_with_tangents(
+            &problem,
+            &prepared_half,
+            &CbVwapRollingResetTangentRequest { parameters: &[] },
+        )
+        .unwrap()
+    };
+    let h = 1e-6;
+    for (lane, index) in [
+        (P::ApprovalProbability { fixing: 0 }, 0usize),
+        (P::ApprovalProbability { fixing: 1 }, 1usize),
+    ] {
+        let plus = eval_half(lane, h);
+        let minus = eval_half(lane, -h);
+        let fd_dirty = (plus.dirty_value - minus.dirty_value) / (2.0 * h);
+        let fd_cash = (plus.cash_component - minus.cash_component) / (2.0 * h);
+        let sensitivity = &v_half.sensitivities[index];
+        assert_eq!(sensitivity.status, DeliveryDerivativeStatus::SmoothBranch);
+        assert!(sensitivity.dirty_value.is_some());
+        assert!(sensitivity.cash_component.is_some());
+        assert!(
+            (sensitivity.dirty_value.unwrap() - fd_dirty).abs() < 1e-4 * (1.0 + fd_dirty.abs())
+        );
+        assert!(
+            (sensitivity.cash_component.unwrap() - fd_cash).abs() < 1e-4 * (1.0 + fd_cash.abs())
+        );
+    }
+    assert_eq!(
+        v_half_initial.sensitivities[0].status,
+        DeliveryDerivativeStatus::InterpolationKnot
+    );
+    assert_eq!(v_half_initial.sensitivities[0].dirty_value, None);
+    assert_eq!(v_half_initial.sensitivities[0].cash_component, None);
+    assert_eq!(
+        v_half.sensitivities[2].status,
+        DeliveryDerivativeStatus::InterpolationKnot
+    );
+    assert_eq!(v_half.sensitivities[2].dirty_value, None);
+    assert_eq!(v_half.sensitivities[2].cash_component, None);
+    assert_eq!(
+        v_half.sensitivities[2].status,
+        v_half_initial.sensitivities[0].status
+    );
+    assert_eq!(
+        v_half.sensitivities[2].dirty_value,
+        v_half_initial.sensitivities[0].dirty_value
+    );
+    assert_eq!(
+        v_half.sensitivities[2].cash_component,
+        v_half_initial.sensitivities[0].cash_component
+    );
+
+    let mut smooth_raw = raw.clone();
+    smooth_raw.conversion.initial_price = 10.4;
+    smooth_raw.conversion.initial_ratio = 100.0 / smooth_raw.conversion.initial_price;
+    let smooth_contract = resolve(smooth_raw.clone());
+    let smooth_numerics = CbVwapRollingResetNumerics {
+        strike_nodes: vec![4.0, 6.0, 8.0, 10.0, 11.0],
+        ..numerics.clone()
+    };
+    let smooth_fixing0 = w14_k2_make_fixing(
+        0,
+        anchor0,
+        effective0,
+        &sessions0,
+        CbVwapRollingResetApproval::ExogenousProbability { probability: 0.5 },
+        CbVwapRollingResetCandidate::FractionOfCurrent { fraction: 0.85 },
+    );
+    let smooth_fixing1 = w14_k2_make_fixing(
+        1,
+        anchor1,
+        effective1,
+        &sessions1,
+        CbVwapRollingResetApproval::ExogenousProbability { probability: 0.5 },
+        CbVwapRollingResetCandidate::FractionOfCurrent { fraction: 0.85 },
+    );
+    let smooth_problem = CbVwapRollingResetProblem {
+        contract: &smooth_contract,
+        market: &market,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: &[smooth_fixing0, smooth_fixing1],
+    };
+    let smooth_prepared = prepare_cb_vwap_rolling_reset(&smooth_problem, &smooth_numerics).unwrap();
+    let smooth_report = price_cb_vwap_rolling_reset_with_tangents(
+        &smooth_problem,
+        &smooth_prepared,
+        &CbVwapRollingResetTangentRequest {
+            parameters: &[P::InitialConversionPrice],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        smooth_report.sensitivities[0].status,
+        DeliveryDerivativeStatus::SmoothBranch
+    );
+    let eval_smooth = |bump: f64| {
+        let mut bumped_raw = smooth_raw.clone();
+        bumped_raw.conversion.initial_price += bump;
+        bumped_raw.conversion.initial_ratio = 100.0 / bumped_raw.conversion.initial_price;
+        let bumped_contract = resolve(bumped_raw);
+        let f0 = w14_k2_make_fixing(
+            0,
+            anchor0,
+            effective0,
+            &sessions0,
+            CbVwapRollingResetApproval::ExogenousProbability { probability: 0.5 },
+            CbVwapRollingResetCandidate::FractionOfCurrent { fraction: 0.85 },
+        );
+        let f1 = w14_k2_make_fixing(
+            1,
+            anchor1,
+            effective1,
+            &sessions1,
+            CbVwapRollingResetApproval::ExogenousProbability { probability: 0.5 },
+            CbVwapRollingResetCandidate::FractionOfCurrent { fraction: 0.85 },
+        );
+        let bumped_problem = CbVwapRollingResetProblem {
+            contract: &bumped_contract,
+            market: &market,
+            jumps: None,
+            delivery: &delivery,
+            clauses: &clauses,
+            spreads: DeliverySpreads::default(),
+            future_sessions: &[],
+            fixings: &[f0, f1],
+        };
+        price_cb_vwap_rolling_reset_with_tangents(
+            &bumped_problem,
+            &smooth_prepared,
+            &CbVwapRollingResetTangentRequest { parameters: &[] },
+        )
+        .unwrap()
+    };
+    let plus = eval_smooth(h);
+    let minus = eval_smooth(-h);
+    let fd_dirty = (plus.dirty_value - minus.dirty_value) / (2.0 * h);
+    let fd_cash = (plus.cash_component - minus.cash_component) / (2.0 * h);
+    assert!(
+        (smooth_report.sensitivities[0].dirty_value.unwrap() - fd_dirty).abs()
+            < 1e-4 * (1.0 + fd_dirty.abs())
+    );
+    assert!(
+        (smooth_report.sensitivities[0].cash_component.unwrap() - fd_cash).abs()
+            < 1e-4 * (1.0 + fd_cash.abs())
+    );
+}
+
+#[test]
+fn w14_k2_future_session_affine_rebases_invariance_and_tangent_fd() {
+    use CbVwapRollingResetRiskParameter as P;
+
+    let mut historical_dates = w14_k2_business_days_before(valuation().add_days(1), 5);
+    let future_dates = w14_k2_business_days_after(valuation(), 15);
+    historical_dates.extend(future_dates);
+    let dates = historical_dates;
+    let anchor = w14_k2_business_days_after(*dates.last().unwrap(), 1)[0];
+    let rebase_date = dates[12];
+    assert!(dates[11] < rebase_date && rebase_date <= dates[12]);
+    assert!(dates[..5].iter().all(|date| *date <= valuation()));
+    assert!(dates[5..].iter().all(|date| *date > valuation()));
+
+    fn make_volumes(dates: &[Date], rate: f64) -> Vec<Vec<CbVwapRollingVolumeSlice>> {
+        dates
+            .iter()
+            .enumerate()
+            .map(|(i, date)| {
+                if i < 5 || (i != 8 && i != 19) {
+                    Vec::new()
+                } else {
+                    let day = (*date - valuation()) as f64 / 365.0;
+                    vec![CbVwapRollingVolumeSlice {
+                        start_time: day - 0.8 / 365.0,
+                        end_time: day - 0.3 / 365.0,
+                        volume_rate: rate,
+                    }]
+                }
+            })
+            .collect()
+    }
+    fn make_sessions<'a>(
+        dates: &[Date],
+        volumes: &'a [Vec<CbVwapRollingVolumeSlice>],
+        realized: &'a [Option<CbVwapRollingRealizedSession>],
+    ) -> Vec<CbVwapRollingSession<'a>> {
+        dates
+            .iter()
+            .enumerate()
+            .map(|(i, date)| CbVwapRollingSession {
+                date: *date,
+                realized: realized[i],
+                future_volume: volumes[i].as_slice(),
+            })
+            .collect()
+    }
+    fn numerics(
+        projection: CbVwapRollingProjection,
+        numerator19_nodes: Vec<f64>,
+    ) -> CbVwapRollingResetNumerics {
+        CbVwapRollingResetNumerics {
+            pide: JumpAfvPideConfig {
+                afv: AfvPdeConfig {
+                    spot_nodes: 5,
+                    time_steps: 2,
+                    smoothing_width: 0.0,
+                    future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+                    ..Default::default()
+                },
+                max_jump_work: 2_000_000_000,
+                ..Default::default()
+            },
+            positive_spot_bounds: (4.0, 8.0),
+            volatility_cap: 0.5,
+            numerator19_nodes,
+            numerator1_nodes: vec![0.0, 20.0, 60.0],
+            strike_nodes: vec![4.0, 5.0, 6.0, 8.0, 10.0, 12.0],
+            frozen_floor_nodes: vec![0.0, 4.0, 6.0, 8.0, 10.0, 14.0],
+            projection,
+            poisson_tail_tolerance: 1e-9,
+            max_uniformization_terms: 32,
+            max_tangent_lanes: 8,
+        }
+    }
+    fn make_fixing<'a>(
+        anchor: Date,
+        effective_date: Date,
+        sessions: &'a [CbVwapRollingSession<'a>],
+        rebases: &'a [CbVwapRollingAffineRebase],
+    ) -> CbVwapRollingResetFixing<'a> {
+        CbVwapRollingResetFixing {
+            reset_index: 0,
+            board_notice_date: valuation().add_days(1),
+            anchor: CbVwapRollingFixingAnchor::ContractualDate {
+                fixing_date: anchor,
+            },
+            effective_date,
+            sessions,
+            rebases,
+            audited_bps: 0.0,
+            contractual_price_floor: 0.0,
+            candidate: CbVwapRollingResetCandidate::AtFloor,
+            rounding: CbVwapRollingResetRounding::ContinuousModel,
+            approval: CbVwapRollingResetApproval::Deterministic { approved: true },
+        }
+    }
+
+    let base_realized: Vec<Option<CbVwapRollingRealizedSession>> = (0..20)
+        .map(|i| {
+            (i < 5).then_some(CbVwapRollingRealizedSession {
+                turnover_amount: 52.0,
+                traded_volume: 10.0,
+            })
+        })
+        .collect();
+    let base_volumes = make_volumes(&dates, 100.0);
+    let rebase = CbVwapRollingAffineRebase {
+        effective_date: rebase_date,
+        price_multiplier: 0.5,
+        price_shift: 0.0,
+        volume_multiplier: 2.0,
+    };
+    let mut raw = spec(180);
+    raw.conversion.window_start = valuation();
+    raw.conversion.initial_price = 5.5;
+    raw.conversion.initial_ratio = 100.0 / 5.5;
+    raw.resets.push(ResetRule {
+        effective_date: anchor.add_days(1),
+        lower_bound: 4.0,
+        upper_bound: Some(5.5),
+        reset_price: 5.5,
+        trigger: None,
+        floor_ratio: None,
+        statutory_floor: None,
+        source_id: "w14-k2-affine-rebase".into(),
+    });
+    let contract = resolve(raw.clone());
+    let base_market = market(5.15, 0.20, 0.03, 0.0);
+    let delivery = w7_policy(false);
+    let clauses = DeliveryClauseConfig::default();
+    let volumes = base_volumes.clone();
+    let realized = base_realized.clone();
+    let sessions = make_sessions(&dates, &volumes, &realized);
+    let fixing = make_fixing(
+        anchor,
+        anchor.add_days(1),
+        &sessions,
+        std::slice::from_ref(&rebase),
+    );
+    let problem = CbVwapRollingResetProblem {
+        contract: &contract,
+        market: &base_market,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: std::slice::from_ref(&fixing),
+    };
+    let base_numerics = numerics(
+        CbVwapRollingProjection::LinearInterp,
+        vec![0.0, 200.0, 500.0, 800.0],
+    );
+    let prepared = prepare_cb_vwap_rolling_reset(&problem, &base_numerics).unwrap();
+    let parameters = [
+        P::Rolling(CbRollingDeliveryRiskParameter::Spot),
+        P::RealizedTurnover {
+            fixing: 0,
+            session: 0,
+        },
+        P::RealizedVolume {
+            fixing: 0,
+            session: 0,
+        },
+        P::FutureVolumeScale {
+            fixing: 0,
+            session: 8,
+        },
+        P::FutureVolumeScale {
+            fixing: 0,
+            session: 19,
+        },
+    ];
+    let report = price_cb_vwap_rolling_reset_with_tangents(
+        &problem,
+        &prepared,
+        &CbVwapRollingResetTangentRequest {
+            parameters: &parameters,
+        },
+    )
+    .unwrap();
+    assert!(report.max_accumulator_moment_residual < 1e-13);
+    assert!(report.max_mass_residual < 1e-13);
+
+    let eval = |parameter: P, bump: f64| {
+        let mut bumped_market = market(5.15, 0.20, 0.03, 0.0);
+        if parameter == P::Rolling(CbRollingDeliveryRiskParameter::Spot) {
+            bumped_market.spot += bump;
+            bumped_market.equity_surface.as_mut().unwrap().spot += bump;
+        }
+        let mut bumped_realized = base_realized.clone();
+        if matches!(parameter, P::RealizedTurnover { .. }) {
+            bumped_realized[0].as_mut().unwrap().turnover_amount += bump;
+        }
+        if matches!(parameter, P::RealizedVolume { .. }) {
+            bumped_realized[0].as_mut().unwrap().traded_volume += bump;
+        }
+        let mut bumped_volumes = base_volumes.clone();
+        if let P::FutureVolumeScale { session: 8, .. } | P::FutureVolumeScale { session: 19, .. } =
+            parameter
+        {
+            bumped_volumes[match parameter {
+                P::FutureVolumeScale { session, .. } => session,
+                _ => unreachable!(),
+            }][0]
+                .volume_rate *= 1.0 + bump;
+        }
+        let bumped_sessions = make_sessions(&dates, &bumped_volumes, &bumped_realized);
+        let bumped_fixing = make_fixing(
+            anchor,
+            anchor.add_days(1),
+            &bumped_sessions,
+            std::slice::from_ref(&rebase),
+        );
+        let bumped_problem = CbVwapRollingResetProblem {
+            contract: &contract,
+            market: &bumped_market,
+            jumps: None,
+            delivery: &delivery,
+            clauses: &clauses,
+            spreads: DeliverySpreads::default(),
+            future_sessions: &[],
+            fixings: std::slice::from_ref(&bumped_fixing),
+        };
+        price_cb_vwap_rolling_reset_with_tangents(
+            &bumped_problem,
+            &prepared,
+            &CbVwapRollingResetTangentRequest { parameters: &[] },
+        )
+        .unwrap()
+    };
+    let h = 1e-6;
+    for (lane, parameter) in parameters.iter().copied().enumerate() {
+        let plus = eval(parameter, h);
+        let minus = eval(parameter, -h);
+        let fd_dirty = (plus.dirty_value - minus.dirty_value) / (2.0 * h);
+        let fd_cash = (plus.cash_component - minus.cash_component) / (2.0 * h);
+        let sensitivity = &report.sensitivities[lane];
+        assert_eq!(sensitivity.status, DeliveryDerivativeStatus::SmoothBranch);
+        assert!(
+            (sensitivity.dirty_value.unwrap() - fd_dirty).abs() < 5e-5 * (1.0 + fd_dirty.abs())
+        );
+        assert!(
+            (sensitivity.cash_component.unwrap() - fd_cash).abs() < 5e-5 * (1.0 + fd_cash.abs())
+        );
+    }
+
+    let shift_realized: Vec<Option<CbVwapRollingRealizedSession>> = (0..20)
+        .map(|i| {
+            (i < 5).then_some(CbVwapRollingRealizedSession {
+                turnover_amount: 100.0,
+                traded_volume: 10.0,
+            })
+        })
+        .collect();
+    let shift_volumes = make_volumes(&dates, 100.0);
+    let price_with_shift = |price_shift: f64| {
+        let rebase = CbVwapRollingAffineRebase {
+            effective_date: rebase_date,
+            price_multiplier: 1.0,
+            price_shift,
+            volume_multiplier: 1.0,
+        };
+        let mut shift_raw = spec(180);
+        shift_raw.conversion.window_start = valuation();
+        shift_raw.conversion.initial_price = 10.0;
+        shift_raw.conversion.initial_ratio = 10.0;
+        shift_raw.resets.push(ResetRule {
+            effective_date: anchor.add_days(1),
+            lower_bound: 4.0,
+            upper_bound: Some(10.0),
+            reset_price: 10.0,
+            trigger: None,
+            floor_ratio: None,
+            statutory_floor: None,
+            source_id: "w14-k2-cash-rebase".into(),
+        });
+        let shift_contract = resolve(shift_raw);
+        let shift_sessions = make_sessions(&dates, &shift_volumes, &shift_realized);
+        let shift_fixing = make_fixing(
+            anchor,
+            anchor.add_days(1),
+            &shift_sessions,
+            std::slice::from_ref(&rebase),
+        );
+        let shift_market = market(8.0, 0.20, 0.03, 0.0);
+        let shift_problem = CbVwapRollingResetProblem {
+            contract: &shift_contract,
+            market: &shift_market,
+            jumps: None,
+            delivery: &delivery,
+            clauses: &clauses,
+            spreads: DeliverySpreads::default(),
+            future_sessions: &[],
+            fixings: std::slice::from_ref(&shift_fixing),
+        };
+        let shift_numerics = numerics(
+            CbVwapRollingProjection::LinearInterp,
+            vec![-100.0, 100.0, 400.0, 800.0],
+        );
+        let shift_prepared =
+            prepare_cb_vwap_rolling_reset(&shift_problem, &shift_numerics).unwrap();
+        price_cb_vwap_rolling_reset_with_tangents(
+            &shift_problem,
+            &shift_prepared,
+            &CbVwapRollingResetTangentRequest { parameters: &[] },
+        )
+        .unwrap()
+    };
+    let zero_shift = price_with_shift(0.0);
+    let lower_shift = price_with_shift(-0.6);
+    assert!(lower_shift.dirty_value > zero_shift.dirty_value);
+
+    let shift_rebase = CbVwapRollingAffineRebase {
+        effective_date: rebase_date,
+        price_multiplier: 1.0,
+        price_shift: -0.6,
+        volume_multiplier: 1.0,
+    };
+    let mut shift_raw = spec(180);
+    shift_raw.conversion.window_start = valuation();
+    shift_raw.conversion.initial_price = 10.0;
+    shift_raw.conversion.initial_ratio = 10.0;
+    shift_raw.resets.push(ResetRule {
+        effective_date: anchor.add_days(1),
+        lower_bound: 4.0,
+        upper_bound: Some(10.0),
+        reset_price: 10.0,
+        trigger: None,
+        floor_ratio: None,
+        statutory_floor: None,
+        source_id: "w14-k2-cash-rebase".into(),
+    });
+    let shift_contract = resolve(shift_raw);
+    let shift_sessions = make_sessions(&dates, &shift_volumes, &shift_realized);
+    let shift_fixing = make_fixing(
+        anchor,
+        anchor.add_days(1),
+        &shift_sessions,
+        std::slice::from_ref(&shift_rebase),
+    );
+    let shift_market = market(8.0, 0.20, 0.03, 0.0);
+    let shift_problem = CbVwapRollingResetProblem {
+        contract: &shift_contract,
+        market: &shift_market,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: std::slice::from_ref(&shift_fixing),
+    };
+    let shift_numerics = numerics(
+        CbVwapRollingProjection::LinearInterp,
+        vec![-100.0, 100.0, 400.0, 800.0],
+    );
+    let shift_prepared = prepare_cb_vwap_rolling_reset(&shift_problem, &shift_numerics).unwrap();
+    let shift_report = price_cb_vwap_rolling_reset_with_tangents(
+        &shift_problem,
+        &shift_prepared,
+        &CbVwapRollingResetTangentRequest {
+            parameters: &[P::FutureVolumeScale {
+                fixing: 0,
+                session: 8,
+            }],
+        },
+    )
+    .unwrap();
+    let eval_shift = |bump: f64| {
+        let mut bumped_volumes = shift_volumes.clone();
+        bumped_volumes[8][0].volume_rate *= 1.0 + bump;
+        let bumped_sessions = make_sessions(&dates, &bumped_volumes, &shift_realized);
+        let bumped_fixing = make_fixing(
+            anchor,
+            anchor.add_days(1),
+            &bumped_sessions,
+            std::slice::from_ref(&shift_rebase),
+        );
+        let bumped_problem = CbVwapRollingResetProblem {
+            contract: &shift_contract,
+            market: &shift_market,
+            jumps: None,
+            delivery: &delivery,
+            clauses: &clauses,
+            spreads: DeliverySpreads::default(),
+            future_sessions: &[],
+            fixings: std::slice::from_ref(&bumped_fixing),
+        };
+        price_cb_vwap_rolling_reset_with_tangents(
+            &bumped_problem,
+            &shift_prepared,
+            &CbVwapRollingResetTangentRequest { parameters: &[] },
+        )
+        .unwrap()
+    };
+    let plus = eval_shift(h);
+    let minus = eval_shift(-h);
+    let fd_dirty = (plus.dirty_value - minus.dirty_value) / (2.0 * h);
+    let fd_cash = (plus.cash_component - minus.cash_component) / (2.0 * h);
+    assert_eq!(
+        shift_report.sensitivities[0].status,
+        DeliveryDerivativeStatus::SmoothBranch
+    );
+    assert!(
+        (shift_report.sensitivities[0].dirty_value.unwrap() - fd_dirty).abs()
+            < 5e-5 * (1.0 + fd_dirty.abs())
+    );
+    assert!(
+        (shift_report.sensitivities[0].cash_component.unwrap() - fd_cash).abs()
+            < 5e-5 * (1.0 + fd_cash.abs())
+    );
+}
+
+#[test]
+fn w14_k2_non_nominal_ratio_multiplier_and_integer_share_knot_status() {
+    use CbVwapRollingResetRiskParameter as P;
+
+    let anchor = valuation().add_days(1);
+    let dates = w14_k2_business_days_before(anchor, 20);
+    let realized: Vec<Option<CbVwapRollingRealizedSession>> = (0..20)
+        .map(|_| {
+            Some(CbVwapRollingRealizedSession {
+                turnover_amount: 60.0,
+                traded_volume: 10.0,
+            })
+        })
+        .collect();
+    let volumes: Vec<Vec<CbVwapRollingVolumeSlice>> = (0..20).map(|_| Vec::new()).collect();
+    fn sessions<'a>(
+        dates: &[Date],
+        volumes: &'a [Vec<CbVwapRollingVolumeSlice>],
+        realized: &'a [Option<CbVwapRollingRealizedSession>],
+    ) -> Vec<CbVwapRollingSession<'a>> {
+        dates
+            .iter()
+            .enumerate()
+            .map(|(i, date)| CbVwapRollingSession {
+                date: *date,
+                realized: realized[i],
+                future_volume: volumes[i].as_slice(),
+            })
+            .collect()
+    }
+    let sessions = sessions(&dates, &volumes, &realized);
+    fn numerics() -> CbVwapRollingResetNumerics {
+        CbVwapRollingResetNumerics {
+            pide: JumpAfvPideConfig {
+                afv: AfvPdeConfig {
+                    spot_nodes: 5,
+                    time_steps: 2,
+                    smoothing_width: 0.0,
+                    future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+                    ..Default::default()
+                },
+                max_jump_work: 1_000_000_000,
+                ..Default::default()
+            },
+            positive_spot_bounds: (8.0, 16.0),
+            volatility_cap: 0.5,
+            numerator19_nodes: vec![0.0, 10.0, 20.0],
+            numerator1_nodes: vec![0.0, 10.0, 20.0],
+            strike_nodes: vec![6.0, 8.0, 10.0, 12.0, 14.0],
+            frozen_floor_nodes: vec![0.0, 8.0, 10.0, 14.0],
+            projection: CbVwapRollingProjection::LinearInterp,
+            poisson_tail_tolerance: 1e-8,
+            max_uniformization_terms: 64,
+            max_tangent_lanes: 4,
+        }
+    }
+    fn fixing<'a>(
+        anchor: Date,
+        sessions: &'a [CbVwapRollingSession<'a>],
+        contractual_price_floor: f64,
+        candidate: CbVwapRollingResetCandidate,
+    ) -> CbVwapRollingResetFixing<'a> {
+        CbVwapRollingResetFixing {
+            reset_index: 0,
+            board_notice_date: valuation().add_days(-1),
+            anchor: CbVwapRollingFixingAnchor::ContractualDate {
+                fixing_date: anchor,
+            },
+            effective_date: anchor.add_days(1),
+            sessions,
+            rebases: &[],
+            audited_bps: 0.0,
+            contractual_price_floor,
+            candidate,
+            rounding: CbVwapRollingResetRounding::ContinuousModel,
+            approval: CbVwapRollingResetApproval::ExogenousProbability { probability: 0.6 },
+        }
+    }
+    let delivery = w7_policy(false);
+    let clauses = DeliveryClauseConfig::default();
+
+    let mut raw = spec(90);
+    raw.conversion.window_start = valuation();
+    raw.conversion.initial_price = 11.3;
+    raw.conversion.initial_ratio = 12.0;
+    raw.resets.push(ResetRule {
+        effective_date: anchor.add_days(1),
+        lower_bound: 4.0,
+        upper_bound: Some(20.0),
+        reset_price: 11.3,
+        trigger: None,
+        floor_ratio: None,
+        statutory_floor: None,
+        source_id: "w14-k2-nominal-ratio".into(),
+    });
+    let contract = resolve(raw.clone());
+    let base_market = market(10.35, 0.20, 0.01, 0.0);
+    let base_fixing = fixing(
+        anchor,
+        &sessions,
+        0.0,
+        CbVwapRollingResetCandidate::FractionOfCurrent { fraction: 0.85 },
+    );
+    let problem = CbVwapRollingResetProblem {
+        contract: &contract,
+        market: &base_market,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: std::slice::from_ref(&base_fixing),
+    };
+    let base_numerics = numerics();
+    let prepared = prepare_cb_vwap_rolling_reset(&problem, &base_numerics).unwrap();
+    let parameters = [
+        P::InitialConversionPrice,
+        P::CandidateFraction { fixing: 0 },
+    ];
+    let report = price_cb_vwap_rolling_reset_with_tangents(
+        &problem,
+        &prepared,
+        &CbVwapRollingResetTangentRequest {
+            parameters: &parameters,
+        },
+    )
+    .unwrap();
+    let eval = |parameter: P, bump: f64| {
+        let mut bumped_raw = raw.clone();
+        if matches!(parameter, P::InitialConversionPrice) {
+            bumped_raw.conversion.initial_price += bump;
+        }
+        let bumped_contract = resolve(bumped_raw);
+        let candidate = if matches!(parameter, P::CandidateFraction { .. }) {
+            0.85 + bump
+        } else {
+            0.85
+        };
+        let bumped_fixing = fixing(
+            anchor,
+            &sessions,
+            0.0,
+            CbVwapRollingResetCandidate::FractionOfCurrent {
+                fraction: candidate,
+            },
+        );
+        let bumped_problem = CbVwapRollingResetProblem {
+            contract: &bumped_contract,
+            market: &base_market,
+            jumps: None,
+            delivery: &delivery,
+            clauses: &clauses,
+            spreads: DeliverySpreads::default(),
+            future_sessions: &[],
+            fixings: std::slice::from_ref(&bumped_fixing),
+        };
+        price_cb_vwap_rolling_reset_with_tangents(
+            &bumped_problem,
+            &prepared,
+            &CbVwapRollingResetTangentRequest { parameters: &[] },
+        )
+        .unwrap()
+    };
+    let h = 1e-6;
+    for (lane, parameter) in parameters.iter().copied().enumerate() {
+        let plus = eval(parameter, h);
+        let minus = eval(parameter, -h);
+        let fd_dirty = (plus.dirty_value - minus.dirty_value) / (2.0 * h);
+        let fd_cash = (plus.cash_component - minus.cash_component) / (2.0 * h);
+        let sensitivity = &report.sensitivities[lane];
+        assert_eq!(sensitivity.status, DeliveryDerivativeStatus::SmoothBranch);
+        assert!(
+            (sensitivity.dirty_value.unwrap() - fd_dirty).abs() < 5e-5 * (1.0 + fd_dirty.abs())
+        );
+        assert!(
+            (sensitivity.cash_component.unwrap() - fd_cash).abs() < 5e-5 * (1.0 + fd_cash.abs())
+        );
+    }
+
+    let mut smooth_raw = spec(30);
+    smooth_raw.conversion.window_start = valuation();
+    smooth_raw.conversion.initial_price = 11.0;
+    smooth_raw.conversion.initial_ratio = 100.0 / 11.0;
+    smooth_raw.resets.push(ResetRule {
+        effective_date: anchor.add_days(1),
+        lower_bound: 4.0,
+        upper_bound: Some(12.0),
+        reset_price: 12.0,
+        trigger: None,
+        floor_ratio: None,
+        statutory_floor: None,
+        source_id: "w14-k2-share-knot".into(),
+    });
+    let smooth_contract = resolve(smooth_raw);
+    let smooth_market = market(12.0, 0.2, 0.03, 0.0);
+    let knot8_fixing = CbVwapRollingResetFixing {
+        contractual_price_floor: 8.0,
+        approval: CbVwapRollingResetApproval::Deterministic { approved: true },
+        ..fixing(anchor, &sessions, 8.0, CbVwapRollingResetCandidate::AtFloor)
+    };
+    let smooth_problem = CbVwapRollingResetProblem {
+        contract: &smooth_contract,
+        market: &smooth_market,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: std::slice::from_ref(&knot8_fixing),
+    };
+    let smooth_numerics = numerics();
+    let knot8_prepared = prepare_cb_vwap_rolling_reset(&smooth_problem, &smooth_numerics).unwrap();
+    let knot8_report = price_cb_vwap_rolling_reset_with_tangents(
+        &smooth_problem,
+        &knot8_prepared,
+        &CbVwapRollingResetTangentRequest {
+            parameters: &[P::ContractualPriceFloor { fixing: 0 }],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        knot8_report.sensitivities[0].status,
+        DeliveryDerivativeStatus::InterpolationKnot
+    );
+    assert_eq!(knot8_report.sensitivities[0].dirty_value, None);
+
+    let smooth_fixing = CbVwapRollingResetFixing {
+        contractual_price_floor: 8.5,
+        ..fixing(anchor, &sessions, 8.5, CbVwapRollingResetCandidate::AtFloor)
+    };
+    let smooth_problem = CbVwapRollingResetProblem {
+        contract: &smooth_contract,
+        market: &smooth_market,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: std::slice::from_ref(&smooth_fixing),
+    };
+    let smooth_prepared = prepare_cb_vwap_rolling_reset(&smooth_problem, &smooth_numerics).unwrap();
+    let smooth_report = price_cb_vwap_rolling_reset_with_tangents(
+        &smooth_problem,
+        &smooth_prepared,
+        &CbVwapRollingResetTangentRequest {
+            parameters: &[P::ContractualPriceFloor { fixing: 0 }],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        smooth_report.sensitivities[0].status,
+        DeliveryDerivativeStatus::SmoothBranch
+    );
+    assert!(smooth_report.sensitivities[0].dirty_value.is_some());
+    let eval_floor = |floor: f64| {
+        let bumped_fixing = CbVwapRollingResetFixing {
+            contractual_price_floor: floor,
+            ..smooth_fixing
+        };
+        let bumped_problem = CbVwapRollingResetProblem {
+            contract: &smooth_contract,
+            market: &smooth_market,
+            jumps: None,
+            delivery: &delivery,
+            clauses: &clauses,
+            spreads: DeliverySpreads::default(),
+            future_sessions: &[],
+            fixings: std::slice::from_ref(&bumped_fixing),
+        };
+        price_cb_vwap_rolling_reset_with_tangents(
+            &bumped_problem,
+            &smooth_prepared,
+            &CbVwapRollingResetTangentRequest { parameters: &[] },
+        )
+        .unwrap()
+    };
+    let plus = eval_floor(8.5 + h);
+    let minus = eval_floor(8.5 - h);
+    let fd_dirty = (plus.dirty_value - minus.dirty_value) / (2.0 * h);
+    let fd_cash = (plus.cash_component - minus.cash_component) / (2.0 * h);
+    assert!(
+        (smooth_report.sensitivities[0].dirty_value.unwrap() - fd_dirty).abs()
+            < 5e-5 * (1.0 + fd_dirty.abs())
+    );
+    assert!(
+        (smooth_report.sensitivities[0].cash_component.unwrap() - fd_cash).abs()
+            < 5e-5 * (1.0 + fd_cash.abs())
+    );
+
+    let mut knot_raw = spec(30);
+    knot_raw.conversion.window_start = valuation();
+    knot_raw.conversion.initial_price = 11.0;
+    knot_raw.conversion.initial_ratio = 100.0 / 11.0;
+    knot_raw.resets.push(ResetRule {
+        effective_date: anchor.add_days(1),
+        lower_bound: 4.0,
+        upper_bound: Some(12.0),
+        reset_price: 12.0,
+        trigger: None,
+        floor_ratio: None,
+        statutory_floor: None,
+        source_id: "w14-k2-share-knot".into(),
+    });
+    let knot_contract = resolve(knot_raw);
+    let knot_market = market(13.0, 0.0, 0.0, 0.0);
+    let knot_fixing = CbVwapRollingResetFixing {
+        contractual_price_floor: 10.0,
+        approval: CbVwapRollingResetApproval::Deterministic { approved: true },
+        ..fixing(
+            anchor,
+            &sessions,
+            10.0,
+            CbVwapRollingResetCandidate::AtFloor,
+        )
+    };
+    let knot_problem = CbVwapRollingResetProblem {
+        contract: &knot_contract,
+        market: &knot_market,
+        jumps: None,
+        delivery: &delivery,
+        clauses: &clauses,
+        spreads: DeliverySpreads::default(),
+        future_sessions: &[],
+        fixings: std::slice::from_ref(&knot_fixing),
+    };
+    let knot_numerics = numerics();
+    let knot_prepared = prepare_cb_vwap_rolling_reset(&knot_problem, &knot_numerics).unwrap();
+    let knot_report = price_cb_vwap_rolling_reset_with_tangents(
+        &knot_problem,
+        &knot_prepared,
+        &CbVwapRollingResetTangentRequest {
+            parameters: &[P::ContractualPriceFloor { fixing: 0 }],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        knot_report.sensitivities[0].status,
+        DeliveryDerivativeStatus::InterpolationKnot
+    );
+    assert_eq!(knot_report.sensitivities[0].dirty_value, None);
+}
+
+#[test]
+fn w14_k2_date_events_and_no_reset_parity_with_rolling_delivery() {
+    use CbVwapRollingResetRiskParameter as P;
+
+    let maturity = valuation().add_days(90);
+    let anchor = valuation().add_days(1);
+    let dates = w14_k2_business_days_before(anchor, 20);
+    let realized: Vec<Option<CbVwapRollingRealizedSession>> = (0..20)
+        .map(|_| {
+            Some(CbVwapRollingRealizedSession {
+                turnover_amount: 1_000.0,
+                traded_volume: 10.0,
+            })
+        })
+        .collect();
+    // All twenty fixing sessions are historical, so no future volume rates are released (zero).
+    let volumes: Vec<Vec<CbVwapRollingVolumeSlice>> = (0..20).map(|_| Vec::new()).collect();
+    let sessions: Vec<_> = dates
+        .iter()
+        .enumerate()
+        .map(|(i, date)| CbVwapRollingSession {
+            date: *date,
+            realized: realized[i],
+            future_volume: volumes[i].as_slice(),
+        })
+        .collect();
+    let observation_sessions = [
+        CbRollingObservationSession {
+            date: valuation().add_days(1),
+            status: ObservationStatus::Suspended,
+        },
+        CbRollingObservationSession {
+            date: valuation().add_days(2),
+            status: ObservationStatus::Traded,
+        },
+    ];
+
+    let mut raw = spec(90);
+    raw.maturity_date = maturity;
+    raw.conversion.window_start = valuation().add_days(10);
+    raw.conversion.window_end = maturity;
+    raw.conversion.initial_price = 100.0;
+    raw.conversion.initial_ratio = 1.0;
+    w8_coupon(&mut raw, valuation().add_days(45));
+    raw.issuer_calls.push(IssuerCallWindow {
+        start_date: valuation().add_days(20),
+        end_date: maturity,
+        price: 102.0,
+        notice_days: 0,
+        hard_protection_until: None,
+        trigger: Some(TriggerRule {
+            window_days: 5,
+            required_days: 3,
+            threshold: 1.25,
+            direction: TriggerDirection::AtLeast,
+            missing_policy: MissingObservationPolicy::Skip,
+        }),
+        clean_price: false,
+        call_waivers: vec![],
+    });
+    raw.resets.push(ResetRule {
+        effective_date: anchor.add_days(1),
+        lower_bound: 100.0,
+        upper_bound: Some(100.0),
+        reset_price: 100.0,
+        trigger: None,
+        floor_ratio: None,
+        statutory_floor: None,
+        source_id: "w14-k2-date-events".into(),
+    });
+    raw.conversion.fractional_cash_in_lieu = true;
+    let contract = resolve(raw);
+    let market = market(100.0, 0.0, 0.03, 0.0);
+    let delivery = w7_policy(false);
+    let clauses = DeliveryClauseConfig::default();
+    let fixing = CbVwapRollingResetFixing {
+        reset_index: 0,
+        board_notice_date: valuation().add_days(-1),
+        anchor: CbVwapRollingFixingAnchor::ContractualDate {
+            fixing_date: anchor,
+        },
+        effective_date: anchor.add_days(1),
+        sessions: &sessions,
+        rebases: &[],
+        audited_bps: 0.0,
+        contractual_price_floor: 0.0,
+        candidate: CbVwapRollingResetCandidate::AtFloor,
+        rounding: CbVwapRollingResetRounding::ContinuousModel,
+        approval: CbVwapRollingResetApproval::Deterministic { approved: false },
+    };
+    let make_vwap_numerics = |projection| CbVwapRollingResetNumerics {
+        pide: JumpAfvPideConfig {
+            afv: AfvPdeConfig {
+                spot_nodes: 11,
+                time_steps: 8,
+                smoothing_width: 0.0,
+                future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+                max_working_cells: 80_000_000,
+                ..Default::default()
+            },
+            max_jump_work: 2_000_000_000,
+            ..Default::default()
+        },
+        positive_spot_bounds: (50.0, 160.0),
+        volatility_cap: 0.0,
+        numerator19_nodes: vec![0.0, 10.0],
+        numerator1_nodes: vec![0.0, 10.0],
+        strike_nodes: vec![90.0, 100.0],
+        frozen_floor_nodes: vec![0.0, 100.0, 200.0],
+        projection,
+        poisson_tail_tolerance: 1e-6,
+        max_uniformization_terms: 16,
+        max_tangent_lanes: 8,
+    };
+    for (projection, subgrid) in [
+        (
+            CbVwapRollingProjection::LinearInterp,
+            CbRollingSubgrid::HardNodes,
+        ),
+        (
+            CbVwapRollingProjection::CellAverage,
+            CbRollingSubgrid::CellAverage,
+        ),
+    ] {
+        let vwap_numerics = make_vwap_numerics(projection);
+        let vwap_problem = CbVwapRollingResetProblem {
+            contract: &contract,
+            market: &market,
+            jumps: None,
+            delivery: &delivery,
+            clauses: &clauses,
+            spreads: DeliverySpreads::default(),
+            future_sessions: &observation_sessions,
+            fixings: std::slice::from_ref(&fixing),
+        };
+        let prepared = prepare_cb_vwap_rolling_reset(&vwap_problem, &vwap_numerics).unwrap();
+        let vwap = price_cb_vwap_rolling_reset_with_tangents(
+            &vwap_problem,
+            &prepared,
+            &CbVwapRollingResetTangentRequest { parameters: &[] },
+        )
+        .unwrap();
+        let vwap_initial_price = price_cb_vwap_rolling_reset_with_tangents(
+            &vwap_problem,
+            &prepared,
+            &CbVwapRollingResetTangentRequest {
+                parameters: &[P::InitialConversionPrice],
+            },
+        )
+        .unwrap();
+        assert!((vwap.dirty_value - vwap_initial_price.dirty_value).abs() < 1e-15);
+        assert!((vwap.cash_component - vwap_initial_price.cash_component).abs() < 1e-15);
+        let rolling_config = CbRollingDeliveryPideConfig {
+            pide: vwap_numerics.pide,
+            positive_spot_bounds: (50.0, 160.0),
+            volatility_cap: 0.5,
+            subgrid,
+        };
+        let rolling = price_cb_rolling_window_jump_delivery_with_sessions_and_tangents(
+            &contract,
+            &market,
+            None,
+            &delivery,
+            &clauses,
+            DeliverySpreads::default(),
+            &rolling_config,
+            &observation_sessions,
+            &CbRollingDeliveryTangentRequest { parameters: &[] },
+        )
+        .unwrap();
+        assert!((vwap.dirty_value - rolling.valuation.model_price).abs() < 1e-6);
+        assert!((vwap.cash_component - rolling.valuation.bond_floor).abs() < 1e-6);
     }
 }

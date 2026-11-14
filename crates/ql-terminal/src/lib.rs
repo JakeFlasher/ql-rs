@@ -12,6 +12,8 @@ mod live_metrics;
 mod workstation;
 mod workstation_metrics;
 pub use workstation::*;
+pub mod curve_quote_v14;
+pub use curve_quote_v14::*;
 
 /// Usage text for the terminal executable.  Keeping this as data makes the
 /// public parser pure and lets callers decide where (or whether) to display it.

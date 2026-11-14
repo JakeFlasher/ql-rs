@@ -608,8 +608,8 @@ fn workstation_wave5_frontiers_preserve_typed_reports_and_scenario_invalidation(
         ..Default::default()
     };
     let positions = [
-        ResolvedConvertiblePosition::new(&eb, &market, request.clone(), 200.0),
-        ResolvedConvertiblePosition::new(&cb, &market, request.clone(), -100.0),
+        ResolvedConvertiblePosition::new(&eb, &market, request, 200.0),
+        ResolvedConvertiblePosition::new(&cb, &market, request, -100.0),
         ResolvedConvertiblePosition::new(&cb, &market, request, 100.0),
     ];
     let mut desk = ql_terminal::DeskWorkstation::new();
@@ -1202,7 +1202,8 @@ fn w7_risk_snapshot_binds_typed_book_validates_atomically_and_labels_units() {
         })
         .collect();
     let credit_universe =
-        prepare_convertible_credit_stress_universe(&[margin_trades.clone()], &scenes).unwrap();
+        prepare_convertible_credit_stress_universe(std::slice::from_ref(&margin_trades), &scenes)
+            .unwrap();
     let requests: Vec<_> = (0..8)
         .map(|_| {
             vec![ConvertibleGreekPreparationOrder3 {
@@ -1398,6 +1399,17 @@ fn quote_novation_snapshot_atomic_install_and_eight_invalidation_axes() {
         );
         desk.try_install_convertible_quote_novation_snapshot(wrapped.clone())
             .unwrap();
+        let mut channels_without_winner = wrapped.clone();
+        channels_without_winner.channels =
+            Some(std::array::from_fn(|_| ql_portfolio::ConvertibleQuoteJet {
+                value: 0.0,
+                gradient: vec![0.0; pullback.quote_ids.len()],
+                hessian: vec![vec![0.0; pullback.quote_ids.len()]; pullback.quote_ids.len()],
+            }));
+        assert!(
+            desk.try_install_convertible_quote_novation_snapshot(channels_without_winner)
+                .is_err()
+        );
         let mut bad = wrapped.clone();
         std::sync::Arc::make_mut(&mut bad.pullback).states[0].hessian[0][0] = f64::NAN;
         assert!(
@@ -1434,4 +1446,247 @@ fn quote_novation_snapshot_atomic_install_and_eight_invalidation_axes() {
         }
         assert!(desk.convertible_quote_novation_snapshot().is_none());
     }
+}
+
+#[test]
+fn w14_r3_f11_multi_pillar_snapshot_installation_and_channel_guard() {
+    use ql_ad::Dual2;
+    use ql_portfolio::*;
+    use ql_terminal::{
+        ConvertibleCrossFactorStressDeskSnapshot, ConvertibleDeskSnapshot,
+        ConvertibleMultiPillarQuoteDeskSnapshot,
+    };
+    use ql_xva::*;
+
+    let desk = DeskWorkstation::new();
+    let as_of = desk.base_market.ref_date;
+    let end = as_of.add_days(365);
+    let spec = ConvertibleCurveQuoteSpecV14 {
+        as_of,
+        currency: ccb::Currency::Cny,
+        curves: vec![ConvertibleCurveBlockV14 {
+            id: "usd".into(),
+            role: ConvertibleCurveRoleV14::Discount,
+            pillar_dates: vec![end],
+        }],
+        quote_ids: vec!["dep".into()],
+        quote_units: vec![1.0],
+        slots: vec![ConvertibleCurveQuoteSlotV14::Pillar {
+            curve: 0,
+            pillar: 0,
+            helper: ConvertibleCurveHelperV14::Deposit {
+                curve: 0,
+                start: as_of,
+                end,
+                accrual: 1.0,
+            },
+        }],
+    };
+    let market = bootstrap_convertible_curve_quotes_v14(
+        &spec,
+        [0.02],
+        &ConvertibleCurveBootstrapConfigV14 {
+            coordinate_brackets: vec![[0.5, 1.2]],
+            root_coordinate_tolerance: 1e-10,
+            residual_tolerance: 1e-11,
+            max_iterations: 64,
+            max_scaled_condition: 1e8,
+        },
+    )
+    .unwrap();
+    let delta_model = ccb::CheckedSensitivityImModel::new(
+        vec![ccb::SensitivityImFactor {
+            id: "rate".into(),
+            risk_weight: 0.01,
+            concentration_threshold: None,
+        }],
+        &[vec![1.0]],
+    )
+    .unwrap();
+    let factors = ConvertibleNettingFactorConfig {
+        rate_loadings: vec![0.0],
+        equity_loadings: Default::default(),
+        issuer_loadings: Default::default(),
+        counterparty_loadings: vec![0.0],
+        counterparty_base_hazard: 0.0,
+        counterparty_mean_reversion: 0.0,
+        counterparty_log_volatility: 0.0,
+        counterparty_recovery: 0.4,
+        own_hazard_rate: 0.0,
+        own_recovery: 0.4,
+    };
+    let horizon = vec![0.0, 1.0];
+    let im_mapping = vec![ConvertibleImFactor::DomesticRateState];
+    let netting = ConvertibleNettingSetXvaConfig {
+        csa: ConvertibleNettingSetCsaConfig {
+            netting_set_id: "desk",
+            counterparty_id: "cp",
+            own_entity_id: "desk",
+            currency: &ccb::Currency::Cny,
+            vm_enabled: true,
+            threshold_receive: 0.0,
+            threshold_post: 0.0,
+            mta_receive: 0.0,
+            mta_post: 0.0,
+            coverage_receive: 1.0,
+            coverage_post: 1.0,
+            margin_period_of_risk_steps: 0,
+            opening_vm_received: 0.0,
+            initial_margin_received: 0.0,
+            initial_margin_posted: 0.0,
+            received_vm_reusable: true,
+        },
+        factors: &factors,
+        horizon_times: &horizon,
+        exposure_horizon_count: 1,
+        training_paths: 1,
+        evaluation_paths: 1,
+        seed: 1,
+        mark_mode: ConvertibleNettingMarkMode::SurfaceOnly,
+        conditional_lsmc: ccb::LsmcConfig::default(),
+        domain_policy: HybridAscotDomainPolicy::Reject,
+        funding_borrow_spread: 0.0,
+        funding_lend_spread: 0.0,
+        im_funding_spread: 0.0,
+    };
+    let margin = ConvertibleMarginCapitalConfig {
+        im_model: &delta_model,
+        factor_mapping: &im_mapping,
+        posted: ConvertibleImAccountTerms {
+            opening_balance: 0.0,
+            multiplier: 1.0,
+            threshold: 0.0,
+            addon: 0.0,
+            minimum_transfer: 0.0,
+            call_times: &horizon,
+            release_time: 1.0,
+        },
+        received: ConvertibleImAccountTerms {
+            opening_balance: 0.0,
+            multiplier: 1.0,
+            threshold: 0.0,
+            addon: 0.0,
+            minimum_transfer: 0.0,
+            call_times: &horizon,
+            release_time: 1.0,
+        },
+        funding_convention: ConvertibleImFundingConvention::LeftFrozenNominal,
+        im_funding_spread: 0.0,
+        capital: ConvertibleCapitalRule::ExposureProxy {
+            exposure_multiplier: 0.0,
+            posted_im_multiplier: 0.0,
+            floor: 0.0,
+        },
+        capital_cost_rate: 0.0,
+        ascot_risk_patches: &[],
+    };
+    let legal_set = ConvertibleCurveQuoteLegalSetV14 {
+        config: netting,
+        margin_capital: margin,
+        original_bindings: Vec::new(),
+        face_per_lot: Vec::new(),
+        original_signed_lots: Vec::new(),
+    };
+    let legal_sets = vec![legal_set];
+    let nodes = vec![ConvertibleDecisionNodeV14 {
+        id: "root".into(),
+        parent: None,
+        decision_date: as_of,
+        scenario_ids: vec!["base".into()],
+    }];
+    let weights = vec![("base".into(), 1.0)];
+    let bucketed = CheckedBucketedVegaCurvatureImModel::new(BucketedVegaCurvatureImSpecV14 {
+        parameter_version: "w14".into(),
+        factors: vec![BucketedVegaFactorV14 {
+            id: "eq-vol".into(),
+            risk_class: SimmRiskClass::Equity,
+            bucket_id: "eq".into(),
+            underlying_id: "eq".into(),
+            expiry_days: 365.0,
+            underlying_tenor_years: 1.0,
+            unit: BucketedVolQuoteUnitV14::DecimalNormal,
+            risk_weight: 1.0,
+            concentration_group: 0,
+        }],
+        concentration_thresholds: vec![100.0],
+        within_bucket_correlations: vec![vec![vec![1.0]]],
+        between_bucket_correlations: vec![vec![1.0]],
+        curvature_within_bucket_correlations: vec![vec![vec![1.0]]],
+        curvature_between_bucket_correlations: vec![vec![1.0]],
+        curvature_convention: BucketedCurvatureConventionV14::VegaMappedProxy,
+    })
+    .unwrap();
+    let request = ConvertibleCurveQuoteUpfrontRequestV14 {
+        market: &market,
+        legal_sets: &legal_sets,
+        decision_nodes: &nodes,
+        compression: &[],
+        novations: &[],
+        hedges: &[],
+        limits: &[],
+        scenario_weights: &weights,
+        bucketed_margin: &bucketed,
+        max_evaluations: 1,
+    };
+    let grid =
+        prepare_convertible_curve_quote_upfront_grid_v14(&request, |_| Ok(Vec::new())).unwrap();
+    let base = ConvertibleDeskSnapshot::try_from_book_cash(
+        as_of,
+        ScenarioKind::Normal,
+        "quote",
+        "quote",
+        ccb::Currency::Cny,
+        100.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    )
+    .unwrap();
+    let cross = ConvertibleCrossFactorStressDeskSnapshot {
+        market_binding: desk.base_market.clone(),
+        snapshot: base,
+        spot_block: None,
+        compression: None,
+        curvature: None,
+        compression_hedge: None,
+    };
+    let risk = ConvertibleCurveQuoteRiskV14 {
+        channels: std::array::from_fn(|_| Dual2::from_value(0.0)),
+        horizon_times: vec![1.0],
+        exposure: vec![Dual2::from_value(0.0)],
+        initial_margin: vec![Dual2::from_value(0.0)],
+        non_differentiable: false,
+    };
+    let mut nondifferentiable_risk = risk.clone();
+    nondifferentiable_risk.non_differentiable = true;
+    assert_eq!(
+        ConvertibleMultiPillarQuoteDeskSnapshot::try_new(
+            cross.clone(),
+            &market,
+            nondifferentiable_risk,
+            None,
+            &grid,
+        ),
+        Err("invalid curve quote risk binding")
+    );
+    let snapshot =
+        ConvertibleMultiPillarQuoteDeskSnapshot::try_new(cross, &market, risk, None, &grid)
+            .unwrap();
+    let mut installed = DeskWorkstation::new();
+    installed
+        .try_install_convertible_multi_pillar_quote_snapshot(snapshot)
+        .unwrap();
+    assert!(
+        installed
+            .convertible_multi_pillar_quote_snapshot()
+            .is_some()
+    );
+    installed.set_scenario(ScenarioKind::RatesPlus50Bp);
+    assert!(
+        installed
+            .convertible_multi_pillar_quote_snapshot()
+            .is_none()
+    );
 }

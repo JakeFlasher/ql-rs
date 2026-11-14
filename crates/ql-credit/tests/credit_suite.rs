@@ -1,3 +1,7 @@
+use ql_credit::*;
+use ql_curves::DiscountCurve;
+use ql_time::Date;
+
 mod credit_suite {
     use ql_ad::Real;
     use ql_credit::*;
@@ -135,6 +139,41 @@ fn bootstrap_quotes_rejects_non_finite_quotes() {
     assert!(
         ql_credit::SurvivalProbabilityCurve::bootstrap_quotes(date, discount, 0.4, &bad).is_err()
     );
+}
+
+#[test]
+fn isda_cds_try_price_rejects_invalid_contract_terms() {
+    let date = Date::from_ymd(2024, 1, 1).unwrap();
+    let discount = DiscountCurve::new(date, vec![1.0], vec![0.98]);
+    let credit = SurvivalProbabilityCurve::new(date, vec![1.0], vec![0.02]);
+    let valid = CreditDefaultSwap {
+        side: ProtectionSide::Buyer,
+        notional: 1.0,
+        running_spread: 0.01,
+        recovery_rate: 0.4,
+        payment_times: vec![0.5, 1.0],
+        accrual_fractions: vec![0.5, 0.5],
+    };
+    let assert_invalid = |cds: CreditDefaultSwap| {
+        assert_eq!(
+            IsdaCdsEngine::try_price(&cds, &discount, &credit),
+            Err(CreditError::InvalidInput)
+        );
+    };
+
+    for notional in [0.0, -1.0] {
+        let mut cds = valid.clone();
+        cds.notional = notional;
+        assert_invalid(cds);
+    }
+    for recovery_rate in [-0.01, 1.0] {
+        let mut cds = valid.clone();
+        cds.recovery_rate = recovery_rate;
+        assert_invalid(cds);
+    }
+    let mut cds = valid;
+    cds.accrual_fractions.push(0.5);
+    assert_invalid(cds);
 }
 
 mod structured_credit_suite {
@@ -613,6 +652,32 @@ fn default_probability_integrates_tiny_hazards_and_preserves_antisymmetry() {
 }
 
 #[test]
+fn cds_risky_annuity_is_coupon_independent_at_zero_and_tiny_spreads() {
+    let d = Date::from_ymd(2024, 1, 1).unwrap();
+    let discount = DiscountCurve::new(d, vec![1.0, 2.0], vec![0.98, 0.94]);
+    let curve = SurvivalProbabilityCurve::new(d, vec![1.0, 2.0], vec![0.02, 0.025]);
+    let mut cds = CreditDefaultSwap {
+        side: ProtectionSide::Buyer,
+        notional: 1.0,
+        running_spread: 0.01,
+        recovery_rate: 0.4,
+        payment_times: vec![1.0, 2.0],
+        accrual_fractions: vec![1.0, 1.0],
+    };
+    let normal = IsdaCdsEngine::price(&cds, &discount, &curve);
+    cds.running_spread = 0.0;
+    let zero = IsdaCdsEngine::price(&cds, &discount, &curve);
+    cds.running_spread = 1e-20;
+    let tiny = IsdaCdsEngine::price(&cds, &discount, &curve);
+    assert!((normal.risky_annuity - zero.risky_annuity).abs() < 1e-14);
+    assert!((normal.risky_annuity - tiny.risky_annuity).abs() < 1e-14);
+    assert!((normal.fair_spread - zero.fair_spread).abs() < 1e-14);
+    assert!((normal.fair_spread - tiny.fair_spread).abs() < 1e-14);
+    assert_eq!(zero.premium_leg_npv, 0.0);
+    assert_eq!(zero.accrual_on_default_npv, 0.0);
+}
+
+#[test]
 fn cds_option_fixed_atm_zero_vol_vega_preserves_fep_and_knockout() {
     use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
     use ql_credit::black_cds_option_price;
@@ -713,4 +778,35 @@ fn cds_option_fixed_atm_zero_vol_vega_preserves_fep_and_knockout() {
     );
     assert!((TapeScope::gradient_from(price).gradient(v) - expected).abs() < 1e-10);
     TapeScope::stop_recording();
+}
+
+#[test]
+fn w14_r3_f08_cds_splits_discount_slope_knot_inside_coupon() {
+    use ql_curves::YieldTermStructure;
+    let as_of = Date::from_ymd(2024, 1, 1).unwrap();
+    let d1 = (-0.01_f64).exp();
+    let d2 = d1 * (-0.40_f64).exp();
+    let discount = DiscountCurve::new(as_of, vec![1.0, 2.0], vec![d1, d2]);
+    let credit = SurvivalProbabilityCurve::new(as_of, vec![2.0], vec![0.20]);
+    let cds = CreditDefaultSwap {
+        side: ProtectionSide::Buyer,
+        notional: 1.0,
+        running_spread: 0.0,
+        recovery_rate: 0.4,
+        payment_times: vec![2.0],
+        accrual_fractions: vec![2.0],
+    };
+    let split = IsdaCdsEngine::price(&cds, &discount, &credit);
+    let n = 200_000usize;
+    let dt = 2.0 / n as f64;
+    let mut fine_protection = 0.0;
+    for i in 0..n {
+        let t = (i as f64 + 0.5) * dt;
+        fine_protection += 0.6 * 0.20 * (-0.20 * t).exp() * discount.discount_factor(t) * dt;
+    }
+    assert!((split.protection_leg_npv - fine_protection).abs() < 2e-8);
+
+    let endpoint_only = DiscountCurve::new(as_of, vec![2.0], vec![d2]);
+    let naive = IsdaCdsEngine::price(&cds, &endpoint_only, &credit);
+    assert!((split.protection_leg_npv - naive.protection_leg_npv).abs() > 1e-4);
 }

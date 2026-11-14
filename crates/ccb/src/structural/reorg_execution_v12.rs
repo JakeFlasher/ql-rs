@@ -427,6 +427,19 @@ fn validate(
             .iter()
             .find(|m| m.new_version == s.active_version && m.old_version == p.plan_id)
             .ok_or_else(|| invalid("unknown active replacement lineage"))?;
+        if m.affected_classes.is_empty()
+            && m.installments.iter().any(|replacement| {
+                cfg.installments.iter().any(|original| {
+                    original.claim_id == replacement.claim_id
+                        && (original.due_at != replacement.due_at
+                            || original.cure_through != replacement.cure_through)
+                })
+            })
+        {
+            return Err(invalid(
+                "intermediate installment delay requires affected creditor class",
+            ));
+        }
         let vote = s
             .votes
             .iter()
@@ -572,6 +585,9 @@ fn validate(
         {
             return Err(invalid("mutated security agreement"));
         }
+        if sec.permitted_substitute.as_deref() == Some(sec.security_id.as_str()) {
+            return Err(invalid("security cannot substitute for itself"));
+        }
         if !s.cash.actors.contains_key(&sec.provider)
             || !s.cash.actors.contains_key(&sec.trustee)
             || !sec.survives_failure
@@ -590,6 +606,7 @@ fn validate(
         for id in &sec.beneficiary_claim_ids {
             claim_index(s, id)?;
         }
+        inst_unique(sec.beneficiary_claim_ids.iter().map(String::as_str))?;
     }
     for l in &s.equity_lots {
         let known = lots.iter().any(|old| {
@@ -1009,6 +1026,7 @@ fn paid(
     credit(s, &a, q)
 }
 // Exact active-set Art. 93 equalization, followed by eligible fractional-only rounding.
+#[allow(clippy::type_complexity)]
 fn catch_up(
     s: &ReorgExecutionStateV12,
     ids: &[String],
@@ -1049,10 +1067,10 @@ fn catch_up(
         basis = v11_add(basis, row.1)?;
         receipts = v11_add(receipts, row.2)?;
         lambda = ExactRatio::new(v11_add(available, receipts)?, basis)?;
-        if let Some(next) = rows.get(i + 1) {
-            if v11_unsigned_cmp(lambda.numerator, lambda.denominator, next.2, next.1)?.is_gt() {
-                continue;
-            }
+        if let Some(next) = rows.get(i + 1)
+            && v11_unsigned_cmp(lambda.numerator, lambda.denominator, next.2, next.1)?.is_gt()
+        {
+            continue;
         }
         break;
     }
@@ -1571,19 +1589,28 @@ fn act(
                 )?
             };
             let substituted = sec.permitted_substitute.as_ref().is_some_and(|id| {
-                s.securities.iter().any(|x| {
-                    &x.security_id == id
-                        && x.perfected
-                        && !x.judicially_blocked
-                        && x.beneficiary_claim_ids == sec.beneficiary_claim_ids
-                        && x.posted_cash_fen - x.paid_cash_fen - x.released_cash_fen >= protection
-                })
+                id != security_id
+                    && !s.securities.iter().any(|x| {
+                        x.security_id != sec.security_id
+                            && x.permitted_substitute.as_deref() == Some(id.as_str())
+                    })
+                    && s.securities.iter().any(|x| {
+                        &x.security_id == id
+                            && x.perfected
+                            && !x.judicially_blocked
+                            && x.beneficiary_claim_ids == sec.beneficiary_claim_ids
+                            && x.posted_cash_fen
+                                .saturating_sub(x.paid_cash_fen)
+                                .saturating_sub(x.released_cash_fen)
+                                >= protection
+                    })
             });
             if a != &sec.provider
                 || !n.cash_open
                 || !n.securities_open
                 || !sec.release_consented
                 || sec.judicially_blocked
+                || sec.permitted_substitute.as_deref() == Some(sec.security_id.as_str())
                 || (!done && !substituted)
             {
                 return Err(inst_action("unprotected/closed security release"));
@@ -1779,8 +1806,6 @@ fn court(
                     .collect::<Vec<_>>();
                 let old_cash = v11_sum(old.iter().map(|o| o.cash_fen))?;
                 let new_cash = v11_sum(new.iter().map(|o| o.cash_fen))?;
-                let delayed =
-                    new.iter().map(|o| &o.due_at).max() > old.iter().map(|o| &o.due_at).max();
                 let old_credit = v11_sum(
                     s.equity_lots
                         .iter()
@@ -1793,7 +1818,127 @@ fn court(
                         .filter(|l| l.claim_id.as_ref() == Some(&c.claim_id))
                         .map(|l| l.satisfaction_credit_fen),
                 )?;
-                if (new_cash < old_cash || new_credit < old_credit || delayed)
+                let mut instants = old
+                    .iter()
+                    .map(|o| o.due_at.clone())
+                    .chain(new.iter().map(|o| o.due_at.clone()))
+                    .collect::<Vec<_>>();
+                instants.extend(
+                    s.equity_lots
+                        .iter()
+                        .filter(|l| l.claim_id.as_ref() == Some(&c.claim_id))
+                        .map(|l| l.registration_at.clone()),
+                );
+                instants.extend(
+                    m.equity_lots
+                        .iter()
+                        .filter(|l| l.claim_id.as_ref() == Some(&c.claim_id))
+                        .map(|l| l.registration_at.clone()),
+                );
+                instants.extend(
+                    s.equity_lots
+                        .iter()
+                        .filter(|l| l.claim_id.as_ref() == Some(&c.claim_id))
+                        .flat_map(|l| {
+                            [
+                                InstitutionalInstant {
+                                    date: l.locked_through,
+                                    phase: 0,
+                                    sequence: 0,
+                                },
+                                InstitutionalInstant {
+                                    date: l.transferable_from,
+                                    phase: 0,
+                                    sequence: 0,
+                                },
+                            ]
+                        }),
+                );
+                instants.extend(
+                    m.equity_lots
+                        .iter()
+                        .filter(|l| l.claim_id.as_ref() == Some(&c.claim_id))
+                        .flat_map(|l| {
+                            [
+                                InstitutionalInstant {
+                                    date: l.locked_through,
+                                    phase: 0,
+                                    sequence: 0,
+                                },
+                                InstitutionalInstant {
+                                    date: l.transferable_from,
+                                    phase: 0,
+                                    sequence: 0,
+                                },
+                            ]
+                        }),
+                );
+                instants.sort();
+                instants.dedup();
+                let cumulative_decrease = instants.iter().any(|instant| {
+                    let old_cash_at = old
+                        .iter()
+                        .filter(|o| &o.due_at <= instant)
+                        .try_fold(0u128, |sum, o| sum.checked_add(o.cash_fen));
+                    let new_cash_at = new
+                        .iter()
+                        .filter(|o| &o.due_at <= instant)
+                        .try_fold(0u128, |sum, o| sum.checked_add(o.cash_fen));
+                    let old_equity_at = s
+                        .equity_lots
+                        .iter()
+                        .filter(|l| {
+                            l.claim_id.as_ref() == Some(&c.claim_id)
+                                && &l.registration_at <= instant
+                        })
+                        .try_fold(0u128, |sum, l| sum.checked_add(l.satisfaction_credit_fen));
+                    let new_equity_at = s
+                        .equity_lots
+                        .iter()
+                        .filter(|l| {
+                            l.registered
+                                && l.claim_id.as_ref() == Some(&c.claim_id)
+                                && &l.registration_at <= instant
+                        })
+                        .chain(m.equity_lots.iter().filter(|l| {
+                            l.claim_id.as_ref() == Some(&c.claim_id)
+                                && &l.registration_at <= instant
+                        }))
+                        .try_fold(0u128, |sum, l| sum.checked_add(l.satisfaction_credit_fen));
+                    let old_transfer_at = s
+                        .equity_lots
+                        .iter()
+                        .filter(|l| {
+                            l.claim_id.as_ref() == Some(&c.claim_id)
+                                && l.transferable_from <= instant.date
+                        })
+                        .try_fold(0u128, |sum, l| sum.checked_add(l.satisfaction_credit_fen));
+                    let new_transfer_at = s
+                        .equity_lots
+                        .iter()
+                        .filter(|l| {
+                            l.registered
+                                && l.claim_id.as_ref() == Some(&c.claim_id)
+                                && l.transferable_from <= instant.date
+                        })
+                        .chain(m.equity_lots.iter().filter(|l| {
+                            l.claim_id.as_ref() == Some(&c.claim_id)
+                                && l.transferable_from <= instant.date
+                        }))
+                        .try_fold(0u128, |sum, l| sum.checked_add(l.satisfaction_credit_fen));
+                    match (old_cash_at, new_cash_at, old_equity_at, new_equity_at) {
+                        (Some(oc), Some(nc), Some(oe), Some(ne)) => {
+                            nc < oc
+                                || ne < oe
+                                || matches!(
+                                    (old_transfer_at, new_transfer_at),
+                                    (Some(ot), Some(nt)) if nt < ot
+                                )
+                        }
+                        _ => true,
+                    }
+                });
+                if (new_cash < old_cash || new_credit < old_credit || cumulative_decrease)
                     && !m.affected_classes.contains(&c.class)
                 {
                     return Err(invalid(
@@ -2135,14 +2280,50 @@ fn liquidate_with_recourse(
             }
             let mut ids = sec.beneficiary_claim_ids.clone();
             ids.sort();
-            for id in ids {
-                let q = cash.min(s.claims[claim_index(&s, &id)?].restorable_fen);
-                cash -= q;
-                paid(&mut s, &id, q, true)?;
-                s.securities[i].paid_cash_fen = v11_add(s.securities[i].paid_cash_fen, q)?;
-                let p = security_paid_fen.entry(id).or_default();
-                *p = v11_add(*p, q)?;
+            let demands = ids
+                .iter()
+                .map(|id| Ok((id.clone(), s.claims[claim_index(&s, id)?].restorable_fen)))
+                .collect::<Result<Vec<_>, CbPricingError>>()?;
+            let total = v11_sum(demands.iter().map(|(_, q)| *q))?;
+            let budget = cash.min(total);
+            let mut amounts = if total == 0 {
+                Vec::new()
+            } else {
+                demands
+                    .iter()
+                    .map(|(id, demand)| {
+                        Ok((
+                            id.clone(),
+                            ExactRatio::new(budget, total)?.times(&ExactRatio::integer(*demand))?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, CbPricingError>>()?
+            };
+            let used = v11_sum(
+                amounts
+                    .iter()
+                    .map(|(_, x)| x.floor())
+                    .collect::<Result<Vec<_>, CbPricingError>>()?,
+            )?;
+            let mut remaining = v11_sub(budget, used)?;
+            for (id, exact) in &mut amounts {
+                let mut amount = exact.floor()?;
+                if remaining > 0
+                    && exact.numerator % exact.denominator != 0
+                    && amount < s.claims[claim_index(&s, id)?].restorable_fen
+                {
+                    amount = v11_add(amount, 1)?;
+                    remaining -= 1;
+                }
+                paid(&mut s, id, amount, true)?;
+                s.securities[i].paid_cash_fen = v11_add(s.securities[i].paid_cash_fen, amount)?;
+                let p = security_paid_fen.entry(id.clone()).or_default();
+                *p = v11_add(*p, amount)?;
             }
+            if remaining != 0 {
+                return Err(invalid("security pari-passu fractional remainder"));
+            }
+            cash -= budget;
             s.cash.trusts.insert(sec.security_id.clone(), 0);
             if cash > 0 {
                 credit(&mut s, &sec.provider, cash)?;
@@ -2222,7 +2403,41 @@ fn liquidate_with_recourse(
         }
         let cash = *account(&mut s, &domain);
         *account(&mut s, &domain) = 0;
-        credit(&mut s, &cfg.base.proposer, cash)?;
+        let total_votes = v11_sum(cfg.base.old_equity_votes.values().map(|q| u128::from(*q)))?;
+        if cash > 0 && total_votes == 0 {
+            return Err(v11_tail("liquidation surplus lacks old-equity ownership"));
+        }
+        if cash > 0 {
+            let rows = cfg
+                .base
+                .old_equity_votes
+                .iter()
+                .map(|(actor, votes)| {
+                    Ok((
+                        actor.clone(),
+                        ExactRatio::new(u128::from(*votes), total_votes)?
+                            .times(&ExactRatio::integer(cash))?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, CbPricingError>>()?;
+            let mut amounts = rows
+                .iter()
+                .map(|(_, x)| x.floor())
+                .collect::<Result<Vec<_>, CbPricingError>>()?;
+            let mut rem = v11_sub(cash, v11_sum(amounts.iter().copied())?)?;
+            for ((_, exact), amount) in rows.iter().zip(amounts.iter_mut()) {
+                if rem > 0 && exact.numerator % exact.denominator != 0 {
+                    *amount = v11_add(*amount, 1)?;
+                    rem -= 1;
+                }
+            }
+            if rem != 0 {
+                return Err(invalid("liquidation surplus pro-rata residual"));
+            }
+            for ((actor, _), amount) in rows.into_iter().zip(amounts) {
+                credit(&mut s, &actor, amount)?;
+            }
+        }
         s.phase = ReorgExecutionPhaseV12::Liquidating;
         s.liquidation_complete = true;
     }

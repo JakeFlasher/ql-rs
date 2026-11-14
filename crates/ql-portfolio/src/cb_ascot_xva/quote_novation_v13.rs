@@ -263,9 +263,17 @@ pub fn implicit_convertible_quote_pullback<const N: usize>(
     }
     let j = DMatrix::from_fn(m, m, |i, j| r[i].gradient[j]);
     let row = (0..m)
-        .map(|i| (0..m).map(|c| j_value(&j, i, c)).fold(0.0_f64, f64::max))
+        .map(|i| {
+            (0..m)
+                .map(|c| {
+                    let x = j_value(&j, i, c);
+                    x * x
+                })
+                .sum::<f64>()
+                .sqrt()
+        })
         .collect::<Vec<_>>();
-    if row.contains(&0.0) {
+    if row.iter().any(|x| !x.is_finite() || *x == 0.0) {
         return Err(netting_input("singular quote calibration"));
     }
     let column = (0..m)
@@ -295,7 +303,7 @@ pub fn implicit_convertible_quote_pullback<const N: usize>(
     let mut error = r
         .iter()
         .enumerate()
-        .map(|(i, r)| r.value.abs() / row[i].max(1.0))
+        .map(|(i, r)| r.value.abs() / row[i])
         .fold(0.0_f64, f64::max);
     if error > 1e-10 {
         return Err(netting_input("quote calibration is not a root"));
@@ -313,6 +321,16 @@ pub fn implicit_convertible_quote_pullback<const N: usize>(
         }
         Ok(x)
     };
+    // A small residual can still be a material displacement when the system
+    // is stiff.  Check the actual Newton correction in kappa units instead of
+    // comparing an unscaled residual to an absolute constant.  Because the
+    // same row scaling is applied to `rhs` and `J`, multiplying any residual
+    // equation by 2^k leaves this correction unchanged.
+    let correction = solve(DVector::from_iterator(m, r.iter().map(|x| x.value)))?;
+    let max_newton_step = correction.iter().map(|x| x.abs()).fold(0.0, f64::max);
+    if !max_newton_step.is_finite() || max_newton_step > 1e-10 {
+        return Err(netting_input("quote calibration is not a root"));
+    }
     let mut map = kappa
         .iter()
         .map(|&v| ConvertibleQuoteJet::zero(v, n))
@@ -1242,6 +1260,54 @@ impl ConvertibleQuoteNovationReport {
                 other.legs, other.novations, other.hedges, other.pullbacks, other.winner
             )
     }
+
+    /// Reconstruct inventory and cash from the canonical mixed-radix winner
+    /// indices.  The displayed winner payload is not an independent source of
+    /// truth for settlement, execution fees or remaining face.
+    pub fn validate_against_grid<const F: usize>(
+        &self,
+        grid: &PreparedConvertibleQuoteNovationGrid<'_, F>,
+    ) -> Result<(), AscotXvaError> {
+        self.validate()?;
+        let Some(winner) = &self.winner else {
+            return Ok(());
+        };
+        if winner.rank >= grid.budget || winner.indices.len() != grid.radices.len() {
+            return Err(netting_input("quote winner decision index out of range"));
+        }
+        let finance = grid.finance(&winner.indices);
+        let hedge_fees = grid
+            .hedges
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                h.hedge
+                    .execution
+                    .at(h.quantities[winner.indices[grid.outer_count() + i]])
+            })
+            .sum::<f64>();
+        if winner.settlement_cash.to_bits() != finance.cash.to_bits()
+            || winner.compressed_gross.to_bits() != finance.compressed.to_bits()
+            || winner.novated_gross.to_bits() != finance.novated.to_bits()
+            || winner.execution_fees.to_bits() != (finance.fees + hedge_fees).to_bits()
+        {
+            return Err(netting_input(
+                "quote winner cash/inventory reconstruction mismatch",
+            ));
+        }
+        for (i, set) in winner.sets.iter().enumerate() {
+            let expected = &finance.remaining[i % finance.remaining.len()];
+            if set
+                .remaining_face
+                .iter()
+                .zip(expected)
+                .any(|(a, b)| a.to_bits() != b.to_bits())
+            {
+                return Err(netting_input("quote remaining face is not canonical"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -1998,6 +2064,10 @@ fn solve_quote_grid<const F: usize>(
     search
         .report
         .validate()
+        .map_err(|e| QuoteSearch::<F>::error(0, None, None, e))?;
+    search
+        .report
+        .validate_against_grid(g)
         .map_err(|e| QuoteSearch::<F>::error(0, None, None, e))?;
     Ok(search.report)
 }

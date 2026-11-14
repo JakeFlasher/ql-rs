@@ -171,6 +171,8 @@ pub enum CreditError {
     InvalidInput,
     #[error("credit bootstrap solver failed: {0}")]
     Solver(String),
+    #[error("CDS risky annuity is zero")]
+    ZeroRiskyAnnuity,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -342,81 +344,139 @@ fn interval_terms_from_values<T: Real>(
 
 pub struct IsdaCdsEngine;
 impl IsdaCdsEngine {
-    pub fn price<T: Real>(
+    /// Checked CDS valuation.  The legacy [`price`](Self::price) adapter below
+    /// retains its infallible DTO API, while callers that need to distinguish a
+    /// zero-annuity contract can use this typed entry point.
+    pub fn try_price<T: Real>(
         cds: &CreditDefaultSwap,
         discount: &impl YieldTermStructure<T>,
         credit: &SurvivalProbabilityCurve<T>,
-    ) -> CdsValuation<T> {
-        // Accumulate normalized legs first and apply notional exactly once at
-        // the end.  This avoids magnifying cancellation round-off by a large
-        // notional during every coupon operation.
-        let mut protection_unit = T::zero();
-        let mut aod_unit = T::zero();
-        let mut premium_unit = T::zero();
+    ) -> Result<CdsValuation<T>, CreditError> {
+        if !cds.notional.is_finite()
+            || cds.notional <= 0.0
+            || !cds.running_spread.is_finite()
+            || !cds.recovery_rate.is_finite()
+            || !(0.0..1.0).contains(&cds.recovery_rate)
+            || cds
+                .payment_times
+                .iter()
+                .any(|t| !t.is_finite() || *t <= 0.0)
+            || cds.payment_times.windows(2).any(|w| w[1] <= w[0])
+            || cds.accrual_fractions.len() > cds.payment_times.len()
+            || cds
+                .accrual_fractions
+                .iter()
+                .any(|a| !a.is_finite() || *a < 0.0)
+        {
+            return Err(CreditError::InvalidInput);
+        }
+        // Build one deterministic mesh per coupon.  The discount curve may
+        // have interior slope knots that are not credit pillars; omitting them
+        // integrates the wrong forward rate.  Coupon endpoints remain the
+        // contractual payment dates and are not manufactured by this union.
+        let mut integration_knots = discount
+            .integration_knots()
+            .iter()
+            .copied()
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .collect::<Vec<_>>();
+        integration_knots.extend(
+            credit
+                .pillar_times
+                .iter()
+                .copied()
+                .filter(|x| x.is_finite() && *x > 0.0),
+        );
+        integration_knots.sort_by(f64::total_cmp);
+        integration_knots.dedup_by(|a, b| a.to_bits() == b.to_bits());
+
+        let mut unit_protection = T::zero();
+        let mut unit_aod = T::zero();
+        let mut unit_premium = T::zero();
         let mut prev = 0.0;
-        let mut p0 = discount.discount_factor(0.0);
-        let mut q0 = T::one();
-        let mut pillar_idx = 0usize;
-        let n_pillars = credit.pillar_times.len().min(credit.hazard_rates.len());
         let one_minus_rec = T::from_f64(1.0 - cds.recovery_rate);
         for (j, &end) in cds.payment_times.iter().enumerate() {
             let alpha = cds.accrual_fractions.get(j).copied().unwrap_or(end - prev);
             let period_len = (end - prev).max(1e-12);
             let accrual_scale = alpha / period_len;
-            let spread_scale = T::from_f64(cds.running_spread * accrual_scale);
-            while pillar_idx < n_pillars && credit.pillar_times[pillar_idx] <= prev {
-                pillar_idx += 1;
-            }
-            let mut a = prev;
-            while a < end {
-                let segment = pillar_idx.min(n_pillars.saturating_sub(1));
-                let next_pillar = credit
-                    .pillar_times
-                    .get(pillar_idx)
-                    .copied()
-                    .filter(|_| n_pillars > 0);
-                let b = next_pillar.filter(|&x| x < end).unwrap_or(end);
-                let hh = credit
-                    .hazard_rates
-                    .get(segment)
-                    .copied()
-                    .unwrap_or_else(T::zero)
-                    * (b - a);
-                let q1 = q0 * (-hh).exp();
-                let p1 = discount.discount_factor(b);
-                let (pr, ao) = interval_terms_from_values(p0, p1, q0, q1, hh, a, b, prev);
-                protection_unit += one_minus_rec * pr;
-                aod_unit += spread_scale * ao;
-                p0 = p1;
-                q0 = q1;
-                a = b;
-                if next_pillar == Some(b) {
-                    pillar_idx += 1;
+            let mut mesh = integration_knots
+                .iter()
+                .copied()
+                .filter(|x| *x > prev && *x < end)
+                .collect::<Vec<_>>();
+            mesh.push(end);
+            mesh.sort_by(f64::total_cmp);
+            mesh.dedup_by(|a, b| a.to_bits() == b.to_bits());
+            let mut left = prev;
+            for right in mesh {
+                if right <= left {
+                    continue;
                 }
+                let q0 = credit.survival_probability(left);
+                let q1 = credit.survival_probability(right);
+                let p0 = discount.discount_factor(left);
+                let p1 = discount.discount_factor(right);
+                let mid = left + 0.5 * (right - left);
+                let hazard = credit.hazard_rate(mid);
+                let hh = hazard * T::from_f64(right - left);
+                let (pr, ao) = interval_terms_from_values(p0, p1, q0, q1, hh, left, right, prev);
+                unit_protection += one_minus_rec * pr;
+                unit_aod += T::from_f64(accrual_scale) * ao;
+                left = right;
             }
-            premium_unit += T::from_f64(cds.running_spread * alpha) * p0 * q0;
+            let payment = discount.discount_factor(end) * credit.survival_probability(end);
+            unit_premium += T::from_f64(alpha) * payment;
             prev = end;
         }
+        let unit_risky_annuity = unit_premium + unit_aod;
+        if !unit_risky_annuity.val().is_finite() || unit_risky_annuity.val() == 0.0 {
+            return Err(CreditError::ZeroRiskyAnnuity);
+        }
         let notional = T::from_f64(cds.notional);
-        let protection = notional * protection_unit;
-        let aod = notional * aod_unit;
-        let premium = notional * premium_unit;
-        let risky_annuity =
-            (premium + aod) / T::from_f64(cds.notional * cds.running_spread.max(1e-16));
-        let fair_spread = protection / T::from_f64(cds.notional) / risky_annuity;
+        let spread = T::from_f64(cds.running_spread);
+        let protection = notional * unit_protection;
+        let premium = notional * spread * unit_premium;
+        let aod = notional * spread * unit_aod;
+        let fair_spread = unit_protection / unit_risky_annuity;
         let net = protection - premium - aod;
         let npv = if cds.side == ProtectionSide::Buyer {
             net
         } else {
             -net
         };
-        CdsValuation {
+        Ok(CdsValuation {
             protection_leg_npv: protection,
             premium_leg_npv: premium,
             accrual_on_default_npv: aod,
-            risky_annuity,
+            risky_annuity: unit_risky_annuity,
             npv,
             fair_spread,
+        })
+    }
+
+    pub fn price<T: Real>(
+        cds: &CreditDefaultSwap,
+        discount: &impl YieldTermStructure<T>,
+        credit: &SurvivalProbabilityCurve<T>,
+    ) -> CdsValuation<T> {
+        match Self::try_price(cds, discount, credit) {
+            Ok(value) => value,
+            Err(CreditError::ZeroRiskyAnnuity) => CdsValuation {
+                protection_leg_npv: T::zero(),
+                premium_leg_npv: T::zero(),
+                accrual_on_default_npv: T::zero(),
+                risky_annuity: T::zero(),
+                npv: T::zero(),
+                fair_spread: T::from_f64(f64::NAN),
+            },
+            Err(_) => CdsValuation {
+                protection_leg_npv: T::from_f64(f64::NAN),
+                premium_leg_npv: T::from_f64(f64::NAN),
+                accrual_on_default_npv: T::from_f64(f64::NAN),
+                risky_annuity: T::from_f64(f64::NAN),
+                npv: T::from_f64(f64::NAN),
+                fair_spread: T::from_f64(f64::NAN),
+            },
         }
     }
 }

@@ -1531,6 +1531,7 @@ impl ConvertibleCompressionHedgeReport {
     }
 }
 
+#[allow(clippy::collapsible_if)]
 pub fn prepare_convertible_compression_and_hedge_grid<'a, const F: usize>(
     scenes: &'a [ConvertibleCompressionHedgeScenario<'a, F>],
     request: &ConvertibleCompressionHedgeRequest<'_>,
@@ -2042,7 +2043,7 @@ mod tests {
             for j in 0..d[a] {
                 out = out * (e[a] - j) as f64;
             }
-            out = out * power(q[a], e[a] - d[a]);
+            out *= power(q[a], e[a] - d[a]);
         }
         out
     }

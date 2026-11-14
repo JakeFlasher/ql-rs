@@ -1752,7 +1752,7 @@ fn dividend_adjustments(
         .iter()
         .filter_map(|dividend| {
             let dividend_time = (dividend.date - contract.valuation_date) as f64 / 365.0;
-            (dividend_time > 0.0).then(|| (dividend_time, dividend.amount))
+            (dividend_time > 0.0).then_some((dividend_time, dividend.amount))
         })
         .collect::<Vec<_>>();
     let mut result = Vec::with_capacity(times.len());
@@ -3203,13 +3203,13 @@ impl LatticeResetLayers {
             let mut v = crate::pide::root_reset_anchor(c);
             v.state.reset_active = false;
             for event in &mut v.event_book.events {
-                if let Some(j) = resets.iter().position(|id| *id == event.source_id) {
-                    if let EventKind::Reset { price, trigger, .. } = &mut event.kind {
-                        if mask & (1 << j) == 0 {
-                            *price = 0.0;
-                        }
-                        *trigger = None;
+                if let Some(j) = resets.iter().position(|id| *id == event.source_id)
+                    && let EventKind::Reset { price, trigger, .. } = &mut event.kind
+                {
+                    if mask & (1 << j) == 0 {
+                        *price = 0.0;
                     }
+                    *trigger = None;
                 }
             }
             variants.push(crate::pide::root_reset_anchor(&v));
@@ -3454,17 +3454,17 @@ fn persistent_event_lattice(
                     };
                     let mut executed = mask;
                     for e in events {
-                        if let Some(bit) = layers.resets.iter().position(|id| *id == e.source_id) {
-                            if layers.active(
+                        if let Some(bit) = layers.resets.iter().position(|id| *id == e.source_id)
+                            && layers.active(
                                 c,
                                 observed,
                                 e,
                                 stock,
                                 observation_strike,
                                 cfg.future_trigger_mode,
-                            )? {
-                                executed |= 1 << bit;
-                            }
+                            )?
+                        {
+                            executed |= 1 << bit;
                         }
                     }
                     let (strike, ratio) = layers.terms(executed, legal_date, false);

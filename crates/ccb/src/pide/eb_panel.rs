@@ -58,6 +58,7 @@ impl EbPledgeCloseoutTerms {
         Ok(())
     }
 }
+#[allow(clippy::too_many_arguments)]
 pub fn price_eb_two_name_pledged_delivery_with_tangents(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -256,7 +257,7 @@ pub(crate) fn anchor_price(
             let a = rate + h;
             value = value * (-a * dt).exp() + h * recovery * annuity(a, dt);
         } else {
-            value = value * (-h * dt).exp();
+            value *= (-h * dt).exp();
         }
     }
     Ok(empty_report(value, value, risk.parameters))

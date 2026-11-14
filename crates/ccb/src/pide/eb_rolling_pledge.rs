@@ -357,6 +357,25 @@ impl PledgeContext<'_> {
         partition.sort_by(|a, b| self.compare(*a, *b, lane));
         // Do not deduplicate coincident cuts: a zero-primal-width
         // interval can carry the entire splitting directional jet.
+        let boundary_tie = cuts.iter().any(|cut| {
+            let tolerance = 1e-12 * (1.0 + cut.val.abs());
+            (cut.val - a.val).abs() <= tolerance
+                || (cut.val - b.val).abs() <= tolerance
+                || (cut.val - spot).abs() <= tolerance
+        });
+        if partition.len() == 2 && !boundary_tie {
+            let mid = (partition[0] + partition[1]) * 0.5;
+            let (dest, g2, liquidate) = self.route(
+                e, mask, history, g, state, date, mid, strike, principal, factor, notice, lane,
+            )?;
+            if !liquidate {
+                let i = (g2 * 4 + state) * n + j;
+                // Uniform deterministic history/level transitions are exact
+                // pullbacks; do not apply the three-point cell average across
+                // a kink in the destination grid.
+                return Ok((old.0[dest][i], old.1[dest][i]));
+            }
+        }
         let mut value = jc(0.0);
         let mut cash = jc(0.0);
         let mut mass = jc(0.0);
@@ -436,6 +455,18 @@ impl PledgeContext<'_> {
             self.rolling.status(date),
             crate::state::ObservationStatus::Traded | crate::state::ObservationStatus::LimitHit
         );
+        // A history/collateral projection is an event map.  Dates without a
+        // traded observation, reset, or maintenance observation must be the
+        // identity; smoothing such a date changes values at payoff kinks.
+        let reset_event = e
+            .contract
+            .events_on(date)
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::Reset { .. }));
+        let maintenance_event = self.terms.observation_dates.contains(&date);
+        if !(session && traded) && !reset_event && !maintenance_event {
+            return Ok(old.clone());
+        }
         let mut result = old.clone();
         let layout = Layout {
             histories: e.legal.count,

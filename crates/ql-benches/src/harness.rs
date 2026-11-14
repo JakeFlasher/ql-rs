@@ -227,7 +227,6 @@ pub fn publish_benchmarks(rows: &[ComparisonRow], write: bool) -> Result<(), Str
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

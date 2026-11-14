@@ -167,6 +167,7 @@ pub(crate) struct Model<'a, const N: usize = 5> {
     smile: Option<Smile<N>>,
     pub seeds: Option<[[f64; N]; 6]>,
     pub kink: std::cell::Cell<bool>,
+    #[allow(clippy::type_complexity)]
     pub delivery: Option<(&'a [f64], &'a [Jet<N>], &'a [Jet<N>], f64)>,
 }
 
@@ -387,6 +388,7 @@ impl<'a, const N: usize> Model<'a, N> {
             self.sigma(spot),
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn activation(
         &self,
         trigger: Option<&crate::contract::TriggerRule>,

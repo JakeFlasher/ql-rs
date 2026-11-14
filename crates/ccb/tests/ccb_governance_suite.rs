@@ -1,4 +1,5 @@
 use ccb::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn d(day: u8) -> Date {
     Date::from_ymd(2024, 1, day).unwrap()
@@ -316,7 +317,7 @@ fn exact_two_of_three_joint_history_matches_exhaustive_three_and_four_steps() {
                 result.cash_bond_component + result.equity_component,
                 1e-13,
             );
-            assert!(result.joint_state_count >= steps as usize + 1);
+            assert!(result.joint_state_count > steps as usize);
         }
     }
 }
@@ -929,6 +930,7 @@ fn dividend_coupon_stamp_commission_and_calendar_funding_accounting() {
 
 // Independent finite policy enumeration with signed total holdings. For this
 // fee-free two-step test all inventories are integral and cash is path-exact.
+#[allow(clippy::too_many_arguments)]
 fn exhaustive_hedge(
     t: usize,
     spot: f64,
@@ -1765,7 +1767,7 @@ fn policy_tape(config: &T0T1PolicyConfig, path: usize) -> (Vec<CbHedgeSessionBar
     let mut tape = Vec::new();
     let mut node = 0_i32;
     let mut probability = 1.0;
-    for step in 0..=steps {
+    for (step, node_inputs) in config.node_inputs.iter().take(steps + 1).enumerate() {
         if step > 0 && jump != 0.0 {
             if path & (1 << (step - 1)) == 0 {
                 node -= 1;
@@ -1789,7 +1791,7 @@ fn policy_tape(config: &T0T1PolicyConfig, path: usize) -> (Vec<CbHedgeSessionBar
                 } else {
                     (jump * f64::from(node)).exp()
                 },
-            node: config.node_inputs[step][index],
+            node: node_inputs[index],
         });
     }
     (tape, probability)
@@ -1885,9 +1887,9 @@ fn policy_zero_proxy_reduces_to_legacy_and_all_key_coordinates_are_preserved() {
         ][coordinate] = 1.0;
         let next = T0T1PolicyStateKey::new(0, 0, &state).unwrap();
         assert_ne!(next, key);
-        for i in 0..7 {
+        for (i, bits) in next.inventory_bits.iter().enumerate() {
             assert_eq!(
-                next.inventory_bits[i],
+                *bits,
                 if i == coordinate {
                     1.0_f64.to_bits()
                 } else {
@@ -1988,6 +1990,402 @@ fn policy_exhaustive_replay_matches_all_three_bellman_objectives_and_is_causal()
     assert!(
         replay_cb_t0_t1_optimal_policy(&solved, &lookahead, T0T1ReplayMode::OnGridExact).is_err()
     );
+}
+
+fn mna_at(date: Date) -> InstitutionalInstant {
+    InstitutionalInstant {
+        date,
+        phase: 0,
+        sequence: 0,
+    }
+}
+
+fn mna_fixture(
+    kind: MnaCbAssetKindV13,
+    quantity: u64,
+    audit: bool,
+    unrelated: bool,
+) -> MnaCbConfigV13 {
+    let entity = ActorIdV11("entity".into());
+    let board = ActorIdV11("board".into());
+    let vendor = ActorIdV11("vendor".into());
+    let decision = ActorIdV11("decision".into());
+    let lender = ActorIdV11("lender".into());
+    let gift_owners = ["a", "b", "c"]
+        .into_iter()
+        .map(|id| (ActorIdV11(id.into()), if id == "a" { 2 } else { 1 }))
+        .collect();
+    let basis = u128::from(quantity);
+    let consideration = MnaCbConsiderationV13 {
+        lineage_id: "line".into(),
+        target_asset_id: "target".into(),
+        vendor_id: "v".into(),
+        target_stake: ExactRatio::integer(1),
+        agreed_fen: ExactRatio::integer(basis),
+        bond_units: if kind == MnaCbAssetKindV13::Bond {
+            quantity
+        } else {
+            0
+        },
+        bond_issue_credit_fen: ExactRatio::integer(if kind == MnaCbAssetKindV13::Bond {
+            1
+        } else {
+            0
+        }),
+        principal_per_unit_fen: ExactRatio::integer(100),
+        shares: if kind == MnaCbAssetKindV13::Bond {
+            0
+        } else {
+            quantity
+        },
+        share_issue_credit_fen: ExactRatio::integer(if kind == MnaCbAssetKindV13::Bond {
+            0
+        } else {
+            1
+        }),
+        cash_fen: 0,
+    };
+    let mut opening_lots = vec![MnaCbLotV13 {
+        lot_id: "eligible".into(),
+        lineage_id: Some("line".into()),
+        kind,
+        quantity,
+        registered_owner: vendor.clone(),
+        beneficial_owner: vendor.clone(),
+        basis_fen: ExactRatio::integer(basis),
+        tiers: BTreeSet::from(["tier".into()]),
+        registered_at: mna_at(Date::from_ymd(2024, 1, 2).unwrap()),
+        pledge_id: None,
+        judicially_blocked: false,
+    }];
+    if kind == MnaCbAssetKindV13::Bond {
+        opening_lots.push(MnaCbLotV13 {
+            lot_id: "treasury".into(),
+            lineage_id: None,
+            kind: MnaCbAssetKindV13::TreasuryShare,
+            quantity: quantity.max(1),
+            registered_owner: entity.clone(),
+            beneficial_owner: entity.clone(),
+            basis_fen: ExactRatio::integer(0),
+            tiers: BTreeSet::new(),
+            registered_at: mna_at(Date::from_ymd(2024, 1, 2).unwrap()),
+            pledge_id: None,
+            judicially_blocked: false,
+        });
+    }
+    if unrelated {
+        opening_lots.push(MnaCbLotV13 {
+            lot_id: "unrelated".into(),
+            lineage_id: None,
+            kind: MnaCbAssetKindV13::Bond,
+            quantity: 100,
+            registered_owner: vendor.clone(),
+            beneficial_owner: vendor.clone(),
+            basis_fen: ExactRatio::integer(0),
+            tiers: BTreeSet::new(),
+            registered_at: mna_at(Date::from_ymd(2024, 1, 2).unwrap()),
+            pledge_id: None,
+            judicially_blocked: true,
+        });
+    }
+    let vendors = vec![MnaCbVendorTermsV13 {
+        vendor_id: "v".into(),
+        issue_end: mna_at(Date::from_ymd(2024, 1, 1).unwrap()),
+        asset_owned_from: Date::from_ymd(2020, 1, 1).unwrap(),
+        lock_class: MnaCbLockClassV13::Ordinary,
+        maturity: Date::from_ymd(2025, 12, 31).unwrap(),
+        commitment_end: Date::from_ymd(2024, 12, 31).unwrap(),
+        cumulative_targets: vec![ExactValueV11::new(1, 1).unwrap()],
+        total_commitment: ExactRatio::integer(1),
+        weights: vec![ExactRatio::integer(1)],
+        cap_fen: ExactRatio::integer(basis),
+        profit_basis_id: "profit".into(),
+        priority: vec![MnaCbAssetKindV13::Share, MnaCbAssetKindV13::Bond],
+    }];
+    let audits = if audit {
+        vec![MnaCbAuditV13 {
+            audit_id: "audit".into(),
+            vendor_id: "v".into(),
+            period: 0,
+            period_end: Date::from_ymd(2024, 1, 2).unwrap(),
+            effective_at: mna_at(Date::from_ymd(2024, 1, 2).unwrap()),
+            cumulative_actual: ExactValueV11::new(0, 1).unwrap(),
+            report_id: "report".into(),
+            basis_id: "profit".into(),
+        }]
+    } else {
+        vec![]
+    };
+    MnaCbConfigV13 {
+        regime: MnaCbRegimeV13::AssetPurchaseCsrc2023,
+        venue: Venue::Sse,
+        rule_date: Date::from_ymd(2023, 11, 14).unwrap(),
+        registration_at: mna_at(Date::from_ymd(2024, 1, 2).unwrap()),
+        calendar: ChinaExchangeCalendar::sse_2024().unwrap(),
+        roles: MnaCbRolesV13 {
+            acquirer: entity.clone(),
+            board,
+            vendors: BTreeMap::from([("v".into(), vendor.clone())]),
+            lenders: BTreeMap::from([("l".into(), lender.clone())]),
+            batch_decision_actor: decision,
+            eligible_gift_weights: gift_owners,
+            recused: BTreeSet::from([vendor]),
+        },
+        consideration: vec![consideration],
+        vendors,
+        audits,
+        impairments: vec![],
+        tiers: vec![MnaCbUnlockTierV13 {
+            vendor_id: "v".into(),
+            tier_id: "tier".into(),
+            original_fraction: ExactRatio::integer(1),
+            statutory_not_before: Date::from_ymd(2025, 1, 2).unwrap(),
+            required_audits: if audit { vec!["audit".into()] } else { vec![] },
+            required_batches: if audit {
+                vec!["v:audit".into()]
+            } else {
+                vec![]
+            },
+            conditions: BTreeSet::new(),
+            registry_release_at: mna_at(Date::from_ymd(2025, 1, 2).unwrap()),
+        }],
+        ratchets: vec![],
+        pledges: vec![],
+        opening_lots,
+        opening_cash: [
+            entity,
+            ActorIdV11("board".into()),
+            ActorIdV11("vendor".into()),
+            ActorIdV11("decision".into()),
+            lender,
+            ActorIdV11("a".into()),
+            ActorIdV11("b".into()),
+            ActorIdV11("c".into()),
+        ]
+        .into_iter()
+        .map(|actor| (actor, 1_000))
+        .collect(),
+        opening_strike_fen: ExactRatio::integer(100),
+        price_tick_fen: ExactRatio::integer(1),
+        buyback_total_fen: 0,
+        cash_rounding: MnaCbCashRoundingV13::Exact,
+        transfers: BTreeMap::new(),
+        max_histories: 1000,
+        max_actions_per_stage: 8,
+        max_depth: 16,
+    }
+}
+
+fn mna_node(at: InstitutionalInstant, audit: bool) -> MnaCbNodeV13 {
+    MnaCbNodeV13 {
+        at,
+        cash_open: true,
+        securities_open: true,
+        audit_ids: if audit { vec!["audit".into()] } else { vec![] },
+        impairment_ids: vec![],
+        conditions: BTreeSet::new(),
+        transfer_ids: BTreeSet::new(),
+        stages: vec![],
+        successors: vec![],
+        entity_noncash_value_fen: ExactRatio::integer(0),
+    }
+}
+
+#[test]
+fn w14_r2_f01_convert_and_treasury_window_boundaries() {
+    let c = mna_fixture(MnaCbAssetKindV13::Bond, 1, false, false);
+    let s = initialize_mna_cb_compensation_state_v13(&c).unwrap();
+    let before = mna_node(mna_at(Date::from_ymd(2024, 6, 30).unwrap()), false);
+    let after = mna_node(mna_at(Date::from_ymd(2026, 1, 1).unwrap()), false);
+    let inside = mna_node(mna_at(Date::from_ymd(2024, 7, 2).unwrap()), false);
+    for n in [&before, &after] {
+        assert!(
+            advance_mna_cb_compensation_state_v13(
+                &c,
+                &s,
+                n,
+                &[(
+                    ActorIdV11("vendor".into()),
+                    MnaCbActionV13::Convert {
+                        lot_id: "eligible".into(),
+                        units: 1,
+                        new_lot_id: "converted".into(),
+                    },
+                )]
+            )
+            .is_err()
+        );
+        assert!(
+            advance_mna_cb_compensation_state_v13(
+                &c,
+                &s,
+                n,
+                &[(
+                    ActorIdV11("vendor".into()),
+                    MnaCbActionV13::ConvertFromTreasury {
+                        lot_id: "eligible".into(),
+                        units: 1,
+                        new_lot_id: "converted-treasury".into(),
+                        treasury_lot_id: "treasury".into(),
+                    },
+                )]
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        advance_mna_cb_compensation_state_v13(
+            &c,
+            &s,
+            &inside,
+            &[(
+                ActorIdV11("vendor".into()),
+                MnaCbActionV13::Convert {
+                    lot_id: "eligible".into(),
+                    units: 1,
+                    new_lot_id: "converted".into(),
+                },
+            )]
+        )
+        .is_ok()
+    );
+    assert!(
+        advance_mna_cb_compensation_state_v13(
+            &c,
+            &s,
+            &inside,
+            &[(
+                ActorIdV11("vendor".into()),
+                MnaCbActionV13::ConvertFromTreasury {
+                    lot_id: "eligible".into(),
+                    units: 1,
+                    new_lot_id: "converted-treasury".into(),
+                    treasury_lot_id: "treasury".into(),
+                },
+            )]
+        )
+        .is_ok()
+    );
+    let mut ordinary = spec(1);
+    ordinary.conversion.window_end = ordinary.maturity_date.add_months(1, false);
+    assert!(ordinary.validate().is_err());
+}
+#[test]
+fn w14_r2_f02_unrelated_vendor_lot_does_not_block_tender() {
+    let c = mna_fixture(MnaCbAssetKindV13::Share, 1, true, true);
+    let s = initialize_mna_cb_compensation_state_v13(&c).unwrap();
+    let t = advance_mna_cb_compensation_state_v13(
+        &c,
+        &s,
+        &mna_node(mna_at(Date::from_ymd(2024, 1, 2).unwrap()), true),
+        &[(
+            ActorIdV11("vendor".into()),
+            MnaCbActionV13::TenderLots {
+                batch_id: "v:audit".into(),
+                lots: vec![("eligible".into(), 1)],
+            },
+        )],
+    )
+    .unwrap();
+    assert_eq!(t.state.batches["v:audit"].reserved["eligible"], 1);
+    assert!(
+        advance_mna_cb_compensation_state_v13(
+            &c,
+            &s,
+            &mna_node(mna_at(Date::from_ymd(2024, 1, 2).unwrap()), true),
+            &[(
+                ActorIdV11("vendor".into()),
+                MnaCbActionV13::TenderLots {
+                    batch_id: "v:audit".into(),
+                    lots: vec![("eligible".into(), 2)],
+                },
+            )],
+        )
+        .is_err()
+    );
+}
+#[test]
+fn w14_r2_f07_mna_gift_quota_remainder() {
+    let c = mna_fixture(MnaCbAssetKindV13::Share, 4, true, false);
+    let s = initialize_mna_cb_compensation_state_v13(&c).unwrap();
+    let t = advance_mna_cb_compensation_state_v13(
+        &c,
+        &s,
+        &mna_node(mna_at(Date::from_ymd(2024, 1, 2).unwrap()), true),
+        &[
+            (
+                ActorIdV11("vendor".into()),
+                MnaCbActionV13::TenderLots {
+                    batch_id: "v:audit".into(),
+                    lots: vec![("eligible".into(), 2)],
+                },
+            ),
+            (
+                ActorIdV11("decision".into()),
+                MnaCbActionV13::Vote {
+                    batch_id: "v:audit".into(),
+                    approve: false,
+                },
+            ),
+            (
+                ActorIdV11("decision".into()),
+                MnaCbActionV13::ExecuteBatch {
+                    batch_id: "v:audit".into(),
+                    mode: MnaCbCompensationModeV13::GratisEligibleShareTransfer,
+                },
+            ),
+        ],
+    )
+    .unwrap();
+    let qty = |owner: &str| {
+        t.state
+            .lots
+            .iter()
+            .find(|lot| lot.lot_id == format!("gift:v:audit:eligible:{owner}"))
+            .map_or(0, |lot| lot.quantity)
+    };
+    assert_eq!((qty("a"), qty("b"), qty("c")), (1, 1, 0));
+}
+#[test]
+fn w14_r2_f11_two_loan_compulsory_buyin_restricted_proceeds() {
+    let mut c = w10_cb_config();
+    c.initial.holders[0].cash.free_cash_fen = 100;
+    c.initial.holders[0].cash.restricted_short_proceeds_fen = 540;
+    c.initial.holders[0].loans = vec![
+        CbStockLoanV10 {
+            lot_id: "due".into(),
+            lender_source: CbLenderSource::BrokerInventory,
+            shares_due: ExactRatio::integer(1),
+            open_date: d(6),
+            earliest_return_date: d(7),
+            maturity_date: d(20),
+            recall_deadline: Some(d(8)),
+            annual_fee_bps: 0,
+            restricted_proceeds_fen: 40,
+            margin_collateral_fen: 0,
+        },
+        CbStockLoanV10 {
+            lot_id: "not-due".into(),
+            lender_source: CbLenderSource::BrokerInventory,
+            shares_due: ExactRatio::integer(1),
+            open_date: d(6),
+            earliest_return_date: d(7),
+            maturity_date: d(20),
+            recall_deadline: None,
+            annual_fee_bps: 0,
+            restricted_proceeds_fen: 500,
+            margin_collateral_fen: 0,
+        },
+    ];
+    let mut n = w10_cb_node(8);
+    n.execution.stock_bid_fen = 40;
+    n.execution.stock_ask_fen = 40;
+    let contract = resolve(spec(1));
+    let t = advance_cb_multi_block_lending_state(&contract, &c, &c.initial, &n, &[]).unwrap();
+    assert_eq!(t.state.holders[0].cash.restricted_short_proceeds_fen, 500);
+    assert_eq!(t.state.holders[0].loans.len(), 1);
+    assert_eq!(t.state.holders[0].loans[0].lot_id, "not-due");
+    assert_eq!(t.state.holders[0].loans[0].restricted_proceeds_fen, 500);
 }
 
 #[test]
@@ -6143,7 +6541,7 @@ fn w11_reset_floor_and_upward_meeting() {
             &cfg,
             &cfg.initial,
             &w10_cb_node(8),
-            &[vote.clone()]
+            std::slice::from_ref(&vote)
         )
         .is_err()
     );

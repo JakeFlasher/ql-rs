@@ -312,6 +312,28 @@ fn vendor<'a>(c: &'a MnaCbConfigV13, id: &str) -> Result<&'a MnaCbVendorTermsV13
         .find(|v| v.vendor_id == id)
         .ok_or_else(|| invalid("unknown M&A vendor"))
 }
+
+fn vendor_consideration_lot_eligible(
+    c: &MnaCbConfigV13,
+    s: &MnaCbStateV13,
+    terms: &MnaCbVendorTermsV13,
+    lot: &MnaCbLotV13,
+    owner: &ActorIdV11,
+    at: &InstitutionalInstant,
+) -> bool {
+    lot.quantity > 0
+        && lot.beneficial_owner == *owner
+        && lot.registered_at <= *at
+        && !lot.judicially_blocked
+        && lot.pledge_id.is_none()
+        && !s
+            .batches
+            .values()
+            .any(|b| b.reserved.contains_key(&lot.lot_id))
+        && c.consideration.iter().any(|x| {
+            x.vendor_id == terms.vendor_id && Some(&x.lineage_id) == lot.lineage_id.as_ref()
+        })
+}
 fn consideration(c: &MnaCbConfigV13, id: &str) -> Result<ExactRatio, CbPricingError> {
     sum(c
         .consideration
@@ -940,9 +962,23 @@ fn act(
             new_lot_id,
         } => {
             let l = &s.lots[lot_index(s, lot_id)?];
+            let lineage = l
+                .lineage_id
+                .as_ref()
+                .ok_or_else(|| invalid("conversion lacks consideration lineage"))?;
+            let terms = vendor(
+                c,
+                &c.consideration
+                    .iter()
+                    .find(|x| &x.lineage_id == lineage)
+                    .ok_or_else(|| invalid("conversion lacks original basis"))?
+                    .vendor_id,
+            )?;
             if !n.securities_open
                 || n.at < c.registration_at
                 || n.at < l.registered_at
+                || n.at.date < terms.issue_end.date.add_months(6, false)
+                || n.at.date > terms.maturity
                 || l.beneficial_owner != *a
                 || l.kind != MnaCbAssetKindV13::Bond
                 || l.judicially_blocked
@@ -1053,8 +1089,7 @@ fn act(
                     .position(|k| k == &l.kind)
                     .ok_or_else(|| invalid("asset omitted from compensation waterfall"))?;
                 if s.lots.iter().any(|other| {
-                    other.beneficial_owner == *a
-                        && other.quantity > 0
+                    vendor_consideration_lot_eligible(c, s, terms, other, a, &n.at)
                         && terms.priority[..rank].contains(&other.kind)
                         && !lots
                             .iter()
@@ -1093,14 +1128,8 @@ fn act(
                 .position(|k| *k == MnaCbAssetKindV13::Cash)
                 .unwrap_or(terms.priority.len());
             for l in &s.lots {
-                if l.quantity > 0
-                    && l.beneficial_owner == *a
-                    && l.pledge_id.is_none()
-                    && !l.judicially_blocked
+                if vendor_consideration_lot_eligible(c, s, terms, l, a, &n.at)
                     && terms.priority[..rank].contains(&l.kind)
-                    && c.consideration.iter().any(|x| {
-                        Some(&x.lineage_id) == l.lineage_id.as_ref() && x.vendor_id == b.vendor_id
-                    })
                     && !v11_ratio_cmp(&div(&l.basis_fen, &q(l.quantity.into()))?, &b.remaining_fen)?
                         .is_gt()
                 {
@@ -1199,22 +1228,43 @@ fn act(
                     let mut allocations = weights
                         .iter()
                         .map(|(a, w)| {
-                            Ok((
-                                (*a).clone(),
-                                ExactRatio::new(u128::from(*units) * u128::from(**w), total)?
-                                    .floor()?,
-                            ))
+                            let exact =
+                                ExactRatio::new(u128::from(*units) * u128::from(**w), total)?;
+                            Ok(((*a).clone(), exact.clone(), exact.floor()?))
                         })
                         .collect::<Result<Vec<_>, CbPricingError>>()?;
                     let mut remaining =
-                        u128::from(*units) - v11_sum(allocations.iter().map(|x| x.1))?;
-                    for (a, q) in &mut allocations {
-                        if remaining > 0 && c.roles.eligible_gift_weights[a] > 0 {
+                        u128::from(*units) - v11_sum(allocations.iter().map(|x| x.2))?;
+                    allocations.sort_by(|left, right| {
+                        let left_fraction = ExactRatio::new(
+                            left.1.numerator % left.1.denominator,
+                            left.1.denominator,
+                        );
+                        let right_fraction = ExactRatio::new(
+                            right.1.numerator % right.1.denominator,
+                            right.1.denominator,
+                        );
+                        match (left_fraction, right_fraction) {
+                            (Ok(left_fraction), Ok(right_fraction)) => {
+                                match v11_ratio_cmp(&right_fraction, &left_fraction) {
+                                    Ok(std::cmp::Ordering::Equal) => left.0.cmp(&right.0),
+                                    Ok(ordering) => ordering,
+                                    Err(_) => left.0.cmp(&right.0),
+                                }
+                            }
+                            _ => left.0.cmp(&right.0),
+                        }
+                    });
+                    for (_, exact, q) in &mut allocations {
+                        if remaining > 0
+                            && exact.numerator % exact.denominator != 0
+                            && *q < u128::from(*units)
+                        {
                             *q += 1;
                             remaining -= 1;
                         }
                     }
-                    for (owner, qty) in allocations {
+                    for (owner, _, qty) in allocations {
                         let mut gift = l.clone();
                         gift.lot_id = format!("gift:{batch_id}:{id}:{}", owner.0);
                         gift.quantity = u64::try_from(qty).map_err(|_| v11_numeric())?;

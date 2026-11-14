@@ -737,10 +737,10 @@ fn evaluate(
                     dirs.push(p);
                 }
             }
-            if let EbTwoNameFitParameter::Pledge(p) = l.parameter {
-                if !pd.contains(&p) {
-                    pd.push(p);
-                }
+            if let EbTwoNameFitParameter::Pledge(p) = l.parameter
+                && !pd.contains(&p)
+            {
+                pd.push(p);
             }
         }
         let mut deriv = vec![];

@@ -1039,6 +1039,21 @@ fn fill(
     units: u64,
     forced: bool,
 ) -> Result<(), CbPricingError> {
+    fill_inner(c, cfg, s, n, actor, id, units, forced, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_inner(
+    c: &ResolvedConvertibleBond,
+    cfg: &CbCliffConfigV12,
+    s: &mut CbCliffStateV12,
+    n: &CbCliffNodeV12,
+    actor: &ActorIdV11,
+    id: &str,
+    units: u64,
+    forced: bool,
+    forced_loan_id: Option<&str>,
+) -> Result<(), CbPricingError> {
     let quote = n
         .quotes
         .iter()
@@ -1088,36 +1103,43 @@ fn fill(
     let held = s.active_units.get(seller).copied().unwrap_or(0);
     if quote.bond
         && (units > 1_000_000
-            || ((quote.ask && units % cfg.rules.bond_buy_lot != 0)
+            || ((quote.ask && !units.is_multiple_of(cfg.rules.bond_buy_lot))
                 || (!quote.ask
-                    && units % cfg.rules.bond_buy_lot != 0
+                    && !units.is_multiple_of(cfg.rules.bond_buy_lot)
                     && !(cfg.rules.odd_lot_sale && units == held))))
     {
         return Err(inst_action("invalid bond lot/odd-lot sale"));
     }
     let amount = quote.price_fen.times(&q(u128::from(units)))?;
     if forced {
+        let loan_id = forced_loan_id
+            .ok_or_else(|| invalid("compulsory buy-in must identify the due loan"))?;
+        let loan_index = s
+            .loans
+            .iter()
+            .position(|l| l.loan_id == loan_id && l.borrower == *actor)
+            .ok_or_else(|| invalid("compulsory buy-in loan is not live"))?;
+        let restricted_take = {
+            let loan = &s.loans[loan_index];
+            if v11_ratio_cmp(&loan.restricted_proceeds_fen, &amount)?.is_lt() {
+                loan.restricted_proceeds_fen.clone()
+            } else {
+                amount.clone()
+            }
+        };
+        let free_needed = amount.minus(&restricted_take)?;
         let account = s
             .cash
             .get_mut(actor)
             .ok_or_else(|| invalid("unknown buy-in actor"))?;
-        let take = if v11_ratio_cmp(&account.restricted, &amount)?.is_lt() {
-            account.restricted.clone()
-        } else {
-            amount.clone()
-        };
-        account.restricted = account.restricted.minus(&take)?;
-        account.free = account.free.plus(&take)?;
-        let mut remaining = take;
-        for l in s.loans.iter_mut().filter(|l| &l.borrower == actor) {
-            let t = if v11_ratio_cmp(&l.restricted_proceeds_fen, &remaining)?.is_lt() {
-                l.restricted_proceeds_fen.clone()
-            } else {
-                remaining.clone()
-            };
-            l.restricted_proceeds_fen = l.restricted_proceeds_fen.minus(&t)?;
-            remaining = remaining.minus(&t)?;
+        if v11_ratio_cmp(&account.free, &free_needed)?.is_lt() {
+            return Err(inst_action("compulsory buy-in lacks borrower free cash"));
         }
+        account.restricted = account.restricted.minus(&restricted_take)?;
+        account.free = account.free.minus(&free_needed)?.plus(&restricted_take)?;
+        s.loans[loan_index].restricted_proceeds_fen = s.loans[loan_index]
+            .restricted_proceeds_fen
+            .minus(&restricted_take)?;
     }
     transfer(s, buyer, seller, &amount)?;
     if quote.bond {
@@ -1306,19 +1328,17 @@ fn enter(
             phase: n.phase,
             last_matched_price_fen: None,
         };
-    } else {
-        if s.halt.resume_at.is_some() {
-            if let Some(at) = &n.announced_resume_at {
-                instant(at)?;
-                if at.date != n.at.date
-                    || at.minute > 897
-                    || s.halt.stopped_at.as_ref().is_some_and(|stop| at < stop)
-                {
-                    return Err(invalid("invalid updated exchange resumption"));
-                }
-                s.halt.resume_at = Some(at.clone());
-            }
+    } else if s.halt.resume_at.is_some()
+        && let Some(at) = &n.announced_resume_at
+    {
+        instant(at)?;
+        if at.date != n.at.date
+            || at.minute > 897
+            || s.halt.stopped_at.as_ref().is_some_and(|stop| at < stop)
+        {
+            return Err(invalid("invalid updated exchange resumption"));
         }
+        s.halt.resume_at = Some(at.clone());
     }
     if s.halt.resume_at.as_ref().is_some_and(|t| t <= &n.at) {
         s.halt.resume_at = None;
@@ -1740,8 +1760,18 @@ fn finish(
         if quote.bond || !quote.ask {
             return Err(invalid("buy-in requires stock ask"));
         }
-        fill(c, cfg, &mut s, n, &l.borrower, id, qty, true)
-            .map_err(|_| v11_tail("unfunded/exhausted mandatory buy-in"))?;
+        fill_inner(
+            c,
+            cfg,
+            &mut s,
+            n,
+            &l.borrower,
+            id,
+            qty,
+            true,
+            Some(&l.loan_id),
+        )
+        .map_err(|_| v11_tail("unfunded/exhausted mandatory buy-in"))?;
         return_loan(&mut s, n, i, qty).map_err(|_| v11_tail("buy-in title cannot meet return"))?;
         transfer(&mut s, &l.borrower, &l.service_actor, &l.buyin_charge_fen)
             .map_err(|_| v11_tail("unfunded buy-in charge"))?;

@@ -505,7 +505,7 @@ fn expired_rule_fail_is_ignored_but_tape_fail_still_rejects() {
         let input = history(&closes, &[], day(7), policy);
         let (state, _) = replay_historical(&spec, &input, day(7)).unwrap();
         assert_eq!(state.trigger_counters.len(), 4);
-        for pair in state.trigger_counters.chunks_exact(2) {
+        for pair in state.trigger_counters.as_chunks::<2>().0 {
             assert_eq!(pair[0], counter(rule, &[]));
             assert_eq!(pair[1].window_qualifying_mask, vec![2]);
             assert_eq!(pair[1].qualifying_days, 0);
@@ -752,7 +752,7 @@ fn legacy_masks_and_oldest_to_newest_order_agree_across_seeds() {
                 path.try_observe(day(4), Some(9.0), 10.0, ObservationStatus::Traded)
                     .unwrap();
                 distribution.advance(0.0);
-                oracle.push(false);
+                oracle.extend([false]);
                 if oracle.len() > 3 {
                     oracle.remove(0);
                 }

@@ -71,11 +71,89 @@ fn exp_m1_over_x<T: Real>(x: T) -> T {
     p
 }
 
+const LN_2: f64 = std::f64::consts::LN_2;
+
+/// `log(1 - exp(-x))` for a positive `x`, evaluated without losing the
+/// small difference when `x` is close to zero and without overflowing for
+/// large dependence parameters.
+fn log_one_minus_exp_neg<T: Real>(x: T) -> T {
+    if x.val() <= LN_2 {
+        (-(-x).exp_m1()).ln()
+    } else {
+        (-(-x).exp()).ln_1p()
+    }
+}
+
+/// `log(exp(x) - 1)` for a positive `x`.
+fn log_exp_m1_pos<T: Real>(x: T) -> T {
+    if x.val() <= LN_2 {
+        x.exp_m1().ln()
+    } else {
+        x + (-(-x).exp()).ln_1p()
+    }
+}
+
+#[inline]
+fn log_add_exp<T: Real>(a: T, b: T) -> T {
+    if a.val() >= b.val() {
+        a + (b - a).exp().ln_1p()
+    } else {
+        b + (a - b).exp().ln_1p()
+    }
+}
+
+/// For positive `theta`, the logarithm of
+/// `exp(-theta*u) + exp(-theta*v) - exp(-theta) - exp(-theta*(u+v))`.
+/// The two terms below are non-negative individually, so this remains stable
+/// even when all of the original `expm1` values round to `-1`.
+fn positive_theta_log_numerator<T: Real>(theta: T, u: T, v: T) -> T {
+    let xu = theta * u;
+    let xv = theta * v;
+    let left_log = log_one_minus_exp_neg(xv);
+    let right_log = log_one_minus_exp_neg(theta * (T::one() - v));
+    let left = -xu + left_log;
+    let right = -xv + right_log;
+    log_add_exp(left, right)
+}
+
+fn frank_positive_cdf<T: Real>(theta: T, u: T, v: T) -> T {
+    let numerator = positive_theta_log_numerator(theta, u, v);
+    let denominator = log_one_minus_exp_neg(theta);
+    -(numerator - denominator) / theta
+}
+
+fn frank_positive_conditional<T: Real>(theta: T, u: T, v: T) -> T {
+    let numerator = -theta * u + log_one_minus_exp_neg(theta * v);
+    let denominator = positive_theta_log_numerator(theta, u, v);
+    (numerator - denominator).exp()
+}
+
+/// For `theta = -t < 0`, the positive numerator of the defining logarithm is
+/// `exp(t) + exp(t*(u+v)) - exp(t*u) - exp(t*v)`.  This decomposition avoids
+/// the enormous exponentials and their cancellation.
+fn negative_theta_log_numerator<T: Real>(t: T, u: T, v: T) -> T {
+    let left = t + log_one_minus_exp_neg(t * (T::one() - u));
+    let right = t * v + log_exp_m1_pos(t * u);
+    log_add_exp(left, right)
+}
+
+fn frank_negative_cdf<T: Real>(t: T, u: T, v: T) -> T {
+    let numerator = negative_theta_log_numerator(t, u, v);
+    let denominator = log_exp_m1_pos(t);
+    (numerator - denominator) / t
+}
+
+fn frank_negative_conditional<T: Real>(t: T, u: T, v: T) -> T {
+    let numerator = t * u + log_exp_m1_pos(t * v);
+    let denominator = negative_theta_log_numerator(t, u, v);
+    (numerator - denominator).exp()
+}
+
 impl<T: Real> FrankCopula<T> {
     pub fn cdf(&self, u: T, v: T) -> T {
         let u = clamp_unit(u);
         let v = clamp_unit(v);
-        if self.theta.val().abs() <= 1e-2 {
+        if self.theta.val().abs() <= 0.1 {
             let a = -u * exp_m1_over_x(-self.theta * u);
             let b = -v * exp_m1_over_x(-self.theta * v);
             let d = -exp_m1_over_x(-self.theta);
@@ -88,24 +166,28 @@ impl<T: Real> FrankCopula<T> {
                 p = x * p + if k % 2 == 0 { -1.0 } else { 1.0 } / k as f64;
             }
             -r * p
+        } else if self.theta.val() > 0.0 && self.theta.val().is_finite() {
+            frank_positive_cdf(self.theta, u, v)
+        } else if self.theta.val() < 0.0 && self.theta.val().is_finite() {
+            frank_negative_cdf(-self.theta, u, v)
         } else {
-            let eu = (-self.theta * u).exp_m1();
-            let ev = (-self.theta * v).exp_m1();
-            (eu * ev / (-self.theta).exp_m1()).ln_1p() / (-self.theta)
+            T::from_f64(f64::NAN)
         }
     }
     pub fn conditional_cdf_v_given_u(&self, u: T, v: T) -> T {
         let u = clamp_unit(u);
         let v = clamp_unit(v);
-        if self.theta.val().abs() <= 1e-2 {
+        if self.theta.val().abs() <= 0.1 {
             let a = -u * exp_m1_over_x(-self.theta * u);
             let b = -v * exp_m1_over_x(-self.theta * v);
             let d = -exp_m1_over_x(-self.theta);
             (T::one() + self.theta * a) * b / (d + self.theta * a * b)
+        } else if self.theta.val() > 0.0 && self.theta.val().is_finite() {
+            frank_positive_conditional(self.theta, u, v)
+        } else if self.theta.val() < 0.0 && self.theta.val().is_finite() {
+            frank_negative_conditional(-self.theta, u, v)
         } else {
-            let eu_m1 = (-self.theta * u).exp_m1();
-            let ev_m1 = (-self.theta * v).exp_m1();
-            (-self.theta * u).exp() * ev_m1 / ((-self.theta).exp_m1() + eu_m1 * ev_m1)
+            T::from_f64(f64::NAN)
         }
     }
 }

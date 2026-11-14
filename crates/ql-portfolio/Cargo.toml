@@ -13,6 +13,7 @@ ql-math.workspace = true
 ql-time.workspace = true
 ql-curves.workspace = true
 ql-credit.workspace = true
+ql-xva = { path = "../ql-xva" }
 ql-models.workspace = true
 ql-scripting.workspace = true
 ql-instruments.workspace = true

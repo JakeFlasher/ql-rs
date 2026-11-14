@@ -902,38 +902,6 @@ impl CheckedSensitivityImModel {
     }
 }
 
-#[cfg(test)]
-mod exact_reduction_tests {
-    use super::exact_dot;
-
-    #[test]
-    fn products_keep_overflow_underflow_and_rounding_residuals_until_cancellation() {
-        for order in [
-            [0, 1, 2],
-            [0, 2, 1],
-            [1, 0, 2],
-            [1, 2, 0],
-            [2, 0, 1],
-            [2, 1, 0],
-        ] {
-            let terms = [(1e308, 1e308), (1e-100, 1.0), (-1e308, 1e308)];
-            assert_eq!(
-                exact_dot(order.map(|i| terms[i])).to_bits(),
-                1e-100_f64.to_bits()
-            );
-        }
-        let tiny = f64::from_bits(1);
-        assert_eq!(
-            exact_dot([(tiny, 0.5), (tiny, 0.5)]).to_bits(),
-            tiny.to_bits()
-        );
-        assert_eq!(
-            exact_dot([(1.0 + f64::EPSILON, 1.0 - f64::EPSILON), (-1.0, 1.0)]),
-            -f64::EPSILON.powi(2)
-        );
-    }
-}
-
 /// Three-class delta proxy; not a complete regulatory SIMM implementation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckedCrossClassImModel {
@@ -1102,5 +1070,37 @@ impl CheckedSensitivityImModel {
     }
     pub fn cross_class(classes: [Self; 3], psi: [[f64; 3]; 3]) -> Result<Self, &'static str> {
         CheckedCrossClassImModel::new(classes, psi)?.into_sensitivity_model()
+    }
+}
+
+#[cfg(test)]
+mod exact_reduction_tests {
+    use super::exact_dot;
+
+    #[test]
+    fn products_keep_overflow_underflow_and_rounding_residuals_until_cancellation() {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let terms = [(1e308, 1e308), (1e-100, 1.0), (-1e308, 1e308)];
+            assert_eq!(
+                exact_dot(order.map(|i| terms[i])).to_bits(),
+                1e-100_f64.to_bits()
+            );
+        }
+        let tiny = f64::from_bits(1);
+        assert_eq!(
+            exact_dot([(tiny, 0.5), (tiny, 0.5)]).to_bits(),
+            tiny.to_bits()
+        );
+        assert_eq!(
+            exact_dot([(1.0 + f64::EPSILON, 1.0 - f64::EPSILON), (-1.0, 1.0)]),
+            -f64::EPSILON.powi(2)
+        );
     }
 }

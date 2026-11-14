@@ -4,6 +4,7 @@ mod eb_panel;
 pub use eb_panel::*;
 mod eb_rolling_pledge;
 mod rolling_delivery;
+mod vwap_rolling_reset;
 use crate::afv::ift::Jet;
 use crate::afv::{AfvPdeConfig, price_afv_with_jumps};
 use crate::diagnostics::{CapabilityStatus, DiagnosticsRequest};
@@ -17,6 +18,7 @@ use crate::risk::{
 pub use eb_rolling_pledge::*;
 pub use rolling_delivery::*;
 use serde::{Deserialize, Serialize};
+pub use vwap_rolling_reset::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CcbJumpModel {
@@ -454,7 +456,7 @@ fn price_jump_with_law(
         if straight {
             afv.mandatory_terms = None;
         }
-        let mut r = price_afv_with_jumps(c, m, &afv, d, &law)?;
+        let mut r = price_afv_with_jumps(c, m, &afv, d, law)?;
         {
             r.diagnostics.capability.status = CapabilityStatus::Approximation;
             r.diagnostics.capability.mode = "resolved AFV jump PIDE".into();
@@ -739,15 +741,13 @@ fn validate_cross(c: &CrossCurrencyCcbConfig, date: Date) -> Result<(), CbPricin
         CrossCurrencyConversionMode::FloatingFxResetStrike {
             initial_fx_fixing,
             fixing_dates,
-        } => {
-            if !positive(*initial_fx_fixing)
-                || fixing_dates.windows(2).any(|w| w[0] >= w[1])
-                || fixing_dates.iter().any(|d| *d < date)
-            {
-                return Err(invalid(
-                    "FX fixings must be positive, ordered and not historical",
-                ));
-            }
+        } if !positive(*initial_fx_fixing)
+            || fixing_dates.windows(2).any(|w| w[0] >= w[1])
+            || fixing_dates.iter().any(|d| *d < date) =>
+        {
+            return Err(invalid(
+                "FX fixings must be positive, ordered and not historical",
+            ));
         }
         _ => {}
     }
@@ -1209,8 +1209,8 @@ fn pair_grid(
     let mut cells = 0usize;
     let mut layers = 1usize;
     for (i, t) in times.iter().enumerate() {
-        let n1 = if h == 0.0 { 1 } else { 2 * i + 1 };
-        let n2 = if g == 0.0 { 1 } else { 2 * i + 1 };
+        let n1: usize = if h == 0.0 { 1 } else { 2 * i + 1 };
+        let n2: usize = if g == 0.0 { 1 } else { 2 * i + 1 };
         cells = cells
             .checked_add(
                 n1.checked_mul(n2)
@@ -1398,6 +1398,7 @@ fn domestic_parity(
         valuation.model_price * 100.0 / contract.spec.spec.face_per_unit - valuation.parity;
 }
 
+#[allow(clippy::needless_range_loop)]
 fn pair_price(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -1498,9 +1499,7 @@ fn pair_price(
                                 if p == 0.0 {
                                     continue;
                                 }
-                                let si = if a_zero_values && i == 0 {
-                                    0
-                                } else if ns == 1 {
+                                let si = if (a_zero_values && i == 0) || ns == 1 {
                                     0
                                 } else if a_zero_values && ns == 2 {
                                     1
@@ -4020,13 +4019,13 @@ fn delivery_engine_full<'a>(
         let mut variant = root_reset_anchor(c);
         variant.state.reset_active = false;
         for event in &mut variant.event_book.events {
-            if let Some(j) = resets.iter().position(|(_, id)| id == &event.source_id) {
-                if let EventKind::Reset { price, trigger, .. } = &mut event.kind {
-                    if mask & (1 << j) == 0 {
-                        *price = 0.0;
-                    }
-                    *trigger = None;
+            if let Some(j) = resets.iter().position(|(_, id)| id == &event.source_id)
+                && let EventKind::Reset { price, trigger, .. } = &mut event.kind
+            {
+                if mask & (1 << j) == 0 {
+                    *price = 0.0;
                 }
+                *trigger = None;
             }
         }
         variants.push(root_reset_anchor(&variant));
@@ -4650,25 +4649,22 @@ impl DeliveryEngine<'_> {
                                                 trigger: Some(rule),
                                                 ..
                                             } = &e.kind
-                                            {
-                                                if self.active(
+                                                && self.active(
                                                     observed,
                                                     e,
                                                     Some(rule),
                                                     spot,
                                                     strike,
-                                                )? {
-                                                    let j = self
-                                                        .resets
-                                                        .iter()
-                                                        .position(|(_, id)| id == &e.source_id)
-                                                        .ok_or_else(|| {
-                                                            invalid(
-                                                                "missing persistent reset owner",
-                                                            )
-                                                        })?;
-                                                    next_mask |= 1 << j;
-                                                }
+                                                )?
+                                            {
+                                                let j = self
+                                                    .resets
+                                                    .iter()
+                                                    .position(|(_, id)| id == &e.source_id)
+                                                    .ok_or_else(|| {
+                                                        invalid("missing persistent reset owner")
+                                                    })?;
+                                                next_mask |= 1 << j;
                                             }
                                         }
                                     }
@@ -4679,17 +4675,16 @@ impl DeliveryEngine<'_> {
                             }
                         }
                     }
-                    if date > self.contract.valuation_date {
-                        if let Some(hybrid) = self.hybrid {
-                            for action in hybrid.secondary_actions(date).into_iter().rev() {
-                                for row in 0..states {
-                                    let old = values[row].clone();
-                                    let old_cash = cash[row].clone();
-                                    for i in 0..n {
-                                        values[row][i] = hybrid.action_value(&old, i, action, 1)?;
-                                        cash[row][i] =
-                                            hybrid.action_value(&old_cash, i, action, 1)?;
-                                    }
+                    if date > self.contract.valuation_date
+                        && let Some(hybrid) = self.hybrid
+                    {
+                        for action in hybrid.secondary_actions(date).into_iter().rev() {
+                            for row in 0..states {
+                                let old = values[row].clone();
+                                let old_cash = cash[row].clone();
+                                for i in 0..n {
+                                    values[row][i] = hybrid.action_value(&old, i, action, 1)?;
+                                    cash[row][i] = hybrid.action_value(&old_cash, i, action, 1)?;
                                 }
                             }
                         }
@@ -5339,6 +5334,7 @@ impl HybridContext<'_> {
         self.interp(values, s, x)
     }
     // Variances/covariance, not an effective correlation divided by sigma_Z.
+    #[allow(clippy::type_complexity)]
     fn dynamics(
         &self,
         m: &ConvertibleMarketSnapshot,
@@ -5417,6 +5413,7 @@ impl HybridContext<'_> {
         };
         Ok(out)
     }
+    #[allow(clippy::too_many_arguments)]
     fn transport(
         &self,
         m: &ConvertibleMarketSnapshot,
@@ -5758,31 +5755,31 @@ impl HybridContext<'_> {
         }
         // In (A,Z), an election FX lock differs from floating delivery only by
         // the pending quanto/rate differential, not by the live Z drift.
-        if let HybridKind::Ah(c) = self.kind {
-            if leg == 1 && c.h_fx_settlement == DeliveryFxSettlement::ElectionSpotLocked {
-                use HybridDeliveryRiskParameter::*;
-                let rd = self.seed(
-                    engine.market.instantaneous_rate(start, end),
-                    DomesticParallelRate,
-                );
-                let rf = if end > start {
-                    self.seed(
-                        -(self.foreign().discount_factor(end)
-                            / self.foreign().discount_factor(start))
+        if let HybridKind::Ah(c) = self.kind
+            && leg == 1
+            && c.h_fx_settlement == DeliveryFxSettlement::ElectionSpotLocked
+        {
+            use HybridDeliveryRiskParameter::*;
+            let rd = self.seed(
+                engine.market.instantaneous_rate(start, end),
+                DomesticParallelRate,
+            );
+            let rf = if end > start {
+                self.seed(
+                    -(self.foreign().discount_factor(end) / self.foreign().discount_factor(start))
                         .ln()
-                            / (end - start),
-                        ForeignParallelRate,
-                    )
-                } else {
-                    jc(0.0)
-                };
-                let quanto = self.seed(c.correlations[1][2], HFxCorrelation)
-                    * self.seed(c.h_volatility, HVolatility)
-                    * self.seed(c.fx_volatility, FxVolatility);
-                let factor = (-(rd - rf + quanto) * (end - start)).exp();
-                for v in &mut shares {
-                    *v *= factor;
-                }
+                        / (end - start),
+                    ForeignParallelRate,
+                )
+            } else {
+                jc(0.0)
+            };
+            let quanto = self.seed(c.correlations[1][2], HFxCorrelation)
+                * self.seed(c.h_volatility, HVolatility)
+                * self.seed(c.fx_volatility, FxVolatility);
+            let factor = (-(rd - rf + quanto) * (end - start)).exp();
+            for v in &mut shares {
+                *v *= factor;
             }
         }
         let b = HybridPendingBasis {
@@ -5914,8 +5911,8 @@ fn hybrid_joint_row(
         }
         let mass = left[i].min_val(right[j]);
         extreme[i][j] += mass;
-        left[i] = left[i] - mass;
-        right[j] = right[j] - mass;
+        left[i] -= mass;
+        right[j] -= mass;
         if left[i].val <= 1e-15 {
             i += 1;
         }
@@ -6542,18 +6539,17 @@ impl DeterministicPendingBridge {
                 val: self.market.average_borrow_rate(w[0], w[1]),
                 d: seeds[5],
             } + self.law.pending_borrow;
-            s = s * ((r - q + h) * dt).exp();
-            discount = discount * (-(r + h + self.law.liquidity_oas) * dt).exp();
-            share_discount = share_discount
-                * (-(r
-                    + h
-                    + if self.law.include_pending_share_oas {
-                        self.law.liquidity_oas
-                    } else {
-                        jc(0.0)
-                    })
-                    * dt)
-                    .exp();
+            s *= ((r - q + h) * dt).exp();
+            discount *= (-(r + h + self.law.liquidity_oas) * dt).exp();
+            share_discount *= (-(r
+                + h
+                + if self.law.include_pending_share_oas {
+                    self.law.liquidity_oas
+                } else {
+                    jc(0.0)
+                })
+                * dt)
+                .exp();
             let date = self
                 .market
                 .valuation_date
@@ -6583,6 +6579,7 @@ impl DeterministicPendingBridge {
     }
 }
 impl PendingBasisBridge {
+    #[allow(clippy::type_complexity)]
     pub(crate) fn evaluate(
         &self,
         spot: f64,
@@ -6789,6 +6786,7 @@ trait DeliveryTransport {
     ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError>;
     fn transport_steps(&self) -> usize;
     fn begin_rollback(&self) {}
+    #[allow(clippy::too_many_arguments)]
     fn transport_live(
         &self,
         e: &DeliveryEngine<'_>,
@@ -7420,9 +7418,9 @@ impl RawAfxContext<'_> {
             for a in 0..3 {
                 if mask & (1 << a) != 0 {
                     indices[a] += 1;
-                    weight = weight * w[a];
+                    weight *= w[a];
                 } else {
-                    weight = weight * (jc(1.0) - w[a]);
+                    weight *= jc(1.0) - w[a];
                 }
             }
             out += self.at(v, indices) * weight;
@@ -7504,6 +7502,7 @@ impl RawAfxContext<'_> {
             } => jc(domestic_per_foreign),
         }
     }
+    #[allow(clippy::type_complexity)]
     fn dynamics(
         &self,
         m: &ConvertibleMarketSnapshot,
@@ -8691,7 +8690,11 @@ impl EbContext<'_> {
             cash
         }
     }
-    fn closeout_tail(
+    /// Bounded affine continuation for default recovery above the finite
+    /// stock grid.  If the principal cap lies above `S_max`, the [S_max,
+    /// S_cap] segment is affine but the infinite tail is constant principal;
+    /// extending the affine slope beyond the cap would violate recovery.
+    fn live_default_asymptote(
         &self,
         retention: JumpJet,
         principal: f64,
@@ -8704,19 +8707,56 @@ impl EbContext<'_> {
             else {
                 unreachable!()
             };
-            let shares = self
-                .collateral_shares
-                .get()
-                .unwrap_or(ratio * p.live_coverage);
-            let retained = retention * (shares * (1.0 - p.liquidation_haircut));
-            return [
-                jc(0.0),
-                if retained.val > 0.0 {
-                    jc(principal)
-                } else {
-                    self.live_recovery(recovery) * principal
-                },
-            ];
+            // Keep the asymptotic continuation on the same seeded parameter
+            // chart as the finite-grid closeout.  In particular, a panel
+            // loading on coverage or haircut must not disappear only because
+            // the path has left the last stock node.
+            let coverage = self.pledge_seed(p.live_coverage, EbPledgeRiskParameter::LiveCoverage);
+            let haircut = self.pledge_seed(
+                p.liquidation_haircut,
+                EbPledgeRiskParameter::LiquidationHaircut,
+            );
+            let shares = self.collateral_shares.get().map_or(coverage * ratio, jc);
+            let retained = retention * shares * (jc(1.0) - haircut);
+            let recovery = self.live_recovery(recovery);
+            let base = recovery * principal;
+            if retained.val <= 0.0 {
+                return [jc(0.0), base];
+            }
+            let cap = jc(principal) / retained;
+            let top = self.stock(self.spots.len() - 1);
+            let up = top - self.stock(self.spots.len() - 2);
+            let mut reach = top + up;
+            for (x, _) in &self.jumps {
+                if (x.val * top.val) > reach.val {
+                    reach = *x * top;
+                }
+            }
+            if cap.val <= top.val {
+                if (cap.val - top.val).abs() <= 1e-12 * (1.0 + cap.val.abs())
+                    && recovery.val < 1.0
+                    && (cap - top).d.iter().any(|d| *d != 0.0)
+                {
+                    self.mark(cap - top);
+                }
+                return [jc(0.0), jc(principal)];
+            }
+            if cap.val >= reach.val {
+                if (cap.val - reach.val).abs() <= 1e-12 * (1.0 + cap.val.abs())
+                    && recovery.val < 1.0
+                    && (cap - reach).d.iter().any(|d| *d != 0.0)
+                {
+                    self.mark(cap - reach);
+                }
+                return [(jc(1.0) - recovery) * retained * top, base];
+            }
+            // The upper support crosses the collateral cap.  A bounded secant
+            // through the last grid node and the furthest reachable jump/node
+            // is the unique affine continuation which remains in [rP, P].
+            let r_top = base + (jc(1.0) - recovery) * retained * top;
+            let slope = (jc(principal) - r_top) / (reach - top);
+            let a = slope * top;
+            return [a, r_top - a];
         }
         let (recovery, fraction, greater) = match self.model.live_default {
             EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery } => (recovery, 0.0, false),
@@ -8765,6 +8805,7 @@ impl EbContext<'_> {
         }
         mapped
     }
+    #[allow(clippy::type_complexity)]
     fn matrix(
         &self,
         l: f64,
@@ -8988,8 +9029,8 @@ impl EbContext<'_> {
                                     ratio,
                                     cash,
                                 } => {
-                                    let coefficients =
-                                        self.closeout_tail(retention, principal, ratio, cash);
+                                    let coefficients = self
+                                        .live_default_asymptote(retention, principal, ratio, cash);
                                     add(source, rate * coefficients[part] / scale);
                                 }
                                 EbComponent::Recovery
@@ -9227,7 +9268,7 @@ impl EbContext<'_> {
             }
             let df = (-discount * dt).exp();
             for x in &mut result {
-                *x = *x * df;
+                *x *= df;
             }
             // The source coordinate is exactly constant after deterministic discount.
             *result.last_mut().unwrap() = jc(scale);
@@ -9638,6 +9679,7 @@ impl DeliveryTransport for EbContext<'_> {
 
 /// Explicit two-name marked default law with coupled affine tails and
 /// fixed-rate, primal-and-tangent-controlled uniformization.
+#[allow(clippy::too_many_arguments)]
 pub fn price_eb_two_name_jump_delivery_with_tangents(
     c: &ResolvedConvertibleBond,
     m: &ConvertibleMarketSnapshot,
@@ -9899,6 +9941,7 @@ fn validate_eb_inputs(
     Ok((market, dead))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn eb_price(
     c: &ResolvedConvertibleBond,
     m: &ConvertibleMarketSnapshot,

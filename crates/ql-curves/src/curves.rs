@@ -366,6 +366,13 @@ pub trait YieldTermStructure<T: Real = f64>: Send + Sync {
     fn discount_factor(&self, t: f64) -> T;
     fn zero_rate(&self, t: f64) -> T;
     fn instantaneous_forward(&self, t: f64) -> T;
+    /// Time coordinates at which the integration convention of this curve
+    /// changes.  Consumers that integrate a curve together with another
+    /// piecewise object can split at these knots without knowing the concrete
+    /// curve type.  Smooth/flat curves have no mandatory knots.
+    fn integration_knots(&self) -> &[f64] {
+        &[]
+    }
     fn forward_rate(&self, d1: Date, d2: Date, dc: DayCounter) -> T {
         // Use the caller's day-count convention for *both* curve lookup
         // times and the accrual denominator, including ACT/360 and 30/360.
@@ -466,13 +473,13 @@ impl<T: Real> DiscountCurve<T> {
 /// same interpolation and extrapolation rules as [`DiscountCurve`] while
 /// avoiding per-evaluation cloning of node vectors.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct DiscountCurveSlice<'a, T: Real> {
+pub struct DiscountCurveSlice<'a, T: Real> {
     pub(crate) reference_date: Date,
     pub(crate) times: &'a [f64],
     pub(crate) discounts: &'a [T],
 }
 impl<'a, T: Real> DiscountCurveSlice<'a, T> {
-    pub(crate) fn new(reference_date: Date, times: &'a [f64], discounts: &'a [T]) -> Self {
+    pub fn new(reference_date: Date, times: &'a [f64], discounts: &'a [T]) -> Self {
         Self {
             reference_date,
             times,
@@ -558,6 +565,9 @@ impl<T: Real> YieldTermStructure<T> for DiscountCurveSlice<'_, T> {
         let i = times.partition_point(|x| *x <= t).saturating_sub(1);
         -(discounts[i + 1].ln() - discounts[i].ln()) / (times[i + 1] - times[i])
     }
+    fn integration_knots(&self) -> &[f64] {
+        self.times
+    }
 }
 
 impl<T: Real> YieldTermStructure<T> for DiscountCurve<T> {
@@ -577,6 +587,9 @@ impl<T: Real> YieldTermStructure<T> for DiscountCurve<T> {
     fn instantaneous_forward(&self, t: f64) -> T {
         DiscountCurveSlice::new(self.reference_date, &self.times, &self.discounts)
             .instantaneous_forward(t)
+    }
+    fn integration_knots(&self) -> &[f64] {
+        &self.times
     }
 }
 #[derive(Debug, Clone, PartialEq)]

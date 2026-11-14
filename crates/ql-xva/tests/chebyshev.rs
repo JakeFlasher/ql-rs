@@ -31,6 +31,101 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
 use ql_xva::{Chebyshev3DEval, ChebyshevTensor3D};
 
+fn bucket_model(
+    convention: ql_xva::BucketedCurvatureConventionV14,
+) -> ql_xva::CheckedBucketedVegaCurvatureImModel {
+    ql_xva::CheckedBucketedVegaCurvatureImModel::new(ql_xva::BucketedVegaCurvatureImSpecV14 {
+        parameter_version: "test".into(),
+        factors: vec![ql_xva::BucketedVegaFactorV14 {
+            id: "v".into(),
+            risk_class: ql_xva::SimmRiskClass::Equity,
+            bucket_id: "b".into(),
+            underlying_id: "u".into(),
+            expiry_days: 365.0,
+            underlying_tenor_years: 1.0,
+            unit: ql_xva::BucketedVolQuoteUnitV14::DecimalNormal,
+            risk_weight: 1.0,
+            concentration_group: 0,
+        }],
+        concentration_thresholds: vec![1.0],
+        within_bucket_correlations: vec![vec![vec![1.0]]],
+        between_bucket_correlations: vec![vec![1.0]],
+        curvature_within_bucket_correlations: vec![vec![vec![1.0]]],
+        curvature_between_bucket_correlations: vec![vec![1.0]],
+        curvature_convention: convention,
+    })
+    .unwrap()
+}
+
+#[test]
+fn w14_bucketed_registry_psd_kink_scope_and_conventions() {
+    use ql_ad::{Dual, Dual2};
+    use ql_xva::{
+        BucketedCurvatureConventionV14 as C, BucketedCurvatureRepricingV14, BucketedVegaInputV14,
+        MarginDerivativeScope,
+    };
+    let mut bad = bucket_model(C::VegaMappedProxy).spec().clone();
+    bad.within_bucket_correlations[0][0][0] = 1.1;
+    assert!(ql_xva::CheckedBucketedVegaCurvatureImModel::new(bad).is_err());
+    let v = vec![BucketedVegaInputV14 {
+        factor_id: "v".into(),
+        volatility: 1.0,
+        cash_vega_per_unit_vol: 1.0,
+    }];
+    let kink = bucket_model(C::VegaMappedProxy)
+        .evaluate(0.0, &v, None, MarginDerivativeScope::FixedPrimitiveInputs)
+        .unwrap();
+    assert!(kink.non_differentiable);
+    let dual_v = vec![BucketedVegaInputV14 {
+        factor_id: "v".into(),
+        volatility: Dual::<1>::variable(1.0, 0),
+        cash_vega_per_unit_vol: Dual::<1>::from_value(1.0),
+    }];
+    assert!(
+        bucket_model(C::VegaMappedProxy)
+            .evaluate(
+                Dual::<1>::from_value(0.0),
+                &dual_v,
+                None,
+                MarginDerivativeScope::QuoteRedefinedMargin
+            )
+            .is_err()
+    );
+    let dual2_v = vec![BucketedVegaInputV14 {
+        factor_id: "v".into(),
+        volatility: Dual2::<1>::variable(1.0, 0),
+        cash_vega_per_unit_vol: Dual2::<1>::from_value(1.0),
+    }];
+    assert!(
+        bucket_model(C::VegaMappedProxy)
+            .evaluate(
+                Dual2::<1>::from_value(0.0),
+                &dual2_v,
+                None,
+                MarginDerivativeScope::QuoteRedefinedMargin
+            )
+            .is_err()
+    );
+    let repricing = vec![BucketedCurvatureRepricingV14 {
+        factor_id: "v".into(),
+        base_value: 1.0,
+        up_value: 2.0,
+        down_value: 0.0,
+    }];
+    let mapped = bucket_model(C::VegaMappedProxy)
+        .evaluate(0.0, &v, None, MarginDerivativeScope::FixedPrimitiveInputs)
+        .unwrap();
+    let symmetric = bucket_model(C::SymmetricRepricingProxy)
+        .evaluate(
+            0.0,
+            &v,
+            Some(&repricing),
+            MarginDerivativeScope::FixedPrimitiveInputs,
+        )
+        .unwrap();
+    assert_ne!(mapped.curvature_margin, symmetric.curvature_margin);
+}
+
 fn polynomial(x: f64, z: f64, y: f64) -> Chebyshev3DEval {
     Chebyshev3DEval {
         value: 2.0 + 3.0 * x - 4.0 * z + 5.0 * y + 2.0 * x * x + 0.7 * x.powi(3) + 1.2 * x * z
@@ -445,9 +540,7 @@ fn w8_full_jet_polynomial_and_all_high_mode_axis_permutations() {
                         m[2] * (1.0 + q[a]) * (1.0 + q[b])
                     } else if i == j {
                         0.0
-                    } else if i == axis {
-                        m[1] * (1.0 + q[3 - i - j])
-                    } else if j == axis {
+                    } else if i == axis || j == axis {
                         m[1] * (1.0 + q[3 - i - j])
                     } else {
                         m[0]

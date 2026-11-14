@@ -6,7 +6,6 @@
 //! Short rolling windows and consecutive triggers are exact; general windows
 //! longer than six closes use an exchangeable-oldest-observation count closure.
 //! That closure is an approximation to rolling N-of-M, not an exact history DFA.
-
 use crate::contract::{
     CorporateAction, InstrumentClass, MissingObservationPolicy, ResetRule, TriggerRule,
 };
@@ -1337,6 +1336,7 @@ impl Scenario<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_exercise(
     grid: &Grid<'_>,
     scenario: &Scenario<'_>,
@@ -1582,11 +1582,11 @@ fn apply_resets(
                         if matches!(scenario.reset, ResetMode::Bps(..)) {
                             // A less restrictive floor offers every partial reset
                             // available under a higher floor, not just one strike.
-                            for k in strikes.partition_point(|x| *x < lower)
-                                ..strikes.partition_point(|x| *x <= upper)
-                            {
+                            let lower_index = strikes.partition_point(|x| *x < lower);
+                            let upper_index = strikes.partition_point(|x| *x <= upper);
+                            for &candidate_strike in &strikes[lower_index..upper_index] {
                                 let candidate = legal_reset_tick(
-                                    strikes[k],
+                                    candidate_strike,
                                     grid.contract.spec.spec.conversion_settlement.price_decimals,
                                 )?;
                                 if candidate <= upper && candidate < strike {
@@ -3841,6 +3841,7 @@ pub fn advance_eb_pledge_pool(
 
 // The compatibility profile confirms protected exchange property at election.
 // The game wrapper below also supports provisional, atomic processing at delivery.
+#[allow(clippy::too_many_arguments)]
 fn advance_eb_pool_core(
     terms: &EbPledgePoolConfig,
     input: &EbPledgePoolState,
@@ -4973,14 +4974,14 @@ fn advance_eb_pool_with_action_recorded(
             "EB game dividends require record/ex/pay events, not duplicate session cash",
         ));
     }
-    if let Some(last) = state.pool.last_session {
-        if terms.dividends.iter().any(|e| {
+    if let Some(last) = state.pool.last_session
+        && terms.dividends.iter().any(|e| {
             [e.record_date, e.ex_date, e.payment_date]
                 .iter()
                 .any(|d| last < *d && *d < date)
-        }) {
-            return Err(invalid("EB game skips a dividend phase date"));
-        }
+        })
+    {
+        return Err(invalid("EB game skips a dividend phase date"));
     }
     if state.pool.last_session.is_none()
         && terms.dividends.iter().enumerate().any(|(i, e)| {
@@ -6147,8 +6148,8 @@ pub fn advance_eb_judicial_freeze_rollover_state(
             "judicial share topups require pre-identified property slices",
         ));
     }
-    if let Some(last) = input.pool.pool.last_session {
-        if date <= last
+    if let Some(last) = input.pool.pool.last_session
+        && (date <= last
             || input
                 .auction_receivables
                 .iter()
@@ -6158,12 +6159,11 @@ pub fn advance_eb_judicial_freeze_rollover_state(
                 EbJudicialExpiryRule::Through(d) => calendar
                     .advance_business_days(d, 1)
                     .is_ok_and(|e| last < e && e < date),
-            })
-        {
-            return Err(invalid(
-                "judicial scenario skips an expiry/auction settlement",
-            ));
-        }
+            }))
+    {
+        return Err(invalid(
+            "judicial scenario skips an expiry/auction settlement",
+        ));
     }
     let mut state = input.clone();
     let scopes = state
@@ -7028,7 +7028,7 @@ pub fn solve_eb_judicial_freeze_disposal_and_rollover_game(
     impl Game<'_> {
         fn holders(
             &mut self,
-            i: usize,
+            _i: usize,
             s: &EbJudicialFreezeRolloverState,
             a: &EbJudicialFreezeRolloverAction,
             node: EbJudicialFreezeRolloverNode,
@@ -7058,7 +7058,7 @@ pub fn solve_eb_judicial_freeze_disposal_and_rollover_game(
                             units,
                         });
                     }
-                    let value = self.holders(i, s, a, next, rank + 1, depth)?;
+                    let value = self.holders(_i, s, a, next, rank + 1, depth)?;
                     if best
                         .as_ref()
                         .is_none_or(|v| value.holders[tranche] > v.holders[tranche])
@@ -7977,7 +7977,12 @@ fn eb13_promote(
         let occupied = s
             .activations
             .iter()
-            .filter(|x| matches!(x.status, EbOrderStatusV10::EffectiveFreeze))
+            .filter(|x| {
+                matches!(
+                    x.status,
+                    EbOrderStatusV10::EffectiveFreeze | EbOrderStatusV10::JudicialMark
+                )
+            })
             .map(|x| x.property.clone())
             .collect::<Vec<_>>();
         let mut free = eb10_subtract(std::slice::from_ref(&a.property), &occupied);
@@ -8036,6 +8041,21 @@ fn eb13_validate_issue(
         return Err(invalid("unknown/duplicate/misdated judicial registration"));
     }
     eb10_disjoint(&o.scope)?;
+    if let EbOrderStatusV10::Waiting { queue_order } = &o.initial_status
+        && s.activations.iter().any(|a| {
+            matches!(a.status, EbOrderStatusV10::Waiting { queue_order: q } if q == *queue_order)
+                && o.scope.iter().any(|p| eb10_overlap(&a.property, p))
+                && s.orders.iter().any(|old| {
+                    old.order_id == a.order_id
+                        && old.registered_at == o.registered_at
+                        && matches!(old.initial_status, EbOrderStatusV10::Waiting { .. })
+                })
+        })
+    {
+        return Err(invalid(
+            "overlapping waiting orders have unresolved equal priority",
+        ));
+    }
     for p in &o.scope {
         let covered = physical
             .iter()
@@ -8064,6 +8084,36 @@ pub(crate) fn advance_eb_judicial_registry_core_v13(
 ) -> Result<EbJudicialRegistryCoreV13, CbPricingError> {
     let mut state = input.clone();
     let s = &mut state;
+    let waiting = s
+        .orders
+        .iter()
+        .filter_map(|o| match &o.initial_status {
+            EbOrderStatusV10::Waiting { queue_order } => Some((
+                o.order_id.as_str(),
+                *queue_order,
+                o.registered_at.clone(),
+                o.scope.clone(),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for (i, (_, queue, at_i, scope_i)) in waiting.iter().enumerate() {
+        if waiting
+            .iter()
+            .skip(i + 1)
+            .any(|(_, other_queue, at_j, scope_j)| {
+                queue == other_queue
+                    && at_i == at_j
+                    && scope_i
+                        .iter()
+                        .any(|p| scope_j.iter().any(|q| eb10_overlap(p, q)))
+            })
+        {
+            return Err(invalid(
+                "overlapping waiting orders have unresolved equal priority",
+            ));
+        }
+    }
     if expire {
         s.activations
             .retain(|a| a.registry_release_at.as_ref().is_none_or(|d| d > at));
@@ -8305,8 +8355,17 @@ fn eb10_release_cash(
     let mut left = q;
     let mut retired = 0;
     for group in &rule.ranked_claim_groups {
+        let mut ordered = group.iter().collect::<Vec<_>>();
+        ordered.sort_by(|a, b| {
+            let key = |claim: &&EbCashClaimRefV10| match claim {
+                EbCashClaimRefV10::CourtClaim(id) => format!("court:{id}"),
+                EbCashClaimRefV10::Tranche(i) => format!("tranche:{i:020}"),
+                EbCashClaimRefV10::SponsorSurplus => String::from("surplus"),
+            };
+            key(a).cmp(&key(b))
+        });
         let mut demands = vec![];
-        for claim in group {
+        for claim in &ordered {
             let cap = match claim {
                 EbCashClaimRefV10::CourtClaim(id) => {
                     let c = &s.court_claims[id];
@@ -8334,16 +8393,17 @@ fn eb10_release_cash(
         }
         let total = demands.iter().try_fold(0, |a, q| inst_add(a, *q))?;
         let pay = left.min(total);
-        let mut allocation = vec![0; group.len()];
+        let mut allocation = vec![0; ordered.len()];
+        let mut exact = vec![ExactRatio::integer(0); ordered.len()];
         if total > 0 {
-            for (a, d) in allocation.iter_mut().zip(&demands) {
-                *a = crate::state::rational_product_floor(&[pay, *d], &[total])
-                    .ok_or_else(|| invalid("rank allocation overflow"))?;
+            for ((a, x), d) in allocation.iter_mut().zip(&mut exact).zip(&demands) {
+                *x = ExactRatio::new(pay, total)?.times(&ExactRatio::integer(*d))?;
+                *a = x.floor()?;
             }
             let used = allocation.iter().try_fold(0, |a, q| inst_add(a, *q))?;
             let mut rem = pay - used;
-            for (a, d) in allocation.iter_mut().zip(&demands) {
-                if rem > 0 && *a < *d {
+            for ((a, x), d) in allocation.iter_mut().zip(&exact).zip(&demands) {
+                if rem > 0 && x.numerator % x.denominator != 0 && *a < *d {
                     *a += 1;
                     rem -= 1;
                 }
@@ -8352,7 +8412,7 @@ fn eb10_release_cash(
                 return Err(invalid("rank remainder failed"));
             }
         }
-        for (claim, amount) in group.iter().zip(allocation) {
+        for (claim, amount) in ordered.into_iter().zip(allocation) {
             if amount == 0 {
                 continue;
             }
@@ -10691,17 +10751,17 @@ fn reorg_allocate(
     if cash == 0 {
         return Ok(0);
     }
-    let mut amounts = demands
+    let exact = demands
         .iter()
-        .map(|(_, _, q)| {
-            ExactRatio::new(cash, total)?
-                .times(&ExactRatio::integer(*q))?
-                .floor()
-        })
+        .map(|(_, _, q)| ExactRatio::new(cash, total)?.times(&ExactRatio::integer(*q)))
+        .collect::<Result<Vec<_>, CbPricingError>>()?;
+    let mut amounts = exact
+        .iter()
+        .map(ExactRatio::floor)
         .collect::<Result<Vec<_>, _>>()?;
     let mut remainder = v11_sub(cash, v11_sum(amounts.iter().copied())?)?;
-    for (amount, (_, _, demand)) in amounts.iter_mut().zip(&demands) {
-        if remainder > 0 && *amount < *demand {
+    for ((amount, exact), (_, _, demand)) in amounts.iter_mut().zip(&exact).zip(&demands) {
+        if remainder > 0 && exact.numerator % exact.denominator != 0 && *amount < *demand {
             *amount = v11_add(*amount, 1)?;
             remainder -= 1;
         }
@@ -10941,22 +11001,20 @@ fn reorg_protections(
         if d.is_none_or(|d| d.debt_extinguished_fen != remaining) {
             return Ok(false);
         }
-        if let Some(d) = d {
-            if d.cash_fen > remaining {
-                return Err(invalid("plan over-recovers admitted cash claim"));
-            }
+        if let Some(d) = d
+            && d.cash_fen > remaining
+        {
+            return Err(invalid("plan over-recovers admitted cash claim"));
         }
         let rate = value.times(&ExactRatio::new(1, remaining)?)?;
         if cfg
             .same_class_discrimination_authority
             .get(&p.plan_id)
             .is_none_or(String::is_empty)
+            && let Some(prior) = treatments.insert(class.clone(), rate.clone())
+            && v11_ratio_cmp(&prior, &rate)?.is_ne()
         {
-            if let Some(prior) = treatments.insert(class.clone(), rate.clone()) {
-                if v11_ratio_cmp(&prior, &rate)?.is_ne() {
-                    return Ok(false);
-                }
-            }
+            return Ok(false);
         }
         let approved = passes.get(&class).copied().unwrap_or(false);
         if class == ReorgClassV11::NonVotingSocialInsurance {
@@ -11000,12 +11058,10 @@ fn reorg_protections(
             }
         }
     }
-    if !court.equity_adjustment_fair
-        && !passes.get(&ReorgClassV11::Equity).copied().unwrap_or(false)
-    {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(
+        court.equity_adjustment_fair
+            || passes.get(&ReorgClassV11::Equity).copied().unwrap_or(false),
+    )
 }
 fn reorg_refund(s: &mut ReorgStateV11, except: Option<&str>) -> Result<(), CbPricingError> {
     for ((plan, actor), cash) in std::mem::take(&mut s.investment_escrow_fen) {
@@ -11662,14 +11718,13 @@ impl V11Game for ReorgGame<'_> {
         {
             return Err(invalid("unknown asset in realization menu"));
         }
-        if let Some(court) = &node.court {
-            if court.at != node.at
+        if let Some(court) = &node.court
+            && (court.at != node.at
                 || court.authority_id.is_empty()
                 || !matches!(node.phase, ReorgPhaseV11::CourtDecision)
-                || !self.cfg.plans.iter().any(|p| p.plan_id == court.plan_id)
-            {
-                return Err(invalid("invalid exogenous court assessment"));
-            }
+                || !self.cfg.plans.iter().any(|p| p.plan_id == court.plan_id))
+        {
+            return Err(invalid("invalid exogenous court assessment"));
         }
         for stage in &node.stages {
             if !self.cfg.initial.actor_cash_fen.contains_key(&stage.actor) {
@@ -11756,3 +11811,6 @@ pub use reorg_execution_v12::*;
 
 mod eb_trust_margin_v13;
 pub use eb_trust_margin_v13::*;
+
+pub mod eb_reorg_handoff_v14;
+pub use eb_reorg_handoff_v14::*;

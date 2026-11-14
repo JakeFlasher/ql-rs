@@ -141,7 +141,8 @@ pub fn bivariate_normal_cdf<T: Real>(a: T, b: T, rho: T) -> T {
                     value += T::from_f64(W[i])
                         * half_a
                         * ar.exp()
-                        * (((-hk * xs2 / (T::from_f64(2.0) * (T::one() + rs) * (T::one() + rs))).exp()
+                        * (((-hk * xs2 / (T::from_f64(2.0) * (T::one() + rs) * (T::one() + rs)))
+                            .exp()
                             / rs)
                             - (T::one() + c * xs2 * (T::one() + d * xs2)));
                 }

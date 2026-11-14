@@ -1682,9 +1682,7 @@ fn parisian_path_reference(
             [spec.call_price; 2]
         };
     }
-    if let Some(put) = spec.put_price
-        && put > value[0]
-    {
+    if let Some(put) = spec.put_price.filter(|put| *put > value[0]) {
         value = [put; 2];
     }
     if conversion > value[0] {
@@ -2682,12 +2680,14 @@ fn jump_pide_dual_matches_finite_differences() {
             };
             let up = bump(h);
             let down = bump(-h);
-            for m in 0..5 {
-                let fd = (up[m] - down[m]) / (2.0 * h);
+            for (m, ((ad_value, up_value), down_value)) in
+                ad.iter().zip(up.iter()).zip(down.iter()).enumerate()
+            {
+                let fd = (up_value - down_value) / (2.0 * h);
                 assert!(
-                    (ad[m].d[lane] - fd).abs() < 2e-4,
+                    (ad_value.d[lane] - fd).abs() < 2e-4,
                     "case={case}, component {m}, lane {lane}: AD {} FD {fd}",
-                    ad[m].d[lane]
+                    ad_value.d[lane]
                 );
             }
         }
@@ -3328,9 +3328,7 @@ mod notice_subtree_reference {
                     value = ceiling;
                 }
             }
-            if let Some(put) = b.put_price
-                && put.val() > value.0.val()
-            {
+            if let Some(put) = b.put_price.filter(|put| put.val() > value.0.val()) {
                 value = (put, put);
             }
             notice_conversion(s, b.conversion_ratio, value)

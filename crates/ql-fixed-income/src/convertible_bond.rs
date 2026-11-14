@@ -101,14 +101,18 @@ pub fn try_price_convertible_bond_tf<T: Real>(
             let eb = p * b[i] + one_minus_p * b[i + 1];
             let mut bb = df_credit * eb;
             let mut val = df_rf * (ev - eb) + bb;
-            if let Some(c) = s.call_price.map(|c| c + accrued)
-                && val.val() > c.val()
+            if let Some(c) = s
+                .call_price
+                .map(|c| c + accrued)
+                .filter(|c| val.val() > c.val())
             {
                 val = c;
                 bb = c;
             }
-            if let Some(q) = s.put_price.map(|q| q + accrued)
-                && val.val() < q.val()
+            if let Some(q) = s
+                .put_price
+                .map(|q| q + accrued)
+                .filter(|q| val.val() < q.val())
             {
                 val = q;
                 bb = q;
@@ -214,7 +218,7 @@ pub(crate) fn solve_tridiagonal<T: Real>(
         n += 1;
     }
     for i in (0..n.saturating_sub(1)).rev() {
-        solution[i] = solution[i] - upper[i] * solution[i + 1];
+        solution[i] -= upper[i] * solution[i + 1];
     }
 }
 
@@ -229,13 +233,13 @@ impl<T: Real> TridiagonalFactors<T> {
     fn new(lower: Vec<T>, mut pivots: Vec<T>, mut upper: Vec<T>) -> Self {
         for i in 0..pivots.len() {
             if i > 0 {
-                pivots[i] = pivots[i] - lower[i] * upper[i - 1];
+                pivots[i] -= lower[i] * upper[i - 1];
             }
             assert!(
                 pivots[i].val().is_finite() && pivots[i].val().abs() > 1e-14,
                 "singular tridiagonal sweep"
             );
-            upper[i] = upper[i] / pivots[i];
+            upper[i] /= pivots[i];
         }
         Self {
             lower,
@@ -255,7 +259,7 @@ impl<T: Real> TridiagonalFactors<T> {
                 / self.pivots[i];
         }
         for i in (0..rhs.len().saturating_sub(1)).rev() {
-            rhs[i] = rhs[i] - self.upper[i] * rhs[i + 1];
+            rhs[i] -= self.upper[i] * rhs[i + 1];
         }
     }
 }
@@ -3031,17 +3035,16 @@ fn step_up_coupon_cash<T: Real>(spec: &StepUpConvertibleBondSpec<T>, n: usize, d
         spec.coupon_times
             .iter()
             .enumerate()
-            .filter_map(|(index, &time)| {
-                time.val().is_finite().then(|| {
-                    (
-                        time,
-                        spec.coupon_rates
-                            .get(index)
-                            .copied()
-                            .or_else(|| spec.coupon_rates.last().copied())
-                            .unwrap_or_else(T::zero),
-                    )
-                })
+            .filter(|(_, time)| time.val().is_finite())
+            .map(|(index, &time)| {
+                (
+                    time,
+                    spec.coupon_rates
+                        .get(index)
+                        .copied()
+                        .or_else(|| spec.coupon_rates.last().copied())
+                        .unwrap_or_else(T::zero),
+                )
             }),
         spec.face_value,
         dt,
@@ -3167,9 +3170,10 @@ pub fn price_step_up_convertible_bond<T: Real>(
             let put_active = spec
                 .put_trigger_spot
                 .is_none_or(|trigger| node_spot.val() < trigger.val());
-            if put_active
-                && let Some(put_price) = spec.put_price
-                && value.val() < (put_price + coupon).val()
+            if let Some(put_price) = spec
+                .put_price
+                .filter(|_| put_active)
+                .filter(|put_price| value.val() < (*put_price + coupon).val())
             {
                 value = put_price + coupon;
                 bond = value;
@@ -3179,7 +3183,7 @@ pub fn price_step_up_convertible_bond<T: Real>(
             let call_active = spec
                 .soft_call_trigger_spot
                 .is_none_or(|trigger| node_spot.val() >= trigger.val());
-            if call_active && let Some(call_price) = spec.call_price {
+            if let Some(call_price) = spec.call_price.filter(|_| call_active) {
                 let cash_call = call_price + coupon;
                 let ceiling = cash_call.max_val(conversion);
                 if value.val() > ceiling.val() {
@@ -3725,10 +3729,8 @@ fn notice_surface<T: Real>(
         let at_zero = after.at(T::zero());
         for piece in &mut after.pieces {
             piece.lower += spec.dividend_amount;
-            piece.coefficients[1] =
-                piece.coefficients[1] - piece.coefficients[0] * spec.dividend_amount;
-            piece.coefficients[3] =
-                piece.coefficients[3] - piece.coefficients[2] * spec.dividend_amount;
+            piece.coefficients[1] -= piece.coefficients[0] * spec.dividend_amount;
+            piece.coefficients[3] -= piece.coefficients[2] * spec.dividend_amount;
         }
         if spec.dividend_amount.val() > 0.0 {
             after.pieces.insert(
@@ -3863,9 +3865,7 @@ fn notice_main<T: Real>(
                 value = ceiling;
             }
         }
-        if let Some(put) = b.put_price
-            && put.val() > value.0.val()
-        {
+        if let Some(put) = b.put_price.filter(|put| put.val() > value.0.val()) {
             value = (put, put);
         }
         notice_conversion(s, b.conversion_ratio, value)
@@ -4040,9 +4040,7 @@ impl<T: Real> PledgeTree<'_, T> {
                 ];
             }
         }
-        if let Some(put) = b.put_price
-            && put.val() > value[0].val()
-        {
+        if let Some(put) = b.put_price.filter(|put| put.val() > value[0].val()) {
             value = [put, put, T::zero(), T::zero()];
         }
         if conversion.val() > value[0].val() {
@@ -4328,9 +4326,7 @@ fn tf_exercise<T: Real>(
             ];
         }
     }
-    if let Some(put) = put_price
-        && put.val() > value[0].val()
-    {
+    if let Some(put) = put_price.filter(|put| put.val() > value[0].val()) {
         value = [put, put];
     }
     if conversion.val() > value[0].val() {
@@ -5399,6 +5395,7 @@ pub fn price_jump_diffusion_convertible_pide<T: Real>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn jump_convertible_solve<T: Real>(
     spec: &JumpDiffusionConvertibleSpec<T>,
     spots: &[T],

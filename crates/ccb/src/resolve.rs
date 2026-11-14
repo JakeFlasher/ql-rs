@@ -1168,9 +1168,9 @@ pub(crate) fn conversion_entitlement(
     for n in &mut ns {
         for d in &mut ds {
             let g = gcd(*n, *d);
-            if g > 0 {
-                *n /= g;
-                *d /= g;
+            if let (Some(qn), Some(qd)) = (n.checked_div(g), d.checked_div(g)) {
+                *n = qn;
+                *d = qd;
             }
         }
     }
@@ -1188,12 +1188,12 @@ pub(crate) fn conversion_entitlement(
         return Err(error());
     }
     // Fast ordinary nominal path also shares the institutional entitlement helper.
-    if nominal && ns.len() == 3 {
-        if let Some((shares, cash)) =
+    if nominal
+        && ns.len() == 3
+        && let Some((shares, cash)) =
             whole_share_entitlement(units, c.state.outstanding_principal, strike)
-        {
-            return Ok((shares as f64, cash));
-        }
+    {
+        return Ok((shares as f64, cash));
     }
     Ok((whole as f64, (n % d) as f64 / d as f64 * strike))
 }

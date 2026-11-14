@@ -781,6 +781,148 @@ fn cash_swaption_stub_annuity_matches_product_oracle_and_guards() {
 }
 
 #[test]
+fn w14_swaption_zero_tiny_and_invalid_volatility_jets() {
+    use ql_ad::Dual;
+    use ql_ad::Dual2;
+    use ql_curves::FlatForwardCurve;
+    use ql_rates::{EuropeanSwaption, SwaptionSettlement};
+    use ql_time::Date;
+
+    let date = Date::from_ymd(2024, 1, 1).unwrap();
+    let curve = FlatForwardCurve::new(date, 0.0);
+    let swaption = EuropeanSwaption {
+        notional: 1.0,
+        strike: 0.0,
+        expiry: 1.0,
+        swap_times: vec![1.0, 2.0, 3.0],
+        is_payer: true,
+        settlement: SwaptionSettlement::Physical,
+    };
+    let right_vega = 2.0 / std::f64::consts::TAU.sqrt();
+    let curve_d = FlatForwardCurve::new(date, Dual::<1>::from_value(0.0));
+    let zero = swaption.price_bachelier(&curve_d, &curve_d, Dual::<1>::variable(0.0, 0));
+    assert_eq!(zero.val, 0.0);
+    assert!((zero.d[0] - right_vega).abs() < 1e-15);
+    assert!(swaption.price_bachelier(&curve, &curve, 1e-16) > 0.0);
+    assert!(swaption.price_bachelier(&curve, &curve, -0.01).is_nan());
+
+    let curve_d2 = FlatForwardCurve::new(date, Dual2::<2>::from_value(0.0));
+    let zero2 = swaption.price_bachelier(&curve_d2, &curve_d2, Dual2::<2>::variable(0.0, 0));
+    assert_eq!(zero2.val, 0.0);
+    assert!((zero2.d1[0] - right_vega).abs() < 1e-15);
+    assert!(zero2.d1[1].abs() < 1e-15);
+    let zero2_black =
+        swaption.price_shifted_black76(&curve_d2, &curve_d2, Dual2::<2>::variable(0.0, 0), 1.0);
+    assert_eq!(zero2_black.val, 0.0);
+    assert!((zero2_black.d1[0] - right_vega).abs() < 1e-15);
+    assert!(zero2_black.d1[1].abs() < 1e-15);
+
+    let ois_const = FlatForwardCurve::new(date, Dual::<1>::from_value(0.0));
+    let fwd_seeded = FlatForwardCurve::new(date, Dual::<1>::variable(0.0, 0));
+    let kink = swaption.price_bachelier(&ois_const, &fwd_seeded, Dual::<1>::from_value(0.0));
+    assert_eq!(kink.val, 0.0);
+    assert!(kink.d[0].is_nan());
+    let kink_black =
+        swaption.price_shifted_black76(&ois_const, &fwd_seeded, Dual::<1>::from_value(0.0), 1.0);
+    assert_eq!(kink_black.val, 0.0);
+    assert!(kink_black.d[0].is_nan());
+
+    let black =
+        swaption.price_shifted_black76(&curve_d, &curve_d, Dual::<1>::variable(0.0, 0), 1.0);
+    assert_eq!(black.val, 0.0);
+    assert!((black.d[0] - right_vega).abs() < 1e-15);
+    assert!(swaption.price_shifted_black76(&curve, &curve, 1e-16, 1.0) > 0.0);
+    assert!(
+        swaption
+            .price_shifted_black76(&curve, &curve, -0.01, 1.0)
+            .is_nan()
+    );
+}
+
+#[test]
+fn w14_swaption_atm_tiny_black76_curve_rate_second_order_jets() {
+    use ql_ad::Dual2;
+    use ql_curves::FlatForwardCurve;
+    use ql_rates::{EuropeanSwaption, SwaptionSettlement};
+    use ql_time::Date;
+
+    let date = Date::from_ymd(2024, 1, 1).unwrap();
+    let rate = 0.03_f64;
+    let df0 = (-rate).exp();
+    let df1 = (-2.0 * rate).exp();
+    // Forward-dual division uses a reciprocal multiply; use the same rounded
+    // primal when pinning the strike exactly at ATM.
+    let forward = df0 * (1.0 / df1) - 1.0;
+    let shift = 1.0;
+    let notional = 1e6;
+    let c = (2.0 * std::f64::consts::PI).sqrt().recip();
+    let s1 = df0 / df1;
+    let s2 = s1;
+    let a = df1;
+    let a1 = -2.0 * a;
+    let a2 = 4.0 * a;
+    let f = forward + shift;
+
+    let close = |label: &str, got: f64, expected: f64| {
+        let tolerance = 2e-11 * expected.abs().max(1.0);
+        assert!(
+            (got - expected).abs() <= tolerance,
+            "{label}: got={got:.17e}, expected={expected:.17e}, error={:.3e}, tolerance={tolerance:.3e}",
+            (got - expected).abs()
+        );
+    };
+
+    for &is_payer in &[true, false] {
+        for &vol in &[1e-12, 1e-16] {
+            let swaption = EuropeanSwaption {
+                notional,
+                strike: forward,
+                expiry: 1.0,
+                swap_times: vec![1.0, 2.0],
+                is_payer,
+                settlement: SwaptionSettlement::Physical,
+            };
+            let rate_ad = Dual2::<2>::variable(rate, 0);
+            let vol_ad = Dual2::<2>::variable(vol, 1);
+            let curve = FlatForwardCurve::new(date, rate_ad);
+            let got = swaption.price_shifted_black76(&curve, &curve, vol_ad, shift);
+
+            let st2 = vol * vol;
+            let erf_series = 1.0 - st2 / 24.0;
+            let om = if is_payer { 1.0 } else { -1.0 };
+            let v0 = f * vol * c * erf_series;
+            let vs = 0.5 * om + vol * 0.5 * c * erf_series;
+            let vss = (-0.125 * st2).exp() * c / (f * vol);
+            let vvol = f * c * (1.0 - st2 / 8.0);
+            let vsv = 0.5 * c * (1.0 - st2 / 8.0);
+            let expected_delta = notional * (a1 * v0 + a * vs * s1);
+            let expected_vega = notional * a * vvol;
+            let expected_gamma =
+                notional * (a2 * v0 + 2.0 * a1 * vs * s1 + a * (vss * s1 * s1 + vs * s2));
+            let expected_vanna = notional * (a1 * vvol + a * vsv * s1);
+            let side = if is_payer { "payer" } else { "receiver" };
+            close(&format!("{side} {vol:e} delta"), got.d1[0], expected_delta);
+            close(&format!("{side} {vol:e} vega"), got.d1[1], expected_vega);
+            close(
+                &format!("{side} {vol:e} gamma"),
+                got.d2[0][0],
+                expected_gamma,
+            );
+            close(
+                &format!("{side} {vol:e} vanna"),
+                got.d2[0][1],
+                expected_vanna,
+            );
+            close(
+                &format!("{side} {vol:e} vanna symmetry"),
+                got.d2[1][0],
+                expected_vanna,
+            );
+        }
+    }
+}
+
+#[test]
 fn normal_swaption_cube_delegates_to_correct_normal_sabr() {
     use ql_ad::Dual2;
     use ql_rates::{SwaptionSabrCube, SwaptionSabrNode};

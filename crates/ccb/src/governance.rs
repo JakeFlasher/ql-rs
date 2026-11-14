@@ -4,7 +4,6 @@
 //! equal time intervals). No independent trigger probabilities are multiplied.
 //! Governance uses supplied legal floors/commitment lengths, not a legal calendar
 //! approximation hidden in the solver. Prices and cashflows are per CB unit.
-
 use crate::{
     CbPricingError, ConvertibleMarketSnapshot, CorporateAction, Date, EventKind,
     ExerciseConflictPriority, InstrumentClass, MissingObservationPolicy, ResolvedConvertibleBond,
@@ -330,6 +329,7 @@ struct GameState {
     closes: [u64; 20],
 }
 
+#[allow(clippy::large_enum_variant)]
 enum EvaluationError {
     MissingState(GameState),
     Pricing(CbPricingError),
@@ -1108,6 +1108,7 @@ impl<'a> Game<'a> {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     fn continuation(&mut self, state: GameState) -> Result<Outcome, EvaluationError> {
         let point = self.points[state.step].clone();
         let mut result = Outcome::zero();
@@ -1166,6 +1167,7 @@ impl<'a> Game<'a> {
         Ok(result)
     }
 
+    #[allow(clippy::result_large_err)]
     fn holder(&mut self, state: GameState) -> Result<Outcome, EvaluationError> {
         let mut result = self.holder_ex_cash(state)?;
         if let Some(date) = self.points[state.step].date {
@@ -1184,6 +1186,7 @@ impl<'a> Game<'a> {
         Ok(result)
     }
 
+    #[allow(clippy::result_large_err)]
     fn holder_ex_cash(&mut self, state: GameState) -> Result<Outcome, EvaluationError> {
         let Some(date) = self.points[state.step].date else {
             return self.continuation(state);
@@ -1286,6 +1289,7 @@ impl<'a> Game<'a> {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     fn vote(&mut self, rejected: Outcome, approved: Outcome) -> Result<Outcome, EvaluationError> {
         let stakes = self.config.shareholders.eligible_stakes()?;
         // Non-recused voters hold only existing equity; equal per-share preferences.
@@ -1326,6 +1330,7 @@ impl<'a> Game<'a> {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     fn board(&mut self, state: GameState, can_propose: bool) -> Result<Outcome, EvaluationError> {
         let mut choices = vec![self.holder(state)?];
         let Some(date) = self.points[state.step].date else {
@@ -1475,6 +1480,7 @@ impl<'a> Game<'a> {
         Ok(best)
     }
 
+    #[allow(clippy::result_large_err)]
     fn evaluate(&mut self, mut state: GameState) -> Result<Outcome, EvaluationError> {
         self.check_spot(state)?;
         let mut result = if self.reference {
@@ -3076,6 +3082,7 @@ fn same_policy_constraints(a: T0T1NodeInput, b: T0T1NodeInput) -> bool {
         && a.limit_down_locked == b.limit_down_locked
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_decision(
     solved: &T0T1SolvedPolicy,
     map: &BTreeMap<T0T1PolicyStateKey, T0T1PolicyDecision>,
@@ -5935,15 +5942,14 @@ impl CoupledGame<'_> {
         let mut continued = state.clone();
         if let Some((dates, cash)) = &call
             && date >= dates.last_conversion
+            && continued.units[i] > 0
         {
-            if continued.units[i] > 0 {
-                continued.claims[i].push(CbPendingInstitutionalClaim::Put {
-                    payment: dates.payment,
-                    cash_per_unit: cash * continued.units[i] as f64,
-                });
-                continued.units[i] = 0;
-                Self::sync(&mut continued);
-            }
+            continued.claims[i].push(CbPendingInstitutionalClaim::Put {
+                payment: dates.payment,
+                cash_per_unit: cash * continued.units[i] as f64,
+            });
+            continued.units[i] = 0;
+            Self::sync(&mut continued);
         }
         let mut alternatives = Vec::new();
         if !mandatory || state.units[i] == 0 {
@@ -7161,7 +7167,7 @@ pub fn advance_cb_institutional_lending_state(
             if spec.default_terms.accrued_coupon {
                 for e in contract
                     .events_on(date)
-                    .into_iter()
+                    .iter()
                     .filter(|e| matches!(e.kind, EventKind::Coupon))
                 {
                     owned_coupon = lending_add(
@@ -10217,6 +10223,7 @@ fn cb10_corporate(
     cb10_pay(s, at, log)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cb10_trade(
     s: &mut CbMultiBlockLendingState,
     config: &CbMultiBlockLendingGameConfig,
@@ -10911,8 +10918,13 @@ fn cb10_cover_and_margin(
                     .min(if price == 0 {
                         u64::MAX
                     } else {
-                        u64::try_from((available / price).min(u128::from(u64::MAX)))
-                            .map_err(|_| invalid("cover overflow"))?
+                        u64::try_from(
+                            available
+                                .checked_div(price)
+                                .unwrap_or(0)
+                                .min(u128::from(u64::MAX)),
+                        )
+                        .map_err(|_| invalid("cover overflow"))?
                     })
             };
             cb10_spend(
@@ -11084,15 +11096,14 @@ pub fn advance_cb_multi_block_lending_state(
             ));
         }
     }
-    if let Some(call) = &input.legal.call_notice {
-        if call.dates.payment > lending_maturity(contract)?.0
+    if let Some(call) = &input.legal.call_notice
+        && (call.dates.payment > lending_maturity(contract)?.0
             || call.dates.payment < call.redemption_date
             || call.redemption_date < call.dates.registration
             || call.dates.registration < call.dates.last_conversion
-            || call.dates.last_conversion < call.dates.last_trade
-        {
-            return Err(invalid("invalid resumed call schedule"));
-        }
+            || call.dates.last_conversion < call.dates.last_trade)
+    {
+        return Err(invalid("invalid resumed call schedule"));
     }
     if node.execution.dividend_fen_per_share > 0
         && config
@@ -11734,7 +11745,7 @@ pub fn advance_cb_multi_block_lending_state(
                 .price_decimals
                 .min(2),
         ));
-        floor = inst_mul(floor / tick + u128::from(floor % tick != 0), tick)?;
+        floor = inst_mul(floor / tick + u128::from(!floor.is_multiple_of(tick)), tick)?;
         if attending > 0
             && attending >= u128::from(config.lending.quorum_shares)
             && m.proposal_price_fen < s.issuer.conversion_price_fen
@@ -12392,10 +12403,10 @@ fn cb10_observe_close(
             };
             let h = &mut s.legal.histories[i];
             h.push(hit);
-            while h.len() > usize::from(rule.window_days) {
+            while h.len() > rule.window_days {
                 h.remove(0);
             }
-            eligible[i] = h.iter().filter(|v| **v).count() >= usize::from(rule.required_days);
+            eligible[i] = h.iter().filter(|v| **v).count() >= rule.required_days;
         }
     }
     execution.call_eligible = eligible[0];
@@ -13007,7 +13018,7 @@ fn v11_geometry<G: V11Game>(
             if menu.len() > max_menu {
                 return Err(CbPricingError::ResourceLimit("V11 menu budget".into()));
             }
-            inst_unique(menu.into_iter())?;
+            inst_unique(menu)?;
         }
     }
     Ok(())
@@ -14629,3 +14640,6 @@ pub use cliff_v12::*;
 
 mod mna_compensation_v13;
 pub use mna_compensation_v13::*;
+
+pub mod ah_connect_v14;
+pub use ah_connect_v14::*;

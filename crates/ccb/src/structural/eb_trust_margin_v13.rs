@@ -349,6 +349,33 @@ fn eligible(
         .collect::<Vec<_>>();
     eb10_subtract(&physical, &frozen)
 }
+
+fn split_fruit_scope(
+    scope: &EbPropertyIntervalV10,
+    boundaries: &[EbPropertyIntervalV10],
+) -> Vec<EbPropertyIntervalV10> {
+    let mut cuts = vec![scope.start, scope.end];
+    for boundary in boundaries {
+        if boundary.lot_id == scope.lot_id {
+            if boundary.start > scope.start && boundary.start < scope.end {
+                cuts.push(boundary.start);
+            }
+            if boundary.end > scope.start && boundary.end < scope.end {
+                cuts.push(boundary.end);
+            }
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts.windows(2)
+        .filter(|w| w[0] < w[1])
+        .map(|w| EbPropertyIntervalV10 {
+            lot_id: scope.lot_id.clone(),
+            start: w[0],
+            end: w[1],
+        })
+        .collect()
+}
 fn debt(s: &EbTrustStateV13) -> Result<ExactRatio, CbPricingError> {
     s.debts
         .values()
@@ -891,31 +918,51 @@ fn dividends(
                     };
                     vec![(l.property.clone(), recipient)]
                 };
+                let fruit_boundaries = s
+                    .registry
+                    .activations
+                    .iter()
+                    .filter(|a| {
+                        s.registry
+                            .orders
+                            .iter()
+                            .any(|o| o.order_id == a.order_id && o.freezes_fruits)
+                    })
+                    .map(|a| a.property.clone())
+                    .collect::<Vec<_>>();
                 for (source, recipient) in recipients {
-                    let controlling_orders = s
-                        .registry
-                        .activations
-                        .iter()
-                        .filter(|a| {
-                            eb10_overlap(&a.property, &source)
-                                && !matches!(a.status, EbOrderStatusV10::Waiting { .. })
-                                && s.registry
-                                    .orders
-                                    .iter()
-                                    .any(|o| o.order_id == a.order_id && o.freezes_fruits)
-                        })
-                        .map(|a| a.order_id.clone())
-                        .collect();
-                    s.dividend_claims.push(EbTrustDividendClaimV13 {
-                        event_id: e.event_id.clone(),
-                        gross_fen: v11_mul(eb10_quantity(&source)?.into(), e.gross_per_share_fen)?,
-                        tax_fen: v11_mul(eb10_quantity(&source)?.into(), e.tax_per_share_fen)?,
-                        source,
-                        recipient,
-                        paid: false,
-                        controlling_orders,
-                        recorded_in_trust: trust(c, l),
-                    });
+                    for fragment in split_fruit_scope(&source, &fruit_boundaries) {
+                        let controlling_orders = s
+                            .registry
+                            .activations
+                            .iter()
+                            .filter(|a| {
+                                eb10_inside(&fragment, &a.property)
+                                    && !matches!(a.status, EbOrderStatusV10::Waiting { .. })
+                                    && s.registry
+                                        .orders
+                                        .iter()
+                                        .any(|o| o.order_id == a.order_id && o.freezes_fruits)
+                            })
+                            .map(|a| a.order_id.clone())
+                            .collect();
+                        s.dividend_claims.push(EbTrustDividendClaimV13 {
+                            event_id: e.event_id.clone(),
+                            gross_fen: v11_mul(
+                                eb10_quantity(&fragment)?.into(),
+                                e.gross_per_share_fen,
+                            )?,
+                            tax_fen: v11_mul(
+                                eb10_quantity(&fragment)?.into(),
+                                e.tax_per_share_fen,
+                            )?,
+                            source: fragment,
+                            recipient: recipient.clone(),
+                            paid: false,
+                            controlling_orders,
+                            recorded_in_trust: trust(c, l),
+                        });
+                    }
                 }
             }
             s.processed.insert(record);
@@ -1318,6 +1365,13 @@ fn act(
             if a != &c.roles.sponsor {
                 return Err(inst_action("not EB sponsor"));
             }
+            if !s
+                .calls
+                .iter()
+                .any(|call| call.status == EbTrustCallStatusV13::Open)
+            {
+                return Err(inst_action("default requires active margin call"));
+            }
             s.defaulted = true;
         }
     }
@@ -1338,6 +1392,7 @@ fn trade(
         || !n.securities_open
         || t.at != n.at
         || s.processed.contains(&format!("trade:{id}"))
+        || !eb10_subtract(&t.property, &eligible(c, s, &n.at)).is_empty()
         || t.property.iter().any(|p| {
             blocked(s, p)
                 || s.elections.iter().any(|e| {

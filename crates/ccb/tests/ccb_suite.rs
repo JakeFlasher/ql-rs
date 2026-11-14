@@ -60289,6 +60289,7 @@ fn afv_bump_pair(
     (price(bump), price(-bump))
 }
 
+#[allow(clippy::needless_range_loop)]
 #[test]
 fn afv_ift_primal_and_tangents_match_central_differences() {
     let calendar = ChinaExchangeCalendar::sse_2024().unwrap();

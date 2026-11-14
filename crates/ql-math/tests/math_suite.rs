@@ -266,8 +266,8 @@ mod math_suite {
             halley_solve(|_| (1.0, f64::NAN, 0.0), 0.0, 1e-8, 4),
             Err(MathError::Singular)
         ));
-        assert!(newton_solve(|x| (x - 1.0, 1e20), 0.0, 1e-8, 4).is_err());
-        assert!(halley_solve(|x| (x - 1.0, 1e20, 0.0), 0.0, 1e-8, 4).is_err());
+        assert!(newton_solve(|x| (x - 1.0, 1e-20), 0.0, 1e-8, 4).is_err());
+        assert!(halley_solve(|x| (x - 1.0, 1e-20, 0.0), 0.0, 1e-8, 4).is_err());
     }
 
     #[test]
@@ -826,5 +826,70 @@ mod stable_frank_and_checked_roots {
         assert!(residual < 2e-12);
         TapeScope::stop_recording();
         println!("Brent TapeVar gradient residual={residual:e}");
+    }
+}
+
+#[test]
+fn w14_large_frank_parameters_and_scale_safe_roots() {
+    use ql_ad::{Dual2, Real};
+    use ql_math::{FrankCopula, brent_solve, brent_solve_ad, halley_solve, newton_solve};
+
+    for theta in [100.0, -100.0, 500.0, -500.0, 1000.0, -1000.0] {
+        let copula = FrankCopula { theta };
+        let c = copula.cdf(0.5, 0.5);
+        let conditional = copula.conditional_cdf_v_given_u(0.5, 0.5);
+        assert!(c.is_finite() && (0.0..=0.5).contains(&c));
+        assert!(conditional.is_finite() && (0.0..=1.0).contains(&conditional));
+        assert!((conditional - 0.5).abs() < 1e-13);
+        if theta == 100.0 {
+            let expected = 0.5 - (2.0 / (1.0 + (-50.0_f64).exp())).ln() / 100.0;
+            assert!((c - expected).abs() < 1e-13);
+        }
+        let jet = FrankCopula {
+            theta: Dual2::<2>::variable(theta, 0),
+        }
+        .cdf(Dual2::from_value(0.5), Dual2::from_value(0.5));
+        assert!(jet.all_lanes_finite());
+    }
+
+    let root = brent_solve(|x| x, -1e308, 1e308, 1e-12, 100).unwrap();
+    assert!(root.abs() < 1e-12);
+    let reversed = brent_solve(|x| x, 1e308, -1e308, 1e-12, 100).unwrap();
+    assert!(reversed.abs() < 1e-12);
+    let p = ql_ad::Dual::<1>::variable(1.0, 0);
+    let jet = brent_solve_ad(
+        |x: ql_ad::Dual<1>| x - p,
+        1.0_f64.next_down(),
+        1.0_f64.next_up(),
+        1e-20,
+        100,
+    )
+    .unwrap();
+    assert_eq!(jet.val, 1.0);
+    assert!((jet.d[0] - 1.0).abs() < 1e-12);
+
+    for scale in [1e-200, 1e200] {
+        let newton = newton_solve(|x| ((x - 1.0) * scale, scale), 0.0, 1e-30, 20).unwrap();
+        let halley = halley_solve(|x| ((x - 1.0) * scale, scale, 0.0), 0.0, 1e-30, 20).unwrap();
+        assert!((newton - 1.0).abs() < 1e-14);
+        assert!((halley - 1.0).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn w14_newton_halley_accept_scale_invariant_ulp_straddle() {
+    for scale in [1e-200, 1.0, 1e200] {
+        let newton =
+            ql_math::newton_solve(|x| ((x * x - 2.0) * scale, 2.0 * x * scale), 1.5, 1e-30, 50)
+                .unwrap();
+        let halley = ql_math::halley_solve(
+            |x| ((x * x - 2.0) * scale, 2.0 * x * scale, 2.0 * scale),
+            1.5,
+            1e-30,
+            50,
+        )
+        .unwrap();
+        assert!((newton * newton - 2.0).abs() <= 4.0 * f64::EPSILON);
+        assert!((halley * halley - 2.0).abs() <= 4.0 * f64::EPSILON);
     }
 }

@@ -2845,6 +2845,7 @@ fn w7_joint_rejects_conflicting_issuer_credit_recovery_and_accepts_shorter_equit
     .unwrap();
 }
 
+#[allow(clippy::needless_range_loop)]
 #[test]
 fn w7_joint_path_tangents_match_calibrated_crn_bumps_and_default_scores() {
     use ccb::*;

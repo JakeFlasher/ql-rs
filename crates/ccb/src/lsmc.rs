@@ -1230,15 +1230,13 @@ fn price_lsmc_cb_internal(
             EventKind::Coupon | EventKind::Redemption if event.date != terminal_date => {
                 step_bond_cash[mapped] += event.cash_amount;
             }
-            EventKind::Default => {
-                if deterministic_default.is_none() {
-                    deterministic_default = Some(mapped);
-                    deterministic_default_cash = Some(crate::resolve::default_settlement(
-                        contract,
-                        event.date,
-                        event.cash_amount,
-                    ));
-                }
+            EventKind::Default if deterministic_default.is_none() => {
+                deterministic_default = Some(mapped);
+                deterministic_default_cash = Some(crate::resolve::default_settlement(
+                    contract,
+                    event.date,
+                    event.cash_amount,
+                ));
             }
             _ => {}
         }
@@ -4048,9 +4046,9 @@ fn compute_lsmc_pathwise_lr_stats(
 
         let mut coupon_rate_term = 0.0;
         let mut coupon_value = 0.0;
-        for step in 1..k {
+        for (step, schedule) in step_schedules.iter().enumerate().take(k).skip(1) {
             let discount = step_dfs.get(step).copied().unwrap_or(0.0) / base_discount;
-            let time = step_schedules[step].time;
+            let time = schedule.time;
             let cash = step_bond_cash.get(step).copied().unwrap_or(0.0);
             coupon_rate_term += time * discount * cash;
             coupon_value += discount * cash;
@@ -4564,11 +4562,11 @@ fn terminal_payoff(
     for priority in contract.event_book.conflict_policy.priority.iter().rev() {
         match priority {
             ExerciseConflictPriority::HolderPut => {
-                if let Some(put) = put {
-                    if put > value {
-                        value = put;
-                        action = StoppingAction::HolderPut;
-                    }
+                if let Some(put) = put
+                    && put > value
+                {
+                    value = put;
+                    action = StoppingAction::HolderPut;
                 }
             }
             ExerciseConflictPriority::IssuerCall => {
@@ -5080,33 +5078,6 @@ fn evaluate_reset_game_paths(
     (values, actions, stops)
 }
 
-#[cfg(test)]
-mod qmc_regressions {
-    use super::*;
-
-    #[test]
-    fn high_dimension_halton_spreads_short_antithetic_path_sets() {
-        let rng = PhiloxRng::new(LsmcConfig::default().seed);
-        assert_eq!(halton_prime(242), 1531);
-        let mut bins = [0usize; 8];
-        let uniforms: Vec<_> = (0..128)
-            .map(|path| {
-                let u = ql_math::norm_cdf(halton_normal(path, 242, &rng));
-                bins[(u * 8.0) as usize] += 1;
-                u
-            })
-            .collect();
-        assert!(
-            bins.iter().all(|count| (8..=24).contains(count)),
-            "{bins:?}"
-        );
-        let mean = uniforms.iter().sum::<f64>() / 128.0;
-        let variance = uniforms.iter().map(|u| (u - mean).powi(2)).sum::<f64>() / 128.0;
-        assert!((mean - 0.5).abs() < 0.04);
-        assert!((variance - 1.0 / 12.0).abs() < 0.02);
-    }
-}
-
 use crate::hybrid_amc::HwHazardCbModel;
 use crate::pide::{
     ConversionDeliveryPolicy, DeliveryClauseConfig, DeliverySpreads, JumpAfvPideConfig,
@@ -5126,6 +5097,7 @@ pub enum DeliveryAmcClaim<'a> {
     FrozenDelivery(&'a ResolvedConversionDelivery),
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum DeliveryPendingEstimator {
     // GBM only; reuse private share/cash/recovery basis rollback and jets.
@@ -5545,6 +5517,7 @@ fn amc_intervals(
     }
     Ok(intervals)
 }
+#[allow(clippy::too_many_arguments)]
 fn amc_paths(
     c: &ResolvedConvertibleBond,
     m: &ConvertibleMarketSnapshot,
@@ -5616,17 +5589,17 @@ fn amc_paths(
                         .observe(history, date, spot.val, strike, k == 0);
                 }
                 for e in c.events_on(date) {
-                    if let Some(bit) = layers.resets.iter().position(|id| *id == e.source_id) {
-                        if layers.active(
+                    if let Some(bit) = layers.resets.iter().position(|id| *id == e.source_id)
+                        && layers.active(
                             c,
                             history,
                             e,
                             spot.val,
                             strike,
                             crate::state::FutureTriggerMode::ExactDiscreteState,
-                        )? {
-                            mask |= 1 << bit;
-                        }
+                        )?
+                    {
+                        mask |= 1 << bit;
                     }
                 }
             }
@@ -5731,6 +5704,7 @@ struct AmcPendingFit {
     fits: [AmcRegression; 4],
     degree: usize,
 }
+#[allow(clippy::large_enum_variant)]
 enum AmcPending {
     Bridge {
         basis: crate::pide::PendingBasisBridge,
@@ -6228,13 +6202,12 @@ fn amc_backward(
                         if !is_put
                             && pending.is_none()
                             && let Some((conversion, cb)) = election
+                            && conversion.val >= mark.val
                         {
-                            if conversion.val >= mark.val {
-                                mark = conversion;
-                                v = conversion;
-                                b = cb;
-                                code = 1;
-                            }
+                            mark = conversion;
+                            v = conversion;
+                            b = cb;
+                            code = 1;
                         }
                         candidates.insert(code, (v, b));
                         if (mark.val - estimate.val).abs() < 1e-10 && mark.d != estimate.d {
@@ -6351,15 +6324,14 @@ fn delivery_amc_run(
     if frozen.is_none() && c.valuation_date != m.valuation_date {
         return Err(amc_error("live delivery AMC anchor mismatch"));
     }
-    if let Some(d) = frozen {
-        if m.valuation_date < d.election_date
+    if let Some(d) = frozen
+        && (m.valuation_date < d.election_date
             || d.settlement_date < d.election_date
             || [d.shares, d.fixed_cash, d.election_value_for_recovery]
                 .iter()
-                .any(|x| !x.is_finite() || *x < 0.0)
-        {
-            return Err(amc_error("invalid frozen AMC delivery"));
-        }
+                .any(|x| !x.is_finite() || *x < 0.0))
+    {
+        return Err(amc_error("invalid frozen AMC delivery"));
     }
     if !spreads.liquidity_oas.is_finite()
         || !spreads.pending_borrow_shift.is_finite()
@@ -6992,4 +6964,31 @@ pub fn price_cb_delivery_amc_with_tangents(
         }
     }
     Ok(result.report)
+}
+
+#[cfg(test)]
+mod qmc_regressions {
+    use super::*;
+
+    #[test]
+    fn high_dimension_halton_spreads_short_antithetic_path_sets() {
+        let rng = PhiloxRng::new(LsmcConfig::default().seed);
+        assert_eq!(halton_prime(242), 1531);
+        let mut bins = [0usize; 8];
+        let uniforms: Vec<_> = (0..128)
+            .map(|path| {
+                let u = ql_math::norm_cdf(halton_normal(path, 242, &rng));
+                bins[(u * 8.0) as usize] += 1;
+                u
+            })
+            .collect();
+        assert!(
+            bins.iter().all(|count| (8..=24).contains(count)),
+            "{bins:?}"
+        );
+        let mean = uniforms.iter().sum::<f64>() / 128.0;
+        let variance = uniforms.iter().map(|u| (u - mean).powi(2)).sum::<f64>() / 128.0;
+        assert!((mean - 0.5).abs() < 0.04);
+        assert!((variance - 1.0 / 12.0).abs() < 0.02);
+    }
 }

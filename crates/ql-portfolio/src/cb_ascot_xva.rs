@@ -122,8 +122,9 @@ pub struct AscotXvaReport {
 
 /// ASCOT exercise strike, independent of the issuer call redemption price.
 /// The modeled floor plus fee retains the legacy arithmetic convention.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum AscotStrikeConvention {
+    #[default]
     ModeledFloorPlusFee,
     ParAccruedFunding {
         accrued_cash_by_step: Vec<f64>,
@@ -132,14 +133,9 @@ pub enum AscotStrikeConvention {
     DirtyStrikeSchedule(Vec<f64>),
 }
 
-impl Default for AscotStrikeConvention {
-    fn default() -> Self {
-        Self::ModeledFloorPlusFee
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum AscotCounterpartyWwrModel {
+    #[default]
     CoxElasticity,
     GaussianCopulaLogOu {
         latent_correlation: f64,
@@ -149,12 +145,6 @@ pub enum AscotCounterpartyWwrModel {
         evaluation_pairs: usize,
         seed: u64,
     },
-}
-
-impl Default for AscotCounterpartyWwrModel {
-    fn default() -> Self {
-        Self::CoxElasticity
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -942,6 +932,7 @@ impl PairMoments {
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 fn gaussian_xva_overlay(
     state: &AscotLatticeState,
     bond: &ConvertibleAscotXvaSpec<'_>,
@@ -1403,6 +1394,7 @@ struct HybridAscotNode {
     forced: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hybrid_ascot_path(
     spec: &ConvertibleAscotXvaSpec<'_>,
     prepared: &PreparedHybridCbModel,
@@ -2064,6 +2056,7 @@ impl ConvertibleNettingSetXvaReport {
         self.cva - self.dva + self.fva
     }
     /// Checked at producer and desk boundaries, including derived totals and aligned profiles.
+    #[allow(clippy::collapsible_if)]
     pub fn validate(&self) -> Result<(), AscotXvaError> {
         let n = self.horizon_times.len();
         if n == 0
@@ -2158,6 +2151,7 @@ impl ConvertibleNettingSetXvaReport {
 }
 
 impl ConvertibleNettingSetXvaRiskReport {
+    #[allow(clippy::collapsible_if)]
     pub fn validate(&self) -> Result<(), AscotXvaError> {
         self.base.validate()?;
         if [
@@ -2429,6 +2423,7 @@ fn netting_strike(
 
 /// Prepare once for surface/direct comparisons. Entity IDs define RNG ordering; same
 /// issuer means one Cox threshold. Issuer/CP/own overlaps are explicitly unsupported.
+#[allow(clippy::collapsible_if)]
 pub fn prepare_convertible_netting_set_xva<'a>(
     trades: &[ConvertibleNettingSetTradeSpec<'a>],
     config: &ConvertibleNettingSetXvaConfig<'a>,
@@ -2853,7 +2848,7 @@ pub fn prepare_convertible_netting_set_xva<'a>(
             let rows = (0..trades.len())
                 .map(|i| {
                     prepared.trade_path(
-                        &outer,
+                        outer,
                         i,
                         p,
                         config.mark_mode,
@@ -2964,6 +2959,7 @@ impl PreparedConvertibleNettingSetXva<'_> {
             .eval_values_at_horizon(state, &key, HybridCbEventSide::PostEvent)?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn trade_path_for(
         &self,
         outer: &[ccb::hybrid_amc::HybridCbJointPoint],
@@ -3176,6 +3172,7 @@ impl PreparedConvertibleNettingSetXva<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn trade_path(
         &self,
         outer: &[ccb::hybrid_amc::HybridCbJointPoint],
@@ -3298,6 +3295,7 @@ fn annuity_derivative(rate: f64, dt: f64) -> f64 {
         ((1.0 + x) * (-x).exp() - 1.0) / rate / rate
     }
 }
+#[allow(clippy::chunks_exact_to_as_chunks)]
 fn component_se(paths: &[NettingXvaComponents]) -> Option<NettingXvaComponents> {
     if paths.len() < 4 || paths.len() % 2 != 0 {
         return None;
@@ -4092,6 +4090,7 @@ impl ConvertibleNettingSetMarginRiskReport {
             clean_value: self.xva_risk.clean_value,
         }
     }
+    #[allow(clippy::collapsible_if)]
     pub fn validate(&self) -> Result<(), AscotXvaError> {
         self.xva_risk.validate()?;
         let n = self.xva_risk.base.horizon_times.len();
@@ -4254,6 +4253,7 @@ impl<T: SensitivityImScalar> LedgerRun<T> {
         )
     }
 }
+#[allow(clippy::chunks_exact_to_as_chunks)]
 fn paired_margin_se(paths: &[[f64; 10]]) -> Option<[f64; 10]> {
     if paths.len() < 4 || paths.len() % 2 != 0 {
         return None;
@@ -4517,6 +4517,7 @@ impl PreparedConvertibleNettingSetXva<'_> {
     ) -> Result<LedgerRun<T>, AscotXvaError> {
         self.run_margin_impl(tape, cfg, risk, laws, slots, diagnostics, 0, None)
     }
+    #[allow(clippy::too_many_arguments)]
     fn run_margin_impl<T: SensitivityImScalar>(
         &self,
         tape: &[Vec<LedgerNode<T>>],
@@ -4784,6 +4785,7 @@ fn checked_margin_jet(
     })
 }
 impl PreparedConvertibleNettingSetXva<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn margin_jet(
         &self,
         view: &NettingTradeView<'_, '_>,
@@ -4938,6 +4940,7 @@ impl PreparedConvertibleNettingSetXva<'_> {
         checked_margin_jet(slice.value.eval_value_gradient_hessian(state, &key)?, kink)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn margin_spatial_jet(
         &self,
         view: &NettingTradeView<'_, '_>,
@@ -4997,6 +5000,7 @@ impl PreparedConvertibleNettingSetXva<'_> {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn margin_unit_path<const N: usize>(
         &self,
         view: &NettingTradeView<'_, '_>,
@@ -5950,6 +5954,7 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
         )
     }
 
+    #[allow(clippy::collapsible_if)]
     fn prepare_incremental_tape<const N: usize>(
         &self,
         cache: &MarginCache<N>,
@@ -7692,6 +7697,7 @@ impl<'a> PreparedConvertibleXvaRoutingUniverse<'a> {
     pub fn new(sets: Vec<PreparedConvertibleNettingSetXva<'a>>) -> Result<Self, AscotXvaError> {
         Self::with_observations(sets, &[])
     }
+    #[allow(clippy::collapsible_if)]
     fn with_observations(
         mut sets: Vec<PreparedConvertibleNettingSetXva<'a>>,
         observations: &[f64],
@@ -8409,6 +8415,7 @@ struct CachedRoutingReplay {
     path_values: Vec<[f64; 10]>,
     path_derivatives: Vec<Vec<[f64; 10]>>,
 }
+#[allow(clippy::type_complexity)]
 struct RoutingReplayCache {
     sets: Vec<std::collections::BTreeMap<Vec<(usize, u64)>, std::sync::Arc<CachedRoutingReplay>>>,
     remaining_values: usize,
@@ -10273,6 +10280,7 @@ fn stress_usage(
 }
 type StressMemo =
     std::collections::BTreeMap<(usize, usize, Vec<u64>), std::sync::Arc<LedgerRun<StressDual>>>;
+#[allow(clippy::collapsible_if)]
 fn stress_run(
     cache: &PreparedConvertibleCreditStressCache<'_, '_>,
     s: usize,
@@ -12323,5 +12331,11 @@ mod canonical_clock_tests {
 mod cross_factor_v12;
 pub use cross_factor_v12::*;
 
+pub mod curve_quote_v14;
+pub use curve_quote_v14::*;
+
 mod quote_novation_v13;
 pub use quote_novation_v13::*;
+
+pub mod upfront_novation_v14;
+pub use upfront_novation_v14::*;

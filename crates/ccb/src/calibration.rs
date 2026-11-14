@@ -1,4 +1,5 @@
 mod eb_panel;
+mod eb_rolling_panel;
 mod rolling_panel;
 use crate::afv::{
     AfvPdeConfig, AfvPdeIftGreeksReport, price_afv_pde_with_ift_from_origin,
@@ -11,6 +12,7 @@ use crate::market::ConvertibleMarketSnapshot;
 use crate::resolve::ResolvedConvertibleBond;
 use crate::risk::{CbModel, CbPricingRequest, RiskRequest, try_price_cb};
 pub use eb_panel::*;
+pub use eb_rolling_panel::*;
 use ql_credit::SurvivalProbabilityCurve;
 use ql_math::brent_solve;
 pub use rolling_panel::*;
@@ -2427,6 +2429,9 @@ impl DataSvd {
             .filter(|s| **s > tolerance * largest && **s > 0.0)
             .count()
     }
+    pub(crate) fn singular_values(&self) -> &[f64] {
+        &self.singular
+    }
     fn condition(&self, tolerance: f64) -> f64 {
         if self.singular.is_empty() || self.rank(tolerance) < self.singular.len() {
             f64::INFINITY
@@ -4827,6 +4832,7 @@ fn hybrid_evaluate(
     Ok(e)
 }
 
+#[allow(clippy::needless_range_loop)]
 pub fn calibrate_cb_cross_currency_ah_delivery_panel_joint(
     rows: &[CbHybridDeliveryPanelRow<'_>],
     config: &CbHybridDeliveryCalibrationConfig,
@@ -4866,16 +4872,16 @@ pub fn calibrate_cb_cross_currency_ah_delivery_panel_joint(
         let base = hybrid_shifts(row, &vec![0.0; cfg.initial_shifts.len()]);
         let mut low = base.clone();
         let mut high = base;
-        for k in 0..low.len() {
+        for (low_entry, high_entry) in low.iter_mut().zip(high.iter_mut()) {
             for j in 0..cfg.initial_shifts.len() {
                 let a: f64 = row
                     .loadings
                     .iter()
-                    .filter(|l| l.parameter == low[k].0 && l.column == j)
+                    .filter(|l| l.parameter == low_entry.0 && l.column == j)
                     .map(|l| l.coefficient)
                     .sum();
-                low[k].1 += (a * cfg.bounds[j].0).min(a * cfg.bounds[j].1);
-                high[k].1 += (a * cfg.bounds[j].0).max(a * cfg.bounds[j].1);
+                low_entry.1 += (a * cfg.bounds[j].0).min(a * cfg.bounds[j].1);
+                high_entry.1 += (a * cfg.bounds[j].0).max(a * cfg.bounds[j].1);
             }
         }
         for shifts in [&low, &high] {
@@ -5046,14 +5052,10 @@ impl DataSvd {
         let null: Vec<f64> = (0..n)
             .map(|j| drows.iter().zip(&dual).map(|(b, u)| b[j] * u).sum())
             .collect();
-        for k in rank..n {
-            let v = self.right[k]
-                .iter()
-                .zip(&null)
-                .map(|(v, n)| v * n)
-                .sum::<f64>();
+        for right in self.right.iter().skip(rank) {
+            let v = right.iter().zip(&null).map(|(v, n)| v * n).sum::<f64>();
             for j in 0..n {
-                dc[j] += self.right[k][j] * v;
+                dc[j] += right[j] * v;
             }
         }
         dc

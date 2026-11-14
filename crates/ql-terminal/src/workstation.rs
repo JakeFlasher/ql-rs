@@ -172,6 +172,8 @@ pub struct DeskWorkstation {
     convertible_desk_snapshot: Option<ConvertibleDeskSnapshot>,
     convertible_quote_novation_snapshot:
         Option<crate::scenario::ConvertibleQuoteNovationDeskSnapshot>,
+    convertible_multi_pillar_quote_snapshot:
+        Option<crate::curve_quote_v14::ConvertibleMultiPillarQuoteDeskSnapshot>,
     convertible_cross_factor_stress_snapshot:
         Option<crate::scenario::ConvertibleCrossFactorStressDeskSnapshot>,
     convertible_predeal_snapshot: Option<crate::scenario::ConvertiblePreDealDeskSnapshot>,
@@ -294,6 +296,7 @@ impl DeskWorkstation {
             convertible_desk_snapshot: None,
             convertible_cross_factor_stress_snapshot: None,
             convertible_quote_novation_snapshot: None,
+            convertible_multi_pillar_quote_snapshot: None,
             convertible_predeal_snapshot: None,
             convertible_credit_stress_snapshot: None,
             convertible_margin_risk: None,
@@ -326,6 +329,7 @@ impl DeskWorkstation {
             self.convertible_credit_stress_snapshot = None;
             self.convertible_cross_factor_stress_snapshot = None;
             self.convertible_quote_novation_snapshot = None;
+            self.convertible_multi_pillar_quote_snapshot = None;
             self.convertible_snapshot_market = None;
             self.convertible_snapshot_base_market = None;
         }
@@ -346,6 +350,7 @@ impl DeskWorkstation {
         self.convertible_credit_stress_snapshot = None;
         self.convertible_cross_factor_stress_snapshot = None;
         self.convertible_quote_novation_snapshot = None;
+        self.convertible_multi_pillar_quote_snapshot = None;
         self.convertible_desk_snapshot = Some(snapshot);
     }
 
@@ -447,10 +452,51 @@ impl DeskWorkstation {
         self.convertible_quote_novation_snapshot = None;
     }
 
+    /// Atomically install the owned multi-pillar quote proposal.  Installing
+    /// never executes a compression/novation decision or mutates the portfolio
+    /// DAG; any market/scenario change invalidates it with the other desk
+    /// snapshots.
+    pub fn try_install_convertible_multi_pillar_quote_snapshot(
+        &mut self,
+        snapshot: crate::curve_quote_v14::ConvertibleMultiPillarQuoteDeskSnapshot,
+    ) -> Result<(), &'static str> {
+        snapshot.validate()?;
+        if snapshot.base().snapshot.scenario != self.scenario
+            || snapshot.base().market_binding.ref_date != self.scenario_market().ref_date
+            || !ql_portfolio::same_market_snapshot(
+                &snapshot.base().market_binding,
+                &self.scenario_market(),
+            )
+        {
+            return Err("multi-pillar quote snapshot differs from current market/scenario");
+        }
+        self.convertible_multi_pillar_quote_snapshot = Some(snapshot);
+        Ok(())
+    }
+
+    pub fn convertible_multi_pillar_quote_snapshot(
+        &self,
+    ) -> Option<&crate::curve_quote_v14::ConvertibleMultiPillarQuoteDeskSnapshot> {
+        self.convertible_multi_pillar_quote_snapshot
+            .as_ref()
+            .filter(|s| {
+                s.base().snapshot.scenario == self.scenario
+                    && ql_portfolio::same_market_snapshot(
+                        &s.base().market_binding,
+                        &self.scenario_market(),
+                    )
+            })
+    }
+
+    pub fn clear_convertible_multi_pillar_quote_snapshot(&mut self) {
+        self.convertible_multi_pillar_quote_snapshot = None;
+    }
+
     pub fn clear_convertible_credit_stress_snapshot(&mut self) {
         self.convertible_credit_stress_snapshot = None;
         self.convertible_cross_factor_stress_snapshot = None;
         self.convertible_quote_novation_snapshot = None;
+        self.convertible_multi_pillar_quote_snapshot = None;
     }
     pub fn try_install_convertible_credit_stress_snapshot(
         &mut self,
@@ -601,6 +647,7 @@ impl DeskWorkstation {
         self.convertible_credit_stress_snapshot = None;
         self.convertible_cross_factor_stress_snapshot = None;
         self.convertible_quote_novation_snapshot = None;
+        self.convertible_multi_pillar_quote_snapshot = None;
         self.convertible_snapshot_market = None;
         self.convertible_snapshot_base_market = None;
     }
@@ -648,6 +695,7 @@ impl DeskWorkstation {
             self.convertible_credit_stress_snapshot = None;
             self.convertible_cross_factor_stress_snapshot = None;
             self.convertible_quote_novation_snapshot = None;
+            self.convertible_multi_pillar_quote_snapshot = None;
         }
         let stale = self
             .convertible_snapshot_market

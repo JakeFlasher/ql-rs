@@ -181,6 +181,7 @@ impl ConvertibleDeskSnapshot {
         Ok(())
     }
 
+    #[allow(clippy::collapsible_if)]
     pub fn with_netting_set_xva(
         mut self,
         report: std::sync::Arc<ql_portfolio::ConvertibleNettingSetXvaReport>,
@@ -429,6 +430,7 @@ impl ConvertibleDeskSnapshot {
         self.frontier_analysis = Some(analysis);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         as_of: ql_time::Date,
         scenario: ScenarioKind,
@@ -472,6 +474,7 @@ impl ConvertibleDeskSnapshot {
     /// Legacy cash constructor: accrued_cash is PER UNIT, cash_pv is the whole book.
     /// With no gross notional supplied, zero-net displays use one face unit.
     /// Book callers should use try_from_book_cash with their actual gross face.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_cash(
         as_of: ql_time::Date,
         scenario: ScenarioKind,
@@ -518,6 +521,7 @@ impl ConvertibleDeskSnapshot {
     }
 
     /// Checked book-cash constructor. Accrued cash and PV are both signed BOOK totals.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_from_book_cash(
         as_of: ql_time::Date,
         scenario: ScenarioKind,
@@ -1291,6 +1295,7 @@ pub struct ConvertibleCrossFactorStressDeskSnapshot {
     pub compression_hedge: Option<std::sync::Arc<ql_portfolio::ConvertibleCompressionHedgeReport>>,
 }
 impl ConvertibleCrossFactorStressDeskSnapshot {
+    #[allow(clippy::collapsible_if)]
     pub fn validate(&self) -> Result<(), &'static str> {
         self.snapshot.validate()?;
         let h = &self.market_binding.heston_params;
@@ -1444,7 +1449,10 @@ impl ConvertibleQuoteNovationDeskSnapshot {
             {
                 return Err("displayed channels do not pull back the bound primitive report");
             }
-        } else if self.channels.is_some() && self.proposal.is_none() {
+        } else if self.channels.is_some()
+            && (self.proposal.is_none()
+                || self.proposal.as_ref().is_some_and(|p| p.winner.is_none()))
+        {
             return Err("quote channels require a bound primitive report or proposal");
         }
         for set in &self.legal_sets {

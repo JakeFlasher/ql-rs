@@ -40,7 +40,7 @@ fn strict_convertible_api_rejects_bad_terms_without_poisoning_cached_values() {
     let valid = trade(6);
     let mut dag = PortfolioDag::new();
     let original = dag
-        .try_evaluate_portfolio_typed(&[valid.clone()], &market)
+        .try_evaluate_portfolio_typed(std::slice::from_ref(&valid), &market)
         .unwrap();
     let cached = dag.cached_trade_valuation(6).unwrap().clone();
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
@@ -97,7 +97,7 @@ fn strict_convertible_api_rejects_bad_terms_without_poisoning_cached_values() {
             ..market.clone()
         };
         assert!(
-            dag.try_evaluate_portfolio_typed(&[valid.clone()], &invalid)
+            dag.try_evaluate_portfolio_typed(std::slice::from_ref(&valid), &invalid)
                 .is_err()
         );
     }
@@ -984,7 +984,8 @@ fn netting_book_adapter_preserves_units_and_rejects_mismatched_rows() {
         payoff: ConvertibleExposurePayoff::CbLinkedClaim,
     };
     let report =
-        evaluate_convertible_book_netting_set_xva(&[position], &[trade.clone()], &xva).unwrap();
+        evaluate_convertible_book_netting_set_xva(&[position], std::slice::from_ref(&trade), &xva)
+            .unwrap();
     let risk = NettingXvaRiskConfig {
         factors: vec![
             NettingXvaRiskFactor::CounterpartyBaseHazard,
@@ -994,9 +995,13 @@ fn netting_book_adapter_preserves_units_and_rejects_mismatched_rows() {
         include_trade_marginals: true,
         include_removals: true,
     };
-    let risk_report =
-        evaluate_convertible_book_netting_set_xva_risk(&[position], &[trade.clone()], &xva, &risk)
-            .unwrap();
+    let risk_report = evaluate_convertible_book_netting_set_xva_risk(
+        &[position],
+        std::slice::from_ref(&trade),
+        &xva,
+        &risk,
+    )
+    .unwrap();
     assert_eq!(risk_report.base, report);
     assert_eq!(risk_report.allocations[0].signed_face_notional, -500.0);
     assert!(
@@ -1007,15 +1012,26 @@ fn netting_book_adapter_preserves_units_and_rejects_mismatched_rows() {
     ); // one pair is not a variance sample
     assert!(risk_report.sensitivities[1].derivative.unwrap().dva > 0.0);
     assert!(
-        evaluate_convertible_book_netting_set_xva_risk(&[], &[trade.clone()], &xva, &risk).is_err()
+        evaluate_convertible_book_netting_set_xva_risk(
+            &[],
+            std::slice::from_ref(&trade),
+            &xva,
+            &risk
+        )
+        .is_err()
     );
     let wrong = ResolvedConvertiblePosition {
         signed_face_notional: 500.0,
         ..position
     };
     assert!(
-        evaluate_convertible_book_netting_set_xva_risk(&[wrong], &[trade.clone()], &xva, &risk)
-            .is_err()
+        evaluate_convertible_book_netting_set_xva_risk(
+            &[wrong],
+            std::slice::from_ref(&trade),
+            &xva,
+            &risk
+        )
+        .is_err()
     );
     assert_eq!(report.net_face_notional, -500.0);
     assert_eq!(report.gross_face_notional, 500.0);

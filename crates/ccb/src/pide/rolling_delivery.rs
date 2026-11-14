@@ -344,6 +344,7 @@ impl RollingContext<'_> {
             }),
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn destination(
         &self,
         e: &DeliveryEngine<'_>,
@@ -387,15 +388,14 @@ impl RollingContext<'_> {
                     trigger: Some(rule),
                     ..
                 } = &event.kind
+                    && e.active(observed, event, Some(rule), spot, strike)?
                 {
-                    if e.active(observed, event, Some(rule), spot, strike)? {
-                        let k = e
-                            .resets
-                            .iter()
-                            .position(|(_, id)| id == &event.source_id)
-                            .ok_or_else(|| invalid("rolling reset owner"))?;
-                        next |= 1 << k;
-                    }
+                    let k = e
+                        .resets
+                        .iter()
+                        .position(|(_, id)| id == &event.source_id)
+                        .ok_or_else(|| invalid("rolling reset owner"))?;
+                    next |= 1 << k;
                 }
             }
         }
@@ -444,6 +444,19 @@ impl RollingContext<'_> {
         let mut cash = old.1.clone();
         let traded =
             date != e.contract.valuation_date && e.contract.calendar.is_business_day(date)?;
+        let observed = traded
+            && matches!(
+                self.status(date),
+                crate::state::ObservationStatus::Traded | crate::state::ObservationStatus::LimitHit
+            );
+        let reset_event = e
+            .contract
+            .events_on(date)
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::Reset { .. }));
+        if !observed && !reset_event {
+            return Ok(old.clone());
+        }
         for mask in 0..e.variants.len() {
             let strike = e.terms(mask, date, TermsStage::CloseObservation, notice).0;
             let barriers: Vec<_> = e
@@ -507,6 +520,20 @@ impl RollingContext<'_> {
                     }
                     cuts.sort_by(|a, b| a.val.total_cmp(&b.val));
                     cuts.dedup_by(|a, b| a.val == b.val);
+                    let boundary_tie = barriers.iter().any(|(_, barrier)| {
+                        let tolerance = 1e-12 * (1.0 + barrier.val.abs());
+                        (barrier.val - a).abs() <= tolerance
+                            || (barrier.val - b).abs() <= tolerance
+                            || (barrier.val - spot).abs() <= tolerance
+                    });
+                    if cuts.len() == 2 && !boundary_tie {
+                        let mid = (cuts[0] + cuts[1]) * 0.5;
+                        let destination = self
+                            .destination(e, mask, history, date, mid.val, strike, notice, None)?;
+                        values[row][i] = old.0[destination][i];
+                        cash[row][i] = old.1[destination][i];
+                        continue;
+                    }
                     let mut v = jc(0.0);
                     let mut c = jc(0.0);
                     let mut mass = 0.0;
@@ -692,6 +719,7 @@ impl DeliveryTransport for RollingContext<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn price_cb_rolling_window_jump_delivery_with_tangents(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -700,6 +728,35 @@ pub fn price_cb_rolling_window_jump_delivery_with_tangents(
     clauses: &DeliveryClauseConfig,
     spreads: DeliverySpreads,
     config: &CbRollingDeliveryPideConfig,
+    risk: &CbRollingDeliveryTangentRequest<'_>,
+) -> Result<CbRollingDeliveryPideReport, CbPricingError> {
+    price_cb_rolling_window_jump_delivery_with_sessions_and_tangents(
+        contract,
+        market,
+        jumps,
+        delivery,
+        clauses,
+        spreads,
+        config,
+        &[],
+        risk,
+    )
+}
+
+/// Session-aware rolling delivery entry point.  The historical wrapper above
+/// intentionally retains its zero-session behaviour; callers that provide
+/// future observation statuses must use this entry point so Suspended,
+/// LimitHit and Traded dates are consumed by the exact history DFA.
+#[allow(clippy::too_many_arguments)]
+pub fn price_cb_rolling_window_jump_delivery_with_sessions_and_tangents(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    jumps: Option<CcbJumpModel>,
+    delivery: &ConversionDeliveryPolicy,
+    clauses: &DeliveryClauseConfig,
+    spreads: DeliverySpreads,
+    config: &CbRollingDeliveryPideConfig,
+    future_sessions: &[crate::calibration::CbRollingObservationSession],
     risk: &CbRollingDeliveryTangentRequest<'_>,
 ) -> Result<CbRollingDeliveryPideReport, CbPricingError> {
     rolling_price(
@@ -712,7 +769,7 @@ pub fn price_cb_rolling_window_jump_delivery_with_tangents(
         config,
         risk,
         &[],
-        &[],
+        future_sessions,
         None,
         (true, true),
         None,
@@ -728,6 +785,7 @@ pub(crate) fn validate_rolling_sessions(
         if s.date <= c.valuation_date
             || s.date > c.spec.spec.maturity_date
             || sessions[..i].iter().any(|old| old.date == s.date)
+            || i > 0 && s.date <= sessions[i - 1].date
             || !c.calendar.is_business_day(s.date)?
         {
             return Err(invalid(

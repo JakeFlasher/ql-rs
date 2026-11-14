@@ -255,6 +255,7 @@ pub struct HwGaussianStep {
     pub covariance: [[f64; 4]; 4],
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn hw_gaussian_step(
     a: f64,
     sigma_r: f64,
@@ -1394,6 +1395,7 @@ impl HybridCbEvaluatorValue for Result<f64, CbPricingError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn fit_hybrid_cb_chebyshev_slice<F, V>(
     horizon_time: f64,
     conditioned_hazard_y: f64,
@@ -1478,7 +1480,7 @@ where
     }
     let mut max_error: f64 = 0.0;
     // Held-out Chebyshev midpoints are deliberately distinct from the node set.
-    let checks = degree.min(4).max(1);
+    let checks = degree.clamp(1, 4);
     for i in 0..checks {
         let wx = (i as f64 + 0.37) / checks as f64;
         let log_spot = log_spot_bounds.0 + wx * (log_spot_bounds.1 - log_spot_bounds.0);
@@ -1542,6 +1544,7 @@ impl HybridCbChebyshevSlice {
 
     /// Held-out error is a diagnostic, not a global bound. Keep slices owned by
     /// one immutable pricing context; event-state equality alone is insufficient.
+    #[allow(clippy::too_many_arguments)]
     pub fn eval_at_horizon_or_fallback<F>(
         &self,
         horizon_time: f64,
@@ -3879,15 +3882,14 @@ impl<'a> HybridCbJointSampler<'a> {
                     })
                     .collect();
                 if let HybridCbRiskDirection::IssuerParallelHazard { issuer_index: i } = *direction
+                    && !previous.issuer_defaulted[i]
                 {
-                    if !previous.issuer_defaulted[i] {
-                        let derivative = self.issuer_scale_tangents[i][k] * unit_masses[i];
-                        lane.issuer_default_score += if cumulative[i] >= thresholds[i] {
-                            derivative * (-masses[i]).exp() / -(-masses[i]).exp_m1()
-                        } else {
-                            -derivative
-                        };
-                    }
+                    let derivative = self.issuer_scale_tangents[i][k] * unit_masses[i];
+                    lane.issuer_default_score += if cumulative[i] >= thresholds[i] {
+                        derivative * (-masses[i]).exp() / -(-masses[i]).exp_m1()
+                    } else {
+                        -derivative
+                    };
                 }
             }
             let mut states = Vec::with_capacity(self.equities.len());

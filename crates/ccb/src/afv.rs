@@ -1023,27 +1023,26 @@ fn two_factor_core_price(
             false,
             FutureTriggerMode::ImpliedBarrierApproximation,
         )?;
-        if let Some(date) = date.filter(|_| left_time > 0.0) {
-            if !contract
+        if let Some(date) = date.filter(|_| left_time > 0.0)
+            && !contract
                 .events_on(date)
                 .iter()
                 .any(|e| matches!(e.kind, EventKind::Default))
+        {
+            for action in crate::resolve::passive_actions_on(contract, market, date)
+                .iter()
+                .rev()
             {
-                for action in crate::resolve::passive_actions_on(contract, market, date)
+                let cash = contract
+                    .events_on(date)
                     .iter()
-                    .rev()
-                {
-                    let cash = contract
-                        .events_on(date)
-                        .iter()
-                        .find(|e| {
-                            e.source_id == action.source_id()
-                                && matches!(e.kind, EventKind::CorporateAction(_))
-                        })
-                        .map_or(0.0, |e| e.cash_amount);
-                    for (v, b) in next_values.iter_mut().zip(&mut next_bonds) {
-                        apply_corporate_action_jump(action, cash, &spots, v, b);
-                    }
+                    .find(|e| {
+                        e.source_id == action.source_id()
+                            && matches!(e.kind, EventKind::CorporateAction(_))
+                    })
+                    .map_or(0.0, |e| e.cash_amount);
+                for (v, b) in next_values.iter_mut().zip(&mut next_bonds) {
+                    apply_corporate_action_jump(action, cash, &spots, v, b);
                 }
             }
         }
@@ -1114,7 +1113,7 @@ pub fn price_two_factor_cb(
     config: &TwoFactorCbConfig,
 ) -> Result<TwoFactorCbResult, crate::errors::CcbError> {
     validate_two_factor_config(config)?;
-    let mut baseline_config = config.clone();
+    let mut baseline_config = *config;
     baseline_config.rate_volatility = 0.0;
     baseline_config.credit_rate_beta = 0.0;
     baseline_config.equity_credit_correlation = 0.0;
@@ -1122,14 +1121,14 @@ pub fn price_two_factor_cb(
     let baseline_report = two_factor_core_price(contract, market, &baseline_config)?.0;
     let (report, rate_grid_min, rate_grid_max) = two_factor_core_price(contract, market, config)?;
 
-    let mut vol_bump_config = config.clone();
+    let mut vol_bump_config = *config;
     vol_bump_config.rate_volatility += 0.001;
     let bumped_report = two_factor_core_price(contract, market, &vol_bump_config)?.0;
     let rate_volatility_dv01 = bumped_report.total_price - report.total_price;
 
     let corr_bump = 0.01;
-    let mut corr_up_config = config.clone();
-    let mut corr_down_config = config.clone();
+    let mut corr_up_config = *config;
+    let mut corr_down_config = *config;
     corr_up_config.equity_rate_correlation =
         (corr_up_config.equity_rate_correlation + corr_bump).min(0.989);
     corr_down_config.equity_rate_correlation =
@@ -1969,6 +1968,7 @@ struct IftOutput<'a> {
     vega_origin: Option<&'a ConvertibleMarketSnapshot>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn price_afv_pde_core(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -2054,6 +2054,7 @@ struct AfvResetTape<'a, const N: usize, const B: usize> {
     slices: std::cell::RefCell<std::collections::BTreeMap<(usize, Date), AfvResetSlice<N, B>>>,
 }
 impl<const N: usize, const B: usize> AfvResetTape<'_, N, B> {
+    #[allow(clippy::too_many_arguments)]
     fn select(
         &self,
         date: Date,
@@ -5051,27 +5052,26 @@ fn heston_core_price(
             false,
             config.future_trigger_mode,
         )?;
-        if let Some(date) = date.filter(|_| left_time > 0.0) {
-            if !contract
+        if let Some(date) = date.filter(|_| left_time > 0.0)
+            && !contract
                 .events_on(date)
                 .iter()
                 .any(|e| matches!(e.kind, EventKind::Default))
+        {
+            for action in crate::resolve::passive_actions_on(contract, market, date)
+                .iter()
+                .rev()
             {
-                for action in crate::resolve::passive_actions_on(contract, market, date)
+                let cash = contract
+                    .events_on(date)
                     .iter()
-                    .rev()
-                {
-                    let cash = contract
-                        .events_on(date)
-                        .iter()
-                        .find(|e| {
-                            e.source_id == action.source_id()
-                                && matches!(e.kind, EventKind::CorporateAction(_))
-                        })
-                        .map_or(0.0, |e| e.cash_amount);
-                    for (v, b) in next_values.iter_mut().zip(&mut next_bonds) {
-                        apply_corporate_action_jump(action, cash, &spots, v, b);
-                    }
+                    .find(|e| {
+                        e.source_id == action.source_id()
+                            && matches!(e.kind, EventKind::CorporateAction(_))
+                    })
+                    .map_or(0.0, |e| e.cash_amount);
+                for (v, b) in next_values.iter_mut().zip(&mut next_bonds) {
+                    apply_corporate_action_jump(action, cash, &spots, v, b);
                 }
             }
         }
@@ -5483,10 +5483,10 @@ fn coupled_clause_grid(
             min_scheduled_k = min_scheduled_k.min(k);
             max_scheduled_k = max_scheduled_k.max(k);
         }
-        if let crate::contract::CorporateAction::PartialRedemption { fraction, .. } = action {
-            if date > contract.valuation_date {
-                redemptions.push((date, fraction.clamp(0.0, 1.0)));
-            }
+        if let crate::contract::CorporateAction::PartialRedemption { fraction, .. } = action
+            && date > contract.valuation_date
+        {
+            redemptions.push((date, fraction.clamp(0.0, 1.0)));
         }
     }
     let kmax = k0.max(max_scheduled_k);
@@ -5650,11 +5650,11 @@ fn coupled_clause_core(
     };
     let mut v = vec![vec![0.0; m]; layers * states];
     let mut b = vec![vec![terminal_cash; m]; layers * states];
-    for l in 0..layers {
+    for (l, strike) in strikes.iter().enumerate() {
         for state in 0..states {
             for i in 0..m {
                 let conversion =
-                    maturity_principal / spec.face_per_unit * ratio(strikes[l]) * spots[i];
+                    maturity_principal / spec.face_per_unit * ratio(*strike) * spots[i];
                 let index = l * states + state;
                 if contract.conversion_is_available(terminal_date) && conversion > terminal_cash {
                     v[index][i] = conversion;
@@ -6190,13 +6190,13 @@ fn coupled_clause_core(
             }
         }
         if conversion_available {
-            for l in 0..layers {
+            for (l, strike) in strikes.iter().enumerate() {
                 for state in 0..states {
                     for i in 0..m {
                         let index = l * states + state;
                         let conversion = event_date.map_or(principal_at_step, principal_before)
                             / spec.face_per_unit
-                            * ratio(strikes[l])
+                            * ratio(*strike)
                             * spots[i];
                         if conversion > v[index][i] {
                             b[index][i] = 0.0;
@@ -6335,6 +6335,7 @@ fn coupled_clause_core(
 }
 
 // Bilinear interpolation on descending strikes and a uniform log-spot grid.
+#[allow(clippy::too_many_arguments)]
 fn coupled_table_value(
     table: &[Vec<f64>],
     strikes: &[f64],

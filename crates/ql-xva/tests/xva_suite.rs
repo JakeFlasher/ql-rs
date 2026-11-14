@@ -1069,3 +1069,229 @@ fn checked_vega_curvature_proxy_requires_vol_quotes_and_preserves_diagnostics() 
             .is_err()
     );
 }
+
+#[test]
+fn w14_r3_f10_named_vega_curvature_registry_checks_bindings() {
+    use ql_xva::*;
+    let class = |id: &str| {
+        CheckedSensitivityImModel::new(
+            vec![SensitivityImFactor {
+                id: id.into(),
+                risk_weight: 1.0,
+                concentration_threshold: None,
+            }],
+            &[vec![1.0]],
+        )
+        .unwrap()
+    };
+    let cross = CheckedCrossClassImModel::new(
+        [class("ir"), class("cr"), class("eq")],
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    )
+    .unwrap();
+    let registry = CheckedVegaCurvatureFactorRegistry {
+        vega: vec![
+            VegaFactorDescriptor {
+                quote_id: "a".into(),
+                unit: VolQuoteUnit::DecimalNormal,
+            },
+            VegaFactorDescriptor {
+                quote_id: "b".into(),
+                unit: VolQuoteUnit::DecimalLognormal,
+            },
+            VegaFactorDescriptor {
+                quote_id: "c".into(),
+                unit: VolQuoteUnit::DecimalNormal,
+            },
+        ],
+        curvature: vec![
+            CurvatureFactorDescriptor {
+                factor_ids: ["a".into(), "b".into()],
+                units: [MarginShockUnit::SpotCurrency, MarginShockUnit::DecimalRate],
+            },
+            CurvatureFactorDescriptor {
+                factor_ids: ["a".into(), "c".into()],
+                units: [MarginShockUnit::SpotCurrency, MarginShockUnit::DecimalRate],
+            },
+            CurvatureFactorDescriptor {
+                factor_ids: ["b".into(), "c".into()],
+                units: [MarginShockUnit::SpotCurrency, MarginShockUnit::DecimalRate],
+            },
+        ],
+    };
+    let binding = CheckedVegaCurvatureImModel {
+        delta: cross.clone(),
+        vega: Some(cross.clone()),
+        curvature: Some(cross),
+    }
+    .try_new_with_registry(registry.clone())
+    .unwrap();
+    let delta = [1.0_f64, 0.5, -0.25];
+    let vega = [
+        NamedVolatilityQuoteSensitivity {
+            quote_id: "a".into(),
+            unit: VolQuoteUnit::DecimalNormal,
+            sensitivity: 1.0,
+            shock: 0.01,
+        },
+        NamedVolatilityQuoteSensitivity {
+            quote_id: "b".into(),
+            unit: VolQuoteUnit::DecimalLognormal,
+            sensitivity: 2.0,
+            shock: 0.01,
+        },
+        NamedVolatilityQuoteSensitivity {
+            quote_id: "c".into(),
+            unit: VolQuoteUnit::DecimalNormal,
+            sensitivity: 3.0,
+            shock: 0.01,
+        },
+    ];
+    let curvature = registry
+        .curvature
+        .iter()
+        .map(|d| NamedCurvatureMarginProxy {
+            factor_ids: d.factor_ids.clone(),
+            units: d.units,
+            shocks: [1.0, 1e-4],
+            hessian: 0.5,
+        })
+        .collect::<Vec<_>>();
+    let result = binding
+        .evaluate_named(
+            &delta,
+            Some(&vega),
+            Some(&curvature),
+            MarginDerivativeScope::PrimitiveScalarChannels,
+        )
+        .unwrap();
+    assert!(result.total.is_finite() && result.total > 0.0);
+
+    let mut unknown = vega.clone();
+    unknown[2].quote_id = "unknown".into();
+    assert_eq!(
+        binding
+            .evaluate_named(
+                &delta,
+                Some(&unknown),
+                Some(&curvature),
+                MarginDerivativeScope::PrimitiveScalarChannels,
+            )
+            .unwrap_err(),
+        VegaCurvatureRegistryError::UnknownFactor
+    );
+    let mut wrong_unit = vega.clone();
+    wrong_unit[1].unit = VolQuoteUnit::DecimalNormal;
+    assert_eq!(
+        binding
+            .evaluate_named(
+                &delta,
+                Some(&wrong_unit),
+                Some(&curvature),
+                MarginDerivativeScope::PrimitiveScalarChannels,
+            )
+            .unwrap_err(),
+        VegaCurvatureRegistryError::MismatchedUnit
+    );
+    let mut duplicate = curvature.clone();
+    duplicate[1].factor_ids = ["b".into(), "a".into()];
+    assert_eq!(
+        binding
+            .evaluate_named(
+                &delta,
+                Some(&vega),
+                Some(&duplicate),
+                MarginDerivativeScope::PrimitiveScalarChannels,
+            )
+            .unwrap_err(),
+        VegaCurvatureRegistryError::DuplicateFactor
+    );
+    assert_eq!(
+        binding
+            .evaluate_named(
+                &delta,
+                Some(&vega[..2]),
+                Some(&curvature),
+                MarginDerivativeScope::PrimitiveScalarChannels,
+            )
+            .unwrap_err(),
+        VegaCurvatureRegistryError::MissingFactor
+    );
+}
+
+#[test]
+fn w14_k4a_bucketed_margin_aggregates_multiple_buckets() {
+    use ql_ad::Dual2;
+    use ql_xva::*;
+    let model = CheckedBucketedVegaCurvatureImModel::new(BucketedVegaCurvatureImSpecV14 {
+        parameter_version: "w14".into(),
+        factors: vec![
+            BucketedVegaFactorV14 {
+                id: "eq-vol".into(),
+                risk_class: SimmRiskClass::Equity,
+                bucket_id: "eq".into(),
+                underlying_id: "eq".into(),
+                expiry_days: 365.0,
+                underlying_tenor_years: 1.0,
+                unit: BucketedVolQuoteUnitV14::DecimalNormal,
+                risk_weight: 1.0,
+                concentration_group: 0,
+            },
+            BucketedVegaFactorV14 {
+                id: "swaption-vol".into(),
+                risk_class: SimmRiskClass::InterestRate,
+                bucket_id: "usd".into(),
+                underlying_id: "usd".into(),
+                expiry_days: 730.0,
+                underlying_tenor_years: 5.0,
+                unit: BucketedVolQuoteUnitV14::DecimalLognormal,
+                risk_weight: 1.0,
+                concentration_group: 0,
+            },
+        ],
+        concentration_thresholds: vec![100.0],
+        within_bucket_correlations: vec![vec![vec![1.0]], vec![vec![1.0]]],
+        between_bucket_correlations: vec![vec![1.0, 0.25], vec![0.25, 1.0]],
+        curvature_within_bucket_correlations: vec![vec![vec![1.0]], vec![vec![1.0]]],
+        curvature_between_bucket_correlations: vec![vec![1.0, 0.25], vec![0.25, 1.0]],
+        curvature_convention: BucketedCurvatureConventionV14::SymmetricRepricingProxy,
+    })
+    .unwrap();
+    let vega = vec![
+        BucketedVegaInputV14 {
+            factor_id: "eq-vol".into(),
+            volatility: Dual2::<2>::variable(0.2, 0),
+            cash_vega_per_unit_vol: Dual2::from_value(10.0),
+        },
+        BucketedVegaInputV14 {
+            factor_id: "swaption-vol".into(),
+            volatility: Dual2::variable(0.3, 1),
+            cash_vega_per_unit_vol: Dual2::from_value(8.0),
+        },
+    ];
+    let repricing = vec![
+        BucketedCurvatureRepricingV14 {
+            factor_id: "eq-vol".into(),
+            base_value: Dual2::from_value(10.0),
+            up_value: Dual2::from_value(13.0),
+            down_value: Dual2::from_value(9.0),
+        },
+        BucketedCurvatureRepricingV14 {
+            factor_id: "swaption-vol".into(),
+            base_value: Dual2::from_value(8.0),
+            up_value: Dual2::from_value(10.0),
+            down_value: Dual2::from_value(7.0),
+        },
+    ];
+    let result = model
+        .evaluate(
+            Dual2::from_value(0.0),
+            &vega,
+            Some(&repricing),
+            MarginDerivativeScope::FixedPrimitiveInputs,
+        )
+        .unwrap();
+    assert_eq!(result.bucket_vega_margins.len(), 2);
+    assert_eq!(result.bucket_curvature_margins.len(), 2);
+    assert!(result.vega_margin.val > 0.0 && result.curvature_margin.val > 0.0);
+}

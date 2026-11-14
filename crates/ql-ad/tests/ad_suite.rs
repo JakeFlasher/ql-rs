@@ -389,6 +389,125 @@ fn quotient_safe_box_retains_legacy_bits_and_nonfinite_semantics() {
 }
 
 #[test]
+fn quotient_ieee_box_boundaries_and_scaled_rescue() {
+    let lower = f64::from_bits(0x37f0_0000_0000_0000);
+    let upper = f64::from_bits(0x47f0_0000_0000_0000);
+    let seed = Dual::<5>::variable(1.0, 0);
+    assert!(seed.d[1..].iter().all(|&x| x.to_bits() == 0));
+    let seed2 = Dual2::<5>::variable(1.0, 0);
+    assert!(seed2.d1[1..].iter().all(|&x| x.to_bits() == 0));
+    assert!(seed2.d2.iter().flatten().all(|&x| x.to_bits() == 0));
+
+    for value in [lower, upper, lower.next_down(), upper.next_up()] {
+        let q = Dual::<5>::from_value(value) / Dual::<5>::from_value(1.0);
+        assert_eq!(q.val.to_bits(), value.to_bits());
+        let q2 = Dual2::<5>::from_value(value) / Dual2::<5>::from_value(1.0);
+        assert_eq!(q2.val.to_bits(), value.to_bits());
+    }
+    for zero in [0.0_f64, -0.0] {
+        let q = Dual::<5>::from_value(zero) / Dual::<5>::from_value(1.0);
+        assert_eq!(q.val.to_bits(), zero.to_bits());
+        let q2 = Dual2::<5>::from_value(zero) / Dual2::<5>::from_value(1.0);
+        assert_eq!(q2.val.to_bits(), zero.to_bits());
+    }
+    let subnormal = f64::from_bits(1);
+    assert_eq!(
+        (Dual::<5>::from_value(subnormal) / Dual::<5>::from_value(1.0))
+            .val
+            .to_bits(),
+        subnormal.to_bits()
+    );
+    for nonfinite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let q = Dual::<5>::from_value(nonfinite) / Dual::<5>::from_value(1.0);
+        assert!(q.val.is_nan() == nonfinite.is_nan());
+        let q2 = Dual2::<5>::from_value(nonfinite) / Dual2::<5>::from_value(1.0);
+        assert!(q2.val.is_nan() == nonfinite.is_nan());
+    }
+
+    let rescued = Dual::<1> {
+        val: 1e-300,
+        d: [1e-300],
+    } / Dual::<1>::from_value(1e-90);
+    assert_eq!(rescued.val, 1e-210);
+    assert_eq!(rescued.d[0], 1e-210);
+    let rescued2 = Dual2::<1> {
+        val: 1e100,
+        d1: [0.0],
+        d2: [[0.0]],
+    } / Dual2::<1> {
+        val: 1e90,
+        d1: [1e-200],
+        d2: [[0.0]],
+    };
+    assert_eq!(rescued2.val, 1e10);
+    assert_eq!(rescued2.d1[0], -1e-280);
+}
+
+#[test]
+fn quotient_subnormal_intermediate_keeps_full_precision_for_dual_jets() {
+    fn scaled_product(x: f64, y: f64, b: f64) -> f64 {
+        let (mx, ex) = libm::frexp(x);
+        let (my, ey) = libm::frexp(y);
+        let (mb, eb) = libm::frexp(b);
+        libm::scalbn((mx * my) / mb, ex + ey - eb)
+    }
+    fn ulps(a: f64, b: f64) -> u64 {
+        if a == b {
+            return 0;
+        }
+        let order = |x: f64| {
+            let bits = x.to_bits();
+            if bits & (1_u64 << 63) == 0 {
+                bits | (1_u64 << 63)
+            } else {
+                !bits
+            }
+        };
+        order(a).abs_diff(order(b))
+    }
+
+    let x = 1.2345678901234567e-305;
+    let b = 1e10;
+    let y = 1e200;
+    let numerator = x * b;
+
+    // The first derivative recurrence contains (-a / b, b') / b.  Its
+    // divided factor is subnormal, while the final product is normal.
+    let dual = Dual::<2> {
+        val: numerator,
+        d: [0.0, 1e308],
+    } / Dual::<2> { val: b, d: [y, y] };
+    let expected_dual = scaled_product(-dual.val, y, b);
+    assert!(
+        ulps(dual.d[0], expected_dual) < 4,
+        "Dual quotient lost precision: got={:?}, expected={:?}, ulps={}",
+        dual.d[0],
+        expected_dual,
+        ulps(dual.d[0], expected_dual)
+    );
+
+    // The mixed second derivative has the same recurrence term
+    // (-q'_0, b'_1) / b, exercising the path through Dual2 as well.
+    let dual2 = Dual2::<2> {
+        val: numerator,
+        d1: [numerator, 1e308],
+        d2: [[0.0; 2]; 2],
+    } / Dual2::<2> {
+        val: b,
+        d1: [0.0, y],
+        d2: [[0.0; 2]; 2],
+    };
+    let expected_dual2 = scaled_product(-dual2.d1[0], y, b);
+    assert!(
+        ulps(dual2.d2[0][1], expected_dual2) < 4,
+        "Dual2 quotient lost precision: got={:?}, expected={:?}, ulps={}",
+        dual2.d2[0][1],
+        expected_dual2,
+        ulps(dual2.d2[0][1], expected_dual2)
+    );
+}
+
+#[test]
 fn checked_ift_rejects_poisoned_jets_and_rewinds_tape() {
     for poison in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         for lane in 0..4 {

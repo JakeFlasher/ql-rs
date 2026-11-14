@@ -1762,6 +1762,7 @@ fn wave5_sabr_specialized_fit_uses_origin_vega_and_unclipped_hazard_bounds() {
     }
 }
 
+#[allow(clippy::needless_range_loop)]
 #[test]
 fn wave5_panel_afv_ift_mixed_quotes_match_original_market_fd_and_reuse_solves() {
     let (c, m) = fixture_with_face(11.0, 250.0);
@@ -5057,4 +5058,539 @@ fn w13_rolling_attribution_put_reset_and_immutable_oas_stages() {
     assert!((a.stage_values[0] - 100.0).abs() < 1e-9);
     assert!((a.stage_values[1] - 150.0).abs() < 1e-9);
     assert!(a.price_components[4] < 0.0);
+}
+
+#[test]
+fn w14_r1_f03_ascot_post_amortization_notional_and_recall_strike() {
+    let (base, mut market) = fixture_with_face(10.0, 100.0);
+    let valuation = base.valuation_date;
+    let mut spec = base.spec.spec.clone();
+    spec.corporate_actions = vec![
+        CorporateAction::PartialRedemption {
+            effective_date: valuation,
+            fraction: 0.5,
+            source_id: "w14-historical-half".into(),
+        },
+        CorporateAction::PartialRedemption {
+            effective_date: valuation.add_days(180),
+            fraction: 0.5,
+            source_id: "w14-future-half".into(),
+        },
+    ];
+    let validated = spec.validate().unwrap();
+    let actions = validated.spec.corporate_actions.clone();
+    let historical = CbHistoricalState {
+        closes: &[],
+        corporate_actions: &actions,
+        observed_at: Timestamp("2024-01-03T16:00:00+08:00".into()),
+        missing_observation_policy: MissingObservationPolicy::Skip,
+    };
+    let contract =
+        resolve_contract(validated, &base.calendar, valuation, Some(&historical)).unwrap();
+    assert!((contract.state.outstanding_principal - 50.0).abs() < 1e-12);
+    let future_redemptions: Vec<_> = contract
+        .event_book
+        .events
+        .iter()
+        .filter(|event| event.date > valuation && matches!(event.kind, EventKind::Redemption))
+        .collect();
+    let partial = future_redemptions
+        .iter()
+        .find(|event| event.source_id == "w14-future-half")
+        .expect("future partial redemption");
+    assert!((partial.cash_amount - 25.0).abs() < 1e-12);
+
+    market.discount_curve.discounts.fill(1.0);
+    market.credit_curve = None;
+    market.credit_recovery = None;
+    market.equity_surface.as_mut().unwrap().flat_volatility = 0.0;
+    let report = price_convertible_asset_swap_schedule(
+        &contract,
+        &market,
+        &AscotTermSheetSpec {
+            cb_market_dirty_price: 120.0,
+            asset_swap_spread_bps: 0.0,
+            equity_buyer_funding_spread_bps: 0.0,
+            recall_penalty_amortization_power: 1.0,
+            american_exercise_steps: 16,
+        },
+    )
+    .unwrap();
+    let expected_strip = contract
+        .event_book
+        .events
+        .iter()
+        .filter(|event| {
+            event.date > valuation
+                && matches!(event.kind, EventKind::Coupon | EventKind::Redemption)
+        })
+        .map(|event| event.cash_amount)
+        .sum::<f64>();
+    assert!((report.credit_strip_dirty_value - expected_strip).abs() < 1e-10);
+    assert!(report.initial_recall_strike_price >= 50.0);
+    assert!(report.initial_recall_strike_price < 100.0);
+}
+
+#[test]
+fn w14_r1_f04_ascot_zero_and_tiny_volatility_exact_martingale() {
+    let (contract, mut market) = fixture(10.0);
+    market.discount_curve.discounts.fill((-0.03_f64).exp());
+    market.borrow_curve = Some(CurveSnapshot {
+        times: vec![1.0],
+        values: vec![0.01],
+        extrapolation: CurveExtrapolation::FlatForward,
+    });
+    let sheet = |cb_market_dirty_price| AscotTermSheetSpec {
+        cb_market_dirty_price,
+        asset_swap_spread_bps: 0.0,
+        equity_buyer_funding_spread_bps: 0.0,
+        recall_penalty_amortization_power: 1.0,
+        american_exercise_steps: 32,
+    };
+    market.equity_surface.as_mut().unwrap().flat_volatility = 0.0;
+    let zero = price_convertible_asset_swap_schedule(&contract, &market, &sheet(110.0)).unwrap();
+    market.equity_surface.as_mut().unwrap().flat_volatility = 1e-8;
+    let tiny = price_convertible_asset_swap_schedule(&contract, &market, &sheet(110.0)).unwrap();
+    assert!(
+        (tiny.model_ascot_american_option_value - zero.model_ascot_american_option_value).abs()
+            < 1e-7
+    );
+    assert!((tiny.ascot_option_delta_per_unit - zero.ascot_option_delta_per_unit).abs() < 1e-7);
+    assert!(zero.model_ascot_american_option_value.is_finite());
+    assert!(tiny.model_ascot_american_option_value.is_finite());
+}
+
+#[test]
+fn w14_k1_eb_rolling_panel_joint_fit_transforms_ift_and_six_wedge_basis() {
+    let (contract, mut market) = fixture(100.0);
+    market.spot = 100.0;
+    market.equity_surface.as_mut().unwrap().spot = 100.0;
+    market.credit_curve = None;
+    market.credit_recovery = None;
+    let model = EbTwoNameJumpModel {
+        intensities: EbMarkedIntensityCurve {
+            end_times: vec![1.0],
+            issuer_only: vec![0.1],
+            underlying_only: vec![0.1],
+            common: vec![0.02],
+        },
+        issuer_only_stock_loss: 0.0,
+        nondefault_jumps: None,
+        live_default: EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery: 0.4 },
+    };
+    let delivery = EbTwoNameDeliveryPolicy {
+        issuer_default: EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { recovery: 0.0 },
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    let levels = [1.0];
+    let collateral = EbRollingCollateralTerms {
+        share_levels: &levels,
+        initial_level: 0,
+        observation_dates: &[],
+        maintenance_rule: TriggerRule {
+            threshold: 0.8,
+            window_days: 1,
+            required_days: 1,
+            direction: TriggerDirection::AtMost,
+            missing_policy: MissingObservationPolicy::CountAsNonQualifying,
+        },
+        initial_maintenance_history: None,
+        restore_coverage: 1.0,
+        liquidation_haircut: 0.1,
+        pending_segregated_fraction: 0.2,
+        pending_unsecured_recovery: 0.3,
+        pending_fixed_cash_recovery: 0.4,
+    };
+    let clauses = DeliveryClauseConfig::default();
+    let numerics = EbRollingPledgePideConfig {
+        rolling: w13_panel_numerics(),
+        poisson_tail_tolerance: 1e-10,
+        max_uniformization_terms: 256,
+        max_collateral_states: 4,
+    };
+    let loads0 = [EbRollingPanelLoading {
+        column: 0,
+        parameter: EbRollingPanelParameter::Primitive(EbRollingPledgeRiskParameter::Market(
+            EbTwoNameRiskParameter::Spot,
+        )),
+        coefficient: 1.0,
+    }];
+    let loads1 = [EbRollingPanelLoading {
+        column: 1,
+        parameter: EbRollingPanelParameter::Primitive(EbRollingPledgeRiskParameter::Market(
+            EbTwoNameRiskParameter::ParallelRate,
+        )),
+        coefficient: 1.0,
+    }];
+    let mut rows = [
+        EbRollingPanelRow {
+            row_id: "w14-dirty",
+            contract: &contract,
+            market: &market,
+            model: &model,
+            delivery: &delivery,
+            collateral: &collateral,
+            clauses: &clauses,
+            future_sessions: &[],
+            spreads: DeliverySpreads::default(),
+            numerics: &numerics,
+            instrument: EbRollingPanelInstrument::Bond(EbRollingPledgeClaim::LiveConvertible),
+            quote: DeliveryFitQuote::CashPerPosition {
+                target: 0.0,
+                weight: 1.0,
+                scale: 1.0,
+            },
+            loadings: &loads0,
+            oas_reference: None,
+        },
+        EbRollingPanelRow {
+            row_id: "w14-cash",
+            contract: &contract,
+            market: &market,
+            model: &model,
+            delivery: &delivery,
+            collateral: &collateral,
+            clauses: &clauses,
+            future_sessions: &[],
+            spreads: DeliverySpreads::default(),
+            numerics: &numerics,
+            instrument: EbRollingPanelInstrument::Bond(EbRollingPledgeClaim::LiveConvertible),
+            quote: DeliveryFitQuote::CashPerPosition {
+                target: 0.0,
+                weight: 1.0,
+                scale: 1.0,
+            },
+            loadings: &loads1,
+            oas_reference: None,
+        },
+    ];
+    let config = EbRollingPanelFitConfig {
+        solver: CbHybridDeliveryCalibrationConfig {
+            initial_shifts: vec![0.0, 0.0],
+            bounds: vec![(-0.01, 0.01), (-0.01, 0.01)],
+            scales: vec![1.0, 1.0],
+            prior_center: vec![0.0, 0.0],
+            prior_precision: vec![0.0, 0.0],
+            gradient_tolerance: 1e-8,
+            ..Default::default()
+        },
+        transforms: vec![
+            EbRollingPanelTransform::LogAbove { floor: 0.0 },
+            EbRollingPanelTransform::LogitBetween {
+                lower: -0.1,
+                upper: 0.1,
+            },
+        ],
+        quote_risk_method: EbRollingPanelRiskMethod::ExactSquareIft,
+        quote_tolerance: 1e-8,
+        inverse_backward_tolerance: 1e-10,
+        max_rows: 4,
+        max_total_work: 100_000,
+    };
+    let prepared = prepare_eb_rolling_panel(&rows, &config).unwrap();
+    let at_zero = evaluate_eb_rolling_panel(&prepared, &[1.0, 0.0]).unwrap();
+    for (row, target) in rows.iter_mut().zip(at_zero.native_quotes) {
+        row.quote = DeliveryFitQuote::CashPerPosition {
+            target,
+            weight: 1.0,
+            scale: 1.0,
+        };
+    }
+    let prepared = prepare_eb_rolling_panel(&rows, &config).unwrap();
+    let fit = calibrate_eb_rolling_pledge_panel_joint(&prepared).unwrap();
+    assert!(fit.fit.converged, "{:?}", fit.fit.termination);
+    assert!(fit.quote_risk.relative_backward_residual < 1e-10);
+    assert!(fit.quote_risk.by_quote.is_some());
+    for method in [
+        EbRollingPanelRiskMethod::ScaledWeightedPseudoinverse,
+        EbRollingPanelRiskMethod::FrozenWeightGaussNewton { ridge: 1e-12 },
+    ] {
+        let mut risk_config = config.clone();
+        risk_config.quote_risk_method = method;
+        let risk_prepared = prepare_eb_rolling_panel(&rows, &risk_config).unwrap();
+        let risk_fit = calibrate_eb_rolling_pledge_panel_joint(&risk_prepared).unwrap();
+        let risk = checked_eb_rolling_panel_quote_risk(&risk_prepared, &risk_fit.fit).unwrap();
+        assert!(risk.relative_backward_residual < 1e-8);
+    }
+    let basis = attribute_eb_rolling_pledge_panel_basis(&prepared, fit, (-0.5, 1.0));
+    let basis = basis.unwrap();
+    for attribution in basis.live_bond_attribution {
+        assert!(attribution.price_identity_residual.abs() < 1e-15);
+        assert!(attribution.spread_identity_residual.abs() < 1e-15);
+        assert!(
+            attribution
+                .debt_equivalent_oas
+                .windows(2)
+                .any(|pair| pair[0].signum() != pair[1].signum() && pair[1].abs() > pair[0].abs())
+        );
+    }
+}
+
+#[test]
+fn w14_k1_eb_rolling_panel_ridge_inverse_and_multiyear_anchor() {
+    let (contract, mut market) = fixture(10.0);
+    market.spot = 100.0;
+    market.equity_surface.as_mut().unwrap().spot = 100.0;
+    market.credit_curve = None;
+    market.credit_recovery = None;
+    let model = EbTwoNameJumpModel {
+        intensities: EbMarkedIntensityCurve {
+            end_times: vec![1.0, 3.0],
+            issuer_only: vec![0.1, 0.1],
+            underlying_only: vec![0.1, 0.1],
+            common: vec![0.02, 0.02],
+        },
+        issuer_only_stock_loss: 0.0,
+        nondefault_jumps: None,
+        live_default: EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery: 0.4 },
+    };
+    let delivery = EbTwoNameDeliveryPolicy {
+        issuer_default: EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { recovery: 0.0 },
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    let levels = [1.0];
+    let collateral = EbRollingCollateralTerms {
+        share_levels: &levels,
+        initial_level: 0,
+        observation_dates: &[],
+        maintenance_rule: TriggerRule {
+            threshold: 0.8,
+            window_days: 1,
+            required_days: 1,
+            direction: TriggerDirection::AtMost,
+            missing_policy: MissingObservationPolicy::CountAsNonQualifying,
+        },
+        initial_maintenance_history: None,
+        restore_coverage: 1.0,
+        liquidation_haircut: 0.1,
+        pending_segregated_fraction: 0.2,
+        pending_unsecured_recovery: 0.3,
+        pending_fixed_cash_recovery: 0.4,
+    };
+    let clauses = DeliveryClauseConfig::default();
+    let mut rolling = w13_panel_numerics();
+    rolling.positive_spot_bounds = (1.0, 1_000.0);
+    let numerics = EbRollingPledgePideConfig {
+        rolling,
+        poisson_tail_tolerance: 1e-10,
+        max_uniformization_terms: 256,
+        max_collateral_states: 4,
+    };
+    let risk_loadings = [
+        EbRollingPanelLoading {
+            column: 0,
+            parameter: EbRollingPanelParameter::Primitive(EbRollingPledgeRiskParameter::Market(
+                EbTwoNameRiskParameter::Spot,
+            )),
+            coefficient: 1.0,
+        },
+        EbRollingPanelLoading {
+            column: 1,
+            parameter: EbRollingPanelParameter::Primitive(EbRollingPledgeRiskParameter::Market(
+                EbTwoNameRiskParameter::ParallelRate,
+            )),
+            coefficient: 1.0,
+        },
+    ];
+    let make_risk_row = |row_id, quote| EbRollingPanelRow {
+        row_id,
+        contract: &contract,
+        market: &market,
+        model: &model,
+        delivery: &delivery,
+        collateral: &collateral,
+        clauses: &clauses,
+        future_sessions: &[],
+        spreads: DeliverySpreads::default(),
+        numerics: &numerics,
+        instrument: EbRollingPanelInstrument::Bond(EbRollingPledgeClaim::LiveConvertible),
+        quote,
+        loadings: &risk_loadings,
+        oas_reference: None,
+    };
+    let rows = [
+        make_risk_row(
+            "w14-ridge-0",
+            DeliveryFitQuote::CashPerPosition {
+                target: 0.0,
+                weight: 1.0,
+                scale: 1.0,
+            },
+        ),
+        make_risk_row(
+            "w14-ridge-1",
+            DeliveryFitQuote::CashPerPosition {
+                target: 0.0,
+                weight: 2.0,
+                scale: 0.5,
+            },
+        ),
+        make_risk_row(
+            "w14-ridge-2",
+            DeliveryFitQuote::CashPerPosition {
+                target: 0.0,
+                weight: 3.0,
+                scale: 2.0,
+            },
+        ),
+    ];
+    let config = EbRollingPanelFitConfig {
+        solver: CbHybridDeliveryCalibrationConfig {
+            initial_shifts: vec![0.0, 0.0],
+            bounds: vec![(-1.0, 1.0); 2],
+            scales: vec![1.0, 1.0],
+            prior_center: vec![0.0, 0.0],
+            prior_precision: vec![0.0, 0.0],
+            ..Default::default()
+        },
+        transforms: vec![],
+        quote_risk_method: EbRollingPanelRiskMethod::FrozenWeightGaussNewton { ridge: 1e-2 },
+        quote_tolerance: 1e-12,
+        inverse_backward_tolerance: 1e-11,
+        max_rows: 4,
+        max_total_work: 100,
+    };
+    let prepared = prepare_eb_rolling_panel(&rows, &config).unwrap();
+    // Keep the risk regression independent of PIDE discretization noise.
+    let jacobian = vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![1.0, 1.0]];
+    let fit = CbDeliveryCalibrationReport {
+        fitted_shifts: vec![0.0, 0.0],
+        model_quotes: vec![0.0, 0.0, 0.0],
+        standardized_residuals: vec![0.0, 0.0, 0.0],
+        cash_components: vec![0.0, 0.0, 0.0],
+        quote_jacobian: jacobian.clone(),
+        cash_jacobian: vec![vec![0.0, 0.0]; 3],
+        data_singular_values: vec![],
+        effective_rank: 2,
+        identifiable: true,
+        condition_number: 1.0,
+        active_bounds: vec![false, false],
+        prior_used: false,
+        branch_status: vec![DeliveryDerivativeStatus::SmoothBranch; 3],
+        projected_gradient_inf_norm: 0.0,
+        weighted_objective: 0.0,
+        termination: JumpCalibrationTermination::ProjectedGradient,
+        converged: true,
+        iterations: 0,
+        primal_rollbacks: 0,
+        transport_steps: 0,
+        validation_rollbacks: 0,
+        refinement_quote_changes: vec![],
+    };
+    let risk = checked_eb_rolling_panel_quote_risk(&prepared, &fit).unwrap();
+    assert_eq!(risk.status, EbRollingPanelRiskStatus::Available);
+    assert!(
+        risk.relative_backward_residual < 1e-11,
+        "relative backward residual = {}",
+        risk.relative_backward_residual
+    );
+    let inverse = risk.by_quote.as_ref().unwrap();
+    let weights: [f64; 3] = [1.0, 2.0, 3.0];
+    let scales: [f64; 3] = [1.0, 0.5, 2.0];
+    let ridge = 1e-2;
+    let objective_minimizer = |bump: &[f64; 3]| -> [f64; 2] {
+        let mut lhs = [[ridge, 0.0], [0.0, ridge]];
+        let mut rhs = [0.0, 0.0];
+        for i in 0..3 {
+            let w = weights[i] / scales[i].powi(2);
+            for j in 0..2 {
+                rhs[j] += w * jacobian[i][j] * bump[i];
+                for k in 0..2 {
+                    lhs[j][k] += w * jacobian[i][j] * jacobian[i][k];
+                }
+            }
+        }
+        let det = lhs[0][0] * lhs[1][1] - lhs[0][1] * lhs[1][0];
+        [
+            (rhs[0] * lhs[1][1] - lhs[0][1] * rhs[1]) / det,
+            (lhs[0][0] * rhs[1] - rhs[0] * lhs[1][0]) / det,
+        ]
+    };
+    for quote in 0..3 {
+        let h = 1e-6;
+        let mut up = [0.0; 3];
+        let mut down = [0.0; 3];
+        up[quote] = h;
+        down[quote] = -h;
+        let high = objective_minimizer(&up);
+        let low = objective_minimizer(&down);
+        for j in 0..2 {
+            let finite_difference = (high[j] - low[j]) / (2.0 * h);
+            assert!((finite_difference - inverse[quote][j]).abs() < 1e-9);
+        }
+    }
+
+    let anchor_loadings = [EbRollingPanelLoading {
+        column: 0,
+        parameter: EbRollingPanelParameter::Primitive(EbRollingPledgeRiskParameter::Market(
+            EbTwoNameRiskParameter::Spot,
+        )),
+        coefficient: 1.0,
+    }];
+    let atm_grid_strike = f64::from_bits(market.spot.to_bits() + 1);
+    assert!((atm_grid_strike - market.spot).abs() <= 2.0 * f64::EPSILON * market.spot);
+    let anchor_row = EbRollingPanelRow {
+        row_id: "w14-multiyear-anchor",
+        contract: &contract,
+        market: &market,
+        model: &model,
+        delivery: &delivery,
+        collateral: &collateral,
+        clauses: &clauses,
+        future_sessions: &[],
+        spreads: DeliverySpreads::default(),
+        numerics: &numerics,
+        instrument: EbRollingPanelInstrument::Anchor(EbTwoNameAnchor::EquityCall {
+            time: 2.5,
+            // One ULP above spot is still the ATM grid node, but selects the
+            // left payoff branch and therefore exposes the interpolation knot.
+            strike: atm_grid_strike,
+        }),
+        quote: DeliveryFitQuote::CashPerPosition {
+            target: 0.0,
+            weight: 1.0,
+            scale: 1.0,
+        },
+        loadings: &anchor_loadings,
+        oas_reference: None,
+    };
+    let anchor_config = EbRollingPanelFitConfig {
+        solver: CbHybridDeliveryCalibrationConfig {
+            initial_shifts: vec![0.0],
+            bounds: vec![(-1.0, 1.0)],
+            scales: vec![1.0],
+            prior_center: vec![0.0],
+            prior_precision: vec![1.0],
+            ..Default::default()
+        },
+        transforms: vec![],
+        quote_risk_method: EbRollingPanelRiskMethod::ScaledWeightedPseudoinverse,
+        quote_tolerance: 1e-10,
+        inverse_backward_tolerance: 1e-10,
+        max_rows: 1,
+        max_total_work: 10,
+    };
+    let mut anchor_rows = [anchor_row];
+    let native_quote = {
+        let anchor_prepared = prepare_eb_rolling_panel(&anchor_rows, &anchor_config).unwrap();
+        let evaluation = evaluate_eb_rolling_panel(&anchor_prepared, &[0.0]).unwrap();
+        assert!(evaluation.native_quotes[0].is_finite());
+        assert!(evaluation.quote_jacobian[0][0].is_finite());
+        assert_eq!(
+            evaluation.branch_status[0],
+            DeliveryDerivativeStatus::InterpolationKnot
+        );
+        evaluation.native_quotes[0]
+    };
+    anchor_rows[0].quote = DeliveryFitQuote::CashPerPosition {
+        target: native_quote,
+        weight: 1.0,
+        scale: 1.0,
+    };
+    let anchor_prepared = prepare_eb_rolling_panel(&anchor_rows, &anchor_config).unwrap();
+    let fit = calibrate_eb_rolling_pledge_panel_joint(&anchor_prepared).unwrap();
+    assert_eq!(fit.quote_risk.status, EbRollingPanelRiskStatus::Nonsmooth);
+    assert!(fit.quote_risk.by_quote.is_none());
 }

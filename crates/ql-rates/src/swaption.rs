@@ -83,6 +83,9 @@ impl EuropeanSwaption {
         fwd: &F,
         normal_vol: T,
     ) -> T {
+        if normal_vol.to_f64().is_nan() || normal_vol.val() < 0.0 {
+            return T::from_f64(f64::NAN);
+        }
         assert!(
             normal_vol.all_lanes_finite(),
             "swaption volatility must be finite"
@@ -90,16 +93,31 @@ impl EuropeanSwaption {
         let (s, a, _) = self.forward_annuity(ois, fwd);
         let st = normal_vol * self.expiry.sqrt();
         let om = if self.is_payer { 1.0 } else { -1.0 };
-        if st.val().abs() <= 1e-14 {
-            return T::from_f64(self.notional)
-                * a
-                * (T::from_f64(om) * (s - self.strike)).max_val(T::zero());
+        if normal_vol.val() == 0.0 || self.expiry == 0.0 {
+            let intrinsic = (T::from_f64(om) * (s - self.strike)).max_val(T::zero());
+            if normal_vol.val() == 0.0 && self.expiry > 0.0 && s.val() == self.strike {
+                // At a curve-seeded ATM point the forward max is a kink.  A
+                // zero-valued singular jet poisons only derivative lanes;
+                // its primal stays zero.  With no forward lanes, retain the
+                // right-volatility jet used by ql-vol's bachelier_greeks.
+                let kink = if s.has_nonzero_derivative_lanes() {
+                    (s - s.val()).powf(0.5) * T::zero()
+                } else {
+                    T::zero()
+                };
+                return T::from_f64(self.notional)
+                    * a
+                    * (intrinsic
+                        + kink
+                        + normal_vol
+                            * self.expiry.sqrt()
+                            * (2.0 * std::f64::consts::PI).sqrt().recip());
+            }
+            return T::from_f64(self.notional) * a * intrinsic;
         }
-        let d = if st.val().abs() > 1e-14 {
-            (s - self.strike) / st
-        } else {
-            T::zero()
-        };
+        // Keep strictly positive tiny volatilities on the smooth pricing
+        // expression rather than collapsing them to the intrinsic value.
+        let d = (s - self.strike) / st;
         T::from_f64(self.notional)
             * a
             * (T::from_f64(om) * (s - self.strike) * (T::from_f64(om) * d).norm_cdf()
@@ -112,6 +130,9 @@ impl EuropeanSwaption {
         vol: T,
         shift: f64,
     ) -> T {
+        if vol.to_f64().is_nan() || vol.val() < 0.0 {
+            return T::from_f64(f64::NAN);
+        }
         assert!(
             vol.all_lanes_finite() && shift.is_finite(),
             "swaption volatility and shift must be finite"
@@ -120,11 +141,37 @@ impl EuropeanSwaption {
         let st = vol * self.expiry.sqrt();
         let f = s + shift;
         let k = T::from_f64(self.strike + shift);
-        if st.val().abs() <= 1e-14 || f.val() <= 0.0 || k.val() <= 0.0 {
+        if f.val() <= 0.0 || k.val() <= 0.0 || vol.val() == 0.0 || self.expiry == 0.0 {
             let om = if self.is_payer { 1.0 } else { -1.0 };
-            return T::from_f64(self.notional)
-                * a
-                * (T::from_f64(om) * (s - self.strike)).max_val(T::zero());
+            let intrinsic = (T::from_f64(om) * (s - self.strike)).max_val(T::zero());
+            if vol.val() == 0.0 && self.expiry > 0.0 && s.val() == self.strike {
+                let kink = if s.has_nonzero_derivative_lanes() {
+                    (s - s.val()).powf(0.5) * T::zero()
+                } else {
+                    T::zero()
+                };
+                let right_vega =
+                    f * self.expiry.sqrt() * (2.0 * std::f64::consts::PI).sqrt().recip();
+                return T::from_f64(self.notional) * a * (intrinsic + kink + vol * right_vega);
+            }
+            return T::from_f64(self.notional) * a * intrinsic;
+        }
+        if s.val() == self.strike && st.val() <= 1e-12 {
+            let delta = s - self.strike;
+            let om = if self.is_payer { 1.0 } else { -1.0 };
+            let inv_sqrt_2pi = (2.0 * std::f64::consts::PI).sqrt().recip();
+            let st2 = st * st;
+            let erf_series = T::one() - st2 / 24.0;
+            let v0 = k * st * inv_sqrt_2pi * erf_series;
+            let d_v = T::from_f64(0.5 * om) + st * (0.5 * inv_sqrt_2pi) * erf_series;
+            let gamma_term = if delta.has_nonzero_derivative_lanes() {
+                delta
+                    * (delta / (k * st))
+                    * ((-T::from_f64(0.125) * st2).exp() * (0.5 * inv_sqrt_2pi))
+            } else {
+                T::zero()
+            };
+            return T::from_f64(self.notional) * a * (v0 + delta * d_v + gamma_term);
         }
         let d1 = ((f / k).ln() + T::from_f64(0.5) * st * st) / st;
         let d2 = d1 - st;
