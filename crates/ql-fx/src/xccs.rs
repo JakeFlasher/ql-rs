@@ -7,6 +7,25 @@ use ql_curves::{DiscountCurve, YieldTermStructure};
 use ql_math::{brent_solve, norm_cdf, norm_pdf};
 use ql_time::Date;
 
+fn xccs_payment_schedule(maturity: f64) -> (Vec<f64>, Vec<f64>) {
+    // Preserve the historical annual convention for whole-year quotes while
+    // retaining exact fractional stubs (quarterly grid) instead of rounding
+    // 0.25Y/1.5Y maturities to integer years.
+    let annual = (maturity - maturity.round()).abs() < 1e-12;
+    let step = if annual { 1.0 } else { 0.25 };
+    let n = (maturity / step).ceil().max(1.0) as usize;
+    let mut times = Vec::with_capacity(n);
+    let mut accruals = Vec::with_capacity(n);
+    let mut prev = 0.0;
+    for i in 1..=n {
+        let t = (i as f64 * step).min(maturity);
+        times.push(t);
+        accruals.push(t - prev);
+        prev = t;
+    }
+    (times, accruals)
+}
+
 #[derive(Clone, Debug)]
 pub struct BaranBianchettiMtmXccyBasisSpec<T: Real = f64> {
     pub spot_fx_dom_per_for: T,
@@ -242,14 +261,13 @@ impl CalibratedXccsCurve {
         for (k, q) in quotes.iter().enumerate() {
             let guess = for_ois.discount_factor(q.maturity_years);
             trial_curve.discounts[k] = guess;
+            let (payment_times, accrual_fractions) = xccs_payment_schedule(q.maturity_years);
             let inst = ConstNotionalXccs {
                 dom_notional: spot_fx,
                 for_notional: 1.0,
                 spot_fx,
-                payment_times: (1..=q.maturity_years.round() as usize)
-                    .map(|i| i as f64)
-                    .collect(),
-                accrual_fractions: vec![1.0; q.maturity_years.round() as usize],
+                payment_times,
+                accrual_fractions,
                 for_basis_spread: q.basis_spread,
                 dom_spread: 0.0,
                 receive_foreign: true,
@@ -297,14 +315,13 @@ impl CalibratedXccsCurve {
         );
         for i in 0..m {
             let q = &quotes[i];
+            let (payment_times, accrual_fractions) = xccs_payment_schedule(q.maturity_years);
             let inst = ConstNotionalXccs {
                 dom_notional: spot_fx,
                 for_notional: 1.0,
                 spot_fx,
-                payment_times: (1..=q.maturity_years.round() as usize)
-                    .map(|x| x as f64)
-                    .collect(),
-                accrual_fractions: vec![1.0; q.maturity_years.round() as usize],
+                payment_times,
+                accrual_fractions,
                 for_basis_spread: q.basis_spread,
                 dom_spread: 0.0,
                 receive_foreign: true,
@@ -316,10 +333,12 @@ impl CalibratedXccsCurve {
             }
             // The quote derivative is explicit and linear in the foreign
             // basis coupons (the receive-foreign orientation is positive).
-            let n = q.maturity_years.round() as usize;
             jq[(i, i)] = spot_fx
-                * (1..=n)
-                    .map(|k| curve.discount_factor(k as f64))
+                * inst
+                    .payment_times
+                    .iter()
+                    .zip(&inst.accrual_fractions)
+                    .map(|(&t, &accrual)| accrual * curve.discount_factor(t))
                     .sum::<f64>();
         }
         let basis_jacobian = jt.lu().solve(&(-jq)).ok_or(FxError::InvalidQuote)?;
@@ -3810,5 +3829,121 @@ pub fn evaluate_dornbusch_sticky_price_exchange_rate_overshooting<S: Real>(
         impact_exchange_rate_jump,
         overshooting_magnification_ratio,
         horizon_exchange_rate_response,
+    }
+}
+
+#[cfg(test)]
+mod quote_sensitivity_tests {
+    use super::*;
+
+    #[test]
+    fn fractional_pillars_match_rebootstrap_and_unit_par_basis_dv01() {
+        let reference = Date::from_ymd(2024, 1, 2).unwrap();
+        let spot = 1.10;
+        let maturities = [0.25, 0.5, 0.6, 1.0, 2.0];
+        let flat_curve = |rate: f64| {
+            DiscountCurve::new(
+                reference,
+                maturities.to_vec(),
+                maturities.iter().map(|&t| (-rate * t).exp()).collect(),
+            )
+        };
+        let domestic = flat_curve(0.025);
+        let foreign = flat_curve(0.015);
+        let quotes = maturities.map(|maturity_years| XccsQuote {
+            maturity_years,
+            basis_spread: 0.0005 + maturity_years * 0.0001,
+        });
+        let bootstrap = |quotes: &[XccsQuote]| {
+            CalibratedXccsCurve::bootstrap(
+                reference,
+                spot,
+                domestic.clone(),
+                foreign.clone(),
+                quotes,
+            )
+            .unwrap()
+        };
+        let calibrated = bootstrap(&quotes);
+        let bump = 1e-6;
+        let bumped_curves: Vec<_> = (0..quotes.len())
+            .map(|j| {
+                let mut up = quotes;
+                let mut down = quotes;
+                up[j].basis_spread += bump;
+                down[j].basis_spread -= bump;
+                (bootstrap(&up).for_csa_curve, bootstrap(&down).for_csa_curve)
+            })
+            .collect();
+        let constant_curve = |curve: &DiscountCurve| {
+            curve.to_ad_curve(
+                &curve
+                    .discounts
+                    .iter()
+                    .map(|&df| TapeVar::from_f64(df))
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        for (i, quote) in quotes.iter().enumerate() {
+            let (payment_times, accrual_fractions) = xccs_payment_schedule(quote.maturity_years);
+            let swap = ConstNotionalXccs {
+                dom_notional: spot,
+                for_notional: 1.0,
+                spot_fx: spot,
+                payment_times,
+                accrual_fractions,
+                for_basis_spread: quote.basis_spread,
+                dom_spread: 0.0,
+                receive_foreign: true,
+            };
+            let (npv, npv_sensitivities) = calibrated.value_and_par_basis_dv01(|curve| {
+                swap.npv(&constant_curve(&domestic), &constant_curve(&foreign), curve)
+            });
+            let (par_basis, par_sensitivities) = calibrated.value_and_par_basis_dv01(|curve| {
+                swap.fair_foreign_basis_spread(
+                    &constant_curve(&domestic),
+                    &constant_curve(&foreign),
+                    curve,
+                )
+            });
+            assert!(npv.abs() < 1e-12);
+            assert!((par_basis - quote.basis_spread).abs() < 1e-12);
+            let annuity = spot
+                * swap
+                    .payment_times
+                    .iter()
+                    .zip(&swap.accrual_fractions)
+                    .map(|(&t, &accrual)| accrual * calibrated.for_csa_curve.discount_factor(t))
+                    .sum::<f64>();
+
+            for (j, (up, down)) in bumped_curves.iter().enumerate() {
+                let npv_fd = (swap.npv(&domestic, &foreign, up)
+                    - swap.npv(&domestic, &foreign, down))
+                    / (2.0 * bump);
+                let par_fd = (swap.fair_foreign_basis_spread(&domestic, &foreign, up)
+                    - swap.fair_foreign_basis_spread(&domestic, &foreign, down))
+                    / (2.0 * bump);
+                assert!(
+                    (npv_sensitivities[j] - npv_fd).abs() < 1e-8,
+                    "NPV pillar {i}, quote {j}: {} vs {npv_fd}",
+                    npv_sensitivities[j],
+                );
+                assert!(
+                    (par_sensitivities[j] - par_fd).abs() < 1e-8,
+                    "par basis pillar {i}, quote {j}: {} vs {par_fd}",
+                    par_sensitivities[j],
+                );
+                let unit = if i == j { 1.0 } else { 0.0 };
+                assert!(
+                    (par_sensitivities[j] - unit).abs() < 1e-12,
+                    "unit par basis sensitivity at pillar {i}, quote {j}",
+                );
+                assert!(
+                    (npv_sensitivities[j] + unit * annuity).abs() < 1e-12,
+                    "par swap annuity sensitivity at pillar {i}, quote {j}",
+                );
+            }
+        }
     }
 }

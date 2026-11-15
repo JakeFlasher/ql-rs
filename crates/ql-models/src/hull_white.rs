@@ -121,7 +121,17 @@ impl<T: Real> HullWhite1F<T> {
             }
             sum - T::one()
         };
-        let rstar = ql_math::brent_solve_ad(f, -0.5, 1.0, 1e-12, 200)?;
+        let derivatives = |r: f64| {
+            let mut fx = T::zero();
+            let mut fxx = 0.0;
+            for &(ci, a, b, _) in &affine {
+                let discounted = ci * a * (-b * T::from_f64(r)).exp();
+                fx -= discounted * b;
+                fxx += discounted.val() * b.val() * b.val();
+            }
+            (fx, fxx)
+        };
+        let rstar = ql_math::brent_solve_ad_analytic(f, derivatives, -0.5, 1.0, 1e-12, 200)?;
         let mut total = T::zero();
         for &(ci, a, b, pm) in &affine {
             let ki = a * (-b * rstar).exp();
@@ -130,5 +140,63 @@ impl<T: Real> HullWhite1F<T> {
             total += ci * option;
         }
         Ok(total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ql_ad::{Dual, Dual2, TapeScope};
+    use ql_curves::FlatForwardCurve;
+    use ql_time::Date;
+
+    fn single_payment_prices<T: Real>([a, sigma, rate, fixed]: [T; 4], payer: bool) -> (T, T) {
+        let model = HullWhite1F { a, sigma };
+        let curve = FlatForwardCurve::new(Date(0), rate);
+        let cashflow = fixed * 2.0 + T::one();
+        let actual = model
+            .swaption_jamshidian(&curve, 1.0, &[3.0], &[2.0], fixed, payer)
+            .unwrap();
+        // A one-payment swaption is exactly a bond option with strike 1/c.
+        let reference =
+            cashflow * model.zcb_call_put(&curve, 1.0, 3.0, T::one() / cashflow, !payer);
+        (actual, reference)
+    }
+
+    fn close(actual: f64, expected: f64) {
+        assert!((actual - expected).abs() < 1e-11, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn jamshidian_dual_and_tape_hessians_match_exact_bond_option_identity() {
+        for values in [[0.08, 0.012, 0.03, 0.04], [0.0, 0.03, -0.01, 0.02]] {
+            for payer in [false, true] {
+                let (dual2, reference) = single_payment_prices(
+                    std::array::from_fn(|i| Dual2::<4>::variable(values[i], i)),
+                    payer,
+                );
+                let (dual, _) = single_payment_prices(
+                    std::array::from_fn(|i| Dual::<4>::variable(values[i], i)),
+                    payer,
+                );
+                let guard = TapeScope::guard_with_hessian();
+                let vars = TapeScope::with_active(|t| values.map(|v| t.input(v)));
+                let (out, _) = single_payment_prices(vars, payer);
+                let (value, gradient, hessian) =
+                    guard.stop().unwrap().value_grad_and_hessian(&out, &vars);
+                close(value, reference.val);
+                close(dual.val, reference.val);
+                close(dual2.val, reference.val);
+                for (i, row) in hessian.iter().enumerate() {
+                    close(gradient[i], reference.d1[i]);
+                    close(dual.d[i], reference.d1[i]);
+                    close(dual2.d1[i], reference.d1[i]);
+                    for (j, &entry) in row.iter().enumerate() {
+                        close(entry, reference.d2[i][j]);
+                        close(dual2.d2[i][j], reference.d2[i][j]);
+                    }
+                }
+            }
+        }
     }
 }

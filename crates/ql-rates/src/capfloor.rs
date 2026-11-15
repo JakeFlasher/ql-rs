@@ -73,6 +73,8 @@ struct StickyRatchetStepTerms<T: Real> {
     df_t0_curve: T,
     tau_vec: f64,
     var_int_step: T,
+    int_x_z_x_loading: T,
+    sqrt_cond_var_int: T,
 }
 
 impl IborCapFloor {
@@ -389,15 +391,7 @@ pub fn price_sticky_ratchet_capfloor_hw1f<
     if m == 0 {
         return (T::zero(), Vec::new());
     }
-    let hw_b = |a: T, dt: f64| {
-        let t = T::from_f64(dt.max(0.0));
-        let at = a * t;
-        if at.val().abs() < 1e-6 {
-            t * (T::one() - at * 0.5 + at * at / 6.0)
-        } else {
-            (T::one() - (-at).exp()) / a
-        }
-    };
+    let hw_b = |a: T, dt: f64| crate::g2::G2PlusPlus::<T>::b_fn(a, dt.max(0.0));
     // All quantities below depend only on the deterministic period schedule
     // and the curves.  Compute them once; the path loop then only updates the
     // OU state and coupon state (and consumes the unchanged RNG stream).
@@ -409,8 +403,6 @@ pub fn price_sticky_ratchet_capfloor_hw1f<
         let t1 = spec.period_times[k].max(t0 + 1e-8);
         let dt = (t0 - prev_schedule_t).max(0.0);
         let b_dt = hw_b(model.a, dt);
-        let var_dx = model.sigma * model.sigma * hw_b(model.a * 2.0, dt);
-        let sqrt_var_dx = var_dx.max_val(T::zero()).sqrt();
         let decay_dt = (-model.a * dt).exp();
         let b_0_t0 = hw_b(model.a, t0);
         let shift_x_rn = model.sigma * model.sigma * b_0_t0 * b_0_t0 * 0.5;
@@ -421,7 +413,23 @@ pub fn price_sticky_ratchet_capfloor_hw1f<
         let df_t0_curve = ois.discount_factor(t0);
         let ratio = (fwd.discount_factor(t0) / fwd.discount_factor(t1)) * p_ois_ratio;
         let tau_vec = (t1 - t0).max(1e-12);
-        let var_int_step = model.sigma * model.sigma * (dt * dt * dt / 3.0);
+        // Factor sigma before taking square roots, including at sigma=0.
+        // Cov(X, integral X) at unit sigma is B(a, dt)^2 / 2.
+        let (sqrt_var_dx, int_x_z_x_loading, var_int_step, sqrt_cond_var_int) = if dt > 0.0 {
+            let u_xx = hw_b(model.a * 2.0, dt);
+            let u_ii = crate::g2::G2PlusPlus::<T>::integrated_b_product(model.a, model.a, dt);
+            let u_xi = b_dt * b_dt * 0.5;
+            let sqrt_u_xx = u_xx.sqrt();
+            let u_cond_ii = u_ii - u_xi * u_xi / u_xx;
+            (
+                model.sigma * sqrt_u_xx,
+                model.sigma * (u_xi / sqrt_u_xx),
+                model.sigma * model.sigma * u_ii,
+                model.sigma * u_cond_ii.sqrt(),
+            )
+        } else {
+            (T::zero(), T::zero(), T::zero(), T::zero())
+        };
         steps.push(StickyRatchetStepTerms {
             step_dt: dt,
             b_dt,
@@ -435,6 +443,8 @@ pub fn price_sticky_ratchet_capfloor_hw1f<
             df_t0_curve,
             tau_vec,
             var_int_step,
+            int_x_z_x_loading,
+            sqrt_cond_var_int,
         });
         prev_schedule_t = t0;
     }
@@ -454,10 +464,14 @@ pub fn price_sticky_ratchet_capfloor_hw1f<
             let step = steps[idx];
             let dt = step.step_dt;
             if dt > 0.0 {
-                let z = rng.normal4(id, idx as u32)[0] * if anti { -1.0 } else { 1.0 };
-                int_x += x_ou * step.b_dt + step.sqrt_var_dx * step.b_dt * (z * 0.5);
+                let q = rng.normal4(id, idx as u32);
+                let sign = if anti { -1.0 } else { 1.0 };
+                let z_x = q[0] * sign;
+                let z_i = q[1] * sign;
+                let int_noise = step.int_x_z_x_loading * z_x + step.sqrt_cond_var_int * z_i;
+                int_x += x_ou * step.b_dt + int_noise;
                 var_int += step.var_int_step;
-                x_ou = x_ou * step.decay_dt + step.sqrt_var_dx * z;
+                x_ou = x_ou * step.decay_dt + step.sqrt_var_dx * z_x;
             }
             let x_rn = x_ou + step.shift_x_rn;
             let p1 = step.p_ois_ratio * (-step.b_tau * x_rn - step.half_b2_vx).exp();

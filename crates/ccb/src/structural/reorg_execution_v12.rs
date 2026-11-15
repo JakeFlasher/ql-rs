@@ -1145,26 +1145,18 @@ fn distribute_asset(
             continue;
         }
         let budget = cash.min(total);
-        let mut amounts = demands
+        let ratio_demands = demands
             .iter()
-            .map(|(id, q)| {
-                Ok((
-                    id.clone(),
-                    ExactRatio::new(budget, total)?
-                        .times(&ExactRatio::integer(*q))?
-                        .floor()?,
-                ))
-            })
-            .collect::<Result<Vec<_>, CbPricingError>>()?;
-        let mut rem = v11_sub(budget, v11_sum(amounts.iter().map(|x| x.1))?)?;
-        for ((id, q), (_, cap)) in amounts.iter_mut().zip(&demands) {
-            if rem > 0 && *q < *cap {
-                *q += 1;
-                rem -= 1;
-            }
-            paid(s, id, *q, true)?;
+            .map(|(id, q)| (id.clone(), ExactRatio::integer(*q)))
+            .collect::<BTreeMap<_, _>>();
+        let (amounts, _) = super::exact_largest_remainder(budget, &ratio_demands)?;
+        for (id, _) in &demands {
+            let q = *amounts
+                .get(id)
+                .ok_or_else(|| invalid("asset rank allocation row missing"))?;
+            paid(s, id, q, true)?;
             let old = report.entry(id.clone()).or_default();
-            *old = v11_add(*old, *q)?;
+            *old = v11_add(*old, q)?;
         }
         s.assets[i].remaining_proceeds_fen -= budget;
         s.assets[i].secured_paid_fen = v11_add(s.assets[i].secured_paid_fen, budget)?;
@@ -1187,6 +1179,15 @@ fn passes(
     cfg: &ReorgExecutionConfigV12,
     r: &ReorgExecutionVoteRecordV12,
 ) -> Result<BTreeMap<ReorgClassV11, bool>, CbPricingError> {
+    let mut imported_ballot_keys = BTreeSet::new();
+    for ballot in &r.ballots {
+        if ballot.yes && !ballot.attends {
+            return Err(invalid("imported ballot votes yes without attendance"));
+        }
+        if !imported_ballot_keys.insert((ballot.class.clone(), ballot.creditor.clone())) {
+            return Err(invalid("duplicate imported reorganization ballot"));
+        }
+    }
     let mut out = r.prior_approvals.clone();
     let classes = r
         .claims
@@ -1199,6 +1200,7 @@ fn passes(
         let mut yes = 0;
         let mut heads = 0;
         let mut yesheads = 0;
+        let mut seen_ballots = BTreeSet::new();
         for ((g, a), q) in &r.claims {
             if g != &class || (class == ReorgClassV11::Equity && r.recused_equity.contains(a)) {
                 continue;
@@ -1206,13 +1208,19 @@ fn passes(
             total = v11_add(total, *q)?;
             let b = r.ballots.iter().find(|b| &b.class == g && &b.creditor == a);
             if let Some(b) = b {
+                if b.yes && !b.attends {
+                    return Err(invalid("imported ballot votes yes without attendance"));
+                }
+                if !seen_ballots.insert((b.class.clone(), b.creditor.clone())) {
+                    return Err(invalid("duplicate imported reorganization ballot"));
+                }
                 if b.attends {
                     attending = v11_add(attending, *q)?;
                     heads += 1;
-                }
-                if b.yes {
-                    yes = v11_add(yes, *q)?;
-                    yesheads += 1;
+                    if b.yes {
+                        yes = v11_add(yes, *q)?;
+                        yesheads += 1;
+                    }
                 }
             }
         }
@@ -2049,32 +2057,25 @@ fn complete(
             if total == 0 {
                 return Err(v11_tail("completion surplus lacks old-equity ownership"));
             }
-            let mut amounts = cfg
+            let demands = cfg
                 .base
                 .old_equity_votes
                 .iter()
-                .map(|(a, q)| {
-                    Ok((
-                        a.clone(),
-                        ExactRatio::new(u128::from(*q), total)?
-                            .times(&ExactRatio::integer(cash))?
-                            .floor()?,
-                    ))
-                })
-                .collect::<Result<Vec<_>, CbPricingError>>()?;
-            let mut remainder = v11_sub(cash, v11_sum(amounts.iter().map(|x| x.1))?)?;
-            for (a, q) in &mut amounts {
-                if remainder > 0 && cfg.base.old_equity_votes[a] > 0 {
-                    *q = v11_add(*q, 1)?;
-                    remainder -= 1;
-                }
-                credit(s, a, *q)?;
-            }
-            if remainder != 0 {
-                return Err(invalid("completion surplus remainder"));
+                .map(|(a, q)| (a.0.clone(), ExactRatio::integer(u128::from(*q))))
+                .collect::<BTreeMap<_, _>>();
+            let (amounts, _) = super::exact_largest_remainder(cash, &demands)?;
+            for a in cfg.base.old_equity_votes.keys() {
+                let q = *amounts
+                    .get(&a.0)
+                    .ok_or_else(|| invalid("completion surplus row missing"))?;
+                credit(s, a, q)?;
             }
             *account(s, &estate(cfg)) = 0;
         }
+    } else if *account(s, &estate(cfg)) > 0 {
+        return Err(v11_tail(
+            "completion retains estate cash without a residual equity owner",
+        ));
     }
     for c in &mut s.claims {
         c.discharged_fen = c.restorable_fen;
@@ -2286,42 +2287,19 @@ fn liquidate_with_recourse(
                 .collect::<Result<Vec<_>, CbPricingError>>()?;
             let total = v11_sum(demands.iter().map(|(_, q)| *q))?;
             let budget = cash.min(total);
-            let mut amounts = if total == 0 {
-                Vec::new()
-            } else {
-                demands
-                    .iter()
-                    .map(|(id, demand)| {
-                        Ok((
-                            id.clone(),
-                            ExactRatio::new(budget, total)?.times(&ExactRatio::integer(*demand))?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, CbPricingError>>()?
-            };
-            let used = v11_sum(
-                amounts
-                    .iter()
-                    .map(|(_, x)| x.floor())
-                    .collect::<Result<Vec<_>, CbPricingError>>()?,
-            )?;
-            let mut remaining = v11_sub(budget, used)?;
-            for (id, exact) in &mut amounts {
-                let mut amount = exact.floor()?;
-                if remaining > 0
-                    && exact.numerator % exact.denominator != 0
-                    && amount < s.claims[claim_index(&s, id)?].restorable_fen
-                {
-                    amount = v11_add(amount, 1)?;
-                    remaining -= 1;
-                }
+            let ratio_demands = demands
+                .iter()
+                .map(|(id, demand)| (id.clone(), ExactRatio::integer(*demand)))
+                .collect::<BTreeMap<_, _>>();
+            let (amounts, _) = super::exact_largest_remainder(budget, &ratio_demands)?;
+            for (id, _) in &demands {
+                let amount = *amounts
+                    .get(id)
+                    .ok_or_else(|| invalid("security rank allocation row missing"))?;
                 paid(&mut s, id, amount, true)?;
                 s.securities[i].paid_cash_fen = v11_add(s.securities[i].paid_cash_fen, amount)?;
                 let p = security_paid_fen.entry(id.clone()).or_default();
                 *p = v11_add(*p, amount)?;
-            }
-            if remaining != 0 {
-                return Err(invalid("security pari-passu fractional remainder"));
             }
             cash -= budget;
             s.cash.trusts.insert(sec.security_id.clone(), 0);
@@ -2408,34 +2386,18 @@ fn liquidate_with_recourse(
             return Err(v11_tail("liquidation surplus lacks old-equity ownership"));
         }
         if cash > 0 {
-            let rows = cfg
+            let demands = cfg
                 .base
                 .old_equity_votes
                 .iter()
-                .map(|(actor, votes)| {
-                    Ok((
-                        actor.clone(),
-                        ExactRatio::new(u128::from(*votes), total_votes)?
-                            .times(&ExactRatio::integer(cash))?,
-                    ))
-                })
-                .collect::<Result<Vec<_>, CbPricingError>>()?;
-            let mut amounts = rows
-                .iter()
-                .map(|(_, x)| x.floor())
-                .collect::<Result<Vec<_>, CbPricingError>>()?;
-            let mut rem = v11_sub(cash, v11_sum(amounts.iter().copied())?)?;
-            for ((_, exact), amount) in rows.iter().zip(amounts.iter_mut()) {
-                if rem > 0 && exact.numerator % exact.denominator != 0 {
-                    *amount = v11_add(*amount, 1)?;
-                    rem -= 1;
-                }
-            }
-            if rem != 0 {
-                return Err(invalid("liquidation surplus pro-rata residual"));
-            }
-            for ((actor, _), amount) in rows.into_iter().zip(amounts) {
-                credit(&mut s, &actor, amount)?;
+                .map(|(actor, votes)| (actor.0.clone(), ExactRatio::integer(u128::from(*votes))))
+                .collect::<BTreeMap<_, _>>();
+            let (amounts, _) = super::exact_largest_remainder(cash, &demands)?;
+            for actor in cfg.base.old_equity_votes.keys() {
+                let amount = *amounts
+                    .get(&actor.0)
+                    .ok_or_else(|| invalid("liquidation surplus row missing"))?;
+                credit(&mut s, actor, amount)?;
             }
         }
         s.phase = ReorgExecutionPhaseV12::Liquidating;

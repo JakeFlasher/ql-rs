@@ -49,7 +49,17 @@ pub fn price_floating_lookback_continuous<T: Real>(
         let r0 = et * std * n0 - (lns + aa) * c0;
         let r1 = T::from_f64(0.5) * (lns * lns - aa * aa) * c0
             + et * std * T::from_f64(0.5) * n0 * (aa - lns);
-        r0 + lambda * r1
+        // Keep the second carry coefficient as well.  Along the removable
+        // lambda=2(r-q)/sigma² path, dq/dr=exp(lambda*sigma²*T/2), so the
+        // quotient's quadratic term is analytic (and keeps Dual2 carry
+        // curvature instead of silently truncating it).
+        let y0 = -et * d0;
+        let c1 = et * std * 0.5;
+        let a2 = -T::from_f64(0.5) * y0 * n0 * c1 * c1;
+        let a3 = (y0 * y0 - T::one()) * n0 * c1 * c1 * c1 / 6.0;
+        let r2 = T::from_f64(2.0) * a3 - (lns + aa) * a2 + (lns * lns + aa * aa) * (c1 * n0) * 0.5
+            - (lns * lns * lns + aa * aa * aa) * c0 / 6.0;
+        r0 + lambda * r1 + lambda * lambda * r2
     } else {
         (s.pow(-lambda) * n3 - dq / dr * n4) / lambda
     };
@@ -100,7 +110,14 @@ pub fn price_fixed_lookback_continuous<T: Real>(
             let r0 = -(lns + aa) * c0 - et * std * n0;
             let r1 = T::from_f64(0.5) * (lns * lns - aa * aa) * c0
                 + et * std * T::from_f64(0.5) * n0 * (lns - aa);
-            r0 + lambda * r1
+            let y0 = et * d0;
+            let c1 = et * std * 0.5;
+            let a1 = -c1 * n0;
+            let a2 = -T::from_f64(0.5) * y0 * n0 * c1 * c1;
+            let a3 = -(y0 * y0 - T::one()) * n0 * c1 * c1 * c1 / 6.0;
+            let r2 = T::from_f64(2.0) * a3 - (lns + aa) * a2 + (lns * lns + aa * aa) * a1 * 0.5
+                - (lns * lns * lns + aa * aa * aa) * c0 / 6.0;
+            r0 + lambda * r1 + lambda * lambda * r2
         } else {
             (ss.pow(-lambda) * n3 - dq / dr * n4) / lambda
         };

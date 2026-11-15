@@ -1,4 +1,4 @@
-use ql_ad::Real;
+use ql_ad::{Dual2, Real};
 use ql_curves::YieldTermStructure;
 use ql_math::solve_tridiagonal;
 
@@ -164,13 +164,9 @@ impl EuropeanSwaption {
             let erf_series = T::one() - st2 / 24.0;
             let v0 = k * st * inv_sqrt_2pi * erf_series;
             let d_v = T::from_f64(0.5 * om) + st * (0.5 * inv_sqrt_2pi) * erf_series;
-            let gamma_term = if delta.has_nonzero_derivative_lanes() {
-                delta
-                    * (delta / (k * st))
-                    * ((-T::from_f64(0.125) * st2).exp() * (0.5 * inv_sqrt_2pi))
-            } else {
-                T::zero()
-            };
+            let gamma_term = delta
+                * (delta / (k * st))
+                * ((-T::from_f64(0.125) * st2).exp() * (0.5 * inv_sqrt_2pi));
             return T::from_f64(self.notional) * a * (v0 + delta * d_v + gamma_term);
         }
         let d1 = ((f / k).ln() + T::from_f64(0.5) * st * st) / st;
@@ -327,18 +323,18 @@ impl<T: Real> SwaptionSabrCube<T> {
         )
     }
     #[allow(clippy::too_many_arguments)]
-    fn eval_sabr(
-        forward: T,
-        strike: T,
+    fn eval_sabr<U: Real>(
+        forward: U,
+        strike: U,
         expiry: f64,
-        alpha: T,
+        alpha: U,
         beta: f64,
-        rho: T,
-        nu: T,
+        rho: U,
+        nu: U,
         normal: bool,
-    ) -> T {
-        let t = T::from_f64(expiry.max(1e-8));
-        let b = T::from_f64(beta);
+    ) -> U {
+        let t = U::from_f64(expiry.max(1e-8));
+        let b = U::from_f64(beta);
         if normal {
             ql_vol::sabr::normal_sabr_vol(forward, strike, t, alpha, b, rho, nu)
         } else {
@@ -367,39 +363,61 @@ impl<T: Real> SwaptionSabrCube<T> {
         nu: T,
         normal: bool,
     ) -> T {
-        let mut a = if normal {
+        let a = if normal {
             atm * forward.max_val(T::from_f64(1e-6)).powf(-beta)
         } else {
             atm * forward.max_val(T::from_f64(1e-6)).powf(1.0 - beta)
         }
         .max_val(T::from_f64(1e-8));
+        let mut ar = a.val();
         for _ in 0..8 {
-            let v0 = Self::eval_sabr(forward, forward, expiry, a, beta, rho, nu, normal);
-            let h = 1e-6_f64.max(a.val().abs() * 1e-5);
-            let up = Self::eval_sabr(
-                forward,
-                forward,
+            let ad = Dual2::<1>::variable(ar, 0);
+            let v = Self::eval_sabr(
+                Dual2::from_value(forward.val()),
+                Dual2::from_value(forward.val()),
                 expiry,
-                a + T::from_f64(h),
+                ad,
                 beta,
-                rho,
-                nu,
+                Dual2::from_value(rho.val()),
+                Dual2::from_value(nu.val()),
                 normal,
             );
-            let dn = Self::eval_sabr(
-                forward,
-                forward,
-                expiry,
-                (a - T::from_f64(h)).max_val(T::from_f64(1e-10)),
-                beta,
-                rho,
-                nu,
-                normal,
-            );
-            let dv = ((up - dn) / (2.0 * h)).max_val(T::from_f64(1e-10));
-            a = (a - (v0 - atm) / dv).max_val(T::from_f64(1e-8));
+            if v.d1[0].abs() <= 1e-14 {
+                break;
+            }
+            ar = (ar - (v.val - atm.val()) / v.d1[0]).max(1e-8);
         }
-        a
+        let ad = Dual2::<1>::variable(ar, 0);
+        let vad = Self::eval_sabr(
+            Dual2::from_value(forward.val()),
+            Dual2::from_value(forward.val()),
+            expiry,
+            ad,
+            beta,
+            Dual2::from_value(rho.val()),
+            Dual2::from_value(nu.val()),
+            normal,
+        );
+        let fx0 = vad.d1[0];
+        if !fx0.is_finite() || fx0.abs() <= 1e-14 {
+            return T::from_f64(ar);
+        }
+        let r0 = Self::eval_sabr(
+            forward,
+            forward,
+            expiry,
+            T::from_f64(ar),
+            beta,
+            rho,
+            nu,
+            normal,
+        ) - atm;
+        let delta1 = -r0 / fx0;
+        let ar_p = ar + delta1.val();
+        let a1 = T::from_f64(ar_p) + (delta1 - T::from_f64(delta1.val()));
+        // Re-evaluate the full residual to retain all mixed parameter Hessians.
+        let r1 = Self::eval_sabr(forward, forward, expiry, a1, beta, rho, nu, normal) - atm;
+        a1 - r1 / fx0
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -705,14 +723,16 @@ pub fn price_midcurve_swaption_g2pp<T: Real, D: YieldTermStructure<T>, F: YieldT
         if other.val().abs() * te < 1e-5 {
             let tt = T::from_f64(te);
             tt * tt * 0.5 - (z * 2.0 + other) * tt * tt * tt / 6.0
-                + (z * z * 3.0 + z * other * 3.0 + other * other) * tt.powf(4.0) / 24.0
+                + (z * z * 3.0 + z * other * 3.0 + other * other) * tt * tt * tt * tt / 24.0
         } else {
             (crate::G2PlusPlus::b_fn(z, te) - crate::G2PlusPlus::b_fn(z + other, te)) / other
         }
     };
-    let mux = -(model.sigma * model.sigma * crate::G2PlusPlus::b_fn(model.a, te).powf(2.0) * 0.5
+    let ba_te = crate::G2PlusPlus::b_fn(model.a, te);
+    let bb_te = crate::G2PlusPlus::b_fn(model.b, te);
+    let mux = -(model.sigma * model.sigma * ba_te * ba_te * 0.5
         + model.rho * model.sigma * model.eta * bdiff(model.a, model.b));
-    let muy = -(model.eta * model.eta * crate::G2PlusPlus::b_fn(model.b, te).powf(2.0) * 0.5
+    let muy = -(model.eta * model.eta * bb_te * bb_te * 0.5
         + model.rho * model.sigma * model.eta * bdiff(model.b, model.a));
     let a0 = model.a_factor(ois, te, t0);
     let ba0 = crate::G2PlusPlus::b_fn(model.a, t0 - te);

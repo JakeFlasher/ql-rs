@@ -370,9 +370,9 @@ pub fn calibrate_cheyette_coterminal_ad<T: Real, C: YieldTermStructure<T>>(
     let mut model_normal_vols = Vec::with_capacity(m);
     let mut prior_vx = T::zero();
     let mut prev_t = 0.0;
-    // Bond and swap-rate loading at x=0.  Keep the whole finite-difference
-    // stencil in `T`: the curve may itself be a Dual/Tape curve and detaching
-    // its discount factors here would silently erase quote sensitivities.
+    // Bond and swap-rate loading at x=0.  The quotient rule below is exact in
+    // the already-built discount/loading arrays and keeps curve AD lanes live;
+    // the former ±1e-5 schedule bump introduced a second, avoidable stencil.
     let model = Cheyette1F { mu };
     let swap_loading = |s: &crate::EuropeanSwaption| -> T {
         let t = s.expiry;
@@ -388,25 +388,24 @@ pub fn calibrate_cheyette_coterminal_ad<T: Real, C: YieldTermStructure<T>>(
             }
         }
         let taus: Vec<f64> = s.swap_times.windows(2).map(|w| w[1] - w[0]).collect();
-        let swap_rate = |x: T| -> T {
-            let mut p0 = df_ratios[0] * (-g_dates[0] * x).exp();
-            let mut ann = T::zero();
-            let mut floating = T::zero();
-            for (i, &tau) in taus.iter().enumerate() {
-                let p1 = df_ratios[i + 1] * (-g_dates[i + 1] * x).exp();
-                ann += p1 * tau;
-                floating += p0 - p1;
-                p0 = p1;
-            }
-            if ann.val().abs() > 1e-14 {
-                floating / ann
-            } else {
-                T::zero()
-            }
-        };
-        let h = 1e-5;
-        let hv = T::from_f64(h);
-        (swap_rate(hv) - swap_rate(-hv)) / (2.0 * h)
+        let mut p0 = df_ratios[0];
+        let mut ann = T::zero();
+        let mut floating = T::zero();
+        let mut ann_prime = T::zero();
+        let mut floating_prime = T::zero();
+        for (i, &tau) in taus.iter().enumerate() {
+            let p1 = df_ratios[i + 1];
+            ann += p1 * tau;
+            ann_prime -= g_dates[i + 1] * p1 * tau;
+            floating += p0 - p1;
+            floating_prime += g_dates[i + 1] * p1 - g_dates[i] * p0;
+            p0 = p1;
+        }
+        if ann.val().abs() > 1e-14 {
+            (floating_prime * ann - floating * ann_prime) / (ann * ann)
+        } else {
+            T::zero()
+        }
     };
     for (s, market) in swaptions.iter().zip(market_normal_vols.iter()) {
         let t = s.expiry;

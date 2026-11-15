@@ -115,8 +115,39 @@ mod copula_and_bvn_suite {
 }
 
 mod math_suite {
-    use ql_ad::{Dual, Dual2, Real};
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
     use ql_math::*;
+
+    #[test]
+    fn brent_multi_op_reverse_cubic_hessian_matches_dual2() {
+        fn solve<T: Real>(t1: T, t2: T) -> T {
+            brent_solve_ad(|z| z * z * z + t1 * z - t2, 0.0, 3.0, 1e-13, 200).unwrap()
+        }
+        let expected = solve(Dual2::<2>::variable(1.5, 0), Dual2::variable(2.5, 1));
+        let guard = TapeScope::guard_with_hessian();
+        let vars: [TapeVar; 2] = TapeScope::with_active(|t| [t.input(1.5), t.input(2.5)]);
+        let root = solve(vars[0], vars[1]);
+        let tape = guard.stop().unwrap();
+        assert!((root.idx as usize) < tape.len());
+        for (i, op) in tape.ops.iter().enumerate() {
+            for parent in [op.lhs, op.rhs] {
+                assert!(parent == ql_ad::CONST_IDX || (parent as usize) < i);
+            }
+        }
+        let reverse = tape.gradient_from(root);
+        let (value, gradient, hessian) = tape.value_grad_and_hessian(&root, &vars);
+        assert!((value - expected.val).abs() < 1e-8);
+        assert_eq!(gradient.len(), 2);
+        assert_eq!(hessian.len(), 2);
+        for (i, row) in hessian.iter().enumerate() {
+            assert!((reverse.gradient(vars[i]) - expected.d1[i]).abs() < 1e-8);
+            assert!((gradient[i] - expected.d1[i]).abs() < 1e-8);
+            assert_eq!(row.len(), 2);
+            for (j, &entry) in row.iter().enumerate() {
+                assert!((entry - expected.d2[i][j]).abs() < 1e-8);
+            }
+        }
+    }
 
     #[test]
     fn brent_solve_ad_second_order_cross_derivative() {

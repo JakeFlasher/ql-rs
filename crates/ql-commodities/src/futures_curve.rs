@@ -18,11 +18,9 @@ pub struct SeasonalParams<T: Real> {
 impl<T: Real> SeasonalParams<T> {
     pub fn factor(&self, t: T) -> T {
         let two_pi_t = T::from_f64(2.0 * std::f64::consts::PI) * t;
-        let four_pi_t = T::from_f64(4.0 * std::f64::consts::PI) * t;
-        self.a1 * two_pi_t.cos()
-            + self.b1 * two_pi_t.sin()
-            + self.a2 * four_pi_t.cos()
-            + self.b2 * four_pi_t.sin()
+        let c = two_pi_t.cos();
+        let s = two_pi_t.sin();
+        self.a1 * c + self.b1 * s + self.a2 * (c * c - s * s) + self.b2 * (s * c * 2.0)
     }
 }
 

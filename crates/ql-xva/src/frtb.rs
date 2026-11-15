@@ -47,6 +47,219 @@ pub struct FrtbSaReport<T: Real> {
     pub rrao_charge: T,
     pub total_capital: T,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FrtbSaError {
+    InvalidDimension(String),
+    NonFiniteInput(String),
+    InvalidCorrelation(String),
+    InvalidParameter(String),
+}
+
+impl std::fmt::Display for FrtbSaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidDimension(name) => write!(f, "invalid FRTB dimensions: {name}"),
+            Self::NonFiniteInput(name) => write!(f, "non-finite FRTB input: {name}"),
+            Self::InvalidCorrelation(name) => write!(f, "invalid FRTB correlation: {name}"),
+            Self::InvalidParameter(name) => write!(f, "invalid FRTB parameter: {name}"),
+        }
+    }
+}
+
+impl std::error::Error for FrtbSaError {}
+
+fn psd_symmetric(matrix: &[Vec<f64>], label: &str) -> Result<(), FrtbSaError> {
+    let n = matrix.len();
+    if matrix.iter().any(|row| row.len() != n) {
+        return Err(FrtbSaError::InvalidDimension(label.to_owned()));
+    }
+    for i in 0..n {
+        for j in 0..n {
+            let x = matrix[i][j];
+            if !x.is_finite() || x.abs() > 1.0 {
+                return Err(FrtbSaError::InvalidCorrelation(label.to_owned()));
+            }
+            if i == j && (x - 1.0).abs() > 1e-10 {
+                return Err(FrtbSaError::InvalidCorrelation(label.to_owned()));
+            }
+            if (x - matrix[j][i]).abs() > 1e-10 {
+                return Err(FrtbSaError::InvalidCorrelation(label.to_owned()));
+            }
+        }
+    }
+    let mut l = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in 0..=i {
+            let mut pivot = matrix[i][j];
+            for k in 0..j {
+                pivot -= l[i][k] * l[j][k];
+            }
+            if i == j {
+                if pivot < -1e-10 || !pivot.is_finite() {
+                    return Err(FrtbSaError::InvalidCorrelation(label.to_owned()));
+                }
+                l[i][j] = pivot.max(0.0).sqrt();
+            } else if l[j][j] > 1e-14 {
+                l[i][j] = pivot / l[j][j];
+            } else if pivot.abs() > 1e-10 {
+                return Err(FrtbSaError::InvalidCorrelation(label.to_owned()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_vec<T: Real>(xs: &[T], label: &str) -> Result<(), FrtbSaError> {
+    if xs.iter().any(|x| !x.all_lanes_finite()) {
+        Err(FrtbSaError::NonFiniteInput(label.to_owned()))
+    } else {
+        Ok(())
+    }
+}
+
+/// Checked FRTB-SA evaluator.  Unlike the legacy compatibility function, no
+/// vector is truncated and no missing correlation entry is silently replaced.
+pub fn try_compute_frtb_sa<T: Real>(s: &FrtbSaSpec<T>) -> Result<FrtbSaReport<T>, FrtbSaError> {
+    for (bi, bucket) in s.buckets.iter().enumerate() {
+        let n = bucket.delta_sensitivities.len();
+        if bucket.delta_risk_weights.len() != n
+            || bucket.vega_sensitivities.len() != n
+            || bucket.vega_risk_weights.len() != n
+            || bucket.curvature_up_pnl.len() != n
+            || bucket.curvature_down_pnl.len() != n
+            || bucket.curvature_shock_weights.len() != n
+        {
+            return Err(FrtbSaError::InvalidDimension(format!("bucket {bi}")));
+        }
+        if bucket.intra_bucket_corr.len() != n
+            || bucket.intra_bucket_corr.iter().any(|row| row.len() != n)
+        {
+            return Err(FrtbSaError::InvalidDimension(format!(
+                "bucket {bi} correlation"
+            )));
+        }
+        psd_symmetric(
+            &bucket.intra_bucket_corr,
+            &format!("bucket {bi} intra correlation"),
+        )?;
+        for (name, weights) in [
+            ("delta risk weights", &bucket.delta_risk_weights),
+            ("vega risk weights", &bucket.vega_risk_weights),
+            ("curvature shock weights", &bucket.curvature_shock_weights),
+        ] {
+            if weights.iter().any(|x| !x.is_finite() || *x < 0.0) {
+                return Err(FrtbSaError::NonFiniteInput(name.to_owned()));
+            }
+        }
+        validate_vec(&bucket.delta_sensitivities, "delta sensitivities")?;
+        validate_vec(&bucket.vega_sensitivities, "vega sensitivities")?;
+        validate_vec(&bucket.curvature_up_pnl, "curvature up PnL")?;
+        validate_vec(&bucket.curvature_down_pnl, "curvature down PnL")?;
+    }
+    for &(class, left, right, rho) in &s.inter_bucket_corr {
+        if !rho.is_finite() || rho.abs() > 1.0 {
+            return Err(FrtbSaError::InvalidCorrelation("inter-bucket".to_owned()));
+        }
+        if !s
+            .buckets
+            .iter()
+            .any(|bucket| bucket.risk_class == class && bucket.bucket_id == left)
+            || !s
+                .buckets
+                .iter()
+                .any(|bucket| bucket.risk_class == class && bucket.bucket_id == right)
+        {
+            return Err(FrtbSaError::InvalidParameter(
+                "inter-bucket key is not present".to_owned(),
+            ));
+        }
+        if left == right && (rho - 1.0).abs() > 1e-10 {
+            return Err(FrtbSaError::InvalidCorrelation(
+                "inter-bucket diagonal".to_owned(),
+            ));
+        }
+        if left != right
+            && !s.inter_bucket_corr.iter().any(|&(other, l, r, reverse)| {
+                other == class && l == right && r == left && (reverse - rho).abs() <= 1e-10
+            })
+            && rho.abs() > 1e-12
+        {
+            return Err(FrtbSaError::InvalidCorrelation(
+                "inter-bucket matrix is not symmetric".to_owned(),
+            ));
+        }
+    }
+    for class in [
+        FrtbRiskClass::Girr,
+        FrtbRiskClass::CsrNonSec,
+        FrtbRiskClass::Equity,
+        FrtbRiskClass::Commodity,
+        FrtbRiskClass::Fx,
+    ] {
+        let ids: Vec<usize> = s
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.risk_class == class)
+            .map(|bucket| bucket.bucket_id)
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let mut matrix = vec![vec![0.0; ids.len()]; ids.len()];
+        for i in 0..ids.len() {
+            matrix[i][i] = 1.0;
+            for j in (i + 1)..ids.len() {
+                let rho = s
+                    .inter_bucket_corr
+                    .iter()
+                    .find_map(|&(rc, left, right, value)| {
+                        (rc == class
+                            && ((left == ids[i] && right == ids[j])
+                                || (left == ids[j] && right == ids[i])))
+                            .then_some(value)
+                    })
+                    .unwrap_or(0.0);
+                matrix[i][j] = rho;
+                matrix[j][i] = rho;
+            }
+        }
+        psd_symmetric(&matrix, "inter-bucket correlation")?;
+    }
+    for obligor in &s.drc_obligors {
+        validate_vec(
+            &[obligor.notional, obligor.mark_to_market_pnl],
+            "DRC obligor",
+        )?;
+        if !obligor.lgd.is_finite()
+            || !(0.0..=1.0).contains(&obligor.lgd)
+            || !obligor.maturity.is_finite()
+            || obligor.maturity < 0.0
+            || !obligor.default_risk_weight.is_finite()
+            || obligor.default_risk_weight < 0.0
+        {
+            return Err(FrtbSaError::InvalidParameter("DRC obligor".to_owned()));
+        }
+    }
+    validate_vec(&s.exotic_residual_notionals, "exotic residual notionals")?;
+    validate_vec(&s.other_residual_notionals, "other residual notionals")?;
+    let report = compute_frtb_sa(s);
+    if ![
+        report.sbm_low,
+        report.sbm_med,
+        report.sbm_high,
+        report.sbm_charge,
+        report.drc_charge,
+        report.rrao_charge,
+        report.total_capital,
+    ]
+    .iter()
+    .all(|x| x.all_lanes_finite())
+    {
+        return Err(FrtbSaError::NonFiniteInput("FRTB output".to_owned()));
+    }
+    Ok(report)
+}
 fn corr_scen(rho: f64, scale: f64) -> f64 {
     if scale < 1.0 {
         (2.0 * rho - 1.0).max(0.75 * rho).clamp(-1.0, 1.0)

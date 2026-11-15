@@ -535,6 +535,27 @@ fn validate_config(c: &AhConnectConfigV14) -> Result<(), CbPricingError> {
     if c.sessions.iter().any(|s| s.published_source_id.is_empty()) {
         return Err(ah_connect_input_error_v14("session source is empty"));
     }
+    let regime_boundary = Date::from_ymd(2023, 4, 24).expect("valid regime boundary");
+    let explicit_connect_instruction = c.sessions.iter().any(|session| {
+        session
+            .open
+            .contains(&AhConnectClockV14::NorthboundInstruction)
+            || session
+                .open
+                .contains(&AhConnectClockV14::SouthboundInstruction)
+    });
+    if c.sessions.iter().any(|session| match c.calendar_regime {
+        AhConnectCalendarRegimeV14::LegacyBefore20230424 => {
+            !c.series.is_empty()
+                && explicit_connect_instruction
+                && session.at.date >= regime_boundary
+        }
+        AhConnectCalendarRegimeV14::EnhancedFrom20230424 => session.at.date < regime_boundary,
+    }) {
+        return Err(ah_connect_input_error_v14(
+            "session/calendar regime boundary mismatch",
+        ));
+    }
     inst_unique(c.series.iter().map(|x| x.series_id.as_str()))?;
     inst_unique(c.dividends.iter().map(|x| x.event_id.as_str()))?;
     inst_unique(c.rights.iter().map(|x| x.event_id.as_str()))?;
@@ -553,8 +574,10 @@ fn validate_config(c: &AhConnectConfigV14) -> Result<(), CbPricingError> {
         if s.prospectus_source_id.is_empty()
             || s.principal_per_unit.checked()?.numerator == 0
             || s.initial_strike_per_share.checked()?.numerator == 0
-            || s.maturity < s.issue_end.add_months(6, false)
+            || s.issue_end > s.conversion_from.date
+            || s.conversion_from.date < s.issue_end.add_months(6, false)
             || s.conversion_from > s.conversion_through
+            || s.conversion_through.date > s.maturity
             || s.opening_units
                 .keys()
                 .any(|a| !s.eligible_native_holders.contains(a))
@@ -566,6 +589,14 @@ fn validate_config(c: &AhConnectConfigV14) -> Result<(), CbPricingError> {
         if s.permitted_delivery_routes.is_empty() {
             return Err(ah_connect_input_error_v14(
                 "series has no lawful delivery route",
+            ));
+        }
+        if s.permitted_delivery_routes.iter().any(|route| {
+            let (line, currency, _, _) = route_identity(*route);
+            line != s.line || currency != s.principal_currency
+        }) {
+            return Err(ah_connect_input_error_v14(
+                "series route/line/currency mismatch",
             ));
         }
     }
@@ -592,12 +623,26 @@ fn validate_config(c: &AhConnectConfigV14) -> Result<(), CbPricingError> {
         }
     }
     for dividend in &c.dividends {
-        if dividend.source_id.is_empty() {
+        if dividend.source_id.is_empty()
+            || dividend.record_at > dividend.ex_at
+            || dividend.ex_at > dividend.issuer_pay_at
+            || dividend.issuer_pay_at > dividend.nominee_credit_at
+            || dividend.nominee_credit_at > dividend.investor_available_at
+            || dividend.gross_per_share.checked()?.numerator == 0
+            || dividend.withholding_by_owner.values().any(|r| {
+                r.checked().is_err()
+                    || r.checked()
+                        .ok()
+                        .is_some_and(|x| x.numerator > x.denominator)
+            })
+        {
             return Err(ah_connect_input_error_v14("dividend source is empty"));
         }
     }
     for offer in &c.loan_offers {
+        let (route_line, _, _, _) = route_identity(offer.route);
         if offer.shares == 0
+            || offer.line != route_line
             || offer.returned_shares != 0
             || offer.eligibility_source_id.is_empty()
             || offer.start_at > offer.earliest_return_at
@@ -636,7 +681,8 @@ fn validate_config(c: &AhConnectConfigV14) -> Result<(), CbPricingError> {
                 .checked()?
                 .checked_cmp(&ExactRatio::integer(1))?
                 .is_gt()
-            || m.record_at > m.instruction_deadline
+            || m.record_at > m.recusal_at
+            || m.recusal_at > m.instruction_deadline
             || m.instruction_deadline > m.decision_at
             || m.decision_at > m.effective_at
             || !c.series.iter().any(|s| s.series_id == m.series_id)
@@ -646,15 +692,37 @@ fn validate_config(c: &AhConnectConfigV14) -> Result<(), CbPricingError> {
             ));
         }
     }
+    for call in &c.calls {
+        if call.source_id.is_empty()
+            || call.announce_at > call.record_at
+            || call.record_at > call.funding_at
+            || call.funding_at > call.payment_at
+            || call.last_convert_at < call.announce_at
+            || call.redemption_per_unit.checked()?.numerator == 0
+            || !c.series.iter().any(|s| s.series_id == call.series_id)
+        {
+            return Err(ah_connect_input_error_v14("invalid call chronology/series"));
+        }
+    }
     for fx in &c.fx {
         if fx.source_id.is_empty()
             || fx.bank.0.is_empty()
+            || fx.published_at > fx.reference_at
+            || fx.reference_at > fx.execution_at
             || fx.execution_at > fx.value_at
             || !session_has_clock(c, &fx.value_at, AhConnectClockV14::CnySettlement)
             || !session_has_clock(c, &fx.value_at, AhConnectClockV14::HkdSettlement)
             || fx.reference_cny_fen_per_hkd_cent.numerator == 0
             || fx.buy_hkd_cny_fen_per_hkd_cent.numerator == 0
             || fx.sell_hkd_cny_fen_per_hkd_cent.numerator == 0
+            || fx
+                .buy_hkd_cny_fen_per_hkd_cent
+                .checked_cmp(&fx.reference_cny_fen_per_hkd_cent)?
+                .is_lt()
+            || fx
+                .reference_cny_fen_per_hkd_cent
+                .checked_cmp(&fx.sell_hkd_cny_fen_per_hkd_cent)?
+                .is_lt()
         {
             return Err(ah_connect_input_error_v14("nonpositive FX fixing"));
         }
@@ -673,7 +741,9 @@ pub fn initialize_ah_connect_governance_v14(
         ));
     }
     for lot in &s.stock {
+        let (route_line, _, _, _) = route_identity(lot.route);
         if lot.shares == 0
+            || lot.line != route_line
             || lot.sale_from < lot.registered_at
             || lot.return_from < lot.sale_from
             || !c
@@ -723,6 +793,9 @@ fn session_has_clock(
         .find(|row| row.at == *at)
         .is_some_and(|row| row.open.contains(&clock))
 }
+fn clock_modeled(c: &AhConnectConfigV14, clock: AhConnectClockV14) -> bool {
+    c.sessions.iter().any(|row| row.open.contains(&clock))
+}
 fn route_clocks(route: AhConnectRouteV14) -> (AhConnectClockV14, AhConnectClockV14) {
     match route {
         AhConnectRouteV14::MainlandLocal => (
@@ -743,8 +816,56 @@ fn route_clocks(route: AhConnectRouteV14) -> (AhConnectClockV14, AhConnectClockV
         ),
     }
 }
+
+fn route_identity(
+    route: AhConnectRouteV14,
+) -> (
+    AhConnectLineV14,
+    AhConnectCurrencyV14,
+    AhConnectClockV14,
+    AhConnectClockV14,
+) {
+    match route {
+        AhConnectRouteV14::MainlandLocal => (
+            AhConnectLineV14::MainlandA,
+            AhConnectCurrencyV14::CnyFen,
+            AhConnectClockV14::MainlandRegistry,
+            AhConnectClockV14::MainlandTrading,
+        ),
+        AhConnectRouteV14::Northbound => (
+            AhConnectLineV14::MainlandA,
+            AhConnectCurrencyV14::CnyFen,
+            AhConnectClockV14::MainlandRegistry,
+            AhConnectClockV14::NorthboundInstruction,
+        ),
+        AhConnectRouteV14::HongKongLocal => (
+            AhConnectLineV14::HongKongH,
+            AhConnectCurrencyV14::HkdCent,
+            AhConnectClockV14::HksccRegistry,
+            AhConnectClockV14::HongKongTrading,
+        ),
+        AhConnectRouteV14::Southbound => (
+            AhConnectLineV14::HongKongH,
+            AhConnectCurrencyV14::HkdCent,
+            AhConnectClockV14::HksccRegistry,
+            AhConnectClockV14::SouthboundInstruction,
+        ),
+    }
+}
 fn route_open(c: &AhConnectConfigV14, n: &AhConnectNodeV14, q: &AhConnectQuoteV14) -> bool {
     let (trade_clock, money_clock) = route_clocks(q.route);
+    let (line, currency, registry_clock, instruction_clock) = route_identity(q.route);
+    if q.line != line
+        || q.currency != currency
+        || q.stock_value_at < n.session.at
+        || q.cash_value_at < n.session.at
+        || (clock_modeled(c, registry_clock)
+            && !session_has_clock(c, &q.stock_value_at, registry_clock))
+        || (clock_modeled(c, money_clock) && !session_has_clock(c, &q.cash_value_at, money_clock))
+        || (clock_modeled(c, instruction_clock) && !has_clock(n, instruction_clock))
+    {
+        return false;
+    }
     if !has_clock(n, trade_clock) {
         return false;
     }
@@ -753,7 +874,7 @@ fn route_open(c: &AhConnectConfigV14, n: &AhConnectNodeV14, q: &AhConnectQuoteV1
             // The legacy Stock Connect regime required the money leg to be
             // open together with the trading leg.  Also bind the quoted
             // settlement window to a released money session.
-            has_clock(n, money_clock) && session_has_clock(c, &q.cash_value_at, money_clock)
+            has_clock(n, money_clock)
         }
         AhConnectCalendarRegimeV14::EnhancedFrom20230424 => {
             // Since 24 April 2023 the trading leg may execute first; only
@@ -763,7 +884,8 @@ fn route_open(c: &AhConnectConfigV14, n: &AhConnectNodeV14, q: &AhConnectQuoteV1
                 AhConnectRouteV14::Northbound | AhConnectRouteV14::Southbound
             );
             (!cross_border || q.cash_value_at > n.session.at)
-                && session_has_clock(c, &q.cash_value_at, money_clock)
+                && (!clock_modeled(c, money_clock)
+                    || session_has_clock(c, &q.cash_value_at, money_clock))
         }
     }
 }
@@ -782,30 +904,154 @@ fn cash_key(
 ) -> (ActorIdV11, AhConnectCurrencyV14) {
     (actor.clone(), currency)
 }
-fn cash_available(
+fn cash_exact(
     s: &AhConnectStateV14,
     actor: &ActorIdV11,
     currency: AhConnectCurrencyV14,
-) -> u128 {
-    s.cash
+) -> Result<ExactValueV11, CbPricingError> {
+    let account = s
+        .cash
         .get(&cash_key(actor, currency))
-        .map_or(0, |x| x.minor_units)
+        .ok_or_else(|| action_error("unknown cash account"))?;
+    ExactValueV11::from_fen(account.minor_units)?.checked_add(&account.residual_minor_units)
 }
+
+fn set_cash_exact(
+    s: &mut AhConnectStateV14,
+    actor: &ActorIdV11,
+    currency: AhConnectCurrencyV14,
+    value: &ExactValueV11,
+) -> Result<(), CbPricingError> {
+    if value.numerator < 0 {
+        return Err(action_error("unfunded cash"));
+    }
+    let denominator = value.denominator;
+    let numerator = u128::try_from(value.numerator).map_err(|_| v11_numeric())?;
+    let whole = numerator / denominator;
+    let residual = numerator % denominator;
+    let account = s
+        .cash
+        .get_mut(&cash_key(actor, currency))
+        .ok_or_else(|| action_error("unknown cash account"))?;
+    account.minor_units = whole;
+    account.residual_minor_units = ExactValueV11::new(
+        i128::try_from(residual).map_err(|_| v11_numeric())?,
+        denominator,
+    )?;
+    Ok(())
+}
+
+/// Apply one signed exact ledger delta and canonicalize `(minor, residual)`
+/// atomically.  All AH/Connect cash paths, including pending settlement and
+/// escrow release, go through this helper.
+fn cash_delta(
+    s: &mut AhConnectStateV14,
+    actor: &ActorIdV11,
+    currency: AhConnectCurrencyV14,
+    delta: &ExactValueV11,
+) -> Result<(), CbPricingError> {
+    let before = cash_exact(s, actor, currency)?;
+    let after = before.checked_add(delta)?;
+    set_cash_exact(s, actor, currency, &after)
+}
+
+fn debit_exact_cash(
+    s: &mut AhConnectStateV14,
+    actor: &ActorIdV11,
+    currency: AhConnectCurrencyV14,
+    amount: &ExactRatio,
+) -> Result<(), CbPricingError> {
+    let amount = amount.checked()?;
+    let signed = ExactValueV11::new(
+        -i128::try_from(amount.numerator).map_err(|_| v11_numeric())?,
+        amount.denominator,
+    )?;
+    cash_delta(s, actor, currency, &signed)
+}
+
+fn credit_exact_cash(
+    s: &mut AhConnectStateV14,
+    actor: &ActorIdV11,
+    currency: AhConnectCurrencyV14,
+    amount: &ExactRatio,
+) -> Result<(), CbPricingError> {
+    cash_delta(
+        s,
+        actor,
+        currency,
+        &ExactValueV11::new(
+            i128::try_from(amount.checked()?.numerator).map_err(|_| v11_numeric())?,
+            amount.checked()?.denominator,
+        )?,
+    )
+}
+
+fn transfer_exact_cash(
+    s: &mut AhConnectStateV14,
+    from: &ActorIdV11,
+    to: &ActorIdV11,
+    currency: AhConnectCurrencyV14,
+    amount: &ExactRatio,
+) -> Result<(), CbPricingError> {
+    debit_exact_cash(s, from, currency, amount)?;
+    if let Err(error) = credit_exact_cash(s, to, currency, amount) {
+        // The source mutation must not be observable on a failed destination
+        // admission.  Re-crediting is exact and canonical.
+        credit_exact_cash(s, from, currency, amount)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn consume_stock_lots(
+    s: &mut AhConnectStateV14,
+    owner: &ActorIdV11,
+    line: AhConnectLineV14,
+    route: AhConnectRouteV14,
+    shares: u64,
+    at: &InstitutionalInstant,
+) -> Result<(), CbPricingError> {
+    let mut remaining = shares;
+    let mut indices = s
+        .stock
+        .iter()
+        .enumerate()
+        .filter(|(_, lot)| {
+            lot.beneficial_owner == *owner
+                && lot.line == line
+                && lot.route == route
+                && lot.shares > 0
+                && lot.sale_from <= *at
+                && lot.return_from <= *at
+                && lot.encumbrance_id.is_none()
+        })
+        .map(|(index, lot)| (index, lot.lot_id.clone(), lot.shares))
+        .collect::<Vec<_>>();
+    indices.sort_by(|left, right| left.1.cmp(&right.1));
+    for (index, _, available) in indices {
+        if remaining == 0 {
+            break;
+        }
+        let take = available.min(remaining);
+        s.stock[index].shares = s.stock[index]
+            .shares
+            .checked_sub(take)
+            .ok_or_else(|| action_error("stock title underflow"))?;
+        remaining -= take;
+    }
+    if remaining != 0 {
+        return Err(action_error("stock title unavailable"));
+    }
+    Ok(())
+}
+
 fn debit_cash(
     s: &mut AhConnectStateV14,
     actor: &ActorIdV11,
     currency: AhConnectCurrencyV14,
     amount: u128,
 ) -> Result<(), CbPricingError> {
-    let c = s
-        .cash
-        .get_mut(&cash_key(actor, currency))
-        .ok_or_else(|| action_error("unknown cash account"))?;
-    c.minor_units = c
-        .minor_units
-        .checked_sub(amount)
-        .ok_or_else(|| action_error("unfunded cash"))?;
-    Ok(())
+    debit_exact_cash(s, actor, currency, &ExactRatio::integer(amount))
 }
 fn credit_cash(
     s: &mut AhConnectStateV14,
@@ -813,15 +1059,7 @@ fn credit_cash(
     currency: AhConnectCurrencyV14,
     amount: u128,
 ) -> Result<(), CbPricingError> {
-    let c = s
-        .cash
-        .get_mut(&cash_key(actor, currency))
-        .ok_or_else(|| action_error("unknown cash account"))?;
-    c.minor_units = c
-        .minor_units
-        .checked_add(amount)
-        .ok_or_else(|| ah_connect_input_error_v14("cash overflow"))?;
-    Ok(())
+    credit_exact_cash(s, actor, currency, &ExactRatio::integer(amount))
 }
 fn settle_due(
     c: &AhConnectConfigV14,
@@ -835,12 +1073,34 @@ fn settle_due(
         .map(|(id, _)| id.clone())
         .collect::<Vec<_>>();
     for id in stock_ids {
-        let (lot, _) = s
+        let (lot, value_at) = s
             .pending_stock
             .remove(&id)
             .ok_or_else(|| ah_connect_input_error_v14("pending stock disappeared"))?;
+        let (_, _, registry_clock, _) = route_identity(lot.route);
+        if clock_modeled(c, registry_clock)
+            && (!session_has_clock(c, &value_at, registry_clock) || !has_clock(n, registry_clock))
+        {
+            return Err(CbPricingError::UnsupportedClause(
+                "stock settlement value session is closed or unreleased".into(),
+            ));
+        }
         if let Some(delivery) = s.deliveries.iter_mut().find(|x| x.delivery_id == id) {
             delivery.registered = true;
+        }
+        if let Some(rest) = id.strip_prefix("buyin:")
+            && let Some(loan_id) = rest.split(':').next()
+            && let Some(index) = s.loans.iter().position(|loan| loan.loan_id == loan_id)
+        {
+            let delivered = lot.shares;
+            let next = s.loans[index]
+                .returned_shares
+                .checked_add(delivered)
+                .ok_or_else(|| ah_connect_input_error_v14("loan return overflow"))?;
+            s.loans[index].returned_shares = next;
+            if next == s.loans[index].shares {
+                release_completed_loan_escrow(s, index)?;
+            }
         }
         s.stock.push(lot);
     }
@@ -851,26 +1111,22 @@ fn settle_due(
         .map(|(id, _)| id.clone())
         .collect::<Vec<_>>();
     for id in cash_ids {
-        let (_from, to, currency, amount, _) = s
+        let (_from, to, currency, amount, value_at) = s
             .pending_cash
             .remove(&id)
             .ok_or_else(|| ah_connect_input_error_v14("pending cash disappeared"))?;
-        let (whole, residual) = ah_connect_split_cash_v14(&amount)?;
-        if whole > 0 {
-            credit_cash(s, &to, currency, whole)?;
+        let money_clock = match currency {
+            AhConnectCurrencyV14::CnyFen => AhConnectClockV14::CnySettlement,
+            AhConnectCurrencyV14::HkdCent => AhConnectClockV14::HkdSettlement,
+        };
+        if clock_modeled(c, money_clock)
+            && (!session_has_clock(c, &value_at, money_clock) || !has_clock(n, money_clock))
+        {
+            return Err(CbPricingError::UnsupportedClause(
+                "cash settlement value session is closed or unreleased".into(),
+            ));
         }
-        if residual.numerator > 0 {
-            let key = cash_key(&to, currency);
-            let x = s
-                .cash
-                .get_mut(&key)
-                .ok_or_else(|| ah_connect_input_error_v14("missing residual account"))?;
-            let claim = ExactValueV11::new(
-                i128::try_from(residual.numerator).map_err(|_| v11_numeric())?,
-                residual.denominator,
-            )?;
-            x.residual_minor_units = x.residual_minor_units.checked_add(&claim)?;
-        }
+        credit_exact_cash(s, &to, currency, &amount)?;
         if let Some(delivery_id) = id.strip_prefix("residual:")
             && let Some(delivery) = s
                 .deliveries
@@ -880,7 +1136,6 @@ fn settle_due(
             delivery.residual_paid = true;
         }
     }
-    let _ = c;
     Ok(())
 }
 fn enqueue_exact_cash_v14(
@@ -892,7 +1147,8 @@ fn enqueue_exact_cash_v14(
     amount: &ExactRatio,
     value_at: InstitutionalInstant,
 ) -> Result<(), CbPricingError> {
-    let (whole, residual) = ah_connect_split_cash_v14(amount)?;
+    let amount = amount.checked()?;
+    let (whole, residual) = ah_connect_split_cash_v14(&amount)?;
     let destination = cash_key(to, currency);
     if !s.cash.contains_key(&destination) {
         return Err(action_error("missing cash destination account"));
@@ -903,24 +1159,9 @@ fn enqueue_exact_cash_v14(
     if s.pending_cash.contains_key(&id) {
         return Err(action_error("duplicate pending cash"));
     }
-    if whole > 0 {
-        debit_cash(s, from, currency, whole)?;
-    }
-    if residual.numerator > 0 {
-        let claim = ExactValueV11::new(
-            i128::try_from(residual.numerator).map_err(|_| v11_numeric())?,
-            residual.denominator,
-        )?;
-        let source = s
-            .cash
-            .get_mut(&cash_key(from, currency))
-            .ok_or_else(|| action_error("missing cash source account"))?;
-        source.residual_minor_units = source.residual_minor_units.checked_sub(&claim)?;
-    }
-    s.pending_cash.insert(
-        id,
-        (from.clone(), to.clone(), currency, amount.clone(), value_at),
-    );
+    debit_exact_cash(s, from, currency, &amount)?;
+    s.pending_cash
+        .insert(id, (from.clone(), to.clone(), currency, amount, value_at));
     Ok(())
 }
 fn move_exact_cash(
@@ -930,29 +1171,7 @@ fn move_exact_cash(
     currency: AhConnectCurrencyV14,
     amount: &ExactRatio,
 ) -> Result<(), CbPricingError> {
-    let (whole, residual) = ah_connect_split_cash_v14(amount)?;
-    if whole > 0 {
-        debit_cash(s, from, currency, whole)?;
-        credit_cash(s, to, currency, whole)?;
-    }
-    if residual.numerator > 0 {
-        let claim = ExactValueV11::new(
-            i128::try_from(residual.numerator).map_err(|_| v11_numeric())?,
-            residual.denominator,
-        )?;
-        let from_account = s
-            .cash
-            .get_mut(&cash_key(from, currency))
-            .ok_or_else(|| action_error("missing cash source account"))?;
-        from_account.residual_minor_units =
-            from_account.residual_minor_units.checked_sub(&claim)?;
-        let to_account = s
-            .cash
-            .get_mut(&cash_key(to, currency))
-            .ok_or_else(|| action_error("missing cash destination account"))?;
-        to_account.residual_minor_units = to_account.residual_minor_units.checked_add(&claim)?;
-    }
-    Ok(())
+    transfer_exact_cash(s, from, to, currency, amount)
 }
 fn release_completed_loan_escrow(
     s: &mut AhConnectStateV14,
@@ -971,7 +1190,12 @@ fn release_completed_loan_escrow(
         )
     };
     if amount > 0 {
-        credit_cash(s, &borrower, AhConnectCurrencyV14::CnyFen, amount)?;
+        credit_exact_cash(
+            s,
+            &borrower,
+            AhConnectCurrencyV14::CnyFen,
+            &ExactRatio::integer(amount),
+        )?;
     }
     let loan = s
         .loans
@@ -1004,6 +1228,44 @@ fn process_antidilution(
     }
     Ok(())
 }
+
+fn apply_effective_meeting_strikes(
+    c: &AhConnectConfigV14,
+    s: &mut AhConnectStateV14,
+    at: &InstitutionalInstant,
+) -> Result<(), CbPricingError> {
+    let markers = s
+        .processed
+        .iter()
+        .filter_map(|id| id.strip_prefix("pending-strike:").map(str::to_owned))
+        .collect::<Vec<_>>();
+    for marker in markers {
+        let Some((meeting_id, encoded)) = marker.split_once(':') else {
+            continue;
+        };
+        let meeting = c
+            .meetings
+            .iter()
+            .find(|m| m.meeting_id == meeting_id)
+            .ok_or_else(|| ah_connect_input_error_v14("pending reset meeting disappeared"))?;
+        if at < &meeting.effective_at {
+            continue;
+        }
+        let Some((n, d)) = encoded.split_once('/') else {
+            return Err(ah_connect_input_error_v14("malformed pending strike"));
+        };
+        let num = n
+            .parse::<u128>()
+            .map_err(|_| ah_connect_input_error_v14("malformed pending strike numerator"))?;
+        let den = d
+            .parse::<u128>()
+            .map_err(|_| ah_connect_input_error_v14("malformed pending strike denominator"))?;
+        s.strikes
+            .insert(meeting.series_id.clone(), ExactRatio::new(num, den)?);
+        s.processed.remove(&format!("pending-strike:{marker}"));
+    }
+    Ok(())
+}
 fn process_calls(
     c: &AhConnectConfigV14,
     s: &mut AhConnectStateV14,
@@ -1018,6 +1280,18 @@ fn process_calls(
             continue;
         }
         let x = series(c, &call.series_id)?;
+        let payment_clock = match x.principal_currency {
+            AhConnectCurrencyV14::CnyFen => AhConnectClockV14::CnySettlement,
+            AhConnectCurrencyV14::HkdCent => AhConnectClockV14::HkdSettlement,
+        };
+        if clock_modeled(c, payment_clock)
+            && (!session_has_clock(c, &call.payment_at, payment_clock)
+                || !has_clock(n, payment_clock))
+        {
+            return Err(CbPricingError::UnsupportedClause(
+                "call payment session is closed or unreleased".into(),
+            ));
+        }
         let keys = s
             .units
             .iter()
@@ -1051,6 +1325,7 @@ fn apply_events(
     if n.session.at < s.last_at.clone().unwrap_or_else(|| n.session.at.clone()) {
         return Err(ah_connect_input_error_v14("retroactive A/H node"));
     }
+    apply_effective_meeting_strikes(c, s, &n.session.at)?;
     process_antidilution(c, s, n)?;
     for w in &c.windows {
         if has_clock(n, w.close_clock)
@@ -1111,6 +1386,17 @@ fn apply_events(
                     investor_paid: false,
                 });
             }
+            // Freeze loan title at the record date.  The value is kept in the
+            // existing per-event exact map so V14 state layouts remain intact.
+            for loan in &mut s.loans {
+                if loan.line == d.line && loan.start_at <= d.record_at {
+                    let frozen = loan.shares.saturating_sub(loan.returned_shares);
+                    loan.manufactured_dividend_per_event.insert(
+                        format!("__record_shares:{}", d.event_id),
+                        ExactRatio::integer(u128::from(frozen)),
+                    );
+                }
+            }
         }
         if n.session.at == d.issuer_pay_at && s.processed.insert(format!("issuer:{}", d.event_id)) {
             let indices = s
@@ -1149,19 +1435,24 @@ fn apply_events(
                         && loan.start_at <= d.record_at
                 })
                 .filter_map(|loan| {
+                    let frozen = loan
+                        .manufactured_dividend_per_event
+                        .get(&format!("__record_shares:{}", d.event_id))
+                        .cloned()
+                        .unwrap_or_else(|| ExactRatio::integer(0));
                     loan.manufactured_dividend_per_event
                         .get(&d.event_id)
                         .filter(|per_share| {
                             per_share.checked().ok().is_some_and(|x| x.numerator > 0)
                         })
-                        .map(|per_share| {
-                            (
+                        .and_then(|per_share| {
+                            Some((
                                 loan.loan_id.clone(),
                                 loan.borrower.clone(),
                                 loan.lender.clone(),
-                                loan.shares - loan.returned_shares,
+                                u64::try_from(frozen.floor().ok()?).ok()?,
                                 per_share.clone(),
-                            )
+                            ))
                         })
                 })
                 .collect::<Vec<_>>();
@@ -1256,16 +1547,24 @@ fn apply_action(
             delivery_id,
         } => {
             let x = series(c, series_id)?;
+            let (route_line, route_currency, _, _) = route_identity(*route);
             if *units == 0
                 || !x.eligible_native_holders.contains(actor)
                 || !x.permitted_delivery_routes.contains(route)
+                || x.line != route_line
+                || x.principal_currency != route_currency
                 || !c
                     .allowed_routes
                     .get(actor)
                     .is_some_and(|r| r.contains(route))
                 || n.session.at < x.conversion_from
                 || n.session.at > x.conversion_through
+                || c.calls
+                    .iter()
+                    .any(|call| call.series_id == *series_id && n.session.at > call.last_convert_at)
                 || !has_clock(n, x.notice_clock)
+                || (clock_modeled(c, route_identity(*route).3)
+                    && !has_clock(n, route_identity(*route).3))
             {
                 return Err(action_error("conversion window/route closed"));
             }
@@ -1361,13 +1660,16 @@ fn apply_action(
                     .allowed_routes
                     .get(actor)
                     .is_some_and(|r| r.contains(&q.route))
+                || !c
+                    .allowed_routes
+                    .get(&q.counterparty)
+                    .is_some_and(|r| r.contains(&q.route))
             {
                 return Err(action_error("quote route/capacity closed"));
             }
             let amount = q
                 .price_minor_per_share
                 .times(&ExactRatio::integer((*shares).into()))?;
-            let (whole, _) = ah_connect_split_cash_v14(&amount)?;
             let (payer, payee, source_owner, destination_owner) = if q.ask {
                 (
                     actor.clone(),
@@ -1383,23 +1685,40 @@ fn apply_action(
                     q.counterparty.clone(),
                 )
             };
-            if cash_available(s, &payer, q.currency) < whole {
-                return Err(action_error("unfunded trade"));
-            }
-            let source_index = s
+            let mut remaining = *shares;
+            let mut source_indices = s
                 .stock
                 .iter()
-                .position(|l| {
+                .enumerate()
+                .filter(|(_, l)| {
                     l.beneficial_owner == source_owner
                         && l.line == q.line
                         && l.route == q.route
-                        && l.shares >= *shares
                         && l.sale_from <= n.session.at
                         && l.return_from <= n.session.at
                         && l.encumbrance_id.is_none()
                 })
-                .ok_or_else(|| action_error("stock line unavailable"))?;
-            s.stock[source_index].shares -= *shares;
+                .map(|(i, l)| (i, l.lot_id.clone(), l.shares))
+                .collect::<Vec<_>>();
+            source_indices.sort_by(|a, b| a.1.cmp(&b.1));
+            let mut consumed = Vec::new();
+            for (index, _, available) in source_indices {
+                if remaining == 0 {
+                    break;
+                }
+                let take = available.min(remaining);
+                remaining -= take;
+                consumed.push((index, take));
+            }
+            if remaining != 0 {
+                return Err(action_error("stock line unavailable"));
+            }
+            for (index, take) in consumed {
+                s.stock[index].shares = s.stock[index]
+                    .shares
+                    .checked_sub(take)
+                    .ok_or_else(|| action_error("stock title underflow"))?;
+            }
             let delivery_id = format!(
                 "trade:{quote_id}:{}",
                 s.used_quote_shares.get(quote_id).copied().unwrap_or(0)
@@ -1470,10 +1789,23 @@ fn apply_action(
             };
             let cny = rate.times(&ExactRatio::integer(*hkd_minor))?;
             let direction = if *buy_hkd { "buy" } else { "sell" };
+            let sequence = s
+                .pending_cash
+                .keys()
+                .filter_map(|id| {
+                    let prefix = format!("fx:{fixing_id}:{}:{direction}:", actor.0);
+                    id.strip_prefix(&prefix)
+                        .and_then(|rest| rest.split(':').next())
+                        .and_then(|n| n.parse::<u64>().ok())
+                })
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(v11_numeric)?;
             if *buy_hkd {
                 enqueue_exact_cash_v14(
                     s,
-                    format!("fx:{fixing_id}:{}:{direction}:cny", actor.0),
+                    format!("fx:{fixing_id}:{}:{direction}:{sequence}:cny", actor.0),
                     actor,
                     &fx.bank,
                     AhConnectCurrencyV14::CnyFen,
@@ -1482,7 +1814,7 @@ fn apply_action(
                 )?;
                 enqueue_exact_cash_v14(
                     s,
-                    format!("fx:{fixing_id}:{}:{direction}:hkd", actor.0),
+                    format!("fx:{fixing_id}:{}:{direction}:{sequence}:hkd", actor.0),
                     &fx.bank,
                     actor,
                     AhConnectCurrencyV14::HkdCent,
@@ -1492,7 +1824,7 @@ fn apply_action(
             } else {
                 enqueue_exact_cash_v14(
                     s,
-                    format!("fx:{fixing_id}:{}:{direction}:hkd", actor.0),
+                    format!("fx:{fixing_id}:{}:{direction}:{sequence}:hkd", actor.0),
                     actor,
                     &fx.bank,
                     AhConnectCurrencyV14::HkdCent,
@@ -1501,7 +1833,7 @@ fn apply_action(
                 )?;
                 enqueue_exact_cash_v14(
                     s,
-                    format!("fx:{fixing_id}:{}:{direction}:cny", actor.0),
+                    format!("fx:{fixing_id}:{}:{direction}:{sequence}:cny", actor.0),
                     &fx.bank,
                     actor,
                     AhConnectCurrencyV14::CnyFen,
@@ -1551,19 +1883,15 @@ fn apply_action(
             {
                 return Err(action_error("southbound loan instruction closed"));
             }
-            let source_index = s
-                .stock
-                .iter()
-                .position(|lot| {
-                    lot.beneficial_owner == offer.lender
-                        && lot.line == offer.line
-                        && lot.route == offer.route
-                        && lot.shares >= offer.shares
-                        && lot.sale_from <= n.session.at
-                        && lot.return_from <= n.session.at
-                        && lot.encumbrance_id.is_none()
-                })
-                .ok_or_else(|| action_error("lender stock unavailable"))?;
+            consume_stock_lots(
+                s,
+                &offer.lender,
+                offer.line,
+                offer.route,
+                offer.shares,
+                &n.session.at,
+            )
+            .map_err(|_| action_error("lender stock unavailable"))?;
             let escrow = offer
                 .restricted_proceeds_fen
                 .checked_add(offer.margin_fen)
@@ -1571,7 +1899,6 @@ fn apply_action(
             if escrow > 0 {
                 debit_cash(s, &offer.borrower, AhConnectCurrencyV14::CnyFen, escrow)?;
             }
-            s.stock[source_index].shares -= offer.shares;
             s.stock.push(AhConnectLotV14 {
                 lot_id: format!("loan:{loan_id}:borrow"),
                 line: offer.line,
@@ -1678,19 +2005,15 @@ fn apply_action(
             {
                 return Err(action_error("southbound loan return instruction closed"));
             }
-            let source_index = s
-                .stock
-                .iter()
-                .position(|lot| {
-                    lot.beneficial_owner == loan.borrower
-                        && lot.line == loan.line
-                        && lot.route == loan.route
-                        && lot.shares >= *shares
-                        && lot.return_from <= n.session.at
-                        && lot.encumbrance_id.is_none()
-                })
-                .ok_or_else(|| action_error("borrower stock unavailable"))?;
-            s.stock[source_index].shares -= *shares;
+            consume_stock_lots(
+                s,
+                &loan.borrower,
+                loan.line,
+                loan.route,
+                *shares,
+                &n.session.at,
+            )
+            .map_err(|_| action_error("borrower stock unavailable"))?;
             let next_returned = loan
                 .returned_shares
                 .checked_add(*shares)
@@ -1727,9 +2050,9 @@ fn apply_action(
             if *shares == 0
                 || *shares > loan.shares.saturating_sub(loan.returned_shares)
                 || n.session.at < loan.earliest_return_at
-                || (!loan.recalled
-                    && n.session.at < loan.recall_due_at
-                    && n.session.at < loan.contractual_due_at)
+                || n.session.at < loan.recall_due_at
+                || (n.session.at < loan.contractual_due_at
+                    && !(loan.recalled && loan.extension_accepted))
             {
                 return Err(action_error("loan buy-in not eligible"));
             }
@@ -1755,19 +2078,8 @@ fn apply_action(
             {
                 return Err(action_error("buy-in quote route/capacity closed"));
             }
-            let source_index = s
-                .stock
-                .iter()
-                .position(|lot| {
-                    lot.beneficial_owner == q.counterparty
-                        && lot.line == q.line
-                        && lot.route == q.route
-                        && lot.shares >= *shares
-                        && lot.sale_from <= n.session.at
-                        && lot.return_from <= n.session.at
-                        && lot.encumbrance_id.is_none()
-                })
-                .ok_or_else(|| action_error("buy-in stock unavailable"))?;
+            consume_stock_lots(s, &q.counterparty, q.line, q.route, *shares, &n.session.at)
+                .map_err(|_| action_error("buy-in stock unavailable"))?;
             let amount = q
                 .price_minor_per_share
                 .times(&ExactRatio::integer((*shares).into()))?;
@@ -1809,7 +2121,6 @@ fn apply_action(
                     loan.buyin_charge_fen,
                 )?;
             }
-            s.stock[source_index].shares -= *shares;
             s.pending_stock.insert(
                 delivery_id,
                 (
@@ -1829,22 +2140,25 @@ fn apply_action(
                 ),
             );
             *s.used_quote_shares.entry(quote_id.clone()).or_default() += *shares;
-            s.loans[index].returned_shares = s.loans[index]
-                .returned_shares
-                .checked_add(*shares)
-                .ok_or_else(|| ah_connect_input_error_v14("loan return overflow"))?;
-            if s.loans[index].returned_shares == loan.shares {
-                release_completed_loan_escrow(s, index)?;
+            if q.stock_value_at == n.session.at && !clock_modeled(c, route_identity(q.route).2) {
+                settle_due(c, s, n)?;
             }
             Ok(())
         }
         AhConnectActionV14::AnnounceCall { call_id } => {
+            if c.roles.get(&AhConnectRoleV14::IssuerBoard) != Some(actor) {
+                return Err(action_error("only the issuer board may announce a call"));
+            }
             let call = c
                 .calls
                 .iter()
                 .find(|x| &x.call_id == call_id)
                 .ok_or_else(|| action_error("unknown call"))?;
             if call.announce_at != n.session.at
+                || s.announced_calls.contains(call_id)
+                || call.funding_at < call.announce_at
+                || call.payment_at < call.funding_at
+                || call.redemption_per_unit.numerator == 0
                 || !s.windows.get(&call.trigger_rule_id).is_some_and(|rows| {
                     rows.iter().filter(|r| r.qualifies).count()
                         >= c.windows
@@ -1859,19 +2173,25 @@ fn apply_action(
             Ok(())
         }
         AhConnectActionV14::WaiveCall { call_id } => {
-            if !s.announced_calls.contains(call_id) {
+            if c.roles.get(&AhConnectRoleV14::IssuerBoard) != Some(actor)
+                || !s.announced_calls.contains(call_id)
+                || s.waived_calls.contains(call_id)
+            {
                 return Err(action_error("call not announced"));
             }
             s.waived_calls.insert(call_id.clone());
             Ok(())
         }
         AhConnectActionV14::ProposeReset { meeting_id } => {
+            if c.roles.get(&AhConnectRoleV14::IssuerBoard) != Some(actor) {
+                return Err(action_error("only the issuer board may propose a reset"));
+            }
             let m = c
                 .meetings
                 .iter()
                 .find(|x| &x.meeting_id == meeting_id)
                 .ok_or_else(|| action_error("unknown reset meeting"))?;
-            if m.record_at != n.session.at {
+            if m.record_at != n.session.at || !s.proposals.insert(meeting_id.clone()) {
                 return Err(action_error("reset record instant"));
             }
             for lot in &s.stock {
@@ -1879,13 +2199,16 @@ fn apply_action(
                     *s.record_votes
                         .entry((meeting_id.clone(), lot.beneficial_owner.clone()))
                         .or_default() += lot.shares;
-                    if c.roles.get(&AhConnectRoleV14::IssuerBoard) == Some(&lot.beneficial_owner) {
+                    let is_cb_holder = s
+                        .units
+                        .keys()
+                        .any(|(_, holder)| holder == &lot.beneficial_owner);
+                    if is_cb_holder {
                         s.recused
                             .insert((meeting_id.clone(), lot.beneficial_owner.clone()));
                     }
                 }
             }
-            s.proposals.insert(meeting_id.clone());
             Ok(())
         }
         AhConnectActionV14::VoteReset {
@@ -1893,16 +2216,25 @@ fn apply_action(
             attends,
             yes,
         } => {
-            if !s.proposals.contains(meeting_id) || (*yes && !*attends) {
-                return Err(action_error("invalid reset ballot"));
-            }
-            s.ballots
-                .insert((meeting_id.clone(), actor.clone()), (*attends, *yes));
             let m = c
                 .meetings
                 .iter()
                 .find(|x| &x.meeting_id == meeting_id)
                 .ok_or_else(|| action_error("unknown reset meeting"))?;
+            if !s.proposals.contains(meeting_id)
+                || (*yes && !*attends)
+                || n.session.at < m.record_at
+                || n.session.at > m.instruction_deadline
+                || !s
+                    .record_votes
+                    .contains_key(&(meeting_id.clone(), actor.clone()))
+                || s.ballots.contains_key(&(meeting_id.clone(), actor.clone()))
+                || s.recused.contains(&(meeting_id.clone(), actor.clone()))
+            {
+                return Err(action_error("invalid reset ballot"));
+            }
+            s.ballots
+                .insert((meeting_id.clone(), actor.clone()), (*attends, *yes));
             if n.session.at == m.decision_at {
                 let mut attending = 0u128;
                 let mut yes_votes = 0u128;
@@ -1961,8 +2293,10 @@ fn apply_action(
                             .as_ref()
                             .is_some_and(|x| !x.is_empty()))
                 {
-                    s.strikes
-                        .insert(m.series_id.clone(), m.proposed_strike.clone());
+                    s.processed.insert(format!(
+                        "pending-strike:{}:{}/{}",
+                        m.meeting_id, m.proposed_strike.numerator, m.proposed_strike.denominator
+                    ));
                 }
             }
             Ok(())
@@ -2097,6 +2431,78 @@ fn apply_action(
     }
 }
 
+fn finalize_meeting(
+    c: &AhConnectConfigV14,
+    s: &mut AhConnectStateV14,
+    meeting: &AhConnectMeetingV14,
+) -> Result<(), CbPricingError> {
+    let tally_key = format!("tally:{}", meeting.meeting_id);
+    if !s.processed.insert(tally_key) {
+        return Ok(());
+    }
+    let mut attending = 0u128;
+    let mut yes_votes = 0u128;
+    for ((id, owner), (attends, yes)) in &s.ballots {
+        if id != &meeting.meeting_id || !attends || s.recused.contains(&(id.clone(), owner.clone()))
+        {
+            continue;
+        }
+        let votes = u128::from(
+            s.record_votes
+                .get(&(id.clone(), owner.clone()))
+                .copied()
+                .unwrap_or(0),
+        );
+        attending = attending.checked_add(votes).ok_or_else(v11_numeric)?;
+        if *yes {
+            yes_votes = yes_votes.checked_add(votes).ok_or_else(v11_numeric)?;
+        }
+    }
+    let threshold_cmp =
+        ExactRatio::new(yes_votes, attending.max(1))?.checked_cmp(&meeting.threshold)?;
+    let threshold_ok = if meeting.threshold_inclusive {
+        threshold_cmp.is_ge()
+    } else {
+        threshold_cmp.is_gt()
+    };
+    if attending == 0 || !threshold_ok {
+        return Ok(());
+    }
+    let current = s
+        .strikes
+        .get(&meeting.series_id)
+        .cloned()
+        .ok_or_else(|| action_error("reset series strike missing"))?;
+    let direction_ok = match series(c, &meeting.series_id)?.revision_rule {
+        AhConnectRevisionRuleV14::PublicDownward => {
+            meeting.proposed_strike.checked_cmp(&current)?.is_le()
+        }
+        AhConnectRevisionRuleV14::TargetedMnaUpward => {
+            meeting.proposed_strike.checked_cmp(&current)?.is_gt()
+        }
+        AhConnectRevisionRuleV14::HContractApproval => true,
+    };
+    if meeting
+        .proposed_strike
+        .checked_cmp(&meeting.dated_market_floor)?
+        .is_ge()
+        && direction_ok
+        && (series(c, &meeting.series_id)?.line != AhConnectLineV14::HongKongH
+            || meeting
+                .exchange_approval_id
+                .as_ref()
+                .is_some_and(|id| !id.is_empty()))
+    {
+        s.processed.insert(format!(
+            "pending-strike:{}:{}/{}",
+            meeting.meeting_id,
+            meeting.proposed_strike.numerator,
+            meeting.proposed_strike.denominator
+        ));
+    }
+    Ok(())
+}
+
 fn finish_state(
     c: &AhConnectConfigV14,
     s: &AhConnectStateV14,
@@ -2104,6 +2510,11 @@ fn finish_state(
 ) -> Result<AhConnectStateV14, CbPricingError> {
     let mut out = s.clone();
     out.last_at = Some(n.session.at.clone());
+    for meeting in &c.meetings {
+        if meeting.instruction_deadline <= n.session.at {
+            finalize_meeting(c, &mut out, meeting)?;
+        }
+    }
     settle_due(c, &mut out, n)?;
     Ok(out)
 }
@@ -2261,6 +2672,53 @@ struct AhGame<'a> {
     nodes: &'a [AhConnectNodeV14],
     initial: &'a AhConnectStateV14,
 }
+fn ah_actor_union(
+    c: &AhConnectConfigV14,
+    initial: &AhConnectStateV14,
+    nodes: &[AhConnectNodeV14],
+) -> Vec<ActorIdV11> {
+    let mut actors = BTreeSet::new();
+    actors.extend(c.roles.values().cloned());
+    actors.extend(c.allowed_routes.keys().cloned());
+    actors.extend(initial.cash.keys().map(|(a, _)| a.clone()));
+    actors.extend(
+        initial
+            .stock
+            .iter()
+            .flat_map(|lot| [lot.registered_holder.clone(), lot.beneficial_owner.clone()]),
+    );
+    actors.extend(initial.units.keys().map(|(_, a)| a.clone()));
+    actors.extend(
+        initial
+            .loans
+            .iter()
+            .flat_map(|loan| [loan.lender.clone(), loan.borrower.clone()]),
+    );
+    actors.extend(c.series.iter().flat_map(|series| {
+        std::iter::once(series.issuer_cash_actor.clone())
+            .chain(series.eligible_native_holders.iter().cloned())
+    }));
+    actors.extend(c.fx.iter().flat_map(|fx| [fx.bank.clone()]));
+    actors.extend(c.rights.iter().map(|rights| rights.issuer_payer.clone()));
+    actors.extend(c.dividends.iter().flat_map(|dividend| {
+        [
+            dividend.issuer_payer.clone(),
+            dividend.tax_recipient.clone(),
+        ]
+        .into_iter()
+        .chain(dividend.withholding_by_owner.keys().cloned())
+    }));
+    actors.extend(
+        c.loan_offers
+            .iter()
+            .flat_map(|loan| [loan.lender.clone(), loan.borrower.clone()]),
+    );
+    for node in nodes {
+        actors.extend(node.stages.iter().map(|stage| stage.actor.clone()));
+        actors.extend(node.quotes.iter().map(|q| q.counterparty.clone()));
+    }
+    actors.into_iter().collect()
+}
 impl V11Game for AhGame<'_> {
     type State = AhConnectStateV14;
     fn initial(&self) -> Self::State {
@@ -2342,8 +2800,8 @@ impl V11Game for AhGame<'_> {
             ));
         }
         let mut out = V11Values::new();
-        for actor in self.c.roles.values() {
-            let cash = s.cash.iter().filter(|((a, _), _)| a == actor).try_fold(
+        for actor in ah_actor_union(self.c, self.initial, self.nodes) {
+            let cash = s.cash.iter().filter(|((a, _), _)| *a == actor).try_fold(
                 ExactValueV11::from_fen(0)?,
                 |v, ((_, currency), account)| {
                     let value = ExactValueV11::from_fen(account.minor_units)?
@@ -2358,7 +2816,7 @@ impl V11Game for AhGame<'_> {
             let stock = s
                 .stock
                 .iter()
-                .filter(|l| &l.beneficial_owner == actor)
+                .filter(|l| l.beneficial_owner == actor)
                 .try_fold(ExactValueV11::from_fen(0)?, |v, l| {
                     let mark = node
                         .terminal_marks_cny_fen
@@ -2377,7 +2835,7 @@ impl V11Game for AhGame<'_> {
         Ok(out)
     }
     fn actors(&self) -> Vec<ActorIdV11> {
-        self.c.roles.values().cloned().collect()
+        ah_actor_union(self.c, self.initial, self.nodes)
     }
     fn validate_node(&self, n: usize) -> Result<(), CbPricingError> {
         let session = &self.nodes[n].session;
@@ -2392,7 +2850,7 @@ impl V11Game for AhGame<'_> {
             ));
         }
         for stage in &self.nodes[n].stages {
-            if !self.c.roles.values().any(|actor| actor == &stage.actor) {
+            if !ah_actor_union(self.c, self.initial, self.nodes).contains(&stage.actor) {
                 return Err(ah_connect_input_error_v14("unknown A/H stage actor"));
             }
         }
@@ -2408,6 +2866,9 @@ pub fn solve_ah_connect_governance_game_v14(
     validate_config(c)?;
     if nodes.is_empty() {
         return Err(ah_connect_input_error_v14("empty A/H game"));
+    }
+    if ah_actor_union(c, initial, nodes).is_empty() {
+        return Err(ah_connect_input_error_v14("A/H actor union is empty"));
     }
     v11_solve(
         &AhGame { c, nodes, initial },
@@ -2425,6 +2886,9 @@ pub fn verify_ah_connect_governance_deviation_v14(
     validate_config(c)?;
     if nodes.is_empty() {
         return Err(ah_connect_input_error_v14("empty A/H game"));
+    }
+    if ah_actor_union(c, initial, nodes).is_empty() {
+        return Err(ah_connect_input_error_v14("A/H actor union is empty"));
     }
     v11_verify(
         &AhGame { c, nodes, initial },

@@ -1,4 +1,5 @@
-use ql_ad::{Real, ift_lift_1d};
+use crate::solvers::MathError;
+use ql_ad::{Real, ift_lift_1d, try_ift_lift_1d};
 #[inline]
 pub fn erf<T: Real>(x: T) -> T {
     x.erf()
@@ -240,8 +241,58 @@ pub fn inv_norm_cdf_f64(p: f64) -> f64 {
     x
 }
 
+/// Fallible inverse-normal adapter for service boundaries.  Endpoints are
+/// rejected rather than being silently clamped (the mathematical values are
+/// signed infinities and have no finite AD Jacobian).
+pub fn try_inv_norm_cdf_f64(p: f64) -> Result<f64, MathError> {
+    if p.is_nan() || !p.is_finite() {
+        return Err(MathError::NonFiniteEvaluation);
+    }
+    if p <= 0.0 || p >= 1.0 {
+        return Err(MathError::NotBracketed);
+    }
+    Ok(inv_norm_cdf_f64(p))
+}
+
+/// Checked generic inverse-normal adapter.  Forward scalars validate every
+/// stored lane before the IFT lift; reverse scalars retain their primal-only
+/// validity contract through [`Real::all_lanes_finite`].
+pub fn try_inv_norm_cdf<T: Real>(p: T) -> Result<T, MathError> {
+    if !p.all_lanes_finite() {
+        return Err(MathError::NonFiniteEvaluation);
+    }
+    let root = try_inv_norm_cdf_f64(p.val())?;
+    let pdf = norm_pdf_f64(root);
+    if !pdf.is_finite() || pdf == 0.0 {
+        return Err(MathError::Singular);
+    }
+    let fxx = -root * pdf;
+    try_ift_lift_1d(root, |x: T| x.norm_cdf() - p, T::from_f64(pdf), fxx).map_err(|e| match e {
+        ql_ad::AdError::SingularJacobian => MathError::Singular,
+        ql_ad::AdError::NonFiniteJacobian => MathError::NonFiniteEvaluation,
+    })
+}
+
 pub fn inv_norm_cdf<T: Real>(p: T) -> T {
-    let root = inv_norm_cdf_f64(p.val());
+    if p.val().is_nan() || !p.val().is_finite() {
+        return T::from_f64(if p.val().is_nan() {
+            f64::NAN
+        } else if p.val().is_sign_positive() {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        });
+    }
+    if p.val() <= 0.0 {
+        return T::from_f64(f64::NEG_INFINITY);
+    }
+    if p.val() >= 1.0 {
+        return T::from_f64(f64::INFINITY);
+    }
+    let root = match try_inv_norm_cdf_f64(p.val()) {
+        Ok(root) => root,
+        Err(_) => return T::from_f64(f64::NAN),
+    };
     let pdf = norm_pdf_f64(root);
     let fxx = -root * pdf;
     ift_lift_1d(root, |x: T| x.norm_cdf() - p, T::from_f64(pdf), fxx)

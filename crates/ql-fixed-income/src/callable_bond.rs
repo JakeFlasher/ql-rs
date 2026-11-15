@@ -1589,8 +1589,8 @@ pub fn evaluate_fabozzi_callable_muni_ytw_refunding<T: Real>(
     let p_callable = p_opt_free - call_val;
 
     // Exact continuous-compounding YTC (over tc) and YTM (over t_mat) via 3 smooth Newton steps:
-    let ann_tc = (T::one() - df_tc) / tax_exempt_disc;
-    let ann_tm = (T::one() - (-tax_exempt_disc * t_mat).exp()) / tax_exempt_disc;
+    let ann_tc = annuity(tax_exempt_disc, tc);
+    let ann_tm = annuity(tax_exempt_disc, t_mat);
     let ytc_init = c - (p_callable - par) / (par * ann_tc);
     let ytm_init = c - (p_callable - par) / (par * ann_tm);
     let ytc = evaluate_fabozzi_callable_muni_ytw_refunding_solve_yield_cont(
@@ -1679,8 +1679,8 @@ pub fn evaluate_tuckman_par_spot_forward_rolldown_horizon_return<T: Real>(
     let conv_pct = T::from_f64(0.5) * conv * dy_total * dy_total * T::from_f64(100.0);
 
     let y_safe = y_t.max_val(T::from_f64(1e-4));
-    let ann_t = (T::one() - (-y_safe * t).exp()) / y_safe;
-    let ann_rem = (T::one() - (-y_safe * rem_t).exp()) / y_safe;
+    let ann_t = annuity(y_safe, t);
+    let ann_rem = annuity(y_safe, rem_t);
     let p_0 = T::one() + (c - y_t) * ann_t;
     let p_const_y = T::one() + (c - y_t) * ann_rem;
     let carry_excess = (c * dt + (p_const_y - p_0)) / p_0 - r_fin * dt;
@@ -1950,7 +1950,7 @@ pub fn evaluate_tuckman_corporate_make_whole_and_par_call_bond<T: Real>(
 
     // 1. Make-whole call at T_mw: exercised only if issuer credit spread s_corp(T_mw) compresses below s_mw.
     // Forward bond value at T_mw is sensitivity-scaled by risky duration D_mw * par.
-    let dur_mw = (T::one() - (-y_corp * rem_mw).exp()) / y_corp.max_val(T::from_f64(1e-4));
+    let dur_mw = annuity(y_corp.max_val(T::from_f64(1e-4)), rem_mw);
     let sig_s = spec
         .credit_spread_volatility_sigma_s
         .max_val(T::from_f64(1e-5));
@@ -1964,7 +1964,7 @@ pub fn evaluate_tuckman_corporate_make_whole_and_par_call_bond<T: Real>(
     // 2. Par-call window at T_par (e.g. 3-6 months prior to maturity): standard call at par F
     // driven by total corporate yield volatility sqrt(sigma_y^2 + sigma_s^2).
     let rem_par = t_mat - t_par;
-    let dur_par = (T::one() - (-y_corp * rem_par).exp()) / y_corp.max_val(T::from_f64(1e-4));
+    let dur_par = annuity(y_corp.max_val(T::from_f64(1e-4)), rem_par);
     let sig_y = spec
         .treasury_yield_volatility_sigma_y
         .max_val(T::from_f64(1e-5));

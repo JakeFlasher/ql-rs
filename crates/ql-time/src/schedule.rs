@@ -241,9 +241,32 @@ impl ScheduleBuilder {
                     }
                 }
                 DateGenerationRule::TwentiethImm => {
-                    let (year, month, _) = d.ymd();
-                    if let Ok(z) = crate::cds_date(year, month) {
-                        x = z;
+                    // IMM regular nodes are anchored to the next quarterly
+                    // CDS twentieth.  Keep the effective/termination dates
+                    // and explicitly supplied stubs untouched.
+                    let explicit_stub = i == 0
+                        || i + 1 == raw.len()
+                        || self.first_date == Some(*d)
+                        || self.next_to_last_date == Some(*d);
+                    if !explicit_stub {
+                        let (mut year, month, _) = d.ymd();
+                        let mut candidate = None;
+                        for qmonth in [3_u8, 6, 9, 12] {
+                            if qmonth >= month
+                                && let Ok(z) = crate::cds_date(year, qmonth)
+                                && z >= *d
+                            {
+                                candidate = Some(z);
+                                break;
+                            }
+                        }
+                        if candidate.is_none() {
+                            year = year.saturating_add(1);
+                            candidate = crate::cds_date(year, 3).ok();
+                        }
+                        if let Some(z) = candidate {
+                            x = z;
+                        }
                     }
                 }
                 _ => {}

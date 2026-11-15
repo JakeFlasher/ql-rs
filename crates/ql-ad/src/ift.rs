@@ -274,7 +274,8 @@ pub fn try_ift_lift_1d<T: Real, F: FnOnce(T) -> T>(
         if !x_star.is_finite() || !f_x.all_lanes_finite() || !f_xx.is_finite() {
             return Err(AdError::NonFiniteJacobian);
         }
-        if fx0.abs() <= 1e-14 {
+        let slope_floor = f64::MIN_POSITIVE * 1.0_f64.max(x_star.abs());
+        if fx0 == 0.0 || fx0.abs() <= slope_floor {
             return Err(AdError::SingularJacobian);
         }
         // Evaluate the residual once: repeated calls would duplicate tape graphs.
@@ -282,10 +283,16 @@ pub fn try_ift_lift_1d<T: Real, F: FnOnce(T) -> T>(
         if !r_eval.all_lanes_finite() {
             return Err(AdError::NonFiniteJacobian);
         }
-        let r0 = r_eval.val();
-        let x_polished = T::from_f64(x_star - r0 / fx0);
-        let d_tan = -(r_eval - T::from_f64(r0)) / f_x;
-        let lifted = x_polished + d_tan - T::from_f64(0.5 * f_xx) * d_tan * d_tan / f_x;
+        // Form the complete Newton jet before centering it.  In particular,
+        // a non-zero scalar residual contributes to mixed and second-order
+        // parameter terms; squaring only the centered tangent drops those
+        // contributions.
+        let delta = -r_eval / f_x;
+        let delta0 = delta.val();
+        let x_polished = T::from_f64(x_star + delta0);
+        let second = -T::from_f64(0.5 * f_xx) * delta * delta / f_x;
+        let lifted =
+            x_polished + (delta - T::from_f64(delta0)) + (second - T::from_f64(second.val()));
         if !lifted.all_lanes_finite() {
             return Err(AdError::NonFiniteJacobian);
         }
@@ -294,12 +301,22 @@ pub fn try_ift_lift_1d<T: Real, F: FnOnce(T) -> T>(
     if result.is_err()
         && let Some((len, mark)) = saved
     {
-        crate::TapeScope::try_with_active(|t| {
-            t.ops.truncate(len);
-            t.mark = mark;
-        });
+        crate::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
     }
     result
+}
+
+/// Checked implicit-root lift under the descriptive API name used by newer
+/// callers.  This additive alias retains the legacy single-evaluation and
+/// tape-checkpoint behavior of [`try_ift_lift_1d`].
+#[inline(always)]
+pub fn try_implicit_root_lift_1d<T: Real, F: FnOnce(T) -> T>(
+    x_star: f64,
+    residual: F,
+    f_x: T,
+    f_xx: f64,
+) -> Result<T, AdError> {
+    try_ift_lift_1d(x_star, residual, f_x, f_xx)
 }
 
 #[derive(Debug, Clone)]

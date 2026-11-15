@@ -12,6 +12,14 @@ fn bounded<const N: usize>(x: Jet<N>, lo: f64, hi: f64) -> Jet<N> {
     x.max_val(c(lo)).min_val(c(hi))
 }
 fn maximum<const N: usize>(a: Jet<N>, b: Jet<N>, width: f64) -> Jet<N> {
+    if width <= 0.0
+        && (a.val - b.val).abs() <= 8.0 * f64::EPSILON * (1.0 + a.val.abs().max(b.val.abs()))
+    {
+        // A zero-width obstacle is a branch, not a smoothing interval.  Keep
+        // the first (left) shadow deterministically and never manufacture a
+        // half-weight derivative at the tie.
+        return a;
+    }
     let weight = smooth_heaviside_weight(a.val - b.val, width);
     Jet {
         val: smooth_max(a.val, b.val, width),
@@ -28,7 +36,7 @@ fn smooth_heaviside_weight(difference: f64, width: f64) -> f64 {
         } else if difference < 0.0 {
             0.0
         } else {
-            0.5
+            1.0
         }
     } else {
         0.5 * (1.0 + difference / difference.hypot(width))
@@ -172,6 +180,26 @@ pub(crate) struct Model<'a, const N: usize = 5> {
 }
 
 impl<'a, const N: usize> Model<'a, N> {
+    fn maximum_obstacle(&self, a: Jet<N>, b: Jet<N>, width: f64) -> Jet<N> {
+        if width <= 0.0
+            && (a.val - b.val).abs() <= 8.0 * f64::EPSILON * (1.0 + a.val.abs().max(b.val.abs()))
+            && a.d != b.d
+        {
+            self.kink.set(true);
+        }
+        maximum(a, b, width)
+    }
+
+    fn minimum_obstacle(&self, a: Jet<N>, b: Jet<N>, width: f64) -> Jet<N> {
+        if width <= 0.0
+            && (a.val - b.val).abs() <= 8.0 * f64::EPSILON * (1.0 + a.val.abs().max(b.val.abs()))
+            && a.d != b.d
+        {
+            self.kink.set(true);
+        }
+        minimum(a, b, width)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         contract: &'a ResolvedConvertibleBond,
@@ -566,11 +594,12 @@ impl<'a, const N: usize> Model<'a, N> {
                         if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                             && trigger.is_some()
                         {
-                            value = activation * minimum(value, ceiling, config.smoothing_width)
+                            value = activation
+                                * self.minimum_obstacle(value, ceiling, config.smoothing_width)
                                 + (c(1.0) - activation) * value;
                             bond = activation * called_bond + (c(1.0) - activation) * bond;
                         } else {
-                            value = minimum(value, ceiling, config.smoothing_width);
+                            value = self.minimum_obstacle(value, ceiling, config.smoothing_width);
                             bond = called_bond;
                         }
                     }
@@ -596,11 +625,12 @@ impl<'a, const N: usize> Model<'a, N> {
                         if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                             && trigger.is_some()
                         {
-                            value = activation * maximum(value, floor, config.smoothing_width)
+                            value = activation
+                                * self.maximum_obstacle(value, floor, config.smoothing_width)
                                 + (c(1.0) - activation) * value;
                             bond = activation * put_bond + (c(1.0) - activation) * bond;
                         } else {
-                            value = maximum(value, floor, config.smoothing_width);
+                            value = self.maximum_obstacle(value, floor, config.smoothing_width);
                             bond = put_bond;
                         }
                     }
@@ -629,7 +659,8 @@ impl<'a, const N: usize> Model<'a, N> {
                         .conversion(spot, self.diluted(c(before.1 * (before.0 / price))).val)
                         .0;
                     if available && activation.val > 0.0 && transformed.val > value.val {
-                        value = activation * maximum(value, transformed, config.smoothing_width)
+                        value = activation
+                            * self.maximum_obstacle(value, transformed, config.smoothing_width)
                             + (c(1.0) - activation) * value;
                         bond *= c(1.0) - activation;
                     }
@@ -650,7 +681,7 @@ impl<'a, const N: usize> Model<'a, N> {
                         .0
                         + event.cash_amount.max(0.0);
                     if available && transformed.val > value.val {
-                        value = maximum(value, transformed, config.smoothing_width);
+                        value = self.maximum_obstacle(value, transformed, config.smoothing_width);
                         bond = self.conversion(spot, ratio).1;
                     }
                 }
@@ -668,12 +699,34 @@ impl<'a, const N: usize> Model<'a, N> {
             if conversion.val > value.val {
                 bond = self.conversion(spot, ratio).1;
             }
-            value = maximum(value, conversion, config.smoothing_width);
+            value = self.maximum_obstacle(value, conversion, config.smoothing_width);
         }
         value = value + coupon;
         bond = bond + coupon;
-        value = value.max_val(c(0.0));
-        bond = bond.max_val(c(0.0)).min_val(value);
+        let projected_value = value.max_val(c(0.0));
+        if config.smoothing_width == 0.0
+            && (value.val - projected_value.val).abs() <= 8.0 * f64::EPSILON
+            && value.d != projected_value.d
+        {
+            self.kink.set(true);
+        }
+        value = projected_value;
+        let projected_bond = bond.max_val(c(0.0));
+        if config.smoothing_width == 0.0
+            && (bond.val - projected_bond.val).abs() <= 8.0 * f64::EPSILON
+            && bond.d != projected_bond.d
+        {
+            self.kink.set(true);
+        }
+        let bounded_bond = projected_bond.min_val(value);
+        if config.smoothing_width == 0.0
+            && (projected_bond.val - value.val).abs()
+                <= 8.0 * f64::EPSILON * (1.0 + projected_bond.val.abs().max(value.val.abs()))
+            && projected_bond.d != value.d
+        {
+            self.kink.set(true);
+        }
+        bond = bounded_bond;
         Ok((value, bond))
     }
 }

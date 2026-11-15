@@ -14,6 +14,7 @@ struct OwnedCurveQuoteBinding {
     quote_values: Vec<f64>,
     quote_units: Vec<f64>,
     pillar_values: Vec<f64>,
+    normalized_quote_jacobian: Vec<Vec<f64>>,
     horizon_times: Vec<f64>,
     exposure: Vec<f64>,
     initial_margin: Vec<f64>,
@@ -43,13 +44,30 @@ impl ConvertibleMultiPillarQuoteDeskSnapshot {
             || market.spec.currency != base.snapshot.currency
             || market.quote_values.len() != market.spec.quote_ids.len()
             || market.spec.quote_units.len() != market.spec.quote_ids.len()
+            || market.quote_values.iter().any(|x| !x.is_finite())
+            || market
+                .quote_values
+                .iter()
+                .zip(&market.spec.quote_units)
+                .any(|(q, unit)| !(q / unit).is_finite())
+            || market
+                .spec
+                .quote_units
+                .iter()
+                .any(|x| !x.is_finite() || *x <= 0.0)
         {
             return Err("curve quote binding date/currency/registry mismatch");
         }
         if risk.non_differentiable
             || risk.horizon_times.len() != risk.exposure.len()
             || risk.horizon_times.len() != risk.initial_margin.len()
+            || risk.horizon_times.is_empty()
+            || risk
+                .horizon_times
+                .iter()
+                .any(|x| !x.is_finite() || *x < 0.0)
             || risk.horizon_times.windows(2).any(|w| w[1] <= w[0])
+            || risk.initial_margin.iter().any(|x| x.val < 0.0)
             || risk.exposure.iter().any(|x| !finite_dual(x))
             || risk.initial_margin.iter().any(|x| !finite_dual(x))
             || risk.channels.iter().any(|x| !finite_dual(x))
@@ -71,6 +89,27 @@ impl ConvertibleMultiPillarQuoteDeskSnapshot {
         for curve in &market.curves.credit {
             pillar_values.extend(curve.hazard_rates.iter().map(|x| x.val));
         }
+        let expected_pillars = market
+            .curves
+            .discount_and_projection
+            .iter()
+            .map(|curve| curve.discounts.len())
+            .sum::<usize>()
+            + market
+                .curves
+                .credit
+                .iter()
+                .map(|curve| curve.hazard_rates.len())
+                .sum::<usize>();
+        if pillar_values.len() != expected_pillars || pillar_values.iter().any(|x| !x.is_finite()) {
+            return Err("invalid curve pillar binding");
+        }
+        let normalized_quote_jacobian = market
+            .normalized_quote_jacobian()
+            .map_err(|_| "invalid normalized curve quote Jacobian")?;
+        if normalized_quote_jacobian.len() != expected_pillars {
+            return Err("invalid normalized curve quote Jacobian");
+        }
         let channels = risk.channels.map(|x| ConvertibleQuoteJet {
             value: x.val,
             gradient: x.d1.to_vec(),
@@ -84,6 +123,7 @@ impl ConvertibleMultiPillarQuoteDeskSnapshot {
                 quote_values: market.quote_values.to_vec(),
                 quote_units: market.spec.quote_units.clone(),
                 pillar_values,
+                normalized_quote_jacobian,
                 horizon_times: risk.horizon_times,
                 exposure: risk.exposure.into_iter().map(|x| x.val).collect(),
                 initial_margin: risk.initial_margin.into_iter().map(|x| x.val).collect(),
@@ -96,6 +136,13 @@ impl ConvertibleMultiPillarQuoteDeskSnapshot {
     pub fn validate(&self) -> Result<(), &'static str> {
         self.base.validate()?;
         let n = self.binding.quote_ids.len();
+        let expected_pillars = self
+            .binding
+            .spec
+            .curves
+            .iter()
+            .map(|curve| curve.pillar_dates.len())
+            .sum::<usize>();
         if n == 0
             || self.binding.spec.quote_ids != self.binding.quote_ids
             || self.binding.spec.quote_units != self.binding.quote_units
@@ -110,9 +157,36 @@ impl ConvertibleMultiPillarQuoteDeskSnapshot {
                 .iter()
                 .any(|x| !x.is_finite() || *x <= 0.0)
             || self.binding.quote_values.iter().any(|x| !x.is_finite())
+            || self.binding.pillar_values.is_empty()
+            || self.binding.pillar_values.len() != expected_pillars
+            || self.binding.pillar_values.iter().any(|x| !x.is_finite())
+            || self.binding.normalized_quote_jacobian.len() != expected_pillars
+            || self
+                .binding
+                .normalized_quote_jacobian
+                .iter()
+                .any(|row| row.len() != n || row.iter().any(|x| !x.is_finite()))
+            || self
+                .binding
+                .quote_values
+                .iter()
+                .zip(&self.binding.quote_units)
+                .any(|(q, unit)| !(q / unit).is_finite())
             || self.binding.horizon_times.len() != self.binding.exposure.len()
             || self.binding.horizon_times.len() != self.binding.initial_margin.len()
+            || self.binding.horizon_times.is_empty()
+            || self
+                .binding
+                .horizon_times
+                .iter()
+                .any(|x| !x.is_finite() || *x < 0.0)
             || self.binding.horizon_times.windows(2).any(|w| w[1] <= w[0])
+            || self.binding.exposure.iter().any(|x| !x.is_finite())
+            || self
+                .binding
+                .initial_margin
+                .iter()
+                .any(|x| !x.is_finite() || *x < 0.0)
             || self.binding.channels.iter().any(|j| {
                 !j.value.is_finite()
                     || j.gradient.len() != n
@@ -141,6 +215,10 @@ impl ConvertibleMultiPillarQuoteDeskSnapshot {
 
     pub fn quote_ids(&self) -> &[String] {
         &self.binding.quote_ids
+    }
+
+    pub fn normalized_quote_jacobian(&self) -> &[Vec<f64>] {
+        &self.binding.normalized_quote_jacobian
     }
 
     pub fn quote_values(&self) -> &[f64] {

@@ -12,6 +12,11 @@ use ccb::{
 use ql_curves::{DiscountCurve, YieldTermStructure};
 use ql_math::{PhiloxRng, brent_solve, norm_cdf};
 
+pub mod capital_margin_bnb_v15;
+pub mod xcy_curve_quote_v15;
+pub use capital_margin_bnb_v15::*;
+pub use xcy_curve_quote_v15::*;
+
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum AscotXvaError {
     #[error("invalid ASCOT input: {0}")]

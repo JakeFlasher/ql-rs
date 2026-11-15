@@ -449,6 +449,9 @@ fn relocate(
             if let Some(id) = security {
                 part.security_id = Some(id.into());
                 part.perfected_at = Some(at.clone());
+            } else {
+                part.security_id = None;
+                part.perfected_at = None;
             }
             lots.push(part);
         }
@@ -567,7 +570,7 @@ fn opening_books(c: &EbTrustConfigV13) -> Result<OpeningBooks, CbPricingError> {
         }
     }
     for t in &c.trades {
-        if !c.opening_cash.contains_key(&t.buyer) {
+        if !c.opening_cash.contains_key(&t.buyer) || t.total_fen == 0 {
             return Err(invalid("unknown funded EB buyer"));
         }
         eb10_disjoint(&t.property)?;
@@ -1355,8 +1358,19 @@ fn act(
                 .get(tranche_id)
                 .is_none_or(|d| d.holdings.get(a).copied().unwrap_or(0) == 0)
                 || !s.cash.contains_key(to)
+                || !n.securities_open
+                || s.defaulted
             {
                 return Err(inst_action("unavailable custody instruction"));
+            }
+            if s.registry.activations.iter().any(|activation| {
+                !matches!(activation.status, EbOrderStatusV10::Waiting { .. })
+                    && s.lots.iter().any(|lot| {
+                        lot.domain == EbTrustPropertyDomainV13::SegregatedTrust(c.trust_id.clone())
+                            && eb10_overlap(&lot.property, &activation.property)
+                    })
+            }) {
+                return Err(inst_action("custody title is judicially frozen"));
             }
             s.pending_custody
                 .push((tranche_id.clone(), a.clone(), to.clone()));
@@ -1388,7 +1402,8 @@ fn trade(
         .iter()
         .find(|t| t.trade_id == id)
         .ok_or_else(|| invalid("unknown funded EB trade"))?;
-    if !n.cash_open
+    if t.total_fen == 0
+        || !n.cash_open
         || !n.securities_open
         || t.at != n.at
         || s.processed.contains(&format!("trade:{id}"))
@@ -1575,6 +1590,20 @@ fn settle(
         s.elections[i].status = EbTrustElectionStatusV13::Delivered;
     }
     for (id, source, to) in std::mem::take(&mut s.pending_custody) {
+        if !n.securities_open || s.defaulted {
+            s.pending_custody.push((id, source, to));
+            continue;
+        }
+        if s.registry.activations.iter().any(|activation| {
+            !matches!(activation.status, EbOrderStatusV10::Waiting { .. })
+                && s.lots.iter().any(|lot| {
+                    lot.domain == EbTrustPropertyDomainV13::SegregatedTrust(c.trust_id.clone())
+                        && eb10_overlap(&lot.property, &activation.property)
+                })
+        }) {
+            s.pending_custody.push((id, source, to));
+            continue;
+        }
         let d = s
             .debts
             .get_mut(&id)

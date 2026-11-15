@@ -37,7 +37,7 @@ fn validate_curve_nodes<T: Real>(times: &[f64], values: &[T]) -> Result<(), Curv
     if times.windows(2).any(|window| window[1] <= window[0]) {
         return Err(CurveError::NonIncreasingTimes);
     }
-    if values.iter().any(|value| !value.val().is_finite()) {
+    if values.iter().any(|value| !value.all_lanes_finite()) {
         return Err(CurveError::NonFiniteValue);
     }
     Ok(())
@@ -220,7 +220,7 @@ pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
     let n = s.cashflow_times.len();
     let m = s.instrument_cashflow_matrix.len();
     assert_eq!(s.instrument_dirty_prices.len(), m);
-    let alpha = s.decay_alpha.max_val(T::from_f64(1e-6));
+    let alpha = s.decay_alpha;
     let mut k = vec![vec![T::zero(); n]; n];
     for i in 0..n {
         for j in i..n {
@@ -359,6 +359,141 @@ pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
         query_instantaneous_forwards: qf,
         quote_to_zero_rate_jacobian: jac,
     }
+}
+
+/// Checked RKHS calibration boundary.  The legacy calibration function above
+/// remains an infallible compatibility adapter; this sibling validates every
+/// dimension, forward lane, pivot scale, and the fitted-price residual before
+/// publishing a report.
+pub fn try_calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
+    s: &FilipovicRkhsYieldCurveSpec<T>,
+) -> Result<FilipovicRkhsYieldCurveReport<T>, String> {
+    let n = s.cashflow_times.len();
+    let m = s.instrument_cashflow_matrix.len();
+    if n == 0 || m == 0 {
+        return Err("RKHS calibration requires non-empty cashflows and instruments".into());
+    }
+    if s.instrument_dirty_prices.len() != m
+        || s.instrument_cashflow_matrix
+            .iter()
+            .any(|row| row.len() != n)
+    {
+        return Err("RKHS cashflow matrix dimensions do not match".into());
+    }
+    if !s.decay_alpha.all_lanes_finite()
+        || s.decay_alpha.val() <= 0.0
+        || !s.ridge_penalty_lambda.all_lanes_finite()
+        || s.ridge_penalty_lambda.val() < 0.0
+        || s.cashflow_times
+            .iter()
+            .any(|x| !x.all_lanes_finite() || x.val() <= 0.0)
+        || s.query_times
+            .iter()
+            .any(|x| !x.all_lanes_finite() || x.val() <= 0.0)
+        || s.instrument_dirty_prices
+            .iter()
+            .any(|x| !x.all_lanes_finite())
+        || s.instrument_cashflow_matrix
+            .iter()
+            .flatten()
+            .any(|x| !x.all_lanes_finite())
+    {
+        return Err("RKHS inputs must be finite with positive times and alpha".into());
+    }
+    // Form CK first, then A=(CK)C^T.  Besides avoiding four nested products in
+    // the hot path this gives a scalar conditioning check independent of AD
+    // lane values.
+    let mut k = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in 0..n {
+            k[i][j] = rkhs_kernel_and_dt(s.cashflow_times[i], s.cashflow_times[j], s.decay_alpha)
+                .0
+                .val();
+        }
+    }
+    let mut ck = vec![vec![0.0; n]; m];
+    for i in 0..m {
+        for q in 0..n {
+            ck[i][q] = (0..n)
+                .map(|p| s.instrument_cashflow_matrix[i][p].val() * k[p][q])
+                .sum();
+        }
+    }
+    let mut a = vec![vec![0.0; m]; m];
+    for i in 0..m {
+        for j in 0..m {
+            a[i][j] = (0..n)
+                .map(|q| ck[i][q] * s.instrument_cashflow_matrix[j][q].val())
+                .sum::<f64>()
+                + if i == j {
+                    s.ridge_penalty_lambda.val()
+                } else {
+                    0.0
+                };
+        }
+    }
+    let mut fact = a.clone();
+    for i in 0..m {
+        let mut pivot_row = i;
+        let mut pivot_abs = 0.0_f64;
+        for (r, row) in fact.iter().enumerate().skip(i) {
+            pivot_abs = pivot_abs.max(row[i].abs());
+            if row[i].abs() > fact[pivot_row][i].abs() {
+                pivot_row = r;
+            }
+        }
+        let row_scale = fact[i].iter().map(|x| x.abs()).fold(0.0, f64::max);
+        if !row_scale.is_finite()
+            || !pivot_abs.is_finite()
+            || pivot_abs <= 64.0 * f64::EPSILON * row_scale.max(1.0)
+        {
+            return Err(format!(
+                "RKHS system is singular or ill-conditioned at pivot {i}"
+            ));
+        }
+        fact.swap(i, pivot_row);
+        let pivot = fact[i][i];
+        for r in i + 1..m {
+            let f = fact[r][i] / pivot;
+            for c in i..m {
+                fact[r][c] -= f * fact[i][c];
+            }
+        }
+    }
+    let report = calibrate_filipovic_rkhs_smooth_yield_curve(s);
+    if report
+        .dual_representer_weights_beta
+        .iter()
+        .chain(report.fitted_instrument_prices.iter())
+        .chain(report.query_discount_factors.iter())
+        .any(|x| !x.all_lanes_finite())
+    {
+        return Err("RKHS calibration produced non-finite values".into());
+    }
+    let residual = (0..m)
+        .map(|i| {
+            let lhs = (0..m)
+                .map(|j| a[i][j] * report.dual_representer_weights_beta[j].val())
+                .sum::<f64>();
+            let rhs = s.instrument_dirty_prices[i].val()
+                - s.instrument_cashflow_matrix[i]
+                    .iter()
+                    .map(|x| x.val())
+                    .sum::<f64>();
+            (lhs - rhs).abs()
+        })
+        .fold(0.0, f64::max);
+    let scale = s
+        .instrument_dirty_prices
+        .iter()
+        .map(|x| x.val().abs())
+        .fold(1.0, f64::max);
+    if !residual.is_finite() || residual > 1e-7 * scale {
+        return Err(format!(
+            "RKHS backward residual {residual:e} exceeds tolerance"
+        ));
+    }
+    Ok(report)
 }
 
 pub trait YieldTermStructure<T: Real = f64>: Send + Sync {
@@ -642,6 +777,9 @@ impl<T: Real> YieldTermStructure<T> for ZeroCurve<T> {
         let (z, dz) = linear_slice_value_derivative(&self.times, &self.zero_rates, t);
         z + T::from_f64(t) * dz
     }
+    fn integration_knots(&self) -> &[f64] {
+        &self.times
+    }
 }
 pub type FlatYieldCurve<T = f64> = FlatForwardCurve<T>;
 pub type PiecewiseLogLinearDiscountCurve<T = f64> = DiscountCurve<T>;
@@ -698,6 +836,9 @@ impl<T: Real> YieldTermStructure<T> for MonotoneCubicZeroCurve<T> {
         }
         let z = self.zero_rate(t);
         z + T::from_f64(t) * self.interpolator.derivative(T::from_f64(t))
+    }
+    fn integration_knots(&self) -> &[f64] {
+        &self.interpolator.x
     }
 }
 
@@ -1015,7 +1156,7 @@ pub fn try_bootstrap_hagan_west_monotone_convex_curve<T: Real>(
     if !spec
         .par_swap_quotes
         .iter()
-        .all(|q| q.val().is_finite() && q.val() > -1.0)
+        .all(|q| q.all_lanes_finite() && q.val() > -1.0)
     {
         return Err("par swap quotes must be finite and greater than -1".into());
     }
@@ -1240,6 +1381,9 @@ impl<T: Real> YieldTermStructure<T> for MonotoneConvexZeroCurve<T> {
         let (g0, g1) = self.interval_g(i);
         self.discrete_forwards[i - 1] + hagan_west_4region_g_and_int(g0, g1, T::from_f64(x)).0
     }
+    fn integration_knots(&self) -> &[f64] {
+        &self.times
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1329,6 +1473,9 @@ impl<T: Real> YieldTermStructure<T> for MeetingDateJumpOisCurve<T> {
                 .copied()
                 .fold(T::zero(), |a, z| a + z)
     }
+    fn integration_knots(&self) -> &[f64] {
+        &self.meeting_times
+    }
 }
 fn linear_slice_eval<T: Real>(xs: &[f64], ys: &[T], t: f64) -> T {
     linear_slice_value_derivative(xs, ys, t).0
@@ -1407,12 +1554,14 @@ fn mat2_sub<T: Real>(a: [[T; 2]; 2], b: [[T; 2]; 2]) -> [[T; 2]; 2] {
 }
 fn mat2_inv<T: Real>(a: [[T; 2]; 2]) -> [[T; 2]; 2] {
     let mut d = a[0][0] * a[1][1] - a[0][1] * a[1][0];
-    // Preserve the determinant sign while avoiding explosive inverses near singularity.
-    if d.val().abs() < 1e-12 {
+    // Preserve the determinant scale and its AD lanes.  A fixed positive
+    // replacement at small determinants changes both the value and Greeks;
+    // only an actually zero primal receives a signed representable guard.
+    if d.val() == 0.0 {
         d = T::from_f64(if d.val().is_sign_negative() {
-            -1e-12
+            -f64::MIN_POSITIVE
         } else {
-            1e-12
+            f64::MIN_POSITIVE
         });
     }
     let di = T::one() / d;

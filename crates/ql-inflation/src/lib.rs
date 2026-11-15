@@ -1,4 +1,4 @@
-use ql_ad::{Real, TapeScope, TapeVar};
+use ql_ad::{Dual, Real, TapeScope, TapeVar};
 use ql_curves::YieldTermStructure;
 use ql_math::brent_solve;
 use ql_time::Date;
@@ -34,6 +34,20 @@ pub struct CochraneFiscalTheoryPriceLevelReport<T: Real = f64> {
     pub inflation_risk_premium_10y: T,
 }
 
+fn pow_usize<T: Real>(mut base: T, mut exp: usize) -> T {
+    let mut result = T::one();
+    while exp > 0 {
+        if exp & 1 != 0 {
+            result *= base;
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base *= base;
+        }
+    }
+    result
+}
+
 pub fn evaluate_cochrane_ftpl_and_maturity_inflation_smoothing<T: Real>(
     s: &CochraneFiscalTheoryPriceLevelSpec<T>,
 ) -> CochraneFiscalTheoryPriceLevelReport<T> {
@@ -53,14 +67,14 @@ pub fn evaluate_cochrane_ftpl_and_maturity_inflation_smoothing<T: Real>(
     let mut pv_s = T::zero();
     for (i, &sur) in s.primary_real_surpluses.iter().enumerate() {
         let r = *s.real_zero_yields.get(i).unwrap_or(&T::zero());
-        pv_s += sur / (T::one() + r).powf((i + 1) as f64);
+        pv_s += sur / pow_usize(T::one() + r, i + 1);
     }
     if h > 0 {
         let r = *s.real_zero_yields.get(h - 1).unwrap_or(&T::zero());
         let den = (r - s.terminal_surplus_growth_rate).max_val(T::from_f64(1e-4));
         let sh = s.primary_real_surpluses[h - 1];
-        pv_s += sh * (T::one() + s.terminal_surplus_growth_rate)
-            / (den * (T::one() + r).powf(h as f64));
+        pv_s +=
+            sh * (T::one() + s.terminal_surplus_growth_rate) / (den * pow_usize(T::one() + r, h));
     }
     let p0 = v / pv_s.max_val(T::from_f64(1e-16));
     let err = (p0 * pv_s - v).abs();
@@ -301,6 +315,102 @@ impl<T: Real> ZeroInflationCurve<T> {
         }
         cpi_lag3 + (cpi_lag2 - cpi_lag3) * (day.saturating_sub(1) as f64 / dim as f64)
     }
+    fn pillar_residual(&self, maturity: f64, discount: T, fixed_growth: T) -> T {
+        discount * (self.forward_cpi(maturity, None) / self.base_cpi - fixed_growth)
+    }
+
+    /// Solve scalar pillars, then lift their quote/discount jets sequentially.
+    pub fn bootstrap_with_seasonality(
+        base: Date,
+        base_cpi: f64,
+        d: &impl YieldTermStructure<T>,
+        quotes: &[(f64, T)],
+        seasonality: Option<MultiplicativeSeasonality>,
+    ) -> Result<Self, InflationError> {
+        if !base_cpi.is_finite()
+            || base_cpi <= 0.0
+            || quotes.is_empty()
+            || quotes.iter().any(|(t, k)| {
+                !t.is_finite() || *t <= 0.0 || !k.all_lanes_finite() || k.val() <= -1.0
+            })
+            || quotes.windows(2).any(|w| w[1].0 <= w[0].0)
+        {
+            return Err(InflationError::InvalidCurve);
+        }
+        if let Some(s) = seasonality {
+            MultiplicativeSeasonality::new(s.factors)?;
+        }
+        let mut scalar_curve = ZeroInflationCurve::new(
+            base,
+            base_cpi,
+            quotes.iter().map(|(t, _)| *t).collect(),
+            vec![0.02; quotes.len()],
+            seasonality,
+        );
+        let mut slope_curve = scalar_curve.to_ad(&vec![Dual::<1>::from_value(0.02); quotes.len()]);
+        let mut curve = scalar_curve.to_ad(&vec![T::from_f64(0.02); quotes.len()]);
+        for (k, &(maturity, quote)) in quotes.iter().enumerate() {
+            let discount = d.discount_factor(maturity);
+            let fixed_growth = (T::one() + quote).powf(maturity);
+            let swap_scale = discount.val().abs() * fixed_growth.val().abs();
+            if !discount.all_lanes_finite()
+                || discount.val() <= 0.0
+                || !fixed_growth.all_lanes_finite()
+                || !swap_scale.is_finite()
+            {
+                return Err(InflationError::InvalidCurve);
+            }
+            let tolerance = 1e-12 * (1.0 + swap_scale);
+            let mut root = brent_solve(
+                |z| {
+                    scalar_curve.zero_rates[k] = z;
+                    scalar_curve.pillar_residual(maturity, discount.val(), fixed_growth.val())
+                },
+                -0.99,
+                2.0,
+                1e-14,
+                200,
+            )
+            .map_err(|_| InflationError::InvalidCurve)?;
+            let mut value_and_slope = |z| {
+                slope_curve.zero_rates[k] = Dual::variable(z, 0);
+                slope_curve.pillar_residual(
+                    maturity,
+                    Dual::from_value(discount.val()),
+                    Dual::from_value(fixed_growth.val()),
+                )
+            };
+            for _ in 0..2 {
+                let r = value_and_slope(root);
+                if !r.all_lanes_finite() || r.d[0].abs() <= tolerance {
+                    return Err(InflationError::InvalidCurve);
+                }
+                root -= r.val / r.d[0];
+            }
+            let r = value_and_slope(root);
+            if !r.all_lanes_finite() || r.d[0].abs() <= tolerance || r.val.abs() > tolerance {
+                return Err(InflationError::InvalidCurve);
+            }
+            scalar_curve.zero_rates[k] = root;
+            slope_curve.zero_rates[k] = Dual::from_value(root);
+            curve.zero_rates[k] = T::from_f64(root);
+            // Center only the primal residual: two -r/f_z corrections give
+            // exact first and second implicit jets, keeping earlier lifts live.
+            for _ in 0..2 {
+                let residual = curve.pillar_residual(maturity, discount, fixed_growth);
+                curve.zero_rates[k] -= (residual - T::from_f64(residual.val())) / r.d[0];
+            }
+            let residual = curve.pillar_residual(maturity, discount, fixed_growth);
+            if !curve.zero_rates[k].all_lanes_finite()
+                || !residual.all_lanes_finite()
+                || residual.val().abs() > tolerance
+            {
+                return Err(InflationError::InvalidCurve);
+            }
+        }
+        Ok(curve)
+    }
+
     pub fn to_ad<S: Real>(&self, nodes: &[S]) -> ZeroInflationCurve<S> {
         ZeroInflationCurve::new(
             self.base_date,
@@ -374,10 +484,7 @@ impl CalibratedInflationCurve {
             .expect("valid inflation quotes")
     }
 
-    /// Bootstrap zero-inflation pillars and cache the exact IFT quote
-    /// sensitivities.  The one-dimensional solves are sequential because a
-    /// pillar's CPI is determined by its own zero rate once earlier pillars
-    /// have been fixed.
+    /// Bootstrap checked pillars and cache their sequential IFT quote sensitivities.
     pub fn bootstrap_with_seasonality(
         base: Date,
         base_cpi: f64,
@@ -385,42 +492,13 @@ impl CalibratedInflationCurve {
         quotes: &[(f64, f64)],
         seasonality: Option<MultiplicativeSeasonality>,
     ) -> Result<Self, InflationError> {
-        if quotes.is_empty()
-            || quotes.iter().any(|(t, _)| *t <= 0.0)
-            || quotes.windows(2).any(|w| w[1].0 <= w[0].0)
-        {
-            return Err(InflationError::InvalidCurve);
-        }
-        let times: Vec<f64> = quotes.iter().map(|(t, _)| *t).collect();
-        let mut trial_curve = ZeroInflationCurve::new(
+        let curve = ZeroInflationCurve::bootstrap_with_seasonality(
             base,
             base_cpi,
-            times.clone(),
-            vec![0.02; quotes.len()],
+            &d,
+            quotes,
             seasonality,
-        );
-        let mut rates = vec![0.02; quotes.len()];
-        for k in 0..quotes.len() {
-            let maturity = quotes[k].0;
-            let fixed = quotes[k].1;
-            let swap = ZeroCouponInflationSwap {
-                notional: 1.0,
-                fixed_rate: fixed,
-                maturity_years: maturity,
-                target_month: None,
-                pay_fixed: true,
-            };
-            let mut f = |z: f64| {
-                trial_curve.zero_rates[k] = z;
-                swap.npv(&d, &trial_curve).val()
-            };
-            rates[k] = brent_solve(&mut f, -0.99, 2.0, 1e-14, 200)
-                .map_err(|_| InflationError::InvalidCurve)?;
-            trial_curve.zero_rates[k] = rates[k];
-        }
-
-        trial_curve.zero_rates = rates;
-        let curve = trial_curve;
+        )?;
         let m = quotes.len();
         let mut jz = nalgebra::DMatrix::zeros(m, m);
         let ad_discount = d.to_ad_curve(
@@ -455,7 +533,34 @@ impl CalibratedInflationCurve {
             let t = quotes[i].0;
             jk[(i, i)] = -d.discount_factor(t).val() * t * (1.0 + quotes[i].1).powf(t - 1.0) * 1.0;
         }
-        let sensitivities = jz.lu().solve(&(-jk)).ok_or(InflationError::InvalidCurve)?;
+        let mut sensitivities = nalgebra::DMatrix::zeros(m, m);
+        for col in 0..m {
+            for row in 0..m {
+                let prior: f64 = (0..row)
+                    .map(|k| jz[(row, k)] * sensitivities[(k, col)])
+                    .sum();
+                sensitivities[(row, col)] = -(jk[(row, col)] + prior) / jz[(row, row)];
+            }
+        }
+        let residual = &jz * &sensitivities + &jk;
+        let inf_norm = |matrix: &nalgebra::DMatrix<f64>| {
+            matrix
+                .row_iter()
+                .map(|row| row.iter().map(|x| x.abs()).sum::<f64>())
+                .fold(0.0, f64::max)
+        };
+        let residual_norm = inf_norm(&residual);
+        let quote_norm = inf_norm(&jk);
+        if sensitivities
+            .iter()
+            .chain(residual.iter())
+            .any(|x| !x.is_finite())
+            || !residual_norm.is_finite()
+            || !quote_norm.is_finite()
+            || residual_norm > 1e-11 * (1.0 + quote_norm)
+        {
+            return Err(InflationError::InvalidCurve);
+        }
         Ok(Self {
             curve,
             quotes: quotes.to_vec(),
@@ -1074,5 +1179,177 @@ pub fn price_zciis_capfloor_jarrow_yildirim<T: Real>(
         strike_growth_factor: k_tot,
         log_cpi_variance: var_cpi,
         implied_annual_inflation_forward: imp_ann,
+    }
+}
+
+#[cfg(test)]
+mod checked_bootstrap_tests {
+    use super::*;
+    use ql_ad::Dual2;
+    use ql_curves::{DiscountCurve, FlatForwardCurve};
+
+    fn seasonality() -> MultiplicativeSeasonality {
+        let mut factors = [1.0; 12];
+        factors[3] = 1.02;
+        factors[6] = 1.01;
+        factors[11] = 1.0 / (1.02 * 1.01);
+        MultiplicativeSeasonality::new(factors).unwrap()
+    }
+
+    fn exact_curve<T: Real>(base: Date, quotes: &[(f64, T)]) -> ZeroInflationCurve<T> {
+        let seasonality = seasonality();
+        let rates = quotes
+            .iter()
+            .map(|&(t, k)| {
+                let month = base.add_months((t * 12.0).round() as i32, false).month();
+                let factor = seasonality.factor_for_month(month)
+                    / seasonality.factor_for_month(base.month());
+                (T::one() + k) * factor.powf(-1.0 / t) - T::one()
+            })
+            .collect();
+        ZeroInflationCurve::new(
+            base,
+            100.0,
+            quotes.iter().map(|(t, _)| *t).collect(),
+            rates,
+            Some(seasonality),
+        )
+    }
+
+    #[test]
+    fn sequential_dual_and_dual2_lifts_match_exact_seasonal_curve() {
+        let base = Date::from_ymd(2024, 1, 1).unwrap();
+        let quotes = [(1.5, 0.021), (3.25, 0.026)];
+        let q1: Vec<_> = quotes
+            .iter()
+            .enumerate()
+            .map(|(i, &(t, k))| (t, Dual::<3>::variable(k, i)))
+            .collect();
+        let d1 = FlatForwardCurve::new(base, Dual::variable(0.02, 2));
+        let curve1 = ZeroInflationCurve::bootstrap_with_seasonality(
+            base,
+            100.0,
+            &d1,
+            &q1,
+            Some(seasonality()),
+        )
+        .unwrap();
+        let exact1 = exact_curve(base, &q1);
+        let q2: Vec<_> = quotes
+            .iter()
+            .enumerate()
+            .map(|(i, &(t, k))| (t, Dual2::<3>::variable(k, i)))
+            .collect();
+        let d2 = FlatForwardCurve::new(base, Dual2::variable(0.02, 2));
+        let curve2 = ZeroInflationCurve::bootstrap_with_seasonality(
+            base,
+            100.0,
+            &d2,
+            &q2,
+            Some(seasonality()),
+        )
+        .unwrap();
+        let exact2 = exact_curve(base, &q2);
+        for t in [0.5, 1.5, 2.25, 3.25, 5.0] {
+            let actual1 = curve1.forward_cpi(t, None);
+            let expected1 = exact1.forward_cpi(t, None);
+            let actual2 = curve2.forward_cpi(t, None);
+            let expected2 = exact2.forward_cpi(t, None);
+            assert!((actual1.val - expected1.val).abs() < 1e-12);
+            assert!((actual2.val - expected2.val).abs() < 1e-12);
+            for i in 0..3 {
+                assert!((actual1.d[i] - expected1.d[i]).abs() < 1e-10);
+                assert!((actual2.d1[i] - expected2.d1[i]).abs() < 1e-10);
+                for j in 0..3 {
+                    assert!((actual2.d2[i][j] - expected2.d2[i][j]).abs() < 1e-10);
+                }
+            }
+        }
+        for &(t, k) in &q2 {
+            let residual =
+                curve2.pillar_residual(t, d2.discount_factor(t), (Dual2::one() + k).powf(t));
+            assert!(residual.val.abs() < 1e-12);
+            assert!(residual.d1.iter().all(|x| x.abs() < 1e-11));
+            assert!(residual.d2.iter().flatten().all(|x| x.abs() < 1e-11));
+        }
+        let discount = DiscountCurve::new(
+            base,
+            vec![1.5, 3.25],
+            vec![(-0.03_f64).exp(), (-0.065_f64).exp()],
+        );
+        let calibrated = CalibratedInflationCurve::bootstrap_with_seasonality(
+            base,
+            100.0,
+            discount,
+            &quotes,
+            Some(seasonality()),
+        )
+        .unwrap();
+        for i in 0..2 {
+            for j in 0..2 {
+                assert!(
+                    (calibrated.sensitivities[(i, j)] - curve1.zero_rates[i].d[j]).abs() < 1e-12
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn checked_bootstrap_rejects_invalid_and_unidentifiable_pillars() {
+        let base = Date::from_ymd(2024, 1, 1).unwrap();
+        let discount = FlatForwardCurve::new(base, 0.02);
+        for quotes in [
+            vec![],
+            vec![(f64::NAN, 0.02)],
+            vec![(f64::INFINITY, 0.02)],
+            vec![(1.0, f64::NAN)],
+            vec![(1.0, -1.0)],
+            vec![(1.0, 0.02), (1.0, 0.03)],
+            vec![(1e-14, 0.02)],
+            vec![(1.0, 3.0)],
+        ] {
+            assert!(matches!(
+                ZeroInflationCurve::bootstrap_with_seasonality(
+                    base, 100.0, &discount, &quotes, None
+                ),
+                Err(InflationError::InvalidCurve)
+            ));
+        }
+        for base_cpi in [0.0, f64::NAN] {
+            assert!(matches!(
+                ZeroInflationCurve::bootstrap_with_seasonality(
+                    base,
+                    base_cpi,
+                    &discount,
+                    &[(1.0, 0.02)],
+                    None
+                ),
+                Err(InflationError::InvalidCurve)
+            ));
+        }
+        let tiny_discount = FlatForwardCurve::new(base, 50.0);
+        assert!(matches!(
+            ZeroInflationCurve::bootstrap_with_seasonality(
+                base,
+                100.0,
+                &tiny_discount,
+                &[(1.0, 0.02)],
+                None
+            ),
+            Err(InflationError::InvalidCurve)
+        ));
+        let mut invalid_quote = Dual2::<1>::variable(0.02, 0);
+        invalid_quote.d2[0][0] = f64::NAN;
+        let ad_discount = FlatForwardCurve::new(base, Dual2::from_value(0.02));
+        assert!(matches!(
+            ZeroInflationCurve::bootstrap_with_seasonality(
+                base,
+                100.0,
+                &ad_discount,
+                &[(1.0, invalid_quote)],
+                None
+            ),
+            Err(InflationError::InvalidCurve)
+        ));
     }
 }

@@ -119,6 +119,9 @@ impl BytecodeProgram {
             if !time.is_finite() {
                 return Err(format!("event time {index} is not finite"));
             }
+            if time < 0.0 {
+                return Err(format!("event time {index} is negative"));
+            }
             if previous_time.is_some_and(|previous| time < previous) {
                 return Err(format!(
                     "event time {index} is earlier than its predecessor"
@@ -189,7 +192,7 @@ impl BytecodeProgram {
                     depth -= 1;
                 }
                 OpCode::Pay { discount_time } => {
-                    if !discount_time.is_finite() {
+                    if !discount_time.is_finite() || discount_time < 0.0 {
                         return Err(format!("Pay at pc {pc} has a non-finite discount time"));
                     }
                     need(depth, 1, "Pay")?;
@@ -200,7 +203,10 @@ impl BytecodeProgram {
                     half_width,
                     discount_time,
                 } => {
-                    if !barrier.is_finite() || !half_width.is_finite() || !discount_time.is_finite()
+                    if !barrier.is_finite()
+                        || !half_width.is_finite()
+                        || !discount_time.is_finite()
+                        || discount_time < 0.0
                     {
                         return Err(format!("Autocall at pc {pc} has a non-finite parameter"));
                     }
@@ -386,6 +392,39 @@ pub struct ScriptMcEngine {
 }
 impl ScriptMcEngine {
     pub fn price_gbm<T: Real>(&self, p: &BytecodeProgram, spot: T, vol: T, rate: T, div: T) -> T {
+        p.validate_typed()
+            .expect("ScriptMcEngine::price_gbm requires a validated program");
+        self.run_gbm(p, spot, vol, rate, div)
+    }
+
+    /// Checked GBM entry point for externally assembled bytecode.  Validation
+    /// is performed once per program, while the inner path evaluator remains
+    /// allocation-free and deterministic.
+    pub fn try_price_gbm<T: Real>(
+        &self,
+        p: &BytecodeProgram,
+        spot: T,
+        vol: T,
+        rate: T,
+        div: T,
+    ) -> Result<T, ScriptError> {
+        p.validate_typed()?;
+        if !spot.all_lanes_finite()
+            || !vol.all_lanes_finite()
+            || !rate.all_lanes_finite()
+            || !div.all_lanes_finite()
+            || spot.val() <= 0.0
+            || vol.val() < 0.0
+        {
+            return Err(ScriptError::InvalidProgram(
+                "GBM parameters must be finite with positive spot and non-negative volatility"
+                    .into(),
+            ));
+        }
+        Ok(self.run_gbm(p, spot, vol, rate, div))
+    }
+
+    fn run_gbm<T: Real>(&self, p: &BytecodeProgram, spot: T, vol: T, rate: T, div: T) -> T {
         let rng = ql_mc::PhiloxRng::new(self.seed);
         let n = self.n_paths.max(1);
         let mut sum = T::zero();
@@ -399,7 +438,7 @@ impl ScriptMcEngine {
         let mut prev = 0.0;
         for &tm in &p.times {
             let dt = tm - prev;
-            let drift = drift_rate * dt;
+            let drift = (drift_rate * dt).exp();
             let vol_sqrt_dt = vol * dt.sqrt();
             step_terms.push((drift, vol_sqrt_dt));
             prev = tm;
@@ -427,9 +466,12 @@ impl ScriptMcEngine {
                 let mut sn = spot;
                 for (j, &(drift, vol_sqrt_dt)) in step_terms.iter().enumerate() {
                     let z = T::from_f64(normals[j][lane]);
-                    let diff = vol_sqrt_dt * z;
-                    sp *= (drift + diff).exp();
-                    sn *= (drift - diff).exp();
+                    let u = (vol_sqrt_dt * z).exp();
+                    // Share one stochastic exponential between the two
+                    // antithetic paths; the reciprocal preserves exact
+                    // sign symmetry and avoids a second transcendental call.
+                    sp *= drift * u;
+                    sn *= drift / u;
                     pos[j] = sp;
                     neg[j] = sn;
                 }
@@ -439,5 +481,115 @@ impl ScriptMcEngine {
             }
         }
         sum / T::from_f64(n as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ql_ad::{Dual, Dual2};
+
+    #[test]
+    fn checked_gbm_rejects_invalid_parameters() {
+        let program = BytecodeProgram::compile(&ScriptedProduct::asian_call(vec![1.0], 100.0, 1.0));
+        let engine = ScriptMcEngine {
+            n_paths: 1,
+            seed: 7,
+        };
+        let valid = [100.0, 0.2, 0.03, 0.0];
+        for index in 0..valid.len() {
+            for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut inputs = valid;
+                inputs[index] = invalid;
+                let [s, v, r, d] = inputs;
+                assert!(engine.try_price_gbm(&program, s, v, r, d).is_err());
+
+                let mut inputs = valid.map(Dual::<1>::from_value);
+                inputs[index].d[0] = invalid;
+                let [s, v, r, d] = inputs;
+                assert!(engine.try_price_gbm(&program, s, v, r, d).is_err());
+
+                let mut inputs = valid.map(Dual2::<1>::from_value);
+                inputs[index].d2[0][0] = invalid;
+                let [s, v, r, d] = inputs;
+                assert!(engine.try_price_gbm(&program, s, v, r, d).is_err());
+            }
+        }
+        for (spot, vol) in [(0.0, 0.2), (-1.0, 0.2), (100.0, -0.1)] {
+            assert!(
+                engine
+                    .try_price_gbm(&program, spot, vol, 0.03, 0.0)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn unchecked_gbm_runs_linear_payoff_with_non_finite_parameters() {
+        let program = BytecodeProgram {
+            ops: vec![
+                OpCode::BeginStep { step_idx: 0 },
+                OpCode::LoadSpot,
+                OpCode::Pay { discount_time: 1.0 },
+            ],
+            times: vec![1.0],
+            num_vars: 0,
+        };
+        let engine = ScriptMcEngine {
+            n_paths: 1,
+            seed: 7,
+        };
+        let valid = [100.0, 0.2, 0.03, 0.0];
+        for index in 0..valid.len() {
+            for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut inputs = valid;
+                inputs[index] = invalid;
+                let [s, v, r, d] = inputs;
+                let price = engine.price_gbm(&program, s, v, r, d);
+                if invalid.is_nan() {
+                    assert!(price.is_nan());
+                }
+
+                let mut inputs = valid.map(Dual::<1>::from_value);
+                inputs[index].d[0] = invalid;
+                let [s, v, r, d] = inputs;
+                let price = engine.price_gbm(&program, s, v, r, d);
+                assert!(price.val.is_finite());
+                assert!(!price.d[0].is_finite());
+
+                let mut inputs = valid.map(Dual2::<1>::from_value);
+                inputs[index].d2[0][0] = invalid;
+                let [s, v, r, d] = inputs;
+                let price = engine.price_gbm(&program, s, v, r, d);
+                assert!(price.val.is_finite());
+                assert!(!price.d2[0][0].is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn unchecked_gbm_preserves_asian_call_nan_floor() {
+        let program =
+            BytecodeProgram::compile(&ScriptedProduct::asian_call(vec![0.5, 1.0], 100.0, 1.0));
+        let engine = ScriptMcEngine {
+            n_paths: 1,
+            seed: 7,
+        };
+        assert_eq!(engine.price_gbm(&program, 100.0, f64::NAN, 0.03, 0.0), 0.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "ScriptMcEngine::price_gbm requires a validated program")]
+    fn invalid_bytecode_is_not_hidden_by_nan_parameters() {
+        let program = BytecodeProgram {
+            ops: vec![OpCode::Add],
+            times: vec![1.0],
+            num_vars: 0,
+        };
+        ScriptMcEngine {
+            n_paths: 1,
+            seed: 7,
+        }
+        .price_gbm(&program, f64::NAN, 0.2, 0.03, 0.0);
     }
 }

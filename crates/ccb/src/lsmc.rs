@@ -1627,6 +1627,7 @@ fn price_lsmc_cb_internal(
                     }
                 }
                 let mut limited_spot = None;
+                let mut limited_saturated = false;
                 if let Some(limit) = config.daily_stock_price_limit_pct {
                     let local_sigma = config
                         .jdcev
@@ -1655,9 +1656,15 @@ fn price_lsmc_cb_internal(
                         let adjusted_mean = limited_log_mean(mean, session_variance, limit)?;
                         let gross = (spots[step] / last_weekday_close).ln() + adjusted_mean
                             - session_log_mean;
-                        limited_spot = Some(
-                            reference * gross.exp().clamp((1.0 - limit).max(0.0), 1.0 + limit),
-                        );
+                        let raw_multiplier = gross.exp();
+                        let lower_multiplier = (1.0 - limit).max(0.0);
+                        let upper_multiplier = 1.0 + limit;
+                        let projected_multiplier =
+                            raw_multiplier.clamp(lower_multiplier, upper_multiplier);
+                        let saturated =
+                            raw_multiplier < lower_multiplier || raw_multiplier > upper_multiplier;
+                        limited_spot = Some(reference * projected_multiplier);
+                        limited_saturated = saturated;
                         session_log_mean = 0.0;
                         session_variance = 0.0;
                     }
@@ -1696,9 +1703,24 @@ fn price_lsmc_cb_internal(
                         reset_event_active(contract, event, &reset_state),
                     );
                 }
-
-                if let Some(spot) = limited_spot {
-                    spots[step] = spot;
+                if let Some(projected) = limited_spot {
+                    // The venue projection is applied after the ordinary
+                    // ex-date actions.  This keeps schedule_ex_spot's
+                    // reference from being deducted a second time.  Tangents
+                    // follow the same order: saturated branches are hard
+                    // limits, while interior branches receive the exact
+                    // affine post-action multiplier.
+                    if limited_saturated {
+                        spot_tangents[step] = 0.0;
+                        volatility_tangents[step] = 0.0;
+                        rate_tangents[step] = 0.0;
+                    } else if spots[step] > f64::MIN_POSITIVE {
+                        let multiplier = projected / spots[step];
+                        spot_tangents[step] *= multiplier;
+                        volatility_tangents[step] *= multiplier;
+                        rate_tangents[step] *= multiplier;
+                    }
+                    spots[step] = projected;
                 }
 
                 if default_step.is_none_or(|default| default > step) {

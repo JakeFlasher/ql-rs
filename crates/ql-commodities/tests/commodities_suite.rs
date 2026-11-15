@@ -1,6 +1,7 @@
 use ql_ad::Dual;
 use ql_commodities::*;
 use ql_instruments::OptionType;
+
 #[test]
 fn seasonal_curve_and_ift_delta() {
     let s = SeasonalParams {
@@ -125,4 +126,140 @@ fn gas_storage_terminal_decisions_have_value() {
         ..base
     };
     assert!(price_gas_storage(&one, &curve, 1.0, 0.1, 0.02) > 0.0);
+}
+
+mod ou_integral_tests {
+    use ql_ad::{Dual, Dual2, Real};
+    use ql_commodities::GibsonSchwartz2F;
+
+    fn ou_integrals<T: Real>(kappa: T, t: T) -> [T; 2] {
+        let mut model = GibsonSchwartz2F {
+            spot: T::one(),
+            convenience_yield0: T::zero(),
+            rate: T::zero(),
+            kappa,
+            alpha_rn: T::zero(),
+            sigma_spot: T::zero(),
+            sigma_cy: T::one(),
+            rho: T::zero(),
+        };
+        let cy_futures = model.futures_price(t);
+        model.sigma_spot = T::one();
+        model.rho = T::from_f64(-0.5);
+        // 2 ln(F_cy) = int_b2; 2 ln(F_cross / F_cy) = int_b avoids
+        // subtracting separately rounded logarithms.
+        [
+            (model.futures_price(t) / cy_futures).ln() * 2.0,
+            cy_futures.ln() * 2.0,
+        ]
+    }
+
+    fn gauss32() -> Vec<(f64, f64)> {
+        (0..32)
+            .map(|i| {
+                let mut z = (std::f64::consts::PI * (i as f64 + 0.75) / 32.5).cos();
+                let mut derivative = 0.0;
+                for _ in 0..10 {
+                    let (mut p0, mut p1) = (1.0, z);
+                    for k in 2..=32 {
+                        (p0, p1) = (
+                            p1,
+                            ((2 * k - 1) as f64 * z * p1 - (k - 1) as f64 * p0) / k as f64,
+                        );
+                    }
+                    derivative = 32.0 * (z * p1 - p0) / (z * z - 1.0);
+                    z -= p1 / derivative;
+                }
+                (
+                    (1.0 + z) * 0.5,
+                    1.0 / ((1.0 - z * z) * derivative * derivative),
+                )
+            })
+            .collect()
+    }
+
+    // Differentiate under the nested time integral, independently of quotients.
+    fn integral_jets(kappa: f64, nodes: &[(f64, f64)]) -> [[f64; 3]; 2] {
+        let mut out = [[0.0; 3]; 2];
+        for &(u, weight) in nodes {
+            let mut b = [0.0; 3];
+            for &(z, wz) in nodes {
+                let v = u * z;
+                let e = (-kappa * v).exp() * u * wz;
+                b[0] += e;
+                b[1] -= v * e;
+                b[2] += v * v * e;
+            }
+            let b2 = [
+                b[0] * b[0],
+                2.0 * b[0] * b[1],
+                2.0 * (b[1] * b[1] + b[0] * b[2]),
+            ];
+            for j in 0..3 {
+                out[0][j] += weight * b[j];
+                out[1][j] += weight * b2[j];
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn gibson_schwartz_ou_integrals_and_futures_oracle() {
+        let oracle = integral_jets(1.0, &gauss32());
+        let [b, b2] = ou_integrals(1.0, 1.0);
+        assert!((b - 1.0 / std::f64::consts::E).abs() < 2e-16);
+        assert!((b2 - 0.16809124072457832).abs() < 2e-16);
+        assert!((b - oracle[0][0]).abs() < 5e-16);
+        assert!((b2 - oracle[1][0]).abs() < 5e-16);
+        let model = GibsonSchwartz2F {
+            spot: 100.0,
+            convenience_yield0: 0.02,
+            rate: 0.03,
+            kappa: 1.0,
+            alpha_rn: 0.02,
+            sigma_spot: 0.2,
+            sigma_cy: 0.1,
+            rho: 0.0,
+        };
+        assert!((model.futures_price(1.0) - 101.0899426845891).abs() < 3e-14);
+    }
+
+    #[test]
+    fn gibson_schwartz_ou_integral_jets_are_c2_at_cutoffs() {
+        let nodes = gauss32();
+        let mut residual = 0.0_f64;
+        for boundary in [0.0_f64, -1e-5, 1e-5, -1e-4, 1e-4, -0.5, 0.5, 1.0] {
+            let mut previous: Option<[[f64; 3]; 2]> = None;
+            for kappa in [boundary.next_down(), boundary, boundary.next_up()] {
+                let oracle = integral_jets(kappa, &nodes);
+                let k = Dual2::<1>::variable(kappa, 0);
+                let one = Dual2::from_value(1.0);
+                let second = ou_integrals(k, one);
+                let k = Dual::<1>::variable(kappa, 0);
+                let one = Dual::from_value(1.0);
+                let first = ou_integrals(k, one);
+                let scalar = ou_integrals(kappa, 1.0);
+                let jets = second.map(|x| [x.val, x.d1[0], x.d2[0][0]]);
+                for i in 0..2 {
+                    for j in 0..3 {
+                        residual = residual.max((jets[i][j] - oracle[i][j]).abs());
+                        assert!(
+                            (jets[i][j] - oracle[i][j]).abs() < 2e-12,
+                            "k={kappa}, integral={i}, order={j}: {} vs {}",
+                            jets[i][j],
+                            oracle[i][j]
+                        );
+                        if let Some(prev) = previous {
+                            assert!((jets[i][j] - prev[i][j]).abs() < 3e-12);
+                        }
+                    }
+                    assert!((first[i].val - oracle[i][0]).abs() < 2e-13);
+                    assert!((first[i].d[0] - oracle[i][1]).abs() < 2e-13);
+                    assert!((scalar[i] - oracle[i][0]).abs() < 2e-13);
+                }
+                previous = Some(jets);
+            }
+        }
+        println!("OU antiderivative maximum jet residual={residual:e}");
+    }
 }

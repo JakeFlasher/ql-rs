@@ -42,12 +42,18 @@ pub fn evaluate_bayer_friz_gatheral_markovian_rough<T: Real>(
         * ((rm_t.pow(ah) - T::one()) / ah.max_val(T::from_f64(1e-8)));
     let mut gam = Vec::with_capacity(m);
     let mut raw = Vec::with_capacity(m);
+    let mut g = rm.powf(1.0 - 0.5 * (m as f64 + 1.0));
     for k in 1..=m {
-        let g = rm.powf(k as f64 - 0.5 * (m as f64 + 1.0));
         gam.push(T::from_f64(g));
         let g_t = T::from_f64(g);
         let rw = prefactor * g_t.pow(ah);
         raw.push(rw);
+        if k == m / 2 {
+            // Reanchor halfway to bound accumulated multiplication rounding.
+            g = rm.powf(k as f64 + 1.0 - 0.5 * (m as f64 + 1.0));
+        } else if k < m {
+            g *= rm;
+        }
     }
     let t = s.expiry.max_val(T::from_f64(1e-8));
     let t_pow_2h = t.pow(h * 2.0);

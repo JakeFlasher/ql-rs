@@ -189,10 +189,25 @@ pub fn try_cos_levy_price_strip<T: Real, M: LevyModel<T>>(
         .iter()
         .map(|&k| {
             let x0 = spot.ln() - k.ln();
+            let delta = T::from_f64(std::f64::consts::PI) * (x0 - a) / w;
+            let delta_re = delta.cos();
+            let delta_im = delta.sin();
+            let mut phase_re = T::one();
+            let mut phase_im = T::zero();
             let mut sum = T::zero();
             for (n, &(u, pr, pi, coeff)) in terms.iter().enumerate() {
-                let phase = u * (x0 - a);
-                let term = (pr * phase.cos() - pi * phase.sin()) * coeff;
+                if n != 0 {
+                    if n % 64 == 0 {
+                        let phase = u * (x0 - a);
+                        phase_re = phase.cos();
+                        phase_im = phase.sin();
+                    } else {
+                        let next_re = phase_re * delta_re - phase_im * delta_im;
+                        phase_im = phase_re * delta_im + phase_im * delta_re;
+                        phase_re = next_re;
+                    }
+                }
+                let term = (pr * phase_re - pi * phase_im) * coeff;
                 sum += if n == 0 { term * 0.5 } else { term };
             }
             let put = k * df_r * sum;

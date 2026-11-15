@@ -823,3 +823,40 @@ fn normal_sabr_atm_zero_nu_mixed_hessian_is_smooth() {
     TapeScope::stop_recording();
     println!("normal SABR ATM maximum jet residual={residual:e}");
 }
+
+#[test]
+fn free_boundary_sabr_density_uses_exact_strike_jet() {
+    type D = Dual<1>;
+    let quote = |alpha: f64| {
+        evaluate_free_boundary_sabr(
+            &FreeBoundarySabrParams {
+                forward: 0.04,
+                expiry: 1.0,
+                alpha,
+                beta: 0.5,
+                rho: -0.3,
+                nu: 0.4,
+            },
+            0.045,
+            0.97,
+        )
+    };
+    let scalar = quote(0.01);
+    let h = 1e-5;
+    let fd =
+        (quote(0.01 + h).risk_neutral_density - quote(0.01 - h).risk_neutral_density) / (2.0 * h);
+    let dual = evaluate_free_boundary_sabr(
+        &FreeBoundarySabrParams {
+            forward: D::from_value(0.04),
+            expiry: D::from_value(1.0),
+            alpha: D::variable(0.01, 0),
+            beta: D::from_value(0.5),
+            rho: D::from_value(-0.3),
+            nu: D::from_value(0.4),
+        },
+        D::from_value(0.045),
+        D::from_value(0.97),
+    );
+    assert!((dual.risk_neutral_density.val - scalar.risk_neutral_density).abs() < 1e-15);
+    assert!((dual.risk_neutral_density.d[0] - fd).abs() < 2e-6 * (1.0 + fd.abs()));
+}

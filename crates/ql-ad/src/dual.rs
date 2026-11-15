@@ -1,14 +1,17 @@
-use crate::scalar::Real;
+use crate::scalar::{Jet2Term, RationalJet2Term, Real, WideVal, sym_rational_hess};
 use core::fmt;
 use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use std::cmp::Ordering;
 
+#[inline(always)]
 fn erf0(x: f64) -> f64 {
     libm::erf(x)
 }
+#[inline(always)]
 fn cdf0(x: f64) -> f64 {
     0.5 * libm::erfc(-x * std::f64::consts::FRAC_1_SQRT_2)
 }
+#[inline(always)]
 fn pdf0(x: f64) -> f64 {
     (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
 }
@@ -223,6 +226,7 @@ pub struct Dual<const N: usize> {
     pub d: [f64; N],
 }
 impl<const N: usize> Default for Dual<N> {
+    #[inline(always)]
     fn default() -> Self {
         Self {
             val: 0.0,
@@ -234,24 +238,29 @@ impl<const N: usize> PartialEq for Dual<N> {
     /// Equality of an AD scalar is equality of its primal value.  This keeps
     /// `PartialEq` consistent with `PartialOrd`: derivative lanes are
     /// metadata, not part of the mathematical scalar being compared.
+    #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
         self.val == other.val
     }
 }
 impl<const N: usize> PartialOrd for Dual<N> {
+    #[inline(always)]
     fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
         self.val.partial_cmp(&o.val)
     }
 }
 impl<const N: usize> fmt::Display for Dual<N> {
+    #[inline(always)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.val)
     }
 }
 impl<const N: usize> Dual<N> {
+    #[inline(always)]
     pub fn new(val: f64, index: usize) -> Self {
         Self::variable(val, index)
     }
+    #[inline(always)]
     pub fn seed(val: f64, index: usize) -> Self {
         Self::variable(val, index)
     }
@@ -260,12 +269,14 @@ impl<const N: usize> Dual<N> {
     ///
     /// The legacy [`Self::variable`] constructor remains allocation-free and
     /// preserves its compatibility behavior for out-of-range indices.
+    #[inline(always)]
     pub fn try_variable(val: f64, index: usize) -> Option<Self> {
         (index < N).then(|| Self::variable(val, index))
     }
 
     /// Seed one derivative lane. An out-of-range index preserves the legacy
     /// constant result; use [`Self::try_variable`] when the index is dynamic.
+    #[inline(always)]
     pub fn variable(val: f64, index: usize) -> Self {
         let mut d = [0.0; N];
         if index < N {
@@ -273,27 +284,36 @@ impl<const N: usize> Dual<N> {
         }
         Self { val, d }
     }
+    #[inline(always)]
     pub fn from_value(val: f64) -> Self {
         Self { val, d: [0.0; N] }
     }
-    #[inline]
+    #[inline(always)]
     fn scale(&self, v: f64, s: f64) -> Self {
         let mut d = [0.0; N];
-        for (out, &x) in d.iter_mut().zip(self.d.iter()) {
-            // An inactive lane must remain inactive even when the scalar
-            // derivative is infinite (e.g. 0^p at p < 1).  IEEE 754's
-            // 0*inf is NaN, so explicitly preserve zero lanes.
-            *out = if x == 0.0 { 0.0 } else { x * s };
+        if s.is_finite() {
+            for (out, &x) in d.iter_mut().zip(self.d.iter()) {
+                // Canonicalize signed zero while retaining inactive lanes.
+                *out = (x * s) + 0.0;
+            }
+        } else {
+            for (out, &x) in d.iter_mut().zip(self.d.iter()) {
+                // An inactive lane must remain inactive even when the scalar
+                // derivative is infinite (e.g. 0^p at p < 1).  IEEE 754's
+                // 0*inf is NaN, so explicitly preserve zero lanes.
+                *out = if x == 0.0 { 0.0 } else { x * s };
+            }
         }
         Self { val: v, d }
     }
-    #[inline]
+    #[inline(always)]
     fn unary(self, g: f64, g1: f64) -> Self {
         self.scale(g, g1)
     }
 }
 impl<const N: usize> Add for Dual<N> {
     type Output = Self;
+    #[inline(always)]
     fn add(self, o: Self) -> Self {
         let mut d = [0.0; N];
         for i in 0..N {
@@ -307,6 +327,7 @@ impl<const N: usize> Add for Dual<N> {
 }
 impl<const N: usize> Sub for Dual<N> {
     type Output = Self;
+    #[inline(always)]
     fn sub(self, o: Self) -> Self {
         let mut d = [0.0; N];
         for i in 0..N {
@@ -320,20 +341,29 @@ impl<const N: usize> Sub for Dual<N> {
 }
 impl<const N: usize> Mul for Dual<N> {
     type Output = Self;
+    #[inline(always)]
     fn mul(self, o: Self) -> Self {
         let mut d = [0.0; N];
-        for i in 0..N {
-            let lhs = if self.d[i] == 0.0 {
-                0.0
-            } else {
-                self.d[i] * o.val
-            };
-            let rhs = if o.d[i] == 0.0 {
-                0.0
-            } else {
-                self.val * o.d[i]
-            };
-            d[i] = lhs + rhs;
+        if self.val.is_finite() && o.val.is_finite() {
+            for i in 0..N {
+                // The final addition canonicalizes inactive -0.0 lanes while
+                // allowing the compiler to vectorize the finite hot path.
+                d[i] = (self.d[i] * o.val + self.val * o.d[i]) + 0.0;
+            }
+        } else {
+            for i in 0..N {
+                let lhs = if self.d[i] == 0.0 {
+                    0.0
+                } else {
+                    self.d[i] * o.val
+                };
+                let rhs = if o.d[i] == 0.0 {
+                    0.0
+                } else {
+                    self.val * o.d[i]
+                };
+                d[i] = lhs + rhs;
+            }
         }
         Self {
             val: self.val * o.val,
@@ -359,6 +389,7 @@ impl<const N: usize> Div for Dual<N> {
 }
 impl<const N: usize> Neg for Dual<N> {
     type Output = Self;
+    #[inline(always)]
     fn neg(self) -> Self {
         let mut d = [0.0; N];
         for i in 0..N {
@@ -369,6 +400,7 @@ impl<const N: usize> Neg for Dual<N> {
 }
 impl<const N: usize> Add<f64> for Dual<N> {
     type Output = Self;
+    #[inline(always)]
     fn add(self, o: f64) -> Self {
         Self {
             val: self.val + o,
@@ -378,6 +410,7 @@ impl<const N: usize> Add<f64> for Dual<N> {
 }
 impl<const N: usize> Sub<f64> for Dual<N> {
     type Output = Self;
+    #[inline(always)]
     fn sub(self, o: f64) -> Self {
         Self {
             val: self.val - o,
@@ -387,11 +420,18 @@ impl<const N: usize> Sub<f64> for Dual<N> {
 }
 impl<const N: usize> Mul<f64> for Dual<N> {
     type Output = Self;
+    #[inline(always)]
     fn mul(self, o: f64) -> Self {
         let mut d = self.d;
-        for x in &mut d {
-            if *x != 0.0 {
-                *x *= o;
+        if o.is_finite() {
+            for x in &mut d {
+                *x = (*x * o) + 0.0;
+            }
+        } else {
+            for x in &mut d {
+                if *x != 0.0 {
+                    *x *= o;
+                }
             }
         }
         Self {
@@ -412,42 +452,102 @@ impl<const N: usize> Div<f64> for Dual<N> {
     }
 }
 impl<const N: usize> AddAssign for Dual<N> {
+    #[inline(always)]
     fn add_assign(&mut self, o: Self) {
         *self = *self + o
     }
 }
 impl<const N: usize> SubAssign for Dual<N> {
+    #[inline(always)]
     fn sub_assign(&mut self, o: Self) {
         *self = *self - o
     }
 }
 impl<const N: usize> MulAssign for Dual<N> {
+    #[inline(always)]
     fn mul_assign(&mut self, o: Self) {
         *self = *self * o
     }
 }
 impl<const N: usize> DivAssign for Dual<N> {
+    #[inline(always)]
     fn div_assign(&mut self, o: Self) {
         *self = *self / o
     }
 }
 impl<const N: usize> Real for Dual<N> {
+    fn lift_jet2_rational_terms<const M: usize>(
+        inputs: &[Self; M],
+        value: f64,
+        terms: &[RationalJet2Term<M>],
+    ) -> Self {
+        let d = core::array::from_fn(|p| {
+            if inputs.iter().all(|x| x.d[p] == 0.0) {
+                return 0.0;
+            }
+            let mut acc = WideVal::default();
+            let mut rational = WideVal::default();
+            for term in terms {
+                for (a, input) in inputs.iter().enumerate() {
+                    let coeff = term.grad[a];
+                    let dest = if coeff.denom == 1 {
+                        &mut acc
+                    } else {
+                        &mut rational
+                    };
+                    dest.add_rational_coeff_mul_f64(coeff, input.d[p]);
+                }
+            }
+            if !rational.is_zero() {
+                acc.add_assign(&rational);
+            }
+            acc.to_f64()
+        });
+        Self { val: value, d }
+    }
+
+    fn lift_jet2_terms<const M: usize>(
+        inputs: &[Self; M],
+        value: f64,
+        terms: &[Jet2Term<M>],
+    ) -> Self {
+        let d = core::array::from_fn(|p| {
+            if inputs.iter().all(|x| x.d[p] == 0.0) {
+                return 0.0;
+            }
+            let mut acc = WideVal::default();
+            for term in terms {
+                for (a, input) in inputs.iter().enumerate() {
+                    acc.add_coeff_mul_f64(term.grad[a], input.d[p]);
+                }
+            }
+            acc.to_f64()
+        });
+        Self { val: value, d }
+    }
+
+    #[inline(always)]
     fn from_f64(v: f64) -> Self {
         Self::from_value(v)
     }
+    #[inline(always)]
     fn val(self) -> f64 {
         self.val
     }
+    #[inline(always)]
     fn all_lanes_finite(&self) -> bool {
         self.val.is_finite() && self.d.iter().all(|x| x.is_finite())
     }
+    #[inline(always)]
     fn has_nonzero_derivative_lanes(&self) -> bool {
         self.d.iter().any(|&x| x != 0.0)
     }
+    #[inline(always)]
     fn abs(self) -> Self {
         let s = if self.val >= 0.0 { 1.0 } else { -1.0 };
         self.unary(self.val.abs(), s)
     }
+    #[inline(always)]
     fn sqrt(self) -> Self {
         let g = self.val.sqrt();
         if g == 0.0 {
@@ -459,10 +559,12 @@ impl<const N: usize> Real for Dual<N> {
             self.unary(g, 0.5 / g)
         }
     }
+    #[inline(always)]
     fn exp(self) -> Self {
         let g = self.val.exp();
         self.unary(g, g)
     }
+    #[inline(always)]
     fn ln(self) -> Self {
         self.unary(self.val.ln(), 1.0 / self.val)
     }
@@ -489,6 +591,7 @@ impl<const N: usize> Real for Dual<N> {
         let g = self.val.tanh();
         self.unary(g, 1.0 - g * g)
     }
+    #[inline(always)]
     fn powf(self, p: f64) -> Self {
         if p == 0.0 {
             return Self::one();
@@ -499,14 +602,27 @@ impl<const N: usize> Real for Dual<N> {
         if p == 2.0 {
             return self * self;
         }
+        if p == 0.5 && self.val > 0.0 {
+            return self.sqrt();
+        }
+        if p == -1.0 {
+            return Self::one() / self;
+        }
         let g = self.val.powf(p);
         let g1 = if self.val == 0.0 && p > 1.0 {
             0.0
+        } else if self.val >= f64::MIN_POSITIVE
+            && g.is_finite()
+            && g >= f64::MIN_POSITIVE
+            && p.is_finite()
+        {
+            p * (g / self.val)
         } else {
             p * self.val.powf(p - 1.0)
         };
         self.unary(g, g1)
     }
+    #[inline(always)]
     fn pow(self, p: Self) -> Self {
         // A constant exponent can use the guarded scalar-power path.  In
         // particular this avoids evaluating ln(0) and 0.powf(-1) for the
@@ -519,13 +635,14 @@ impl<const N: usize> Real for Dual<N> {
         }
         let g = self.val.powf(p.val);
         let ln_x = self.val.ln();
+        let p_over_x = p.val / self.val;
         let mut d = [0.0; N];
         for i in 0..N {
             let a = if p.d[i] == 0.0 { 0.0 } else { p.d[i] * ln_x };
             let b = if self.d[i] == 0.0 {
                 0.0
             } else {
-                p.val * self.d[i] / self.val
+                p_over_x * self.d[i]
             };
             let q = a + b;
             d[i] = if q == 0.0 { 0.0 } else { g * q };
@@ -547,16 +664,20 @@ impl<const N: usize> Real for Dual<N> {
             -2.0 / std::f64::consts::PI.sqrt() * (-self.val * self.val).exp(),
         )
     }
+    #[inline(always)]
     fn norm_cdf(self) -> Self {
         self.unary(cdf0(self.val), pdf0(self.val))
     }
+    #[inline(always)]
     fn norm_pdf(self) -> Self {
         let p = pdf0(self.val);
         self.unary(p, -self.val * p)
     }
+    #[inline(always)]
     fn min_val(self, o: Self) -> Self {
         if self.val <= o.val { self } else { o }
     }
+    #[inline(always)]
     fn max_val(self, o: Self) -> Self {
         if self.val >= o.val { self } else { o }
     }
@@ -570,6 +691,7 @@ pub struct Dual2<const N: usize> {
     pub d2: [[f64; N]; N],
 }
 impl<const N: usize> Default for Dual2<N> {
+    #[inline]
     fn default() -> Self {
         Self {
             val: 0.0,
@@ -579,35 +701,42 @@ impl<const N: usize> Default for Dual2<N> {
     }
 }
 impl<const N: usize> PartialEq for Dual2<N> {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.val == other.val
     }
 }
 impl<const N: usize> PartialOrd for Dual2<N> {
+    #[inline]
     fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
         self.val.partial_cmp(&o.val)
     }
 }
 impl<const N: usize> fmt::Display for Dual2<N> {
+    #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.val)
     }
 }
 impl<const N: usize> Dual2<N> {
+    #[inline]
     pub fn new(val: f64, index: usize) -> Self {
         Self::variable(val, index)
     }
+    #[inline]
     pub fn seed(val: f64, index: usize) -> Self {
         Self::variable(val, index)
     }
 
     /// Fallible second-order variable seeding for dynamic lane indices.
+    #[inline]
     pub fn try_variable(val: f64, index: usize) -> Option<Self> {
         (index < N).then(|| Self::variable(val, index))
     }
 
     /// Seed one first-order derivative lane. Out-of-range indices preserve
     /// the legacy constant result; use [`Self::try_variable`] dynamically.
+    #[inline]
     pub fn variable(val: f64, index: usize) -> Self {
         let mut x = Self {
             val,
@@ -654,6 +783,7 @@ impl<const N: usize> Dual2<N> {
 }
 impl<const N: usize> Add for Dual2<N> {
     type Output = Self;
+    #[inline]
     fn add(self, o: Self) -> Self {
         let mut d1 = [0.0; N];
         let mut d2 = [[0.0; N]; N];
@@ -672,6 +802,7 @@ impl<const N: usize> Add for Dual2<N> {
 }
 impl<const N: usize> Sub for Dual2<N> {
     type Output = Self;
+    #[inline]
     fn sub(self, o: Self) -> Self {
         let mut d1 = [0.0; N];
         let mut d2 = [[0.0; N]; N];
@@ -690,6 +821,7 @@ impl<const N: usize> Sub for Dual2<N> {
 }
 impl<const N: usize> Mul for Dual2<N> {
     type Output = Self;
+    #[inline]
     fn mul(self, o: Self) -> Self {
         let mut d1 = [0.0; N];
         let mut d2 = [[0.0; N]; N];
@@ -824,7 +956,7 @@ fn dual2_scalar_division_slow<const N: usize>(a: Dual2<N>, b: f64) -> Dual2<N> {
 
 impl<const N: usize> Div for Dual2<N> {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn div(self, o: Self) -> Self {
         if dual2_division_in_fast_box(&self, &o) {
             let inv_b = 1.0 / o.val;
@@ -837,6 +969,7 @@ impl<const N: usize> Div for Dual2<N> {
 }
 impl<const N: usize> Neg for Dual2<N> {
     type Output = Self;
+    #[inline]
     fn neg(self) -> Self {
         let mut d1 = [0.0; N];
         let mut d2 = [[0.0; N]; N];
@@ -855,6 +988,7 @@ impl<const N: usize> Neg for Dual2<N> {
 }
 impl<const N: usize> Add<f64> for Dual2<N> {
     type Output = Self;
+    #[inline]
     fn add(self, o: f64) -> Self {
         Self {
             val: self.val + o,
@@ -865,6 +999,7 @@ impl<const N: usize> Add<f64> for Dual2<N> {
 }
 impl<const N: usize> Sub<f64> for Dual2<N> {
     type Output = Self;
+    #[inline]
     fn sub(self, o: f64) -> Self {
         Self {
             val: self.val - o,
@@ -875,6 +1010,7 @@ impl<const N: usize> Sub<f64> for Dual2<N> {
 }
 impl<const N: usize> Mul<f64> for Dual2<N> {
     type Output = Self;
+    #[inline]
     fn mul(self, o: f64) -> Self {
         let mut d1 = self.d1;
         let mut d2 = self.d2;
@@ -897,7 +1033,7 @@ impl<const N: usize> Mul<f64> for Dual2<N> {
 }
 impl<const N: usize> Div<f64> for Dual2<N> {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn div(self, o: f64) -> Self {
         if dual2_scalar_division_in_fast_box(&self, o) {
             self * (1.0 / o)
@@ -907,32 +1043,148 @@ impl<const N: usize> Div<f64> for Dual2<N> {
     }
 }
 impl<const N: usize> AddAssign for Dual2<N> {
+    #[inline]
     fn add_assign(&mut self, o: Self) {
         *self = *self + o
     }
 }
 impl<const N: usize> SubAssign for Dual2<N> {
+    #[inline]
     fn sub_assign(&mut self, o: Self) {
         *self = *self - o
     }
 }
 impl<const N: usize> MulAssign for Dual2<N> {
+    #[inline]
     fn mul_assign(&mut self, o: Self) {
         *self = *self * o
     }
 }
 impl<const N: usize> DivAssign for Dual2<N> {
+    #[inline]
     fn div_assign(&mut self, o: Self) {
         *self = *self / o
     }
 }
 impl<const N: usize> Real for Dual2<N> {
+    fn lift_jet2_rational_terms<const M: usize>(
+        inputs: &[Self; M],
+        value: f64,
+        terms: &[RationalJet2Term<M>],
+    ) -> Self {
+        let d1 = Dual::lift_jet2_rational_terms(
+            &inputs.map(|input| Dual {
+                val: input.val,
+                d: input.d1,
+            }),
+            value,
+            terms,
+        )
+        .d;
+        let d2 = core::array::from_fn(|p| {
+            core::array::from_fn(|q| {
+                let mut acc = WideVal::default();
+                let mut rational = WideVal::default();
+                for term in terms {
+                    for (a, input) in inputs.iter().enumerate() {
+                        let coeff = term.grad[a];
+                        let dest = if coeff.denom == 1 {
+                            &mut acc
+                        } else {
+                            &mut rational
+                        };
+                        dest.add_rational_coeff_mul_f64(coeff, input.d2[p][q]);
+                        if input.d1[p] == 0.0 {
+                            continue;
+                        }
+                        for (b, other) in inputs.iter().enumerate() {
+                            if other.d1[q] == 0.0 {
+                                continue;
+                            }
+                            if a == b || term.hess[a][b] == term.hess[b][a] {
+                                let coeff = term.hess[a][b];
+                                let dest = if coeff.denom == 1 {
+                                    &mut acc
+                                } else {
+                                    &mut rational
+                                };
+                                dest.add_rational_coeff_mul_f64_pair(
+                                    coeff,
+                                    input.d1[p],
+                                    other.d1[q],
+                                );
+                            } else {
+                                let product = sym_rational_hess(term, a, b)
+                                    .mul_f64(input.d1[p])
+                                    .mul_f64(other.d1[q]);
+                                let dest = if product.is_dyadic() {
+                                    &mut acc
+                                } else {
+                                    &mut rational
+                                };
+                                dest.add_assign(&product);
+                            }
+                        }
+                    }
+                }
+                if !rational.is_zero() {
+                    acc.add_assign(&rational);
+                }
+                acc.to_f64()
+            })
+        });
+        Self { val: value, d1, d2 }
+    }
+
+    fn lift_jet2_terms<const M: usize>(
+        inputs: &[Self; M],
+        value: f64,
+        terms: &[Jet2Term<M>],
+    ) -> Self {
+        let d1 = core::array::from_fn(|p| {
+            if inputs.iter().all(|x| x.d1[p] == 0.0) {
+                return 0.0;
+            }
+            let mut acc = WideVal::default();
+            for term in terms {
+                for (a, input) in inputs.iter().enumerate() {
+                    acc.add_coeff_mul_f64(term.grad[a], input.d1[p]);
+                }
+            }
+            acc.to_f64()
+        });
+        let d2 = core::array::from_fn(|p| {
+            core::array::from_fn(|q| {
+                let mut acc = WideVal::default();
+                for term in terms {
+                    for (a, input) in inputs.iter().enumerate() {
+                        acc.add_coeff_mul_f64(term.grad[a], input.d2[p][q]);
+                        if input.d1[p] != 0.0 {
+                            for (b, other) in inputs.iter().enumerate() {
+                                acc.add_coeff_mul_f64_pair(
+                                    term.hess[a][b],
+                                    input.d1[p],
+                                    other.d1[q],
+                                );
+                            }
+                        }
+                    }
+                }
+                acc.to_f64()
+            })
+        });
+        Self { val: value, d1, d2 }
+    }
+
+    #[inline]
     fn from_f64(v: f64) -> Self {
         Self::from_value(v)
     }
+    #[inline]
     fn val(self) -> f64 {
         self.val
     }
+    #[inline]
     fn all_lanes_finite(&self) -> bool {
         self.val.is_finite()
             && self
@@ -941,6 +1193,7 @@ impl<const N: usize> Real for Dual2<N> {
                 .chain(self.d2.iter().flatten())
                 .all(|x| x.is_finite())
     }
+    #[inline]
     fn has_nonzero_derivative_lanes(&self) -> bool {
         self.d1
             .iter()
@@ -1014,14 +1267,32 @@ impl<const N: usize> Real for Dual2<N> {
         if p == 2.0 {
             return self * self;
         }
+        if p == 0.5 && self.val > 0.0 {
+            return self.sqrt();
+        }
+        if p == -1.0 {
+            return Self::one() / self;
+        }
         let g = self.val.powf(p);
         let g1 = if self.val == 0.0 && p > 1.0 {
             0.0
+        } else if self.val >= f64::MIN_POSITIVE
+            && g.is_finite()
+            && g >= f64::MIN_POSITIVE
+            && p.is_finite()
+        {
+            p * (g / self.val)
         } else {
             p * self.val.powf(p - 1.0)
         };
         let g2 = if self.val == 0.0 && p > 2.0 {
             0.0
+        } else if self.val >= f64::MIN_POSITIVE
+            && g.is_finite()
+            && g >= f64::MIN_POSITIVE
+            && p.is_finite()
+        {
+            p * (p - 1.0) * (g / self.val) / self.val
         } else {
             p * (p - 1.0) * self.val.powf(p - 2.0)
         };
@@ -1074,49 +1345,85 @@ impl<const N: usize> Real for Dual2<N> {
 // Scalar-left convenience operators used in generic formulas.
 impl<const N: usize> Add<Dual<N>> for f64 {
     type Output = Dual<N>;
+    #[inline(always)]
     fn add(self, r: Dual<N>) -> Dual<N> {
         r + self
     }
 }
 impl<const N: usize> Sub<Dual<N>> for f64 {
     type Output = Dual<N>;
+    #[inline(always)]
     fn sub(self, r: Dual<N>) -> Dual<N> {
         Dual::from_value(self) - r
     }
 }
 impl<const N: usize> Mul<Dual<N>> for f64 {
     type Output = Dual<N>;
+    #[inline(always)]
     fn mul(self, r: Dual<N>) -> Dual<N> {
         r * self
     }
 }
 impl<const N: usize> Div<Dual<N>> for f64 {
     type Output = Dual<N>;
+    #[inline(always)]
     fn div(self, r: Dual<N>) -> Dual<N> {
         Dual::from_value(self) / r
     }
 }
 impl<const N: usize> Add<Dual2<N>> for f64 {
     type Output = Dual2<N>;
+    #[inline]
     fn add(self, r: Dual2<N>) -> Dual2<N> {
         r + self
     }
 }
 impl<const N: usize> Sub<Dual2<N>> for f64 {
     type Output = Dual2<N>;
+    #[inline]
     fn sub(self, r: Dual2<N>) -> Dual2<N> {
         Dual2::from_value(self) - r
     }
 }
 impl<const N: usize> Mul<Dual2<N>> for f64 {
     type Output = Dual2<N>;
+    #[inline]
     fn mul(self, r: Dual2<N>) -> Dual2<N> {
         r * self
     }
 }
 impl<const N: usize> Div<Dual2<N>> for f64 {
     type Output = Dual2<N>;
+    #[inline]
     fn div(self, r: Dual2<N>) -> Dual2<N> {
         Dual2::from_value(self) / r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_power_at_zero_retains_singular_active_and_zero_inactive_lanes() {
+        for value in [0.0, -0.0] {
+            let x = Dual::<2>::variable(value, 0);
+            let y = x.powf(0.5);
+            assert_eq!(y.val, 0.0);
+            assert_eq!(y.d, [f64::INFINITY, 0.0]);
+            assert_eq!(x.sqrt().d, [0.0; 2]);
+            assert_eq!(Dual::<2>::from_value(value).powf(0.5).d, [0.0; 2]);
+
+            let x = Dual2::<2>::variable(value, 0);
+            let y = x.powf(0.5);
+            assert_eq!(y.val, 0.0);
+            assert_eq!(y.d1, [f64::INFINITY, 0.0]);
+            assert_eq!(y.d2, [[f64::NEG_INFINITY, 0.0], [0.0, 0.0]]);
+            assert_eq!(x.sqrt().d1, [0.0; 2]);
+            assert_eq!(x.sqrt().d2, [[0.0; 2]; 2]);
+            let constant = Dual2::<2>::from_value(value).powf(0.5);
+            assert_eq!(constant.d1, [0.0; 2]);
+            assert_eq!(constant.d2, [[0.0; 2]; 2]);
+        }
     }
 }

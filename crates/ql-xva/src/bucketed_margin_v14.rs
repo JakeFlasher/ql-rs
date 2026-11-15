@@ -3,6 +3,21 @@
 use crate::{MarginDerivativeScope, SensitivityImScalar, SimmRiskClass};
 use std::collections::BTreeMap;
 
+fn jets_equal<T: ql_ad::Real>(left: T, right: T) -> bool {
+    // `Real::PartialEq` intentionally compares only primals.  At the rare
+    // clamp-contact diagnostic, Debug exposes every stored first/second lane
+    // for Dual/Dual2, allowing the branch test to distinguish an identity
+    // from a true jet mismatch without changing the public trait.
+    if left.val() == 0.0
+        && right.val() == 0.0
+        && !left.has_nonzero_derivative_lanes()
+        && !right.has_nonzero_derivative_lanes()
+    {
+        return true;
+    }
+    format!("{left:?}") == format!("{right:?}")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BucketedVolQuoteUnitV14 {
     DecimalNormal,
@@ -302,10 +317,24 @@ impl CheckedBucketedVegaCurvatureImModel {
                     q2 += T::from_f64(within[b][i][j]) * weighted[i] * weighted[j];
                 }
             }
-            let kb = q2.max_val(T::zero()).sqrt();
+            let q2_nonnegative = q2.max_val(T::zero());
+            let kb = if q2_nonnegative.val() == 0.0 {
+                if q2_nonnegative.has_nonzero_derivative_lanes() {
+                    nondiff = true;
+                }
+                T::zero()
+            } else {
+                q2_nonnegative.sqrt()
+            };
             let sum = weighted.iter().copied().fold(T::zero(), |a, x| a + x);
             let sb = sum.max_val(-kb).min_val(kb);
-            if sum.val().abs() == kb.val().abs() {
+            // At a clamp contact compare the complete stored jets, not only
+            // the primal magnitudes.  A one-factor `sum == Kb` identity is
+            // therefore smooth, while a multi-factor contact with differing
+            // first/second lanes is explicitly diagnosed.
+            if (sum.val() == kb.val() && !jets_equal(sum, kb))
+                || (sum.val() == -kb.val() && !jets_equal(sum, -kb))
+            {
                 nondiff = true;
             }
             k.push(kb);
@@ -318,7 +347,15 @@ impl CheckedBucketedVegaCurvatureImModel {
                 total2 += T::from_f64(between[i][j]) * s[i] * s[j];
             }
         }
-        let margin = total2.max_val(T::zero()).sqrt();
+        let total2_nonnegative = total2.max_val(T::zero());
+        let margin = if total2_nonnegative.val() == 0.0 {
+            if total2_nonnegative.has_nonzero_derivative_lanes() {
+                nondiff = true;
+            }
+            T::zero()
+        } else {
+            total2_nonnegative.sqrt()
+        };
         if !margin.finite() {
             return Err(BucketedVegaCurvatureImErrorV14::NonFinite);
         }

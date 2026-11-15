@@ -1,5 +1,14 @@
 use ql_ad::Real;
 
+fn stable_annuity<T: Real>(y: T, t: T) -> T {
+    let yt = y * t;
+    if yt.val().abs() < 1e-6 {
+        t * (T::one() - yt * 0.5 + yt * yt / 6.0 - yt * yt * yt / 24.0)
+    } else {
+        -(-yt).exp_m1() / y
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct CrossCurrencyConvertibleWarrantSpec<T: Real = f64> {
     pub domestic_stock_spot: T,
@@ -50,8 +59,9 @@ pub fn price_cross_currency_convertible_and_warrant_bond<T: Real>(
     let spot_quanto = s.domestic_stock_spot * s.fixed_contractual_fx_for_per_dom;
     let dfc = (-(s.r_foreign + s.credit_spread) * t).exp();
     let floor = s.foreign_bond_par * dfc
-        + s.foreign_coupon_rate * s.foreign_bond_par * (T::one() - dfc)
-            / (s.r_foreign + s.credit_spread).max_val(T::from_f64(1e-8));
+        + s.foreign_coupon_rate
+            * s.foreign_bond_par
+            * stable_annuity(s.r_foreign + s.credit_spread, t);
     let bs = |spot: T, strike: T, q: T, vol: T, df_q: T| {
         let vs = vol * sqrt_t;
         let d1 = ((spot / strike).ln() + (s.r_foreign - q + T::from_f64(0.5) * vol * vol) * t)
@@ -141,7 +151,23 @@ pub struct CastagnaFullVannaVolgaHedgeReport<T: Real = f64> {
     pub expected_conditional_hit_time_ratio: T,
     pub castagna_vv_knockout_price: T,
 }
-fn solve3_fx<T: Real>(mut a: [[T; 4]; 3]) -> [T; 3] {
+fn solve3_fx_checked<T: Real>(mut a: [[T; 4]; 3]) -> Option<[T; 3]> {
+    for row in &mut a {
+        if row.iter().any(|x| !x.all_lanes_finite()) {
+            return None;
+        }
+        let scale = row[..3].iter().map(|x| x.val().abs()).fold(0.0, f64::max);
+        if scale == 0.0 {
+            return None;
+        }
+        for value in row {
+            *value = *value / scale;
+            if !value.all_lanes_finite() {
+                return None;
+            }
+        }
+    }
+    let original = a;
     for i in 0..3 {
         let mut p = i;
         for r in i + 1..3 {
@@ -150,11 +176,10 @@ fn solve3_fx<T: Real>(mut a: [[T; 4]; 3]) -> [T; 3] {
             }
         }
         a.swap(i, p);
-        let d = if a[i][i].abs().val() < 1e-14 {
-            T::from_f64(1e-14)
-        } else {
-            a[i][i]
-        };
+        let d = a[i][i];
+        if !d.all_lanes_finite() || d.val().abs() <= 1e-14 {
+            return None;
+        }
         for value in a[i][i..].iter_mut() {
             *value /= d;
         }
@@ -168,11 +193,48 @@ fn solve3_fx<T: Real>(mut a: [[T; 4]; 3]) -> [T; 3] {
             }
         }
     }
-    [a[0][3], a[1][3], a[2][3]]
+    let x = [a[0][3], a[1][3], a[2][3]];
+    if x.iter().any(|v| !v.all_lanes_finite()) {
+        return None;
+    }
+    for row in &original {
+        let residual = row[0] * x[0] + row[1] * x[1] + row[2] * x[2] - row[3];
+        if !residual.all_lanes_finite() || residual.val().abs() > 1e-10 * (1.0 + row[3].val().abs())
+        {
+            return None;
+        }
+    }
+    Some(x)
 }
+
 pub fn evaluate_castagna_full_vanna_volga_hedge_and_barrier<T: Real>(
     s: &CastagnaFullVannaVolgaHedgeSpec<T>,
 ) -> CastagnaFullVannaVolgaHedgeReport<T> {
+    try_evaluate_castagna_full_vanna_volga_hedge_and_barrier(s)
+        .expect("valid, nonsingular FX vanna-volga hedge")
+}
+
+/// Checked vanna-volga hedge; singular Greek systems are not priced.
+pub fn try_evaluate_castagna_full_vanna_volga_hedge_and_barrier<T: Real>(
+    s: &CastagnaFullVannaVolgaHedgeSpec<T>,
+) -> Result<CastagnaFullVannaVolgaHedgeReport<T>, &'static str> {
+    if [s.spot, s.target_strike, s.knockout_barrier]
+        .iter()
+        .any(|x| !x.all_lanes_finite() || x.val() <= 0.0)
+        || [
+            s.r_dom,
+            s.r_for,
+            s.expiry,
+            s.atm_vol,
+            s.rr_25d,
+            s.bf_25d,
+            s.unwind_attenuation_factor,
+        ]
+        .iter()
+        .any(|x| !x.all_lanes_finite())
+    {
+        return Err("invalid FX vanna-volga inputs");
+    }
     let t = s.expiry.max_val(T::from_f64(1e-12));
     let st = t.sqrt();
     let f = s.spot * ((s.r_dom - s.r_for) * t).exp();
@@ -197,11 +259,12 @@ pub fn evaluate_castagna_full_vanna_volga_hedge_and_barrier<T: Real>(
     let g2 = greeks(k2);
     let g3 = greeks(k3);
     let gt = greeks(s.target_strike);
-    let x = solve3_fx([
+    let x = solve3_fx_checked([
         [g1.0, g2.0, g3.0, gt.0],
         [g1.1, g2.1, g3.1, gt.1],
         [g1.2, g2.2, g3.2, gt.2],
-    ]);
+    ])
+    .ok_or("singular or ill-conditioned FX vanna-volga hedge")?;
     let mut res = T::zero();
     for (vals, target_g) in [
         ([g1.0, g2.0, g3.0], gt.0),
@@ -246,7 +309,7 @@ pub fn evaluate_castagna_full_vanna_volga_hedge_and_barrier<T: Real>(
         .min_val(T::one());
     let ratio = T::one() / (T::one() + v2 * st / abs_log_bk.max_val(T::from_f64(1e-12)));
     let att = hit + (T::one() - hit) * ratio * s.unwind_attenuation_factor;
-    CastagnaFullVannaVolgaHedgeReport {
+    let report = CastagnaFullVannaVolgaHedgeReport {
         pillar_strikes: [k1, k2, k3],
         exact_vv_hedge_weights: x,
         greek_matching_max_residual: res,
@@ -257,7 +320,23 @@ pub fn evaluate_castagna_full_vanna_volga_hedge_and_barrier<T: Real>(
         barrier_survival_probability: surv,
         expected_conditional_hit_time_ratio: ratio,
         castagna_vv_knockout_price: (base_ko + att * (x[0] * dc1 + x[2] * dc3)).max_val(T::zero()),
+    };
+    if [
+        report.greek_matching_max_residual,
+        report.vanilla_bs_base_price,
+        report.vanna_risk_reversal_cost,
+        report.volga_butterfly_cost,
+        report.exact_vv_vanilla_price,
+        report.barrier_survival_probability,
+        report.expected_conditional_hit_time_ratio,
+        report.castagna_vv_knockout_price,
+    ]
+    .iter()
+    .any(|x| !x.all_lanes_finite())
+    {
+        return Err("non-finite FX vanna-volga valuation");
     }
+    Ok(report)
 }
 use ql_math::inv_norm_cdf;
 use thiserror::Error;
@@ -1255,3 +1334,82 @@ pub mod smile_and_vanna_volga;
 pub use smile_and_vanna_volga::*;
 pub mod barriers_and_prdc;
 pub use barriers_and_prdc::*;
+
+#[cfg(test)]
+mod checked_vanna_volga_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    fn spec() -> CastagnaFullVannaVolgaHedgeSpec {
+        CastagnaFullVannaVolgaHedgeSpec {
+            spot: 1.1,
+            r_dom: 0.03,
+            r_for: 0.0,
+            expiry: 1.0,
+            atm_vol: 0.2,
+            rr_25d: -0.01,
+            bf_25d: 0.005,
+            target_strike: 1.15,
+            knockout_barrier: 1.4,
+            unwind_attenuation_factor: 0.5,
+            is_up_and_out: true,
+            is_call: true,
+        }
+    }
+
+    #[test]
+    fn row_equilibration_preserves_solution_and_dual_lanes() {
+        let expected = [
+            Dual::<1>::variable(1.0, 0),
+            Dual::from_value(-2.0),
+            Dual::from_value(0.5),
+        ];
+        let coefficients = [[2.0, 1.0, 0.0], [1.0, 3.0, 1.0], [0.0, 1.0, 4.0]];
+        let scales = [1e-120, 1e120, 1e-80];
+        let mut system = [[Dual::from_value(0.0); 4]; 3];
+        for (i, row) in system.iter_mut().enumerate() {
+            for (j, value) in expected.iter().enumerate() {
+                row[j] = Dual::from_value(coefficients[i][j] * scales[i]);
+                row[3] += row[j] * *value;
+            }
+        }
+        let result = solve3_fx_checked(system).unwrap();
+        for (actual, expected) in result.iter().zip(expected) {
+            assert!((actual.val - expected.val).abs() < 1e-14);
+            assert!((actual.d[0] - expected.d[0]).abs() < 1e-14);
+        }
+    }
+
+    #[test]
+    fn checked_hedge_rejects_singular_systems_instead_of_returning_nan() {
+        assert!(solve3_fx_checked([[0.0; 4]; 3]).is_none());
+        assert!(
+            solve3_fx_checked([
+                [1.0, 2.0, 3.0, 4.0],
+                [2.0, 4.0, 6.0, 8.0],
+                [0.0, 1.0, 1.0, 2.0],
+            ])
+            .is_none()
+        );
+        let mut s = spec();
+        let alpha = -inv_norm_cdf(0.25_f64);
+        let v3 = 0.5;
+        let v1 = v3 + 2.0 * alpha;
+        s.rr_25d = v3 - v1;
+        s.bf_25d = 0.5 * (v1 + v3) - s.atm_vol;
+        assert_eq!(
+            try_evaluate_castagna_full_vanna_volga_hedge_and_barrier(&s).unwrap_err(),
+            "singular or ill-conditioned FX vanna-volga hedge",
+        );
+        s = spec();
+        s.spot = 0.0;
+        assert!(try_evaluate_castagna_full_vanna_volga_hedge_and_barrier(&s).is_err());
+        let checked = try_evaluate_castagna_full_vanna_volga_hedge_and_barrier(&spec()).unwrap();
+        assert!(checked.greek_matching_max_residual < 1e-12);
+        assert_eq!(
+            checked.castagna_vv_knockout_price,
+            evaluate_castagna_full_vanna_volga_hedge_and_barrier(&spec())
+                .castagna_vv_knockout_price,
+        );
+    }
+}

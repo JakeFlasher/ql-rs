@@ -106,6 +106,33 @@ impl Default for ShareholderVoteStructure {
 }
 
 impl ShareholderVoteStructure {
+    fn eligible_dyadic_stakes(&self) -> Result<[DyadicWide; 2], CbPricingError> {
+        let Some(controlling) = dyadic_stake(self.controlling_stake) else {
+            return Err(invalid(
+                "invalid shareholder attendance/CB ownership fractions",
+            ));
+        };
+        let Some(minority) = dyadic_stake(self.minority_attending_stake) else {
+            return Err(invalid(
+                "invalid shareholder attendance/CB ownership fractions",
+            ));
+        };
+        let Some(cb_fraction) = dyadic_stake(self.minority_holds_cb_fraction) else {
+            return Err(invalid(
+                "invalid shareholder attendance/CB ownership fractions",
+            ));
+        };
+        let minority_not_cb = Dyadic1074::one().sub(cb_fraction);
+        Ok([
+            if self.controlling_holds_cb {
+                DyadicWide::zero()
+            } else {
+                controlling.to_wide()
+            },
+            minority.mul(minority_not_cb),
+        ])
+    }
+
     fn eligible_stakes(&self) -> Result<[f64; 2], CbPricingError> {
         if [
             self.controlling_stake,
@@ -114,7 +141,10 @@ impl ShareholderVoteStructure {
         ]
         .iter()
         .any(|x| !x.is_finite() || !(0.0..=1.0).contains(x))
-            || self.controlling_stake + self.minority_attending_stake > 1.0 + 1e-12
+            || !dyadic_attendance_within_issued(
+                self.controlling_stake,
+                self.minority_attending_stake,
+            )?
         {
             return Err(invalid(
                 "invalid shareholder attendance/CB ownership fractions",
@@ -140,21 +170,296 @@ impl ShareholderVoteStructure {
         if !controlling_wealth_gain.is_finite() || !minority_wealth_gain.is_finite() {
             return Err(invalid("non-finite shareholder continuation wealth"));
         }
-        Ok(vote_outcome(
-            self.eligible_stakes()?,
+        self.eligible_stakes()?;
+        Ok(vote_outcome_exact(
+            self.eligible_dyadic_stakes()?,
             [controlling_wealth_gain > 0.0, minority_wealth_gain > 0.0],
         ))
     }
 }
 
-fn vote_outcome(stakes: [f64; 2], yes: [bool; 2]) -> bool {
-    let attendance = stakes[0] + stakes[1];
-    let support = stakes
-        .iter()
-        .zip(yes)
-        .map(|(s, y)| if y { *s } else { 0.0 })
-        .sum::<f64>();
-    attendance > 0.0 && support >= (2.0 / 3.0) * attendance
+const DYADIC_BASE_LIMBS: usize = 18;
+const DYADIC_WIDE_LIMBS: usize = 36;
+const DYADIC_SCALE_BITS: usize = 1074;
+
+/// A non-negative finite IEEE-754 value represented as `mantissa / 2^shift`.
+/// The signed shift is needed by the coupled-game attendance check, whose
+/// share counts are not restricted to `[0, 1]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DyadicParts {
+    mantissa: u64,
+    shift: i32,
+}
+
+/// An exact `[0, 1]` dyadic on a fixed `2^-1074` grid.  Eighteen limbs give
+/// 1152 bits, enough for the `2^1074` representation of one and additions of
+/// two admissible stakes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Dyadic1074([u64; DYADIC_BASE_LIMBS]);
+
+/// Exact vote products on a `2^-2148` grid, also used for aligned dyadic
+/// comparisons. The 2304-bit allocation covers both without overflow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DyadicWide([u64; DYADIC_WIDE_LIMBS]);
+
+impl Dyadic1074 {
+    fn zero() -> Self {
+        Self([0; DYADIC_BASE_LIMBS])
+    }
+
+    fn one() -> Self {
+        let mut out = [0; DYADIC_BASE_LIMBS];
+        let limb = DYADIC_SCALE_BITS / 64;
+        let bit = DYADIC_SCALE_BITS % 64;
+        out[limb] = 1u64 << bit;
+        Self(out)
+    }
+
+    fn from_parts(parts: DyadicParts) -> Option<Self> {
+        if parts.mantissa == 0 {
+            return Some(Self::zero());
+        }
+        if !(0..=DYADIC_SCALE_BITS as i32).contains(&parts.shift) {
+            return None;
+        }
+        let mut out = [0; DYADIC_BASE_LIMBS];
+        let shift = DYADIC_SCALE_BITS - parts.shift as usize;
+        add_shifted_u64(&mut out, parts.mantissa, shift);
+        Some(Self(out))
+    }
+
+    fn add(self, rhs: Self) -> Self {
+        let mut out = [0; DYADIC_BASE_LIMBS];
+        let mut carry = 0u128;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let value = u128::from(self.0[i]) + u128::from(rhs.0[i]) + carry;
+            *slot = value as u64;
+            carry = value >> 64;
+        }
+        debug_assert_eq!(carry, 0);
+        Self(out)
+    }
+
+    fn sub(self, rhs: Self) -> Self {
+        debug_assert!(self >= rhs);
+        let mut out = [0; DYADIC_BASE_LIMBS];
+        let mut borrow = 0u64;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let (value, first_borrow) = self.0[i].overflowing_sub(rhs.0[i]);
+            let (value, second_borrow) = value.overflowing_sub(borrow);
+            *slot = value;
+            borrow = u64::from(first_borrow || second_borrow);
+        }
+        debug_assert_eq!(borrow, 0);
+        Self(out)
+    }
+
+    fn to_wide(self) -> DyadicWide {
+        let mut out = [0; DYADIC_WIDE_LIMBS];
+        for (i, limb) in self.0.into_iter().enumerate() {
+            add_shifted_u64(&mut out, limb, i * 64 + DYADIC_SCALE_BITS);
+        }
+        DyadicWide(out)
+    }
+
+    fn mul(self, rhs: Self) -> DyadicWide {
+        let mut out = [0; DYADIC_WIDE_LIMBS];
+        for (i, &left) in self.0.iter().enumerate() {
+            let mut carry = 0u128;
+            for (j, &right) in rhs.0.iter().enumerate() {
+                let index = i + j;
+                let product = u128::from(left) * u128::from(right) + u128::from(out[index]) + carry;
+                out[index] = product as u64;
+                carry = product >> 64;
+            }
+            let mut index = i + DYADIC_BASE_LIMBS;
+            while carry != 0 {
+                debug_assert!(index < DYADIC_WIDE_LIMBS);
+                let (value, overflow) = out[index].overflowing_add(carry as u64);
+                out[index] = value;
+                carry = (carry >> 64) + u128::from(overflow);
+                index += 1;
+            }
+        }
+        Self::mul_wide(out)
+    }
+
+    fn mul_wide(limbs: [u64; DYADIC_WIDE_LIMBS]) -> DyadicWide {
+        DyadicWide(limbs)
+    }
+}
+
+impl DyadicWide {
+    fn zero() -> Self {
+        Self([0; DYADIC_WIDE_LIMBS])
+    }
+
+    fn add(self, rhs: Self) -> Self {
+        let mut out = [0; DYADIC_WIDE_LIMBS];
+        let mut carry = 0u128;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let value = u128::from(self.0[i]) + u128::from(rhs.0[i]) + carry;
+            *slot = value as u64;
+            carry = value >> 64;
+        }
+        debug_assert_eq!(carry, 0);
+        Self(out)
+    }
+
+    fn mul_small(self, factor: u64) -> Self {
+        let mut out = [0; DYADIC_WIDE_LIMBS];
+        let mut carry = 0u128;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let value = u128::from(self.0[i]) * u128::from(factor) + carry;
+            *slot = value as u64;
+            carry = value >> 64;
+        }
+        debug_assert_eq!(carry, 0);
+        Self(out)
+    }
+
+    fn is_zero(self) -> bool {
+        self.0.iter().all(|limb| *limb == 0)
+    }
+}
+
+impl PartialOrd for Dyadic1074 {
+    fn partial_cmp(&self, rhs: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(rhs))
+    }
+}
+
+impl Ord for Dyadic1074 {
+    fn cmp(&self, rhs: &Self) -> std::cmp::Ordering {
+        self.0.iter().rev().cmp(rhs.0.iter().rev())
+    }
+}
+
+impl PartialOrd for DyadicWide {
+    fn partial_cmp(&self, rhs: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(rhs))
+    }
+}
+
+impl Ord for DyadicWide {
+    fn cmp(&self, rhs: &Self) -> std::cmp::Ordering {
+        self.0.iter().rev().cmp(rhs.0.iter().rev())
+    }
+}
+
+fn add_shifted_u64<const N: usize>(out: &mut [u64; N], value: u64, shift: usize) {
+    if value == 0 {
+        return;
+    }
+    let limb = shift / 64;
+    let bit = shift % 64;
+    debug_assert!(limb < N);
+    let shifted = u128::from(value) << bit;
+    let mut carry = shifted;
+    let mut index = limb;
+    while carry != 0 {
+        debug_assert!(index < N);
+        let value = u128::from(out[index]) + (carry as u64 as u128);
+        out[index] = value as u64;
+        carry = (carry >> 64) + (value >> 64);
+        index += 1;
+    }
+}
+
+fn vote_outcome_exact(stakes: [DyadicWide; 2], yes: [bool; 2]) -> bool {
+    let (a, b) = (stakes[0], stakes[1]);
+    let attendance = a.add(b);
+    let mut support = DyadicWide::zero();
+    if yes[0] {
+        support = support.add(a);
+    }
+    if yes[1] {
+        support = support.add(b);
+    }
+    !attendance.is_zero() && support.mul_small(3) >= attendance.mul_small(2)
+}
+
+fn exact_two_thirds(support: f64, attendance: f64) -> bool {
+    let (Some(support), Some(attendance)) = (dyadic_finite(support), dyadic_finite(attendance))
+    else {
+        return false;
+    };
+    if attendance.mantissa == 0 {
+        return false;
+    }
+    let common_shift = support.shift.max(attendance.shift);
+    let left = scaled_parts(support, 3, common_shift);
+    let right = scaled_parts(attendance, 2, common_shift);
+    left >= right
+}
+
+fn scaled_parts(parts: DyadicParts, factor: u64, common_shift: i32) -> DyadicWide {
+    let mut out = [0; DYADIC_WIDE_LIMBS];
+    let value = parts
+        .mantissa
+        .checked_mul(factor)
+        .expect("small IEEE dyadic vote factor cannot overflow");
+    let shift = usize::try_from(common_shift - parts.shift)
+        .expect("dyadic comparison aligns to the largest denominator");
+    add_shifted_u64(&mut out, value, shift);
+    DyadicWide(out)
+}
+
+/// Decompose a finite IEEE-754 value in `[0, 1]` into an exact dyadic
+/// numerator/denominator.  The denominator is always a power of two, so all
+/// governance comparisons remain integer comparisons at the binary boundary.
+fn dyadic_stake(x: f64) -> Option<Dyadic1074> {
+    if !x.is_finite() || !(0.0..=1.0).contains(&x) {
+        return None;
+    }
+    Dyadic1074::from_parts(dyadic_finite(x)?)
+}
+
+fn dyadic_finite(x: f64) -> Option<DyadicParts> {
+    if !x.is_finite() || x < 0.0 {
+        return None;
+    }
+    if x == 0.0 {
+        return Some(DyadicParts {
+            mantissa: 0,
+            shift: 0,
+        });
+    }
+    let bits = x.to_bits();
+    let fraction = bits & ((1u64 << 52) - 1);
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    let (mantissa, shift) = if exponent == 0 {
+        (fraction, 1074i32)
+    } else {
+        (fraction | (1u64 << 52), 1075 - exponent)
+    };
+    Some(DyadicParts { mantissa, shift })
+}
+
+fn dyadic_attendance_within_issued(a: f64, b: f64) -> Result<bool, CbPricingError> {
+    let Some(da) = dyadic_stake(a) else {
+        return Err(invalid(
+            "invalid shareholder attendance/CB ownership fractions",
+        ));
+    };
+    let Some(db) = dyadic_stake(b) else {
+        return Err(invalid(
+            "invalid shareholder attendance/CB ownership fractions",
+        ));
+    };
+    let sum = Dyadic1074::add(da, db);
+    // Keep the Knuth/Møller check as an inexpensive guard against an IEEE
+    // rounded sum crossing the issued-share boundary.  The dyadic comparison
+    // below remains authoritative at exact equality.
+    let (s, err) = two_sum(a, b);
+    Ok(!(s > 1.0 || (s == 1.0 && err > 0.0)) && sum <= Dyadic1074::one())
+}
+
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bb = s - a;
+    let err = (a - (s - bb)) + (b - bb);
+    (s, err)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1292,10 +1597,11 @@ impl<'a> Game<'a> {
     #[allow(clippy::result_large_err)]
     fn vote(&mut self, rejected: Outcome, approved: Outcome) -> Result<Outcome, EvaluationError> {
         let stakes = self.config.shareholders.eligible_stakes()?;
+        let exact_stakes = self.config.shareholders.eligible_dyadic_stakes()?;
         // Non-recused voters hold only existing equity; equal per-share preferences.
         let gain = approved.shareholder - rejected.shareholder;
         let yes = [gain > 0.0; 2];
-        let passes = vote_outcome(stakes, yes);
+        let passes = vote_outcome_exact(exact_stakes, yes);
         let selected = if passes { approved } else { rejected };
         for voter in 0..2 {
             if stakes[voter] == 0.0 {
@@ -1303,7 +1609,7 @@ impl<'a> Game<'a> {
             }
             let mut alternative = yes;
             alternative[voter] = !alternative[voter];
-            let deviation = if vote_outcome(stakes, alternative) {
+            let deviation = if vote_outcome_exact(exact_stakes, alternative) {
                 approved
             } else {
                 rejected
@@ -6126,7 +6432,7 @@ impl CoupledGame<'_> {
                 }
             }
         }
-        if attendance > 0.0 && support >= attendance * (2.0 / 3.0) {
+        if attendance > 0.0 && exact_two_thirds(support, attendance) {
             let mut yes = yes;
             yes.probabilities[2] = 1.0;
             Ok(yes)
@@ -6975,6 +7281,21 @@ pub fn advance_cb_institutional_lending_state(
 ) -> Result<CbInstitutionalLendingTransition, CbPricingError> {
     lending_nominal_ratio(contract)?;
     lending_validate(input)?;
+    let downward_reset_active = !contract.spec.spec.resets.is_empty()
+        || input.pending_reset.is_some()
+        || matches!(
+            &action.board,
+            CbLendingBoardAction::Reset { .. }
+                | CbLendingBoardAction::ProposeResetToShareholders { .. }
+        );
+    if downward_reset_active
+        && !terms.recuse_bondholders
+        && (input.active_bonds > 0 || input.external_bonds > 0)
+    {
+        return Err(invalid(
+            "downward reset requires mandatory record-date CB-holder recusal",
+        ));
+    }
     let date = node.date;
     if !contract.calendar.is_business_day(date)?
         || input.last_session.is_some_and(|d| d >= date)
@@ -10976,6 +11297,25 @@ pub fn advance_cb_multi_block_lending_state(
 ) -> Result<CbMultiBlockLendingTransition, CbPricingError> {
     lending_nominal_ratio(contract)?;
     cb10_validate(input)?;
+    let downward_reset_active = !contract.spec.spec.resets.is_empty()
+        || input.legal.pending_meeting.is_some()
+        || !config.legal.reset_meeting_schedules.is_empty()
+        || ordered_actions.iter().any(|a| {
+            matches!(
+                a,
+                CbMultiBlockLendingAction::Board(
+                    CbInstitutionalBoardAction::ProposeFixedReset { .. }
+                )
+            )
+        });
+    if downward_reset_active
+        && !config.lending.recuse_bondholders
+        && (input.issuer.external_bonds > 0 || input.holders.iter().any(|h| h.active_bonds > 0))
+    {
+        return Err(invalid(
+            "downward reset requires mandatory record-date CB-holder recusal",
+        ));
+    }
     let date = node.execution.date;
     if !input.issuer.defaulted
         && date > lending_maturity(contract)?.0
@@ -12458,16 +12798,16 @@ pub struct DecisionKeyV11 {
     pub stage: usize,
     pub actor: ActorIdV11,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExactProfileV11 {
     pub choices: BTreeMap<DecisionKeyV11, String>,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CertificateScopeV11 {
     Root,
     RootAndEveryFeasibleSubgame,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExactVerifyConfigV11 {
     pub scope: CertificateScopeV11,
     pub epsilon_fen: ExactRatio,
@@ -12475,7 +12815,7 @@ pub struct ExactVerifyConfigV11 {
     pub max_action_evaluations: usize,
     pub max_depth: usize,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExactCoverageV11 {
     Complete,
     Incomplete {
@@ -12483,7 +12823,7 @@ pub enum ExactCoverageV11 {
         first_uncovered: HistoryV11,
     },
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExactDeviationV11 {
     pub actor: ActorIdV11,
     pub incumbent_root_fen: ExactValueV11,
@@ -12493,7 +12833,7 @@ pub struct ExactDeviationV11 {
     pub witness_start: HistoryV11,
     pub changed_strategy: ExactProfileV11,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExactCertificateV11 {
     pub coverage: ExactCoverageV11,
     pub scope: CertificateScopeV11,
@@ -12509,7 +12849,7 @@ pub struct ExactGameResultV11 {
     pub explored_histories: usize,
     pub certificate: Option<ExactCertificateV11>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExactEdgeV11 {
     pub child: usize,
     pub probability: ExactRatio,
@@ -14643,3 +14983,6 @@ pub use mna_compensation_v13::*;
 
 pub mod ah_connect_v14;
 pub use ah_connect_v14::*;
+
+pub mod buyback_capital_reduction_v15;
+pub use buyback_capital_reduction_v15::*;

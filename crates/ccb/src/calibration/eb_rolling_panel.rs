@@ -14,7 +14,8 @@ use crate::pide::{
     EbRollingPledgePideConfig, EbRollingPledgeRiskParameter, EbRollingPledgeTangentRequest,
     EbTwoNameAnchor, EbTwoNameDeliveryPolicy, EbTwoNameJumpModel, EbTwoNamePideConfig,
     EbTwoNameRiskParameter, EbTwoNameTangentRequest,
-    price_eb_rolling_window_pledge_delivery_with_tangents, price_eb_two_name_anchor_with_tangents,
+    price_eb_rolling_window_pledge_delivery_with_tangents, price_eb_two_name_anchor_with_work,
+    with_pide_work,
 };
 use crate::resolve::ResolvedConvertibleBond;
 
@@ -125,6 +126,25 @@ pub struct EbRollingPanelQuoteRisk {
     pub singular_values: Vec<f64>,
     pub effective_rank: usize,
     pub relative_backward_residual: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CheckedEbRollingPanelRiskConfig {
+    pub max_condition: f64,
+    pub singular_absolute_tolerance: f64,
+    pub singular_relative_tolerance: f64,
+    pub inverse_backward_tolerance: f64,
+}
+
+impl Default for CheckedEbRollingPanelRiskConfig {
+    fn default() -> Self {
+        Self {
+            max_condition: 1.0e12,
+            singular_absolute_tolerance: 1.0e-12,
+            singular_relative_tolerance: 1.0e-10,
+            inverse_backward_tolerance: 1.0e-9,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -379,10 +399,12 @@ fn shift_market(
             }
         }
         P::Carry => {
-            if let Some(curve) = market.borrow_curve.as_mut() {
-                for value in &mut curve.values {
-                    *value += shift;
-                }
+            let curve = market
+                .borrow_curve
+                .as_mut()
+                .ok_or_else(|| invalid("carry loading requires a borrow curve"))?;
+            for value in &mut curve.values {
+                *value += shift;
             }
         }
         P::IssuerIntensityPillar(k) => {
@@ -500,31 +522,36 @@ fn apply_coordinates(
             EbRollingPanelParameter::Primitive(
                 EbRollingPledgeRiskParameter::OwnerThresholdMultiplier(i),
             ) => {
-                let mut seen = 0;
-                for call in &mut contract.spec.spec.issuer_calls {
-                    if let Some(trigger) = call.trigger.as_mut() {
-                        if seen == i {
-                            trigger.threshold += shift;
-                        }
-                        seen += 1;
-                    }
+                let owner = crate::resolve::clause_owner_for_trigger_slot(&contract, i)?;
+                let current = match owner {
+                    crate::resolve::ClauseOwner::Call(index) => contract
+                        .spec
+                        .spec
+                        .issuer_calls
+                        .get(index)
+                        .and_then(|call| call.trigger)
+                        .map(|trigger| trigger.threshold),
+                    crate::resolve::ClauseOwner::Put(index) => contract
+                        .spec
+                        .spec
+                        .holder_puts
+                        .get(index)
+                        .and_then(|put| put.trigger)
+                        .map(|trigger| trigger.threshold),
+                    crate::resolve::ClauseOwner::Reset(index) => contract
+                        .spec
+                        .spec
+                        .resets
+                        .get(index)
+                        .and_then(|reset| reset.trigger)
+                        .map(|trigger| trigger.threshold),
                 }
-                for put in &mut contract.spec.spec.holder_puts {
-                    if let Some(trigger) = put.trigger.as_mut() {
-                        if seen == i {
-                            trigger.threshold += shift;
-                        }
-                        seen += 1;
-                    }
-                }
-                for reset in &mut contract.spec.spec.resets {
-                    if let Some(trigger) = reset.trigger.as_mut() {
-                        if seen == i {
-                            trigger.threshold += shift;
-                        }
-                        seen += 1;
-                    }
-                }
+                .ok_or_else(|| invalid("owner threshold slot is not triggered"))?;
+                crate::resolve::override_clause_owner_threshold(
+                    &mut contract,
+                    owner,
+                    current + shift,
+                )?;
             }
             EbRollingPanelParameter::Primitive(EbRollingPledgeRiskParameter::Market(p)) => {
                 shift_market(&mut market, &mut model, &mut delivery, p, shift)?;
@@ -659,12 +686,10 @@ fn evaluate_row(
                     }
                 }
             }
-            let status = report
-                .sensitivities
-                .iter()
-                .map(|s| s.status)
-                .find(|s| *s != DeliveryDerivativeStatus::SmoothBranch)
-                .unwrap_or(DeliveryDerivativeStatus::SmoothBranch);
+            let status = report.sensitivities.iter().fold(
+                DeliveryDerivativeStatus::SmoothBranch,
+                |status, sensitivity| merge_delivery_status(status, sensitivity.status),
+            );
             (report.dirty_value, report.cash_component, status)
         }
         EbRollingPanelInstrument::Anchor(anchor) => {
@@ -676,7 +701,7 @@ fn evaluate_row(
                     }
                 }
             }
-            let report = price_eb_two_name_anchor_with_tangents(
+            let report = price_eb_two_name_anchor_with_work(
                 &market,
                 &model,
                 anchor,
@@ -695,12 +720,10 @@ fn evaluate_row(
                     }
                 }
             }
-            let status = report
-                .sensitivities
-                .iter()
-                .map(|s| s.status)
-                .find(|s| *s != DeliveryDerivativeStatus::SmoothBranch)
-                .unwrap_or(DeliveryDerivativeStatus::SmoothBranch);
+            let status = report.sensitivities.iter().fold(
+                DeliveryDerivativeStatus::SmoothBranch,
+                |status, sensitivity| merge_delivery_status(status, sensitivity.status),
+            );
             (report.dirty_value, report.cash_component, status)
         }
     };
@@ -714,9 +737,37 @@ fn oas_value_and_slope(row: &EbRollingPanelRow<'_>, dirty: f64) -> Result<(f64, 
     let EbRollingPanelInstrument::Bond(claim) = row.instrument else {
         return Err(invalid("rolling OAS is only defined for bond rows"));
     };
-    let eval = |shift: f64| -> Result<(f64, f64), CcbError> {
+    let primal = |shift: f64| -> Result<f64, CcbError> {
         let mut spreads = reference.spreads;
         spreads.liquidity_oas += shift;
+        let report = price_eb_rolling_window_pledge_delivery_with_tangents(
+            row.contract,
+            reference.market,
+            reference.model,
+            claim,
+            reference.delivery,
+            reference.collateral,
+            reference.future_sessions,
+            reference.clauses,
+            spreads,
+            row.numerics,
+            &EbRollingPledgeTangentRequest { parameters: &[] },
+        )?;
+        Ok(report.dirty_value - dirty)
+    };
+    let (lo, hi) = reference.bracket;
+    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+        return Err(invalid("invalid rolling OAS bracket"));
+    }
+    let flo = primal(lo)?;
+    let fhi = primal(hi)?;
+    if !flo.is_finite() || !fhi.is_finite() {
+        return Err(invalid("rolling OAS quote outside reference bracket"));
+    }
+    if flo == 0.0 {
+        let root = lo;
+        let mut spreads = reference.spreads;
+        spreads.liquidity_oas += root;
         let report = price_eb_rolling_window_pledge_delivery_with_tangents(
             row.contract,
             reference.market,
@@ -739,31 +790,65 @@ fn oas_value_and_slope(row: &EbRollingPanelRow<'_>, dirty: f64) -> Result<(f64, 
             .first()
             .and_then(|s| s.price)
             .ok_or_else(|| invalid("rolling OAS reference tangent unavailable"))?;
-        Ok((report.dirty_value - dirty, slope))
-    };
-    let (lo, hi) = reference.bracket;
-    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
-        return Err(invalid("invalid rolling OAS bracket"));
-    }
-    let flo = eval(lo)?.0;
-    let fhi = eval(hi)?.0;
-    if !flo.is_finite() || !fhi.is_finite() {
-        return Err(invalid("rolling OAS quote outside reference bracket"));
-    }
-    if flo == 0.0 {
-        let slope = eval(lo)?.1;
-        return Ok((lo, slope));
+        return Ok((root, slope));
     }
     if fhi == 0.0 {
-        let slope = eval(hi)?.1;
-        return Ok((hi, slope));
+        let root = hi;
+        let mut spreads = reference.spreads;
+        spreads.liquidity_oas += root;
+        let report = price_eb_rolling_window_pledge_delivery_with_tangents(
+            row.contract,
+            reference.market,
+            reference.model,
+            claim,
+            reference.delivery,
+            reference.collateral,
+            reference.future_sessions,
+            reference.clauses,
+            spreads,
+            row.numerics,
+            &EbRollingPledgeTangentRequest {
+                parameters: &[EbRollingPledgeRiskParameter::Market(
+                    EbTwoNameRiskParameter::LiquidityOas,
+                )],
+            },
+        )?;
+        let slope = report
+            .sensitivities
+            .first()
+            .and_then(|s| s.price)
+            .ok_or_else(|| invalid("rolling OAS reference tangent unavailable"))?;
+        return Ok((root, slope));
     }
     if flo.signum() == fhi.signum() {
         return Err(invalid("rolling OAS quote outside reference bracket"));
     }
-    let oas = brent_solve(|z| eval(z).map_or(f64::NAN, |(f, _)| f), lo, hi, 1e-12, 128)
+    let oas = brent_solve(|z| primal(z).unwrap_or(f64::NAN), lo, hi, 1e-12, 128)
         .map_err(|_| invalid("rolling OAS inversion"))?;
-    let slope = eval(oas)?.1;
+    let mut spreads = reference.spreads;
+    spreads.liquidity_oas += oas;
+    let report = price_eb_rolling_window_pledge_delivery_with_tangents(
+        row.contract,
+        reference.market,
+        reference.model,
+        claim,
+        reference.delivery,
+        reference.collateral,
+        reference.future_sessions,
+        reference.clauses,
+        spreads,
+        row.numerics,
+        &EbRollingPledgeTangentRequest {
+            parameters: &[EbRollingPledgeRiskParameter::Market(
+                EbTwoNameRiskParameter::LiquidityOas,
+            )],
+        },
+    )?;
+    let slope = report
+        .sensitivities
+        .first()
+        .and_then(|s| s.price)
+        .ok_or_else(|| invalid("rolling OAS reference tangent unavailable"))?;
     if !slope.is_finite() || slope.abs() < 1e-14 {
         return Err(invalid("singular rolling OAS reference"));
     }
@@ -831,12 +916,88 @@ pub fn prepare_eb_rolling_panel<'a>(
             if loading.column >= config.solver.bounds.len() || !loading.coefficient.is_finite() {
                 return Err(invalid("rolling panel loading outside solver coordinates"));
             }
+            if matches!(
+                loading.parameter,
+                EbRollingPanelParameter::Primitive(EbRollingPledgeRiskParameter::Market(
+                    EbTwoNameRiskParameter::Carry
+                ))
+            ) && row.market.borrow_curve.is_none()
+            {
+                return Err(invalid("carry loading requires a borrow curve"));
+            }
+        }
+        // Every marked intensity is affine in the panel coordinates.  The
+        // extrema of an affine function over a coordinate box occur at a
+        // corner, so checking these three minima is an exact feasibility test
+        // for the fixed-marginal (i -= s, u -= s, c += s) direction.
+        let pillars = row
+            .model
+            .intensities
+            .issuer_only
+            .len()
+            .min(row.model.intensities.underlying_only.len())
+            .min(row.model.intensities.common.len());
+        for pillar in 0..pillars {
+            let mut common = Vec::new();
+            for loading in row.loadings {
+                if matches!(
+                    loading.parameter,
+                    EbRollingPanelParameter::CommonHazardAtFixedMarginalsPillar(k) if k == pillar
+                ) {
+                    common.push((loading.column, loading.coefficient));
+                }
+            }
+            if common.is_empty() {
+                continue;
+            }
+            let minimum = |base: f64, sign: f64| {
+                base + common
+                    .iter()
+                    .map(|(column, coefficient)| {
+                        let (lo, hi) = config.solver.bounds[*column];
+                        sign * coefficient * if sign * coefficient >= 0.0 { lo } else { hi }
+                    })
+                    .sum::<f64>()
+            };
+            if !minimum(row.model.intensities.issuer_only[pillar], -1.0).is_finite()
+                || !minimum(row.model.intensities.underlying_only[pillar], -1.0).is_finite()
+                || !minimum(row.model.intensities.common[pillar], 1.0).is_finite()
+                || minimum(row.model.intensities.issuer_only[pillar], -1.0) < 0.0
+                || minimum(row.model.intensities.underlying_only[pillar], -1.0) < 0.0
+                || minimum(row.model.intensities.common[pillar], 1.0) < 0.0
+            {
+                return Err(invalid("fixed-marginal hazard box is infeasible"));
+            }
         }
     }
     Ok(PreparedEbRollingPanel { rows, config })
 }
 
 pub fn evaluate_eb_rolling_panel(
+    prepared: &PreparedEbRollingPanel<'_>,
+    physical_coordinates: &[f64],
+) -> Result<EbRollingPanelEvaluation, CcbError> {
+    evaluate_eb_rolling_panel_with_work(prepared, physical_coordinates, &mut [0, 0])
+}
+
+fn evaluate_eb_rolling_panel_with_work(
+    prepared: &PreparedEbRollingPanel<'_>,
+    physical_coordinates: &[f64],
+    work: &mut [usize; 2],
+) -> Result<EbRollingPanelEvaluation, CcbError> {
+    let mut counts = [work[0] as u64, work[1] as u64];
+    let result = with_pide_work(
+        &mut counts,
+        [usize::MAX as u64; 2],
+        prepared.config.max_total_work as u64,
+        "rolling panel work budget",
+        || evaluate_eb_rolling_panel_inner(prepared, physical_coordinates),
+    );
+    *work = [counts[0] as usize, counts[1] as usize];
+    result
+}
+
+fn evaluate_eb_rolling_panel_inner(
     prepared: &PreparedEbRollingPanel<'_>,
     physical_coordinates: &[f64],
 ) -> Result<EbRollingPanelEvaluation, CcbError> {
@@ -890,9 +1051,10 @@ pub fn evaluate_eb_rolling_panel(
 fn panel_evaluation(
     prepared: &PreparedEbRollingPanel<'_>,
     z: &[f64],
+    work: &mut [usize; 2],
 ) -> Result<DeliveryEvaluation, CcbError> {
     let (x, dx_dz) = transform_coordinates(prepared.config, z)?;
-    let mut e = evaluate_eb_rolling_panel(prepared, &x)?;
+    let mut e = evaluate_eb_rolling_panel_with_work(prepared, &x, work)?;
     for row in &mut e.quote_jacobian {
         for (j, derivative) in row.iter_mut().enumerate() {
             *derivative *= dx_dz[j];
@@ -934,8 +1096,27 @@ fn panel_evaluation(
                 .map(|(v, d)| weight.sqrt() * v * d / scale)
                 .collect(),
         );
-        out.objective += weight * 0.5 * residual * residual;
+        out.objective += weight * huber_loss(residual, cfg.huber_delta.unwrap_or(f64::INFINITY));
     }
+    out.objective = ordered_sum(
+        prepared
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let (target, weight, scale) = row.quote.data();
+                let residual = (out.quotes[i] - target) / scale;
+                weight * huber_loss(residual, cfg.huber_delta.unwrap_or(f64::INFINITY))
+            })
+            .chain((0..x.len()).map(|j| {
+                prior_loss(
+                    x[j],
+                    cfg.prior_center[j],
+                    cfg.prior_precision[j],
+                    cfg.scales[j],
+                )
+            })),
+    );
     Ok(out)
 }
 
@@ -945,8 +1126,20 @@ pub fn calibrate_eb_rolling_pledge_panel_joint(
     let cfg = prepared.config.solver.shared();
     let quotes: Vec<_> = prepared.rows.iter().map(|r| r.quote).collect();
     validate_delivery_fit_config(&quotes, &cfg)?;
-    let mut fit = bounded_delivery_fit(&quotes, &cfg, |x, _refine, _work| {
-        panel_evaluation(prepared, x)
+    let mut cumulative_work = [0, 0];
+    let mut fit = bounded_delivery_fit(&quotes, &cfg, |x, _refine, work| {
+        let before = cumulative_work;
+        let result = panel_evaluation(prepared, x, &mut cumulative_work);
+        // The shared solver reports validation separately, but it spends the
+        // same panel budget as the fit and its rejected trials.
+        for j in 0..2 {
+            work[j] = work[j]
+                .checked_add(cumulative_work[j] - before[j])
+                .ok_or_else(|| {
+                    CcbError::ResourceLimit("rolling panel work counter overflow".into())
+                })?;
+        }
+        result
     })?;
     // The nonlinear solver works in z-coordinates. Public reports and quote
     // risk are physical-coordinate quantities, so undo the exact chain rule
@@ -963,6 +1156,14 @@ pub fn calibrate_eb_rolling_pledge_panel_joint(
             *derivative /= dz[j];
         }
     }
+    let free_columns: Vec<usize> = prepared
+        .config
+        .solver
+        .bounds
+        .iter()
+        .enumerate()
+        .filter_map(|(j, (lower, upper))| (lower < upper).then_some(j))
+        .collect();
     let data: Vec<Vec<f64>> = fit
         .quote_jacobian
         .iter()
@@ -970,21 +1171,17 @@ pub fn calibrate_eb_rolling_pledge_panel_joint(
         .map(|(i, row)| {
             let (_, weight, scale) = prepared.rows[i].quote.data();
             let factor = weight.max(0.0).sqrt() / scale;
-            row.iter().map(|value| factor * value).collect()
+            free_columns.iter().map(|&j| factor * row[j]).collect()
         })
         .collect();
     let svd = DataSvd::new(&data);
     fit.data_singular_values = svd.singular_values().to_vec();
     fit.effective_rank = svd.rank(prepared.config.solver.rank_tolerance);
-    let free = prepared
-        .config
-        .solver
-        .bounds
-        .iter()
-        .filter(|(lower, upper)| lower < upper)
-        .count();
+    let free = free_columns.len();
     fit.identifiable = fit.effective_rank == free;
-    fit.condition_number = if fit.effective_rank == free {
+    fit.condition_number = if free == 0 {
+        1.0
+    } else if fit.effective_rank == free {
         let values = svd.singular_values();
         values.first().copied().unwrap_or(f64::INFINITY)
             / values.last().copied().unwrap_or(f64::INFINITY)
@@ -1011,13 +1208,31 @@ pub fn checked_eb_rolling_panel_quote_risk(
     let quotes: Vec<_> = prepared.rows.iter().map(|row| row.quote).collect();
     let weights: Vec<f64> = quotes.iter().map(|quote| quote.data().1).collect();
     let scales: Vec<f64> = quotes.iter().map(|quote| quote.data().2).collect();
+    let free: Vec<usize> = prepared
+        .config
+        .solver
+        .bounds
+        .iter()
+        .enumerate()
+        .filter_map(|(j, (lower, upper))| (lower < upper).then_some(j))
+        .collect();
+    if free.is_empty() {
+        return Ok(EbRollingPanelQuoteRisk {
+            method,
+            status: EbRollingPanelRiskStatus::Available,
+            by_quote: None,
+            singular_values: Vec::new(),
+            effective_rank: 0,
+            relative_backward_residual: 0.0,
+        });
+    }
     let data: Vec<Vec<f64>> = fit
         .quote_jacobian
         .iter()
         .enumerate()
         .map(|(i, row)| {
             let factor = weights[i].max(0.0).sqrt() / scales[i];
-            row.iter().map(|value| factor * value).collect()
+            free.iter().map(|&j| factor * row[j]).collect()
         })
         .collect();
     let svd = DataSvd::new(&data);
@@ -1032,10 +1247,10 @@ pub fn checked_eb_rolling_panel_quote_risk(
     let mut status = if !fit.converged {
         EbRollingPanelRiskStatus::Nonconverged
     } else if max_quote_residual > prepared.config.quote_tolerance
-        || matches!(method, EbRollingPanelRiskMethod::ExactSquareIft) && m != n
+        || matches!(method, EbRollingPanelRiskMethod::ExactSquareIft) && m != free.len()
     {
         EbRollingPanelRiskStatus::NonexactResidual
-    } else if fit.active_bounds.iter().any(|hit| *hit) {
+    } else if free.iter().any(|&j| fit.active_bounds[j]) {
         EbRollingPanelRiskStatus::ActiveSetTransition
     } else if fit
         .branch_status
@@ -1043,7 +1258,7 @@ pub fn checked_eb_rolling_panel_quote_risk(
         .any(|branch| *branch != DeliveryDerivativeStatus::SmoothBranch)
     {
         EbRollingPanelRiskStatus::Nonsmooth
-    } else if effective_rank < n {
+    } else if effective_rank < free.len() {
         EbRollingPanelRiskStatus::RankDeficient
     } else if fit.prior_used || prepared.config.solver.huber_delta.is_some() {
         EbRollingPanelRiskStatus::PriorOrRobustLoss
@@ -1057,7 +1272,10 @@ pub fn checked_eb_rolling_panel_quote_risk(
                 let mut rhs = vec![0.0; m];
                 for (quote, output) in by_quote.iter_mut().enumerate() {
                     rhs[quote] = weights[quote].max(0.0).sqrt() / scales[quote];
-                    *output = svd.solve(&rhs, prepared.config.solver.rank_tolerance);
+                    let solved = svd.solve(&rhs, prepared.config.solver.rank_tolerance);
+                    for (k, &j) in free.iter().enumerate() {
+                        output[j] = solved[k];
+                    }
                     rhs[quote] = 0.0;
                 }
             }
@@ -1065,7 +1283,10 @@ pub fn checked_eb_rolling_panel_quote_risk(
                 for (quote, output) in by_quote.iter_mut().enumerate() {
                     let mut rhs = vec![0.0; m];
                     rhs[quote] = weights[quote].max(0.0).sqrt() / scales[quote];
-                    *output = svd.solve(&rhs, prepared.config.solver.rank_tolerance);
+                    let solved = svd.solve(&rhs, prepared.config.solver.rank_tolerance);
+                    for (k, &j) in free.iter().enumerate() {
+                        output[j] = solved[k];
+                    }
                 }
             }
             EbRollingPanelRiskMethod::FrozenWeightGaussNewton { ridge } => {
@@ -1076,20 +1297,26 @@ pub fn checked_eb_rolling_panel_quote_risk(
                     for (quote, output) in by_quote.iter_mut().enumerate() {
                         let mut rhs = vec![0.0; m];
                         rhs[quote] = weights[quote].max(0.0).sqrt() / scales[quote];
-                        *output = svd.solve(&rhs, prepared.config.solver.rank_tolerance);
+                        let solved = svd.solve(&rhs, prepared.config.solver.rank_tolerance);
+                        for (k, &j) in free.iter().enumerate() {
+                            output[j] = solved[k];
+                        }
                     }
                 } else {
                     let mut augmented = data.clone();
-                    for j in 0..n {
-                        let mut row = vec![0.0; n];
-                        row[j] = ridge.sqrt();
+                    for _ in 0..free.len() {
+                        let mut row = vec![0.0; free.len()];
+                        row[augmented.len() - data.len()] = ridge.sqrt();
                         augmented.push(row);
                     }
                     let ridge_svd = DataSvd::new(&augmented);
                     for (quote, output) in by_quote.iter_mut().enumerate() {
-                        let mut rhs = vec![0.0; m + n];
+                        let mut rhs = vec![0.0; m + free.len()];
                         rhs[quote] = weights[quote].max(0.0).sqrt() / scales[quote];
-                        *output = ridge_svd.solve(&rhs, prepared.config.solver.rank_tolerance);
+                        let solved = ridge_svd.solve(&rhs, prepared.config.solver.rank_tolerance);
+                        for (k, &j) in free.iter().enumerate() {
+                            output[j] = solved[k];
+                        }
                     }
                 }
             }
@@ -1126,7 +1353,7 @@ pub fn checked_eb_rolling_panel_quote_risk(
                 })
                 .fold(0.0_f64, |a, b| a.max(b.abs()));
             relative_backward_residual = relative_backward_residual.max(normal);
-            if m == n && matches!(method, EbRollingPanelRiskMethod::ExactSquareIft) {
+            if m == free.len() && matches!(method, EbRollingPanelRiskMethod::ExactSquareIft) {
                 relative_backward_residual = relative_backward_residual.max(
                     fit.quote_jacobian
                         .iter()
@@ -1168,8 +1395,72 @@ pub fn checked_eb_rolling_panel_quote_risk(
     })
 }
 
+pub fn checked_eb_rolling_panel_quote_risk_with_config(
+    prepared: &PreparedEbRollingPanel<'_>,
+    fit: &CbDeliveryCalibrationReport,
+    config: CheckedEbRollingPanelRiskConfig,
+) -> Result<EbRollingPanelQuoteRisk, CcbError> {
+    if !config.max_condition.is_finite()
+        || config.max_condition <= 0.0
+        || !config.singular_absolute_tolerance.is_finite()
+        || config.singular_absolute_tolerance < 0.0
+        || !config.singular_relative_tolerance.is_finite()
+        || config.singular_relative_tolerance < 0.0
+        || !config.inverse_backward_tolerance.is_finite()
+        || config.inverse_backward_tolerance <= 0.0
+    {
+        return Err(invalid("invalid checked rolling panel risk tolerances"));
+    }
+    let mut risk = checked_eb_rolling_panel_quote_risk(prepared, fit)?;
+    let free: Vec<usize> = prepared
+        .config
+        .solver
+        .bounds
+        .iter()
+        .enumerate()
+        .filter_map(|(j, (lower, upper))| (lower < upper).then_some(j))
+        .collect();
+    if free.is_empty() {
+        return Ok(risk);
+    }
+    let matrix: Vec<Vec<f64>> = fit
+        .quote_jacobian
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let (_, weight, scale) = prepared.rows[i].quote.data();
+            free.iter()
+                .map(|&j| weight.max(0.0).sqrt() * row[j] / scale)
+                .collect()
+        })
+        .collect();
+    let svd = DataSvd::new(&matrix);
+    let values = svd.singular_values();
+    let sigma_max = values.first().copied().unwrap_or(0.0);
+    let sigma_min = values.last().copied().unwrap_or(0.0);
+    let condition = if sigma_min > 0.0 {
+        sigma_max / sigma_min
+    } else {
+        f64::INFINITY
+    };
+    if svd.rank(prepared.config.solver.rank_tolerance) != free.len()
+        || sigma_min
+            < config.singular_absolute_tolerance + config.singular_relative_tolerance * sigma_max
+        || !condition.is_finite()
+        || condition > config.max_condition
+        || risk.relative_backward_residual > config.inverse_backward_tolerance
+    {
+        risk.status = EbRollingPanelRiskStatus::RankDeficient;
+        risk.by_quote = None;
+    }
+    Ok(risk)
+}
+
 fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
+    if !s.is_finite() || !a.is_finite() || !b.is_finite() {
+        return (s, 0.0);
+    }
     let a_prime = s - b;
     let b_prime = s - a_prime;
     (s, (a - a_prime) + (b - b_prime))
@@ -1177,6 +1468,9 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
 
 fn two_diff(a: f64, b: f64) -> EbRollingPanelTwofold {
     let hi = a - b;
+    if !hi.is_finite() || !a.is_finite() || !b.is_finite() {
+        return EbRollingPanelTwofold { hi, lo: 0.0 };
+    }
     let a_prime = hi + b;
     let b_prime = a_prime - hi;
     EbRollingPanelTwofold {
@@ -1191,7 +1485,9 @@ fn sum_twofolds(wedges: &[EbRollingPanelTwofold; 6]) -> EbRollingPanelTwofold {
     for wedge in wedges {
         let (next_hi, err) = two_sum(hi, wedge.hi);
         hi = next_hi;
-        lo += err + wedge.lo;
+        let (next_lo, compensation) = two_sum(lo, err);
+        let (next_lo, compensation2) = two_sum(next_lo, wedge.lo);
+        lo = next_lo + compensation + compensation2;
     }
     EbRollingPanelTwofold { hi, lo }
 }
@@ -1526,4 +1822,184 @@ pub fn attribute_eb_rolling_pledge_panel_basis(
         calibration: fit,
         live_bond_attribution: attribution,
     })
+}
+
+#[cfg(test)]
+mod work_tests {
+    use super::*;
+    use crate::*;
+
+    #[test]
+    fn rejected_trials_and_failed_oas_retain_panel_work() {
+        let (contract, market, model, mut delivery, frozen) =
+            crate::pide::panel_work_tests::eb_fixture();
+        delivery.issuer_default =
+            EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { recovery: 0.0 };
+        let collateral = EbRollingCollateralTerms {
+            share_levels: &[1.0],
+            initial_level: 0,
+            observation_dates: &[],
+            maintenance_rule: TriggerRule {
+                threshold: 0.8,
+                window_days: 1,
+                required_days: 1,
+                direction: TriggerDirection::AtMost,
+                missing_policy: MissingObservationPolicy::Skip,
+            },
+            initial_maintenance_history: None,
+            restore_coverage: 1.0,
+            liquidation_haircut: 0.1,
+            pending_segregated_fraction: 0.2,
+            pending_unsecured_recovery: 0.3,
+            pending_fixed_cash_recovery: 0.4,
+        };
+        let numerics = EbRollingPledgePideConfig {
+            rolling: CbRollingDeliveryPideConfig {
+                pide: JumpAfvPideConfig {
+                    afv: AfvPdeConfig {
+                        spot_nodes: 3,
+                        time_steps: 1,
+                        smoothing_width: 0.0,
+                        future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                positive_spot_bounds: (1.0, 200.0),
+                volatility_cap: 0.5,
+                subgrid: CbRollingSubgrid::CellAverage,
+            },
+            poisson_tail_tolerance: 1e-8,
+            max_uniformization_terms: 64,
+            max_collateral_states: 2,
+        };
+        let clauses = DeliveryClauseConfig::default();
+        let spreads = DeliverySpreads {
+            include_pending_share_oas: true,
+            ..Default::default()
+        };
+        let loadings = [EbRollingPanelLoading {
+            column: 0,
+            parameter: EbRollingPanelParameter::Primitive(EbRollingPledgeRiskParameter::Market(
+                EbTwoNameRiskParameter::LiquidityOas,
+            )),
+            coefficient: 1.0,
+        }];
+        let mut rows = [EbRollingPanelRow {
+            row_id: "rejected-work",
+            contract: &contract,
+            market: &market,
+            model: &model,
+            delivery: &delivery,
+            collateral: &collateral,
+            clauses: &clauses,
+            future_sessions: &[],
+            spreads,
+            numerics: &numerics,
+            instrument: EbRollingPanelInstrument::Bond(EbRollingPledgeClaim::FrozenDelivery {
+                delivery: &frozen,
+                state: EbNameState::BothAlive,
+                segregated_shares_at_election: 0.2,
+            }),
+            quote: DeliveryFitQuote::CashPerPosition {
+                target: 0.0,
+                weight: 1.0,
+                scale: 1.0,
+            },
+            loadings: &loadings,
+            oas_reference: None,
+        }];
+        let mut config = EbRollingPanelFitConfig {
+            solver: CbHybridDeliveryCalibrationConfig {
+                initial_shifts: vec![-2.0],
+                bounds: vec![(-2.0, 2.0)],
+                initial_damping: 1e-12,
+                max_iterations: 1,
+                ..Default::default()
+            },
+            transforms: vec![EbRollingPanelTransform::LogAbove { floor: 0.0 }],
+            quote_risk_method: EbRollingPanelRiskMethod::ExactSquareIft,
+            quote_tolerance: 1e-8,
+            inverse_backward_tolerance: 1e-8,
+            max_rows: 1,
+            max_total_work: 10_000,
+        };
+        let panel = prepare_eb_rolling_panel(&rows, &config).unwrap();
+        let target = evaluate_eb_rolling_panel(&panel, &[1.0])
+            .unwrap()
+            .native_quotes[0];
+        rows[0].quote = DeliveryFitQuote::CashPerPosition {
+            target,
+            weight: 1.0,
+            scale: 1.0,
+        };
+        let panel = prepare_eb_rolling_panel(&rows, &config).unwrap();
+        let mut initial_work = [0, 0];
+        let initial = panel_evaluation(&panel, &[-2.0], &mut initial_work).unwrap();
+        let mut rejected_work = [0, 0];
+        let rejected = panel_evaluation(&panel, &[2.0], &mut rejected_work).unwrap();
+        assert!(rejected.objective > initial.objective);
+        assert_eq!(initial_work, rejected_work);
+        assert!(initial_work[0] > 0 && initial_work[1] > 0);
+
+        // The first Newton trial overshoots; damping must spend more than one trial.
+        let fit = calibrate_eb_rolling_pledge_panel_joint(&panel).unwrap().fit;
+        assert_eq!(fit.iterations, 1);
+        assert!(fit.primal_rollbacks > 2 * initial_work[0]);
+        assert!(fit.transport_steps > 2 * initial_work[1]);
+        let total = fit.primal_rollbacks + fit.transport_steps;
+        config.max_total_work = total;
+        let panel = prepare_eb_rolling_panel(&rows, &config).unwrap();
+        let capped = calibrate_eb_rolling_pledge_panel_joint(&panel).unwrap().fit;
+        assert_eq!(capped.primal_rollbacks, fit.primal_rollbacks);
+        assert_eq!(capped.transport_steps, fit.transport_steps);
+        config.max_total_work = 2 * initial_work.iter().sum::<usize>();
+        let panel = prepare_eb_rolling_panel(&rows, &config).unwrap();
+        assert!(matches!(
+            calibrate_eb_rolling_pledge_panel_joint(&panel),
+            Err(CcbError::ResourceLimit(message)) if message == "rolling panel work budget"
+        ));
+
+        let reference = EbRollingPanelOasReference {
+            market: &market,
+            model: &model,
+            delivery: &delivery,
+            collateral: &collateral,
+            clauses: &clauses,
+            future_sessions: &[],
+            spreads,
+            bracket: (-0.01, 0.01),
+        };
+        rows[0].oas_reference = Some(&reference);
+        rows[0].quote = DeliveryFitQuote::Bond {
+            quote: CalibrationQuote {
+                target: 0.0,
+                bid: None,
+                ask: None,
+                weight: 1.0,
+                convention: QuoteConvention::Oas,
+                stale: false,
+                limit_hit: false,
+            },
+            scale: 1.0,
+        };
+        // Each failed bracket spends the row solve and both reference endpoints.
+        config.max_total_work = 6 * initial_work.iter().sum::<usize>();
+        let panel = prepare_eb_rolling_panel(&rows, &config).unwrap();
+        let mut work = [0, 0];
+        for attempts in 1..=2 {
+            assert!(matches!(
+                evaluate_eb_rolling_panel_with_work(&panel, &[0.1], &mut work),
+                Err(CcbError::InvalidInput(message))
+                    if message == "rolling OAS quote outside reference bracket"
+            ));
+            assert_eq!(work, initial_work.map(|n| 3 * attempts * n));
+        }
+        let spent = work;
+        assert!(matches!(
+            evaluate_eb_rolling_panel_with_work(&panel, &[0.1], &mut work),
+            Err(CcbError::ResourceLimit(message)) if message == "rolling panel work budget"
+        ));
+        assert_eq!(work, spent);
+    }
 }

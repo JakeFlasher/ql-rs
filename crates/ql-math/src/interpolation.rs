@@ -29,7 +29,7 @@ fn validate_nodes<T: Real>(x: &[f64], y: &[T]) -> Result<(), InterpolationError>
     if x.len() != y.len() {
         return Err(InterpolationError::LengthMismatch);
     }
-    if x.iter().any(|value| !value.is_finite()) || y.iter().any(|value| !value.val().is_finite()) {
+    if x.iter().any(|value| !value.is_finite()) || y.iter().any(|value| !value.all_lanes_finite()) {
         return Err(InterpolationError::NonFiniteNode);
     }
     if x.windows(2).any(|window| window[1] <= window[0]) {

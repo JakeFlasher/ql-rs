@@ -1174,16 +1174,17 @@ pub fn compute_chebyshev_dim_and_mva(
             rmin -= 1e-6;
             rmax += 1e-6;
         }
-        let interps = swaps
-            .iter()
-            .map(|s| {
-                ChebyshevInterpolant1D::from_fn(rmin, rmax, degree, |r| {
-                    swap_rate_sensitivity_fast(model, curve, s, times[k], r)
-                })
-            })
-            .collect::<Vec<_>>();
+        // The SIMM input is a single common pillar.  Interpolate the already
+        // netted sensitivity once rather than constructing one interpolant
+        // per swap and summing those evaluations on every path.
+        let interp = ChebyshevInterpolant1D::from_fn(rmin, rmax, degree, |r| {
+            swaps
+                .iter()
+                .map(|s| swap_rate_sensitivity_fast(model, curve, s, times[k], r))
+                .sum::<f64>()
+        });
         for p in 0..n_paths {
-            prof[k][p] = simm_from_iter(interps.iter().map(|it| it.eval_barycentric(states[k][p])));
+            prof[k][p] = simm_from_iter(std::iter::once(interp.eval_barycentric(states[k][p])));
         }
     }
     report_from_sens(times, curve, &prof, spread)

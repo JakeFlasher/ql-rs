@@ -219,7 +219,7 @@ pub fn evaluate_lopez_de_prado_deflated_sharpe_and_purged_cv<T: Real>(
     spec: &LopezDePradoDsrPurgedCvSpec<T>,
 ) -> LopezDePradoDsrPurgedCvReport<T> {
     let gamma_em = T::from_f64(std::f64::consts::EULER_GAMMA);
-    let e_val = T::one().exp();
+    let e_val = T::from_f64(std::f64::consts::E);
     let k_tr = spec.num_independent_trials_k.max_val(T::from_f64(2.0));
     let p1 = (T::one() - T::one() / k_tr).min_val(T::from_f64(0.9999));
     let p2 = (T::one() - T::one() / (k_tr * e_val)).min_val(T::from_f64(0.9999));
@@ -415,9 +415,16 @@ pub struct NeweyWestAndrewsHacVarianceReport<T: Real = f64> {
 }
 
 fn evaluate_newey_west_andrews_hac_variance_qs_kernel<T: Real>(x: T) -> T {
-    let x_pos = x.max_val(T::from_f64(1e-4));
-    let x2 = x_pos * x_pos;
-    (T::from_f64(3.0) / x2) * (x_pos.sin() / x_pos - x_pos.cos())
+    let x_pos = x.abs();
+    if x_pos.val() < 0.05 {
+        let x2 = x_pos * x_pos;
+        // 3/x² (sin(x)/x-cos(x)); keeping the even Taylor series avoids the
+        // catastrophic near-one subtraction in the QS bandwidth branch.
+        T::one() - x2 / 10.0 + x2 * x2 / 280.0 - x2 * x2 * x2 / 15120.0
+    } else {
+        let x2 = x_pos * x_pos;
+        (T::from_f64(3.0) / x2) * (x_pos.sin() / x_pos - x_pos.cos())
+    }
 }
 
 pub fn evaluate_newey_west_andrews_hac_variance<T: Real>(

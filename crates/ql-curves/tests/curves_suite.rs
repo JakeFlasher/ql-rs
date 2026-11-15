@@ -247,3 +247,125 @@ fn discount_curve_exposes_integration_knots() {
     let slice = DiscountCurveSlice::new(reference, &curve.times, &curve.discounts);
     assert_eq!(slice.integration_knots(), &[1.0, 3.0]);
 }
+
+mod analytic_gamma {
+    use super::*;
+    use nalgebra::DMatrix;
+    use ql_ad::{Dual2, TapeScope, TapeVar};
+    use std::cell::Cell;
+
+    fn price<T: Real>(p: &[T]) -> T {
+        (p[0] * p[1]).exp() * 0.25 + p[0] / p[2] + p[1].pow(p[2]) + (p[0] - p[2]).norm_cdf()
+    }
+
+    fn assert_jet<const N: usize>(actual: (f64, Vec<f64>, DMatrix<f64>), expected: Dual2<N>) {
+        let (value, gradient, gamma) = actual;
+        assert!((value - expected.val).abs() < 1e-13);
+        assert_eq!(gradient.len(), N);
+        assert_eq!(gamma.shape(), (N, N));
+        for (i, &g) in gradient.iter().enumerate() {
+            assert!((g - expected.d1[i]).abs() < 1e-13, "gradient[{i}]");
+            for (j, &h) in expected.d2[i].iter().enumerate() {
+                assert!(
+                    (gamma[(i, j)] - h).abs() < 1e-13,
+                    "gamma[{i}][{j}]: {} != {h}",
+                    gamma[(i, j)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quote_gamma_uses_one_unbumped_pricer_call_and_restores_outer_tape() {
+        let parameters = [0.8, 0.6, 1.1];
+        let jacobian = DMatrix::from_row_slice(3, 2, &[0.7, -0.2, 0.1, 0.6, -0.3, 0.4]);
+        let j_theta =
+            DMatrix::from_row_slice(3, 3, &[2.0, 0.3, 0.1, 0.1, 1.5, -0.2, 0.0, 0.4, 1.2]);
+        let j_q = -&j_theta * &jacobian;
+        let system = CalibratedCurveSystem::new(
+            parameters.to_vec(),
+            vec![0.01, 0.02],
+            j_theta,
+            j_q,
+            Vec::new(),
+        );
+        let seeded: Vec<Dual2<2>> = parameters
+            .iter()
+            .enumerate()
+            .map(|(i, &val)| Dual2 {
+                val,
+                d1: [jacobian[(i, 0)], jacobian[(i, 1)]],
+                d2: [[0.0; 2]; 2],
+            })
+            .collect();
+
+        let _outer = TapeScope::guard();
+        let outer_var = TapeScope::with_active(|t| t.input(2.0));
+        let calls = Cell::new(0);
+        let actual = system.value_par_dv01_and_gamma(|p| {
+            calls.set(calls.get() + 1);
+            assert_eq!(calls.get(), 1, "pricer was replayed");
+            assert!(TapeScope::with_active(|t| t.hessian_enabled()));
+            for (p, value) in p.iter().zip(parameters) {
+                assert_eq!(p.val, value, "pillar was bumped");
+            }
+            price(p)
+        });
+        assert_eq!(calls.get(), 1);
+        assert_jet(actual, price(&seeded));
+
+        assert_jet(
+            system.value_par_dv01_and_gamma(|_| TapeVar::from_f64(7.0)),
+            Dual2::<2>::from_value(7.0),
+        );
+        assert!(
+            std::panic::catch_unwind(|| {
+                system.value_par_dv01_and_gamma(|_| panic!("pricer failed"))
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.tape_id), outer_var.tape_id);
+        assert_eq!(
+            TapeScope::gradient_from(outer_var * outer_var).gradient(outer_var),
+            4.0
+        );
+    }
+
+    #[test]
+    fn calibrated_quote_gamma_matches_closed_form_dual2_bootstrap() {
+        let reference = Date::from_ymd(2025, 1, 1).unwrap();
+        for quotes in [[0.02, 0.03, 0.04], [0.0; 3]] {
+            let deposit = DepositInstrument::new(
+                reference,
+                reference.add_days(365),
+                quotes[0],
+                DayCounter::Act365Fixed,
+            );
+            let swaps = [2, 3].map(|years| OisSwapInstrument {
+                start: reference,
+                end: reference.add_days(365 * years),
+                fixed_rate: quotes[years as usize - 1],
+                frequency: Frequency::Annual,
+                day_counter: DayCounter::Act365Fixed,
+            });
+            let helpers: [&dyn SingleCurveHelper; 3] = [&deposit, &swaps[0], &swaps[1]];
+            let system =
+                CalibratedCurveSystem::from_single_curve_helpers(reference, &helpers).unwrap();
+            let q: [Dual2<3>; 3] = std::array::from_fn(|i| Dual2::variable(quotes[i], i));
+            let d0 = 1.0 / (q[0] + 1.0);
+            let d1 = (1.0 - q[1] * d0) / (q[1] + 1.0);
+            let d2 = (1.0 - q[2] * (d0 + d1)) / (q[2] + 1.0);
+            let discounts = [d0, d1, d2];
+            for nonlinear in [false, true] {
+                let calls = Cell::new(0);
+                let actual = system.value_par_dv01_and_gamma(|p| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(calls.get(), 1, "pricer was replayed");
+                    if nonlinear { price(p) } else { p[2] }
+                });
+                let expected = if nonlinear { price(&discounts) } else { d2 };
+                assert_jet(actual, expected);
+            }
+        }
+    }
+}

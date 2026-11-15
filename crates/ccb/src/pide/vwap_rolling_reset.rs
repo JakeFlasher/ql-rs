@@ -11,6 +11,13 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+// W15-K2 is deliberately kept as a sibling of this module.  `pide.rs`
+// already re-exports this file, so the sibling remains visible without
+// widening either of the crate-root module manifests.
+#[path = "w15_k2_limit_vwap.rs"]
+mod w15_k2_limit_vwap;
+pub use w15_k2_limit_vwap::*;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CbVwapRollingFixingAnchor {
     Article10ShareholdersMeeting { meeting_date: Date },
@@ -30,6 +37,7 @@ pub struct CbVwapRollingVolumeSlice {
     pub volume_rate: f64,
 }
 
+#[derive(Clone, Copy)]
 pub struct CbVwapRollingSession<'a> {
     pub date: Date,
     pub realized: Option<CbVwapRollingRealizedSession>,
@@ -62,6 +70,7 @@ pub enum CbVwapRollingResetApproval {
     ExogenousProbability { probability: f64 },
 }
 
+#[derive(Clone, Copy)]
 pub struct CbVwapRollingResetFixing<'a> {
     pub reset_index: usize,
     pub board_notice_date: Date,
@@ -154,9 +163,69 @@ struct PreparedFixing {
     historical_l: f64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct BoundResetFixing {
+    reset_index: usize,
+    board_notice_date: Date,
+    anchor: CbVwapRollingFixingAnchor,
+    effective_date: Date,
+    rebases: Vec<(Date, f64, f64, f64)>,
+    audited_bps: f64,
+    contractual_price_floor: f64,
+    candidate: CbVwapRollingResetCandidate,
+    rounding: CbVwapRollingResetRounding,
+    approval: CbVwapRollingResetApproval,
+}
+
+impl BoundResetFixing {
+    fn new(fixing: &CbVwapRollingResetFixing<'_>) -> Self {
+        Self {
+            reset_index: fixing.reset_index,
+            board_notice_date: fixing.board_notice_date,
+            anchor: fixing.anchor,
+            effective_date: fixing.effective_date,
+            rebases: fixing.rebases.iter().map(Self::rebase).collect(),
+            audited_bps: fixing.audited_bps,
+            contractual_price_floor: fixing.contractual_price_floor,
+            candidate: fixing.candidate,
+            rounding: fixing.rounding,
+            approval: fixing.approval,
+        }
+    }
+
+    fn rebase(rebase: &CbVwapRollingAffineRebase) -> (Date, f64, f64, f64) {
+        (
+            rebase.effective_date,
+            rebase.price_multiplier,
+            rebase.price_shift,
+            rebase.volume_multiplier,
+        )
+    }
+
+    fn matches(&self, fixing: &CbVwapRollingResetFixing<'_>) -> bool {
+        self.reset_index == fixing.reset_index
+            && self.board_notice_date == fixing.board_notice_date
+            && self.anchor == fixing.anchor
+            && self.effective_date == fixing.effective_date
+            && self
+                .rebases
+                .iter()
+                .copied()
+                .eq(fixing.rebases.iter().map(Self::rebase))
+            && self.audited_bps == fixing.audited_bps
+            && self.contractual_price_floor == fixing.contractual_price_floor
+            && self.candidate == fixing.candidate
+            && self.rounding == fixing.rounding
+            && self.approval == fixing.approval
+    }
+}
+
 pub struct PreparedCbVwapRollingReset {
     dates: Vec<Vec<Date>>,
     fixing_count: usize,
+    reset_rules: Vec<crate::contract::ResetRule>,
+    corporate_actions: Vec<CorporateAction>,
+    bound_fixings: Vec<BoundResetFixing>,
     numerics: CbVwapRollingResetNumerics,
     spots: Vec<f64>,
     fixings: Vec<PreparedFixing>,
@@ -247,6 +316,63 @@ fn validate_session(session: &CbVwapRollingSession<'_>) -> Result<(), CbPricingE
     Ok(())
 }
 
+fn joined_observation_status(
+    statuses: &[CbRollingObservationSession],
+    date: Date,
+) -> crate::state::ObservationStatus {
+    statuses
+        .iter()
+        .find(|session| session.date == date)
+        .map_or(crate::state::ObservationStatus::Traded, |session| {
+            session.status
+        })
+}
+
+fn validate_vwap_status_join(
+    contract: &ResolvedConvertibleBond,
+    sessions: &[CbRollingObservationSession],
+    fixing: &CbVwapRollingResetFixing<'_>,
+) -> Result<(), CbPricingError> {
+    for session in fixing.sessions {
+        let status = joined_observation_status(sessions, session.date);
+        if !matches!(
+            status,
+            crate::state::ObservationStatus::Suspended | crate::state::ObservationStatus::NoTrade
+        ) {
+            continue;
+        }
+        let positive_realized = session
+            .realized
+            .is_some_and(|realized| realized.traded_volume > 0.0 || realized.turnover_amount > 0.0);
+        let positive_future = session
+            .future_volume
+            .iter()
+            .any(|slice| slice.volume_rate * (slice.end_time - slice.start_time) > 0.0);
+        if positive_realized || positive_future {
+            return Err(invalid(format!(
+                "VWAP session {:?} supplies turnover while status is {:?}",
+                session.date, status
+            )));
+        }
+    }
+    if sessions
+        .iter()
+        .enumerate()
+        .any(|(i, session)| sessions[..i].iter().any(|old| old.date == session.date))
+    {
+        return Err(invalid("duplicate rolling-observation status date"));
+    }
+    // The rolling validator rejects pre-valuation status rows; retain that
+    // invariant here so a status cannot silently alter historical turnover.
+    if sessions
+        .iter()
+        .any(|session| session.date <= contract.valuation_date)
+    {
+        return Err(invalid("rolling-observation status must be future-dated"));
+    }
+    Ok(())
+}
+
 fn validate_nodes(nodes: &[f64], name: &str) -> Result<(), CbPricingError> {
     if nodes.len() < 2
         || nodes.iter().any(|x| !x.is_finite())
@@ -259,31 +385,160 @@ fn validate_nodes(nodes: &[f64], name: &str) -> Result<(), CbPricingError> {
     Ok(())
 }
 
-fn session_volume(session: &CbVwapRollingSession<'_>) -> f64 {
-    session
-        .future_volume
-        .iter()
-        .map(|s| s.volume_rate * (s.end_time - s.start_time))
-        .sum()
+fn session_volume(
+    session: &CbVwapRollingSession<'_>,
+    status: crate::state::ObservationStatus,
+) -> f64 {
+    if matches!(
+        status,
+        crate::state::ObservationStatus::Suspended | crate::state::ObservationStatus::NoTrade
+    ) {
+        0.0
+    } else {
+        session
+            .future_volume
+            .iter()
+            .map(|s| s.volume_rate * (s.end_time - s.start_time))
+            .sum()
+    }
 }
 
-/// Affine factors mapping a raw turnover/volume pair to terminal,
-/// fixing-restated coordinates.
-fn session_rebase_factors(
+/// Compose explicit VWAP rebases with the passive corporate-action maps that
+/// occurred after a session and before its fixing.  Reset/redemption actions
+/// are legal events, not passive market-coordinate transforms, and are
+/// intentionally excluded here.
+fn session_rebase_factors_with_actions(
+    contract: &ResolvedConvertibleBond,
     fixing: &CbVwapRollingResetFixing<'_>,
     session_date: Date,
 ) -> (f64, f64, f64) {
-    fixing
+    let mut transforms = fixing
         .rebases
         .iter()
-        .filter(|r| session_date < r.effective_date)
-        .fold((1.0, 0.0, 1.0), |(alpha, beta, gamma), r| {
+        .filter(|rebase| session_date < rebase.effective_date)
+        .map(|rebase| {
             (
-                r.volume_multiplier * r.price_multiplier * alpha,
-                r.volume_multiplier * (r.price_multiplier * beta + r.price_shift * gamma),
-                r.volume_multiplier * gamma,
+                rebase.effective_date,
+                (
+                    rebase.price_multiplier,
+                    rebase.price_shift,
+                    rebase.volume_multiplier,
+                ),
+                0u8,
             )
         })
+        .collect::<Vec<_>>();
+    let mut actions = contract
+        .spec
+        .spec
+        .corporate_actions
+        .iter()
+        .filter(|action| action.date() > session_date && action.date() <= fixing.effective_date)
+        .filter_map(|action| {
+            passive_action_affine(action).map(|map| (action.date(), map, action.canonical_rank()))
+        })
+        .collect::<Vec<_>>();
+    transforms.append(&mut actions);
+    transforms.sort_by(|left, right| left.0.cmp(&right.0).then(left.2.cmp(&right.2)));
+    let (mut alpha, mut beta, mut gamma) = (1.0, 0.0, 1.0);
+    for (_, (price_multiplier, price_shift, volume_multiplier), _) in transforms {
+        alpha = volume_multiplier * (price_multiplier * alpha);
+        beta = volume_multiplier * (price_multiplier * beta + price_shift * gamma);
+        gamma *= volume_multiplier;
+    }
+    (alpha, beta, gamma)
+}
+
+fn passive_action_affine(action: &CorporateAction) -> Option<(f64, f64, f64)> {
+    let map = match action {
+        CorporateAction::Dividend {
+            amount_per_share, ..
+        } if amount_per_share.is_finite() => (1.0, -*amount_per_share, 1.0),
+        CorporateAction::EquityDistribution {
+            cash_dividend_per_share,
+            bonus_share_rate,
+            new_share_rate,
+            new_share_price,
+            ..
+        } if cash_dividend_per_share.is_finite()
+            && bonus_share_rate.is_finite()
+            && new_share_rate.is_finite()
+            && new_share_price.is_finite()
+            && *bonus_share_rate >= 0.0
+            && *new_share_rate >= 0.0 =>
+        {
+            let denominator = 1.0 + *bonus_share_rate + *new_share_rate;
+            (
+                1.0 / denominator,
+                (*new_share_rate * *new_share_price - *cash_dividend_per_share) / denominator,
+                denominator,
+            )
+        }
+        CorporateAction::RightsIssue {
+            subscription_price,
+            rights_ratio,
+            ..
+        } if subscription_price.is_finite() && rights_ratio.is_finite() && *rights_ratio >= 0.0 => {
+            let denominator = 1.0 + *rights_ratio;
+            (
+                1.0 / denominator,
+                *rights_ratio * *subscription_price / denominator,
+                denominator,
+            )
+        }
+        CorporateAction::AdditionalIssue {
+            issue_price,
+            additional_ratio,
+            ..
+        } if issue_price.is_finite()
+            && additional_ratio.is_finite()
+            && *additional_ratio >= 0.0 =>
+        {
+            let denominator = 1.0 + *additional_ratio;
+            (
+                1.0 / denominator,
+                *additional_ratio * *issue_price / denominator,
+                denominator,
+            )
+        }
+        CorporateAction::BonusOrSplit { factor, .. }
+        | CorporateAction::CapitalReduction { factor, .. }
+            if factor.is_finite() && *factor > 0.0 =>
+        {
+            (1.0 / *factor, 0.0, *factor)
+        }
+        CorporateAction::PartialRedemption { .. } | CorporateAction::DownwardReset { .. } => {
+            return None;
+        }
+        _ => return None,
+    };
+    (map.0.is_finite() && map.0 > 0.0 && map.1.is_finite() && map.2.is_finite() && map.2 > 0.0)
+        .then_some(map)
+}
+
+fn validate_passive_action_maps(contract: &ResolvedConvertibleBond) -> Result<(), CbPricingError> {
+    let mut actions = contract
+        .spec
+        .spec
+        .corporate_actions
+        .iter()
+        .filter_map(|action| passive_action_affine(action).map(|map| (action.date(), map)))
+        .collect::<Vec<_>>();
+    actions.sort_by_key(|(date, _)| *date);
+    for window in actions.windows(2) {
+        if window[0].0 == window[1].0
+            && [
+                (window[0].1.0, window[1].1.0),
+                (window[0].1.1, window[1].1.1),
+                (window[0].1.2, window[1].1.2),
+            ]
+            .into_iter()
+            .any(|(left, right)| (left - right).abs() > 1e-12 * (1.0 + left.abs().max(right.abs())))
+        {
+            return Err(invalid("conflicting same-date VWAP action transforms"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -296,6 +551,8 @@ struct Reachable {
 }
 
 fn reachable_chart(
+    contract: &ResolvedConvertibleBond,
+    statuses: &[CbRollingObservationSession],
     fixing: &CbVwapRollingResetFixing<'_>,
     spot_hi: f64,
     sessions: Range<usize>,
@@ -309,7 +566,9 @@ fn reachable_chart(
     let mut historical = 0.0;
     for index in sessions {
         let session = &fixing.sessions[index];
-        let (alpha, beta, gamma) = session_rebase_factors(fixing, session.date);
+        let status = joined_observation_status(statuses, session.date);
+        let (alpha, beta, gamma) =
+            session_rebase_factors_with_actions(contract, fixing, session.date);
         if let Some(realized) = session.realized {
             let delta = alpha * realized.turnover_amount + beta * realized.traded_volume;
             lo += delta;
@@ -317,7 +576,10 @@ fn reachable_chart(
             volume += gamma * realized.traded_volume;
             historical = hi;
             boundaries.push((lo, hi));
-        } else {
+        } else if !matches!(
+            status,
+            crate::state::ObservationStatus::Suspended | crate::state::ObservationStatus::NoTrade
+        ) {
             for slice in session.future_volume {
                 boundaries.push((lo, hi));
                 let dv = slice.volume_rate * (slice.end_time - slice.start_time);
@@ -384,6 +646,7 @@ fn prepare_contract_market(
     numerics: &CbVwapRollingResetNumerics,
 ) -> Result<(), CbPricingError> {
     crate::resolve::validate_clause_owners(problem.contract)?;
+    validate_passive_action_maps(problem.contract)?;
     validate_delivery_policy(problem.contract, problem.delivery)?;
     problem.market.validate_for_pricing()?;
     if problem.contract.valuation_date != problem.market.valuation_date
@@ -433,6 +696,7 @@ fn validate_rebase(rebase: &CbVwapRollingAffineRebase) -> Result<(), CbPricingEr
     if !rebase.price_multiplier.is_finite()
         || !rebase.price_shift.is_finite()
         || !rebase.volume_multiplier.is_finite()
+        || rebase.price_multiplier <= 0.0
         || rebase.volume_multiplier <= 0.0
     {
         return Err(invalid("invalid affine VWAP rebase"));
@@ -559,6 +823,16 @@ pub fn prepare_cb_vwap_rolling_reset(
         validate_nodes(&numerics.frozen_floor_nodes, "frozen_floor_nodes")?;
     }
     validate_rolling_sessions(problem.contract, problem.future_sessions)?;
+    if problem.future_sessions.len() > 1
+        && problem
+            .future_sessions
+            .windows(2)
+            .any(|w| w[0].date >= w[1].date)
+    {
+        return Err(invalid(
+            "rolling-observation statuses must be chronological",
+        ));
+    }
     let spots: Vec<f64> = std::iter::once(0.0)
         .chain((0..numerics.pide.afv.spot_nodes).map(|i| {
             spot_lo + (spot_hi - spot_lo) * i as f64 / (numerics.pide.afv.spot_nodes - 1) as f64
@@ -629,12 +903,31 @@ pub fn prepare_cb_vwap_rolling_reset(
         for rebase in fixing.rebases {
             validate_rebase(rebase)?;
         }
+        let (rebase_alpha, rebase_beta, rebase_gamma) =
+            session_rebase_factors_with_actions(problem.contract, fixing, fixing.sessions[0].date);
+        if !rebase_alpha.is_finite()
+            || rebase_alpha <= 0.0
+            || !rebase_beta.is_finite()
+            || !rebase_gamma.is_finite()
+            || rebase_gamma <= 0.0
+        {
+            return Err(invalid("composed VWAP rebase is outside positive support"));
+        }
+        validate_vwap_status_join(problem.contract, problem.future_sessions, fixing)?;
         if fixing
             .rebases
             .windows(2)
             .any(|w| w[0].effective_date > w[1].effective_date)
         {
             return Err(invalid("VWAP rebases must be chronological"));
+        }
+        if fixing.rebases.windows(2).any(|w| {
+            w[0].effective_date == w[1].effective_date
+                && (w[0].price_multiplier != w[1].price_multiplier
+                    || w[0].price_shift != w[1].price_shift
+                    || w[0].volume_multiplier != w[1].volume_multiplier)
+        }) {
+            return Err(invalid("conflicting same-date VWAP rebases"));
         }
         let mut row = Vec::with_capacity(20);
         let mut seen = BTreeSet::new();
@@ -683,10 +976,22 @@ pub fn prepare_cb_vwap_rolling_reset(
             }
             row.push(session.date);
         }
-        let (u_chart, u_reach) =
-            reachable_chart(fixing, spot_hi, 0..19, &numerics.numerator19_nodes)?;
-        let (l_chart, l_reach) =
-            reachable_chart(fixing, spot_hi, 19..20, &numerics.numerator1_nodes)?;
+        let (u_chart, u_reach) = reachable_chart(
+            problem.contract,
+            problem.future_sessions,
+            fixing,
+            spot_hi,
+            0..19,
+            &numerics.numerator19_nodes,
+        )?;
+        let (l_chart, l_reach) = reachable_chart(
+            problem.contract,
+            problem.future_sessions,
+            fixing,
+            spot_hi,
+            19..20,
+            &numerics.numerator1_nodes,
+        )?;
         let u_active = u_reach.active;
         let l_active = l_reach.active;
         if u_active {
@@ -816,6 +1121,9 @@ pub fn prepare_cb_vwap_rolling_reset(
     Ok(PreparedCbVwapRollingReset {
         dates,
         fixing_count: problem.fixings.len(),
+        reset_rules: problem.contract.spec.spec.resets.clone(),
+        corporate_actions: problem.contract.spec.spec.corporate_actions.clone(),
+        bound_fixings: problem.fixings.iter().map(BoundResetFixing::new).collect(),
         numerics: numerics.clone(),
         spots,
         fixings: prepared_fixings,
@@ -825,6 +1133,7 @@ pub fn prepare_cb_vwap_rolling_reset(
 }
 
 fn check_chart_envelope(
+    problem: &CbVwapRollingResetProblem<'_>,
     fixing: &CbVwapRollingResetFixing<'_>,
     prepared: &PreparedFixing,
     numerics: &CbVwapRollingResetNumerics,
@@ -845,8 +1154,15 @@ fn check_chart_envelope(
     ] {
         let Some((lo, hi)) = envelope else { continue };
         let probes = [lo, hi];
-        let probe = reachable_chart(fixing, numerics.positive_spot_bounds.1, range, &probes)
-            .map_err(|_| invalid("VWAP projection query outside prepared chart envelope"))?;
+        let probe = reachable_chart(
+            problem.contract,
+            problem.future_sessions,
+            fixing,
+            numerics.positive_spot_bounds.1,
+            range,
+            &probes,
+        )
+        .map_err(|_| invalid("VWAP projection query outside prepared chart envelope"))?;
         if probe.0.is_none()
             || probe
                 .0
@@ -861,6 +1177,28 @@ fn check_chart_envelope(
         }
     }
     Ok(())
+}
+
+pub(crate) fn validate_cb_vwap_rolling_reset_binding(
+    problem: &CbVwapRollingResetProblem<'_>,
+    prepared: &PreparedCbVwapRollingReset,
+) -> Result<(), CbPricingError> {
+    if problem.contract.spec.spec.resets != prepared.reset_rules
+        || problem.contract.spec.spec.corporate_actions != prepared.corporate_actions
+        || problem.fixings.len() != prepared.bound_fixings.len()
+        || prepared
+            .bound_fixings
+            .iter()
+            .zip(problem.fixings)
+            .any(|(bound, fixing)| !bound.matches(fixing))
+    {
+        return Err(invalid("VWAP prepared reset geometry changed"));
+    }
+    validate_request(
+        problem,
+        prepared,
+        &CbVwapRollingResetTangentRequest { parameters: &[] },
+    )
 }
 
 fn validate_request(
@@ -915,7 +1253,7 @@ fn validate_request(
         {
             return Err(invalid("VWAP prepared session topology changed"));
         }
-        check_chart_envelope(fixing, pf, &prepared.numerics)?;
+        check_chart_envelope(problem, fixing, pf, &prepared.numerics)?;
         if pf.floor_surface.len() != prepared.spots.len()
             || !pf.volume20.is_finite()
             || !pf.volume1.is_finite()
@@ -990,7 +1328,7 @@ fn validate_prepared_topology(
         return Err(invalid("VWAP prepared topology changed"));
     }
     for (k, fixing) in problem.fixings.iter().enumerate() {
-        check_chart_envelope(fixing, &prepared.fixings[k], &prepared.numerics)?;
+        check_chart_envelope(problem, fixing, &prepared.fixings[k], &prepared.numerics)?;
     }
     Ok(())
 }
@@ -1210,11 +1548,10 @@ fn reset_price_for_floor(
         let q = rounded.val / tick_size;
         if (q - q.round()).abs() <= 1e-10 && rounded.d.iter().any(|x| *x != 0.0) {
             eb.mark(rounded);
-            rounded = jc(if eb.left.get() {
-                q.round() * tick_size
-            } else {
-                (q.round() + 1.0) * tick_size
-            });
+            // A tangent request must not change the primary value.  The
+            // shadow side only selects a deterministic one-sided slope; the
+            // ceiling projection itself is always the mathematical ceiling.
+            rounded = jc(q.ceil() * tick_size);
         } else {
             rounded = jc(q.ceil() * tick_size);
         }
@@ -1225,36 +1562,43 @@ fn reset_price_for_floor(
     Ok(Some(rounded))
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ChartFloorContext<'a> {
+    fixing: &'a CbVwapRollingResetFixing<'a>,
+    prepared: &'a PreparedFixing,
+    request: &'a [CbVwapRollingResetRiskParameter],
+    fixing_index: usize,
+    eb: &'a EbContext<'a>,
+}
+
 fn chart_floor(
-    fixing: &CbVwapRollingResetFixing<'_>,
-    prepared: &PreparedFixing,
+    context: ChartFloorContext<'_>,
     u: VwapJet,
     l: VwapJet,
     volume20: VwapJet,
     volume1: VwapJet,
-    request: &[CbVwapRollingResetRiskParameter],
-    fixing_index: usize,
-    eb: &EbContext<'_>,
 ) -> VwapJet {
     let v20 = (u + l) / volume20;
     let v1 = l / volume1;
     let contractual = seed_param(
-        fixing.contractual_price_floor,
+        context.fixing.contractual_price_floor,
         CbVwapRollingResetRiskParameter::ContractualPriceFloor {
-            fixing: fixing_index,
+            fixing: context.fixing_index,
         },
-        request,
+        context.request,
     );
     let audited = seed_param(
-        fixing.audited_bps,
+        context.fixing.audited_bps,
         CbVwapRollingResetRiskParameter::AuditedBps {
-            fixing: fixing_index,
+            fixing: context.fixing_index,
         },
-        request,
+        context.request,
     );
-    debug_assert!(prepared.floor_min <= prepared.floor_max);
-    max_tie(eb, max_tie(eb, v20, v1), max_tie(eb, contractual, audited))
+    debug_assert!(context.prepared.floor_min <= context.prepared.floor_max);
+    max_tie(
+        context.eb,
+        max_tie(context.eb, v20, v1),
+        max_tie(context.eb, contractual, audited),
+    )
 }
 
 fn parameter_status(
@@ -1731,8 +2075,10 @@ fn make_eb_parts<'a>(
 }
 
 fn current_conversion_seed(
+    eb: &EbContext<'_>,
     contract: &ResolvedConvertibleBond,
     request: &[CbVwapRollingResetRiskParameter],
+    reference_spot: f64,
 ) -> VwapJet {
     let p = contract.spec.spec.conversion.initial_price;
     let mut x = seed_param(
@@ -1740,13 +2086,52 @@ fn current_conversion_seed(
         CbVwapRollingResetRiskParameter::InitialConversionPrice,
         request,
     );
-    if contract.state.conversion_price != p && p != 0.0 {
-        x = x * (contract.state.conversion_price / p);
+    let mut scalar = p;
+    let mut actions = contract
+        .spec
+        .spec
+        .corporate_actions
+        .iter()
+        .filter(|action| action.date() <= contract.valuation_date)
+        .collect::<Vec<_>>();
+    actions.sort_by(|a, b| {
+        a.date()
+            .cmp(&b.date())
+            .then(a.canonical_rank().cmp(&b.canonical_rank()))
+            .then(a.source_id().cmp(b.source_id()))
+    });
+    let had_actions = !actions.is_empty();
+    for action in actions {
+        let mut ratio = 1.0;
+        crate::state::apply_corporate_action_terms_with_spot(
+            &contract.spec,
+            &mut scalar,
+            &mut ratio,
+            action,
+            Some(reference_spot),
+        );
+        x = action_adjusted_strike(
+            eb,
+            contract,
+            request,
+            x,
+            action,
+            market_spot_jet(eb, request),
+        );
     }
+    if contract.state.conversion_price != scalar {
+        // Historical non-action resets are already resolved in state.  Keep
+        // their primal value but preserve the branch derivative convention.
+        scalar = contract.state.conversion_price;
+        if !had_actions && (scalar - p).abs() > 1e-12 * (1.0 + p.abs()) {
+            x.d = [0.0; 32];
+        }
+    }
+    x.val = scalar;
     x
 }
 
-fn is_nominal_ratio(contract: &ResolvedConvertibleBond) -> bool {
+pub(crate) fn is_nominal_ratio(contract: &ResolvedConvertibleBond) -> bool {
     let spec = &contract.spec.spec;
     spec.conversion.initial_ratio == spec.face_per_unit / spec.conversion.initial_price
         || (|| {
@@ -1801,6 +2186,54 @@ fn copy_basis(value: &EbBasis) -> EbBasis {
     }
 }
 
+/// Accrued conversion cash at an arbitrary election date.  Resolved coupon
+/// amounts are often amortisation-scaled; reconstruct the full-face amount
+/// before applying the date's remaining-principal factor so the scaling is
+/// performed exactly once.  Ex-coupon dates remove the entitlement.
+fn date_aware_conversion_accrued_cash(
+    contract: &ResolvedConvertibleBond,
+    date: Date,
+    units: f64,
+) -> f64 {
+    if !units.is_finite() || units < 0.0 {
+        return f64::NAN;
+    }
+    let remaining_principal = contract
+        .outstanding_principal_after_events_at((date - contract.valuation_date) as f64 / 365.0);
+    if !remaining_principal.is_finite() || remaining_principal <= 0.0 {
+        return 0.0;
+    }
+    let face = contract.spec.spec.face_per_unit;
+    if !face.is_finite() || face <= 0.0 {
+        return f64::NAN;
+    }
+    let mut full_face_accrued = 0.0;
+    for coupon in &contract.coupons {
+        if date <= coupon.accrual_start
+            || date >= coupon.payment_date
+            || coupon.ex_coupon_date.is_some_and(|ex| date >= ex)
+        {
+            continue;
+        }
+        let Some(amount) = coupon.amount else {
+            continue;
+        };
+        let payment_principal = contract.outstanding_principal_after_events_at(
+            (coupon.payment_date - contract.valuation_date) as f64 / 365.0,
+        );
+        if !payment_principal.is_finite() || payment_principal <= 0.0 {
+            continue;
+        }
+        let full_amount = amount * face / payment_principal;
+        let full_coupon = crate::cashflows::ResolvedCoupon {
+            amount: Some(full_amount),
+            ..*coupon
+        };
+        full_face_accrued += crate::cashflows::accrued_interest(&full_coupon, date, face).amount;
+    }
+    units * (remaining_principal / face) * full_face_accrued
+}
+
 fn election_basis(
     eb: &EbContext<'_>,
     cache: &mut BTreeMap<(Date, Date), EbBasis>,
@@ -1839,9 +2272,7 @@ fn election_basis(
             } else {
                 contract.calendar.advance_business_days(adjusted, lag)?
             };
-            let accrued = crate::analytics::accrued_interest_per_100(contract)
-                * contract.spec.spec.face_per_unit
-                / 100.0;
+            let accrued = date_aware_conversion_accrued_cash(contract, date, 1.0);
             ResolvedConversionDelivery {
                 election_date: date,
                 settlement_date,
@@ -1900,7 +2331,7 @@ fn conversion_delivery_terms(
     let q_round = q_val.round();
     let knot_jet = claim_jet - strike * q_round;
     let knot_tol = 64.0 * f64::EPSILON * (1.0 + claim_jet.val.abs() + (q_round * strike.val).abs());
-    let at_integer = q_round >= 1.0
+    let at_integer = q_round >= 0.0
         && (q_val - q_round).abs() <= 1e-10 * (1.0 + q_val.abs())
         && knot_jet.d[..request.len()]
             .iter()
@@ -1915,16 +2346,16 @@ fn conversion_delivery_terms(
             .conversion_settlement
             .accrued_interest_on_conversion
     {
-        crate::analytics::accrued_interest_per_100(contract) * contract.spec.spec.face_per_unit
-            / 100.0
+        date_aware_conversion_accrued_cash(contract, date, 1.0)
     } else {
         0.0
     };
     if contract.spec.spec.conversion.fractional_cash_in_lieu {
         if at_integer && eb.left.get() {
+            let left_shares = (q_round - 1.0).max(0.0);
             (
-                jc(q_round - 1.0),
-                jc(accrued) + claim_jet - strike * (q_round - 1.0),
+                jc(left_shares),
+                jc(accrued) + claim_jet - strike * left_shares,
             )
         } else if at_integer {
             (jc(q_round), jc(accrued) + claim_jet - strike * q_round)
@@ -1936,7 +2367,7 @@ fn conversion_delivery_terms(
             )
         }
     } else if at_integer && eb.left.get() {
-        (jc(q_round - 1.0), jc(accrued))
+        (jc((q_round - 1.0).max(0.0)), jc(accrued))
     } else {
         (jc(delivery.shares), jc(delivery.fixed_cash))
     }
@@ -1951,7 +2382,18 @@ struct HistEventContext<'a> {
     times: &'a [f64],
     projection: CbVwapRollingProjection,
     notice: Option<&'a NoticeClaim>,
+    notice_index: Option<usize>,
     notices: &'a BTreeMap<String, (HistGrid, HistGrid)>,
+}
+
+fn notice_grids<'a>(
+    context: &'a HistEventContext<'_>,
+    source_id: &str,
+) -> Option<&'a (HistGrid, HistGrid)> {
+    context
+        .notice_index
+        .and_then(|index| context.notices.get(&format!("{source_id}#{index}")))
+        .or_else(|| context.notices.get(source_id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2092,26 +2534,169 @@ fn hist_integral(
     out
 }
 
+fn market_spot_jet(eb: &EbContext<'_>, request: &[CbVwapRollingResetRiskParameter]) -> VwapJet {
+    let mut spot = jc(eb.market.spot);
+    for (lane, parameter) in request.iter().enumerate() {
+        if matches!(
+            parameter,
+            CbVwapRollingResetRiskParameter::Rolling(CbRollingDeliveryRiskParameter::Spot)
+        ) {
+            spot.d[lane] = 1.0;
+        }
+    }
+    spot
+}
+
+fn action_adjusted_strike(
+    eb: &EbContext<'_>,
+    contract: &ResolvedConvertibleBond,
+    request: &[CbVwapRollingResetRiskParameter],
+    strike: VwapJet,
+    action: &CorporateAction,
+    reference_spot: VwapJet,
+) -> VwapJet {
+    let mut price = strike.val;
+    let mut ratio = 1.0;
+    crate::state::apply_corporate_action_terms_with_spot(
+        &contract.spec,
+        &mut price,
+        &mut ratio,
+        action,
+        Some(reference_spot.val),
+    );
+    let derivative = match action {
+        CorporateAction::Dividend {
+            amount_per_share, ..
+        } if matches!(
+            contract.spec.spec.instrument_class,
+            crate::contract::InstrumentClass::Exchangeable
+        ) && contract.spec.spec.conversion.exchangeable_dividend_rule
+            == crate::contract::ExchangeableDividendRule::ProportionalSpot
+            && reference_spot.val > 0.0 =>
+        {
+            (reference_spot.val - *amount_per_share).max(0.0) / reference_spot.val
+        }
+        CorporateAction::Dividend { .. } => 1.0,
+        CorporateAction::BonusOrSplit { factor, .. }
+        | CorporateAction::CapitalReduction { factor, .. }
+            if factor.is_finite() && *factor > 0.0 =>
+        {
+            1.0 / *factor
+        }
+        CorporateAction::RightsIssue { rights_ratio, .. }
+            if rights_ratio.is_finite() && *rights_ratio >= 0.0 =>
+        {
+            1.0 / (1.0 + *rights_ratio)
+        }
+        CorporateAction::AdditionalIssue {
+            additional_ratio, ..
+        } if additional_ratio.is_finite() && *additional_ratio >= 0.0 => {
+            1.0 / (1.0 + *additional_ratio)
+        }
+        CorporateAction::EquityDistribution {
+            bonus_share_rate,
+            new_share_rate,
+            ..
+        } if bonus_share_rate.is_finite()
+            && new_share_rate.is_finite()
+            && *bonus_share_rate >= 0.0
+            && *new_share_rate >= 0.0 =>
+        {
+            1.0 / (1.0 + *bonus_share_rate + *new_share_rate)
+        }
+        CorporateAction::DownwardReset { .. }
+            if (price - strike.val).abs() > 1e-12 * (1.0 + strike.val.abs()) =>
+        {
+            0.0
+        }
+        CorporateAction::DownwardReset { .. } => 1.0,
+        _ => 1.0,
+    };
+    if !price.is_finite() || !derivative.is_finite() {
+        return strike;
+    }
+    let mut out = jc(price);
+    out.d = strike.d.map(|d| d * derivative);
+    if matches!(action, CorporateAction::Dividend { .. })
+        && matches!(
+            contract.spec.spec.instrument_class,
+            crate::contract::InstrumentClass::Exchangeable
+        )
+        && contract.spec.spec.conversion.exchangeable_dividend_rule
+            == crate::contract::ExchangeableDividendRule::ProportionalSpot
+        && reference_spot.val > 0.0
+        && let CorporateAction::Dividend {
+            amount_per_share, ..
+        } = action
+    {
+        let spot_sensitivity =
+            strike.val * *amount_per_share / (reference_spot.val * reference_spot.val);
+        for (lane, parameter) in request.iter().enumerate() {
+            if matches!(
+                parameter,
+                CbVwapRollingResetRiskParameter::Rolling(CbRollingDeliveryRiskParameter::Spot)
+            ) {
+                out.d[lane] += spot_sensitivity;
+            }
+        }
+    }
+    let ideal = match action {
+        CorporateAction::Dividend {
+            amount_per_share, ..
+        } => {
+            if matches!(
+                contract.spec.spec.instrument_class,
+                crate::contract::InstrumentClass::Exchangeable
+            ) && contract.spec.spec.conversion.exchangeable_dividend_rule
+                == crate::contract::ExchangeableDividendRule::ProportionalSpot
+                && reference_spot.val > 0.0
+            {
+                strike.val * (reference_spot.val - *amount_per_share).max(0.0) / reference_spot.val
+            } else {
+                strike.val - *amount_per_share
+            }
+        }
+        CorporateAction::BonusOrSplit { factor, .. }
+        | CorporateAction::CapitalReduction { factor, .. } => strike.val / *factor,
+        CorporateAction::RightsIssue {
+            subscription_price,
+            rights_ratio,
+            ..
+        } => (strike.val + rights_ratio * subscription_price) / (1.0 + rights_ratio),
+        CorporateAction::AdditionalIssue {
+            issue_price,
+            additional_ratio,
+            ..
+        } => (strike.val + additional_ratio * issue_price) / (1.0 + additional_ratio),
+        CorporateAction::EquityDistribution {
+            cash_dividend_per_share,
+            bonus_share_rate,
+            new_share_rate,
+            new_share_price,
+            ..
+        } => {
+            (strike.val + new_share_rate * new_share_price - cash_dividend_per_share)
+                / (1.0 + bonus_share_rate + new_share_rate)
+        }
+        _ => price,
+    };
+    if (price - ideal).abs() > 1e-12 * (1.0 + ideal.abs()) && strike.d.iter().any(|d| *d != 0.0) {
+        eb.mark(strike - jc(ideal));
+    }
+    out
+}
+
 fn adjusted_strike_for_actions(
+    eb: &EbContext<'_>,
     contract: &ResolvedConvertibleBond,
     request: &[CbVwapRollingResetRiskParameter],
     maps: &BTreeMap<Date, Vec<CorporateAction>>,
     date: Date,
     mut strike: VwapJet,
 ) -> VwapJet {
+    let reference_spot = market_spot_jet(eb, request);
     for action in maps.get(&date).into_iter().flatten() {
-        let mut price = strike.val;
-        let mut ratio = contract
-            .outstanding_principal_after_events_at((date - contract.valuation_date) as f64 / 365.0)
-            * ratio_multiplier_jet(contract, request).val
-            / strike.val;
-        crate::state::apply_corporate_action_terms(&contract.spec, &mut price, &mut ratio, action);
-        let factor = if strike.val == 0.0 {
-            1.0
-        } else {
-            price / strike.val
-        };
-        strike = jc(price) + (strike - jc(strike.val)) * factor;
+        strike = action_adjusted_strike(eb, contract, request, strike, action, reference_spot);
     }
     strike
 }
@@ -2321,27 +2906,14 @@ fn close_observation_hist(
                     cash[row][i] = eb.action_value(&old_cash[row], i, action, 0)?;
                 }
             }
-            let mut price = strike.val;
-            let mut ratio = context
-                .problem
-                .contract
-                .outstanding_principal_after_events_at(
-                    (date - context.problem.contract.valuation_date) as f64 / 365.0,
-                )
-                * ratio_multiplier_jet(context.problem.contract, context.request).val
-                / strike.val;
-            crate::state::apply_corporate_action_terms(
-                &context.problem.contract.spec,
-                &mut price,
-                &mut ratio,
+            strike = action_adjusted_strike(
+                eb,
+                context.problem.contract,
+                context.request,
+                strike,
                 action,
+                market_spot_jet(eb, context.request),
             );
-            let factor = if strike.val == 0.0 {
-                1.0
-            } else {
-                price / strike.val
-            };
-            strike = jc(price) + (strike - jc(strike.val)) * factor;
         }
     }
     Ok(strike)
@@ -2401,6 +2973,7 @@ fn post_action_hist(
         return Ok(strike);
     }
     let conversion_strike = adjusted_strike_for_actions(
+        eb,
         context.problem.contract,
         context.request,
         context.maps,
@@ -2560,7 +3133,7 @@ fn post_action_hist(
                     match event.kind {
                         EventKind::IssuerCall { price, .. } => {
                             let ceiling =
-                                if let Some((nv, nb)) = context.notices.get(&event.source_id) {
+                                if let Some((nv, nb)) = notice_grids(context, &event.source_id) {
                                     (nv[history][i], nb[history][i])
                                 } else if let Some((ev, ec)) = active_election {
                                     choose_pair_hard(
@@ -2579,9 +3152,7 @@ fn post_action_hist(
                             );
                         }
                         EventKind::HolderPut { price, .. } => {
-                            let put = context
-                                .notices
-                                .get(&event.source_id)
+                            let put = notice_grids(context, &event.source_id)
                                 .map_or((jc(price), jc(price)), |(nv, nb)| {
                                     (nv[history][i], nb[history][i])
                                 });
@@ -2607,8 +3178,29 @@ fn post_action_hist(
             let cashflow = common + if terminal { 0.0 } else { redemption };
             value += jc(cashflow);
             cash_value += jc(cashflow);
-            values[history][i] = value.max_val(jc(0.0));
-            cash[history][i] = cash_value.max_val(jc(0.0)).min_val(values[history][i]);
+            let projected_value = value.max_val(jc(0.0));
+            if value.val <= 0.0 && value.d != projected_value.d {
+                eb.mark(value);
+            }
+            let projected_cash_floor = cash_value.max_val(jc(0.0));
+            if cash_value.val <= 0.0 && cash_value.d != projected_cash_floor.d {
+                eb.mark(cash_value);
+            }
+            let bounded_cash = projected_cash_floor.min_val(projected_value);
+            if (projected_cash_floor.val - projected_value.val).abs()
+                <= 8.0
+                    * f64::EPSILON
+                    * (1.0
+                        + projected_cash_floor
+                            .val
+                            .abs()
+                            .max(projected_value.val.abs()))
+                && projected_cash_floor.d != projected_value.d
+            {
+                eb.mark(projected_cash_floor - projected_value);
+            }
+            values[history][i] = projected_value;
+            cash[history][i] = bounded_cash;
         }
     }
     Ok(strike)
@@ -2671,6 +3263,7 @@ fn terminal_grid(
         times,
         projection,
         notice: None,
+        notice_index: None,
         notices: &empty_notices,
     };
     let _ = post_action_hist(
@@ -2800,6 +3393,7 @@ fn volume_jet(
 }
 
 fn historical_amount_jet(
+    contract: &ResolvedConvertibleBond,
     fixing: &CbVwapRollingResetFixing<'_>,
     fixing_index: usize,
     session_index: usize,
@@ -2825,18 +3419,21 @@ fn historical_amount_jet(
         },
         request,
     );
-    let (alpha, beta, _) = session_rebase_factors(fixing, session.date);
+    let (alpha, beta, _) = session_rebase_factors_with_actions(contract, fixing, session.date);
     amount = alpha * amount + beta * volume;
     amount
 }
 
 fn session_volume_jet(
+    contract: &ResolvedConvertibleBond,
+    statuses: &[CbRollingObservationSession],
     fixing: &CbVwapRollingResetFixing<'_>,
     fixing_index: usize,
     session_index: usize,
     request: &[CbVwapRollingResetRiskParameter],
 ) -> VwapJet {
     let session = &fixing.sessions[session_index];
+    let status = joined_observation_status(statuses, session.date);
     let volume = if let Some(realized) = session.realized {
         seed_param(
             realized.traded_volume,
@@ -2847,7 +3444,7 @@ fn session_volume_jet(
             request,
         )
     } else {
-        let raw_volume = session_volume(session);
+        let raw_volume = session_volume(session, status);
         if raw_volume == 0.0 {
             jc(0.0)
         } else {
@@ -2856,11 +3453,13 @@ fn session_volume_jet(
             })
         }
     };
-    let (_, _, gamma) = session_rebase_factors(fixing, session.date);
+    let (_, _, gamma) = session_rebase_factors_with_actions(contract, fixing, session.date);
     volume * gamma
 }
 
 fn total_volumes(
+    contract: &ResolvedConvertibleBond,
+    statuses: &[CbRollingObservationSession],
     fixing: &CbVwapRollingResetFixing<'_>,
     fixing_index: usize,
     request: &[CbVwapRollingResetRiskParameter],
@@ -2868,7 +3467,7 @@ fn total_volumes(
     let mut v20 = jc(0.0);
     let mut v1 = jc(0.0);
     for (s, _) in fixing.sessions.iter().enumerate() {
-        let v = session_volume_jet(fixing, fixing_index, s, request);
+        let v = session_volume_jet(contract, statuses, fixing, fixing_index, s, request);
         v20 += v;
         if s == 19 {
             v1 = v;
@@ -2878,6 +3477,7 @@ fn total_volumes(
 }
 
 fn historical_accumulations(
+    contract: &ResolvedConvertibleBond,
     fixing: &CbVwapRollingResetFixing<'_>,
     fixing_index: usize,
     request: &[CbVwapRollingResetRiskParameter],
@@ -2888,7 +3488,7 @@ fn historical_accumulations(
         let Some(_realized) = session.realized else {
             continue;
         };
-        let amount = historical_amount_jet(fixing, fixing_index, s, request);
+        let amount = historical_amount_jet(contract, fixing, fixing_index, s, request);
         if s < 19 {
             u += amount;
         } else {
@@ -2944,6 +3544,8 @@ fn evolve_tensor(
     let mut out_strike = strike;
     for u in 0..values.len() {
         for l in 0..values[u].len() {
+            charge_pide_work(0, 1)?;
+            diag.transport_work = diag.transport_work.saturating_add(1);
             out_strike = evolve_hist(
                 eb,
                 &mut values[u][l],
@@ -2962,11 +3564,6 @@ fn evolve_tensor(
             *key = key.saturating_add(1);
         }
     }
-    diag.transport_work = diag.transport_work.saturating_add(
-        values
-            .len()
-            .saturating_mul(values.first().map_or(0, Vec::len)),
-    );
     Ok(out_strike)
 }
 
@@ -3005,6 +3602,10 @@ fn pull_l_axis(
         })
         .collect::<Tensor>();
     let mut out_cash = out.clone();
+    let coordinate: Vec<_> = source_grid.iter().map(|x| jc(*x)).collect();
+    let unit = vec![jc(1.0); source_grid.len()];
+    let mut line = vec![jc(0.0); source_grid.len()];
+    let mut line_cash = vec![jc(0.0); source_grid.len()];
     for u in 0..nu {
         for q in 0..nl {
             let half = axis_cell_half(destination_grid, q, projection);
@@ -3016,7 +3617,6 @@ fn pull_l_axis(
                     let restated_spot = spot * rebase_alpha + jc(rebase_beta);
                     let base = initial.unwrap_or_else(|| jc(destination_grid[q]));
                     let target = base + dv * (0.5 * restated_spot);
-                    let coordinate: Vec<_> = source_grid.iter().map(|x| jc(*x)).collect();
                     let actual_coordinate = interpolate_axis(
                         source_grid,
                         pad,
@@ -3030,7 +3630,6 @@ fn pull_l_axis(
                     let residual = (actual_coordinate.val - target.val).abs()
                         / (1.0 + target.val.abs() + (0.5 * dv.val * restated_spot.val).abs());
                     diag.accumulator_residual = diag.accumulator_residual.max(residual);
-                    let unit = vec![jc(1.0); source_grid.len()];
                     let mass = interpolate_axis(
                         source_grid,
                         pad,
@@ -3042,16 +3641,10 @@ fn pull_l_axis(
                         half,
                     )?;
                     diag.mass_residual = diag.mass_residual.max((mass.val - 1.0).abs());
-                    let line: Vec<_> = source_grid
-                        .iter()
-                        .enumerate()
-                        .map(|(r, _)| values[u][r][h][i])
-                        .collect();
-                    let line_cash: Vec<_> = source_grid
-                        .iter()
-                        .enumerate()
-                        .map(|(r, _)| cash[u][r][h][i])
-                        .collect();
+                    for (r, value) in line.iter_mut().enumerate() {
+                        *value = values[u][r][h][i];
+                        line_cash[r] = cash[u][r][h][i];
+                    }
                     out[u][q][h][i] = interpolate_axis(
                         source_grid,
                         pad,
@@ -3106,6 +3699,10 @@ fn pull_u_axis(
         })
         .collect::<Tensor>();
     let mut out_cash = out.clone();
+    let coordinate: Vec<_> = source_grid.iter().map(|x| jc(*x)).collect();
+    let unit = vec![jc(1.0); source_grid.len()];
+    let mut line = vec![jc(0.0); source_grid.len()];
+    let mut line_cash = vec![jc(0.0); source_grid.len()];
     for q in 0..nu {
         let half = axis_cell_half(destination_grid, q, projection);
         for l in 0..nl {
@@ -3117,7 +3714,6 @@ fn pull_u_axis(
                     let restated_spot = spot * rebase_alpha + jc(rebase_beta);
                     let base = initial.unwrap_or_else(|| jc(destination_grid[q]));
                     let target = base + dv * (0.5 * restated_spot);
-                    let coordinate: Vec<_> = source_grid.iter().map(|x| jc(*x)).collect();
                     let actual_coordinate = interpolate_axis(
                         source_grid,
                         pad,
@@ -3131,7 +3727,6 @@ fn pull_u_axis(
                     let residual = (actual_coordinate.val - target.val).abs()
                         / (1.0 + target.val.abs() + (0.5 * dv.val * restated_spot.val).abs());
                     diag.accumulator_residual = diag.accumulator_residual.max(residual);
-                    let unit = vec![jc(1.0); source_grid.len()];
                     let mass = interpolate_axis(
                         source_grid,
                         pad,
@@ -3143,16 +3738,10 @@ fn pull_u_axis(
                         half,
                     )?;
                     diag.mass_residual = diag.mass_residual.max((mass.val - 1.0).abs());
-                    let line: Vec<_> = source_grid
-                        .iter()
-                        .enumerate()
-                        .map(|(u, _)| values[u][l][h][i])
-                        .collect();
-                    let line_cash: Vec<_> = source_grid
-                        .iter()
-                        .enumerate()
-                        .map(|(u, _)| cash[u][l][h][i])
-                        .collect();
+                    for (u, value) in line.iter_mut().enumerate() {
+                        *value = values[u][l][h][i];
+                        line_cash[u] = cash[u][l][h][i];
+                    }
                     out[q][l][h][i] = interpolate_axis(
                         source_grid,
                         pad,
@@ -3282,6 +3871,7 @@ fn stream_fixing_grid(
     cache: &mut BTreeMap<(Date, Date), EbBasis>,
     incoming_strike_out: &mut VwapJet,
     notices: &BTreeMap<String, (HistGrid, HistGrid)>,
+    notice_index: Option<usize>,
 ) -> Result<(HistGrid, HistGrid), CbPricingError> {
     let fixing = &problem.fixings[fixing_index];
     let pf = &prepared.fixings[fixing_index];
@@ -3301,6 +3891,7 @@ fn stream_fixing_grid(
         times,
         projection: prepared.numerics.projection,
         notice: None,
+        notice_index,
         notices,
     };
     let upper0 = reset
@@ -3338,8 +3929,15 @@ fn stream_fixing_grid(
         *key = key.saturating_add(1);
         return Ok((v, c));
     }
-    let (v20, v1) = total_volumes(fixing, fixing_index, request);
-    let (hist_u, hist_l) = historical_accumulations(fixing, fixing_index, request);
+    let (v20, v1) = total_volumes(
+        problem.contract,
+        problem.future_sessions,
+        fixing,
+        fixing_index,
+        request,
+    );
+    let (hist_u, hist_l) =
+        historical_accumulations(problem.contract, fixing, fixing_index, request);
     let projection = prepared.numerics.projection;
     let mut unreset_for_blend = unreset.clone();
     let mut unreset_cash_for_blend = unreset_cash.clone();
@@ -3435,92 +4033,102 @@ fn stream_fixing_grid(
         for lq in 0..nl {
             let u = if pf.u_active { jc(u_grid[uq]) } else { hist_u };
             let l = if pf.l_active { jc(l_grid[lq]) } else { hist_l };
-            let floor = chart_floor(fixing, pf, u, l, v20, v1, request, fixing_index, eb);
-            for h in 0..legal.count {
-                let Some(new_strike) = reset_price_for_floor(
-                    problem,
-                    fixing_index,
-                    floor,
-                    reset_current,
-                    initial_price_seed(problem.contract, request),
-                    eb,
+            let floor = chart_floor(
+                ChartFloorContext {
+                    fixing,
+                    prepared: pf,
                     request,
-                )?
-                else {
-                    values[uq][lq][h] = unreset_for_blend[h].clone();
-                    cash[uq][lq][h] = unreset_cash_for_blend[h].clone();
-                    continue;
-                };
-                let (mut app, mut app_cash) = if t_effective > t_anchor
-                    && (pf.u_active || pf.l_active)
-                {
-                    let floor_nodes = &prepared.numerics.frozen_floor_nodes;
-                    let app_values: Vec<_> = app_at_floors.iter().map(|x| x.0.clone()).collect();
-                    let app_cash_values: Vec<_> =
-                        app_at_floors.iter().map(|x| x.1.clone()).collect();
-                    (
-                        floor_interpolate(
-                            eb,
-                            projection,
-                            floor_nodes,
-                            &app_values,
-                            floor,
-                            0.05 * (*floor_nodes.last().unwrap() - floor_nodes[0]).max(1.0),
-                        )?,
-                        floor_interpolate(
-                            eb,
-                            projection,
-                            floor_nodes,
-                            &app_cash_values,
-                            floor,
-                            0.05 * (*floor_nodes.last().unwrap() - floor_nodes[0]).max(1.0),
-                        )?,
-                    )
-                } else {
-                    interpolate_strike_grid(
+                    fixing_index,
+                    eb,
+                },
+                u,
+                l,
+                v20,
+                v1,
+            );
+            let new_strike = reset_price_for_floor(
+                problem,
+                fixing_index,
+                floor,
+                reset_current,
+                initial_price_seed(problem.contract, request),
+                eb,
+                request,
+            )?;
+            let Some(new_strike) = new_strike else {
+                values[uq][lq].clone_from_slice(&unreset_for_blend);
+                cash[uq][lq].clone_from_slice(&unreset_cash_for_blend);
+                continue;
+            };
+            let (mut app, mut app_cash) = if t_effective > t_anchor && (pf.u_active || pf.l_active)
+            {
+                let floor_nodes = &prepared.numerics.frozen_floor_nodes;
+                let app_values: Vec<_> = app_at_floors.iter().map(|x| x.0.clone()).collect();
+                let app_cash_values: Vec<_> = app_at_floors.iter().map(|x| x.1.clone()).collect();
+                (
+                    floor_interpolate(
                         eb,
                         projection,
-                        strike_nodes,
-                        post_values,
-                        post_cash,
-                        new_strike,
-                    )?
-                };
-                if t_effective > t_anchor && !(pf.u_active || pf.l_active) {
-                    evolve_hist(
+                        floor_nodes,
+                        &app_values,
+                        floor,
+                        0.05 * (*floor_nodes.last().unwrap() - floor_nodes[0]).max(1.0),
+                    )?,
+                    floor_interpolate(
                         eb,
-                        &mut app,
-                        &mut app_cash,
-                        t_anchor,
-                        t_effective,
-                        new_strike,
-                        *key,
-                        problem.contract,
-                        request,
-                        diag,
-                        &mut context,
-                        cache,
-                        Some(fixing_date(fixing.anchor)),
-                    )?;
-                    *key = key.saturating_add(1);
-                }
-                let p = approval_jet(fixing, fixing_index, request);
-                let one = jc(1.0);
-                let anchor_date = fixing_date(fixing.anchor);
-                let anchor_status = problem
-                    .future_sessions
-                    .iter()
-                    .find(|session| session.date == anchor_date)
-                    .map_or(crate::state::ObservationStatus::Traded, |session| {
-                        session.status
-                    });
-                let observe_anchor = anchor_date > problem.contract.valuation_date
-                    && problem.contract.calendar.is_business_day(anchor_date)?
-                    && matches!(
-                        anchor_status,
-                        crate::state::ObservationStatus::Traded
-                            | crate::state::ObservationStatus::LimitHit
-                    );
+                        projection,
+                        floor_nodes,
+                        &app_cash_values,
+                        floor,
+                        0.05 * (*floor_nodes.last().unwrap() - floor_nodes[0]).max(1.0),
+                    )?,
+                )
+            } else {
+                interpolate_strike_grid(
+                    eb,
+                    projection,
+                    strike_nodes,
+                    post_values,
+                    post_cash,
+                    new_strike,
+                )?
+            };
+            if t_effective > t_anchor && !(pf.u_active || pf.l_active) {
+                evolve_hist(
+                    eb,
+                    &mut app,
+                    &mut app_cash,
+                    t_anchor,
+                    t_effective,
+                    new_strike,
+                    *key,
+                    problem.contract,
+                    request,
+                    diag,
+                    &mut context,
+                    cache,
+                    Some(fixing_date(fixing.anchor)),
+                )?;
+                *key = key.saturating_add(1);
+            }
+            let p = approval_jet(fixing, fixing_index, request);
+            let one = jc(1.0);
+            let anchor_date = fixing_date(fixing.anchor);
+            let anchor_status = problem
+                .future_sessions
+                .iter()
+                .find(|session| session.date == anchor_date)
+                .map_or(crate::state::ObservationStatus::Traded, |session| {
+                    session.status
+                });
+            let observe_anchor = anchor_date > problem.contract.valuation_date
+                && problem.contract.calendar.is_business_day(anchor_date)?
+                && matches!(
+                    anchor_status,
+                    crate::state::ObservationStatus::Traded
+                        | crate::state::ObservationStatus::LimitHit
+                );
+            for h in 0..legal.count {
                 let mut blended_values = unreset_for_blend[h].clone();
                 let mut blended_cash = unreset_cash_for_blend[h].clone();
                 for i in 0..blended_values.len() {
@@ -3605,7 +4213,8 @@ fn stream_fixing_grid(
                 }
                 let b = slice.end_time;
                 let a = slice.start_time;
-                let (rebase_alpha, rebase_beta, _) = session_rebase_factors(fixing, session.date);
+                let (rebase_alpha, rebase_beta, _) =
+                    session_rebase_factors_with_actions(problem.contract, fixing, session.date);
                 reset_current = evolve_tensor(
                     eb,
                     problem.contract,
@@ -3689,7 +4298,8 @@ fn stream_fixing_grid(
                 }
                 let b = slice.end_time;
                 let a = slice.start_time;
-                let (rebase_alpha, rebase_beta, _) = session_rebase_factors(fixing, session.date);
+                let (rebase_alpha, rebase_beta, _) =
+                    session_rebase_factors_with_actions(problem.contract, fixing, session.date);
                 reset_current = evolve_tensor(
                     eb,
                     problem.contract,
@@ -3787,6 +4397,7 @@ fn solve_vwap_pide(
     left_shadow: bool,
 ) -> Result<VwapResult, CbPricingError> {
     validate_prepared_topology(problem, prepared)?;
+    charge_pide_work(1, 0)?;
     let parts = make_eb_parts(problem, prepared, request)?;
     let eb = EbContext {
         contract: problem.contract,
@@ -3836,7 +4447,7 @@ fn solve_vwap_pide(
     let mut key = 0usize;
     let mut basis_cache = BTreeMap::new();
     let strike_nodes = &prepared.numerics.strike_nodes;
-    let current0 = current_conversion_seed(problem.contract, request);
+    let current0 = current_conversion_seed(&eb, problem.contract, request, problem.market.spot);
     // Continuation grids are kept at every contractual strike node.  Each
     // fixing consumes the continuation exactly once and leaves the grids at
     // the preceding fixing's effective time.
@@ -3873,73 +4484,77 @@ fn solve_vwap_pide(
     let mut cont_current_strike = current0;
     let mut t_cont = horizon;
     let mut result = None;
-    let _notice_claim_count = parts.claims.len();
     let mut notice_values: BTreeMap<String, (HistGrid, HistGrid)> = BTreeMap::new();
     let empty_notices = BTreeMap::new();
+    let mut notice_strikes = strike_nodes.iter().copied().map(jc).collect::<Vec<_>>();
+    notice_strikes.push(current0);
     for (id, claim) in &parts.claims {
-        let n = eb.spots.len();
-        let mut notice_v = vec![vec![jc(0.0); 4 * n]; parts.legal.count];
-        let mut notice_c = notice_v.clone();
-        for history in 0..parts.legal.count {
-            for i in 0..4 * n {
-                if i / n == 0 || i / n == 2 {
-                    notice_v[history][i] = jc(claim.price);
-                    notice_c[history][i] = jc(claim.price);
+        for (notice_index, notice_strike) in notice_strikes.iter().copied().enumerate() {
+            let n = eb.spots.len();
+            let mut notice_v = vec![vec![jc(0.0); 4 * n]; parts.legal.count];
+            let mut notice_c = notice_v.clone();
+            for history in 0..parts.legal.count {
+                for i in 0..4 * n {
+                    if i / n == 0 || i / n == 2 {
+                        notice_v[history][i] = jc(claim.price);
+                        notice_c[history][i] = jc(claim.price);
+                    }
                 }
             }
-        }
-        let mut notice_context = HistEventContext {
-            problem,
-            legal: &parts.legal,
-            request,
-            maps: &parts.maps,
-            projection_times: &parts.projection_times,
-            times: &parts.times,
-            projection: prepared.numerics.projection,
-            notice: Some(claim),
-            notices: &empty_notices,
-        };
-        let start = (claim.start - problem.contract.valuation_date) as f64 / 365.0;
-        let end = (claim.end - problem.contract.valuation_date) as f64 / 365.0;
-        let mut notice_cache = BTreeMap::new();
-        let _ = post_action_hist(
-            &eb,
-            &mut notice_context,
-            &mut notice_cache,
-            claim.end,
-            current0,
-            &mut notice_v,
-            &mut notice_c,
-            true,
-        )?;
-        if !claim.put && pending_default_date(problem.contract)? != Some(claim.end) {
-            let _ = close_observation_hist(
+            let mut notice_context = HistEventContext {
+                problem,
+                legal: &parts.legal,
+                request,
+                maps: &parts.maps,
+                projection_times: &parts.projection_times,
+                times: &parts.times,
+                projection: prepared.numerics.projection,
+                notice: Some(claim),
+                notice_index: Some(notice_index),
+                notices: &empty_notices,
+            };
+            let start = (claim.start - problem.contract.valuation_date) as f64 / 365.0;
+            let end = (claim.end - problem.contract.valuation_date) as f64 / 365.0;
+            let mut notice_cache = BTreeMap::new();
+            let _ = post_action_hist(
                 &eb,
                 &mut notice_context,
-                &mut diag,
+                &mut notice_cache,
                 claim.end,
-                current0,
+                notice_strike,
                 &mut notice_v,
                 &mut notice_c,
+                true,
             )?;
+            if !claim.put && pending_default_date(problem.contract)? != Some(claim.end) {
+                let _ = close_observation_hist(
+                    &eb,
+                    &mut notice_context,
+                    &mut diag,
+                    claim.end,
+                    notice_strike,
+                    &mut notice_v,
+                    &mut notice_c,
+                )?;
+            }
+            let _ = evolve_hist(
+                &eb,
+                &mut notice_v,
+                &mut notice_c,
+                start,
+                end,
+                notice_strike,
+                key,
+                problem.contract,
+                request,
+                &mut diag,
+                &mut notice_context,
+                &mut notice_cache,
+                None,
+            )?;
+            key = key.saturating_add(1);
+            notice_values.insert(format!("{id}#{notice_index}"), (notice_v, notice_c));
         }
-        let _ = evolve_hist(
-            &eb,
-            &mut notice_v,
-            &mut notice_c,
-            start,
-            end,
-            current0,
-            key,
-            problem.contract,
-            request,
-            &mut diag,
-            &mut notice_context,
-            &mut notice_cache,
-            None,
-        )?;
-        key = key.saturating_add(1);
-        notice_values.insert(id.clone(), (notice_v, notice_c));
     }
     let mut event_context = HistEventContext {
         problem,
@@ -3950,6 +4565,7 @@ fn solve_vwap_pide(
         times: &parts.times,
         projection: prepared.numerics.projection,
         notice: None,
+        notice_index: None,
         notices: &notice_values,
     };
     if problem.fixings.is_empty() {
@@ -3957,6 +4573,7 @@ fn solve_vwap_pide(
     }
     let active_indices = active_fixing_indices(problem);
     if active_indices.is_empty() {
+        event_context.notice_index = Some(strike_nodes.len());
         evolve_hist(
             &eb,
             &mut cont_current0.0,
@@ -3991,6 +4608,7 @@ fn solve_vwap_pide(
             // Roll every strike continuation to this fixing's effective date,
             // applying the post-action conversion obstacle on its own strike.
             for (m, _) in strike_nodes.iter().enumerate() {
+                event_context.notice_index = Some(m);
                 let (grid_v, grid_c) = &mut cont_grids[m];
                 cont_strikes[m] = evolve_hist(
                     &eb,
@@ -4009,6 +4627,7 @@ fn solve_vwap_pide(
                 )?;
                 key = key.saturating_add(1);
             }
+            event_context.notice_index = Some(strike_nodes.len());
             cont_current_strike = evolve_hist(
                 &eb,
                 &mut cont_current0.0,
@@ -4061,6 +4680,7 @@ fn solve_vwap_pide(
                         &mut basis_cache,
                         &mut cont_strikes[m],
                         &notice_values,
+                        Some(m),
                     )?);
                 }
                 let next_current = stream_fixing_grid(
@@ -4087,6 +4707,7 @@ fn solve_vwap_pide(
                     &mut basis_cache,
                     &mut cont_current_strike,
                     &notice_values,
+                    Some(strike_nodes.len()),
                 )?;
                 cont_grids = next_grids;
                 cont_current0 = next_current;
@@ -4118,6 +4739,7 @@ fn solve_vwap_pide(
                     &mut basis_cache,
                     &mut cont_current_strike,
                     &notice_values,
+                    Some(strike_nodes.len()),
                 )?;
                 let root = eb.seed(problem.market.spot, EbTwoNameRiskParameter::Spot);
                 let h = parts.legal.initial;
@@ -4157,12 +4779,16 @@ pub fn price_cb_vwap_rolling_reset_with_tangents(
 ) -> Result<CbVwapRollingResetReport, CbPricingError> {
     validate_request(problem, prepared, request)?;
     let (price, cash, diagnostics) = solve_vwap_pide(problem, prepared, request.parameters, false)?;
+    let mut transport_work = diagnostics.transport_work.max(prepared.transport_work);
     let mut sensitivities = Vec::with_capacity(request.parameters.len());
     let mut unavailable = [false; 32];
     for (lane, parameter) in request.parameters.iter().enumerate() {
         if diagnostics.kinks[lane] || diagnostics.ties[lane] {
-            let (shadow_price, shadow_cash, _) =
+            let (shadow_price, shadow_cash, shadow) =
                 solve_vwap_pide(problem, prepared, std::slice::from_ref(parameter), true)?;
+            transport_work = transport_work
+                .checked_add(shadow.transport_work.max(prepared.transport_work))
+                .ok_or_else(|| limit("VWAP shadow transport-work overflow"))?;
             unavailable[lane] = (price.val - shadow_price.val).abs()
                 > 1e-10 * (1.0 + price.val.abs())
                 || (price.d[lane] - shadow_price.d[0]).abs()
@@ -4202,7 +4828,7 @@ pub fn price_cb_vwap_rolling_reset_with_tangents(
         sensitivities,
         history_states: parts_history_states(problem, prepared)?,
         peak_active_cells: diagnostics.peak_cells.max(prepared.peak_active_cells),
-        transport_work: diagnostics.transport_work.max(prepared.transport_work),
+        transport_work,
         pending_cohorts: diagnostics.pending_cohorts,
         max_mass_residual: diagnostics.mass_residual,
         max_stock_moment_residual: diagnostics.stock_residual,

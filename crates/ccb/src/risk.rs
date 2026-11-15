@@ -3706,7 +3706,10 @@ fn credit_discounted_bond_floor(
         })
         .sum::<f64>();
     let maturity = contract.event_grid.times.last().copied().unwrap_or(0.0);
-    floor += contract.state.outstanding_principal
+    // Recovery is paid on the notional outstanding after every principal
+    // event effective at maturity, not on the valuation-date snapshot.
+    let maturity_principal = contract.outstanding_principal_after_events_at(maturity);
+    floor += maturity_principal
         * recovery
         * market.discount_factor(maturity)
         * (1.0 - market.survival_probability(maturity));

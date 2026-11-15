@@ -375,8 +375,10 @@ fn node_spots_into<T: Real>(
             a + *p * tree.state_exp[(idx as isize - tree.j_bounds[m] + tree.j_max) as usize]
         })
         .max_val(T::from_f64(1e-14));
+    let inv_den = T::one() / den;
     for (idx, (slot, _)) in out.iter_mut().zip(&tree.states[m]).enumerate() {
-        *slot = fwd * tree.state_exp[(idx as isize - tree.j_bounds[m] + tree.j_max) as usize] / den;
+        *slot =
+            fwd * tree.state_exp[(idx as isize - tree.j_bounds[m] + tree.j_max) as usize] * inv_den;
     }
 }
 

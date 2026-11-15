@@ -3,6 +3,7 @@ pub mod amc;
 pub mod paths;
 pub mod rng;
 pub use amc::*;
+pub use paths::AsianArithmeticRqmcSpec;
 pub use paths::*;
 pub use rng::*;
 

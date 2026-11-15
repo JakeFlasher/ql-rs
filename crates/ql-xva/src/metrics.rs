@@ -1,4 +1,3 @@
-#![allow(clippy::too_many_arguments)]
 use crate::NpvCube;
 use ql_ad::Real;
 use ql_curves::YieldTermStructure;
@@ -145,6 +144,21 @@ pub struct BrigoPallaviciniCtdCollateralXvaReport<T: Real = f64> {
     pub replacement_cost_closeout_bcva: T,
     pub closeout_contagion_spread_impact: T,
 }
+
+fn ctd_mean_reversion_integral<T: Real>(a: T, t: T) -> T {
+    // (1-exp(-2*a*t))/(2*a), with the exact zero-mean-reversion jet.
+    let x = a.val() * t.val();
+    if x.abs() < 1e-6 {
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let t4 = t3 * t;
+        let t5 = t4 * t;
+        t - a * t2 + a * a * t3 * (2.0 / 3.0) - a * a * a * t4 / 3.0
+            + a * a * a * a * t5 * (2.0 / 15.0)
+    } else {
+        -(-a * (t * 2.0)).exp_m1() / (a * 2.0)
+    }
+}
 fn clark_max2<T: Real>(mu1: T, v1_sq: T, mu2: T, v2_sq: T, rho12: T) -> (T, T, T) {
     let v1 = v1_sq.max_val(T::from_f64(1e-16)).sqrt();
     let v2 = v2_sq.max_val(T::from_f64(1e-16)).sqrt();
@@ -176,8 +190,6 @@ pub fn compute_brigo_pallavicini_ctd_collateral_and_closeout_xva<T: Real>(
     let v1_sq = s.csa_vol_ccy1 * s.csa_vol_ccy1;
     let v2_sq = s.csa_vol_ccy2 * s.csa_vol_ccy2;
     let v3_sq = s.csa_vol_ccy3 * s.csa_vol_ccy3;
-    let two_mr = T::from_f64(2.0) * s.csa_mean_reversion;
-    let two_mr_den = T::from_f64(2.0) * s.csa_mean_reversion.max_val(T::from_f64(1e-12));
     let mut mus = Vec::with_capacity(n);
     for k in 0..n {
         let t = T::from_f64(k as f64 + 0.5) * dt;
@@ -186,7 +198,7 @@ pub fn compute_brigo_pallavicini_ctd_collateral_and_closeout_xva<T: Real>(
             integ += maxs * dt;
             continue;
         }
-        let g = (T::one() - (-two_mr * t).exp()) / two_mr_den;
+        let g = ctd_mean_reversion_integral(s.csa_mean_reversion, t);
         let v1 = v1_sq * g;
         let v2 = v2_sq * g;
         let v3 = v3_sq * g;
@@ -1350,6 +1362,9 @@ pub fn compute_mpor_xva<T: Real>(
     if s.mpor_years <= 0.0 && !has_cf {
         return compute_xva(cube, curve, Some(&s.csa), hc, lc, hs, ls, fs);
     }
+    if cube.times.is_empty() || cube.n_paths == 0 || cube.n_netting_sets == 0 {
+        return compute_xva(cube, curve, Some(&s.csa), hc, lc, hs, ls, fs);
+    }
     let mut adj = NpvCube::new(cube.n_netting_sets, cube.times.clone(), cube.n_paths);
     for (k, &t) in cube.times.iter().enumerate() {
         let lag = (t - s.mpor_years.max(0.0)).max(0.0);
@@ -1446,6 +1461,112 @@ pub fn price_contingent_cds<T: Real>(
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum ContingentCdsError {
+    NettingSetOutOfRange,
+    NonFiniteInput(String),
+    InvalidTimeGrid,
+}
+
+impl std::fmt::Display for ContingentCdsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NettingSetOutOfRange => {
+                f.write_str("contingent CDS netting-set index is out of range")
+            }
+            Self::NonFiniteInput(name) => write!(f, "non-finite contingent CDS input: {name}"),
+            Self::InvalidTimeGrid => f.write_str("contingent CDS cube times are not increasing"),
+        }
+    }
+}
+
+impl std::error::Error for ContingentCdsError {}
+
+/// Checked contingent-CDS pricer.  Unlike the compatibility wrapper above,
+/// this path rejects an out-of-range netting-set index instead of pricing the
+/// last CSA by clamping it.
+pub fn try_price_contingent_cds<T: Real>(
+    cube: &NpvCube<T>,
+    netting_set_idx: usize,
+    csa: Option<&CsaSpec>,
+    curve: &impl YieldTermStructure<T>,
+    hazard_rate: T,
+    loss_given_default: T,
+    running_spread: T,
+) -> Result<(T, T, T), ContingentCdsError> {
+    if cube.n_netting_sets == 0 || cube.n_paths == 0 || cube.times.is_empty() {
+        return Ok((T::zero(), T::zero(), T::zero()));
+    }
+    if netting_set_idx >= cube.n_netting_sets {
+        return Err(ContingentCdsError::NettingSetOutOfRange);
+    }
+    if cube.data.iter().any(|x| !x.all_lanes_finite()) {
+        return Err(ContingentCdsError::NonFiniteInput("cube data".into()));
+    }
+    if cube.times.iter().any(|t| !t.is_finite() || *t < 0.0)
+        || cube.times.windows(2).any(|w| w[1] <= w[0])
+    {
+        return Err(ContingentCdsError::InvalidTimeGrid);
+    }
+    for (name, value) in [
+        ("hazard rate", hazard_rate),
+        ("loss given default", loss_given_default),
+        ("running spread", running_spread),
+    ] {
+        if !value.all_lanes_finite() {
+            return Err(ContingentCdsError::NonFiniteInput(name.into()));
+        }
+    }
+    if hazard_rate.val() < 0.0 || !(0.0..=1.0).contains(&loss_given_default.val()) {
+        return Err(ContingentCdsError::NonFiniteInput(
+            "credit parameters".into(),
+        ));
+    }
+    if let Some(c) = csa
+        && (!c.threshold_cpty.is_finite()
+            || !c.threshold_self.is_finite()
+            || !c.mta.is_finite()
+            || c.threshold_cpty < 0.0
+            || c.threshold_self < 0.0
+            || c.mta < 0.0)
+    {
+        return Err(ContingentCdsError::NonFiniteInput("CSA terms".into()));
+    }
+    let mut prot = T::zero();
+    let mut prem = T::zero();
+    let mut prev = T::one();
+    for (k, &t) in cube.times.iter().enumerate() {
+        let mut e = T::zero();
+        for &v in cube
+            .time_slice(netting_set_idx, k)
+            .iter()
+            .take(cube.n_paths)
+        {
+            let x = csa.map_or(v, |c| c.collateralized_exposure(v));
+            e += x.max_val(T::zero());
+        }
+        e /= T::from_f64(cube.n_paths as f64);
+        let q = (-hazard_rate * t).exp();
+        let df = curve.discount_factor(t);
+        prot += df * loss_given_default * e * (prev - q);
+        let dt = if k == 0 { t } else { t - cube.times[k - 1] };
+        prem += df * e * (prev + q) * 0.5 * dt;
+        prev = q;
+    }
+    let fair = if prem.val().abs() > 1e-14 {
+        prot / prem
+    } else {
+        T::zero()
+    };
+    let premium = prem * running_spread;
+    if ![prot, premium, fair].iter().all(|x| x.all_lanes_finite()) {
+        return Err(ContingentCdsError::NonFiniteInput(
+            "contingent CDS output".into(),
+        ));
+    }
+    Ok((prot, premium, fair))
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct BrigoVrinsWwmCvaSpec<T: Real = f64> {
     pub times: Vec<f64>,
     pub discount_rate: T,
@@ -1485,7 +1606,7 @@ fn brigo_vrins_cir_survival<T: Real>(y0: T, kappa: T, theta: T, psi: T, t: f64, 
     (log_a - b_t * y0 - psi * t).exp()
 }
 
-fn brigo_vrins_theta_drift<T: Real>(
+struct BrigoVrinsThetaArgs<T: Real> {
     y0: T,
     kappa: T,
     theta: T,
@@ -1495,18 +1616,21 @@ fn brigo_vrins_theta_drift<T: Real>(
     s: f64,
     t: f64,
     h: T,
-) -> T {
-    let tau = (t - s).max(0.0);
-    let e_ht = (h * tau).exp();
-    let denom = h + (kappa + h) * (e_ht - T::one()) * 0.5;
+}
+
+fn brigo_vrins_theta_drift<T: Real>(args: BrigoVrinsThetaArgs<T>) -> T {
+    let tau = (args.t - args.s).max(0.0);
+    let e_ht = (args.h * tau).exp();
+    let denom = args.h + (args.kappa + args.h) * (e_ht - T::one()) * 0.5;
     let b_cir = (e_ht - T::one()) / denom;
-    let h_over_d = h / denom;
+    let h_over_d = args.h / denom;
     let bt_cir = e_ht * h_over_d * h_over_d;
-    let e_ks = (-kappa * s).exp();
-    let lam_bar = (psi + y0 * e_ks + theta * (T::one() - e_ks)).max_val(T::from_f64(1e-8));
-    let denom_wwm =
-        (bt_cir * lam_bar - psi + bt_cir * psi + kappa_theta * b_cir).max_val(T::from_f64(1e-12));
-    rho_nu_sig * lam_bar.sqrt() * (bt_cir / denom_wwm - b_cir)
+    let e_ks = (-args.kappa * args.s).exp();
+    let lam_bar =
+        (args.psi + args.y0 * e_ks + args.theta * (T::one() - e_ks)).max_val(T::from_f64(1e-8));
+    let denom_wwm = (bt_cir * lam_bar - args.psi + bt_cir * args.psi + args.kappa_theta * b_cir)
+        .max_val(T::from_f64(1e-12));
+    args.rho_nu_sig * lam_bar.sqrt() * (bt_cir / denom_wwm - b_cir)
 }
 
 /// Brigo & Vrins (2018) Wrong-Way Measure (`WWM`) CIR++ drift-adjusted analytical CVA
@@ -1565,17 +1689,17 @@ pub fn compute_brigo_vrins_wwm_cva<T: Real>(
         let mut shift = T::zero();
         for m in 0..4 {
             let u = mid + half * GL4_X[m];
-            let th_u = brigo_vrins_theta_drift(
-                spec.y0,
-                spec.cir_kappa,
-                spec.cir_theta,
+            let th_u = brigo_vrins_theta_drift(BrigoVrinsThetaArgs {
+                y0: spec.y0,
+                kappa: spec.cir_kappa,
+                theta: spec.cir_theta,
                 kappa_theta,
-                spec.intensity_shift_psi,
+                psi: spec.intensity_shift_psi,
                 rho_nu_sig,
-                u,
-                tk,
+                s: u,
+                t: tk,
                 h,
-            );
+            });
             if spec.is_brownian_bridge_swap {
                 let bridge_factor = (t_max - tk) / (t_max - u).max(1e-6);
                 shift += th_u * (bridge_factor * half * GL4_W[m]);

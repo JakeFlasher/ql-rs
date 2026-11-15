@@ -511,15 +511,20 @@ const GH16_W: [f64; 16] = [
 ];
 
 fn inv_norm_cdf_generic<T: Real>(p: T) -> T {
-    let p_clamped = p.val().clamp(1e-12, 1.0 - 1e-12);
-    let x0 = ql_math::inv_norm_cdf(p_clamped);
-    let mut x = T::from_f64(x0);
-    for _ in 0..3 {
-        let err = x.norm_cdf() - p;
-        let pdf = x.norm_pdf().max_val(T::from_f64(1e-14));
-        x -= err / pdf;
+    if !p.all_lanes_finite() {
+        return T::from_f64(f64::NAN);
     }
-    x
+    if p.val() <= 0.0 {
+        return T::from_f64(f64::NEG_INFINITY);
+    }
+    if p.val() >= 1.0 {
+        return T::from_f64(f64::INFINITY);
+    }
+    let Ok(x0) = ql_math::try_inv_norm_cdf_f64(p.val()) else {
+        return T::from_f64(f64::NAN);
+    };
+    let pdf = ql_math::norm_pdf(x0);
+    ql_ad::ift_lift_1d(x0, |x: T| x.norm_cdf() - p, T::from_f64(pdf), -x0 * pdf)
 }
 
 /// Morini & Brigo (2008 / 2011) Arbitrage-Free "No-Armageddon" Credit Index Option engine
@@ -556,26 +561,33 @@ pub fn price_morini_brigo_credit_index_option<T: Real>(
     }
     let annuity_safe = annuity.max_val(T::from_f64(1e-12));
     let df_ta = discount_curve.discount_factor(ta);
-    let def_prob_ta = (T::one() - q_ta)
-        .max_val(T::from_f64(1e-12))
-        .min_val(T::from_f64(1.0 - 1e-12));
+    let def_prob_ta = (T::one() - q_ta).max_val(T::zero()).min_val(T::one());
     let fep_pv = lgd * df_ta * def_prob_ta;
     let s_tilde = (prot_leg + fep_pv) / annuity_safe;
 
     // 1-Factor Gaussian copula Armageddon probability P(tau_hat <= T_A) via 16-pt Gauss-Hermite
     let c_thresh = inv_norm_cdf_generic(def_prob_ta);
-    let sqrt_rho = (rho + T::from_f64(1e-16)).sqrt();
+    let sqrt_rho = if rho.val() == 0.0 {
+        T::zero()
+    } else {
+        rho.sqrt()
+    };
     let sqrt_1m_rho = (T::one() - rho).max_val(T::from_f64(1e-12)).sqrt();
     let inv_sqrt_pi = 1.0 / std::f64::consts::PI.sqrt();
-    let mut p_arm = T::zero();
-    for m in 0..16 {
-        let z = T::from_f64(GH16_X[m] * std::f64::consts::SQRT_2);
-        let cond_p = ((c_thresh - sqrt_rho * z) / sqrt_1m_rho)
-            .norm_cdf()
-            .max_val(T::from_f64(1e-15));
-        let prod_n = (cond_p.ln() * (n_names as f64)).exp();
-        p_arm += prod_n * (GH16_W[m] * inv_sqrt_pi);
-    }
+    let mut p_arm = if rho.val() == 0.0 {
+        def_prob_ta.powf(n_names as f64)
+    } else {
+        let mut sum = T::zero();
+        for m in 0..16 {
+            let z = T::from_f64(GH16_X[m] * std::f64::consts::SQRT_2);
+            let cond_p = ((c_thresh - sqrt_rho * z) / sqrt_1m_rho)
+                .norm_cdf()
+                .max_val(T::zero());
+            let prod_n = (cond_p.ln() * (n_names as f64)).exp();
+            sum += prod_n * (GH16_W[m] * inv_sqrt_pi);
+        }
+        sum
+    };
     p_arm = p_arm.min_val(def_prob_ta).max_val(T::zero());
 
     let o2_arm = lgd * df_ta * p_arm;
@@ -772,8 +784,8 @@ pub struct SchonbucherCdsSwaptionFepReport<T: Real = f64> {
 pub fn evaluate_schonbucher_cds_swaption_and_fep<T: Real>(
     spec: &SchonbucherCdsSwaptionFepSpec<T>,
 ) -> SchonbucherCdsSwaptionFepReport<T> {
-    let lam = spec.hazard_rate_lambda.max_val(T::from_f64(1e-5));
-    let r = spec.risk_free_rate.max_val(T::from_f64(1e-4));
+    let lam = spec.hazard_rate_lambda.max_val(T::zero());
+    let r = spec.risk_free_rate;
     let lgd = T::one() - spec.recovery_rate;
     let te = spec.option_expiry_te.max_val(T::from_f64(0.05));
     let tm = spec.swap_tenor_tm.max_val(T::from_f64(0.5));
@@ -783,27 +795,49 @@ pub fn evaluate_schonbucher_cds_swaption_and_fep<T: Real>(
     // Forward survival-contingent risky annuity A(0; T_e, T_e + T_M):
     let u = r + lam;
     let df_surv_te = (-u * te).exp();
-    let fwd_rpv01 = df_surv_te * (T::one() - (-u * tm).exp()) / u;
+    let ut = u * tm;
+    let annuity_kernel = if ut.val().abs() <= 1e-5 {
+        let ut2 = ut * ut;
+        let ut3 = ut2 * ut;
+        tm * (T::one() - ut * 0.5 + ut2 / 6.0 - ut3 / 24.0)
+    } else {
+        -(-ut).exp_m1() / u
+    };
+    let fwd_rpv01 = df_surv_te * annuity_kernel;
 
     // Knockout forward CDS par spread S_fwd = (1 - R) * lambda:
     let s_fwd = lgd * lam;
 
     // Front-End Protection (FEP) PV for default prior to option expiry T_e:
-    let fep_pv = lgd * lam * (T::one() - df_surv_te) / u;
+    let u_te = u * te;
+    let fep_kernel = if u_te.val().abs() <= 1e-5 {
+        let u2 = u_te * u_te;
+        let u3 = u2 * u_te;
+        te * (T::one() - u_te * 0.5 + u2 / 6.0 - u3 / 24.0)
+    } else {
+        -(-u_te).exp_m1() / u
+    };
+    let fep_pv = lgd * lam * fep_kernel;
     let s_fep = s_fwd + fep_pv / fwd_rpv01.max_val(T::from_f64(1e-8));
 
     // Black-76 under risky annuity numéraire for knockout payer/receiver swaption:
     let std = sig * te.sqrt();
     let half_std2 = T::from_f64(0.5) * std * std;
-    let d1_ko = ((s_fwd / k).ln() + half_std2) / std;
-    let d2_ko = d1_ko - std;
-    let payer_ko = fwd_rpv01 * (s_fwd * norm_cdf(d1_ko) - k * norm_cdf(d2_ko));
-    let receiver_ko = fwd_rpv01 * (k * norm_cdf(-d2_ko) - s_fwd * norm_cdf(-d1_ko));
+    let black_prices = |s_adj: T| {
+        if s_adj.val() <= 0.0 {
+            return (T::zero(), fwd_rpv01 * k);
+        }
+        let d1 = ((s_adj / k).ln() + half_std2) / std;
+        let d2 = d1 - std;
+        (
+            fwd_rpv01 * (s_adj * norm_cdf(d1) - k * norm_cdf(d2)),
+            fwd_rpv01 * (k * norm_cdf(-d2) - s_adj * norm_cdf(-d1)),
+        )
+    };
+    let (payer_ko, receiver_ko) = black_prices(s_fwd);
 
     // Non-knockout payer swaption using FEP-adjusted forward spread S_FEP:
-    let d1_fep = ((s_fep / k).ln() + half_std2) / std;
-    let d2_fep = d1_fep - std;
-    let payer_fep = fwd_rpv01 * (s_fep * norm_cdf(d1_fep) - k * norm_cdf(d2_fep));
+    let (payer_fep, _) = black_prices(s_fep);
 
     // Risky-annuity Put-Call Parity: Payer_KO - Receiver_KO == A(0; T_e, T_M) * (S_fwd - K)
     let pcp_err = ((payer_ko - receiver_ko) - fwd_rpv01 * (s_fwd - k)).abs();
@@ -846,15 +880,23 @@ pub struct OKaneIsdaStandardCdsUpfrontReport<T: Real = f64> {
 }
 
 fn evaluate_okane_isda_standard_cds_upfront_triangle_clean_rpv01<T: Real>(r: T, lam: T, t: T) -> T {
-    let denom = (r + lam).max_val(T::from_f64(1e-6));
-    (T::one() - (-(r + lam) * t).exp()) / denom
+    let y = r + lam;
+    let yt = y * t;
+    if yt.val().abs() <= 1e-5 {
+        let yt2 = yt * yt;
+        let yt3 = yt2 * yt;
+        let yt4 = yt3 * yt;
+        t * (T::one() - yt * 0.5 + yt2 / 6.0 - yt3 / 24.0 + yt4 / 120.0)
+    } else {
+        -(-yt).exp_m1() / y
+    }
 }
 
 pub fn evaluate_okane_isda_standard_cds_upfront_triangle<T: Real>(
     spec: &OKaneIsdaStandardCdsUpfrontSpec<T>,
 ) -> OKaneIsdaStandardCdsUpfrontReport<T> {
     let lgd = (T::one() - spec.recovery_rate_r).max_val(T::from_f64(0.05));
-    let s = spec.market_par_spread_s.max_val(T::from_f64(1e-5));
+    let s = spec.market_par_spread_s.max_val(T::zero());
     let c = spec.standard_running_coupon_c;
     let r = spec.ois_zero_rate_r;
     let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
@@ -4421,5 +4463,77 @@ pub fn evaluate_gordy_asrf_granularity<S: Real>(
         expected_loss,
         economic_capital,
         tail_loss,
+    }
+}
+
+#[cfg(test)]
+mod annuity_regression_tests {
+    use super::*;
+    use ql_ad::Dual2;
+
+    #[test]
+    fn discounted_credit_annuities_have_the_correct_sign_and_zero_rate_limit() {
+        for rate in [-0.03_f64, 0.0, 1e-9, 0.05] {
+            let t = 5.0;
+            let expected = if rate == 0.0 {
+                t
+            } else {
+                -(-rate * t).exp_m1() / rate
+            };
+            let clean = evaluate_okane_isda_standard_cds_upfront_triangle_clean_rpv01(rate, 0.0, t);
+            assert!((clean - expected).abs() < 1e-13);
+            let spec = SchonbucherCdsSwaptionFepSpec {
+                hazard_rate_lambda: 0.02,
+                recovery_rate: 0.4,
+                risk_free_rate: rate - 0.02,
+                option_expiry_te: 1.0,
+                swap_tenor_tm: t,
+                strike_spread_k: 0.01,
+                spread_lognormal_vol_sigma: 0.4,
+            };
+            let report = evaluate_schonbucher_cds_swaption_and_fep(&spec);
+            let fep_kernel = if rate == 0.0 {
+                1.0
+            } else {
+                -(-rate).exp_m1() / rate
+            };
+            assert!((report.forward_risky_annuity_rpv01 - (-rate).exp() * expected).abs() < 1e-13);
+            assert!((report.front_end_protection_pv - 0.012 * fep_kernel).abs() < 1e-14);
+            assert!(report.knockout_payer_swaption_bps.is_finite());
+            assert!(report.non_knockout_payer_swaption_bps.is_finite());
+            assert!(report.risky_put_call_parity_error < 1e-14);
+        }
+    }
+
+    #[test]
+    fn zero_spread_black_limits_keep_finite_second_order_jets() {
+        let c = Dual2::<2>::from_value;
+        for (hazard, recovery) in [(0.0, 0.4), (0.02, 1.0)] {
+            let report =
+                evaluate_schonbucher_cds_swaption_and_fep(&SchonbucherCdsSwaptionFepSpec {
+                    hazard_rate_lambda: Dual2::variable(hazard, 0),
+                    recovery_rate: c(recovery),
+                    risk_free_rate: Dual2::variable(0.03, 1),
+                    option_expiry_te: c(1.0),
+                    swap_tenor_tm: c(5.0),
+                    strike_spread_k: c(0.01),
+                    spread_lognormal_vol_sigma: c(0.4),
+                });
+            for payer in [
+                report.knockout_payer_swaption_bps,
+                report.non_knockout_payer_swaption_bps,
+            ] {
+                assert_eq!(payer.val, 0.0);
+                assert_eq!(payer.d1, [0.0; 2]);
+                assert_eq!(payer.d2, [[0.0; 2]; 2]);
+            }
+            let expected = report.forward_risky_annuity_rpv01 * c(0.01) * c(1e4);
+            let receiver = report.receiver_swaption_bps;
+            assert!(receiver.all_lanes_finite());
+            assert_eq!(receiver.val, expected.val);
+            assert_eq!(receiver.d1, expected.d1);
+            assert_eq!(receiver.d2, expected.d2);
+            assert_eq!(report.risky_put_call_parity_error.val, 0.0);
+        }
     }
 }

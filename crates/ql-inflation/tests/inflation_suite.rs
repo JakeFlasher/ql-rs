@@ -3,6 +3,111 @@ use ql_curves::{DiscountCurve, FlatForwardCurve};
 use ql_inflation::*;
 use ql_time::Date;
 
+mod cochrane_zero_yield_regressions {
+    use ql_ad::{Dual, Dual2, Real};
+    use ql_inflation::{
+        CochraneFiscalTheoryPriceLevelSpec, evaluate_cochrane_ftpl_and_maturity_inflation_smoothing,
+    };
+
+    fn spec<T: Real>(
+        real_zero_yields: Vec<T>,
+        primary_real_surpluses: Vec<T>,
+        growth: T,
+    ) -> CochraneFiscalTheoryPriceLevelSpec<T> {
+        CochraneFiscalTheoryPriceLevelSpec {
+            debt_maturities_years: vec![T::one()],
+            nominal_debt_face_values: vec![T::from_f64(1000.0)],
+            nominal_zero_yields: vec![T::from_f64(0.03)],
+            real_zero_yields,
+            primary_real_surpluses,
+            terminal_surplus_growth_rate: growth,
+            fiscal_surplus_shock_fraction: T::from_f64(-0.1),
+            expected_future_inflation_rise: T::from_f64(0.01),
+            inflation_risk_beta: T::zero(),
+            inflation_volatility: T::zero(),
+            tips_liquidity_spread: T::zero(),
+        }
+    }
+
+    #[test]
+    fn nonflat_zero_yield_pv_and_analytic_pillar_derivatives() {
+        let r0: f64 = 0.01;
+        let r1: f64 = 0.02;
+        let scalar = evaluate_cochrane_ftpl_and_maturity_inflation_smoothing(&spec(
+            vec![r0, r1],
+            vec![100.0; 2],
+            0.0,
+        ))
+        .real_surplus_present_value;
+        let first = evaluate_cochrane_ftpl_and_maturity_inflation_smoothing(&spec(
+            vec![Dual::<2>::variable(r0, 0), Dual::variable(r1, 1)],
+            vec![Dual::from_value(100.0); 2],
+            Dual::from_value(0.0),
+        ))
+        .real_surplus_present_value;
+        let second = evaluate_cochrane_ftpl_and_maturity_inflation_smoothing(&spec(
+            vec![Dual2::<2>::variable(r0, 0), Dual2::variable(r1, 1)],
+            vec![Dual2::from_value(100.0); 2],
+            Dual2::from_value(0.0),
+        ))
+        .real_surplus_present_value;
+        let expected = 100.0 / 1.01 + 100.0 / 1.02_f64.powi(2) + 100.0 / (0.02 * 1.02_f64.powi(2));
+        for pv in [scalar, first.val, second.val] {
+            assert!((pv - expected).abs() < 1e-11, "{pv:.17} vs {expected:.17}");
+            assert!((pv - 5000.970685303824).abs() < 1e-11);
+        }
+
+        // The last surplus plus terminal value simplifies to 100 * (1/r1 - 1/(1+r1)).
+        let gradient = [
+            -100.0 / (1.0 + r0).powi(2),
+            -100.0 / r1.powi(2) + 100.0 / (1.0 + r1).powi(2),
+        ];
+        let diagonal = [
+            200.0 / (1.0 + r0).powi(3),
+            200.0 / r1.powi(3) - 200.0 / (1.0 + r1).powi(3),
+        ];
+        for i in 0..2 {
+            assert!((first.d[i] - gradient[i]).abs() < 2e-14 * gradient[i].abs());
+            assert!((second.d1[i] - gradient[i]).abs() < 2e-14 * gradient[i].abs());
+            assert!((second.d2[i][i] - diagonal[i]).abs() < 2e-14 * diagonal[i].abs());
+        }
+        assert_eq!(second.d2[0][1], 0.0);
+        assert_eq!(second.d2[1][0], 0.0);
+    }
+
+    #[test]
+    fn integer_discount_powers_cover_horizons_negative_bases_and_missing_yields() {
+        for h in [0, 1, 2, 3, 7, 8, 9, 16, 31] {
+            for (initial_rate, growth, quoted) in
+                [(0.03, 0.01, h), (-2.25, -3.0, h), (0.03, 0.0, 1)]
+            {
+                let rates: Vec<f64> = (0..quoted)
+                    .map(|i| initial_rate + 0.002 * i as f64)
+                    .collect();
+                let surpluses: Vec<_> = (0..h).map(|i| 100.0 + i as f64).collect();
+                let mut expected = 0.0;
+                for (i, &surplus) in surpluses.iter().enumerate() {
+                    let rate = rates.get(i).copied().unwrap_or(0.0);
+                    expected += surplus / (1.0 + rate).powi((i + 1) as i32);
+                }
+                if h > 0 {
+                    let rate = rates.get(h - 1).copied().unwrap_or(0.0);
+                    expected += surpluses[h - 1] * (1.0 + growth)
+                        / ((rate - growth).max(1e-4) * (1.0 + rate).powi(h as i32));
+                }
+                let got = evaluate_cochrane_ftpl_and_maturity_inflation_smoothing(&spec(
+                    rates, surpluses, growth,
+                ))
+                .real_surplus_present_value;
+                assert!(
+                    (got - expected).abs() < 1e-13 * expected.abs().max(1.0),
+                    "h={h}, initial_rate={initial_rate}, quoted={quoted}: {got} vs {expected}"
+                );
+            }
+        }
+    }
+}
+
 fn setup() -> (
     Date,
     DiscountCurve<f64>,

@@ -1444,6 +1444,42 @@ pub(crate) fn clause_counter_slot(
     slot.ok_or_else(|| CbPricingError::InvalidRequest("invalid triggered clause owner".into()))
 }
 
+/// Stable coordinate order used by rolling calibration: triggered calls first,
+/// then puts, then resets.  Inactive clauses do not consume a coordinate.
+pub(crate) fn clause_owner_for_trigger_slot(
+    contract: &ResolvedConvertibleBond,
+    slot: usize,
+) -> Result<ClauseOwner, CbPricingError> {
+    let mut seen = 0usize;
+    for (index, call) in contract.spec.spec.issuer_calls.iter().enumerate() {
+        if call.trigger.is_some() {
+            if seen == slot {
+                return Ok(ClauseOwner::Call(index));
+            }
+            seen += 1;
+        }
+    }
+    for (index, put) in contract.spec.spec.holder_puts.iter().enumerate() {
+        if put.trigger.is_some() {
+            if seen == slot {
+                return Ok(ClauseOwner::Put(index));
+            }
+            seen += 1;
+        }
+    }
+    for (index, reset) in contract.spec.spec.resets.iter().enumerate() {
+        if reset.trigger.is_some() {
+            if seen == slot {
+                return Ok(ClauseOwner::Reset(index));
+            }
+            seen += 1;
+        }
+    }
+    Err(CbPricingError::InvalidRequest(
+        "owner threshold slot out of range".into(),
+    ))
+}
+
 // An entirely absent historical tape is the explicit empty seed. A partial
 // owner tape is malformed, not a license to borrow another clause's history.
 pub(crate) fn owning_counter(
@@ -1773,15 +1809,99 @@ pub(crate) fn recovery_conservation_error(contract: &ResolvedConvertibleBond) ->
         .iter()
         .filter(|event| event.date >= contract.valuation_date)
         .filter_map(|event| match event.kind {
-            EventKind::Default => Some(
-                (event.cash_amount
-                    - contract.state.outstanding_principal
-                        * contract.spec.spec.default_terms.recovery_rate)
-                    .abs(),
-            ),
+            EventKind::Default => {
+                // A dated default is ordered after same-date cashflow events
+                // (including a partial redemption).  The resolved principal
+                // schedule stores the post-event balance, so replay through
+                // the default date to recover the notional immediately before
+                // this particular default cash leg.
+                let principal_before = contract
+                    .state
+                    .principal_schedule
+                    .iter()
+                    .filter(|(date, _)| *date <= event.date)
+                    .map(|(_, principal)| *principal)
+                    .next_back()
+                    .unwrap_or(contract.state.outstanding_principal);
+                Some(
+                    (event.cash_amount
+                        - principal_before * contract.spec.spec.default_terms.recovery_rate)
+                        .abs(),
+                )
+            }
             _ => None,
         })
         .fold(0.0, f64::max)
+}
+
+/// Apply one owner-threshold coordinate to both the legal specification and
+/// the cached resolved event book.  Matching by [`ClauseOwner`] keeps inactive
+/// clauses and source-id ordering from desynchronising the two layers.
+pub(crate) fn override_clause_owner_threshold(
+    contract: &mut ResolvedConvertibleBond,
+    owner: ClauseOwner,
+    threshold: f64,
+) -> Result<(), CbPricingError> {
+    if !threshold.is_finite() {
+        return Err(CbPricingError::InvalidInput(
+            "nonfinite owner threshold".into(),
+        ));
+    }
+    match owner {
+        ClauseOwner::Call(index) => contract
+            .spec
+            .spec
+            .issuer_calls
+            .get_mut(index)
+            .and_then(|call| call.trigger.as_mut())
+            .map(|trigger| trigger.threshold = threshold),
+        ClauseOwner::Put(index) => contract
+            .spec
+            .spec
+            .holder_puts
+            .get_mut(index)
+            .and_then(|put| put.trigger.as_mut())
+            .map(|trigger| trigger.threshold = threshold),
+        ClauseOwner::Reset(index) => contract
+            .spec
+            .spec
+            .resets
+            .get_mut(index)
+            .and_then(|reset| reset.trigger.as_mut())
+            .map(|trigger| trigger.threshold = threshold),
+    }
+    .ok_or_else(|| CbPricingError::InvalidRequest("owner threshold is not triggered".into()))?;
+    let matching_events: Vec<usize> = contract
+        .event_book
+        .events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            (clause_owner(contract, event).ok() == Some(owner)).then_some(index)
+        })
+        .collect();
+    let mut matched_event = false;
+    for index in matching_events {
+        if let Some(event) = contract.event_book.events.get_mut(index) {
+            match &mut event.kind {
+                EventKind::IssuerCall { trigger, .. }
+                | EventKind::HolderPut { trigger, .. }
+                | EventKind::Reset { trigger, .. } => {
+                    if let Some(rule) = trigger.as_mut() {
+                        rule.threshold = threshold;
+                        matched_event = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !matched_event {
+        return Err(CbPricingError::InvalidRequest(
+            "owner threshold has no resolved event".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Passive actions use the event book's priority/source order, not formula rank.

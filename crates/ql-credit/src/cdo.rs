@@ -12,11 +12,21 @@ use std::sync::LazyLock;
 
 /// Standard-normal inverse evaluated in the AD domain using two Newton steps.
 fn inv_norm_cdf_ad<T: Real>(p: T) -> T {
-    let mut x = T::from_f64(ql_math::inv_norm_cdf(p.val().clamp(1e-14, 1.0 - 1e-14)));
-    for _ in 0..2 {
-        x -= (x.norm_cdf() - p) / x.norm_pdf().max_val(T::from_f64(1e-15));
+    if !p.all_lanes_finite() {
+        return T::from_f64(f64::NAN);
     }
-    x
+    if p.val() <= 0.0 {
+        return T::from_f64(f64::NEG_INFINITY);
+    }
+    if p.val() >= 1.0 {
+        return T::from_f64(f64::INFINITY);
+    }
+    let Ok(root) = ql_math::try_inv_norm_cdf_f64(p.val()) else {
+        return T::from_f64(f64::NAN);
+    };
+    let pdf = norm_pdf(root);
+    let fxx = -root * pdf.val();
+    ql_ad::ift_lift_1d(root, |x: T| x.norm_cdf() - p, T::from_f64(pdf), fxx)
 }
 
 /// 32-point Gauss--Hermite nodes and weights for a standard normal integral.
@@ -118,6 +128,28 @@ pub fn gaussian_lhp_expected_tranche_loss<T: Real>(
     attachment: T,
     detachment: T,
 ) -> T {
+    if !default_prob.all_lanes_finite()
+        || !recovery.all_lanes_finite()
+        || !correlation.all_lanes_finite()
+    {
+        return T::from_f64(f64::NAN);
+    }
+    let loss_unit = T::one() - recovery;
+    let width = (detachment - attachment).max_val(T::zero());
+    if default_prob.val() <= 0.0 {
+        return T::zero();
+    }
+    if default_prob.val() >= 1.0 {
+        return (loss_unit - attachment).max_val(T::zero()).min_val(width);
+    }
+    if correlation.val() <= 0.0 {
+        return (loss_unit * default_prob - attachment)
+            .max_val(T::zero())
+            .min_val(width);
+    }
+    if correlation.val() >= 1.0 {
+        return default_prob * (loss_unit - attachment).max_val(T::zero()).min_val(width);
+    }
     let (nodes, weights) = normal_hermite_32();
     let p_inv = inv_norm_cdf_ad(default_prob);
     let rho = correlation
@@ -125,8 +157,6 @@ pub fn gaussian_lhp_expected_tranche_loss<T: Real>(
         .min_val(T::from_f64(1.0 - 1e-14));
     let sr = rho.sqrt();
     let den = (T::one() - rho).sqrt();
-    let loss_unit = T::one() - recovery;
-    let width = (detachment - attachment).max_val(T::zero());
     let mut out = T::zero();
     for (&z, &w) in nodes.iter().zip(weights.iter()) {
         let cond_p = ((p_inv - sr * z) / den).norm_cdf();
@@ -467,53 +497,6 @@ fn kth_to_default_survival_pair_from_qinvs<T: Real>(
     )
 }
 
-fn kth_to_default_survival_pair_from_conditional_probs<T: Real>(
-    k: usize,
-    conditional_probs: &[T],
-    n_issuers: usize,
-    weights: &[f64],
-    skip_idx: Option<usize>,
-    dist: &mut [T],
-) -> (T, T) {
-    if k == 0 {
-        return (T::zero(), T::zero());
-    }
-    let effective_len = n_issuers.saturating_sub(skip_idx.is_some() as usize);
-    if effective_len == 0 {
-        return (T::one(), if k == 1 { T::zero() } else { T::one() });
-    }
-    if k > effective_len + 1 {
-        return (T::one(), T::one());
-    }
-    let mut out = T::zero();
-    let mut out_prev = T::zero();
-    for (node_idx, &weight) in weights.iter().enumerate() {
-        dist.fill(T::zero());
-        dist[0] = T::one();
-        let row = &conditional_probs[node_idx * n_issuers..(node_idx + 1) * n_issuers];
-        for (issuer, &p) in row.iter().enumerate() {
-            if skip_idx == Some(issuer) {
-                continue;
-            }
-            for j in (1..=k).rev() {
-                dist[j] = dist[j] * (T::one() - p) + dist[j - 1] * p;
-            }
-            dist[0] *= T::one() - p;
-        }
-        let prev = dist[..k.saturating_sub(1)]
-            .iter()
-            .copied()
-            .fold(T::zero(), |a, x| a + x);
-        let current = prev + dist[k - 1];
-        out_prev += prev * weight;
-        out += current * weight;
-    }
-    (
-        out.max_val(T::zero()).min_val(T::one()),
-        out_prev.max_val(T::zero()).min_val(T::one()),
-    )
-}
-
 pub fn price_kth_to_default_basket<T: Real>(
     s: &KthToDefaultBasketSpec<T>,
     issuer_curves: &[crate::SurvivalProbabilityCurve<T>],
@@ -551,6 +534,10 @@ pub fn price_kth_to_default_basket<T: Real>(
     let sr = rho.sqrt();
     let den = (T::one() - rho).sqrt();
     let mut conditional_probs = vec![T::zero(); nodes.len() * n_issuers];
+    let width_k = s.k.min(n_issuers).saturating_add(1);
+    let mut prefix = vec![T::zero(); (n_issuers + 1) * width_k];
+    let mut suffix = vec![T::zero(); (n_issuers + 1) * width_k];
+    let mut cavity = vec![T::zero(); width_k];
     for (i, &t) in s.payment_times.iter().enumerate() {
         if !t.is_finite() || t < 0.0 {
             continue;
@@ -574,25 +561,73 @@ pub fn price_kth_to_default_basket<T: Real>(
         let df = discount.discount_factor(t);
         let mut w_lgd = T::zero();
         let mut w_sum = T::zero();
-        for m in 0..ps.len() {
-            let dp = (ps[m] - prev_ps[m]).max_val(T::zero());
-            // The issuer receiving the marginal default increment is
-            // conditioned on exactly k-1 defaults among the other names,
-            // rather than merely fewer than k-1 defaults.  Since the helper
-            // returns P(N < m), the cavity mass is the difference of two
-            // adjacent survival probabilities.
-            let (surv_k, surv_km1) = kth_to_default_survival_pair_from_conditional_probs(
-                s.k,
-                &conditional_probs,
-                n_issuers,
-                weights,
-                Some(m),
-                &mut dist,
-            );
-            let cav = (surv_k - surv_km1).max_val(T::zero());
-            let wm = dp * cav;
-            w_sum += wm;
-            w_lgd += wm * (T::one() - s.recovery_rates.get(m).copied().unwrap_or(T::from_f64(0.4)));
+        // Prefix/suffix Poisson-binomial distributions let every leave-one-out
+        // cavity be assembled in O(k) after one O(Nk) pass, rather than
+        // rebuilding a full DP for each issuer.
+        for node_idx in 0..nodes.len() {
+            let row = &conditional_probs[node_idx * n_issuers..(node_idx + 1) * n_issuers];
+            prefix.fill(T::zero());
+            suffix.fill(T::zero());
+            prefix[0] = T::one();
+            for (issuer, &p_i) in row.iter().enumerate().take(n_issuers) {
+                let src = issuer * width_k;
+                let dst = (issuer + 1) * width_k;
+                for j in 0..width_k {
+                    let stay = prefix[src + j] * (T::one() - p_i);
+                    let add = if j == 0 {
+                        T::zero()
+                    } else {
+                        prefix[src + j - 1] * p_i
+                    };
+                    prefix[dst + j] = stay + add;
+                }
+            }
+            suffix[n_issuers * width_k] = T::one();
+            for (issuer, &p_i) in row.iter().enumerate().take(n_issuers).rev() {
+                let src = (issuer + 1) * width_k;
+                let dst = issuer * width_k;
+                for j in 0..width_k {
+                    let stay = suffix[src + j] * (T::one() - p_i);
+                    let add = if j == 0 {
+                        T::zero()
+                    } else {
+                        suffix[src + j - 1] * p_i
+                    };
+                    suffix[dst + j] = stay + add;
+                }
+            }
+            for m in 0..ps.len() {
+                cavity.fill(T::zero());
+                for left in 0..width_k {
+                    for right in 0..width_k.saturating_sub(left) {
+                        cavity[left + right] +=
+                            prefix[m * width_k + left] * suffix[(m + 1) * width_k + right];
+                    }
+                }
+                let dp = (ps[m] - prev_ps[m]).max_val(T::zero());
+                // The issuer receiving the marginal default increment is
+                // conditioned on exactly k-1 defaults among the other names,
+                // rather than merely fewer than k-1 defaults.  Since the helper
+                // returns P(N < m), the cavity mass is the difference of two
+                // adjacent survival probabilities.
+                let surv_k = cavity[..s.k.min(width_k)]
+                    .iter()
+                    .copied()
+                    .fold(T::zero(), |a, x| a + x);
+                let surv_km1 = cavity[..s.k.saturating_sub(1).min(width_k)]
+                    .iter()
+                    .copied()
+                    .fold(T::zero(), |a, x| a + x);
+                let surv_k = surv_k.max_val(T::zero()).min_val(T::one());
+                let surv_km1 = surv_km1.max_val(T::zero()).min_val(T::one());
+                let cav = (surv_k - surv_km1).max_val(T::zero());
+                let wm = dp * cav * T::from_f64(weights[node_idx]);
+                w_sum += wm;
+                w_lgd +=
+                    wm * (T::one() - s.recovery_rates.get(m).copied().unwrap_or(T::from_f64(0.4)));
+            }
+            // `node_idx` is consumed in the issuer loop; the cavity masses
+            // are weighted by its quadrature weight once below.
         }
         // `dp * cav` is the discrete-time probability that issuer `m` is
         // the k-th defaulter during this period.  Using this probability
@@ -693,8 +728,8 @@ fn base_tranche_legs<T: Real>(
         }
         let dt = t - prev_t;
         let pd = (T::one() - (-hazard_rate * t).exp())
-            .max_val(T::from_f64(1e-12))
-            .min_val(T::from_f64(1.0 - 1e-12));
+            .max_val(T::zero())
+            .min_val(T::one());
         let el = gaussian_lhp_expected_tranche_loss(pd, recovery_rate, rho, T::zero(), k_d);
         let df = (-risk_free_rate * t).exp();
         prot += df * (el - prev_el).max_val(T::zero());
@@ -855,11 +890,23 @@ pub struct OKaneBespokeBaseCorrelationReport<T: Real = f64> {
     pub student_t_tail_dependence_lambda: T,
 }
 pub fn vasicek_lhp_closed_form_base_tranche_loss<T: Real>(p: T, r: T, k: T, rho: T) -> T {
+    if !p.all_lanes_finite() || !r.all_lanes_finite() || !rho.all_lanes_finite() {
+        return T::from_f64(f64::NAN);
+    }
+    if p.val() <= 0.0 {
+        return T::zero();
+    }
+    if p.val() >= 1.0 {
+        return ((T::one() - r) - k).max_val(T::zero());
+    }
+    if rho.val() <= 0.0 {
+        return ((T::one() - r) * p - k).max_val(T::zero());
+    }
     let lg = (T::one() - r).max_val(T::from_f64(1e-12));
     let kn = (k / lg)
         .max_val(T::from_f64(1e-12))
         .min_val(T::one() - T::from_f64(1e-12));
-    let sr = rho.max_val(T::from_f64(1e-12)).sqrt();
+    let sr = rho.min_val(T::one()).sqrt();
     let inv_p = inv_norm_cdf(p);
     let z = (inv_p - ((T::one() - rho).max_val(T::zero())).sqrt() * inv_norm_cdf(kn)) / sr;
     let term1 = lg * bivariate_normal_cdf(inv_p, -z, -sr);

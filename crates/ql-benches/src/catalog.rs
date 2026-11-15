@@ -1,6 +1,7 @@
 use crate::harness::{
     BenchConfig, ComparisonRow, configured_counts, run_comparison, with_config_override,
 };
+use crate::suites::capital_margin_bnb_v15::benchmark_capital_margin_bnb_v15;
 use crate::suites::ccb_curve_quote_upfront_bnb_v14::benchmark_ccb_multipillar_curve_quote_ift_and_upfront_hedge_bnb;
 use crate::suites::ccb_quote_pullback_bnb_v13::benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge;
 use crate::suites::ccb_suite::benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt;
@@ -3632,6 +3633,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt(scale),
         benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge(scale),
         benchmark_ccb_multipillar_curve_quote_ift_and_upfront_hedge_bnb(scale),
+        benchmark_capital_margin_bnb_v15(scale),
     ]
 }
 

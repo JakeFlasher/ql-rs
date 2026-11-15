@@ -237,16 +237,18 @@ pub fn price_markov_functional_1f<T: Real>(
         let tau = (t2 - t1).max(0.0);
         let kt = spec.mean_reversion * tau;
         if kt.val().abs() < 1e-5 {
-            T::from_f64(tau) - spec.mean_reversion * (0.5 * tau * tau)
+            let t = T::from_f64(tau);
+            t - spec.mean_reversion * (t * t * 0.5)
+                + spec.mean_reversion * spec.mean_reversion * (t * t * t / 6.0)
         } else {
-            (T::one() - (-kt).exp()) / spec.mean_reversion
+            -(-kt).exp_m1() / spec.mean_reversion
         }
     };
     let g_tn = g_hw(te, last_t);
     let sig_x = spec.atm_normal_vol * te.sqrt();
 
-    let mut defl_ann = vec![T::zero(); n_q];
-    let mut raw_bond = vec![T::zero(); n_q];
+    let mut defl_ann = [T::zero(); 32];
+    let mut raw_bond = [T::zero(); 32];
     for (idx, &(tau, df_t)) in active_pairs.iter().enumerate() {
         let t = active_times[idx];
         let p0_ratio = df_t / p_tn.max_val(T::from_f64(1e-12));
@@ -268,13 +270,13 @@ pub fn price_markov_functional_1f<T: Real>(
     for q in 0..n_q {
         sum_ann_w += defl_ann[q] * n_weights[q];
     }
-    let mut w_ann = vec![T::zero(); n_q];
+    let mut w_ann = [T::zero(); 32];
     let inv_sum_ann_w = T::one() / sum_ann_w.max_val(T::from_f64(1e-12));
     for q in 0..n_q {
         w_ann[q] = defl_ann[q] * n_weights[q] * inv_sum_ann_w;
     }
 
-    let mut s_raw = vec![T::zero(); n_q];
+    let mut s_raw = [T::zero(); 32];
     let mut mean_s_ann = T::zero();
     let c2_coef = spec.sabr_rho * spec.sabr_nu * sig_x * (te.sqrt() * 0.5);
     let c3_coef = spec.sabr_nu * spec.sabr_nu * sig_x * (te / 6.0);
@@ -286,7 +288,7 @@ pub fn price_markov_functional_1f<T: Real>(
     }
     let shift = s0 - mean_s_ann;
 
-    let mut raw_cms_w = vec![T::zero(); n_q];
+    let mut raw_cms_w = [T::zero(); 32];
     let mut sum_cms_w = T::zero();
     let g_tn_sig_x = g_tn * sig_x;
     for q in 0..n_q {

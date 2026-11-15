@@ -2,6 +2,29 @@ use ql_ad::Real;
 use ql_math::{inv_norm_cdf, norm_cdf};
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum GreenSaCcrLifetimeKvaMvaError {
+    NonFiniteInput(String),
+    InvalidProbability,
+    InvalidTimeGrid,
+    InvalidParameter(String),
+}
+
+impl std::fmt::Display for GreenSaCcrLifetimeKvaMvaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonFiniteInput(name) => write!(f, "non-finite input: {name}"),
+            Self::InvalidProbability => f.write_str("counterparty PD must lie in (0,1)"),
+            Self::InvalidTimeGrid => {
+                f.write_str("time grid must be finite and strictly increasing")
+            }
+            Self::InvalidParameter(name) => write!(f, "invalid parameter: {name}"),
+        }
+    }
+}
+
+impl std::error::Error for GreenSaCcrLifetimeKvaMvaError {}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct GreenSaCcrLifetimeKvaMvaSpec<T: Real = f64> {
     pub time_grid: Vec<f64>,
     pub trade_notional: T,
@@ -30,6 +53,84 @@ pub struct GreenSaCcrLifetimeKvaMvaReport<T: Real = f64> {
     pub net_kva_after_funding_benefit: T,
     pub lifetime_mva: T,
 }
+
+/// Checked service-boundary sibling of [`compute_green_saccr_lifetime_kva_mva`].
+///
+/// In particular, this function validates the open PD interval before calling
+/// the inverse-normal routine.  The legacy function remains available for
+/// trusted callers and retains its historical signature.
+pub fn try_compute_green_saccr_lifetime_kva_mva<T: Real>(
+    s: &GreenSaCcrLifetimeKvaMvaSpec<T>,
+) -> Result<GreenSaCcrLifetimeKvaMvaReport<T>, GreenSaCcrLifetimeKvaMvaError> {
+    let scalar_inputs = [
+        ("trade_notional", s.trade_notional),
+        ("initial_mtm", s.initial_mtm),
+        ("mtm_volatility", s.mtm_volatility),
+        ("collateral_threshold", s.collateral_threshold),
+        ("initial_margin_ratio", s.initial_margin_ratio),
+        ("counterparty_pd", s.counterparty_pd),
+        ("counterparty_lgd", s.counterparty_lgd),
+        ("cva_risk_weight", s.cva_risk_weight),
+        ("capital_ratio_requirement", s.capital_ratio_requirement),
+        ("hurdle_rate_gamma_k", s.hurdle_rate_gamma_k),
+        ("funding_spread_sf", s.funding_spread_sf),
+        ("mva_spread_sm", s.mva_spread_sm),
+        ("risk_free_rate", s.risk_free_rate),
+    ];
+    for (name, value) in scalar_inputs {
+        if !value.all_lanes_finite() {
+            return Err(GreenSaCcrLifetimeKvaMvaError::NonFiniteInput(name.into()));
+        }
+    }
+    if !s.trade_maturity.is_finite() || s.trade_maturity <= 0.0 {
+        return Err(GreenSaCcrLifetimeKvaMvaError::InvalidParameter(
+            "trade maturity".into(),
+        ));
+    }
+    if s.time_grid.iter().any(|t| !t.is_finite() || *t < 0.0)
+        || s.time_grid.windows(2).any(|w| w[1] <= w[0])
+    {
+        return Err(GreenSaCcrLifetimeKvaMvaError::InvalidTimeGrid);
+    }
+    let pd = s.counterparty_pd.val();
+    if !pd.is_finite() || !(0.0..1.0).contains(&pd) {
+        return Err(GreenSaCcrLifetimeKvaMvaError::InvalidProbability);
+    }
+    if !(0.0..=1.0).contains(&s.counterparty_lgd.val())
+        || s.trade_notional.val() < 0.0
+        || s.mtm_volatility.val() < 0.0
+        || s.initial_margin_ratio.val() < 0.0
+        || s.cva_risk_weight.val() < 0.0
+        || s.capital_ratio_requirement.val() < 0.0
+    {
+        return Err(GreenSaCcrLifetimeKvaMvaError::InvalidParameter(
+            "negative notional/volatility/risk parameter".into(),
+        ));
+    }
+    let report = compute_green_saccr_lifetime_kva_mva(s);
+    let finite_profiles = report
+        .ead_profile
+        .iter()
+        .chain(&report.k_ccr_profile)
+        .chain(&report.k_cva_profile)
+        .chain(&report.total_capital_profile)
+        .all(|x| x.all_lanes_finite());
+    if !finite_profiles
+        || ![
+            report.lifetime_kva,
+            report.capital_fva_offset,
+            report.net_kva_after_funding_benefit,
+            report.lifetime_mva,
+        ]
+        .iter()
+        .all(|x| x.all_lanes_finite())
+    {
+        return Err(GreenSaCcrLifetimeKvaMvaError::NonFiniteInput(
+            "SA-CCR lifetime output".into(),
+        ));
+    }
+    Ok(report)
+}
 pub fn compute_green_saccr_lifetime_kva_mva<T: Real>(
     s: &GreenSaCcrLifetimeKvaMvaSpec<T>,
 ) -> GreenSaCcrLifetimeKvaMvaReport<T> {
@@ -43,7 +144,13 @@ pub fn compute_green_saccr_lifetime_kva_mva<T: Real>(
     let mut mva = T::zero();
     let inv_mat = 1.0 / s.trade_maturity.max(1e-8);
     let kv_factor = s.capital_ratio_requirement * s.cva_risk_weight * (0.65 * 12.5 / 1.4);
-    let pd = s.counterparty_pd.max_val(T::from_f64(1e-10));
+    // Keep the legacy non-fallible adapter total at the inverse-normal
+    // boundary.  The checked sibling rejects these values; this clamp merely
+    // prevents a trusted legacy call from panicking.
+    let pd = s
+        .counterparty_pd
+        .max_val(T::from_f64(1e-10))
+        .min_val(T::from_f64(1.0 - 1e-10));
     let lgd = s.counterparty_lgd.max_val(T::from_f64(1e-8));
     let lambda = -(T::one() - pd.min_val(T::from_f64(0.999))).ln();
     let mut zpd = T::from_f64(inv_norm_cdf(pd.val()));
@@ -182,6 +289,150 @@ pub struct SaCcrReport<T: Real> {
     pub multiplier: T,
     pub pfe: T,
     pub ead: T,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SaCcrEadError {
+    NonFiniteInput(String),
+    InvalidParameter(String),
+}
+
+impl std::fmt::Display for SaCcrEadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonFiniteInput(name) => write!(f, "non-finite SA-CCR input: {name}"),
+            Self::InvalidParameter(name) => write!(f, "invalid SA-CCR parameter: {name}"),
+        }
+    }
+}
+
+impl std::error::Error for SaCcrEadError {}
+
+fn validate_sa_ccr_trade<T: Real>(trade: &SaCcrTrade<T>) -> Result<(), SaCcrEadError> {
+    if !trade.mtm.all_lanes_finite() || !trade.notional.all_lanes_finite() {
+        return Err(SaCcrEadError::NonFiniteInput("trade value".into()));
+    }
+    if trade.notional.val() < 0.0 || !trade.maturity.is_finite() || trade.maturity < 0.0 {
+        return Err(SaCcrEadError::InvalidParameter("notional/maturity".into()));
+    }
+    match &trade.asset_class {
+        SaCcrAssetClass::InterestRate {
+            ccy,
+            start_time,
+            end_time,
+        } => {
+            if ccy.trim().is_empty()
+                || !start_time.is_finite()
+                || !end_time.is_finite()
+                || *start_time < 0.0
+                || *end_time < *start_time
+            {
+                return Err(SaCcrEadError::InvalidParameter(
+                    "interest-rate schedule".into(),
+                ));
+            }
+        }
+        SaCcrAssetClass::Fx { pair } => {
+            if pair.trim().is_empty() {
+                return Err(SaCcrEadError::InvalidParameter("FX pair".into()));
+            }
+        }
+        SaCcrAssetClass::Credit {
+            entity,
+            supervisory_factor,
+            ..
+        } => {
+            if entity.trim().is_empty()
+                || !supervisory_factor.is_finite()
+                || *supervisory_factor < 0.0
+            {
+                return Err(SaCcrEadError::InvalidParameter(
+                    "credit entity/supervisory factor".into(),
+                ));
+            }
+        }
+        SaCcrAssetClass::Equity { entity, .. } => {
+            if entity.trim().is_empty() {
+                return Err(SaCcrEadError::InvalidParameter("equity entity".into()));
+            }
+        }
+        SaCcrAssetClass::Commodity {
+            hedging_set,
+            sub_class,
+            supervisory_factor,
+        } => {
+            if hedging_set.trim().is_empty()
+                || sub_class.trim().is_empty()
+                || !supervisory_factor.is_finite()
+                || *supervisory_factor < 0.0
+            {
+                return Err(SaCcrEadError::InvalidParameter(
+                    "commodity hedging set/supervisory factor".into(),
+                ));
+            }
+        }
+    }
+    if let Some(o) = trade.option_spec
+        && (!o.underlying_price.all_lanes_finite()
+            || !o.strike.all_lanes_finite()
+            || !o.expiry.is_finite()
+            || !o.supervisory_vol.is_finite()
+            || !o.shift.is_finite()
+            || o.underlying_price.val() <= 0.0
+            || o.strike.val() <= 0.0
+            || o.expiry < 0.0
+            || o.supervisory_vol < 0.0)
+    {
+        return Err(SaCcrEadError::InvalidParameter(
+            "option specification".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Checked SA-CCR sibling.  The historical `compute_sa_ccr_ead` function is
+/// intentionally left as an unchecked compatibility adapter.
+pub fn try_compute_sa_ccr_ead<T: Real>(
+    ns: &SaCcrNettingSet<T>,
+) -> Result<SaCcrReport<T>, SaCcrEadError> {
+    for value in [ns.collateral, ns.threshold, ns.mta, ns.nica] {
+        if !value.all_lanes_finite() {
+            return Err(SaCcrEadError::NonFiniteInput("CSA value".into()));
+        }
+    }
+    if ns.collateral.val().is_nan()
+        || ns.threshold.val() < 0.0
+        || ns.mta.val() < 0.0
+        || !ns.mpor_years.is_finite()
+        || ns.mpor_years < 0.0
+    {
+        return Err(SaCcrEadError::InvalidParameter("CSA terms".into()));
+    }
+    if ns.is_margined && ns.mpor_years < 10.0 / 250.0 {
+        return Err(SaCcrEadError::InvalidParameter("MPOR floor".into()));
+    }
+    for trade in &ns.trades {
+        validate_sa_ccr_trade(trade)?;
+    }
+    let report = compute_sa_ccr_ead(ns);
+    if ![
+        report.rc,
+        report.add_on_ir,
+        report.add_on_fx,
+        report.add_on_credit,
+        report.add_on_equity,
+        report.add_on_commodity,
+        report.add_on_aggregate,
+        report.multiplier,
+        report.pfe,
+        report.ead,
+    ]
+    .iter()
+    .all(|x| x.all_lanes_finite())
+    {
+        return Err(SaCcrEadError::NonFiniteInput("SA-CCR output".into()));
+    }
+    Ok(report)
 }
 
 fn sd(start: f64, end: f64) -> f64 {
@@ -347,11 +598,20 @@ pub fn compute_sa_ccr_ead<T: Real>(ns: &SaCcrNettingSet<T>) -> SaCcrReport<T> {
         })
         .fold(T::zero(), |a, x| a + x);
     let agg = add_ir + add_fx + add_cr + add_eq + add_com;
-    let multiplier = if (v - collateral).val() >= 0.0 || agg.val() <= 1e-15 {
-        T::one()
+    let net_vm = v - collateral;
+    let multiplier = if agg.val() <= 0.0 {
+        if net_vm.val() < 0.0 {
+            T::from_f64(0.05)
+        } else {
+            T::one()
+        }
     } else {
-        T::one()
-            .min_val(T::from_f64(0.05) + T::from_f64(0.95) * ((v - collateral) / (agg * 1.9)).exp())
+        let arg = net_vm / (agg * 1.9);
+        if arg.val() > 50.0 {
+            T::one()
+        } else {
+            (T::from_f64(0.05) + T::from_f64(0.95) * arg.exp()).min_val(T::one())
+        }
     };
     let pfe = multiplier * agg;
     let ead = T::from_f64(1.4) * (rc + pfe);

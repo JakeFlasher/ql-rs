@@ -1,6 +1,7 @@
 mod eb_panel;
 mod eb_rolling_panel;
 mod rolling_panel;
+mod vwap_reset_panel;
 use crate::afv::{
     AfvPdeConfig, AfvPdeIftGreeksReport, price_afv_pde_with_ift_from_origin,
     price_afv_pde_with_solve_count,
@@ -17,6 +18,7 @@ use ql_credit::SurvivalProbabilityCurve;
 use ql_math::brent_solve;
 pub use rolling_panel::*;
 use serde::{Deserialize, Serialize};
+pub use vwap_reset_panel::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QuoteConvention {
@@ -1211,6 +1213,44 @@ fn ordered_sum(values: impl Iterator<Item = f64>) -> f64 {
     values.into_iter().sum()
 }
 
+/// Ordered robust loss used by every joint calibration evaluator.  Keeping the
+/// tail expression in one place is important: IRLS may use a saturated score,
+/// but acceptance must compare the actual Huber objective rather than its
+/// quadratic surrogate.
+pub(crate) fn huber_loss(residual: f64, delta: f64) -> f64 {
+    if residual.abs() <= delta {
+        0.5 * residual * residual
+    } else {
+        delta * (residual.abs() - 0.5 * delta)
+    }
+}
+
+pub(crate) fn prior_loss(value: f64, center: f64, precision: f64, scale: f64) -> f64 {
+    0.5 * precision * ((value - center) / scale).powi(2)
+}
+
+/// Commutative branch ordering.  A row may have several requested lanes and
+/// the order in which the engine returns them must not decide the diagnostic.
+pub(crate) fn merge_delivery_status(
+    left: DeliveryDerivativeStatus,
+    right: DeliveryDerivativeStatus,
+) -> DeliveryDerivativeStatus {
+    fn rank(status: DeliveryDerivativeStatus) -> u8 {
+        match status {
+            DeliveryDerivativeStatus::SmoothBranch => 0,
+            DeliveryDerivativeStatus::InterpolationKnot => 1,
+            DeliveryDerivativeStatus::ExerciseTie => 2,
+            DeliveryDerivativeStatus::ParameterBoundary => 3,
+            DeliveryDerivativeStatus::NumericalDomainBoundary => 4,
+        }
+    }
+    if rank(right) > rank(left) {
+        right
+    } else {
+        left
+    }
+}
+
 fn joint_evaluation(
     model_prices: Vec<f64>,
     residuals: Vec<f64>,
@@ -1231,12 +1271,7 @@ fn joint_evaluation(
         // ordinary two-sided IFT derivative is not defined there.
         let kink = huber.is_some_and(|d| (r.abs() - d).abs() <= 1e-11);
         curvature_weights.push(if outside || kink { 0.0 } else { w });
-        w * if outside {
-            let d = huber.unwrap_or(0.0);
-            d * (r.abs() - 0.5 * d)
-        } else {
-            0.5 * r * r
-        }
+        w * huber_loss(r, huber.unwrap_or(f64::INFINITY))
     }));
     if !weighted_objective.is_finite()
         || model_prices
@@ -2599,10 +2634,12 @@ fn jump_fit_evaluate(
         e.weights.push(robust);
     }
     for j in 0..x.len() {
-        losses.push(
-            0.5 * config.prior_precision[j]
-                * ((x[j] - config.prior_center[j]) / config.scales[j]).powi(2),
-        );
+        losses.push(prior_loss(
+            x[j],
+            config.prior_center[j],
+            config.prior_precision[j],
+            config.scales[j],
+        ));
     }
     e.objective = ordered_sum(losses.into_iter());
     Ok(e)
@@ -3151,8 +3188,14 @@ fn delivery_quote_inverse(
     exact_tolerance: f64,
 ) -> Option<Vec<Vec<f64>>> {
     let n = cfg.scales.len();
+    let free_count = cfg
+        .bounds
+        .iter()
+        .filter(|(lower, upper)| lower < upper)
+        .count();
     if n == 0
         || quotes.len() != n
+        || free_count != n
         || !fit.converged
         || !fit.identifiable
         || fit.prior_used
@@ -3666,7 +3709,7 @@ fn delivery_native_quote(
         .ok_or_else(|| delivery_fit_error("missing reference volatility"))?
         .flat_volatility;
     let geometry = PreparedJumpGeometry::new(model, model, sigma, &cfg.pide)?;
-    let mut evaluate = |z| {
+    let mut value_at = |z| {
         let r = prepared_delivery_value(
             row.contract,
             reference.market,
@@ -3675,7 +3718,7 @@ fn delivery_native_quote(
             row.delivery,
             row.clauses,
             None,
-            &[DeliveryDirection::LiquidityOas],
+            &[],
             DeliverySpreads {
                 liquidity_oas: reference.spreads.liquidity_oas + z,
                 ..reference.spreads
@@ -3684,17 +3727,35 @@ fn delivery_native_quote(
         )?;
         work[0] += r.rollbacks;
         work[1] += r.steps;
-        Ok::<_, CbPricingError>((r.price - price, r.jacobian[0]))
+        Ok::<_, CbPricingError>(r.price - price)
     };
-    let mut left = evaluate(lo)?.0;
-    let right = evaluate(hi)?.0;
+    let mut left = value_at(lo)?;
+    let right = value_at(hi)?;
     if left * right > 0.0 {
         return Err(delivery_fit_error("delivery OAS root is not bracketed"));
     }
     for _ in 0..80 {
         let mid = (lo + hi) * 0.5;
-        let (f, slope) = evaluate(mid)?;
+        let f = value_at(mid)?;
         if f.abs() <= 1e-11 * (1.0 + price.abs()) || hi - lo <= 1e-13 {
+            let r = prepared_delivery_value(
+                row.contract,
+                reference.market,
+                reference.jumps,
+                &cfg.pide,
+                row.delivery,
+                row.clauses,
+                None,
+                &[DeliveryDirection::LiquidityOas],
+                DeliverySpreads {
+                    liquidity_oas: reference.spreads.liquidity_oas + mid,
+                    ..reference.spreads
+                },
+                &geometry,
+            )?;
+            work[0] += r.rollbacks;
+            work[1] += r.steps;
+            let slope = r.jacobian.first().copied().unwrap_or(f64::NAN);
             if !slope.is_finite() || slope.abs() < 1e-12 {
                 return Err(delivery_fit_error("singular delivery OAS reference slope"));
             }
@@ -3789,14 +3850,7 @@ fn delivery_evaluate(
         } else {
             1.0
         };
-        losses.push(
-            weight
-                * if residual.abs() > delta {
-                    delta * (residual.abs() - 0.5 * delta)
-                } else {
-                    0.5 * residual * residual
-                },
-        );
+        losses.push(weight * huber_loss(residual, delta));
         e.data.push(
             jac.iter()
                 .zip(&cfg.scales)
@@ -3812,7 +3866,12 @@ fn delivery_evaluate(
         e.status.push(r.status);
     }
     losses.extend((0..n).map(|j| {
-        0.5 * cfg.prior_precision[j] * ((x[j] - cfg.prior_center[j]) / cfg.scales[j]).powi(2)
+        prior_loss(
+            x[j],
+            cfg.prior_center[j],
+            cfg.prior_precision[j],
+            cfg.scales[j],
+        )
     }));
     e.objective = ordered_sum(losses.into_iter());
     if !e.objective.is_finite() || e.data.iter().flatten().any(|x| !x.is_finite()) {
@@ -3981,7 +4040,7 @@ fn bounded_delivery_fit(
             gradient[j] =
                 ordered_sum((0..quotes.len()).map(|i| {
                     e.data[i][j] * quotes[i].data().1.sqrt() * e.robust[i] * e.residuals[i]
-                })) + cfg.prior_precision[j] * (x[j] - cfg.prior_center[j]) / cfg.scales[j];
+                })) + cfg.prior_precision[j] * (x[j] - cfg.prior_center[j]) / cfg.scales[j].powi(2);
         }
         let active: Vec<_> = (0..n)
             .map(|j| {
@@ -4060,7 +4119,10 @@ fn bounded_delivery_fit(
     let svd = DataSvd::new(&data);
     let rank = svd.rank(cfg.rank_tolerance);
     let active_bounds: Vec<_> = (0..n)
-        .map(|j| x[j] <= cfg.bounds[j].0 || x[j] >= cfg.bounds[j].1)
+        .map(|j| {
+            cfg.bounds[j].0 < cfg.bounds[j].1
+                && (x[j] <= cfg.bounds[j].0 || x[j] >= cfg.bounds[j].1)
+        })
         .collect();
     let mut validation_work = [0, 0];
     let mut refinement_quote_changes = vec![];
@@ -4092,7 +4154,7 @@ fn bounded_delivery_fit(
         termination,
         converged: termination == JumpCalibrationTermination::ProjectedGradient,
         iterations,
-        primal_rollbacks: work[0],
+        primal_rollbacks: work[0] + validation_work[0],
         transport_steps: work[1] + validation_work[1],
         validation_rollbacks: validation_work[0],
         refinement_quote_changes,
@@ -4143,10 +4205,173 @@ pub struct CbDeliveryOasBorrowReport {
     pub iterations: usize,
     pub primal_rollbacks: usize,
 }
+
+/// Additive checked controls for the OAS/borrow inverse.  The legacy config
+/// remains unchanged so downstream struct literals continue to compile.
+#[derive(Clone, Debug)]
+pub struct CheckedCbDeliveryOasBorrowConfig {
+    pub base: CbDeliveryOasBorrowConfig,
+    pub max_condition: f64,
+    pub singular_absolute_tolerance: f64,
+    pub singular_relative_tolerance: f64,
+    pub inverse_backward_tolerance: f64,
+}
+
+pub type CbDeliveryOasBorrowCheckedConfig = CheckedCbDeliveryOasBorrowConfig;
+
+impl Default for CheckedCbDeliveryOasBorrowConfig {
+    fn default() -> Self {
+        Self {
+            base: CbDeliveryOasBorrowConfig::default(),
+            max_condition: 1.0e10,
+            singular_absolute_tolerance: 1.0e-12,
+            singular_relative_tolerance: 1.0e-10,
+            inverse_backward_tolerance: 1.0e-9,
+        }
+    }
+}
+
+/// Checked sibling of [`solve_cb_delivery_oas_and_implied_borrow`].  Fit
+/// diagnostics are always returned; only the published inverse is withheld
+/// when the scaled SVD/backward-residual gates fail.
+pub fn checked_solve_cb_delivery_oas_and_implied_borrow(
+    rows: &[CbDeliveryPanelRow<'_>],
+    config: &CheckedCbDeliveryOasBorrowConfig,
+) -> Result<CbDeliveryOasBorrowReport, CbPricingError> {
+    if !config.max_condition.is_finite()
+        || config.max_condition <= 0.0
+        || !config.singular_absolute_tolerance.is_finite()
+        || config.singular_absolute_tolerance < 0.0
+        || !config.singular_relative_tolerance.is_finite()
+        || config.singular_relative_tolerance < 0.0
+        || !config.inverse_backward_tolerance.is_finite()
+        || config.inverse_backward_tolerance <= 0.0
+    {
+        return Err(delivery_fit_error("invalid checked OAS/borrow tolerances"));
+    }
+    let (mut report, quote_jacobian) =
+        solve_cb_delivery_oas_and_implied_borrow_with_jacobian(rows, &config.base)?;
+    let free: Vec<_> = (0..2).filter(|&j| config.base.fixed[j].is_none()).collect();
+    if free.is_empty() || rows.len() != free.len() || !report.converged || !report.identifiable {
+        report.quote_sensitivities = None;
+        return Ok(report);
+    }
+    let sigma_max = report.data_singular_values.first().copied().unwrap_or(0.0);
+    let sigma_min = report.data_singular_values.last().copied().unwrap_or(0.0);
+    let rank = report.effective_rank;
+    let condition = if sigma_min > 0.0 {
+        sigma_max / sigma_min
+    } else {
+        f64::INFINITY
+    };
+    let gate = rank == free.len()
+        && sigma_min
+            >= config.singular_absolute_tolerance + config.singular_relative_tolerance * sigma_max
+        && condition.is_finite()
+        && condition <= config.max_condition;
+    let backward_residual = report
+        .quote_sensitivities
+        .as_ref()
+        .and_then(|inverse| {
+            if inverse.len() != free.len()
+                || inverse
+                    .iter()
+                    .any(|row| row.iter().any(|value| !value.is_finite()))
+                || quote_jacobian.len() != free.len()
+                || quote_jacobian.iter().any(|row| row.len() != 2)
+            {
+                return None;
+            }
+            let jacobian: Vec<Vec<f64>> = quote_jacobian
+                .iter()
+                .map(|row| free.iter().map(|&j| row[j]).collect())
+                .collect();
+            if jacobian
+                .iter()
+                .any(|row| row.iter().any(|value| !value.is_finite()))
+            {
+                return None;
+            }
+            // The public sensitivities are stored one row per quote, with
+            // parameter coordinates in each row.  Transpose that view to
+            // obtain the conventional parameter-by-quote inverse R.
+            let inverse_matrix: Vec<Vec<f64>> = (0..free.len())
+                .map(|parameter| {
+                    (0..free.len())
+                        .map(|quote| inverse[quote][free[parameter]])
+                        .collect()
+                })
+                .collect();
+            let norm_inf = |matrix: &[Vec<f64>]| {
+                matrix
+                    .iter()
+                    .map(|row| row.iter().map(|value| value.abs()).sum::<f64>())
+                    .fold(0.0_f64, f64::max)
+            };
+            let norm_j = norm_inf(&jacobian);
+            let norm_r = norm_inf(&inverse_matrix);
+            let denom = 1.0_f64.max(norm_j * norm_r);
+            if !norm_j.is_finite() || !norm_r.is_finite() || !denom.is_finite() {
+                return None;
+            }
+            let mut left = 0.0_f64;
+            let mut right = 0.0_f64;
+            for i in 0..free.len() {
+                let left_row = (0..free.len())
+                    .map(|j| {
+                        let product = (0..free.len())
+                            .map(|k| jacobian[i][k] * inverse_matrix[k][j])
+                            .sum::<f64>();
+                        (product - f64::from(i == j)).abs()
+                    })
+                    .sum::<f64>();
+                let right_row = (0..free.len())
+                    .map(|j| {
+                        let product = (0..free.len())
+                            .map(|k| inverse_matrix[i][k] * jacobian[k][j])
+                            .sum::<f64>();
+                        (product - f64::from(i == j)).abs()
+                    })
+                    .sum::<f64>();
+                if !left_row.is_finite() || !right_row.is_finite() {
+                    return None;
+                }
+                left = left.max(left_row);
+                right = right.max(right_row);
+            }
+            Some(left.max(right) / denom)
+        })
+        .unwrap_or(f64::INFINITY);
+    if !gate
+        || !backward_residual.is_finite()
+        || backward_residual > config.inverse_backward_tolerance
+    {
+        report.quote_sensitivities = None;
+        return Ok(report);
+    }
+    report.condition_number = condition;
+    report.effective_rank = rank;
+    Ok(report)
+}
+
+pub fn solve_cb_delivery_oas_and_implied_borrow_checked(
+    rows: &[CbDeliveryPanelRow<'_>],
+    config: &CheckedCbDeliveryOasBorrowConfig,
+) -> Result<CbDeliveryOasBorrowReport, CbPricingError> {
+    checked_solve_cb_delivery_oas_and_implied_borrow(rows, config)
+}
+
 pub fn solve_cb_delivery_oas_and_implied_borrow(
     rows: &[CbDeliveryPanelRow<'_>],
     config: &CbDeliveryOasBorrowConfig,
 ) -> Result<CbDeliveryOasBorrowReport, CbPricingError> {
+    solve_cb_delivery_oas_and_implied_borrow_with_jacobian(rows, config).map(|(report, _)| report)
+}
+
+fn solve_cb_delivery_oas_and_implied_borrow_with_jacobian(
+    rows: &[CbDeliveryPanelRow<'_>],
+    config: &CbDeliveryOasBorrowConfig,
+) -> Result<(CbDeliveryOasBorrowReport, Vec<Vec<f64>>), CbPricingError> {
     if !config.quote_tolerance.is_finite()
         || config.quote_tolerance <= 0.0
         || rows.iter().flat_map(|r| r.loadings).any(|l| {
@@ -4192,15 +4417,33 @@ pub fn solve_cb_delivery_oas_and_implied_borrow(
         .branch_status
         .iter()
         .all(|s| *s == DeliveryDerivativeStatus::SmoothBranch);
-    let quote_sensitivities =
-        if exact && interior && smooth && rows.len() == free.len() && !free.is_empty() {
-            let matrix: Vec<Vec<_>> = fit
-                .quote_jacobian
-                .iter()
-                .map(|r| free.iter().map(|&j| r[j]).collect())
-                .collect();
-            let svd = DataSvd::new(&matrix);
-            Some(
+    let quote_sensitivities = if exact
+        && interior
+        && smooth
+        && fit.identifiable
+        && rows.len() == free.len()
+        && !free.is_empty()
+    {
+        let matrix: Vec<Vec<_>> = fit
+            .quote_jacobian
+            .iter()
+            .map(|r| free.iter().map(|&j| r[j]).collect())
+            .collect();
+        let svd = DataSvd::new(&matrix);
+        let singular = svd.singular_values();
+        let sigma_max = singular.first().copied().unwrap_or(0.0);
+        let sigma_min = singular.last().copied().unwrap_or(0.0);
+        let condition = if sigma_min > 0.0 {
+            sigma_max / sigma_min
+        } else {
+            f64::INFINITY
+        };
+        (svd.rank(config.rank_tolerance) == free.len()
+            && sigma_min.is_finite()
+            && sigma_max.is_finite()
+            && condition.is_finite()
+            && condition <= 1.0e12)
+            .then(|| {
                 (0..rows.len())
                     .map(|i| {
                         let mut rhs = vec![0.0; rows.len()];
@@ -4212,12 +4455,12 @@ pub fn solve_cb_delivery_oas_and_implied_borrow(
                         }
                         result
                     })
-                    .collect(),
-            )
-        } else {
-            None
-        };
-    Ok(CbDeliveryOasBorrowReport {
+                    .collect::<Vec<_>>()
+            })
+    } else {
+        None
+    };
+    let report = CbDeliveryOasBorrowReport {
         liquidity_oas: fit.fitted_shifts[0],
         implied_delivery_borrow: fit.fitted_shifts[1],
         residuals: fit.standardized_residuals,
@@ -4231,7 +4474,8 @@ pub fn solve_cb_delivery_oas_and_implied_borrow(
         converged: fit.converged && exact,
         iterations: fit.iterations,
         primal_rollbacks: fit.primal_rollbacks,
-    })
+    };
+    Ok((report, fit.quote_jacobian))
 }
 
 use crate::pide::{
@@ -4713,31 +4957,39 @@ fn hybrid_native_quote(
         model: reference.model,
         ..*row
     };
-    let mut evaluate = |z| -> Result<_, CbPricingError> {
+    let mut value_at = |z| -> Result<f64, CbPricingError> {
         let r = hybrid_trial_price(
             &reference_row,
             &[(HybridDeliveryFitParameter::LiquidityOas, z)],
-            &[HybridDeliveryRiskParameter::LiquidityOas],
+            &[],
             false,
         )?;
         work[0] += r.primal_rollbacks;
         work[1] += r.transport_steps;
-        let slope = r.price_tangents[0];
-        if !slope.is_finite() || slope >= -1e-12 {
-            return Err(delivery_fit_error(
-                "singular/nonmonotone hybrid OAS reference",
-            ));
-        }
-        Ok((r.valuation.model_price - price, slope))
+        Ok(r.valuation.model_price - price)
     };
-    let mut left = evaluate(lo)?.0;
-    if left * evaluate(hi)?.0 > 0.0 {
+    let mut left = value_at(lo)?;
+    if left * value_at(hi)? > 0.0 {
         return Err(delivery_fit_error("hybrid OAS target outside bracket"));
     }
     for _ in 0..90 {
         let mid = (lo + hi) * 0.5;
-        let (f, slope) = evaluate(mid)?;
+        let f = value_at(mid)?;
         if f.abs() < 1e-12 || hi - lo < 1e-14 {
+            let r = hybrid_trial_price(
+                &reference_row,
+                &[(HybridDeliveryFitParameter::LiquidityOas, mid)],
+                &[HybridDeliveryRiskParameter::LiquidityOas],
+                false,
+            )?;
+            work[0] += r.primal_rollbacks;
+            work[1] += r.transport_steps;
+            let slope = r.price_tangents[0];
+            if !slope.is_finite() || slope >= -1e-12 {
+                return Err(delivery_fit_error(
+                    "singular/nonmonotone hybrid OAS reference",
+                ));
+            }
             return Ok((mid, 1.0 / slope));
         }
         if f.signum() == left.signum() {
@@ -4794,14 +5046,7 @@ fn hybrid_evaluate(
         } else {
             1.0
         };
-        losses.push(
-            weight
-                * if residual.abs() > delta {
-                    delta * (residual.abs() - 0.5 * delta)
-                } else {
-                    0.5 * residual * residual
-                },
-        );
+        losses.push(weight * huber_loss(residual, delta));
         e.data.push(
             jac.iter()
                 .zip(&cfg.scales)
@@ -4814,16 +5059,18 @@ fn hybrid_evaluate(
         e.jac.push(jac);
         e.cash_jac.push(cash);
         e.robust.push(robust);
-        e.status.push(
-            r.derivative_status
-                .iter()
-                .copied()
-                .find(|s| *s != DeliveryDerivativeStatus::SmoothBranch)
-                .unwrap_or(DeliveryDerivativeStatus::SmoothBranch),
-        );
+        e.status.push(r.derivative_status.iter().copied().fold(
+            DeliveryDerivativeStatus::SmoothBranch,
+            merge_delivery_status,
+        ));
     }
     losses.extend((0..n).map(|j| {
-        0.5 * cfg.prior_precision[j] * ((x[j] - cfg.prior_center[j]) / cfg.scales[j]).powi(2)
+        prior_loss(
+            x[j],
+            cfg.prior_center[j],
+            cfg.prior_precision[j],
+            cfg.scales[j],
+        )
     }));
     e.objective = ordered_sum(losses.into_iter());
     if !e.objective.is_finite() || e.data.iter().flatten().any(|x| !x.is_finite()) {

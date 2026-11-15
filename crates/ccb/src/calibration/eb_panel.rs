@@ -626,9 +626,9 @@ fn native_quote(
     n: &EbTwoNamePideConfig,
     g: &EbPanelGeometry,
     work: &mut [usize; 2],
-) -> Result<(f64, f64), CbPricingError> {
+) -> Result<(f64, f64, DeliveryDerivativeStatus), CbPricingError> {
     let DeliveryFitQuote::Bond { quote, .. } = row.quote else {
-        return Ok((value, 1.0));
+        return Ok((value, 1.0, DeliveryDerivativeStatus::SmoothBranch));
     };
     if !matches!(
         row.instrument,
@@ -650,6 +650,7 @@ fn native_quote(
         return Ok((
             model_quote_value(row.contract, value, quote.convention),
             100.0 / row.contract.spec.spec.face_per_unit,
+            DeliveryDerivativeStatus::SmoothBranch,
         ));
     }
     let reference = row
@@ -669,27 +670,21 @@ fn native_quote(
         ..*row
     };
     let base = trial(&r, &[])?;
-    let mut evaluate = |z| -> Result<(f64, f64), CbPricingError> {
+    let mut value_at = |z| -> Result<f64, CbPricingError> {
         let mut t = base.clone();
         t.spreads.liquidity_oas += z;
-        let p = price(&r, &t, n, g, &[EbTwoNameRiskParameter::LiquidityOas], &[])?.pricing;
+        let p = price(&r, &t, n, g, &[], &[])?.pricing;
         work[0] += 1;
         work[1] += p.transport_steps;
-        let slope = p.sensitivities[0]
-            .price
-            .ok_or_else(|| delivery_fit_error("EB OAS tangent unavailable"))?;
-        if slope >= -1e-12 {
-            return Err(delivery_fit_error("singular EB OAS reference"));
-        }
-        Ok((p.dirty_value - value, slope))
+        Ok(p.dirty_value - value)
     };
-    if evaluate(lo)?.0 < 0.0 || evaluate(hi)?.0 > 0.0 {
+    if value_at(lo)? < 0.0 || value_at(hi)? > 0.0 {
         return Err(delivery_fit_error("EB OAS outside reference bracket"));
     }
     let mut error = None;
     let z = ql_math::brent_solve(
-        |z| match evaluate(z) {
-            Ok((f, _)) => f,
+        |z| match value_at(z) {
+            Ok(f) => f,
             Err(e) => {
                 error = Some(e);
                 f64::NAN
@@ -704,7 +699,19 @@ fn native_quote(
         return Err(e);
     }
     let z = z.map_err(|_| delivery_fit_error("EB OAS root failed"))?;
-    Ok((z, 1.0 / evaluate(z)?.1))
+    let mut t = base;
+    t.spreads.liquidity_oas += z;
+    let p = price(&r, &t, n, g, &[EbTwoNameRiskParameter::LiquidityOas], &[])?.pricing;
+    work[0] += 1;
+    work[1] += p.transport_steps;
+    let slope = p.sensitivities[0]
+        .price
+        .ok_or_else(|| delivery_fit_error("EB OAS tangent unavailable"))?;
+    if slope >= -1e-12 {
+        return Err(delivery_fit_error("singular EB OAS reference"));
+    }
+    let status = p.sensitivities[0].status;
+    Ok((z, 1.0 / slope, status))
 }
 fn evaluate(
     rows: &[EbTwoNameDeliveryPanelRow<'_>],
@@ -761,10 +768,12 @@ fn evaluate(
             value = Some(r.pricing);
         }
         let value = value.unwrap();
-        let (q, slope) = native_quote(row, value.dirty_value, &cfg.numerics, g, work)?;
+        let (q, slope, quote_status) =
+            native_quote(row, value.dirty_value, &cfg.numerics, g, work)?;
         let mut jac = vec![0.0; n];
         let mut cash = jac.clone();
         let mut status = DeliveryDerivativeStatus::SmoothBranch;
+        status = merge_delivery_status(status, quote_status);
         for l in row.loadings.iter().filter(|l| l.coefficient != 0.0) {
             let mut dd = vec![];
             for (p, a) in l.parameter.directions() {
@@ -783,9 +792,7 @@ fn evaluate(
                 cash[l.column] += l.coefficient
                     * a
                     * db.ok_or_else(|| delivery_fit_error("nonsmooth EB trial cash direction"))?;
-                if st != DeliveryDerivativeStatus::SmoothBranch {
-                    status = st;
-                }
+                status = merge_delivery_status(status, st);
             }
         }
         let (target, weight, scale) = row.quote.data();

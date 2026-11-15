@@ -449,6 +449,13 @@ pub fn analyze_tuckman_key_rate_durations_and_pca_hedge<T: Real>(
         pca_slope_exposure: beta[1],
         pca_curvature_exposure: beta[2],
         pca_butterfly_hedge_notionals: hn,
-        hedged_pca_residual_l2: res.sqrt(),
+        // At an exactly hedged residual the derivative convention is the
+        // documented finite zero subgradient; avoid evaluating sqrt(0) on a
+        // signed/AD residual that may carry an indeterminate lane.
+        hedged_pca_residual_l2: if res.val() == 0.0 {
+            T::zero()
+        } else {
+            res.sqrt()
+        },
     }
 }

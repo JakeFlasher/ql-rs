@@ -80,6 +80,61 @@ struct XvaCacheKey {
     ois1: u64,
     scenario: ScenarioKind,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CapitalQuoteCacheKey {
+    ref_date: i32,
+    tick: usize,
+    scenario: ScenarioKind,
+    spec_bits: u64,
+    quote_ids: Vec<String>,
+    quote_bits: Vec<u64>,
+    market_bits: Vec<u64>,
+    inflation_quotes: Vec<(String, u64)>,
+}
+
+impl CapitalQuoteCacheKey {
+    fn from_snapshot(
+        snapshot: &crate::capital_quote_v15::CapitalQuoteSnapshotV15,
+        tick: usize,
+    ) -> Self {
+        let market = &snapshot.market_binding;
+        let bits = ql_portfolio::canonical_f64_bits;
+        let inflation_quotes = market
+            .inflation_quotes
+            .iter()
+            .map(|(id, quote)| (id.clone(), bits(*quote)))
+            .collect::<Vec<_>>();
+        let mut market_bits = Vec::with_capacity(3 + 3 + inflation_quotes.len() + 7);
+        market_bits.extend(market.ois_quotes.iter().copied().map(bits));
+        market_bits.extend(market.fwd_quotes.iter().copied().map(bits));
+        market_bits.extend(inflation_quotes.iter().map(|(_, quote)| *quote));
+        market_bits.extend([
+            bits(market.eq_spot),
+            bits(market.eq_vol),
+            bits(market.heston_params.v0),
+            bits(market.heston_params.kappa),
+            bits(market.heston_params.theta),
+            bits(market.heston_params.sigma_v),
+            bits(market.heston_params.rho),
+        ]);
+        let tick_key = if matches!(snapshot.scenario, ScenarioKind::Normal) {
+            tick
+        } else {
+            0
+        };
+        Self {
+            ref_date: market.ref_date.0,
+            tick: tick_key,
+            scenario: snapshot.scenario,
+            spec_bits: snapshot.spec_key,
+            quote_ids: snapshot.quote_ids.clone(),
+            quote_bits: snapshot.quote_key_bits(),
+            market_bits,
+            inflation_quotes,
+        }
+    }
+}
 type XvaMetricsCacheValue = (f64, f64, f64);
 type CreditMetricsCacheKey = CreditCacheKey;
 type InflationMetricsCacheKey = InflationCacheKey;
@@ -179,10 +234,13 @@ pub struct DeskWorkstation {
     convertible_predeal_snapshot: Option<crate::scenario::ConvertiblePreDealDeskSnapshot>,
     convertible_credit_stress_snapshot:
         Option<crate::scenario::ConvertibleCreditStressDeskSnapshot>,
+    convertible_capital_quote_snapshot_v15:
+        Option<crate::capital_quote_v15::CapitalQuoteSnapshotV15>,
     convertible_margin_risk:
         Option<std::sync::Arc<ql_portfolio::ConvertibleNettingSetMarginRiskReport>>,
     convertible_snapshot_market: Option<MarketSnapshot>,
     convertible_snapshot_base_market: Option<MarketSnapshot>,
+    capital_quote_cache_key: Option<CapitalQuoteCacheKey>,
 }
 impl DeskWorkstation {
     pub(super) fn workstation_netting_set_swap(fixed_rate: f64) -> NettingSetSwap {
@@ -299,9 +357,11 @@ impl DeskWorkstation {
             convertible_multi_pillar_quote_snapshot: None,
             convertible_predeal_snapshot: None,
             convertible_credit_stress_snapshot: None,
+            convertible_capital_quote_snapshot_v15: None,
             convertible_margin_risk: None,
             convertible_snapshot_market: None,
             convertible_snapshot_base_market: None,
+            capital_quote_cache_key: None,
         }
     }
     pub(super) fn evaluate_scenario_portfolio(
@@ -327,9 +387,11 @@ impl DeskWorkstation {
             self.convertible_margin_risk = None;
             self.convertible_predeal_snapshot = None;
             self.convertible_credit_stress_snapshot = None;
+            self.convertible_capital_quote_snapshot_v15 = None;
             self.convertible_cross_factor_stress_snapshot = None;
             self.convertible_quote_novation_snapshot = None;
             self.convertible_multi_pillar_quote_snapshot = None;
+            self.capital_quote_cache_key = None;
             self.convertible_snapshot_market = None;
             self.convertible_snapshot_base_market = None;
         }
@@ -348,9 +410,11 @@ impl DeskWorkstation {
         self.convertible_margin_risk = None;
         self.convertible_predeal_snapshot = None;
         self.convertible_credit_stress_snapshot = None;
+        self.convertible_capital_quote_snapshot_v15 = None;
         self.convertible_cross_factor_stress_snapshot = None;
         self.convertible_quote_novation_snapshot = None;
         self.convertible_multi_pillar_quote_snapshot = None;
+        self.capital_quote_cache_key = None;
         self.convertible_desk_snapshot = Some(snapshot);
     }
 
@@ -492,11 +556,67 @@ impl DeskWorkstation {
         self.convertible_multi_pillar_quote_snapshot = None;
     }
 
+    /// Install an owned V15 capital quote only when it is bound to the live
+    /// market and scenario.  The cache key carries every market/quote bit and
+    /// the capital-spec key, so a normal intraday spot tick cannot reuse it.
+    pub fn try_install_convertible_capital_quote_snapshot_v15(
+        &mut self,
+        snapshot: crate::capital_quote_v15::CapitalQuoteSnapshotV15,
+    ) -> Result<(), &'static str> {
+        snapshot.validate()?;
+        let market = self.scenario_market();
+        if snapshot.scenario != self.scenario
+            || snapshot.as_of != market.ref_date
+            || !ql_portfolio::same_market_snapshot(&snapshot.market_binding, &market)
+        {
+            return Err("capital quote snapshot differs from current market/scenario");
+        }
+        self.capital_quote_cache_key =
+            Some(CapitalQuoteCacheKey::from_snapshot(&snapshot, self.tick));
+        self.convertible_capital_quote_snapshot_v15 = Some(snapshot);
+        Ok(())
+    }
+
+    pub fn install_convertible_capital_quote_snapshot_v15(
+        &mut self,
+        snapshot: crate::capital_quote_v15::CapitalQuoteSnapshotV15,
+    ) {
+        if self
+            .try_install_convertible_capital_quote_snapshot_v15(snapshot)
+            .is_err()
+        {
+            self.convertible_capital_quote_snapshot_v15 = None;
+            self.capital_quote_cache_key = None;
+        }
+    }
+
+    pub fn convertible_capital_quote_snapshot_v15(
+        &self,
+    ) -> Option<&crate::capital_quote_v15::CapitalQuoteSnapshotV15> {
+        let snapshot = self.convertible_capital_quote_snapshot_v15.as_ref()?;
+        let market = self.scenario_market();
+        if snapshot.scenario != self.scenario
+            || snapshot.as_of != market.ref_date
+            || !ql_portfolio::same_market_snapshot(&snapshot.market_binding, &market)
+        {
+            return None;
+        }
+        let key = CapitalQuoteCacheKey::from_snapshot(snapshot, self.tick);
+        (self.capital_quote_cache_key.as_ref() == Some(&key)).then_some(snapshot)
+    }
+
+    pub fn clear_convertible_capital_quote_snapshot_v15(&mut self) {
+        self.convertible_capital_quote_snapshot_v15 = None;
+        self.capital_quote_cache_key = None;
+    }
+
     pub fn clear_convertible_credit_stress_snapshot(&mut self) {
         self.convertible_credit_stress_snapshot = None;
+        self.convertible_capital_quote_snapshot_v15 = None;
         self.convertible_cross_factor_stress_snapshot = None;
         self.convertible_quote_novation_snapshot = None;
         self.convertible_multi_pillar_quote_snapshot = None;
+        self.capital_quote_cache_key = None;
     }
     pub fn try_install_convertible_credit_stress_snapshot(
         &mut self,
@@ -645,9 +765,11 @@ impl DeskWorkstation {
         self.convertible_margin_risk = None;
         self.convertible_predeal_snapshot = None;
         self.convertible_credit_stress_snapshot = None;
+        self.convertible_capital_quote_snapshot_v15 = None;
         self.convertible_cross_factor_stress_snapshot = None;
         self.convertible_quote_novation_snapshot = None;
         self.convertible_multi_pillar_quote_snapshot = None;
+        self.capital_quote_cache_key = None;
         self.convertible_snapshot_market = None;
         self.convertible_snapshot_base_market = None;
     }
@@ -696,6 +818,8 @@ impl DeskWorkstation {
             self.convertible_cross_factor_stress_snapshot = None;
             self.convertible_quote_novation_snapshot = None;
             self.convertible_multi_pillar_quote_snapshot = None;
+            self.convertible_capital_quote_snapshot_v15 = None;
+            self.capital_quote_cache_key = None;
         }
         let stale = self
             .convertible_snapshot_market

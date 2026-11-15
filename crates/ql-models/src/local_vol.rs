@@ -350,8 +350,16 @@ pub fn try_evaluate_zabr_smile<T: Real>(
         let d1 = (log_fk.val() + 0.5 * st * st) / st;
         let vega = f.val() * d1.norm_pdf() * t.val().sqrt();
         if sigma.is_finite() && sigma > 0.0 && vega.is_finite() && vega > 1e-14 {
-            let iv = ql_vol::implied_black_vol(f, k, t, call_price, true)
+            let iv0 = ql_vol::implied_black_vol(f.val(), k.val(), t.val(), call_price.val(), true)
                 .map_err(|_| "ZABR equivalent Black IV inversion failed")?;
+            let (_, _, _, vega_t, _, _, _, volga_t) =
+                ql_vol::black76_greeks(f, k, T::from_f64(iv0), t, T::one(), true);
+            let iv = ql_ad::ift_lift_1d(
+                iv0,
+                |v| ql_vol::black76_undiscounted(f, k, v, t, true) - call_price,
+                vega_t,
+                volga_t.val(),
+            );
             if !iv.val().is_finite() || iv.val() <= 0.0 {
                 return Err("non-finite ZABR equivalent Black IV");
             }

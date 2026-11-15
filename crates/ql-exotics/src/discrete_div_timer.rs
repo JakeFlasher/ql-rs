@@ -1,4 +1,5 @@
-use ql_ad::Real;
+use ql_ad::{Real, ift_lift_1d};
+use ql_math::brent_solve;
 use ql_math::norm_cdf;
 use ql_models::HestonParams;
 use ql_vol::black_scholes_price;
@@ -58,18 +59,37 @@ pub fn price_timer_option_analytic<T: Real>(
     h: &HestonParams<T>,
 ) -> TimerOptionValuation<T> {
     let b = s.variance_budget.max_val(T::from_f64(1e-14));
-    let mut t = (b / h.theta.max_val(T::from_f64(1e-12))).max_val(T::from_f64(1e-8));
-    for _ in 0..8 {
-        let u = h.kappa * t;
+    let t_guess = (b / h.theta.max_val(T::from_f64(1e-12))).max_val(T::from_f64(1e-8));
+    let mean_scalar = |tv: f64| {
+        let u = h.kappa.val() * tv;
+        if u.abs() < 1e-8 {
+            h.v0.val() * tv - h.kappa.val() * (h.v0.val() - h.theta.val()) * tv * tv * 0.5
+        } else {
+            h.theta.val() * tv + (h.v0.val() - h.theta.val()) * (1.0 - (-u).exp()) / h.kappa.val()
+        }
+    };
+    let mut hi = (t_guess.val() * 2.0).max(1e-6);
+    while mean_scalar(hi) < b.val() && hi < 1.0e6 {
+        hi *= 2.0;
+    }
+    let root =
+        brent_solve(|tv| mean_scalar(tv) - b.val(), 0.0, hi, 1e-13, 128).unwrap_or(t_guess.val());
+    let t = {
+        let u = h.kappa * T::from_f64(root);
         let exp_neg_u = (-u).exp();
         let mean = if u.val().abs() < 1e-8 {
-            h.v0 * t - h.kappa * (h.v0 - h.theta) * t * t * 0.5
+            h.v0 * T::from_f64(root) - h.kappa * (h.v0 - h.theta) * T::from_f64(root * root * 0.5)
         } else {
-            h.theta * t + (h.v0 - h.theta) * (T::one() - exp_neg_u) / h.kappa
+            h.theta * T::from_f64(root) + (h.v0 - h.theta) * (T::one() - exp_neg_u) / h.kappa
         };
-        let der = (h.v0 * exp_neg_u + h.theta * (T::one() - exp_neg_u)).max_val(T::from_f64(1e-10));
-        t = (t - (mean - b) / der).max_val(T::from_f64(1e-8));
-    }
+        let der = h.v0 * exp_neg_u + h.theta * (T::one() - exp_neg_u);
+        let second = (-h.kappa * (h.v0 - h.theta) * exp_neg_u).val();
+        if der.val().abs() > 1e-14 {
+            ift_lift_1d(root, |_| mean - b, der, second)
+        } else {
+            T::from_f64(root)
+        }
+    };
     let exp_neg_kt = (-h.kappa * t).exp();
     let sqrt_b = b.sqrt();
     let bs_at = |tau: T, spot_adj: T| {

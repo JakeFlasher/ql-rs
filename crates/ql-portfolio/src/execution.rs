@@ -1498,16 +1498,18 @@ pub fn solve_cartea_jaimungal_penalva_lob_fill_hjb<T: Real>(
     vals[0] = T::zero();
     let kappa = s.fill_decay_kappa.max_val(T::from_f64(1e-8));
     for _ in 0..32 {
-        let old = vals.clone();
-        for q in 1..n {
+        // The recurrence at q only consumes q-1 from the previous sweep.  A
+        // reverse in-place update therefore preserves the old value at q-1
+        // and avoids allocating a full Dual vector on every time step.
+        for q in (1..n).rev() {
             let qi = T::from_f64(q as f64);
-            let diff = old[q - 1] - old[q];
+            let diff = vals[q - 1] - vals[q];
             let intensity = s.base_arrival_rate_lambda
                 * (-T::one() - kappa * s.adverse_selection_cost + kappa * diff).exp();
             let dh = s.running_inventory_penalty_phi * qi * qi
                 - s.ofi_short_term_drift * qi
                 - intensity / kappa;
-            vals[q] = old[q] - dt * dh;
+            vals[q] -= dt * dh;
         }
         vals[0] = T::zero();
     }

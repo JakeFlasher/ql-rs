@@ -1152,6 +1152,140 @@ fn bates_cumulants<T: Real>(s: &ql_levy::ContTankovBatesSvjPideSpec<T>) -> [T; 4
     ]
 }
 
+fn reference_bates_heston_cumulants(s: &ql_levy::ContTankovBatesSvjPideSpec<f64>) -> [f64; 4] {
+    let rhs = |state: [f64; 8]| {
+        let mut out = [0.0; 8];
+        for n in 0..4 {
+            out[n] = -s.kappa * state[n];
+            if n == 0 {
+                out[n] -= 0.5;
+            }
+            if n == 1 {
+                out[n] += 0.5;
+            }
+            if n > 0 {
+                out[n] += s.rho * s.sigma_v * state[n - 1];
+                for j in 0..n {
+                    out[n] += 0.5 * s.sigma_v * s.sigma_v * state[j] * state[n - 1 - j];
+                }
+            }
+            out[n + 4] = s.kappa * s.theta * state[n];
+        }
+        out
+    };
+    let integrate = |steps: usize| {
+        let dt = s.maturity / steps as f64;
+        let mut state = [0.0; 8];
+        for _ in 0..steps {
+            let a = rhs(state);
+            let b = rhs(std::array::from_fn(|i| state[i] + 0.5 * dt * a[i]));
+            let c = rhs(std::array::from_fn(|i| state[i] + 0.5 * dt * b[i]));
+            let d = rhs(std::array::from_fn(|i| state[i] + dt * c[i]));
+            for i in 0..8 {
+                state[i] += dt * (a[i] + 2.0 * b[i] + 2.0 * c[i] + d[i]) / 6.0;
+            }
+        }
+        std::array::from_fn::<_, 4, _>(|i| {
+            (state[i + 4] + s.v0 * state[i]) * [1.0, 2.0, 6.0, 24.0][i]
+        })
+    };
+    let coarse = integrate(4096);
+    let fine = integrate(8192);
+    std::array::from_fn(|i| fine[i] + (fine[i] - coarse[i]) / 15.0)
+}
+
+#[test]
+fn bates_try_boundaries_match_high_order_cumulant_reference() {
+    let zero_time = bates_spec(0.8, 0.0);
+    assert!(
+        ql_levy::try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&zero_time).is_ok()
+    );
+    let report =
+        ql_levy::try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&zero_time).unwrap();
+    assert_eq!(
+        [
+            report.cumulant_c1_mean,
+            report.cumulant_c2_variance,
+            report.cumulant_c3_skewness_term,
+            report.cumulant_c4_excess_kurtosis_term,
+        ],
+        [0.0; 4]
+    );
+
+    for (sigma, kappa, maturity, rho) in [
+        (0.0, 0.8, 0.7, -0.4),  // deterministic variance
+        (0.8, 0.0, 0.7, 0.0),   // zero mean reversion
+        (0.8, 1e-4, 1.0, -0.2), // kappa*T = 1e-4, short-time branch
+        (0.8, 0.5, 1.0, -0.6),  // kappa*T = 0.5, TruncPoly4 branch
+    ] {
+        let mut s = bates_spec(sigma, maturity);
+        s.kappa = kappa;
+        s.rho = rho;
+        if (kappa - 0.5).abs() < f64::EPSILON {
+            s.jump_intensity_lambda = 0.2;
+        }
+        let report =
+            ql_levy::try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&s).unwrap();
+        let heston = reference_bates_heston_cumulants(&s);
+        let mu = s.jump_mean_mu_j;
+        let delta2 = s.jump_std_sigma_j * s.jump_std_sigma_j;
+        let lambda = s.jump_intensity_lambda;
+        let omega = lambda * (mu + 0.5 * delta2).exp() - lambda;
+        let expected = [
+            heston[0]
+                + (s.risk_free_rate - s.dividend_yield - omega) * s.maturity
+                + lambda * mu * s.maturity,
+            heston[1] + lambda * (mu * mu + delta2) * s.maturity,
+            heston[2] + lambda * (mu * mu * mu + 3.0 * mu * delta2) * s.maturity,
+            heston[3]
+                + lambda
+                    * (mu.powi(4) + 6.0 * mu * mu * delta2 + 3.0 * delta2 * delta2)
+                    * s.maturity,
+        ];
+        let actual = [
+            report.cumulant_c1_mean,
+            report.cumulant_c2_variance,
+            report.cumulant_c3_skewness_term,
+            report.cumulant_c4_excess_kurtosis_term,
+        ];
+        for (a, b) in actual.into_iter().zip(expected) {
+            assert!((a - b).abs() < 1e-13, "{sigma} {kappa} {maturity}: {a} {b}");
+        }
+    }
+
+    let first = bates_cumulants(&bates_spec(
+        Dual::<2>::variable(0.8, 0),
+        Dual::variable(0.7, 1),
+    ));
+    let first_sigma_up = bates_cumulants(&bates_spec(0.8 + 1e-5, 0.7));
+    let first_sigma_dn = bates_cumulants(&bates_spec(0.8 - 1e-5, 0.7));
+    let first_time_up = bates_cumulants(&bates_spec(0.8, 0.7 + 1e-5));
+    let first_time_dn = bates_cumulants(&bates_spec(0.8, 0.7 - 1e-5));
+    for i in 0..4 {
+        assert!((first[i].d[0] - (first_sigma_up[i] - first_sigma_dn[i]) / 2e-5).abs() < 2e-6);
+        assert!((first[i].d[1] - (first_time_up[i] - first_time_dn[i]) / 2e-5).abs() < 2e-6);
+    }
+    let second = bates_cumulants(&bates_spec(
+        Dual2::<2>::variable(0.8, 0),
+        Dual2::variable(0.7, 1),
+    ));
+    for i in 0..4 {
+        assert!(second[i].all_lanes_finite());
+        assert!((second[i].d1[0] - first[i].d[0]).abs() < 2e-10);
+        assert!((second[i].d1[1] - first[i].d[1]).abs() < 2e-10);
+    }
+
+    let mut bad = zero_time;
+    bad.maturity = -1.0;
+    assert!(ql_levy::try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&bad).is_err());
+    bad = zero_time;
+    bad.rho = 1.000_000_1;
+    assert!(ql_levy::try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&bad).is_err());
+    bad = zero_time;
+    bad.maturity = f64::NAN;
+    assert!(ql_levy::try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&bad).is_err());
+}
+
 #[test]
 fn bates_cumulants_match_integrated_cir_law_and_compound_poisson_moments() {
     // At kappa=rho=0, log M_I(z)=v0*sqrt(2z)/sigma*tan(sigma*T*sqrt(z/2)).

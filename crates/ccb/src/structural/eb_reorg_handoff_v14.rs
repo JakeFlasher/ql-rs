@@ -103,7 +103,7 @@ pub struct EbReorgClaimV14 {
     pub voting_eligible: bool,
     pub deficiency_to_ordinary: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EbReorgReceiptV14 {
     pub receipt_id: String,
     pub pool_id: String,
@@ -460,8 +460,16 @@ fn validate_handoff(
             return Err(handoff_error("unresolved court pool rank"));
         }
     }
+    let mut receipt_by_claim = BTreeMap::<String, u128>::new();
+    let mut receipt_by_security = BTreeMap::<(&str, &str), u128>::new();
     for receipt in &s.receipts {
-        if receipt.paid_fen == 0
+        ExactValueV11::new(
+            receipt.residual_claim_delta_fen.numerator,
+            receipt.residual_claim_delta_fen.denominator,
+        )?;
+        if receipt.receipt_id.is_empty()
+            || receipt.recipient.0.is_empty()
+            || receipt.paid_fen == 0 && receipt.residual_claim_delta_fen.numerator == 0
             || !s.pools.iter().any(|p| p.pool_id == receipt.pool_id)
             || s.claims
                 .iter()
@@ -482,10 +490,90 @@ fn validate_handoff(
                 "historical security receipt lacks beneficiary binding",
             ));
         }
+        if let Some(security_id) = &receipt.security_id {
+            let total = receipt_by_security
+                .entry((security_id.as_str(), receipt.claim_id.as_str()))
+                .or_default();
+            *total = total
+                .checked_add(receipt.paid_fen)
+                .ok_or_else(v11_numeric)?;
+        }
+        let total = receipt_by_claim
+            .entry(receipt.claim_id.clone())
+            .or_default();
+        *total = total
+            .checked_add(receipt.paid_fen)
+            .ok_or_else(v11_numeric)?;
+    }
+    for (claim_id, paid) in receipt_by_claim {
+        let claim = s
+            .claims
+            .iter()
+            .find(|claim| claim.claim_id == claim_id)
+            .ok_or_else(|| handoff_error("receipt claim missing"))?;
+        if ExactRatio::integer(paid)
+            .checked_cmp(&claim.admitted_fen)?
+            .is_gt()
+        {
+            return Err(handoff_error("aggregate receipts exceed admitted claim"));
+        }
+    }
+    for ((security_id, claim_id), paid) in receipt_by_security {
+        let security = s
+            .securities
+            .iter()
+            .find(|security| security.security_id == security_id)
+            .ok_or_else(|| handoff_error("receipt security missing"))?;
+        if let Some(cap) = security.claim_caps_fen.get(claim_id)
+            && ExactRatio::integer(paid).checked_cmp(cap)?.is_gt()
+        {
+            return Err(handoff_error(
+                "historical security receipts exceed claim collateral cap",
+            ));
+        }
     }
     for sec in &s.securities {
-        if sec.security_id.is_empty() || sec.ranks.iter().any(|r| r.claim_ids.is_empty()) {
+        if sec.security_id.is_empty()
+            || sec.ranks.iter().any(|r| r.claim_ids.is_empty())
+            || sec.property.is_empty()
+            || sec.principal_claim_ids.is_empty()
+            || sec
+                .claim_caps_fen
+                .keys()
+                .any(|id| !sec.principal_claim_ids.contains(id))
+            || sec.claim_caps_fen.iter().any(|(id, cap)| {
+                match s.claims.iter().find(|claim| &claim.claim_id == id) {
+                    None => true,
+                    Some(claim) => cap
+                        .checked_cmp(&claim.admitted_fen)
+                        .map_or(true, |order| order.is_gt()),
+                }
+            })
+            || sec.ranks.windows(2).any(|x| x[0].rank >= x[1].rank)
+        {
             return Err(handoff_error("unresolved security rank"));
+        }
+    }
+    for recourse in &s.recourse {
+        recourse.maximum_fen.checked()?;
+        recourse.guaranteed_paid_fen.checked()?;
+        recourse.estate_recovered_fen.checked()?;
+        if recourse.recourse_id.is_empty()
+            || recourse.root_debt_id.is_empty()
+            || recourse.guarantor.0.is_empty()
+            || recourse
+                .guaranteed_paid_fen
+                .plus(&recourse.estate_recovered_fen)?
+                .checked_cmp(&recourse.maximum_fen)?
+                .is_gt()
+            || !s
+                .claims
+                .iter()
+                .any(|claim| claim.claim_id == recourse.creditor_claim_id)
+        {
+            return Err(handoff_error(
+                "guarantee recourse exceeds admitted paid slice",
+            ));
         }
     }
     Ok(())
@@ -593,6 +681,7 @@ fn process_fruit_event(
     s: &mut EbReorgHandoffStateV14,
     fruit_id: &str,
     at: &InstitutionalInstant,
+    tax_recipient: &ActorIdV11,
 ) -> Result<(), CbPricingError> {
     let index = s
         .fruits
@@ -629,8 +718,34 @@ fn process_fruit_event(
                 &destination,
                 &net,
             )?;
+            if tax_fen.numerator > 0 {
+                let tax_account = EbReorgAccountV14::Actor(tax_recipient.clone());
+                if !s.cash.contains_key(&tax_account) {
+                    s.cash.insert(
+                        tax_account.clone(),
+                        EbReorgCashBalanceV14 {
+                            fen: 0,
+                            residual_claim_fen: ExactValueV11::from_fen(0)?,
+                        },
+                    );
+                }
+                handoff_account_move_ratio(
+                    s,
+                    &EbReorgAccountV14::Actor(fruit.payer.clone()),
+                    &tax_account,
+                    tax_fen,
+                )?;
+            }
         }
         EbReorgFruitKindV14::Stock { property } => {
+            eb10_disjoint(property)?;
+            if property.iter().any(|p| {
+                s.property
+                    .iter()
+                    .any(|owned| eb10_overlap(p, &owned.property))
+            }) {
+                return Err(handoff_error("stock fruit title overlaps existing custody"));
+            }
             for p in property {
                 s.property.push(EbReorgPropertyV14 {
                     property: p.clone(),
@@ -728,13 +843,17 @@ pub fn import_eb_trust_handoff_v14(
                 "legacy cash conflicts with opening handoff cash",
             ));
         }
-        s.cash.insert(
-            key,
-            EbReorgCashBalanceV14 {
-                fen: *amount,
-                residual_claim_fen: ExactValueV11::from_fen(0)?,
-            },
-        );
+        if let Some(existing) = s.cash.get_mut(&key) {
+            existing.fen = *amount;
+        } else {
+            s.cash.insert(
+                key,
+                EbReorgCashBalanceV14 {
+                    fen: *amount,
+                    residual_claim_fen: ExactValueV11::from_fen(0)?,
+                },
+            );
+        }
     }
     s.claims.clear();
     for (tranche_id, debt) in &legacy.debts {
@@ -762,7 +881,87 @@ pub fn import_eb_trust_handoff_v14(
             });
         }
     }
+    let mut receipt_totals = BTreeMap::<String, (u128, u128)>::new();
+    for receipt in receipts {
+        let totals = receipt_totals.entry(receipt.claim_id.clone()).or_default();
+        let total = if receipt.security_id.is_some() || receipt.collateral_receipt {
+            &mut totals.1
+        } else {
+            &mut totals.0
+        };
+        *total = total
+            .checked_add(receipt.paid_fen)
+            .ok_or_else(v11_numeric)?;
+    }
+    for (claim_id, (cash, security)) in receipt_totals {
+        let claim = s
+            .claims
+            .iter_mut()
+            .find(|claim| claim.claim_id == claim_id)
+            .ok_or_else(|| handoff_error("import receipt is not bound to an admitted claim"))?;
+        let cash = ExactRatio::integer(cash);
+        let security = ExactRatio::integer(security);
+        let total = cash.plus(&security)?;
+        if total.checked_cmp(&claim.admitted_fen)?.is_gt() {
+            return Err(handoff_error(
+                "aggregate historical receipts exceed admitted claim",
+            ));
+        }
+        claim.cash_satisfied_fen = cash;
+        claim.noncash_satisfied_fen = security.clone();
+        claim.security_receipts_fen = security;
+        claim.estate_receipts_fen = total.clone();
+        claim.remaining_fen = claim.admitted_fen.minus(&total)?;
+        claim.deficiency_to_ordinary =
+            claim.security_receipts_fen.numerator > 0 && claim.remaining_fen.numerator > 0;
+    }
     validate_handoff(c, &s)?;
+    // Opening balances may already include this history on a round-trip import.
+    // Never discard a prior receipt or replay its signed residual a second time.
+    for previous in &c.opening.receipts {
+        let old_source = c
+            .opening
+            .pools
+            .iter()
+            .find(|pool| pool.pool_id == previous.pool_id)
+            .map(|pool| &pool.cash_account);
+        let source = s
+            .pools
+            .iter()
+            .find(|pool| pool.pool_id == previous.pool_id)
+            .map(|pool| &pool.cash_account);
+        if !receipts.contains(previous) || old_source != source {
+            return Err(handoff_error(
+                "import would discard or change a historical receipt/source",
+            ));
+        }
+    }
+    for receipt in receipts {
+        if c.opening.receipts.contains(receipt) || receipt.residual_claim_delta_fen.numerator == 0 {
+            continue;
+        }
+        let source = s
+            .pools
+            .iter()
+            .find(|pool| pool.pool_id == receipt.pool_id)
+            .ok_or_else(|| handoff_error("receipt pool missing"))?
+            .cash_account
+            .clone();
+        let delta = &receipt.residual_claim_delta_fen;
+        let balance = s.cash.entry(source).or_insert(EbReorgCashBalanceV14 {
+            fen: 0,
+            residual_claim_fen: ExactValueV11::from_fen(0)?,
+        });
+        balance.residual_claim_fen = balance.residual_claim_fen.checked_sub(delta)?;
+        let balance = s
+            .cash
+            .entry(EbReorgAccountV14::Actor(receipt.recipient.clone()))
+            .or_insert(EbReorgCashBalanceV14 {
+                fen: 0,
+                residual_claim_fen: ExactValueV11::from_fen(0)?,
+            });
+        balance.residual_claim_fen = balance.residual_claim_fen.checked_add(delta)?;
+    }
     Ok(s)
 }
 
@@ -775,38 +974,19 @@ pub fn allocate_eb_reorg_integer_rank_v14(
         .values()
         .try_fold(0u128, |a, x| a.checked_add(*x).ok_or_else(v11_numeric))?;
     let budget = cash.min(total);
+    let ratio_demands = demands
+        .iter()
+        .map(|(id, q)| (id.clone(), ExactRatio::integer(*q)))
+        .collect::<BTreeMap<_, _>>();
+    let (paid, adjustment) = super::exact_largest_remainder(budget, &ratio_demands)?;
     let mut exact = BTreeMap::new();
-    let mut paid = BTreeMap::new();
     for (id, demand) in demands {
         let x = if total == 0 {
             ExactRatio::integer(0)
         } else {
             ExactRatio::new(budget, total)?.times(&ExactRatio::integer(*demand))?
         };
-        paid.insert(id.clone(), x.floor()?);
         exact.insert(id.clone(), x);
-    }
-    let mut left = budget
-        .checked_sub(
-            paid.values()
-                .try_fold(0u128, |a, x| a.checked_add(*x).ok_or_else(v11_numeric))?,
-        )
-        .ok_or_else(|| handoff_error("rank floor exceeds budget"))?;
-    for (id, x) in &exact {
-        if left > 0 && x.numerator % x.denominator != 0 && paid[id] < demands[id] {
-            *paid.get_mut(id).expect("paid row") += 1;
-            left -= 1;
-        }
-    }
-    if left != 0 {
-        return Err(handoff_error("unallocated rank residual"));
-    }
-    let mut adjustment = BTreeMap::new();
-    for (id, x) in &exact {
-        adjustment.insert(
-            id.clone(),
-            exact_value_ratio(x)?.checked_sub(&ExactValueV11::from_fen(paid[id])?)?,
-        );
     }
     Ok(EbReorgRankedPaymentV14 {
         paid_fen: paid,
@@ -833,7 +1013,19 @@ fn process_court_event(
             }
             s.phase = EbReorgPhaseV14::TransferReview;
             for o in &s.registry.orders {
-                s.stayed_orders.insert(o.order_id.clone());
+                // Judicial stays are estate/disputed-domain instructions.  A
+                // registered segregated-trust title remains outside the estate
+                // unless the order carries a proved statutory exception.
+                let trust_overlap = !o.scope.is_empty()
+                    && o.scope.iter().any(|scope| {
+                        s.property.iter().any(|property| {
+                            matches!(property.domain, EbReorgDomainV14::IndependentTrust(_))
+                                && eb10_overlap(scope, &property.property)
+                        })
+                    });
+                if !trust_overlap {
+                    s.stayed_orders.insert(o.order_id.clone());
+                }
             }
             s.processed.insert(event_id.clone());
         }
@@ -855,6 +1047,50 @@ fn process_court_event(
                 return Err(handoff_error(
                     "acceptance classification exceeds physical title",
                 ));
+            }
+            let all_cuts = a
+                .estate_property
+                .iter()
+                .chain(a.preserved_trust_property.iter())
+                .chain(a.disputed_property.iter())
+                .cloned()
+                .collect::<Vec<_>>();
+            eb10_disjoint(&a.estate_property)?;
+            eb10_disjoint(&a.preserved_trust_property)?;
+            eb10_disjoint(&a.disputed_property)?;
+            eb10_disjoint(&all_cuts)?;
+            for old in &s.property {
+                if !eb10_subtract(std::slice::from_ref(&old.property), &all_cuts).is_empty() {
+                    return Err(handoff_error(
+                        "acceptance classification is not an exact property partition",
+                    ));
+                }
+            }
+            let pool_sets = [&a.estate_pool_ids, &a.trust_pool_ids, &a.disputed_pool_ids];
+            for (i, left) in pool_sets.iter().enumerate() {
+                for right in pool_sets.iter().skip(i + 1) {
+                    if left.iter().any(|id| right.contains(id)) {
+                        return Err(handoff_error("acceptance pool sets overlap"));
+                    }
+                }
+            }
+            if s.pools.iter().any(|pool| {
+                let memberships = pool_sets
+                    .iter()
+                    .filter(|set| set.contains(&pool.pool_id))
+                    .count();
+                memberships != 1
+            }) {
+                return Err(handoff_error(
+                    "acceptance does not classify every court pool exactly once",
+                ));
+            }
+            if pool_sets
+                .iter()
+                .flat_map(|set| set.iter())
+                .any(|id| !s.pools.iter().any(|pool| &pool.pool_id == id))
+            {
+                return Err(handoff_error("acceptance references an unknown court pool"));
             }
             s.phase = EbReorgPhaseV14::Accepted;
             s.accepted_event_id = Some(a.event_id.clone());
@@ -913,7 +1149,10 @@ fn process_court_event(
                 .iter_mut()
                 .find(|x| &x.fruit_id == fruit_id)
                 .ok_or_else(|| handoff_error("unknown fruit"))?;
-            if authority_id.is_empty() {
+            if authority_id.is_empty()
+                || (authority_id != &c.residual_ownership_authority_id
+                    && authority_id != &c.administrator.0)
+            {
                 return Err(handoff_error("missing fruit authority"));
             }
             f.resolved_domain = domain.clone();
@@ -922,6 +1161,41 @@ fn process_court_event(
         EbReorgCourtEventV14::PermitCash(i) => {
             if i.authority_id.is_empty() || i.valid_from > *at || *at > i.valid_through {
                 return Err(handoff_error("cash permission outside authority"));
+            }
+            let pool = s
+                .pools
+                .iter()
+                .find(|pool| pool.pool_id == i.pool_id)
+                .ok_or_else(|| handoff_error("cash permission references unknown pool"))?;
+            if i.ranks.is_empty() || i.maximum_fen == 0 {
+                return Err(handoff_error("nonzero cash permission needs bound ranks"));
+            }
+            let mut previous = None;
+            for rank in &i.ranks {
+                if rank.rank == 0
+                    || previous.is_some_and(|old| rank.rank <= old)
+                    || rank.claim_ids.is_empty()
+                {
+                    return Err(handoff_error("cash permission rank order is invalid"));
+                }
+                previous = Some(rank.rank);
+                if rank
+                    .claim_ids
+                    .iter()
+                    .any(|id| !s.claims.iter().any(|claim| &claim.claim_id == id))
+                {
+                    return Err(handoff_error(
+                        "cash permission rank references unknown claim",
+                    ));
+                }
+            }
+            if matches!(pool.origin_domain, EbReorgDomainV14::IndependentTrust(_))
+                && matches!(pool.residual_domain, EbReorgDomainV14::DebtorEstate(_))
+                && i.applicable_exception.is_none()
+            {
+                return Err(handoff_error(
+                    "trust-to-estate cash transfer lacks statutory exception",
+                ));
             }
             s.cash_permissions
                 .insert(i.instruction_id.clone(), i.clone());
@@ -943,6 +1217,19 @@ fn process_court_event(
                     .is_some_and(|old| old != authority_id)
             {
                 return Err(handoff_error("invalid trust-release authority"));
+            }
+            if scope.is_empty()
+                || eb10_disjoint(scope).is_err()
+                || scope.iter().any(|part| {
+                    !security
+                        .property
+                        .iter()
+                        .any(|owned| eb10_inside(part, owned))
+                })
+            {
+                return Err(handoff_error(
+                    "trust release scope is not a nonempty property subset",
+                ));
             }
             security.release_authority_id = Some(authority_id.clone());
             s.stayed_orders.retain(|order_id| {
@@ -968,7 +1255,16 @@ fn process_court_event(
                 return Err(handoff_error("missing exercise-restoration authority"));
             }
             security.release_authority_id = Some(authority_id.clone());
-            s.stayed_orders.clear();
+            let restored = security.property.clone();
+            s.stayed_orders.retain(|order_id| {
+                !s.registry.orders.iter().any(|order| {
+                    &order.order_id == order_id
+                        && order
+                            .scope
+                            .iter()
+                            .any(|part| restored.iter().any(|owned| eb10_overlap(part, owned)))
+                })
+            });
         }
         EbReorgCourtEventV14::PlanAssessment(assessment) => {
             if assessment.at != *at
@@ -1168,11 +1464,37 @@ fn disburse_internal(
         .iter()
         .find(|p| p.pool_id == instruction.pool_id)
         .ok_or_else(|| handoff_error("unknown court pool"))?;
+    let mut previous_rank = None;
+    for rank in &instruction.ranks {
+        if rank.rank == 0 || previous_rank.is_some_and(|old| rank.rank <= old) {
+            return Err(handoff_error(
+                "court waterfall ranks must be strictly ascending",
+            ));
+        }
+        previous_rank = Some(rank.rank);
+        if rank.claim_ids.is_empty() {
+            return Err(handoff_error("nonzero court cash requires nonempty rank"));
+        }
+    }
     let source = p.cash_account.clone();
     let available = account_balance(input, &source).min(instruction.maximum_fen);
     let mut s = input.clone();
     let mut outflow = 0u128;
-    for rank in &instruction.ranks {
+    for (rank_index, rank) in instruction.ranks.iter().enumerate() {
+        if instruction.ranks[..rank_index].iter().any(|senior| {
+            senior.claim_ids.iter().any(|id| {
+                s.claims
+                    .iter()
+                    .find(|claim| &claim.claim_id == id)
+                    .is_some_and(|claim| claim.remaining_fen.numerator > 0)
+            })
+        }) {
+            // Absolute priority includes a sub-fen tail; no junior rank can
+            // consume the remaining integer cash while it is positive.
+            return Err(handoff_error(
+                "senior court claim remains before junior rank",
+            ));
+        }
         let demands = rank
             .claim_ids
             .iter()
@@ -1182,23 +1504,23 @@ fn disburse_internal(
                     .iter()
                     .find(|x| &x.claim_id == id)
                     .ok_or_else(|| handoff_error("unknown ranked claim"))?;
-                let q = claim.remaining_fen.floor()?;
-                Ok((id.clone(), q))
+                Ok((id.clone(), claim.remaining_fen.clone()))
             })
             .collect::<Result<BTreeMap<_, _>, CbPricingError>>()?;
         if demands.is_empty() {
             continue;
         }
-        let pay = allocate_eb_reorg_integer_rank_v14(available.saturating_sub(outflow), &demands)?;
-        let used = pay
-            .paid_fen
+        let pay_budget = available.saturating_sub(outflow);
+        let (paid_fen, fractional_adjustment_fen) =
+            super::exact_largest_remainder(pay_budget, &demands)?;
+        let used = paid_fen
             .values()
             .try_fold(0u128, |a, q| a.checked_add(*q).ok_or_else(v11_numeric))?;
         if used > 0 {
             account_debit(&mut s, &source, used)?;
             outflow += used;
         }
-        for (id, q) in pay.paid_fen {
+        for (id, q) in paid_fen {
             if q == 0 {
                 continue;
             }
@@ -1206,7 +1528,7 @@ fn disburse_internal(
                 .claims
                 .iter()
                 .position(|x| x.claim_id == id)
-                .expect("validated claim");
+                .ok_or_else(|| handoff_error("ranked claim disappeared"))?;
             let owner = s.claims[i].creditor.clone();
             account_credit(&mut s, &EbReorgAccountV14::Actor(owner.clone()), q)?;
             s.claims[i].cash_satisfied_fen = s.claims[i]
@@ -1220,17 +1542,47 @@ fn disburse_internal(
                 receipt_id: format!("{instruction_id}:{id}:{q}"),
                 pool_id: instruction.pool_id.clone(),
                 security_id: None,
-                claim_id: id,
-                recipient: owner,
+                claim_id: id.clone(),
+                recipient: owner.clone(),
                 paid_at: at.clone(),
                 paid_fen: q,
-                residual_claim_delta_fen: ExactValueV11::from_fen(q)?,
+                residual_claim_delta_fen: fractional_adjustment_fen
+                    .get(&id)
+                    .cloned()
+                    .ok_or_else(|| handoff_error("rank residual ledger row missing"))?,
                 collateral_receipt: false,
             });
+            if let Some(adjustment) = fractional_adjustment_fen.get(&id)
+                && adjustment.numerator != 0
+            {
+                let source_balance = s
+                    .cash
+                    .get_mut(&source)
+                    .ok_or_else(|| handoff_error("unknown court source account"))?;
+                source_balance.residual_claim_fen =
+                    source_balance.residual_claim_fen.checked_sub(adjustment)?;
+                let destination = s
+                    .cash
+                    .entry(EbReorgAccountV14::Actor(owner.clone()))
+                    .or_insert(EbReorgCashBalanceV14 {
+                        fen: 0,
+                        residual_claim_fen: ExactValueV11::from_fen(0)?,
+                    });
+                destination.residual_claim_fen =
+                    destination.residual_claim_fen.checked_add(adjustment)?;
+            }
         }
     }
     let residual = account_balance(&s, &source);
-    if residual > 0 && outflow < available {
+    let senior_remaining = instruction.ranks.iter().any(|rank| {
+        rank.claim_ids.iter().any(|id| {
+            s.claims
+                .iter()
+                .find(|claim| &claim.claim_id == id)
+                .is_some_and(|claim| claim.remaining_fen.numerator > 0)
+        })
+    });
+    if residual > 0 && outflow < available && !senior_remaining {
         let q = available - outflow;
         if q > 0 {
             account_debit(&mut s, &source, q)?;
@@ -1279,14 +1631,19 @@ pub fn advance_eb_reorg_handoff_v14(
     let before_cash = initial.cash.clone();
     let before_physical = total_physical_property(initial)?;
     let mut s = initial.clone();
-    if s.last_at.as_ref().is_some_and(|x| x >= &node.at) {
+    let same_node_stage = !choices.is_empty()
+        && node.court_events.is_empty()
+        && node.fruit_event_ids.is_empty()
+        && node.stages.is_empty()
+        && s.last_at.as_ref() == Some(&node.at);
+    if s.last_at.as_ref().is_some_and(|x| x >= &node.at) && !same_node_stage {
         return Err(handoff_error("non-increasing handoff instant"));
     }
     for event in &node.court_events {
         process_court_event(c, &mut s, event, &node.at)?;
     }
     for fruit_id in &node.fruit_event_ids {
-        process_fruit_event(&mut s, fruit_id, &node.at)?;
+        process_fruit_event(&mut s, fruit_id, &node.at, &c.eb_terms.roles.tax_recipient)?;
     }
     for (actor, action) in choices {
         if !c.roles.values().any(|x| x == actor) {
@@ -1406,13 +1763,29 @@ pub fn advance_eb_reorg_handoff_v14(
                 contract_id,
                 continue_performance,
             } => {
+                if *actor != c.administrator
+                    || !matches!(
+                        s.phase,
+                        EbReorgPhaseV14::Accepted
+                            | EbReorgPhaseV14::PlanVoting
+                            | EbReorgPhaseV14::Confirmed
+                            | EbReorgPhaseV14::Performing
+                    )
+                {
+                    return Err(handoff_action_error(
+                        "EBL Art.18 election requires administrator after acceptance",
+                    ));
+                }
                 let x = s
                     .contracts18
                     .iter_mut()
                     .find(|x| &x.contract_id == contract_id)
                     .ok_or_else(|| handoff_action_error("unknown EBL Art.18 contract"))?;
-                if node.at > x.decision_deadline
+                if node.at < x.acceptance_at
+                    || node.at > x.decision_deadline
+                    || x.demand_received_at.is_none()
                     || (*continue_performance && x.continuation_security_id.is_none())
+                    || (!*continue_performance && x.terminated_damage_claim_id.is_empty())
                 {
                     return Err(handoff_action_error(
                         "EBL Art.18 election is late/unsecured",
@@ -1429,6 +1802,28 @@ pub fn advance_eb_reorg_handoff_v14(
             } => {
                 if *yes && !*attends {
                     return Err(handoff_action_error("yes vote without attendance"));
+                }
+                if s.selected_plan_id.as_ref() != Some(plan_id)
+                    || !matches!(
+                        s.phase,
+                        EbReorgPhaseV14::PlanVoting | EbReorgPhaseV14::Confirmed
+                    )
+                    || !s.voting_claims.contains_key(&(
+                        plan_id.clone(),
+                        *round,
+                        class.clone(),
+                        actor.clone(),
+                    ))
+                    || s.ballots.iter().any(|ballot| {
+                        ballot.plan_id == *plan_id
+                            && ballot.round == *round
+                            && ballot.class == *class
+                            && ballot.creditor == *actor
+                    })
+                {
+                    return Err(handoff_action_error(
+                        "ballot is not bound to one admitted class claim/plan round",
+                    ));
                 }
                 s.ballots.push(ReorgBallotV11 {
                     plan_id: plan_id.clone(),
@@ -1484,6 +1879,14 @@ pub fn advance_eb_reorg_handoff_v14(
                         "guarantee exceeds creditor deficiency",
                     ));
                 }
+                if ExactRatio::integer(*fen)
+                    .checked_cmp(&s.claims[claim_index].estate_participation_basis_fen)?
+                    .is_gt()
+                {
+                    return Err(handoff_action_error(
+                        "guarantee paid slice exceeds estate participation basis",
+                    ));
+                }
                 account_debit(&mut s, &EbReorgAccountV14::Actor(actor.clone()), *fen)
                     .map_err(|_| handoff_action_error("unfunded guarantee payment"))?;
                 let creditor = s.claims[claim_index].creditor.clone();
@@ -1493,6 +1896,9 @@ pub fn advance_eb_reorg_handoff_v14(
                     .plus(&ExactRatio::integer(*fen))?;
                 s.claims[claim_index].remaining_fen = s.claims[claim_index]
                     .remaining_fen
+                    .minus(&ExactRatio::integer(*fen))?;
+                s.claims[claim_index].estate_participation_basis_fen = s.claims[claim_index]
+                    .estate_participation_basis_fen
                     .minus(&ExactRatio::integer(*fen))?;
                 s.recourse[i].guaranteed_paid_fen = s.recourse[i]
                     .guaranteed_paid_fen
@@ -1515,7 +1921,7 @@ pub fn advance_eb_reorg_handoff_v14(
                         root_debt_id: r.root_debt_id.clone(),
                         creditor: actor.clone(),
                         debtor_id: c.debtor_id.clone(),
-                        class: ReorgClassV11::Ordinary,
+                        class: s.claims[claim_index].class.clone(),
                         admitted_fen: ExactRatio::integer(*fen),
                         cash_satisfied_fen: ExactRatio::integer(0),
                         noncash_satisfied_fen: ExactRatio::integer(0),
@@ -1524,18 +1930,70 @@ pub fn advance_eb_reorg_handoff_v14(
                         estate_participation_basis_fen: ExactRatio::integer(*fen),
                         estate_receipts_fen: ExactRatio::integer(0),
                         security_receipts_fen: ExactRatio::integer(0),
-                        voting_eligible: true,
+                        voting_eligible: false,
                         deficiency_to_ordinary: false,
                     });
                 }
             }
             EbReorgActionV14::Perform { obligation_id } => {
-                if !s
+                let installment = s
                     .installments
                     .iter()
-                    .any(|installment| installment.obligation_id == *obligation_id)
+                    .find(|installment| installment.obligation_id == *obligation_id)
+                    .cloned()
+                    .ok_or_else(|| handoff_action_error("unknown execution obligation"))?;
+                if !matches!(
+                    s.phase,
+                    EbReorgPhaseV14::Confirmed | EbReorgPhaseV14::Performing
+                ) && installment.cash_fen != 0
                 {
-                    return Err(handoff_action_error("unknown execution obligation"));
+                    return Err(handoff_action_error("execution is not in a funded phase"));
+                }
+                if node.at < installment.due_at
+                    || node.at.date > installment.cure_through
+                    || installment
+                        .predecessors
+                        .iter()
+                        .any(|p| !s.performed.contains(p))
+                {
+                    return Err(handoff_action_error(
+                        "execution obligation is not due/cured",
+                    ));
+                }
+                let payer = match installment.payer {
+                    PropertyDomainV11::DebtorEstate(ref id) => {
+                        EbReorgAccountV14::Estate(id.clone())
+                    }
+                    PropertyDomainV11::EbTrust(ref id) => EbReorgAccountV14::Trust(id.clone()),
+                };
+                account_debit(&mut s, &payer, installment.cash_fen)
+                    .map_err(|_| handoff_action_error("unfunded execution payer"))?;
+                if let Some(beneficiary) = installment.beneficiary_actor.clone() {
+                    account_credit(
+                        &mut s,
+                        &EbReorgAccountV14::Actor(beneficiary),
+                        installment.cash_fen,
+                    )?;
+                } else if !installment.claim_id.is_empty() {
+                    let i = s
+                        .claims
+                        .iter()
+                        .position(|claim| claim.claim_id == installment.claim_id)
+                        .ok_or_else(|| {
+                            handoff_action_error("execution beneficiary claim missing")
+                        })?;
+                    let beneficiary = s.claims[i].creditor.clone();
+                    account_credit(
+                        &mut s,
+                        &EbReorgAccountV14::Actor(beneficiary),
+                        installment.cash_fen,
+                    )?;
+                    let q = ExactRatio::integer(installment.cash_fen);
+                    if q.checked_cmp(&s.claims[i].remaining_fen)?.is_gt() {
+                        return Err(handoff_action_error("execution exceeds admitted residual"));
+                    }
+                    s.claims[i].remaining_fen = s.claims[i].remaining_fen.minus(&q)?;
+                    s.claims[i].cash_satisfied_fen = s.claims[i].cash_satisfied_fen.plus(&q)?;
                 }
                 s.performed.insert(obligation_id.clone());
                 s.phase = EbReorgPhaseV14::Performing;
@@ -1552,9 +2010,23 @@ pub fn advance_eb_reorg_handoff_v14(
                 lot.registered = true;
             }
             EbReorgActionV14::RequestFailure { plan_id } => {
-                if s.selected_plan_id.as_ref() != Some(plan_id) {
+                if *actor != c.administrator
+                    || s.selected_plan_id.as_ref() != Some(plan_id)
+                    || c.execution_terms
+                        .base
+                        .base
+                        .initial
+                        .last_processed
+                        .as_ref()
+                        .is_some_and(|last| node.at < *last)
+                    || !s.installments.iter().any(|installment| {
+                        installment.due_at <= node.at
+                            && !s.performed.contains(&installment.obligation_id)
+                            && installment.cure_through < node.at.date
+                    })
+                {
                     return Err(handoff_action_error(
-                        "failure request is not bound to selected plan",
+                        "failure requires a bound court default event after cure",
                     ));
                 }
                 s.phase = EbReorgPhaseV14::FailedByCourt;
@@ -1613,13 +2085,21 @@ pub fn advance_eb_reorg_handoff_v14(
                             })
                     })
                     .collect();
+                if security
+                    .property
+                    .iter()
+                    .any(|old| property.iter().any(|new| eb10_overlap(old, new)))
+                {
+                    return Err(handoff_action_error(
+                        "security cure property overlaps existing collateral",
+                    ));
+                }
                 security.property.extend(property.clone());
-                security.principal_claim_ids.extend(
-                    s.claims
-                        .iter()
-                        .filter(|claim| claim.creditor == *actor)
-                        .map(|claim| claim.claim_id.clone()),
-                );
+                if security.principal_claim_ids.is_empty() {
+                    return Err(handoff_action_error(
+                        "security cure lacks a pre-resolved principal-claim binding",
+                    ));
+                }
             }
             EbReorgActionV14::RedeemPledge {
                 security_id,
@@ -1635,6 +2115,19 @@ pub fn advance_eb_reorg_handoff_v14(
                     .iter()
                     .find(|security| security.security_id == *security_id)
                     .ok_or_else(|| handoff_action_error("unknown pledge security"))?;
+                if *actor != security.provider && *actor != c.administrator {
+                    return Err(handoff_action_error(
+                        "pledge redemption lacks security standing",
+                    ));
+                }
+                if ExactRatio::integer(*cash_fen)
+                    .checked_cmp(&security.redemption_value_fen)?
+                    .is_lt()
+                {
+                    return Err(handoff_action_error(
+                        "pledge redemption is below protected value",
+                    ));
+                }
                 let destination = EbReorgAccountV14::Actor(security.provider.clone());
                 let pledged_property = security.property.clone();
                 account_debit(&mut s, &EbReorgAccountV14::Actor(actor.clone()), *cash_fen)
@@ -1664,6 +2157,9 @@ pub fn advance_eb_reorg_handoff_v14(
                 security_id,
                 replacement_security_id,
             } => {
+                if security_id == replacement_security_id {
+                    return Err(handoff_action_error("pledge cannot replace itself"));
+                }
                 let old = s
                     .securities
                     .iter()
@@ -1684,6 +2180,16 @@ pub fn advance_eb_reorg_handoff_v14(
                 if s.securities[replacement].provider != *actor {
                     return Err(handoff_action_error(
                         "replacement security provider mismatch",
+                    ));
+                }
+                if s.securities[replacement].property.is_empty()
+                    || s.securities[replacement]
+                        .property
+                        .iter()
+                        .any(|p| s.property.iter().any(|old| eb10_overlap(p, &old.property)))
+                {
+                    return Err(handoff_action_error(
+                        "replacement security is not open/unencumbered",
                     ));
                 }
                 s.securities[replacement].property = old.property.clone();
@@ -1743,6 +2249,11 @@ pub fn export_confirmed_eb_reorg_execution_v14(
         escrow: BTreeMap::new(),
     };
     for (a, x) in &state.cash {
+        if x.residual_claim_fen.numerator != 0 {
+            return Err(v11_tail(
+                "V12 export cannot silently drop a signed sub-fen cash ledger",
+            ));
+        }
         match a {
             EbReorgAccountV14::Actor(id) => {
                 cash.actors.insert(id.clone(), x.fen);
@@ -1797,19 +2308,71 @@ pub fn export_confirmed_eb_reorg_execution_v14(
             })
         })
         .collect::<Result<Vec<_>, CbPricingError>>()?;
+    let phase = match state.phase {
+        EbReorgPhaseV14::Confirmed => ReorgExecutionPhaseV12::Confirmed,
+        EbReorgPhaseV14::Performing => ReorgExecutionPhaseV12::Performing,
+        EbReorgPhaseV14::FailedByCourt => ReorgExecutionPhaseV12::FailedByCourt,
+        EbReorgPhaseV14::Liquidating => ReorgExecutionPhaseV12::Liquidating,
+        EbReorgPhaseV14::Completed => ReorgExecutionPhaseV12::Completed,
+        _ => {
+            return Err(handoff_error(
+                "handoff phase cannot be exported to V12 execution",
+            ));
+        }
+    };
+    let securities = state
+        .securities
+        .iter()
+        .map(|security| {
+            Ok(ReorgExecutionSecurityV12 {
+                security_id: security.security_id.clone(),
+                provider: security.provider.clone(),
+                trustee: c.eb_terms.roles.trustee.clone(),
+                beneficiary_claim_ids: security.principal_claim_ids.iter().cloned().collect(),
+                obligation_ids: Vec::new(),
+                property_ids: security.property.iter().map(|p| p.lot_id.clone()).collect(),
+                required_cash_fen: security.redemption_value_fen.floor()?,
+                posted_cash_fen: 0,
+                paid_cash_fen: 0,
+                released_cash_fen: 0,
+                perfection_at: security.perfected_at.clone(),
+                perfected: security.survives_acceptance,
+                judicially_blocked: false,
+                survives_failure: security.survives_plan_failure,
+                secures_original_claim: true,
+                release_consented: false,
+                permitted_substitute: security.accepted_substitute_ids.iter().next().cloned(),
+            })
+        })
+        .collect::<Result<Vec<_>, CbPricingError>>()?;
+    let mut investment_funded_fen: BTreeMap<ActorIdV11, Fen> = BTreeMap::new();
+    for (account, balance) in &state.cash {
+        if let EbReorgAccountV14::Escrow(_) = account {
+            let entry = investment_funded_fen
+                .entry(c.administrator.clone())
+                .or_insert(0);
+            *entry = (*entry).checked_add(balance.fen).ok_or_else(v11_numeric)?;
+        }
+    }
     let execution = ReorgExecutionStateV12 {
         last_at: state.last_at.clone(),
-        phase: ReorgExecutionPhaseV12::Confirmed,
-        confirmed_plan_id: state.confirmed_plan_id.clone().expect("checked"),
-        active_version: state.confirmed_plan_id.clone().expect("checked"),
+        phase,
+        confirmed_plan_id: state
+            .confirmed_plan_id
+            .clone()
+            .ok_or_else(|| handoff_error("confirmed handoff plan disappeared"))?,
+        active_version: state
+            .confirmed_plan_id
+            .clone()
+            .ok_or_else(|| handoff_error("active handoff plan disappeared"))?,
         cash,
         claims,
         assets: c.execution_terms.base.assets.clone(),
         installments: state.installments.clone(),
         performed: state.performed.clone(),
         equity_lots: state.equity_lots.clone(),
-        securities: c.execution_terms.base.securities.clone(),
-        investment_funded_fen: BTreeMap::new(),
+        securities,
+        investment_funded_fen,
         modification_used: false,
         proposed_version: None,
         application_at: None,
@@ -1822,7 +2385,11 @@ pub fn export_confirmed_eb_reorg_execution_v14(
     Ok(ReorgExecutionExtendedStateV12 {
         execution,
         replacement_submissions: BTreeMap::new(),
-        recourse_recovered_fen: BTreeMap::new(),
+        recourse_recovered_fen: state
+            .recourse
+            .iter()
+            .map(|r| Ok((r.recourse_id.clone(), r.estate_recovered_fen.floor()?)))
+            .collect::<Result<BTreeMap<_, _>, CbPricingError>>()?,
     })
 }
 
@@ -1853,12 +2420,23 @@ impl V11Game for HandoffGame<'_> {
         (&st.actor, st.actions.iter().map(|x| x.0.as_str()).collect())
     }
     fn enter(&self, s: &Self::State, n: usize) -> Result<Self::State, CbPricingError> {
+        if s.last_at
+            .as_ref()
+            .is_some_and(|last| last >= &self.nodes[n].at)
+        {
+            return Err(handoff_error("non-increasing handoff game predecessor"));
+        }
         let mut out = s.clone();
         for e in &self.nodes[n].court_events {
             process_court_event(self.c, &mut out, e, &self.nodes[n].at)?;
         }
         for fruit_id in &self.nodes[n].fruit_event_ids {
-            process_fruit_event(&mut out, fruit_id, &self.nodes[n].at)?;
+            process_fruit_event(
+                &mut out,
+                fruit_id,
+                &self.nodes[n].at,
+                &self.c.eb_terms.roles.tax_recipient,
+            )?;
         }
         Ok(out)
     }
@@ -1870,10 +2448,11 @@ impl V11Game for HandoffGame<'_> {
         a: usize,
     ) -> Result<Self::State, CbPricingError> {
         let st = &self.nodes[n].stages[k];
-        let mut out = s.clone();
+        let out = s.clone();
         // `enter` has already consumed public court events for this node.  The
-        // stage adapter therefore replays only the selected action.
-        out.last_at = None;
+        // stage adapter therefore replays only the selected action while
+        // retaining the predecessor timestamp; the transition accepts a
+        // same-node action-only call for subsequent stages.
         let node = EbReorgNodeV14 {
             court_events: vec![],
             fruit_event_ids: vec![],

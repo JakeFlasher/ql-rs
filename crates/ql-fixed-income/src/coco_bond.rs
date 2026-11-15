@@ -341,10 +341,13 @@ fn hit_with_precomputed<T: Real>(s: T, b: T, mu: T, sig: T, t: T, params: HitPre
         // range: exp(c) * phi(z) = phi(a).
         let inv = -T::one() / z;
         let inv2 = inv * inv;
+        let inv2_2 = inv2 * inv2;
+        let inv2_3 = inv2_2 * inv2;
+        let inv2_4 = inv2_3 * inv2;
+        let inv2_5 = inv2_4 * inv2;
         a.norm_pdf()
             * inv
-            * (T::one() - inv2 + inv2 * inv2 * 3.0 - inv2.powf(3.0) * 15.0 + inv2.powf(4.0) * 105.0
-                - inv2.powf(5.0) * 945.0)
+            * (T::one() - inv2 + inv2_2 * 3.0 - inv2_3 * 15.0 + inv2_4 * 105.0 - inv2_5 * 945.0)
     };
     (a.norm_cdf() + reflected)
         .max_val(T::zero())
@@ -544,13 +547,19 @@ pub fn price_coupled_coco_mandatory_lattice<T: Real>(
     let q = T::one() - p;
     let (_, discount) = tf_step_discounts(spec.rate, spec.credit_spread, dt);
     let coupons = coupled_coco_coupons(spec, n);
+    let mut up_pows = vec![T::one(); n + 1];
+    let mut down_pows = vec![T::one(); n + 1];
+    for i in 1..=n {
+        up_pows[i] = up_pows[i - 1] * up;
+        down_pows[i] = down_pows[i - 1] * down;
+    }
     // Columns: paid coupons, cancelled coupons, trigger payoff, terminal payoff,
     // undiscounted trigger probability.
     let mut values = vec![[T::zero(); 5]; n + 1];
     for k in (0..=n).rev() {
         let time = dt * k as f64;
         for j in 0..=k {
-            let spot = spec.spot * up.powf((k - j) as f64) * down.powf(j as f64);
+            let spot = spec.spot * up_pows[k - j] * down_pows[j];
             let capital = spec.initial_cet1_ratio
                 * (spec.cet1_equity_beta * (spot / spec.spot).ln() + spec.cet1_drift * time).exp();
             let triggered = spec.ponv_declared || capital.val() <= spec.cet1_trigger.val();

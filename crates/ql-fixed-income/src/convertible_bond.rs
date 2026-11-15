@@ -57,8 +57,12 @@ pub fn try_price_convertible_bond_tf<T: Real>(
     let (n, u, d, p) = try_refined_crr_step(s.rate - s.div_yield, s.vol, s.maturity, steps)?;
     let dt = s.maturity / n as f64;
     let (df_rf, df_credit) = tf_step_discounts(s.rate, s.credit_spread, dt);
-    let u_pows: Vec<T> = (0..=n).map(|m| u.powf(m as f64)).collect();
-    let d_pows: Vec<T> = (0..=n).map(|m| d.powf(m as f64)).collect();
+    let mut u_pows = vec![T::one(); n + 1];
+    let mut d_pows = vec![T::one(); n + 1];
+    for m in 1..=n {
+        u_pows[m] = u_pows[m - 1] * u;
+        d_pows[m] = d_pows[m - 1] * d;
+    }
     let mut v = vec![T::zero(); n + 1];
     let mut b = v.clone();
     let step_coupons = coupon_step_table(

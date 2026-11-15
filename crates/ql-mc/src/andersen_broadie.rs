@@ -40,8 +40,12 @@ impl AmcEngine {
         let mut hi = T::zero();
         let mut lo2 = 0.0_f64;
         let mut hi2 = 0.0_f64;
+        let mut sample_count = 0usize;
+        let mut pending_lo: Option<T> = None;
+        let mut pending_hi: Option<T> = None;
         let half = (n_inner.max(2) / 2).max(1);
         let inv_two_half = T::from_f64(1.0 / (2 * half) as f64);
+        let e_drift = drift_dt.exp();
         let rng = crate::PhiloxRng::new(self.seed.wrapping_add(2_000_000));
         let inner = crate::PhiloxRng::new(self.seed ^ 0x9e37_79b9_7f4a_7c15);
         for p in 0..n {
@@ -56,7 +60,15 @@ impl AmcEngine {
             // The previous implementation only updated this before an early
             // exercise and could therefore report an identically zero upper
             // bound for an in-the-money policy.
-            let mut maxv = T::zero();
+            let initial_ex = if is_call {
+                (spot - strike).max_val(T::zero())
+            } else {
+                (strike - spot).max_val(T::zero())
+            };
+            // The dual supremum includes the initial exercise opportunity.  It
+            // is accumulated raw; the lower-bound clamp is applied only to the
+            // reported estimate below.
+            let mut maxv = initial_ex;
             let mut disc = T::one();
             for k in 1..=steps {
                 // Use deterministic counter-based normals so the result is
@@ -65,7 +77,8 @@ impl AmcEngine {
                 let pid = (p / 2) as u64;
                 let sign = if p % 2 == 0 { 1.0 } else { -1.0 };
                 let z = rng.normal4(pid, (k - 1) as u32)[0] * sign;
-                s *= (drift_dt + vol_sqrt_dt * T::from_f64(z)).exp();
+                let u_outer = (vol_sqrt_dt * T::from_f64(z)).exp();
+                s *= e_drift * u_outer;
                 disc *= disc_step;
                 let ex = if is_call {
                     (s - strike).max_val(T::zero())
@@ -105,8 +118,14 @@ impl AmcEngine {
                 let mut cond = T::zero();
                 for m in 0..half {
                     let zi = inner.normal4((p as u64) * 1024 + k as u64, m as u32)[0];
+                    let u_inner = (vol_sqrt_dt * T::from_f64(zi)).exp();
                     for sign_i in [1.0, -1.0] {
-                        let sn = prev_s * (drift_dt + vol_sqrt_dt * T::from_f64(sign_i * zi)).exp();
+                        let step = if sign_i > 0.0 {
+                            e_drift * u_inner
+                        } else {
+                            e_drift / u_inner
+                        };
+                        let sn = prev_s * step;
                         let en = if is_call {
                             (sn - strike).max_val(T::zero())
                         } else {
@@ -126,12 +145,27 @@ impl AmcEngine {
                     exercised = true;
                 }
             }
-            lo += best;
-            hi += maxv;
-            lo2 += best.val() * best.val();
-            hi2 += maxv.val() * maxv.val();
+            if let (Some(prev_lo), Some(prev_hi)) = (pending_lo.take(), pending_hi.take()) {
+                let lo_pair = (prev_lo + best) * 0.5;
+                let hi_pair = (prev_hi + maxv) * 0.5;
+                lo += lo_pair;
+                hi += hi_pair;
+                lo2 += lo_pair.val() * lo_pair.val();
+                hi2 += hi_pair.val() * hi_pair.val();
+                sample_count += 1;
+            } else {
+                pending_lo = Some(best);
+                pending_hi = Some(maxv);
+            }
         }
-        let den = T::from_f64(n as f64);
+        if let (Some(lo_last), Some(hi_last)) = (pending_lo, pending_hi) {
+            lo += lo_last;
+            hi += hi_last;
+            lo2 += lo_last.val() * lo_last.val();
+            hi2 += hi_last.val() * hi_last.val();
+            sample_count += 1;
+        }
+        let den = T::from_f64(sample_count.max(1) as f64);
         lo /= den;
         hi /= den;
         hi = hi.max_val(lo);
@@ -139,7 +173,7 @@ impl AmcEngine {
         // Report Monte-Carlo standard errors for the two pathwise estimators.
         // Keep the primal-only values in the public f64 fields while the
         // bounds themselves retain all AD tangents.
-        let n_f = n as f64;
+        let n_f = sample_count.max(1) as f64;
         let lo_mean = lo.val();
         let hi_mean = hi.val();
         let lo_var = (lo2 / n_f - lo_mean * lo_mean).max(0.0);

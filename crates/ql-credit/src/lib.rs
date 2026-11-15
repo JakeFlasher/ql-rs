@@ -197,7 +197,7 @@ impl<T: Real> SurvivalProbabilityCurve<T> {
             || !pillar_times.windows(2).all(|w| w[1] > w[0])
             || hazard_rates
                 .iter()
-                .any(|h| !h.val().is_finite() || h.val() < 0.0)
+                .any(|h| !h.all_lanes_finite() || h.val() < 0.0)
         {
             return Err(CreditError::InvalidInput);
         }
@@ -307,6 +307,26 @@ pub struct CdsValuation<T: Real> {
     pub fair_spread: T,
 }
 
+/// Merge adjacent integration nodes that are indistinguishable at their local
+/// ULP scale.  Exact-bit deduplication leaves tiny cancellation intervals when
+/// two independently built curves carry mathematically identical knots.
+fn merge_knots(knots: &mut Vec<f64>) {
+    if knots.len() < 2 {
+        return;
+    }
+    let mut write = 1usize;
+    for read in 1..knots.len() {
+        let prev = knots[write - 1];
+        let cur = knots[read];
+        let tol = 8.0 * f64::EPSILON * prev.abs().max(cur.abs()).max(1.0);
+        if cur - prev > tol {
+            knots[write] = cur;
+            write += 1;
+        }
+    }
+    knots.truncate(write);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn interval_terms_from_values<T: Real>(
     p0: T,
@@ -388,7 +408,7 @@ impl IsdaCdsEngine {
                 .filter(|x| x.is_finite() && *x > 0.0),
         );
         integration_knots.sort_by(f64::total_cmp);
-        integration_knots.dedup_by(|a, b| a.to_bits() == b.to_bits());
+        merge_knots(&mut integration_knots);
 
         let mut unit_protection = T::zero();
         let mut unit_aod = T::zero();
@@ -406,7 +426,7 @@ impl IsdaCdsEngine {
                 .collect::<Vec<_>>();
             mesh.push(end);
             mesh.sort_by(f64::total_cmp);
-            mesh.dedup_by(|a, b| a.to_bits() == b.to_bits());
+            merge_knots(&mut mesh);
             let mut left = prev;
             for right in mesh {
                 if right <= left {
@@ -418,6 +438,14 @@ impl IsdaCdsEngine {
                 let p1 = discount.discount_factor(right);
                 let mid = left + 0.5 * (right - left);
                 let hazard = credit.hazard_rate(mid);
+                if !q0.all_lanes_finite()
+                    || !q1.all_lanes_finite()
+                    || !p0.all_lanes_finite()
+                    || !p1.all_lanes_finite()
+                    || !hazard.all_lanes_finite()
+                {
+                    return Err(CreditError::InvalidInput);
+                }
                 let hh = hazard * T::from_f64(right - left);
                 let (pr, ao) = interval_terms_from_values(p0, p1, q0, q1, hh, left, right, prev);
                 unit_protection += one_minus_rec * pr;

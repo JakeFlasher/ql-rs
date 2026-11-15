@@ -457,9 +457,9 @@ fn native_quote(
     value: f64,
     g: &EbPanelGeometry,
     work: &mut [usize; 2],
-) -> Result<(f64, f64), CbPricingError> {
+) -> Result<(f64, f64, DeliveryDerivativeStatus), CbPricingError> {
     let DeliveryFitQuote::Bond { quote, .. } = row.quote else {
-        return Ok((value, 1.0));
+        return Ok((value, 1.0, DeliveryDerivativeStatus::SmoothBranch));
     };
     if !matches!(row.instrument, CbRollingPanelInstrument::Bond) {
         return Err(delivery_fit_error("rolling anchors require cash quotes"));
@@ -474,6 +474,7 @@ fn native_quote(
         return Ok((
             model_quote_value(row.contract, value, quote.convention),
             100.0 / row.contract.spec.spec.face_per_unit,
+            DeliveryDerivativeStatus::SmoothBranch,
         ));
     }
     let r = row
@@ -489,33 +490,20 @@ fn native_quote(
         ..*row
     };
     let base = trial(&reference, &[])?;
-    let mut evaluate = |z| -> Result<(f64, f64), CbPricingError> {
+    let mut value_at = |z| -> Result<f64, CbPricingError> {
         let mut t = base.clone();
         t.spreads.liquidity_oas += z;
-        let p = price(
-            &reference,
-            &t,
-            g,
-            &[CbRollingDeliveryRiskParameter::LiquidityOas],
-            (true, true),
-            work,
-        )?;
-        let slope = p.sensitivities[0]
-            .price
-            .ok_or_else(|| delivery_fit_error("unavailable rolling reference tangent"))?;
-        if !slope.is_finite() || slope >= 0.0 {
-            return Err(delivery_fit_error("nondecreasing rolling OAS reference"));
-        }
-        Ok((p.valuation.model_price - value, slope))
+        let p = price(&reference, &t, g, &[], (true, true), work)?;
+        Ok(p.valuation.model_price - value)
     };
     let (lo, hi) = r.bracket;
-    if evaluate(lo)?.0 < 0.0 || evaluate(hi)?.0 > 0.0 {
+    if value_at(lo)? < 0.0 || value_at(hi)? > 0.0 {
         return Err(delivery_fit_error("rolling OAS quote outside bracket"));
     }
     let mut error = None;
     let root = brent_solve(
-        |z| match evaluate(z) {
-            Ok((v, _)) => v,
+        |z| match value_at(z) {
+            Ok(v) => v,
             Err(e) => {
                 error = Some(e);
                 f64::NAN
@@ -530,7 +518,24 @@ fn native_quote(
         return Err(e);
     }
     let z = root.map_err(|_| delivery_fit_error("rolling OAS inversion"))?;
-    Ok((z, 1.0 / evaluate(z)?.1))
+    let mut t = base;
+    t.spreads.liquidity_oas += z;
+    let p = price(
+        &reference,
+        &t,
+        g,
+        &[CbRollingDeliveryRiskParameter::LiquidityOas],
+        (true, true),
+        work,
+    )?;
+    let slope = p.sensitivities[0]
+        .price
+        .ok_or_else(|| delivery_fit_error("unavailable rolling reference tangent"))?;
+    if !slope.is_finite() || slope >= 0.0 {
+        return Err(delivery_fit_error("nondecreasing rolling OAS reference"));
+    }
+    let status = p.sensitivities[0].status;
+    Ok((z, 1.0 / slope, status))
 }
 fn evaluate(
     rows: &[CbRollingDeliveryPanelRow<'_>],
@@ -590,10 +595,11 @@ fn evaluate(
             derivatives.extend(p.sensitivities);
         }
         let (value, cash) = primal.unwrap();
-        let (q, slope) = native_quote(row, value, g, work)?;
+        let (q, slope, quote_status) = native_quote(row, value, g, work)?;
         let mut jac = vec![0.0; x.len()];
         let mut cash_jac = jac.clone();
         let mut status = DeliveryDerivativeStatus::SmoothBranch;
+        status = merge_delivery_status(status, quote_status);
         for l in row.loadings {
             let s = derivatives
                 .iter()
@@ -606,9 +612,7 @@ fn evaluate(
             cash_jac[l.column] += l.coefficient
                 * s.cash_component
                     .ok_or_else(|| delivery_fit_error("nonsmooth rolling cash trial"))?;
-            if s.status != DeliveryDerivativeStatus::SmoothBranch {
-                status = s.status;
-            }
+            status = merge_delivery_status(status, s.status);
         }
         let (target, weight, scale) = row.quote.data();
         let residual = (q - target) / scale;

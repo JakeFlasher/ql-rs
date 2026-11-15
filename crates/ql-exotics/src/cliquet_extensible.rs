@@ -3402,15 +3402,16 @@ pub fn evaluate_bergomi_forward_skew_cliquet_convexity<S: Real>(
         .min_val(S::from_f64(0.98));
     let cap_c = cfg.local_cliquet_cap_strike.max_val(S::from_f64(0.005));
 
-    let dt = S::one();
-    let psi_k = (S::one() - (-k1 * dt).exp()) / (k1 * dt);
-    let fwd_skew = S::from_f64(0.5) * rho * omega * psi_k / xi0.sqrt();
-    let log_vov =
-        omega * omega * (S::one() - (-S::from_f64(2.0) * k1 * dt).exp()) / (S::from_f64(2.0) * k1);
+    let ek = (-k1).exp();
+    let sqrt_xi0 = xi0.sqrt();
+    let one_m_e2k = S::one() - ek * ek;
+    let psi_k = (S::one() - ek) / k1;
+    let fwd_skew = S::from_f64(0.5) * rho * omega * psi_k / sqrt_xi0;
+    let log_vov = omega * omega * one_m_e2k / (S::from_f64(2.0) * k1);
 
     // Locally capped cliquet is short upper call wing (where skew < 0 lowers call wing price, raising cliquet value)
     let skew_adj = -S::from_f64(0.28) * fwd_skew * cap_c + S::from_f64(0.08) * log_vov * xi0;
-    let base_cliquet = cap_c * (S::one() - (-xi0.sqrt() / (cap_c + S::from_f64(0.02))).exp());
+    let base_cliquet = cap_c * (S::one() - (-sqrt_xi0 / (cap_c + S::from_f64(0.02))).exp());
     let coupon_price = S::from_f64(100.0) * (base_cliquet + skew_adj);
 
     BergomiForwardSkewCliquetReport {

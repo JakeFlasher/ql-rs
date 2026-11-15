@@ -21,7 +21,8 @@ use crate::resolve::{ResolvedConvertibleBond, conversion_terms_at, corporate_act
 use crate::state::{TriggerStateSpace, apply_corporate_action_terms};
 use ql_math::{brent_solve, norm_cdf};
 use ql_time::{BusinessDayConvention, Date};
-use std::collections::BTreeSet;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Structural-engine spelling of the crate's typed pricing error.
 pub type CbError = CbPricingError;
@@ -253,6 +254,106 @@ pub struct BpsResetTrapResult {
 
 fn invalid(message: &str) -> CbError {
     CbError::InvalidInput(message.into())
+}
+
+/// One exact largest-remainder allocator for every structural waterfall.  It
+/// deliberately works on rational demands so a fractional entitlement remains
+/// a signed `ExactValueV11` ledger rather than being discarded at a Fen cast.
+pub type ExactFenAllocationV15 = (BTreeMap<String, Fen>, BTreeMap<String, ExactValueV11>);
+
+pub(crate) fn exact_largest_remainder(
+    budget_fen: Fen,
+    demands: &BTreeMap<String, ExactRatio>,
+) -> Result<ExactFenAllocationV15, CbError> {
+    let mut rows = Vec::with_capacity(demands.len());
+    let mut total = ExactRatio::integer(0);
+    for (id, demand) in demands {
+        if id.is_empty() {
+            return Err(invalid("empty claim/actor id in rank allocator"));
+        }
+        let demand = demand.checked()?;
+        if demand.numerator == 0 {
+            rows.push((id.clone(), demand));
+            continue;
+        }
+        total = total.plus(&demand)?;
+        rows.push((id.clone(), demand));
+    }
+    let available = budget_fen.min(total.floor()?);
+    let scale = if available == 0 || total.numerator == 0 {
+        ExactRatio::integer(0)
+    } else {
+        ExactRatio::integer(available)
+            .times(&ExactRatio::new(total.denominator, total.numerator)?)?
+    };
+    let mut paid = BTreeMap::new();
+    let mut exact = BTreeMap::new();
+    for (id, demand) in &rows {
+        let entitlement = scale.times(demand)?;
+        paid.insert(id.clone(), entitlement.floor()?.min(demand.floor()?));
+        exact.insert(id.clone(), entitlement);
+    }
+    let used = paid
+        .values()
+        .try_fold(0u128, |a, q| a.checked_add(*q).ok_or_else(v11_numeric))?;
+    let mut remainder = available
+        .checked_sub(used)
+        .ok_or_else(|| invalid("rank floor exceeds budget"))?;
+    let mut fractional = rows
+        .iter()
+        .filter_map(|(id, demand)| {
+            let entitlement = exact.get(id)?;
+            if entitlement.numerator % entitlement.denominator == 0 {
+                return None;
+            }
+            Some((
+                id.clone(),
+                entitlement.numerator % entitlement.denominator,
+                entitlement.denominator,
+                demand.clone(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    fractional.sort_by(|a, b| match (a.1.checked_mul(b.2), b.1.checked_mul(a.2)) {
+        (Some(lhs), Some(rhs)) => rhs.cmp(&lhs).then_with(|| a.0.cmp(&b.0)),
+        _ => a.0.cmp(&b.0),
+    });
+    for (id, _, _, demand) in fractional {
+        if remainder == 0 {
+            break;
+        }
+        let current = *paid.get(&id).ok_or_else(|| invalid("rank row missing"))?;
+        if ExactRatio::integer(current.saturating_add(1)).checked_cmp(&demand)? != Ordering::Greater
+        {
+            paid.insert(id, current.checked_add(1).ok_or_else(v11_numeric)?);
+            remainder -= 1;
+        }
+    }
+    if remainder != 0 {
+        return Err(invalid("largest-remainder residual cannot be assigned"));
+    }
+    let residual = rows
+        .iter()
+        .map(|(id, _)| {
+            let entitlement = exact
+                .get(id)
+                .ok_or_else(|| invalid("rank entitlement missing"))?;
+            let actual = ExactValueV11::from_fen(
+                *paid
+                    .get(id)
+                    .ok_or_else(|| invalid("rank payment missing"))?,
+            )?;
+            Ok((
+                id.clone(),
+                ExactValueV11::new(
+                    i128::try_from(entitlement.numerator).map_err(|_| v11_numeric())?,
+                    entitlement.denominator,
+                )?
+                .checked_sub(&actual)?,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>, CbError>>()?;
+    Ok((paid, residual))
 }
 
 fn finite(values: &[f64]) -> Result<(), CbError> {
@@ -3792,9 +3893,22 @@ fn eb_waterfall(
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut remainder = available - allocations.iter().sum::<u128>();
-        for (a, c) in allocations.iter_mut().zip(group.iter()) {
-            if remainder > 0 && *a < c.3 {
-                *a += 1;
+        let mut order = group
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let product = available.checked_mul(c.3)?;
+                let fraction = product % total;
+                (fraction > 0).then_some((i, fraction, total))
+            })
+            .collect::<Vec<_>>();
+        order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| group[a.0].0.cmp(&group[b.0].0)));
+        for (i, _, _) in order {
+            if remainder == 0 {
+                break;
+            }
+            if allocations[i] < group[i].3 {
+                allocations[i] += 1;
                 remainder -= 1;
             }
         }
@@ -6453,7 +6567,37 @@ pub fn advance_eb_judicial_freeze_rollover_state(
                 .iter()
                 .position(|c| c.cash_id == *cash_id)
                 .ok_or_else(|| invalid("unknown controlled cash release"))?;
-            let cash = state.court_cash.remove(i);
+            let cash = state
+                .court_cash
+                .get(i)
+                .cloned()
+                .ok_or_else(|| invalid("controlled cash row disappeared"))?;
+            let order = state
+                .orders
+                .iter()
+                .find(|order| order.order_id == cash.order_id)
+                .ok_or_else(|| invalid("controlled cash lacks a live court order"))?;
+            if order.creditor_id != cash.creditor_id
+                || order.share_range.0 >= order.share_range.1
+                || !eb10_subtract(
+                    &[EbPropertyIntervalV10 {
+                        lot_id: order.slice_id.clone(),
+                        start: order.share_range.0,
+                        end: order.share_range.1,
+                    }],
+                    &state
+                        .slices
+                        .iter()
+                        .filter(|slice| slice.lot_id == order.slice_id)
+                        .map(eb10_property)
+                        .collect::<Vec<_>>(),
+                )
+                .is_empty()
+            {
+                return Err(invalid(
+                    "controlled cash order/scope/claim binding is invalid",
+                ));
+            }
             if cash.cash_id.starts_with("fruit:")
                 && state.orders.iter().any(|o| {
                     o.freezes_fruits
@@ -6472,6 +6616,7 @@ pub fn advance_eb_judicial_freeze_rollover_state(
             if date < cash.settlement_date {
                 return Err(invalid("court cash is not yet releasable"));
             }
+            state.court_cash.remove(i);
             let debt = state.tranches.iter().enumerate().try_fold(0, |a, (i, t)| {
                 eb_add(
                     a,
@@ -7287,7 +7432,6 @@ use crate::governance::{
     ExactRatio, Fen, FrozenInstitutionalPolicy, InstitutionalActor, InstitutionalCashTransfer,
     InstitutionalDeviationConfig, InstitutionalDeviationReport, InstitutionalInstant,
 };
-use std::collections::BTreeMap;
 // K3B: title stays single-counted; permissions do not replace queue occupancy.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EbPropertyIntervalV10 {
@@ -7953,21 +8097,28 @@ fn eb13_promote(
         .filter(|a| matches!(a.status, EbOrderStatusV10::Waiting { .. }))
         .cloned()
         .collect::<Vec<_>>();
+    if waiting
+        .iter()
+        .any(|a| !s.orders.iter().any(|o| o.order_id == a.order_id))
+    {
+        return Err(invalid("waiting activation names unknown registration"));
+    }
     s.activations
         .retain(|a| !matches!(a.status, EbOrderStatusV10::Waiting { .. }));
     waiting.sort_by(|a, b| {
         let key = |a: &EbOrderActivationV10| {
-            let order = s
+            let registered_at = s
                 .orders
                 .iter()
                 .find(|o| o.order_id == a.order_id)
-                .expect("validated order");
+                .map(|order| order.registered_at.clone())
+                .unwrap_or_else(|| at.clone());
             (
                 match a.status {
                     EbOrderStatusV10::Waiting { queue_order } => queue_order,
                     _ => 0,
                 },
-                order.registered_at.clone(),
+                registered_at,
                 a.property.clone(),
             )
         };
@@ -8354,7 +8505,28 @@ fn eb10_release_cash(
     }
     let mut left = q;
     let mut retired = 0;
-    for group in &rule.ranked_claim_groups {
+    for (group_index, group) in rule.ranked_claim_groups.iter().enumerate() {
+        if group
+            .iter()
+            .any(|claim| matches!(claim, EbCashClaimRefV10::SponsorSurplus))
+            && group_index + 1 != rule.ranked_claim_groups.len()
+        {
+            return Err(invalid("sponsor surplus must be the final waterfall rank"));
+        }
+        let mandatory_remaining = rule.ranked_claim_groups[..group_index]
+            .iter()
+            .flat_map(|rank| rank.iter())
+            .any(|claim| match claim {
+                EbCashClaimRefV10::CourtClaim(id) => s
+                    .court_claims
+                    .get(id)
+                    .is_some_and(|c| c.cap_fen > c.recovered_fen),
+                EbCashClaimRefV10::Tranche(i) => {
+                    s.pool.pool.active_units[*i] > 0
+                        || s.pool.pool.liquidation_claims_minor_units[*i] > 0
+                }
+                EbCashClaimRefV10::SponsorSurplus => false,
+            });
         let mut ordered = group.iter().collect::<Vec<_>>();
         ordered.sort_by(|a, b| {
             let key = |claim: &&EbCashClaimRefV10| match claim {
@@ -8387,7 +8559,13 @@ fn eb10_release_cash(
                         )?,
                         |a, p| inst_add(a, p.residual_minor_units),
                     )?,
-                EbCashClaimRefV10::SponsorSurplus => left,
+                EbCashClaimRefV10::SponsorSurplus => {
+                    if mandatory_remaining {
+                        0
+                    } else {
+                        left
+                    }
+                }
             };
             demands.push(cap);
         }
@@ -8402,9 +8580,27 @@ fn eb10_release_cash(
             }
             let used = allocation.iter().try_fold(0, |a, q| inst_add(a, *q))?;
             let mut rem = pay - used;
-            for ((a, x), d) in allocation.iter_mut().zip(&exact).zip(&demands) {
-                if rem > 0 && x.numerator % x.denominator != 0 && *a < *d {
-                    *a += 1;
+            let mut order = exact
+                .iter()
+                .enumerate()
+                .filter_map(|(i, x)| {
+                    (x.numerator % x.denominator != 0).then_some((
+                        i,
+                        x.numerator % x.denominator,
+                        x.denominator,
+                    ))
+                })
+                .collect::<Vec<_>>();
+            order.sort_by(|a, b| match (a.1.checked_mul(b.2), b.1.checked_mul(a.2)) {
+                (Some(lhs), Some(rhs)) => rhs.cmp(&lhs).then_with(|| a.0.cmp(&b.0)),
+                _ => a.0.cmp(&b.0),
+            });
+            for (i, _, _) in order {
+                if rem == 0 {
+                    break;
+                }
+                if allocation[i] < demands[i] {
+                    allocation[i] += 1;
                     rem -= 1;
                 }
             }
@@ -10751,26 +10947,16 @@ fn reorg_allocate(
     if cash == 0 {
         return Ok(0);
     }
-    let exact = demands
+    let ratio_demands = demands
         .iter()
-        .map(|(_, _, q)| ExactRatio::new(cash, total)?.times(&ExactRatio::integer(*q)))
-        .collect::<Result<Vec<_>, CbPricingError>>()?;
-    let mut amounts = exact
-        .iter()
-        .map(ExactRatio::floor)
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut remainder = v11_sub(cash, v11_sum(amounts.iter().copied())?)?;
-    for ((amount, exact), (_, _, demand)) in amounts.iter_mut().zip(&exact).zip(&demands) {
-        if remainder > 0 && exact.numerator % exact.denominator != 0 && *amount < *demand {
-            *amount = v11_add(*amount, 1)?;
-            remainder -= 1;
-        }
-    }
-    if remainder != 0 {
-        return Err(invalid("ranked allocation residual"));
-    }
+        .map(|(id, _, q)| (id.clone(), ExactRatio::integer(*q)))
+        .collect::<BTreeMap<_, _>>();
+    let (amounts_by_id, _) = exact_largest_remainder(cash, &ratio_demands)?;
     *s.domain_cash_fen.entry(domain.clone()).or_default() -= cash;
-    for ((id, i, _), q) in demands.into_iter().zip(amounts) {
+    for (id, i, _) in demands {
+        let q = *amounts_by_id
+            .get(&id)
+            .ok_or_else(|| invalid("ranked allocation row missing"))?;
         s.claims[i].prior_recovered_fen = v11_add(s.claims[i].prior_recovered_fen, q)?;
         reorg_credit(s, &s.claims[i].creditor.clone(), q)?;
         let p = paid.entry(id).or_default();
@@ -11629,6 +11815,11 @@ fn reorg_terminal(cfg: &ReorgConfigV11, s: &ReorgStateV11) -> Result<V11Values, 
             .find(|p| &p.plan_id == id)
             .ok_or_else(|| invalid("unknown terminal cap table"))?;
         let units = reorg_units(p)?;
+        if s.domain_cash_fen.values().any(|q| *q > 0) {
+            return Err(v11_tail(
+                "estate residual cash lacks a lawful terminal equity owner",
+            ));
+        }
         if units > 0 {
             for (actor, q) in &s.issued_equity_units {
                 let equity = ExactValueV11::from_fen(u128::from(*q))?
@@ -11639,8 +11830,6 @@ fn reorg_terminal(cfg: &ReorgConfigV11, s: &ReorgStateV11) -> Result<V11Values, 
                     .ok_or_else(|| invalid("unknown equity owner"))?;
                 values.insert(actor.clone(), cash.checked_add(&equity)?);
             }
-        } else if s.domain_cash_fen.values().any(|q| *q > 0) {
-            return Err(v11_tail("unowned estate surplus"));
         }
     }
     Ok(values)
@@ -11814,3 +12003,6 @@ pub use eb_trust_margin_v13::*;
 
 pub mod eb_reorg_handoff_v14;
 pub use eb_reorg_handoff_v14::*;
+
+pub mod substantive_consolidation_v15;
+pub use substantive_consolidation_v15::*;

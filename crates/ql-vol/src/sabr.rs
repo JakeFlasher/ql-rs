@@ -64,6 +64,22 @@ fn normal_sabr_z_over_chi<T: Real>(z: T, rho: T) -> T {
 /// Hagan normal SABR using the exact CEV chord and smooth ATM/nu=0 limits.
 /// Nonpositive forwards/strikes are admitted for constant beta = 0 only.
 pub fn normal_sabr_vol<T: Real>(f: T, k: T, expiry: T, alpha: T, beta: T, rho: T, nu: T) -> T {
+    if !alpha.all_lanes_finite() || !rho.all_lanes_finite() {
+        return T::from_f64(f64::NAN);
+    }
+    if alpha.val() <= 0.0 {
+        // The normal SABR limit is zero when the instantaneous CEV scale is
+        // zero.  Returning the exact boundary (rather than dividing by alpha)
+        // keeps zero-alpha AD lanes finite and deterministic.
+        return T::zero();
+    }
+    let rho = if rho.val() >= 1.0 {
+        T::from_f64(1.0 - 1e-14)
+    } else if rho.val() <= -1.0 {
+        T::from_f64(-1.0 + 1e-14)
+    } else {
+        rho
+    };
     let normal_boundary = beta.val() == 0.0
         && !beta.has_nonzero_derivative_lanes()
         && (f.val() <= 0.0 || k.val() <= 0.0);
@@ -109,6 +125,189 @@ fn signed_cev_pow<T: Real>(x: T, omb: T) -> T {
     let abs_x = (x * x + eps * eps).sqrt();
     let sgn = x / abs_x;
     sgn * (abs_x.ln() * omb).exp()
+}
+
+#[derive(Clone, Copy)]
+struct StrikeJet2<T: Real> {
+    v: T,
+    d1: T,
+    d2: T,
+}
+
+impl<T: Real> StrikeJet2<T> {
+    fn const_t(x: T) -> Self {
+        Self {
+            v: x,
+            d1: T::zero(),
+            d2: T::zero(),
+        }
+    }
+
+    fn var_t(x: T) -> Self {
+        Self {
+            v: x,
+            d1: T::one(),
+            d2: T::zero(),
+        }
+    }
+
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            v: self.v + rhs.v,
+            d1: self.d1 + rhs.d1,
+            d2: self.d2 + rhs.d2,
+        }
+    }
+
+    fn sub(self, rhs: Self) -> Self {
+        Self {
+            v: self.v - rhs.v,
+            d1: self.d1 - rhs.d1,
+            d2: self.d2 - rhs.d2,
+        }
+    }
+
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            v: self.v * rhs.v,
+            d1: self.d1 * rhs.v + self.v * rhs.d1,
+            d2: self.d2 * rhs.v + self.d1 * rhs.d1 * 2.0 + self.v * rhs.d2,
+        }
+    }
+
+    fn div(self, rhs: Self) -> Self {
+        let inv = T::one() / rhs.v;
+        let inv2 = inv * inv;
+        let inv3 = inv2 * inv;
+        self.mul(rhs.unary(inv, -inv2, T::from_f64(2.0) * inv3))
+    }
+
+    fn unary(self, value: T, first: T, second: T) -> Self {
+        Self {
+            v: value,
+            d1: first * self.d1,
+            d2: second * self.d1 * self.d1 + first * self.d2,
+        }
+    }
+
+    fn sqrt(self) -> Self {
+        let value = self.v.sqrt();
+        if value.val() == 0.0 {
+            self.unary(value, T::zero(), T::zero())
+        } else {
+            let inv = T::one() / value;
+            let inv3 = inv * inv * inv;
+            self.unary(value, T::from_f64(0.5) * inv, -T::from_f64(0.25) * inv3)
+        }
+    }
+
+    fn ln(self) -> Self {
+        let inv = T::one() / self.v;
+        self.unary(self.v.ln(), inv, -(inv * inv))
+    }
+
+    fn exp(self) -> Self {
+        let value = self.v.exp();
+        self.unary(value, value, value)
+    }
+
+    fn abs(self) -> Self {
+        let eps = T::from_f64(1e-8);
+        self.mul(self).add(Self::const_t(eps * eps)).sqrt()
+    }
+
+    fn max_const(self, rhs: T) -> Self {
+        if self.v.val() >= rhs.val() {
+            self
+        } else {
+            Self::const_t(rhs)
+        }
+    }
+}
+
+fn signed_cev_pow_jet<T: Real>(x: StrikeJet2<T>, omb: StrikeJet2<T>) -> StrikeJet2<T> {
+    let abs_x = x.abs();
+    x.div(abs_x).mul(abs_x.ln().mul(omb).exp())
+}
+
+fn fb_sabr_std_jet<T: Real>(
+    p: &FreeBoundarySabrParams<T>,
+    strike: StrikeJet2<T>,
+    f_abs: T,
+) -> StrikeJet2<T> {
+    let c = |x: T| StrikeJet2::const_t(x);
+    let t = c(p.expiry.max_val(T::from_f64(1e-8)));
+    let omb = c((T::one() - p.beta).max_val(T::from_f64(0.1)));
+    let eps = c(T::from_f64(1e-8));
+    let f_abs = c(f_abs);
+    let k_abs = strike.mul(strike).add(eps.mul(eps)).sqrt();
+    let mid_abs = f_abs
+        .add(k_abs)
+        .mul(c(T::from_f64(0.5)))
+        .max_const(T::from_f64(1e-6));
+    let c_mid = mid_abs.ln().mul(c(p.beta)).exp();
+
+    let df_cev = signed_cev_pow_jet(c(p.forward), omb)
+        .sub(signed_cev_pow_jet(strike, omb))
+        .div(omb);
+    let diff = c(p.forward).sub(strike);
+    let chord_w = diff.mul(diff).div(diff.mul(diff).add(c(T::from_f64(1e-8))));
+    let c_chord = c_mid.mul(c(T::one()).sub(chord_w)).add(
+        diff.div(df_cev.add(c(T::from_f64(1e-12))))
+            .abs()
+            .max_const(T::from_f64(1e-8))
+            .mul(chord_w),
+    );
+
+    let y_cev = df_cev.div(c(p.alpha.max_val(T::from_f64(1e-8))));
+    let z = y_cev.mul(c(p.nu));
+    let z_over_chi = if z.v.val().abs() < 1e-4 {
+        c(T::one())
+            .sub(c(p.rho).mul(z).mul(c(T::from_f64(0.5))))
+            .add(
+                c(T::from_f64(2.0) - p.rho * p.rho * 3.0)
+                    .mul(z)
+                    .mul(z)
+                    .div(c(T::from_f64(12.0))),
+            )
+    } else {
+        let disc = c(T::one())
+            .sub(c(p.rho).mul(z).mul(c(T::from_f64(2.0))))
+            .add(z.mul(z))
+            .max_const(T::from_f64(1e-12))
+            .sqrt();
+        let chi = disc
+            .add(z)
+            .sub(c(p.rho))
+            .div(c(T::one() - p.rho).max_const(T::from_f64(1e-8)))
+            .ln();
+        z.div(chi)
+    };
+    let time_corr = c(T::one()).add(
+        t.mul(
+            c(-(p.beta * (T::from_f64(2.0) - p.beta)) * p.alpha * p.alpha)
+                .div(
+                    mid_abs
+                        .mul(mid_abs)
+                        .div(c_mid.mul(c_mid))
+                        .mul(c(T::from_f64(24.0))),
+                )
+                .add(
+                    c(p.rho * p.beta * p.nu * p.alpha)
+                        .div(mid_abs.div(c_mid).mul(c(T::from_f64(4.0)))),
+                )
+                .add(
+                    c((T::from_f64(2.0) - p.rho * p.rho * 3.0) * p.nu * p.nu)
+                        .div(c(T::from_f64(24.0))),
+                ),
+        ),
+    );
+    let sigma_n = c(p.alpha)
+        .mul(c_chord)
+        .mul(z_over_chi)
+        .mul(time_corr)
+        .max_const(T::from_f64(1e-8));
+    sigma_n.mul(t.sqrt())
 }
 
 fn fb_sabr_normal_vol_and_call_undisc<T: Real>(
@@ -169,11 +368,14 @@ pub fn evaluate_free_boundary_sabr<T: Real>(
     let abs_prob = (z0.norm_cdf() * 2.0).max_val(T::zero()).min_val(T::one());
 
     // Breeden-Litzenberger / Hagan (2014) smile-consistent density d^2 C_undisc / dK^2
-    let hk = 1e-4_f64;
-    let hk_t = T::from_f64(hk);
-    let (_, c_up, _) = fb_sabr_normal_vol_and_call_undisc(p, strike + hk_t, f_abs);
-    let (_, c_dn, _) = fb_sabr_normal_vol_and_call_undisc(p, strike - hk_t, f_abs);
-    let density = ((c_up - call_undisc * 2.0 + c_dn) / (hk * hk)).max_val(T::zero());
+    let std_jet = fb_sabr_std_jet(p, StrikeJet2::var_t(strike), f_abs);
+    let s0 = std_jet.v;
+    let s1 = std_jet.d1;
+    let s2 = std_jet.d2;
+    let inv_s0 = T::one() / s0;
+    let d = (p.forward - strike) * inv_s0;
+    let one_plus_d_s1 = T::one() + d * s1;
+    let density = (d.norm_pdf() * (one_plus_d_s1 * one_plus_d_s1 * inv_s0 + s2)).max_val(T::zero());
 
     FreeBoundarySabrQuote {
         normal_vol: sigma_n,
@@ -299,45 +501,22 @@ pub fn evaluate_third_order_speed_vol_expansion<T: Real>(
             }
         }
         let mut iv_root = 0.5 * (lo + hi);
-        let h_iv = 1e-5;
         for _ in 0..4 {
             let r = bs_f64(iv_root) - target_val;
-            let dr = (bs_f64(iv_root + h_iv) - bs_f64(iv_root - h_iv)) / (2.0 * h_iv);
+            let (_, _, _, dr, _, _, _, _) =
+                crate::black76_greeks(f_val, k_val, iv_root, t_val, 1.0, true);
             if dr.abs() > 1e-12 {
                 iv_root = (iv_root - r / dr).clamp(1e-4, 5.0);
             }
         }
-        let f_xx = (bs_f64(iv_root + h_iv) - 2.0 * bs_f64(iv_root) + bs_f64(iv_root - h_iv))
-            / (h_iv * h_iv);
         let iv_t = T::from_f64(iv_root);
-        let h_t = T::from_f64(h_iv);
-        let c_up = crate::black_scholes_price(
-            model_forward,
-            kappa,
-            iv_t + h_t,
-            t,
-            T::zero(),
-            T::zero(),
-            true,
-        );
-        let c_dn = crate::black_scholes_price(
-            model_forward,
-            kappa,
-            iv_t - h_t,
-            t,
-            T::zero(),
-            T::zero(),
-            true,
-        );
-        let f_x = (c_up - c_dn) / (2.0 * h_iv);
+        let (_, _, _, f_x, _, _, _, f_xx) =
+            crate::black76_greeks(model_forward, kappa, iv_t, t, T::one(), true);
         ql_ad::ift_lift_1d(
             iv_root,
-            |v| {
-                crate::black_scholes_price(model_forward, kappa, v, t, T::zero(), T::zero(), true)
-                    - call_undisc
-            },
+            |v| crate::black76_undiscounted(model_forward, kappa, v, t, true) - call_undisc,
             f_x,
-            f_xx,
+            f_xx.val(),
         )
     };
 

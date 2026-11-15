@@ -275,38 +275,45 @@ impl<T: Real> GibsonSchwartz2F<T> {
             (T::one() - (-at).exp()) / self.kappa
         }
     }
+    fn int_b(kappa: T, t: T) -> T {
+        let x = kappa * t;
+        if x.val().abs() <= 0.5 {
+            // sum (-x)^n/(n+2)! avoids cancellation in the full second-order jet.
+            let mut p = T::one();
+            for n in (3..=18).rev() {
+                p = T::one() - x * p / n as f64;
+            }
+            t * t * p * 0.5
+        } else {
+            (x + (-x).exp_m1()) / (kappa * kappa)
+        }
+    }
+    fn int_b2(kappa: T, t: T) -> T {
+        let x = kappa * t;
+        if x.val().abs() <= 0.5 {
+            // Coefficient of (-x)^n is (2^(n+2)-2)/(n+3)!.
+            let (mut power, mut sum) = (T::one(), T::from_f64(1.0 / 3.0));
+            let (mut pow2, mut factorial) = (4.0, 6.0);
+            for n in 1..=16 {
+                power = -power * x;
+                pow2 *= 2.0;
+                factorial *= (n + 3) as f64;
+                sum += power * ((pow2 - 2.0) / factorial);
+            }
+            t * t * t * sum
+        } else {
+            (t + T::from_f64(2.0) * (-x).exp_m1() / kappa
+                - (-T::from_f64(2.0) * x).exp_m1() / (T::from_f64(2.0) * kappa))
+                / (kappa * kappa)
+        }
+    }
     pub fn futures_price(&self, maturity: T) -> T {
         let t = maturity.max_val(T::zero());
         let b = self.b(t);
-        let nodes = [
-            -0.9602898565,
-            -0.7966664774,
-            -0.5255324099,
-            -0.1834346425,
-            0.1834346425,
-            0.5255324099,
-            0.7966664774,
-            0.9602898565,
-        ];
-        let weights = [
-            0.1012285363,
-            0.2223810345,
-            0.3137066459,
-            0.3626837834,
-            0.3626837834,
-            0.3137066459,
-            0.2223810345,
-            0.1012285363,
-        ];
         let sigma_cy2 = self.sigma_cy * self.sigma_cy;
         let rho_sigma_spot_cy = self.rho * self.sigma_spot * self.sigma_cy;
-        let half_t = t * 0.5;
-        let mut var = T::zero();
-        for (&x, &w) in nodes.iter().zip(weights.iter()) {
-            let u = t * (x + 1.0) * 0.5;
-            let bu = self.b(u);
-            var += (sigma_cy2 * bu * bu - rho_sigma_spot_cy * bu * 2.0) * (half_t * w);
-        }
+        let var = sigma_cy2 * Self::int_b2(self.kappa, t)
+            - T::from_f64(2.0) * rho_sigma_spot_cy * Self::int_b(self.kappa, t);
         self.spot
             * (-b * self.convenience_yield0
                 + (self.rate - self.alpha_rn) * t
@@ -316,36 +323,13 @@ impl<T: Real> GibsonSchwartz2F<T> {
     }
     pub fn log_futures_variance(&self, t_opt: T, t_fut: T) -> T {
         let t = t_opt.max_val(T::zero());
-        let nodes = [
-            -0.9602898565,
-            -0.7966664774,
-            -0.5255324099,
-            -0.1834346425,
-            0.1834346425,
-            0.5255324099,
-            0.7966664774,
-            0.9602898565,
-        ];
-        let weights = [
-            0.1012285363,
-            0.2223810345,
-            0.3137066459,
-            0.3626837834,
-            0.3626837834,
-            0.3137066459,
-            0.2223810345,
-            0.1012285363,
-        ];
         let sigma_spot2 = self.sigma_spot * self.sigma_spot;
         let rho_sigma_spot_cy = self.rho * self.sigma_spot * self.sigma_cy;
         let sigma_cy2 = self.sigma_cy * self.sigma_cy;
-        let half_t = t * 0.5;
-        let mut v = T::zero();
-        for (&x, &w) in nodes.iter().zip(weights.iter()) {
-            let u = t * (x + 1.0) * 0.5;
-            let b = self.b(t_fut - u);
-            v += (sigma_spot2 - rho_sigma_spot_cy * b * 2.0 + sigma_cy2 * b * b) * (half_t * w);
-        }
+        let lo = (t_fut - t).max_val(T::zero());
+        let int_b = Self::int_b(self.kappa, t_fut) - Self::int_b(self.kappa, lo);
+        let int_b2 = Self::int_b2(self.kappa, t_fut) - Self::int_b2(self.kappa, lo);
+        let v = sigma_spot2 * t - T::from_f64(2.0) * rho_sigma_spot_cy * int_b + sigma_cy2 * int_b2;
         v.max_val(T::zero())
     }
     pub fn price_futures_option(

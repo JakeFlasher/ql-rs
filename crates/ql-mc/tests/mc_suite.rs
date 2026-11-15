@@ -129,19 +129,21 @@ fn burley_owen_points_are_stratified() {
 
 #[test]
 fn rqmc_asian_returns_finite_stderr() {
-    let (price, se) = price_asian_arithmetic_rqmc(
-        100.0,
-        100.0,
-        0.03,
-        0.0,
-        0.2,
-        &(1..=16).map(|i| i as f64 / 16.0).collect::<Vec<_>>(),
-        1.0,
-        true,
-        128,
-        4,
-        19,
-    );
+    let fixing_times = (1..=16).map(|i| i as f64 / 16.0).collect::<Vec<_>>();
+    let spec = AsianArithmeticRqmcSpec {
+        spot: 100.0,
+        strike: 100.0,
+        rate: 0.03,
+        div: 0.0,
+        vol: 0.2,
+        fixing_times: &fixing_times,
+        expiry: 1.0,
+        is_call: true,
+        points_per_scramble: 128,
+        scrambles: 4,
+        seed: 19,
+    };
+    let (price, se) = try_price_asian_arithmetic_rqmc(&spec).expect("valid RQMC Asian inputs");
     assert!(price > 0.0 && se > 0.0 && se < price);
     let mut samples = Vec::with_capacity(2048);
     let rng = PhiloxRng::new(19);

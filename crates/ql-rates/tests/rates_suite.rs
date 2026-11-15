@@ -949,3 +949,3518 @@ fn normal_swaption_cube_delegates_to_correct_normal_sabr() {
     assert!((got.d1[0] - factor).abs() < 1e-15);
     assert!(got.d2[0][0].abs() < 1e-15);
 }
+
+mod p3b_checked_rates {
+    use ql_ad::{Dual, Dual2, Real};
+    use ql_curves::{FlatForwardCurve, YieldTermStructure};
+    use ql_models::HullWhite1F;
+    use ql_rates::*;
+    use ql_time::Date;
+
+    fn ratchet_spec<T: Real>(kind: PathDependentCapFloorKind) -> StickyRatchetCapFloorSpec<T> {
+        StickyRatchetCapFloorSpec {
+            notional: T::from_f64(10_000.0),
+            period_times: vec![0.0, 0.5, 1.0, 1.75, 2.5],
+            initial_coupon: T::from_f64(if kind == PathDependentCapFloorKind::StickyFloor {
+                0.032
+            } else {
+                0.018
+            }),
+            spread: T::from_f64(0.002),
+            max_step_up: T::from_f64(0.01),
+            max_step_down: T::from_f64(0.01),
+            smoothing_eps: 1e-4,
+            kind,
+        }
+    }
+
+    #[test]
+    fn zero_sigma_ou_paths_are_exact_and_have_smooth_pathwise_vega() {
+        let date = Date::from_ymd(2024, 1, 1).unwrap();
+        let ois = FlatForwardCurve::new(date, 0.02);
+        let fwd = FlatForwardCurve::new(date, 0.025);
+        let ad_ois = FlatForwardCurve::new(date, Dual::<1>::from_value(0.02));
+        let ad_fwd = FlatForwardCurve::new(date, Dual::<1>::from_value(0.025));
+        for kind in [
+            PathDependentCapFloorKind::Ratchet,
+            PathDependentCapFloorKind::StickyCap,
+            PathDependentCapFloorKind::StickyFloor,
+        ] {
+            let spec = ratchet_spec::<f64>(kind);
+            let ad_spec = ratchet_spec::<Dual<1>>(kind);
+            let eps = spec.smoothing_eps;
+            let positive = |x: f64| (x + (x * x + eps * eps).sqrt() - eps).max(0.0) * 0.5;
+            let mut coupon = spec.initial_coupon;
+            let mut deterministic = 0.0;
+            for times in spec.period_times.windows(2) {
+                let tau = times[1] - times[0];
+                let forward =
+                    (fwd.discount_factor(times[0]) / fwd.discount_factor(times[1]) - 1.0) / tau;
+                let cashflow = match kind {
+                    PathDependentCapFloorKind::Ratchet => {
+                        let lower = coupon - spec.max_step_down;
+                        let upper = coupon + spec.max_step_up;
+                        let floored =
+                            forward + spec.spread + positive(lower - forward - spec.spread);
+                        coupon = floored - positive(floored - upper);
+                        spec.notional * tau * coupon
+                    }
+                    PathDependentCapFloorKind::StickyCap => {
+                        let strike = coupon + spec.spread;
+                        let payoff = spec.notional * tau * positive(forward - strike);
+                        coupon = forward - positive(forward - strike);
+                        payoff
+                    }
+                    PathDependentCapFloorKind::StickyFloor => {
+                        let strike = coupon - spec.spread;
+                        let payoff = spec.notional * tau * positive(strike - forward);
+                        coupon = forward + positive(strike - forward);
+                        payoff
+                    }
+                };
+                deterministic += ois.discount_factor(times[1]) * cashflow;
+            }
+            for a in [0.0, 1e-9, 0.1, 4.0] {
+                let price = |sigma| {
+                    price_sticky_ratchet_capfloor_hw1f(
+                        &spec,
+                        &HullWhite1F { a, sigma },
+                        &ois,
+                        &fwd,
+                        8,
+                        19,
+                    )
+                };
+                let (zero, zero_paths) = price(0.0);
+                assert!(
+                    (zero - deterministic).abs() < 1e-10,
+                    "{kind:?} a={a}: {zero} vs {deterministic}"
+                );
+                assert!(zero_paths.iter().all(|&x| x == zero_paths[0]));
+                let ad_price = |sigma| {
+                    price_sticky_ratchet_capfloor_hw1f(
+                        &ad_spec,
+                        &HullWhite1F {
+                            a: Dual::from_value(a),
+                            sigma: Dual::variable(sigma, 0),
+                        },
+                        &ad_ois,
+                        &ad_fwd,
+                        8,
+                        19,
+                    )
+                };
+                let (ad_zero, paths) = ad_price(0.0);
+                assert_eq!(ad_zero.val, zero);
+                assert!(ad_zero.all_lanes_finite() && ad_zero.d[0].abs() < 1e-10);
+                assert!(paths.iter().any(|x| x.d[0].abs() > 1.0));
+                let (_, tiny_paths) = ad_price(1e-10);
+                let (_, plus) = price(1e-7);
+                let (_, minus) = price(-1e-7);
+                for i in 0..paths.len() {
+                    assert_eq!(paths[i].val, zero_paths[i]);
+                    assert!(paths[i].all_lanes_finite() && tiny_paths[i].all_lanes_finite());
+                    let fd = (plus[i] - minus[i]) / 2e-7;
+                    assert!((paths[i].d[0] - fd).abs() < 1e-5 * (1.0 + fd.abs()));
+                    assert!(
+                        (paths[i].d[0] - tiny_paths[i].d[0]).abs()
+                            < 1e-5 * (1.0 + paths[i].d[0].abs())
+                    );
+                }
+            }
+        }
+    }
+
+    fn twist_spec<T: Real>(
+        strike: T,
+        payment_times: &[f64],
+    ) -> BrigoMercurioG2TwistSwaptionSpec<T> {
+        BrigoMercurioG2TwistSwaptionSpec {
+            a: T::from_f64(0.1),
+            sigma: T::from_f64(0.01),
+            b: T::from_f64(0.3),
+            eta: T::from_f64(0.015),
+            rho: T::from_f64(-0.4),
+            flat_zero_rate: T::from_f64(0.025),
+            option_expiry: T::one(),
+            swap_payment_times: payment_times.iter().copied().map(T::from_f64).collect(),
+            fixed_strike: strike,
+            notional: T::one(),
+        }
+    }
+
+    fn critical_residual<T: Real>(s: &BrigoMercurioG2TwistSwaptionSpec<T>, y: T) -> T {
+        let model = G2PlusPlus {
+            a: s.a,
+            sigma: s.sigma,
+            b: s.b,
+            eta: s.eta,
+            rho: s.rho,
+        };
+        let t0 = s.option_expiry.val();
+        let b = G2PlusPlus::<T>::b_fn;
+        let mux = -s.sigma * s.sigma / s.a * (b(s.a, t0) - b(s.a * 2.0, t0))
+            - s.rho * s.sigma * s.eta / s.b * (b(s.a, t0) - b(s.a + s.b, t0));
+        let mut residual = -T::one();
+        let mut previous = t0;
+        for (i, ti) in s.swap_payment_times.iter().enumerate() {
+            let tau = (ti.val() - t0).max(1e-6);
+            let coupon = s.fixed_strike * (ti.val() - previous).max(1e-6)
+                + if i + 1 == s.swap_payment_times.len() {
+                    T::one()
+                } else {
+                    T::zero()
+                };
+            let affine = (-s.flat_zero_rate * (ti.val() - t0)
+                + (model.v_fn(tau) - model.v_fn(ti.val()) + model.v_fn(t0)) * 0.5)
+                .exp();
+            residual += coupon * affine * (-b(s.a, tau) * mux - b(s.b, tau) * y).exp();
+            previous = ti.val();
+        }
+        residual
+    }
+
+    #[test]
+    fn checked_g2_analytical_brackets_and_ift_roots() {
+        for (strike, payment_times) in [
+            (0.005, &[2.0, 3.0, 4.0, 5.0][..]),
+            (0.08, &[2.0, 3.0, 4.0, 5.0][..]),
+            (0.03, &[1.0, 2.0, 3.0, 4.0, 5.0][..]),
+        ] {
+            let s = twist_spec(strike, payment_times);
+            let report = try_price_brigo_mercurio_g2_twist_and_swaption(&s).unwrap();
+            assert_eq!(report, price_brigo_mercurio_g2_twist_and_swaption(&s));
+            assert!(critical_residual(&s, report.critical_y_star_at_mean).abs() <= 1e-11);
+            assert_eq!(report.critical_y_star_at_mean > 0.0, strike > 0.025);
+            assert!(report.payer_receiver_parity_error < 1e-10);
+        }
+        for strike in [1e8, -999_900.0] {
+            let s = twist_spec(strike, &[1.0 + 1e-8]);
+            let report = try_price_brigo_mercurio_g2_twist_and_swaption(&s).unwrap();
+            assert!(report.critical_y_star_at_mean.abs() > 1e6);
+            assert!(critical_residual(&s, report.critical_y_star_at_mean).abs() <= 1e-11);
+        }
+        let s = twist_spec(Dual2::<1>::variable(0.03, 0), &[2.0, 3.0, 4.0]);
+        let root = try_price_brigo_mercurio_g2_twist_and_swaption(&s)
+            .unwrap()
+            .critical_y_star_at_mean;
+        let residual = critical_residual(&s, root);
+        assert!(root.all_lanes_finite() && residual.all_lanes_finite());
+        assert!(root.d1[0].abs() > 1.0);
+        assert!(residual.val.abs() <= 1e-11);
+        assert!(residual.d1[0].abs() < 1e-10);
+        assert!(residual.d2[0][0].abs() < 1e-9);
+        for s in [
+            twist_spec(0.02, &[]),
+            twist_spec(-2.0, &[2.0]),
+            twist_spec(0.02, &[3.0, 2.0]),
+            twist_spec(f64::NAN, &[2.0]),
+        ] {
+            assert!(try_price_brigo_mercurio_g2_twist_and_swaption(&s).is_err());
+        }
+    }
+}
+
+mod analytic_calibration_regressions {
+    use ql_ad::{Dual, Dual2, Real, TapeScope};
+    use ql_curves::FlatForwardCurve;
+    use ql_rates::{
+        EuropeanSwaption, SwaptionSabrCube, SwaptionSettlement, calibrate_cheyette_coterminal_ad,
+    };
+    use ql_time::Date;
+
+    fn loading_oracle<T: Real>(mu: T, rate: T, dates: &[f64]) -> T {
+        let bond = |t: f64| (-rate * (t - 1.0)).exp();
+        let g = |t: f64| -(-mu * (t - 1.0)).exp_m1() / mu;
+        let start = dates[0];
+        let end = *dates.last().unwrap();
+        let numerator = bond(start) - bond(end);
+        let numerator_prime = g(end) * bond(end) - g(start) * bond(start);
+        let (annuity, annuity_prime) =
+            dates.windows(2).fold((T::zero(), T::zero()), |(a, da), w| {
+                let coupon = bond(w[1]) * (w[1] - w[0]);
+                (a + coupon, da - g(w[1]) * coupon)
+            });
+        numerator_prime / annuity - numerator * annuity_prime / (annuity * annuity)
+    }
+
+    fn sigma_oracle<T: Real>(mu: T, rate: T, market: T, dates: &[f64]) -> T {
+        let segment = -(-mu * 2.0).exp_m1() / (mu * 2.0);
+        market / (loading_oracle(mu, rate, dates) * segment.sqrt())
+    }
+
+    fn calibrated_sigma<T: Real>(mu: T, rate: T, market: T, dates: &[f64]) -> T {
+        let curve = FlatForwardCurve::new(Date::from_ymd(2024, 1, 1).unwrap(), rate);
+        let swaption = EuropeanSwaption {
+            notional: 1.0,
+            strike: 0.02,
+            expiry: 1.0,
+            swap_times: dates.to_vec(),
+            is_payer: true,
+            settlement: SwaptionSettlement::Physical,
+        };
+        let calibrated =
+            calibrate_cheyette_coterminal_ad(&curve, mu, &[swaption], &[market]).unwrap();
+        assert!((calibrated.model_normal_vols[0].val() - market.val()).abs() < 1e-16);
+        calibrated.piecewise_sigmas[0]
+    }
+
+    #[test]
+    fn cheyette_multi_payment_loading_and_calibration_jets() {
+        let dates = [1.0, 2.0, 3.0];
+        let sigma = calibrated_sigma(0.1, 0.02, 0.01, &dates);
+        let segment = -(-0.2_f64).exp_m1() / 0.2;
+        let loading = 0.01 / (sigma * segment.sqrt());
+        assert!((loading - 0.925117570613175).abs() < 2e-15);
+        let mut residual = 0.0_f64;
+        for dates in [&dates[..], &[1.5, 2.25, 3.5], &[1.0, 1.25, 2.0, 3.0]] {
+            let [mu, rate, market] =
+                std::array::from_fn(|i| Dual2::<3>::variable([0.1, 0.02, 0.01][i], i));
+            let expected = sigma_oracle(mu, rate, market, dates);
+            let actual = calibrated_sigma(mu, rate, market, dates);
+            let [mu, rate, market] =
+                std::array::from_fn(|i| Dual::<3>::variable([0.1, 0.02, 0.01][i], i));
+            let first = calibrated_sigma(mu, rate, market, dates);
+            assert!((actual.val - expected.val).abs() < 2e-15);
+            assert!((first.val - expected.val).abs() < 2e-15);
+            for i in 0..3 {
+                assert!((first.d[i] - expected.d1[i]).abs() < 2e-13);
+                assert!((actual.d1[i] - expected.d1[i]).abs() < 2e-13);
+                for j in 0..3 {
+                    residual = residual.max((actual.d2[i][j] - expected.d2[i][j]).abs());
+                    assert!((actual.d2[i][j] - expected.d2[i][j]).abs() < 2e-12);
+                }
+            }
+        }
+        println!("Cheyette calibration maximum Hessian residual={residual:e}");
+    }
+
+    // The ATM Hagan polynomial, independent of either production smile evaluator.
+    fn atm_polynomial<T: Real>(forward: T, alpha: T, beta: f64, rho: T, nu: T, normal: bool) -> T {
+        let z = forward.powf(beta - 1.0);
+        let scale = if normal { forward.powf(beta) } else { z };
+        let c = if normal {
+            -beta * (2.0 - beta)
+        } else {
+            (1.0 - beta).powi(2)
+        } / 24.0;
+        alpha
+            * scale
+            * (T::one()
+                + alpha * alpha * z * z * c
+                + rho * nu * alpha * z * (beta / 4.0)
+                + (T::from_f64(2.0) - rho * rho * 3.0) * nu * nu / 24.0)
+    }
+
+    fn implicit_alpha_jet(alpha: f64, params: [f64; 4], beta: f64, normal: bool) -> Dual2<4> {
+        let [atm, rho, nu, forward] =
+            std::array::from_fn(|i| Dual2::<5>::variable(params[i], i + 1));
+        let residual =
+            atm_polynomial(forward, Dual2::variable(alpha, 0), beta, rho, nu, normal) - atm;
+        let slope = residual.d1[0];
+        let gradient: [f64; 4] = std::array::from_fn(|i| -residual.d1[i + 1] / slope);
+        let hessian = std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                -(residual.d2[i + 1][j + 1]
+                    + residual.d2[0][i + 1] * gradient[j]
+                    + residual.d2[0][j + 1] * gradient[i]
+                    + residual.d2[0][0] * gradient[i] * gradient[j])
+                    / slope
+            })
+        });
+        Dual2 {
+            val: alpha,
+            d1: gradient,
+            d2: hessian,
+        }
+    }
+
+    #[test]
+    fn sabr_atm_inversion_preserves_all_mixed_hessians() {
+        let mut residual = 0.0_f64;
+        for normal in [false, true] {
+            for (forward, alpha, beta) in [(1.0, 0.2, 1.0), (0.03, 0.02, 0.5)] {
+                let atm = atm_polynomial(forward, alpha, beta, -0.3, 0.5, normal);
+                let params = [atm, -0.3, 0.5, forward];
+                let expected = implicit_alpha_jet(alpha, params, beta, normal);
+                if !normal && beta == 1.0 {
+                    assert!((atm - 0.20210416666666667).abs() < 3e-17);
+                    assert!((expected.d2[0][1] + 0.0689868484708757).abs() < 1e-15);
+                }
+                let [atm, rho, nu, forward] =
+                    std::array::from_fn(|i| Dual2::<4>::variable(params[i], i));
+                let second =
+                    SwaptionSabrCube::alpha_from_atm_vol(forward, 1.0, atm, beta, rho, nu, normal);
+                let [atm, rho, nu, forward] =
+                    std::array::from_fn(|i| Dual::<4>::variable(params[i], i));
+                let first =
+                    SwaptionSabrCube::alpha_from_atm_vol(forward, 1.0, atm, beta, rho, nu, normal);
+                let guard = TapeScope::guard_with_hessian();
+                let inputs = TapeScope::with_active(|t| params.map(|x| t.input(x)));
+                let [atm, rho, nu, forward] = inputs;
+                let output =
+                    SwaptionSabrCube::alpha_from_atm_vol(forward, 1.0, atm, beta, rho, nu, normal);
+                let (value, gradient, hessian) = guard
+                    .stop()
+                    .unwrap()
+                    .value_grad_and_hessian(&output, &inputs);
+                for actual in [value, first.val, second.val] {
+                    assert!((actual - alpha).abs() < 1e-15);
+                }
+                for i in 0..4 {
+                    for actual in [gradient[i], first.d[i], second.d1[i]] {
+                        assert!((actual - expected.d1[i]).abs() < 1e-12);
+                    }
+                    for (j, &tape_entry) in hessian[i].iter().enumerate() {
+                        for actual in [tape_entry, second.d2[i][j]] {
+                            residual = residual.max((actual - expected.d2[i][j]).abs());
+                            assert!(
+                                (actual - expected.d2[i][j]).abs() < 1e-11,
+                                "normal={normal}, beta={beta}, Hessian[{i},{j}]={actual} vs {}",
+                                expected.d2[i][j]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        println!("SABR implicit maximum Hessian residual={residual:e}");
+    }
+}
+
+#[test]
+fn sinh_ou_sigma_zz_subnormal_rational_hessian_midpoints_and_ties_to_even() {
+    use ql_ad::{ArenaTape, Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_rates::sinh_ou_sigma_zz;
+
+    fn single_lane(value: u64, gradient: u64, hessian: u64, lane: usize) -> [u64; 13] {
+        let mut bits = [0; 13];
+        bits[0] = value;
+        bits[1 + lane] = gradient;
+        bits[4 + 4 * lane] = hessian;
+        bits
+    }
+
+    fn check(
+        p: [f64; 3],
+        interval: [f64; 2],
+        a: [[f64; 3]; 3],
+        b: [[f64; 3]; 3],
+        expected: [u64; 13],
+        errors: &mut Vec<String>,
+    ) {
+        let [t, v] = interval;
+        // b stores the diagonal upstream curvatures; mixed seeds are zero.
+        let first: [Dual<3>; 3] = std::array::from_fn(|k| Dual { val: p[k], d: a[k] });
+        let first = sinh_ou_sigma_zz(first[0], first[1], first[2], t, v);
+        let second: [Dual2<3>; 3] = std::array::from_fn(|k| Dual2 {
+            val: p[k],
+            d1: a[k],
+            d2: [
+                [b[k][0], 0.0, 0.0],
+                [0.0, b[k][1], 0.0],
+                [0.0, 0.0, b[k][2]],
+            ],
+        });
+        let second = sinh_ou_sigma_zz(second[0], second[1], second[2], t, v);
+
+        let guard = TapeScope::guard_with_hessian();
+        let roots = TapeScope::with_active(|tape| {
+            let roots = [tape.input(0.0), tape.input(0.0), tape.input(0.0)];
+            tape.set_mark();
+            roots
+        });
+        let input: [TapeVar; 3] = std::array::from_fn(|k| {
+            let mut input = TapeVar::from_f64(p[k]);
+            for (i, &root) in roots.iter().enumerate() {
+                if a[k][i] != 0.0 {
+                    input += root * a[k][i];
+                }
+                if b[k][i] != 0.0 {
+                    input += root * (0.5 * b[k][i]) * root;
+                }
+            }
+            input
+        });
+        let result = sinh_ou_sigma_zz(input[0], input[1], input[2], t, v);
+        let mut tape: ArenaTape = guard.stop().unwrap();
+        let adjoints = tape.gradient_from(result);
+        let mut split = vec![0.0; tape.len()];
+        split[result.idx as usize] = 1.0;
+        tape.propagate_to_mark(&mut split);
+        tape.propagate_mark_to_start(&mut split);
+        let (value, gradient, hessian) = tape.value_grad_and_hessian(&result, &roots);
+        tape.clear();
+        assert!(tape.is_empty());
+
+        let mut check_bits = |backend: &str, lane: usize, actual: f64| {
+            if actual.to_bits() != expected[lane] {
+                let name = match lane {
+                    0 => "V".to_owned(),
+                    1..=3 => format!("J{}", lane - 1),
+                    _ => format!("H{}{}", (lane - 4) / 3, (lane - 4) % 3),
+                };
+                errors.push(format!(
+                    "p={p:?}, interval={interval:?}, A={a:?}, Bdiag={b:?}: {backend} {name}: {:#018x} != {:#018x}",
+                    actual.to_bits(), expected[lane],
+                ));
+            }
+        };
+        for (backend, actual) in [
+            ("f64", sinh_ou_sigma_zz(p[0], p[1], p[2], t, v)),
+            ("Dual", first.val),
+            ("Dual2", second.val),
+            ("TapeVar", result.val),
+            ("value_grad_and_hessian", value),
+        ] {
+            check_bits(backend, 0, actual);
+        }
+        for i in 0..3 {
+            for (backend, actual) in [
+                ("Dual", first.d[i]),
+                ("Dual2", second.d1[i]),
+                ("gradient_from", adjoints.gradient(roots[i])),
+                ("split checkpoint", split[roots[i].idx as usize]),
+                ("value_grad_and_hessian", gradient[i]),
+            ] {
+                check_bits(backend, 1 + i, actual);
+            }
+            for j in 0..3 {
+                check_bits("Dual2", 4 + 3 * i + j, second.d2[i][j]);
+                check_bits("value_grad_and_hessian", 4 + 3 * i + j, hessian[i][j]);
+            }
+        }
+    }
+
+    let started = std::time::Instant::now();
+    let mut errors = Vec::new();
+    // With eps = 2^-1074, sigma² L³ = (k²/4) eps. The first case is corpus 6303.
+    for k in [3.0_f64, -3.0, 9.0, -9.0, 6.0, -6.0] {
+        let (value, gradient, curved_hessian) = match k.abs() {
+            3.0 => (1, 2, 8),
+            9.0 => (7, 14, 68),
+            _ => (3, 6, 30),
+        };
+        for (t, v, e) in [(0.0, 1.0, -538), (-0.125, 0.125, -535), (-2.0, 2.0, -541)] {
+            let s = k * 2.0_f64.powi(e);
+            for curved in [false, true] {
+                check(
+                    [0.0, s, 0.0],
+                    [t, v],
+                    [[0.0; 3], [s, 0.0, 0.0], [0.0; 3]],
+                    [
+                        [0.0; 3],
+                        [if curved { 4.0 * s } else { 0.0 }, 0.0, 0.0],
+                        [0.0; 3],
+                    ],
+                    single_lane(
+                        value,
+                        gradient,
+                        if curved { curved_hessian } else { gradient },
+                        0,
+                    ),
+                    &mut errors,
+                );
+            }
+        }
+    }
+
+    let unit = 2.0_f64.powi(-538);
+    let s = 3.0 * unit;
+    let sign = 0x8000_0000_0000_0000;
+    // Corpus 6301: active alpha gives J0=-9/16 eps, H00=21/40 eps,
+    // H01=H10=-9/8 eps; these are not unseeded zero lanes.
+    let mut expected = single_lane(1, 2, 2, 1);
+    expected[1] = sign | 1;
+    expected[4] = 1;
+    expected[5] = sign | 1;
+    expected[7] = sign | 1;
+    check(
+        [0.0, s, 0.0],
+        [0.0, 1.0],
+        [[1.0, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, 1.0]],
+        [[0.0; 3]; 3],
+        expected,
+        &mut errors,
+    );
+
+    // H00=(2/3)(a²+s*b): +eps/2, +5eps/2, -3eps/2, -eps, -eps/2.
+    for (a, b, gradient, hessian) in [
+        (s, -2.0 * unit, 2, 0),
+        (s, 2.0 * unit, 2, 2),
+        (s, -6.0 * unit, 2, sign | 2),
+        (0.0, -2.0 * unit, 0, sign | 1),
+        (s, -4.0 * unit, 2, sign),
+    ] {
+        check(
+            [0.0, s, 0.0],
+            [0.0, 1.0],
+            [[0.0; 3], [a, 0.0, 0.0], [0.0; 3]],
+            [[0.0; 3], [b, 0.0, 0.0], [0.0; 3]],
+            single_lane(1, gradient, hessian, 0),
+            &mut errors,
+        );
+    }
+
+    // At gamma=0 only smile order 1 contributes to H22=(5/12)*sigma^4*a_g².
+    // sigma=2^-268 gives sigma^4=4eps and V=2^-536/3 (a normal binary64).
+    for (a_g, hessian) in [(0.75, 1), (1.5, 4), (0.5, 0), (1.0, 2)] {
+        check(
+            [0.0, 2.0_f64.powi(-268), 0.0],
+            [0.0, 1.0],
+            [[0.0; 3], [0.0; 3], [0.0, 0.0, a_g]],
+            [[0.0; 3]; 3],
+            single_lane(0x1e55_5555_5555_5555, 0, hessian, 2),
+            &mut errors,
+        );
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        errors.is_empty(),
+        "46 fixtures in {elapsed:?}; {} bit mismatches:\n{}",
+        errors.len(),
+        errors.join("\n"),
+    );
+}
+
+mod ou_variance_tests {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_rates::sinh_ou_sigma_zz;
+
+    // Independent GL32 on [0, 1], also used for the covariance's alpha moments.
+    fn integrate<T: Real>(f: impl Fn(f64) -> T) -> T {
+        [
+            (0.04830766568773832, 0.0965400885147278),
+            (0.1444719615827965, 0.09563872007927486),
+            (0.23928736225213706, 0.09384439908080457),
+            (0.33186860228212767, 0.09117387869576389),
+            (0.42135127613063533, 0.08765209300440381),
+            (0.5068999089322294, 0.08331192422694676),
+            (0.5877157572407623, 0.07819389578707031),
+            (0.6630442669302152, 0.0723457941088485),
+            (0.7321821187402897, 0.06582222277636185),
+            (0.7944837959679424, 0.05868409347853555),
+            (0.84936761373257, 0.050998059262376175),
+            (0.8963211557660521, 0.04283589802222668),
+            (0.9349060759377397, 0.03427386291302143),
+            (0.9647622555875064, 0.02539206530926206),
+            (0.9856115115452684, 0.01627439473090567),
+            (0.9972638618494816, 0.007018610009470097),
+        ]
+        .into_iter()
+        .fold(T::zero(), |sum, (z, w)| {
+            sum + (f((1.0 - z) * 0.5) + f((1.0 + z) * 0.5)) * (w * 0.5)
+        })
+    }
+
+    fn covariance_jet(alpha: f64, sigma: f64, tau: f64) -> Dual2<3> {
+        // R = sigma² int_0^tau exp(-2 alpha s) ds; no production decay ratios.
+        let [r, dr, ddr]: [f64; 3] = std::array::from_fn(|order| {
+            integrate(|z| {
+                let s = tau * z;
+                tau * (-2.0 * alpha * s).exp() * [1.0, -2.0 * s, 4.0 * s * s][order]
+            })
+        });
+        Dual2 {
+            val: sigma * sigma * r,
+            d1: [sigma * sigma * dr, 2.0 * sigma * r, 0.0],
+            d2: [
+                [sigma * sigma * ddr, 2.0 * sigma * dr, 0.0],
+                [2.0 * sigma * dr, 2.0 * r, 0.0],
+                [0.0; 3],
+            ],
+        }
+    }
+
+    fn oracle([alpha, sigma, gamma]: [f64; 3], length: f64) -> Dual2<3> {
+        let a = Dual2::variable(alpha, 0);
+        let g = Dual2::variable(gamma, 2);
+        // Differentiate the original double integral, not its gamma expansion.
+        integrate(|u| {
+            let u = length * u;
+            let ru = covariance_jet(alpha, sigma, u);
+            integrate(|w| {
+                let w = u * w;
+                let rw = covariance_jet(alpha, sigma, w);
+                ((ru + rw) * g * g * 0.5 - a * (u - w)).exp() * rw * (2.0 * length * u)
+            })
+        })
+    }
+
+    fn forward_jet(params: [f64; 3], length: f64) -> Dual2<3> {
+        let [a, s, g] = std::array::from_fn(|i| Dual2::<3>::variable(params[i], i));
+        sinh_ou_sigma_zz(a, s, g, 0.0, length)
+    }
+
+    fn reverse_jet(params: [f64; 3], length: f64) -> Dual2<3> {
+        let guard = TapeScope::guard_with_hessian();
+        let inputs = TapeScope::with_active(|t| params.map(|x| t.input(x)));
+        let [a, s, g] = inputs;
+        let result = sinh_ou_sigma_zz(a, s, g, 0.0, length);
+        let (val, gradient, hessian) = guard
+            .stop()
+            .unwrap()
+            .value_grad_and_hessian(&result, &inputs);
+        Dual2 {
+            val,
+            d1: std::array::from_fn(|i| gradient[i]),
+            d2: std::array::from_fn(|i| std::array::from_fn(|j| hessian[i][j])),
+        }
+    }
+
+    fn jet_error(actual: Dual2<3>, expected: Dual2<3>) -> f64 {
+        assert!(actual.all_lanes_finite() && expected.all_lanes_finite());
+        let mut error = (actual.val - expected.val).abs();
+        for i in 0..3 {
+            error = error.max((actual.d1[i] - expected.d1[i]).abs());
+            for j in 0..3 {
+                error = error.max((actual.d2[i][j] - expected.d2[i][j]).abs());
+            }
+        }
+        error
+    }
+
+    fn check_backends(params: [f64; 3], length: f64, tolerance: f64) -> Dual2<3> {
+        let expected = oracle(params, length);
+        let second = forward_jet(params, length);
+        let reverse = reverse_jet(params, length);
+        let [a, s, g] = std::array::from_fn(|i| Dual::<3>::variable(params[i], i));
+        let first = sinh_ou_sigma_zz(a, s, g, 0.0, length);
+        let [a, s, g] = params;
+        let scalar = sinh_ou_sigma_zz(a, s, g, 0.0, length);
+        assert!((scalar - expected.val).abs() < tolerance);
+        if g == 0.0 {
+            let c = Dual::<3>::from_value;
+            assert_eq!(
+                first.val,
+                sinh_ou_sigma_zz(c(a), c(s), c(g), 0.0, length).val
+            );
+            assert_eq!(first.d[2], 0.0);
+        }
+        for result in [second, reverse] {
+            let error = jet_error(result, expected);
+            assert!(
+                error < tolerance,
+                "params={params:?}, L={length}, error={error:e}: {result:?} vs {expected:?}"
+            );
+            assert!((result.val - scalar).abs() < 1e-15);
+        }
+        assert!((first.val - scalar).abs() < 1e-15);
+        for i in 0..3 {
+            assert!((first.d[i] - expected.d1[i]).abs() < tolerance);
+        }
+        second
+    }
+
+    fn variance_jet(alpha: f64) -> [f64; 3] {
+        std::array::from_fn(|order| {
+            integrate(|u| {
+                let b = integrate(|z| u * (-alpha * u * z).exp());
+                let db = integrate(|z| -u * u * z * (-alpha * u * z).exp());
+                let ddb = integrate(|z| u * u * u * z * z * (-alpha * u * z).exp());
+                [b * b, 2.0 * b * db, 2.0 * (db * db + b * ddb)][order]
+            })
+        })
+    }
+
+    #[test]
+    fn sinh_ou_elementary_variance_and_c2_cutoffs() {
+        let expected = variance_jet(1.0)[0];
+        assert!((expected - 0.16809124072457832).abs() < 2e-16);
+        assert!((sinh_ou_sigma_zz(1.0, 1.0, 0.0, 2.0, 3.0) - expected).abs() < 2e-16);
+        let mut residual = 0.0_f64;
+        for boundary in [0.0_f64, -1e-5, 1e-5, -1e-4, 1e-4, -0.5, 0.5, 1.0] {
+            let mut previous: Option<[f64; 3]> = None;
+            for alpha in [boundary.next_down(), boundary, boundary.next_up()] {
+                let expected = variance_jet(alpha);
+                let second = sinh_ou_sigma_zz(
+                    Dual2::<1>::variable(alpha, 0),
+                    Dual2::from_value(1.0),
+                    Dual2::from_value(0.0),
+                    0.0,
+                    1.0,
+                );
+                let first = sinh_ou_sigma_zz(
+                    Dual::<1>::variable(alpha, 0),
+                    Dual::from_value(1.0),
+                    Dual::from_value(0.0),
+                    0.0,
+                    1.0,
+                );
+                let jet = [second.val, second.d1[0], second.d2[0][0]];
+                for j in 0..3 {
+                    residual = residual.max((jet[j] - expected[j]).abs());
+                    assert!(
+                        (jet[j] - expected[j]).abs() < 1e-14,
+                        "alpha={alpha}, order={j}: {} vs {}",
+                        jet[j],
+                        expected[j]
+                    );
+                    if let Some(prev) = previous {
+                        assert!(
+                            (jet[j] - prev[j]).abs() < 2e-14,
+                            "alpha={alpha}, order={j}, jump={:e}",
+                            (jet[j] - prev[j]).abs()
+                        );
+                    }
+                }
+                assert!((first.val - expected[0]).abs() < 1e-15);
+                assert!((first.d[0] - expected[1]).abs() < 1e-14);
+                assert!((sinh_ou_sigma_zz(alpha, 1.0, 0.0, 0.0, 1.0) - expected[0]).abs() < 1e-15);
+                previous = Some(jet);
+            }
+        }
+        println!("OU variance maximum jet residual={residual:e}");
+    }
+
+    #[test]
+    fn sinh_ou_active_zero_gamma_retains_curvature() {
+        for alpha in [
+            0.0,
+            (-0.5_f64).next_down(),
+            -0.5,
+            (-0.5_f64).next_up(),
+            0.5_f64.next_down(),
+            0.5,
+            0.5_f64.next_up(),
+            1.0,
+            10.0,
+        ] {
+            let params = [alpha, 1.0, 0.0];
+            let result = check_backends(params, 1.0, 2e-13);
+            let c = Dual2::<3>::from_value;
+            let inactive = sinh_ou_sigma_zz(c(alpha), c(1.0), c(0.0), 0.0, 1.0);
+            assert_eq!(result.val, inactive.val);
+            for actual in [result, reverse_jet(params, 1.0)] {
+                assert_eq!(actual.d1[2], 0.0);
+                for i in 0..2 {
+                    assert_eq!(actual.d2[i][2], 0.0);
+                    assert_eq!(actual.d2[2][i], 0.0);
+                }
+                let (value, curvature) = match alpha {
+                    0.0 => (1.0 / 3.0, 5.0 / 12.0),
+                    1.0 => (0.16809124072457832, 0.11050797147389345),
+                    10.0 => (0.00850009079882895, 0.000_833_343_926_547_217),
+                    _ => {
+                        let exact = oracle(params, 1.0);
+                        (exact.val, exact.d2[2][2])
+                    }
+                };
+                assert!((actual.val - value).abs() < 1e-15);
+                assert!(
+                    (actual.d2[2][2] - curvature).abs() < 1e-15,
+                    "alpha={alpha}: curvature {} vs {curvature}",
+                    actual.d2[2][2]
+                );
+            }
+        }
+        let result = check_backends([0.0, 0.2, 0.0], 1.5, 2e-15);
+        assert!((result.val - 0.2_f64.powi(2) * 1.5_f64.powi(3) / 3.0).abs() < 2e-17);
+        assert!((result.d2[2][2] - (5.0 / 12.0) * 0.2_f64.powi(4) * 1.5_f64.powi(4)).abs() < 2e-18);
+    }
+
+    #[test]
+    fn sinh_ou_zero_gamma_with_nonzero_input_hessian() {
+        for alpha in [-0.5, 0.0, 1.0, 10.0] {
+            let c = Dual2::<3>::from_value;
+            let base = forward_jet([alpha, 1.0, 0.0], 1.0);
+            for d1 in [[0.0; 3], [2.0, -3.0, 1.0]] {
+                let gamma = Dual2 {
+                    val: 0.0,
+                    d1,
+                    d2: [[1.0, 2.0, 3.0], [2.0, -4.0, 5.0], [3.0, 5.0, 6.0]],
+                };
+                let actual = sinh_ou_sigma_zz(c(alpha), c(1.0), gamma, 0.0, 1.0);
+                assert_eq!(actual.val, base.val);
+                assert_eq!(actual.d1, [0.0; 3]);
+                for i in 0..3 {
+                    for j in 0..3 {
+                        let expected = base.d2[2][2] * d1[i] * d1[j];
+                        assert!((actual.d2[i][j] - expected).abs() < 2e-15);
+                    }
+                }
+            }
+            for slope in [0.0, 2.0] {
+                let guard = TapeScope::guard_with_hessian();
+                let root = TapeScope::with_active(|t| t.input(0.0));
+                let gamma = root * root + root * slope;
+                let result = sinh_ou_sigma_zz(
+                    TapeVar::from_f64(alpha),
+                    TapeVar::from_f64(1.0),
+                    gamma,
+                    0.0,
+                    1.0,
+                );
+                let (value, gradient, hessian) = guard
+                    .stop()
+                    .unwrap()
+                    .value_grad_and_hessian(&result, &[root]);
+                assert!((value - base.val).abs() < 1e-15);
+                assert_eq!(gradient[0], 0.0);
+                assert!((hessian[0][0] - slope * slope * base.d2[2][2]).abs() < 2e-15);
+            }
+        }
+    }
+
+    fn check_small_gamma(alpha: f64) {
+        let zero = forward_jet([alpha, 1.0, 0.0], 1.0);
+        let curvature = zero.d2[2][2];
+        for gamma in [1e-6, 1e-4, 1e-2] {
+            let result = check_backends([alpha, 1.0, gamma], 1.0, 1e-12);
+            let scale = curvature * gamma * gamma;
+            assert!((result.val - zero.val - 0.5 * scale).abs() < scale * gamma * gamma + 1e-15);
+            assert!((result.d1[2] / gamma - curvature).abs() < 2.0 * scale + 1e-15);
+            assert!((result.d2[2][2] - curvature).abs() < 6.0 * scale + 1e-15);
+            let negative = forward_jet([alpha, 1.0, -gamma], 1.0);
+            assert_eq!(result.val, negative.val);
+            assert_eq!(result.d1[2], -negative.d1[2]);
+            assert_eq!(result.d2[2][2], negative.d2[2][2]);
+        }
+    }
+
+    fn check_nonzero_gamma(alpha: f64) {
+        let mut residual = 0.0_f64;
+        for gamma in [0.05, 0.3, 1.0] {
+            let result = check_backends([alpha, 1.0, gamma], 1.0, 1e-12);
+            residual = residual.max(jet_error(result, oracle([alpha, 1.0, gamma], 1.0)));
+            if alpha == 10.0 {
+                // Independent original-integral fixtures from RA-01N.
+                if gamma == 0.3 {
+                    assert!((result.val - 0.008537674481178039).abs() < 1e-15);
+                    assert!((result.d1[2] - 0.00025111340889848546).abs() < 1e-15);
+                    assert!((result.d2[0][2] + 0.00007042452340501986).abs() < 1e-15);
+                    assert!((result.d2[2][2] - 0.0008444626922593813).abs() < 1e-15);
+                } else if gamma == 1.0 {
+                    assert!((result.val - 0.00892719076676144).abs() < 1e-15);
+                }
+            }
+        }
+        println!("OU alpha={alpha}, nonzero-gamma maximum GL32 jet residual={residual:e}");
+    }
+
+    macro_rules! alpha_tests {
+        ($($name:ident: $check:ident($alpha:expr)),+ $(,)?) => {
+            $(
+                #[test]
+                fn $name() {
+                    $check($alpha);
+                }
+            )+
+        };
+    }
+    alpha_tests! {
+        sinh_ou_nonzero_gamma_alpha_negative_one: check_nonzero_gamma(-1.0),
+        sinh_ou_nonzero_gamma_alpha_negative_half: check_nonzero_gamma(-0.5),
+        sinh_ou_nonzero_gamma_alpha_zero: check_nonzero_gamma(0.0),
+        sinh_ou_nonzero_gamma_alpha_half: check_nonzero_gamma(0.5),
+        sinh_ou_nonzero_gamma_alpha_two: check_nonzero_gamma(2.0),
+        sinh_ou_nonzero_gamma_alpha_ten: check_nonzero_gamma(10.0),
+        sinh_ou_small_gamma_alpha_negative_half: check_small_gamma(-0.5),
+        sinh_ou_small_gamma_alpha_zero: check_small_gamma(0.0),
+        sinh_ou_small_gamma_alpha_half: check_small_gamma(0.5),
+        sinh_ou_small_gamma_alpha_one: check_small_gamma(1.0),
+        sinh_ou_small_gamma_alpha_ten: check_small_gamma(10.0),
+    }
+
+    #[test]
+    fn sinh_ou_nonzero_gamma_scaled_inputs() {
+        for (params, length) in [
+            ([-0.5, 0.7, 0.3], 1.25),
+            ([0.5, 0.8, 0.4], 1.0),
+            ([1.0, 1.0, 0.5], 1.0),
+        ] {
+            check_backends(params, length, 1e-12);
+        }
+    }
+
+    fn check_alpha_cutoffs(boundaries: &[f64]) {
+        let mut jump = 0.0_f64;
+        for &boundary in boundaries {
+            let expected = oracle([boundary, 1.0, 0.3], 1.0);
+            for evaluate in [forward_jet, reverse_jet] {
+                let low = evaluate([boundary.next_down(), 1.0, 0.3], 1.0);
+                let high = evaluate([boundary.next_up(), 1.0, 0.3], 1.0);
+                let error = jet_error(low, high);
+                jump = jump.max(error);
+                assert!(error < 1e-14, "alpha cutoff={boundary}, C2 jump={error:e}");
+                assert!(
+                    jet_error(low, expected) < 2e-12,
+                    "boundary={boundary}: {low:?} vs {expected:?}"
+                );
+            }
+        }
+        println!("OU maximum alpha C2 cutoff jump={jump:e}");
+    }
+
+    #[test]
+    fn sinh_ou_nonzero_gamma_c2_alpha_cutoffs() {
+        check_alpha_cutoffs(&[-0.5, 0.5, -1e-8, 0.0, 1e-8]);
+    }
+
+    #[test]
+    fn sinh_ou_nonzero_gamma_c2_covariance_cutoffs() {
+        // Covariance series cutoffs at GL8 nodes, with P=2, and nearby points.
+        let node = 0.5 * (1.0 + 0.960_289_856_497_536_3);
+        check_alpha_cutoffs(&[
+            -0.25 / node,
+            0.25 / node,
+            -0.25 / (node * node),
+            0.25 / (node * node),
+        ]);
+    }
+
+    #[test]
+    fn sinh_ou_remainder_c2_cutoffs() {
+        let mut jump = 0.0_f64;
+        let node = 0.5 * (1.0 + 0.960_289_856_497_536_3);
+        // E2(a) crosses 0.5 at an outer node in the second of two panels.
+        let u = 0.5 * (1.0 + node);
+        for scale in [u, 1.0] {
+            let gamma = (1.0 / scale).sqrt();
+            let argument = |g: f64| g * g * scale * 0.5;
+            assert!(argument(gamma.next_down()) <= 0.5);
+            assert!(argument(gamma.next_up()) > 0.5);
+            let expected = oracle([0.0, 1.0, gamma], 1.0);
+            for evaluate in [forward_jet, reverse_jet] {
+                let low = evaluate([0.0, 1.0, gamma.next_down()], 1.0);
+                let at = evaluate([0.0, 1.0, gamma], 1.0);
+                let high = evaluate([0.0, 1.0, gamma.next_up()], 1.0);
+                let error = jet_error(low, at).max(jet_error(at, high));
+                assert!(error < 1e-14, "remainder cutoff C2 jump={error:e}");
+                assert!(jet_error(at, expected) < 1e-12);
+                jump = jump.max(error);
+            }
+        }
+        println!("OU maximum C2 cutoff jump={jump:e}");
+    }
+
+    #[test]
+    fn sinh_ou_decay_panel_count_c2_cutoffs() {
+        let mut jump = 0.0_f64;
+        // Adjacent floats spanning the adaptive P=3->4 and P=10->11 changes.
+        for alpha in [1.485_630_932_465_129_8_f64, 4.995_496_149_213_886] {
+            for evaluate in [forward_jet, reverse_jet] {
+                let low = evaluate([alpha, 1.0, 0.3], 1.0);
+                let high = evaluate([alpha.next_up(), 1.0, 0.3], 1.0);
+                let error = jet_error(low, high);
+                assert!(error < 1e-14, "alpha={alpha}, panel C2 jump={error:e}");
+                jump = jump.max(error);
+            }
+        }
+        println!("OU maximum decay panel-count C2 jump={jump:e}");
+    }
+
+    fn lanes(jet: Dual2<3>) -> [f64; 13] {
+        let mut result = [0.0; 13];
+        result[0] = jet.val;
+        result[1..4].copy_from_slice(&jet.d1);
+        for (row, entries) in jet.d2.iter().enumerate() {
+            result[4 + 3 * row..7 + 3 * row].copy_from_slice(entries);
+        }
+        result
+    }
+
+    fn check_stationary_fixture(params: [f64; 3], expected: [f64; 13]) {
+        // Original-integral jets from independent 90-digit GL24/GL32 quadrature.
+        // Parameter order: alpha, sigma, gamma; Hessian is row-major.
+        let [a, s, g] = params;
+        let scalar = sinh_ou_sigma_zz(a, s, g, 0.0, 1.0);
+        let [a, s, g] = std::array::from_fn(|i| Dual::<3>::variable(params[i], i));
+        let first = sinh_ou_sigma_zz(a, s, g, 0.0, 1.0);
+        assert!((scalar / expected[0] - 1.0).abs() < 1e-13);
+        assert_eq!(scalar, first.val);
+        for (actual, expected) in first.d.into_iter().zip(&expected[1..4]) {
+            assert!((actual / expected - 1.0).abs() < 1e-13);
+        }
+        let result = forward_jet(params, 1.0);
+        assert!(result.all_lanes_finite());
+        assert_eq!(scalar, result.val);
+        for (i, (actual, expected)) in lanes(result).into_iter().zip(expected).enumerate() {
+            assert!(
+                (actual / expected - 1.0).abs() < 1e-13,
+                "params={params:?}, lane={i}: {actual:e} vs {expected:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn sinh_ou_stationary_alpha_1000() {
+        check_stationary_fixture(
+            [1000.0, 1.0, 100.0],
+            [
+                0.00014811127960310852,
+                -1.036425016977256e-06,
+                0.0017772312337472314,
+                1.4810086745410143e-05,
+                9.029054132897335e-09,
+                -1.3917342391367207e-05,
+                -1.1844492357412695e-07,
+                -1.3917342391367207e-05,
+                0.022510444432460096,
+                0.00020733213198712865,
+                -1.1844492357412695e-07,
+                0.00020733213198712865,
+                1.6290187175089821e-06,
+            ],
+        );
+    }
+
+    #[test]
+    fn sinh_ou_stationary_alpha_1000_scaled_sigma() {
+        check_stationary_fixture(
+            [1000.0, 100.0, 1.0],
+            [
+                1.4811127960310853,
+                -0.01036425016977256,
+                0.17772312337472315,
+                14.810086745410144,
+                9.029054132897336e-05,
+                -0.0013917342391367208,
+                -0.11844492357412695,
+                -0.0013917342391367208,
+                0.022510444432460096,
+                2.0733213198712863,
+                -0.11844492357412695,
+                2.0733213198712863,
+                162.9018717508982,
+            ],
+        );
+    }
+
+    #[test]
+    fn sinh_ou_stationary_alpha_10000() {
+        check_stationary_fixture(
+            [10000.0, 1.0, 100.0],
+            [
+                1.6484609782428665e-08,
+                -4.120879880123793e-12,
+                4.945358388676375e-08,
+                1.648436432190642e-10,
+                1.524633288395301e-15,
+                -1.4010992840663906e-11,
+                -5.769233080416322e-14,
+                -1.4010992840663906e-11,
+                1.3187521362146705e-07,
+                8.242162973470331e-10,
+                -5.769233080416322e-14,
+                8.242162973470331e-10,
+                3.2968536768984055e-12,
+            ],
+        );
+    }
+
+    #[test]
+    fn sinh_ou_scaled_remainder_near_overflow() {
+        // The integral and sigma jet are finite, even when unscaled E2 jets are not.
+        let scalar = sinh_ou_sigma_zz(1000.0, 1.0, 1187.4342087037917, 0.0, 1.0);
+        let result = sinh_ou_sigma_zz(
+            Dual2::<1>::from_value(1000.0),
+            Dual2::variable(1.0, 0),
+            Dual2::from_value(1187.4342087037917),
+            0.0,
+            1.0,
+        );
+        assert_eq!(scalar, result.val);
+        assert!(result.all_lanes_finite());
+        for (actual, expected) in [result.val, result.d1[0], result.d2[0][0]]
+            .into_iter()
+            .zip([
+                1.4986996283179012e+300,
+                2.116162373284869e+303,
+                2.9901293209672884e+306,
+            ])
+        {
+            assert!((actual / expected - 1.0).abs() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn sinh_ou_tiny_interval_above_exp_overflow() {
+        // The integral and sigma jet are finite, even when unscaled E2 jets are not.
+        let scalar = sinh_ou_sigma_zz(0.0, 1.0, 19748417.6581315, 0.0, 2e-12);
+        let result = sinh_ou_sigma_zz(
+            Dual2::<1>::from_value(0.0),
+            Dual2::variable(1.0, 0),
+            Dual2::from_value(19748417.6581315),
+            0.0,
+            2e-12,
+        );
+        assert_eq!(scalar, result.val);
+        assert!(result.all_lanes_finite());
+        for (actual, expected) in [result.val, result.d1[0], result.d2[0][0]]
+            .into_iter()
+            .zip([
+                2.9443068786474733e+298,
+                4.587252852893216e+301,
+                7.151574306570583e+304,
+            ])
+        {
+            assert!((actual / expected - 1.0).abs() < 1e-13);
+        }
+    }
+
+    fn check_stationary_c2(evaluate: fn([f64; 3], f64) -> Dual2<3>, boundary: f64) {
+        let low = lanes(evaluate([boundary.next_down(), 1.0, 20.0], 1.0));
+        let high = lanes(evaluate([boundary.next_up(), 1.0, 20.0], 1.0));
+        for (i, (low, high)) in low.into_iter().zip(high).enumerate() {
+            let jump = (high - low).abs() / low.abs().max(high.abs()).max(1.0);
+            assert!(jump < 1e-14, "alpha={boundary}, lane={i}, C2 jump={jump:e}");
+        }
+    }
+
+    #[test]
+    fn sinh_ou_stationary_split_and_phi_c2_scalar_dual() {
+        for boundary in [54.0_f64, 54.5] {
+            let mut results = Vec::new();
+            for alpha in [boundary.next_down(), boundary.next_up()] {
+                let scalar = sinh_ou_sigma_zz(alpha, 1.0, 20.0, 0.0, 1.0);
+                let first = sinh_ou_sigma_zz(
+                    Dual::<3>::variable(alpha, 0),
+                    Dual::variable(1.0, 1),
+                    Dual::variable(20.0, 2),
+                    0.0,
+                    1.0,
+                );
+                assert_eq!(first.val, scalar);
+                results.push([scalar, first.d[0], first.d[1], first.d[2]]);
+            }
+            for (low, high) in results[0].into_iter().zip(results[1]) {
+                assert!((high - low).abs() < 1e-14 * low.abs().max(high.abs()).max(1.0));
+            }
+        }
+    }
+
+    #[test]
+    fn sinh_ou_stationary_split_and_phi_c2_dual2() {
+        check_stationary_c2(forward_jet, 54.0);
+        check_stationary_c2(forward_jet, 54.5);
+    }
+
+    #[test]
+    fn sinh_ou_stationary_split_c2_tape() {
+        check_stationary_c2(reverse_jet, 54.0);
+    }
+
+    #[test]
+    fn sinh_ou_stationary_phi_c2_tape() {
+        check_stationary_c2(reverse_jet, 54.5);
+    }
+
+    #[test]
+    fn sinh_ou_genuine_overflow_does_not_refine_forever() {
+        // Cover both the positive-kernel lower bound and overflowing final
+        // head/tail scales whose local lower bound remains below f64::MAX.
+        for (params, length) in [
+            ([-50.0, 0.01, 10.0], 1.0),
+            ([0.0, 1.0, 750.0_f64.sqrt()], 1.0),
+            ([1e300, 1e-10, 6.6332495807108e161], 2e-12),
+        ] {
+            let [a, s, g] = params;
+            assert_eq!(sinh_ou_sigma_zz(a, s, g, 0.0, length), f64::INFINITY);
+        }
+    }
+
+    #[test]
+    fn sinh_ou_smile_panel_count_c2_cutoff() {
+        // A half-span panel first subdivides at gamma² R(L)=2; alpha=0 gives R(L)=L.
+        let length = 0.25;
+        let gamma = 8.0_f64.sqrt();
+        assert!(gamma.next_down().powi(2) * length <= 2.0);
+        assert!(gamma.next_up().powi(2) * length > 2.0);
+        let expected = oracle([0.0, 1.0, gamma], length);
+        let mut jump = 0.0_f64;
+        for evaluate in [forward_jet, reverse_jet] {
+            let low = evaluate([0.0, 1.0, gamma.next_down()], length);
+            let at = evaluate([0.0, 1.0, gamma], length);
+            let high = evaluate([0.0, 1.0, gamma.next_up()], length);
+            let error = jet_error(low, at).max(jet_error(at, high));
+            assert!(error < 1e-14, "gamma panel C2 jump={error:e}");
+            assert!(jet_error(at, expected) < 1e-12);
+            jump = jump.max(error);
+        }
+        println!("OU maximum smile panel-count C2 jump={jump:e}");
+    }
+
+    // Independent 90-digit original-kernel GL24/GL32 jets, in alpha/sigma/gamma
+    // order. The large-positive-alpha oracle uses a stationary split at 96.
+    const EXTREME_FIXTURES: [([f64; 4], [f64; 13]); 4] = [
+        (
+            [1e+300, 1e-10, 6.48074069840786e+161, 2e-12],
+            [
+                2.0866134021467097e+280,
+                -4.3860613713123834e-17,
+                8.767949515820473e+293,
+                1.3522800397135468e+122,
+                9.228268952e-314,
+                -0.001843899365854365,
+                -2.843844923517589e-175,
+                -0.001843899365854365,
+                3.6851683468539843e+307,
+                5.684985286955751e+135,
+                -2.843844923517589e-175,
+                5.684985286955751e+135,
+                8.765862902418326e-37,
+            ],
+        ),
+        (
+            [-300.0, 1e-130, 12.610463638592304, 1.0],
+            [
+                9.977010254611257e-08,
+                -2.741880098756387e-07,
+                2.75311997221315e+123,
+                6.00864443216841e-09,
+                9.237252089521275e-07,
+                -9.270945399600796e+123,
+                -3.003208534298413e-08,
+                -9.270945399600796e+123,
+                6.551687573111274e+253,
+                3.012234688400526e+122,
+                -3.003208534298413e-08,
+                3.012234688400526e+122,
+                9.592362290693972e-10,
+            ],
+        ),
+        (
+            [1e+22, 1.0, 4049691346263.3174, 2e-12],
+            [
+                2.6454841034926255e+300,
+                -2.174587933070286e+281,
+                4.3438848979347586e+303,
+                1.071339408059093e+291,
+                1.7918551658811728e+262,
+                -3.575011980031029e+284,
+                -8.817123328323695e+271,
+                -3.575011980031029e+284,
+                7.136992305370178e+306,
+                1.7612819868490954e+294,
+                -8.817123328323695e+271,
+                1.7612819868490954e+294,
+                4.3412394138311345e+281,
+            ],
+        ),
+        (
+            [-300.0, 1.0, 32.30577186625829, 0.01],
+            [
+                1.5392827579814972e+293,
+                -1.797593545194467e+294,
+                2.151908491616269e+296,
+                6.651535629596419e+294,
+                2.102372173610738e+295,
+                -2.5166278791418758e+297,
+                -7.7788969180340795e+295,
+                -2.5166278791418758e+297,
+                3.010513864244821e+299,
+                9.312150064723521e+297,
+                -7.7788969180340795e+295,
+                9.312150064723521e+297,
+                2.8763267122368156e+296,
+            ],
+        ),
+    ];
+
+    fn check_scaled(actual: f64, expected: f64) {
+        if expected.is_infinite() {
+            assert_eq!(actual, expected);
+            return;
+        }
+        assert!(
+            actual.is_finite(),
+            "nonfinite result: {actual} vs {expected}"
+        );
+        let error = (actual - expected).abs() / expected.abs().max(1.0);
+        assert!(
+            error < 1e-13,
+            "scaled error={error:e}: {actual:e} vs {expected:e}"
+        );
+    }
+
+    fn check_extreme_first(case: usize) {
+        let ([a, s, g, length], expected) = EXTREME_FIXTURES[case];
+        let scalar = sinh_ou_sigma_zz(a, s, g, 0.0, length);
+        let [a, s, g] = std::array::from_fn(|i| Dual::<3>::variable([a, s, g][i], i));
+        let first = sinh_ou_sigma_zz(a, s, g, 0.0, length);
+        check_scaled(scalar, expected[0]);
+        check_scaled(first.val, expected[0]);
+        for (value, expected) in first.d.into_iter().zip(&expected[1..4]) {
+            check_scaled(value, *expected);
+        }
+    }
+
+    fn check_extreme_curvature(case: usize, reverse: bool) {
+        let ([a, s, g, length], expected) = EXTREME_FIXTURES[case];
+        let result = if reverse {
+            reverse_jet([a, s, g], length)
+        } else {
+            forward_jet([a, s, g], length)
+        };
+        for (actual, expected) in lanes(result).into_iter().zip(expected) {
+            check_scaled(actual, expected);
+        }
+    }
+
+    macro_rules! extreme_tests {
+        ($($first:ident, $second:ident, $reverse:ident: $case:expr);+ $(;)?) => { $(
+            #[test] fn $first() { check_extreme_first($case); }
+            #[test] fn $second() { check_extreme_curvature($case, false); }
+            #[test] fn $reverse() { check_extreme_curvature($case, true); }
+        )+ };
+    }
+    extreme_tests! {
+        sinh_ou_extreme_stationary_first, sinh_ou_extreme_stationary_second, sinh_ou_extreme_stationary_reverse: 0;
+        sinh_ou_extreme_growing_first, sinh_ou_extreme_growing_second, sinh_ou_extreme_growing_reverse: 1;
+        sinh_ou_extreme_tail_first, sinh_ou_extreme_tail_second, sinh_ou_extreme_tail_reverse: 2;
+        sinh_ou_extreme_head_first, sinh_ou_extreme_head_second, sinh_ou_extreme_head_reverse: 3;
+    }
+
+    #[test]
+    fn sinh_ou_zero_sigma_finite_and_overflow_curvature() {
+        // 90-digit I0 coefficients; the smile terms vanish through order two.
+        for (alpha, curvature) in [
+            (-400.0, f64::INFINITY),
+            (-300.0, 1.3974149262703481e253),
+            (0.0, 2.0 / 3.0),
+            (1.0, 0.33618248144915663),
+        ] {
+            let params = [alpha, 0.0, 1e205];
+            assert_eq!(sinh_ou_sigma_zz(alpha, 0.0, 1e205, 0.0, 1.0), 0.0);
+            let c = Dual2::<3>::from_value;
+            let inactive = sinh_ou_sigma_zz(c(alpha), c(0.0), c(1e205), 0.0, 1.0);
+            assert_eq!(lanes(inactive), [0.0; 13]);
+            let first = sinh_ou_sigma_zz(
+                Dual::<3>::variable(alpha, 0),
+                Dual::variable(0.0, 1),
+                Dual::variable(1e205, 2),
+                0.0,
+                1.0,
+            );
+            assert_eq!(first.val, 0.0);
+            assert_eq!(first.d, [0.0; 3]);
+            for result in [forward_jet(params, 1.0), reverse_jet(params, 1.0)] {
+                assert_eq!(result.val, 0.0);
+                assert_eq!(result.d1, [0.0; 3]);
+                for (i, row) in result.d2.iter().enumerate() {
+                    for (j, &actual) in row.iter().enumerate() {
+                        let expected = if i == 1 && j == 1 { curvature } else { 0.0 };
+                        check_scaled(actual, expected);
+                    }
+                }
+            }
+            for slopes in [[0.0; 3], [2.0, -3.0, 1.0]] {
+                let sigma = Dual2 {
+                    val: 0.0,
+                    d1: slopes,
+                    d2: [[1.0, 2.0, 3.0], [2.0, -4.0, 5.0], [3.0, 5.0, 6.0]],
+                };
+                let result = sinh_ou_sigma_zz(c(alpha), sigma, c(1e205), 0.0, 1.0);
+                assert_eq!(result.val, 0.0);
+                assert_eq!(result.d1, [0.0; 3]);
+                for (i, row) in result.d2.iter().enumerate() {
+                    for (j, &actual) in row.iter().enumerate() {
+                        let expected = if slopes[i] == 0.0 || slopes[j] == 0.0 {
+                            0.0
+                        } else {
+                            curvature * slopes[i] * slopes[j]
+                        };
+                        check_scaled(actual, expected);
+                    }
+                }
+            }
+            for slope in [0.0, 2.0] {
+                let guard = TapeScope::guard_with_hessian();
+                let root = TapeScope::with_active(|t| t.input(0.0));
+                let sigma = root * root + root * slope;
+                let result = sinh_ou_sigma_zz(
+                    TapeVar::from_f64(alpha),
+                    sigma,
+                    TapeVar::from_f64(1e205),
+                    0.0,
+                    1.0,
+                );
+                let (value, gradient, hessian) = guard
+                    .stop()
+                    .unwrap()
+                    .value_grad_and_hessian(&result, &[root]);
+                assert_eq!(value, 0.0);
+                assert_eq!(gradient, [0.0]);
+                let expected = if slope == 0.0 {
+                    0.0
+                } else {
+                    curvature * slope * slope
+                };
+                check_scaled(hessian[0][0], expected);
+            }
+        }
+    }
+
+    fn check_c2_all_backends(params: [f64; 3], length: f64, axis: usize) {
+        let mut low = params;
+        let mut high = params;
+        low[axis] = params[axis].next_down();
+        high[axis] = params[axis].next_up();
+        for evaluate in [forward_jet, reverse_jet] {
+            let low_jet = lanes(evaluate(low, length));
+            let high_jet = lanes(evaluate(high, length));
+            for (i, (lo, hi)) in low_jet.into_iter().zip(high_jet).enumerate() {
+                assert!(lo.is_finite() && hi.is_finite());
+                let jump = (lo - hi).abs() / lo.abs().max(hi.abs()).max(1.0);
+                assert!(
+                    jump < 1e-14,
+                    "params={params:?}, L={length}, lane={i}, jump={jump:e}"
+                );
+            }
+        }
+        let first = |p: [f64; 3]| {
+            let [a, s, g] = std::array::from_fn(|i| Dual::<3>::variable(p[i], i));
+            let result = sinh_ou_sigma_zz(a, s, g, 0.0, length);
+            let scalar = sinh_ou_sigma_zz(p[0], p[1], p[2], 0.0, length);
+            assert!((result.val - scalar).abs() < 1e-15 * scalar.abs().max(1.0));
+            let [a, s, g] = p.map(Dual::<3>::from_value);
+            assert_eq!(result.val, sinh_ou_sigma_zz(a, s, g, 0.0, length).val);
+            [scalar, result.d[0], result.d[1], result.d[2]]
+        };
+        for (lo, hi) in first(low).into_iter().zip(first(high)) {
+            assert!(lo.is_finite() && hi.is_finite());
+            assert!((lo - hi).abs() < 1e-14 * lo.abs().max(hi.abs()).max(1.0));
+        }
+    }
+
+    #[test]
+    fn sinh_ou_leading_positive_asymptote_c2() {
+        check_c2_all_backends([64.0, 1.0, 20.0], 1.0, 0);
+    }
+
+    #[test]
+    fn sinh_ou_leading_negative_rescale_c2() {
+        check_c2_all_backends([-44.0 / 2e-12, 1e-20, 0.3], 2e-12, 0);
+    }
+
+    #[test]
+    fn sinh_ou_covariance_negative_rescale_c2() {
+        check_c2_all_backends([-20.0 / 1e-6, 1e-10, 0.3], 1e-6, 0);
+    }
+
+    #[test]
+    fn sinh_ou_tail_asymptote_c2() {
+        check_c2_all_backends([118.0, 1.0, 20.0], 1.0, 0);
+    }
+
+    #[test]
+    fn sinh_ou_head_shift_c2() {
+        check_c2_all_backends([0.0, 1.0, 4e6], 2e-12, 2);
+    }
+    #[test]
+    fn sinh_ou_tail_shift_c2() {
+        check_c2_all_backends([1e22, 1.0, 8e11], 2e-12, 2);
+    }
+    // Rounded 90-digit binary-input references from the independent positive-kernel
+    // audit. Unlike a unit-floor norm, this checks tiny normal lanes relatively.
+    const RELATIVE_FIXTURES: [([f64; 4], [f64; 13]); 8] = [
+        // SUBNORMAL_SIGMA
+        (
+            [1.0, 1e-310, 0.0, 1e+307],
+            [
+                1e-313,
+                -2e-313,
+                0.001999999999999994,
+                0.0,
+                6e-313,
+                -0.003999999999999988,
+                0.0,
+                -0.003999999999999988,
+                2e+307,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+        ),
+        // TINY_SIGMA
+        (
+            [1e+22, 1e-200, 0.0, 1e+200],
+            [
+                1e-244,
+                -2e-266,
+                2e-44,
+                0.0,
+                5.999999999999999e-288,
+                -4e-66,
+                0.0,
+                -4e-66,
+                2e+156,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+        ),
+        // GROWING_TINY_SIGMA
+        (
+            [-300.0, 1e-200, 0.0, 1.0],
+            [
+                6.98707463135174e-148,
+                -1.3904278516389963e-147,
+                1.397414926270348e+53,
+                0.0,
+                2.766974715010374e-147,
+                -2.7808557032779924e+53,
+                0.0,
+                -2.7808557032779924e+53,
+                1.3974149262703481e+253,
+                0.0,
+                0.0,
+                0.0,
+                2.929152714244743e-290,
+            ],
+        ),
+        // ALPHA_ZERO_NONZERO
+        (
+            [0.0, 1e-200, 1e+150, 1e+100],
+            [
+                6.332857035296884e-101,
+                -0.8031023699784324,
+                2.1001428894109346e+100,
+                8.335714823515576e-251,
+                1.5106585373858725e+100,
+                -3.365106208599295e+200,
+                -1.75890146864243e-150,
+                -3.365106208599295e+200,
+                6.612254477088e+300,
+                4.512111587677066e-50,
+                -1.75890146864243e-150,
+                4.512111587677066e-50,
+                0.0,
+            ],
+        ),
+        // TINY_GAMMA
+        (
+            [1e+150, 1e+150, 1e-300, 1.0],
+            [
+                1.0, -2e-150, 2e-150, 1e-150, 6e-300, -4e-300, -3e-300, -4e-300, 2e-300, 4e-300,
+                -3e-300, 4e-300, 1e+150,
+            ],
+        ),
+        // SUBNORMAL_GAMMA
+        (
+            [1e+150, 1e+150, 5e-324, 1.0],
+            [
+                1.0,
+                -2e-150,
+                2e-150,
+                4.940656458412465e-174,
+                6e-300,
+                -4e-300,
+                -1.5e-323,
+                -4e-300,
+                2e-300,
+                2e-323,
+                -1.5e-323,
+                2e-323,
+                1e+150,
+            ],
+        ),
+        // LARGE_SIGMA
+        (
+            [1e+150, 1e+170, 0.0, 1.0],
+            [
+                1.0000000000000002e+40,
+                -2.0000000000000004e-110,
+                2e-130,
+                0.0,
+                6.000000000000001e-260,
+                -4.0000000000000003e-280,
+                0.0,
+                -4.0000000000000003e-280,
+                2e-300,
+                0.0,
+                0.0,
+                0.0,
+                1e+230,
+            ],
+        ),
+        // CUTOFF
+        (
+            [0.0, 1e+150, 0.0, 1e-150],
+            [
+                3.3333333333333334e-151,
+                -2.5e-301,
+                6.666666666666667e-301,
+                0.0,
+                0.0,
+                -0.0,
+                0.0,
+                -0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.41666666666666663,
+            ],
+        ),
+    ];
+
+    fn relative_lane(actual: f64, expected: f64) {
+        assert!(actual.is_finite(), "nonfinite {actual} vs {expected:e}");
+        let tolerance = (2e-14 * expected.abs()).max(f64::from_bits(1));
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "relative lane: {actual:e} vs {expected:e}"
+        );
+        if expected != 0.0 {
+            assert_ne!(actual, 0.0, "false zero: {expected:e}");
+        }
+    }
+
+    fn check_relative_fixture(case: usize, backend: Option<bool>) {
+        let ([a, s, g, length], expected) = RELATIVE_FIXTURES[case];
+        let p = [a, s, g];
+        if backend != Some(true) {
+            relative_lane(sinh_ou_sigma_zz(a, s, g, 0.0, length), expected[0]);
+            let [a, s, g] = std::array::from_fn(|i| Dual::<3>::variable(p[i], i));
+            let first = sinh_ou_sigma_zz(a, s, g, 0.0, length);
+            for (v, r) in [first.val, first.d[0], first.d[1], first.d[2]]
+                .into_iter()
+                .zip(expected)
+            {
+                relative_lane(v, r);
+            }
+        }
+        for (reverse, evaluate) in [
+            (false, forward_jet as fn([f64; 3], f64) -> Dual2<3>),
+            (true, reverse_jet),
+        ] {
+            if backend.is_some_and(|selected| selected != reverse) {
+                continue;
+            }
+            let actual = evaluate(p, length);
+            for (v, r) in lanes(actual).into_iter().zip(expected) {
+                relative_lane(v, r);
+            }
+            for i in 0..3 {
+                for j in 0..3 {
+                    assert_eq!(actual.d2[i][j], actual.d2[j][i]);
+                }
+            }
+        }
+    }
+    macro_rules! relative_tests {
+        ($($name:ident: $case:expr),+ $(,)?) => { $(#[test] fn $name() { check_relative_fixture($case, None); })+ };
+    }
+    relative_tests! {
+        sinh_ou_subnormal_sigma_relative_jet: 0,
+        sinh_ou_tiny_sigma_relative_jet: 1,
+        sinh_ou_growing_tiny_sigma_relative_jet: 2,
+        sinh_ou_zero_alpha_nonzero_smile_relative_jet: 3,
+        sinh_ou_subnormal_gamma_relative_jet: 5,
+        sinh_ou_large_sigma_relative_jet: 6,
+        sinh_ou_positive_interval_below_old_cutoff: 7,
+    }
+
+    #[test]
+    fn sinh_ou_tiny_gamma_relative_forward() {
+        check_relative_fixture(4, Some(false));
+    }
+
+    #[test]
+    fn sinh_ou_tiny_gamma_relative_reverse() {
+        check_relative_fixture(4, Some(true));
+    }
+
+    fn composed_jet(
+        p: [f64; 3],
+        length: f64,
+        a: [[f64; 3]; 3],
+        b: [[[f64; 3]; 3]; 3],
+        reverse: bool,
+    ) -> Dual2<3> {
+        if !reverse {
+            let [alpha, sigma, gamma] = std::array::from_fn(|k| Dual2 {
+                val: p[k],
+                d1: a[k],
+                d2: b[k],
+            });
+            return sinh_ou_sigma_zz(alpha, sigma, gamma, 0.0, length);
+        }
+        let guard = TapeScope::guard_with_hessian();
+        let roots = TapeScope::with_active(|t| [t.input(0.0), t.input(0.0), t.input(0.0)]);
+        let input: [TapeVar; 3] = std::array::from_fn(|k| {
+            let mut z = TapeVar::from_f64(p[k]);
+            for i in 0..3 {
+                if a[k][i] != 0.0 {
+                    z += roots[i] * a[k][i];
+                }
+                for j in 0..3 {
+                    if b[k][i][j] != 0.0 {
+                        z += (roots[i] * roots[j]) * (0.5 * b[k][i][j]);
+                    }
+                }
+            }
+            z
+        });
+        let before = TapeScope::with_active(|t| t.ops.len());
+        let result = sinh_ou_sigma_zz(input[0], input[1], input[2], 0.0, length);
+        let active = a
+            .iter()
+            .flatten()
+            .chain(b.iter().flatten().flatten())
+            .any(|x| *x != 0.0);
+        assert_eq!(
+            TapeScope::with_active(|t| t.ops.len()) - before,
+            usize::from(active)
+        );
+        let tape = guard.stop().unwrap();
+        let (val, g, h) = tape.value_grad_and_hessian(&result, &roots);
+        let first = tape.gradient_from(result);
+        for i in 0..3 {
+            assert_eq!(first.gradient(roots[i]), g[i]);
+        }
+        Dual2 {
+            val,
+            d1: std::array::from_fn(|i| g[i]),
+            d2: std::array::from_fn(|i| std::array::from_fn(|j| h[i][j])),
+        }
+    }
+
+    fn closure_seeds(p: [f64; 3], mode: usize) -> ([[f64; 3]; 3], [[[f64; 3]; 3]; 3]) {
+        let mut a = [[0.0; 3]; 3];
+        let mut b = [[[0.0; 3]; 3]; 3];
+        if mode == 2 || mode == 3 {
+            if mode == 2 {
+                a = [[2.0, -0.75, 0.25], [0.5, -1.5, 0.25], [-0.25, 0.5, 1.25]];
+            }
+            b = std::array::from_fn(|k| {
+                std::array::from_fn(|i| {
+                    std::array::from_fn(|j| ((k + 1) * (i + 1) * (j + 1)) as f64 / 8.0)
+                })
+            });
+        } else {
+            for k in 0..3 {
+                let q = if p[k] == 0.0 { 1.0 } else { p[k] };
+                a[k][k] = q;
+                if mode == 5 {
+                    b[k][k][k] = q * 0.5;
+                }
+            }
+        }
+        (a, b)
+    }
+
+    fn check_composed_lanes(
+        p: [f64; 3],
+        length: f64,
+        a: [[f64; 3]; 3],
+        b: [[[f64; 3]; 3]; 3],
+        expected: [f64; 13],
+    ) {
+        relative_lane(sinh_ou_sigma_zz(p[0], p[1], p[2], 0.0, length), expected[0]);
+        let input: [Dual<3>; 3] = std::array::from_fn(|k| Dual { val: p[k], d: a[k] });
+        let first = sinh_ou_sigma_zz(input[0], input[1], input[2], 0.0, length);
+        for (v, r) in [first.val, first.d[0], first.d[1], first.d[2]]
+            .into_iter()
+            .zip(expected)
+        {
+            relative_lane(v, r);
+        }
+        for reverse in [false, true] {
+            let result = composed_jet(p, length, a, b, reverse);
+            for (v, r) in lanes(result).into_iter().zip(expected) {
+                relative_lane(v, r);
+            }
+            for i in 0..3 {
+                for j in 0..3 {
+                    assert_eq!(result.d2[i][j], result.d2[j][i]);
+                }
+            }
+        }
+    }
+
+    fn check_near_null_direction(
+        p: [f64; 3],
+        length: f64,
+        a0: [f64; 3],
+        expected: [f64; 2],
+        curvatures: &[([f64; 3], f64)],
+        errors: &mut Vec<String>,
+    ) {
+        let a = a0.map(|slope| [slope, 0.0, 0.0]);
+        let input: [Dual<3>; 3] = std::array::from_fn(|k| Dual { val: p[k], d: a[k] });
+        let first = sinh_ou_sigma_zz(input[0], input[1], input[2], 0.0, length);
+
+        // Independent zero-valued roots let the curvature cases share one
+        // primitive. Each three-root extraction fixes the other case at zero.
+        let count = curvatures.len();
+        let guard = TapeScope::guard_with_hessian();
+        let roots: Vec<_> =
+            TapeScope::with_active(|t| (0..count + 2).map(|_| t.input(0.0)).collect());
+        let mut z = roots[0];
+        for &root in &roots[1..count] {
+            z += root;
+        }
+        let before = TapeScope::with_active(|t| t.len());
+        for _ in 0..257 {
+            z = z + 0.0;
+        }
+        assert_eq!(TapeScope::with_active(|t| t.len()) - before, 257);
+        let input: [TapeVar; 3] = std::array::from_fn(|k| {
+            let mut input = TapeVar::from_f64(p[k]);
+            if a0[k] != 0.0 {
+                input += z * a0[k];
+            }
+            for (&root, (b0, _)) in roots.iter().zip(curvatures) {
+                if b0[k] != 0.0 {
+                    input += root * root * (0.5 * b0[k]);
+                }
+            }
+            input
+        });
+        TapeScope::set_mark();
+        let result = sinh_ou_sigma_zz(input[0], input[1], input[2], 0.0, length);
+        let mut tape = guard.stop().unwrap();
+        assert_eq!(tape.len() - tape.mark(), 1);
+        let (value, gradient, hessian) = tape.value_grad_and_hessian(&result, &roots);
+        let adjoints = tape.gradient_from(result);
+        let mut full = vec![0.0; tape.len()];
+        full[result.idx as usize] = 1.0;
+        tape.propagate_range(&mut full, tape.len(), 0);
+        let mut split = vec![0.0; tape.len()];
+        split[result.idx as usize] = 1.0;
+        tape.propagate_to_mark(&mut split);
+        tape.propagate_mark_to_start(&mut split);
+        tape.clear();
+        assert!(tape.is_empty());
+
+        for (case, &(b0, expected_hessian)) in curvatures.iter().enumerate() {
+            let b = b0.map(|curvature| [[curvature, 0.0, 0.0], [0.0; 3], [0.0; 3]]);
+            let input: [Dual2<3>; 3] = std::array::from_fn(|k| Dual2 {
+                val: p[k],
+                d1: a[k],
+                d2: b[k],
+            });
+            let second = sinh_ou_sigma_zz(input[0], input[1], input[2], 0.0, length);
+            for primal in [second.val, result.val, value] {
+                assert_eq!(primal.to_bits(), first.val.to_bits());
+            }
+            // Exercise every witness/path before failing on an unrepaired kernel.
+            let mut check = |backend: &str, lane: usize, actual: f64, expected: f64| {
+                let relative = ((actual - expected) / expected).abs();
+                let valid = if lane == 0 || expected == 0.0 {
+                    actual.to_bits() == expected.to_bits()
+                } else {
+                    relative < 1e-12
+                };
+                if !actual.is_finite() || !valid {
+                    errors.push(format!(
+                        "p={p:?}, L={length}, B00={b0:?}: {backend} lane {lane}: {actual:.17e} vs {expected:.17e}, relative error {relative:.12e}",
+                    ));
+                }
+            };
+            check("Dual", 0, first.val, expected[0]);
+            let columns = [case, count, count + 1];
+            for (i, k) in columns.into_iter().enumerate() {
+                for (backend, actual) in [
+                    ("Dual", first.d[i]),
+                    ("Dual2", second.d1[i]),
+                    ("value_grad_and_hessian", gradient[k]),
+                    ("gradient_from", adjoints.gradient(roots[k])),
+                    ("propagate_range", full[roots[k].idx as usize]),
+                    ("split checkpoint", split[roots[k].idx as usize]),
+                ] {
+                    assert_eq!(actual.to_bits(), gradient[k].to_bits(), "{backend}");
+                    check(
+                        backend,
+                        1 + i,
+                        actual,
+                        if i == 0 { expected[1] } else { 0.0 },
+                    );
+                }
+                for (j, l) in columns.into_iter().enumerate() {
+                    for (backend, actual) in [
+                        ("Dual2", second.d2[i][j]),
+                        ("value_grad_and_hessian", hessian[k][l]),
+                    ] {
+                        check(
+                            backend,
+                            4 + 3 * i + j,
+                            actual,
+                            if i == 0 && j == 0 {
+                                expected_hessian
+                            } else {
+                                0.0
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sinh_ou_near_null_composed_directional_gradients() {
+        // Original double-integral jets: mpmath at 180 digits, exact Fraction
+        // binary64 inputs/seeds, independent GL48/GL64 agreement below 1e-50.
+        // a10 rounds -V_alpha/V_sigma; only J0 and H00 are nonzero.
+        let mut errors = Vec::new();
+        for (p, a10, b00, expected) in [
+            // E2: c > 0.5, x < 2; the original 56-bit cancellation witness.
+            (
+                [1.9999999999999998, 1.0, 1.4273453403880745],
+                0.23853026140338277,
+                0.0,
+                [
+                    0.14631432848386014,
+                    -1.0464026984546772e-18,
+                    -0.0020881716994190025,
+                ],
+            ),
+            // E9: c < 0.5, retained_smile, x < 2.
+            (
+                [1.9999999999999998, 1.0, 1.4273453403880745_f64.next_down()],
+                0.23853026140338277,
+                0.0,
+                [
+                    0.1463143284838601,
+                    -2.8877882992026276e-18,
+                    -0.0020881716994190025,
+                ],
+            ),
+            // E2: c > 0.5, x > 2.
+            (
+                [2.0_f64.next_up(), 1.0, 1.4273453403880747],
+                0.23853026140338274,
+                0.0,
+                [
+                    0.14631432848386008,
+                    1.7750489964698187e-18,
+                    -0.002088171699419001,
+                ],
+            ),
+            // Stationary: x > 54, c_inf >= 0.5, B[0][0][0] = 0.5.
+            (
+                [60.0, 10.0, 1.2],
+                0.12016821484378681,
+                0.5,
+                [
+                    0.08964990442598697,
+                    -1.5911455126909312e-19,
+                    -0.0023400563606608966,
+                ],
+            ),
+        ] {
+            let expected: [f64; 3] = expected;
+            let scalar = sinh_ou_sigma_zz(p[0], p[1], p[2], 0.0, 1.0);
+            assert_eq!(scalar.to_bits(), expected[0].to_bits());
+            check_near_null_direction(
+                p,
+                1.0,
+                [1.0, a10, 0.0],
+                [expected[0], expected[1]],
+                &[([b00, 0.0, 0.0], expected[2])],
+                &mut errors,
+            );
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+
+    #[test]
+    fn sinh_ou_near_null_half_alpha_and_long_horizon_composed_gradients() {
+        // Original double-integral exponential series, analytically differentiated
+        // at 180 mpmath digits with Fraction-exact binary64 inputs and seeds.
+        // References: V, J0, straight H00, curved H00; only column zero is seeded.
+        let mut errors = Vec::new();
+        for (p, a0, [value, gradient, straight_hessian, curved_hessian]) in [
+            // A: E2, c > 0.5; 57.86-bit cancellation.
+            (
+                [0.5000000000000008, 1.0, 0.8893752601881076],
+                [1.0, 0.0, 1.1424710443045472],
+                [
+                    0.3311789762159602,
+                    -1.158760754278322e-18,
+                    0.1238501016507394,
+                    -0.07340707370801033,
+                ],
+            ),
+            // B: E9, c < 0.5; 57.51-bit cancellation.
+            (
+                [0.500000000000002, 1.0, 0.889375260188106],
+                [1.0, 0.3368550537018126, 0.0],
+                [
+                    0.3311789762159594,
+                    1.4742982894821723e-18,
+                    -0.030900199744351816,
+                    -0.22815737510310088,
+                ],
+            ),
+            // C: E9; largest relative error in the half-alpha witnesses.
+            (
+                [0.500000000000002, 1.0, 0.8893752601881072],
+                [1.0, 0.0, 1.1424710443045478],
+                [
+                    0.3311789762159597,
+                    -5.535465248956689e-19,
+                    0.1238501016507396,
+                    -0.07340707370800975,
+                ],
+            ),
+            // D: E2; largest ULP error in the half-alpha witnesses.
+            (
+                [0.5000000000000008, 1.0, 0.889375260188108],
+                [1.0, 0.0, 1.142471044304547],
+                [
+                    0.33117897621596026,
+                    -7.266104544851825e-19,
+                    0.12385010165073926,
+                    -0.07340707370801054,
+                ],
+            ),
+        ] {
+            check_near_null_direction(
+                p,
+                1.0,
+                a0,
+                [value, gradient],
+                &[
+                    ([0.0; 3], straight_hessian),
+                    ([0.5, -0.125, 0.25], curved_hessian),
+                ],
+                &mut errors,
+            );
+        }
+        // E2, c > 0.5, x = alpha L > 2, 1/alpha ~ 4; 55.05-bit cancellation.
+        // The binary64 sigma seed rounds the independent oracle's -V_alpha/V_sigma.
+        check_near_null_direction(
+            [0.2500000000000004, 0.5, 1.0033860946347153],
+            10.0,
+            [1.0, 1.0733757213301054, 0.0],
+            [28.98071036039594, 4.841480651854202e-15],
+            &[([0.5, -0.125, 0.25], -117.15042592795007)],
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+
+    #[test]
+    fn sinh_ou_composed_subnormal_relative_curvature() {
+        let p = [1.0, 1e-310, 0.0];
+        for mode in [4, 5] {
+            let (a, b) = closure_seeds(p, mode);
+            let (aa, ss) = if mode == 4 {
+                (6e-313, 2e-313)
+            } else {
+                (5e-313, 3e-313)
+            };
+            check_composed_lanes(
+                p,
+                1e307,
+                a,
+                b,
+                [
+                    1e-313, -2e-313, 2e-313, 0.0, aa, -4e-313, 0.0, -4e-313, ss, 0.0, 0.0, 0.0, 0.0,
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn sinh_ou_composed_large_alpha_relative_curvature() {
+        let p = [1e300, 1e150, 0.0];
+        for mode in [4, 5] {
+            let (a, b) = closure_seeds(p, mode);
+            let (aa, ss) = if mode == 4 {
+                (6e-300, 2e-300)
+            } else {
+                (5e-300, 3e-300)
+            };
+            check_composed_lanes(
+                p,
+                1.0,
+                a,
+                b,
+                [
+                    1e-300, -2e-300, 2e-300, 0.0, aa, -4e-300, 0.0, -4e-300, ss, 0.0, 0.0, 0.0,
+                    1e-300,
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn sinh_ou_composed_short_interval_mixed_symmetry() {
+        let p = [0.0, 1e150, 0.0];
+        for mode in [4, 5] {
+            let (a, b) = closure_seeds(p, mode);
+            let (aa, ss) = if mode == 4 {
+                (0.0, 6.666666666666667e-151)
+            } else {
+                (-1.25e-301, 1e-150)
+            };
+            check_composed_lanes(
+                p,
+                1e-150,
+                a,
+                b,
+                [
+                    3.3333333333333334e-151,
+                    -2.5e-301,
+                    6.666666666666667e-151,
+                    0.0,
+                    aa,
+                    -5e-301,
+                    0.0,
+                    -5e-301,
+                    ss,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.41666666666666663,
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn sinh_ou_composed_curvature_only_subnormal_rounding() {
+        let tiny = f64::from_bits(1);
+        let p = [0.0, tiny, 0.0];
+        let (a, b) = closure_seeds(p, 3);
+        // H11 = (2/3)*min_subnormal, rounded only after seed composition.
+        check_composed_lanes(
+            p,
+            1.0,
+            a,
+            b,
+            [
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, tiny, tiny, 0.0, tiny, tiny,
+            ],
+        );
+    }
+
+    fn dense_stationary_residual(gamma: f64, direction: Option<[f64; 3]>, reverse: bool) {
+        // Analytic stationary/endpoint jets composed at 800 decimal digits.
+        let p = [1e150, 1e150, gamma];
+        let gradient = if gamma == 0.0 {
+            3.75e-301
+        } else {
+            gamma.signum() * 6.175820573015582e-174
+        };
+        let expected = [
+            1.0,
+            -3e-150,
+            -1.5e-150,
+            gradient,
+            6.25e148,
+            -1.25e149,
+            -3.125e149,
+            -1.25e149,
+            2.5e149,
+            6.25e149,
+            -3.125e149,
+            6.25e149,
+            1.5624999999999999e150,
+        ];
+        let (a, b) = closure_seeds(p, 2);
+        if let Some(v) = direction {
+            // Six exact directional contractions recover the full symmetric
+            // Hessian, without one long three-root reverse sweep per test.
+            let mut slopes = [[0.0; 3]; 3];
+            let mut curvatures = [[[0.0; 3]; 3]; 3];
+            let mut grad = 0.0;
+            let mut hess = 0.0;
+            for i in 0..3 {
+                grad += v[i] * expected[1 + i];
+                for j in 0..3 {
+                    hess += v[i] * v[j] * expected[4 + 3 * i + j];
+                }
+                for k in 0..3 {
+                    slopes[k][0] += a[k][i] * v[i];
+                    for j in 0..3 {
+                        curvatures[k][0][0] += b[k][i][j] * v[i] * v[j];
+                    }
+                }
+            }
+            if !reverse {
+                let first: [Dual<3>; 3] = std::array::from_fn(|k| Dual {
+                    val: p[k],
+                    d: slopes[k],
+                });
+                let first = sinh_ou_sigma_zz(first[0], first[1], first[2], 0.0, 1.0);
+                relative_lane(first.d[0], grad);
+                assert_eq!(first.val, sinh_ou_sigma_zz(p[0], p[1], p[2], 0.0, 1.0));
+            }
+            let result = composed_jet(p, 1.0, slopes, curvatures, reverse);
+            relative_lane(result.val, expected[0]);
+            relative_lane(result.d1[0], grad);
+            relative_lane(result.d2[0][0], hess);
+        } else {
+            check_composed_lanes(p, 1.0, a, b, expected);
+        }
+    }
+
+    macro_rules! dense_stationary_tests {
+        ($($name:ident: ($sign:expr, $direction:expr, $reverse:expr)),+ $(,)?) => {
+            $(#[test] fn $name() { let sign = $sign; dense_stationary_residual(sign * f64::from_bits(1), $direction, $reverse); })+
+        };
+    }
+    dense_stationary_tests! {
+        sinh_ou_dense_stationary_zero: (0.0, None, false),
+        sinh_ou_dense_stationary_positive_h00_dual: (1.0, Some([1.0, 0.0, 0.0]), false),
+        sinh_ou_dense_stationary_positive_h11_dual: (1.0, Some([0.0, 1.0, 0.0]), false),
+        sinh_ou_dense_stationary_positive_h22_dual: (1.0, Some([0.0, 0.0, 1.0]), false),
+        sinh_ou_dense_stationary_positive_h01_dual: (1.0, Some([1.0, 1.0, 0.0]), false),
+        sinh_ou_dense_stationary_positive_h02_dual: (1.0, Some([1.0, 0.0, 1.0]), false),
+        sinh_ou_dense_stationary_positive_h12_dual: (1.0, Some([0.0, 1.0, 1.0]), false),
+        sinh_ou_dense_stationary_positive_h00_tape: (1.0, Some([1.0, 0.0, 0.0]), true),
+        sinh_ou_dense_stationary_positive_h11_tape: (1.0, Some([0.0, 1.0, 0.0]), true),
+        sinh_ou_dense_stationary_positive_h22_tape: (1.0, Some([0.0, 0.0, 1.0]), true),
+        sinh_ou_dense_stationary_positive_h01_tape: (1.0, Some([1.0, 1.0, 0.0]), true),
+        sinh_ou_dense_stationary_positive_h02_tape: (1.0, Some([1.0, 0.0, 1.0]), true),
+        sinh_ou_dense_stationary_positive_h12_tape: (1.0, Some([0.0, 1.0, 1.0]), true),
+        sinh_ou_dense_stationary_negative_h00_dual: (-1.0, Some([1.0, 0.0, 0.0]), false),
+        sinh_ou_dense_stationary_negative_h11_dual: (-1.0, Some([0.0, 1.0, 0.0]), false),
+        sinh_ou_dense_stationary_negative_h22_dual: (-1.0, Some([0.0, 0.0, 1.0]), false),
+        sinh_ou_dense_stationary_negative_h01_dual: (-1.0, Some([1.0, 1.0, 0.0]), false),
+        sinh_ou_dense_stationary_negative_h02_dual: (-1.0, Some([1.0, 0.0, 1.0]), false),
+        sinh_ou_dense_stationary_negative_h12_dual: (-1.0, Some([0.0, 1.0, 1.0]), false),
+        sinh_ou_dense_stationary_negative_h00_tape: (-1.0, Some([1.0, 0.0, 0.0]), true),
+        sinh_ou_dense_stationary_negative_h11_tape: (-1.0, Some([0.0, 1.0, 0.0]), true),
+        sinh_ou_dense_stationary_negative_h22_tape: (-1.0, Some([0.0, 0.0, 1.0]), true),
+        sinh_ou_dense_stationary_negative_h01_tape: (-1.0, Some([1.0, 1.0, 0.0]), true),
+        sinh_ou_dense_stationary_negative_h02_tape: (-1.0, Some([1.0, 0.0, 1.0]), true),
+        sinh_ou_dense_stationary_negative_h12_tape: (-1.0, Some([0.0, 1.0, 1.0]), true),
+    }
+
+    #[test]
+    fn sinh_ou_stationary_homogeneous_second_order() {
+        // Along alpha == sigma the stationary term is exactly constant;
+        // the surviving derivatives come solely from -3/(2*alpha).
+        check_composed_lanes(
+            [1e100, 1e100, 0.0],
+            1.0,
+            [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0; 3]],
+            [[[0.0; 3]; 3]; 3],
+            [
+                1.0, 1.5e-200, 0.0, 0.0, -3e-300, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+        );
+    }
+
+    #[test]
+    fn sinh_ou_tiny_alpha_halfway_rounding() {
+        let tiny = f64::from_bits(1);
+        // Exact rational Taylor coefficients decide the side of each midpoint.
+        for (p, mode, expected) in [
+            (
+                [-1e-32, (3.0 * tiny), 0.0],
+                2,
+                [
+                    0.0,
+                    tiny,
+                    -(3.0 * tiny),
+                    tiny,
+                    0.16666666666666666,
+                    -0.5,
+                    0.08333333333333333,
+                    -0.5,
+                    1.5,
+                    -0.25,
+                    0.08333333333333333,
+                    -0.25,
+                    0.041666666666666664,
+                ],
+            ),
+            (
+                [-1e-40, tiny, 0.0],
+                3,
+                [
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    tiny,
+                    0.0,
+                    tiny,
+                    tiny,
+                    tiny,
+                    tiny,
+                    (2.0 * tiny),
+                ],
+            ),
+            (
+                [-tiny, tiny, 0.0],
+                1,
+                [
+                    0.0,
+                    -0.0,
+                    tiny,
+                    0.0,
+                    0.0,
+                    -tiny,
+                    0.0,
+                    -tiny,
+                    0.6666666666666666,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+            ),
+            (
+                [0.0, -tiny, 0.0],
+                3,
+                [
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    -0.0,
+                    -0.0,
+                    -tiny,
+                    -0.0,
+                    -tiny,
+                    -tiny,
+                    -tiny,
+                    -tiny,
+                    -(2.0 * tiny),
+                ],
+            ),
+            (
+                [0.0, tiny, 0.0],
+                3,
+                [
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, tiny, tiny, 0.0, tiny, tiny,
+                ],
+            ),
+        ] {
+            let (mut a, b) = closure_seeds(p, mode);
+            if mode == 1 {
+                a = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            }
+            check_composed_lanes(p, 1.0, a, b, expected);
+            for reverse in [false, true] {
+                assert_eq!(lanes(composed_jet(p, 1.0, a, b, reverse)), expected);
+            }
+            let input: [Dual<3>; 3] = std::array::from_fn(|k| Dual { val: p[k], d: a[k] });
+            let first = sinh_ou_sigma_zz(input[0], input[1], input[2], 0.0, 1.0);
+            assert_eq!(first.d, [expected[1], expected[2], expected[3]]);
+        }
+    }
+
+    fn within_ulps(actual: f64, expected: f64, tolerance: u64) {
+        assert!(actual.is_finite() && expected.is_finite());
+        assert_eq!(actual.is_sign_negative(), expected.is_sign_negative());
+        assert!(
+            actual.to_bits().abs_diff(expected.to_bits()) <= tolerance,
+            "{actual:.17e} != {expected:.17e} ({tolerance} ULP)"
+        );
+    }
+
+    #[test]
+    fn sinh_ou_stationary_curved_seed_transients() {
+        // q=1+z+z² cancels both 1 and -3/(2*x*q), leaving only the
+        // finite-interval transient: 2*(sigma/alpha)²*x*(e^-x-e^-2x).
+        for (alpha, sigma, hessian) in [
+            (100.0, 100.0, 7.440151952041672e-42),
+            (100.0, 300.0, 6.696136756837505e-41),
+            (80.0, 80.0, 2.8877622205526643e-33),
+            (81.0, 81.0, 1.075627706332079e-33),
+            (200.0, 200.0, 5.53558610694695e-85),
+            (700.0, 700.0, 1.380_354_716_126_368e-301),
+        ] {
+            let p = [alpha, sigma, 0.0];
+            let a = [[alpha, 0.0, 0.0], [sigma, 0.0, 0.0], [0.0; 3]];
+            let mut b = [[[0.0; 3]; 3]; 3];
+            b[0][0][0] = 2.0 * alpha;
+            b[1][0][0] = 2.0 * sigma;
+            let input: [Dual<3>; 3] = std::array::from_fn(|k| Dual { val: p[k], d: a[k] });
+            let first = sinh_ou_sigma_zz(input[0], input[1], input[2], 0.0, 1.0);
+            let gradient = (sigma / alpha).powi(2) * (1.5 / alpha);
+            within_ulps(first.d[0], gradient, 2);
+            assert_eq!(first.val, sinh_ou_sigma_zz(alpha, sigma, 0.0, 0.0, 1.0));
+            for reverse in [false, true] {
+                let result = composed_jet(p, 1.0, a, b, reverse);
+                assert_eq!(result.val, first.val);
+                assert_eq!(result.d1, first.d);
+                within_ulps(result.d2[0][0], hessian, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn sinh_ou_stationary_bulk_endpoint_cancellation() {
+        // This curvature-only seed cancels the bulk against the endpoint,
+        // rather than annihilating each monomial separately.
+        for (alpha, expected) in [
+            (100.0, -2.9611804769125854e-41),
+            (700.0, -5.517474993887968e-301),
+        ] {
+            let mut b = [[[0.0; 3]; 3]; 3];
+            b[0][0][0] = 2.0 * alpha * (2.0 * alpha - 3.0);
+            b[1][0][0] = alpha * (4.0 * alpha - 9.0);
+            for reverse in [false, true] {
+                let result = composed_jet([alpha, alpha, 0.0], 1.0, [[0.0; 3]; 3], b, reverse);
+                within_ulps(result.d2[0][0], expected, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn sinh_ou_stationary_wide_transient_seed() {
+        // exp(-1000) underflows before composition, but its curvature does not.
+        let slope = 1000.0 * 2.0_f64.powi(300);
+        let a = [[slope, 0.0, 0.0], [slope, 0.0, 0.0], [0.0; 3]];
+        let mut b = [[[0.0; 3]; 3]; 3];
+        b[0][0][0] = 2000.0 * 2.0_f64.powi(600);
+        b[1][0][0] = b[0][0][0];
+        for reverse in [false, true] {
+            let result = composed_jet([1000.0, 1000.0, 0.0], 1.0, a, b, reverse);
+            within_ulps(result.d2[0][0], 4.212554094476294e-251, 2);
+        }
+    }
+
+    #[test]
+    fn sinh_ou_stationary_curved_seed_handoffs() {
+        for center in [2.0_f64, 80.0] {
+            let mut results = Vec::new();
+            for x in [center.next_down(), center, center.next_up()] {
+                let p = [x, x, 0.0];
+                let a = [[x, 0.0, 0.0], [x, 0.0, 0.0], [0.0; 3]];
+                let mut b = [[[0.0; 3]; 3]; 3];
+                b[0][0][0] = 2.0 * x;
+                b[1][0][0] = 2.0 * x;
+                for reverse in [false, true] {
+                    let result = composed_jet(p, 1.0, a, b, reverse);
+                    within_ulps(
+                        result.d2[0][0],
+                        2.0 * x * ((-x).exp() - (-2.0 * x).exp()),
+                        2,
+                    );
+                    results.push(result);
+                }
+            }
+            assert!(jet_error(results[0], results[4]) < 1e-14);
+            assert!(jet_error(results[1], results[5]) < 1e-14);
+        }
+    }
+
+    fn sixth_smile_cancellation(exponent: i32, hessian: f64) {
+        let gamma = 2.0_f64.powi(exponent);
+        let a = [[0.0; 3], [271.0, 0.0, 0.0], [0.0; 3]];
+        let mut b = [[[0.0; 3]; 3]; 3];
+        b[0][0][0] = 11056800.0;
+        b[1][0][0] = 4072859.0;
+        b[2][0][0] = -183196.0 * gamma;
+        // Exact Fraction contraction: n=0,1,2 vanish, then
+        // H=(2883169/840)*gamma^6+(2556343/1120)*gamma^8+... .
+        for reverse in [false, true] {
+            let result = composed_jet([0.0, 1.0, gamma], 1.0, a, b, reverse);
+            within_ulps(result.d2[0][0], hessian, 2);
+        }
+    }
+
+    macro_rules! sixth_smile_tests {
+        ($($name:ident: ($exponent:expr, $hessian:expr)),+ $(,)?) => {
+            $(#[test] fn $name() { sixth_smile_cancellation($exponent, $hessian); })+
+        };
+    }
+    sixth_smile_tests! {
+        sinh_ou_sixth_smile_minus_32: (-32, 5.468039538485525e-55),
+        sinh_ou_sixth_smile_minus_30: (-30, 2.239708994963671e-51),
+        sinh_ou_sixth_smile_minus_34: (-34, 1.3349705904505677e-58),
+        sinh_ou_sixth_smile_minus_35: (-35, 2.085_891_547_579_012e-60),
+        sinh_ou_sixth_smile_minus_40: (-40, 1.9426378864599504e-69),
+        sinh_ou_sixth_smile_minus_80: (-80, 1.0994940791344697e-141),
+        sinh_ou_sixth_smile_minus_160: (-160, 3.522_045_614_542_452e-286),
+    }
+
+    fn mixed_smile_cancellation(p: [f64; 3], a: [[f64; 3]; 3], mixed: [f64; 3], expected: f64) {
+        let mut b = [[[0.0; 3]; 3]; 3];
+        for k in 0..3 {
+            b[k][0][1] = mixed[k];
+            b[k][1][0] = mixed[k];
+        }
+        let input: [Dual<3>; 3] = std::array::from_fn(|k| Dual { val: p[k], d: a[k] });
+        let first = sinh_ou_sigma_zz(input[0], input[1], input[2], 0.0, 1.0);
+        assert_eq!(first.val, sinh_ou_sigma_zz(p[0], p[1], p[2], 0.0, 1.0));
+        for reverse in [false, true] {
+            let result = composed_jet(p, 1.0, a, b, reverse);
+            assert_eq!(result.val, first.val);
+            assert_eq!(result.d1, first.d);
+            assert_eq!(result.d2[0][1], result.d2[1][0]);
+            relative_lane(result.d2[0][1], expected);
+        }
+    }
+
+    fn eighth_smile_cancellation(alpha: f64, gamma: f64, expected: [f64; 4], backend: usize) {
+        // Exact Fraction contraction annihilates n=0..3 at alpha=0.
+        // Decimal-gamma targets include rounding of the actual seed products.
+        let p = [alpha, 1.0, gamma];
+        let a = [
+            [2.0, 218400.0, 0.0],
+            [2.0, 857067.0, 0.0],
+            [-gamma, -613518.0 * gamma, 0.0],
+        ];
+        if backend == 0 {
+            let input: [Dual<3>; 3] = std::array::from_fn(|k| Dual { val: p[k], d: a[k] });
+            let first = sinh_ou_sigma_zz(input[0], input[1], input[2], 0.0, 1.0);
+            assert_eq!(first.val, sinh_ou_sigma_zz(alpha, 1.0, gamma, 0.0, 1.0));
+            for (actual, target) in [first.val, first.d[0], first.d[1]]
+                .into_iter()
+                .zip(expected)
+            {
+                within_ulps(actual, target, 1);
+            }
+        } else {
+            let mut b = [[[0.0; 3]; 3]; 3];
+            for (k, c) in [676836.0, 0.0, 1697302.0 * gamma].into_iter().enumerate() {
+                b[k][0][1] = c;
+                b[k][1][0] = c;
+            }
+            let result = composed_jet(p, 1.0, a, b, backend == 2);
+            for (actual, target) in [result.val, result.d1[0], result.d1[1], result.d2[0][1]]
+                .into_iter()
+                .zip(expected)
+            {
+                within_ulps(actual, target, 1);
+            }
+            assert_eq!(result.d2[0][1], result.d2[1][0]);
+        }
+    }
+    macro_rules! eighth_smile_tests {
+        ($($first:ident, $second:ident, $reverse:ident: ($alpha:expr, $gamma:expr, $expected:expr)),+ $(,)?) => {
+            $(
+                #[test] fn $first() { eighth_smile_cancellation($alpha, $gamma, $expected, 0); }
+                #[test] fn $second() { eighth_smile_cancellation($alpha, $gamma, $expected, 1); }
+                #[test] fn $reverse() { eighth_smile_cancellation($alpha, $gamma, $expected, 2); }
+            )+
+        };
+    }
+    eighth_smile_tests! {
+        sinh_ou_eighth_smile_40_zero_first, sinh_ou_eighth_smile_40_zero_second, sinh_ou_eighth_smile_40_zero_reverse: (0.0, 2.0_f64.powi(-40), [0.3333333333333333, 0.8333333333333334, 516778.0, -4.712608859178557e-96]),
+        sinh_ou_eighth_smile_40_positive_first, sinh_ou_eighth_smile_40_positive_second, sinh_ou_eighth_smile_40_positive_reverse: (2.0_f64.powi(-1000), 2.0_f64.powi(-40), [0.3333333333333333, 0.8333333333333334, 516778.0, -4.712608859178557e-96]),
+        sinh_ou_eighth_smile_40_negative_first, sinh_ou_eighth_smile_40_negative_second, sinh_ou_eighth_smile_40_negative_reverse: (-2.0_f64.powi(-1000), 2.0_f64.powi(-40), [0.3333333333333333, 0.8333333333333334, 516778.0, -4.712608859178557e-96]),
+        sinh_ou_eighth_smile_34_zero_first, sinh_ou_eighth_smile_34_zero_second, sinh_ou_eighth_smile_34_zero_reverse: (0.0, 2.0_f64.powi(-34), [0.3333333333333333, 0.8333333333333334, 516778.0, -1.3264814688837156e-81]),
+        sinh_ou_eighth_smile_34_positive_first, sinh_ou_eighth_smile_34_positive_second, sinh_ou_eighth_smile_34_positive_reverse: (2.0_f64.powi(-1000), 2.0_f64.powi(-34), [0.3333333333333333, 0.8333333333333334, 516778.0, -1.3264814688837156e-81]),
+        sinh_ou_eighth_smile_34_negative_first, sinh_ou_eighth_smile_34_negative_second, sinh_ou_eighth_smile_34_negative_reverse: (-2.0_f64.powi(-1000), 2.0_f64.powi(-34), [0.3333333333333333, 0.8333333333333334, 516778.0, -1.3264814688837156e-81]),
+        sinh_ou_eighth_smile_32_zero_first, sinh_ou_eighth_smile_32_zero_second, sinh_ou_eighth_smile_32_zero_reverse: (0.0, 2.0_f64.powi(-32), [0.3333333333333333, 0.8333333333333334, 516778.0, -8.693228954476318e-77]),
+        sinh_ou_eighth_smile_32_positive_first, sinh_ou_eighth_smile_32_positive_second, sinh_ou_eighth_smile_32_positive_reverse: (2.0_f64.powi(-1000), 2.0_f64.powi(-32), [0.3333333333333333, 0.8333333333333334, 516778.0, -8.693228954476318e-77]),
+        sinh_ou_eighth_smile_32_negative_first, sinh_ou_eighth_smile_32_negative_second, sinh_ou_eighth_smile_32_negative_reverse: (-2.0_f64.powi(-1000), 2.0_f64.powi(-32), [0.3333333333333333, 0.8333333333333334, 516778.0, -8.693228954476318e-77]),
+        sinh_ou_eighth_smile_30_zero_first, sinh_ou_eighth_smile_30_zero_second, sinh_ou_eighth_smile_30_zero_reverse: (0.0, 2.0_f64.powi(-30), [0.3333333333333333, 0.8333333333333334, 516778.0, -5.6971945276056e-72]),
+        sinh_ou_eighth_smile_30_positive_first, sinh_ou_eighth_smile_30_positive_second, sinh_ou_eighth_smile_30_positive_reverse: (2.0_f64.powi(-1000), 2.0_f64.powi(-30), [0.3333333333333333, 0.8333333333333334, 516778.0, -5.6971945276056e-72]),
+        sinh_ou_eighth_smile_30_negative_first, sinh_ou_eighth_smile_30_negative_second, sinh_ou_eighth_smile_30_negative_reverse: (-2.0_f64.powi(-1000), 2.0_f64.powi(-30), [0.3333333333333333, 0.8333333333333334, 516778.0, -5.6971945276056e-72]),
+        sinh_ou_eighth_smile_003_zero_first, sinh_ou_eighth_smile_003_zero_second, sinh_ou_eighth_smile_003_zero_reverse: (0.0, 0.003, [0.3333352083390708, 0.8333388833523458, 516781.5048824882, -4.3876568321321074e-16]),
+        sinh_ou_eighth_smile_003_positive_first, sinh_ou_eighth_smile_003_positive_second, sinh_ou_eighth_smile_003_positive_reverse: (2.0_f64.powi(-1000), 0.003, [0.3333352083390708, 0.8333388833523458, 516781.5048824882, -4.3876568321321074e-16]),
+        sinh_ou_eighth_smile_003_negative_first, sinh_ou_eighth_smile_003_negative_second, sinh_ou_eighth_smile_003_negative_reverse: (-2.0_f64.powi(-1000), 0.003, [0.3333352083390708, 0.8333388833523458, 516781.5048824882, -4.3876568321321074e-16]),
+        sinh_ou_eighth_smile_03_zero_first, sinh_ou_eighth_smile_03_zero_second, sinh_ou_eighth_smile_03_zero_reverse: (0.0, 0.03, [0.33352089072073854, 0.8338885235029637, 517128.6119125033, -6.690619491626928e-12]),
+        sinh_ou_eighth_smile_03_positive_first, sinh_ou_eighth_smile_03_positive_second, sinh_ou_eighth_smile_03_positive_reverse: (2.0_f64.powi(-1000), 0.03, [0.33352089072073854, 0.8338885235029637, 517128.6119125033, -6.690619491626928e-12]),
+        sinh_ou_eighth_smile_03_negative_first, sinh_ou_eighth_smile_03_negative_second, sinh_ou_eighth_smile_03_negative_reverse: (-2.0_f64.powi(-1000), 0.03, [0.33352089072073854, 0.8338885235029637, 517128.6119125033, -6.690619491626928e-12]),
+    }
+
+    fn rounded_five_smile(case: usize, gamma: f64, gamma_curvature: f64, expected: f64) {
+        // 180-digit null-space factorization, rounded once to binary64.
+        // These are not exact five-order annihilators: the oracle retains
+        // the residual lower orders of the actual rounded A/B coefficients.
+        let (alpha, a, mixed) = [
+            (
+                0.0,
+                [
+                    [1.0, 0.21964244101130048, 0.0],
+                    [0.7098723299313682, 0.11471879076637283, 0.0],
+                    [0.0, 0.0, 0.0],
+                ],
+                [0.9970591807061249, 0.4185643047117658, gamma_curvature],
+            ),
+            (
+                0.5,
+                [
+                    [1.0, 0.2839525736769144, 0.0],
+                    [0.5222836809662874, 0.12572828342014636, 0.0],
+                    [0.0, 0.0, 0.0],
+                ],
+                [1.1615104608048032, 0.4343341693337533, gamma_curvature],
+            ),
+            (
+                1.0,
+                [
+                    [1.0, 0.3967494526796949, 0.0],
+                    [0.3899211001079054, 0.14499707293330535, 0.0],
+                    [0.0, 0.0, 0.0],
+                ],
+                [1.3271647204326997, 0.4434625818094194, gamma_curvature],
+            ),
+        ][case];
+        mixed_smile_cancellation([alpha, 1.0, gamma], a, mixed, expected);
+    }
+    macro_rules! rounded_five_smile_tests {
+        ($($name:ident: ($case:expr, $gamma:expr, $curvature:expr, $expected:expr)),+ $(,)?) => {
+            $(#[test] fn $name() { rounded_five_smile($case, $gamma, $curvature, $expected); })+
+        };
+    }
+    rounded_five_smile_tests! {
+        sinh_ou_rounded_five_0_40: (0, 2.0_f64.powi(-40), -4.1308962763957804e-14, 7.81787685404507e-18),
+        sinh_ou_rounded_five_0_32: (0, 2.0_f64.powi(-32), -1.0575094467573198e-11, 7.81787685404507e-18),
+        sinh_ou_rounded_five_0_003: (0, 0.003, -0.00013625905467101225, 7.817980381523012e-18),
+        sinh_ou_rounded_five_0_03: (0, 0.03, -0.0013625905467101224, 7.828639451552485e-18),
+        sinh_ou_rounded_five_1_40: (1, 2.0_f64.powi(-40), -6.394285588261878e-14, -6.094931524437468e-18),
+        sinh_ou_rounded_five_1_32: (1, 2.0_f64.powi(-32), -1.6369371105950407e-11, -6.094931524437468e-18),
+        sinh_ou_rounded_five_1_003: (1, 0.003, -0.00021091774066843308, -6.094983949275283e-18),
+        sinh_ou_rounded_five_1_03: (1, 0.03, -0.0021091774066843306, -6.099588242643805e-18),
+        sinh_ou_rounded_five_2_40: (2, 2.0_f64.powi(-40), -8.5567595627509e-14, 1.1706797222616483e-17),
+        sinh_ou_rounded_five_2_32: (2, 2.0_f64.powi(-32), -2.1905304480642305e-11, 1.1706797222616483e-17),
+        sinh_ou_rounded_five_2_003: (2, 0.003, -0.0002822476990598429, 1.1706863159855761e-17),
+        sinh_ou_rounded_five_2_03: (2, 0.03, -0.002822476990598429, 1.1713570659460795e-17),
+    }
+
+    #[test]
+    fn sinh_ou_exact_dyadic_subnormal_primal() {
+        // sigma² L³/3 = 3*2^-1075 is an exact midpoint; ties-to-even gives 2.
+        let p = [0.0, 3.0 * 2.0_f64.powi(-500), 0.0];
+        let length = 2.0_f64.powi(-25);
+        assert_eq!(sinh_ou_sigma_zz(p[0], p[1], p[2], 0.0, length).to_bits(), 2);
+        for result in [forward_jet(p, length), reverse_jet(p, length)] {
+            assert_eq!(result.val.to_bits(), 2);
+        }
+    }
+
+    #[test]
+    fn sinh_ou_sixth_smile_large_upstream_seed() {
+        let gamma = 2.0_f64.powi(-300);
+        let k = 2.0_f64.powi(400);
+        let a = [[0.0; 3], [271.0 * k, 0.0, 0.0], [0.0; 3]];
+        let mut b = [[[0.0; 3]; 3]; 3];
+        b[0][0][0] = 11056800.0 * k * k;
+        b[1][0][0] = 4072859.0 * k * k;
+        b[2][0][0] = -183196.0 * gamma * k * k;
+        // Exact cancellation must include the rational expansion's tail:
+        // the finite surviving H is (2883169/840)*2^-1000 + O(2^-1600).
+        for reverse in [false, true] {
+            let result = composed_jet([0.0, 1.0, gamma], 1.0, a, b, reverse);
+            within_ulps(result.d2[0][0], 3.203281825828937e-298, 2);
+        }
+    }
+
+    #[test]
+    fn sinh_ou_eighth_smile_mixed_cancellation() {
+        for exponent in [-40, -120] {
+            let gamma = 2.0_f64.powi(exponent);
+            let a = [[0.0, 21278.0, 0.0], [0.0, 10379.0, 0.0], [gamma, 0.0, 0.0]];
+            let mut b = [[[0.0; 3]; 3]; 3];
+            for (k, c) in [244144.0, 91554.0, -6732.0 * gamma].into_iter().enumerate() {
+                b[k][0][1] = c;
+                b[k][1][0] = c;
+            }
+            // Exact coefficient: (183108+211160*n+41516*n²)*c_n
+            // +(244144+42556*n)*c'_n. Orders 0..3 vanish identically;
+            // H01=-(717/560)*gamma^8-(16489/20160)*gamma^10+... .
+            let expected = (-717.0 / 560.0) * 2.0_f64.powi(8 * exponent);
+            for reverse in [false, true] {
+                let result = composed_jet([0.0, 1.0, gamma], 1.0, a, b, reverse);
+                within_ulps(result.d2[0][1], expected, 2);
+                assert_eq!(result.d2[0][1], result.d2[1][0]);
+            }
+        }
+    }
+
+    fn smile_halfway_multiples(multiples: std::ops::RangeInclusive<u64>) {
+        let gamma = 2.0_f64.powi(-268);
+        for k in multiples {
+            let mut b = [[[0.0; 3]; 3]; 3];
+            b[0][0][0] = k as f64 * 9000.0;
+            b[1][0][0] = k as f64 * 3375.0;
+            b[2][0][0] = k as f64 * (90.0 * gamma);
+            // H=-k*(271/8)*gamma^4-k*(2421/112)*gamma^6-... .
+            // The negative tail breaks every odd-k midpoint away from zero.
+            let expected = -f64::from_bits((271 * k).div_ceil(2));
+            for reverse in [false, true] {
+                let result = composed_jet([0.0, 1.0, gamma], 1.0, [[0.0; 3]; 3], b, reverse);
+                assert_eq!(
+                    result.d2[0][0].to_bits(),
+                    expected.to_bits(),
+                    "k={k}, reverse={reverse}"
+                );
+            }
+        }
+    }
+
+    macro_rules! smile_halfway_tests {
+        ($($name:ident: $multiples:expr),+ $(,)?) => {
+            $(#[test] fn $name() { smile_halfway_multiples($multiples); })+
+        };
+    }
+    smile_halfway_tests! {
+        sinh_ou_smile_halfway_01_05: 1..=5,
+        sinh_ou_smile_halfway_06_10: 6..=10,
+        sinh_ou_smile_halfway_11_15: 11..=15,
+        sinh_ou_smile_halfway_16_20: 16..=20,
+        sinh_ou_smile_halfway_21_25: 21..=25,
+        sinh_ou_smile_halfway_26_30: 26..=30,
+        sinh_ou_smile_halfway_31_35: 31..=35,
+        sinh_ou_smile_halfway_36_40: 36..=40,
+    }
+
+    macro_rules! retained_smile_handoff_tests {
+        ($($name:ident: $center:expr),+ $(,)?) => {
+            $(#[test] fn $name() {
+                check_c2_all_backends([$center, 10.0, 2.0_f64.powi(-40)], 1.0, 0);
+            })+
+        };
+    }
+    retained_smile_handoff_tests! {
+        sinh_ou_retained_smile_tiny_negative: -2.0_f64.powi(-20),
+        sinh_ou_retained_smile_tiny_positive: 2.0_f64.powi(-20),
+        sinh_ou_retained_smile_minus_half: -0.5,
+        sinh_ou_retained_smile_plus_half: 0.5,
+        sinh_ou_retained_smile_minus_two: -2.0,
+        sinh_ou_retained_smile_plus_two: 2.0,
+        sinh_ou_retained_smile_54: 54.0,
+        sinh_ou_retained_smile_54_5: 54.5,
+        sinh_ou_retained_smile_56: 56.0,
+        sinh_ou_retained_smile_64: 64.0,
+        sinh_ou_retained_smile_80: 80.0,
+        sinh_ou_retained_smile_118: 118.0,
+        sinh_ou_retained_smile_134: 134.0,
+    }
+
+    fn homogeneous_closure(p: [f64; 3], fixtures: &[(f64, bool, f64, f64)]) {
+        for &(c, curved, gradient, hessian) in fixtures {
+            let a = [[c * p[0], 0.0, 0.0], [c * p[1], 0.0, 0.0], [0.0; 3]];
+            let mut b = [[[0.0; 3]; 3]; 3];
+            if curved {
+                b[0][0][0] = p[0] * 0.5;
+                b[1][0][0] = p[1] * 0.5;
+            }
+            let first: [Dual<3>; 3] = std::array::from_fn(|k| Dual { val: p[k], d: a[k] });
+            let result = sinh_ou_sigma_zz(first[0], first[1], first[2], 0.0, 1.0);
+            assert_eq!(result.val, sinh_ou_sigma_zz(p[0], p[1], p[2], 0.0, 1.0));
+            relative_lane(result.d[0], gradient);
+            for reverse in [false, true] {
+                let result = composed_jet(p, 1.0, a, b, reverse);
+                relative_lane(result.d1[0], gradient);
+                relative_lane(result.d2[0][0], hessian);
+            }
+        }
+    }
+
+    // Fraction-composed stationary bulk and endpoint coefficients; c=1.3
+    // includes the binary64 rounding in each separately multiplied slope.
+    fn sinh_ou_small_smile_equal_150(case: usize) {
+        homogeneous_closure(
+            [1e+150, 1e+150, 1e-100],
+            &[
+                (0.5, false, 2.5e-51, 6.25e-102),
+                (0.5, true, 2.5e-51, 2.5e-51),
+                (1.0, false, 5e-51, 2.5e-101),
+                (1.0, true, 5e-51, 2.5e-51),
+                (1.3, false, 6.5e-51, 4.2250000000000006e-101),
+                (1.3, true, 6.5e-51, 2.5e-51),
+            ][case..=case],
+        );
+    }
+
+    fn sinh_ou_small_smile_equal_120(case: usize) {
+        homogeneous_closure(
+            [3e+120, 3e+120, 1e-80],
+            &[
+                (0.5, false, 7.5e-41, 5.625e-81),
+                (0.5, true, 7.5e-41, 7.5e-41),
+                (1.0, false, 1.5e-40, 2.25e-80),
+                (1.0, true, 1.5e-40, 7.5e-41),
+                (1.3, false, 1.95e-40, 3.8025e-80),
+                (1.3, true, 1.95e-40, 7.5e-41),
+            ][case..=case],
+        );
+    }
+
+    fn sinh_ou_small_smile_equal_80(case: usize) {
+        homogeneous_closure(
+            [7e+80, 7e+80, 1e-51],
+            &[
+                (0.5, false, 1.75e-22, 3.0625e-44),
+                (0.5, true, 1.75e-22, 1.75e-22),
+                (1.0, false, 3.5e-22, 1.225e-43),
+                (1.0, true, 3.5e-22, 1.75e-22),
+                (1.3, false, 4.55e-22, 2.0702500000000003e-43),
+                (1.3, true, 4.55e-22, 1.75e-22),
+            ][case..=case],
+        );
+    }
+
+    fn sinh_ou_small_smile_unequal(case: usize) {
+        homogeneous_closure(
+            [1e+150, 3e+150, 1e-100],
+            &[
+                (0.5, false, 2.0250000000000005e-49, 4.556250000000002e-99),
+                (0.5, true, 2.0250000000000005e-49, 2.0250000000000005e-49),
+                (1.0, false, 4.050000000000001e-49, 1.822500000000001e-98),
+                (1.0, true, 4.050000000000001e-49, 2.0250000000000005e-49),
+                (1.3, false, 1.8534387469537977e-15, -4.818940742079874e-15),
+                (1.3, true, 1.8534387469537977e-15, -4.818940742079874e-15),
+            ][case..=case],
+        );
+    }
+
+    macro_rules! homogeneous_case_tests {
+        ($($name:ident: $check:ident($case:expr)),+ $(,)?) => {
+            $(#[test] fn $name() { $check($case); })+
+        };
+    }
+    homogeneous_case_tests! {
+        sinh_ou_small_smile_equal_150_0: sinh_ou_small_smile_equal_150(0),
+        sinh_ou_small_smile_equal_150_1: sinh_ou_small_smile_equal_150(1),
+        sinh_ou_small_smile_equal_150_2: sinh_ou_small_smile_equal_150(2),
+        sinh_ou_small_smile_equal_150_3: sinh_ou_small_smile_equal_150(3),
+        sinh_ou_small_smile_equal_150_4: sinh_ou_small_smile_equal_150(4),
+        sinh_ou_small_smile_equal_150_5: sinh_ou_small_smile_equal_150(5),
+        sinh_ou_small_smile_equal_120_0: sinh_ou_small_smile_equal_120(0),
+        sinh_ou_small_smile_equal_120_1: sinh_ou_small_smile_equal_120(1),
+        sinh_ou_small_smile_equal_120_2: sinh_ou_small_smile_equal_120(2),
+        sinh_ou_small_smile_equal_120_3: sinh_ou_small_smile_equal_120(3),
+        sinh_ou_small_smile_equal_120_4: sinh_ou_small_smile_equal_120(4),
+        sinh_ou_small_smile_equal_120_5: sinh_ou_small_smile_equal_120(5),
+        sinh_ou_small_smile_equal_80_0: sinh_ou_small_smile_equal_80(0),
+        sinh_ou_small_smile_equal_80_1: sinh_ou_small_smile_equal_80(1),
+        sinh_ou_small_smile_equal_80_2: sinh_ou_small_smile_equal_80(2),
+        sinh_ou_small_smile_equal_80_3: sinh_ou_small_smile_equal_80(3),
+        sinh_ou_small_smile_equal_80_4: sinh_ou_small_smile_equal_80(4),
+        sinh_ou_small_smile_equal_80_5: sinh_ou_small_smile_equal_80(5),
+        sinh_ou_small_smile_unequal_0: sinh_ou_small_smile_unequal(0),
+        sinh_ou_small_smile_unequal_1: sinh_ou_small_smile_unequal(1),
+        sinh_ou_small_smile_unequal_2: sinh_ou_small_smile_unequal(2),
+        sinh_ou_small_smile_unequal_3: sinh_ou_small_smile_unequal(3),
+        sinh_ou_small_smile_unequal_4: sinh_ou_small_smile_unequal(4),
+        sinh_ou_small_smile_unequal_5: sinh_ou_small_smile_unequal(5),
+    }
+
+    #[test]
+    fn sinh_ou_unequal_homogeneous_3() {
+        homogeneous_closure(
+            [1e+150, 3e+150, 0.0],
+            &[
+                (0.5, false, 6.750000000000001e-150, -6.750000000000001e-150),
+                (0.5, true, 6.750000000000001e-150, 0.0),
+                (
+                    1.0,
+                    false,
+                    1.3500000000000003e-149,
+                    -2.7000000000000006e-149,
+                ),
+                (1.0, true, 1.3500000000000003e-149, -2.0250000000000004e-149),
+                (1.3, false, 1.8534387469537977e-15, -4.818940742079874e-15),
+                (1.3, true, 1.8534387469537977e-15, -4.818940742079874e-15),
+            ],
+        );
+    }
+
+    #[test]
+    fn sinh_ou_unequal_homogeneous_11() {
+        homogeneous_closure(
+            [1e+150, 1.1e+150, 0.0],
+            &[
+                (0.5, false, 9.075000000000001e-151, -9.075000000000001e-151),
+                (0.5, true, 9.075000000000001e-151, 0.0),
+                (
+                    1.0,
+                    false,
+                    1.8150000000000001e-150,
+                    -3.6300000000000003e-150,
+                ),
+                (1.0, true, 1.8150000000000001e-150, -2.7225e-150),
+                (1.3, false, 6.795942072163925e-17, -1.7669449387626204e-16),
+                (1.3, true, 6.795942072163925e-17, -1.7669449387626204e-16),
+            ],
+        );
+    }
+
+    #[test]
+    fn sinh_ou_unequal_homogeneous_7() {
+        homogeneous_closure(
+            [3e+120, 7e+120, 0.0],
+            &[
+                (
+                    0.5,
+                    false,
+                    1.3611111111111109e-120,
+                    -1.3611111111111109e-120,
+                ),
+                (0.5, true, 1.3611111111111109e-120, 0.0),
+                (
+                    1.0,
+                    false,
+                    2.7222222222222218e-120,
+                    -5.4444444444444435e-120,
+                ),
+                (1.0, true, 2.7222222222222218e-120, -4.0833333333333325e-120),
+                (1.3, false, 4.756886018349777e-16, -1.2367903647709423e-15),
+                (1.3, true, 4.756886018349777e-16, -1.2367903647709423e-15),
+            ],
+        );
+    }
+
+    #[test]
+    fn sinh_ou_unequal_homogeneous_81() {
+        homogeneous_closure(
+            [7e+80, 1.1e+81, 0.0],
+            &[
+                (0.5, false, 2.6457725947521865e-81, -2.6457725947521865e-81),
+                (0.5, true, 2.6457725947521865e-81, 0.0),
+                (1.0, false, 5.291545189504373e-81, -1.0583090379008746e-80),
+                (1.0, true, 5.291545189504373e-81, -7.937317784256559e-81),
+                (1.3, false, 6.079251822266568e-17, -1.5806054737893075e-16),
+                (1.3, true, 6.079251822266568e-17, -1.5806054737893075e-16),
+            ],
+        );
+    }
+
+    #[test]
+    fn sinh_ou_small_smile_nonstationary_curvature() {
+        // At alpha=0 this curvature-only seed annihilates gamma^0 and
+        // gamma^2 exactly, exposing the nonstationary gamma^4 coefficient.
+        for gamma in [-2.0_f64.powi(-40), 2.0_f64.powi(-40)] {
+            let p = [0.0, 1.0, gamma];
+            let a = [[0.0; 3]; 3];
+            let mut b = [[[0.0; 3]; 3]; 3];
+            b[0][0][0] = 200.0;
+            b[1][0][0] = 75.0;
+            b[2][0][0] = 2.0 * gamma;
+            let mut expected = [0.0; 13];
+            expected[0] = 1.0 / 3.0;
+            expected[4] = (-271.0 / 360.0) * gamma.powi(4);
+            check_composed_lanes(p, 1.0, a, b, expected);
+        }
+    }
+
+    #[test]
+    fn sinh_ou_tiny_alpha_split_c2() {
+        for center in [-2.0_f64.powi(-20), 2.0_f64.powi(-20)] {
+            check_c2_all_backends([center, 10.0, 0.03], 1.0, 0);
+        }
+    }
+
+    #[test]
+    fn sinh_ou_small_smile_cutoff_c2() {
+        // c_inf = gamma^2/2 crosses the exp2 == -64 cutoff here.
+        check_c2_all_backends(
+            [1000.0, 1000.0, (2.0_f64.powi(-63) / 1000.0).sqrt()],
+            1.0,
+            2,
+        );
+    }
+
+    #[test]
+    fn sinh_ou_small_smile_zero_alpha_cutoff_c2() {
+        check_c2_all_backends([0.0, 1.0, 2.0_f64.powi(-32)], 1.0, 2);
+    }
+
+    // Analytic 180-digit smile-series references at adjacent gamma floats.
+    const HALF_SMILE_HANDOFFS: [([f64; 4], [[f64; 13]; 3]); 4] = [
+        (
+            [0.0, 1.0, 1.0, 0.5],
+            [
+                [
+                    0.05719396000258227,
+                    -0.02859595105899816,
+                    0.15109986929083385,
+                    0.03671194928566932,
+                    0.020516244440149174,
+                    -0.09037162914784137,
+                    -0.03317972702984506,
+                    -0.09037162914784137,
+                    0.32340836029421416,
+                    0.1723084910033803,
+                    -0.03317972702984506,
+                    0.1723084910033803,
+                    0.062172643146372344,
+                ],
+                [
+                    0.05719396000258228,
+                    -0.028595951058998162,
+                    0.15109986929083388,
+                    0.03671194928566933,
+                    0.020516244440149177,
+                    -0.0903716291478414,
+                    -0.03317972702984507,
+                    -0.0903716291478414,
+                    0.3234083602942142,
+                    0.17230849100338036,
+                    -0.03317972702984507,
+                    0.17230849100338036,
+                    0.06217264314637236,
+                ],
+                [
+                    0.057193960002582284,
+                    -0.02859595105899817,
+                    0.1510998692908339,
+                    0.03671194928566934,
+                    0.020516244440149187,
+                    -0.09037162914784143,
+                    -0.033179727029845084,
+                    -0.09037162914784143,
+                    0.3234083602942144,
+                    0.17230849100338042,
+                    -0.033179727029845084,
+                    0.17230849100338042,
+                    0.06217264314637238,
+                ],
+            ],
+        ),
+        (
+            [64.0, 8.0, 1.0, 1.0],
+            [
+                [
+                    0.025125790222703188,
+                    -0.000971078632533042,
+                    0.009414680472849452,
+                    0.025065863337389246,
+                    5.559052777425798e-05,
+                    -0.0004127143709130484,
+                    -0.0013595577022383033,
+                    -0.0004127143709130484,
+                    0.0031343736879550065,
+                    0.015660309030790603,
+                    -0.0013595577022383033,
+                    0.015660309030790603,
+                    0.05008488223415709,
+                ],
+                [
+                    0.02512579022270319,
+                    -0.0009710786325330421,
+                    0.009414680472849454,
+                    0.025065863337389253,
+                    5.5590527774257994e-05,
+                    -0.0004127143709130485,
+                    -0.0013595577022383037,
+                    -0.0004127143709130485,
+                    0.003134373687955008,
+                    0.015660309030790607,
+                    -0.0013595577022383037,
+                    0.015660309030790607,
+                    0.0500848822341571,
+                ],
+                [
+                    0.025125790222703195,
+                    -0.0009710786325330424,
+                    0.009414680472849457,
+                    0.025065863337389263,
+                    5.5590527774258014e-05,
+                    -0.00041271437091304865,
+                    -0.0013595577022383044,
+                    -0.00041271437091304865,
+                    0.0031343736879550096,
+                    0.015660309030790614,
+                    -0.0013595577022383044,
+                    0.015660309030790614,
+                    0.05008488223415712,
+                ],
+            ],
+        ),
+        (
+            [256.0, 16.0, 1.0, 1.0],
+            [
+                [
+                    0.00640059998667323,
+                    -6.234339755671043e-05,
+                    0.001199878408105473,
+                    0.006396854556341108,
+                    8.989086534795706e-07,
+                    -1.324801848147679e-05,
+                    -8.728150059020779e-05,
+                    -1.324801848147679e-05,
+                    0.00019991952942911823,
+                    0.001998834062760419,
+                    -8.728150059020779e-05,
+                    0.001998834062760419,
+                    0.01279078133514338,
+                ],
+                [
+                    0.006400599986673231,
+                    -6.234339755671043e-05,
+                    0.0011998784081054732,
+                    0.00639685455634111,
+                    8.989086534795708e-07,
+                    -1.3248018481476794e-05,
+                    -8.728150059020782e-05,
+                    -1.3248018481476794e-05,
+                    0.00019991952942911828,
+                    0.0019988340627604194,
+                    -8.728150059020782e-05,
+                    0.0019988340627604194,
+                    0.012790781335143381,
+                ],
+                [
+                    0.006400599986673233,
+                    -6.234339755671046e-05,
+                    0.0011998784081054736,
+                    0.0063968545563411125,
+                    8.989086534795711e-07,
+                    -1.32480184814768e-05,
+                    -8.728150059020786e-05,
+                    -1.32480184814768e-05,
+                    0.00019991952942911842,
+                    0.0019988340627604207,
+                    -8.728150059020786e-05,
+                    0.0019988340627604207,
+                    0.012790781335143388,
+                ],
+            ],
+        ),
+        (
+            [-1.0, 1.0, 0.39562310694607516, 1.0],
+            [
+                [
+                    0.9745312181362991,
+                    -1.1460193872466244,
+                    2.44859415550438,
+                    1.262645458420784,
+                    1.8941713239093003,
+                    -3.4531340889298625,
+                    -2.934852120745503,
+                    -3.4531340889298625,
+                    4.741541494257435,
+                    5.795787198712819,
+                    -2.934852120745503,
+                    5.795787198712819,
+                    5.075160647085624,
+                ],
+                [
+                    0.9745312181362992,
+                    -1.1460193872466244,
+                    2.4485941555043804,
+                    1.2626454584207842,
+                    1.8941713239093008,
+                    -3.453134088929863,
+                    -2.934852120745504,
+                    -3.453134088929863,
+                    4.741541494257436,
+                    5.795787198712821,
+                    -2.934852120745504,
+                    5.795787198712821,
+                    5.0751606470856245,
+                ],
+                [
+                    0.9745312181362992,
+                    -1.1460193872466247,
+                    2.4485941555043804,
+                    1.2626454584207845,
+                    1.8941713239093012,
+                    -3.453134088929864,
+                    -2.934852120745505,
+                    -3.453134088929864,
+                    4.741541494257437,
+                    5.795787198712822,
+                    -2.934852120745505,
+                    5.795787198712822,
+                    5.075160647085625,
+                ],
+            ],
+        ),
+    ];
+
+    fn half_smile_handoff(case: usize, backend: usize) {
+        let ([alpha, sigma, gamma, length], reference) = HALF_SMILE_HANDOFFS[case];
+        let mut results = [[0.0; 13]; 3];
+        for (k, g) in [gamma.next_down(), gamma, gamma.next_up()]
+            .into_iter()
+            .enumerate()
+        {
+            let p = [alpha, sigma, g];
+            let count = if backend == 0 {
+                let input: [Dual<3>; 3] = std::array::from_fn(|i| Dual::variable(p[i], i));
+                let first = sinh_ou_sigma_zz(input[0], input[1], input[2], 0.0, length);
+                if k == 1 {
+                    assert_eq!(first.val, sinh_ou_sigma_zz(alpha, sigma, g, 0.0, length));
+                }
+                results[k][..4].copy_from_slice(&[first.val, first.d[0], first.d[1], first.d[2]]);
+                4
+            } else {
+                results[k] = lanes(if backend == 1 {
+                    forward_jet(p, length)
+                } else {
+                    reverse_jet(p, length)
+                });
+                13
+            };
+            for (&actual, &expected) in results[k][..count].iter().zip(&reference[k]) {
+                within_ulps(actual, expected, 1);
+            }
+            if k == 2 {
+                for j in 0..count {
+                    let residual = ((results[2][j] - results[0][j])
+                        - (reference[2][j] - reference[0][j]))
+                        .abs()
+                        / reference[2][j].abs().max(reference[0][j].abs()).max(1.0);
+                    assert!(residual < 1e-14, "C2 residual={residual:e}");
+                }
+            }
+        }
+    }
+    macro_rules! half_smile_handoff_tests {
+        ($($first:ident, $second:ident, $reverse:ident: $case:expr),+ $(,)?) => {
+            $(
+                #[test] fn $first() { half_smile_handoff($case, 0); }
+                #[test] fn $second() { half_smile_handoff($case, 1); }
+                #[test] fn $reverse() { half_smile_handoff($case, 2); }
+            )+
+        };
+    }
+    half_smile_handoff_tests! {
+        sinh_ou_half_smile_first, sinh_ou_half_smile_second, sinh_ou_half_smile_reverse: 0,
+        sinh_ou_half_smile_strip_first, sinh_ou_half_smile_strip_second, sinh_ou_half_smile_strip_reverse: 1,
+        sinh_ou_half_smile_tail_first, sinh_ou_half_smile_tail_second, sinh_ou_half_smile_tail_reverse: 2,
+        sinh_ou_half_smile_negative_first, sinh_ou_half_smile_negative_second, sinh_ou_half_smile_negative_reverse: 3,
+    }
+
+    #[test]
+    fn sinh_ou_single_tape_operation() {
+        for (p, length) in [
+            ([1.0, 1.0, 0.3], 1.0),
+            ([-1e-40, f64::from_bits(1), 0.0], 1.0),
+            ([1.0, 1e-310, 0.0], 1e307),
+            ([1e150, 1e150, 0.0], 1.0),
+            ([1000.0, 1.0, 20.0], 1.0),
+            ([1e300, 1e150, 1.0], 1e100),
+        ] {
+            let guard = TapeScope::guard_with_hessian();
+            let p = TapeScope::with_active(|t| p.map(|x| t.input(x)));
+            let before = TapeScope::with_active(|t| t.ops.len());
+            let result = sinh_ou_sigma_zz(p[0], p[1], p[2], 0.0, length);
+            let tape_ops = TapeScope::with_active(|t| t.ops.len()) - before;
+            assert!(result.val().is_finite());
+            assert_eq!(tape_ops, 1);
+            let inactive = p.map(|x| TapeVar::from_f64(x.val()));
+            let before = TapeScope::with_active(|t| t.ops.len());
+            let constant = sinh_ou_sigma_zz(inactive[0], inactive[1], inactive[2], 0.0, length);
+            assert_eq!(constant.val(), result.val());
+            assert_eq!(TapeScope::with_active(|t| t.ops.len()) - before, 0);
+            drop(guard);
+        }
+    }
+
+    #[test]
+    fn sinh_ou_subnormal_sigma_dense_and_curvature_seeds() {
+        let ([alpha, sigma, gamma, length], r) = RELATIVE_FIXTURES[0];
+        let b = std::array::from_fn(|k| {
+            std::array::from_fn(|i| {
+                std::array::from_fn(|j| ((k + 1) * (i + 1) * (j + 1)) as f64 / 8.0)
+            })
+        });
+        for a in [
+            [[2.0, -0.75, 0.25], [0.5, -1.5, 0.25], [-0.25, 0.5, 1.25]],
+            [[0.0; 3]; 3],
+        ] {
+            for reverse in [false, true] {
+                let result = composed_jet([alpha, sigma, gamma], length, a, b, reverse);
+                relative_lane(result.val, r[0]);
+                for i in 0..3 {
+                    let gradient: f64 = (0..3).map(|k| r[1 + k] * a[k][i]).sum();
+                    relative_lane(result.d1[i], gradient);
+                    for j in 0..3 {
+                        let mut h = 0.0;
+                        for k in 0..3 {
+                            h += r[1 + k] * b[k][i][j];
+                            for l in 0..3 {
+                                h += a[k][i] * r[4 + 3 * k + l] * a[l][j];
+                            }
+                        }
+                        relative_lane(result.d2[i][j], h);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sinh_ou_tiny_sigma_relative_curved_seeds() {
+        for case in [1, 2] {
+            let ([a, s, g, length], r) = RELATIVE_FIXTURES[case];
+            let q = [a, s, 1.0];
+            for curved in [false, true] {
+                let slopes = std::array::from_fn(|i| {
+                    std::array::from_fn(|j| if i == j { q[i] } else { 0.0 })
+                });
+                let b = std::array::from_fn(|k| {
+                    std::array::from_fn(|i| {
+                        std::array::from_fn(|j| {
+                            if curved && i == k && j == k {
+                                q[k] * 0.5
+                            } else {
+                                0.0
+                            }
+                        })
+                    })
+                });
+                for reverse in [false, true] {
+                    let result = composed_jet([a, s, g], length, slopes, b, reverse);
+                    for i in 0..3 {
+                        relative_lane(result.d1[i], r[i + 1] * q[i]);
+                        for j in 0..3 {
+                            let expected = (r[4 + 3 * i + j] * q[i]) * q[j]
+                                + if curved && i == j {
+                                    r[i + 1] * q[i] * 0.5
+                                } else {
+                                    0.0
+                                };
+                            relative_lane(result.d2[i][j], expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn zero_to_subnormal_gamma(g: f64) {
+        for result in [
+            forward_jet([1e150, 1e150, g], 1.0),
+            reverse_jet([1e150, 1e150, g], 1.0),
+        ] {
+            relative_lane(result.d2[2][2], 1e150);
+            relative_lane(result.d1[2], g * 1e150);
+            relative_lane(result.d2[0][2], -3.0 * g);
+            relative_lane(result.d2[1][2], 4.0 * g);
+        }
+    }
+
+    macro_rules! subnormal_gamma_tests {
+        ($($name:ident: $gamma:expr),+ $(,)?) => { $(#[test] fn $name() { zero_to_subnormal_gamma($gamma); })+ };
+    }
+    subnormal_gamma_tests! {
+        sinh_ou_continuity_gamma_negative_min: -f64::from_bits(1),
+        sinh_ou_continuity_gamma_zero: 0.0,
+        sinh_ou_continuity_gamma_positive_min: f64::from_bits(1),
+        sinh_ou_continuity_gamma_negative_tiny: -1e-300,
+        sinh_ou_continuity_gamma_positive_tiny: 1e-300,
+    }
+
+    #[test]
+    fn sinh_ou_zero_to_subnormal_and_binade_continuity() {
+        for s in [0.0, f64::from_bits(1), -f64::from_bits(1)] {
+            for result in [
+                forward_jet([0.0, s, 0.0], 1.0),
+                reverse_jet([0.0, s, 0.0], 1.0),
+            ] {
+                relative_lane(result.d2[1][1], 2.0 / 3.0);
+                relative_lane(result.d1[1], s * (2.0 / 3.0));
+            }
+        }
+        for e in [-511, -512, -665] {
+            let s = 2.0_f64.powi(e);
+            for s in [s.next_down(), s, s.next_up()] {
+                for result in [
+                    forward_jet([-300.0, s, 0.0], 1.0),
+                    reverse_jet([-300.0, s, 0.0], 1.0),
+                ] {
+                    relative_lane(result.d2[1][1], 1.3974149262703481e253);
+                }
+            }
+        }
+    }
+
+    fn relative_boundary(center: f64) {
+        for gamma in [0.0, 0.03] {
+            let p = [center, 10.0, gamma];
+            check_c2_all_backends(p, 1.0, 0);
+            for reverse in [false, true] {
+                let eval = |a: f64| {
+                    let p = [a, p[1], p[2]];
+                    let q = p.map(|x| if x == 0.0 { 1.0 } else { x });
+                    let slopes = std::array::from_fn(|i| {
+                        std::array::from_fn(|j| if i == j { q[i] } else { 0.0 })
+                    });
+                    let b = std::array::from_fn(|k| {
+                        std::array::from_fn(|i| {
+                            std::array::from_fn(|j| if k == i && i == j { q[k] * 0.5 } else { 0.0 })
+                        })
+                    });
+                    lanes(composed_jet(p, 1.0, slopes, b, reverse))
+                };
+                let low = eval(center.next_down());
+                let high = eval(center.next_up());
+                let jump = low
+                    .into_iter()
+                    .zip(high)
+                    .map(|(lo, hi)| (hi - lo).abs() / lo.abs().max(hi.abs()).max(1.0))
+                    .fold(0.0_f64, f64::max);
+                println!("relative C2 {center}, gamma={gamma}, reverse={reverse}: {jump:e}");
+                assert!(jump < 1e-14);
+            }
+        }
+    }
+    macro_rules! relative_boundary_tests {
+        ($($name:ident: $center:expr),+ $(,)?) => { $(#[test] fn $name() { relative_boundary($center); })+ };
+    }
+    relative_boundary_tests! {
+        sinh_ou_relative_c2_minus_half: -0.5,
+        sinh_ou_relative_c2_plus_half: 0.5,
+        sinh_ou_relative_c2_minus_two: -2.0,
+        sinh_ou_relative_c2_plus_two: 2.0,
+        sinh_ou_relative_c2_leading_64: 64.0,
+        sinh_ou_relative_c2_leading_80: 80.0,
+        sinh_ou_relative_c2_stationary_54: 54.0,
+        sinh_ou_relative_c2_tail_half: 54.5,
+        sinh_ou_relative_c2_tail_two: 56.0,
+        sinh_ou_relative_c2_tail_64: 118.0,
+        sinh_ou_relative_c2_tail_80: 134.0,
+    }
+
+    #[test]
+    fn sinh_ou_relative_c2_growing_44() {
+        // Shrink time rather than permit the nonzero-smile integral to overflow.
+        for gamma in [0.0, 0.03] {
+            check_c2_all_backends([-44.0 / 1e-60, 10.0, gamma], 1e-60, 0);
+        }
+    }
+
+    #[test]
+    fn sinh_ou_full_exponent_interval_and_invalid_inputs() {
+        for backend in [false, true] {
+            let p = [1e150, 1.0, 0.0];
+            let evaluate = |t, v| {
+                if !backend {
+                    let [a, s, g] = std::array::from_fn(|i| Dual2::<3>::variable(p[i], i));
+                    return sinh_ou_sigma_zz(a, s, g, t, v);
+                }
+                let guard = TapeScope::guard_with_hessian();
+                let input = TapeScope::with_active(|t| p.map(|v| t.input(v)));
+                let result = sinh_ou_sigma_zz(input[0], input[1], input[2], t, v);
+                let (val, g, h) = guard
+                    .stop()
+                    .unwrap()
+                    .value_grad_and_hessian(&result, &input);
+                Dual2 {
+                    val,
+                    d1: std::array::from_fn(|i| g[i]),
+                    d2: std::array::from_fn(|i| std::array::from_fn(|j| h[i][j])),
+                }
+            };
+            let shifted = evaluate(1e308, 1e308_f64.next_up());
+            assert_eq!(
+                lanes(shifted),
+                lanes(forward_jet(p, 1e308_f64.next_up() - 1e308))
+            );
+            let result = evaluate(-1e308, 1e308);
+            // L=2*binary64(1e308), though that difference overflows binary64.
+            relative_lane(result.val, 2e8);
+            relative_lane(result.d1[0], -4e-142);
+            relative_lane(result.d1[1], 4e8);
+            relative_lane(result.d2[0][0], 1.2e-291);
+            relative_lane(result.d2[1][1], 4e8);
+            relative_lane(result.d2[2][2], 2e-142);
+            let tiny = if backend {
+                reverse_jet([0.0, 1e308, 0.0], f64::from_bits(1))
+            } else {
+                forward_jet([0.0, 1e308, 0.0], f64::from_bits(1))
+            };
+            assert!(tiny.all_lanes_finite());
+            assert_eq!(tiny.val, 0.0);
+            relative_lane(tiny.d2[2][2], 2.4827179593617306e-62);
+        }
+        for p in [
+            [f64::NAN, 1.0, 0.0],
+            [1.0, f64::INFINITY, 0.0],
+            [1.0, 1.0, f64::NEG_INFINITY],
+        ] {
+            assert!(sinh_ou_sigma_zz(p[0], p[1], p[2], 0.0, 1.0).is_nan());
+        }
+        assert!(sinh_ou_sigma_zz(1.0, 1.0, 0.0, f64::NEG_INFINITY, 1.0).is_nan());
+        assert!(sinh_ou_sigma_zz(1.0, 1.0, 0.0, 0.0, f64::INFINITY).is_nan());
+        assert_eq!(sinh_ou_sigma_zz(1.0, 1.0, 0.0, 1.0, 1.0), 0.0);
+    }
+}

@@ -306,11 +306,72 @@ fn min(a: &ExactRatio, b: &ExactRatio) -> Result<ExactRatio, CbPricingError> {
 fn sum<'a>(mut xs: impl Iterator<Item = &'a ExactRatio>) -> Result<ExactRatio, CbPricingError> {
     xs.try_fold(q(0), |a, b| a.plus(b))
 }
+
+fn largest_remainder_gift_allocations(
+    units: u64,
+    weights: &BTreeMap<ActorIdV11, u64>,
+    recused: &BTreeSet<ActorIdV11>,
+    vendors: &BTreeSet<ActorIdV11>,
+) -> Result<BTreeMap<ActorIdV11, u64>, CbPricingError> {
+    let eligible = weights
+        .iter()
+        .filter(|(actor, weight)| {
+            **weight > 0 && !recused.contains(*actor) && !vendors.contains(*actor)
+        })
+        .collect::<Vec<_>>();
+    let total_weight = v11_sum(eligible.iter().map(|(_, weight)| u128::from(**weight)))?;
+    if total_weight == 0 {
+        return Err(invalid("empty eligible gift snapshot"));
+    }
+    let mut rows = eligible
+        .iter()
+        .map(|(actor, weight)| {
+            let quota = ExactRatio::new(
+                u128::from(units)
+                    .checked_mul(u128::from(**weight))
+                    .ok_or_else(v11_numeric)?,
+                total_weight,
+            )?;
+            Ok(((*actor).clone(), quota.clone(), quota.floor()?))
+        })
+        .collect::<Result<Vec<_>, CbPricingError>>()?;
+    let mut left = u128::from(units)
+        .checked_sub(v11_sum(rows.iter().map(|(_, _, floor)| *floor))?)
+        .ok_or_else(|| invalid("gift quota floors exceed pool"))?;
+    rows.sort_by(|left_row, right_row| {
+        let lf = left_row.1.numerator % left_row.1.denominator;
+        let rf = right_row.1.numerator % right_row.1.denominator;
+        let order = rf
+            .saturating_mul(left_row.1.denominator)
+            .cmp(&lf.saturating_mul(right_row.1.denominator));
+        if order == std::cmp::Ordering::Equal {
+            left_row.0.cmp(&right_row.0)
+        } else {
+            order
+        }
+    });
+    for (_, quota, floor) in &mut rows {
+        if left > 0 && quota.numerator % quota.denominator != 0 {
+            *floor = floor.checked_add(1).ok_or_else(v11_numeric)?;
+            left -= 1;
+        }
+    }
+    if left != 0 {
+        return Err(invalid("gift largest-remainder allocation did not close"));
+    }
+    rows.into_iter()
+        .map(|(actor, _, floor)| Ok((actor, u64::try_from(floor).map_err(|_| v11_numeric())?)))
+        .collect()
+}
 fn vendor<'a>(c: &'a MnaCbConfigV13, id: &str) -> Result<&'a MnaCbVendorTermsV13, CbPricingError> {
     c.vendors
         .iter()
         .find(|v| v.vendor_id == id)
         .ok_or_else(|| invalid("unknown M&A vendor"))
+}
+
+fn strict_tier_lock(c: &MnaCbConfigV13) -> bool {
+    c.rule_date >= Date::from_ymd(2024, 1, 1).expect("valid tier regime boundary")
 }
 
 fn vendor_consideration_lot_eligible(
@@ -326,6 +387,16 @@ fn vendor_consideration_lot_eligible(
         && lot.registered_at <= *at
         && !lot.judicially_blocked
         && lot.pledge_id.is_none()
+        && (!strict_tier_lock(c)
+            || (lot.tiers.is_subset(&s.released_tiers)
+                && c.tiers
+                    .iter()
+                    .filter(|tier| {
+                        tier.vendor_id == terms.vendor_id && lot.tiers.contains(&tier.tier_id)
+                    })
+                    .all(|tier| {
+                        at.date >= tier.statutory_not_before && at >= &tier.registry_release_at
+                    })))
         && !s
             .batches
             .values()
@@ -556,6 +627,7 @@ fn validate_terms(c: &MnaCbConfigV13) -> Result<(), CbPricingError> {
             .plus(&x.share_issue_credit_fen.times(&q(x.shares.into()))?)?
             .plus(&q(x.cash_fen))?;
         if basis != x.agreed_fen.checked()?
+            || (x.bond_units > 0 && x.principal_per_unit_fen.checked()?.numerator == 0)
             || x.target_stake.checked()?.numerator == 0
             || v11_ratio_cmp(&x.target_stake, &q(1))?.is_gt()
         {
@@ -993,6 +1065,11 @@ fn act(
                 .iter()
                 .find(|x| Some(&x.lineage_id) == l.lineage_id.as_ref())
                 .ok_or_else(|| invalid("conversion lacks original basis"))?;
+            if *units > 0 && x.principal_per_unit_fen.checked()?.numerator == 0 {
+                return Err(inst_action(
+                    "positive bond units require positive principal",
+                ));
+            }
             let principal = x.principal_per_unit_fen.times(&q((*units).into()))?;
             let shares = u64::try_from(div(&principal, &s.current_strike_fen)?.floor()?)
                 .map_err(|_| v11_numeric())?;
@@ -1071,6 +1148,14 @@ fn act(
                     || l.beneficial_owner != *a
                     || l.judicially_blocked
                     || l.pledge_id.is_some()
+                    || (strict_tier_lock(c)
+                        && (!l.tiers.is_subset(&s.released_tiers)
+                            || c.tiers.iter().any(|tier| {
+                                l.tiers.contains(&tier.tier_id)
+                                    && tier.vendor_id == b.vendor_id
+                                    && (n.at.date < tier.statutory_not_before
+                                        || n.at < tier.registry_release_at)
+                            })))
                     || s.batches.values().any(|b| b.reserved.contains_key(id))
                 {
                     return Err(inst_action("compensation title unavailable"));
@@ -1143,6 +1228,7 @@ fn act(
         }
         MnaCbActionV13::Vote { batch_id, approve } => {
             if a != &c.roles.batch_decision_actor
+                || c.roles.recused.contains(a)
                 || !s.batches.contains_key(batch_id)
                 || s.ballots.insert(batch_id.clone(), *approve).is_some()
             {
@@ -1189,6 +1275,18 @@ fn act(
                 return Err(inst_action("unapproved compensation mode"));
             }
             if b.buyback_paid_fen == 0 && *mode == MnaCbCompensationModeV13::RepurchaseAndCancel {
+                let paid_total = s.batches.values().try_fold(0u128, |total, batch| {
+                    total
+                        .checked_add(batch.buyback_paid_fen)
+                        .ok_or_else(v11_numeric)
+                })?;
+                if paid_total
+                    .checked_add(c.buyback_total_fen)
+                    .ok_or_else(v11_numeric)?
+                    > c.buyback_total_fen
+                {
+                    return Err(inst_action("state-wide buyback cap exhausted"));
+                }
                 pay(
                     s,
                     &c.roles.acquirer,
@@ -1197,11 +1295,32 @@ fn act(
                 )?;
                 s.batches.get_mut(batch_id).expect("batch").buyback_paid_fen = c.buyback_total_fen;
             }
+            let mut gift_remaining =
+                if *mode == MnaCbCompensationModeV13::GratisEligibleShareTransfer {
+                    let total_units = b.reserved.values().try_fold(0u64, |total, units| {
+                        total.checked_add(*units).ok_or_else(v11_numeric)
+                    })?;
+                    largest_remainder_gift_allocations(
+                        total_units,
+                        &c.roles.eligible_gift_weights,
+                        &c.roles.recused,
+                        &c.roles.vendors.values().cloned().collect(),
+                    )?
+                } else {
+                    BTreeMap::new()
+                };
             for (id, units) in &b.reserved {
                 let current = &s.lots[lot_index(s, id)?];
                 if current.pledge_id.is_some()
                     || current.judicially_blocked
                     || current.registered_at > n.at
+                    || (strict_tier_lock(c)
+                        && (!current.tiers.is_subset(&s.released_tiers)
+                            || c.tiers.iter().any(|tier| {
+                                current.tiers.contains(&tier.tier_id)
+                                    && (n.at.date < tier.statutory_not_before
+                                        || n.at < tier.registry_release_at)
+                            })))
                 {
                     return Err(inst_action("reserved compensation title requires release"));
                 }
@@ -1212,68 +1331,29 @@ fn act(
                     if l.kind == MnaCbAssetKindV13::Bond {
                         return Err(inst_action("gratis CB recipients not resolved"));
                     }
-                    let weights = c
-                        .roles
-                        .eligible_gift_weights
-                        .iter()
-                        .filter(|(a, _)| {
-                            !c.roles.recused.contains(*a)
-                                && !c.roles.vendors.values().any(|v| v == *a)
-                        })
-                        .collect::<Vec<_>>();
-                    let total = v11_sum(weights.iter().map(|(_, q)| u128::from(**q)))?;
-                    if total == 0 {
-                        return Err(invalid("empty eligible gift snapshot"));
-                    }
-                    let mut allocations = weights
-                        .iter()
-                        .map(|(a, w)| {
-                            let exact =
-                                ExactRatio::new(u128::from(*units) * u128::from(**w), total)?;
-                            Ok(((*a).clone(), exact.clone(), exact.floor()?))
-                        })
-                        .collect::<Result<Vec<_>, CbPricingError>>()?;
-                    let mut remaining =
-                        u128::from(*units) - v11_sum(allocations.iter().map(|x| x.2))?;
-                    allocations.sort_by(|left, right| {
-                        let left_fraction = ExactRatio::new(
-                            left.1.numerator % left.1.denominator,
-                            left.1.denominator,
-                        );
-                        let right_fraction = ExactRatio::new(
-                            right.1.numerator % right.1.denominator,
-                            right.1.denominator,
-                        );
-                        match (left_fraction, right_fraction) {
-                            (Ok(left_fraction), Ok(right_fraction)) => {
-                                match v11_ratio_cmp(&right_fraction, &left_fraction) {
-                                    Ok(std::cmp::Ordering::Equal) => left.0.cmp(&right.0),
-                                    Ok(ordering) => ordering,
-                                    Err(_) => left.0.cmp(&right.0),
-                                }
-                            }
-                            _ => left.0.cmp(&right.0),
+                    let owners = gift_remaining.keys().cloned().collect::<Vec<_>>();
+                    let mut left = *units;
+                    for owner in owners {
+                        if left == 0 {
+                            break;
                         }
-                    });
-                    for (_, exact, q) in &mut allocations {
-                        if remaining > 0
-                            && exact.numerator % exact.denominator != 0
-                            && *q < u128::from(*units)
-                        {
-                            *q += 1;
-                            remaining -= 1;
+                        let available = gift_remaining.get(&owner).copied().unwrap_or(0);
+                        let qty = available.min(left);
+                        if qty == 0 {
+                            continue;
                         }
-                    }
-                    for (owner, _, qty) in allocations {
                         let mut gift = l.clone();
                         gift.lot_id = format!("gift:{batch_id}:{id}:{}", owner.0);
-                        gift.quantity = u64::try_from(qty).map_err(|_| v11_numeric())?;
+                        gift.quantity = qty;
                         gift.basis_fen = q(0);
-                        gift.lineage_id = None;
-                        gift.tiers.clear();
                         gift.registered_owner = owner.clone();
-                        gift.beneficial_owner = owner;
+                        gift.beneficial_owner = owner.clone();
                         s.lots.push(gift);
+                        gift_remaining.insert(owner, available - qty);
+                        left -= qty;
+                    }
+                    if left != 0 {
+                        return Err(inst_action("gift allocation did not close"));
                     }
                 } else if l.kind == MnaCbAssetKindV13::Bond {
                     s.compensated_bonds = s

@@ -5,6 +5,7 @@
 //! overlapping barrier specification shared with ql-exotics.
 
 pub use crate::TabId;
+pub use crate::capital_quote_v15::*;
 #[doc(no_inline)]
 pub use ql_ad::*;
 #[doc(no_inline)]

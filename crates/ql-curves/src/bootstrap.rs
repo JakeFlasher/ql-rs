@@ -459,36 +459,18 @@ impl CalibratedCurveSystem {
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let eval_grad = |params: &[f64]| {
-            let guard = TapeScope::guard();
-            let vars: Vec<_> = params
-                .iter()
-                .map(|&x| TapeScope::with_active(|t| t.input(x)))
-                .collect::<Vec<_>>();
-            let out = pricer(&vars);
-            let adj = TapeScope::gradient_from(out);
-            let g: Vec<f64> = vars.iter().map(|v| adj.gradient(*v)).collect();
-            let value = out.val;
-            let _ = guard.stop();
-            (value, g)
-        };
-        let (value, g) = eval_grad(&self.parameters);
+        let guard = TapeScope::guard_with_hessian();
+        let vars: Vec<_> = self
+            .parameters
+            .iter()
+            .map(|&x| TapeScope::with_active(|t| t.input(x)))
+            .collect();
+        let out = pricer(&vars);
+        let tape = guard.stop().expect("active Hessian tape");
+        let (value, g, h) = tape.value_grad_and_hessian(&out, &vars);
         let k = g.len();
-        let mut h = DMatrix::zeros(k, k);
-        let bump = 1e-5;
-        let mut bumped = self.parameters.clone();
-        for jcol in 0..k {
-            bumped[jcol] = self.parameters[jcol] + bump;
-            let (_, gp) = eval_grad(&bumped);
-            bumped[jcol] = self.parameters[jcol] - bump;
-            let (_, gm) = eval_grad(&bumped);
-            for i in 0..k {
-                h[(i, jcol)] = (gp[i] - gm[i]) / (2.0 * bump);
-            }
-            bumped[jcol] = self.parameters[jcol];
-        }
         let j = self.sensitivity.jacobian_dtheta_dq();
-        let mut h_eff = h;
+        let mut h_eff = DMatrix::from_fn(k, k, |i, j| h[i][j]);
         let lambda = if self.instruments.len() == k {
             let g_vec = DVector::from_vec(g.clone());
             Some(
@@ -790,8 +772,8 @@ pub struct CalibratedMeetingJumpOisCurve {
     pub swap_quotes: Vec<f64>,
 }
 
-fn meeting_swap_annuity(curve: &MeetingDateJumpOisCurve<f64>, maturity: f64) -> f64 {
-    let mut annuity = 0.0;
+fn meeting_swap_annuity<T: Real>(curve: &MeetingDateJumpOisCurve<T>, maturity: f64) -> T {
+    let mut annuity = T::zero();
     let mut prev = 0.0;
     while prev < maturity - 1e-14 {
         let next = (prev + 1.0).min(maturity);
@@ -804,6 +786,15 @@ fn meeting_swap_annuity(curve: &MeetingDateJumpOisCurve<f64>, maturity: f64) -> 
 fn meeting_swap_residual(curve: &MeetingDateJumpOisCurve<f64>, maturity: f64, quote: f64) -> f64 {
     let annuity = meeting_swap_annuity(curve, maturity);
     quote * annuity - (1.0 - curve.discount_factor(maturity))
+}
+
+fn meeting_swap_residual_generic<T: Real>(
+    curve: &MeetingDateJumpOisCurve<T>,
+    maturity: f64,
+    quote: f64,
+) -> T {
+    let annuity = meeting_swap_annuity(curve, maturity);
+    annuity * quote - (T::one() - curve.discount_factor(maturity))
 }
 
 impl CalibratedMeetingJumpOisCurve {
@@ -890,19 +881,25 @@ impl CalibratedMeetingJumpOisCurve {
         }
         let mut jt = nalgebra::DMatrix::zeros(n, n);
         for j in 0..n {
-            let base_jump = curve.meeting_jumps[j];
-            let h = 1e-6_f64.max(base_jump.abs() * 1e-5);
-            curve.meeting_jumps[j] = base_jump + h;
+            let jumps: Vec<Dual<1>> = curve
+                .meeting_jumps
+                .iter()
+                .copied()
+                .map(Dual::from_value)
+                .collect();
+            let mut jumps = jumps;
+            jumps[j].d[0] = 1.0;
+            let ad_curve = MeetingDateJumpOisCurve {
+                reference_date,
+                meeting_times: meeting_times.to_vec(),
+                initial_rate: Dual::from_value(initial_rate),
+                meeting_jumps: jumps,
+            };
             for i in 0..n {
-                jt[(i, j)] = meeting_swap_residual(&curve, swap_maturities[i], swap_quotes[i]);
+                jt[(i, j)] =
+                    meeting_swap_residual_generic(&ad_curve, swap_maturities[i], swap_quotes[i]).d
+                        [0];
             }
-            curve.meeting_jumps[j] = base_jump - h;
-            for i in 0..n {
-                jt[(i, j)] = (jt[(i, j)]
-                    - meeting_swap_residual(&curve, swap_maturities[i], swap_quotes[i]))
-                    / (2.0 * h);
-            }
-            curve.meeting_jumps[j] = base_jump;
         }
         // Quote derivatives are the payment annuities, not -I: F_i = q_i A_i
         // - (1-P_i), hence dF_i/dq_i = A_i.

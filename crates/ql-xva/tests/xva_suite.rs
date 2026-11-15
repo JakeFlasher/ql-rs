@@ -38,6 +38,83 @@ fn setup() -> (
     (curve, model, swap, cube)
 }
 
+fn v15_trade<T: Real>(
+    trade_id: &str,
+    asset_class: ql_xva::SaCcrAssetClassV15,
+    hedging_set: &str,
+    risk_factor_id: &str,
+    adjusted_notional_reporting: T,
+    supervisory_delta_sign: f64,
+    mtm_reporting: T,
+) -> ql_xva::SaCcrTradeV15<T> {
+    ql_xva::SaCcrTradeV15 {
+        trade_id: trade_id.into(),
+        netting_set_id: "ns".into(),
+        asset_class,
+        hedging_set: hedging_set.into(),
+        risk_factor_id: risk_factor_id.into(),
+        credit_or_equity_rating_bucket: 0,
+        adjusted_notional_reporting,
+        supervisory_delta_sign,
+        option_kind: ql_xva::SaCcrOptionKindV15::Linear,
+        option_underlying_price: T::one(),
+        option_strike: 1.0,
+        option_volatility_override: None,
+        start_years: 0.0,
+        end_years: 1.0,
+        mtm_reporting,
+    }
+}
+
+fn evaluate_v15<T: Real>(
+    trades: Vec<ql_xva::SaCcrTradeV15<T>>,
+    counterparty_id: &str,
+    cva_bucket_risk_weight: f64,
+    effective_maturity_years: f64,
+) -> ql_xva::SaCcrCapitalV15Report<T> {
+    evaluate_v15_with_profile(
+        ql_xva::RegulatoryProfileV15::BaselIII2023,
+        trades,
+        counterparty_id,
+        0.2,
+        cva_bucket_risk_weight,
+        effective_maturity_years,
+    )
+}
+
+fn evaluate_v15_with_profile<T: Real>(
+    profile: ql_xva::RegulatoryProfileV15,
+    trades: Vec<ql_xva::SaCcrTradeV15<T>>,
+    counterparty_id: &str,
+    counterparty_rw_ccr: f64,
+    cva_bucket_risk_weight: f64,
+    effective_maturity_years: f64,
+) -> ql_xva::SaCcrCapitalV15Report<T> {
+    ql_xva::try_evaluate_sa_ccr_capital_v15(&ql_xva::SaCcrCapitalV15Spec {
+        profile,
+        capital_ratio_requirement: 0.08,
+        kva_hurdle_rate: 0.1,
+        kva_horizon_years: 1.0,
+        kva_discount_factor: T::one(),
+        netting_sets: vec![ql_xva::SaCcrNettingSetSpecV15 {
+            netting_set_id: "ns".into(),
+            counterparty_id: counterparty_id.into(),
+            cva_bucket_risk_weight,
+            counterparty_rw_ccr,
+            effective_maturity_years,
+            margin: None,
+            trades,
+        }],
+        frtb_positions: Vec::new(),
+        caps: ql_xva::SaCcrCapitalCapsV15 {
+            max_total_ead: None,
+            max_total_rwa: None,
+            max_leverage_exposure: None,
+        },
+    })
+    .unwrap()
+}
+
 #[test]
 fn multi_netting_set_cube_keeps_legal_sets_separate() {
     let (curve, model, swap, _) = setup();
@@ -432,6 +509,570 @@ fn frtb_sa_ima_and_bilateral_xva_invariants() {
     );
     assert!(rep.fixed_point_iterations >= 4);
     assert!(rep.total_xva > 0.0 && rep.total_xva < rf.total_xva);
+}
+
+#[test]
+fn w15_sa_ccr_v15_checked_rc_multiplier_and_caps() {
+    use ql_ad::Dual2;
+    use ql_xva::{
+        FrtbJumpToDefaultPositionV15, RegulatoryProfileV15, SaCcrAssetClassV15,
+        SaCcrCapitalCapsV15, SaCcrCapitalV15Spec, SaCcrNettingSetSpecV15, SaCcrOptionKindV15,
+        SaCcrTradeV15, try_evaluate_sa_ccr_capital_v15,
+    };
+    type D = Dual2<2>;
+    let trade = SaCcrTradeV15 {
+        trade_id: "t1".into(),
+        netting_set_id: "ns".into(),
+        asset_class: SaCcrAssetClassV15::InterestRate,
+        hedging_set: "USD".into(),
+        risk_factor_id: "r1".into(),
+        credit_or_equity_rating_bucket: 1,
+        adjusted_notional_reporting: D::variable(1_000.0, 1),
+        supervisory_delta_sign: 1.0,
+        option_kind: SaCcrOptionKindV15::Linear,
+        option_underlying_price: D::from_value(1.0),
+        option_strike: 1.0,
+        option_volatility_override: None,
+        start_years: 0.0,
+        end_years: 1.0,
+        mtm_reporting: D::variable(10.0, 0),
+    };
+    let report = try_evaluate_sa_ccr_capital_v15(&SaCcrCapitalV15Spec {
+        profile: RegulatoryProfileV15::BaselIII2023,
+        capital_ratio_requirement: 0.08,
+        kva_hurdle_rate: 0.1,
+        kva_horizon_years: 1.0,
+        kva_discount_factor: D::from_value(0.98),
+        netting_sets: vec![SaCcrNettingSetSpecV15 {
+            netting_set_id: "ns".into(),
+            counterparty_id: "cp".into(),
+            cva_bucket_risk_weight: 0.02,
+            counterparty_rw_ccr: 0.2,
+            effective_maturity_years: 1.0,
+            margin: None,
+            trades: vec![trade],
+        }],
+        frtb_positions: vec![FrtbJumpToDefaultPositionV15 {
+            position_id: "p".into(),
+            obligor_id: "o".into(),
+            bucket_risk_weight: 0.03,
+            lgd: 0.6,
+            notional_or_face: D::from_value(100.0),
+            market_value: D::from_value(0.0),
+            is_long_credit_exposure: true,
+            rrao_notional: D::from_value(10.0),
+            rrao_exotic_weight: 0.01,
+        }],
+        caps: SaCcrCapitalCapsV15 {
+            max_total_ead: Some(0.0),
+            max_total_rwa: None,
+            max_leverage_exposure: None,
+        },
+    })
+    .unwrap();
+    assert!((report.netting_sets[0].replacement_cost.val() - 10.0).abs() < 1e-12);
+    assert!((report.netting_sets[0].addon_aggregate.val() - 5.0).abs() < 1e-12);
+    assert!((report.netting_sets[0].multiplier.val() - 1.0).abs() < 1e-12);
+    assert!((report.netting_sets[0].ead.val() - 21.0).abs() < 1e-12);
+    assert!((report.netting_sets[0].ccr_rwa.val() - 4.2).abs() < 1e-12);
+    let df_cva = RegulatoryProfileV15::cva_maturity_discount_factor(1.0);
+    let s_c = 15.0 * 0.02 * df_cva;
+    let expected_ba_cva = 0.65 * s_c;
+    assert!((report.ba_cva_capital.val() - expected_ba_cva).abs() < 1e-12);
+    let expected_market_rwa = (100.0 * 0.6 * 0.03 + 10.0 * 0.01) * 12.5;
+    let expected_total_rwa = 4.2 + expected_ba_cva * 12.5 + expected_market_rwa;
+    let expected_required_capital = expected_total_rwa * 0.08;
+    assert!((report.required_capital.val() - expected_required_capital).abs() < 1e-12);
+    assert!((report.kva_charge.val() - 0.98 * 0.1 * expected_required_capital).abs() < 1e-12);
+    assert!(!report.cap_status.ead_ok && !report.cap_status.is_feasible());
+    assert!(report.total_ead.all_lanes_finite());
+    assert!(report.total_ead.d2.iter().flatten().all(|x| x.is_finite()));
+}
+
+#[test]
+fn w15_sa_ccr_v15_risk_factor_netting_ba_cva_and_dual2() {
+    use ql_ad::Dual2;
+    use ql_xva::{RegulatoryProfileV15, SaCcrAssetClassV15};
+
+    type D = Dual2<1>;
+    let same_entity = evaluate_v15(
+        vec![
+            v15_trade(
+                "same-long",
+                SaCcrAssetClassV15::EquitySingleName,
+                "equity",
+                "same-equity",
+                D::variable(100.0, 0),
+                1.0,
+                D::zero(),
+            ),
+            v15_trade(
+                "same-short",
+                SaCcrAssetClassV15::EquitySingleName,
+                "equity",
+                "same-equity",
+                D::from_value(100.0),
+                -1.0,
+                D::zero(),
+            ),
+        ],
+        "cp",
+        0.0,
+        1.0,
+    );
+    assert_eq!(same_entity.netting_sets[0].addon_aggregate.val(), 0.0);
+    assert!(same_entity.netting_sets[0].non_differentiable);
+
+    let distinct_entities = evaluate_v15(
+        vec![
+            v15_trade(
+                "distinct-long",
+                SaCcrAssetClassV15::EquitySingleName,
+                "equity",
+                "equity-a",
+                100.0,
+                1.0,
+                0.0,
+            ),
+            v15_trade(
+                "distinct-short",
+                SaCcrAssetClassV15::EquitySingleName,
+                "equity",
+                "equity-b",
+                100.0,
+                -1.0,
+                0.0,
+            ),
+        ],
+        "cp",
+        0.0,
+        1.0,
+    );
+    let expected_distinct_addon = 100.0 * 0.32 * 1.5_f64.sqrt();
+    assert!(
+        (distinct_entities.netting_sets[0].addon_aggregate.val() - expected_distinct_addon).abs()
+            < 1e-12
+    );
+
+    let fx_net = evaluate_v15(
+        vec![
+            v15_trade(
+                "fx-long",
+                SaCcrAssetClassV15::ForeignExchange,
+                "USD/EUR",
+                "fx-a",
+                100.0,
+                1.0,
+                0.0,
+            ),
+            v15_trade(
+                "fx-short",
+                SaCcrAssetClassV15::ForeignExchange,
+                "USD/EUR",
+                "fx-b",
+                100.0,
+                -1.0,
+                0.0,
+            ),
+        ],
+        "cp",
+        0.0,
+        1.0,
+    );
+    assert_eq!(fx_net.netting_sets[0].addon_aggregate.val(), 0.0);
+
+    let mut cva_set_one = v15_trade(
+        "cva-one",
+        SaCcrAssetClassV15::InterestRate,
+        "USD",
+        "cva-one",
+        0.0,
+        1.0,
+        10.0,
+    );
+    cva_set_one.netting_set_id = "ns1".into();
+    let mut cva_set_two = v15_trade(
+        "cva-two",
+        SaCcrAssetClassV15::InterestRate,
+        "USD",
+        "cva-two",
+        0.0,
+        1.0,
+        10.0,
+    );
+    cva_set_two.netting_set_id = "ns2".into();
+    let cva_report = ql_xva::try_evaluate_sa_ccr_capital_v15(&ql_xva::SaCcrCapitalV15Spec {
+        profile: RegulatoryProfileV15::BaselIII2023,
+        capital_ratio_requirement: 0.08,
+        kva_hurdle_rate: 0.1,
+        kva_horizon_years: 1.0,
+        kva_discount_factor: 1.0,
+        netting_sets: vec![
+            ql_xva::SaCcrNettingSetSpecV15 {
+                netting_set_id: "ns1".into(),
+                counterparty_id: "cp1".into(),
+                cva_bucket_risk_weight: 0.02,
+                counterparty_rw_ccr: 0.2,
+                effective_maturity_years: 1.0,
+                margin: None,
+                trades: vec![cva_set_one],
+            },
+            ql_xva::SaCcrNettingSetSpecV15 {
+                netting_set_id: "ns2".into(),
+                counterparty_id: "cp2".into(),
+                cva_bucket_risk_weight: 0.02,
+                counterparty_rw_ccr: 0.2,
+                effective_maturity_years: 2.0,
+                margin: None,
+                trades: vec![cva_set_two],
+            },
+        ],
+        frtb_positions: Vec::new(),
+        caps: ql_xva::SaCcrCapitalCapsV15 {
+            max_total_ead: None,
+            max_total_rwa: None,
+            max_leverage_exposure: None,
+        },
+    })
+    .unwrap();
+    let s1 = 10.0 * 0.02 * RegulatoryProfileV15::cva_maturity_discount_factor(1.0);
+    let s2 = 10.0 * 0.02 * 2.0 * RegulatoryProfileV15::cva_maturity_discount_factor(2.0);
+    let expected_ba = 0.65 * (0.25 * (s1 + s2).powi(2) + 0.75 * (s1 * s1 + s2 * s2)).sqrt();
+    assert!((cva_report.ba_cva_capital - expected_ba).abs() < 1e-12);
+
+    let scalar_ead = |x: f64, y: f64| {
+        evaluate_v15(
+            vec![
+                v15_trade(
+                    "fd-a",
+                    SaCcrAssetClassV15::EquitySingleName,
+                    "equity",
+                    "fd-a",
+                    x,
+                    1.0,
+                    -100.0,
+                ),
+                v15_trade(
+                    "fd-b",
+                    SaCcrAssetClassV15::EquitySingleName,
+                    "equity",
+                    "fd-b",
+                    y,
+                    1.0,
+                    0.0,
+                ),
+            ],
+            "cp",
+            0.0,
+            1.0,
+        )
+        .total_ead
+        .val()
+    };
+    let dual2_report = evaluate_v15(
+        vec![
+            v15_trade(
+                "fd-a",
+                SaCcrAssetClassV15::EquitySingleName,
+                "equity",
+                "fd-a",
+                D::variable(100.0, 0),
+                1.0,
+                D::from_value(-100.0),
+            ),
+            v15_trade(
+                "fd-b",
+                SaCcrAssetClassV15::EquitySingleName,
+                "equity",
+                "fd-b",
+                D::from_value(80.0),
+                1.0,
+                D::zero(),
+            ),
+        ],
+        "cp",
+        0.0,
+        1.0,
+    );
+    let h = 1e-3;
+    let d1_fd = (scalar_ead(100.0 + h, 80.0) - scalar_ead(100.0 - h, 80.0)) / (2.0 * h);
+    let d2_fd = (scalar_ead(100.0 + h, 80.0) - 2.0 * scalar_ead(100.0, 80.0)
+        + scalar_ead(100.0 - h, 80.0))
+        / (h * h);
+    assert!((dual2_report.total_ead.d1[0] - d1_fd).abs() < 1e-7);
+    assert!((dual2_report.total_ead.d2[0][0] - d2_fd).abs() < 1e-6);
+}
+
+#[test]
+fn w15_sa_ccr_v15_profile_schedules_scale_capital_and_sensitivities() {
+    use ql_ad::{Dual, Dual2};
+    use ql_xva::{RegulatoryProfileV15, SaCcrAssetClassV15};
+
+    let df = RegulatoryProfileV15::cva_maturity_discount_factor(1.0);
+    let cases = [
+        ("ig-corp-020", 0.65, 0.020, 0.75, 0.025),
+        ("ig-corp-030", 0.65, 0.030, 0.75, 0.035),
+        ("grade-a-bank", 0.30, 0.005, 0.40, 0.007),
+    ];
+    for (trade_id, basel_ccr, basel_cva, nfra_ccr, nfra_cva) in cases {
+        let basel = evaluate_v15_with_profile(
+            RegulatoryProfileV15::BaselIII2023,
+            vec![v15_trade(
+                trade_id,
+                SaCcrAssetClassV15::InterestRate,
+                "USD",
+                "profile-schedule",
+                1_000.0,
+                1.0,
+                10.0,
+            )],
+            "cp",
+            basel_ccr,
+            basel_cva,
+            1.0,
+        );
+        let nfra = evaluate_v15_with_profile(
+            RegulatoryProfileV15::NfraOrder4_2023,
+            vec![v15_trade(
+                trade_id,
+                SaCcrAssetClassV15::InterestRate,
+                "USD",
+                "profile-schedule",
+                1_000.0,
+                1.0,
+                10.0,
+            )],
+            "cp",
+            basel_ccr,
+            basel_cva,
+            1.0,
+        );
+        let ead = basel.total_ead;
+        let expected_ba = |rw: f64| {
+            let s = (ead / 1.4) * rw * df;
+            0.65 * (0.25 * s * s + 0.75 * s * s).sqrt()
+        };
+        let expected_basel_ba = expected_ba(basel_cva);
+        let expected_nfra_ba = expected_ba(nfra_cva);
+        assert!((basel.netting_sets[0].ccr_rwa - ead * basel_ccr).abs() < 1e-12);
+        assert!((nfra.netting_sets[0].ccr_rwa - ead * nfra_ccr).abs() < 1e-12);
+        assert!((basel.ba_cva_capital - expected_basel_ba).abs() < 1e-12);
+        assert!((nfra.ba_cva_capital - expected_nfra_ba).abs() < 1e-12);
+        assert!(nfra.ccr_rwa > basel.ccr_rwa);
+        assert!(nfra.ba_cva_capital > basel.ba_cva_capital);
+        assert!(nfra.cva_rwa > basel.cva_rwa);
+        assert!(nfra.total_rwa > basel.total_rwa);
+        assert!(nfra.required_capital > basel.required_capital);
+        assert!(nfra.kva_charge > basel.kva_charge);
+
+        type D = Dual<2>;
+        let basel_dual = evaluate_v15_with_profile(
+            RegulatoryProfileV15::BaselIII2023,
+            vec![v15_trade(
+                trade_id,
+                SaCcrAssetClassV15::InterestRate,
+                "USD",
+                "profile-schedule",
+                D::variable(1_000.0, 0),
+                1.0,
+                D::variable(10.0, 1),
+            )],
+            "cp",
+            basel_ccr,
+            basel_cva,
+            1.0,
+        );
+        let nfra_dual = evaluate_v15_with_profile(
+            RegulatoryProfileV15::NfraOrder4_2023,
+            vec![v15_trade(
+                trade_id,
+                SaCcrAssetClassV15::InterestRate,
+                "USD",
+                "profile-schedule",
+                D::variable(1_000.0, 0),
+                1.0,
+                D::variable(10.0, 1),
+            )],
+            "cp",
+            basel_ccr,
+            basel_cva,
+            1.0,
+        );
+        assert_eq!(basel_dual.total_ead.val, nfra_dual.total_ead.val);
+        assert_eq!(basel_dual.total_ead.d, nfra_dual.total_ead.d);
+        for i in 0..2 {
+            assert!(
+                (nfra_dual.ccr_rwa.d[i] - basel_dual.ccr_rwa.d[i] * (nfra_ccr / basel_ccr)).abs()
+                    < 1e-12
+            );
+            assert!(
+                (nfra_dual.ba_cva_capital.d[i]
+                    - basel_dual.ba_cva_capital.d[i] * (nfra_cva / basel_cva))
+                    .abs()
+                    < 1e-12
+            );
+        }
+        assert!(nfra_dual.ccr_rwa.val > basel_dual.ccr_rwa.val);
+        assert!(nfra_dual.ba_cva_capital.val > basel_dual.ba_cva_capital.val);
+        assert!(nfra_dual.cva_rwa.val > basel_dual.cva_rwa.val);
+        assert!(nfra_dual.total_rwa.val > basel_dual.total_rwa.val);
+        assert!(nfra_dual.required_capital.val > basel_dual.required_capital.val);
+        assert!(nfra_dual.kva_charge.val > basel_dual.kva_charge.val);
+
+        type D2 = Dual2<2>;
+        let basel_dual2 = evaluate_v15_with_profile(
+            RegulatoryProfileV15::BaselIII2023,
+            vec![v15_trade(
+                trade_id,
+                SaCcrAssetClassV15::InterestRate,
+                "USD",
+                "profile-schedule",
+                D2::variable(1_000.0, 0),
+                1.0,
+                D2::variable(10.0, 1),
+            )],
+            "cp",
+            basel_ccr,
+            basel_cva,
+            1.0,
+        );
+        let nfra_dual2 = evaluate_v15_with_profile(
+            RegulatoryProfileV15::NfraOrder4_2023,
+            vec![v15_trade(
+                trade_id,
+                SaCcrAssetClassV15::InterestRate,
+                "USD",
+                "profile-schedule",
+                D2::variable(1_000.0, 0),
+                1.0,
+                D2::variable(10.0, 1),
+            )],
+            "cp",
+            basel_ccr,
+            basel_cva,
+            1.0,
+        );
+        assert_eq!(basel_dual2.total_ead.val(), nfra_dual2.total_ead.val());
+        assert_eq!(basel_dual2.total_ead.d1, nfra_dual2.total_ead.d1);
+        assert_eq!(basel_dual2.total_ead.d2, nfra_dual2.total_ead.d2);
+        for i in 0..2 {
+            assert!(
+                (nfra_dual2.ccr_rwa.d1[i] - basel_dual2.ccr_rwa.d1[i] * (nfra_ccr / basel_ccr))
+                    .abs()
+                    < 1e-12
+            );
+            assert!(
+                (nfra_dual2.ba_cva_capital.d1[i]
+                    - basel_dual2.ba_cva_capital.d1[i] * (nfra_cva / basel_cva))
+                    .abs()
+                    < 1e-12
+            );
+            for j in 0..2 {
+                assert!(
+                    (nfra_dual2.ccr_rwa.d2[i][j]
+                        - basel_dual2.ccr_rwa.d2[i][j] * (nfra_ccr / basel_ccr))
+                        .abs()
+                        < 1e-12
+                );
+                assert!(
+                    (nfra_dual2.ba_cva_capital.d2[i][j]
+                        - basel_dual2.ba_cva_capital.d2[i][j] * (nfra_cva / basel_cva))
+                        .abs()
+                        < 1e-12
+                );
+            }
+        }
+        assert!(nfra_dual2.ccr_rwa.val() > basel_dual2.ccr_rwa.val());
+        assert!(nfra_dual2.ba_cva_capital.val() > basel_dual2.ba_cva_capital.val());
+        assert!(nfra_dual2.cva_rwa.val() > basel_dual2.cva_rwa.val());
+        assert!(nfra_dual2.total_rwa.val() > basel_dual2.total_rwa.val());
+        assert!(nfra_dual2.required_capital.val() > basel_dual2.required_capital.val());
+        assert!(nfra_dual2.kva_charge.val() > basel_dual2.kva_charge.val());
+    }
+}
+
+#[test]
+fn w15_sa_ccr_v15_profile_schedules_preserve_zero_weights() {
+    use ql_ad::Dual2;
+    use ql_xva::{RegulatoryProfileV15, SaCcrAssetClassV15};
+
+    let make_trade = |trade_id: &str| {
+        v15_trade(
+            trade_id,
+            SaCcrAssetClassV15::InterestRate,
+            "USD",
+            "zero-weight",
+            1_000.0,
+            1.0,
+            10.0,
+        )
+    };
+    let basel = evaluate_v15_with_profile(
+        RegulatoryProfileV15::BaselIII2023,
+        vec![make_trade("zero-f64")],
+        "cp",
+        0.0,
+        0.0,
+        1.0,
+    );
+    let nfra = evaluate_v15_with_profile(
+        RegulatoryProfileV15::NfraOrder4_2023,
+        vec![make_trade("zero-f64")],
+        "cp",
+        0.0,
+        0.0,
+        1.0,
+    );
+    for report in [&basel, &nfra] {
+        assert_eq!(report.netting_sets[0].ccr_rwa, 0.0);
+        assert_eq!(report.ba_cva_capital, 0.0);
+        assert_eq!(report.cva_rwa, 0.0);
+    }
+
+    type D = Dual2<2>;
+    let make_dual_trade = |trade_id: &str| {
+        v15_trade(
+            trade_id,
+            SaCcrAssetClassV15::InterestRate,
+            "USD",
+            "zero-weight",
+            D::variable(1_000.0, 0),
+            1.0,
+            D::variable(10.0, 1),
+        )
+    };
+    let basel_dual = evaluate_v15_with_profile(
+        RegulatoryProfileV15::BaselIII2023,
+        vec![make_dual_trade("zero-dual")],
+        "cp",
+        0.0,
+        0.0,
+        1.0,
+    );
+    let nfra_dual = evaluate_v15_with_profile(
+        RegulatoryProfileV15::NfraOrder4_2023,
+        vec![make_dual_trade("zero-dual")],
+        "cp",
+        0.0,
+        0.0,
+        1.0,
+    );
+    for report in [&basel_dual, &nfra_dual] {
+        assert_eq!(report.netting_sets[0].ccr_rwa.val(), 0.0);
+        assert!(report.netting_sets[0].ccr_rwa.d1.iter().all(|&x| x == 0.0));
+        assert!(
+            report.netting_sets[0]
+                .ccr_rwa
+                .d2
+                .iter()
+                .flatten()
+                .all(|&x| x == 0.0)
+        );
+        assert_eq!(report.ba_cva_capital.val(), 0.0);
+        assert!(report.ba_cva_capital.d1.iter().all(|&x| x == 0.0));
+        assert!(report.ba_cva_capital.d2.iter().flatten().all(|&x| x == 0.0));
+        assert_eq!(report.cva_rwa.val(), 0.0);
+    }
 }
 
 #[test]

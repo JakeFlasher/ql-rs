@@ -78,10 +78,10 @@ fn inlined_catalog_workloads_have_finite_ad_fd_partials() {
 fn all_benchmark_suites_have_numerical_parity() {
     let rows = ql_benches::run_all_benchmark_suites_with_config(0, 1);
     assert!(!rows.is_empty());
-    assert_eq!(rows.len(), 163);
+    assert_eq!(rows.len(), 164);
     assert_eq!(
         rows.last().unwrap().id,
-        "163_ccb_multipillar_curve_quote_ift_and_upfront_hedge_bnb"
+        "164_xcy_curve_quote_sa_ccr_capital_bnb_v15"
     );
     for row in rows {
         assert!(row.parity_ok, "{} parity flag is false", row.id);
@@ -91,6 +91,21 @@ fn all_benchmark_suites_have_numerical_parity() {
             "{} parity error",
             row.id
         );
+    }
+}
+
+#[test]
+#[ignore = "release timing, both real orders; does not publish"]
+fn capital_margin_bnb_v15_primary_timing() {
+    for reversed in [false, true] {
+        let row = ql_benches::benchmark_capital_margin_bnb_v15_ordered(5, reversed);
+        println!(
+            "Suite 164 reversed={reversed}: baseline={} ns, optimized={} ns, speedup={}x",
+            row.baseline_median_ns, row.sota_median_ns, row.speedup
+        );
+        assert!(row.parity_ok);
+        assert_eq!((row.parity_diff, row.max_abs_diff), (0.0, 0.0));
+        assert!(row.speedup >= 1.8, "Suite 164 timing floor missed: {row:?}");
     }
 }
 

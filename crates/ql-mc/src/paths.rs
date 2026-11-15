@@ -62,6 +62,7 @@ impl GbmSoaSimulator {
         let log_spot = Simd::<f64, 8>::splat(self.spot.ln());
         let mut sum = 0.0;
         let mut ss = 0.0;
+        let mut samples = 0usize;
         for b in 0..n_batches {
             let mut log_s_pos = log_spot;
             let mut log_s_neg = log_s_pos;
@@ -87,19 +88,30 @@ impl GbmSoaSimulator {
             let neg = pay_neg.to_array();
             let base = b * 16;
             for lane in 0..8 {
-                if base + lane < self.n_paths {
+                let has_pos = base + lane < self.n_paths;
+                let has_neg = base + lane + 8 < self.n_paths;
+                if has_pos && has_neg {
+                    // Treat an antithetic pair as one effective observation;
+                    // reporting a path-level SE understates the estimator's
+                    // uncertainty whenever the pair correlation is negative.
+                    let pair = 0.5 * (pos[lane] + neg[lane]) * df;
+                    sum += pair;
+                    ss += pair * pair;
+                    samples += 1;
+                } else if has_pos {
                     let pay = pos[lane] * df;
                     sum += pay;
                     ss += pay * pay;
-                }
-                if base + lane + 8 < self.n_paths {
+                    samples += 1;
+                } else if has_neg {
                     let pay = neg[lane] * df;
                     sum += pay;
                     ss += pay * pay;
+                    samples += 1;
                 }
             }
         }
-        let n_eff = self.n_paths.max(1) as f64;
+        let n_eff = samples.max(1) as f64;
         let mean = sum / n_eff;
         let se = ((ss / n_eff - mean * mean).max(0.0) / n_eff).sqrt();
         (mean, se)
@@ -165,6 +177,21 @@ impl GbmSoaSimulator {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct AsianArithmeticRqmcSpec<'a> {
+    pub spot: f64,
+    pub strike: f64,
+    pub rate: f64,
+    pub div: f64,
+    pub vol: f64,
+    pub fixing_times: &'a [f64],
+    pub expiry: f64,
+    pub is_call: bool,
+    pub points_per_scramble: u32,
+    pub scrambles: u32,
+    pub seed: u32,
+}
+
 /// Randomized Owen-scrambled Sobol Asian arithmetic-average pricer using the
 /// same Brownian bridge construction as the QMC simulator.
 #[allow(clippy::too_many_arguments)]
@@ -181,10 +208,66 @@ pub fn price_asian_arithmetic_rqmc(
     scrambles: u32,
     seed: u32,
 ) -> (f64, f64) {
-    assert!(
-        fixing_times.len() <= 64,
-        "RQMC Asian supports at most 64 fixings"
-    );
+    let spec = AsianArithmeticRqmcSpec {
+        spot,
+        strike,
+        rate,
+        div,
+        vol,
+        fixing_times,
+        expiry,
+        is_call,
+        points_per_scramble,
+        scrambles,
+        seed,
+    };
+    try_price_asian_arithmetic_rqmc(&spec).expect("valid RQMC Asian inputs")
+}
+
+pub fn try_price_asian_arithmetic_rqmc(
+    spec: &AsianArithmeticRqmcSpec<'_>,
+) -> Result<(f64, f64), String> {
+    let AsianArithmeticRqmcSpec {
+        spot,
+        strike,
+        rate,
+        div,
+        vol,
+        fixing_times,
+        expiry,
+        is_call,
+        points_per_scramble,
+        scrambles,
+        seed,
+    } = *spec;
+    if !spot.is_finite()
+        || spot <= 0.0
+        || !strike.is_finite()
+        || strike < 0.0
+        || !rate.is_finite()
+        || !div.is_finite()
+        || !vol.is_finite()
+        || vol < 0.0
+        || !expiry.is_finite()
+        || expiry <= 0.0
+    {
+        return Err("RQMC Asian parameters must be finite with positive spot/expiry".into());
+    }
+    if fixing_times.is_empty() || fixing_times.len() > 64 {
+        return Err("RQMC Asian requires between one and 64 fixings".into());
+    }
+    if !fixing_times
+        .iter()
+        .all(|t| t.is_finite() && *t > 0.0 && *t <= expiry)
+        || !fixing_times.windows(2).all(|w| w[1] > w[0])
+    {
+        return Err(
+            "fixing times must be finite, positive, strictly increasing, and <= expiry".into(),
+        );
+    }
+    if points_per_scramble == 0 || scrambles == 0 {
+        return Err("RQMC points and scrambles must be positive".into());
+    }
     let times = fixing_times.to_vec();
     let bridge = crate::BrownianBridge::new(times);
     let mut drifts = [0.0f64; 64];
@@ -197,7 +280,7 @@ pub fn price_asian_arithmetic_rqmc(
     let df = (-rate * expiry).exp();
     let log_spot = spot.ln();
     let n_fix = fixing_times.len().max(1) as f64;
-    crate::rqmc_estimate_with_stderr(
+    Ok(crate::rqmc_estimate_with_stderr(
         fixing_times.len(),
         points_per_scramble,
         scrambles,
@@ -226,7 +309,7 @@ pub fn price_asian_arithmetic_rqmc(
             };
             0.5 * (payoff(avg_pos) + payoff(avg_neg)) * df
         },
-    )
+    ))
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]

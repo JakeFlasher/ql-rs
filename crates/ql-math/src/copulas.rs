@@ -2,6 +2,12 @@ use crate::{bivariate_normal_cdf, inv_norm_cdf};
 use ql_ad::Real;
 
 fn clamp_unit<T: Real>(x: T) -> T {
+    // `min_val`/`max_val` are value-selecting operations; on a NaN they would
+    // otherwise select the finite bound and erase the invalid input (and any
+    // poisoned forward lanes).  Propagate the failure before tail clamping.
+    if !x.all_lanes_finite() {
+        return T::from_f64(f64::NAN);
+    }
     x.max_val(T::from_f64(1e-14))
         .min_val(T::from_f64(1.0 - 1e-14))
 }

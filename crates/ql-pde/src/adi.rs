@@ -147,6 +147,65 @@ impl Fd2dHestonEngine {
             false,
             None,
             None,
+            None,
+        )
+    }
+
+    fn price_european_with_theta<T: Real>(
+        &self,
+        p: &HestonParams<T>,
+        spot: T,
+        strike: T,
+        rate: T,
+        div: T,
+        expiry: T,
+        is_call: bool,
+        theta: T,
+    ) -> T {
+        self.solve(
+            p,
+            spot,
+            strike,
+            None,
+            None,
+            T::zero(),
+            rate,
+            div,
+            expiry,
+            is_call,
+            false,
+            None,
+            None,
+            Some(theta),
+        )
+    }
+
+    fn price_american_with_theta<T: Real>(
+        &self,
+        p: &HestonParams<T>,
+        spot: T,
+        strike: T,
+        rate: T,
+        div: T,
+        expiry: T,
+        is_call: bool,
+        theta: T,
+    ) -> T {
+        self.solve(
+            p,
+            spot,
+            strike,
+            None,
+            None,
+            T::zero(),
+            rate,
+            div,
+            expiry,
+            is_call,
+            true,
+            None,
+            None,
+            Some(theta),
         )
     }
 
@@ -176,6 +235,7 @@ impl Fd2dHestonEngine {
             false,
             Some(rebate),
             lower_barrier.or(upper_barrier).map(f64::ln),
+            None,
         )
     }
 
@@ -202,6 +262,7 @@ impl Fd2dHestonEngine {
             expiry,
             is_call,
             true,
+            None,
             None,
             None,
         )
@@ -240,6 +301,7 @@ impl Fd2dHestonEngine {
             false,
             None,
             lower_barrier.or(upper_barrier).map(f64::ln),
+            None,
         )
     }
 
@@ -307,6 +369,7 @@ impl Fd2dHestonEngine {
                     false,
                     None,
                     Some(option.barrier.ln()),
+                    None,
                 );
                 let out_no_rebate = self.price_knockout_barrier(
                     p,
@@ -493,6 +556,7 @@ impl Fd2dHestonEngine {
         di: &mut [T],
         up: &mut [T],
         tri_scratch: &mut [T],
+        reuse_factors: bool,
     ) {
         let nx = g.x.nodes.len();
         let nv = g.v.nodes.len();
@@ -501,37 +565,41 @@ impl Fd2dHestonEngine {
             out[(nx - 1) * nv + j] = bc_high;
         }
         let z = theta * h;
-        lo.fill(T::zero());
-        di.fill(T::one());
-        up.fill(T::zero());
-        for j in 0..nv {
-            let v = T::from_f64(g.v.nodes[j]);
-            if j == 0 {
-                let dv = g.v.nodes[1] - g.v.nodes[0];
-                di[j] =
-                    T::one() + z * (p.kappa * p.theta / T::from_f64(dv) + T::from_f64(0.5) * rate);
-                up[j] = -z * p.kappa * p.theta / T::from_f64(dv);
-            } else if j == nv - 1 {
-                di[j] = T::one() + z * T::from_f64(0.5) * rate;
-            } else {
-                let mu = p.kappa * (p.theta - v);
-                let diff = T::from_f64(0.5) * p.sigma_v * p.sigma_v * v;
-                lo[j] = -z
-                    * (mu * T::from_f64(g.v.first_minus[j])
-                        + diff * T::from_f64(g.v.second_minus[j]));
-                di[j] = T::one()
-                    - z * (mu * T::from_f64(g.v.first_zero[j])
-                        + diff * T::from_f64(g.v.second_zero[j])
-                        - T::from_f64(0.5) * rate);
-                up[j] = -z
-                    * (mu * T::from_f64(g.v.first_plus[j])
-                        + diff * T::from_f64(g.v.second_plus[j]));
-            }
+        if !reuse_factors {
+            lo.fill(T::zero());
+            di.fill(T::one());
+            up.fill(T::zero());
         }
-        tri_scratch[0] = if nv > 1 { up[0] / di[0] } else { T::zero() };
-        for j in 1..nv {
-            di[j] -= lo[j] * tri_scratch[j - 1];
-            tri_scratch[j] = if j + 1 < nv { up[j] / di[j] } else { T::zero() };
+        if !reuse_factors {
+            for j in 0..nv {
+                let v = T::from_f64(g.v.nodes[j]);
+                if j == 0 {
+                    let dv = g.v.nodes[1] - g.v.nodes[0];
+                    di[j] = T::one()
+                        + z * (p.kappa * p.theta / T::from_f64(dv) + T::from_f64(0.5) * rate);
+                    up[j] = -z * p.kappa * p.theta / T::from_f64(dv);
+                } else if j == nv - 1 {
+                    di[j] = T::one() + z * T::from_f64(0.5) * rate;
+                } else {
+                    let mu = p.kappa * (p.theta - v);
+                    let diff = T::from_f64(0.5) * p.sigma_v * p.sigma_v * v;
+                    lo[j] = -z
+                        * (mu * T::from_f64(g.v.first_minus[j])
+                            + diff * T::from_f64(g.v.second_minus[j]));
+                    di[j] = T::one()
+                        - z * (mu * T::from_f64(g.v.first_zero[j])
+                            + diff * T::from_f64(g.v.second_zero[j])
+                            - T::from_f64(0.5) * rate);
+                    up[j] = -z
+                        * (mu * T::from_f64(g.v.first_plus[j])
+                            + diff * T::from_f64(g.v.second_plus[j]));
+                }
+            }
+            tri_scratch[0] = if nv > 1 { up[0] / di[0] } else { T::zero() };
+            for j in 1..nv {
+                di[j] -= lo[j] * tri_scratch[j - 1];
+                tri_scratch[j] = if j + 1 < nv { up[j] / di[j] } else { T::zero() };
+            }
         }
         for i in 1..nx - 1 {
             if knocked[i] {
@@ -566,6 +634,7 @@ impl Fd2dHestonEngine {
         american: bool,
         terminal_rebate: Option<T>,
         grid_center: Option<f64>,
+        theta_override: Option<T>,
     ) -> T {
         let center = grid_center.unwrap_or_else(|| {
             lower_barrier
@@ -631,7 +700,11 @@ impl Fd2dHestonEngine {
             let (h, th, scheme) = if step < 2 {
                 (dt * 0.5, T::one(), AdiScheme::Douglas)
             } else {
-                (dt, T::from_f64(self.theta), self.scheme)
+                (
+                    dt,
+                    theta_override.unwrap_or_else(|| T::from_f64(self.theta)),
+                    self.scheme,
+                )
             };
             tau += h;
             let df_r = (-rate * tau).exp();
@@ -711,6 +784,7 @@ impl Fd2dHestonEngine {
                 &mut scratch.v_di,
                 &mut scratch.v_up,
                 &mut scratch.v_tri,
+                false,
             );
 
             match scheme {
@@ -804,6 +878,7 @@ impl Fd2dHestonEngine {
                         &mut scratch.v_di,
                         &mut scratch.v_up,
                         &mut scratch.v_tri,
+                        true,
                     );
                 }
             }
@@ -919,7 +994,7 @@ pub fn solve_inthout_foulon_heston_adi_and_early_exercise<T: Real>(
     let optimal_mcs_theta =
         T::from_f64(1.0 / 3.0).max_val(s.params.rho.abs() * T::from_f64(2.0 / 3.0));
     let optimal_hv_theta = T::from_f64(1.0 - 0.5 * std::f64::consts::SQRT_2);
-    let m = e(AdiScheme::ModifiedCraigSneyd, optimal_mcs_theta.val()).price_european(
+    let m = e(AdiScheme::ModifiedCraigSneyd, optimal_mcs_theta.val()).price_european_with_theta(
         &s.params,
         s.spot,
         s.strike,
@@ -927,8 +1002,9 @@ pub fn solve_inthout_foulon_heston_adi_and_early_exercise<T: Real>(
         s.dividend_yield,
         s.expiry,
         !s.is_put,
+        optimal_mcs_theta,
     );
-    let hv = e(AdiScheme::HundsdorferVerwer, optimal_hv_theta.val()).price_european(
+    let hv = e(AdiScheme::HundsdorferVerwer, optimal_hv_theta.val()).price_european_with_theta(
         &s.params,
         s.spot,
         s.strike,
@@ -936,8 +1012,9 @@ pub fn solve_inthout_foulon_heston_adi_and_early_exercise<T: Real>(
         s.dividend_yield,
         s.expiry,
         !s.is_put,
+        optimal_hv_theta,
     );
-    let am = e(AdiScheme::ModifiedCraigSneyd, optimal_mcs_theta.val()).price_american(
+    let am = e(AdiScheme::ModifiedCraigSneyd, optimal_mcs_theta.val()).price_american_with_theta(
         &s.params,
         s.spot,
         s.strike,
@@ -945,6 +1022,7 @@ pub fn solve_inthout_foulon_heston_adi_and_early_exercise<T: Real>(
         s.dividend_yield,
         s.expiry,
         !s.is_put,
+        optimal_mcs_theta,
     );
     let half = Fd2dHestonEngine {
         nx: s.nx.max(10),
@@ -953,7 +1031,7 @@ pub fn solve_inthout_foulon_heston_adi_and_early_exercise<T: Real>(
         theta: optimal_mcs_theta.val(),
         scheme: AdiScheme::ModifiedCraigSneyd,
     }
-    .price_european(
+    .price_european_with_theta(
         &s.params,
         s.spot,
         s.strike,
@@ -961,6 +1039,7 @@ pub fn solve_inthout_foulon_heston_adi_and_early_exercise<T: Real>(
         s.dividend_yield,
         s.expiry,
         !s.is_put,
+        optimal_mcs_theta,
     );
     IntHoutFoulonHestonAdiReport {
         feller_ratio: s.params.feller_ratio(),

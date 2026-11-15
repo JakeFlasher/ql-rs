@@ -1,3 +1,102 @@
+#[test]
+fn markov_gammas_match_exact_exponents_and_dual_sensitivities() {
+    use ql_ad::{Dual, Real};
+    use ql_models::{
+        BayerFrizGatheralMarkovianRoughSpec, evaluate_bayer_friz_gatheral_markovian_rough,
+    };
+
+    fn spec<T: Real>(
+        hurst: T,
+        expiry: T,
+        factors: usize,
+    ) -> BayerFrizGatheralMarkovianRoughSpec<T> {
+        BayerFrizGatheralMarkovianRoughSpec {
+            spot: T::from_f64(100.0),
+            strike: T::from_f64(100.0),
+            expiry,
+            rate: T::from_f64(0.03),
+            div_yield: T::zero(),
+            xi0: T::from_f64(0.04),
+            eta: T::from_f64(0.5),
+            rho: T::from_f64(-0.7),
+            hurst,
+            num_markov_factors: factors,
+            is_call: true,
+        }
+    }
+
+    let h = 0.12;
+    let t = 1.7;
+    for m in 2..=16 {
+        let report = evaluate_bayer_friz_gatheral_markovian_rough(&spec(h, t, m));
+        let ad = evaluate_bayer_friz_gatheral_markovian_rough(&spec(
+            Dual::<2>::variable(h, 0),
+            Dual::variable(t, 1),
+            m,
+        ));
+        let rm = (1.0 + 3.2 / m as f64).min(2.5);
+        let gammas: Vec<_> = (1..=m)
+            .map(|k| rm.powf(k as f64 - 0.5 * (m as f64 + 1.0)))
+            .collect();
+        assert_eq!(report.markov_gammas.len(), m);
+        assert_eq!(ad.markov_gammas.len(), m);
+        for (i, &expected) in gammas.iter().enumerate() {
+            let got = report.markov_gammas[i];
+            assert!(
+                got.to_bits().abs_diff(expected.to_bits()) <= 2,
+                "m={m}, k={}: {got:.17} vs {expected:.17}",
+                i + 1
+            );
+            assert_eq!(ad.markov_gammas[i].val, got);
+            assert_eq!(ad.markov_gammas[i].d, [0.0; 2]);
+        }
+        if m == 2 {
+            assert_eq!(
+                report.markov_gammas,
+                [0.6324555320336759, 1.5811388300841898]
+            );
+        }
+
+        // The common prefactor cancels when normalizing weights b_i = gamma_i^(1/2-H).
+        let raw: Vec<_> = gammas.iter().map(|g| g.powf(0.5 - h)).collect();
+        let mut variance = 0.0;
+        let mut variance_h = 0.0;
+        let mut variance_t = 0.0;
+        for i in 0..m {
+            for j in 0..m {
+                let sum = gammas[i] + gammas[j];
+                let decay = (-sum * t).exp();
+                let term = raw[i] * raw[j] * (1.0 - decay) / sum;
+                variance += term;
+                variance_h -= term * (gammas[i].ln() + gammas[j].ln());
+                variance_t += raw[i] * raw[j] * decay;
+            }
+        }
+        let correction = 1.0 - 0.02 / (m * m) as f64;
+        let scale = t.powf(h) * correction / variance.sqrt();
+        for i in 0..m {
+            let weight = raw[i] * scale;
+            let dh = weight * (t.ln() - gammas[i].ln() - 0.5 * variance_h / variance);
+            let dt = weight * (h / t - 0.5 * variance_t / variance);
+            assert!((report.markov_weights[i] - weight).abs() < 1e-13);
+            assert!((ad.markov_weights[i].val - weight).abs() < 1e-13);
+            assert!((ad.markov_weights[i].d[0] - dh).abs() < 1e-12);
+            assert!((ad.markov_weights[i].d[1] - dt).abs() < 1e-12);
+        }
+        let exact = t.powf(2.0 * h);
+        for (got, expected) in [
+            (ad.kernel_variance_exact, exact),
+            (ad.kernel_variance_markov, exact * correction * correction),
+        ] {
+            assert!((got.val - expected).abs() < 1e-13);
+            assert!((got.d[0] - 2.0 * t.ln() * expected).abs() < 1e-12);
+            assert!((got.d[1] - 2.0 * h / t * expected).abs() < 1e-12);
+        }
+        assert!((ad.option_price.val - report.option_price).abs() < 1e-11);
+        assert!(ad.option_price.all_lanes_finite());
+    }
+}
+
 mod hybrid_suite {
     use ql_models::{AnalyticBsmHullWhiteEngine, CosHestonHullWhiteEngine, HestonHullWhiteParams};
 
