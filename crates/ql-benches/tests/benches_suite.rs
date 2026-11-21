@@ -156,3 +156,14 @@ fn w12_empty_comparisons_do_not_run_or_claim_parity() {
         assert_eq!(r.speedup, 0.0);
     }
 }
+
+#[test]
+fn sa_cva_collateral_suite_has_only_the_canonical_id_and_category() {
+    let row = ql_benches::harness::with_config_override(0, 1, || {
+        ql_benches::benchmark_sa_cva_collateral_bnb_v16(1)
+    });
+    assert_eq!(row.id, "165_sa_cva_collateral_hedge_bnb_v16");
+    assert_eq!(row.category, "8");
+    assert!(row.parity_ok);
+    assert_eq!(row.parity_diff, 0.0);
+}

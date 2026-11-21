@@ -7,13 +7,8 @@ pub struct LinearTsrCmsPricer<T: Real> {
 }
 impl<T: Real> LinearTsrCmsPricer<T> {
     fn g(&self, t: f64, tt: f64) -> T {
-        let tau = (tt - t).max(0.);
-        if (self.mean_reversion.val() * tau).abs() < 1e-6 {
-            T::from_f64(tau) - self.mean_reversion * (tau * tau * 0.5)
-                + self.mean_reversion * self.mean_reversion * (tau * tau * tau / 6.0)
-        } else {
-            (T::one() - (-self.mean_reversion * tau).exp()) / self.mean_reversion
-        }
+        let tau = (tt - t).max(0.0);
+        crate::g2::decay_ratio(self.mean_reversion * tau) * tau
     }
     fn params<C: YieldTermStructure<T>>(
         &self,
@@ -54,11 +49,10 @@ impl<T: Real> LinearTsrCmsPricer<T> {
     fn psi(&self, s: T, k: T, tf: f64, vol: T, call: bool) -> T {
         let st = vol * tf.sqrt();
         let om = if call { 1. } else { -1. };
-        let d = if st.val() > 1e-12 {
-            (s - k) / st
-        } else {
-            T::zero()
-        };
+        if st.val() <= 0.0 {
+            return (T::from_f64(om) * (s - k)).max_val(T::zero());
+        }
+        let d = (s - k) / st;
         T::from_f64(om) * (s - k) * (T::from_f64(om) * d).norm_cdf() + st * d.norm_pdf()
     }
     fn otm_psi(&self, s: T, k: T, tf: f64, vol: T) -> T {

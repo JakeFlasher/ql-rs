@@ -109,11 +109,16 @@ impl AmcEngine {
                     }
                     y[r] = cf[p];
                 }
-                if let Ok(beta) = a.clone().svd(true, true).solve(&y, 1e-10) {
+                if let Ok(beta) = a.svd(true, true).solve(&y, 1e-10) {
                     coeffs[j] = beta.iter().copied().collect();
-                    for (r, &(p, g)) in itm.iter().enumerate() {
+                    for &(p, g) in &itm {
+                        basis_into(
+                            s[p * (n + 1) + j] / strike - 1.,
+                            self.basis_degree,
+                            &mut b_scratch,
+                        );
                         let cont = (0..=self.basis_degree)
-                            .map(|c| coeffs[j][c] * a[(r, c)])
+                            .map(|c| coeffs[j][c] * b_scratch[c])
                             .sum::<f64>();
                         if g >= cont {
                             cf[p] = g;

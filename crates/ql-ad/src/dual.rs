@@ -1,4 +1,4 @@
-use crate::scalar::{Jet2Term, RationalJet2Term, Real, WideVal, sym_rational_hess};
+use crate::scalar::{Jet2Term, RationalJet2Term, Real, ScaledJetCoeff, WideVal, sym_rational_hess};
 use core::fmt;
 use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use std::cmp::Ordering;
@@ -91,6 +91,21 @@ fn lane_in_division_box(x: f64) -> bool {
 }
 
 #[inline(always)]
+fn dual_lanes_in_division_box<const N: usize>(d: &[f64; N]) -> bool {
+    if N == 4 {
+        return lane_in_division_box(d[0])
+            & lane_in_division_box(d[1])
+            & lane_in_division_box(d[2])
+            & lane_in_division_box(d[3]);
+    }
+    let mut valid = true;
+    for &lane in d {
+        valid &= lane_in_division_box(lane);
+    }
+    valid
+}
+
+#[inline(always)]
 fn dual_division_in_fast_box<const N: usize>(a: &Dual<N>, b: &Dual<N>) -> bool {
     if N == 4 {
         let ok = denominator_in_division_box(b.val)
@@ -156,9 +171,72 @@ fn product_lost_scale(a: f64, b: f64) -> bool {
     }
 }
 
+// The displayed quotient is independent of derivative seeds. Keep the legacy
+// reciprocal product whenever it retains scale, including outside the fast box.
+#[inline]
+fn quotient_primal_val(a: f64, b: f64) -> f64 {
+    if b == 0.0 || !b.is_finite() || !a.is_finite() {
+        return a * (1.0 / b);
+    }
+    let inv = 1.0 / b;
+    if inv.is_finite() && !product_lost_scale(a, inv) {
+        a * inv
+    } else {
+        quotient_lane([(a, 1.0)], b)
+    }
+}
+
+// Split exp into a coefficient with an independent binary exponent before
+// multiplying seeds. Extreme finite x outside this range cannot be rescued
+// by even two finite binary64 lanes.
+#[cold]
+#[inline(never)]
+fn exp_coefficient(x: f64) -> ScaledJetCoeff {
+    if !x.is_finite() || x.abs() > 4096.0 {
+        return ScaledJetCoeff::from_f64(x.exp());
+    }
+    let k = (x * std::f64::consts::LOG2_E).round() as i32;
+    let r =
+        (x - f64::from(k) * 0.693_147_180_369_123_8) - f64::from(k) * 1.908_214_929_270_587_7e-10;
+    ScaledJetCoeff::from_f64(r.exp()).scale_exp2(i64::from(k))
+}
+
+#[cold]
+#[inline(never)]
+fn expm1_wide_lane(val: f64, seed: f64) -> f64 {
+    let mut sum = WideVal::default();
+    sum.add_coeff_mul_f64(exp_coefficient(val), seed);
+    sum.to_f64()
+}
+
+#[cold]
+#[inline(never)]
+fn dual2_exp_wide<const N: usize>(x: Dual2<N>, primal: f64) -> Dual2<N> {
+    let coeff = exp_coefficient(x.val);
+    let d1 = x.d1.map(|seed| {
+        let mut sum = WideVal::default();
+        sum.add_coeff_mul_f64(coeff, seed);
+        sum.to_f64()
+    });
+    let d2 = core::array::from_fn(|i| {
+        core::array::from_fn(|j| {
+            let mut sum = WideVal::default();
+            sum.add_coeff_mul_f64(coeff, x.d2[i][j]);
+            sum.add_coeff_mul_f64_pair(coeff, x.d1[i], x.d1[j]);
+            sum.to_f64()
+        })
+    });
+    Dual2 {
+        val: primal,
+        d1,
+        d2,
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn dual_division_slow<const N: usize>(a: Dual<N>, b: Dual<N>) -> Dual<N> {
+    let primal = quotient_primal_val(a.val, b.val);
     // Preserve IEEE behaviour for zero/non-finite inputs.  The scaled
     // recurrence is only meaningful for a finite, non-zero denominator and
     // finite jets.
@@ -170,10 +248,7 @@ fn dual_division_slow<const N: usize>(a: Dual<N>, b: Dual<N>) -> Dual<N> {
             let rhs = if b.d[i] == 0.0 { 0.0 } else { a.val * b.d[i] };
             d[i] = (lhs - rhs) * inv * inv;
         }
-        return Dual {
-            val: a.val * inv,
-            d,
-        };
+        return Dual { val: primal, d };
     }
 
     let inv = 1.0 / b.val;
@@ -190,21 +265,24 @@ fn dual_division_slow<const N: usize>(a: Dual<N>, b: Dual<N>) -> Dual<N> {
     }
     if !needs_scaled {
         return Dual {
-            val: a.val * inv,
+            val: primal,
             d: direct,
         };
     }
 
     let val = quotient_lane([(a.val, 1.0)], b.val);
     let d = core::array::from_fn(|i| quotient_lane([(a.d[i], 1.0), (-val, b.d[i])], b.val));
-    Dual { val, d }
+    Dual { val: primal, d }
 }
 
 #[cold]
 #[inline(never)]
 fn dual_scalar_division_slow<const N: usize>(a: Dual<N>, b: f64) -> Dual<N> {
+    let primal = quotient_primal_val(a.val, b);
     if b == 0.0 || !b.is_finite() || !a.all_lanes_finite() {
-        return a * (1.0 / b);
+        let mut out = a * (1.0 / b);
+        out.val = primal;
+        return out;
     }
     let inv = 1.0 / b;
     let needs_scaled = !inv.is_finite()
@@ -214,7 +292,7 @@ fn dual_scalar_division_slow<const N: usize>(a: Dual<N>, b: f64) -> Dual<N> {
         return a * inv;
     }
     Dual {
-        val: quotient_lane([(a.val, 1.0)], b),
+        val: primal,
         d: a.d.map(|x| quotient_lane([(x, 1.0)], b)),
     }
 }
@@ -298,9 +376,6 @@ impl<const N: usize> Dual<N> {
             }
         } else {
             for (out, &x) in d.iter_mut().zip(self.d.iter()) {
-                // An inactive lane must remain inactive even when the scalar
-                // derivative is infinite (e.g. 0^p at p < 1).  IEEE 754's
-                // 0*inf is NaN, so explicitly preserve zero lanes.
                 *out = if x == 0.0 { 0.0 } else { x * s };
             }
         }
@@ -445,7 +520,11 @@ impl<const N: usize> Div<f64> for Dual<N> {
     #[inline(always)]
     fn div(self, o: f64) -> Self {
         if dual_scalar_division_in_fast_box(&self, o) {
-            self * (1.0 / o)
+            let inv = 1.0 / o;
+            Self {
+                val: self.val * inv,
+                d: self.d.map(|x| x * inv + 0.0),
+            }
         } else {
             dual_scalar_division_slow(self, o)
         }
@@ -476,6 +555,32 @@ impl<const N: usize> DivAssign for Dual<N> {
     }
 }
 impl<const N: usize> Real for Dual<N> {
+    #[inline]
+    fn needs_second_order() -> bool {
+        false
+    }
+    fn lift_jet2_fn(
+        inputs: &[Self],
+        value: f64,
+        grad: impl Fn(usize) -> ScaledJetCoeff,
+        _hess: impl Fn(usize, usize) -> ScaledJetCoeff,
+    ) -> Self {
+        let mut d: [WideVal; N] = core::array::from_fn(|_| WideVal::default());
+        for (a, input) in inputs.iter().enumerate() {
+            if input.d.iter().all(|&x| x == 0.0) {
+                continue;
+            }
+            let ga = grad(a);
+            for (acc, &seed) in d.iter_mut().zip(&input.d) {
+                acc.add_coeff_mul_f64(ga, seed);
+            }
+        }
+        Self {
+            val: value,
+            d: d.map(|acc| acc.to_f64()),
+        }
+    }
+
     fn lift_jet2_rational_terms<const M: usize>(
         inputs: &[Self; M],
         value: f64,
@@ -562,31 +667,75 @@ impl<const N: usize> Real for Dual<N> {
     #[inline(always)]
     fn exp(self) -> Self {
         let g = self.val.exp();
-        self.unary(g, g)
+        if g.is_normal() || !self.val.is_finite() {
+            return self.unary(g, g);
+        }
+        let mut d = [0.0; N];
+        for (out, &seed) in d.iter_mut().zip(self.d.iter()) {
+            *out = expm1_wide_lane(self.val, seed);
+        }
+        Self { val: g, d }
+    }
+    #[inline(always)]
+    fn exp_m1(self) -> Self {
+        if self.val.abs() <= 500.0 && dual_lanes_in_division_box(&self.d) {
+            return self.unary(self.val.exp_m1(), self.val.exp());
+        }
+        let mut d = [0.0; N];
+        for (out, &seed) in d.iter_mut().zip(self.d.iter()) {
+            *out = expm1_wide_lane(self.val, seed);
+        }
+        Self {
+            val: self.val.exp_m1(),
+            d,
+        }
+    }
+    #[inline(always)]
+    fn ln_1p(self) -> Self {
+        let u = 1.0 + self.val;
+        let val = self.val.ln_1p();
+        if u >= f64::MIN_POSITIVE && u.is_finite() {
+            let inv = 1.0 / u;
+            if inv >= f64::MIN_POSITIVE && inv.is_finite() {
+                return self.unary(val, inv);
+            }
+            return Self {
+                val,
+                d: self.d.map(|x| (x / u) + 0.0),
+            };
+        }
+        self.unary(val, 1.0 / u)
     }
     #[inline(always)]
     fn ln(self) -> Self {
         self.unary(self.val.ln(), 1.0 / self.val)
     }
+    #[inline(always)]
     fn sin(self) -> Self {
         self.unary(self.val.sin(), self.val.cos())
     }
+    #[inline(always)]
     fn cos(self) -> Self {
         self.unary(self.val.cos(), -self.val.sin())
     }
+    #[inline(always)]
     fn tan(self) -> Self {
         let c = self.val.cos();
         self.unary(self.val.tan(), 1.0 / (c * c))
     }
+    #[inline(always)]
     fn atan(self) -> Self {
         self.unary(self.val.atan(), 1.0 / (1.0 + self.val * self.val))
     }
+    #[inline(always)]
     fn sinh(self) -> Self {
         self.unary(self.val.sinh(), self.val.cosh())
     }
+    #[inline(always)]
     fn cosh(self) -> Self {
         self.unary(self.val.cosh(), self.val.sinh())
     }
+    #[inline(always)]
     fn tanh(self) -> Self {
         let g = self.val.tanh();
         self.unary(g, 1.0 - g * g)
@@ -649,15 +798,18 @@ impl<const N: usize> Real for Dual<N> {
         }
         Self { val: g, d }
     }
+    #[inline(always)]
     fn mul_add(self, a: Self, b: Self) -> Self {
         self * a + b
     }
+    #[inline(always)]
     fn erf(self) -> Self {
         self.unary(
             erf0(self.val),
             2.0 / std::f64::consts::PI.sqrt() * (-self.val * self.val).exp(),
         )
     }
+    #[inline(always)]
     fn erfc(self) -> Self {
         self.unary(
             libm::erfc(self.val),
@@ -872,10 +1024,13 @@ impl<const N: usize> Mul for Dual2<N> {
 #[cold]
 #[inline(never)]
 fn dual2_division_slow<const N: usize>(a: Dual2<N>, b: Dual2<N>) -> Dual2<N> {
+    let primal = quotient_primal_val(a.val, b.val);
     if b.val == 0.0 || !b.val.is_finite() || !a.all_lanes_finite() || !b.all_lanes_finite() {
         let inv_b = 1.0 / b.val;
         let inv_b2 = inv_b * inv_b;
-        return a * b.unary(inv_b, -inv_b2, 2.0 * inv_b2 * inv_b);
+        let mut out = a * b.unary(inv_b, -inv_b2, 2.0 * inv_b2 * inv_b);
+        out.val = primal;
+        return out;
     }
 
     let inv_b = 1.0 / b.val;
@@ -896,7 +1051,8 @@ fn dual2_division_slow<const N: usize>(a: Dual2<N>, b: Dual2<N>) -> Dual2<N> {
                 || product_lost_scale(2.0 * inv_b2 * inv_b * b.d1[i], b.d1[j]);
         }
     }
-    let legacy = a * reciprocal;
+    let mut legacy = a * reciprocal;
+    legacy.val = primal;
     for i in 0..N {
         needs_scaled |= product_lost_scale(a.d1[i], reciprocal.val)
             || product_lost_scale(a.val, reciprocal.d1[i]);
@@ -926,14 +1082,21 @@ fn dual2_division_slow<const N: usize>(a: Dual2<N>, b: Dual2<N>) -> Dual2<N> {
             )
         })
     });
-    Dual2 { val, d1, d2 }
+    Dual2 {
+        val: primal,
+        d1,
+        d2,
+    }
 }
 
 #[cold]
 #[inline(never)]
 fn dual2_scalar_division_slow<const N: usize>(a: Dual2<N>, b: f64) -> Dual2<N> {
+    let primal = quotient_primal_val(a.val, b);
     if b == 0.0 || !b.is_finite() || !a.all_lanes_finite() {
-        return a * (1.0 / b);
+        let mut out = a * (1.0 / b);
+        out.val = primal;
+        return out;
     }
     let inv = 1.0 / b;
     let needs_scaled = !inv.is_finite()
@@ -948,7 +1111,7 @@ fn dual2_scalar_division_slow<const N: usize>(a: Dual2<N>, b: f64) -> Dual2<N> {
         return a * inv;
     }
     Dual2 {
-        val: quotient_lane([(a.val, 1.0)], b),
+        val: primal,
         d1: a.d1.map(|x| quotient_lane([(x, 1.0)], b)),
         d2: a.d2.map(|row| row.map(|x| quotient_lane([(x, 1.0)], b))),
     }
@@ -1067,6 +1230,56 @@ impl<const N: usize> DivAssign for Dual2<N> {
     }
 }
 impl<const N: usize> Real for Dual2<N> {
+    fn lift_jet2_fn(
+        inputs: &[Self],
+        value: f64,
+        grad: impl Fn(usize) -> ScaledJetCoeff,
+        hess: impl Fn(usize, usize) -> ScaledJetCoeff,
+    ) -> Self {
+        let g: Vec<_> = (0..inputs.len()).map(grad).collect();
+        let active_d1: Vec<_> = inputs
+            .iter()
+            .map(|input| input.d1.iter().any(|&x| x != 0.0))
+            .collect();
+        let d1 = core::array::from_fn(|p| {
+            let mut acc = WideVal::default();
+            for (input, &ga) in inputs.iter().zip(&g) {
+                acc.add_coeff_mul_f64(ga, input.d1[p]);
+            }
+            acc.to_f64()
+        });
+        // Keep every output lane wide across the entire dynamic input dimension.
+        let mut d2: Vec<[WideVal; N]> = (0..N)
+            .map(|_| core::array::from_fn(|_| WideVal::default()))
+            .collect();
+        for (a, input) in inputs.iter().enumerate() {
+            for (p, row) in d2.iter_mut().enumerate() {
+                for (q, acc) in row.iter_mut().enumerate() {
+                    acc.add_coeff_mul_f64(g[a], input.d2[p][q]);
+                }
+            }
+            if !active_d1[a] {
+                continue;
+            }
+            for (b, other) in inputs.iter().enumerate() {
+                if !active_d1[b] {
+                    continue;
+                }
+                let hab = hess(a, b);
+                for (p, row) in d2.iter_mut().enumerate() {
+                    for (q, acc) in row.iter_mut().enumerate() {
+                        acc.add_coeff_mul_f64_pair(hab, input.d1[p], other.d1[q]);
+                    }
+                }
+            }
+        }
+        Self {
+            val: value,
+            d1,
+            d2: core::array::from_fn(|p| core::array::from_fn(|q| d2[p][q].to_f64())),
+        }
+    }
+
     fn lift_jet2_rational_terms<const M: usize>(
         inputs: &[Self; M],
         value: f64,
@@ -1217,7 +1430,74 @@ impl<const N: usize> Real for Dual2<N> {
     }
     fn exp(self) -> Self {
         let g = self.val.exp();
-        self.unary(g, g, g)
+        if self.val.abs() <= 500.0
+            && self
+                .d1
+                .iter()
+                .chain(self.d2.iter().flatten())
+                .all(|&x| lane_in_division_box(x))
+        {
+            return self.unary(g, g, g);
+        }
+        dual2_exp_wide(self, g)
+    }
+    #[inline]
+    fn exp_m1(self) -> Self {
+        let g = self.val.exp();
+        if self.val.abs() <= 500.0
+            && self
+                .d1
+                .iter()
+                .chain(self.d2.iter().flatten())
+                .all(|&x| lane_in_division_box(x))
+        {
+            return self.unary(self.val.exp_m1(), g, g);
+        }
+        dual2_exp_wide(self, self.val.exp_m1())
+    }
+    #[inline]
+    fn ln_1p(self) -> Self {
+        let u = 1.0 + self.val;
+        if u > 0.0 && u.is_finite() {
+            let d1 = self.d1.map(|x| x / u);
+            let d2 = core::array::from_fn(|i| {
+                core::array::from_fn(|j| {
+                    let first = self.d2[i][j] / u;
+                    let second = if self.d1[i] == 0.0 || self.d1[j] == 0.0 {
+                        0.0
+                    } else {
+                        d1[i] * d1[j]
+                    };
+                    if first.is_finite()
+                        && second.is_finite()
+                        && d1[i].is_finite()
+                        && d1[j].is_finite()
+                    {
+                        first - second
+                    } else {
+                        let (m, e) = libm::frexp(u);
+                        let mut acc = WideVal::default();
+                        acc.add_coeff_mul_f64(
+                            ScaledJetCoeff::from_f64(1.0 / m).scale_exp2(-i64::from(e)),
+                            self.d2[i][j],
+                        );
+                        acc.add_coeff_mul_f64_pair(
+                            ScaledJetCoeff::from_f64(-1.0 / (m * m)).scale_exp2(-2 * i64::from(e)),
+                            self.d1[i],
+                            self.d1[j],
+                        );
+                        acc.to_f64()
+                    }
+                })
+            });
+            Self {
+                val: self.val.ln_1p(),
+                d1,
+                d2,
+            }
+        } else {
+            self.unary(self.val.ln_1p(), 1.0 / u, -(1.0 / u) / u)
+        }
     }
     fn ln(self) -> Self {
         self.unary(self.val.ln(), 1.0 / self.val, -1.0 / (self.val * self.val))
@@ -1403,6 +1683,134 @@ impl<const N: usize> Div<Dual2<N>> for f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dual_leaf_products_preserve_inactive_lanes_and_signed_zero() {
+        let x = Dual {
+            val: 2.0,
+            d: [0.0, -0.0, 1.0, -1.0],
+        };
+        for factor in [-3.0, 0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let constant = Dual::from_value(factor);
+            let scalar_product = x * factor;
+            for result in [
+                x.scale(x.val * factor, factor),
+                x * constant,
+                constant * x,
+                scalar_product,
+            ] {
+                assert_eq!(result.d[0].to_bits(), 0.0_f64.to_bits());
+                for (actual, expected) in result.d[2..].iter().zip([factor, -factor]) {
+                    assert!(*actual == expected || (actual.is_nan() && expected.is_nan()));
+                }
+            }
+            for result in [x.scale(0.0, factor), x * constant, constant * x] {
+                assert_eq!(result.d[1].to_bits(), 0.0_f64.to_bits());
+            }
+            let zero: f64 = if factor.is_finite() { 0.0 } else { -0.0 };
+            assert_eq!(scalar_product.d[1].to_bits(), zero.to_bits());
+        }
+    }
+
+    #[test]
+    fn dual_stable_unaries_preserve_wide_and_inactive_lanes() {
+        fn check_exp_lane(actual: f64, expected: f64) {
+            assert!(actual.is_finite());
+            if expected == 0.0 {
+                assert_eq!(actual.to_bits(), 0.0_f64.to_bits());
+            } else {
+                assert!((actual / expected - 1.0).abs() <= 2e-14);
+            }
+        }
+        fn check<const N: usize>() {
+            let lanes = |seed| {
+                core::array::from_fn(|i| match i {
+                    0 => 0.0,
+                    1 => -0.0,
+                    _ => seed,
+                })
+            };
+            for (val, seed) in [
+                (0.25_f64, 1.0),
+                (0.25, f64::from_bits(DIVISION_LOWER_BITS)),
+                (0.25, f64::from_bits(DIVISION_LOWER_BITS - 1)),
+                (0.25, f64::from_bits(DIVISION_UPPER_BITS)),
+                (0.25, f64::from_bits(DIVISION_UPPER_BITS + 1)),
+                (720.0, 1e-300),
+                (-720.0, 1e200),
+                (-800.0, 1e200),
+                (-512.0, 1e155),
+                (-1e150, 1e150),
+            ] {
+                let x = Dual::<N> {
+                    val,
+                    d: lanes(seed),
+                };
+                let half_exp = (0.5 * val).exp();
+                let expected = half_exp * (seed * half_exp);
+                for (result, primal) in [(x.exp(), val.exp()), (x.exp_m1(), val.exp_m1())] {
+                    assert_eq!(result.val.to_bits(), primal.to_bits());
+                    assert_eq!(result.d[0].to_bits(), 0.0_f64.to_bits());
+                    assert_eq!(result.d[1].to_bits(), 0.0_f64.to_bits());
+                    for &actual in &result.d[2..] {
+                        check_exp_lane(actual, expected);
+                    }
+                }
+            }
+            for (val, seed) in [
+                (0.25, 3.0),
+                ((-1.0_f64).next_up(), 1e-300),
+                (1e308, 1e308),
+                (f64::MAX, f64::MAX),
+            ] {
+                let result = Dual::<N> {
+                    val,
+                    d: lanes(seed),
+                }
+                .ln_1p();
+                let expected = seed / (1.0 + val);
+                assert_eq!(result.val.to_bits(), val.ln_1p().to_bits());
+                assert_eq!(result.d[0].to_bits(), 0.0_f64.to_bits());
+                assert_eq!(result.d[1].to_bits(), 0.0_f64.to_bits());
+                for actual in &result.d[2..] {
+                    assert!((actual / expected - 1.0).abs() <= 2e-15);
+                }
+            }
+        }
+        assert!(dual_lanes_in_division_box(&[]));
+        check::<4>();
+        check::<5>();
+        for (val, seed1, seed2) in [
+            (720.0_f64, 1e-300, 0.0),
+            (-720.0, 1e200, 0.0),
+            (-800.0, 1e200, 0.0),
+            (-512.0, 1e155, 0.0),
+            (-1e150, 1e150, 1e300),
+            (0.25, 0.0, 1e300),
+        ] {
+            let x = Dual2::<2> {
+                val,
+                d1: [seed1, -0.0],
+                d2: [[seed2, 0.0], [-0.0, 0.0]],
+            };
+            let half_exp = (0.5 * val).exp();
+            let expected_d1 = half_exp * (seed1 * half_exp);
+            let expected_d2 = half_exp * (seed2 * half_exp) + (seed1 * half_exp).powi(2);
+            for (result, primal) in [(x.exp(), val.exp()), (x.exp_m1(), val.exp_m1())] {
+                assert_eq!(result.val.to_bits(), primal.to_bits());
+                check_exp_lane(result.d1[0], expected_d1);
+                check_exp_lane(result.d2[0][0], expected_d2);
+                for inactive in [
+                    result.d1[1],
+                    result.d2[0][1],
+                    result.d2[1][0],
+                    result.d2[1][1],
+                ] {
+                    assert_eq!(inactive.to_bits(), 0.0_f64.to_bits());
+                }
+            }
+        }
+    }
 
     #[test]
     fn half_power_at_zero_retains_singular_active_and_zero_inactive_lanes() {

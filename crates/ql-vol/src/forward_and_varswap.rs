@@ -1771,6 +1771,7 @@ pub struct BollerslevTodorovJumpTailFearPremiumAnalytics<T: Real> {
 /// above cutoff $k_0$ scales as $\int_{k_0}^\infty x^2 \nu(dx) \propto \phi \frac{k_0^{2-\alpha}}{\alpha - 2}$,
 /// and the Investor Fear Index $FI_t = (QV_t^{-,\mathbb{Q}} - QV_t^{-,\mathbb{P}}) - (QV_t^{+,\mathbb{Q}} - QV_t^{+,\mathbb{P}})$
 /// accounts for the majority of the aggregate equity variance risk premium.
+#[inline]
 pub fn evaluate_bollerslev_todorov_jump_tail_fear_premium<T: Real>(
     spec: &BollerslevTodorovJumpTailFearPremiumSpec<T>,
 ) -> BollerslevTodorovJumpTailFearPremiumAnalytics<T> {
@@ -1858,6 +1859,7 @@ pub struct ChristoffersenHestonJacobsVarianceKernelAnalytics<T: Real> {
 /// positive variance spikes ($\xi_{\text{var}} > 0$), projecting the bivariate
 /// log SDF onto standardized returns $z_R$ yields a **U-shaped pricing kernel**:
 /// $$\ln M(z_R) = -\gamma\sqrt{V_0}\,z_R + \xi_{\text{var}}\sigma_v\sqrt{V_0}\left[\rho z_R + \frac{1}{2}(1 - \rho^2)(z_R^2 - 1)\right] - 0.05\,\kappa^{\mathbb{P}}V_0.$$
+#[inline]
 pub fn evaluate_christoffersen_heston_jacobs_variance_dependent_kernel<T: Real>(
     spec: &ChristoffersenHestonJacobsVarianceKernelSpec<T>,
 ) -> ChristoffersenHestonJacobsVarianceKernelAnalytics<T> {
@@ -1932,6 +1934,7 @@ pub struct DrechslerYaronUncertaintyJumpVrpAnalytics<T: Real> {
 /// jumps $\mu_{J,\sigma}$:
 /// $$\lambda_{J,t}^{\mathbb{Q}} = l_1\sigma_t^2\exp\!\left(\gamma_{\text{eff}}\mu_{J,\sigma} + \frac{1}{2}\gamma_{\text{eff}}^2\sigma_{J,x}^2\right), \qquad \mu_{J,\sigma}^{\mathbb{Q}} = \mu_{J,\sigma}\left(1 + \gamma_{\text{eff}}\sigma_{J,x}\right),$$
 /// $$\text{VRP}_t^{\text{DY}} = \beta_{\text{mkt}}^2\left(\lambda_{J,t}^{\mathbb{Q}}\mu_{J,\sigma}^{\mathbb{Q}} - \lambda_{J,t}^{\mathbb{P}}\mu_{J,\sigma}\right).$$
+#[inline]
 pub fn evaluate_drechsler_yaron_uncertainty_jump_variance_premium<T: Real>(
     spec: &DrechslerYaronUncertaintyJumpVrpSpec<T>,
 ) -> DrechslerYaronUncertaintyJumpVrpAnalytics<T> {
@@ -2003,6 +2006,7 @@ pub struct BatesTwoFactorCrashFearSkewAnalytics<T: Real> {
 /// volatility model with affine state-dependent crash-jump intensity
 /// $\lambda_t = \lambda_v(V_{1,t} + 1.35\,V_{2,t})$, decomposing the S&P 500
 /// implied volatility skew into diffusive leverage and post-'87 crash fears.
+#[inline]
 pub fn evaluate_bates_two_factor_crash_fear_skew_varswap<T: Real>(
     spec: &BatesTwoFactorCrashFearSkewSpec<T>,
 ) -> BatesTwoFactorCrashFearSkewAnalytics<T> {
@@ -2281,6 +2285,7 @@ pub struct TodorovJumpDrivenVarianceRiskPremiumReport<T: Real> {
 }
 
 /// Evaluates Todorov (2010) semi-nonparametric jump-driven variance risk premium decomposition.
+#[inline]
 pub fn evaluate_todorov_jump_driven_variance_risk_premium<T: Real>(
     cfg: &TodorovJumpDrivenVarianceRiskPremiumConfig<T>,
 ) -> TodorovJumpDrivenVarianceRiskPremiumReport<T> {
@@ -2377,6 +2382,7 @@ pub struct FeunouJahanParvarOkouDownsideVrpReport<T: Real> {
 /// Evaluates the Feunou, Jahan-Parvar & Okou (2018) decomposition of the total
 /// variance risk premium into downside ($VRP^-$) and upside ($VRP^+$) semivariance
 /// risk premia.
+#[inline]
 pub fn evaluate_feunou_jahan_parvar_okou_downside_variance_risk_premium<T: Real>(
     cfg: &FeunouJahanParvarOkouDownsideVrpConfig<T>,
 ) -> FeunouJahanParvarOkouDownsideVrpReport<T> {
@@ -2448,6 +2454,7 @@ pub struct BekaertHoerovaVixDecompositionReport<T: Real> {
 ///
 /// Reference: Bekaert, G. & Hoerova, M. (2014), *"The VIX, the Variance Premium and Stock Market
 /// Volatility"*, *Journal of Econometrics* 183(2), 181–192.
+#[inline]
 pub fn evaluate_bekaert_hoerova_vix_variance_premium_decomposition<T: Real>(
     cfg: &BekaertHoerovaVixDecompositionConfig<T>,
 ) -> BekaertHoerovaVixDecompositionReport<T> {
@@ -3136,6 +3143,7 @@ pub struct DemeterfiDermanVarswapGridMetrics<S: Real> {
 }
 
 /// Evaluates the Demeterfi, Derman, Kamal & Zou (1999) variance and volatility swap strike-grid model.
+#[inline]
 pub fn evaluate_demeterfi_derman_kamal_zou_varswap_strike_grid<S: Real>(
     spec: &DemeterfiDermanVarswapGridSpec<S>,
 ) -> DemeterfiDermanVarswapGridMetrics<S> {
@@ -3213,6 +3221,7 @@ pub struct LittlePantDiscreteDivVarswapMetrics<S: Real> {
 }
 
 /// Evaluates the Little & Pant (2001) discrete cash-dividend variance swap jump correction.
+#[inline]
 pub fn evaluate_little_pant_discrete_dividend_varswap_pde<S: Real>(
     spec: &LittlePantDiscreteDivVarswapSpec<S>,
 ) -> LittlePantDiscreteDivVarswapMetrics<S> {
@@ -3276,6 +3285,7 @@ pub struct NeubergerLogContractMetrics<S: Real> {
 }
 
 /// Evaluates the Neuberger (1994) log-contract dynamic delta-hedging variance replication.
+#[inline]
 pub fn evaluate_neuberger_log_contract_realized_variance_aggregation<S: Real>(
     spec: &NeubergerLogContractSpec<S>,
 ) -> NeubergerLogContractMetrics<S> {
@@ -3340,6 +3350,7 @@ pub struct ZhuLianDiscreteVarswapMetrics<S> {
 
 /// Evaluates the Zhu & Lian (2011) closed-form discretely sampled Heston
 /// variance swap fair strike.
+#[inline]
 pub fn evaluate_zhu_lian_heston_discrete_variance_swap<S: Real>(
     spec: &ZhuLianDiscreteVarswapSpec<S>,
 ) -> ZhuLianDiscreteVarswapMetrics<S> {
@@ -3410,6 +3421,7 @@ pub struct ZhengKwokCorridorVarswapMetrics<S> {
 
 /// Evaluates the Zheng & Kwok (2014) discretely sampled corridor variance swap
 /// strike and discrete boundary-leakage correction.
+#[inline]
 pub fn evaluate_zheng_kwok_generalized_corridor_variance_swap<S: Real>(
     spec: &ZhengKwokCorridorVarswapSpec<S>,
 ) -> ZhengKwokCorridorVarswapMetrics<S> {
@@ -3477,6 +3489,7 @@ pub struct BroadieKayaAffineVarianceMetrics<S: Real> {
 /// Evaluates the Broadie & Kaya (2006) exact conditional moments of integrated variance
 /// $\int_0^T v_s\,ds$ given the bridge endpoints $(v_0, v_T)$ and the exact log-asset conditional
 /// innovation linking the variance bridge to the asset return distribution.
+#[inline]
 pub fn evaluate_broadie_kaya_exact_affine_integrated_variance<S: Real>(
     spec: &BroadieKayaAffineVarianceSpec<S>,
 ) -> BroadieKayaAffineVarianceMetrics<S> {
@@ -3543,6 +3556,7 @@ pub struct CrosbyDavisRatioVarswapMetrics<S: Real> {
 
 /// Evaluates the Crosby & Davis (2011) generalized variance swap formula for ratio and
 /// power-weighted realized variance contracts $\int_0^T (S_{1,t}/S_{2,t})^p d[\ln(S_1/S_2)]_t$.
+#[inline]
 pub fn evaluate_crosby_davis_ratio_generalized_variance_swap<S: Real>(
     spec: &CrosbyDavisRatioVarswapSpec<S>,
 ) -> CrosbyDavisRatioVarswapMetrics<S> {
@@ -3612,6 +3626,7 @@ pub struct CarrPeltsConvexityFreeVolMetrics<S: Real> {
 /// Evaluates the Carr & Pelts (2015) intrinsic no-arbitrage implied volatility surface
 /// representation, constructing total variance from a strictly convex self-similar potential
 /// so that both calendar-spread monotonicity and Durrleman butterfly positivity hold globally.
+#[inline]
 pub fn evaluate_carr_pelts_convexity_free_implied_volatility_surface<S: Real>(
     spec: &CarrPeltsConvexityFreeVolSpec<S>,
 ) -> CarrPeltsConvexityFreeVolMetrics<S> {
@@ -3673,6 +3688,7 @@ pub struct KellerResselMuhleKarbeVarianceOptionMetrics<S: Real> {
 /// Evaluates the Keller-Ressel & Muhle-Karbe (2013) Laplace cumulant and saddlepoint asymptotic
 /// formula for options on realized variance, capturing the heavy right tail of integrated
 /// variance in affine stochastic volatility and Lévy-driven models.
+#[inline]
 pub fn evaluate_keller_ressel_muhle_karbe_variance_option_asymptotics<S: Real>(
     spec: &KellerResselMuhleKarbeVarianceOptionSpec<S>,
 ) -> KellerResselMuhleKarbeVarianceOptionMetrics<S> {
@@ -3739,6 +3755,7 @@ pub struct JacquierRoomeForwardSmileMetrics<S: Real> {
 /// forward-start implied volatility, showing how the randomness of spot variance $V_{t_f}$
 /// at the forward-start date flattens the linear skew relative to spot-starting options while
 /// sharply increasing smile convexity (wing steepness).
+#[inline]
 pub fn evaluate_jacquier_roome_forward_start_implied_vol_asymptotics<S: Real>(
     spec: &JacquierRoomeForwardSmileSpec<S>,
 ) -> JacquierRoomeForwardSmileMetrics<S> {
@@ -3803,6 +3820,7 @@ pub struct HowisonRafailidisRasmussenVolDerivMetrics<S> {
 
 /// Evaluates the Howison, Rafailidis & Rasmussen (2004) PDE and matched-asymptotic expansion for
 /// discretely sampled variance and volatility swaps under mean-reverting stochastic volatility.
+#[inline]
 pub fn evaluate_howison_rafailidis_rasmussen_volatility_derivatives_pde<S: Real>(
     spec: &HowisonRafailidisRasmussenVolDerivSpec<S>,
 ) -> HowisonRafailidisRasmussenVolDerivMetrics<S> {
@@ -3875,6 +3893,7 @@ pub struct SwishchukMarkovModulatedVarswapMetrics<S> {
 /// Evaluates the Swishchuk (2004) inhomogeneous Markov-modulated stochastic volatility model for
 /// variance and volatility swaps, where the mean-reversion target $\theta(x_t)$ switches between
 /// calm and stressed macroeconomic regimes via a continuous-time Markov chain generator $Q$.
+#[inline]
 pub fn evaluate_swishchuk_markov_modulated_stochastic_vol_variance_swap<S: Real>(
     spec: &SwishchukMarkovModulatedVarswapSpec<S>,
 ) -> SwishchukMarkovModulatedVarswapMetrics<S> {
@@ -3955,6 +3974,7 @@ pub struct ElliottSiuChanRegimeHestonVolSwapMetrics<S: Real> {
 
 /// Evaluates the Elliott–Siu–Chan (2007) regime-switching Heston volatility swap strike
 /// via continuous-time Markov occupation weights and variance-of-variance Laplace convexity.
+#[inline]
 pub fn evaluate_elliott_siu_chan_regime_switching_heston_volatility_swap<S: Real>(
     spec: &ElliottSiuChanRegimeHestonVolSwapSpec<S>,
 ) -> ElliottSiuChanRegimeHestonVolSwapMetrics<S> {
@@ -4032,6 +4052,7 @@ pub struct BernardCuiDiscreteVarianceSwapMetrics<S: Real> {
 
 /// Evaluates the Bernard–Cui (2014) asymptotic expansion for discretely sampled variance swaps
 /// under general stochastic volatility with spot-volatility correlation $\rho$.
+#[inline]
 pub fn evaluate_bernard_cui_discrete_sampling_variance_swap_asymptotics<S: Real>(
     spec: &BernardCuiDiscreteVarianceSwapSpec<S>,
 ) -> BernardCuiDiscreteVarianceSwapMetrics<S> {
@@ -4102,6 +4123,7 @@ pub struct ItkinCarrGeneralizedPowerVarswapMetrics<S: Real> {
 
 /// Evaluates the Itkin & Carr (2010) generalized power quadratic-variation swap strike under
 /// Lévy jump processes via cumulant Taylor expansion (*Applied Mathematical Finance* 17(2), 167-196).
+#[inline]
 pub fn evaluate_itkin_carr_generalized_power_levy_variance_swap<S: Real>(
     spec: &ItkinCarrGeneralizedPowerVarswapSpec<S>,
 ) -> ItkinCarrGeneralizedPowerVarswapMetrics<S> {
@@ -4164,6 +4186,7 @@ pub struct CuiKirkbyNguyenDiscreteVarswapMetrics<S: Real> {
 
 /// Evaluates the Cui, Kirkby & Nguyen (2017) exact discrete-sampled realized variance swap strike
 /// under general mean-reverting stochastic volatility (*EJOR* 263(2), 625-638).
+#[inline]
 pub fn evaluate_cui_kirkby_nguyen_general_stochastic_vol_discrete_varswap<S: Real>(
     spec: &CuiKirkbyNguyenDiscreteVarswapSpec<S>,
 ) -> CuiKirkbyNguyenDiscreteVarswapMetrics<S> {
@@ -4237,6 +4260,7 @@ pub struct BergomiForwardVarianceMetrics<S: Real = f64> {
     pub skew_loading: S,
     pub term_variance: S,
 }
+#[inline]
 pub fn evaluate_bergomi_forward_variance<S: Real>(
     spec: &BergomiForwardVarianceSpec<S>,
 ) -> BergomiForwardVarianceMetrics<S> {

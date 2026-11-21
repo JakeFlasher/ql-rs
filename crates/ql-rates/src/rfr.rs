@@ -180,16 +180,7 @@ fn sabr_hagan_vol<T: Real>(f: T, k: T, t_exp: T, alpha: T, beta: T, rho: T, nu: 
     let log_fk2 = log_fk * log_fk;
     let fk_pow = fk.pow(one_minus_b * T::from_f64(0.5));
     let z = (nu / alpha.max_val(T::from_f64(1e-12))) * fk_pow * log_fk;
-    let z_over_chi = if z.abs().val() < 1e-5 {
-        T::one() - T::from_f64(0.5) * rho * z
-            + (T::from_f64(2.0) - T::from_f64(3.0) * rho * rho) * z * z / T::from_f64(12.0)
-    } else {
-        let sq = (T::one() - T::from_f64(2.0) * rho * z + z * z)
-            .max_val(T::from_f64(1e-16))
-            .sqrt();
-        let chi = ((sq + z - rho) / (T::one() - rho).max_val(T::from_f64(1e-12))).ln();
-        z / chi
-    };
+    let z_over_chi = ql_vol::normal_sabr::sabr_z_over_chi(z, rho);
     let denom = fk_pow
         * (T::one()
             + one_minus_b2 * log_fk2 / T::from_f64(24.0)
@@ -454,12 +445,7 @@ fn hagan_black_vol<T: Real>(f: T, k: T, expiry: T, alpha: T, beta: T, rho: T, nu
     let fk_pow_half = fk.pow(one_minus * 0.5);
     let fk_pow = fk_pow_half * fk_pow_half;
     let z = nu / alpha * fk_pow_half * log_fk;
-    let z_over_x = if z.val().abs() < 1e-8 {
-        T::one() - rho * z * 0.5 + (T::from_f64(2.0) - rho * rho * 3.0) * z * z / 12.0
-    } else {
-        let x = ((T::one() - rho * z * 2.0 + z * z).sqrt() + z - rho) / (T::one() - rho);
-        z / x.ln()
-    };
+    let z_over_x = ql_vol::normal_sabr::sabr_z_over_chi(z, rho);
     let corr = T::one()
         + expiry
             * (one_minus * one_minus * alpha * alpha / (fk_pow * 24.0)
@@ -595,14 +581,6 @@ pub fn willems_backward_sabr_caplet_strip<T: Real>(
     }
 }
 
-fn hw_b<T: Real>(a: T, dt: T, e_adt: T) -> T {
-    if a.val().abs() < 1e-10 {
-        dt
-    } else {
-        (T::one() - e_adt) / a
-    }
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "Preserve the public pricing API."
@@ -626,20 +604,9 @@ pub fn hw1f_rfr_caplet_price<T: Real>(
     let t0 = T::from_f64(tau_0.max(0.0));
     let t1 = T::from_f64(tau_1);
     let dt = t1 - T::from_f64(tau_0);
-    let small_a = a.val().abs() < 1e-10;
-    let e_adt = if small_a { T::one() } else { (-a * dt).exp() };
-    let b = hw_b(a, dt, e_adt);
-    let srr = if small_a {
-        sigma * sigma * t0
-    } else {
-        sigma * sigma / (a * 2.0) * (T::one() - (-a * t0 * 2.0).exp())
-    };
-    let szz = if small_a {
-        sigma * sigma * dt.powf(3.0) / 3.0
-    } else {
-        sigma * sigma / (a * a)
-            * (dt - (T::one() - e_adt) * 2.0 / a + (T::one() - e_adt * e_adt) / (a * 2.0))
-    };
+    let b = dt * crate::g2::decay_ratio(a * dt);
+    let srr = sigma * sigma * t0 * crate::g2::decay_ratio(a * t0 * 2.0);
+    let szz = sigma * sigma * dt * dt * dt * crate::g2::integrated_decay_square(a * dt);
     let variance = match rate_type {
         RfrRateType::ForwardLooking => b * b * srr,
         RfrRateType::BackwardLooking => b * b * srr + szz,
@@ -675,27 +642,12 @@ pub fn hw1f_sofr_futures_rate_3m<T: Real>(
 ) -> T {
     let t0 = T::from_f64(tau_0.max(0.0));
     let dt = T::from_f64(tau_1 - tau_0);
-    let small_a = a.val().abs() < 1e-10;
-    let e_adt = if small_a { T::one() } else { (-a * dt).exp() };
-    let b = hw_b(a, dt, e_adt);
-    let e_at0 = if small_a { T::one() } else { (-a * t0).exp() };
-    let srr = if small_a {
-        sigma * sigma * t0
-    } else {
-        sigma * sigma / (a * 2.0) * (T::one() - e_at0 * e_at0)
-    };
-    let srz = if small_a {
-        sigma * sigma * t0 * t0 * 0.5
-    } else {
-        sigma * sigma / (a * a) * (T::one() - e_at0).powf(2.0) * 0.5
-    };
-    let szz = if small_a {
-        sigma * sigma * dt.powf(3.0) / 3.0
-    } else {
-        sigma * sigma / (a * a)
-            * (dt - (T::one() - e_adt) * 2.0 / a + (T::one() - e_adt * e_adt) / (a * 2.0))
-    };
-    let conv = b * srz + b * b * srr * 0.5 + szz;
+    let b = dt * crate::g2::decay_ratio(a * dt);
+    let srr = sigma * sigma * t0 * crate::g2::decay_ratio(a * t0 * 2.0);
+    let szz = sigma * sigma * dt * dt * dt * crate::g2::integrated_decay_square(a * dt);
+    let b0 = t0 * crate::g2::decay_ratio(a * t0);
+    let srz = sigma * sigma * b0 * b0 * 0.5;
+    let conv = b * srz + b * b * srr + szz;
     ((curve.discount_factor(tau_0.max(0.0)) / curve.discount_factor(tau_1)) * conv.exp() - T::one())
         / dt
 }

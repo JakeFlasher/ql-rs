@@ -369,3 +369,54 @@ mod analytic_gamma {
         }
     }
 }
+
+#[test]
+fn w16_short_end_zero_rate_has_the_pillar_quote_jet() {
+    use ql_ad::Dual2;
+    let date = Date::from_ymd(2024, 1, 1).unwrap();
+    let q = Dual2::<1>::variable(0.03, 0);
+    let curve = DiscountCurve::new(date, vec![2.0], vec![(-q * 2.0).exp()]);
+    for t in [0.0, f64::from_bits(1), 1e-14, 1e-10, 0.5] {
+        let z = curve.zero_rate(t);
+        assert!((z.val - 0.03).abs() < 2e-16);
+        assert!((z.d1[0] - 1.0).abs() < 2e-15);
+        assert!(z.d2[0][0].abs() < 1e-14);
+    }
+    assert_eq!(curve.discount_factor(-1.0).val, 1.0);
+}
+
+#[test]
+fn w16_rkhs_scaled_live_solve_reuses_quote_rhs_without_frozen_pivots() {
+    use ql_ad::Dual2;
+    for scale in [1.0, 1e-8, 1e8] {
+        let q = Dual2::<2>::variable(0.04, 0);
+        let alpha = Dual2::variable(0.1, 1);
+        let c = Dual2::from_value;
+        let spec = FilipovicRkhsYieldCurveSpec {
+            cashflow_times: vec![c(1.0)],
+            instrument_cashflow_matrix: vec![vec![c(scale)]],
+            instrument_dirty_prices: vec![(-q).exp() * scale],
+            decay_alpha: alpha,
+            ridge_penalty_lambda: c(0.0),
+            query_times: vec![c(1.0)],
+        };
+        let out = try_calibrate_filipovic_rkhs_smooth_yield_curve(&spec).unwrap();
+        let rate = out.query_zero_rates[0];
+        assert!((rate.val - 0.04).abs() < 2e-15);
+        assert!((rate.d1[0] - 1.0).abs() < 2e-14);
+        assert!(rate.d1[1].abs() < 2e-14);
+        for row in rate.d2 {
+            for x in row {
+                assert!(x.abs() < 2e-12);
+            }
+        }
+        let mut singular = spec;
+        singular
+            .instrument_cashflow_matrix
+            .push(singular.instrument_cashflow_matrix[0].clone());
+        singular
+            .instrument_dirty_prices
+            .push(singular.instrument_dirty_prices[0]);
+        assert!(try_calibrate_filipovic_rkhs_smooth_yield_curve(&singular).is_err());
+    }
+}

@@ -93,24 +93,24 @@ pub fn price_curran_rogers_shi_arithmetic_asian<T: Real>(
     s: &CurranRogersShiArithmeticAsianSpec<T>,
 ) -> CurranRogersShiArithmeticAsianReport<T> {
     const X_GL8: [f64; 8] = [
-        -0.960289856497536,
-        -0.796666477413627,
+        -0.9602898564975363,
+        -0.7966664774136267,
         -0.525532409916329,
-        -0.183434642495650,
-        0.183434642495650,
+        -0.1834346424956498,
+        0.1834346424956498,
         0.525532409916329,
-        0.796666477413627,
-        0.960289856497536,
+        0.7966664774136267,
+        0.9602898564975363,
     ];
     const W_GL8: [f64; 8] = [
-        0.101228536290376,
-        0.222381034453374,
-        0.313706645877887,
+        0.10122853629037626,
+        0.22238103445337448,
+        0.31370664587788727,
         0.362683783378362,
         0.362683783378362,
-        0.313706645877887,
-        0.222381034453374,
-        0.101228536290376,
+        0.31370664587788727,
+        0.22238103445337448,
+        0.10122853629037626,
     ];
     let n = s.fixing_times.len().max(1);
     let nf = T::from_f64(n as f64);
@@ -225,7 +225,7 @@ pub fn price_curran_rogers_shi_arithmetic_asian<T: Real>(
         sum_f_dspot += (fi / s0) * cdf_arg;
         sum_f_dvega += fi * arg.norm_pdf() * beta * sig_ratio;
     }
-    let i1 = df * (sum_f_phi - k_strike * (-z_star).norm_cdf()).max_val(c_geo);
+    let i1 = (df * (sum_f_phi - k_strike * (-z_star).norm_cdf())).max_val(c_geo);
     let mut i2 = T::zero();
     let mut delta_rs = T::zero();
     if n > 1 {
@@ -235,7 +235,7 @@ pub fn price_curran_rogers_shi_arithmetic_asian<T: Real>(
             for j in i..n {
                 let cov_ij = (sig2 * ti.min_val(times[j]) - beta_i[i] * beta_i[j] * sig_g_sq)
                     .max_val(T::zero());
-                let value = cov_ij.exp() - T::one();
+                let value = cov_ij.exp_m1();
                 exp_cov_m1[i * n + j] = value;
                 exp_cov_m1[j * n + i] = value;
             }

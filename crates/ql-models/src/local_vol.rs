@@ -318,14 +318,7 @@ pub fn try_evaluate_zabr_smile<T: Real>(
     let y = alpha_gm2 * i_cev;
     let nu_tilde = (T::from_f64(2.0) - p.gamma) * p.nu * alpha_gm1;
     let z = nu_tilde * y;
-    let y_over_x = if z.val().abs() < 1e-4 {
-        T::one() - p.rho * z * 0.5 + (T::from_f64(2.0) - p.rho * p.rho * 3.0) * z * z / 12.0
-    } else {
-        let j = (T::one() - p.rho * z * 2.0 + z * z).sqrt();
-        let x_z = ((j + z - p.rho) / (T::one() - p.rho)).ln();
-        z / x_z
-    };
-
+    let y_over_x = ql_vol::normal_sabr::sabr_z_over_chi(z, p.rho);
     let sig_atm_n = alpha * f_mid_beta;
     let time_corr = T::one()
         + (beta * (beta - T::from_f64(2.0)) * sig_atm_n * sig_atm_n / (f_mid * f_mid * 24.0)
@@ -350,8 +343,7 @@ pub fn try_evaluate_zabr_smile<T: Real>(
         let d1 = (log_fk.val() + 0.5 * st * st) / st;
         let vega = f.val() * d1.norm_pdf() * t.val().sqrt();
         if sigma.is_finite() && sigma > 0.0 && vega.is_finite() && vega > 1e-14 {
-            let iv0 = ql_vol::implied_black_vol(f.val(), k.val(), t.val(), call_price.val(), true)
-                .map_err(|_| "ZABR equivalent Black IV inversion failed")?;
+            let iv0 = sigma;
             let (_, _, _, vega_t, _, _, _, volga_t) =
                 ql_vol::black76_greeks(f, k, T::from_f64(iv0), t, T::one(), true);
             let iv = ql_ad::ift_lift_1d(
@@ -414,14 +406,13 @@ pub fn feldman_analytic_sabr_calibration<T: Real>(
     let kappa_h = (T::one() - xi * mills).max_val(T::from_f64(1e-6));
 
     let one_m_beta = T::one() - beta;
-    let f_s_one_m_beta = pow_real(f_s, one_m_beta);
     let cev_dist = |k_sh: T| -> T {
         let ks = k_sh.max_val(T::from_f64(1e-6));
-        if one_m_beta.val().abs() < 1e-5 {
-            (f_s / ks).ln() / alpha
-        } else {
-            (f_s_one_m_beta - pow_real(ks, one_m_beta)) / (alpha * one_m_beta)
-        }
+        let log_fk = f_s.ln() - ks.ln();
+        pow_real(ks, one_m_beta)
+            * log_fk
+            * crate::short_rate::decay_integral_ratio(-one_m_beta * log_fk)
+            / alpha
     };
     let y_minus = cev_dist(f_s - h_s);
     let y_plus = cev_dist(f_s + h_s);

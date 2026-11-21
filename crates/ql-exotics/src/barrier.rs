@@ -3071,6 +3071,7 @@ pub struct GemanYorBesselLaplaceAsianAnalytics<T: Real> {
 /// $$C_{\text{GY}}(S_0, K, T) = e^{-rT} \frac{4 S_0}{\sigma^2 T} C^{(\nu)}(h, k_{\text{GY}}), \qquad h = \frac{\sigma^2 T}{4}, \quad \nu = \frac{2(r-q)}{\sigma^2} - 1, \quad k_{\text{GY}} = \frac{h K}{S_0},$$
 /// combining the exact Geman-Yor first moment $\mathbb{E}[A_h^{(\nu)}] = \frac{e^{2(\nu+1)h} - 1}{2(\nu+1)}$
 /// and Bessel variance expansion in $h$.
+#[inline]
 pub fn evaluate_geman_yor_bessel_laplace_asian_option<T: Real>(
     spec: &GemanYorBesselLaplaceAsianSpec<T>,
 ) -> GemanYorBesselLaplaceAsianAnalytics<T> {
@@ -3163,6 +3164,7 @@ pub struct KouWangJumpFirstPassageBarrierAnalytics<T: Real> {
 /// $0 < \beta_{1,r} < \eta_1 < \beta_{2,r}$ of $G(x) = r$, yielding:
 /// $$\mathbb{E}\left[e^{-r\tau_b}\right] = \frac{\eta_1 - \beta_{1,r}}{\eta_1}\frac{\beta_{2,r}}{\beta_{2,r} - \beta_{1,r}}e^{-\beta_{1,r}b} + \frac{\beta_{2,r} - \eta_1}{\eta_1}\frac{\beta_{1,r}}{\beta_{2,r} - \beta_{1,r}}e^{-\beta_{2,r}b},$$
 /// $$\mathbb{E}\left[e^{-r\tau_b}(X_{\tau_b} - b)\right] = \frac{(\eta_1 - \beta_{1,r})(\beta_{2,r} - \eta_1)}{\eta_1^2(\beta_{2,r} - \beta_{1,r})}\left(e^{-\beta_{1,r}b} - e^{-\beta_{2,r}b}\right).$$
+#[inline]
 pub fn evaluate_kou_wang_double_exponential_jump_first_passage_barrier<T: Real>(
     spec: &KouWangJumpFirstPassageBarrierSpec<T>,
 ) -> KouWangJumpFirstPassageBarrierAnalytics<T> {
@@ -3264,6 +3266,7 @@ pub struct DavydovLinetskyCevBarrierAnalytics<T: Real> {
 /// to a Sturm–Liouville Dirichlet boundary problem whose upward volatility
 /// attenuation ($\beta < 0 \implies \sigma(U) < \sigma(S_0)$) increases survival
 /// and raises the up-and-out call value relative to lognormal Black–Scholes.
+#[inline]
 pub fn evaluate_davydov_linetsky_cev_eigenfunction_barrier_option<T: Real>(
     spec: &DavydovLinetskyCevBarrierSpec<T>,
 ) -> DavydovLinetskyCevBarrierAnalytics<T> {
@@ -3348,6 +3351,7 @@ pub struct BaldiCaramellinoIabichinoLargeDeviationsBarrierAnalytics<T: Real> {
 /// Stochastics* 3(4)) sharp large-deviations bridge exit probability
 /// $p_{\text{exit}} = \exp(-I_{\text{LD}})$ for general curved barriers and
 /// state-dependent diffusions.
+#[inline]
 pub fn evaluate_baldi_caramellino_iabichino_sharp_large_deviations_barrier<T: Real>(
     spec: &BaldiCaramellinoIabichinoLargeDeviationsBarrierSpec<T>,
 ) -> BaldiCaramellinoIabichinoLargeDeviationsBarrierAnalytics<T> {
@@ -3683,6 +3687,7 @@ pub struct GobetKilledDiffusionBarrierBiasCorrectionReport<T: Real> {
 }
 
 /// Evaluates Gobet (2000) killed diffusion weak approximation error and boundary layer shift.
+#[inline]
 pub fn evaluate_gobet_killed_diffusion_barrier_bias_correction<T: Real>(
     cfg: &GobetKilledDiffusionBarrierBiasCorrectionConfig<T>,
 ) -> GobetKilledDiffusionBarrierBiasCorrectionReport<T> {
@@ -3802,6 +3807,7 @@ pub struct GemanYorDoubleBarrierLaplaceReport<T: Real> {
 /// Evaluates the Geman & Yor (1996) double-barrier knock-out option price using
 /// the hyperbolic sine Laplace transform of the two-sided Brownian excursion
 /// exit time $\tau_{L,U} = \inf\{t \ge 0 : S_t \notin (L, U)\}$.
+#[inline]
 pub fn evaluate_geman_yor_double_barrier_probabilistic_laplace<T: Real>(
     cfg: &GemanYorDoubleBarrierLaplaceConfig<T>,
 ) -> GemanYorDoubleBarrierLaplaceReport<T> {
@@ -3904,6 +3910,7 @@ pub struct CarrEllisGuptaStaticHedgeReport<T: Real> {
 ///
 /// Reference: Carr, P., Ellis, K. & Gupta, V. (1998), *"Static Hedging of Exotic Options"*,
 /// *Journal of Finance* 53(3), 1165–1190.
+#[inline]
 pub fn evaluate_carr_ellis_gupta_static_barrier_hedge<T: Real>(
     cfg: &CarrEllisGuptaStaticHedgeConfig<T>,
 ) -> CarrEllisGuptaStaticHedgeReport<T> {
@@ -4629,6 +4636,7 @@ fn smooth_bivariate_normal_cdf<S: Real>(a: S, b: S, rho: S) -> S {
 }
 
 /// Evaluates the Kwok, Wu & Yu (1998) two-asset external down-and-out call option.
+#[inline]
 pub fn evaluate_kwok_wu_yu_external_barrier_option<S: Real>(
     spec: &KwokWuYuExternalBarrierSpec<S>,
 ) -> KwokWuYuExternalBarrierMetrics<S> {
@@ -4724,6 +4732,7 @@ pub struct HeKeirsteadRebholzLookbackMetrics<S: Real> {
 }
 
 /// Evaluates the He, Keirstead & Rebholz (1998) double-lookback joint-extrema option model.
+#[inline]
 pub fn evaluate_he_keirstead_rebholz_double_lookback_barrier<S: Real>(
     spec: &HeKeirsteadRebholzLookbackSpec<S>,
 ) -> HeKeirsteadRebholzLookbackMetrics<S> {
@@ -4809,6 +4818,7 @@ pub struct BuchenKonstandatosImagesMetrics<S: Real> {
 }
 
 /// Evaluates the Buchen & Konstandatos (2009) method-of-images double-barrier call option.
+#[inline]
 pub fn evaluate_buchen_konstandatos_method_of_images_barrier<S: Real>(
     spec: &BuchenKonstandatosImagesSpec<S>,
 ) -> BuchenKonstandatosImagesMetrics<S> {
@@ -4904,6 +4914,7 @@ pub struct RobertsShortlandHazardBarrierMetrics<S> {
 
 /// Evaluates the Roberts & Shortland (1997) boundary-crossing hazard rate and
 /// time-dependent barrier option value.
+#[inline]
 pub fn evaluate_roberts_shortland_hazard_rate_barrier<S: Real>(
     spec: &RobertsShortlandHazardRateBarrierSpec<S>,
 ) -> RobertsShortlandHazardBarrierMetrics<S> {
@@ -4988,6 +4999,7 @@ pub struct BoyarchenkoLevendorskiLevyBarrierMetrics<S> {
 /// Evaluates the Boyarchenko & Levendorskii (2002) Regular Lévy Process of
 /// Exponential Type (RLPE) down-and-out barrier option via Wiener–Hopf
 /// overshoot shifting.
+#[inline]
 pub fn evaluate_boyarchenko_levendorskii_regular_levy_barrier<S: Real>(
     spec: &BoyarchenkoLevendorskiLevyBarrierSpec<S>,
 ) -> BoyarchenkoLevendorskiLevyBarrierMetrics<S> {
@@ -5080,6 +5092,7 @@ pub struct RichBarrierRebateOptionMetrics<S: Real> {
 /// Evaluates the Rich (1994) reflection-density barrier option and first-passage rebate pricing
 /// formulas, decomposing a rebate-bearing down-and-out call into the zero-rebate transition-density
 /// integral and the Laplace-transform first-passage rebate present value.
+#[inline]
 pub fn evaluate_rich_mathematical_foundations_barrier_rebate_option<S: Real>(
     spec: &RichBarrierRebateOptionSpec<S>,
 ) -> RichBarrierRebateOptionMetrics<S> {
@@ -5163,6 +5176,7 @@ pub struct AndersenBrothertonRatcliffeBarrierMetrics<S: Real> {
 /// Evaluates the Andersen & Brotherton-Ratcliffe (1996) exact Brownian-bridge intra-step
 /// barrier crossing probability, eliminating the systematic $\mathcal{O}(\sqrt{\Delta t})$
 /// overpricing bias of naive discrete-endpoint barrier monitoring.
+#[inline]
 pub fn evaluate_andersen_brotherton_ratcliffe_exact_barrier_bridge<S: Real>(
     spec: &AndersenBrothertonRatcliffeBarrierSpec<S>,
 ) -> AndersenBrothertonRatcliffeBarrierMetrics<S> {
@@ -5226,6 +5240,7 @@ pub struct RogersZaneTimeChangedBarrierMetrics<S: Real> {
 /// Evaluates the Rogers & Zane (1997) time-change and Girsanov/Cameron–Martin transformation
 /// for pricing barrier options under time-dependent volatility and curved boundaries, mapping
 /// the curved boundary to a flat boundary via an absolutely continuous measure change.
+#[inline]
 pub fn evaluate_rogers_zane_time_changed_curved_barrier_option<S: Real>(
     spec: &RogersZaneTimeChangedBarrierSpec<S>,
 ) -> RogersZaneTimeChangedBarrierMetrics<S> {
@@ -5296,6 +5311,7 @@ pub struct ZvanForsythVetzalBarrierPdeMetrics<S: Real> {
 /// Evaluates the Zvan, Forsyth & Vetzal (2000) PDE barrier pricing framework, combining
 /// discrete-monitoring jump-condition projection with boundary-cell averaging and Rannacher
 /// time-stepping to eliminate spurious Crank–Nicolson gamma oscillations near the barrier.
+#[inline]
 pub fn evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier<S: Real>(
     spec: &ZvanForsythVetzalBarrierPdeSpec<S>,
 ) -> ZvanForsythVetzalBarrierPdeMetrics<S> {
@@ -5367,6 +5383,7 @@ pub struct JeanninPistoriusLevyBarrierMetrics<S: Real> {
 /// Evaluates the Jeannin & Pistorius (2010) Wiener–Hopf factorization approximation for
 /// barrier options under jump-diffusion / Lévy processes, capturing the non-zero barrier
 /// overshoot distribution controlled by the negative Wiener–Hopf root $\beta_-(\eta_-)$.
+#[inline]
 pub fn evaluate_jeannin_pistorius_wiener_hopf_levy_barrier_greeks<S: Real>(
     spec: &JeanninPistoriusLevyBarrierSpec<S>,
 ) -> JeanninPistoriusLevyBarrierMetrics<S> {
@@ -5440,6 +5457,7 @@ pub struct GobetKilledDiffusionBarrierMetrics<S> {
 /// testing barrier hits only at discrete Euler grid times $t_k = k h$ induces an
 /// $\mathcal{O}(\sqrt{h})$ bias proportional to $-\zeta(1/2)/\sqrt{2\pi} \approx 0.5826\,\sigma(B)\sqrt{h}$,
 /// whereas weighting each Euler step by the Brownian bridge survival probability restores $\mathcal{O}(h)$ accuracy.
+#[inline]
 pub fn evaluate_gobet_euler_scheme_killed_diffusion_barrier<S: Real>(
     spec: &GobetKilledDiffusionBarrierSpec<S>,
 ) -> GobetKilledDiffusionBarrierMetrics<S> {
@@ -5506,6 +5524,7 @@ pub struct PelsserContourDoubleBarrierMetrics<S> {
 
 /// Evaluates the Pelsser (2000) analytical Laplace transform inversion and residue series for
 /// double-barrier options and first-exit rebates in a log-corridor $[L, U]$.
+#[inline]
 pub fn evaluate_pelsser_analytical_contour_double_barrier_option<S: Real>(
     spec: &PelsserContourDoubleBarrierSpec<S>,
 ) -> PelsserContourDoubleBarrierMetrics<S> {
@@ -5586,6 +5605,7 @@ pub struct FiglewskiGaoAdaptiveMeshBarrierMetrics<S: Real> {
 
 /// Evaluates the Figlewski–Gao (1999) Adaptive Mesh Model (AMM) barrier option pricing engine
 /// eliminating coarse-lattice barrier truncation and nonlinearity error.
+#[inline]
 pub fn evaluate_figlewski_gao_adaptive_mesh_barrier_option<S: Real>(
     spec: &FiglewskiGaoAdaptiveMeshBarrierSpec<S>,
 ) -> FiglewskiGaoAdaptiveMeshBarrierMetrics<S> {
@@ -5667,6 +5687,7 @@ pub struct CarrProtectedBarrierExtensionMetrics<S: Real> {
 
 /// Evaluates Carr's (1995) protected barrier option extension where knock-out requires
 /// sustained occupation beyond the barrier rather than a single instant touch.
+#[inline]
 pub fn evaluate_carr_protected_paris_corridor_barrier_extension<S: Real>(
     spec: &CarrProtectedBarrierExtensionSpec<S>,
 ) -> CarrProtectedBarrierExtensionMetrics<S> {
@@ -5743,6 +5764,7 @@ pub struct LoLeeHuiMovingBarrierMirrorBoundMetrics<S: Real> {
 
 /// Evaluates the Lo, Lee & Hui (2003) time-dependent moving-barrier option pricing bounds via
 /// mirror-image reflection (*Quantitative Finance* 3(2), 98-107).
+#[inline]
 pub fn evaluate_lo_lee_hui_time_dependent_moving_barrier_mirror_bound<S: Real>(
     spec: &LoLeeHuiMovingBarrierMirrorBoundSpec<S>,
 ) -> LoLeeHuiMovingBarrierMirrorBoundMetrics<S> {
@@ -5826,6 +5848,7 @@ pub struct HuiTimeDependentBarrierOptionMetrics<S: Real> {
 
 /// Evaluates the Hui (1997) closed-form barrier option valuation under time-dependent volatility,
 /// interest rate, and exponentially moving barrier (*FEJM* 4(1), 59-72).
+#[inline]
 pub fn evaluate_hui_time_dependent_black_scholes_barrier_option<S: Real>(
     spec: &HuiTimeDependentBarrierOptionSpec<S>,
 ) -> HuiTimeDependentBarrierOptionMetrics<S> {
@@ -5897,6 +5920,7 @@ pub struct KunitomoIkedaCurvedBarrierRebateMetrics<S: Real = f64> {
     pub rebate_pv: S,
     pub delta_proxy: S,
 }
+#[inline]
 pub fn evaluate_kunitomo_ikeda_curved_barrier<S: Real>(
     spec: &KunitomoIkedaCurvedBarrierRebateSpec<S>,
 ) -> KunitomoIkedaCurvedBarrierRebateMetrics<S> {

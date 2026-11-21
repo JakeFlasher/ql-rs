@@ -1001,6 +1001,12 @@ impl ConvertibleCertifiedInterval {
             Uncertified
         }
     }
+    fn validated(self) -> Self {
+        match self {
+            Enclosure { lower, upper } => Self::new(lower, upper),
+            Uncertified => Uncertified,
+        }
+    }
     pub fn point(x: f64) -> Self {
         Self::new(x, x)
     }
@@ -1012,7 +1018,7 @@ impl ConvertibleCertifiedInterval {
         }
     }
     pub fn plus(self, b: Self) -> Self {
-        match (self, b) {
+        match (self.validated(), b.validated()) {
             (Enclosure { lower: a, upper: c }, Enclosure { lower: b, upper: d }) => {
                 Self::rounded(a + b, c + d)
             }
@@ -1020,7 +1026,7 @@ impl ConvertibleCertifiedInterval {
         }
     }
     pub fn minus(self, b: Self) -> Self {
-        match (self, b) {
+        match (self.validated(), b.validated()) {
             (Enclosure { lower: a, upper: c }, Enclosure { lower: b, upper: d }) => {
                 Self::rounded(a - d, c - b)
             }
@@ -1028,7 +1034,7 @@ impl ConvertibleCertifiedInterval {
         }
     }
     pub fn times(self, b: Self) -> Self {
-        match (self, b) {
+        match (self.validated(), b.validated()) {
             (Enclosure { lower: a, upper: c }, Enclosure { lower: b, upper: d }) => {
                 let corners = [a * b, a * d, c * b, c * d];
                 if corners.iter().any(|x| !x.is_finite()) {
@@ -1043,7 +1049,7 @@ impl ConvertibleCertifiedInterval {
         }
     }
     fn hull(self, b: Self) -> Self {
-        match (self, b) {
+        match (self.validated(), b.validated()) {
             (Enclosure { lower: a, upper: c }, Enclosure { lower: b, upper: d }) => {
                 Self::new(a.min(b), c.max(d))
             }
@@ -1051,10 +1057,10 @@ impl ConvertibleCertifiedInterval {
         }
     }
     fn finite(self) -> bool {
-        matches!(self, Enclosure { .. })
+        matches!(self.validated(), Enclosure { .. })
     }
     fn contains(self, x: f64) -> bool {
-        matches!(self,Enclosure{lower,upper} if lower<=x&&x<=upper)
+        matches!(self.validated(),Enclosure{lower,upper} if lower<=x&&x<=upper)
     }
 }
 type Interval = ConvertibleCertifiedInterval;

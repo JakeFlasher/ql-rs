@@ -1,4 +1,76 @@
-use ql_ad::Real;
+use ql_ad::{Jet2Term, Real, ScaledJetCoeff};
+
+#[inline]
+fn lift_maclaurin<T: Real>(x: T, coefficients: &[f64]) -> T {
+    let x0 = x.val();
+    let (mut f0, mut f1, mut f2) = (0.0, 0.0, 0.0);
+    for &coefficient in coefficients.iter().rev() {
+        f2 = f2 * x0 + 2.0 * f1;
+        f1 = f1 * x0 + f0;
+        f0 = f0 * x0 + coefficient;
+    }
+    if !T::needs_second_order() {
+        if !x.has_nonzero_derivative_lanes() {
+            return T::from_f64(f0);
+        }
+        return T::from_f64(f0) + (x - x0) * f1;
+    }
+    T::lift_jet2::<1>(
+        &[x],
+        f0,
+        &Jet2Term {
+            grad: [ScaledJetCoeff::from_f64(f1)],
+            hess: [[ScaledJetCoeff::from_f64(f2)]],
+        },
+    )
+}
+
+// E(-x) = integral_0^1 exp(-x u) du, including both jets at zero.
+pub(crate) fn decay_ratio<T: Real>(x: T) -> T {
+    const COEFFICIENTS: [f64; 25] = {
+        let mut c = [0.0; 25];
+        c[0] = 1.0;
+        let mut n = 1;
+        while n < c.len() {
+            c[n] = -c[n - 1] / (n + 1) as f64;
+            n += 1;
+        }
+        c
+    };
+    if x.val().abs() <= 0.5 {
+        lift_maclaurin(x, &COEFFICIENTS)
+    } else {
+        -(-x).exp_m1() / x
+    }
+}
+pub(crate) fn log_ratio<T: Real>(r: T) -> T {
+    const COEFFICIENTS: [f64; 45] = {
+        let mut c = [0.0; 45];
+        let mut sign = 1.0;
+        let mut n = 0;
+        while n < c.len() {
+            c[n] = sign / (n + 1) as f64;
+            sign = -sign;
+            n += 1;
+        }
+        c
+    };
+    if r.val().abs() <= 0.25 {
+        lift_maclaurin(r, &COEFFICIENTS)
+    } else {
+        // Normalize the denominator to reduce reverse-Hessian cancellation.
+        let scale = r.val();
+        (r.ln_1p() / scale) / (r / scale)
+    }
+}
+pub(crate) fn annuity<T: Real>(r: T, n: usize) -> T {
+    if n == 0 {
+        return T::zero();
+    }
+    let n = n as f64;
+    decay_ratio(r.ln_1p() * n) * log_ratio(r) * n
+}
+
 use ql_instruments::OptionType;
 use ql_vol::black76_price;
 use thiserror::Error;
@@ -208,11 +280,7 @@ impl CalibratedSchwartzSmith2F {
 }
 impl<T: Real> SchwartzSmith2F<T> {
     fn b(z: T, t: T) -> T {
-        if (z * t).val().abs() < 1e-6 {
-            t - z * t * t * 0.5 + z * z * t * t * t / 6.0
-        } else {
-            (T::one() - (-z * t).exp()) / z
-        }
+        t * decay_ratio(z * t)
     }
     pub fn a_term(&self, t: T) -> T {
         let chi = self.sigma_chi * self.sigma_chi * Self::b(self.kappa * 2.0, t);
@@ -268,12 +336,7 @@ pub struct GibsonSchwartz2F<T: Real = f64> {
 }
 impl<T: Real> GibsonSchwartz2F<T> {
     fn b(&self, t: T) -> T {
-        let at = self.kappa * t;
-        if at.val().abs() < 1e-6 {
-            t * (T::one() - at * 0.5 + at * at / 6.0)
-        } else {
-            (T::one() - (-at).exp()) / self.kappa
-        }
+        t * decay_ratio(self.kappa * t)
     }
     fn int_b(kappa: T, t: T) -> T {
         let x = kappa * t;
@@ -408,23 +471,23 @@ pub fn price_clewlow_strickland_strip_swaption<T: Real>(
         f_strip += spec.forward_prices[i] * w_norm[i];
     }
 
-    let a = spec.alpha_short.max_val(T::from_f64(1e-6));
-    let int_ss = ((a * te * 2.0).exp() - T::one()) / (a * 2.0);
-    let int_sl = ((a * te).exp() - T::one()) / a;
+    let a = spec.alpha_short;
+    let int_ss = te * decay_ratio(a * te * 2.0);
+    let int_sl = te * decay_ratio(a * te);
     let sig_s2_int = spec.sigma_short * spec.sigma_short * int_ss;
     let rho_sl_int = spec.rho_factors * spec.sigma_short * spec.sigma_long * int_sl;
     let sig_l2_te = spec.sigma_long * spec.sigma_long * te;
 
     let s_vec: Vec<T> = (0..m)
         .map(|i| {
-            let t_i = spec.delivery_times[i].max(te.val());
-            T::one() + spec.seasonal_vol_amp * (2.0 * std::f64::consts::PI * t_i).cos()
+            let t_i = T::from_f64(spec.delivery_times[i]).max_val(te);
+            T::one() + spec.seasonal_vol_amp * (t_i * std::f64::consts::TAU).cos()
         })
         .collect();
     let e_vec: Vec<T> = (0..m)
         .map(|i| {
-            let t_i = spec.delivery_times[i].max(te.val());
-            (-a * t_i).exp()
+            let t_i = T::from_f64(spec.delivery_times[i]).max_val(te);
+            (-a * (t_i - te)).exp()
         })
         .collect();
     let contract_cov = |i: usize, j: usize| -> T {
@@ -449,18 +512,18 @@ pub fn price_clewlow_strickland_strip_swaption<T: Real>(
                 if i + 1 == m && j + 1 == m {
                     cov_last = cov_ij;
                 }
-                let value = cov_ij.exp();
+                let value = cov_ij.exp_m1();
                 cov_mat[i * m + j] = value;
                 value
             } else {
                 cov_mat[j * m + i]
             };
-            m2 +=
-                spec.forward_prices[i] * spec.forward_prices[j] * (w_norm[i] * w_norm[j]) * cov_exp;
+            m2 += (spec.forward_prices[i] * w_norm[i] / f_strip)
+                * (spec.forward_prices[j] * w_norm[j] / f_strip)
+                * cov_exp;
         }
     }
-    let f_sq = (f_strip * f_strip).max_val(T::from_f64(1e-16));
-    let strip_var = (m2 / f_sq).max_val(T::from_f64(1.0 + 1e-12)).ln();
+    let strip_var = m2.ln_1p().max_val(T::zero());
     let eff_vol = (strip_var / te).sqrt();
     let v_first = (cov_00 / te).max_val(T::zero()).sqrt();
     let v_last = (cov_last / te).max_val(T::zero()).sqrt();
@@ -517,11 +580,8 @@ pub fn price_hikspoors_jaimungal_mrjd_commodity<T: Real>(
     let te = spec.option_expiry.max_val(T::from_f64(1e-6));
     let tm = spec.futures_maturity.max_val(te);
     let tau_rem = (tm - te).max_val(T::zero());
-    let kx = spec.kappa_x.max_val(T::from_f64(1e-6));
-    let kj = spec.kappa_j_spike.max_val(T::from_f64(1e-6));
-    let e_kx_te = (-kx * te).exp();
-    let e_2kx_te = e_kx_te * e_kx_te;
-    let e_kj_te = (-kj * te).exp();
+    let kx = spec.kappa_x;
+    let kj = spec.kappa_j_spike;
     let e_kx_tm = (-kx * tm).exp();
     let e_kj_tm = (-kj * tm).exp();
     let mu_j = spec
@@ -531,9 +591,9 @@ pub fn price_hikspoors_jaimungal_mrjd_commodity<T: Real>(
     let lam_j = spec.jump_intensity.max_val(T::zero());
 
     // Diffusive log-futures variance over [0, T_m] and [0, T_e]
-    let var_x_tm = spec.sigma_x * spec.sigma_x * (T::one() - e_kx_tm * e_kx_tm) / (kx * 2.0);
+    let var_x_tm = spec.sigma_x * spec.sigma_x * tm * decay_ratio(kx * tm * 2.0);
     let var_y_tm = spec.sigma_y * spec.sigma_y * tm;
-    let cov_xy_tm = spec.rho_xy * spec.sigma_x * spec.sigma_y * (T::one() - e_kx_tm) * 2.0 / kx;
+    let cov_xy_tm = spec.rho_xy * spec.sigma_x * spec.sigma_y * tm * decay_ratio(kx * tm) * 2.0;
     let sig2_diff_tm = (var_x_tm + var_y_tm + cov_xy_tm).max_val(T::from_f64(1e-14));
 
     let no_spike_futures_price =
@@ -541,28 +601,30 @@ pub fn price_hikspoors_jaimungal_mrjd_commodity<T: Real>(
             .exp();
 
     // Closed-form affine jump compensator int_0^T [\psi_J(e^{-\kappa_J u}) - 1] du for Exp(1/\mu_J) jumps
-    let jump_comp_tm = (lam_j / kj)
-        * ((T::one() - mu_j * e_kj_tm) / (T::one() - mu_j))
-            .max_val(T::from_f64(1e-12))
-            .ln();
+    let jump_loading = mu_j / (T::one() - mu_j);
+    let jump_y = -jump_loading * (-kj * tm).exp_m1();
+    let jump_comp_tm = lam_j * tm * jump_loading * decay_ratio(kj * tm) * log_ratio(jump_y);
     let futures_price = no_spike_futures_price * (spec.j0_spike * e_kj_tm + jump_comp_tm).exp();
     let spike_premium_in_futures = futures_price - no_spike_futures_price;
 
     // Diffusive variance of F(T_e, T_m) over [0, T_e]
     let e_kx_rem = (-kx * tau_rem).exp();
-    let var_f_diff = e_kx_rem * e_kx_rem * spec.sigma_x * spec.sigma_x * (T::one() - e_2kx_te)
-        / (kx * 2.0)
+    let var_f_diff = e_kx_rem
+        * e_kx_rem
+        * spec.sigma_x
+        * spec.sigma_x
+        * te
+        * decay_ratio(kx * te * 2.0)
         + spec.sigma_y * spec.sigma_y * te
-        + e_kx_rem * spec.rho_xy * spec.sigma_x * spec.sigma_y * (T::one() - e_kx_te) * 2.0 / kx;
-    let var_s_diff = spec.sigma_x * spec.sigma_x * (T::one() - e_2kx_te) / (kx * 2.0)
+        + e_kx_rem * spec.rho_xy * spec.sigma_x * spec.sigma_y * te * decay_ratio(kx * te) * 2.0;
+    let var_s_diff = spec.sigma_x * spec.sigma_x * te * decay_ratio(kx * te * 2.0)
         + spec.sigma_y * spec.sigma_y * te
-        + spec.rho_xy * spec.sigma_x * spec.sigma_y * (T::one() - e_kx_te) * 2.0 / kx;
+        + spec.rho_xy * spec.sigma_x * spec.sigma_y * te * decay_ratio(kx * te) * 2.0;
 
     // Spike attenuation in futures at option expiry vs spot at option expiry
     let atten_f = (-kj * tau_rem).exp();
-    let jump_mean_unit = mu_j * (T::one() - e_kj_te) / (kj * te).max_val(T::from_f64(1e-8));
-    let jump_second_moment_unit =
-        mu_j * mu_j * (T::one() - e_kj_te * e_kj_te) / (kj * te * 2.0).max_val(T::from_f64(1e-8));
+    let jump_mean_unit = mu_j * decay_ratio(kj * te);
+    let jump_second_moment_unit = mu_j * mu_j * decay_ratio(kj * te * 2.0);
     let jump_var_unit =
         (jump_second_moment_unit - jump_mean_unit * jump_mean_unit).max_val(T::zero());
 
@@ -593,15 +655,16 @@ pub fn price_hikspoors_jaimungal_mrjd_commodity<T: Real>(
     let norm_w_sum = norm_w_sum.max_val(T::from_f64(1e-12));
 
     let spot_forward_te = (spec.seasonal_phi
-        + spec.x0 * e_kx_te
+        + spec.x0 * (-kx * te).exp()
         + spec.y0
         + spec.mu_y_rn * te
-        + spec.j0_spike * e_kj_te
+        + spec.j0_spike * (-kj * te).exp()
         + var_s_diff * 0.5
-        + (lam_j / kj)
-            * ((T::one() - mu_j * e_kj_te) / (T::one() - mu_j))
-                .max_val(T::from_f64(1e-12))
-                .ln())
+        + lam_j
+            * te
+            * jump_loading
+            * decay_ratio(kj * te)
+            * log_ratio(-jump_loading * (-kj * te).exp_m1()))
     .exp();
 
     let mut fut_opt_undisc = T::zero();
@@ -704,11 +767,12 @@ pub struct SchwartzSmithTwoFactorKalmanReport<T: Real = f64> {
 pub fn evaluate_schwartz_smith_two_factor_and_kalman_update<T: Real>(
     spec: &SchwartzSmithTwoFactorKalmanSpec<T>,
 ) -> SchwartzSmithTwoFactorKalmanReport<T> {
-    let kappa = spec.mean_reversion_kappa.max_val(T::from_f64(1e-6));
+    let kappa = spec.mean_reversion_kappa;
     let mat = spec.maturity_years.max_val(T::from_f64(1e-6));
     let two = T::from_f64(2.0);
     let h0 = (-kappa * mat).exp();
-    let var_chi = (T::one() - h0 * h0) / (two * kappa)
+    let var_chi = mat
+        * decay_ratio(kappa * mat * 2.0)
         * spec.short_term_vol_sigma_chi
         * spec.short_term_vol_sigma_chi;
     let var_xi = spec.equilibrium_vol_sigma_xi * spec.equilibrium_vol_sigma_xi * mat;
@@ -716,8 +780,8 @@ pub fn evaluate_schwartz_smith_two_factor_and_kalman_update<T: Real>(
         * spec.factor_correlation_rho
         * spec.short_term_vol_sigma_chi
         * spec.equilibrium_vol_sigma_xi
-        * (T::one() - h0)
-        / kappa;
+        * mat
+        * decay_ratio(kappa * mat);
     let int_var = var_chi + var_xi + cov_term;
     let a_ss = spec.equilibrium_drift_mu * mat + T::from_f64(0.5) * int_var;
 
@@ -778,28 +842,18 @@ pub fn evaluate_geman_gibson_schwartz_commodity_futures<T: Real>(
     spec: &GemanGibsonSchwartzSpec<T>,
 ) -> GemanGibsonSchwartzReport<T> {
     let tau = spec.maturity_years_tau.max_val(T::from_f64(0.05));
-    let k = spec.mean_reversion_kappa.max_val(T::from_f64(1e-3));
-    let k2 = k * k;
-    let k3 = k2 * k;
+    let k = spec.mean_reversion_kappa;
     let s1 = spec.spot_volatility_sigma1;
     let s2 = spec.convenience_volatility_sigma2;
     let rho = spec.spot_convenience_corr_rho;
     let s2_sq = s2 * s2;
     let rho_s1_s2 = rho * s1 * s2;
 
-    // B(tau) = (1 - exp(-kappa * tau)) / kappa
-    let exp_kt = (-k * tau).exp();
-    let b_tau = (T::one() - exp_kt) / k;
-
-    // Exact Gibson-Schwartz (1990) affine convexity term A(tau):
-    let term1 = (spec.risk_free_rate - spec.long_run_convenience_alpha
-        + s2_sq / (T::from_f64(2.0) * k2)
-        - rho_s1_s2 / k)
-        * tau;
-    let term2 = s2_sq * (T::one() - exp_kt * exp_kt) / (T::from_f64(4.0) * k3);
-    let term3 =
-        (spec.long_run_convenience_alpha * k + rho_s1_s2 - s2_sq / k) * (T::one() - exp_kt) / k2;
-    let a_tau = term1 + term2 + term3;
+    let b_tau = tau * decay_ratio(k * tau);
+    let a_tau = (spec.risk_free_rate - spec.long_run_convenience_alpha) * tau
+        + spec.long_run_convenience_alpha * b_tau
+        + s2_sq * GibsonSchwartz2F::int_b2(k, tau) * 0.5
+        - rho_s1_s2 * GibsonSchwartz2F::int_b(k, tau);
 
     let fut_price = spec.spot_price_s0 * (-spec.convenience_yield_delta0 * b_tau + a_tau).exp();
 
@@ -817,5 +871,66 @@ pub fn evaluate_geman_gibson_schwartz_commodity_futures<T: Real>(
         instantaneous_futures_vol: sig_f,
         samuelson_vol_attenuation_ratio: samuelson_ratio,
         annualized_roll_yield: roll_yield,
+    }
+}
+
+#[cfg(test)]
+mod scalar_jet_tests {
+    use super::*;
+    use ql_ad::{Dual2, TapeScope};
+
+    #[test]
+    fn local_ratio_jets_match_generic_series() {
+        type D = Dual2<2>;
+        for x0 in [-0.5, -0.25, -1e-12, 0.0, 1e-12, 0.25, 0.5] {
+            let x = D {
+                val: x0,
+                d1: [0.4, -0.7],
+                d2: [[0.1, 0.2], [0.2, -0.3]],
+            };
+            let mut decay = D::one();
+            for n in (2..=25).rev() {
+                decay = D::one() - x * decay / n as f64;
+            }
+            let r = x / 2.0;
+            let mut log = D::from_value(1.0 / 45.0);
+            for n in (0..44).rev() {
+                log = D::from_value(1.0 / (n + 1) as f64) - r * log;
+            }
+            for (got, expected) in [(decay_ratio(x), decay), (log_ratio(r), log)] {
+                assert!((got.val - expected.val).abs() < 3e-15);
+                for i in 0..2 {
+                    assert!((got.d1[i] - expected.d1[i]).abs() < 3e-15);
+                    for j in 0..2 {
+                        assert!((got.d2[i][j] - expected.d2[i][j]).abs() < 3e-15);
+                    }
+                }
+            }
+        }
+        for reverse in [false, true] {
+            let jet = |r: f64| {
+                if reverse {
+                    let guard = TapeScope::guard_with_hessian();
+                    let input = TapeScope::with_active(|t| t.input(r));
+                    let output = log_ratio(input);
+                    let tape = guard.stop().unwrap();
+                    let (value, grad, hess) = tape.value_grad_and_hessian(&output, &[input]);
+                    [value, grad[0], hess[0][0]]
+                } else {
+                    let output = log_ratio(Dual2::<1>::variable(r, 0));
+                    [output.val, output.d1[0], output.d2[0][0]]
+                }
+            };
+            for cutoff in [-0.25_f64, -1.0 / 32.0, 1.0 / 32.0, 0.25] {
+                let below = jet(cutoff.next_down());
+                let above = jet(cutoff.next_up());
+                for (order, (left, right)) in below.into_iter().zip(above).enumerate() {
+                    assert!(
+                        (left - right).abs() < 1e-14,
+                        "log_ratio order {order}, cutoff {cutoff}, reverse={reverse}: {left} vs {right}"
+                    );
+                }
+            }
+        }
     }
 }

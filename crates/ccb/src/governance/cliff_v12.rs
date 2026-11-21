@@ -743,7 +743,12 @@ fn check(
     if residuals(s)? != (0, 0, 0) {
         return Err(invalid("cliff bond/title/loan conservation"));
     }
-    cash_total(s)?;
+    if !cash_total(s)?
+        .checked_cmp(&cash_total(&cfg.initial)?)?
+        .is_eq()
+    {
+        return Err(invalid("cliff immutable cash baseline"));
+    }
     Ok(())
 }
 fn normalize(s: &mut CbCliffStateV12) -> Result<(), CbPricingError> {
@@ -1160,7 +1165,7 @@ fn fill_inner(
             return Err(inst_action("compulsory buy-in lacks borrower free cash"));
         }
         account.restricted = account.restricted.minus(&restricted_take)?;
-        account.free = account.free.minus(&free_needed)?.plus(&restricted_take)?;
+        account.free = account.free.plus(&restricted_take)?;
         s.loans[loan_index].restricted_proceeds_fen = s.loans[loan_index]
             .restricted_proceeds_fen
             .minus(&restricted_take)?;
@@ -1176,12 +1181,17 @@ fn fill_inner(
         halt(c, cfg, s, n, &quote.price_fen)?;
     } else {
         let calendar = cliff_calendar(cfg.rules.regime)?;
-        let source_lots = s
-            .share_lots
-            .iter()
-            .filter(|lot| lot.owner == *seller && lot.shares > 0 && lot.source.starts_with("loan:"))
-            .map(|lot| lot.source.clone())
-            .collect::<BTreeSet<_>>();
+        let loan_titles = |state: &CbCliffStateV12| {
+            let mut quantities = BTreeMap::<String, u64>::new();
+            for lot in &state.share_lots {
+                if lot.owner == *seller && lot.source.starts_with("loan:") {
+                    let q = quantities.entry(lot.source.clone()).or_default();
+                    *q = q.checked_add(lot.shares).ok_or_else(v11_numeric)?;
+                }
+            }
+            Ok::<_, CbPricingError>(quantities)
+        };
+        let before_titles = loan_titles(s)?;
         title(
             s,
             &TitleRequest {
@@ -1194,17 +1204,25 @@ fn fill_inner(
                 calendar: &calendar,
             },
         )?;
-        if let Some(loan_id) = source_lots
-            .iter()
-            .find_map(|source| source.strip_prefix("loan:"))
-            && let Some(l) = s.loans.iter_mut().find(|loan| {
-                loan.loan_id == loan_id && &loan.borrower == seller && loan.returned < loan.shares
-            })
-        {
-            let c = s.cash.get_mut(seller).expect("validated seller");
-            c.free = c.free.minus(&amount)?;
-            c.restricted = c.restricted.plus(&amount)?;
-            l.restricted_proceeds_fen = l.restricted_proceeds_fen.plus(&amount)?;
+        let after_titles = loan_titles(s)?;
+        for (source, before) in before_titles {
+            let consumed = before
+                .checked_sub(after_titles.get(&source).copied().unwrap_or(0))
+                .ok_or_else(|| invalid("loan title increased during sale"))?;
+            if consumed == 0 {
+                continue;
+            }
+            let loan_id = source.strip_prefix("loan:").expect("filtered loan source");
+            let loan = s
+                .loans
+                .iter_mut()
+                .find(|loan| loan.loan_id == loan_id && &loan.borrower == seller)
+                .ok_or_else(|| invalid("sold loan title lacks its loan"))?;
+            let restricted = quote.price_fen.times(&q(u128::from(consumed)))?;
+            let cash = s.cash.get_mut(seller).expect("validated seller");
+            cash.free = cash.free.minus(&restricted)?;
+            cash.restricted = cash.restricted.plus(&restricted)?;
+            loan.restricted_proceeds_fen = loan.restricted_proceeds_fen.plus(&restricted)?;
         }
     }
     s.quote_filled
@@ -1855,6 +1873,9 @@ fn finish(
     s.last_at = Some(n.at.clone());
     normalize(&mut s)?;
     check(c, cfg, &s)?;
+    if !cash_total(&s)?.checked_cmp(&cash_total(input)?)?.is_eq() {
+        return Err(invalid("cliff committed-node cash conservation"));
+    }
     Ok(s)
 }
 pub fn advance_cb_redemption_cliff_state_v12(
@@ -1940,7 +1961,14 @@ impl V11Game for CliffGame<'_> {
         finish(self.c, self.cfg, s, &self.nodes[n])
     }
     fn actors(&self) -> Vec<ActorIdV11> {
-        self.cfg.actors.clone()
+        self.cfg
+            .actors
+            .iter()
+            .chain(self.cfg.initial.cash.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
     fn terminal(&self, s: &Self::State, n: usize) -> Result<V11Values, CbPricingError> {
         if s.active_units.values().any(|q| *q > 0)

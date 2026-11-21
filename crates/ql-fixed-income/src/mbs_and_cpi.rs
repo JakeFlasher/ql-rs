@@ -1,4 +1,76 @@
-use ql_ad::Real;
+use ql_ad::{Jet2Term, Real, ScaledJetCoeff};
+
+#[inline]
+fn lift_maclaurin<T: Real>(x: T, coefficients: &[f64]) -> T {
+    let x0 = x.val();
+    let (mut f0, mut f1, mut f2) = (0.0, 0.0, 0.0);
+    for &coefficient in coefficients.iter().rev() {
+        f2 = f2 * x0 + 2.0 * f1;
+        f1 = f1 * x0 + f0;
+        f0 = f0 * x0 + coefficient;
+    }
+    if !T::needs_second_order() {
+        if !x.has_nonzero_derivative_lanes() {
+            return T::from_f64(f0);
+        }
+        return T::from_f64(f0) + (x - x0) * f1;
+    }
+    T::lift_jet2::<1>(
+        &[x],
+        f0,
+        &Jet2Term {
+            grad: [ScaledJetCoeff::from_f64(f1)],
+            hess: [[ScaledJetCoeff::from_f64(f2)]],
+        },
+    )
+}
+
+// E(-x) = integral_0^1 exp(-x u) du, including both jets at zero.
+pub(crate) fn decay_ratio<T: Real>(x: T) -> T {
+    const COEFFICIENTS: [f64; 25] = {
+        let mut c = [0.0; 25];
+        c[0] = 1.0;
+        let mut n = 1;
+        while n < c.len() {
+            c[n] = -c[n - 1] / (n + 1) as f64;
+            n += 1;
+        }
+        c
+    };
+    if x.val().abs() <= 0.5 {
+        lift_maclaurin(x, &COEFFICIENTS)
+    } else {
+        -(-x).exp_m1() / x
+    }
+}
+pub(crate) fn log_ratio<T: Real>(r: T) -> T {
+    const COEFFICIENTS: [f64; 45] = {
+        let mut c = [0.0; 45];
+        let mut sign = 1.0;
+        let mut n = 0;
+        while n < c.len() {
+            c[n] = sign / (n + 1) as f64;
+            sign = -sign;
+            n += 1;
+        }
+        c
+    };
+    if r.val().abs() <= 0.25 {
+        lift_maclaurin(r, &COEFFICIENTS)
+    } else {
+        // Normalize the denominator to reduce reverse-Hessian cancellation.
+        let scale = r.val();
+        (r.ln_1p() / scale) / (r / scale)
+    }
+}
+pub(crate) fn annuity<T: Real>(r: T, n: usize) -> T {
+    if n == 0 {
+        return T::zero();
+    }
+    let n = n as f64;
+    decay_ratio(r.ln_1p() * n) * log_ratio(r) * n
+}
+
 use ql_curves::YieldTermStructure;
 use ql_inflation::ZeroInflationCurve;
 use ql_math::{brent_solve, norm_cdf};
@@ -19,11 +91,7 @@ pub fn sinking_notionals<T: Real>(
         return vec![initial_notional];
     }
     let r = coupon_rate / frequency.max(1) as f64;
-    let payment = if r.val().abs() < 1e-14 {
-        initial_notional / n_periods as f64
-    } else {
-        initial_notional * r / (T::one() - (T::one() + r).powf(-(n_periods as f64)))
-    };
+    let payment = initial_notional / annuity(r, n_periods);
     let mut out = Vec::with_capacity(n_periods + 1);
     out.push(initial_notional);
     for k in 0..n_periods {
@@ -533,26 +601,42 @@ pub fn price_mbs_with_burnout<T: Real>(
     curve: &impl YieldTermStructure<T>,
     oas: T,
 ) -> (T, T, T) {
+    let (schedule, wal, burnout) = mbs_burnout_schedule(spec, curve);
+    (mbs_oas_jet(&schedule, oas).0, wal, burnout)
+}
+
+fn mbs_oas_jet<T: Real>(schedule: &[(f64, T)], oas: T) -> (T, T, T) {
+    let (mut pv, mut slope, mut curvature) = (T::zero(), T::zero(), T::zero());
+    for &(t, weight) in schedule {
+        let value = weight * (-oas * t).exp();
+        pv += value;
+        slope -= value * t;
+        curvature += value * (t * t);
+    }
+    (pv, slope, curvature)
+}
+
+fn mbs_burnout_schedule<T: Real>(
+    spec: &MbsBurnoutOasSpec<T>,
+    curve: &impl YieldTermStructure<T>,
+) -> (Vec<(f64, T)>, T, T) {
     let n = spec.term_months.max(1);
     let mut bal = spec.original_balance;
-    let mut pv = T::zero();
+    let mut schedule = Vec::with_capacity(n);
     let mut prin_time = T::zero();
     let mut prin_total = T::zero();
     let mut cum_burnout = T::zero();
     let mut burnout_factor = T::one();
     let eps = T::from_f64(1e-4);
     let r_m = spec.wac / 12.0;
-    let ln_one_plus = (T::one() + r_m).max_val(T::from_f64(1e-8)).ln();
+    let ln1p_rm = r_m.ln_1p();
+    let lr_rm = log_ratio(r_m);
     let pass_rate_m = spec.pass_through_rate / 12.0;
 
     for m in 1..=n {
         let t = m as f64 / 12.0;
         let rem = (n - m + 1) as f64;
-        let pmt_factor = if r_m.val().abs() < 1e-12 {
-            T::one() / rem
-        } else {
-            r_m / (T::one() - (-ln_one_plus * rem).exp())
-        };
+        let pmt_factor = T::one() / (decay_ratio(ln1p_rm * rem) * lr_rm * rem);
         let sched_rate = (pmt_factor - r_m).max_val(T::zero()).min_val(T::one());
         let df_base = curve.discount_factor(t).max_val(T::from_f64(1e-12));
         let z_t = -df_base.ln() / t.max(1e-8);
@@ -573,8 +657,7 @@ pub fn price_mbs_with_burnout<T: Real>(
         let prepay_prin = (bal - sched_prin) * smm;
         let total_prin = sched_prin + prepay_prin;
         let cf = interest_pass + total_prin;
-        let df = df_base * (-oas * t).exp();
-        pv += cf * df;
+        schedule.push((t, cf * df_base));
         prin_time += total_prin * t;
         prin_total += total_prin;
         bal = (bal - total_prin).max_val(T::zero());
@@ -583,139 +666,118 @@ pub fn price_mbs_with_burnout<T: Real>(
         cum_burnout += pos_inc / 12.0;
     }
     let wal = prin_time / prin_total.max_val(T::from_f64(1e-12));
-    (pv, wal, burnout_factor)
+    (schedule, wal, burnout_factor)
 }
 
 pub fn analyze_mbs_burnout_oas_ad<T: Real>(
     spec: &MbsBurnoutOasSpec<T>,
     curve: &impl YieldTermStructure<T>,
 ) -> MbsBurnoutOasReport<T> {
-    struct ScalarDiscount<'a> {
-        dfs: &'a [f64],
-    }
-    impl YieldTermStructure<f64> for ScalarDiscount<'_> {
-        fn reference_date(&self) -> ql_time::Date {
-            ql_time::Date(0)
-        }
-        fn discount_factor(&self, t: f64) -> f64 {
-            let idx = ((t * 12.0).round() as usize).saturating_sub(1);
-            self.dfs
-                .get(idx)
-                .copied()
-                .unwrap_or_else(|| self.dfs.last().copied().unwrap_or(1.0))
-        }
-        fn zero_rate(&self, t: f64) -> f64 {
-            let tt = t.max(1e-8);
-            -self.discount_factor(t).ln() / tt
-        }
-        fn instantaneous_forward(&self, t: f64) -> f64 {
-            self.zero_rate(t)
-        }
-    }
+    try_analyze_mbs_burnout_oas_ad(spec, curve).expect("valid identifiable MBS OAS inputs")
+}
 
-    let n = spec.term_months.max(1);
-    let dfs_f64: Vec<f64> = (1..=n)
-        .map(|m| curve.discount_factor(m as f64 / 12.0).val())
-        .collect();
-    let sc_curve = ScalarDiscount { dfs: &dfs_f64 };
-    let spec_f64 = MbsBurnoutOasSpec {
-        market_price: spec.market_price.val(),
-        original_balance: spec.original_balance.val(),
-        wac: spec.wac.val(),
-        pass_through_rate: spec.pass_through_rate.val(),
-        term_months: n,
-        seasoning_months: spec.seasoning_months,
-        turnover_cpr: spec.turnover_cpr.val(),
-        max_refi_cpr: spec.max_refi_cpr.val(),
-        refi_slope: spec.refi_slope.val(),
-        refi_incentive_threshold: spec.refi_incentive_threshold.val(),
-        burnout_beta: spec.burnout_beta.val(),
-        primary_secondary_spread: spec.primary_secondary_spread.val(),
-    };
-
-    let mut lo = -0.10_f64;
-    let mut hi = 0.25_f64;
-    for _ in 0..48 {
-        let mid = 0.5 * (lo + hi);
-        let p_mid = price_mbs_with_burnout(&spec_f64, &sc_curve, mid).0;
-        if p_mid > spec_f64.market_price {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
+pub fn try_analyze_mbs_burnout_oas_ad<T: Real>(
+    spec: &MbsBurnoutOasSpec<T>,
+    curve: &impl YieldTermStructure<T>,
+) -> Result<MbsBurnoutOasReport<T>, FixedIncomeError> {
+    if [
+        spec.market_price,
+        spec.original_balance,
+        spec.wac,
+        spec.pass_through_rate,
+        spec.turnover_cpr,
+        spec.max_refi_cpr,
+        spec.refi_slope,
+        spec.refi_incentive_threshold,
+        spec.burnout_beta,
+        spec.primary_secondary_spread,
+    ]
+    .iter()
+    .any(|x| !x.all_lanes_finite())
+        || spec.market_price.val() <= 0.0
+        || spec.original_balance.val() <= 0.0
+        || spec.wac.val() <= -12.0
+        || spec.term_months == 0
+    {
+        return Err(FixedIncomeError::InvalidInput);
     }
-    let mut oas_root = 0.5 * (lo + hi);
-    let h_fd = 1e-5;
-    for _ in 0..5 {
-        let p0 = price_mbs_with_burnout(&spec_f64, &sc_curve, oas_root).0 - spec_f64.market_price;
-        let pp = price_mbs_with_burnout(&spec_f64, &sc_curve, oas_root + h_fd).0;
-        let pm = price_mbs_with_burnout(&spec_f64, &sc_curve, oas_root - h_fd).0;
-        let dp = (pp - pm) / (2.0 * h_fd);
-        if dp.abs() > 1e-12 {
-            oas_root = (oas_root - p0 / dp).clamp(-0.15, 0.35);
+    let saved = ql_ad::TapeScope::try_with_active(|t| (t.len(), t.mark()));
+    let result = (|| {
+        let (schedule, wal, terminal_burnout_factor) = mbs_burnout_schedule(spec, curve);
+        let scalar: Vec<(f64, f64)> = schedule.iter().map(|&(t, w)| (t, w.val())).collect();
+        let target = spec.market_price.val();
+        let residual = |oas: f64| mbs_oas_jet(&scalar, oas).0 - target;
+        let (mut lo, mut hi) = (-0.10, 0.25);
+        for _ in 0..32 {
+            if residual(lo) >= 0.0 && residual(hi) <= 0.0 {
+                break;
+            }
+            if residual(lo) < 0.0 {
+                lo *= 2.0;
+            }
+            if residual(hi) > 0.0 {
+                hi *= 2.0;
+            }
         }
-    }
-    let pp_f64 = price_mbs_with_burnout(&spec_f64, &sc_curve, oas_root + h_fd).0;
-    let p0_f64 = price_mbs_with_burnout(&spec_f64, &sc_curve, oas_root).0;
-    let pm_f64 = price_mbs_with_burnout(&spec_f64, &sc_curve, oas_root - h_fd).0;
-    let f_xx = (pp_f64 - 2.0 * p0_f64 + pm_f64) / (h_fd * h_fd);
+        let oas_root = brent_solve(residual, lo, hi, 1e-12, 128)
+            .map_err(|_| FixedIncomeError::SolverFailed)?;
+        let (_, f_x, f_xx) = mbs_oas_jet(&schedule, T::from_f64(oas_root));
+        let oas = ql_ad::try_ift_lift_1d(
+            oas_root,
+            |z| mbs_oas_jet(&schedule, z).0 - spec.market_price,
+            f_x,
+            f_xx.val(),
+        )
+        .map_err(|_| FixedIncomeError::SolverFailed)?;
+        let model_price_zero_oas = mbs_oas_jet(&schedule, T::zero()).0;
+        let p_mid_t = mbs_oas_jet(&schedule, oas).0;
 
-    let oas_t = T::from_f64(oas_root);
-    let h_t = T::from_f64(h_fd);
-    let (p_up_oas, _, _) = price_mbs_with_burnout(spec, curve, oas_t + h_t);
-    let (p_dn_oas, _, _) = price_mbs_with_burnout(spec, curve, oas_t - h_t);
-    let f_x = (p_up_oas - p_dn_oas) / (2.0 * h_fd);
+        let dy = 1e-4;
+        struct ShiftedCurve<'a, C> {
+            base: &'a C,
+            shift: f64,
+        }
+        impl<T: Real, C: YieldTermStructure<T>> YieldTermStructure<T> for ShiftedCurve<'_, C> {
+            fn reference_date(&self) -> ql_time::Date {
+                self.base.reference_date()
+            }
+            fn discount_factor(&self, t: f64) -> T {
+                self.base.discount_factor(t) * (-self.shift * t).exp()
+            }
+            fn zero_rate(&self, t: f64) -> T {
+                self.base.zero_rate(t) + T::from_f64(self.shift)
+            }
+            fn instantaneous_forward(&self, t: f64) -> T {
+                self.base.instantaneous_forward(t) + T::from_f64(self.shift)
+            }
+        }
+        let c_up = ShiftedCurve {
+            base: curve,
+            shift: dy,
+        };
+        let c_dn = ShiftedCurve {
+            base: curve,
+            shift: -dy,
+        };
+        let (p_rate_up, _, _) = price_mbs_with_burnout(spec, &c_up, oas);
+        let (p_rate_dn, _, _) = price_mbs_with_burnout(spec, &c_dn, oas);
+        let p_denom = p_mid_t.max_val(T::from_f64(1e-8));
+        let oad = (p_rate_dn - p_rate_up) / (p_denom * (2.0 * dy));
+        let oac = (p_rate_up - p_mid_t * 2.0 + p_rate_dn) / (p_denom * (dy * dy));
 
-    let oas = ql_ad::ift_lift_1d(
-        oas_root,
-        |s| price_mbs_with_burnout(spec, curve, s).0 - spec.market_price,
-        f_x,
-        f_xx,
-    );
-    let (model_price_zero_oas, _, _) = price_mbs_with_burnout(spec, curve, T::zero());
-    let (p_mid_t, wal, terminal_burnout_factor) = price_mbs_with_burnout(spec, curve, oas);
-
-    let dy = 1e-4;
-    struct ShiftedCurve<'a, C> {
-        base: &'a C,
-        shift: f64,
+        Ok(MbsBurnoutOasReport {
+            oas,
+            model_price_zero_oas,
+            wal,
+            terminal_burnout_factor,
+            option_adjusted_duration: oad,
+            option_adjusted_convexity: oac,
+        })
+    })();
+    if let Some((len, mark)) = saved.filter(|_| result.is_err()) {
+        ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
     }
-    impl<T: Real, C: YieldTermStructure<T>> YieldTermStructure<T> for ShiftedCurve<'_, C> {
-        fn reference_date(&self) -> ql_time::Date {
-            self.base.reference_date()
-        }
-        fn discount_factor(&self, t: f64) -> T {
-            self.base.discount_factor(t) * (-self.shift * t).exp()
-        }
-        fn zero_rate(&self, t: f64) -> T {
-            self.base.zero_rate(t) + T::from_f64(self.shift)
-        }
-        fn instantaneous_forward(&self, t: f64) -> T {
-            self.base.instantaneous_forward(t) + T::from_f64(self.shift)
-        }
-    }
-    let c_up = ShiftedCurve {
-        base: curve,
-        shift: dy,
-    };
-    let c_dn = ShiftedCurve {
-        base: curve,
-        shift: -dy,
-    };
-    let (p_rate_up, _, _) = price_mbs_with_burnout(spec, &c_up, oas);
-    let (p_rate_dn, _, _) = price_mbs_with_burnout(spec, &c_dn, oas);
-    let p_denom = p_mid_t.max_val(T::from_f64(1e-8));
-    let oad = (p_rate_dn - p_rate_up) / (p_denom * (2.0 * dy));
-    let oac = (p_rate_up - p_mid_t * 2.0 + p_rate_dn) / (p_denom * (dy * dy));
-
-    MbsBurnoutOasReport {
-        oas,
-        model_price_zero_oas,
-        wal,
-        terminal_burnout_factor,
-        option_adjusted_duration: oad,
-        option_adjusted_convexity: oac,
-    }
+    result
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -750,26 +812,26 @@ pub fn evaluate_tuckman_burghardt_treasury_wildcard_and_ctd_switch<T: Real>(
     s: &TuckmanBurghardtTreasuryWildcardBasisSpec<T>,
 ) -> TuckmanBurghardtTreasuryWildcardBasisReport<T> {
     const Z_GH9: [f64; 9] = [
-        -4.51274586339978,
+        -4.512745863399783,
         -3.20542900285647,
-        -2.07684798313409,
-        -1.02325566378913,
+        -2.07684797867783,
+        -1.0232556637891326,
         0.0,
-        1.02325566378913,
-        2.07684798313409,
+        1.0232556637891326,
+        2.07684797867783,
         3.20542900285647,
-        4.51274586339978,
+        4.512745863399783,
     ];
     const W_GH9: [f64; 9] = [
-        0.00002234584404,
-        0.00278914132131,
-        0.04991640676364,
-        0.24409745015871,
-        0.40634931182460,
-        0.24409745015871,
-        0.04991640676364,
-        0.00278914132131,
-        0.00002234584404,
+        2.2345844007746583e-05,
+        0.002789141321231769,
+        0.04991640676521787,
+        0.24409750289493945,
+        0.40634920634920635,
+        0.24409750289493945,
+        0.04991640676521787,
+        0.002789141321231769,
+        2.2345844007746583e-05,
     ];
     let t = s.delivery_horizon_years.max_val(T::from_f64(1e-8));
     let carry = (s.general_collateral_repo_rate - s.repo_specialness_spread) * t;
@@ -2872,6 +2934,7 @@ pub struct BoyarchenkoFusterLuccaMortgageSpreadOasAnalytics<T: Real> {
 /// MBS pricing model in which unspanned prepayment risk generates a convex
 /// "smile" in Option-Adjusted Spreads (OAS) across coupon moneyness $m = c - r_{\text{par}}$,
 /// alongside the embedded prepayment option cost and primary-secondary spread.
+#[inline]
 pub fn evaluate_boyarchenko_fuster_lucca_mortgage_spread_oas<T: Real>(
     spec: &BoyarchenkoFusterLuccaMortgageSpreadOasSpec<T>,
 ) -> BoyarchenkoFusterLuccaMortgageSpreadOasAnalytics<T> {
@@ -2957,6 +3020,7 @@ pub struct DamicoFanKitsulTipsLiquidityPremiumAnalytics<T: Real> {
 /// $-L_t^{\text{TIPS}}(\tau)$:
 /// $$\text{BEI}_t(\tau) = \pi_t^e(\tau) + \phi_t^\pi(\tau) - L_t^{\text{TIPS}}(\tau),$$
 /// $$L_t^{\text{TIPS}}(\tau) = \left(1.40\,s_{\text{repo}} + 0.012\,v_{\text{fts}}\right)\frac{1 + e^{-\kappa_L \tau}}{2}, \qquad \phi_t^\pi(\tau) = \beta_{\text{irp}}\,\sigma_\pi\left(1 - e^{-0.5\kappa_L \tau}\right).$$
+#[inline]
 pub fn evaluate_damico_fan_kitsul_tips_liquidity_inflation_wedge<T: Real>(
     spec: &DamicoFanKitsulTipsLiquidityPremiumSpec<T>,
 ) -> DamicoFanKitsulTipsLiquidityPremiumAnalytics<T> {
@@ -3036,6 +3100,7 @@ pub struct KrishnamurthyVissingJorgensenTreasuryConvenienceAnalytics<T: Real> {
 /// decomposing the convenience yield into a liquidity premium (reflected in
 /// AAA–Treasury spreads) and a safety attribute (reflected in both AAA–Treasury
 /// and Baa–AAA spreads).
+#[inline]
 pub fn evaluate_krishnamurthy_vissing_jorgensen_treasury_convenience_yield<T: Real>(
     spec: &KrishnamurthyVissingJorgensenTreasuryConvenienceSpec<T>,
 ) -> KrishnamurthyVissingJorgensenTreasuryConvenienceAnalytics<T> {
@@ -3106,6 +3171,7 @@ pub struct GurkaynakSackWrightTipsBreakevenAnalytics<T: Real> {
 /// decomposition of TIPS breakeven inflation compensation into true expected
 /// inflation $\pi_{t,n}^e$, the inflation risk premium $\text{IRP}_{t,n}$, and
 /// the TIPS relative illiquidity discount $\mathcal{L}_{t,n}^{\text{TIPS}}$.
+#[inline]
 pub fn evaluate_gurkaynak_sack_wright_tips_breakeven_inflation_decomposition<T: Real>(
     spec: &GurkaynakSackWrightTipsBreakevenSpec<T>,
 ) -> GurkaynakSackWrightTipsBreakevenAnalytics<T> {
@@ -3391,6 +3457,7 @@ pub struct ChernovDunnLongstaffMacroPrepaymentMbsReport<T: Real> {
 }
 
 /// Evaluates Chernov, Dunn & Longstaff (2018) macroeconomic-driven prepayment risk MBS valuation.
+#[inline]
 pub fn evaluate_chernov_dunn_longstaff_macro_prepayment_mbs<T: Real>(
     cfg: &ChernovDunnLongstaffMacroPrepaymentMbsConfig<T>,
 ) -> ChernovDunnLongstaffMacroPrepaymentMbsReport<T> {
@@ -3491,6 +3558,7 @@ pub struct KangPfluegerCorporateInflationRiskReport<T: Real> {
 /// Evaluates the Kang & Pflueger (2015) structural corporate bond pricing model
 /// quantifying how inflation volatility (debt deflation) and stock-inflation
 /// covariance (stagflation) widen nominal corporate bond credit spreads.
+#[inline]
 pub fn evaluate_kang_pflueger_corporate_bond_inflation_risk<T: Real>(
     cfg: &KangPfluegerCorporateInflationRiskConfig<T>,
 ) -> KangPfluegerCorporateInflationRiskReport<T> {
@@ -3565,6 +3633,7 @@ pub struct KitsulWrightInflationOptionDensityReport<T: Real> {
 ///
 /// Reference: Kitsul, Y. & Wright, J. H. (2013), *"The Economics of Options-Implied Inflation
 /// Probability Densities"*, *Journal of Financial Economics* 110(3), 696–711.
+#[inline]
 pub fn evaluate_kitsul_wright_inflation_caps_floors_density<T: Real>(
     cfg: &KitsulWrightInflationOptionDensityConfig<T>,
 ) -> KitsulWrightInflationOptionDensityReport<T> {
@@ -4120,6 +4189,7 @@ pub struct BoudoukhRichardsonMbsDensityMetrics<S: Real> {
 }
 
 /// Evaluates the Boudoukh, Richardson, Smith & Whitelaw (1997) multifactor MBS density model.
+#[inline]
 pub fn evaluate_boudoukh_richardson_smith_whitelaw_mbs_convexity_density<S: Real>(
     spec: &BoudoukhRichardsonMbsDensitySpec<S>,
 ) -> BoudoukhRichardsonMbsDensityMetrics<S> {
@@ -4196,6 +4266,7 @@ pub struct StantonRationalPrepaymentMbsMetrics<S> {
 
 /// Evaluates the Stanton (1995) heterogeneous transaction-cost rational
 /// prepayment rate and MBS pool valuation.
+#[inline]
 pub fn evaluate_stanton_rational_prepayment_heterogeneous_mbs<S: Real>(
     spec: &StantonRationalPrepaymentMbsSpec<S>,
 ) -> StantonRationalPrepaymentMbsMetrics<S> {
@@ -4262,6 +4333,7 @@ pub struct ArcherLingMcGillConstrainedMbsMetrics<S: Real> {
 /// Evaluates the Archer, Ling & McGill (1996) collateral- and income-constrained mortgage
 /// termination hazard, showing how high mark-to-market LTV or elevated payment-to-income (PTI)
 /// ratios lock in borrowers even when their refinancing option is deep in the money.
+#[inline]
 pub fn evaluate_archer_ling_mcgill_collateral_income_constrained_mbs<S: Real>(
     spec: &ArcherLingMcGillConstrainedMbsSpec<S>,
 ) -> ArcherLingMcGillConstrainedMbsMetrics<S> {
@@ -4327,6 +4399,7 @@ pub struct MatteyWallaceHousingMbsMetrics<S: Real> {
 /// Evaluates the Mattey & Wallace (2001) housing-price dispersion MBS prepayment model,
 /// demonstrating that cross-sectional house-price variance and cumulative burnout jointly
 /// govern the proportion of borrowers able to exercise in-the-money refinancing options.
+#[inline]
 pub fn evaluate_mattey_wallace_housing_price_dispersion_mbs_burnout<S: Real>(
     spec: &MatteyWallaceHousingMbsSpec<S>,
 ) -> MatteyWallaceHousingMbsMetrics<S> {
@@ -4396,6 +4469,7 @@ pub struct AmbroseButtimerMortgageOptionsMetrics<S: Real> {
 /// Evaluates the Ambrose & Buttimer (2000) joint two-factor (interest rate and house price)
 /// mortgage valuation model, where the borrower holds both a prepayment call and a default put
 /// that interact via negative-equity refinancing lock-in and default-driven call extinguishing.
+#[inline]
 pub fn evaluate_ambrose_buttimer_embedded_mortgage_default_prepayment<S: Real>(
     spec: &AmbroseButtimerMortgageOptionsSpec<S>,
 ) -> AmbroseButtimerMortgageOptionsMetrics<S> {
@@ -4465,6 +4539,7 @@ pub struct LaCourLittleCreditMigrationMbsMetrics<S: Real> {
 /// that non-prime and near-prime borrowers who experience positive credit score migration ("credit cure")
 /// and home price appreciation prepay rapidly to refinance out of high-spread loans even when
 /// market benchmark rates have not fallen.
+#[inline]
 pub fn evaluate_lacour_little_borrower_credit_migration_prepayment<S: Real>(
     spec: &LaCourLittleCreditMigrationMbsSpec<S>,
 ) -> LaCourLittleCreditMigrationMbsMetrics<S> {
@@ -4527,6 +4602,7 @@ pub struct GreenShovenMortgageLockInMetrics<S> {
 /// market mortgage rates $r_{\text{mkt}}$ rise above seasoned contract coupons $c_{\text{orig}}$,
 /// borrowers face an implicit capital loss upon moving and sharply curtail housing turnover,
 /// extending effective MBS duration.
+#[inline]
 pub fn evaluate_green_shoven_interest_rate_lock_in_mortgage_duration<S: Real>(
     spec: &GreenShovenMortgageLockInSpec<S>,
 ) -> GreenShovenMortgageLockInMetrics<S> {
@@ -4589,6 +4665,7 @@ pub struct TitmanTorousCommercialMortgageMetrics<S> {
 /// Evaluates the Titman & Torous (1989) two-factor contingent-claims valuation of commercial
 /// mortgages, pricing the borrower's ruthless default option Driven by property value volatility
 /// $\sigma_V$ and NOI cash-flow drain $\delta_{\text{NOI}}$ alongside interest-rate volatility $\sigma_r$.
+#[inline]
 pub fn evaluate_titman_torous_commercial_mortgage_contingent_claims<S: Real>(
     spec: &TitmanTorousCommercialMortgageSpec<S>,
 ) -> TitmanTorousCommercialMortgageMetrics<S> {
@@ -4656,6 +4733,7 @@ pub struct CaplinFreemanTracyCollateralMbsMetrics<S> {
 /// prepayment behaviour, demonstrating that falling regional house prices push borrowers above
 /// the underwriting LTV cap $LTV_{\max}$, shutting off refinancing even when mortgage rates fall
 /// and extending premium MBS cash flows.
+#[inline]
 pub fn evaluate_caplin_freeman_tracy_collateral_damage_regional_mbs_refinancing<S: Real>(
     spec: &CaplinFreemanTracyCollateralMbsSpec<S>,
 ) -> CaplinFreemanTracyCollateralMbsMetrics<S> {
@@ -4717,6 +4795,7 @@ pub struct HendershottVanOrderMortgageMetrics<S: Real> {
 
 /// Evaluates the Hendershott–Van Order (1987) contingent-claims mortgage valuation model
 /// with refinancing transaction costs and negative convexity near the exercise boundary.
+#[inline]
 pub fn evaluate_hendershott_van_order_contingent_claims_mortgage_refinancing<S: Real>(
     spec: &HendershottVanOrderMortgageSpec<S>,
 ) -> HendershottVanOrderMortgageMetrics<S> {
@@ -4790,6 +4869,7 @@ pub struct McConnellSinghRationalCmoMetrics<S: Real> {
 
 /// Evaluates the McConnell & Singh (1994) rational mortgage prepayment and CMO PAC/companion
 /// tranche valuation model (*Journal of Finance* 49(3), 891-921).
+#[inline]
 pub fn evaluate_mcconnell_singh_rational_prepayment_cmo_tranche_valuation<S: Real>(
     spec: &McConnellSinghRationalCmoSpec<S>,
 ) -> McConnellSinghRationalCmoMetrics<S> {
@@ -4820,5 +4900,182 @@ pub fn evaluate_mcconnell_singh_rational_prepayment_cmo_tranche_valuation<S: Rea
         pac_tranche_oas_bps,
         companion_tranche_oas_bps,
         companion_convexity_surcharge_bps,
+    }
+}
+
+#[cfg(test)]
+mod scalar_jet_tests {
+    use super::*;
+    use ql_ad::{Dual, Dual2, TapeScope};
+    use ql_curves::FlatForwardCurve;
+    use ql_time::Date;
+
+    fn reference<T: Real>(x: T, logarithm: bool) -> T {
+        if logarithm {
+            let mut p = T::from_f64(1.0 / 45.0);
+            for n in (0..44).rev() {
+                p = T::from_f64(1.0 / (n + 1) as f64) - x * p;
+            }
+            p
+        } else {
+            let mut p = T::one();
+            for n in (2..=25).rev() {
+                p = T::one() - x * p / n as f64;
+            }
+            p
+        }
+    }
+
+    fn kernel<T: Real>(x: T, logarithm: bool) -> T {
+        if logarithm {
+            log_ratio(x)
+        } else {
+            decay_ratio(x)
+        }
+    }
+
+    fn assert_jet(got: Dual2<2>, expected: Dual2<2>, tol: f64) {
+        for (a, b) in std::iter::once(got.val)
+            .chain(got.d1)
+            .chain(got.d2.into_iter().flatten())
+            .zip(
+                std::iter::once(expected.val)
+                    .chain(expected.d1)
+                    .chain(expected.d2.into_iter().flatten()),
+            )
+        {
+            assert!(
+                (a - b).abs() < tol * b.abs().max(1.0),
+                "{got:?} vs {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_ratios_preserve_scalar_forward_and_reverse_jets() {
+        for logarithm in [false, true] {
+            let radius = if logarithm { 0.25 } else { 0.5 };
+            for x0 in [
+                -radius,
+                -radius / 2.0,
+                -1e-12,
+                -0.0,
+                0.0,
+                1e-12,
+                radius / 2.0,
+                radius,
+            ] {
+                let x = Dual2 {
+                    val: x0,
+                    d1: [0.4, -0.7],
+                    d2: [[0.1, 0.2], [0.2, -0.3]],
+                };
+                assert_jet(kernel(x, logarithm), reference(x, logarithm), 3e-15);
+                let scalar = kernel(x0, logarithm);
+                assert!((scalar - reference(x0, logarithm)).abs() < 3e-15);
+                assert_eq!(kernel(Dual::<2>::from_value(x0), logarithm).d, [0.0; 2]);
+                assert_eq!(kernel(Dual::<2>::from_value(x0), logarithm).val, scalar);
+                let first = kernel(Dual { val: x0, d: x.d1 }, logarithm);
+                let expected = reference(Dual { val: x0, d: x.d1 }, logarithm);
+                for i in 0..2 {
+                    assert!((first.d[i] - expected.d[i]).abs() < 3e-15);
+                }
+                let expected = reference(Dual2::<1>::variable(x0, 0), logarithm);
+                for second_order in [false, true] {
+                    let guard = if second_order {
+                        TapeScope::guard_with_hessian()
+                    } else {
+                        TapeScope::guard()
+                    };
+                    let input = TapeScope::with_active(|t| t.input(x0));
+                    let got = kernel(input, logarithm);
+                    assert!((got.val - expected.val).abs() < 3e-15);
+                    if second_order {
+                        let tape = guard.stop().unwrap();
+                        let (_, grad, hess) = tape.value_grad_and_hessian(&got, &[input]);
+                        assert!((grad[0] - expected.d1[0]).abs() < 3e-15);
+                        assert!((hess[0][0] - expected.d2[0][0]).abs() < 3e-15);
+                    } else {
+                        let grad = TapeScope::gradient_from(got).gradient(input);
+                        assert!((grad - expected.d1[0]).abs() < 3e-15);
+                    }
+                }
+            }
+        }
+        for reverse in [false, true] {
+            let jet = |r: f64| {
+                if reverse {
+                    let guard = TapeScope::guard_with_hessian();
+                    let input = TapeScope::with_active(|t| t.input(r));
+                    let output = log_ratio(input);
+                    let tape = guard.stop().unwrap();
+                    let (value, grad, hess) = tape.value_grad_and_hessian(&output, &[input]);
+                    [value, grad[0], hess[0][0]]
+                } else {
+                    let output = log_ratio(Dual2::<1>::variable(r, 0));
+                    [output.val, output.d1[0], output.d2[0][0]]
+                }
+            };
+            for cutoff in [-0.25_f64, -1.0 / 32.0, 1.0 / 32.0, 0.25] {
+                let below = jet(cutoff.next_down());
+                let above = jet(cutoff.next_up());
+                for (order, (left, right)) in below.into_iter().zip(above).enumerate() {
+                    assert!(
+                        (left - right).abs() < 1e-14,
+                        "log_ratio order {order}, cutoff {cutoff}, reverse={reverse}: {left} vs {right}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hoisted_mbs_schedule_matches_level_payment_cashflows() {
+        type D = Dual2<2>;
+        let c = D::from_value;
+        for wac in [0.0, 0.06] {
+            let spec = MbsBurnoutOasSpec {
+                market_price: c(95.0),
+                original_balance: c(100.0),
+                wac: D::variable(wac, 0),
+                pass_through_rate: c(0.04),
+                term_months: 360,
+                seasoning_months: 0,
+                turnover_cpr: c(0.0),
+                max_refi_cpr: c(0.0),
+                refi_slope: c(1.0),
+                refi_incentive_threshold: c(0.0),
+                burnout_beta: c(0.0),
+                primary_secondary_spread: c(0.0),
+            };
+            let curve = FlatForwardCurve::new(Date(0), D::variable(0.02, 1));
+            let (schedule, wal, burnout) = mbs_burnout_schedule(&spec, &curve);
+            let r = spec.wac / 12.0;
+            let discount = D::one() / (D::one() + r);
+            let (mut power, mut ann) = (D::one(), D::zero());
+            for _ in 0..spec.term_months {
+                power *= discount;
+                ann += power;
+            }
+            let payment = spec.original_balance / ann;
+            let mut balance = spec.original_balance;
+            let mut principal_time = D::zero();
+            for (i, &(t, cashflow)) in schedule.iter().enumerate() {
+                assert_eq!(t, (i + 1) as f64 / 12.0);
+                let principal = if i + 1 == spec.term_months {
+                    balance
+                } else {
+                    payment - balance * r
+                };
+                let expected = (principal + balance * (spec.pass_through_rate / 12.0))
+                    * curve.discount_factor(t);
+                assert_jet(cashflow, expected, 5e-10);
+                principal_time += principal * t;
+                balance -= principal;
+            }
+            assert_eq!(schedule.len(), spec.term_months);
+            assert_jet(wal, principal_time / spec.original_balance, 5e-10);
+            assert_eq!(burnout, D::one());
+        }
     }
 }

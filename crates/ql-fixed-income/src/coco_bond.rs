@@ -356,8 +356,9 @@ fn hit_with_precomputed<T: Real>(s: T, b: T, mu: T, sig: T, t: T, params: HitPre
 pub fn price_despiegeleer_coco_and_mandatory_convertible<T: Real>(
     s: &DeSpiegeleerCoCoMandatoryConvSpec<T>,
 ) -> DeSpiegeleerCoCoMandatoryConvReport<T> {
-    let n = (s.coupon_freq.max(1) as f64 * s.maturity.val().round().max(1.0)) as usize;
-    let dt = s.maturity / T::from_f64(n as f64);
+    // Regular coupon dates followed by a final short stub.
+    let frequency = s.coupon_freq.max(1) as f64;
+    let n = (frequency * s.maturity.val().max(0.0)).ceil() as usize;
     let rr = s.risk_free_rate + s.credit_spread;
     let div_df = (-s.dividend_yield * s.maturity).exp();
     let rr_df = (-rr * s.maturity).exp();
@@ -377,13 +378,18 @@ pub fn price_despiegeleer_coco_and_mandatory_convertible<T: Real>(
     } else {
         T::one()
     };
-    let cpn_dt = s.notional * s.coupon_rate * dt;
     let mut coupons = T::zero();
     let mut loss = T::zero();
+    let mut previous = T::zero();
     for j in 1..=n {
-        let t = dt * j as f64;
+        let t = if j == n {
+            s.maturity
+        } else {
+            T::from_f64(j as f64 / frequency)
+        };
         let rr_df_t = (-rr * t).exp();
-        let c_pv = cpn_dt * rr_df_t;
+        let c_pv = s.notional * s.coupon_rate * (t - previous) * rr_df_t;
+        previous = t;
         coupons += c_pv;
         loss += c_pv
             * hit_with_precomputed(

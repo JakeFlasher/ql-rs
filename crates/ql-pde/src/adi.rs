@@ -1,5 +1,156 @@
-#![allow(clippy::too_many_arguments)]
-use ql_ad::Real;
+use ql_ad::{Jet2Term, Real, ScaledJetCoeff};
+fn checked_small_solve<T: Real, const N: usize>(
+    mut a: [[T; N]; N],
+    mut b: [T; N],
+) -> Option<[T; N]> {
+    for i in 0..N {
+        if a[i]
+            .iter()
+            .chain(std::iter::once(&b[i]))
+            .any(|x| !x.all_lanes_finite())
+        {
+            return None;
+        }
+        let scale = a[i].iter().map(|x| x.val().abs()).fold(0.0, f64::max);
+        if scale == 0.0 {
+            return None;
+        }
+        for value in &mut a[i] {
+            *value = *value / scale;
+        }
+        b[i] = b[i] / scale;
+    }
+    let (original, rhs) = (a, b);
+    for i in 0..N {
+        let p = (i..N).max_by(|&r, &q| a[r][i].val().abs().total_cmp(&a[q][i].val().abs()))?;
+        a.swap(i, p);
+        b.swap(i, p);
+        let pivot = a[i][i];
+        if !pivot.all_lanes_finite() || pivot.val() == 0.0 {
+            return None;
+        }
+        for value in &mut a[i][i..] {
+            *value /= pivot;
+        }
+        b[i] /= pivot;
+        let row = a[i];
+        let target = b[i];
+        for r in i + 1..N {
+            let factor = a[r][i];
+            for (value, &coefficient) in a[r][i..].iter_mut().zip(&row[i..]) {
+                *value -= factor * coefficient;
+            }
+            b[r] -= factor * target;
+        }
+    }
+    let mut x = [T::zero(); N];
+    for i in (0..N).rev() {
+        let mut value = b[i];
+        for (&coefficient, &unknown) in a[i][i + 1..].iter().zip(&x[i + 1..]) {
+            value -= coefficient * unknown;
+        }
+        x[i] = value;
+    }
+    if x.iter().any(|x| !x.all_lanes_finite()) {
+        return None;
+    }
+    for i in 0..N {
+        let mut value = -rhs[i];
+        let mut scale = rhs[i].val().abs();
+        for (&coefficient, &unknown) in original[i].iter().zip(&x) {
+            let term = coefficient * unknown;
+            value += term;
+            scale += term.val().abs();
+        }
+        if !value.all_lanes_finite() || value.val().abs() > 1e-12 * scale.max(f64::MIN_POSITIVE) {
+            return None;
+        }
+    }
+    Some(x)
+}
+
+#[inline]
+fn lift_maclaurin<T: Real>(x: T, coefficients: &[f64]) -> T {
+    let x0 = x.val();
+    let (mut f0, mut f1, mut f2) = (0.0, 0.0, 0.0);
+    for &coefficient in coefficients.iter().rev() {
+        f2 = f2 * x0 + 2.0 * f1;
+        f1 = f1 * x0 + f0;
+        f0 = f0 * x0 + coefficient;
+    }
+    if !T::needs_second_order() {
+        if !x.has_nonzero_derivative_lanes() {
+            return T::from_f64(f0);
+        }
+        return T::from_f64(f0) + (x - x0) * f1;
+    }
+    T::lift_jet2::<1>(
+        &[x],
+        f0,
+        &Jet2Term {
+            grad: [ScaledJetCoeff::from_f64(f1)],
+            hess: [[ScaledJetCoeff::from_f64(f2)]],
+        },
+    )
+}
+
+// E(-x) = integral_0^1 exp(-x u) du, including both jets at zero.
+pub(crate) fn decay_ratio<T: Real>(x: T) -> T {
+    const COEFFICIENTS: [f64; 25] = {
+        let mut c = [0.0; 25];
+        c[0] = 1.0;
+        let mut n = 1;
+        while n < c.len() {
+            c[n] = -c[n - 1] / (n + 1) as f64;
+            n += 1;
+        }
+        c
+    };
+    if x.val().abs() <= 0.5 {
+        lift_maclaurin(x, &COEFFICIENTS)
+    } else {
+        -(-x).exp_m1() / x
+    }
+}
+pub(crate) fn decay_moment2<T: Real>(x: T) -> T {
+    const COEFFICIENTS: [f64; 25] = {
+        let mut c = [0.0; 25];
+        c[0] = 0.5;
+        let mut n = 1;
+        while n < c.len() {
+            c[n] = -c[n - 1] / (n + 2) as f64;
+            n += 1;
+        }
+        c
+    };
+    if x.val().abs() <= 0.5 {
+        lift_maclaurin(x, &COEFFICIENTS)
+    } else {
+        (T::one() + (-x).exp_m1() / x) / x
+    }
+}
+pub(crate) fn integrated_decay_square<T: Real>(x: T) -> T {
+    // c_n = (-1)^n (2^(n+2) - 2) / (n+3)!; the C2 tails at |x| <= 1 are < 1e-33.
+    const COEFFICIENTS: [f64; 37] = {
+        let mut c = [0.0; 37];
+        let (mut sign, mut pow2, mut factorial) = (1.0, 4.0, 6.0);
+        let mut n = 0;
+        while n < c.len() {
+            c[n] = sign * (pow2 - 2.0) / factorial;
+            sign = -sign;
+            pow2 *= 2.0;
+            factorial *= (n + 4) as f64;
+            n += 1;
+        }
+        c
+    };
+    if x.val().abs() <= 1.0 {
+        lift_maclaurin(x, &COEFFICIENTS)
+    } else {
+        ((T::one() + (-x).exp_m1() * 2.0 / x - (-x * 2.0).exp_m1() / (x * 2.0)) / x) / x
+    }
+}
+
 use ql_math::norm_cdf;
 use ql_models::HestonParams;
 use ql_vol::black_scholes_price;
@@ -107,18 +258,36 @@ impl<T: Real> AdiScratch<T> {
             a2_y2: vec![T::zero(); n],
             r1: vec![T::zero(); n],
             r2: vec![T::zero(); n],
-            x_lo: vec![T::zero(); nx],
-            x_di: vec![T::zero(); nx],
-            x_up: vec![T::zero(); nx],
+            x_lo: vec![T::zero(); n],
+            x_di: vec![T::zero(); n],
+            x_up: vec![T::zero(); n],
             x_b: vec![T::zero(); nx],
             x_sol: vec![T::zero(); nx],
-            x_tri: vec![T::zero(); nx],
+            x_tri: vec![T::zero(); n],
             v_lo: vec![T::zero(); nv],
             v_di: vec![T::zero(); nv],
             v_up: vec![T::zero(); nv],
             v_tri: vec![T::zero(); nv],
         }
     }
+}
+
+struct XSweepBuffers<'a, T> {
+    out: &'a mut [T],
+    lower: &'a mut [T],
+    diagonal: &'a mut [T],
+    upper: &'a mut [T],
+    rhs: &'a mut [T],
+    solution: &'a mut [T],
+    factors: &'a mut [T],
+    reuse: bool,
+}
+struct VSweepBuffers<'a, T> {
+    out: &'a mut [T],
+    lower: &'a mut [T],
+    diagonal: &'a mut [T],
+    upper: &'a mut [T],
+    factors: &'a mut [T],
 }
 
 impl Fd2dHestonEngine {
@@ -135,107 +304,73 @@ impl Fd2dHestonEngine {
     ) -> T {
         self.solve(
             p,
-            spot,
-            strike,
-            None,
-            None,
-            T::zero(),
-            rate,
-            div,
-            expiry,
-            is_call,
-            false,
-            None,
-            None,
-            None,
+            (spot, strike),
+            (None, None, T::zero()),
+            (rate, div, expiry),
+            (is_call, false),
+            (None, None, None),
         )
     }
 
     fn price_european_with_theta<T: Real>(
         &self,
         p: &HestonParams<T>,
-        spot: T,
-        strike: T,
-        rate: T,
-        div: T,
-        expiry: T,
+        market: (T, T, T, T, T),
         is_call: bool,
         theta: T,
     ) -> T {
+        let (spot, strike, rate, div, expiry) = market;
+
         self.solve(
             p,
-            spot,
-            strike,
-            None,
-            None,
-            T::zero(),
-            rate,
-            div,
-            expiry,
-            is_call,
-            false,
-            None,
-            None,
-            Some(theta),
+            (spot, strike),
+            (None, None, T::zero()),
+            (rate, div, expiry),
+            (is_call, false),
+            (None, None, Some(theta)),
         )
     }
 
     fn price_american_with_theta<T: Real>(
         &self,
         p: &HestonParams<T>,
-        spot: T,
-        strike: T,
-        rate: T,
-        div: T,
-        expiry: T,
+        market: (T, T, T, T, T),
         is_call: bool,
         theta: T,
     ) -> T {
+        let (spot, strike, rate, div, expiry) = market;
+
         self.solve(
             p,
-            spot,
-            strike,
-            None,
-            None,
-            T::zero(),
-            rate,
-            div,
-            expiry,
-            is_call,
-            true,
-            None,
-            None,
-            Some(theta),
+            (spot, strike),
+            (None, None, T::zero()),
+            (rate, div, expiry),
+            (is_call, true),
+            (None, None, Some(theta)),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn price_knockout_rebate<T: Real>(
         &self,
         p: &HestonParams<T>,
         spot: T,
-        lower_barrier: Option<f64>,
-        upper_barrier: Option<f64>,
-        rebate: T,
-        rate: T,
-        div: T,
-        expiry: T,
+        barriers: (Option<f64>, Option<f64>, T),
+        market: (T, T, T),
     ) -> T {
+        let (lower_barrier, upper_barrier, rebate) = barriers;
+        let (rate, div, expiry) = market;
+
         self.solve(
             p,
-            spot,
-            T::zero(),
-            lower_barrier,
-            upper_barrier,
-            T::zero(),
-            rate,
-            div,
-            expiry,
-            true,
-            false,
-            Some(rebate),
-            lower_barrier.or(upper_barrier).map(f64::ln),
-            None,
+            (spot, T::zero()),
+            (lower_barrier, upper_barrier, T::zero()),
+            (rate, div, expiry),
+            (true, false),
+            (
+                Some(rebate),
+                lower_barrier.or(upper_barrier).map(f64::ln),
+                None,
+            ),
         )
     }
 
@@ -252,19 +387,11 @@ impl Fd2dHestonEngine {
     ) -> T {
         self.solve(
             p,
-            spot,
-            strike,
-            None,
-            None,
-            T::zero(),
-            rate,
-            div,
-            expiry,
-            is_call,
-            true,
-            None,
-            None,
-            None,
+            (spot, strike),
+            (None, None, T::zero()),
+            (rate, div, expiry),
+            (is_call, true),
+            (None, None, None),
         )
     }
 
@@ -289,19 +416,11 @@ impl Fd2dHestonEngine {
         }
         self.solve(
             p,
-            spot,
-            strike,
-            lower_barrier,
-            upper_barrier,
-            rebate,
-            rate,
-            div,
-            expiry,
-            is_call,
-            false,
-            None,
-            lower_barrier.or(upper_barrier).map(f64::ln),
-            None,
+            (spot, strike),
+            (lower_barrier, upper_barrier, rebate),
+            (rate, div, expiry),
+            (is_call, false),
+            (None, lower_barrier.or(upper_barrier).map(f64::ln), None),
         )
     }
 
@@ -357,19 +476,11 @@ impl Fd2dHestonEngine {
             ql_instruments::BarrierType::UpAndIn | ql_instruments::BarrierType::DownAndIn => {
                 let vanilla = self.solve(
                     p,
-                    spot,
-                    T::from_f64(option.strike),
-                    None,
-                    None,
-                    T::zero(),
-                    rate,
-                    div,
-                    expiry,
-                    option.option_type.is_call(),
-                    false,
-                    None,
-                    Some(option.barrier.ln()),
-                    None,
+                    (spot, T::from_f64(option.strike)),
+                    (None, None, T::zero()),
+                    (rate, div, expiry),
+                    (option.option_type.is_call(), false),
+                    (None, Some(option.barrier.ln()), None),
                 );
                 let out_no_rebate = self.price_knockout_barrier(
                     p,
@@ -387,12 +498,8 @@ impl Fd2dHestonEngine {
                     self.price_knockout_rebate(
                         p,
                         spot,
-                        lower,
-                        upper,
-                        T::from_f64(option.rebate),
-                        rate,
-                        div,
-                        expiry,
+                        (lower, upper, T::from_f64(option.rebate)),
+                        (rate, div, expiry),
                     )
                 } else {
                     T::zero()
@@ -419,12 +526,12 @@ impl Fd2dHestonEngine {
         u: &[T],
         g: &crate::HestonGrid2D,
         p: &HestonParams<T>,
-        rate: T,
-        div: T,
-        a0: &mut [T],
-        a1: &mut [T],
-        a2: &mut [T],
+        carry: (T, T),
+        parts: (&mut [T], &mut [T], &mut [T]),
     ) {
+        let (rate, div) = carry;
+        let (a0, a1, a2) = parts;
+
         let nx = g.x.nodes.len();
         let nv = g.v.nodes.len();
         a0.fill(T::zero());
@@ -481,33 +588,41 @@ impl Fd2dHestonEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn sweep_x_into<T: Real>(
         rhs: &[T],
         g: &crate::HestonGrid2D,
-        rate: T,
-        div: T,
-        h: T,
-        theta: T,
-        bc_low: T,
-        bc_high: T,
+        step: (T, T, T, T),
+        boundaries: (T, T),
         knocked: &[bool],
         rebate: T,
-        out: &mut [T],
-        lo: &mut [T],
-        di: &mut [T],
-        up: &mut [T],
-        b: &mut [T],
-        sol: &mut [T],
-        tri_scratch: &mut [T],
+        buffers: XSweepBuffers<'_, T>,
     ) {
+        let (rate, div, h, theta) = step;
+        let (bc_low, bc_high) = boundaries;
+        let XSweepBuffers {
+            out,
+            lower,
+            diagonal,
+            upper,
+            rhs: b,
+            solution: sol,
+            factors,
+            reuse,
+        } = buffers;
+
         let nx = g.x.nodes.len();
         let nv = g.v.nodes.len();
         let z = theta * h;
         for j in 0..nv {
-            lo.fill(T::zero());
-            di.fill(T::one());
-            up.fill(T::zero());
+            let lo = &mut lower[j * nx..(j + 1) * nx];
+            let di = &mut diagonal[j * nx..(j + 1) * nx];
+            let up = &mut upper[j * nx..(j + 1) * nx];
+            let tri_scratch = &mut factors[j * nx..(j + 1) * nx];
+            if !reuse {
+                lo.fill(T::zero());
+                di.fill(T::one());
+                up.fill(T::zero());
+            }
             b.fill(T::zero());
             b[0] = bc_low;
             b[nx - 1] = bc_high;
@@ -516,48 +631,62 @@ impl Fd2dHestonEngine {
             for i in 1..nx - 1 {
                 let id = i * nv + j;
                 if knocked[i] {
-                    di[i] = T::one();
                     b[i] = rebate;
                     continue;
                 }
-                let l = mu * T::from_f64(g.x.first_minus[i])
-                    + T::from_f64(0.5) * v * T::from_f64(g.x.second_minus[i]);
-                let d = mu * T::from_f64(g.x.first_zero[i])
-                    + T::from_f64(0.5) * v * T::from_f64(g.x.second_zero[i])
-                    - T::from_f64(0.5) * rate;
-                let u = mu * T::from_f64(g.x.first_plus[i])
-                    + T::from_f64(0.5) * v * T::from_f64(g.x.second_plus[i]);
-                lo[i] = -z * l;
-                di[i] = T::one() - z * d;
-                up[i] = -z * u;
+                if !reuse {
+                    let l = mu * T::from_f64(g.x.first_minus[i])
+                        + T::from_f64(0.5) * v * T::from_f64(g.x.second_minus[i]);
+                    let d = mu * T::from_f64(g.x.first_zero[i])
+                        + T::from_f64(0.5) * v * T::from_f64(g.x.second_zero[i])
+                        - T::from_f64(0.5) * rate;
+                    let u = mu * T::from_f64(g.x.first_plus[i])
+                        + T::from_f64(0.5) * v * T::from_f64(g.x.second_plus[i]);
+                    lo[i] = -z * l;
+                    di[i] = T::one() - z * d;
+                    up[i] = -z * u;
+                }
                 b[i] = rhs[id];
             }
-            solve_tridiag(lo, di, up, b, sol, tri_scratch);
+            if !reuse {
+                tri_scratch[0] = up[0] / di[0];
+                for i in 1..nx {
+                    di[i] -= lo[i] * tri_scratch[i - 1];
+                    tri_scratch[i] = if i + 1 < nx { up[i] / di[i] } else { T::zero() };
+                }
+            }
+            sol[0] = b[0] / di[0];
+            for i in 1..nx {
+                sol[i] = (b[i] - lo[i] * sol[i - 1]) / di[i];
+            }
+            for i in (0..nx - 1).rev() {
+                sol[i] -= tri_scratch[i] * sol[i + 1];
+            }
             for i in 0..nx {
                 out[i * nv + j] = sol[i];
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn sweep_v_into<T: Real>(
         rhs: &[T],
         g: &crate::HestonGrid2D,
         p: &HestonParams<T>,
-        rate: T,
-        h: T,
-        theta: T,
-        bc_low: T,
-        bc_high: T,
-        knocked: &[bool],
-        rebate: T,
-        out: &mut [T],
-        lo: &mut [T],
-        di: &mut [T],
-        up: &mut [T],
-        tri_scratch: &mut [T],
+        step: (T, T, T),
+        boundary: (T, T, &[bool], T),
+        buffers: VSweepBuffers<'_, T>,
         reuse_factors: bool,
     ) {
+        let (rate, h, theta) = step;
+        let (bc_low, bc_high, knocked, rebate) = boundary;
+        let VSweepBuffers {
+            out,
+            lower: lo,
+            diagonal: di,
+            upper: up,
+            factors: tri_scratch,
+        } = buffers;
+
         let nx = g.x.nodes.len();
         let nv = g.v.nodes.len();
         for j in 0..nv {
@@ -618,24 +747,21 @@ impl Fd2dHestonEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn solve<T: Real>(
         &self,
         p: &HestonParams<T>,
-        spot: T,
-        strike: T,
-        lower_barrier: Option<f64>,
-        upper_barrier: Option<f64>,
-        rebate: T,
-        rate: T,
-        div: T,
-        expiry: T,
-        is_call: bool,
-        american: bool,
-        terminal_rebate: Option<T>,
-        grid_center: Option<f64>,
-        theta_override: Option<T>,
+        levels: (T, T),
+        barriers: (Option<f64>, Option<f64>, T),
+        market: (T, T, T),
+        exercise: (bool, bool),
+        overrides: (Option<T>, Option<f64>, Option<T>),
     ) -> T {
+        let (spot, strike) = levels;
+        let (lower_barrier, upper_barrier, rebate) = barriers;
+        let (rate, div, expiry) = market;
+        let (is_call, american) = exercise;
+        let (terminal_rebate, grid_center, theta_override) = overrides;
+
         let center = grid_center.unwrap_or_else(|| {
             lower_barrier
                 .or(upper_barrier)
@@ -735,11 +861,8 @@ impl Fd2dHestonEngine {
                 &scratch.old,
                 &g,
                 p,
-                rate,
-                div,
-                &mut scratch.a0,
-                &mut scratch.a1,
-                &mut scratch.a2,
+                (rate, div),
+                (&mut scratch.a0, &mut scratch.a1, &mut scratch.a2),
             );
             for k in 0..u.len() {
                 scratch.y0[k] =
@@ -749,21 +872,20 @@ impl Fd2dHestonEngine {
             Self::sweep_x_into(
                 &scratch.rhs1,
                 &g,
-                rate,
-                div,
-                h,
-                th,
-                bc_low,
-                bc_high,
+                (rate, div, h, th),
+                (bc_low, bc_high),
                 &knocked,
                 rebate,
-                &mut scratch.y1,
-                &mut scratch.x_lo,
-                &mut scratch.x_di,
-                &mut scratch.x_up,
-                &mut scratch.x_b,
-                &mut scratch.x_sol,
-                &mut scratch.x_tri,
+                XSweepBuffers {
+                    out: &mut scratch.y1,
+                    lower: &mut scratch.x_lo,
+                    diagonal: &mut scratch.x_di,
+                    upper: &mut scratch.x_up,
+                    rhs: &mut scratch.x_b,
+                    solution: &mut scratch.x_sol,
+                    factors: &mut scratch.x_tri,
+                    reuse: false,
+                },
             );
             for k in 0..u.len() {
                 scratch.rhs2[k] = scratch.y1[k] - th * h * scratch.a2[k];
@@ -772,18 +894,15 @@ impl Fd2dHestonEngine {
                 &scratch.rhs2,
                 &g,
                 p,
-                rate,
-                h,
-                th,
-                bc_low,
-                bc_high,
-                &knocked,
-                rebate,
-                &mut scratch.y2,
-                &mut scratch.v_lo,
-                &mut scratch.v_di,
-                &mut scratch.v_up,
-                &mut scratch.v_tri,
+                (rate, h, th),
+                (bc_low, bc_high, &knocked, rebate),
+                VSweepBuffers {
+                    out: &mut scratch.y2,
+                    lower: &mut scratch.v_lo,
+                    diagonal: &mut scratch.v_di,
+                    upper: &mut scratch.v_up,
+                    factors: &mut scratch.v_tri,
+                },
                 false,
             );
 
@@ -794,11 +913,8 @@ impl Fd2dHestonEngine {
                         &scratch.y2,
                         &g,
                         p,
-                        rate,
-                        div,
-                        &mut scratch.a0_y2,
-                        &mut scratch.a1_y2,
-                        &mut scratch.a2_y2,
+                        (rate, div),
+                        (&mut scratch.a0_y2, &mut scratch.a1_y2, &mut scratch.a2_y2),
                     );
                     match scheme {
                         AdiScheme::CraigSneyd => {
@@ -833,21 +949,20 @@ impl Fd2dHestonEngine {
                     Self::sweep_x_into(
                         &scratch.r1,
                         &g,
-                        rate,
-                        div,
-                        h,
-                        th,
-                        bc_low,
-                        bc_high,
+                        (rate, div, h, th),
+                        (bc_low, bc_high),
                         &knocked,
                         rebate,
-                        &mut scratch.y1,
-                        &mut scratch.x_lo,
-                        &mut scratch.x_di,
-                        &mut scratch.x_up,
-                        &mut scratch.x_b,
-                        &mut scratch.x_sol,
-                        &mut scratch.x_tri,
+                        XSweepBuffers {
+                            out: &mut scratch.y1,
+                            lower: &mut scratch.x_lo,
+                            diagonal: &mut scratch.x_di,
+                            upper: &mut scratch.x_up,
+                            rhs: &mut scratch.x_b,
+                            solution: &mut scratch.x_sol,
+                            factors: &mut scratch.x_tri,
+                            reuse: true,
+                        },
                     );
                     match scheme {
                         AdiScheme::HundsdorferVerwer => {
@@ -866,18 +981,15 @@ impl Fd2dHestonEngine {
                         &scratch.r2,
                         &g,
                         p,
-                        rate,
-                        h,
-                        th,
-                        bc_low,
-                        bc_high,
-                        &knocked,
-                        rebate,
-                        &mut u,
-                        &mut scratch.v_lo,
-                        &mut scratch.v_di,
-                        &mut scratch.v_up,
-                        &mut scratch.v_tri,
+                        (rate, h, th),
+                        (bc_low, bc_high, &knocked, rebate),
+                        VSweepBuffers {
+                            out: &mut u,
+                            lower: &mut scratch.v_lo,
+                            diagonal: &mut scratch.v_di,
+                            upper: &mut scratch.v_up,
+                            factors: &mut scratch.v_tri,
+                        },
                         true,
                     );
                 }
@@ -996,31 +1108,37 @@ pub fn solve_inthout_foulon_heston_adi_and_early_exercise<T: Real>(
     let optimal_hv_theta = T::from_f64(1.0 - 0.5 * std::f64::consts::SQRT_2);
     let m = e(AdiScheme::ModifiedCraigSneyd, optimal_mcs_theta.val()).price_european_with_theta(
         &s.params,
-        s.spot,
-        s.strike,
-        s.risk_free_rate,
-        s.dividend_yield,
-        s.expiry,
+        (
+            s.spot,
+            s.strike,
+            s.risk_free_rate,
+            s.dividend_yield,
+            s.expiry,
+        ),
         !s.is_put,
         optimal_mcs_theta,
     );
     let hv = e(AdiScheme::HundsdorferVerwer, optimal_hv_theta.val()).price_european_with_theta(
         &s.params,
-        s.spot,
-        s.strike,
-        s.risk_free_rate,
-        s.dividend_yield,
-        s.expiry,
+        (
+            s.spot,
+            s.strike,
+            s.risk_free_rate,
+            s.dividend_yield,
+            s.expiry,
+        ),
         !s.is_put,
         optimal_hv_theta,
     );
     let am = e(AdiScheme::ModifiedCraigSneyd, optimal_mcs_theta.val()).price_american_with_theta(
         &s.params,
-        s.spot,
-        s.strike,
-        s.risk_free_rate,
-        s.dividend_yield,
-        s.expiry,
+        (
+            s.spot,
+            s.strike,
+            s.risk_free_rate,
+            s.dividend_yield,
+            s.expiry,
+        ),
         !s.is_put,
         optimal_mcs_theta,
     );
@@ -1033,11 +1151,13 @@ pub fn solve_inthout_foulon_heston_adi_and_early_exercise<T: Real>(
     }
     .price_european_with_theta(
         &s.params,
-        s.spot,
-        s.strike,
-        s.risk_free_rate,
-        s.dividend_yield,
-        s.expiry,
+        (
+            s.spot,
+            s.strike,
+            s.risk_free_rate,
+            s.dividend_yield,
+            s.expiry,
+        ),
         !s.is_put,
         optimal_mcs_theta,
     );
@@ -1298,27 +1418,14 @@ pub fn evaluate_haentjens_inthout_heston_hull_white_adi<T: Real>(
     let t = s.expiry;
     let kv = s.mean_rev_kappa_v;
     let kr = s.rate_mean_rev_kappa_r;
-    let exp_kvt = (-kv * t).exp();
-    let exp_krt = (-kr * t).exp();
-    let exp_2kr_t = (-T::from_f64(2.0) * kr * t).exp();
-    let kr_safe = kr.max_val(T::from_f64(1e-8));
-    let vbar = s.long_var_theta_v
-        + (s.initial_var_v0 - s.long_var_theta_v) * (T::one() - exp_kvt)
-            / (kv * t).max_val(T::from_f64(1e-8));
-    let vp = s.rate_vol_sigma_r * s.rate_vol_sigma_r / (kr * kr).max_val(T::from_f64(1e-8))
-        * (t - T::from_f64(2.0) * (T::one() - exp_krt) / kr_safe
-            + (T::one() - exp_2kr_t) / (T::from_f64(2.0) * kr).max_val(T::from_f64(1e-8)));
+    let vbar = s.long_var_theta_v + (s.initial_var_v0 - s.long_var_theta_v) * decay_ratio(kv * t);
+    let vp = s.rate_vol_sigma_r * s.rate_vol_sigma_r * t * t * t * integrated_decay_square(kr * t);
     let sqrt_vbar = vbar.sqrt();
-    let cross = T::from_f64(2.0) * s.corr_spot_rate * sqrt_vbar * s.rate_vol_sigma_r / kr_safe
-        * (t - (T::one() - exp_krt) / kr_safe);
+    let cross =
+        s.corr_spot_rate * sqrt_vbar * s.rate_vol_sigma_r * t * t * decay_moment2(kr * t) * 2.0;
     let theta_hv = T::from_f64(0.5) + T::from_f64(3.0).sqrt() / T::from_f64(6.0);
-    let heston_skew_adj = T::from_f64(0.25)
-        * s.corr_spot_vol
-        * s.vol_of_vol_sigma_v
-        * vbar
-        * t
-        * (T::one() - exp_kvt)
-        / kv.max_val(T::from_f64(1e-8));
+    let heston_skew_adj =
+        s.corr_spot_vol * s.vol_of_vol_sigma_v * vbar * t * t * decay_ratio(kv * t) * 0.25;
     let var_decoupled = (vbar * t + vp + heston_skew_adj).max_val(T::from_f64(1e-10));
     let total = (var_decoupled + cross).max_val(T::from_f64(1e-10));
     let df = (-s.initial_rate_r0 * t).exp();
@@ -1390,27 +1497,7 @@ fn evaluate_glasserman_lsm_and_rogers_dual_bound_solve_3x3<T: Real>(
     a: [[T; 3]; 3],
     b: [T; 3],
 ) -> [T; 3] {
-    let mut m = [
-        [a[0][0], a[0][1], a[0][2], b[0]],
-        [a[1][0], a[1][1], a[1][2], b[1]],
-        [a[2][0], a[2][1], a[2][2], b[2]],
-    ];
-    for i in 0..3 {
-        let piv = m[i][i];
-        for value in m[i][i..].iter_mut() {
-            *value /= piv;
-        }
-        let pivot_row = m[i];
-        for (r, row) in m.iter_mut().enumerate() {
-            if r != i {
-                let f = row[i];
-                for (j, value) in row.iter_mut().enumerate().skip(i) {
-                    *value -= f * pivot_row[j];
-                }
-            }
-        }
-    }
-    [m[0][3], m[1][3], m[2][3]]
+    checked_small_solve(a, b).unwrap_or([T::from_f64(f64::NAN); 3])
 }
 
 pub fn evaluate_glasserman_lsm_and_rogers_dual_bound<T: Real>(
@@ -1510,5 +1597,117 @@ pub fn evaluate_glasserman_lsm_and_rogers_dual_bound<T: Real>(
         rogers_dual_upper_bound: dual_upper,
         early_exercise_premium: ee_prem,
         primal_dual_duality_gap: gap,
+    }
+}
+
+impl Fd2dHestonEngine {
+    /// Checked European price; market is (spot, strike, rate, dividend yield, expiry).
+    pub fn try_price_european<T: Real>(
+        &self,
+        p: &HestonParams<T>,
+        market: (T, T, T, T, T),
+        is_call: bool,
+    ) -> Result<T, &'static str> {
+        let (spot, strike, rate, div, expiry) = market;
+        if [
+            spot, strike, rate, div, expiry, p.v0, p.kappa, p.theta, p.sigma_v, p.rho,
+        ]
+        .iter()
+        .any(|x| !x.all_lanes_finite())
+            || spot.val() <= 0.0
+            || strike.val() <= 0.0
+            || expiry.val() < 0.0
+            || p.v0.val() < 0.0
+            || p.kappa.val() < 0.0
+            || p.theta.val() < 0.0
+            || p.sigma_v.val() < 0.0
+            || p.rho.val().abs() > 1.0
+            || self.nx < 3
+            || self.nv < 3
+            || self.nt < 2
+            || !self.theta.is_finite()
+            || self.theta <= 0.0
+            || self
+                .nx
+                .checked_mul(self.nv)
+                .and_then(|n| n.checked_mul(self.nt))
+                .is_none_or(|n| n > 100_000_000)
+        {
+            return Err("invalid Heston ADI inputs or work size");
+        }
+        if expiry.val() == 0.0 {
+            return Ok((if is_call {
+                spot - strike
+            } else {
+                strike - spot
+            })
+            .max_val(T::zero()));
+        }
+        let price = self.price_european(p, spot, strike, rate, div, expiry, is_call);
+        if !price.all_lanes_finite() {
+            return Err("non-finite Heston ADI result");
+        }
+        Ok(price)
+    }
+}
+
+#[cfg(test)]
+mod scalar_jet_tests {
+    use super::*;
+    use ql_ad::Dual2;
+
+    #[test]
+    fn local_decay_jets_match_generic_series() {
+        type D = Dual2<2>;
+        for x0 in [-0.5, -0.25, -1e-12, 0.0, 1e-12, 0.25, 0.5] {
+            let x = D {
+                val: x0,
+                d1: [0.4, -0.7],
+                d2: [[0.1, 0.2], [0.2, -0.3]],
+            };
+            let (mut decay, mut moment) = (D::one(), D::one());
+            for n in (2..=25).rev() {
+                decay = D::one() - x * decay / n as f64;
+                moment = D::one() - x * moment / (n + 1) as f64;
+            }
+            let y = x * 2.0;
+            let (mut power, mut square) = (D::one(), D::from_value(1.0 / 3.0));
+            let (mut pow2, mut factorial) = (4.0, 6.0);
+            for n in 1..=36 {
+                power = -power * y;
+                pow2 *= 2.0;
+                factorial *= (n + 3) as f64;
+                square += power * ((pow2 - 2.0) / factorial);
+            }
+            for (got, expected) in [
+                (decay_ratio(x), decay),
+                (decay_moment2(x), moment * 0.5),
+                (integrated_decay_square(y), square),
+            ] {
+                assert!((got.val - expected.val).abs() < 3e-15);
+                for i in 0..2 {
+                    assert!((got.d1[i] - expected.d1[i]).abs() < 3e-15);
+                    for j in 0..2 {
+                        assert!((got.d2[i][j] - expected.d2[i][j]).abs() < 3e-15);
+                    }
+                }
+            }
+        }
+        for x in [
+            D {
+                val: 1e150,
+                d1: [1e150, -1e150],
+                d2: [[0.0; 2]; 2],
+            },
+            D {
+                val: 1e150,
+                d1: [0.0; 2],
+                d2: [[1e300, -1e300], [-1e300, 1e300]],
+            },
+        ] {
+            for output in [decay_moment2(x), integrated_decay_square(x)] {
+                assert!(output.all_lanes_finite(), "{x:?}: {output:?}");
+            }
+        }
     }
 }

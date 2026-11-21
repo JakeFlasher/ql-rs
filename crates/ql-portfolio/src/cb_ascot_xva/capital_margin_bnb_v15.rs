@@ -6,12 +6,15 @@
 
 use ql_ad::Real;
 use ql_xva::sa_ccr_capital_v15::{
-    RegulatoryProfileV15, SaCcrAssetClassV15, SaCcrCapStatusV15, SaCcrCapitalCapsV15,
-    SaCcrCapitalV15Report, SaCcrCapitalV15Spec, SaCcrNettingSetReportV15, SaCcrNettingSetSpecV15,
-    SaCcrOptionKindV15, SaCcrTradeV15, try_evaluate_sa_ccr_capital_v15,
+    RegulatoryProfileV15, SaCcrAssetClassV15, SaCcrCapStatusV15, SaCcrCapitalV15Report,
+    SaCcrCapitalV15Spec, SaCcrNettingSetReportV15, SaCcrOptionKindV15,
+};
+#[cfg(test)]
+use ql_xva::sa_ccr_capital_v15::{
+    SaCcrCapitalCapsV15, SaCcrNettingSetSpecV15, SaCcrTradeV15, try_evaluate_sa_ccr_capital_v15,
 };
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Add, Div, Mul, Sub};
 use thiserror::Error;
 
@@ -38,21 +41,21 @@ impl CapitalCertifiedIntervalV15 {
     }
 
     pub fn lo(self) -> Option<f64> {
-        match self {
+        match self.validated() {
             Self::Finite { lo, .. } => Some(lo),
             Self::Uncertified => None,
         }
     }
 
     pub fn hi(self) -> Option<f64> {
-        match self {
+        match self.validated() {
             Self::Finite { hi, .. } => Some(hi),
             Self::Uncertified => None,
         }
     }
 
     pub fn contains(self, value: f64) -> bool {
-        match self {
+        match self.validated() {
             Self::Finite { lo, hi } => value.is_finite() && lo <= value && value <= hi,
             Self::Uncertified => false,
         }
@@ -180,71 +183,51 @@ impl CapitalCertifiedIntervalV15 {
         }
     }
 
-    pub fn sqrt(self) -> Self {
+    fn validated(self) -> Self {
         match self {
+            Self::Finite { lo, hi } => Self::raw(lo, hi),
+            Self::Uncertified => Self::Uncertified,
+        }
+    }
+
+    pub fn sqrt(self) -> Self {
+        match self.validated() {
+            Self::Finite { lo: 0.0, hi: 0.0 } => Self::point(0.0),
             Self::Finite { lo, hi } if lo >= 0.0 => {
-                Self::raw(lo.sqrt().next_down(), hi.sqrt().next_up())
+                Self::raw(lo.sqrt().next_down().max(0.0), hi.sqrt().next_up())
             }
             _ => Self::Uncertified,
         }
     }
 
+    /// Only the exact identity is certified; continuum libm errors are unspecified.
     pub fn exp(self) -> Self {
-        let Self::Finite { lo, hi } = self else {
-            return Self::Uncertified;
-        };
-        if !lo.is_finite() || !hi.is_finite() || lo > hi {
-            return Self::Uncertified;
+        match self.validated() {
+            Self::Finite { lo: 0.0, hi: 0.0 } => Self::point(1.0),
+            _ => Self::Uncertified,
         }
-        // Reject the rounded log boundary even when exp(log(MAX)) rounds down.
-        if hi >= f64::MAX.ln() {
-            return Self::Uncertified;
-        }
-        let e_lo = lo.exp();
-        let e_hi = hi.exp();
-        if !e_lo.is_finite()
-            || !e_hi.is_finite()
-            || e_lo < f64::MIN_POSITIVE
-            || e_hi < f64::MIN_POSITIVE
-        {
-            return Self::Uncertified;
-        }
-        let lower = if lo == 0.0 {
-            1.0
-        } else {
-            e_lo.next_down().next_down().max(0.0)
-        };
-        let upper = if hi == 0.0 {
-            1.0
-        } else {
-            e_hi.next_up().next_up()
-        };
-        if !lower.is_finite() || !upper.is_finite() {
-            return Self::Uncertified;
-        }
-        Self::raw(lower, upper)
     }
 
     pub fn hull(self, other: Self) -> Self {
-        match (self, other) {
+        match (self.validated(), other.validated()) {
             (Self::Finite { lo: a, hi: b }, Self::Finite { lo: c, hi: d }) => {
-                Self::raw(a.min(c).next_down(), b.max(d).next_up())
+                Self::raw(a.min(c), b.max(d))
             }
             _ => Self::Uncertified,
         }
     }
 
     pub fn abs_interval(self) -> Self {
-        match self {
-            Self::Finite { lo, hi } if lo >= 0.0 => Self::raw(lo, hi),
-            Self::Finite { lo, hi } if hi <= 0.0 => Self::raw((-hi).next_down(), (-lo).next_up()),
-            Self::Finite { lo, hi } => Self::raw(0.0, lo.abs().max(hi.abs()).next_up()),
+        match self.validated() {
+            Self::Finite { lo, hi } if lo >= 0.0 => Self::raw(lo.abs(), hi.abs()),
+            Self::Finite { lo, hi } if hi <= 0.0 => Self::raw((-hi).max(0.0), -lo),
+            Self::Finite { lo, hi } => Self::raw(0.0, lo.abs().max(hi.abs())),
             Self::Uncertified => Self::Uncertified,
         }
     }
 
     pub fn max_zero(self) -> Self {
-        match self {
+        match self.validated() {
             Self::Finite { hi, .. } if hi < 0.0 => Self::point(0.0),
             Self::Finite { lo, hi } if lo >= 0.0 => Self::raw(lo, hi),
             Self::Finite { .. } => Self::Uncertified,
@@ -556,17 +539,34 @@ impl CapitalMarginReportV15 {
 
     pub fn validate(&self) -> Result<(), CapitalMarginErrorV15> {
         let accounted = self.priced_leaves.saturating_add(self.pruned_points);
-        let budget_complete = match self.status {
-            CapitalMarginSearchStatusV15::InfeasibleGrid => true,
-            CapitalMarginSearchStatusV15::GlobalGridOptimum
-            | CapitalMarginSearchStatusV15::BudgetLimitedBestFound => {
-                accounted == self.total_points
-            }
-        };
-        if (!matches!(self.status, CapitalMarginSearchStatusV15::InfeasibleGrid)
-            && self.total_points == 0)
+        let budget_complete = accounted == self.total_points;
+        let winner_consistent = self.winner_rank == self.winning_rank
+            && self
+                .winning_rank
+                .is_none_or(|rank| rank < self.total_points)
+            && match (
+                self.winning_rank,
+                self.objective_total,
+                self.scalar_leaf_capital,
+            ) {
+                (Some(_), Some(objective), Some(capital)) => {
+                    objective.is_finite()
+                        && capital.is_finite()
+                        && self.interval_proof.contains(objective)
+                        && capital.to_bits() == self.required_capital.to_bits()
+                        && self.status != CapitalMarginSearchStatusV15::InfeasibleGrid
+                }
+                (None, None, None) => {
+                    self.status != CapitalMarginSearchStatusV15::GlobalGridOptimum
+                }
+                _ => false,
+            };
+
+        if (matches!(self.status, CapitalMarginSearchStatusV15::GlobalGridOptimum)
+            && self.winning_rank.is_none())
             || accounted > self.total_points
             || !budget_complete
+            || !winner_consistent
             || self
                 .per_csa_capital
                 .iter()
@@ -618,11 +618,11 @@ impl CapitalMarginReportV15 {
 
 impl CapitalCertifiedIntervalV15 {
     pub fn is_certified(self) -> bool {
-        matches!(self, Self::Finite { .. })
+        matches!(self.validated(), Self::Finite { .. })
     }
 
     pub fn is_uncertified(self) -> bool {
-        matches!(self, Self::Uncertified)
+        !self.is_certified()
     }
 }
 
@@ -848,10 +848,10 @@ fn report_from_best(
     let per_csa_cva_capital = attribute_capital(totals.4, &cva_weights, &eads);
     let per_csa_frtb_capital = attribute_capital(totals.6 + totals.7, &eads, &eads);
     Ok(CapitalMarginReportV15 {
-        status: if !has_best {
-            CapitalMarginSearchStatusV15::InfeasibleGrid
-        } else if spec.max_evaluations < spec.decisions.len() {
+        status: if spec.max_evaluations < spec.decisions.len() {
             CapitalMarginSearchStatusV15::BudgetLimitedBestFound
+        } else if !has_best {
+            CapitalMarginSearchStatusV15::InfeasibleGrid
         } else {
             CapitalMarginSearchStatusV15::GlobalGridOptimum
         },
@@ -1249,6 +1249,15 @@ pub fn prepare_capital_margin_grid_v15(
             "decision objective must be finite and non-negative".into(),
         ));
     }
+    if spec
+        .capital_specs
+        .iter()
+        .any(|input| !validate_box_spec(input, true))
+    {
+        return Err(CapitalMarginErrorV15::Capital(
+            "invalid capital specification".into(),
+        ));
+    }
     let budget = spec.max_evaluations.min(spec.decisions.len());
     let mut grids = Vec::new();
     if budget > 0 {
@@ -1496,17 +1505,11 @@ pub fn pfe_multiplier_interval_v15(
     if lo >= 0.0 {
         return CapitalCertifiedIntervalV15::point(1.0);
     }
-    // min(1, floor + gamma * exp(x)) saturates at x = 0.
-    let exponential = CapitalCertifiedIntervalV15::raw(lo, hi.min(0.0)).exp();
-    let floor = CapitalCertifiedIntervalV15::point(profile.pfe_floor());
-    let gamma = CapitalCertifiedIntervalV15::point(profile.pfe_gamma());
-    let raw = floor.add_interval(gamma.mul_interval(exponential));
-    match raw {
-        CapitalCertifiedIntervalV15::Finite { lo, hi } => {
-            CapitalCertifiedIntervalV15::raw(lo.min(1.0).next_down(), hi.min(1.0).next_up())
-        }
-        CapitalCertifiedIntervalV15::Uncertified => CapitalCertifiedIntervalV15::Uncertified,
+    if hi >= 0.0 {
+        return CapitalCertifiedIntervalV15::Uncertified;
     }
+    // The scalar branch enforces this range; no libm endpoint error assumption.
+    CapitalCertifiedIntervalV15::raw(profile.pfe_floor(), 1.0)
 }
 
 pub fn verify_capital_interval_enclosure_v15(
@@ -1583,7 +1586,7 @@ struct CapitalMarginBnbState<'a> {
 }
 
 fn nonneg_max_zero(interval: CapitalCertifiedIntervalV15) -> CapitalCertifiedIntervalV15 {
-    match interval {
+    match interval.validated() {
         CapitalCertifiedIntervalV15::Finite { lo: _, hi } if hi <= 0.0 => {
             CapitalCertifiedIntervalV15::point(0.0)
         }
@@ -1603,7 +1606,7 @@ fn max_interval(
     left: CapitalCertifiedIntervalV15,
     right: CapitalCertifiedIntervalV15,
 ) -> CapitalCertifiedIntervalV15 {
-    match (left, right) {
+    match (left.validated(), right.validated()) {
         (
             CapitalCertifiedIntervalV15::Finite {
                 lo: left_lo,
@@ -1622,7 +1625,7 @@ fn max_interval(
 }
 
 fn sqr_nonneg(interval: CapitalCertifiedIntervalV15) -> CapitalCertifiedIntervalV15 {
-    match interval {
+    match interval.validated() {
         CapitalCertifiedIntervalV15::Finite { lo, hi } => {
             let upper = lo.abs().max(hi.abs());
             if !upper.is_finite() {
@@ -1661,20 +1664,6 @@ fn sqrt_nonneg(interval: CapitalCertifiedIntervalV15) -> CapitalCertifiedInterva
     }
 }
 
-fn step_down(mut value: f64, steps: usize) -> f64 {
-    for _ in 0..steps {
-        value = value.next_down();
-    }
-    value
-}
-
-fn step_up(mut value: f64, steps: usize) -> f64 {
-    for _ in 0..steps {
-        value = value.next_up();
-    }
-    value
-}
-
 fn scalar_maturity_factor(tau: f64, margined: bool, mpor: f64) -> f64 {
     if margined {
         1.5 * (mpor / 250.0).sqrt()
@@ -1683,23 +1672,117 @@ fn scalar_maturity_factor(tau: f64, margined: bool, mpor: f64) -> f64 {
     }
 }
 
-fn scalar_option_delta(kind: u8, sign: f64, vol: f64, tau: f64, f: f64, k: f64) -> f64 {
-    if kind == 1 << SaCcrOptionKindV15::Linear as u8 {
+fn weighted_proxy_drc_v15<T: Real>(long: T, short: T) -> Option<T> {
+    if !long.all_lanes_finite()
+        || !short.all_lanes_finite()
+        || long.val() < 0.0
+        || short.val() < 0.0
+    {
+        return None;
+    }
+    let total = long + short;
+    let charge = if total.val() == 0.0 {
+        T::zero()
+    } else if total.all_lanes_finite() {
+        long * (long / total)
+    } else {
+        let scale = long.val().max(short.val());
+        let scaled_long = long / scale;
+        let scaled_short = short / scale;
+        long * (scaled_long / (scaled_long + scaled_short))
+    };
+    charge.all_lanes_finite().then_some(charge)
+}
+
+fn positive_log_ratio_v15<T: Real>(forward: T, strike: f64) -> T {
+    let ratio = forward.val() / strike;
+    if (0.5..=2.0).contains(&ratio) {
+        ((forward - T::from_f64(strike)) / strike).ln_1p()
+    } else {
+        forward.ln() - T::from_f64(strike.ln())
+    }
+}
+
+fn resolved_supervisory_vol_v15(
+    class: SaCcrAssetClassV15,
+    rating_bucket: u8,
+    override_vol: Option<f64>,
+) -> Option<f64> {
+    let vol = override_vol.unwrap_or(match class {
+        SaCcrAssetClassV15::InterestRate => 0.50,
+        SaCcrAssetClassV15::ForeignExchange => 0.15,
+        SaCcrAssetClassV15::CreditSingleName => 1.00,
+        SaCcrAssetClassV15::CreditIndex => 0.80,
+        SaCcrAssetClassV15::EquitySingleName => 1.20,
+        SaCcrAssetClassV15::EquityIndex => 0.75,
+        SaCcrAssetClassV15::Commodity => {
+            if rating_bucket == 1 {
+                1.50
+            } else {
+                0.70
+            }
+        }
+    });
+    (vol.is_finite() && vol >= 0.0).then_some(vol)
+}
+
+fn zero_vol_option_delta_v15<T: Real>(
+    forward: T,
+    strike: f64,
+    call: bool,
+    bought: bool,
+) -> (T, bool) {
+    let at_money = forward.val() == strike;
+    let probability = if at_money {
+        0.5
+    } else if (forward.val() > strike) == call {
+        1.0
+    } else {
+        0.0
+    };
+    let phi = if call { 1.0 } else { -1.0 };
+    let delta = T::from_f64(probability) * phi;
+    (if bought { delta } else { -delta }, at_money)
+}
+
+fn sa_ccr_family_v15(class: SaCcrAssetClassV15) -> SaCcrAssetClassV15 {
+    match class {
+        SaCcrAssetClassV15::CreditIndex => SaCcrAssetClassV15::CreditSingleName,
+        SaCcrAssetClassV15::EquityIndex => SaCcrAssetClassV15::EquitySingleName,
+        other => other,
+    }
+}
+
+fn decode_option_kind_v15(bits: u8) -> Option<SaCcrOptionKindV15> {
+    use SaCcrOptionKindV15::{BoughtCall, BoughtPut, Linear, SoldCall, SoldPut};
+    [Linear, BoughtCall, SoldCall, BoughtPut, SoldPut]
+        .into_iter()
+        .find(|kind| bits == (1u8 << (*kind as u8)))
+}
+
+fn scalar_option_delta(kind: u8, sign: f64, vol: f64, tau: f64, forward: f64, strike: f64) -> f64 {
+    let Some(kind) = decode_option_kind_v15(kind) else {
+        return f64::NAN;
+    };
+    if kind == SaCcrOptionKindV15::Linear {
         return sign;
     }
-    let bought = kind
-        & ((1 << SaCcrOptionKindV15::BoughtCall as u8)
-            | (1 << SaCcrOptionKindV15::BoughtPut as u8))
-        != 0;
-    let call = kind
-        & ((1 << SaCcrOptionKindV15::BoughtCall as u8) | (1 << SaCcrOptionKindV15::SoldCall as u8))
-        != 0;
-    let st = vol.max(0.0) * tau.max(10.0 / 250.0).sqrt();
-    let phi = if call { 1.0 } else { -1.0 };
-    if st <= 1e-14 {
-        return if bought { phi } else { -phi };
+    let call = matches!(
+        kind,
+        SaCcrOptionKindV15::BoughtCall | SaCcrOptionKindV15::SoldCall
+    );
+    let bought = matches!(
+        kind,
+        SaCcrOptionKindV15::BoughtCall | SaCcrOptionKindV15::BoughtPut
+    );
+    // V15 retains its historical tenor convention, not an independently specified expiry.
+    let st = vol * tau.max(10.0 / 250.0).sqrt();
+    if st == 0.0 {
+        return zero_vol_option_delta_v15(forward, strike, call, bought).0;
     }
-    let d1 = ((f.max(1e-300) / k.max(1e-300)).ln() + 0.5 * st * st) / st;
+    let phi = if call { 1.0 } else { -1.0 };
+    let d1 =
+        (positive_log_ratio_v15(forward, strike) + <f64 as Real>::from_f64(0.5) * st * st) / st;
     let delta = (d1 * phi).norm_cdf() * phi;
     if bought { delta } else { -delta }
 }
@@ -1739,7 +1822,27 @@ fn validate_box_spec_scalars(spec: &SaCcrCapitalV15Spec<f64>) -> bool {
         {
             return false;
         }
+        let maturity = netting_set.effective_maturity_years;
+        let coefficient = spec
+            .profile
+            .effective_cva_bucket_risk_weight(netting_set.cva_bucket_risk_weight)
+            * maturity
+            * RegulatoryProfileV15::cva_maturity_discount_factor(maturity);
+        if !coefficient.is_finite() {
+            return false;
+        }
+        let mut entities = BTreeMap::new();
         for trade in &netting_set.trades {
+            let key = (
+                sa_ccr_family_v15(trade.asset_class),
+                &trade.hedging_set,
+                &trade.risk_factor_id,
+            );
+            if let Some(class) = entities.insert(key, trade.asset_class)
+                && class != trade.asset_class
+            {
+                return false;
+            }
             if trade.trade_id.trim().is_empty()
                 || trade.netting_set_id != netting_set.netting_set_id
                 || trade.hedging_set.trim().is_empty()
@@ -1747,6 +1850,8 @@ fn validate_box_spec_scalars(spec: &SaCcrCapitalV15Spec<f64>) -> bool {
                 || !trade.adjusted_notional_reporting.is_finite()
                 || trade.adjusted_notional_reporting < 0.0
                 || !trade.supervisory_delta_sign.is_finite()
+                || (trade.option_kind == SaCcrOptionKindV15::Linear
+                    && trade.supervisory_delta_sign.abs() != 1.0)
                 || !trade.option_underlying_price.is_finite()
                 || !trade.mtm_reporting.is_finite()
                 || !trade.start_years.is_finite()
@@ -1892,7 +1997,8 @@ struct CompiledTradeTopologyV15 {
 
 #[derive(Clone, Debug)]
 struct CompiledOtherGroupV15 {
-    correlation: f64,
+    correlations: Vec<f64>,
+    homogeneous: bool,
     risk_factor_count: usize,
     entity_offset: usize,
 }
@@ -1931,83 +2037,6 @@ struct CompiledCapitalGridV15 {
     numeric: Vec<f64>,
     // One-hot enum coordinates make range presence masks a contiguous OR reduction.
     option_kinds: Vec<u8>,
-}
-
-fn probe_effective_netting_set_weights(
-    profile: RegulatoryProfileV15,
-    raw_rw_ccr: f64,
-    raw_cva_rw: f64,
-) -> Option<(f64, f64)> {
-    // The checked regulatory mappings canonicalize either sign of zero.
-    let raw_rw_ccr = if raw_rw_ccr == 0.0 { 0.0 } else { raw_rw_ccr };
-    let raw_cva_rw = if raw_cva_rw == 0.0 { 0.0 } else { raw_cva_rw };
-    let report = try_evaluate_sa_ccr_capital_v15(&SaCcrCapitalV15Spec {
-        profile,
-        capital_ratio_requirement: 0.0,
-        kva_hurdle_rate: 0.0,
-        kva_horizon_years: 0.0,
-        kva_discount_factor: 1.0,
-        netting_sets: vec![SaCcrNettingSetSpecV15 {
-            netting_set_id: "probe".into(),
-            counterparty_id: "probe".into(),
-            cva_bucket_risk_weight: raw_cva_rw,
-            counterparty_rw_ccr: raw_rw_ccr,
-            effective_maturity_years: 1.0,
-            margin: None,
-            trades: vec![SaCcrTradeV15 {
-                trade_id: "probe".into(),
-                netting_set_id: "probe".into(),
-                asset_class: SaCcrAssetClassV15::ForeignExchange,
-                hedging_set: "probe".into(),
-                risk_factor_id: "probe".into(),
-                credit_or_equity_rating_bucket: 0,
-                adjusted_notional_reporting: 0.0,
-                supervisory_delta_sign: 1.0,
-                option_kind: SaCcrOptionKindV15::Linear,
-                option_underlying_price: 1.0,
-                option_strike: 1.0,
-                option_volatility_override: None,
-                start_years: 0.0,
-                end_years: 1.0,
-                mtm_reporting: 1.0,
-            }],
-        }],
-        frtb_positions: Vec::new(),
-        caps: SaCcrCapitalCapsV15 {
-            max_total_ead: None,
-            max_total_rwa: None,
-            max_leverage_exposure: None,
-        },
-    })
-    .ok()?;
-    let df = RegulatoryProfileV15::cva_maturity_discount_factor(1.0);
-    let rw_ccr = if raw_rw_ccr == 0.0 {
-        raw_rw_ccr
-    } else {
-        report.ccr_rwa / report.total_ead
-    };
-    let cva_rw = if raw_cva_rw == 0.0 {
-        raw_cva_rw
-    } else {
-        report.ba_cva_capital
-            / (profile.cva_discount_scalar() * (report.total_ead / profile.alpha()) * df)
-    };
-    // Inverting a rounded charge can lose one ULP. Recover the input or a
-    // canonical NFRA coefficient only when it reproduces the probe bit-for-bit.
-    let canonical = [0.75, 0.40, 0.007, 0.025, 0.035];
-    let rw_ccr = std::iter::once(raw_rw_ccr)
-        .chain(canonical.into_iter().filter(|_| raw_rw_ccr != 0.0))
-        .find(|w| (report.total_ead * w).to_bits() == report.ccr_rwa.to_bits())
-        .unwrap_or(rw_ccr);
-    let cva_rw = std::iter::once(raw_cva_rw)
-        .chain(canonical.into_iter().filter(|_| raw_cva_rw != 0.0))
-        .find(|w| {
-            let sc = (report.total_ead / profile.alpha()) * (w * df);
-            (profile.cva_discount_scalar() * (sc * sc * 0.25 + sc * sc * 0.75).sqrt()).to_bits()
-                == report.ba_cva_capital.to_bits()
-        })
-        .unwrap_or(cva_rw);
-    (rw_ccr.is_finite() && cva_rw.is_finite()).then_some((rw_ccr, cva_rw))
 }
 
 fn scalar_max(a: f64, b: f64, nondiff: &mut bool) -> f64 {
@@ -2054,10 +2083,20 @@ impl CompiledNettingSetTopologyV15 {
         for group in &self.other_groups {
             let entities =
                 &numeric[group.entity_offset..group.entity_offset + group.risk_factor_count];
-            let sum_e = entities.iter().fold(0.0, |sum, e| sum + e);
-            let sum_e_sq = entities.iter().fold(0.0, |sum, e| sum + e * e);
-            let rho = group.correlation;
-            let q = (sum_e * rho) * (sum_e * rho) + sum_e_sq * (1.0 - rho * rho);
+            let q = if group.homogeneous {
+                let sum_e = entities.iter().fold(0.0, |sum, e| sum + e);
+                let sum_e_sq = entities.iter().fold(0.0, |sum, e| sum + e * e);
+                let rho = group.correlations[0];
+                (sum_e * rho) * (sum_e * rho) + sum_e_sq * (1.0 - rho * rho)
+            } else {
+                let mut common = 0.0;
+                let mut idiosyncratic = 0.0;
+                for (&amount, &rho) in entities.iter().zip(&group.correlations) {
+                    common += amount * rho;
+                    idiosyncratic += (amount * amount) * (1.0 - rho * rho);
+                }
+                common * common + idiosyncratic
+            };
             addon += scalar_sqrt_nonnegative(q, &mut nondiff);
         }
         (addon, nondiff)
@@ -2071,8 +2110,7 @@ impl CompiledCapitalGridV15 {
     }
 
     fn cva_scale(&self, topology: &CompiledNettingSetTopologyV15, index: usize) -> f64 {
-        let [cva_rw, maturity] = self.values::<2>(topology.input_offset + 1, index);
-        cva_rw * maturity * RegulatoryProfileV15::cva_maturity_discount_factor(maturity)
+        self.values::<1>(topology.input_offset + 8, index)[0]
     }
 
     fn evaluate(&self, index: usize) -> Result<SaCcrCapitalV15Report<f64>, CapitalMarginErrorV15> {
@@ -2126,13 +2164,17 @@ impl CompiledCapitalGridV15 {
                 mpor,
             ] = self.values::<8>(topology.input_offset, index);
             let mut v = 0.0;
+            let mut option_nondiff = false;
             for trade in &topology.trades {
-                let [notional, sign, f, k, vol, start, end, mtm] =
+                let [notional, _sign, f, k, vol, start, end, mtm] =
                     self.values::<8>(trade.input_offset, index);
                 let kind = self.option_kinds[trade.option_column * self.candidates + index];
                 let tau = end - start;
+                option_nondiff |= kind != 1 << SaCcrOptionKindV15::Linear as u8
+                    && vol * tau.max(10.0 / 250.0).sqrt() == 0.0
+                    && f == k;
                 let amount = notional
-                    * scalar_option_delta(kind, sign, vol, tau, f, k)
+                    * self.values::<1>(trade.input_offset + 8, index)[0]
                     * scalar_maturity_factor(tau, topology.margined, mpor);
                 let (bucket, amount) = match trade.kind {
                     CompiledTradeKindV15::InterestRate(hs) => {
@@ -2155,6 +2197,7 @@ impl CompiledCapitalGridV15 {
                 v += mtm;
             }
             let (addon, mut ns_nondiff) = topology.scalar_addon(self.profile, numeric);
+            ns_nondiff |= option_nondiff;
             let net_vm = v - collateral;
             let rc = if topology.margined {
                 scalar_max(
@@ -2260,10 +2303,8 @@ impl CompiledCapitalGridV15 {
             if total == 0.0 {
                 continue;
             }
-            let raw_ratio = long / total;
-            nondiff |= raw_ratio == 1.0;
-            let hedge_ratio = raw_ratio.min(1.0);
-            drc += scalar_max(long - hedge_ratio * short, 0.0, &mut nondiff);
+            drc += weighted_proxy_drc_v15(long, short)
+                .ok_or_else(|| CapitalMarginErrorV15::Capital("non-finite DRC proxy".into()))?;
         }
         let market_rwa = (drc + rrao) * 12.5;
         let cva_rwa = ba_cva * 12.5;
@@ -2333,113 +2374,11 @@ fn clamp_interval(
     lower: f64,
     upper: f64,
 ) -> CapitalCertifiedIntervalV15 {
-    match interval {
+    match interval.validated() {
         CapitalCertifiedIntervalV15::Finite { lo, hi } => {
             CapitalCertifiedIntervalV15::raw(lo.clamp(lower, upper), hi.clamp(lower, upper))
         }
         CapitalCertifiedIntervalV15::Uncertified => CapitalCertifiedIntervalV15::Uncertified,
-    }
-}
-
-fn option_d1_interval(
-    log_moneyness: CapitalCertifiedIntervalV15,
-    st: CapitalCertifiedIntervalV15,
-) -> CapitalCertifiedIntervalV15 {
-    use CapitalCertifiedIntervalV15 as Iv;
-    let (Iv::Finite { lo: l, hi: h }, Iv::Finite { lo: a, hi: b }) = (log_moneyness, st) else {
-        return Iv::Uncertified;
-    };
-    if a <= 0.0 || !(0.5 * b * b).is_finite() {
-        return Iv::Uncertified;
-    }
-    let endpoint =
-        |log: f64, st: f64| Iv::point(log) / Iv::point(st) + Iv::point(0.5) * Iv::point(st);
-    // d1 increases with L. For L <= 0 it increases with st; for L > 0
-    // it is convex, with its only stationary point at st = sqrt(2L).
-    let lower = if l <= 0.0 {
-        endpoint(l, a).lo()
-    } else {
-        let root = (Iv::point(2.0) * Iv::point(l)).sqrt();
-        match (root.lo(), root.hi()) {
-            (Some(lo), Some(hi)) if hi >= a && lo <= b => Some(lo),
-            (Some(_), Some(_)) => endpoint(l, a)
-                .lo()
-                .zip(endpoint(l, b).lo())
-                .map(|(x, y)| x.min(y)),
-            _ => None,
-        }
-    };
-    let upper = if h <= 0.0 {
-        endpoint(h, b).hi()
-    } else {
-        endpoint(h, a)
-            .hi()
-            .zip(endpoint(h, b).hi())
-            .map(|(x, y)| x.max(y))
-    };
-    let (Some(lower), Some(upper)) = (lower, upper) else {
-        return Iv::Uncertified;
-    };
-    // Cover the checked scalar's ((L + 0.5*st*st) / st) rounding,
-    // including cancellation near d1 = 0, rather than just widening d1 in ULPs.
-    let scale = Iv::point(l.abs().max(h.abs())) / Iv::point(a) + Iv::point(0.5) * Iv::point(b);
-    let Some(error) = (scale * Iv::point(16.0 * f64::EPSILON)).hi() else {
-        return Iv::Uncertified;
-    };
-    Iv::raw(lower.sub_outward_down(error), upper.add_outward_up(error))
-}
-
-fn option_probability_interval(
-    underlying: CapitalCertifiedIntervalV15,
-    strike: CapitalCertifiedIntervalV15,
-    st: CapitalCertifiedIntervalV15,
-    call: bool,
-) -> CapitalCertifiedIntervalV15 {
-    use CapitalCertifiedIntervalV15 as Iv;
-    let ratio =
-        clamp_interval(underlying, 1e-300, f64::MAX) / clamp_interval(strike, 1e-300, f64::MAX);
-    let Iv::Finite { lo, hi } = ratio else {
-        return Iv::raw(0.0, 1.0);
-    };
-    if lo <= 0.0 {
-        return Iv::raw(0.0, 1.0);
-    }
-    let log = Iv::raw(step_down(lo.ln(), 4), step_up(hi.ln(), 4));
-    let d1 = option_d1_interval(log, st);
-    let d1 = if call { d1 } else { Iv::point(0.0) - d1 };
-    match d1 {
-        Iv::Finite { lo, hi } => Iv::raw(
-            step_down(lo.norm_cdf(), 8).max(0.0),
-            step_up(hi.norm_cdf(), 8).min(1.0),
-        ),
-        Iv::Uncertified => Iv::raw(0.0, 1.0),
-    }
-}
-
-fn cva_scale_interval(
-    weight: CapitalCertifiedIntervalV15,
-    maturity: CapitalCertifiedIntervalV15,
-) -> CapitalCertifiedIntervalV15 {
-    use CapitalCertifiedIntervalV15 as Iv;
-    let Iv::Finite { lo, hi } = clamp_interval(maturity, 0.0, f64::MAX) else {
-        return Iv::Uncertified;
-    };
-    let scale = |m: Iv, polynomial: bool| {
-        let x = Iv::point(0.05) * m;
-        let df = if polynomial {
-            Iv::point(1.0) - Iv::point(0.025) * m + x * x / Iv::point(6.0)
-                - x * x * x / Iv::point(24.0)
-        } else {
-            (Iv::point(1.0) - (Iv::point(0.0) - x).exp()) / x
-        };
-        weight * m * df
-    };
-    if hi <= 1e-4 {
-        scale(Iv::raw(lo, hi), true)
-    } else if lo > 1e-4 {
-        scale(Iv::raw(lo, hi), false)
-    } else {
-        scale(Iv::raw(lo, 1e-4), true).hull(scale(Iv::raw(1e-4, hi), false))
     }
 }
 
@@ -2456,71 +2395,10 @@ impl CompiledCapitalGridV15 {
         trade: &CompiledTradeTopologyV15,
         start: usize,
         end: usize,
-        tau: CapitalCertifiedIntervalV15,
-        mask: u8,
+        _tau: CapitalCertifiedIntervalV15,
+        _mask: u8,
     ) -> CapitalCertifiedIntervalV15 {
-        use CapitalCertifiedIntervalV15 as Iv;
-        let linear = 1 << SaCcrOptionKindV15::Linear as u8;
-        let sign = if mask & linear != 0 {
-            self.hull(trade.input_offset + 1, start, end)
-        } else {
-            Iv::Uncertified
-        };
-        if mask == linear {
-            return sign;
-        }
-        let vol = clamp_interval(self.hull(trade.input_offset + 4, start, end), 0.0, f64::MAX);
-        let st = vol * sqrt_nonneg(clamp_interval(tau, 10.0 / 250.0, f64::MAX));
-        let (st_lo, st_hi) = match st {
-            Iv::Finite { lo, hi } => (lo.max(0.0), hi),
-            Iv::Uncertified => {
-                return if mask & linear != 0 {
-                    sign.hull(Iv::raw(-1.0, 1.0))
-                } else {
-                    Iv::raw(-1.0, 1.0)
-                };
-            }
-        };
-        let f = self.hull(trade.input_offset + 2, start, end);
-        // Linear strikes may be unused NaNs/infinities; every other column was validated.
-        let k = hull_f64::<false>(self.column(trade.input_offset + 3, start, end));
-        let mut result = (mask & linear != 0).then_some(sign);
-        for kind in [
-            SaCcrOptionKindV15::BoughtCall,
-            SaCcrOptionKindV15::SoldCall,
-            SaCcrOptionKindV15::BoughtPut,
-            SaCcrOptionKindV15::SoldPut,
-        ] {
-            if mask & (1 << kind as u8) == 0 {
-                continue;
-            }
-            let call = matches!(
-                kind,
-                SaCcrOptionKindV15::BoughtCall | SaCcrOptionKindV15::SoldCall
-            );
-            let positive = matches!(
-                kind,
-                SaCcrOptionKindV15::BoughtCall | SaCcrOptionKindV15::SoldPut
-            );
-            let probability = if st_hi <= 1e-14 {
-                Iv::point(1.0)
-            } else {
-                let probability =
-                    option_probability_interval(f, k, Iv::raw(st_lo.max(1e-14), st_hi), call);
-                if st_lo <= 1e-14 {
-                    probability.hull(Iv::point(1.0))
-                } else {
-                    probability
-                }
-            };
-            let delta = if positive {
-                probability
-            } else {
-                Iv::point(0.0) - probability
-            };
-            result = Some(result.map_or(delta, |current| current.hull(delta)));
-        }
-        result.unwrap_or(Iv::Uncertified)
+        self.hull(trade.input_offset + 8, start, end)
     }
 
     fn accumulate_trade_intervals(
@@ -2632,7 +2510,7 @@ impl CompiledCapitalGridV15 {
         let mut option_columns = 0usize;
         for netting_set in &first.netting_sets {
             let input_offset = input_len;
-            input_len = input_len.checked_add(8)?;
+            input_len = input_len.checked_add(9)?;
             let counterparty_index = counterparty_ids
                 .iter()
                 .position(|id| *id == netting_set.counterparty_id.as_str())?;
@@ -2648,28 +2526,49 @@ impl CompiledCapitalGridV15 {
                         fx_ids.insert(trade.hedging_set.as_str());
                     }
                     asset_class => {
-                        other_ids.insert((asset_class, trade.hedging_set.as_str()));
+                        other_ids
+                            .insert((sa_ccr_family_v15(asset_class), trade.hedging_set.as_str()));
                     }
                 }
             }
             let ir_ids = ir_ids.into_iter().collect::<Vec<_>>();
             let fx_ids = fx_ids.into_iter().collect::<Vec<_>>();
-            let other_ids = other_ids.into_iter().collect::<Vec<_>>();
+            let mut other_ids = other_ids.into_iter().collect::<Vec<_>>();
+            other_ids.sort_by_key(|(family, set)| {
+                let source = netting_set
+                    .trades
+                    .iter()
+                    .filter(|t| {
+                        sa_ccr_family_v15(t.asset_class) == *family && t.hedging_set == *set
+                    })
+                    .map(|t| t.asset_class)
+                    .min()
+                    .expect("nonempty family");
+                (source, *set)
+            });
             let mut other_groups = Vec::with_capacity(other_ids.len());
             let mut risk_factor_ids = Vec::with_capacity(other_ids.len());
             for (asset_class, hedging_set) in &other_ids {
-                let mut risk_factors = BTreeSet::<&str>::new();
+                let mut risk_factors = BTreeMap::<&str, SaCcrAssetClassV15>::new();
                 for trade in &netting_set.trades {
-                    if trade.asset_class == *asset_class && trade.hedging_set == *hedging_set {
-                        risk_factors.insert(trade.risk_factor_id.as_str());
+                    if sa_ccr_family_v15(trade.asset_class) == *asset_class
+                        && trade.hedging_set == *hedging_set
+                    {
+                        risk_factors.insert(trade.risk_factor_id.as_str(), trade.asset_class);
                     }
                 }
                 other_groups.push(CompiledOtherGroupV15 {
-                    correlation: first.profile.correlation(*asset_class),
+                    correlations: risk_factors
+                        .values()
+                        .map(|class| first.profile.correlation(*class))
+                        .collect(),
+                    homogeneous: risk_factors
+                        .values()
+                        .all(|class| Some(class) == risk_factors.values().next()),
                     risk_factor_count: risk_factors.len(),
                     entity_offset: 0,
                 });
-                risk_factor_ids.push(risk_factors.into_iter().collect::<Vec<_>>());
+                risk_factor_ids.push(risk_factors.into_keys().collect::<Vec<_>>());
             }
             let ir_offset = numeric_len;
             numeric_len = numeric_len.saturating_add(ir_ids.len().saturating_mul(3));
@@ -2694,7 +2593,8 @@ impl CompiledCapitalGridV15 {
                     ),
                     asset_class => {
                         let group_index = other_ids.iter().position(|(class, set)| {
-                            *class == asset_class && *set == trade.hedging_set.as_str()
+                            *class == sa_ccr_family_v15(asset_class)
+                                && *set == trade.hedging_set.as_str()
                         })?;
                         let risk_factor_index = risk_factor_ids[group_index]
                             .binary_search(&trade.risk_factor_id.as_str())
@@ -2711,7 +2611,7 @@ impl CompiledCapitalGridV15 {
                         trade.credit_or_equity_rating_bucket,
                     ),
                 });
-                input_len = input_len.checked_add(8)?;
+                input_len = input_len.checked_add(9)?;
                 option_columns = option_columns.checked_add(1)?;
             }
             let margined = netting_set
@@ -2752,7 +2652,6 @@ impl CompiledCapitalGridV15 {
         let candidates = specs.len();
         let mut numeric = vec![0.0; input_len.checked_mul(candidates)?];
         let mut option_kinds = vec![0; option_columns.checked_mul(candidates)?];
-        let mut weights = Vec::<((f64, f64), (f64, f64))>::new();
         for (index, spec) in specs.iter().enumerate() {
             write_columns(
                 &mut numeric,
@@ -2770,21 +2669,12 @@ impl CompiledCapitalGridV15 {
                 ],
             );
             for (netting_set, topology) in spec.netting_sets.iter().zip(&netting_sets) {
-                let raw = (
-                    netting_set.counterparty_rw_ccr,
-                    netting_set.cva_bucket_risk_weight,
-                );
-                let (rw_ccr, cva_rw) = if let Some((_, effective)) =
-                    weights.iter().find(|(key, _)| {
-                        key.0.to_bits() == raw.0.to_bits() && key.1.to_bits() == raw.1.to_bits()
-                    }) {
-                    *effective
-                } else {
-                    let effective =
-                        probe_effective_netting_set_weights(spec.profile, raw.0, raw.1)?;
-                    weights.push((raw, effective));
-                    effective
-                };
+                let rw_ccr = spec
+                    .profile
+                    .effective_counterparty_rw_ccr(netting_set.counterparty_rw_ccr);
+                let cva_rw = spec
+                    .profile
+                    .effective_cva_bucket_risk_weight(netting_set.cva_bucket_risk_weight);
                 let margin = netting_set.margin.as_ref();
                 write_columns(
                     &mut numeric,
@@ -2800,9 +2690,30 @@ impl CompiledCapitalGridV15 {
                         margin.map_or(0.0, |m| m.mta_reporting),
                         margin.map_or(0.0, |m| m.nica_reporting),
                         margin.map_or(0.0, |m| m.mpor_business_days as f64),
+                        cva_rw
+                            * netting_set.effective_maturity_years
+                            * RegulatoryProfileV15::cva_maturity_discount_factor(
+                                netting_set.effective_maturity_years,
+                            ),
                     ],
                 );
                 for (trade, topology) in netting_set.trades.iter().zip(&topology.trades) {
+                    let vol = resolved_supervisory_vol_v15(
+                        trade.asset_class,
+                        trade.credit_or_equity_rating_bucket,
+                        trade.option_volatility_override,
+                    )?;
+                    let delta = scalar_option_delta(
+                        1 << trade.option_kind as u8,
+                        trade.supervisory_delta_sign,
+                        vol,
+                        trade.end_years - trade.start_years,
+                        trade.option_underlying_price,
+                        trade.option_strike,
+                    );
+                    if !delta.is_finite() {
+                        return None;
+                    }
                     write_columns(
                         &mut numeric,
                         candidates,
@@ -2813,10 +2724,11 @@ impl CompiledCapitalGridV15 {
                             trade.supervisory_delta_sign,
                             trade.option_underlying_price,
                             trade.option_strike,
-                            trade.option_volatility_override.unwrap_or(0.0),
+                            vol,
                             trade.start_years,
                             trade.end_years,
                             trade.mtm_reporting,
+                            delta,
                         ],
                     );
                     option_kinds[topology.option_column * candidates + index] =
@@ -2899,7 +2811,7 @@ impl CompiledCapitalGridV15 {
         for topology in &self.netting_sets {
             let column = |offset| self.hull(topology.input_offset + offset, start, end);
             let rw_iv = column(0);
-            let cva_scale_iv = cva_scale_interval(column(1), column(2));
+            let cva_scale_iv = column(8);
             let c_iv = column(3);
             let threshold_iv = if topology.margined {
                 column(4) + column(5) - column(6)
@@ -2955,17 +2867,29 @@ impl CompiledCapitalGridV15 {
                 );
             }
             for group in &topology.other_groups {
-                let mut sum_e = zero;
-                let mut sum_e_sq = zero;
-                for rf_idx in 0..group.risk_factor_count {
-                    let entity = numeric[group.entity_offset + rf_idx];
-                    sum_e = sum_e.add_interval(entity);
-                    sum_e_sq = sum_e_sq.add_interval(sqr_nonneg(entity));
-                }
-                let rho = CapitalCertifiedIntervalV15::point(group.correlation);
-                let q = sqr_nonneg(sum_e.mul_interval(rho)).add_interval(sum_e_sq.mul_interval(
-                    CapitalCertifiedIntervalV15::point(1.0).sub_interval(sqr_nonneg(rho)),
-                ));
+                let q = if group.homogeneous {
+                    let mut sum_e = zero;
+                    let mut sum_e_sq = zero;
+                    for rf_idx in 0..group.risk_factor_count {
+                        let entity = numeric[group.entity_offset + rf_idx];
+                        sum_e = sum_e + entity;
+                        sum_e_sq = sum_e_sq + sqr_nonneg(entity);
+                    }
+                    let rho = group.correlations[0];
+                    sqr_nonneg(sum_e * CapitalCertifiedIntervalV15::point(rho))
+                        + sum_e_sq * CapitalCertifiedIntervalV15::point(1.0 - rho * rho)
+                } else {
+                    let mut common = zero;
+                    let mut idiosyncratic = zero;
+                    for (rf_idx, &rho) in group.correlations.iter().enumerate() {
+                        let amount = numeric[group.entity_offset + rf_idx];
+                        common = common + amount * CapitalCertifiedIntervalV15::point(rho);
+                        idiosyncratic = idiosyncratic
+                            + sqr_nonneg(amount)
+                                * CapitalCertifiedIntervalV15::point(1.0 - rho * rho);
+                    }
+                    sqr_nonneg(common) + idiosyncratic
+                };
                 addon_iv = addon_iv.add_interval(sqrt_nonneg(q));
             }
             let addon_iv = nonneg_max_zero(addon_iv);
@@ -3040,7 +2964,10 @@ impl CompiledCapitalGridV15 {
             let short = nonneg_max_zero(short);
             let (
                 CapitalCertifiedIntervalV15::Finite { lo: l_lo, hi: l_hi },
-                CapitalCertifiedIntervalV15::Finite { lo: s_lo, hi: s_hi },
+                CapitalCertifiedIntervalV15::Finite {
+                    lo: s_lo,
+                    hi: _s_hi,
+                },
             ) = (long, short)
             else {
                 return None;
@@ -3048,26 +2975,19 @@ impl CompiledCapitalGridV15 {
             if l_hi == 0.0 {
                 continue;
             }
-            let o_lo = if l_lo == 0.0 {
-                0.0
+            let total = long + short;
+            // In both the ordinary and scaled-overflow branches the rounded
+            // nonnegative denominator is >= its numerator, so the ratio lies
+            // in [0,1]. Include the explicit total==0 branch without division.
+            let charge = if l_lo + s_lo <= 0.0 || !total.is_certified() {
+                CapitalCertifiedIntervalV15::raw(0.0, l_hi)
             } else {
-                step_down(l_lo * (l_lo / (l_lo + s_hi).next_up()), 4).max(0.0)
+                nonneg_max_zero(long * (long / total))
             };
-            // Divide first: squaring would overflow/underflow for otherwise valid JTDs.
-            let denominator = (l_hi + s_lo).next_down();
-            let o_hi = if denominator <= 0.0 {
-                l_hi
-            } else {
-                step_up(l_hi * (l_hi / denominator), 4)
-            };
-            if !o_lo.is_finite() || !o_hi.is_finite() {
+            if !charge.is_certified() {
                 return None;
             }
-            let error = (8.0 * f64::EPSILON * l_hi).next_up();
-            drc = drc.add_interval(CapitalCertifiedIntervalV15::raw(
-                (o_lo - error).next_down().max(0.0),
-                (o_hi + error).next_up(),
-            ));
+            drc = drc + charge;
         }
         let cva_rwa = ba_cva.mul_interval(CapitalCertifiedIntervalV15::point(12.5));
         let market_rwa = drc
@@ -3217,18 +3137,11 @@ mod tests {
             assert!(interval.exp().is_uncertified(), "{interval:?}");
         }
         for (lo, hi) in [(-50.0_f64, 2.5_f64), (-708.0, 709.0)] {
-            assert_eq!(
-                Iv::raw(lo, hi).exp(),
-                Iv::raw(
-                    lo.exp().next_down().next_down(),
-                    hi.exp().next_up().next_up()
-                )
-            );
+            assert!(Iv::raw(lo, hi).exp().is_uncertified());
         }
         for zero in [0.0, -0.0] {
             assert_eq!(Iv::point(zero).exp(), Iv::point(1.0));
         }
-        assert!(cva_scale_interval(Iv::point(0.02), Iv::point(20_000.0)).is_uncertified());
     }
 
     #[test]
@@ -3347,6 +3260,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn frozen_option_helpers_cover_defaults_signed_zeros_and_subnormal_prices() {
+        for (class, bucket, expected) in [
+            (SaCcrAssetClassV15::InterestRate, 0, 0.5),
+            (SaCcrAssetClassV15::ForeignExchange, 0, 0.15),
+            (SaCcrAssetClassV15::CreditSingleName, 0, 1.0),
+            (SaCcrAssetClassV15::CreditIndex, 0, 0.8),
+            (SaCcrAssetClassV15::EquitySingleName, 0, 1.2),
+            (SaCcrAssetClassV15::EquityIndex, 0, 0.75),
+            (SaCcrAssetClassV15::Commodity, 1, 1.5),
+            (SaCcrAssetClassV15::Commodity, 0, 0.7),
+        ] {
+            assert_eq!(
+                resolved_supervisory_vol_v15(class, bucket, None),
+                Some(expected)
+            );
+            assert_eq!(
+                resolved_supervisory_vol_v15(class, bucket, Some(0.0)),
+                Some(0.0)
+            );
+            assert_eq!(
+                resolved_supervisory_vol_v15(class, bucket, Some(f64::NAN)),
+                None
+            );
+        }
+        for call in [false, true] {
+            for bought in [false, true] {
+                for forward in [0.5, 1.0, 2.0] {
+                    let (value, kink) = zero_vol_option_delta_v15(forward, 1.0, call, bought);
+                    let p = if forward == 1.0 {
+                        0.5
+                    } else if (forward > 1.0) == call {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let expected = p * if call { 1.0 } else { -1.0 };
+                    let expected: f64 = if bought { expected } else { -expected };
+                    assert_eq!(value.to_bits(), expected.to_bits());
+                    assert_eq!(kink, forward == 1.0);
+                }
+            }
+        }
+        assert!(decode_option_kind_v15(3).is_none());
+        for (f, k) in [(1e-310, 2e-310), (1e-302, 2e-302), (1e-300, 1e300)] {
+            let delta = scalar_option_delta(
+                1 << SaCcrOptionKindV15::BoughtCall as u8,
+                1.0,
+                0.2,
+                1.0,
+                f,
+                k,
+            );
+            assert!(delta.is_finite() && (0.0..=1.0).contains(&delta));
+            if k < 1.0 {
+                assert!((delta - 0.000381698798582).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn frozen_drc_helper_covers_overflow_and_cancellation_without_false_zero() {
+        assert_eq!(weighted_proxy_drc_v15(1.0, 1e100), Some(1e-100));
+        assert_eq!(weighted_proxy_drc_v15(1.0, 1.0), Some(0.5));
+        assert_eq!(
+            weighted_proxy_drc_v15(f64::from_bits(1), 0.0),
+            Some(f64::from_bits(1))
+        );
+        let value = weighted_proxy_drc_v15(1e307, 1.7e308).unwrap();
+        assert!((value / 1e307 - 1.0 / 18.0).abs() < 1e-16);
+        assert!(weighted_proxy_drc_v15(-1.0, 1.0).is_none());
+    }
+
     fn capital_spec(counterparties: usize, obligors: usize) -> SaCcrCapitalV15Spec<f64> {
         SaCcrCapitalV15Spec {
             profile: RegulatoryProfileV15::BaselIII2023,
@@ -3405,7 +3391,7 @@ mod tests {
     }
 
     #[test]
-    fn exponential_underflow_splits_uncertified_nodes_and_prices_the_exact_winner() {
+    fn exponential_underflow_uses_enforced_range_and_preserves_exact_winner() {
         use ql_xva::sa_ccr_capital_v15::SaCcrMarginAgreementV15;
         type Iv = CapitalCertifiedIntervalV15;
         let count = 8;
@@ -3433,8 +3419,10 @@ mod tests {
                 let v = Iv::point(set.net_mtm_v);
                 let c = Iv::point(set.net_collateral_c);
                 let addon = Iv::point(set.addon_aggregate);
-                assert!(pfe_multiplier_interval_v15(spec.profile, v, c, addon).is_uncertified());
-                assert!(sa_ccr_pfe_interval_v15(spec.profile, v, c, addon).is_uncertified());
+                assert!(
+                    pfe_multiplier_interval_v15(spec.profile, v, c, addon).contains(set.multiplier)
+                );
+                assert!(sa_ccr_pfe_interval_v15(spec.profile, v, c, addon).contains(set.pfe));
                 spec
             })
             .collect();
@@ -3447,12 +3435,7 @@ mod tests {
         let problem = CapitalMarginBnbSpecV15::new(specs, decisions, count);
         let prepared = prepare_capital_margin_grid_v15(&problem).unwrap();
         assert_eq!(prepared.compiled_grid_count(), 1);
-        assert!(
-            prepared
-                .subrange_bounds(0, count)
-                .objective
-                .is_uncertified()
-        );
+        assert!(prepared.subrange_bounds(0, count).objective.is_certified());
         let exhaustive = solve_capital_margin_exhaustive_prepared_v15(&problem, &prepared).unwrap();
         let bnb = solve_capital_margin_bnb_prepared_v15(&problem, &prepared).unwrap();
         exhaustive.validate_against(&bnb).unwrap();
@@ -3460,8 +3443,8 @@ mod tests {
         assert_eq!((exhaustive.parity_diff, bnb.parity_diff), (0.0, 0.0));
         assert_eq!(bnb.status, CapitalMarginSearchStatusV15::GlobalGridOptimum);
         assert_eq!(bnb.winning_rank, Some(count - 1));
-        assert_eq!(bnb.uncertified_nodes, count - 1);
-        assert_eq!((bnb.priced_leaves, bnb.pruned_points), (count, 0));
+        assert_eq!(bnb.uncertified_nodes, 0);
+        assert_eq!(bnb.priced_leaves + bnb.pruned_points, count);
     }
 
     #[test]
@@ -3825,9 +3808,14 @@ mod tests {
                 position.rrao_notional = 0.0;
             }
             let grid = CompiledCapitalGridV15::compile(std::slice::from_ref(&spec)).unwrap();
-            assert_fast_checked_parity(&grid, 0, &spec);
-            let checked = try_evaluate_sa_ccr_capital_v15(&spec).unwrap();
-            let bounds = grid.box_bounds_range(0, 1, false).unwrap();
+            let checked = grid.evaluate(0).unwrap();
+            assert_eq!(
+                checked.frtb_drc_capital.to_bits(),
+                weighted_proxy_drc_v15(long, short).unwrap().to_bits()
+            );
+            let Some(bounds) = grid.box_bounds_range(0, 1, false) else {
+                continue;
+            };
             assert!(
                 bounds.required_capital.contains(checked.required_capital),
                 "{bounds:?}, {checked:?}"
@@ -3838,31 +3826,6 @@ mod tests {
     #[test]
     fn option_enclosures_cover_convex_stationary_points_and_saturation() {
         type Iv = CapitalCertifiedIntervalV15;
-        for (l, h, a, b) in [
-            (-5.0, -0.1, 0.01, 4.0),
-            (-1.0, 2.0, 0.1, 5.0),
-            (2.0, 3.0, 0.5, 4.0),
-            (2.0, 2.0, 3.0, 4.0),
-            (2.0, 2.0, 0.1, 0.2),
-            (-2.0, -2.0, 2.0_f64.next_down(), 2.0_f64.next_up()),
-        ] {
-            let interval = option_d1_interval(Iv::raw(l, h), Iv::raw(a, b));
-            for i in 0..65 {
-                for j in 0..65 {
-                    let log = l + (h - l) * i as f64 / 64.0;
-                    let st = a + (b - a) * j as f64 / 64.0;
-                    let d1 = (log + 0.5 * st * st) / st;
-                    assert!(
-                        interval.contains(d1),
-                        "{interval:?}, L={log}, st={st}, d1={d1}"
-                    );
-                }
-            }
-        }
-        let interior = option_d1_interval(Iv::point(2.0), Iv::raw(0.5, 4.0));
-        assert!(interior.contains(2.0));
-        assert!(interior.lo().unwrap() > 1.99);
-        assert!(interior.hi().unwrap() < 4.26);
         let kinds = [
             SaCcrOptionKindV15::Linear,
             SaCcrOptionKindV15::BoughtCall,

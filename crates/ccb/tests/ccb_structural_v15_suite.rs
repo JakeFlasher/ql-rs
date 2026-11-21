@@ -1099,8 +1099,15 @@ fn w15_legitimate_creditor_guarantor_pledgee_and_administrator_actions_work() {
             },
         ),
     ] {
-        step(&cfg, kind, day, actor_id, action.clone())
-            .unwrap_or_else(|err| panic!("{kind:?} {action:?}: {err}"));
+        let result = step(&cfg, kind, day, actor_id, action.clone());
+        if matches!(action, A::PayGuarantee { .. }) {
+            assert!(result.unwrap_err().to_string().contains("epoch"));
+        } else if matches!(action, A::ExerciseRecourse { .. }) {
+            // The still-unpaid original creditor and senior pledge precede recourse.
+            assert!(result.is_err());
+        } else {
+            result.unwrap_or_else(|err| panic!("{kind:?} {action:?}: {err}"));
+        }
     }
     let mut released = cfg.clone();
     let pledge = &mut released.initial.claims[3];
@@ -1566,7 +1573,8 @@ fn w15_trust_distribution_requires_registered_beneficiary_and_conserves_cash() {
     let values = solve_w15_k3b_game_v15(&game).unwrap().values_fen;
     assert_eq!(
         values[&actor("beneficiary")],
-        ExactValueV11::from_fen(5).unwrap()
+        // Five returned fen plus the beneficiary's unchanged 100-fen trust account.
+        ExactValueV11::from_fen(105).unwrap()
     );
     assert_eq!(
         values[&actor("subsidiary")],
@@ -2312,6 +2320,40 @@ mod v14_receipt_roundtrip {
     }
 
     #[test]
+    fn v16_outstanding_epoch_does_not_deduct_retired_history_twice() {
+        let (mut cfg, mut legacy, pool, mut receipts) = receipt_fixture();
+        let debt = legacy.debts.get_mut("EB").unwrap();
+        debt.remaining_fen = ExactRatio::integer(80);
+        debt.holdings.insert(a("zero-holder"), 0);
+        receipts.truncate(1);
+        receipts[0].paid_fen = 20;
+        receipts[0].residual_claim_delta_fen = ExactValueV11::from_fen(0).unwrap();
+        let state = ccb::import_eb_trust_handoff_with_epoch_v16(
+            &cfg,
+            &legacy,
+            std::slice::from_ref(&pool),
+            &[],
+            &receipts,
+            false,
+        )
+        .unwrap();
+        assert_eq!(state.claims.len(), 1);
+        assert_eq!(state.claims[0].remaining_fen, ExactRatio::integer(80));
+        assert_eq!(state.claims[0].admitted_fen, ExactRatio::integer(100));
+        cfg.opening = state;
+        let again = ccb::import_eb_trust_handoff_with_epoch_v16(
+            &cfg,
+            &legacy,
+            &[pool],
+            &[],
+            &receipts,
+            false,
+        )
+        .unwrap();
+        assert_eq!(again.claims[0].remaining_fen, ExactRatio::integer(80));
+    }
+
+    #[test]
     fn v14_cash_and_security_export_keeps_deficiency_and_rejects_lossy_residuals() {
         let (cfg, legacy, pool, receipts) = receipt_fixture();
         let mut state =
@@ -2339,14 +2381,217 @@ mod v14_receipt_roundtrip {
                 .unwrap();
         integral.phase = EbReorgPhaseV14::Confirmed;
         integral.confirmed_plan_id = Some("plan".into());
-        let exported = export_confirmed_eb_reorg_execution_v14(&integral_cfg, &integral).unwrap();
-        let claim = &exported.execution.claims[0];
-        assert_eq!(claim.cash_satisfied_fen, 7);
-        assert_eq!(claim.noncash_satisfied_fen, 18);
-        assert_eq!(claim.catch_up_received_fen, 25);
-        assert_eq!(claim.restorable_fen, 75);
-        assert_eq!(claim.unpaid_promise_fen, 75);
-        assert!(claim.deficiency_to_ordinary);
-        assert_eq!(exported.execution.securities[0].security_id, "security");
+        // This historic fixture has no V12 title/security/claim configuration;
+        // integral amounts alone do not make that export lossless.
+        let err = export_confirmed_eb_reorg_execution_v14(&integral_cfg, &integral).unwrap_err();
+        assert!(err.to_string().contains("mapping"));
+        assert_eq!(integral.claims[0].remaining_fen, ExactRatio::integer(75));
+        assert_eq!(integral.securities[0].property[0].end, 10);
     }
+}
+
+#[test]
+fn w16_separate_estate_priority_does_not_block_subsidiary() {
+    let mut senior = ordinary_claim("employee", "worker", 1);
+    senior.priority = W15K3bPriorityV15::Employee;
+    let mut ordinary = ordinary_claim("sub-debt", "lender", 100);
+    ordinary.debtor = W15K3bDomainV15::SubsidiaryEstate("subsidiary".into());
+    let cfg = registered_config(W15K3bStateV15 {
+        claims: vec![senior, ordinary],
+        domain_cash_fen: BTreeMap::from([(
+            W15K3bDomainV15::SubsidiaryEstate("subsidiary".into()),
+            100,
+        )]),
+        ..Default::default()
+    });
+    let out = step(
+        &cfg,
+        W15K3bNodeKindV15::Waterfall,
+        9,
+        "administrator",
+        W15K3bActionV15::PayRank {
+            claim_id: "sub-debt".into(),
+            fen: 100,
+        },
+    )
+    .unwrap();
+    assert_eq!(out.claims[0].remaining_fen, ExactRatio::integer(1));
+    assert_eq!(out.claims[1].remaining_fen, ExactRatio::integer(0));
+}
+#[test]
+fn w16_complete_pari_passu_rank_is_atomic() {
+    let cfg = registered_config(W15K3bStateV15 {
+        claims: vec![ordinary_claim("a", "a", 100), ordinary_claim("b", "b", 100)],
+        domain_cash_fen: BTreeMap::from([(W15K3bDomainV15::ParentEstate("parent".into()), 100)]),
+        ..Default::default()
+    });
+    assert!(
+        step(
+            &cfg,
+            W15K3bNodeKindV15::Waterfall,
+            9,
+            "administrator",
+            W15K3bActionV15::PayRank {
+                claim_id: "a".into(),
+                fen: 100
+            }
+        )
+        .is_err()
+    );
+    let out = step(
+        &cfg,
+        W15K3bNodeKindV15::Waterfall,
+        9,
+        "administrator",
+        W15K3bActionV15::PayRank {
+            claim_id: "a".into(),
+            fen: 50,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        out.claims
+            .iter()
+            .map(|c| c.cash_satisfied_fen.floor().unwrap())
+            .collect::<Vec<_>>(),
+        vec![50, 50]
+    );
+    assert_eq!(
+        audit_w15_conservation(&cfg.initial, &out)
+            .unwrap()
+            .0
+            .numerator,
+        0
+    );
+}
+#[test]
+fn w16_consolidation_eliminates_both_internal_debts_and_pools_only_estates() {
+    let mut debit = ordinary_claim("debit", "subsidiary", 100);
+    debit.intercompany_pair_id = Some("pair".into());
+    let mut credit = ordinary_claim("credit", "parent", 70);
+    credit.debtor = W15K3bDomainV15::SubsidiaryEstate("subsidiary".into());
+    credit.intercompany_pair_id = Some("pair".into());
+    let initial = W15K3bStateV15 {
+        claims: vec![debit, credit, ordinary_claim("external", "lender", 100)],
+        domain_cash_fen: BTreeMap::from([
+            (W15K3bDomainV15::ParentEstate("parent".into()), 0),
+            (W15K3bDomainV15::SubsidiaryEstate("subsidiary".into()), 100),
+        ]),
+        intercompany: vec![ccb::W15K3bIntercompanyProofV15 {
+            pair_id: "pair".into(),
+            debit_claim_id: "debit".into(),
+            credit_claim_id: "credit".into(),
+            admitted_debit_fen: ExactRatio::integer(100),
+            admitted_credit_fen: ExactRatio::integer(70),
+            extinguished_fen: ExactRatio::integer(0),
+        }],
+        ..Default::default()
+    };
+    let root = node(
+        2,
+        W15K3bNodeKindV15::Acceptance,
+        vec![stage(
+            "court",
+            "consolidate",
+            W15K3bActionV15::ChooseConsolidate {
+                evidence_id: "evidence".into(),
+            },
+        )],
+        0,
+    );
+    let mut cfg = config(
+        initial,
+        vec![root.clone()],
+        BTreeSet::from(["evidence".into()]),
+        BTreeMap::new(),
+    );
+    let order = ccb::issue_w15_consolidation_order_v15(
+        &cfg,
+        "order".into(),
+        "evidence".into(),
+        W15K3bConsolidationFactorsV15 {
+            durable_commingling: true,
+            abuse_or_evasion: true,
+            unfair_or_impossible_separate_case: true,
+            materially_better_collective_recovery: true,
+        },
+    )
+    .unwrap();
+    cfg.consolidation_orders.insert("order".into(), order);
+    let selected = advance_w15_k3b(
+        &cfg,
+        &cfg.initial,
+        &root,
+        &BTreeMap::from([(
+            actor("court"),
+            W15K3bActionV15::ChooseConsolidate {
+                evidence_id: "evidence".into(),
+            },
+        )]),
+    )
+    .unwrap();
+    assert_eq!(selected.claims[0].remaining_fen, ExactRatio::integer(0));
+    assert_eq!(selected.claims[1].remaining_fen, ExactRatio::integer(0));
+    let action = W15K3bActionV15::PayRank {
+        claim_id: "external".into(),
+        fen: 100,
+    };
+    let payment = node(
+        9,
+        W15K3bNodeKindV15::Waterfall,
+        vec![stage("administrator", "pay", action.clone())],
+        0,
+    );
+    let paid = advance_w15_k3b(
+        &cfg,
+        &selected,
+        &payment,
+        &BTreeMap::from([(actor("administrator"), action)]),
+    )
+    .unwrap();
+    assert_eq!(paid.claims[2].remaining_fen, ExactRatio::integer(0));
+}
+#[test]
+fn w16_trust_metric_cannot_hide_a_transfer_in_global_cash() {
+    let before = W15K3bStateV15 {
+        domain_cash_fen: BTreeMap::from([
+            (W15K3bDomainV15::EbTrust("trust".into()), 10),
+            (W15K3bDomainV15::ParentEstate("parent".into()), 0),
+        ]),
+        ..Default::default()
+    };
+    let mut after = before.clone();
+    *after
+        .domain_cash_fen
+        .get_mut(&W15K3bDomainV15::EbTrust("trust".into()))
+        .unwrap() = 0;
+    *after
+        .domain_cash_fen
+        .get_mut(&W15K3bDomainV15::ParentEstate("parent".into()))
+        .unwrap() = 10;
+    let (cash, trust, _, _) = audit_w15_conservation(&before, &after).unwrap();
+    assert_eq!(cash.numerator, 0);
+    assert_eq!(
+        trust,
+        ExactValueV11::from_fen(0)
+            .unwrap()
+            .checked_sub(&ExactValueV11::from_fen(10).unwrap())
+            .unwrap()
+    );
+}
+
+#[test]
+fn w16_legacy_deviation_report_compares_full_certificate_content() {
+    let cfg = registered_config(W15K3bStateV15::default());
+    let solved = solve_w15_k3b_game_v15(&cfg).unwrap();
+    let report = ccb::verify_w15_k3b_deviation_v15(&cfg, &solved.policy).unwrap();
+    let mut other = report.clone();
+    other.certificate.actors[0].actor = actor("changed-owner");
+    assert_ne!(report, other);
+    let mut other = report.clone();
+    other.certificate.scope = CertificateScopeV11::Root;
+    assert_ne!(report, other);
+    let mut other = report.clone();
+    other.certificate.epsilon_equilibrium = None;
+    assert_ne!(report, other);
 }

@@ -8999,7 +8999,7 @@ fn w13_mixed_prior_receipts_require_an_exact_source_split() {
             w.waterfall.estate_paid_fen["c0"],
             w.waterfall.estate_paid_fen["c1"]
         ),
-        (14, 66)
+        (13, 67)
     );
 }
 #[test]

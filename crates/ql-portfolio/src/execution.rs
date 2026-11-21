@@ -148,6 +148,7 @@ pub struct EngleRussellAcdTradeDurationReport<T: Real = f64> {
     pub wacd_instantaneous_hazard_rate: T,
     pub duration_adjusted_price_impact_bps: T,
 }
+#[inline]
 pub fn evaluate_engle_russell_acd_trade_duration_and_hazard<T: Real>(
     s: &EngleRussellAcdTradeDurationSpec<T>,
 ) -> EngleRussellAcdTradeDurationReport<T> {
@@ -254,49 +255,9 @@ pub fn solve_bouchaud_webster_square_root_and_propagator_execution<T: Real>(
                     * T::from_f64((i.min(j) + 1).min(n - i.max(j)) as f64);
         }
     }
-    let mut aug = vec![T::zero(); n * (n + 1)];
-    for i in 0..n {
-        for j in 0..n {
-            aug[i * (n + 1) + j] = k[i * n + j];
-        }
-        aug[i * (n + 1) + n] = T::one();
-    }
-    for i in 0..n {
-        let mut p = i;
-        for r in i + 1..n {
-            if aug[r * (n + 1) + i].abs().val() > aug[p * (n + 1) + i].abs().val() {
-                p = r;
-            }
-        }
-        if i != p {
-            for j in 0..=n {
-                aug.swap(i * (n + 1) + j, p * (n + 1) + j);
-            }
-        }
-        let pivot = aug[i * (n + 1) + i];
-        let d = if pivot.abs().val() < 1e-12 {
-            if pivot.val() < 0.0 {
-                T::from_f64(-1e-12)
-            } else {
-                T::from_f64(1e-12)
-            }
-        } else {
-            pivot
-        };
-        for j in i..=n {
-            aug[i * (n + 1) + j] /= d;
-        }
-        for r in 0..n {
-            if r != i {
-                let f = aug[r * (n + 1) + i];
-                for j in i..=n {
-                    let pivot_value = aug[i * (n + 1) + j];
-                    aug[r * (n + 1) + j] -= f * pivot_value;
-                }
-            }
-        }
-    }
-    let mut q: Vec<T> = (0..n).map(|i| aug[i * (n + 1) + n]).collect();
+    let rows: Vec<Vec<T>> = k.chunks(n).map(|row| row.to_vec()).collect();
+    let mut q = crate::allocation::checked_dense_solve(&rows, &vec![T::one(); n])
+        .unwrap_or_else(|_| vec![T::one(); n]);
     let sum = q.iter().copied().fold(T::zero(), |a, v| a + v);
     for x in &mut q {
         *x *= s.metaorder_size_q / sum;
@@ -312,17 +273,216 @@ pub fn solve_bouchaud_webster_square_root_and_propagator_execution<T: Real>(
     for value in k.iter().take(n * n) {
         twcost += tw * *value * tw;
     }
+    if cost.val() > twcost.val() {
+        q.fill(tw);
+        cost = twcost;
+    }
     BouchaudWebsterPropagatorImpactReport {
         square_root_peak_impact: peak,
         twap_average_execution_impact: peak / (T::from_f64(2.0) - b),
         post_trade_impact_at_2t: peak * ratio,
         post_trade_decay_ratio_at_2t: ratio,
         optimal_u_shaped_trades: q,
-        optimal_propagator_cost: cost.min_val(twcost),
+        optimal_propagator_cost: cost,
         twap_propagator_cost: twcost,
         propagator_cost_savings_vs_twap: (twcost - cost).max_val(T::zero()),
         gatheral_no_arbitrage_satisfied: b.val() > 0.0 && b.val() < 1.0,
     }
+}
+
+/// Checked Hessian convention: cost = 0.5 q'Kq (including every off-diagonal).
+pub fn try_solve_bouchaud_webster_execution_v16<T: Real>(
+    s: &BouchaudWebsterPropagatorImpactSpec<T>,
+) -> Result<BouchaudWebsterPropagatorImpactReport<T>, &'static str> {
+    let inputs = [
+        s.metaorder_size_q,
+        s.daily_volume_vd,
+        s.daily_volatility_sigma,
+        s.y_prefactor,
+        s.propagator_exponent_beta,
+        s.propagator_scale_g0,
+        s.regularization_tau0,
+        s.temporary_impact_eta,
+        s.risk_aversion_lambda,
+        s.horizon,
+    ];
+    if inputs.iter().any(|x| !x.all_lanes_finite())
+        || s.num_slices < 2
+        || s.metaorder_size_q.val() < 0.0
+        || s.daily_volume_vd.val() <= 0.0
+        || s.horizon.val() <= 0.0
+        || s.regularization_tau0.val() <= 0.0
+        || !(0.0..1.0).contains(&s.propagator_exponent_beta.val())
+        || [
+            s.daily_volatility_sigma,
+            s.y_prefactor,
+            s.propagator_scale_g0,
+            s.temporary_impact_eta,
+            s.risk_aversion_lambda,
+        ]
+        .iter()
+        .any(|x| x.val() < 0.0)
+    {
+        return Err("invalid propagator input");
+    }
+    let n = s.num_slices;
+    let dt = s.horizon / n as f64;
+    let rows: Vec<Vec<T>> = (0..n)
+        .map(|i| {
+            (0..n)
+                .map(|j| {
+                    s.propagator_scale_g0
+                        * (T::from_f64(i.abs_diff(j) as f64) * dt + s.regularization_tau0)
+                            .pow(-s.propagator_exponent_beta)
+                        + if i == j {
+                            s.temporary_impact_eta * 2.0
+                        } else {
+                            T::zero()
+                        }
+                        + s.risk_aversion_lambda * dt * ((i.min(j) + 1).min(n - i.max(j)) as f64)
+                })
+                .collect()
+        })
+        .collect();
+    let q = crate::allocation::checked_dense_solve(&rows, &vec![T::one(); n])?;
+    let sum = q.iter().copied().fold(T::zero(), |a, b| a + b);
+    if !sum.all_lanes_finite() || sum.val() <= 0.0 {
+        return Err("invalid propagator normalization");
+    }
+    let mut report = solve_bouchaud_webster_square_root_and_propagator_execution(s);
+    if report
+        .optimal_u_shaped_trades
+        .iter()
+        .zip(&q)
+        .any(|(actual, raw)| {
+            actual.val().to_bits() != (*raw * (s.metaorder_size_q / sum)).val().to_bits()
+        })
+    {
+        return Err("propagator optimum required a numerical TWAP fallback");
+    }
+
+    report.optimal_propagator_cost *= T::from_f64(0.5);
+    report.twap_propagator_cost *= T::from_f64(0.5);
+    report.propagator_cost_savings_vs_twap *= T::from_f64(0.5);
+    if [
+        report.square_root_peak_impact,
+        report.twap_average_execution_impact,
+        report.post_trade_impact_at_2t,
+        report.post_trade_decay_ratio_at_2t,
+        report.optimal_propagator_cost,
+        report.twap_propagator_cost,
+        report.propagator_cost_savings_vs_twap,
+    ]
+    .iter()
+    .chain(&report.optimal_u_shaped_trades)
+    .any(|x| !x.all_lanes_finite())
+    {
+        return Err("non-finite propagator output");
+    }
+    Ok(report)
+}
+
+// Stirling expansion after recurrence to x >= 16. The omitted B16 term
+// is below 2e-19 there; all recurrence/series arithmetic retains AD lanes.
+fn log_gamma_positive_v16<T: Real>(mut x: T) -> T {
+    let mut correction = T::zero();
+    while x.val() < 16.0 {
+        correction -= x.ln();
+        x += T::one();
+    }
+    let inv = T::one() / x;
+    let z = inv * inv;
+    let series = inv
+        * (T::from_f64(1.0 / 12.0)
+            + z * (T::from_f64(-1.0 / 360.0)
+                + z * (T::from_f64(1.0 / 1260.0)
+                    + z * (T::from_f64(-1.0 / 1680.0)
+                        + z * (T::from_f64(1.0 / 1188.0)
+                            + z * (T::from_f64(-691.0 / 360360.0)
+                                + z * T::from_f64(1.0 / 156.0)))))));
+    correction + (x - 0.5) * x.ln() - x + 0.5 * std::f64::consts::TAU.ln() + series
+}
+
+/// Checked Weibull ACD; the legacy evaluator retains its local Gamma approximation.
+#[inline]
+pub fn try_evaluate_engle_russell_acd_v16<T: Real>(
+    s: &EngleRussellAcdTradeDurationSpec<T>,
+) -> Result<EngleRussellAcdTradeDurationReport<T>, &'static str> {
+    let values = [
+        s.omega,
+        s.alpha,
+        s.beta,
+        s.weibull_shape_gamma,
+        s.initial_expected_duration,
+        s.elapsed_time_since_last_trade,
+        s.base_price_impact_bps,
+        s.duration_impact_elasticity,
+    ];
+    if values
+        .iter()
+        .chain(&s.inter_trade_durations)
+        .any(|x| !x.all_lanes_finite())
+        || [
+            s.omega,
+            s.weibull_shape_gamma,
+            s.initial_expected_duration,
+            s.elapsed_time_since_last_trade,
+        ]
+        .iter()
+        .any(|x| x.val() <= 0.0)
+        || s.inter_trade_durations.iter().any(|x| x.val() <= 0.0)
+        || s.alpha.val() < 0.0
+        || s.beta.val() < 0.0
+        || (s.alpha + s.beta).val() >= 1.0
+        || s.base_price_impact_bps.val() < 0.0
+    {
+        return Err("invalid ACD input");
+    }
+    let mut report = evaluate_engle_russell_acd_trade_duration_and_hazard(s);
+    let mut prev = s.initial_expected_duration;
+    report.eacd_log_likelihood = T::zero();
+    for (i, &x) in s.inter_trade_durations.iter().enumerate() {
+        let p = s.omega
+            + s.alpha
+                * if i == 0 {
+                    s.initial_expected_duration
+                } else {
+                    s.inter_trade_durations[i - 1]
+                }
+            + s.beta * prev;
+        report.conditional_durations_psi[i] = p;
+        report.standardized_durations[i] = x / p;
+        report.eacd_log_likelihood += -p.ln() - x / p;
+        prev = p;
+    }
+    let next = s.omega
+        + s.alpha
+            * s.inter_trade_durations
+                .last()
+                .copied()
+                .unwrap_or(s.initial_expected_duration)
+        + s.beta * prev;
+    let g = s.weibull_shape_gamma;
+    let log_phi = next.ln() - log_gamma_positive_v16(T::one() + T::one() / g);
+    report.next_expected_duration_psi_n1 = next;
+    report.unconditional_mean_duration = s.omega / (T::one() - s.alpha - s.beta);
+    report.wacd_instantaneous_hazard_rate = (g.ln() - log_phi
+        + (g - T::one()) * (s.elapsed_time_since_last_trade.ln() - log_phi))
+        .exp();
+    report.duration_adjusted_price_impact_bps = s.base_price_impact_bps
+        * (next / s.elapsed_time_since_last_trade).pow(s.duration_impact_elasticity);
+    if [
+        report.wacd_instantaneous_hazard_rate,
+        report.unconditional_mean_duration,
+        report.eacd_log_likelihood,
+        report.duration_adjusted_price_impact_bps,
+    ]
+    .iter()
+    .any(|x| !x.all_lanes_finite())
+    {
+        return Err("non-finite ACD output");
+    }
+    Ok(report)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -1266,6 +1426,7 @@ pub struct OharaEkopKyleMicrostructureReport<T: Real = f64> {
     pub etf_arbitrage_band_bps: T,
     pub etf_net_arb_profit_bps: T,
 }
+#[inline]
 pub fn evaluate_ohara_ekop_kyle_microstructure_and_etf_band<T: Real>(
     s: &OharaEkopKyleMicrostructureSpec<T>,
 ) -> OharaEkopKyleMicrostructureReport<T> {
@@ -1334,6 +1495,7 @@ pub struct HasbrouckDsswPriceDiscoveryReport<T: Real = f64> {
     pub dssw_equilibrium_price: T,
     pub dssw_noise_trader_risk_discount: T,
 }
+#[inline]
 pub fn evaluate_hasbrouck_information_share_and_dssw_limits_to_arb<T: Real>(
     s: &HasbrouckDsswPriceDiscoverySpec<T>,
 ) -> HasbrouckDsswPriceDiscoveryReport<T> {
@@ -1405,6 +1567,7 @@ pub struct MitchellPedersenKratzDarkPoolSpiralReport<T: Real = f64> {
     pub total_spiral_adjusted_shortfall: T,
 }
 
+#[inline]
 pub fn evaluate_mitchell_pedersen_slow_capital_and_kratz_dark_pool<T: Real>(
     s: &MitchellPedersenKratzDarkPoolSpiralSpec<T>,
 ) -> MitchellPedersenKratzDarkPoolSpiralReport<T> {
@@ -1565,6 +1728,7 @@ pub struct CarteaJaimungalLobMarketMakingReport<T: Real = f64> {
     pub expected_instantaneous_spread_capture: T,
 }
 
+#[inline]
 pub fn evaluate_cartea_jaimungal_lob_market_making<T: Real>(
     spec: &CarteaJaimungalLobMarketMakingSpec<T>,
 ) -> CarteaJaimungalLobMarketMakingReport<T> {
@@ -1632,6 +1796,7 @@ pub struct CampbellLoMackinlayVrPresentValueReport<T: Real = f64> {
     pub cashflow_news_multiplier: T,
 }
 
+#[inline]
 pub fn evaluate_campbell_lo_mackinlay_vr_and_campbell_shiller<T: Real>(
     spec: &CampbellLoMackinlayVrPresentValueSpec<T>,
 ) -> CampbellLoMackinlayVrPresentValueReport<T> {
@@ -1716,6 +1881,7 @@ pub struct RoncalliSpinuErcRiskParityReport<T: Real = f64> {
     pub spinu_convex_objective_val: T,
 }
 
+#[inline]
 pub fn evaluate_roncalli_spinu_erc_risk_parity<T: Real>(
     spec: &RoncalliSpinuErcRiskParitySpec<T>,
 ) -> RoncalliSpinuErcRiskParityReport<T> {
@@ -1824,6 +1990,7 @@ pub struct IlmanenCarryRolldownVmcFactorReport<T: Real = f64> {
     pub style_diversification_sharpe_gain: T,
 }
 
+#[inline]
 pub fn evaluate_ilmanen_carry_rolldown_and_vmc_factors<T: Real>(
     spec: &IlmanenCarryRolldownVmcFactorSpec<T>,
 ) -> IlmanenCarryRolldownVmcFactorReport<T> {
@@ -1915,6 +2082,7 @@ fn evaluate_meucci_black_litterman_woodbury_equivalence_inv3<T: Real>(
     inv
 }
 
+#[inline]
 pub fn evaluate_meucci_black_litterman_woodbury_equivalence<T: Real>(
     spec: &MeucciBlackLittermanWoodburySpec<T>,
 ) -> MeucciBlackLittermanWoodburyReport<T> {
@@ -2033,6 +2201,7 @@ fn evaluate_meucci_black_litterman_woodbury_equivalence_sinh_r<T: Real>(z: T) ->
     T::from_f64(0.5) * (z.exp() - (-z).exp())
 }
 
+#[inline]
 pub fn evaluate_gueant_almgren_chriss_hyperbolic_liquidation<T: Real>(
     spec: &GueantAlmgrenChrissHyperbolicSpec<T>,
 ) -> GueantAlmgrenChrissHyperbolicReport<T> {
@@ -2104,6 +2273,7 @@ pub struct LedoitWolfConstantCorrelationReport<T: Real = f64> {
     pub equal_weight_shrunk_variance: T,
 }
 
+#[inline]
 pub fn evaluate_ledoit_wolf_constant_correlation_shrinkage<T: Real>(
     spec: &LedoitWolfConstantCorrelationSpec<T>,
 ) -> LedoitWolfConstantCorrelationReport<T> {
@@ -2176,6 +2346,7 @@ pub struct AlmgrenChrissCaraExecutionReport<T: Real = f64> {
     pub cara_certainty_equivalent_cost: T,
 }
 
+#[inline]
 pub fn evaluate_almgren_chriss_cara_optimal_execution<T: Real>(
     spec: &AlmgrenChrissCaraExecutionSpec<T>,
 ) -> AlmgrenChrissCaraExecutionReport<T> {
@@ -2269,6 +2440,7 @@ fn evaluate_jagannathan_ma_no_short_sale_shrinkage_solve_gmv_3x3<T: Real>(
     [z0 / denom, z1 / denom, z2 / denom]
 }
 
+#[inline]
 pub fn evaluate_jagannathan_ma_no_short_sale_shrinkage<T: Real>(
     spec: &JagannathanMaCovarianceShrinkageSpec<T>,
 ) -> JagannathanMaCovarianceShrinkageReport<T> {
@@ -2392,6 +2564,7 @@ pub struct ObizhaevaWangTransientLobExecutionReport<T: Real = f64> {
     pub risk_adjusted_total_cost: T,
 }
 
+#[inline]
 pub fn evaluate_obizhaeva_wang_transient_lob_execution<T: Real>(
     spec: &ObizhaevaWangTransientLobExecutionSpec<T>,
 ) -> ObizhaevaWangTransientLobExecutionReport<T> {
@@ -2464,6 +2637,7 @@ pub struct BouchaudGatheralSquareRootImpactReport<T: Real = f64> {
     pub permanent_to_peak_retention_ratio: T,
 }
 
+#[inline]
 pub fn evaluate_bouchaud_gatheral_square_root_metaorder_impact<T: Real>(
     spec: &BouchaudGatheralSquareRootImpactSpec<T>,
 ) -> BouchaudGatheralSquareRootImpactReport<T> {
@@ -2532,6 +2706,7 @@ pub struct HoldenSubrahmanyamMultiInsiderKyleReport<T: Real = f64> {
     pub aggregate_insider_expected_profit: T,
 }
 
+#[inline]
 pub fn evaluate_holden_subrahmanyam_multi_insider_kyle_equilibrium<T: Real>(
     spec: &HoldenSubrahmanyamMultiInsiderKyleSpec<T>,
 ) -> HoldenSubrahmanyamMultiInsiderKyleReport<T> {
@@ -2594,6 +2769,7 @@ pub struct GarleanuPedersenAimPortfolioReport<T: Real = f64> {
     pub optimal_trade_increment_dx: T,
 }
 
+#[inline]
 pub fn evaluate_garleanu_pedersen_dynamic_aim_portfolio_execution<T: Real>(
     spec: &GarleanuPedersenAimPortfolioSpec<T>,
 ) -> GarleanuPedersenAimPortfolioReport<T> {
@@ -2674,6 +2850,7 @@ pub struct AlfonsiFruthSchiedExecutionAnalytics<T: Real> {
 /// Evaluates the Alfonsi–Fruth–Schied (2010, Theorem 2.1) U-shaped double-bucket optimal
 /// execution schedule under exponential LOB resilience $G(\tau) = \eta e^{-\rho \tau}$ and
 /// compares its cost against uniform TWAP.
+#[inline]
 pub fn evaluate_alfonsi_fruth_schied_bucket_transient_impact_execution<T: Real>(
     spec: &AlfonsiFruthSchiedExecutionSpec<T>,
 ) -> AlfonsiFruthSchiedExecutionAnalytics<T> {
@@ -2768,6 +2945,7 @@ pub struct KyleMultiPeriodEquilibriumAnalytics<T: Real> {
 
 /// Evaluates the exact closed-form two-period Kyle (1985, Theorem 2) sequential auction
 /// equilibrium via the cubic/quadratic Riccati ratio $k = \lambda_1 / \lambda_2$.
+#[inline]
 pub fn evaluate_kyle_multi_period_insider_market_depth_equilibrium<T: Real>(
     spec: &KyleMultiPeriodEquilibriumSpec<T>,
 ) -> KyleMultiPeriodEquilibriumAnalytics<T> {
@@ -2849,6 +3027,7 @@ pub struct ObizhaevaWangImpulseExecutionAnalytics<T: Real> {
 
 /// Evaluates the Obizhaeva & Wang (2013, Proposition 1, Eqs. 21–25) endpoint block impulses,
 /// continuous interior trading rate, LOB impact cost, and inventory-risk-adjusted cost.
+#[inline]
 pub fn evaluate_obizhaeva_wang_transient_resilience_impulse_block_execution<T: Real>(
     spec: &ObizhaevaWangImpulseExecutionSpec<T>,
 ) -> ObizhaevaWangImpulseExecutionAnalytics<T> {
@@ -2920,6 +3099,7 @@ pub struct CarteaJaimungalOrderFlowLiquidationAnalytics<T: Real> {
 /// Evaluates the Cartea, Jaimungal & Penalva (2015, §6.5, Eqs. 6.32–6.39) HJB optimal
 /// liquidation control with exponential order-flow imbalance alpha $\mathbb{E}_t[\mu_s] = \mu_t e^{-\kappa_\mu(s-t)}$:
 /// $$\nu_0^* = \gamma \frac{\zeta e^{\gamma T} + e^{-\gamma T}}{\zeta e^{\gamma T} - e^{-\gamma T}} q_0 - \frac{I_\alpha(0, T)}{2 k_{\text{temp}}}\mu_0, \qquad \zeta = \frac{a_{\text{term}} + \sqrt{k_{\text{temp}}\phi_{\text{inv}}}}{a_{\text{term}} - \sqrt{k_{\text{temp}}\phi_{\text{inv}}}}.$$
+#[inline]
 pub fn evaluate_cartea_jaimungal_order_flow_alpha_optimal_liquidation<T: Real>(
     spec: &CarteaJaimungalOrderFlowLiquidationSpec<T>,
 ) -> CarteaJaimungalOrderFlowLiquidationAnalytics<T> {
@@ -2994,6 +3174,7 @@ pub struct GueantLehalleTapiaMarketMakingAnalytics<T: Real> {
 /// Avellaneda & Stoikov (2008) optimal bid and ask half-spreads:
 /// $$\delta^b(q) = \frac{1}{\gamma}\ln\!\left(1 + \frac{\gamma}{\kappa}\right) + \frac{2q + 1}{2}\gamma\sigma^2\tau_{\text{eff}}, \qquad \delta^a(q) = \frac{1}{\gamma}\ln\!\left(1 + \frac{\gamma}{\kappa}\right) - \frac{2q - 1}{2}\gamma\sigma^2\tau_{\text{eff}},$$
 /// where $\tau_{\text{eff}} = \frac{\tau}{1 + \eta_{\text{GLFT}}\tau}$ with $\eta_{\text{GLFT}} = \sqrt{A\gamma\sigma^2 / \kappa}$ incorporates the GLFT asymptotic horizon saturation scale.
+#[inline]
 pub fn evaluate_gueant_lehalle_tapia_inventory_market_making_quotes<T: Real>(
     spec: &GueantLehalleTapiaMarketMakingSpec<T>,
 ) -> GueantLehalleTapiaMarketMakingAnalytics<T> {
@@ -3065,6 +3246,7 @@ pub struct GatheralSchiedSlynkoTransientImpactAnalytics<T: Real> {
 /// integral equation solution for exponential transient impact $G(t - s) = \eta e^{-\rho(t - s)}$,
 /// yielding boundary block impulses $\Delta X_0 = \Delta X_T = \frac{X_0}{2 + \rho T}$, interior
 /// continuous rate $\dot{x}_{\text{int}} = \frac{\rho X_0}{2 + \rho T}$, and total expected execution cost.
+#[inline]
 pub fn evaluate_gatheral_schied_slynko_transient_impact_execution<T: Real>(
     spec: &GatheralSchiedSlynkoTransientImpactSpec<T>,
 ) -> GatheralSchiedSlynkoTransientImpactAnalytics<T> {
@@ -3132,6 +3314,7 @@ pub struct KyleObizhaevaMicrostructureInvarianceAnalytics<T: Real> {
 /// Evaluates the Kyle & Obizhaeva (2016, *Econometrica* 84(4)) market
 /// microstructure invariance scaling laws for bid-ask spread ($(W/I^*)^{-1/3}$)
 /// and linear market impact ($(W/I^*)^{1/3} Q/V$).
+#[inline]
 pub fn evaluate_kyle_obizhaeva_microstructure_invariance_execution<T: Real>(
     spec: &KyleObizhaevaMicrostructureInvarianceSpec<T>,
 ) -> KyleObizhaevaMicrostructureInvarianceAnalytics<T> {
@@ -3289,6 +3472,7 @@ pub struct BiaisFoucaultMoinasFastTradingAnalytics<T: Real> {
 /// in addition to fundamental gains from trade $G_{\text{trade}}$, laissez-faire
 /// equilibrium yields excessive investment ($\alpha_{\text{eq}} > \alpha_{\text{opt}}$),
 /// which is corrected by a Pigouvian tax $\tau_{\text{BFM}}^* = A_{\text{adv}}(1 + \lambda_{\text{dw}}\alpha_{\text{opt}})$.
+#[inline]
 pub fn evaluate_biais_foucault_moinas_equilibrium_fast_trading<T: Real>(
     spec: &BiaisFoucaultMoinasFastTradingSpec<T>,
 ) -> BiaisFoucaultMoinasFastTradingAnalytics<T> {
@@ -3366,6 +3550,7 @@ pub struct MenkveldMultiVenueHftMarketMakingAnalytics<T: Real> {
 /// and **mean-reverting inventory-holding losses** $\mathcal{L}_{\text{inv}}$:
 /// $$\pi_{\text{pos}} = 10^{-4} V_{\text{pass}}\,s_{\text{half,bps}}(1 - \alpha_{\text{adv}}), \qquad \pi_{\text{rebate}} = 10^{-4} V_{\text{pass}}\,r_{\text{maker,bps}},$$
 /// $$\mathcal{L}_{\text{inv}} = \frac{\sigma_{\text{intra}}^2 I_{\text{rms}}^2}{2\kappa_{\text{inv}}}, \qquad \Pi_{\text{HFT}} = \pi_{\text{pos}} + \pi_{\text{rebate}} - \mathcal{L}_{\text{inv}}.$$
+#[inline]
 pub fn evaluate_menkveld_multi_venue_hft_market_making<T: Real>(
     spec: &MenkveldMultiVenueHftMarketMakingSpec<T>,
 ) -> MenkveldMultiVenueHftMarketMakingAnalytics<T> {
@@ -3436,6 +3621,7 @@ pub struct BackBaruchGlostenMilgromKyleAnalytics<T: Real> {
 /// equivalence between the sequential Glosten–Milgrom specialist market with
 /// Poisson noise-trade intensity $\beta_{\text{noise}}$ and the continuous-time
 /// Kyle auction as order size $\Delta q \to 0$.
+#[inline]
 pub fn evaluate_back_baruch_glosten_milgrom_kyle_equivalence<T: Real>(
     spec: &BackBaruchGlostenMilgromKyleSpec<T>,
 ) -> BackBaruchGlostenMilgromKyleAnalytics<T> {
@@ -3724,6 +3910,7 @@ pub struct BrunnermeierPedersenPredatoryTradingExecutionReport<T: Real> {
 }
 
 /// Evaluates Brunnermeier & Pedersen (2005) strategic predatory trading and price overshooting.
+#[inline]
 pub fn evaluate_brunnermeier_pedersen_predatory_trading_execution<T: Real>(
     cfg: &BrunnermeierPedersenPredatoryTradingExecutionConfig<T>,
 ) -> BrunnermeierPedersenPredatoryTradingExecutionReport<T> {
@@ -3820,6 +4007,7 @@ pub struct FoucaultHombertRosuNewsSpeedReport<T: Real> {
 /// Evaluates the Foucault, Hombert & Roşu (2016) dynamic Kyle model comparing a
 /// fast speculator who trades on advance public news announcements and private
 /// fundamental forecasts against a slow speculator benchmark.
+#[inline]
 pub fn evaluate_foucault_hombert_rosu_news_speed_execution<T: Real>(
     cfg: &FoucaultHombertRosuNewsSpeedConfig<T>,
 ) -> FoucaultHombertRosuNewsSpeedReport<T> {
@@ -3887,6 +4075,7 @@ pub struct ContKukanovStoikovOrderFlowImbalanceReport<T: Real> {
 ///
 /// Reference: Cont, R., Kukanov, A. & Stoikov, S. (2014), *"The Price Impact of Order Book Events"*,
 /// *Journal of Financial Econometrics* 12(1), 47–88.
+#[inline]
 pub fn evaluate_cont_kukanov_stoikov_limit_order_book_impact<T: Real>(
     cfg: &ContKukanovStoikovOrderFlowImbalanceConfig<T>,
 ) -> ContKukanovStoikovOrderFlowImbalanceReport<T> {
@@ -3958,6 +4147,7 @@ pub struct HendershottJonesMenkveldAlgoLiquidityReport<T: Real> {
 ///
 /// Reference: Hendershott, T., Jones, C. M. & Menkveld, A. J. (2011), *"Does Algorithmic Trading
 /// Improve Liquidity?"*, *Journal of Finance* 66(1), 1–33.
+#[inline]
 pub fn evaluate_hendershott_jones_menkveld_algo_liquidity_spread<T: Real>(
     cfg: &HendershottJonesMenkveldAlgoLiquidityConfig<T>,
 ) -> HendershottJonesMenkveldAlgoLiquidityReport<T> {
@@ -4921,6 +5111,7 @@ pub struct HubermanStanzlNoManipulationMetrics<S: Real> {
 }
 
 /// Evaluates the Huberman & Stanzl (2004) no-price-manipulation linear impact execution model.
+#[inline]
 pub fn evaluate_huberman_stanzl_no_price_manipulation_impact<S: Real>(
     spec: &HubermanStanzlNoManipulationSpec<S>,
 ) -> HubermanStanzlNoManipulationMetrics<S> {
@@ -4986,6 +5177,7 @@ pub struct MadhavanSmidtInventoryQuoteMetrics<S: Real> {
 }
 
 /// Evaluates the Madhavan & Smidt (1993) specialist inventory and asymmetric-information quote revision.
+#[inline]
 pub fn evaluate_madhavan_smidt_specialist_inventory_quote_revision<S: Real>(
     spec: &MadhavanSmidtInventoryQuoteSpec<S>,
 ) -> MadhavanSmidtInventoryQuoteMetrics<S> {
@@ -5045,6 +5237,7 @@ pub struct GlostenHarrisSpreadMetrics<S: Real> {
 }
 
 /// Evaluates the Glosten & Harris (1988) permanent vs transitory bid-ask spread decomposition.
+#[inline]
 pub fn evaluate_glosten_harris_asymmetric_spread_decomposition<S: Real>(
     spec: &GlostenHarrisSpreadSpec<S>,
 ) -> GlostenHarrisSpreadMetrics<S> {
@@ -5095,6 +5288,7 @@ pub struct StollDealerInventorySpreadMetrics<S: Real> {
 }
 
 /// Evaluates the Stoll (1978) dealer inventory holding-cost and immediacy spread model.
+#[inline]
 pub fn evaluate_stoll_dealer_inventory_holding_cost_spread<S: Real>(
     spec: &StollDealerInventorySpreadSpec<S>,
 ) -> StollDealerInventorySpreadMetrics<S> {
@@ -5147,6 +5341,7 @@ pub struct MadhavanRichardsonRoomansMetrics<S: Real> {
 }
 
 /// Evaluates the Madhavan, Richardson & Roomans (1997) structural transaction-level spread model.
+#[inline]
 pub fn evaluate_madhavan_richardson_roomans_structural_order_flow_spread<S: Real>(
     spec: &MadhavanRichardsonRoomansSpec<S>,
 ) -> MadhavanRichardsonRoomansMetrics<S> {
@@ -5212,6 +5407,7 @@ pub struct HuangStollThreeWaySpreadMetrics<S> {
 }
 
 /// Evaluates the Huang & Stoll (1997) three-way bid-ask spread decomposition.
+#[inline]
 pub fn evaluate_huang_stoll_three_way_spread_decomposition<S: Real>(
     spec: &HuangStollThreeWaySpreadSpec<S>,
 ) -> HuangStollThreeWaySpreadMetrics<S> {
@@ -5284,6 +5480,7 @@ pub struct SadkaIlliquidityImpactMetrics<S> {
 
 /// Evaluates the Sadka (2006) permanent-variable vs. transitory price-impact
 /// decomposition.
+#[inline]
 pub fn evaluate_sadka_illiquidity_permanent_variable_impact<S: Real>(
     spec: &SadkaIlliquidityImpactSpec<S>,
 ) -> SadkaIlliquidityImpactMetrics<S> {
@@ -5345,6 +5542,7 @@ pub struct FoucaultKadanKandelMakeTakeMetrics<S> {
 
 /// Evaluates the Foucault, Kadan & Kandel (2013) make/take fee liquidity-cycle
 /// intensities and equilibrium trading rate.
+#[inline]
 pub fn evaluate_foucault_kadan_kandel_make_take_liquidity_cycles<S: Real>(
     spec: &FoucaultKadanKandelMakeTakeSpec<S>,
 ) -> FoucaultKadanKandelMakeTakeMetrics<S> {
@@ -5405,6 +5603,7 @@ pub struct ParlourLimitOrderCrowdingMetrics<S> {
 
 /// Evaluates the Parlour (1998) limit-order queue crowding fill probability
 /// and equilibrium market-vs-limit order submission share.
+#[inline]
 pub fn evaluate_parlour_limit_order_queue_crowding_execution<S: Real>(
     spec: &ParlourLimitOrderCrowdingSpec<S>,
 ) -> ParlourLimitOrderCrowdingMetrics<S> {
@@ -5467,6 +5666,7 @@ pub struct AdmatiPfleidererIntradayMetrics<S> {
 
 /// Evaluates the Admati & Pfleiderer (1988) concentrated-trading equilibrium
 /// Kyle lambda, discretionary liquidity cost, and price-change variance.
+#[inline]
 pub fn evaluate_admati_pfleiderer_intraday_concentrated_trading<S: Real>(
     spec: &AdmatiPfleidererIntradaySpec<S>,
 ) -> AdmatiPfleidererIntradayMetrics<S> {
@@ -5535,6 +5735,7 @@ pub struct BiaisMartimortRochetLiquiditySupplyMetrics<S: Real> {
 /// Evaluates the Biais, Martimort & Rochet (2000) competing-mechanisms limit-order book equilibrium,
 /// showing that $N$ oligopolistic liquidity suppliers earn strictly positive rents above competitive
 /// Glosten (1994) marginal cost and induce nonlinear downward quantity distortion that vanishes as $N \to \infty$.
+#[inline]
 pub fn evaluate_biais_martimort_rochet_competing_liquidity_supply<S: Real>(
     spec: &BiaisMartimortRochetLiquiditySupplySpec<S>,
 ) -> BiaisMartimortRochetLiquiditySupplyMetrics<S> {
@@ -5593,6 +5794,7 @@ pub struct GlostenOpenLimitOrderBookMetrics<S: Real> {
 /// Evaluates the Glosten (1994) competitive open limit order book equilibrium under discriminatory
 /// pricing, showing why the small-trade bid-ask spread is strictly positive ($S(0) > 0$) because
 /// marginal limit orders at the top of the book are hit by all larger orders $Q \ge q$.
+#[inline]
 pub fn evaluate_glosten_open_limit_order_book_upper_tail_spread<S: Real>(
     spec: &GlostenOpenLimitOrderBookSpec<S>,
 ) -> GlostenOpenLimitOrderBookMetrics<S> {
@@ -5652,6 +5854,7 @@ pub struct HendershottMenkveldPricePressureMetrics<S: Real> {
 /// Evaluates the Hendershott & Menkveld (2014) dynamic inventory price-pressure model,
 /// deriving the exact multi-day price distortion $p_t - m_t = -\frac{\gamma \sigma^2}{1 + r - \phi_{\text{inv}}} I_t$
 /// that market makers use to mean-revert inventory imbalances by attracting opposite-side flow.
+#[inline]
 pub fn evaluate_hendershott_menkveld_intermediary_price_pressure<S: Real>(
     spec: &HendershottMenkveldPricePressureSpec<S>,
 ) -> HendershottMenkveldPricePressureMetrics<S> {
@@ -5717,6 +5920,7 @@ pub struct FoucaultOrderPlacementPickOffMetrics<S: Real> {
 /// volatility $\sigma_v$ increases the "winner's curse" pick-off risk of stale limit orders,
 /// forcing limit order traders to widen quoted spreads and inducing a higher share of traders
 /// to switch from market orders to limit orders.
+#[inline]
 pub fn evaluate_foucault_order_placement_pick_off_risk_spread<S: Real>(
     spec: &FoucaultOrderPlacementPickOffSpec<S>,
 ) -> FoucaultOrderPlacementPickOffMetrics<S> {
@@ -5783,6 +5987,7 @@ pub struct ParlourSeppiLiquidityCompetitionMetrics<S: Real> {
 /// Evaluates the Parlour & Seppi (2003) model of liquidity-based intermarket competition
 /// between a pure electronic limit order book and a hybrid specialist exchange, quantifying
 /// how specialist price-improvement ("cream-skimming") alters limit order queues and market shares.
+#[inline]
 pub fn evaluate_parlour_seppi_intermarket_liquidity_competition<S: Real>(
     spec: &ParlourSeppiLiquidityCompetitionSpec<S>,
 ) -> ParlourSeppiLiquidityCompetitionMetrics<S> {
@@ -5843,6 +6048,7 @@ pub struct HasbrouckSaarFleetingOrdersMetrics<S: Real> {
 /// Evaluates the Hasbrouck & Saar (2009) microstructure model of low-latency "fleeting" orders,
 /// showing that rapid limit-order submissions and cancellations act as strategic probes searching
 /// for undisplayed liquidity inside the quoted spread rather than traditional patient market making.
+#[inline]
 pub fn evaluate_hasbrouck_saar_fleeting_orders_low_latency_liquidity<S: Real>(
     spec: &HasbrouckSaarFleetingOrdersSpec<S>,
 ) -> HasbrouckSaarFleetingOrdersMetrics<S> {
@@ -5901,6 +6107,7 @@ pub struct HarrisMinimumTickSpreadMetrics<S: Real> {
 /// Evaluates the Harris (1994) discrete tick-size microstructure model, showing how a binding
 /// minimum price variation floors the bid-ask spread while subsidizing displayed top-of-book
 /// queue depth via time-priority economic rents.
+#[inline]
 pub fn evaluate_harris_minimum_tick_size_discrete_spread_depth<S: Real>(
     spec: &HarrisMinimumTickSpreadSpec<S>,
 ) -> HarrisMinimumTickSpreadMetrics<S> {
@@ -5963,6 +6170,7 @@ pub struct ChakravartyStealthTradingMetrics<S: Real> {
 /// Evaluates the Chakravarty (2001) stealth-trading model, showing that informed institutions
 /// disproportionately fragment large parent orders into medium-size slices (500–9,999 shares)
 /// that account for the vast majority (~79%) of cumulative permanent stock price changes.
+#[inline]
 pub fn evaluate_chakravarty_medium_size_stealth_trading_price_impact<S: Real>(
     spec: &ChakravartyStealthTradingSpec<S>,
 ) -> ChakravartyStealthTradingMetrics<S> {
@@ -6029,6 +6237,7 @@ pub struct MadhavanChengBlockExecutionMetrics<S: Real> {
 /// showing that upstairs intermediaries screen out informed traders and allow credible
 /// liquidity-motivated institutions to execute large blocks with lower permanent price impact
 /// than in the anonymous downstairs limit order book.
+#[inline]
 pub fn evaluate_madhavan_cheng_upstairs_downstairs_block_liquidity<S: Real>(
     spec: &MadhavanChengBlockExecutionSpec<S>,
 ) -> MadhavanChengBlockExecutionMetrics<S> {
@@ -6091,6 +6300,7 @@ pub struct SeppiUpstairsBlockEquilibriumReport<S> {
 /// where non-anonymous upstairs negotiation allows institutional traders to credibly signal
 /// liquidity motives via repeat-dealing reputation penalties $R_{\text{rep}}$, lowering adverse
 /// selection relative to the anonymous downstairs market.
+#[inline]
 pub fn evaluate_seppi_upstairs_block_market_equilibrium_price_impact<S: Real>(
     cfg: &SeppiUpstairsBlockEquilibriumConfig<S>,
 ) -> SeppiUpstairsBlockEquilibriumReport<S> {
@@ -6153,6 +6363,7 @@ pub struct BarclayWarnerStealthTradingReport<S> {
 /// traders avoid both small trades (due to fixed ticket costs) and large blocks (which reveal
 /// order size to specialists), concentrating informed order flow and cumulative price discovery
 /// disproportionately in medium-size trades (500–9,900 shares).
+#[inline]
 pub fn evaluate_barclay_warner_stealth_trading_medium_lot_concentration<S: Real>(
     cfg: &BarclayWarnerStealthTradingConfig<S>,
 ) -> BarclayWarnerStealthTradingReport<S> {
@@ -6220,6 +6431,7 @@ pub struct SaarBlockImpactAsymmetryReport<S> {
 /// small subset $h_{\text{inst}}$ of current holders (often liquidity-motivated), whereas a block
 /// buy can originate from any institution in the universe that discovered a positive signal, making
 /// block buys more informative than block sells (with the asymmetry declining after strong price run-ups).
+#[inline]
 pub fn evaluate_saar_institutional_order_flow_search_price_impact<S: Real>(
     cfg: &SaarBlockImpactAsymmetryConfig<S>,
 ) -> SaarBlockImpactAsymmetryReport<S> {
@@ -6283,6 +6495,7 @@ pub struct ChanLakonishokTradePackageReport<S> {
 /// Evaluates the Chan & Lakonishok (1995) multi-day institutional trade package execution model,
 /// Recognizing that a single institutional decision is split into a multi-day "package" of trades
 /// whose true market impact must be measured from pre-package open to post-package completion.
+#[inline]
 pub fn evaluate_chan_lakonishok_institutional_trade_package_price_impact<S: Real>(
     cfg: &ChanLakonishokTradePackageConfig<S>,
 ) -> ChanLakonishokTradePackageReport<S> {
@@ -6344,6 +6557,7 @@ pub struct ChordiaSubrahmanyamOrderImbalanceReport<S> {
 /// order imbalance positively predicts returns, whereas in a multiple regression controlling for
 /// current $OIB_t$, lagged $OIB_{t-1}$ enters with a negative sign due to inventory price pressure
 /// reversal.
+#[inline]
 pub fn evaluate_chordia_subrahmanyam_order_imbalance_autocorrelation_return<S: Real>(
     cfg: &ChordiaSubrahmanyamOrderImbalanceConfig<S>,
 ) -> ChordiaSubrahmanyamOrderImbalanceReport<S> {
@@ -6406,6 +6620,7 @@ pub struct DufourEngleDurationPriceImpactMetrics<S: Real> {
 
 /// Evaluates the Dufour–Engle (2000) ACD-VAR transaction-duration price impact model where
 /// shorter waiting times between trades signal higher informed trading and amplify price impact.
+#[inline]
 pub fn evaluate_dufour_engle_waiting_time_duration_price_impact<S: Real>(
     spec: &DufourEngleDurationPriceImpactSpec<S>,
 ) -> DufourEngleDurationPriceImpactMetrics<S> {
@@ -6471,6 +6686,7 @@ pub struct KeimMadhavanUpstairsBlockLeakageMetrics<S: Real> {
 
 /// Evaluates the Keim–Madhavan (1996) upstairs block transaction model separating pre-trade
 /// search leakage, temporary liquidity compensation, and permanent information price impact.
+#[inline]
 pub fn evaluate_keim_madhavan_upstairs_block_information_leakage_impact<S: Real>(
     spec: &KeimMadhavanUpstairsBlockLeakageSpec<S>,
 ) -> KeimMadhavanUpstairsBlockLeakageMetrics<S> {
@@ -6536,6 +6752,7 @@ pub struct JonesKaulLipsonTradeFrequencyVolMetrics<S: Real> {
 
 /// Evaluates the Jones–Kaul–Lipson (1994) decomposition of the volume–volatility relationship
 /// showing that transaction frequency $N_{\text{trades}}$ dominates average trade size $\bar{q}$.
+#[inline]
 pub fn evaluate_jones_kaul_lipson_trade_frequency_versus_size_volatility<S: Real>(
     spec: &JonesKaulLipsonTradeFrequencyVolSpec<S>,
 ) -> JonesKaulLipsonTradeFrequencyVolMetrics<S> {
@@ -6600,6 +6817,7 @@ pub struct HolthausenLeftwichMayersBlockSpeedMetrics<S: Real> {
 /// Evaluates the Holthausen–Leftwich–Mayers (1990) large-block transaction model showing that
 /// temporary liquidity effects dissipate within the first few subsequent trades while permanent
 /// effects persist.
+#[inline]
 pub fn evaluate_holthausen_leftwich_mayers_block_speed_permanent_temporary<S: Real>(
     spec: &HolthausenLeftwichMayersBlockSpeedSpec<S>,
 ) -> HolthausenLeftwichMayersBlockSpeedMetrics<S> {
@@ -6663,6 +6881,7 @@ pub struct SubramanianJarrowLiquidityDiscountMetrics<S: Real> {
 
 /// Evaluates the Subramanian & Jarrow (2001) endogenous execution horizon and block liquidity
 /// discount model (*Mathematical Finance* 11(4), 447-474).
+#[inline]
 pub fn evaluate_subramanian_jarrow_liquidity_discount_block_execution_horizon<S: Real>(
     spec: &SubramanianJarrowLiquidityDiscountSpec<S>,
 ) -> SubramanianJarrowLiquidityDiscountMetrics<S> {
@@ -6725,6 +6944,7 @@ pub struct HasbrouckVarTradeInformationMetrics<S: Real> {
 
 /// Evaluates the Hasbrouck (1991) structural VAR permanent trade impact and random-walk
 /// information share $R_w^2$ (*Journal of Finance* 46(1), 179-207).
+#[inline]
 pub fn evaluate_hasbrouck_var_trade_innovation_information_share<S: Real>(
     spec: &HasbrouckVarTradeInformationSpec<S>,
 ) -> HasbrouckVarTradeInformationMetrics<S> {
@@ -6788,6 +7008,7 @@ pub struct BreenHodrickKorajczykTurnoverImpactMetrics<S: Real> {
 
 /// Evaluates the Breen, Hodrick & Korajczyk (2002) cross-sectional equity net turnover and
 /// price impact prediction model (*Journal of Financial Markets* 5(2), 155-186).
+#[inline]
 pub fn evaluate_breen_hodrick_korajczyk_equity_turnover_net_order_flow_impact<S: Real>(
     spec: &BreenHodrickKorajczykTurnoverImpactSpec<S>,
 ) -> BreenHodrickKorajczykTurnoverImpactMetrics<S> {
@@ -6852,6 +7073,7 @@ pub struct EasleyOHaraTradeSizeAdverseSelectionMetrics<S: Real> {
 
 /// Evaluates the Easley & O'Hara (1987) trade-size adverse selection model showing why market
 /// makers quote wider spreads for large blocks (*Journal of Financial Economics* 19(1), 69-90).
+#[inline]
 pub fn evaluate_easley_ohara_trade_size_adverse_selection_separating_equilibrium<S: Real>(
     spec: &EasleyOHaraTradeSizeAdverseSelectionSpec<S>,
 ) -> EasleyOHaraTradeSizeAdverseSelectionMetrics<S> {
@@ -6915,8 +7137,22 @@ impl<S: Real> ObizhaevaWangTransientImpactSpec<S> {
             self.horizon,
             self.permanent_impact,
         ];
-        if values.iter().any(|x| !x.to_f64().is_finite()) {
+        if values.iter().any(|x| !x.all_lanes_finite()) {
             return Err("non-finite parameter");
+        }
+        if self.horizon.val() <= 0.0
+            || [
+                self.volatility,
+                self.liquidity,
+                self.resilience,
+                self.permanent_impact,
+            ]
+            .iter()
+            .any(|x| x.val() < 0.0)
+            || !(S::one() + self.resilience * self.horizon).all_lanes_finite()
+            || (S::one() + self.resilience * self.horizon).val() <= 0.0
+        {
+            return Err("invalid transient impact domain");
         }
         Ok(())
     }
@@ -6928,6 +7164,7 @@ pub struct ObizhaevaWangTransientImpactMetrics<S: Real = f64> {
     pub permanent_impact_cost: S,
     pub optimal_rate: S,
 }
+#[inline]
 pub fn evaluate_obizhaeva_wang_transient_impact<S: Real>(
     spec: &ObizhaevaWangTransientImpactSpec<S>,
 ) -> ObizhaevaWangTransientImpactMetrics<S> {
@@ -6948,4 +7185,24 @@ pub fn evaluate_obizhaeva_wang_transient_impact<S: Real>(
         permanent_impact_cost,
         optimal_rate,
     }
+}
+
+#[inline]
+pub fn try_evaluate_obizhaeva_wang_transient_impact_v16<S: Real>(
+    spec: &ObizhaevaWangTransientImpactSpec<S>,
+) -> Result<ObizhaevaWangTransientImpactMetrics<S>, &'static str> {
+    spec.validate()?;
+    let out = evaluate_obizhaeva_wang_transient_impact(spec);
+    if [
+        out.execution_cost,
+        out.temporary_impact,
+        out.permanent_impact_cost,
+        out.optimal_rate,
+    ]
+    .iter()
+    .any(|x| !x.all_lanes_finite())
+    {
+        return Err("non-finite transient impact output");
+    }
+    Ok(out)
 }

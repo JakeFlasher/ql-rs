@@ -681,6 +681,8 @@ fn validate_config(c: &AhConnectConfigV14) -> Result<(), CbPricingError> {
                 .checked()?
                 .checked_cmp(&ExactRatio::integer(1))?
                 .is_gt()
+            || (series(c, &m.series_id)?.revision_rule == AhConnectRevisionRuleV14::PublicDownward
+                && m.threshold.checked_cmp(&ExactRatio::new(2, 3)?)?.is_lt())
             || m.record_at > m.recusal_at
             || m.recusal_at > m.instruction_deadline
             || m.instruction_deadline > m.decision_at
@@ -1234,35 +1236,36 @@ fn apply_effective_meeting_strikes(
     s: &mut AhConnectStateV14,
     at: &InstitutionalInstant,
 ) -> Result<(), CbPricingError> {
-    let markers = s
+    for meeting in &c.meetings {
+        let marker = format!(
+            "pending-strike:{}:{}/{}",
+            meeting.meeting_id,
+            meeting.proposed_strike.numerator,
+            meeting.proposed_strike.denominator
+        );
+        if at >= &meeting.effective_at && s.processed.remove(&marker) {
+            s.strikes.insert(
+                meeting.series_id.clone(),
+                meeting.proposed_strike.checked()?,
+            );
+        }
+    }
+    for marker in s
         .processed
         .iter()
-        .filter_map(|id| id.strip_prefix("pending-strike:").map(str::to_owned))
-        .collect::<Vec<_>>();
-    for marker in markers {
-        let Some((meeting_id, encoded)) = marker.split_once(':') else {
-            continue;
-        };
-        let meeting = c
-            .meetings
-            .iter()
-            .find(|m| m.meeting_id == meeting_id)
-            .ok_or_else(|| ah_connect_input_error_v14("pending reset meeting disappeared"))?;
-        if at < &meeting.effective_at {
-            continue;
+        .filter(|id| id.starts_with("pending-strike:"))
+    {
+        if !c.meetings.iter().any(|m| {
+            *marker
+                == format!(
+                    "pending-strike:{}:{}/{}",
+                    m.meeting_id, m.proposed_strike.numerator, m.proposed_strike.denominator
+                )
+        }) {
+            return Err(ah_connect_input_error_v14(
+                "malformed pending strike marker",
+            ));
         }
-        let Some((n, d)) = encoded.split_once('/') else {
-            return Err(ah_connect_input_error_v14("malformed pending strike"));
-        };
-        let num = n
-            .parse::<u128>()
-            .map_err(|_| ah_connect_input_error_v14("malformed pending strike numerator"))?;
-        let den = d
-            .parse::<u128>()
-            .map_err(|_| ah_connect_input_error_v14("malformed pending strike denominator"))?;
-        s.strikes
-            .insert(meeting.series_id.clone(), ExactRatio::new(num, den)?);
-        s.processed.remove(&format!("pending-strike:{marker}"));
     }
     Ok(())
 }
@@ -1317,14 +1320,51 @@ fn process_calls(
     }
     Ok(())
 }
+fn loan_record_key(c: &AhConnectConfigV14, event: &str) -> String {
+    let mut key = format!("__record_shares:{event}");
+    while c.dividends.iter().any(|d| d.event_id == key) {
+        key = format!("__record_shares:{}:{key}", key.len());
+    }
+    key
+}
 fn apply_events(
     c: &AhConnectConfigV14,
     s: &mut AhConnectStateV14,
     n: &AhConnectNodeV14,
 ) -> Result<(), CbPricingError> {
-    if n.session.at < s.last_at.clone().unwrap_or_else(|| n.session.at.clone()) {
+    validate_ah_state(c, s)?;
+    if s.last_at.as_ref().is_some_and(|at| at > &n.session.at) {
         return Err(ah_connect_input_error_v14("retroactive A/H node"));
     }
+    // Missing scheduled records/payments cannot disappear when a graph skips time.
+    let prior = s.last_at.as_ref();
+    let missed = |at: &InstitutionalInstant| at < &n.session.at && prior.is_some_and(|p| at > p);
+    if c.dividends.iter().any(|d| {
+        [&d.record_at, &d.issuer_pay_at, &d.investor_available_at]
+            .into_iter()
+            .any(missed)
+    }) || c.meetings.iter().any(|m| {
+        [&m.record_at, &m.recusal_at, &m.decision_at, &m.effective_at]
+            .into_iter()
+            .any(missed)
+    }) {
+        return Err(CbPricingError::UnsupportedClause(
+            "skipped mandatory A/H event".into(),
+        ));
+    }
+    if c.rights.iter().any(|r| missed(&r.record_at))
+        || c.antidilution.iter().any(|e| missed(&e.effective_at))
+        || c.calls.iter().any(|call| {
+            s.announced_calls.contains(&call.call_id)
+                && !s.waived_calls.contains(&call.call_id)
+                && missed(&call.payment_at)
+        })
+    {
+        return Err(CbPricingError::UnsupportedClause(
+            "skipped mandatory A/H corporate-action clock".into(),
+        ));
+    }
+    settle_due(c, s, n)?;
     apply_effective_meeting_strikes(c, s, &n.session.at)?;
     process_antidilution(c, s, n)?;
     for w in &c.windows {
@@ -1346,6 +1386,9 @@ fn apply_events(
                     .is_le()
             };
             let row = s.windows.entry(w.rule_id.clone()).or_default();
+            if row.last().is_some_and(|o| o.at >= n.session.at) {
+                return Err(ah_connect_input_error_v14("repeated close observation"));
+            }
             row.push(AhConnectObservationV14 {
                 at: n.session.at.clone(),
                 close: close.clone(),
@@ -1361,7 +1404,7 @@ fn apply_events(
         let key = format!("record:{}", d.event_id);
         if n.session.at == d.record_at && s.processed.insert(key) {
             for lot in &s.stock {
-                if lot.line != d.line || lot.shares == 0 {
+                if lot.line != d.line || lot.shares == 0 || lot.registered_at > d.record_at {
                     continue;
                 }
                 let gross = d
@@ -1392,7 +1435,7 @@ fn apply_events(
                 if loan.line == d.line && loan.start_at <= d.record_at {
                     let frozen = loan.shares.saturating_sub(loan.returned_shares);
                     loan.manufactured_dividend_per_event.insert(
-                        format!("__record_shares:{}", d.event_id),
+                        loan_record_key(c, &d.event_id),
                         ExactRatio::integer(u128::from(frozen)),
                     );
                 }
@@ -1426,36 +1469,33 @@ fn apply_events(
                 )?;
                 s.fruits[i].issuer_paid = true;
             }
-            let active_loans = s
-                .loans
-                .iter()
-                .filter(|loan| {
-                    loan.line == d.line
-                        && loan.shares > loan.returned_shares
-                        && loan.start_at <= d.record_at
-                })
-                .filter_map(|loan| {
-                    let frozen = loan
-                        .manufactured_dividend_per_event
-                        .get(&format!("__record_shares:{}", d.event_id))
-                        .cloned()
-                        .unwrap_or_else(|| ExactRatio::integer(0));
-                    loan.manufactured_dividend_per_event
-                        .get(&d.event_id)
-                        .filter(|per_share| {
-                            per_share.checked().ok().is_some_and(|x| x.numerator > 0)
-                        })
-                        .and_then(|per_share| {
-                            Some((
-                                loan.loan_id.clone(),
-                                loan.borrower.clone(),
-                                loan.lender.clone(),
-                                u64::try_from(frozen.floor().ok()?).ok()?,
-                                per_share.clone(),
-                            ))
-                        })
-                })
-                .collect::<Vec<_>>();
+            let mut active_loans = Vec::new();
+            for loan in &s.loans {
+                if loan.line != d.line || loan.start_at > d.record_at {
+                    continue;
+                }
+                let Some(per_share) = loan.manufactured_dividend_per_event.get(&d.event_id) else {
+                    continue;
+                };
+                per_share.checked()?;
+                let frozen = loan
+                    .manufactured_dividend_per_event
+                    .get(&loan_record_key(c, &d.event_id))
+                    .ok_or_else(|| {
+                        ah_connect_input_error_v14("missing frozen manufactured-dividend record")
+                    })?
+                    .checked()?;
+                if frozen.denominator != 1 {
+                    return Err(ah_connect_input_error_v14("fractional loan record shares"));
+                }
+                active_loans.push((
+                    loan.loan_id.clone(),
+                    loan.borrower.clone(),
+                    loan.lender.clone(),
+                    u64::try_from(frozen.numerator).map_err(|_| v11_numeric())?,
+                    per_share.clone(),
+                ));
+            }
             for (loan_id, borrower, lender, shares, per_share) in active_loans {
                 let amount = per_share.times(&ExactRatio::integer(shares.into()))?;
                 enqueue_exact_cash_v14(
@@ -1491,7 +1531,10 @@ fn apply_events(
         {
             let mut owners = BTreeMap::<ActorIdV11, u64>::new();
             for lot in &s.stock {
-                if lot.line == rights.line && lot.shares > 0 {
+                if lot.line == rights.line
+                    && lot.shares > 0
+                    && lot.registered_at <= rights.record_at
+                {
                     let entry = owners.entry(lot.beneficial_owner.clone()).or_default();
                     *entry = entry
                         .checked_add(lot.shares)
@@ -1524,6 +1567,32 @@ fn apply_events(
             }
         }
     }
+    for m in &c.meetings {
+        let record_key = format!("meeting-record:{}:{}", m.meeting_id.len(), m.meeting_id);
+        if m.record_at == n.session.at && s.processed.insert(record_key) {
+            for lot in &s.stock {
+                if lot.line == series(c, &m.series_id)?.line
+                    && lot.shares > 0
+                    && lot.registered_at <= m.record_at
+                {
+                    let votes = s
+                        .record_votes
+                        .entry((m.meeting_id.clone(), lot.beneficial_owner.clone()))
+                        .or_default();
+                    *votes = votes.checked_add(lot.shares).ok_or_else(v11_numeric)?;
+                }
+            }
+        }
+        let recusal_key = format!("meeting-recusal:{}:{}", m.meeting_id.len(), m.meeting_id);
+        if m.recusal_at == n.session.at && s.processed.insert(recusal_key) {
+            let issuer = &series(c, &m.series_id)?.issuer_cash_actor;
+            for ((id, holder), units) in &s.units {
+                if *units > 0 && &series(c, id)?.issuer_cash_actor == issuer {
+                    s.recused.insert((m.meeting_id.clone(), holder.clone()));
+                }
+            }
+        }
+    }
     process_calls(c, s, n)?;
     settle_due(c, s, n)?;
     Ok(())
@@ -1535,7 +1604,11 @@ fn apply_action(
     actor: &ActorIdV11,
     action: &AhConnectActionV14,
 ) -> Result<(), CbPricingError> {
-    if !c.roles.values().any(|x| x == actor) {
+    if !c.roles.values().any(|x| x == actor)
+        && !c.allowed_routes.contains_key(actor)
+        && !s.units.keys().any(|(_, a)| a == actor)
+        && !s.stock.iter().any(|l| &l.beneficial_owner == actor)
+    {
         return Err(action_error("unknown strategic actor"));
     }
     match action {
@@ -1559,9 +1632,12 @@ fn apply_action(
                     .is_some_and(|r| r.contains(route))
                 || n.session.at < x.conversion_from
                 || n.session.at > x.conversion_through
-                || c.calls
-                    .iter()
-                    .any(|call| call.series_id == *series_id && n.session.at > call.last_convert_at)
+                || c.calls.iter().any(|call| {
+                    call.series_id == *series_id
+                        && n.session.at > call.last_convert_at
+                        && s.announced_calls.contains(&call.call_id)
+                        && !s.waived_calls.contains(&call.call_id)
+                })
                 || !has_clock(n, x.notice_clock)
                 || (clock_modeled(c, route_identity(*route).3)
                     && !has_clock(n, route_identity(*route).3))
@@ -1911,7 +1987,18 @@ fn apply_action(
                 return_from: offer.earliest_return_at.clone(),
                 encumbrance_id: None,
             });
-            s.loans.push(offer.clone());
+            let mut loan = offer.clone();
+            for d in &c.dividends {
+                if d.line == loan.line
+                    && d.record_at == n.session.at
+                    && s.processed.contains(&format!("record:{}", d.event_id))
+                {
+                    // This loan starts after the frozen record, even in the same session.
+                    loan.manufactured_dividend_per_event
+                        .insert(loan_record_key(c, &d.event_id), ExactRatio::integer(0));
+                }
+            }
+            s.loans.push(loan);
             Ok(())
         }
         AhConnectActionV14::RecallLoan { loan_id } => {
@@ -2173,6 +2260,14 @@ fn apply_action(
             Ok(())
         }
         AhConnectActionV14::WaiveCall { call_id } => {
+            let call = c
+                .calls
+                .iter()
+                .find(|x| &x.call_id == call_id)
+                .ok_or_else(|| action_error("unknown call"))?;
+            if n.session.at > call.record_at || s.processed.contains(&format!("call:{call_id}")) {
+                return Err(action_error("waiver after binding call record"));
+            }
             if c.roles.get(&AhConnectRoleV14::IssuerBoard) != Some(actor)
                 || !s.announced_calls.contains(call_id)
                 || s.waived_calls.contains(call_id)
@@ -2193,21 +2288,6 @@ fn apply_action(
                 .ok_or_else(|| action_error("unknown reset meeting"))?;
             if m.record_at != n.session.at || !s.proposals.insert(meeting_id.clone()) {
                 return Err(action_error("reset record instant"));
-            }
-            for lot in &s.stock {
-                if lot.line == series(c, &m.series_id)?.line && lot.shares > 0 {
-                    *s.record_votes
-                        .entry((meeting_id.clone(), lot.beneficial_owner.clone()))
-                        .or_default() += lot.shares;
-                    let is_cb_holder = s
-                        .units
-                        .keys()
-                        .any(|(_, holder)| holder == &lot.beneficial_owner);
-                    if is_cb_holder {
-                        s.recused
-                            .insert((meeting_id.clone(), lot.beneficial_owner.clone()));
-                    }
-                }
             }
             Ok(())
         }
@@ -2235,70 +2315,6 @@ fn apply_action(
             }
             s.ballots
                 .insert((meeting_id.clone(), actor.clone()), (*attends, *yes));
-            if n.session.at == m.decision_at {
-                let mut attending = 0u128;
-                let mut yes_votes = 0u128;
-                for ((id, owner), (attends, yes)) in &s.ballots {
-                    if id != meeting_id || s.recused.contains(&(id.clone(), owner.clone())) {
-                        continue;
-                    }
-                    let votes = u128::from(
-                        s.record_votes
-                            .get(&(id.clone(), owner.clone()))
-                            .copied()
-                            .unwrap_or(0),
-                    );
-                    if *attends {
-                        attending = attending
-                            .checked_add(votes)
-                            .ok_or_else(|| ah_connect_input_error_v14("vote overflow"))?;
-                        if *yes {
-                            yes_votes = yes_votes
-                                .checked_add(votes)
-                                .ok_or_else(|| ah_connect_input_error_v14("vote overflow"))?;
-                        }
-                    }
-                }
-                let support = if attending == 0 {
-                    false
-                } else {
-                    let lhs = ExactRatio::new(yes_votes, attending)?;
-                    if m.threshold_inclusive {
-                        lhs.checked_cmp(&m.threshold)?.is_ge()
-                    } else {
-                        lhs.checked_cmp(&m.threshold)?.is_gt()
-                    }
-                };
-                let current = s
-                    .strikes
-                    .get(&m.series_id)
-                    .cloned()
-                    .ok_or_else(|| action_error("reset series strike missing"))?;
-                let direction_ok = match series(c, &m.series_id)?.revision_rule {
-                    AhConnectRevisionRuleV14::PublicDownward => {
-                        m.proposed_strike.checked_cmp(&current)?.is_le()
-                    }
-                    AhConnectRevisionRuleV14::TargetedMnaUpward => {
-                        m.proposed_strike.checked_cmp(&current)?.is_gt()
-                    }
-                    AhConnectRevisionRuleV14::HContractApproval => true,
-                };
-                if support
-                    && m.proposed_strike
-                        .checked_cmp(&m.dated_market_floor)?
-                        .is_ge()
-                    && direction_ok
-                    && (series(c, &m.series_id)?.line != AhConnectLineV14::HongKongH
-                        || m.exchange_approval_id
-                            .as_ref()
-                            .is_some_and(|x| !x.is_empty()))
-                {
-                    s.processed.insert(format!(
-                        "pending-strike:{}:{}/{}",
-                        m.meeting_id, m.proposed_strike.numerator, m.proposed_strike.denominator
-                    ));
-                }
-            }
             Ok(())
         }
         AhConnectActionV14::ExerciseRights { event_id, shares } => {
@@ -2437,7 +2453,7 @@ fn finalize_meeting(
     meeting: &AhConnectMeetingV14,
 ) -> Result<(), CbPricingError> {
     let tally_key = format!("tally:{}", meeting.meeting_id);
-    if !s.processed.insert(tally_key) {
+    if !s.proposals.contains(&meeting.meeting_id) || !s.processed.insert(tally_key) {
         return Ok(());
     }
     let mut attending = 0u128;
@@ -2511,11 +2527,13 @@ fn finish_state(
     let mut out = s.clone();
     out.last_at = Some(n.session.at.clone());
     for meeting in &c.meetings {
-        if meeting.instruction_deadline <= n.session.at {
+        if meeting.decision_at <= n.session.at {
             finalize_meeting(c, &mut out, meeting)?;
         }
     }
+    apply_effective_meeting_strikes(c, &mut out, &n.session.at)?;
     settle_due(c, &mut out, n)?;
+    validate_ah_state(c, &out)?;
     Ok(out)
 }
 
@@ -2606,6 +2624,57 @@ fn ah_delivery_shares_since(
     }
     out
 }
+fn validate_ah_state(c: &AhConnectConfigV14, s: &AhConnectStateV14) -> Result<(), CbPricingError> {
+    for cash in s.cash.values() {
+        let total =
+            ExactValueV11::from_fen(cash.minor_units)?.checked_add(&cash.residual_minor_units)?;
+        if total.numerator < 0 {
+            return Err(ah_connect_input_error_v14("negative effective A/H cash"));
+        }
+    }
+    let bonds = ah_bond_totals(s);
+    for x in &c.series {
+        let expected = x.opening_units.values().try_fold(0i128, |n, q| {
+            n.checked_add(i128::from(*q)).ok_or_else(v11_numeric)
+        })?;
+        if bonds.get(&x.series_id).copied().unwrap_or(0) != expected {
+            return Err(ah_connect_input_error_v14(
+                "A/H bond supply baseline mismatch",
+            ));
+        }
+    }
+    if bonds
+        .keys()
+        .any(|id| !c.series.iter().any(|x| &x.series_id == id))
+    {
+        return Err(ah_connect_input_error_v14("unknown A/H bond supply"));
+    }
+    for currency in [AhConnectCurrencyV14::CnyFen, AhConnectCurrencyV14::HkdCent] {
+        if !ah_cash_total(s, currency)?
+            .checked_cmp(&ah_cash_total(&c.opening, currency)?)?
+            .is_eq()
+        {
+            return Err(ah_connect_input_error_v14("A/H cash baseline conservation"));
+        }
+    }
+    let old = ah_stock_totals(&c.opening);
+    let now = ah_stock_totals(s);
+    let issued = ah_delivery_shares_since(&c.opening, s);
+    for line in [AhConnectLineV14::MainlandA, AhConnectLineV14::HongKongH] {
+        if now[&line] != old[&line] + issued.get(&line).copied().unwrap_or(0) {
+            return Err(ah_connect_input_error_v14(
+                "A/H title baseline conservation",
+            ));
+        }
+    }
+    for loan in &s.loans {
+        for q in loan.manufactured_dividend_per_event.values() {
+            q.checked()?;
+        }
+    }
+    Ok(())
+}
+
 pub fn advance_ah_connect_governance_v14(
     c: &AhConnectConfigV14,
     input: &AhConnectStateV14,
@@ -2658,6 +2727,13 @@ pub fn advance_ah_connect_governance_v14(
                 let expected = fruit.withholding.plus(&fruit.net)?;
                 total.checked_add(&ah_exact_value_ratio(&fruit.gross.minus(&expected)?)?)
             })?;
+    if currency_residual.values().any(|x| x.numerator != 0)
+        || share_residual.values().any(|x| *x != 0)
+        || bond_residual.values().any(|x| *x != 0)
+        || claim_residual.numerator != 0
+    {
+        return Err(ah_connect_input_error_v14("A/H transition residual"));
+    }
     Ok(AhConnectTransitionV14 {
         state,
         currency_residual,
@@ -2781,6 +2857,14 @@ impl V11Game for AhGame<'_> {
             })
             || s.units.values().any(|units| *units > 0)
             || s.fruits.iter().any(|fruit| !fruit.investor_paid)
+            || s.loans.iter().any(|l| {
+                self.c.dividends.iter().any(|d| {
+                    l.manufactured_dividend_per_event
+                        .get(&loan_record_key(self.c, &d.event_id))
+                        .is_some_and(|q| q.numerator > 0)
+                        && !s.processed.contains(&format!("issuer:{}", d.event_id))
+                })
+            })
         {
             return Err(v11_tail(
                 "A/H terminal has unresolved settlement, bond, fruit, or loan claims",
@@ -2864,6 +2948,7 @@ pub fn solve_ah_connect_governance_game_v14(
     nodes: &[AhConnectNodeV14],
 ) -> Result<ExactGameResultV11, CbPricingError> {
     validate_config(c)?;
+    validate_ah_state(c, initial)?;
     if nodes.is_empty() {
         return Err(ah_connect_input_error_v14("empty A/H game"));
     }
@@ -2884,6 +2969,7 @@ pub fn verify_ah_connect_governance_deviation_v14(
     limits: &ExactVerifyConfigV11,
 ) -> Result<ExactCertificateV11, CbPricingError> {
     validate_config(c)?;
+    validate_ah_state(c, initial)?;
     if nodes.is_empty() {
         return Err(ah_connect_input_error_v14("empty A/H game"));
     }

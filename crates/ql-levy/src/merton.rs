@@ -600,11 +600,11 @@ impl<T: Real> Cx<T> {
         )
     }
     fn div(self, o: Self) -> Self {
-        let d = o.re * o.re + o.im * o.im;
-        Self::new(
-            (self.re * o.re + self.im * o.im) / d,
-            (self.im * o.re - self.re * o.im) / d,
-        )
+        let scale = o.re.val().abs().max(o.im.val().abs());
+        let (x, y) = (o.re / scale, o.im / scale);
+        let den = x * x + y * y;
+        let (a, b) = (self.re / scale, self.im / scale);
+        Self::new((a * x + b * y) / den, (b * x - a * y) / den)
     }
     fn scale(self, x: T) -> Self {
         Self::new(self.re * x, self.im * x)
@@ -614,16 +614,22 @@ impl<T: Real> Cx<T> {
         Self::new(e * self.im.cos(), e * self.im.sin())
     }
     fn ln(self) -> Self {
-        let r = (self.re * self.re + self.im * self.im)
-            .sqrt()
-            .max_val(T::from_f64(1e-14));
-        let a = if self.re.val() >= 0.0 {
-            (self.im / self.re.max_val(T::from_f64(1e-14))).atan()
+        let scale = self.re.val().abs().max(self.im.val().abs());
+        let x = self.re / scale;
+        let y = self.im / scale;
+        let mag = (x * x + y * y).ln() * 0.5 + scale.ln();
+        let arg = if self.re.val().abs() >= self.im.val().abs() {
+            let a = (self.im / self.re).atan();
+            if self.re.val().is_sign_negative() {
+                a + std::f64::consts::PI.copysign(self.im.val())
+            } else {
+                a
+            }
         } else {
-            T::from_f64(std::f64::consts::PI)
-                + (self.im / self.re.min_val(T::from_f64(-1e-14))).atan()
+            T::from_f64(std::f64::consts::FRAC_PI_2.copysign(self.im.val()))
+                - (self.re / self.im).atan()
         };
-        Self::new(r.ln(), a)
+        Self::new(mag, arg)
     }
     fn sqrt(self) -> Self {
         let r = (self.re * self.re + self.im * self.im).sqrt();
@@ -1006,40 +1012,40 @@ pub fn try_evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
             .exp(),
     };
     const X: [f64; 16] = [
-        -0.9894009349,
-        -0.9445750231,
-        -0.8656312024,
-        -0.7554044084,
-        -0.6178762444,
-        -0.4580167777,
-        -0.2816035508,
-        -0.0950125098,
-        0.0950125098,
-        0.2816035508,
-        0.4580167777,
-        0.6178762444,
-        0.7554044084,
-        0.8656312024,
-        0.9445750231,
-        0.9894009349,
+        -0.9894009349916499,
+        -0.9445750230732326,
+        -0.8656312023878318,
+        -0.755404408355003,
+        -0.6178762444026438,
+        -0.45801677765722737,
+        -0.2816035507792589,
+        -0.09501250983763744,
+        0.09501250983763744,
+        0.2816035507792589,
+        0.45801677765722737,
+        0.6178762444026438,
+        0.755404408355003,
+        0.8656312023878318,
+        0.9445750230732326,
+        0.9894009349916499,
     ];
     const W: [f64; 16] = [
-        0.0271524594,
-        0.0622535239,
-        0.0951585117,
-        0.1246289713,
-        0.1495959888,
-        0.1691565194,
-        0.1826034150,
-        0.1894506105,
-        0.1894506105,
-        0.1826034150,
-        0.1691565194,
-        0.1495959888,
-        0.1246289713,
-        0.0951585117,
-        0.0622535239,
-        0.0271524594,
+        0.027152459411754096,
+        0.062253523938647894,
+        0.09515851168249279,
+        0.12462897125553388,
+        0.14959598881657674,
+        0.16915651939500254,
+        0.18260341504492358,
+        0.1894506104550685,
+        0.1894506104550685,
+        0.18260341504492358,
+        0.16915651939500254,
+        0.14959598881657674,
+        0.12462897125553388,
+        0.09515851168249279,
+        0.062253523938647894,
+        0.027152459411754096,
     ];
     let logk = s.strike.ln();
     let disc_s = s.spot * (-s.dividend_yield * t).exp();

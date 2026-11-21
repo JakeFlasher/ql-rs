@@ -64,46 +64,68 @@ pub struct FilipovicRkhsYieldCurveReport<T: Real = f64> {
     pub query_instantaneous_forwards: Vec<T>,
     pub quote_to_zero_rate_jacobian: Vec<Vec<T>>,
 }
-fn solve_dense_curves<T: Real>(a: &[Vec<T>], b: &[T]) -> Vec<T> {
+// One row-scaled elimination for the fit and all quote right-hand sides.
+fn solve_dense_curves<T: Real>(a: &[Vec<T>], b: &[T]) -> Result<Vec<Vec<T>>, String> {
     let n = b.len();
-    let mut m = vec![vec![T::zero(); n + 1]; n];
+    let mut rows = vec![vec![T::zero(); 2 * n + 1]; n];
     for i in 0..n {
-        for j in 0..n {
-            m[i][j] = a[i][j];
+        let scale = a[i].iter().map(|x| x.val().abs()).fold(0.0, f64::max);
+        if scale == 0.0 || !scale.is_finite() {
+            return Err("singular RKHS system".into());
         }
-        m[i][n] = b[i];
+        for j in 0..n {
+            rows[i][j] = a[i][j] / scale;
+        }
+        rows[i][n] = b[i] / scale;
+        rows[i][n + 1 + i] = T::one() / scale;
     }
     for i in 0..n {
-        let mut p = i;
-        for r in i + 1..n {
-            if m[r][i].abs().val() > m[p][i].abs().val() {
-                p = r;
-            }
+        let pivot = (i..n)
+            .max_by(|&a, &b| rows[a][i].val().abs().total_cmp(&rows[b][i].val().abs()))
+            .unwrap();
+        rows.swap(i, pivot);
+        let d = rows[i][i];
+        if !d.all_lanes_finite() || d.val().abs() <= 64.0 * f64::EPSILON {
+            return Err(format!("singular or ill-conditioned RKHS pivot {i}"));
         }
-        m.swap(i, p);
-        let d = if m[i][i].abs().val() < 1e-14 {
-            if m[i][i].val() < 0.0 {
-                T::from_f64(-1e-14)
-            } else {
-                T::from_f64(1e-14)
-            }
-        } else {
-            m[i][i]
-        };
-        for value in m[i][i..=n].iter_mut() {
+        for value in &mut rows[i][i..] {
             *value /= d;
         }
-        let piv = m[i].clone();
-        for (r, row) in m.iter_mut().enumerate().take(n) {
+        let piv = rows[i].clone();
+        for (r, row) in rows.iter_mut().enumerate() {
             if r != i {
                 let f = row[i];
-                for (j, value) in row[i..=n].iter_mut().enumerate() {
-                    *value -= f * piv[i + j];
+                for j in i..row.len() {
+                    row[j] -= f * piv[j];
                 }
             }
         }
     }
-    (0..n).map(|i| m[i][n]).collect()
+    let solutions: Vec<Vec<T>> = (0..=n)
+        .map(|col| (0..n).map(|i| rows[i][n + col]).collect())
+        .collect();
+    for (col, sol) in solutions.iter().enumerate() {
+        for i in 0..n {
+            let rhs = if col == 0 {
+                b[i].val()
+            } else {
+                f64::from(i + 1 == col)
+            };
+            let mut lhs = 0.0;
+            let mut scale = rhs.abs();
+            for (entry, x) in a[i].iter().zip(sol) {
+                if !x.all_lanes_finite() {
+                    return Err("non-finite RKHS solution".into());
+                }
+                lhs += entry.val() * x.val();
+                scale += (entry.val() * x.val()).abs();
+            }
+            if !lhs.is_finite() || (lhs - rhs).abs() > 1e-10 * scale.max(f64::MIN_POSITIVE) {
+                return Err("RKHS backward residual exceeds tolerance".into());
+            }
+        }
+    }
+    Ok(solutions)
 }
 fn rkhs_kernel_and_dt<T: Real>(t: T, u: T, alpha: T) -> (T, T) {
     let mn = t.min_val(u);
@@ -214,9 +236,9 @@ pub fn evaluate_bcbs_d368_six_scenario_irrbb<T: Real>(
             / s.tier1_capital.abs().max_val(T::from_f64(1e-12)),
     }
 }
-pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
+fn calibrate_rkhs<T: Real>(
     s: &FilipovicRkhsYieldCurveSpec<T>,
-) -> FilipovicRkhsYieldCurveReport<T> {
+) -> Result<FilipovicRkhsYieldCurveReport<T>, String> {
     let n = s.cashflow_times.len();
     let m = s.instrument_cashflow_matrix.len();
     assert_eq!(s.instrument_dirty_prices.len(), m);
@@ -233,6 +255,14 @@ pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
             }
         }
     }
+    let mut ck = vec![vec![T::zero(); n]; m];
+    for i in 0..m {
+        for q in 0..n {
+            for (p, row) in k.iter().enumerate() {
+                ck[i][q] += s.instrument_cashflow_matrix[i][p] * row[q];
+            }
+        }
+    }
     let mut a = vec![vec![T::zero(); m]; m];
     let mut y = vec![T::zero(); m];
     for i in 0..m {
@@ -243,12 +273,8 @@ pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
                 .fold(T::zero(), |x, v| x + v);
         for j in i..m {
             let mut z = T::zero();
-            for p in 0..n {
-                for q in 0..n {
-                    z += s.instrument_cashflow_matrix[i][p]
-                        * k[p][q]
-                        * s.instrument_cashflow_matrix[j][q];
-                }
+            for q in 0..n {
+                z += ck[i][q] * s.instrument_cashflow_matrix[j][q];
             }
             a[i][j] = z;
             if i == j {
@@ -258,7 +284,8 @@ pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
             }
         }
     }
-    let beta = solve_dense_curves(&a, &y);
+    let mut solutions = solve_dense_curves(&a, &y)?;
+    let beta = solutions.remove(0);
     let mut w = vec![T::zero(); n];
     for j in 0..n {
         for i in 0..m {
@@ -304,16 +331,7 @@ pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
     let mut qf = Vec::with_capacity(s.query_times.len());
     let mut jac = vec![vec![T::zero(); m]; s.query_times.len()];
     let mut kval = vec![T::zero(); n];
-    let colsols: Vec<Vec<T>> = (0..m)
-        .map(|col| {
-            solve_dense_curves(
-                &a,
-                &(0..m)
-                    .map(|i| if i == col { T::one() } else { T::zero() })
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect();
+    let colsols = solutions;
     let cta: Vec<Vec<T>> = colsols
         .iter()
         .map(|colsol| {
@@ -349,7 +367,7 @@ pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
             jac[qi][col] = -z / (t.max_val(T::from_f64(1e-12)) * p);
         }
     }
-    FilipovicRkhsYieldCurveReport {
+    Ok(FilipovicRkhsYieldCurveReport {
         dual_representer_weights_beta: beta,
         fitted_instrument_prices: fitted,
         pricing_rmse_bps: rmse,
@@ -358,7 +376,13 @@ pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
         query_zero_rates: qr,
         query_instantaneous_forwards: qf,
         quote_to_zero_rate_jacobian: jac,
-    }
+    })
+}
+
+pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
+    s: &FilipovicRkhsYieldCurveSpec<T>,
+) -> FilipovicRkhsYieldCurveReport<T> {
+    try_calibrate_filipovic_rkhs_smooth_yield_curve(s).expect("invalid RKHS calibration")
 }
 
 /// Checked RKHS calibration boundary.  The legacy calibration function above
@@ -400,98 +424,15 @@ pub fn try_calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
     {
         return Err("RKHS inputs must be finite with positive times and alpha".into());
     }
-    // Form CK first, then A=(CK)C^T.  Besides avoiding four nested products in
-    // the hot path this gives a scalar conditioning check independent of AD
-    // lane values.
-    let mut k = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        for j in 0..n {
-            k[i][j] = rkhs_kernel_and_dt(s.cashflow_times[i], s.cashflow_times[j], s.decay_alpha)
-                .0
-                .val();
-        }
-    }
-    let mut ck = vec![vec![0.0; n]; m];
-    for i in 0..m {
-        for q in 0..n {
-            ck[i][q] = (0..n)
-                .map(|p| s.instrument_cashflow_matrix[i][p].val() * k[p][q])
-                .sum();
-        }
-    }
-    let mut a = vec![vec![0.0; m]; m];
-    for i in 0..m {
-        for j in 0..m {
-            a[i][j] = (0..n)
-                .map(|q| ck[i][q] * s.instrument_cashflow_matrix[j][q].val())
-                .sum::<f64>()
-                + if i == j {
-                    s.ridge_penalty_lambda.val()
-                } else {
-                    0.0
-                };
-        }
-    }
-    let mut fact = a.clone();
-    for i in 0..m {
-        let mut pivot_row = i;
-        let mut pivot_abs = 0.0_f64;
-        for (r, row) in fact.iter().enumerate().skip(i) {
-            pivot_abs = pivot_abs.max(row[i].abs());
-            if row[i].abs() > fact[pivot_row][i].abs() {
-                pivot_row = r;
-            }
-        }
-        let row_scale = fact[i].iter().map(|x| x.abs()).fold(0.0, f64::max);
-        if !row_scale.is_finite()
-            || !pivot_abs.is_finite()
-            || pivot_abs <= 64.0 * f64::EPSILON * row_scale.max(1.0)
-        {
-            return Err(format!(
-                "RKHS system is singular or ill-conditioned at pivot {i}"
-            ));
-        }
-        fact.swap(i, pivot_row);
-        let pivot = fact[i][i];
-        for r in i + 1..m {
-            let f = fact[r][i] / pivot;
-            for c in i..m {
-                fact[r][c] -= f * fact[i][c];
-            }
-        }
-    }
-    let report = calibrate_filipovic_rkhs_smooth_yield_curve(s);
+    let report = calibrate_rkhs(s)?;
     if report
-        .dual_representer_weights_beta
+        .query_discount_factors
         .iter()
-        .chain(report.fitted_instrument_prices.iter())
-        .chain(report.query_discount_factors.iter())
+        .chain(&report.query_zero_rates)
+        .chain(&report.query_instantaneous_forwards)
         .any(|x| !x.all_lanes_finite())
     {
         return Err("RKHS calibration produced non-finite values".into());
-    }
-    let residual = (0..m)
-        .map(|i| {
-            let lhs = (0..m)
-                .map(|j| a[i][j] * report.dual_representer_weights_beta[j].val())
-                .sum::<f64>();
-            let rhs = s.instrument_dirty_prices[i].val()
-                - s.instrument_cashflow_matrix[i]
-                    .iter()
-                    .map(|x| x.val())
-                    .sum::<f64>();
-            (lhs - rhs).abs()
-        })
-        .fold(0.0, f64::max);
-    let scale = s
-        .instrument_dirty_prices
-        .iter()
-        .map(|x| x.val().abs())
-        .fold(1.0, f64::max);
-    if !residual.is_finite() || residual > 1e-7 * scale {
-        return Err(format!(
-            "RKHS backward residual {residual:e} exceeds tolerance"
-        ));
     }
     Ok(report)
 }
@@ -665,6 +606,15 @@ impl<T: Real> YieldTermStructure<T> for DiscountCurveSlice<'_, T> {
     fn zero_rate(&self, t: f64) -> T {
         if t.is_nan() {
             return T::from_f64(f64::NAN);
+        }
+        if t >= 0.0
+            && self
+                .times
+                .first()
+                .is_some_and(|&first| first > 0.0 && t <= first)
+            && let Some(&discount) = self.discounts.first()
+        {
+            return -discount.ln() / self.times[0];
         }
         if t.abs() < 1e-14 {
             return T::zero();

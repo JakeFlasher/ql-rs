@@ -21,7 +21,6 @@ use crate::resolve::{ResolvedConvertibleBond, conversion_terms_at, corporate_act
 use crate::state::{TriggerStateSpace, apply_corporate_action_terms};
 use ql_math::{brent_solve, norm_cdf};
 use ql_time::{BusinessDayConvention, Date};
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Structural-engine spelling of the crate's typed pricing error.
@@ -265,6 +264,22 @@ pub(crate) fn exact_largest_remainder(
     budget_fen: Fen,
     demands: &BTreeMap<String, ExactRatio>,
 ) -> Result<ExactFenAllocationV15, CbError> {
+    allocate_exact_fen(budget_fen, demands, true)
+}
+
+// Ownership weights are not monetary caps; all available surplus is apportioned.
+pub(crate) fn exact_weight_apportionment(
+    budget_fen: Fen,
+    weights: &BTreeMap<String, ExactRatio>,
+) -> Result<ExactFenAllocationV15, CbError> {
+    allocate_exact_fen(budget_fen, weights, false)
+}
+
+fn allocate_exact_fen(
+    budget_fen: Fen,
+    demands: &BTreeMap<String, ExactRatio>,
+    hard_caps: bool,
+) -> Result<ExactFenAllocationV15, CbError> {
     let mut rows = Vec::with_capacity(demands.len());
     let mut total = ExactRatio::integer(0);
     for (id, demand) in demands {
@@ -279,7 +294,11 @@ pub(crate) fn exact_largest_remainder(
         total = total.plus(&demand)?;
         rows.push((id.clone(), demand));
     }
-    let available = budget_fen.min(total.floor()?);
+    let available = if hard_caps {
+        budget_fen.min(total.floor()?)
+    } else {
+        budget_fen
+    };
     let scale = if available == 0 || total.numerator == 0 {
         ExactRatio::integer(0)
     } else {
@@ -290,7 +309,14 @@ pub(crate) fn exact_largest_remainder(
     let mut exact = BTreeMap::new();
     for (id, demand) in &rows {
         let entitlement = scale.times(demand)?;
-        paid.insert(id.clone(), entitlement.floor()?.min(demand.floor()?));
+        paid.insert(
+            id.clone(),
+            if hard_caps {
+                entitlement.floor()?.min(demand.floor()?)
+            } else {
+                entitlement.floor()?
+            },
+        );
         exact.insert(id.clone(), entitlement);
     }
     let used = paid
@@ -314,23 +340,25 @@ pub(crate) fn exact_largest_remainder(
             ))
         })
         .collect::<Vec<_>>();
-    fractional.sort_by(|a, b| match (a.1.checked_mul(b.2), b.1.checked_mul(a.2)) {
-        (Some(lhs), Some(rhs)) => rhs.cmp(&lhs).then_with(|| a.0.cmp(&b.0)),
-        _ => a.0.cmp(&b.0),
+    fractional.sort_by(|a, b| {
+        v11_unsigned_cmp(b.1, b.2, a.1, a.2)
+            .expect("validated positive denominators")
+            .then_with(|| a.0.cmp(&b.0))
     });
     for (id, _, _, demand) in fractional {
         if remainder == 0 {
             break;
         }
         let current = *paid.get(&id).ok_or_else(|| invalid("rank row missing"))?;
-        if ExactRatio::integer(current.saturating_add(1)).checked_cmp(&demand)? != Ordering::Greater
-        {
-            paid.insert(id, current.checked_add(1).ok_or_else(v11_numeric)?);
+        let next = current.checked_add(1).ok_or_else(v11_numeric)?;
+        if !hard_caps || next <= demand.floor()? {
+            paid.insert(id, next);
             remainder -= 1;
         }
     }
-    if remainder != 0 {
-        return Err(invalid("largest-remainder residual cannot be assigned"));
+    // Hard-cap tails remain original debt, not an additional compensation claim.
+    if !hard_caps && remainder != 0 {
+        return Err(invalid("weight allocation has no positive owner"));
     }
     let residual = rows
         .iter()
@@ -3896,13 +3924,17 @@ fn eb_waterfall(
         let mut order = group
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| {
-                let product = available.checked_mul(c.3)?;
-                let fraction = product % total;
-                (fraction > 0).then_some((i, fraction, total))
+            .map(|(i, c)| {
+                let q = ExactRatio::new(available, total)?.times(&ExactRatio::integer(c.3))?;
+                Ok((i, q.numerator % q.denominator, q.denominator))
             })
-            .collect::<Vec<_>>();
-        order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| group[a.0].0.cmp(&group[b.0].0)));
+            .collect::<Result<Vec<_>, CbError>>()?;
+        order.retain(|row| row.1 > 0);
+        order.sort_by(|a, b| {
+            v11_unsigned_cmp(b.1, b.2, a.1, a.2)
+                .expect("positive denominators")
+                .then_with(|| group[a.0].0.cmp(&group[b.0].0))
+        });
         for (i, _, _) in order {
             if remainder == 0 {
                 break;
@@ -3911,6 +3943,9 @@ fn eb_waterfall(
                 allocations[i] += 1;
                 remainder -= 1;
             }
+        }
+        if remainder != 0 {
+            return Err(invalid("unallocated waterfall cash"));
         }
         for ((_, tranche, pending, _), amount) in group.iter().zip(allocations) {
             paid[*tranche] = eb_add(paid[*tranche], amount)?;
@@ -8591,9 +8626,10 @@ fn eb10_release_cash(
                     ))
                 })
                 .collect::<Vec<_>>();
-            order.sort_by(|a, b| match (a.1.checked_mul(b.2), b.1.checked_mul(a.2)) {
-                (Some(lhs), Some(rhs)) => rhs.cmp(&lhs).then_with(|| a.0.cmp(&b.0)),
-                _ => a.0.cmp(&b.0),
+            order.sort_by(|a, b| {
+                v11_unsigned_cmp(b.1, b.2, a.1, a.2)
+                    .expect("positive denominators")
+                    .then_with(|| a.0.cmp(&b.0))
             });
             for (i, _, _) in order {
                 if rem == 0 {
@@ -12006,3 +12042,6 @@ pub use eb_reorg_handoff_v14::*;
 
 pub mod substantive_consolidation_v15;
 pub use substantive_consolidation_v15::*;
+
+pub mod listed_prereorg_cap_reserve_v16;
+pub use listed_prereorg_cap_reserve_v16::*;

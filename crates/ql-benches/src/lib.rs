@@ -20,3 +20,4 @@ pub use suites::ccb_suite::{
 pub use suites::capital_margin_bnb_v15::*;
 pub use suites::ccb_curve_quote_upfront_bnb_v14::*;
 pub use suites::ccb_quote_pullback_bnb_v13::*;
+pub use suites::sa_cva_collateral_bnb_v16::*;

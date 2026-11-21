@@ -4440,3 +4440,34 @@ fn curran_zero_variance_prices_exact_fixing_averages_and_marks_atm_delta() {
     );
     TapeScope::stop_recording();
 }
+
+#[test]
+fn w16_curran_single_fixing_negative_rate_has_one_discount_factor() {
+    use ql_ad::Dual2;
+    use ql_exotics::{
+        CurranRogersShiArithmeticAsianSpec, price_curran_rogers_shi_arithmetic_asian,
+    };
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let s = CurranRogersShiArithmeticAsianSpec {
+        spot: D::variable(100.0, 0),
+        strike: c(90.0),
+        risk_free_rate: c(-0.08),
+        dividend_yield: c(0.01),
+        vol: c(0.25),
+        fixing_times: vec![c(1.2)],
+    };
+    let r = price_curran_rogers_shi_arithmetic_asian(&s);
+    let expected = ql_vol::black_scholes_price(
+        s.spot,
+        s.strike,
+        s.vol,
+        c(1.2),
+        s.risk_free_rate,
+        s.dividend_yield,
+        true,
+    );
+    assert!((r.curran_full_conditioned_price.val - expected.val).abs() < 2e-12);
+    assert!((r.curran_full_conditioned_price.d1[0] - expected.d1[0]).abs() < 1e-13);
+    assert!((r.curran_full_conditioned_price.d2[0][0] - expected.d2[0][0]).abs() < 1e-13);
+}

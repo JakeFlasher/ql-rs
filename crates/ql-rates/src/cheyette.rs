@@ -480,9 +480,9 @@ pub fn price_callable_range_accrual_hw1f<
             })
             .collect();
         for (z, w) in [
-            (-1.224744871391589, 1.0 / 6.0),
+            (-1.732_050_807_568_877_2, 1.0 / 6.0),
             (0.0, 4.0 / 6.0),
-            (1.224744871391589, 1.0 / 6.0),
+            (1.732_050_807_568_877_2, 1.0 / 6.0),
         ] {
             let mut accrual_gate = T::zero();
             for &fwd_rate in &fwd_rates {
@@ -596,15 +596,12 @@ pub fn price_cheyette_swaption_markov_projection<T: Real, C: YieldTermStructure<
     let var_n = s.sigma0 * s.sigma0 * q0 * q0 * k2_te;
     let eff_vol = (var_n / te).max_val(T::from_f64(1e-16)).sqrt();
     let kt = s.mean_reversion * te;
-    let time_weight = if kt.val().abs() < 1e-2 {
-        T::from_f64(0.5) + kt / 6.0 - kt * kt / 24.0 - kt * kt * kt / 72.0
+    let time_weight = if kt.val() >= 0.0 {
+        let e = (-kt).exp();
+        (T::one() + e * 2.0) * 2.0 / ((T::one() + e) * (T::one() + e) * 3.0)
     } else {
-        let e1 = (-kt).exp();
-        let e2 = e1 * e1;
-        let e3 = e2 * e1;
-        let num = (T::one() - e3) / 3.0 - e2 * (T::one() - e1);
-        let den = (T::one() - e2) * (T::one() - e2);
-        num * 2.0 / den.max_val(T::from_f64(1e-12))
+        let e = kt.exp();
+        (e * e + e * 2.0) * 2.0 / ((T::one() + e) * (T::one() + e) * 3.0)
     };
     let gamma_bond = ((p_tm / ann * g_tm * g_tm - s0 * wg2_sum) / q0 + wg_sum * 2.0) / q0;
     let eff_skew = -s.skew_b * time_weight / q0 + gamma_bond * 0.25;

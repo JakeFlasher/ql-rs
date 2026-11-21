@@ -1,4 +1,3 @@
-#![allow(clippy::excessive_precision)]
 use crate::BatesParams;
 use ql_ad::Real;
 pub fn replicate_cboe_vix_index<T: Real>(expiry: T, rate: T, forward: T, quotes: &[(T, T)]) -> T {
@@ -76,49 +75,20 @@ fn invert_vix_call_implied_vol<T: Real>(
     }
     let bs_undisc_f64 =
         |vol: f64| -> f64 { ql_vol::black_scholes_price(f_val, k_val, vol, t_val, 0.0, 0.0, true) };
-    let mut lo = 1e-4_f64;
-    let mut hi = 5.0_f64;
-    for _ in 0..36 {
-        let mid = 0.5 * (lo + hi);
-        if bs_undisc_f64(mid) < target_val {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
+    let mut hi = 5.0;
+    while bs_undisc_f64(hi) < target_val && hi < 1e4 {
+        hi *= 2.0;
     }
-    let mut iv_root = 0.5 * (lo + hi);
-    let h_iv = 1e-5;
-    for _ in 0..4 {
-        let r = bs_undisc_f64(iv_root) - target_val;
-        let dr = (bs_undisc_f64(iv_root + h_iv) - bs_undisc_f64(iv_root - h_iv)) / (2.0 * h_iv);
-        if dr.abs() > 1e-12 {
-            iv_root = (iv_root - r / dr).clamp(1e-4, 5.0);
-        }
-    }
-    let f_xx = (bs_undisc_f64(iv_root + h_iv) - 2.0 * bs_undisc_f64(iv_root)
-        + bs_undisc_f64(iv_root - h_iv))
-        / (h_iv * h_iv);
+    let Ok(iv_root) =
+        ql_math::brent_solve(|vol| bs_undisc_f64(vol) - target_val, 1e-8, hi, 1e-12, 100)
+    else {
+        return fallback_vol;
+    };
     let iv_t = T::from_f64(iv_root);
-    let h_t = T::from_f64(h_iv);
-    let c_up = ql_vol::black_scholes_price(
-        vix_fut,
-        strike,
-        iv_t + h_t,
-        t_exp,
-        T::zero(),
-        T::zero(),
-        true,
-    );
-    let c_dn = ql_vol::black_scholes_price(
-        vix_fut,
-        strike,
-        iv_t - h_t,
-        t_exp,
-        T::zero(),
-        T::zero(),
-        true,
-    );
-    let f_x = (c_up - c_dn) / (2.0 * h_iv);
+    let st = iv_t * t_exp.sqrt();
+    let d1 = (vix_fut.ln() - strike.ln()) / st + st * 0.5;
+    let f_x = vix_fut * t_exp.sqrt() * d1.norm_pdf();
+    let f_xx = f_x.val() * d1.val() * (d1.val() - st.val()) / iv_root;
     ql_ad::ift_lift_1d(
         iv_root,
         |s| {
@@ -232,24 +202,24 @@ pub fn evaluate_quintic_ou_spx_vix<T: Real>(
 ) -> QuinticOuVixSpxReport<T> {
     // 8-point Gauss-Hermite nodes for standard normal Z ~ N(0, 1)
     const GH_Z: [f64; 8] = [
-        -4.14454718612589,
-        -2.80248586128754,
-        -1.63651904243511,
-        -0.53907981135138,
-        0.53907981135138,
-        1.63651904243511,
-        2.80248586128754,
-        4.14454718612589,
+        -4.1445471861258945,
+        -2.8024858612875416,
+        -1.636519042435108,
+        -0.5390798113513751,
+        0.5390798113513751,
+        1.636519042435108,
+        2.8024858612875416,
+        4.1445471861258945,
     ];
     const GH_W: [f64; 8] = [
-        0.00011261453835,
-        0.00963522012073,
-        0.11723990766013,
-        0.37301225768079,
-        0.37301225768079,
-        0.11723990766013,
-        0.00963522012073,
-        0.00011261453835,
+        0.00011261453837536777,
+        0.009635220120788266,
+        0.11723990766175901,
+        0.37301225767907736,
+        0.37301225767907736,
+        0.11723990766175901,
+        0.009635220120788266,
+        0.00011261453837536777,
     ];
 
     let t_exp = expiry.max_val(T::from_f64(1e-6));
@@ -282,8 +252,8 @@ pub fn evaluate_quintic_ou_spx_vix<T: Real>(
         0.3478548451374538,
     ];
 
-    let var_x_t = p.nu * p.nu * (T::one() - (-p.kappa * t_exp * 2.0).exp())
-        / (p.kappa * 2.0).max_val(T::from_f64(1e-8));
+    let var_x_t =
+        p.nu * p.nu * t_exp * crate::short_rate::decay_integral_ratio(p.kappa * t_exp * 2.0);
     let mut vix_fut = T::zero();
     let mut vix_call_undisc = T::zero();
     let eps = T::from_f64(1e-4);
@@ -292,7 +262,8 @@ pub fn evaluate_quintic_ou_spx_vix<T: Real>(
     for (i, &gx) in GL_X.iter().enumerate() {
         let tau = 0.5 * delta * (gx + 1.0);
         let decay = (-p.kappa * (2.0 * tau)).exp();
-        let var_inc = p.nu * p.nu * (T::one() - decay) / (p.kappa * 2.0).max_val(T::from_f64(1e-8));
+        let var_inc =
+            p.nu * p.nu * tau * crate::short_rate::decay_integral_ratio(p.kappa * (2.0 * tau));
         let var_u = var_x_t * decay + var_inc;
         rho_u[i] = ((var_x_t * decay) / var_u.max_val(T::from_f64(1e-12)))
             .max_val(T::zero())
@@ -390,15 +361,15 @@ pub fn evaluate_mixed_rough_bergomi_vix<T: Real>(
         3.190_993_201_781_528,
     ];
     const GH9_W: [f64; 9] = [
-        3.960_697_726_326_438e-5,
-        0.004_943_624_275_536_947,
-        0.088_474_527_394_376_57,
+        3.960697726326438e-05,
+        0.004943624275536947,
+        0.08847452739437657,
         0.432_651_559_002_555_8,
         0.720_235_215_606_051,
         0.432_651_559_002_555_8,
-        0.088_474_527_394_376_57,
-        0.004_943_624_275_536_947,
-        3.960_697_726_326_438e-5,
+        0.08847452739437657,
+        0.004943624275536947,
+        3.960697726326438e-05,
     ];
 
     let t_exp = spec.expiry.max_val(T::from_f64(1e-4));

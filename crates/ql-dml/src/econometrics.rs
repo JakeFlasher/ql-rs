@@ -2303,6 +2303,7 @@ pub struct BarndorffNielsenHansenLundeShephardRealizedKernelAnalytics<T: Real> {
 /// $$RK_T = \gamma_0 + 2 k\!\left(\frac{1}{H+1}\right)\gamma_1 + 2 k\!\left(\frac{2}{H+1}\right)\gamma_2,$$
 /// with the cubic Parzen weight $k(x) = 1 - 6x^2 + 6x^3$ for $x \in [0, 1/2]$,
 /// alongside the $n^{1/5}$-rate MSE-optimal bandwidth $H^* = c_{\text{Parzen}}^* \xi^{4/5} n^{3/5}$.
+#[inline]
 pub fn evaluate_barndorff_nielsen_hansen_lunde_shephard_realized_kernel<T: Real>(
     spec: &BarndorffNielsenHansenLundeShephardRealizedKernelSpec<T>,
 ) -> BarndorffNielsenHansenLundeShephardRealizedKernelAnalytics<T> {
@@ -2384,6 +2385,7 @@ pub struct ChristensenOomenPodolskijUhfJumpAnalytics<T: Real> {
 /// quadratic variation to jumps, tick-level pre-averaging resolves rapid
 /// continuous volatility bursts and shows true discontinuous jumps account for
 /// only ~1%–2% of total price variation.
+#[inline]
 pub fn evaluate_christensen_oomen_podolskij_uhf_preaveraged_jump_test<T: Real>(
     spec: &ChristensenOomenPodolskijUhfJumpSpec<T>,
 ) -> ChristensenOomenPodolskijUhfJumpAnalytics<T> {
@@ -2458,6 +2460,7 @@ pub struct JacodLiMyklandPodolskijVetterPreaveragingAnalytics<T: Real> {
 /// $$\hat{C}_n^{\text{JLMPV}} = \frac{\sqrt{n}}{\theta \psi_2 (n - \theta\sqrt{n} + 2)} S_{\text{bar}} - \frac{\psi_1}{\theta^2 \psi_2}\omega^2,$$
 /// together with its exact $n^{-1/4}$-rate asymptotic variance
 /// $$\Sigma_n^{\text{JLMPV}}(\theta) = 4\left(\frac{151}{140}\theta\,IQ + \frac{12}{\theta}\hat{C}_n^{\text{JLMPV}}\omega^2 + \frac{48}{\theta^3}\omega^4\right).$$
+#[inline]
 pub fn evaluate_jacod_li_mykland_podolskij_vetter_preaveraging_rv<T: Real>(
     spec: &JacodLiMyklandPodolskijVetterPreaveragingSpec<T>,
 ) -> JacodLiMyklandPodolskijVetterPreaveragingAnalytics<T> {
@@ -2534,6 +2537,7 @@ pub struct PattonSheppardRealizedSemivarianceAnalytics<T: Real> {
 /// $$\widehat{RV}_{t+1}^{\text{SHAR}} = \beta_d^+ RS_t^+ + \beta_d^- RS_t^- + 0.32\,RV_{t,w} + 0.24\,RV_{t,m},$$
 /// capturing the empirical finding that negative ("bad") realized semivariance
 /// $RS_t^-$ strongly increases future volatility ($\beta_d^- > \beta_d^+$).
+#[inline]
 pub fn evaluate_patton_sheppard_good_bad_realized_semivariance<T: Real>(
     spec: &PattonSheppardRealizedSemivarianceSpec<T>,
 ) -> PattonSheppardRealizedSemivarianceAnalytics<T> {
@@ -2609,6 +2613,7 @@ pub struct ManciniThresholdRealizedVarianceAnalytics<T: Real> {
 /// threshold estimator achieves the Cramér–Rao lower-bound efficiency factor
 /// $\vartheta_{\text{TRV}} = 2$ for $IV$ even in the presence of finite- or
 /// infinite-activity jumps.
+#[inline]
 pub fn evaluate_mancini_threshold_realized_bipower_jump_separation<T: Real>(
     spec: &ManciniThresholdRealizedVarianceSpec<T>,
 ) -> ManciniThresholdRealizedVarianceAnalytics<T> {
@@ -2684,6 +2689,7 @@ pub struct BarndorffNielsenMultipowerVariationCltAnalytics<T: Real> {
 /// (2006) Realized Multipower Variation CLT estimators of integrated quarticity
 /// $\int_0^1 \sigma_s^4\,ds$ using exact Gaussian absolute-moment constants
 /// $\mu_{4/3}^{-3} \approx 1.8888522$ and $\mu_1^{-4} = \pi^2 / 4 \approx 2.4674011$.
+#[inline]
 pub fn evaluate_barndorff_nielsen_multipower_variation_clt<T: Real>(
     spec: &BarndorffNielsenMultipowerVariationCltSpec<T>,
 ) -> BarndorffNielsenMultipowerVariationCltAnalytics<T> {
@@ -2755,6 +2761,7 @@ pub struct AndersenDobrevSchaumburgMedRvAnalytics<T: Real> {
 /// nearest-neighbor truncation estimators:
 /// $$\text{MedRV}_N = \frac{\pi}{6 - 4\sqrt{3} + \pi}\left(\frac{N}{N - 2}\right)\sum_{i=2}^{N-1}\text{med}(|r_{i-1}|, |r_i|, |r_{i+1}|)^2,$$
 /// $$\text{MinRV}_N = \frac{\pi}{\pi - 2}\left(\frac{N}{N - 1}\right)\sum_{i=1}^{N-1}\min(|r_i|, |r_{i+1}|)^2.$$
+#[inline]
 pub fn evaluate_andersen_dobrev_schaumburg_medrv_minrv<T: Real>(
     spec: &AndersenDobrevSchaumburgMedRvSpec<T>,
 ) -> AndersenDobrevSchaumburgMedRvAnalytics<T> {
@@ -2834,6 +2841,7 @@ pub struct CorsiPirinoRenoThresholdBipowerHarAnalytics<T: Real> {
 /// realized volatility forecasting model using Threshold Bipower Variation
 /// (`TBV`) to remove small-sample jump bias and isolate the positive impact of
 /// jumps $\text{TJ}_t$ on future volatility.
+#[inline]
 pub fn evaluate_corsi_pirino_reno_threshold_bipower_har_jump_forecast<T: Real>(
     spec: &CorsiPirinoRenoThresholdBipowerHarSpec<T>,
 ) -> CorsiPirinoRenoThresholdBipowerHarAnalytics<T> {
@@ -3316,6 +3324,7 @@ pub struct BollerslevLiTodorovContinuousDiscontinuousBetaReport<T: Real> {
 }
 
 /// Evaluates Bollerslev, Li & Todorov (2016) continuous vs. discontinuous intraday beta decomposition.
+#[inline]
 pub fn evaluate_bollerslev_li_todorov_continuous_discontinuous_beta<T: Real>(
     cfg: &BollerslevLiTodorovContinuousDiscontinuousBetaConfig<T>,
 ) -> BollerslevLiTodorovContinuousDiscontinuousBetaReport<T> {
@@ -3408,6 +3417,7 @@ pub struct KalninaLintonEndogenousDiurnalNoiseTsrvReport<T: Real> {
 }
 
 /// Evaluates Kalnina & Linton (2008) modified Two-Scales Realized Volatility under endogenous & diurnal noise.
+#[inline]
 pub fn evaluate_kalnina_linton_endogenous_diurnal_noise_tsrv<T: Real>(
     cfg: &KalninaLintonEndogenousDiurnalNoiseTsrvConfig<T>,
 ) -> KalninaLintonEndogenousDiurnalNoiseTsrvReport<T> {
@@ -3502,6 +3512,7 @@ pub struct AndersenBollerslevMeddahiRvForecastReport<T: Real> {
 /// Evaluates the Andersen, Bollerslev & Meddahi (2005) quarticity-based
 /// measurement-error correction for Mincer–Zarnowitz volatility forecast $R^2$
 /// regressions.
+#[inline]
 pub fn evaluate_andersen_bollerslev_meddahi_rv_forecast_error_correction<T: Real>(
     cfg: &AndersenBollerslevMeddahiRvForecastConfig<T>,
 ) -> AndersenBollerslevMeddahiRvForecastReport<T> {
@@ -3590,6 +3601,7 @@ pub struct AitSahaliaFanXiuSynchronizedQmleCovReport<T: Real> {
 
 /// Evaluates the Aït-Sahalia, Fan & Xiu (2010) refresh-time synchronized
 /// polarization QMLE estimator for high-frequency covariance and correlation.
+#[inline]
 pub fn evaluate_ait_sahalia_fan_xiu_hayashi_yoshida_qmle_covariance<T: Real>(
     cfg: &AitSahaliaFanXiuSynchronizedQmleCovConfig<T>,
 ) -> AitSahaliaFanXiuSynchronizedQmleCovReport<T> {
@@ -3667,6 +3679,7 @@ pub struct TodorovTauchenActivitySignatureReport<T: Real> {
 ///
 /// Reference: Todorov, V. & Tauchen, G. (2010), *"Activity Signature Functions for High-Frequency
 /// Data Analysis"*, *Journal of Econometrics* 154(2), 125–144.
+#[inline]
 pub fn evaluate_todorov_tauchen_activity_signature_jump_diffusion<T: Real>(
     cfg: &TodorovTauchenActivitySignatureConfig<T>,
 ) -> TodorovTauchenActivitySignatureReport<T> {
@@ -3754,6 +3767,7 @@ pub struct JacodTodorovCojumpTestReport<T: Real> {
 ///
 /// Reference: Jacod, J. & Todorov, V. (2009), *"Testing for Common Arrivals of Jumps for Discretely
 /// Observed Multidimensional Processes"*, *Annals of Statistics* 37(4), 1792–1838.
+#[inline]
 pub fn evaluate_jacod_todorov_bivariate_cojump_test<T: Real>(
     cfg: &JacodTodorovCojumpTestConfig<T>,
 ) -> JacodTodorovCojumpTestReport<T> {
@@ -5019,6 +5033,7 @@ pub struct MeddahiEigenfunctionRvMetrics<S: Real> {
 }
 
 /// Evaluates the Meddahi (2002) eigenfunction comparison of Integrated vs Realized Volatility.
+#[inline]
 pub fn evaluate_meddahi_eigenfunction_realized_volatility_noise<S: Real>(
     spec: &MeddahiEigenfunctionRvSpec<S>,
 ) -> MeddahiEigenfunctionRvMetrics<S> {
@@ -5106,6 +5121,7 @@ fn smooth_abs_normal_moment<S: Real>(p: S) -> S {
 }
 
 /// Evaluates the Kinnebrock & Podolskij (2008) general-function bipower variation CLT metrics.
+#[inline]
 pub fn evaluate_kinnebrock_podolskij_bipower_clt_variance<S: Real>(
     spec: &KinnebrockPodolskijBipowerCltSpec<S>,
 ) -> KinnebrockPodolskijBipowerCltMetrics<S> {
@@ -5167,6 +5183,7 @@ pub struct JacodPodolskijVetterQvMetrics<S: Real> {
 }
 
 /// Evaluates the Jacod, Podolskij & Vetter (2010) noisy quadratic variation pre-averaging metrics.
+#[inline]
 pub fn evaluate_jacod_podolskij_vetter_noisy_quadratic_variation<S: Real>(
     spec: &JacodPodolskijVetterQvSpec<S>,
 ) -> JacodPodolskijVetterQvMetrics<S> {
@@ -5234,6 +5251,7 @@ pub struct GloterJacodMeasurementErrorMetrics<S: Real> {
 }
 
 /// Evaluates the Gloter & Jacod (2001) LAN Fisher information and Cramér–Rao bound under measurement error.
+#[inline]
 pub fn evaluate_gloter_jacod_diffusions_with_measurement_errors<S: Real>(
     spec: &GloterJacodMeasurementErrorSpec<S>,
 ) -> GloterJacodMeasurementErrorMetrics<S> {
@@ -5289,6 +5307,7 @@ pub struct FanWangWaveletJumpRvMetrics<S: Real> {
 }
 
 /// Evaluates the Fan & Wang (2007) wavelet jump separation and multi-scale integrated volatility.
+#[inline]
 pub fn evaluate_fan_wang_wavelet_jump_realized_volatility<S: Real>(
     spec: &FanWangWaveletJumpRvSpec<S>,
 ) -> FanWangWaveletJumpRvMetrics<S> {
@@ -5347,6 +5366,7 @@ pub struct BnhlsSubsampledRealizedKernelMetrics<S> {
 
 /// Evaluates the Barndorff-Nielsen, Hansen, Lunde & Shephard (2011)
 /// subsampled realized kernel and bias-corrected realized variance.
+#[inline]
 pub fn evaluate_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv<S: Real>(
     spec: &BnhlsSubsampledRealizedKernelSpec<S>,
 ) -> BnhlsSubsampledRealizedKernelMetrics<S> {
@@ -5412,6 +5432,7 @@ pub struct TauchenTodorovRealizedLaplaceMetrics<S> {
 
 /// Evaluates the Todorov & Tauchen (2012) Realized Laplace Transform of
 /// volatility and its asymptotic CLT standard error.
+#[inline]
 pub fn evaluate_tauchen_todorov_realized_laplace_transform_volatility<S: Real>(
     spec: &TauchenTodorovRealizedLaplaceSpec<S>,
 ) -> TauchenTodorovRealizedLaplaceMetrics<S> {
@@ -5477,6 +5498,7 @@ pub struct ReissSpectralVolatilityMetrics<S> {
 
 /// Evaluates the Reiß (2011) asymptotic-equivalence spectral volatility estimator
 /// and minimax $n^{-1/4}$ standard error.
+#[inline]
 pub fn evaluate_reiss_asymptotic_equivalence_spectral_volatility<S: Real>(
     spec: &ReissSpectralVolatilitySpec<S>,
 ) -> ReissSpectralVolatilityMetrics<S> {
@@ -5542,6 +5564,7 @@ pub struct XiuHighFrequencyQmleMetrics<S> {
 
 /// Evaluates the Xiu (2010) high-frequency QMLE integrated variance estimator
 /// and rate-optimal $n^{-1/4}$ asymptotic standard error.
+#[inline]
 pub fn evaluate_xiu_high_frequency_qmle_volatility<S: Real>(
     spec: &XiuHighFrequencyQmleSpec<S>,
 ) -> XiuHighFrequencyQmleMetrics<S> {
@@ -5609,6 +5632,7 @@ pub struct MyklandZhangBlockMartingaleMetrics<S> {
 
 /// Evaluates the Mykland & Zhang (2009) block-constant martingale asymptotic
 /// variance inflation factor and standard error.
+#[inline]
 pub fn evaluate_mykland_zhang_block_martingale_volatility_efficiency<S: Real>(
     spec: &MyklandZhangBlockMartingaleSpec<S>,
 ) -> MyklandZhangBlockMartingaleMetrics<S> {
@@ -5668,6 +5692,7 @@ pub struct LintonWhangQuantilogramMetrics<S: Real> {
 /// Evaluates the Linton & Whang (2007) quantilogram $\hat{\rho}_\alpha(k)$ and its multi-lag
 /// Box–Pierce portmanteau statistic $Q_\alpha(K)$ for testing directional predictability in
 /// heavy-tailed financial return series without moment assumptions.
+#[inline]
 pub fn evaluate_linton_whang_quantilogram_directional_predictability<S: Real>(
     spec: &LintonWhangQuantilogramSpec<S>,
 ) -> LintonWhangQuantilogramMetrics<S> {
@@ -5735,6 +5760,7 @@ pub struct CorsiAudrinoRenoHarCascadeMetrics<S: Real> {
 /// Evaluates the Corsi, Audrino & Renò (2012) Heterogeneous Autoregressive with Leverage (HAR-L)
 /// volatility cascade, combining high-frequency daily traders, medium-frequency weekly rebalancing,
 /// and low-frequency monthly institutional horizons into a parsimonious long-memory forecast.
+#[inline]
 pub fn evaluate_corsi_audrino_reno_har_realized_volatility_cascade<S: Real>(
     spec: &CorsiAudrinoRenoHarCascadeSpec<S>,
 ) -> CorsiAudrinoRenoHarCascadeMetrics<S> {
@@ -5806,6 +5832,7 @@ pub struct TodorovBollerslevJumpBetaMetrics<S: Real> {
 /// Evaluates the Todorov & Bollerslev (2010) high-frequency disentangled continuous and
 /// jump beta estimators $(\hat{\beta}_i^c, \hat{\beta}_i^d)$, using truncated bipower variation
 /// for diffusive co-movement and quartic multipower variation to isolate systematic jump risk.
+#[inline]
 pub fn evaluate_todorov_bollerslev_disentangled_continuous_jump_beta<S: Real>(
     spec: &TodorovBollerslevJumpBetaSpec<S>,
 ) -> TodorovBollerslevJumpBetaMetrics<S> {
@@ -5870,6 +5897,7 @@ pub struct AndersenBollerslevDobrevJumpMetrics<S: Real> {
 /// Evaluates the Andersen, Bollerslev & Dobrev (2007) sequential jump-filtering and
 /// semimartingale standardization diagnostic, showing that standardizing daily returns by
 /// jump-filtered bipower volatility $\sqrt{BV_t}$ restores Gaussianity after removing discrete jumps.
+#[inline]
 pub fn evaluate_andersen_bollerslev_dobrev_sequential_jump_variation<S: Real>(
     spec: &AndersenBollerslevDobrevJumpSpec<S>,
 ) -> AndersenBollerslevDobrevJumpMetrics<S> {
@@ -5929,6 +5957,7 @@ pub struct BarndorffNielsenVeraartVolOfVolMetrics<S: Real> {
 /// of volatility (SVV) estimator, recovering the quadratic variation of spot variance $[\sigma^2]_T$
 /// from overlapping/non-overlapping local realized variance blocks after subtracting the
 /// asymptotic $2\sigma_t^4 / K_{\text{block}}$ finite-sample estimation bias.
+#[inline]
 pub fn evaluate_barndorff_nielsen_veraart_stochastic_vol_of_vol<S: Real>(
     spec: &BarndorffNielsenVeraartVolOfVolSpec<S>,
 ) -> BarndorffNielsenVeraartVolOfVolMetrics<S> {
@@ -5990,6 +6019,7 @@ pub struct CorsiMittnikPigorschVoVMetrics<S: Real> {
 /// Evaluates the Corsi et al. (2008) HAR-GARCH-NIG model for the volatility of realized
 /// volatility, capturing strong clustering in the residuals of HAR realized volatility
 /// regressions and non-Gaussian Normal-Inverse Gaussian (NIG) heavy tails.
+#[inline]
 pub fn evaluate_corsi_mittnik_pigorsch_volatility_of_realized_volatility<S: Real>(
     spec: &CorsiMittnikPigorschVoVSpec<S>,
 ) -> CorsiMittnikPigorschVoVMetrics<S> {
@@ -6050,6 +6080,7 @@ pub struct BrandtDieboldRangeCovarianceMetrics<S: Real> {
 /// Evaluates the Brandt & Diebold (2006) no-arbitrage range-based covariance estimator,
 /// exploiting triangular parity ($\Delta s_{\text{cross}} = \Delta s_1 - \Delta s_2$) and Parkinson's
 /// $(4\ln 2)^{-1}$ range variance scaling to achieve $5\times$ higher efficiency than daily squared returns.
+#[inline]
 pub fn evaluate_brandt_diebold_no_arbitrage_range_covariance<S: Real>(
     spec: &BrandtDieboldRangeCovarianceSpec<S>,
 ) -> BrandtDieboldRangeCovarianceMetrics<S> {
@@ -6110,6 +6141,7 @@ pub struct HuangTauchenJumpContributionMetrics<S: Real> {
 /// Evaluates the Huang & Tauchen (2005) relative jump contribution estimator $RJ_t$ and
 /// the log-scale Tripower Quarticity ratio statistic $z_{\text{TP},\log}$, which exhibits
 /// superior finite-sample size and power against microstructure noise compared to linear difference tests.
+#[inline]
 pub fn evaluate_huang_tauchen_relative_jump_contribution_z_statistic<S: Real>(
     spec: &HuangTauchenJumpContributionSpec<S>,
 ) -> HuangTauchenJumpContributionMetrics<S> {
@@ -6176,6 +6208,7 @@ pub struct McAleerMedeirosHarstMetrics<S: Real> {
 /// Evaluates the McAleer & Medeiros (2008) HARST model, nesting Corsi's multi-horizon HAR
 /// cascade within a logistic smooth-transition architecture that increases short- and medium-horizon
 /// volatility persistence when standardized returns cross negative stress thresholds.
+#[inline]
 pub fn evaluate_mcaleer_medeiros_multiple_regime_smooth_transition_har<S: Real>(
     spec: &McAleerMedeirosHarstSpec<S>,
 ) -> McAleerMedeirosHarstMetrics<S> {
@@ -6236,6 +6269,7 @@ pub struct GobbiManciniJumpCovariationReport<S> {
 /// Evaluates the Gobbi & Mancini (2012) double-threshold realized covariation estimator,
 /// separating continuous Brownian covariation $\int_0^T \rho_s \sigma_{1,s} \sigma_{2,s} ds$ from
 /// simultaneous co-jumps $\sum_{s \le T} \Delta X_{1,s} \Delta X_{2,s}$.
+#[inline]
 pub fn evaluate_gobbi_mancini_semimartingale_jump_truncation_covariation<S: Real>(
     cfg: &GobbiManciniJumpCovariationConfig<S>,
 ) -> GobbiManciniJumpCovariationReport<S> {
@@ -6307,6 +6341,7 @@ pub struct BarndorffNielsenShephardWinkelMpvReport<S> {
 /// variation in the presence of jumps of Blumenthal–Getoor activity index $\beta_{\text{BG}}$,
 /// quantifying both the asymptotic Gaussian CLT variance when $\max r_j < 1$ and the finite-sample
 /// jump bias scaling as $M^{-(1 - \max r_j / 2)}$.
+#[inline]
 pub fn evaluate_barndorff_nielsen_shephard_winkel_levy_multipower_variation<S: Real>(
     cfg: &BarndorffNielsenShephardWinkelMpvConfig<S>,
 ) -> BarndorffNielsenShephardWinkelMpvReport<S> {
@@ -6371,6 +6406,7 @@ pub struct MyklandZhangDiffusionAnovaReport<S> {
 /// Evaluates the Mykland & Zhang (2006) high-frequency ANOVA decomposition for Itô processes
 /// $dY_t = \beta_t dX_t + dZ_t$ with $[X, Z]_T = 0$, estimating the residual quadratic variation
 /// $[Z, Z]_T = [Y, Y]_T - \int_0^T \beta_t^2 d[X, X]_t$ with exact second-order block bias correction.
+#[inline]
 pub fn evaluate_mykland_zhang_econometrics_of_high_frequency_data_anova<S: Real>(
     cfg: &MyklandZhangDiffusionAnovaConfig<S>,
 ) -> MyklandZhangDiffusionAnovaReport<S> {
@@ -6434,6 +6470,7 @@ pub struct KristensenFilteredSpotVolatilityReport<S> {
 /// $\hat{\sigma}_\tau^2 = \sum_{i=1}^n K_h(t_i - \tau) (\Delta Y_{t_i})^2$, computing the exact
 /// $O(n^{-1/5})$ MSE-optimal bandwidth for smooth spot volatility trajectories and its resulting
 /// bias-variance trade-off.
+#[inline]
 pub fn evaluate_kristensen_nonparametric_filtered_spot_volatility<S: Real>(
     cfg: &KristensenFilteredSpotVolatilityConfig<S>,
 ) -> KristensenFilteredSpotVolatilityReport<S> {
@@ -6498,6 +6535,7 @@ pub struct VeraartJumpPartInferenceReport<S> {
 /// $JV_T = \sum_{s \le T} (\Delta X_s)^2 = \[X,X\]_T - \int_0^T \sigma_s^2 ds$: unlike no-jump tests
 /// conducted under $H_0: JV_T = 0$, valid confidence intervals for positive $JV_T > 0$ must include
 /// the jump-modulated variance component $V_{\text{jump}}$ in addition to the diffusive quarticity.
+#[inline]
 pub fn evaluate_veraart_realized_multipower_variation_stochastic_volatility<S: Real>(
     cfg: &VeraartJumpPartInferenceConfig<S>,
 ) -> VeraartJumpPartInferenceReport<S> {
@@ -6562,6 +6600,7 @@ pub struct LeeHannigSmallJumpTestMetrics<S: Real> {
 
 /// Evaluates the Lee–Hannig (2010) nonparametric test disentangling finite-activity large
 /// Poisson jumps from infinite-activity small Lévy jumps.
+#[inline]
 pub fn evaluate_lee_hannig_infinite_activity_levy_small_jump_test<S: Real>(
     spec: &LeeHannigSmallJumpTestSpec<S>,
 ) -> LeeHannigSmallJumpTestMetrics<S> {
@@ -6637,6 +6676,7 @@ pub struct TodorovCharacteristicJumpStochVolMetrics<S: Real> {
 
 /// Evaluates Todorov's (2009) semiparametric multipower and empirical characteristic function
 /// estimator for continuous-time stochastic volatility models with jumps.
+#[inline]
 pub fn evaluate_todorov_multipower_characteristic_jump_stochastic_vol<S: Real>(
     spec: &TodorovCharacteristicJumpStochVolSpec<S>,
 ) -> TodorovCharacteristicJumpStochVolMetrics<S> {
@@ -6705,6 +6745,7 @@ pub struct ZhangMultiscaleRealizedVolMetrics<S: Real> {
 
 /// Evaluates Zhang's (2006) Multi-Scale Realized Volatility (`MSRV`) estimator achieving the
 /// parametric rate $O_p(n^{-1/4})$ under market microstructure noise.
+#[inline]
 pub fn evaluate_zhang_multiscale_realized_volatility_efficient_estimator<S: Real>(
     spec: &ZhangMultiscaleRealizedVolSpec<S>,
 ) -> ZhangMultiscaleRealizedVolMetrics<S> {
@@ -6777,6 +6818,7 @@ pub struct CurciCorsiDiscreteSineRealizedVolMetrics<S: Real> {
 
 /// Evaluates the Curci–Corsi (2012) Discrete Sine Transform (`DST`) exact diagonalization of
 /// multi-scale realized volatility under market microstructure noise.
+#[inline]
 pub fn evaluate_curci_corsi_discrete_sine_transform_realized_volatility<S: Real>(
     spec: &CurciCorsiDiscreteSineRealizedVolSpec<S>,
 ) -> CurciCorsiDiscreteSineRealizedVolMetrics<S> {
@@ -6837,6 +6879,7 @@ pub struct MyklandZhangAnovaDiffusionVolMetrics<S: Real> {
 
 /// Evaluates the Mykland & Zhang (2006) ANOVA for diffusions and Itô processes with second-order
 /// discretization curvature correction (*Annals of Statistics* 34(4), 1931-1963).
+#[inline]
 pub fn evaluate_mykland_zhang_anova_diffusion_discretization_volatility<S: Real>(
     spec: &MyklandZhangAnovaDiffusionVolSpec<S>,
 ) -> MyklandZhangAnovaDiffusionVolMetrics<S> {
@@ -6898,6 +6941,7 @@ pub struct PattonVolatilityForecastRobustLossMetrics<S: Real> {
 
 /// Evaluates the Patton (2011) proxy-noise-robust volatility forecast evaluation loss functions
 /// (*Journal of Econometrics* 160(1), 246-256).
+#[inline]
 pub fn evaluate_patton_volatility_forecast_robust_qlike_mse_loss<S: Real>(
     spec: &PattonVolatilityForecastRobustLossSpec<S>,
 ) -> PattonVolatilityForecastRobustLossMetrics<S> {
@@ -6960,6 +7004,7 @@ pub struct AitSahaliaMyklandRandomDiscreteSamplingMetrics<S: Real> {
 
 /// Evaluates the Aït-Sahalia & Mykland (2003) decomposition of continuous-time diffusion estimation
 /// error into the Cost of Discreteness and Cost of Randomness (*Econometrica* 71(2), 483-549).
+#[inline]
 pub fn evaluate_ait_sahalia_mykland_effects_of_random_discrete_sampling<S: Real>(
     spec: &AitSahaliaMyklandRandomDiscreteSamplingSpec<S>,
 ) -> AitSahaliaMyklandRandomDiscreteSamplingMetrics<S> {
@@ -7022,6 +7067,7 @@ pub struct BarndorffNielsenShephardRvErrorCltMetrics<S: Real> {
 
 /// Evaluates the Barndorff-Nielsen & Shephard (2002) realized volatility error mixed-normal CLT
 /// and state-space signal extraction (*JRSS Series B* 64(2), 253-280).
+#[inline]
 pub fn evaluate_barndorff_nielsen_shephard_realized_volatility_error_clt<S: Real>(
     spec: &BarndorffNielsenShephardRvErrorCltSpec<S>,
 ) -> BarndorffNielsenShephardRvErrorCltMetrics<S> {
@@ -7090,6 +7136,7 @@ pub struct BnsQuarticityMetrics<S: Real = f64> {
     pub asymptotic_se: S,
     pub drift_adjustment: S,
 }
+#[inline]
 pub fn evaluate_bns_quarticity<S: Real>(spec: &BnsQuarticitySpec<S>) -> BnsQuarticityMetrics<S> {
     let realized_variance = spec.realized_variance;
     let realized_quarticity = spec.realized_quarticity;

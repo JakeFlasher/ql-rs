@@ -353,16 +353,14 @@ pub fn evaluate_bansal_yaron_long_run_risks_sdf<T: Real>(
     // A_1 = (1 - 1/psi) / (1 - kappa_1 * rho_x)
     let a1 = (T::one() - inv_psi) / (T::one() - k1 * spec.growth_persistence_rho_x);
 
-    // A_2 = 0.5 * ((theta - theta/psi)^2 + (theta * kappa_1 * A_1 * phi_e)^2) / (theta * (1 - kappa_1 * nu_sigma))
-    let term_c = theta - theta * inv_psi;
-    let term_x = theta * k1 * a1 * spec.growth_shock_scale_phi_e;
-    let a2 = T::from_f64(0.5) * (term_c * term_c + term_x * term_x)
-        / (theta * (T::one() - k1 * spec.volatility_persistence_nu_sigma));
-
-    // Market prices of short-run consumption shock (eta), long-run growth shock (e), and vol shock (w):
+    let growth_loading =
+        k1 * spec.growth_shock_scale_phi_e / (T::one() - k1 * spec.growth_persistence_rho_x);
+    let a2_scale = (T::one() + growth_loading * growth_loading) * 0.5
+        / (T::one() - k1 * spec.volatility_persistence_nu_sigma);
+    let a2 = (T::one() - gamma) * (T::one() - inv_psi) * a2_scale;
     let lam_m = gamma;
-    let lam_e = (T::one() - theta) * k1 * a1 * spec.growth_shock_scale_phi_e;
-    let lam_w = (T::one() - theta) * k1 * a2 * spec.vol_of_vol_sigma_w;
+    let lam_e = (gamma - inv_psi) * growth_loading;
+    let lam_w = (gamma - inv_psi) * (T::one() - gamma) * a2_scale * k1 * spec.vol_of_vol_sigma_w;
 
     // Consumption-wealth claim betas and total risk premium:
     let beta_m_e = k1 * a1 * spec.growth_shock_scale_phi_e;
@@ -2307,6 +2305,7 @@ pub struct BrunnermeierPedersenMarginSpiralLiquidityAnalytics<T: Real> {
 /// or market illiquidity ($\partial m / \partial \Lambda = \psi_m > 0$), a
 /// funding shock triggers an endogenous liquidity multiplier:
 /// $$M_{\text{spiral}} = \frac{1}{1 - \phi_t \left(\psi_m \, x_{\text{spec}} + \frac{x_{\text{spec}}}{W_t}\right)} > 1.$$
+#[inline]
 pub fn evaluate_brunnermeier_pedersen_margin_spiral_liquidity<T: Real>(
     spec: &BrunnermeierPedersenMarginSpiralLiquiditySpec<T>,
 ) -> BrunnermeierPedersenMarginSpiralLiquidityAnalytics<T> {
@@ -2379,6 +2378,7 @@ pub struct GabaixGranularOriginsMacroVolatilityAnalytics<T: Real> {
 /// $N^{-(1 - 1/\zeta)}$ (or $1/\ln N$ at the Zipf limit $\zeta \to 1$), so
 /// microeconomic shocks to the largest 100 firms generate macro business-cycle
 /// fluctuations.
+#[inline]
 pub fn evaluate_gabaix_granular_residual_macro_volatility<T: Real>(
     spec: &GabaixGranularOriginsMacroVolatilitySpec<T>,
 ) -> GabaixGranularOriginsMacroVolatilityAnalytics<T> {
@@ -2456,6 +2456,7 @@ pub struct AdrianEtulaMuirBrokerDealerLeverageAnalytics<T: Real> {
 /// **negatively** on broker-dealer leverage growth $\Delta \ln L_t^{\text{BD}}$
 /// and commands a positive cross-sectional price of risk $\tilde{\lambda}_{\text{Lev}} > 0$:
 /// $$m_t^{\text{AEM}} - \mathbb{E}\left[m_t^{\text{AEM}}\right] = -\frac{\tilde{\lambda}_{\text{Lev}}}{\sigma_{\text{Lev}}^2}\Delta\ln L_t^{\text{BD}}, \qquad \mathbb{E}[R_i^e] = \beta_{i,\text{Lev}}\tilde{\lambda}_{\text{Lev}}\left(1 + 0.15\sigma_{\text{Lev}}^2\right) + 0.08\beta_{i,\text{Lev}}\Delta\ln L_t^{\text{BD}}.$$
+#[inline]
 pub fn evaluate_adrian_etula_muir_broker_dealer_leverage_sdf<T: Real>(
     spec: &AdrianEtulaMuirBrokerDealerLeverageSpec<T>,
 ) -> AdrianEtulaMuirBrokerDealerLeverageAnalytics<T> {
@@ -2529,6 +2530,7 @@ pub struct BansalKikuShaliastovichYaronVolatilityLrrAnalytics<T: Real> {
 /// ($A_{\sigma} < 0$) and carry a negative market price of volatility risk
 /// $\lambda_\sigma < 0$:
 /// $$\lambda_x = \frac{\gamma - 1/\psi}{1 - \kappa_1 \rho_x}, \qquad \lambda_\sigma = -\frac{1}{2}\frac{(\gamma - 1)(\gamma - 1/\psi)}{1 - \kappa_1 \nu_\sigma}\left(1 + \frac{\kappa_1^2 \varphi_e^2}{(1 - \kappa_1 \rho_x)^2}\right)\sigma_w.$$
+#[inline]
 pub fn evaluate_bansal_kiku_shaliastovich_yaron_macro_volatility_lrr<T: Real>(
     spec: &BansalKikuShaliastovichYaronVolatilityLrrSpec<T>,
 ) -> BansalKikuShaliastovichYaronVolatilityLrrAnalytics<T> {
@@ -2617,6 +2619,7 @@ pub struct ConstantinidesDuffieHeterogeneousSdfAnalytics<T: Real> {
 /// macroeconomic recessions:
 /// $$M_{t+1}^{\text{CD}} = \beta\exp\!\left(-\gamma\Delta c_{t+1} + \frac{\gamma(\gamma + 1)}{2}y_{t+1}^2\right),$$
 /// $$\text{ERP}^{\text{CD}} = \left[\gamma + \frac{\gamma(\gamma + 1)}{2}b_{\text{cd}}\right]\sigma_c^2.$$
+#[inline]
 pub fn evaluate_constantinides_duffie_heterogeneous_idiosyncratic_sdf<T: Real>(
     spec: &ConstantinidesDuffieHeterogeneousSdfSpec<T>,
 ) -> ConstantinidesDuffieHeterogeneousSdfAnalytics<T> {
@@ -2695,6 +2698,7 @@ pub struct KoganPapanikolaouIstShockSdfAnalytics<T: Real> {
 /// price of risk $-\gamma_x$, value firms ($f_{\text{value}} < f_{\text{growth}}$)
 /// earn higher expected returns and positive unconditional CAPM alphas:
 /// $$\mathbb{E}[R_i^e] = \beta_{i,z}\gamma_z\sigma_z^2 - f_i\,\beta_{\text{PVGO},x}\gamma_x\sigma_x^2.$$
+#[inline]
 pub fn evaluate_kogan_papanikolaou_investment_specific_technology_sdf<T: Real>(
     spec: &KoganPapanikolaouIstShockSdfSpec<T>,
 ) -> KoganPapanikolaouIstShockSdfAnalytics<T> {
@@ -2771,6 +2775,7 @@ pub struct BarroRietzRareDisasterSdfAnalytics<T: Real> {
 /// Evaluates the Barro (2006, *QJE* 121(3), Eq. 11) rare-disaster asset pricing
 /// model with partial government bill default loss $q_d d$ during disasters:
 /// $$r^e - r^f = \gamma\sigma_c^2 + p\,(b - q_d d)\left[(1 - b)^{-\gamma} - 1\right].$$
+#[inline]
 pub fn evaluate_barro_rietz_rare_macro_disaster_partial_default_sdf<T: Real>(
     spec: &BarroRietzRareDisasterSdfSpec<T>,
 ) -> BarroRietzRareDisasterSdfAnalytics<T> {
@@ -2841,6 +2846,7 @@ pub struct GomesKoganZhangProductionCrossSectionAnalytics<T: Real> {
 /// equilibrium production asset pricing model in which firm size $M_i$ and
 /// book-to-market $B_i / M_i$ summarize firm-level conditional market beta
 /// $\beta_{i,t}$ across assets-in-place and growth options.
+#[inline]
 pub fn evaluate_gomes_kogan_zhang_production_equilibrium_size_bm_sdf<T: Real>(
     spec: &GomesKoganZhangProductionCrossSectionSpec<T>,
 ) -> GomesKoganZhangProductionCrossSectionAnalytics<T> {
@@ -3327,6 +3333,7 @@ pub struct GarleanuKoganPanageasDisplacementRiskSdfReport<T: Real> {
 }
 
 /// Evaluates Gârleanu, Kogan & Panageas (2012) overlapping-generations displacement risk SDF and value premium.
+#[inline]
 pub fn evaluate_garleanu_kogan_panageas_displacement_risk_sdf<T: Real>(
     cfg: &GarleanuKoganPanageasDisplacementRiskSdfConfig<T>,
 ) -> GarleanuKoganPanageasDisplacementRiskSdfReport<T> {
@@ -3422,6 +3429,7 @@ pub struct BeloLinBazdreschLaborHiringInvestmentSdfReport<T: Real> {
 }
 
 /// Evaluates Belo, Lin & Bazdresch (2014) labor hiring and investment Q-theory return predictability.
+#[inline]
 pub fn evaluate_belo_lin_bazdresch_labor_hiring_investment_sdf<T: Real>(
     cfg: &BeloLinBazdreschLaborHiringInvestmentSdfConfig<T>,
 ) -> BeloLinBazdreschLaborHiringInvestmentSdfReport<T> {
@@ -3524,6 +3532,7 @@ pub struct AiCroceLiIntangibleCapitalSdfReport<T: Real> {
 /// model where intangible organizational growth options hedge positive long-run
 /// productivity shocks, generating a lower risk exposure for growth firms than
 /// tangible-intensive value firms.
+#[inline]
 pub fn evaluate_ai_croce_li_intangible_capital_growth_option_sdf<T: Real>(
     cfg: &AiCroceLiIntangibleCapitalSdfConfig<T>,
 ) -> AiCroceLiIntangibleCapitalSdfReport<T> {
@@ -3617,6 +3626,7 @@ pub struct EisfeldtPapanikolaouOrgCapitalSdfReport<T: Real> {
 /// Evaluates the Eisfeldt & Papanikolaou (2013) production-based asset pricing
 /// model where organization capital embodied in key talent exposes shareholders
 /// to frontier technology shocks via employees' outside options.
+#[inline]
 pub fn evaluate_eisfeldt_papanikolaou_organization_capital_sdf<T: Real>(
     cfg: &EisfeldtPapanikolaouOrgCapitalSdfConfig<T>,
 ) -> EisfeldtPapanikolaouOrgCapitalSdfReport<T> {
@@ -3688,6 +3698,7 @@ pub struct LinPalazzoYangOldCapitalAgeSdfReport<T: Real> {
 ///
 /// Reference: Lin, X., Palazzo, D. & Yang, F. (2020), *"The Risks of Old Capital Age: Asset Pricing
 /// Implications of Technology Adoption"*, *Journal of Monetary Economics* 115, 145–161.
+#[inline]
 pub fn evaluate_lin_palazzo_yang_old_capital_mortality_sdf<T: Real>(
     cfg: &LinPalazzoYangOldCapitalAgeSdfConfig<T>,
 ) -> LinPalazzoYangOldCapitalAgeSdfReport<T> {
@@ -3764,6 +3775,7 @@ pub struct CroceKungNguyenSchmidFiscalSdfReport<T: Real> {
 ///
 /// Reference: Croce, M. M., Kung, H., Nguyen, T. T. & Schmid, L. (2012), *"Fiscal Policies and
 /// Asset Prices"*, *Review of Financial Studies* 25(9), 2635–2672.
+#[inline]
 pub fn evaluate_croce_kung_nguyen_schmid_fiscal_uncertainty_sdf<T: Real>(
     cfg: &CroceKungNguyenSchmidFiscalSdfConfig<T>,
 ) -> CroceKungNguyenSchmidFiscalSdfReport<T> {
@@ -5148,6 +5160,7 @@ pub struct VanBinsbergenBrandtKoijenStripSdfReport<S: Real> {
 }
 
 /// Evaluates the Van Binsbergen, Brandt & Koijen (2012) short-horizon equity dividend strip SDF model.
+#[inline]
 pub fn evaluate_van_binsbergen_brandt_koijen_short_dividend_strip_sdf<S: Real>(
     cfg: &VanBinsbergenBrandtKoijenStripSdfConfig<S>,
 ) -> VanBinsbergenBrandtKoijenStripSdfReport<S> {
@@ -5210,6 +5223,7 @@ pub struct SantosVeronesiLaborShareSdfReport<S: Real> {
 }
 
 /// Evaluates the Santos & Veronesi (2006) labor-income-to-consumption share SDF model.
+#[inline]
 pub fn evaluate_santos_veronesi_labor_income_share_sdf<S: Real>(
     cfg: &SantosVeronesiLaborShareSdfConfig<S>,
 ) -> SantosVeronesiLaborShareSdfReport<S> {
@@ -5276,6 +5290,7 @@ pub struct VeronesiBayesianLearningSdfReport<S: Real> {
 }
 
 /// Evaluates the Veronesi (1999) Bayesian regime-learning overreaction SDF model.
+#[inline]
 pub fn evaluate_veronesi_bayesian_regime_learning_sdf<S: Real>(
     cfg: &VeronesiBayesianLearningSdfConfig<S>,
 ) -> VeronesiBayesianLearningSdfReport<S> {
@@ -5337,6 +5352,7 @@ pub struct KoganIrreversibleInvestmentSdfReport<S: Real> {
 }
 
 /// Evaluates the Kogan (2004) irreversible real investment and conditional return volatility SDF.
+#[inline]
 pub fn evaluate_kogan_real_investment_irreversibility_production_sdf<S: Real>(
     cfg: &KoganIrreversibleInvestmentSdfConfig<S>,
 ) -> KoganIrreversibleInvestmentSdfReport<S> {
@@ -5401,6 +5417,7 @@ pub struct MenzlySantosVeronesiSdfReport<S: Real> {
 }
 
 /// Evaluates the Menzly, Santos & Veronesi (2004) cash-flow share and habit predictability SDF.
+#[inline]
 pub fn evaluate_menzly_santos_veronesi_cash_flow_share_predictability_sdf<S: Real>(
     cfg: &MenzlySantosVeronesiSdfConfig<S>,
 ) -> MenzlySantosVeronesiSdfReport<S> {
@@ -5464,6 +5481,7 @@ pub struct BoldrinChristianoFisherHabitReport<S> {
 
 /// Evaluates the Boldrin, Christiano & Fisher (2001) two-sector habit-persistence
 /// production SDF, Tobin's $q$ volatility, and equity risk premium.
+#[inline]
 pub fn evaluate_boldrin_christiano_fisher_habit_multisector_production_sdf<S: Real>(
     cfg: &BoldrinChristianoFisherHabitConfig<S>,
 ) -> BoldrinChristianoFisherHabitReport<S> {
@@ -5535,6 +5553,7 @@ pub struct GuvenenLimitedParticipationReport<S> {
 
 /// Evaluates the Guvenen (2009) limited stock-market participation and
 /// heterogeneous-EIS stochastic discount factor.
+#[inline]
 pub fn evaluate_guvenen_limited_stock_market_participation_sdf<S: Real>(
     cfg: &GuvenenLimitedParticipationConfig<S>,
 ) -> GuvenenLimitedParticipationReport<S> {
@@ -5604,6 +5623,7 @@ pub struct JermannQuadriniFinancialShocksReport<S> {
 
 /// Evaluates the Jermann & Quadrini (2012) financial enforcement multiplier,
 /// endogenous labor wedge, and SDF equity risk premium.
+#[inline]
 pub fn evaluate_jermann_quadrini_financial_shocks_enforcement_sdf<S: Real>(
     cfg: &JermannQuadriniFinancialShocksConfig<S>,
 ) -> JermannQuadriniFinancialShocksReport<S> {
@@ -5669,6 +5689,7 @@ pub struct BekaertEngstromXingUncertaintyReport<S> {
 
 /// Evaluates the Bekaert, Engstrom & Xing (2009) decomposition of equity risk
 /// premia and return volatility into macroeconomic uncertainty vs risk aversion.
+#[inline]
 pub fn evaluate_bekaert_engstrom_xing_uncertainty_risk_aversion_sdf<S: Real>(
     cfg: &BekaertEngstromXingUncertaintyConfig<S>,
 ) -> BekaertEngstromXingUncertaintyReport<S> {
@@ -5738,6 +5759,7 @@ pub struct KrusellSmithHeterogeneityReport<S> {
 
 /// Evaluates the Krusell & Smith (1998) incomplete-markets precautionary
 /// interest rate depression, MPC heterogeneity multiplier, and equity premium.
+#[inline]
 pub fn evaluate_krusell_smith_wealth_heterogeneity_precautionary_sdf<S: Real>(
     cfg: &KrusellSmithHeterogeneityConfig<S>,
 ) -> KrusellSmithHeterogeneityReport<S> {
@@ -5815,6 +5837,7 @@ pub struct CarlsonFisherGiammarinoLeverageReport<S: Real> {
 /// showing how irreversible capacity expansion converts high-elasticity growth options into
 /// fixed-cost assets-in-place, generating the empirical book-to-market value premium via
 /// endogenous operating leverage.
+#[inline]
 pub fn evaluate_carlson_fisher_giammarino_operating_leverage_growth_option_sdf<S: Real>(
     cfg: &CarlsonFisherGiammarinoLeverageConfig<S>,
 ) -> CarlsonFisherGiammarinoLeverageReport<S> {
@@ -5882,6 +5905,7 @@ pub struct YogoNonseparableDurableReport<S: Real> {
 /// and nondurable consumption, showing that when utility has lower elasticity of substitution
 /// across time than between durables and nondurables, marginal utility rises when durable
 /// expenditure falls in recessions, explaining the cross-section of value and small-stock returns.
+#[inline]
 pub fn evaluate_yogo_nonseparable_durable_consumption_sdf<S: Real>(
     cfg: &YogoNonseparableDurableConfig<S>,
 ) -> YogoNonseparableDurableReport<S> {
@@ -5942,6 +5966,7 @@ pub struct PastorVeronesiTechnologicalReport<S: Real> {
 /// explaining why new-economy stocks initially command high market-to-book multiples under
 /// idiosyncratic parameter uncertainty ($\hat{\sigma}_{\psi,t}^2$), followed by a surge in
 /// systematic beta and discount rates once large-scale adoption embeds the technology into the aggregate SDF.
+#[inline]
 pub fn evaluate_pastor_veronesi_technological_revolution_adoption_sdf<S: Real>(
     cfg: &PastorVeronesiTechnologicalConfig<S>,
 ) -> PastorVeronesiTechnologicalReport<S> {
@@ -6009,6 +6034,7 @@ pub struct KoganPapanikolaouStoffmanTechReport<S: Real> {
 /// with embodied technological innovation and limited inter-cohort risk sharing, showing why
 /// frontier innovations redistribute wealth away from incumbent shareholders and command a
 /// negative price of risk ($\lambda_{\text{tech}} < 0$), generating a positive value premium.
+#[inline]
 pub fn evaluate_kogan_papanikolaou_stoffman_technological_innovation_inequality_sdf<S: Real>(
     cfg: &KoganPapanikolaouStoffmanTechConfig<S>,
 ) -> KoganPapanikolaouStoffmanTechReport<S> {
@@ -6078,6 +6104,7 @@ pub struct BansalKikuYaronLrrReport<S: Real> {
 /// decomposing the equity premium into compensation for persistent expected growth shocks
 /// ($x_t$) and highly persistent macroeconomic volatility fluctuations ($\sigma_t^2$) under
 /// preference for early resolution of uncertainty ($\gamma > 1/\psi_{\text{EIS}}$).
+#[inline]
 pub fn evaluate_bansal_kiku_yaron_cash_flow_volatility_lrr_sdf<S: Real>(
     cfg: &BansalKikuYaronLrrConfig<S>,
 ) -> BansalKikuYaronLrrReport<S> {
@@ -6154,6 +6181,7 @@ pub struct AiInformationQualityLrrReport<S: Real> {
 /// Evaluates the Ai (2010) continuous-time incomplete-information Long-Run Risks model,
 /// solving the Kalman–Bucy Riccati equation for posterior growth uncertainty $q_t$ and showing
 /// that lower information quality in recessions raises $q_t$ and generates countercyclical risk premia.
+#[inline]
 pub fn evaluate_ai_information_quality_long_run_risk_sdf<S: Real>(
     cfg: &AiInformationQualityLrrConfig<S>,
 ) -> AiInformationQualityLrrReport<S> {
@@ -6221,6 +6249,7 @@ pub struct HallCapitalAccumulationIntangibleReport<S: Real> {
 /// Evaluates the Hall (2001) production and intangible capital asset pricing model,
 /// reconciling high measured equity market Tobin's $Q$ with moderate physical investment rates
 /// via unmeasured organizational/intangible e-capital rents and adjustment-cost convexity.
+#[inline]
 pub fn evaluate_hall_capital_accumulation_intangible_tobin_q_sdf<S: Real>(
     cfg: &HallCapitalAccumulationIntangibleConfig<S>,
 ) -> HallCapitalAccumulationIntangibleReport<S> {
@@ -6286,6 +6315,7 @@ pub struct StoreslettenTelmerYaronOlgReport<S: Real> {
 /// model, showing that persistent life-cycle labor income shocks whose conditional variance
 /// rises sharply in recessions make middle-aged stockholders much more averse to aggregate
 /// equity declines than a complete-markets representative agent.
+#[inline]
 pub fn evaluate_storesletten_telmer_yaron_countercyclical_idiosyncratic_olg_sdf<S: Real>(
     cfg: &StoreslettenTelmerYaronOlgConfig<S>,
 ) -> StoreslettenTelmerYaronOlgReport<S> {
@@ -6361,6 +6391,7 @@ pub struct MankiwZeldesStockholderReport<S: Real> {
 /// and three times more correlated with equity returns than aggregate NIPA consumption,
 /// pricing equities off the Euler equation of actual market participants resolves a large
 /// fraction of the Mehra–Prescott equity premium puzzle.
+#[inline]
 pub fn evaluate_mankiw_zeldes_stockholder_consumption_segmentation_sdf<S: Real>(
     cfg: &MankiwZeldesStockholderConfig<S>,
 ) -> MankiwZeldesStockholderReport<S> {
@@ -6428,6 +6459,7 @@ pub struct CampbellMankiwRuleOfThumbReport<S> {
 /// households ($\Delta c_{1,t+1} = \Delta y_{t+1}$), while the remaining $1 - \lambda_{\text{CM}}$
 /// permanent-income optimizers satisfy the Euler equation $\Delta c_{2,t+1} = \sigma_{\text{EIS}} r_{t+1} + \varepsilon_{t+1}$,
 /// yielding aggregate consumption dynamics $\Delta c_{t+1} = \lambda_{\text{CM}} \Delta y_{t+1} + (1 - \lambda_{\text{CM}})\sigma_{\text{EIS}} r_{t+1}$.
+#[inline]
 pub fn evaluate_campbell_mankiw_rule_of_thumb_consumption_sdf<S: Real>(
     cfg: &CampbellMankiwRuleOfThumbConfig<S>,
 ) -> CampbellMankiwRuleOfThumbReport<S> {
@@ -6492,6 +6524,7 @@ pub struct AbelCatchingUpWithTheJonesesReport<S> {
 /// utility depends on the ratio of own consumption $C_t$ to a lagged aggregate benchmark
 /// $v_t = C_{t-1}^{\gamma_{\text{habit}}}$, yielding the stochastic discount factor
 /// $M_{t+1} = \beta (C_t / C_{t-1})^{\gamma_{\text{habit}}(\alpha - 1)} (C_{t+1} / C_t)^{-\alpha}$.
+#[inline]
 pub fn evaluate_abel_catching_up_with_the_joneses_habit_sdf<S: Real>(
     cfg: &AbelCatchingUpWithTheJonesesConfig<S>,
 ) -> AbelCatchingUpWithTheJonesesReport<S> {
@@ -6564,6 +6597,7 @@ pub struct GaliKeepingUpWithTheJonesesReport<S> {
 /// where positive consumption externalities ($\gamma_{\text{ext}} > 0$, admiration / keeping up)
 /// lower the social effective curvature $\sigma - \gamma_{\text{ext}}$ in the Euler equation and
 /// resolve the Weil (1989) risk-free rate puzzle.
+#[inline]
 pub fn evaluate_gali_keeping_up_with_the_joneses_consumption_externalities_sdf<S: Real>(
     cfg: &GaliKeepingUpWithTheJonesesConfig<S>,
 ) -> GaliKeepingUpWithTheJonesesReport<S> {
@@ -6632,6 +6666,7 @@ pub struct CecchettiLamMarkMarkovSwitchingReport<S> {
 /// Markov-switching endowment growth, demonstrating that rational equilibrium price-dividend
 /// ratios differ across regimes and generate negative multi-year stock return autocorrelation
 /// (mean reversion) without irrational fads.
+#[inline]
 pub fn evaluate_cecchetti_lam_mark_markov_switching_dividend_sdf<S: Real>(
     cfg: &CecchettiLamMarkMarkovSwitchingConfig<S>,
 ) -> CecchettiLamMarkMarkovSwitchingReport<S> {
@@ -6734,6 +6769,7 @@ pub fn evaluate_backus_routledge_zin_exotic_preferences_sdf_inner<S: Real>(
 }
 
 /// Evaluates the Backus, Routledge & Zin (2004) exotic-preferences and ambiguity-aversion SDF model.
+#[inline]
 pub fn evaluate_backus_routledge_zin_exotic_preferences_ambiguity_sdf<S: Real>(
     cfg: &BackusRoutledgeZinExoticPreferencesConfig<S>,
 ) -> BackusRoutledgeZinExoticPreferencesReport<S> {
@@ -6773,6 +6809,7 @@ pub struct WeilKrepsPorteusPuzzleSdfMetrics<S: Real> {
 
 /// Evaluates Weil's (1989) Kreps–Porteus non-expected utility SDF resolving the Lucas–Mehra–Prescott
 /// risk-free rate puzzle by separating intertemporal substitution $\psi$ from risk aversion $\gamma$.
+#[inline]
 pub fn evaluate_weil_kreps_porteus_nonexpected_utility_risk_free_puzzle_sdf<S: Real>(
     spec: &WeilKrepsPorteusPuzzleSdfSpec<S>,
 ) -> WeilKrepsPorteusPuzzleSdfMetrics<S> {
@@ -6839,6 +6876,7 @@ pub struct ConstantinidesInternalHabitSdfMetrics<S: Real> {
 
 /// Evaluates Constantinides' (1990) internal habit persistence SDF decoupling high effective
 /// relative risk aversion from low underlying utility curvature $\gamma_{\text{util}}$.
+#[inline]
 pub fn evaluate_constantinides_internal_habit_persistence_equity_puzzle_sdf<S: Real>(
     spec: &ConstantinidesInternalHabitSdfSpec<S>,
 ) -> ConstantinidesInternalHabitSdfMetrics<S> {
@@ -6906,6 +6944,7 @@ pub struct LabadieStochasticInflationSdfMetrics<S: Real> {
 
 /// Evaluates Labadie's (1989) cash-in-advance stochastic inflation SDF quantifying the
 /// inflation risk premium and nominal-vs-real equity premium wedge.
+#[inline]
 pub fn evaluate_labadie_stochastic_inflation_cash_in_advance_equity_premium_sdf<S: Real>(
     spec: &LabadieStochasticInflationSdfSpec<S>,
 ) -> LabadieStochasticInflationSdfMetrics<S> {
@@ -6978,6 +7017,7 @@ pub struct JermannProductionCapitalAdjustmentSdfMetrics<S: Real> {
 /// Evaluates Jermann's (1998) production-economy asset pricing model showing that both habit
 /// formation and convex capital adjustment costs are jointly required to match the equity premium
 /// when investment is endogenous.
+#[inline]
 pub fn evaluate_jermann_production_capital_adjustment_habit_sdf<S: Real>(
     spec: &JermannProductionCapitalAdjustmentSdfSpec<S>,
 ) -> JermannProductionCapitalAdjustmentSdfMetrics<S> {
@@ -7040,6 +7080,7 @@ pub struct HansenSargentTallariniRobustPricingSdfMetrics<S: Real> {
 
 /// Evaluates the Hansen, Sargent & Tallarini (1999) robust permanent-income and multiplier-preference
 /// asset pricing model (*Review of Economic Studies* 66(4), 873-907).
+#[inline]
 pub fn evaluate_hansen_sargent_tallarini_robust_permanent_income_pricing_sdf<S: Real>(
     spec: &HansenSargentTallariniRobustPricingSdfSpec<S>,
 ) -> HansenSargentTallariniRobustPricingSdfMetrics<S> {
@@ -7104,6 +7145,7 @@ pub struct AlvarezJermannEndogenousSolvencySdfMetrics<S: Real> {
 
 /// Evaluates the Alvarez & Jermann (2000) endogenous solvency constraint ("not-too-tight" borrowing
 /// limit) pricing kernel (*Econometrica* 68(4), 775-797).
+#[inline]
 pub fn evaluate_alvarez_jermann_endogenous_solvency_constraint_sdf<S: Real>(
     spec: &AlvarezJermannEndogenousSolvencySdfSpec<S>,
 ) -> AlvarezJermannEndogenousSolvencySdfMetrics<S> {
@@ -7171,6 +7213,7 @@ pub struct SundaresanIntertemporalHabitSmoothnessSdfMetrics<S: Real> {
 
 /// Evaluates the Sundaresan (1989) intertemporally dependent internal habit formation and
 /// consumption smoothness model (*Review of Financial Studies* 2(1), 73-89).
+#[inline]
 pub fn evaluate_sundaresan_intertemporal_habit_formation_consumption_smoothness_sdf<S: Real>(
     spec: &SundaresanIntertemporalHabitSmoothnessSdfSpec<S>,
 ) -> SundaresanIntertemporalHabitSmoothnessSdfMetrics<S> {
@@ -7231,6 +7274,7 @@ pub struct MankiwShockConcentrationEquityPremiumSdfMetrics<S: Real> {
 
 /// Evaluates the Mankiw (1986) incomplete-markets asset pricing model with concentrated aggregate
 /// shocks and convex marginal utility $u'''(c) > 0$ (*Journal of Financial Economics* 17(1), 211-219).
+#[inline]
 pub fn evaluate_mankiw_idiosyncratic_shock_concentration_equity_premium_sdf<S: Real>(
     spec: &MankiwShockConcentrationEquityPremiumSdfSpec<S>,
 ) -> MankiwShockConcentrationEquityPremiumSdfMetrics<S> {
@@ -7304,6 +7348,7 @@ pub struct MertonConsumptionCapmMetrics<S: ql_ad::Real = f64> {
     pub sharpe_ratio: S,
     pub terminal_discount_factor: S,
 }
+#[inline]
 pub fn evaluate_merton_consumption_capm_equity_premium<S: ql_ad::Real>(
     spec: &MertonConsumptionCapmSpec<S>,
 ) -> MertonConsumptionCapmMetrics<S> {

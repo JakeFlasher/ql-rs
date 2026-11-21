@@ -1,6 +1,6 @@
 use crate::{CosHestonEngine, HestonParams};
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Dual2, IftSystemSensitivity};
+use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real};
 use ql_math::{MathError, levenberg_marquardt};
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct HestonMarketQuote {
@@ -22,6 +22,32 @@ pub fn calibrate_heston(
     initial: HestonParams<f64>,
     quotes: &[HestonMarketQuote],
 ) -> Result<CalibratedHestonModel, MathError> {
+    if ![
+        spot,
+        rate,
+        div,
+        initial.v0,
+        initial.kappa,
+        initial.theta,
+        initial.sigma_v,
+        initial.rho,
+    ]
+    .iter()
+    .all(|x| x.is_finite())
+        || spot <= 0.0
+        || quotes.iter().any(|q| {
+            !q.strike.is_finite()
+                || q.strike <= 0.0
+                || !q.expiry.is_finite()
+                || q.expiry <= 0.0
+                || !q.market_price.is_finite()
+        })
+    {
+        return Err(MathError::NonFiniteEvaluation);
+    }
+    if quotes.len() < 5 {
+        return Err(MathError::Singular);
+    }
     let engine = CosHestonEngine::default();
     let x0 = DVector::from_vec(vec![
         initial.v0,
@@ -34,11 +60,13 @@ pub fn calibrate_heston(
         let mut d = DVector::zeros(quotes.len());
         let mut j = DMatrix::zeros(quotes.len(), 5);
         let vars = [
-            Dual::<5>::variable(x[0].max(1e-5), 0),
-            Dual::variable(x[1].max(1e-5), 1),
-            Dual::variable(x[2].max(1e-5), 2),
-            Dual::variable(x[3].max(1e-5), 3),
-            Dual::variable(x[4].clamp(-0.995, 0.995), 4),
+            Dual::<5>::variable(x[0], 0).max_val(Dual::from_value(1e-5)),
+            Dual::variable(x[1], 1).max_val(Dual::from_value(1e-5)),
+            Dual::variable(x[2], 2).max_val(Dual::from_value(1e-5)),
+            Dual::variable(x[3], 3).max_val(Dual::from_value(1e-5)),
+            Dual::variable(x[4], 4)
+                .max_val(Dual::from_value(-0.995))
+                .min_val(Dual::from_value(0.995)),
         ];
         let model = HestonParams {
             v0: vars[0],
@@ -79,7 +107,7 @@ pub fn calibrate_heston(
     let mut j = DMatrix::zeros(quotes.len(), 5);
     let mut h_opt = DMatrix::<f64>::zeros(5, 5);
     let vars = [
-        Dual2::<5>::variable(params.v0, 0),
+        Dual2::<5>::variable(sol[0], 0).max_val(Dual2::from_value(1e-5)),
         Dual2::<5>::variable(params.kappa, 1),
         Dual2::<5>::variable(params.theta, 2),
         Dual2::<5>::variable(params.sigma_v, 3),

@@ -153,6 +153,8 @@ pub struct XcyCurveQuotePullbackV15<const Q: usize> {
     pub pillar_jets: Vec<Dual2<Q>>,
     pub max_scaled_solve_residual: f64,
     pub scaled_condition: f64,
+    /// Legacy diagnostic: zero also means no applicable parity comparison.
+    /// Use `check_xcy_parity_v16` to distinguish that case from checked parity.
     pub parity_residual: f64,
     pub hessian_symmetric: bool,
 }
@@ -355,6 +357,7 @@ pub fn cross_currency_forward_dual2_v15<const Q: usize>(
 
 #[derive(Clone)]
 struct CurvePillar<const Q: usize> {
+    discount: bool,
     currency: XcyCurrencyV15,
     curve_index: usize,
     date: Date,
@@ -400,6 +403,14 @@ fn year_fraction(as_of: Date, date: Date) -> Result<f64, XcyCurveQuoteErrorV15> 
     }
 }
 
+// The baseline Real default subtracts one from exp for Dual2. Preserve its
+// analytic lanes while using the scalar cancellation-safe primal.
+fn exp_m1_jet<const Q: usize>(x: Dual2<Q>) -> Dual2<Q> {
+    let mut result = x.exp();
+    result.val = x.val.exp_m1();
+    result
+}
+
 fn solve_implicit_jet<const Q: usize>(
     mut root: f64,
     derivative: &dyn Fn(f64) -> f64,
@@ -436,7 +447,21 @@ fn solve_implicit_jet<const Q: usize>(
             jet.d2[j][i] = d2;
         }
     }
-    if !jet.all_lanes_finite() {
+    let completed = residual(jet);
+    let lane_scale = 1.0
+        + r0.d1
+            .iter()
+            .chain(r1.d2.iter().flatten())
+            .map(|v| v.abs())
+            .fold(0.0, f64::max);
+    if !jet.all_lanes_finite()
+        || !completed.all_lanes_finite()
+        || completed
+            .d1
+            .iter()
+            .chain(completed.d2.iter().flatten())
+            .any(|v| v.abs() > 2e-11 * lane_scale)
+    {
         Err(XcyCurveQuoteErrorV15::NonFiniteParity)
     } else {
         Ok(jet)
@@ -478,11 +503,31 @@ fn discount_at<const Q: usize>(
     domestic: &XcyCurrencyV15,
     date: Date,
 ) -> Option<Dual2<Q>> {
-    pillars
+    let rows: Vec<_> = pillars
         .iter()
-        .rev()
-        .find(|pillar| &pillar.currency == domestic && pillar.date == date)
-        .map(|pillar| (-pillar.jet * pillar.t).exp())
+        .filter(|p| p.discount && &p.currency == domestic)
+        .collect();
+    let first = *rows.first()?;
+    if rows.iter().any(|p| p.curve_index != first.curve_index) {
+        return None;
+    }
+    let t = first.t + (i64::from(date.days()) - i64::from(first.date.days())) as f64 / 365.0;
+    if t < 0.0 {
+        return None;
+    }
+    let mut left_t = 0.0;
+    let mut left_log = Dual2::from_value(0.0);
+    for p in &rows {
+        let right_log = -p.jet * p.t;
+        if t <= p.t {
+            return Some(
+                (left_log + (right_log - left_log) * ((t - left_t) / (p.t - left_t))).exp(),
+            );
+        }
+        left_t = p.t;
+        left_log = right_log;
+    }
+    Some((-rows.last()?.jet * t).exp())
 }
 
 fn fx_at<const Q: usize>(
@@ -532,6 +577,10 @@ fn update_max(value: f64, current: &mut f64) -> Result<(), XcyCurveQuoteErrorV15
     Ok(())
 }
 
+/// Simplified compatibility bootstrap: CDS has fixed 40% recovery and no
+/// discount-bound schedule; IRS is a single-curve par helper. Standalone basis
+/// diagnostics retain the historical unit discount-ratio fallback. Use the
+/// scheduled V16 binding for explicitly resolved discount/projection/CDS legs.
 /// Bootstrap sequential OIS/IRS, CDS, FX-forward, and cross-currency-basis
 /// pillars. Polished scalar roots are lifted by the exact second-order IFT.
 pub fn try_bootstrap_xcy_curve_quotes_v15<const Q: usize>(
@@ -552,8 +601,6 @@ pub fn try_bootstrap_xcy_curve_quotes_v15<const Q: usize>(
     let mut jets = vec![Dual2::from_value(0.0); Q];
     let mut max_residual = 0.0;
     let mut parity_residual: f64 = 0.0;
-    let mut min_derivative: f64 = f64::INFINITY;
-    let mut max_derivative: f64 = 0.0;
 
     for (index, slot) in spec.slots.iter().enumerate() {
         let t = if matches!(slot.kind, XcyQuoteKindV15::FxForward) && slot.pillar_date == spec.as_of
@@ -645,11 +692,16 @@ pub fn try_bootstrap_xcy_curve_quotes_v15<const Q: usize>(
                     (1.0 - df) / denominator - quote_jet
                 };
                 let solved = solve_implicit_jet(root, &derivative, &residual)?;
-                min_derivative = min_derivative.min(derivative(solved.val).abs());
-                max_derivative = max_derivative.max(derivative(solved.val).abs());
                 let final_residual = residual(solved).val().abs();
                 update_max(final_residual, &mut max_residual)?;
                 curve_pillars.push(CurvePillar {
+                    discount: matches!(
+                        slot.kind,
+                        XcyQuoteKindV15::OnshoreCnyOis
+                            | XcyQuoteKindV15::OffshoreCnhOis
+                            | XcyQuoteKindV15::OffshoreHkdOis
+                            | XcyQuoteKindV15::OffshoreUsdOis
+                    ),
                     currency: slot.domestic.clone(),
                     curve_index: slot.curve_index,
                     date: slot.pillar_date,
@@ -680,17 +732,13 @@ pub fn try_bootstrap_xcy_curve_quotes_v15<const Q: usize>(
                     / 365.0;
                 let annuity = prefix
                     .iter()
-                    .map(|(tm, pillar)| {
-                        let tau_m = prefix
-                            .iter()
-                            .position(|(candidate, _)| candidate.to_bits() == tm.to_bits())
-                            .map_or(*tm, |pos| {
-                                if pos == 0 {
-                                    *tm
-                                } else {
-                                    *tm - prefix[pos - 1].0
-                                }
-                            });
+                    .enumerate()
+                    .map(|(pos, (tm, pillar))| {
+                        let tau_m = if pos == 0 {
+                            *tm
+                        } else {
+                            *tm - prefix[pos - 1].0
+                        };
                         tau_m * (-*tm * pillar.val).exp()
                     })
                     .sum::<f64>();
@@ -724,8 +772,6 @@ pub fn try_bootstrap_xcy_curve_quotes_v15<const Q: usize>(
                     (1.0 - RECOVERY) * (1.0 - survival) / denominator - quote_jet
                 };
                 let solved = solve_implicit_jet(root, &derivative, &residual)?;
-                min_derivative = min_derivative.min(derivative(solved.val).abs());
-                max_derivative = max_derivative.max(derivative(solved.val).abs());
                 update_max(residual(solved).val().abs(), &mut max_residual)?;
                 hazard_pillars.push(HazardPillar {
                     currency: slot.domestic.clone(),
@@ -794,13 +840,11 @@ pub fn try_bootstrap_xcy_curve_quotes_v15<const Q: usize>(
                         "cross-currency basis has non-positive exponential".into(),
                     ));
                 }
-                let root = one_plus.ln() / t;
+                let root = (quote_normalized * t * df_ratio.val).ln_1p() / t;
                 let derivative = |basis: f64| (basis * t).exp() * t;
                 let residual_fn =
-                    |basis: Dual2<Q>| (basis * t).exp() - 1.0 - quote_jet * t * df_ratio;
+                    |basis: Dual2<Q>| exp_m1_jet(basis * t) - quote_jet * t * df_ratio;
                 let solved = solve_implicit_jet(root, &derivative, &residual_fn)?;
-                min_derivative = min_derivative.min(derivative(solved.val).abs());
-                max_derivative = max_derivative.max(derivative(solved.val).abs());
                 update_max(residual_fn(solved).val().abs(), &mut max_residual)?;
                 basis_pillars.push(BasisPillar {
                     domestic: slot.domestic.clone(),
@@ -834,11 +878,16 @@ pub fn try_bootstrap_xcy_curve_quotes_v15<const Q: usize>(
     if !parity_residual.is_finite() {
         return Err(XcyCurveQuoteErrorV15::NonFiniteParity);
     }
-    let scaled_condition = if min_derivative.is_finite() && min_derivative > 0.0 {
-        (max_derivative / min_derivative).max(1.0)
-    } else {
-        1.0
-    };
+    // Full normalized implicit solution Jacobian, not the ratio of diagonal
+    // slopes. cond(J^-1) = cond(J); quote units cancel before the SVD.
+    let inverse = nalgebra::DMatrix::from_fn(Q, Q, |i, j| jets[i].d1[j] * spec.slots[j].quote_unit);
+    let singular = inverse.svd(false, false).singular_values;
+    let scaled_condition = singular.max() / singular.min();
+    if !scaled_condition.is_finite() {
+        return Err(XcyCurveQuoteErrorV15::InvalidInput(
+            "singular calibration Jacobian".into(),
+        ));
+    }
     let hessian_symmetric = jets.iter().all(|jet| {
         (0..Q).all(|i| {
             (0..Q).all(|j| {
@@ -860,3 +909,125 @@ pub fn try_bootstrap_xcy_curve_quotes_v15<const Q: usize>(
 }
 
 pub use try_bootstrap_xcy_curve_quotes_v15 as bootstrap_xcy_curve_quotes_v15;
+
+/// Explicit single-currency scheduled binding for an XCY calibration graph.
+/// The native cross-currency graph composes these blocks without inventing
+/// recovery, coupon accruals, or discount/projection dependencies.
+#[derive(Clone, Debug, PartialEq)]
+pub struct XcyScheduledCurveSpecV16 {
+    pub currency: XcyCurrencyV15,
+    pub calibration: super::curve_quote_v14::ConvertibleCurveQuoteSpecV14,
+}
+
+pub fn try_bootstrap_xcy_scheduled_curve_v16<const Q: usize>(
+    spec: &XcyScheduledCurveSpecV16,
+    quotes: [f64; Q],
+    config: &super::curve_quote_v14::ConvertibleCurveBootstrapConfigV14,
+) -> Result<super::curve_quote_v14::ConvertibleCurveQuotePullbackV14<Q>, XcyCurveQuoteErrorV15> {
+    if XcyCurrencyV15::try_from(&spec.calibration.currency)? != spec.currency {
+        return Err(XcyCurveQuoteErrorV15::InvalidInput(
+            "scheduled currency binding mismatch".into(),
+        ));
+    }
+    super::curve_quote_v14::bootstrap_convertible_curve_quotes_v14(
+        &spec.calibration,
+        quotes,
+        config,
+    )
+    .map_err(|e| XcyCurveQuoteErrorV15::InvalidInput(e.to_string()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum XcyParityCheckV16 {
+    Checked { scaled_residual: f64 },
+    NotApplicable,
+}
+
+/// A missing spot denotes a standalone quote, not an affirmative parity proof.
+/// Once a spot is supplied, both explicitly selected discount legs are required.
+pub fn check_xcy_parity_v16(
+    forward: f64,
+    spot: Option<f64>,
+    domestic_discount: Option<f64>,
+    foreign_discount: Option<f64>,
+    basis: f64,
+    time_years: f64,
+    tolerance: f64,
+) -> Result<XcyParityCheckV16, XcyCurveQuoteErrorV15> {
+    if !forward.is_finite()
+        || forward <= 0.0
+        || !tolerance.is_finite()
+        || tolerance < 0.0
+        || !basis.is_finite()
+        || !time_years.is_finite()
+        || time_years < 0.0
+    {
+        return Err(XcyCurveQuoteErrorV15::InvalidInput(
+            "invalid parity input".into(),
+        ));
+    }
+    let Some(spot) = spot else {
+        return Ok(XcyParityCheckV16::NotApplicable);
+    };
+    let (Some(domestic), Some(foreign)) = (domestic_discount, foreign_discount) else {
+        return Err(XcyCurveQuoteErrorV15::InvalidInput(
+            "missing bound discount leg".into(),
+        ));
+    };
+    let expected = cross_currency_forward_v15(spot, domestic, foreign, basis, time_years)?;
+    let residual = (forward - expected) / forward.abs().max(expected.abs());
+    if !residual.is_finite() || residual.abs() > tolerance {
+        return Err(XcyCurveQuoteErrorV15::InvalidInput(
+            "inconsistent covered-interest parity".into(),
+        ));
+    }
+    Ok(XcyParityCheckV16::Checked {
+        scaled_residual: residual,
+    })
+}
+
+/// Interpolate the explicitly selected curve; no last-IRS or missing-leg fallback.
+pub fn xcy_scheduled_discount_v16<T: Real>(
+    spec: &XcyScheduledCurveSpecV16,
+    curves: &super::curve_quote_v14::ConvertibleCurveSetV14<T>,
+    discount_curve: usize,
+    date: Date,
+) -> Result<T, XcyCurveQuoteErrorV15> {
+    use ql_curves::YieldTermStructure;
+    if date < spec.calibration.as_of {
+        return Err(XcyCurveQuoteErrorV15::InvalidInput(
+            "discount date precedes valuation".into(),
+        ));
+    }
+    let block = spec
+        .calibration
+        .curves
+        .iter()
+        .filter(|b| {
+            !matches!(
+                b.role,
+                super::curve_quote_v14::ConvertibleCurveRoleV14::Credit { .. }
+            )
+        })
+        .nth(discount_curve);
+    if !block.is_some_and(|b| {
+        matches!(
+            b.role,
+            super::curve_quote_v14::ConvertibleCurveRoleV14::Discount
+        )
+    }) {
+        return Err(XcyCurveQuoteErrorV15::InvalidInput(
+            "not a bound discount curve".into(),
+        ));
+    }
+    let curve = curves
+        .discount_and_projection
+        .get(discount_curve)
+        .ok_or_else(|| XcyCurveQuoteErrorV15::InvalidInput("missing discount curve".into()))?;
+    let t = (i64::from(date.days()) - i64::from(spec.calibration.as_of.days())) as f64 / 365.0;
+    let value = curve.discount_factor(t);
+    if !value.all_lanes_finite() || value.val() <= 0.0 {
+        return Err(XcyCurveQuoteErrorV15::NonFiniteParity);
+    }
+    Ok(value)
+}

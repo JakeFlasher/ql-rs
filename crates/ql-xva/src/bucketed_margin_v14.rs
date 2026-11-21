@@ -287,18 +287,17 @@ impl CheckedBucketedVegaCurvatureImModel {
         let mut k = Vec::with_capacity(self.layouts.len());
         let mut s = Vec::with_capacity(self.layouts.len());
         let mut nondiff = false;
+        let mut groups = std::collections::BTreeMap::new();
+        for (i, f) in self.spec.factors.iter().enumerate() {
+            *groups
+                .entry((self.factor_bucket[i], f.concentration_group))
+                .or_insert_with(T::zero) += values[i];
+        }
         for (b, layout) in self.layouts.iter().enumerate() {
             let mut weighted = Vec::with_capacity(layout.factors.len());
             for &i in &layout.factors {
                 let f = &self.spec.factors[i];
-                let mut group_net = T::zero();
-                for (j, other) in self.spec.factors.iter().enumerate() {
-                    if self.factor_bucket[j] == b
-                        && other.concentration_group == f.concentration_group
-                    {
-                        group_net += values[j];
-                    }
-                }
+                let group_net = groups[&(b, f.concentration_group)];
                 let threshold = self.spec.concentration_thresholds[f.concentration_group];
                 let ratio = group_net.abs() / T::from_f64(threshold);
                 let cr = if ratio.val() > 1.0 {
@@ -311,15 +310,22 @@ impl CheckedBucketedVegaCurvatureImModel {
                 };
                 weighted.push(values[i] * T::from_f64(f.risk_weight) * cr);
             }
+            if weighted.iter().any(|x| !x.finite()) {
+                return Err(BucketedVegaCurvatureImErrorV14::NonFinite);
+            }
+            let zero_active = weighted.iter().any(|x| x.has_nonzero_derivative_lanes());
             let mut q2 = T::zero();
             for i in 0..weighted.len() {
                 for j in 0..weighted.len() {
                     q2 += T::from_f64(within[b][i][j]) * weighted[i] * weighted[j];
                 }
             }
+            if !q2.finite() {
+                return Err(BucketedVegaCurvatureImErrorV14::NonFinite);
+            }
             let q2_nonnegative = q2.max_val(T::zero());
             let kb = if q2_nonnegative.val() == 0.0 {
-                if q2_nonnegative.has_nonzero_derivative_lanes() {
+                if zero_active || q2_nonnegative.has_nonzero_derivative_lanes() {
                     nondiff = true;
                 }
                 T::zero()
@@ -346,6 +352,9 @@ impl CheckedBucketedVegaCurvatureImModel {
             for j in 0..k.len() {
                 total2 += T::from_f64(between[i][j]) * s[i] * s[j];
             }
+        }
+        if !total2.finite() {
+            return Err(BucketedVegaCurvatureImErrorV14::NonFinite);
         }
         let total2_nonnegative = total2.max_val(T::zero());
         let margin = if total2_nonnegative.val() == 0.0 {
@@ -400,12 +409,12 @@ impl CheckedBucketedVegaCurvatureImModel {
                 xs.iter()
                     .enumerate()
                     .map(|(i, x)| {
-                        if x.factor_id != self.spec.factors[i].id
-                            || !x.base_value.finite()
-                            || !x.up_value.finite()
-                            || !x.down_value.finite()
-                        {
+                        if x.factor_id != self.spec.factors[i].id {
                             return Err(BucketedVegaCurvatureImErrorV14::MissingFactor);
+                        }
+                        if !x.base_value.finite() || !x.up_value.finite() || !x.down_value.finite()
+                        {
+                            return Err(BucketedVegaCurvatureImErrorV14::NonFinite);
                         }
                         Ok(
                             (x.up_value + x.down_value - T::from_f64(2.0) * x.base_value)

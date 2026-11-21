@@ -794,7 +794,9 @@ fn hybrid_interval(
         hazard_decay: (-model.hazard_mean_reversion * dt).exp(),
         b_rate: hw_b_kernel(model.rate_mean_reversion, dt),
         phi,
-        right_rate_shift: market.instantaneous_rate(right, right + 1e-6)
+        right_rate_shift: market
+            .forward_view(crate::market::CurveExtrapolation::FlatForward)
+            .instantaneous_forward(right, right)?
             + 0.5
                 * model.rate_volatility.powi(2)
                 * hw_b_kernel(model.rate_mean_reversion, right).powi(2),
@@ -1182,7 +1184,12 @@ impl LsmcDynamics for HybridDynamics<'_> {
                 .equity_surface
                 .as_ref()
                 .map_or(0.0, |s| s.flat_volatility),
-            rate: self.prepared.market.instantaneous_rate(t, t + 1e-6)
+            rate: self
+                .prepared
+                .market
+                .forward_view(crate::market::CurveExtrapolation::FlatForward)
+                .instantaneous_forward(t, t)
+                .expect("prepared point-forward domain")
                 + self.state.rate_z
                 + 0.5
                     * self.prepared.model.rate_volatility.powi(2)

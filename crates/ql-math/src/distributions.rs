@@ -1,5 +1,5 @@
 use crate::solvers::MathError;
-use ql_ad::{Real, ift_lift_1d, try_ift_lift_1d};
+use ql_ad::{Jet2Term, Real, ScaledJetCoeff};
 #[inline]
 pub fn erf<T: Real>(x: T) -> T {
     x.erf()
@@ -232,7 +232,11 @@ pub fn inv_norm_cdf_f64(p: f64) -> f64 {
         x = num / den;
     }
     for _ in 0..2 {
-        let e = norm_cdf_f64(x) - p;
+        let e = if x > 0.0 {
+            (1.0 - p) - norm_cdf_f64(-x)
+        } else {
+            norm_cdf_f64(x) - p
+        };
         let pdf = norm_pdf_f64(x);
         if pdf > 0.0 {
             x -= e / pdf;
@@ -262,15 +266,12 @@ pub fn try_inv_norm_cdf<T: Real>(p: T) -> Result<T, MathError> {
         return Err(MathError::NonFiniteEvaluation);
     }
     let root = try_inv_norm_cdf_f64(p.val())?;
-    let pdf = norm_pdf_f64(root);
-    if !pdf.is_finite() || pdf == 0.0 {
-        return Err(MathError::Singular);
+    let out = inverse_normal_jet(p, root);
+    if out.all_lanes_finite() {
+        Ok(out)
+    } else {
+        Err(MathError::NonFiniteEvaluation)
     }
-    let fxx = -root * pdf;
-    try_ift_lift_1d(root, |x: T| x.norm_cdf() - p, T::from_f64(pdf), fxx).map_err(|e| match e {
-        ql_ad::AdError::SingularJacobian => MathError::Singular,
-        ql_ad::AdError::NonFiniteJacobian => MathError::NonFiniteEvaluation,
-    })
 }
 
 pub fn inv_norm_cdf<T: Real>(p: T) -> T {
@@ -293,9 +294,25 @@ pub fn inv_norm_cdf<T: Real>(p: T) -> T {
         Ok(root) => root,
         Err(_) => return T::from_f64(f64::NAN),
     };
-    let pdf = norm_pdf_f64(root);
-    let fxx = -root * pdf;
-    ift_lift_1d(root, |x: T| x.norm_cdf() - p, T::from_f64(pdf), fxx)
+    inverse_normal_jet(p, root)
+}
+
+fn inverse_normal_jet<T: Real>(p: T, root: f64) -> T {
+    let log_inverse_pdf = 0.5 * root * root + 0.5 * std::f64::consts::TAU.ln();
+    let k = (log_inverse_pdf * std::f64::consts::LOG2_E).round() as i64;
+    let remainder = (log_inverse_pdf - k as f64 * 0.693_147_180_369_123_8)
+        - k as f64 * 1.908_214_929_270_587_7e-10;
+    let mantissa = remainder.exp();
+    let gradient = ScaledJetCoeff::from_f64(mantissa).scale_exp2(k);
+    let hessian = ScaledJetCoeff::from_f64(root * mantissa * mantissa).scale_exp2(2 * k);
+    T::lift_jet2(
+        &[p],
+        root,
+        &Jet2Term {
+            grad: [gradient],
+            hess: [[hessian]],
+        },
+    )
 }
 
 fn norm_cdf_f64(x: f64) -> f64 {

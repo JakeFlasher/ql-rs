@@ -1,4 +1,3 @@
-#![allow(clippy::excessive_precision)]
 use crate::convertible_bond::{annuity, check_coupon_times, ex_coupon_accrued_interest};
 use ql_ad::Real;
 use ql_math::{norm_cdf, norm_pdf};
@@ -900,26 +899,36 @@ pub fn try_analyze_black_karasinski_callable_frn_oas_ad<T: Real>(
         target_market_price: s.target_market_price.val(),
         smoothing_eps: s.smoothing_eps,
     };
-    let eval_f64 =
-        |oas: f64| -> f64 { bk_tree_frn_prices(&s_f64, oas).0 - s_f64.target_market_price };
     let oas_root = solve_bracketed_oas(s.target_market_price.val(), |oas| {
         Ok(try_black_karasinski_frn_prices(&s_f64, oas)?.0 - s_f64.target_market_price)
     })?;
-    let h = 1e-5;
-    let r_up = eval_f64(oas_root + h);
-    let r_0 = eval_f64(oas_root);
-    let r_dn = eval_f64(oas_root - h);
-    let f_xx = (r_up - 2.0 * r_0 + r_dn) / (h * h);
-    let oas_t0 = T::from_f64(oas_root);
-    let h_t = T::from_f64(h);
-    let f_x =
-        (bk_tree_frn_prices(s, oas_t0 + h_t).0 - bk_tree_frn_prices(s, oas_t0 - h_t).0) / (2.0 * h);
-    let oas_spread = ql_ad::ift_lift_1d(
-        oas_root,
-        |z| bk_tree_frn_prices(s, z).0 - s.target_market_price,
-        f_x,
-        f_xx,
-    );
+    let seed_spec = BlackKarasinskiCallableFrnSpec {
+        face_amount: ql_ad::Dual::<1>::from_value(s_f64.face_amount),
+        quoted_margin: ql_ad::Dual::<1>::from_value(s_f64.quoted_margin),
+        cap_rate: ql_ad::Dual::<1>::from_value(s_f64.cap_rate),
+        floor_rate: ql_ad::Dual::<1>::from_value(s_f64.floor_rate),
+        mean_reversion: ql_ad::Dual::<1>::from_value(s_f64.mean_reversion),
+        log_rate_vol: ql_ad::Dual::<1>::from_value(s_f64.log_rate_vol),
+        flat_zero_rate: ql_ad::Dual::<1>::from_value(s_f64.flat_zero_rate),
+        call_price: ql_ad::Dual::<1>::from_value(s_f64.call_price),
+        target_market_price: ql_ad::Dual::<1>::from_value(s_f64.target_market_price),
+        maturity: s_f64.maturity,
+        coupon_steps: s_f64.coupon_steps,
+        first_call_time: s_f64.first_call_time,
+        smoothing_eps: s_f64.smoothing_eps,
+    };
+    let slope = try_black_karasinski_frn_prices(&seed_spec, ql_ad::Dual::variable(oas_root, 0))?
+        .0
+        .d[0];
+    if !slope.is_finite() || slope.abs() <= 1e-12 * s.target_market_price.val().max(1.0) {
+        return Err(CallableBondError::UnidentifiableRoot);
+    }
+    let mut oas_spread = T::from_f64(oas_root);
+    // The live second residual supplies f_xp and f_xx, unlike a frozen-slope IFT lift.
+    for _ in 0..2 {
+        let residual = bk_tree_frn_prices(s, oas_spread).0 - s.target_market_price;
+        oas_spread -= (residual - residual.val()) / slope;
+    }
     let (model_price_at_oas, capped_floored_no_call_price, straight_frn_price) =
         bk_tree_frn_prices(s, oas_spread);
     let embedded_collar_value = capped_floored_no_call_price - straight_frn_price;
@@ -1079,10 +1088,10 @@ pub fn evaluate_ayache_forsyth_vetzal_default_coupled_cb<T: Real>(
     spec: &AyacheForsythVetzalConvertibleSpec<T>,
 ) -> AyacheForsythVetzalConvertibleReport<T> {
     let sc = (T::one() - spec.bond_recovery_rate) * spec.hazard_rate;
-    let rc = (spec.risk_free_rate + sc).max_val(T::from_f64(1e-8));
+    let rc = spec.risk_free_rate + sc;
     let t = spec.maturity_years.max_val(T::from_f64(1e-6));
     let df_rc = (-rc * t).exp();
-    let b_tf = spec.bond_par * df_rc + spec.coupon_rate * spec.bond_par * (T::one() - df_rc) / rc;
+    let b_tf = spec.bond_par * df_rc + spec.coupon_rate * spec.bond_par * annuity(rc, t);
     let k_tf = b_tf / spec.conversion_ratio;
     let v_tf = b_tf
         + spec.conversion_ratio
@@ -1097,9 +1106,9 @@ pub fn evaluate_ayache_forsyth_vetzal_default_coupled_cb<T: Real>(
     let drift_afv = spec.risk_free_rate - spec.dividend_yield
         + spec.hazard_rate * spec.equity_default_jump_loss_eta;
     let q_afv = spec.dividend_yield - spec.hazard_rate * spec.equity_default_jump_loss_eta;
-    let r_rf = spec.risk_free_rate.max_val(T::from_f64(1e-8));
+    let r_rf = spec.risk_free_rate;
     let df_rf = (-r_rf * t).exp();
-    let b_rf = spec.bond_par * df_rf + spec.coupon_rate * spec.bond_par * (T::one() - df_rf) / r_rf;
+    let b_rf = spec.bond_par * df_rf + spec.coupon_rate * spec.bond_par * annuity(r_rf, t);
     let surv = (-spec.hazard_rate * t).exp()
         * (b_rf
             + spec.conversion_ratio
@@ -1111,12 +1120,12 @@ pub fn evaluate_ayache_forsyth_vetzal_default_coupled_cb<T: Real>(
                     q_afv,
                     t,
                 ));
-    let rl = (spec.risk_free_rate + spec.hazard_rate).max_val(T::from_f64(1e-8));
+    let rl = spec.risk_free_rate + spec.hazard_rate;
     let def_claim = evaluate_fabozzi_treasury_futures_ctd_and_switch_option_smax(
         spec.bond_recovery_rate * spec.bond_par,
         spec.conversion_ratio * (T::one() - spec.equity_default_jump_loss_eta) * spec.spot_price,
     );
-    let rec_pv = (spec.hazard_rate / rl) * (T::one() - (-rl * t).exp()) * def_claim;
+    let rec_pv = spec.hazard_rate * annuity(rl, t) * def_claim;
     let v_afv = surv + rec_pv;
     let wedge_diff = v_afv - v_tf;
     AyacheForsythVetzalConvertibleReport {
@@ -2442,6 +2451,7 @@ pub struct BaoPanWangBondAutocovarianceIlliquidityAnalytics<T: Real> {
 /// $$\gamma_{\text{BPW}} = \left(-\text{Cov}(\Delta p_t, \Delta p_{t-1})\right) \left(1 + 0.8\,\sigma_{\text{VIX}} + 0.06\,A_{\text{bond}}\right),$$
 /// quantifying the excess transient reversal over the quoted bid-ask benchmark
 /// $\frac{1}{4}s_{\text{BA}}^2$ and the resulting corporate bond yield spread in bps.
+#[inline]
 pub fn evaluate_bao_pan_wang_corporate_bond_autocovariance_illiquidity<T: Real>(
     spec: &BaoPanWangBondAutocovarianceIlliquiditySpec<T>,
 ) -> BaoPanWangBondAutocovarianceIlliquidityAnalytics<T> {
@@ -2512,6 +2522,7 @@ pub struct ChenLesmondWeiLotBondIlliquidityAnalytics<T: Real> {
 /// $z_{\text{zero}} = \Phi(\alpha_{2,i}/\sigma) - \Phi(\alpha_{1,i}/\sigma)$:
 /// $$\text{LOT}_{i,\text{bps}} = 2 \cdot 10^4\,\sigma_{\text{latent}}\sqrt{\frac{\pi}{2}}\left(z_{\text{zero}} + \frac{\pi}{12}z_{\text{zero}}^3\right) + 0.45\,s_{\text{ba,bps}},$$
 /// $$s_{\text{liq,bps}}^{\text{CLW}} = \beta_{\text{LOT}}\,\text{LOT}_{i,\text{bps}}\left(1 + 0.06\,D_{\text{mat}}\right)\left(1 + 0.85\,L_{\text{lev}}\right).$$
+#[inline]
 pub fn evaluate_chen_lesmond_wei_lot_zero_return_bond_illiquidity<T: Real>(
     spec: &ChenLesmondWeiLotBondIlliquiditySpec<T>,
 ) -> ChenLesmondWeiLotBondIlliquidityAnalytics<T> {
@@ -2586,6 +2597,7 @@ pub struct HeKellyManelaIntermediaryBondSpreadAnalytics<T: Real> {
 /// Evaluates the He, Kelly & Manela (2017, *JFE* 126(1)) two-factor intermediary
 /// asset pricing model for corporate and fixed-income credit spreads:
 /// $$\mathbb{E}_t[R_{i,t+1}^e] = \beta_{i,W}\lambda_W + \beta_{i,\eta}\frac{\gamma_0}{\eta_t}\sigma_\eta^2.$$
+#[inline]
 pub fn evaluate_he_kelly_manela_intermediary_capital_bond_spread<T: Real>(
     spec: &HeKellyManelaIntermediaryBondSpreadSpec<T>,
 ) -> HeKellyManelaIntermediaryBondSpreadAnalytics<T> {
@@ -2858,6 +2870,7 @@ pub struct LouYanZhangTreasuryAuctionSupplyConcessionReport<T: Real> {
 }
 
 /// Evaluates Lou, Yan & Zhang (2013) anticipated Treasury auction supply cycle yield concession.
+#[inline]
 pub fn evaluate_lou_yan_zhang_treasury_auction_supply_concession<T: Real>(
     cfg: &LouYanZhangTreasuryAuctionSupplyConcessionConfig<T>,
 ) -> LouYanZhangTreasuryAuctionSupplyConcessionReport<T> {
@@ -3376,6 +3389,7 @@ pub struct SarkarCallableRefundingMetrics<S: Real> {
 }
 
 /// Evaluates the Sarkar (2001) callable corporate bond call probability and refunding value.
+#[inline]
 pub fn evaluate_sarkar_callable_bond_refunding_probability<S: Real>(
     spec: &SarkarCallableRefundingSpec<S>,
 ) -> SarkarCallableRefundingMetrics<S> {
@@ -3462,6 +3476,7 @@ pub struct NarayananLimZeroCallableMetrics<S: Real> {
 }
 
 /// Evaluates the Narayanan & Lim (1989) zero-coupon corporate bond call provision model.
+#[inline]
 pub fn evaluate_narayanan_lim_zero_coupon_call_provision<S: Real>(
     spec: &NarayananLimZeroCallableSpec<S>,
 ) -> NarayananLimZeroCallableMetrics<S> {
@@ -3546,6 +3561,7 @@ pub struct HoSingerSinkingFundMetrics<S: Real> {
 }
 
 /// Evaluates the Ho & Singer (1984) corporate debt sinking-fund delivery option.
+#[inline]
 pub fn evaluate_ho_singer_sinking_fund_delivery_option<S: Real>(
     spec: &HoSingerSinkingFundSpec<S>,
 ) -> HoSingerSinkingFundMetrics<S> {
@@ -3619,6 +3635,7 @@ pub struct DunnSpattRefinancingCapMetrics<S> {
 
 /// Evaluates the Dunn & Spatt (2005) callable bond price cap and repeated
 /// refinancing call option value.
+#[inline]
 pub fn evaluate_dunn_spatt_callable_refinancing_cost_cap<S: Real>(
     spec: &DunnSpattRefinancingCapSpec<S>,
 ) -> DunnSpattRefinancingCapMetrics<S> {
@@ -3688,6 +3705,7 @@ pub struct JordanJorgensenKuipersBondMetrics<S> {
 
 /// Evaluates the Jordan, Jorgensen & Kuipers (2000) callable-puttable bond
 /// value and joint option interaction adjustment.
+#[inline]
 pub fn evaluate_jordan_jorgensen_kuipers_callable_puttable_bond<S: Real>(
     spec: &JordanJorgensenKuipersBondSpec<S>,
 ) -> JordanJorgensenKuipersBondMetrics<S> {
@@ -3764,6 +3782,7 @@ pub struct KingCallableBondAgencyTaxMetrics<S: Real> {
 /// Evaluates the King (2002) callable corporate coupon bond valuation model, decomposing the
 /// embedded call into pure interest-rate refunding value, corporate tax-advantage call amplification,
 /// and agency-cost mitigation benefits from shortening effective debt maturity.
+#[inline]
 pub fn evaluate_king_callable_coupon_bond_agency_tax_value<S: Real>(
     spec: &KingCallableBondAgencyTaxSpec<S>,
 ) -> KingCallableBondAgencyTaxMetrics<S> {
@@ -3828,6 +3847,7 @@ pub struct KishLivingstonCallableBondMetrics<S: Real> {
 /// call features, quantifying how interest-rate volatility and remaining maturity after call
 /// deferment raise the call yield spread while credit spread uncertainty and call protection
 /// attenuate the refunding option.
+#[inline]
 pub fn evaluate_kish_livingston_callable_debt_determinants_value<S: Real>(
     spec: &KishLivingstonCallableBondSpec<S>,
 ) -> KishLivingstonCallableBondMetrics<S> {
@@ -3894,6 +3914,7 @@ pub struct SarkarHongCallableDurationMetrics<S: Real> {
 /// Evaluates the Sarkar & Hong (2004) structural callable corporate bond effective duration
 /// model, decomposing duration shortening relative to a default-free straight bond into
 /// the default-boundary hedge effect and the optimal call-boundary compression effect.
+#[inline]
 pub fn evaluate_sarkar_hong_callable_corporate_bond_effective_duration<S: Real>(
     spec: &SarkarHongCallableDurationSpec<S>,
 ) -> SarkarHongCallableDurationMetrics<S> {
@@ -3955,6 +3976,7 @@ pub struct BlissRonnCallableTreasuryMetrics<S> {
 /// (with a 5-year call tail and 4-month notice period), pricing the embedded call option as a
 /// European receiver swaption on the forward tail yield and extracting the option-adjusted spread
 /// wedge relative to naive yield-to-maturity / yield-to-call conventions.
+#[inline]
 pub fn evaluate_bliss_ronn_callable_treasury_implied_volatility_spread<S: Real>(
     spec: &BlissRonnCallableTreasurySpec<S>,
 ) -> BlissRonnCallableTreasuryMetrics<S> {
@@ -4018,6 +4040,7 @@ pub struct VuNonconvertibleBondCallDelayMetrics<S: Real> {
 
 /// Evaluates Vu's (1986) non-convertible callable corporate bond call-delay threshold and
 /// bondholder-shareholder announcement wealth transfer.
+#[inline]
 pub fn evaluate_vu_nonconvertible_bond_call_delay_wealth_transfer<S: Real>(
     spec: &VuNonconvertibleBondCallDelaySpec<S>,
 ) -> VuNonconvertibleBondCallDelayMetrics<S> {
@@ -4081,6 +4104,7 @@ pub struct EderingtonStockRefundingCallDelayMetrics<S: Real> {
 
 /// Evaluates the Ederington & Stock (2002) corporate bond call-delay option and optimal refunding
 /// yield threshold model (*Journal of Fixed Income* 12(2), 19-30).
+#[inline]
 pub fn evaluate_ederington_stock_refunding_call_optimal_delay_yield<S: Real>(
     spec: &EderingtonStockRefundingCallDelaySpec<S>,
 ) -> EderingtonStockRefundingCallDelayMetrics<S> {
@@ -4150,6 +4174,7 @@ pub struct CrabbeCallableCorporateBondUncertaintyMetrics<S: Real> {
 
 /// Evaluates the Crabbe (1991) callable corporate bond interest-rate uncertainty and non-callable
 /// substitution model (*Financial Analysts Journal* 47(4), 60-69).
+#[inline]
 pub fn evaluate_crabbe_callable_corporate_bond_interest_rate_uncertainty<S: Real>(
     spec: &CrabbeCallableCorporateBondUncertaintySpec<S>,
 ) -> CrabbeCallableCorporateBondUncertaintyMetrics<S> {
@@ -4218,6 +4243,7 @@ pub struct BauerRudebuschQeSignalingMetrics<S: Real = f64> {
     pub term_premium: S,
     pub qe_duration_effect: S,
 }
+#[inline]
 pub fn evaluate_bauer_rudebusch_qe_signaling<S: Real>(
     spec: &BauerRudebuschQeSignalingSpec<S>,
 ) -> BauerRudebuschQeSignalingMetrics<S> {

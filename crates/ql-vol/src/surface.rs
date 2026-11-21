@@ -304,38 +304,38 @@ pub fn evaluate_bergomi_forward_start_smile_and_napoleon_convexity<T: Real>(
     s: &BergomiForwardStartNapoleonVolSpec<T>,
 ) -> BergomiForwardStartNapoleonVolReport<T> {
     const Z_GH9: [f64; 9] = [
-        -4.51274586339978,
+        -4.512745863399783,
         -3.20542900285647,
-        -2.07684798313409,
-        -1.02325566378913,
+        -2.07684797867783,
+        -1.0232556637891326,
         0.0,
-        1.02325566378913,
-        2.07684798313409,
+        1.0232556637891326,
+        2.07684797867783,
         3.20542900285647,
-        4.51274586339978,
+        4.512745863399783,
     ];
     const W_GH9: [f64; 9] = [
-        0.00002234584404,
-        0.00278914132131,
-        0.04991640676364,
-        0.24409745015871,
-        0.40634931182460,
-        0.24409745015871,
-        0.04991640676364,
-        0.00278914132131,
-        0.00002234584404,
+        2.2345844007746583e-05,
+        0.002789141321231769,
+        0.04991640676521787,
+        0.24409750289493945,
+        0.40634920634920635,
+        0.24409750289493945,
+        0.04991640676521787,
+        0.002789141321231769,
+        2.2345844007746583e-05,
     ];
     let t1 = s.forward_start_t1.max_val(T::from_f64(1e-8));
     let dt = (s.forward_end_t2 - t1).max_val(T::from_f64(1e-8));
-    let k1 = s.kappa_short_k1.abs().max_val(T::from_f64(1e-8));
-    let k2 = s.kappa_long_k2.abs().max_val(T::from_f64(1e-8));
-    let a = (T::one() - (-k1 * dt).exp()) / k1;
-    let b = (T::one() - (-k2 * dt).exp()) / k2;
+    let k1 = s.kappa_short_k1;
+    let k2 = s.kappa_long_k2;
+    let a = dt * crate::normal_sabr::decay_ratio(k1 * dt);
+    let b = dt * crate::normal_sabr::decay_ratio(k2 * dt);
     let theta = s.long_factor_weight_theta;
     let rho = s.factor_corr_rho12;
-    let v1 = (T::one() - (-T::from_f64(2.0) * k1 * t1).exp()) / (T::from_f64(2.0) * k1);
-    let v2 = (T::one() - (-T::from_f64(2.0) * k2 * t1).exp()) / (T::from_f64(2.0) * k2);
-    let v12 = (T::one() - (-(k1 + k2) * t1).exp()) / (k1 + k2);
+    let v1 = t1 * crate::normal_sabr::decay_ratio(k1 * t1 * 2.0);
+    let v2 = t1 * crate::normal_sabr::decay_ratio(k2 * t1 * 2.0);
+    let v12 = t1 * crate::normal_sabr::decay_ratio((k1 + k2) * t1);
     let ker_t1 =
         (a * a * v1 + theta * theta * b * b * v2 + T::from_f64(2.0) * theta * rho * a * b * v12)
             .max_val(T::from_f64(1e-12))
@@ -422,22 +422,9 @@ pub fn evaluate_guyon_markovian_projection_lsv_smile<T: Real>(
     let x = (s.strike / s.forward).ln();
     let eta = s.sv_mixing_weight_eta.max_val(T::zero()).min_val(T::one());
     let k = s.sv_kappa;
-    let i1 = if (k * t).abs().val() < 1e-5 {
-        t - T::from_f64(0.5) * k * t * t
-    } else {
-        (T::one() - (-k * t).exp()) / k
-    };
-    let i2 = if (k * t).abs().val() < 1e-5 {
-        T::from_f64(0.5) * t * t - T::from_f64(1.0 / 6.0) * k * t * t * t
-    } else {
-        (k * t - T::one() + (-k * t).exp()) / (k * k)
-    };
-    let isv2 = if (T::from_f64(2.0) * k * t).abs().val() < 1e-5 {
-        T::from_f64(0.5) * t * t
-    } else {
-        (T::from_f64(2.0) * k * t - T::one() + (-T::from_f64(2.0) * k * t).exp())
-            / (T::from_f64(4.0) * k * k)
-    };
+    let i1 = t * crate::normal_sabr::decay_ratio(k * t);
+    let i2 = t * t * crate::normal_sabr::decay_moment2(k * t);
+    let isv2 = t * t * crate::normal_sabr::decay_moment2(k * t * 2.0);
     let m_c1 = s.sv_rho * s.sv_eta / s.atm_vol.max_val(T::from_f64(1e-8)) * i2 / (t * t);
     let m_c2 =
         T::from_f64(0.5) * s.sv_eta * s.sv_eta * (T::one() - s.sv_rho * s.sv_rho) * isv2 / (t * t);
@@ -451,24 +438,24 @@ pub fn evaluate_guyon_markovian_projection_lsv_smile<T: Real>(
     let cond = s.sv_v0 * m;
     let lev = dup / cond.sqrt();
     let gl = [
-        -0.9602898565,
-        -0.7966664774,
-        -0.5255324099,
-        -0.1834346425,
-        0.1834346425,
-        0.5255324099,
-        0.7966664774,
-        0.9602898565,
+        -0.9602898564975363,
+        -0.7966664774136267,
+        -0.525532409916329,
+        -0.1834346424956498,
+        0.1834346424956498,
+        0.525532409916329,
+        0.7966664774136267,
+        0.9602898564975363,
     ];
     let gw = [
-        0.1012285363,
-        0.2223810345,
-        0.3137066459,
-        0.3626837834,
-        0.3626837834,
-        0.3137066459,
-        0.2223810345,
-        0.1012285363,
+        0.10122853629037626,
+        0.22238103445337448,
+        0.31370664587788727,
+        0.362683783378362,
+        0.362683783378362,
+        0.31370664587788727,
+        0.22238103445337448,
+        0.10122853629037626,
     ];
     let mut integ = T::zero();
     for j in 0..8 {
@@ -487,11 +474,7 @@ pub fn evaluate_guyon_markovian_projection_lsv_smile<T: Real>(
     let rec = T::one() / integ.max_val(T::from_f64(1e-12));
     let mkt = s.atm_vol + s.market_atm_skew * x + T::from_f64(0.5) * s.market_atm_curvature * x * x;
     let rem = t - s.forward_start_t1;
-    let i2r = if rem.val() > 1e-8 {
-        (k * rem - T::one() + (-k * rem).exp()) / (k * k * rem * rem)
-    } else {
-        T::from_f64(0.5)
-    };
+    let i2r = crate::normal_sabr::decay_moment2(k * rem);
     let i2t = i2 / (t * t);
     let ssr = (T::one() - eta) * T::from_f64(2.0)
         + eta * (T::from_f64(0.5) * t * i1 / i2.max_val(T::from_f64(1e-12)));
@@ -646,15 +629,7 @@ impl<T: Real> AdSabrSmile<T> {
         let denom = mid
             * (T::one() + omb_ln2 / T::from_f64(24.0) + omb_ln2 * omb_ln2 / T::from_f64(1920.0));
         let z = self.nu / self.alpha * mid * ln;
-        let ratio = if z.val().abs() < 1e-4 {
-            T::one() - self.rho * z / T::from_f64(2.0)
-                + (T::from_f64(2.0) - T::from_f64(3.0) * self.rho * self.rho) * z * z
-                    / T::from_f64(12.0)
-                + self.rho * (self.rho * self.rho * 5.0 - 3.0) * z * z * z / T::from_f64(24.0)
-        } else {
-            let disc = (T::one() - T::from_f64(2.0) * self.rho * z + z * z).sqrt();
-            z / ((disc + z - self.rho) / (T::one() - self.rho)).ln()
-        };
+        let ratio = crate::normal_sabr::sabr_z_over_chi(z, self.rho);
         let corr = T::one()
             + self.expiry
                 * (omb * omb * self.alpha * self.alpha / (T::from_f64(24.0) * mid * mid)
@@ -776,45 +751,40 @@ pub fn sabr_quote_sensitivities<T: Real>(smile: &AdSabrSmile<T>, strike: T) -> [
     );
     let denom = mul(mid, denom_corr);
     let z = div(mul(nu, mul(mid, ln_fk)), alpha);
-    let ratio = if z.v.val().abs() < 1e-4 {
-        add(
-            one,
-            add(
-                scale(mul(rho, z), T::from_f64(-0.5)),
-                add(
-                    scale(
-                        mul(
-                            sub(
-                                constant(T::from_f64(2.0)),
-                                scale(mul(rho, rho), T::from_f64(3.0)),
-                            ),
-                            mul(z, z),
-                        ),
-                        T::from_f64(1.0 / 12.0),
-                    ),
-                    scale(
-                        mul(
-                            mul(
-                                rho,
-                                sub(
-                                    scale(mul(rho, rho), T::from_f64(5.0)),
-                                    constant(T::from_f64(3.0)),
-                                ),
-                            ),
-                            mul(mul(z, z), z),
-                        ),
-                        T::from_f64(1.0 / 24.0),
-                    ),
+    let ratio = if z.v.val().abs() <= 0.05 {
+        let mut coefficients = [one; 17];
+        let (mut prev, mut current) = (one, rho);
+        coefficients[1] = scale(rho, T::from_f64(0.5));
+        for (n, coefficient) in coefficients.iter_mut().enumerate().skip(2) {
+            let next = scale(
+                sub(
+                    scale(mul(rho, current), T::from_f64((2 * n - 1) as f64)),
+                    scale(prev, T::from_f64((n - 1) as f64)),
                 ),
-            ),
-        )
+                T::from_f64(1.0 / n as f64),
+            );
+            *coefficient = scale(next, T::from_f64(1.0 / (n + 1) as f64));
+            (prev, current) = (current, next);
+        }
+        let mut p = coefficients[16];
+        for &coefficient in coefficients[..16].iter().rev() {
+            p = add(mul(p, z), coefficient);
+        }
+        div(one, p)
     } else {
-        let disc = sqrt(add(
-            sub(one, scale(mul(rho, z), T::from_f64(2.0))),
-            mul(z, z),
-        ));
-        let q = div(sub(add(disc, z), rho), sub(one, rho));
-        div(z, ln(q))
+        let numerator = mul(z, sub(z, scale(rho, T::from_f64(2.0))));
+        let d = sqrt(add(one, numerator));
+        let dm1 = div(numerator, add(d, one));
+        let log1p = |a: Jet<T>| Jet {
+            v: a.v.ln_1p(),
+            d: std::array::from_fn(|i| a.d[i] / (T::one() + a.v)),
+        };
+        let chi = if z.v.val() >= rho.v.val() {
+            log1p(div(add(dm1, z), sub(one, rho)))
+        } else {
+            scale(log1p(div(sub(dm1, z), add(one, rho))), -T::one())
+        };
+        div(z, chi)
     };
     let fk_pow_omb = mul(mid, mid);
     let term1 = div(
@@ -1329,19 +1299,21 @@ impl<T: Real> AdEssviSurface<T> {
         if self.slices.len() < 2 || i == 0 {
             return self.slices[0].total_variance(strike);
         }
-        let denom = self.slices[i].expiry.val() - self.slices[i - 1].expiry.val();
-        if denom.abs() <= 1e-15 {
+        let denom = self.slices[i].expiry - self.slices[i - 1].expiry;
+        if denom.val().abs() <= 1e-15 {
             return self.slices[i].total_variance(strike);
         }
-        let a = ((expiry - self.slices[i - 1].expiry.val()) / denom).clamp(0.0, 1.0);
+        let a = ((T::from_f64(expiry) - self.slices[i - 1].expiry) / denom)
+            .max_val(T::zero())
+            .min_val(T::one());
         let s0 = &self.slices[i - 1];
         let s1 = &self.slices[i];
-        let theta = s0.theta * (1.0 - a) + s1.theta * a;
-        let psi = s0.psi * (1.0 - a) + s1.psi * a;
-        let rp = s0.rho * s0.psi * (1.0 - a) + s1.rho * s1.psi * a;
+        let theta = s0.theta * (T::one() - a) + s1.theta * a;
+        let psi = s0.psi * (T::one() - a) + s1.psi * a;
+        let rp = s0.rho * s0.psi * (T::one() - a) + s1.rho * s1.psi * a;
         let rho = rp / psi.max_val(T::from_f64(1e-12));
         AdEssviSlice {
-            forward: s0.forward * (1.0 - a) + s1.forward * a,
+            forward: s0.forward * (T::one() - a) + s1.forward * a,
             expiry: T::from_f64(expiry),
             theta,
             rho,
@@ -1410,8 +1382,11 @@ impl CalibratedEssviSurface {
                     || *t <= 0.0
                     || !f.is_finite()
                     || *f <= 0.0
+                    || qs.iter().filter(|q| q.weight > 0.0).count() < 3
                     || qs.iter().any(|q| {
-                        !q.strike.is_finite()
+                        !q.weight.is_finite()
+                            || q.weight < 0.0
+                            || !q.strike.is_finite()
                             || q.strike <= 0.0
                             || !q.market_vol.is_finite()
                             || q.market_vol <= 0.0
@@ -1427,6 +1402,16 @@ impl CalibratedEssviSurface {
         let mut quote_offsets = Vec::with_capacity(slices.len());
         let mut qv = Vec::new();
         for (t, f, qs) in slices {
+            let mut strikes: Vec<f64> = qs
+                .iter()
+                .filter(|q| q.weight > 0.0)
+                .map(|q| q.strike)
+                .collect();
+            strikes.sort_by(f64::total_cmp);
+            strikes.dedup();
+            if strikes.len() < 3 {
+                return Err(ql_math::MathError::Singular);
+            }
             quote_offsets.push(qv.len());
             qv.extend(qs.iter().copied());
             let atm = qs
@@ -1648,26 +1633,34 @@ pub fn evaluate_gatheral_gyongy_lsv_leverage<T: Real>(
         .max_val(T::from_f64(1e-12))
         .sqrt();
 
-    let lam = s.heston_kappa.max_val(T::from_f64(1e-8));
+    let lam = s.heston_kappa;
     let t = s.expiry.max_val(T::from_f64(1e-10));
     let ev = (-lam * t).exp();
     let bv = s.heston_theta + (s.heston_v0 - s.heston_theta) * ev;
-    let bw = s.heston_theta * t + (s.heston_v0 - s.heston_theta) * (T::one() - ev) / lam;
-    let m1 = (T::one() - ev) / (lam * t);
-    let m2 = (T::one() - (-lam * t * 2.0).exp()) / (lam * t * 2.0);
+    let bw = s.heston_theta * t
+        + (s.heston_v0 - s.heston_theta) * t * crate::normal_sabr::decay_ratio(lam * t);
+    let first = t * crate::normal_sabr::decay_moment2(lam * t);
+    let second = t * t * crate::normal_sabr::integrated_decay_square(lam * t);
     let hv = bv
-        * (s.heston_rho * s.heston_eta / (lam * bw.max_val(T::from_f64(1e-12)))
-            * (T::one() - m1)
-            * (y + bw * 0.5)
-            + s.heston_eta * s.heston_eta * (T::one() - s.heston_rho * s.heston_rho)
-                / (lam * lam * bw * 2.0).max_val(T::from_f64(1e-12))
-                * (T::one() - m1 * 2.0 + m2)
+        * (s.heston_rho * s.heston_eta * first / bw.max_val(T::from_f64(1e-12)) * (y + bw * 0.5)
+            + s.heston_eta * s.heston_eta * (T::one() - s.heston_rho * s.heston_rho) * second
+                / (bw * 2.0).max_val(T::from_f64(1e-12))
                 * (y * y / bw.max_val(T::from_f64(1e-12)) - T::one()))
         .exp();
     let csv = hv.max_val(T::from_f64(1e-12)).sqrt();
     let imp = (w / t).max_val(T::from_f64(1e-12)).sqrt();
-    let nodes = [-0.8611363116, -0.3399810436, 0.3399810436, 0.8611363116];
-    let weights = [0.3478548451, 0.6521451549, 0.6521451549, 0.3478548451];
+    let nodes = [
+        -0.8611363115940526,
+        -0.33998104358485626,
+        0.33998104358485626,
+        0.8611363115940526,
+    ];
+    let weights = [
+        0.34785484513745385,
+        0.6521451548625461,
+        0.6521451548625461,
+        0.34785484513745385,
+    ];
     let loc_at = |yy: T| -> T {
         let zz = yy - s.svi_m;
         let rr = (zz * zz + s.svi_sigma * s.svi_sigma).sqrt();
@@ -1694,14 +1687,8 @@ pub fn evaluate_gatheral_gyongy_lsv_leverage<T: Real>(
     } else {
         geo_at(y)
     };
-    let eps = T::from_f64(1e-6);
-    let dloc_atm = (loc_at(eps) - loc_at(-eps)) / (eps * 2.0);
-    let dgeo_atm = (geo_at(eps) - geo_at(-eps)) / (eps * 2.0);
-    let skew_ratio = if dgeo_atm.val().abs() > 1e-10 {
-        dloc_atm / dgeo_atm
-    } else {
-        T::from_f64(2.0)
-    };
+    // The harmonic chord's ATM derivative is exactly half the local slope.
+    let skew_ratio = T::from_f64(2.0);
     GatheralLsvGyongyLeverageReport {
         implied_vol: imp,
         dupire_local_vol: loc,
@@ -1756,20 +1743,26 @@ fn c_scale<T: Real>(a: C<T>, x: T) -> C<T> {
     (a.0 * x, a.1 * x)
 }
 fn c_div<T: Real>(a: C<T>, b: C<T>) -> C<T> {
-    let den = (b.0 * b.0 + b.1 * b.1).max_val(T::from_f64(1e-18));
-    ((a.0 * b.0 + a.1 * b.1) / den, (a.1 * b.0 - a.0 * b.1) / den)
+    let scale = b.0.val().abs().max(b.1.val().abs());
+    let (x, y) = (b.0 / scale, b.1 / scale);
+    let den = x * x + y * y;
+    let (re, im) = (a.0 / scale, a.1 / scale);
+    ((re * x + im * y) / den, (im * x - re * y) / den)
 }
 fn c_ln<T: Real>(z: C<T>) -> C<T> {
-    let mag = (z.0 * z.0 + z.1 * z.1)
-        .max_val(T::from_f64(1e-24))
-        .sqrt()
-        .ln();
-    let arg = if z.0.val() > 0.0 {
-        (z.1 / z.0).atan()
-    } else if z.1.val() >= 0.0 {
-        z.1.abs().atan() + T::from_f64(std::f64::consts::FRAC_PI_2)
+    let scale = z.0.val().abs().max(z.1.val().abs());
+    let x = z.0 / scale;
+    let y = z.1 / scale;
+    let mag = (x * x + y * y).ln() * 0.5 + scale.ln();
+    let arg = if z.0.val().abs() >= z.1.val().abs() {
+        let a = (z.1 / z.0).atan();
+        if z.0.val().is_sign_negative() {
+            a + std::f64::consts::PI.copysign(z.1.val())
+        } else {
+            a
+        }
     } else {
-        -(z.1.abs().atan() + T::from_f64(std::f64::consts::FRAC_PI_2))
+        T::from_f64(std::f64::consts::FRAC_PI_2.copysign(z.1.val())) - (z.0 / z.1).atan()
     };
     (mag, arg)
 }
@@ -2014,40 +2007,40 @@ pub fn evaluate_gatheral_demeterfi_corridor_variance_and_skew<T: Real>(
     s: &GatheralDemeterfiCorridorVarianceSkewSpec<T>,
 ) -> GatheralDemeterfiCorridorVarianceSkewReport<T> {
     const X: [f64; 16] = [
-        -0.98940093499165,
-        -0.944575023073233,
-        -0.865631202387832,
+        -0.9894009349916499,
+        -0.9445750230732326,
+        -0.8656312023878318,
         -0.755404408355003,
-        -0.617876244402644,
-        -0.458016777657227,
-        -0.281603550779259,
-        -0.0950125098376374,
-        0.0950125098376374,
-        0.281603550779259,
-        0.458016777657227,
-        0.617876244402644,
+        -0.6178762444026438,
+        -0.45801677765722737,
+        -0.2816035507792589,
+        -0.09501250983763744,
+        0.09501250983763744,
+        0.2816035507792589,
+        0.45801677765722737,
+        0.6178762444026438,
         0.755404408355003,
-        0.865631202387832,
-        0.944575023073233,
-        0.98940093499165,
+        0.8656312023878318,
+        0.9445750230732326,
+        0.9894009349916499,
     ];
     const W: [f64; 16] = [
-        0.027152459411754,
-        0.062253523938648,
-        0.095158511682493,
-        0.124628971255534,
-        0.149595988816577,
-        0.169156519395003,
-        0.182603415044924,
-        0.189450610455069,
-        0.189450610455069,
-        0.182603415044924,
-        0.169156519395003,
-        0.149595988816577,
-        0.124628971255534,
-        0.095158511682493,
-        0.062253523938648,
-        0.027152459411754,
+        0.027152459411754096,
+        0.062253523938647894,
+        0.09515851168249279,
+        0.12462897125553388,
+        0.14959598881657674,
+        0.16915651939500254,
+        0.18260341504492358,
+        0.1894506104550685,
+        0.1894506104550685,
+        0.18260341504492358,
+        0.16915651939500254,
+        0.14959598881657674,
+        0.12462897125553388,
+        0.09515851168249279,
+        0.062253523938647894,
+        0.027152459411754096,
     ];
     let f = s.forward.max_val(T::from_f64(1e-8));
     let t = s.maturity.max_val(T::from_f64(1e-8));

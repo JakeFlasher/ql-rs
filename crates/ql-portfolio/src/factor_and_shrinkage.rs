@@ -66,6 +66,7 @@ fn evaluate_ahmadi_javid_entropic_var_portfolio_chernoff_evar_solve<T: Real>(
         pi,
     )
 }
+#[inline]
 pub fn evaluate_ahmadi_javid_entropic_var_portfolio<T: Real>(
     s: &AhmadiJavidEntropicVarPortfolioSpec<T>,
 ) -> AhmadiJavidEntropicVarPortfolioReport<T> {
@@ -177,6 +178,7 @@ pub struct CottonSchurHrpRmtNcoReport<T: Real = f64> {
     pub schur_variance_reduction_bps: T,
     pub weights_sum_conservation_error: T,
 }
+#[inline]
 pub fn evaluate_cotton_schur_hrp_and_rmt_nco<T: Real>(
     s: &CottonSchurHrpRmtNcoSpec<T>,
 ) -> CottonSchurHrpRmtNcoReport<T> {
@@ -255,6 +257,7 @@ pub struct TsayBekkGarchSpilloverReport<T: Real = f64> {
     pub spectral_persistence_trace: T,
     pub bivariate_gaussian_log_likelihood: T,
 }
+#[inline]
 pub fn evaluate_tsay_bekk_garch_volatility_spillover<T: Real>(
     s: &TsayBekkGarchSpilloverSpec<T>,
 ) -> TsayBekkGarchSpilloverReport<T> {
@@ -330,6 +333,7 @@ pub struct GrinoldQianTransferCoefficientFlAmReport<T: Real = f64> {
     pub transfer_coef_pythagorean_error: T,
 }
 
+#[inline]
 pub fn evaluate_grinold_qian_transfer_coefficient_and_flam<T: Real>(
     s: &GrinoldQianTransferCoefficientFlAmSpec<T>,
 ) -> GrinoldQianTransferCoefficientFlAmReport<T> {
@@ -397,6 +401,7 @@ pub struct MeucciEntropyPoolingViewReport<T: Real = f64> {
     pub effective_number_of_scenarios: T,
 }
 
+#[inline]
 pub fn evaluate_meucci_relative_entropy_view_pooling<T: Real>(
     s: &MeucciEntropyPoolingViewSpec<T>,
 ) -> MeucciEntropyPoolingViewReport<T> {
@@ -477,6 +482,7 @@ pub struct CampbellFamaMacbethShankenReport<T: Real = f64> {
     pub shanken_corrected_t_stat: T,
 }
 
+#[inline]
 pub fn evaluate_campbell_fama_macbeth_and_shanken_eiv<T: Real>(
     spec: &CampbellFamaMacbethShankenSpec<T>,
 ) -> CampbellFamaMacbethShankenReport<T> {
@@ -554,6 +560,7 @@ pub struct BouchaudCrossImpactEigenmodeReport<T: Real = f64> {
     pub market_eigenmode_cost_share: T,
 }
 
+#[inline]
 pub fn evaluate_bouchaud_cross_impact_eigenmode_execution<T: Real>(
     spec: &BouchaudCrossImpactEigenmodeSpec<T>,
 ) -> BouchaudCrossImpactEigenmodeReport<T> {
@@ -632,6 +639,7 @@ pub struct KarnoskySingerMultiCurrencyReport<T: Real = f64> {
     pub karnosky_singer_conservation_error: T,
 }
 
+#[inline]
 pub fn evaluate_karnosky_singer_multicurrency_attribution<T: Real>(
     spec: &KarnoskySingerMultiCurrencySpec<T>,
 ) -> KarnoskySingerMultiCurrencyReport<T> {
@@ -711,6 +719,7 @@ pub struct CampbellViceiraIntertemporalSaaReport<T: Real = f64> {
     pub certainty_equivalent_welfare_gain: T,
 }
 
+#[inline]
 pub fn evaluate_campbell_viceira_intertemporal_hedging_saa<T: Real>(
     spec: &CampbellViceiraIntertemporalSaaSpec<T>,
 ) -> CampbellViceiraIntertemporalSaaReport<T> {
@@ -775,6 +784,7 @@ pub struct GrinoldKahnFlamTransferReport<T: Real = f64> {
     pub expected_value_added_va: T,
 }
 
+#[inline]
 pub fn evaluate_grinold_kahn_flam_with_transfer_coefficient<T: Real>(
     spec: &GrinoldKahnFlamTransferSpec<T>,
 ) -> GrinoldKahnFlamTransferReport<T> {
@@ -836,6 +846,7 @@ pub struct MeucciExpectedShortfallEulerReport<T: Real = f64> {
     pub cornish_fisher_tail_es: T,
 }
 
+#[inline]
 pub fn evaluate_meucci_expected_shortfall_euler_decomposition<T: Real>(
     spec: &MeucciExpectedShortfallEulerSpec<T>,
 ) -> MeucciExpectedShortfallEulerReport<T> {
@@ -913,6 +924,7 @@ pub struct QianMultiPeriodAlphaDecayIrReport<T: Real = f64> {
     pub net_active_value_added: T,
 }
 
+#[inline]
 pub fn evaluate_qian_multi_period_alpha_decay_ir<T: Real>(
     spec: &QianMultiPeriodAlphaDecayIrSpec<T>,
 ) -> QianMultiPeriodAlphaDecayIrReport<T> {
@@ -962,6 +974,7 @@ pub struct RoncalliMeucciDiversificationEnbReport<T: Real = f64> {
     pub risk_share_partition_error: T,
 }
 
+#[inline]
 pub fn evaluate_roncalli_meucci_diversification_and_enb<T: Real>(
     spec: &RoncalliMeucciDiversificationEnbSpec<T>,
 ) -> RoncalliMeucciDiversificationEnbReport<T> {
@@ -1032,6 +1045,7 @@ pub struct QianSpinuRiskParityLogBarrierReport<T: Real = f64> {
     pub max_risk_budget_parity_error: T,
 }
 
+#[inline]
 pub fn evaluate_qian_risk_parity_spinu_log_barrier<T: Real>(
     spec: &QianSpinuRiskParityLogBarrierSpec<T>,
 ) -> QianSpinuRiskParityLogBarrierReport<T> {
@@ -1119,6 +1133,7 @@ pub struct RockafellarUryasevCvarAuxiliaryReport<T: Real = f64> {
     pub dual_tail_weight_sum: T,
 }
 
+#[inline]
 pub fn evaluate_rockafellar_uryasev_cvar_minimization<T: Real>(
     spec: &RockafellarUryasevCvarAuxiliarySpec<T>,
 ) -> RockafellarUryasevCvarAuxiliaryReport<T> {
@@ -1203,6 +1218,7 @@ pub struct KanZhouThreeFundCombineReport<T: Real = f64> {
     pub critical_sample_length_for_plug_in: T,
 }
 
+#[inline]
 pub fn evaluate_kan_zhou_three_fund_combine<T: Real>(
     spec: &KanZhouThreeFundCombineSpec<T>,
 ) -> KanZhouThreeFundCombineReport<T> {
@@ -1273,6 +1289,7 @@ pub struct SharpeReturnBasedStyleAnalysisReport<T: Real = f64> {
     pub active_information_ratio: T,
 }
 
+#[inline]
 pub fn evaluate_sharpe_return_based_style_analysis<T: Real>(
     spec: &SharpeReturnBasedStyleAnalysisSpec<T>,
 ) -> SharpeReturnBasedStyleAnalysisReport<T> {
@@ -1372,6 +1389,7 @@ pub struct PastorStambaughFactorPriorShrinkageReport<T: Real = f64> {
     pub optimal_active_satellite_weight: T,
 }
 
+#[inline]
 pub fn evaluate_pastor_stambaugh_factor_prior_shrinkage<T: Real>(
     spec: &PastorStambaughFactorPriorShrinkageSpec<T>,
 ) -> PastorStambaughFactorPriorShrinkageReport<T> {
@@ -1436,6 +1454,7 @@ pub struct GibbonsRossShankenFactorFTestReport<T: Real = f64> {
     pub finite_sample_dof_scaling: T,
 }
 
+#[inline]
 pub fn evaluate_gibbons_ross_shanken_multivariate_factor_ftest<T: Real>(
     spec: &GibbonsRossShankenFactorFTestSpec<T>,
 ) -> GibbonsRossShankenFactorFTestReport<T> {
@@ -1493,6 +1512,7 @@ pub struct FrazziniPedersenBettingAgainstBetaReport<T: Real = f64> {
     pub bab_factor_sharpe_ratio: T,
 }
 
+#[inline]
 pub fn evaluate_frazzini_pedersen_betting_against_beta_zero_beta_capm<T: Real>(
     spec: &FrazziniPedersenBettingAgainstBetaSpec<T>,
 ) -> FrazziniPedersenBettingAgainstBetaReport<T> {
@@ -1553,6 +1573,7 @@ pub struct HarveyLiuZhuFactorFdrHaircutReport<T: Real = f64> {
     pub relative_sharpe_haircut_fraction: T,
 }
 
+#[inline]
 pub fn evaluate_harvey_liu_zhu_factor_tstat_fdr_haircut<T: Real>(
     spec: &HarveyLiuZhuFactorFdrHaircutSpec<T>,
 ) -> HarveyLiuZhuFactorFdrHaircutReport<T> {
@@ -1629,6 +1650,7 @@ pub struct NovyMarxFamaFrenchSpanningReport<T: Real = f64> {
     pub combined_value_profitability_sharpe: T,
 }
 
+#[inline]
 pub fn evaluate_novy_marx_fama_french_five_factor_spanning_alpha<T: Real>(
     spec: &NovyMarxFamaFrenchSpanningSpec<T>,
 ) -> NovyMarxFamaFrenchSpanningReport<T> {
@@ -1698,6 +1720,7 @@ pub struct AsnessMoskowitzPedersenVmeReport<T: Real = f64> {
     pub tsmom_straddle_convexity_return: T,
 }
 
+#[inline]
 pub fn evaluate_asness_moskowitz_pedersen_value_momentum_everywhere<T: Real>(
     spec: &AsnessMoskowitzPedersenVmeSpec<T>,
 ) -> AsnessMoskowitzPedersenVmeReport<T> {
@@ -1766,6 +1789,7 @@ pub struct LewellenNagelShankenGlsCrossSectionalReport<T: Real = f64> {
     pub unexplained_sharpe_ratio_gap: T,
 }
 
+#[inline]
 pub fn evaluate_lewellen_nagel_shanken_gls_cross_sectional_r2<T: Real>(
     spec: &LewellenNagelShankenGlsCrossSectionalSpec<T>,
 ) -> LewellenNagelShankenGlsCrossSectionalReport<T> {
@@ -1846,6 +1870,7 @@ pub struct ConnorKorajczykAptAnalytics<T: Real> {
 
 /// Evaluates the Ross (1976) / Connor–Korajczyk (1986, 1988) asymptotic PCA factor pricing
 /// benchmark, finite-$(N, T)$ estimation-adjusted Wald statistic, and APT-shrunk expected return.
+#[inline]
 pub fn evaluate_connor_korajczyk_asymptotic_pca_apt_pricing_error<T: Real>(
     spec: &ConnorKorajczykAptSpec<T>,
 ) -> ConnorKorajczykAptAnalytics<T> {
@@ -1915,6 +1940,7 @@ pub struct CampbellLettauMalkielXuAnalytics<T: Real> {
 
 /// Evaluates the Campbell, Lettau, Malkiel & Xu (2001) market-industry-firm variance
 /// decomposition, average pairwise stock correlation, and $N$-stock diversification curve.
+#[inline]
 pub fn evaluate_campbell_lettau_malkiel_xu_hierarchical_variance_decomposition<T: Real>(
     spec: &CampbellLettauMalkielXuSpec<T>,
 ) -> CampbellLettauMalkielXuAnalytics<T> {
@@ -1989,6 +2015,7 @@ pub struct PastorStambaughAlphaShrinkageAnalytics<T: Real> {
 
 /// Evaluates the Pástor & Stambaugh (1999, Eq. 14; 2000, Eq. 11) Bayesian shrinkage weight,
 /// posterior alpha, posterior expected excess return, and predictive appraisal ratio.
+#[inline]
 pub fn evaluate_pastor_stambaugh_bayesian_mispricing_alpha_shrinkage<T: Real>(
     spec: &PastorStambaughAlphaShrinkageSpec<T>,
 ) -> PastorStambaughAlphaShrinkageAnalytics<T> {
@@ -2059,6 +2086,7 @@ pub struct KanRobottiHjDistanceAnalytics<T: Real> {
 /// using the second-moment matrix $U = \Sigma + \mu\mu^\top$ of excess returns, together with the
 /// Kan & Robotti (2008, Proposition 2) misspecification-robust asymptotic variance under potential
 /// SDF model misspecification.
+#[inline]
 pub fn evaluate_kan_robotti_misspecification_robust_hj_factor_distance<T: Real>(
     spec: &KanRobottiHjDistanceSpec<T>,
 ) -> KanRobottiHjDistanceAnalytics<T> {
@@ -2136,6 +2164,7 @@ pub struct DeMiguelBrodieNormConstrainedPortfolioAnalytics<T: Real> {
 /// norm-constrained minimum-variance portfolio, showing that $\ell_2/\ell_1$ norm penalties
 /// shrink the sample GMV weights $w^{\text{GMV}}$ continuously toward the $1/N$ equal-weight
 /// benchmark $w_{\text{EW}} = (1/2, 1/2)^\top$.
+#[inline]
 pub fn evaluate_demiguel_brodie_norm_constrained_minimum_variance_shrinkage<T: Real>(
     spec: &DeMiguelBrodieNormConstrainedPortfolioSpec<T>,
 ) -> DeMiguelBrodieNormConstrainedPortfolioAnalytics<T> {
@@ -2205,6 +2234,7 @@ pub struct LedoitWolfNonlinearEigenvalueShrinkageAnalytics<T: Real> {
 
 /// Evaluates the Ledoit & Wolf (2012, *Ann. Stat.* 40(2); 2020, *JFEC* 18(2))
 /// analytical nonlinear shrinkage formula $\hat{d}_i = \lambda_i / |1 - c - c\lambda_i \breve{m}_F(\lambda_i)|^2$.
+#[inline]
 pub fn evaluate_ledoit_wolf_analytical_nonlinear_eigenvalue_shrinkage<T: Real>(
     spec: &LedoitWolfNonlinearEigenvalueShrinkageSpec<T>,
 ) -> LedoitWolfNonlinearEigenvalueShrinkageAnalytics<T> {
@@ -2275,6 +2305,7 @@ pub struct KellyPruittSuInstrumentedPcaDynamicBetaAnalytics<T: Real> {
 
 /// Evaluates the Kelly, Pruitt & Su (2019, *JFE* 134(3)) Instrumented Principal
 /// Components Analysis (IPCA) model $r_{i,t+1} = z_{i,t}'\Gamma_\alpha + (z_{i,t}'\Gamma_\beta)f_{t+1} + \varepsilon_{i,t+1}$.
+#[inline]
 pub fn evaluate_kelly_pruitt_su_instrumented_pca_dynamic_beta<T: Real>(
     spec: &KellyPruittSuInstrumentedPcaDynamicBetaSpec<T>,
 ) -> KellyPruittSuInstrumentedPcaDynamicBetaAnalytics<T> {
@@ -2344,6 +2375,7 @@ pub struct KozakNagelSantoshSdfEigenShrinkageAnalytics<T: Real> {
 /// demonstrating that high-variance eigenvalues $d_1$ retain their pricing weight
 /// while low-variance PCs ($d_2 \ll d_1$) are strongly shrunk to prevent
 /// near-arbitrage overfitting.
+#[inline]
 pub fn evaluate_kozak_nagel_santosh_sdf_eigen_shrinkage<T: Real>(
     spec: &KozakNagelSantoshSdfEigenShrinkageSpec<T>,
 ) -> KozakNagelSantoshSdfEigenShrinkageAnalytics<T> {
@@ -2414,6 +2446,7 @@ pub struct FreybergerNeuhierlWeberNonparametricAnalytics<T: Real> {
 /// Group-LASSO with group norm $\|b\|_2 = \sqrt{b_1^2 + b_2^2}$:
 /// $$s_{\text{AGL}} = \frac{\|b\|_2^{\nu_{\text{ada}} + 1}}{\|b\|_2^{\nu_{\text{ada}} + 1} + \lambda_g}, \qquad \phi_2(c; \tau_k) = \frac{1}{2}\left((c - \tau_k) + \sqrt{(c - \tau_k)^2 + 0.01}\right)^2,$$
 /// $$m_{\text{FNW}}(c) = s_{\text{AGL}}\left[b_1(c - 0.5) + b_2\phi_2(c; \tau_k)\right].$$
+#[inline]
 pub fn evaluate_freyberger_neuhierl_weber_nonparametric_characteristics<T: Real>(
     spec: &FreybergerNeuhierlWeberNonparametricSpec<T>,
 ) -> FreybergerNeuhierlWeberNonparametricAnalytics<T> {
@@ -2488,6 +2521,7 @@ pub struct BarillasShankenFactorComparisonAnalytics<T: Real> {
 /// comparison reduces strictly to the spanning regression intercept
 /// $\alpha_{\text{new}}$ of the new factor on the benchmark factors $f_A$:
 /// $$\Delta\theta^2 = \frac{\alpha_{\text{new}}^2}{\sigma_\varepsilon^2}, \qquad \ln\text{BF}_{\text{aug,bench}} = -\frac{1}{2}\ln(1 + c_{\text{prior}}) + \frac{T_{\text{obs}}}{2}\ln\!\left(\frac{1 + \frac{T_{\text{obs}}\Delta\theta^2}{1 + \theta^2(f_A)}}{1 + \frac{T_{\text{obs}}\Delta\theta^2}{(1 + c_{\text{prior}})(1 + \theta^2(f_A))}}\right).$$
+#[inline]
 pub fn evaluate_barillas_shanken_nested_factor_model_squared_sharpe<T: Real>(
     spec: &BarillasShankenFactorComparisonSpec<T>,
 ) -> BarillasShankenFactorComparisonAnalytics<T> {
@@ -2553,6 +2587,7 @@ pub struct BrittenJonesTangencyRegressionAnalytics<T: Real> {
 /// Evaluates the Britten-Jones (1999, *JF* 54(2)) exact finite-sample OLS
 /// regression representation of mean-variance tangency portfolio weights:
 /// $$\mathbf{1}_T = \mathbf{R}\hat{\mathbf{b}} + \mathbf{u}, \qquad F_{\text{BJ}} = \frac{T - N}{N}\frac{R^2}{1 - R^2}, \qquad t_i = \frac{\hat{b}_i}{\sqrt{s^2 q_{ii}}}, \quad s^2 = \frac{\text{SSR}}{T - N}.$$
+#[inline]
 pub fn evaluate_britten_jones_ols_tangency_weight_t_statistic<T: Real>(
     spec: &BrittenJonesTangencyRegressionSpec<T>,
 ) -> BrittenJonesTangencyRegressionAnalytics<T> {
@@ -2820,6 +2855,7 @@ pub struct DanielMotaRottkeSantosCharacteristicHedgedFactorsReport<T: Real> {
 }
 
 /// Evaluates Daniel, Mota, Rottke & Santos (2020) characteristic-hedged factor portfolio construction.
+#[inline]
 pub fn evaluate_daniel_mota_rottke_santos_characteristic_hedged_factors<T: Real>(
     cfg: &DanielMotaRottkeSantosCharacteristicHedgedFactorsConfig<T>,
 ) -> DanielMotaRottkeSantosCharacteristicHedgedFactorsReport<T> {
@@ -2916,6 +2952,7 @@ pub struct DeMiguelMartinUtreraNogalesUppalNettingReport<T: Real> {
 /// trade-netting model showing how combining multiple firm characteristics cancels
 /// opposite-signed rebalancing trades and boosts net out-of-sample certainty-equivalent
 /// utility.
+#[inline]
 pub fn evaluate_demiguel_martin_utrera_nogales_uppal_characteristic_netting<T: Real>(
     cfg: &DeMiguelMartinUtreraNogalesUppalNettingConfig<T>,
 ) -> DeMiguelMartinUtreraNogalesUppalNettingReport<T> {
@@ -2991,6 +3028,7 @@ pub struct AsnessFrazziniPedersenQmjReport<T: Real> {
 ///
 /// Reference: Asness, C. S., Frazzini, A. & Pedersen, L. H. (2019), *"Quality Minus Junk"*,
 /// *Review of Accounting Studies* 24(1), 34–112.
+#[inline]
 pub fn evaluate_asness_frazzini_pedersen_quality_minus_junk<T: Real>(
     cfg: &AsnessFrazziniPedersenQmjConfig<T>,
 ) -> AsnessFrazziniPedersenQmjReport<T> {
@@ -3522,6 +3560,7 @@ pub struct ShankenErrorsInVariablesMetrics<S: Real> {
 }
 
 /// Evaluates the Shanken (1992) errors-in-variables correction for two-pass beta-pricing regressions.
+#[inline]
 pub fn evaluate_shanken_errors_in_variables_beta_pricing<S: Real>(
     spec: &ShankenErrorsInVariablesSpec<S>,
 ) -> ShankenErrorsInVariablesMetrics<S> {
@@ -3593,6 +3632,7 @@ pub struct FersonHarveyConditionalBetaMetrics<S> {
 
 /// Evaluates the Ferson & Harvey (1991) conditional beta and time-varying
 /// risk premium decomposition.
+#[inline]
 pub fn evaluate_ferson_harvey_conditional_beta_time_varying_risk<S: Real>(
     spec: &FersonHarveyConditionalBetaSpec<S>,
 ) -> FersonHarveyConditionalBetaMetrics<S> {
@@ -3659,6 +3699,7 @@ pub struct JagannathanWangConditionalCapmMetrics<S> {
 
 /// Evaluates the Jagannathan & Wang (1996) conditional CAPM expected return
 /// decomposing static market beta, beta-premium covariance, and human capital.
+#[inline]
 pub fn evaluate_jagannathan_wang_conditional_human_capital_capm<S: Real>(
     spec: &JagannathanWangConditionalCapmSpec<S>,
 ) -> JagannathanWangConditionalCapmMetrics<S> {
@@ -3718,6 +3759,7 @@ pub struct HubermanKandelSpanningMetrics<S: Real> {
 /// Evaluates the Huberman & Kandel (1987) exact finite-sample mean-variance spanning test,
 /// testing the joint hypothesis $\alpha = 0$ (tangency portfolio spanning) and $\sum_{k=1}^K \beta_k = 1$
 /// (global minimum-variance portfolio spanning).
+#[inline]
 pub fn evaluate_huberman_kandel_mean_variance_spanning_test<S: Real>(
     spec: &HubermanKandelSpanningSpec<S>,
 ) -> HubermanKandelSpanningMetrics<S> {
@@ -3780,6 +3822,7 @@ pub struct FergusonShockleyDebtProxyMetrics<S: Real> {
 /// that when the empirical market proxy includes only equities and omits risky corporate debt,
 /// single-factor CAPM regressions underestimate betas of high-leverage / high-B/M firms and
 /// attribute their missing debt-beta compensation to spurious size and value alphas.
+#[inline]
 pub fn evaluate_ferguson_shockley_debt_proxy_beta_anomaly<S: Real>(
     spec: &FergusonShockleyDebtProxySpec<S>,
 ) -> FergusonShockleyDebtProxyMetrics<S> {
@@ -3844,6 +3887,7 @@ pub struct CampbellPolkVuolteenahoFundamentalBetaReport<S> {
 /// value and growth stocks' cash-flow and discount-rate betas are determined by underlying firm
 /// fundamentals (accounting profitability co-movement) rather than irrational sentiment alone,
 /// with cash-flow beta commanding a $\gamma$-times higher price of risk than discount-rate beta.
+#[inline]
 pub fn evaluate_campbell_polk_vuolteenaho_growth_or_glamour_beta<S: Real>(
     cfg: &CampbellPolkVuolteenahoFundamentalBetaConfig<S>,
 ) -> CampbellPolkVuolteenahoFundamentalBetaReport<S> {
@@ -3901,6 +3945,7 @@ pub struct LehmannModestAptMimickingMetrics<S: Real> {
 
 /// Evaluates the Lehmann–Modest (1988) GLS vs. OLS factor-mimicking portfolio efficiency
 /// and APT pricing error attenuation.
+#[inline]
 pub fn evaluate_lehmann_modest_apt_factor_mimicking_portfolio<S: Real>(
     spec: &LehmannModestAptMimickingSpec<S>,
 ) -> LehmannModestAptMimickingMetrics<S> {

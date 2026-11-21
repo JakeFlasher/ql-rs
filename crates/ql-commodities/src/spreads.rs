@@ -2113,6 +2113,7 @@ pub struct KangRouwenhorstTangTwoPremiumsAnalytics<T: Real> {
 /// non-commercial speculators demand immediacy and pay a transient liquidity
 /// premium $\beta_{\text{liq}}\Delta Q_{i,t}^{\text{spec}}$ to commercial
 /// liquidity providers.
+#[inline]
 pub fn evaluate_kang_rouwenhorst_tang_hedger_speculator_commodity_premia<T: Real>(
     spec: &KangRouwenhorstTangTwoPremiumsSpec<T>,
 ) -> KangRouwenhorstTangTwoPremiumsAnalytics<T> {
@@ -2183,6 +2184,7 @@ pub struct BasakPavlovaCommodityFinancializationAnalytics<T: Real> {
 /// inflating index-commodity futures prices, volatilities, and equity correlations:
 /// $$F_0^{\text{fin}} = F_0^{\text{fund}}\left(1 + 0.35\,\lambda_{\text{inst}}\theta_{\text{bench}}\alpha_{\text{idx}}\left(1 + \sigma_{\text{fund}}^2 + \sigma_{\text{eq}}^2\right)\right),$$
 /// $$\sigma_{F,\text{fin}} = \sigma_{\text{fund}}\sqrt{1 + \lambda_{\text{inst}}\theta_{\text{bench}}\alpha_{\text{idx}}\left(1 + \sigma_{\text{eq}}/\sigma_{\text{fund}}\right)}.$$
+#[inline]
 pub fn evaluate_basak_pavlova_commodity_index_financialization<T: Real>(
     spec: &BasakPavlovaCommodityFinancializationSpec<T>,
 ) -> BasakPavlovaCommodityFinancializationAnalytics<T> {
@@ -2253,6 +2255,7 @@ pub struct SingletonCommodityInvestorFlowAnalytics<T: Real> {
 /// imperfect-information model of commodity futures prices under 13-week
 /// index-fund investor flows $\Delta I_{13w}$ and broker-dealer margin credit
 /// growth $\Delta R_{\text{repo}}$.
+#[inline]
 pub fn evaluate_singleton_commodity_investor_flow_boom_bust<T: Real>(
     spec: &SingletonCommodityInvestorFlowSpec<T>,
 ) -> SingletonCommodityInvestorFlowAnalytics<T> {
@@ -2321,6 +2324,7 @@ pub struct GortonRouwenhorstCommodityDiversificationAnalytics<T: Real> {
 /// (2006) decomposition of an equally weighted rebalanced commodity futures
 /// index into constituent roll yield, rebalancing diversification return
 /// $\frac{1}{2}(1 - 1/K)(1 - \bar{\rho})\bar{\sigma}^2$, and inflation-shock protection.
+#[inline]
 pub fn evaluate_gorton_rouwenhorst_commodity_rebalancing_diversification_return<T: Real>(
     spec: &GortonRouwenhorstCommodityDiversificationSpec<T>,
 ) -> GortonRouwenhorstCommodityDiversificationAnalytics<T> {
@@ -2582,6 +2586,7 @@ pub struct KoganLivdanYaronInvestmentConstraintOilFuturesReport<T: Real> {
 }
 
 /// Evaluates Kogan, Livdan & Yaron (2009) V-shaped futures volatility as a function of the forward basis slope.
+#[inline]
 pub fn evaluate_kogan_livdan_yaron_investment_constraint_oil_futures<T: Real>(
     cfg: &KoganLivdanYaronInvestmentConstraintOilFuturesConfig<T>,
 ) -> KoganLivdanYaronInvestmentConstraintOilFuturesReport<T> {
@@ -2671,6 +2676,7 @@ pub struct GospodinovNgConvenienceYieldInflationReport<T: Real> {
 
 /// Evaluates the Gospodinov & Ng (2013) inflation forecasting model driven by
 /// common principal components of cross-commodity net convenience yields.
+#[inline]
 pub fn evaluate_gospodinov_ng_convenience_yield_inflation_predictor<T: Real>(
     cfg: &GospodinovNgConvenienceYieldInflationConfig<T>,
 ) -> GospodinovNgConvenienceYieldInflationReport<T> {
@@ -2740,6 +2746,7 @@ pub struct BakshiGaoRossiCommodityThreeFactorReport<T: Real> {
 ///
 /// Reference: Bakshi, G., Gao, X. & Rossi, A. G. (2019), *"Understanding the Sources of Risk
 /// Underlying the Cross Section of Commodity Returns"*, *Management Science* 65(2), 619–641.
+#[inline]
 pub fn evaluate_bakshi_gao_rossi_commodity_cross_section_factors<T: Real>(
     cfg: &BakshiGaoRossiCommodityThreeFactorConfig<T>,
 ) -> BakshiGaoRossiCommodityThreeFactorReport<T> {
@@ -3354,6 +3361,7 @@ pub struct ShimkoConvenienceSpreadMetrics<S: Real> {
 }
 
 /// Evaluates the Shimko (1994) nonzero-strike futures spread option with convenience yields.
+#[inline]
 pub fn evaluate_shimko_convenience_yield_spread_option<S: Real>(
     spec: &ShimkoConvenienceSpreadSpec<S>,
 ) -> ShimkoConvenienceSpreadMetrics<S> {
@@ -3432,6 +3440,7 @@ pub struct AlexanderVenkatramananSpreadMetrics<S: Real> {
 }
 
 /// Evaluates the Alexander & Venkatramanan (2012) analytic compound-exchange spread option.
+#[inline]
 pub fn evaluate_alexander_venkatramanan_compound_exchange_spread<S: Real>(
     spec: &AlexanderVenkatramananSpreadSpec<S>,
 ) -> AlexanderVenkatramananSpreadMetrics<S> {
@@ -3511,6 +3520,7 @@ pub struct GirmaPaulsonCrushSpreadMetrics<S: Real> {
 }
 
 /// Evaluates the Girma & Paulson (1999) cointegrated soybean crush spread option.
+#[inline]
 pub fn evaluate_girma_paulson_soybean_crush_cointegrated_spread<S: Real>(
     spec: &GirmaPaulsonCrushSpreadSpec<S>,
 ) -> GirmaPaulsonCrushSpreadMetrics<S> {
@@ -3578,6 +3588,7 @@ pub struct NgPirrongMetalSpreadMetrics<S> {
 
 /// Evaluates the Ng & Pirrong (1994) storage-fundamentals metal volatility
 /// and spot-futures correlation.
+#[inline]
 pub fn evaluate_ng_pirrong_fundamentals_metal_spread<S: Real>(
     spec: &NgPirrongMetalSpreadSpec<S>,
 ) -> NgPirrongMetalSpreadMetrics<S> {
@@ -3653,6 +3664,7 @@ pub struct BenthCarteaKieselPowerForwardMetrics<S> {
 
 /// Evaluates the Benth, Cartea & Kiesel (2008) certainty-equivalence power
 /// forward price and sign-switching market risk premium.
+#[inline]
 pub fn evaluate_benth_cartea_kiesel_power_forward_risk_premium<S: Real>(
     spec: &BenthCarteaKieselPowerForwardSpec<S>,
 ) -> BenthCarteaKieselPowerForwardMetrics<S> {
@@ -3727,6 +3739,7 @@ pub struct CarteaVillaplanaDemandCapacityMetrics<S: Real> {
 /// pricing power as an exponential merit-order function of demand $D_T$ and capacity $C_T$ and showing
 /// how negative market price of capacity risk and demand-capacity convexity generate positive forward premia
 /// during tight reserve-margin seasons.
+#[inline]
 pub fn evaluate_cartea_villaplana_demand_capacity_power_forward<S: Real>(
     spec: &CarteaVillaplanaDemandCapacitySpec<S>,
 ) -> CarteaVillaplanaDemandCapacityMetrics<S> {
@@ -3795,6 +3808,7 @@ pub struct KnittelRobertsElectricityJumpMetrics<S: Real> {
 /// capturing the empirical "inverse leverage effect" (positive demand shocks push generation
 /// onto the steep inelastic portion of the supply stack, raising conditional variance) together
 /// with peak-hour Poisson jump spikes.
+#[inline]
 pub fn evaluate_knittel_roberts_restructured_electricity_jump_garch<S: Real>(
     spec: &KnittelRobertsElectricityJumpSpec<S>,
 ) -> KnittelRobertsElectricityJumpMetrics<S> {
@@ -3856,6 +3870,7 @@ pub struct PirrongJermakyanPowerLoadMetrics<S: Real> {
 /// weather derivatives, where spot power prices equal fuel price times a convex heat-rate
 /// function of non-traded load $P_t = G_t H(q_t)$, embedding an endogenous market price of
 /// load risk $\lambda_q$ into power forwards and options.
+#[inline]
 pub fn evaluate_pirrong_jermakyan_power_load_weather_forward_skew<S: Real>(
     spec: &PirrongJermakyanPowerLoadSpec<S>,
 ) -> PirrongJermakyanPowerLoadMetrics<S> {
@@ -3921,6 +3936,7 @@ pub struct SwindleGenerationStackSpreadMetrics<S: Real> {
 /// Evaluates the Swindle (2014) multi-fuel power generation stack valuation model, pricing
 /// a flexible generation portfolio that dispatches against $\min(\text{Cost}_{\text{gas}}, \text{Cost}_{\text{coal+CO2}})$
 /// and quantifying the Margrabe fuel-switching optionality embedded in merit-order stack inversions.
+#[inline]
 pub fn evaluate_swindle_generation_stack_multi_fuel_spread<S: Real>(
     spec: &SwindleGenerationStackSpreadSpec<S>,
 ) -> SwindleGenerationStackSpreadMetrics<S> {
@@ -3989,6 +4005,7 @@ pub struct EmeryLiuCointegratedSparkMetrics<S: Real> {
 /// Evaluates the Emery & Liu (2002) cointegrated electricity–natural gas spark-spread
 /// model, demonstrating that long-run marginal-generation cointegration pulls transient
 /// spark-spread excursions back toward equilibrium and compresses multi-month spread option variance.
+#[inline]
 pub fn evaluate_emery_liu_cointegrated_spark_spread_mean_reversion<S: Real>(
     spec: &EmeryLiuCointegratedSparkSpec<S>,
 ) -> EmeryLiuCointegratedSparkMetrics<S> {
@@ -4057,6 +4074,7 @@ pub struct CaldanaFusaiSpreadOptionMetrics<S> {
 /// Evaluates the Caldana & Fusai (2013) closed-form lower bound for spread options by conditioning
 /// on the log-linearized geometric combination $Z_T = \ln F_{1,T} - \alpha \ln F_{2,T}$, where
 /// $\alpha = F_2 / (F_2 + K)$.
+#[inline]
 pub fn evaluate_caldana_fusai_characteristic_function_spread_option<S: Real>(
     spec: &CaldanaFusaiSpreadOptionSpec<S>,
 ) -> CaldanaFusaiSpreadOptionMetrics<S> {
@@ -4131,6 +4149,7 @@ pub struct AlexanderCointegrationSpreadMetrics<S> {
 /// that standard short-horizon return correlation hedging ($\beta_{\text{OLS}}$) omits the
 /// error-correction pull $\alpha_{\text{ECM}}(y_t - \beta_{\text{LR}} x_t)$ and drifts away from
 /// the long-run cointegrating relationship over multi-week horizons.
+#[inline]
 pub fn evaluate_alexander_cointegration_tracking_commodity_spread<S: Real>(
     spec: &AlexanderCointegrationSpreadSpec<S>,
 ) -> AlexanderCointegrationSpreadMetrics<S> {
@@ -4194,6 +4213,7 @@ pub struct RoutledgeSeppiSpattSparkStorageMetrics<S: Real> {
 
 /// Evaluates the Routledge–Seppi–Spatt (2001) competitive equilibrium spark spread linking
 /// storable natural gas inventory to non-storable electricity price spikes.
+#[inline]
 pub fn evaluate_routledge_seppi_spatt_equilibrium_spark_spread_storage<S: Real>(
     spec: &RoutledgeSeppiSpattSparkStorageSpec<S>,
 ) -> RoutledgeSeppiSpattSparkStorageMetrics<S> {
@@ -4263,6 +4283,7 @@ pub struct BorovkovaGemanSeasonalForwardSpreadMetrics<S: Real> {
 
 /// Evaluates the Borovkova–Geman (2006) seasonal commodity forward curve model anchored by
 /// the geometric strip average $\bar{F}_t$ rather than the unobservable spot price.
+#[inline]
 pub fn evaluate_borovkova_geman_seasonal_forward_curve_commodity_spread<S: Real>(
     spec: &BorovkovaGemanSeasonalForwardSpreadSpec<S>,
 ) -> BorovkovaGemanSeasonalForwardSpreadMetrics<S> {
@@ -4324,6 +4345,7 @@ pub struct FamaFrenchBusinessCycleMetalsSpreadMetrics<S: Real> {
 
 /// Evaluates the Fama & French (1988) Theory of Storage business-cycle metals inventory and
 /// Samuelson volatility ratio model (*Journal of Business* 61(2), 107-128).
+#[inline]
 pub fn evaluate_fama_french_business_cycle_metals_inventory_spread<S: Real>(
     spec: &FamaFrenchBusinessCycleMetalsSpreadSpec<S>,
 ) -> FamaFrenchBusinessCycleMetalsSpreadMetrics<S> {
@@ -4388,6 +4410,7 @@ pub struct DempsterHongSpreadOptionFftMetrics<S: Real> {
 
 /// Evaluates the Dempster & Hong (2002) 2D-FFT spread option valuation with contour damping and
 /// correlation-curvature correction (*Quantitative Finance* 2(5), 345-359).
+#[inline]
 pub fn evaluate_dempster_hong_spread_option_fast_fourier_transform<S: Real>(
     spec: &DempsterHongSpreadOptionFftSpec<S>,
 ) -> DempsterHongSpreadOptionFftMetrics<S> {
@@ -4464,6 +4487,7 @@ pub struct GibsonSchwartzConvenienceYieldMetrics<S: Real = f64> {
     pub basis: S,
     pub samuelson_vol: S,
 }
+#[inline]
 pub fn evaluate_gibson_schwartz_convenience_yield<S: Real>(
     spec: &GibsonSchwartzConvenienceYieldSpec<S>,
 ) -> GibsonSchwartzConvenienceYieldMetrics<S> {

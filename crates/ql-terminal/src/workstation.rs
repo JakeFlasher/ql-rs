@@ -1161,3 +1161,107 @@ impl Default for DeskWorkstation {
         Self::new()
     }
 }
+
+/// An opt-in proposal view. The live non-market context is independent of the
+/// installed immutable snapshot; no legacy workstation fields are changed.
+pub struct SaCvaWorkstationV16 {
+    inner: DeskWorkstation,
+    current_context: Arc<ql_portfolio::SaCvaCollateralContextV16>,
+    installed: Option<Arc<crate::SaCvaQuoteSnapshotV16>>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaCvaAvailabilityV16 {
+    Unavailable,
+    Proposal,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaCvaWorkstationFrameV16 {
+    pub legacy: WorkstationFrameData,
+    pub snapshot: Option<Arc<crate::SaCvaQuoteSnapshotV16>>,
+    pub availability: SaCvaAvailabilityV16,
+}
+impl DeskWorkstation {
+    pub fn with_sa_cva_context_v16(
+        self,
+        context: ql_portfolio::SaCvaCollateralContextV16,
+    ) -> SaCvaWorkstationV16 {
+        SaCvaWorkstationV16 {
+            inner: self,
+            current_context: Arc::new(context),
+            installed: None,
+        }
+    }
+}
+impl SaCvaWorkstationV16 {
+    pub fn current_context(&self) -> &ql_portfolio::SaCvaCollateralContextV16 {
+        &self.current_context
+    }
+    pub fn replace_context(&mut self, context: ql_portfolio::SaCvaCollateralContextV16) {
+        self.clear();
+        self.current_context = Arc::new(context);
+    }
+    pub fn install(&mut self, snapshot: crate::SaCvaQuoteSnapshotV16) -> Result<(), &'static str> {
+        let market = self.inner.scenario_market();
+        if snapshot.context() != self.current_context.as_ref()
+            || snapshot.scenario() != self.inner.scenario
+            || !ql_portfolio::same_market_snapshot(snapshot.market_binding(), &market)
+        {
+            return Err("SA-CVA proposal differs from live context/market");
+        }
+        self.installed = Some(Arc::new(snapshot));
+        Ok(())
+    }
+    pub fn snapshot(&self) -> Option<&crate::SaCvaQuoteSnapshotV16> {
+        self.installed.as_deref()
+    }
+    pub fn clear(&mut self) {
+        self.installed = None;
+    }
+    pub fn inner(&self) -> &DeskWorkstation {
+        &self.inner
+    }
+    pub fn into_inner(self) -> DeskWorkstation {
+        self.inner
+    }
+    pub fn update_workstation<R>(&mut self, update: impl FnOnce(&mut DeskWorkstation) -> R) -> R {
+        self.clear();
+        update(&mut self.inner)
+    }
+    pub fn set_scenario(&mut self, scenario: ScenarioKind) {
+        if self.inner.scenario != scenario {
+            self.clear();
+        }
+        self.inner.set_scenario(scenario);
+    }
+    pub fn step_tick(&mut self) -> SaCvaWorkstationFrameV16 {
+        if self.inner.scenario == ScenarioKind::Normal {
+            self.clear();
+        }
+        let legacy = self.inner.step_tick();
+        if self.installed.as_ref().is_some_and(|s| {
+            s.scenario() != legacy.scenario
+                || !ql_portfolio::same_market_snapshot(s.market_binding(), &legacy.market)
+        }) {
+            self.clear();
+        }
+        let availability = if self.installed.is_some() {
+            SaCvaAvailabilityV16::Proposal
+        } else {
+            SaCvaAvailabilityV16::Unavailable
+        };
+        SaCvaWorkstationFrameV16 {
+            legacy,
+            snapshot: self.installed.clone(),
+            availability,
+        }
+    }
+    pub fn render_dashboard(&self, frame: &SaCvaWorkstationFrameV16, ansi_color: bool) -> String {
+        let mut text = self.inner.render_dashboard(&frame.legacy, ansi_color);
+        if let Some(s) = &frame.snapshot {
+            text.push_str(&s.render_panel());
+        } else {
+            text.push_str("\nSA-CVA V16 proposal unavailable (not installed or invalidated)\n");
+        }
+        text
+    }
+}

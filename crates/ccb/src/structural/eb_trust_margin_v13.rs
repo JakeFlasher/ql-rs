@@ -1585,7 +1585,11 @@ fn settle(
             d.exchange_credit_fen = d.exchange_credit_fen.plus(&principal)?;
         }
         let d = s.debts.get_mut(&e.tranche_id).expect("tranche");
-        d.holdings.insert(e.holder, held - e.units);
+        if held == e.units {
+            d.holdings.remove(&e.holder);
+        } else {
+            d.holdings.insert(e.holder, held - e.units);
+        }
         d.remaining_fen = d.remaining_fen.minus(&principal)?;
         s.elections[i].status = EbTrustElectionStatusV13::Delivered;
     }
@@ -1660,7 +1664,11 @@ fn default_close(
         extinguished_fen_by_claim: BTreeMap::new(),
     };
     for t in &c.tranches {
-        for (a, u) in &s.debts[&t.tranche_id].holdings {
+        for (a, u) in s.debts[&t.tranche_id]
+            .holdings
+            .iter()
+            .filter(|(_, u)| **u > 0)
+        {
             let due = t.principal_per_unit_fen.times(&q((*u).into()))?;
             if due.denominator != 1 {
                 return Err(v11_tail("fractional default principal"));
@@ -1708,7 +1716,7 @@ fn default_close(
             d.paid_principal_fen = d.paid_principal_fen.plus(&q(amount))?;
             d.discharged_fen = d.discharged_fen.plus(&principal.minus(&q(amount))?)?;
             d.remaining_fen = d.remaining_fen.minus(&principal)?;
-            d.holdings.insert(a, 0);
+            d.holdings.remove(&a);
         }
     }
     Ok(())

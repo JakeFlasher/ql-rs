@@ -1,3 +1,5 @@
+pub mod bond_halt_queue_panel;
+pub use bond_halt_queue_panel::*;
 mod eb_panel;
 mod eb_rolling_panel;
 mod rolling_panel;
@@ -205,36 +207,40 @@ impl CbCalibrator {
         };
         let zero = objective_fn(0.0);
         if zero.is_finite() && zero.abs() <= 1e-10 {
-            return Ok(CalibrationResult {
-                parameter: 0.0,
-                model_price: base_model,
-                residual: zero,
-                diagnostics: CalibrationDiagnostics {
-                    parameter_count: 1,
-                    quote_count: quotes.len(),
-                    jacobian_rank: 1,
-                    condition_number: 1.0,
-                    residuals: quotes
-                        .iter()
-                        .map(|quote| {
-                            let model = match quote.convention {
-                                QuoteConvention::Oas => 0.0,
-                                _ => model_quote_value_with_market(
-                                    contract,
-                                    market,
-                                    base_model,
-                                    quote.convention,
-                                )
-                                .unwrap_or(f64::NAN),
-                            };
-                            model - quote.target
-                        })
-                        .collect(),
-                    message: "quote already matches base model".into(),
+            return checked_scalar_result(
+                CalibrationResult {
+                    parameter: 0.0,
+                    model_price: base_model,
+                    residual: zero,
+                    diagnostics: CalibrationDiagnostics {
+                        parameter_count: 1,
+                        quote_count: quotes.len(),
+                        jacobian_rank: 1,
+                        condition_number: 1.0,
+                        residuals: quotes
+                            .iter()
+                            .map(|quote| {
+                                let model = match quote.convention {
+                                    QuoteConvention::Oas => 0.0,
+                                    _ => model_quote_value_with_market(
+                                        contract,
+                                        market,
+                                        base_model,
+                                        quote.convention,
+                                    )
+                                    .unwrap_or(f64::NAN),
+                                };
+                                model - quote.target
+                            })
+                            .collect(),
+                        message: "stationary signed-score compromise; inspect individual residuals"
+                            .into(),
+                    },
                 },
-            });
+                objective.robust_loss,
+            );
         }
-        let (parameter, low, high) = solve_bracketed_1d_calibration(
+        let (parameter, _low, _high) = solve_bracketed_1d_calibration(
             &mut objective_fn,
             -0.5,
             0.5,
@@ -259,34 +265,37 @@ impl CbCalibrator {
             })
             .sum::<f64>()
             / quotes.len() as f64;
-        Ok(CalibrationResult {
-            parameter,
-            model_price,
-            residual,
-            diagnostics: CalibrationDiagnostics {
-                parameter_count: 1,
-                quote_count: quotes.len(),
-                jacobian_rank: 1,
-                condition_number: (high - low).abs().recip().min(1e12),
-                residuals: quotes
-                    .iter()
-                    .map(|quote| {
-                        let model = match quote.convention {
-                            QuoteConvention::Oas => parameter,
-                            _ => model_quote_value_with_market(
-                                contract,
-                                &calibrated_market,
-                                model_price,
-                                quote.convention,
-                            )
-                            .unwrap_or(f64::NAN),
-                        };
-                        model - quote.target
-                    })
-                    .collect(),
-                message: "one-dimensional implied OAS solved with bracketed root".into(),
+        checked_scalar_result(
+            CalibrationResult {
+                parameter,
+                model_price,
+                residual,
+                diagnostics: CalibrationDiagnostics {
+                    parameter_count: 1,
+                    quote_count: quotes.len(),
+                    jacobian_rank: 1,
+                    condition_number: 1.0,
+                    residuals: quotes
+                        .iter()
+                        .map(|quote| {
+                            let model = match quote.convention {
+                                QuoteConvention::Oas => parameter,
+                                _ => model_quote_value_with_market(
+                                    contract,
+                                    &calibrated_market,
+                                    model_price,
+                                    quote.convention,
+                                )
+                                .unwrap_or(f64::NAN),
+                            };
+                            model - quote.target
+                        })
+                        .collect(),
+                    message: "one-dimensional implied OAS solved with bracketed root".into(),
+                },
             },
-        })
+            objective.robust_loss,
+        )
     }
 
     pub fn implied_volatility(
@@ -342,30 +351,34 @@ impl CbCalibrator {
             .unwrap_or(0.0);
         let base_value = objective_fn(base_volatility);
         if base_value.is_finite() && base_value.abs() <= 1e-10 {
-            return Ok(CalibrationResult {
-                parameter: base_volatility,
-                model_price: base_dirty,
-                residual: base_value,
-                diagnostics: CalibrationDiagnostics {
-                    parameter_count: 1,
-                    quote_count: 1,
-                    jacobian_rank: 1,
-                    condition_number: 1.0,
-                    residuals: vec![if quote.convention == QuoteConvention::Oas {
-                        base_dirty - target_dirty
-                    } else {
-                        model_quote_value_with_market(
-                            contract,
-                            market,
-                            base_dirty,
-                            quote.convention,
-                        )? - quote.target
-                    }],
-                    message: "quote already matches base model".into(),
+            return checked_scalar_result(
+                CalibrationResult {
+                    parameter: base_volatility,
+                    model_price: base_dirty,
+                    residual: base_value,
+                    diagnostics: CalibrationDiagnostics {
+                        parameter_count: 1,
+                        quote_count: 1,
+                        jacobian_rank: 1,
+                        condition_number: 1.0,
+                        residuals: vec![if quote.convention == QuoteConvention::Oas {
+                            base_dirty - target_dirty
+                        } else {
+                            model_quote_value_with_market(
+                                contract,
+                                market,
+                                base_dirty,
+                                quote.convention,
+                            )? - quote.target
+                        }],
+                        message: "stationary signed-score compromise; inspect individual residuals"
+                            .into(),
+                    },
                 },
-            });
+                objective.robust_loss,
+            );
         }
-        let (parameter, low, high) = solve_bracketed_1d_calibration(
+        let (parameter, _low, _high) = solve_bracketed_1d_calibration(
             &mut objective_fn,
             1e-5,
             3.0,
@@ -380,19 +393,22 @@ impl CbCalibrator {
                 - quote.target
         };
         let residual = robust_weighted_residual(raw_residual, quote, objective);
-        Ok(CalibrationResult {
-            parameter,
-            model_price,
-            residual,
-            diagnostics: CalibrationDiagnostics {
-                parameter_count: 1,
-                quote_count: 1,
-                jacobian_rank: 1,
-                condition_number: (high - low).abs().recip().min(1e12),
-                residuals: vec![raw_residual],
-                message: "one-dimensional implied volatility solved with bracketed root".into(),
+        checked_scalar_result(
+            CalibrationResult {
+                parameter,
+                model_price,
+                residual,
+                diagnostics: CalibrationDiagnostics {
+                    parameter_count: 1,
+                    quote_count: 1,
+                    jacobian_rank: 1,
+                    condition_number: 1.0,
+                    residuals: vec![raw_residual],
+                    message: "one-dimensional implied volatility solved with bracketed root".into(),
+                },
             },
-        })
+            objective.robust_loss,
+        )
     }
 
     pub fn implied_volatility_quotes(
@@ -469,21 +485,25 @@ impl CbCalibrator {
         let base_residuals = residuals(market, base_dirty);
         let zero = weighted_residual(&base_residuals);
         if zero.is_finite() && zero.abs() <= 1e-10 {
-            return Ok(CalibrationResult {
-                parameter: base_volatility,
-                model_price: base_dirty,
-                residual: zero,
-                diagnostics: CalibrationDiagnostics {
-                    parameter_count: 1,
-                    quote_count: quotes.len(),
-                    jacobian_rank: 1,
-                    condition_number: 1.0,
-                    residuals: base_residuals,
-                    message: "quotes already match base model".into(),
+            return checked_scalar_result(
+                CalibrationResult {
+                    parameter: base_volatility,
+                    model_price: base_dirty,
+                    residual: zero,
+                    diagnostics: CalibrationDiagnostics {
+                        parameter_count: 1,
+                        quote_count: quotes.len(),
+                        jacobian_rank: 1,
+                        condition_number: 1.0,
+                        residuals: base_residuals,
+                        message: "stationary signed-score compromise; inspect individual residuals"
+                            .into(),
+                    },
                 },
-            });
+                objective.robust_loss,
+            );
         }
-        let (parameter, low, high) = solve_bracketed_1d_calibration(
+        let (parameter, _low, _high) = solve_bracketed_1d_calibration(
             &mut objective_fn,
             1e-5,
             3.0,
@@ -493,19 +513,22 @@ impl CbCalibrator {
         let model_price = try_price_cb(contract, &bumped, &base_request)?.model_price;
         let residuals = residuals(&bumped, model_price);
         let residual = weighted_residual(&residuals);
-        Ok(CalibrationResult {
-            parameter,
-            model_price,
-            residual,
-            diagnostics: CalibrationDiagnostics {
-                parameter_count: 1,
-                quote_count: quotes.len(),
-                jacobian_rank: 1,
-                condition_number: (high - low).abs().recip().min(1e12),
-                residuals,
-                message: "multi-quote implied volatility solved with bracketed root".into(),
+        checked_scalar_result(
+            CalibrationResult {
+                parameter,
+                model_price,
+                residual,
+                diagnostics: CalibrationDiagnostics {
+                    parameter_count: 1,
+                    quote_count: quotes.len(),
+                    jacobian_rank: 1,
+                    condition_number: 1.0,
+                    residuals,
+                    message: "multi-quote implied volatility solved with bracketed root".into(),
+                },
             },
-        })
+            objective.robust_loss,
+        )
     }
 
     pub fn implied_jdcev_elasticity(
@@ -570,19 +593,23 @@ impl CbCalibrator {
                 },
             )?
             .model_price;
-            return Ok(CalibrationResult {
-                parameter: base_jdcev.hazard_equity_elasticity,
-                model_price,
-                residual: base_value,
-                diagnostics: CalibrationDiagnostics {
-                    parameter_count: 1,
-                    quote_count: 1,
-                    jacobian_rank: 1,
-                    condition_number: 1.0,
-                    residuals: vec![base_value],
-                    message: "quote already matches base JDCEV elasticity".into(),
+            return checked_scalar_result(
+                CalibrationResult {
+                    parameter: base_jdcev.hazard_equity_elasticity,
+                    model_price,
+                    residual: base_value,
+                    diagnostics: CalibrationDiagnostics {
+                        parameter_count: 1,
+                        quote_count: 1,
+                        jacobian_rank: 1,
+                        condition_number: 1.0,
+                        residuals: vec![base_value],
+                        message: "stationary signed-score compromise; inspect individual residuals"
+                            .into(),
+                    },
                 },
-            });
+                objective.robust_loss,
+            );
         }
         // Extreme elasticities can put the compensated stock mean outside a
         // bounded lattice. Bracket only within contiguous, finite price domains;
@@ -613,7 +640,7 @@ impl CbCalibrator {
                 "JDCEV quote has no bracket inside the lattice's feasible domain".into(),
             )
         })?;
-        let (parameter, low, high) = if left == right {
+        let (parameter, _low, _high) = if left == right {
             (left, 0.0, 0.0)
         } else {
             solve_bracketed_1d_calibration(
@@ -642,20 +669,23 @@ impl CbCalibrator {
         let model_value =
             model_quote_value_with_market(contract, market, report.model_price, quote.convention)?;
         let residual = model_value - quote.target;
-        Ok(CalibrationResult {
-            parameter,
-            model_price: report.model_price,
-            residual,
-            diagnostics: CalibrationDiagnostics {
-                parameter_count: 1,
-                quote_count: 1,
-                jacobian_rank: 1,
-                condition_number: (high - low).abs().recip().min(1e12),
-                residuals: vec![residual],
-                message: "one-dimensional implied JDCEV elasticity solved with bracketed root"
-                    .into(),
+        checked_scalar_result(
+            CalibrationResult {
+                parameter,
+                model_price: report.model_price,
+                residual,
+                diagnostics: CalibrationDiagnostics {
+                    parameter_count: 1,
+                    quote_count: 1,
+                    jacobian_rank: 1,
+                    condition_number: 1.0,
+                    residuals: vec![residual],
+                    message: "one-dimensional implied JDCEV elasticity solved with bracketed root"
+                        .into(),
+                },
             },
-        })
+            objective.robust_loss,
+        )
     }
 
     pub fn joint(
@@ -1208,9 +1238,7 @@ struct JointFit {
 // Sort scalar contributions, not observations: reports retain caller order,
 // while every reduction and therefore every solver decision is order invariant.
 fn ordered_sum(values: impl Iterator<Item = f64>) -> f64 {
-    let mut values = values.collect::<Vec<_>>();
-    values.sort_by(|a, b| a.abs().total_cmp(&b.abs()).then(a.total_cmp(b)));
-    values.into_iter().sum()
+    bond_halt_queue_panel::stable_sum(values).unwrap_or(f64::NAN)
 }
 
 /// Ordered robust loss used by every joint calibration evaluator.  Keeping the
@@ -2169,19 +2197,22 @@ impl CbCalibrator {
                 "delivery volatility calibration is unconverged or singular".into(),
             ));
         }
-        Ok(CalibrationResult {
-            parameter: vol,
-            model_price: result.0,
-            residual: result.1,
-            diagnostics: CalibrationDiagnostics {
-                parameter_count: 1,
-                quote_count: 1,
-                jacobian_rank: 1,
-                condition_number: 1.0,
-                residuals: vec![result.1],
-                message: "explicit conversion-delivery policy; scalar quote inversion".into(),
+        checked_scalar_result(
+            CalibrationResult {
+                parameter: vol,
+                model_price: result.0,
+                residual: result.1,
+                diagnostics: CalibrationDiagnostics {
+                    parameter_count: 1,
+                    quote_count: 1,
+                    jacobian_rank: 1,
+                    condition_number: 1.0,
+                    residuals: vec![result.1],
+                    message: "explicit conversion-delivery policy; scalar quote inversion".into(),
+                },
             },
-        })
+            objective.robust_loss,
+        )
     }
 }
 
@@ -2439,7 +2470,11 @@ impl DataSvd {
         }
         let norms: Vec<f64> = columns
             .iter()
-            .map(|c| c.iter().fold(0.0_f64, |a, x| a.hypot(*x)))
+            .map(|c| {
+                let mut c = c.clone();
+                c.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
+                c.iter().fold(0.0_f64, |a, x| a.hypot(*x))
+            })
             .collect();
         let mut order: Vec<_> = (0..n).collect();
         order.sort_by(|&i, &j| norms[j].total_cmp(&norms[i]).then(i.cmp(&j)));
@@ -2456,6 +2491,64 @@ impl DataSvd {
                 .collect(),
             right: order.iter().map(|&j| right[j].clone()).collect(),
         }
+    }
+    /// Check the computed factors, not merely the Jacobi sweep count.
+    pub(crate) fn checked(rows: &[Vec<f64>]) -> Result<Self, CbPricingError> {
+        let n = rows.first().map_or(0, Vec::len);
+        if rows
+            .iter()
+            .any(|r| r.len() != n || r.iter().any(|v| !v.is_finite()))
+        {
+            return Err(delivery_fit_error("nonfinite or ragged SVD input"));
+        }
+        let mut svd = Self::new(rows);
+        // Roundoff-level null columns do not define normalized left vectors.
+        // Retain absolute tiny matrices: the threshold is relative to sigma_max.
+        let noise = 8.0 * f64::EPSILON * svd.singular.first().copied().unwrap_or(0.0);
+        for sigma in &mut svd.singular {
+            if *sigma <= noise {
+                *sigma = 0.0;
+            }
+        }
+        if svd
+            .singular
+            .iter()
+            .chain(svd.left.iter().flatten())
+            .chain(svd.right.iter().flatten())
+            .any(|x| !x.is_finite())
+        {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+        let scale = rows.iter().flatten().map(|x| x.abs()).fold(0.0, f64::max);
+        let tol = 512.0 * f64::EPSILON * (rows.len() + n).max(1) as f64;
+        for j in 0..n {
+            for k in 0..n {
+                let v = ordered_sum(svd.right[j].iter().zip(&svd.right[k]).map(|(a, b)| a * b));
+                if (v - f64::from(j == k)).abs() > tol {
+                    return Err(delivery_fit_error("SVD orthogonality failure"));
+                }
+                if svd.singular[j] > 0.0 && svd.singular[k] > 0.0 {
+                    let u = ordered_sum(svd.left[j].iter().zip(&svd.left[k]).map(|(a, b)| a * b));
+                    if (u - f64::from(j == k)).abs() > tol {
+                        return Err(delivery_fit_error("SVD did not converge"));
+                    }
+                }
+            }
+        }
+        if scale > 0.0 {
+            for (i, row) in rows.iter().enumerate() {
+                for (j, value) in row.iter().enumerate() {
+                    let reconstructed = ordered_sum(
+                        (0..n)
+                            .map(|k| svd.left[k][i] * (svd.singular[k] / scale) * svd.right[k][j]),
+                    );
+                    if !reconstructed.is_finite() || (reconstructed - value / scale).abs() > tol {
+                        return Err(delivery_fit_error("SVD reconstruction failure"));
+                    }
+                }
+            }
+        }
+        Ok(svd)
     }
     pub(crate) fn rank(&self, tolerance: f64) -> usize {
         let largest = self.singular.first().copied().unwrap_or(0.0);
@@ -3948,11 +4041,69 @@ pub fn calibrate_cb_delivery_clause_panel_joint(
     })
 }
 
+fn validate_delivery_evaluation(
+    e: &DeliveryEvaluation,
+    m: usize,
+    n: usize,
+) -> Result<(), CbPricingError> {
+    if [
+        e.quotes.len(),
+        e.residuals.len(),
+        e.cash.len(),
+        e.jac.len(),
+        e.cash_jac.len(),
+        e.data.len(),
+        e.robust.len(),
+        e.status.len(),
+    ]
+    .iter()
+    .any(|k| *k != m)
+        || e.jac
+            .iter()
+            .chain(&e.cash_jac)
+            .chain(&e.data)
+            .any(|r| r.len() != n)
+    {
+        return Err(delivery_fit_error("delivery evaluation shape"));
+    }
+    if !e.objective.is_finite()
+        || e.quotes
+            .iter()
+            .chain(&e.residuals)
+            .chain(&e.cash)
+            .chain(&e.robust)
+            .chain(e.jac.iter().flatten())
+            .chain(e.cash_jac.iter().flatten())
+            .chain(e.data.iter().flatten())
+            .any(|v| !v.is_finite())
+    {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    Ok(())
+}
+
 fn validate_delivery_fit_config(
     quotes: &[DeliveryFitQuote],
     cfg: &CbDeliveryCalibrationConfig,
 ) -> Result<(), CbPricingError> {
     let n = cfg.initial_shifts.len();
+    for quote in quotes {
+        let (target, weight, scale) = quote.data();
+        if !target.is_finite()
+            || !weight.is_finite()
+            || weight < 0.0
+            || !scale.is_finite()
+            || scale <= 0.0
+        {
+            return Err(delivery_fit_error("invalid delivery quote"));
+        }
+        if let DeliveryFitQuote::Bond { quote, .. } = quote {
+            validate_joint_quote(quote, &CbCalibrationObjective::default())?;
+        }
+    }
+    if !quotes.iter().any(|q| q.data().1 > 0.0) {
+        return Err(delivery_fit_error("no positive-weight quote"));
+    }
     if quotes.is_empty()
         || n > 32
         || [
@@ -4000,11 +4151,22 @@ fn validate_delivery_fit_config(
 fn bounded_delivery_fit(
     quotes: &[DeliveryFitQuote],
     cfg: &CbDeliveryCalibrationConfig,
+    evaluate: impl FnMut(&[f64], bool, &mut [usize; 2]) -> Result<DeliveryEvaluation, CbPricingError>,
+) -> Result<CbDeliveryCalibrationReport, CbPricingError> {
+    bounded_delivery_fit_charted(quotes, cfg, evaluate, |x| {
+        Ok((x.to_vec(), vec![1.0; x.len()]))
+    })
+}
+
+fn bounded_delivery_fit_charted(
+    quotes: &[DeliveryFitQuote],
+    cfg: &CbDeliveryCalibrationConfig,
     mut evaluate: impl FnMut(
         &[f64],
         bool,
         &mut [usize; 2],
     ) -> Result<DeliveryEvaluation, CbPricingError>,
+    chart: impl Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), CbPricingError>,
 ) -> Result<CbDeliveryCalibrationReport, CbPricingError> {
     validate_delivery_fit_config(quotes, cfg)?;
     let n = cfg.initial_shifts.len();
@@ -4014,11 +4176,13 @@ fn bounded_delivery_fit(
     let mut work = [0, 0];
     let mut x = cfg.initial_shifts.clone();
     let mut e = evaluate(&x, false, &mut work)?;
+    validate_delivery_evaluation(&e, quotes.len(), n)?;
     let mut damping = cfg.initial_damping;
     let mut iterations = 0;
     let mut termination = JumpCalibrationTermination::IterationLimit;
     let mut pg = f64::INFINITY;
     for iteration in 0..=cfg.max_iterations {
+        let (physical, derivative) = chart(&x)?;
         let data: Vec<Vec<_>> = e
             .data
             .iter()
@@ -4027,10 +4191,10 @@ fn bounded_delivery_fit(
         let mut information = data.clone();
         for (k, &j) in free.iter().enumerate() {
             let mut row = vec![0.0; free.len()];
-            row[k] = cfg.prior_precision[j].sqrt();
+            row[k] = cfg.prior_precision[j].sqrt() * derivative[j];
             information.push(row);
         }
-        if DataSvd::new(&information).rank(cfg.rank_tolerance) < free.len() {
+        if DataSvd::checked(&information)?.rank(cfg.rank_tolerance) < free.len() {
             return Err(delivery_fit_error(
                 "unidentified delivery panel: independent quotes or nullspace prior precision required",
             ));
@@ -4040,7 +4204,11 @@ fn bounded_delivery_fit(
             gradient[j] =
                 ordered_sum((0..quotes.len()).map(|i| {
                     e.data[i][j] * quotes[i].data().1.sqrt() * e.robust[i] * e.residuals[i]
-                })) + cfg.prior_precision[j] * (x[j] - cfg.prior_center[j]) / cfg.scales[j].powi(2);
+                })) + cfg.prior_precision[j] * (physical[j] - cfg.prior_center[j]) * derivative[j]
+                    / cfg.scales[j];
+        }
+        if gradient.iter().any(|v| !v.is_finite()) {
+            return Err(CbPricingError::NonFiniteResult);
         }
         let active: Vec<_> = (0..n)
             .map(|j| {
@@ -4075,17 +4243,18 @@ fn bounded_delivery_fit(
                 .collect();
             for (k, &j) in moving.iter().enumerate() {
                 let mut row = vec![0.0; moving.len()];
-                row[k] = cfg.prior_precision[j].sqrt();
+                row[k] = cfg.prior_precision[j].sqrt() * derivative[j];
                 a.push(row);
                 rhs.push(
-                    -cfg.prior_precision[j].sqrt() * (x[j] - cfg.prior_center[j]) / cfg.scales[j],
+                    -cfg.prior_precision[j].sqrt() * (physical[j] - cfg.prior_center[j])
+                        / cfg.scales[j],
                 );
                 let mut row = vec![0.0; moving.len()];
                 row[k] = damping.sqrt();
                 a.push(row);
                 rhs.push(0.0);
             }
-            let step = DataSvd::new(&a).solve(&rhs, 1e-14);
+            let step = DataSvd::checked(&a)?.solve(&rhs, 1e-14);
             let mut trial = x.clone();
             for (k, &j) in moving.iter().enumerate() {
                 trial[j] = (x[j] + cfg.scales[j] * step[k]).clamp(cfg.bounds[j].0, cfg.bounds[j].1);
@@ -4097,6 +4266,7 @@ fn bounded_delivery_fit(
                 break;
             }
             let candidate = evaluate(&trial, false, &mut work)?;
+            validate_delivery_evaluation(&candidate, quotes.len(), n)?;
             if candidate.objective < e.objective {
                 x = trial;
                 e = candidate;
@@ -4116,7 +4286,7 @@ fn bounded_delivery_fit(
         .iter()
         .map(|r| free.iter().map(|&j| r[j]).collect())
         .collect();
-    let svd = DataSvd::new(&data);
+    let svd = DataSvd::checked(&data)?;
     let rank = svd.rank(cfg.rank_tolerance);
     let active_bounds: Vec<_> = (0..n)
         .map(|j| {
@@ -4127,7 +4297,10 @@ fn bounded_delivery_fit(
     let mut validation_work = [0, 0];
     let mut refinement_quote_changes = vec![];
     if cfg.validate_refinement {
-        let result = evaluate(&x, true, &mut validation_work)?;
+        let before = work;
+        let result = evaluate(&x, true, &mut work)?;
+        validate_delivery_evaluation(&result, quotes.len(), n)?;
+        validation_work = [work[0] - before[0], work[1] - before[1]];
         refinement_quote_changes = result
             .quotes
             .iter()
@@ -4154,8 +4327,8 @@ fn bounded_delivery_fit(
         termination,
         converged: termination == JumpCalibrationTermination::ProjectedGradient,
         iterations,
-        primal_rollbacks: work[0] + validation_work[0],
-        transport_steps: work[1] + validation_work[1],
+        primal_rollbacks: work[0],
+        transport_steps: work[1],
         validation_rollbacks: validation_work[0],
         refinement_quote_changes,
     })
@@ -5374,4 +5547,54 @@ pub fn calibrate_cb_ah_raw_afx_delivery_panel_joint(
         })
         .collect();
     calibrate_cb_cross_currency_ah_delivery_panel_joint(&rows, config)
+}
+
+/// Local scalar diagnostics require an analytic/AD score slope, never a bracket range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScalarCalibrationCondition {
+    Available {
+        spectral_condition: f64,
+        absolute_inverse_response: f64,
+    },
+    Unavailable,
+    Singular,
+}
+pub fn scalar_calibration_condition(
+    analytic_score_slope: Option<f64>,
+) -> Result<ScalarCalibrationCondition, CbPricingError> {
+    let Some(slope) = analytic_score_slope else {
+        return Ok(ScalarCalibrationCondition::Unavailable);
+    };
+    if !slope.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    if slope == 0.0 {
+        return Ok(ScalarCalibrationCondition::Singular);
+    }
+    let response = 1.0 / slope.abs();
+    if !response.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    Ok(ScalarCalibrationCondition::Available {
+        spectral_condition: 1.0,
+        absolute_inverse_response: response,
+    })
+}
+
+fn checked_scalar_result(
+    mut result: CalibrationResult,
+    loss: RobustLoss,
+) -> Result<CalibrationResult, CbPricingError> {
+    if result.diagnostics.residuals.iter().any(|r| !r.is_finite()) {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    if loss == RobustLoss::Huber && result.diagnostics.residuals.iter().all(|r| r.abs() >= 1.0) {
+        result.diagnostics.jacobian_rank = 0;
+        result.diagnostics.condition_number = f64::INFINITY;
+        result.diagnostics.message =
+            "flat saturated Huber score; scalar parameter is not locally identified".into();
+    } else if result.diagnostics.residuals.iter().any(|r| r.abs() > 1e-10) {
+        result.diagnostics.message="signed-score compromise, not quote-by-quote agreement; absolute local response requires an analytic slope".into();
+    }
+    Ok(result)
 }

@@ -392,14 +392,10 @@ fn validate(
             || c.debtor_id != old.debtor_id
             || c.class != old.class
             || c.catch_up_received_fen > c.catch_up_basis_fen
-            || c.catch_up_received_fen > c.cash_satisfied_fen
             || c.cash_satisfied_fen
-                .checked_sub(c.catch_up_received_fen)
-                .and_then(|separate| {
-                    c.admitted_fen
-                        .checked_sub(c.noncash_satisfied_fen)?
-                        .checked_sub(separate)
-                })
+                .checked_add(c.noncash_satisfied_fen)
+                .and_then(|paid| paid.checked_sub(c.catch_up_received_fen))
+                .and_then(|separate| c.admitted_fen.checked_sub(separate))
                 != Some(c.catch_up_basis_fen)
             || c.conditional_reduction_fen > c.restorable_fen
             || (s.phase != ReorgExecutionPhaseV12::Completed && c.discharged_fen > 0)
@@ -1093,9 +1089,19 @@ fn catch_up(
         targets.insert(id, target);
     }
     let mut remainder = v11_sub(available, v11_sum(amounts.values().copied())?)?;
-    for (id, q) in &mut amounts {
-        let (fractional, cap) = fraction[id];
-        if remainder > 0 && fractional && *q < cap {
+    let mut order = targets
+        .iter()
+        .filter(|(_, q)| q.numerator % q.denominator != 0)
+        .map(|(id, q)| (id.clone(), q.numerator % q.denominator, q.denominator))
+        .collect::<Vec<_>>();
+    order.sort_by(|a, b| {
+        v11_unsigned_cmp(b.1, b.2, a.1, a.2)
+            .expect("positive denominators")
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for (id, _, _) in order {
+        let q = amounts.get_mut(&id).expect("target has an amount");
+        if remainder > 0 && *q < fraction[&id].1 {
             *q = v11_add(*q, 1)?;
             remainder -= 1;
         }
@@ -1513,7 +1519,8 @@ fn act(
                 c.restorable_fen = v11_sub(c.restorable_fen, l.satisfaction_credit_fen)?;
                 c.noncash_satisfied_fen =
                     v11_add(c.noncash_satisfied_fen, l.satisfaction_credit_fen)?;
-                c.catch_up_basis_fen = v11_sub(c.catch_up_basis_fen, l.satisfaction_credit_fen)?;
+                c.catch_up_received_fen =
+                    v11_add(c.catch_up_received_fen, l.satisfaction_credit_fen)?;
                 c.conditional_reduction_fen = c.conditional_reduction_fen.min(c.restorable_fen);
             }
             s.equity_lots[i].registered = true;
@@ -2063,7 +2070,7 @@ fn complete(
                 .iter()
                 .map(|(a, q)| (a.0.clone(), ExactRatio::integer(u128::from(*q))))
                 .collect::<BTreeMap<_, _>>();
-            let (amounts, _) = super::exact_largest_remainder(cash, &demands)?;
+            let (amounts, _) = super::exact_weight_apportionment(cash, &demands)?;
             for a in cfg.base.old_equity_votes.keys() {
                 let q = *amounts
                     .get(&a.0)
@@ -2099,8 +2106,8 @@ fn finish_with_submission(
     submission: Option<&InstitutionalInstant>,
 ) -> Result<ReorgExecutionStateV12, CbPricingError> {
     let mut s = input.clone();
-    complete(cfg, &mut s, n)?;
     court(submission, cfg, &mut s, n)?;
+    complete(cfg, &mut s, n)?;
     for c in &mut s.claims {
         c.promised_fen = v11_add(
             v11_sum(
@@ -2392,7 +2399,7 @@ fn liquidate_with_recourse(
                 .iter()
                 .map(|(actor, votes)| (actor.0.clone(), ExactRatio::integer(u128::from(*votes))))
                 .collect::<BTreeMap<_, _>>();
-            let (amounts, _) = super::exact_largest_remainder(cash, &demands)?;
+            let (amounts, _) = super::exact_weight_apportionment(cash, &demands)?;
             for actor in cfg.base.old_equity_votes.keys() {
                 let amount = *amounts
                     .get(&actor.0)
@@ -2488,7 +2495,24 @@ impl V11Game for ExecutionGame<'_> {
         }
     }
     fn actors(&self) -> Vec<ActorIdV11> {
-        self.cfg.actors.clone()
+        self.cfg
+            .actors
+            .iter()
+            .chain(self.initial.cash.actors.keys())
+            .chain(self.initial.claims.iter().map(|c| &c.creditor))
+            .chain(self.initial.equity_lots.iter().map(|l| &l.owner))
+            .chain(
+                self.initial
+                    .securities
+                    .iter()
+                    .flat_map(|x| [&x.provider, &x.trustee]),
+            )
+            .chain(self.cfg.base.old_equity_votes.keys())
+            .chain(std::iter::once(&self.cfg.cost_recipient))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
     fn terminal(&self, s: &Self::State, _: usize) -> Result<V11Values, CbPricingError> {
         let completed = s.phase == ReorgExecutionPhaseV12::Completed;
@@ -2509,6 +2533,9 @@ impl V11Game for ExecutionGame<'_> {
             .iter()
             .map(|(a, q)| Ok((a.clone(), ExactValueV11::from_fen(*q)?)))
             .collect::<Result<V11Values, CbPricingError>>()?;
+        for actor in self.actors() {
+            values.entry(actor).or_insert(ExactValueV11::from_fen(0)?);
+        }
         if completed {
             let total = v11_sum(s.equity_lots.iter().map(|l| u128::from(l.units)))?;
             if total == 0 && s.equity_value_fen.numerator > 0 {
@@ -2640,7 +2667,7 @@ pub fn import_confirmed_reorg_execution_state_with_court_v12(
     }
     import_confirmed_reorg_execution_state_v12(cfg, confirmed)
 }
-fn validate_extended(
+pub(super) fn validate_extended(
     cfg: &ReorgExecutionExtendedConfigV12,
     s: &ReorgExecutionExtendedStateV12,
 ) -> Result<(), CbPricingError> {

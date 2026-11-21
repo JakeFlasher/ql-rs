@@ -1936,3 +1936,1084 @@ fn w14_k4a_bucketed_margin_aggregates_multiple_buckets() {
     assert_eq!(result.bucket_curvature_margins.len(), 2);
     assert!(result.vega_margin.val > 0.0 && result.curvature_margin.val > 0.0);
 }
+
+#[test]
+fn w16_v15_option_defaults_limits_and_positive_log_domain() {
+    use ql_xva::*;
+    let profile = RegulatoryProfileV15::BaselIII2023;
+    for (class, marker, vol) in [
+        (SaCcrAssetClassV15::InterestRate, 0, 0.5),
+        (SaCcrAssetClassV15::ForeignExchange, 0, 0.15),
+        (SaCcrAssetClassV15::CreditSingleName, 0, 1.0),
+        (SaCcrAssetClassV15::CreditIndex, 0, 0.8),
+        (SaCcrAssetClassV15::EquitySingleName, 0, 1.2),
+        (SaCcrAssetClassV15::EquityIndex, 0, 0.75),
+        (SaCcrAssetClassV15::Commodity, 1, 1.5),
+        (SaCcrAssetClassV15::Commodity, 0, 0.7),
+    ] {
+        let mut t = v15_trade("option", class, "set", "name", 1.0, 1.0, 1.0);
+        t.credit_or_equity_rating_bucket = marker;
+        t.option_kind = SaCcrOptionKindV15::BoughtCall;
+        let expected = profile.supervisory_factor(class, marker) * ql_math::norm_cdf(0.5 * vol);
+        let result = evaluate_v15(vec![t.clone()], "cp", 0.0, 1.0).netting_sets[0].addon_aggregate;
+        assert!((result - expected).abs() < 1e-15);
+        t.option_volatility_override = Some(vol);
+        assert_eq!(
+            evaluate_v15(vec![t], "cp", 0.0, 1.0).netting_sets[0]
+                .addon_aggregate
+                .to_bits(),
+            result.to_bits()
+        );
+    }
+    for kind in [
+        SaCcrOptionKindV15::BoughtCall,
+        SaCcrOptionKindV15::SoldCall,
+        SaCcrOptionKindV15::BoughtPut,
+        SaCcrOptionKindV15::SoldPut,
+    ] {
+        for forward in [0.5, 1.0, 2.0] {
+            let mut t = v15_trade(
+                "option",
+                SaCcrAssetClassV15::ForeignExchange,
+                "USD/EUR",
+                "name",
+                1.0,
+                1.0,
+                1.0,
+            );
+            t.option_kind = kind;
+            t.option_underlying_price = forward;
+            t.option_volatility_override = Some(0.0);
+            let linear = v15_trade("linear", t.asset_class, "USD/EUR", "name", 2.0, 1.0, 0.0);
+            let call = matches!(
+                kind,
+                SaCcrOptionKindV15::BoughtCall | SaCcrOptionKindV15::SoldCall
+            );
+            let bought = matches!(
+                kind,
+                SaCcrOptionKindV15::BoughtCall | SaCcrOptionKindV15::BoughtPut
+            );
+            let p = if forward == 1.0 {
+                0.5
+            } else if (forward > 1.0) == call {
+                1.0
+            } else {
+                0.0
+            };
+            let delta = p * if call { 1.0 } else { -1.0 } * if bought { 1.0 } else { -1.0 };
+            let r = evaluate_v15(vec![t, linear], "cp", 0.0, 1.0);
+            assert!((r.netting_sets[0].addon_aggregate - 0.04 * (2.0 + delta)).abs() < 1e-15);
+        }
+    }
+    for (f, k) in [(1e-310, 2e-310), (1e-302, 2e-302), (1e300, 1e-300)] {
+        let mut t = v15_trade(
+            "option",
+            SaCcrAssetClassV15::ForeignExchange,
+            "fx",
+            "name",
+            1.0,
+            1.0,
+            1.0,
+        );
+        t.option_kind = SaCcrOptionKindV15::BoughtCall;
+        t.option_underlying_price = f;
+        t.option_strike = k;
+        let r = evaluate_v15(vec![t], "cp", 0.0, 1.0);
+        assert!(r.required_capital.is_finite());
+        let expected = 0.04 * ql_math::norm_cdf(((f.ln() - k.ln()) + 0.5 * 0.15 * 0.15) / 0.15);
+        assert!((r.netting_sets[0].addon_aggregate - expected).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn w16_v15_mixed_entity_family_and_drc_cancellation() {
+    use ql_xva::*;
+    let a = v15_trade(
+        "single",
+        SaCcrAssetClassV15::EquitySingleName,
+        "equity",
+        "a",
+        1.0 / 0.32,
+        1.0,
+        1.0,
+    );
+    let b = v15_trade(
+        "index",
+        SaCcrAssetClassV15::EquityIndex,
+        "equity",
+        "b",
+        1.0 / 0.20,
+        1.0,
+        1.0,
+    );
+    let r = evaluate_v15(vec![a, b], "cp", 0.0, 1.0);
+    assert!((r.netting_sets[0].addon_aggregate - 2.8_f64.sqrt()).abs() < 1e-15);
+    let position = |id: &str, notional, long| FrtbJumpToDefaultPositionV15 {
+        position_id: id.into(),
+        obligor_id: "cp".into(),
+        bucket_risk_weight: 1.0,
+        lgd: 1.0,
+        notional_or_face: notional,
+        market_value: 0.0,
+        is_long_credit_exposure: long,
+        rrao_notional: 0.0,
+        rrao_exotic_weight: 0.0,
+    };
+    for (l, s, expected) in [
+        (1.0, 1e100, 1e-100),
+        (2.0, 2.0, 1.0),
+        (1.0, 0.0, 1.0),
+        (1e-310, 1e-310, 0.5e-310),
+    ] {
+        let r = try_evaluate_sa_ccr_capital_v15(&SaCcrCapitalV15Spec {
+            profile: RegulatoryProfileV15::BaselIII2023,
+            capital_ratio_requirement: 0.08,
+            kva_hurdle_rate: 0.1,
+            kva_horizon_years: 1.0,
+            kva_discount_factor: 1.0,
+            netting_sets: vec![],
+            frtb_positions: vec![position("l", l, true), position("s", s, false)],
+            caps: SaCcrCapitalCapsV15 {
+                max_total_ead: None,
+                max_total_rwa: None,
+                max_leverage_exposure: None,
+            },
+        })
+        .unwrap();
+        assert!((r.frtb_drc_capital - expected).abs() <= expected * 1e-14 + f64::from_bits(1));
+    }
+}
+
+fn w16_frtb_spec<T: Real>() -> ql_xva::FrtbSaSpec<T> {
+    ql_xva::FrtbSaSpec {
+        buckets: vec![],
+        inter_bucket_corr: vec![],
+        drc_obligors: vec![],
+        exotic_residual_notionals: vec![],
+        other_residual_notionals: vec![],
+    }
+}
+#[test]
+fn w16_frtb_sparse_drc_and_eligibility_seniority() {
+    use ql_xva::*;
+    let mut s = w16_frtb_spec();
+    s.drc_obligors = vec![
+        FrtbDrcObligor {
+            bucket_id: 1_000_000_000,
+            notional: 1.0,
+            mark_to_market_pnl: 0.0,
+            lgd: 1.0,
+            maturity: 1.0,
+            default_risk_weight: 1.0,
+        },
+        FrtbDrcObligor {
+            bucket_id: 1_000_000_000,
+            notional: -1e100,
+            mark_to_market_pnl: 0.0,
+            lgd: 1.0,
+            maturity: 1.0,
+            default_risk_weight: 1.0,
+        },
+    ];
+    assert_eq!(try_compute_frtb_sa(&s).unwrap().drc_charge, 1e-100);
+    s.drc_obligors[0].notional = 2.0;
+    s.drc_obligors[0].default_risk_weight = 0.5;
+    s.drc_obligors[1].notional = -3.0;
+    s.drc_obligors[1].default_risk_weight = 0.2;
+    assert!((try_compute_frtb_sa(&s).unwrap().drc_charge - 0.76).abs() < 1e-15);
+    let mut a = FrtbDrcPositionV16 {
+        position_id: "a".into(),
+        obligor_id: "issuer".into(),
+        seniority: "senior".into(),
+        eligible_netting_set_id: Some("eligible".into()),
+        exposure: FrtbDrcObligor {
+            bucket_id: 0,
+            notional: 100.0,
+            mark_to_market_pnl: 0.0,
+            lgd: 0.6,
+            maturity: 1.0,
+            default_risk_weight: 1.0,
+        },
+    };
+    assert_eq!(
+        try_compute_frtb_drc_v16(&[a.clone()]).unwrap().capital,
+        60.0
+    );
+    a.exposure.notional = 1.0;
+    a.exposure.lgd = 1.0;
+    let mut b = a.clone();
+    b.position_id = "b".into();
+    b.exposure.notional = -1.0;
+    assert_eq!(
+        try_compute_frtb_drc_v16(&[a.clone(), b.clone()])
+            .unwrap()
+            .capital,
+        0.0
+    );
+    b.seniority = "subordinated".into();
+    assert_eq!(
+        try_compute_frtb_drc_v16(&[a.clone(), b.clone()])
+            .unwrap()
+            .capital,
+        0.5
+    );
+    b.seniority = a.seniority.clone();
+    b.eligible_netting_set_id = None;
+    assert_eq!(try_compute_frtb_drc_v16(&[a, b]).unwrap().capital, 0.5);
+}
+
+#[test]
+fn w16_frtb_duplicate_keys_and_zero_ad_norms() {
+    use ql_ad::Dual2;
+    use ql_xva::*;
+    let z = Dual2::<2>::variable(0.0, 0);
+    let b = FrtbSensitivityBucket {
+        risk_class: FrtbRiskClass::Equity,
+        bucket_id: 1,
+        delta_sensitivities: vec![z],
+        delta_risk_weights: vec![1.0],
+        vega_sensitivities: vec![z],
+        vega_risk_weights: vec![1.0],
+        curvature_up_pnl: vec![z],
+        curvature_down_pnl: vec![z],
+        curvature_shock_weights: vec![1.0],
+        intra_bucket_corr: vec![vec![1.0]],
+    };
+    let mut s = w16_frtb_spec();
+    s.buckets.push(b.clone());
+    let r = try_compute_frtb_sa_v16(&s).unwrap();
+    assert!(r.non_differentiable);
+    assert!(r.report.total_capital.all_lanes_finite());
+    s.buckets.push(b);
+    assert!(try_compute_frtb_sa(&s).is_err());
+    s.buckets[1].bucket_id = 2;
+    s.inter_bucket_corr = vec![
+        (FrtbRiskClass::Equity, 1, 2, 0.5),
+        (FrtbRiskClass::Equity, 2, 1, 0.5),
+    ];
+    assert!(try_compute_frtb_sa(&s).is_ok());
+    s.inter_bucket_corr.push(s.inter_bucket_corr[0]);
+    assert!(try_compute_frtb_sa(&s).is_err());
+    s.inter_bucket_corr.pop();
+    s.inter_bucket_corr[1].3 = 0.6;
+    assert!(try_compute_frtb_sa(&s).is_err());
+    s.inter_bucket_corr.clear();
+    s.buckets[0].vega_sensitivities[0].d2[0][0] = f64::NAN;
+    assert!(try_compute_frtb_sa(&s).is_err());
+}
+
+#[test]
+fn w16_ima_checked_shapes_tail_ties_and_hidden_lanes() {
+    use ql_ad::Dual2;
+    use ql_xva::*;
+    let z = Dual2::<1>::variable(0.0, 0);
+    let mut s = FrtbImaSpec {
+        position_weights: vec![z],
+        horizon_scenario_pnls: std::array::from_fn(|_| vec![vec![Dual2::from_value(1.0)]; 3]),
+        confidence: 0.5,
+        ses_addon: Dual2::zero(),
+    };
+    let r = try_compute_frtb_ima(&s).unwrap();
+    assert!(r.non_differentiable);
+    assert!(r.report.total_ima_capital.all_lanes_finite());
+    s.position_weights.push(z);
+    assert!(try_compute_frtb_ima(&s).is_err());
+    s.position_weights.pop();
+    s.confidence = 1.0;
+    assert!(try_compute_frtb_ima(&s).is_err());
+    s.confidence = f64::NAN;
+    assert!(try_compute_frtb_ima(&s).is_err());
+    s.confidence = 0.5;
+    s.position_weights[0].d2[0][0] = f64::NAN;
+    assert!(try_compute_frtb_ima(&s).is_err());
+}
+
+#[test]
+fn w16_ba_checked_zero_and_green_residuals_mapping() {
+    use ql_ad::Dual2;
+    use ql_xva::*;
+    let mut s = BaCvaPortfolioSpec {
+        counterparties: vec![BaCvaCounterpartySpec {
+            risk_weight: Dual2::<1>::from_value(0.05),
+            effective_maturity: Dual2::from_value(1.0),
+            ead: Dual2::variable(0.0, 0),
+            single_name_hedges: vec![],
+        }],
+        index_hedges: vec![],
+        hurdle_rate: Dual2::from_value(0.1),
+        risk_free_rate: Dual2::from_value(0.02),
+    };
+    let r = try_compute_ba_cva_capital(&s).unwrap();
+    assert_eq!(r.report.capital_charge.val, 0.0);
+    assert!(r.non_differentiable);
+    assert!(r.report.capital_charge.all_lanes_finite());
+    s.counterparties[0].effective_maturity = Dual2::from_value(-1.0);
+    assert!(try_compute_ba_cva_capital(&s).is_err());
+    s.counterparties[0].effective_maturity = Dual2::from_value(1.0);
+    s.counterparties[0].ead.d1[0] = f64::NAN;
+    assert!(try_compute_ba_cva_capital(&s).is_err());
+    let df = -(-0.05_f64).exp_m1() / 0.05;
+    let s = GreenFrtbCvaHedgeCapitalSpec {
+        counterparty_sacr_eads: vec![1.4 / df; 2],
+        counterparty_effective_maturities: vec![1.0; 2],
+        counterparty_risk_weights: vec![1.0; 2],
+        single_name_hedge_notionals: vec![2.0 / df],
+        single_name_hedge_maturities: vec![1.0],
+        hedge_reference_correlations_rhc: vec![1.0],
+        index_hedge_notional: 0.0,
+        index_hedge_maturity: 1.0,
+        index_risk_weight: 1.0,
+        sa_cva_spread_deltas: vec![0.0],
+        sa_cva_vega_sensitivities: vec![0.0],
+        hurdle_rate_gamma_k: 0.1,
+        hedge_margin_funding_spread: 0.01,
+        discount_rate: 0.02,
+    };
+    let m = [GreenCvaHedgeMappingV16 {
+        counterparty_index: 0,
+        reference_risk_weight: 1.0,
+        eligible: true,
+    }];
+    let r = try_evaluate_green_frtb_cva_hedge_relief_and_kva(&s, &m).unwrap();
+    assert!((r.report.ba_cva_k_hedged - 1.5_f64.sqrt()).abs() < 1e-14);
+    assert_eq!(r.report.sa_cva_total_capital_charge, 0.0);
+    assert!(try_evaluate_green_frtb_cva_hedge_relief_and_kva(&s, &[]).is_err());
+}
+
+#[test]
+fn w16_simm_checked_zero_poison_scaling_and_mva_annuity() {
+    use ql_ad::Dual2;
+    use ql_xva::*;
+    let z = Dual2::<2>::variable(0.0, 0);
+    let r = try_compute_isda_simm_6_risk_classes(&[z; 6]).unwrap();
+    assert!(r.non_differentiable);
+    assert_eq!(r.margin.val, 0.0);
+    assert!(r.margin.all_lanes_finite());
+    let mut poison = z;
+    poison.d2[1][1] = f64::NAN;
+    assert!(try_compute_isda_simm_6_risk_classes(&[poison; 6]).is_err());
+    for x in [1e-200, 1e200] {
+        let r = try_compute_isda_simm_6_risk_classes(&[x, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+        assert_eq!(r.margin, x);
+    }
+    let b = SimmBucket {
+        sensitivities: vec![z],
+        risk_weights: vec![1.0],
+        concentration_threshold: 1.0,
+        intra_corr: vec![vec![1.0]],
+    };
+    assert!(
+        try_compute_isda_simm(&[b], &[vec![1.0]])
+            .unwrap()
+            .margin
+            .all_lanes_finite()
+    );
+    let s = GregoryBilateralSimmVsCcpMvaSpec {
+        portfolio_annual_volatility: 0.0,
+        bilateral_mpor_years: 0.04,
+        ccp_mpor_years: 0.02,
+        exposure_decay_kappa: 0.0,
+        im_funding_spread: 0.01,
+        cpty_hazard_rate: 0.0,
+        cpty_lgd: 0.6,
+        risk_free_rate: 0.0,
+        ccp_default_fund_contribution: 0.0,
+        capital_hurdle_rate: 0.1,
+        maturity_years: 1.0,
+    };
+    let r = try_evaluate_gregory_bilateral_simm_vs_ccp_mva(&s).unwrap();
+    assert_eq!(r.total_bilateral_uncleared_xva, 0.0);
+    assert_eq!(r.bilateral_simm_initial_margin, 0.0);
+}
+
+#[test]
+fn w16_explicit_saccr_expiry_shift_and_remaining_maturity() {
+    use ql_xva::*;
+    let mut t = SaCcrTrade {
+        mtm: 0.0,
+        notional: 100.0,
+        maturity: 10.5,
+        asset_class: SaCcrAssetClass::InterestRate {
+            ccy: "USD".into(),
+            start_time: 10.0,
+            end_time: 10.5,
+        },
+        is_long_primary: true,
+        option_spec: None,
+    };
+    let mut ns = SaCcrNettingSet {
+        trades: vec![t.clone()],
+        collateral: 0.0,
+        is_margined: false,
+        threshold: 0.0,
+        mta: 0.0,
+        nica: 0.0,
+        mpor_years: 0.04,
+    };
+    let expected = 100.0 * ((-0.5_f64).exp() - (-0.525_f64).exp()) / 0.05 * 0.005;
+    assert!((try_compute_sa_ccr_ead(&ns).unwrap().add_on_ir - expected).abs() < 1e-14);
+    t.asset_class = SaCcrAssetClass::Fx {
+        pair: "USD/EUR".into(),
+    };
+    t.option_spec = Some(SaCcrOptionSpec {
+        underlying_price: -0.01,
+        strike: 0.0,
+        expiry: 0.0,
+        supervisory_vol: 0.5,
+        shift: 0.02,
+        is_call: true,
+        is_bought: true,
+    });
+    ns.trades = vec![t.clone()];
+    assert_eq!(
+        try_compute_sa_ccr_ead_v16(&ns).unwrap().report.add_on_fx,
+        0.0
+    );
+    t.option_spec.as_mut().unwrap().underlying_price = 0.0;
+    ns.trades = vec![t.clone()];
+    let r = try_compute_sa_ccr_ead_v16(&ns).unwrap();
+    assert_eq!(r.report.add_on_fx, 2.0);
+    assert!(r.non_differentiable);
+    t.option_spec.as_mut().unwrap().shift = -0.02;
+    t.option_spec.as_mut().unwrap().underlying_price = 0.01;
+    ns.trades = vec![t];
+    assert!(try_compute_sa_ccr_ead(&ns).is_err());
+}
+
+#[test]
+fn w16_ctd_spread_survives_discount_underflow_zero_time() {
+    use ql_ad::Dual2;
+    use ql_xva::*;
+    let mut s = BrigoPallaviciniCtdCollateralXvaSpec {
+        notional_mtm: 1.0,
+        maturity: 1.0,
+        num_steps: 2,
+        base_ois_rate: 1000.0,
+        csa_spread_ccy1: 0.01,
+        csa_spread_ccy2: 0.02,
+        csa_spread_ccy3: 0.03,
+        csa_mean_reversion: 0.1,
+        csa_vol_ccy1: 0.02,
+        csa_vol_ccy2: 0.02,
+        csa_vol_ccy3: 0.02,
+        csa_correlation: 0.3,
+        cpty_hazard_rate: 0.01,
+        cpty_lgd: 0.6,
+        own_hazard_rate: 0.01,
+        own_lgd: 0.6,
+        exposure_volatility: 0.1,
+    };
+    let r = try_compute_brigo_pallavicini_ctd_collateral_and_closeout_xva(&s).unwrap();
+    assert_eq!(r.single_ccy1_discount_factor, 0.0);
+    assert!(r.effective_ctd_spread_pickup_bps > 0.0);
+    s.base_ois_rate = 0.02;
+    assert_eq!(
+        try_compute_brigo_pallavicini_ctd_collateral_and_closeout_xva(&s)
+            .unwrap()
+            .effective_ctd_spread_pickup_bps,
+        r.effective_ctd_spread_pickup_bps
+    );
+    s.maturity = 0.0;
+    assert_eq!(
+        try_compute_brigo_pallavicini_ctd_collateral_and_closeout_xva(&s)
+            .unwrap()
+            .effective_ctd_spread_pickup_bps,
+        0.0
+    );
+    let z = Dual2::<1>::variable(0.0, 0);
+    let sd = BrigoPallaviciniCtdCollateralXvaSpec {
+        notional_mtm: Dual2::from_value(1.0),
+        maturity: z,
+        num_steps: 2,
+        base_ois_rate: Dual2::from_value(0.02),
+        csa_spread_ccy1: z,
+        csa_spread_ccy2: z,
+        csa_spread_ccy3: z,
+        csa_mean_reversion: z,
+        csa_vol_ccy1: z,
+        csa_vol_ccy2: z,
+        csa_vol_ccy3: z,
+        csa_correlation: z,
+        cpty_hazard_rate: z,
+        cpty_lgd: z,
+        own_hazard_rate: z,
+        own_lgd: z,
+        exposure_volatility: z,
+    };
+    assert!(
+        try_compute_brigo_pallavicini_ctd_collateral_and_closeout_xva(&sd)
+            .unwrap()
+            .risk_free_closeout_bcva
+            .all_lanes_finite()
+    );
+}
+
+#[test]
+fn w16_sma_exact_floor_contacts_and_near_old_switch() {
+    use ql_ad::Dual2;
+    use ql_xva::*;
+    let c = Dual2::<1>::from_value;
+    let mut s = BcbsD424OutputFloorAndSmaOpRiskSpec {
+        irb_credit_rwa: c(1.0),
+        ima_market_rwa: c(0.0),
+        standardized_credit_rwa: c(1.0),
+        standardized_market_rwa: c(0.0),
+        standardized_cva_rwa: c(0.0),
+        output_floor_multiplier: c(1.0),
+        interest_lease_dividend_component: c(1.0),
+        services_component: c(0.0),
+        financial_component: c(0.0),
+        average_annual_operational_loss: c(0.01),
+        cet1_capital: c(0.1),
+        at1_and_tier2_capital: c(0.0),
+        eligible_tlac_senior_debt: c(0.0),
+    };
+    for d in [-0.000100001, -0.000099999, 0.000099999, 0.000100001] {
+        s.interest_lease_dividend_component = Dual2::variable(1.0 + d, 0);
+        let r = try_evaluate_bcbs_d424_output_floor_and_sma_op_risk(&s).unwrap();
+        let expected = if d < 0.0 {
+            (1.0 + d) * 0.12
+        } else {
+            0.12 + d * 0.15
+        };
+        assert!((r.report.business_indicator_component_bic.val - expected).abs() < 1e-15);
+        assert_eq!(
+            r.report.business_indicator_component_bic.d1[0],
+            if d < 0.0 { 0.12 } else { 0.15 }
+        );
+        assert_eq!(r.report.output_floor_rwa_add_on.val, 0.0);
+        assert!(r.non_differentiable);
+    }
+}
+
+#[test]
+fn w16_pd_open_boundary_and_poison() {
+    use ql_ad::Dual2;
+    use ql_xva::*;
+    let c = Dual2::<1>::from_value;
+    let mut s = GreenSaCcrLifetimeKvaMvaSpec {
+        time_grid: vec![0.0, 0.5],
+        trade_notional: c(100.0),
+        trade_maturity: 1.0,
+        initial_mtm: c(1.0),
+        mtm_volatility: c(0.1),
+        collateral_threshold: c(0.0),
+        initial_margin_ratio: c(0.01),
+        counterparty_pd: c(0.0),
+        counterparty_lgd: c(0.6),
+        cva_risk_weight: c(0.05),
+        capital_ratio_requirement: c(0.08),
+        hurdle_rate_gamma_k: c(0.1),
+        funding_spread_sf: c(0.01),
+        mva_spread_sm: c(0.01),
+        risk_free_rate: c(0.02),
+    };
+    for pd in [0.0, 1.0] {
+        s.counterparty_pd = c(pd);
+        assert_eq!(
+            try_compute_green_saccr_lifetime_kva_mva(&s).unwrap_err(),
+            GreenSaCcrLifetimeKvaMvaError::InvalidProbability
+        );
+    }
+    s.counterparty_pd = c(0.01);
+    assert!(try_compute_green_saccr_lifetime_kva_mva(&s).is_ok());
+    s.counterparty_pd.d2[0][0] = f64::NAN;
+    assert!(try_compute_green_saccr_lifetime_kva_mva(&s).is_err());
+}
+
+#[test]
+fn w16_strict_registry_weights_and_paired_units_follow_ids() {
+    use ql_xva::*;
+    let class = |id: &str, rw| {
+        CheckedSensitivityImModel::new(
+            vec![SensitivityImFactor {
+                id: id.into(),
+                risk_weight: rw,
+                concentration_threshold: None,
+            }],
+            &[vec![1.0]],
+        )
+        .unwrap()
+    };
+    let cross = CheckedCrossClassImModel::new(
+        [class("a", 1.0), class("b", 100.0), class("c", 1.0)],
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    )
+    .unwrap();
+    let model = CheckedVegaCurvatureImModel {
+        delta: cross.clone(),
+        vega: Some(cross.clone()),
+        curvature: Some(cross),
+    };
+    let registry = CheckedVegaCurvatureFactorRegistry {
+        vega: ["a", "b", "c"]
+            .into_iter()
+            .map(|id| VegaFactorDescriptor {
+                quote_id: id.into(),
+                unit: VolQuoteUnit::DecimalNormal,
+            })
+            .collect(),
+        curvature: vec![
+            CurvatureFactorDescriptor {
+                factor_ids: ["a".into(), "b".into()],
+                units: [MarginShockUnit::SpotCurrency, MarginShockUnit::DecimalRate],
+            },
+            CurvatureFactorDescriptor {
+                factor_ids: ["a".into(), "c".into()],
+                units: [
+                    MarginShockUnit::SpotCurrency,
+                    MarginShockUnit::DecimalVolatility,
+                ],
+            },
+            CurvatureFactorDescriptor {
+                factor_ids: ["b".into(), "c".into()],
+                units: [
+                    MarginShockUnit::DecimalRate,
+                    MarginShockUnit::DecimalVolatility,
+                ],
+            },
+        ],
+    };
+    let slots = ["a".into(), "b".into(), "c".into()];
+    let binding = model
+        .clone()
+        .bind_registry_v16(registry.clone(), &slots)
+        .unwrap();
+    let mut foreign = registry.clone();
+    foreign.vega[0].quote_id = "foreign".into();
+    assert!(model.clone().bind_registry_v16(foreign, &slots).is_err());
+    let mut duplicate = registry.clone();
+    duplicate.vega[1].quote_id = "a".into();
+    assert!(model.bind_registry_v16(duplicate, &slots).is_err());
+    let v = [("c", 0.0), ("b", 2.0), ("a", 1.0)].map(|(id, s)| NamedVolatilityQuoteSensitivity {
+        quote_id: id.into(),
+        unit: VolQuoteUnit::DecimalNormal,
+        sensitivity: s,
+        shock: 1.0,
+    });
+    let mut curv = registry
+        .curvature
+        .iter()
+        .map(|d| NamedCurvatureMarginProxy {
+            factor_ids: d.factor_ids.clone(),
+            units: d.units,
+            shocks: [0.1, 0.02],
+            hessian: 1.0,
+        })
+        .collect::<Vec<_>>();
+    let base = binding
+        .evaluate_named(
+            &[0.0; 3],
+            Some(&v),
+            Some(&curv),
+            MarginDerivativeScope::FixedPrimitiveInputs,
+        )
+        .unwrap();
+    assert!((base.vega.as_ref().unwrap().margin - 40001.0_f64.sqrt()).abs() < 1e-13);
+    curv[0].factor_ids.swap(0, 1);
+    assert!(matches!(
+        binding.evaluate_named(
+            &[0.0; 3],
+            Some(&v),
+            Some(&curv),
+            MarginDerivativeScope::FixedPrimitiveInputs
+        ),
+        Err(VegaCurvatureRegistryError::MismatchedUnit)
+    ));
+    curv[0].units.swap(0, 1);
+    curv[0].shocks.swap(0, 1);
+    let reversed = binding
+        .evaluate_named(
+            &[0.0; 3],
+            Some(&v),
+            Some(&curv),
+            MarginDerivativeScope::FixedPrimitiveInputs,
+        )
+        .unwrap();
+    assert_eq!(reversed.total.to_bits(), base.total.to_bits());
+}
+
+#[test]
+fn w16_checked_euler_proxy_has_no_zero_vega_or_error_floor() {
+    use ql_ad::Dual2;
+    use ql_xva::*;
+    let z = Dual2::<1>::variable(0.0, 0);
+    let c = Dual2::from_value;
+    let s = GregorySaCvaEulerNettingSpec {
+        cva_delta_sensitivities: [z; 2],
+        cva_hedge_sensitivities: [z; 2],
+        delta_risk_weights: [c(1.0); 2],
+        intra_bucket_corr_rho: c(0.4),
+        cva_vega_sensitivity: z,
+        vega_risk_weight: c(1.0),
+        subportfolio_exposures: [z; 3],
+        exposure_corr_3x3: [
+            [c(1.0), c(0.0), c(0.0)],
+            [c(0.0), c(1.0), c(0.0)],
+            [c(0.0), c(0.0), c(1.0)],
+        ],
+        cpty_hazard_rate: c(0.01),
+        cpty_lgd: c(0.6),
+        horizon_years: c(1.0),
+    };
+    let r = try_evaluate_gregory_sa_cva_and_euler_netting_allocation(&s).unwrap();
+    assert!(r.non_differentiable);
+    assert_eq!(r.report.sa_cva_vega_capital.val, 0.0);
+    assert_eq!(r.report.netting_set_euler_allocation_error.val, 0.0);
+    assert!(r.report.total_sa_cva_capital.all_lanes_finite());
+}
+
+fn w16_proxy_norm<T: Real>(x: [T; 2], rho: T) -> T {
+    use ql_xva::*;
+    try_evaluate_gregory_sa_cva_and_euler_netting_allocation(&GregorySaCvaEulerNettingSpec {
+        cva_delta_sensitivities: x,
+        cva_hedge_sensitivities: [T::zero(); 2],
+        delta_risk_weights: [T::one(); 2],
+        intra_bucket_corr_rho: rho,
+        cva_vega_sensitivity: T::zero(),
+        vega_risk_weight: T::one(),
+        subportfolio_exposures: [T::zero(); 3],
+        exposure_corr_3x3: std::array::from_fn(|i| {
+            std::array::from_fn(|j| T::from_f64(f64::from(i == j)))
+        }),
+        cpty_hazard_rate: T::from_f64(0.01),
+        cpty_lgd: T::from_f64(0.6),
+        horizon_years: T::one(),
+    })
+    .unwrap()
+    .report
+    .total_sa_cva_capital
+}
+
+fn w16_norm_close(x: f64, y: f64) {
+    assert!((x / y - 1.0).abs() < 2e-13, "{x:e} != {y:e}");
+}
+
+#[test]
+fn w16_proxy_correlation_seeds_preserve_primal_and_analytic_jets() {
+    use ql_ad::{Dual2, TapeScope, TapeVar};
+    let s = 3.9e201;
+    let scalar = w16_proxy_norm([s; 2], 0.4);
+    let root = 2.8_f64.sqrt();
+    for seeded in [false, true] {
+        let d = w16_proxy_norm(
+            [Dual::<1>::from_value(s); 2],
+            if seeded {
+                Dual::variable(0.4, 0)
+            } else {
+                Dual::from_value(0.4)
+            },
+        );
+        let dd = w16_proxy_norm(
+            [Dual2::<1>::from_value(s); 2],
+            if seeded {
+                Dual2::variable(0.4, 0)
+            } else {
+                Dual2::from_value(0.4)
+            },
+        );
+        assert_eq!(d.val.to_bits(), scalar.to_bits());
+        assert_eq!(dd.val.to_bits(), scalar.to_bits());
+        if seeded {
+            w16_norm_close(d.d[0], s / root);
+            w16_norm_close(dd.d1[0], s / root);
+            w16_norm_close(dd.d2[0][0], -s / root.powi(3));
+        }
+        let guard = TapeScope::guard_with_hessian();
+        let rho = if seeded {
+            TapeScope::with_active(|t| t.input(0.4))
+        } else {
+            TapeVar::from_f64(0.4)
+        };
+        let out = w16_proxy_norm([TapeVar::from_f64(s); 2], rho);
+        assert_eq!(out.val.to_bits(), scalar.to_bits());
+        let mut tape = guard.stop().unwrap();
+        if seeded {
+            let (_, g, h) = tape.value_grad_and_hessian(&out, &[rho]);
+            w16_norm_close(g[0], s / root);
+            w16_norm_close(h[0][0], -s / root.powi(3));
+        }
+        tape.clear();
+    }
+    let curved = w16_proxy_norm(
+        [Dual2::<1>::from_value(s); 2],
+        Dual2 {
+            val: 0.4,
+            d1: [0.0],
+            d2: [[1.0]],
+        },
+    );
+    assert_eq!(curved.val.to_bits(), scalar.to_bits());
+    w16_norm_close(curved.d2[0][0], s / root);
+    for s in [1e-200, s] {
+        let out = w16_proxy_norm(
+            [Dual2::<3>::variable(s, 0), Dual2::variable(s, 1)],
+            Dual2::variable(0.4, 2),
+        );
+        assert_eq!(out.val.to_bits(), w16_proxy_norm([s; 2], 0.4).to_bits());
+        for i in 0..2 {
+            w16_norm_close(out.d1[i], 1.4 / root);
+            w16_norm_close(out.d2[i][2], 0.5 / root);
+            w16_norm_close(out.d2[2][i], 0.5 / root);
+        }
+        w16_norm_close(out.d2[0][1], -0.84 / root.powi(3) / s);
+    }
+}
+
+#[test]
+fn w16_norm_power_of_two_scaling_covers_binary64_range() {
+    use ql_ad::{Dual2, TapeScope, TapeVar};
+    for s in [
+        f64::from_bits(1),
+        1e-310,
+        f64::MIN_POSITIVE,
+        3.41,
+        3.9e201,
+        f64::MAX,
+    ] {
+        for s in [s, -s] {
+            let scalar = w16_proxy_norm([s, 0.0], 0.4);
+            assert_eq!(scalar.to_bits(), s.abs().to_bits());
+            let d = w16_proxy_norm(
+                [Dual::<1>::variable(s, 0), Dual::from_value(0.0)],
+                Dual::from_value(0.4),
+            );
+            let dd = w16_proxy_norm(
+                [Dual2::<1>::variable(s, 0), Dual2::from_value(0.0)],
+                Dual2::from_value(0.4),
+            );
+            assert_eq!(d.val.to_bits(), scalar.to_bits());
+            assert_eq!(dd.val.to_bits(), scalar.to_bits());
+            assert_eq!(dd.d1[0], s.signum());
+            assert_eq!(dd.d2[0][0], 0.0);
+            let guard = TapeScope::guard_with_hessian();
+            let x = TapeScope::with_active(|t| t.input(s));
+            let out = w16_proxy_norm([x, TapeVar::zero()], TapeVar::from_f64(0.4));
+            assert_eq!(out.val.to_bits(), scalar.to_bits());
+            let mut tape = guard.stop().unwrap();
+            let (_, g, h) = tape.value_grad_and_hessian(&out, &[x]);
+            assert_eq!(g[0], s.signum());
+            assert_eq!(h[0][0], 0.0);
+            tape.clear();
+        }
+    }
+}
+
+fn w16_simm_norm<T: Real>(x: [T; 2], threshold: f64, split: bool) -> T {
+    let buckets = if split {
+        x.into_iter()
+            .map(|x| SimmBucket {
+                sensitivities: vec![x],
+                risk_weights: vec![1.0],
+                concentration_threshold: threshold,
+                intra_corr: vec![vec![1.0]],
+            })
+            .collect()
+    } else {
+        vec![SimmBucket {
+            sensitivities: x.to_vec(),
+            risk_weights: vec![1.0; 2],
+            concentration_threshold: threshold,
+            intra_corr: vec![vec![1.0, 0.4], vec![0.4, 1.0]],
+        }]
+    };
+    ql_xva::try_compute_isda_simm(
+        &buckets,
+        &if split {
+            vec![vec![1.0, 0.4], vec![0.4, 1.0]]
+        } else {
+            vec![vec![1.0]]
+        },
+    )
+    .unwrap()
+    .margin
+}
+
+#[test]
+fn w16_simm_inner_outer_seed_parity_and_live_concentration_jets() {
+    use ql_ad::{Dual2, TapeScope, TapeVar};
+    for split in [false, true] {
+        let s = 3.9e201;
+        let scalar = w16_simm_norm([s; 2], f64::MAX, split);
+        for seeded in [false, true] {
+            let d = if seeded {
+                Dual::<1>::variable(s, 0)
+            } else {
+                Dual::from_value(s)
+            };
+            let dd = if seeded {
+                Dual2::<1>::variable(s, 0)
+            } else {
+                Dual2::from_value(s)
+            };
+            let out_d = w16_simm_norm([d; 2], f64::MAX, split);
+            let out_dd = w16_simm_norm([dd; 2], f64::MAX, split);
+            assert_eq!(out_d.val.to_bits(), scalar.to_bits());
+            assert_eq!(out_dd.val.to_bits(), scalar.to_bits());
+            if seeded {
+                w16_norm_close(out_dd.d1[0], 2.8_f64.sqrt());
+                assert_eq!(out_dd.d2[0][0], 0.0);
+            }
+            let guard = TapeScope::guard_with_hessian();
+            let x = if seeded {
+                TapeScope::with_active(|t| t.input(s))
+            } else {
+                TapeVar::from_f64(s)
+            };
+            let out = w16_simm_norm([x; 2], f64::MAX, split);
+            assert_eq!(out.val.to_bits(), scalar.to_bits());
+            let mut tape = guard.stop().unwrap();
+            if seeded {
+                let (_, g, h) = tape.value_grad_and_hessian(&out, &[x]);
+                w16_norm_close(g[0], 2.8_f64.sqrt());
+                assert_eq!(h[0][0], 0.0);
+            }
+            tape.clear();
+        }
+    }
+    // SIMM's public matrix is f64; live correlations arise from concentration ratios.
+    let t = 2.0_f64.powi(668);
+    let scalar = w16_simm_norm([4.0 * t, 0.5 * t], t, false);
+    let q = 65.85_f64;
+    let r = q.sqrt();
+    let g = 24.2 / r;
+    let h = (12.0 / r - 24.2 * 24.2 / (r * q)) * t;
+    let d = w16_simm_norm(
+        [Dual::<1>::variable(4.0, 0) * t, Dual::from_value(0.5 * t)],
+        t,
+        false,
+    );
+    let dd = w16_simm_norm(
+        [Dual2::<1>::variable(4.0, 0) * t, Dual2::from_value(0.5 * t)],
+        t,
+        false,
+    );
+    assert_eq!(d.val.to_bits(), scalar.to_bits());
+    assert_eq!(dd.val.to_bits(), scalar.to_bits());
+    w16_norm_close(d.d[0], g * t);
+    w16_norm_close(dd.d1[0], g * t);
+    w16_norm_close(dd.d2[0][0], h);
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|tape| tape.input(4.0));
+    let out = w16_simm_norm([x * t, TapeVar::from_f64(0.5 * t)], t, false);
+    assert_eq!(out.val.to_bits(), scalar.to_bits());
+    let mut tape = guard.stop().unwrap();
+    let (_, tg, th) = tape.value_grad_and_hessian(&out, &[x]);
+    w16_norm_close(tg[0], g * t);
+    w16_norm_close(th[0][0], h);
+    tape.clear();
+}
+
+#[test]
+fn w16_norm_dense_jet_dispatch_and_tiled_lifting() {
+    use ql_ad::{Dual2, TapeScope};
+    use ql_xva::try_compute_isda_simm;
+    fn bucket<T: Real>(sensitivities: Vec<T>) -> SimmBucket<T> {
+        let n = sensitivities.len();
+        SimmBucket {
+            sensitivities,
+            risk_weights: vec![1.0; n],
+            concentration_threshold: 100.0,
+            intra_corr: (0..n)
+                .map(|i| (0..n).map(|j| f64::from(i == j)).collect())
+                .collect(),
+        }
+    }
+    for n in [9, 15, 16, 24, 40] {
+        let scalar = try_compute_isda_simm(&[bucket(vec![1.0; n])], &[vec![1.0]])
+            .unwrap()
+            .margin;
+        let input: Vec<_> = (0..n)
+            .map(|i| Dual2::<1> {
+                val: 1.0,
+                d1: [(i + 1) as f64],
+                d2: [[0.0]],
+            })
+            .collect();
+        let out = try_compute_isda_simm(&[bucket(input)], &[vec![1.0]])
+            .unwrap()
+            .margin;
+        assert_eq!(out.val.to_bits(), scalar.to_bits());
+        let root = (n as f64).sqrt();
+        let sum = (n * (n + 1) / 2) as f64;
+        let square_sum = (n * (n + 1) * (2 * n + 1) / 6) as f64;
+        w16_norm_close(out.d1[0], sum / root);
+        w16_norm_close(out.d2[0][0], (square_sum - sum * sum / n as f64) / root);
+        let wide_input = (0..n)
+            .map(|i| {
+                let mut x = Dual2::<24>::from_value(1.0);
+                x.d1[0] = (i + 1) as f64;
+                x
+            })
+            .collect();
+        let wide = try_compute_isda_simm(&[bucket(wide_input)], &[vec![1.0]])
+            .unwrap()
+            .margin;
+        assert_eq!(wide.val.to_bits(), scalar.to_bits());
+        w16_norm_close(wide.d1[0], sum / root);
+        w16_norm_close(wide.d2[0][0], (square_sum - sum * sum / n as f64) / root);
+        let guard = TapeScope::guard_with_hessian();
+        let x = TapeScope::with_active(|t| t.input(0.0));
+        let b = bucket((0..n).map(|i| x * (i + 1) as f64 + 1.0).collect());
+        let r = try_compute_isda_simm(&[b], &[vec![1.0]]).unwrap().margin;
+        assert_eq!(r.val.to_bits(), scalar.to_bits());
+        let mut tape = guard.stop().unwrap();
+        let (_, g, h) = tape.value_grad_and_hessian(&r, &[x]);
+        w16_norm_close(g[0], sum / root);
+        w16_norm_close(h[0][0], (square_sum - sum * sum / n as f64) / root);
+        tape.clear();
+    }
+}
+
+#[test]
+fn w16_simm_concentration_jets_span_multiple_tiles() {
+    use ql_ad::{Dual2, TapeScope};
+    fn margin<T: Real>(x: T) -> T {
+        let n = 20;
+        // Five concentrated and fifteen unconcentrated sensitivities, all active:
+        // 20 values + 19 tangents + 170 live off-diagonal correlations exceed 128.
+        let bucket = SimmBucket {
+            sensitivities: (0..n)
+                .map(|i| {
+                    let base = if i < 15 {
+                        0.5 + i as f64 / 32.0
+                    } else {
+                        4.0 + (i - 15) as f64 * 0.25
+                    };
+                    let direction = ((i + 1) as f64 / 20.0).powi(2);
+                    x * direction + base
+                })
+                .collect(),
+            risk_weights: vec![1.0; n],
+            concentration_threshold: 2.0,
+            intra_corr: (0..n)
+                .map(|i| (0..n).map(|j| if i == j { 1.0 } else { 0.4 }).collect())
+                .collect(),
+        };
+        ql_xva::try_compute_isda_simm(&[bucket], &[vec![1.0]])
+            .unwrap()
+            .margin
+    }
+    let scalar = margin(0.0);
+    let first = margin(Dual::<1>::variable(0.0, 0));
+    let forward = margin(Dual2::<1>::variable(0.0, 0));
+    assert_eq!(first.val.to_bits(), scalar.to_bits());
+    assert_eq!(forward.val.to_bits(), scalar.to_bits());
+    w16_norm_close(first.d[0], forward.d1[0]);
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(0.0));
+    let out = margin(x);
+    assert_eq!(out.val.to_bits(), scalar.to_bits());
+    let mut tape = guard.stop().unwrap();
+    let (_, g, h) = tape.value_grad_and_hessian(&out, &[x]);
+    w16_norm_close(g[0], forward.d1[0]);
+    w16_norm_close(h[0][0], forward.d2[0][0]);
+    tape.clear();
+    let step = 1e-3;
+    let plus = margin(step);
+    let minus = margin(-step);
+    let fd_g = (plus - minus) / (2.0 * step);
+    let fd_h = (plus - 2.0 * scalar + minus) / (step * step);
+    assert!((fd_g - forward.d1[0]).abs() < 2e-7 * forward.d1[0].abs());
+    assert!((fd_h - forward.d2[0][0]).abs() < 2e-6 * forward.d2[0][0].abs());
+}

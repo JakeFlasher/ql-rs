@@ -175,17 +175,26 @@ pub(crate) struct Model<'a, const N: usize = 5> {
     smile: Option<Smile<N>>,
     pub seeds: Option<[[f64; N]; 6]>,
     pub kink: std::cell::Cell<bool>,
+    pub kink_lanes: std::cell::Cell<[bool; N]>,
     #[allow(clippy::type_complexity)]
     pub delivery: Option<(&'a [f64], &'a [Jet<N>], &'a [Jet<N>], f64)>,
 }
 
 impl<'a, const N: usize> Model<'a, N> {
+    fn mark_gap(&self, gap: Jet<N>) {
+        let mut lanes = self.kink_lanes.get();
+        for (lane, flag) in lanes.iter_mut().enumerate() {
+            *flag |= gap.d[lane] != 0.0;
+        }
+        self.kink_lanes.set(lanes);
+        self.kink.set(lanes.iter().any(|&v| v));
+    }
     fn maximum_obstacle(&self, a: Jet<N>, b: Jet<N>, width: f64) -> Jet<N> {
         if width <= 0.0
             && (a.val - b.val).abs() <= 8.0 * f64::EPSILON * (1.0 + a.val.abs().max(b.val.abs()))
             && a.d != b.d
         {
-            self.kink.set(true);
+            self.mark_gap(a - b);
         }
         maximum(a, b, width)
     }
@@ -195,7 +204,7 @@ impl<'a, const N: usize> Model<'a, N> {
             && (a.val - b.val).abs() <= 8.0 * f64::EPSILON * (1.0 + a.val.abs().max(b.val.abs()))
             && a.d != b.d
         {
-            self.kink.set(true);
+            self.mark_gap(a - b);
         }
         minimum(a, b, width)
     }
@@ -221,6 +230,7 @@ impl<'a, const N: usize> Model<'a, N> {
             seeds: None,
             delivery: None,
             kink: std::cell::Cell::new(false),
+            kink_lanes: std::cell::Cell::new([false; N]),
             smile: market
                 .equity_smile
                 .as_ref()
@@ -313,8 +323,12 @@ impl<'a, const N: usize> Model<'a, N> {
         if let Some(fx) = self.market.cross_currency
             && !fx.floating_fx_parity
         {
-            b.d[1] = fx.fx_equity_correlation * fx.fx_volatility;
-            b.d[2] = 1.0;
+            let volatility = self.seed(self.base_sigma, 1);
+            let rate = self.seed(0.0, 2);
+            for (lane, derivative) in b.d.iter_mut().enumerate() {
+                *derivative +=
+                    rate.d[lane] + fx.fx_equity_correlation * fx.fx_volatility * volatility.d[lane];
+            }
         }
         b
     }
@@ -694,7 +708,7 @@ impl<'a, const N: usize> Model<'a, N> {
                 && (unprojected_residual - conversion.val).abs()
                     <= 8.0 * f64::EPSILON * (1.0 + unprojected_residual.abs())
             {
-                self.kink.set(true);
+                self.mark_gap(value - conversion);
             }
             if conversion.val > value.val {
                 bond = self.conversion(spot, ratio).1;
@@ -708,7 +722,7 @@ impl<'a, const N: usize> Model<'a, N> {
             && (value.val - projected_value.val).abs() <= 8.0 * f64::EPSILON
             && value.d != projected_value.d
         {
-            self.kink.set(true);
+            self.mark_gap(value - projected_value);
         }
         value = projected_value;
         let projected_bond = bond.max_val(c(0.0));
@@ -716,7 +730,7 @@ impl<'a, const N: usize> Model<'a, N> {
             && (bond.val - projected_bond.val).abs() <= 8.0 * f64::EPSILON
             && bond.d != projected_bond.d
         {
-            self.kink.set(true);
+            self.mark_gap(bond - projected_bond);
         }
         let bounded_bond = projected_bond.min_val(value);
         if config.smoothing_width == 0.0
@@ -724,7 +738,7 @@ impl<'a, const N: usize> Model<'a, N> {
                 <= 8.0 * f64::EPSILON * (1.0 + projected_bond.val.abs().max(value.val.abs()))
             && projected_bond.d != value.d
         {
-            self.kink.set(true);
+            self.mark_gap(projected_bond - value);
         }
         bond = bounded_bond;
         Ok((value, bond))
@@ -808,7 +822,7 @@ impl<const N: usize, const B: usize> Tangents<N, B> {
                     && (residual - conversion.val).abs()
                         <= 8.0 * f64::EPSILON * (1.0 + residual.abs())
                 {
-                    model.kink.set(true);
+                    model.mark_gap(conversion - c(residual));
                 }
                 let value = if available {
                     conversion.max_val(c(residual)) + coupon

@@ -144,12 +144,8 @@ fn heston_hw_hybrid_setup<T: Real>(
         expiry,
     );
     let t = expiry.max_val(T::zero());
-    let mean_var = if p.kappa_v.val().abs() < 1e-8 {
-        p.v0 * t - (p.v0 - p.theta_v) * p.kappa_v * t * t * 0.5
-            + (p.v0 - p.theta_v) * p.kappa_v * p.kappa_v * t * t * t / 6.0
-    } else {
-        p.theta_v * t + (p.v0 - p.theta_v) * (T::one() - (-p.kappa_v * t).exp()) / p.kappa_v
-    };
+    let mean_var = p.theta_v * t
+        + (p.v0 - p.theta_v) * t * crate::short_rate::decay_integral_ratio(p.kappa_v * t);
     let cross = heston_hw_cross_covariance(p, t);
     let hyb = (extra + cross).max_val(-mean_var * 0.9);
     (h, hyb)

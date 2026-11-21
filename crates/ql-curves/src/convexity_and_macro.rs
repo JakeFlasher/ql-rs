@@ -1460,6 +1460,7 @@ pub struct BauerRudebuschQeSignalingTermPremiumAnalytics<T: Real> {
 /// (B-AFNS) decomposition of central bank asset purchase announcements into the
 /// expectations/signaling channel ($\Delta EY_{\text{sig}}$) and the
 /// portfolio-balance term-premium channel ($\Delta TP_{\text{pb}}$).
+#[inline]
 pub fn evaluate_bauer_rudebusch_qe_signaling_term_premium<T: Real>(
     spec: &BauerRudebuschQeSignalingTermPremiumSpec<T>,
 ) -> BauerRudebuschQeSignalingTermPremiumAnalytics<T> {
@@ -1547,6 +1548,7 @@ pub struct GurkaynakSackSwansonFomcTargetPathAnalytics<T: Real> {
 /// both factors into the $\tau$-year Treasury yield response via Nelson-Siegel
 /// level/slope and hump-shaped loadings:
 /// $$\Delta y(\tau) = \frac{1 - e^{-\kappa_{\text{target}}\tau}}{\kappa_{\text{target}}\tau} Z_{\text{target}} + \left(\frac{1 - e^{-\kappa_{\text{path}}\tau}}{\kappa_{\text{path}}\tau} - e^{-\kappa_{\text{path}}\tau}\right) \cdot 2.2 \, Z_{\text{path}}.$$
+#[inline]
 pub fn evaluate_gurkaynak_sack_swanson_fomc_target_path_factors<T: Real>(
     spec: &GurkaynakSackSwansonFomcTargetPathSpec<T>,
 ) -> GurkaynakSackSwansonFomcTargetPathAnalytics<T> {
@@ -1630,6 +1632,7 @@ pub struct WrightInflationUncertaintyTermPremiumAnalytics<T: Real> {
 /// premium** driven by real GDP growth forecast dispersion $\sigma_g^{\text{survey}}$:
 /// $$\text{IRP}_t(\tau) = 10^4 \beta_\pi \sigma_\pi^{\text{survey}}(1 - 0.55\theta_{\text{IT}})\frac{1 - e^{-\kappa_\pi \tau}}{\kappa_\pi}\left(1 + 0.35\rho_{\pi,g}\sigma_g^{\text{survey}}\right),$$
 /// $$\text{RTP}_t(\tau) = 10^4 \beta_g \sigma_g^{\text{survey}}\frac{1 - e^{-0.5\kappa_\pi \tau}}{0.5\kappa_\pi}.$$
+#[inline]
 pub fn evaluate_wright_inflation_uncertainty_term_premium<T: Real>(
     spec: &WrightInflationUncertaintyTermPremiumSpec<T>,
 ) -> WrightInflationUncertaintyTermPremiumAnalytics<T> {
@@ -1718,6 +1721,7 @@ pub struct BikbovChernovMacroYieldCurveAnalytics<T: Real> {
 /// macroeconomic yield curve projection onto real activity $g_t$, inflation
 /// $\pi_t$, and latent orthogonal factor $f_{L,t}$:
 /// $$y_t^{\text{BC}}(\tau) = r_0 + B_g(\tau)g_t + B_\pi(\tau)\pi_t + B_L(\tau)f_{L,t}, \qquad B_j(\tau) = \frac{1 - e^{-\kappa_j\tau}}{\kappa_j\tau}.$$
+#[inline]
 pub fn evaluate_bikbov_chernov_macro_yield_curve_projection<T: Real>(
     spec: &BikbovChernovMacroYieldCurveSpec<T>,
 ) -> BikbovChernovMacroYieldCurveAnalytics<T> {
@@ -1799,6 +1803,7 @@ pub struct LudvigsonNgMacroPcaBondPremiumAnalytics<T: Real> {
 /// bond risk premia, combining the nonlinear real activity factor
 /// ($F_{1,t}, F_{1,t}^3$), inflation factor $F_{\pi,t}$, and financial factor
 /// $F_{8,t}$ with the Cochrane–Piazzesi forward-rate factor $CP_t$.
+#[inline]
 pub fn evaluate_ludvigson_ng_macro_pca_bond_risk_premium<T: Real>(
     spec: &LudvigsonNgMacroPcaBondPremiumSpec<T>,
 ) -> LudvigsonNgMacroPcaBondPremiumAnalytics<T> {
@@ -2097,6 +2102,7 @@ pub struct CrumpEusepiMoenchSurveyAnchoredTermStructureReport<T: Real> {
 }
 
 /// Evaluates Crump, Eusepi & Moench (2018) survey-anchored term structure of expectations and bond yields.
+#[inline]
 pub fn evaluate_crump_eusepi_moench_survey_anchored_term_structure<T: Real>(
     cfg: &CrumpEusepiMoenchSurveyAnchoredTermStructureConfig<T>,
 ) -> CrumpEusepiMoenchSurveyAnchoredTermStructureReport<T> {
@@ -2195,6 +2201,7 @@ pub struct BansalShaliastovichBondUncertaintyReport<T: Real> {
 /// Evaluates the Bansal & Shaliastovich (2013) long-run risks term structure
 /// model driven by time-varying real growth uncertainty $\sigma_{x,t}^2$ and
 /// expected inflation uncertainty $\sigma_{\pi,t}^2$.
+#[inline]
 pub fn evaluate_bansal_shaliastovich_bond_inflation_uncertainty_premia<T: Real>(
     cfg: &BansalShaliastovichBondUncertaintyConfig<T>,
 ) -> BansalShaliastovichBondUncertaintyReport<T> {
@@ -2272,6 +2279,7 @@ pub struct FontaineGarciaBondLiquidityReport<T: Real> {
 ///
 /// Reference: Fontaine, J.-S. & Garcia, R. (2012), *"Bond Liquidity Premia"*,
 /// *Review of Financial Studies* 25(4), 1207–1254.
+#[inline]
 pub fn evaluate_fontaine_garcia_bond_liquidity_funding_factor<T: Real>(
     cfg: &FontaineGarciaBondLiquidityConfig<T>,
 ) -> FontaineGarciaBondLiquidityReport<T> {
@@ -2927,6 +2935,7 @@ pub struct ChunSurveyMonetaryYieldMetrics<S: Real> {
 }
 
 /// Evaluates the Chun (2011) Blue-Chip survey expectations monetary policy term structure.
+#[inline]
 pub fn evaluate_chun_survey_monetary_policy_term_structure<S: Real>(
     spec: &ChunSurveyMonetaryYieldSpec<S>,
 ) -> ChunSurveyMonetaryYieldMetrics<S> {
@@ -3008,6 +3017,7 @@ pub struct SmithTaylorPolicyRuleYieldMetrics<S: Real> {
 }
 
 /// Evaluates the Smith & Taylor (2009) term structure of monetary policy rules.
+#[inline]
 pub fn evaluate_smith_taylor_policy_rule_term_structure<S: Real>(
     spec: &SmithTaylorPolicyRuleYieldSpec<S>,
 ) -> SmithTaylorPolicyRuleYieldMetrics<S> {
@@ -3075,6 +3085,7 @@ pub struct GallmeyerHollifieldZinRuleMetrics<S: Real> {
 }
 
 /// Evaluates the Gallmeyer, Hollifield & Zin (2005) Taylor/McCallum rule nominal yield curve.
+#[inline]
 pub fn evaluate_gallmeyer_hollifield_zin_taylor_rule_term_structure<S: Real>(
     spec: &GallmeyerHollifieldZinRuleSpec<S>,
 ) -> GallmeyerHollifieldZinRuleMetrics<S> {
@@ -3149,6 +3160,7 @@ pub struct IrelandMacroTermStructureMetrics<S> {
 
 /// Evaluates the Ireland (2015) macroeconomic no-arbitrage yield curve and
 /// countercyclical bond term premium.
+#[inline]
 pub fn evaluate_ireland_macro_no_arbitrage_term_structure<S: Real>(
     spec: &IrelandMacroTermStructureSpec<S>,
 ) -> IrelandMacroTermStructureMetrics<S> {
@@ -3220,6 +3232,7 @@ pub struct BekaertEngstromGrenadierTermMetrics<S> {
 
 /// Evaluates the Bekaert, Engstrom & Grenadier (2010) moody-investor real and
 /// nominal bond yield curve and inflation risk premium.
+#[inline]
 pub fn evaluate_bekaert_engstrom_grenadier_moody_investor_term_structure<S: Real>(
     spec: &BekaertEngstromGrenadierTermSpec<S>,
 ) -> BekaertEngstromGrenadierTermMetrics<S> {
@@ -3296,6 +3309,7 @@ pub struct JardetMonfortPegoraroTermStructureMetrics<S: Real> {
 /// Evaluates the Jardet, Monfort & Pegoraro (2013) no-arbitrage near-cointegrated VAR term structure,
 /// combining stationary cointegrated expectations and near-unit-root persistence to prevent artificial
 /// flatness of long-horizon expected rates while capturing countercyclical term premia.
+#[inline]
 pub fn evaluate_jardet_monfort_pegoraro_near_cointegrated_term_structure<S: Real>(
     spec: &JardetMonfortPegoraroTermStructureSpec<S>,
 ) -> JardetMonfortPegoraroTermStructureMetrics<S> {
@@ -3370,6 +3384,7 @@ pub struct BansalZhouRegimeTermStructureMetrics<S: Real> {
 /// Evaluates the Bansal & Zhou (2002) regime-switching term structure model, capturing
 /// violations of the expectations hypothesis via state-dependent regime-shift risk prices
 /// that distort physical transition probabilities under $\mathbb{Q}$.
+#[inline]
 pub fn evaluate_bansal_zhou_regime_switching_term_structure<S: Real>(
     spec: &BansalZhouRegimeTermStructureSpec<S>,
 ) -> BansalZhouRegimeTermStructureMetrics<S> {
@@ -3442,6 +3457,7 @@ pub struct BuraschiJiltsovMonetaryHabitMetrics<S: Real> {
 /// showing how taxes and monetary velocity shocks interact with countercyclical habit surplus
 /// consumption $s_t$ to generate a time-varying inflation risk premium and violations of the
 /// expectations hypothesis.
+#[inline]
 pub fn evaluate_buraschi_jiltsov_monetary_habit_inflation_risk_premium<S: Real>(
     spec: &BuraschiJiltsovMonetaryHabitSpec<S>,
 ) -> BuraschiJiltsovMonetaryHabitMetrics<S> {
@@ -3509,6 +3525,7 @@ pub struct MonfortPegoraroSwitchingVarmaMetrics<S: Real> {
 /// Evaluates the Monfort & Pegoraro (2007) switching VARMA term structure model, where bond
 /// yields depend on both current and lagged factor innovations through the recursive Laplace
 /// transform of a regime-switching Gaussian VARMA process priced via an Esscher transform.
+#[inline]
 pub fn evaluate_monfort_pegoraro_switching_varma_term_structure<S: Real>(
     spec: &MonfortPegoraroSwitchingVarmaSpec<S>,
 ) -> MonfortPegoraroSwitchingVarmaMetrics<S> {
@@ -3578,6 +3595,7 @@ pub struct AngPiazzesiWeiGdpYieldMetrics<S: Real> {
 /// forecast of real GDP growth, showing that imposing cross-equation no-arbitrage restrictions
 /// and including both the short rate (level) and term spread (slope) outperforms unconstrained
 /// OLS regressions.
+#[inline]
 pub fn evaluate_ang_piazzesi_wei_yield_curve_gdp_growth_forecast<S: Real>(
     spec: &AngPiazzesiWeiGdpYieldSpec<S>,
 ) -> AngPiazzesiWeiGdpYieldMetrics<S> {
@@ -3640,6 +3658,7 @@ pub struct BernankeReinhartSackPolicyYieldMetrics<S> {
 /// Evaluates the Bernanke, Reinhart & Sack (2004) empirical and structural decomposition of
 /// monetary policy alternatives at the effective lower bound into a policy-expectations signaling
 /// channel (extending $T_{\text{ZLB}}$) and a portfolio-balance supply channel (extracting duration $q_{\text{LSAP}}$).
+#[inline]
 pub fn evaluate_bernanke_reinhart_sack_monetary_policy_alternatives_yield<S: Real>(
     spec: &BernankeReinhartSackPolicyYieldSpec<S>,
 ) -> BernankeReinhartSackPolicyYieldMetrics<S> {
@@ -3706,6 +3725,7 @@ pub struct KuttnerMonetarySurpriseYieldMetrics<S> {
 /// ($\Delta r_t^e$) and unanticipated ($\Delta r_t^u = \frac{m}{m-d}\Delta f_t^0$) components using
 /// spot-month federal funds futures, demonstrating that bond yields respond strongly to
 /// unanticipated policy surprises while showing near-zero response to anticipated changes.
+#[inline]
 pub fn evaluate_kuttner_monetary_policy_surprises_bill_bond_yield<S: Real>(
     spec: &KuttnerMonetarySurpriseYieldSpec<S>,
 ) -> KuttnerMonetarySurpriseYieldMetrics<S> {
@@ -3772,6 +3792,7 @@ pub struct FlemingRemolonaMacroAnnouncementMetrics<S: Real> {
 
 /// Evaluates the Fleming–Remolona (1999) two-stage U.S. Treasury yield curve and liquidity response
 /// to scheduled macroeconomic announcements.
+#[inline]
 pub fn evaluate_fleming_remolona_macro_announcement_yield_curve_response<S: Real>(
     spec: &FlemingRemolonaMacroAnnouncementSpec<S>,
 ) -> FlemingRemolonaMacroAnnouncementMetrics<S> {
@@ -3841,6 +3862,7 @@ pub struct BalduzziBertolaForesiTargetTermStructureMetrics<S: Real> {
 
 /// Evaluates the Balduzzi–Bertola–Foresi (1997) infrequent discrete target-change term structure
 /// model explaining biased short-end expectations hypothesis regressions.
+#[inline]
 pub fn evaluate_balduzzi_bertola_foresi_target_change_term_structure<S: Real>(
     spec: &BalduzziBertolaForesiTargetTermStructureSpec<S>,
 ) -> BalduzziBertolaForesiTargetTermStructureMetrics<S> {
@@ -3905,6 +3927,7 @@ pub struct PooleRascheThorntonPolicyAnticipationMetrics<S: Real> {
 
 /// Evaluates the Poole, Rasche & Thornton (2002) monetary policy market anticipation and
 /// errors-in-variables futures noise attenuation model (*FRBSL Review* 84(4), 65-94).
+#[inline]
 pub fn evaluate_poole_rasche_thornton_market_anticipation_monetary_policy<S: Real>(
     spec: &PooleRascheThorntonPolicyAnticipationSpec<S>,
 ) -> PooleRascheThorntonPolicyAnticipationMetrics<S> {
@@ -3960,6 +3983,7 @@ pub struct BackusZinArmaYieldCurveMetrics<S: Real> {
 
 /// Evaluates the Backus & Zin (1994) reverse-engineered Wold/ARMA(1,1) pricing kernel yield curve
 /// and forward volatility hump model (*Journal of Monetary Economics* 34(2), 205-226).
+#[inline]
 pub fn evaluate_backus_zin_reverse_engineering_arma_yield_curve<S: Real>(
     spec: &BackusZinArmaYieldCurveSpec<S>,
 ) -> BackusZinArmaYieldCurveMetrics<S> {
@@ -4029,6 +4053,7 @@ pub struct AngPiazzesiMacroAffineYieldMetrics<S: Real = f64> {
     pub inflation_beta: S,
     pub convexity: S,
 }
+#[inline]
 pub fn evaluate_ang_piazzesi_macro_affine_yield<S: Real>(
     spec: &AngPiazzesiMacroAffineYieldSpec<S>,
 ) -> AngPiazzesiMacroAffineYieldMetrics<S> {

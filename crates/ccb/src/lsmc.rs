@@ -1526,6 +1526,8 @@ fn price_lsmc_cb_internal(
             let mut last_weekday_close = effective_spot;
             let mut session_log_mean = 0.0;
             let mut session_variance = 0.0;
+            let mut session_suspended = false;
+            let mut new_session = true;
 
             if collect_dual_stats {
                 trigger_states.push([soft_state.clone(), reset_state.clone(), put_state.clone()]);
@@ -1551,6 +1553,18 @@ fn price_lsmc_cb_internal(
                     break;
                 }
                 let schedule = &step_schedules[step];
+                if new_session {
+                    let close_schedule = step_schedules[step..].iter().find(|s| s.observe_close);
+                    session_suspended = config
+                        .daily_suspension_probability
+                        .zip(close_schedule)
+                        .is_some_and(|(probability, close)| {
+                            let day = (close.date - contract.valuation_date) as u32;
+                            rng.uniform4(base_path, day.wrapping_add(0xC000))[3] < probability
+                        });
+                    new_session = false;
+                }
+                let suspended_today = session_suspended;
                 let dt = schedule.dt;
                 let sqrt_dt = dt.sqrt();
                 let sigma_sqrt_dt = sigma * sqrt_dt;
@@ -1574,9 +1588,14 @@ fn price_lsmc_cb_internal(
                     }
                     let transition =
                         model.step(step - 1, prev_spot, model_steps[step - 1].factors, normals)?;
-                    spots[step] = prev_spot * transition.log_return.exp();
+                    // Rates, credit and other factors keep evolving while the stock is halted.
                     discounts[step] = discounts[step - 1] * transition.discount;
                     model_steps[step] = transition;
+                }
+                if suspended_today {
+                    spots[step] = last_weekday_close;
+                } else if dynamics.is_some() {
+                    spots[step] = prev_spot * model_steps[step].log_return.exp();
                 } else if !use_jdcev_path {
                     spots[step] = prev_spot * (schedule.drift + sigma_sqrt_dt * z).exp();
                 } else {
@@ -1599,36 +1618,30 @@ fn price_lsmc_cb_internal(
                         * dt;
                     spots[step] = prev_spot * (step_drift + local_sigma * sqrt_dt * z).exp();
                 }
-                let growth = (schedule.drift + sigma_sqrt_dt * z).exp();
-                rate_tangents[step] = growth * (rate_tangents[step - 1] + prev_spot * dt);
-                spot_tangents[step] = if prev_spot > 0.0 {
-                    spot_tangents[step - 1] * spots[step] / prev_spot
+                if suspended_today {
+                    spot_tangents[step] = spot_tangents[step - 1];
+                    volatility_tangents[step] = volatility_tangents[step - 1];
+                    rate_tangents[step] = rate_tangents[step - 1];
                 } else {
-                    0.0
-                };
-                volatility_tangents[step] = if prev_spot > 0.0 {
-                    volatility_tangents[step - 1] * spots[step] / prev_spot
-                        + spots[step] * (-sigma * dt + sqrt_dt * z)
-                } else {
-                    0.0
-                };
-                let mut suspended_today = false;
-                if let Some(suspension_probability) = config.daily_suspension_probability
-                    && schedule.observe_close
-                {
-                    let u_suspension =
-                        rng.uniform4(base_path, (step as u32).wrapping_add(0xC000))[3];
-                    if u_suspension < suspension_probability {
-                        suspended_today = true;
-                        spots[step] = prev_spot;
-                        spot_tangents[step] = spot_tangents[step - 1];
-                        volatility_tangents[step] = volatility_tangents[step - 1];
-                        rate_tangents[step] = rate_tangents[step - 1];
-                    }
+                    let growth = (schedule.drift + sigma_sqrt_dt * z).exp();
+                    rate_tangents[step] = growth * (rate_tangents[step - 1] + prev_spot * dt);
+                    spot_tangents[step] = if prev_spot > 0.0 {
+                        spot_tangents[step - 1] * spots[step] / prev_spot
+                    } else {
+                        0.0
+                    };
+                    volatility_tangents[step] = if prev_spot > 0.0 {
+                        volatility_tangents[step - 1] * spots[step] / prev_spot
+                            + spots[step] * (-sigma * dt + sqrt_dt * z)
+                    } else {
+                        0.0
+                    };
                 }
                 let mut limited_spot = None;
                 let mut limited_saturated = false;
-                if let Some(limit) = config.daily_stock_price_limit_pct {
+                if let Some(limit) = config.daily_stock_price_limit_pct
+                    && !suspended_today
+                {
                     let local_sigma = config
                         .jdcev
                         .map_or(sigma, |p| p.local_volatility(prev_spot, sigma));
@@ -1642,7 +1655,7 @@ fn price_lsmc_cb_internal(
                         - 0.5 * local_sigma * local_sigma)
                         * dt;
                     session_variance += local_sigma * local_sigma * dt;
-                    if schedule.observe_close && !suspended_today {
+                    if schedule.observe_close {
                         let reference = schedule_ex_spot(schedule, last_weekday_close);
                         let target = schedule_ex_spot(
                             schedule,
@@ -1665,8 +1678,6 @@ fn price_lsmc_cb_internal(
                             raw_multiplier < lower_multiplier || raw_multiplier > upper_multiplier;
                         limited_spot = Some(reference * projected_multiplier);
                         limited_saturated = saturated;
-                        session_log_mean = 0.0;
-                        session_variance = 0.0;
                     }
                 }
                 for amount in &schedule.dividend_amounts {
@@ -1676,7 +1687,9 @@ fn price_lsmc_cb_internal(
                         rate_tangents[step] = 0.0;
                     }
                     spots[step] = (spots[step] - amount).max(0.0);
-                    if config.daily_stock_price_limit_pct.is_some() {
+                    if config.daily_stock_price_limit_pct.is_some()
+                        || config.daily_suspension_probability.is_some()
+                    {
                         last_weekday_close = (last_weekday_close - amount).max(1e-12);
                     }
                 }
@@ -1693,6 +1706,19 @@ fn price_lsmc_cb_internal(
                     rate_tangents[step] *= event_spot_derivative(event, spots[step]);
                     spot_tangents[step] *= event_spot_derivative(event, spots[step]);
                     volatility_tangents[step] *= event_spot_derivative(event, spots[step]);
+                    if config.daily_suspension_probability.is_some() {
+                        match &event.kind {
+                            EventKind::Dividend => {
+                                last_weekday_close =
+                                    (last_weekday_close - event.cash_amount).max(0.0);
+                            }
+                            EventKind::CorporateAction(action) => {
+                                last_weekday_close =
+                                    corporate_action_spot(last_weekday_close, action);
+                            }
+                            _ => {}
+                        }
+                    }
                     apply_path_event(
                         contract,
                         event,
@@ -1995,9 +2021,15 @@ fn price_lsmc_cb_internal(
                     close_ring_pos = (close_ring_pos + 1) % 19;
                     close_ring_len = (close_ring_len + 1).min(19);
                 }
+                if schedule.observe_close {
+                    new_session = true;
+                    session_log_mean = 0.0;
+                    session_variance = 0.0;
+                }
                 if (config.endogenous_reset.is_some()
                     || game_config.is_some()
-                    || config.daily_stock_price_limit_pct.is_some())
+                    || config.daily_stock_price_limit_pct.is_some()
+                    || config.daily_suspension_probability.is_some())
                     && schedule.observe_close
                     && !suspended_today
                 {
@@ -5741,7 +5773,7 @@ impl AmcPending {
         root: f64,
         hybrid: bool,
     ) -> Result<[DeliveryJet; 4], CbPricingError> {
-        Ok(match self {
+        let value = match self {
             Self::Bridge { basis, lanes } => {
                 let (v, d, s) = basis.evaluate(p.spot.val)?;
                 std::array::from_fn(|i| {
@@ -5759,7 +5791,14 @@ impl AmcPending {
                 let b = amc_features(p, root, f.degree, hybrid);
                 std::array::from_fn(|i| f.fits[i].value(&b))
             }
-        })
+        };
+        if value.iter().any(|v| !v.all_lanes_finite() || v.val < 0.0) || value[1].val > value[0].val
+        {
+            return Err(amc_error(
+                "pending regression left the nonnegative cash/equity domain",
+            ));
+        }
+        Ok(value)
     }
 }
 fn amc_pending_sample(
@@ -5861,7 +5900,7 @@ struct AmcEvaluation {
     values: AmcContextValue,
     policy: AmcPolicy,
     actions: Vec<Vec<Vec<usize>>>,
-    boundary: bool,
+    boundary: [bool; 9],
     ranks: Vec<usize>,
     rank_change: [bool; 9],
 }
@@ -5976,7 +6015,7 @@ fn amc_backward(
     let mut output = Vec::<AmcContextValue>::new();
     let mut fits = Vec::new();
     let mut actions = vec![vec![vec![0; count]; nt]; nc];
-    let mut boundary = false;
+    let mut boundary = [false; 9];
     let mut ranks = vec![];
     let mut rank_change = [false; 9];
     let default = crate::pide::pending_default_date(problem.c)?;
@@ -6203,21 +6242,28 @@ fn amc_backward(
                             } else {
                                 &policy.unwrap().contexts[n]
                             };
-                            let (f, _) = f
+                            let (f, cash_fit) = f
                                 .marks
                                 .get(&p.legal)
                                 .ok_or_else(|| amc_error("unobserved notice state"))?;
-                            (
-                                f.value(&amc_features(
-                                    p,
-                                    problem.m.spot,
-                                    problem.config.lsmc.basis_degree,
-                                    problem.hybrid,
-                                )),
-                                output[n].total[i],
-                                output[n].cash[i],
-                                3 + n,
-                            )
+                            let features = amc_features(
+                                p,
+                                problem.m.spot,
+                                problem.config.lsmc.basis_degree,
+                                problem.hybrid,
+                            );
+                            let dirty_mark = f.value(&features);
+                            let cash_mark = cash_fit.value(&features);
+                            if !dirty_mark.all_lanes_finite()
+                                || !cash_mark.all_lanes_finite()
+                                || cash_mark.val < 0.0
+                                || cash_mark.val > dirty_mark.val
+                            {
+                                return Err(amc_error(
+                                    "notice regression left the nonnegative cash/equity domain",
+                                ));
+                            }
+                            (dirty_mark, output[n].total[i], output[n].cash[i], 3 + n)
                         } else {
                             (dc(price), dc(price), dc(price), 2)
                         };
@@ -6233,7 +6279,9 @@ fn amc_backward(
                         }
                         candidates.insert(code, (v, b));
                         if (mark.val - estimate.val).abs() < 1e-10 && mark.d != estimate.d {
-                            boundary = true;
+                            for (lane, flag) in boundary.iter_mut().enumerate() {
+                                *flag |= mark.d[lane] != estimate.d[lane];
+                            }
                         }
                         if is_put && mark.val > estimate.val || !is_put && mark.val < estimate.val {
                             estimate = mark;
@@ -6247,7 +6295,9 @@ fn amc_backward(
                         if (conversion.val - estimate.val).abs() < 1e-10
                             && conversion.d != estimate.d
                         {
-                            boundary = true;
+                            for (lane, flag) in boundary.iter_mut().enumerate() {
+                                *flag |= conversion.d[lane] != estimate.d[lane];
+                            }
                         }
                         if conversion.val > estimate.val {
                             actual = conversion;
@@ -6274,6 +6324,14 @@ fn amc_backward(
                 };
                 total[i] = actual + common;
                 cash[i] = actual_cash + common;
+                if !total[i].all_lanes_finite() || !cash[i].all_lanes_finite() {
+                    return Err(CbPricingError::NonFiniteResult);
+                }
+                if cash[i].val < 0.0 || total[i].val < cash[i].val {
+                    return Err(amc_error(
+                        "delivery regression left the nonnegative cash/equity domain",
+                    ));
+                }
             }
         }
         let marks = if training {
@@ -6750,7 +6808,7 @@ fn delivery_amc_run(
             AmcContextValue { total, cash },
             AmcPolicy { contexts: vec![] },
             vec![],
-            false,
+            [false; 9],
         )
     } else {
         let trained = if let Some(f) = fixed {
@@ -6824,7 +6882,7 @@ fn delivery_amc_run(
             DeliveryAmcDerivativeStatus::RegressionRankChange
         } else if unavailable {
             DeliveryAmcDerivativeStatus::Unsupported
-        } else if boundary {
+        } else if boundary[lane] {
             DeliveryAmcDerivativeStatus::ExerciseBoundary
         } else if parameter == DeliveryAmcRiskParameter::ParallelHazard {
             DeliveryAmcDerivativeStatus::WeakDefault

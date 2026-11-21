@@ -277,14 +277,15 @@ pub fn benchmark_capital_margin_bnb_v15_ordered(scale: usize, reversed: bool) ->
         CapitalCertifiedIntervalV15::point(0.0),
         CapitalCertifiedIntervalV15::finite(0.1, 0.2),
     );
-    assert!(multiplier_interval.is_certified());
-    assert!(multiplier_interval.lo().unwrap() <= multiplier_interval.hi().unwrap());
+    // A continuum exponential has no portable ULP certificate: split/evaluate.
+    assert!(!multiplier_interval.is_certified());
     let baseline = || {
         let report =
             solve_capital_margin_exhaustive_prepared_v15(&fixture.problem, &fixture.prepared)
                 .expect("Suite 164 baseline");
         assert_eq!(report.priced_leaves, report.total_points);
         assert!(report.winning_rank.is_some());
+        std::hint::black_box(&report);
         report.objective_total.unwrap_or(f64::NAN)
     };
     let optimized = || {
@@ -292,11 +293,12 @@ pub fn benchmark_capital_margin_bnb_v15_ordered(scale: usize, reversed: bool) ->
             .expect("Suite 164 BnB");
         assert!(report.winning_rank.is_some());
         assert!(report.pruned_points > 0);
+        std::hint::black_box(&report);
         report.objective_total.unwrap_or(f64::NAN)
     };
     let mut row = run_comparison_ordered(
         "164_xcy_curve_quote_sa_ccr_capital_bnb_v15",
-        "CNY/CNH/HKD/USD cross-currency SA-CCR capital with outward-rounded interval BnB",
+        "Prepared CNY/CNH/HKD/USD SA-CCR/BA-CVA and market-capital proxies with outward-rounded interval BnB",
         cfg,
         0.0,
         reversed,

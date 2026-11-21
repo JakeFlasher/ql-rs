@@ -810,3 +810,396 @@ fn w14_r3_f08_cds_splits_discount_slope_knot_inside_coupon() {
     let naive = IsdaCdsEngine::price(&cds, &endpoint_only, &credit);
     assert!((split.protection_leg_npv - naive.protection_leg_npv).abs() > 1e-4);
 }
+
+mod w16_credit_repairs {
+    use ql_ad::{Dual2, Real};
+    use ql_credit::*;
+    use ql_curves::DiscountCurve;
+    use ql_time::Date;
+    fn close(a: f64, b: f64, tol: f64) {
+        assert!((a - b).abs() <= tol * b.abs().max(1.0), "{a:e} != {b:e}");
+    }
+    #[test]
+    fn two_state_jordan_boundary_and_high_switching_are_analytic() {
+        let c = Dual2::<2>::from_value;
+        let eps = Dual2::variable(0.0, 0);
+        let t = Dual2::variable(1.0, 1);
+        let p = try_markov_transition_2x2([[c(-2.0), c(1.0)], [eps, c(-2.0)]], t).unwrap();
+        let e = (-2.0_f64).exp();
+        close(p[0][0].val, e, 1e-15);
+        close(p[0][0].d1[0], e / 2.0, 1e-15);
+        close(p[0][0].d2[0][0], e / 12.0, 1e-15);
+        close(p[0][1].d1[0], e / 6.0, 1e-15);
+        close(p[0][1].d2[0][0], e / 60.0, 1e-15);
+        close(p[0][0].d2[0][1], 0.0, 1e-15);
+        close(p[0][1].d2[0][1], e / 6.0, 1e-15);
+        let lambda = Dual2::<1>::variable(1000.0, 0);
+        let p = try_markov_transition_2x2(
+            [[-lambda, lambda], [lambda, -lambda]],
+            Dual2::from_value(1.0),
+        )
+        .unwrap();
+        for row in p {
+            for x in row {
+                close(x.val, 0.5, 1e-15);
+                close(x.d1[0], 0.0, 1e-15);
+                close(x.d2[0][0], 0.0, 1e-15);
+            }
+        }
+    }
+    #[test]
+    fn two_state_series_cutoff_matches_closed_oracle() {
+        for x in [0.25_f64.next_down(), 0.25, 0.25_f64.next_up()] {
+            let c = Dual2::<1>::from_value;
+            let x = Dual2::variable(x, 0);
+            let p = try_markov_transition_2x2([[c(-2.0), c(1.0)], [x, c(-2.0)]], c(1.0)).unwrap();
+            let root = x.sqrt();
+            let e = (-2.0_f64).exp();
+            let a = root.cosh() * e;
+            let b = root.sinh() / root * e;
+            for (actual, expected) in [(p[0][0], a), (p[0][1], b)] {
+                close(actual.val, expected.val, 2e-15);
+                close(actual.d1[0], expected.d1[0], 2e-15);
+                close(actual.d2[0][0], expected.d2[0][0], 1e-14);
+            }
+        }
+    }
+    fn jlt<T: Real>(lambda: T, t: T) -> JarrowLandoTurnbullRatingMigrationSpec<T> {
+        let z = T::zero();
+        JarrowLandoTurnbullRatingMigrationSpec {
+            initial_rating_index: 0,
+            physical_generator_4x4: [
+                [-lambda, z, z, lambda],
+                [z, z, z, z],
+                [z, z, z, z],
+                [z, z, z, z],
+            ],
+            risk_premium_multipliers: [T::one(); 3],
+            recovery_rate: T::from_f64(0.4),
+            risk_free_rate: z,
+            maturity: t,
+            base_coupon_rate: z,
+            hy_downgrade_stepup_spread: z,
+            counterparty_epe_notional: T::one(),
+        }
+    }
+    #[test]
+    fn pade_scaling_covers_intense_absorbing_generators_and_joins() {
+        for lambda in [
+            4.0_f64.next_down(),
+            4.0,
+            4.0_f64.next_up(),
+            100.0,
+            1000.0,
+            1e6,
+        ] {
+            let l = Dual2::<1>::variable(lambda, 0);
+            let p = try_evaluate_jlt_rating_migration_and_crcva(&jlt(l, Dual2::from_value(1.0)))
+                .unwrap()
+                .transition_matrix_at_maturity;
+            let survival = (-lambda).exp();
+            close(p[0][0].val, survival, 2e-14);
+            close(p[0][0].d1[0], -survival, 2e-14);
+            close(p[0][0].d2[0][0], survival, 2e-14);
+            close(p[0].iter().map(|x| x.val).sum(), 1.0, 3e-13);
+            close(p[0][3].val, 1.0 - survival, 3e-13);
+        }
+        let p = try_evaluate_jlt_rating_migration_and_crcva(&jlt(2.0, 0.5))
+            .unwrap()
+            .transition_matrix_at_maturity;
+        let q = try_evaluate_jlt_rating_migration_and_crcva(&jlt(2.0, 1.0))
+            .unwrap()
+            .transition_matrix_at_maturity;
+        close(p[0][0] * p[0][0], q[0][0], 2e-14);
+        assert!(try_evaluate_jlt_rating_migration_and_crcva(&jlt(-1.0, 1.0)).is_err());
+    }
+    #[test]
+    fn heterogeneous_loss_independence_uses_the_even_correlation_jet() {
+        let c = Dual2::<1>::from_value;
+        let rho = Dual2::variable(0.0, 0);
+        let out = asb_recursive_expected_tranche_loss(
+            &[c(0.2), c(0.7)],
+            &[1, 1],
+            c(1.0),
+            rho,
+            c(1.0),
+            c(2.0),
+        );
+        let a = ql_math::inv_norm_cdf_f64(0.2);
+        let b = ql_math::inv_norm_cdf_f64(0.7);
+        let density = a.norm_pdf() * b.norm_pdf();
+        close(out.val, 0.14, 2e-15);
+        close(out.d1[0], density, 2e-15);
+        close(out.d2[0][0], a * b * density, 3e-15);
+        for rho in [1e-12, 1e-8] {
+            let out = asb_recursive_expected_tranche_loss(&[0.2, 0.7], &[1, 1], 1.0, rho, 1.0, 2.0);
+            close(out, ql_math::bivariate_normal_cdf(a, b, rho), 3e-15);
+        }
+    }
+    #[test]
+    fn debt_modification_zero_and_negative_yields_retain_mixed_jets() {
+        for rate in [0.0, -0.02, 0.03125_f64.next_down(), 0.03125_f64.next_up()] {
+            let r = Dual2::<2>::variable(rate, 0);
+            let coupon = Dual2::variable(0.04, 1);
+            let c = Dual2::from_value;
+            // Independent finite cashflow sum, not the production annuity continuation.
+            let mut target = c(0.0);
+            for year in 1..=4 {
+                target += coupon * 100.0 * (r + 1.0).powf(-(year as f64));
+            }
+            target += c(100.0) * (r + 1.0).powf(-4.0);
+            let s = RsmAsc470DebtModificationSpec {
+                carrying_amount: target,
+                original_par: c(100.0),
+                original_coupon_rate: coupon,
+                original_effective_rate: r,
+                modified_par: c(100.0),
+                modified_coupon_rate: coupon,
+                remaining_years: c(4.0),
+                lender_fee_paid: c(0.0),
+                conversion_option_fv_change: c(0.0),
+                market_exit_yield: c(0.02),
+            };
+            let out = try_evaluate_rsm_asc470_debt_modification_and_restructuring(&s).unwrap();
+            close(out.pv_original_cashflows_at_orig_eir.val, target.val, 3e-13);
+            close(out.prospective_modified_eir.val, rate, 1e-13);
+            close(out.prospective_modified_eir.d1[0], 1.0, 2e-12);
+            close(out.prospective_modified_eir.d1[1], 0.0, 2e-12);
+            for row in out.prospective_modified_eir.d2 {
+                for x in row {
+                    close(x, 0.0, 2e-10);
+                }
+            }
+        }
+    }
+    #[test]
+    fn armageddon_independence_includes_correlation_risk() {
+        let c = Dual2::<1>::from_value;
+        let date = Date::from_ymd(2024, 1, 1).unwrap();
+        let curve = SurvivalProbabilityCurve::new(date, vec![1.0, 3.0], vec![c(0.2), c(0.2)]);
+        let discount = DiscountCurve::new(date, vec![3.0], vec![c(1.0)]);
+        let spec = MoriniBrigoIndexOptionSpec {
+            notional: c(1.0),
+            strike_spread: c(0.02),
+            option_expiry: 1.0,
+            payment_times: vec![2.0, 3.0],
+            recovery_rate: c(0.4),
+            spread_vol: c(0.3),
+            num_constituents: 3,
+            systemic_copula_corr: Dual2::variable(0.0, 0),
+            is_payer: true,
+        };
+        let out =
+            price_morini_brigo_credit_index_option(&spec, &discount, &curve).armageddon_probability;
+        let p = 1.0 - (-0.2_f64).exp();
+        let a = ql_math::inv_norm_cdf_f64(p);
+        let phi = a.norm_pdf();
+        close(out.val, p.powi(3), 1e-15);
+        close(out.d1[0], 3.0 * p * phi * phi, 2e-15);
+        close(
+            out.d2[0][0],
+            3.0 * p * a * a * phi * phi - 6.0 * a * phi.powi(3),
+            3e-15,
+        );
+    }
+}
+
+#[test]
+fn w16_rare_default_cavities_keep_actual_heterogeneous_recoveries() {
+    use ql_ad::{Dual2, Real};
+    let c = Dual2::<2>::from_value;
+    let date = Date::from_ymd(2024, 1, 1).unwrap();
+    let curves = [
+        SurvivalProbabilityCurve::new(date, vec![1.0], vec![c(1e-15)]),
+        SurvivalProbabilityCurve::new(date, vec![1.0], vec![c(2e-15)]),
+    ];
+    let discount = DiscountCurve::new(date, vec![1.0], vec![c(1.0)]);
+    let recovery = Dual2::variable(0.1, 0);
+    let rho = Dual2::variable(0.0, 1);
+    let mut sum = c(0.0);
+    for k in [1, 2] {
+        let spec = KthToDefaultBasketSpec {
+            k,
+            notional: c(1.0),
+            running_spread: c(0.0),
+            recovery_rates: vec![recovery, c(0.8)],
+            correlation: rho,
+            payment_times: vec![1.0],
+            accruals: vec![1.0],
+        };
+        sum += price_kth_to_default_basket(&spec, &curves, &discount).protection_leg_npv;
+    }
+    let p1 = 1.0 - curves[0].survival_probability(1.0).val;
+    let p2 = 1.0 - curves[1].survival_probability(1.0).val;
+    assert!((sum.val - (0.9 * p1 + 0.2 * p2)).abs() < 1e-28);
+    assert!((sum.d1[0] + p1).abs() < 1e-28);
+    assert!(sum.d1[1].abs() < 1e-28);
+    for row in sum.d2 {
+        for x in row {
+            assert!(x.abs() < 1e-28);
+        }
+    }
+    let zero = Dual2::<1> {
+        val: 0.0,
+        d1: [1.0],
+        d2: [[2.0]],
+    };
+    let loss = asb_recursive_expected_tranche_loss(
+        &[zero],
+        &[1],
+        Dual2::one(),
+        Dual2::zero(),
+        Dual2::zero(),
+        Dual2::one(),
+    );
+    assert_eq!(loss.d1, [1.0]);
+    assert_eq!(loss.d2, [[2.0]]);
+}
+
+#[test]
+fn w16_base_correlation_two_pillar_ift_keeps_market_slope_dependence() {
+    use ql_ad::{Dual2, Real};
+    fn legs<T: Real>(d: f64, rho: T, h: T, recovery: T) -> (T, T) {
+        let mut protection = T::zero();
+        let mut annuity = T::zero();
+        let mut prev = T::zero();
+        let mut prev_time = 0.0;
+        for t in [0.5, 1.0, 2.0] {
+            let pd = -(-h * t).exp_m1();
+            let el =
+                gaussian_lhp_expected_tranche_loss(pd, recovery, rho, T::zero(), T::from_f64(d));
+            let df = (-0.02_f64 * t).exp();
+            protection += (el - prev).max_val(T::zero()) * df;
+            annuity +=
+                (T::from_f64(d) - (el + prev) * 0.5).max_val(T::zero()) * ((t - prev_time) * df);
+            prev = el;
+            prev_time = t;
+        }
+        (protection, annuity)
+    }
+    let c = Dual2::<3>::from_value;
+    let rho = Dual2::variable(0.25, 0);
+    let h = Dual2::variable(0.04, 1);
+    let rec = Dual2::variable(0.4, 2);
+    let rho2 = c(0.4) + (rho - 0.25) * 0.5;
+    let (p1, a1) = legs(0.03, rho, h, rec);
+    let (p2, a2) = legs(0.07, rho2, h, rec);
+    let quotes = [
+        BaseCorrelationTrancheQuote {
+            attachment: 0.0,
+            detachment: 0.03,
+            running_spread: c(0.005),
+            upfront: (p1 - a1 * 0.005) / 0.03,
+        },
+        BaseCorrelationTrancheQuote {
+            attachment: 0.03,
+            detachment: 0.07,
+            running_spread: c(0.005),
+            upfront: (p2 - p1 - (a2 - a1) * 0.005) / 0.04,
+        },
+    ];
+    let curve =
+        try_bootstrap_base_correlation_curve(&quotes, h, rec, c(0.02), &[0.5, 1.0, 2.0]).unwrap();
+    assert_eq!(
+        bootstrap_base_correlation_curve(&quotes, h, rec, c(0.02), &[0.5, 1.0, 2.0]),
+        curve
+    );
+    for (actual, expected) in curve.base_correlations.iter().zip([rho, rho2]) {
+        assert!((actual.val - expected.val).abs() < 1e-10);
+        for i in 0..3 {
+            assert!((actual.d1[i] - expected.d1[i]).abs() < 1e-8);
+            for (j, entry) in actual.d2[i].iter().enumerate() {
+                assert!(entry.abs() < 2e-6, "{i},{j}: {entry}");
+            }
+        }
+    }
+    let bad = [BaseCorrelationTrancheQuote {
+        attachment: 0.0,
+        detachment: 0.03,
+        running_spread: 0.005,
+        upfront: 10.0,
+    }];
+    assert!(try_bootstrap_base_correlation_curve(&bad, 0.04, 0.4, 0.02, &[0.5, 1.0, 2.0]).is_err());
+}
+
+#[test]
+fn w16_base_correlation_expands_valid_brackets_but_rejects_unfittable_quotes() {
+    let mut quote = BaseCorrelationTrancheQuote {
+        attachment: 0.0,
+        detachment: 0.03,
+        running_spread: 0.03,
+        upfront: 0.0,
+    };
+    let times = [1.0, 2.0, 3.0, 4.0, 5.0];
+    let curve = try_bootstrap_base_correlation_curve(&[quote], 0.02, 0.4, 0.03, &times).unwrap();
+    assert!(curve.base_correlations[0] > 0.95 && curve.base_correlations[0] < 1.0);
+    let (npv, fair, _) = price_mezzanine_tranche_base_correlation(&curve, 0.0, 0.03, 0.03, 1.0);
+    assert!(npv.abs() < 1e-10);
+    assert!((fair - 0.03).abs() < 1e-10);
+    // This zero-upfront equity quote is below its rho=1 limiting fair spread.
+    quote.running_spread = 0.015;
+    assert!(try_bootstrap_base_correlation_curve(&[quote], 0.02, 0.4, 0.03, &times).is_err());
+}
+
+#[test]
+fn w16_legacy_base_correlation_clamps_unfittable_quotes_with_finite_pricing_parity() {
+    use ql_ad::{Dual, Real};
+    let quotes = [
+        BaseCorrelationTrancheQuote {
+            attachment: 0.0,
+            detachment: 0.03,
+            running_spread: 0.015,
+            upfront: 0.0,
+        },
+        BaseCorrelationTrancheQuote {
+            attachment: 0.03,
+            detachment: 0.07,
+            running_spread: 0.02,
+            upfront: 0.0,
+        },
+    ];
+    let times = [1.0, 2.0, 3.0, 4.0, 5.0];
+    assert!(try_bootstrap_base_correlation_curve(&quotes, 0.02, 0.4, 0.03, &times).is_err());
+    let curve = bootstrap_base_correlation_curve(&quotes, 0.02, 0.4, 0.03, &times);
+    assert_eq!(curve.base_correlations.len(), 2);
+    assert_eq!(curve.base_correlations[0], 0.999);
+    let c = Dual::<4>::from_value;
+    let dual_quotes = core::array::from_fn::<_, 2, _>(|i| BaseCorrelationTrancheQuote {
+        attachment: quotes[i].attachment,
+        detachment: quotes[i].detachment,
+        running_spread: Dual::variable(quotes[i].running_spread, i),
+        upfront: c(quotes[i].upfront),
+    });
+    let dual_curve = bootstrap_base_correlation_curve(
+        &dual_quotes,
+        Dual::variable(0.02, 2),
+        c(0.4),
+        Dual::variable(0.03, 3),
+        &times,
+    );
+    assert_eq!(dual_curve.base_correlations[0], c(0.999));
+    for (rho, dual_rho) in curve
+        .base_correlations
+        .iter()
+        .zip(&dual_curve.base_correlations)
+    {
+        assert!(dual_rho.all_lanes_finite());
+        assert_eq!(*rho, dual_rho.val);
+    }
+    let (npv, fair, annuity) =
+        price_mezzanine_tranche_base_correlation(&curve, 0.02, 0.05, 0.02, 100.0);
+    let (dual_npv, dual_fair, dual_annuity) = price_mezzanine_tranche_base_correlation(
+        &dual_curve,
+        0.02,
+        0.05,
+        dual_quotes[1].running_spread,
+        c(100.0),
+    );
+    for (scalar, dual) in [npv, fair, annuity]
+        .into_iter()
+        .zip([dual_npv, dual_fair, dual_annuity])
+    {
+        assert!(scalar.is_finite() && dual.all_lanes_finite());
+        assert!((scalar - dual.val).abs() < 1e-12);
+    }
+}

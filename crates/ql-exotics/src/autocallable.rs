@@ -446,3 +446,88 @@ pub fn price_worst_of_autocallable_aad_typed(
 ) -> Result<AutocallableRiskReport, AutocallableError> {
     price_worst_of_autocallable_aad(s, np, bins, seed).map_err(AutocallableError::InvalidInput)
 }
+
+fn validate_checked_autocallable<T: Real>(
+    s: &WorstOfAutocallableSpec<T>,
+    paths: usize,
+) -> Result<(), String> {
+    let n = validate_dimensions(s)?;
+    let m = s.observation_times.len();
+    if paths == 0
+        || !s.smoothing_half_width.is_finite()
+        || s.smoothing_half_width < 0.0
+        || !s.smooth_min_temp.is_finite()
+        || s.smooth_min_temp < 0.0
+        || s.observation_times
+            .iter()
+            .any(|t| !t.is_finite() || *t <= 0.0)
+        || s.observation_times.windows(2).any(|w| w[1] <= w[0])
+        || [s.notional, s.rate, s.knock_in_barrier, s.put_strike]
+            .iter()
+            .any(|x| !x.all_lanes_finite())
+        || s.notional.val() < 0.0
+        || s.knock_in_barrier.val() < 0.0
+        || s.put_strike.val() < 0.0
+        || s.spots
+            .iter()
+            .any(|x| !x.all_lanes_finite() || x.val() <= 0.0)
+        || s.vols
+            .iter()
+            .any(|x| !x.all_lanes_finite() || x.val() < 0.0)
+        || s.divs.iter().any(|x| !x.all_lanes_finite())
+        || [
+            &s.autocall_barriers,
+            &s.redemption_bonuses,
+            &s.coupon_barriers,
+            &s.coupon_rates,
+        ]
+        .iter()
+        .any(|xs| xs.len() != m || xs.iter().any(|x| !x.all_lanes_finite()))
+    {
+        return Err("invalid autocallable inputs".into());
+    }
+    for i in 0..n {
+        if s.correlation[i][i].val() != 1.0 {
+            return Err("correlation diagonal must be one".into());
+        }
+        for j in 0..n {
+            let x = s.correlation[i][j];
+            if !x.all_lanes_finite() || x.val().abs() > 1.0 || x.val() != s.correlation[j][i].val()
+            {
+                return Err("finite symmetric correlation required".into());
+            }
+        }
+    }
+    if chol(&s.correlation)?.iter().any(|x| !x.all_lanes_finite()) {
+        return Err("non-finite correlation factor".into());
+    }
+    Ok(())
+}
+
+/// Strict service boundary. Correlation tangents follow the legacy lower-triangle extension.
+pub fn try_price_worst_of_autocallable<T: Real>(
+    s: &WorstOfAutocallableSpec<T>,
+    paths: usize,
+    seed: u64,
+) -> Result<T, String> {
+    validate_checked_autocallable(s, paths)?;
+    let price = price_worst_of_autocallable(s, paths, seed)?;
+    if !price.all_lanes_finite() {
+        return Err("non-finite autocallable price".into());
+    }
+    Ok(price)
+}
+
+/// Strict counterpart of the legacy symmetric-correlation AAD report.
+pub fn try_price_worst_of_autocallable_aad(
+    s: &WorstOfAutocallableSpec<f64>,
+    paths: usize,
+    bins: usize,
+    seed: u64,
+) -> Result<AutocallableRiskReport, String> {
+    validate_checked_autocallable(s, paths)?;
+    if bins == 0 {
+        return Err("positive bin count required".into());
+    }
+    price_worst_of_autocallable_aad(s, paths, bins, seed)
+}

@@ -444,17 +444,12 @@ impl RollingContext<'_> {
         let mut cash = old.1.clone();
         let traded =
             date != e.contract.valuation_date && e.contract.calendar.is_business_day(date)?;
-        let observed = traded
-            && matches!(
-                self.status(date),
-                crate::state::ObservationStatus::Traded | crate::state::ObservationStatus::LimitHit
-            );
         let reset_event = e
             .contract
             .events_on(date)
             .iter()
             .any(|event| matches!(event.kind, EventKind::Reset { .. }));
-        if !observed && !reset_event {
+        if !traded && !reset_event {
             return Ok(old.clone());
         }
         for mask in 0..e.variants.len() {
@@ -1084,99 +1079,118 @@ pub(crate) fn rolling_price(
     };
     let rollbacks = std::cell::Cell::new(0usize);
     let run = || -> Result<DeliveryEngineResult, CbPricingError> {
+        rollbacks.set(
+            rollbacks
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| limit("rolling rollback count overflow"))?,
+        );
         let r = solve()?;
-        rollbacks.set(rollbacks.get() + r.rollbacks);
+        rollbacks.set(
+            rollbacks
+                .get()
+                .checked_add(r.rollbacks.saturating_sub(1))
+                .ok_or_else(|| limit("rolling rollback count overflow"))?,
+        );
         Ok(r)
     };
-    let result = run()?;
-    let root = context.eb.seed(input_spot, EbTwoNameRiskParameter::Spot);
-    let price = context.eb.interpolate(&result.value, 0, root)?;
-    let cash = context.eb.interpolate(&result.cash, 0, root)?;
-    let mut unavailable = [false; 32];
-    let ties = context.eb.exercise_ties.get();
-    if context.eb.kinks.get().iter().chain(&ties).any(|b| *b) {
-        context.eb.left.set(true);
-        context.eb.affine.borrow_mut().clear();
-        let other = run()?;
-        let v = context.eb.interpolate(&other.value, 0, root)?;
-        let b = context.eb.interpolate(&other.cash, 0, root)?;
-        for j in 0..risk.parameters.len() {
-            unavailable[j] = (context.eb.kinks.get()[j]
-                && (price.val - v.val).abs() > 1e-10 * (1.0 + price.val.abs()))
-                || (price.d[j] - v.d[j]).abs()
-                    > 1e-10 * (1.0 + price.val.abs() + price.d[j].abs().max(v.d[j].abs()))
-                || (cash.d[j] - b.d[j]).abs()
-                    > 1e-10 * (1.0 + cash.val.abs() + cash.d[j].abs().max(b.d[j].abs()));
+    let output = (|| {
+        let result = run()?;
+        let root = context.eb.seed(input_spot, EbTwoNameRiskParameter::Spot);
+        let price = context.eb.interpolate(&result.value, 0, root)?;
+        let cash = context.eb.interpolate(&result.cash, 0, root)?;
+        let mut unavailable = [false; 32];
+        let ties = context.eb.exercise_ties.get();
+        if context.eb.kinks.get().iter().chain(&ties).any(|b| *b) {
+            context.eb.left.set(true);
+            context.eb.affine.borrow_mut().clear();
+            let other = run()?;
+            let v = context.eb.interpolate(&other.value, 0, root)?;
+            let b = context.eb.interpolate(&other.cash, 0, root)?;
+            for j in 0..risk.parameters.len() {
+                unavailable[j] = (context.eb.kinks.get()[j]
+                    && (price.val - v.val).abs() > 1e-10 * (1.0 + price.val.abs()))
+                    || (price.d[j] - v.d[j]).abs()
+                        > 1e-10 * (1.0 + price.val.abs() + price.d[j].abs().max(v.d[j].abs()))
+                    || (cash.d[j] - b.d[j]).abs()
+                        > 1e-10 * (1.0 + cash.val.abs() + cash.d[j].abs().max(b.d[j].abs()));
+            }
         }
-    }
-    let mut request = CbPricingRequest::default();
-    request.risk.include_greeks = false;
-    let mut valuation = price_with_callback(contract, market, &request, &|c, _, d| {
-        let mut p = delivery_components(c, d, &result);
-        p.0 = price.val;
-        p.1 = cash.val;
-        p.2 = price.val - cash.val;
-        p.3.capability.mode = "exact rolling-history DFA; physical-grid jump delivery".into();
-        Ok(p)
-    })?;
-    if input_spot == 0.0 {
-        valuation.parity = 0.0;
-        valuation.premium = price.val * 100.0 / contract.spec.spec.face_per_unit;
-    }
-    let sensitivities = risk
-        .parameters
-        .iter()
-        .enumerate()
-        .map(|(j, &parameter)| {
-            if !unavailable[j] {
-                match parameter {
-                    CbRollingDeliveryRiskParameter::Spot => valuation.greeks.delta = price.d[j],
-                    CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::FlatVolatility) => {
-                        valuation.greeks.vega = price.d[j]
+        let mut request = CbPricingRequest::default();
+        request.risk.include_greeks = false;
+        let mut valuation = price_with_callback(contract, market, &request, &|c, _, d| {
+            let mut p = delivery_components(c, d, &result);
+            p.0 = price.val;
+            p.1 = cash.val;
+            p.2 = price.val - cash.val;
+            p.3.capability.mode = "exact rolling-history DFA; physical-grid jump delivery".into();
+            Ok(p)
+        })?;
+        if input_spot == 0.0 {
+            valuation.parity = 0.0;
+            valuation.premium = price.val * 100.0 / contract.spec.spec.face_per_unit;
+        }
+        let sensitivities = risk
+            .parameters
+            .iter()
+            .enumerate()
+            .map(|(j, &parameter)| {
+                if !unavailable[j] {
+                    match parameter {
+                        CbRollingDeliveryRiskParameter::Spot => valuation.greeks.delta = price.d[j],
+                        CbRollingDeliveryRiskParameter::Market(
+                            JumpRiskParameter::FlatVolatility,
+                        ) => valuation.greeks.vega = price.d[j],
+                        CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::ParallelRate) => {
+                            valuation.greeks.rho = price.d[j]
+                        }
+                        CbRollingDeliveryRiskParameter::Market(
+                            JumpRiskParameter::ParallelHazard,
+                        ) => valuation.greeks.cs01 = price.d[j],
+                        _ => {}
                     }
-                    CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::ParallelRate) => {
-                        valuation.greeks.rho = price.d[j]
-                    }
-                    CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::ParallelHazard) => {
-                        valuation.greeks.cs01 = price.d[j]
-                    }
-                    _ => {}
                 }
-            }
-            CbRollingDeliverySensitivity {
-                parameter,
-                price: (!unavailable[j]).then_some(price.d[j]),
-                cash_component: (!unavailable[j]).then_some(cash.d[j]),
-                status: if unavailable[j] {
-                    if ties[j] {
-                        DeliveryDerivativeStatus::ExerciseTie
+                CbRollingDeliverySensitivity {
+                    parameter,
+                    price: (!unavailable[j]).then_some(price.d[j]),
+                    cash_component: (!unavailable[j]).then_some(cash.d[j]),
+                    status: if unavailable[j] {
+                        if ties[j] {
+                            DeliveryDerivativeStatus::ExerciseTie
+                        } else {
+                            DeliveryDerivativeStatus::InterpolationKnot
+                        }
                     } else {
-                        DeliveryDerivativeStatus::InterpolationKnot
-                    }
-                } else {
-                    DeliveryDerivativeStatus::SmoothBranch
-                },
-            }
+                        DeliveryDerivativeStatus::SmoothBranch
+                    },
+                }
+            })
+            .collect();
+        Ok(CbRollingDeliveryPideReport {
+            valuation,
+            sensitivities,
+            owner_history_states,
+            reachable_legal_states: result.states,
+            strike_layers,
+            notice_cohorts: result.rollbacks.saturating_sub(1),
+            pending_cohorts: context.eb.cohorts.get(),
+            peak_working_cells: context.eb.peak.get(),
+            transport_work: context.eb.work.get(),
+            max_transition_mass_error: context.mass_error.get(),
+            max_martingale_residual: context.eb.martingale.get(),
+            local_series_tail_bound: context.eb.tail.get(),
         })
-        .collect();
+    })();
     if let Some(work) = work {
-        work[0] += rollbacks.get() + context.eb.cohorts.get();
-        work[1] += context.eb.steps.get();
+        work[0] = work[0]
+            .checked_add(rollbacks.get())
+            .and_then(|n| n.checked_add(context.eb.cohorts.get()))
+            .ok_or_else(|| limit("rolling rollback meter overflow"))?;
+        work[1] = work[1]
+            .checked_add(context.eb.steps.get())
+            .ok_or_else(|| limit("rolling transport meter overflow"))?;
     }
-    Ok(CbRollingDeliveryPideReport {
-        valuation,
-        sensitivities,
-        owner_history_states,
-        reachable_legal_states: result.states,
-        strike_layers,
-        notice_cohorts: result.rollbacks.saturating_sub(1),
-        pending_cohorts: context.eb.cohorts.get(),
-        peak_working_cells: context.eb.peak.get(),
-        transport_work: context.eb.work.get(),
-        max_transition_mass_error: context.mass_error.get(),
-        max_martingale_residual: context.eb.martingale.get(),
-        local_series_tail_bound: context.eb.tail.get(),
-    })
+    output
 }
 
 fn rolling_anchor(

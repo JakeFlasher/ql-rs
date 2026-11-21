@@ -50,15 +50,11 @@ fn solve4m<T: Real>(mut a: [[T; 4]; 4], mut b: [[T; 4]; 4]) -> [[T; 4]; 4] {
         }
         a.swap(i, p);
         b.swap(i, p);
-        let d = if a[i][i].abs().val() < 1e-14 {
-            if a[i][i].val() < 0.0 {
-                T::from_f64(-1e-14)
-            } else {
-                T::from_f64(1e-14)
-            }
-        } else {
-            a[i][i]
-        };
+        let d = a[i][i];
+        assert!(
+            d.val().is_finite() && d.val() != 0.0,
+            "singular Padé denominator"
+        );
         for value in a[i][i..].iter_mut() {
             *value /= d;
         }
@@ -81,6 +77,76 @@ fn solve4m<T: Real>(mut a: [[T; 4]; 4], mut b: [[T; 4]; 4]) -> [[T; 4]; 4] {
     }
     b
 }
+/// Validate a finite conservative physical generator before valuation.
+pub fn try_evaluate_jlt_rating_migration_and_crcva<T: Real>(
+    s: &JarrowLandoTurnbullRatingMigrationSpec<T>,
+) -> Result<JarrowLandoTurnbullRatingMigrationReport<T>, &'static str> {
+    if s.initial_rating_index >= 3
+        || s.maturity.val() < 0.0
+        || !s.maturity.all_lanes_finite()
+        || !s.risk_free_rate.all_lanes_finite()
+        || !s.recovery_rate.all_lanes_finite()
+        || !(0.0..=1.0).contains(&s.recovery_rate.val())
+        || !s.base_coupon_rate.all_lanes_finite()
+        || !s.hy_downgrade_stepup_spread.all_lanes_finite()
+        || !s.counterparty_epe_notional.all_lanes_finite()
+        || s.risk_premium_multipliers
+            .iter()
+            .any(|x| !x.all_lanes_finite() || x.val() < 0.0)
+    {
+        return Err("invalid migration inputs");
+    }
+    for (i, row) in s.physical_generator_4x4.iter().enumerate() {
+        if row.iter().any(|x| !x.all_lanes_finite())
+            || row.iter().enumerate().any(|(j, x)| i != j && x.val() < 0.0)
+        {
+            return Err("invalid migration generator");
+        }
+        let scale = row.iter().map(|x| x.val().abs()).fold(1.0, f64::max);
+        if row.iter().map(|x| x.val() / scale).sum::<f64>().abs() > 64.0 * f64::EPSILON
+            || (i == 3 && row.iter().any(|x| x.val() != 0.0))
+        {
+            return Err("migration generator must be conservative with absorbing default");
+        }
+        if i < 3
+            && (row
+                .iter()
+                .any(|x| !(x.val() * s.risk_premium_multipliers[i].val()).is_finite())
+                || !row
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != i)
+                    .map(|(_, x)| x.val() * s.risk_premium_multipliers[i].val())
+                    .sum::<f64>()
+                    .is_finite())
+        {
+            return Err("unrepresentable risk-neutral generator");
+        }
+    }
+    let out = evaluate_jlt_rating_migration_and_crcva(s);
+    if out
+        .transition_matrix_at_maturity
+        .iter()
+        .flatten()
+        .chain(&out.cumulative_default_probabilities_by_rating)
+        .chain(&out.credit_spreads_bps_by_rating)
+        .chain(&[
+            out.max_row_sum_stochastic_error,
+            out.downgrade_probability_at_maturity,
+            out.vanilla_risky_bond_price,
+            out.stepup_rating_sensitive_bond_price,
+            out.stepup_clause_option_value,
+            out.default_only_cva,
+            out.rating_migration_adjusted_crcva,
+        ])
+        .any(|x| !x.all_lanes_finite())
+    {
+        Err("non-finite migration valuation")
+    } else {
+        Ok(out)
+    }
+}
+
 pub fn evaluate_jlt_rating_migration_and_crcva<T: Real>(
     s: &JarrowLandoTurnbullRatingMigrationSpec<T>,
 ) -> JarrowLandoTurnbullRatingMigrationReport<T> {
@@ -95,8 +161,45 @@ pub fn evaluate_jlt_rating_migration_and_crcva<T: Real>(
         }
         q[i][i] = -sm;
     }
-    let scale = s.maturity / T::from_f64(16.0);
-    let a: [[T; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| q[i][j] * scale));
+    let max_q = q
+        .iter()
+        .flatten()
+        .map(|x| x.val().abs())
+        .fold(0.0, f64::max);
+    let norm_scaled = if max_q == 0.0 {
+        0.0
+    } else {
+        q.iter()
+            .map(|row| row.iter().map(|x| x.val().abs() / max_q).sum::<f64>())
+            .fold(0.0, f64::max)
+    };
+    // Keep the established four squarings in the ordinary domain; the [6/6]
+    // Padé approximation is used only within ||A||_infinity <= 1/2.
+    let squarings = if max_q == 0.0 || s.maturity.val() == 0.0 {
+        4
+    } else {
+        (max_q.log2() + norm_scaled.log2() + s.maturity.val().abs().log2() + 1.0)
+            .ceil()
+            .max(4.0) as i32
+    };
+    let a: [[T; 4]; 4] = if squarings <= 1022
+        && s.maturity.val().abs() / 2.0_f64.powi(squarings) >= f64::MIN_POSITIVE
+    {
+        let scale = s.maturity / T::from_f64(2.0_f64.powi(squarings));
+        std::array::from_fn(|i| std::array::from_fn(|j| q[i][j] * scale))
+    } else {
+        let q_shift = squarings.min(max_q.log2().max(0.0) as i32);
+        let down = |mut x: T, mut shift: i32| {
+            while shift > 0 {
+                let part = shift.min(1022);
+                x = x / 2.0_f64.powi(part);
+                shift -= part;
+            }
+            x
+        };
+        let time = down(s.maturity, squarings - q_shift);
+        std::array::from_fn(|i| std::array::from_fn(|j| down(q[i][j], q_shift) * time))
+    };
     let id: [[T; 4]; 4] =
         std::array::from_fn(|i| std::array::from_fn(|j| if i == j { T::one() } else { T::zero() }));
     let a2 = mm4(&a, &a);
@@ -119,7 +222,7 @@ pub fn evaluate_jlt_rating_migration_and_crcva<T: Real>(
     let vm: [[T; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| v[i][j] - u[i][j]));
     let vp: [[T; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| v[i][j] + u[i][j]));
     let mut p = solve4m(vm, vp);
-    for _ in 0..4 {
+    for _ in 0..squarings {
         p = mm4(&p, &p);
     }
     let mut err = T::zero();
@@ -327,17 +430,13 @@ fn merge_knots(knots: &mut Vec<f64>) {
     knots.truncate(write);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn interval_terms_from_values<T: Real>(
-    p0: T,
-    p1: T,
-    q0: T,
-    q1: T,
-    hh: T,
+    values: [T; 5],
     a: f64,
     b: f64,
     coupon_start: f64,
 ) -> (T, T) {
+    let [p0, p1, q0, q1, hh] = values;
     let fh = (p0 / p1).ln();
     let x = fh + hh;
     let du = b - a;
@@ -447,7 +546,7 @@ impl IsdaCdsEngine {
                     return Err(CreditError::InvalidInput);
                 }
                 let hh = hazard * T::from_f64(right - left);
-                let (pr, ao) = interval_terms_from_values(p0, p1, q0, q1, hh, left, right, prev);
+                let (pr, ao) = interval_terms_from_values([p0, p1, q0, q1, hh], left, right, prev);
                 unit_protection += one_minus_rec * pr;
                 unit_aod += T::from_f64(accrual_scale) * ao;
                 left = right;
@@ -801,11 +900,7 @@ impl CalibratedCreditCurve {
                     let p1 = discount.discount_factor(b);
                     let hh = vars.get(segment).copied().unwrap_or_else(TapeVar::zero) * (b - a);
                     let (pr, ao) = interval_terms_from_values(
-                        TapeVar::from_f64(p0),
-                        TapeVar::from_f64(p1),
-                        q0,
-                        q1,
-                        hh,
+                        [TapeVar::from_f64(p0), TapeVar::from_f64(p1), q0, q1, hh],
                         a,
                         b,
                         prev,
@@ -876,11 +971,7 @@ impl CalibratedCreditCurve {
                     let p1 = discount.discount_factor(b);
                     let hh = vars.get(segment).copied().unwrap_or_else(TapeVar::zero) * (b - a);
                     let (pr, ao) = interval_terms_from_values(
-                        TapeVar::from_f64(p0),
-                        TapeVar::from_f64(p1),
-                        q0,
-                        q1,
-                        hh,
+                        [TapeVar::from_f64(p0), TapeVar::from_f64(p1), q0, q1, hh],
                         a,
                         b,
                         prev,

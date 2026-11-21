@@ -934,12 +934,15 @@ fn wave5_scheduled_default_cash_survives_pricing_unchanged() {
             .iter()
             .find(|e| matches!(e.kind, EventKind::Default))
             .unwrap();
-        let expected = if default.date <= amort.date {
+        let expected = if default.date < amort.date {
             40.0
         } else {
             20.0
         };
         assert_eq!(default.cash_amount, expected);
+        if default.date == amort.date {
+            assert_eq!(amort.cash_amount + default.cash_amount, 70.0);
+        }
         let before = c.clone();
         price_afv_pde(
             &c,
@@ -5458,6 +5461,11 @@ fn w10_f01_f02_f03_f04_f07_event_oracles() {
             &mm,
         );
     }
+}
+
+#[test]
+fn w16_willow_conditional_reset_and_delivery_event_oracles() {
+    let m = market(200.0, 0.0, 0.0, 0.0);
     for date in [valuation().add_days(1), valuation().add_days(2)] {
         let mut s = spec(2);
         s.conversion.mandatory_conversion_date = Some(s.maturity_date);
@@ -6796,8 +6804,10 @@ fn w10_independent_pending_hybrid_reference(
     (mean, se)
 }
 
-#[test]
-fn w11_repairs_persistent_reset_makewhole_credit_and_entitlements() {
+fn persistent_reset_makewhole_credit_and_entitlements(
+    reset_enabled: bool,
+    credit_law: Option<usize>,
+) {
     let inactive = || ResetRule {
         effective_date: valuation().add_days(1),
         lower_bound: 100.0,
@@ -6827,78 +6837,80 @@ fn w11_repairs_persistent_reset_makewhole_credit_and_entitlements() {
         future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
         ..Default::default()
     };
-    for reset in [false, true] {
-        let mut s = spec(2);
-        s.conversion.window_start = valuation();
-        s.make_whole = Some(MakeWholeRule {
-            effective_date: valuation().add_days(1),
-            knots: vec![MakeWholeKnot {
-                remaining_years: 0.0,
-                additional_ratio: 1.0,
-            }],
-            interpolation: InterpolationPolicy::Linear,
-            extrapolation: ExtrapolationPolicy::Clamp,
-            ratio_cap: None,
-            source_id: "mw11".into(),
-        });
-        if reset {
-            s.resets.push(inactive());
-        }
-        let c = resolve(s);
-        let m = market(200.0, 0.0, 0.0, 0.0);
-        for price in [
-            price_tf_lattice(&c, &m, &tf, &diagnostics())
-                .unwrap()
-                .total_price,
-            price_willow_tree_cb(&c, &m, &willow, &diagnostics())
-                .unwrap()
-                .total_price,
-        ] {
-            assert!((price - 400.0).abs() < 1e-9, "{price}");
-        }
-        let dilution = Some(DilutionTerms {
-            existing_shares: 100.0,
-            total_issue_units: 10.0,
-            treasury_shares: 0.0,
-            mode: DilutionMode::BlockDilution,
-        });
-        for price in [
-            price_tf_lattice(&c, &m, &TfLatticeConfig { dilution, ..tf }, &diagnostics())
-                .unwrap()
-                .total_price,
-            price_willow_tree_cb(
-                &c,
-                &m,
-                &WillowTreeConfig { dilution, ..willow },
-                &diagnostics(),
-            )
-            .unwrap()
-            .total_price,
-        ] {
-            assert!((price - 400.0 / 1.1).abs() < 1e-9);
-        }
-        if reset {
-            let mut action_spec = c.spec.spec.clone();
-            action_spec
-                .corporate_actions
-                .push(CorporateAction::BonusOrSplit {
-                    effective_date: valuation().add_days(1),
-                    factor: 2.0,
-                    source_id: "mw-split".into(),
-                });
-            let action_contract = resolve(action_spec);
+    for reset in [reset_enabled] {
+        if credit_law.is_none() {
+            let mut s = spec(2);
+            s.conversion.window_start = valuation();
+            s.make_whole = Some(MakeWholeRule {
+                effective_date: valuation().add_days(1),
+                knots: vec![MakeWholeKnot {
+                    remaining_years: 0.0,
+                    additional_ratio: 1.0,
+                }],
+                interpolation: InterpolationPolicy::Linear,
+                extrapolation: ExtrapolationPolicy::Clamp,
+                ratio_cap: None,
+                source_id: "mw11".into(),
+            });
+            if reset {
+                s.resets.push(inactive());
+            }
+            let c = resolve(s);
+            let m = market(200.0, 0.0, 0.0, 0.0);
             for price in [
-                price_tf_lattice(&action_contract, &m, &tf, &diagnostics())
+                price_tf_lattice(&c, &m, &tf, &diagnostics())
                     .unwrap()
                     .total_price,
-                price_willow_tree_cb(&action_contract, &m, &willow, &diagnostics())
+                price_willow_tree_cb(&c, &m, &willow, &diagnostics())
                     .unwrap()
                     .total_price,
             ] {
-                assert!((price - 300.0).abs() < 1e-9, "post-split MakeWhole {price}");
+                assert!((price - 400.0).abs() < 1e-9, "{price}");
+            }
+            let dilution = Some(DilutionTerms {
+                existing_shares: 100.0,
+                total_issue_units: 10.0,
+                treasury_shares: 0.0,
+                mode: DilutionMode::BlockDilution,
+            });
+            for price in [
+                price_tf_lattice(&c, &m, &TfLatticeConfig { dilution, ..tf }, &diagnostics())
+                    .unwrap()
+                    .total_price,
+                price_willow_tree_cb(
+                    &c,
+                    &m,
+                    &WillowTreeConfig { dilution, ..willow },
+                    &diagnostics(),
+                )
+                .unwrap()
+                .total_price,
+            ] {
+                assert!((price - 400.0 / 1.1).abs() < 1e-9);
+            }
+            if reset {
+                let mut action_spec = c.spec.spec.clone();
+                action_spec
+                    .corporate_actions
+                    .push(CorporateAction::BonusOrSplit {
+                        effective_date: valuation().add_days(1),
+                        factor: 2.0,
+                        source_id: "mw-split".into(),
+                    });
+                let action_contract = resolve(action_spec);
+                for price in [
+                    price_tf_lattice(&action_contract, &m, &tf, &diagnostics())
+                        .unwrap()
+                        .total_price,
+                    price_willow_tree_cb(&action_contract, &m, &willow, &diagnostics())
+                        .unwrap()
+                        .total_price,
+                ] {
+                    assert!((price - 300.0).abs() < 1e-9, "post-split MakeWhole {price}");
+                }
             }
         }
-        for law in 0..3 {
+        if let Some(law) = credit_law {
             let mut s = spec(365);
             if reset {
                 s.resets.push(inactive());
@@ -6942,6 +6954,9 @@ fn w11_repairs_persistent_reset_makewhole_credit_and_entitlements() {
                 );
             }
         }
+    }
+    if credit_law.is_some() {
+        return;
     }
     let mut s = spec(2);
     let mut reset = inactive();
@@ -6987,6 +7002,31 @@ fn w11_repairs_persistent_reset_makewhole_credit_and_entitlements() {
         resolve_conversion_delivery(&c, c.spec.spec.maturity_date, 37.0, 10.0, &w7_policy(false))
             .unwrap();
     assert_eq!((d.shares, d.fixed_cash), (500.0, 0.0));
+}
+
+#[test]
+fn w11_repairs_persistent_reset_makewhole_credit_and_entitlements() {
+    persistent_reset_makewhole_credit_and_entitlements(false, None);
+    for law in 0..3 {
+        persistent_reset_makewhole_credit_and_entitlements(false, Some(law));
+    }
+}
+#[test]
+fn w16_willow_persistent_reset_credit_and_entitlement_oracles() {
+    persistent_reset_makewhole_credit_and_entitlements(true, None);
+}
+
+#[test]
+fn w16_willow_persistent_secured_recovery() {
+    persistent_reset_makewhole_credit_and_entitlements(true, Some(0));
+}
+#[test]
+fn w16_willow_persistent_local_credit() {
+    persistent_reset_makewhole_credit_and_entitlements(true, Some(1));
+}
+#[test]
+fn w16_willow_persistent_stock_default() {
+    persistent_reset_makewhole_credit_and_entitlements(true, Some(2));
 }
 
 #[test]
@@ -11668,4 +11708,185 @@ fn w14_k2_date_events_and_no_reset_parity_with_rolling_delivery() {
         assert!((vwap.dirty_value - rolling.valuation.model_price).abs() < 1e-6);
         assert!((vwap.cash_component - rolling.valuation.bond_floor).abs() < 1e-6);
     }
+}
+
+#[test]
+fn w16_suspended_close_uses_exchange_reference_not_last_numerical_substep() {
+    let c = resolve(spec(2));
+    let m = market(200.0, 0.3, 0.1, 0.0);
+    let prices: Vec<_> = [365, 730]
+        .into_iter()
+        .map(|steps_per_year| {
+            price_lsmc_cb(
+                &c,
+                &m,
+                &LsmcConfig {
+                    num_paths: 64,
+                    steps_per_year,
+                    daily_suspension_probability: Some(1.0 - f64::EPSILON),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .total_price
+        })
+        .collect();
+    let expected = 200.0 * (-0.1_f64 * 2.0 / 365.0).exp();
+    for price in prices {
+        assert!((price - expected).abs() < 1e-9, "{price} != {expected}");
+    }
+}
+
+#[test]
+fn w16_suspended_sessions_apply_ex_actions_once_and_keep_discounts() {
+    let mut s = spec(5);
+    s.corporate_actions = vec![
+        CorporateAction::Dividend {
+            ex_date: valuation().add_days(1),
+            amount_per_share: 10.0,
+            source_id: "dividend".into(),
+        },
+        CorporateAction::BonusOrSplit {
+            effective_date: valuation().add_days(1),
+            factor: 2.0,
+            source_id: "split".into(),
+        },
+    ];
+    let c = resolve(s);
+    let mut m = market(200.0, 0.3, 0.1, 0.0);
+    // Saturday is an ex-date substep inside the session ending at Monday's close.
+    m.dividends = vec![DiscreteDividend {
+        date: valuation().add_days(3),
+        amount: 5.0,
+    }];
+    let expected = (100.0 / 45.0) * 90.0 * (-0.1_f64 * 5.0 / 365.0).exp();
+    for steps_per_year in [365, 730] {
+        let config = LsmcConfig {
+            num_paths: 16,
+            steps_per_year,
+            daily_suspension_probability: Some(1.0 - f64::EPSILON),
+            ..Default::default()
+        };
+        for jdcev in [
+            None,
+            Some(JdcevParams {
+                cev_exponent: 0.4,
+                reference_spot: 200.0,
+                ..Default::default()
+            }),
+        ] {
+            let price = price_lsmc_cb(&c, &m, &LsmcConfig { jdcev, ..config })
+                .unwrap()
+                .total_price;
+            assert!((price - expected).abs() < 1e-9, "{price} != {expected}");
+        }
+        let price = price_hybrid_amc_cb(
+            &c,
+            &m,
+            &HwHazardCbModel {
+                rate_volatility: 0.0,
+                hazard_log_volatility: 0.0,
+                ..Default::default()
+            },
+            None,
+            &config,
+        )
+        .unwrap()
+        .total_price;
+        assert!((price - expected).abs() < 1e-9, "{price} != {expected}");
+    }
+}
+
+#[test]
+fn w16_suspension_then_limited_session_is_substep_invariant() {
+    let mut s = spec(2);
+    s.corporate_actions.push(CorporateAction::BonusOrSplit {
+        effective_date: valuation().add_days(1),
+        factor: 2.0,
+        source_id: "split".into(),
+    });
+    let c = resolve(s);
+    let seed = 2;
+    let rng = ql_math::PhiloxRng::new(seed);
+    // Both antithetic paths halt on Thursday and resume on Friday.
+    assert!(rng.uniform4(0, 0xC001)[3] < 0.5);
+    assert!(rng.uniform4(0, 0xC002)[3] > 0.5);
+    let dt: f64 = 1.0 / 365.0;
+    let limit: f64 = 0.03;
+    let discount = (-0.1 * 2.0 * dt).exp();
+    // The first two bridge coordinates fix both closes on either time grid.
+    let [terminal_z, midpoint_z] = [2, 3].map(|prime| {
+        let dimension = prime - 1;
+        let digit = 1 + (rng.uniform4(1, dimension)[1] * (prime - 1) as f64) as u32;
+        let uniform = (digit as f64 / prime as f64 + rng.uniform4(0, dimension)[0]).fract();
+        ql_math::inv_norm_cdf_f64(uniform)
+    });
+    for sigma in [0.0, 0.3] {
+        let mut m = market(200.0, sigma, 0.1, 0.0);
+        m.dividends = vec![DiscreteDividend {
+            date: valuation().add_days(1),
+            amount: 10.0,
+        }];
+        for jdcev in [None, Some(JdcevParams::default())] {
+            let prices = [365, 730].map(|steps_per_year| {
+                price_lsmc_cb(
+                    &c,
+                    &m,
+                    &LsmcConfig {
+                        num_paths: 2,
+                        steps_per_year,
+                        seed,
+                        jdcev,
+                        sampling_method: LsmcSamplingMethod::HaltonBrownianBridge,
+                        daily_suspension_probability: Some(0.5),
+                        daily_stock_price_limit_pct: Some(limit),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .total_price
+            });
+            assert!((prices[0] - prices[1]).abs() < 1e-10, "{prices:?}");
+            if sigma == 0.0 {
+                let expected = 190.0 * (-0.1 * dt).exp();
+                assert!((prices[0] - expected).abs() < 1e-9);
+            } else {
+                // Infer the adjusted mean from this interior antithetic pair, then
+                // verify its clipped first moment uses only the resumed session.
+                let shock = sigma * (0.5 * dt).sqrt() * (terminal_z - midpoint_z);
+                let mean = (prices[0] / (190.0 * discount * shock.cosh())).ln();
+                for sign in [-1.0, 1.0] {
+                    assert!((1.0 - limit..1.0 + limit).contains(&(mean + sign * shock).exp()));
+                }
+                let sd = sigma * dt.sqrt();
+                let lo = ((1.0 - limit).ln() - mean) / sd;
+                let hi = ((1.0 + limit).ln() - mean) / sd;
+                let moment = (1.0 - limit) * ql_math::norm_cdf(lo)
+                    + (1.0 + limit) * ql_math::norm_cdf(-hi)
+                    + (mean + 0.5 * sd * sd).exp()
+                        * (ql_math::norm_cdf(hi - sd) - ql_math::norm_cdf(lo - sd));
+                assert!((moment - (0.1 * dt).exp()).abs() < 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn w16_ordinary_ift_exposes_lane_specific_encountered_ties() {
+    let c = resolve(spec(2));
+    let m = market(100.0, 0.0, 0.0, 0.0);
+    let (_, ties) = price_afv_pde_with_ift_diagnostics(
+        &c,
+        &m,
+        &AfvPdeConfig {
+            spot_nodes: 17,
+            time_steps: 2,
+            smoothing_width: 0.0,
+            ..Default::default()
+        },
+        &diagnostics(),
+    )
+    .unwrap();
+    assert!(ties[0]);
+    assert!(!ties[4]);
 }

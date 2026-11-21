@@ -1,4 +1,4 @@
-use ql_ad::{Dual, Real, TapeScope, TapeVar};
+use ql_ad::{Real, TapeScope, TapeVar};
 use ql_curves::{DiscountCurve, YieldTermStructure};
 use ql_math::brent_solve;
 use thiserror::Error;
@@ -169,6 +169,34 @@ impl CalibratedCapletVolCurve {
         if quotes.iter().any(|(cap, _)| cap.caplets.is_empty()) {
             return Err("empty cap/floor quote".into());
         }
+        for (i, (cap, vol)) in quotes.iter().enumerate() {
+            if !vol.is_finite()
+                || *vol < 0.0
+                || cap.caplets.len() != i + 1
+                || (i > 0 && cap.caplets[..i] != quotes[i - 1].0.caplets[..])
+                || cap.caplets.iter().any(|c| {
+                    ![
+                        c.notional,
+                        c.strike,
+                        c.fixing_time,
+                        c.start_time,
+                        c.end_time,
+                        c.pay_time,
+                        c.accrual,
+                    ]
+                    .iter()
+                    .all(|x| x.is_finite())
+                        || c.notional <= 0.0
+                        || c.fixing_time < 0.0
+                        || c.start_time < c.fixing_time
+                        || c.end_time <= c.start_time
+                        || c.pay_time < c.end_time
+                        || c.accrual <= 0.0
+                })
+            {
+                return Err("each finite nested quote must add one identifiable caplet".into());
+            }
+        }
         let m = quotes.len();
         let mut vols = vec![0.01; m];
         let mut trial = vols.clone();
@@ -205,46 +233,55 @@ impl CalibratedCapletVolCurve {
                 }
                 pv - fv
             };
-            vols[i] = brent_solve(&mut f, 1e-6, 0.10, 1e-12, 200).map_err(|e| format!("{e}"))?;
+            let mut hi = 0.10_f64.max(flat);
+            let f0 = f(0.0);
+            for _ in 0..64 {
+                if f0 * f(hi) <= 0.0 {
+                    break;
+                }
+                hi *= 2.0;
+            }
+            vols[i] = if cap.caplets[i].fixing_time == 0.0 {
+                // Legacy deterministic first caplet has no quote-volatility risk.
+                1e-6
+            } else {
+                brent_solve(&mut f, 0.0, hi, 1e-12, 200).map_err(|e| format!("{e}"))?
+            };
             trial[i] = vols[i];
         }
         let mut j = vec![vec![0.; m]; m];
         let mut s = vec![0.; m];
-        let adois = ois.to_ad_curve(
-            &ois.discounts
-                .iter()
-                .map(|&x| Dual::from_value(x))
-                .collect::<Vec<_>>(),
-        );
-        let adf = fwd.to_ad_curve(
-            &fwd.discounts
-                .iter()
-                .map(|&x| Dual::from_value(x))
-                .collect::<Vec<_>>(),
-        );
-        let mut advols: Vec<Dual<1>> = vols.iter().map(|&x| Dual::from_value(x)).collect();
-        for col in 0..m {
-            advols[col] = Dual::variable(vols[col], 0);
-            for (jrow, quote) in j.iter_mut().zip(quotes.iter()) {
-                jrow[col] = quote.0.price_bachelier(&adois, &adf, &advols).d[0];
+        for (row, (cap, flat)) in quotes.iter().enumerate() {
+            for (col, caplet) in cap.caplets.iter().enumerate() {
+                let terms = bachelier_caplet_precompute(caplet, ois, fwd);
+                let vega = |vol: f64| {
+                    let st = vol * terms.sqrt_fixing;
+                    if st == 0.0 {
+                        if terms.fwd_rate == caplet.strike {
+                            terms.weight_df * terms.sqrt_fixing / std::f64::consts::TAU.sqrt()
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        terms.weight_df
+                            * terms.sqrt_fixing
+                            * ((terms.fwd_rate - caplet.strike) / st).norm_pdf()
+                    }
+                };
+                j[row][col] = vega(vols[col]);
+                s[row] += vega(*flat);
             }
-            advols[col] = Dual::from_value(vols[col]);
-        }
-        let mut flat_advols = vec![Dual::from_value(0.0); max_caplets];
-        for row in 0..m {
-            let flat: Dual<1> = Dual::variable(quotes[row].1, 0);
-            let len = quotes[row].0.caplets.len();
-            flat_advols[..len].fill(flat);
-            s[row] = quotes[row]
-                .0
-                .price_bachelier(&adois, &adf, &flat_advols[..len])
-                .d[0];
+            if !j[row][row].is_finite()
+                || (j[row][row] <= 0.0 && cap.caplets[row].fixing_time > 0.0)
+            {
+                return Err("unidentifiable caplet volatility".into());
+            }
         }
         let mut ift = vec![vec![0.; m]; m];
         for col in 0..m {
             for row in col..m {
                 let diag = j[row][row];
-                if diag.abs() > 1e-14 {
+                if diag != 0.0 {
                     let mut rhs = if row == col { s[row] } else { 0.0 };
                     for k in col..row {
                         rhs -= j[row][k] * ift[k][col];
@@ -263,6 +300,21 @@ impl CalibratedCapletVolCurve {
             quotes: quotes.to_vec(),
         })
     }
+    /// Strict strip admission: each new pillar must have nonzero volatility sensitivity.
+    pub fn try_bootstrap_bachelier(
+        ois: &DiscountCurve<f64>,
+        fwd: &DiscountCurve<f64>,
+        quotes: &[(IborCapFloor, f64)],
+    ) -> Result<Self, String> {
+        if quotes
+            .iter()
+            .any(|(cap, _)| cap.caplets.iter().any(|c| c.fixing_time <= 0.0))
+        {
+            return Err("deterministic caplets do not identify volatility pillars".into());
+        }
+        Self::bootstrap_bachelier(ois, fwd, quotes)
+    }
+
     pub fn bootstrap_bachelier_typed(
         ois: &DiscountCurve<f64>,
         fwd: &DiscountCurve<f64>,

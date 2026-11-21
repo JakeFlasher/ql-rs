@@ -17,13 +17,13 @@ use crate::lattice::{TfLatticeConfig, WillowTreeConfig, price_tf_lattice, price_
 use crate::lsmc::{LsmcConfig, price_lsmc_cb};
 use crate::market::{ConvertibleMarketSnapshot, CurveSnapshot, EquityVolSnapshot};
 use crate::resolve::{ResolvedConvertibleBond, ResolvedEventGrid, resolve_contract};
-use crate::state::{EventStateKey, apply_corporate_action_terms};
+use crate::state::EventStateKey;
 use ql_ad::{Dual, Dual2, Real};
 use ql_credit::SurvivalProbabilityCurve;
 use ql_curves::DiscountCurve;
 use ql_math::brent_solve;
 use ql_models::{CalibratedSlvModel, HestonParams, SlvLeverageSlice};
-use ql_time::DayCounter;
+use ql_time::{Date, DayCounter};
 use ql_vol::black_scholes_price;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -1270,7 +1270,8 @@ pub fn decompose_cb_theta(
     let no_risk_request = no_risk_request(request);
     let base_model_price = price_without_risk(contract, market, &no_risk_request)?;
 
-    let mut frozen_shifted_contract = shift_contract(contract, shift_days)?;
+    let mut frozen_shifted_contract =
+        shift_contract_with_reference(contract, shift_days, Some(market.effective_spot()), false)?;
     frozen_shifted_contract.state = contract.state.clone();
     let reference_date = market.valuation_date.add_days(shift_days);
     let mut frozen_date_market = market.clone();
@@ -1301,7 +1302,8 @@ pub fn decompose_cb_theta(
         price_without_risk(&frozen_shifted_contract, &shifted_market, &no_risk_request)?;
     let curve_rolldown_pnl = roll_price - cal_price;
 
-    let shifted_contract = shift_contract(contract, shift_days)?;
+    let shifted_contract =
+        shift_contract_with_reference(contract, shift_days, Some(market.effective_spot()), false)?;
     let shifted_model_price =
         price_without_risk(&shifted_contract, &shifted_market, &no_risk_request)?;
     let discrete_event_crossing_pnl = shifted_model_price - roll_price;
@@ -1470,7 +1472,12 @@ pub fn evaluate_cb_xva_exposure_profile(
         let dt = (time - previous_time).max(0.0);
         previous_time = time;
         let shift_days = (time * 365.0).round() as i32;
-        let horizon_contract = shift_contract(contract, shift_days)?;
+        let horizon_contract = shift_contract_with_reference(
+            contract,
+            shift_days,
+            Some(market.effective_spot()),
+            false,
+        )?;
         let settled = claims_settled(&horizon_contract);
         let horizon_market = shift_market(market, shift_days, shift_days as f64 / 365.0)?;
         let exchange_cash = if settled { 0.0 } else { par };
@@ -1679,7 +1686,19 @@ pub fn simulate_cb_arbitrage_pnl_attribution(
     pricing_request.risk.include_greeks = true;
     let mut prev_date = initial_market.valuation_date;
     let mut prev_market = initial_market.clone();
+    if spec
+        .spec
+        .corporate_actions
+        .iter()
+        .any(|a| a.date() <= prev_date)
+        || spec.spec.issuer_calls.iter().any(|c| c.trigger.is_some())
+        || spec.spec.holder_puts.iter().any(|p| p.trigger.is_some())
+        || spec.spec.resets.iter().any(|r| r.trigger.is_some())
+    {
+        return Err(CbPricingError::UnsupportedClause("backtest requires supplied lifecycle history for historical actions or rolling clauses".into()));
+    }
     let initial_contract = resolve_contract(spec.clone(), calendar, prev_date, None)?;
+    let mut previous_contract = initial_contract.clone();
     let (mut prev_report, mut prev_greeks) =
         price_and_extended_cb_greeks(&initial_contract, &prev_market, &pricing_request)?;
     let mut pnl_steps = Vec::with_capacity(steps.len());
@@ -1710,7 +1729,13 @@ pub fn simulate_cb_arbitrage_pnl_attribution(
                 "arbitrage carry inputs must be finite".into(),
             ));
         }
-        let current_contract = resolve_contract(spec.clone(), calendar, step.valuation_date, None)?;
+        let current_contract = shift_contract_with_reference(
+            &previous_contract,
+            step.valuation_date - prev_date,
+            Some(prev_market.effective_spot()),
+            true,
+        )?;
+        previous_contract = current_contract.clone();
         let (current_report, current_greeks) =
             price_and_extended_cb_greeks(&current_contract, &step.market, &pricing_request)?;
         let dt_days = f64::from(step.valuation_date - prev_date);
@@ -3727,7 +3752,8 @@ pub(crate) fn rolled_price_with(
         days,
         &crate::pide::DeliveryClauseConfig::default(),
     )?;
-    let shifted = shift_contract(contract, days)?;
+    let shifted =
+        shift_contract_with_reference(contract, days, Some(market.effective_spot()), false)?;
     if claims_settled(&shifted) {
         return Ok(0.0);
     }
@@ -3748,15 +3774,87 @@ fn claims_settled(contract: &ResolvedConvertibleBond) -> bool {
             .any(|d| *d > contract.valuation_date)
 }
 
-fn shift_contract(
+/// Ex-claim lifecycle state and separately paid contractual cash.
+pub struct CbLifecycleRoll {
+    pub contract: ResolvedConvertibleBond,
+    pub paid_cash: f64,
+}
+pub fn try_roll_cb_lifecycle(
     contract: &ResolvedConvertibleBond,
     shift_days: i32,
+    cum_action_spot: Option<f64>,
+) -> Result<CbLifecycleRoll, CbPricingError> {
+    let rolled = shift_contract_with_reference(contract, shift_days, cum_action_spot, true)?;
+    Ok(CbLifecycleRoll {
+        paid_cash: lifecycle_paid_cash(contract, rolled.valuation_date),
+        contract: rolled,
+    })
+}
+/// Replay a complete supplied observation/action history rather than stale aggregate flags.
+pub fn try_roll_cb_lifecycle_with_history(
+    contract: &ResolvedConvertibleBond,
+    valuation_date: Date,
+    history: &crate::state::CbHistoricalState<'_>,
+) -> Result<CbLifecycleRoll, CbPricingError> {
+    if valuation_date < contract.valuation_date {
+        return Err(CbPricingError::InvalidRequest(
+            "backward lifecycle roll".into(),
+        ));
+    }
+    let rolled = resolve_contract(
+        contract.spec.clone(),
+        &contract.calendar,
+        valuation_date,
+        Some(history),
+    )?;
+    Ok(CbLifecycleRoll {
+        paid_cash: lifecycle_paid_cash(contract, valuation_date),
+        contract: rolled,
+    })
+}
+fn lifecycle_paid_cash(contract: &ResolvedConvertibleBond, date: Date) -> f64 {
+    contract
+        .event_book
+        .events
+        .iter()
+        .filter(|e| {
+            e.date > contract.valuation_date
+                && e.date <= date
+                && matches!(
+                    e.kind,
+                    EventKind::Coupon | EventKind::Redemption | EventKind::Default
+                )
+        })
+        .map(|e| e.cash_amount)
+        .sum()
+}
+fn shift_contract_with_reference(
+    contract: &ResolvedConvertibleBond,
+    shift_days: i32,
+    mut cum_action_spot: Option<f64>,
+    require_observation_history: bool,
 ) -> Result<ResolvedConvertibleBond, CbPricingError> {
+    if shift_days < 0 {
+        return Err(CbPricingError::InvalidRequest(
+            "backward lifecycle roll requires history".into(),
+        ));
+    }
+    let target = contract.valuation_date.add_days(shift_days);
+    let clauses = &contract.spec.spec;
+    if require_observation_history
+        && shift_days > 0
+        && (clauses.issuer_calls.iter().any(|c| c.trigger.is_some())
+            || clauses.holder_puts.iter().any(|p| p.trigger.is_some())
+            || clauses.resets.iter().any(|r| r.trigger.is_some()))
+        && contract.future_exchange_dates.iter().any(|d| *d <= target)
+    {
+        return Err(CbPricingError::UnsupportedClause("rolling lifecycle horizon requires observations/elections; use supplied historical replay".into()));
+    }
     let valuation_date = contract.valuation_date.add_days(shift_days);
     let event_indices = contract
         .event_indices
         .iter()
-        .filter(|index| index.date >= valuation_date)
+        .filter(|index| index.date > valuation_date)
         .copied()
         .collect::<Vec<_>>();
     let event_dates = event_indices
@@ -3807,12 +3905,16 @@ fn shift_contract(
                     shifted_state.conversion_ratio *= (1.0 - fraction).max(0.0);
                 }
                 _ => {
-                    apply_corporate_action_terms(
+                    crate::state::try_apply_corporate_action_to_terms(
                         &contract.spec,
                         &mut shifted_state.conversion_price,
                         &mut shifted_state.conversion_ratio,
                         action,
-                    );
+                        cum_action_spot,
+                    )
+                    .map_err(|e| CbPricingError::InvalidRequest(e.to_string()))?;
+                    cum_action_spot = cum_action_spot
+                        .map(|spot| crate::resolve::corporate_action_spot(spot, action));
                 }
             },
             EventKind::Dividend => {
@@ -3823,29 +3925,31 @@ fn shift_contract(
                     .iter()
                     .find(|action| action.source_id() == event.source_id)
                 {
-                    apply_corporate_action_terms(
+                    crate::state::try_apply_corporate_action_to_terms(
                         &contract.spec,
                         &mut shifted_state.conversion_price,
                         &mut shifted_state.conversion_ratio,
                         action,
-                    );
+                        cum_action_spot,
+                    )
+                    .map_err(|e| CbPricingError::InvalidRequest(e.to_string()))?;
+                    cum_action_spot = cum_action_spot
+                        .map(|spot| crate::resolve::corporate_action_spot(spot, action));
                 }
             }
             EventKind::Redemption => {
-                if let Some(CorporateAction::PartialRedemption { fraction, .. }) =
-                    contract.spec.spec.corporate_actions.iter().find(|action| {
-                        action.source_id() == event.source_id
-                            || (action.date() == event.date
-                                && matches!(action, CorporateAction::PartialRedemption { .. }))
-                    })
+                if let Some(CorporateAction::PartialRedemption { fraction, .. }) = contract
+                    .spec
+                    .spec
+                    .corporate_actions
+                    .iter()
+                    .find(|action| action.source_id() == event.source_id)
                 {
                     shifted_state.outstanding_principal *= (1.0 - fraction).max(0.0);
                     shifted_state.conversion_ratio *= (1.0 - fraction).max(0.0);
                 }
             }
-            EventKind::Reset { price, trigger, .. }
-                if trigger.is_none() || shifted_state.reset_active =>
-            {
+            EventKind::Reset { price, trigger, .. } if trigger.is_none() => {
                 let new_price = shifted_state.conversion_price.min(*price).max(1e-12);
                 shifted_state.conversion_ratio *= shifted_state.conversion_price / new_price;
                 shifted_state.conversion_price = new_price;
@@ -3858,9 +3962,6 @@ fn shift_contract(
             .iter()
             .any(|window| valuation_date >= window.start_date && valuation_date <= window.end_date)
     });
-    if shifted_state.in_call_waiver {
-        shifted_state.soft_call_active = false;
-    }
     Ok(ResolvedConvertibleBond {
         spec: contract.spec.clone(),
         calendar: contract.calendar.clone(),

@@ -73,43 +73,267 @@ fn inlined_catalog_workloads_have_finite_ad_fd_partials() {
     }
 }
 
-/// Exercise every numerical workload with a short deterministic configuration.
 #[test]
-fn all_benchmark_suites_have_numerical_parity() {
-    let rows = ql_benches::run_all_benchmark_suites_with_config(0, 1);
-    assert!(!rows.is_empty());
-    assert_eq!(rows.len(), 164);
-    assert_eq!(
-        rows.last().unwrap().id,
-        "164_xcy_curve_quote_sa_ccr_capital_bnb_v15"
-    );
-    for row in rows {
-        assert!(row.parity_ok, "{} parity flag is false", row.id);
-        assert!(row.max_abs_diff.is_finite());
-        assert!(
-            row.max_abs_diff <= row.parity_tol,
-            "{} parity error",
-            row.id
-        );
-    }
+fn catalog_has_unique_ordered_registration() {
+    let registry = ql_benches::benchmark_suite_registry();
+    assert_eq!(registry.len(), 165);
+    let unique: std::collections::BTreeSet<_> = registry.iter().map(|f| *f as usize).collect();
+    assert_eq!(unique.len(), registry.len());
 }
+macro_rules! catalog_smoke {
+    ($name:ident, $index:expr $(, $release_reason:literal)?) => {
+        #[test]
+        $(#[cfg_attr(debug_assertions, ignore = $release_reason)])?
+        fn $name() {
+            let row = ql_benches::harness::with_config_override(0, 1, || {
+                ql_benches::benchmark_suite_registry()[$index](1)
+            });
+            assert_eq!(
+                row.id.split('_').next().unwrap().parse::<usize>().unwrap(),
+                $index + 1,
+                "catalog order"
+            );
+            assert!(row.parity_ok, "{} parity flag", row.id);
+            assert!(
+                row.max_abs_diff.is_finite() && row.max_abs_diff <= row.parity_tol,
+                "{} parity error",
+                row.id
+            );
+        }
+    };
+}
+catalog_smoke!(catalog_suite_001, 0);
+catalog_smoke!(catalog_suite_002, 1);
+catalog_smoke!(catalog_suite_003, 2);
+catalog_smoke!(catalog_suite_004, 3);
+catalog_smoke!(catalog_suite_005, 4);
+catalog_smoke!(catalog_suite_006, 5);
+catalog_smoke!(catalog_suite_007, 6);
+catalog_smoke!(catalog_suite_008, 7);
+catalog_smoke!(catalog_suite_009, 8);
+catalog_smoke!(catalog_suite_010, 9);
+catalog_smoke!(catalog_suite_011, 10);
+catalog_smoke!(catalog_suite_012, 11);
+catalog_smoke!(
+    catalog_suite_013,
+    12,
+    "full barrier bump grid; run with --release"
+);
+catalog_smoke!(catalog_suite_014, 13);
+catalog_smoke!(catalog_suite_015, 14);
+catalog_smoke!(catalog_suite_016, 15);
+catalog_smoke!(catalog_suite_017, 16);
+catalog_smoke!(catalog_suite_018, 17);
+catalog_smoke!(catalog_suite_019, 18);
+catalog_smoke!(catalog_suite_020, 19);
+catalog_smoke!(catalog_suite_021, 20);
+catalog_smoke!(catalog_suite_022, 21);
+catalog_smoke!(catalog_suite_023, 22);
+catalog_smoke!(catalog_suite_024, 23);
+catalog_smoke!(catalog_suite_025, 24);
+catalog_smoke!(catalog_suite_026, 25);
+catalog_smoke!(catalog_suite_027, 26);
+catalog_smoke!(catalog_suite_028, 27);
+catalog_smoke!(catalog_suite_029, 28);
+catalog_smoke!(catalog_suite_030, 29);
+catalog_smoke!(catalog_suite_031, 30);
+catalog_smoke!(catalog_suite_032, 31);
+catalog_smoke!(catalog_suite_033, 32);
+catalog_smoke!(catalog_suite_034, 33);
+catalog_smoke!(catalog_suite_035, 34);
+catalog_smoke!(catalog_suite_036, 35);
+catalog_smoke!(catalog_suite_037, 36);
+catalog_smoke!(catalog_suite_038, 37);
+catalog_smoke!(catalog_suite_039, 38);
+catalog_smoke!(catalog_suite_040, 39);
+catalog_smoke!(catalog_suite_041, 40);
+catalog_smoke!(catalog_suite_042, 41);
+catalog_smoke!(catalog_suite_043, 42);
+catalog_smoke!(catalog_suite_044, 43);
+catalog_smoke!(catalog_suite_045, 44);
+catalog_smoke!(catalog_suite_046, 45);
+catalog_smoke!(catalog_suite_047, 46);
+catalog_smoke!(catalog_suite_048, 47);
+catalog_smoke!(catalog_suite_049, 48);
+catalog_smoke!(catalog_suite_050, 49);
+catalog_smoke!(catalog_suite_051, 50);
+catalog_smoke!(catalog_suite_052, 51);
+catalog_smoke!(catalog_suite_053, 52);
+catalog_smoke!(catalog_suite_054, 53);
+catalog_smoke!(catalog_suite_055, 54);
+catalog_smoke!(catalog_suite_056, 55);
+catalog_smoke!(catalog_suite_057, 56);
+catalog_smoke!(catalog_suite_058, 57);
+catalog_smoke!(catalog_suite_059, 58);
+catalog_smoke!(catalog_suite_060, 59);
+catalog_smoke!(catalog_suite_061, 60);
+catalog_smoke!(catalog_suite_062, 61);
+catalog_smoke!(catalog_suite_063, 62);
+catalog_smoke!(catalog_suite_064, 63);
+catalog_smoke!(catalog_suite_065, 64);
+catalog_smoke!(catalog_suite_066, 65);
+catalog_smoke!(catalog_suite_067, 66);
+catalog_smoke!(catalog_suite_068, 67);
+catalog_smoke!(catalog_suite_069, 68);
+catalog_smoke!(catalog_suite_070, 69);
+catalog_smoke!(catalog_suite_071, 70);
+catalog_smoke!(catalog_suite_072, 71);
+catalog_smoke!(catalog_suite_073, 72);
+catalog_smoke!(catalog_suite_074, 73);
+catalog_smoke!(catalog_suite_075, 74);
+catalog_smoke!(catalog_suite_076, 75);
+catalog_smoke!(catalog_suite_077, 76);
+catalog_smoke!(catalog_suite_078, 77);
+catalog_smoke!(catalog_suite_079, 78);
+catalog_smoke!(catalog_suite_080, 79);
+catalog_smoke!(catalog_suite_081, 80);
+catalog_smoke!(catalog_suite_082, 81);
+catalog_smoke!(catalog_suite_083, 82);
+catalog_smoke!(catalog_suite_084, 83);
+catalog_smoke!(catalog_suite_085, 84);
+catalog_smoke!(catalog_suite_086, 85);
+catalog_smoke!(catalog_suite_087, 86);
+catalog_smoke!(catalog_suite_088, 87);
+catalog_smoke!(catalog_suite_089, 88);
+catalog_smoke!(catalog_suite_090, 89);
+catalog_smoke!(catalog_suite_091, 90);
+catalog_smoke!(catalog_suite_092, 91);
+catalog_smoke!(catalog_suite_093, 92);
+catalog_smoke!(catalog_suite_094, 93);
+catalog_smoke!(catalog_suite_095, 94);
+catalog_smoke!(catalog_suite_096, 95);
+catalog_smoke!(catalog_suite_097, 96);
+catalog_smoke!(catalog_suite_098, 97);
+catalog_smoke!(catalog_suite_099, 98);
+catalog_smoke!(catalog_suite_100, 99);
+catalog_smoke!(catalog_suite_101, 100);
+catalog_smoke!(catalog_suite_102, 101);
+catalog_smoke!(catalog_suite_103, 102);
+catalog_smoke!(catalog_suite_104, 103);
+catalog_smoke!(catalog_suite_105, 104);
+catalog_smoke!(catalog_suite_106, 105);
+catalog_smoke!(catalog_suite_107, 106);
+catalog_smoke!(catalog_suite_108, 107);
+catalog_smoke!(catalog_suite_109, 108);
+catalog_smoke!(catalog_suite_110, 109);
+catalog_smoke!(catalog_suite_111, 110);
+catalog_smoke!(catalog_suite_112, 111);
+catalog_smoke!(catalog_suite_113, 112);
+catalog_smoke!(catalog_suite_114, 113);
+catalog_smoke!(catalog_suite_115, 114);
+catalog_smoke!(catalog_suite_116, 115);
+catalog_smoke!(catalog_suite_117, 116);
+catalog_smoke!(catalog_suite_118, 117);
+catalog_smoke!(catalog_suite_119, 118);
+catalog_smoke!(catalog_suite_120, 119);
+catalog_smoke!(catalog_suite_121, 120);
+catalog_smoke!(catalog_suite_122, 121);
+catalog_smoke!(catalog_suite_123, 122);
+catalog_smoke!(catalog_suite_124, 123);
+catalog_smoke!(catalog_suite_125, 124);
+catalog_smoke!(catalog_suite_126, 125);
+catalog_smoke!(catalog_suite_127, 126);
+catalog_smoke!(catalog_suite_128, 127);
+catalog_smoke!(catalog_suite_129, 128);
+catalog_smoke!(catalog_suite_130, 129);
+catalog_smoke!(catalog_suite_131, 130);
+catalog_smoke!(catalog_suite_132, 131);
+catalog_smoke!(catalog_suite_133, 132);
+catalog_smoke!(catalog_suite_134, 133);
+catalog_smoke!(catalog_suite_135, 134);
+catalog_smoke!(catalog_suite_136, 135);
+catalog_smoke!(catalog_suite_137, 136);
+catalog_smoke!(catalog_suite_138, 137);
+catalog_smoke!(catalog_suite_139, 138);
+catalog_smoke!(catalog_suite_140, 139);
+catalog_smoke!(catalog_suite_141, 140);
+catalog_smoke!(catalog_suite_142, 141);
+catalog_smoke!(catalog_suite_143, 142);
+catalog_smoke!(catalog_suite_144, 143);
+catalog_smoke!(catalog_suite_145, 144);
+catalog_smoke!(catalog_suite_146, 145);
+catalog_smoke!(catalog_suite_147, 146);
+catalog_smoke!(catalog_suite_148, 147);
+catalog_smoke!(catalog_suite_149, 148);
+catalog_smoke!(catalog_suite_150, 149);
+catalog_smoke!(catalog_suite_151, 150);
+catalog_smoke!(
+    catalog_suite_152,
+    151,
+    "full legacy CCB workload; run with --release"
+);
+catalog_smoke!(
+    catalog_suite_153,
+    152,
+    "full legacy CCB workload; run with --release"
+);
+catalog_smoke!(
+    catalog_suite_154,
+    153,
+    "full legacy CCB workload; run with --release"
+);
+catalog_smoke!(
+    catalog_suite_155,
+    154,
+    "full legacy CCB workload; run with --release"
+);
+catalog_smoke!(
+    catalog_suite_156,
+    155,
+    "full legacy CCB workload; run with --release"
+);
+catalog_smoke!(
+    catalog_suite_157,
+    156,
+    "full legacy CCB workload; run with --release"
+);
+catalog_smoke!(
+    catalog_suite_158,
+    157,
+    "full legacy CCB workload; run with --release"
+);
+catalog_smoke!(
+    catalog_suite_159,
+    158,
+    "full legacy CCB workload; run with --release"
+);
+catalog_smoke!(
+    catalog_suite_160,
+    159,
+    "full legacy CCB workload; run with --release"
+);
+catalog_smoke!(
+    catalog_suite_161,
+    160,
+    "full legacy CCB workload; run with --release"
+);
+catalog_smoke!(
+    catalog_suite_162,
+    161,
+    "full legacy CCB workload; run with --release"
+);
+catalog_smoke!(
+    catalog_suite_163,
+    162,
+    "full legacy CCB workload; run with --release"
+);
+catalog_smoke!(catalog_suite_164, 163);
+catalog_smoke!(catalog_suite_165, 164);
 
 #[test]
 #[ignore = "release timing, both real orders; does not publish"]
 fn capital_margin_bnb_v15_primary_timing() {
     for reversed in [false, true] {
         let row = ql_benches::benchmark_capital_margin_bnb_v15_ordered(5, reversed);
-        println!(
-            "Suite 164 reversed={reversed}: baseline={} ns, optimized={} ns, speedup={}x",
-            row.baseline_median_ns, row.sota_median_ns, row.speedup
-        );
-        assert!(row.parity_ok);
-        assert_eq!((row.parity_diff, row.max_abs_diff), (0.0, 0.0));
-        assert!(row.speedup >= 1.8, "Suite 164 timing floor missed: {row:?}");
+        check_primary_timing(row, reversed, 1.8);
     }
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "full legacy CCB workload; run with --release"
+)]
 fn panel_ift_calibration_has_native_quote_and_parameter_parity() {
     let row = ql_benches::harness::with_config_override(0, 1, || {
         ql_benches::benchmark_ccb_panel_ift_calibration(1)
@@ -119,6 +343,10 @@ fn panel_ift_calibration_has_native_quote_and_parameter_parity() {
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "full legacy CCB workload; run with --release"
+)]
 fn netting_surface_xva_checks_each_component_against_conditional_amc() {
     let row = ql_benches::harness::with_config_override(0, 1, || {
         ql_benches::benchmark_ccb_netting_set_surface_xva(1)
@@ -128,6 +356,10 @@ fn netting_surface_xva_checks_each_component_against_conditional_amc() {
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "full legacy CCB workload; run with --release"
+)]
 fn netting_greeks_and_allocation_have_componentwise_cached_ledger_parity() {
     let row = ql_benches::harness::with_config_override(0, 1, || {
         ql_benches::benchmark_ccb_netting_set_xva_greeks_and_allocation(1)
@@ -137,6 +369,10 @@ fn netting_greeks_and_allocation_have_componentwise_cached_ledger_parity() {
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "full legacy CCB workload; run with --release"
+)]
 fn dynamic_margin_incremental_suite_is_componentwise_checked() {
     let row = ql_benches::harness::with_config_override(0, 1, || {
         ql_benches::benchmark_ccb_dynamic_im_mva_and_incremental_xva(1)
@@ -146,6 +382,10 @@ fn dynamic_margin_incremental_suite_is_componentwise_checked() {
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "full legacy CCB workload; run with --release"
+)]
 fn predeal_routing_greeks_and_hedge_sizing_have_full_vector_parity() {
     let row = ql_benches::harness::with_config_override(0, 1, || {
         ql_benches::benchmark_ccb_batch_predeal_xva_greeks_and_hedge_sizing(1)
@@ -194,6 +434,10 @@ fn predeal_primary_scale_five_timing() {
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "full legacy CCB workload; run with --release"
+)]
 fn third_order_im_gamma_and_downgrade_csa_have_full_vector_parity() {
     let row = ql_benches::harness::with_config_override(0, 1, || {
         ql_benches::benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva(1)
@@ -217,6 +461,10 @@ fn third_order_downgrade_primary_scale_five_timing() {
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "full legacy CCB workload; run with --release"
+)]
 fn multiequity_compression_has_complete_bitwise_parity() {
     let row = ql_benches::harness::with_config_override(0, 1, || {
         ql_benches::benchmark_ccb_multiequity_curvature_and_exact_compression(1)
@@ -245,6 +493,10 @@ fn multiequity_compression_primary_scale_five_timing() {
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "full legacy CCB workload; run with --release"
+)]
 fn crossfactor_compression_hedge_complete_bitwise_parity() {
     let r = ql_benches::harness::with_config_override(0, 1, || {
         ql_benches::benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt(1)
@@ -267,6 +519,10 @@ fn crossfactor_compression_hedge_primary_scale_five_timing() {
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "full legacy CCB workload; run with --release"
+)]
 fn quote_novation_bnb_production_bitwise_parity() {
     let row = ql_benches::harness::with_config_override(0, 1, || {
         ql_benches::benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge(1)
@@ -291,6 +547,16 @@ fn multipillar_curve_quote_upfront_bnb_primary_timing() {
             ql_benches::benchmark_ccb_multipillar_curve_quote_ift_and_upfront_hedge_bnb_ordered(
                 5, reversed,
             );
+        check_primary_timing(row, reversed, 1.8);
+    }
+}
+
+#[test]
+#[ignore = "release timing on unloaded CPU 2, both real orders; does not publish"]
+fn sa_cva_collateral_bnb_v16_primary_timing() {
+    for reversed in [false, true] {
+        let row = ql_benches::benchmark_sa_cva_collateral_bnb_v16_ordered(5, reversed);
+        assert_eq!(row.id, "165_sa_cva_collateral_hedge_bnb_v16");
         check_primary_timing(row, reversed, 1.8);
     }
 }

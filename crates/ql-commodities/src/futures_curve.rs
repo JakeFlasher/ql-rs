@@ -1288,6 +1288,7 @@ pub struct SzymanowskaDeRoonNijmanCommodityPremiaAnalytics<T: Real> {
 /// the spot risk premium $\pi_{s,t}$ (spanned by a single cross-sectional basis
 /// factor) and the spreading term premium $\pi_{y,t}^{(n)}$ along the curve:
 /// $$r_{\text{fut},t+1}^{(n)} = r_{\text{fut},t+1}^{(1)} + \left(r_{\text{fut},t+1}^{(n)} - r_{\text{fut},t+1}^{(1)}\right).$$
+#[inline]
 pub fn evaluate_szymanowska_de_roon_nijman_commodity_premia<T: Real>(
     spec: &SzymanowskaDeRoonNijmanCommodityPremiaSpec<T>,
 ) -> SzymanowskaDeRoonNijmanCommodityPremiaAnalytics<T> {
@@ -1361,6 +1362,7 @@ pub struct BoonsPradoCommodityBasisMomentumAnalytics<T: Real> {
 /// when speculator spreading positions $q_{\text{sp}}$ require intermediary
 /// market-clearing compensation:
 /// $$\mathbb{E}_t\left[r_{t+1}^{(1)}\right] = \gamma_{\text{int}}\left(0.65\,\text{BM}_t + 0.35\,q_{\text{sp}}\left(b_t^{(2)} - b_t^{(1)}\right)\right) - 0.40\,b_t^{(1)}.$$
+#[inline]
 pub fn evaluate_boons_prado_commodity_basis_momentum<T: Real>(
     spec: &BoonsPradoCommodityBasisMomentumSpec<T>,
 ) -> BoonsPradoCommodityBasisMomentumAnalytics<T> {
@@ -1428,6 +1430,7 @@ pub struct HamiltonWuAffineCommodityRiskPremiumAnalytics<T: Real> {
 /// arbitrageurs in the opposite direction, compressing (or reversing) the
 /// traditional long futures risk premium:
 /// $$\lambda_t^{\text{HW}} = \gamma_{\text{arb}}\sigma_F\left(0.85\,H_t - 0.65\,I_t\right), \qquad \pi_t^{\text{HW}}(\tau) = \sigma_F e^{-\kappa_F\tau}\lambda_t^{\text{HW}} - \frac{1}{2}\sigma_F^2 e^{-2\kappa_F\tau}.$$
+#[inline]
 pub fn evaluate_hamilton_wu_affine_commodity_index_risk_premium<T: Real>(
     spec: &HamiltonWuAffineCommodityRiskPremiumSpec<T>,
 ) -> HamiltonWuAffineCommodityRiskPremiumAnalytics<T> {
@@ -1498,6 +1501,7 @@ pub struct HendersonPearsonWangClnHedgingAnalytics<T: Real> {
 /// Evaluates the Henderson, Pearson & Wang (2015, *RFS* 28(5)) identification
 /// of non-informational financial investor flow impact on commodity futures
 /// prices via Commodity-Linked Note (CLN) pricing-date hedging trades.
+#[inline]
 pub fn evaluate_henderson_pearson_wang_commodity_linked_note_hedging<T: Real>(
     spec: &HendersonPearsonWangClnHedgingSpec<T>,
 ) -> HendersonPearsonWangClnHedgingAnalytics<T> {
@@ -1771,6 +1775,7 @@ pub struct HirshleiferResidualRiskCommodityFuturesEquilibriumReport<T: Real> {
 }
 
 /// Evaluates Hirshleifer (1988) commodity futures equilibrium with fixed participation costs and residual risk.
+#[inline]
 pub fn evaluate_hirshleifer_residual_risk_commodity_futures_equilibrium<T: Real>(
     cfg: &HirshleiferResidualRiskCommodityFuturesEquilibriumConfig<T>,
 ) -> HirshleiferResidualRiskCommodityFuturesEquilibriumReport<T> {
@@ -1866,6 +1871,7 @@ pub struct ReadyOilDemandSupplyFuturesReport<T: Real> {
 /// Evaluates the Ready (2018) orthogonal structural decomposition of crude oil
 /// futures price changes into global demand shocks, VIX risk-aversion shocks,
 /// and physical oil supply shocks.
+#[inline]
 pub fn evaluate_ready_oil_demand_supply_futures_decomposition<T: Real>(
     cfg: &ReadyOilDemandSupplyFuturesConfig<T>,
 ) -> ReadyOilDemandSupplyFuturesReport<T> {
@@ -1942,6 +1948,7 @@ pub struct GemanOhanaScarcityVolatilityReport<T: Real> {
 ///
 /// Reference: Geman, H. & Ohana, S. (2009), *"Forward Curves, Scarcity and Price Volatility in Oil
 /// and Natural Gas Markets"*, *Energy Economics* 31(4), 576–585.
+#[inline]
 pub fn evaluate_geman_ohana_scarcity_inventory_volatility<T: Real>(
     cfg: &GemanOhanaScarcityVolatilityConfig<T>,
 ) -> GemanOhanaScarcityVolatilityReport<T> {
@@ -2694,6 +2701,7 @@ pub struct MiltersenSchwartzFuturesOptionMetrics<S: Real> {
 }
 
 /// Evaluates the Miltersen & Schwartz (1998) stochastic convenience-yield and interest-rate futures option.
+#[inline]
 pub fn evaluate_miltersen_schwartz_convenience_futures_option<S: Real>(
     spec: &MiltersenSchwartzFuturesOptionSpec<S>,
 ) -> MiltersenSchwartzFuturesOptionMetrics<S> {
@@ -2775,6 +2783,7 @@ pub struct KaldorWorkingStorageCurveMetrics<S: Real> {
 }
 
 /// Evaluates the Kaldor (1939) & Working (1949) storage supply curve and convenience yield.
+#[inline]
 pub fn evaluate_kaldor_working_storage_curve_convenience_yield<S: Real>(
     spec: &KaldorWorkingStorageCurveSpec<S>,
 ) -> KaldorWorkingStorageCurveMetrics<S> {
@@ -2833,6 +2842,7 @@ pub struct BrennanSupplyOfStorageMetrics<S> {
 
 /// Evaluates the Brennan (1958) supply-of-storage equilibrium convenience
 /// yield, net marginal storage cost, and futures price.
+#[inline]
 pub fn evaluate_brennan_supply_of_storage_convenience_yield<S: Real>(
     spec: &BrennanSupplyOfStorageSpec<S>,
 ) -> BrennanSupplyOfStorageMetrics<S> {
@@ -2898,6 +2908,7 @@ pub struct TelserStorageFuturesEquilibriumMetrics<S> {
 
 /// Evaluates the Telser (1958) commercial storage and futures hedging
 /// equilibrium.
+#[inline]
 pub fn evaluate_telser_futures_trading_storage_equilibrium<S: Real>(
     spec: &TelserStorageFuturesEquilibriumSpec<S>,
 ) -> TelserStorageFuturesEquilibriumMetrics<S> {
@@ -2959,6 +2970,7 @@ pub struct ChambersBaileyStorageMetrics<S> {
 
 /// Evaluates the Chambers & Bailey (1996) periodic-harvest storage equilibrium
 /// spot price, optimal carry-out inventory, and expected next-period price.
+#[inline]
 pub fn evaluate_chambers_bailey_periodic_storage_equilibrium<S: Real>(
     spec: &ChambersBaileyStorageSpec<S>,
 ) -> ChambersBaileyStorageMetrics<S> {
@@ -3023,6 +3035,7 @@ pub struct ConsidineLarsonInventoryUncertaintyMetrics<S: Real> {
 /// Evaluates the Considine & Larson (2001) structural crude oil convenience yield model,
 /// decomposing the marginal convenience yield into convex stockout-avoidance benefits and a
 /// real-option price-volatility component $\propto \sigma_P^2 / I_t$ arising from irreversible inventory draws.
+#[inline]
 pub fn evaluate_considine_larson_inventory_uncertainty_convenience_yield<S: Real>(
     spec: &ConsidineLarsonInventoryUncertaintySpec<S>,
 ) -> ConsidineLarsonInventoryUncertaintyMetrics<S> {
@@ -3080,6 +3093,7 @@ pub struct PindyckCashAndStorageMetrics<S: Real> {
 /// Evaluates the Pindyck (2001) dual cash-market and storage-market commodity equilibrium,
 /// showing how a volatility shock $\sigma_P$ shifts the storage demand curve outward,
 /// simultaneously raising marginal convenience yield $\psi_t$ and spot price $P_t^*$.
+#[inline]
 pub fn evaluate_pindyck_cash_and_storage_market_equilibrium<S: Real>(
     spec: &PindyckCashAndStorageSpec<S>,
 ) -> PindyckCashAndStorageMetrics<S> {
@@ -3138,6 +3152,7 @@ pub struct FrechetteFacklerBackwardationMetrics<S: Real> {
 /// Evaluates the Frechette & Fackler (1999) model of commodity futures backwardation,
 /// testing the theory of storage (convex convenience yield in inverse stock-to-use) against
 /// asymmetric commercial hedging pressure across delivery horizons.
+#[inline]
 pub fn evaluate_frechette_fackler_hedging_carry_backwardation<S: Real>(
     spec: &FrechetteFacklerBackwardationSpec<S>,
 ) -> FrechetteFacklerBackwardationMetrics<S> {
@@ -3197,6 +3212,7 @@ pub struct CarterRausserSchmitzCommodityMetrics<S: Real> {
 /// backwardation theory and the Dusak (1973) CAPM commodity pricing framework, showing that
 /// commodity futures expected returns depend jointly on systematic market beta (modulated by
 /// hedger net position) and Residual net hedging pressure.
+#[inline]
 pub fn evaluate_carter_rausser_schmitz_systematic_hedging_backwardation<S: Real>(
     spec: &CarterRausserSchmitzCommoditySpec<S>,
 ) -> CarterRausserSchmitzCommodityMetrics<S> {
@@ -3259,6 +3275,7 @@ pub struct HeinkelHoweHughesConvenienceMetrics<S> {
 /// Evaluates the Heinkel, Howe & Hughes (1990) real-option convenience yield model, where the
 /// convenience yield of holding physical inventory equals the option profit from being able to
 /// meet high-price demand surges before new production can be delivered.
+#[inline]
 pub fn evaluate_heinkel_howe_hughes_commodity_convenience_yield<S: Real>(
     spec: &HeinkelHoweHughesConvenienceSpec<S>,
 ) -> HeinkelHoweHughesConvenienceMetrics<S> {
@@ -3319,6 +3336,7 @@ pub struct KolbBackwardationTestMetrics<S> {
 /// Evaluates the Kolb (1992) cross-commodity empirical test of Keynes's normal backwardation
 /// hypothesis, showing that normal backwardation is not universal across commodities but depends
 /// on storage difficulty $\psi_{\text{perish}}$ and net commercial hedging imbalance $\Delta H_{\text{net}}$.
+#[inline]
 pub fn evaluate_kolb_is_normal_backwardation_normal_commodity_futures<S: Real>(
     spec: &KolbBackwardationTestSpec<S>,
 ) -> KolbBackwardationTestMetrics<S> {
@@ -3376,6 +3394,7 @@ pub struct WrightWilliamsStorageEquilibriumMetrics<S> {
 /// storers accumulate carry-out inventory $I_t^*$ when available supply $A_t$ is abundant and
 /// draw down stocks during harvest shortfalls, buffering spot price volatility and generating
 /// skewness in commodity prices.
+#[inline]
 pub fn evaluate_wright_williams_welfare_effects_commodity_storage<S: Real>(
     spec: &WrightWilliamsStorageEquilibriumSpec<S>,
 ) -> WrightWilliamsStorageEquilibriumMetrics<S> {
@@ -3438,6 +3457,7 @@ pub struct WorkingSupplyOfStorageMetrics<S: Real> {
 
 /// Evaluates Working's (1949) supply-of-storage curve linking inter-delivery calendar spreads
 /// and inverse carrying charges to current commercial inventory ratios.
+#[inline]
 pub fn evaluate_working_supply_of_storage_negative_cost_carry_curve<S: Real>(
     spec: &WorkingSupplyOfStorageSpec<S>,
 ) -> WorkingSupplyOfStorageMetrics<S> {
@@ -3501,6 +3521,7 @@ pub struct HirshleiferProducerQuantityFuturesMetrics<S: Real> {
 
 /// Evaluates Hirshleifer's (1988) commodity futures pricing equilibrium with non-marketable
 /// producer output quantity risk and costly speculator participation.
+#[inline]
 pub fn evaluate_hirshleifer_producer_quantity_risk_futures_premium<S: Real>(
     spec: &HirshleiferProducerQuantityFuturesSpec<S>,
 ) -> HirshleiferProducerQuantityFuturesMetrics<S> {
@@ -3559,6 +3580,7 @@ pub struct RollOrangeJuiceWeatherFuturesMetrics<S: Real> {
 
 /// Evaluates the Roll (1984) orange juice futures weather information efficiency and unexplained
 /// return volatility decomposition (*American Economic Review* 74(5), 861-880).
+#[inline]
 pub fn evaluate_roll_orange_juice_weather_surprise_futures_efficiency<S: Real>(
     spec: &RollOrangeJuiceWeatherFuturesSpec<S>,
 ) -> RollOrangeJuiceWeatherFuturesMetrics<S> {
@@ -3623,6 +3645,7 @@ pub struct DusakCommodityFuturesCapmMetrics<S: Real> {
 
 /// Evaluates the Dusak (1973) CAPM systematic beta vs idiosyncratic harvest variance decomposition
 /// for commodity futures (*Journal of Political Economy* 81(6), 1387-1406).
+#[inline]
 pub fn evaluate_dusak_commodity_futures_systematic_capm_risk_premium<S: Real>(
     spec: &DusakCommodityFuturesCapmSpec<S>,
 ) -> DusakCommodityFuturesCapmMetrics<S> {

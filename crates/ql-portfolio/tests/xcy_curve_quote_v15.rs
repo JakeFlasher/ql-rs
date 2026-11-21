@@ -373,3 +373,166 @@ fn exact_ift_mixed_hessians_match_high_accuracy_primal_fd_and_quote_units() {
         }
     }
 }
+
+fn scheduled_spec(recovery: f64) -> ql_portfolio::XcyScheduledCurveSpecV16 {
+    use ql_portfolio::*;
+    let coupon = |year: i32| ConvertibleCurveCouponV14 {
+        accrual_start: Date::from_days((year - 1) * 365),
+        accrual_end: Date::from_days(year * 365),
+        payment_date: Date::from_days(year * 365),
+        accrual_fraction: 1.0,
+    };
+    XcyScheduledCurveSpecV16 {
+        currency: XcyCurrencyV15::Cnh,
+        calibration: ConvertibleCurveQuoteSpecV14 {
+            as_of: Date::EPOCH,
+            currency: ccb::Currency::Other("CNH".into()),
+            curves: vec![
+                ConvertibleCurveBlockV14 {
+                    id: "ois".into(),
+                    role: ConvertibleCurveRoleV14::Discount,
+                    pillar_dates: vec![Date::from_days(365), Date::from_days(730)],
+                },
+                ConvertibleCurveBlockV14 {
+                    id: "credit".into(),
+                    role: ConvertibleCurveRoleV14::Credit {
+                        issuer_id: "issuer".into(),
+                        recovery,
+                        discount_curve: 0,
+                    },
+                    pillar_dates: vec![Date::from_days(365), Date::from_days(730)],
+                },
+            ],
+            quote_ids: vec!["ois1".into(), "ois2".into(), "cds1".into(), "cds2".into()],
+            quote_units: vec![1.0; 4],
+            slots: vec![
+                ConvertibleCurveQuoteSlotV14::Pillar {
+                    curve: 0,
+                    pillar: 0,
+                    helper: ConvertibleCurveHelperV14::Deposit {
+                        curve: 0,
+                        start: Date::EPOCH,
+                        end: Date::from_days(365),
+                        accrual: 1.0,
+                    },
+                },
+                ConvertibleCurveQuoteSlotV14::Pillar {
+                    curve: 0,
+                    pillar: 1,
+                    helper: ConvertibleCurveHelperV14::Deposit {
+                        curve: 0,
+                        start: Date::EPOCH,
+                        end: Date::from_days(730),
+                        accrual: 2.0,
+                    },
+                },
+                ConvertibleCurveQuoteSlotV14::Pillar {
+                    curve: 1,
+                    pillar: 0,
+                    helper: ConvertibleCurveHelperV14::ParCds {
+                        credit_curve: 0,
+                        step_in: Date::EPOCH,
+                        cash_settlement: Date::EPOCH,
+                        coupons: vec![coupon(1)],
+                        accrued_rebate: 0.0,
+                    },
+                },
+                ConvertibleCurveQuoteSlotV14::Pillar {
+                    curve: 1,
+                    pillar: 1,
+                    helper: ConvertibleCurveHelperV14::ParCds {
+                        credit_curve: 0,
+                        step_in: Date::EPOCH,
+                        cash_settlement: Date::EPOCH,
+                        coupons: vec![coupon(1), coupon(2)],
+                        accrued_rebate: 0.0,
+                    },
+                },
+            ],
+        },
+    }
+}
+fn scheduled_config() -> ql_portfolio::ConvertibleCurveBootstrapConfigV14 {
+    ql_portfolio::ConvertibleCurveBootstrapConfigV14 {
+        coordinate_brackets: vec![[0.5, 1.2], [0.5, 1.2], [1e-8, 1.0], [1e-8, 1.0]],
+        root_coordinate_tolerance: 1e-10,
+        residual_tolerance: 1e-10,
+        max_iterations: 100,
+        max_scaled_condition: 1e10,
+    }
+}
+#[test]
+fn scheduled_cds_recovery_and_discount_binding_preserve_mixed_risk() {
+    use ql_portfolio::*;
+    let quotes = [0.02, 0.04, 0.01, 0.015];
+    let spec = scheduled_spec(0.4);
+    let config = scheduled_config();
+    let a = try_bootstrap_xcy_scheduled_curve_v16(&spec, quotes, &config).unwrap();
+    let b = try_bootstrap_xcy_scheduled_curve_v16(&scheduled_spec(0.2), quotes, &config).unwrap();
+    assert!(a.pillar_jets[3].val > b.pillar_jets[3].val);
+    assert!(a.pillar_jets[3].d2[0][3].abs() > 1e-8);
+    assert!(a.max_scaled_solve_residual < 1e-10 && a.scaled_condition.is_finite());
+    let discount = xcy_scheduled_discount_v16(&spec, &a.curves, 0, Date::from_days(500)).unwrap();
+    assert!(discount.val > 0.0 && discount.val < 1.0);
+    assert!(xcy_scheduled_discount_v16(&spec, &a.curves, 1, Date::from_days(500)).is_err());
+    let mut rescaled = spec.clone();
+    rescaled.calibration.quote_units = vec![1e4; 4];
+    let c =
+        try_bootstrap_xcy_scheduled_curve_v16(&rescaled, quotes.map(|x| x * 1e4), &config).unwrap();
+    assert!((a.scaled_condition - c.scaled_condition).abs() < 1e-10);
+}
+fn scheduled_mixed_oracle(i: usize, j: usize) {
+    use ql_portfolio::*;
+    let quotes = [0.02, 0.04, 0.01, 0.015];
+    let spec = scheduled_spec(0.4);
+    let config = scheduled_config();
+    let base = try_bootstrap_xcy_scheduled_curve_v16(&spec, quotes, &config).unwrap();
+    let h = 1e-5;
+    let mut fd = 0.0;
+    for si in [-1.0, 1.0] {
+        for sj in [-1.0, 1.0] {
+            let mut q = quotes;
+            q[i] += si * h;
+            q[j] += sj * h;
+            fd += si
+                * sj
+                * try_bootstrap_xcy_scheduled_curve_v16(&spec, q, &config)
+                    .unwrap()
+                    .pillar_jets[3]
+                    .val;
+        }
+    }
+    assert!((fd / (4.0 * h * h) - base.pillar_jets[3].d2[i][j]).abs() < 2e-6);
+}
+#[test]
+fn scheduled_ois_cds_mixed_rebootstrap_oracle_one() {
+    scheduled_mixed_oracle(0, 3);
+}
+#[test]
+fn scheduled_ois_cds_mixed_rebootstrap_oracle_two() {
+    scheduled_mixed_oracle(1, 2);
+}
+#[test]
+fn explicit_parity_distinguishes_standalone_and_missing_discount_legs() {
+    use ql_portfolio::*;
+    assert_eq!(
+        check_xcy_parity_v16(7.0, None, None, None, 0.0, 1.0, 1e-12).unwrap(),
+        XcyParityCheckV16::NotApplicable
+    );
+    assert!(check_xcy_parity_v16(7.0, Some(7.0), None, Some(0.98), 0.0, 1.0, 1e-12).is_err());
+    let forward = cross_currency_forward_v15(7.0, 0.97, 0.98, 1e-15, 1.0).unwrap();
+    assert!(matches!(
+        check_xcy_parity_v16(
+            forward,
+            Some(7.0),
+            Some(0.97),
+            Some(0.98),
+            1e-15,
+            1.0,
+            1e-12
+        )
+        .unwrap(),
+        XcyParityCheckV16::Checked { .. }
+    ));
+    assert!(check_xcy_parity_v16(6.0, Some(7.0), Some(0.97), Some(0.98), 0.0, 1.0, 1e-12).is_err());
+}

@@ -924,3 +924,1745 @@ fn w14_newton_halley_accept_scale_invariant_ulp_straddle() {
         assert!((halley * halley - 2.0).abs() <= 4.0 * f64::EPSILON);
     }
 }
+
+mod w16_math_repairs {
+    use ql_ad::{Dual2, Real};
+    use ql_math::*;
+    #[test]
+    fn clayton_independence_retains_all_mixed_jets() {
+        let u = Dual2::<3>::variable(0.2, 0);
+        let v = Dual2::variable(0.7, 1);
+        let t = Dual2::variable(0.0, 2);
+        let got = ClaytonCopula { theta: t }.try_cdf(u, v).unwrap();
+        let a = u.ln();
+        let b = v.ln();
+        let ab = a * b;
+        let expected = u * v * (Dual2::one() + t * ab + t * t * (ab * ab + ab * (a + b)) * 0.5);
+        for i in 0..3 {
+            assert!((got.d1[i] - expected.d1[i]).abs() < 2e-14);
+            for j in 0..3 {
+                assert!((got.d2[i][j] - expected.d2[i][j]).abs() < 2e-13);
+            }
+        }
+        let conditional = ClaytonCopula { theta: t }
+            .try_conditional_cdf_v_given_u(u, v)
+            .unwrap();
+        assert!((conditional.val - 0.7).abs() < 1e-15);
+        assert!((conditional.d1[2] - 0.7 * 0.7_f64.ln() * (1.0 + 0.2_f64.ln())).abs() < 2e-14);
+        assert_eq!(
+            ClaytonCopula { theta: t }.lower_tail_dependence().d2,
+            [[0.0; 3]; 3]
+        );
+        assert!(ClaytonCopula { theta: -0.1 }.try_cdf(0.2, 0.7).is_err());
+        let tiny = ClaytonCopula { theta: 0.0 }.try_cdf(1e-20, 0.7).unwrap();
+        assert!((tiny / 7e-21 - 1.0).abs() < 1e-14);
+    }
+    #[test]
+    fn checked_quantile_tail_compositions_and_endpoints() {
+        for p in [1e-300, 1e-100, 0.2, 0.5, 0.999, 1.0_f64.next_down()] {
+            let probability = Dual2::<1> {
+                val: p,
+                d1: [p.min(1.0 - p)],
+                d2: [[0.0]],
+            };
+            let q = try_inv_norm_cdf(probability).unwrap();
+            let back = q.norm_cdf();
+            assert!((back.val - p).abs() <= 3e-13 * p.min(1.0 - p).max(1e-300));
+            assert!((back.d1[0] - probability.d1[0]).abs() <= 3e-13 * probability.d1[0]);
+            assert!(back.d2[0][0].abs() <= 3e-12 * probability.d1[0]);
+        }
+        assert!(try_inv_norm_cdf_f64(1e-320).unwrap().is_finite());
+        for p in [0.0, 1.0, f64::NAN, f64::INFINITY] {
+            assert!(try_inv_norm_cdf_f64(p).is_err());
+        }
+        assert!(
+            try_inv_norm_cdf(Dual2::<1> {
+                val: 0.3,
+                d1: [0.0],
+                d2: [[f64::NAN]]
+            })
+            .is_err()
+        );
+    }
+}
+
+mod w16_clayton_scaled {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_math::ClaytonCopula;
+
+    fn close(got: f64, expected: f64, scale: f64) {
+        assert!(
+            (got - expected).abs() <= (5e-13 * scale).max(8.0 * f64::from_bits(1)),
+            "{got:e} vs {expected:e} (scale {scale:e})"
+        );
+    }
+
+    #[test]
+    fn asymmetric_tails_and_near_one_keep_full_jets() {
+        // 190-digit defining-formula differences at binary64 inputs, with relative
+        // steps of 1e-55. Hessians are packed as tt, tu, tv, uu, uv, vv.
+        for (inputs, expected) in [
+            (
+                [1.0, 1e-20, 0.5],
+                [
+                    (
+                        1e-20,
+                        [4.5665407498761016e-39, 1.0, 4e-40],
+                        [
+                            -2.0853685360000627e-37,
+                            9.033081499752204e-19,
+                            -1.8143421871728384e-38,
+                            -2.0,
+                            8e-20,
+                            -1.6e-39,
+                        ],
+                    ),
+                    (
+                        1.0,
+                        [9.033081499752204e-19, -2.0, 8e-20],
+                        [
+                            -4.079406257002604e-17,
+                            88.33081499752204,
+                            -3.588684374345677e-18,
+                            6.0,
+                            8.0,
+                            -3.2e-19,
+                        ],
+                    ),
+                ],
+            ),
+            (
+                [1.0, 0.5, 1e-20],
+                [
+                    (
+                        1e-20,
+                        [4.5665407498761016e-39, 4e-40, 1.0],
+                        [
+                            -2.0853685360000627e-37,
+                            -1.8143421871728384e-38,
+                            9.033081499752204e-19,
+                            -1.6e-39,
+                            8e-20,
+                            -2.0,
+                        ],
+                    ),
+                    (
+                        4e-40,
+                        [-1.8143421871728384e-38, -1.6e-39, 8e-20],
+                        [
+                            8.2295939303878e-37,
+                            7.177368748691354e-38,
+                            -3.588684374345677e-18,
+                            9.599999999999999e-39,
+                            -3.2e-19,
+                            8.0,
+                        ],
+                    ),
+                ],
+            ),
+            (
+                [1.0, 1.0 - 1e-12, 1.0 - 2e-12],
+                [
+                    (
+                        0.9999999999970001,
+                        [1.9999115140892555e-24, 0.9999999999960001, 0.999999999998],
+                        [
+                            -5.99960181781042e-36,
+                            -1.9999557565477576e-12,
+                            -9.999778782723787e-13,
+                            -3.999911513103515e-12,
+                            1.9999999999940001,
+                            -1.9999557565557572e-12,
+                        ],
+                    ),
+                    (
+                        0.9999999999960001,
+                        [
+                            -1.9999557565477576e-12,
+                            -3.999911513103515e-12,
+                            1.9999999999940001,
+                        ],
+                        [
+                            7.999646056327025e-24,
+                            -5.999867269639273e-12,
+                            0.9999999999910002,
+                            2.3998938169083066e-23,
+                            1.9999999999840004,
+                            1.9999999999920002,
+                        ],
+                    ),
+                ],
+            ),
+            (
+                [0.005, 1e-10, 1.0 - 1e-12],
+                [
+                    (
+                        9.999999999991087e-11,
+                        [
+                            2.0521357264864397e-21,
+                            0.9999999999991043,
+                            8.91250938133843e-11,
+                        ],
+                        [
+                            -4.725217132604121e-20,
+                            1.9732732829059042e-11,
+                            -2.0521811242620976e-9,
+                            -4.478436891201138e-5,
+                            0.8957071928245082,
+                            -9.740731692661897e-12,
+                        ],
+                    ),
+                    (
+                        0.9999999999991043,
+                        [
+                            1.9732732829059042e-11,
+                            -4.478436891201138e-5,
+                            0.8957071928245082,
+                        ],
+                        [
+                            -4.338416072970173e-10,
+                            -0.007970237140950192,
+                            -19.733169360700852,
+                            445604.47067451524,
+                            44785359.6411851,
+                            -0.0939028541317577,
+                        ],
+                    ),
+                ],
+            ),
+        ] {
+            check_full_jet(
+                inputs,
+                [1.0; 3],
+                [0.0; 3],
+                expected.map(|(value, g, h)| {
+                    [value, g[0], g[1], g[2], h[0], h[1], h[2], h[3], h[4], h[5]]
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn independence_subnormal_unit_seeds_and_clamping() {
+        for tiny in [1e-160, 1e-310, f64::from_bits(1)] {
+            let u = Dual2::<1>::variable(tiny, 0);
+            let v = Dual2::from_value(0.5);
+            let copula = ClaytonCopula {
+                theta: Dual2::from_value(0.0),
+            };
+            let c = copula.try_cdf(u, v).unwrap();
+            close(c.val, tiny * 0.5, tiny);
+            assert_eq!(c.d1, [0.5]);
+            assert_eq!(c.d2, [[0.0]]);
+            let q = copula.try_conditional_cdf_v_given_u(u, v).unwrap();
+            assert_eq!(q, Dual2::from_value(0.5));
+            let reversed = copula.try_conditional_cdf_v_given_u(v, u).unwrap();
+            close(reversed.val, tiny, tiny);
+            assert_eq!(reversed.d1, [1.0]);
+            assert_eq!(reversed.d2, [[0.0]]);
+
+            let clamped = copula.cdf(u, v);
+            assert_eq!(clamped, copula.cdf(Dual2::from_value(1e-14), v));
+            assert_eq!(copula.conditional_cdf_v_given_u(u, v), q);
+            let scalar = ClaytonCopula { theta: 0.0 };
+            assert_eq!(
+                c.val.to_bits(),
+                scalar.try_cdf(tiny, 0.5).unwrap().to_bits()
+            );
+            let first = ClaytonCopula {
+                theta: Dual::<1>::from_value(0.0),
+            }
+            .try_cdf(Dual::variable(tiny, 0), Dual::from_value(0.5))
+            .unwrap();
+            assert_eq!(first.val.to_bits(), c.val.to_bits());
+            assert_eq!(first.d, [0.5]);
+        }
+    }
+
+    #[test]
+    fn independence_subnormal_full_jet_matches_decimal_reference() {
+        let u0 = 1e-310_f64;
+        let copula = ClaytonCopula {
+            theta: Dual2::<3>::variable(0.0, 0),
+        };
+        let u = Dual2::variable(u0, 1);
+        let v = Dual2::variable(0.5, 2);
+        let c = copula.try_cdf(u, v).unwrap();
+        // 150-digit complete-function references at the binary64 input.
+        let g = [2.473847066072675e-308, 0.5, u0];
+        let theta_v = u0 * u0.ln() * (1.0 + 0.5_f64.ln());
+        let h = [
+            [-5.435663256283639e-306, 247.03813301698828, theta_v],
+            [247.03813301698828, 0.0, 1.0],
+            [theta_v, 1.0, 0.0],
+        ];
+        close(c.val, 5e-311, u0);
+        for i in 0..3 {
+            close(c.d1[i], g[i], g[i].abs());
+            for j in 0..3 {
+                close(c.d2[i][j], h[i][j], h[i][j].abs());
+            }
+        }
+        assert_eq!(c.d2[1][1], 0.0);
+        assert_eq!(c.d2[2][2], 0.0);
+        // Unlike the CDF jet, the conditional theta/u partial really overflows.
+        assert!(copula.try_conditional_cdf_v_given_u(u, v).is_err());
+        let q = copula
+            .try_conditional_cdf_v_given_u(Dual2::variable(1e-160, 1), v)
+            .unwrap();
+        assert_eq!(q.d1[1], 0.0);
+        assert_eq!(q.d2[1][1], 0.0);
+        close(q.d2[0][1], 0.5 * 0.5_f64.ln() / 1e-160, 1e160);
+
+        let guard = TapeScope::guard_with_hessian();
+        let roots = TapeScope::with_active(|t| [t.input(0.0), t.input(u0), t.input(0.5)]);
+        let rc = ClaytonCopula { theta: roots[0] }
+            .try_cdf(roots[1], roots[2])
+            .unwrap();
+        let rq = ClaytonCopula {
+            theta: TapeVar::from_f64(0.0),
+        }
+        .try_conditional_cdf_v_given_u(roots[1], roots[2])
+        .unwrap();
+        let tape = guard.stop().unwrap();
+        assert_eq!(rc.val.to_bits(), c.val.to_bits());
+        let (_, gradient, hessian) = tape.value_grad_and_hessian(&rc, &roots);
+        for i in 0..3 {
+            close(gradient[i], g[i], g[i].abs());
+            for j in 0..3 {
+                close(hessian[i][j], h[i][j], h[i][j].abs());
+            }
+        }
+        let (value, gradient, hessian) = tape.value_grad_and_hessian(&rq, &roots);
+        assert_eq!(value, 0.5);
+        assert_eq!(gradient, [0.0, 0.0, 1.0]);
+        assert_eq!(hessian, [[0.0; 3]; 3]);
+    }
+
+    #[test]
+    fn small_positive_theta_tiny_probabilities_keep_complete_jets() {
+        // 150-digit decimal references, including the conditional log-u jet.
+        for (tiny, cv, cu, cuu, qu, quu) in [
+            (
+                1e-160,
+                5.0127609643657085e-161,
+                0.5012726346446299,
+                -3.461802651657879e154,
+                -3.461802651657879e-6,
+                -1.0710482776236489e-11,
+            ),
+            (
+                1e-310,
+                5.024711167493e-311,
+                0.5024676586689717,
+                -3.4580911295351423e304,
+                -3.4580911295351316e-6,
+                -1.0781342036318335e-11,
+            ),
+        ] {
+            let copula = ClaytonCopula {
+                theta: Dual2::<1>::from_value(1e-5),
+            };
+            let v = Dual2::from_value(0.5);
+            let c = copula.try_cdf(Dual2::variable(tiny, 0), v).unwrap();
+            close(c.val, cv, cv);
+            close(c.d1[0], cu, cu);
+            close(c.d2[0][0], cuu, cuu.abs());
+            let log_u = Dual2 {
+                val: tiny,
+                d1: [tiny],
+                d2: [[tiny]],
+            };
+            let q = copula.try_conditional_cdf_v_given_u(log_u, v).unwrap();
+            close(q.val, cu, cu);
+            close(q.d1[0], qu, qu.abs());
+            // The log-u curvature cancels two order-1e-6 contributions.
+            close(q.d2[0][0], quu, qu.abs());
+        }
+    }
+
+    #[test]
+    fn positive_theta_scaled_dual_and_tape_jets_agree() {
+        for tiny in [1e-160, 1e-310] {
+            let t = Dual2::<3>::variable(1.0, 0);
+            let u = Dual2::variable(0.0, 1).exp() * tiny;
+            let v = Dual2::variable(0.0, 2).exp() * tiny;
+            let copula = ClaytonCopula { theta: t };
+            let c = copula.try_cdf(u, v).unwrap();
+            let q = copula.try_conditional_cdf_v_given_u(u, v).unwrap();
+            let l = std::f64::consts::LN_2;
+            // At theta=1 and u=v=tiny, omitted corrections are O(tiny).
+            let expected = [
+                Dual2 {
+                    val: tiny * 0.5,
+                    d1: [tiny * (0.5 * l), tiny * 0.25, tiny * 0.25],
+                    d2: [
+                        [
+                            tiny * (0.5 * (l * l - 2.0 * l)),
+                            tiny * (0.25 * l),
+                            tiny * (0.25 * l),
+                        ],
+                        [tiny * (0.25 * l), 0.0, tiny * 0.25],
+                        [tiny * (0.25 * l), tiny * 0.25, 0.0],
+                    ],
+                },
+                Dual2 {
+                    val: 0.25,
+                    d1: [0.25 * l, -0.25, 0.25],
+                    d2: [
+                        [
+                            0.25 * (l * l - 2.0 * l),
+                            -0.25 * (0.5 + l),
+                            0.25 * (0.5 + l),
+                        ],
+                        [-0.25 * (0.5 + l), 0.125, -0.125],
+                        [0.25 * (0.5 + l), -0.125, 0.125],
+                    ],
+                },
+            ];
+            let guard = TapeScope::guard_with_hessian();
+            let roots = TapeScope::with_active(|t| [t.input(1.0), t.input(0.0), t.input(0.0)]);
+            let reverse_copula = ClaytonCopula { theta: roots[0] };
+            let ru = roots[1].exp() * tiny;
+            let rv = roots[2].exp() * tiny;
+            let rc = reverse_copula.try_cdf(ru, rv).unwrap();
+            let rq = reverse_copula
+                .try_conditional_cdf_v_given_u(ru, rv)
+                .unwrap();
+            let tape = guard.stop().unwrap();
+            let scalar = ClaytonCopula { theta: 1.0 };
+            for (got, reverse, want, primal, scale) in [
+                (
+                    c,
+                    rc,
+                    expected[0],
+                    scalar.try_cdf(tiny, tiny).unwrap(),
+                    tiny,
+                ),
+                (
+                    q,
+                    rq,
+                    expected[1],
+                    scalar.try_conditional_cdf_v_given_u(tiny, tiny).unwrap(),
+                    1.0,
+                ),
+            ] {
+                assert!(got.all_lanes_finite());
+                assert_eq!(got.val.to_bits(), primal.to_bits());
+                assert_eq!(reverse.val.to_bits(), primal.to_bits());
+                close(got.val, want.val, scale);
+                let (_, gradient, hessian) = tape.value_grad_and_hessian(&reverse, &roots);
+                for i in 0..3 {
+                    close(got.d1[i], want.d1[i], scale);
+                    close(gradient[i], want.d1[i], scale);
+                    for j in 0..3 {
+                        close(got.d2[i][j], want.d2[i][j], scale);
+                        close(hessian[i][j], want.d2[i][j], scale);
+                    }
+                }
+            }
+        }
+    }
+    // Packed references: value, theta/u/v gradient, tt/tu/tv/uu/uv/vv Hessian.
+    fn check_full_jet(
+        inputs: [f64; 3],
+        slopes: [f64; 3],
+        curves: [f64; 3],
+        expected: [[f64; 10]; 2],
+    ) {
+        let forward_inputs = core::array::from_fn(|i| {
+            let mut x = Dual2::<3>::from_value(inputs[i]);
+            x.d1[i] = slopes[i];
+            x.d2[i][i] = curves[i];
+            x
+        });
+        let [theta, u, v] = forward_inputs;
+        let copula = ClaytonCopula { theta };
+        let forward = [
+            copula.try_cdf(u, v),
+            copula.try_conditional_cdf_v_given_u(u, v),
+        ];
+        let guard = TapeScope::guard_with_hessian();
+        let roots = TapeScope::with_active(|t| [t.input(0.0), t.input(0.0), t.input(0.0)]);
+        let [theta, u, v] = core::array::from_fn(|i| {
+            inputs[i] + roots[i] * slopes[i] + roots[i] * (roots[i] * 0.5) * curves[i]
+        });
+        let copula = ClaytonCopula { theta };
+        let reverse = [
+            copula.try_cdf(u, v).unwrap(),
+            copula.try_conditional_cdf_v_given_u(u, v).unwrap(),
+        ];
+        let tape = guard.stop().unwrap();
+        let scalar = ClaytonCopula { theta: inputs[0] };
+        let primals = [
+            scalar.try_cdf(inputs[1], inputs[2]).unwrap(),
+            scalar
+                .try_conditional_cdf_v_given_u(inputs[1], inputs[2])
+                .unwrap(),
+        ];
+        for (k, ((got, reverse), want)) in
+            forward.into_iter().zip(reverse).zip(expected).enumerate()
+        {
+            let (value, gradient, hessian) = tape.value_grad_and_hessian(&reverse, &roots);
+            assert_eq!(value.to_bits(), primals[k].to_bits());
+            let mut actual = [0.0; 10];
+            actual[0] = value;
+            actual[1..4].copy_from_slice(&gradient);
+            for (n, (i, j)) in [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)]
+                .into_iter()
+                .enumerate()
+            {
+                actual[n + 4] = hessian[i][j];
+                assert_eq!(hessian[i][j], hessian[j][i]);
+            }
+            for (n, (&actual, &want)) in actual.iter().zip(&want).enumerate() {
+                if want.is_infinite() {
+                    assert_eq!(actual, want, "{inputs:?}, output {k}, entry {n}");
+                } else {
+                    assert!(
+                        actual.is_finite(),
+                        "{inputs:?}, output {k}, entry {n}: {actual}"
+                    );
+                    close(actual, want, want.abs());
+                }
+            }
+            if want.iter().any(|x| x.is_infinite()) {
+                assert_eq!(
+                    got.unwrap_err(),
+                    ql_math::solvers::MathError::NonFiniteEvaluation
+                );
+                continue;
+            }
+            let got = got.unwrap();
+            assert_eq!(got.val.to_bits(), value.to_bits());
+            for i in 0..3 {
+                close(got.d1[i], want[i + 1], want[i + 1].abs());
+            }
+            for (n, (i, j)) in [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)]
+                .into_iter()
+                .enumerate()
+            {
+                close(got.d2[i][j], want[n + 4], want[n + 4].abs());
+                assert_eq!(got.d2[i][j], got.d2[j][i]);
+            }
+        }
+    }
+
+    #[test]
+    fn full_range_tails_match_independent_oracle() {
+        // 150-digit defining-CDF Taylor coefficients, differentiated once more
+        // in u for Q; exact rational accumulation retains cancelling tiny terms.
+        for (inputs, expected) in [
+            (
+                [0.5, 1e-310, 0.5],
+                [
+                    [
+                        1e-310,
+                        0.0,
+                        1.0,
+                        0.0,
+                        -0.0,
+                        8.85714715672796e-153,
+                        -0.0,
+                        -6.213203435596435e+154,
+                        4.242640687119279e-155,
+                        -0.0,
+                    ],
+                    [
+                        1.0,
+                        8.85714715672796e-153,
+                        -6.213203435596435e+154,
+                        4.242640687119279e-155,
+                        -6.313087450415425e-150,
+                        4.4161471714928006e+157,
+                        -3.0226335707830166e-152,
+                        f64::INFINITY,
+                        2.121320343559646e+155,
+                        -1.2727922061357837e-154,
+                    ],
+                ],
+            ),
+            (
+                [0.5, 0.5, 1e-310],
+                [
+                    [
+                        1e-310,
+                        0.0,
+                        0.0,
+                        1.0,
+                        -0.0,
+                        -0.0,
+                        8.85714715672796e-153,
+                        -0.0,
+                        4.242640687119279e-155,
+                        -6.213203435596435e+154,
+                    ],
+                    [
+                        0.0,
+                        -0.0,
+                        -0.0,
+                        4.242640687119279e-155,
+                        0.0,
+                        0.0,
+                        -3.0226335707830166e-152,
+                        0.0,
+                        -1.2727922061357837e-154,
+                        2.121320343559646e+155,
+                    ],
+                ],
+            ),
+            (
+                [0.5, 1e-200, 0.999999999999],
+                [
+                    [
+                        1e-200,
+                        4.60506831170557e-310,
+                        1.0,
+                        1.0000000000015e-300,
+                        -2.1207123293505e-307,
+                        6.897602688775554e-110,
+                        -4.605170185994989e-298,
+                        -7.499834087104714e+87,
+                        1.50000000000225e-100,
+                        -1.5000000000037498e-300,
+                    ],
+                    [
+                        1.0,
+                        6.897602688775554e-110,
+                        -7.499834087104714e+87,
+                        1.50000000000225e-100,
+                        -3.171858357402339e-107,
+                        3.433801676213568e+90,
+                        -6.897755278992469e-98,
+                        3.7499170435523566e+287,
+                        7.50000000001125e+99,
+                        -2.250000000005625e-100,
+                    ],
+                ],
+            ),
+            (
+                [1.0, 1e-310, 0.5],
+                [
+                    [
+                        1e-310,
+                        0.0,
+                        1.0,
+                        0.0,
+                        -0.0,
+                        1.4258301689340642e-307,
+                        -0.0,
+                        -2.0,
+                        8e-310,
+                        -0.0,
+                    ],
+                    [
+                        1.0,
+                        1.4258301689340642e-307,
+                        -2.0,
+                        8e-310,
+                        -1.0164954135092185e-304,
+                        1423.8301689340685,
+                        -5.700865853180736e-307,
+                        6.0,
+                        8.0,
+                        -3.19999999999999e-309,
+                    ],
+                ],
+            ),
+            (
+                [1.0, 0.5, 1e-310],
+                [
+                    [
+                        1e-310,
+                        0.0,
+                        0.0,
+                        1.0,
+                        -0.0,
+                        -0.0,
+                        1.4258301689340642e-307,
+                        -0.0,
+                        8e-310,
+                        -2.0,
+                    ],
+                    [
+                        0.0,
+                        -0.0,
+                        -0.0,
+                        8e-310,
+                        0.0,
+                        0.0,
+                        -5.700865853180736e-307,
+                        0.0,
+                        -3.19999999999999e-309,
+                        8.0,
+                    ],
+                ],
+            ),
+            (
+                [1.0, 1e-200, 0.999999999999],
+                [
+                    [
+                        1e-200,
+                        0.0,
+                        1.0,
+                        0.0,
+                        -0.0,
+                        9.200136844630641e-210,
+                        -0.0,
+                        -1.999955756561757e-12,
+                        2.000000000004e-200,
+                        -0.0,
+                    ],
+                    [
+                        1.0,
+                        9.200136844630641e-210,
+                        -1.999955756561757e-12,
+                        2.000000000004e-200,
+                        -4.232214522078647e-207,
+                        9.180137287065024e-10,
+                        -9.200340371994562e-198,
+                        5.999734542306764e-24,
+                        2.000000000004,
+                        -4.0000000000119995e-200,
+                    ],
+                ],
+            ),
+            (
+                [2.0, 1e-310, 0.5],
+                [
+                    [
+                        1e-310,
+                        0.0,
+                        1.0,
+                        0.0,
+                        -0.0,
+                        0.0,
+                        -0.0,
+                        -8.99999999999997e-310,
+                        0.0,
+                        -0.0,
+                    ],
+                    [
+                        1.0,
+                        0.0,
+                        -8.99999999999997e-310,
+                        0.0,
+                        -0.0,
+                        6.412894643286649e-307,
+                        -0.0,
+                        -9.0,
+                        4.799999999999985e-309,
+                        -0.0,
+                    ],
+                ],
+            ),
+            (
+                [2.0, 0.5, 1e-310],
+                [
+                    [
+                        1e-310,
+                        0.0,
+                        0.0,
+                        1.0,
+                        -0.0,
+                        -0.0,
+                        0.0,
+                        -0.0,
+                        0.0,
+                        -8.99999999999997e-310,
+                    ],
+                    [
+                        0.0,
+                        -0.0,
+                        -0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        -0.0,
+                        0.0,
+                        -0.0,
+                        4.799999999999985e-309,
+                    ],
+                ],
+            ),
+            (
+                [2.0, 1e-200, 0.999999999999],
+                [
+                    [
+                        1e-200,
+                        0.0,
+                        1.0,
+                        0.0,
+                        -0.0,
+                        0.0,
+                        -0.0,
+                        -5.999867269688271e-212,
+                        0.0,
+                        -0.0,
+                    ],
+                    [
+                        1.0,
+                        0.0,
+                        -5.999867269688271e-212,
+                        0.0,
+                        -0.0,
+                        2.7580410976340095e-209,
+                        -0.0,
+                        -5.999867269688271e-12,
+                        6.000000000017999e-200,
+                        -0.0,
+                    ],
+                ],
+            ),
+            (
+                [3.5, 1e-310, 0.5],
+                [
+                    [1e-310, 0.0, 1.0, 0.0, -0.0, 0.0, -0.0, -0.0, 0.0, -0.0],
+                    [1.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0, -0.0, 0.0, -0.0],
+                ],
+            ),
+            (
+                [3.5, 0.5, 1e-310],
+                [
+                    [1e-310, 0.0, 0.0, 1.0, -0.0, -0.0, 0.0, -0.0, 0.0, -0.0],
+                    [0.0, -0.0, -0.0, 0.0, 0.0, 0.0, -0.0, 0.0, -0.0, 0.0],
+                ],
+            ),
+            (
+                [3.5, 1e-200, 0.999999999999],
+                [
+                    [1e-200, 0.0, 1.0, 0.0, -0.0, 0.0, -0.0, -0.0, 0.0, -0.0],
+                    [
+                        1.0,
+                        0.0,
+                        -0.0,
+                        0.0,
+                        -0.0,
+                        0.0,
+                        -0.0,
+                        -3.937412895736e-311,
+                        0.0,
+                        -0.0,
+                    ],
+                ],
+            ),
+            (
+                [10.0, 1e-310, 0.5],
+                [
+                    [1e-310, 0.0, 1.0, 0.0, -0.0, 0.0, -0.0, -0.0, 0.0, -0.0],
+                    [1.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0, -0.0, 0.0, -0.0],
+                ],
+            ),
+            (
+                [10.0, 0.5, 1e-310],
+                [
+                    [1e-310, 0.0, 0.0, 1.0, -0.0, -0.0, 0.0, -0.0, 0.0, -0.0],
+                    [0.0, -0.0, -0.0, 0.0, 0.0, 0.0, -0.0, 0.0, -0.0, 0.0],
+                ],
+            ),
+            (
+                [10.0, 1e-200, 0.999999999999],
+                [
+                    [1e-200, 0.0, 1.0, 0.0, -0.0, 0.0, -0.0, -0.0, 0.0, -0.0],
+                    [1.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0, -0.0, 0.0, -0.0],
+                ],
+            ),
+        ] {
+            check_full_jet(inputs, [1.0; 3], [0.0; 3], expected);
+        }
+        // The theta=1/2 unit Q_uu genuinely exceeds f64::MAX. Scaled seeds
+        // make the complete three-input forward jet finite as well.
+        let (inputs, slopes, expected) = (
+            [0.5, 1e-310, 0.5],
+            [1.0, 9.999999999999986e-156, 1.0],
+            [
+                [
+                    1e-310,
+                    0.0,
+                    9.999999999999986e-156,
+                    0.0,
+                    -0.0,
+                    8.857147156727947e-308,
+                    -0.0,
+                    -6.213203435596418e-156,
+                    4.2426406871193e-310,
+                    -0.0,
+                ],
+                [
+                    1.0,
+                    8.85714715672796e-153,
+                    -0.6213203435596426,
+                    4.242640687119279e-155,
+                    -6.313087450415425e-150,
+                    441.61471714927944,
+                    -3.0226335707830166e-152,
+                    3.106601717798218e+154,
+                    2.121320343559643,
+                    -1.2727922061357837e-154,
+                ],
+            ],
+        );
+        check_full_jet(inputs, slopes, [0.0; 3], expected);
+    }
+
+    #[test]
+    fn cutoff_is_c2_for_cdf_and_conditional() {
+        let (inputs, expected) = (
+            [0.15533373363990297, 0.2, 0.7],
+            [
+                [
+                    0.15123789454425818,
+                    0.06494520673623899,
+                    0.7240655238764901,
+                    0.17029335595280523,
+                    -0.0879433227169681,
+                    0.15687959600997375,
+                    -0.17644061443189993,
+                    -0.17768616998578918,
+                    0.9419381888406296,
+                    -0.05953028279048185,
+                ],
+                [
+                    0.7240655238764901,
+                    0.15687959600997375,
+                    -0.17768616998578918,
+                    0.9419381888406296,
+                    0.015152924928216748,
+                    -1.0443956526571534,
+                    -0.361051063001415,
+                    0.7998944409272186,
+                    0.4693433639107078,
+                    -0.16452800680899507,
+                ],
+            ],
+        );
+        let cutoff: f64 = inputs[0];
+        let log_scale = inputs[1].ln().abs().max(inputs[2].ln().abs());
+        assert!(cutoff.next_down() * log_scale <= 0.25);
+        assert!(cutoff.next_up() * log_scale > 0.25);
+        for t in [cutoff.next_down(), cutoff, cutoff.next_up()] {
+            check_full_jet([t, inputs[1], inputs[2]], [1.0; 3], [0.0; 3], expected);
+        }
+    }
+
+    #[test]
+    fn subnormal_theta_keeps_probability_curvature() {
+        // Binary64 theta is 9.99988867182683e-321, not exactly decimal 1e-320.
+        let (inputs, expected) = (
+            [1e-320, 1e-160, 0.5],
+            [
+                [
+                    5e-161,
+                    1.2768242921665458e-158,
+                    0.5,
+                    1e-160,
+                    -1.4522842558732353e-156,
+                    127.33585562637461,
+                    -1.1304875644573815e-158,
+                    -3.4656973193950517e-161,
+                    1.0,
+                    -0.0,
+                ],
+                [
+                    0.5,
+                    127.33585562637461,
+                    -3.4656973193950517e-161,
+                    1.0,
+                    -14444.242905429222,
+                    -3.4657359027997265e+159,
+                    -112.7419036262981,
+                    0.3465697319395052,
+                    3.0684940330367268e-161,
+                    -7.34819e-318,
+                ],
+            ],
+        );
+        check_full_jet(inputs, [1.0; 3], [0.0; 3], expected);
+    }
+    #[test]
+    fn huge_theta_unit_and_curved_full_jets() {
+        // At u=v=1/2, terms containing 2^-theta are below binary64 even after
+        // rescaling. These closed forms were checked with the 150-digit oracle.
+        for t in [1e8, 1e16, 1e155, 1e300] {
+            let log2 = std::f64::consts::LN_2;
+            let et = log2 / t;
+            let c = 0.5 * (-et).exp();
+            let ct = c * et / t;
+            let ctt = ct * ((et - 2.0) / t);
+            let curvature = c * (t + 1.0);
+            let qtu = -c * (1.0 + (1.0 + 1.0 / t) * et);
+            check_full_jet(
+                [t, 0.5, 0.5],
+                [1.0; 3],
+                [0.0; 3],
+                [
+                    [c, ct, c, c, ctt, ct, ct, -curvature, curvature, -curvature],
+                    [
+                        c,
+                        ct,
+                        -curvature,
+                        curvature,
+                        ctt,
+                        qtu,
+                        -qtu,
+                        3.0 * curvature,
+                        -curvature,
+                        -curvature,
+                    ],
+                ],
+            );
+            // Same local seeds as theta=t*exp(x), u=v=exp(y)/2, including d2.
+            // In particular, t=1e300 recovers theta derivatives that underflow
+            // with unit seeds, without ever forming t².
+            let ct = c * et;
+            let ctt = c * (et * et - et);
+            let diag = c * (1.0 - t) * 0.25;
+            let mixed = curvature * 0.25;
+            let qtu = -c * 0.5 * (t + (1.0 + 1.0 / t) * log2);
+            check_full_jet(
+                [t, 0.5, 0.5],
+                [t, 0.5, 0.5],
+                [t, 0.5, 0.5],
+                [
+                    [
+                        c,
+                        ct,
+                        c * 0.5,
+                        c * 0.5,
+                        ctt,
+                        ct * 0.5,
+                        ct * 0.5,
+                        diag,
+                        mixed,
+                        diag,
+                    ],
+                    [
+                        c,
+                        ct,
+                        -curvature * 0.5,
+                        curvature * 0.5,
+                        ctt,
+                        qtu,
+                        -qtu,
+                        mixed,
+                        -mixed,
+                        mixed,
+                    ],
+                ],
+            );
+            for [u, v] in [[0.2, 0.7], [0.7, 0.2]] {
+                for curved in [false, true] {
+                    let mut expected = [[0.0; 10]; 2];
+                    let (index, value) = if u < v { (1, u) } else { (2, v) };
+                    expected[0][0] = value;
+                    expected[0][index + 1] = if curved { value } else { 1.0 };
+                    expected[0][if index == 1 { 7 } else { 9 }] = if curved { value } else { 0.0 };
+                    expected[1][0] = if u < v { 1.0 } else { 0.0 };
+                    check_full_jet(
+                        [t, u, v],
+                        if curved { [t, u, v] } else { [1.0; 3] },
+                        if curved { [t, u, v] } else { [0.0; 3] },
+                        expected,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unchecked_negative_theta_truncates_outside_support() {
+        fn pack(x: Dual2<3>) -> [f64; 10] {
+            [
+                x.val, x.d1[0], x.d1[1], x.d1[2], x.d2[0][0], x.d2[0][1], x.d2[0][2], x.d2[1][1],
+                x.d2[1][2], x.d2[2][2],
+            ]
+        }
+        fn seed<T: Real>(inputs: [f64; 3], roots: [T; 3], curved: bool) -> [T; 3] {
+            if !curved {
+                return core::array::from_fn(|i| roots[i] + inputs[i]);
+            }
+            let slopes = [[1.0, 0.25, -0.5], [0.125, 1.0, 0.25], [-0.25, 0.5, 1.0]];
+            let curves = [
+                [
+                    [0.5, -0.125, 0.0625],
+                    [-0.125, 0.25, 0.1875],
+                    [0.0625, 0.1875, -0.25],
+                ],
+                [
+                    [-0.25, 0.0625, -0.125],
+                    [0.0625, 0.5, 0.25],
+                    [-0.125, 0.25, 0.125],
+                ],
+                [
+                    [0.125, -0.25, 0.1875],
+                    [-0.25, -0.125, 0.0625],
+                    [0.1875, 0.0625, 0.375],
+                ],
+            ];
+            core::array::from_fn(|a| {
+                let mut x = T::from_f64(inputs[a]);
+                for i in 0..3 {
+                    x += roots[i] * slopes[a][i];
+                    for j in 0..3 {
+                        x += roots[i] * roots[j] * (0.5 * curves[a][i][j]);
+                    }
+                }
+                x
+            })
+        }
+        let check_seeded = |inputs: [f64; 3], expected: [[f64; 10]; 2], relative: f64, curved| {
+            let roots = core::array::from_fn(|i| Dual2::<3>::variable(0.0, i));
+            let [theta, u, v] = seed(inputs, roots, curved);
+            let copula = ClaytonCopula { theta };
+            let forward = [copula.cdf(u, v), copula.conditional_cdf_v_given_u(u, v)];
+            assert!(copula.try_cdf(u, v).is_err());
+            assert!(copula.try_conditional_cdf_v_given_u(u, v).is_err());
+            let scalar = ClaytonCopula { theta: inputs[0] };
+            let primals = [
+                scalar.cdf(inputs[1], inputs[2]),
+                scalar.conditional_cdf_v_given_u(inputs[1], inputs[2]),
+            ];
+            assert!(scalar.try_cdf(inputs[1], inputs[2]).is_err());
+            assert!(
+                scalar
+                    .try_conditional_cdf_v_given_u(inputs[1], inputs[2])
+                    .is_err()
+            );
+            let constants = ClaytonCopula {
+                theta: Dual2::<3>::from_value(inputs[0]),
+            };
+            let (u, v) = (Dual2::from_value(inputs[1]), Dual2::from_value(inputs[2]));
+            let unseeded = [
+                constants.cdf(u, v),
+                constants.conditional_cdf_v_given_u(u, v),
+            ];
+            let guard = TapeScope::guard_with_hessian();
+            let roots = TapeScope::with_active(|t| [t.input(0.0), t.input(0.0), t.input(0.0)]);
+            let [theta, u, v] = seed(inputs, roots, curved);
+            let copula = ClaytonCopula { theta };
+            let reverse = [copula.cdf(u, v), copula.conditional_cdf_v_given_u(u, v)];
+            assert!(copula.try_cdf(u, v).is_err());
+            assert!(copula.try_conditional_cdf_v_given_u(u, v).is_err());
+            let tape = guard.stop().unwrap();
+            for k in 0..2 {
+                let (value, gradient, hessian) = tape.value_grad_and_hessian(&reverse[k], &roots);
+                assert_eq!(forward[k].val.to_bits(), primals[k].to_bits());
+                assert_eq!(unseeded[k].val.to_bits(), primals[k].to_bits());
+                assert_eq!(value.to_bits(), primals[k].to_bits());
+                let reverse = [
+                    value,
+                    gradient[0],
+                    gradient[1],
+                    gradient[2],
+                    hessian[0][0],
+                    hessian[0][1],
+                    hessian[0][2],
+                    hessian[1][1],
+                    hessian[1][2],
+                    hessian[2][2],
+                ];
+                for actual in [pack(forward[k]), reverse] {
+                    for (n, (got, want)) in actual.into_iter().zip(expected[k]).enumerate() {
+                        // The unchanged small jet can retain roundoff at analytic zeros.
+                        let absolute = if want == 0.0 && expected[k][0] != 0.0 {
+                            8.0 * f64::EPSILON
+                        } else {
+                            8.0 * f64::from_bits(1)
+                        };
+                        assert!(
+                            (got - want).abs() <= (relative * want.abs()).max(absolute),
+                            "{inputs:?}, output {k}, entry {n}: {got:e} vs {want:e}"
+                        );
+                        if expected[k][0] == 0.0 {
+                            assert_eq!(got, 0.0);
+                        }
+                    }
+                }
+                for i in 0..3 {
+                    for j in 0..3 {
+                        assert_eq!(forward[k].d2[i][j], forward[k].d2[j][i]);
+                        assert_eq!(hessian[i][j], hessian[j][i]);
+                    }
+                }
+            }
+        };
+
+        let check = |inputs, expected, relative| check_seeded(inputs, expected, relative, false);
+
+        // Independence coefficients retain the nonzero O(theta) probability lanes.
+        // All decimal references below were checked against the defining CDF and
+        // its u derivative with 150-digit mpmath, at the exact binary64 inputs.
+        for t in [-1e-320, -1e-300, -1e-20] {
+            let expected = [
+                [
+                    0.13999999999999999,
+                    0.08036646480664246,
+                    0.7,
+                    0.2,
+                    -0.1118754777810224,
+                    0.1521598632760996,
+                    -0.2070783470487594,
+                    -1.2483623037855633 * t,
+                    1.0,
+                    -0.45983940355260017 * t,
+                ],
+                [
+                    0.7,
+                    0.1521598632760996,
+                    -1.2483623037855633 * t,
+                    1.0,
+                    0.04669212681026805,
+                    -1.2483623037855633,
+                    -0.39206667918252947,
+                    6.2418115189278165 * t,
+                    3.2166252803063378 * t,
+                    -0.870625589191572 * t,
+                ],
+            ];
+            check([t, 0.2, 0.7], expected, 5e-13);
+        }
+        for (inputs, expected) in [
+            (
+                [-0.15533373363990297, 0.2, 0.7],
+                [
+                    [
+                        0.12604347685431572,
+                        0.10019899357188136,
+                        0.677074233751632,
+                        0.23500676446897692,
+                        -0.14551489698201542,
+                        0.1420379102435956,
+                        -0.24510760941730422,
+                        0.21260532946350594,
+                        1.0663049509410232,
+                        0.08653077371635026,
+                    ],
+                    [
+                        0.677074233751632,
+                        0.1420379102435956,
+                        0.21260532946350594,
+                        1.0663049509410232,
+                        0.08461897382941987,
+                        -1.5014169784855338,
+                        -0.4737118014163208,
+                        -1.1736682204362683,
+                        -0.5549139219328241,
+                        0.083798040931282,
+                    ],
+                ],
+            ),
+            (
+                [-0.5601775147155688, 0.64, 0.81],
+                [
+                    [
+                        0.48592951497804987,
+                        0.06904644940851482,
+                        0.8859195508104764,
+                        0.7987267450658491,
+                        -0.04775727809426467,
+                        -0.18862074271234516,
+                        -0.3582094820998047,
+                        0.10155929797853766,
+                        0.6404668596786762,
+                        0.14373046257376812,
+                    ],
+                    [
+                        0.8859195508104764,
+                        -0.18862074271234516,
+                        0.10155929797853766,
+                        0.6404668596786762,
+                        0.24576080212168255,
+                        -0.04290000687008647,
+                        0.9415938008023202,
+                        -0.25076485630448575,
+                        -0.580677485441815,
+                        -0.4744702584151634,
+                    ],
+                ],
+            ),
+        ] {
+            let [cutoff, u, v]: [f64; 3] = inputs;
+            let scale = u.ln().abs().max(v.ln().abs());
+            assert!(cutoff.next_down().abs() * scale > 0.25);
+            assert!(cutoff.next_up().abs() * scale <= 0.25);
+            for t in [cutoff.next_down(), cutoff, cutoff.next_up()] {
+                check([t, u, v], expected, 5e-13);
+            }
+        }
+
+        // Closed forms supply the probability jets; independent references supply
+        // theta, theta/theta, theta/u and theta/v, without freezing theta seeds.
+        for (inputs, theta_jets) in [
+            (
+                [-0.5, 0.64, 0.81],
+                [
+                    [
+                        0.06626716428163665,
+                        -0.04466337223446445,
+                        -0.1745128261271675,
+                        -0.3383405675785232,
+                    ],
+                    [
+                        -0.1745128261271675,
+                        0.22359412715973043,
+                        -0.0856349565397835,
+                        0.8543808042980158,
+                    ],
+                ],
+            ),
+            (
+                [-0.5, 0.9, 0.9],
+                [
+                    [
+                        0.009968690160565718,
+                        -0.0021265527284576747,
+                        -0.09935000328909958,
+                        -0.09935000328909958,
+                    ],
+                    [
+                        -0.09935000328909958,
+                        0.03253287726457999,
+                        -0.008281719474386127,
+                        0.9875321082656032,
+                    ],
+                ],
+            ),
+            (
+                [-0.5, 0.999999999999, 0.8],
+                [
+                    [
+                        1.995812446135991e-13,
+                        -4.453526769899851e-14,
+                        -0.1995856597916964,
+                        -9.932709780313072e-13,
+                    ],
+                    [
+                        -0.1995856597916964,
+                        0.04453625291772885,
+                        -0.01777791241836043,
+                        0.9932929513798792,
+                    ],
+                ],
+            ),
+            (
+                [-1.0, 0.64, 0.81],
+                [
+                    [
+                        0.09697931774986983,
+                        -0.08440846124450219,
+                        -0.352220593589352,
+                        -0.587786664902119,
+                    ],
+                    [
+                        -0.352220593589352,
+                        0.5550785365478569,
+                        0.6597222222222219,
+                        2.222222222222222,
+                    ],
+                ],
+            ),
+            (
+                [-1.0, 0.9, 0.9],
+                [
+                    [
+                        0.011134087132719532,
+                        -0.002553751948499072,
+                        -0.11778303565638343,
+                        -0.11778303565638343,
+                    ],
+                    [
+                        -0.11778303565638343,
+                        0.04170806132023172,
+                        0.13888888888888884,
+                        1.25,
+                    ],
+                ],
+            ),
+            (
+                [-1.0, 0.999999999999, 0.8],
+                [
+                    [
+                        2.2313861499514561e-13,
+                        -4.979194298565776e-14,
+                        -0.2231435513144597,
+                        -1.2499723478506293e-12,
+                    ],
+                    [
+                        -0.2231435513144597,
+                        0.049793044493786756,
+                        0.25000000000056244,
+                        1.2500000000015623,
+                    ],
+                ],
+            ),
+            (
+                [-2.0, 0.64, 0.81],
+                [
+                    [
+                        0.4518061468889531,
+                        -1.5962289113275034,
+                        -6.685901519101825,
+                        -9.206259037240404,
+                    ],
+                    [
+                        -6.685901519101825,
+                        50.01220084685708,
+                        183.10541465258765,
+                        257.1536257316328,
+                    ],
+                ],
+            ),
+            (
+                [-2.0, 0.9, 0.9],
+                [
+                    [
+                        0.014283029324612862,
+                        -0.00387634180002867,
+                        -0.1735039732774095,
+                        -0.1735039732774095,
+                    ],
+                    [
+                        -0.1735039732774095,
+                        0.0738072570733036,
+                        0.7302298718211312,
+                        2.193013334353491,
+                    ],
+                ],
+            ),
+            (
+                [-2.0, 0.999999999999, 0.8],
+                [
+                    [
+                        2.7892326874442366e-13,
+                        -6.22399287324099e-14,
+                        -0.27892943914405793,
+                        -1.9111195207480305e-12,
+                    ],
+                    [
+                        -0.27892943914405793,
+                        0.06224130561790885,
+                        1.2958500581866728,
+                        1.9111617989404543,
+                    ],
+                ],
+            ),
+            (
+                [-2.0, 0.99999999999999, 0.8],
+                [
+                    [
+                        2.7870649702387474e-15,
+                        -6.219155752025673e-16,
+                        -0.27892943914277507,
+                        -1.9096342496590216e-14,
+                    ],
+                    [
+                        -0.27892943914277507,
+                        0.06224130561641178,
+                        1.295850058178452,
+                        1.9111617989285723,
+                    ],
+                ],
+            ),
+            (
+                [-2.0, 0.8, 0.99999999999999],
+                [
+                    [
+                        2.7870649702387474e-15,
+                        -6.219155752025673e-16,
+                        -1.9096342496590216e-14,
+                        -0.27892943914277507,
+                    ],
+                    [
+                        -1.9096342496590216e-14,
+                        7.745056894600697e-15,
+                        6.725649534621736e-14,
+                        1.9111617989285723,
+                    ],
+                ],
+            ),
+        ] {
+            let [t, u, v] = inputs;
+            let mut expected = if t == -0.5 {
+                let (su, sv) = (u.sqrt(), v.sqrt());
+                let base = su + sv - 1.0;
+                let q = base / su;
+                let uu = (1.0 - v) / ((1.0 + sv) * 2.0 * u * su);
+                let vv = (1.0 - u) / ((1.0 + su) * 2.0 * v * sv);
+                let uv = 0.5 / (su * sv);
+                [
+                    [base * base, 0.0, q, base / sv, 0.0, 0.0, 0.0, uu, uv, vv],
+                    [
+                        q,
+                        0.0,
+                        uu,
+                        uv,
+                        0.0,
+                        0.0,
+                        0.0,
+                        -1.5 * uu / u,
+                        -0.5 * uv / u,
+                        -0.5 * uv / v,
+                    ],
+                ]
+            } else if t == -1.0 {
+                [
+                    [u + v - 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ]
+            } else {
+                let base = u * u + v * v - 1.0;
+                let c = base.sqrt();
+                let um1 = (u - 1.0) * (u + 1.0);
+                let vm1 = (v - 1.0) * (v + 1.0);
+                let uu = vm1 / (base * c);
+                let vv = um1 / (base * c);
+                let uv = -u * v / (base * c);
+                [
+                    [c, 0.0, u / c, v / c, 0.0, 0.0, 0.0, uu, uv, vv],
+                    [
+                        u / c,
+                        0.0,
+                        uu,
+                        uv,
+                        0.0,
+                        0.0,
+                        0.0,
+                        -3.0 * u * uu / base,
+                        v * (2.0 * u * u - vm1) / (base * base * c),
+                        u * (2.0 * v * v - um1) / (base * base * c),
+                    ],
+                ]
+            };
+            for (jet, theta_jet) in expected.iter_mut().zip(theta_jets) {
+                for (n, value) in [1, 4, 5, 6].into_iter().zip(theta_jet) {
+                    jet[n] = value;
+                }
+            }
+            check(inputs, expected, 5e-13);
+        }
+
+        // B is about 1e-12; support and cancelling theta curvature retain precision.
+        check(
+            [-0.5, 0.25, 0.250000000001],
+            [
+                [
+                    9.999557570471277e-25,
+                    2.7725273876935366e-12,
+                    1.999955756557757e-12,
+                    1.999955756553757e-12,
+                    3.8436241107442792,
+                    2.772588722020283,
+                    2.772588722014738,
+                    1.999999999996,
+                    1.999999999996,
+                    1.9999999999880003,
+                ],
+                [
+                    1.999955756557757e-12,
+                    2.772588722020283,
+                    1.999999999996,
+                    1.999999999996,
+                    -579.1645687857019,
+                    -217.04834590272387,
+                    -211.50316845826032,
+                    -11.999999999976001,
+                    -3.999999999992,
+                    -3.9999999999760005,
+                ],
+            ],
+            5e-14,
+        );
+
+        // Exact support-side reproducers and 180-digit unit/full-curved references.
+        check([-1.0, 0.88, 0.12_f64.next_down()], [[0.0; 10]; 2], 0.0);
+        for (inputs, unit, curved) in [
+            (
+                [-1.0, 0.69, 0.3100000000000001],
+                [
+                    [
+                        5.551115123125783e-17,
+                        0.619100664425585,
+                        1.0,
+                        1.0,
+                        -44.58738724931538,
+                        -37.05888406884621,
+                        -36.2587647687341,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ],
+                    [
+                        1.0,
+                        -37.05888406884621,
+                        0.0,
+                        0.0,
+                        2.2305452172896504e+16,
+                        1.8014398509481982e+16,
+                        1.8014398509481984e+16,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ],
+                ],
+                [
+                    [
+                        5.551115123125783e-17,
+                        0.49410066442558503,
+                        1.6547751661063963,
+                        0.9404496677872075,
+                        -35.538175549947084,
+                        -65.49191817770087,
+                        -25.344763711550243,
+                        -29.851069763582448,
+                        22.21526656086444,
+                        34.72186380751042,
+                    ],
+                    [
+                        1.0,
+                        -37.05888406884621,
+                        -9.264721017211553,
+                        18.529442034423106,
+                        1.7801852545525988e+16,
+                        3.203501085402579e+16,
+                        1.249117195724685e+16,
+                        1.490488964291751e+16,
+                        -1.0669480869510438e+16,
+                        -1.6941635093628344e+16,
+                    ],
+                ],
+            ),
+            (
+                [-0.5, 0.2500000001, 0.2500000001],
+                [
+                    [
+                        4.0000006611229954e-20,
+                        5.545177866511788e-10,
+                        4.000000329761484e-10,
+                        4.000000329761484e-10,
+                        3.8436240145807345,
+                        2.77258868626197,
+                        2.77258868626197,
+                        1.9999999983999999,
+                        1.9999999992,
+                        1.9999999983999999,
+                    ],
+                    [
+                        4.000000329761484e-10,
+                        2.77258868626197,
+                        1.9999999983999999,
+                        1.9999999992,
+                        -461.64363339561726,
+                        -174.66162919530086,
+                        -169.116451823395,
+                        -11.999999985599999,
+                        -3.9999999967999997,
+                        -3.9999999967999997,
+                    ],
+                ],
+                [
+                    [
+                        4.0000006611229954e-20,
+                        5.045177825291602e-10,
+                        7.386294961270172e-10,
+                        2.227411478945961e-10,
+                        3.181726843167501,
+                        4.658145636598138,
+                        1.404710643788126,
+                        6.819668013096403,
+                        2.0565394460667683,
+                        0.6201701437790913,
+                    ],
+                    [
+                        4.000000329761484e-10,
+                        2.52258868626197,
+                        3.6931471695654925,
+                        1.1137056556690148,
+                        -419.802020439089,
+                        -370.4907347141764,
+                        8.49003971516172,
+                        -174.01950745145976,
+                        125.76477733442042,
+                        90.9278036069504,
+                    ],
+                ],
+            ),
+        ] {
+            check_seeded(inputs, unit, 5e-14, false);
+            check_seeded(inputs, curved, 5e-14, true);
+        }
+        let inside_v = (1.0_f64 - 0.69).next_up();
+        let copula = ClaytonCopula { theta: -1.0 };
+        assert_eq!(copula.cdf(0.69, inside_v), 2.0_f64.powi(-54));
+        assert_eq!(copula.conditional_cdf_v_given_u(0.69, inside_v), 1.0);
+
+        // Integer arithmetic independently classifies every adjacent binary64 pair.
+        // All these inputs are exact multiples of 2^-60 and avoid the clamps.
+        for k in 1..100 {
+            let u = k as f64 / 100.0;
+            let center = 1.0 - u;
+            for v in [center.next_down(), center, center.next_up()] {
+                let base = ((u * 2.0_f64.powi(60)) as i128 + (v * 2.0_f64.powi(60)) as i128
+                    - (1_i128 << 60)) as f64
+                    * 2.0_f64.powi(-60);
+                let expected = [base.max(0.0), if base > 0.0 { 1.0 } else { 0.0 }];
+                let copula = ClaytonCopula { theta: -1.0 };
+                let scalar = [copula.cdf(u, v), copula.conditional_cdf_v_given_u(u, v)];
+                let [theta, du, dv] =
+                    core::array::from_fn(|i| Dual2::<3>::variable([-1.0, u, v][i], i));
+                let copula = ClaytonCopula { theta };
+                let forward = [copula.cdf(du, dv), copula.conditional_cdf_v_given_u(du, dv)];
+                let guard = TapeScope::guard_with_hessian();
+                let roots = TapeScope::with_active(|t| [t.input(-1.0), t.input(u), t.input(v)]);
+                let copula = ClaytonCopula { theta: roots[0] };
+                let reverse = [
+                    copula.cdf(roots[1], roots[2]),
+                    copula.conditional_cdf_v_given_u(roots[1], roots[2]),
+                ];
+                let tape = guard.stop().unwrap();
+                for output in 0..2 {
+                    assert_eq!(scalar[output], expected[output], "{u}, {v}");
+                    assert_eq!(forward[output].val, expected[output]);
+                    assert_eq!(reverse[output].val, expected[output]);
+                    assert!(forward[output].all_lanes_finite());
+                    if base > 0.0 {
+                        continue;
+                    }
+                    let (value, gradient, hessian) =
+                        tape.value_grad_and_hessian(&reverse[output], &roots);
+                    assert_eq!(value, expected[output]);
+                    let actual = Dual2 {
+                        val: value,
+                        d1: core::array::from_fn(|i| gradient[i]),
+                        d2: core::array::from_fn(|i| core::array::from_fn(|j| hessian[i][j])),
+                    };
+                    for (f, r) in pack(forward[output]).into_iter().zip(pack(actual)) {
+                        assert_eq!(f, 0.0);
+                        assert_eq!(r, 0.0);
+                    }
+                }
+            }
+        }
+
+        for t in [-0.5, -1.0, -2.0, -1e16, -1e300, f64::NEG_INFINITY] {
+            check([t, 0.04, 0.09], [[0.0; 10]; 2], 0.0);
+        }
+        let mut theta = Dual2::<3>::variable(-0.5, 0);
+        theta.d1[0] = f64::NAN;
+        theta.d2[0][0] = f64::NAN;
+        let copula = ClaytonCopula { theta };
+        let u = Dual2::variable(0.04, 1);
+        let v = Dual2::variable(0.09, 2);
+        assert_eq!(copula.cdf(u, v), Dual2::zero());
+        assert_eq!(copula.conditional_cdf_v_given_u(u, v), Dual2::zero());
+        assert!(
+            !copula
+                .cdf(Dual2::variable(0.64, 1), Dual2::variable(0.81, 2))
+                .all_lanes_finite()
+        );
+        for (u, v) in [(f64::NAN, 0.81), (0.64, f64::NAN)] {
+            let copula = ClaytonCopula { theta: -0.5 };
+            assert!(copula.cdf(u, v).is_nan());
+            assert!(copula.conditional_cdf_v_given_u(u, v).is_nan());
+        }
+    }
+}

@@ -409,23 +409,32 @@ mod double_heston_cumulants {
         let h = 1e-5;
         let one = at(D::from_value(h));
         let two = at(D::from_value(2.0 * h));
-        let three = at(D::from_value(3.0 * h));
-        for (a, b, c, d) in [
+        let h2 = 1e-4;
+        let coarse_one = at(D::from_value(h2));
+        let coarse_two = at(D::from_value(2.0 * h2));
+        let coarse_three = at(D::from_value(3.0 * h2));
+        for (a, b, c, coarse_b, coarse_c, coarse_d) in [
             (
                 zero.double_heston_atm_skew,
                 one.double_heston_atm_skew,
                 two.double_heston_atm_skew,
-                three.double_heston_atm_skew,
+                coarse_one.double_heston_atm_skew,
+                coarse_two.double_heston_atm_skew,
+                coarse_three.double_heston_atm_skew,
             ),
             (
                 zero.nadaraya_watson_conditional_var,
                 one.nadaraya_watson_conditional_var,
                 two.nadaraya_watson_conditional_var,
-                three.nadaraya_watson_conditional_var,
+                coarse_one.nadaraya_watson_conditional_var,
+                coarse_two.nadaraya_watson_conditional_var,
+                coarse_three.nadaraya_watson_conditional_var,
             ),
         ] {
             let d1 = (-3.0 * a.val + 4.0 * b.val - c.val) / (2.0 * h);
-            let d2 = (2.0 * a.val - 5.0 * b.val + 4.0 * c.val - d.val) / (h * h);
+            // A 1e-5 value stencil amplifies binary64 price roundoff by 1e10.
+            let d2 =
+                (2.0 * a.val - 5.0 * coarse_b.val + 4.0 * coarse_c.val - coarse_d.val) / (h2 * h2);
             assert!((a.d1[0] - d1).abs() < 1e-8, "{a:?} vs {d1}");
             assert!((a.d2[0][0] - d2).abs() < 1e-7, "{a:?} vs {d2}");
         }

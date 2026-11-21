@@ -1,4 +1,74 @@
 use ql_ad::Real;
+fn checked_small_solve<T: Real, const N: usize>(
+    mut a: [[T; N]; N],
+    mut b: [T; N],
+) -> Option<[T; N]> {
+    for i in 0..N {
+        if a[i]
+            .iter()
+            .chain(std::iter::once(&b[i]))
+            .any(|x| !x.all_lanes_finite())
+        {
+            return None;
+        }
+        let scale = a[i].iter().map(|x| x.val().abs()).fold(0.0, f64::max);
+        if scale == 0.0 {
+            return None;
+        }
+        for value in &mut a[i] {
+            *value = *value / scale;
+        }
+        b[i] = b[i] / scale;
+    }
+    let (original, rhs) = (a, b);
+    for i in 0..N {
+        let p = (i..N).max_by(|&r, &q| a[r][i].val().abs().total_cmp(&a[q][i].val().abs()))?;
+        a.swap(i, p);
+        b.swap(i, p);
+        let pivot = a[i][i];
+        if !pivot.all_lanes_finite() || pivot.val() == 0.0 {
+            return None;
+        }
+        for value in &mut a[i][i..] {
+            *value /= pivot;
+        }
+        b[i] /= pivot;
+        let row = a[i];
+        let target = b[i];
+        for r in i + 1..N {
+            let factor = a[r][i];
+            for (value, &coefficient) in a[r][i..].iter_mut().zip(&row[i..]) {
+                *value -= factor * coefficient;
+            }
+            b[r] -= factor * target;
+        }
+    }
+    let mut x = [T::zero(); N];
+    for i in (0..N).rev() {
+        let mut value = b[i];
+        for (&coefficient, &unknown) in a[i][i + 1..].iter().zip(&x[i + 1..]) {
+            value -= coefficient * unknown;
+        }
+        x[i] = value;
+    }
+    if x.iter().any(|x| !x.all_lanes_finite()) {
+        return None;
+    }
+    for i in 0..N {
+        let mut value = -rhs[i];
+        let mut scale = rhs[i].val().abs();
+        for (&coefficient, &unknown) in original[i].iter().zip(&x) {
+            let term = coefficient * unknown;
+            value += term;
+            scale += term.val().abs();
+        }
+        if !value.all_lanes_finite() || value.val().abs() > 1e-12 * scale.max(f64::MIN_POSITIVE) {
+            return None;
+        }
+    }
+    Some(x)
+}
+
 use ql_curves::YieldTermStructure;
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
@@ -312,47 +382,8 @@ fn tuck_tent<T: Real>(t: T, k: usize, tenors: &[T]) -> T {
         (tenors[k + 1] - t) / (tenors[k + 1] - tenors[k])
     }
 }
-fn solve3<T: Real>(mut a: [[T; 3]; 3], mut b: [T; 3]) -> [T; 3] {
-    let safe = |x: T| {
-        if x.abs().val() < 1e-14 {
-            if x.val() < 0.0 {
-                T::from_f64(-1e-14)
-            } else {
-                T::from_f64(1e-14)
-            }
-        } else {
-            x
-        }
-    };
-    for i in 0..3 {
-        let mut p = i;
-        for r in i + 1..3 {
-            if a[r][i].abs().val() > a[p][i].abs().val() {
-                p = r;
-            }
-        }
-        if p != i {
-            a.swap(i, p);
-            b.swap(i, p);
-        }
-        let d = safe(a[i][i]);
-        for r in i + 1..3 {
-            let f = a[r][i] / d;
-            for c in i..3 {
-                a[r][c] -= f * a[i][c];
-            }
-            b[r] -= f * b[i];
-        }
-    }
-    let mut x = [T::zero(); 3];
-    for i in (0..3).rev() {
-        let mut s = b[i];
-        for j in i + 1..3 {
-            s -= a[i][j] * x[j];
-        }
-        x[i] = s / safe(a[i][i]);
-    }
-    x
+fn solve3<T: Real>(a: [[T; 3]; 3], b: [T; 3]) -> [T; 3] {
+    checked_small_solve(a, b).unwrap_or([T::from_f64(f64::NAN); 3])
 }
 pub fn analyze_tuckman_key_rate_durations_and_pca_hedge<T: Real>(
     s: &TuckmanKeyRateDurationSpec<T>,

@@ -1,7 +1,5 @@
-#[cfg(test)]
-use crate::scalar::ScaledJetCoeff;
 use crate::scalar::{
-    Jet2Term, RationalJet2Term, RationalJetCoeff, Real, WideVal, sym_rational_hess,
+    Jet2Term, RationalJet2Term, RationalJetCoeff, Real, ScaledJetCoeff, WideVal, sym_rational_hess,
 };
 use std::any::TypeId;
 use std::cell::{Cell, RefCell};
@@ -9,7 +7,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 pub const CONST_IDX: u32 = u32::MAX;
@@ -18,13 +16,25 @@ static NEXT_JET2_UID: AtomicU64 = AtomicU64::new(1);
 // A finite normal tag keeps OpRecord/ArenaTape equality reflexive.
 const JET2_TAG_BITS: u64 = 0x3ff0_4a45_5432_0000;
 
+// Monotone: once an optional owner or clone can exist, every uncertain
+// lifecycle uses the directories for the remainder of the process. Publication
+// precedes locking/creating/copying state, so there is no transient-zero window.
+static OPTIONAL_STATE_PUBLISHED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static DIRECTORY_LOCKS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn optional_state_published() -> bool {
+    OPTIONAL_STATE_PUBLISHED.load(Ordering::Acquire)
+}
+
+fn allocate_tape_id(next: &AtomicU32) -> Result<u32, &'static str> {
+    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| "tape ID space exhausted")
+}
+
 fn fresh_tape_id() -> u32 {
-    loop {
-        let id = NEXT_TAPE_ID.fetch_add(1, Ordering::Relaxed);
-        if id != 0 {
-            return id;
-        }
-    }
+    allocate_tape_id(&NEXT_TAPE_ID).expect("tape ID space exhausted")
 }
 
 // Erase only the lifetime bound on a zero-sized type probe, not on any T value.
@@ -160,6 +170,7 @@ impl<T: Copy> ArenaTape<T> {
 }
 impl<T: Copy> Clone for ArenaTape<T> {
     fn clone(&self) -> Self {
+        OPTIONAL_STATE_PUBLISHED.store(true, Ordering::Release);
         flush_active_fast(self);
         let mut ops = self.ops.clone();
         if let Some(source) = f64_ops(&self.ops) {
@@ -235,13 +246,17 @@ where
     T: Copy + Default + PartialEq,
 {
     pub fn new() -> Self {
-        let tape_id = fresh_tape_id();
-        Self {
+        Self::try_new().expect("tape ID space exhausted")
+    }
+    /// Allocate a tape without wrapping or reusing a previous identity.
+    pub fn try_new() -> Result<Self, &'static str> {
+        let tape_id = allocate_tape_id(&NEXT_TAPE_ID)?;
+        Ok(Self {
             ops: Vec::new(),
             mark: 0,
             active: true,
             tape_id,
-        }
+        })
     }
     pub fn with_capacity(n: usize) -> Self {
         let mut x = Self::new();
@@ -259,7 +274,9 @@ where
     }
     pub fn set_mark(&mut self) {
         flush_active_fast(self);
-        if let Some(ops) = f64_ops(&self.ops) {
+        if optional_state_published()
+            && let Some(ops) = f64_ops(&self.ops)
+        {
             let mut metadata = metadata();
             let address = self.ops.as_ptr() as usize;
             let mut checkpoints = checkpoints();
@@ -286,7 +303,9 @@ where
         flush_active_fast(self);
         self.ops.truncate(len);
         self.mark = mark;
-        if let Some(ops) = f64_ops(&self.ops) {
+        if optional_state_published()
+            && let Some(ops) = f64_ops(&self.ops)
+        {
             let mut metadata = metadata();
             let address = self.ops.as_ptr() as usize;
             checkpoints().rewind(
@@ -308,7 +327,12 @@ where
     /// Clear the tape and release its optional derivative buffers.
     pub fn clear(&mut self) {
         flush_active_fast(self);
-        if let Some(ops) = f64_ops(&self.ops) {
+        if self.is_active_scope() {
+            SECOND_ORDER_DEMAND.with(|d| d.set(false));
+        }
+        if optional_state_published()
+            && let Some(ops) = f64_ops(&self.ops)
+        {
             let address = self.ops.as_ptr() as usize;
             let has_alloc = self.ops.capacity() > 0;
             let mut metadata = metadata();
@@ -367,6 +391,9 @@ where
         self.mark = 0;
     }
     pub fn hessian_enabled(&self) -> bool {
+        if !optional_state_published() {
+            return false;
+        }
         flush_active_fast(self);
         let Some(ops) = f64_ops(&self.ops) else {
             return false;
@@ -451,6 +478,10 @@ where
         .0
     }
     fn push_op(&mut self, op: OpRecord<T>, v: T, hessian: [f64; 3]) -> (TapeVar<T>, bool) {
+        assert!(
+            self.ops.len() < CONST_IDX as usize,
+            "tape operation index space exhausted"
+        );
         let idx = self.ops.len() as u32;
         let mut hessian_enabled = false;
         let had_alloc = self.ops.capacity() > 0;
@@ -485,6 +516,29 @@ where
                     hessian_enabled,
                 );
             }
+        }
+        if !optional_state_published() {
+            self.ops.push(op);
+            if self.is_active_scope() {
+                ACTIVE_FAST.with(|fast| {
+                    *fast.borrow_mut() = ActiveFastState {
+                        tape_ptr: self as *const Self as usize,
+                        tape_id: self.tape_id,
+                        ops_addr: self.ops.as_ptr() as usize,
+                        ops_len: self.ops.len(),
+                        last_key: f64_ops(&self.ops).map_or((0, 0, 0, 0), prefix_last_key),
+                        ..ActiveFastState::EMPTY
+                    }
+                });
+            }
+            return (
+                TapeVar {
+                    val: v,
+                    idx,
+                    tape_id: self.tape_id,
+                },
+                false,
+            );
         }
         flush_active_fast(self);
         if let Some(ops) = f64_ops(&self.ops) {
@@ -575,6 +629,7 @@ where
             return;
         }
         if let Some(ops) = f64_ops(&self.ops)
+            && (optional_state_published() || ops.iter().any(|op| op.jet_uid().is_some()))
             && let Some(adjoints) = f64_adjoints(adjoints)
         {
             let address = self.ops.as_ptr() as usize;
@@ -674,6 +729,10 @@ where
 impl ArenaTape<f64> {
     /// Enable analytic second-order recording before any non-input operations.
     pub fn enable_hessian(&mut self) {
+        OPTIONAL_STATE_PUBLISHED.store(true, Ordering::Release);
+        if self.is_active_scope() {
+            SECOND_ORDER_DEMAND.with(|d| d.set(true));
+        }
         flush_active_fast(self);
         let had_alloc = self.ops.capacity() > 0;
         if !had_alloc {
@@ -722,12 +781,124 @@ impl ArenaTape<f64> {
         self.record_jet2_impl::<M, true>(inputs, value, terms.iter().copied())
     }
 
+    /// Record one variable-dimension jet, contracting duplicate active inputs
+    /// before rounding and evaluating Hessian callbacks only when enabled.
+    pub fn record_jet2_fn(
+        &mut self,
+        inputs: &[TapeVar<f64>],
+        value: f64,
+        grad: impl Fn(usize) -> ScaledJetCoeff,
+        hess: impl Fn(usize, usize) -> ScaledJetCoeff,
+    ) -> TapeVar<f64> {
+        self.record_jet2_node(inputs, value, |jet, positions, rows, hessian| {
+            let width = jet.inputs.len();
+            for (a, &p) in positions.iter().enumerate() {
+                let Some(p) = p else { continue };
+                jet.grad[p].add(grad(a).into());
+                if hessian {
+                    let start = rows.len();
+                    for (b, &q) in positions.iter().enumerate() {
+                        let Some(q) = q else { continue };
+                        let coeff = hess(a, b);
+                        jet.hess[p * width + q].add(coeff.into());
+                        if coeff.is_zero() {
+                            continue;
+                        }
+                        if rows.len() == start {
+                            rows.push(JetHessianEntry {
+                                index: p as u32,
+                                ..JetHessianEntry::ZERO
+                            });
+                        }
+                        rows.push(JetHessianEntry {
+                            index: q as u32,
+                            coeff: coeff.into(),
+                            ..JetHessianEntry::ZERO
+                        });
+                    }
+                    if rows.len() != start {
+                        rows[start].row_len =
+                            u32::try_from(rows.len() - start - 1).expect("Jet2 row size overflow");
+                    }
+                }
+            }
+        })
+    }
+
     fn record_jet2_impl<const M: usize, const SYMMETRIC: bool>(
         &mut self,
         inputs: &[TapeVar<f64>; M],
         value: f64,
         terms: impl Iterator<Item = RationalJet2Term<M>>,
     ) -> TapeVar<f64> {
+        self.record_jet2_node(inputs, value, |jet, positions, rows, hessian| {
+            let width = jet.inputs.len();
+            for term in terms {
+                for (a, &p) in positions.iter().enumerate() {
+                    let Some(p) = p else {
+                        continue;
+                    };
+                    jet.grad[p].add(term.grad[a]);
+                    if hessian {
+                        let start = rows.len();
+                        for (b, &q) in positions.iter().enumerate() {
+                            if let Some(q) = q {
+                                let paired =
+                                    SYMMETRIC && a != b && term.hess[a][b] != term.hess[b][a];
+                                let coeff = if paired {
+                                    let sym = sym_rational_hess(&term, a, b);
+                                    if sym.is_zero() {
+                                        continue;
+                                    }
+                                    jet.hess[p * width + q].add_value(&sym);
+                                    term.hess[a][b].scale_exp2(-1)
+                                } else {
+                                    let coeff = term.hess[a][b];
+                                    jet.hess[p * width + q].add(coeff);
+                                    if coeff.is_zero() {
+                                        continue;
+                                    }
+                                    coeff
+                                };
+                                if rows.len() == start {
+                                    rows.push(JetHessianEntry {
+                                        index: p as u32,
+                                        ..JetHessianEntry::ZERO
+                                    });
+                                }
+                                rows.push(JetHessianEntry {
+                                    index: q as u32,
+                                    row_len: if paired { 2 } else { 0 },
+                                    coeff,
+                                });
+                                if paired {
+                                    rows.push(JetHessianEntry {
+                                        index: q as u32,
+                                        coeff: term.hess[b][a].scale_exp2(-1),
+                                        ..JetHessianEntry::ZERO
+                                    });
+                                }
+                            }
+                        }
+                        if rows.len() != start {
+                            rows[start].row_len = u32::try_from(rows.len() - start - 1)
+                                .expect("Jet2 row size overflow");
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn record_jet2_node(
+        &mut self,
+        inputs: &[TapeVar<f64>],
+        value: f64,
+        contract: impl FnOnce(&mut TapeJet2Node, &[Option<usize>], &mut Vec<JetHessianEntry>, bool),
+    ) -> TapeVar<f64> {
+        if inputs.iter().all(|x| x.idx == CONST_IDX) {
+            return TapeVar::from_f64(value);
+        }
         flush_active_fast(self);
         assert!(
             inputs
@@ -735,9 +906,6 @@ impl ArenaTape<f64> {
                 .all(|x| x.idx == CONST_IDX || x.tape_id == self.tape_id),
             "TapeVar belongs to a different tape"
         );
-        if inputs.iter().all(|x| x.idx == CONST_IDX) {
-            return TapeVar::from_f64(value);
-        }
         // Keep both placeholder weights finite for reflexive derived equality.
         let uid = NEXT_JET2_UID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |uid| {
@@ -759,21 +927,23 @@ impl ArenaTape<f64> {
         // push_op synchronized the prefix. Do the potentially wide contraction
         // outside the directory lock, and omit Hessians on first-order tapes.
         let mut unique = Vec::new();
-        let positions: [Option<usize>; M] = std::array::from_fn(|a| {
-            let idx = inputs[a].idx;
-            if idx == CONST_IDX {
-                return None;
-            }
-            Some(
-                unique
-                    .iter()
-                    .position(|&input| input == idx)
-                    .unwrap_or_else(|| {
-                        unique.push(idx);
-                        unique.len() - 1
-                    }),
-            )
-        });
+        let positions: Vec<_> = (0..inputs.len())
+            .map(|a| {
+                let idx = inputs[a].idx;
+                if idx == CONST_IDX {
+                    return None;
+                }
+                Some(
+                    unique
+                        .iter()
+                        .position(|&input| input == idx)
+                        .unwrap_or_else(|| {
+                            unique.push(idx);
+                            unique.len() - 1
+                        }),
+                )
+            })
+            .collect();
         let width = unique.len();
         let mut jet = TapeJet2Node {
             inputs: unique,
@@ -791,59 +961,7 @@ impl ArenaTape<f64> {
             rows_len: 0,
         };
         let mut rows = Vec::new();
-        for term in terms {
-            for (a, &p) in positions.iter().enumerate() {
-                let Some(p) = p else {
-                    continue;
-                };
-                jet.grad[p].add(term.grad[a]);
-                if hessian {
-                    let start = rows.len();
-                    for (b, &q) in positions.iter().enumerate() {
-                        if let Some(q) = q {
-                            let paired = SYMMETRIC && a != b && term.hess[a][b] != term.hess[b][a];
-                            let coeff = if paired {
-                                let sym = sym_rational_hess(&term, a, b);
-                                if sym.is_zero() {
-                                    continue;
-                                }
-                                jet.hess[p * width + q].add_value(&sym);
-                                term.hess[a][b].scale_exp2(-1)
-                            } else {
-                                let coeff = term.hess[a][b];
-                                jet.hess[p * width + q].add(coeff);
-                                if coeff.is_zero() {
-                                    continue;
-                                }
-                                coeff
-                            };
-                            if rows.len() == start {
-                                rows.push(JetHessianEntry {
-                                    index: p as u32,
-                                    ..JetHessianEntry::ZERO
-                                });
-                            }
-                            rows.push(JetHessianEntry {
-                                index: q as u32,
-                                row_len: if paired { 2 } else { 0 },
-                                coeff,
-                            });
-                            if paired {
-                                rows.push(JetHessianEntry {
-                                    index: q as u32,
-                                    coeff: term.hess[b][a].scale_exp2(-1),
-                                    ..JetHessianEntry::ZERO
-                                });
-                            }
-                        }
-                    }
-                    if rows.len() != start {
-                        rows[start].row_len =
-                            u32::try_from(rows.len() - start - 1).expect("Jet2 row size overflow");
-                    }
-                }
-            }
-        }
+        contract(&mut jet, &positions, &mut rows, hessian);
         for coeff in jet.grad.iter_mut().chain(&mut jet.hess) {
             coeff.finish();
         }
@@ -887,6 +1005,29 @@ impl ArenaTape<f64> {
         self.record_binary_with_hessian(a, b, a.val * b.val, b.val, a.val, [0.0, 1.0, 0.0])
     }
     pub fn div(&mut self, a: TapeVar<f64>, b: TapeVar<f64>) -> TapeVar<f64> {
+        if (a.idx != CONST_IDX || b.idx != CONST_IDX)
+            && a.val.is_finite()
+            && b.val.is_finite()
+            && b.val != 0.0
+        {
+            if !div_partials_normal(a, b, self.hessian_enabled()) {
+                return self.div_wide(a, b);
+            }
+            if a.val == 0.0 {
+                let b2 = b.val * b.val;
+                let b3 = b2 * b.val;
+                if b2 == 0.0 || b3 == 0.0 {
+                    return self.record_binary_with_hessian(
+                        a,
+                        b,
+                        a.val / b.val,
+                        1.0 / b.val,
+                        0.0,
+                        [0.0; 3],
+                    );
+                }
+            }
+        }
         self.record_binary_with_hessian(
             a,
             b,
@@ -900,12 +1041,29 @@ impl ArenaTape<f64> {
             ],
         )
     }
+    #[cold]
+    #[inline(never)]
+    fn div_wide(&mut self, a: TapeVar<f64>, b: TapeVar<f64>) -> TapeVar<f64> {
+        self.record_jet2_terms(&[a, b], a.val / b.val, &[div_jet2(a.val, b.val)])
+    }
     pub fn exp(&mut self, a: TapeVar<f64>) -> TapeVar<f64> {
         let v = a.val.exp();
         self.record_unary_with_hessian(a, v, v, v)
     }
     pub fn ln(&mut self, a: TapeVar<f64>) -> TapeVar<f64> {
+        if a.idx != CONST_IDX
+            && a.val > 0.0
+            && a.val.is_finite()
+            && !ln_partials_normal(a.val, self.hessian_enabled())
+        {
+            return self.ln_wide(a);
+        }
         self.record_unary_with_hessian(a, a.val.ln(), 1.0 / a.val, -1.0 / (a.val * a.val))
+    }
+    #[cold]
+    #[inline(never)]
+    fn ln_wide(&mut self, a: TapeVar<f64>) -> TapeVar<f64> {
+        self.record_jet2_terms(&[a], a.val.ln(), &[ln_jet2(a.val)])
     }
     pub fn sin(&mut self, a: TapeVar<f64>) -> TapeVar<f64> {
         self.record_unary_with_hessian(a, a.val.sin(), a.val.cos(), -a.val.sin())
@@ -917,7 +1075,32 @@ impl ArenaTape<f64> {
         {
             return None;
         }
-        let nodes = metadata().jet_nodes(self.tape_id, &self.ops, self.ops.capacity() > 0);
+        let tagged = self.ops.iter().any(|op| op.jet_uid().is_some());
+        let nodes = if tagged || optional_state_published() {
+            let mut metadata = metadata();
+            let address = self.ops.as_ptr() as usize;
+            checkpoints().lookup(
+                self.tape_id,
+                &self.ops[..self.mark.min(self.ops.len())],
+                self.ops.capacity() > 0,
+                metadata.checkpoint_recovery(self.tape_id, address, &self.ops),
+            );
+            if tagged {
+                metadata.jet_nodes(self.tape_id, &self.ops, self.ops.capacity() > 0)
+            } else {
+                // Public truncation may have removed the last jet. Retire its
+                // storage, without materializing a node view for a plain sweep.
+                metadata.lookup(
+                    self.tape_id,
+                    &self.ops,
+                    self.ops.capacity() > 0,
+                    self.is_active_scope(),
+                );
+                None
+            }
+        } else {
+            None
+        };
         if let Some(nodes) = nodes {
             let adjoints = self
                 .wide_gradient(output, &nodes.nodes)
@@ -1853,6 +2036,9 @@ impl CheckpointTable {
 static CHECKPOINTS: Mutex<CheckpointTable> = Mutex::new(CheckpointTable::NEW);
 
 fn checkpoints() -> MutexGuard<'static, CheckpointTable> {
+    #[cfg(test)]
+    DIRECTORY_LOCKS.fetch_add(1, Ordering::Relaxed);
+    OPTIONAL_STATE_PUBLISHED.store(true, Ordering::Release);
     CHECKPOINTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2807,6 +2993,9 @@ impl StaticMetadata {
 static METADATA: Mutex<StaticMetadata> = Mutex::new(StaticMetadata::NEW);
 
 fn metadata() -> MutexGuard<'static, StaticMetadata> {
+    #[cfg(test)]
+    DIRECTORY_LOCKS.fetch_add(1, Ordering::Relaxed);
+    OPTIONAL_STATE_PUBLISHED.store(true, Ordering::Release);
     // Expected validation panics must not disable unrelated tapes/threads.
     METADATA
         .lock()
@@ -2881,7 +3070,9 @@ impl ActiveFastState {
 }
 
 fn flush_active_fast<T: Copy>(tape: &ArenaTape<T>) {
-    if let Some(mut state) = ActiveFastState::take_for(tape) {
+    if let Some(mut state) = ActiveFastState::take_for(tape)
+        && state.slot_id.is_some()
+    {
         state.flush(&mut metadata());
     }
 }
@@ -2891,16 +3082,22 @@ struct ActiveFastBoundary<'a>(&'a mut ArenaTape);
 
 impl Drop for ActiveFastBoundary<'_> {
     fn drop(&mut self) {
+        let mut demand = optional_state_published();
         if let Some(mut state) = ActiveFastState::take_for(self.0) {
-            state.flush(&mut metadata());
+            if state.slot_id.is_some() {
+                state.flush(&mut metadata());
+            }
             if state.matches(self.0) {
+                demand = state.hessian_enabled;
                 ACTIVE_FAST.with(|fast| *fast.borrow_mut() = state);
             }
         }
+        SECOND_ORDER_DEMAND.with(|d| d.set(demand));
     }
 }
 
 thread_local! {
+    static SECOND_ORDER_DEMAND: Cell<bool> = const { Cell::new(true) };
     static ACTIVE: RefCell<Option<ArenaTape<f64>>> = const { RefCell::new(None) };
     // Address identity distinguishes clearing the active tape from clearing one
     // of its clones; this address is compared only, never dereferenced.
@@ -2909,6 +3106,10 @@ thread_local! {
 }
 
 fn active_address(slot: &Option<ArenaTape<f64>>) {
+    // Restored/publicly moved tapes are conservatively full order until an
+    // authenticated recording batch establishes their mode. No lookup here:
+    // checkpoint ownership must be recovered before prefix synchronization.
+    SECOND_ORDER_DEMAND.with(|d| d.set(slot.is_none() || optional_state_published()));
     ACTIVE_TAPE.with(|address| {
         address.set(slot.as_ref().map_or(0, |tape| tape as *const _ as usize));
     });
@@ -2930,7 +3131,11 @@ impl TapeGuard {
         ACTIVE.with(|a| {
             let mut slot = a.borrow_mut();
             if let Some(tape) = slot.as_ref() {
-                metadata().finish(tape);
+                if optional_state_published() {
+                    metadata().finish(tape);
+                } else {
+                    flush_active_fast(tape);
+                }
             }
             let current = slot.take();
             *slot = self.previous.take();
@@ -2973,7 +3178,11 @@ impl TapeScope {
         ACTIVE.with(|a| {
             let mut slot = a.borrow_mut();
             if let Some(tape) = slot.as_ref() {
-                metadata().finish(tape);
+                if optional_state_published() {
+                    metadata().finish(tape);
+                } else {
+                    flush_active_fast(tape);
+                }
             }
             let tape = slot.take();
             active_address(&slot);
@@ -2990,6 +3199,7 @@ impl TapeScope {
             let mut slot = a.borrow_mut();
             let tape = slot.as_mut()?;
             flush_active_fast(tape);
+            SECOND_ORDER_DEMAND.with(|d| d.set(true));
             let boundary = ActiveFastBoundary(tape);
             Some(f(boundary.0))
         })
@@ -3134,6 +3344,104 @@ fn active_unary_with_hessian(a: TapeVar<f64>, v: f64, w: f64, h_ll: f64) -> Tape
         }
     })
 }
+
+#[inline]
+fn div_partials_normal(a: TapeVar<f64>, b: TapeVar<f64>, hessian: bool) -> bool {
+    let a_active = a.idx != CONST_IDX;
+    let b_active = b.idx != CONST_IDX;
+    let wa = 1.0 / b.val;
+    let b2 = b.val * b.val;
+    let wb = -a.val / b2;
+    let h_ab = -1.0 / b2;
+    let b3 = b2 * b.val;
+    let h_bb = 2.0 * a.val / b3;
+    // A zero-numerator repair must not discard an active mixed partial when b3 underflows.
+    let a_ok = !a_active
+        || (wa.is_normal()
+            && (!(hessian && b_active) || (b2.is_normal() && h_ab.is_normal() && b3 != 0.0)));
+    let b_ok = !b_active
+        || a.val == 0.0
+        || (b2.is_normal() && wb.is_normal() && (!hessian || (b3.is_normal() && h_bb.is_normal())));
+    a_ok && b_ok
+}
+
+// Keep local partials wide until they contract with the incoming jets.
+#[cold]
+#[inline(never)]
+fn div_jet2(a: f64, b: f64) -> Jet2Term<2> {
+    let (mb, eb) = libm::frexp(b);
+    let eb = i64::from(eb);
+    let wa = ScaledJetCoeff::from_f64(1.0 / mb).scale_exp2(-eb);
+    let h_ab = ScaledJetCoeff::from_f64(-1.0 / (mb * mb)).scale_exp2(-2 * eb);
+    let (wb, h_bb) = if a == 0.0 {
+        (ScaledJetCoeff::ZERO, ScaledJetCoeff::ZERO)
+    } else {
+        let (ma, ea) = libm::frexp(a);
+        let ea = i64::from(ea);
+        (
+            ScaledJetCoeff::from_f64(-ma / (mb * mb)).scale_exp2(ea - 2 * eb),
+            ScaledJetCoeff::from_f64((2.0 * ma) / (mb * mb * mb)).scale_exp2(ea - 3 * eb),
+        )
+    };
+    Jet2Term {
+        grad: [wa, wb],
+        hess: [[ScaledJetCoeff::ZERO, h_ab], [h_ab, h_bb]],
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn tape_div_wide(a: TapeVar<f64>, b: TapeVar<f64>) -> TapeVar<f64> {
+    TapeVar::lift_jet2(&[a, b], a.val / b.val, &div_jet2(a.val, b.val))
+}
+
+#[cold]
+#[inline(never)]
+fn tape_div_scalar_wide(a: TapeVar<f64>, b: f64) -> TapeVar<f64> {
+    let (m, e) = libm::frexp(b);
+    let term = Jet2Term {
+        grad: [ScaledJetCoeff::from_f64(1.0 / m).scale_exp2(-i64::from(e))],
+        hess: [[ScaledJetCoeff::ZERO]],
+    };
+    TapeVar::lift_jet2(&[a], a.val / b, &term)
+}
+
+#[cold]
+#[inline(never)]
+fn scalar_div_tape_wide(a: f64, b: TapeVar<f64>) -> TapeVar<f64> {
+    let div = div_jet2(a, b.val);
+    let term = Jet2Term {
+        grad: [div.grad[1]],
+        hess: [[div.hess[1][1]]],
+    };
+    TapeVar::lift_jet2(&[b], a / b.val, &term)
+}
+
+#[inline]
+fn ln_partials_normal(u: f64, hessian: bool) -> bool {
+    let w = 1.0 / u;
+    let u2 = u * u;
+    let h = -1.0 / u2;
+    w.is_normal() && (!hessian || (u2.is_normal() && h.is_normal()))
+}
+
+#[cold]
+#[inline(never)]
+fn ln_jet2(u: f64) -> Jet2Term<1> {
+    let (m, e) = libm::frexp(u);
+    let e = i64::from(e);
+    Jet2Term {
+        grad: [ScaledJetCoeff::from_f64(1.0 / m).scale_exp2(-e)],
+        hess: [[ScaledJetCoeff::from_f64(-1.0 / (m * m)).scale_exp2(-2 * e)]],
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn tape_ln_wide(a: TapeVar<f64>, value: f64, u: f64) -> TapeVar<f64> {
+    TapeVar::lift_jet2(&[a], value, &ln_jet2(u))
+}
+
 impl fmt::Display for TapeVar<f64> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.val)
@@ -3170,6 +3478,28 @@ impl Mul for TapeVar<f64> {
 impl Div for TapeVar<f64> {
     type Output = Self;
     fn div(self, o: Self) -> Self {
+        if self.idx == CONST_IDX && o.idx == CONST_IDX {
+            return Self::from_f64(self.val / o.val);
+        }
+        if self.val.is_finite() && o.val.is_finite() && o.val != 0.0 {
+            if !div_partials_normal(self, o, Self::needs_second_order()) {
+                return tape_div_wide(self, o);
+            }
+            if self.val == 0.0 {
+                let b2 = o.val * o.val;
+                let b3 = b2 * o.val;
+                if b2 == 0.0 || b3 == 0.0 {
+                    return active_binary_with_hessian(
+                        self,
+                        o,
+                        self.val / o.val,
+                        1.0 / o.val,
+                        0.0,
+                        [0.0; 3],
+                    );
+                }
+            }
+        }
         active_binary_with_hessian(
             self,
             o,
@@ -3211,6 +3541,14 @@ impl Mul<f64> for TapeVar<f64> {
 impl Div<f64> for TapeVar<f64> {
     type Output = Self;
     fn div(self, o: f64) -> Self {
+        if self.idx != CONST_IDX
+            && self.val.is_finite()
+            && o.is_finite()
+            && o != 0.0
+            && !(1.0 / o).is_normal()
+        {
+            return tape_div_scalar_wide(self, o);
+        }
         active_unary(self, self.val / o, 1.0 / o)
     }
 }
@@ -3255,6 +3593,25 @@ impl Mul<TapeVar<f64>> for f64 {
 impl Div<TapeVar<f64>> for f64 {
     type Output = TapeVar<f64>;
     fn div(self, o: TapeVar<f64>) -> TapeVar<f64> {
+        if o.idx != CONST_IDX && self.is_finite() && o.val.is_finite() && o.val != 0.0 {
+            let b2 = o.val * o.val;
+            let b3 = b2 * o.val;
+            if self == 0.0 {
+                if b2 == 0.0 || b3 == 0.0 {
+                    return active_unary_with_hessian(o, self / o.val, 0.0, 0.0);
+                }
+            } else {
+                let w = -self / b2;
+                let h = 2.0 * self / b3;
+                let hessian = TapeVar::<f64>::needs_second_order();
+                if !(b2.is_normal()
+                    && w.is_normal()
+                    && (!hessian || (b3.is_normal() && h.is_normal())))
+                {
+                    return scalar_div_tape_wide(self, o);
+                }
+            }
+        }
         active_unary_with_hessian(
             o,
             self / o.val,
@@ -3264,6 +3621,27 @@ impl Div<TapeVar<f64>> for f64 {
     }
 }
 impl Real for TapeVar<f64> {
+    #[inline]
+    fn needs_second_order() -> bool {
+        SECOND_ORDER_DEMAND.with(Cell::get)
+    }
+    fn lift_jet2_fn(
+        inputs: &[Self],
+        value: f64,
+        grad: impl Fn(usize) -> ScaledJetCoeff,
+        hess: impl Fn(usize, usize) -> ScaledJetCoeff,
+    ) -> Self {
+        if inputs.iter().all(|x| x.idx == CONST_IDX) {
+            return Self::from_f64(value);
+        }
+        ACTIVE.with(|cell| {
+            cell.borrow_mut()
+                .as_mut()
+                .expect("attempted to operate on TapeVar without an active tape")
+                .record_jet2_fn(inputs, value, grad, hess)
+        })
+    }
+
     fn lift_jet2_rational_terms<const M: usize>(
         inputs: &[Self; M],
         value: f64,
@@ -3331,6 +3709,13 @@ impl Real for TapeVar<f64> {
         active_unary_with_hessian(self, self.val.exp_m1(), g, g)
     }
     fn ln(self) -> Self {
+        if self.idx != CONST_IDX
+            && self.val > 0.0
+            && self.val.is_finite()
+            && !ln_partials_normal(self.val, Self::needs_second_order())
+        {
+            return tape_ln_wide(self, self.val.ln(), self.val);
+        }
         active_unary_with_hessian(
             self,
             self.val.ln(),
@@ -3340,6 +3725,13 @@ impl Real for TapeVar<f64> {
     }
     fn ln_1p(self) -> Self {
         let x1 = 1.0 + self.val;
+        if self.idx != CONST_IDX
+            && x1 > 0.0
+            && x1.is_finite()
+            && !ln_partials_normal(x1, Self::needs_second_order())
+        {
+            return tape_ln_wide(self, self.val.ln_1p(), x1);
+        }
         active_unary_with_hessian(self, self.val.ln_1p(), 1.0 / x1, -1.0 / (x1 * x1))
     }
     fn sin(self) -> Self {
@@ -3894,6 +4286,29 @@ mod tests {
 
     #[test]
     fn plain_prefix_clones_keep_independent_late_derivatives() {
+        let next = AtomicU32::new(u32::MAX - 1);
+        assert_eq!(allocate_tape_id(&next), Ok(u32::MAX - 1));
+        assert!(allocate_tape_id(&next).is_err());
+        assert!(allocate_tape_id(&next).is_err());
+        assert_eq!(next.load(Ordering::Relaxed), u32::MAX);
+        if !optional_state_published() {
+            let before = DIRECTORY_LOCKS.load(Ordering::Relaxed);
+            let guard = TapeScope::guard();
+            let x = TapeScope::with_active(|t| t.input(2.0));
+            let out = x * x;
+            TapeScope::with_active(|t| {
+                t.set_mark();
+                t.rewind_to_mark();
+            });
+            let mut plain = guard.stop().unwrap();
+            assert_eq!(plain.gradient_from(out).gradient(x), 4.0);
+            plain.clear();
+            assert_eq!(plain.ops.capacity(), 0);
+            if !optional_state_published() {
+                assert_eq!(DIRECTORY_LOCKS.load(Ordering::Relaxed), before);
+            }
+        }
+
         let empty = ArenaTape::<f64>::new();
         let copy = empty.clone();
         assert_eq!(copy.ops.capacity(), 0);
@@ -4772,6 +5187,65 @@ mod tests {
                 ((x * y).exp() + (x / y).ln()) * (x - y).norm_cdf(),
             ]
         }
+        {
+            let guard = TapeScope::guard();
+            let [a, b] = TapeScope::with_active(|t| [t.input(1.2), t.input(0.8)]);
+            let outputs = [a / b, a / b.val, a.val / b, a.ln(), a.ln_1p()];
+            let weights = [
+                [1.0 / b.val, -a.val / (b.val * b.val)],
+                [1.0 / b.val, 0.0],
+                [-a.val / (b.val * b.val), 0.0],
+                [1.0 / a.val, 0.0],
+                [1.0 / (1.0 + a.val), 0.0],
+            ];
+            TapeScope::with_active(|t| {
+                t.div(a, b);
+                t.ln(a);
+                let ca = t.constant(1e-150);
+                let cb = t.constant(1e150);
+                let before = t.len();
+                assert_eq!(t.div(ca, cb).idx as usize, before);
+                assert_eq!(t.ln(ca).idx as usize, before + 1);
+            });
+            let ca = TapeVar::from_f64(1e-150);
+            let cb = TapeVar::from_f64(1e150);
+            for constant in [ca / cb, ca / 1e308, 1e150 / cb, ca.ln(), cb.ln_1p()] {
+                assert_eq!(constant.idx, CONST_IDX);
+            }
+            // Invalid domains and IEEE-special operands retain their raw records.
+            for value in [0.0, -1.0, -2.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+                let x = TapeScope::with_active(|t| t.input(value));
+                let _ = [
+                    x / x,
+                    x / 0.0,
+                    x / f64::INFINITY,
+                    1.0 / x,
+                    x.ln(),
+                    x.ln_1p(),
+                ];
+                TapeScope::with_active(|t| {
+                    t.div(x, x);
+                    t.ln(x);
+                });
+            }
+            let tiny = TapeScope::with_active(|t| t.input(1e-200));
+            let zero_quotients = [
+                0.0 / tiny,
+                TapeVar::zero() / tiny,
+                TapeScope::with_active(|t| t.div(TapeVar::zero(), tiny)),
+            ];
+            let mut tape = guard.stop().unwrap();
+            assert!(tape.ops.iter().all(|op| op.jet_uid().is_none()));
+            for out in zero_quotients {
+                assert_eq!(tape.gradient_from(out).gradient(tiny), 0.0);
+            }
+            for (out, weights) in outputs.into_iter().zip(weights) {
+                let op = tape.ops[out.idx as usize];
+                assert_eq!(op.w_lhs.to_bits(), weights[0].to_bits());
+                assert_eq!(op.w_rhs.to_bits(), weights[1].to_bits());
+            }
+            tape.clear();
+        }
         for (x0, y0) in [(0.4, 0.7), (1.2, 0.8)] {
             let expected = cases(Dual2::<2>::variable(x0, 0), Dual2::variable(y0, 1));
             let guard = TapeScope::guard_with_hessian_capacity(128);
@@ -4780,6 +5254,195 @@ mod tests {
             let tape = guard.stop().unwrap();
             for (out, expected) in outputs.iter().zip(expected) {
                 assert_jet(tape.value_grad_and_hessian(out, &vars), expected);
+            }
+        }
+
+        fn close(actual: f64, expected: f64) {
+            if expected == 0.0 {
+                assert_eq!(actual, expected);
+            } else {
+                assert!(
+                    ((actual - expected) / expected).abs() < 1e-13,
+                    "{actual:e} != {expected:e}"
+                );
+            }
+        }
+        fn check<const N: usize>(
+            tape: &ArenaTape,
+            out: TapeVar,
+            vars: &[TapeVar; N],
+            expected: Dual2<N>,
+            hessian: bool,
+        ) {
+            close(out.val, expected.val);
+            let adjoints = tape.gradient_from(out);
+            for (var, d1) in vars.iter().zip(expected.d1) {
+                close(adjoints.gradient(*var), d1);
+            }
+            if hessian {
+                let (_, grad, hess) = tape.value_grad_and_hessian(&out, vars);
+                for (actual, expected) in grad.into_iter().zip(expected.d1) {
+                    close(actual, expected);
+                }
+                for (actual, expected) in hess.iter().flatten().zip(expected.d2.iter().flatten()) {
+                    close(*actual, *expected);
+                }
+            }
+        }
+        let subnormal = f64::MIN_POSITIVE * 0.25;
+        for hessian in [false, true] {
+            let scope = || {
+                if hessian {
+                    TapeScope::guard_with_hessian()
+                } else {
+                    TapeScope::guard()
+                }
+            };
+            for b0 in [1e-120, 1e-200, subnormal, 1e200, 1e308] {
+                let scale = b0;
+                let ad = Dual2 {
+                    val: 0.0,
+                    d1: [scale, 0.0],
+                    d2: [[0.0; 2]; 2],
+                };
+                let bd = Dual2 {
+                    val: b0,
+                    d1: [0.0, scale],
+                    d2: [[0.0; 2]; 2],
+                };
+                let guard = scope();
+                let (vars, a_zero, b) = TapeScope::with_active(|t| {
+                    let vars = [t.input(0.0), t.input(0.0)];
+                    (
+                        vars,
+                        t.record_unary_with_hessian(vars[0], 0.0, scale, 0.0),
+                        t.record_unary_with_hessian(vars[1], b0, scale, 0.0),
+                    )
+                });
+                let zero_quotients = [
+                    0.0 / b,
+                    TapeVar::zero() / b,
+                    TapeScope::with_active(|t| t.div(TapeVar::zero(), b)),
+                ];
+                let active_quotients = [a_zero / b, TapeScope::with_active(|t| t.div(a_zero, b))];
+                let mut tape = guard.stop().unwrap();
+                for out in zero_quotients {
+                    assert!(tape.ops[out.idx as usize].jet_uid().is_none());
+                }
+                for (out, expected) in zero_quotients
+                    .map(|out| (out, 0.0 / bd))
+                    .into_iter()
+                    .chain(active_quotients.map(|out| (out, ad / bd)))
+                {
+                    assert_eq!(out.val, expected.val);
+                    let adjoints = tape.gradient_from(out);
+                    assert_eq!(vars.map(|var| adjoints.gradient(var)), expected.d1);
+                    if hessian {
+                        let (value, grad, hess) = tape.value_grad_and_hessian(&out, &vars);
+                        assert_eq!(value, expected.val);
+                        assert_eq!(grad, expected.d1);
+                        assert_eq!(hess, expected.d2.map(Vec::from));
+                    }
+                }
+                tape.clear();
+            }
+            for (values, seeds) in [
+                ([1e-150, 1e150, 1e-150], [1e-150, 1e150, 1e-150]),
+                ([1e150, -1e-150, 1e150], [1e150, -1e-150, 1e150]),
+                ([0.0, 1e200, 1.0], [1e200, 1e200, 1.0]),
+                ([subnormal, subnormal, 1.0], [subnormal, subnormal, 1.0]),
+            ] {
+                let dual: [Dual2<3>; 3] = core::array::from_fn(|i| {
+                    let mut d = Dual2::from_value(values[i]);
+                    d.d1[i] = seeds[i];
+                    d
+                });
+                let expected = (dual[0] / dual[1]) / dual[2];
+                let guard = scope();
+                let (vars, [a, b, c]) = TapeScope::with_active(|t| {
+                    let vars = [t.input(0.0), t.input(0.0), t.input(0.0)];
+                    let inputs: [_; 3] = core::array::from_fn(|i| {
+                        t.record_unary_with_hessian(vars[i], values[i], seeds[i], 0.0)
+                    });
+                    (vars, inputs)
+                });
+                let scoped = (a / b) / c;
+                let explicit = TapeScope::with_active(|t| {
+                    let quotient = t.div(a, b);
+                    t.div(quotient, c)
+                });
+                let mut tape = guard.stop().unwrap();
+                for out in [scoped, explicit] {
+                    check(&tape, out, &vars, expected, hessian);
+                }
+                tape.clear();
+            }
+            for (a0, b0) in [
+                (1e150, 1e308),
+                (1e308, 1e308),
+                (1e-150, 1e150),
+                (subnormal, subnormal),
+            ] {
+                let dual = |val| Dual2 {
+                    val,
+                    d1: [val],
+                    d2: [[val]],
+                };
+                let guard = scope();
+                let (x, a, b) = TapeScope::with_active(|t| {
+                    let x = t.input(0.0);
+                    (
+                        x,
+                        t.record_unary_with_hessian(x, a0, a0, a0),
+                        t.record_unary_with_hessian(x, b0, b0, b0),
+                    )
+                });
+                let outputs = [
+                    (a / b0, dual(a0) / b0),
+                    (a / TapeVar::from_f64(b0), dual(a0) / b0),
+                    (a0 / b, a0 / dual(b0)),
+                    (TapeVar::from_f64(a0) / b, a0 / dual(b0)),
+                ];
+                let mut tape = guard.stop().unwrap();
+                for (out, expected) in outputs {
+                    check(&tape, out, &[x], expected, hessian);
+                }
+                tape.clear();
+            }
+            for value in [1e200, 1e-200, 1e308, subnormal] {
+                let guard = scope();
+                let (x, a) = TapeScope::with_active(|t| {
+                    let x = t.input(0.0);
+                    (x, t.record_unary_with_hessian(x, value, value, 0.0))
+                });
+                let expected = Dual2 {
+                    val: value.ln(),
+                    d1: [1.0],
+                    d2: [[-1.0]],
+                };
+                let scoped = a.ln();
+                let log1p = a.ln_1p();
+                let explicit = TapeScope::with_active(|t| t.ln(a));
+                let mut tape = guard.stop().unwrap();
+                for out in [scoped, explicit] {
+                    check(&tape, out, &[x], expected, hessian);
+                    if !hessian && (1.0 / value).is_normal() {
+                        assert!(tape.ops[out.idx as usize].jet_uid().is_none());
+                    }
+                }
+                check(
+                    &tape,
+                    log1p,
+                    &[x],
+                    Dual2 {
+                        val: value,
+                        d1: [value],
+                        d2: [[0.0]],
+                    }
+                    .ln_1p(),
+                    hessian,
+                );
+                tape.clear();
             }
         }
     }

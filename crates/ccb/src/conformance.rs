@@ -1050,6 +1050,8 @@ pub fn evaluate_cross_engine_conformance(
         .monte_carlo_confidence_interval()
         .standard_error
         .max(0.0);
+    // A heuristic cross-engine diagnostic, not statistical certification:
+    // the reference is a heterogeneous mean and the SE has a fixed floor.
     let lsmc_within_confidence_band = (lsmc.total_price - deterministic_mean_price).abs()
         <= config.lsmc_sigma_multiplier * lsmc_standard_error.max(0.5)
             + config.max_deterministic_price_spread;
@@ -1078,8 +1080,8 @@ pub fn evaluate_cross_engine_conformance(
     })
 }
 
-/// Compare the bounded trigger DFA with literal rolling-window enumeration on
-/// a small probability tree.
+/// First-hit (absorbing) probability comparison against literal path enumeration.
+/// This is not current rolling eligibility after a prior trigger has expired.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TriggerEnumerationAuditReport {
     pub window_days: u16,
@@ -1207,4 +1209,46 @@ pub fn verify_trigger_automaton_against_brute_force(
         absolute_discrepancy,
         exact_match_within_1e14: absolute_discrepancy <= 1e-14,
     })
+}
+
+/// Current rolling-active probability under independent supplied session hits.
+/// Unlike the first-hit diagnostic, this transition is never absorbing.
+pub fn rolling_trigger_active_probability(
+    rule: TriggerRule,
+    history: &[bool],
+    probabilities: &[f64],
+) -> Result<f64, CcbError> {
+    if rule.window_days == 0
+        || rule.window_days > 16
+        || rule.required_days == 0
+        || rule.required_days > rule.window_days
+        || probabilities
+            .iter()
+            .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
+    {
+        return Err(CbPricingError::InvalidInput(
+            "invalid rolling-active probability inputs".into(),
+        ));
+    }
+    let space = TriggerStateSpace::new(rule, 65_536).map_err(CbPricingError::Data)?;
+    let mut state = 0;
+    for &hit in history {
+        state = space.next_state(state, hit);
+    }
+    let mut mass = vec![0.0; space.state_count];
+    mass[state] = 1.0;
+    for &p in probabilities {
+        let mut next = vec![0.0; mass.len()];
+        for (state, m) in mass.iter().enumerate() {
+            next[space.next_state(state, true)] += m * p;
+            next[space.next_state(state, false)] += m * (1.0 - p);
+        }
+        mass = next;
+    }
+    Ok(mass
+        .iter()
+        .enumerate()
+        .filter(|(s, _)| space.is_triggered(*s))
+        .map(|(_, m)| m)
+        .sum())
 }

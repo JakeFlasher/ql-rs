@@ -4350,3 +4350,38 @@ fn w11_nss_loading_crossover_jets_match_integrated_forward() {
         assert!((df.d2[2][2] - (f.val * f.val - f.d1[2]) * df.val).abs() < 1e-15);
     }
 }
+
+#[test]
+fn w16_zero_rate_amortization_and_mbs_oas_mixed_lift() {
+    use ql_ad::{Dual2, Real};
+    use ql_curves::FlatForwardCurve;
+    use ql_fixed_income::{MbsBurnoutOasSpec, analyze_mbs_burnout_oas_ad, sinking_notionals};
+    use ql_time::Date;
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let balances = sinking_notionals(2, D::variable(0.0, 0), 1, c(100.0));
+    assert_eq!(balances[1].val, 50.0);
+    assert!((balances[1].d1[0] - 25.0).abs() < 1e-13);
+    assert!((balances[1].d2[0][0] + 25.0).abs() < 1e-12);
+    let s = MbsBurnoutOasSpec {
+        market_price: D::variable(95.0, 0),
+        original_balance: c(100.0),
+        wac: c(0.0),
+        pass_through_rate: c(0.0),
+        term_months: 2,
+        seasoning_months: 0,
+        turnover_cpr: c(0.0),
+        max_refi_cpr: c(0.0),
+        refi_slope: c(1.0),
+        refi_incentive_threshold: c(0.0),
+        burnout_beta: c(0.0),
+        primary_secondary_spread: c(0.0),
+    };
+    let curve = FlatForwardCurve::new(Date(0), c(0.02));
+    let got = analyze_mbs_burnout_oas_ad(&s, &curve).oas;
+    let z = ((c(1.0) + s.market_price * 0.08).sqrt() - 1.0) * 0.5;
+    let expected = -z.ln() * 12.0 - 0.02;
+    assert!((got.val - expected.val).abs() < 2e-12);
+    assert!((got.d1[0] - expected.d1[0]).abs() < 2e-13);
+    assert!((got.d2[0][0] - expected.d2[0][0]).abs() < 2e-13);
+}

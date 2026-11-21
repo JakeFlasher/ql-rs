@@ -2716,3 +2716,33 @@ fn vg_dimensionless_series_retains_small_nu_and_shifted_jets() {
         re.d2[0][0]
     );
 }
+
+#[test]
+fn w16_bates_closed_cf_price_preserves_homogeneous_mixed_jet() {
+    use ql_levy::{
+        ContTankovBatesSvjPideSpec, try_evaluate_cont_tankov_bates_svj_characteristic_and_pide,
+    };
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let scale = D::variable(1.0, 0);
+    let s = ContTankovBatesSvjPideSpec {
+        spot: scale * 100.0,
+        strike: scale * 120.0,
+        maturity: c(2.0),
+        risk_free_rate: c(0.02),
+        dividend_yield: c(0.01),
+        v0: c(0.04),
+        kappa: c(0.5),
+        theta: c(0.06),
+        sigma_v: c(0.45),
+        rho: c(0.6),
+        jump_intensity_lambda: c(0.15),
+        jump_mean_mu_j: c(-0.1),
+        jump_std_sigma_j: c(0.2),
+    };
+    let r = try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&s).unwrap();
+    for p in [r.bates_svj_call_price, r.bates_svj_put_price] {
+        assert!((p.d1[0] - p.val).abs() < 1e-10, "{p:?}");
+        assert!(p.d2[0][0].abs() < 1e-9, "{p:?}");
+    }
+}

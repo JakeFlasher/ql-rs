@@ -175,60 +175,148 @@ pub struct RsmAsc470DebtModificationReport<T: Real = f64> {
     pub tdr_creditor_concession_loss: T,
 }
 
-fn evaluate_rsm_asc470_debt_modification_and_restructuring_pv_mod_with_discount<T: Real>(
-    s: &RsmAsc470DebtModificationSpec<T>,
-    rr: T,
-    disc: T,
-) -> T {
-    let annuity = (T::one() - disc) / rr;
-    s.modified_coupon_rate * s.modified_par * annuity
-        + s.modified_par * disc
-        + s.lender_fee_paid
-        + s.conversion_option_fv_change
+// Analytic continuations on bounded dimensionless domains. Both derivatives
+// are retained at zero; outside the local radius use expm1/log1p directly.
+fn expm1_ratio<T: Real>(x: T) -> (T, T) {
+    if x.val().abs() <= 0.5 {
+        let mut e = T::one();
+        let mut de = T::zero();
+        for k in (2..=25).rev() {
+            de = (e + x * de) / k as f64;
+            e = T::one() + x * e / k as f64;
+        }
+        (e, de)
+    } else {
+        (
+            x.exp_m1() / x,
+            ((x - T::one()) * x.exp() + T::one()) / (x * x),
+        )
+    }
+}
+fn discrete_annuity<T: Real>(r: T, n: T) -> (T, T, T) {
+    let (l, dl) = if r.val().abs() <= 1.0 / 32.0 {
+        let mut l = T::from_f64(1.0 / 25.0);
+        let mut dl = T::zero();
+        for k in (1..25).rev() {
+            dl = l + r * dl;
+            l = r * l
+                + if k % 2 == 0 {
+                    -1.0 / k as f64
+                } else {
+                    1.0 / k as f64
+                };
+        }
+        (l, dl)
+    } else {
+        (r.ln_1p() / r, (r / (r + 1.0) - r.ln_1p()) / (r * r))
+    };
+    let x = -n * r.ln_1p();
+    let (e, de) = expm1_ratio(x);
+    (n * l * e, n * (dl * e - n * l * de / (r + 1.0)), x.exp())
 }
 
-pub fn evaluate_rsm_asc470_debt_modification_and_restructuring<T: Real>(
+pub fn try_evaluate_rsm_asc470_debt_modification_and_restructuring<T: Real>(
     s: &RsmAsc470DebtModificationSpec<T>,
-) -> RsmAsc470DebtModificationReport<T> {
-    let rr_orig = s.original_effective_rate.max_val(T::from_f64(1e-10));
-    let disc_orig = (-((T::one() + rr_orig).ln() * s.remaining_years)).exp();
-    let annuity_orig = (T::one() - disc_orig) / rr_orig;
-    let pv_orig =
-        s.original_coupon_rate * s.original_par * annuity_orig + s.original_par * disc_orig;
-    let pv_modified = evaluate_rsm_asc470_debt_modification_and_restructuring_pv_mod_with_discount(
-        s, rr_orig, disc_orig,
+) -> Result<RsmAsc470DebtModificationReport<T>, String> {
+    let inputs = [
+        s.original_effective_rate,
+        s.remaining_years,
+        s.original_coupon_rate,
+        s.original_par,
+        s.modified_coupon_rate,
+        s.modified_par,
+        s.lender_fee_paid,
+        s.conversion_option_fv_change,
+        s.market_exit_yield,
+        s.carrying_amount,
+    ];
+    if inputs.iter().any(|x| !x.all_lanes_finite())
+        || s.original_effective_rate.val() <= -1.0
+        || s.remaining_years.val() <= 0.0
+        || s.modified_par.val() <= 0.0
+        || s.modified_coupon_rate.val() < 0.0
+    {
+        return Err("invalid debt-modification inputs".into());
+    }
+    let (ann_orig, _, disc_orig) = discrete_annuity(s.original_effective_rate, s.remaining_years);
+    let pv_orig = s.original_coupon_rate * s.original_par * ann_orig + s.original_par * disc_orig;
+    let cash_pv = |r: T| {
+        let (ann, _, disc) = discrete_annuity(r, s.remaining_years);
+        s.modified_coupon_rate * s.modified_par * ann
+            + s.modified_par * disc
+            + s.lender_fee_paid
+            + s.conversion_option_fv_change
+    };
+    let pv_modified = cash_pv(s.original_effective_rate);
+    let n = s.remaining_years.val();
+    let coupon = s.modified_coupon_rate.val() * s.modified_par.val();
+    let par = s.modified_par.val();
+    let fees = s.lender_fee_paid.val() + s.conversion_option_fv_change.val();
+    let target = s.carrying_amount.val();
+    if target <= fees {
+        return Err("unidentifiable modified effective yield".into());
+    }
+    let residual = |r| {
+        let (ann, _, disc) = discrete_annuity(r, n);
+        coupon * ann + par * disc + fees - target
+    };
+    let lo = (-500.0 / n).max(-30.0).exp_m1();
+    let mut hi = s.market_exit_yield.val().max(0.1);
+    for _ in 0..64 {
+        if residual(hi) <= 0.0 {
+            break;
+        }
+        hi = 2.0 * hi + 1.0;
+    }
+    let root = ql_math::brent_solve(residual, lo, hi, 1e-13, 200).map_err(|e| e.to_string())?;
+    if residual(root).abs() > 1e-9 * target.abs().max(1.0) {
+        return Err("effective-yield residual exceeds tolerance".into());
+    }
+    let rr = T::from_f64(root);
+    let (_, d_ann, disc) = discrete_annuity(rr, s.remaining_years);
+    let slope = s.modified_coupon_rate * s.modified_par * d_ann
+        - s.modified_par * s.remaining_years * disc / (rr + 1.0);
+    let (aj, _, dj) = discrete_annuity(
+        ql_ad::Dual2::<1>::variable(root, 0),
+        ql_ad::Dual2::from_value(n),
     );
+    let curvature = (aj * coupon + dj * par).d2[0][0];
+    let r = ql_ad::try_ift_lift_1d(root, |r| cash_pv(r) - s.carrying_amount, slope, curvature)
+        .map_err(|e| e.to_string())?;
     let pct = (pv_modified - pv_orig).abs() / pv_orig.abs().max_val(T::from_f64(1e-12));
     let weight = T::one() / (T::one() + (-(T::from_f64(50.0) * (pct - T::from_f64(0.10)))).exp());
-    let mut r = s.market_exit_yield.max_val(T::from_f64(1e-6));
-    for _ in 0..8 {
-        let rr = r.max_val(T::from_f64(1e-8));
-        let n = s.remaining_years;
-        let ln_1p_r = (T::one() + rr).ln();
-        let disc = (-(ln_1p_r * n)).exp();
-        let pv = evaluate_rsm_asc470_debt_modification_and_restructuring_pv_mod_with_discount(
-            s, rr, disc,
-        );
-        let d_ann = (n * disc * rr / (T::one() + rr) - (T::one() - disc)) / (rr * rr);
-        let deriv = s.modified_coupon_rate * s.modified_par * d_ann
-            - s.modified_par * n * disc / (T::one() + rr);
-        let safe_deriv = if deriv.abs() < T::from_f64(1e-10) {
-            T::from_f64(-1e-10)
-        } else {
-            deriv
-        };
-        r -= (pv - s.carrying_amount) / safe_deriv;
-    }
-    let concession = (s.carrying_amount - pv_modified).max_val(T::zero());
-    RsmAsc470DebtModificationReport {
+    let report = RsmAsc470DebtModificationReport {
         pv_original_cashflows_at_orig_eir: pv_orig,
         pv_modified_cashflows_at_orig_eir: pv_modified,
         asc470_50_pv_difference_pct: pct,
         smooth_extinguishment_weight: weight,
         extinguishment_gain_or_loss: s.carrying_amount - pv_modified,
         prospective_modified_eir: r,
-        tdr_creditor_concession_loss: concession,
+        tdr_creditor_concession_loss: (s.carrying_amount - pv_modified).max_val(T::zero()),
+    };
+    if [
+        report.pv_original_cashflows_at_orig_eir,
+        report.pv_modified_cashflows_at_orig_eir,
+        report.asc470_50_pv_difference_pct,
+        report.smooth_extinguishment_weight,
+        report.extinguishment_gain_or_loss,
+        report.prospective_modified_eir,
+        report.tdr_creditor_concession_loss,
+    ]
+    .iter()
+    .any(|x| !x.all_lanes_finite())
+    {
+        Err("non-finite debt-modification valuation".into())
+    } else {
+        Ok(report)
     }
+}
+
+pub fn evaluate_rsm_asc470_debt_modification_and_restructuring<T: Real>(
+    s: &RsmAsc470DebtModificationSpec<T>,
+) -> RsmAsc470DebtModificationReport<T> {
+    try_evaluate_rsm_asc470_debt_modification_and_restructuring(s)
+        .expect("invalid debt-modification calibration; use the checked sibling")
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DuffieSingletonLelandToftSpec<T: Real = f64> {
@@ -254,6 +342,38 @@ pub struct DuffieSingletonLelandToftReport<T: Real = f64> {
     pub endogenous_equity_value: T,
     pub structural_credit_spread_bps: T,
 }
+pub fn try_evaluate_duffie_singleton_leland_toft_capital_structure<T: Real>(
+    s: &DuffieSingletonLelandToftSpec<T>,
+) -> Result<DuffieSingletonLelandToftReport<T>, &'static str> {
+    let fields = [
+        s.unlevered_asset_value,
+        s.annual_coupon_c,
+        s.debt_principal_p,
+        s.rollover_maturity_t,
+        s.corporate_tax_rate,
+        s.bankruptcy_cost_alpha,
+        s.asset_payout_rate,
+        s.risk_free_rate,
+        s.asset_volatility,
+    ];
+    if fields.iter().any(|x| !x.all_lanes_finite())
+        || s.risk_free_rate.val() <= 0.0
+        || s.asset_volatility.val() <= 0.0
+        || s.rollover_maturity_t.val() <= 0.0
+        || s.unlevered_asset_value.val() <= 0.0
+    {
+        return Err("invalid or divergent structural-credit perpetuity");
+    }
+    let out = evaluate_duffie_singleton_leland_toft_capital_structure(s);
+    if !out.total_levered_firm_value.all_lanes_finite()
+        || !out.risky_debt_fair_value.all_lanes_finite()
+    {
+        Err("non-finite structural-credit perpetuity")
+    } else {
+        Ok(out)
+    }
+}
+
 pub fn evaluate_duffie_singleton_leland_toft_capital_structure<T: Real>(
     s: &DuffieSingletonLelandToftSpec<T>,
 ) -> DuffieSingletonLelandToftReport<T> {
@@ -432,18 +552,54 @@ pub fn evaluate_lando_jlt_markov_rating_migration<T: Real>(
     let b_ig = df_rf * surv_ig;
     let b_hy = df_rf * surv_hy;
     let b_ccc = df_rf * surv_ccc;
-    let (s_ig_bps, s_hy_bps) = if mat.val().abs() < 1e-4 {
-        let q2 = evaluate_lando_jlt_markov_rating_migration_matmul4(&generator, &generator);
-        let q3 = evaluate_lando_jlt_markov_rating_migration_matmul4(&q2, &generator);
+    let norm_q = generator
+        .iter()
+        .map(|row| row.iter().map(|x| x.val().abs()).sum::<f64>())
+        .fold(0.0, f64::max)
+        .max(1.0);
+    let (s_ig_bps, s_hy_bps) = if mat.val().abs() * norm_q <= 1.0 / 16.0 {
+        // Log-survival series in the dimensionless generator, not a fixed
+        // time cutoff that becomes inaccurate for large intensities.
+        let a = generator.map(|row| row.map(|x| x / norm_q));
+        let mut power = a;
+        let mut coeff = [[T::zero(); 2]; 26];
+        let mut factorial = 1.0;
+        for (n, row) in coeff.iter_mut().enumerate().skip(1) {
+            factorial *= n as f64;
+            for i in 0..2 {
+                row[i] = -lgd * power[i][3] / factorial;
+            }
+            if n != 25 {
+                power = evaluate_lando_jlt_markov_rating_migration_matmul4(&power, &a);
+            }
+        }
         let spread = |i: usize| {
-            let a = lgd * generator[i][3];
-            let b = lgd * q2[i][3] * 0.5;
-            let c = lgd * q3[i][3] / 6.0;
-            (a + (b + a * a * 0.5) * mat + (c + a * b + a * a * a / 3.0) * mat * mat) * 1e4
+            let mut log = [T::zero(); 26];
+            for n in 1..=25 {
+                let mut convolution = T::zero();
+                for k in 1..n {
+                    convolution += log[k] * coeff[n - k][i] * k as f64;
+                }
+                log[n] = coeff[n][i] - convolution / n as f64;
+            }
+            let mut out = log[25];
+            for n in (1..25).rev() {
+                out = out * (mat * norm_q) + log[n];
+            }
+            out * (-1e4 * norm_q)
         };
         (spread(0), spread(1))
     } else {
-        (-surv_ig.ln() / mat * 1e4, -surv_hy.ln() / mat * 1e4)
+        let spread = |i: usize, survival: T| {
+            let loss = lgd * p_q[i][3];
+            let log = if loss.val() < 0.5 {
+                (-loss).ln_1p()
+            } else {
+                survival.ln()
+            };
+            -log / mat * 1e4
+        };
+        (spread(0, surv_ig), spread(1, surv_hy))
     };
 
     LandoJltMarkovMigrationReport {
@@ -690,29 +846,68 @@ pub struct BieleckiRatingStepUpCouponBondReport<T: Real = f64> {
     pub downgrade_loss_hedge_ratio: T,
 }
 
+/// Exponential of a two-state transient Markov generator. Row deficits are
+/// default intensities; zero/repeated eigenvalues retain their full jets.
+pub fn try_markov_transition_2x2<T: Real>(
+    a: [[T; 2]; 2],
+    dt: T,
+) -> Result<[[T; 2]; 2], &'static str> {
+    if !dt.all_lanes_finite()
+        || dt.val() < 0.0
+        || a.iter().flatten().any(|x| !x.all_lanes_finite())
+        || a[0][1].val() < 0.0
+        || a[1][0].val() < 0.0
+        || a.iter().any(|row| row[0].val() + row[1].val() > 0.0)
+    {
+        return Err("invalid transient two-state generator");
+    }
+    let m = (a[0][0] + a[1][1]) * 0.5;
+    let d = (a[0][0] - a[1][1]) * 0.5;
+    let delta = d * d + a[0][1] * a[1][0];
+    let z = dt * dt * delta;
+    if !z.val().is_finite() {
+        return Err("unrepresentable two-state scale");
+    }
+    let (c, ss) = if z.val().abs() <= 0.25 {
+        let mut c = T::one();
+        let mut ss = T::one();
+        for n in (1..=16).rev() {
+            c = T::one() + z * c / ((2 * n - 1) * (2 * n)) as f64;
+            ss = T::one() + z * ss / ((2 * n) * (2 * n + 1)) as f64;
+        }
+        let e = (m * dt).exp();
+        (e * c, e * dt * ss)
+    } else {
+        let d0 = delta.sqrt();
+        let ep = ((m + d0) * dt).exp();
+        let em = ((m - d0) * dt).exp();
+        ((ep + em) * 0.5, dt * ep * expm1_ratio(d0 * dt * -2.0).0)
+    };
+    let out = [[c + ss * d, ss * a[0][1]], [ss * a[1][0], c - ss * d]];
+    if out.iter().flatten().any(|x| !x.all_lanes_finite()) {
+        Err("non-finite two-state transition")
+    } else {
+        Ok(out)
+    }
+}
+
 pub fn evaluate_bielecki_rating_step_up_coupon_bond<T: Real>(
     spec: &BieleckiRatingStepUpCouponBondSpec<T>,
 ) -> BieleckiRatingStepUpCouponBondReport<T> {
-    let c0 = spec.base_coupon_rate_c0.max_val(T::from_f64(1e-4));
+    let c0 = spec.base_coupon_rate_c0.max_val(T::zero());
     let dc = spec.downgrade_step_up_spread_dc.max_val(T::zero());
     let l_down = spec
         .ig_to_hy_downgrade_intensity_lambda_down
-        .max_val(T::from_f64(1e-4));
-    let l_up = spec
-        .hy_to_ig_upgrade_intensity_lambda_up
-        .max_val(T::from_f64(1e-4));
-    let ld_ig = spec
-        .ig_default_hazard_rate_lambda_d_ig
-        .max_val(T::from_f64(1e-4));
-    let ld_hy = spec
-        .hy_default_hazard_rate_lambda_d_hy
-        .max_val(ld_ig + T::from_f64(1e-4));
+        .max_val(T::zero());
+    let l_up = spec.hy_to_ig_upgrade_intensity_lambda_up.max_val(T::zero());
+    let ld_ig = spec.ig_default_hazard_rate_lambda_d_ig.max_val(T::zero());
+    let ld_hy = spec.hy_default_hazard_rate_lambda_d_hy.max_val(T::zero());
     let rec = spec
         .recovery_rate_r
         .max_val(T::zero())
         .min_val(T::from_f64(0.95));
-    let r = spec.ois_discount_rate_r.max_val(T::from_f64(1e-4));
-    let t_mat = spec.maturity_years_t.max_val(T::from_f64(0.5));
+    let r = spec.ois_discount_rate_r;
+    let t_mat = spec.maturity_years_t.max_val(T::zero());
 
     // Exact 4-step Markov generator integration across [0, T] starting in IG state (1, 0):
     let dt = t_mat / T::from_f64(4.0);
@@ -729,19 +924,9 @@ pub fn evaluate_bielecki_rating_step_up_coupon_bond<T: Real>(
     // Exact 2x2 continuous-time Markov chain matrix exponential P(dt) = exp(Q * dt) via Sylvester's formula:
     let out_ig = l_down + ld_ig;
     let out_hy = l_up + ld_hy;
-    let diff_q = out_ig - out_hy;
-    let disc = (diff_q * diff_q + T::from_f64(4.0) * l_down * l_up)
-        .max_val(T::from_f64(1e-12))
-        .sqrt();
-    let mu1 = T::from_f64(-0.5) * (out_ig + out_hy - disc);
-    let mu2 = T::from_f64(-0.5) * (out_ig + out_hy + disc);
-    let e1 = (mu1 * dt).exp();
-    let e2 = (mu2 * dt).exp();
-    let de = e1 - e2;
-    let p_ig_ig = ((mu1 + out_hy) * e1 - (mu2 + out_hy) * e2) / disc;
-    let p_ig_hy = l_down * de / disc;
-    let p_hy_ig = l_up * de / disc;
-    let p_hy_hy = ((mu1 + out_ig) * e1 - (mu2 + out_ig) * e2) / disc;
+    let [[p_ig_ig, p_ig_hy], [p_hy_ig, p_hy_hy]] =
+        try_markov_transition_2x2([[-out_ig, l_down], [l_up, -out_hy]], dt)
+            .expect("invalid two-state rating generator");
 
     let step_decay_pure = (-ld_ig * dt).exp();
     let c0_100_dt = dt * T::from_f64(100.0) * c0;

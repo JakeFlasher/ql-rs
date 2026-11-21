@@ -681,12 +681,44 @@ pub fn garman_kohlhagen_vega<T: Real>(
     let d1 = ((f / strike).ln() + vol * vol * expiry * 0.5) / s;
     (-r_dom * expiry).exp() * f * d1.norm_pdf() * sqrt_t
 }
-pub fn inv_norm_cdf_real<T: Real>(p: T) -> T {
-    let mut z = T::from_f64(inv_norm_cdf(p.val()));
-    for _ in 0..2 {
-        z -= (z.norm_cdf() - p) / z.norm_pdf();
+/// Checked inverse normal with analytic, scale-separated first and second jets.
+pub fn try_inv_norm_cdf_real<T: Real>(p: T) -> Result<T, ql_math::MathError> {
+    if !p.all_lanes_finite() {
+        return Err(ql_math::MathError::NonFiniteEvaluation);
     }
-    z
+    ql_math::try_inv_norm_cdf_f64(p.val())?;
+    Ok(inv_norm_cdf_real(p))
+}
+
+pub fn inv_norm_cdf_real<T: Real>(p: T) -> T {
+    let value = p.val();
+    if !value.is_finite() || value <= 0.0 || value >= 1.0 {
+        return T::from_f64(inv_norm_cdf(value));
+    }
+    let root = ql_math::try_inv_norm_cdf_f64(value).expect("interior probability");
+    let log_slope = root * root * 0.5 + std::f64::consts::TAU.ln() * 0.5;
+    let scaled_exp = |log: f64, sign: f64| {
+        let exponent = (log / std::f64::consts::LN_2).floor() as i64;
+        ql_ad::ScaledJetCoeff::from_dd_exp2(
+            sign * (log - exponent as f64 * std::f64::consts::LN_2).exp(),
+            0.0,
+            exponent,
+        )
+    };
+    let slope = scaled_exp(log_slope, 1.0);
+    let curvature = if root == 0.0 {
+        ql_ad::ScaledJetCoeff::ZERO
+    } else {
+        scaled_exp(2.0 * log_slope + root.abs().ln(), root.signum())
+    };
+    T::lift_jet2(
+        &[p],
+        root,
+        &ql_ad::Jet2Term {
+            grad: [slope],
+            hess: [[curvature]],
+        },
+    )
 }
 #[derive(Copy, Clone, Debug)]
 pub struct FxSmileQuote<T: Real> {
@@ -1211,6 +1243,237 @@ pub struct PrdcValuation<T: Real> {
     pub expected_coupon_pv: T,
 }
 
+// Compile-time Maclaurin coefficients; no factorial work in the hot paths.
+const INV_FACTORIAL: [f64; 27] = {
+    let mut c = [1.0; 27];
+    let mut n = 2;
+    while n < c.len() {
+        c[n] = c[n - 1] / n as f64;
+        n += 1;
+    }
+    c
+};
+const DECAY_RATIO_COEFFS: [f64; 25] = {
+    let mut c = [1.0; 25];
+    let mut n = 1;
+    while n < c.len() {
+        c[n] = -c[n - 1] / (n + 1) as f64;
+        n += 1;
+    }
+    c
+};
+
+fn lift_series<T: Real>(x: T, value: f64, coefficients: &[f64]) -> T {
+    let second_order = T::needs_second_order();
+    if !second_order && !x.has_nonzero_derivative_lanes() {
+        return T::from_f64(value);
+    }
+    let (mut first, mut second) = (0.0, 0.0);
+    for n in (1..coefficients.len()).rev() {
+        first = first * x.val() + n as f64 * coefficients[n];
+        if second_order && n >= 2 {
+            second = second * x.val() + (n * (n - 1)) as f64 * coefficients[n];
+        }
+    }
+    if !second_order {
+        T::from_f64(value) + (x - x.val()) * first
+    } else {
+        T::lift_jet2(
+            &[x],
+            value,
+            &ql_ad::Jet2Term {
+                grad: [ql_ad::ScaledJetCoeff::from_f64(first)],
+                hess: [[ql_ad::ScaledJetCoeff::from_f64(second)]],
+            },
+        )
+    }
+}
+
+fn lift_kernel2<T: Real>(
+    x: T,
+    y: T,
+    scalar: fn(f64, f64) -> f64,
+    first: fn(ql_ad::Dual<2>, ql_ad::Dual<2>) -> ql_ad::Dual<2>,
+    second: fn(ql_ad::Dual2<2>, ql_ad::Dual2<2>) -> ql_ad::Dual2<2>,
+) -> T {
+    let (x0, y0) = (x.val(), y.val());
+    let value = scalar(x0, y0);
+    if !T::needs_second_order() {
+        if !x.has_nonzero_derivative_lanes() && !y.has_nonzero_derivative_lanes() {
+            return T::from_f64(value);
+        }
+        let jet = first(ql_ad::Dual::variable(x0, 0), ql_ad::Dual::variable(y0, 1));
+        T::from_f64(value) + (x - x0) * jet.d[0] + (y - y0) * jet.d[1]
+    } else {
+        let jet = second(ql_ad::Dual2::variable(x0, 0), ql_ad::Dual2::variable(y0, 1));
+        T::lift_jet2(
+            &[x, y],
+            value,
+            &ql_ad::Jet2Term {
+                grad: jet.d1.map(ql_ad::ScaledJetCoeff::from_f64),
+                hess: jet.d2.map(|row| row.map(ql_ad::ScaledJetCoeff::from_f64)),
+            },
+        )
+    }
+}
+
+// Carry the rounding residual through (a * (hi + lo) + b) / c. The
+// downward recurrence otherwise accumulates more than a few ulps at x=32.
+fn moment_step(a: f64, hi: f64, lo: f64, b: f64, c: f64) -> (f64, f64) {
+    let product = a * hi;
+    let sum = product + b;
+    let z = sum - product;
+    let error = (product - (sum - z)) + (b - z);
+    let tail = a.mul_add(hi, -product) + a * lo + error;
+    let q = sum / c;
+    let r = ((-q).mul_add(c, sum) + tail) / c;
+    let value = q + r;
+    (value, (q - value) + r)
+}
+
+// M_m(x) = integral_0^1 w^m exp(-x*w) dw, |x| <= 32. Two extra
+// moments give exact local derivatives M'_m = -M_(m+1), M''_m = M_(m+2).
+fn exponential_moment_values(x: f64) -> [f64; 28] {
+    let ex = (-x).exp();
+    let mut moments = [0.0; 28];
+    let split = if x < 0.0 { (-x) as usize } else { 0 }.min(27);
+    if x < 0.0 {
+        moments[0] = -(-x).exp_m1() / x;
+        let mut lo = 0.0;
+        for m in 1..=split {
+            (moments[m], lo) = moment_step(m as f64, moments[m - 1], lo, -ex, x);
+        }
+        if split == 27 {
+            return moments;
+        }
+    }
+    // Expansion about w=1. Its 96-term relative tail at |x|=32 is <1e-33;
+    // for negative x the upward/downward split keeps each recurrence stable.
+    let (mut top, mut lo) = (1.0, 0.0);
+    for k in (1..=96).rev() {
+        let d = (28 + k) as f64;
+        (top, lo) = moment_step(x, top, lo, d, d);
+    }
+    (moments[27], lo) = moment_step(ex, top, lo, 0.0, 28.0);
+    let stop = if x < 0.0 { split + 1 } else { 0 };
+    for m in (stop + 1..=27).rev() {
+        (moments[m - 1], lo) = moment_step(x, moments[m], lo, ex, m as f64);
+    }
+    moments
+}
+
+fn local_moment_jets<T: Real>(x: T) -> [T; 26] {
+    let moments = exponential_moment_values(x.val());
+    if !T::needs_second_order() {
+        if !x.has_nonzero_derivative_lanes() {
+            return std::array::from_fn(|m| T::from_f64(moments[m]));
+        }
+        let dx = x - x.val();
+        std::array::from_fn(|m| T::from_f64(moments[m]) - dx * moments[m + 1])
+    } else {
+        std::array::from_fn(|m| {
+            T::lift_jet2(
+                &[x],
+                moments[m],
+                &ql_ad::Jet2Term {
+                    grad: [ql_ad::ScaledJetCoeff::from_f64(-moments[m + 1])],
+                    hess: [[ql_ad::ScaledJetCoeff::from_f64(moments[m + 2])]],
+                },
+            )
+        })
+    }
+}
+
+// E(-x) = integral_0^1 exp(-x u) du, including both jets at zero.
+pub(crate) fn decay_ratio<T: Real>(x: T) -> T {
+    if x.val().abs() <= 0.5 {
+        // Retain the original scalar division/Horner order for the primal.
+        let mut p = 1.0;
+        for n in (2..=25).rev() {
+            p = 1.0 - x.val() * p / n as f64;
+        }
+        lift_series(x, p, &DECAY_RATIO_COEFFS)
+    } else {
+        -(-x).exp_m1() / x
+    }
+}
+const DECAY_MOMENT2_COEFFS: [f64; 25] = {
+    let mut c = [0.5; 25];
+    let mut n = 1;
+    while n < c.len() {
+        c[n] = -c[n - 1] / (n + 2) as f64;
+        n += 1;
+    }
+    c
+};
+pub(crate) fn decay_moment2<T: Real>(x: T) -> T {
+    if x.val().abs() <= 0.5 {
+        let mut p = 1.0;
+        for n in (3..=26).rev() {
+            p = 1.0 - x.val() * p / n as f64;
+        }
+        lift_series(x, p * 0.5, &DECAY_MOMENT2_COEFFS)
+    } else {
+        (T::one() + (-x).exp_m1() / x) / x
+    }
+}
+fn exponential_moments<T: Real>(x: T) -> [T; 26] {
+    if x.val().abs() <= 32.0 {
+        return local_moment_jets(x);
+    }
+    let neg_exp = |w: T| {
+        if w.val() > 1500.0 {
+            T::zero()
+        } else {
+            (-w).exp()
+        }
+    };
+    let ex = neg_exp(x);
+    let mut moments = [T::zero(); 26];
+    moments[0] = decay_ratio(x);
+    for m in 1..moments.len() {
+        moments[m] = (moments[m - 1] * m as f64 - ex) / x;
+    }
+    moments
+}
+fn integrated_b_product<T: Real>(a: T, b: T, t: f64) -> T {
+    let (x, y) = (a * t, b * t);
+    let sum = if x.val().abs().min(y.val().abs()) <= 0.5 && x.val().abs().max(y.val().abs()) <= 32.0
+    {
+        lift_kernel2(x, y, b_product_kernel, b_product_kernel, b_product_kernel)
+    } else {
+        // Keep wide-seeded quotients in T outside the bounded local kernel.
+        b_product_kernel(x, y)
+    };
+    sum * (t * t * t)
+}
+fn b_product_kernel<T: Real>(mut x: T, mut y: T) -> T {
+    if x.val().abs() > y.val().abs() {
+        std::mem::swap(&mut x, &mut y);
+    }
+    if y.val().abs() <= 0.5 {
+        let mut sum = T::zero();
+        for p in (0..=24).rev() {
+            let mut row = T::zero();
+            for q in (0..=24 - p).rev() {
+                row = -y * row + INV_FACTORIAL[q + 1] / (p + q + 3) as f64;
+            }
+            sum = -x * sum + row * INV_FACTORIAL[p + 1];
+        }
+        sum
+    } else if x.val().abs() <= 0.5 {
+        let moments = exponential_moments(y);
+        let mut sum = T::zero();
+        for p in (0..=24).rev() {
+            let coefficient = (T::from_f64(1.0 / (p + 2) as f64) - moments[p + 1]) / y;
+            sum = -x * sum + coefficient * INV_FACTORIAL[p + 1];
+        }
+        sum
+    } else {
+        ((T::one() - decay_ratio(x) - decay_ratio(y) + decay_ratio(x + y)) / x) / y
+    }
+}
+
 pub fn price_prdc_note_hybrid<T: Real>(s: &PrdcNoteSpec<T>) -> PrdcValuation<T> {
     if s.coupon_times.is_empty() || s.spot_fx.val() <= 0.0 {
         return PrdcValuation {
@@ -1219,35 +1482,6 @@ pub fn price_prdc_note_hybrid<T: Real>(s: &PrdcNoteSpec<T>) -> PrdcValuation<T> 
             expected_coupon_pv: T::zero(),
         };
     }
-    let hw_b = |a: T, t: f64| -> T {
-        let tau = T::from_f64(t.max(0.0));
-        let at = a * tau;
-        if at.val().abs() < 1e-5 {
-            tau * (T::one() - at * 0.5 + at * at / 6.0)
-        } else {
-            (T::one() - (-at).exp()) / a
-        }
-    };
-    let nodes = [
-        -0.9602898565,
-        -0.7966664774,
-        -0.5255324099,
-        -0.1834346425,
-        0.1834346425,
-        0.5255324099,
-        0.7966664774,
-        0.9602898565,
-    ];
-    let weights = [
-        0.1012285363,
-        0.2223810345,
-        0.3137066459,
-        0.3626837834,
-        0.3626837834,
-        0.3137066459,
-        0.2223810345,
-        0.1012285363,
-    ];
     let mut coupon_pv = T::zero();
     let mut surv = T::one();
     let mut prev_t = 0.0;
@@ -1269,17 +1503,12 @@ pub fn price_prdc_note_hybrid<T: Real>(s: &PrdcNoteSpec<T>) -> PrdcValuation<T> 
             continue;
         }
         let tau = tk - prev_t;
-        let mut var_fx = T::zero();
-        let half_tk = 0.5 * tk;
-        for (&x, &w) in nodes.iter().zip(weights.iter()) {
-            let u = half_tk * (x + 1.0);
-            let bd = hw_b(s.a_dom, tk - u);
-            let bf = hw_b(s.a_for, tk - u);
-            let inst = sig_fx2 + sig_dom2 * bd * bd + sig_for2 * bf * bf + cov_fx_dom * bd
-                - cov_fx_for * bf
-                - cov_dom_for * bd * bf;
-            var_fx += inst * (half_tk * w);
-        }
+        let var_fx = sig_fx2 * tk
+            + sig_dom2 * integrated_b_product(s.a_dom, s.a_dom, tk)
+            + sig_for2 * integrated_b_product(s.a_for, s.a_for, tk)
+            + cov_fx_dom * decay_moment2(s.a_dom * tk) * (tk * tk)
+            - cov_fx_for * decay_moment2(s.a_for * tk) * (tk * tk)
+            - cov_dom_for * integrated_b_product(s.a_dom, s.a_for, tk);
         let sig_eff = (var_fx.max_val(T::from_f64(1e-12)) / tk).sqrt();
         let sqrt_tk = tk.sqrt();
         let c1 = garman_kohlhagen_price(
@@ -1411,5 +1640,253 @@ mod checked_vanna_volga_tests {
             evaluate_castagna_full_vanna_volga_hedge_and_barrier(&spec())
                 .castagna_vv_knockout_price,
         );
+    }
+}
+
+#[cfg(test)]
+mod scalar_jet_tests {
+    use super::*;
+    use ql_ad::{Dual, Dual2, TapeScope, TapeVar};
+
+    fn close(actual: f64, expected: f64) {
+        assert!(
+            actual.is_finite() && (actual - expected).abs() <= 5e-13 * expected.abs().max(1e-300),
+            "{actual:e} != {expected:e}"
+        );
+    }
+
+    #[test]
+    fn local_series_preserve_legacy_primals_and_curved_seeds() {
+        for k in -1000..=1000 {
+            let x = k as f64 / 2000.0;
+            let mut ratio = 1.0;
+            for n in (2..=25).rev() {
+                ratio = 1.0 - x * ratio / n as f64;
+            }
+            assert_eq!(decay_ratio(x).to_bits(), ratio.to_bits());
+            let mut moment = 1.0;
+            for n in (3..=26).rev() {
+                moment = 1.0 - x * moment / n as f64;
+            }
+            assert_eq!(decay_moment2(x).to_bits(), (moment * 0.5).to_bits());
+        }
+        for x in [-0.5, -0.125, 0.0, 0.125, 0.5] {
+            let unit = decay_ratio(Dual2::<1>::variable(x, 0));
+            let first = decay_ratio(Dual::<1>::variable(x, 0));
+            assert_eq!(unit.val.to_bits(), decay_ratio(x).to_bits());
+            assert_eq!(first.val.to_bits(), unit.val.to_bits());
+            close(first.d[0], unit.d1[0]);
+            let curved = decay_ratio(Dual2 {
+                val: x,
+                d1: [0.0],
+                d2: [[1e300]],
+            });
+            close(curved.d2[0][0], unit.d1[0] * 1e300);
+            let scaled = decay_ratio(Dual2 {
+                val: x,
+                d1: [1e150],
+                d2: [[0.0]],
+            });
+            close(scaled.d2[0][0], unit.d2[0][0] * 1e300);
+        }
+    }
+
+    fn kernel<T: Real>(x: T, y: T, _kind: usize) -> T {
+        integrated_b_product(x, y, 1.0)
+    }
+
+    #[test]
+    fn local_bivariate_jets_match_integrals_and_backend_primals() {
+        // Independent 200-digit integrals: value, gradient, xx/xy/yy Hessian.
+        for (kind, [x, y], expected) in [
+            (
+                0,
+                [0.0, 0.0],
+                [
+                    0.3333333333333333,
+                    -0.125,
+                    -0.125,
+                    0.06666666666666667,
+                    0.05,
+                    0.06666666666666667,
+                ],
+            ),
+            (
+                0,
+                [0.25, -0.375],
+                [
+                    0.35114327639082904,
+                    -0.12774868224786415,
+                    -0.13877497964212732,
+                    0.06700283268809935,
+                    0.05381494169248341,
+                    0.07624001101980897,
+                ],
+            ),
+            (
+                0,
+                [0.125, 32.0],
+                [
+                    0.014963406336505993,
+                    -0.004893741609078417,
+                    -0.00046571021732913747,
+                    0.002416696640991501,
+                    0.00015284094286029904,
+                    2.8929462590673365e-05,
+                ],
+            ),
+            (
+                0,
+                [0.125, -32.0],
+                [
+                    70352496779.12737,
+                    -33420874142.669083,
+                    -66022444361.53072,
+                    21405555071.779434,
+                    31394845559.06741,
+                    62092038695.07398,
+                ],
+            ),
+            (
+                0,
+                [0.5, 0.5000000000000001],
+                [
+                    0.23297279071636548,
+                    -0.07964588516439457,
+                    -0.07964588516439457,
+                    0.040183327342607926,
+                    0.029103554363269907,
+                    0.040183327342607926,
+                ],
+            ),
+        ] {
+            let value = kernel(x, y, kind);
+            let first = kernel(Dual::<2>::variable(x, 0), Dual::variable(y, 1), kind);
+            let second = kernel(Dual2::<2>::variable(x, 0), Dual2::variable(y, 1), kind);
+            assert_eq!(value.to_bits(), first.val.to_bits());
+            assert_eq!(value.to_bits(), second.val.to_bits());
+            for (a, b) in [
+                second.val,
+                second.d1[0],
+                second.d1[1],
+                second.d2[0][0],
+                second.d2[0][1],
+                second.d2[1][1],
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                close(a, b);
+            }
+            for i in 0..2 {
+                close(first.d[i], second.d1[i]);
+            }
+            for hessian in [false, true] {
+                let _guard = if hessian {
+                    TapeScope::guard_with_hessian()
+                } else {
+                    TapeScope::guard()
+                };
+                let inputs = TapeScope::with_active(|t| [t.input(x), t.input(y)]);
+                let output: TapeVar = kernel(inputs[0], inputs[1], kind);
+                assert_eq!(output.val.to_bits(), value.to_bits());
+                let gradient = TapeScope::gradient_from(output);
+                for i in 0..2 {
+                    close(gradient.gradient(inputs[i]), second.d1[i]);
+                }
+                if hessian {
+                    let (_, _, h) =
+                        TapeScope::with_active(|t| t.value_grad_and_hessian(&output, &inputs));
+                    for (a, b) in h.iter().flatten().zip(second.d2.iter().flatten()) {
+                        close(*a, *b);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn local_lifts_and_large_argument_quotients_keep_extreme_seed_scale() {
+        for kind in 0..1 {
+            let unit = kernel(
+                Dual2::<2>::variable(0.125, 0),
+                Dual2::variable(0.375, 1),
+                kind,
+            );
+            let curved = kernel(
+                Dual2 {
+                    val: 0.125,
+                    d1: [0.0],
+                    d2: [[1e300]],
+                },
+                Dual2 {
+                    val: 0.375,
+                    d1: [0.0],
+                    d2: [[-2.5e299]],
+                },
+                kind,
+            );
+            close(curved.d2[0][0], (unit.d1[0] - 0.25 * unit.d1[1]) * 1e300);
+            let scaled = kernel(
+                Dual2 {
+                    val: 0.125,
+                    d1: [1e150],
+                    d2: [[0.0]],
+                },
+                Dual2 {
+                    val: 0.375,
+                    d1: [-2.5e149],
+                    d2: [[0.0]],
+                },
+                kind,
+            );
+            close(
+                scaled.d2[0][0],
+                (unit.d2[0][0] - 0.5 * unit.d2[0][1] + 0.0625 * unit.d2[1][1]) * 1e300,
+            );
+            for x in [0.0, 2.0] {
+                let c = if kind == 0 {
+                    if x == 0.0 {
+                        0.5
+                    } else {
+                        (1.0 - decay_ratio(x)) / x
+                    }
+                } else {
+                    decay_ratio(x)
+                };
+                let large = kernel(
+                    Dual2::from_value(x),
+                    Dual2 {
+                        val: 1e150,
+                        d1: [1e300],
+                        d2: [[0.0]],
+                    },
+                    kind,
+                );
+                close(large.val, c * 1e-150);
+                close(large.d1[0], -c);
+                close(large.d2[0][0], 2.0 * c * 1e150);
+            }
+        }
+
+        let large = Dual2 {
+            val: 1e150,
+            d1: [1e150],
+            d2: [[1e300]],
+        };
+        let moment = decay_moment2(large);
+        close(moment.val, 1e-150);
+        close(moment.d1[0], -1e-150);
+        close(moment.d2[0][0], -1.0);
+        for (other, coefficient) in [(0.0, 0.5), (2.5, (1.0 - decay_ratio(2.5)) / 2.5)] {
+            let product = integrated_b_product(large, Dual2::from_value(other), 1.0);
+            close(product.val, coefficient * 1e-150);
+            close(product.d1[0], -coefficient * 1e-150);
+            close(product.d2[0][0], -coefficient);
+        }
+        let square = integrated_b_product(large, large, 1.0);
+        close(square.val, 1e-300);
+        close(square.d1[0], -2e-300);
+        close(square.d2[0][0], -2e-150);
     }
 }

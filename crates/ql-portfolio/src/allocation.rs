@@ -81,56 +81,100 @@ pub fn solve_busseti_boyd_risk_constrained_kelly<T: Real>(
     }
 }
 
-fn solve_dense_alloc<T: Real>(a: &[Vec<T>], b: &[T]) -> Vec<T> {
+/// Solve without implicit regularization; all arithmetic retains the input jets.
+pub fn try_solve_dense_allocation_v16<T: Real>(
+    a: &[Vec<T>],
+    b: &[T],
+) -> Result<Vec<T>, &'static str> {
+    checked_dense_solve(a, b)
+}
+
+pub(crate) fn checked_dense_solve<T: Real>(a: &[Vec<T>], b: &[T]) -> Result<Vec<T>, &'static str> {
     let n = b.len();
-    let mut m = vec![T::zero(); n * (n + 1)];
-    for i in 0..n {
-        for j in 0..n {
-            m[i * (n + 1) + j] = a
-                .get(i)
-                .and_then(|r| r.get(j))
-                .copied()
-                .unwrap_or(T::zero());
-        }
-        m[i * (n + 1) + n] = b[i];
+    if n == 0
+        || a.len() != n
+        || a.iter().any(|r| r.len() != n)
+        || a.iter().flatten().chain(b).any(|x| !x.all_lanes_finite())
+    {
+        return Err("invalid linear system");
     }
+    let scale = a
+        .iter()
+        .flatten()
+        .map(|v| v.val().abs())
+        .fold(0.0, f64::max);
+    if scale == 0.0 {
+        return Err("singular linear system");
+    }
+    // Keep the ordinary operation tree; normalize only at extreme scales.
+    let normalizer = if scale < f64::MIN_POSITIVE.sqrt() || scale > f64::MAX.sqrt() {
+        scale
+    } else {
+        1.0
+    };
+    let mut m: Vec<Vec<T>> = a
+        .iter()
+        .zip(b)
+        .map(|(row, &rhs)| {
+            row.iter()
+                .copied()
+                .chain([rhs])
+                .map(|v| if normalizer == 1.0 { v } else { v / normalizer })
+                .collect()
+        })
+        .collect();
     for i in 0..n {
-        let mut p = i;
-        for r in i + 1..n {
-            if m[r * (n + 1) + i].abs().val() > m[p * (n + 1) + i].abs().val() {
-                p = r;
-            }
-        }
-        if i != p {
-            for j in 0..=n {
-                m.swap(i * (n + 1) + j, p * (n + 1) + j);
-            }
-        }
-        let pivot = m[i * (n + 1) + i];
-        let d = if pivot.abs().val() < 1e-14 {
-            if pivot.val() < 0.0 {
-                T::from_f64(-1e-14)
+        let p = (i + 1..n).fold(i, |best, row| {
+            if m[row][i].val().abs() > m[best][i].val().abs() {
+                row
             } else {
-                T::from_f64(1e-14)
+                best
             }
-        } else {
-            pivot
-        };
-        for j in i..=n {
-            let value = &mut m[i * (n + 1) + j];
-            *value /= d;
+        });
+        m.swap(i, p);
+        let pivot = m[i][i];
+        if !pivot.all_lanes_finite()
+            || pivot.val().abs() <= (16.0 * f64::EPSILON * n as f64) * (scale / normalizer)
+        {
+            return Err("singular linear system");
+        }
+        for value in &mut m[i][i..=n] {
+            *value /= pivot;
         }
         for r in 0..n {
             if r != i {
-                let f = m[r * (n + 1) + i];
+                let factor = m[r][i];
                 for j in i..=n {
-                    let pivot_value = m[i * (n + 1) + j];
-                    m[r * (n + 1) + j] -= f * pivot_value;
+                    let v = m[i][j];
+                    m[r][j] -= factor * v;
                 }
             }
         }
     }
-    (0..n).map(|i| m[i * (n + 1) + n]).collect()
+    let x: Vec<T> = m.iter().map(|row| row[n]).collect();
+    if x.iter().any(|v| !v.all_lanes_finite()) {
+        return Err("non-finite linear solution");
+    }
+    for (row, &rhs) in a.iter().zip(b) {
+        let (value, norm) =
+            row.iter()
+                .zip(&x)
+                .fold((0.0, (rhs.val() / scale).abs()), |(v, n), (a, x)| {
+                    let term = (a.val() / scale) * x.val();
+                    (v + term, n + term.abs())
+                });
+        if !value.is_finite()
+            || (value - rhs.val() / scale).abs() > 128.0 * f64::EPSILON * n as f64 * norm
+        {
+            return Err("linear solve residual");
+        }
+    }
+    Ok(x)
+}
+
+// Nonfallible compatibility callers propagate invalid systems as NaNs, never invented pivots.
+fn solve_dense_alloc<T: Real>(a: &[Vec<T>], b: &[T]) -> Vec<T> {
+    checked_dense_solve(a, b).unwrap_or_else(|_| vec![T::from_f64(f64::NAN); b.len()])
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct GrinoldKahnClarkeFundamentalLawSpec<T: Real = f64> {
@@ -156,6 +200,7 @@ pub struct GrinoldKahnClarkeFundamentalLawReport<T: Real = f64> {
     pub expected_active_return: T,
     pub optimal_active_risk_aversion_lambda: T,
 }
+#[inline]
 pub fn evaluate_grinold_kahn_clarke_fundamental_law<T: Real>(
     s: &GrinoldKahnClarkeFundamentalLawSpec<T>,
 ) -> GrinoldKahnClarkeFundamentalLawReport<T> {
@@ -458,40 +503,16 @@ pub struct MeucciIdzorekBlackLittermanReport<T: Real = f64> {
 }
 fn invm<T: Real>(a: &[Vec<T>]) -> Vec<Vec<T>> {
     let n = a.len();
-    let mut x = vec![vec![T::zero(); 2 * n]; n];
-    for i in 0..n {
-        for j in 0..n {
-            x[i][j] = a[i][j];
-        }
-        x[i][n + i] = T::one();
-    }
-    for i in 0..n {
-        let mut p = i;
-        for r in i + 1..n {
-            if x[r][i].abs().val() > x[p][i].abs().val() {
-                p = r;
-            }
-        }
-        x.swap(i, p);
-        let d = if x[i][i].val() >= 0.0 {
-            x[i][i].max_val(T::from_f64(1e-14))
-        } else {
-            x[i][i].min_val(T::from_f64(-1e-14))
-        };
-        for value in x[i].iter_mut().take(2 * n) {
-            *value /= d;
-        }
-        for r in 0..n {
-            if r != i {
-                let f = x[r][i];
-                for j in 0..2 * n {
-                    let pivot_value = x[i][j];
-                    x[r][j] -= f * pivot_value;
-                }
-            }
+    let mut inverse = vec![vec![T::zero(); n]; n];
+    for j in 0..n {
+        let mut rhs = vec![T::zero(); n];
+        rhs[j] = T::one();
+        let column = solve_dense_alloc(a, &rhs);
+        for (row, value) in inverse.iter_mut().zip(column) {
+            row[j] = value;
         }
     }
-    x.into_iter().map(|r| r[n..].to_vec()).collect()
+    inverse
 }
 pub fn solve_meucci_idzorek_black_litterman_and_plausibility<T: Real>(
     s: &MeucciIdzorekBlackLittermanSpec<T>,
@@ -3788,6 +3809,7 @@ pub struct LopezDePradoCausalFactorReport<T: Real = f64> {
     pub collider_stratification_bias: T,
     pub backdoor_recovery_abs_error: T,
 }
+#[inline]
 pub fn evaluate_lopez_de_prado_causal_backdoor_vs_collider_bias<T: Real>(
     s: &LopezDePradoCausalFactorSpec<T>,
 ) -> LopezDePradoCausalFactorReport<T> {
@@ -3851,6 +3873,7 @@ pub struct MadhavanAbnerHillEtfApArbitrageReport<T: Real = f64> {
     pub annual_in_kind_heartbeat_tax_alpha_bps: T,
     pub etf_vs_mutual_fund_after_tax_advantage_bps: T,
 }
+#[inline]
 pub fn evaluate_madhavan_abner_hill_etf_ap_arbitrage_and_tax_alpha<T: Real>(
     s: &MadhavanAbnerHillEtfApArbitrageSpec<T>,
 ) -> MadhavanAbnerHillEtfApArbitrageReport<T> {
@@ -3906,6 +3929,7 @@ pub struct GrinoldQianChristophersonAlphaDecayReport<T: Real = f64> {
     pub christopherson_factor_timing_return: T,
     pub total_factor_contribution: T,
 }
+#[inline]
 pub fn evaluate_grinold_qian_christopherson_ic_decay_and_timing<T: Real>(
     s: &GrinoldQianChristophersonAlphaDecaySpec<T>,
 ) -> GrinoldQianChristophersonAlphaDecayReport<T> {
@@ -4000,6 +4024,7 @@ pub struct BrandtSantaClaraValkanovPppAnalytics<T: Real> {
 /// Evaluates the Brandt–Santa-Clara–Valkanov (2009, Eq. 11) closed-form optimal characteristic
 /// portfolio policy $\theta^* = \Sigma_c^{-1} (\frac{1}{\gamma} \mu_c - \sigma_{b,c})$ and certainty-equivalent
 /// utility gain over the benchmark.
+#[inline]
 pub fn evaluate_brandt_santa_clara_valkanov_parametric_portfolio_policy<T: Real>(
     spec: &BrandtSantaClaraValkanovPppSpec<T>,
 ) -> BrandtSantaClaraValkanovPppAnalytics<T> {
@@ -4076,6 +4101,7 @@ pub struct BoudtCornishFisherMvarAnalytics<T: Real> {
 
 /// Evaluates the Boudt, Peterson & Croux (2008) Euler decomposition of Cornish-Fisher
 /// Modified VaR and computes the tail-risk budget portfolio weight update.
+#[inline]
 pub fn evaluate_boudt_cornish_fisher_modified_var_risk_budget_allocation<T: Real>(
     spec: &BoudtCornishFisherMvarSpec<T>,
 ) -> BoudtCornishFisherMvarAnalytics<T> {
@@ -4191,6 +4217,7 @@ pub struct HeLittermanBlackLittermanTiltAnalytics<T: Real> {
 
 /// Evaluates the He & Litterman (1999, Eqs. 8–12) / Meucci (2010) closed-form Bayesian
 /// posterior expected return and optimal portfolio weight under a relative outperformance view.
+#[inline]
 pub fn evaluate_litterman_he_institutional_equilibrium_posterior_black_litterman_tilt<T: Real>(
     spec: &HeLittermanBlackLittermanTiltSpec<T>,
 ) -> HeLittermanBlackLittermanTiltAnalytics<T> {
@@ -4270,6 +4297,7 @@ pub struct GrossmanZhouDrawdownKellyAnalytics<T: Real> {
 /// Evaluates the MacLean, Thorp & Ziemba (2010) / Grossman & Zhou (1993, Theorem 1)
 /// drawdown-constrained fractional Kelly allocation where portfolio exposure scales with the
 /// remaining drawdown cushion $\frac{\delta_{\max} - d_t}{1 - d_t}$ divided by cushion risk aversion $\gamma_{\text{cushion}}$.
+#[inline]
 pub fn evaluate_maclean_thorp_ziemba_grossman_zhou_fractional_kelly_drawdown<T: Real>(
     spec: &GrossmanZhouDrawdownKellySpec<T>,
 ) -> GrossmanZhouDrawdownKellyAnalytics<T> {
@@ -4333,6 +4361,7 @@ pub struct MeucciEntropyPoolingViewAnalytics<T: Real> {
 /// for view $p^\top R = R_1 - R_2 \sim \mathcal{N}(v_{\text{view}}, \tau_{\text{view}}^2)$:
 /// $$\mu_{\text{KL}} = \mu_0 + \frac{\Sigma_0 p}{p^\top \Sigma_0 p}(v_{\text{view}} - p^\top \mu_0), \qquad \Sigma_{\text{KL}} = \Sigma_0 + \frac{\Sigma_0 p p^\top \Sigma_0}{(p^\top \Sigma_0 p)^2}(\tau_{\text{view}}^2 - p^\top \Sigma_0 p),$$
 /// blends with prior at confidence $c_{\text{view}}$, and computes the exact KL divergence and posterior squared Sharpe ratio.
+#[inline]
 pub fn evaluate_meucci_satchell_scowcroft_entropy_pooling_view_allocation<T: Real>(
     spec: &MeucciEntropyPoolingAllocationSpec<T>,
 ) -> MeucciEntropyPoolingViewAnalytics<T> {
@@ -4502,6 +4531,7 @@ pub struct BrandtSantaClaraValkanovCharacteristicTiltAnalytics<T: Real> {
 /// Evaluates the Brandt, Santa-Clara & Valkanov (2009, Eqs. 3–9) parametric portfolio policy
 /// $w_i = \bar{w}_i + \frac{1}{N}(\theta_V \hat{x}_{i,V} + \theta_M \hat{x}_{i,M})$, solving
 /// $\theta^* = \frac{1}{\gamma}\Sigma_F^{-1}\mu_F$ under CRRA expected utility maximization.
+#[inline]
 pub fn evaluate_brandt_santa_clara_valkanov_crra_characteristic_tilt<T: Real>(
     spec: &BrandtSantaClaraValkanovCharacteristicTiltSpec<T>,
 ) -> BrandtSantaClaraValkanovCharacteristicTiltAnalytics<T> {
@@ -4576,6 +4606,7 @@ pub struct KoijenYogoDemandSystemAssetPricingAnalytics<T: Real> {
 /// Evaluates the Koijen & Yogo (2019, *JPE* 127(4)) characteristic-based logit
 /// institutional demand system, aggregate price elasticity of demand, and
 /// inelastic flow price multiplier.
+#[inline]
 pub fn evaluate_koijen_yogo_characteristic_demand_system_elasticity<T: Real>(
     spec: &KoijenYogoDemandSystemAssetPricingSpec<T>,
 ) -> KoijenYogoDemandSystemAssetPricingAnalytics<T> {
@@ -4737,6 +4768,7 @@ pub struct TuZhouMarkowitzTalmudCombinationAnalytics<T: Real> {
 /// combination $\hat{\mathbf{w}}_c = (1 - \hat{\delta})\mathbf{w}_{1/N} + \hat{\delta}\tilde{\mathbf{w}}$
 /// between Talmud's $1/N$ rule and the sample Markowitz/Kan-Zhou portfolio:
 /// $$\hat{\delta}_{\text{TZ}} = \frac{\pi_1}{\pi_1 + \pi_2}, \qquad \pi_1 = \frac{\theta^2 - \theta_{1/N}^2 + \Delta_\mu^2}{\gamma^2}, \qquad \pi_2 = \frac{1}{\gamma^2}\frac{T_{\text{obs}} - 2}{(T_{\text{obs}} - N - 1)(T_{\text{obs}} - N - 4)}\left(N + T_{\text{obs}}\theta^2\right).$$
+#[inline]
 pub fn evaluate_tu_zhou_markowitz_talmud_combination<T: Real>(
     spec: &TuZhouMarkowitzTalmudCombinationSpec<T>,
 ) -> TuZhouMarkowitzTalmudCombinationAnalytics<T> {
@@ -4813,6 +4845,7 @@ pub struct AoLiZhengMaxserSparsePortfolioAnalytics<T: Real> {
 /// squared Sharpe ratio $\hat{\theta}_s^2$, the Kan–Zhou finite-sample bias-adjusted
 /// squared Sharpe ratio and MAXSER synthetic response level $r_c$ are:
 /// $$\hat{\theta}_{\text{adj}}^2 = \frac{(T_{\text{obs}} - N - 2)\hat{\theta}_s^2 - N}{T_{\text{obs}}}, \qquad r_c = \sigma_{\text{target}}\frac{1 + \hat{\theta}_{\text{adj}}^2}{\sqrt{\hat{\theta}_{\text{adj}}^2}}.$$
+#[inline]
 pub fn evaluate_ao_li_zheng_maxser_sparse_portfolio<T: Real>(
     spec: &AoLiZhengMaxserSparsePortfolioSpec<T>,
 ) -> AoLiZhengMaxserSparsePortfolioAnalytics<T> {
@@ -4889,6 +4922,7 @@ pub struct DeMiguelGarlappiUppalNaiveDiversificationAnalytics<T: Real> {
 /// analytical comparison between sample mean-variance optimization and $1/N$
 /// equal-weighted diversification under parameter estimation error:
 /// $$\mathbb{E}[\text{CE}(\hat{w}_{\text{MV}})] = \frac{1}{2\gamma}\left[\frac{(T - N - 2)\theta_*^2 - N}{T} - \frac{2(\theta_*^2 + N / T)}{(T - N - 2)(T - N - 4)}T\right].$$
+#[inline]
 pub fn evaluate_demiguel_garlappi_uppal_naive_vs_sample_sharpe_loss<T: Real>(
     spec: &DeMiguelGarlappiUppalNaiveDiversificationSpec<T>,
 ) -> DeMiguelGarlappiUppalNaiveDiversificationAnalytics<T> {
@@ -4960,6 +4994,7 @@ pub struct JorionBayesSteinPortfolioAnalytics<T: Real> {
 /// estimator shrinking sample mean returns $\bar{y}_i$ toward the global
 /// minimum-variance portfolio mean $\bar{y}_0$:
 /// $$\hat{w}_{\text{BS}} = \frac{N + 2}{N + 2 + T\,Q}, \qquad \hat{\mu}_i^{\text{BS}} = (1 - \hat{w}_{\text{BS}})\bar{y}_i + \hat{w}_{\text{BS}}\bar{y}_0.$$
+#[inline]
 pub fn evaluate_jorion_bayes_stein_grand_mean_shrinkage_portfolio<T: Real>(
     spec: &JorionBayesSteinPortfolioSpec<T>,
 ) -> JorionBayesSteinPortfolioAnalytics<T> {
@@ -5233,6 +5268,7 @@ pub struct BalduzziLynchPredictabilityTransactionCostAllocationReport<T: Real> {
 }
 
 /// Evaluates Balduzzi & Lynch (1999) multi-period predictable return allocation under transaction costs.
+#[inline]
 pub fn evaluate_balduzzi_lynch_predictability_transaction_cost_allocation<T: Real>(
     cfg: &BalduzziLynchPredictabilityTransactionCostAllocationConfig<T>,
 ) -> BalduzziLynchPredictabilityTransactionCostAllocationReport<T> {
@@ -5344,6 +5380,7 @@ pub struct StambaughPredictiveRegressionAllocationReport<T: Real> {
 
 /// Evaluates the Stambaugh (1999) small-sample predictive regression bias
 /// correction and Bayesian predictive posterior asset allocation.
+#[inline]
 pub fn evaluate_stambaugh_predictive_regression_bayesian_allocation<T: Real>(
     cfg: &StambaughPredictiveRegressionAllocationConfig<T>,
 ) -> StambaughPredictiveRegressionAllocationReport<T> {
@@ -5430,6 +5467,7 @@ pub struct StambaughYuanMispricingFactorReport<T: Real> {
 ///
 /// Reference: Stambaugh, R. F. & Yuan, Y. (2017), *"Mispricing Factors"*,
 /// *Review of Financial Studies* 30(4), 1270–1315.
+#[inline]
 pub fn evaluate_stambaugh_yuan_cluster_mispricing_allocation<T: Real>(
     cfg: &StambaughYuanMispricingFactorConfig<T>,
 ) -> StambaughYuanMispricingFactorReport<T> {
@@ -6057,6 +6095,7 @@ pub struct DetempleZapateroHabitPortfolioMetrics<S: Real> {
 }
 
 /// Evaluates the Detemple & Zapatero (1991) habit-formation optimal portfolio allocation.
+#[inline]
 pub fn evaluate_detemple_zapatero_habit_formation_portfolio_hedging<S: Real>(
     spec: &DetempleZapateroHabitPortfolioSpec<S>,
 ) -> DetempleZapateroHabitPortfolioMetrics<S> {
@@ -6120,6 +6159,7 @@ pub struct BalduzziLynchTransactionAllocationMetrics<S> {
 
 /// Evaluates the Balduzzi & Lynch (1999) no-trade region, transaction-adjusted
 /// portfolio weight, and predictability utility gain.
+#[inline]
 pub fn evaluate_balduzzi_lynch_transaction_cost_predictability_allocation<S: Real>(
     spec: &BalduzziLynchTransactionAllocationSpec<S>,
 ) -> BalduzziLynchTransactionAllocationMetrics<S> {
@@ -6195,6 +6235,7 @@ pub struct CampbellChanViceiraStrategicMetrics<S: Real> {
 /// Evaluates the Campbell, Chan & Viceira (2003) log-linearized VAR strategic asset allocation
 /// rule, decomposing total long-horizon equity demand into myopic risk-return demand and
 /// positive intertemporal hedging demand driven by return mean reversion.
+#[inline]
 pub fn evaluate_campbell_chan_viceira_multivariate_strategic_allocation<S: Real>(
     spec: &CampbellChanViceiraStrategicSpec<S>,
 ) -> CampbellChanViceiraStrategicMetrics<S> {
@@ -6259,6 +6300,7 @@ pub struct AngBekaertInternationalRegimeMetrics<S: Real> {
 /// showing that even though international equity correlations spike and expected returns fall
 /// in bear regimes, accounting for regime switching preserves substantial certainty-equivalent
 /// welfare gains relative to myopic single-regime rules.
+#[inline]
 pub fn evaluate_ang_bekaert_international_regime_switching_allocation<S: Real>(
     spec: &AngBekaertInternationalRegimeSpec<S>,
 ) -> AngBekaertInternationalRegimeMetrics<S> {
@@ -6335,6 +6377,7 @@ pub struct BodieMertonSamuelsonLaborMetrics<S: Real> {
 /// showing that capitalized non-tradable human capital $H_t$ tilts financial wealth toward
 /// equities for young investors and that endogenous labor-supply flexibility acts as a buffer
 /// against adverse wealth shocks, further raising optimal risk-taking.
+#[inline]
 pub fn evaluate_bodie_merton_samuelson_labor_flexibility_allocation<S: Real>(
     spec: &BodieMertonSamuelsonLaborSpec<S>,
 ) -> BodieMertonSamuelsonLaborMetrics<S> {
@@ -6393,6 +6436,7 @@ pub struct CvitanicKaratzasConstrainedPortfolioMetrics<S: Real> {
 /// Evaluates the Cvitanić & Karatzas (1992) convex-duality portfolio optimization solution,
 /// constructing the dual shadow drift $\nu^*$ in the fictitious auxiliary market $\mathcal{M}_{\nu^*}$
 /// that makes the unconstrained optimal policy automatically satisfy the convex weight constraint $K$.
+#[inline]
 pub fn evaluate_cvitanic_karatzas_convex_duality_constrained_portfolio<S: Real>(
     spec: &CvitanicKaratzasConstrainedPortfolioSpec<S>,
 ) -> CvitanicKaratzasConstrainedPortfolioMetrics<S> {
@@ -6452,6 +6496,7 @@ pub struct HeatonLucasBackgroundRiskReport<S> {
 /// Evaluates the Heaton & Lucas (2000) portfolio choice model with uninsurable proprietary/labor
 /// background income risk, decomposing equity crowd-out into a direct correlation-hedging demand
 /// and a Kimball (1993) temperance effect that raises effective risk aversion on liquid wealth.
+#[inline]
 pub fn evaluate_heaton_lucas_background_income_risk_portfolio_choice<S: Real>(
     cfg: &HeatonLucasBackgroundRiskConfig<S>,
 ) -> HeatonLucasBackgroundRiskReport<S> {
@@ -6528,6 +6573,7 @@ pub struct ViceiraLaborIncomeRetirementReport<S> {
 /// income and stochastic retirement rate $\pi_{\text{ret}}$, showing that employed investors hold
 /// a higher equity share than retirees when labor income is uncorrelated with stocks, but tilt
 /// downward when permanent labor income is positively correlated with equity returns.
+#[inline]
 pub fn evaluate_viceira_labor_income_retirement_portfolio_choice<S: Real>(
     cfg: &ViceiraLaborIncomeRetirementConfig<S>,
 ) -> ViceiraLaborIncomeRetirementReport<S> {
@@ -6597,6 +6643,7 @@ pub struct BenzoniCollinDufresneGoldsteinLaborReport<S> {
 /// ($\kappa_y T_{\text{work}} \gg 1$), human capital acquires a large equity beta $\beta_{\text{HC}} \to 1$,
 /// crowding out financial stock holdings and generating the empirical hump-shaped age profile of
 /// equity participation.
+#[inline]
 pub fn evaluate_benzoni_collin_dufresne_goldstein_cointegrated_labor_income_portfolio<S: Real>(
     cfg: &BenzoniCollinDufresneGoldsteinLaborConfig<S>,
 ) -> BenzoniCollinDufresneGoldsteinLaborReport<S> {
@@ -6659,6 +6706,7 @@ pub struct WachterMeanRevertingAllocationMetrics<S: Real> {
 
 /// Evaluates Wachter's (2002) exact complete-market portfolio allocation under mean-reverting
 /// returns and negative correlation between return shocks and expected-return shocks.
+#[inline]
 pub fn evaluate_wachter_exact_complete_market_mean_reverting_allocation<S: Real>(
     spec: &WachterMeanRevertingAllocationSpec<S>,
 ) -> WachterMeanRevertingAllocationMetrics<S> {
@@ -6725,6 +6773,7 @@ pub struct BarberisParameterUncertaintyAllocationMetrics<S: Real> {
 
 /// Evaluates Barberis' (2000) long-run portfolio allocation under return predictability and
 /// Bayesian parameter uncertainty, quantifying how compound estimation error offsets mean reversion.
+#[inline]
 pub fn evaluate_barberis_parameter_uncertainty_predictable_long_run_allocation<S: Real>(
     spec: &BarberisParameterUncertaintyAllocationSpec<S>,
 ) -> BarberisParameterUncertaintyAllocationMetrics<S> {
@@ -6793,6 +6842,7 @@ pub struct KimOmbergNonmyopicAllocationMetrics<S: Real> {
 
 /// Evaluates the Kim & Omberg (1996) exact HJB dynamic nonmyopic portfolio allocation under
 /// mean-reverting risk premia (*Review of Financial Studies* 9(1), 141-161).
+#[inline]
 pub fn evaluate_kim_omberg_dynamic_nonmyopic_mean_reverting_allocation<S: Real>(
     spec: &KimOmbergNonmyopicAllocationSpec<S>,
 ) -> KimOmbergNonmyopicAllocationMetrics<S> {
@@ -6854,6 +6904,7 @@ pub struct BrennanSchwartzLagnadoStrategicAllocationMetrics<S: Real> {
 
 /// Evaluates the Brennan, Schwartz & Lagnado (1997) strategic asset allocation across stocks,
 /// bonds, and cash under time-varying rates and dividend yields (*JEDC* 21(8-9), 1377-1403).
+#[inline]
 pub fn evaluate_brennan_schwartz_lagnado_strategic_asset_allocation<S: Real>(
     spec: &BrennanSchwartzLagnadoStrategicAllocationSpec<S>,
 ) -> BrennanSchwartzLagnadoStrategicAllocationMetrics<S> {

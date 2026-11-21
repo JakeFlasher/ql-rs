@@ -1,4 +1,106 @@
-use ql_ad::Real;
+use ql_ad::{Dual, Dual2, Jet2Term, Real, ScaledJetCoeff};
+/// SABR z/chi(z), with analytic ATM and zero-vol-of-vol jets for |rho| < 1.
+#[inline]
+pub fn sabr_z_over_chi<T: Real>(z: T, rho: T) -> T {
+    crate::sabr::normal_sabr_z_over_chi(z, rho)
+}
+
+// Evaluate local continuations in f64; only the final one-dimensional jet reaches T.
+#[inline]
+fn lift_x_jet<T: Real>(x: T, value: f64, slope: f64, curvature: f64) -> T {
+    if T::needs_second_order() {
+        T::lift_jet2::<1>(
+            &[x],
+            value,
+            &Jet2Term {
+                grad: [ScaledJetCoeff::from_f64(slope)],
+                hess: [[ScaledJetCoeff::from_f64(curvature)]],
+            },
+        )
+    } else {
+        T::from_f64(value) + (x - x.val()) * slope
+    }
+}
+
+fn local_decay_series<T: Real>(x: T, coefficients: &[f64]) -> T {
+    let x0 = x.val();
+    let first_order = T::needs_second_order() || x.has_nonzero_derivative_lanes();
+    let (mut value, mut slope, mut curvature) = (0.0, 0.0, 0.0);
+    for &c in coefficients.iter().rev() {
+        if T::needs_second_order() {
+            curvature = curvature * x0 + 2.0 * slope;
+        }
+        if first_order {
+            slope = slope * x0 + value;
+        }
+        value = value * x0 + c;
+    }
+    lift_x_jet(x, value, slope, curvature)
+}
+
+const INTEGRATED_DECAY_SQUARE_SERIES: [f64; 37] = [
+    0.3333333333333333,
+    -0.25,
+    0.11666666666666667,
+    -0.041666666666666664,
+    0.012301587301587301,
+    -0.003125,
+    0.0006999559082892416,
+    -0.00014054232804232804,
+    2.5603254769921436e-05,
+    -4.2713844797178134e-06,
+    6.574572546794769e-07,
+    -9.394540644540644e-08,
+    1.2527583625467223e-08,
+    -1.5660435427300506e-09,
+    1.8424603970627936e-10,
+    -2.0472094573725967e-11,
+    2.1549737648205952e-12,
+    -2.1549819854558418e-13,
+    2.052367710260443e-14,
+    -1.865790606867772e-15,
+    1.622427388301662e-16,
+    -1.3520231459322325e-17,
+    1.0816186456847918e-18,
+    -8.320143924263804e-20,
+    6.163069757202541e-21,
+    -4.402192749313886e-22,
+    3.0359950221467433e-23,
+    -2.0239966889711374e-24,
+    1.3058043178975e-25,
+    -8.161276994460157e-27,
+    4.946228483794271e-28,
+    -2.909546167615238e-29,
+    1.662597810259402e-30,
+    -9.236654501978767e-32,
+    4.9927862174311293e-33,
+    -2.6277822197388337e-34,
+    1.347580625516899e-35,
+];
+
+// E(-x) = integral_0^1 exp(-x u) du, including both jets at zero.
+pub(crate) fn decay_ratio<T: Real>(x: T) -> T {
+    if x.val().abs() <= 0.5 {
+        local_decay_series(x, &HESTON_X_SERIES[0][..25])
+    } else {
+        -(-x).exp_m1() / x
+    }
+}
+pub(crate) fn decay_moment2<T: Real>(x: T) -> T {
+    if x.val().abs() <= 0.5 {
+        local_decay_series(x, &HESTON_X_SERIES[11][..25])
+    } else {
+        (T::one() + (-x).exp_m1() / x) / x
+    }
+}
+pub(crate) fn integrated_decay_square<T: Real>(x: T) -> T {
+    if x.val().abs() <= 1.0 {
+        local_decay_series(x, &INTEGRATED_DECAY_SQUARE_SERIES)
+    } else {
+        ((T::one() + (-x).exp_m1() * 2.0 / x - (-x * 2.0).exp_m1() / (x * 2.0)) / x) / x
+    }
+}
+
 // Hagan, Kumar, Lesniewski & Woodward (2002, Wilmott, Eq. A.67a) & Bartlett (2006, Wilmott,
 // "Hedging Under SABR Model") Normal (Bachelier) SABR Implied Volatility & Bartlett Minimum-Variance Delta Engine.
 
@@ -27,9 +129,7 @@ pub struct HaganBartlettNormalSabrGreeksReport<T: Real = f64> {
     pub bachelier_normal_vega: T,
 }
 
-fn evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks_hagan_normal_sabr_vol_inner<
-    T: Real,
->(
+fn bartlett_vol_and_partials<T: Real>(
     f: T,
     k: T,
     alpha: T,
@@ -37,49 +137,29 @@ fn evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks_hagan_normal_sabr
     rho: T,
     nu: T,
     t: T,
-) -> T {
-    let f_mid = T::from_f64(0.5) * (f + k);
-    let c_mid = f_mid.pow(beta);
-    let dfk = f - k;
-
-    let level_factor = alpha
-        * c_mid
-        * (T::one()
-            - (beta * (T::from_f64(2.0) - beta) / T::from_f64(24.0)) * (dfk * dfk)
-                / (f_mid * f_mid));
-
-    // Exact integral representation chi(z)/z = \int_0^1 (1 - 2*rho*s*z + s^2*z^2)^{-1/2} ds
-    // evaluated via 4-point Gauss-Legendre quadrature on [0, 1] (zero 0/0 singularity at z = 0):
-    let z = (nu / alpha) * (dfk / c_mid);
-    let nodes = [
-        0.069_431_844_202_973_71,
-        0.330_009_478_207_571_87,
-        0.669_990_521_792_428_1,
-        0.930_568_155_797_026_2,
-    ];
-    let weights = [
-        0.173_927_422_568_726_92,
-        0.326_072_577_431_273_1,
-        0.326_072_577_431_273_1,
-        0.173_927_422_568_726_92,
-    ];
-    let mut chi_over_z = T::zero();
-    for (&s_f64, &w_f64) in nodes.iter().zip(weights.iter()) {
-        let s = T::from_f64(s_f64);
-        let w = T::from_f64(w_f64);
-        let sz = s * z;
-        let quad = (T::one() - T::from_f64(2.0) * rho * sz + sz * sz).max_val(T::from_f64(1e-8));
-        chi_over_z += w / quad.sqrt();
-    }
-    let z_over_chi = T::one() / chi_over_z;
-
-    let term1 = (beta * (T::from_f64(2.0) - beta) * alpha * alpha)
-        / (T::from_f64(24.0) * f_mid.pow(T::from_f64(2.0) - T::from_f64(2.0) * beta));
-    let term2 = (rho * beta * nu * alpha) / (T::from_f64(4.0) * f_mid.pow(T::one() - beta));
-    let term3 = ((T::from_f64(2.0) - T::from_f64(3.0) * rho * rho) / T::from_f64(24.0)) * nu * nu;
-    let time_corr = T::one() + (-term1 + term2 + term3) * t;
-
-    level_factor * z_over_chi * time_corr
+) -> (T, T, T) {
+    let mid = (f + k) * 0.5;
+    let c = mid.pow(beta);
+    let diff = f - k;
+    let a = beta * (T::from_f64(2.0) - beta) / 24.0;
+    let g = diff * diff / (mid * mid);
+    let level = alpha * c * (T::one() - a * g);
+    let dg = diff * 2.0 / (mid * mid) - diff * diff / (mid * mid * mid);
+    let level_f = alpha * c * ((T::one() - a * g) * beta / (mid * 2.0) - a * dg);
+    let z = nu / alpha * diff / c;
+    let (zc, zc_z) = crate::sabr::normal_sabr_z_over_chi_slope(z, rho);
+    let z_f = nu / (alpha * c) * (T::one() - diff * beta / (mid * 2.0));
+    let term1 = a * alpha * alpha / mid.pow((T::one() - beta) * 2.0);
+    let term2 = rho * beta * nu * alpha / (mid.pow(T::one() - beta) * 4.0);
+    let term3 = (T::from_f64(2.0) - rho * rho * 3.0) * nu * nu / 24.0;
+    let corr = T::one() + (-term1 + term2 + term3) * t;
+    let corr_f = (term1 - term2 * 0.5) * (T::one() - beta) * t / mid;
+    let corr_alpha = (-term1 * 2.0 + term2) * t / alpha;
+    (
+        level * zc * corr,
+        (level_f * zc + level * zc_z * z_f) * corr + level * zc * corr_f,
+        level / alpha * (zc - zc_z * z) * corr + level * zc * corr_alpha,
+    )
 }
 
 pub fn evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks<T: Real>(
@@ -100,10 +180,7 @@ pub fn evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks<T: Real>(
     let t = spec.option_expiry_t.max_val(T::from_f64(0.05));
     let df = spec.ois_discount_factor_df.max_val(T::from_f64(0.05));
 
-    let sig_n =
-        evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks_hagan_normal_sabr_vol_inner(
-            f, k, alpha, beta, rho, nu, t,
-        );
+    let (sig_n, dsig_df, dsig_dalpha) = bartlett_vol_and_partials(f, k, alpha, beta, rho, nu, t);
     let sqrt_t = t.sqrt();
     let std_n = sig_n * sqrt_t;
     let d = (f - k) / std_n;
@@ -113,14 +190,6 @@ pub fn evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks<T: Real>(
     let bach_call = df * std_n * (d * cdf_d + pdf_d);
     let flat_delta = df * cdf_d;
     let vega_n = df * sqrt_t * pdf_d;
-
-    let eps = T::from_f64(1e-5);
-    let dsig_df = (evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks_hagan_normal_sabr_vol_inner(f + eps, k, alpha, beta, rho, nu, t)
-        - evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks_hagan_normal_sabr_vol_inner(f - eps, k, alpha, beta, rho, nu, t))
-        / (T::from_f64(2.0) * eps);
-    let dsig_dalpha = (evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks_hagan_normal_sabr_vol_inner(f, k, alpha + eps, beta, rho, nu, t)
-        - evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks_hagan_normal_sabr_vol_inner(f, k, alpha - eps, beta, rho, nu, t))
-        / (T::from_f64(2.0) * eps);
 
     let hagan_delta = flat_delta + vega_n * dsig_df;
     // Bartlett (2006) minimum-variance delta adds the correlated alpha-projection (rho * nu / F^beta) * dsigma_N / dalpha:
@@ -371,6 +440,157 @@ pub fn evaluate_fouque_papanicolaou_sircar_multiscale_sv_smile<T: Real>(
         constant_vol_baseline_call_price: c_0,
     }
 }
+// L solves G' + x G = F, G(0)=0. In the finite basis u^m exp(-j*x*u),
+// L[u^m exp(-x*u)] = u^(m+1) exp(-x*u)/(m+1); for j!=1, integrate
+// by parts with lambda=(j-1)*x. The expressions below pre-apply this exact
+// 5x5 coefficient-table operator (no runtime table products or truncation).
+// With a=L1,b=La,c=L(a*a),d=Lb,e=Lc,f=L(a*b),g=L(a*c),h=Ld,
+// i=L(e+2f+2ad+b*b),j=L(g+a(e+2f)+bc),l=L(4ag+c*c), return
+// [a,b,c,d,e,f,g,h,i,j,l] at u=1 and their integrals over [0,1].
+fn heston_x_basis<S: Real>(x: S) -> ([S; 11], [S; 11]) {
+    // The overlap avoids cancellation in the algebraic second jet near x=1.
+    if x.val() <= 2.0 {
+        let values: [S; 22] = std::array::from_fn(|i| {
+            HESTON_X_SERIES[i]
+                .iter()
+                .rev()
+                .fold(S::zero(), |p, &c| p * x + c)
+        });
+        return (
+            std::array::from_fn(|i| values[i]),
+            std::array::from_fn(|i| values[i + 11]),
+        );
+    }
+    let e1 = (-x).exp();
+    let e2 = e1 * e1;
+    let e3 = e2 * e1;
+    let e4 = e2 * e2;
+    let r1 = S::one() / x;
+    let r2 = r1 * r1;
+    let r3 = r2 * r1;
+    let r4 = r2 * r2;
+    let r5 = r4 * r1;
+    let r6 = r3 * r3;
+    let r7 = r6 * r1;
+    let r8 = r4 * r4;
+    let g = [
+        (S::one() - e1) * r1,
+        (S::one() - (x + 1.0) * e1) * r2,
+        (S::one() - x * 2.0 * e1 - e2) * r3,
+        (S::one() - ((x * 0.5 + 1.0) * x + 1.0) * e1) * r3,
+        (S::one() - (x * x + 2.0) * e1 + e2) * r4,
+        (S::from_f64(1.0) + ((x * -0.5 - 2.0) * x + 1.0) * e1 + (-x - 2.0) * e2) * r4,
+        (S::from_f64(1.0) + ((-x - 1.0) * x + 0.5) * e1 + (x * -2.0 - 1.0) * e2 - e3 * 0.5) * r5,
+        (S::one() - (((x * (1.0 / 6.0) + 0.5) * x + 1.0) * x + 1.0) * e1) * r4,
+        (S::from_f64(6.0) + (((-x - 4.0) * x - 6.0) * x) * e1 + ((x * -2.0 - 6.0) * x - 6.0) * e2)
+            * r5,
+        (S::from_f64(5.0)
+            + (((-x - 4.0) * x - 3.5) * x + 2.5) * e1
+            + ((x * -4.0 - 10.0) * x - 5.0) * e2
+            + (x * -1.5 - 2.5) * e3)
+            * r6,
+        (S::from_f64(5.0)
+            + (((x * (-4.0 / 3.0) - 4.0) * x - 2.0) * x + 4.0) * e1
+            + ((x * -8.0 - 12.0) * x - 4.0) * e2
+            + (x * -6.0 - 4.0) * e3
+            - e4)
+            * r7,
+    ];
+    let h = [
+        (x - 1.0 + e1) * r2,
+        ((x - 2.0) + (x + 2.0) * e1) * r3,
+        ((x - 2.5) + (x * 2.0 + 2.0) * e1 + e2 * 0.5) * r4,
+        ((x - 3.0) + ((x * 0.5 + 2.0) * x + 3.0) * e1) * r4,
+        ((x - 3.5) + ((x + 2.0) * x + 4.0) * e1 - e2 * 0.5) * r5,
+        ((x - 3.25) + ((x * 0.5 + 3.0) * x + 2.0) * e1 + (x * 0.5 + 1.25) * e2) * r5,
+        ((x - 11.0 / 3.0) + ((x + 3.0) * x + 2.5) * e1 + (x + 1.0) * e2 + e3 * (1.0 / 6.0)) * r6,
+        ((x - 4.0) + (((x * (1.0 / 6.0) + 1.0) * x + 3.0) * x + 4.0) * e1) * r5,
+        ((x * 6.0 - 25.0) + (((x + 7.0) * x + 20.0) * x + 20.0) * e1 + ((x + 4.0) * x + 5.0) * e2)
+            * r6,
+        ((x * 5.0 - 22.0)
+            + (((x + 7.0) * x + 17.5) * x + 15.0) * e1
+            + ((x * 2.0 + 7.0) * x + 6.0) * e2
+            + (x * 0.5 + 1.0) * e3)
+            * r7,
+        ((x * 5.0 - 23.25)
+            + (((x * (4.0 / 3.0) + 8.0) * x + 18.0) * x + 14.0) * e1
+            + ((x * 4.0 + 10.0) * x + 7.0) * e2
+            + (x * 2.0 + 2.0) * e3
+            + e4 * 0.25)
+            * r8,
+    ];
+    (g, h)
+}
+
+fn lifted_heston_x_basis<T: Real>(x: T) -> ([T; 11], [T; 11]) {
+    // Always use the same scalar primal, irrespective of the AD lane count.
+    let (g0, h0) = heston_x_basis(x.val());
+    if T::needs_second_order() {
+        let (g, h) = heston_x_basis(Dual2::<1>::variable(x.val(), 0));
+        (
+            std::array::from_fn(|i| lift_x_jet(x, g0[i], g[i].d1[0], g[i].d2[0][0])),
+            std::array::from_fn(|i| lift_x_jet(x, h0[i], h[i].d1[0], h[i].d2[0][0])),
+        )
+    } else if x.has_nonzero_derivative_lanes() {
+        let (g, h) = heston_x_basis(Dual::<1>::variable(x.val(), 0));
+        (
+            std::array::from_fn(|i| lift_x_jet(x, g0[i], g[i].d[0], 0.0)),
+            std::array::from_fn(|i| lift_x_jet(x, h0[i], h[i].d[0], 0.0)),
+        )
+    } else {
+        (g0.map(T::from_f64), h0.map(T::from_f64))
+    }
+}
+
+/// First four log-return cumulants of the Heston diffusion, excluding deterministic carry.
+/// Exact triangular Riccati polynomial decomposition; kappa*T <= 512.
+pub fn try_heston_log_return_cumulants<T: Real>(
+    v: T,
+    k: T,
+    theta: T,
+    sigma: T,
+    rho: T,
+    t: T,
+) -> Result<[T; 4], &'static str> {
+    let stiffness = k.val() * t.val();
+    if [v, k, theta, sigma, rho, t]
+        .iter()
+        .any(|x| !x.all_lanes_finite())
+        || [v, k, theta, sigma, t].iter().any(|x| x.val() < 0.0)
+        || rho.val().abs() > 1.0
+        || !stiffness.is_finite()
+        || stiffness > 512.0
+    {
+        return Err("unsupported Heston cumulant inputs");
+    }
+    let x = k * t;
+    let p = rho * sigma * t;
+    let q = (sigma * t) * (sigma * t);
+    let (g, h) = lifted_heston_x_basis(x);
+    let b: [T; 11] = std::array::from_fn(|i| v * (t * g[i]) + theta * (t * (x * h[i])));
+    let e = b[4] + b[5] * 2.0;
+    let p2 = p * p;
+    let q2 = q * q;
+    // Factorials convert the log-MGF's power coefficients to cumulants.
+    let cumulants = [
+        b[0] * -0.5,
+        b[0] - p * b[1] + q * b[2] * 0.25,
+        (p * b[1] * 0.5 - p2 * b[3] * 0.5 - q * b[2] * 0.25 + p * q * e * 0.125
+            - q2 * b[6] * 0.0625)
+            * 6.0,
+        (q * b[2] * 0.125 + p2 * b[3] * 0.5 - p2 * p * b[7] * 0.5 - p * q * e * 0.25
+            + p2 * q * b[8] * 0.125
+            + q2 * b[6] * 0.1875
+            - p * q2 * b[9] * 0.0625
+            + q2 * q * b[10] * 0.0078125)
+            * 24.0,
+    ];
+    if cumulants.iter().any(|x| !x.all_lanes_finite()) {
+        return Err("non-finite Heston cumulants");
+    }
+    Ok(cumulants)
+}
+
 /// Specification for the Bates (1996) Stochastic Volatility with Jumps (SVJ) cumulant smile
 /// and option valuation engine.
 ///
@@ -423,9 +643,8 @@ pub fn evaluate_bates_svj_stochastic_vol_jump_characteristic_smile<T: Real>(
     spec: &BatesSvjSmileSpec<T>,
 ) -> BatesSvjSmileAnalytics<T> {
     let t = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-    let kap = spec.mean_reversion_kappa.max_val(T::from_f64(1e-4));
-    let exp_kt = (-kap * t).exp();
-    let b_kt = (T::one() - exp_kt) / kap;
+    let kap = spec.mean_reversion_kappa;
+    let b_kt = t * decay_ratio(kap * t);
 
     // Heston expected integrated variance w_H(T) = theta * T + (v0 - theta) * B(kappa, T)
     let v0_minus_theta = spec.initial_variance_v0 - spec.long_run_variance_theta;
@@ -440,23 +659,20 @@ pub fn evaluate_bates_svj_stochastic_vol_jump_characteristic_smile<T: Real>(
     let j_m4 =
         mu_j2 * mu_j2 + T::from_f64(6.0) * mu_j2 * del_j2 + T::from_f64(3.0) * del_j2 * del_j2;
 
-    let v_tot = (w_heston + spec.jump_intensity_lambda_j * j_m2 * t).max_val(T::from_f64(1e-8));
+    let integrated = w_heston + spec.jump_intensity_lambda_j * j_m2 * t;
+    let cumulants = try_heston_log_return_cumulants(
+        spec.initial_variance_v0,
+        kap,
+        spec.long_run_variance_theta,
+        spec.vol_of_vol_xi,
+        spec.spot_vol_correlation_rho,
+        t,
+    )
+    .unwrap_or([T::from_f64(f64::NAN); 4]);
+    let v_tot = (cumulants[1] + spec.jump_intensity_lambda_j * j_m2 * t).max_val(T::from_f64(1e-8));
     let std_tot = v_tot.sqrt();
-
-    // Third cumulant kappa_3(T): Heston leverage + jump asymmetry
-    let c3_heston = (T::from_f64(3.0) * spec.spot_vol_correlation_rho * spec.vol_of_vol_xi / kap)
-        * (spec.long_run_variance_theta * (t - b_kt) + v0_minus_theta * (b_kt - t * exp_kt));
-    let c3_tot = c3_heston + spec.jump_intensity_lambda_j * j_m3 * t;
-    let gamma1 = c3_tot / (v_tot * std_tot);
-
-    // Fourth cumulant kappa_4(T): Heston vol-of-vol + jump kurtosis
-    let c4_heston = (T::from_f64(3.0) * spec.vol_of_vol_xi * spec.vol_of_vol_xi / (kap * kap))
-        * w_heston
-        * b_kt
-        * (T::one()
-            + T::from_f64(4.0) * spec.spot_vol_correlation_rho * spec.spot_vol_correlation_rho);
-    let c4_tot = c4_heston + spec.jump_intensity_lambda_j * j_m4 * t;
-    let gamma2 = c4_tot / (v_tot * v_tot);
+    let gamma1 = (cumulants[2] + spec.jump_intensity_lambda_j * j_m3 * t) / (v_tot * std_tot);
+    let gamma2 = (cumulants[3] + spec.jump_intensity_lambda_j * j_m4 * t) / (v_tot * v_tot);
 
     let f0 = spec.spot_price_s0 * (spec.risk_free_rate_r * t).exp();
     let log_m =
@@ -478,7 +694,7 @@ pub fn evaluate_bates_svj_stochastic_vol_jump_characteristic_smile<T: Real>(
     let call_price = df * (f0 * norm_cdf(d1) - spec.strike_price_k * norm_cdf(d2));
 
     BatesSvjSmileAnalytics {
-        total_integrated_svj_variance: v_tot,
+        total_integrated_svj_variance: integrated,
         svj_standardized_skewness: gamma1,
         bates_svj_implied_volatility: imp_vol,
         bates_svj_call_option_price: call_price,
@@ -550,27 +766,7 @@ pub fn evaluate_hagan_shifted_sabr_negative_rate_implied_volatility<T: Real>(
     let log_fk2 = log_fk * log_fk;
 
     let z = (nu / alpha) * fk_pow * log_fk;
-    let gl_nodes = [
-        0.069_431_844_202_973_71,
-        0.330_009_478_207_571_87,
-        0.669_990_521_792_428_1,
-        0.930_568_155_797_026_2,
-    ];
-    let gl_weights = [
-        0.173_927_422_568_726_92,
-        0.326_072_577_431_273_1,
-        0.326_072_577_431_273_1,
-        0.173_927_422_568_726_92,
-    ];
-    let mut xz_over_z = T::zero();
-    for (&s_f64, &w_f64) in gl_nodes.iter().zip(gl_weights.iter()) {
-        let s = T::from_f64(s_f64);
-        let w = T::from_f64(w_f64);
-        let sz = s * z;
-        let quad = (T::one() - T::from_f64(2.0) * rho * sz + sz * sz).max_val(T::from_f64(1e-8));
-        xz_over_z += w / quad.sqrt();
-    }
-    let z_over_xz = T::one() / xz_over_z;
+    let z_over_xz = crate::sabr::normal_sabr_z_over_chi_slope(z, rho).0;
 
     let denom = fk_pow
         * (T::one()
@@ -592,14 +788,7 @@ pub fn evaluate_hagan_shifted_sabr_negative_rate_implied_volatility<T: Real>(
     // Hagan et al. (2002) lognormal-to-normal equivalence on shifted rates:
     // sigma_N = sigma_B * (F_s - K_s) / ln(F_s / K_s) * (1 - sigma_B^2 * T / 24),
     // where ln(F_s / K_s) / (F_s - K_s) = int_0^1 ds / ((1 - s) K_s + s F_s).
-    let mut inv_fk_mean = T::zero();
-    for (&s_f64, &w_f64) in gl_nodes.iter().zip(gl_weights.iter()) {
-        let s = T::from_f64(s_f64);
-        let w = T::from_f64(w_f64);
-        let interp = (T::one() - s) * ks + s * fs;
-        inv_fk_mean += w / interp;
-    }
-    let fk_mean = T::one() / inv_fk_mean;
+    let fk_mean = ks * decay_ratio(-log_fk);
     let sig_normal = sig_shifted_ln
         * fk_mean
         * (T::one() - (sig_shifted_ln * sig_shifted_ln * t) / T::from_f64(24.0));
@@ -1161,6 +1350,7 @@ pub struct AndersenFusariTodorovLeftTailFactorAnalytics<T: Real> {
 /// autonomously from diffusive variance $V_t$, driving both the steepness of
 /// the out-of-the-money put implied volatility skew and the time-varying
 /// equity tail risk premium $TRP_t(\tau)$.
+#[inline]
 pub fn evaluate_andersen_fusari_todorov_left_tail_jump_factor_surface<T: Real>(
     spec: &AndersenFusariTodorovLeftTailFactorSpec<T>,
 ) -> AndersenFusariTodorovLeftTailFactorAnalytics<T> {
@@ -1242,6 +1432,7 @@ pub struct BollerslevTodorovXuTailPredictabilityAnalytics<T: Real> {
 /// versus left-tail crash jump fear $\text{LTVRP}_t = JV_t^{\mathbb{Q}-} - JV_t^{\mathbb{P}-}$,
 /// and forecasts the $h$-year equity risk premium:
 /// $$\mathbb{E}_t\left[r_{t,t+h}^e\right] = h\left(\beta_{\text{diff}}\,\text{VRP}_t^{\text{diff}} + \beta_{\text{tail}}\,\text{LTVRP}_t\right)\exp(-0.25\,h).$$
+#[inline]
 pub fn evaluate_bollerslev_todorov_xu_tail_variance_predictability<T: Real>(
     spec: &BollerslevTodorovXuTailPredictabilitySpec<T>,
 ) -> BollerslevTodorovXuTailPredictabilityAnalytics<T> {
@@ -1312,6 +1503,7 @@ pub struct PanImplicitJumpFearVrpAnalytics<T: Real> {
 /// Evaluates the Pan (2002, *JFE* 63(1)) joint time-series and option-implied
 /// decomposition of diffusive volatility risk premia and state-dependent
 /// jump-fear premia ($\lambda_{J,t} = \lambda_1 V_t$, $\mu_J^{\mathbb{Q}} < \mu_J^{\mathbb{P}} < 0$).
+#[inline]
 pub fn evaluate_pan_implicit_jump_fear_volatility_risk_premia<T: Real>(
     spec: &PanImplicitJumpFearVrpSpec<T>,
 ) -> PanImplicitJumpFearVrpAnalytics<T> {
@@ -1387,6 +1579,7 @@ pub struct BakshiCaoChenSvjStochasticRateAnalytics<T: Real> {
 /// Evaluates the Bakshi, Cao & Chen (1997, *JF* 52(5)) unified SVSI-J option
 /// pricing smile decomposition across stochastic volatility ($V_0, \sigma_v, \rho$),
 /// jump fears ($\lambda_J, \mu_J$), and stochastic interest rates ($\sigma_r$).
+#[inline]
 pub fn evaluate_bakshi_cao_chen_svj_stochastic_rate_smile<T: Real>(
     spec: &BakshiCaoChenSvjStochasticRateSpec<T>,
 ) -> BakshiCaoChenSvjStochasticRateAnalytics<T> {
@@ -1682,6 +1875,7 @@ pub struct BuraschiJackwerthOptionSmileSpanningTestReport<T: Real> {
 }
 
 /// Evaluates Buraschi & Jackwerth (2001) option smile spanning test and delta-vega-neutral risk premia.
+#[inline]
 pub fn evaluate_buraschi_jackwerth_option_smile_spanning_test<T: Real>(
     cfg: &BuraschiJackwerthOptionSmileSpanningTestConfig<T>,
 ) -> BuraschiJackwerthOptionSmileSpanningTestReport<T> {
@@ -1775,6 +1969,7 @@ pub struct GarleanuPedersenPoteshmanDemandOptionReport<T: Real> {
 /// pricing model where risk-averse market makers charge an implied-volatility
 /// premium proportional to net end-user option demand and unhedgeable jump/vega
 /// covariance.
+#[inline]
 pub fn evaluate_garleanu_pedersen_poteshman_demand_based_option_skew<T: Real>(
     cfg: &GarleanuPedersenPoteshmanDemandOptionConfig<T>,
 ) -> GarleanuPedersenPoteshmanDemandOptionReport<T> {
@@ -1845,6 +2040,7 @@ pub struct ContDaFonsecaImpliedSurfaceFactorReport<T: Real> {
 ///
 /// Reference: Cont, R. & da Fonseca, J. (2002), *"Dynamics of Implied Volatility Surfaces"*,
 /// *Quantitative Finance* 2(1), 45–60.
+#[inline]
 pub fn evaluate_cont_da_fonseca_implied_surface_karhunen_loeve<T: Real>(
     cfg: &ContDaFonsecaImpliedSurfaceFactorConfig<T>,
 ) -> ContDaFonsecaImpliedSurfaceFactorReport<T> {
@@ -2532,6 +2728,7 @@ pub struct FigueroaLopezOlafssonLevySmileMetrics<S: Real> {
 }
 
 /// Evaluates the Figueroa-López & Ólafsson (2016) short-time Lévy stochastic-vol smile expansion.
+#[inline]
 pub fn evaluate_figueroa_lopez_olafsson_short_time_levy_smile<S: Real>(
     spec: &FigueroaLopezOlafssonLevySmileSpec<S>,
 ) -> FigueroaLopezOlafssonLevySmileMetrics<S> {
@@ -2607,6 +2804,7 @@ pub struct GobetMiriTimeDependentHestonMetrics<S: Real> {
 }
 
 /// Evaluates the Gobet & Miri (2014) asymptotic implied volatility expansion for time-dependent Heston.
+#[inline]
 pub fn evaluate_gobet_miri_asymptotic_time_dependent_heston_smile<S: Real>(
     spec: &GobetMiriTimeDependentHestonSpec<S>,
 ) -> GobetMiriTimeDependentHestonMetrics<S> {
@@ -2676,6 +2874,7 @@ pub struct LorigPagliaraniPascucciLsvMetrics<S> {
 
 /// Evaluates the Lorig, Pagliarani & Pascucci (2017) explicit polynomial
 /// expansion for Local-Stochastic Volatility implied volatility.
+#[inline]
 pub fn evaluate_lorig_pagliarani_pascucci_explicit_implied_vols<S: Real>(
     spec: &LorigPagliaraniPascucciLsvSpec<S>,
 ) -> LorigPagliaraniPascucciLsvMetrics<S> {
@@ -2746,6 +2945,7 @@ pub struct GulisashviliWingTailSmileMetrics<S> {
 
 /// Evaluates the Gulisashvili (2010) refined extreme-strike implied volatility
 /// expansion.
+#[inline]
 pub fn evaluate_gulisashvili_asymptotic_wing_tail_smile<S: Real>(
     spec: &GulisashviliWingTailSmileSpec<S>,
 ) -> GulisashviliWingTailSmileMetrics<S> {
@@ -2812,6 +3012,7 @@ pub struct FukasawaNormalizingSmileMetrics<S> {
 
 /// Evaluates the Fukasawa (2012) normalizing transformation $z = d_2(k)$ and
 /// exact Gaussian-weighted variance swap integral $\int \sigma(d_2^{-1}(z))^2 \phi(z)\,dz$.
+#[inline]
 pub fn evaluate_fukasawa_normalizing_transformation_smile<S: Real>(
     spec: &FukasawaNormalizingSmileSpec<S>,
 ) -> FukasawaNormalizingSmileMetrics<S> {
@@ -2882,6 +3083,7 @@ pub struct TehranchiLongMaturitySmileMetrics<S: Real> {
 /// Evaluates the Tehranchi (2009) long-maturity implied volatility expansion, proving that
 /// for fixed log-moneyness $k$, implied variance converges to $\sigma_\infty^2$ at rate $\mathcal{O}(1/T)$
 /// and the fixed-strike skew flattens as $\mathcal{O}(1/T)$ as $T \to \infty$.
+#[inline]
 pub fn evaluate_tehranchi_long_maturity_asymptotic_smile<S: Real>(
     spec: &TehranchiLongMaturitySmileSpec<S>,
 ) -> TehranchiLongMaturitySmileMetrics<S> {
@@ -2943,6 +3145,7 @@ pub struct BackusForesiWuGramCharlierMetrics<S: Real> {
 /// volatility:
 /// $$\sigma_{\text{imp}}(d) \approx \sigma \left[1 - \frac{\gamma_{1,\tau}}{6} d - \frac{\gamma_{2,\tau}}{24}(1 - d^2) \right]$$
 /// directly mapping third- and fourth-order return cumulants to smile slope and curvature.
+#[inline]
 pub fn evaluate_backus_foresi_wu_gram_charlier_yield_option_smile<S: Real>(
     spec: &BackusForesiWuGramCharlierSpec<S>,
 ) -> BackusForesiWuGramCharlierMetrics<S> {
@@ -3001,6 +3204,7 @@ pub struct RomanoTouziCorrelatedStochVolMetrics<S: Real> {
 /// volatility models, conditioning on the volatility path $W^{(2)}$ so the spot price follows
 /// a Black–Scholes lognormal distribution with shifted forward $\exp(\rho \int \sigma_t dW_t^{(2)} - \frac{1}{2}\rho^2 \int \sigma_t^2 dt)$
 /// and orthogonalized variance $(1 - \rho^2) \int_0^T \sigma_t^2 dt$.
+#[inline]
 pub fn evaluate_romano_touzi_correlated_stochastic_vol_smile<S: Real>(
     spec: &RomanoTouziCorrelatedStochVolSpec<S>,
 ) -> RomanoTouziCorrelatedStochVolMetrics<S> {
@@ -3066,6 +3270,7 @@ pub struct DurrlemanImpliedToSpotVolMetrics<S: Real> {
 /// Evaluates the Durrleman (2010) non-parametric inversion of spot volatility drift and
 /// volatility-of-volatility directly from the observable ATM derivatives of the implied
 /// volatility surface $(\Sigma, \partial_k \Sigma, \partial_{kk}^2 \Sigma, \partial_\tau \Sigma)$.
+#[inline]
 pub fn evaluate_durrleman_spot_dynamics_local_implied_vol_surface<S: Real>(
     spec: &DurrlemanImpliedToSpotVolSpec<S>,
 ) -> DurrlemanImpliedToSpotVolMetrics<S> {
@@ -3134,6 +3339,7 @@ pub struct RenMadanQianLocalStochVolMetrics<S> {
 /// Evaluates the Ren, Madan & Qian (2007) calibrated Local Stochastic Volatility (LSV) model,
 /// enforcing Gyöngy's (1986) mimicking theorem via the leverage multiplier
 /// $L(T, K) = \sigma_{\text{Dup}}(T, K) / \sqrt{\mathbb{E}[v_T \mid S_T = K]}$.
+#[inline]
 pub fn evaluate_ren_madan_qian_calibrated_local_stochastic_vol<S: Real>(
     spec: &RenMadanQianLocalStochVolSpec<S>,
 ) -> RenMadanQianLocalStochVolMetrics<S> {
@@ -3200,6 +3406,7 @@ pub struct AntonovKonikovSpectorFreeSabrMetrics<S> {
 /// Evaluates the Antonov, Konikov & Spector (2015) Free-Boundary SABR model
 /// $dF_t = |F_t|^\beta \alpha_t dW_t$, which naturally accommodates negative interest rates
 /// without an arbitrary shift parameter while preserving the CEV backbone.
+#[inline]
 pub fn evaluate_antonov_konikov_spector_free_boundary_sabr_smile<S: Real>(
     spec: &AntonovKonikovSpectorFreeSabrSpec<S>,
 ) -> AntonovKonikovSpectorFreeSabrMetrics<S> {
@@ -3278,6 +3485,7 @@ pub struct CastagnaMercurioVannaVolgaMetrics<S> {
 /// Evaluates the Castagna & Mercurio (2007) first- and second-order Vanna–Volga implied volatility
 /// smile approximations from the three market FX pillars ($\sigma_{25P}, \sigma_{\text{ATM}}, \sigma_{25C}$),
 /// accounting for the quadratic $d_1(K) d_2(K)$ volga dampening in the wings.
+#[inline]
 pub fn evaluate_castagna_mercurio_consistent_vanna_volga_fx_smile<S: Real>(
     spec: &CastagnaMercurioVannaVolgaSpec<S>,
 ) -> CastagnaMercurioVannaVolgaMetrics<S> {
@@ -3346,6 +3554,7 @@ pub struct FouqueLorigSircarMultiscaleSmileMetrics<S: Real> {
 
 /// Evaluates the Fouque–Lorig–Sircar (2016) second-order multiscale stochastic volatility
 /// implied volatility expansion with fast/slow scaling and terminal layer convexity.
+#[inline]
 pub fn evaluate_fouque_lorig_sircar_second_order_multiscale_vol_smile<S: Real>(
     spec: &FouqueLorigSircarMultiscaleSmileSpec<S>,
 ) -> FouqueLorigSircarMultiscaleSmileMetrics<S> {
@@ -3412,6 +3621,7 @@ pub struct DermanKaniStochasticImpliedTreeMetrics<S: Real> {
 
 /// Evaluates the Derman–Kani (1998) stochastic implied tree HJM-style no-arbitrage drift
 /// condition and implied volatility smile adjustment.
+#[inline]
 pub fn evaluate_derman_kani_stochastic_implied_tree_surface_drift<S: Real>(
     spec: &DermanKaniStochasticImpliedTreeSpec<S>,
 ) -> DermanKaniStochasticImpliedTreeMetrics<S> {
@@ -3476,6 +3686,7 @@ pub struct BrittenJonesNeubergerImpliedVolMetrics<S: Real> {
 
 /// Evaluates the Britten-Jones & Neuberger (2000) model-free option-implied integrated variance
 /// and stochastic-vs-Markovian volatility smile decomposition (*Journal of Finance* 55(2), 839-866).
+#[inline]
 pub fn evaluate_britten_jones_neuberger_option_implied_stochastic_vol<S: Real>(
     spec: &BrittenJonesNeubergerImpliedVolSpec<S>,
 ) -> BrittenJonesNeubergerImpliedVolMetrics<S> {
@@ -3539,6 +3750,7 @@ pub struct RubinsteinImpliedBinomialTreeSmileMetrics<S: Real> {
 
 /// Evaluates the Rubinstein (1994) implied binomial tree local transition probabilities and
 /// Edgeworth/minimum-entropy implied volatility smile (*Journal of Finance* 49(3), 771-818).
+#[inline]
 pub fn evaluate_rubinstein_implied_binomial_tree_edgeworth_smile<S: Real>(
     spec: &RubinsteinImpliedBinomialTreeSmileSpec<S>,
 ) -> RubinsteinImpliedBinomialTreeSmileMetrics<S> {
@@ -3569,5 +3781,1211 @@ pub fn evaluate_rubinstein_implied_binomial_tree_edgeworth_smile<S: Real>(
         local_up_transition_probability,
         posterior_prior_kl_divergence,
         edgeworth_smile_adjustment,
+    }
+}
+
+// Degree-40 Maclaurin coefficients, generated at 200-digit precision.
+const HESTON_X_SERIES: [[f64; 41]; 22] = [
+    [
+        1.0,
+        -0.5,
+        0.16666666666666666,
+        -0.041666666666666664,
+        0.008333333333333333,
+        -0.001388888888888889,
+        0.0001984126984126984,
+        -2.48015873015873e-05,
+        2.7557319223985893e-06,
+        -2.755731922398589e-07,
+        2.505210838544172e-08,
+        -2.08767569878681e-09,
+        1.6059043836821613e-10,
+        -1.1470745597729725e-11,
+        7.647163731819816e-13,
+        -4.779477332387385e-14,
+        2.8114572543455206e-15,
+        -1.5619206968586225e-16,
+        8.22063524662433e-18,
+        -4.110317623312165e-19,
+        1.9572941063391263e-20,
+        -8.896791392450574e-22,
+        3.868170170630684e-23,
+        -1.6117375710961184e-24,
+        6.446950284384474e-26,
+        -2.4795962632247976e-27,
+        9.183689863795546e-29,
+        -3.279889237069838e-30,
+        1.1309962886447716e-31,
+        -3.7699876288159054e-33,
+        1.216125041553518e-34,
+        -3.8003907548547434e-36,
+        1.151633562077195e-37,
+        -3.387157535521162e-39,
+        9.67759295863189e-41,
+        -2.6882202662866363e-42,
+        7.265460179153071e-44,
+        -1.911963205040282e-45,
+        4.902469756513544e-47,
+        -1.2256174391283858e-48,
+        2.9893108271424046e-50,
+    ],
+    [
+        0.5,
+        -0.3333333333333333,
+        0.125,
+        -0.03333333333333333,
+        0.006944444444444444,
+        -0.0011904761904761906,
+        0.00017361111111111112,
+        -2.2045855379188714e-05,
+        2.48015873015873e-06,
+        -2.505210838544172e-07,
+        2.296443268665491e-08,
+        -1.9270852604185937e-09,
+        1.4911969277048643e-10,
+        -1.0706029224547743e-11,
+        7.169215998581078e-13,
+        -4.498331606952833e-14,
+        2.6552651846596585e-15,
+        -1.4797143443923793e-16,
+        7.809603484293113e-18,
+        -3.9145882126782523e-19,
+        1.8683261924146203e-20,
+        -8.509974375387505e-22,
+        3.706996413521072e-23,
+        -1.5472680682522736e-24,
+        6.198990658061994e-26,
+        -2.387759364586842e-27,
+        8.855700940088562e-29,
+        -3.166789608205361e-30,
+        1.0932964123566126e-31,
+        -3.6483751246605535e-33,
+        1.1781211340049704e-34,
+        -3.685227398647024e-36,
+        1.1177619867219834e-37,
+        -3.290381605934843e-39,
+        9.408770932003228e-41,
+        -2.6155656644951056e-42,
+        7.074263858649044e-44,
+        -1.8629385074751463e-45,
+        4.7799080126007045e-47,
+        -1.1957243308569618e-48,
+        2.9181367598294903e-50,
+    ],
+    [
+        0.3333333333333333,
+        -0.3333333333333333,
+        0.18333333333333332,
+        -0.07222222222222222,
+        0.02261904761904762,
+        -0.005952380952380952,
+        0.001361331569664903,
+        -0.00027667548500881836,
+        5.075557158890492e-05,
+        -8.50101544545989e-06,
+        1.311381519714853e-06,
+        -1.876155149964674e-07,
+        2.5035284625231715e-08,
+        -3.130748831807033e-09,
+        3.6840773569492835e-10,
+        -4.0939191001221986e-11,
+        4.309668028042805e-12,
+        -4.309815999477244e-13,
+        4.104661043344845e-14,
+        -3.731545626569974e-15,
+        3.2448385302886073e-16,
+        -2.704039200219152e-17,
+        2.1632343257724527e-18,
+        -1.6640275946465544e-19,
+        1.232613492256015e-20,
+        -8.804383793085367e-22,
+        6.071989433555491e-23,
+        -4.047993166822968e-24,
+        2.6116085652597477e-25,
+        -1.6322553760896868e-26,
+        9.892456896187262e-28,
+        -5.819092313552668e-29,
+        3.3251956141315934e-30,
+        -1.8473308985677638e-31,
+        9.985572429776437e-33,
+        -5.255564438101054e-34,
+        2.695161250671016e-35,
+        -1.3475806254286547e-36,
+        6.573564026714409e-38,
+        -3.1302685842066577e-39,
+        1.4559388763887624e-40,
+    ],
+    [
+        0.16666666666666666,
+        -0.125,
+        0.05,
+        -0.013888888888888888,
+        0.002976190476190476,
+        -0.0005208333333333333,
+        7.716049382716049e-05,
+        -9.92063492063492e-06,
+        1.1273448773448773e-06,
+        -1.1482216343327455e-07,
+        1.0598968932302266e-08,
+        -8.947181566229185e-10,
+        6.958918995956033e-11,
+        -5.018451199006754e-12,
+        3.373748705214625e-13,
+        -2.1242121477277268e-14,
+        1.2577571927335224e-15,
+        -7.028643135863802e-17,
+        3.7188588020443394e-18,
+        -1.8683261924146203e-19,
+        8.93547309415688e-21,
+        -4.0776960548731792e-22,
+        1.7793582784901147e-23,
+        -7.438788789674392e-25,
+        2.984699205733553e-26,
+        -1.1512411222115131e-27,
+        4.275165971077237e-29,
+        -1.5306149772992577e-30,
+        5.290143930757803e-32,
+        -1.7671817010074556e-33,
+        5.712102467902887e-35,
+        -1.7884191787551735e-36,
+        5.429129649792491e-38,
+        -1.5994910584405486e-39,
+        4.577239912866435e-41,
+        -1.2733674945568277e-42,
+        3.446436238829021e-44,
+        -9.08182522394134e-46,
+        2.3316624451710754e-47,
+        -5.83627351965898e-49,
+        1.4251365571260302e-50,
+    ],
+    [
+        0.08333333333333333,
+        -0.08333333333333333,
+        0.044444444444444446,
+        -0.016666666666666666,
+        0.004910714285714286,
+        -0.001207010582010582,
+        0.0002568342151675485,
+        -4.850088183421517e-05,
+        8.271371118593341e-06,
+        -1.2901835818502485e-06,
+        1.8582607868322154e-07,
+        -2.4896106245312594e-08,
+        3.1207119294090193e-09,
+        -3.6773298595388544e-10,
+        4.0896706758267434e-11,
+        -4.307152513657338e-12,
+        4.3084102708500713e-13,
+        -4.103917271584436e-14,
+        3.731171961331491e-15,
+        -3.244659820826724e-16,
+        2.7039576462980547e-17,
+        -2.163198738606883e-18,
+        1.6640127170689751e-19,
+        -1.2326075228576035e-20,
+        8.804360768262923e-22,
+        -6.071980883223549e-23,
+        4.0479901055930135e-24,
+        -2.611607507230962e-25,
+        1.6322550226533466e-26,
+        -9.892455753766768e-28,
+        5.819091955868832e-29,
+        -3.325195505549e-30,
+        1.8473308665779426e-31,
+        -9.985572338231638e-33,
+        5.255564412633704e-34,
+        -2.6951612437781433e-35,
+        1.3475806236122896e-36,
+        -6.573564022051084e-38,
+        3.130268583039403e-39,
+        -1.455938876103735e-40,
+        6.617903982937494e-42,
+    ],
+    [
+        0.125,
+        -0.14166666666666666,
+        0.08611111111111111,
+        -0.036904761904761905,
+        0.012425595238095237,
+        -0.003480489417989418,
+        0.00083994708994709,
+        -0.0001787718454385121,
+        3.4118883945272834e-05,
+        -5.911815807649141e-06,
+        9.389722931389598e-07,
+        -1.37763654628734e-07,
+        1.8789511442041204e-08,
+        -2.3949876568875557e-09,
+        2.865955791300312e-10,
+        -3.232376796751377e-11,
+        3.447923086013154e-12,
+        -3.488999075431139e-13,
+        3.358409747174901e-14,
+        -3.082605539247271e-15,
+        2.704043277915207e-16,
+        -2.2713978214193537e-17,
+        1.830431097990089e-18,
+        -1.417505814564338e-19,
+        1.0565261702943563e-20,
+        -7.58998721946096e-22,
+        5.262391269931356e-23,
+        -3.525671616002099e-24,
+        2.2851575441973784e-25,
+        -1.4344062556592554e-26,
+        8.728638488213195e-28,
+        -5.154053207333099e-29,
+        2.955729439307913e-30,
+        -1.6476194513708361e-31,
+        8.93445954604516e-33,
+        -4.7165321890189205e-34,
+        2.425645125862397e-35,
+        -1.2161093449654822e-36,
+        5.947510310051013e-38,
+        -2.839080808972338e-39,
+        1.3235807967267736e-40,
+    ],
+    [
+        0.06666666666666667,
+        -0.09444444444444444,
+        0.07142857142857142,
+        -0.0380952380952381,
+        0.016005291005291005,
+        -0.005618386243386243,
+        0.0017083533750200416,
+        -0.00046092539148094705,
+        0.00011225271641938308,
+        -2.4990854603949842e-05,
+        5.135755631787378e-06,
+        -9.817306444290572e-07,
+        1.756406863588625e-07,
+        -2.9559987076462032e-08,
+        4.699686794442338e-09,
+        -7.084007535887849e-10,
+        1.0154899752216505e-10,
+        -1.3881174161558966e-11,
+        1.813670515286162e-12,
+        -2.2697921762162764e-13,
+        2.7260220043877157e-14,
+        -3.1472404341076332e-15,
+        3.49835132066318e-16,
+        -3.7492900837039126e-17,
+        3.879334947262072e-18,
+        -3.8798611863463134e-19,
+        3.755056941030317e-20,
+        -3.5205943979653826e-21,
+        3.2006838024106706e-22,
+        -2.824220053217323e-23,
+        2.4208115861467682e-24,
+        -2.017372545749988e-25,
+        1.635723945721518e-26,
+        -1.2913699442396883e-27,
+        9.93366212101179e-29,
+        -7.450270847210098e-30,
+        5.451429854174009e-31,
+        -3.8938844147774594e-32,
+        2.716666384274385e-33,
+        -1.852273858313332e-34,
+        1.2348498418401397e-35,
+    ],
+    [
+        0.041666666666666664,
+        -0.03333333333333333,
+        0.013888888888888888,
+        -0.003968253968253968,
+        0.0008680555555555555,
+        -0.00015432098765432098,
+        2.3148148148148147e-05,
+        -3.006253006253006e-06,
+        3.4446649029982366e-07,
+        -3.532989644100755e-08,
+        3.2806332409507015e-09,
+        -2.783567598382413e-10,
+        2.1746621862362604e-11,
+        -1.5744160624334915e-12,
+        1.0621060738638634e-13,
+        -6.708038361245453e-15,
+        3.982897776989488e-16,
+        -2.2313152812266037e-17,
+        1.1832732551959262e-18,
+        -5.956982062771253e-20,
+        2.8543872384112254e-21,
+        -1.3048627375594174e-22,
+        5.7030714054170344e-24,
+        -2.387759364586842e-25,
+        9.593676018429276e-27,
+        -3.705143841600272e-28,
+        1.377553479569332e-29,
+        -4.937467668707283e-31,
+        1.7082756443072072e-32,
+        -5.712102467902887e-34,
+        1.848033151380346e-35,
+        -5.791071626445324e-37,
+        1.7594401642846036e-38,
+        -5.187538567915293e-40,
+        1.4855954103162992e-41,
+        -4.135723486594825e-43,
+        1.1200917776194318e-44,
+        -2.9534390972166958e-46,
+        7.587155575556675e-48,
+        -1.9001820761680402e-49,
+        4.642490299728734e-51,
+    ],
+    [
+        0.18333333333333332,
+        -0.21666666666666667,
+        0.1357142857142857,
+        -0.05952380952380952,
+        0.020419973544973546,
+        -0.005810185185185186,
+        0.0014211560044893377,
+        -0.00030603655603655603,
+        5.901216838716839e-05,
+        -1.0318853324805705e-05,
+        1.6523287852652932e-06,
+        -2.4419840888094854e-07,
+        3.352510394823848e-08,
+        -4.298615055128309e-09,
+        5.171601633651366e-10,
+        -5.861349759289052e-11,
+        6.280131396317612e-12,
+        -6.380943021434656e-13,
+        6.165193207548354e-14,
+        -5.678482320460219e-15,
+        4.997071292534365e-16,
+        -4.209989814455783e-17,
+        3.4020132386266015e-18,
+        -2.6413151379256105e-19,
+        1.9733965659055344e-20,
+        -1.4208456015548617e-21,
+        9.871880376681847e-23,
+        -6.626956826924129e-24,
+        4.303218749841459e-25,
+        -2.7058779258019907e-26,
+        1.64929702460927e-27,
+        -9.753907144437793e-29,
+        5.601906133104581e-30,
+        -3.127060840670127e-31,
+        1.6979515879227398e-32,
+        -8.97488696535484e-34,
+        4.6212155107802295e-35,
+        -2.3195290208971334e-36,
+        1.1356323235832346e-37,
+        -5.426681266565844e-39,
+        2.5324512577369172e-40,
+    ],
+    [
+        0.09444444444444444,
+        -0.14285714285714285,
+        0.11428571428571428,
+        -0.06402116402116402,
+        0.028091931216931217,
+        -0.01025012025012025,
+        0.0032264777403666293,
+        -0.0008980217313550647,
+        0.0002249176914355486,
+        -5.1357556317873776e-05,
+        1.079903708871963e-05,
+        -2.10768823630635e-06,
+        3.842798319940064e-07,
+        -6.579561512219273e-08,
+        1.0626011303831774e-08,
+        -1.6247839603546408e-09,
+        2.359799607465024e-10,
+        -3.2646069275150914e-11,
+        4.312605134810925e-12,
+        -5.452044008775432e-13,
+        6.60920491162603e-14,
+        -7.696372905458996e-15,
+        8.623367192518999e-16,
+        -9.310403873428974e-17,
+        9.699652965865784e-18,
+        -9.763148046678825e-19,
+        9.505604874506532e-20,
+        -8.961914646749878e-21,
+        8.1902381543302365e-22,
+        -7.262434758440305e-23,
+        6.253854891824963e-24,
+        -5.2343166263088575e-25,
+        4.2615208159909715e-26,
+        -3.3774451211440086e-27,
+        2.6075947965235345e-28,
+        -1.962514747502643e-29,
+        1.44073723346766e-30,
+        -1.0323332260242664e-31,
+        7.223868047421995e-33,
+        -4.9393993673605595e-34,
+        3.301882199899182e-35,
+    ],
+    [
+        0.05396825396825397,
+        -0.09841269841269841,
+        0.0945326278659612,
+        -0.06342151675485008,
+        0.03327761744428411,
+        -0.014509245898134788,
+        0.005457145734923513,
+        -0.0018157621332224507,
+        0.0005441812865754665,
+        -0.00014888471072333506,
+        3.7572646544012866e-05,
+        -8.817852173404271e-06,
+        1.9372909485049005e-06,
+        -4.0061731272541864e-07,
+        7.833206171985722e-08,
+        -1.4537608305493067e-08,
+        2.5693196984764465e-09,
+        -4.3366096129193293e-10,
+        7.007577062827902e-11,
+        -1.086476538910101e-11,
+        1.6193862871432993e-12,
+        -2.324403800069655e-13,
+        3.2179685065685155e-14,
+        -4.303038547255925e-15,
+        5.564823484157151e-16,
+        -6.968233290254786e-17,
+        8.457865327429446e-18,
+        -9.960973225971996e-19,
+        1.139332967328723e-19,
+        -1.2667324564495187e-20,
+        1.370116585879677e-21,
+        -1.4427789658340083e-22,
+        1.480210377349341e-23,
+        -1.4805481218614553e-24,
+        1.4446915915523002e-25,
+        -1.3760836600257624e-26,
+        1.2802118453480084e-27,
+        -1.1639227987914644e-28,
+        1.0346622555306122e-29,
+        -8.997492604559007e-31,
+        7.657721525769359e-32,
+    ],
+    [
+        0.5,
+        -0.16666666666666666,
+        0.041666666666666664,
+        -0.008333333333333333,
+        0.001388888888888889,
+        -0.0001984126984126984,
+        2.48015873015873e-05,
+        -2.7557319223985893e-06,
+        2.755731922398589e-07,
+        -2.505210838544172e-08,
+        2.08767569878681e-09,
+        -1.6059043836821613e-10,
+        1.1470745597729725e-11,
+        -7.647163731819816e-13,
+        4.779477332387385e-14,
+        -2.8114572543455206e-15,
+        1.5619206968586225e-16,
+        -8.22063524662433e-18,
+        4.110317623312165e-19,
+        -1.9572941063391263e-20,
+        8.896791392450574e-22,
+        -3.868170170630684e-23,
+        1.6117375710961184e-24,
+        -6.446950284384474e-26,
+        2.4795962632247976e-27,
+        -9.183689863795546e-29,
+        3.279889237069838e-30,
+        -1.1309962886447716e-31,
+        3.7699876288159054e-33,
+        -1.216125041553518e-34,
+        3.8003907548547434e-36,
+        -1.151633562077195e-37,
+        3.387157535521162e-39,
+        -9.67759295863189e-41,
+        2.6882202662866363e-42,
+        -7.265460179153071e-44,
+        1.911963205040282e-45,
+        -4.902469756513544e-47,
+        1.2256174391283858e-48,
+        -2.9893108271424046e-50,
+        7.117406731291439e-52,
+    ],
+    [
+        0.16666666666666666,
+        -0.08333333333333333,
+        0.025,
+        -0.005555555555555556,
+        0.000992063492063492,
+        -0.00014880952380952382,
+        1.9290123456790123e-05,
+        -2.204585537918871e-06,
+        2.2546897546897547e-07,
+        -2.08767569878681e-08,
+        1.7664948220503776e-09,
+        -1.376489471727567e-10,
+        9.941312851365761e-12,
+        -6.691268265342339e-13,
+        4.217185881518281e-14,
+        -2.499073114973796e-15,
+        1.3975079919261362e-16,
+        -7.398571721961897e-18,
+        3.7188588020443397e-19,
+        -1.7793582784901146e-20,
+        8.123157358324437e-22,
+        -3.54582265641146e-23,
+        1.482798565408429e-24,
+        -5.951031031739514e-26,
+        2.2959224659488864e-27,
+        -8.527712016381578e-29,
+        3.0536899793408837e-30,
+        -1.0555965360684537e-31,
+        3.526762620505202e-33,
+        -1.140117226456423e-34,
+        3.5700640424393045e-36,
+        -1.0838904113667718e-37,
+        3.193605676348524e-39,
+        -9.139948905374564e-41,
+        2.5429110627035748e-42,
+        -6.883067538145015e-44,
+        1.813913809910011e-45,
+        -4.657346268687866e-47,
+        1.1658312225855378e-48,
+        -2.8469626925165756e-50,
+        6.786364557743001e-52,
+    ],
+    [
+        0.08333333333333333,
+        -0.06666666666666667,
+        0.030555555555555555,
+        -0.010317460317460317,
+        0.0028273809523809523,
+        -0.0006613756613756613,
+        0.0001361331569664903,
+        -2.5152316818983485e-05,
+        4.229630965742077e-06,
+        -6.539242650353762e-07,
+        9.367010855106093e-08,
+        -1.2507700999764493e-08,
+        1.5647052890769822e-09,
+        -1.84161695988649e-10,
+        2.046709642749602e-11,
+        -2.15469426322221e-12,
+        2.1548340140214023e-13,
+        -2.052293333084402e-14,
+        1.865755019702202e-15,
+        -1.6224111419869454e-16,
+        1.3520160542869196e-17,
+        -1.081615680087661e-18,
+        8.32013202220174e-20,
+        -6.163065165357609e-21,
+        4.402191043771482e-22,
+        -3.0359944114087474e-23,
+        2.0239964778518303e-24,
+        -1.3058042473622476e-25,
+        8.161276766436712e-27,
+        -4.94622841239299e-28,
+        2.90954614593743e-29,
+        -1.662597803872191e-30,
+        9.23665448369887e-32,
+        -4.9927862123453075e-33,
+        2.62778221836222e-34,
+        -1.3475806251541165e-35,
+        6.737903126677539e-37,
+        -3.286782013240621e-38,
+        1.5651342920748593e-39,
+        -7.279694381875948e-41,
+        3.3089519917926415e-42,
+    ],
+    [
+        0.041666666666666664,
+        -0.025,
+        0.008333333333333333,
+        -0.001984126984126984,
+        0.0003720238095238095,
+        -5.787037037037037e-05,
+        7.71604938271605e-06,
+        -9.018759018759019e-07,
+        9.394540644540644e-08,
+        -8.832474110251888e-09,
+        7.570692094501618e-10,
+        -5.964787710819457e-11,
+        4.3493243724725205e-12,
+        -2.952030117062797e-13,
+        1.8743048362303472e-14,
+        -1.118006393540909e-15,
+        6.288785963667612e-17,
+        -3.3469729218399058e-18,
+        1.690390364565609e-19,
+        -8.123157358324436e-21,
+        3.7231137892320333e-22,
+        -1.6310784219492718e-23,
+        6.843685686500441e-25,
+        -2.755106959138664e-26,
+        1.0659640020476973e-27,
+        -3.969796973143149e-29,
+        1.4250553236924123e-30,
+        -4.937467668707283e-32,
+        1.6531699783618133e-33,
+        -5.355096063658957e-35,
+        1.6800301376184962e-36,
+        -5.109769082157638e-38,
+        1.508091569386803e-39,
+        -4.3229488065960776e-41,
+        1.2045368191753776e-42,
+        -3.26504485783802e-44,
+        8.616090597072552e-46,
+        -2.2150793229125216e-47,
+        5.551577250407323e-49,
+        -1.3572729115486002e-50,
+        3.2389467207409775e-52,
+    ],
+    [
+        0.016666666666666666,
+        -0.013888888888888888,
+        0.006349206349206349,
+        -0.0020833333333333333,
+        0.0005456349206349206,
+        -0.0001207010582010582,
+        2.334856501523168e-05,
+        -4.041740152851264e-06,
+        6.362593168148723e-07,
+        -9.215597013216061e-08,
+        1.2388405245548103e-08,
+        -1.5560066403320371e-09,
+        1.8357128996523644e-10,
+        -2.042961033077141e-11,
+        2.1524582504351278e-12,
+        -2.153576256828669e-13,
+        2.051623938500034e-14,
+        -1.865416941629289e-15,
+        1.6222486788397789e-16,
+        -1.3519415920111351e-17,
+        1.0815830585192218e-18,
+        -8.319995148488011e-20,
+        6.163010063218427e-21,
+        -4.402169724491441e-22,
+        3.035986471814801e-23,
+        -2.0239936277411828e-24,
+        1.305803259868714e-25,
+        -8.161273460096756e-27,
+        4.946227341373778e-28,
+        -2.9095458099314023e-29,
+        1.6625977016768094e-30,
+        -9.236654182080556e-32,
+        4.9927861258863315e-33,
+        -2.6277821942714837e-34,
+        1.3475806186240268e-35,
+        -6.737903109445358e-37,
+        3.2867820088104625e-38,
+        -1.5651342909645438e-39,
+        7.279694379161403e-41,
+        -3.308951991144852e-42,
+        1.4706453295416654e-43,
+    ],
+    [
+        0.025,
+        -0.02361111111111111,
+        0.012301587301587301,
+        -0.004613095238095238,
+        0.0013806216931216931,
+        -0.0003480489417989418,
+        7.635882635882635e-05,
+        -1.4897653786542675e-05,
+        2.6245295342517566e-06,
+        -4.2227255768922435e-07,
+        6.259815287593065e-08,
+        -8.610228414295875e-09,
+        1.1052653789436001e-09,
+        -1.3305486982708643e-10,
+        1.508397784894901e-11,
+        -1.6161883983756886e-12,
+        1.6418681361967399e-13,
+        -1.5859086706505176e-14,
+        1.460178150945609e-15,
+        -1.284418974686363e-16,
+        1.0816173111660829e-17,
+        -8.736145466997515e-19,
+        6.779374437000329e-20,
+        -5.062520766301206e-21,
+        3.6431936906701943e-22,
+        -2.5299957398203203e-23,
+        1.6975455709455985e-24,
+        -1.1017723800006559e-25,
+        6.924719830901148e-27,
+        -4.218841928409575e-28,
+        2.4938967109180554e-29,
+        -1.4316814464814164e-30,
+        7.988457944075441e-32,
+        -4.3358406615022e-33,
+        2.2908870630885026e-34,
+        -1.1791330472547303e-35,
+        5.916207624054627e-37,
+        -2.8954984403940053e-38,
+        1.3831419325700028e-39,
+        -6.45245638402804e-41,
+        2.94129065939283e-42,
+    ],
+    [
+        0.011111111111111112,
+        -0.013492063492063493,
+        0.008928571428571428,
+        -0.004232804232804233,
+        0.0016005291005291005,
+        -0.0005107623857623858,
+        0.00014236278125167014,
+        -3.545579934468823e-05,
+        8.018051172813078e-06,
+        -1.666056973596656e-06,
+        3.209847269867111e-07,
+        -5.774886143700336e-08,
+        9.757815908825696e-09,
+        -1.5557887934980017e-09,
+        2.349843397221169e-10,
+        -3.373336921851357e-11,
+        4.615863523734775e-12,
+        -6.035293113721289e-13,
+        7.556960480359008e-14,
+        -9.079168704865105e-15,
+        1.048470001687583e-15,
+        -1.1656446052250493e-16,
+        1.2494111859511358e-17,
+        -1.2928586495530733e-18,
+        1.2931116490873574e-19,
+        -1.251568124627843e-20,
+        1.1734552940719741e-21,
+        -1.0668467872622371e-22,
+        9.413775889443149e-24,
+        -8.069200152049494e-25,
+        6.724476628185468e-26,
+        -5.452358231756725e-27,
+        4.304536699267153e-28,
+        -3.31120498522997e-29,
+        2.4834155302529477e-30,
+        -1.8171392310268534e-31,
+        1.2979594890890497e-32,
+        -9.055545150645255e-34,
+        6.174241782441785e-35,
+        -4.116164129585182e-36,
+        2.6844561779133474e-37,
+    ],
+    [
+        0.008333333333333333,
+        -0.005555555555555556,
+        0.001984126984126984,
+        -0.000496031746031746,
+        9.645061728395061e-05,
+        -1.54320987654321e-05,
+        2.1043771043771042e-06,
+        -2.505210838544172e-07,
+        2.6497422330755663e-08,
+        -2.5235640315005394e-09,
+        2.1870888273004676e-10,
+        -1.7397297489890082e-11,
+        1.279213050727212e-12,
+        -8.746755902408287e-14,
+        5.5900319677045444e-15,
+        -3.354019180622727e-16,
+        1.8966179890426133e-17,
+        -1.0142342187393654e-18,
+        5.14466632693881e-20,
+        -2.4820758594880224e-21,
+        1.1417548953644903e-22,
+        -5.01870283676699e-24,
+        2.1122486686729756e-25,
+        -8.527712016381578e-27,
+        3.3081641442859573e-28,
+        -1.2350479472000907e-29,
+        4.443720901836555e-31,
+        -1.5429586464710258e-32,
+        5.176592861536992e-34,
+        -1.6800301376184963e-35,
+        5.28009471822956e-37,
+        -1.6086310073459233e-38,
+        4.755243687255685e-40,
+        -1.3651417283987612e-41,
+        3.809219000811023e-43,
+        -1.0339308716487063e-44,
+        2.7319311649254433e-46,
+        -7.031997850515942e-48,
+        1.7644547850131802e-49,
+        -4.3185956276546365e-51,
+        1.0316645110508299e-52,
+    ],
+    [
+        0.030555555555555555,
+        -0.030952380952380953,
+        0.016964285714285713,
+        -0.006613756613756613,
+        0.0020419973544973545,
+        -0.0005281986531986532,
+        0.00011842966704077815,
+        -2.3541273541273542e-05,
+        4.215154884797742e-06,
+        -6.879235549870471e-07,
+        1.0327054907908083e-07,
+        -1.4364612287114621e-08,
+        1.8625057749021378e-09,
+        -2.2624289763833202e-10,
+        2.585800816825683e-11,
+        -2.7911189329947868e-12,
+        2.8546051801443693e-13,
+        -2.7743230527976765e-14,
+        2.5688305031451473e-15,
+        -2.2713929281840877e-16,
+        1.921950497128602e-17,
+        -1.5592554868354752e-18,
+        1.215004728080929e-19,
+        -9.107983234226242e-21,
+        6.577988553018449e-22,
+        -4.583372908241489e-23,
+        3.084962617713077e-24,
+        -2.0081687354315542e-25,
+        1.265652573482782e-26,
+        -7.731079788005687e-28,
+        4.5813806239146394e-29,
+        -2.6361911201183223e-30,
+        1.4741858245012056e-31,
+        -8.018104719666993e-33,
+        4.24487896980685e-34,
+        -2.1889968208182539e-35,
+        1.100289407328626e-36,
+        -5.394253536970077e-38,
+        2.5809825535982607e-39,
+        -1.2059291703479654e-40,
+        5.5053288211672114e-42,
+    ],
+    [
+        0.013492063492063493,
+        -0.017857142857142856,
+        0.012698412698412698,
+        -0.006402116402116402,
+        0.002553811928811929,
+        -0.0008541766875100208,
+        0.00024819059541281765,
+        -6.414440938250462e-05,
+        1.4994512762369905e-05,
+        -3.209847269867111e-06,
+        6.35237475807037e-07,
+        -1.1709379090590835e-07,
+        2.0225254315474022e-08,
+        -3.2897807561096367e-09,
+        5.060005382777035e-10,
+        -7.38538163797564e-11,
+        1.0259998293326191e-11,
+        -1.3602528864646215e-12,
+        1.72504205392437e-13,
+        -2.096940003375166e-14,
+        2.4478536709726034e-15,
+        -2.748704609092499e-16,
+        2.973574893972069e-17,
+        -3.1034679578096576e-18,
+        3.1289203115696076e-19,
+        -3.050983764587133e-20,
+        2.8804863256080403e-21,
+        -2.635857249044082e-22,
+        2.3400680440943532e-23,
+        -2.01734298845564e-24,
+        1.6902310518445845e-25,
+        -1.377451743765489e-26,
+        1.09269764512589e-27,
+        -8.443612802860022e-29,
+        6.359987308593987e-30,
+        -4.672654160720579e-31,
+        3.350551705738744e-32,
+        -2.3462118773278782e-33,
+        1.605304010538221e-34,
+        -1.073782471165339e-35,
+        7.025281276381238e-37,
+    ],
+    [
+        0.006746031746031746,
+        -0.010934744268077601,
+        0.00945326278659612,
+        -0.005765592432259099,
+        0.002773134787023676,
+        -0.0011160958383180605,
+        0.00038979612392310803,
+        -0.00012105080888149671,
+        3.401133041096666e-05,
+        -8.75792416019618e-06,
+        2.0873692524451594e-06,
+        -4.640974828107511e-07,
+        9.686454742524503e-08,
+        -1.9077014891686602e-08,
+        3.56054825999351e-09,
+        -6.320699263257855e-10,
+        1.0705498743651861e-10,
+        -1.7346438451677316e-11,
+        2.6952219472415007e-12,
+        -4.023987181148522e-13,
+        5.783522454083212e-14,
+        -8.015185517481567e-15,
+        1.0726561688561717e-15,
+        -1.388076950727718e-16,
+        1.7390073387991096e-17,
+        -2.1115858455317536e-18,
+        2.487607449243955e-19,
+        -2.845992350277713e-20,
+        3.1648137981353413e-21,
+        -3.423601233647348e-22,
+        3.6055699628412556e-23,
+        -3.699433245728227e-24,
+        3.7005259433733526e-25,
+        -3.611092980149891e-26,
+        3.439741884648334e-27,
+        -3.2001945581994476e-28,
+        2.9095723757909285e-29,
+        -2.5864951084254766e-30,
+        2.2492657728926353e-31,
+        -1.914360128629576e-32,
+        1.5953586512019498e-33,
+    ],
+];
+
+#[cfg(test)]
+mod heston_continuation_tests {
+    use super::*;
+    use ql_ad::TapeScope;
+
+    fn cumulants<T: Real>(a: [T; 6]) -> Result<[T; 4], &'static str> {
+        try_heston_log_return_cumulants(a[0], a[1], a[2], a[3], a[4], a[5])
+    }
+
+    #[test]
+    fn basis_c2_joins_and_lifted_input_curvature() {
+        for center in [0.0_f64, 1.0, 2.0, 512.0] {
+            let (gc, hc) = heston_x_basis(Dual2::<1>::variable(center, 0));
+            for x in [
+                center.next_down().max(0.0),
+                center,
+                center.next_up().min(512.0),
+            ] {
+                let (g0, h0) = heston_x_basis(x);
+                let (g1, h1) = lifted_heston_x_basis(Dual::<4>::variable(x, 2));
+                let (g2, h2) = lifted_heston_x_basis(Dual2 {
+                    val: x,
+                    d1: [2.0, -3.0],
+                    d2: [[4.0, -5.0], [-5.0, 6.0]],
+                });
+                for ((((v, first), second), reference), i) in g0
+                    .into_iter()
+                    .chain(h0)
+                    .zip(g1.into_iter().chain(h1))
+                    .zip(g2.into_iter().chain(h2))
+                    .zip(gc.into_iter().chain(hc))
+                    .zip(0..22)
+                {
+                    assert_eq!(v.to_bits(), first.val.to_bits());
+                    assert_eq!(v.to_bits(), second.val.to_bits());
+                    assert!((v - reference.val).abs() < 5e-15, "x={x}, basis={i}");
+                    assert!((first.d[2] - reference.d1[0]).abs() < 5e-15);
+                    assert!((second.d1[0] - 2.0 * reference.d1[0]).abs() < 1e-14);
+                    assert!(
+                        (second.d2[0][1] + 5.0 * reference.d1[0] + 6.0 * reference.d2[0][0]).abs()
+                            < 5e-14
+                    );
+                }
+                let (g, h) = lifted_heston_x_basis(Dual2 {
+                    val: x,
+                    d1: [0.0],
+                    d2: [[2.0]],
+                });
+                for (a, b) in g.into_iter().chain(h).zip(gc.into_iter().chain(hc)) {
+                    assert!((a.d2[0][0] - 2.0 * b.d1[0]).abs() < 1e-14);
+                }
+            }
+        }
+        for x in [-0.5, 0.0, 0.5] {
+            let a = [decay_ratio(x), decay_moment2(x), integrated_decay_square(x)];
+            let v = Dual::<4>::variable(x, 1);
+            let b = [decay_ratio(v), decay_moment2(v), integrated_decay_square(v)];
+            let v = Dual2::<1>::variable(x, 0);
+            let c = [decay_ratio(v), decay_moment2(v), integrated_decay_square(v)];
+            for i in 0..3 {
+                assert_eq!(a[i].to_bits(), b[i].val.to_bits());
+                assert_eq!(a[i].to_bits(), c[i].val.to_bits());
+                assert_eq!(b[i].d[1].to_bits(), c[i].d1[0].to_bits());
+            }
+        }
+        for (d1, d2, expected) in [
+            (0.0, 1e300, [-1.0, -1.0, -2e-150]),
+            (1e150, 0.0, [2e-150, 2e-150, 6e-300]),
+        ] {
+            let x = Dual2 {
+                val: 1e150,
+                d1: [d1],
+                d2: [[d2]],
+            };
+            for (result, expected) in [decay_ratio(x), decay_moment2(x), integrated_decay_square(x)]
+                .into_iter()
+                .zip(expected)
+            {
+                assert!(result.all_lanes_finite());
+                assert!((result.d2[0][0] / expected - 1.0).abs() < 2e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn cumulant_reference_jets_and_domain() {
+        // 200-digit Riccati references: each triple is value, d/dkappa, d2/dkappa2.
+        for (k, expected) in [
+            (
+                0.0,
+                [
+                    [-0.02, -0.004999999999999999, 0.0033333333333333327],
+                    [0.0433, 0.009312499999999998, -0.006516666666666665],
+                    [-0.0113931, 0.0029112, -0.001081189285714286],
+                    [
+                        0.006696430071428571,
+                        -0.003987084174107143,
+                        0.0031042761428571428,
+                    ],
+                ],
+            ),
+            (
+                1.0,
+                [
+                    [
+                        -0.023678794411714423,
+                        -0.002642411176571153,
+                        0.0016060279414278837,
+                    ],
+                    [
+                        0.050044695990489434,
+                        0.004744765561768447,
+                        -0.003072168515352136,
+                    ],
+                    [
+                        -0.008946046598785527,
+                        0.0020470469597230244,
+                        -0.0006911897956366807,
+                    ],
+                    [
+                        0.0038783572224669236,
+                        -0.0019456948329849635,
+                        0.001288132023113552,
+                    ],
+                ],
+            ),
+            (
+                2.0,
+                [
+                    [
+                        -0.025676676416183063,
+                        -0.0014849853757254046,
+                        0.0008083089595423412,
+                    ],
+                    [
+                        0.053566097576407734,
+                        0.0025567300877644967,
+                        -0.0015038993577982391,
+                    ],
+                    [
+                        -0.007203231790463329,
+                        0.0014753896595329841,
+                        -0.0004691397199168219,
+                    ],
+                    [
+                        0.002436481165881246,
+                        -0.0010503267103593697,
+                        0.0006040314692556108,
+                    ],
+                ],
+            ),
+            (
+                512.0,
+                [
+                    [
+                        -0.02998046875,
+                        -3.8146972656249994e-08,
+                        1.4901161193847654e-10,
+                    ],
+                    [
+                        0.05997847498003393,
+                        4.212047533656004e-08,
+                        -1.6484348464018691e-10,
+                    ],
+                    [
+                        -5.264322693170371e-05,
+                        1.0264045167342773e-07,
+                        -4.0024130178189863e-10,
+                    ],
+                    [
+                        1.2321939120441078e-07,
+                        -4.805885965444736e-10,
+                        2.8116248284457768e-12,
+                    ],
+                ],
+            ),
+        ] {
+            let args = [0.04, k, 0.06, 0.3, -0.5, 1.0];
+            let mut seeded = args.map(Dual2::<1>::from_value);
+            seeded[1] = Dual2::variable(k, 0);
+            let actual = cumulants(seeded).unwrap();
+            let primal = cumulants(args).unwrap();
+            for i in 0..4 {
+                assert_eq!(actual[i].val.to_bits(), primal[i].to_bits());
+                for (a, b) in [actual[i].val, actual[i].d1[0], actual[i].d2[0][0]]
+                    .into_iter()
+                    .zip(expected[i])
+                {
+                    assert!((a - b).abs() < 1e-15, "k={k}, cumulant={i}: {a} != {b}");
+                }
+            }
+        }
+        let valid = [0.04, 1.0, 0.06, 0.3, -0.5, 1.0];
+        for i in 0..6 {
+            for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut args = valid;
+                args[i] = invalid;
+                assert!(cumulants(args).is_err());
+                let mut args = valid.map(Dual2::<1>::from_value);
+                args[i].d2[0][0] = invalid;
+                assert!(cumulants(args).is_err());
+            }
+            let mut args = valid;
+            args[i] = -2.0;
+            assert!(cumulants(args).is_err());
+        }
+        assert!(cumulants([0.04, 512.0_f64.next_up(), 0.06, 0.3, 0.0, 1.0]).is_err());
+        assert!(cumulants([f64::MAX, 0.0, 0.0, 1.0, 1.0, 2.0]).is_err());
+        assert_eq!(
+            cumulants([0.04, 1.0, 0.06, 0.3, -0.5, 0.0]).unwrap(),
+            [0.0; 4]
+        );
+        // Multiplying v*t before applying the decay would spuriously overflow.
+        assert!(cumulants([2.0, 512.0 / 1e308, 0.0, 0.0, 0.0, 1e308]).is_ok());
+    }
+
+    #[test]
+    fn cumulant_forward_reverse_mixed_jets() {
+        for k in [0.0, 1.35, 4.0] {
+            let args = [0.04, k, 0.06, 0.3, -0.5, 1.4];
+            let primal = cumulants(args).unwrap();
+            let dual = cumulants(std::array::from_fn(|i| Dual::<6>::variable(args[i], i))).unwrap();
+            let second =
+                cumulants(std::array::from_fn(|i| Dual2::<6>::variable(args[i], i))).unwrap();
+            for hessian in [false, true] {
+                let guard = if hessian {
+                    TapeScope::guard_with_hessian()
+                } else {
+                    TapeScope::guard()
+                };
+                let vars = TapeScope::with_active(|tape| args.map(|v| tape.input(v)));
+                let reverse = cumulants(vars).unwrap();
+                let tape = guard.stop().unwrap();
+                for i in 0..4 {
+                    assert_eq!(primal[i].to_bits(), dual[i].val.to_bits());
+                    assert_eq!(primal[i].to_bits(), second[i].val.to_bits());
+                    assert_eq!(primal[i].to_bits(), reverse[i].val.to_bits());
+                    let grad = tape.gradient_from(reverse[i]);
+                    for j in 0..6 {
+                        assert!((dual[i].d[j] - second[i].d1[j]).abs() < 1e-14);
+                        assert!((grad.gradient(vars[j]) - second[i].d1[j]).abs() < 1e-14);
+                    }
+                    if hessian {
+                        let (_, _, h) = tape.value_grad_and_hessian(&reverse[i], &vars);
+                        for (a, row) in h.iter().enumerate() {
+                            for (b, &entry) in row.iter().enumerate() {
+                                assert!((entry - second[i].d2[a][b]).abs() < 2e-14);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

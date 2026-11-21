@@ -8120,7 +8120,13 @@ fn w12_cliff_exact_forced_unwind_equilibrium_and_whole_strategy_deviation() {
     let cert = verify_cb_redemption_cliff_deviation_v12(&c, &cfg, &nodes, &result.policy, &limits)
         .unwrap();
     assert_eq!(cert.epsilon_equilibrium, Some(true));
-    assert!(!cert.actors.iter().any(|a| a.actor == v11_actor("R")));
+    let passive = cert
+        .actors
+        .iter()
+        .find(|a| a.actor == v11_actor("R"))
+        .expect("passive economic actor is accounted for");
+    assert_eq!(passive.root_gain_fen, ExactRatio::integer(0));
+    assert_eq!(passive.max_subgame_gain_fen, ExactRatio::integer(0));
     let mut bad = result.policy.clone();
     for (key, action) in &mut bad.choices {
         if key.node == 0 && key.stage == 0 {
@@ -8838,5 +8844,550 @@ fn w13_cliff_checkpoint_clock_and_lunch_boundaries() {
             ok,
             "match {minute}"
         );
+    }
+}
+
+#[test]
+fn w16_mna_exact_fractional_claim_requires_conversion_provenance() {
+    let mut c = mna_fixture(MnaCbAssetKindV13::Bond, 1, false, false);
+    c.consideration[0].principal_per_unit_fen = ExactRatio::new(1, 3).unwrap();
+    let s = initialize_mna_cb_compensation_state_v13(&c).unwrap();
+    let context =
+        initialize_mna_cb_context_v16(&c, &s, vec![], BTreeMap::from([("v".into(), 0)])).unwrap();
+    let mut fabricated = s.clone();
+    fabricated
+        .fractional_payables
+        .insert(ActorIdV11("vendor".into()), ExactRatio::integer(100));
+    let n = mna_node(mna_at(Date::from_ymd(2024, 7, 2).unwrap()), false);
+    assert!(advance_mna_cb_with_context_v16(&c, &fabricated, &context, &n, &[]).is_err());
+    let (t, context) = advance_mna_cb_with_context_v16(
+        &c,
+        &s,
+        &context,
+        &n,
+        &[(
+            ActorIdV11("vendor".into()),
+            MnaCbActionV13::Convert {
+                lot_id: "eligible".into(),
+                units: 1,
+                new_lot_id: "delivered".into(),
+            },
+        )],
+    )
+    .unwrap();
+    assert_eq!(
+        context.conversions()[0].residual_fen,
+        ExactRatio::new(1, 3).unwrap()
+    );
+    let n = mna_node(mna_at(Date::from_ymd(2024, 7, 3).unwrap()), false);
+    let (t, _) = advance_mna_cb_with_context_v16(
+        &c,
+        &t.state,
+        &context,
+        &n,
+        &[(ActorIdV11("vendor".into()), MnaCbActionV13::SettleFraction)],
+    )
+    .unwrap();
+    assert_eq!(
+        t.state.fractional_payables[&ActorIdV11("vendor".into())],
+        ExactRatio::new(1, 3).unwrap()
+    );
+}
+#[test]
+fn w16_mna_locked_compensation_requires_specific_release_not_market_unlock() {
+    let mut c = mna_fixture(MnaCbAssetKindV13::Share, 1, true, false);
+    c.rule_date = Date::from_ymd(2024, 1, 2).unwrap();
+    let s = initialize_mna_cb_compensation_state_v13(&c).unwrap();
+    assert!(
+        initialize_mna_cb_context_v16(&c, &s, vec![], BTreeMap::from([("v".into(), 0)])).is_err()
+    );
+    let authority = MnaCbCompensationAuthorityV16 {
+        batch_id: "v:audit".into(),
+        lot_id: "eligible".into(),
+        maximum_units: 1,
+        from: mna_at(Date::from_ymd(2024, 1, 2).unwrap()),
+        through: mna_at(Date::from_ymd(2024, 12, 31).unwrap()),
+        authority_source: "resolved compensation-only release".into(),
+    };
+    let context =
+        initialize_mna_cb_context_v16(&c, &s, vec![authority], BTreeMap::from([("v".into(), 0)]))
+            .unwrap();
+    let n = mna_node(mna_at(Date::from_ymd(2024, 1, 2).unwrap()), true);
+    let (t, _) = advance_mna_cb_with_context_v16(
+        &c,
+        &s,
+        &context,
+        &n,
+        &[
+            (
+                ActorIdV11("vendor".into()),
+                MnaCbActionV13::TenderLots {
+                    batch_id: "v:audit".into(),
+                    lots: vec![("eligible".into(), 1)],
+                },
+            ),
+            (
+                ActorIdV11("decision".into()),
+                MnaCbActionV13::Vote {
+                    batch_id: "v:audit".into(),
+                    approve: true,
+                },
+            ),
+            (
+                ActorIdV11("decision".into()),
+                MnaCbActionV13::ExecuteBatch {
+                    batch_id: "v:audit".into(),
+                    mode: MnaCbCompensationModeV13::RepurchaseAndCancel,
+                },
+            ),
+        ],
+    )
+    .unwrap();
+    assert!(t.state.batches["v:audit"].completed);
+    assert!(!t.state.released_tiers.contains("tier"));
+}
+
+fn mna_quantity_tier_fixture() -> (MnaCbConfigV13, MnaCbStateV13, MnaCbContextV16) {
+    let mut c = mna_fixture(MnaCbAssetKindV13::Share, 10, true, false);
+    c.rule_date = Date::from_ymd(2024, 1, 2).unwrap();
+    c.calendar = ChinaExchangeCalendar::sse_2005_2035().unwrap();
+    c.audits[0].effective_at = mna_at(Date::from_ymd(2025, 1, 2).unwrap());
+    c.audits[0].cumulative_actual = ExactValueV11::new(2, 5).unwrap();
+    c.tiers[0].tier_id = "tier_1".into();
+    c.tiers[0].original_fraction = ExactRatio::new(2, 5).unwrap();
+    c.tiers[0].required_batches.clear();
+    let mut second = c.tiers[0].clone();
+    second.tier_id = "tier_2".into();
+    second.original_fraction = ExactRatio::new(3, 5).unwrap();
+    second.statutory_not_before = Date::from_ymd(2025, 1, 6).unwrap();
+    second.registry_release_at = mna_at(second.statutory_not_before);
+    c.tiers.push(second);
+    c.opening_lots[0].tiers = BTreeSet::from(["tier_1".into(), "tier_2".into()]);
+    let s = initialize_mna_cb_compensation_state_v13(&c).unwrap();
+    let authority = MnaCbCompensationAuthorityV16 {
+        batch_id: "v:audit".into(),
+        lot_id: "eligible".into(),
+        maximum_units: 6,
+        from: c.audits[0].effective_at.clone(),
+        through: mna_at(Date::from_ymd(2025, 12, 31).unwrap()),
+        authority_source: "resolved compensation-only release".into(),
+    };
+    let context =
+        initialize_mna_cb_context_v16(&c, &s, vec![authority], BTreeMap::from([("v".into(), 0)]))
+            .unwrap();
+    (c, s, context)
+}
+
+fn mna_share_transfer(lot: &str, units: u64, new_lot: &str, recipient: &str) -> MnaCbActionV16 {
+    MnaCbActionV16::TransferShares {
+        lot_id: lot.into(),
+        units,
+        new_lot_id: new_lot.into(),
+        recipient: v11_actor(recipient),
+        consideration_fen: u128::from(units) * 2,
+    }
+}
+
+#[test]
+fn w16_mna_partial_tier_unlock_releases_only_its_quantity_for_market_transfer() {
+    let (c, s, base_context) = mna_quantity_tier_fixture();
+    // Also cover a two-share unallocated slice, which is not bound to either tier.
+    for first_quantity in [2, 4] {
+        let context = base_context
+            .clone()
+            .with_lot_tier_quantities(vec![
+                ("eligible".into(), "tier_1".into(), first_quantity),
+                ("eligible".into(), "tier_2".into(), 6),
+            ])
+            .unwrap();
+        let first = mna_node(c.audits[0].effective_at.clone(), true);
+        assert!(
+            advance_mna_cb_actions_with_context_v16(
+                &c,
+                &s,
+                &context,
+                &first,
+                &[(
+                    v11_actor("vendor"),
+                    mna_share_transfer("eligible", 5 - first_quantity, "bought", "a")
+                )],
+            )
+            .is_err()
+        );
+        if first_quantity == 2 {
+            let (free, free_context) = advance_mna_cb_actions_with_context_v16(
+                &c,
+                &s,
+                &context,
+                &first,
+                &[(
+                    v11_actor("vendor"),
+                    mna_share_transfer("eligible", 2, "free", "a"),
+                )],
+            )
+            .unwrap();
+            assert_eq!(free.state.lots[0].quantity, 8);
+            assert_eq!(
+                free_context.lot_tier_quantities()[&("eligible".into(), "tier_1".into())],
+                2
+            );
+            assert_eq!(
+                free_context.lot_tier_quantities()[&("free".into(), "tier_2".into())],
+                0
+            );
+        }
+        let (unlocked, context) = advance_mna_cb_with_context_v16(
+            &c,
+            &s,
+            &context,
+            &first,
+            &[(
+                v11_actor("vendor"),
+                MnaCbActionV13::Unlock {
+                    tier_id: "tier_1".into(),
+                },
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            unlocked.state.released_tiers,
+            BTreeSet::from(["tier_1".into()])
+        );
+        let mut market = mna_node(mna_at(Date::from_ymd(2025, 1, 3).unwrap()), false);
+        let sell = |units| {
+            [(
+                v11_actor("vendor"),
+                mna_share_transfer("eligible", units, "bought", "a"),
+            )]
+        };
+        assert!(
+            advance_mna_cb_actions_with_context_v16(
+                &c,
+                &unlocked.state,
+                &context,
+                &market,
+                &sell(5)
+            )
+            .is_err()
+        );
+        let legacy_context = initialize_mna_cb_context_v16(
+            &c,
+            &unlocked.state,
+            vec![],
+            BTreeMap::from([("v".into(), 0)]),
+        )
+        .unwrap();
+        assert!(
+            advance_mna_cb_actions_with_context_v16(
+                &c,
+                &unlocked.state,
+                &legacy_context,
+                &market,
+                &sell(4)
+            )
+            .is_err()
+        );
+        assert!(
+            advance_mna_cb_with_context_v16(
+                &c,
+                &unlocked.state,
+                &context,
+                &market,
+                &[(
+                    v11_actor("vendor"),
+                    MnaCbActionV13::TenderCash {
+                        batch_id: "v:audit".into(),
+                        amount_fen: 1
+                    }
+                )],
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("cash bypasses contractual security compensation priority")
+        );
+        let (sold, context) = advance_mna_cb_actions_with_context_v16(
+            &c,
+            &unlocked.state,
+            &context,
+            &market,
+            &sell(4),
+        )
+        .unwrap();
+        assert_eq!(sold.state.lots[0].quantity, 6);
+        assert_eq!(sold.state.lots[0].basis_fen, ExactRatio::integer(6));
+        assert_eq!(sold.state.cash[&v11_actor("vendor")], 1_008);
+        assert_eq!(sold.state.cash[&v11_actor("a")], 992);
+        assert_eq!(
+            context.lot_tier_quantities()[&("eligible".into(), "tier_1".into())],
+            0
+        );
+        assert_eq!(
+            context.lot_tier_quantities()[&("eligible".into(), "tier_2".into())],
+            6
+        );
+        assert_eq!(
+            context.lot_tier_quantities()[&("bought".into(), "tier_1".into())],
+            first_quantity
+        );
+        assert_eq!(
+            context.lot_tier_quantities()[&("bought".into(), "tier_2".into())],
+            0
+        );
+        market.at.sequence += 1;
+        assert!(
+            advance_mna_cb_actions_with_context_v16(&c, &sold.state, &context, &market, &sell(1))
+                .is_err()
+        );
+        assert!(
+            advance_mna_cb_with_context_v16(
+                &c,
+                &sold.state,
+                &context,
+                &market,
+                &[(
+                    v11_actor("vendor"),
+                    MnaCbActionV13::Unlock {
+                        tier_id: "tier_2".into()
+                    }
+                )],
+            )
+            .is_err()
+        );
+        // Transferred unlocked slices retain their exact tier provenance and remain saleable.
+        let (resold, context) = advance_mna_cb_actions_with_context_v16(
+            &c,
+            &sold.state,
+            &context,
+            &market,
+            &[(
+                v11_actor("a"),
+                mna_share_transfer("bought", 4, "resold", "b"),
+            )],
+        )
+        .unwrap();
+        let last = mna_node(mna_at(Date::from_ymd(2025, 1, 6).unwrap()), false);
+        let (sold, context) = advance_mna_cb_actions_with_context_v16(
+            &c,
+            &resold.state,
+            &context,
+            &last,
+            &[
+                (
+                    v11_actor("vendor"),
+                    MnaCbActionV16::Legacy(MnaCbActionV13::Unlock {
+                        tier_id: "tier_2".into(),
+                    }),
+                ),
+                (
+                    v11_actor("vendor"),
+                    mna_share_transfer("eligible", 6, "last", "a"),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(sold.state.lots[0].quantity, 0);
+        assert_eq!(
+            context.lot_tier_quantities()[&("eligible".into(), "tier_2".into())],
+            0
+        );
+        assert_eq!(sold.state.lots.iter().map(|l| l.quantity).sum::<u64>(), 10);
+        assert_eq!(
+            sold.state.cash.values().sum::<u128>(),
+            c.opening_cash.values().sum::<u128>()
+        );
+    }
+}
+
+#[test]
+fn w16_mna_authorized_compensation_consumes_locked_tier_at_execution() {
+    let (c, s, base_context) = mna_quantity_tier_fixture();
+    let allocations = vec![
+        ("eligible".into(), "tier_1".into(), 4),
+        ("eligible".into(), "tier_2".into(), 6),
+    ];
+    let context = base_context
+        .with_lot_tier_quantities(allocations.clone())
+        .unwrap();
+    let first = mna_node(c.audits[0].effective_at.clone(), true);
+    let (unlocked, context) = advance_mna_cb_with_context_v16(
+        &c,
+        &s,
+        &context,
+        &first,
+        &[(
+            v11_actor("vendor"),
+            MnaCbActionV13::Unlock {
+                tier_id: "tier_1".into(),
+            },
+        )],
+    )
+    .unwrap();
+    let mut node = mna_node(mna_at(Date::from_ymd(2025, 1, 3).unwrap()), false);
+    let tender = [(
+        v11_actor("vendor"),
+        MnaCbActionV13::TenderLots {
+            batch_id: "v:audit".into(),
+            lots: vec![("eligible".into(), 6)],
+        },
+    )];
+    let no_authority = initialize_mna_cb_context_v16(
+        &c,
+        &unlocked.state,
+        vec![],
+        BTreeMap::from([("v".into(), 0)]),
+    )
+    .unwrap()
+    .with_lot_tier_quantities(allocations)
+    .unwrap();
+    assert!(
+        advance_mna_cb_with_context_v16(&c, &unlocked.state, &no_authority, &node, &tender)
+            .is_err()
+    );
+    let (reserved, context) =
+        advance_mna_cb_with_context_v16(&c, &unlocked.state, &context, &node, &tender).unwrap();
+    assert_eq!(reserved.state.lots[0].quantity, 10);
+    assert_eq!(
+        context.lot_tier_quantities()[&("eligible".into(), "tier_2".into())],
+        6
+    );
+    node.at.sequence += 1;
+    for mode in [
+        MnaCbCompensationModeV13::RepurchaseAndCancel,
+        MnaCbCompensationModeV13::GratisEligibleShareTransfer,
+    ] {
+        let (executed, context) = advance_mna_cb_with_context_v16(
+            &c,
+            &reserved.state,
+            &context,
+            &node,
+            &[
+                (
+                    v11_actor("decision"),
+                    MnaCbActionV13::Vote {
+                        batch_id: "v:audit".into(),
+                        approve: mode == MnaCbCompensationModeV13::RepurchaseAndCancel,
+                    },
+                ),
+                (
+                    v11_actor("decision"),
+                    MnaCbActionV13::ExecuteBatch {
+                        batch_id: "v:audit".into(),
+                        mode,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(executed.state.batches["v:audit"].completed);
+        assert!(!executed.state.released_tiers.contains("tier_2"));
+        assert_eq!(executed.state.lots[0].quantity, 4);
+        assert_eq!(
+            context.lot_tier_quantities()[&("eligible".into(), "tier_1".into())],
+            4
+        );
+        assert_eq!(
+            context.lot_tier_quantities()[&("eligible".into(), "tier_2".into())],
+            0
+        );
+        let mut market = node.clone();
+        market.at.sequence += 1;
+        if mode == MnaCbCompensationModeV13::GratisEligibleShareTransfer {
+            for lot in executed
+                .state
+                .lots
+                .iter()
+                .filter(|l| l.lot_id.starts_with("gift:"))
+            {
+                assert_eq!(
+                    context.lot_tier_quantities()[&(lot.lot_id.clone(), "tier_2".into())],
+                    lot.quantity
+                );
+                assert!(
+                    advance_mna_cb_actions_with_context_v16(
+                        &c,
+                        &executed.state,
+                        &context,
+                        &market,
+                        &[(
+                            lot.beneficial_owner.clone(),
+                            mna_share_transfer(&lot.lot_id, 1, "resold", "board")
+                        )],
+                    )
+                    .is_err()
+                );
+            }
+        }
+        let (sold, context) = advance_mna_cb_actions_with_context_v16(
+            &c,
+            &executed.state,
+            &context,
+            &market,
+            &[(
+                v11_actor("vendor"),
+                mna_share_transfer("eligible", 4, "bought", "a"),
+            )],
+        )
+        .unwrap();
+        assert_eq!(sold.state.lots[0].quantity, 0);
+        assert_eq!(
+            context.lot_tier_quantities()[&("eligible".into(), "tier_1".into())],
+            0
+        );
+        assert_eq!(
+            sold.state.lots.iter().map(|l| l.quantity).sum::<u64>() + sold.state.cancelled_shares,
+            10
+        );
+    }
+}
+
+#[test]
+fn w16_mna_tier_quantity_allocations_validate_references_duplicates_and_totals() {
+    let (c, s, context) = mna_quantity_tier_fixture();
+    let node = mna_node(c.audits[0].effective_at.clone(), true);
+    assert!(matches!(
+        context.clone().with_lot_tier_quantities(vec![
+            ("eligible".into(), "tier_1".into(), 1),
+            ("eligible".into(), "tier_1".into(), 1),
+        ]),
+        Err(CbPricingError::InvalidInput(_))
+    ));
+    for allocations in [
+        vec![
+            ("eligible".into(), "tier_1".into(), 5),
+            ("eligible".into(), "tier_2".into(), 6),
+        ],
+        vec![
+            ("eligible".into(), "tier_1".into(), u64::MAX),
+            ("eligible".into(), "tier_2".into(), 1),
+        ],
+        vec![("missing".into(), "tier_1".into(), 1)],
+        vec![("eligible".into(), "missing".into(), 1)],
+    ] {
+        let invalid = context
+            .clone()
+            .with_lot_tier_quantities(allocations)
+            .unwrap();
+        assert!(matches!(
+            advance_mna_cb_with_context_v16(&c, &s, &invalid, &node, &[]),
+            Err(CbPricingError::InvalidInput(_))
+        ));
+    }
+    let context = context
+        .with_lot_tier_quantities(vec![("eligible".into(), "tier_1".into(), 4)])
+        .unwrap();
+    for fault in 0..3 {
+        let mut bad = s.clone();
+        let mut terms = c.clone();
+        match fault {
+            0 => bad.lots[0].kind = MnaCbAssetKindV13::Bond,
+            1 => {
+                bad.lots[0].tiers.remove("tier_1");
+            }
+            _ => terms.tiers[0].vendor_id = "another_vendor".into(),
+        }
+        assert!(matches!(
+            advance_mna_cb_with_context_v16(&terms, &bad, &context, &node, &[]),
+            Err(CbPricingError::InvalidInput(_))
+        ));
     }
 }

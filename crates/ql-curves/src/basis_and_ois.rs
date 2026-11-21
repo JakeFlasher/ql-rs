@@ -1524,6 +1524,7 @@ pub struct NakamuraSteinssonFomcInformationEffectAnalytics<T: Real> {
 /// interest rate gap $\Delta \tilde{r}_t(\tau)$ while lowering expected inflation):
 /// $$\Delta r_t^{\text{TIPS}}(\tau) = \omega_{\text{info}} \psi_{\text{nat}} e^{-\kappa_{\text{info}}\tau}\Delta s_{\text{NS}} + (1 - \omega_{\text{info}})\frac{1 - e^{-\kappa_{\text{mp}}\tau}}{\kappa_{\text{mp}}\tau}\Delta s_{\text{NS}},$$
 /// $$\Delta \pi_t^{\text{BEI}}(\tau) = \left[\gamma_{\text{inf}}\omega_{\text{info}} e^{-\kappa_{\text{info}}\tau} - \gamma_{\text{mp}}(1 - \omega_{\text{info}})e^{-\kappa_{\text{mp}}\tau}\right]\Delta s_{\text{NS}}.$$
+#[inline]
 pub fn evaluate_nakamura_steinsson_fomc_information_effect<T: Real>(
     spec: &NakamuraSteinssonFomcInformationEffectSpec<T>,
 ) -> NakamuraSteinssonFomcInformationEffectAnalytics<T> {
@@ -1611,6 +1612,7 @@ pub struct DuffieSingletonSwapSpreadCreditLiquidityAnalytics<T: Real> {
 /// $R_t = r_t + h_t L_t + l_t^{\text{repo}}$:
 /// $$S_t^{\text{cred}}(\tau) = 10^4\left[\theta_c + (s_t^{\text{cred}} - \theta_c)\frac{1 - e^{-\kappa_c\tau}}{\kappa_c\tau}\right],$$
 /// $$S_t^{\text{liq}}(\tau) = 10^4\left[\theta_l + (l_t - \theta_l)\frac{1 - e^{-\kappa_l\tau}}{\kappa_l\tau}\right], \qquad S_t^{\text{swap}}(\tau) = S_t^{\text{cred}}(\tau) + S_t^{\text{liq}}(\tau) - \frac{10^4}{2}\psi_{\text{cov}}\tau.$$
+#[inline]
 pub fn evaluate_duffie_singleton_swap_spread_credit_liquidity<T: Real>(
     spec: &DuffieSingletonSwapSpreadCreditLiquiditySpec<T>,
 ) -> DuffieSingletonSwapSpreadCreditLiquidityAnalytics<T> {
@@ -1698,6 +1700,7 @@ pub struct AngPiazzesiMacroVarTermStructureAnalytics<T: Real> {
 /// term structure model combining observable inflation and real activity
 /// factors $f_t^o = (\pi_t, y_{g,t})$ with latent yield-curve factors $f_t^u$
 /// under time-varying affine market prices of risk $\lambda_t = \lambda_0 + \lambda_1 X_t$.
+#[inline]
 pub fn evaluate_ang_piazzesi_macro_var_term_structure<T: Real>(
     spec: &AngPiazzesiMacroVarTermStructureSpec<T>,
 ) -> AngPiazzesiMacroVarTermStructureAnalytics<T> {
@@ -2013,6 +2016,7 @@ pub struct BauerHamiltonRobustSpanningBondRiskPremiaReport<T: Real> {
 }
 
 /// Evaluates Bauer & Hamilton (2018) small-sample bootstrap bias-corrected spanning bond risk premia.
+#[inline]
 pub fn evaluate_bauer_hamilton_robust_spanning_bond_risk_premia<T: Real>(
     cfg: &BauerHamiltonRobustSpanningBondRiskPremiaConfig<T>,
 ) -> BauerHamiltonRobustSpanningBondRiskPremiaReport<T> {
@@ -2129,6 +2133,7 @@ pub struct AbrahamsAdrianCrumpMoenchYuRealNominalReport<T: Real> {
 /// decomposition of nominal and TIPS real yield curves into expected inflation,
 /// inflation risk premia, real rate expectations, real term premia, and the
 /// TIPS illiquidity component.
+#[inline]
 pub fn evaluate_abrahams_adrian_crump_moench_yu_real_nominal_yield_decomposition<T: Real>(
     cfg: &AbrahamsAdrianCrumpMoenchYuRealNominalConfig<T>,
 ) -> AbrahamsAdrianCrumpMoenchYuRealNominalReport<T> {
@@ -2214,6 +2219,7 @@ pub struct BoenkostSchmidtCrossCurrencyBasisReport<T: Real> {
 ///
 /// Reference: Boenkost, W. & Schmidt, W. M. (2005), *"Cross Currency Swap Valuation"*,
 /// Frankfurt School of Finance & Management Working Paper No. 2, 1–28.
+#[inline]
 pub fn evaluate_boenkost_schmidt_cross_currency_basis_discounting<T: Real>(
     cfg: &BoenkostSchmidtCrossCurrencyBasisConfig<T>,
 ) -> BoenkostSchmidtCrossCurrencyBasisReport<T> {
@@ -2965,6 +2971,7 @@ pub struct DubecqMonfortQuadraticBasisMetrics<S: Real> {
 }
 
 /// Evaluates the Dubecq, Monfort, Renne & Roussellet (2016) quadratic credit-liquidity interbank basis.
+#[inline]
 pub fn evaluate_dubecq_monfort_renne_roussellet_quadratic_interbank_basis<S: Real>(
     spec: &DubecqMonfortQuadraticBasisSpec<S>,
 ) -> DubecqMonfortQuadraticBasisMetrics<S> {
@@ -3036,6 +3043,7 @@ pub struct JarrowProtterLiquidityCurveMetrics<S: Real> {
 }
 
 /// Evaluates the Jarrow & Protter (2005) / Çetin–Jarrow–Protter (2004) supply-curve yield impact.
+#[inline]
 pub fn evaluate_jarrow_protter_liquidity_supply_term_structure<S: Real>(
     spec: &JarrowProtterLiquidityCurveSpec<S>,
 ) -> JarrowProtterLiquidityCurveMetrics<S> {
@@ -3102,6 +3110,7 @@ pub struct KijimaTanakaMultiCurveMetrics<S> {
 
 /// Evaluates the Kijima, Tanaka & Wong (2009) multi-quality IBOR-OIS basis
 /// curve and forward-measure convexity adjustment.
+#[inline]
 pub fn evaluate_kijima_tanaka_linear_basis_multi_curve_swap<S: Real>(
     spec: &KijimaTanakaMultiCurveSpec<S>,
 ) -> KijimaTanakaMultiCurveMetrics<S> {
@@ -3172,6 +3181,7 @@ pub struct FilipovicTrolleInterbankMetrics<S> {
 
 /// Evaluates the Filipović & Trolle (2013) term structure of interbank
 /// default and liquidity risk.
+#[inline]
 pub fn evaluate_filipovic_trolle_interbank_risk_term_structure<S: Real>(
     spec: &FilipovicTrolleInterbankSpec<S>,
 ) -> FilipovicTrolleInterbankMetrics<S> {
@@ -3240,6 +3250,7 @@ pub struct AngeliniNobiliPicilloInterbankMetrics<S> {
 
 /// Evaluates the Angelini, Nobili & Picillo (2011) borrower-credit vs
 /// lender-hoarding interbank money-market spread decomposition.
+#[inline]
 pub fn evaluate_angelini_nobili_picillo_interbank_borrower_lender_spread<S: Real>(
     spec: &AngeliniNobiliPicilloInterbankSpec<S>,
 ) -> AngeliniNobiliPicilloInterbankMetrics<S> {
@@ -3307,6 +3318,7 @@ pub struct BechKleeFedFundsBargainingMetrics<S: Real> {
 /// Evaluates the Bech & Klee (2011) dual-segment federal funds bargaining model,
 /// explaining why the Effective Federal Funds Rate (EFFR) trades below IOER in abundant-reserve
 /// regimes due to non-bank GSEs lacking access to the Federal Reserve's IOER facility.
+#[inline]
 pub fn evaluate_bech_klee_fed_funds_bargaining_basis<S: Real>(
     spec: &BechKleeFedFundsBargainingSpec<S>,
 ) -> BechKleeFedFundsBargainingMetrics<S> {
@@ -3374,6 +3386,7 @@ pub struct HamiltonDailyReserveFedFundsMetrics<S: Real> {
 /// Evaluates the Hamilton (1996) daily federal funds reserve-maintenance model, showing why
 /// line-of-defense reserve accounting frictions violate the martingale hypothesis across the
 /// two-week maintenance period and generate sharp rate spikes and volatility on settlement Wednesday.
+#[inline]
 pub fn evaluate_hamilton_daily_reserve_maintenance_fed_funds<S: Real>(
     spec: &HamiltonDailyReserveFedFundsSpec<S>,
 ) -> HamiltonDailyReserveFedFundsMetrics<S> {
@@ -3441,6 +3454,7 @@ pub struct AfonsoLagosFedFundsSearchMetrics<S: Real> {
 /// Evaluates the Afonso & Lagos (2015) dynamic OTC search and Nash bargaining model of the
 /// federal funds market, where banks sequentially meet counterparties to reallocate reserve
 /// balances before end-of-day settlement against the central bank corridor $[r_{\text{IOR}}, r_{\text{DW}}]$.
+#[inline]
 pub fn evaluate_afonso_lagos_otc_fed_funds_search_bargaining<S: Real>(
     spec: &AfonsoLagosFedFundsSearchSpec<S>,
 ) -> AfonsoLagosFedFundsSearchMetrics<S> {
@@ -3509,6 +3523,7 @@ pub struct FurfineInterbankCreditTieringMetrics<S: Real> {
 /// Evaluates the Furfine (2001) overnight interbank peer-monitoring pricing model, showing
 /// that banks price borrower default and capital-adequacy risk even in overnight unsecured loans,
 /// while strong bilateral lending relationships reduce informational monitoring costs and narrow spreads.
+#[inline]
 pub fn evaluate_furfine_interbank_overnight_credit_tiering<S: Real>(
     spec: &FurfineInterbankCreditTieringSpec<S>,
 ) -> FurfineInterbankCreditTieringMetrics<S> {
@@ -3568,6 +3583,7 @@ pub struct PooleWhitesellCorridorReserveMetrics<S> {
 /// where the overnight interbank rate equals the probability-weighted average of the standing
 /// deposit and lending facility rates under Gaussian end-of-day payment shocks $u \sim \mathcal{N}(0, \sigma_u^2)$:
 /// $$r_{\text{ON}}(R) = r_{\text{dep}} + (r_{\text{lomb}} - r_{\text{dep}})\Phi\!\left(-\frac{R}{\sigma_u}\right) + \delta_{\text{otc}} \cdot 4\Phi\!\left(-\frac{R}{\sigma_u}\right)\left(1 - \Phi\!\left(-\frac{R}{\sigma_u}\right)\right)$$
+#[inline]
 pub fn evaluate_poole_whitesell_corridor_reserve_demand<S: Real>(
     spec: &PooleWhitesellCorridorReserveSpec<S>,
 ) -> PooleWhitesellCorridorReserveMetrics<S> {
@@ -3628,6 +3644,7 @@ pub struct CarpenterDemiralpLiquidityEffectMetrics<S> {
 /// Evaluates the Carpenter & Demiralp (2006) daily open-market-operations liquidity effect model,
 /// capturing the non-linear inverse relationship between unanticipated reserve supply shocks
 /// $\Delta R_t$ and the federal funds–target spread across the reserve maintenance period.
+#[inline]
 pub fn evaluate_carpenter_demiralp_liquidity_effect_reserve_balances<S: Real>(
     spec: &CarpenterDemiralpLiquidityEffectSpec<S>,
 ) -> CarpenterDemiralpLiquidityEffectMetrics<S> {
@@ -3694,6 +3711,7 @@ pub struct BartoliniBertolaPratiFedFundsMetrics<S> {
 /// dynamics across the two-week reserve maintenance period, explaining why interest-rate
 /// volatility rises sharply on settlement Wednesdays and decreases with stronger Fed high-frequency
 /// intervention commitment $\theta_{\text{CB}}$.
+#[inline]
 pub fn evaluate_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds<S: Real>(
     spec: &BartoliniBertolaPratiFedFundsSpec<S>,
 ) -> BartoliniBertolaPratiFedFundsMetrics<S> {
@@ -3758,6 +3776,7 @@ pub struct AshcraftMcAndrewsSkeiePrecautionaryReservesMetrics<S: Real> {
 
 /// Evaluates the Ashcraft–McAndrews–Skeie (2011) precautionary reserve hoarding and intraday
 /// morning-hoarding / afternoon-dumping fed funds rate spread model.
+#[inline]
 pub fn evaluate_ashcraft_mcandrews_skeie_precautionary_reserves_interbank<S: Real>(
     spec: &AshcraftMcAndrewsSkeiePrecautionaryReservesSpec<S>,
 ) -> AshcraftMcAndrewsSkeiePrecautionaryReservesMetrics<S> {
@@ -3827,6 +3846,7 @@ pub struct DemiralpPreslopskyWhitesellIntradayFedFundsMetrics<S: Real> {
 
 /// Evaluates the Demiralp–Preslopsky–Whitesell (2006) intraday Federal funds rate volatility
 /// timing model across morning OMO execution, daylight overdraft fees, and late-day settlement pressure.
+#[inline]
 pub fn evaluate_demiralp_preslopsky_whitesell_fed_funds_intraday_regime<S: Real>(
     spec: &DemiralpPreslopskyWhitesellIntradayFedFundsSpec<S>,
 ) -> DemiralpPreslopskyWhitesellIntradayFedFundsMetrics<S> {
@@ -3896,6 +3916,7 @@ pub struct ClouseDowDiscountWindowStigmaMetrics<S: Real> {
 
 /// Evaluates the Clouse & Dow (1999) fixed-cost / stigma discount window and Federal funds rate
 /// model (*Journal of Money, Credit and Banking* 31(4), 1015-1029).
+#[inline]
 pub fn evaluate_clouse_dow_discount_window_stigma_fixed_cost_fed_funds<S: Real>(
     spec: &ClouseDowDiscountWindowStigmaSpec<S>,
 ) -> ClouseDowDiscountWindowStigmaMetrics<S> {
@@ -3956,6 +3977,7 @@ pub struct HoSaundersDealerInterestMarginMetrics<S: Real> {
 
 /// Evaluates the Ho & Saunders (1981) pure dealer bank interest margin and money-market rate-risk
 /// inventory model (*Journal of Financial and Quantitative Analysis* 16(4), 581-600).
+#[inline]
 pub fn evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread<S: Real>(
     spec: &HoSaundersDealerInterestMarginSpec<S>,
 ) -> HoSaundersDealerInterestMarginMetrics<S> {

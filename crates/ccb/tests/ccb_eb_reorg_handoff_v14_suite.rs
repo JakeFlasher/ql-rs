@@ -794,6 +794,26 @@ fn game_replays_fruit_once_and_completes_after_multistage_finish() {
         cure_through: at(2).date,
         predecessors: vec![],
     });
+    // Completion needs a confirmed plan and an explicit performance mandate.
+    state.phase = EbReorgPhaseV14::Confirmed;
+    state.selected_plan_id = Some("plan".into());
+    state.confirmed_plan_id = Some("plan".into());
+    config
+        .execution_terms
+        .base
+        .performance_actors
+        .insert("obligation".into(), a("trustee"));
+    config.reorg_terms.plans.push(ReorgPlanV11 {
+        plan_id: "plan".into(),
+        debtor_id: "debtor".into(),
+        investor: a("sponsor"),
+        new_money_fen: 0,
+        investor_equity_units: 0,
+        retained_equity_units: 0,
+        post_plan_equity_value_fen: ExactRatio::integer(0),
+        distributions: vec![],
+        administrative_cost_fen: 0,
+    });
     config.opening = state.clone();
     let node = EbReorgNodeV14 {
         at: at(1),
@@ -1098,4 +1118,99 @@ fn four_role_handoff_wait_game_has_zero_deviation() {
             .unwrap()
             .is_some_and(|gain| gain.checked_cmp(&ExactRatio::integer(0)).unwrap().is_gt())
     );
+}
+
+#[test]
+fn v16_partial_senior_distribution_commits_without_authorizing_omitted_rank() {
+    let (config, mut state) = empty_handoff();
+    for id in ["senior", "junior"] {
+        state.claims.push(EbReorgClaimV14 {
+            claim_id: id.into(),
+            root_debt_id: id.into(),
+            creditor: a(id),
+            debtor_id: "debtor".into(),
+            class: if id == "senior" {
+                ReorgClassV11::Employee
+            } else {
+                ReorgClassV11::Ordinary
+            },
+            admitted_fen: ExactRatio::integer(100),
+            cash_satisfied_fen: ExactRatio::integer(0),
+            noncash_satisfied_fen: ExactRatio::integer(0),
+            discharged_fen: ExactRatio::integer(0),
+            remaining_fen: ExactRatio::integer(100),
+            estate_participation_basis_fen: ExactRatio::integer(100),
+            estate_receipts_fen: ExactRatio::integer(0),
+            security_receipts_fen: ExactRatio::integer(0),
+            voting_eligible: true,
+            deficiency_to_ordinary: false,
+        });
+    }
+    for id in ["senior", "junior"] {
+        state.cash.insert(
+            EbReorgAccountV14::Actor(a(id)),
+            EbReorgCashBalanceV14 {
+                fen: 0,
+                residual_claim_fen: ExactValueV11::from_fen(0).unwrap(),
+            },
+        );
+    }
+    let ranks = vec![
+        EbReorgRankV14 {
+            rank: 1,
+            claim_ids: vec!["senior".into()],
+            authority_id: "court".into(),
+        },
+        EbReorgRankV14 {
+            rank: 2,
+            claim_ids: vec!["junior".into()],
+            authority_id: "court".into(),
+        },
+    ];
+    let source = EbReorgAccountV14::Court("pool".into());
+    state.cash.insert(
+        source.clone(),
+        EbReorgCashBalanceV14 {
+            fen: 50,
+            residual_claim_fen: ExactValueV11::from_fen(0).unwrap(),
+        },
+    );
+    state.pools.push(EbReorgCourtPoolV14 {
+        pool_id: "pool".into(),
+        cash_account: source,
+        source_property: vec![],
+        origin_domain: EbReorgDomainV14::DebtorEstate("debtor".into()),
+        controlling_order_ids: BTreeSet::new(),
+        realized_at: at(1),
+        already_delivered_before_handoff: true,
+        ranks: ranks.clone(),
+        allocated_cost_claim_ids: BTreeSet::new(),
+        residual_domain: EbReorgDomainV14::DebtorEstate("debtor".into()),
+    });
+    state.cash_permissions.insert(
+        "release".into(),
+        EbReorgCashInstructionV14 {
+            instruction_id: "release".into(),
+            pool_id: "pool".into(),
+            valid_from: at(1),
+            valid_through: at(2),
+            ranks,
+            maximum_fen: 50,
+            residual_destination: EbReorgAccountV14::Estate("debtor".into()),
+            bankruptcy_court_authority: true,
+            applicable_exception: None,
+            authority_id: "court".into(),
+        },
+    );
+    let out = disburse_eb_reorg_court_cash_v14(&config, &state, "release", &at(1)).unwrap();
+    assert_eq!(out.state.claims[0].remaining_fen, ExactRatio::integer(50));
+    assert_eq!(out.state.claims[1].remaining_fen, ExactRatio::integer(100));
+    assert_eq!(out.total_outflow_fen, 50);
+    state
+        .cash_permissions
+        .get_mut("release")
+        .unwrap()
+        .ranks
+        .remove(0);
+    assert!(disburse_eb_reorg_court_cash_v14(&config, &state, "release", &at(1)).is_err());
 }

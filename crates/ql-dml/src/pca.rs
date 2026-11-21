@@ -139,20 +139,22 @@ fn sym_eigen_jacobi<T: ql_ad::Real>(mat: &[Vec<T>], sweeps: usize) -> (Vec<T>, V
     for i in 0..n {
         v[i * n + i] = T::one();
     }
-    let sqrt2 = T::from_f64(std::f64::consts::SQRT_2);
     for _ in 0..sweeps.max(2) {
         for p in 0..n {
             for q in p + 1..n {
                 let apq = a[p * n + q];
                 let diff = a[q * n + q] - a[p * n + p];
-                let disc = (diff * diff + T::from_f64(4.0) * apq * apq + T::from_f64(1e-20)).sqrt();
-                let c = (T::one() + diff / disc).max_val(T::zero()).sqrt() / sqrt2;
-                let sign = if apq.val() >= 0.0 {
-                    T::one()
-                } else {
-                    -T::one()
-                };
-                let sn = sign * (T::one() - c * c).max_val(T::zero()).sqrt();
+                // At multiplicity the eigenvectors have no unique derivative.
+                let scale = diff.val().abs().max(apq.val().abs());
+                if scale == 0.0 {
+                    continue;
+                }
+                let d = diff / scale;
+                let b = apq / scale;
+                let disc = (d * d + b * b * 4.0).sqrt();
+                let tangent = b * 2.0 / (d + disc * if diff.val() >= 0.0 { 1.0 } else { -1.0 });
+                let c = T::one() / (T::one() + tangent * tangent).sqrt();
+                let sn = tangent * c;
                 for row in 0..n {
                     let akp = a[row * n + p];
                     let akq = a[row * n + q];
@@ -341,4 +343,46 @@ pub fn evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
         twin_difference_dml_pricing_rmse: twin_rmse,
         relevance_compression_gain_ratio: std_rmse / diff_rmse.max_val(T::from_f64(1e-12)),
     }
+}
+
+/// Checked differential PCA. Repeated eigenvalues do not define individual eigenvector jets.
+pub fn try_evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
+    s: &HugeSavineDifferentialPcaSpec<T>,
+) -> Result<HugeSavineDifferentialPcaReport<T>, &'static str> {
+    let n = s.state_samples.len();
+    let d = s.state_samples.first().map_or(0, Vec::len);
+    if n == 0
+        || d == 0
+        || s.payoff_samples.len() != n
+        || s.aad_gradient_samples.len() != n
+        || s.twin_fd_gradient_samples.len() != n
+        || [
+            &s.state_samples,
+            &s.aad_gradient_samples,
+            &s.twin_fd_gradient_samples,
+        ]
+        .iter()
+        .any(|rows| {
+            rows.iter()
+                .any(|row| row.len() != d || row.iter().any(|x| !x.all_lanes_finite()))
+        })
+        || s.payoff_samples.iter().any(|x| !x.all_lanes_finite())
+        || !s.ridge_regularization.all_lanes_finite()
+        || s.ridge_regularization.val() < 0.0
+        || s.retained_rank > d
+    {
+        return Err("invalid differential PCA inputs");
+    }
+    let report = evaluate_huge_savine_differential_pca_and_twin_dml(s);
+    for spectrum in [
+        &report.diff_pca_eigenvalues,
+        &report.standard_pca_eigenvalues,
+    ] {
+        if spectrum.iter().any(|x| !x.all_lanes_finite())
+            || spectrum.windows(2).any(|w| w[0].val() == w[1].val())
+        {
+            return Err("non-finite or repeated PCA eigenvalues");
+        }
+    }
+    Ok(report)
 }

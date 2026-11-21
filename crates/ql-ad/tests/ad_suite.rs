@@ -3416,3 +3416,475 @@ mod rational_jet {
         }
     }
 }
+
+mod w16_core_repairs {
+    use ql_ad::*;
+    fn close(x: f64, y: f64, tol: f64) {
+        assert!((x - y).abs() <= tol * y.abs().max(1.0), "{x:e} != {y:e}");
+    }
+    #[test]
+    fn quotient_display_is_seed_invariant_in_all_four_paths() {
+        for (a, b) in [
+            (0.1, 7.0),
+            (0.1, 3e50),
+            (1e-300, 1e-310),
+            (1e300, 1e300),
+            (0.0, 7.0),
+            (-0.0, 7.0),
+            (1.0, f64::INFINITY),
+            (1.0, 0.0),
+            (1.0, 2.0_f64.powi(128).next_up()),
+        ] {
+            let plain = Dual::<1>::from_value(a) / Dual::from_value(b);
+            let plain2 = Dual2::<1>::from_value(a) / Dual2::from_value(b);
+            for seed in [0.0, -0.0, 1.0, 1e308, 1e-310, f64::INFINITY, f64::NAN] {
+                let x = Dual { val: a, d: [seed] };
+                let y = Dual { val: b, d: [seed] };
+                assert_eq!((x / y).val.to_bits(), plain.val.to_bits());
+                assert_eq!((x / b).val.to_bits(), plain.val.to_bits());
+                let x2 = Dual2 {
+                    val: a,
+                    d1: [seed],
+                    d2: [[seed]],
+                };
+                let y2 = Dual2 {
+                    val: b,
+                    d1: [seed],
+                    d2: [[seed]],
+                };
+                assert_eq!((x2 / y2).val.to_bits(), plain2.val.to_bits());
+                assert_eq!((x2 / b).val.to_bits(), plain2.val.to_bits());
+            }
+        }
+        assert_eq!(
+            (Dual::<1>::variable(0.1, 0) / 7.0).val.to_bits(),
+            (0.1_f64 * (1.0 / 7.0)).to_bits()
+        );
+    }
+    #[test]
+    fn stable_forward_primitives_match_scalar_and_analytic_jets() {
+        for x in [-0.001_f64, 0.001] {
+            for x in [x.next_down(), x, x.next_up()] {
+                let a = Dual2::<2> {
+                    val: x,
+                    d1: [2.0, -3.0],
+                    d2: [[1.0, 4.0], [4.0, 5.0]],
+                };
+                let e = a.exp_m1();
+                let l = a.ln_1p();
+                assert_eq!(e.val.to_bits(), x.exp_m1().to_bits());
+                assert_eq!(l.val.to_bits(), x.ln_1p().to_bits());
+                for i in 0..2 {
+                    for j in 0..2 {
+                        close(
+                            e.d2[i][j],
+                            x.exp() * (a.d2[i][j] + a.d1[i] * a.d1[j]),
+                            2e-15,
+                        );
+                        close(
+                            l.d2[i][j],
+                            a.d2[i][j] / (1.0 + x) - a.d1[i] * a.d1[j] / (1.0 + x).powi(2),
+                            2e-15,
+                        );
+                    }
+                }
+            }
+        }
+        for x in [
+            0.0,
+            -0.0,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            -1.0,
+            -2.0,
+        ] {
+            let a = Dual::<1>::from_value(x);
+            let b = Dual2::<1>::from_value(x);
+            for (actual, expected) in [
+                (a.exp_m1().val, x.exp_m1()),
+                (b.exp_m1().val, x.exp_m1()),
+                (a.ln_1p().val, x.ln_1p()),
+                (b.ln_1p().val, x.ln_1p()),
+            ] {
+                if expected.is_nan() {
+                    assert!(actual.is_nan());
+                } else {
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                }
+            }
+            assert_eq!(a.exp_m1().d, [0.0]);
+            assert_eq!(b.exp_m1().d2, [[0.0]]);
+        }
+    }
+    #[test]
+    fn forward_primitives_rescue_composed_extreme_lanes() {
+        let e = Dual2::<1> {
+            val: 720.0,
+            d1: [1e-300],
+            d2: [[1e-300]],
+        }
+        .exp_m1();
+        let expected = (720.0_f64 - 500.0).exp() * (500.0_f64.exp() * 1e-300);
+        close(e.d1[0], expected, 2e-14);
+        close(e.d2[0][0], expected, 2e-14);
+        let e = Dual2::<1> {
+            val: -800.0,
+            d1: [1e200],
+            d2: [[0.0]],
+        }
+        .exp_m1();
+        close(
+            e.d1[0],
+            (-400.0_f64).exp() * 1e200 * (-400.0_f64).exp(),
+            2e-14,
+        );
+        close(e.d2[0][0], ((-400.0_f64).exp() * 1e200).powi(2), 2e-14);
+        let u = 1.0 + (-1.0_f64).next_up();
+        let l = Dual2::<2> {
+            val: (-1.0_f64).next_up(),
+            d1: [1e308, 1e-308],
+            d2: [[0.0; 2]; 2],
+        }
+        .ln_1p();
+        close(l.d2[0][1], -1e308 * 1e-308 / u / u, 2e-14);
+        let l = Dual2::<1> {
+            val: 1e308,
+            d1: [1e308],
+            d2: [[1e308]],
+        }
+        .ln_1p();
+        close(l.d1[0], 1.0, 1e-15);
+        close(l.d2[0][0], 0.0, 1e-15);
+    }
+    #[test]
+    fn penman_checked_root_retains_price_growth_beta_mixed_hessians() {
+        let c = Dual2::<3>::from_value;
+        let price = Dual2::variable(150.0, 0);
+        let growth = Dual2::variable(0.02, 1);
+        let beta = Dual2::variable(1.2, 2);
+        let spec = PenmanDamodaranResidualIncomeIerpSpec {
+            initial_book_value: c(100.0),
+            forecast_roe_schedule: vec![c(0.12)],
+            payout_ratio_schedule: vec![c(1.0) - growth / 0.12],
+            terminal_roe: c(0.12),
+            terminal_growth_rate: growth,
+            risk_free_rate: c(0.03),
+            equity_beta: beta,
+            observed_market_price: price,
+        };
+        let out = try_solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&spec).unwrap();
+        let expected = (growth + (c(0.12) - growth) * 100.0 / price - 0.03) / beta;
+        close(out.implied_erp.val, expected.val, 2e-13);
+        for i in 0..3 {
+            close(out.implied_erp.d1[i], expected.d1[i], 2e-12);
+            for j in 0..3 {
+                close(out.implied_erp.d2[i][j], expected.d2[i][j], 2e-12);
+            }
+        }
+        let mut invalid = spec;
+        invalid.equity_beta = c(0.0);
+        assert!(try_solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&invalid).is_err());
+    }
+    #[test]
+    fn derivative_order_demand_and_plain_tape_lifetimes() {
+        assert!(!f64::needs_second_order());
+        assert!(!Dual::<4>::needs_second_order());
+        assert!(Dual2::<1>::needs_second_order());
+        assert!(TapeVar::needs_second_order());
+        let guard = TapeScope::guard();
+        let x = TapeScope::with_active(|t| t.input(2.0));
+        let y = x * x;
+        assert!(!TapeVar::needs_second_order());
+        {
+            let _nested = TapeScope::guard_with_hessian();
+            assert!(TapeVar::needs_second_order());
+        }
+        let mut tape = guard.stop().unwrap();
+        assert_eq!(tape.gradient_from(y).gradient(x), 4.0);
+        tape.set_mark();
+        tape.rewind_to_mark();
+        tape.clear();
+        assert_eq!(tape.ops.capacity(), 0);
+        assert!(ArenaTape::<f64>::try_new().unwrap().tape_id != 0);
+    }
+}
+
+#[test]
+fn w16_external_jet_tags_never_masquerade_as_plain_inputs() {
+    let tag = f64::from_bits(0x3ff0_4a45_5432_0000);
+    let tape = ArenaTape {
+        ops: vec![OpRecord {
+            lhs: CONST_IDX,
+            rhs: CONST_IDX,
+            w_lhs: tag,
+            w_rhs: f64::from_bits(17),
+        }],
+        mark: 0,
+        active: false,
+        tape_id: 999_998,
+    };
+    let out = TapeVar {
+        val: 0.0,
+        idx: 0,
+        tape_id: tape.tape_id,
+    };
+    assert!(
+        std::panic::catch_unwind(|| {
+            let mut adjoints = [1.0];
+            tape.propagate_range(&mut adjoints, 1, 0);
+        })
+        .is_err()
+    );
+    assert!(std::panic::catch_unwind(|| tape.gradient_from(out)).is_err());
+    let mut plain = ArenaTape::new();
+    let x = plain.input(0.0);
+    let y = plain.record_unary(x, 0.0, tag);
+    assert_eq!(plain.gradient_from(y).gradient(x), tag);
+    plain.clear();
+}
+
+mod dynamic_jet {
+    use super::*;
+    use std::cell::Cell;
+
+    const WIDTH: usize = 80;
+    const FINITE: f64 = 1.541_610_359_332_082e308;
+
+    fn grad(a: usize) -> ScaledJetCoeff {
+        match a {
+            0 => ScaledJetCoeff::from_f64(16.0).scale_exp2(1023),
+            32 => ScaledJetCoeff::from_f64(-16.0).scale_exp2(1023),
+            79 => ScaledJetCoeff::from_f64(FINITE),
+            _ => ScaledJetCoeff::ZERO,
+        }
+    }
+
+    fn hess(a: usize, b: usize) -> ScaledJetCoeff {
+        match (a, b) {
+            (0, 0) | (32, 32) => ScaledJetCoeff::from_f64(16.0).scale_exp2(1023),
+            (0, 32) | (32, 0) => ScaledJetCoeff::from_f64(-24.0).scale_exp2(1023),
+            (79, 79) => ScaledJetCoeff::from_f64(FINITE),
+            _ => ScaledJetCoeff::ZERO,
+        }
+    }
+
+    fn inputs<T: Real>(x: T) -> Vec<T> {
+        let mut inputs = vec![x; WIDTH];
+        inputs[0] += x * x * 0.5;
+        inputs
+    }
+
+    #[test]
+    fn unbounded_contraction_keeps_gradient_curvature_and_hessian_wide() {
+        // Each diagonal tile exceeds 1e309; the cross-tile sum is below -2e309.
+        // Input curvature contributes another 16 * 2^1023, leaving FINITE.
+        assert_eq!(hess(0, 0).to_f64(), f64::INFINITY);
+        assert_eq!(hess(0, 32).to_f64(), f64::NEG_INFINITY);
+        assert_eq!(
+            f64::lift_jet2_fn(&[f64::NAN; WIDTH], -0.0, |_| panic!(), |_, _| panic!()).to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        let calls = (0..WIDTH).map(|_| Cell::new(0)).collect::<Vec<_>>();
+        let gradient = |a: usize| {
+            calls[a].set(calls[a].get() + 1);
+            grad(a)
+        };
+        let d = Dual::lift_jet2_fn(
+            &inputs(Dual::<2> {
+                val: 0.0,
+                d: [1.0, 0.5],
+            }),
+            -0.0,
+            gradient,
+            |_, _| panic!("first-order lift requested a Hessian"),
+        );
+        assert_eq!(d.val.to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(d.d, [FINITE, FINITE * 0.5]);
+        assert!(calls.iter().all(|c| c.replace(0) == 1));
+        let pairs = (0..WIDTH * WIDTH).map(|_| Cell::new(0)).collect::<Vec<_>>();
+        let dd = Dual2::lift_jet2_fn(
+            &inputs(Dual2::<2> {
+                val: 0.0,
+                d1: [1.0, 0.5],
+                d2: [[0.0; 2]; 2],
+            }),
+            -0.0,
+            gradient,
+            |a, b| {
+                let count = &pairs[a * WIDTH + b];
+                count.set(count.get() + 1);
+                hess(a, b)
+            },
+        );
+        assert_eq!(dd.val.to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(dd.d1, d.d);
+        assert_eq!(
+            dd.d2,
+            [[FINITE, FINITE * 0.5], [FINITE * 0.5, FINITE * 0.25]]
+        );
+        assert!(calls.iter().all(|c| c.get() == 1));
+        assert!(pairs.iter().all(|c| c.get() == 1));
+    }
+
+    #[test]
+    fn unbounded_tape_single_op_checkpoints_clones_rewind_and_clear() {
+        for hessian in [false, true] {
+            let guard = if hessian {
+                TapeScope::guard_with_hessian()
+            } else {
+                TapeScope::guard()
+            };
+            let x = TapeScope::with_active(|t| t.input(0.0));
+            let args = inputs(x);
+            TapeScope::set_mark();
+            let before = TapeScope::with_active(|t| t.len());
+            let h = |a, b| {
+                assert!(hessian, "plain tape requested a Hessian");
+                hess(a, b)
+            };
+            let out = TapeVar::lift_jet2_fn(&args, -0.0, grad, h);
+            let mut tape = guard.stop().unwrap();
+            assert_eq!(tape.len(), before + 1);
+            assert_eq!(out.val.to_bits(), (-0.0_f64).to_bits());
+            assert_eq!(tape.gradient_from(out).gradient(x), FINITE);
+            if hessian {
+                let (_, g, h) = tape.value_grad_and_hessian(&out, &[x]);
+                assert_eq!(g, [FINITE]);
+                assert_eq!(h, [vec![FINITE]]);
+            }
+            let mut adj = vec![0.0; tape.len()];
+            adj[out.idx as usize] = 1.0;
+            tape.propagate_to_mark(&mut adj);
+            assert_eq!(adj[args[0].idx as usize], f64::INFINITY);
+            assert_eq!(adj[x.idx as usize], f64::NEG_INFINITY);
+            let mut copy = tape.clone();
+            let mut copied_adj = adj.clone();
+            copy.rewind_to_mark();
+            copy.propagate_mark_to_start(&mut copied_adj);
+            assert_eq!(copied_adj[x.idx as usize], FINITE);
+            copy.clear();
+            tape.propagate_mark_to_start(&mut adj);
+            assert_eq!(adj[x.idx as usize], FINITE);
+            tape.rewind_to_mark();
+            let replacement = tape.record_jet2_fn(&args, 7.0, grad, h);
+            assert_eq!(tape.len(), before + 1);
+            assert_eq!(tape.gradient_from(replacement).gradient(x), FINITE);
+            if hessian {
+                assert_eq!(
+                    tape.value_grad_and_hessian(&replacement, &[x]).2,
+                    [vec![FINITE]]
+                );
+            }
+            tape.clear();
+            assert!(tape.is_empty() && !tape.hessian_enabled());
+        }
+    }
+
+    #[test]
+    fn callbacks_skip_only_inactive_seeds_and_preserve_nan_lanes() {
+        let constants = [TapeVar::from_f64(f64::NAN); WIDTH];
+        let out = TapeVar::lift_jet2_fn(&constants, -0.0, |_| panic!(), |_, _| panic!());
+        assert_eq!(
+            (out.idx, out.val.to_bits()),
+            (CONST_IDX, (-0.0_f64).to_bits())
+        );
+        let mut tape = ArenaTape::new();
+        let out = tape.record_jet2_fn(&constants, 7.0, |_| panic!(), |_, _| panic!());
+        assert_eq!(
+            (out.idx, tape.len(), tape.ops.capacity()),
+            (CONST_IDX, 0, 0)
+        );
+        let args = [
+            Dual2::<2>::from_value(0.0),
+            Dual2 {
+                val: 0.0,
+                d1: [1.0, 0.0],
+                d2: [[0.0; 2]; 2],
+            },
+            Dual2 {
+                val: 0.0,
+                d1: [0.0; 2],
+                d2: [[2.0, 0.0], [0.0, 0.0]],
+            },
+            Dual2 {
+                val: 0.0,
+                d1: [0.0, f64::NAN],
+                d2: [[0.0; 2]; 2],
+            },
+        ];
+        let calls = [const { Cell::new(0) }; 4];
+        let gradient = |a: usize| {
+            calls[a].set(calls[a].get() + 1);
+            ScaledJetCoeff::from_f64(1.0)
+        };
+        let pairs = [const { Cell::new(0) }; 16];
+        let dd = Dual2::lift_jet2_fn(&args, 3.0, gradient, |a, b| {
+            assert!([1, 3].contains(&a) && [1, 3].contains(&b));
+            pairs[a * 4 + b].set(pairs[a * 4 + b].get() + 1);
+            ScaledJetCoeff::from_f64(1.0)
+        });
+        assert_eq!((dd.d1[0], dd.d2[0][0]), (1.0, 3.0));
+        assert!(dd.d1[1].is_nan() && dd.d2[1][1].is_nan());
+        assert!(calls.iter().all(|c| c.replace(0) == 1));
+        assert_eq!(pairs.iter().map(Cell::get).sum::<usize>(), 4);
+        assert!(pairs.iter().all(|c| c.get() <= 1));
+        let d = Dual::lift_jet2_fn(
+            &args.map(|x| Dual {
+                val: x.val,
+                d: x.d1,
+            }),
+            3.0,
+            gradient,
+            |_, _| panic!(),
+        );
+        assert_eq!(d.d[0], 1.0);
+        assert!(d.d[1].is_nan());
+        assert_eq!(calls.map(|c| c.get()), [0, 1, 0, 1]);
+        let empty = Dual2::<2>::lift_jet2_fn(&[], -0.0, |_| panic!(), |_, _| panic!());
+        assert_eq!(empty.d1, [0.0; 2]);
+        assert_eq!(empty.d2, [[0.0; 2]; 2]);
+        assert_eq!(empty.val.to_bits(), (-0.0_f64).to_bits());
+    }
+
+    #[test]
+    fn duplicate_hessian_rows_retain_ieee_special_outgoing_adjoints() {
+        for split_rows in [false, true] {
+            for weight in [1.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+                let mut tape = ArenaTape::new();
+                tape.enable_hessian();
+                let x = tape.input(0.0);
+                let out = tape.record_jet2_fn(
+                    &[x, x, TapeVar::zero()],
+                    0.0,
+                    |a| {
+                        assert!(a < 2);
+                        ScaledJetCoeff::ZERO
+                    },
+                    |a, b| {
+                        assert!(a < 2 && b < 2);
+                        ScaledJetCoeff::from_f64(match (a, b) {
+                            (0, 0) => 1.0,
+                            (0, 1) if !split_rows => -1.0,
+                            (1, 1) if split_rows => -1.0,
+                            _ => 0.0,
+                        })
+                    },
+                );
+                let out = tape.record_unary(out, 0.0, weight);
+                let mut copy = tape.clone();
+                tape.clear();
+                let (_, g, h) = copy.value_grad_and_hessian(&out, &[x]);
+                assert_eq!(g, [0.0]);
+                if split_rows && !weight.is_finite() {
+                    assert!(h[0][0].is_nan());
+                } else {
+                    assert_eq!(h, [vec![0.0]]);
+                }
+                copy.clear();
+            }
+        }
+    }
+}

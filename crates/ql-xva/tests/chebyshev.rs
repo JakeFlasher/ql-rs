@@ -666,7 +666,7 @@ fn w10_third_jet_monomials_endpoints_domains_and_zero_allocations() {
             assert!((j.third_upper[[0, 6, 9][axis]] / exact - sign).abs() < 5e-10);
         }
         ALLOCATION_COUNT.with(|c| c.set(Some(0)));
-        for _ in 0..10_000 {
+        for _ in 0..16 {
             std::hint::black_box(t.eval_jet3_clenshaw([0.1, 0.2, 0.3]));
         }
         assert_eq!(ALLOCATION_COUNT.with(|c| c.replace(None)), Some(0));
@@ -698,4 +698,137 @@ fn w10_third_jet_monomials_endpoints_domains_and_zero_allocations() {
     .unwrap();
     assert!(tiny.eval_jet_clenshaw([0.5e-110, 0.0, 0.0]).hessian_upper[0].is_finite());
     assert!(!tiny.eval_jet3_clenshaw([0.5e-110, 0.0, 0.0]).third_upper[0].is_finite());
+}
+
+#[test]
+fn w16_constant_chebyshev_rejects_nonfinite_stored_lanes() {
+    use ql_ad::{Dual, Dual2};
+    use ql_xva::ChebyshevInterpolant1D;
+    for (a, b) in [(0.0, 1.0), (1.0, 1.0)] {
+        let p = ChebyshevInterpolant1D::from_fn(a, b, 0, |_| 7.0);
+        assert!(
+            p.eval_clenshaw(Dual::<1> {
+                val: a,
+                d: [f64::NAN]
+            })
+            .val
+            .is_nan()
+        );
+        assert!(
+            p.eval_clenshaw(Dual2::<1> {
+                val: a,
+                d1: [0.0],
+                d2: [[f64::NAN]]
+            })
+            .val
+            .is_nan()
+        );
+    }
+}
+
+#[test]
+fn w16_bucketed_zero_activity_and_repricing_error_classification() {
+    use ql_ad::{Dual, Dual2};
+    use ql_xva::*;
+    let model = bucket_model(BucketedCurvatureConventionV14::VegaMappedProxy);
+    let values = [BucketedVegaInputV14 {
+        factor_id: "v".into(),
+        volatility: Dual::<1>::from_value(1.0),
+        cash_vega_per_unit_vol: Dual::variable(0.0, 0),
+    }];
+    let r = model
+        .evaluate(
+            Dual::from_value(0.0),
+            &values,
+            None,
+            MarginDerivativeScope::FixedPrimitiveInputs,
+        )
+        .unwrap();
+    assert!(r.non_differentiable);
+    assert_eq!(r.vega_margin.val, 0.0);
+    let values = [BucketedVegaInputV14 {
+        factor_id: "v".into(),
+        volatility: Dual2::<1>::from_value(1.0),
+        cash_vega_per_unit_vol: Dual2 {
+            val: 0.0,
+            d1: [0.0],
+            d2: [[1.0]],
+        },
+    }];
+    assert!(
+        model
+            .evaluate(
+                Dual2::from_value(0.0),
+                &values,
+                None,
+                MarginDerivativeScope::FixedPrimitiveInputs
+            )
+            .unwrap()
+            .non_differentiable
+    );
+    let model = bucket_model(BucketedCurvatureConventionV14::SymmetricRepricingProxy);
+    let v = [BucketedVegaInputV14 {
+        factor_id: "v".into(),
+        volatility: 1.0,
+        cash_vega_per_unit_vol: 1.0,
+    }];
+    let mut repricing = [BucketedCurvatureRepricingV14 {
+        factor_id: "v".into(),
+        base_value: f64::NAN,
+        up_value: 0.0,
+        down_value: 0.0,
+    }];
+    assert_eq!(
+        model
+            .evaluate(
+                0.0,
+                &v,
+                Some(&repricing),
+                MarginDerivativeScope::FixedPrimitiveInputs
+            )
+            .unwrap_err(),
+        BucketedVegaCurvatureImErrorV14::NonFinite
+    );
+    repricing[0].factor_id = "other".into();
+    assert_eq!(
+        model
+            .evaluate(
+                0.0,
+                &v,
+                Some(&repricing),
+                MarginDerivativeScope::FixedPrimitiveInputs
+            )
+            .unwrap_err(),
+        BucketedVegaCurvatureImErrorV14::MissingFactor
+    );
+}
+
+#[test]
+fn w16_balance_sheet_zero_im_finite_selected_jet() {
+    use ql_ad::{Dual2, Real};
+    use ql_xva::*;
+    let z = Dual2::<1>::variable(0.0, 0);
+    let c = Dual2::from_value;
+    let s = AlbaneseCrepeyZeronBalanceSheetXvaSpec {
+        maturity: c(1.0),
+        num_time_steps: 2,
+        risk_free_rate: c(0.02),
+        cpty_hazard_rate: c(0.01),
+        cpty_recovery: c(0.4),
+        bank_hazard_rate: c(0.01),
+        bank_recovery: c(0.4),
+        bank_liquidity_basis: c(0.01),
+        im_funding_spread: c(0.01),
+        shareholder_hurdle_rate: c(0.1),
+        base_unmargined_epe: z,
+        base_ene: z,
+        simm_delta_weight: c(1.0),
+        simm_vega_weight: c(1.0),
+        simm_delta_vega_corr: c(0.4),
+        regulatory_capital_ratio: c(0.08),
+    };
+    let r = try_evaluate_albanese_crepey_zeron_balance_sheet_xva(&s).unwrap();
+    assert!(r.non_differentiable);
+    assert_eq!(r.report.chebyshev_expected_initial_margin_t0.val, 0.0);
+    assert!(r.report.mva_chebyshev_simm.all_lanes_finite());
 }

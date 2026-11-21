@@ -1,8 +1,8 @@
-//! Checked Basel III / NFRA SA-CCR, CVA and market-capital engine.
+//! Checked V15 SA-CCR and legacy capital/profile compatibility conventions.
 //!
-//! The public data structures in this module are intentionally additive: the
-//! older `saccr` types remain source compatible while this entry point performs
-//! all service-boundary validation before evaluating regulatory branches.
+//! The V15 time convention, raw-weight mappings and market-value JTD/leverage
+//! proxies are retained. Use `sa_cva_v16` for sensitivities-based Basel SA-CVA;
+//! NFRA Annex 17 CVA is distinct from Annex 9 CCR.
 
 use ql_ad::Real;
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +28,7 @@ impl RegulatoryProfileV15 {
         0.95
     }
 
+    /// Basel BA comparison scalar, also retained by the legacy NFRA profile.
     pub fn cva_discount_scalar(self) -> f64 {
         0.65
     }
@@ -104,11 +105,11 @@ impl RegulatoryProfileV15 {
 
     pub fn default_ig_financial_cva_rw(self) -> f64 {
         match self {
-            Self::BaselIII2023 => 0.005,
-            Self::NfraOrder4_2023 => 0.007,
+            Self::BaselIII2023 | Self::NfraOrder4_2023 => 0.05,
         }
     }
 
+    /// Historical proxy weight; use the typed V16 lookup for published sector weights.
     pub fn default_hy_corporate_cva_rw(self) -> f64 {
         match self {
             Self::BaselIII2023 => 0.030,
@@ -116,6 +117,7 @@ impl RegulatoryProfileV15 {
         }
     }
 
+    /// Historical raw-weight compatibility mapping, not a legal classification.
     pub fn effective_counterparty_rw_ccr(self, raw_rw: f64) -> f64 {
         if raw_rw == 0.0 {
             return 0.0;
@@ -134,6 +136,7 @@ impl RegulatoryProfileV15 {
         }
     }
 
+    /// Historical raw-weight compatibility mapping; V16 uses typed sector tables.
     pub fn effective_cva_bucket_risk_weight(self, raw_cva_rw: f64) -> f64 {
         if raw_cva_rw == 0.0 {
             return 0.0;
@@ -226,6 +229,7 @@ pub struct SaCcrNettingSetSpecV15<T: Real = f64> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// Legacy JTD/leverage proxy: `market_value` is retained, not reinterpreted as P&L.
 pub struct FrtbJumpToDefaultPositionV15<T: Real = f64> {
     pub position_id: String,
     pub obligor_id: String,
@@ -395,7 +399,88 @@ fn maturity_factor<T: Real>(
     }
 }
 
-fn option_delta<T: Real>(trade: &SaCcrTradeV15<T>) -> T {
+fn weighted_proxy_drc_v15<T: Real>(long: T, short: T) -> Option<T> {
+    if !long.all_lanes_finite()
+        || !short.all_lanes_finite()
+        || long.val() < 0.0
+        || short.val() < 0.0
+    {
+        return None;
+    }
+    let total = long + short;
+    let charge = if total.val() == 0.0 {
+        T::zero()
+    } else if total.all_lanes_finite() {
+        long * (long / total)
+    } else {
+        let scale = long.val().max(short.val());
+        let scaled_long = long / scale;
+        let scaled_short = short / scale;
+        long * (scaled_long / (scaled_long + scaled_short))
+    };
+    charge.all_lanes_finite().then_some(charge)
+}
+
+fn positive_log_ratio_v15<T: Real>(forward: T, strike: f64) -> T {
+    let ratio = forward.val() / strike;
+    if (0.5..=2.0).contains(&ratio) {
+        ((forward - T::from_f64(strike)) / strike).ln_1p()
+    } else {
+        forward.ln() - T::from_f64(strike.ln())
+    }
+}
+
+fn resolved_supervisory_vol_v15(
+    class: SaCcrAssetClassV15,
+    rating_bucket: u8,
+    override_vol: Option<f64>,
+) -> Option<f64> {
+    let vol = override_vol.unwrap_or(match class {
+        SaCcrAssetClassV15::InterestRate => 0.50,
+        SaCcrAssetClassV15::ForeignExchange => 0.15,
+        SaCcrAssetClassV15::CreditSingleName => 1.00,
+        SaCcrAssetClassV15::CreditIndex => 0.80,
+        SaCcrAssetClassV15::EquitySingleName => 1.20,
+        SaCcrAssetClassV15::EquityIndex => 0.75,
+        SaCcrAssetClassV15::Commodity => {
+            if rating_bucket == 1 {
+                1.50
+            } else {
+                0.70
+            }
+        }
+    });
+    (vol.is_finite() && vol >= 0.0).then_some(vol)
+}
+
+fn zero_vol_option_delta_v15<T: Real>(
+    forward: T,
+    strike: f64,
+    call: bool,
+    bought: bool,
+) -> (T, bool) {
+    let at_money = forward.val() == strike;
+    let probability = if at_money {
+        0.5
+    } else if (forward.val() > strike) == call {
+        1.0
+    } else {
+        0.0
+    };
+    let phi = if call { 1.0 } else { -1.0 };
+    let delta = T::from_f64(probability) * phi;
+    (if bought { delta } else { -delta }, at_money)
+}
+
+fn sa_ccr_family_v15(class: SaCcrAssetClassV15) -> SaCcrAssetClassV15 {
+    match class {
+        SaCcrAssetClassV15::CreditIndex => SaCcrAssetClassV15::CreditSingleName,
+        SaCcrAssetClassV15::EquityIndex => SaCcrAssetClassV15::EquitySingleName,
+        other => other,
+    }
+}
+
+fn option_delta<T: Real>(trade: &SaCcrTradeV15<T>, nondiff: &mut bool) -> T {
     let sign = trade.supervisory_delta_sign;
     match trade.option_kind {
         SaCcrOptionKindV15::Linear => T::from_f64(sign),
@@ -408,16 +493,24 @@ fn option_delta<T: Real>(trade: &SaCcrTradeV15<T>) -> T {
                 kind,
                 SaCcrOptionKindV15::BoughtCall | SaCcrOptionKindV15::SoldCall
             );
-            let vol = trade.option_volatility_override.unwrap_or(0.0).max(0.0);
+            let vol = resolved_supervisory_vol_v15(
+                trade.asset_class,
+                trade.credit_or_equity_rating_bucket,
+                trade.option_volatility_override,
+            )
+            .expect("validated supervisory volatility");
+            // V15 compatibility time convention; explicit expiry lives in SaCcrOptionSpec.
             let tau = (trade.end_years - trade.start_years).max(10.0 / 250.0);
             let st = vol * tau.sqrt();
             let phi = if call { 1.0 } else { -1.0 };
-            if st <= 1e-14 {
-                return T::from_f64(if bought { phi } else { -phi });
+            let forward = trade.option_underlying_price;
+            let strike = trade.option_strike;
+            if st == 0.0 {
+                let (delta, at_money) = zero_vol_option_delta_v15(forward, strike, call, bought);
+                *nondiff |= at_money;
+                return delta;
             }
-            let f = trade.option_underlying_price.max_val(T::from_f64(1e-300));
-            let k = T::from_f64(trade.option_strike.max(1e-300));
-            let d1 = ((f / k).ln() + T::from_f64(0.5) * st * st) / st;
+            let d1 = (positive_log_ratio_v15(forward, strike) + T::from_f64(0.5) * st * st) / st;
             let delta = (d1 * phi).norm_cdf() * phi;
             if bought { delta } else { -delta }
         }
@@ -427,12 +520,14 @@ fn option_delta<T: Real>(trade: &SaCcrTradeV15<T>) -> T {
 fn aggregate_addon<T: Real>(
     profile: RegulatoryProfileV15,
     ns: &SaCcrNettingSetSpecV15<T>,
-) -> (T, bool) {
-    let mut groups: BTreeMap<(SaCcrAssetClassV15, String), BTreeMap<String, T>> = BTreeMap::new();
+) -> Result<(T, bool), SaCcrCapitalV15Error> {
+    type Entities<T> = BTreeMap<String, (T, SaCcrAssetClassV15)>;
+    let mut groups: BTreeMap<(SaCcrAssetClassV15, String), Entities<T>> = BTreeMap::new();
+    let mut nondiff = false;
     let mut ir_buckets: BTreeMap<String, [T; 3]> = BTreeMap::new();
     let mut fx: BTreeMap<String, T> = BTreeMap::new();
     for trade in &ns.trades {
-        let delta = option_delta(trade);
+        let delta = option_delta(trade, &mut nondiff);
         let amount =
             trade.adjusted_notional_reporting * delta * maturity_factor(trade, ns.margin.as_ref());
         if trade.asset_class == SaCcrAssetClassV15::InterestRate {
@@ -449,17 +544,25 @@ fn aggregate_addon<T: Real>(
         } else if trade.asset_class == SaCcrAssetClassV15::ForeignExchange {
             *fx.entry(trade.hedging_set.clone()).or_insert_with(T::zero) += amount;
         } else {
-            *groups
-                .entry((trade.asset_class, trade.hedging_set.clone()))
+            let entry = groups
+                .entry((
+                    sa_ccr_family_v15(trade.asset_class),
+                    trade.hedging_set.clone(),
+                ))
                 .or_default()
                 .entry(trade.risk_factor_id.clone())
-                .or_insert_with(T::zero) += amount
+                .or_insert((T::zero(), trade.asset_class));
+            if entry.1 != trade.asset_class {
+                return Err(SaCcrCapitalV15Error::InvalidParameter(
+                    "conflicting entity class/correlation".into(),
+                ));
+            }
+            entry.0 += amount
                 * profile
                     .supervisory_factor(trade.asset_class, trade.credit_or_equity_rating_bucket);
         }
     }
     let mut addon = T::zero();
-    let mut nondiff = false;
     for values in ir_buckets.values() {
         let q = values[0] * values[0]
             + values[1] * values[1]
@@ -474,23 +577,47 @@ fn aggregate_addon<T: Real>(
         addon += checked_abs(*amount, &mut nondiff)
             * profile.supervisory_factor(SaCcrAssetClassV15::ForeignExchange, 0);
     }
+    let mut groups: Vec<_> = groups
+        .into_iter()
+        .map(|((_, set), entities)| {
+            let class = entities
+                .values()
+                .map(|(_, class)| *class)
+                .min()
+                .expect("nonempty group");
+            ((class, set), entities)
+        })
+        .collect();
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
     for ((class, _), entities) in groups {
         let rho = profile.correlation(class);
-        for entity_addon in entities.values() {
-            mark_zero_active(*entity_addon, &mut nondiff);
-        }
-        let sum_e = entities
-            .values()
-            .copied()
-            .fold(T::zero(), |sum, value| sum + value);
-        let sum_e_sq = entities
-            .values()
-            .copied()
-            .fold(T::zero(), |sum, value| sum + value * value);
-        let q = (sum_e * rho) * (sum_e * rho) + sum_e_sq * (1.0 - rho * rho);
+        let homogeneous = entities.values().all(|(_, c)| *c == class);
+        let q = if homogeneous {
+            for (amount, _) in entities.values() {
+                mark_zero_active(*amount, &mut nondiff);
+            }
+            let sum_e = entities
+                .values()
+                .fold(T::zero(), |sum, (value, _)| sum + *value);
+            let sum_e_sq = entities
+                .values()
+                .fold(T::zero(), |sum, (value, _)| sum + *value * *value);
+            (sum_e * rho) * (sum_e * rho) + sum_e_sq * (1.0 - rho * rho)
+        } else {
+            let mut common = T::zero();
+            let mut idiosyncratic = T::zero();
+            for (amount, class) in entities.values() {
+                let amount = *amount;
+                let rho = profile.correlation(*class);
+                mark_zero_active(amount, &mut nondiff);
+                common += amount * rho;
+                idiosyncratic += (amount * amount) * (1.0 - rho * rho);
+            }
+            common * common + idiosyncratic
+        };
         addon += checked_sqrt_nonnegative(q, &mut nondiff);
     }
-    (addon, nondiff)
+    Ok((addon, nondiff))
 }
 
 fn validate_trade<T: Real>(
@@ -519,6 +646,8 @@ fn validate_trade<T: Real>(
     invalid("mtm_reporting", trade.mtm_reporting)?;
     if trade.adjusted_notional_reporting.val() < 0.0
         || !trade.supervisory_delta_sign.is_finite()
+        || (trade.option_kind == SaCcrOptionKindV15::Linear
+            && trade.supervisory_delta_sign.abs() != 1.0)
         || !trade.start_years.is_finite()
         || !trade.end_years.is_finite()
         || trade.start_years < 0.0
@@ -619,12 +748,8 @@ fn frtb_capital<T: Real>(
             }
             continue;
         }
-        let raw_ratio = *long / total;
-        if raw_ratio.val() == 1.0 {
-            *nondiff = true;
-        }
-        let hedge_ratio = raw_ratio.min_val(T::one());
-        let charge = checked_max(*long - hedge_ratio * *short, T::zero(), nondiff);
+        let charge = weighted_proxy_drc_v15(*long, *short)
+            .ok_or_else(|| SaCcrCapitalV15Error::NonFiniteInput("DRC proxy".into()))?;
         drc += charge;
     }
     Ok((drc, rrao))
@@ -736,7 +861,7 @@ pub fn try_evaluate_sa_ccr_capital_v15<T: Real>(
         } else {
             checked_max(net_vm, T::zero(), &mut ns_nondiff)
         };
-        let (addon, addon_kink) = aggregate_addon(spec.profile, ns);
+        let (addon, addon_kink) = aggregate_addon(spec.profile, ns)?;
         ns_nondiff |= addon_kink;
         if !addon.all_lanes_finite() {
             return Err(SaCcrCapitalV15Error::NonFiniteInput(
@@ -918,8 +1043,8 @@ mod tests {
         assert_eq!(basel.default_ig_corporate_ccr_rw(), 0.65);
         assert_eq!(basel.default_grade_a_bank_ccr_rw(), 0.30);
         assert_eq!(nfra.default_grade_a_bank_ccr_rw(), 0.40);
-        assert_eq!(basel.default_ig_financial_cva_rw(), 0.005);
-        assert_eq!(nfra.default_ig_financial_cva_rw(), 0.007);
+        assert_eq!(basel.default_ig_financial_cva_rw(), 0.05);
+        assert_eq!(nfra.default_ig_financial_cva_rw(), 0.05);
         assert_eq!(basel.default_hy_corporate_cva_rw(), 0.030);
         assert_eq!(nfra.default_hy_corporate_cva_rw(), 0.035);
         assert_eq!(basel.effective_counterparty_rw_ccr(0.65), 0.65);

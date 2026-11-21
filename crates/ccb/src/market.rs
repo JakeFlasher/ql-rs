@@ -62,6 +62,12 @@ impl EquityVolSmileSource {
     /// Single SVI slices extend with constant annual variance; SABR uses the
     /// requested tenor and eSSVI interpolates tenors with flat-vol end tails.
     pub fn implied_vol_at(&self, time: f64, strike: f64) -> Result<f64, CbMarketError> {
+        self.validate()?;
+        if !strike.is_finite() || strike <= 0.0 {
+            return Err(CbMarketError::InvalidMarketInput(
+                "invalid volatility strike".into(),
+            ));
+        }
         if !time.is_finite() || time < 0.0 {
             return Err(CbMarketError::InvalidMarketInput(
                 "volatility query time must be finite and non-negative".into(),
@@ -71,7 +77,15 @@ impl EquityVolSmileSource {
             Self::Sabr(smile) => {
                 let mut smile = *smile;
                 smile.expiry = time;
-                Self::Sabr(smile).implied_vol_at_strike(strike)
+                // Hagan's time correction has a genuine t=0 limit.
+                let vol = smile.vol(strike);
+                if vol.is_finite() && vol >= 0.0 {
+                    Ok(vol)
+                } else {
+                    Err(CbMarketError::InvalidMarketInput(
+                        "invalid SABR query".into(),
+                    ))
+                }
             }
             Self::Essvi { surface, .. } => {
                 self.validate()?;
@@ -97,6 +111,7 @@ impl EquityVolSmileSource {
     }
 
     pub fn implied_vol_at_strike(&self, strike: f64) -> Result<f64, CbMarketError> {
+        self.validate()?;
         if !strike.is_finite() || strike <= 0.0 {
             return Err(CbMarketError::InvalidMarketInput(
                 "volatility strike must be finite and positive".into(),
@@ -648,7 +663,7 @@ impl BorrowCurveView<'_> {
         domestic_rate: f64,
         base_vol: f64,
     ) -> Result<f64, CbMarketError> {
-        let _ = self.borrow_rate(time)?;
+        let carry = self.borrow_rate(time)?;
         if !domestic_rate.is_finite() || !base_vol.is_finite() || base_vol < 0.0 {
             return Err(CbMarketError::InvalidMarketInput(
                 "carry inputs must be finite with non-negative volatility".into(),
@@ -657,7 +672,10 @@ impl BorrowCurveView<'_> {
         if let Some(terms) = self.market.cross_currency {
             terms.validate()?;
         }
-        Ok(self.market.effective_carry_drain(domestic_rate, base_vol))
+        Ok(carry
+            + self.market.cross_currency.map_or(0.0, |terms| {
+                terms.effective_carry_adjustment(domestic_rate, base_vol)
+            }))
     }
 }
 

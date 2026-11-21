@@ -82,3 +82,68 @@ fn tarn_target_knocks_out_at_the_cap() {
     let pv = p.eval_path(&[110.0, 110.0, 110.0], 0.0, &mut vars, &mut stack);
     assert!((pv - 6.0).abs() < 1e-12, "pv={pv}");
 }
+
+#[test]
+fn w16_checked_vm_rejects_invalid_intermediates_but_preserves_unchecked_nan_floor() {
+    let program = BytecodeProgram {
+        ops: vec![
+            OpCode::LoadConst(0.0),
+            OpCode::LoadConst(0.0),
+            OpCode::Div,
+            OpCode::LoadConst(1.0),
+            OpCode::Max,
+            OpCode::Pay { discount_time: 0.0 },
+        ],
+        times: vec![],
+        num_vars: 0,
+    };
+    let mut stack = Vec::new();
+    let mut vars = [];
+    assert_eq!(
+        program.eval_path::<f64>(&[], 0.0, &mut vars, &mut stack),
+        1.0
+    );
+    assert!(
+        program
+            .try_eval_path::<f64>(&[], 0.0, &mut vars, &mut stack)
+            .is_err()
+    );
+    let engine = ScriptMcEngine {
+        n_paths: 3,
+        seed: 7,
+    };
+    assert!(
+        engine
+            .try_price_gbm(&program, 100.0, 0.2, 0.03, 0.0)
+            .is_err()
+    );
+    let p = BytecodeProgram {
+        ops: vec![
+            OpCode::BeginStep { step_idx: 0 },
+            OpCode::LoadSpot,
+            OpCode::Pay { discount_time: 0.0 },
+        ],
+        times: vec![1.0],
+        num_vars: 0,
+    };
+    let poisoned = Dual2::<1> {
+        val: 100.0,
+        d1: [0.0],
+        d2: [[f64::NAN]],
+    };
+    assert!(
+        p.try_eval_path(
+            &[poisoned],
+            Dual2::from_value(0.0),
+            &mut [],
+            &mut Vec::new()
+        )
+        .is_err()
+    );
+    assert_eq!(
+        program
+            .try_eval_path::<f64>(&[], 0.0, &mut [], &mut Vec::new())
+            .unwrap_err(),
+        "non-finite arithmetic at pc 2"
+    );
+}

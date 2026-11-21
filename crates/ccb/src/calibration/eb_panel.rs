@@ -625,7 +625,6 @@ fn native_quote(
     value: f64,
     n: &EbTwoNamePideConfig,
     g: &EbPanelGeometry,
-    work: &mut [usize; 2],
 ) -> Result<(f64, f64, DeliveryDerivativeStatus), CbPricingError> {
     let DeliveryFitQuote::Bond { quote, .. } = row.quote else {
         return Ok((value, 1.0, DeliveryDerivativeStatus::SmoothBranch));
@@ -670,12 +669,10 @@ fn native_quote(
         ..*row
     };
     let base = trial(&r, &[])?;
-    let mut value_at = |z| -> Result<f64, CbPricingError> {
+    let value_at = |z| -> Result<f64, CbPricingError> {
         let mut t = base.clone();
         t.spreads.liquidity_oas += z;
         let p = price(&r, &t, n, g, &[], &[])?.pricing;
-        work[0] += 1;
-        work[1] += p.transport_steps;
         Ok(p.dirty_value - value)
     };
     if value_at(lo)? < 0.0 || value_at(hi)? > 0.0 {
@@ -702,8 +699,6 @@ fn native_quote(
     let mut t = base;
     t.spreads.liquidity_oas += z;
     let p = price(&r, &t, n, g, &[EbTwoNameRiskParameter::LiquidityOas], &[])?.pricing;
-    work[0] += 1;
-    work[1] += p.transport_steps;
     let slope = p.sensitivities[0]
         .price
         .ok_or_else(|| delivery_fit_error("EB OAS tangent unavailable"))?;
@@ -719,6 +714,26 @@ fn evaluate(
     grids: &[EbPanelGeometry],
     x: &[f64],
     work: &mut [usize; 2],
+) -> Result<DeliveryEvaluation, CbPricingError> {
+    let mut counts = [work[0] as u64, work[1] as u64];
+    let result = crate::pide::with_pide_work(
+        &mut counts,
+        [u64::MAX; 2],
+        u64::MAX,
+        "EB calibration work limit",
+        || evaluate_inner(rows, cfg, grids, x),
+    );
+    *work = [
+        usize::try_from(counts[0]).map_err(|_| delivery_fit_error("work overflow"))?,
+        usize::try_from(counts[1]).map_err(|_| delivery_fit_error("work overflow"))?,
+    ];
+    result
+}
+fn evaluate_inner(
+    rows: &[EbTwoNameDeliveryPanelRow<'_>],
+    cfg: &EbTwoNameDeliveryCalibrationConfig,
+    grids: &[EbPanelGeometry],
+    x: &[f64],
 ) -> Result<DeliveryEvaluation, CbPricingError> {
     let n = x.len();
     let c = cfg.solver.shared();
@@ -755,21 +770,16 @@ fn evaluate(
         let mut value = None;
         for chunk in dirs.chunks(32) {
             let r = price(row, &t, &cfg.numerics, g, chunk, &[])?;
-            work[0] += 1;
-            work[1] += r.pricing.transport_steps;
             deriv.extend(r.pricing.sensitivities.clone());
             value = Some(r.pricing);
         }
         if !pd.is_empty() || value.is_none() {
             let r = price(row, &t, &cfg.numerics, g, &[], &pd)?;
-            work[0] += 1;
-            work[1] += r.pricing.transport_steps;
             pderiv = r.pledge_sensitivities;
             value = Some(r.pricing);
         }
         let value = value.unwrap();
-        let (q, slope, quote_status) =
-            native_quote(row, value.dirty_value, &cfg.numerics, g, work)?;
+        let (q, slope, quote_status) = native_quote(row, value.dirty_value, &cfg.numerics, g)?;
         let mut jac = vec![0.0; n];
         let mut cash = jac.clone();
         let mut status = DeliveryDerivativeStatus::SmoothBranch;

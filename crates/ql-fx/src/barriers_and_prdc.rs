@@ -1519,6 +1519,7 @@ pub struct LustigRoussanovVerdelhanDollarCarryAnalytics<T: Real> {
 /// variances and forecasts countercyclical currency excess returns, so going
 /// long the foreign basket whenever $\overline{AFD}_t > 0$ and short whenever
 /// $\overline{AFD}_t < 0$ harvests the countercyclical Dollar risk premium.
+#[inline]
 pub fn evaluate_lustig_roussanov_verdelhan_countercyclical_dollar_carry<T: Real>(
     spec: &LustigRoussanovVerdelhanDollarCarrySpec<T>,
 ) -> LustigRoussanovVerdelhanDollarCarryAnalytics<T> {
@@ -1589,6 +1590,7 @@ pub struct MuellerTahbazSalehiVedolinFomcFxAnalytics<T: Real> {
 /// Monetary Policy Uncertainty $\sigma_{\text{MPU}}$ and the interest-rate
 /// carry differential $i^* - i_{\text{USD}}$:
 /// $$\text{ER}_{\text{FOMC,bps}} = 10^4 \gamma_{\text{dealer}}\left[\alpha_{\text{FOMC}} + \beta_{\text{mpu}}\sigma_{\text{MPU}} + \beta_{\text{carry}}\sigma_{\text{MPU}}(i^* - i_{\text{USD}})\right].$$
+#[inline]
 pub fn evaluate_mueller_tahbaz_salehi_vedolin_fomc_fx_uncertainty<T: Real>(
     spec: &MuellerTahbazSalehiVedolinFomcFxSpec<T>,
 ) -> MuellerTahbazSalehiVedolinFomcFxAnalytics<T> {
@@ -1655,6 +1657,7 @@ pub struct VerdelhanHabitExchangeRateAnalytics<T: Real> {
 /// $\gamma / S_{d,t}$ generates a positive expected excess return on foreign
 /// currency when $r_{f,t} > r_{d,t}$:
 /// $$\mathbb{E}_t[rx_{t+1}^{\text{FX}}] = \frac{\gamma^2\sigma_c^2(1 - \tau_{\text{trade}})}{\bar{S}^2}\left(\frac{1}{S_{d,t}} - \frac{1}{S_{f,t}}\right).$$
+#[inline]
 pub fn evaluate_verdelhan_external_habit_fx_forward_premium<T: Real>(
     spec: &VerdelhanHabitExchangeRateSpec<T>,
 ) -> VerdelhanHabitExchangeRateAnalytics<T> {
@@ -1730,6 +1733,7 @@ pub struct BurnsideEichenbaumRebeloPesoCarryAnalytics<T: Real> {
 /// Evaluates the Burnside, Eichenbaum, Kleshchelski & Rebelo (2011, *RFS*
 /// 24(3)) analysis of unhedged vs. OTM-put-protected FX carry strategies and
 /// the Peso-state stochastic discount factor jump $M^{\text{peso}} / \bar{M}$.
+#[inline]
 pub fn evaluate_burnside_eichenbaum_rebelo_hedged_carry_peso_sdf<T: Real>(
     spec: &BurnsideEichenbaumRebeloPesoCarrySpec<T>,
 ) -> BurnsideEichenbaumRebeloPesoCarryAnalytics<T> {
@@ -2025,6 +2029,7 @@ pub struct JordaTaylorFeerConditionedFxCarryReport<T: Real> {
 }
 
 /// Evaluates Jordà & Taylor (2012) FEER-conditioned FX carry trade and crash-skewness reduction.
+#[inline]
 pub fn evaluate_jorda_taylor_feer_conditioned_fx_carry<T: Real>(
     cfg: &JordaTaylorFeerConditionedFxCarryConfig<T>,
 ) -> JordaTaylorFeerConditionedFxCarryReport<T> {
@@ -2120,6 +2125,7 @@ pub struct LustigStathopoulosVerdelhanTermCarryReport<T: Real> {
 /// Evaluates the Lustig, Stathopoulos & Verdelhan (2019) term structure of
 /// currency carry trade risk premia, demonstrating how negative local bond
 /// term premium differentials offset short-term FX carry at long maturities.
+#[inline]
 pub fn evaluate_lustig_stathopoulos_verdelhan_term_structure_fx_carry<T: Real>(
     cfg: &LustigStathopoulosVerdelhanTermCarryConfig<T>,
 ) -> LustigStathopoulosVerdelhanTermCarryReport<T> {
@@ -2187,6 +2193,7 @@ pub struct ClaridaDavisPedersenCarryRegimeReport<T: Real> {
 ///
 /// Reference: Clarida, R., Davis, J. & Pedersen, N. (2009), *"Currency Carry Trade Regimes:
 /// Beyond the Fama Regression"*, *Journal of International Money and Finance* 28(8), 1375–1389.
+#[inline]
 pub fn evaluate_clarida_davis_pedersen_fx_carry_vol_regime<T: Real>(
     cfg: &ClaridaDavisPedersenCarryRegimeConfig<T>,
 ) -> ClaridaDavisPedersenCarryRegimeReport<T> {
@@ -2795,6 +2802,7 @@ pub struct LettauMaggioriWeberDownsideFxMetrics<S: Real> {
 }
 
 /// Evaluates the Lettau, Maggiori & Weber (2014) downside-risk conditional FX carry model.
+#[inline]
 pub fn evaluate_lettau_maggiori_weber_downside_risk_fx_carry<S: Real>(
     spec: &LettauMaggioriWeberDownsideFxSpec<S>,
 ) -> LettauMaggioriWeberDownsideFxMetrics<S> {
@@ -2849,6 +2857,7 @@ pub struct CampaChangTargetZoneMetrics<S: Real> {
 }
 
 /// Evaluates the Campa & Chang (1996) arbitrage-based FX target-zone credibility bounds.
+#[inline]
 pub fn evaluate_campa_chang_target_zone_credibility_option<S: Real>(
     spec: &CampaChangTargetZoneSpec<S>,
 ) -> CampaChangTargetZoneMetrics<S> {
@@ -2910,6 +2919,7 @@ pub struct BrennanXiaInternationalSdfMetrics<S: Real> {
 }
 
 /// Evaluates the Brennan & Xia (2006) international SDF and currency risk premium model.
+#[inline]
 pub fn evaluate_brennan_xia_international_stochastic_discount_factor_fx<S: Real>(
     spec: &BrennanXiaInternationalSdfSpec<S>,
 ) -> BrennanXiaInternationalSdfMetrics<S> {
@@ -2977,6 +2987,7 @@ pub struct EngelFxInterestRateRiskPremiumMetrics<S> {
 
 /// Evaluates the Engel (2016) short-run vs long-run currency risk premium and
 /// real exchange rate level decomposition.
+#[inline]
 pub fn evaluate_engel_exchange_rate_interest_rate_risk_premium<S: Real>(
     spec: &EngelFxInterestRateRiskPremiumSpec<S>,
 ) -> EngelFxInterestRateRiskPremiumMetrics<S> {
@@ -3044,6 +3055,7 @@ pub struct ChernovGravelineZviadadzeFxCrashMetrics<S> {
 
 /// Evaluates the Chernov, Graveline & Zviadadze (2018) currency crash jump
 /// intensities, crash risk premium, and option-implied risk reversal.
+#[inline]
 pub fn evaluate_chernov_graveline_zviadadze_fx_crash_jump_intensity<S: Real>(
     spec: &ChernovGravelineZviadadzeFxCrashSpec<S>,
 ) -> ChernovGravelineZviadadzeFxCrashMetrics<S> {
@@ -3111,6 +3123,7 @@ pub struct PasquarielloCentralBankFxMetrics<S: Real> {
 /// Evaluates the Pasquariello (2007) microstructure model of central bank FX interventions,
 /// separating permanent policy-signaling exchange rate adjustments from transitory dealer
 /// inventory-driven bid-ask spread widening.
+#[inline]
 pub fn evaluate_pasquariello_central_bank_intervention_microstructure_fx<S: Real>(
     spec: &PasquarielloCentralBankFxSpec<S>,
 ) -> PasquarielloCentralBankFxMetrics<S> {
@@ -3171,6 +3184,7 @@ pub struct ChristiansenRanaldoSoderlindCarryMetrics<S: Real> {
 /// (LSTR) model of FX carry trade risk, demonstrating that carry strategies exhibit near-zero
 /// equity beta in calm regimes but experience a sharp surge in equity beta and negative bond
 /// beta when FX volatility crosses the turbulence threshold.
+#[inline]
 pub fn evaluate_christiansen_ranaldo_soderlind_regime_fx_carry_beta<S: Real>(
     spec: &ChristiansenRanaldoSoderlindCarrySpec<S>,
 ) -> ChristiansenRanaldoSoderlindCarryMetrics<S> {
@@ -3231,6 +3245,7 @@ pub struct MullerDacorognaHarchFxMetrics<S: Real> {
 /// the Heterogeneous Market Hypothesis, where conditional variance depends on squared returns
 /// aggregated over multiple time resolutions and coarse-horizon volatility asymmetrically
 /// drives fine-horizon intraday volatility.
+#[inline]
 pub fn evaluate_muller_dacorogna_harch_multi_horizon_fx_volatility<S: Real>(
     spec: &MullerDacorognaHarchFxSpec<S>,
 ) -> MullerDacorognaHarchFxMetrics<S> {
@@ -3292,6 +3307,7 @@ pub struct MelvinTaylorFxCrisisMetrics<S: Real> {
 /// Evaluates the Melvin & Taylor (2009) model of foreign exchange market crises, showing how
 /// funding illiquidity spikes and volatility shocks trigger synchronized VaR deleveraging across
 /// crowded carry trades, causing severe crash drawdowns ("going up by the stairs and down by the elevator").
+#[inline]
 pub fn evaluate_melvin_taylor_fx_crisis_liquidity_carry_drawdown<S: Real>(
     spec: &MelvinTaylorFxCrisisSpec<S>,
 ) -> MelvinTaylorFxCrisisMetrics<S> {
@@ -3358,6 +3374,7 @@ pub struct SarnoValenteEvolvingFxMetrics<S: Real> {
 /// poor out-of-sample performance of standard exchange rate models stems from fast-moving
 /// structural shifts in which macro fundamental the market focuses on rather than the absence
 /// of a link between exchange rates and fundamentals.
+#[inline]
 pub fn evaluate_sarno_valente_time_varying_fundamentals_fx_selection<S: Real>(
     spec: &SarnoValenteEvolvingFxSpec<S>,
 ) -> SarnoValenteEvolvingFxMetrics<S> {
@@ -3421,6 +3438,7 @@ pub struct FrootRamadoraiInstitutionalFxFlowMetrics<S> {
 /// Evaluates the Froot & Ramadorai (2005) decomposition of currency returns into permanent
 /// intrinsic-value news (real interest-rate differentials) and transitory expected-return news
 /// driven by cross-border institutional investor flows.
+#[inline]
 pub fn evaluate_froot_ramadorai_institutional_cross_border_fx_flow<S: Real>(
     spec: &FrootRamadoraiInstitutionalFxFlowSpec<S>,
 ) -> FrootRamadoraiInstitutionalFxFlowMetrics<S> {
@@ -3481,6 +3499,7 @@ pub struct MarkLongHorizonFxPredictabilityMetrics<S> {
 /// $s_{t+k} - s_t = \alpha_k + \beta_k (f_t - s_t) + v_{t+k,k}$, where $f_t = (m_t - m_t^*) - (y_t - y_t^*)$
 /// is the flexible-price monetary fundamental, demonstrating that both the slope $\beta_k$ and
 /// out-of-sample predictive power over the random walk rise monotonically with horizon $k$.
+#[inline]
 pub fn evaluate_mark_exchange_rate_fundamentals_long_horizon_predictability<S: Real>(
     spec: &MarkLongHorizonFxPredictabilitySpec<S>,
 ) -> MarkLongHorizonFxPredictabilityMetrics<S> {
@@ -3546,6 +3565,7 @@ pub struct BekaertHodrickPredictableFxMetrics<S: Real> {
 
 /// Evaluates the Bekaert–Hodrick (1992) joint VAR characterization of predictable excess returns
 /// in foreign exchange and equity markets.
+#[inline]
 pub fn evaluate_bekaert_hodrick_predictable_fx_forward_excess_return<S: Real>(
     spec: &BekaertHodrickPredictableFxSpec<S>,
 ) -> BekaertHodrickPredictableFxMetrics<S> {
@@ -3607,6 +3627,7 @@ pub struct FloodRoseVirtualFundamentalsFxMetrics<S: Real> {
 
 /// Evaluates the Flood–Rose (1995) virtual vs. traditional fundamentals model demonstrating
 /// that floating exchange rate volatility surges without a corresponding surge in macro fundamentals.
+#[inline]
 pub fn evaluate_flood_rose_virtual_fundamentals_exchange_rate_regime<S: Real>(
     spec: &FloodRoseVirtualFundamentalsFxSpec<S>,
 ) -> FloodRoseVirtualFundamentalsFxMetrics<S> {
@@ -3672,6 +3693,7 @@ pub struct KrugmanTargetZoneHoneymoonFxMetrics<S: Real> {
 
 /// Evaluates the Krugman (1991) canonical target-zone exchange rate model with smooth pasting
 /// $s'(\bar{f}) = 0$ and the honeymoon stabilization effect (*Quarterly Journal of Economics* 106(3), 669-682).
+#[inline]
 pub fn evaluate_krugman_target_zone_honeymoon_smooth_pasting_fx_band<S: Real>(
     spec: &KrugmanTargetZoneHoneymoonFxSpec<S>,
 ) -> KrugmanTargetZoneHoneymoonFxMetrics<S> {
@@ -3737,6 +3759,7 @@ pub struct SvenssonTargetZoneRealignmentDriftMetrics<S: Real> {
 
 /// Evaluates the Svensson (1992) drift-adjustment method for target-zone realignment and
 /// devaluation expectations (*Journal of Monetary Economics* 30(2), 305-329).
+#[inline]
 pub fn evaluate_svensson_target_zone_realignment_expected_depreciation_drift<S: Real>(
     spec: &SvenssonTargetZoneRealignmentDriftSpec<S>,
 ) -> SvenssonTargetZoneRealignmentDriftMetrics<S> {
@@ -3800,6 +3823,7 @@ pub struct BekaertHodrickFxPredictabilityMetrics<S: Real = f64> {
     pub carry_component: S,
     pub risk_premium_component: S,
 }
+#[inline]
 pub fn evaluate_bekaert_hodrick_fx_predictability<S: Real>(
     spec: &BekaertHodrickFxPredictabilitySpec<S>,
 ) -> BekaertHodrickFxPredictabilityMetrics<S> {

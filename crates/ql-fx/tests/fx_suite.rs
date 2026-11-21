@@ -461,3 +461,77 @@ fn zero_volatility_gk_fixed_atm_right_jets_do_not_extend_to_moving_moneyness() {
     assert!((TapeScope::gradient_from(price).gradient(v) - expected).abs() < 1e-13);
     TapeScope::stop_recording();
 }
+
+#[test]
+fn w16_inverse_normal_extreme_composed_jets_and_endpoints() {
+    use ql_ad::{Dual2, Real};
+    use ql_fx::{inv_norm_cdf_real, try_inv_norm_cdf_real};
+    let p0 = 1e-300;
+    let p = Dual2::<1> {
+        val: p0,
+        d1: [p0],
+        d2: [[p0]],
+    };
+    let q = try_inv_norm_cdf_real(p).unwrap();
+    let slope = p0 / q.val.norm_pdf();
+    assert!((q.val + 37.047_096_299_361_2).abs() < 1e-13);
+    assert!((q.d1[0] - slope).abs() < 2e-14);
+    assert!((q.d2[0][0] - (slope + q.val * slope * slope)).abs() < 2e-14);
+    assert!(try_inv_norm_cdf_real(0.0).is_err());
+    assert!(try_inv_norm_cdf_real(1.0).is_err());
+    assert_eq!(inv_norm_cdf_real(0.0), f64::NEG_INFINITY);
+    assert_eq!(inv_norm_cdf_real(1.0), f64::INFINITY);
+}
+
+#[test]
+fn w16_accumulator_nonlinear_root_annuls_all_mixed_residual_jets() {
+    use ql_ad::{Dual2, Real};
+    use ql_fx::{
+        WystupFxStructuredProductSpec, garman_kohlhagen_price,
+        try_evaluate_wystup_fx_accumulator_and_dcd,
+    };
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let s = WystupFxStructuredProductSpec {
+        spot: D::variable(1.1, 0),
+        accumulator_strike: c(1.05),
+        knockout_barrier: c(1.5),
+        downside_gearing: c(2.0),
+        domestic_rate: c(0.04),
+        foreign_rate: c(0.02),
+        volatility: D::variable(0.18, 1),
+        fixing_times: vec![c(0.5), c(1.0)],
+        guaranteed_fixings: 2,
+        dcd_conversion_strike: c(1.0),
+        dcd_tenor: c(1.0),
+    };
+    let r = try_evaluate_wystup_fx_accumulator_and_dcd(&s).unwrap();
+    let mut residual = D::zero();
+    for &t in &s.fixing_times {
+        residual += garman_kohlhagen_price(
+            s.spot,
+            r.fair_zero_cost_accumulator_strike,
+            s.volatility,
+            t,
+            s.domestic_rate,
+            s.foreign_rate,
+            true,
+        ) - s.downside_gearing
+            * garman_kohlhagen_price(
+                s.spot,
+                r.fair_zero_cost_accumulator_strike,
+                s.volatility,
+                t,
+                s.domestic_rate,
+                s.foreign_rate,
+                false,
+            );
+    }
+    assert!(residual.val.abs() < 1e-12);
+    for i in 0..2 {
+        assert!(residual.d1[i].abs() < 1e-11);
+        for j in 0..2 {
+            assert!(residual.d2[i][j].abs() < 1e-10, "{residual:?}");
+        }
+    }
+}

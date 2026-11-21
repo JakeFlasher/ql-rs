@@ -1320,3 +1320,113 @@ mod w12_bond_option_boundary {
         }
     }
 }
+
+#[test]
+fn w16_bergomi_joint_ou_spot_covariance_matches_addressed_paths() {
+    use ql_models::{Bergomi2FParams, bergomi_2f_mc_price};
+    let p = Bergomi2FParams {
+        xi0: 0.04,
+        omega: 1.1,
+        theta: 0.35,
+        k1: 0.0,
+        k2: 3.0,
+        rho12: 0.3,
+        rho_s1: -0.5,
+        rho_s2: -0.2,
+    };
+    let dt: f64 = 0.4;
+    let b = |k: f64| {
+        if k == 0.0 {
+            dt
+        } else {
+            -(-k * dt).exp_m1() / k
+        }
+    };
+    let covariance = [
+        [b(2.0 * p.k1), p.rho12 * b(p.k1 + p.k2), p.rho_s1 * b(p.k1)],
+        [p.rho12 * b(p.k1 + p.k2), b(2.0 * p.k2), p.rho_s2 * b(p.k2)],
+        [p.rho_s1 * b(p.k1), p.rho_s2 * b(p.k2), dt],
+    ];
+    let mut l = [[0.0_f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..=i {
+            let residual = covariance[i][j] - (0..j).map(|k| l[i][k] * l[j][k]).sum::<f64>();
+            l[i][j] = if i == j {
+                residual.sqrt()
+            } else {
+                residual / l[j][j]
+            };
+        }
+    }
+    let norm =
+        ((1.0 - p.theta).powi(2) + p.theta.powi(2) + 2.0 * p.rho12 * p.theta * (1.0 - p.theta))
+            .sqrt();
+    let (w1, w2) = ((1.0 - p.theta) / norm, p.theta / norm);
+    let rng = ql_math::PhiloxRng::new(19);
+    let mut expected = 0.0;
+    for path in 0..3 {
+        let sign = if path % 2 == 0 { 1.0 } else { -1.0 };
+        let mut x = [0.0; 2];
+        let mut log_s = 100.0_f64.ln();
+        for step in 0..2 {
+            let t = step as f64 * dt;
+            let bt = |k: f64| if k == 0.0 { t } else { -(-k * t).exp_m1() / k };
+            let variance = w1 * w1 * bt(2.0 * p.k1)
+                + w2 * w2 * bt(2.0 * p.k2)
+                + 2.0 * w1 * w2 * p.rho12 * bt(p.k1 + p.k2);
+            let xi = p.xi0
+                * (p.omega * (w1 * x[0] + w2 * x[1]) - p.omega * p.omega * variance * 0.5).exp();
+            let z = rng.normal4((path / 2) as u64, step as u32);
+            let shocks: [f64; 3] =
+                std::array::from_fn(|i| (0..=i).map(|j| l[i][j] * z[j] * sign).sum());
+            log_s += (0.02 - xi * 0.5) * dt + xi.sqrt() * shocks[2];
+            x[0] = x[0] * (-p.k1 * dt).exp() + shocks[0];
+            x[1] = x[1] * (-p.k2 * dt).exp() + shocks[1];
+        }
+        let payoff = log_s.exp() - 100.0;
+        expected += (payoff + (payoff * payoff + 1e-8).sqrt()) * 0.5 * (-0.02 * 0.8_f64).exp();
+    }
+    let got = bergomi_2f_mc_price(&p, 100.0, 100.0, 0.02, 0.0, 0.8, 2, 3, true, 19);
+    assert!((got - expected / 3.0).abs() < 3e-13);
+}
+
+#[test]
+fn w16_rough_calibration_full_vector_implicit_hessian() {
+    use ql_ad::{Dual2, Real};
+    use ql_models::{
+        JacquierDeepRoughVolSurrogateSpec, try_evaluate_jacquier_chebyshev_rough_vol_surrogate,
+    };
+    type D = Dual2<3>;
+    let c = D::from_value;
+    // At H=.1,T=1 the level is exactly sqrt(xi); recover three independent quotes.
+    let s = JacquierDeepRoughVolSurrogateSpec {
+        forward: c(100.0),
+        maturity: c(1.0),
+        initial_var_xi0: c(0.04),
+        hurst_h: c(0.15),
+        vol_of_vol_eta: c(0.8),
+        spot_vol_corr_rho: c(-0.2),
+        target_market_vols_3_strikes: [
+            D::variable(0.22, 0),
+            D::variable(0.20, 1),
+            D::variable(0.21, 2),
+        ],
+        log_moneyness_strikes: [c(-0.1), c(0.0), c(0.1)],
+    };
+    let r = try_evaluate_jacquier_chebyshev_rough_vol_surrogate(&s).unwrap();
+    assert!((r.calibrated_hurst_h.val - 0.1).abs() < 1e-12);
+    for (i, vol) in r.surrogate_smile_vols.into_iter().enumerate() {
+        let residual = vol - s.target_market_vols_3_strikes[i];
+        assert!(residual.val.abs() < 1e-13);
+        for j in 0..3 {
+            assert!(residual.d1[j].abs() < 1e-12, "{residual:?}");
+            for k in 0..3 {
+                assert!(residual.d2[j][k].abs() < 2e-10, "{residual:?}");
+            }
+        }
+    }
+    let mut bad = s;
+    bad.log_moneyness_strikes = [c(0.0); 3];
+    assert!(try_evaluate_jacquier_chebyshev_rough_vol_surrogate(&bad).is_err());
+    assert!(r.calibrated_eta.all_lanes_finite());
+}

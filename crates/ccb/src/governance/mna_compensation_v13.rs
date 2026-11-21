@@ -1,4 +1,7 @@
 //! Versioned asset-purchase terms, exact compensation credit, and inherited title locks.
+//! The legacy date profile and Floor/Ceiling cash conventions are scenario terms.
+//! V16 contexts separate compensation-only releases from partial market-sale
+//! tier unlocks and preserve exact unpaid fractional claims.
 use super::*;
 use crate::calendar::ChinaExchangeCalendar;
 
@@ -374,20 +377,36 @@ fn strict_tier_lock(c: &MnaCbConfigV13) -> bool {
     c.rule_date >= Date::from_ymd(2024, 1, 1).expect("valid tier regime boundary")
 }
 
-fn vendor_consideration_lot_eligible(
+fn vendor_consideration_quantity(
     c: &MnaCbConfigV13,
     s: &MnaCbStateV13,
     terms: &MnaCbVendorTermsV13,
     lot: &MnaCbLotV13,
     owner: &ActorIdV11,
     at: &InstitutionalInstant,
-) -> bool {
-    lot.quantity > 0
-        && lot.beneficial_owner == *owner
-        && lot.registered_at <= *at
-        && !lot.judicially_blocked
-        && lot.pledge_id.is_none()
-        && (!strict_tier_lock(c)
+    context: Option<&MnaCbContextV16>,
+) -> Result<u64, CbPricingError> {
+    if lot.quantity == 0
+        || lot.beneficial_owner != *owner
+        || lot.registered_at > *at
+        || lot.judicially_blocked
+        || lot.pledge_id.is_some()
+        || s.batches
+            .values()
+            .any(|b| b.reserved.contains_key(&lot.lot_id))
+        || !c.consideration.iter().any(|x| {
+            x.vendor_id == terms.vendor_id && Some(&x.lineage_id) == lot.lineage_id.as_ref()
+        })
+    {
+        return Ok(0);
+    }
+    if let Some(context) = context
+        && let Some(available) = context.transferable_quantity(lot, &s.released_tiers)?
+    {
+        return Ok(available);
+    }
+    Ok(
+        if !strict_tier_lock(c)
             || (lot.tiers.is_subset(&s.released_tiers)
                 && c.tiers
                     .iter()
@@ -396,14 +415,13 @@ fn vendor_consideration_lot_eligible(
                     })
                     .all(|tier| {
                         at.date >= tier.statutory_not_before && at >= &tier.registry_release_at
-                    })))
-        && !s
-            .batches
-            .values()
-            .any(|b| b.reserved.contains_key(&lot.lot_id))
-        && c.consideration.iter().any(|x| {
-            x.vendor_id == terms.vendor_id && Some(&x.lineage_id) == lot.lineage_id.as_ref()
-        })
+                    }))
+        {
+            lot.quantity
+        } else {
+            0
+        },
+    )
 }
 fn consideration(c: &MnaCbConfigV13, id: &str) -> Result<ExactRatio, CbPricingError> {
     sum(c
@@ -719,6 +737,12 @@ fn validate(c: &MnaCbConfigV13, s: &MnaCbStateV13) -> Result<(), CbPricingError>
     {
         return Err(invalid("M&A cash conservation"));
     }
+    for (owner, claim) in &s.fractional_payables {
+        claim.checked()?;
+        if !s.cash.contains_key(owner) {
+            return Err(invalid("fractional M&A payable has no economic owner"));
+        }
+    }
     let mut expected = opening(c);
     let mut audits = c
         .audits
@@ -980,7 +1004,17 @@ fn act(
     s: &mut MnaCbStateV13,
     n: &MnaCbNodeV13,
     a: &ActorIdV11,
+    x: &MnaCbActionV13,
+) -> Result<(), CbPricingError> {
+    act_with_context(c, s, n, a, x, None)
+}
+fn act_with_context(
+    c: &MnaCbConfigV13,
+    s: &mut MnaCbStateV13,
+    n: &MnaCbNodeV13,
+    a: &ActorIdV11,
     action: &MnaCbActionV13,
+    mut context: Option<&mut MnaCbContextV16>,
 ) -> Result<(), CbPricingError> {
     if !s.cash.contains_key(a) {
         return Err(invalid("unknown M&A actor"));
@@ -1148,14 +1182,15 @@ fn act(
                     || l.beneficial_owner != *a
                     || l.judicially_blocked
                     || l.pledge_id.is_some()
-                    || (strict_tier_lock(c)
-                        && (!l.tiers.is_subset(&s.released_tiers)
-                            || c.tiers.iter().any(|tier| {
-                                l.tiers.contains(&tier.tier_id)
-                                    && tier.vendor_id == b.vendor_id
-                                    && (n.at.date < tier.statutory_not_before
-                                        || n.at < tier.registry_release_at)
-                            })))
+                    || !compensation_title_available(
+                        c,
+                        s,
+                        l,
+                        batch_id,
+                        *units,
+                        &n.at,
+                        context.as_deref(),
+                    )?
                     || s.batches.values().any(|b| b.reserved.contains_key(id))
                 {
                     return Err(inst_action("compensation title unavailable"));
@@ -1173,14 +1208,24 @@ fn act(
                     .iter()
                     .position(|k| k == &l.kind)
                     .ok_or_else(|| invalid("asset omitted from compensation waterfall"))?;
-                if s.lots.iter().any(|other| {
-                    vendor_consideration_lot_eligible(c, s, terms, other, a, &n.at)
+                for other in &s.lots {
+                    let available = vendor_consideration_quantity(
+                        c,
+                        s,
+                        terms,
+                        other,
+                        a,
+                        &n.at,
+                        context.as_deref(),
+                    )?;
+                    if available > 0
                         && terms.priority[..rank].contains(&other.kind)
                         && !lots
                             .iter()
-                            .any(|(id, q)| id == &other.lot_id && *q == other.quantity)
-                }) {
-                    return Err(inst_action("contractual compensation priority"));
+                            .any(|(id, q)| id == &other.lot_id && *q >= available)
+                    {
+                        return Err(inst_action("contractual compensation priority"));
+                    }
                 }
                 credit = credit.plus(
                     &l.basis_fen
@@ -1213,7 +1258,7 @@ fn act(
                 .position(|k| *k == MnaCbAssetKindV13::Cash)
                 .unwrap_or(terms.priority.len());
             for l in &s.lots {
-                if vendor_consideration_lot_eligible(c, s, terms, l, a, &n.at)
+                if vendor_consideration_quantity(c, s, terms, l, a, &n.at, context.as_deref())? > 0
                     && terms.priority[..rank].contains(&l.kind)
                     && !v11_ratio_cmp(&div(&l.basis_fen, &q(l.quantity.into()))?, &b.remaining_fen)?
                         .is_gt()
@@ -1248,7 +1293,7 @@ fn act(
                 if b.remaining_fen.denominator != 1 {
                     return Err(v11_tail("fractional compensation credit remains payable"));
                 }
-                return act(
+                return act_with_context(
                     c,
                     s,
                     n,
@@ -1257,6 +1302,7 @@ fn act(
                         batch_id: batch_id.clone(),
                         amount_fen: b.remaining_fen.numerator,
                     },
+                    context,
                 );
             }
             if !n.securities_open
@@ -1280,20 +1326,17 @@ fn act(
                         .checked_add(batch.buyback_paid_fen)
                         .ok_or_else(v11_numeric)
                 })?;
-                if paid_total
-                    .checked_add(c.buyback_total_fen)
-                    .ok_or_else(v11_numeric)?
-                    > c.buyback_total_fen
-                {
-                    return Err(inst_action("state-wide buyback cap exhausted"));
-                }
+                let remaining = c
+                    .buyback_total_fen
+                    .checked_sub(paid_total)
+                    .ok_or_else(v11_numeric)?;
                 pay(
                     s,
                     &c.roles.acquirer,
                     &c.roles.vendors[&b.vendor_id],
-                    c.buyback_total_fen,
+                    remaining,
                 )?;
-                s.batches.get_mut(batch_id).expect("batch").buyback_paid_fen = c.buyback_total_fen;
+                s.batches.get_mut(batch_id).expect("batch").buyback_paid_fen = remaining;
             }
             let mut gift_remaining =
                 if *mode == MnaCbCompensationModeV13::GratisEligibleShareTransfer {
@@ -1314,16 +1357,24 @@ fn act(
                 if current.pledge_id.is_some()
                     || current.judicially_blocked
                     || current.registered_at > n.at
-                    || (strict_tier_lock(c)
-                        && (!current.tiers.is_subset(&s.released_tiers)
-                            || c.tiers.iter().any(|tier| {
-                                current.tiers.contains(&tier.tier_id)
-                                    && (n.at.date < tier.statutory_not_before
-                                        || n.at < tier.registry_release_at)
-                            })))
+                    || !compensation_title_available(
+                        c,
+                        s,
+                        current,
+                        batch_id,
+                        *units,
+                        &n.at,
+                        context.as_deref(),
+                    )?
                 {
                     return Err(inst_action("reserved compensation title requires release"));
                 }
+                let mut tier_quantities = if let Some(x) = context.as_deref_mut() {
+                    let authorized = x.compensation_authorized(batch_id, id, *units, &n.at);
+                    x.take_tier_quantities(current, &s.released_tiers, *units, authorized)?
+                } else {
+                    None
+                };
                 let l = take_lot(s, id, *units)?;
                 retire_basis(s, &l)?;
                 delivered(s, batch_id, &l.basis_fen)?;
@@ -1348,6 +1399,11 @@ fn act(
                         gift.basis_fen = q(0);
                         gift.registered_owner = owner.clone();
                         gift.beneficial_owner = owner.clone();
+                        if let (Some(x), Some(quantities)) =
+                            (context.as_deref_mut(), tier_quantities.as_mut())
+                        {
+                            x.assign_tier_quantities(&gift.lot_id, qty, quantities);
+                        }
                         s.lots.push(gift);
                         gift_remaining.insert(owner, available - qty);
                         left -= qty;
@@ -1671,6 +1727,522 @@ pub fn verify_mna_cb_compensation_deviation_v13(
         c.max_actions_per_stage,
         profile,
     )
+}
+
+/// A resolved release for compensation, not a release for ordinary market sale.
+#[derive(Clone, Debug)]
+pub struct MnaCbCompensationAuthorityV16 {
+    pub batch_id: String,
+    pub lot_id: String,
+    pub maximum_units: u64,
+    pub from: InstitutionalInstant,
+    pub through: InstitutionalInstant,
+    pub authority_source: String,
+}
+#[derive(Clone, Debug)]
+pub struct MnaCbConversionBasisV16 {
+    pub owner: ActorIdV11,
+    pub lineage_id: String,
+    pub bond_units: u64,
+    pub principal_fen: ExactRatio,
+    pub frozen_strike_fen: ExactRatio,
+    pub delivered_shares: u64,
+    pub residual_fen: ExactRatio,
+}
+/// Additive actions leave the legacy V13 action enum and entry points unchanged.
+#[derive(Clone, Debug)]
+pub enum MnaCbActionV16 {
+    Legacy(MnaCbActionV13),
+    /// A resolved market transfer with simultaneous, fully funded consideration.
+    TransferShares {
+        lot_id: String,
+        units: u64,
+        new_lot_id: String,
+        recipient: ActorIdV11,
+        consideration_fen: Fen,
+    },
+}
+/// Economic provenance for strict transitions. Existing converted checkpoints
+/// cannot manufacture this context from an unsupported aggregate payable.
+#[derive(Clone, Debug)]
+pub struct MnaCbContextV16 {
+    authorities: Vec<MnaCbCompensationAuthorityV16>,
+    buyback_by_vendor: BTreeMap<String, Fen>,
+    conversions: Vec<MnaCbConversionBasisV16>,
+    fractional_due: BTreeMap<ActorIdV11, ExactRatio>,
+    paid_fractional: BTreeMap<ActorIdV11, Fen>,
+    lot_tier_quantities: BTreeMap<(String, String), u64>,
+}
+fn invalid_tier_quantity(message: &str) -> CbPricingError {
+    CbPricingError::InvalidInput(format!("M&A tier quantity: {message}"))
+}
+impl MnaCbContextV16 {
+    pub fn conversions(&self) -> &[MnaCbConversionBasisV16] {
+        &self.conversions
+    }
+    /// References and per-lot totals are validated against the state on advance.
+    pub fn with_lot_tier_quantities(
+        mut self,
+        allocations: Vec<(String, String, u64)>,
+    ) -> Result<Self, CbPricingError> {
+        for (lot, tier, quantity) in allocations {
+            if self
+                .lot_tier_quantities
+                .insert((lot, tier), quantity)
+                .is_some()
+            {
+                return Err(invalid_tier_quantity("duplicate lot/tier allocation"));
+            }
+        }
+        Ok(self)
+    }
+    pub fn lot_tier_quantities(&self) -> &BTreeMap<(String, String), u64> {
+        &self.lot_tier_quantities
+    }
+    fn validate_lot_tier_quantities(
+        &self,
+        c: &MnaCbConfigV13,
+        state: &MnaCbStateV13,
+    ) -> Result<(), CbPricingError> {
+        let mut totals = BTreeMap::<&str, u64>::new();
+        for ((lot_id, tier_id), quantity) in &self.lot_tier_quantities {
+            let lot = state
+                .lots
+                .iter()
+                .find(|lot| &lot.lot_id == lot_id)
+                .ok_or_else(|| invalid_tier_quantity("unknown lot"))?;
+            let tier = c
+                .tiers
+                .iter()
+                .find(|tier| &tier.tier_id == tier_id)
+                .ok_or_else(|| invalid_tier_quantity("unknown tier"))?;
+            if lot.kind != MnaCbAssetKindV13::Share
+                || !lot.tiers.contains(tier_id)
+                || lot.lineage_id.as_ref().is_some_and(|lineage| {
+                    c.consideration
+                        .iter()
+                        .find(|basis| &basis.lineage_id == lineage)
+                        .is_none_or(|basis| basis.vendor_id != tier.vendor_id)
+                })
+            {
+                return Err(invalid_tier_quantity(
+                    "allocation lacks restricted vendor title",
+                ));
+            }
+            let total = totals.entry(lot_id).or_default();
+            *total = total
+                .checked_add(*quantity)
+                .filter(|total| *total <= lot.quantity)
+                .ok_or_else(|| invalid_tier_quantity("allocations exceed lot quantity"))?;
+        }
+        Ok(())
+    }
+    fn transferable_quantity(
+        &self,
+        lot: &MnaCbLotV13,
+        released: &BTreeSet<String>,
+    ) -> Result<Option<u64>, CbPricingError> {
+        let mut configured = false;
+        let mut locked = 0u64;
+        for ((lot_id, tier), quantity) in &self.lot_tier_quantities {
+            if lot_id == &lot.lot_id {
+                configured = true;
+                if !released.contains(tier) {
+                    locked = locked
+                        .checked_add(*quantity)
+                        .ok_or_else(|| invalid_tier_quantity("locked allocation overflow"))?;
+                }
+            }
+        }
+        if configured {
+            Ok(Some(lot.quantity.checked_sub(locked).ok_or_else(|| {
+                invalid_tier_quantity("locked allocations exceed remaining lot quantity")
+            })?))
+        } else {
+            Ok(None)
+        }
+    }
+    fn take_tier_quantities(
+        &mut self,
+        lot: &MnaCbLotV13,
+        released: &BTreeSet<String>,
+        units: u64,
+        allow_locked: bool,
+    ) -> Result<Option<BTreeMap<String, u64>>, CbPricingError> {
+        let mut taken = self
+            .lot_tier_quantities
+            .keys()
+            .filter(|(id, _)| id == &lot.lot_id)
+            .map(|(_, tier)| (tier.clone(), 0))
+            .collect::<BTreeMap<_, _>>();
+        if taken.is_empty() {
+            return Ok(None);
+        }
+        let allocated = self
+            .lot_tier_quantities
+            .iter()
+            .filter(|((id, _), _)| id == &lot.lot_id)
+            .try_fold(0u64, |sum, (_, qty)| sum.checked_add(*qty))
+            .ok_or_else(|| invalid_tier_quantity("allocation overflow"))?;
+        let unallocated = lot
+            .quantity
+            .checked_sub(allocated)
+            .ok_or_else(|| invalid_tier_quantity("allocations exceed lot quantity"))?;
+        let mut left = units;
+        // Compensation consumes locked slices first; market transfers cannot touch them.
+        // Within each class, BTreeMap order fixes which tier is consumed.
+        for locked in [true, false] {
+            if locked && !allow_locked {
+                continue;
+            }
+            if !locked {
+                left -= left.min(unallocated);
+            }
+            for ((id, tier), quantity) in &mut self.lot_tier_quantities {
+                if id == &lot.lot_id && released.contains(tier) != locked {
+                    let consumed = left.min(*quantity);
+                    *quantity -= consumed;
+                    *taken.get_mut(tier).expect("configured tier") += consumed;
+                    left -= consumed;
+                }
+            }
+        }
+        if left != 0 {
+            return Err(inst_action("M&A transfer exceeds unlocked tier quantity"));
+        }
+        // Keep zero entries so a depleted allocation never reverts to legacy lot locks.
+        Ok(Some(taken))
+    }
+    fn assign_tier_quantities(
+        &mut self,
+        lot: &str,
+        mut units: u64,
+        quantities: &mut BTreeMap<String, u64>,
+    ) {
+        for (tier, quantity) in quantities {
+            let assigned = units.min(*quantity);
+            self.lot_tier_quantities
+                .insert((lot.into(), tier.clone()), assigned);
+            *quantity -= assigned;
+            units -= assigned;
+        }
+    }
+    fn compensation_authorized(
+        &self,
+        batch: &str,
+        lot: &str,
+        units: u64,
+        at: &InstitutionalInstant,
+    ) -> bool {
+        self.authorities.iter().any(|x| {
+            x.batch_id == batch
+                && x.lot_id == lot
+                && units <= x.maximum_units
+                && x.from <= *at
+                && *at <= x.through
+                && !x.authority_source.is_empty()
+        })
+    }
+}
+fn compensation_title_available(
+    c: &MnaCbConfigV13,
+    state: &MnaCbStateV13,
+    lot: &MnaCbLotV13,
+    batch: &str,
+    units: u64,
+    at: &InstitutionalInstant,
+    context: Option<&MnaCbContextV16>,
+) -> Result<bool, CbPricingError> {
+    if let Some(context) = context {
+        if context.compensation_authorized(batch, &lot.lot_id, units, at) {
+            return Ok(true);
+        }
+        if let Some(available) = context.transferable_quantity(lot, &state.released_tiers)? {
+            return Ok(units <= available);
+        }
+    }
+    Ok(!strict_tier_lock(c)
+        || (lot.tiers.is_subset(&state.released_tiers)
+            && c.tiers
+                .iter()
+                .filter(|t| lot.tiers.contains(&t.tier_id))
+                .all(|t| at.date >= t.statutory_not_before && at >= &t.registry_release_at)))
+}
+pub fn initialize_mna_cb_context_v16(
+    c: &MnaCbConfigV13,
+    state: &MnaCbStateV13,
+    authorities: Vec<MnaCbCompensationAuthorityV16>,
+    buyback_by_vendor: BTreeMap<String, Fen>,
+) -> Result<MnaCbContextV16, CbPricingError> {
+    validate(c, state)?;
+    if state.converted_bonds > 0 || state.fractional_payables.values().any(|r| r.numerator > 0) {
+        return Err(CbPricingError::UnsupportedClause(
+            "converted checkpoint requires original conversion provenance".into(),
+        ));
+    }
+    if buyback_by_vendor
+        .keys()
+        .any(|v| !c.roles.vendors.contains_key(v))
+        || v11_sum(buyback_by_vendor.values().copied())? != c.buyback_total_fen
+    {
+        return Err(invalid("deal-wide consideration allocation"));
+    }
+    for x in &authorities {
+        if x.maximum_units == 0
+            || x.from > x.through
+            || x.authority_source.is_empty()
+            || !state
+                .lots
+                .iter()
+                .any(|l| l.lot_id == x.lot_id && x.maximum_units <= l.quantity)
+        {
+            return Err(invalid("compensation release authority"));
+        }
+    }
+    for tier in &c.tiers {
+        for batch in &tier.required_batches {
+            for lot in state
+                .lots
+                .iter()
+                .filter(|l| l.tiers.contains(&tier.tier_id))
+            {
+                if !authorities
+                    .iter()
+                    .any(|x| x.batch_id == *batch && x.lot_id == lot.lot_id)
+                {
+                    return Err(CbPricingError::UnsupportedClause(
+                        "circular compensation/unlock requires quantity-bound release authority"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+    let context = MnaCbContextV16 {
+        authorities,
+        buyback_by_vendor,
+        conversions: Vec::new(),
+        fractional_due: BTreeMap::new(),
+        paid_fractional: BTreeMap::new(),
+        lot_tier_quantities: BTreeMap::new(),
+    };
+    context.validate_lot_tier_quantities(c, state)?;
+    Ok(context)
+}
+/// Exact hard-cap installments retain every unpaid sub-fen claim. Legacy
+/// Floor/Ceiling entry points continue to implement their resolved rounding rule.
+pub fn advance_mna_cb_with_context_v16(
+    c: &MnaCbConfigV13,
+    input: &MnaCbStateV13,
+    context: &MnaCbContextV16,
+    n: &MnaCbNodeV13,
+    choices: &[(ActorIdV11, MnaCbActionV13)],
+) -> Result<(MnaCbTransitionV13, MnaCbContextV16), CbPricingError> {
+    let choices = choices
+        .iter()
+        .map(|(actor, action)| (actor.clone(), MnaCbActionV16::Legacy(action.clone())))
+        .collect::<Vec<_>>();
+    advance_mna_cb_actions_with_context_v16(c, input, context, n, &choices)
+}
+/// Mixed legacy and market-transfer actions with exact per-lot tier accounting.
+pub fn advance_mna_cb_actions_with_context_v16(
+    c: &MnaCbConfigV13,
+    input: &MnaCbStateV13,
+    context: &MnaCbContextV16,
+    n: &MnaCbNodeV13,
+    choices: &[(ActorIdV11, MnaCbActionV16)],
+) -> Result<(MnaCbTransitionV13, MnaCbContextV16), CbPricingError> {
+    context.validate_lot_tier_quantities(c, input)?;
+    let converted = context.conversions.iter().try_fold(0u64, |n, x| {
+        n.checked_add(x.bond_units).ok_or_else(v11_numeric)
+    })?;
+    let same_claims = input
+        .fractional_payables
+        .keys()
+        .eq(context.fractional_due.keys())
+        && input
+            .fractional_payables
+            .iter()
+            .try_fold(true, |equal, (owner, amount)| {
+                Ok::<_, CbPricingError>(
+                    equal && amount.checked_cmp(&context.fractional_due[owner])?.is_eq(),
+                )
+            })?;
+    if converted != input.converted_bonds || !same_claims {
+        return Err(invalid("conversion/fractional-payable provenance mismatch"));
+    }
+    let mut x = context.clone();
+    let mut state = enter(c, input, n)?;
+    for (actor, action) in choices {
+        let action = match action {
+            MnaCbActionV16::Legacy(action) => action,
+            MnaCbActionV16::TransferShares {
+                lot_id,
+                units,
+                new_lot_id,
+                recipient,
+                consideration_fen,
+            } => {
+                let lot = &state.lots[lot_index(&state, lot_id)?];
+                let available = x
+                    .transferable_quantity(lot, &state.released_tiers)?
+                    .unwrap_or(if lot.tiers.is_subset(&state.released_tiers) {
+                        lot.quantity
+                    } else {
+                        0
+                    });
+                if !n.securities_open
+                    || (*consideration_fen > 0 && !n.cash_open)
+                    || lot.kind != MnaCbAssetKindV13::Share
+                    || lot.registered_owner != *actor
+                    || lot.beneficial_owner != *actor
+                    || lot.registered_at > n.at
+                    || lot.pledge_id.is_some()
+                    || lot.judicially_blocked
+                    || *units == 0
+                    || *units > available
+                    || actor == recipient
+                    || recipient == &c.roles.acquirer
+                    || new_lot_id.is_empty()
+                    || state.lots.iter().any(|l| &l.lot_id == new_lot_id)
+                    || state
+                        .batches
+                        .values()
+                        .any(|b| b.reserved.contains_key(lot_id))
+                {
+                    return Err(inst_action("unavailable unlocked M&A market shares"));
+                }
+                let quantities =
+                    x.take_tier_quantities(lot, &state.released_tiers, *units, false)?;
+                let mut part = take_lot(&mut state, lot_id, *units)?;
+                pay(&mut state, recipient, actor, *consideration_fen)?;
+                part.lot_id = new_lot_id.clone();
+                part.registered_owner = recipient.clone();
+                part.beneficial_owner = recipient.clone();
+                part.registered_at = n.at.clone();
+                if let Some(mut quantities) = quantities {
+                    x.assign_tier_quantities(new_lot_id, *units, &mut quantities);
+                }
+                state.lots.push(part);
+                x.validate_lot_tier_quantities(c, &state)?;
+                continue;
+            }
+        };
+        let conversion = match action {
+            MnaCbActionV13::Convert { lot_id, units, .. }
+            | MnaCbActionV13::ConvertFromTreasury { lot_id, units, .. } => {
+                let lot = &state.lots[lot_index(&state, lot_id)?];
+                let lineage = lot
+                    .lineage_id
+                    .as_ref()
+                    .ok_or_else(|| invalid("conversion lineage"))?;
+                let terms = c
+                    .consideration
+                    .iter()
+                    .find(|b| &b.lineage_id == lineage)
+                    .ok_or_else(|| invalid("conversion basis"))?;
+                let principal = terms.principal_per_unit_fen.times(&q(u128::from(*units)))?;
+                let shares = u64::try_from(div(&principal, &state.current_strike_fen)?.floor()?)
+                    .map_err(|_| v11_numeric())?;
+                Some(MnaCbConversionBasisV16 {
+                    owner: actor.clone(),
+                    lineage_id: lineage.clone(),
+                    bond_units: *units,
+                    principal_fen: principal.clone(),
+                    frozen_strike_fen: state.current_strike_fen.clone(),
+                    delivered_shares: shares,
+                    residual_fen: principal
+                        .minus(&state.current_strike_fen.times(&q(u128::from(shares)))?)?,
+                })
+            }
+            _ => None,
+        };
+        if matches!(action, MnaCbActionV13::SettleFraction) {
+            if !n.cash_open {
+                return Err(inst_action("closed exact fractional installment"));
+            }
+            let due = state
+                .fractional_payables
+                .get(actor)
+                .cloned()
+                .unwrap_or_else(|| q(0));
+            let cash = due.floor()?;
+            pay(&mut state, &c.roles.acquirer, actor, cash)?;
+            let remaining = due.minus(&q(cash))?;
+            if remaining.numerator == 0 {
+                state.fractional_payables.remove(actor);
+            } else {
+                state.fractional_payables.insert(actor.clone(), remaining);
+            }
+            let paid = x.paid_fractional.entry(actor.clone()).or_default();
+            *paid = paid.checked_add(cash).ok_or_else(v11_numeric)?;
+        } else {
+            let mut terms = c.clone();
+            if let MnaCbActionV13::ExecuteBatch {
+                batch_id,
+                mode: MnaCbCompensationModeV13::RepurchaseAndCancel,
+            } = action
+            {
+                let batch = state
+                    .batches
+                    .get(batch_id)
+                    .ok_or_else(|| invalid("compensation batch"))?;
+                let allocation = x
+                    .buyback_by_vendor
+                    .get(&batch.vendor_id)
+                    .copied()
+                    .ok_or_else(|| invalid("vendor allocation missing"))?;
+                let paid = state
+                    .batches
+                    .values()
+                    .filter(|b| b.vendor_id == batch.vendor_id)
+                    .try_fold(0u128, |n, b| {
+                        n.checked_add(b.buyback_paid_fen).ok_or_else(v11_numeric)
+                    })?;
+                let remaining = allocation.checked_sub(paid).ok_or_else(v11_numeric)?;
+                terms.buyback_total_fen =
+                    v11_sum(state.batches.values().map(|b| b.buyback_paid_fen))?
+                        .checked_add(remaining)
+                        .ok_or_else(v11_numeric)?;
+            }
+            act_with_context(&terms, &mut state, n, actor, action, Some(&mut x))?;
+        }
+        x.validate_lot_tier_quantities(c, &state)?;
+        if let Some(record) = conversion {
+            x.conversions.push(record);
+        }
+    }
+    x.fractional_due = state.fractional_payables.clone();
+    for owner in x
+        .conversions
+        .iter()
+        .map(|r| &r.owner)
+        .collect::<BTreeSet<_>>()
+    {
+        let original = x
+            .conversions
+            .iter()
+            .filter(|r| &r.owner == owner)
+            .try_fold(q(0), |n, r| n.plus(&r.residual_fen))?;
+        let remaining = x.fractional_due.get(owner).cloned().unwrap_or_else(|| q(0));
+        let paid = q(*x.paid_fractional.get(owner).unwrap_or(&0));
+        if !original.checked_cmp(&remaining.plus(&paid)?)?.is_eq() {
+            return Err(invalid("exact conversion residual satisfaction identity"));
+        }
+    }
+    let state = finish(c, &state, n)?;
+    x.validate_lot_tier_quantities(c, &state)?;
+    Ok((
+        MnaCbTransitionV13 {
+            state,
+            cash_residual_fen: 0,
+            bond_residual: 0,
+            share_residual: 0,
+            consideration_residual_fen: ExactValueV11::from_fen(0)?,
+            compensation_residual_fen: ExactValueV11::from_fen(0)?,
+        },
+        x,
+    ))
 }
 
 #[cfg(test)]

@@ -594,6 +594,23 @@ impl ChinaExchangeCalendar {
         self.advance_business_days(date, self.session.settlement_lag_days)
     }
 
+    /// Validate an exchange-only schedule without changing legacy civil calendars.
+    /// Weekend openings (including civil makeup workdays) are not exchange sessions.
+    pub fn validate_exchange_only_v16(&self) -> Result<(), CbContractError> {
+        self.version.validate()?;
+        self.session.validate()?;
+        let mut date = self.version.valid_from;
+        while date <= self.version.valid_to {
+            if date.is_weekend() && self.is_business_day(date)? {
+                return Err(CbContractError::Calendar(
+                    "civil weekend is not an exchange session".into(),
+                ));
+            }
+            date = date.add_days(1);
+        }
+        Ok(())
+    }
+
     pub fn advance_months(&self, date: Date, months: i32) -> Result<Date, CbContractError> {
         let candidate = date.add_period(Period::Months(months), false);
         self.adjust(candidate, BusinessDayConvention::Following)

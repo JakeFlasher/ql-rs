@@ -746,6 +746,10 @@ fn checked_netting_snapshot_installation_is_atomic_and_preserves_zero_net_books(
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "full legacy risk/margin/predeal/credit workload; run with --release"
+)]
 fn w7_risk_snapshot_binds_typed_book_validates_atomically_and_labels_units() {
     use ql_portfolio::*;
     use ql_terminal::ConvertibleDeskSnapshot;
@@ -1689,4 +1693,260 @@ fn w14_r3_f11_multi_pillar_snapshot_installation_and_channel_guard() {
             .convertible_multi_pillar_quote_snapshot()
             .is_none()
     );
+}
+
+mod sa_cva_v16_regressions {
+    use ql_portfolio::cb_ascot_xva::curve_quote_v14::*;
+    use ql_portfolio::*;
+    use ql_terminal::{DeskWorkstation, SaCvaQuoteSnapshotV16, ScenarioKind};
+    use ql_xva::sa_ccr_capital_v15::RegulatoryProfileV15;
+    use ql_xva::*;
+
+    fn spec(desk: &DeskWorkstation) -> SaCvaCollateralBnbSpecV16<2> {
+        let as_of = desk.base_market.ref_date;
+        let factor = SaCvaFactorV16 {
+            factor_id: "equity".into(),
+            risk_class: SaCvaRiskClassV16::Equity,
+            risk_type: SaCvaRiskTypeV16::Delta,
+            unit: SaCvaUnitV16::CashPerRelativeMove,
+            component: SaCvaComponentV16::Spot,
+            currency: None,
+            bucket: 1,
+            sector: Some(1),
+            quality: None,
+            tenor: SaCvaTenorV16::None,
+            name_id: None,
+            legal_group_id: None,
+            index_series: None,
+            qualified_index: false,
+        };
+        let ids = vec!["spot".into(), "vol".into()];
+        SaCvaCollateralBnbSpecV16 {
+            context: SaCvaCollateralContextV16 {
+                as_of,
+                scenario_tag: format!("{:?}", desk.scenario),
+                reporting_currency: "CNY".into(),
+                parameter_version: SA_CVA_PARAMETER_VERSION_V16.into(),
+                quotes: ids
+                    .iter()
+                    .cloned()
+                    .zip([100.0, 0.2])
+                    .map(|(id, raw_value)| SaCvaQuoteCoordinateV16 {
+                        id,
+                        raw_value,
+                        unit: 1.0,
+                        display_bump: 0.01,
+                    })
+                    .collect(),
+                graph: SaCvaScheduledGraphV16 {
+                    calibration: ConvertibleCurveQuoteSpecV14 {
+                        as_of,
+                        currency: ccb::Currency::Cny,
+                        curves: vec![],
+                        quote_ids: ids,
+                        quote_units: vec![1.0; 2],
+                        slots: vec![
+                            ConvertibleCurveQuoteSlotV14::Spot {
+                                equity_id: "spot".into(),
+                            },
+                            ConvertibleCurveQuoteSlotV14::Volatility {
+                                factor_id: "vol".into(),
+                                unit: BucketedVolQuoteUnitV14::DecimalLognormal,
+                            },
+                        ],
+                    },
+                    bootstrap: ConvertibleCurveBootstrapConfigV14 {
+                        coordinate_brackets: vec![],
+                        root_coordinate_tolerance: 1e-10,
+                        residual_tolerance: 1e-10,
+                        max_iterations: 100,
+                        max_scaled_condition: 1e10,
+                    },
+                    curve_currencies: vec![],
+                    states: vec![
+                        SaCvaStateNodeV16::Quote { coordinate: 0 },
+                        SaCvaStateNodeV16::Quote { coordinate: 1 },
+                    ],
+                },
+                sa_cva: SaCvaSpecV16::new("CNY", vec![factor], vec![]),
+                legal_sets: vec![SaCvaLegalSetV16 {
+                    id: "CSA".into(),
+                    counterparty: "bank".into(),
+                    own_party: "desk".into(),
+                    currency: "CNY".into(),
+                    governing_agreement: "ISDA".into(),
+                    ccr_risk_weight: 0.0,
+                    ba_sector: BaCvaSectorV16::Financial,
+                    quality: SaCvaQualityV16::InvestmentGrade,
+                    maturity: 2.0,
+                    margined: true,
+                    mpor_years: 0.04,
+                    threshold: 0.0,
+                    mta: 0.0,
+                    nica: 0.0,
+                    collateral_cap: 10000.0,
+                }],
+                units: vec![SaCvaUnitV16Model {
+                    id: "trade".into(),
+                    legal_set: "CSA".into(),
+                    lots: 1,
+                    face: 1000.0,
+                    maturity: 2.0,
+                    asset_class: SaCcrAssetClass::Fx {
+                        pair: "CNY/USD".into(),
+                    },
+                    is_long: true,
+                    option: None,
+                    mtm: SaCvaAnalyticValueV16::constant(20.0),
+                    accounting_cva: SaCvaAnalyticValueV16::constant(1.0),
+                    accounting_dva: SaCvaAnalyticValueV16::constant(0.1),
+                    sensitivities: vec![(
+                        "equity".into(),
+                        SaCvaAnalyticValueV16(vec![SaCvaAnalyticTermV16 {
+                            coefficient: 1.0,
+                            powers: vec![(0, 1), (1, 2)],
+                        }]),
+                    )],
+                    market_rwa: SaCvaAnalyticValueV16::constant(5.0),
+                }],
+                hedges: vec![],
+                assets: vec![],
+                transformation: None,
+                novation: None,
+                domain: SaCvaDecisionDomainV16::default(),
+                economics: SaCvaEconomicsV16 {
+                    profile: RegulatoryProfileV15::BaselIII2023,
+                    collateral_profile: CollateralProfileV16::BaselIII2023,
+                    capital_ratio: 0.08,
+                    discounted_hurdle_annuity: 0.3,
+                    funding_annuity: 0.01,
+                    im_funding_annuity: 0.02,
+                    capital_cap: 10000.0,
+                    im_cap: 10000.0,
+                    im_model: CheckedSensitivityImModel::new(
+                        vec![SensitivityImFactor {
+                            id: "equity".into(),
+                            risk_weight: 0.1,
+                            concentration_threshold: None,
+                        }],
+                        &[vec![1.0]],
+                    )
+                    .unwrap(),
+                    im_version: "sensitivity IM proxy".into(),
+                    unallocated_market_rwa: SaCvaAnalyticValueV16::constant(10.0),
+                    repriced_curvature: false,
+                },
+            },
+        }
+    }
+    fn snapshot(s: &SaCvaCollateralBnbSpecV16<2>, desk: &DeskWorkstation) -> SaCvaQuoteSnapshotV16 {
+        let p = prepare_sa_cva_collateral_grid_v16(s).unwrap();
+        let r = solve_sa_cva_collateral_bnb_v16(&p, 1).unwrap();
+        SaCvaQuoteSnapshotV16::from_report(&p, &r, desk.base_market.clone(), desk.scenario).unwrap()
+    }
+    #[test]
+    fn owned_output_jets_survive_preparation_and_zero_ccr_kva_conserves() {
+        fn requires_static<T: 'static>() {}
+        requires_static::<SaCvaQuoteSnapshotV16>();
+        let desk = DeskWorkstation::new();
+        let s = spec(&desk);
+        let snap = snapshot(&s, &desk);
+        assert_eq!(snap.outputs().len(), 15);
+        assert_eq!(snap.output("ccr_rwa").unwrap().value(), 0.0);
+        let kva = snap.output("kva").unwrap().value();
+        assert!(kva > 0.0);
+        assert_eq!(
+            snap.attribution()[0].kva + snap.unallocated_market().kva,
+            kva
+        );
+        let sa = snap.output("sa_cva_capital").unwrap();
+        assert_eq!(sa.gradient().len(), 2);
+        assert!(sa.hessian()[1][1] > 0.0);
+        assert!(snap.output("missing").is_none());
+    }
+    #[test]
+    fn market_only_capital_is_not_assigned_to_a_synthetic_csa() {
+        let desk = DeskWorkstation::new();
+        let mut s = spec(&desk);
+        s.context.legal_sets.clear();
+        s.context.units.clear();
+        let snap = snapshot(&s, &desk);
+        assert!(snap.attribution().is_empty());
+        assert_eq!(
+            snap.unallocated_market().kva,
+            snap.output("kva").unwrap().value()
+        );
+        assert!(snap.unallocated_market().kva > 0.0);
+    }
+    #[test]
+    fn independent_live_context_replacements_and_escape_invalidate() {
+        let desk = DeskWorkstation::new();
+        let s = spec(&desk);
+        let snap = snapshot(&s, &desk);
+        let mut wrapper = desk.with_sa_cva_context_v16(s.context.clone());
+        wrapper.install(snap.clone()).unwrap();
+        assert!(wrapper.snapshot().is_some());
+        let mut contexts = vec![];
+        let mut c = s.context.clone();
+        c.units[0].face += 1.0;
+        contexts.push(c);
+        let mut c = s.context.clone();
+        c.legal_sets[0].mpor_years += 0.01;
+        contexts.push(c);
+        let mut c = s.context.clone();
+        c.legal_sets[0].governing_agreement.push('x');
+        contexts.push(c);
+        let mut c = s.context.clone();
+        c.quotes[0].raw_value += 1.0;
+        contexts.push(c);
+        let mut c = s.context.clone();
+        c.quotes[0].id.push('x');
+        contexts.push(c);
+        let mut c = s.context.clone();
+        c.economics.collateral_profile = CollateralProfileV16::NfraOrder4_2023;
+        contexts.push(c);
+        let mut c = s.context.clone();
+        c.graph.curve_currencies.push("USD".into());
+        contexts.push(c);
+        for c in contexts {
+            wrapper.replace_context(c);
+            assert!(wrapper.snapshot().is_none());
+            assert!(wrapper.install(snap.clone()).is_err());
+            wrapper.replace_context(s.context.clone());
+            wrapper.install(snap.clone()).unwrap();
+        }
+        wrapper.update_workstation(|inner| inner.npv_history.clear());
+        assert!(wrapper.snapshot().is_none());
+        let other = DeskWorkstation::new().with_sa_cva_context_v16(s.context);
+        assert!(other.snapshot().is_none());
+    }
+    #[test]
+    fn normal_tick_invalidates_v16_without_changing_legacy_behavior() {
+        let desk = DeskWorkstation::new();
+        let s = spec(&desk);
+        let snap = snapshot(&s, &desk);
+        let mut wrapper = desk.with_sa_cva_context_v16(s.context);
+        wrapper.install(snap).unwrap();
+        assert!(wrapper.step_tick().snapshot.is_none());
+    }
+    #[test]
+    fn unchanged_stressed_tick_keeps_owned_proposal() {
+        let mut desk = DeskWorkstation::new();
+        desk.set_scenario(ScenarioKind::RatesPlus50Bp);
+        let mut s = spec(&desk);
+        let frame = desk.step_tick();
+        let p = prepare_sa_cva_collateral_grid_v16(&s).unwrap();
+        let r = solve_sa_cva_collateral_bnb_v16(&p, 1).unwrap();
+        let mut market = desk.base_market.clone();
+        market.ois_quotes.iter_mut().for_each(|x| *x += 0.005);
+        market.fwd_quotes.iter_mut().for_each(|x| *x += 0.005);
+        let snap = SaCvaQuoteSnapshotV16::from_report(&p, &r, market, desk.scenario).unwrap();
+        let mut wrapper = desk.with_sa_cva_context_v16(s.context.clone());
+        wrapper.install(snap).unwrap();
+        assert!(wrapper.step_tick().snapshot.is_some());
+        assert_eq!(frame.scenario, ScenarioKind::RatesPlus50Bp);
+        s.context.scenario_tag = "Normal".into();
+        wrapper.replace_context(s.context);
+        assert!(wrapper.snapshot().is_none());
+    }
 }

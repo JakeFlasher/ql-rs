@@ -94,6 +94,69 @@ impl CapitalQuoteSnapshotV15 {
             quote_hessians,
             spec_key,
         } = input;
+        report
+            .validate()
+            .map_err(|_| "invalid capital source report")?;
+        if report.winning_rank.is_none()
+            || !finite_nonnegative(report.frtb_drc_capital)
+            || !finite_nonnegative(report.frtb_rrao_capital)
+            || (report.required_capital == 0.0 && report.kva_charge != 0.0)
+            || report
+                .scalar_leaf_capital
+                .is_none_or(|x| !near(x, report.required_capital))
+            || report
+                .objective_total
+                .is_none_or(|objective| !report.interval_proof.contains(objective))
+            || report.per_csa_capital.len() != report.netting_sets.len()
+            || report
+                .per_csa_capital
+                .iter()
+                .zip(&report.netting_sets)
+                .any(|(capital, set)| {
+                    !near(*capital, set.ccr_rwa * report.capital_ratio_requirement)
+                })
+            || !near(report.cva_rwa, report.ba_cva_capital * 12.5)
+            || !near(
+                report.market_rwa,
+                (report.frtb_drc_capital + report.frtb_rrao_capital) * 12.5,
+            )
+            || !near(
+                report.leverage_exposure,
+                report.total_ead + report.frtb_drc_capital + report.frtb_rrao_capital,
+            )
+            || report.netting_sets.iter().any(|set| {
+                !set.net_mtm_v.all_lanes_finite() || !set.net_collateral_c.all_lanes_finite()
+            })
+        {
+            return Err("invalid capital source objective or totals");
+        }
+        let bases: Vec<f64> = report
+            .netting_sets
+            .iter()
+            .enumerate()
+            .map(|(i, set)| {
+                set.ccr_rwa
+                    + 12.5 * (report.per_csa_cva_capital[i] + report.per_csa_frtb_capital[i])
+            })
+            .collect();
+        if bases.iter().any(|x| !finite_nonnegative(*x)) {
+            return Err("invalid KVA attribution base");
+        }
+        let maximum = bases.iter().copied().fold(0.0, f64::max);
+        let mut kva = vec![0.0; bases.len()];
+        if maximum > 0.0 {
+            let scaled: Vec<_> = bases.iter().map(|x| x / maximum).collect();
+            let sum: f64 = scaled.iter().sum();
+            let residual = scaled.iter().position(|x| *x == 1.0).unwrap();
+            let mut remaining = report.kva_charge;
+            for (i, weight) in scaled.into_iter().enumerate() {
+                if i != residual {
+                    kva[i] = (report.kva_charge * (weight / sum)).min(remaining);
+                    remaining -= kva[i];
+                }
+            }
+            kva[residual] = remaining;
+        }
         let netting_sets = report
             .netting_sets
             .iter()
@@ -106,13 +169,9 @@ impl CapitalQuoteSnapshotV15 {
                 pfe: set.pfe.val(),
                 ead: set.ead.val(),
                 ccr_rwa: set.ccr_rwa.val(),
-                cva: report.per_csa_cva_capital.get(idx).copied().unwrap_or(0.0),
-                frtb: report.per_csa_frtb_capital.get(idx).copied().unwrap_or(0.0),
-                kva: if report.ccr_rwa > 0.0 {
-                    report.kva_charge * (set.ccr_rwa.val() / report.ccr_rwa)
-                } else {
-                    0.0
-                },
+                cva: report.per_csa_cva_capital[idx],
+                frtb: report.per_csa_frtb_capital[idx],
+                kva: kva[idx],
             })
             .collect();
         let snapshot = Self {
@@ -189,6 +248,33 @@ impl CapitalQuoteSnapshotV15 {
         {
             return Err("invalid capital quote snapshot fields");
         }
+        for matrix in &self.quote_hessians {
+            for (i, row) in matrix.iter().enumerate() {
+                for (j, &value) in row.iter().enumerate() {
+                    if !near(value, matrix[j][i]) {
+                        return Err("nonsymmetric quote Hessian");
+                    }
+                }
+            }
+        }
+        if !near(self.alpha, self.profile.alpha())
+            || !near(self.cva_rwa, 12.5 * (self.k_ba_cva + self.k_sa_cva))
+            || !near(self.total_rwa, self.k_ccr + self.cva_rwa + self.market_rwa)
+            || !near(
+                self.netting_sets.iter().map(|s| s.replacement_cost).sum(),
+                self.total_rc,
+            )
+            || !near(
+                self.netting_sets.iter().map(|s| s.pfe).sum(),
+                self.total_pfe,
+            )
+            || !near(
+                self.netting_sets.iter().map(|s| s.ccr_rwa).sum(),
+                self.k_ccr,
+            )
+        {
+            return Err("invalid capital total identity");
+        }
         let set_ead = self.netting_sets.iter().map(|set| set.ead).sum::<f64>();
         if !near(set_ead, self.total_ead)
             || !near(
@@ -205,14 +291,18 @@ impl CapitalQuoteSnapshotV15 {
                 return Err("invalid capital total identity");
             }
         }
-        if !self.netting_sets.is_empty() && self.k_ccr > 0.0 {
+        if !self.netting_sets.is_empty() {
             let set_kva: f64 = self.netting_sets.iter().map(|set| set.kva).sum();
             if !near(set_kva, self.kva) {
                 return Err("invalid capital total identity");
             }
         }
-        for set in &self.netting_sets {
+        for (i, set) in self.netting_sets.iter().enumerate() {
             if set.netting_set_id.trim().is_empty()
+                || self.netting_sets[..i]
+                    .iter()
+                    .any(|other| other.netting_set_id == set.netting_set_id)
+                || !near(set.pfe, set.multiplier * set.addon_aggregate)
                 || !finite_nonnegative(set.replacement_cost)
                 || !finite_nonnegative(set.addon_aggregate)
                 || !finite_nonnegative(set.multiplier)

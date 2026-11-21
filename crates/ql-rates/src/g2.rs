@@ -5,42 +5,231 @@ use ql_curves::YieldTermStructure;
 use ql_math::brent_solve;
 
 #[inline]
-fn recip<T: Real>(x: T) -> T {
-    T::one() / x
+fn g2_quotient_primal(a: f64, b: f64) -> f64 {
+    if b.is_normal() && (1.0 / b).is_normal() {
+        let p = a * (1.0 / b);
+        if a == 0.0 || p.is_normal() {
+            return p;
+        }
+    }
+    a / b
 }
 
-// Keep the same reciprocal/multiply primal order across AD backends, without
-// introducing reciprocal overflow or underflow at extreme denominators.
+// Match reciprocal/multiply primals without forming reciprocal derivative lanes.
 #[inline]
 fn quotient<T: Real>(numerator: T, denominator: T) -> T {
-    if denominator.val().is_normal() && (1.0 / denominator.val()).is_normal() {
-        numerator * recip(denominator)
+    let target = g2_quotient_primal(numerator.val(), denominator.val());
+    let q = numerator / denominator;
+    if q.val().to_bits() == target.to_bits() || !target.is_finite() || !q.val().is_finite() {
+        q
     } else {
-        numerator / denominator
+        q + (target - q.val())
+    }
+}
+
+// Compile-time Maclaurin coefficients; no factorial work in the hot paths.
+const INV_FACTORIAL: [f64; 27] = {
+    let mut c = [1.0; 27];
+    let mut n = 2;
+    while n < c.len() {
+        c[n] = c[n - 1] / n as f64;
+        n += 1;
+    }
+    c
+};
+const DECAY_RATIO_COEFFS: [f64; 25] = {
+    let mut c = [1.0; 25];
+    let mut n = 1;
+    while n < c.len() {
+        c[n] = -c[n - 1] / (n + 1) as f64;
+        n += 1;
+    }
+    c
+};
+
+fn lift_series<T: Real>(x: T, value: f64, coefficients: &[f64]) -> T {
+    let second_order = T::needs_second_order();
+    if !second_order && !x.has_nonzero_derivative_lanes() {
+        return T::from_f64(value);
+    }
+    let (mut first, mut second) = (0.0, 0.0);
+    for n in (1..coefficients.len()).rev() {
+        first = first * x.val() + n as f64 * coefficients[n];
+        if second_order && n >= 2 {
+            second = second * x.val() + (n * (n - 1)) as f64 * coefficients[n];
+        }
+    }
+    if !second_order {
+        T::from_f64(value) + (x - x.val()) * first
+    } else {
+        T::lift_jet2(
+            &[x],
+            value,
+            &ql_ad::Jet2Term {
+                grad: [ql_ad::ScaledJetCoeff::from_f64(first)],
+                hess: [[ql_ad::ScaledJetCoeff::from_f64(second)]],
+            },
+        )
+    }
+}
+
+fn lift_kernel2<T: Real>(
+    x: T,
+    y: T,
+    scalar: fn(f64, f64) -> f64,
+    first: fn(ql_ad::Dual<2>, ql_ad::Dual<2>) -> ql_ad::Dual<2>,
+    second: fn(ql_ad::Dual2<2>, ql_ad::Dual2<2>) -> ql_ad::Dual2<2>,
+) -> T {
+    let (x0, y0) = (x.val(), y.val());
+    let value = scalar(x0, y0);
+    if !T::needs_second_order() {
+        if !x.has_nonzero_derivative_lanes() && !y.has_nonzero_derivative_lanes() {
+            return T::from_f64(value);
+        }
+        let jet = first(ql_ad::Dual::variable(x0, 0), ql_ad::Dual::variable(y0, 1));
+        T::from_f64(value) + (x - x0) * jet.d[0] + (y - y0) * jet.d[1]
+    } else {
+        let jet = second(ql_ad::Dual2::variable(x0, 0), ql_ad::Dual2::variable(y0, 1));
+        T::lift_jet2(
+            &[x, y],
+            value,
+            &ql_ad::Jet2Term {
+                grad: jet.d1.map(ql_ad::ScaledJetCoeff::from_f64),
+                hess: jet.d2.map(|row| row.map(ql_ad::ScaledJetCoeff::from_f64)),
+            },
+        )
+    }
+}
+
+// Carry the rounding residual through (a * (hi + lo) + b) / c. The
+// downward recurrence otherwise accumulates more than a few ulps at x=32.
+fn moment_step(a: f64, hi: f64, lo: f64, b: f64, c: f64) -> (f64, f64) {
+    let product = a * hi;
+    let sum = product + b;
+    let z = sum - product;
+    let error = (product - (sum - z)) + (b - z);
+    let tail = a.mul_add(hi, -product) + a * lo + error;
+    let q = sum / c;
+    let r = ((-q).mul_add(c, sum) + tail) / c;
+    let value = q + r;
+    (value, (q - value) + r)
+}
+
+// M_m(x) = integral_0^1 w^m exp(-x*w) dw, |x| <= 32. Two extra
+// moments give exact local derivatives M'_m = -M_(m+1), M''_m = M_(m+2).
+fn exponential_moment_values(x: f64) -> [f64; 28] {
+    let ex = (-x).exp();
+    let mut moments = [0.0; 28];
+    let split = if x < 0.0 { (-x) as usize } else { 0 }.min(27);
+    if x < 0.0 {
+        moments[0] = -(-x).exp_m1() / x;
+        let mut lo = 0.0;
+        for m in 1..=split {
+            (moments[m], lo) = moment_step(m as f64, moments[m - 1], lo, -ex, x);
+        }
+        if split == 27 {
+            return moments;
+        }
+    }
+    // Expansion about w=1. Its 96-term relative tail at |x|=32 is <1e-33;
+    // for negative x the upward/downward split keeps each recurrence stable.
+    let (mut top, mut lo) = (1.0, 0.0);
+    for k in (1..=96).rev() {
+        let d = (28 + k) as f64;
+        (top, lo) = moment_step(x, top, lo, d, d);
+    }
+    (moments[27], lo) = moment_step(ex, top, lo, 0.0, 28.0);
+    let stop = if x < 0.0 { split + 1 } else { 0 };
+    for m in (stop + 1..=27).rev() {
+        (moments[m - 1], lo) = moment_step(x, moments[m], lo, ex, m as f64);
+    }
+    moments
+}
+
+fn local_moment_jets<T: Real>(x: T) -> [T; 26] {
+    let moments = exponential_moment_values(x.val());
+    if !T::needs_second_order() {
+        if !x.has_nonzero_derivative_lanes() {
+            return std::array::from_fn(|m| T::from_f64(moments[m]));
+        }
+        let dx = x - x.val();
+        std::array::from_fn(|m| T::from_f64(moments[m]) - dx * moments[m + 1])
+    } else {
+        std::array::from_fn(|m| {
+            T::lift_jet2(
+                &[x],
+                moments[m],
+                &ql_ad::Jet2Term {
+                    grad: [ql_ad::ScaledJetCoeff::from_f64(-moments[m + 1])],
+                    hess: [[ql_ad::ScaledJetCoeff::from_f64(moments[m + 2])]],
+                },
+            )
+        })
+    }
+}
+
+// E(-x) = integral_0^1 exp(-x u) du, including both jets at zero.
+pub(crate) fn decay_ratio<T: Real>(x: T) -> T {
+    if x.val().abs() <= 0.5 {
+        // Retain the original scalar division/Horner order for the primal.
+        let mut p = 1.0;
+        for n in (2..=25).rev() {
+            p = 1.0 - x.val() * p / n as f64;
+        }
+        lift_series(x, p, &DECAY_RATIO_COEFFS)
+    } else {
+        -(-x).exp_m1() / x
+    }
+}
+const DECAY_SQUARE_COEFFS: [f64; 37] = {
+    let mut c = [0.0; 37];
+    c[0] = 1.0 / 3.0;
+    let (mut pow2, mut factorial, mut sign) = (4.0, 6.0, -1.0);
+    let mut n = 1;
+    while n < c.len() {
+        pow2 *= 2.0;
+        factorial *= (n + 3) as f64;
+        c[n] = sign * ((pow2 - 2.0) / factorial);
+        sign = -sign;
+        n += 1;
+    }
+    c
+};
+pub(crate) fn integrated_decay_square<T: Real>(x: T) -> T {
+    if x.val().abs() <= 1.0 {
+        // Preserve the original power-sum primal, including coefficient rounding.
+        let (mut power, mut sum) = (1.0, DECAY_SQUARE_COEFFS[0]);
+        for &coefficient in &DECAY_SQUARE_COEFFS[1..] {
+            power *= x.val();
+            sum += power * coefficient;
+        }
+        lift_series(x, sum, &DECAY_SQUARE_COEFFS)
+    } else {
+        ((T::one() + (-x).exp_m1() * 2.0 / x - (-x * 2.0).exp_m1() / (x * 2.0)) / x) / x
     }
 }
 
 const Z_GH9: [f64; 9] = [
-    -4.51274586339978,
+    -4.512745863399783,
     -3.20542900285647,
-    -2.07684798313409,
-    -1.02325566378913,
+    -2.07684797867783,
+    -1.0232556637891326,
     0.0,
-    1.02325566378913,
-    2.07684798313409,
+    1.0232556637891326,
+    2.07684797867783,
     3.20542900285647,
-    4.51274586339978,
+    4.512745863399783,
 ];
 const W_GH9: [f64; 9] = [
-    0.00002234584404,
-    0.00278914132131,
-    0.04991640676364,
-    0.24409745015871,
-    0.40634931182460,
-    0.24409745015871,
-    0.04991640676364,
-    0.00278914132131,
-    0.00002234584404,
+    2.2345844007746583e-05,
+    0.002789141321231769,
+    0.04991640676521787,
+    0.24409750289493945,
+    0.40634920634920635,
+    0.24409750289493945,
+    0.04991640676521787,
+    0.002789141321231769,
+    2.2345844007746583e-05,
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -106,8 +295,8 @@ pub fn try_price_brigo_mercurio_g2_twist_and_swaption<T: Real>(
     {
         return Err("invalid G2 swaption inputs");
     }
-    let a = s.a.abs().max_val(T::from_f64(1e-6));
-    let b = s.b.abs().max_val(T::from_f64(1e-6));
+    let a = s.a;
+    let b = s.b;
     let sig = s.sigma.abs().max_val(T::from_f64(1e-8));
     let eta = s.eta.abs().max_val(T::from_f64(1e-8));
     let rho = s
@@ -116,51 +305,29 @@ pub fn try_price_brigo_mercurio_g2_twist_and_swaption<T: Real>(
         .min_val(T::from_f64(0.999));
     let t0 = s.option_expiry.max_val(T::from_f64(1e-6));
     let b_fn = |k: T, dt: T| G2PlusPlus::<T>::phi1(k * dt) * dt;
-    let sig_sq_over_a_sq = quotient(sig * sig, a * a);
-    let eta_sq_over_b_sq = quotient(eta * eta, b * b);
-    let two_rho_sig_eta_over_ab = quotient(T::from_f64(2.0) * rho * sig * eta, a * b);
-    let a_plus_b = a + b;
-    let v_fn = |u: T| -> T {
-        let e_au = (-a * u).exp();
-        let e_bu = (-b * u).exp();
-        let e_2au = e_au * e_au;
-        let e_2bu = e_bu * e_bu;
-        let e_abu = e_au * e_bu;
-        let t1 = sig_sq_over_a_sq
-            * (u + T::from_f64(2.0) * recip(a) * e_au
-                - recip(T::from_f64(2.0) * a) * e_2au
-                - T::from_f64(1.5) * recip(a));
-        let t2 = eta_sq_over_b_sq
-            * (u + T::from_f64(2.0) * recip(b) * e_bu
-                - recip(T::from_f64(2.0) * b) * e_2bu
-                - T::from_f64(1.5) * recip(b));
-        let t3 = two_rho_sig_eta_over_ab
-            * (u + quotient(e_au - T::one(), a) + quotient(e_bu - T::one(), b)
-                - quotient(e_abu - T::one(), a_plus_b));
-        t1 + t2 + t3
+    let v_fn = |u: T| {
+        let product =
+            |x: T, y: T| G2PlusPlus::<T>::integrated_b_product(x * u, y * u, 1.0) * u * u * u;
+        sig * sig * product(a, a)
+            + eta * eta * product(b, b)
+            + rho * sig * eta * product(a, b) * 2.0
     };
-    let one_minus_e2a = T::one() - (-T::from_f64(2.0) * a * t0).exp();
-    let one_minus_e2b = T::one() - (-T::from_f64(2.0) * b * t0).exp();
-    let one_minus_eab = T::one() - (-(a + b) * t0).exp();
-    let sx = quotient(sig * sig * one_minus_e2a, T::from_f64(2.0) * a)
+    let sx = (sig * sig * b_fn(a * 2.0, t0))
         .max_val(T::from_f64(1e-16))
         .sqrt();
-    let sy = quotient(eta * eta * one_minus_e2b, T::from_f64(2.0) * b)
+    let sy = (eta * eta * b_fn(b * 2.0, t0))
         .max_val(T::from_f64(1e-16))
         .sqrt();
-    let cxy = quotient(rho * sig * eta * one_minus_eab, a + b);
+    let cxy = rho * sig * eta * b_fn(a + b, t0);
     let rxy = quotient(cxy, (sx * sy).max_val(T::from_f64(1e-16)))
         .max_val(T::from_f64(-0.999))
         .min_val(T::from_f64(0.999));
     let s1mr2 = (T::one() - rxy * rxy).max_val(T::from_f64(1e-12)).sqrt();
-    let mux = -(quotient(sig * sig, a * a) + quotient(rho * sig * eta, a * b))
-        * (T::one() - (-a * t0).exp())
-        + quotient(sig * sig, T::from_f64(2.0) * a * a) * one_minus_e2a
-        + quotient(rho * sig * eta, b * (a + b)) * one_minus_eab;
-    let muy = -(quotient(eta * eta, b * b) + quotient(rho * sig * eta, a * b))
-        * (T::one() - (-b * t0).exp())
-        + quotient(eta * eta, T::from_f64(2.0) * b * b) * one_minus_e2b
-        + quotient(rho * sig * eta, a * (a + b)) * one_minus_eab;
+    let ba = b_fn(a, t0);
+    let bb = b_fn(b, t0);
+    let difference = |x: T, y: T| G2PlusPlus::<T>::b_difference(x * t0, y * t0, 1.0) * t0 * t0;
+    let mux = -(sig * sig * ba * ba * 0.5 + rho * sig * eta * difference(a, b));
+    let muy = -(eta * eta * bb * bb * 0.5 + rho * sig * eta * difference(b, a));
     let p0_t0 = (-s.flat_zero_rate * t0).exp();
     let n = s.swap_payment_times.len();
     let mut c_vec = Vec::with_capacity(n);
@@ -295,9 +462,10 @@ pub fn try_price_brigo_mercurio_g2_twist_and_swaption<T: Real>(
     let tl = quotient(b_fn(a, t_last), t_last_safe);
     let us = quotient(b_fn(b, t_first), t_first_safe);
     let ul = quotient(b_fn(b, t_last), t_last_safe);
-    let vs = ts * ts * sx * sx + us * us * sy * sy + T::from_f64(2.0) * ts * us * cxy;
-    let vl = tl * tl * sx * sx + ul * ul * sy * sy + T::from_f64(2.0) * tl * ul * cxy;
-    let cv = ts * tl * sx * sx + us * ul * sy * sy + (ts * ul + tl * us) * cxy;
+    let (xs, xl, ys, yl) = (ts * sx, tl * sx, us * sy, ul * sy);
+    let vs = xs * xs + ys * ys + T::from_f64(2.0) * ts * us * cxy;
+    let vl = xl * xl + yl * yl + T::from_f64(2.0) * tl * ul * cxy;
+    let cv = xs * xl + ys * yl + (ts * ul + tl * us) * cxy;
     let ycorr = quotient(cv, (vs.sqrt() * vl.sqrt()).max_val(T::from_f64(1e-12)));
     let parity_error = (payer - receiver - underlying).abs();
     if [
@@ -344,14 +512,20 @@ pub struct G2PlusPlus<T: Real> {
 impl<T: Real> G2PlusPlus<T> {
     fn phi1(z: T) -> T {
         if z.val().abs() <= 1.0 {
-            let mut sum = T::one();
-            // The overlap beyond 0.1 avoids cancellation in second jets.
+            let mut sum = 1.0;
             for k in (1..=24).rev() {
-                sum = T::one() - z * sum * (1.0 / (k + 1) as f64);
+                sum = 1.0 - z.val() * sum * (1.0 / (k + 1) as f64);
             }
-            sum
+            lift_series(z, sum, &DECAY_RATIO_COEFFS)
         } else {
-            quotient(T::one() - (-z).exp(), z)
+            let neg_exp = |w: T| {
+                if w.val() > 1500.0 {
+                    T::zero()
+                } else {
+                    (-w).exp()
+                }
+            };
+            quotient(T::one() - neg_exp(z), z)
         }
     }
 
@@ -359,65 +533,71 @@ impl<T: Real> G2PlusPlus<T> {
         Self::phi1(z * tau) * tau
     }
 
-    // M_m(v) = integral_0^1 w^m exp(-v*w) dw.
-    fn exponential_moment(m: usize, v: T) -> T {
-        let ev = (-v).exp();
-        if v.val().abs() > 32.0 {
-            let mut moment = Self::phi1(v);
-            for k in 1..=m {
-                moment = quotient(moment * k as f64 - ev, v);
-            }
-            moment
-        } else if v.val() > 0.0 {
-            // Expand about w = 1, so every term is positive. Upward
-            // recurrence would amplify roundoff when m is larger than v.
-            let mut sum = T::one();
-            for k in (1..=128).rev() {
-                sum = T::one() + v * sum * (1.0 / (m + k + 1) as f64);
-            }
-            ev * sum * (1.0 / (m + 1) as f64)
-        } else {
-            let mut sum = T::zero();
-            for k in (0..=128).rev() {
-                sum = T::from_f64(1.0 / (m + k + 1) as f64) - v * sum * (1.0 / (k + 1) as f64);
-            }
-            sum
+    fn exponential_moments(x: T) -> [T; 26] {
+        if x.val().abs() <= 32.0 {
+            return local_moment_jets(x);
         }
+        let neg_exp = |w: T| {
+            if w.val() > 1500.0 {
+                T::zero()
+            } else {
+                (-w).exp()
+            }
+        };
+        let ex = neg_exp(x);
+        let mut moments = [T::zero(); 26];
+        moments[0] = Self::phi1(x);
+        for m in 1..moments.len() {
+            moments[m] = quotient(moments[m - 1] * m as f64 - ex, x);
+        }
+        moments
     }
 
     pub(crate) fn integrated_b_product(x: T, y: T, t: f64) -> T {
-        let u = x * t;
-        let v = y * t;
-        let mut inv_fact = [1.0; 18];
-        for k in 2..18 {
-            inv_fact[k] = inv_fact[k - 1] / k as f64;
-        }
-        let small_u = u.val().abs() <= 0.1;
-        let small_v = v.val().abs() <= 0.1;
-        let integral = if small_u && small_v {
-            // Total degree 16, including both mean-reversion jets at zero.
+        let (u, v) = (x * t, y * t);
+        let integral = if u.val().abs().min(v.val().abs()) <= 1.0
+            && u.val().abs().max(v.val().abs()) <= 32.0
+        {
+            lift_kernel2(
+                u,
+                v,
+                G2PlusPlus::<f64>::b_product_kernel,
+                G2PlusPlus::<ql_ad::Dual<2>>::b_product_kernel,
+                G2PlusPlus::<ql_ad::Dual2<2>>::b_product_kernel,
+            )
+        } else {
+            // Keep wide-seeded quotients in T outside the bounded local kernel.
+            Self::b_product_kernel(u, v)
+        };
+        integral * (t * t * t)
+    }
+
+    fn b_product_kernel(u: T, v: T) -> T {
+        if u.val().abs() <= 0.1 && v.val().abs() <= 0.1 {
             let mut sum = T::zero();
             for p in (0..=16).rev() {
                 let mut row = T::zero();
                 for q in (0..=16 - p).rev() {
-                    row = -v * row + inv_fact[q + 1] / (p + q + 3) as f64;
+                    row = -v * row + INV_FACTORIAL[q + 1] / (p + q + 3) as f64;
                 }
-                sum = -u * sum + row * inv_fact[p + 1];
+                sum = -u * sum + row * INV_FACTORIAL[p + 1];
             }
             sum
         } else if u.val().abs().min(v.val().abs()) <= 1.0 {
-            // Extend the one-small series into the overlap: the closed
-            // divided difference still loses Hessian digits just above 0.1.
+            // The overlap avoids cancellation in the divided-difference Hessian.
             let (u, v) = if u.val().abs() <= v.val().abs() {
                 (u, v)
             } else {
                 (v, u)
             };
+            let moments = if v.val().abs() > 1.5 {
+                Self::exponential_moments(v)
+            } else {
+                [T::zero(); 26]
+            };
             let mut sum = T::zero();
             for p in (0..=16).rev() {
                 let coefficient = if v.val().abs() <= 1.5 {
-                    // (1/(p+2) - M_(p+1)(v))/v without subtracting
-                    // nearly equal moments.
                     let mut row = T::zero();
                     for q in (0..=24).rev() {
                         row = T::from_f64(1.0 / (p + q + 3) as f64)
@@ -425,21 +605,77 @@ impl<T: Real> G2PlusPlus<T> {
                     }
                     row
                 } else {
-                    quotient(
-                        T::from_f64(1.0 / (p + 2) as f64) - Self::exponential_moment(p + 1, v),
-                        v,
-                    )
+                    quotient(T::from_f64(1.0 / (p + 2) as f64) - moments[p + 1], v)
                 };
-                sum = -u * sum + coefficient * inv_fact[p + 1];
+                sum = -u * sum + coefficient * INV_FACTORIAL[p + 1];
             }
             sum
         } else {
             quotient(
-                T::one() - Self::phi1(u) - Self::phi1(v) + Self::phi1(u + v),
-                u * v,
+                quotient(
+                    T::one() - Self::phi1(u) - Self::phi1(v) + Self::phi1(u + v),
+                    u,
+                ),
+                v,
             )
-        };
-        integral * (t * t * t)
+        }
+    }
+
+    pub(crate) fn b_difference(z: T, other: T, t: f64) -> T {
+        let (x, y) = (z * t, other * t);
+        if x.val().abs() <= 32.0 && y.val().abs() <= 0.5 {
+            lift_kernel2(
+                x,
+                y,
+                G2PlusPlus::<f64>::b_difference_kernel,
+                G2PlusPlus::<ql_ad::Dual<2>>::b_difference_kernel,
+                G2PlusPlus::<ql_ad::Dual2<2>>::b_difference_kernel,
+            ) * (t * t)
+        } else if (x.val() > 8.0 && x.val() + y.val() > 4.0)
+            || (x.val().abs() > 32.0 && y.val().abs() <= 0.5)
+        {
+            // Avoid divided-difference cancellation and underflowed moment coefficients.
+            let one_minus_ex = if x.val() > 1500.0 {
+                T::one()
+            } else {
+                -(-x).exp_m1()
+            };
+            let tail = if y.val() >= -0.5 {
+                let x_ex = if x.val() > 1500.0 {
+                    T::zero()
+                } else {
+                    x * (-x).exp()
+                };
+                x_ex * Self::phi1(y)
+            } else if x.val() > 1500.0 && (x + y).val() > 1500.0 {
+                T::zero()
+            } else {
+                // Combine the exponentials before the negative-y decay ratio can overflow.
+                let ex = if x.val() > 1500.0 {
+                    T::zero()
+                } else {
+                    (-x).exp()
+                };
+                let exy = if (x + y).val() > 1500.0 {
+                    T::zero()
+                } else {
+                    (-(x + y)).exp()
+                };
+                quotient(x * (ex - exy), y)
+            };
+            quotient(quotient(one_minus_ex - tail, x), x + y) * (t * t)
+        } else {
+            quotient(Self::b_fn(z, t) - Self::b_fn(z + other, t), other)
+        }
+    }
+
+    fn b_difference_kernel(x: T, y: T) -> T {
+        let moments = Self::exponential_moments(x);
+        let mut sum = T::zero();
+        for n in (0..=24).rev() {
+            sum = -y * sum + moments[n + 1] * INV_FACTORIAL[n + 1];
+        }
+        sum
     }
 
     pub fn v_fn(&self, t: f64) -> T {
@@ -562,20 +798,7 @@ impl<T: Real> G2PlusPlus<T> {
             T::zero()
         };
         let txy = (T::one() - rhoxy * rhoxy).sqrt();
-        let bdiff = |z: T, other: T| {
-            if other.val().abs() * t_exp < 1e-5 {
-                let tt = T::from_f64(t_exp);
-                tt * tt * 0.5 - (z * 2.0 + other) * tt * tt * tt * (1.0 / 6.0)
-                    + (z * z * 3.0 + z * other * 3.0 + other * other)
-                        * tt
-                        * tt
-                        * tt
-                        * tt
-                        * (1.0 / 24.0)
-            } else {
-                quotient(Self::b_fn(z, t_exp) - Self::b_fn(z + other, t_exp), other)
-            }
-        };
+        let bdiff = |z: T, other: T| crate::G2PlusPlus::b_difference(z, other, t_exp);
         let ba_exp = Self::b_fn(self.a, t_exp);
         let bb_exp = Self::b_fn(self.b, t_exp);
         let mux = -(self.sigma * self.sigma * ba_exp * ba_exp * 0.5
@@ -1182,8 +1405,8 @@ pub fn evaluate_hunt_kennedy_markov_functional_range_accrual<T: Real>(
         for k in 0..9 {
             let l = rates[k] * f_over_norm;
             conserved += T::from_f64(W_GH9[k]) * l;
-            let in_low = recip(T::one() + (-(l - s.range_lower) * T::from_f64(80.0)).exp());
-            let in_high = recip(T::one() + ((l - s.range_upper) * T::from_f64(80.0)).exp());
+            let in_low = T::one() / (T::one() + (-(l - s.range_lower) * T::from_f64(80.0)).exp());
+            let in_high = T::one() / (T::one() + ((l - s.range_upper) * T::from_f64(80.0)).exp());
             let frac_k = in_low * in_high;
             fracs[k] = frac_k;
             p += T::from_f64(W_GH9[k]) * frac_k;
@@ -1240,14 +1463,27 @@ mod tests {
     use ql_ad::{Dual, Dual2, Real, TapeVar};
 
     fn check_extreme_quotient<T: Real>(numerator: f64, denominator: f64) {
+        let expected = numerator / denominator;
         let numerator = T::from_f64(numerator);
         let denominator = T::from_f64(denominator);
-        let expected = (numerator / denominator).val();
+        let expected = if expected == 0.0 {
+            // Preserve the backend's signed-zero division convention.
+            (numerator / denominator).val()
+        } else {
+            expected
+        };
         let actual = quotient(numerator, denominator).val();
         if expected.is_nan() {
             assert!(actual.is_nan());
         } else {
-            assert_eq!(actual.to_bits(), expected.to_bits());
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "{}: {:e} / {:e}",
+                std::any::type_name::<T>(),
+                numerator.val(),
+                denominator.val()
+            );
         }
     }
 
@@ -1271,6 +1507,534 @@ mod tests {
             check_extreme_quotient::<Dual<1>>(numerator, denominator);
             check_extreme_quotient::<Dual2<1>>(numerator, denominator);
             check_extreme_quotient::<TapeVar>(numerator, denominator);
+        }
+    }
+}
+
+#[cfg(test)]
+mod scalar_jet_tests {
+    use super::*;
+    use ql_ad::{Dual, Dual2, TapeScope, TapeVar};
+
+    fn close(actual: f64, expected: f64) {
+        assert!(
+            actual.is_finite() && (actual - expected).abs() <= 5e-13 * expected.abs().max(1e-300),
+            "{actual:e} != {expected:e}"
+        );
+    }
+
+    fn close_jet(actual: Dual2<2>, expected: Dual2<2>, relative: f64, absolute: f64) {
+        let lanes = |jet: Dual2<2>| {
+            std::iter::once(jet.val)
+                .chain(jet.d1)
+                .chain(jet.d2.into_iter().flatten())
+        };
+        for (actual, expected) in lanes(actual).zip(lanes(expected)) {
+            assert!(
+                actual.is_finite()
+                    && (actual == expected
+                        || (actual - expected).abs() < absolute + relative * expected.abs()),
+                "{actual:e} != {expected:e} (relative {relative:e}, absolute {absolute:e})"
+            );
+        }
+    }
+
+    fn recorded_difference_jet(x: f64, y: f64, scale: f64) -> Dual2<2> {
+        let _guard = TapeScope::guard_with_hessian();
+        let inputs = TapeScope::with_active(|t| [t.input(0.0), t.input(0.0)]);
+        let output = kernel(inputs[0] * scale + x, inputs[1] * scale + y, 1);
+        let (val, d1, d2) = TapeScope::with_active(|t| t.value_grad_and_hessian(&output, &inputs));
+        Dual2 {
+            val,
+            d1: [d1[0], d1[1]],
+            d2: [[d2[0][0], d2[0][1]], [d2[1][0], d2[1][1]]],
+        }
+    }
+
+    #[test]
+    fn local_series_preserve_legacy_primals_and_curved_seeds() {
+        for k in -1000..=1000 {
+            let x = k as f64 / 2000.0;
+            let mut ratio = 1.0;
+            for n in (2..=25).rev() {
+                ratio = 1.0 - x * ratio / n as f64;
+            }
+            assert_eq!(decay_ratio(x).to_bits(), ratio.to_bits());
+            let mut phi = 1.0;
+            for n in (2..=25).rev() {
+                phi = 1.0 - (2.0 * x) * phi * (1.0 / n as f64);
+            }
+            assert_eq!(G2PlusPlus::b_fn(2.0 * x, 1.0).to_bits(), phi.to_bits());
+            let (mut power, mut sum) = (1.0, 1.0 / 3.0);
+            let (mut pow2, mut factorial) = (4.0, 6.0);
+            for n in 1..=36 {
+                power = -power * (2.0 * x);
+                pow2 *= 2.0;
+                factorial *= (n + 3) as f64;
+                sum += power * ((pow2 - 2.0) / factorial);
+            }
+            assert_eq!(integrated_decay_square(2.0 * x).to_bits(), sum.to_bits());
+        }
+        for x in [-0.5, -0.125, 0.0, 0.125, 0.5] {
+            let unit = decay_ratio(Dual2::<1>::variable(x, 0));
+            let first = decay_ratio(Dual::<1>::variable(x, 0));
+            assert_eq!(unit.val.to_bits(), decay_ratio(x).to_bits());
+            assert_eq!(first.val.to_bits(), unit.val.to_bits());
+            close(first.d[0], unit.d1[0]);
+            let curved = decay_ratio(Dual2 {
+                val: x,
+                d1: [0.0],
+                d2: [[1e300]],
+            });
+            close(curved.d2[0][0], unit.d1[0] * 1e300);
+            let scaled = decay_ratio(Dual2 {
+                val: x,
+                d1: [1e150],
+                d2: [[0.0]],
+            });
+            close(scaled.d2[0][0], unit.d2[0][0] * 1e300);
+        }
+    }
+
+    fn kernel<T: Real>(x: T, y: T, kind: usize) -> T {
+        if kind == 0 {
+            G2PlusPlus::integrated_b_product(x, y, 1.0)
+        } else {
+            G2PlusPlus::b_difference(x, y, 1.0)
+        }
+    }
+
+    #[test]
+    fn local_bivariate_jets_match_integrals_and_backend_primals() {
+        for (x, y) in [(8.0_f64, 1.0_f64), (9.0, -5.0), (32.0, 0.25), (40.0, -0.5)] {
+            for neighbors in [
+                [(x.next_down(), y), (x, y), (x.next_up(), y)],
+                [(x, y.next_down()), (x, y), (x, y.next_up())],
+            ] {
+                let second = neighbors
+                    .map(|(x, y)| kernel(Dual2::<2>::variable(x, 0), Dual2::variable(y, 1), 1));
+                let recorded = neighbors.map(|(x, y)| recorded_difference_jet(x, y, 1.0));
+                for i in 0..3 {
+                    close_jet(recorded[i], second[i], 0.0, 1e-14);
+                }
+                for jets in [second, recorded] {
+                    close_jet(jets[0], jets[1], 0.0, 1e-14);
+                    close_jet(jets[2], jets[1], 0.0, 1e-14);
+                    close_jet(jets[0], jets[2], 0.0, 1e-14);
+                }
+            }
+        }
+
+        let check_reference = |actual: f64, expected: f64| {
+            assert!(
+                actual.is_finite() && (actual - expected).abs() < 1e-13 * expected.abs(),
+                "{actual:e} != {expected:e}"
+            );
+        };
+
+        // Independent 200-digit integrals: value, gradient, xx/xy/yy Hessian.
+        for (kind, [x, y], expected) in [
+            (
+                0,
+                [0.0, 0.0],
+                [
+                    0.3333333333333333,
+                    -0.125,
+                    -0.125,
+                    0.06666666666666667,
+                    0.05,
+                    0.06666666666666667,
+                ],
+            ),
+            (
+                0,
+                [0.25, -0.375],
+                [
+                    0.35114327639082904,
+                    -0.12774868224786415,
+                    -0.13877497964212732,
+                    0.06700283268809935,
+                    0.05381494169248341,
+                    0.07624001101980897,
+                ],
+            ),
+            (
+                0,
+                [0.125, 32.0],
+                [
+                    0.014963406336505993,
+                    -0.004893741609078417,
+                    -0.00046571021732913747,
+                    0.002416696640991501,
+                    0.00015284094286029904,
+                    2.8929462590673365e-05,
+                ],
+            ),
+            (
+                0,
+                [0.125, -32.0],
+                [
+                    70352496779.12737,
+                    -33420874142.669083,
+                    -66022444361.53072,
+                    21405555071.779434,
+                    31394845559.06741,
+                    62092038695.07398,
+                ],
+            ),
+            (
+                0,
+                [0.5, 0.5000000000000001],
+                [
+                    0.23297279071636548,
+                    -0.07964588516439457,
+                    -0.07964588516439457,
+                    0.040183327342607926,
+                    0.029103554363269907,
+                    0.040183327342607926,
+                ],
+            ),
+            (
+                1,
+                [0.0, 0.0],
+                [
+                    0.5,
+                    -0.3333333333333333,
+                    -0.16666666666666666,
+                    0.25,
+                    0.125,
+                    0.08333333333333333,
+                ],
+            ),
+            (
+                1,
+                [-32.0, 0.5],
+                [
+                    1894330641102.3872,
+                    -1836641168870.672,
+                    -844341971264.6993,
+                    1782461519745.3303,
+                    819368876057.3031,
+                    523454423374.75616,
+                ],
+            ),
+            (
+                1,
+                [32.0, -0.5],
+                [
+                    0.000992063492062958,
+                    -6.249606323955932e-05,
+                    -3.149407911282732e-05,
+                    5.905628022611631e-06,
+                    2.9838140426504553e-06,
+                    1.999624070459825e-06,
+                ],
+            ),
+            (
+                1,
+                [0.25, -0.375],
+                [
+                    0.48104201818728004,
+                    -0.319206105828863,
+                    -0.16705229352118997,
+                    0.23874665632370348,
+                    0.12532124421900645,
+                    0.08559196098296128,
+                ],
+            ),
+            // Mixed-sign tails must not form an overflowing decay ratio.
+            (
+                1,
+                [720.0, -715.0],
+                [
+                    2.758930373584532e-4,
+                    -5.367966952150183e-5,
+                    -5.32965030529525e-5,
+                    1.9588199062801503e-5,
+                    1.9513130096152727e-5,
+                    1.9439125429601114e-5,
+                ],
+            ),
+            (
+                1,
+                [800.0, -795.0],
+                [
+                    2.4830491899394076e-4,
+                    -4.8278402792728916e-5,
+                    -4.796803497009503e-5,
+                    1.7617061361032329e-5,
+                    1.7556338723871664e-5,
+                    1.7496391972742782e-5,
+                ],
+            ),
+            (
+                1,
+                [1501.0, -1496.0],
+                [
+                    1.3234370861087018e-4,
+                    -2.565671715760399e-5,
+                    -2.5568548804551215e-5,
+                    9.362010091485105e-6,
+                    9.34486027480822e-6,
+                    9.327827934934225e-6,
+                ],
+            ),
+        ] {
+            let expected = Dual2 {
+                val: expected[0],
+                d1: [expected[1], expected[2]],
+                d2: [[expected[3], expected[4]], [expected[4], expected[5]]],
+            };
+            let value = kernel(x, y, kind);
+            let first = kernel(Dual::<2>::variable(x, 0), Dual::variable(y, 1), kind);
+            let second = kernel(Dual2::<2>::variable(x, 0), Dual2::variable(y, 1), kind);
+            let constant = kernel(TapeVar::from_f64(x), TapeVar::from_f64(y), kind);
+            check_reference(value, expected.val);
+            for primal in [first.val, second.val, constant.val] {
+                assert_eq!(primal.to_bits(), value.to_bits());
+                check_reference(primal, expected.val);
+            }
+            close_jet(second, expected, 1e-13, 0.0);
+            for i in 0..2 {
+                check_reference(first.d[i], expected.d1[i]);
+            }
+            for hessian in [false, true] {
+                let _guard = if hessian {
+                    TapeScope::guard_with_hessian()
+                } else {
+                    TapeScope::guard()
+                };
+                let inputs = TapeScope::with_active(|t| [t.input(x), t.input(y)]);
+                let output: TapeVar = kernel(inputs[0], inputs[1], kind);
+                assert_eq!(output.val.to_bits(), value.to_bits());
+                check_reference(output.val, expected.val);
+                let gradient = TapeScope::gradient_from(output);
+                for i in 0..2 {
+                    check_reference(gradient.gradient(inputs[i]), expected.d1[i]);
+                }
+                if hessian {
+                    let (_, _, h) =
+                        TapeScope::with_active(|t| t.value_grad_and_hessian(&output, &inputs));
+                    for (a, b) in h.iter().flatten().zip(expected.d2.iter().flatten()) {
+                        check_reference(*a, *b);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn local_lifts_and_large_argument_quotients_keep_extreme_seed_scale() {
+        for kind in 0..2 {
+            let unit = kernel(
+                Dual2::<2>::variable(0.125, 0),
+                Dual2::variable(0.375, 1),
+                kind,
+            );
+            let curved = kernel(
+                Dual2 {
+                    val: 0.125,
+                    d1: [0.0],
+                    d2: [[1e300]],
+                },
+                Dual2 {
+                    val: 0.375,
+                    d1: [0.0],
+                    d2: [[-2.5e299]],
+                },
+                kind,
+            );
+            close(curved.d2[0][0], (unit.d1[0] - 0.25 * unit.d1[1]) * 1e300);
+            let scaled = kernel(
+                Dual2 {
+                    val: 0.125,
+                    d1: [1e150],
+                    d2: [[0.0]],
+                },
+                Dual2 {
+                    val: 0.375,
+                    d1: [-2.5e149],
+                    d2: [[0.0]],
+                },
+                kind,
+            );
+            close(
+                scaled.d2[0][0],
+                (unit.d2[0][0] - 0.5 * unit.d2[0][1] + 0.0625 * unit.d2[1][1]) * 1e300,
+            );
+            for x in [0.0, 2.0] {
+                let c = if kind == 0 {
+                    if x == 0.0 {
+                        0.5
+                    } else {
+                        (1.0 - decay_ratio(x)) / x
+                    }
+                } else {
+                    decay_ratio(x)
+                };
+                let large = kernel(
+                    Dual2::from_value(x),
+                    Dual2 {
+                        val: 1e150,
+                        d1: [1e300],
+                        d2: [[0.0]],
+                    },
+                    kind,
+                );
+                close(large.val, c * 1e-150);
+                close(large.d1[0], -c);
+                close(large.d2[0][0], 2.0 * c * 1e150);
+            }
+        }
+
+        let c = Dual2::<1>::from_value;
+        let model = G2PlusPlus {
+            a: Dual2 {
+                val: 1e150,
+                d1: [0.0],
+                d2: [[1e300]],
+            },
+            b: c(2.5),
+            sigma: c(0.01),
+            eta: c(0.015),
+            rho: c(-0.5),
+        };
+        let variance = model.v_fn(1.0);
+        assert!(variance.all_lanes_finite());
+        let expected = 3.7970039966973574e-5;
+        assert!((variance.d2[0][0] - expected).abs() <= 1e-13 * expected);
+        assert!(
+            G2PlusPlus {
+                b: Dual2 {
+                    d2: [[1e300]],
+                    ..model.b
+                },
+                ..model
+            }
+            .v_fn(1.0)
+            .all_lanes_finite()
+        );
+        let square = integrated_decay_square(Dual2 {
+            val: 1e150,
+            d1: [1e150],
+            d2: [[1e300]],
+        });
+        close(square.val, 1e-300);
+        close(square.d1[0], -2e-300);
+        close(square.d2[0][0], -2e-150);
+
+        fn twist_correlation<T: Real>(sigma: T, eta: T) -> T {
+            let c = T::from_f64;
+            try_price_brigo_mercurio_g2_twist_and_swaption(&BrigoMercurioG2TwistSwaptionSpec {
+                a: c(0.25),
+                b: c(0.125),
+                sigma,
+                eta,
+                rho: c(-0.5),
+                flat_zero_rate: c(0.03),
+                option_expiry: c(1.0),
+                swap_payment_times: vec![c(2.0), c(3.0)],
+                fixed_strike: c(0.035),
+                notional: c(1.0),
+            })
+            .expect("finite extreme-seed G2 swaption")
+            .yield_twist_correlation
+        }
+
+        let second = twist_correlation(
+            Dual2 {
+                val: 0.01,
+                d1: [1e150, 0.0],
+                d2: [[0.0; 2]; 2],
+            },
+            Dual2 {
+                val: 0.015,
+                d1: [0.0, 1e150],
+                d2: [[0.0; 2]; 2],
+            },
+        );
+        assert!(second.all_lanes_finite());
+        for (actual, expected) in second.d2.iter().flatten().zip([
+            4.187406488252105e299,
+            6.552613654011818e300,
+            6.552613654011818e300,
+            -8.922925160382518e300,
+        ]) {
+            assert!(
+                (actual - expected).abs() <= 1e-12 * expected.abs(),
+                "{actual:e} != {expected:e}"
+            );
+        }
+        let value = twist_correlation(0.01, 0.015);
+        let first = twist_correlation(
+            Dual {
+                val: 0.01,
+                d: [1e150, 0.0],
+            },
+            Dual {
+                val: 0.015,
+                d: [0.0, 1e150],
+            },
+        );
+        let constant = twist_correlation(TapeVar::from_f64(0.01), TapeVar::from_f64(0.015));
+        for primal in [first.val, second.val, constant.val] {
+            assert_eq!(primal.to_bits(), value.to_bits());
+        }
+        for hessian in [false, true] {
+            let _guard = if hessian {
+                TapeScope::guard_with_hessian()
+            } else {
+                TapeScope::guard()
+            };
+            let [sigma, eta] = TapeScope::with_active(|t| [t.input(0.01), t.input(0.015)]);
+            let recorded = twist_correlation(sigma, eta);
+            assert_eq!(recorded.val.to_bits(), value.to_bits());
+        }
+
+        // R6-B: neither the divided difference nor its moments may lose wide seeds.
+        let expected = Dual2 {
+            val: 1e-300,
+            d1: [-2e-300, -1e-300],
+            d2: [[6e-300, 3e-300], [3e-300, 2e-300]],
+        };
+        let recorded = [-1.0, 0.25, 0.5, 0.5_f64.next_up(), 2.5].map(|y| {
+            let x = Dual2::<2> {
+                val: 1e150,
+                d1: [1e150, 0.0],
+                d2: [[0.0; 2]; 2],
+            };
+            let y = Dual2::<2> {
+                val: y,
+                d1: [0.0, 1e150],
+                d2: [[0.0; 2]; 2],
+            };
+            let second = kernel(x, y, 1);
+            close_jet(second, expected, 1e-13, 0.0);
+            let recorded = recorded_difference_jet(x.val, y.val, 1e150);
+
+            let value = kernel(x.val, y.val, 1);
+            let first = kernel(
+                Dual {
+                    val: x.val,
+                    d: x.d1,
+                },
+                Dual {
+                    val: y.val,
+                    d: y.d1,
+                },
+                1,
+            );
+            let constant = kernel(TapeVar::from_f64(x.val), TapeVar::from_f64(y.val), 1);
+            let _guard = TapeScope::guard();
+            let inputs = TapeScope::with_active(|t| [t.input(0.0), t.input(0.0)]);
+            let taped = kernel(inputs[0] * 1e150 + x.val, inputs[1] * 1e150 + y.val, 1);
+            for primal in [first.val, second.val, constant.val, taped.val, recorded.val] {
+                assert_eq!(primal.to_bits(), value.to_bits());
+            }
+            recorded
+        });
+        for jet in recorded {
+            close_jet(jet, expected, 1e-13, 0.0);
         }
     }
 }

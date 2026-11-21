@@ -263,3 +263,38 @@ mod ou_integral_tests {
         println!("OU antiderivative maximum jet residual={residual:e}");
     }
 }
+
+#[test]
+fn w16_mrjd_zero_reversion_compensator_keeps_second_jet() {
+    use ql_ad::{Dual2, Real};
+    use ql_commodities::{HikspoorsJaimungalMrjdSpec, price_hikspoors_jaimungal_mrjd_commodity};
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let k = D::variable(0.0, 0);
+    let s = HikspoorsJaimungalMrjdSpec {
+        x0: c(0.2),
+        y0: c(4.0),
+        j0_spike: c(0.03),
+        seasonal_phi: c(0.0),
+        kappa_x: c(0.0),
+        sigma_x: c(0.1),
+        mu_y_rn: c(0.0),
+        sigma_y: c(0.05),
+        rho_xy: c(0.1),
+        kappa_j_spike: k,
+        jump_intensity: c(0.3),
+        mean_jump_size: c(0.2),
+        option_expiry: c(0.5),
+        futures_maturity: c(1.0),
+        strike: c(65.0),
+        risk_free_rate: c(0.01),
+        is_call: true,
+    };
+    let got = price_hikspoors_jaimungal_mrjd_commodity(&s);
+    // lambda integral A exp(-k u)/(1 + A (1-exp(-k u))) du, A=1/4.
+    let comp = c(0.075) - k * (0.3 * 0.25 * 1.25 / 2.0) + k * k * (0.3 * 0.25 * 1.25 * 1.5 / 6.0);
+    let expected = got.no_spike_futures_price * (s.j0_spike * (-k).exp() + comp).exp();
+    assert!((got.futures_price.val - expected.val).abs() < 2e-13);
+    assert!((got.futures_price.d1[0] - expected.d1[0]).abs() < 2e-13);
+    assert!((got.futures_price.d2[0][0] - expected.d2[0][0]).abs() < 2e-12);
+}

@@ -322,17 +322,15 @@ impl<T: Real> SwaptionSabrCube<T> {
             nu.max_val(T::from_f64(1e-8)),
         )
     }
-    #[allow(clippy::too_many_arguments)]
     fn eval_sabr<U: Real>(
-        forward: U,
-        strike: U,
+        levels: (U, U),
         expiry: f64,
-        alpha: U,
-        beta: f64,
-        rho: U,
-        nu: U,
+        parameters: (U, f64, U, U),
         normal: bool,
     ) -> U {
+        let (forward, strike) = levels;
+        let (alpha, beta, rho, nu) = parameters;
+
         let t = U::from_f64(expiry.max(1e-8));
         let b = U::from_f64(beta);
         if normal {
@@ -344,13 +342,9 @@ impl<T: Real> SwaptionSabrCube<T> {
     pub fn implied_vol(&self, expiry: f64, tenor: f64, forward: T, strike: T) -> T {
         let (a, r, n) = self.interpolate_params(expiry, tenor);
         Self::eval_sabr(
-            forward,
-            strike,
+            (forward, strike),
             expiry,
-            a,
-            self.beta,
-            r,
-            n,
+            (a, self.beta, r, n),
             self.use_normal_vol,
         )
     }
@@ -373,13 +367,17 @@ impl<T: Real> SwaptionSabrCube<T> {
         for _ in 0..8 {
             let ad = Dual2::<1>::variable(ar, 0);
             let v = Self::eval_sabr(
-                Dual2::from_value(forward.val()),
-                Dual2::from_value(forward.val()),
+                (
+                    Dual2::from_value(forward.val()),
+                    Dual2::from_value(forward.val()),
+                ),
                 expiry,
-                ad,
-                beta,
-                Dual2::from_value(rho.val()),
-                Dual2::from_value(nu.val()),
+                (
+                    ad,
+                    beta,
+                    Dual2::from_value(rho.val()),
+                    Dual2::from_value(nu.val()),
+                ),
                 normal,
             );
             if v.d1[0].abs() <= 1e-14 {
@@ -389,13 +387,17 @@ impl<T: Real> SwaptionSabrCube<T> {
         }
         let ad = Dual2::<1>::variable(ar, 0);
         let vad = Self::eval_sabr(
-            Dual2::from_value(forward.val()),
-            Dual2::from_value(forward.val()),
+            (
+                Dual2::from_value(forward.val()),
+                Dual2::from_value(forward.val()),
+            ),
             expiry,
-            ad,
-            beta,
-            Dual2::from_value(rho.val()),
-            Dual2::from_value(nu.val()),
+            (
+                ad,
+                beta,
+                Dual2::from_value(rho.val()),
+                Dual2::from_value(nu.val()),
+            ),
             normal,
         );
         let fx0 = vad.d1[0];
@@ -403,20 +405,16 @@ impl<T: Real> SwaptionSabrCube<T> {
             return T::from_f64(ar);
         }
         let r0 = Self::eval_sabr(
-            forward,
-            forward,
+            (forward, forward),
             expiry,
-            T::from_f64(ar),
-            beta,
-            rho,
-            nu,
+            (T::from_f64(ar), beta, rho, nu),
             normal,
         ) - atm;
         let delta1 = -r0 / fx0;
         let ar_p = ar + delta1.val();
         let a1 = T::from_f64(ar_p) + (delta1 - T::from_f64(delta1.val()));
         // Re-evaluate the full residual to retain all mixed parameter Hessians.
-        let r1 = Self::eval_sabr(forward, forward, expiry, a1, beta, rho, nu, normal) - atm;
+        let r1 = Self::eval_sabr((forward, forward), expiry, (a1, beta, rho, nu), normal) - atm;
         a1 - r1 / fx0
     }
 }
@@ -481,13 +479,17 @@ impl CalibratedSwaptionSabrCube {
         let (j0, j1, ws) = SwaptionSabrCube::<f64>::bracket(&self.cube.swap_tenors, tenor);
         let (aa, rr, nn) = self.cube.interpolate_params(expiry, tenor);
         let d = SwaptionSabrCube::<ql_ad::Dual<3>>::eval_sabr(
-            ql_ad::Dual::<3>::from_value(forward),
-            ql_ad::Dual::<3>::from_value(strike),
+            (
+                ql_ad::Dual::<3>::from_value(forward),
+                ql_ad::Dual::<3>::from_value(strike),
+            ),
             expiry,
-            ql_ad::Dual::<3>::variable(aa, 0),
-            self.cube.beta,
-            ql_ad::Dual::<3>::variable(rr, 1),
-            ql_ad::Dual::<3>::variable(nn, 2),
+            (
+                ql_ad::Dual::<3>::variable(aa, 0),
+                self.cube.beta,
+                ql_ad::Dual::<3>::variable(rr, 1),
+                ql_ad::Dual::<3>::variable(nn, 2),
+            ),
             self.cube.use_normal_vol,
         );
         let n = self
@@ -719,15 +721,7 @@ pub fn price_midcurve_swaption_g2pp<T: Real, D: YieldTermStructure<T>, F: YieldT
     let txy = (T::one() - rhoxy * rhoxy)
         .max_val(T::from_f64(1e-12))
         .sqrt();
-    let bdiff = |z: T, other: T| {
-        if other.val().abs() * te < 1e-5 {
-            let tt = T::from_f64(te);
-            tt * tt * 0.5 - (z * 2.0 + other) * tt * tt * tt / 6.0
-                + (z * z * 3.0 + z * other * 3.0 + other * other) * tt * tt * tt * tt / 24.0
-        } else {
-            (crate::G2PlusPlus::b_fn(z, te) - crate::G2PlusPlus::b_fn(z + other, te)) / other
-        }
-    };
+    let bdiff = |z: T, other: T| crate::G2PlusPlus::b_difference(z, other, te);
     let ba_te = crate::G2PlusPlus::b_fn(model.a, te);
     let bb_te = crate::G2PlusPlus::b_fn(model.b, te);
     let mux = -(model.sigma * model.sigma * ba_te * ba_te * 0.5
@@ -813,11 +807,7 @@ pub fn price_midcurve_swaption_g2pp<T: Real, D: YieldTermStructure<T>, F: YieldT
 }
 
 fn hw_var<T: Real>(model: &ql_models::HullWhite1F<T>, t: T) -> T {
-    if (model.a * t).val().abs() < 1e-6 {
-        t - model.a * t * t + model.a * model.a * t * t * t * (2.0 / 3.0)
-    } else {
-        (T::one() - (-model.a * t * 2.0).exp()) / (model.a * 2.0)
-    }
+    t * crate::g2::decay_ratio(model.a * t * 2.0)
 }
 fn bermudan_payoff<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
     model: &ql_models::HullWhite1F<T>,

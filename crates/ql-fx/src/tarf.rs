@@ -1,5 +1,4 @@
 use ql_ad::Real;
-use ql_ad::ift_lift_1d;
 use ql_mc::PhiloxRng;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -131,47 +130,51 @@ pub struct WystupFxStructuredProductReport<T: Real = f64> {
     pub dcd_enhanced_yield_rate: T,
     pub dcd_yield_pickup_bps: T,
 }
-pub fn evaluate_wystup_fx_accumulator_and_dcd<T: Real>(
-    s: &WystupFxStructuredProductSpec<T>,
-) -> WystupFxStructuredProductReport<T> {
-    let m = s.fixing_times.len();
-    if m == 0 {
-        return WystupFxStructuredProductReport {
-            bgk_shifted_barrier: s.knockout_barrier,
-            guaranteed_period_npv: T::zero(),
-            ko_protected_strip_npv: T::zero(),
-            total_accumulator_npv: T::zero(),
-            unbarriered_strip_npv: T::zero(),
-            fair_zero_cost_accumulator_strike: s.accumulator_strike,
-            dcd_embedded_put_premium_pct: T::zero(),
-            dcd_enhanced_yield_rate: s.domestic_rate,
-            dcd_yield_pickup_bps: T::zero(),
-        };
+struct AccumulatorStrip<'a, T: Real> {
+    spec: &'a WystupFxStructuredProductSpec<T>,
+    barrier: T,
+    is_up: bool,
+    smiles: Vec<crate::FxVannaVolgaSmile<T>>,
+}
+impl<'a, T: Real> AccumulatorStrip<'a, T> {
+    fn new(s: &'a WystupFxStructuredProductSpec<T>) -> Self {
+        let m = s.fixing_times.len();
+        let dt = s.fixing_times.last().copied().unwrap_or(T::one()) / m as f64;
+        let beta = T::from_f64(0.5825971579390107);
+        let is_up = s.knockout_barrier.val() >= s.spot.val();
+        let dir = if is_up { T::one() } else { -T::one() };
+        let be = s.knockout_barrier * (dir * beta * s.volatility * dt.sqrt()).exp();
+        let smiles: Vec<crate::FxVannaVolgaSmile<T>> = s
+            .fixing_times
+            .iter()
+            .skip(s.guaranteed_fixings)
+            .map(|&t| {
+                crate::FxVannaVolgaSmile::new(
+                    s.spot,
+                    s.domestic_rate,
+                    s.foreign_rate,
+                    t,
+                    crate::FxSmileQuote {
+                        atm_vol: s.volatility,
+                        rr_25d: T::zero(),
+                        bf_25d: T::zero(),
+                    },
+                )
+            })
+            .collect();
+        Self {
+            spec: s,
+            barrier: be,
+            is_up,
+            smiles,
+        }
     }
-    let dt = s.fixing_times.last().copied().unwrap_or(T::one()) / m as f64;
-    let beta = T::from_f64(0.5825971579390107);
-    let is_up = s.knockout_barrier.val() >= s.spot.val();
-    let dir = if is_up { T::one() } else { -T::one() };
-    let be = s.knockout_barrier * (dir * beta * s.volatility * dt.sqrt()).exp();
-    let smiles: Vec<crate::FxVannaVolgaSmile<T>> = s
-        .fixing_times
-        .iter()
-        .skip(s.guaranteed_fixings)
-        .map(|&t| {
-            crate::FxVannaVolgaSmile::new(
-                s.spot,
-                s.domestic_rate,
-                s.foreign_rate,
-                t,
-                crate::FxSmileQuote {
-                    atm_vol: s.volatility,
-                    rr_25d: T::zero(),
-                    bf_25d: T::zero(),
-                },
-            )
-        })
-        .collect();
-    let strip = |k: T| {
+    fn value(&self, k: T) -> T {
+        let s = self.spec;
+        let be = self.barrier;
+        let is_up = self.is_up;
+        let smiles = &self.smiles;
+
         let mut u = T::zero();
         for (i, &t) in s.fixing_times.iter().enumerate() {
             let vv = if i < s.guaranteed_fixings {
@@ -202,28 +205,95 @@ pub fn evaluate_wystup_fx_accumulator_and_dcd<T: Real>(
             u += vv;
         }
         u
-    };
-    // Solve the primal root in f64, then lift its quote sensitivities with IFT.
-    let mut k_star = s.spot.val() * 0.96;
-    let h = s.spot.val().abs().max(1.0) * 1e-5;
-    for _ in 0..16 {
-        let f = strip(T::from_f64(k_star)).val();
-        let der = (strip(T::from_f64(k_star + h)).val() - strip(T::from_f64(k_star - h)).val())
-            / (2.0 * h);
-        if der.abs() > 1e-12 {
-            k_star -= f / der;
+    }
+}
+impl<T: Real> WystupFxStructuredProductSpec<T> {
+    fn primal<U: Real>(&self) -> WystupFxStructuredProductSpec<U> {
+        WystupFxStructuredProductSpec {
+            spot: U::from_f64(self.spot.val()),
+            accumulator_strike: U::from_f64(self.accumulator_strike.val()),
+            knockout_barrier: U::from_f64(self.knockout_barrier.val()),
+            downside_gearing: U::from_f64(self.downside_gearing.val()),
+            domestic_rate: U::from_f64(self.domestic_rate.val()),
+            foreign_rate: U::from_f64(self.foreign_rate.val()),
+            volatility: U::from_f64(self.volatility.val()),
+            dcd_conversion_strike: U::from_f64(self.dcd_conversion_strike.val()),
+            dcd_tenor: U::from_f64(self.dcd_tenor.val()),
+            fixing_times: self
+                .fixing_times
+                .iter()
+                .map(|t| U::from_f64(t.val()))
+                .collect(),
+            guaranteed_fixings: self.guaranteed_fixings,
         }
     }
-    // Recompute the scalar Jacobian at the converged root before lifting it
-    // into the AD domain (the final Newton update may have moved the root).
-    let h_final = h;
-    let last_der_f64 = (strip(T::from_f64(k_star + h_final)).val()
-        - strip(T::from_f64(k_star - h_final)).val())
-        / (2.0 * h_final);
-    let mut kf = T::from_f64(k_star);
-    if last_der_f64.abs() > 1e-12 {
-        kf = ift_lift_1d(kf.val(), strip, T::from_f64(last_der_f64), 0.0);
+}
+
+fn accumulator_fair_strike<T: Real>(
+    s: &WystupFxStructuredProductSpec<T>,
+    prepared: &AccumulatorStrip<'_, T>,
+) -> Result<T, crate::FxError> {
+    let scalar_spec = s.primal::<f64>();
+    let scalar = AccumulatorStrip::new(&scalar_spec);
+    let (mut lo, mut hi) = (s.spot.val() * 0.25, s.spot.val() * 1.75);
+    for _ in 0..64 {
+        let (a, b) = (scalar.value(lo), scalar.value(hi));
+        if !a.is_finite() || !b.is_finite() {
+            return Err(crate::FxError::InvalidQuote);
+        }
+        if a == 0.0 || b == 0.0 || a.signum() != b.signum() {
+            break;
+        }
+        lo *= 0.5;
+        hi *= 2.0;
     }
+    let root = ql_math::brent_solve(|k| scalar.value(k), lo, hi, 1e-13, 128)
+        .map_err(|_| crate::FxError::InvalidQuote)?;
+    if scalar.value(root).abs() > 1e-10 * s.spot.val().max(1.0) {
+        return Err(crate::FxError::InvalidQuote);
+    }
+    let jet_spec = s.primal::<ql_ad::Dual<1>>();
+    let slope = AccumulatorStrip::new(&jet_spec)
+        .value(ql_ad::Dual::variable(root, 0))
+        .d[0];
+    if !slope.is_finite() || slope.abs() < 1e-14 {
+        return Err(crate::FxError::InvalidQuote);
+    }
+    let mut lifted = T::from_f64(root);
+    // Two centred Newton corrections recover the complete implicit Hessian:
+    // the second live residual supplies both mixed slope terms and f_xx.
+    for _ in 0..2 {
+        let residual = prepared.value(lifted);
+        lifted -= (residual - residual.val()) / slope;
+    }
+    if !lifted.all_lanes_finite() {
+        return Err(crate::FxError::InvalidQuote);
+    }
+    Ok(lifted)
+}
+
+pub fn evaluate_wystup_fx_accumulator_and_dcd<T: Real>(
+    s: &WystupFxStructuredProductSpec<T>,
+) -> WystupFxStructuredProductReport<T> {
+    let m = s.fixing_times.len();
+    if m == 0 {
+        return WystupFxStructuredProductReport {
+            bgk_shifted_barrier: s.knockout_barrier,
+            guaranteed_period_npv: T::zero(),
+            ko_protected_strip_npv: T::zero(),
+            total_accumulator_npv: T::zero(),
+            unbarriered_strip_npv: T::zero(),
+            fair_zero_cost_accumulator_strike: s.accumulator_strike,
+            dcd_embedded_put_premium_pct: T::zero(),
+            dcd_enhanced_yield_rate: s.domestic_rate,
+            dcd_yield_pickup_bps: T::zero(),
+        };
+    }
+    let prepared = AccumulatorStrip::new(s);
+    let be = prepared.barrier;
+    let smiles = &prepared.smiles;
+    let is_up = prepared.is_up;
+    let kf = accumulator_fair_strike(s, &prepared).unwrap_or_else(|_| T::from_f64(f64::NAN));
     let guar = if s.guaranteed_fixings > 0 {
         let mut x = T::zero();
         for &t in s.fixing_times.iter().take(s.guaranteed_fixings) {
@@ -305,20 +375,34 @@ pub fn evaluate_wystup_fx_accumulator_and_dcd<T: Real>(
 }
 
 fn tarf_gh12() -> ([f64; 12], [f64; 12]) {
-    let roots = [
-        -3.889724, -3.020638, -2.279507, -1.597682, -0.947789, -0.314240, 0.314240, 0.947789,
-        1.597682, 2.279507, 3.020638, 3.889724,
+    let z = [
+        -5.500901704467748,
+        -4.2718258479322815,
+        -3.2237098287700974,
+        -2.2594644510007993,
+        -1.3403751971516167,
+        -0.44440300194413895,
+        0.44440300194413895,
+        1.3403751971516167,
+        2.2594644510007993,
+        3.2237098287700974,
+        4.2718258479322815,
+        5.500901704467748,
     ];
-    let z = roots.map(|x| x * 2.0_f64.sqrt());
-    let raw = [
-        0.000007, 0.000333, 0.004011, 0.023187, 0.073674, 0.148844, 0.148844, 0.073674, 0.023187,
-        0.004011, 0.000333, 0.000007,
+    let w = [
+        1.499927167637168e-07,
+        4.837184922590628e-05,
+        0.002203380687533199,
+        0.02911668791236415,
+        0.14696704804532998,
+        0.32166436151283,
+        0.32166436151283,
+        0.14696704804532998,
+        0.02911668791236415,
+        0.002203380687533199,
+        4.837184922590628e-05,
+        1.499927167637168e-07,
     ];
-    let sum: f64 = raw.iter().sum();
-    let mut w = [0.0; 12];
-    for i in 0..12 {
-        w[i] = raw[i] / sum;
-    }
     (z, w)
 }
 fn tarf_pos<T: Real>(x: T) -> T {
@@ -544,4 +628,57 @@ pub fn price_fx_accumulator_mc_ad<T: Real>(
         expected_active_fixings: sum_active * inv,
         no_knockout_strip_npv: no_ko,
     }
+}
+
+/// Checked structured-product boundary, including fair-strike identifiability.
+pub fn try_evaluate_wystup_fx_accumulator_and_dcd<T: Real>(
+    s: &WystupFxStructuredProductSpec<T>,
+) -> Result<WystupFxStructuredProductReport<T>, crate::FxError> {
+    if [
+        s.spot,
+        s.accumulator_strike,
+        s.knockout_barrier,
+        s.downside_gearing,
+        s.domestic_rate,
+        s.foreign_rate,
+        s.volatility,
+        s.dcd_conversion_strike,
+        s.dcd_tenor,
+    ]
+    .iter()
+    .any(|x| !x.all_lanes_finite())
+        || s.spot.val() <= 0.0
+        || s.accumulator_strike.val() <= 0.0
+        || s.knockout_barrier.val() <= 0.0
+        || s.downside_gearing.val() < 0.0
+        || s.volatility.val() <= 0.0
+        || s.dcd_conversion_strike.val() <= 0.0
+        || s.dcd_tenor.val() <= 0.0
+        || s.fixing_times.is_empty()
+        || s.fixing_times
+            .iter()
+            .any(|t| !t.all_lanes_finite() || t.val() <= 0.0)
+        || s.fixing_times.windows(2).any(|w| w[1].val() <= w[0].val())
+    {
+        return Err(crate::FxError::InvalidQuote);
+    }
+    let saved = ql_ad::TapeScope::try_with_active(|t| (t.len(), t.mark()));
+    let result = (|| {
+        let report = evaluate_wystup_fx_accumulator_and_dcd(s);
+        if [
+            report.fair_zero_cost_accumulator_strike,
+            report.total_accumulator_npv,
+            report.dcd_enhanced_yield_rate,
+        ]
+        .iter()
+        .any(|x| !x.all_lanes_finite())
+        {
+            return Err(crate::FxError::InvalidQuote);
+        }
+        Ok(report)
+    })();
+    if let Some((len, mark)) = saved.filter(|_| result.is_err()) {
+        ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
+    }
+    result
 }

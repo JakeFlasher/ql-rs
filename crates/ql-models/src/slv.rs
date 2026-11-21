@@ -39,49 +39,10 @@ pub struct DoubleHestonKernelSlvReport<T: Real = f64> {
 // Log-return CGF: K(z,t) = A(z,t) + v0 D(z,t), with
 // D' = (z²-z)/2 + (rho*sigma*z-kappa)D + sigma² D²/2, A'=kappa*theta*D.
 // Propagate ordinary z coefficients through degree four; cumulants are n! K_n.
-// RK4 avoids singular closed-form cancellations at kappa = 0.
 fn heston_log_cumulants<T: Real>(v: T, k: T, theta: T, sigma: T, rho: T, t: T) -> (T, T) {
-    let stiffness = k.val() * t.val();
-    assert!(
-        stiffness.is_finite() && stiffness <= 512.0,
-        "Heston cumulant time scale too large"
-    );
-    let steps = 256_usize.max((stiffness * 32.0).ceil() as usize);
-    let dt = t / steps as f64;
-    let rhs = |state: [T; 8]| -> [T; 8] {
-        let mut out = [T::zero(); 8];
-        for n in 0..4 {
-            out[n] = -k * state[n];
-            if n == 0 {
-                out[n] -= T::from_f64(0.5);
-            }
-            if n == 1 {
-                out[n] += T::from_f64(0.5);
-            }
-            if n > 0 {
-                out[n] += rho * sigma * state[n - 1];
-                for j in 0..n {
-                    out[n] += sigma * sigma * state[j] * state[n - 1 - j] * 0.5;
-                }
-            }
-            out[n + 4] = k * theta * state[n];
-        }
-        out
-    };
-    let mut state = [T::zero(); 8];
-    for _ in 0..steps {
-        let a = rhs(state);
-        let b = rhs(std::array::from_fn(|i| state[i] + dt * a[i] * 0.5));
-        let c = rhs(std::array::from_fn(|i| state[i] + dt * b[i] * 0.5));
-        let d = rhs(std::array::from_fn(|i| state[i] + dt * c[i]));
-        for i in 0..8 {
-            state[i] += dt * (a[i] + b[i] * 2.0 + c[i] * 2.0 + d[i]) / 6.0;
-        }
-    }
-    (
-        (state[5] + v * state[1]) * 2.0,
-        (state[7] + v * state[3]) * 24.0,
-    )
+    let c = ql_vol::normal_sabr::try_heston_log_return_cumulants(v, k, theta, sigma, rho, t)
+        .expect("valid Heston cumulant inputs");
+    (c[1], c[3])
 }
 
 pub fn evaluate_double_heston_cumulants_and_kernel_slv<T: Real>(
@@ -143,26 +104,26 @@ pub fn evaluate_double_heston_cumulants_and_kernel_slv<T: Real>(
         / (T::from_f64(2.0) * term.max_val(T::from_f64(1e-12)).powf(1.5))
         * t.sqrt();
     const Z_GH9: [f64; 9] = [
-        -4.51274586339978,
+        -4.512745863399783,
         -3.20542900285647,
-        -2.07684798313409,
-        -1.02325566378913,
+        -2.07684797867783,
+        -1.0232556637891326,
         0.0,
-        1.02325566378913,
-        2.07684798313409,
+        1.0232556637891326,
+        2.07684797867783,
         3.20542900285647,
-        4.51274586339978,
+        4.512745863399783,
     ];
     const W_GH9: [f64; 9] = [
-        0.00002234584404,
-        0.00278914132131,
-        0.04991640676364,
-        0.24409745015871,
-        0.40634931182460,
-        0.24409745015871,
-        0.04991640676364,
-        0.00278914132131,
-        0.00002234584404,
+        2.2345844007746583e-05,
+        0.002789141321231769,
+        0.04991640676521787,
+        0.24409750289493945,
+        0.40634920634920635,
+        0.24409750289493945,
+        0.04991640676521787,
+        0.002789141321231769,
+        2.2345844007746583e-05,
     ];
     let v1_bar_t = s.theta1 + (s.v1_0 - s.theta1) * e1;
     let v2_bar_t = s.theta2 + (s.v2_0 - s.theta2) * e2;
@@ -178,15 +139,15 @@ pub fn evaluate_double_heston_cumulants_and_kernel_slv<T: Real>(
     let h_nw = (T::from_f64(0.5) * sig_x).max_val(T::from_f64(1e-3));
     let log_s0 = s.spot.max_val(T::from_f64(1e-8)).ln();
     let log_k = s.strike.max_val(T::from_f64(1e-8)).ln();
-    let drift_x = log_s0 + (s.risk_free_rate - s.dividend_yield) * t - T::from_f64(0.5) * term;
     let mut num_nw = T::zero();
     let mut den_nw = T::zero();
     for q in 0..9 {
         let zq = T::from_f64(Z_GH9[q]);
-        let log_st_q = drift_x + sig_x * zq;
+        let log_diff_q =
+            (log_s0 - log_k) + (s.risk_free_rate - s.dividend_yield) * t - term * 0.5 + sig_x * zq;
         let v1_q = (v1_bar_t + s.rho1 * sv1 * zq).max_val(T::from_f64(1e-6));
         let v2_q = (v2_bar_t + s.rho2 * sv2 * zq).max_val(T::from_f64(1e-6));
-        let diff_k = (log_st_q - log_k) / h_nw;
+        let diff_k = log_diff_q / h_nw;
         let kw = T::from_f64(W_GH9[q]) * (-T::from_f64(0.5) * diff_k * diff_k).exp();
         num_nw += kw * (v1_q + v2_q);
         den_nw += kw;

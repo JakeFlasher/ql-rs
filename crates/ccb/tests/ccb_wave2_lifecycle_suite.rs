@@ -1246,7 +1246,7 @@ fn interval_principal_uses_adjusted_future_events_and_historical_anchor() {
 }
 
 #[test]
-fn amortization_collisions_reject_ambiguity_without_changing_dated_default() {
+fn amortization_collisions_and_cashflow_order_at_dated_default() {
     let mut s = spec(d(1, 12));
     s.corporate_actions
         .push(CorporateAction::PartialRedemption {
@@ -1254,7 +1254,7 @@ fn amortization_collisions_reject_ambiguity_without_changing_dated_default() {
             fraction: 0.25,
             source_id: "first".into(),
         });
-    for (default_date, principal) in [(d(1, 5), 100.0), (d(1, 8), 100.0), (d(1, 9), 75.0)] {
+    for (default_date, principal) in [(d(1, 5), 100.0), (d(1, 8), 75.0), (d(1, 9), 75.0)] {
         s.default_terms.default_date = Some(default_date);
         let c = resolve(s.clone(), d(1, 2));
         let event = c
@@ -2237,5 +2237,210 @@ fn w13_reset_caps_are_validated_before_projection() {
     assert_eq!(
         ccb::state::project_reset_price(9.0, 1.0, Some(9.5), 10.0, 2),
         Some(9.0)
+    );
+}
+
+#[test]
+fn w16_independent_call_waivers_preserve_other_owner_history() {
+    let mut s = spec(d(2, 1));
+    let rule = TriggerRule {
+        threshold: 1.0,
+        direction: TriggerDirection::AtLeast,
+        required_days: 2,
+        window_days: 2,
+        missing_policy: MissingObservationPolicy::Skip,
+    };
+    let call = IssuerCallWindow {
+        start_date: d(1, 3),
+        end_date: d(1, 31),
+        price: 100.0,
+        notice_days: 0,
+        hard_protection_until: None,
+        trigger: Some(rule),
+        clean_price: false,
+        call_waivers: vec![],
+    };
+    let mut waived = call.clone();
+    waived.end_date = d(1, 15);
+    waived.call_waivers.push(CallWaiverWindow {
+        start_date: d(1, 3),
+        end_date: d(1, 15),
+        source_id: "only-owner-zero".into(),
+    });
+    s.issuer_calls = vec![waived, call];
+    let closes = [close(d(1, 11), 20.0), close(d(1, 12), 20.0)];
+    let history = CbHistoricalState {
+        closes: &closes,
+        corporate_actions: &[],
+        observed_at: Timestamp("2024-01-12T16:00:00+08:00".into()),
+        missing_observation_policy: MissingObservationPolicy::Skip,
+    };
+    let c = resolve_contract(
+        s.validate().unwrap(),
+        &ChinaExchangeCalendar::sse_2012_2026().unwrap(),
+        d(1, 12),
+        Some(&history),
+    )
+    .unwrap();
+    assert!(!c.state.trigger_counters[0].active);
+    assert!(c.state.trigger_counters[1].active);
+    assert!(c.state.soft_call_active);
+    assert!(c.state.in_call_waiver);
+}
+#[test]
+fn w16_amortization_default_same_date_uses_cashflow_before_default() {
+    let mut s = spec(d(2, 1));
+    s.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: d(1, 12),
+            fraction: 0.2,
+            source_id: "partial".into(),
+        });
+    s.default_terms.default_date = Some(d(1, 12));
+    s.default_terms.recovery_rate = 0.4;
+    let c = resolve(s, d(1, 3));
+    let events = c.events_on(d(1, 12));
+    let default = events
+        .iter()
+        .find(|e| matches!(e.kind, EventKind::Default))
+        .unwrap();
+    let paid = events.iter().find(|e| e.source_id == "partial").unwrap();
+    assert_eq!(default.cash_amount, 32.0);
+    assert_eq!(paid.cash_amount, 20.0);
+    assert_eq!(default.cash_amount + paid.cash_amount, 52.0);
+}
+#[test]
+fn w16_lifecycle_roll_preserves_principal_and_requires_dividend_reference() {
+    let mut s = spec(d(2, 1));
+    s.instrument_class = InstrumentClass::Exchangeable;
+    s.conversion.exchangeable_dividend_rule = ExchangeableDividendRule::ProportionalSpot;
+    s.corporate_actions = vec![
+        CorporateAction::PartialRedemption {
+            effective_date: d(1, 4),
+            fraction: 0.2,
+            source_id: "partial".into(),
+        },
+        CorporateAction::Dividend {
+            ex_date: d(1, 5),
+            amount_per_share: 1.0,
+            source_id: "dividend".into(),
+        },
+    ];
+    let c = resolve(s, d(1, 3));
+    assert!(try_roll_cb_lifecycle(&c, 2, None).is_err());
+    let rolled = try_roll_cb_lifecycle(&c, 2, Some(20.0)).unwrap();
+    assert_eq!(rolled.paid_cash, 20.0);
+    assert_eq!(rolled.contract.state.outstanding_principal, 80.0);
+    assert_eq!(rolled.contract.state.conversion_price, 9.5);
+    assert!((rolled.contract.state.conversion_ratio - 80.0 / 9.5).abs() < 1e-12);
+    assert!(!rolled.contract.event_grid.dates.contains(&d(1, 5)));
+}
+
+#[test]
+fn w16_pricing_horizons_use_spot_without_relaxing_lifecycle_history() {
+    let valuation = d(1, 3);
+    let maturity = d(2, 1);
+    let m = market(valuation, 12.0, 0.2);
+    let mut cb = spec(maturity);
+    cb.issuer_calls.push(call(
+        d(1, 4),
+        maturity,
+        trigger(1.3, TriggerDirection::AtLeast, 1),
+    ));
+    cb.holder_puts.push(put(
+        d(1, 4),
+        maturity,
+        trigger(0.7, TriggerDirection::Less, 1),
+    ));
+    let cb = resolve(cb, valuation);
+    assert!(matches!(
+        try_roll_cb_lifecycle(&cb, 1, Some(m.effective_spot())),
+        Err(CbPricingError::UnsupportedClause(message))
+            if message.contains("requires observations/elections")
+    ));
+
+    let mut eb = spec(maturity);
+    eb.instrument_class = InstrumentClass::Exchangeable;
+    eb.conversion.exchangeable_dividend_rule = ExchangeableDividendRule::ProportionalSpot;
+    eb.corporate_actions.push(CorporateAction::Dividend {
+        ex_date: d(1, 4),
+        amount_per_share: 1.0,
+        source_id: "horizon-dividend".into(),
+    });
+    let eb = resolve(eb, valuation);
+    assert!(matches!(
+        try_roll_cb_lifecycle(&eb, 1, None),
+        Err(CbPricingError::InvalidRequest(message))
+            if message.contains("missing positive finite cum-dividend spot")
+    ));
+
+    let request = CbPricingRequest {
+        model: CbModel::TfLattice(TfLatticeConfig {
+            steps_per_year: 24,
+            include_convergence: false,
+            enable_extended_clauses: true,
+            future_trigger_mode: FutureTriggerMode::ImpliedBarrierApproximation,
+            ..Default::default()
+        }),
+        risk: RiskRequest {
+            include_greeks: true,
+            theta_days: 1.0,
+            ..Default::default()
+        },
+        diagnostics: DiagnosticsRequest {
+            include_convergence: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let xva_spec = CbXvaCounterpartySpec {
+        counterparty_hazard_rate: 0.02,
+        counterparty_lgd: 0.6,
+        own_hazard_rate: 0.01,
+        own_lgd: 0.6,
+        funding_spread: 0.01,
+        collateral_threshold: 0.0,
+    };
+    for contract in [&cb, &eb] {
+        let price = try_price_cb(contract, &m, &request).unwrap();
+        let theta = decompose_cb_theta(contract, &m, &request).unwrap();
+        assert!(price.greeks.theta.is_finite());
+        assert!(theta.total_theta_per_day.is_finite());
+        assert!((price.greeks.theta - theta.total_theta_per_day).abs() < 1e-10);
+        let xva = evaluate_cb_xva_exposure_profile(contract, &m, &xva_spec, 4, 3).unwrap();
+        assert_eq!(xva.profile.len(), 4);
+        // The first horizon crosses the dividend/observation date before settlement.
+        assert!(xva.profile[0].expected_positive_exposure > 0.0);
+        assert!([xva.cva, xva.dva, xva.fva].iter().all(|v| v.is_finite()));
+        assert!(xva.profile.iter().all(|point| {
+            [
+                point.time_years,
+                point.expected_mark_to_market,
+                point.expected_positive_exposure,
+                point.expected_negative_exposure,
+                point.potential_future_exposure_95,
+                point.discount_factor,
+            ]
+            .iter()
+            .all(|v| v.is_finite())
+        }));
+    }
+}
+
+#[test]
+fn w16_first_hit_is_not_current_rolling_active_probability() {
+    let rule = TriggerRule {
+        threshold: 1.0,
+        direction: TriggerDirection::AtLeast,
+        required_days: 2,
+        window_days: 2,
+        missing_policy: MissingObservationPolicy::Skip,
+    };
+    let hit =
+        verify_trigger_automaton_against_brute_force(rule, &[true, true], &[0.0, 0.0]).unwrap();
+    assert_eq!(hit.automaton_trigger_probability, 1.0);
+    assert_eq!(
+        rolling_trigger_active_probability(rule, &[true, true], &[0.0, 0.0]).unwrap(),
+        0.0
     );
 }

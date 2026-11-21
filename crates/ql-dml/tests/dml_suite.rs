@@ -260,3 +260,68 @@ fn kernel_ridge_full_report_and_ad_characterization() {
         }
     }
 }
+
+#[test]
+fn w16_tiny_spd_cholesky_preserves_scale_and_poisoned_lane_errors() {
+    use ql_ad::Dual2;
+    use ql_dml::cholesky_lower_generic;
+    let a = Dual2::<1> {
+        val: 1e-200,
+        d1: [1e-200],
+        d2: [[0.0]],
+    };
+    let l = cholesky_lower_generic(&[vec![a]]).unwrap()[0][0];
+    assert!((l.val / 1e-100 - 1.0).abs() < 1e-15);
+    assert!((l.d1[0] / 1e-100 - 0.5).abs() < 1e-15);
+    assert!((l.d2[0][0] / 1e-100 + 0.25).abs() < 1e-15);
+    let bad = Dual2::<1> {
+        d1: [f64::NAN],
+        ..a
+    };
+    assert!(cholesky_lower_generic(&[vec![bad]]).is_err());
+}
+
+#[test]
+fn w16_mlmc_pathwise_vega_is_the_derivative_of_local_vol_paths() {
+    use ql_ad::Dual2;
+    use ql_dml::{GilesCapriottiMultilevelMcAadSpec, evaluate_giles_capriotti_multilevel_mc_aad};
+    type D = Dual2<1>;
+    let c = D::from_value;
+    for skew in [0.0, 0.7] {
+        let s = GilesCapriottiMultilevelMcAadSpec {
+            spot: c(100.0),
+            strike: c(98.0),
+            rate: c(0.03),
+            volatility: D::variable(0.2, 0),
+            local_vol_skew: c(skew),
+            maturity: c(1.0),
+            base_steps_m0: 2,
+            target_rmse_epsilon: c(0.01),
+        };
+        let r = evaluate_giles_capriotti_multilevel_mc_aad(&s);
+        assert!((r.mlmc_telescoping_vega.val - r.mlmc_telescoping_price.d1[0]).abs() < 1e-11);
+        assert!((r.mlmc_telescoping_vega.d1[0] - r.mlmc_telescoping_price.d2[0][0]).abs() < 1e-10);
+        assert!(r.level_coupled_variances.iter().all(|x| x.val >= 0.0));
+    }
+}
+
+#[test]
+fn w16_jacobi_zero_offdiagonal_distinct_eigenvalue_curvature() {
+    use ql_ad::Dual2;
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let x = D::variable(0.0, 0);
+    let gradients = vec![vec![c(2.0), x], vec![c(0.0), c(1.0)]];
+    let r = evaluate_huge_savine_differential_pca_and_twin_dml(&HugeSavineDifferentialPcaSpec {
+        state_samples: vec![vec![c(1.0), c(0.0)], vec![c(0.0), c(1.0)]],
+        payoff_samples: vec![c(2.0), c(1.0)],
+        aad_gradient_samples: gradients.clone(),
+        twin_fd_gradient_samples: gradients,
+        retained_rank: 1,
+        ridge_regularization: c(0.01),
+    });
+    // Eigenvalues of [[2, x], [x, (1+x^2)/2]].
+    assert!((r.diff_pca_eigenvalues[0].val - (2.0 + 1e-8)).abs() < 1e-14);
+    assert!(r.diff_pca_eigenvalues[0].d1[0].abs() < 1e-14);
+    assert!((r.diff_pca_eigenvalues[0].d2[0][0] - 4.0 / 3.0).abs() < 1e-12);
+}

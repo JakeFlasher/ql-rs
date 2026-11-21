@@ -1,6 +1,6 @@
 //! Closed-form approximations for early-exercise American options.
 
-use ql_ad::{Dual2, Real, TapeScope, ift_lift_1d};
+use ql_ad::{Dual2, Jet2Term, Real, ScaledJetCoeff, ift_lift_1d};
 use ql_math::brent_solve;
 use ql_vol::black_scholes_price;
 use thiserror::Error;
@@ -15,17 +15,27 @@ fn european<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T, call: bool) -> T {
     black_scholes_price(s, k, v, t, r, q, call)
 }
 
+fn baw_hk<T: Real>(rate: T, expiry: T, variance: T) -> T {
+    let x = rate * expiry;
+    let e = if x.val().abs() <= 0.5 {
+        let mut e = T::one();
+        for k in (2..=25).rev() {
+            e = T::one() - x * e / k as f64;
+        }
+        e
+    } else {
+        -(-x).exp_m1() / x
+    };
+    T::from_f64(2.0) / (variance * expiry * e)
+}
+
 fn critical_call(spot: f64, strike: f64, rate: f64, div: f64, vol: f64, expiry: f64) -> f64 {
     if expiry <= 0.0 || vol <= 0.0 || div <= 0.0 {
         return strike;
     }
     let sig2 = vol * vol;
     let n = 2.0 * (rate - div) / sig2;
-    let h_k = if (rate * expiry).abs() < 1e-8 {
-        2.0 / (sig2 * expiry.max(1e-12))
-    } else {
-        2.0 * rate / (sig2 * (1.0 - (-rate * expiry).exp()))
-    };
+    let h_k = baw_hk(rate, expiry, sig2);
     let q2 = (-(n - 1.0) + ((n - 1.0).powi(2) + 4.0 * h_k).sqrt()) / 2.0;
     let s_inf = strike * q2 / (q2 - 1.0).max(1e-12);
     let h =
@@ -48,8 +58,9 @@ fn critical_call(spot: f64, strike: f64, rate: f64, div: f64, vol: f64, expiry: 
         let mut x = seed.max(strike * (1.0 + 1e-8));
         for _ in 0..64 {
             let fx = residual(x);
-            let h = (x.abs() * 1e-5).max(1e-6);
-            let dx = (residual(x + h) - residual(x - h)) / (2.0 * h);
+            let d1 = ((x / strike).ln() + drift_t) / vol_sqrt_t;
+            let dx = (1.0 - 1.0 / q2) * (1.0 - df_div * d1.norm_cdf())
+                + df_div * d1.norm_pdf() / (q2 * vol_sqrt_t);
             if !fx.is_finite() || !dx.is_finite() || dx.abs() < 1e-14 {
                 break;
             }
@@ -84,11 +95,7 @@ fn baw_call<T: Real>(spot: T, strike: T, rate: T, div: T, vol: T, expiry: T) -> 
     }
     let sig2 = vol * vol;
     let n = (rate - div) * 2.0 / sig2;
-    let h_k = if (rate * expiry).val().abs() < 1e-8 {
-        T::from_f64(2.0) / (sig2 * expiry.max_val(T::from_f64(1e-12)))
-    } else {
-        T::from_f64(2.0) * rate / (sig2 * (T::one() - (-rate * expiry).exp()))
-    };
+    let h_k = baw_hk(rate, expiry, sig2);
     let q2 = (-(n - T::one()) + ((n - T::one()) * (n - T::one()) + h_k * 4.0).sqrt()) / 2.0;
     let vol_sqrt_t = vol * expiry.sqrt();
     let drift_t = (rate - div + sig2 * 0.5) * expiry;
@@ -124,11 +131,7 @@ fn critical_put(_spot: f64, strike: f64, rate: f64, div: f64, vol: f64, expiry: 
     }
     let v2 = vol * vol;
     let n = 2.0 * (rate - div) / v2;
-    let hk = if (rate * expiry).abs() < 1e-8 {
-        2.0 / (v2 * expiry.max(1e-12))
-    } else {
-        2.0 * rate / (v2 * (1.0 - (-rate * expiry).exp()))
-    };
+    let hk = baw_hk(rate, expiry, v2);
     let q1 = (-(n - 1.0) - ((n - 1.0).powi(2) + 4.0 * hk).sqrt()) / 2.0;
     let vol_sqrt_t = vol * expiry.sqrt();
     let drift_t = (rate - div + 0.5 * v2) * expiry;
@@ -143,8 +146,9 @@ fn critical_put(_spot: f64, strike: f64, rate: f64, div: f64, vol: f64, expiry: 
         let mut x = (strike * 0.5).max(1e-10);
         for _ in 0..80 {
             let f = dres(x);
-            let h = (x.abs() * 1e-5).max(1e-6);
-            let df = (dres(x + h) - dres(x - h)) / (2.0 * h);
+            let d1 = ((x / strike).ln() + drift_t) / vol_sqrt_t;
+            let df = -(1.0 - 1.0 / q1) * (1.0 - df_div * (-d1).norm_cdf())
+                + df_div * d1.norm_pdf() / (q1 * vol_sqrt_t);
             if !df.is_finite() || df.abs() < 1e-14 {
                 break;
             }
@@ -160,11 +164,7 @@ fn baw_put<T: Real>(spot: T, strike: T, rate: T, div: T, vol: T, expiry: T) -> T
     }
     let v2 = vol * vol;
     let n = (rate - div) * 2.0 / v2;
-    let hk = if (rate * expiry).val().abs() < 1e-8 {
-        T::from_f64(2.0) / (v2 * expiry.max_val(T::from_f64(1e-12)))
-    } else {
-        rate * 2.0 / (v2 * (T::one() - (-rate * expiry).exp()))
-    };
+    let hk = baw_hk(rate, expiry, v2);
     let q1 = (-(n - T::one()) - ((n - T::one()) * (n - T::one()) + hk * 4.0).sqrt()) / 2.0;
     let root = critical_put(
         spot.val(),
@@ -238,8 +238,8 @@ impl BaroneAdesiWhaleyEngine {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BjerksundStensland1993Engine;
-#[allow(clippy::too_many_arguments)]
-fn bs_phi<T: Real>(s: T, t: T, gamma: T, h: T, i: T, r: T, b: T, v: T) -> T {
+fn bs_phi<T: Real>(s: T, t: T, gamma: T, h: T, i: T, market: [T; 3]) -> T {
+    let [r, b, v] = market;
     let st = v * t.sqrt();
     let v2 = v * v;
     let lambda_rate = -r + gamma * b + gamma * (gamma - 1.0) * v2 * 0.5;
@@ -274,11 +274,11 @@ fn bs93_call<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T) -> T {
     if s.val() >= i.val() {
         s - k
     } else {
-        let phi_b = bs_phi(s, t, beta, i, i, r, b, v);
-        let phi_1_i = bs_phi(s, t, T::one(), i, i, r, b, v);
-        let phi_1_k = bs_phi(s, t, T::one(), k, i, r, b, v);
-        let phi_0_i = bs_phi(s, t, T::zero(), i, i, r, b, v);
-        let phi_0_k = bs_phi(s, t, T::zero(), k, i, r, b, v);
+        let phi_b = bs_phi(s, t, beta, i, i, [r, b, v]);
+        let phi_1_i = bs_phi(s, t, T::one(), i, i, [r, b, v]);
+        let phi_1_k = bs_phi(s, t, T::one(), k, i, [r, b, v]);
+        let phi_0_i = bs_phi(s, t, T::zero(), i, i, [r, b, v]);
+        let phi_0_k = bs_phi(s, t, T::zero(), k, i, [r, b, v]);
         (i - k) * (s / i).pow(beta) * (T::one() - phi_b) + s * phi_1_i - s * phi_1_k - k * phi_0_i
             + k * phi_0_k
     }
@@ -302,8 +302,9 @@ impl BjerksundStensland1993Engine {
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BjerksundStensland2002Engine;
-#[allow(clippy::too_many_arguments)]
-fn bs_psi<T: Real>(s: T, t: T, gamma: T, h: T, i2: T, i1: T, t1: T, r: T, b: T, v: T) -> T {
+fn bs_psi<T: Real>(s: T, t: T, gamma: T, h: T, boundaries: [T; 3], market: [T; 3]) -> T {
+    let [i2, i1, t1] = boundaries;
+    let [r, b, v] = market;
     // Two-time correction from Bjerksund--Stensland (2002).  The four
     // bivariate-normal terms are retained in AD form; no finite differences or
     // primal extraction is used in the pricing graph.
@@ -360,16 +361,16 @@ fn bs2002_call<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T) -> T {
     if s.val() >= i2.val() {
         return s - k;
     }
-    let phi = |gamma: T, h: T, i: T| bs_phi(s, t1, gamma, h, i, r, b, v);
+    let phi = |gamma: T, h: T, i: T| bs_phi(s, t1, gamma, h, i, [r, b, v]);
     let sb = s.pow(beta);
     let raw = a2 * sb * (T::one() - phi(beta, i2, i2))
         + s * (phi(T::one(), i2, i2) - phi(T::one(), i1, i2))
         - k * (phi(T::zero(), i2, i2) - phi(T::zero(), i1, i2))
-        + a1 * sb * (phi(beta, i1, i2) - bs_psi(s, t, beta, i2, i2, i1, t1, r, b, v))
-        + s * (bs_psi(s, t, T::one(), i2, i2, i1, t1, r, b, v)
-            - bs_psi(s, t, T::one(), k, i2, i1, t1, r, b, v))
-        - k * (bs_psi(s, t, T::zero(), i2, i2, i1, t1, r, b, v)
-            - bs_psi(s, t, T::zero(), k, i2, i1, t1, r, b, v));
+        + a1 * sb * (phi(beta, i1, i2) - bs_psi(s, t, beta, i2, [i2, i1, t1], [r, b, v]))
+        + s * (bs_psi(s, t, T::one(), i2, [i2, i1, t1], [r, b, v])
+            - bs_psi(s, t, T::one(), k, [i2, i1, t1], [r, b, v]))
+        - k * (bs_psi(s, t, T::zero(), i2, [i2, i1, t1], [r, b, v])
+            - bs_psi(s, t, T::zero(), k, [i2, i1, t1], [r, b, v]));
     raw.max_val(european(s, k, r, q, v, t, true))
         .max_val((s - k).max_val(T::zero()))
 }
@@ -423,7 +424,6 @@ impl JuQuadraticEngine {
             }
             let v2 = v * v;
             let n = (r - q) * 2.0 / v2;
-            let alpha = r * 2.0 / v2;
             let beta = n;
             let sqrt_t = t.sqrt();
             let vol_sqrt_t = v * sqrt_t;
@@ -431,11 +431,7 @@ impl JuQuadraticEngine {
             let df_q = (-q * t).exp();
             let df_r = (-r * t).exp();
             let h = T::one() - df_r;
-            let alpha_over_h = if h.val().abs() < 1e-10 {
-                T::from_f64(2.0) / (v2 * t)
-            } else {
-                alpha / h
-            };
+            let alpha_over_h = baw_hk(r, t, v2);
             let disc = ((beta - T::one()) * (beta - T::one()) + alpha_over_h * 4.0).sqrt();
             let q2 = (-(beta - T::one()) + disc) * 0.5;
             let residual = |x: T| {
@@ -479,18 +475,13 @@ impl JuQuadraticEngine {
             }
             let v2 = v * v;
             let beta = (r - q) * 2.0 / v2;
-            let alpha = r * 2.0 / v2;
             let sqrt_t = t.sqrt();
             let vol_sqrt_t = v * sqrt_t;
             let drift_t = (r - q + v2 * 0.5) * t;
             let df_q = (-q * t).exp();
             let df_r = (-r * t).exp();
             let h = T::one() - df_r;
-            let alpha_over_h = if h.val().abs() < 1e-10 {
-                T::from_f64(2.0) / (v2 * t)
-            } else {
-                alpha / h
-            };
+            let alpha_over_h = baw_hk(r, t, v2);
             let beta_m_one = beta - T::one();
             let disc = (beta_m_one * beta_m_one + alpha_over_h * 4.0).sqrt();
             let lambda = (T::one() - beta - disc) * 0.5;
@@ -551,6 +542,15 @@ pub fn american_implied_vol<T: Real>(
     expiry: T,
     is_call: bool,
 ) -> Result<T, String> {
+    let inputs = [target_price, spot, strike, rate, div, expiry];
+    if inputs.iter().any(|x| !x.all_lanes_finite())
+        || spot.val() <= 0.0
+        || strike.val() <= 0.0
+        || expiry.val() <= 0.0
+        || target_price.val() < 0.0
+    {
+        return Err("invalid American implied-volatility inputs".into());
+    }
     let root = brent_solve(
         |v| {
             JuQuadraticEngine::price(
@@ -571,41 +571,46 @@ pub fn american_implied_vol<T: Real>(
         200,
     )
     .map_err(|e| e.to_string())?;
-    let vv = Dual2::<1>::variable(root, 0);
-    let jet = JuQuadraticEngine::price(
-        Dual2::from_value(spot.val()),
-        Dual2::from_value(strike.val()),
-        Dual2::from_value(rate.val()),
-        Dual2::from_value(div.val()),
-        vv,
-        Dual2::from_value(expiry.val()),
+    // Differentiate the actual approximation in all six financial coordinates
+    // and volatility. The mixed root slopes are part of the second-order IFT.
+    let p: [Dual2<7>; 6] = core::array::from_fn(|i| Dual2::variable(inputs[i].val(), i));
+    let residual = JuQuadraticEngine::price(
+        p[1],
+        p[2],
+        p[3],
+        p[4],
+        Dual2::variable(root, 6),
+        p[5],
         is_call,
-    );
-    let residual =
-        |x: T| JuQuadraticEngine::price(spot, strike, rate, div, x, expiry, is_call) - target_price;
-    let fx = if TapeScope::try_with_active(|_| ()).is_some() {
-        T::from_f64(jet.d1[0])
-    } else {
-        let h = 1e-5;
-        (JuQuadraticEngine::price(
-            spot,
-            strike,
-            rate,
-            div,
-            T::from_f64(root + h),
-            expiry,
-            is_call,
-        ) - JuQuadraticEngine::price(
-            spot,
-            strike,
-            rate,
-            div,
-            T::from_f64(root - h),
-            expiry,
-            is_call,
-        )) / (2.0 * h)
+    ) - p[0];
+    let fx = residual.d1[6];
+    if !residual.all_lanes_finite()
+        || fx == 0.0
+        || residual.val.abs() > 1e-9 * target_price.val().abs().max(1.0)
+    {
+        return Err("unidentifiable American implied volatility".into());
+    }
+    let grad: [f64; 6] = core::array::from_fn(|i| -residual.d1[i] / fx);
+    let term = Jet2Term {
+        grad: grad.map(ScaledJetCoeff::from_f64),
+        hess: core::array::from_fn(|i| {
+            core::array::from_fn(|j| {
+                ScaledJetCoeff::from_f64(
+                    -(residual.d2[i][j]
+                        + residual.d2[6][i] * grad[j]
+                        + residual.d2[6][j] * grad[i]
+                        + residual.d2[6][6] * grad[i] * grad[j])
+                        / fx,
+                )
+            })
+        }),
     };
-    Ok(ift_lift_1d(root, residual, fx, jet.d2[0][0]))
+    let out = T::lift_jet2(&inputs, root, &term);
+    if out.all_lanes_finite() {
+        Ok(out)
+    } else {
+        Err("non-finite American implied-volatility jet".into())
+    }
 }
 
 pub fn american_implied_vol_typed<T: Real>(

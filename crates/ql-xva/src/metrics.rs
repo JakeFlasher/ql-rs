@@ -182,6 +182,23 @@ pub fn compute_brigo_pallavicini_ctd_collateral_and_closeout_xva<T: Real>(
         .csa_spread_ccy1
         .max_val(s.csa_spread_ccy2)
         .max_val(s.csa_spread_ccy3);
+    if s.maturity.val() == 0.0 {
+        let df = (-s.base_ois_rate * s.maturity).exp();
+        let csa_df = (-(s.base_ois_rate + maxs) * s.maturity).exp();
+        let bcva = (s.cpty_hazard_rate * s.cpty_lgd * s.notional_mtm.max_val(T::zero())
+            - s.own_hazard_rate * s.own_lgd * (-s.notional_mtm).max_val(T::zero()))
+            * s.maturity;
+        return BrigoPallaviciniCtdCollateralXvaReport {
+            single_ccy1_discount_factor: df,
+            intrinsic_max_csa_discount_factor: csa_df,
+            ctd_stochastic_csa_discount_factor: csa_df,
+            ctd_collateral_switch_option_value: T::zero(),
+            effective_ctd_spread_pickup_bps: T::zero(),
+            risk_free_closeout_bcva: bcva,
+            replacement_cost_closeout_bcva: bcva,
+            closeout_contagion_spread_impact: T::zero(),
+        };
+    }
     let degenerate = s.csa_correlation.val() > 0.999
         && (s.csa_spread_ccy1 - s.csa_spread_ccy2).abs().val() < 1e-12
         && (s.csa_spread_ccy2 - s.csa_spread_ccy3).abs().val() < 1e-12
@@ -193,7 +210,7 @@ pub fn compute_brigo_pallavicini_ctd_collateral_and_closeout_xva<T: Real>(
     let mut mus = Vec::with_capacity(n);
     for k in 0..n {
         let t = T::from_f64(k as f64 + 0.5) * dt;
-        if degenerate {
+        if degenerate || s.maturity.val() == 0.0 {
             mus.push(maxs);
             integ += maxs * dt;
             continue;
@@ -224,8 +241,7 @@ pub fn compute_brigo_pallavicini_ctd_collateral_and_closeout_xva<T: Real>(
     let intrinsic = d1 * (-maxs * s.maturity).exp();
     let stochastic = d1 * (-integ).exp();
     let ctd = (intrinsic - stochastic).max_val(T::zero());
-    let pickup = T::from_f64(1e4) * (intrinsic.ln() - stochastic.ln())
-        / s.maturity.max_val(T::from_f64(1e-12));
+    let pickup = (mus.iter().copied().fold(T::zero(), |a, x| a + x) / n as f64 - maxs) * 1e4;
     let mut cva = T::zero();
     let mut theta_next = T::zero();
     let mut theta = T::zero();
@@ -1979,8 +1995,71 @@ pub fn compute_crepey_bielecki_marshall_olkin_bilateral_xva<T: Real>(
         independent_copula_cva_bias: indep_bias,
     }
 }
+#[inline]
 pub fn evaluate_crepey_bielecki_brigo_marshall_olkin_xva<T: Real>(
     s: &CrepeyBieleckiMarshallOlkinBilateralXvaSpec<T>,
 ) -> CrepeyBieleckiMarshallOlkinBilateralXvaReport<T> {
     compute_crepey_bielecki_marshall_olkin_bilateral_xva(s)
+}
+
+/// Checked midpoint CTD model. At zero maturity the selected limit is returned;
+/// a stochastic switching option need not have a classical time Hessian there.
+pub fn try_compute_brigo_pallavicini_ctd_collateral_and_closeout_xva<T: Real>(
+    s: &BrigoPallaviciniCtdCollateralXvaSpec<T>,
+) -> Result<BrigoPallaviciniCtdCollateralXvaReport<T>, crate::SaCvaErrorV16> {
+    use crate::SaCvaErrorV16 as E;
+    let values = [
+        s.notional_mtm,
+        s.maturity,
+        s.base_ois_rate,
+        s.csa_spread_ccy1,
+        s.csa_spread_ccy2,
+        s.csa_spread_ccy3,
+        s.csa_mean_reversion,
+        s.csa_vol_ccy1,
+        s.csa_vol_ccy2,
+        s.csa_vol_ccy3,
+        s.csa_correlation,
+        s.cpty_hazard_rate,
+        s.cpty_lgd,
+        s.own_hazard_rate,
+        s.own_lgd,
+        s.exposure_volatility,
+    ];
+    if values.iter().any(|x| !x.all_lanes_finite()) {
+        return Err(E::NonFinite("CTD input".into()));
+    }
+    if [
+        s.maturity,
+        s.csa_vol_ccy1,
+        s.csa_vol_ccy2,
+        s.csa_vol_ccy3,
+        s.cpty_hazard_rate,
+        s.own_hazard_rate,
+        s.exposure_volatility,
+    ]
+    .iter()
+    .any(|x| x.val() < 0.0)
+        || !(-0.5..=1.0).contains(&s.csa_correlation.val())
+        || [s.cpty_lgd, s.own_lgd]
+            .iter()
+            .any(|x| !(0.0..=1.0).contains(&x.val()))
+    {
+        return Err(E::InvalidParameter("CTD domain".into()));
+    }
+    let report = compute_brigo_pallavicini_ctd_collateral_and_closeout_xva(s);
+    let outputs = [
+        report.single_ccy1_discount_factor,
+        report.intrinsic_max_csa_discount_factor,
+        report.ctd_stochastic_csa_discount_factor,
+        report.ctd_collateral_switch_option_value,
+        report.effective_ctd_spread_pickup_bps,
+        report.risk_free_closeout_bcva,
+        report.replacement_cost_closeout_bcva,
+        report.closeout_contagion_spread_impact,
+    ];
+    if outputs.iter().any(|x| !x.all_lanes_finite()) || outputs[..4].iter().any(|x| x.val() < 0.0) {
+        return Err(E::Numerical("CTD output".into()));
+    }
+    Ok(report)
 }

@@ -110,7 +110,7 @@ impl BytecodeProgram {
                 self.num_vars
             ));
         }
-        Ok(self.eval_path(spots, rate, vars, stack))
+        self.eval_path_impl::<T, true>(spots, rate, vars, stack, &[])
     }
 
     fn validate_string(&self) -> Result<(), String> {
@@ -247,6 +247,18 @@ impl BytecodeProgram {
         stack: &mut Vec<T>,
         discounts: &[T],
     ) -> T {
+        self.eval_path_impl::<T, false>(spots, rate, vars, stack, discounts)
+            .expect("unchecked interpreter cannot return an error")
+    }
+
+    fn eval_path_impl<T: Real, const CHECKED: bool>(
+        &self,
+        spots: &[T],
+        rate: T,
+        vars: &mut [T],
+        stack: &mut Vec<T>,
+        discounts: &[T],
+    ) -> Result<T, String> {
         vars.fill(T::zero());
         stack.clear();
         let mut pv = T::zero();
@@ -298,8 +310,15 @@ impl BytecodeProgram {
                     alive *= T::one() - w;
                 }
             }
+            if CHECKED
+                && (!pv.all_lanes_finite()
+                    || !alive.all_lanes_finite()
+                    || stack.last().is_some_and(|x| !x.all_lanes_finite()))
+            {
+                return Err(format!("non-finite arithmetic at pc {pc}"));
+            }
         }
-        pv
+        Ok(pv)
     }
 }
 fn bin<T: Real, F: Fn(T, T) -> T>(s: &mut Vec<T>, f: F) {
@@ -394,7 +413,8 @@ impl ScriptMcEngine {
     pub fn price_gbm<T: Real>(&self, p: &BytecodeProgram, spot: T, vol: T, rate: T, div: T) -> T {
         p.validate_typed()
             .expect("ScriptMcEngine::price_gbm requires a validated program");
-        self.run_gbm(p, spot, vol, rate, div)
+        self.run_gbm::<T, false>(p, spot, vol, rate, div)
+            .expect("unchecked GBM cannot return an error")
     }
 
     /// Checked GBM entry point for externally assembled bytecode.  Validation
@@ -421,10 +441,18 @@ impl ScriptMcEngine {
                     .into(),
             ));
         }
-        Ok(self.run_gbm(p, spot, vol, rate, div))
+        self.run_gbm::<T, true>(p, spot, vol, rate, div)
+            .map_err(ScriptError::InvalidProgram)
     }
 
-    fn run_gbm<T: Real>(&self, p: &BytecodeProgram, spot: T, vol: T, rate: T, div: T) -> T {
+    fn run_gbm<T: Real, const CHECKED: bool>(
+        &self,
+        p: &BytecodeProgram,
+        spot: T,
+        vol: T,
+        rate: T,
+        div: T,
+    ) -> Result<T, String> {
         let rng = ql_mc::PhiloxRng::new(self.seed);
         let n = self.n_paths.max(1);
         let mut sum = T::zero();
@@ -475,12 +503,18 @@ impl ScriptMcEngine {
                     pos[j] = sp;
                     neg[j] = sn;
                 }
-                let a = p.eval_path_with_discounts(&pos, rate, &mut vars, &mut stack, &discounts);
-                let b = p.eval_path_with_discounts(&neg, rate, &mut vars, &mut stack, &discounts);
+                let a =
+                    p.eval_path_impl::<T, CHECKED>(&pos, rate, &mut vars, &mut stack, &discounts)?;
+                let b =
+                    p.eval_path_impl::<T, CHECKED>(&neg, rate, &mut vars, &mut stack, &discounts)?;
                 sum += (a + b) * half;
             }
         }
-        sum / T::from_f64(n as f64)
+        let value = sum / T::from_f64(n as f64);
+        if CHECKED && !value.all_lanes_finite() {
+            return Err("non-finite GBM average".into());
+        }
+        Ok(value)
     }
 }
 

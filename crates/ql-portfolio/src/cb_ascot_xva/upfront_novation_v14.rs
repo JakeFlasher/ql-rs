@@ -10,6 +10,8 @@ use ql_time::Date;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
+type UpfrontNodeKeyV16 = (String, String, usize, usize);
+
 #[derive(Clone, Debug, Default)]
 struct PrimitiveNodeV14 {
     mark: f64,
@@ -136,6 +138,8 @@ type UpfrontPriceChannelsV14<const Q: usize> = (
 /// quote curves.  Callers that have several scenarios/paths can clone the
 /// returned node and set its `(scenario, path, time_index)` coordinates; all
 /// scalar lanes remain native `Dual2<Q>` values from the supplied curves.
+/// At exact zero volatility/ATM, the volatility lane is the selected right
+/// derivative; it is not a smooth joint spot/volatility Hessian.
 pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
     market: &ConvertibleCurveQuotePullbackV14<Q>,
     hedges: &[ConvertibleUpfrontHedgeAxisV14],
@@ -294,13 +298,13 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
         let intrinsic = signed_m.max_val(T::zero());
         match unit {
             BucketedVolQuoteUnitV14::DecimalNormal => {
-                if std_dev.val().abs() <= 1e-14 {
-                    let right_vega = if signed_m.val().abs() <= 1e-14 {
+                if std_dev.val() == 0.0 {
+                    let right_vega = if signed_m.val() == 0.0 {
                         scale * sqrt_tau * T::from_f64(0.398_942_280_401_432_7)
                     } else {
                         T::zero()
                     };
-                    Ok((scale * intrinsic, right_vega))
+                    Ok((scale * intrinsic + sigma * right_vega, right_vega))
                 } else {
                     let d = signed_m / std_dev;
                     Ok((
@@ -310,19 +314,20 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
                 }
             }
             BucketedVolQuoteUnitV14::DecimalLognormal => {
-                if strike == 0.0 || std_dev.val().abs() <= 1e-14 {
-                    let right_vega = if strike > 0.0
-                        && signed_m.val().abs() <= 1e-14
-                        && std_dev.val().abs() <= 1e-14
-                    {
-                        scale
-                            * forward.max_val(T::zero())
-                            * sqrt_tau
-                            * T::from_f64(0.398_942_280_401_432_7)
-                    } else {
-                        T::zero()
-                    };
-                    return Ok((scale * intrinsic, right_vega));
+                if forward.val() <= 0.0 {
+                    return Err(invalid("lognormal forward must be positive"));
+                }
+                if strike == 0.0 || std_dev.val() == 0.0 {
+                    let right_vega =
+                        if strike > 0.0 && signed_m.val() == 0.0 && std_dev.val() == 0.0 {
+                            scale
+                                * forward.max_val(T::zero())
+                                * sqrt_tau
+                                * T::from_f64(0.398_942_280_401_432_7)
+                        } else {
+                            T::zero()
+                        };
+                    return Ok((scale * intrinsic + sigma * right_vega, right_vega));
                 }
                 if forward.val() <= 0.0 {
                     return Err(invalid("lognormal forward must be positive"));
@@ -383,6 +388,8 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
                         }
                     };
                     let up_sigma = sigma + shock;
+                    // Scenario repricing proxy: the normal down-shock is clipped at zero,
+                    // so it is not a symmetric finite-difference Hessian.
                     let down_sigma = (sigma - shock).max_val(Dual2::from_value(0.0));
                     let up_value =
                         european_option(forward, *strike, up_sigma, tau, df, unit, *is_call)?.0;
@@ -862,7 +869,6 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
     fn validate(&self) -> Result<usize, ConvertibleCurveQuoteSearchErrorV14> {
         if self.legal_sets.is_empty()
             || self.decision_nodes.is_empty()
-            || self.max_evaluations == 0
             || self.scenario_weights.is_empty()
         {
             return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
@@ -1408,97 +1414,38 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
         indices: &[usize],
         scenario_index: usize,
         netting_set_id: Option<&str>,
-    ) -> BTreeMap<(usize, usize), PrimitiveNodeV14> {
-        let hedge_offset = self.request.compression.len() + self.request.novations.len();
-        let mut nodes = BTreeMap::new();
-        for (i, h) in self.request.hedges.iter().enumerate() {
-            if !self.node_scenario_mask[h.node][scenario_index]
-                || netting_set_id.is_some_and(|id| id != h.netting_set_id)
-            {
-                continue;
-            }
-            let q = self.request.hedges[i].quantity_choices[indices[hedge_offset + i]] as f64;
-            let Some(tape) = self.tape(&h.id) else {
-                continue;
-            };
-            for node in tape
-                .nodes
-                .iter()
-                .filter(|node| node.scenario == scenario_index)
-            {
-                let entry = nodes
-                    .entry((node.path, node.time_index))
-                    .or_insert_with(|| PrimitiveNodeV14 {
-                        delta: vec![0.0; node.delta_channels.len()],
-                        ..Default::default()
-                    });
-                entry.mark += q * node.mark.val;
-                entry.paid_cash += q * node.paid_cash.val;
-                if entry.delta.len() < node.delta_channels.len() {
-                    entry.delta.resize(node.delta_channels.len(), 0.0);
-                }
-                for (j, x) in node.delta_channels.iter().enumerate() {
-                    entry.delta[j] += q * x.val;
-                }
-                for x in &node.vega_channels {
-                    if let Some((_, _, cash)) =
-                        entry.vega.iter_mut().find(|(id, _, _)| id == &x.factor_id)
-                    {
-                        *cash += q * x.cash_vega_per_unit_vol.val;
-                    } else {
-                        entry.vega.push((
-                            x.factor_id.clone(),
-                            x.volatility.val,
-                            q * x.cash_vega_per_unit_vol.val,
-                        ));
-                    }
-                }
-                for x in &node.curvature_repricing {
-                    if let Some((_, base, up, down)) = entry
-                        .curvature
-                        .iter_mut()
-                        .find(|(id, _, _, _)| id == &x.factor_id)
-                    {
-                        *base += q * x.base_value.val;
-                        *up += q * x.up_value.val;
-                        *down += q * x.down_value.val;
-                    } else {
-                        entry.curvature.push((
-                            x.factor_id.clone(),
-                            q * x.base_value.val,
-                            q * x.up_value.val,
-                            q * x.down_value.val,
-                        ));
-                    }
-                }
-            }
-        }
-        for set in self.request.legal_sets {
-            if !set
-                .original_bindings
-                .iter()
-                .any(|binding| binding.signed_face_notional != 0.0)
-            {
-                continue;
-            }
-            if netting_set_id.is_some_and(|id| id != set.config.csa.netting_set_id) {
-                continue;
-            }
-            for (trade_index, lots) in set.original_signed_lots.iter().enumerate() {
-                if *lots == 0 {
-                    continue;
-                }
-                let entry = nodes.entry((0, 0)).or_insert_with(|| PrimitiveNodeV14 {
-                    delta: vec![0.0],
-                    ..Default::default()
-                });
-                if entry.delta.is_empty() {
-                    entry.delta.push(0.0);
-                }
-                entry.delta[0] += *lots as f64 * set.face_per_lot[trade_index];
-            }
-        }
-        nodes
+        remaining: &[Vec<Vec<i64>>],
+    ) -> BTreeMap<UpfrontNodeKeyV16, PrimitiveNodeV14> {
+        self.filtered_dual_nodes(indices, scenario_index, netting_set_id, remaining)
+            .into_iter()
+            .map(|(key, node)| {
+                (
+                    key,
+                    PrimitiveNodeV14 {
+                        mark: node.mark.val,
+                        paid_cash: node.paid_cash.val,
+                        delta: node.delta.into_iter().map(|x| x.val).collect(),
+                        vega: node
+                            .vega
+                            .into_iter()
+                            .map(|x| (x.factor_id, x.volatility.val, x.cash_vega_per_unit_vol.val))
+                            .collect(),
+                        curvature: node
+                            .curvature
+                            .into_iter()
+                            .map(|x| {
+                                (
+                                    x.factor_id,
+                                    x.base_value.val,
+                                    x.up_value.val,
+                                    x.down_value.val,
+                                )
+                            })
+                            .collect(),
+                    },
+                )
+            })
+            .collect()
     }
 
     fn filtered_dual_nodes(
@@ -1506,7 +1453,8 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
         indices: &[usize],
         scenario_index: usize,
         netting_set_id: Option<&str>,
-    ) -> BTreeMap<(usize, usize), DualPrimitiveNodeV14<Q>> {
+        remaining: &[Vec<Vec<i64>>],
+    ) -> BTreeMap<UpfrontNodeKeyV16, DualPrimitiveNodeV14<Q>> {
         let hedge_offset = self.request.compression.len() + self.request.novations.len();
         let mut nodes = BTreeMap::new();
         for (i, h) in self.request.hedges.iter().enumerate() {
@@ -1527,7 +1475,12 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
                 .filter(|node| node.scenario == scenario_index)
             {
                 let entry = nodes
-                    .entry((node.path, node.time_index))
+                    .entry((
+                        h.netting_set_id.clone(),
+                        currency_key(&h.currency),
+                        node.path,
+                        node.time_index,
+                    ))
                     .or_insert_with(|| DualPrimitiveNodeV14 {
                         mark: Dual2::from_value(0.0),
                         paid_cash: Dual2::from_value(0.0),
@@ -1580,6 +1533,35 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
                 }
             }
         }
+        let leaf = self.leaf_node_for_scenario[scenario_index];
+        for (set_index, set) in self.request.legal_sets.iter().enumerate() {
+            if netting_set_id.is_some_and(|id| id != set.config.csa.netting_set_id) {
+                continue;
+            }
+            for (trade_index, &lots) in remaining[leaf][set_index].iter().enumerate() {
+                if lots == 0 {
+                    continue;
+                }
+                let node = nodes
+                    .entry((
+                        set.config.csa.netting_set_id.to_owned(),
+                        currency_key(set.config.csa.currency),
+                        0,
+                        0,
+                    ))
+                    .or_insert_with(|| DualPrimitiveNodeV14 {
+                        mark: Dual2::from_value(0.0),
+                        paid_cash: Dual2::from_value(0.0),
+                        delta: vec![Dual2::from_value(0.0)],
+                        vega: Vec::new(),
+                        curvature: Vec::new(),
+                    });
+                if node.delta.is_empty() {
+                    node.delta.push(Dual2::from_value(0.0));
+                }
+                node.delta[0] += Dual2::from_value(lots as f64 * set.face_per_lot[trade_index]);
+            }
+        }
         nodes
     }
 
@@ -1588,12 +1570,14 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
         indices: &[usize],
         scenario_index: usize,
         netting_set_id: Option<&str>,
+        remaining: &[Vec<Vec<i64>>],
     ) -> Result<(f64, Vec<(usize, f64)>), AscotXvaError> {
-        let nodes = self.filtered_primitive_nodes(indices, scenario_index, netting_set_id);
+        let nodes =
+            self.filtered_primitive_nodes(indices, scenario_index, netting_set_id, remaining);
         let factors = self.request.bucketed_margin.factors();
         let mut total = 0.0;
         let mut margins = Vec::with_capacity(nodes.len());
-        for ((_, time_index), node) in nodes {
+        for ((_, _, _, time_index), node) in nodes {
             let vega = factors
                 .iter()
                 .map(|f| {
@@ -1653,9 +1637,10 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
         indices: &[usize],
         scenario_index: usize,
         netting_set_id: Option<&str>,
+        remaining: &[Vec<Vec<i64>>],
         spot_slot: usize,
     ) -> Result<(Dual2<Q>, bool), AscotXvaError> {
-        let nodes = self.filtered_dual_nodes(indices, scenario_index, netting_set_id);
+        let nodes = self.filtered_dual_nodes(indices, scenario_index, netting_set_id, remaining);
         let factors = self.request.bucketed_margin.factors();
         let mut total = Dual2::from_value(0.0);
         let mut kink = false;
@@ -1748,8 +1733,6 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
         let mut novated = 0.0;
         let mut channels = vec![zero_channels::<Q>(); self.tapes.len()];
         let mut desk_channels = vec![zero_channels::<Q>(); self.tapes.len()];
-        let mut primitive_nodes: BTreeMap<(usize, String, String, usize, usize), PrimitiveNodeV14> =
-            BTreeMap::new();
 
         for (axis, c) in self.request.compression.iter().enumerate() {
             let choice = indices[axis] as u64;
@@ -1863,59 +1846,9 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
                     }
                     let scenario_prob =
                         self.request.scenario_weights[node.scenario].1 / total_weight;
-                    let entry = primitive_nodes
-                        .entry((
-                            node.scenario,
-                            h.netting_set_id.clone(),
-                            currency_key(&h.currency),
-                            node.path,
-                            node.time_index,
-                        ))
-                        .or_insert_with(|| PrimitiveNodeV14 {
-                            delta: vec![0.0; node.delta_channels.len()],
-                            ..Default::default()
-                        });
-                    entry.mark += q * node.mark.val;
-                    entry.paid_cash += q * node.paid_cash.val;
-                    if entry.delta.len() < node.delta_channels.len() {
-                        entry.delta.resize(node.delta_channels.len(), 0.0);
-                    }
                     for (j, x) in node.delta_channels.iter().enumerate() {
-                        entry.delta[j] += q * x.val;
                         if j < 10 {
                             add_channel(&mut channels[ti][j], *x, q * scenario_prob);
-                        }
-                    }
-                    for x in &node.vega_channels {
-                        if let Some((_, volatility, cash)) =
-                            entry.vega.iter_mut().find(|(id, _, _)| id == &x.factor_id)
-                        {
-                            *volatility = x.volatility.val;
-                            *cash += q * x.cash_vega_per_unit_vol.val;
-                        } else {
-                            entry.vega.push((
-                                x.factor_id.clone(),
-                                x.volatility.val,
-                                q * x.cash_vega_per_unit_vol.val,
-                            ));
-                        }
-                    }
-                    for x in &node.curvature_repricing {
-                        if let Some((_, base, up, down)) = entry
-                            .curvature
-                            .iter_mut()
-                            .find(|(id, _, _, _)| id == &x.factor_id)
-                        {
-                            *base += q * x.base_value.val;
-                            *up += q * x.up_value.val;
-                            *down += q * x.down_value.val;
-                        } else {
-                            entry.curvature.push((
-                                x.factor_id.clone(),
-                                q * x.base_value.val,
-                                q * x.up_value.val,
-                                q * x.down_value.val,
-                            ));
                         }
                     }
                 }
@@ -1934,43 +1867,12 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
             }
         }
 
-        // Original legal-set claims are primitive exposures even when the
-        // policy has no hedge tape.  Keep them partitioned by CSA and
-        // currency, and use post-decision leaf inventory so compression and
-        // novation cannot disappear from the margin base.
-        for (scenario, _) in self.request.scenario_weights.iter().enumerate() {
-            let leaf = self.leaf_node_for_scenario[scenario];
-            for (set_index, set) in self.request.legal_sets.iter().enumerate() {
-                if !set
-                    .original_bindings
-                    .iter()
-                    .any(|binding| binding.signed_face_notional != 0.0)
-                {
-                    continue;
-                }
-                let currency = currency_key(set.config.csa.currency);
-                for (trade_index, lots) in remaining[leaf][set_index].iter().enumerate() {
-                    if *lots == 0 {
-                        continue;
-                    }
-                    let face = set.face_per_lot[trade_index] * *lots as f64;
-                    let entry = primitive_nodes
-                        .entry((
-                            scenario,
-                            set.config.csa.netting_set_id.to_owned(),
-                            currency.clone(),
-                            0,
-                            0,
-                        ))
-                        .or_insert_with(|| PrimitiveNodeV14 {
-                            delta: vec![0.0],
-                            ..Default::default()
-                        });
-                    if entry.delta.is_empty() {
-                        entry.delta.push(0.0);
-                    }
-                    entry.delta[0] += face;
-                }
+        let mut primitive_nodes = BTreeMap::new();
+        for scenario in 0..self.request.scenario_weights.len() {
+            for ((set, currency, path, time), node) in
+                self.filtered_primitive_nodes(indices, scenario, None, &remaining)
+            {
+                primitive_nodes.insert((scenario, set, currency, path, time), node);
             }
         }
 
@@ -2099,6 +2001,7 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
                             indices,
                             scenario_index,
                             Some(set_id),
+                            &remaining,
                         )?
                         .0
                     } else {
@@ -2111,6 +2014,7 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
                             indices,
                             scenario_index,
                             Some(set_id),
+                            &remaining,
                         )?
                         .1
                         .into_iter()
@@ -2174,6 +2078,7 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
                         indices,
                         scenario_index,
                         limit.netting_set_id.as_deref(),
+                        &remaining,
                         spot_slot,
                     )?;
                     let value = total_xva_jet.d2[spot_slot][spot_slot];
@@ -2352,6 +2257,9 @@ pub fn solve_convertible_curve_quote_upfront_hedge_and_novation_bnb<const Q: usi
     let mut priced = 0usize;
     let mut pruned = 0usize;
 
+    if grid.budget == 0 {
+        return Ok(grid.report_from_best(None, 0, 0, 0));
+    }
     if axes == 0 {
         let value =
             grid.evaluate(&[])
@@ -2441,6 +2349,28 @@ pub fn verify_convertible_curve_quote_upfront_enclosures_v14<const Q: usize>(
     Ok(checked)
 }
 
+fn channel_bits_equal_v16(
+    a: &[[ConvertibleQuoteJet; 10]],
+    b: &[[ConvertibleQuoteJet; 10]],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.iter().zip(b).all(|(a, b)| {
+                a.value.to_bits() == b.value.to_bits()
+                    && a.gradient.len() == b.gradient.len()
+                    && a.gradient
+                        .iter()
+                        .zip(&b.gradient)
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+                    && a.hessian.len() == b.hessian.len()
+                    && a.hessian.iter().zip(&b.hessian).all(|(a, b)| {
+                        a.len() == b.len()
+                            && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+                    })
+            })
+        })
+}
+
 impl ConvertibleCurveQuoteUpfrontReportV14 {
     pub fn validate_against<const Q: usize>(
         &self,
@@ -2456,14 +2386,13 @@ impl ConvertibleCurveQuoteUpfrontReportV14 {
         }
         if self.priced_leaves > self.canonical_points
             || self.pruned_points > self.canonical_points
-            || self.uncertified_nodes > self.canonical_points
-            || self.priced_leaves + self.pruned_points + self.uncertified_nodes
-                > self.canonical_points
+            || self.priced_leaves.checked_add(self.pruned_points) != Some(self.canonical_points)
             || (matches!(self.status, HedgeSearchStatus::GlobalGridOptimum)
                 && (self.canonical_points != self.total_points || self.winner.is_none()))
-            || (matches!(self.status, HedgeSearchStatus::InfeasibleGrid) && self.winner.is_some())
+            || (matches!(self.status, HedgeSearchStatus::InfeasibleGrid)
+                && (self.winner.is_some() || self.canonical_points != self.total_points))
             || (matches!(self.status, HedgeSearchStatus::BudgetLimitedBestFound)
-                && (self.canonical_points >= self.total_points || self.winner.is_none()))
+                && self.canonical_points >= self.total_points)
         {
             return Err(ConvertibleCurveQuoteSearchErrorV14::Leaf {
                 rank: 0,
@@ -2499,8 +2428,8 @@ impl ConvertibleCurveQuoteUpfrontReportV14 {
                 || !same_bits(&expected.stage_cash, &w.stage_cash)
                 || !same_bits(&expected.stage_fees, &w.stage_execution_fees)
                 || !same_bits(&expected.limits, &w.limits)
-                || expected.channels != w.quote_channels
-                || expected.desk_channels != w.desk_quote_channels
+                || !channel_bits_equal_v16(&expected.channels, &w.quote_channels)
+                || !channel_bits_equal_v16(&expected.desk_channels, &w.desk_quote_channels)
             {
                 return Err(ConvertibleCurveQuoteSearchErrorV14::Leaf {
                     rank: w.rank,
@@ -2539,8 +2468,8 @@ impl ConvertibleCurveQuoteUpfrontReportV14 {
                             .iter()
                             .map(|x| x.to_bits())
                             .eq(b.limits.iter().map(|x| x.to_bits()))
-                        && a.quote_channels == b.quote_channels
-                        && a.desk_quote_channels == b.desk_quote_channels
+                        && channel_bits_equal_v16(&a.quote_channels, &b.quote_channels)
+                        && channel_bits_equal_v16(&a.desk_quote_channels, &b.desk_quote_channels)
                 }
                 _ => false,
             }

@@ -28,6 +28,7 @@ pub struct GregoryCsaThresholdMtaCtdColvaReport<T: Real = f64> {
     pub ctd_collateral_switch_option_value: T,
 }
 
+#[inline]
 pub fn evaluate_gregory_csa_threshold_mta_and_ctd_colva<T: Real>(
     s: &GregoryCsaThresholdMtaCtdColvaSpec<T>,
 ) -> GregoryCsaThresholdMtaCtdColvaReport<T> {
@@ -104,6 +105,7 @@ pub struct TurlakovGreenKenyonWwrKvaReport<T: Real = f64> {
     pub green_kenyon_kva: T,
     pub total_wwr_cva_plus_kva: T,
 }
+#[inline]
 pub fn evaluate_turlakov_green_kenyon_wwr_and_kva<T: Real>(
     s: &TurlakovGreenKenyonWwrKvaSpec<T>,
 ) -> TurlakovGreenKenyonWwrKvaReport<T> {
@@ -173,6 +175,9 @@ pub struct GregorySaCvaEulerNettingReport<T: Real = f64> {
     pub netting_set_euler_allocation_error: T,
 }
 
+#[inline]
+/// Legacy two-factor educational proxy (m=1.25 and smoothed zero Vega/Euler error),
+/// not MAR50 SA-CVA. The checked sibling uses exact zero norms and m=1.
 pub fn evaluate_gregory_sa_cva_and_euler_netting_allocation<T: Real>(
     s: &GregorySaCvaEulerNettingSpec<T>,
 ) -> GregorySaCvaEulerNettingReport<T> {
@@ -250,6 +255,7 @@ fn evaluate_gregory_hull_white_wrong_way_risk_cva_bachelier_epe<T: Real>(mean: T
     mean * norm_cdf(d) + s * norm_pdf(d)
 }
 
+#[inline]
 pub fn evaluate_gregory_hull_white_wrong_way_risk_cva<T: Real>(
     spec: &GregoryHullWhiteWwrCvaSpec<T>,
 ) -> GregoryHullWhiteWwrCvaReport<T> {
@@ -320,6 +326,7 @@ pub struct GregoryAlbaneseFvaOverlapReport<T: Real = f64> {
     pub non_overlapping_net_fva_plus_dva: T,
 }
 
+#[inline]
 pub fn evaluate_gregory_albanese_fva_fca_fba_overlap<T: Real>(
     spec: &GregoryAlbaneseFvaOverlapSpec<T>,
 ) -> GregoryAlbaneseFvaOverlapReport<T> {
@@ -395,6 +402,7 @@ fn evaluate_gregory_pykhtin_csa_threshold_mta_cva_folded_normal_pos_mean<T: Real
     mu * norm_cdf(z) + std * norm_pdf(z)
 }
 
+#[inline]
 pub fn evaluate_gregory_pykhtin_csa_threshold_mta_cva<T: Real>(
     spec: &GregoryPykhtinCsaThresholdMtaCvaSpec<T>,
 ) -> GregoryPykhtinCsaThresholdMtaCvaReport<T> {
@@ -502,6 +510,7 @@ pub struct GregoryBreakClauseExtinguishableCvaReport<T: Real = f64> {
     pub break_clause_hedge_effectiveness: T,
 }
 
+#[inline]
 pub fn evaluate_gregory_break_clause_extinguishable_cva<T: Real>(
     spec: &GregoryBreakClauseExtinguishableCvaSpec<T>,
 ) -> GregoryBreakClauseExtinguishableCvaReport<T> {
@@ -591,6 +600,7 @@ pub struct GregoryKenyonSimmMvaFundingReport<T: Real = f64> {
     pub effective_annualized_mva_drag_bps: T,
 }
 
+#[inline]
 pub fn evaluate_gregory_kenyon_simm_mva_funding<T: Real>(
     spec: &GregoryKenyonSimmMvaFundingSpec<T>,
 ) -> GregoryKenyonSimmMvaFundingReport<T> {
@@ -666,6 +676,7 @@ pub struct BrigoCapponiCdsContagionGapCvaReport<T: Real = f64> {
     pub effective_protection_haircut_pct: T,
 }
 
+#[inline]
 pub fn evaluate_brigo_capponi_cds_contagion_gap_cva<T: Real>(
     spec: &BrigoCapponiCdsContagionGapCvaSpec<T>,
 ) -> BrigoCapponiCdsContagionGapCvaReport<T> {
@@ -755,6 +766,7 @@ fn bachelier_positive_part_expectation<T: Real>(mu: T, sigma: T) -> T {
     mu * norm_cdf(d) + sigma * norm_pdf(d)
 }
 
+#[inline]
 pub fn evaluate_pykhtin_brownian_bridge_mpor_cashflow_spike_epe<T: Real>(
     spec: &PykhtinMporCashflowSpikeEpeSpec<T>,
 ) -> PykhtinMporCashflowSpikeEpeReport<T> {
@@ -828,6 +840,7 @@ pub struct GregoryIncrementalMarginalNettingCvaReport<T: Real = f64> {
     pub bilateral_netting_benefit_ratio: T,
 }
 
+#[inline]
 pub fn evaluate_gregory_incremental_marginal_netting_set_cva<T: Real>(
     spec: &GregoryIncrementalMarginalNettingCvaSpec<T>,
 ) -> GregoryIncrementalMarginalNettingCvaReport<T> {
@@ -919,6 +932,7 @@ pub struct BurgardKjaerSemiReplicationXvaReport<T: Real = f64> {
     pub semi_replication_total_xva_charge: T,
 }
 
+#[inline]
 pub fn evaluate_burgard_kjaer_semi_replication_fva_cva_dva<T: Real>(
     spec: &BurgardKjaerSemiReplicationXvaSpec<T>,
 ) -> BurgardKjaerSemiReplicationXvaReport<T> {
@@ -997,6 +1011,7 @@ pub struct HullWhiteExponentialWwrCvaReport<T: Real = f64> {
     pub wwr_cva_multiplier_ratio: T,
 }
 
+#[inline]
 pub fn evaluate_hull_white_exponential_hazard_wrong_way_risk_cva<T: Real>(
     spec: &HullWhiteExponentialWwrCvaSpec<T>,
 ) -> HullWhiteExponentialWwrCvaReport<T> {
@@ -1085,6 +1100,7 @@ pub struct GregoryAlbaneseBilateralFtdCvaDvaReport<T: Real = f64> {
     pub net_bilateral_bcva: T,
 }
 
+#[inline]
 pub fn evaluate_gregory_albanese_bilateral_cva_dva_first_to_default_survival<T: Real>(
     spec: &GregoryAlbaneseBilateralFtdCvaDvaSpec<T>,
 ) -> GregoryAlbaneseBilateralFtdCvaDvaReport<T> {
@@ -1195,6 +1211,7 @@ pub struct AlbaneseCrepeySaCcrKvaAnalytics<T: Real> {
 
 /// Evaluates Basel III SA-CCR Exposure-at-Default ($EAD = 1.4 \cdot (RC + m \cdot \text{AddOn})$)
 /// and integrates Capital Valuation Adjustment ($KVA$) across a 4-point midpoint grid over $[0, T]$.
+#[inline]
 pub fn evaluate_albanese_crepey_sa_ccr_kadd_capital_xva<T: Real>(
     spec: &AlbaneseCrepeySaCcrKvaSpec<T>,
 ) -> AlbaneseCrepeySaCcrKvaAnalytics<T> {
@@ -1295,6 +1312,7 @@ pub struct BrigoPallaviciniCcpXvaAnalytics<T: Real> {
 
 /// Evaluates the Brigo–Pallavicini (2014) centrally cleared CCP valuation adjustments ($MVA$,
 /// residual tail-breach $CVA$, and Default Fund $DFVA$) via 4-point midpoint quadrature.
+#[inline]
 pub fn evaluate_brigo_pallavicini_ccp_default_fund_cva_mva<T: Real>(
     spec: &BrigoPallaviciniCcpXvaSpec<T>,
 ) -> BrigoPallaviciniCcpXvaAnalytics<T> {
@@ -1395,6 +1413,7 @@ pub struct GreenBaselLeverageRatioKvaAnalytics<T: Real> {
 
 /// Evaluates the Green (2015) / Albanese-Andersen (2015) Capital Valuation Adjustment (KVA)
 /// under the smooth binding maximum of RWA capital and Basel III Leverage Ratio capital.
+#[inline]
 pub fn evaluate_green_basel_leverage_ratio_rwa_hurdle_kva<T: Real>(
     spec: &GreenBaselLeverageRatioKvaSpec<T>,
 ) -> GreenBaselLeverageRatioKvaAnalytics<T> {
@@ -1491,6 +1510,7 @@ pub struct GreenKenyonTvaAnalytics<T: Real> {
 
 /// Evaluates the Green (2015, Ch. 16) / Kenyon & Green (2014) Tax Valuation Adjustment (TVA)
 /// across a 4-period survival-weighted exposure profile.
+#[inline]
 pub fn evaluate_green_kenyon_tax_valuation_adjustment_tva<T: Real>(
     spec: &GreenKenyonTvaSpec<T>,
 ) -> GreenKenyonTvaAnalytics<T> {
@@ -1583,6 +1603,7 @@ pub struct BurgardKjaerSemiReplicationFundingStrategyXvaAnalytics<T: Real> {
 
 /// Evaluates the Burgard & Kjaer (2011, Eqs. 19–27; 2013) semi-replication XVA charge
 /// across a 4-period joint survival-weighted exposure profile.
+#[inline]
 pub fn evaluate_burgard_kjaer_semi_replication_funding_strategy_xva<T: Real>(
     spec: &BurgardKjaerSemiReplicationFundingStrategyXvaSpec<T>,
 ) -> BurgardKjaerSemiReplicationFundingStrategyXvaAnalytics<T> {
@@ -1683,6 +1704,7 @@ pub struct GregoryIsdaSimmMvaAnalytics<T: Real> {
 
 /// Evaluates the Gregory (2020, Ch. 15) / Green (2015, Ch. 13) lifetime Margin Valuation
 /// Adjustment (MVA) across a 4-period amortizing ISDA SIMM profile.
+#[inline]
 pub fn evaluate_gregory_isda_simm_dynamic_initial_margin_mva<T: Real>(
     spec: &GregoryIsdaSimmMvaSpec<T>,
 ) -> GregoryIsdaSimmMvaAnalytics<T> {
@@ -1775,6 +1797,7 @@ fn csa_wwr_std_norm_pdf<T: Real>(x: T) -> T {
 /// Evaluates the exact Pykhtin & Rosen (2010) Euler marginal EPE and CVA decomposition
 /// $\text{EPE}_i^{\text{marg}} = \mathbb{E}[V_i \mathbf{1}_{\{V_P > 0\}}] = \mu_i \Phi(\mu_P/\sigma_P) + \frac{\operatorname{Cov}(V_i, V_P)}{\sigma_P}\phi(\mu_P/\sigma_P)$,
 /// satisfying exact Euler additivity $\text{CVA}_1^{\text{marg}} + \text{CVA}_2^{\text{marg}} \equiv \text{CVA}_P$.
+#[inline]
 pub fn evaluate_pykhtin_rosen_euler_marginal_cva_netting_allocation<T: Real>(
     spec: &PykhtinRosenMarginalCvaSpec<T>,
 ) -> PykhtinRosenMarginalCvaAnalytics<T> {
@@ -1863,6 +1886,7 @@ fn kenyon_green_csa_lva_mod_bachelier_call<T: Real>(mean: T, strike: T, std_dev:
 /// Evaluates the Kenyon & Green (2014; 2015) / Green (2015, Ch. 9) asymmetric CSA
 /// Collateral & Liquidity Valuation Adjustment:
 /// $$\text{LVA} = \int_0^T D(0, t)\Big(s_{\text{post}}\mathbb{E}[(-V_t - H_{\text{post}})^+] + s_{\text{rec}}\mathbb{E}[(V_t - H_{\text{rec}})^+]\Big)dt.$$
+#[inline]
 pub fn evaluate_kenyon_green_asymmetric_csa_collateral_liquidity_lva<T: Real>(
     spec: &KenyonGreenCsaLvaSpec<T>,
 ) -> KenyonGreenCsaLvaAnalytics<T> {
@@ -1931,6 +1955,7 @@ pub struct GregoryBrigoBilateralCvaDvaAnalytics<T: Real> {
 /// Evaluates the Gregory (2009; 2020, Ch. 14) & Brigo et al. (2011) bilateral CVA and DVA
 /// under Marshall–Olkin joint survival $S_{C,B}(t) = \exp\big(-(\lambda_C + \lambda_B - \lambda_{CB})t\big)$,
 /// accounting for survival conditioning and simultaneous default close-out splitting.
+#[inline]
 pub fn evaluate_gregory_brigo_first_to_default_bilateral_cva_dva<T: Real>(
     spec: &GregoryBrigoBilateralCvaDvaSpec<T>,
 ) -> GregoryBrigoBilateralCvaDvaAnalytics<T> {
@@ -1999,6 +2024,7 @@ pub struct AndersenPykhtinSokolMporDisputeAnalytics<T: Real> {
 
 /// Evaluates the Andersen, Pykhtin & Sokol (2017) MPoR exposure and CVA under partial
 /// variation-margin pass-through $\alpha_{\text{disp}}$ and unpaid trade cashflow spikes $\Delta C_{\text{paid}}$.
+#[inline]
 pub fn evaluate_andersen_pykhtin_sokol_mpor_dispute_spike_cva<T: Real>(
     spec: &AndersenPykhtinSokolMporDisputeSpec<T>,
 ) -> AndersenPykhtinSokolMporDisputeAnalytics<T> {
@@ -2137,6 +2163,7 @@ pub struct BrigoCapponiPallaviciniCdsContagionWwrAnalytics<T: Real> {
 /// Evaluates the Brigo, Capponi & Pallavicini (2014, §3.2) CDS protection CVA combining
 /// correlated spread diffusion $\exp(\frac{1}{2}\rho_{RC}\sigma_R\sqrt{T})$ and immediate
 /// default-contagion intensity jump $\lambda_R \mapsto \lambda_R(1 + \eta_{\text{jump}})$ at $\tau_C$.
+#[inline]
 pub fn evaluate_brigo_capponi_pallavicini_cds_contagion_wwr_cva<T: Real>(
     spec: &BrigoCapponiPallaviciniCdsContagionWwrSpec<T>,
 ) -> BrigoCapponiPallaviciniCdsContagionWwrAnalytics<T> {
@@ -2215,6 +2242,7 @@ pub struct CrepeyBichuchCapponiNonlinearXvaBsdeAnalytics<T: Real> {
 /// Evaluates the Crépey (2015, *Math. Finance* 25(1)) & Bichuch, Capponi & Sturm
 /// (2018, *Math. Finance* 28(2)) recursive nonlinear XVA BSDE with asymmetric
 /// unsecured borrowing ($s_f^+$) and lending ($s_f^-$) rates.
+#[inline]
 pub fn evaluate_crepey_bichuch_capponi_nonlinear_xva_bsde<T: Real>(
     spec: &CrepeyBichuchCapponiNonlinearXvaBsdeSpec<T>,
 ) -> CrepeyBichuchCapponiNonlinearXvaBsdeAnalytics<T> {
@@ -2308,6 +2336,7 @@ pub struct AndersenDuffieSongShareholderFvaOverhangAnalytics<T: Real> {
 /// indifference Funding Value Adjustment ($\text{FVA}_{\text{ADS}}$) as a
 /// Myers (1977) debt-overhang transfer from dealer shareholders to legacy
 /// unsecured bondholders.
+#[inline]
 pub fn evaluate_andersen_duffie_song_debt_overhang_fva<T: Real>(
     spec: &AndersenDuffieSongShareholderFvaOverhangSpec<T>,
 ) -> AndersenDuffieSongShareholderFvaOverhangAnalytics<T> {
@@ -2385,6 +2414,7 @@ pub struct AlbaneseCaenazzoCrepeyBilateralKvaMvaAnalytics<T: Real> {
 
 /// Evaluates the Albanese, Caenazzo & Crépey (2017) bilateral cost-of-capital
 /// KVA and initial-margin MVA with recursive retained-earnings capital discounting.
+#[inline]
 pub fn evaluate_albanese_caenazzo_crepey_bilateral_kva_mva<T: Real>(
     spec: &AlbaneseCaenazzoCrepeyBilateralKvaMvaSpec<T>,
 ) -> AlbaneseCaenazzoCrepeyBilateralKvaMvaAnalytics<T> {
@@ -2542,6 +2572,7 @@ pub struct GhamamiGlassermanClearingIncentiveMvaAnalytics<T: Real> {
 /// trading (10-day MPOR SIMM + bilateral CVA/KVA capital) and CCP central
 /// clearing (5-day MPOR IM + CCP default fund contribution), quantifying when
 /// post-crisis margin rules incentivize central clearing.
+#[inline]
 pub fn evaluate_ghamami_glasserman_clearing_incentive_mva<T: Real>(
     spec: &GhamamiGlassermanClearingIncentiveMvaSpec<T>,
 ) -> GhamamiGlassermanClearingIncentiveMvaAnalytics<T> {
@@ -2619,6 +2650,7 @@ pub struct CapponiChengClearinghouseMarginAnalytics<T: Real> {
 /// where higher default deadweight cost $\gamma_{\text{def}}$, higher default
 /// probability $\pi_{\text{def}}$, and higher CCP skin-in-the-game $s_{\text{SITG}}$
 /// raise the optimal initial margin $IM^*$ and compress tail default waterfall losses.
+#[inline]
 pub fn evaluate_capponi_cheng_clearinghouse_margin_skin_in_game<T: Real>(
     spec: &CapponiChengClearinghouseMarginSpec<T>,
 ) -> CapponiChengClearinghouseMarginAnalytics<T> {
@@ -2699,6 +2731,7 @@ pub struct BrigoFrancischelloPallaviciniCloseoutXvaAnalytics<T: Real> {
 /// close-out** (where the close-out payoff references the clean risk-free value
 /// $V_{\tau-}$, coupling first-to-default survival probabilities $\lambda_C + \lambda_B$):
 /// $$\hat{V}_{\text{rep}} = V_0 \exp(-s_{\text{rep}} T), \qquad \hat{V}_{\text{rf}} = V_0 \left[e^{-(\lambda_C + \lambda_B + s_F)T} + \frac{1 - e^{-(\lambda_C + \lambda_B + s_F)T}}{\lambda_C + \lambda_B + s_F}\left((1 - L_C)\lambda_C + (1 + L_B)\lambda_B\right)\right].$$
+#[inline]
 pub fn evaluate_brigo_francischello_pallavicini_closeout_xva<T: Real>(
     spec: &BrigoFrancischelloPallaviciniCloseoutXvaSpec<T>,
 ) -> BrigoFrancischelloPallaviciniCloseoutXvaAnalytics<T> {
@@ -2780,6 +2813,7 @@ pub struct PiterbargLouMulticurrencyCsaCtdAnalytics<T: Real> {
 /// $\mu_\Delta = s_2 - s_1 - c_{\text{switch}}$:
 /// $$\mathbb{E}\left[\max(s_1, s_2 - c_{\text{switch}})\right] = s_1 + \mu_\Delta \Phi\!\left(\frac{\mu_\Delta}{v}\right) + v\,\phi\!\left(\frac{\mu_\Delta}{v}\right),$$
 /// $$\text{CTD-COLVA} = E_0 \cdot T \cdot \mathbb{E}\left[\max(s_1, s_2 - c_{\text{switch}})\right].$$
+#[inline]
 pub fn evaluate_piterbarg_lou_multicurrency_csa_ctd_collateral<T: Real>(
     spec: &PiterbargLouMulticurrencyCsaCtdSpec<T>,
 ) -> PiterbargLouMulticurrencyCsaCtdAnalytics<T> {
@@ -2854,6 +2888,7 @@ pub struct GlassermanYangEntropyBoundedWwrCvaAnalytics<T: Real> {
 /// joint exposure-default distributions $Q$ within Kullback–Leibler divergence
 /// $D_{\text{KL}}(Q \parallel P_0) \le \eta_{\text{KL}}$:
 /// $$\text{CVA}_0 = \text{LGD}\,p_d\,\mu_E, \qquad \Delta\text{CVA}_{\text{WWR}}(\eta_{\text{KL}}) = \text{LGD}\sqrt{2\eta_{\text{KL}}\,p_d(1 - p_d)\left(\sigma_E^2 + (1 - p_d)\mu_E^2\right)} + \frac{1}{2}\eta_{\text{KL}}\,\text{LGD}\,p_d\,\sigma_E.$$
+#[inline]
 pub fn evaluate_glasserman_yang_entropy_bounded_wrong_way_cva<T: Real>(
     spec: &GlassermanYangEntropyBoundedWwrCvaSpec<T>,
 ) -> GlassermanYangEntropyBoundedWwrCvaAnalytics<T> {
@@ -2924,6 +2959,7 @@ pub struct BoCapponiContagionBilateralCvaAnalytics<T: Real> {
 /// Evaluates the Bo & Capponi (2015, *Finance and Stochastics* 19(2)) bilateral
 /// CVA model for credit derivatives portfolios under interacting-intensity
 /// default contagion between portfolio reference entities and the counterparty.
+#[inline]
 pub fn evaluate_bo_capponi_portfolio_contagion_bilateral_cva<T: Real>(
     spec: &BoCapponiContagionBilateralCvaSpec<T>,
 ) -> BoCapponiContagionBilateralCvaAnalytics<T> {
@@ -3002,6 +3038,7 @@ pub struct ContMincaCdsNetworkClearingXvaAnalytics<T: Real> {
 /// cascade and illiquidity contagion model, quantifying how multilateral
 /// compression $\nu_{\text{net}}$ and liquid buffers $B_{\text{liq}}$ mitigate
 /// inter-dealer default spirals.
+#[inline]
 pub fn evaluate_cont_minca_cds_network_clearing_spiral_xva<T: Real>(
     spec: &ContMincaCdsNetworkClearingXvaSpec<T>,
 ) -> ContMincaCdsNetworkClearingXvaAnalytics<T> {
@@ -3078,6 +3115,7 @@ pub struct CrepeySabbaghSongCapitalFundingXvaAnalytics<T: Real> {
 /// Evaluates the Crépey, Sabbagh & Song (2020, *SIFIN* 11(1)) anticipated-BSDE
 /// XVA framework where regulatory capital $\phi_{\text{fung}}\text{EC}_t$
 /// reduces unsecured treasury borrowing needs $(M_t - \phi_{\text{fung}}\text{EC}_t)^+$.
+#[inline]
 pub fn evaluate_crepey_sabbagh_song_capital_funding_kva_fva_overlap<T: Real>(
     spec: &CrepeySabbaghSongCapitalFundingXvaSpec<T>,
 ) -> CrepeySabbaghSongCapitalFundingXvaAnalytics<T> {
@@ -3563,6 +3601,7 @@ pub struct JohannesSundaresanCostlyCollateralSwapBasisReport<T: Real> {
 }
 
 /// Evaluates Johannes & Sundaresan (2007) costly collateralization valuation of interest-rate swaps.
+#[inline]
 pub fn evaluate_johannes_sundaresan_costly_collateral_swap_basis<T: Real>(
     cfg: &JohannesSundaresanCostlyCollateralSwapBasisConfig<T>,
 ) -> JohannesSundaresanCostlyCollateralSwapBasisReport<T> {
@@ -3648,6 +3687,7 @@ pub struct BiaisHeiderHoerovaMarginIncentiveXvaReport<T: Real> {
 }
 
 /// Evaluates Biais, Heider & Hoerova (2016) moral-hazard incentive-compatible margin and XVA.
+#[inline]
 pub fn evaluate_biais_heider_hoerova_margin_incentive_xva<T: Real>(
     cfg: &BiaisHeiderHoerovaMarginIncentiveXvaConfig<T>,
 ) -> BiaisHeiderHoerovaMarginIncentiveXvaReport<T> {
@@ -3739,6 +3779,7 @@ pub struct AroraGandhiLongstaffDealerCdsXvaReport<T: Real> {
 /// Evaluates the Arora, Gandhi & Longstaff (2012) dealer counterparty credit risk
 /// pricing model for CDS contracts under partial CSA collateralization and
 /// wrong-way dealer-reference correlation.
+#[inline]
 pub fn evaluate_arora_gandhi_longstaff_dealer_counterparty_cds_xva<T: Real>(
     cfg: &AroraGandhiLongstaffDealerCdsXvaConfig<T>,
 ) -> AroraGandhiLongstaffDealerCdsXvaReport<T> {
@@ -3827,6 +3868,7 @@ pub struct BrigoChourdakisCdsVolWwrCvaReport<T: Real> {
 /// Evaluates the Brigo & Chourdakis (2009) unilateral CVA on a payer CDS
 /// contract driven by CIR++ stochastic spread volatility and survival copula
 /// default correlation.
+#[inline]
 pub fn evaluate_brigo_chourdakis_cds_spread_vol_wwr_cva<T: Real>(
     cfg: &BrigoChourdakisCdsVolWwrCvaConfig<T>,
 ) -> BrigoChourdakisCdsVolWwrCvaReport<T> {
@@ -3908,6 +3950,7 @@ pub struct PallaviciniPeriniBrigoFundingReport<T: Real> {
 ///
 /// Reference: Pallavicini, A., Perini, D. & Brigo, D. (2012), *"Funding, Collateral and Hedging:
 /// Uncovering the Mechanics and the Subtleties of Funding Valuation Adjustments"*, *Risk Books* / *arXiv:1210.3811*.
+#[inline]
 pub fn evaluate_pallavicini_perini_brigo_nonlinear_funding_collateral_xva<T: Real>(
     cfg: &PallaviciniPeriniBrigoFundingConfig<T>,
 ) -> PallaviciniPeriniBrigoFundingReport<T> {
@@ -4001,6 +4044,7 @@ pub struct FujiiTakahashiAsymmetricCollateralXvaReport<T: Real> {
 ///
 /// Reference: Fujii, M. & Takahashi, A. (2012), *"Derivative Pricing under Asymmetric and Imperfect
 /// Collateralization and CVA"*, *Quantitative Finance* 12(12), 1829–1846.
+#[inline]
 pub fn evaluate_fujii_takahashi_asymmetric_collateral_cva<T: Real>(
     cfg: &FujiiTakahashiAsymmetricCollateralXvaConfig<T>,
 ) -> FujiiTakahashiAsymmetricCollateralXvaReport<T> {
@@ -5327,6 +5371,7 @@ pub struct BrigoBuescuMoriniCloseoutMetrics<S: Real> {
 }
 
 /// Evaluates the Brigo, Buescu & Morini (2012) risk-free vs replacement closeout bilateral CVA.
+#[inline]
 pub fn evaluate_brigo_buescu_morini_closeout_convention_cva<S: Real>(
     spec: &BrigoBuescuMoriniCloseoutSpec<S>,
 ) -> BrigoBuescuMoriniCloseoutMetrics<S> {
@@ -5412,6 +5457,7 @@ pub struct BichuchCapponiSturmXvaBandMetrics<S: Real> {
 }
 
 /// Evaluates the Bichuch, Capponi & Sturm (2018) arbitrage-free nonlinear BSDE XVA interval.
+#[inline]
 pub fn evaluate_bichuch_capponi_sturm_arbitrage_free_xva_band<S: Real>(
     spec: &BichuchCapponiSturmXvaBandSpec<S>,
 ) -> BichuchCapponiSturmXvaBandMetrics<S> {
@@ -5491,6 +5537,7 @@ pub struct PykhtinZhuMporCvaMetrics<S: Real> {
 }
 
 /// Evaluates the Pykhtin & Zhu (2007) MPOR, threshold, and MTA collateralized EPE and CVA.
+#[inline]
 pub fn evaluate_pykhtin_zhu_mpor_threshold_exposure_cva<S: Real>(
     spec: &PykhtinZhuMporCvaSpec<S>,
 ) -> PykhtinZhuMporCvaMetrics<S> {
@@ -5554,6 +5601,7 @@ pub struct CapponiFreiCollateralXvaMetrics<S: Real> {
 }
 
 /// Evaluates the Capponi & Frei (2015) bilateral compression and optimal collateral XVA metrics.
+#[inline]
 pub fn evaluate_capponi_frei_dynamic_collateral_optimization_xva<S: Real>(
     spec: &CapponiFreiCollateralXvaSpec<S>,
 ) -> CapponiFreiCollateralXvaMetrics<S> {
@@ -5620,6 +5668,7 @@ pub struct HullWhiteWrongWayCvaMetrics<S: Real> {
 }
 
 /// Evaluates the Hull & White (2012) exponential hazard-exposure wrong-way CVA model.
+#[inline]
 pub fn evaluate_hull_white_wrong_way_hazard_credit_cva<S: Real>(
     spec: &HullWhiteWrongWayCvaSpec<S>,
 ) -> HullWhiteWrongWayCvaMetrics<S> {
@@ -5692,6 +5741,7 @@ pub struct PiterbargCollateralCurrencyCsaMetrics<S> {
 
 /// Evaluates the Piterbarg (2012) multi-currency CSA cheapest-to-deliver
 /// collateral option value and correlation convexity adjustment.
+#[inline]
 pub fn evaluate_piterbarg_choice_of_collateral_currency_csa_convexity<S: Real>(
     spec: &PiterbargCollateralCurrencyCsaSpec<S>,
 ) -> PiterbargCollateralCurrencyCsaMetrics<S> {
@@ -5759,6 +5809,7 @@ pub struct GhamamiGoldbergBilateralCvaMetrics<S> {
 
 /// Evaluates the Ghamami & Goldberg (2014) bilateral stochastic-intensity
 /// wrong-way CVA and DVA.
+#[inline]
 pub fn evaluate_ghamami_goldberg_bilateral_collateral_cva<S: Real>(
     spec: &GhamamiGoldbergBilateralCvaSpec<S>,
 ) -> GhamamiGoldbergBilateralCvaMetrics<S> {
@@ -5836,6 +5887,7 @@ pub struct BcppCollateralRehypothecationCvaMetrics<S> {
 
 /// Evaluates the Brigo, Capponi, Pallavicini & Papatheodorou (2011)
 /// collateralized CVA under segregated vs. re-hypothecated margining.
+#[inline]
 pub fn evaluate_brigo_capponi_pallavicini_papatheodorou_collateral_cva<S: Real>(
     spec: &BcppCollateralRehypothecationCvaSpec<S>,
 ) -> BcppCollateralRehypothecationCvaMetrics<S> {
@@ -5906,6 +5958,7 @@ pub struct CrepeySongImmersionBeyondXvaMetrics<S> {
 
 /// Evaluates the Crépey & Song (2016) CVA and FVA under non-immersion
 /// wrong-way default exposure jumps.
+#[inline]
 pub fn evaluate_crepey_song_immersion_beyond_wrong_way_xva<S: Real>(
     spec: &CrepeySongImmersionBeyondXvaSpec<S>,
 ) -> CrepeySongImmersionBeyondXvaMetrics<S> {
@@ -5971,6 +6024,7 @@ pub struct LouEconomicCollateralValueMetrics<S> {
 
 /// Evaluates the Lou (2015) economic value of collateral ($\text{EVC}$) and
 /// encumbrance-adjusted collateral discount rate.
+#[inline]
 pub fn evaluate_lou_economic_value_of_collateral_xva<S: Real>(
     spec: &LouEconomicCollateralValueSpec<S>,
 ) -> LouEconomicCollateralValueMetrics<S> {
@@ -6038,6 +6092,7 @@ pub struct GregoryTwoFacedBilateralCvaMetrics<S: Real> {
 /// Evaluates the Gregory (2009) bilateral counterparty risk ("two-faced" BCVA) formula,
 /// conditioning counterparty default losses on the institution's own survival and institution
 /// default gains on the counterparty's survival under correlated default intensities.
+#[inline]
 pub fn evaluate_gregory_two_faced_bilateral_counterparty_cva<S: Real>(
     spec: &GregoryTwoFacedBilateralCvaSpec<S>,
 ) -> GregoryTwoFacedBilateralCvaMetrics<S> {
@@ -6116,6 +6171,7 @@ pub struct LomibaoZhuConditionalBridgeCvaMetrics<S: Real> {
 /// Evaluates the Lomibao & Zhu (2005) conditional valuation Brownian-bridge counterparty exposure
 /// and CVA formula, interpolating path-dependent positive exposures between coarse terminal simulation
 /// nodes $(V_0, V_T)$ with exact bridge variance $\frac{1}{4}\sigma_V^2 T$.
+#[inline]
 pub fn evaluate_lomibao_zhu_conditional_valuation_bridge_cva<S: Real>(
     spec: &LomibaoZhuConditionalBridgeCvaSpec<S>,
 ) -> LomibaoZhuConditionalBridgeCvaMetrics<S> {
@@ -6182,6 +6238,7 @@ pub struct KenyonPostCrisisBasisXvaMetrics<S: Real> {
 /// capturing both the multi-curve convexity adjustment between OIS discounting and tenor
 /// LIBOR projection and the wrong-way risk between systemic LIBOR-OIS basis widening and
 /// counterparty default intensity.
+#[inline]
 pub fn evaluate_kenyon_post_crisis_stochastic_basis_xva<S: Real>(
     spec: &KenyonPostCrisisBasisXvaSpec<S>,
 ) -> KenyonPostCrisisBasisXvaMetrics<S> {
@@ -6250,6 +6307,7 @@ pub struct BieleckiCrepeyMarkovianBsdeXvaMetrics<S: Real> {
 /// Evaluates the Bielecki & Crépey (2014) Markovian BSDE counterparty valuation and dynamic
 /// hedging engine, combining uncollateralized exposure gap CVA, nonlinear asymmetric funding
 /// BSDE drift, and residual jump-to-default hedging error.
+#[inline]
 pub fn evaluate_bielecki_crepey_markovian_bsde_bilateral_xva<S: Real>(
     spec: &BieleckiCrepeyMarkovianBsdeXvaSpec<S>,
 ) -> BieleckiCrepeyMarkovianBsdeXvaMetrics<S> {
@@ -6323,6 +6381,7 @@ pub struct RuizXvaDeskWrongWayMetrics<S: Real> {
 /// Evaluates the Ruiz (2015) XVA desk structural wrong-way risk multiplier, replacing the
 /// static Basel $\alpha = 1.4$ multiplier with the analytical exposure-hazard covariance
 /// ratio $\alpha_{\text{WWR}} = 1 + \rho_{\text{WWR}} \frac{\sigma_E}{\text{EPE}_{\text{ind}}} \sigma_\lambda \sqrt{T}$.
+#[inline]
 pub fn evaluate_ruiz_xva_desk_dynamic_wrong_way_multiplier<S: Real>(
     spec: &RuizXvaDeskWrongWaySpec<S>,
 ) -> RuizXvaDeskWrongWayMetrics<S> {
@@ -6389,6 +6448,7 @@ pub struct CanabarroDuffieLoanEquivalentMetrics<S: Real> {
 /// Evaluates the Canabarro & Duffie (2003) loan-equivalent counterparty credit exposure and CVA
 /// framework, deriving the analytical EPE profile of a netting set and the granularity/correlation
 /// multiplier $\alpha_{\text{CD}} \in [1.1, 1.6]$ that motivated the Basel II internal-models alpha factor.
+#[inline]
 pub fn evaluate_canabarro_duffie_epe_alpha_loan_equivalent_cva<S: Real>(
     spec: &CanabarroDuffieLoanEquivalentSpec<S>,
 ) -> CanabarroDuffieLoanEquivalentMetrics<S> {
@@ -6456,6 +6516,7 @@ pub struct DePriscoRosenExposureBridgeMetrics<S: Real> {
 /// Evaluates the De Prisco & Rosen (2005) stochastic exposure bridge model, correcting
 /// coarse Monte Carlo time-grid EPE profiles for intermediate cash-flow settlement spikes
 /// and intra-step Brownian-bridge volatility excursions.
+#[inline]
 pub fn evaluate_de_prisco_rosen_stochastic_exposure_bridge_cva<S: Real>(
     spec: &DePriscoRosenExposureBridgeSpec<S>,
 ) -> DePriscoRosenExposureBridgeMetrics<S> {
@@ -6520,6 +6581,7 @@ pub struct SkoglundChenCollateralWwrMetrics<S: Real> {
 /// that while CSA variation margin drastically lowers baseline independent CVA, it simultaneously
 /// makes the residual CVA far more sensitive (in relative multiplier terms) to wrong-way
 /// contagion jumps and MPOR gap risk at default.
+#[inline]
 pub fn evaluate_skoglund_chen_collateralized_wrong_way_risk_cva<S: Real>(
     spec: &SkoglundChenCollateralWwrSpec<S>,
 ) -> SkoglundChenCollateralWwrMetrics<S> {
@@ -6583,6 +6645,7 @@ pub struct RedonStochasticHazardWwrMetrics<S: Real> {
 /// Evaluates the Redon (2006) analytical wrong-way risk CVA framework under correlated
 /// log-normal hazard intensity and Gaussian market exposure factors, deriving the exponential
 /// Girsanov drift shift that scales default-conditional EPE relative to unconditional EPE.
+#[inline]
 pub fn evaluate_redon_stochastic_hazard_exposure_wrong_way_cva<S: Real>(
     spec: &RedonStochasticHazardWwrSpec<S>,
 ) -> RedonStochasticHazardWwrMetrics<S> {
@@ -6646,6 +6709,7 @@ pub struct SorensenBollierSwapDefaultMetrics<S> {
 /// Evaluates the Sorensen & Bollier (1994) swap default pricing formula, decomposing bilateral
 /// swap credit risk into a strip of European payer and receiver swaptions weighted by marginal
 /// default probabilities.
+#[inline]
 pub fn evaluate_sorensen_bollier_swap_default_replacement_cva<S: Real>(
     spec: &SorensenBollierSwapDefaultSpec<S>,
 ) -> SorensenBollierSwapDefaultMetrics<S> {
@@ -6714,6 +6778,7 @@ pub struct LiMercurioJumpAtDefaultWwrMetrics<S> {
 /// Evaluates the Li & Mercurio (2015) "Jumping with Default" wrong-way risk CVA model, where
 /// the underlying portfolio mark-to-market experiences a compensated jump of size $\gamma_J$
 /// precisely at the counterparty's default stopping time $\tau$.
+#[inline]
 pub fn evaluate_li_mercurio_jumping_with_default_wrong_way_cva<S: Real>(
     spec: &LiMercurioJumpAtDefaultWwrSpec<S>,
 ) -> LiMercurioJumpAtDefaultWwrMetrics<S> {
@@ -6782,6 +6847,7 @@ pub struct JarrowYuPrimarySecondaryContagionMetrics<S> {
 /// $\lambda_{2,0} + \Delta\lambda_{2\mid 1}$ at the primary firm's default time $\tau_1$, yielding
 /// the closed-form survival probability
 /// $$S_2(0,T) = \frac{\lambda_1 + \Delta\lambda_{2\mid 1}}{\lambda_1 + \Delta\lambda_{2\mid 1}} e^{-\lambda_{2,0} T} \dots = \frac{\Delta\lambda_{2\mid 1}}{\lambda_1 + \Delta\lambda_{2\mid 1}} e^{-(\lambda_1 + \lambda_{2,0})T} + \frac{\lambda_1}{\lambda_1 + \Delta\lambda_{2\mid 1}} e^{-(\lambda_{2,0} + \Delta\lambda_{2\mid 1})T}.$$
+#[inline]
 pub fn evaluate_jarrow_yu_primary_secondary_contagion_counterparty_cva<S: Real>(
     spec: &JarrowYuPrimarySecondaryContagionSpec<S>,
 ) -> JarrowYuPrimarySecondaryContagionMetrics<S> {
@@ -6848,6 +6914,7 @@ pub struct BiffisBlakePitottiSunLongevitySwapCvaMetrics<S> {
 /// collateralization in longevity swaps, balancing the reduction in CVA from CSA variation margin
 /// thresholds against the wrong-way amplification between falling interest rates, longevity
 /// improvements, and reinsurer credit stress.
+#[inline]
 pub fn evaluate_biffis_blake_pitotti_sun_collateralized_longevity_swap_cva<S: Real>(
     spec: &BiffisBlakePitottiSunLongevitySwapCvaSpec<S>,
 ) -> BiffisBlakePitottiSunLongevitySwapCvaMetrics<S> {
@@ -6919,6 +6986,7 @@ pub struct PicoultLoanEquivalentCvaMetrics<S> {
 /// Evaluates the Picoult (2005) Loan Equivalent Exposure (LEQ) and economic capital framework for
 /// OTC derivatives counterparty credit risk, combining the market-implied CVA on expected positive
 /// exposure with the economic capital cost of unexpected tail exposure ($\text{PFE} - \alpha \cdot \text{EPE}$).
+#[inline]
 pub fn evaluate_picoult_calibrated_loan_equivalent_exposure_cva<S: Real>(
     spec: &PicoultLoanEquivalentCvaSpec<S>,
 ) -> PicoultLoanEquivalentCvaMetrics<S> {
@@ -6986,6 +7054,7 @@ pub struct CooperMelloRiskySwapWealthTransferMetrics<S: Real> {
 
 /// Evaluates the Cooper–Mello (1991) equilibrium default risk of swaps and pari-passu
 /// bondholder-shareholder wealth transfer.
+#[inline]
 pub fn evaluate_cooper_mello_risky_swap_wealth_transfer_default_spread<S: Real>(
     spec: &CooperMelloRiskySwapWealthTransferSpec<S>,
 ) -> CooperMelloRiskySwapWealthTransferMetrics<S> {
@@ -7052,6 +7121,7 @@ pub struct LiptonSeppStructuralJumpCdsCvaMetrics<S: Real> {
 
 /// Evaluates the Lipton–Sepp (2009) 2D structural jump-diffusion CDS CVA engine capturing
 /// diffusive barrier correlation and simultaneous systemic jump-to-default wrong-way risk.
+#[inline]
 pub fn evaluate_lipton_sepp_structural_correlated_jump_cds_cva<S: Real>(
     spec: &LiptonSeppStructuralJumpCdsCvaSpec<S>,
 ) -> LiptonSeppStructuralJumpCdsCvaMetrics<S> {
@@ -7129,6 +7199,7 @@ pub struct HullWhiteFvaDvaIrrelevanceWedgeMetrics<S: Real> {
 /// Evaluates the Hull–White (2014) decomposition of dealer funding spreads into default-risk
 /// (`DVA2` bondholder transfer) and pure liquidity (`FVA`), quantifying the shareholder vs.
 /// economic fair-value wedge.
+#[inline]
 pub fn evaluate_hull_white_fva_dva_funding_spread_irrelevance_wedge<S: Real>(
     spec: &HullWhiteFvaDvaIrrelevanceWedgeSpec<S>,
 ) -> HullWhiteFvaDvaIrrelevanceWedgeMetrics<S> {
@@ -7194,6 +7265,7 @@ pub struct HugeLandoRatingBasedSwapMetrics<S: Real> {
 
 /// Evaluates the Huge–Lando (1999) Markov rating-transition two-sided defaultable swap model
 /// with rating-trigger termination clauses.
+#[inline]
 pub fn evaluate_huge_lando_rating_based_two_sided_swap_credit<S: Real>(
     spec: &HugeLandoRatingBasedSwapSpec<S>,
 ) -> HugeLandoRatingBasedSwapMetrics<S> {
@@ -7261,6 +7333,7 @@ pub struct LitzenbergerSwapDefaultInsensitivityMetrics<S: Real> {
 
 /// Evaluates the Litzenberger (1992) plain-vanilla swap credit-risk insensitivity and periodic
 /// reset attenuation model (*Journal of Finance* 47(3), 831-850).
+#[inline]
 pub fn evaluate_litzenberger_swap_default_insensitivity_asymmetric_reset_cva<S: Real>(
     spec: &LitzenbergerSwapDefaultInsensitivitySpec<S>,
 ) -> LitzenbergerSwapDefaultInsensitivityMetrics<S> {
@@ -7319,6 +7392,7 @@ pub struct DuffieLiuFloatingFixedSpreadMetrics<S: Real> {
 
 /// Evaluates the Duffie & Liu (2001) floating-versus-fixed credit spread wedge under correlated
 /// interest rates and default intensities (*Financial Review* 36(2), 1-36).
+#[inline]
 pub fn evaluate_duffie_liu_floating_fixed_credit_spread_swap_wedge<S: Real>(
     spec: &DuffieLiuFloatingFixedSpreadSpec<S>,
 ) -> DuffieLiuFloatingFixedSpreadMetrics<S> {
@@ -7384,6 +7458,7 @@ pub struct JarrowTurnbullDefaultableCrossCurrencySwapMetrics<S: Real> {
 
 /// Evaluates the Jarrow & Turnbull (1997) integrated market-and-credit risk valuation of
 /// single-currency vs cross-currency swaps (*Journal of Banking & Finance* 21(11-12), 1609-1629).
+#[inline]
 pub fn evaluate_jarrow_turnbull_defaultable_swap_cross_currency_credit<S: Real>(
     spec: &JarrowTurnbullDefaultableCrossCurrencySwapSpec<S>,
 ) -> JarrowTurnbullDefaultableCrossCurrencySwapMetrics<S> {
@@ -7450,6 +7525,7 @@ pub struct TitmanAsymmetricInfoSwapChoiceMetrics<S: Real> {
 
 /// Evaluates the Titman (1992) asymmetric information model of why high-quality borrowers prefer
 /// short-term debt coupled with an interest-rate swap (*Journal of Finance* 47(4), 1503-1516).
+#[inline]
 pub fn evaluate_titman_asymmetric_information_defaultable_swap_choice<S: Real>(
     spec: &TitmanAsymmetricInfoSwapChoiceSpec<S>,
 ) -> TitmanAsymmetricInfoSwapChoiceMetrics<S> {
@@ -7517,6 +7593,7 @@ pub struct PykhtinMporExposureMetrics<S: Real = f64> {
     pub discounted_exposure: S,
     pub collateral_benefit: S,
 }
+#[inline]
 pub fn evaluate_pykhtin_mpor_exposure<S: Real>(
     spec: &PykhtinMporExposureSpec<S>,
 ) -> PykhtinMporExposureMetrics<S> {
@@ -7717,6 +7794,30 @@ impl CheckedVegaCurvatureImModel {
         })
     }
 
+    /// Strict V16 binding: vega IDs equal model slots; curvature slot IDs explicitly
+    /// identify the model factor associated with each registry pair in the same order.
+    pub fn bind_registry_v16(
+        self,
+        registry: CheckedVegaCurvatureFactorRegistry,
+        curvature_slot_ids: &[String],
+    ) -> Result<CheckedVegaCurvatureImModelBinding, VegaCurvatureRegistryError> {
+        if Self::factor_ids(self.vega.as_ref())
+            != registry
+                .vega
+                .iter()
+                .map(|d| d.quote_id.clone())
+                .collect::<Vec<_>>()
+            || Self::factor_ids(self.curvature.as_ref()) != curvature_slot_ids
+            || curvature_slot_ids
+                .iter()
+                .enumerate()
+                .any(|(i, id)| curvature_slot_ids[..i].contains(id))
+        {
+            return Err(VegaCurvatureRegistryError::UnknownFactor);
+        }
+        self.bind_registry(registry)
+    }
+
     pub fn try_new_with_registry(
         self,
         registry: CheckedVegaCurvatureFactorRegistry,
@@ -7900,18 +8001,27 @@ impl CheckedVegaCurvatureImModelBinding {
                     if !seen.insert(canonical(&x.factor_ids)) {
                         return Err(VegaCurvatureRegistryError::DuplicateFactor);
                     }
-                    if x.units != descriptor.units
-                        && x.units != [descriptor.units[1], descriptor.units[0]]
-                    {
+                    let reversed = x.factor_ids != descriptor.factor_ids;
+                    let units = if reversed {
+                        [x.units[1], x.units[0]]
+                    } else {
+                        x.units
+                    };
+                    let shocks = if reversed {
+                        [x.shocks[1], x.shocks[0]]
+                    } else {
+                        x.shocks
+                    };
+                    if units != descriptor.units {
                         return Err(VegaCurvatureRegistryError::MismatchedUnit);
                     }
                     if x.shocks.iter().any(|s| !s.is_finite() || *s <= 0.0) || !x.hessian.finite() {
                         return Err(VegaCurvatureRegistryError::InvalidDescriptor);
                     }
                     ordered.push(CurvatureMarginProxy {
-                        factor_ids: x.factor_ids.clone(),
-                        units: x.units,
-                        shocks: x.shocks,
+                        factor_ids: descriptor.factor_ids.clone(),
+                        units,
+                        shocks,
                         hessian: x.hessian,
                     });
                 }
@@ -7926,4 +8036,120 @@ impl CheckedVegaCurvatureImModelBinding {
             .evaluate(delta, old_vega.as_deref(), old_curvature.as_deref(), scope)
             .map_err(|_| VegaCurvatureRegistryError::InvalidDescriptor)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GregorySaCvaEulerDiagnosticsV16<T: Real> {
+    pub report: GregorySaCvaEulerNettingReport<T>,
+    pub non_differentiable: bool,
+}
+
+/// Checked two-factor educational proxy, with m=1 and exact zero norms; not a
+/// substitute for the factor classification and all-class MAR50 V16 engine.
+#[inline]
+pub fn try_evaluate_gregory_sa_cva_and_euler_netting_allocation<T: Real>(
+    s: &GregorySaCvaEulerNettingSpec<T>,
+) -> Result<GregorySaCvaEulerDiagnosticsV16<T>, crate::SaCvaErrorV16> {
+    use crate::SaCvaErrorV16 as E;
+    let scalar = [
+        s.intra_bucket_corr_rho,
+        s.cva_vega_sensitivity,
+        s.vega_risk_weight,
+        s.cpty_hazard_rate,
+        s.cpty_lgd,
+        s.horizon_years,
+    ];
+    if scalar
+        .iter()
+        .chain(&s.cva_delta_sensitivities)
+        .chain(&s.cva_hedge_sensitivities)
+        .chain(&s.delta_risk_weights)
+        .chain(&s.subportfolio_exposures)
+        .chain(s.exposure_corr_3x3.iter().flatten())
+        .any(|x| !x.all_lanes_finite())
+    {
+        return Err(E::NonFinite("CVA/Euler inputs".into()));
+    }
+    if s.intra_bucket_corr_rho.val().abs() > 1.0
+        || [
+            s.delta_risk_weights[0],
+            s.delta_risk_weights[1],
+            s.vega_risk_weight,
+            s.cpty_hazard_rate,
+            s.cpty_lgd,
+            s.horizon_years,
+        ]
+        .iter()
+        .any(|x| x.val() < 0.0)
+        || s.cpty_lgd.val() > 1.0
+    {
+        return Err(E::InvalidParameter("CVA/Euler domain".into()));
+    }
+    let matrix = s
+        .exposure_corr_3x3
+        .iter()
+        .map(|row| row.iter().map(|x| x.val()).collect())
+        .collect::<Vec<_>>();
+    crate::frtb::psd_symmetric(&matrix, "exposure correlation")
+        .map_err(|e| E::InvalidParameter(e.to_string()))?;
+    let h =
+        std::array::from_fn::<_, 2, _>(|i| s.delta_risk_weights[i] * s.cva_hedge_sensitivities[i]);
+    let w = std::array::from_fn::<_, 2, _>(|i| {
+        s.delta_risk_weights[i] * (s.cva_delta_sensitivities[i] - s.cva_hedge_sensitivities[i])
+    });
+    let (kd, dk) = crate::sa_cva_v16::norm_v16(&[w[0], w[1], h[0] * 0.1, h[1] * 0.1], |i, j| {
+        if i == j {
+            T::one()
+        } else if i < 2 && j < 2 {
+            s.intra_bucket_corr_rho
+        } else {
+            T::zero()
+        }
+    })?;
+    let (kv, vk) =
+        crate::sa_cva_v16::norm_v16(&[s.vega_risk_weight * s.cva_vega_sensitivity], |_, _| {
+            T::one()
+        })?;
+    let (e_net, ek) =
+        crate::sa_cva_v16::norm_v16(&s.subportfolio_exposures, |i, j| s.exposure_corr_3x3[i][j])?;
+    let alpha = s.cpty_lgd * (-(-s.cpty_hazard_rate * s.horizon_years).exp_m1());
+    let euler = std::array::from_fn(|i| {
+        if e_net.val() == 0.0 {
+            T::zero()
+        } else {
+            let row = s.exposure_corr_3x3[i]
+                .iter()
+                .zip(&s.subportfolio_exposures)
+                .fold(T::zero(), |a, (&r, &x)| a + r * x);
+            alpha * s.subportfolio_exposures[i] * (row / e_net)
+        }
+    });
+    let cva = alpha * e_net;
+    let standalone = alpha
+        * s.subportfolio_exposures
+            .iter()
+            .copied()
+            .fold(T::zero(), |a, x| a + x);
+    let error = cva - euler.iter().copied().fold(T::zero(), |a, x| a + x);
+    let report = GregorySaCvaEulerNettingReport {
+        sa_cva_delta_capital: kd,
+        sa_cva_vega_capital: kv,
+        total_sa_cva_capital: kd + kv,
+        standalone_cva_sum: standalone,
+        netted_portfolio_cva: cva,
+        netting_cva_reduction_benefit: standalone - cva,
+        euler_allocated_cva: euler,
+        netting_set_euler_allocation_error: error.abs(),
+    };
+    if [kd + kv, standalone, cva, standalone - cva, error]
+        .iter()
+        .chain(&euler)
+        .any(|x| !x.all_lanes_finite())
+    {
+        return Err(E::Numerical("CVA/Euler output".into()));
+    }
+    Ok(GregorySaCvaEulerDiagnosticsV16 {
+        report,
+        non_differentiable: dk || vk || ek,
+    })
 }

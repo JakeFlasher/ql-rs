@@ -684,3 +684,142 @@ fn w13_interval_arithmetic_is_outward_and_never_certifies_undefined_nodes() {
     assert_eq!(I::point(1e308).times(I::point(2.0)), I::Uncertified);
     assert_eq!(I::new(2.0, 1.0), I::Uncertified);
 }
+
+mod checked_numerical_repairs_v16 {
+    use ql_ad::{Dual2, Real};
+    use ql_portfolio::*;
+    #[test]
+    fn dense_solve_preserves_small_scale_and_live_inverse_jet() {
+        let a = vec![vec![Dual2::<1>::variable(1e-16, 0)]];
+        let x = try_solve_dense_allocation_v16(&a, &[Dual2::from_value(1.0)]).unwrap()[0];
+        assert!((x.val / 1e16 - 1.0).abs() < 1e-14);
+        assert!((x.d1[0] / -1e32 - 1.0).abs() < 1e-14);
+        assert!((x.d2[0][0] / 2e48 - 1.0).abs() < 1e-14);
+        assert_eq!(
+            try_solve_dense_allocation_v16(&[vec![1.0]], &[1e16]).unwrap(),
+            vec![1e16]
+        );
+        assert!(try_solve_dense_allocation_v16(&[vec![]], &[1.0]).is_err());
+        assert!(try_solve_dense_allocation_v16(&[vec![0.0]], &[1.0]).is_err());
+    }
+    #[test]
+    fn es_origin_retains_mean_marginals_and_rejects_indefinite_covariance() {
+        let report = try_euler_gaussian_es_allocation_v16(
+            &[0.1, -0.2],
+            &[vec![1.0, 0.0], vec![0.0, 1.0]],
+            &[0.0, 0.0],
+            0.975,
+        )
+        .unwrap();
+        assert!(report.non_differentiable);
+        assert_eq!(report.allocation.marginal_es, vec![-0.1, 0.2]);
+        assert_eq!(report.allocation.component_es, vec![0.0, 0.0]);
+        assert!(
+            try_euler_gaussian_es_allocation_v16(
+                &[0.0, 0.0],
+                &[vec![1.0, 2.0], vec![2.0, 1.0]],
+                &[1.0, 1.0],
+                0.975
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn evar_optimizer_curvature_cancels_for_scaled_losses() {
+        for scale in [1.0, 1e7] {
+            let theta = Dual2::<1>::variable(scale, 0);
+            let out =
+                try_entropic_value_at_risk_v16(&[theta * 0.0, -theta, -theta * 3.0], 0.6).unwrap();
+            assert!(out.all_lanes_finite());
+            assert!((out.val / scale - out.d1[0]).abs() < 1e-11);
+            assert!(out.d2[0][0].abs() * scale < 1e-10);
+        }
+        assert_eq!(
+            try_entropic_value_at_risk_v16(&[-3.0, -3.0, 0.0], 0.9).unwrap(),
+            3.0
+        );
+    }
+    #[test]
+    fn checked_acd_gamma_domain_and_live_derivatives() {
+        for (shape, gamma) in [
+            (1.0, 1.0),
+            (2.0, std::f64::consts::PI.sqrt() / 2.0),
+            (0.1, 3628800.0),
+        ] {
+            let s = EngleRussellAcdTradeDurationSpec {
+                inter_trade_durations: vec![1.0],
+                omega: 1.0,
+                alpha: 0.0,
+                beta: 0.0,
+                weibull_shape_gamma: shape,
+                initial_expected_duration: 1.0,
+                elapsed_time_since_last_trade: 1.0,
+                base_price_impact_bps: 1.0,
+                duration_impact_elasticity: 1.0,
+            };
+            let out = try_evaluate_engle_russell_acd_v16(&s).unwrap();
+            let expected = shape * gamma.powf(shape);
+            assert!((out.wacd_instantaneous_hazard_rate / expected - 1.0).abs() < 2e-13);
+        }
+        let s = EngleRussellAcdTradeDurationSpec {
+            inter_trade_durations: vec![Dual2::from_value(1.0)],
+            omega: Dual2::from_value(1.0),
+            alpha: Dual2::from_value(0.0),
+            beta: Dual2::from_value(0.0),
+            weibull_shape_gamma: Dual2::<1>::variable(1.0, 0),
+            initial_expected_duration: Dual2::from_value(1.0),
+            elapsed_time_since_last_trade: Dual2::from_value(1.0),
+            base_price_impact_bps: Dual2::from_value(1.0),
+            duration_impact_elasticity: Dual2::from_value(1.0),
+        };
+        let out = try_evaluate_engle_russell_acd_v16(&s).unwrap();
+        assert!(
+            (out.wacd_instantaneous_hazard_rate.d1[0] - std::f64::consts::EULER_GAMMA).abs()
+                < 1e-12
+        );
+    }
+    #[test]
+    fn transient_impact_checked_domain_includes_hidden_lanes() {
+        let mut s = ObizhaevaWangTransientImpactSpec {
+            order_size: Dual2::<1>::from_value(-1.0),
+            volatility: Dual2::from_value(0.1),
+            liquidity: Dual2::from_value(1.0),
+            resilience: Dual2::from_value(1.0),
+            horizon: Dual2::from_value(1.0),
+            permanent_impact: Dual2::from_value(0.1),
+        };
+        assert!(try_evaluate_obizhaeva_wang_transient_impact_v16(&s).is_ok());
+        s.horizon = Dual2::from_value(0.0);
+        assert!(s.validate().is_err());
+        s.horizon = Dual2::from_value(1.0);
+        s.liquidity.d2[0][0] = f64::NAN;
+        assert!(s.validate().is_err());
+    }
+    #[test]
+    fn checked_propagator_reconstructs_hessian_cost_and_rejects_singular() {
+        let mut s = BouchaudWebsterPropagatorImpactSpec {
+            metaorder_size_q: 2.0,
+            daily_volume_vd: 100.0,
+            daily_volatility_sigma: 0.2,
+            y_prefactor: 1.0,
+            propagator_exponent_beta: 0.5,
+            propagator_scale_g0: 1.0,
+            regularization_tau0: 1.0,
+            temporary_impact_eta: 0.1,
+            risk_aversion_lambda: 0.0,
+            horizon: 2.0,
+            num_slices: 2,
+        };
+        let out = try_solve_bouchaud_webster_execution_v16(&s).unwrap();
+        let q = &out.optimal_u_shaped_trades;
+        assert!(
+            (out.optimal_propagator_cost
+                - 0.5 * (1.2 * (q[0] * q[0] + q[1] * q[1]) + 2.0 / 2f64.sqrt() * q[0] * q[1]))
+                .abs()
+                < 1e-13
+        );
+        s.propagator_scale_g0 = 0.0;
+        s.temporary_impact_eta = 0.0;
+        assert!(try_solve_bouchaud_webster_execution_v16(&s).is_err());
+    }
+}

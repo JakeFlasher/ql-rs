@@ -433,3 +433,19 @@ pub fn evaluate_ljungqvist_sargent_mccall_bellman_search<T: Real>(
         bellman_reservation_residual: res_err,
     }
 }
+
+/// Checked R&D capitalization; historical amortization requires a nonempty history.
+pub fn try_evaluate_damodaran_rd_capitalization_and_patent_real_option<T: Real>(
+    s: &DamodaranRdCapitalizationRealOptionSpec<T>,
+) -> Result<DamodaranRdCapitalizationRealOptionReport<T>, &'static str> {
+    if s.historical_rd_expenses.is_empty()
+        || s.historical_rd_expenses
+            .iter()
+            .any(|x| !x.all_lanes_finite())
+    {
+        return Err("finite nonempty R&D history required");
+    }
+    Ok(evaluate_damodaran_rd_capitalization_and_patent_real_option(
+        s,
+    ))
+}

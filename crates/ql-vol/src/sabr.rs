@@ -1,4 +1,3 @@
-#![allow(clippy::excessive_precision)]
 use ql_ad::Real;
 
 // Integral of x^(-beta) over the CEV chord, divided by F-K.
@@ -32,7 +31,7 @@ fn inverse_cev_chord<T: Real>(f: T, k: T, beta: T) -> T {
     }
 }
 
-fn normal_sabr_z_over_chi<T: Real>(z: T, rho: T) -> T {
+pub(crate) fn normal_sabr_z_over_chi<T: Real>(z: T, rho: T) -> T {
     if z.val().abs() <= 0.05 {
         // chi'(z) = sum P_n(rho) z^n (Legendre generating function).
         let mut coefficients = [T::one(); 17];
@@ -58,6 +57,35 @@ fn normal_sabr_z_over_chi<T: Real>(z: T, rho: T) -> T {
             -((dm1 - z) / (T::one() + rho)).ln_1p()
         };
         z / chi
+    }
+}
+
+pub(crate) fn normal_sabr_z_over_chi_slope<T: Real>(z: T, rho: T) -> (T, T) {
+    if z.val().abs() <= 0.05 {
+        let mut coefficients = [T::one(); 17];
+        let (mut prev, mut current) = (T::one(), rho);
+        coefficients[1] = rho * 0.5;
+        for (n, coefficient) in coefficients.iter_mut().enumerate().skip(2) {
+            let next = (rho * current * (2 * n - 1) as f64 - prev * (n - 1) as f64) / n as f64;
+            *coefficient = next / (n + 1) as f64;
+            (prev, current) = (current, next);
+        }
+        let (mut p, mut dp) = (coefficients[16], T::zero());
+        for &coefficient in coefficients[..16].iter().rev() {
+            dp = dp * z + p;
+            p = p * z + coefficient;
+        }
+        (T::one() / p, -dp / (p * p))
+    } else {
+        let numerator = z * (z - rho * 2.0);
+        let d = (T::one() + numerator).sqrt();
+        let dm1 = numerator / (d + 1.0);
+        let chi = if z.val() >= rho.val() {
+            ((dm1 + z) / (T::one() - rho)).ln_1p()
+        } else {
+            -((dm1 - z) / (T::one() + rho)).ln_1p()
+        };
+        (z / chi, (chi - z / d) / (chi * chi))
     }
 }
 
@@ -118,13 +146,6 @@ pub struct FreeBoundarySabrQuote<T: Real> {
     pub put_price: T,
     pub zero_strike_absorption_prob: T,
     pub risk_neutral_density: T,
-}
-
-fn signed_cev_pow<T: Real>(x: T, omb: T) -> T {
-    let eps = T::from_f64(1e-8);
-    let abs_x = (x * x + eps * eps).sqrt();
-    let sgn = x / abs_x;
-    sgn * (abs_x.ln() * omb).exp()
 }
 
 #[derive(Clone, Copy)]
@@ -211,9 +232,22 @@ impl<T: Real> StrikeJet2<T> {
         self.unary(value, value, value)
     }
 
-    fn abs(self) -> Self {
-        let eps = T::from_f64(1e-8);
-        self.mul(self).add(Self::const_t(eps * eps)).sqrt()
+    fn ln_1p(self) -> Self {
+        let inv = T::one() / (T::one() + self.v);
+        let value = if self.v.val().abs() <= 1.0 / 32.0 {
+            let mut p = T::from_f64(1.0 / 25.0);
+            for n in (0..24).rev() {
+                p = T::from_f64(1.0 / (n + 1) as f64) - self.v * p;
+            }
+            self.v * p
+        } else {
+            (T::one() + self.v).ln()
+        };
+        self.unary(value, inv, -(inv * inv))
+    }
+    fn exp_m1(self) -> Self {
+        let derivative = self.v.exp();
+        self.unary(derivative - T::one(), derivative, derivative)
     }
 
     fn max_const(self, rhs: T) -> Self {
@@ -225,9 +259,79 @@ impl<T: Real> StrikeJet2<T> {
     }
 }
 
-fn signed_cev_pow_jet<T: Real>(x: StrikeJet2<T>, omb: StrikeJet2<T>) -> StrikeJet2<T> {
-    let abs_x = x.abs();
-    x.div(abs_x).mul(abs_x.ln().mul(omb).exp())
+// Algebraic divided difference of H(x)=x*(x*x+eps*eps)^((omb-1)/2).
+// Ordering by radius makes z nonnegative; no regularized-chord cutoff is needed.
+#[inline]
+fn regularized_cev_chord<T: Real>(f: StrikeJet2<T>, k: StrikeJet2<T>, omb: T) -> StrikeJet2<T> {
+    let c = StrikeJet2::const_t;
+    let (a, b) = if f.v.val().abs() >= k.v.val().abs() {
+        (f, k)
+    } else {
+        (k, f)
+    };
+    let rb = b.mul(b).add(c(T::from_f64(1e-16)));
+    let ra = a.mul(a).add(c(T::from_f64(1e-16)));
+    let power = (omb - 1.0) * 0.5;
+    let z = a.sub(b).mul(a.add(b)).div(rb);
+    let log_rel = if z.v.val().abs() <= 1.0 / 32.0 {
+        let mut p = c(T::from_f64(1.0 / 25.0));
+        for n in (0..24).rev() {
+            p = c(T::from_f64(1.0 / (n + 1) as f64)).sub(z.mul(p));
+        }
+        p
+    } else {
+        z.ln_1p().div(z)
+    };
+    let exponent = z.ln_1p().mul(c(power));
+    let exp_rel = if exponent.v.val().abs() <= 0.5 {
+        let mut p = c(T::one());
+        for n in (2..=25).rev() {
+            p = c(T::one()).add(exponent.mul(p).mul(c(T::from_f64(1.0 / n as f64))));
+        }
+        p
+    } else {
+        exponent.exp_m1().div(exponent)
+    };
+    let ga = ra.ln().mul(c(power)).exp();
+    let gb = rb.ln().mul(c(power)).exp();
+    ga.add(
+        b.mul(gb)
+            .mul(a.add(b))
+            .div(rb)
+            .mul(c(power))
+            .mul(log_rel)
+            .mul(exp_rel),
+    )
+}
+
+fn z_over_chi_jet<T: Real>(z: StrikeJet2<T>, rho: T) -> StrikeJet2<T> {
+    let c = StrikeJet2::const_t;
+    if z.v.val().abs() <= 0.05 {
+        let mut coefficients = [T::one(); 17];
+        let (mut prev, mut current) = (T::one(), rho);
+        coefficients[1] = rho * 0.5;
+        for (n, coefficient) in coefficients.iter_mut().enumerate().skip(2) {
+            let next =
+                (rho * current * (2 * n - 1) as f64 - prev * (n - 1) as f64) * (1.0 / n as f64);
+            *coefficient = next * (1.0 / (n + 1) as f64);
+            (prev, current) = (current, next);
+        }
+        let mut p = c(coefficients[16]);
+        for &coefficient in coefficients[..16].iter().rev() {
+            p = p.mul(z).add(c(coefficient));
+        }
+        c(T::one()).div(p)
+    } else {
+        let numerator = z.mul(z.sub(c(rho * 2.0)));
+        let d = c(T::one()).add(numerator).sqrt();
+        let dm1 = numerator.div(d.add(c(T::one())));
+        let chi = if z.v.val() >= rho.val() {
+            dm1.add(z).div(c(T::one() - rho)).ln_1p()
+        } else {
+            dm1.sub(z).div(c(T::one() + rho)).ln_1p().mul(c(-T::one()))
+        };
+        z.div(chi)
+    }
 }
 
 fn fb_sabr_std_jet<T: Real>(
@@ -247,42 +351,17 @@ fn fb_sabr_std_jet<T: Real>(
         .max_const(T::from_f64(1e-6));
     let c_mid = mid_abs.ln().mul(c(p.beta)).exp();
 
-    let df_cev = signed_cev_pow_jet(c(p.forward), omb)
-        .sub(signed_cev_pow_jet(strike, omb))
-        .div(omb);
     let diff = c(p.forward).sub(strike);
+    let chord = regularized_cev_chord(c(p.forward), strike, omb.v);
+    let df_cev = diff.mul(chord).div(omb);
     let chord_w = diff.mul(diff).div(diff.mul(diff).add(c(T::from_f64(1e-8))));
-    let c_chord = c_mid.mul(c(T::one()).sub(chord_w)).add(
-        diff.div(df_cev.add(c(T::from_f64(1e-12))))
-            .abs()
-            .max_const(T::from_f64(1e-8))
-            .mul(chord_w),
-    );
+    let c_chord = c_mid
+        .mul(c(T::one()).sub(chord_w))
+        .add(omb.div(chord).max_const(T::from_f64(1e-8)).mul(chord_w));
 
     let y_cev = df_cev.div(c(p.alpha.max_val(T::from_f64(1e-8))));
     let z = y_cev.mul(c(p.nu));
-    let z_over_chi = if z.v.val().abs() < 1e-4 {
-        c(T::one())
-            .sub(c(p.rho).mul(z).mul(c(T::from_f64(0.5))))
-            .add(
-                c(T::from_f64(2.0) - p.rho * p.rho * 3.0)
-                    .mul(z)
-                    .mul(z)
-                    .div(c(T::from_f64(12.0))),
-            )
-    } else {
-        let disc = c(T::one())
-            .sub(c(p.rho).mul(z).mul(c(T::from_f64(2.0))))
-            .add(z.mul(z))
-            .max_const(T::from_f64(1e-12))
-            .sqrt();
-        let chi = disc
-            .add(z)
-            .sub(c(p.rho))
-            .div(c(T::one() - p.rho).max_const(T::from_f64(1e-8)))
-            .ln();
-        z.div(chi)
-    };
+    let z_over_chi = z_over_chi_jet(z, p.rho);
     let time_corr = c(T::one()).add(
         t.mul(
             c(-(p.beta * (T::from_f64(2.0) - p.beta)) * p.alpha * p.alpha)
@@ -322,27 +401,20 @@ fn fb_sabr_normal_vol_and_call_undisc<T: Real>(
     let mid_abs = ((f_abs + k_abs) * 0.5).max_val(T::from_f64(1e-6));
     let c_mid = (mid_abs.ln() * p.beta).exp();
 
-    let df_cev = (signed_cev_pow(p.forward, omb) - signed_cev_pow(strike, omb)) / omb;
     let diff = p.forward - strike;
-    // Exact CEV chord (F - K) / int_K^F |u|^{-beta} du with smooth ATM limit c_mid
+    let chord = regularized_cev_chord(
+        StrikeJet2::const_t(p.forward),
+        StrikeJet2::const_t(strike),
+        omb,
+    )
+    .v;
+    let df_cev = diff * chord / omb;
     let chord_w = (diff * diff) / (diff * diff + T::from_f64(1e-8));
-    let c_chord = c_mid * (T::one() - chord_w)
-        + (diff / (df_cev + T::from_f64(1e-12)))
-            .abs()
-            .max_val(T::from_f64(1e-8))
-            * chord_w;
+    let c_chord = c_mid * (T::one() - chord_w) + (omb / chord).max_val(T::from_f64(1e-8)) * chord_w;
 
     let y_cev = df_cev / p.alpha.max_val(T::from_f64(1e-8));
     let z = p.nu * y_cev;
-    let z_over_chi = if z.val().abs() < 1e-4 {
-        T::one() - p.rho * z * 0.5 + (T::from_f64(2.0) - p.rho * p.rho * 3.0) * z * z / 12.0
-    } else {
-        let disc = (T::one() - p.rho * z * 2.0 + z * z)
-            .max_val(T::from_f64(1e-12))
-            .sqrt();
-        let chi = ((disc + z - p.rho) / (T::one() - p.rho).max_val(T::from_f64(1e-8))).ln();
-        z / chi
-    };
+    let z_over_chi = normal_sabr_z_over_chi(z, p.rho);
     let time_corr = T::one()
         + t * (-(p.beta * (T::from_f64(2.0) - p.beta)) * p.alpha * p.alpha
             / (mid_abs * mid_abs / (c_mid * c_mid) * 24.0)
@@ -418,25 +490,18 @@ pub fn evaluate_third_order_speed_vol_expansion<T: Real>(
 ) -> ThirdOrderSpeedVolExpansionQuote<T> {
     let t = spec.expiry.max_val(T::from_f64(1e-4));
     let delta = spec.window_delta.max_val(T::from_f64(1e-4));
-    let k_mr = spec.k_mean_reversion.max_val(T::from_f64(1e-4));
+    let k_mr = spec.k_mean_reversion;
     let om = spec.omega_vol_of_vol.max_val(T::from_f64(1e-6));
     let xi0 = spec.xi0.max_val(T::from_f64(1e-8));
     let kappa = spec.strike.max_val(T::from_f64(1e-8));
 
     // Proposition 7 & Eq. (2.18): exact 1F Bergomi integrated kernel moments on [T, T + Delta]
     let kd = k_mr * delta;
-    let one_m_e2kt = T::one() - (-k_mr * t * 2.0).exp();
-    let om2 = om * om;
-    let a_t = om2 * one_m_e2kt / (k_mr * 2.0);
-
-    let ekd = (-kd).exp();
-    let ekd2 = ekd * ekd;
-    let ekd3 = ekd2 * ekd;
-    let ekd4 = ekd2 * ekd2;
-    let m1 = (T::one() - ekd) / kd;
-    let m2 = (T::one() - ekd2) / (kd * 2.0);
-    let m3 = (T::one() - ekd3) / (kd * 3.0);
-    let m4 = (T::one() - ekd4) / (kd * 4.0);
+    let a_t = om * om * t * crate::normal_sabr::decay_ratio(k_mr * t * 2.0);
+    let m1 = crate::normal_sabr::decay_ratio(kd);
+    let m2 = crate::normal_sabr::decay_ratio(kd * 2.0);
+    let m3 = crate::normal_sabr::decay_ratio(kd * 3.0);
+    let m4 = crate::normal_sabr::decay_ratio(kd * 4.0);
 
     let c_bar = (a_t * m1 * m1).max_val(T::from_f64(1e-12));
     let v_bar = a_t * m2;

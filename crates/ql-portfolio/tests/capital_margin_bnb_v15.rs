@@ -357,7 +357,7 @@ fn compiled_grid_handles_rank_varying_option_buckets_entities_and_frtb() {
 }
 
 #[test]
-fn interval_exp_has_two_ulp_endpoints_and_exact_zero_underflow_guards() {
+fn interval_exp_certifies_only_exact_zero_and_fails_open_elsewhere() {
     use ql_portfolio::CapitalCertifiedIntervalV15 as Iv;
     let tiny = f64::from_bits(1);
     assert_eq!(Iv::point(0.0).exp(), Iv::point(1.0));
@@ -366,14 +366,7 @@ fn interval_exp_has_two_ulp_endpoints_and_exact_zero_underflow_guards() {
         assert!(Iv::point(x).exp().is_uncertified());
     }
     for x in [-708.0_f64, -1.0, -tiny, tiny, 0.5, 1.0, 700.0, 709.0] {
-        let value = x.exp();
-        assert_eq!(
-            Iv::point(x).exp(),
-            Iv::raw(
-                value.next_down().next_down().max(0.0),
-                value.next_up().next_up()
-            )
-        );
+        assert!(Iv::point(x).exp().is_uncertified());
     }
     for interval in [
         Iv::raw(-746.0, 0.0),
@@ -733,4 +726,151 @@ fn per_csa_cva_and_frtb_attribution_conserves_totals_and_handles_zero_ead() {
     assert!(frtb_only.per_csa_cva_capital.is_empty());
     assert!(frtb_only.per_csa_frtb_capital.is_empty());
     assert!(frtb_only.market_rwa > 0.0);
+}
+
+#[test]
+fn malformed_interval_variants_cannot_recover_certificates() {
+    use ql_portfolio::{CapitalCertifiedIntervalV15 as I, ConvertibleCertifiedInterval as C};
+    for (lo, hi) in [
+        (f64::NAN, 1.0),
+        (0.0, f64::NAN),
+        (2.0, 1.0),
+        (f64::NEG_INFINITY, 0.0),
+        (0.0, f64::INFINITY),
+    ] {
+        let x = I::Finite { lo, hi };
+        assert!(!x.is_certified() && x.is_uncertified() && !x.contains(0.0));
+        assert_eq!((x.lo(), x.hi()), (None, None));
+        for result in [
+            x.abs_interval(),
+            x.max_zero(),
+            x.sqrt(),
+            x.hull(I::point(0.0)),
+            x + I::point(0.0),
+            x * I::point(0.0),
+            x / I::point(1.0),
+        ] {
+            assert!(result.is_uncertified());
+        }
+        let x = C::Enclosure {
+            lower: lo,
+            upper: hi,
+        };
+        assert_eq!(x.plus(C::point(0.0)), C::Uncertified);
+        assert_eq!(x.minus(C::point(0.0)), C::Uncertified);
+        assert_eq!(x.times(C::point(0.0)), C::Uncertified);
+    }
+    assert_eq!(
+        I::raw(-1.0, 0.0).abs_interval().lo().unwrap().to_bits(),
+        0.0f64.to_bits()
+    );
+    assert_eq!(I::point(0.0).sqrt(), I::point(0.0));
+    let eta = f64::from_bits(1);
+    assert_eq!(I::point(eta) / I::point(2.0), I::raw(0.0, eta));
+    assert_eq!(I::point(-eta) / I::point(2.0), I::raw(-eta, 0.0));
+    assert!((I::point(f64::MAX) * I::point(2.0)).is_uncertified());
+}
+
+#[test]
+fn every_prefix_budget_validates_suffix_and_reports_no_incumbent_honestly() {
+    let decisions: Vec<_> = (0..4)
+        .map(|mixed_radix_rank| CapitalMarginDecisionV15 {
+            mixed_radix_rank,
+            ..Default::default()
+        })
+        .collect();
+    let mut specs = vec![spec(); 4];
+    for input in &mut specs[..3] {
+        input.caps.max_total_ead = Some(0.0);
+    }
+    for budget in 0..=4 {
+        let problem = CapitalMarginBnbSpecV15::new(specs.clone(), decisions.clone(), budget);
+        let a = solve_capital_margin_exhaustive_v15(&problem).unwrap();
+        let b = solve_capital_margin_bnb_v15(&problem).unwrap();
+        a.validate().unwrap();
+        b.validate().unwrap();
+        assert!(a.financial_bits_equal(&b));
+        assert_eq!(
+            a.status,
+            if budget < 4 {
+                CapitalMarginSearchStatusV15::BudgetLimitedBestFound
+            } else {
+                CapitalMarginSearchStatusV15::GlobalGridOptimum
+            }
+        );
+        assert_eq!(a.winning_rank, if budget < 4 { None } else { Some(3) });
+        assert_eq!(b.priced_leaves + b.pruned_points, budget);
+    }
+    specs[3].netting_sets[0].trades[0].adjusted_notional_reporting = f64::NAN;
+    for budget in [0, 1] {
+        assert!(
+            solve_capital_margin_bnb_v15(&CapitalMarginBnbSpecV15::new(
+                specs.clone(),
+                decisions.clone(),
+                budget
+            ))
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn compiled_mixed_family_and_conflicting_entity_have_independent_oracles() {
+    let mut input = spec();
+    let first = &mut input.netting_sets[0].trades[0];
+    first.asset_class = SaCcrAssetClassV15::EquitySingleName;
+    first.adjusted_notional_reporting =
+        1.0 / input.profile.supervisory_factor(first.asset_class, 0);
+    let mut second = first.clone();
+    second.trade_id = "index".into();
+    second.risk_factor_id = "index".into();
+    second.asset_class = SaCcrAssetClassV15::EquityIndex;
+    second.adjusted_notional_reporting =
+        1.0 / input.profile.supervisory_factor(second.asset_class, 0);
+    input.netting_sets[0].trades.push(second);
+    let report = solve_capital_margin_exhaustive_v15(&CapitalMarginBnbSpecV15::new(
+        vec![input.clone()],
+        vec![Default::default()],
+        1,
+    ))
+    .unwrap();
+    assert!((report.netting_sets[0].addon_aggregate - 2.8f64.sqrt()).abs() < 1e-14);
+    input.netting_sets[0].trades[1].risk_factor_id = "rf".into();
+    assert!(
+        solve_capital_margin_exhaustive_v15(&CapitalMarginBnbSpecV15::new(
+            vec![input],
+            vec![Default::default()],
+            1
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn compiled_drc_cancellation_and_option_zero_volatility_are_not_reference_probes() {
+    for (kind, forward, expected) in [
+        (SaCcrOptionKindV15::BoughtCall, 0.5, 0.0),
+        (SaCcrOptionKindV15::SoldPut, 0.5, 1.0),
+        (SaCcrOptionKindV15::BoughtCall, 1.0, 0.5),
+        (SaCcrOptionKindV15::BoughtPut, 2.0, 0.0),
+    ] {
+        let mut input = spec();
+        let trade = &mut input.netting_sets[0].trades[0];
+        trade.option_kind = kind;
+        trade.option_volatility_override = Some(0.0);
+        trade.option_underlying_price = forward;
+        let report = solve_capital_margin_exhaustive_v15(&CapitalMarginBnbSpecV15::new(
+            vec![input],
+            vec![Default::default()],
+            1,
+        ))
+        .unwrap();
+        assert_eq!(
+            report.netting_sets[0].addon_aggregate,
+            1_000_000.0 * expected * 0.04
+        );
+        if forward == 1.0 {
+            assert!(report.netting_sets[0].non_differentiable);
+        }
+    }
 }

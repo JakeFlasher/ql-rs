@@ -28,18 +28,18 @@ pub fn evaluate_warin_baeuerle_storage_rolling_hedge<T: Real>(
     s: &WarinBaeuerleStorageRollingHedgeSpec<T>,
 ) -> WarinBaeuerleStorageRollingHedgeReport<T> {
     const Z_GH5: [f64; 5] = [
-        -2.8569700139,
-        -1.3556261799,
+        -2.8569700138728056,
+        -1.355626179974266,
         0.0,
-        1.3556261799,
-        2.8569700139,
+        1.355626179974266,
+        2.8569700138728056,
     ];
     const W_GH5: [f64; 5] = [
-        0.0112574113,
-        0.2220759220,
-        0.5333333333,
-        0.2220759220,
-        0.0112574113,
+        0.01125741132772069,
+        0.22207592200561266,
+        0.5333333333333333,
+        0.22207592200561266,
+        0.01125741132772069,
     ];
     let n = s.forward_curve.len();
     let cap = s.max_capacity.max_val(T::from_f64(1e-8));
@@ -62,7 +62,13 @@ pub fn evaluate_warin_baeuerle_storage_rolling_hedge<T: Real>(
     });
     let dfs: Vec<T> = (0..n)
         .map(|i| {
-            let dt = s.decision_times.get(i).copied().unwrap_or(T::zero());
+            let t = s.decision_times.get(i).copied().unwrap_or(T::zero());
+            let prev = if i == 0 {
+                T::zero()
+            } else {
+                s.decision_times.get(i - 1).copied().unwrap_or(T::zero())
+            };
+            let dt = t - prev;
             (-s.discount_rate * dt).exp()
         })
         .collect();
@@ -98,7 +104,7 @@ pub fn evaluate_warin_baeuerle_storage_rolling_hedge<T: Real>(
     let (static_value, _) = run_dp(&s.forward_curve);
     let mut spot_nodes = Vec::<[T; 5]>::with_capacity(n);
     let mut value_nodes = vec![[T::zero(); 5]; n];
-    let kappa = s.spot_ou_mean_reversion.abs().max_val(T::from_f64(1e-8));
+    let kappa = s.spot_ou_mean_reversion;
     let two_kappa = T::from_f64(2.0) * kappa;
     let sig_abs = s.spot_ou_volatility.abs();
     for i in 0..n {
@@ -109,8 +115,8 @@ pub fn evaluate_warin_baeuerle_storage_rolling_hedge<T: Real>(
             .unwrap_or(T::zero())
             .max_val(T::zero());
         let si = sig_abs
-            * ((T::one() - (-two_kappa * ti).exp()) / two_kappa)
-                .max_val(T::from_f64(1e-16))
+            * (ti * crate::schwartz_smith::decay_ratio(two_kappa * ti))
+                .max_val(T::zero())
                 .sqrt();
         let half_si2 = T::from_f64(0.5) * si * si;
         spot_nodes.push(std::array::from_fn(|q| {
@@ -1028,12 +1034,7 @@ pub fn evaluate_bess_analytical_sdp_degradation_storage<T: Real>(
         * (s.discharge_efficiency * s.peak_mean_price_mwh - s.offpeak_mean_price_mwh / eta_c_safe
             + T::from_f64(0.4) * s.price_volatility_mwh);
     let daily_deg = T::from_f64(2.0) * delta_e * deg;
-    let mut annuity = T::zero();
-    let gross_daily_rate = T::one() + s.discount_rate_annual / T::from_f64(365.0);
-    let ln_gross_daily_rate = gross_daily_rate.ln();
-    for d in 1..=s.horizon_days {
-        annuity += (T::from_f64(-(d as f64)) * ln_gross_daily_rate).exp();
-    }
+    let annuity = crate::schwartz_smith::annuity(s.discount_rate_annual / 365.0, s.horizon_days);
     let gross = v_init + annuity * daily;
     let npv = gross - annuity * daily_deg;
     BessAnalyticalSdpDegradationStorageReport {

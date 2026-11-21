@@ -143,13 +143,12 @@ pub fn price_parisian_option_lattice<T: Real>(
     let discount = (-s.rate * dt).exp();
     let mut spot_nodes = vec![T::zero(); 2 * n + 1];
     let mut breached_nodes = vec![false; 2 * n + 1];
-    let mut spot_node = s.spot;
-    for _ in 0..n {
-        spot_node *= d;
+    spot_nodes[n] = s.spot;
+    for k in 1..=n {
+        spot_nodes[n - k] = spot_nodes[n - k + 1] * d;
+        spot_nodes[n + k] = spot_nodes[n + k - 1] * u;
     }
     for k in 0..=2 * n {
-        spot_nodes[k] = spot_node;
-        spot_node *= u;
         breached_nodes[k] = is_breached(s, &spot_nodes[k]);
     }
     let zero_window = s.window_duration.val() <= 0.0;

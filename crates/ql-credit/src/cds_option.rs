@@ -1,4 +1,3 @@
-#![allow(clippy::excessive_precision)]
 //! Black's option on a forward CDS spread, including front-end protection.
 use crate::SurvivalProbabilityCurve;
 use ql_ad::Real;
@@ -302,7 +301,7 @@ pub fn price_cmcds_market_model<T: Real>(
         let q_curr_raw = credit.survival_probability(t_curr);
         let q_curr = q_curr_raw.max_val(T::from_f64(1e-12));
         p_def[k] = discount.discount_factor(t_curr) * q_curr;
-        r_one[k] = spec.lgd * (q_prev / q_curr - T::one()) / alpha_k;
+        r_one[k] = spec.lgd * ((q_prev.ln() - q_curr.ln()).exp_m1()) / alpha_k;
         q_prev = q_curr_raw;
     }
 
@@ -475,37 +474,37 @@ pub struct MoriniBrigoIndexOptionValuation<T: Real = f64> {
 
 const GH16_X: [f64; 16] = [
     -4.688_738_939_305_818,
-    -3.869_447_904_860_122_7,
+    -3.869447904860123,
     -3.176_999_161_979_956,
-    -2.546_202_157_847_481_4,
+    -2.5462021578474814,
     -1.951_787_990_916_254,
-    -1.380_258_539_198_880_8,
+    -1.3802585391988809,
     -0.822_951_449_144_655_9,
-    -0.273_481_046_138_152_45,
-    0.273_481_046_138_152_45,
+    -0.27348104613815244,
+    0.27348104613815244,
     0.822_951_449_144_655_9,
-    1.380_258_539_198_880_8,
+    1.3802585391988809,
     1.951_787_990_916_254,
-    2.546_202_157_847_481_4,
+    2.5462021578474814,
     3.176_999_161_979_956,
-    3.869_447_904_860_122_7,
+    3.869447904860123,
     4.688_738_939_305_818,
 ];
 const GH16_W: [f64; 16] = [
     2.654_807_474_011_182e-10,
     2.320_980_844_865_211e-7,
-    2.711_860_092_537_881_5e-5,
+    2.7118600925378814e-05,
     9.322_840_086_241_805e-4,
-    0.012_880_311_535_509_974,
+    0.012880311535509973,
     0.083_810_041_398_985_83,
     0.280_647_458_528_533_7,
     0.507_929_479_016_613_7,
     0.507_929_479_016_613_7,
     0.280_647_458_528_533_7,
     0.083_810_041_398_985_83,
-    0.012_880_311_535_509_974,
+    0.012880311535509973,
     9.322_840_086_241_805e-4,
-    2.711_860_092_537_881_5e-5,
+    2.7118600925378814e-05,
     2.320_980_844_865_211e-7,
     2.654_807_474_011_182e-10,
 ];
@@ -527,6 +526,20 @@ fn inv_norm_cdf_generic<T: Real>(p: T) -> T {
     ql_ad::ift_lift_1d(x0, |x: T| x.norm_cdf() - p, T::from_f64(pdf), -x0 * pdf)
 }
 
+fn integer_power<T: Real>(mut x: T, mut n: usize) -> T {
+    let mut out = T::one();
+    while n != 0 {
+        if n & 1 == 1 {
+            out *= x;
+        }
+        n >>= 1;
+        if n != 0 {
+            x *= x;
+        }
+    }
+    out
+}
+
 /// Morini & Brigo (2008 / 2011) Arbitrage-Free "No-Armageddon" Credit Index Option engine
 /// (Eqs. 3-4, 8, 21, 22, 25).
 pub fn price_morini_brigo_credit_index_option<T: Real>(
@@ -536,7 +549,7 @@ pub fn price_morini_brigo_credit_index_option<T: Real>(
 ) -> MoriniBrigoIndexOptionValuation<T> {
     let ta = spec.option_expiry.max(1e-6);
     let lgd = (T::one() - spec.recovery_rate).max_val(T::from_f64(1e-8));
-    let n_names = spec.num_constituents.max(1);
+    let n_names = spec.num_constituents;
     let rho = spec
         .systemic_copula_corr
         .max_val(T::zero())
@@ -574,8 +587,36 @@ pub fn price_morini_brigo_credit_index_option<T: Real>(
     };
     let sqrt_1m_rho = (T::one() - rho).max_val(T::from_f64(1e-12)).sqrt();
     let inv_sqrt_pi = 1.0 / std::f64::consts::PI.sqrt();
-    let mut p_arm = if rho.val() == 0.0 {
-        def_prob_ta.powf(n_names as f64)
+    let mut p_arm = if n_names == 0 {
+        T::one()
+    } else if n_names == 1 {
+        def_prob_ta
+    } else if rho.val() == 0.0 {
+        let mut probability = integer_power(def_prob_ta, n_names);
+        if c_thresh.val().is_finite() {
+            let n = n_names as f64;
+            let phi = c_thresh.norm_pdf();
+            let pair = phi * phi * integer_power(def_prob_ta, n_names - 2) * (n * (n - 1.0) / 2.0);
+            let mut second = pair * c_thresh * c_thresh * 0.5;
+            if n_names >= 3 {
+                second -= c_thresh
+                    * phi
+                    * phi
+                    * phi
+                    * integer_power(def_prob_ta, n_names - 3)
+                    * (n * (n - 1.0) * (n - 2.0) / 2.0);
+            }
+            if n_names >= 4 {
+                second += phi
+                    * phi
+                    * phi
+                    * phi
+                    * integer_power(def_prob_ta, n_names - 4)
+                    * (n * (n - 1.0) * (n - 2.0) * (n - 3.0) / 8.0);
+            }
+            probability += rho * pair + rho * rho * second;
+        }
+        probability
     } else {
         let mut sum = T::zero();
         for m in 0..16 {
@@ -583,12 +624,14 @@ pub fn price_morini_brigo_credit_index_option<T: Real>(
             let cond_p = ((c_thresh - sqrt_rho * z) / sqrt_1m_rho)
                 .norm_cdf()
                 .max_val(T::zero());
-            let prod_n = (cond_p.ln() * (n_names as f64)).exp();
+            let prod_n = integer_power(cond_p, n_names);
             sum += prod_n * (GH16_W[m] * inv_sqrt_pi);
         }
         sum
     };
-    p_arm = p_arm.min_val(def_prob_ta).max_val(T::zero());
+    if n_names != 0 {
+        p_arm = p_arm.min_val(def_prob_ta).max_val(T::zero());
+    }
 
     let o2_arm = lgd * df_ta * p_arm;
     let s_hat = ((prot_leg + fep_pv - o2_arm) / annuity_safe).max_val(T::from_f64(1e-10));
@@ -2010,6 +2053,7 @@ pub struct CollinDufresneGoldsteinMartinCreditDeterminantsAnalytics<T: Real> {
 /// $\Delta \text{VIX}$, $\Delta \text{Jump}$) and the dominant single latent
 /// common credit-market factor $F_{\text{CDGM},t}$:
 /// $$\Delta CS_{i,t} = \underbrace{\left(\gamma_L \Delta L_{i,t} - \gamma_r \Delta r_{10,t} - \gamma_s \Delta \text{Slope}_t + \gamma_v \Delta \text{VIX}_t + \gamma_j \Delta \text{Jump}_t\right)}_{\Delta CS_{i,t}^{\text{struct}}} + \underbrace{\beta_{i,\text{CDGM}} F_{\text{CDGM},t}}_{\Delta CS_{i,t}^{\text{latent}}}.$$
+#[inline]
 pub fn evaluate_collin_dufresne_goldstein_martin_credit_spread_determinants<T: Real>(
     spec: &CollinDufresneGoldsteinMartinCreditDeterminantsSpec<T>,
 ) -> CollinDufresneGoldsteinMartinCreditDeterminantsAnalytics<T> {
@@ -2079,6 +2123,7 @@ pub struct CulpNozawaVeronesiPseudoFirmCreditAnalytics<T: Real> {
 /// Evaluates the Culp, Nozawa & Veronesi (2018, *JPE* 126(3)) pseudo-firm
 /// credit spread constructed from traded deep-OTM put options $P_0(T, K_{\text{debt}})$:
 /// $$B_0^{\text{pseudo}}(T, K_{\text{debt}}) = K_{\text{debt}}e^{-rT} - P_0(T, K_{\text{debt}}), \qquad s_{\text{pseudo,bps}} = -\frac{10^4}{T}\ln\!\left(1 - \frac{P_0(T, K_{\text{debt}})}{K_{\text{debt}}e^{-rT}}\right).$$
+#[inline]
 pub fn evaluate_culp_nozawa_veronesi_pseudo_firm_credit_spread<T: Real>(
     spec: &CulpNozawaVeronesiPseudoFirmCreditSpec<T>,
 ) -> CulpNozawaVeronesiPseudoFirmCreditAnalytics<T> {
@@ -2156,6 +2201,7 @@ pub struct BhamraKuehnStrebulaevCreditEquityAnalytics<T: Real> {
 /// Evaluates the Bhamra, Kuehn & Strebulaev (2010, *RFS* 23(2)) unified
 /// consumption-based structural model of credit spreads and the levered equity
 /// risk premium under macroeconomic state risk $q_{\text{rec}}$.
+#[inline]
 pub fn evaluate_bhamra_kuehn_strebulaev_macro_default_boundary_spread<T: Real>(
     spec: &BhamraKuehnStrebulaevCreditEquitySpec<T>,
 ) -> BhamraKuehnStrebulaevCreditEquityAnalytics<T> {
@@ -2241,6 +2287,7 @@ pub struct EomHelwegeHuangStructuralSpreadAnalytics<T: Real> {
 /// Evaluates the Eom, Helwege & Huang (2004, *RFS* 17(2)) structural bond
 /// pricing comparison between the baseline Merton (1974) model and the
 /// Collin-Dufresne & Goldstein (2001) stationary mean-reverting leverage model.
+#[inline]
 pub fn evaluate_eom_helwege_huang_structural_spread_dispersion<T: Real>(
     spec: &EomHelwegeHuangStructuralSpreadSpec<T>,
 ) -> EomHelwegeHuangStructuralSpreadAnalytics<T> {
@@ -2568,6 +2615,7 @@ pub struct BenzoniCollinDufresneGoldsteinHelwegeFragileBeliefsReport<T: Real> {
 }
 
 /// Evaluates Benzoni, Collin-Dufresne, Goldstein & Helwege (2015) fragile-beliefs credit contagion.
+#[inline]
 pub fn evaluate_benzoni_collin_dufresne_goldstein_helwege_fragile_beliefs_credit<T: Real>(
     cfg: &BenzoniCollinDufresneGoldsteinHelwegeFragileBeliefsConfig<T>,
 ) -> BenzoniCollinDufresneGoldsteinHelwegeFragileBeliefsReport<T> {
@@ -2676,6 +2724,7 @@ pub struct OehmkeZawadowskiCdsAnatomyReport<T: Real> {
 /// CDS markets where underlying bond fragmentation drives standardization
 /// migration of hedgers and speculators into CDS while basis arbitrageurs link
 /// the two markets.
+#[inline]
 pub fn evaluate_oehmke_zawadowski_cds_market_standardization_basis<T: Real>(
     cfg: &OehmkeZawadowskiCdsAnatomyConfig<T>,
 ) -> OehmkeZawadowskiCdsAnatomyReport<T> {
@@ -2743,6 +2792,7 @@ pub struct HullPredescuWhiteCdsRatingBasisReport<T: Real> {
 ///
 /// Reference: Hull, J., Predescu, M. & White, A. (2004), *"The Relationship Between Credit Default
 /// Swap Spreads, Bond Yields, and Credit Rating Announcements"*, *Journal of Banking & Finance* 28(11), 2789–2811.
+#[inline]
 pub fn evaluate_hull_predescu_white_cds_bond_rating_basis<T: Real>(
     cfg: &HullPredescuWhiteCdsRatingBasisConfig<T>,
 ) -> HullPredescuWhiteCdsRatingBasisReport<T> {
@@ -3354,6 +3404,7 @@ pub struct SiriwardaneDealerCapitalCdsMetrics<S: Real> {
 }
 
 /// Evaluates the Siriwardane (2019) limited dealer capital CDS spread and payer option model.
+#[inline]
 pub fn evaluate_siriwardane_dealer_capital_cds_spread<S: Real>(
     spec: &SiriwardaneDealerCapitalCdsSpec<S>,
 ) -> SiriwardaneDealerCapitalCdsMetrics<S> {
@@ -3429,6 +3480,7 @@ pub struct CaoYuZhongOptionImpliedCdsMetrics<S: Real> {
 }
 
 /// Evaluates the Cao, Yu & Zhong (2010) option-implied volatility and skew CDS spread model.
+#[inline]
 pub fn evaluate_cao_yu_zhong_option_implied_cds_spread<S: Real>(
     spec: &CaoYuZhongOptionImpliedCdsSpec<S>,
 ) -> CaoYuZhongOptionImpliedCdsMetrics<S> {
@@ -3501,6 +3553,7 @@ pub struct TangYanCdsLiquidityMetrics<S: Real> {
 }
 
 /// Evaluates the Tang & Yan (2010) default-liquidity interaction and CDS spread model.
+#[inline]
 pub fn evaluate_tang_yan_liquidity_characteristics_cds_spread<S: Real>(
     spec: &TangYanCdsLiquiditySpec<S>,
 ) -> TangYanCdsLiquidityMetrics<S> {
@@ -3563,6 +3616,7 @@ pub struct SubrahmanyamTangWangCdsMetrics<S> {
 
 /// Evaluates the Subrahmanyam, Tang & Wang (2014) empty-creditor CDS inception
 /// bankruptcy hazard surcharge and par CDS spread.
+#[inline]
 pub fn evaluate_subrahmanyam_tang_wang_cds_inception_credit_risk<S: Real>(
     spec: &SubrahmanyamTangWangCdsSpec<S>,
 ) -> SubrahmanyamTangWangCdsMetrics<S> {
@@ -3636,6 +3690,7 @@ pub struct ZhangZhouZhuVolatilityJumpCdsMetrics<S> {
 
 /// Evaluates the Zhang, Zhou & Zhu (2009) equity volatility and jump-risk
 /// decomposition of single-name CDS spreads.
+#[inline]
 pub fn evaluate_zhang_zhou_zhu_equity_volatility_jump_cds_spread<S: Real>(
     spec: &ZhangZhouZhuVolatilityJumpCdsSpec<S>,
 ) -> ZhangZhouZhuVolatilityJumpCdsMetrics<S> {
@@ -3712,6 +3767,7 @@ pub struct AcharyaJohnsonInformedCdsMetrics<S: Real> {
 /// showing that a larger syndicate of relationship banks combined with credit deterioration
 /// raises informed CDS order flow, widens the CDS spread surcharge, and strengthens the
 /// conditional lead of CDS innovations over equity returns.
+#[inline]
 pub fn evaluate_acharya_johnson_informed_bank_cds_lead_lag<S: Real>(
     spec: &AcharyaJohnsonInformedCdsSpec<S>,
 ) -> AcharyaJohnsonInformedCdsMetrics<S> {
@@ -3777,6 +3833,7 @@ pub struct CarrWuJointOptionCdsMetrics<S: Real> {
 /// stock price drops to zero at the default stopping time $\tau_d$ driven by stochastic
 /// intensity $\lambda_t = \lambda_d + \beta_{\lambda,v} v_t$, linking deep-OTM equity put skews
 /// directly to par CDS spreads.
+#[inline]
 pub fn evaluate_carr_wu_joint_stock_option_cds_valuation<S: Real>(
     spec: &CarrWuJointOptionCdsSpec<S>,
 ) -> CarrWuJointOptionCdsMetrics<S> {
@@ -3849,6 +3906,7 @@ pub struct FortePenaStockCdsDiscoveryMetrics<S: Real> {
 /// Evaluates the Forte & Peña (2009) tri-market (stock, CDS, cash bond) credit price discovery
 /// model, establishing that stock-market-implied structural credit spreads lead both CDS and
 /// cash bond spreads more frequently than vice versa, while CDS consistently leads cash bonds.
+#[inline]
 pub fn evaluate_forte_pena_stock_implied_cds_price_discovery<S: Real>(
     spec: &FortePenaStockCdsDiscoverySpec<S>,
 ) -> FortePenaStockCdsDiscoveryMetrics<S> {
@@ -3910,6 +3968,7 @@ pub struct NordenWeberCoMovementMetrics<S: Real> {
 /// Evaluates the Norden & Weber (2009) tri-market credit co-movement model, showing that
 /// stock returns significantly lead both CDS and bond spread changes, CDS changes Granger-cause
 /// bond spread changes more strongly than vice versa, and sensitivity increases for lower-rated issuers.
+#[inline]
 pub fn evaluate_norden_weber_stock_cds_bond_co_movement_lead<S: Real>(
     spec: &NordenWeberCoMovementSpec<S>,
 ) -> NordenWeberCoMovementMetrics<S> {
@@ -3969,6 +4028,7 @@ pub struct JorionZhangCreditContagionMetrics<S: Real> {
 /// Chapter 11 / rating-downgrade "bad contagion" (where high industry correlation widens peer
 /// CDS spreads) from Chapter 7 liquidation "competitive effect" (where high industry concentration
 /// allows surviving peers to capture market share).
+#[inline]
 pub fn evaluate_jorion_zhang_intra_industry_cds_credit_contagion<S: Real>(
     spec: &JorionZhangCreditContagionSpec<S>,
 ) -> JorionZhangCreditContagionMetrics<S> {
@@ -4033,6 +4093,7 @@ pub struct DasHanounaSarinHybridCdsMetrics<S> {
 /// fundamental accounting metrics (profitability, interest coverage, accrual quality) carry
 /// substantial incremental explanatory power alongside market-based Merton distance-to-default,
 /// and combine multiplicatively in log-hazard space.
+#[inline]
 pub fn evaluate_das_hanouna_sarin_accounting_transparency_cds_spread<S: Real>(
     spec: &DasHanounaSarinHybridCdsSpec<S>,
 ) -> DasHanounaSarinHybridCdsMetrics<S> {
@@ -4096,6 +4157,7 @@ pub struct NashikkarSubrahmanyamMahantiCdsBasisMetrics<S> {
 /// basis, showing that corporate bonds with lower latent liquidity (locked in buy-and-hold funds)
 /// trade at higher yields relative to their CDS spreads (a more negative CDS–bond basis), bounded
 /// by arbitrageur funding spreads and bond shorting costs.
+#[inline]
 pub fn evaluate_nashikkar_subrahmanyam_mahanti_latent_liquidity_cds_basis<S: Real>(
     spec: &NashikkarSubrahmanyamMahantiCdsBasisSpec<S>,
 ) -> NashikkarSubrahmanyamMahantiCdsBasisMetrics<S> {
@@ -4158,6 +4220,7 @@ pub struct BaiWuFundamentalsAnchoredCdsMetrics<S: Real> {
 
 /// Evaluates the Bai–Wu (2016) firm-fundamentals-anchored CDS spread and cross-sectional
 /// valuation wedge.
+#[inline]
 pub fn evaluate_bai_wu_firm_fundamentals_anchored_cds_spread<S: Real>(
     spec: &BaiWuFundamentalsAnchoredCdsSpec<S>,
 ) -> BaiWuFundamentalsAnchoredCdsMetrics<S> {
@@ -4227,6 +4290,7 @@ pub struct QiuYuEndogenousCdsLiquidityMetrics<S: Real> {
 
 /// Evaluates the Qiu–Yu (2012) endogenous CDS liquidity model linking distinct dealer quote
 /// depth, informed bank hedging adverse selection, and CDS spread premia.
+#[inline]
 pub fn evaluate_qiu_yu_endogenous_dealer_depth_cds_liquidity<S: Real>(
     spec: &QiuYuEndogenousCdsLiquiditySpec<S>,
 ) -> QiuYuEndogenousCdsLiquidityMetrics<S> {
@@ -4290,6 +4354,7 @@ pub struct CampbellTakslerIdiosyncraticVolCreditMetrics<S: Real> {
 
 /// Evaluates the Campbell & Taksler (2003) idiosyncratic equity volatility corporate credit spread
 /// model (*Journal of Finance* 58(6), 2321-2349).
+#[inline]
 pub fn evaluate_campbell_taksler_idiosyncratic_equity_volatility_credit_spread<S: Real>(
     spec: &CampbellTakslerIdiosyncraticVolCreditSpec<S>,
 ) -> CampbellTakslerIdiosyncraticVolCreditMetrics<S> {
@@ -4362,6 +4427,7 @@ pub struct RutkowskiArmstrongCdsSwaptionFepMetrics<S: Real> {
 
 /// Evaluates the Rutkowski & Armstrong (2009) survival-numeraire credit default swaption and
 /// Front-End Protection (`FEP`) model (*IJTAF* 12(7), 1027-1053).
+#[inline]
 pub fn evaluate_rutkowski_armstrong_credit_default_swaption_fep<S: Real>(
     spec: &RutkowskiArmstrongCdsSwaptionFepSpec<S>,
 ) -> RutkowskiArmstrongCdsSwaptionFepMetrics<S> {
@@ -4441,6 +4507,7 @@ pub struct GordyAsrfGranularityMetrics<S: Real = f64> {
     pub economic_capital: S,
     pub tail_loss: S,
 }
+#[inline]
 pub fn evaluate_gordy_asrf_granularity<S: Real>(
     spec: &GordyAsrfGranularitySpec<S>,
 ) -> GordyAsrfGranularityMetrics<S> {

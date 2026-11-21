@@ -57,12 +57,11 @@ pub fn evaluate_bayer_friz_gatheral_markovian_rough<T: Real>(
     }
     let t = s.expiry.max_val(T::from_f64(1e-8));
     let t_pow_2h = t.pow(h * 2.0);
-    let exp_g: Vec<T> = gam.iter().map(|&g| (-g * t).exp()).collect();
     let mut var = T::zero();
     for i in 0..m {
         for j in 0..m {
             let gij = gam[i] + gam[j];
-            var += raw[i] * raw[j] * (T::one() - exp_g[i] * exp_g[j]) / gij;
+            var += raw[i] * raw[j] * t * crate::short_rate::decay_integral_ratio(gij * t);
         }
     }
     let scale = (t_pow_2h / var.max_val(T::from_f64(1e-12))).sqrt()
@@ -72,13 +71,23 @@ pub fn evaluate_bayer_friz_gatheral_markovian_rough<T: Real>(
     for i in 0..m {
         for j in 0..m {
             let gij = gam[i] + gam[j];
-            vm += weights[i] * weights[j] * (T::one() - exp_g[i] * exp_g[j]) / gij;
+            vm += weights[i] * weights[j] * t * crate::short_rate::decay_integral_ratio(gij * t);
         }
     }
     let mut csv = T::zero();
     for i in 0..m {
         let g = gam[i];
-        csv += weights[i] * (t - (T::one() - exp_g[i]) / g) / g;
+        let x = g * t;
+        let integral = if x.val().abs() <= 0.5 {
+            let mut p = T::one();
+            for n in (3..=26).rev() {
+                p = T::one() - x * p / n as f64;
+            }
+            t * t * p * 0.5
+        } else {
+            t * t * (x + (-x).exp_m1()) / (x * x)
+        };
+        csv += weights[i] * integral;
     }
     // The finite-factor lift uses dimensionless decay rates; rescale the
     // integrated kernel by the short-end Brownian-time factor so its
@@ -439,8 +448,7 @@ pub fn rbergomi_hybrid_mc_price<T: Real>(
     let sh = (1. - ch * ch).max(0.).sqrt();
     let sqrt_dt = dt.sqrt();
     let dt_h = dt.powf(h);
-    let dt_hm = dt.powf(h - 0.5);
-    let sqrt_2h = T::from_f64((2. * h).sqrt());
+    let sqrt_2h = (2.0 * h).sqrt();
     let rho_sq = params.rho * params.rho;
     let rho_complement = (T::one() - rho_sq).max_val(T::zero());
     let forward = spot * ((rate - div) * expiry).exp();
@@ -460,31 +468,32 @@ pub fn rbergomi_hybrid_mc_price<T: Real>(
     for (m, weight) in weights.iter_mut().enumerate().take(n + 1).skip(2) {
         *weight = ((m as f64).powf(h + 0.5) - ((m - 1) as f64).powf(h + 0.5)) / (h + 0.5);
     }
-    let kernel_w: Vec<T> = weights
-        .iter()
-        .map(|&weight| sqrt_2h * (T::from_f64(weight) * dt_hm))
-        .collect();
-    let mut dw = vec![T::zero(); n];
-    let mut wh = vec![T::zero(); n];
+    let kernel_w: Vec<f64> = weights.iter().map(|&w| sqrt_2h * w).collect();
+    let mut shocks = vec![0.0; n];
+    let mut convolution = vec![0.0; n];
     for p in 0..n_paths.max(2) {
-        let sign = if p % 2 == 0 { 1. } else { -1. };
-        let mut rng = seed.wrapping_add((p / 2) as u64);
-        for j in 0..n {
-            let u1 = nr(&mut rng) * sign;
-            let u2 = nr(&mut rng) * sign;
-            dw[j] = sqrt_dt * T::from_f64(u1);
-            wh[j] = dt_h * T::from_f64(ch * u1 + sh * u2);
+        let sign = if p % 2 == 0 { 1.0 } else { -1.0 };
+        if p % 2 == 0 {
+            let mut rng = seed.wrapping_add((p / 2) as u64);
+            for j in 0..n {
+                let u1 = nr(&mut rng);
+                let u2 = nr(&mut rng);
+                shocks[j] = u1;
+                convolution[j] = ch * u1 + sh * u2;
+                for k in 0..j {
+                    convolution[j] += kernel_w[j + 1 - k] * shocks[k];
+                }
+            }
         }
         let mut s_par = forward;
         let mut qv = T::zero();
         let mut v = params.xi0;
         for k in 0..n {
-            s_par *= (params.rho * v.sqrt() * dw[k] - params.rho * params.rho * v * dt * 0.5).exp();
+            s_par *= (params.rho * v.sqrt() * (sqrt_dt * (shocks[k] * sign))
+                - params.rho * params.rho * v * dt * 0.5)
+                .exp();
             qv += rho_complement * v * dt;
-            let mut conv = wh[k];
-            for j in 0..k {
-                conv += kernel_w[k + 1 - j] * dw[j];
-            }
+            let conv = dt_h * (convolution[k] * sign);
             v = params.xi0
                 * (params.eta * conv - params.eta * params.eta * t_pow_2h[k] * 0.5).exp();
         }
@@ -572,26 +581,26 @@ pub fn evaluate_gatheral_rosenbaum_joint_spx_vix_qrh<T: Real>(
         * crate::short_rate::decay_integral_ratio(T::from_f64(2.0) * p.lambda * s.expiry);
     let muz = p.z0 * (-p.lambda * s.expiry).exp();
     let nodes = [
-        -4.512_745_863_399_783,
-        -3.205_429_002_856_47,
-        -2.076_847_983_134_365,
-        -1.023_255_663_789_133,
+        -4.512745863399783,
+        -3.20542900285647,
+        -2.07684797867783,
+        -1.0232556637891326,
         0.0,
-        1.023_255_663_789_133,
-        2.076_847_983_134_365,
-        3.205_429_002_856_47,
-        4.512_745_863_399_783,
+        1.0232556637891326,
+        2.07684797867783,
+        3.20542900285647,
+        4.512745863399783,
     ];
     let weights = [
-        0.000_022_345_844_011,
-        0.002_789_141_321_362,
-        0.049_916_406_762_059,
-        0.244_097_502_894_965,
-        0.406_349_206_349_206,
-        0.244_097_502_894_965,
-        0.049_916_406_762_059,
-        0.002_789_141_321_362,
-        0.000_022_345_844_011,
+        2.2345844007746583e-05,
+        0.002789141321231769,
+        0.04991640676521787,
+        0.24409750289493945,
+        0.40634920634920635,
+        0.24409750289493945,
+        0.04991640676521787,
+        0.002789141321231769,
+        2.2345844007746583e-05,
     ];
     let dv = T::from_f64(30.0 / 365.0);
     let mut vf = T::zero();
@@ -1102,103 +1111,172 @@ fn gamma_real<T: Real>(z: T) -> T {
     T::from_f64(2.0 * std::f64::consts::PI).sqrt() * q.pow(zz - T::from_f64(0.5)) * (-q).exp() * x
 }
 
+fn rough_surrogate_smile<T: Real>(p: [T; 3], t: T, sqrt_xi: T, strikes: [T; 3]) -> [T; 3] {
+    let [h, eta, rho] = p;
+    let g_half = gamma_real(h + 0.5);
+    let g_three = (h + 0.5) * g_half;
+    let c0 = (h - 0.1) * 0.25 / g_three;
+    let c1 = rho * eta / g_three;
+    let c2 = eta * eta / (g_half * g_half * 2.0);
+    let level = T::one() + c0 * t.pow(h * 2.0);
+    let skew = c1 * t.pow(h - 0.5);
+    let curvature = c2 * t.pow(h * 2.0 - 1.0);
+    strikes.map(|k| sqrt_xi * (level + skew * k + curvature * k * k).max_val(T::from_f64(1e-8)))
+}
+
+fn rough_surrogate_inverse(a: [[f64; 3]; 3]) -> Result<[[f64; 3]; 3], &'static str> {
+    let mut m = [[0.0; 6]; 3];
+    for i in 0..3 {
+        let scale = a[i].iter().map(|x| x.abs()).fold(0.0, f64::max);
+        if !scale.is_finite() || scale == 0.0 {
+            return Err("singular rough calibration Jacobian");
+        }
+        for j in 0..3 {
+            m[i][j] = a[i][j] / scale;
+        }
+        m[i][i + 3] = 1.0 / scale;
+    }
+    for i in 0..3 {
+        let p = (i..3)
+            .max_by(|&r, &q| m[r][i].abs().total_cmp(&m[q][i].abs()))
+            .expect("nonempty pivot range");
+        m.swap(i, p);
+        let pivot = m[i][i];
+        if !pivot.is_finite() || pivot.abs() <= 32.0 * f64::EPSILON {
+            return Err("singular rough calibration Jacobian");
+        }
+        for x in &mut m[i] {
+            *x /= pivot;
+        }
+        let pivot_row = m[i];
+        for (r, row) in m.iter_mut().enumerate() {
+            if r != i {
+                let factor = row[i];
+                for j in 0..6 {
+                    row[j] -= factor * pivot_row[j];
+                }
+            }
+        }
+    }
+    Ok(std::array::from_fn(|i| {
+        std::array::from_fn(|j| m[i][j + 3])
+    }))
+}
+
 pub fn evaluate_jacquier_chebyshev_rough_vol_surrogate<T: Real>(
     s: &JacquierDeepRoughVolSurrogateSpec<T>,
 ) -> JacquierDeepRoughVolSurrogateReport<T> {
-    let t = s.maturity.max_val(T::from_f64(1e-8));
-    let xi = s.initial_var_xi0.max_val(T::from_f64(1e-12));
-    let h0 = s
-        .hurst_h
-        .max_val(T::from_f64(0.02))
-        .min_val(T::from_f64(0.48));
-    let eta0 = s.vol_of_vol_eta.max_val(T::from_f64(0.05));
-    let rho0 = s
-        .spot_vol_corr_rho
-        .max_val(T::from_f64(-0.98))
-        .min_val(T::from_f64(0.98));
-    let sqrt_xi = xi.sqrt();
-    let fwd_shift =
-        (s.forward.max_val(T::from_f64(1e-8)) / T::from_f64(100.0)).ln() * T::from_f64(0.05);
-    let ke = [
-        s.log_moneyness_strikes[0] - fwd_shift,
-        s.log_moneyness_strikes[1] - fwd_shift,
-        s.log_moneyness_strikes[2] - fwd_shift,
-    ];
-    let model = |h: T, eta: T, rho: T| -> [T; 3] {
-        let g_half = gamma_real(h + T::from_f64(0.5));
-        let g_three = gamma_real(h + T::from_f64(1.5));
-        let c0 = (h - T::from_f64(0.1)) * T::from_f64(0.25) / g_three;
-        let c1 = rho * eta / g_three;
-        let c2 = eta * eta / (T::from_f64(2.0) * g_half * g_half);
-        let t_2h = t.pow(T::from_f64(2.0) * h);
-        let t_hm = t.pow(h - T::from_f64(0.5));
-        let t_2hm1 = t.pow(T::from_f64(2.0) * h - T::one());
-        let eval = |k: T| {
-            let level = T::one() + c0 * t_2h + c1 * t_hm * k + c2 * t_2hm1 * k * k;
-            sqrt_xi * level.max_val(T::from_f64(1e-8))
-        };
-        [eval(ke[0]), eval(ke[1]), eval(ke[2])]
-    };
-    let mut h = h0;
-    let mut eta = eta0;
-    let mut rho = rho0;
-    for _ in 0..6 {
-        let cur = model(h, eta, rho);
-        let eps = T::from_f64(1e-5);
-        let hp = model(h + eps, eta, rho);
-        let ep = model(h, eta + eps, rho);
-        let rp = model(h, eta, rho + eps);
-        let mut a = [[T::zero(); 3]; 3];
-        let mut b = [T::zero(); 3];
-        for i in 0..3 {
-            let j = [
-                (hp[i] - cur[i]) / eps,
-                (ep[i] - cur[i]) / eps,
-                (rp[i] - cur[i]) / eps,
-            ];
-            let res = s.target_market_vols_3_strikes[i] - cur[i];
-            for p in 0..3 {
-                b[p] += j[p] * res;
-                for q in p..3 {
-                    a[p][q] += j[p] * j[q];
-                }
-            }
-        }
-        for p in 0..3 {
-            for q in p + 1..3 {
-                a[q][p] = a[p][q];
-            }
-        }
-        for (p, row) in a.iter_mut().enumerate() {
-            row[p] += T::from_f64(1e-6);
-        }
-        for p in 0..3 {
-            for q in p + 1..3 {
-                let f = a[q][p] / a[p][p];
-                for j in p..3 {
-                    let apj = a[p][j];
-                    a[q][j] -= f * apj;
-                }
-                let bp = b[p];
-                b[q] -= f * bp;
-            }
-        }
-        let mut d = [T::zero(); 3];
-        for p in (0..3).rev() {
-            let mut sum = T::zero();
-            for q in p + 1..3 {
-                sum += a[p][q] * d[q];
-            }
-            d[p] = (b[p] - sum) / a[p][p];
-        }
-        h = (h + d[0])
-            .max_val(T::from_f64(0.02))
-            .min_val(T::from_f64(0.48));
-        eta = (eta + d[1]).max_val(T::from_f64(0.05));
-        rho = (rho + d[2])
-            .max_val(T::from_f64(-0.98))
-            .min_val(T::from_f64(0.98));
+    try_evaluate_jacquier_chebyshev_rough_vol_surrogate(s)
+        .expect("identifiable rough volatility calibration")
+}
+
+/// Three-parameter analytic calibration with a full vector implicit second-jet lift.
+pub fn try_evaluate_jacquier_chebyshev_rough_vol_surrogate<T: Real>(
+    s: &JacquierDeepRoughVolSurrogateSpec<T>,
+) -> Result<JacquierDeepRoughVolSurrogateReport<T>, &'static str> {
+    if [
+        s.forward,
+        s.maturity,
+        s.initial_var_xi0,
+        s.hurst_h,
+        s.vol_of_vol_eta,
+        s.spot_vol_corr_rho,
+    ]
+    .iter()
+    .chain(&s.target_market_vols_3_strikes)
+    .chain(&s.log_moneyness_strikes)
+    .any(|x| !x.all_lanes_finite())
+        || s.forward.val() <= 0.0
+        || s.maturity.val() <= 0.0
+        || s.initial_var_xi0.val() <= 0.0
+        || s.target_market_vols_3_strikes
+            .iter()
+            .any(|x| x.val() <= 0.0)
+    {
+        return Err("invalid rough calibration inputs");
     }
+    let t0 = s.maturity.val();
+    let xi0 = s.initial_var_xi0.val().sqrt();
+    let shift0 = (s.forward.val() / 100.0).ln() * 0.05;
+    let k0 = s.log_moneyness_strikes.map(|x| x.val() - shift0);
+    let target = s.target_market_vols_3_strikes.map(|x| x.val());
+    let mut root = [
+        s.hurst_h.val().clamp(0.02, 0.48),
+        s.vol_of_vol_eta.val().max(0.05),
+        s.spot_vol_corr_rho.val().clamp(-0.98, 0.98),
+    ];
+    let admissible = |p: [f64; 3]| {
+        (0.02..=0.48).contains(&p[0])
+            && p[1] >= 0.05
+            && p[1].is_finite()
+            && (-0.98..=0.98).contains(&p[2])
+    };
+    let norm = |p| {
+        rough_surrogate_smile(p, t0, xi0, k0)
+            .into_iter()
+            .zip(target)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f64::max)
+    };
+    let jacobian = |p: [f64; 3]| {
+        type D = ql_ad::Dual<3>;
+        rough_surrogate_smile(
+            std::array::from_fn(|i| D::variable(p[i], i)),
+            D::from_value(t0),
+            D::from_value(xi0),
+            k0.map(D::from_value),
+        )
+        .map(|x| x.d)
+    };
+    let tolerance = 1e-13 * target.iter().copied().fold(0.0, f64::max);
+    for _ in 0..64 {
+        let error = norm(root);
+        if error <= tolerance {
+            break;
+        }
+        let inv = rough_surrogate_inverse(jacobian(root))?;
+        let values = rough_surrogate_smile(root, t0, xi0, k0);
+        let step: [f64; 3] =
+            std::array::from_fn(|i| (0..3).map(|j| inv[i][j] * (target[j] - values[j])).sum());
+        let mut weight = 1.0;
+        let mut accepted = None;
+        for _ in 0..64 {
+            let trial = std::array::from_fn(|i| root[i] + weight * step[i]);
+            if admissible(trial) && norm(trial) < error {
+                accepted = Some(trial);
+                break;
+            }
+            weight *= 0.5;
+        }
+        root = accepted.ok_or("rough calibration did not converge within constraints")?;
+    }
+    if norm(root) > tolerance {
+        return Err("rough calibration residual exceeds tolerance");
+    }
+    let inverse = rough_surrogate_inverse(jacobian(root))?;
+    let t = s.maturity;
+    let sqrt_xi = s.initial_var_xi0.sqrt();
+    let fwd_shift = (s.forward / 100.0).ln() * 0.05;
+    let ke = s.log_moneyness_strikes.map(|k| k - fwd_shift);
+    let model = |h: T, eta: T, rho: T| rough_surrogate_smile([h, eta, rho], t, sqrt_xi, ke);
+    let mut lifted = root.map(T::from_f64);
+    // Two complete vector corrections include all F_xp and F_xx contractions.
+    for _ in 0..2 {
+        let values = rough_surrogate_smile(lifted, t, sqrt_xi, ke);
+        let residual: [T; 3] = std::array::from_fn(|i| {
+            let f = values[i] - s.target_market_vols_3_strikes[i];
+            f - f.val()
+        });
+        for i in 0..3 {
+            for (j, &f) in residual.iter().enumerate() {
+                lifted[i] -= f * inverse[i][j];
+            }
+        }
+    }
+    if lifted.iter().any(|x| !x.all_lanes_finite()) {
+        return Err("non-finite rough calibration jet");
+    }
+    let [h, eta, rho] = lifted;
     let vols = model(h, eta, rho);
     let mut err = T::zero();
     for i in 0..3 {
@@ -1212,7 +1290,7 @@ pub fn evaluate_jacquier_chebyshev_rough_vol_surrogate<T: Real>(
             .max_val(T::from_f64(1e-12))
             .powf(-1.0)
         * t.pow(h - T::from_f64(0.5));
-    JacquierDeepRoughVolSurrogateReport {
+    Ok(JacquierDeepRoughVolSurrogateReport {
         surrogate_smile_vols: vols,
         calibrated_hurst_h: h,
         calibrated_eta: eta,
@@ -1221,5 +1299,5 @@ pub fn evaluate_jacquier_chebyshev_rough_vol_surrogate<T: Real>(
         atm_skew_power_law_exponent: s.hurst_h - T::from_f64(0.5),
         d_atm_vol_d_xi0: d_atm,
         d_skew_d_rho: dskew,
-    }
+    })
 }

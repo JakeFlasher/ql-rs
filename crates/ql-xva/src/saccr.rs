@@ -93,7 +93,7 @@ pub fn try_compute_green_saccr_lifetime_kva_mva<T: Real>(
         return Err(GreenSaCcrLifetimeKvaMvaError::InvalidTimeGrid);
     }
     let pd = s.counterparty_pd.val();
-    if !pd.is_finite() || !(0.0..1.0).contains(&pd) {
+    if !pd.is_finite() || pd <= 0.0 || pd >= 1.0 {
         return Err(GreenSaCcrLifetimeKvaMvaError::InvalidProbability);
     }
     if !(0.0..=1.0).contains(&s.counterparty_lgd.val())
@@ -378,8 +378,10 @@ fn validate_sa_ccr_trade<T: Real>(trade: &SaCcrTrade<T>) -> Result<(), SaCcrEadE
             || !o.expiry.is_finite()
             || !o.supervisory_vol.is_finite()
             || !o.shift.is_finite()
-            || o.underlying_price.val() <= 0.0
-            || o.strike.val() <= 0.0
+            || !(o.underlying_price + o.shift).all_lanes_finite()
+            || (o.underlying_price + o.shift).val() <= 0.0
+            || !(o.strike + o.shift).all_lanes_finite()
+            || (o.strike + o.shift).val() <= 0.0
             || o.expiry < 0.0
             || o.supervisory_vol < 0.0)
     {
@@ -436,22 +438,35 @@ pub fn try_compute_sa_ccr_ead<T: Real>(
 }
 
 fn sd(start: f64, end: f64) -> f64 {
-    let s = start.max(0.0);
-    let e = end.max(s + 10.0 / 250.0);
-    ((-0.05 * s).exp() - (-0.05 * e).exp()) / 0.05
+    let duration = end - start;
+    (-0.05 * start).exp() * duration * crate::sa_cva_v16::phi1_decay_v16(0.05 * duration)
 }
+
 fn signed_delta<T: Real>(trade: &SaCcrTrade<T>) -> T {
     if let Some(o) = trade.option_spec {
         let phi = if o.is_call { 1.0 } else { -1.0 };
         let omega = if o.is_bought { 1.0 } else { -1.0 };
-        let t = o.expiry.max(10.0 / 250.0);
+        let t = o.expiry;
         let st = o.supervisory_vol * t.sqrt();
-        if st <= 1e-14 {
-            return T::from_f64(omega * phi);
-        }
         let f = o.underlying_price + o.shift;
         let k = o.strike + o.shift;
-        let d = ((f / k).ln() + 0.5 * st * st) / st;
+        if st == 0.0 {
+            let p = if f.val() == k.val() {
+                0.5
+            } else if (f.val() > k.val()) == o.is_call {
+                1.0
+            } else {
+                0.0
+            };
+            return T::from_f64(omega * phi * p);
+        }
+        let ratio = f.val() / k.val();
+        let log_ratio = if (0.5..=2.0).contains(&ratio) {
+            ((f - k) / k).ln_1p()
+        } else {
+            f.ln() - k.ln()
+        };
+        let d = (log_ratio + 0.5 * st * st) / st;
         T::from_f64(omega * phi) * (T::from_f64(phi) * d).norm_cdf()
     } else if trade.is_long_primary {
         T::one()
@@ -670,13 +685,7 @@ pub struct BaCvaReport<T: Real> {
 }
 
 fn ba_cva_supervisory_df<T: Real>(maturity: T) -> T {
-    let m = maturity.max_val(T::zero());
-    let x = m * 0.05;
-    if x.val().abs() < 1e-2 {
-        T::one() - x * 0.5 + x * x / 6.0 - x * x * x / 24.0
-    } else {
-        (T::one() - (-x).exp()) / x
-    }
+    crate::sa_cva_v16::phi1_decay_v16(maturity * 0.05)
 }
 
 pub fn compute_ba_cva_capital<T: Real>(spec: &BaCvaPortfolioSpec<T>) -> BaCvaReport<T> {
@@ -732,14 +741,20 @@ pub fn compute_ba_cva_capital<T: Real>(spec: &BaCvaPortfolioSpec<T>) -> BaCvaRep
     }
 
     let sys_red = sum_scva * rho;
-    let k_reduced = (sys_red * sys_red + sum_scva2 * one_minus_rho2)
-        .max_val(T::from_f64(1e-16))
-        .sqrt();
+    let reduced2 = sys_red * sys_red + sum_scva2 * one_minus_rho2;
+    let k_reduced = if reduced2.val() == 0.0 {
+        T::zero()
+    } else {
+        reduced2.sqrt()
+    };
 
     let sys_hedged = sum_net * rho - ih;
-    let k_hedged = (sys_hedged * sys_hedged + sum_net2 * one_minus_rho2 + sum_hma)
-        .max_val(T::from_f64(1e-16))
-        .sqrt();
+    let hedged2 = sys_hedged * sys_hedged + sum_net2 * one_minus_rho2 + sum_hma;
+    let k_hedged = if hedged2.val() == 0.0 {
+        T::zero()
+    } else {
+        hedged2.sqrt()
+    };
 
     let k_full = k_reduced * 0.25 + k_hedged * 0.75;
     let capital_charge = k_full * 0.65;
@@ -787,6 +802,8 @@ pub struct GreenFrtbCvaHedgeCapitalReport<T: Real = f64> {
     pub hedged_lifetime_kva: T,
     pub net_kva_savings_after_hedge_mva: T,
 }
+#[inline]
+/// Legacy educational Euclidean SA proxy, not MAR50 sensitivities-based SA-CVA.
 pub fn evaluate_green_frtb_cva_hedge_relief_and_kva<T: Real>(
     s: &GreenFrtbCvaHedgeCapitalSpec<T>,
 ) -> GreenFrtbCvaHedgeCapitalReport<T> {
@@ -899,6 +916,7 @@ pub struct GregorySaCcrRegulatoryEadReport<T: Real = f64> {
     pub sa_ccr_exposure_at_default_ead: T,
 }
 
+#[inline]
 pub fn evaluate_gregory_sa_ccr_regulatory_ead<T: Real>(
     spec: &GregorySaCcrRegulatoryEadSpec<T>,
 ) -> GregorySaCcrRegulatoryEadReport<T> {
@@ -972,6 +990,7 @@ pub struct GregorySaccrKvaRegulatoryCapitalReport<T: Real = f64> {
     pub kva_running_spread_equivalent_bps: T,
 }
 
+#[inline]
 pub fn evaluate_gregory_saccr_kva_regulatory_capital<T: Real>(
     spec: &GregorySaccrKvaRegulatoryCapitalSpec<T>,
 ) -> GregorySaccrKvaRegulatoryCapitalReport<T> {
@@ -1007,4 +1026,256 @@ pub fn evaluate_gregory_saccr_kva_regulatory_capital<T: Real>(
         lifetime_capital_valuation_adjustment_kva: kva,
         kva_running_spread_equivalent_bps: kva_bps,
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BaCvaDiagnosticsV16<T: Real> {
+    pub report: BaCvaReport<T>,
+    pub non_differentiable: bool,
+}
+
+/// Checked compatibility BA convention: single-name hedges use the counterparty
+/// weight, as the legacy input has no reference-name weight or eligibility facts.
+/// For regulatory reduced BA supply no hedges; full BA requires those extra facts.
+#[inline]
+pub fn try_compute_ba_cva_capital<T: Real>(
+    spec: &BaCvaPortfolioSpec<T>,
+) -> Result<BaCvaDiagnosticsV16<T>, SaCcrEadError> {
+    let check = |x: T, nonnegative: bool| {
+        if !x.all_lanes_finite() {
+            Err(SaCcrEadError::NonFiniteInput("BA-CVA".into()))
+        } else if nonnegative && x.val() < 0.0 {
+            Err(SaCcrEadError::InvalidParameter(
+                "negative BA-CVA input".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    check(spec.hurdle_rate, true)?;
+    check(spec.risk_free_rate, false)?;
+    for c in &spec.counterparties {
+        for x in [c.risk_weight, c.effective_maturity, c.ead] {
+            check(x, true)?;
+        }
+        for h in &c.single_name_hedges {
+            check(h.notional, true)?;
+            check(h.maturity, true)?;
+            if !h.hedge_correlation.is_finite() || !(0.0..=1.0).contains(&h.hedge_correlation) {
+                return Err(SaCcrEadError::InvalidParameter("hedge correlation".into()));
+            }
+        }
+    }
+    for h in &spec.index_hedges {
+        for x in [h.risk_weight, h.maturity, h.notional] {
+            check(x, true)?;
+        }
+    }
+    if spec.counterparties.is_empty() && !spec.index_hedges.is_empty() {
+        return Err(SaCcrEadError::InvalidParameter(
+            "BA hedges without counterparties".into(),
+        ));
+    }
+    let report = compute_ba_cva_capital(spec);
+    for x in [
+        report.k_reduced,
+        report.k_hedged,
+        report.k_full,
+        report.capital_charge,
+        report.kva_charge,
+    ] {
+        check(x, true)?;
+    }
+    for &x in &report.scva_by_counterparty {
+        check(x, true)?;
+    }
+    let non_differentiable = (!spec.counterparties.is_empty()
+        && (report.k_reduced.val() == 0.0 || report.k_hedged.val() == 0.0))
+        || spec.hurdle_rate.val() == spec.risk_free_rate.val();
+    Ok(BaCvaDiagnosticsV16 {
+        report,
+        non_differentiable,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GreenCvaHedgeMappingV16<T: Real> {
+    pub counterparty_index: usize,
+    pub reference_risk_weight: T,
+    pub eligible: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GreenCvaDiagnosticsV16<T: Real> {
+    pub report: GreenFrtbCvaHedgeCapitalReport<T>,
+    pub non_differentiable: bool,
+}
+
+/// Explicit hedge-to-counterparty mapping and reference weights. SA fields remain
+/// labelled Euclidean proxies; use `sa_cva_v16` for MAR50. All horizons are years.
+#[inline]
+pub fn try_evaluate_green_frtb_cva_hedge_relief_and_kva<T: Real>(
+    s: &GreenFrtbCvaHedgeCapitalSpec<T>,
+    mapping: &[GreenCvaHedgeMappingV16<T>],
+) -> Result<GreenCvaDiagnosticsV16<T>, SaCcrEadError> {
+    let n = s.counterparty_sacr_eads.len();
+    let h = s.single_name_hedge_notionals.len();
+    if s.counterparty_effective_maturities.len() != n
+        || s.counterparty_risk_weights.len() != n
+        || s.single_name_hedge_maturities.len() != h
+        || s.hedge_reference_correlations_rhc.len() != h
+        || mapping.len() != h
+    {
+        return Err(SaCcrEadError::InvalidParameter("CVA dimensions".into()));
+    }
+    let check = |x: T, nonnegative: bool| {
+        if !x.all_lanes_finite() {
+            Err(SaCcrEadError::NonFiniteInput("CVA input".into()))
+        } else if nonnegative && x.val() < 0.0 {
+            Err(SaCcrEadError::InvalidParameter("CVA domain".into()))
+        } else {
+            Ok(())
+        }
+    };
+    for xs in [
+        &s.counterparty_sacr_eads,
+        &s.counterparty_effective_maturities,
+        &s.counterparty_risk_weights,
+        &s.single_name_hedge_notionals,
+        &s.single_name_hedge_maturities,
+        &s.hedge_reference_correlations_rhc,
+    ] {
+        for &x in xs {
+            check(x, true)?;
+        }
+    }
+    for &x in s
+        .sa_cva_spread_deltas
+        .iter()
+        .chain(&s.sa_cva_vega_sensitivities)
+    {
+        check(x, false)?;
+    }
+    for x in [
+        s.index_hedge_notional,
+        s.index_hedge_maturity,
+        s.index_risk_weight,
+        s.hurdle_rate_gamma_k,
+        s.hedge_margin_funding_spread,
+        s.discount_rate,
+    ] {
+        check(x, true)?;
+    }
+    if s.discount_rate.val() == 0.0 {
+        return Err(SaCcrEadError::InvalidParameter(
+            "perpetual KVA discount rate".into(),
+        ));
+    }
+    let mut sc = Vec::with_capacity(n);
+    for i in 0..n {
+        let m = s.counterparty_effective_maturities[i];
+        sc.push(
+            s.counterparty_risk_weights[i]
+                * m
+                * (s.counterparty_sacr_eads[i] / 1.4)
+                * ba_cva_supervisory_df(m),
+        );
+    }
+    let mut net = sc.clone();
+    let mut basis = Vec::new();
+    for (i, mapping) in mapping.iter().enumerate() {
+        check(mapping.reference_risk_weight, true)?;
+        let rho = s.hedge_reference_correlations_rhc[i];
+        if mapping.counterparty_index >= n || rho.val() > 1.0 {
+            return Err(SaCcrEadError::InvalidParameter(
+                "hedge mapping/correlation".into(),
+            ));
+        }
+        if !mapping.eligible {
+            continue;
+        }
+        let m = s.single_name_hedge_maturities[i];
+        let amount = mapping.reference_risk_weight
+            * m
+            * s.single_name_hedge_notionals[i]
+            * ba_cva_supervisory_df(m);
+        net[mapping.counterparty_index] -= rho * amount;
+        // Preserve endpoint jets by treating sqrt(1-rho^2) only on its interior.
+        let residual = T::one() - rho * rho;
+        basis.push(if residual.val() == 0.0 {
+            T::zero()
+        } else {
+            amount * residual.sqrt()
+        });
+    }
+    let norm = |x: &[T]| {
+        crate::sa_cva_v16::norm_v16(x, |i, j| T::from_f64(if i == j { 1.0 } else { 0.0 }))
+            .map_err(|e| SaCcrEadError::NonFiniteInput(e.to_string()))
+    };
+    let reduced: Vec<_> = std::iter::once(sc.iter().copied().fold(T::zero(), |a, x| a + x) * 0.5)
+        .chain(sc.iter().map(|&x| x * 0.75_f64.sqrt()))
+        .collect();
+    let ih = s.index_risk_weight
+        * s.index_hedge_maturity
+        * s.index_hedge_notional
+        * ba_cva_supervisory_df(s.index_hedge_maturity);
+    let hedged: Vec<_> =
+        std::iter::once(net.iter().copied().fold(T::zero(), |a, x| a + x) * 0.5 - ih)
+            .chain(net.iter().map(|&x| x * 0.75_f64.sqrt()))
+            .chain(basis.iter().copied())
+            .collect();
+    let (kr, kr_kink) = norm(&reduced)?;
+    let (kh, kh_kink) = norm(&hedged)?;
+    let (mis, mis_kink) = norm(&basis)?;
+    let (sd, sd_kink) = norm(&s.sa_cva_spread_deltas)?;
+    let (sv, sv_kink) = norm(&s.sa_cva_vega_sensitivities)?;
+    let kva = s.hurdle_rate_gamma_k / s.discount_rate;
+    let report = GreenFrtbCvaHedgeCapitalReport {
+        ba_cva_k_reduced_unhedged: kr,
+        ba_cva_k_hedged: kh,
+        ba_cva_misalignment_basis_charge: mis,
+        ba_cva_total_capital_charge: (kr * 0.25 + kh * 0.75) * 0.65,
+        sa_cva_delta_capital: sd,
+        sa_cva_vega_capital: sv,
+        sa_cva_total_capital_charge: sd + sv,
+        unhedged_lifetime_kva: kr * kva,
+        hedged_lifetime_kva: kh * kva,
+        net_kva_savings_after_hedge_mva: (kr - kh) * kva
+            - (mis + ih) * s.hedge_margin_funding_spread,
+    };
+    for x in [
+        report.ba_cva_total_capital_charge,
+        report.sa_cva_total_capital_charge,
+        report.unhedged_lifetime_kva,
+        report.hedged_lifetime_kva,
+        report.net_kva_savings_after_hedge_mva,
+    ] {
+        check(x, false)?;
+    }
+    Ok(GreenCvaDiagnosticsV16 {
+        report,
+        non_differentiable: kr_kink || kh_kink || mis_kink || sd_kink || sv_kink,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SaCcrEadDiagnosticsV16<T: Real> {
+    pub report: SaCcrReport<T>,
+    pub non_differentiable: bool,
+}
+
+pub fn try_compute_sa_ccr_ead_v16<T: Real>(
+    ns: &SaCcrNettingSet<T>,
+) -> Result<SaCcrEadDiagnosticsV16<T>, SaCcrEadError> {
+    let report = try_compute_sa_ccr_ead(ns)?;
+    let non_differentiable = ns.trades.iter().any(|t| {
+        t.option_spec.is_some_and(|o| {
+            (o.expiry == 0.0 || o.supervisory_vol == 0.0)
+                && o.underlying_price.val() == o.strike.val()
+        })
+    }) || (!ns.trades.is_empty() && report.add_on_aggregate.val() == 0.0);
+    Ok(SaCcrEadDiagnosticsV16 {
+        report,
+        non_differentiable,
+    })
 }

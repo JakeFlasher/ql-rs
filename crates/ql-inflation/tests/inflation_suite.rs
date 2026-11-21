@@ -403,3 +403,37 @@ fn yoy_inflation_cap_floor_collar_parity_and_dual_greeks() {
         );
     }
 }
+
+#[test]
+fn w16_jy_zero_reversion_moments_and_observation_domains() {
+    use ql_inflation::{JarrowYildirimParams, ZeroInflationCurve, jarrow_yildirim_yoy_moments};
+    let p = JarrowYildirimParams {
+        a_nom: 0.0,
+        sigma_nom: 0.01,
+        a_real: 0.0,
+        sigma_real: 0.02,
+        sigma_cpi: 0.03,
+        rho_nom_real: 0.2,
+        rho_nom_cpi: -0.1,
+        rho_real_cpi: 0.3,
+    };
+    let (conv, var) = jarrow_yildirim_yoy_moments(&p, 0.7, 1.9);
+    let dt: f64 = 1.2;
+    let t0: f64 = 0.7;
+    let nr = 0.2 * 0.01 * 0.02;
+    let rc = 0.3 * 0.02 * 0.03;
+    let expected_var = (0.01_f64.powi(2) + 0.02_f64.powi(2) - 2.0 * nr)
+        * (dt * dt * t0 + dt.powi(3) / 3.0)
+        + 0.03_f64.powi(2) * dt
+        + (-0.1 * 0.01 * 0.03 - rc) * dt * dt;
+    let expected_conv =
+        dt * (0.02_f64.powi(2) * t0 * t0 / 2.0 - rc * t0 - nr * (dt * t0 + t0 * t0 / 2.0));
+    assert!((var - expected_var).abs() < 1e-17);
+    assert!((conv - expected_conv).abs() < 1e-17);
+    assert!(ZeroInflationCurve::try_interpolated_cpi(100.0, 101.0, 0, 30).is_err());
+    assert!(ZeroInflationCurve::try_interpolated_cpi(100.0, 101.0, 31, 30).is_err());
+    assert_eq!(
+        ZeroInflationCurve::try_interpolated_cpi(100.0, 101.0, 16, 30).unwrap(),
+        100.5
+    );
+}

@@ -895,37 +895,35 @@ pub(crate) fn replay_historical_with_options(
             _ => None,
         })
         .max();
-    let latest_waiver_end = spec
-        .spec
-        .issuer_calls
-        .iter()
-        .flat_map(|call| call.call_waivers.iter().map(|window| window.end_date))
-        .filter(|date| *date < valuation_date)
-        .max();
     state.in_call_waiver = spec.spec.issuer_calls.iter().any(|call| {
         call.call_waivers
             .iter()
-            .any(|window| valuation_date >= window.start_date && valuation_date <= window.end_date)
+            .any(|w| valuation_date >= w.start_date && valuation_date <= w.end_date)
     });
-    let call_observations = if state.in_call_waiver {
-        &[][..]
-    } else {
-        &observations
-    };
     let call_counters = spec
         .spec
         .issuer_calls
         .iter()
-        .filter_map(|call| {
-            call.trigger
-                .map(|rule| (rule, call.start_date, call.end_date))
-        })
-        .map(|(rule, start, end)| {
+        .filter(|call| call.trigger.is_some())
+        .map(|call| {
+            let waived = call
+                .call_waivers
+                .iter()
+                .any(|w| valuation_date >= w.start_date && valuation_date <= w.end_date);
+            let latest_end = call
+                .call_waivers
+                .iter()
+                .map(|w| w.end_date)
+                .filter(|d| *d < valuation_date)
+                .max();
+            let start = call
+                .hard_protection_until
+                .map_or(call.start_date, |d| call.start_date.max(d.add_days(1)));
             build_counter(
-                rule,
-                call_observations,
-                latest_waiver_end.map(|date| date.add_days(1)),
-                Some((start, end)),
+                call.trigger.unwrap(),
+                if waived { &[] } else { &observations },
+                latest_end.map(|d| d.add_days(1)),
+                Some((start, call.end_date)),
                 valuation_date,
                 record_audit,
             )
@@ -964,8 +962,7 @@ pub(crate) fn replay_historical_with_options(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    state.soft_call_active =
-        !state.in_call_waiver && call_counters.iter().any(|counter| counter.active);
+    state.soft_call_active = call_counters.iter().any(|counter| counter.active);
     state.reset_active = reset_counters.iter().any(|counter| counter.active);
     state.conditional_put_active = put_counters.iter().any(|counter| counter.active);
     state.trigger_counters = call_counters;

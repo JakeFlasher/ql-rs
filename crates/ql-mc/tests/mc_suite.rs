@@ -166,3 +166,23 @@ fn rqmc_asian_returns_finite_stderr() {
     assert!(mc_se > se * 5.0, "rqmc_se={se} mc_se={mc_se}");
     assert!(price > 0.0, "price={price}");
 }
+
+#[test]
+fn w16_amc_rank_deficient_design_preserves_deterministic_continuations() {
+    let engine = ql_mc::AmcEngine {
+        n_calibration_paths: 16,
+        n_valuation_paths: 16,
+        n_steps: 4,
+        basis_degree: 5,
+        seed: 11,
+    };
+    let policy = engine.calibrate_policy(100.0, 80.0, 0.0, 0.0, 1.0, false);
+    assert!(policy.coeffs.iter().flatten().all(|x| x.is_finite()));
+    let (value, se) = engine.price_with_policy(&policy, 100.0, 80.0, 0.0, 0.0, 1.0, false);
+    assert!((value - 20.0).abs() < 2e-13);
+    assert!(se.abs() < 1e-13);
+    assert_eq!(
+        policy,
+        engine.calibrate_policy(100.0, 80.0, 0.0, 0.0, 1.0, false)
+    );
+}

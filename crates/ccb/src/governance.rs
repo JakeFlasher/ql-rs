@@ -366,6 +366,68 @@ fn add_shifted_u64<const N: usize>(out: &mut [u64; N], value: u64, shift: usize)
     }
 }
 
+// Three finite dyadic factors need a 2^-3222 grid. The largest finite
+// share count adds at most 1024 integer bits; 68 limbs include tally headroom.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExactVoteCount([u64; 68]);
+impl PartialOrd for ExactVoteCount {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ExactVoteCount {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.iter().rev().cmp(other.0.iter().rev())
+    }
+}
+impl ExactVoteCount {
+    fn zero() -> Self {
+        Self([0; 68])
+    }
+    fn positive(&self) -> bool {
+        self.0.iter().any(|x| *x != 0)
+    }
+    fn add(&mut self, other: &Self) -> Result<(), CbPricingError> {
+        let mut carry = 0u128;
+        for (a, b) in self.0.iter_mut().zip(other.0) {
+            let n = u128::from(*a) + u128::from(b) + carry;
+            *a = n as u64;
+            carry = n >> 64;
+        }
+        if carry != 0 {
+            return Err(v11_numeric());
+        }
+        Ok(())
+    }
+    fn times(&self, factor: u64) -> Result<Self, CbPricingError> {
+        let mut out = Self::zero();
+        let mut carry = 0u128;
+        for (a, b) in out.0.iter_mut().zip(self.0) {
+            let n = u128::from(b) * u128::from(factor) + carry;
+            *a = n as u64;
+            carry = n >> 64;
+        }
+        if carry != 0 {
+            return Err(v11_numeric());
+        }
+        Ok(out)
+    }
+    fn weighted(stake: DyadicWide, count: f64) -> Result<Self, CbPricingError> {
+        let p = dyadic_finite(count).ok_or_else(|| invalid("invalid exact vote count"))?;
+        let shift = usize::try_from(1074 - p.shift).map_err(|_| v11_numeric())?;
+        let mut out = Self::zero();
+        for (i, limb) in stake.0.into_iter().enumerate() {
+            let product = u128::from(limb) * u128::from(p.mantissa);
+            let mut row = Self::zero();
+            // Proven 4256-bit bound; add_shifted_u64 never truncates a nonzero bit.
+            add_shifted_u64(&mut row.0, product as u64, i * 64 + shift);
+            add_shifted_u64(&mut row.0, (product >> 64) as u64, (i + 1) * 64 + shift);
+            out.add(&row)?;
+        }
+        Ok(out)
+    }
+}
+
 fn vote_outcome_exact(stakes: [DyadicWide; 2], yes: [bool; 2]) -> bool {
     let (a, b) = (stakes[0], stakes[1]);
     let attendance = a.add(b);
@@ -377,32 +439,6 @@ fn vote_outcome_exact(stakes: [DyadicWide; 2], yes: [bool; 2]) -> bool {
         support = support.add(b);
     }
     !attendance.is_zero() && support.mul_small(3) >= attendance.mul_small(2)
-}
-
-fn exact_two_thirds(support: f64, attendance: f64) -> bool {
-    let (Some(support), Some(attendance)) = (dyadic_finite(support), dyadic_finite(attendance))
-    else {
-        return false;
-    };
-    if attendance.mantissa == 0 {
-        return false;
-    }
-    let common_shift = support.shift.max(attendance.shift);
-    let left = scaled_parts(support, 3, common_shift);
-    let right = scaled_parts(attendance, 2, common_shift);
-    left >= right
-}
-
-fn scaled_parts(parts: DyadicParts, factor: u64, common_shift: i32) -> DyadicWide {
-    let mut out = [0; DYADIC_WIDE_LIMBS];
-    let value = parts
-        .mantissa
-        .checked_mul(factor)
-        .expect("small IEEE dyadic vote factor cannot overflow");
-    let shift = usize::try_from(common_shift - parts.shift)
-        .expect("dyadic comparison aligns to the largest denominator");
-    add_shifted_u64(&mut out, value, shift);
-    DyadicWide(out)
 }
 
 /// Decompose a finite IEEE-754 value in `[0, 1]` into an exact dyadic
@@ -1604,7 +1640,7 @@ impl<'a> Game<'a> {
         let passes = vote_outcome_exact(exact_stakes, yes);
         let selected = if passes { approved } else { rejected };
         for voter in 0..2 {
-            if stakes[voter] == 0.0 {
+            if exact_stakes[voter].is_zero() {
                 continue;
             }
             let mut alternative = yes;
@@ -6416,9 +6452,13 @@ impl CoupledGame<'_> {
         self.core
             .restart(&mut state.legal, self.core.config.history_policy, spot);
         let yes = self.board(state.clone(), depth)?;
-        let stakes = self.core.config.shareholders.eligible_stakes()?;
-        let mut attendance = state.old_shares * stakes.iter().sum::<f64>();
-        let mut support = if yes.old > no.old { attendance } else { 0.0 };
+        let stakes = self.core.config.shareholders.eligible_dyadic_stakes()?;
+        let mut attendance = ExactVoteCount::weighted(stakes[0].add(stakes[1]), state.old_shares)?;
+        let mut support = if yes.old > no.old {
+            attendance.clone()
+        } else {
+            ExactVoteCount::zero()
+        };
         for (i, b) in self.config.holder_blocks.iter().enumerate() {
             if b.attends_vote
                 && state.units[i] == 0
@@ -6426,13 +6466,15 @@ impl CoupledGame<'_> {
                     .iter()
                     .any(|p| matches!(p, CbPendingInstitutionalClaim::Put { .. }))
             {
-                attendance += state.shares[i];
+                let shares =
+                    ExactVoteCount::weighted(Dyadic1074::one().to_wide(), state.shares[i])?;
+                attendance.add(&shares)?;
                 if yes.wealth[i] > no.wealth[i] {
-                    support += state.shares[i];
+                    support.add(&shares)?;
                 }
             }
         }
-        if attendance > 0.0 && exact_two_thirds(support, attendance) {
+        if attendance.positive() && support.times(3)? >= attendance.times(2)? {
             let mut yes = yes;
             yes.probabilities[2] = 1.0;
             Ok(yes)
@@ -7952,7 +7994,10 @@ pub fn advance_cb_institutional_lending_state(
             node.other_yes_shares,
             if action.vote_for_reset { own_votes } else { 0 },
         )?;
-        if attending >= terms.quorum_shares && 3 * u128::from(yes) >= 2 * u128::from(attending) {
+        if attending > 0
+            && attending >= terms.quorum_shares
+            && 3 * u128::from(yes) >= 2 * u128::from(attending)
+        {
             state.conversion_price_fen = price;
         }
         state.pending_reset = None;
@@ -8922,6 +8967,10 @@ pub enum CbLendingDeviationProblem<'a> {
 
 pub(crate) fn inst_action(message: &str) -> CbPricingError {
     CbPricingError::InvalidInput(format!("infeasible institutional action: {message}"))
+}
+fn is_infeasible_institutional(error: &CbPricingError) -> bool {
+    matches!(error, CbPricingError::InvalidInput(message)
+        if message.starts_with("infeasible institutional action:"))
 }
 pub(crate) fn inst_add(a: Fen, b: Fen) -> Result<Fen, CbPricingError> {
     lending_add(a, b)
@@ -13192,6 +13241,9 @@ pub(crate) type V11Values = BTreeMap<ActorIdV11, ExactValueV11>;
 pub(crate) trait V11Game {
     type State: Clone;
     fn initial(&self) -> Self::State;
+    fn initial_history(&self) -> HistoryV11 {
+        Vec::new()
+    }
     fn len(&self) -> usize;
     fn at(&self, n: usize) -> &InstitutionalInstant;
     fn edges(&self, n: usize) -> &[ExactEdgeV11];
@@ -13233,7 +13285,7 @@ impl<G: V11Game> V11Build<'_, G> {
         stage: usize,
         history: HistoryV11,
         depth: usize,
-    ) -> Result<usize, CbPricingError> {
+    ) -> Result<Option<usize>, CbPricingError> {
         self.uncovered = history.clone();
         if self.tree.len() >= self.limits.max_histories || depth > self.limits.max_depth {
             return Err(CbPricingError::ResourceLimit(
@@ -13269,11 +13321,7 @@ impl<G: V11Game> V11Build<'_, G> {
                 }
                 let next = match self.game.action(&state, n, stage, a) {
                     Ok(s) => s,
-                    Err(CbPricingError::InvalidInput(msg))
-                        if msg.starts_with("infeasible institutional action:") =>
-                    {
-                        continue;
-                    }
+                    Err(e) if is_infeasible_institutional(&e) => continue,
                     Err(e) => return Err(e),
                 };
                 let mut path = history.clone();
@@ -13283,18 +13331,38 @@ impl<G: V11Game> V11Build<'_, G> {
                     actor: actor.clone(),
                     action_id: id.clone(),
                 });
-                let child = self.walk(next, n, stage + 1, path, depth + 1)?;
-                self.tree[index]
-                    .children
-                    .push((id, ExactRatio::integer(1), child));
+                if let Some(child) = self.walk(next, n, stage + 1, path, depth + 1)? {
+                    self.tree[index]
+                        .children
+                        .push((id, ExactRatio::integer(1), child));
+                }
             }
             if self.tree[index].children.is_empty() {
-                return Err(v11_tail("empty feasible menu"));
+                if stage == 0 {
+                    return Err(v11_tail("empty feasible menu"));
+                }
+                self.tree.truncate(index);
+                return Ok(None);
             }
         } else {
-            let state = self.game.finish(&state, n)?;
+            let state = match self.game.finish(&state, n) {
+                Ok(state) => state,
+                Err(e) if is_infeasible_institutional(&e) => {
+                    self.tree.truncate(index);
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
             if self.game.edges(n).is_empty() {
-                self.tree[index].value = Some(self.game.terminal(&state, n)?);
+                let values = self.game.terminal(&state, n)?;
+                let actors: BTreeSet<_> = self.game.actors().into_iter().collect();
+                if values.keys().cloned().collect::<BTreeSet<_>>() != actors {
+                    return Err(invalid("exact terminal actor/payoff set is incomplete"));
+                }
+                for value in values.values() {
+                    ExactValueV11::new(value.numerator, value.denominator)?;
+                }
+                self.tree[index].value = Some(values);
             } else {
                 let mut edges = self.game.edges(n).to_vec();
                 edges.sort_by_key(|e| e.child);
@@ -13306,7 +13374,9 @@ impl<G: V11Game> V11Build<'_, G> {
                     path.push(HistoryStepV11::Arrive { node: e.child });
                     self.uncovered = path.clone();
                     let child_state = self.game.enter(&state, e.child)?;
-                    let child = self.walk(child_state, e.child, 0, path, depth + 1)?;
+                    let child = self
+                        .walk(child_state, e.child, 0, path, depth + 1)?
+                        .ok_or_else(|| v11_tail("empty feasible menu"))?;
                     self.tree[index].children.push((
                         String::new(),
                         e.probability.times(&e.discount)?,
@@ -13315,7 +13385,7 @@ impl<G: V11Game> V11Build<'_, G> {
                 }
             }
         }
-        Ok(index)
+        Ok(Some(index))
     }
 }
 fn v11_geometry<G: V11Game>(
@@ -13326,6 +13396,11 @@ fn v11_geometry<G: V11Game>(
     limits.epsilon_fen.checked()?;
     if game.len() == 0 || limits.max_depth == 0 || limits.max_depth > 256 || max_menu == 0 {
         return Err(invalid("invalid exact game geometry"));
+    }
+    let declared = game.actors();
+    let actors: BTreeSet<_> = declared.iter().cloned().collect();
+    if actors.len() != declared.len() || actors.iter().any(|a| a.0.is_empty()) {
+        return Err(invalid("duplicate or empty exact game actor"));
     }
     for n in 0..game.len() {
         if game.stages(n) > 128 {
@@ -13352,8 +13427,8 @@ fn v11_geometry<G: V11Game>(
         game.validate_node(n)?;
         for k in 0..game.stages(n) {
             let (actor, menu) = game.menu(n, k);
-            if actor.0.is_empty() {
-                return Err(invalid("invalid exact actor"));
+            if actor.0.is_empty() || !actors.contains(actor) {
+                return Err(invalid("undeclared or invalid exact actor"));
             }
             if menu.len() > max_menu {
                 return Err(CbPricingError::ResourceLimit("V11 menu budget".into()));
@@ -13392,13 +13467,10 @@ pub(crate) fn v11_solve<G: V11Game>(
         actions: 0,
         uncovered: vec![],
     };
-    b.walk(
-        game.enter(&game.initial(), 0)?,
-        0,
-        0,
-        vec![HistoryStepV11::Arrive { node: 0 }],
-        0,
-    )?;
+    let mut root = game.initial_history();
+    root.push(HistoryStepV11::Arrive { node: 0 });
+    b.walk(game.enter(&game.initial(), 0)?, 0, 0, root, 0)?
+        .ok_or_else(|| v11_tail("empty feasible menu"))?;
     let mut values = vec![V11Values::new(); b.tree.len()];
     let mut policy = ExactProfileV11 {
         choices: BTreeMap::new(),
@@ -13452,7 +13524,8 @@ pub(crate) fn v11_verify<G: V11Game>(
         }
         Err(error) => return Err(error),
     }
-    let root = vec![HistoryStepV11::Arrive { node: 0 }];
+    let mut root = game.initial_history();
+    root.push(HistoryStepV11::Arrive { node: 0 });
     let mut b = V11Build {
         game,
         limits,
@@ -13462,7 +13535,8 @@ pub(crate) fn v11_verify<G: V11Game>(
     };
     let built = game
         .enter(&game.initial(), 0)
-        .and_then(|s| b.walk(s, 0, 0, root.clone(), 0));
+        .and_then(|s| b.walk(s, 0, 0, root.clone(), 0))
+        .and_then(|root| root.ok_or_else(|| v11_tail("empty feasible menu")));
     let incomplete = |reason: String, history, histories, actions| ExactCertificateV11 {
         coverage: ExactCoverageV11::Incomplete {
             reason,
@@ -13482,6 +13556,10 @@ pub(crate) fn v11_verify<G: V11Game>(
         Err(e) => return Err(e),
     }
     let tree = b.tree;
+    let keys: BTreeSet<_> = tree.iter().filter_map(|t| t.decision.as_ref()).collect();
+    if profile.choices.keys().any(|key| !keys.contains(key)) {
+        return Err(invalid("extraneous exact policy key"));
+    }
     let mut chosen = vec![0; tree.len()];
     for (i, t) in tree.iter().enumerate() {
         if let Some(key) = &t.decision {
@@ -14986,3 +15064,6 @@ pub use ah_connect_v14::*;
 
 pub mod buyback_capital_reduction_v15;
 pub use buyback_capital_reduction_v15::*;
+
+pub mod short_swing_csrc219_v16;
+pub use short_swing_csrc219_v16::*;

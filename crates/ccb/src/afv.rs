@@ -1662,7 +1662,28 @@ pub fn price_afv_pde_with_ift_greeks(
     config: &AfvPdeConfig,
     request: &DiagnosticsRequest,
 ) -> Result<AfvPdeIftGreeksReport, CbPricingError> {
-    Ok(price_afv_pde_with_ift_seed(contract, market, config, request, false, None)?.0)
+    Ok(price_afv_pde_with_ift_seed(contract, market, config, request, false, None, None)?.0)
+}
+
+/// Conservative encountered-tie diagnostics, in delta/vega/rate/hazard/recovery order.
+/// These flags include off-root cells; false does not certify spatial grid convergence.
+pub fn price_afv_pde_with_ift_diagnostics(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &AfvPdeConfig,
+    request: &DiagnosticsRequest,
+) -> Result<(AfvPdeIftGreeksReport, [bool; 5]), CbPricingError> {
+    let mut ties = [false; 5];
+    let (report, _, _) = price_afv_pde_with_ift_seed(
+        contract,
+        market,
+        config,
+        request,
+        false,
+        None,
+        Some(&mut ties),
+    )?;
+    Ok((report, ties))
 }
 
 /// Desk/calibration vega shifts the active smile along with the flat backbone.
@@ -1672,7 +1693,7 @@ pub(crate) fn price_afv_pde_with_ift_greeks_and_bond_vega(
     config: &AfvPdeConfig,
     request: &DiagnosticsRequest,
 ) -> Result<(AfvPdeIftGreeksReport, f64, usize), CbPricingError> {
-    price_afv_pde_with_ift_seed(contract, market, config, request, true, None)
+    price_afv_pde_with_ift_seed(contract, market, config, request, true, None, None)
 }
 
 /// Calibration derivatives are seeded in the original market's shift coordinates.
@@ -1684,7 +1705,7 @@ pub(crate) fn price_afv_pde_with_ift_from_origin(
     config: &AfvPdeConfig,
     request: &DiagnosticsRequest,
 ) -> Result<(AfvPdeIftGreeksReport, f64, usize), CbPricingError> {
-    price_afv_pde_with_ift_seed(contract, market, config, request, true, Some(origin))
+    price_afv_pde_with_ift_seed(contract, market, config, request, true, Some(origin), None)
 }
 
 fn price_afv_pde_with_ift_seed(
@@ -1694,10 +1715,12 @@ fn price_afv_pde_with_ift_seed(
     request: &DiagnosticsRequest,
     parallel_smile_vega: bool,
     vega_origin: Option<&ConvertibleMarketSnapshot>,
+    diagnostics: Option<&mut [bool; 5]>,
 ) -> Result<(AfvPdeIftGreeksReport, f64, usize), CbPricingError> {
     let mut solve_count = 0;
     let mut output = IftOutput {
         derivatives: ([0.0; 5], [0.0; 4], 0.0, 0.0),
+        encountered_tie_lanes: [false; 5],
         parallel_smile_vega,
         vega_origin,
     };
@@ -1711,6 +1734,9 @@ fn price_afv_pde_with_ift_seed(
         Some(&mut output),
         &mut solve_count,
     )?;
+    if let Some(diagnostics) = diagnostics {
+        *diagnostics = output.encountered_tie_lanes;
+    }
     let (mut v, mut b, mut gamma, vanna) = output.derivatives;
     let spot_multiplier = market.effective_spot() / market.spot;
     v[0] *= spot_multiplier;
@@ -1964,6 +1990,7 @@ type IftDerivatives = ([f64; 5], [f64; 4], f64, f64);
 
 struct IftOutput<'a> {
     derivatives: IftDerivatives,
+    encountered_tie_lanes: [bool; 5],
     parallel_smile_vega: bool,
     vega_origin: Option<&'a ConvertibleMarketSnapshot>,
 }
@@ -3616,6 +3643,8 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
         let vanna = (tangents.result(mid + 1).0[1] - tangents.result(mid - 1).0[1])
             / (2.0 * dx * market.spot);
         output.derivatives = (v, b, gamma, vanna);
+        output.encountered_tie_lanes =
+            std::array::from_fn(|j| ift_model.kink_lanes.get().get(j).copied().unwrap_or(false));
     }
     let (total, floor) = custom_log_grid.map_or((values[mid], bond_values[mid]), |grid| {
         (

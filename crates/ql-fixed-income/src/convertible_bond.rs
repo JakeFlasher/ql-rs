@@ -1085,7 +1085,7 @@ pub fn evaluate_despiegeleer_cb_soft_call_make_whole<T: Real>(
     let trig_mult = spec.soft_call_trigger_multiple.max_val(T::from_f64(1.05));
     let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
     let sig = spec.equity_volatility_sigma.max_val(T::from_f64(1e-4));
-    let y = spec.risky_bond_yield_y.max_val(T::from_f64(1e-4));
+    let y = spec.risky_bond_yield_y;
     let sqrt_t = t.sqrt();
     let std = sig * sqrt_t;
     let drift_t = (spec.risk_free_rate_r - spec.dividend_and_borrow_cost_q
@@ -1100,7 +1100,7 @@ pub fn evaluate_despiegeleer_cb_soft_call_make_whole<T: Real>(
 
     // Straight risky bond floor:
     let df_y = (-y * t).exp();
-    let annuity = (T::one() - df_y) / y;
+    let annuity = annuity(y, t);
     let bond_floor = par * spec.coupon_rate_c * annuity + par * df_y;
 
     // Embedded conversion call struck at effective floor strike K_eff = BondFloor / CR:
@@ -1691,7 +1691,7 @@ pub fn evaluate_pennacchi_sundaresan_coco_at1_trigger_valuation<T: Real>(
     let lgt = (T::one() - chi) * lwd + chi * eq_dilution_loss;
 
     let df = (-r * t).exp();
-    let risky_annuity = ((T::one() - df) / r) * (T::one() - T::from_f64(0.5) * p_trig);
+    let risky_annuity = annuity(r, t) * (T::one() - T::from_f64(0.5) * p_trig);
     let expected_redemption = T::one() - lgt * p_trig;
     let price_pct = T::from_f64(100.0) * (q * risky_annuity + df * expected_redemption);
     let spread_bps = T::from_f64(10_000.0) * (-expected_redemption.ln() / t);
@@ -1745,6 +1745,7 @@ pub struct DickNielsenFeldhutterLandoBondIlliquidityAnalytics<T: Real> {
 /// standard deviations, modulated by turnover attenuation:
 /// $$\lambda_{\text{DFL}} = \frac{1}{4}\left(\frac{A}{5.0} + \frac{\text{IRC}}{25.0} + \frac{\sigma_A}{4.0} + \frac{\sigma_{\text{IRC}}}{15.0}\right)\left(1 + \frac{0.25}{1 + \zeta_{\text{turn}}}\right),$$
 /// $$s_{\text{liq,bps}} = \beta_{\text{DFL}} \, M_{\text{rating}} \, \lambda_{\text{DFL}}.$$
+#[inline]
 pub fn evaluate_dick_nielsen_feldhutter_lando_bond_illiquidity<T: Real>(
     spec: &DickNielsenFeldhutterLandoBondIlliquiditySpec<T>,
 ) -> DickNielsenFeldhutterLandoBondIlliquidityAnalytics<T> {
@@ -1838,6 +1839,7 @@ pub struct SteinBackdoorEquityConvertibleReport<T: Real> {
 /// where medium-quality issuers use callable convertibles to get equity into the
 /// capital structure through the back door via forced conversion while avoiding
 /// the Myers–Majluf SEO lemon discount and straight-debt financial distress costs.
+#[inline]
 pub fn evaluate_stein_backdoor_equity_convertible_call_policy<T: Real>(
     cfg: &SteinBackdoorEquityConvertibleConfig<T>,
 ) -> SteinBackdoorEquityConvertibleReport<T> {
@@ -1923,6 +1925,7 @@ pub struct AmmannKindWildeConvertibleReport<T: Real> {
 ///
 /// Reference: Ammann, M., Kind, A. & Wilde, C. (2003), *"Are Convertible Bonds Underpriced?
 /// An Analysis of the French Market"*, *Journal of Banking & Finance* 27(4), 635–653.
+#[inline]
 pub fn evaluate_ammann_kind_wilde_convertible_decomposition<T: Real>(
     cfg: &AmmannKindWildeConvertibleConfig<T>,
 ) -> AmmannKindWildeConvertibleReport<T> {
@@ -2390,6 +2393,7 @@ pub struct McConnellSchwartzLyonMetrics<S: Real> {
 }
 
 /// Evaluates the McConnell & Schwartz (1986) LYON zero-coupon callable-putable convertible note.
+#[inline]
 pub fn evaluate_mcconnell_schwartz_lyon_convertible_note<S: Real>(
     spec: &McConnellSchwartzLyonSpec<S>,
 ) -> McConnellSchwartzLyonMetrics<S> {
@@ -2481,6 +2485,7 @@ pub struct LauKwokResetConvertibleMetrics<S> {
 
 /// Evaluates the Lau & Kwok (2004) downward-reset convertible bond value and
 /// reset feature premium.
+#[inline]
 pub fn evaluate_lau_kwok_credit_spread_reset_convertible<S: Real>(
     spec: &LauKwokResetConvertibleSpec<S>,
 ) -> LauKwokResetConvertibleMetrics<S> {
@@ -2560,6 +2565,7 @@ pub struct MayersSequentialConvertibleMetrics<S> {
 
 /// Evaluates the Mayers (1998) sequential-financing convertible bond forced
 /// conversion probability, issue-cost savings, and agency-cost avoidance.
+#[inline]
 pub fn evaluate_mayers_sequential_financing_convertible_call<S: Real>(
     spec: &MayersSequentialConvertibleSpec<S>,
 ) -> MayersSequentialConvertibleMetrics<S> {
@@ -2624,6 +2630,7 @@ pub struct AsquithMullinsConvertibleCallMetrics<S: Real> {
 /// explaining why firms delay calling deep-in-the-money convertibles when after-tax interest
 /// expense $(1 - \tau_c)c_{\text{bond}}$ is lower than the common dividends $d_{\text{eq}} V_{\text{conv}}$
 /// payable after conversion, and only force conversion above the notice-period safety buffer.
+#[inline]
 pub fn evaluate_asquith_mullins_convertible_call_cash_flow_advantage<S: Real>(
     spec: &AsquithMullinsConvertibleCallSpec<S>,
 ) -> AsquithMullinsConvertibleCallMetrics<S> {
@@ -2693,6 +2700,7 @@ pub struct LoncarskiTerHorstVeldConvertibleMetrics<S: Real> {
 /// Evaluates the Loncarski, ter Horst & Veld (2009) convertible arbitrage model, quantifying
 /// how hedge funds profit from long convertible gamma and coupon carry while bearing short-stock
 /// borrow costs and asymmetric credit-spread widening risk.
+#[inline]
 pub fn evaluate_loncarski_ter_horst_veld_convertible_arbitrage_delta<S: Real>(
     spec: &LoncarskiTerHorstVeldConvertibleSpec<S>,
 ) -> LoncarskiTerHorstVeldConvertibleMetrics<S> {
@@ -2755,6 +2763,7 @@ pub struct ChoiGetmanskyTookesConvertibleLiquidityMetrics<S> {
 /// that initial delta-hedge short selling creates negative issuance-date stock price pressure,
 /// while subsequent contrarian dynamic gamma rebalancing by convertible arbitrageurs improves
 /// underlying equity market liquidity and lowers return volatility.
+#[inline]
 pub fn evaluate_choi_getmansky_tookes_convertible_arbitrage_liquidity<S: Real>(
     spec: &ChoiGetmanskyTookesConvertibleLiquiditySpec<S>,
 ) -> ChoiGetmanskyTookesConvertibleLiquidityMetrics<S> {
@@ -2824,6 +2833,7 @@ pub struct GreenRiskShiftingConvertibleMetrics<S: Real> {
 
 /// Evaluates Green's (1984) asset-substitution agency cost model and risk-shifting neutralization
 /// via convertible debt / warrants.
+#[inline]
 pub fn evaluate_green_risk_shifting_convertible_warrant_debt<S: Real>(
     spec: &GreenRiskShiftingConvertibleSpec<S>,
 ) -> GreenRiskShiftingConvertibleMetrics<S> {
@@ -2892,6 +2902,7 @@ pub struct ConstantinidesCompetitiveBlockWarrantMetrics<S: Real> {
 /// Evaluates Constantinides' (1984) competitive vs. block-monopolist warrant and convertible
 /// bond exercise equilibrium, proving that competitive sequential exercise yields a strictly
 /// higher warrant value than monopolistic simultaneous block exercise.
+#[inline]
 pub fn evaluate_constantinides_competitive_block_warrant_conversion<S: Real>(
     spec: &ConstantinidesCompetitiveBlockWarrantSpec<S>,
 ) -> ConstantinidesCompetitiveBlockWarrantMetrics<S> {
@@ -2963,6 +2974,7 @@ pub struct MikkelsonConvertibleForcedConversionMetrics<S: Real> {
 
 /// Evaluates the Mikkelson (1981) convertible debt call forced-conversion and negative common stock
 /// announcement return model (*Journal of Financial Economics* 9(3), 237-265).
+#[inline]
 pub fn evaluate_mikkelson_convertible_debt_forced_conversion_signaling<S: Real>(
     spec: &MikkelsonConvertibleForcedConversionSpec<S>,
 ) -> MikkelsonConvertibleForcedConversionMetrics<S> {
@@ -5002,16 +5014,7 @@ pub enum ConvertibleBondError {
 
 // Integral of exp(-rate * t), with its AD derivative intact at rate = 0.
 pub(crate) fn annuity<T: Real>(rate: T, time: T) -> T {
-    let z = rate * time;
-    if z.val().abs() < 1e-3 {
-        (T::one()
-            + z * (-T::from_f64(0.5)
-                + z * (T::from_f64(1.0 / 6.0)
-                    + z * (-T::from_f64(1.0 / 24.0) + z * (T::from_f64(1.0 / 120.0) - z / 720.0)))))
-            * time
-    } else {
-        (T::one() - (-z).exp()) / rate
-    }
+    time * crate::mbs_and_cpi::decay_ratio(rate * time)
 }
 
 impl<T: Real> JumpDistributionSpec<T> {
@@ -5375,14 +5378,14 @@ pub fn price_jump_diffusion_convertible_pide<T: Real>(
     let solve = |intensity, operator, stencil| {
         jump_convertible_solve(
             spec,
-            &spots,
-            &hazards,
-            &coupons,
-            &coupon_schedule,
+            JumpConvertibleGrid {
+                spots: &spots,
+                hazards: &hazards,
+                coupons: &coupons,
+                coupon_schedule: &coupon_schedule,
+            },
             stencil,
-            carry,
-            dt,
-            intensity,
+            (carry, dt, intensity),
             operator,
         )
     };
@@ -5399,19 +5402,28 @@ pub fn price_jump_diffusion_convertible_pide<T: Real>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+struct JumpConvertibleGrid<'a, T> {
+    spots: &'a [T],
+    hazards: &'a [T],
+    coupons: &'a [T],
+    coupon_schedule: &'a [(T, T)],
+}
+
 fn jump_convertible_solve<T: Real>(
     spec: &JumpDiffusionConvertibleSpec<T>,
-    spots: &[T],
-    hazards: &[T],
-    coupons: &[T],
-    coupon_schedule: &[(T, T)],
+    grid: JumpConvertibleGrid<'_, T>,
     stencil: [T; 3],
-    carry: T,
-    dt: f64,
-    intensity: T,
+    step: (T, f64, T),
     jumps: Option<&ConvertibleJumpOperator<T>>,
 ) -> Result<[T; 3], ConvertibleBondError> {
+    let JumpConvertibleGrid {
+        spots,
+        hazards,
+        coupons,
+        coupon_schedule,
+    } = grid;
+    let (carry, dt, intensity) = step;
+
     let n = spots.len();
     let steps = coupons.len() - 1;
     if stencil.iter().any(|&x| !(x * dt).val().is_finite()) {

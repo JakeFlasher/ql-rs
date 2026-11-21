@@ -1,24 +1,24 @@
 use ql_ad::Real;
 
 const GL8_NODES: [f64; 8] = [
-    -0.9602898565,
-    -0.7966664774,
-    -0.5255324099,
-    -0.1834346425,
-    0.1834346425,
-    0.5255324099,
-    0.7966664774,
-    0.9602898565,
+    -0.9602898564975363,
+    -0.7966664774136267,
+    -0.525532409916329,
+    -0.1834346424956498,
+    0.1834346424956498,
+    0.525532409916329,
+    0.7966664774136267,
+    0.9602898564975363,
 ];
 const GL8_WEIGHTS: [f64; 8] = [
-    0.1012285363,
-    0.2223810345,
-    0.3137066459,
-    0.3626837834,
-    0.3626837834,
-    0.3137066459,
-    0.2223810345,
-    0.1012285363,
+    0.10122853629037626,
+    0.22238103445337448,
+    0.31370664587788727,
+    0.362683783378362,
+    0.362683783378362,
+    0.31370664587788727,
+    0.22238103445337448,
+    0.10122853629037626,
 ];
 
 fn bergomi_weights<T: Real>(theta: T, rho12: T) -> (T, T) {
@@ -130,26 +130,13 @@ pub fn evaluate_bergomi_forward_start_and_var_strip<T: Real>(
         + spot_skew * s.log_moneyness_k
         + T::from_f64(0.5) * spot_curv * s.log_moneyness_k * s.log_moneyness_k;
     let fs_iv = fs_raw;
-    let fi = |x: T| {
-        if x.val().abs() < 1e-8 {
-            T::one()
-        } else {
-            (T::one() - (-x).exp()) / x
-        }
-    };
-    let gi = |x: T| {
-        if x.val().abs() < 1e-8 {
-            T::from_f64(0.5)
-        } else {
-            (x - T::one() + (-x).exp()) / (x * x)
-        }
-    };
-    let fi_1 = fi(s.params.k1 * tau);
-    let fi_2 = fi(s.params.k2 * tau);
-    let ssr_raw = (w1 * s.params.rho_s1 * fi_1 * fi_1 + w2 * s.params.rho_s2 * fi_2 * fi_2)
-        / (w1 * s.params.rho_s1 * gi(s.params.k1 * tau)
-            + w2 * s.params.rho_s2 * gi(s.params.k2 * tau))
-        .max_val(T::from_f64(1e-12));
+    let fi_1 = crate::short_rate::decay_integral_ratio(s.params.k1 * tau);
+    let fi_2 = crate::short_rate::decay_integral_ratio(s.params.k2 * tau);
+    let denominator = w1 * s.params.rho_s1 * bg_i2(s.params.k1, tau)
+        + w2 * s.params.rho_s2 * bg_i2(s.params.k2, tau);
+    let ssr_raw =
+        (w1 * s.params.rho_s1 * fi_1 * fi_1 + w2 * s.params.rho_s2 * fi_2 * fi_2) * tau * tau
+            / denominator;
     let ssr = ssr_raw.max_val(T::one()).min_val(T::from_f64(2.0));
     BergomiForwardStartAndVarStripReport {
         spot_start_implied_vol: spot_iv,
@@ -163,19 +150,18 @@ pub fn evaluate_bergomi_forward_start_and_var_strip<T: Real>(
     }
 }
 fn bg_j<T: Real>(a: T, t: T) -> T {
-    let at = a * t;
-    if at.val().abs() < 1e-5 {
-        t - at * t * 0.5 + at * at * t / 6.0
-    } else {
-        (T::one() - (-at).exp()) / a
-    }
+    t * crate::short_rate::decay_integral_ratio(a * t)
 }
 fn bg_i2<T: Real>(a: T, t: T) -> T {
-    let at = a * t;
-    if at.val().abs() < 1e-5 {
-        t * t * 0.5 - at * t * t / 6.0 + at * at * t * t / 24.0
+    let x = a * t;
+    if x.val().abs() <= 0.5 {
+        let mut p = T::one();
+        for n in (3..=26).rev() {
+            p = T::one() - x * p / n as f64;
+        }
+        t * t * p * 0.5
     } else {
-        (a * t - (T::one() - (-at).exp())) / (a * a)
+        t * t * (x + (-x).exp_m1()) / (x * x)
     }
 }
 fn bg_k<T: Real>(a: T, b: T, t: T) -> T {
@@ -259,20 +245,17 @@ pub fn bergomi_2f_mc_price<T: Real>(
     let steps = n_steps.max(1);
     let paths = n_paths.max(1);
     let dt = expiry / steps as f64;
-    let sqrt_dt = dt.sqrt();
     let (w1, w2) = bergomi_weights(p.theta, p.rho12);
-    let s12 = (T::one() - p.rho12 * p.rho12).max_val(T::zero()).sqrt();
-    let a_s = p.rho_s1;
-    let b_s = if s12.val() > 1e-12 {
-        (p.rho_s2 - p.rho12 * p.rho_s1) / s12
-    } else {
-        T::zero()
-    };
-    let c_s = (T::one() - a_s * a_s - b_s * b_s).max_val(T::zero()).sqrt();
     let e1 = (-p.k1 * dt).exp();
     let e2 = (-p.k2 * dt).exp();
-    let sd1 = bg_j(p.k1 * 2.0, dt).max_val(T::zero()).sqrt();
-    let sd2 = bg_j(p.k2 * 2.0, dt).max_val(T::zero()).sqrt();
+    // Cholesky of the joint OU/spot innovations, not Brownian correlations
+    // applied to marginal OU standard deviations.
+    let l11 = bg_j(p.k1 * 2.0, dt).sqrt();
+    let l21 = p.rho12 * bg_j(p.k1 + p.k2, dt) / l11;
+    let l22 = (bg_j(p.k2 * 2.0, dt) - l21 * l21).max_val(T::zero()).sqrt();
+    let l31 = p.rho_s1 * bg_j(p.k1, dt) / l11;
+    let l32 = (p.rho_s2 * bg_j(p.k2, dt) - l31 * l21) / l22;
+    let l33 = (dt - l31 * l31 - l32 * l32).max_val(T::zero()).sqrt();
     let var_y_steps: Vec<T> = (0..steps)
         .map(|j| {
             let t_j = dt * j as f64;
@@ -301,12 +284,10 @@ pub fn bergomi_2f_mc_price<T: Real>(
             let z1 = draws[0] * sgn;
             let z2 = draws[1] * sgn;
             let z3 = draws[2] * sgn;
-            let dw1 = z1;
-            let dw2 = p.rho12 * z1 + s12 * z2;
-            let dws = a_s * z1 + b_s * z2 + c_s * z3;
-            log_s += (rate - div - xi_inst * 0.5) * dt + v * sqrt_dt * dws;
-            x1 = x1 * e1 + sd1 * dw1;
-            x2 = x2 * e2 + sd2 * dw2;
+            let dws = l31 * z1 + l32 * z2 + l33 * z3;
+            log_s += (rate - div - xi_inst * 0.5) * dt + v * dws;
+            x1 = x1 * e1 + l11 * z1;
+            x2 = x2 * e2 + l21 * z1 + l22 * z2;
         }
         let s_t = log_s.exp();
         let diff = if is_call { s_t - strike } else { strike - s_t };
@@ -315,4 +296,58 @@ pub fn bergomi_2f_mc_price<T: Real>(
         total += payoff * discount;
     }
     total / paths as f64
+}
+
+/// Checked joint-innovation simulation; market is (spot, strike, rate, dividend yield, expiry).
+/// Singular innovation covariances are excluded from this differentiable boundary.
+pub fn try_bergomi_2f_mc_price<T: Real>(
+    p: &Bergomi2FParams<T>,
+    market: (T, T, T, T, T),
+    n_steps: usize,
+    n_paths: usize,
+    is_call: bool,
+    seed: u64,
+) -> Result<T, &'static str> {
+    let (spot, strike, rate, div, expiry) = market;
+    if [
+        spot, strike, rate, div, expiry, p.xi0, p.omega, p.theta, p.k1, p.k2, p.rho12, p.rho_s1,
+        p.rho_s2,
+    ]
+    .iter()
+    .any(|x| !x.all_lanes_finite())
+        || spot.val() <= 0.0
+        || strike.val() <= 0.0
+        || expiry.val() <= 0.0
+        || p.xi0.val() <= 0.0
+        || [p.rho12, p.rho_s1, p.rho_s2]
+            .iter()
+            .any(|x| x.val().abs() > 1.0)
+        || n_steps == 0
+        || n_paths == 0
+        || n_steps.checked_mul(n_paths).is_none_or(|n| n > 100_000_000)
+    {
+        return Err("invalid Bergomi simulation inputs");
+    }
+    let dt = expiry.val() / n_steps as f64;
+    let v1 = bg_j(p.k1.val() * 2.0, dt);
+    let c12 = p.rho12.val() * bg_j(p.k1.val() + p.k2.val(), dt);
+    let l11 = v1.sqrt();
+    let l21 = c12 / l11;
+    let l22 = (bg_j(p.k2.val() * 2.0, dt) - l21 * l21).sqrt();
+    let l31 = p.rho_s1.val() * bg_j(p.k1.val(), dt) / l11;
+    let l32 = (p.rho_s2.val() * bg_j(p.k2.val(), dt) - l31 * l21) / l22;
+    let remainder = dt - l31 * l31 - l32 * l32;
+    if ![l11, l22, remainder]
+        .iter()
+        .all(|x| x.is_finite() && *x > 0.0)
+    {
+        return Err("singular or indefinite Bergomi innovation covariance");
+    }
+    let price = bergomi_2f_mc_price(
+        p, spot, strike, rate, div, expiry, n_steps, n_paths, is_call, seed,
+    );
+    if !price.all_lanes_finite() {
+        return Err("non-finite Bergomi simulation");
+    }
+    Ok(price)
 }

@@ -530,6 +530,9 @@ fn bound_reset_allows_panel_initial_price_shifts_and_controlled_basis_vertices()
     }];
     let mut config = scalar_panel_config();
     config.solver.max_iterations = 12;
+    // Cash-level roundoff times the quote slope sets the attainable gradient.
+    config.solver.gradient_tolerance = 1e-10;
+    config.solver.step_tolerance = 1e-15;
     config.solver.initial_damping = 1e-6;
     assert_eq!(config.solver.initial_z, [0.0]);
     let planted =
@@ -556,13 +559,23 @@ fn bound_reset_allows_panel_initial_price_shifts_and_controlled_basis_vertices()
         );
     }
     let fit = calibrate_vwap_reset_panel_joint(&panel).unwrap();
-    assert!(fit.converged);
+    assert!(
+        fit.converged,
+        "x={:?}, residuals={:?}, iterations={}",
+        fit.fitted_x, fit.residuals, fit.iterations
+    );
     assert!(fit.iterations > 0);
     assert!(fit.primal_rollbacks > initial.work[0]);
     assert!(fit.objective < initial.objective);
     assert!((fit.fitted_x[0] - 0.2).abs() < 1e-10, "{:?}", fit.fitted_x);
-    let basis =
-        attribute_vwap_reset_panel_basis_with_bracket(&panel, &fit, (-100.0, 100.0)).unwrap();
+    let basis = attribute_vwap_reset_panel_basis_with_stage_numerics(
+        &panel,
+        &fit,
+        (-100.0, 100.0),
+        std::slice::from_ref(&fixture.numerics),
+        &mut [0, 0],
+    )
+    .unwrap();
     assert_eq!(basis.rows.len(), 1);
     assert!((basis.rows[0].dirty_stage_values[6] - planted.dirty_cash_values[0]).abs() < 1e-12);
     assert!(basis.rows[0].price_identity_residual.abs() < 1e-13);
@@ -1431,7 +1444,14 @@ fn analytic_quote_and_cash_jacobians_match_fd_and_quote_risk_methods() {
         }
 
         if matches!(chart, VwapPanelChart::Identity) {
-            let attribution = attribute_vwap_reset_panel_basis(&prepared, &fit).unwrap();
+            let attribution = attribute_vwap_reset_panel_basis_with_stage_numerics(
+                &prepared,
+                &fit,
+                (-1.0, 1.0),
+                std::slice::from_ref(&fixture.numerics),
+                &mut [0, 0],
+            )
+            .unwrap();
             assert_eq!(attribution.rows.len(), 1);
             let row = &attribution.rows[0];
             assert!(row.dirty_stage_values.iter().all(|value| value.is_finite()));
@@ -1910,5 +1930,66 @@ fn checked_delivery_inverse_accepts_measured_residual_below_the_old_cutoff() {
         let inverse = fit.quote_sensitivities.unwrap();
         assert_eq!(inverse[0][fixed], 0.0);
         assert!((jacobian[0][1 - fixed] * inverse[0][1 - fixed] - 1.0).abs() < 1.0e-10);
+    }
+}
+
+#[test]
+fn w16_historically_amortized_spot_and_initial_k_loadings_are_continuous() {
+    let mut fixture = ResetFixture::terminal_reset();
+    let mut spec = fixture.contract.spec.spec.clone();
+    spec.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: fixture.valuation.add_days(-1),
+            fraction: 0.5,
+            source_id: "historical-amortization".into(),
+        });
+    let actions = spec.corporate_actions.clone();
+    let history = CbHistoricalState {
+        closes: &[],
+        corporate_actions: &actions,
+        observed_at: Timestamp("2024-01-03T16:00:00+08:00".into()),
+        missing_observation_policy: MissingObservationPolicy::Skip,
+    };
+    fixture.contract = resolve_contract(
+        spec.validate().unwrap(),
+        &fixture.contract.calendar,
+        fixture.valuation,
+        Some(&history),
+    )
+    .unwrap();
+    assert_eq!(fixture.contract.state.outstanding_principal, 50.0);
+    assert!((fixture.contract.state.conversion_ratio - 50.0 / 97.0).abs() < 1e-14);
+    let mut fixings = fixture.fixings();
+    fixings[0].approval = CbVwapRollingResetApproval::Deterministic { approved: false };
+    let problem = fixture.problem(&fixings);
+    let prepared = prepare_cb_vwap_rolling_reset(&problem, &fixture.numerics).unwrap();
+    for parameter in [
+        CbVwapRollingResetRiskParameter::Rolling(CbRollingDeliveryRiskParameter::Spot),
+        CbVwapRollingResetRiskParameter::InitialConversionPrice,
+    ] {
+        let loadings = [VwapPanelLoading {
+            column: 0,
+            parameter: VwapPanelParameter::Vwap(parameter),
+            coefficient: 1.0,
+        }];
+        let rows = [VwapPanelRow {
+            row_id: "amortized",
+            instrument: VwapPanelInstrument::Reset {
+                problem: &problem,
+                prepared: &prepared,
+            },
+            quote: VwapPanelQuote::CashPerPosition {
+                target: 0.0,
+                scale: 1.0,
+                weight: 1.0,
+            },
+            loadings: &loadings,
+            oas_reference: None,
+        }];
+        let config = scalar_panel_config();
+        let p = prepare_vwap_reset_panel(&rows, &config).unwrap();
+        let zero = evaluate_vwap_reset_panel(&p, &[0.0]).unwrap();
+        let nearby = evaluate_vwap_reset_panel(&p, &[1e-9]).unwrap();
+        assert!((zero.native_quotes[0] - nearby.native_quotes[0]).abs() < 1e-5);
     }
 }

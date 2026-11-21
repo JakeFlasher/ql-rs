@@ -248,9 +248,6 @@ fn resolve_contract_inner(
             .iter()
             .any(|window| valuation_date >= window.start_date && valuation_date <= window.end_date)
     });
-    if state.in_call_waiver {
-        state.soft_call_active = false;
-    }
     let future_partial_redemptions =
         future_partial_redemption_fractions(&spec, calendar, valuation_date)?;
     let mut events = Vec::new();
@@ -459,7 +456,7 @@ fn resolve_contract_inner(
     }
     if let Some(default_date) = spec.spec.default_terms.default_date {
         let date = calendar.adjust(default_date, BusinessDayConvention::Following)?;
-        let principal_at_default = principal_before(
+        let principal_at_default = principal_after(
             &future_partial_redemptions,
             state.outstanding_principal,
             date,

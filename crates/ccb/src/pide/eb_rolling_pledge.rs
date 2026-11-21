@@ -455,16 +455,15 @@ impl PledgeContext<'_> {
             self.rolling.status(date),
             crate::state::ObservationStatus::Traded | crate::state::ObservationStatus::LimitHit
         );
-        // A history/collateral projection is an event map.  Dates without a
-        // traded observation, reset, or maintenance observation must be the
-        // identity; smoothing such a date changes values at payoff kinks.
+        // Every scheduled session advances history, even without a trade.
+        // Only traded observations may require subgrid smoothing.
         let reset_event = e
             .contract
             .events_on(date)
             .iter()
             .any(|event| matches!(event.kind, EventKind::Reset { .. }));
         let maintenance_event = self.terms.observation_dates.contains(&date);
-        if !(session && traded) && !reset_event && !maintenance_event {
+        if !session && !reset_event && !maintenance_event {
             return Ok(old.clone());
         }
         let mut result = old.clone();
@@ -522,6 +521,7 @@ impl PledgeContext<'_> {
                             let spot = if state < 2 { self.eb().spots[j] } else { 0.0 };
                             let cell = self.rolling.config.subgrid == CbRollingSubgrid::CellAverage
                                 && session
+                                && traded
                                 && state < 2
                                 && j > 0
                                 && j + 1 < n;

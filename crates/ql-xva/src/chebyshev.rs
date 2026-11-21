@@ -38,6 +38,7 @@ pub struct AlbaneseCrepeyZeronBalanceSheetXvaReport<T: Real = f64> {
     pub balance_sheet_wealth_transfer_to_creditors: T,
 }
 
+#[inline]
 pub fn evaluate_albanese_crepey_zeron_balance_sheet_xva<T: Real>(
     s: &AlbaneseCrepeyZeronBalanceSheetXvaSpec<T>,
 ) -> AlbaneseCrepeyZeronBalanceSheetXvaReport<T> {
@@ -82,11 +83,14 @@ pub fn evaluate_albanese_crepey_zeron_balance_sheet_xva<T: Real>(
             let delta =
                 s.simm_delta_weight * (epe + T::from_f64(0.25) * abs_ene * x.abs() * sqrt_u_1m_u);
             let vega = s.simm_vega_weight * (epe_vega_base + T::from_f64(0.2) * abs_ene * x * x);
-            let im = (delta * delta
+            let im2 = delta * delta
                 + vega * vega
-                + T::from_f64(2.0) * s.simm_delta_vega_corr * delta * vega)
-                .max_val(T::zero())
-                .sqrt();
+                + T::from_f64(2.0) * s.simm_delta_vega_corr * delta * vega;
+            let im = if im2.val() <= 0.0 {
+                T::zero()
+            } else {
+                im2.sqrt()
+            };
             im_bar += T::from_f64(weights[j]) * im;
         }
         if i == 0 {
@@ -260,7 +264,7 @@ impl ChebyshevInterpolant1D {
         barycentric_eval_slice(&self.nodes, &self.weights, &self.values, x)
     }
     pub fn eval_clenshaw<T: Real>(&self, x: T) -> T {
-        if !self.valid_shape() || !x.val().is_finite() {
+        if !self.valid_shape() || !x.all_lanes_finite() {
             return T::from_f64(f64::NAN);
         }
         if self.a == self.b || self.coeffs.len() == 1 {
@@ -1188,4 +1192,79 @@ pub fn compute_chebyshev_dim_and_mva(
         }
     }
     report_from_sens(times, curve, &prof, spread)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BalanceSheetXvaDiagnosticsV16<T: Real> {
+    pub report: AlbaneseCrepeyZeronBalanceSheetXvaReport<T>,
+    pub non_differentiable: bool,
+}
+
+/// Checked legacy quadrature model; zero IM selects a finite norm subgradient.
+#[inline]
+pub fn try_evaluate_albanese_crepey_zeron_balance_sheet_xva<T: Real>(
+    s: &AlbaneseCrepeyZeronBalanceSheetXvaSpec<T>,
+) -> Result<BalanceSheetXvaDiagnosticsV16<T>, crate::SaCvaErrorV16> {
+    use crate::SaCvaErrorV16 as E;
+    let values = [
+        s.maturity,
+        s.risk_free_rate,
+        s.cpty_hazard_rate,
+        s.cpty_recovery,
+        s.bank_hazard_rate,
+        s.bank_recovery,
+        s.bank_liquidity_basis,
+        s.im_funding_spread,
+        s.shareholder_hurdle_rate,
+        s.base_unmargined_epe,
+        s.base_ene,
+        s.simm_delta_weight,
+        s.simm_vega_weight,
+        s.simm_delta_vega_corr,
+        s.regulatory_capital_ratio,
+    ];
+    if values.iter().any(|x| !x.all_lanes_finite()) {
+        return Err(E::NonFinite("balance-sheet input".into()));
+    }
+    if s.maturity.val() <= 0.0
+        || s.simm_delta_vega_corr.val().abs() > 1.0
+        || [
+            s.cpty_hazard_rate,
+            s.bank_hazard_rate,
+            s.base_unmargined_epe,
+            s.simm_delta_weight,
+            s.simm_vega_weight,
+            s.regulatory_capital_ratio,
+        ]
+        .iter()
+        .any(|x| x.val() < 0.0)
+        || [s.cpty_recovery, s.bank_recovery]
+            .iter()
+            .any(|x| !(0.0..=1.0).contains(&x.val()))
+    {
+        return Err(E::InvalidParameter("balance-sheet domain".into()));
+    }
+    let report = evaluate_albanese_crepey_zeron_balance_sheet_xva(s);
+    let outputs = [
+        report.chebyshev_expected_initial_margin_t0,
+        report.chebyshev_peak_initial_margin,
+        report.ftd_cva,
+        report.ftd_dva,
+        report.naive_fva,
+        report.shareholder_fva_capital_deducted,
+        report.mva_chebyshev_simm,
+        report.kva_retained_earnings,
+        report.double_counting_overlap_eliminated,
+        report.shareholder_funds_transfer_price_ava,
+        report.balance_sheet_wealth_transfer_to_creditors,
+    ];
+    if outputs.iter().any(|x| !x.all_lanes_finite()) {
+        return Err(E::Numerical("balance-sheet output".into()));
+    }
+    let non_differentiable = report.chebyshev_expected_initial_margin_t0.val() == 0.0
+        || report.chebyshev_peak_initial_margin.val() == 0.0;
+    Ok(BalanceSheetXvaDiagnosticsV16 {
+        report,
+        non_differentiable,
+    })
 }

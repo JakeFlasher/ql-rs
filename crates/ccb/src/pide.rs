@@ -126,7 +126,7 @@ pub(crate) fn with_pide_work<T>(
     result
 }
 
-fn charge_pide_work(rollbacks: usize, transport: usize) -> Result<(), CbPricingError> {
+pub(crate) fn charge_pide_work(rollbacks: usize, transport: usize) -> Result<(), CbPricingError> {
     PIDE_WORK.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(sink) = slot.as_mut() else {
@@ -416,6 +416,9 @@ impl JumpLaw {
     ) -> Result<(), CbPricingError> {
         self.record_transport(spots.len(), false)?;
         let prob = self.lambda * dt;
+        if !dt.is_finite() || dt < 0.0 || !prob.is_finite() || !(0.0..=1.0).contains(&prob) {
+            return Err(invalid("invalid Bernoulli interval/probability"));
+        }
         let jump_mean: f64 = self.bins.iter().map(|(x, p)| x * p).sum();
         // Normalize the stock moment, never the row mass. The Bernoulli jump
         // step converges to the compound-Poisson generator as dt -> 0.
@@ -456,6 +459,25 @@ impl JumpLaw {
         Ok(())
     }
 }
+fn validate_diffusion_inputs<T: Real>(
+    forward: T,
+    sigma: T,
+    dt: f64,
+    dx: f64,
+) -> Result<(), CbPricingError> {
+    if !forward.all_lanes_finite()
+        || forward.val() <= 0.0
+        || !sigma.all_lanes_finite()
+        || sigma.val() < 0.0
+        || !dt.is_finite()
+        || dt < 0.0
+        || !dx.is_finite()
+        || dx <= 0.0
+    {
+        return Err(invalid("invalid diffusion row domain"));
+    }
+    Ok(())
+}
 /// Preserve both pre-interpolation stock moments. If a drift-centred row
 /// is infeasible, translate the support instead of discarding diffusion.
 fn jump_diffusion_row<T: Real>(
@@ -464,6 +486,7 @@ fn jump_diffusion_row<T: Real>(
     dt: f64,
     dx: f64,
 ) -> Result<Vec<(T, T)>, CbPricingError> {
+    validate_diffusion_inputs(forward, sigma, dt, dx)?;
     if sigma.val() == 0.0 {
         return Ok(vec![(forward, T::one())]);
     }
@@ -2388,6 +2411,13 @@ impl JumpLaw {
     ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError> {
         self.record_transport(spots.len(), true)?;
         let probability = self.seed(self.lambda, JumpRiskParameter::JumpIntensity) * dt;
+        if !dt.is_finite()
+            || dt < 0.0
+            || !probability.all_lanes_finite()
+            || !(0.0..=1.0).contains(&probability.val)
+        {
+            return Err(invalid("invalid tangent Bernoulli interval/probability"));
+        }
         let mean = self
             .tangent_bins
             .iter()
@@ -3365,6 +3395,7 @@ impl JumpLaw {
         dt: f64,
         dx: f64,
     ) -> Result<Vec<(T, T)>, CbPricingError> {
+        validate_diffusion_inputs(forward, sigma, dt, dx)?;
         if let Some(g) = &self.geometry {
             if sigma.val() > g.sigma_max + 1e-12 || sigma.val() < 0.0 {
                 return Err(invalid("trial leaves prepared diffusion domain"));
@@ -8782,7 +8813,7 @@ impl EbContext<'_> {
             if cash.val == shares.val && jets_differ(cash, shares) {
                 self.mark(cash - shares);
             }
-            shares.val > cash.val
+            shares.val > cash.val || (shares.val == cash.val && self.left.get())
         } else {
             fraction > 0.0
         };
@@ -9352,9 +9383,8 @@ impl EbContext<'_> {
                     .and_then(|n| n.checked_add(self.work.get()))
                     .filter(|n| *n <= self.numerics.max_transport_work)
                     .ok_or_else(|| limit("EB uniformization work budget"))?;
-                // Count started slabs, not scalar products. Marked-EB consistency
-                // shadows are excluded; single-name rolling/VWAP solves still count.
-                if k == 0 && (!self.left.get() || self.rolling_law.is_some()) {
+                // Count every started slab, including consistency shadows.
+                if k == 0 {
                     charge_pide_work(0, 1)?;
                 }
                 self.work.set(work);
@@ -9739,9 +9769,7 @@ impl DeliveryTransport for EbContext<'_> {
         ))
     }
     fn begin_rollback(&self) {
-        if !self.left.get() || self.rolling_law.is_some() {
-            let _ = charge_pide_work(1, 0);
-        }
+        let _ = charge_pide_work(1, 0);
         self.affine.borrow_mut().clear();
     }
     fn transport_live(
@@ -10255,9 +10283,7 @@ pub(crate) fn eb_price_measured(
     let run = || -> Result<_, CbPricingError> {
         Ok(match claim {
             EbTwoNameClaim::FrozenDelivery { delivery: d, state } => {
-                if !context.left.get() {
-                    charge_pide_work(1, 0)?;
-                }
+                charge_pide_work(1, 0)?;
                 if d.election_date > m.valuation_date
                     || d.settlement_date < d.election_date
                     || [d.shares, d.fixed_cash, d.election_value_for_recovery]
@@ -10896,6 +10922,7 @@ pub(crate) mod panel_work_tests {
         let mut config = EbRollingPanelFitConfig {
             solver: CbHybridDeliveryCalibrationConfig {
                 validate_refinement: true,
+                bounds: vec![(-0.04, 0.1)],
                 ..Default::default()
             },
             transforms: vec![],

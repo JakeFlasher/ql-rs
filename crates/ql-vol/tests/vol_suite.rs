@@ -857,6 +857,171 @@ fn free_boundary_sabr_density_uses_exact_strike_jet() {
         D::from_value(0.045),
         D::from_value(0.97),
     );
-    assert!((dual.risk_neutral_density.val - scalar.risk_neutral_density).abs() < 1e-15);
+    assert!(
+        (dual.risk_neutral_density.val - scalar.risk_neutral_density).abs() < 1e-15,
+        "{} vs {}",
+        dual.risk_neutral_density.val,
+        scalar.risk_neutral_density
+    );
     assert!((dual.risk_neutral_density.d[0] - fd).abs() < 2e-6 * (1.0 + fd.abs()));
+}
+
+#[test]
+fn w16_bartlett_analytic_delta_and_alpha_partial_retain_report_jets() {
+    use ql_vol::normal_sabr::*;
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let s = HaganBartlettNormalSabrGreeksSpec {
+        forward_rate_f: D::variable(0.04, 0),
+        strike_rate_k: c(0.015),
+        sabr_alpha: D::variable(0.08, 1),
+        sabr_beta: c(0.55),
+        sabr_rho: c(-0.8),
+        sabr_nu: c(0.9),
+        option_expiry_t: c(2.0),
+        ois_discount_factor_df: c(0.96),
+    };
+    let r = evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks(&s);
+    assert!((r.bachelier_call_option_price.d1[0] - r.classic_hagan_sabr_delta.val).abs() < 2e-13);
+    for i in 0..2 {
+        assert!(
+            (r.bachelier_call_option_price.d2[0][i] - r.classic_hagan_sabr_delta.d1[i]).abs()
+                < 3e-11
+        );
+    }
+    let alpha_delta = r.bartlett_vanna_volga_delta_correction
+        / (s.sabr_rho * s.sabr_nu / s.forward_rate_f.pow(s.sabr_beta));
+    assert!((r.bachelier_call_option_price.d1[1] - alpha_delta.val).abs() < 1e-13);
+    for i in 0..2 {
+        assert!((r.bachelier_call_option_price.d2[1][i] - alpha_delta.d1[i]).abs() < 3e-11);
+    }
+}
+
+#[test]
+fn w16_essvi_moving_expiry_weight_retains_second_jet() {
+    use ql_vol::surface::{AdEssviSlice, AdEssviSurface};
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let t0 = D::variable(1.0, 0);
+    let lower = AdEssviSlice {
+        forward: c(100.0),
+        expiry: t0,
+        theta: c(0.03),
+        rho: c(-0.2),
+        psi: c(0.05),
+    };
+    let upper = AdEssviSlice {
+        forward: c(100.0),
+        expiry: c(3.0),
+        theta: c(0.10),
+        rho: c(-0.2),
+        psi: c(0.12),
+    };
+    let surface = AdEssviSurface::try_new(vec![lower, upper]).unwrap();
+    let got = surface.total_variance(2.0, c(100.0));
+    let w = (c(2.0) - t0) / (c(3.0) - t0);
+    let expected = lower.theta * (c(1.0) - w) + upper.theta * w;
+    assert!((got.val - expected.val).abs() < 1e-15);
+    assert!((got.d1[0] - expected.d1[0]).abs() < 1e-15);
+    assert!((got.d2[0][0] - expected.d2[0][0]).abs() < 1e-15);
+}
+
+#[test]
+fn w16_regularized_sabr_chord_has_no_displaced_atm_pole() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let p = FreeBoundarySabrParams {
+        forward: c(0.04),
+        expiry: c(1.0),
+        alpha: c(0.01),
+        beta: c(0.5),
+        rho: c(-0.3),
+        nu: c(0.4),
+    };
+    for offset in [-2.0, -1.0, 0.0, 1.0, 2.0] {
+        let strike = D::variable(0.04 + offset * 2e-13, 0);
+        let r = evaluate_free_boundary_sabr(&p, strike, c(0.97));
+        assert!(r.call_price.all_lanes_finite() && r.risk_neutral_density.all_lanes_finite());
+        assert!(
+            (r.call_price.d2[0][0] / 0.97 - r.risk_neutral_density.val).abs() < 2e-10,
+            "{r:?}"
+        );
+    }
+}
+
+#[test]
+fn w16_heston_cumulants_zero_kappa_match_finite_riccati_polynomials() {
+    use ql_vol::normal_sabr::try_heston_log_return_cumulants;
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let sigma = D::variable(0.3, 0);
+    let t = c(1.4);
+    let v = c(0.04);
+    let q = sigma * sigma;
+    let got = try_heston_log_return_cumulants(v, c(0.0), c(0.06), sigma, c(0.0), t).unwrap();
+    let expected = [
+        -v * t * 0.5,
+        v * (t + q * t.powf(3.0) / 12.0),
+        -v * (q * t.powf(3.0) * 0.5 + q * q * t.powf(5.0) / 40.0),
+        v * (q * t.powf(3.0)
+            + q * q * t.powf(5.0) * 0.3
+            + q * q * q * t.powf(7.0) * (17.0 / 1680.0)),
+    ];
+    for (a, b) in got.into_iter().zip(expected) {
+        assert!((a.val - b.val).abs() < 3e-13, "{a:?} vs {b:?}");
+        assert!((a.d1[0] - b.d1[0]).abs() < 3e-12, "{a:?} vs {b:?}");
+        assert!((a.d2[0][0] - b.d2[0][0]).abs() < 3e-11, "{a:?} vs {b:?}");
+    }
+}
+
+#[test]
+fn w16_integrated_decay_square_c2_joins_and_accuracy() {
+    let c = Dual2::<1>::from_value;
+    // At ATM with v0=theta=t=1, rho=0 and eta=2, conditional vol = exp(-H).
+    for (center, reference) in [
+        (
+            -1.0_f64,
+            [0.7579643925472347, -0.6785992643708558, 0.7221665994346672],
+        ),
+        (0.0, [1.0 / 3.0, -0.25, 7.0 / 30.0]),
+        (
+            1.0,
+            [
+                0.1680912407245783,
+                -0.10469732128000685,
+                0.08472479920223053,
+            ],
+        ),
+    ] {
+        let mut previous: Option<[f64; 3]> = None;
+        for x in [center.next_down(), center, center.next_up()] {
+            let s = GatheralLsvGyongyLeverageSpec {
+                forward: c(100.0),
+                strike: c(100.0),
+                expiry: c(1.0),
+                svi_a: c(0.04),
+                svi_b: c(0.0),
+                svi_rho: c(0.0),
+                svi_m: c(0.0),
+                svi_sigma: c(0.2),
+                dw_dt_atm: c(0.04),
+                heston_v0: c(1.0),
+                heston_theta: c(1.0),
+                heston_kappa: Dual2::variable(x, 0),
+                heston_eta: c(2.0),
+                heston_rho: c(0.0),
+            };
+            let h = -evaluate_gatheral_gyongy_lsv_leverage(&s)
+                .conditional_stochastic_vol
+                .ln();
+            let jet = [h.val, h.d1[0], h.d2[0][0]];
+            for i in 0..3 {
+                assert!((jet[i] - reference[i]).abs() < 1e-14, "x={x}, jet={jet:?}");
+                if let Some(other) = previous {
+                    assert!((jet[i] - other[i]).abs() < 1e-14, "C2 join at {center}");
+                }
+            }
+            previous = Some(jet);
+        }
+    }
 }

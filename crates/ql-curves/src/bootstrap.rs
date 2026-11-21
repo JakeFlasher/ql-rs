@@ -502,14 +502,11 @@ impl CalibratedCurveSystem {
                     .enumerate()
                     .map(|(i, &x)| Dual2::<64>::variable(x, i))
                     .collect();
-                for i in 0..k {
-                    for jcol in i..k {
-                        for (m, instrument) in self.instruments.iter().enumerate() {
-                            let residual = instrument_residual_with_pillars(
-                                instrument,
-                                &seeded,
-                                self.ois_pillars,
-                            );
+                for (m, instrument) in self.instruments.iter().enumerate() {
+                    let residual =
+                        instrument_residual_with_pillars(instrument, &seeded, self.ois_pillars);
+                    for i in 0..k {
+                        for jcol in i..k {
                             let hij = residual.d2[i][jcol];
                             h_eff[(i, jcol)] -= lambda[m] * hij;
                             if i != jcol {

@@ -504,10 +504,38 @@ fn integrated_hazard(market: &AscotMarketSnapshot<'_>, left: f64, right: f64, dt
 }
 
 #[derive(Clone)]
+struct LatticeRows<T> {
+    offsets: Vec<usize>,
+    data: Vec<T>,
+}
+impl<T: Clone> LatticeRows<T> {
+    fn new(lengths: impl IntoIterator<Item = usize>, value: T) -> Result<Self, AscotXvaError> {
+        let mut offsets = vec![0usize];
+        for len in lengths {
+            offsets.push(offsets.last().copied().unwrap().checked_add(len).ok_or(
+                AscotXvaError::InvalidInput("lattice workspace size overflow"),
+            )?);
+        }
+        let data = vec![value; *offsets.last().unwrap()];
+        Ok(Self { offsets, data })
+    }
+}
+impl<T> std::ops::Index<usize> for LatticeRows<T> {
+    type Output = [T];
+    fn index(&self, i: usize) -> &[T] {
+        &self.data[self.offsets[i]..self.offsets[i + 1]]
+    }
+}
+impl<T> std::ops::IndexMut<usize> for LatticeRows<T> {
+    fn index_mut(&mut self, i: usize) -> &mut [T] {
+        &mut self.data[self.offsets[i]..self.offsets[i + 1]]
+    }
+}
+#[derive(Clone)]
 struct AscotLatticeState {
     report: AscotXvaReport,
-    exposure: Vec<Vec<ExposureNode>>,
-    probabilities: Vec<Vec<f64>>,
+    exposure: LatticeRows<ExposureNode>,
+    probabilities: LatticeRows<f64>,
     hazards: Vec<f64>,
     rates: Vec<f64>,
     discounts: Vec<f64>,
@@ -537,7 +565,7 @@ fn lattice_log_spot(initial: f64, dx: f64, deterministic: &[f64], i: usize, j: u
     }
 }
 
-fn branch_probability(probabilities: &[Vec<f64>], i: usize, j: usize) -> f64 {
+fn branch_probability(probabilities: &LatticeRows<f64>, i: usize, j: usize) -> f64 {
     let row = &probabilities[i];
     row[if row.len() == 1 { 0 } else { j }]
 }
@@ -618,11 +646,12 @@ fn deterministic_with_options(
     let mut values = vec![0.0; n + 1];
     let mut floors = vec![0.0; n + 1];
     let mut options_value = vec![0.0; n + 1];
-    let mut exposure: Vec<Vec<ExposureNode>> = (0..=n)
-        .map(|i| vec![ExposureNode::default(); i + 1])
-        .collect();
+    let mut exposure = LatticeRows::new((0..=n).map(|i| i + 1), ExposureNode::default())?;
     let eta = options.issuer_default_stock_jump_fraction;
-    let mut probabilities: Vec<Vec<f64>> = Vec::with_capacity(n);
+    let mut probabilities = LatticeRows::new(
+        (0..n).map(|i| if eta == 0.0 || dx == 0.0 { 1 } else { i + 1 }),
+        0.0,
+    )?;
     for (i, &rate) in rates.iter().enumerate() {
         let p = if dx == 0.0 {
             0.5
@@ -634,7 +663,7 @@ fn deterministic_with_options(
                 "CRR arbitrage; increase lattice_steps",
             ));
         }
-        probabilities.push(vec![p; if eta == 0.0 || dx == 0.0 { 1 } else { i + 1 }]);
+        probabilities[i].fill(p);
     }
     for i in (0..=n).rev() {
         let time = i as f64 * dt;
@@ -745,10 +774,14 @@ fn deterministic_with_options(
             };
         }
     }
-    let (mut alive, mut joint_alive) = (vec![1.0], vec![1.0]);
+    let (mut alive, mut joint_alive) = (vec![0.0; n + 2], vec![0.0; n + 2]);
+    alive[0] = 1.0;
+    joint_alive[0] = 1.0;
+    let (mut next, mut joint_next) = (vec![0.0; n + 2], vec![0.0; n + 2]);
     let (mut cva, mut fva, mut peak_epe): (f64, f64, f64) = (0.0, 0.0, 0.0);
     for i in 0..=n {
-        let (mut next, mut joint_next) = (vec![0.0; i + 2], vec![0.0; i + 2]);
+        next[..i + 2].fill(0.0);
+        joint_next[..i + 2].fill(0.0);
         let mut epe = 0.0;
         for j in 0..=i {
             let node = exposure[i][j];
@@ -786,8 +819,8 @@ fn deterministic_with_options(
             }
         }
         peak_epe = peak_epe.max(epe);
-        alive = next;
-        joint_alive = joint_next;
+        std::mem::swap(&mut alive, &mut next);
+        std::mem::swap(&mut joint_alive, &mut joint_next);
     }
     let cb_dirty_value = scale * values[0];
     let asset_swap_floor_value = scale * floors[0];
@@ -937,19 +970,21 @@ impl PairMoments {
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 fn gaussian_xva_overlay(
     state: &AscotLatticeState,
     bond: &ConvertibleAscotXvaSpec<'_>,
     market: &AscotMarketSnapshot<'_>,
     config: &AscotXvaConfig,
-    latent_correlation: f64,
-    mean_reversion: f64,
-    log_volatility: f64,
-    calibration_pairs: usize,
-    evaluation_pairs: usize,
-    seed: u64,
+    context: GaussianOverlayRun,
 ) -> Result<(f64, f64, f64, f64, f64, f64), AscotXvaError> {
+    let GaussianOverlayRun {
+        latent_correlation,
+        mean_reversion,
+        log_volatility,
+        calibration_pairs,
+        evaluation_pairs,
+        seed,
+    } = context;
     let shifts = calibration_shifts(
         config,
         config.lattice_steps,
@@ -971,7 +1006,7 @@ fn gaussian_xva_overlay(
     let shock_scale = log_volatility * ou_variance(mean_reversion, state.dt).sqrt();
     for pair in 0..evaluation_pairs {
         let mut outcomes = [(0.0, 0.0, 0.0), (0.0, 0.0, 0.0)];
-        for antithetic in 0..2 {
+        for (antithetic, outcome) in outcomes.iter_mut().enumerate() {
             let path = pair as u64;
             let sign = if antithetic == 0 { 1.0 } else { -1.0 };
             let mut y: f64 = 0.0;
@@ -981,7 +1016,7 @@ fn gaussian_xva_overlay(
             let mut j = 0usize;
             let mut cva = 0.0;
             let mut fva = 0.0;
-            for i in 0..config.lattice_steps {
+            for (i, shift) in shifts.iter().enumerate().take(config.lattice_steps) {
                 let node = state.exposure[i][j];
                 if node.terminated {
                     break;
@@ -991,7 +1026,7 @@ fn gaussian_xva_overlay(
                 let z_ind = sign * normal[1];
                 let log_ratio = market.spot.ln() - state.log_spot(i, j);
                 let issuer = intensity(state.hazards[i], market.issuer_wwr_elasticity, log_ratio)?;
-                let cp = shifts[i] * y.exp();
+                let cp = shift * y.exp();
                 let total = issuer + cp + config.own_base_hazard;
                 let unsecured = (config.notional / bond.face_value * node.option
                     - config.collateral_threshold)
@@ -1014,7 +1049,7 @@ fn gaussian_xva_overlay(
                 }
                 y = decay * y + shock_scale * z_h;
             }
-            outcomes[antithetic] = (cva, fva, cva + fva);
+            *outcome = (cva, fva, cva + fva);
         }
         cva_samples.push(0.5 * (outcomes[0].0 + outcomes[1].0));
         fva_samples.push(0.5 * (outcomes[0].1 + outcomes[1].1));
@@ -1062,12 +1097,14 @@ pub fn evaluate_convertible_ascot_xva_with_options(
             bond,
             market,
             config,
-            *latent_correlation,
-            *mean_reversion,
-            *log_volatility,
-            *calibration_pairs,
-            *evaluation_pairs,
-            *seed,
+            GaussianOverlayRun {
+                latent_correlation: *latent_correlation,
+                mean_reversion: *mean_reversion,
+                log_volatility: *log_volatility,
+                calibration_pairs: *calibration_pairs,
+                evaluation_pairs: *evaluation_pairs,
+                seed: *seed,
+            },
         )?;
         state.report.cva = cva;
         state.report.fva = fva;
@@ -1399,19 +1436,21 @@ struct HybridAscotNode {
     forced: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn hybrid_ascot_path(
     spec: &ConvertibleAscotXvaSpec<'_>,
     prepared: &PreparedHybridCbModel,
     surface: &HybridCbChebyshevSurface,
     config: &HybridSurfaceAscotXvaConfig,
     indices: &[usize],
-    seed: u64,
-    path: usize,
-    queries: &mut usize,
-    outside: &mut usize,
-    policy: Option<&[AscotBasis]>,
+    context: HybridPathRun<'_>,
 ) -> Result<Vec<HybridAscotNode>, AscotXvaError> {
+    let HybridPathRun {
+        seed,
+        path,
+        queries,
+        outside,
+        policy,
+    } = context;
     let trajectory = prepared.sample_path_trajectory(
         HybridCbConditionalState {
             horizon_time: 0.0,
@@ -1475,11 +1514,17 @@ fn hybrid_ascot_path(
             [state.log_spot, state.rate_z, state.hazard_y] = coords;
         }
         *queries += 1;
-        let (cb_value, cb_floor) = surface.eval_values_at_horizon(
-            state,
-            slice.value.event_state_key(),
-            HybridCbEventSide::PostEvent,
-        )?;
+        if slice.event_side != HybridCbEventSide::PostEvent {
+            return Err(netting_input("surface only supports post-event queries"));
+        }
+        let (cb_value, cb_floor) = (
+            slice
+                .value
+                .eval_value(state, slice.value.event_state_key())?,
+            slice
+                .floor
+                .eval_value(state, slice.value.event_state_key())?,
+        );
         let t = point.state.horizon_time;
         let spot = point.state.log_spot.exp();
         let date = prepared
@@ -1601,11 +1646,13 @@ pub fn evaluate_convertible_ascot_xva_with_hybrid_surface_config(
             surface,
             config,
             &indices,
-            config.seed,
-            path,
-            &mut queries,
-            &mut outside,
-            None,
+            HybridPathRun {
+                seed: config.seed,
+                path,
+                queries: &mut queries,
+                outside: &mut outside,
+                policy: None,
+            },
         )?);
     }
     let mut policy = vec![AscotBasis::zeros(); n];
@@ -1685,11 +1732,13 @@ pub fn evaluate_convertible_ascot_xva_with_hybrid_surface_config(
             surface,
             config,
             &indices,
-            config.seed ^ 0x9e37_79b9_7f4a_7c15,
-            path,
-            &mut queries,
-            &mut outside,
-            Some(&policy),
+            HybridPathRun {
+                seed: config.seed ^ 0x9e37_79b9_7f4a_7c15,
+                path,
+                queries: &mut queries,
+                outside: &mut outside,
+                policy: Some(&policy),
+            },
         )?;
         let mut cp_own_survival = 1.0;
         for i in 0..n {
@@ -2061,7 +2110,6 @@ impl ConvertibleNettingSetXvaReport {
         self.cva - self.dva + self.fva
     }
     /// Checked at producer and desk boundaries, including derived totals and aligned profiles.
-    #[allow(clippy::collapsible_if)]
     pub fn validate(&self) -> Result<(), AscotXvaError> {
         let n = self.horizon_times.len();
         if n == 0
@@ -2156,7 +2204,6 @@ impl ConvertibleNettingSetXvaReport {
 }
 
 impl ConvertibleNettingSetXvaRiskReport {
-    #[allow(clippy::collapsible_if)]
     pub fn validate(&self) -> Result<(), AscotXvaError> {
         self.base.validate()?;
         if [
@@ -2206,8 +2253,8 @@ impl ConvertibleNettingSetXvaRiskReport {
                 {
                     return Err(netting_input("invalid risk allocation"));
                 }
-                if let Some(euler) = a.euler {
-                    if !euler
+                if let Some(euler) = a.euler
+                    && !euler
                         .components()
                         .into_iter()
                         .zip(
@@ -2216,23 +2263,21 @@ impl ConvertibleNettingSetXvaRiskReport {
                                 .components(),
                         )
                         .all(|(a, b)| netting_identity(a, &[b]))
-                    {
-                        return Err(netting_input(
-                            "Euler differs from signed face times marginal",
-                        ));
-                    }
+                {
+                    return Err(netting_input(
+                        "Euler differs from signed face times marginal",
+                    ));
                 }
-                if let Some(c) = self.base.trade_cva_contributions.get(i) {
-                    if match (c.euler_cva, a.euler) {
+                if let Some(c) = self.base.trade_cva_contributions.get(i)
+                    && (match (c.euler_cva, a.euler) {
                         (Some(x), Some(y)) => !netting_identity(x, &[y.cva]),
                         (None, None) => false,
                         _ => true,
                     } || !netting_identity(c.marginal_cva_per_face, &[a.marginal_per_face.cva])
                         || a.removal
-                            .is_none_or(|x| !netting_identity(c.removal_cva, &[x.cva]))
-                    {
-                        return Err(netting_input("duplicated CVA contributions differ"));
-                    }
+                            .is_none_or(|x| !netting_identity(c.removal_cva, &[x.cva])))
+                {
+                    return Err(netting_input("duplicated CVA contributions differ"));
                 }
             }
         }
@@ -2428,7 +2473,6 @@ fn netting_strike(
 
 /// Prepare once for surface/direct comparisons. Entity IDs define RNG ordering; same
 /// issuer means one Cox threshold. Issuer/CP/own overlaps are explicitly unsupported.
-#[allow(clippy::collapsible_if)]
 pub fn prepare_convertible_netting_set_xva<'a>(
     trades: &[ConvertibleNettingSetTradeSpec<'a>],
     config: &ConvertibleNettingSetXvaConfig<'a>,
@@ -2785,12 +2829,10 @@ pub fn prepare_convertible_netting_set_xva<'a>(
                         .slices()
                         .iter()
                         .find(|s| s.value.horizon_time() == time)
+                        && (slice.value.event_state_key() != &key
+                            || slice.floor.event_state_key() != &key)
                     {
-                        if slice.value.event_state_key() != &key
-                            || slice.floor.event_state_key() != &key
-                        {
-                            return Err(netting_input("surface live legal-state mismatch"));
-                        }
+                        return Err(netting_input("surface live legal-state mismatch"));
                     }
                     netting_strike(t, config, time, 0.0)?;
                     Ok(Some(rolled))
@@ -2857,8 +2899,10 @@ pub fn prepare_convertible_netting_set_xva<'a>(
                         i,
                         p,
                         config.mark_mode,
-                        None,
-                        None,
+                        NettingPolicySelection {
+                            policy: None,
+                            frozen: None,
+                        },
                         &mut NettingQueries::default(),
                     )
                 })
@@ -2895,8 +2939,10 @@ pub fn prepare_convertible_netting_set_xva<'a>(
                 i,
                 p,
                 config.mark_mode,
-                Some(&prepared.policy[i]),
-                None,
+                NettingPolicySelection {
+                    policy: Some(&prepared.policy[i]),
+                    frozen: None,
+                },
                 &mut NettingQueries::default(),
             )?;
             actions.push(nodes.iter().map(|n| n.action).collect());
@@ -2960,8 +3006,13 @@ impl PreparedConvertibleNettingSetXva<'_> {
             state.hazard_y = state.hazard_y.clamp(bounds[2].0, bounds[2].1);
         }
         counts.surface += 1;
-        Ok(t.surface
-            .eval_values_at_horizon(state, &key, HybridCbEventSide::PostEvent)?)
+        if slice.event_side != HybridCbEventSide::PostEvent {
+            return Err(netting_input("surface only supports post-event queries"));
+        }
+        Ok((
+            slice.value.eval_value(state, &key)?,
+            slice.floor.eval_value(state, &key)?,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2975,6 +3026,26 @@ impl PreparedConvertibleNettingSetXva<'_> {
         frozen: Option<&[NettingAction]>,
         counts: &mut NettingQueries,
     ) -> Result<Vec<NettingUnitNode>, AscotXvaError> {
+        self.trade_path_for_with(
+            outer,
+            view,
+            path,
+            mode,
+            NettingPolicySelection { policy, frozen },
+            counts,
+        )
+    }
+
+    fn trade_path_for_with(
+        &self,
+        outer: &[ccb::hybrid_amc::HybridCbJointPoint],
+        view: &NettingTradeView<'_, '_>,
+        path: usize,
+        mode: ConvertibleNettingMarkMode,
+        context: NettingPolicySelection<'_>,
+        counts: &mut NettingQueries,
+    ) -> Result<Vec<NettingUnitNode>, AscotXvaError> {
+        let NettingPolicySelection { policy, frozen } = context;
         let t = view.trade;
         let c = t.prepared.contract();
         let maturity = *t.prepared.times().last().unwrap();
@@ -2985,6 +3056,14 @@ impl PreparedConvertibleNettingSetXva<'_> {
         let mut paid_pv = 0.0;
         let mut payments = Vec::new();
         let mut nodes = Vec::with_capacity(self.mark_indices.len());
+        let empty_cash = std::iter::empty::<f64>().sum::<f64>();
+        let mut event_cash = std::collections::BTreeMap::<u64, f64>::new();
+        for event in &c.event_book.events {
+            if event.date > c.valuation_date {
+                let time = (event.date - c.valuation_date) as f64 / 365.0;
+                *event_cash.entry(time.to_bits()).or_insert(empty_cash) += event.cash_amount;
+            }
+        }
         let mut k = 0;
         for (j, point) in outer.iter().enumerate() {
             let time = self.times[j];
@@ -3014,15 +3093,10 @@ impl PreparedConvertibleNettingSetXva<'_> {
                 alive = false;
             }
             let cash = if alive {
-                c.event_book
-                    .events
-                    .iter()
-                    .filter(|e| {
-                        e.date > c.valuation_date
-                            && (e.date - c.valuation_date) as f64 / 365.0 == time
-                    })
-                    .map(|e| e.cash_amount)
-                    .sum::<f64>()
+                event_cash
+                    .get(&time.to_bits())
+                    .copied()
+                    .unwrap_or(empty_cash)
             } else {
                 0.0
             };
@@ -3177,17 +3251,16 @@ impl PreparedConvertibleNettingSetXva<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn trade_path(
         &self,
         outer: &[ccb::hybrid_amc::HybridCbJointPoint],
         trade: usize,
         path: usize,
         mode: ConvertibleNettingMarkMode,
-        policy: Option<&[AscotBasis]>,
-        frozen: Option<&[NettingAction]>,
+        context: NettingPolicySelection<'_>,
         counts: &mut NettingQueries,
     ) -> Result<Vec<NettingUnitNode>, AscotXvaError> {
+        let NettingPolicySelection { policy, frozen } = context;
         self.trade_path_for(
             outer,
             &self.trade_view(trade),
@@ -3217,8 +3290,10 @@ impl PreparedConvertibleNettingSetXva<'_> {
                             i,
                             p,
                             mode,
-                            Some(&self.policy[i]),
-                            Some(&self.actions[p][i]),
+                            NettingPolicySelection {
+                                policy: Some(&self.policy[i]),
+                                frozen: Some(&self.actions[p][i]),
+                            },
                             &mut counts,
                         )
                     })
@@ -3300,13 +3375,12 @@ fn annuity_derivative(rate: f64, dt: f64) -> f64 {
         ((1.0 + x) * (-x).exp() - 1.0) / rate / rate
     }
 }
-#[allow(clippy::chunks_exact_to_as_chunks)]
 fn component_se(paths: &[NettingXvaComponents]) -> Option<NettingXvaComponents> {
     if paths.len() < 4 || paths.len() % 2 != 0 {
         return None;
     }
     let mut moments = [PairMoments::default(); 6];
-    for pair in paths.chunks_exact(2) {
+    for pair in paths.as_chunks::<2>().0 {
         for (m, value) in moments.iter_mut().zip(
             pair[0]
                 .scaled(0.5)
@@ -4095,7 +4169,6 @@ impl ConvertibleNettingSetMarginRiskReport {
             clean_value: self.xva_risk.clean_value,
         }
     }
-    #[allow(clippy::collapsible_if)]
     pub fn validate(&self) -> Result<(), AscotXvaError> {
         self.xva_risk.validate()?;
         let n = self.xva_risk.base.horizon_times.len();
@@ -4150,8 +4223,8 @@ impl ConvertibleNettingSetMarginRiskReport {
             {
                 return Err(netting_input("inconsistent margin allocation channel"));
             }
-            if let Some(e) = a.euler {
-                if !e
+            if let Some(e) = a.euler
+                && !e
                     .components()
                     .into_iter()
                     .zip(
@@ -4160,9 +4233,8 @@ impl ConvertibleNettingSetMarginRiskReport {
                             .components(),
                     )
                     .all(|(x, y)| netting_identity(x, &[y]))
-                {
-                    return Err(netting_input("invalid margin Euler identity"));
-                }
+            {
+                return Err(netting_input("invalid margin Euler identity"));
             }
         }
         Ok(())
@@ -4258,13 +4330,12 @@ impl<T: SensitivityImScalar> LedgerRun<T> {
         )
     }
 }
-#[allow(clippy::chunks_exact_to_as_chunks)]
 fn paired_margin_se(paths: &[[f64; 10]]) -> Option<[f64; 10]> {
     if paths.len() < 4 || paths.len() % 2 != 0 {
         return None;
     }
     let mut moments = [PairMoments::default(); 10];
-    for pair in paths.chunks_exact(2) {
+    for pair in paths.as_chunks::<2>().0 {
         for i in 0..10 {
             moments[i].push(0.5 * pair[0][i] + 0.5 * pair[1][i]);
         }
@@ -4520,7 +4591,18 @@ impl PreparedConvertibleNettingSetXva<'_> {
         slots: &[Option<usize>],
         diagnostics: bool,
     ) -> Result<LedgerRun<T>, AscotXvaError> {
-        self.run_margin_impl(tape, cfg, risk, laws, slots, diagnostics, 0, None)
+        self.run_margin_impl_with(
+            tape,
+            cfg,
+            risk,
+            laws,
+            slots,
+            MarginRunOptions {
+                diagnostics,
+                path_offset: 0,
+                cross: None,
+            },
+        )
     }
     #[allow(clippy::too_many_arguments)]
     fn run_margin_impl<T: SensitivityImScalar>(
@@ -4534,6 +4616,34 @@ impl PreparedConvertibleNettingSetXva<'_> {
         path_offset: usize,
         cross: Option<&cross_factor_v12::CrossFactorLedgerPath<T>>,
     ) -> Result<LedgerRun<T>, AscotXvaError> {
+        self.run_margin_impl_with(
+            tape,
+            cfg,
+            risk,
+            laws,
+            slots,
+            MarginRunOptions {
+                diagnostics,
+                path_offset,
+                cross,
+            },
+        )
+    }
+
+    fn run_margin_impl_with<T: SensitivityImScalar>(
+        &self,
+        tape: &[Vec<LedgerNode<T>>],
+        cfg: &OwnedMarginConfig,
+        risk: &NettingXvaRiskConfig,
+        laws: &[MarginPathLaw],
+        slots: &[Option<usize>],
+        context: MarginRunOptions<'_, T>,
+    ) -> Result<LedgerRun<T>, AscotXvaError> {
+        let MarginRunOptions {
+            diagnostics,
+            path_offset,
+            cross,
+        } = context;
         use NettingXvaRiskFactor as F;
         let c = &self.config.csa;
         let f = self.config.factors;
@@ -4790,18 +4900,16 @@ fn checked_margin_jet(
     })
 }
 impl PreparedConvertibleNettingSetXva<'_> {
-    #[allow(clippy::too_many_arguments)]
     fn margin_jet(
         &self,
         view: &NettingTradeView<'_, '_>,
-        k: usize,
-        state: HybridCbConditionalState,
-        node: &NettingUnitNode,
+        context: MarginQuery<'_>,
         policy: &[AscotBasis],
         cfg: &OwnedMarginConfig,
         work: &mut ConvertibleMarginWork,
         kink: &mut bool,
     ) -> Result<ccb::ChebyshevJet3D, AscotXvaError> {
+        let MarginQuery { k, state, node } = context;
         if node.action != NettingAction::Live {
             return Ok(ccb::ChebyshevJet3D::default());
         }
@@ -4957,6 +5065,26 @@ impl PreparedConvertibleNettingSetXva<'_> {
         work: &mut ConvertibleMarginWork,
         kink: &mut bool,
     ) -> Result<(ccb::ChebyshevJet3D, [f64; 10]), AscotXvaError> {
+        self.margin_spatial_jet_with(
+            view,
+            MarginQuery { k, state, node },
+            policy,
+            cfg,
+            work,
+            kink,
+        )
+    }
+
+    fn margin_spatial_jet_with(
+        &self,
+        view: &NettingTradeView<'_, '_>,
+        context: MarginQuery<'_>,
+        policy: &[AscotBasis],
+        cfg: &OwnedMarginConfig,
+        work: &mut ConvertibleMarginWork,
+        kink: &mut bool,
+    ) -> Result<(ccb::ChebyshevJet3D, [f64; 10]), AscotXvaError> {
+        let MarginQuery { k, state, node } = context;
         if cfg.order3 && node.action == NettingAction::Live {
             let ascot = matches!(view.trade.payoff, ConvertibleExposurePayoff::Ascot { .. });
             let patch = if ascot {
@@ -5000,12 +5128,18 @@ impl PreparedConvertibleNettingSetXva<'_> {
             }
         }
         Ok((
-            self.margin_jet(view, k, state, node, policy, cfg, work, kink)?,
+            self.margin_jet(
+                view,
+                MarginQuery { k, state, node },
+                policy,
+                cfg,
+                work,
+                kink,
+            )?,
             [0.0; 10],
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn margin_unit_path<const N: usize>(
         &self,
         view: &NettingTradeView<'_, '_>,
@@ -5013,10 +5147,9 @@ impl PreparedConvertibleNettingSetXva<'_> {
         policy: &[AscotBasis],
         frozen: Option<&[NettingAction]>,
         cfg: &OwnedMarginConfig,
-        law: &MarginPathLaw,
-        slots: &[Option<usize>],
-        work: &mut ConvertibleMarginWork,
+        context: MarginPathRisk<'_>,
     ) -> Result<Vec<MarginNode<N>>, AscotXvaError> {
+        let MarginPathRisk { law, slots, work } = context;
         let mut queries = NettingQueries::default();
         let nodes = self.trade_path_for(
             &self.paths[p],
@@ -5050,8 +5183,14 @@ impl PreparedConvertibleNettingSetXva<'_> {
                 .iter()
                 .flatten()
                 .any(|slot| law.tangents[sim][*slot].at_dividend_kink);
-            let (jet, third) =
-                self.margin_spatial_jet(view, k, state, node, policy, cfg, work, &mut kink)?;
+            let (jet, third) = self.margin_spatial_jet_with(
+                view,
+                MarginQuery { k, state, node },
+                policy,
+                cfg,
+                work,
+                &mut kink,
+            )?;
             let mut gradient_second = vec![[0.0; 3]; slots.len()];
             let mut value = MarginDual::<N>::from_value(node.value);
             let mut cash_second = vec![[0.0; 2]; slots.len()];
@@ -5540,9 +5679,11 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
                         &self.policy[i],
                         Some(&self.actions[p][i]),
                         &cfg,
-                        &laws[p],
-                        &slots,
-                        &mut work,
+                        MarginPathRisk {
+                            law: &laws[p],
+                            slots: &slots,
+                            work: &mut work,
+                        },
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -5959,7 +6100,6 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
         )
     }
 
-    #[allow(clippy::collapsible_if)]
     fn prepare_incremental_tape<const N: usize>(
         &self,
         cache: &MarginCache<N>,
@@ -6036,10 +6176,9 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
         if let ConvertibleExposurePayoff::Ascot {
             recall_penalty_bps, ..
         } = &candidate.payoff
+            && !nonnegative(*recall_penalty_bps)
         {
-            if !nonnegative(*recall_penalty_bps) {
-                return Err(netting_input("invalid candidate recall fee"));
-            }
+            return Err(netting_input("invalid candidate recall fee"));
         }
         for &time in p.times() {
             let date = p
@@ -6153,13 +6292,15 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
                 .iter()
                 .enumerate()
                 .map(|(i, outer)| {
-                    self.trade_path_for(
+                    self.trade_path_for_with(
                         outer,
                         &view,
                         i,
                         ConvertibleNettingMarkMode::SurfaceOnly,
-                        None,
-                        None,
+                        NettingPolicySelection {
+                            policy: None,
+                            frozen: None,
+                        },
                         &mut queries,
                     )
                 })
@@ -6194,9 +6335,11 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
                     &policy,
                     same.map(|i| self.actions[path][i].as_slice()),
                     &candidate_cfg,
-                    &cache.laws[path],
-                    &cache.slots,
-                    &mut work,
+                    MarginPathRisk {
+                        law: &cache.laws[path],
+                        slots: &cache.slots,
+                        work: &mut work,
+                    },
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -6643,9 +6786,11 @@ fn prepare_greek_cache_impl<'c, 'p, 'a>(
                     &owner.policy[i],
                     Some(&owner.actions[p][i]),
                     &data.config,
-                    &data.laws[p],
-                    &data.slots,
-                    &mut preparation_work,
+                    MarginPathRisk {
+                        law: &data.laws[p],
+                        slots: &data.slots,
+                        work: &mut preparation_work,
+                    },
                 )?;
                 for (a, u) in aggregate.iter_mut().zip(unit) {
                     a.add_scaled(
@@ -7702,7 +7847,6 @@ impl<'a> PreparedConvertibleXvaRoutingUniverse<'a> {
     pub fn new(sets: Vec<PreparedConvertibleNettingSetXva<'a>>) -> Result<Self, AscotXvaError> {
         Self::with_observations(sets, &[])
     }
-    #[allow(clippy::collapsible_if)]
     fn with_observations(
         mut sets: Vec<PreparedConvertibleNettingSetXva<'a>>,
         observations: &[f64],
@@ -7746,14 +7890,13 @@ impl<'a> PreparedConvertibleXvaRoutingUniverse<'a> {
                 log_volatility: f.counterparty_log_volatility,
                 loadings: f.counterparty_loadings.clone(),
             };
-            if let Some(old) = cps.insert(set.config.csa.counterparty_id, cp.clone()) {
-                if old.base_hazard != cp.base_hazard
+            if let Some(old) = cps.insert(set.config.csa.counterparty_id, cp.clone())
+                && (old.base_hazard != cp.base_hazard
                     || old.mean_reversion != cp.mean_reversion
                     || old.log_volatility != cp.log_volatility
-                    || old.loadings != cp.loadings
-                {
-                    return Err(netting_input("contradictory named counterparty laws"));
-                }
+                    || old.loadings != cp.loadings)
+            {
+                return Err(netting_input("contradictory named counterparty laws"));
             }
             times.extend_from_slice(&set.times);
             marks.extend(set.mark_indices.iter().map(|&i| set.times[i]));
@@ -7955,8 +8098,10 @@ impl<'a> PreparedConvertibleXvaRoutingUniverse<'a> {
                                 i,
                                 p,
                                 set.config.mark_mode,
-                                None,
-                                None,
+                                NettingPolicySelection {
+                                    policy: None,
+                                    frozen: None,
+                                },
                                 &mut NettingQueries::default(),
                             )
                         })
@@ -7977,8 +8122,10 @@ impl<'a> PreparedConvertibleXvaRoutingUniverse<'a> {
                                     i,
                                     p,
                                     set.config.mark_mode,
-                                    Some(&set.policy[i]),
-                                    None,
+                                    NettingPolicySelection {
+                                        policy: Some(&set.policy[i]),
+                                        frozen: None,
+                                    },
                                     &mut NettingQueries::default(),
                                 )?
                                 .iter()
@@ -8420,9 +8567,10 @@ struct CachedRoutingReplay {
     path_values: Vec<[f64; 10]>,
     path_derivatives: Vec<Vec<[f64; 10]>>,
 }
-#[allow(clippy::type_complexity)]
+type RoutingReplayRows =
+    std::collections::BTreeMap<Vec<(usize, u64)>, std::sync::Arc<CachedRoutingReplay>>;
 struct RoutingReplayCache {
-    sets: Vec<std::collections::BTreeMap<Vec<(usize, u64)>, std::sync::Arc<CachedRoutingReplay>>>,
+    sets: Vec<RoutingReplayRows>,
     remaining_values: usize,
 }
 fn evaluate_routing_bundle(
@@ -10114,9 +10262,11 @@ pub fn prepare_convertible_credit_stress_cache<'u, 'a>(
                             &owner.policy[i],
                             Some(&owner.actions[p][i]),
                             &data.config,
-                            &data.laws[p],
-                            &data.slots,
-                            &mut ConvertibleMarginWork::default(),
+                            MarginPathRisk {
+                                law: &data.laws[p],
+                                slots: &data.slots,
+                                work: &mut ConvertibleMarginWork::default(),
+                            },
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -10285,7 +10435,6 @@ fn stress_usage(
 }
 type StressMemo =
     std::collections::BTreeMap<(usize, usize, Vec<u64>), std::sync::Arc<LedgerRun<StressDual>>>;
-#[allow(clippy::collapsible_if)]
 fn stress_run(
     cache: &PreparedConvertibleCreditStressCache<'_, '_>,
     s: usize,
@@ -10324,10 +10473,10 @@ fn stress_run(
             &node.laws,
             &node.slots,
         )?);
-        if let Some(m) = memo.as_mut() {
-            if (m.len() + 1).saturating_mul(np).saturating_mul(210) < 32_000_000 {
-                m.insert(key, run.clone());
-            }
+        if let Some(m) = memo.as_mut()
+            && (m.len() + 1).saturating_mul(np).saturating_mul(210) < 32_000_000
+        {
+            m.insert(key, run.clone());
         }
         run
     };
@@ -11694,9 +11843,11 @@ pub fn prepare_convertible_spot_block_cache<'c, 'p, 'a, const E: usize>(
                     &owner.policy[i],
                     Some(&owner.actions[p][i]),
                     &config,
-                    &data.laws[p],
-                    &slots,
-                    &mut ConvertibleMarginWork::default(),
+                    MarginPathRisk {
+                        law: &data.laws[p],
+                        slots: &slots,
+                        work: &mut ConvertibleMarginWork::default(),
+                    },
                 )?;
                 tape.push(
                     path.into_iter()
@@ -12344,3 +12495,38 @@ pub use quote_novation_v13::*;
 
 pub mod upfront_novation_v14;
 pub use upfront_novation_v14::*;
+
+struct GaussianOverlayRun {
+    latent_correlation: f64,
+    mean_reversion: f64,
+    log_volatility: f64,
+    calibration_pairs: usize,
+    evaluation_pairs: usize,
+    seed: u64,
+}
+struct HybridPathRun<'a> {
+    seed: u64,
+    path: usize,
+    queries: &'a mut usize,
+    outside: &'a mut usize,
+    policy: Option<&'a [AscotBasis]>,
+}
+struct NettingPolicySelection<'a> {
+    policy: Option<&'a [AscotBasis]>,
+    frozen: Option<&'a [NettingAction]>,
+}
+struct MarginRunOptions<'a, T: SensitivityImScalar> {
+    diagnostics: bool,
+    path_offset: usize,
+    cross: Option<&'a cross_factor_v12::CrossFactorLedgerPath<T>>,
+}
+struct MarginQuery<'a> {
+    k: usize,
+    state: HybridCbConditionalState,
+    node: &'a NettingUnitNode,
+}
+struct MarginPathRisk<'a> {
+    law: &'a MarginPathLaw,
+    slots: &'a [Option<usize>],
+    work: &'a mut ConvertibleMarginWork,
+}

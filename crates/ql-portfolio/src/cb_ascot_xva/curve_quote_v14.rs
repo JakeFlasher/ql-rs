@@ -515,6 +515,26 @@ fn quote_residual<T: Real>(
     }
 }
 
+pub(crate) fn scheduled_helper_residual_v16<T: Real>(
+    spec: &ConvertibleCurveQuoteSpecV14,
+    helper: &ConvertibleCurveHelperV14,
+    quote: T,
+    curves: &ConvertibleCurveSetV14<T>,
+) -> Result<T, ConvertibleCurveQuoteErrorV14> {
+    if !quote.all_lanes_finite() {
+        return Err(ConvertibleCurveQuoteErrorV14::InvalidInput(
+            "non-finite scheduled helper quote".to_owned(),
+        ));
+    }
+    let value = quote_residual(spec, helper, quote, curves)?;
+    if !value.all_lanes_finite() {
+        return Err(ConvertibleCurveQuoteErrorV14::InvalidInput(
+            "non-finite scheduled helper residual".to_owned(),
+        ));
+    }
+    Ok(value)
+}
+
 fn scalar_residual(
     spec: &ConvertibleCurveQuoteSpecV14,
     helper: &ConvertibleCurveHelperV14,
@@ -1141,14 +1161,21 @@ pub fn bootstrap_convertible_curve_quotes_v14<const Q: usize>(
     let final_curves = set_builder(spec, &dual_values, external_quotes.clone())?;
     for (slot, quote_slot) in spec.slots.iter().enumerate() {
         if let ConvertibleCurveQuoteSlotV14::Pillar { helper, .. } = quote_slot {
-            let residual = quote_residual(
+            let residual = scheduled_helper_residual_v16(
                 spec,
                 helper,
-                Dual2::from_value(normalized_quotes[slot]),
+                Dual2::variable(quotes[slot], slot) / spec.quote_units[slot],
                 &final_curves,
             )?;
             let normalized = residual.val().abs();
-            if !normalized.is_finite() || normalized > config.residual_tolerance {
+            let lanes_ok = (0..Q).all(|i| {
+                (residual.d1[i] * spec.quote_units[i]).abs() <= config.residual_tolerance * 32.0
+                    && (0..Q).all(|j| {
+                        (residual.d2[i][j] * spec.quote_units[i] * spec.quote_units[j]).abs()
+                            <= config.residual_tolerance * 128.0
+                    })
+            });
+            if !residual.all_lanes_finite() || !lanes_ok || normalized > config.residual_tolerance {
                 let pillar = match quote_slot {
                     ConvertibleCurveQuoteSlotV14::Pillar { pillar, .. } => *pillar,
                     _ => 0,

@@ -17,6 +17,9 @@ use std::ops::Range;
 #[path = "w15_k2_limit_vwap.rs"]
 mod w15_k2_limit_vwap;
 pub use w15_k2_limit_vwap::*;
+#[path = "w16_k2_bond_halt_queue.rs"]
+mod w16_k2_bond_halt_queue;
+pub use w16_k2_bond_halt_queue::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CbVwapRollingFixingAnchor {
@@ -517,6 +520,15 @@ fn passive_action_affine(action: &CorporateAction) -> Option<(f64, f64, f64)> {
 }
 
 fn validate_passive_action_maps(contract: &ResolvedConvertibleBond) -> Result<(), CbPricingError> {
+    if contract.spec.spec.instrument_class == crate::contract::InstrumentClass::Exchangeable
+        && contract.spec.spec.conversion.exchangeable_dividend_rule
+            == crate::contract::ExchangeableDividendRule::ProportionalSpot
+        && contract.spec.spec.corporate_actions.iter().any(|a| {
+            a.date() > contract.valuation_date && matches!(a, CorporateAction::Dividend { amount_per_share, .. } if *amount_per_share != 0.0)
+        })
+    {
+        return Err(CbPricingError::UnsupportedClause("rolling fixed-strike chart cannot represent a future node-dependent proportional dividend".into()));
+    }
     let mut actions = contract
         .spec
         .spec
@@ -902,6 +914,9 @@ pub fn prepare_cb_vwap_rolling_reset(
         }
         for rebase in fixing.rebases {
             validate_rebase(rebase)?;
+            if rebase.effective_date > anchor {
+                return Err(invalid("VWAP rebase is after its fixing coordinate date"));
+            }
         }
         let (rebase_alpha, rebase_beta, rebase_gamma) =
             session_rebase_factors_with_actions(problem.contract, fixing, fixing.sessions[0].date);
@@ -2555,6 +2570,9 @@ fn action_adjusted_strike(
     action: &CorporateAction,
     reference_spot: VwapJet,
 ) -> VwapJet {
+    if matches!(action, CorporateAction::PartialRedemption { .. }) {
+        return strike;
+    }
     let mut price = strike.val;
     let mut ratio = 1.0;
     crate::state::apply_corporate_action_terms_with_spot(
@@ -2631,13 +2649,8 @@ fn action_adjusted_strike(
     {
         let spot_sensitivity =
             strike.val * *amount_per_share / (reference_spot.val * reference_spot.val);
-        for (lane, parameter) in request.iter().enumerate() {
-            if matches!(
-                parameter,
-                CbVwapRollingResetRiskParameter::Rolling(CbRollingDeliveryRiskParameter::Spot)
-            ) {
-                out.d[lane] += spot_sensitivity;
-            }
+        for (lane, derivative) in reference_spot.d.iter().enumerate() {
+            out.d[lane] += spot_sensitivity * derivative;
         }
     }
     let ideal = match action {
@@ -2680,10 +2693,15 @@ fn action_adjusted_strike(
         }
         _ => price,
     };
-    if (price - ideal).abs() > 1e-12 * (1.0 + ideal.abs()) && strike.d.iter().any(|d| *d != 0.0) {
-        eb.mark(strike - jc(ideal));
+    let _ = request;
+    let units = ideal
+        * 10.0_f64.powi(i32::from(
+            contract.spec.spec.conversion_settlement.price_decimals,
+        ));
+    if (units - units.floor() - 0.5).abs() <= 8.0 * f64::EPSILON * units.abs().max(1.0) {
+        eb.mark(out);
     }
-    out
+    jc(price)
 }
 
 fn adjusted_strike_for_actions(
@@ -2725,15 +2743,6 @@ fn close_observation_hist(
             session.status
         });
     let barriers = trigger_barriers(context.legal, context.request, date, strike, status);
-    if barriers.is_empty()
-        && !context.maps.contains_key(&date)
-        && !matches!(
-            status,
-            crate::state::ObservationStatus::Traded | crate::state::ObservationStatus::LimitHit
-        )
-    {
-        return Ok(strike);
-    }
     eb.affine.borrow_mut().clear();
     let old = values.clone();
     let old_cash = cash.clone();
@@ -4122,12 +4131,7 @@ fn stream_fixing_grid(
                     session.status
                 });
             let observe_anchor = anchor_date > problem.contract.valuation_date
-                && problem.contract.calendar.is_business_day(anchor_date)?
-                && matches!(
-                    anchor_status,
-                    crate::state::ObservationStatus::Traded
-                        | crate::state::ObservationStatus::LimitHit
-                );
+                && problem.contract.calendar.is_business_day(anchor_date)?;
             for h in 0..legal.count {
                 let mut blended_values = unreset_for_blend[h].clone();
                 let mut blended_cash = unreset_cash_for_blend[h].clone();
@@ -4168,6 +4172,7 @@ fn stream_fixing_grid(
     // approval/reset blend at the anchor.  PostAction at the anchor was
     // already consumed while preparing the two blend legs above.
     let anchor_date = fixing_date(fixing.anchor);
+    let incoming_strike = reset_current;
     reset_current = close_observation_hist(
         eb,
         &mut context,
@@ -4187,7 +4192,7 @@ fn stream_fixing_grid(
                 &mut context,
                 diag,
                 anchor_date,
-                reset_current,
+                incoming_strike,
                 &mut values[u][l],
                 &mut cash[u][l],
             )?;

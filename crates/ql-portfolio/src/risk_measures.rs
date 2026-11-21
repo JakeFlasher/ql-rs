@@ -151,8 +151,12 @@ pub fn euler_gaussian_es_allocation_aad(
             variance += (covariance[i][j] + covariance[j][i]) * vars[i] * vars[j];
         }
     }
-    let es =
-        gaussian_expected_shortfall(mean, variance.max_val(TapeVar::zero()).sqrt(), confidence);
+    let sigma = if variance.val == 0.0 {
+        TapeVar::zero()
+    } else {
+        variance.sqrt()
+    };
+    let es = gaussian_expected_shortfall(mean, sigma, confidence);
     let adjoints = TapeScope::gradient_from(es);
     let marginal: Vec<f64> = vars.iter().map(|v| adjoints.gradient(*v)).collect();
     let component: Vec<f64> = weights
@@ -260,69 +264,186 @@ pub fn parametric_gaussian_evar<T: Real>(mean: T, std_dev: T, confidence: f64) -
     -mean + std_dev * (-2.0 * alpha.ln()).sqrt()
 }
 
+/// Compatibility adapter: preserves empty/confidence assertions; other checked
+/// failures produce NaN rather than a fabricated optimizer jet.
 pub fn entropic_value_at_risk<T: Real>(returns: &[T], confidence: f64) -> T {
     assert!(!returns.is_empty());
-    let alpha = validate_confidence(confidence);
-    let losses: Vec<T> = returns.iter().map(|&r| -r).collect();
-    let mut max_idx = 0;
-    let mut min_idx = 0;
-    for i in 1..losses.len() {
-        if losses[max_idx].val().total_cmp(&losses[i].val()).is_le() {
-            max_idx = i;
-        }
-        if losses[min_idx].val().total_cmp(&losses[i].val()).is_ge() {
-            min_idx = i;
-        }
+    validate_confidence(confidence);
+    try_entropic_value_at_risk_v16(returns, confidence).unwrap_or_else(|_| T::from_f64(f64::NAN))
+}
+
+/// Analytic optimizer lift, including the second-order envelope correction.
+pub fn try_entropic_value_at_risk_v16<T: Real>(
+    returns: &[T],
+    confidence: f64,
+) -> Result<T, &'static str> {
+    if returns.is_empty()
+        || !(0.5..1.0).contains(&confidence)
+        || confidence == 0.5
+        || returns.iter().any(|r| !r.all_lanes_finite())
+    {
+        return Err("invalid EVaR input");
     }
-    let l_max_t = losses[max_idx];
-    let l_max = l_max_t.val();
-    let l_min_t = losses[min_idx];
-    let l_min = l_min_t.val();
-    if (l_max - l_min).abs() < 1e-14 {
-        return losses[0];
-    }
-    let n_f = losses.len() as f64;
-    let ln_alpha = alpha.ln();
-    let m_max = losses
+    let losses: Vec<T> = returns.iter().map(|r| -*r).collect();
+    let high = *losses
         .iter()
-        .filter(|l| (l.val() - l_max).abs() <= 1e-14)
-        .count() as f64;
-    if alpha <= m_max / n_f {
-        return l_max_t;
+        .max_by(|a, b| a.val().total_cmp(&b.val()))
+        .unwrap();
+    let low = losses.iter().map(|x| x.val()).fold(f64::INFINITY, f64::min);
+    let range = high.val() - low;
+    if !range.is_finite() {
+        return Err("unrepresentable loss range");
     }
-    let shifted_f64: Vec<f64> = losses.iter().map(|l| l.val() - l_max).collect();
-    let obj_f64 = |z: f64| -> f64 {
-        let sum_e: f64 = shifted_f64.iter().map(|&shift| (z * shift).exp()).sum();
-        l_max + ((sum_e / n_f).ln() - ln_alpha) / z
+    let alpha = 1.0 - confidence;
+    let max_mass =
+        losses.iter().filter(|x| x.val() == high.val()).count() as f64 / losses.len() as f64;
+    // Boundary/tied maxima select an attained loss jet, not a smooth Hessian claim.
+    if range == 0.0 {
+        return Ok(losses[0]);
+    }
+    if alpha <= max_mass {
+        return Ok(high);
+    }
+    let x: Vec<T> = losses.iter().map(|&l| (l - high) / range).collect();
+    let log_alpha = alpha.ln();
+    let n = x.len() as f64;
+    let moments = |z: T| {
+        let mut sums = [T::zero(); 4];
+        for &v in &x {
+            let e = (z * v).exp();
+            let mut term = e;
+            for sum in &mut sums {
+                *sum += term;
+                term *= v;
+            }
+        }
+        let mean = sums[1] / sums[0];
+        let variance = sums[2] / sums[0] - mean * mean;
+        let third = sums[3] / sums[0] - T::from_f64(3.0) * mean * sums[2] / sums[0]
+            + T::from_f64(2.0) * mean * mean * mean;
+        ((sums[0] / n).ln(), mean, variance, third)
     };
-    let mut a = 1e-4f64;
-    let mut b = 500.0 / (l_max - l_min).max(1e-4);
-    let gr = 0.5 * (5.0f64.sqrt() - 1.0);
-    let mut c = b - gr * (b - a);
-    let mut d = a + gr * (b - a);
-    let mut fc = obj_f64(c);
-    let mut fd = obj_f64(d);
+    let residual = |z: T| {
+        let (log, mean, _, _) = moments(z);
+        z * mean - log + log_alpha
+    };
+    let mut lo = 0.0;
+    let mut hi = 1.0;
     for _ in 0..64 {
-        if fc < fd {
-            b = d;
-            d = c;
-            fd = fc;
-            c = b - gr * (b - a);
-            fc = obj_f64(c);
+        if residual(T::from_f64(hi)).val() >= 0.0 {
+            break;
+        }
+        hi *= 2.0;
+    }
+    if residual(T::from_f64(hi)).val() < 0.0 {
+        return Err("EVaR root not bracketed");
+    }
+    for _ in 0..100 {
+        let mid = lo + (hi - lo) * 0.5;
+        if residual(T::from_f64(mid)).val() > 0.0 {
+            hi = mid;
         } else {
-            a = c;
-            c = d;
-            fc = fd;
-            d = a + gr * (b - a);
-            fd = obj_f64(d);
+            lo = mid;
         }
     }
-    let z_star = T::from_f64(0.5 * (a + b));
-    let mut sum_exp = T::zero();
-    for &l in &losses {
-        sum_exp += (z_star * (l - l_max_t)).exp();
+    let root = lo + (hi - lo) * 0.5;
+    let (_, _, variance, third) = moments(T::from_f64(root));
+    let fx = variance * root;
+    let fxx = (variance + third * root).val();
+    if residual(T::from_f64(root)).val().abs() > 1e-12 {
+        return Err("EVaR stationarity residual");
     }
-    l_max_t + ((sum_exp / n_f).ln() - ln_alpha) / z_star
+    let z =
+        ql_ad::try_ift_lift_1d(root, residual, fx, fxx).map_err(|_| "EVaR implicit lift failed")?;
+    let value = high + (moments(z).0 - log_alpha) / z * range;
+    if !value.all_lanes_finite() {
+        return Err("non-finite EVaR output");
+    }
+    Ok(value)
+}
+
+/// The zero covariance-norm selects the zero norm subgradient; directional
+/// norm derivatives there need not equal this finite selection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckedEulerRiskAllocationV16 {
+    pub allocation: EulerRiskAllocation,
+    pub non_differentiable: bool,
+}
+
+pub fn try_euler_gaussian_es_allocation_v16(
+    means: &[f64],
+    covariance: &[Vec<f64>],
+    weights: &[f64],
+    confidence: f64,
+) -> Result<CheckedEulerRiskAllocationV16, &'static str> {
+    let n = weights.len();
+    if n == 0
+        || means.len() != n
+        || covariance.len() != n
+        || covariance.iter().any(|r| r.len() != n)
+        || means
+            .iter()
+            .chain(weights)
+            .chain(covariance.iter().flatten())
+            .any(|v| !v.is_finite())
+        || confidence <= 0.5
+        || confidence >= 1.0
+        || !confidence.is_finite()
+    {
+        return Err("invalid ES input");
+    }
+    let scale = covariance
+        .iter()
+        .flatten()
+        .map(|v| v.abs())
+        .fold(0.0, f64::max);
+    let normalized = nalgebra::DMatrix::from_fn(n, n, |i, j| {
+        if scale == 0.0 {
+            0.0
+        } else {
+            covariance[i][j] / scale
+        }
+    });
+    for i in 0..n {
+        for j in 0..n {
+            if (normalized[(i, j)] - normalized[(j, i)]).abs() > 32.0 * f64::EPSILON {
+                return Err("asymmetric covariance");
+            }
+        }
+    }
+    if normalized
+        .symmetric_eigen()
+        .eigenvalues
+        .iter()
+        .any(|v| *v < -64.0 * f64::EPSILON * n as f64)
+    {
+        return Err("indefinite covariance");
+    }
+    let allocation = euler_gaussian_es_allocation_aad(means, covariance, weights, confidence);
+    if !allocation.es.is_finite()
+        || allocation
+            .marginal_es
+            .iter()
+            .chain(&allocation.component_es)
+            .any(|v| !v.is_finite())
+    {
+        return Err("non-finite ES output");
+    }
+    let variance = weights
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            w * covariance[i]
+                .iter()
+                .zip(weights)
+                .map(|(c, w)| c * w)
+                .sum::<f64>()
+        })
+        .sum::<f64>();
+    Ok(CheckedEulerRiskAllocationV16 {
+        allocation,
+        non_differentiable: variance == 0.0,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -902,6 +1023,7 @@ fn norm_inv<T: Real>(p: T) -> T {
     }
     x
 }
+#[inline]
 pub fn evaluate_harvey_liu_zhu_multiple_testing_and_mintrl<T: Real>(
     s: &HarveyLiuZhuMultipleTestingSharpeSpec<T>,
 ) -> HarveyLiuZhuMultipleTestingSharpeReport<T> {
@@ -1099,6 +1221,7 @@ fn solve_expectile_and_grad<T: Real>(
 
 /// Bellini & Bignozzi (2015) / Ziegel (2016) Coherent & Elicitable Expectile Value-at-Risk
 /// ($\mathrm{EXVaR}_\tau$), Euler Risk Decomposition, and Mean-Expectile Portfolio Optimization.
+#[inline]
 pub fn evaluate_and_optimize_expectile_portfolio<T: Real>(
     spec: &ExpectileRiskAndPortfolioSpec<T>,
 ) -> ExpectileRiskAndPortfolioReport<T> {
@@ -1216,6 +1339,7 @@ pub struct McNeilEmbrechtsPotGpdBacktestReport<T: Real = f64> {
     pub christoffersen_lr_cc: T,
     pub transition_counts_n00_n01_n10_n11: [usize; 4],
 }
+#[inline]
 pub fn evaluate_mcneil_embrechts_pot_gpd_and_christoffersen_backtest<T: Real>(
     s: &McNeilEmbrechtsPotGpdBacktestSpec<T>,
 ) -> McNeilEmbrechtsPotGpdBacktestReport<T> {
@@ -1348,6 +1472,7 @@ fn psi_bc<T: Real>(x: T, y: T) -> T {
         (T::one() + d * d / (T::from_f64(12.0) * m * m)) / m
     }
 }
+#[inline]
 pub fn evaluate_bacon_carino_brinson_and_karnosky_singer_attribution<T: Real>(
     s: &BaconCarinoMultiPeriodBrinsonSpec<T>,
 ) -> BaconCarinoMultiPeriodBrinsonReport<T> {
@@ -1468,6 +1593,7 @@ fn inv2_rm<T: Real>(a: [[T; 2]; 2]) -> [[T; 2]; 2] {
     let z = T::one() / (d + T::from_f64(1e-14));
     [[a[1][1] * z, -a[0][1] * z], [-a[1][0] * z, a[0][0] * z]]
 }
+#[inline]
 pub fn evaluate_cochrane_hansen_jagannathan_sdf_and_campbell_shiller<T: Real>(
     s: &CochraneHansenJagannathanSdfSpec<T>,
 ) -> CochraneHansenJagannathanSdfReport<T> {
@@ -1546,6 +1672,7 @@ pub struct WakkerTverskyKahnemanCptReport<T: Real = f64> {
     pub loss_tail_overweighting_ratio: T,
     pub gain_tail_overweighting_ratio: T,
 }
+#[inline]
 pub fn evaluate_wakker_tversky_kahneman_cumulative_prospect_utility<T: Real>(
     s: &WakkerTverskyKahnemanCptSpec<T>,
 ) -> WakkerTverskyKahnemanCptReport<T> {
@@ -1757,6 +1884,7 @@ pub struct FollmerSchiedGennaioliDiagnosticRiskReport<T: Real = f64> {
     pub boom_tail_neglect_bias: T,
 }
 
+#[inline]
 pub fn evaluate_follmer_schied_convex_risk_and_diagnostic_expectations<T: Real>(
     s: &FollmerSchiedGennaioliDiagnosticRiskSpec<T>,
 ) -> FollmerSchiedGennaioliDiagnosticRiskReport<T> {
@@ -1873,6 +2001,7 @@ pub struct ChristoffersenBouchaudVarBacktestAndCumulantReport<T: Real = f64> {
     pub cornish_fisher_var: T,
     pub gram_charlier_expected_shortfall: T,
 }
+#[inline]
 pub fn evaluate_christoffersen_bouchaud_var_backtest_and_cumulant_es<T: Real>(
     s: &ChristoffersenBouchaudVarBacktestAndCumulantSpec<T>,
 ) -> ChristoffersenBouchaudVarBacktestAndCumulantReport<T> {
@@ -1955,6 +2084,7 @@ pub struct FoucaultVanDerMerweLobLiquidityLvarReport<T: Real = f64> {
     pub total_liquidity_adjusted_var_lvar: T,
     pub liquidity_share_of_total_lvar: T,
 }
+#[inline]
 pub fn evaluate_foucault_vandermerwe_lob_schedule_and_lvar<T: Real>(
     s: &FoucaultVanDerMerweLobLiquidityLvarSpec<T>,
 ) -> FoucaultVanDerMerweLobLiquidityLvarReport<T> {
@@ -2022,6 +2152,7 @@ pub struct BarberisJinWangProspectAnomalyReport<T: Real = f64> {
     pub bjw_equilibrium_expected_excess_return: T,
     pub bjw_anomaly_alpha_vs_capm: T,
 }
+#[inline]
 pub fn evaluate_barberis_jin_wang_prospect_overhang_and_skew_anomaly<T: Real>(
     s: &BarberisJinWangProspectAnomalySpec<T>,
 ) -> BarberisJinWangProspectAnomalyReport<T> {
@@ -2071,6 +2202,7 @@ pub struct HartMasColellRegretMatchingPortfolioReport<T: Real = f64> {
     pub hannan_external_regret_per_period: T,
     pub theoretical_no_regret_upper_bound: T,
 }
+#[inline]
 pub fn evaluate_hart_mascolell_regret_matching_allocation<T: Real>(
     s: &HartMasColellRegretMatchingPortfolioSpec<T>,
 ) -> HartMasColellRegretMatchingPortfolioReport<T> {
@@ -2152,6 +2284,7 @@ pub struct ColinBaconCampisiFixedIncomeAttributionReport<T: Real = f64> {
     pub karnosky_singer_forward_hedge_carry: T,
     pub karnosky_singer_unhedged_currency_surprise: T,
 }
+#[inline]
 pub fn evaluate_colin_bacon_campisi_fixed_income_attribution<T: Real>(
     s: &ColinBaconCampisiFixedIncomeAttributionSpec<T>,
 ) -> ColinBaconCampisiFixedIncomeAttributionReport<T> {
@@ -2198,6 +2331,7 @@ pub struct EmbrechtsHillPickandsSubexponentialReport<T: Real = f64> {
     pub superadditive_var_excess_ratio: T,
 }
 
+#[inline]
 pub fn evaluate_embrechts_hill_pickands_and_subexponential_tail<T: Real>(
     s: &EmbrechtsHillPickandsSubexponentialSpec<T>,
 ) -> EmbrechtsHillPickandsSubexponentialReport<T> {
@@ -2263,6 +2397,7 @@ pub struct BouchaudPottersCumulantSmileReport<T: Real = f64> {
     pub sqrt_time_var_underestimation_ratio: T,
 }
 
+#[inline]
 pub fn evaluate_bouchaud_potters_power_law_cumulant_and_smile_scaling<T: Real>(
     s: &BouchaudPottersCumulantSmileSpec<T>,
 ) -> BouchaudPottersCumulantSmileReport<T> {
@@ -2328,6 +2463,7 @@ pub struct KarnoskySingerMencheroAttributionReport<T: Real = f64> {
     pub menchero_multi_period_linking_error: T,
 }
 
+#[inline]
 pub fn evaluate_karnosky_singer_multicurrency_and_menchero_attribution<T: Real>(
     s: &KarnoskySingerMencheroAttributionSpec<T>,
 ) -> KarnoskySingerMencheroAttributionReport<T> {
@@ -2453,6 +2589,7 @@ fn solve_3x3_treynor_mazuy<T: Real>(mut a: [[T; 4]; 3]) -> [T; 3] {
     [a[0][3], a[1][3], a[2][3]]
 }
 
+#[inline]
 pub fn evaluate_dgtw_characteristic_and_treynor_mazuy_timing<T: Real>(
     s: &DgtwTreynorMazuyTimingSpec<T>,
 ) -> DgtwTreynorMazuyTimingReport<T> {
@@ -2545,6 +2682,7 @@ pub struct BrockHommesAdaptiveBeliefReport<T: Real = f64> {
     pub endogenous_excess_volatility_ratio: T,
 }
 
+#[inline]
 pub fn evaluate_brock_hommes_adaptive_belief_switching<T: Real>(
     s: &BrockHommesAdaptiveBeliefSpec<T>,
 ) -> BrockHommesAdaptiveBeliefReport<T> {
@@ -2629,6 +2767,7 @@ pub struct OharaGlostenMilgromSequentialReport<T: Real = f64> {
     pub inventory_skewed_reservation_mid: T,
     pub information_learning_entropy_reduction: T,
 }
+#[inline]
 pub fn evaluate_ohara_glosten_milgrom_sequential_spread<T: Real>(
     s: &OharaGlostenMilgromSequentialSpec<T>,
 ) -> OharaGlostenMilgromSequentialReport<T> {
@@ -2687,6 +2826,7 @@ pub struct PottersBouchaudStieltjesRieReport<T: Real = f64> {
     pub markowitz_oos_variance_inflation_factor: T,
     pub inverse_variance_portfolio_risk_reduction: T,
 }
+#[inline]
 pub fn evaluate_potters_bouchaud_stieltjes_rie_shrinkage<T: Real>(
     s: &PottersBouchaudStieltjesRieSpec<T>,
 ) -> PottersBouchaudStieltjesRieReport<T> {
@@ -2791,6 +2931,7 @@ pub struct TsayEgarchHamiltonRegimeReport<T: Real = f64> {
     pub regime_blended_conditional_vol: T,
     pub hamilton_filter_log_likelihood: T,
 }
+#[inline]
 pub fn evaluate_tsay_egarch_and_hamilton_markov_switching<T: Real>(
     s: &TsayEgarchHamiltonRegimeSpec<T>,
 ) -> TsayEgarchHamiltonRegimeReport<T> {
@@ -2856,6 +2997,7 @@ pub struct McneilFreyCopulaEulerAllocationReport<T: Real = f64> {
     pub portfolio_diversification_benefit: T,
     pub euler_additivity_error: T,
 }
+#[inline]
 pub fn evaluate_mcneil_frey_copula_tail_and_euler_allocation<T: Real>(
     s: &McneilFreyCopulaEulerAllocationSpec<T>,
 ) -> McneilFreyCopulaEulerAllocationReport<T> {
@@ -2934,6 +3076,7 @@ pub struct BaconOmegaSortinoBurkeDrawdownReport<T: Real = f64> {
     pub martin_ulcer_ratio: T,
     pub burke_drawdown_ratio: T,
 }
+#[inline]
 pub fn evaluate_bacon_omega_sortino_and_burke_drawdown<T: Real>(
     s: &BaconOmegaSortinoBurkeDrawdownSpec<T>,
 ) -> BaconOmegaSortinoBurkeDrawdownReport<T> {
@@ -3011,6 +3154,7 @@ pub struct FoucaultKyleEkopPinReport<T: Real = f64> {
     pub ekop_pin_probability: T,
     pub posterior_event_probability: T,
 }
+#[inline]
 pub fn evaluate_foucault_kyle_lambda_and_ekop_pin<T: Real>(
     s: &FoucaultKyleEkopPinSpec<T>,
 ) -> FoucaultKyleEkopPinReport<T> {
@@ -3074,6 +3218,7 @@ pub struct GarleanuPedersenDynamicAimReport<T: Real = f64> {
     pub single_step_transaction_cost: T,
     pub expected_net_utility_gain: T,
 }
+#[inline]
 pub fn evaluate_garleanu_pedersen_dynamic_aim_portfolio<T: Real>(
     s: &GarleanuPedersenDynamicAimSpec<T>,
 ) -> GarleanuPedersenDynamicAimReport<T> {
@@ -3155,6 +3300,7 @@ pub struct TsayGjrDccGarchReport<T: Real = f64> {
     pub terminal_equal_weight_portfolio_vol: T,
     pub dcc_persistence_sum: T,
 }
+#[inline]
 pub fn evaluate_tsay_gjr_and_dcc_garch_dynamic_correlation<T: Real>(
     s: &TsayGjrDccGarchSpec<T>,
 ) -> TsayGjrDccGarchReport<T> {
@@ -3223,6 +3369,7 @@ pub struct SornetteJlsLpplCrashHazardReport<T: Real = f64> {
     pub rational_bubble_excess_return: T,
     pub expected_crash_adjusted_return: T,
 }
+#[inline]
 pub fn evaluate_sornette_jls_lppl_crash_hazard<T: Real>(
     s: &SornetteJlsLpplCrashHazardSpec<T>,
 ) -> SornetteJlsLpplCrashHazardReport<T> {
@@ -3281,6 +3428,7 @@ pub struct FollmerSchiedEntropicSpectralRiskReport<T: Real = f64> {
     pub spectral_weights_sum_error: T,
     pub spectral_risk_loading_over_mean: T,
 }
+#[inline]
 pub fn evaluate_follmer_schied_entropic_and_spectral_risk<T: Real>(
     s: &FollmerSchiedEntropicSpectralRiskSpec<T>,
 ) -> FollmerSchiedEntropicSpectralRiskReport<T> {
@@ -3349,6 +3497,7 @@ pub struct BaconBrinsonFachlerCarinoReport<T: Real = f64> {
     pub carino_smoothed_active_return: T,
     pub carino_linking_conservation_error: T,
 }
+#[inline]
 pub fn evaluate_bacon_brinson_fachler_and_carino_linking<T: Real>(
     s: &BaconBrinsonFachlerCarinoSpec<T>,
 ) -> BaconBrinsonFachlerCarinoReport<T> {
@@ -3433,6 +3582,7 @@ pub struct WakkerPrelecChoquetProspectReport<T: Real = f64> {
     pub ambiguity_valuation_discount: T,
     pub prospect_certainty_equivalent: T,
 }
+#[inline]
 pub fn evaluate_wakker_prelec_rdu_and_choquet_ambiguity<T: Real>(
     s: &WakkerPrelecChoquetProspectSpec<T>,
 ) -> WakkerPrelecChoquetProspectReport<T> {
@@ -3520,6 +3670,7 @@ pub struct TreynorBlackAppraisalPortfolioReport<T: Real = f64> {
     pub sharpe_squared_orthogonality_residual: T,
 }
 
+#[inline]
 pub fn evaluate_treynor_black_appraisal_portfolio<T: Real>(
     spec: &TreynorBlackAppraisalPortfolioSpec<T>,
 ) -> TreynorBlackAppraisalPortfolioReport<T> {
@@ -3604,6 +3755,7 @@ pub struct TascheLittermanHotSpotsBestHedgeReport<T: Real = f64> {
     pub best_hedge_es_reduction: T,
 }
 
+#[inline]
 pub fn evaluate_tasche_litterman_hot_spots_best_hedge_es_decomposition<T: Real>(
     spec: &TascheLittermanHotSpotsBestHedgeSpec<T>,
 ) -> TascheLittermanHotSpotsBestHedgeReport<T> {
@@ -3693,6 +3845,7 @@ fn evaluate_acerbi_tasche_exponential_spectral_risk_measure_cornish_fisher_loss_
         - (gamma1 * gamma1 / T::from_f64(36.0)) * (T::from_f64(2.0) * z3 - T::from_f64(5.0) * z)
 }
 
+#[inline]
 pub fn evaluate_acerbi_tasche_exponential_spectral_risk_measure<T: Real>(
     spec: &AcerbiTascheExponentialSpectralRiskSpec<T>,
 ) -> AcerbiTascheExponentialSpectralRiskReport<T> {
@@ -3779,6 +3932,7 @@ pub struct BelliniContExpectileRiskMeasureReport<T: Real = f64> {
     pub expectile_to_var_tail_ratio: T,
 }
 
+#[inline]
 pub fn evaluate_bellini_cont_expectile_evar_influence_sensitivity<T: Real>(
     spec: &BelliniContExpectileRiskMeasureSpec<T>,
 ) -> BelliniContExpectileRiskMeasureReport<T> {
@@ -3866,6 +4020,7 @@ pub struct AhmadiJavidEntropicVarAnalytics<T: Real> {
 
 /// Evaluates the Ahmadi-Javid (2012) / Föllmer–Schied (2002) Entropic Value-at-Risk ($\text{EVaR}_{1-\alpha}$)
 /// via 5 Newton–Raphson steps on the cumulant-generating saddlepoint equation $z \psi_L'(z) - \psi_L(z) + \ln \alpha = 0$.
+#[inline]
 pub fn evaluate_ahmadi_javid_follmer_schied_entropic_var_evar<T: Real>(
     spec: &AhmadiJavidEntropicVarSpec<T>,
 ) -> AhmadiJavidEntropicVarAnalytics<T> {
@@ -3952,7 +4107,6 @@ pub struct RockafellarUryasevMixedCvarAnalytics<T: Real> {
     pub quadrangle_mixed_cvar_risk: T,
 }
 
-#[allow(clippy::excessive_precision)]
 fn rockafellar_uryasev_mixed_cvar_quadrangle_mod_inv_norm_cdf_tail<T: Real>(p: T) -> T {
     let p_clamped = p
         .max_val(T::from_f64(1e-9))
@@ -3960,32 +4114,30 @@ fn rockafellar_uryasev_mixed_cvar_quadrangle_mod_inv_norm_cdf_tail<T: Real>(p: T
     let q = p_clamped - T::from_f64(0.5);
     if q.abs() <= T::from_f64(0.425) {
         let r = T::from_f64(0.180625) - q * q;
-        let num = ((((((T::from_f64(2.5090809287301227e3) * r
-            + T::from_f64(3.3430575583588128e4))
+        let num = ((((((T::from_f64(2509.0809287301227) * r + T::from_f64(33430.57558358813))
             * r
-            + T::from_f64(6.7265770927008700e4))
+            + T::from_f64(67265.7709270087))
             * r
-            + T::from_f64(4.5921953931549871e4))
+            + T::from_f64(45921.95393154987))
             * r
-            + T::from_f64(1.3731693765509461e4))
+            + T::from_f64(13731.69376550946))
             * r
-            + T::from_f64(1.9715909503065514e3))
+            + T::from_f64(1971.5909503065513))
             * r
-            + T::from_f64(1.3314166789178437e2))
+            + T::from_f64(133.14166789178438))
             * r
-            + T::from_f64(3.3871328727963666e0);
-        let den = ((((((T::from_f64(5.2264952788528545e3) * r
-            + T::from_f64(2.8729085735721942e4))
+            + T::from_f64(3.3871328727963665);
+        let den = ((((((T::from_f64(5226.495278852854) * r + T::from_f64(28729.085735721943))
             * r
-            + T::from_f64(3.9307895800092710e4))
+            + T::from_f64(39307.89580009271))
             * r
-            + T::from_f64(2.1213794301586595e4))
+            + T::from_f64(21213.794301586597))
             * r
-            + T::from_f64(5.3941960214247511e3))
+            + T::from_f64(5394.196021424751))
             * r
-            + T::from_f64(6.8718700749205790e2))
+            + T::from_f64(687.1870074920579))
             * r
-            + T::from_f64(4.2313330701600911e1))
+            + T::from_f64(42.31333070160091))
             * r
             + T::one();
         q * num / den
@@ -3996,32 +4148,32 @@ fn rockafellar_uryasev_mixed_cvar_quadrangle_mod_inv_norm_cdf_tail<T: Real>(p: T
             T::one() - p_clamped
         };
         let s = (-r_tail.ln()).sqrt() - T::from_f64(1.6);
-        let num = ((((((T::from_f64(7.7454501427834140e-4) * s
-            + T::from_f64(2.2723844989269184e-2))
+        let num = ((((((T::from_f64(0.0007745450142783414) * s
+            + T::from_f64(0.022723844989269184))
             * s
-            + T::from_f64(2.4178072517745061e-1))
+            + T::from_f64(0.2417807251774506))
             * s
-            + T::from_f64(1.2704582524523683e0))
+            + T::from_f64(1.2704582524523682))
             * s
-            + T::from_f64(3.6478483247632046e0))
+            + T::from_f64(3.6478483247632045))
             * s
-            + T::from_f64(5.7694972214606914e0))
+            + T::from_f64(5.769497221460691))
             * s
-            + T::from_f64(4.6303378461565452e0))
+            + T::from_f64(4.630337846156545))
             * s
-            + T::from_f64(1.4234371107496835e0);
-        let den = ((((((T::from_f64(1.0507500716444168e-9) * s
-            + T::from_f64(5.4759380849953449e-4))
+            + T::from_f64(1.4234371107496835);
+        let den = ((((((T::from_f64(1.0507500716444169e-09) * s
+            + T::from_f64(0.0005475938084995344))
             * s
-            + T::from_f64(1.5198666563616457e-2))
+            + T::from_f64(0.015198666563616457))
             * s
-            + T::from_f64(1.4810397642748007e-1))
+            + T::from_f64(0.14810397642748008))
             * s
-            + T::from_f64(6.8976733498510000e-1))
+            + T::from_f64(0.6897673349851))
             * s
-            + T::from_f64(1.6763848301838038e0))
+            + T::from_f64(1.6763848301838038))
             * s
-            + T::from_f64(2.0531916266377588e0))
+            + T::from_f64(2.053191626637759))
             * s
             + T::one();
         let z = num / den;
@@ -4030,6 +4182,7 @@ fn rockafellar_uryasev_mixed_cvar_quadrangle_mod_inv_norm_cdf_tail<T: Real>(p: T
 }
 
 /// Evaluates the Rockafellar & Uryasev (2013) Mixed-CVaR Risk Quadrangle functional.
+#[inline]
 pub fn evaluate_rockafellar_uryasev_mixed_cvar_risk_quadrangle<T: Real>(
     spec: &RockafellarUryasevMixedCvarSpec<T>,
 ) -> RockafellarUryasevMixedCvarAnalytics<T> {
@@ -4110,6 +4263,7 @@ pub struct GlassermanImportanceSamplingVaRAnalytics<T: Real> {
 /// Evaluates the Glasserman, Heidelberger & Shahabuddin (2000, Section 3; Glasserman 2004, Ch. 9.2)
 /// cumulant generating function $\psi(\theta)$, saddlepoint twisting parameter $\theta^*$,
 /// Lugannani-Rice tail probability, and importance-sampling-adjusted quadratic VaR.
+#[inline]
 pub fn evaluate_glasserman_heidelberger_shahabuddin_importance_sampling_credit_var<T: Real>(
     spec: &GlassermanImportanceSamplingVaRSpec<T>,
 ) -> GlassermanImportanceSamplingVaRAnalytics<T> {
@@ -4229,6 +4383,7 @@ pub struct GlsTascheCornishFisherRarocAnalytics<T: Real> {
 /// Evaluates the Favre & Galeano (2002) / Gouriéroux, Laurent & Scaillet (2000) / Tasche (1999)
 /// Cornish–Fisher Modified Value-at-Risk, marginal risk contribution $\partial \text{mVaR}_\alpha / \partial w_i$,
 /// and Euler-consistent RAROC for a skewed, leptokurtic subportfolio.
+#[inline]
 pub fn evaluate_gourieroux_laurent_scaillet_tasche_cornish_fisher_euler_var_raroc<T: Real>(
     spec: &GlsTascheCornishFisherRarocSpec<T>,
 ) -> GlsTascheCornishFisherRarocAnalytics<T> {
@@ -4303,6 +4458,7 @@ pub struct ContDeguestScandoloRobustRiskAnalytics<T: Real> {
 /// and Expected Shortfall $\text{ES}_{1-p}$ under a heavy-tailed Generalized Pareto loss law:
 /// - $\text{IF}(z; \text{MS}_{1-p}) = \frac{1 - p/2}{f(\text{VaR}_{1-p/2})}$ is **bounded** in $z$, whereas
 /// - $\text{IF}(z; \text{ES}_{1-p}) = \text{VaR}_{1-p} - \text{ES}_{1-p} + \frac{z - \text{VaR}_{1-p}}{p}$ grows **linearly** with the outlier $z$.
+#[inline]
 pub fn evaluate_cont_deguest_scandolo_tail_risk_influence_sensitivity<T: Real>(
     spec: &ContDeguestScandoloRobustRiskSpec<T>,
 ) -> ContDeguestScandoloRobustRiskAnalytics<T> {
@@ -4453,6 +4609,7 @@ pub struct AdrianBrunnermeierSystemicCoVarAnalytics<T: Real> {
 /// Evaluates the Adrian & Brunnermeier (2016, *AER* 106(7)) Conditional
 /// Value-at-Risk ($\text{CoVaR}_q^{\text{sys}|i}$) and marginal systemic risk
 /// contribution ($\Delta\text{CoVaR}_q^i$).
+#[inline]
 pub fn evaluate_adrian_brunnermeier_systemic_delta_covar<T: Real>(
     spec: &AdrianBrunnermeierSystemicCoVarSpec<T>,
 ) -> AdrianBrunnermeierSystemicCoVarAnalytics<T> {
@@ -4525,6 +4682,7 @@ pub struct BrownleesEngleSystemicSriskCapitalShortfallAnalytics<T: Real> {
 /// Evaluates the Brownlees & Engle (2017, *RFS* 30(1)) Long-Run Marginal
 /// Expected Shortfall ($\text{LRMES}_{i,t}$) and Conditional Capital Shortfall
 /// ($\text{SRISK}_{i,t} = k D_{i,t} - (1 - k) W_{i,t}(1 - \text{LRMES}_{i,t})$).
+#[inline]
 pub fn evaluate_brownlees_engle_srisk_capital_shortfall<T: Real>(
     spec: &BrownleesEngleSystemicSriskCapitalShortfallSpec<T>,
 ) -> BrownleesEngleSystemicSriskCapitalShortfallAnalytics<T> {
@@ -4598,6 +4756,7 @@ pub struct AcharyaPedersenPhilipponRichardsonSesAnalytics<T: Real> {
 /// Systemic Expected Shortfall (SES) structural formula:
 /// $$\frac{\text{SES}^i}{w_0^i} = z_{\text{req}} L_0^i - 1 + k_{\text{EVT}} (1 - z_{\text{req}}) \text{MES}_{5\%}^i,$$
 /// and the corresponding ex-ante Pigouvian systemic risk charge $\pi_{\text{crisis}} \tau_{\text{ext}} \text{SES}^i$.
+#[inline]
 pub fn evaluate_acharya_pedersen_philippon_richardson_ses<T: Real>(
     spec: &AcharyaPedersenPhilipponRichardsonSesSpec<T>,
 ) -> AcharyaPedersenPhilipponRichardsonSesAnalytics<T> {
@@ -4674,6 +4833,7 @@ pub struct KellyJiangTailRiskFactorAnalytics<T: Real> {
 /// $$\mathbb{P}(R_{i,t+1} < r \mid R_{i,t+1} < u_t) = \left(\frac{r}{u_t}\right)^{-a_i / \lambda_t^{\text{KJ}}}, \qquad \tilde{\lambda}_t^{\text{KJ}} = \lambda_t^{\text{KJ}}\left(1 + \frac{1}{2 K_t}\right)(1 + 0.5|u_t|),$$
 /// and maps asset tail beta $\beta_{i,\text{tail}}$ into the required cross-sectional
 /// tail risk premium $\text{RP}_{i,\text{KJ}} = \beta_{i,\text{tail}} \gamma_{\text{KJ}} \tilde{\lambda}_t^{\text{KJ}} / (1 - 0.25\rho_\lambda)$.
+#[inline]
 pub fn evaluate_kelly_jiang_cross_sectional_tail_risk_factor<T: Real>(
     spec: &KellyJiangTailRiskFactorSpec<T>,
 ) -> KellyJiangTailRiskFactorAnalytics<T> {
@@ -4749,6 +4909,7 @@ pub struct GiglioKellyPruittSystemicDownsideAnalytics<T: Real> {
 /// macroeconomic output while leaving the upper 95th percentile nearly invariant:
 /// $$F_t^{\text{PQR}} = 0.42\,s_{1,t} + 0.35\,s_{2,t} + 0.23\,s_{3,t},$$
 /// $$Q_{0.05}(y_{t+1} \mid F_t^{\text{PQR}}) = \mu_y - \beta_{\text{PQR}} F_t^{\text{PQR}} - 1.64485\,\sigma_y\left(1 + 0.45\,F_t^{\text{PQR}}\right).$$
+#[inline]
 pub fn evaluate_giglio_kelly_pruitt_partial_quantile_macro_downside<T: Real>(
     spec: &GiglioKellyPruittSystemicDownsideSpec<T>,
 ) -> GiglioKellyPruittSystemicDownsideAnalytics<T> {
@@ -4815,6 +4976,7 @@ pub struct EngleManganelliAsymmetricCaviarAnalytics<T: Real> {
 /// CAViaR quantile specification using a smooth $C^\infty$ hyperbolic
 /// decomposition of positive and negative return shocks:
 /// $$q_t(\alpha) = \beta_0 + \beta_1 q_{t-1}(\alpha) + \beta_2 r_{t-1}^+ + \beta_3 r_{t-1}^-, \qquad r^\pm = \frac{\sqrt{r^2 + \epsilon^2} \pm r}{2}.$$
+#[inline]
 pub fn evaluate_engle_manganelli_asymmetric_slope_caviar_quantile<T: Real>(
     spec: &EngleManganelliAsymmetricCaviarSpec<T>,
 ) -> EngleManganelliAsymmetricCaviarAnalytics<T> {
@@ -4884,6 +5046,7 @@ pub struct ArtznerDelbaenKusuokaCoherentRiskAnalytics<T: Real> {
 /// 9(3)) and Kusuoka (2001) coherent risk representation combining multi-level
 /// Expected Shortfall $\sum_k w_k \text{ES}_{\alpha_k}$ with a generalized
 /// scenario-envelope ambiguity uplift and subadditivity diversification benefit.
+#[inline]
 pub fn evaluate_artzner_delbaen_kusuoka_coherent_spectral_scenario_envelope<T: Real>(
     spec: &ArtznerDelbaenKusuokaCoherentRiskSpec<T>,
 ) -> ArtznerDelbaenKusuokaCoherentRiskAnalytics<T> {
@@ -5166,6 +5329,7 @@ pub struct FosterHartOperationalNoBankruptcyRiskinessReport<T: Real> {
 }
 
 /// Evaluates Foster & Hart (2009) operational critical wealth riskiness `E[\ln(1 + g / R(g))] = 0`.
+#[inline]
 pub fn evaluate_foster_hart_operational_no_bankruptcy_riskiness<T: Real>(
     cfg: &FosterHartOperationalNoBankruptcyRiskinessConfig<T>,
 ) -> FosterHartOperationalNoBankruptcyRiskinessReport<T> {
@@ -5268,6 +5432,7 @@ pub struct NatarajanPachamanovaSimAsymmetricVarReport<T: Real> {
 
 /// Evaluates the Natarajan, Pachamanova & Sim (2008) asymmetric robust VaR
 /// bound using partitioned forward and backward directional deviations.
+#[inline]
 pub fn evaluate_natarajan_pachamanova_sim_asymmetric_robust_var<T: Real>(
     cfg: &NatarajanPachamanovaSimAsymmetricVarConfig<T>,
 ) -> NatarajanPachamanovaSimAsymmetricVarReport<T> {
@@ -5875,6 +6040,7 @@ pub struct PflugRomischWassersteinRiskMetrics<S: Real> {
 }
 
 /// Evaluates the Pflug & Römisch (2007) Kantorovich–Wasserstein distributionally robust AVaR.
+#[inline]
 pub fn evaluate_pflug_romisch_wasserstein_robust_risk<S: Real>(
     spec: &PflugRomischWassersteinRiskSpec<S>,
 ) -> PflugRomischWassersteinRiskMetrics<S> {
@@ -5942,6 +6108,7 @@ pub struct KusuokaSpectralRiskMetrics<S: Real> {
 }
 
 /// Evaluates the Kusuoka (2001) law-invariant coherent spectral risk representation.
+#[inline]
 pub fn evaluate_kusuoka_spectral_law_invariant_coherent_risk<S: Real>(
     spec: &KusuokaSpectralRiskSpec<S>,
 ) -> KusuokaSpectralRiskMetrics<S> {
@@ -6004,6 +6171,7 @@ pub struct DowdBlakeCairnsSpectralMetrics<S: Real> {
 }
 
 /// Evaluates the Dowd, Blake & Cairns (2008) exponential spectral risk measure.
+#[inline]
 pub fn evaluate_dowd_blake_cairns_exponential_spectral_risk<S: Real>(
     spec: &DowdBlakeCairnsSpectralSpec<S>,
 ) -> DowdBlakeCairnsSpectralMetrics<S> {
@@ -6084,6 +6252,7 @@ fn kph_winitzki_norm_inv<S: Real>(u: S) -> S {
 
 /// Evaluates the Kou, Peng & Heyde (2013) Median Shortfall external risk
 /// measure and compares its heavy-tail stability against Expected Shortfall.
+#[inline]
 pub fn evaluate_kou_peng_heyde_external_risk_measure<S: Real>(
     spec: &KouPengHeydeMedianShortfallSpec<S>,
 ) -> KouPengHeydeMedianShortfallMetrics<S> {
@@ -6154,6 +6323,7 @@ pub struct ArtznerMultiperiodCoherentRiskMetrics<S> {
 
 /// Evaluates the Artzner et al. (2007) time-consistent multiperiod coherent
 /// risk measure via backward Bellman recursion.
+#[inline]
 pub fn evaluate_artzner_delbaen_eber_heath_ku_multiperiod_coherent_risk<S: Real>(
     spec: &ArtznerMultiperiodCoherentRiskSpec<S>,
 ) -> ArtznerMultiperiodCoherentRiskMetrics<S> {
@@ -6221,6 +6391,7 @@ pub struct RockafellarUryasevZabarankinDeviationMetrics<S: Real> {
 /// Evaluates the Rockafellar, Uryasev & Zabarankin (2006) generalized deviation risk measure
 /// and its induced generalized CAPM beta $\beta_i^{\mathcal{D}}$, which penalizes assets with
 /// asymmetric lower-tail co-movement beyond symmetric covariance.
+#[inline]
 pub fn evaluate_rockafellar_uryasev_zabarankin_generalized_deviation_capm<S: Real>(
     spec: &RockafellarUryasevZabarankinDeviationSpec<S>,
 ) -> RockafellarUryasevZabarankinDeviationMetrics<S> {
@@ -6283,6 +6454,7 @@ pub struct TascheEulerCapitalAllocationMetrics<S: Real> {
 /// Evaluates the Tasche (2002) Euler capital allocation theorem for Expected Shortfall,
 /// proving that $\frac{\partial \text{ES}_\alpha}{\partial w_i} = \mathbb{E}[L_i \mid L \ge \text{VaR}_\alpha(L)]$
 /// is the unique capital allocation rule compatible with RORAC-based portfolio optimization.
+#[inline]
 pub fn evaluate_tasche_euler_expected_shortfall_capital_allocation<S: Real>(
     spec: &TascheEulerCapitalAllocationSpec<S>,
 ) -> TascheEulerCapitalAllocationMetrics<S> {
@@ -6356,6 +6528,7 @@ pub struct GordyJunejaNestedRiskMetrics<S: Real> {
 /// proving that inner repricing noise induces an $O(1/N)$ upward bias in VaR/ES and deriving
 /// the MSE-optimal allocation $N^* \propto \Gamma^{1/3}$, $L^* \propto \Gamma^{2/3}$ that
 /// achieves the canonical $O(\Gamma^{-1/3})$ RMSE convergence rate.
+#[inline]
 pub fn evaluate_gordy_juneja_nested_simulation_portfolio_risk_allocation<S: Real>(
     spec: &GordyJunejaNestedRiskSpec<S>,
 ) -> GordyJunejaNestedRiskMetrics<S> {
@@ -6414,6 +6587,7 @@ pub struct KalkbrenerAxiomaticAllocationReport<S> {
 /// Evaluates the Kalkbrener (2005) axiomatic capital allocation rule (satisfying linearity,
 /// diversification $\Lambda_\rho(X_i, X_P) \le \rho(X_i)$, and continuity) via the Gâteaux
 /// directional derivative of positively homogeneous, subadditive coherent risk measures.
+#[inline]
 pub fn evaluate_kalkbrener_axiomatic_capital_allocation_coherent_risk<S: Real>(
     cfg: &KalkbrenerAxiomaticAllocationConfig<S>,
 ) -> KalkbrenerAxiomaticAllocationReport<S> {
@@ -6482,6 +6656,7 @@ pub struct ChernyWeightedVarAllocationMetrics<S: Real> {
 
 /// Evaluates Cherny's (2006) Weighted VaR (`WVaR`) under concave distortion measures and its
 /// directional-derivative coherent capital allocation.
+#[inline]
 pub fn evaluate_cherny_weighted_var_concave_distortion_capital_allocation<S: Real>(
     spec: &ChernyWeightedVarAllocationSpec<S>,
 ) -> ChernyWeightedVarAllocationMetrics<S> {
@@ -6549,6 +6724,7 @@ pub struct JouiniSchachermayerTouziInfConvolutionMetrics<S: Real> {
 
 /// Evaluates the Jouini, Schachermayer & Touzi (2006) inf-convolution of law-invariant coherent
 /// and entropic spectral risk measures (*Mathematical Finance* 18(2), 269-292).
+#[inline]
 pub fn evaluate_jouini_schachermayer_touzi_law_invariant_inf_convolution_risk<S: Real>(
     spec: &JouiniSchachermayerTouziInfConvolutionSpec<S>,
 ) -> JouiniSchachermayerTouziInfConvolutionMetrics<S> {
@@ -6611,6 +6787,7 @@ pub struct FischerOneSidedMomentRiskAllocationMetrics<S: Real> {
 
 /// Evaluates the Fischer (2003) one-sided $p$-th upper semideviation coherent risk measure and
 /// directional-derivative risk capital allocation (*Insurance: Mathematics and Economics* 32(1), 135-146).
+#[inline]
 pub fn evaluate_fischer_one_sided_moment_coherent_risk_allocation<S: Real>(
     spec: &FischerOneSidedMomentRiskAllocationSpec<S>,
 ) -> FischerOneSidedMomentRiskAllocationMetrics<S> {
@@ -6677,6 +6854,7 @@ pub struct KalkbrenerAxiomaticAllocationMetrics<S: Real = f64> {
     pub return_contribution: S,
     pub diversification_benefit: S,
 }
+#[inline]
 pub fn evaluate_kalkbrener_axiomatic_allocation<S: Real>(
     spec: &KalkbrenerAxiomaticAllocationSpec<S>,
 ) -> KalkbrenerAxiomaticAllocationMetrics<S> {

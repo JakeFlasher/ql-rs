@@ -1209,3 +1209,145 @@ fn announced_call_retires_remaining_units_at_payment() {
     assert_eq!(t.state.units[&(String::from("s"), actor("mainland"))], 0);
     assert_eq!(t.state.retired_units["s"], 2);
 }
+
+fn w16_meeting_fixture() -> AhConnectConfigV14 {
+    let open = BTreeSet::from([
+        AhConnectClockV14::MainlandTrading,
+        AhConnectClockV14::MainlandRegistry,
+        AhConnectClockV14::CnySettlement,
+    ]);
+    let rows = sessions(&[(day(7, 1), open.clone()), (day(7, 2), open)]);
+    let mut opening = state_with_cash(1000, 0);
+    for name in ["mainland", "arb"] {
+        opening.stock.push(AhConnectLotV14 {
+            lot_id: name.into(),
+            line: AhConnectLineV14::MainlandA,
+            route: AhConnectRouteV14::MainlandLocal,
+            registered_holder: actor(name),
+            beneficial_owner: actor(name),
+            shares: 100,
+            registered_at: instant(day(7, 1)),
+            sale_from: instant(day(7, 1)),
+            return_from: instant(day(7, 1)),
+            encumbrance_id: None,
+        });
+    }
+    opening.units.insert(("cb".into(), actor("mainland")), 0);
+    let mut c = base_config(
+        AhConnectCalendarRegimeV14::EnhancedFrom20230424,
+        rows,
+        opening,
+    );
+    c.series.push(AhConnectSeriesV14 {
+        series_id: "cb".into(),
+        issuer_cash_actor: actor("issuer"),
+        issue_end: Date::from_ymd(2023, 1, 1).unwrap(),
+        maturity: Date::from_ymd(2025, 1, 1).unwrap(),
+        revision_rule: AhConnectRevisionRuleV14::PublicDownward,
+        line: AhConnectLineV14::MainlandA,
+        principal_currency: AhConnectCurrencyV14::CnyFen,
+        principal_per_unit: ExactRatio::integer(100),
+        initial_strike_per_share: ExactRatio::integer(50),
+        conversion_from: instant(day(7, 1)),
+        conversion_through: instant(day(7, 2)),
+        notice_clock: AhConnectClockV14::MainlandTrading,
+        registration_clock: AhConnectClockV14::MainlandRegistry,
+        registration_lag: 1,
+        eligible_native_holders: BTreeSet::from([actor("lender")]),
+        opening_units: BTreeMap::from([(actor("lender"), 1)]),
+        permitted_delivery_routes: BTreeSet::from([AhConnectRouteV14::MainlandLocal]),
+        prospectus_source_id: "terms".into(),
+    });
+    c.meetings.push(AhConnectMeetingV14 {
+        meeting_id: "meeting:with:delimiters".into(),
+        series_id: "cb".into(),
+        record_at: instant(day(7, 1)),
+        recusal_at: instant(day(7, 1)),
+        instruction_deadline: instant(day(7, 2)),
+        decision_at: instant(day(7, 2)),
+        effective_at: instant(day(7, 2)),
+        proposed_strike: ExactRatio::integer(40),
+        dated_market_floor: ExactRatio::integer(30),
+        exchange_approval_id: None,
+        threshold: ExactRatio::new(2, 3).unwrap(),
+        threshold_inclusive: true,
+        source_id: "meeting source".into(),
+    });
+    c
+}
+#[test]
+fn w16_ah_final_tally_not_partial_ballot_controls_same_instant_effectiveness() {
+    let c = w16_meeting_fixture();
+    let s = initialize_ah_connect_governance_v14(&c).unwrap();
+    let id = c.meetings[0].meeting_id.clone();
+    let s = advance_ah_connect_governance_v14(
+        &c,
+        &s,
+        &node(&c.sessions[0]),
+        &[(
+            actor("issuer"),
+            AhConnectActionV14::ProposeReset {
+                meeting_id: id.clone(),
+            },
+        )],
+    )
+    .unwrap()
+    .state;
+    assert!(!s.recused.contains(&(id.clone(), actor("mainland"))));
+    for reverse in [false, true] {
+        let mut votes = vec![
+            (
+                actor("mainland"),
+                AhConnectActionV14::VoteReset {
+                    meeting_id: id.clone(),
+                    attends: true,
+                    yes: true,
+                },
+            ),
+            (
+                actor("arb"),
+                AhConnectActionV14::VoteReset {
+                    meeting_id: id.clone(),
+                    attends: true,
+                    yes: false,
+                },
+            ),
+        ];
+        if reverse {
+            votes.reverse();
+        }
+        let t = advance_ah_connect_governance_v14(&c, &s, &node(&c.sessions[1]), &votes).unwrap();
+        assert_eq!(t.state.strikes["cb"], ExactRatio::integer(50));
+    }
+    let t = advance_ah_connect_governance_v14(
+        &c,
+        &s,
+        &node(&c.sessions[1]),
+        &[(
+            actor("mainland"),
+            AhConnectActionV14::VoteReset {
+                meeting_id: id,
+                attends: true,
+                yes: true,
+            },
+        )],
+    )
+    .unwrap();
+    assert_eq!(t.state.strikes["cb"], ExactRatio::integer(40));
+}
+#[test]
+fn w16_ah_invalid_threshold_supply_and_negative_effective_cash_are_rejected() {
+    let mut c = w16_meeting_fixture();
+    c.meetings[0].threshold = ExactRatio::new(1, 10).unwrap();
+    assert!(initialize_ah_connect_governance_v14(&c).is_err());
+    let c = w16_meeting_fixture();
+    let mut s = initialize_ah_connect_governance_v14(&c).unwrap();
+    s.units.insert(("cb".into(), actor("lender")), 100);
+    assert!(solve_ah_connect_governance_game_v14(&c, &s, &[node(&c.sessions[0])]).is_err());
+    let mut s = initialize_ah_connect_governance_v14(&c).unwrap();
+    s.cash
+        .get_mut(&(actor("arb"), AhConnectCurrencyV14::CnyFen))
+        .unwrap()
+        .residual_minor_units = ExactValueV11::new(-1001, 1).unwrap();
+    assert!(advance_ah_connect_governance_v14(&c, &s, &node(&c.sessions[0]), &[]).is_err());
+}

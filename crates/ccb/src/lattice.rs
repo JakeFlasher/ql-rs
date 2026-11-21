@@ -1981,11 +1981,14 @@ fn willow_three_point_row(nodes: &[f64], mean: f64, second_moment: f64) -> Vec<(
                 && p_center >= -1e-12
                 && p_right >= -1e-12
             {
-                let sum = (p_left + p_center + p_right).max(1e-15);
+                let sum = p_left.max(0.0) + p_center.max(0.0) + p_right.max(0.0);
                 best = Some(vec![
-                    (left, (p_left / sum).max(0.0)),
-                    (center, (p_center / sum).max(0.0)),
-                    (right, (p_right / sum).max(0.0)),
+                    (left, p_left.max(0.0) / sum),
+                    (center, p_center.max(0.0) / sum),
+                    (
+                        right,
+                        1.0 - (p_left.max(0.0) / sum + p_center.max(0.0) / sum),
+                    ),
                 ]);
                 break;
             }
@@ -2008,6 +2011,52 @@ fn willow_three_point_row(nodes: &[f64], mean: f64, second_moment: f64) -> Vec<(
         ((mean - left) / (right - left)).clamp(0.0, 1.0)
     };
     vec![(0, 1.0 - weight_right), (count - 1, weight_right)]
+}
+
+/// Checked nonnegative price-space quadrature; infeasible support is never a variance fallback.
+pub fn try_willow_price_moment_row(
+    nodes: &[f64],
+    mean: f64,
+    second: f64,
+) -> Result<Vec<(usize, f64)>, CbPricingError> {
+    if nodes.is_empty()
+        || nodes.iter().any(|x| !x.is_finite() || *x <= 0.0)
+        || nodes.windows(2).any(|w| w[0] > w[1])
+        || !mean.is_finite()
+        || !second.is_finite()
+        || mean <= 0.0
+        || second < mean * mean
+    {
+        return Err(CbPricingError::InvalidInput(
+            "invalid Willow price moments".into(),
+        ));
+    }
+    if second == mean * mean
+        && let Some(i) = nodes
+            .iter()
+            .position(|&v| (v - mean).abs() <= 16.0 * f64::EPSILON * mean)
+    {
+        return Ok(vec![(i, 1.0)]);
+    }
+    if nodes.len() < 3 || nodes.windows(2).any(|w| w[0] == w[1]) {
+        return Err(CbPricingError::InvalidInput(
+            "degenerate Willow variance support".into(),
+        ));
+    }
+    let row = willow_three_point_row(nodes, mean, second);
+    let mass: f64 = row.iter().map(|(_, p)| p).sum();
+    let m: f64 = row.iter().map(|(j, p)| p * nodes[*j]).sum();
+    let v: f64 = row.iter().map(|(j, p)| p * nodes[*j] * nodes[*j]).sum();
+    if row.iter().any(|(_, p)| *p < 0.0)
+        || (mass - 1.0).abs() > 1e-12
+        || (m - mean).abs() > 1e-11 * mean
+        || (v - second).abs() > 1e-11 * second
+    {
+        return Err(CbPricingError::InvalidInput(
+            "insufficient Willow price-moment support".into(),
+        ));
+    }
+    Ok(row)
 }
 
 /// Price a resolved convertible with a fixed-width Ma--Xu--Yuan Willow Tree.
@@ -2119,7 +2168,8 @@ pub fn price_willow_tree_cb(
                 .sum::<f64>();
             // The boundary projection is intentionally allowed to carry a
             // variance truncation; the reported diagnostic covers interior rows.
-            if row_index > 0 && row_index + 1 < nodes.len() {
+            let _ = row_index;
+            {
                 max_transition_moment_error = max_transition_moment_error
                     .max((row_sum - 1.0).abs())
                     .max((row_mean - mean).abs())
@@ -2210,42 +2260,22 @@ pub fn price_willow_tree_cb(
             },
             |k, j, carry, local_sigma| {
                 let dt = times[k + 1] - times[k];
-                if use_smile
-                    || config.jdcev.is_some()
-                    || contract.spec.spec.default_terms.equity_loss != 1.0
-                    || matches!(
-                        contract.spec.spec.default_terms.policy,
-                        DefaultResolutionPolicy::StockSettlement
-                            | DefaultResolutionPolicy::EquityAndBondRecovery
-                    )
-                {
-                    let destinations: Vec<_> =
-                        (0..nodes.len()).map(|i| willow_spot(k + 1, i)).collect();
-                    let spot = if k == 0 {
-                        effective_spot
-                    } else {
-                        willow_spot(k, j)
-                    };
-                    let forward = spot * (carry * dt).exp();
-                    return Ok(willow_three_point_row(
-                        &destinations,
-                        forward,
-                        forward * forward * (local_sigma * local_sigma * dt).exp(),
-                    ));
-                }
-                if k == 0 {
-                    Ok((0..nodes.len())
-                        .map(|i| (i, 1.0 / nodes.len() as f64))
-                        .collect())
+                let raw_spot = |step: usize, node: usize| {
+                    let (mu, vol_time) = spot_params[step];
+                    effective_spot * (mu * times[step] + vol_time * nodes[node]).exp()
+                };
+                let destinations: Vec<_> = (0..nodes.len()).map(|i| raw_spot(k + 1, i)).collect();
+                let spot = if k == 0 {
+                    effective_spot
                 } else {
-                    let rho = (times[k] / times[k + 1]).sqrt();
-                    let mean = rho * nodes[j];
-                    Ok(willow_three_point_row(
-                        &nodes,
-                        mean,
-                        mean * mean + 1.0 - rho * rho,
-                    ))
-                }
+                    raw_spot(k, j)
+                };
+                let forward = spot * (carry * dt).exp();
+                try_willow_price_moment_row(
+                    &destinations,
+                    forward,
+                    forward * forward * (local_sigma * local_sigma * dt).exp(),
+                )
             },
         )?;
         return Ok(WillowTreeCbResult {

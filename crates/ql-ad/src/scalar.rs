@@ -1175,6 +1175,35 @@ pub trait Real:
     + MulAssign
     + DivAssign
 {
+    /// Lift a variable-dimension local second-order jet, contracting all
+    /// gradient, input-curvature, and Hessian terms in a single scale-separated
+    /// wide sum per output derivative lane before rounding to `f64`.
+    /// External implementations retain the ordinary Taylor fallback.
+    fn lift_jet2_fn(
+        inputs: &[Self],
+        value: f64,
+        grad: impl Fn(usize) -> ScaledJetCoeff,
+        hess: impl Fn(usize, usize) -> ScaledJetCoeff,
+    ) -> Self {
+        let delta: Vec<_> = inputs.iter().map(|&x| x - x.val()).collect();
+        let mut out = Self::from_f64(value);
+        for (a, &da) in delta.iter().enumerate() {
+            let ga = grad(a);
+            if !ga.is_zero() {
+                out += da * ga.to_f64();
+            }
+            if Self::needs_second_order() {
+                for (b, &db) in delta.iter().enumerate() {
+                    let hab = hess(a, b);
+                    if !hab.is_zero() {
+                        out += da * db * hab.scale_exp2(-1).to_f64();
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Lift additive local jets without rounding their coefficients before composition.
     /// External implementations retain the ordinary second-order Taylor fallback.
     fn lift_jet2_terms<const M: usize>(
@@ -1238,6 +1267,11 @@ pub trait Real:
         term: &RationalJet2Term<M>,
     ) -> Self {
         Self::lift_jet2_rational_terms(inputs, value, core::slice::from_ref(term))
+    }
+
+    /// Conservative derivative-order demand for local analytic kernels.
+    fn needs_second_order() -> bool {
+        true
     }
 
     fn from_f64(v: f64) -> Self;
@@ -1386,6 +1420,19 @@ fn norm_pdf_f64(x: f64) -> f64 {
 }
 
 impl Real for f64 {
+    #[inline]
+    fn needs_second_order() -> bool {
+        false
+    }
+    #[inline(always)]
+    fn lift_jet2_fn(
+        _inputs: &[Self],
+        value: f64,
+        _grad: impl Fn(usize) -> ScaledJetCoeff,
+        _hess: impl Fn(usize, usize) -> ScaledJetCoeff,
+    ) -> Self {
+        value
+    }
     #[inline(always)]
     fn lift_jet2_terms<const M: usize>(
         _inputs: &[Self; M],

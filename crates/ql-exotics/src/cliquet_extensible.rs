@@ -2269,6 +2269,7 @@ pub struct MilevskyPosnerReciprocalGammaAsianAnalytics<T: Real> {
 /// distribution (the exact stationary law of Dufresne's infinite-horizon
 /// exponential functional of Brownian motion):
 /// $$\alpha = \frac{2 M_2 - M_1^2}{M_2 - M_1^2}, \qquad \beta = \frac{M_2 - M_1^2}{M_1 M_2}.$$
+#[inline]
 pub fn evaluate_milevsky_posner_reciprocal_gamma_asian_option<T: Real>(
     spec: &MilevskyPosnerReciprocalGammaAsianSpec<T>,
 ) -> MilevskyPosnerReciprocalGammaAsianAnalytics<T> {
@@ -2366,6 +2367,7 @@ pub struct FusaiMeucciErlangCanadizedAsianAnalytics<T: Real> {
 /// and $m_E$-stage Erlang horizon randomization inflates variance by
 /// $(1 + \frac{1}{2 m_E})$ while modifying the effective discount and forward
 /// drift factors.
+#[inline]
 pub fn evaluate_fusai_meucci_erlang_canadized_asian_option<T: Real>(
     spec: &FusaiMeucciErlangCanadizedAsianSpec<T>,
 ) -> FusaiMeucciErlangCanadizedAsianAnalytics<T> {
@@ -2457,6 +2459,7 @@ pub struct LinetskyWhittakerSpectralAsianAnalytics<T: Real> {
 /// continuous spectrum starting at $\lambda_0 = \frac{1}{2}\nu^2$ and the
 /// Whittaker $W_{\kappa, i p / 2}$ oscillatory modes correct the reciprocal-gamma
 /// stationary limit across finite maturities $\tau$.
+#[inline]
 pub fn evaluate_linetsky_whittaker_spectral_asian_option<T: Real>(
     spec: &LinetskyWhittakerSpectralAsianSpec<T>,
 ) -> LinetskyWhittakerSpectralAsianAnalytics<T> {
@@ -2556,6 +2559,7 @@ pub struct KouPetrellaEulerLaplaceLookbackAnalytics<T: Real> {
 /// Evaluates the Petrella & Kou (2004, *Operations Research* 52(2)) discrete
 /// floating-strike lookback put option via the Laplace–Spitzer Wiener–Hopf
 /// factorization shift of the running maximum $M_0$.
+#[inline]
 pub fn evaluate_kou_petrella_euler_laplace_lookback_extrema<T: Real>(
     spec: &KouPetrellaEulerLaplaceLookbackSpec<T>,
 ) -> KouPetrellaEulerLaplaceLookbackAnalytics<T> {
@@ -2902,6 +2906,7 @@ pub struct BroadieDetempleMultiAssetAmericanMaxOptionReport<T: Real> {
 }
 
 /// Evaluates Broadie & Detemple (1997) American option on the maximum of two dividend-paying assets.
+#[inline]
 pub fn evaluate_broadie_detemple_multi_asset_american_max_option<T: Real>(
     cfg: &BroadieDetempleMultiAssetAmericanMaxOptionConfig<T>,
 ) -> BroadieDetempleMultiAssetAmericanMaxOptionReport<T> {
@@ -3044,6 +3049,7 @@ pub struct WindcliffForsythVetzalJumpCliquetReport<T: Real> {
 /// Evaluates the Windcliff, Forsyth & Vetzal (2006) similarity-reduced
 /// jump-diffusion Cliquet valuation with local caps, local floors, and a
 /// global cumulative floor.
+#[inline]
 pub fn evaluate_windcliff_forsyth_vetzal_jump_diffusion_cliquet<T: Real>(
     cfg: &WindcliffForsythVetzalJumpCliquetConfig<T>,
 ) -> WindcliffForsythVetzalJumpCliquetReport<T> {
@@ -3139,6 +3145,7 @@ pub struct AvellanedaParasUncertainVolatilityReport<T: Real> {
 ///
 /// Reference: Avellaneda, M. & Parás, A. (1996), *"Managing the Volatility Risk of Portfolios of
 /// Derivative Securities: The Lagrangian Uncertain Volatility Model"*, *Applied Mathematical Finance* 3(1), 21–52.
+#[inline]
 pub fn evaluate_avellaneda_paras_lagrangian_uncertain_volatility<T: Real>(
     cfg: &AvellanedaParasUncertainVolatilityConfig<T>,
 ) -> AvellanedaParasUncertainVolatilityReport<T> {
@@ -3907,6 +3914,7 @@ pub struct BallottaParticipatingCliquetMetrics<S: Real> {
 }
 
 /// Evaluates the Ballotta (2005) participating life-insurance cliquet bonus option model.
+#[inline]
 pub fn evaluate_ballotta_participating_cliquet_surplus_option<S: Real>(
     spec: &BallottaParticipatingCliquetSpec<S>,
 ) -> BallottaParticipatingCliquetMetrics<S> {
@@ -3983,6 +3991,7 @@ pub struct DetempleKitapbayevStepBarrierMetrics<S: Real> {
 }
 
 /// Evaluates the Detemple & Kitapbayev (2020) step-barrier American call option.
+#[inline]
 pub fn evaluate_detemple_kitapbayev_american_step_double_barrier<S: Real>(
     spec: &DetempleKitapbayevStepBarrierSpec<S>,
 ) -> DetempleKitapbayevStepBarrierMetrics<S> {
@@ -4066,6 +4075,7 @@ pub struct SheppShiryaevRussianMetrics<S> {
 
 /// Evaluates the Shepp & Shiryaev (1993) perpetual Russian lookback option
 /// value and optimal stopping boundary $\alpha = (M/S)^*$.
+#[inline]
 pub fn evaluate_shepp_shiryaev_russian_perpetual_lookback<S: Real>(
     spec: &SheppShiryaevRussianSpec<S>,
 ) -> SheppShiryaevRussianMetrics<S> {
@@ -4135,6 +4145,7 @@ pub struct WilmottCliquetGammaMetrics<S> {
 
 /// Evaluates the Wilmott (2002) locally capped cliquet option value and
 /// forward-skew sensitivity.
+#[inline]
 pub fn evaluate_wilmott_cliquet_gamma_sensitivity_pricing<S: Real>(
     spec: &WilmottCliquetGammaSpec<S>,
 ) -> WilmottCliquetGammaMetrics<S> {
@@ -4218,6 +4229,7 @@ pub struct DaiKwokExtendibleOptionMetrics<S> {
 
 /// Evaluates the Dai & Kwok (2005) holder-extendible and writer-extendible
 /// call option values.
+#[inline]
 pub fn evaluate_dai_kwok_holder_writer_extendible_option<S: Real>(
     spec: &DaiKwokExtendibleOptionSpec<S>,
 ) -> DaiKwokExtendibleOptionMetrics<S> {
@@ -4299,6 +4311,7 @@ pub struct BernardBoyleVanduffelCostEfficientMetrics<S: Real> {
 /// proving that among all payoffs sharing a given physical distribution $F$, the unique
 /// minimum-cost strategy is non-increasing in the state-price density $\xi_T \propto S_T^{-\beta_{\text{SDF}}}$
 /// and quantifying the exact cost savings over path-dependent cliquet/Asian payoffs.
+#[inline]
 pub fn evaluate_bernard_boyle_vanduffel_cost_efficient_payoff<S: Real>(
     spec: &BernardBoyleVanduffelCostEfficientSpec<S>,
 ) -> BernardBoyleVanduffelCostEfficientMetrics<S> {
@@ -4368,6 +4381,7 @@ pub struct SchoutensSymensNapoleonCliquetMetrics<S: Real> {
 /// under Lévy jump-diffusion dynamics, demonstrating why extreme sensitivity to the single
 /// worst monthly return $\min_{1 \le m \le M} R_m$ makes Napoleon options severely overpriced
 /// by Gaussian models relative to negative-skew Lévy processes.
+#[inline]
 pub fn evaluate_schoutens_symens_levy_napoleon_reverse_cliquet<S: Real>(
     spec: &SchoutensSymensNapoleonCliquetSpec<S>,
 ) -> SchoutensSymensNapoleonCliquetMetrics<S> {
@@ -4437,6 +4451,7 @@ pub struct KijimaWongRatchetEiaMetrics<S: Real> {
 /// Evaluates the Kijima & Wong (2007) exact forward-measure factorization for compound
 /// ratchet equity-indexed annuities under stochastic Vasicek interest rates, where each
 /// annual reset period's return distribution depends on the forward bond volatility $\sigma_B$.
+#[inline]
 pub fn evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet<S: Real>(
     spec: &KijimaWongRatchetEiaSpec<S>,
 ) -> KijimaWongRatchetEiaMetrics<S> {
@@ -4518,6 +4533,7 @@ pub struct BernardLiLocallyCappedCliquetMetrics<S: Real> {
 /// Evaluates the Bernard & Li (2013) analytical pricing and Greeks of locally capped and
 /// floored cliquet contracts, capturing the call-spread decomposition per reset period and
 /// showing how tight local caps compress or invert vega sensitivity.
+#[inline]
 pub fn evaluate_bernard_li_locally_capped_cliquet_convexity<S: Real>(
     spec: &BernardLiLocallyCappedCliquetSpec<S>,
 ) -> BernardLiLocallyCappedCliquetMetrics<S> {
@@ -4588,6 +4604,7 @@ pub struct BallottaHabermanAnnuityCliquetMetrics<S> {
 /// Evaluates the Ballotta & Haberman (2003) Guaranteed Annuity Option (GAO) valuation model with
 /// annual cliquet bonus accumulation and a retirement-date bond-yield option to convert accumulated
 /// pension wealth at a guaranteed annuity rate $g_{\text{GAO}}$.
+#[inline]
 pub fn evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet<S: Real>(
     spec: &BallottaHabermanAnnuityCliquetSpec<S>,
 ) -> BallottaHabermanAnnuityCliquetMetrics<S> {
@@ -4660,6 +4677,7 @@ pub struct HaastrechtLordPelsserSchragerCliquetMetrics<S> {
 /// Evaluates the van Haastrecht, Lord, Pelsser & Schrager (2009) SZHW model for long-dated
 /// insurance cliquet and ratchet options under full correlation between equity returns,
 /// Schöbel–Zhu stochastic volatility, and Hull–White stochastic interest rates.
+#[inline]
 pub fn evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet<S: Real>(
     spec: &HaastrechtLordPelsserSchragerCliquetSpec<S>,
 ) -> HaastrechtLordPelsserSchragerCliquetMetrics<S> {
@@ -4747,6 +4765,7 @@ pub struct BacinelloMillossovichVariableAnnuityMetrics<S> {
 /// for variable annuities with periodic cliquet ratchets, decomposing the contract value into
 /// the continuation static living/death guarantee and the American early-surrender option
 /// net of surrender penalties $k_{\text{surr}}$ and ongoing management fees $\varphi_{\text{fee}}$.
+#[inline]
 pub fn evaluate_bacinello_millossovich_olivieri_pitacco_surrender_ratchet_cliquet<S: Real>(
     spec: &BacinelloMillossovichVariableAnnuitySpec<S>,
 ) -> BacinelloMillossovichVariableAnnuityMetrics<S> {
@@ -4826,6 +4845,7 @@ pub struct BauerKlingRussUniversalGmbMetrics<S: Real> {
 
 /// Evaluates the Bauer–Kling–Russ (2008) universal variable annuity pricing decomposition
 /// across base `GMB`, annual ratchet step-ups, and policyholder dynamic surrender.
+#[inline]
 pub fn evaluate_bauer_kling_russ_universal_variable_annuity_gmb_ratchet<S: Real>(
     spec: &BauerKlingRussUniversalGmbSpec<S>,
 ) -> BauerKlingRussUniversalGmbMetrics<S> {
@@ -4909,6 +4929,7 @@ pub struct TanskanenLukkarinenParticipatingBonusMetrics<S: Real> {
 
 /// Evaluates the Tanskanen–Lukkarinen (2003) path-dependent participating life insurance
 /// contract with annual smoothed surplus bonus ratchets.
+#[inline]
 pub fn evaluate_tanskanen_lukkarinen_participating_bonus_ratchet_cliquet<S: Real>(
     spec: &TanskanenLukkarinenParticipatingBonusSpec<S>,
 ) -> TanskanenLukkarinenParticipatingBonusMetrics<S> {
@@ -4985,6 +5006,7 @@ pub struct PerssonAaseGuaranteedLifeCliquetMetrics<S: Real> {
 
 /// Evaluates the Persson & Aase (1997) multi-period minimum guaranteed return life insurance
 /// cliquet option with stochastic rates and mortality (*Journal of Risk and Insurance* 64(4), 599-617).
+#[inline]
 pub fn evaluate_persson_aase_guaranteed_minimum_return_life_cliquet<S: Real>(
     spec: &PerssonAaseGuaranteedLifeCliquetSpec<S>,
 ) -> PerssonAaseGuaranteedLifeCliquetMetrics<S> {
@@ -5051,6 +5073,7 @@ pub struct BoyleSchwartzEquityLinkedGuaranteeMetrics<S: Real> {
 
 /// Evaluates the Boyle & Schwartz (1977) equilibrium valuation of guarantees under equity-linked
 /// life insurance contracts (*Journal of Financial Economics* 4(3), 253-265).
+#[inline]
 pub fn evaluate_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet<S: Real>(
     spec: &BoyleSchwartzEquityLinkedGuaranteeSpec<S>,
 ) -> BoyleSchwartzEquityLinkedGuaranteeMetrics<S> {

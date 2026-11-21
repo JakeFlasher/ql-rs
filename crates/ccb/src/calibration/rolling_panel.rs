@@ -432,25 +432,42 @@ fn price(
     features: (bool, bool),
     work: &mut [usize; 2],
 ) -> Result<CbRollingDeliveryPideReport, CbPricingError> {
-    rolling_price(
-        row.contract,
-        &t.market,
-        Some(t.jumps),
-        &t.delivery,
-        row.clauses,
-        t.spreads,
-        row.numerics,
-        &CbRollingDeliveryTangentRequest { parameters: risk },
-        &t.thresholds,
-        row.future_sessions,
-        Some(g),
-        features,
-        match row.instrument {
-            CbRollingPanelInstrument::Bond => None,
-            CbRollingPanelInstrument::Anchor(a) => Some(a),
+    let mut counts = [work[0] as u64, work[1] as u64];
+    let result = with_pide_work(
+        &mut counts,
+        [u64::MAX; 2],
+        u64::MAX,
+        "rolling calibration work",
+        || {
+            if matches!(row.instrument, CbRollingPanelInstrument::Anchor(_)) {
+                crate::pide::charge_pide_work(1, 0)?;
+            }
+            rolling_price(
+                row.contract,
+                &t.market,
+                Some(t.jumps),
+                &t.delivery,
+                row.clauses,
+                t.spreads,
+                row.numerics,
+                &CbRollingDeliveryTangentRequest { parameters: risk },
+                &t.thresholds,
+                row.future_sessions,
+                Some(g),
+                features,
+                match row.instrument {
+                    CbRollingPanelInstrument::Bond => None,
+                    CbRollingPanelInstrument::Anchor(a) => Some(a),
+                },
+                None,
+            )
         },
-        Some(work),
-    )
+    );
+    *work = [
+        usize::try_from(counts[0]).map_err(|_| delivery_fit_error("work overflow"))?,
+        usize::try_from(counts[1]).map_err(|_| delivery_fit_error("work overflow"))?,
+    ];
+    result
 }
 fn native_quote(
     row: &CbRollingDeliveryPanelRow<'_>,

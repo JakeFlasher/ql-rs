@@ -69,7 +69,7 @@ impl std::fmt::Display for FrtbSaError {
 
 impl std::error::Error for FrtbSaError {}
 
-fn psd_symmetric(matrix: &[Vec<f64>], label: &str) -> Result<(), FrtbSaError> {
+pub(crate) fn psd_symmetric(matrix: &[Vec<f64>], label: &str) -> Result<(), FrtbSaError> {
     let n = matrix.len();
     if matrix.iter().any(|row| row.len() != n) {
         return Err(FrtbSaError::InvalidDimension(label.to_owned()));
@@ -118,10 +118,13 @@ fn validate_vec<T: Real>(xs: &[T], label: &str) -> Result<(), FrtbSaError> {
     }
 }
 
-/// Checked FRTB-SA evaluator.  Unlike the legacy compatibility function, no
-/// vector is truncated and no missing correlation entry is silently replaced.
-pub fn try_compute_frtb_sa<T: Real>(s: &FrtbSaSpec<T>) -> Result<FrtbSaReport<T>, FrtbSaError> {
+fn validate_frtb_sa<T: Real>(s: &FrtbSaSpec<T>) -> Result<(), FrtbSaError> {
     for (bi, bucket) in s.buckets.iter().enumerate() {
+        if s.buckets[..bi].iter().any(|other| {
+            other.risk_class == bucket.risk_class && other.bucket_id == bucket.bucket_id
+        }) {
+            return Err(FrtbSaError::InvalidParameter("duplicate bucket key".into()));
+        }
         let n = bucket.delta_sensitivities.len();
         if bucket.delta_risk_weights.len() != n
             || bucket.vega_sensitivities.len() != n
@@ -157,7 +160,14 @@ pub fn try_compute_frtb_sa<T: Real>(s: &FrtbSaSpec<T>) -> Result<FrtbSaReport<T>
         validate_vec(&bucket.curvature_up_pnl, "curvature up PnL")?;
         validate_vec(&bucket.curvature_down_pnl, "curvature down PnL")?;
     }
-    for &(class, left, right, rho) in &s.inter_bucket_corr {
+    for (i, &(class, left, right, rho)) in s.inter_bucket_corr.iter().enumerate() {
+        if s.inter_bucket_corr[..i].iter().any(|&(c, l, r, v)| {
+            c == class && ((l == left && r == right) || (l == right && r == left && v != rho))
+        }) {
+            return Err(FrtbSaError::InvalidCorrelation(
+                "duplicate/conflicting correlation key".into(),
+            ));
+        }
         if !rho.is_finite() || rho.abs() > 1.0 {
             return Err(FrtbSaError::InvalidCorrelation("inter-bucket".to_owned()));
         }
@@ -243,7 +253,17 @@ pub fn try_compute_frtb_sa<T: Real>(s: &FrtbSaSpec<T>) -> Result<FrtbSaReport<T>
     }
     validate_vec(&s.exotic_residual_notionals, "exotic residual notionals")?;
     validate_vec(&s.other_residual_notionals, "other residual notionals")?;
-    let report = compute_frtb_sa(s);
+    Ok(())
+}
+
+/// Checked FRTB-SA evaluator.  Unlike the legacy compatibility function, no
+/// vector is truncated and no missing correlation entry is silently replaced.
+pub fn try_compute_frtb_sa<T: Real>(s: &FrtbSaSpec<T>) -> Result<FrtbSaReport<T>, FrtbSaError> {
+    validate_frtb_sa(s)?;
+    checked_frtb_report(compute_frtb_sa(s))
+}
+
+fn checked_frtb_report<T: Real>(report: FrtbSaReport<T>) -> Result<FrtbSaReport<T>, FrtbSaError> {
     if ![
         report.sbm_low,
         report.sbm_med,
@@ -276,6 +296,7 @@ fn bucket_quad<T: Real>(
     corr: &[Vec<f64>],
     scale: f64,
     ws: &mut Vec<T>,
+    nondiff: &mut bool,
 ) -> (T, T) {
     let n = sens.len().min(weights.len());
     ws.clear();
@@ -300,7 +321,7 @@ fn bucket_quad<T: Real>(
             q += T::from_f64(c) * ws[i] * ws[j];
         }
     }
-    (q.max_val(T::zero()).sqrt(), s_sum)
+    (frtb_norm(q, n > 0, nondiff), s_sum)
 }
 
 fn bucket_curv<T: Real>(
@@ -308,6 +329,7 @@ fn bucket_curv<T: Real>(
     scale: f64,
     c_up: &mut Vec<T>,
     c_dn: &mut Vec<T>,
+    nondiff: &mut bool,
 ) -> (T, T) {
     let n = b
         .curvature_up_pnl
@@ -327,7 +349,7 @@ fn bucket_curv<T: Real>(
         c_up.push(-b.curvature_up_pnl[k] + rw * d);
         c_dn.push(-b.curvature_down_pnl[k] - rw * d);
     }
-    let eval_dir = |cvr: &[T]| -> (T, T) {
+    let mut eval_dir = |cvr: &[T]| -> (T, T) {
         let s_sum = cvr.iter().copied().fold(T::zero(), |a, z| a + z);
         let mut q = T::zero();
         for i in 0..n {
@@ -347,17 +369,18 @@ fn bucket_curv<T: Real>(
                 }
             }
         }
-        (q.max_val(T::zero()).sqrt(), s_sum)
+        (frtb_norm(q, n > 0, nondiff), s_sum)
     };
     let (k_up, s_up) = eval_dir(c_up);
     let (k_dn, s_dn) = eval_dir(c_dn);
+    *nondiff |= k_up.val() == k_dn.val();
     if k_up.val() >= k_dn.val() {
         (k_up, s_up)
     } else {
         (k_dn, s_dn)
     }
 }
-fn sbm_scenario_charge<T: Real>(s: &FrtbSaSpec<T>, scale: f64) -> T {
+fn sbm_scenario_charge<T: Real>(s: &FrtbSaSpec<T>, scale: f64, nondiff: &mut bool) -> T {
     let classes = [
         FrtbRiskClass::Girr,
         FrtbRiskClass::CsrNonSec,
@@ -399,6 +422,7 @@ fn sbm_scenario_charge<T: Real>(s: &FrtbSaSpec<T>, scale: f64) -> T {
                 &b.intra_bucket_corr,
                 scale,
                 &mut ws,
+                nondiff,
             ));
             kv.push(bucket_quad(
                 &b.vega_sensitivities,
@@ -406,8 +430,9 @@ fn sbm_scenario_charge<T: Real>(s: &FrtbSaSpec<T>, scale: f64) -> T {
                 &b.intra_bucket_corr,
                 scale,
                 &mut ws,
+                nondiff,
             ));
-            kc.push(bucket_curv(b, scale, &mut c_up, &mut c_dn));
+            kc.push(bucket_curv(b, scale, &mut c_up, &mut c_dn, nondiff));
         }
         baseline_corr.clear();
         baseline_corr.resize(idx.len() * idx.len(), 0.0);
@@ -458,48 +483,98 @@ fn sbm_scenario_charge<T: Real>(s: &FrtbSaSpec<T>, scale: f64) -> T {
             if !is_curv && q.val() < 0.0 {
                 q = eval_agg(true);
             }
-            total += q.max_val(T::zero()).sqrt();
+            total += frtb_norm(q, !pairs.is_empty(), nondiff);
         }
     }
     total
 }
 
 pub fn compute_frtb_sa<T: Real>(s: &FrtbSaSpec<T>) -> FrtbSaReport<T> {
+    compute_frtb_sa_inner(s, &mut false)
+}
+
+fn frtb_norm<T: Real>(q: T, active: bool, nondiff: &mut bool) -> T {
+    if !q.all_lanes_finite() {
+        return T::from_f64(f64::NAN);
+    }
+    if q.val() <= 0.0 {
+        *nondiff |= active;
+        T::zero()
+    } else {
+        q.sqrt()
+    }
+}
+
+// Error-free two-sum accumulation keeps small JTD/RW contributions until the
+// bucket reduction; fused products below retain cancellation residuals.
+fn compensated_add<T: Real>(sum: &mut T, correction: &mut T, value: T) {
+    let next = *sum + value;
+    let z = next - *sum;
+    *correction += (*sum - (next - z)) + (value - z);
+    *sum = next;
+}
+
+fn compute_frtb_sa_inner<T: Real>(s: &FrtbSaSpec<T>, nondiff: &mut bool) -> FrtbSaReport<T> {
     let sc = [
-        sbm_scenario_charge(s, 0.75),
-        sbm_scenario_charge(s, 1.0),
-        sbm_scenario_charge(s, 1.25),
+        sbm_scenario_charge(s, 0.75, nondiff),
+        sbm_scenario_charge(s, 1.0, nondiff),
+        sbm_scenario_charge(s, 1.25, nondiff),
     ];
     let mut drc = T::zero();
     if !s.drc_obligors.is_empty() {
-        let max_b = s
-            .drc_obligors
-            .iter()
-            .map(|o| o.bucket_id)
-            .max()
-            .unwrap_or(0);
-        for bucket in 0..=max_b {
+        let ids: std::collections::BTreeSet<_> =
+            s.drc_obligors.iter().map(|o| o.bucket_id).collect();
+        for bucket in ids {
             let mut gl = T::zero();
             let mut gs = T::zero();
             let mut wl = T::zero();
             let mut ws = T::zero();
+            let mut errors = [T::zero(); 4];
             for o in s.drc_obligors.iter().filter(|o| o.bucket_id == bucket) {
                 let wm = T::from_f64(o.maturity.clamp(0.25, 1.0));
                 let rw = T::from_f64(o.default_risk_weight);
                 if o.notional.val() >= 0.0 {
                     let jtd = (o.notional * o.lgd + o.mark_to_market_pnl).max_val(T::zero()) * wm;
-                    gl += jtd;
-                    wl += jtd * rw;
+                    compensated_add(&mut gl, &mut errors[0], jtd);
+                    let product = jtd * rw;
+                    compensated_add(&mut wl, &mut errors[2], product);
+                    errors[2] += jtd.mul_add(rw, -product);
                 } else {
                     let jtd =
                         ((-o.notional) * o.lgd - o.mark_to_market_pnl).max_val(T::zero()) * wm;
-                    gs += jtd;
-                    ws += jtd * rw;
+                    compensated_add(&mut gs, &mut errors[1], jtd);
+                    let product = jtd * rw;
+                    compensated_add(&mut ws, &mut errors[3], product);
+                    errors[3] += jtd.mul_add(rw, -product);
                 }
             }
-            if (gl + gs).val() > 0.0 {
-                let hbr = gl / (gl + gs).max_val(T::from_f64(1e-14));
-                drc += (wl - hbr * ws).max_val(T::zero());
+            gl += errors[0];
+            gs += errors[1];
+            wl += errors[2];
+            ws += errors[3];
+            let scale = gl.val().max(gs.val());
+            if scale > 0.0 {
+                let l = gl / scale;
+                let r = gs / scale;
+                // (wl*gl + wl*gs - gl*ws)/(gl+gs); preserve a small equal-RW
+                // residual instead of rounding HBR to one before subtraction.
+                let mut weights = s
+                    .drc_obligors
+                    .iter()
+                    .filter(|o| o.bucket_id == bucket)
+                    .map(|o| o.default_risk_weight);
+                let first = weights.next().unwrap_or(0.0);
+                if weights.all(|rw| rw == first) {
+                    drc += (gl * (l / (l + r))) * first;
+                    continue;
+                }
+                let product = ws * l;
+                let error = (-ws).mul_add(l, product);
+                let difference = wl.mul_add(r, -product) + error;
+                let numerator = wl.mul_add(l, difference);
+                let charge = numerator / (l + r);
+                *nondiff |= charge.val() == 0.0;
+                drc += charge.max_val(T::zero());
             }
         }
     }
@@ -528,7 +603,7 @@ pub fn compute_frtb_sa<T: Real>(s: &FrtbSaSpec<T>) -> FrtbSaReport<T> {
 
 pub fn compute_frtb_ima<T: Real>(s: &FrtbImaSpec<T>) -> FrtbImaReport<T> {
     let k_len = s.position_weights.len();
-    let mults = [1.0, 1.0, 2.0, 2.0, 6.0];
+    let mults: [f64; 5] = [1.0, 1.0, 2.0, 2.0, 6.0];
     let mut h = [T::zero(); 5];
     let mut h_grad = vec![[0.0_f64; 5]; k_len];
     let mut p: Vec<(usize, T)> = Vec::new();
@@ -547,7 +622,7 @@ pub fn compute_frtb_ima<T: Real>(s: &FrtbImaSpec<T>) -> FrtbImaReport<T> {
             (idx, pnl)
         }));
         p.sort_by(|a, b| a.1.val().total_cmp(&b.1.val()));
-        let alpha_m = ((1.0 - s.confidence) * p.len() as f64).max(1e-12);
+        let alpha_m = (1.0 - s.confidence) * p.len() as f64;
         let whole = (alpha_m.floor() as usize).min(p.len());
         let rem = alpha_m - whole as f64;
         let inv_alpha_m = 1.0 / alpha_m;
@@ -559,7 +634,7 @@ pub fn compute_frtb_ima<T: Real>(s: &FrtbImaSpec<T>) -> FrtbImaReport<T> {
                 h_grad[k][i] -= x.val() * inv_alpha_m;
             }
         }
-        if whole < p.len() && rem > 1e-12 {
+        if whole < p.len() && rem > 0.0 {
             let (idx, pnl) = p[whole];
             es_i -= pnl * rem_over_alpha;
             for (k, x) in scen[idx].iter().enumerate().take(k_len) {
@@ -568,12 +643,11 @@ pub fn compute_frtb_ima<T: Real>(s: &FrtbImaSpec<T>) -> FrtbImaReport<T> {
         }
         h[i] = es_i;
     }
-    let mut q = T::zero();
-    for i in 0..5 {
-        q += h[i] * h[i] * T::from_f64(mults[i]);
-    }
-    let liq = q.max_val(T::zero()).sqrt();
-    let denom = liq.val().max(1e-14);
+    let scaled = std::array::from_fn::<_, 5, _>(|i| h[i] * mults[i].sqrt());
+    let liq =
+        crate::sa_cva_v16::norm_v16(&scaled, |i, j| T::from_f64(if i == j { 1.0 } else { 0.0 }))
+            .map_or_else(|_| T::from_f64(f64::NAN), |x| x.0);
+    let denom = if liq.val() == 0.0 { 1.0 } else { liq.val() };
     let mut marginal_es = vec![0.0; k_len];
     let mut euler_component_es = vec![0.0; k_len];
     for k in 0..k_len {
@@ -639,6 +713,8 @@ pub struct BcbsD424OutputFloorAndSmaOpRiskReport<T: Real = f64> {
     pub floored_cet1_ratio: T,
     pub tlac_to_floored_rwa_ratio: T,
 }
+#[inline]
+/// Historical locally smoothed educational convention; the checked sibling uses exact branches.
 pub fn evaluate_bcbs_d424_output_floor_and_sma_op_risk<T: Real>(
     s: &BcbsD424OutputFloorAndSmaOpRiskSpec<T>,
 ) -> BcbsD424OutputFloorAndSmaOpRiskReport<T> {
@@ -688,4 +764,302 @@ pub fn evaluate_bcbs_d424_output_floor_and_sma_op_risk<T: Real>(
             + s.eligible_tlac_senior_debt)
             / floored_den,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrtbSaDiagnosticsV16<T: Real> {
+    pub report: FrtbSaReport<T>,
+    pub non_differentiable: bool,
+}
+
+pub fn try_compute_frtb_sa_v16<T: Real>(
+    s: &FrtbSaSpec<T>,
+) -> Result<FrtbSaDiagnosticsV16<T>, FrtbSaError> {
+    validate_frtb_sa(s)?;
+    let mut non_differentiable = false;
+    let report = checked_frtb_report(compute_frtb_sa_inner(s, &mut non_differentiable))?;
+    Ok(FrtbSaDiagnosticsV16 {
+        report,
+        non_differentiable,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrtbImaDiagnosticsV16<T: Real> {
+    pub report: FrtbImaReport<T>,
+    pub non_differentiable: bool,
+}
+
+/// Empty horizon samples contribute zero ES. Nonempty rows have exactly one
+/// entry per position; a fractional tail tie selects source order and is flagged.
+pub fn try_compute_frtb_ima<T: Real>(
+    s: &FrtbImaSpec<T>,
+) -> Result<FrtbImaDiagnosticsV16<T>, FrtbSaError> {
+    validate_vec(&s.position_weights, "IMA weights")?;
+    validate_vec(&[s.ses_addon], "SES add-on")?;
+    if !s.confidence.is_finite()
+        || s.confidence <= 0.0
+        || s.confidence >= 1.0
+        || s.ses_addon.val() < 0.0
+    {
+        return Err(FrtbSaError::InvalidParameter(
+            "IMA confidence/add-on".into(),
+        ));
+    }
+    let mut nondiff = false;
+    for rows in &s.horizon_scenario_pnls {
+        let mut pnls = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.len() != s.position_weights.len() {
+                return Err(FrtbSaError::InvalidDimension("IMA row".into()));
+            }
+            validate_vec(row, "IMA scenarios")?;
+            let pnl = row
+                .iter()
+                .zip(&s.position_weights)
+                .fold(T::zero(), |a, (&x, &w)| a + x * w);
+            validate_vec(&[pnl], "IMA scenario P&L")?;
+            pnls.push(pnl.val());
+        }
+        pnls.sort_by(f64::total_cmp);
+        let tail = (1.0 - s.confidence) * pnls.len() as f64;
+        if !rows.is_empty() && tail == 0.0 {
+            return Err(FrtbSaError::InvalidParameter(
+                "unrepresentable IMA tail".into(),
+            ));
+        }
+        let i = tail.floor() as usize;
+        if i > 0 && i < pnls.len() && pnls[i - 1] == pnls[i] {
+            nondiff = true;
+        }
+        if tail.fract() > 0.0 && i + 1 < pnls.len() && pnls[i] == pnls[i + 1] {
+            nondiff = true;
+        }
+    }
+    let report = compute_frtb_ima(s);
+    validate_vec(&report.horizon_es, "IMA ES")?;
+    validate_vec(
+        &[report.liquidity_adjusted_es, report.total_ima_capital],
+        "IMA capital",
+    )?;
+    if report
+        .marginal_es
+        .iter()
+        .chain(&report.euler_component_es)
+        .any(|x| !x.is_finite())
+    {
+        return Err(FrtbSaError::NonFiniteInput("IMA allocation".into()));
+    }
+    nondiff |= report.liquidity_adjusted_es.val() == 0.0
+        && s.horizon_scenario_pnls.iter().any(|x| !x.is_empty());
+    Ok(FrtbImaDiagnosticsV16 {
+        report,
+        non_differentiable: nondiff,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BcbsD424DiagnosticsV16<T: Real> {
+    pub report: BcbsD424OutputFloorAndSmaOpRiskReport<T>,
+    pub non_differentiable: bool,
+}
+
+/// Exact output-floor/SMA branches; amounts use the legacy billions convention.
+#[inline]
+pub fn try_evaluate_bcbs_d424_output_floor_and_sma_op_risk<T: Real>(
+    s: &BcbsD424OutputFloorAndSmaOpRiskSpec<T>,
+) -> Result<BcbsD424DiagnosticsV16<T>, FrtbSaError> {
+    let inputs = [
+        s.irb_credit_rwa,
+        s.ima_market_rwa,
+        s.standardized_credit_rwa,
+        s.standardized_market_rwa,
+        s.standardized_cva_rwa,
+        s.output_floor_multiplier,
+        s.interest_lease_dividend_component,
+        s.services_component,
+        s.financial_component,
+        s.average_annual_operational_loss,
+        s.cet1_capital,
+        s.at1_and_tier2_capital,
+        s.eligible_tlac_senior_debt,
+    ];
+    validate_vec(&inputs, "SMA inputs")?;
+    if inputs.iter().any(|x| x.val() < 0.0) || s.output_floor_multiplier.val() > 1.0 {
+        return Err(FrtbSaError::InvalidParameter(
+            "SMA nonnegative inputs/floor".into(),
+        ));
+    }
+    let bi = s.interest_lease_dividend_component + s.services_component + s.financial_component;
+    let bic = bi.min_val(T::one()) * 0.12
+        + (bi - T::one())
+            .max_val(T::zero())
+            .min_val(T::from_f64(29.0))
+            * 0.15
+        + (bi - 30.0).max_val(T::zero()) * 0.18;
+    if bic.val() == 0.0 && s.average_annual_operational_loss.val() > 0.0 {
+        return Err(FrtbSaError::InvalidParameter(
+            "loss with zero business indicator".into(),
+        ));
+    }
+    let mut nondiff = bi.val() == 0.0 || bi.val() == 1.0 || bi.val() == 30.0;
+    let ilm = if bic.val() == 0.0 {
+        T::one()
+    } else {
+        let ratio = s.average_annual_operational_loss * 15.0 / bic;
+        let power = if ratio.val() == 0.0 {
+            nondiff = true;
+            T::zero()
+        } else {
+            ratio.powf(0.8)
+        };
+        (T::from_f64(std::f64::consts::E - 1.0) + power).ln()
+    };
+    let capital = bic * ilm;
+    let op_rwa = capital * 12.5;
+    let unfloored = s.irb_credit_rwa + s.ima_market_rwa + op_rwa;
+    let standardized =
+        s.standardized_credit_rwa + s.standardized_market_rwa + s.standardized_cva_rwa + op_rwa;
+    let floor = standardized * s.output_floor_multiplier;
+    nondiff |= unfloored.val() == floor.val();
+    let floored = unfloored.max_val(floor);
+    if floored.val() <= 0.0 {
+        return Err(FrtbSaError::InvalidParameter(
+            "zero total RWA: ratios undefined".into(),
+        ));
+    }
+    let report = BcbsD424OutputFloorAndSmaOpRiskReport {
+        business_indicator_bi: bi,
+        business_indicator_component_bic: bic,
+        internal_loss_multiplier_ilm: ilm,
+        sma_operational_risk_capital: capital,
+        sma_operational_risk_rwa: op_rwa,
+        unfloored_total_rwa: unfloored,
+        standardized_total_rwa: standardized,
+        floored_total_rwa: floored,
+        output_floor_rwa_add_on: floored - unfloored,
+        floored_cet1_ratio: s.cet1_capital / floored,
+        tlac_to_floored_rwa_ratio: (s.cet1_capital
+            + s.at1_and_tier2_capital
+            + s.eligible_tlac_senior_debt)
+            / floored,
+    };
+    validate_vec(
+        &[
+            bi,
+            bic,
+            ilm,
+            capital,
+            op_rwa,
+            unfloored,
+            standardized,
+            floored,
+            report.output_floor_rwa_add_on,
+            report.floored_cet1_ratio,
+            report.tlac_to_floored_rwa_ratio,
+        ],
+        "SMA output",
+    )?;
+    Ok(BcbsD424DiagnosticsV16 {
+        report,
+        non_differentiable: nondiff,
+    })
+}
+
+/// P&L-based JTD with explicit caller-validated netting eligibility and seniority.
+/// `None` prevents offsets even when obligor IDs coincide.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrtbDrcPositionV16<T: Real> {
+    pub position_id: String,
+    pub obligor_id: String,
+    pub seniority: String,
+    pub eligible_netting_set_id: Option<String>,
+    pub exposure: FrtbDrcObligor<T>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrtbDrcDiagnosticsV16<T: Real> {
+    pub capital: T,
+    pub non_differentiable: bool,
+}
+
+pub fn try_compute_frtb_drc_v16<T: Real>(
+    positions: &[FrtbDrcPositionV16<T>],
+) -> Result<FrtbDrcDiagnosticsV16<T>, FrtbSaError> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut groups = std::collections::BTreeMap::new();
+    let mut nondiff = false;
+    for p in positions {
+        if p.position_id.trim().is_empty()
+            || !ids.insert(&p.position_id)
+            || p.obligor_id.trim().is_empty()
+            || p.seniority.trim().is_empty()
+            || p.eligible_netting_set_id
+                .as_ref()
+                .is_some_and(|x| x.trim().is_empty())
+        {
+            return Err(FrtbSaError::InvalidParameter("DRC identifiers".into()));
+        }
+        let x = p.exposure;
+        validate_vec(&[x.notional, x.mark_to_market_pnl], "JTD inputs")?;
+        if !x.lgd.is_finite()
+            || !(0.0..=1.0).contains(&x.lgd)
+            || !x.maturity.is_finite()
+            || x.maturity < 0.0
+            || !x.default_risk_weight.is_finite()
+            || x.default_risk_weight < 0.0
+        {
+            return Err(FrtbSaError::InvalidParameter("JTD parameters".into()));
+        }
+        let raw = x.notional * x.lgd + x.mark_to_market_pnl;
+        validate_vec(&[raw], "JTD")?;
+        nondiff |= raw.val() == 0.0;
+        let signed = if x.notional.val() >= 0.0 {
+            raw.max_val(T::zero())
+        } else {
+            raw.min_val(T::zero())
+        } * x.maturity.clamp(0.25, 1.0);
+        let key = (
+            &p.obligor_id,
+            &p.seniority,
+            p.eligible_netting_set_id.as_ref(),
+            if p.eligible_netting_set_id.is_none() {
+                Some(&p.position_id)
+            } else {
+                None
+            },
+        );
+        let entry = groups
+            .entry(key)
+            .or_insert((T::zero(), x.bucket_id, x.default_risk_weight));
+        if entry.1 != x.bucket_id || entry.2 != x.default_risk_weight {
+            return Err(FrtbSaError::InvalidParameter(
+                "inconsistent netting metadata".into(),
+            ));
+        }
+        entry.0 += signed;
+    }
+    let mut obligors = Vec::new();
+    for (_, (net, bucket_id, rw)) in groups {
+        nondiff |= net.val() == 0.0;
+        obligors.push(FrtbDrcObligor {
+            bucket_id,
+            notional: net,
+            mark_to_market_pnl: T::zero(),
+            lgd: 1.0,
+            maturity: 1.0,
+            default_risk_weight: rw,
+        });
+    }
+    let report = try_compute_frtb_sa(&FrtbSaSpec {
+        buckets: vec![],
+        inter_bucket_corr: vec![],
+        drc_obligors: obligors,
+        exotic_residual_notionals: vec![],
+        other_residual_notionals: vec![],
+    })?;
+    Ok(FrtbDrcDiagnosticsV16 {
+        capital: report.drc_charge,
+        non_differentiable: nondiff,
+    })
 }

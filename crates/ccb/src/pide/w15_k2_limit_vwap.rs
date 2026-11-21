@@ -214,6 +214,11 @@ fn jet_finite(jet: W15JumpJet) -> bool {
     jet.val.is_finite() && jet.d.iter().all(|lane| lane.is_finite())
 }
 
+#[inline]
+fn jet_is_identically_zero(x: W15JumpJet) -> bool {
+    x.val == 0.0 && x.d == [0.0; 32]
+}
+
 fn jump_bins(model: Option<CcbJumpModel>, nodes: usize) -> Result<Vec<(f64, f64)>, CbPricingError> {
     if nodes == 0 || nodes > 100_001 {
         return Err(invalid("invalid W15 jump quadrature size"));
@@ -1193,13 +1198,18 @@ fn corporate_action_affine(action: &CorporateAction) -> Result<(f64, f64, f64), 
     Ok((a, b, volume))
 }
 
-fn market_zero_rate(market: &ConvertibleMarketSnapshot, t: f64) -> f64 {
-    let t = t.max(1.0 / 365.0);
-    -market.discount_factor(t).ln() / t
+fn market_zero_rate(market: &ConvertibleMarketSnapshot, t: f64) -> Result<f64, CbPricingError> {
+    Ok(market
+        .forward_view(crate::market::CurveExtrapolation::FlatForward)
+        .instantaneous_forward(0.0, t)?)
 }
 
-fn market_borrow_rate(market: &ConvertibleMarketSnapshot, t: f64) -> f64 {
-    market.borrow_rate(t).unwrap_or(0.0)
+fn market_borrow_rate(market: &ConvertibleMarketSnapshot, t: f64) -> Result<f64, CbPricingError> {
+    let borrow = market.average_borrow_rate(0.0, t);
+    if !borrow.is_finite() {
+        return Err(invalid("invalid W15 borrow interval"));
+    }
+    Ok(borrow)
 }
 
 fn volume_rate(regime: usize, params: W15RegimeParams) -> f64 {
@@ -1314,25 +1324,50 @@ impl ValuePair {
     pub fn zero() -> Self {
         Self::cash(W15JumpJet::from_value(0.0))
     }
+
+    fn add_active(self, rhs: Self, active_lanes: usize) -> Self {
+        let mut result = Self {
+            dirty: W15JumpJet::from_value(self.dirty.val + rhs.dirty.val),
+            cash: W15JumpJet::from_value(self.cash.val + rhs.cash.val),
+        };
+        for lane in 0..active_lanes {
+            result.dirty.d[lane] = self.dirty.d[lane] + rhs.dirty.d[lane];
+            result.cash.d[lane] = self.cash.d[lane] + rhs.cash.d[lane];
+        }
+        result
+    }
+
+    fn mul_active(self, rhs: W15JumpJet, active_lanes: usize) -> Self {
+        if !self.dirty.val.is_finite() || !self.cash.val.is_finite() || !rhs.val.is_finite() {
+            return Self {
+                dirty: self.dirty * rhs,
+                cash: self.cash * rhs,
+            };
+        }
+        let mut result = Self {
+            dirty: W15JumpJet::from_value(self.dirty.val * rhs.val),
+            cash: W15JumpJet::from_value(self.cash.val * rhs.val),
+        };
+        for lane in 0..active_lanes {
+            result.dirty.d[lane] =
+                (self.dirty.d[lane] * rhs.val + self.dirty.val * rhs.d[lane]) + 0.0;
+            result.cash.d[lane] = (self.cash.d[lane] * rhs.val + self.cash.val * rhs.d[lane]) + 0.0;
+        }
+        result
+    }
 }
 
 impl Add for ValuePair {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
-        Self {
-            dirty: self.dirty + rhs.dirty,
-            cash: self.cash + rhs.cash,
-        }
+        self.add_active(rhs, 32)
     }
 }
 
 impl Mul<W15JumpJet> for ValuePair {
     type Output = Self;
     fn mul(self, rhs: W15JumpJet) -> Self {
-        Self {
-            dirty: self.dirty * rhs,
-            cash: self.cash * rhs,
-        }
+        self.mul_active(rhs, 32)
     }
 }
 
@@ -1346,6 +1381,13 @@ fn constrain_pair(
     diag.cash_ordering_residual = diag
         .cash_ordering_residual
         .max(ordering_violation(pair.dirty.val, pair.cash.val));
+    if ordering_violation(pair.dirty.val, pair.cash.val)
+        > 128.0 * f64::EPSILON * (1.0 + pair.dirty.val.abs())
+    {
+        return Err(invalid(
+            "W15 cash/equity ordering left the nonnegative domain",
+        ));
+    }
     if pair.dirty.val < 0.0 || pair.cash.val < 0.0 || pair.cash.val > pair.dirty.val {
         diag.clamp_kinks.fill(true);
     } else if pair.dirty.val == 0.0 || pair.cash.val == 0.0 || pair.cash.val == pair.dirty.val {
@@ -1434,7 +1476,8 @@ fn projected_spot(
     } else {
         upper
     };
-    let tick_jump = band.rounding == W15LimitRounding::VenueInnerTick
+    let tick_jump = (spot.val <= lower.val || spot.val >= upper.val)
+        && band.rounding == W15LimitRounding::VenueInnerTick
         && [1.0 - band.down, 1.0 + band.up]
             .iter()
             .any(|m| near_tick(reference.val * m / band.tick_size));
@@ -1547,10 +1590,11 @@ pub fn w15_limit_vwap_step_report(
                     jump_bins: &ctx.prepared.jump_bins,
                     dt,
                     sigma: W15JumpJet::from_value(params.sigma),
-                    rate: W15JumpJet::from_value(market_zero_rate(ctx.market, dt)),
-                    borrow: W15JumpJet::from_value(market_borrow_rate(ctx.market, 0.5 * dt)),
+                    rate: W15JumpJet::from_value(market_zero_rate(ctx.market, dt)?),
+                    borrow: W15JumpJet::from_value(market_borrow_rate(ctx.market, dt)?),
                     jump_intensity: W15JumpJet::from_value(params.jump_intensity),
                 },
+                None,
                 &mut diag,
             )?
         } else {
@@ -1638,8 +1682,7 @@ pub fn w15_limit_vwap_step_report(
         jump_mass_residual: diag.max_mass_residual,
         stock_moment_residual: out.spot.val
             - state.spot.val
-                * ((market_zero_rate(ctx.market, dt) - market_borrow_rate(ctx.market, 0.5 * dt))
-                    * dt)
+                * ((market_zero_rate(ctx.market, dt)? - market_borrow_rate(ctx.market, dt)?) * dt)
                     .exp(),
         accumulator_moment_residual: (out.u20.val - state.u20.val - expected_turnover.val)
             .abs()
@@ -1658,6 +1701,8 @@ struct TensorGrid<'a> {
     strikes: &'a [W15JumpJet],
     na: usize,
     nh: usize,
+    // Pricing seeds only this prefix; public slabs retain all 32 lanes.
+    active_lanes: usize,
 }
 
 impl TensorGrid<'_> {
@@ -1682,8 +1727,12 @@ impl TensorGrid<'_> {
         strike: usize,
     ) -> ValuePair {
         let (lo, hi, p) = jet_bracket(self.spots, spot);
-        values[self.index(state, accumulator, lo, strike)] * (1.0 - p)
-            + values[self.index(state, accumulator, hi, strike)] * p
+        values[self.index(state, accumulator, lo, strike)]
+            .mul_active(1.0 - p, self.active_lanes)
+            .add_active(
+                values[self.index(state, accumulator, hi, strike)].mul_active(p, self.active_lanes),
+                self.active_lanes,
+            )
     }
 
     fn value(
@@ -1695,8 +1744,13 @@ impl TensorGrid<'_> {
         strike: W15JumpJet,
     ) -> ValuePair {
         let (lo, hi, p) = jet_bracket(self.strikes, strike);
-        self.spot_value(values, state, accumulator, spot, lo) * (1.0 - p)
-            + self.spot_value(values, state, accumulator, spot, hi) * p
+        self.spot_value(values, state, accumulator, spot, lo)
+            .mul_active(1.0 - p, self.active_lanes)
+            .add_active(
+                self.spot_value(values, state, accumulator, spot, hi)
+                    .mul_active(p, self.active_lanes),
+                self.active_lanes,
+            )
     }
 }
 
@@ -1751,10 +1805,12 @@ fn pull_accumulators(
                         for k in 0..grid.strikes.len() {
                             out[grid.index(state, a, si, k)] = values
                                 [grid.index(state, base + lo * grid.strides[c.axis], si, k)]
-                                * (1.0 - p)
-                                + values
-                                    [grid.index(state, base + hi * grid.strides[c.axis], si, k)]
-                                    * p;
+                            .mul_active(1.0 - p, grid.active_lanes)
+                            .add_active(
+                                values[grid.index(state, base + hi * grid.strides[c.axis], si, k)]
+                                    .mul_active(p, grid.active_lanes),
+                                grid.active_lanes,
+                            );
                         }
                     }
                 }
@@ -1857,6 +1913,16 @@ pub fn w15_limit_vwap_backward_slab(
     slab: &W15LimitVwapBackwardSlab<'_>,
     diag: &mut W15LimitVwapSlabDiagnostics,
 ) -> Result<(), CbPricingError> {
+    backward_slab(values, slab, diag, None, 32)
+}
+
+fn backward_slab(
+    values: &mut Vec<W15LimitVwapValue>,
+    slab: &W15LimitVwapBackwardSlab<'_>,
+    diag: &mut W15LimitVwapSlabDiagnostics,
+    stock_carry: Option<(W15JumpJet, W15JumpJet)>,
+    active_lanes: usize,
+) -> Result<(), CbPricingError> {
     validate_band(slab.band)?;
     w15_validate_regime_matrix(slab.regime_rows)?;
     validate_jump_bins(slab.jump_bins)?;
@@ -1939,6 +2005,7 @@ pub fn w15_limit_vwap_backward_slab(
         strikes: geometry.strike_nodes,
         na,
         nh: geometry.history_states,
+        active_lanes,
     };
     let rates = if slab.session_close {
         session_volume_rates(slab.regime_params, slab.status)
@@ -1952,8 +2019,20 @@ pub fn w15_limit_vwap_backward_slab(
     );
     constrain_slice(values, diag)?;
     pull_accumulators(values, grid, slab.contributions, slab.date, &rates, diag)?;
-    stock_transport(values, grid, slab, &rows, diag)?;
-    pull_accumulators(values, grid, slab.contributions, slab.date, &rates, diag)
+    stock_transport(values, grid, slab, &rows, diag, stock_carry)?;
+    let source_rates = if slab.session_close && slab.status.is_none_or(is_traded) {
+        std::array::from_fn(|r| volume_rate(r, slab.regime_params[r]))
+    } else {
+        [0.0; 5]
+    };
+    pull_accumulators(
+        values,
+        grid,
+        slab.contributions,
+        slab.date,
+        &source_rates,
+        diag,
+    )
 }
 
 fn session_volume_rates(params: &[W15RegimeParams], status: Option<ObservationStatus>) -> [f64; 5] {
@@ -1967,10 +2046,6 @@ fn session_volume_rates(params: &[W15RegimeParams], status: Option<ObservationSt
         Some(_) => [0.0; 5],
         None => rates,
     }
-}
-
-fn nonzero(jet: W15JumpJet) -> bool {
-    jet.val != 0.0 || jet.d.iter().any(|d| *d != 0.0)
 }
 
 struct SessionLaw<'a> {
@@ -1988,6 +2063,7 @@ fn session_distribution(
     start: W15JumpJet,
     reference: W15JumpJet,
     law: &SessionLaw<'_>,
+    transport_spots: Option<&[W15JumpJet]>,
     diag: &mut W15SolverDiagnostics,
 ) -> Result<Vec<(W15JumpJet, W15JumpJet)>, CbPricingError> {
     let kappa = validate_jump_bins(law.jump_bins)?;
@@ -2008,16 +2084,6 @@ fn session_distribution(
         ((carry.val * h).exp() * poisson_moment - ((law.rate.val - law.borrow.val) * h).exp())
             .abs(),
     );
-    let active_jumps =
-        law.jump_bins.iter().any(|(x, p)| *p > 0.0 && *x != 1.0) && nonzero(law.jump_intensity);
-    if !active_jumps && !nonzero(law.sigma) {
-        let target = start * (carry * law.dt).exp();
-        let projected = projected_spot(target, reference, law.band, &mut diag.interpolation_knot)?;
-        diag.boundary_flux_residual = diag
-            .boundary_flux_residual
-            .max((target.val - projected.val).abs());
-        return Ok(vec![(projected, W15JumpJet::from_value(1.0))]);
-    }
     let [lower, upper] = limit_endpoints(reference, law.band)?;
     let mut nodes = (0..17)
         .map(|i| lower + (upper - lower) * (i as f64 / 16.0))
@@ -2026,6 +2092,35 @@ fn session_distribution(
     nodes.push(start);
     nodes.sort_by(|a, b| a.val.total_cmp(&b.val));
     nodes.dedup_by(|a, b| a.val == b.val);
+    // Knot diagnostics describe the fixed support, including zero-mass paths.
+    // Record them once before seed-invariant sparsification.
+    for spot in &nodes {
+        for z in [shock, W15JumpJet::from_value(0.0), -shock] {
+            projected_spot(
+                *spot * growth * z.exp(),
+                reference,
+                law.band,
+                &mut diag.interpolation_knot,
+            )?;
+        }
+        for (multiplier, _) in law.jump_bins {
+            projected_spot(
+                *spot * *multiplier,
+                reference,
+                law.band,
+                &mut diag.interpolation_knot,
+            )?;
+        }
+        if let Some(spots) = transport_spots {
+            let (lo, hi, w) = jet_bracket(spots, *spot);
+            let leakage = spots[lo] * (1.0 - w) + spots[hi] * w - *spot;
+            if leakage.val != 0.0 {
+                for lane in 0..32 {
+                    diag.interpolation_knot[lane] |= leakage.d[lane] != 0.0;
+                }
+            }
+        }
+    }
     let mut distribution = vec![W15JumpJet::from_value(0.0); nodes.len()];
     scatter(
         &nodes,
@@ -2036,7 +2131,7 @@ fn session_distribution(
     for _ in 0..pieces {
         let mut diffused = vec![W15JumpJet::from_value(0.0); nodes.len()];
         for (spot, mass) in nodes.iter().copied().zip(distribution.iter().copied()) {
-            if !nonzero(mass) {
+            if jet_is_identically_zero(mass) {
                 continue;
             }
             for (p, z) in [
@@ -2053,16 +2148,12 @@ fn session_distribution(
                 scatter(&nodes, &mut diffused, projected, mass * p);
             }
         }
-        if !active_jumps {
-            distribution = diffused;
-            continue;
-        }
         let mut power = diffused;
         distribution = power.iter().map(|p| *p * weights[0]).collect();
         for weight in weights.iter().copied().skip(1) {
             let mut next = vec![W15JumpJet::from_value(0.0); nodes.len()];
             for (spot, mass) in nodes.iter().copied().zip(power.iter().copied()) {
-                if !nonzero(mass) {
+                if jet_is_identically_zero(mass) {
                     continue;
                 }
                 for (multiplier, p) in law.jump_bins {
@@ -2076,6 +2167,10 @@ fn session_distribution(
                 }
             }
             power = next;
+            // Powers still feed boundary-flux diagnostics even at zero intensity.
+            if jet_is_identically_zero(weight) {
+                continue;
+            }
             for (total, p) in distribution.iter_mut().zip(&power) {
                 *total += *p * weight;
             }
@@ -2087,7 +2182,7 @@ fn session_distribution(
     Ok(nodes
         .into_iter()
         .zip(distribution)
-        .filter(|(_, p)| nonzero(*p))
+        .filter(|(_, p)| !jet_is_identically_zero(*p))
         .collect())
 }
 
@@ -2097,27 +2192,54 @@ fn stock_transport(
     slab: &W15LimitVwapBackwardSlab<'_>,
     rows: &[Vec<f64>],
     diag: &mut W15SolverDiagnostics,
+    stock_carry: Option<(W15JumpJet, W15JumpJet)>,
 ) -> Result<(), CbPricingError> {
+    let constant = values.first().is_some_and(|first| {
+        values.iter().all(|v| {
+            v.dirty.val == first.dirty.val
+                && v.dirty.d == first.dirty.d
+                && v.cash.val == first.cash.val
+                && v.cash.d == first.cash.d
+        })
+    });
+    let incoming_knots = diag.interpolation_knot;
     let law = SessionLaw {
         band: slab.band,
         jump_bins: slab.jump_bins,
         dt: slab.stock_dt,
         sigma: slab.sigma,
-        rate: slab.rate,
-        borrow: slab.borrow,
+        rate: stock_carry.map_or(slab.rate, |x| x.0),
+        borrow: stock_carry.map_or(slab.borrow, |x| x.1),
         jump_intensity: slab.jump_intensity,
     };
     let survival = (-slab.hazard * slab.dt).exp();
     let discount = (-(slab.rate + slab.oas) * slab.dt).exp();
-    let default_cash = ValuePair::cash(slab.recovery * (1.0 - survival));
+    let kill = slab.rate + slab.oas + slab.hazard;
+    let annuity = if (kill.val * slab.dt).abs() < 0.01 {
+        let mut sum = W15JumpJet::from_value(1.0);
+        let mut term = sum;
+        for n in 1..=12 {
+            term = term * (-kill * slab.dt) / (n + 1) as f64;
+            sum += term;
+        }
+        sum * slab.dt
+    } else {
+        (1.0 - (-kill * slab.dt).exp()) / kill
+    };
+    let default_cash = ValuePair::cash(slab.recovery * slab.hazard * annuity);
     let mut out = vec![ValuePair::zero(); values.len()];
     for (si, spot) in grid.spots.iter().copied().enumerate() {
         let [lower, upper] = limit_endpoints(spot, slab.band)?;
         if slab.session_close && rows.iter().any(|row| row[..3].iter().any(|p| *p > 0.0)) {
-            projected_spot(spot, spot, slab.band, &mut diag.interpolation_knot)?;
+            if rows.iter().any(|r| r[1] > 0.0) {
+                projected_spot(upper, spot, slab.band, &mut diag.interpolation_knot)?;
+            }
+            if rows.iter().any(|r| r[2] > 0.0) {
+                projected_spot(lower, spot, slab.band, &mut diag.interpolation_knot)?;
+            }
         }
         let open = if slab.session_close && rows.iter().any(|row| row[0] > 0.0) {
-            session_distribution(spot, spot, &law, diag)?
+            session_distribution(spot, spot, &law, Some(grid.spots), diag)?
         } else {
             vec![(spot, W15JumpJet::from_value(1.0))]
         };
@@ -2138,14 +2260,28 @@ fn stock_transport(
         // value/cash/accumulator/strike cell separately.
         let kernels = destinations
             .iter()
-            .map(|moves| {
+            .enumerate()
+            .map(|(dest, moves)| {
                 let mut mass = vec![W15JumpJet::from_value(0.0); grid.spots.len()];
                 for (target, p) in moves {
+                    let (lo, hi, w) = jet_bracket(grid.spots, *target);
+                    let realized = grid.spots[lo] * (1.0 - w) + grid.spots[hi] * w;
+                    let leakage = realized - *target;
+                    if rows.iter().any(|r| r[dest] > 0.0) {
+                        diag.max_stock_moment_residual = diag
+                            .max_stock_moment_residual
+                            .max((leakage.val * p.val).abs());
+                    }
+                    if leakage.val != 0.0 && rows.iter().any(|r| r[dest] > 0.0) {
+                        for lane in 0..32 {
+                            diag.interpolation_knot[lane] |= leakage.d[lane] != 0.0;
+                        }
+                    }
                     scatter(grid.spots, &mut mass, *target, *p);
                 }
                 mass.into_iter()
                     .enumerate()
-                    .filter(|(_, p)| nonzero(*p))
+                    .filter(|(_, m)| !jet_is_identically_zero(*m))
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
@@ -2161,20 +2297,29 @@ fn stock_transport(
                             row.iter().copied().enumerate().filter(|(_, p)| *p > 0.0)
                         {
                             for (target, mass) in &kernels[dest] {
-                                result = result
-                                    + values[grid.index(dest * grid.nh + h, a, *target, k)]
-                                        * (*mass * probability);
+                                result = result.add_active(
+                                    values[grid.index(dest * grid.nh + h, a, *target, k)]
+                                        .mul_active(*mass * probability, grid.active_lanes),
+                                    grid.active_lanes,
+                                );
                             }
                         }
-                        out[grid.index(regime * grid.nh + h, a, si, k)] =
-                            (result * survival + default_cash) * discount;
-                        diag.transport_work = diag.transport_work.saturating_add(1);
+                        out[grid.index(regime * grid.nh + h, a, si, k)] = result
+                            .mul_active(survival * discount, grid.active_lanes)
+                            .add_active(default_cash, grid.active_lanes);
+                        diag.transport_work = diag
+                            .transport_work
+                            .checked_add(1)
+                            .ok_or_else(|| invalid("W15 work counter overflow"))?;
                     }
                 }
             }
         }
     }
     *values = out;
+    if constant {
+        diag.interpolation_knot = incoming_knots;
+    }
     diag.peak_active_cells = diag.peak_active_cells.max(values.len());
     constrain_slice(values, diag)
 }
@@ -2211,7 +2356,7 @@ struct ResetFixingInputs<'a> {
     fixing: &'a CbVwapRollingResetFixing<'a>,
     problem: &'a CbVwapRollingResetProblem<'a>,
     current: W15JumpJet,
-    u20: W15JumpJet,
+    u19: W15JumpJet,
     q20: W15JumpJet,
     u1: W15JumpJet,
     q1: W15JumpJet,
@@ -2226,7 +2371,7 @@ fn reset_strike_jet(
     if inputs.q20.val <= 0.0 || inputs.q1.val <= 0.0 {
         return Err(invalid("W15 reset requires positive Q20 and Q1"));
     }
-    let v20 = (inputs.u20 + inputs.u1) / inputs.q20;
+    let v20 = (inputs.u19 + inputs.u1) / inputs.q20;
     let v1 = inputs.u1 / inputs.q1;
     let mut floor = v20.max_val(v1);
     floor = floor.max_val(inputs.contractual).max_val(inputs.audited);
@@ -2238,7 +2383,12 @@ fn reset_strike_jet(
                 (candidate.val - floor.val).abs() <= 64.0 * f64::EPSILON * (1.0 + floor.val.abs())
             })
             .count();
-        if close > 1 && candidates.iter().any(|candidate| candidate.d[lane] != 0.0) {
+        if close > 1
+            && candidates.iter().any(|candidate| {
+                (candidate.val - floor.val).abs() <= 64.0 * f64::EPSILON * (1.0 + floor.val.abs())
+                    && candidate.d[lane] != floor.d[lane]
+            })
+        {
             *tie = true;
         }
     }
@@ -2255,9 +2405,11 @@ fn reset_strike_jet(
         CbVwapRollingResetCandidate::FractionOfCurrent { .. } => inputs.current * inputs.fraction,
     };
     let lower_jet = W15JumpJet::from_value(reset.lower_bound.max(reset.effective_floor()).max(0.0))
-        .max_val(inputs.current * reset.floor_ratio.unwrap_or(0.0))
-        .max_val(inputs.contractual)
-        .max_val(inputs.audited);
+        .max_val(W15JumpJet::from_value(
+            inputs.problem.contract.spec.spec.conversion.initial_price
+                * reset.floor_ratio.unwrap_or(0.0),
+        ))
+        .max_val(floor);
     let lower = lower_jet.val;
     if lower > inputs.current.val {
         return Ok(inputs.current);
@@ -2267,7 +2419,7 @@ fn reset_strike_jet(
         .unwrap_or(inputs.current.val)
         .min(inputs.current.val);
     if raw_upper + 1.0e-12 * (1.0 + raw_upper.abs().max(lower.abs())) < lower {
-        return Err(invalid("W15 reset floor exceeds contractual cap"));
+        return Ok(inputs.current);
     }
     let upper_jet = if raw_upper <= lower {
         lower_jet
@@ -2320,23 +2472,10 @@ fn status_for_parameter(
     obstacle_tie: bool,
     reset_tie: bool,
 ) -> DeliveryDerivativeStatus {
-    let spot_or_strike = matches!(
-        parameter,
-        CbVwapRollingResetRiskParameter::Rolling(CbRollingDeliveryRiskParameter::Spot)
-            | CbVwapRollingResetRiskParameter::InitialConversionPrice
-    );
-    let floor_or_reset = matches!(
-        parameter,
-        CbVwapRollingResetRiskParameter::ContractualPriceFloor { .. }
-            | CbVwapRollingResetRiskParameter::AuditedBps { .. }
-            | CbVwapRollingResetRiskParameter::CandidateFraction { .. }
-            | CbVwapRollingResetRiskParameter::ApprovalProbability { .. }
-    );
-    if obstacle_tie && spot_or_strike {
+    let _ = parameter;
+    if obstacle_tie {
         DeliveryDerivativeStatus::ExerciseTie
-    } else if ((delivery_knot || initial_spot_knot) && spot_or_strike)
-        || (reset_tie && floor_or_reset)
-    {
+    } else if delivery_knot || initial_spot_knot || reset_tie {
         DeliveryDerivativeStatus::InterpolationKnot
     } else {
         DeliveryDerivativeStatus::SmoothBranch
@@ -2525,15 +2664,7 @@ fn strike_layers(maps: &ContractMaps<'_>) -> Result<Vec<W15JumpJet>, CbPricingEr
             ));
         }
     }
-    Ok(layers
-        .into_iter()
-        .map(|k| {
-            scalar_seed(k, maps.request, |p| {
-                (k - initial).abs() < 1e-12
-                    && p == CbVwapRollingResetRiskParameter::InitialConversionPrice
-            })
-        })
-        .collect())
+    Ok(layers.into_iter().map(W15JumpJet::from_value).collect())
 }
 
 fn apply_corporate_action_lattice(
@@ -2626,7 +2757,7 @@ fn apply_fixing(
                     fixing,
                     problem: maps.problem,
                     current: strike,
-                    u20: W15JumpJet::from_value(grid.coordinate(a, 4 * fi)) + data.historical[0]
+                    u19: W15JumpJet::from_value(grid.coordinate(a, 4 * fi)) + data.historical[0]
                         - data.historical[0].val,
                     q20,
                     u1: W15JumpJet::from_value(grid.coordinate(a, 4 * fi + 1)) + data.historical[1]
@@ -2648,14 +2779,38 @@ fn apply_fixing(
                 }
                 for (si, spot) in grid.spots.iter().copied().enumerate() {
                     let index = grid.index(state, a, si, k);
-                    out[index] = grid.value(values, state, a, spot, next_strike) * approval
-                        + values[index] * (1.0 - approval);
+                    out[index] = grid
+                        .value(values, state, a, spot, next_strike)
+                        .mul_active(approval, grid.active_lanes)
+                        .add_active(
+                            values[index].mul_active(1.0 - approval, grid.active_lanes),
+                            grid.active_lanes,
+                        );
                 }
             }
         }
     }
     *values = out;
     constrain_slice(values, diag)
+}
+
+fn select_obstacle(
+    a: ValuePair,
+    b: ValuePair,
+    maximum: bool,
+    diag: &mut W15SolverDiagnostics,
+) -> ValuePair {
+    if a.dirty.val == b.dirty.val {
+        for lane in 0..32 {
+            diag.obstacle_ties[lane] |=
+                a.dirty.d[lane] != b.dirty.d[lane] || a.cash.d[lane] != b.cash.d[lane];
+        }
+    }
+    if (maximum && b.dirty.val > a.dirty.val) || (!maximum && b.dirty.val < a.dirty.val) {
+        b
+    } else {
+        a
+    }
 }
 
 fn apply_exercise_obstacles(
@@ -2665,17 +2820,17 @@ fn apply_exercise_obstacles(
     date: Date,
     diag: &mut W15SolverDiagnostics,
 ) -> Result<(), CbPricingError> {
-    let spec = &maps.problem.contract.spec.spec;
-    let accrued = crate::cashflows::exercise_accrued_amount(
-        &maps.problem.contract.coupons,
-        date,
-        spec.face_per_unit,
-    );
-    let calls = spec
-        .issuer_calls
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| {
+    let contract = maps.problem.contract;
+    let spec = &contract.spec.spec;
+    let accrued =
+        crate::cashflows::exercise_accrued_amount(&contract.coupons, date, spec.face_per_unit);
+    let eligible = contract.conversion_is_available(date);
+    // The enclosing corporate-action pullback applies remaining-principal scaling once.
+    let principal = contract.state.outstanding_principal;
+    let multiplier = contract.state.conversion_ratio_multiplier();
+    for state in 0..5 * grid.nh {
+        let history = state % grid.nh;
+        let call = spec.issuer_calls.iter().enumerate().find(|(i, c)| {
             date >= c.start_date
                 && date <= c.end_date
                 && c.hard_protection_until.is_none_or(|end| date > end)
@@ -2683,48 +2838,77 @@ fn apply_exercise_obstacles(
                     .call_waivers
                     .iter()
                     .any(|w| date >= w.start_date && date <= w.end_date)
-        })
-        .map(|(i, c)| {
-            (
-                ClauseOwner::Call(i),
-                c.price + if c.clean_price { accrued } else { 0.0 },
-                true,
-            )
+                && maps
+                    .prepared
+                    .history
+                    .enabled(history, ClauseOwner::Call(*i))
         });
-    let puts = spec
-        .holder_puts
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| date >= p.start_date && date <= p.end_date)
-        .map(|(i, p)| {
-            (
-                ClauseOwner::Put(i),
-                p.price + if p.clean_price { accrued } else { 0.0 },
-                false,
-            )
+        let put = spec.holder_puts.iter().enumerate().find(|(i, p)| {
+            date >= p.start_date
+                && date <= p.end_date
+                && maps.prepared.history.enabled(history, ClauseOwner::Put(*i))
         });
-    for (owner, amount, is_call) in calls.chain(puts) {
-        for state in 0..5 * grid.nh {
-            if !maps.prepared.history.enabled(state % grid.nh, owner) {
-                continue;
-            }
-            for a in 0..grid.na {
-                for si in 0..grid.spots.len() {
-                    for k in 0..grid.strikes.len() {
-                        let pair = &mut values[grid.index(state, a, si, k)];
-                        if (pair.dirty.val - amount).abs()
-                            <= 64.0 * f64::EPSILON * (1.0 + amount.abs())
-                        {
-                            for lane in 0..32 {
-                                diag.obstacle_ties[lane] |= pair.dirty.d[lane] != 0.0;
+        for a in 0..grid.na {
+            for (si, spot) in grid.spots.iter().copied().enumerate() {
+                for (k, strike) in grid.strikes.iter().copied().enumerate() {
+                    let index = grid.index(state, a, si, k);
+                    let mut v = values[index];
+                    let shares = W15JumpJet::from_value(principal * multiplier) / strike;
+                    let whole = shares.val.floor();
+                    let fraction = if spec.conversion.fractional_cash_in_lieu {
+                        (shares - whole) * strike
+                    } else {
+                        W15JumpJet::from_value(0.0)
+                    };
+                    let interest = if spec.conversion.accrued_interest
+                        || spec.conversion_settlement.accrued_interest_on_conversion
+                    {
+                        accrued
+                    } else {
+                        0.0
+                    };
+                    let conversion = ValuePair {
+                        dirty: spot * whole + fraction + interest,
+                        cash: fraction + interest,
+                    };
+                    let priority = contract
+                        .event_book
+                        .conflict_policy
+                        .priority
+                        .iter()
+                        .find(|p| match p {
+                            crate::events::ExerciseConflictPriority::IssuerCall => call.is_some(),
+                            crate::events::ExerciseConflictPriority::HolderPut => put.is_some(),
+                            _ => false,
+                        });
+                    match priority {
+                        Some(crate::events::ExerciseConflictPriority::IssuerCall) => {
+                            let c = call.expect("active call").1;
+                            let mut ceiling = ValuePair::cash(W15JumpJet::from_value(
+                                c.price + if c.clean_price { accrued } else { 0.0 },
+                            ));
+                            if eligible {
+                                ceiling = select_obstacle(ceiling, conversion, true, diag);
                             }
+                            v = select_obstacle(v, ceiling, false, diag);
                         }
-                        if (is_call && pair.dirty.val > amount)
-                            || (!is_call && pair.dirty.val < amount)
-                        {
-                            *pair = ValuePair::cash(W15JumpJet::from_value(amount));
+                        Some(crate::events::ExerciseConflictPriority::HolderPut) => {
+                            let p = put.expect("active put").1;
+                            v = select_obstacle(
+                                v,
+                                ValuePair::cash(W15JumpJet::from_value(
+                                    p.price + if p.clean_price { accrued } else { 0.0 },
+                                )),
+                                true,
+                                diag,
+                            );
                         }
+                        _ => {}
                     }
+                    if eligible {
+                        v = select_obstacle(v, conversion, true, diag);
+                    }
+                    values[index] = v;
                 }
             }
         }
@@ -2777,6 +2961,65 @@ pub fn price_w15_limit_vwap_with_diagnostics(
             .any(|(i, p)| request.parameters[..i].contains(p))
     {
         return Err(invalid("invalid W15 tangent request"));
+    }
+    for parameter in request.parameters {
+        match *parameter {
+            CbVwapRollingResetRiskParameter::Rolling(
+                CbRollingDeliveryRiskParameter::OwnerThresholdMultiplier(i),
+            ) if i >= prepared.history.owners.len() => return Err(invalid("W15 owner selector")),
+            CbVwapRollingResetRiskParameter::AuditedBps { fixing }
+            | CbVwapRollingResetRiskParameter::ContractualPriceFloor { fixing }
+            | CbVwapRollingResetRiskParameter::CandidateFraction { fixing }
+            | CbVwapRollingResetRiskParameter::ApprovalProbability { fixing }
+                if fixing >= problem.fixings.len() =>
+            {
+                return Err(invalid("W15 fixing selector"));
+            }
+            CbVwapRollingResetRiskParameter::RealizedTurnover { fixing, session }
+            | CbVwapRollingResetRiskParameter::RealizedVolume { fixing, session }
+            | CbVwapRollingResetRiskParameter::FutureVolumeScale { fixing, session }
+                if problem
+                    .fixings
+                    .get(fixing)
+                    .is_none_or(|f| session >= f.sessions.len()) =>
+            {
+                return Err(invalid("W15 session selector"));
+            }
+            CbVwapRollingResetRiskParameter::Rolling(CbRollingDeliveryRiskParameter::Market(
+                JumpRiskParameter::MertonMean
+                | JumpRiskParameter::MertonStdDev
+                | JumpRiskParameter::KouUpProbability
+                | JumpRiskParameter::KouUpDecay
+                | JumpRiskParameter::KouDownDecay
+                | JumpRiskParameter::DiscountPillar(_)
+                | JumpRiskParameter::HazardPillar(_),
+            )) => {
+                return Err(CbPricingError::UnsupportedClause(
+                    "W15 scalar slab has no shape/pillar tangent; use a dated joint law".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if problem.contract.spec.spec.conversion.settlement_lag_days != 0
+        || problem
+            .contract
+            .spec
+            .spec
+            .conversion_settlement
+            .settlement_lag_days
+            != 0
+        || problem
+            .contract
+            .spec
+            .spec
+            .issuer_calls
+            .iter()
+            .any(|c| c.notice_days != 0)
+    {
+        return Err(CbPricingError::UnsupportedClause(
+            "W15 scalar obstacle does not resolve pending/notice claims".into(),
+        ));
     }
     validate_band(prepared.band)?;
     validate_fixings(problem, prepared.band)?;
@@ -2831,7 +3074,7 @@ pub fn price_w15_limit_vwap_with_diagnostics(
     let spots = prepared
         .spot_nodes
         .iter()
-        .map(|s| spot0 * (*s / problem.market.spot))
+        .map(|s| W15JumpJet::from_value(*s))
         .collect::<Vec<_>>();
     let mut axes = prepared
         .fixing_axes
@@ -2875,6 +3118,7 @@ pub fn price_w15_limit_vwap_with_diagnostics(
         strikes: &strikes,
         na,
         nh: prepared.legal_history_states,
+        active_lanes: request.parameters.len(),
     };
     let mut diag = W15SolverDiagnostics {
         peak_active_cells: grid.cells(),
@@ -2895,24 +3139,23 @@ pub fn price_w15_limit_vwap_with_diagnostics(
         JumpRiskParameter::FlatVolatility,
     );
     let rate = market_seed(
-        market_zero_rate(problem.market, 1.0),
+        market_zero_rate(problem.market, 0.0)?,
         JumpRiskParameter::ParallelRate,
     );
     let borrow = scalar_seed(
-        market_borrow_rate(problem.market, 0.5),
+        market_borrow_rate(problem.market, 0.0)?,
         request.parameters,
         |p| {
             matches!(
                 p,
-                CbVwapRollingResetRiskParameter::Rolling(
-                    CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::ParallelBorrow)
-                        | CbRollingDeliveryRiskParameter::PendingBorrow
-                )
+                CbVwapRollingResetRiskParameter::Rolling(CbRollingDeliveryRiskParameter::Market(
+                    JumpRiskParameter::ParallelBorrow
+                ))
             )
         },
     );
     let hazard = market_seed(
-        problem.market.hazard_rate(0.5),
+        problem.market.hazard_rate(0.0),
         JumpRiskParameter::ParallelHazard,
     );
     let oas = scalar_seed(problem.spreads.liquidity_oas, request.parameters, |p| {
@@ -2932,10 +3175,9 @@ pub fn price_w15_limit_vwap_with_diagnostics(
         |p| {
             matches!(
                 p,
-                CbVwapRollingResetRiskParameter::Rolling(
-                    CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::Recovery)
-                        | CbRollingDeliveryRiskParameter::PendingRecovery
-                )
+                CbVwapRollingResetRiskParameter::Rolling(CbRollingDeliveryRiskParameter::Market(
+                    JumpRiskParameter::Recovery
+                ))
             )
         },
     ) * principal;
@@ -3018,14 +3260,26 @@ pub fn price_w15_limit_vwap_with_diagnostics(
             } else {
                 W15JumpJet::from_value(0.0)
             };
-            let conversion = spot * whole + remainder + accrued;
-            let bond_cash = W15JumpJet::from_value(terminal_cash + accrued);
+            let interest = if problem.contract.spec.spec.conversion.accrued_interest
+                || problem
+                    .contract
+                    .spec
+                    .spec
+                    .conversion_settlement
+                    .accrued_interest_on_conversion
+            {
+                accrued
+            } else {
+                0.0
+            };
+            let conversion = spot * whole + remainder + interest;
+            let bond_cash = W15JumpJet::from_value(terminal_cash);
             let pair = if problem.contract.conversion_is_available(maturity)
                 && conversion.val > bond_cash.val
             {
                 ValuePair {
                     dirty: conversion,
-                    cash: remainder + accrued,
+                    cash: remainder + interest,
                 }
             } else {
                 ValuePair::cash(bond_cash)
@@ -3187,7 +3441,27 @@ pub fn price_w15_limit_vwap_with_diagnostics(
         } else {
             0.0
         };
-        w15_limit_vwap_backward_slab(
+        let t0 = (left - as_of) as f64 / 365.0;
+        let t1 = (right - as_of) as f64 / 365.0;
+        let slab_rate = problem
+            .market
+            .forward_view(crate::market::CurveExtrapolation::FlatForward)
+            .instantaneous_forward(t0, t1)?;
+        let slab_borrow = problem.market.average_borrow_rate(t0, t1);
+        let slab_hazard = problem.market.average_hazard_rate(t0, t1);
+        if !slab_borrow.is_finite() || !slab_hazard.is_finite() {
+            return Err(invalid("invalid dated W15 borrow/hazard interval"));
+        }
+        let stock_left = (t1 - stock_dt).max(0.0);
+        let stock_rate = problem
+            .market
+            .forward_view(crate::market::CurveExtrapolation::FlatForward)
+            .instantaneous_forward(stock_left, t1)?;
+        let stock_borrow = problem.market.average_borrow_rate(stock_left, t1);
+        if !stock_borrow.is_finite() {
+            return Err(invalid("invalid previous-close borrow interval"));
+        }
+        backward_slab(
             &mut values,
             &W15LimitVwapBackwardSlab {
                 grid: W15LimitVwapSlabGrid {
@@ -3207,14 +3481,34 @@ pub fn price_w15_limit_vwap_with_diagnostics(
                 dt: (right - left) as f64 / 365.0,
                 stock_dt,
                 sigma,
-                rate,
-                borrow,
-                hazard,
+                rate: W15JumpJet {
+                    val: slab_rate,
+                    ..rate
+                },
+                borrow: W15JumpJet {
+                    val: slab_borrow,
+                    ..borrow
+                },
+                hazard: W15JumpJet {
+                    val: slab_hazard,
+                    ..hazard
+                },
                 oas,
                 jump_intensity,
                 recovery,
             },
             &mut diag,
+            Some((
+                W15JumpJet {
+                    val: stock_rate,
+                    ..rate
+                },
+                W15JumpJet {
+                    val: stock_borrow,
+                    ..borrow
+                },
+            )),
+            grid.active_lanes,
         )?;
         for action in actions
             .into_iter()
@@ -3261,8 +3555,11 @@ pub fn price_w15_limit_vwap_with_diagnostics(
             } else {
                 status_for_parameter(
                     parameter,
-                    initial_spot_knot,
-                    delivery_knot || diag.interpolation_knot[lane],
+                    initial_spot_knot && spot0.d[lane] != 0.0,
+                    delivery_knot
+                        && initial_strike.d[lane] != 0.0
+                        && value0.dirty.val > value0.cash.val
+                        || diag.interpolation_knot[lane],
                     false,
                     false,
                 )

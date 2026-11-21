@@ -4464,3 +4464,70 @@ mod ou_variance_tests {
         assert_eq!(sinh_ou_sigma_zz(1.0, 1.0, 0.0, 1.0, 1.0), 0.0);
     }
 }
+
+#[test]
+fn w16_hw_futures_gaussian_covariance_zero_reversion_jet() {
+    use ql_ad::{Dual2, Real};
+    use ql_curves::FlatForwardCurve;
+    use ql_time::Date;
+    type D = Dual2<1>;
+    let a = D::variable(0.0, 0);
+    let sigma = D::from_value(0.02);
+    let c = FlatForwardCurve::new(Date(0), D::from_value(0.03));
+    let (t0, dt) = (1.2, 0.25);
+    let b = |t: f64| D::from_value(t) - a * (t * t / 2.0) + a * a * (t * t * t / 6.0);
+    let srr =
+        sigma * sigma * (D::from_value(t0) - a * (t0 * t0) + a * a * (2.0 * t0 * t0 * t0 / 3.0));
+    let srz = sigma * sigma * b(t0) * b(t0) * 0.5;
+    let szz = sigma
+        * sigma
+        * (D::from_value(dt * dt * dt / 3.0) - a * (dt.powi(4) / 4.0)
+            + a * a * (7.0 * dt.powi(5) / 60.0));
+    let expected =
+        ((D::from_value(0.03 * dt) + szz + b(dt) * b(dt) * srr + b(dt) * srz).exp() - 1.0) / dt;
+    let got = ql_rates::hw1f_sofr_futures_rate_3m(&c, a, sigma, t0, t0 + dt);
+    assert!((got.val - expected.val).abs() < 1e-14);
+    assert!((got.d1[0] - expected.d1[0]).abs() < 1e-14);
+    assert!((got.d2[0][0] - expected.d2[0][0]).abs() < 1e-14);
+}
+
+#[test]
+fn w16_integrated_decay_square_c2_joins_and_accuracy() {
+    use ql_ad::{Dual2, Real};
+    use ql_curves::FlatForwardCurve;
+    use ql_rates::hw1f_sofr_futures_rate_3m;
+    use ql_time::Date;
+    let c = Dual2::<1>::from_value;
+    let curve = FlatForwardCurve::new(Date(0), c(0.0));
+    // At t0=0, t1=sigma=1 on a zero curve, ln(1+futures_rate) = H(a).
+    for (center, reference) in [
+        (
+            -1.0_f64,
+            [0.7579643925472347, -0.6785992643708558, 0.7221665994346672],
+        ),
+        (0.0, [1.0 / 3.0, -0.25, 7.0 / 30.0]),
+        (
+            1.0,
+            [
+                0.1680912407245783,
+                -0.10469732128000685,
+                0.08472479920223053,
+            ],
+        ),
+    ] {
+        let mut previous: Option<[f64; 3]> = None;
+        for x in [center.next_down(), center, center.next_up()] {
+            let h = (hw1f_sofr_futures_rate_3m(&curve, Dual2::variable(x, 0), c(1.0), 0.0, 1.0)
+                + 1.0)
+                .ln();
+            let jet = [h.val, h.d1[0], h.d2[0][0]];
+            for i in 0..3 {
+                assert!((jet[i] - reference[i]).abs() < 1e-14, "x={x}, jet={jet:?}");
+                if let Some(other) = previous {
+                    assert!((jet[i] - other[i]).abs() < 1e-14, "C2 join at {center}");
+                }
+            }
+            previous = Some(jet);
+        }
+    }
+}

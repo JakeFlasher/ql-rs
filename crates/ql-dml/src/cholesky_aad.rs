@@ -1,4 +1,74 @@
 use ql_ad::Real;
+fn checked_small_solve<T: Real, const N: usize>(
+    mut a: [[T; N]; N],
+    mut b: [T; N],
+) -> Option<[T; N]> {
+    for i in 0..N {
+        if a[i]
+            .iter()
+            .chain(std::iter::once(&b[i]))
+            .any(|x| !x.all_lanes_finite())
+        {
+            return None;
+        }
+        let scale = a[i].iter().map(|x| x.val().abs()).fold(0.0, f64::max);
+        if scale == 0.0 {
+            return None;
+        }
+        for value in &mut a[i] {
+            *value = *value / scale;
+        }
+        b[i] = b[i] / scale;
+    }
+    let (original, rhs) = (a, b);
+    for i in 0..N {
+        let p = (i..N).max_by(|&r, &q| a[r][i].val().abs().total_cmp(&a[q][i].val().abs()))?;
+        a.swap(i, p);
+        b.swap(i, p);
+        let pivot = a[i][i];
+        if !pivot.all_lanes_finite() || pivot.val() == 0.0 {
+            return None;
+        }
+        for value in &mut a[i][i..] {
+            *value /= pivot;
+        }
+        b[i] /= pivot;
+        let row = a[i];
+        let target = b[i];
+        for r in i + 1..N {
+            let factor = a[r][i];
+            for (value, &coefficient) in a[r][i..].iter_mut().zip(&row[i..]) {
+                *value -= factor * coefficient;
+            }
+            b[r] -= factor * target;
+        }
+    }
+    let mut x = [T::zero(); N];
+    for i in (0..N).rev() {
+        let mut value = b[i];
+        for (&coefficient, &unknown) in a[i][i + 1..].iter().zip(&x[i + 1..]) {
+            value -= coefficient * unknown;
+        }
+        x[i] = value;
+    }
+    if x.iter().any(|x| !x.all_lanes_finite()) {
+        return None;
+    }
+    for i in 0..N {
+        let mut value = -rhs[i];
+        let mut scale = rhs[i].val().abs();
+        for (&coefficient, &unknown) in original[i].iter().zip(&x) {
+            let term = coefficient * unknown;
+            value += term;
+            scale += term.val().abs();
+        }
+        if !value.all_lanes_finite() || value.val().abs() > 1e-12 * scale.max(f64::MIN_POSITIVE) {
+            return None;
+        }
+    }
+    Some(x)
+}
+
 use ql_mc::PhiloxRng;
 use thiserror::Error;
 
@@ -113,37 +183,8 @@ pub fn evaluate_glasserman_savine_hybrid_pw_lrm_and_dml<T: Real>(
     // Cubic polynomial surrogate with a centred LRM score label.  The
     // differential fit uses the same values plus differential labels and a
     // ridge only on non-constant coefficients.
-    fn solve4<U: Real>(mut a: [[U; 4]; 4], mut b: [U; 4]) -> [U; 4] {
-        for i in 0..4 {
-            let mut p = i;
-            for r in i + 1..4 {
-                if a[r][i].abs().val() > a[p][i].abs().val() {
-                    p = r;
-                }
-            }
-            a.swap(i, p);
-            b.swap(i, p);
-            let d = if a[i][i].abs().val() < 1e-12 {
-                U::from_f64(1e-12)
-            } else {
-                a[i][i]
-            };
-            for value in a[i][i..].iter_mut() {
-                *value /= d;
-            }
-            b[i] /= d;
-            let pivot_row = a[i];
-            for (r, row) in a.iter_mut().enumerate() {
-                if r != i {
-                    let f = row[i];
-                    for (value, pivot_value) in row[i..].iter_mut().zip(pivot_row[i..].iter()) {
-                        *value -= f * *pivot_value;
-                    }
-                    b[r] -= f * b[i];
-                }
-            }
-        }
-        b
+    fn solve4<U: Real>(a: [[U; 4]; 4], b: [U; 4]) -> [U; 4] {
+        checked_small_solve(a, b).unwrap_or([U::from_f64(f64::NAN); 4])
     }
     let us = [-0.15, -0.10, -0.05, 0.0, 0.05, 0.10, 0.15];
     let mut phi = [[T::zero(); 4]; 7];
@@ -250,45 +291,8 @@ pub struct IftCalibratedExoticHedgeReport<T: Real = f64> {
     pub market_quote_vega_hedges: [T; 3],
     pub hedged_parameter_residual_l2: T,
 }
-fn solve3<T: Real>(mut a: [[T; 3]; 3], mut b: [T; 3]) -> [T; 3] {
-    let safe = |x: T| {
-        if x.abs().val() < 1e-14 {
-            if x.val() < 0.0 {
-                T::from_f64(-1e-14)
-            } else {
-                T::from_f64(1e-14)
-            }
-        } else {
-            x
-        }
-    };
-    for i in 0..3 {
-        let mut p = i;
-        for r in i + 1..3 {
-            if a[r][i].abs().val() > a[p][i].abs().val() {
-                p = r;
-            }
-        }
-        a.swap(i, p);
-        b.swap(i, p);
-        let d = safe(a[i][i]);
-        for r in i + 1..3 {
-            let f = a[r][i] / d;
-            for j in i..3 {
-                a[r][j] -= f * a[i][j];
-            }
-            b[r] -= f * b[i];
-        }
-    }
-    let mut x = [T::zero(); 3];
-    for i in (0..3).rev() {
-        let mut z = b[i];
-        for j in i + 1..3 {
-            z -= a[i][j] * x[j];
-        }
-        x[i] = z / safe(a[i][i]);
-    }
-    x
+fn solve3<T: Real>(a: [[T; 3]; 3], b: [T; 3]) -> [T; 3] {
+    checked_small_solve(a, b).unwrap_or([T::from_f64(f64::NAN); 3])
 }
 pub fn evaluate_ift_calibrated_exotic_quote_hedge<T: Real>(
     s: &IftCalibratedExoticHedgeSpec<T>,
@@ -557,22 +561,26 @@ pub fn cholesky_lower_generic<T: Real>(c: &[Vec<T>]) -> Result<Vec<Vec<T>>, Stri
     // The generic path used to silently consume the lower triangle and thus
     // produce plausible but incorrect sensitivities for asymmetric inputs.
     for i in 0..n {
-        if !c[i][i].val().is_finite() {
+        if !c[i][i].all_lanes_finite() {
             return Err("matrix contains non-finite entries".into());
         }
         for j in (i + 1)..n {
-            if !c[i][j].val().is_finite()
-                || !c[j][i].val().is_finite()
+            if !c[i][j].all_lanes_finite()
+                || !c[j][i].all_lanes_finite()
                 || (c[i][j].val() - c[j][i].val()).abs() > 1e-12
             {
                 return Err("matrix must be symmetric".into());
             }
         }
     }
+    if (0..n).any(|i| c[i][i].val() <= 0.0) {
+        return Err("matrix is not positive definite".into());
+    }
+    let scales: Vec<f64> = (0..n).map(|i| c[i][i].val().sqrt()).collect();
     let mut l = vec![vec![T::zero(); n]; n];
     for i in 0..n {
         for j in 0..=i {
-            let mut sum = c[i][j];
+            let mut sum = c[i][j] / scales[i] / scales[j];
             for k in 0..j {
                 sum -= l[i][k] * l[j][k];
             }
@@ -580,9 +588,17 @@ pub fn cholesky_lower_generic<T: Real>(c: &[Vec<T>]) -> Result<Vec<Vec<T>>, Stri
                 if sum.val() <= 0.0 || !sum.val().is_finite() {
                     return Err("matrix is not positive definite".into());
                 }
-                l[i][j] = sum.max_val(T::from_f64(1e-16)).sqrt();
+                l[i][j] = sum.sqrt();
             } else {
                 l[i][j] = sum / l[j][j];
+            }
+        }
+    }
+    for (row, scale) in l.iter_mut().zip(scales) {
+        for value in row {
+            *value = *value * scale;
+            if !value.all_lanes_finite() {
+                return Err("non-finite Cholesky factor".into());
             }
         }
     }
@@ -695,7 +711,7 @@ pub struct BasketCorrelationRiskReport {
     pub corr_sensitivities: Vec<Vec<f64>>,
     pub corr_stderr: Vec<Vec<f64>>,
 }
-#[allow(clippy::too_many_arguments, clippy::manual_div_ceil)]
+#[allow(clippy::too_many_arguments)]
 pub fn price_correlated_basket_call_aad(
     spots: &[f64],
     vols: &[f64],
@@ -732,7 +748,7 @@ pub fn price_correlated_basket_call_aad(
     let l = cholesky_lower(corr)?;
     let rng = PhiloxRng::new(seed);
     let bins = n_bins.max(1).min(n_paths.max(1));
-    let per = (n_paths.max(1) + bins - 1) / bins;
+    let per = n_paths.max(1).div_ceil(bins);
     let mut price_sum = 0.0;
     let mut deltas = vec![vec![0.; n]; bins];
     let mut corrbins = vec![vec![vec![0.; n]; n]; bins];
@@ -874,18 +890,29 @@ pub fn evaluate_giles_capriotti_multilevel_mc_aad<T: Real>(
     let smooth_pos = |x: T| T::from_f64(0.5) * (x + (x * x + T::from_f64(1e-8)).sqrt());
     let evolve = |dw_steps: &[T], dt_l: T| -> (T, T, T) {
         let mut st = s.spot;
-        let mut log_sum_z = T::zero();
+        let mut vega = T::zero();
         for &dw in dw_steps {
             let moneyness = (st / spot_safe).ln();
-            let sig_loc = (sig0 * (T::one() + skew * moneyness.tanh())).max_val(T::from_f64(1e-4));
-            st *= ((s.rate - T::from_f64(0.5) * sig_loc * sig_loc) * dt_l + sig_loc * dw).exp();
-            log_sum_z += dw;
+            let th = moneyness.tanh();
+            let shape = T::one() + skew * th;
+            let raw_vol = sig0 * shape;
+            let (sig_loc, dsig) = if raw_vol.val() >= 1e-4 {
+                (
+                    raw_vol,
+                    shape + sig0 * skew * (T::one() - th * th) * vega / st,
+                )
+            } else {
+                (T::from_f64(1e-4), T::zero())
+            };
+            let growth = ((s.rate - sig_loc * sig_loc * 0.5) * dt_l + sig_loc * dw).exp();
+            vega = growth * (vega + st * (dw - sig_loc * dt_l) * dsig);
+            st *= growth;
         }
         let diff = st - s.strike;
         let ind = T::from_f64(0.5) * (T::one() + diff / (diff * diff + T::from_f64(1e-8)).sqrt());
         let pay = df * smooth_pos(diff);
         let d_spot = df * ind * (st / spot_safe);
-        let d_vega = df * ind * st * (log_sum_z - sig0 * t);
+        let d_vega = df * ind * vega;
         (pay, d_spot, d_vega)
     };
     let mut y_vals = [[T::zero(); 16]; 3];
@@ -936,10 +963,8 @@ pub fn evaluate_giles_capriotti_multilevel_mc_aad<T: Real>(
             let d = *value - means[l];
             ss += d * d;
         }
-        vars[l] = (ss * inv_p).max_val(T::from_f64(1e-12));
+        vars[l] = (ss * inv_p).max_val(T::zero());
     }
-    vars[1] = vars[1].min_val(vars[0] * T::from_f64(0.25));
-    vars[2] = vars[2].min_val(vars[1] * T::from_f64(0.25));
     let mut direct_fine = T::zero();
     for value in p2_vals.iter().take(16) {
         direct_fine += *value;
@@ -950,7 +975,7 @@ pub fn evaluate_giles_capriotti_multilevel_mc_aad<T: Real>(
         let d = *value - direct_fine;
         var_p2 += d * d;
     }
-    var_p2 = (var_p2 * inv_p).max_val(vars[0]);
+    var_p2 = (var_p2 * inv_p).max_val(T::zero());
     let costs = [
         T::from_f64(m0 as f64),
         T::from_f64((3 * m0) as f64),

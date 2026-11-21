@@ -39447,3 +39447,74 @@ fn callable_risk_preparation_boundaries_and_tree_ad() {
         }
     }
 }
+
+#[test]
+fn w16_american_iv_roundtrip_keeps_all_six_coordinate_hessians() {
+    use ql_ad::{Dual2, Real, TapeScope};
+    use ql_instruments::american::{JuQuadraticEngine, american_implied_vol};
+    let [s, k, r, q, t, v] = [100.0, 105.0, 0.05, 0.03, 1.2, 0.25].map(Dual2::<6>::from_value);
+    let s = Dual2::<6>::variable(s.val, 0);
+    let k = Dual2::variable(k.val, 1);
+    let r = Dual2::variable(r.val, 2);
+    let q = Dual2::variable(q.val, 3);
+    let t = Dual2::variable(t.val, 4);
+    let v = Dual2::variable(v.val, 5);
+    let price = JuQuadraticEngine::price(s, k, r, q, v, t, false);
+    let out = american_implied_vol(price, s, k, r, q, t, false).unwrap();
+    assert!((out.val - v.val).abs() < 1e-12);
+    for i in 0..6 {
+        assert!((out.d1[i] - v.d1[i]).abs() < 3e-10);
+        for (j, entry) in out.d2[i].iter().enumerate() {
+            assert!(entry.abs() < 3e-8, "{i},{j}: {entry}");
+        }
+    }
+    let _unrelated = TapeScope::guard();
+    let active = american_implied_vol(price, s, k, r, q, t, false).unwrap();
+    assert_eq!(active.d1, out.d1);
+    assert_eq!(active.d2, out.d2);
+    assert!(active.all_lanes_finite());
+}
+
+#[test]
+fn w16_fd_barrier_grid_translation_obeys_common_price_scaling() {
+    use ql_ad::{Dual2, Real};
+    use ql_instruments::{BarrierType, Fd1dBlackScholesEngine, OptionType};
+    let scale = Dual2::<1>::variable(1.0, 0);
+    let c = Dual2::from_value;
+    let engine = Fd1dBlackScholesEngine::new(60, 30);
+    let out = engine.price_barrier(
+        scale * 100.0,
+        scale * 100.0,
+        scale * 130.0,
+        c(1.0),
+        c(0.2),
+        c(-0.01),
+        OptionType::Call,
+        BarrierType::UpAndOut,
+    );
+    let value = engine.price_barrier(
+        100.0,
+        100.0,
+        130.0,
+        1.0,
+        0.2,
+        -0.01,
+        OptionType::Call,
+        BarrierType::UpAndOut,
+    );
+    let vanilla = engine.price(
+        scale * 100.0,
+        scale * 100.0,
+        c(1.0),
+        c(0.2),
+        c(-0.01),
+        c(0.0),
+        OptionType::Put,
+    );
+    assert!((vanilla.d1[0] - vanilla.val).abs() < 1e-10);
+    assert!(vanilla.d2[0][0].abs() < 1e-10);
+    assert!(out.all_lanes_finite());
+    assert!((out.val - value).abs() < 1e-12);
+    assert!((out.d1[0] - value).abs() < 1e-11, "{} {value}", out.d1[0]);
+    assert!(out.d2[0][0].abs() < 1e-10);
+}

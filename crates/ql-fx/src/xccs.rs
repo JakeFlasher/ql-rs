@@ -276,14 +276,29 @@ impl CalibratedXccsCurve {
                 trial_curve.discounts[k] = x;
                 inst.npv(&dom_ois, &for_ois, &trial_curve)
             };
-            let root = brent_solve(
-                &mut f,
-                (guess * 0.25).max(1e-8),
-                (guess * 1.75).min(1.25),
-                1e-14,
-                200,
-            )
-            .map_err(|_| FxError::InvalidQuote)?;
+            let mut lo = (guess * 0.25).max(f64::MIN_POSITIVE);
+            let mut hi = (guess * 1.75).max(lo * 2.0);
+            let (mut flo, mut fhi) = (f(lo), f(hi));
+            for _ in 0..1024 {
+                if !flo.is_finite() || !fhi.is_finite() {
+                    return Err(FxError::InvalidQuote);
+                }
+                if flo == 0.0 || fhi == 0.0 || flo.signum() != fhi.signum() {
+                    break;
+                }
+                lo *= 0.5;
+                hi *= 2.0;
+                if lo == 0.0 || !hi.is_finite() {
+                    return Err(FxError::InvalidQuote);
+                }
+                flo = f(lo);
+                fhi = f(hi);
+            }
+            let root =
+                brent_solve(&mut f, lo, hi, 1e-14, 200).map_err(|_| FxError::InvalidQuote)?;
+            if !f(root).is_finite() || f(root).abs() > 1e-10 * (1.0 + spot_fx.abs()) {
+                return Err(FxError::InvalidQuote);
+            }
             trial_curve.discounts[k] = root;
         }
         let curve = trial_curve;
@@ -1425,6 +1440,7 @@ pub struct MenkhoffSarnoSchmelingSchrimpfFxCarryVolAnalytics<T: Real> {
 /// negatively on global FX volatility innovations ($\beta_{\Delta\sigma} < 0$)
 /// and a negative price of global volatility risk ($\lambda_{\text{vol}} < 0$)
 /// rationalizes the positive unconditional carry trade excess return.
+#[inline]
 pub fn evaluate_menkhoff_sarno_schmeling_schrimpf_fx_carry_vol<T: Real>(
     spec: &MenkhoffSarnoSchmelingSchrimpfFxCarryVolSpec<T>,
 ) -> MenkhoffSarnoSchmelingSchrimpfFxCarryVolAnalytics<T> {
@@ -1502,6 +1518,7 @@ pub struct ColacitoCroceGavazzoniReadyRecursiveFxAnalytics<T: Real> {
 /// currency carry risk premium:
 /// $$\kappa_{\text{EZ}} = \frac{\gamma - 1/\psi}{1 - \rho_x}, \qquad r_t^F - r_t^H = \frac{1}{2}\kappa_{\text{EZ}}^2\left(\beta_H^2 - \beta_F^2\right)\sigma_x^2 + \frac{1}{2}\gamma(\beta_H - \beta_F)\sigma_c^2,$$
 /// $$\mathbb{E}_t\left[rx_{t+1}^{\text{FX}}\right] = \kappa_{\text{EZ}}^2\left(\beta_H^2 - \beta_F^2\right)\sigma_x^2 + \gamma(\beta_H - \beta_F)\sigma_c^2.$$
+#[inline]
 pub fn evaluate_colacito_croce_gavazzoni_ready_recursive_fx_factors<T: Real>(
     spec: &ColacitoCroceGavazzoniReadyRecursiveFxSpec<T>,
 ) -> ColacitoCroceGavazzoniReadyRecursiveFxAnalytics<T> {
@@ -1577,6 +1594,7 @@ pub struct HassanCountrySizeCurrencySafetyAnalytics<T: Real> {
 /// shocks hit, providing a systemic hedge that lowers the large economy's
 /// equilibrium risk-free rate and UIP return:
 /// $$r_{\text{small}} - r_{\text{large}} = 10^4\,\gamma(1 - \tau_{\text{nt}})^2(\omega_{\text{large}} - \omega_{\text{small}})\sigma_{\text{nt}}^2.$$
+#[inline]
 pub fn evaluate_hassan_country_size_currency_safety_premium<T: Real>(
     spec: &HassanCountrySizeCurrencySafetySpec<T>,
 ) -> HassanCountrySizeCurrencySafetyAnalytics<T> {
@@ -1651,6 +1669,7 @@ pub struct MaggioriFinancialFragilityReserveCurrencyAnalytics<T: Real> {
 /// intermediary friction $\theta_{\text{US}} < \theta_F$) acts as the world
 /// banker—earning an exorbitant privilege in normal times while its currency
 /// appreciates in global crises when intermediary net worth contracts.
+#[inline]
 pub fn evaluate_maggiori_financial_fragility_reserve_currency_discount<T: Real>(
     spec: &MaggioriFinancialFragilityReserveCurrencySpec<T>,
 ) -> MaggioriFinancialFragilityReserveCurrencyAnalytics<T> {
@@ -1935,6 +1954,7 @@ pub struct EngelShortLongRunRealExchangeRatePuzzleReport<T: Real> {
 }
 
 /// Evaluates Engel (2016) short-run UIP excess return vs. long-run real exchange rate level puzzle.
+#[inline]
 pub fn evaluate_engel_short_long_run_real_exchange_rate_puzzle<T: Real>(
     cfg: &EngelShortLongRunRealExchangeRatePuzzleConfig<T>,
 ) -> EngelShortLongRunRealExchangeRatePuzzleReport<T> {
@@ -2044,6 +2064,7 @@ pub struct HassanManoMultiCurrencyForwardCarryReport<T: Real> {
 /// Evaluates the Hassan & Mano (2019) variance-covariance decomposition of
 /// currency excess returns into the static carry trade, dynamic cross-currency
 /// forward-premium trade, and dynamic dollar trade.
+#[inline]
 pub fn evaluate_hassan_mano_multi_currency_forward_carry_decomposition<T: Real>(
     cfg: &HassanManoMultiCurrencyForwardCarryConfig<T>,
 ) -> HassanManoMultiCurrencyForwardCarryReport<T> {
@@ -2112,6 +2133,7 @@ pub struct EvansLyonsOrderFlowReport<T: Real> {
 ///
 /// Reference: Evans, M. D. D. & Lyons, R. K. (2002), *"Order Flow and Exchange Rate Dynamics"*,
 /// *Journal of Political Economy* 110(1), 170–180.
+#[inline]
 pub fn evaluate_evans_lyons_fx_order_flow_microstructure<T: Real>(
     cfg: &EvansLyonsOrderFlowConfig<T>,
 ) -> EvansLyonsOrderFlowReport<T> {
@@ -2848,6 +2870,7 @@ pub struct BahajReisSwapLineCipMetrics<S: Real> {
 }
 
 /// Evaluates the Bahaj & Reis (2022) central bank dollar swap-line CIP ceiling model.
+#[inline]
 pub fn evaluate_bahaj_reis_central_bank_swap_line_cip_ceiling<S: Real>(
     spec: &BahajReisSwapLineCipSpec<S>,
 ) -> BahajReisSwapLineCipMetrics<S> {
@@ -2905,6 +2928,7 @@ pub struct KouriBalanceOfPaymentsFxMetrics<S: Real> {
 }
 
 /// Evaluates the Kouri (1976) balance-of-payments portfolio exchange-rate dynamics.
+#[inline]
 pub fn evaluate_kouri_balance_of_payments_portfolio_exchange_rate<S: Real>(
     spec: &KouriBalanceOfPaymentsFxSpec<S>,
 ) -> KouriBalanceOfPaymentsFxMetrics<S> {
@@ -2966,6 +2990,7 @@ pub struct FrenkelLevichNeutralBandMetrics<S> {
 
 /// Evaluates the Frenkel & Levich (1975) four-market transaction-cost neutral
 /// band around Covered Interest Parity and net exploitable arbitrage profit.
+#[inline]
 pub fn evaluate_frenkel_levich_covered_interest_arbitrage_neutral_band<S: Real>(
     spec: &FrenkelLevichNeutralBandSpec<S>,
 ) -> FrenkelLevichNeutralBandMetrics<S> {
@@ -3038,6 +3063,7 @@ pub struct McBradyMortalSchillCipIssuanceMetrics<S> {
 
 /// Evaluates the McBrady, Mortal & Schill (2010) covered and uncovered
 /// corporate foreign-currency bond issuance savings and probability.
+#[inline]
 pub fn evaluate_mcbrady_mortal_schill_opportunistic_foreign_bond_issuance_cip<S: Real>(
     spec: &McBradyMortalSchillCipIssuanceSpec<S>,
 ) -> McBradyMortalSchillCipIssuanceMetrics<S> {
@@ -3098,6 +3124,7 @@ pub struct RimeSchrimpfSyrstadCipMetrics<S> {
 
 /// Evaluates the Rime, Schrimpf & Syrstad (2022) marginal wholesale-funding
 /// CIP arbitrage profitability and active arbitrageur bank share.
+#[inline]
 pub fn evaluate_rime_schrimpf_syrstad_segmented_funding_cip_arbitrage<S: Real>(
     spec: &RimeSchrimpfSyrstadCipSpec<S>,
 ) -> RimeSchrimpfSyrstadCipMetrics<S> {
@@ -3160,6 +3187,7 @@ pub struct AkramRimeSarnoHighFrequencyCipMetrics<S: Real> {
 /// Evaluates the Akram, Rime & Sarno (2008) high-frequency microstructure CIP arbitrage model,
 /// quantifying executable net CIP deviations after spot/swap/deposit bid-ask spreads and the
 /// mean duration and fill probability of fleeting intraday arbitrage opportunities.
+#[inline]
 pub fn evaluate_akram_rime_sarno_high_frequency_cip_arbitrage<S: Real>(
     spec: &AkramRimeSarnoHighFrequencyCipSpec<S>,
 ) -> AkramRimeSarnoHighFrequencyCipMetrics<S> {
@@ -3224,6 +3252,7 @@ pub struct ChaboudChiquoineHjalmarssonVegaMetrics<S: Real> {
 /// FX trading on EBS, quantifying how machine participation eliminates triangular arbitrage
 /// violations and reduces high-frequency return autocorrelation while human order flow remains
 /// the primary driver of fundamental exchange-rate innovations.
+#[inline]
 pub fn evaluate_chaboud_chiquoine_hjalmarsson_vega_algorithmic_fx_arbitrage<S: Real>(
     spec: &ChaboudChiquoineHjalmarssonVegaSpec<S>,
 ) -> ChaboudChiquoineHjalmarssonVegaMetrics<S> {
@@ -3290,6 +3319,7 @@ pub struct BorioIqbalMcCauleyCipBasisMetrics<S: Real> {
 /// Evaluates the Borio et al. (2018) structural supply-and-demand equilibrium for FX swaps
 /// and cross-currency basis swaps, where institutional USD hedging demand driven by cross-country
 /// interest rate differentials meets an upward-sloping dealer balance-sheet supply curve.
+#[inline]
 pub fn evaluate_borio_iqbal_mccauley_fx_hedging_demand_cip_basis<S: Real>(
     spec: &BorioIqbalMcCauleyCipBasisSpec<S>,
 ) -> BorioIqbalMcCauleyCipBasisMetrics<S> {
@@ -3350,6 +3380,7 @@ pub struct FrankelFrootChartistFundamentalistMetrics<S: Real> {
 /// portfolio managers dynamically shift weight between trend-extrapolating "chartists" and
 /// mean-reverting "fundamentalists," generating prolonged dollar overvaluation bubbles followed
 /// by sharp fundamentalist-driven reversals.
+#[inline]
 pub fn evaluate_frankel_froot_chartist_fundamentalist_fx_dynamics<S: Real>(
     spec: &FrankelFrootChartistFundamentalistSpec<S>,
 ) -> FrankelFrootChartistFundamentalistMetrics<S> {
@@ -3412,6 +3443,7 @@ pub struct JeanneRoseNoiseTraderFxMetrics<S> {
 /// Evaluates the Jeanne & Rose (2002) endogenous noise-trader FX regime model, showing how
 /// noise-trader entry creates excess exchange rate volatility and a disconnect between macro
 /// fundamentals and currency risk premia without altering fundamental macro variance.
+#[inline]
 pub fn evaluate_jeanne_rose_noise_trader_exchange_rate_regime<S: Real>(
     spec: &JeanneRoseNoiseTraderFxSpec<S>,
 ) -> JeanneRoseNoiseTraderFxMetrics<S> {
@@ -3473,6 +3505,7 @@ pub struct ManciniGriffoliRanaldoCipMetrics<S> {
 /// Evaluates the Mancini-Griffoli & Ranaldo (2011) arbitrage-capital constraint model of CIP
 /// deviations, separating the unsecured interbank credit differential (LIBOR–OIS minus foreign
 /// IBOR–OIS) from the pure USD funding liquidity squeeze captured by OIS-based CIP deviations.
+#[inline]
 pub fn evaluate_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip<S: Real>(
     spec: &ManciniGriffoliRanaldoCipSpec<S>,
 ) -> ManciniGriffoliRanaldoCipMetrics<S> {
@@ -3534,6 +3567,7 @@ pub struct TaylorPeelSarnoEstarFxMetrics<S> {
 /// (1996) Purchasing Power Parity puzzle by showing that small real exchange rate deviations inside
 /// the international goods-arbitrage transaction-cost band behave nearly as a unit root, whereas
 /// large misalignments mean-revert rapidly with half-lives well under 3 years.
+#[inline]
 pub fn evaluate_taylor_peel_sarno_nonlinear_mean_reversion_real_exchange_rate<S: Real>(
     spec: &TaylorPeelSarnoEstarFxSpec<S>,
 ) -> TaylorPeelSarnoEstarFxMetrics<S> {
@@ -3598,6 +3632,7 @@ pub struct DumasSpatiallySeparatedRealFxMetrics<S: Real> {
 
 /// Evaluates the Dumas (1992) spatially separated two-country equilibrium real exchange rate
 /// with iceberg shipping costs, interior near-random-walk behavior, and boundary reflection.
+#[inline]
 pub fn evaluate_dumas_spatially_separated_shipping_cost_real_fx<S: Real>(
     spec: &DumasSpatiallySeparatedRealFxSpec<S>,
 ) -> DumasSpatiallySeparatedRealFxMetrics<S> {
@@ -3669,6 +3704,7 @@ pub struct ObstfeldRogoffReduxFxMetrics<S: Real> {
 
 /// Evaluates the Obstfeld–Rogoff (1995) Redux two-country monopolistic-competition sticky-price
 /// general equilibrium linking monetary shocks, current-account surpluses, and permanent exchange rate shifts.
+#[inline]
 pub fn evaluate_obstfeld_rogoff_redux_net_foreign_asset_exchange_rate<S: Real>(
     spec: &ObstfeldRogoffReduxFxSpec<S>,
 ) -> ObstfeldRogoffReduxFxMetrics<S> {
@@ -3736,6 +3772,7 @@ pub struct MeeseRogoffStructuralFxDisconnectMetrics<S: Real> {
 
 /// Evaluates the Meese & Rogoff (1983) out-of-sample exchange rate forecasting puzzle and
 /// structural parameter estimation error decomposition (*Journal of International Economics* 14(1-2), 3-24).
+#[inline]
 pub fn evaluate_meese_rogoff_out_of_sample_structural_fx_disconnect<S: Real>(
     spec: &MeeseRogoffStructuralFxDisconnectSpec<S>,
 ) -> MeeseRogoffStructuralFxDisconnectMetrics<S> {
@@ -3801,6 +3838,7 @@ pub struct DornbuschExchangeRateOvershootingMetrics<S: Real> {
 
 /// Evaluates the Dornbusch (1976) sticky-price exchange rate overshooting and saddle-path dynamics
 /// model (*Journal of Political Economy* 84(6), 1161-1176).
+#[inline]
 pub fn evaluate_dornbusch_sticky_price_exchange_rate_overshooting<S: Real>(
     spec: &DornbuschExchangeRateOvershootingSpec<S>,
 ) -> DornbuschExchangeRateOvershootingMetrics<S> {
