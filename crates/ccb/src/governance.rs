@@ -8669,7 +8669,7 @@ pub struct InstitutionalCashTransfer {
     pub amount_fen: Fen,
 }
 
-// K3A: one issuer ledger, separate registered owners, no cloned issuer per holder.
+// Single issuer ledger with separate registered owners (never cloned per holder).
 #[derive(Clone, Debug)]
 pub struct CbIssuerLedgerV10 {
     pub cash_fen: Fen,
@@ -11136,22 +11136,45 @@ fn cb10_meeting_snapshot(
         if m.record_at <= *at && !s.legal.processed_event_ids.contains(&record) {
             for h in &s.holders {
                 if !m.eligible_votes.contains_key(&h.block_id) {
-                    m.eligible_votes.insert(
-                        h.block_id.clone(),
-                        h.registered_lots
-                            .iter()
-                            .filter(|l| l.registered_at <= m.record_at)
-                            .try_fold(0, |a, l| lending_shares(a, l.shares))?,
-                    );
+                    let units = h
+                        .registered_lots
+                        .iter()
+                        .filter(|l| l.registered_at <= m.record_at)
+                        .try_fold(0, |a, l| lending_shares(a, l.shares))?;
+                    m.eligible_votes.insert(h.block_id.clone(), units);
+                    if h.active_bonds > 0 {
+                        s.legal.processed_event_ids.push(format!(
+                            "record-cb:{}:{}:{}:{}:{}",
+                            m.meeting_id.len(),
+                            m.meeting_id,
+                            h.block_id.len(),
+                            h.block_id,
+                            h.active_bonds
+                        ));
+                    }
                 }
             }
             s.legal.processed_event_ids.push(record);
         }
         if m.recusal_at <= *at && !s.legal.processed_event_ids.contains(&recusal) {
             if recuse {
-                for h in &s.holders {
-                    if h.active_bonds > 0 {
-                        m.eligible_votes.insert(h.block_id.clone(), 0);
+                let prefix = format!("record-cb:{}:{}:", m.meeting_id.len(), m.meeting_id);
+                let tags = s
+                    .legal
+                    .processed_event_ids
+                    .iter()
+                    .filter(|tag| tag.starts_with(&prefix))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for tag in tags {
+                    // record-cb:<mlen>:<meeting>:<blen>:<block>:<units>
+                    if let Some(rest) = tag.strip_prefix(&prefix)
+                        && let Some((blen_s, rest)) = rest.split_once(':')
+                        && let Ok(blen) = blen_s.parse::<usize>()
+                        && let Some(block) = rest.get(..blen)
+                        && rest.get(blen..).is_some_and(|r| r.starts_with(':'))
+                    {
+                        m.eligible_votes.insert(block.to_string(), 0);
                     }
                 }
             }
@@ -12905,7 +12928,7 @@ pub struct ExactEdgeV11 {
     pub discount: ExactRatio,
 }
 
-// W11-K3A: one listed issuer, one shareholder EB sponsor, one share register.
+// Joint encumbrance state across one listed issuer, EB sponsor, and share register.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JointEncumbranceV11 {
     Free,
@@ -15053,17 +15076,28 @@ mod exact_strategy_tests {
     }
 }
 
-mod cliff_v12;
-pub use cliff_v12::*;
+mod cliff;
+pub use cliff::*;
 
-mod mna_compensation_v13;
-pub use mna_compensation_v13::*;
+mod mna_compensation;
+pub use mna_compensation::*;
 
-pub mod ah_connect_v14;
-pub use ah_connect_v14::*;
+pub mod ah_connect;
+#[doc(hidden)]
+pub use ah_connect as ah_connect_v14;
+pub use ah_connect::*;
 
-pub mod buyback_capital_reduction_v15;
-pub use buyback_capital_reduction_v15::*;
+pub mod buyback_capital_reduction;
+#[doc(hidden)]
+pub use buyback_capital_reduction as buyback_capital_reduction_v15;
+pub use buyback_capital_reduction::*;
 
-pub mod short_swing_csrc219_v16;
-pub use short_swing_csrc219_v16::*;
+pub mod short_swing_csrc219;
+#[doc(hidden)]
+pub use short_swing_csrc219 as short_swing_csrc219_v16;
+pub use short_swing_csrc219::*;
+
+pub mod bondholder_meeting_csrc180;
+#[doc(hidden)]
+pub use bondholder_meeting_csrc180 as bondholder_meeting_csrc180_v17;
+pub use bondholder_meeting_csrc180::*;

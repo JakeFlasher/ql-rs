@@ -32,6 +32,41 @@ fn seasonal_curve_and_ift_delta() {
         assert!((d[j] - (vp - vm) / (2. * h)).abs() < 1e-6);
     }
 }
+
+#[test]
+fn futures_curve_rejects_duplicate_or_unsorted_pillars() {
+    let seasonal = SeasonalParams {
+        a1: 0.0,
+        b1: 0.0,
+        a2: 0.0,
+        b2: 0.0,
+    };
+    assert!(CommodityFuturesCurve::new(vec![1.0, 1.0], vec![100.0, 101.0]).is_err());
+    assert!(
+        CalibratedCommodityCurve::try_new(vec![2.0, 1.0], vec![100.0, 101.0], seasonal,).is_err()
+    );
+}
+
+#[test]
+fn schwartz_smith_calibration_rejects_underdetermined_and_accepts_finite_fit() {
+    let initial = SchwartzSmith2F {
+        chi0: 0.1,
+        xi0: 4.0,
+        kappa: 1.0,
+        sigma_chi: 0.3,
+        mu_xi: 0.0,
+        sigma_xi: 0.2,
+        rho: -0.3,
+    };
+    assert!(
+        CalibratedSchwartzSmith2F::calibrate(&[1.0], &[100.0], &[], &[], &[], initial,).is_err()
+    );
+    let times: Vec<_> = (1..=6).map(|i| i as f64).collect();
+    let futures: Vec<_> = times.iter().map(|&t| initial.futures_price(t)).collect();
+    let calibrated =
+        CalibratedSchwartzSmith2F::calibrate(&times, &futures, &[], &[], &[], initial).unwrap();
+    assert!(calibrated.model.futures_price(2.0).is_finite());
+}
 #[test]
 fn schwartz_and_spread_parity() {
     let p = SchwartzSmith2F {
@@ -265,7 +300,7 @@ mod ou_integral_tests {
 }
 
 #[test]
-fn w16_mrjd_zero_reversion_compensator_keeps_second_jet() {
+fn mrjd_zero_reversion_compensator_keeps_second_jet() {
     use ql_ad::{Dual2, Real};
     use ql_commodities::{HikspoorsJaimungalMrjdSpec, price_hikspoors_jaimungal_mrjd_commodity};
     type D = Dual2<1>;

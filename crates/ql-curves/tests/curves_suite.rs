@@ -371,7 +371,7 @@ mod analytic_gamma {
 }
 
 #[test]
-fn w16_short_end_zero_rate_has_the_pillar_quote_jet() {
+fn short_end_zero_rate_has_the_pillar_quote_jet() {
     use ql_ad::Dual2;
     let date = Date::from_ymd(2024, 1, 1).unwrap();
     let q = Dual2::<1>::variable(0.03, 0);
@@ -386,7 +386,7 @@ fn w16_short_end_zero_rate_has_the_pillar_quote_jet() {
 }
 
 #[test]
-fn w16_rkhs_scaled_live_solve_reuses_quote_rhs_without_frozen_pivots() {
+fn rkhs_scaled_live_solve_reuses_quote_rhs_without_frozen_pivots() {
     use ql_ad::Dual2;
     for scale in [1.0, 1e-8, 1e8] {
         let q = Dual2::<2>::variable(0.04, 0);

@@ -1,7 +1,7 @@
 //! Basel MAR50.27–77 SA-CVA and the supported CRE22/Annex 7 haircut subset.
 //! NFRA Annex 17 governs CVA, Annex 9 CCR; no NFRA SA-CVA coefficients are inferred.
 
-use crate::sa_ccr_capital_v15::RegulatoryProfileV15;
+use crate::sa_ccr_capital::RegulatoryProfileV15;
 use ql_ad::{Real, ScaledJetCoeff};
 
 pub const SA_CVA_HEDGE_DISALLOWANCE_R_V16: f64 = 0.01;

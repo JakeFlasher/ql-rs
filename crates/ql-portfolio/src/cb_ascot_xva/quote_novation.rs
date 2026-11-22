@@ -816,7 +816,7 @@ pub fn prepare_convertible_quote_novation_grid<'a, const F: usize>(
     scenes: &'a [ConvertibleCompressionHedgeScenario<'a, F>],
     r: &ConvertibleQuoteNovationRequest<'_>,
 ) -> Result<PreparedConvertibleQuoteNovationGrid<'a, F>, AscotXvaError> {
-    // Reuse the legal-book, compression-group and limit validation, without changing W12 APIs.
+    // Reuse the legal-book, compression-group and limit validation.
     let empty = ConvertibleCompressionHedgeRequest {
         compression: ConvertibleCompressionRequest {
             legs: r.compression.legs,

@@ -31,6 +31,27 @@ pub struct CommodityFuturesCurve<T: Real> {
     pub seasonal: SeasonalParams<T>,
 }
 impl<T: Real> CommodityFuturesCurve<T> {
+    fn validate_pillars(times: &[T], market_futures: &[T]) -> Result<(), CommodityError> {
+        if times.is_empty() || times.len() != market_futures.len() {
+            return Err(CommodityError::InvalidInput(
+                "futures pillars must be non-empty and have matching lengths".into(),
+            ));
+        }
+        if times.iter().zip(market_futures).any(|(t, f)| {
+            !t.all_lanes_finite() || !f.all_lanes_finite() || t.val() < 0.0 || f.val() <= 0.0
+        }) {
+            return Err(CommodityError::InvalidInput(
+                "futures pillars must be finite with positive prices and nonnegative times".into(),
+            ));
+        }
+        if times.windows(2).any(|w| w[1].val() <= w[0].val()) {
+            return Err(CommodityError::InvalidInput(
+                "futures pillar times must be strictly increasing".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Construct a curve from futures pillars with a flat (zero) seasonal
     /// component.  The convenience constructor keeps storage/arbitrage
     /// callers concise while `from_futures_pillars` remains available for
@@ -39,6 +60,7 @@ impl<T: Real> CommodityFuturesCurve<T> {
         if times.is_empty()
             || times.len() != market_futures.len()
             || times.iter().any(|&t| !t.is_finite() || t < 0.0)
+            || times.windows(2).any(|w| w[1] <= w[0])
             || market_futures
                 .iter()
                 .any(|f| !f.val().is_finite() || f.val() <= 0.0)
@@ -67,10 +89,17 @@ impl<T: Real> CommodityFuturesCurve<T> {
         market_futures: &[T],
         seasonal: SeasonalParams<T>,
     ) -> Self {
-        times.truncate(times.len().min(market_futures.len()));
+        // Truncate mismatched slices to their common prefix and validate any
+        // retained pillars; an empty curve represents a pure seasonal shell.
+        let n = times.len().min(market_futures.len());
+        times.truncate(n);
+        if n != 0 {
+            Self::validate_pillars(&times, &market_futures[..n])
+                .expect("valid strictly increasing futures pillars");
+        }
         let log_base_forwards = times
             .iter()
-            .zip(&market_futures[..times.len()])
+            .zip(&market_futures[..n])
             .map(|(t, f)| f.ln() - seasonal.factor(*t))
             .collect();
         Self {
@@ -80,14 +109,24 @@ impl<T: Real> CommodityFuturesCurve<T> {
         }
     }
     pub fn futures_price(&self, t: T) -> T {
+        let finite_or_nan = |x: T| {
+            if x.val().is_finite() {
+                x
+            } else {
+                T::from_f64(f64::NAN)
+            }
+        };
         let n = self.times.len().min(self.log_base_forwards.len());
         if n == 0 {
-            return self.seasonal.factor(t).exp();
+            return finite_or_nan(self.seasonal.factor(t).exp());
         }
         let times = &self.times[..n];
         let forwards = &self.log_base_forwards[..n];
+        if times.windows(2).any(|w| w[1].val() <= w[0].val()) {
+            return T::from_f64(f64::NAN);
+        }
         if t.val() <= times[0].val() {
-            return (forwards[0] + self.seasonal.factor(t)).exp();
+            return finite_or_nan((forwards[0] + self.seasonal.factor(t)).exp());
         }
         let i = if t.val() >= times[n - 1].val() {
             n - 1
@@ -102,7 +141,7 @@ impl<T: Real> CommodityFuturesCurve<T> {
             let w = (t - times[i]) / (times[i + 1] - times[i]);
             forwards[i] + w * (forwards[i + 1] - forwards[i])
         };
-        (base + self.seasonal.factor(t)).exp()
+        finite_or_nan((base + self.seasonal.factor(t)).exp())
     }
     pub fn implied_convenience_yield(&self, spot: T, rate: T, storage_cost: T, t: T) -> T {
         if t.val().abs() < 1e-14 {
@@ -121,25 +160,41 @@ pub struct CalibratedCommodityCurve {
     pub seasonal: SeasonalParams<f64>,
 }
 impl CalibratedCommodityCurve {
-    pub fn new(
-        mut times: Vec<f64>,
-        mut market_futures: Vec<f64>,
+    pub fn try_new(
+        times: Vec<f64>,
+        market_futures: Vec<f64>,
         seasonal: SeasonalParams<f64>,
-    ) -> Self {
-        let n = times.len().min(market_futures.len());
-        times.truncate(n);
-        market_futures.truncate(n);
+    ) -> Result<Self, CommodityError> {
+        CommodityFuturesCurve::<f64>::validate_pillars(&times, &market_futures)?;
         let log_base_forwards = times
             .iter()
             .zip(&market_futures)
             .map(|(&t, &f)| f.ln() - seasonal.factor(t))
             .collect();
-        Self {
+        Ok(Self {
             times,
             market_futures,
             log_base_forwards,
             seasonal,
+        })
+    }
+
+    pub fn new(times: Vec<f64>, market_futures: Vec<f64>, seasonal: SeasonalParams<f64>) -> Self {
+        let n = times.len().min(market_futures.len());
+        let mut times = times;
+        let mut market_futures = market_futures;
+        times.truncate(n);
+        market_futures.truncate(n);
+        if n == 0 {
+            return Self {
+                times,
+                market_futures,
+                log_base_forwards: Vec::new(),
+                seasonal,
+            };
         }
+        Self::try_new(times, market_futures, seasonal)
+            .expect("valid strictly increasing calibrated futures pillars")
     }
     pub fn curve(&self) -> CommodityFuturesCurve<f64> {
         CommodityFuturesCurve::from_futures_pillars(

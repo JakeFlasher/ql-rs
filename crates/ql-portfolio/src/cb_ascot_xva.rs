@@ -12,10 +12,22 @@ use ccb::{
 use ql_curves::{DiscountCurve, YieldTermStructure};
 use ql_math::{PhiloxRng, brent_solve, norm_cdf};
 
-pub mod capital_margin_bnb_v15;
-pub mod xcy_curve_quote_v15;
-pub use capital_margin_bnb_v15::*;
-pub use xcy_curve_quote_v15::*;
+pub mod capital_margin_bnb;
+pub mod qccp_clearing_frtb_bnb;
+pub mod sa_cva_collateral_bnb;
+pub mod xcy_curve_quote;
+#[doc(hidden)]
+pub use capital_margin_bnb as capital_margin_bnb_v15;
+pub use capital_margin_bnb::*;
+#[doc(hidden)]
+pub use qccp_clearing_frtb_bnb as qccp_clearing_frtb_bnb_v17;
+pub use qccp_clearing_frtb_bnb::*;
+#[doc(hidden)]
+pub use sa_cva_collateral_bnb as sa_cva_collateral_bnb_v16;
+pub use sa_cva_collateral_bnb::*;
+#[doc(hidden)]
+pub use xcy_curve_quote as xcy_curve_quote_v15;
+pub use xcy_curve_quote::*;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum AscotXvaError {
@@ -4614,7 +4626,7 @@ impl PreparedConvertibleNettingSetXva<'_> {
         slots: &[Option<usize>],
         diagnostics: bool,
         path_offset: usize,
-        cross: Option<&cross_factor_v12::CrossFactorLedgerPath<T>>,
+        cross: Option<&cross_factor::CrossFactorLedgerPath<T>>,
     ) -> Result<LedgerRun<T>, AscotXvaError> {
         self.run_margin_impl_with(
             tape,
@@ -11690,8 +11702,8 @@ pub struct ConvertibleSpotBlockReport<const E: usize> {
     pub work: ConvertibleMarginWork,
 }
 
-// W10 first-order division and difference-of-means are a distinct floating
-// contract from its Dual2 gamma replay. Preserve both in the E=1 reduction.
+// First-order division and difference-of-means follow a distinct floating-point
+// rounding order from Dual2 gamma replay. Preserve both in the E=1 reduction.
 fn spot_first_tape<const E: usize>(tape: &SpotBlockTape<E>) -> Vec<Vec<MarginNode<1>>> {
     tape.iter()
         .map(|p| {
@@ -12484,17 +12496,21 @@ mod canonical_clock_tests {
     }
 }
 
-mod cross_factor_v12;
-pub use cross_factor_v12::*;
+mod cross_factor;
+pub use cross_factor::*;
 
-pub mod curve_quote_v14;
-pub use curve_quote_v14::*;
+pub mod curve_quote;
+#[doc(hidden)]
+pub use curve_quote as curve_quote_v14;
+pub use curve_quote::*;
 
-mod quote_novation_v13;
-pub use quote_novation_v13::*;
+mod quote_novation;
+pub use quote_novation::*;
 
-pub mod upfront_novation_v14;
-pub use upfront_novation_v14::*;
+pub mod upfront_novation;
+#[doc(hidden)]
+pub use upfront_novation as upfront_novation_v14;
+pub use upfront_novation::*;
 
 struct GaussianOverlayRun {
     latent_correlation: f64,
@@ -12518,7 +12534,7 @@ struct NettingPolicySelection<'a> {
 struct MarginRunOptions<'a, T: SensitivityImScalar> {
     diagnostics: bool,
     path_offset: usize,
-    cross: Option<&'a cross_factor_v12::CrossFactorLedgerPath<T>>,
+    cross: Option<&'a cross_factor::CrossFactorLedgerPath<T>>,
 }
 struct MarginQuery<'a> {
     k: usize,

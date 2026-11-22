@@ -2,6 +2,28 @@ use ql_credit::*;
 use ql_curves::DiscountCurve;
 use ql_time::Date;
 
+#[test]
+fn cds_swaption_non_knockout_fep_is_additive_to_an_otm_payer() {
+    let date = Date::from_ymd(2024, 1, 1).unwrap();
+    let discount = DiscountCurve::new(date, vec![1.0, 2.0], vec![1.0, 1.0]);
+    let credit = SurvivalProbabilityCurve::new(date, vec![1.0, 2.0], vec![0.1, 0.1]);
+    let spec = CdsSwaptionSpec {
+        notional: 1.0,
+        strike_spread: 1.0,
+        option_expiry: 0.5,
+        maturity: 2.0,
+        recovery: 0.0,
+        running_spread: 0.0,
+        vol: 0.0,
+        payment_times: vec![1.0, 2.0],
+        knocks_out_on_default: false,
+        is_payer: true,
+    };
+    let value = price_cds_swaption_from_curves(&spec, &discount, &credit);
+    assert!(value.fep > 0.0);
+    assert!((value.npv - value.fep).abs() < 1e-14);
+}
+
 mod credit_suite {
     use ql_ad::Real;
     use ql_credit::*;
@@ -319,7 +341,7 @@ mod structured_credit_suite {
     }
 }
 
-mod w11_foundation_regressions {
+mod foundation_regressions {
     use ql_ad::{Dual, Dual2, Real};
     use ql_credit::*;
 
@@ -781,7 +803,7 @@ fn cds_option_fixed_atm_zero_vol_vega_preserves_fep_and_knockout() {
 }
 
 #[test]
-fn w14_r3_f08_cds_splits_discount_slope_knot_inside_coupon() {
+fn cds_splits_discount_slope_knot_inside_coupon() {
     use ql_curves::YieldTermStructure;
     let as_of = Date::from_ymd(2024, 1, 1).unwrap();
     let d1 = (-0.01_f64).exp();
@@ -811,7 +833,7 @@ fn w14_r3_f08_cds_splits_discount_slope_knot_inside_coupon() {
     assert!((split.protection_leg_npv - naive.protection_leg_npv).abs() > 1e-4);
 }
 
-mod w16_credit_repairs {
+mod credit_repairs {
     use ql_ad::{Dual2, Real};
     use ql_credit::*;
     use ql_curves::DiscountCurve;
@@ -1005,7 +1027,7 @@ mod w16_credit_repairs {
 }
 
 #[test]
-fn w16_rare_default_cavities_keep_actual_heterogeneous_recoveries() {
+fn rare_default_cavities_keep_actual_heterogeneous_recoveries() {
     use ql_ad::{Dual2, Real};
     let c = Dual2::<2>::from_value;
     let date = Date::from_ymd(2024, 1, 1).unwrap();
@@ -1057,7 +1079,7 @@ fn w16_rare_default_cavities_keep_actual_heterogeneous_recoveries() {
 }
 
 #[test]
-fn w16_base_correlation_two_pillar_ift_keeps_market_slope_dependence() {
+fn base_correlation_two_pillar_ift_keeps_market_slope_dependence() {
     use ql_ad::{Dual2, Real};
     fn legs<T: Real>(d: f64, rho: T, h: T, recovery: T) -> (T, T) {
         let mut protection = T::zero();
@@ -1123,7 +1145,7 @@ fn w16_base_correlation_two_pillar_ift_keeps_market_slope_dependence() {
 }
 
 #[test]
-fn w16_base_correlation_expands_valid_brackets_but_rejects_unfittable_quotes() {
+fn base_correlation_expands_valid_brackets_but_rejects_unfittable_quotes() {
     let mut quote = BaseCorrelationTrancheQuote {
         attachment: 0.0,
         detachment: 0.03,
@@ -1142,7 +1164,7 @@ fn w16_base_correlation_expands_valid_brackets_but_rejects_unfittable_quotes() {
 }
 
 #[test]
-fn w16_legacy_base_correlation_clamps_unfittable_quotes_with_finite_pricing_parity() {
+fn legacy_base_correlation_clamps_unfittable_quotes_with_finite_pricing_parity() {
     use ql_ad::{Dual, Real};
     let quotes = [
         BaseCorrelationTrancheQuote {

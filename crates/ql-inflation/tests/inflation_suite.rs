@@ -405,7 +405,7 @@ fn yoy_inflation_cap_floor_collar_parity_and_dual_greeks() {
 }
 
 #[test]
-fn w16_jy_zero_reversion_moments_and_observation_domains() {
+fn jy_zero_reversion_moments_and_observation_domains() {
     use ql_inflation::{JarrowYildirimParams, ZeroInflationCurve, jarrow_yildirim_yoy_moments};
     let p = JarrowYildirimParams {
         a_nom: 0.0,

@@ -11890,3 +11890,25 @@ fn w16_ordinary_ift_exposes_lane_specific_encountered_ties() {
     assert!(ties[0]);
     assert!(!ties[4]);
 }
+
+#[test]
+fn w17_peclet_equality_marks_rate_lane_without_changing_primal() {
+    // dx = 2 * log_half_width / (spot_nodes - 1) = 0.25. With sigma=.2,
+    // choose r so mu = r - sigma²/2 = sigma²/dx, hence |advection|=diffusion.
+    let c = resolve(spec(2));
+    let m = market(100.0, 0.2, 0.18, 0.0);
+    let config = AfvPdeConfig {
+        spot_nodes: 17,
+        time_steps: 2,
+        log_half_width: 2.0,
+        smoothing_width: 0.0,
+        ..Default::default()
+    };
+    let primal = price_afv_pde(&c, &m, &config, &diagnostics()).unwrap();
+    let (ift, ties) = price_afv_pde_with_ift_diagnostics(&c, &m, &config, &diagnostics()).unwrap();
+    assert_eq!(ift.pde_result, primal);
+    assert!(
+        ties[2],
+        "rate lane should be unavailable at Peclet equality"
+    );
+}

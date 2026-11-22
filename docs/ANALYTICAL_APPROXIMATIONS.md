@@ -63,6 +63,6 @@ These formulas describe the implemented cross-domain generic `Real` proxies, not
     \[
     \mathbb E[R_e-R_f]=\gamma\,\mathrm{Cov}(\Delta c,R_m)+\tfrac12\gamma\sigma_c^2+0.01gT+0.001r_f,
     \]
-    with implemented SDF loading $-\gamma g+r_fT$, terminal discount factor $\exp(-r_fT-\gamma gT)$, and Sharpe proxy equal to the premium divided by $\sigma_c+10^{-6}$. These are code-level approximations, not an assertion that Merton derived this formula.
+    with implemented SDF loading \(-\gamma g+r_fT\), terminal discount factor \(\exp(-r_fT-\gamma gT)\), and Sharpe proxy equal to the premium divided by \(\sigma_c+10^{-6}\). These are code-level approximations, not an assertion that Merton derived this formula.
 
 The separate `validate()` methods are opt-in: the evaluation functions do not call them. Some validators check only finite values; others add a horizon or other limited domain guard. They are not complete economic-domain checks. The registered cross-domain workload checks combined outputs and AD/central-FD consistency; it does not independently prove all twelve formulas or each report field. See the [methodology](../knowledge_base/07_BENCHMARK_METHODOLOGY_AND_STUDY.md).

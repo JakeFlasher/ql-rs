@@ -120,7 +120,7 @@ fn fd2d_spot_tangent() {
 }
 
 #[test]
-fn w16_hhw_zero_reversion_complete_second_jet() {
+fn hhw_zero_reversion_complete_second_jet() {
     use ql_ad::{Dual2, Real};
     type D = Dual2<2>;
     let c = D::from_value;
@@ -181,7 +181,7 @@ fn w16_hhw_zero_reversion_complete_second_jet() {
 }
 
 #[test]
-fn w16_checked_adi_rejects_invalid_levels_and_work() {
+fn checked_adi_rejects_invalid_levels_and_work() {
     let p = HestonParams {
         v0: 0.04,
         kappa: 1.0,
@@ -217,7 +217,7 @@ fn w16_checked_adi_rejects_invalid_levels_and_work() {
 }
 
 #[test]
-fn w16_hhw_continuation_joins_match_independent_gaussian_quadrature() {
+fn hhw_continuation_joins_match_independent_gaussian_quadrature() {
     use ql_ad::{Dual2, Real};
     type D = Dual2<2>;
     let c = D::from_value;
@@ -304,7 +304,7 @@ fn w16_hhw_continuation_joins_match_independent_gaussian_quadrature() {
 }
 
 #[test]
-fn w16_integrated_decay_square_c2_joins_and_accuracy() {
+fn integrated_decay_square_c2_joins_and_accuracy() {
     use ql_ad::Dual2;
     let c = Dual2::<1>::from_value;
     // With expiry=rate_vol=1, the reported bond variance is exactly H(kappa).

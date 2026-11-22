@@ -579,8 +579,8 @@ fn update_max(value: f64, current: &mut f64) -> Result<(), XcyCurveQuoteErrorV15
 
 /// Simplified compatibility bootstrap: CDS has fixed 40% recovery and no
 /// discount-bound schedule; IRS is a single-curve par helper. Standalone basis
-/// diagnostics retain the historical unit discount-ratio fallback. Use the
-/// scheduled V16 binding for explicitly resolved discount/projection/CDS legs.
+/// diagnostics retain the unit discount-ratio fallback. Use the scheduled
+/// curve binding for explicitly resolved discount/projection/CDS legs.
 /// Bootstrap sequential OIS/IRS, CDS, FX-forward, and cross-currency-basis
 /// pillars. Polished scalar roots are lifted by the exact second-order IFT.
 pub fn try_bootstrap_xcy_curve_quotes_v15<const Q: usize>(
@@ -916,25 +916,21 @@ pub use try_bootstrap_xcy_curve_quotes_v15 as bootstrap_xcy_curve_quotes_v15;
 #[derive(Clone, Debug, PartialEq)]
 pub struct XcyScheduledCurveSpecV16 {
     pub currency: XcyCurrencyV15,
-    pub calibration: super::curve_quote_v14::ConvertibleCurveQuoteSpecV14,
+    pub calibration: super::curve_quote::ConvertibleCurveQuoteSpecV14,
 }
 
 pub fn try_bootstrap_xcy_scheduled_curve_v16<const Q: usize>(
     spec: &XcyScheduledCurveSpecV16,
     quotes: [f64; Q],
-    config: &super::curve_quote_v14::ConvertibleCurveBootstrapConfigV14,
-) -> Result<super::curve_quote_v14::ConvertibleCurveQuotePullbackV14<Q>, XcyCurveQuoteErrorV15> {
+    config: &super::curve_quote::ConvertibleCurveBootstrapConfigV14,
+) -> Result<super::curve_quote::ConvertibleCurveQuotePullbackV14<Q>, XcyCurveQuoteErrorV15> {
     if XcyCurrencyV15::try_from(&spec.calibration.currency)? != spec.currency {
         return Err(XcyCurveQuoteErrorV15::InvalidInput(
             "scheduled currency binding mismatch".into(),
         ));
     }
-    super::curve_quote_v14::bootstrap_convertible_curve_quotes_v14(
-        &spec.calibration,
-        quotes,
-        config,
-    )
-    .map_err(|e| XcyCurveQuoteErrorV15::InvalidInput(e.to_string()))
+    super::curve_quote::bootstrap_convertible_curve_quotes_v14(&spec.calibration, quotes, config)
+        .map_err(|e| XcyCurveQuoteErrorV15::InvalidInput(e.to_string()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -989,7 +985,7 @@ pub fn check_xcy_parity_v16(
 /// Interpolate the explicitly selected curve; no last-IRS or missing-leg fallback.
 pub fn xcy_scheduled_discount_v16<T: Real>(
     spec: &XcyScheduledCurveSpecV16,
-    curves: &super::curve_quote_v14::ConvertibleCurveSetV14<T>,
+    curves: &super::curve_quote::ConvertibleCurveSetV14<T>,
     discount_curve: usize,
     date: Date,
 ) -> Result<T, XcyCurveQuoteErrorV15> {
@@ -1006,14 +1002,14 @@ pub fn xcy_scheduled_discount_v16<T: Real>(
         .filter(|b| {
             !matches!(
                 b.role,
-                super::curve_quote_v14::ConvertibleCurveRoleV14::Credit { .. }
+                super::curve_quote::ConvertibleCurveRoleV14::Credit { .. }
             )
         })
         .nth(discount_curve);
     if !block.is_some_and(|b| {
         matches!(
             b.role,
-            super::curve_quote_v14::ConvertibleCurveRoleV14::Discount
+            super::curve_quote::ConvertibleCurveRoleV14::Discount
         )
     }) {
         return Err(XcyCurveQuoteErrorV15::InvalidInput(

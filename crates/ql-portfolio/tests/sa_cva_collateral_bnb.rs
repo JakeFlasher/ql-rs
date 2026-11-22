@@ -1,8 +1,8 @@
 use ql_ad::Dual2;
-use ql_portfolio::cb_ascot_xva::curve_quote_v14::*;
+use ql_portfolio::cb_ascot_xva::curve_quote::*;
 use ql_portfolio::*;
 use ql_time::Date;
-use ql_xva::sa_ccr_capital_v15::RegulatoryProfileV15;
+use ql_xva::sa_ccr_capital::RegulatoryProfileV15;
 use ql_xva::*;
 
 type SaCvaEvaluatorFn<T> = fn(

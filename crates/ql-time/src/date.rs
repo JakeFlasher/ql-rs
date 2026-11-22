@@ -217,9 +217,8 @@ pub fn is_leap_year(year: i32) -> bool {
     Date::is_leap_year(year)
 }
 fn days_from_civil(y: i32, m: i32, d: i32) -> i64 {
-    // Keep every intermediate in i64.  A valid i32 year can be far outside
-    // Date's representable epoch-day range, and doing the arithmetic in i32
-    // used to wrap before the range check could run.
+    // Evaluate all civil-to-epoch intermediates in i64 so extreme i32 years
+    // cannot wrap before Date's representable serial-day range check runs.
     let y = y as i64 - if m <= 2 { 1 } else { 0 };
     let era = (if y >= 0 { y } else { y - 399 }).div_euclid(400);
     let yoe = y - era * 400;

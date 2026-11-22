@@ -1,5 +1,5 @@
-use ql_xva::sa_ccr_capital_v15::RegulatoryProfileV15;
-use ql_xva::sa_cva_v16::*;
+use ql_xva::sa_ccr_capital::RegulatoryProfileV15;
+use ql_xva::sa_cva::*;
 
 type SaCvaEvaluatorFn<T> = fn(
     &PreparedSaCvaV16,

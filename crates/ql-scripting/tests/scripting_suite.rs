@@ -84,7 +84,7 @@ fn tarn_target_knocks_out_at_the_cap() {
 }
 
 #[test]
-fn w16_checked_vm_rejects_invalid_intermediates_but_preserves_unchecked_nan_floor() {
+fn checked_vm_rejects_invalid_intermediates_but_preserves_unchecked_nan_floor() {
     let program = BytecodeProgram {
         ops: vec![
             OpCode::LoadConst(0.0),

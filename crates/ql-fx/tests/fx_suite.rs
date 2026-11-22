@@ -254,12 +254,12 @@ mod xccs_suite {
     }
 }
 
-mod w12_deterministic_delta {
+mod deterministic_delta {
     use ql_ad::{Dual, Dual2};
     use ql_fx::{garman_kohlhagen_price, garman_kohlhagen_spot_delta};
 
     #[test]
-    fn w12_fx_deterministic_delta_matches_price_and_parity() {
+    fn fx_deterministic_delta_matches_price_and_parity() {
         let mut residual = 0.0_f64;
         for (rd, rf) in [(0.03_f64, 0.01_f64), (-0.03, -0.01)] {
             for t in [-1.0_f64, 0.0, 2.0] {
@@ -309,11 +309,11 @@ mod w12_deterministic_delta {
             }
         }
         assert!(residual < 5e-16);
-        println!("F04 price/delta residual={residual:.17e}; parity residual=0");
+        println!("price/delta residual={residual:.17e}; parity residual=0");
     }
 
     #[test]
-    fn w12_fx_discount_first_second_and_mixed_jets() {
+    fn fx_discount_first_second_and_mixed_jets() {
         type D = Dual2<2>;
         let c = D::from_value;
         let mut residual = 0.0_f64;
@@ -384,7 +384,7 @@ mod w12_deterministic_delta {
             }
         }
         assert!(residual < 5e-16);
-        println!("F04 carried Dual2 maximum residual={residual:.17e}");
+        println!("carried Dual2 maximum residual={residual:.17e}");
     }
 }
 
@@ -463,7 +463,7 @@ fn zero_volatility_gk_fixed_atm_right_jets_do_not_extend_to_moving_moneyness() {
 }
 
 #[test]
-fn w16_inverse_normal_extreme_composed_jets_and_endpoints() {
+fn inverse_normal_extreme_composed_jets_and_endpoints() {
     use ql_ad::{Dual2, Real};
     use ql_fx::{inv_norm_cdf_real, try_inv_norm_cdf_real};
     let p0 = 1e-300;
@@ -484,7 +484,7 @@ fn w16_inverse_normal_extreme_composed_jets_and_endpoints() {
 }
 
 #[test]
-fn w16_accumulator_nonlinear_root_annuls_all_mixed_residual_jets() {
+fn accumulator_nonlinear_root_annuls_all_mixed_residual_jets() {
     use ql_ad::{Dual2, Real};
     use ql_fx::{
         WystupFxStructuredProductSpec, garman_kohlhagen_price,

@@ -644,9 +644,8 @@ pub fn compute_frtb_ima<T: Real>(s: &FrtbImaSpec<T>) -> FrtbImaReport<T> {
         h[i] = es_i;
     }
     let scaled = std::array::from_fn::<_, 5, _>(|i| h[i] * mults[i].sqrt());
-    let liq =
-        crate::sa_cva_v16::norm_v16(&scaled, |i, j| T::from_f64(if i == j { 1.0 } else { 0.0 }))
-            .map_or_else(|_| T::from_f64(f64::NAN), |x| x.0);
+    let liq = crate::sa_cva::norm_v16(&scaled, |i, j| T::from_f64(if i == j { 1.0 } else { 0.0 }))
+        .map_or_else(|_| T::from_f64(f64::NAN), |x| x.0);
     let denom = if liq.val() == 0.0 { 1.0 } else { liq.val() };
     let mut marginal_es = vec![0.0; k_len];
     let mut euler_component_es = vec![0.0; k_len];

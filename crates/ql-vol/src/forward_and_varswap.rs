@@ -334,7 +334,9 @@ pub fn evaluate_gatheral_jacquier_arbitrage_free_svi_density<T: Real>(
     let sqrt_w = w.sqrt();
     let d2 = -k / sqrt_w - T::from_f64(0.5) * sqrt_w;
     let inv_sqrt_2pi = T::from_f64(0.398_942_280_401_432_7);
-    let pdf = (g.max_val(T::from_f64(1e-8)) / sqrt_w)
+    // Breeden--Litzenberger is a density in *strike* (rather than in
+    // log-moneyness).  The Jacobian d log(K/F) / dK contributes 1/K.
+    let pdf = (g.max_val(T::from_f64(1e-8)) / (k_str * sqrt_w))
         * inv_sqrt_2pi
         * (-T::from_f64(0.5) * d2 * d2).exp();
 

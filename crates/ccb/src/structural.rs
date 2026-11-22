@@ -6341,9 +6341,8 @@ pub fn advance_eb_judicial_freeze_rollover_state(
         .lots
         .iter()
         .try_fold(0u128, |a, l| eb_add(a, u128::from(l.pledged_shares)))?;
-    // W9 Renew is a pre-resolved timely instruction, not its disclosure date.
+    // Renewal represents a timely pre-resolved instruction rather than its disclosure date.
     // It cannot revive an order removed by an already processed promotion.
-    // Actual registration/release cutoffs are represented separately in V10.
     for e in &node.legal_events {
         if let EbJudicialLegalEvent::Renew { order_id, expiry } = e {
             let mut found = false;
@@ -6914,8 +6913,8 @@ pub fn advance_eb_judicial_freeze_rollover_state(
                 .map(|o| &o.creditor_id)
                 .collect::<std::collections::BTreeSet<_>>();
             if cash > 0 && creditors.len() > 1 {
-                // W9 cannot retain several record-date restraints in one cash item.
-                // Reject before expiry could erase that ambiguity; V10 stores them.
+                // Single-item cash ledgers cannot disambiguate multiple record-date restraints;
+                // reject overlapping fruit freezes unless distribution authority is supplied.
                 return Err(CbPricingError::UnsupportedClause(
                     "competing fruit restraints require resolved distribution authority".into(),
                 ));
@@ -7467,7 +7466,7 @@ use crate::governance::{
     ExactRatio, Fen, FrozenInstitutionalPolicy, InstitutionalActor, InstitutionalCashTransfer,
     InstitutionalDeviationConfig, InstitutionalDeviationReport, InstitutionalInstant,
 };
-// K3B: title stays single-counted; permissions do not replace queue occupancy.
+// Share title intervals stay single-counted; permissions do not replace queue occupancy.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EbPropertyIntervalV10 {
     pub lot_id: String,
@@ -8077,7 +8076,7 @@ fn eb10_validate(
     }
     Ok(())
 }
-/// Exact registry overlay shared by V10 and V13; title and cash remain separate.
+/// Exact judicial registry overlay shared across EB custody and trust engines; title and cash remain separate.
 #[derive(Clone, Debug, Default)]
 pub struct EbJudicialRegistryCoreV13 {
     pub orders: Vec<EbJudicialOrderV10>,
@@ -10580,7 +10579,7 @@ fn eb10_settlement_only(
     Ok((retired, delivered))
 }
 
-// W11-K3B: separate legally resolved estates/trusts; no implicit consolidation.
+// Separate legally resolved debtor estates and EB trusts without implicit consolidation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PropertyDomainV11 {
     DebtorEstate(String),
@@ -11204,7 +11203,9 @@ fn reorg_protections(
         .into_iter()
         .filter(|c| *c != ReorgClassV11::Equity)
         .collect::<BTreeSet<_>>();
-    if creditors.len() >= 2 && !creditors.iter().any(|c| passes.get(c) == Some(&true)) {
+    let cramdown = !s.ballots.is_empty() && passes.values().any(|passed| !passed);
+    if cramdown && !creditors.is_empty() && !creditors.iter().any(|c| passes.get(c) == Some(&true))
+    {
         return Ok(false);
     }
     let liquidation = liquidate_segregated_reorg_estate_v11(cfg, s)?;
@@ -12031,17 +12032,28 @@ pub fn verify_cb_eb_reorganization_deviation_v11(
     )
 }
 
-mod reorg_execution_v12;
-pub use reorg_execution_v12::*;
+mod reorg_execution;
+pub use reorg_execution::*;
 
-mod eb_trust_margin_v13;
-pub use eb_trust_margin_v13::*;
+mod eb_trust_margin;
+pub use eb_trust_margin::*;
 
-pub mod eb_reorg_handoff_v14;
-pub use eb_reorg_handoff_v14::*;
+pub mod eb_reorg_handoff;
+#[doc(hidden)]
+pub use eb_reorg_handoff as eb_reorg_handoff_v14;
+pub use eb_reorg_handoff::*;
 
-pub mod substantive_consolidation_v15;
-pub use substantive_consolidation_v15::*;
+pub mod substantive_consolidation;
+#[doc(hidden)]
+pub use substantive_consolidation as substantive_consolidation_v15;
+pub use substantive_consolidation::*;
 
-pub mod listed_prereorg_cap_reserve_v16;
-pub use listed_prereorg_cap_reserve_v16::*;
+pub mod listed_prereorg_cap_reserve;
+#[doc(hidden)]
+pub use listed_prereorg_cap_reserve as listed_prereorg_cap_reserve_v16;
+pub use listed_prereorg_cap_reserve::*;
+
+pub mod securities_misrep_spc2022;
+#[doc(hidden)]
+pub use securities_misrep_spc2022 as securities_misrep_spc2022_v17;
+pub use securities_misrep_spc2022::*;

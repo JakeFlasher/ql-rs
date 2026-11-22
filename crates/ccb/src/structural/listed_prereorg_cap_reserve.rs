@@ -1,4 +1,4 @@
-//! W16-K3B: listed-company pre-reorganization and exact capital-reserve execution.
+//! Listed-company pre-reorganization and exact capital-reserve conversion ledger.
 //! Resolved 2019 Minutes paragraph 115; Joint Minutes 法〔2024〕309号;
 //! Guideline 11; EBL / Civil Code / Guarantee Interpretation. Not automatic approval.
 #![forbid(unsafe_code)]
@@ -1713,6 +1713,41 @@ fn group_passes(
                     && !r.equity_recused
             })
             .collect::<Vec<_>>();
+        let round_two_used = p
+            .voting_register
+            .iter()
+            .any(|r| r.plan == p.id && r.debtor == debtor && r.class == class && r.round == 2)
+            || s.ballots
+                .iter()
+                .any(|b| b.plan == p.id && b.debtor == debtor && b.class == class && b.round == 2);
+        if round_two_used {
+            let register = |round: u8| {
+                p.voting_register
+                    .iter()
+                    .filter(|r| {
+                        r.plan == p.id
+                            && r.debtor == debtor
+                            && r.class == class
+                            && r.round == round
+                            && r.eligible
+                            && !r.equity_recused
+                    })
+                    .map(|r| {
+                        (
+                            r.creditor.clone(),
+                            r.rights.clone(),
+                            r.amount_or_equity_votes.numerator,
+                            r.amount_or_equity_votes.denominator,
+                        )
+                    })
+                    .collect::<BTreeSet<_>>()
+            };
+            if register(1) != register(2) {
+                return Err(invalid(
+                    "round-two register must close round-one denominator",
+                ));
+            }
+        }
         let total = sum(rows.iter().map(|r| &r.amount_or_equity_votes))?;
         let mut heads = 0u128;
         let mut yes_heads = 0u128;
@@ -1793,8 +1828,11 @@ fn approve(
             .iter()
             .filter(|((_, class), _)| *class != ReorgClassV11::Equity)
             .collect::<Vec<_>>();
-        if creditors.len() > 1 && !creditors.iter().any(|(_, pass)| **pass)
-            || passes.values().filter(|v| **v).count() < p.minimum_supporting_groups
+        let approving_creditors = creditors.iter().filter(|(_, pass)| **pass).count();
+        if creditors.is_empty()
+            || approving_creditors == 0
+            || approving_creditors < p.minimum_supporting_groups
+            || p.minimum_supporting_groups > creditors.len()
         {
             return Err(invalid(
                 "cramdown lacks required supporting creditor groups",
@@ -2132,12 +2170,12 @@ fn process_event(
                         .iter()
                         .find(|x| &x.series == series)
                         .ok_or_else(|| invalid("missing listed-CB cutoff chain"))?;
-                    if clock
-                        .special_prospectus_source
-                        .as_ref()
-                        .is_none_or(|s| s.trim().is_empty())
-                        && (clock.cb_trading_cutoff > clock.conversion_cutoff
-                            || clock.conversion_cutoff > clock.claim_filing_cutoff)
+                    if clock.cb_trading_cutoff > clock.conversion_cutoff
+                        || (clock
+                            .special_prospectus_source
+                            .as_ref()
+                            .is_none_or(|s| s.trim().is_empty())
+                            && clock.conversion_cutoff > clock.claim_filing_cutoff)
                     {
                         return Err(invalid("CB trading <= conversion <= filing required"));
                     }
@@ -3592,7 +3630,7 @@ pub fn import_listed_prereorg_handoff_v16(
             "native opening import cannot reset a formal acceptance/execution",
         ));
     }
-    super::eb_reorg_handoff_v14::validate_handoff(legacy_cfg, legacy)?;
+    super::eb_reorg_handoff::validate_handoff(legacy_cfg, legacy)?;
     if legacy.pending_elections.iter().any(|e| {
         matches!(
             e.status,
@@ -3873,6 +3911,6 @@ pub fn try_export_listed_prereorg_execution_v12(
     let mut out = crate::import_confirmed_reorg_execution_state_extended_v12(target, &base)?;
     out.execution.performed = state.snapshot.performed.clone();
     out.execution.last_at = Some(state.snapshot.at.clone());
-    super::reorg_execution_v12::validate_extended(target, &out)?;
+    super::reorg_execution::validate_extended(target, &out)?;
     Ok(out)
 }

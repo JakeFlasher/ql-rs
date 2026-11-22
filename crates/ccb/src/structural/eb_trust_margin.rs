@@ -477,6 +477,8 @@ fn opening_books(c: &EbTrustConfigV13) -> Result<OpeningBooks, CbPricingError> {
         || c.maintenance.required_hits > c.maintenance.window
         || c.maintenance.haircut.checked()?.numerator == 0
         || v11_ratio_cmp(&c.maintenance.haircut, &q(1))?.is_gt()
+        || c.maintenance.trigger.checked()?.numerator == 0
+        || c.maintenance.target.checked()?.numerator == 0
         || v11_ratio_cmp(&c.maintenance.target, &c.maintenance.trigger)?.is_lt()
     {
         return Err(invalid("invalid EB regime/maintenance terms"));
@@ -507,6 +509,8 @@ fn opening_books(c: &EbTrustConfigV13) -> Result<OpeningBooks, CbPricingError> {
             || t.exchange_through < t.exchange_from
             || t.exchange_price_fen.checked()?.numerator == 0
             || t.principal_per_unit_fen.checked()?.numerator == 0
+            || t.put_from > t.put_through
+            || t.put_per_unit_fen == 0
             || t.holdings.keys().any(|a| !c.opening_cash.contains_key(a))
         {
             return Err(invalid("invalid EB exchange/holder terms"));
@@ -727,6 +731,11 @@ fn validate(c: &EbTrustConfigV13, s: &EbTrustStateV13) -> Result<(), CbPricingEr
             return Err(invalid("unknown EB title account"));
         }
         if trust(c, l) {
+            if l.registered_owner != c.roles.trustee {
+                return Err(invalid(
+                    "segregated trust title must be registered to trustee",
+                ));
+            }
             let original = c
                 .opening_lots
                 .iter()

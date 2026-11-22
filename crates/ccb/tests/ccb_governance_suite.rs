@@ -6392,7 +6392,7 @@ fn w10_k3a_finite_numerical_ingress_rejects_overflow_and_malformed_chance() {
     );
 }
 
-// Wave 11 regression probes: each now asserts the required invariant.
+// Statutory calendar, recusal, and disposal-priority invariant regressions.
 #[test]
 fn w11_calendar_profiles() {
     let originals = [

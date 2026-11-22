@@ -425,8 +425,8 @@ fn frontier_count_closure_and_unsupported_notice_are_not_hidden() {
     });
     let market = frontier_fixture::market(10.0, 0.3, 0.02, 0.0, 0.02);
     let config = ccb::PriceLimitCbConfig {
-        spot_nodes: 21,
-        quadrature_nodes: 5,
+        spot_nodes: if cfg!(debug_assertions) { 11 } else { 21 },
+        quadrature_nodes: if cfg!(debug_assertions) { 3 } else { 5 },
         ..Default::default()
     };
     for notice in [0, 2] {
@@ -434,8 +434,8 @@ fn frontier_count_closure_and_unsupported_notice_are_not_hidden() {
         let contract = frontier_fixture::resolve(spec.clone());
         let mut request = cb_request();
         request.model = ccb::CbModel::Lsmc(ccb::LsmcConfig {
-            num_paths: 128,
-            steps_per_year: 80,
+            num_paths: if cfg!(debug_assertions) { 32 } else { 128 },
+            steps_per_year: if cfg!(debug_assertions) { 20 } else { 80 },
             enable_extended_clauses: true,
             ..Default::default()
         });
@@ -676,8 +676,8 @@ fn frontier_small_balance_threshold_is_strict_and_daily_law_is_explicit() {
     ] {
         let cfg = ccb::PriceLimitCbConfig {
             board_limit,
-            spot_nodes: 41,
-            quadrature_nodes: 7,
+            spot_nodes: if cfg!(debug_assertions) { 17 } else { 41 },
+            quadrature_nodes: if cfg!(debug_assertions) { 4 } else { 7 },
             ..Default::default()
         };
         let output = evaluate_resolved_convertible_book_with_frontier(

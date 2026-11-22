@@ -7794,7 +7794,7 @@ impl CheckedVegaCurvatureImModel {
         })
     }
 
-    /// Strict V16 binding: vega IDs equal model slots; curvature slot IDs explicitly
+    /// Strict registry binding: vega IDs equal model slots; curvature slot IDs explicitly
     /// identify the model factor associated with each registry pair in the same order.
     pub fn bind_registry_v16(
         self,
@@ -8045,7 +8045,7 @@ pub struct GregorySaCvaEulerDiagnosticsV16<T: Real> {
 }
 
 /// Checked two-factor educational proxy, with m=1 and exact zero norms; not a
-/// substitute for the factor classification and all-class MAR50 V16 engine.
+/// substitute for the factor classification and all-class MAR50 [`crate::sa_cva`] engine.
 #[inline]
 pub fn try_evaluate_gregory_sa_cva_and_euler_netting_allocation<T: Real>(
     s: &GregorySaCvaEulerNettingSpec<T>,
@@ -8097,7 +8097,7 @@ pub fn try_evaluate_gregory_sa_cva_and_euler_netting_allocation<T: Real>(
     let w = std::array::from_fn::<_, 2, _>(|i| {
         s.delta_risk_weights[i] * (s.cva_delta_sensitivities[i] - s.cva_hedge_sensitivities[i])
     });
-    let (kd, dk) = crate::sa_cva_v16::norm_v16(&[w[0], w[1], h[0] * 0.1, h[1] * 0.1], |i, j| {
+    let (kd, dk) = crate::sa_cva::norm_v16(&[w[0], w[1], h[0] * 0.1, h[1] * 0.1], |i, j| {
         if i == j {
             T::one()
         } else if i < 2 && j < 2 {
@@ -8107,11 +8107,11 @@ pub fn try_evaluate_gregory_sa_cva_and_euler_netting_allocation<T: Real>(
         }
     })?;
     let (kv, vk) =
-        crate::sa_cva_v16::norm_v16(&[s.vega_risk_weight * s.cva_vega_sensitivity], |_, _| {
+        crate::sa_cva::norm_v16(&[s.vega_risk_weight * s.cva_vega_sensitivity], |_, _| {
             T::one()
         })?;
     let (e_net, ek) =
-        crate::sa_cva_v16::norm_v16(&s.subportfolio_exposures, |i, j| s.exposure_corr_3x3[i][j])?;
+        crate::sa_cva::norm_v16(&s.subportfolio_exposures, |i, j| s.exposure_corr_3x3[i][j])?;
     let alpha = s.cpty_lgd * (-(-s.cpty_hazard_rate * s.horizon_years).exp_m1());
     let euler = std::array::from_fn(|i| {
         if e_net.val() == 0.0 {

@@ -2000,7 +2000,7 @@ mod scalar_jet_tests {
         close(square.d1[0], -2e-300);
         close(square.d2[0][0], -2e-150);
 
-        // R6-B: neither the divided difference nor its moments may lose wide seeds.
+        // Divided-difference moments preserve wide derivative seeds without overflow or underflow.
         let expected = Dual2 {
             val: 1e-300,
             d1: [-2e-300, -1e-300],

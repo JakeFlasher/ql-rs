@@ -23,7 +23,7 @@ use ql_credit::SurvivalProbabilityCurve;
 use ql_curves::DiscountCurve;
 use ql_math::brent_solve;
 use ql_models::{CalibratedSlvModel, HestonParams, SlvLeverageSlice};
-use ql_time::{Date, DayCounter};
+use ql_time::{BusinessDayConvention, Date, DayCounter};
 use ql_vol::black_scholes_price;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -3808,7 +3808,7 @@ pub fn try_roll_cb_lifecycle_with_history(
         Some(history),
     )?;
     Ok(CbLifecycleRoll {
-        paid_cash: lifecycle_paid_cash(contract, valuation_date),
+        paid_cash: lifecycle_paid_cash_with_history(contract, valuation_date, history)?,
         contract: rolled,
     })
 }
@@ -3827,6 +3827,110 @@ fn lifecycle_paid_cash(contract: &ResolvedConvertibleBond, date: Date) -> f64 {
         })
         .map(|e| e.cash_amount)
         .sum()
+}
+
+/// Deterministic cash ledger for a historical replay.  A partial redemption
+/// supplied only through `CbHistoricalState` is intentionally lowered by the
+/// resolver as a zero-cash corporate-action event (the principal is already
+/// reduced at the new valuation).  Add that missing cash leg here while
+/// retaining the event-book coupon/redemption/default legs.
+fn lifecycle_paid_cash_with_history(
+    contract: &ResolvedConvertibleBond,
+    date: Date,
+    history: &crate::state::CbHistoricalState<'_>,
+) -> Result<f64, CbPricingError> {
+    if date < contract.valuation_date {
+        return Err(CbPricingError::InvalidRequest(
+            "backward lifecycle cash ledger".into(),
+        ));
+    }
+    let mut actions: Vec<&CorporateAction> = contract
+        .spec
+        .spec
+        .corporate_actions
+        .iter()
+        .chain(history.corporate_actions.iter())
+        .filter(|action| {
+            matches!(action, CorporateAction::PartialRedemption { .. })
+                && action.date() > contract.valuation_date
+                && action.date() <= date
+        })
+        .collect();
+    actions.sort_by(|left, right| {
+        left.date()
+            .cmp(&right.date())
+            .then(left.canonical_rank().cmp(&right.canonical_rank()))
+            .then(left.source_id().cmp(right.source_id()))
+    });
+    let mut paid = contract
+        .event_book
+        .events
+        .iter()
+        .filter(|event| {
+            event.date > contract.valuation_date
+                && event.date <= date
+                && matches!(
+                    event.kind,
+                    EventKind::Coupon | EventKind::Redemption | EventKind::Default
+                )
+        })
+        .filter(|event| {
+            // Partial-redemption event cash is recomputed below against the
+            // merged principal ledger.  Other redemption events (notably final
+            // maturity redemption) retain their resolved cash amount.
+            !actions.iter().any(|action| {
+                let CorporateAction::PartialRedemption { source_id, .. } = action else {
+                    return false;
+                };
+                let adjusted = contract
+                    .calendar
+                    .adjust(action.date(), BusinessDayConvention::Following)
+                    .ok();
+                event.source_id == *source_id
+                    && (event.date == action.date() || adjusted.is_some_and(|d| event.date == d))
+                    && matches!(event.kind, EventKind::Redemption)
+            })
+        })
+        .map(|event| event.cash_amount)
+        .sum::<f64>();
+    if !paid.is_finite() {
+        return Err(CbPricingError::InvalidRequest(
+            "nonfinite lifecycle cash ledger".into(),
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut principal = contract.state.outstanding_principal;
+    for action in actions {
+        let CorporateAction::PartialRedemption {
+            fraction,
+            source_id,
+            ..
+        } = action
+        else {
+            continue;
+        };
+        if !fraction.is_finite() || *fraction <= 0.0 || *fraction > 1.0 {
+            return Err(CbPricingError::InvalidRequest(
+                "invalid partial-redemption fraction in history".into(),
+            ));
+        }
+        if !seen.insert((source_id.clone(), action.date())) {
+            continue;
+        }
+        paid += principal * *fraction;
+        if !paid.is_finite() {
+            return Err(CbPricingError::InvalidRequest(
+                "nonfinite lifecycle cash ledger".into(),
+            ));
+        }
+        principal *= 1.0 - *fraction;
+        if !principal.is_finite() || principal < 0.0 {
+            return Err(CbPricingError::InvalidRequest(
+                "invalid lifecycle principal ledger".into(),
+            ));
+        }
+    }
+    Ok(paid)
 }
 fn shift_contract_with_reference(
     contract: &ResolvedConvertibleBond,

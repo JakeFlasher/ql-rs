@@ -1216,11 +1216,41 @@ pub fn checked_bond_halt_queue_panel_quote_risk(
     if frozen {
         out.robust_effective_singular_values = effective.singular_values().to_vec();
         let values = effective.singular_values();
-        out.robust_effective_condition = values
-            .last()
-            .filter(|v| **v > 0.0)
-            .map(|v| values[0] / v)
-            .filter(|v| v.is_finite());
+        // The frozen-Huber publication matrix is the matrix actually inverted.
+        // Gate its spectrum before adding ridge/prior rows; otherwise a saturated
+        // quote pair can pass the well-conditioned A0 gate and publish huge risk.
+        let Some(&hi_effective) = values.first() else {
+            out.availability = A::RankDeficient;
+            return Ok(out);
+        };
+        let Some(&lo_effective) = values.last() else {
+            out.availability = A::RankDeficient;
+            return Ok(out);
+        };
+        if values.iter().any(|v| !v.is_finite()) {
+            out.availability = A::RankDeficient;
+            return Ok(out);
+        }
+        let effective_condition = hi_effective / lo_effective;
+        if !effective_condition.is_finite() {
+            out.availability = A::IllConditioned;
+            return Ok(out);
+        }
+        out.robust_effective_condition = Some(effective_condition);
+        if effective.rank(config.singular_relative_tolerance) != free.len()
+            || lo_effective
+                < finite(
+                    config.singular_absolute_tolerance
+                        + config.singular_relative_tolerance * hi_effective,
+                )?
+        {
+            out.availability = A::RankDeficient;
+            return Ok(out);
+        }
+        if effective_condition > config.max_condition {
+            out.availability = A::IllConditioned;
+            return Ok(out);
+        }
     }
     let ridge = match config.method {
         BondHaltQueueRiskMethod::FrozenHuberGaussNewton { ridge } => ridge,

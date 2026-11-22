@@ -1,12 +1,13 @@
 use crate::harness::{
     BenchConfig, ComparisonRow, configured_counts, run_comparison, with_config_override,
 };
-use crate::suites::capital_margin_bnb_v15::benchmark_capital_margin_bnb_v15;
-use crate::suites::ccb_curve_quote_upfront_bnb_v14::benchmark_ccb_multipillar_curve_quote_ift_and_upfront_hedge_bnb;
-use crate::suites::ccb_quote_pullback_bnb_v13::benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge;
+use crate::suites::capital_margin_bnb::benchmark_capital_margin_bnb_v15;
+use crate::suites::ccb_curve_quote_upfront_bnb::benchmark_ccb_multipillar_curve_quote_ift_and_upfront_hedge_bnb;
+use crate::suites::ccb_quote_pullback_bnb::benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge;
 use crate::suites::ccb_suite::benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt;
 use crate::suites::ccb_suite::benchmark_ccb_multiequity_curvature_and_exact_compression;
-use crate::suites::sa_cva_collateral_bnb_v16::benchmark_sa_cva_collateral_bnb_v16;
+use crate::suites::qccp_clearing_frtb_bnb::benchmark_qccp_clearing_frtb_bnb_v17;
+use crate::suites::sa_cva_collateral_bnb::benchmark_sa_cva_collateral_bnb_v16;
 use ql_ad::{Dual, Dual2, Real, TapeVar};
 use ql_credit::asb_recursive_expected_tranche_loss;
 use ql_credit::{
@@ -3621,6 +3622,7 @@ pub fn benchmark_suite_registry() -> &'static [fn(usize) -> ComparisonRow] {
         benchmark_ccb_multipillar_curve_quote_ift_and_upfront_hedge_bnb,
         benchmark_capital_margin_bnb_v15,
         benchmark_sa_cva_collateral_bnb_v16,
+        benchmark_qccp_clearing_frtb_bnb_v17,
     ]
 }
 

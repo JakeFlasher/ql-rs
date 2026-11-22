@@ -113,8 +113,12 @@ pub fn price_cds_swaption_from_curves<T: Real>(
 
     let ann_safe = ann.max_val(T::from_f64(1e-14));
     let eff_fwd = (prot + fep) / ann_safe;
+    // Black is written on the survival-conditional spread.  Front-end
+    // protection is an additive payoff for a non-knockout payer; putting it
+    // into the forward and then also treating the option as knockout would
+    // incorrectly truncate that payoff at the strike.
     let npv = black_cds_option_price(
-        eff_fwd,
+        prot / ann_safe,
         s.strike_spread,
         ann,
         s.vol,
@@ -124,7 +128,7 @@ pub fn price_cds_swaption_from_curves<T: Real>(
         s.recovery,
         s.notional,
         s.is_payer,
-        true,
+        s.knocks_out_on_default,
     );
     CdsSwaptionValuation {
         npv,
@@ -217,10 +221,11 @@ pub fn price_index_cds_swaption<T: Real>(
             fep += w * one_minus_rec * df_te * (T::one() - q_te);
         }
     }
-    let fwd = (prot + fep) / ann.max_val(T::from_f64(1e-14));
+    let ann_safe = ann.max_val(T::from_f64(1e-14));
+    let fwd = (prot + fep) / ann_safe;
     let kadj = s.index_coupon + (s.strike_spread - s.index_coupon) * surv;
     let npv = crate::black_cds_option_price(
-        fwd,
+        prot / ann_safe,
         kadj,
         ann,
         s.vol,
@@ -231,7 +236,11 @@ pub fn price_index_cds_swaption<T: Real>(
         s.notional,
         s.is_payer,
         true,
-    );
+    ) + if s.include_fep && s.is_payer {
+        s.notional * fep
+    } else {
+        T::zero()
+    };
     IndexCdsSwaptionValuation {
         npv,
         fep_adjusted_forward_spread: fwd,

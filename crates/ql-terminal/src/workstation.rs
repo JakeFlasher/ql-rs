@@ -95,7 +95,7 @@ struct CapitalQuoteCacheKey {
 
 impl CapitalQuoteCacheKey {
     fn from_snapshot(
-        snapshot: &crate::capital_quote_v15::CapitalQuoteSnapshotV15,
+        snapshot: &crate::capital_quote::CapitalQuoteSnapshotV15,
         tick: usize,
     ) -> Self {
         let market = &snapshot.market_binding;
@@ -228,14 +228,13 @@ pub struct DeskWorkstation {
     convertible_quote_novation_snapshot:
         Option<crate::scenario::ConvertibleQuoteNovationDeskSnapshot>,
     convertible_multi_pillar_quote_snapshot:
-        Option<crate::curve_quote_v14::ConvertibleMultiPillarQuoteDeskSnapshot>,
+        Option<crate::curve_quote::ConvertibleMultiPillarQuoteDeskSnapshot>,
     convertible_cross_factor_stress_snapshot:
         Option<crate::scenario::ConvertibleCrossFactorStressDeskSnapshot>,
     convertible_predeal_snapshot: Option<crate::scenario::ConvertiblePreDealDeskSnapshot>,
     convertible_credit_stress_snapshot:
         Option<crate::scenario::ConvertibleCreditStressDeskSnapshot>,
-    convertible_capital_quote_snapshot_v15:
-        Option<crate::capital_quote_v15::CapitalQuoteSnapshotV15>,
+    convertible_capital_quote_snapshot_v15: Option<crate::capital_quote::CapitalQuoteSnapshotV15>,
     convertible_margin_risk:
         Option<std::sync::Arc<ql_portfolio::ConvertibleNettingSetMarginRiskReport>>,
     convertible_snapshot_market: Option<MarketSnapshot>,
@@ -522,7 +521,7 @@ impl DeskWorkstation {
     /// snapshots.
     pub fn try_install_convertible_multi_pillar_quote_snapshot(
         &mut self,
-        snapshot: crate::curve_quote_v14::ConvertibleMultiPillarQuoteDeskSnapshot,
+        snapshot: crate::curve_quote::ConvertibleMultiPillarQuoteDeskSnapshot,
     ) -> Result<(), &'static str> {
         snapshot.validate()?;
         if snapshot.base().snapshot.scenario != self.scenario
@@ -540,7 +539,7 @@ impl DeskWorkstation {
 
     pub fn convertible_multi_pillar_quote_snapshot(
         &self,
-    ) -> Option<&crate::curve_quote_v14::ConvertibleMultiPillarQuoteDeskSnapshot> {
+    ) -> Option<&crate::curve_quote::ConvertibleMultiPillarQuoteDeskSnapshot> {
         self.convertible_multi_pillar_quote_snapshot
             .as_ref()
             .filter(|s| {
@@ -556,12 +555,12 @@ impl DeskWorkstation {
         self.convertible_multi_pillar_quote_snapshot = None;
     }
 
-    /// Install an owned V15 capital quote only when it is bound to the live
+    /// Install an owned capital quote only when it is bound to the live
     /// market and scenario.  The cache key carries every market/quote bit and
     /// the capital-spec key, so a normal intraday spot tick cannot reuse it.
     pub fn try_install_convertible_capital_quote_snapshot_v15(
         &mut self,
-        snapshot: crate::capital_quote_v15::CapitalQuoteSnapshotV15,
+        snapshot: crate::capital_quote::CapitalQuoteSnapshotV15,
     ) -> Result<(), &'static str> {
         snapshot.validate()?;
         let market = self.scenario_market();
@@ -579,7 +578,7 @@ impl DeskWorkstation {
 
     pub fn install_convertible_capital_quote_snapshot_v15(
         &mut self,
-        snapshot: crate::capital_quote_v15::CapitalQuoteSnapshotV15,
+        snapshot: crate::capital_quote::CapitalQuoteSnapshotV15,
     ) {
         if self
             .try_install_convertible_capital_quote_snapshot_v15(snapshot)
@@ -592,7 +591,7 @@ impl DeskWorkstation {
 
     pub fn convertible_capital_quote_snapshot_v15(
         &self,
-    ) -> Option<&crate::capital_quote_v15::CapitalQuoteSnapshotV15> {
+    ) -> Option<&crate::capital_quote::CapitalQuoteSnapshotV15> {
         let snapshot = self.convertible_capital_quote_snapshot_v15.as_ref()?;
         let market = self.scenario_market();
         if snapshot.scenario != self.scenario
@@ -1261,6 +1260,119 @@ impl SaCvaWorkstationV16 {
             text.push_str(&s.render_panel());
         } else {
             text.push_str("\nSA-CVA V16 proposal unavailable (not installed or invalidated)\n");
+        }
+        text
+    }
+}
+
+/// Opt-in proposal view for Basel MAR21/MAR23 FRTB-SbM and CRE54 QCCP clearing capital.
+///
+/// The live non-market context is independent of any installed immutable proposal,
+/// and every tick, scenario change, context replacement, or workstation mutation
+/// clears the proposal before mutating live state.
+pub struct FrtbQccpWorkstationV17 {
+    inner: DeskWorkstation,
+    current_context: Arc<ql_portfolio::QccpClearingFrtbContextV17>,
+    installed: Option<Arc<crate::FrtbQccpQuoteSnapshotV17>>,
+}
+
+impl DeskWorkstation {
+    pub fn with_frtb_qccp_context_v17(
+        self,
+        context: ql_portfolio::QccpClearingFrtbContextV17,
+    ) -> FrtbQccpWorkstationV17 {
+        FrtbQccpWorkstationV17 {
+            inner: self,
+            current_context: Arc::new(context),
+            installed: None,
+        }
+    }
+}
+
+impl FrtbQccpWorkstationV17 {
+    pub fn current_context(&self) -> &ql_portfolio::QccpClearingFrtbContextV17 {
+        &self.current_context
+    }
+
+    pub fn replace_context(&mut self, context: ql_portfolio::QccpClearingFrtbContextV17) {
+        self.clear();
+        self.current_context = Arc::new(context);
+    }
+
+    pub fn install(
+        &mut self,
+        snapshot: crate::FrtbQccpQuoteSnapshotV17,
+    ) -> Result<(), &'static str> {
+        let market = self.inner.scenario_market();
+        if snapshot.context() != self.current_context.as_ref()
+            || snapshot.scenario() != self.inner.scenario
+            || snapshot.parameter_version() != self.current_context.parameter_version
+            || snapshot.context().as_of != market.ref_date
+            || !ql_portfolio::same_market_snapshot(snapshot.market_binding(), &market)
+        {
+            return Err("FRTB/QCCP proposal differs from live context/market");
+        }
+        self.installed = Some(Arc::new(snapshot));
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> Option<&crate::FrtbQccpQuoteSnapshotV17> {
+        self.installed.as_deref()
+    }
+
+    pub fn clear(&mut self) {
+        self.installed = None;
+    }
+
+    pub fn inner(&self) -> &DeskWorkstation {
+        &self.inner
+    }
+
+    pub fn into_inner(self) -> DeskWorkstation {
+        self.inner
+    }
+
+    pub fn update_workstation<R>(&mut self, update: impl FnOnce(&mut DeskWorkstation) -> R) -> R {
+        self.clear();
+        update(&mut self.inner)
+    }
+
+    pub fn set_scenario(&mut self, scenario: ScenarioKind) {
+        self.clear();
+        self.inner.set_scenario(scenario);
+    }
+
+    pub fn step_tick(&mut self) -> crate::FrtbQccpWorkstationFrameV17 {
+        self.clear();
+        let legacy = self.inner.step_tick();
+        if self.installed.as_ref().is_some_and(|s| {
+            s.scenario() != legacy.scenario
+                || !ql_portfolio::same_market_snapshot(s.market_binding(), &legacy.market)
+        }) {
+            self.clear();
+        }
+        let availability = if self.installed.is_some() {
+            crate::FrtbQccpAvailabilityV17::Proposal
+        } else {
+            crate::FrtbQccpAvailabilityV17::Unavailable
+        };
+        crate::FrtbQccpWorkstationFrameV17 {
+            legacy,
+            snapshot: self.installed.clone(),
+            availability,
+        }
+    }
+
+    pub fn render_dashboard(
+        &self,
+        frame: &crate::FrtbQccpWorkstationFrameV17,
+        ansi_color: bool,
+    ) -> String {
+        let mut text = self.inner.render_dashboard(&frame.legacy, ansi_color);
+        if let Some(s) = &frame.snapshot {
+            text.push_str(&s.render_panel());
+        } else {
+            text.push_str("\nFRTB/QCCP V17 proposal unavailable (not installed or invalidated)\n");
         }
         text
     }

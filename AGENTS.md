@@ -1,18 +1,11 @@
 # Workspace rules
 
-- Main session plans and reviews before implementations or execution
-- Main session always spawns multiple parallel `codex` agents (`codex exec --yolo -c model="gpt-6-astra" -c model_reasoning_effort="max"`), each responsible for a smaller, pairwise-disjoint component with its own separate component-specific prompt; worker agents execute only their assigned slice without spawning nested workers.
-- Before `codex` agents return, the main session actively reviews all previous work/diffs and drafts, splits, reviews, and polishes the next-round component prompts until nothing remains to prepare, finalizing them when `codex` returns.
-- Make the final smallest and maintainable codebase; makeuseful change; prefer deletion and reuse, however, conduct full speculative
-  abstractions, dependencies or infrastructure if code refactoring benefits more!
-- Keep mathematical/functional correctness tests and essential runtime guards,
-  including financial input validation; run relevant tests and consolidate redundant cases.
-- Do not add policy gates, audit/fingerprint tooling or process scaffoldingss
-- Keep docs/comments brief, current and useful; no duplicate prose or project-history
-  ledgers. Keep plans/scratch outside the repo in `CLEANUP_RUN_DIR`.
-- Preserve user work, public contracts, numerical behavior, observable deterministic
-  ordering and local assets, make repair when possible; only conduct overwriting when fatal problems or logic faults occur. Keep local dependencies/research
-  on disk and out of commits; restore missing build dependencies with
-  `scripts/restore_local_dependencies.sh`.
-- Return the complete diff and results for main-session review; commit, push or publish
-  only when authorized. Publish benchmark results only with an explicit `--write-report` invocation.
+- Plan and review in the coordinator session before implementation or execution.
+- Decompose multi-agent execution across parallel native `swarm` workers pinned to `model: "gemini-4-carbon-high"` (`workspace: "share"` for concurrent authors, `"inherit"` for read-only verifiers), each owning a small, self-contained, pairwise-disjoint file slice; workers execute only their assigned slice without spawning nested workers or `codex` CLI sub-processes.
+- While workers run, actively review completed diffs and mathematical/edge-case invariants, prepare next-stage briefs and verification checks, and review and land every `share`/`branch` worker's diff before calling `swarm(action="kill", ...)`.
+- Keep the codebase small and maintainable: make useful changes, prefer deletion and reuse, and refactor abstractions, dependencies, or infrastructure only when the simplification benefit is clear.
+- Keep mathematical and functional correctness tests and essential runtime guards, including financial input validation; run relevant tests and consolidate redundant cases.
+- Do not add policy gates, audit/fingerprint tooling, or process scaffolding.
+- Keep docs and comments brief, current, and domain-focused, with no duplicate prose or project-history ledgers. Keep scratch files and plans outside the repository.
+- Preserve user work, public contracts, numerical behavior, observable deterministic ordering, and local assets; repair in place rather than overwriting unless fixing a fatal logic fault. Keep local dependencies and research checkouts on disk and out of commits; restore missing build dependencies with `scripts/restore_local_dependencies.sh`.
+- Return complete diffs and verification results for coordinator review; commit, push, or publish only when authorized. Publish benchmark scorecards only via an explicit `--write-report` invocation.

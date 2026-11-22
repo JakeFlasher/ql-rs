@@ -1,7 +1,7 @@
-//! W16-K3A: Securities Law Art. 44 / CSRC Announcement〔2026〕4.
-//! W16-R2a legal correction: CSRC Order 219 `[2023]` is Futures Exchange
-//! Administrative Measures, NOT the short-swing instrument. This filename is
-//! retained for coordination. HypotheticalCrossSecurity is counterfactual.
+//! Securities Law Art. 44 and CSRC Announcement〔2026〕No. 4 short-swing ledger.
+//! Note: CSRC Order 219 `[2023]` governs futures exchanges rather than short-swing
+//! disgorgement; the `csrc219` module suffix is retained for API compatibility, and
+//! `HypotheticalCrossSecurity` models counterfactual cross-security pairing.
 //!
 //! [Official provisions](https://www.csrc.gov.cn/csrc/c101954/c7618648/content.shtml)
 //! apply from 2026-04-07. Inputs are resolved legal facts, not legal advice.
@@ -770,6 +770,17 @@ fn entitled_units(
     }
     Ok(total)
 }
+fn same_variety_equivalent_units(
+    trade: &ShortSwingTradeV16,
+    native_units: u64,
+) -> Result<u64, CbPricingError> {
+    let ratio = ExactRatio::integer(u128::from(native_units))
+        .times(&trade.same_variety_units_per_native)?;
+    ratio
+        .whole()
+        .map_err(|_| unresolved("same-variety stock quantity is fractional"))
+}
+
 fn coverage_with_sold(
     c: &W16K3aConfigV16,
     s: &W16K3aStateV16,
@@ -882,7 +893,10 @@ fn historical_coverage(
                     && t.registered_at > trade.registered_at
                     && t.registered_at <= s.snapshot.last_at
             }) {
-                let delta = i128::from(movement.native_units);
+                let delta = i128::from(same_variety_equivalent_units(
+                    movement,
+                    movement.native_units,
+                )?);
                 held = if movement.side == ShortSwingSideV16::Buy {
                     held.checked_sub(delta)
                 } else {
@@ -896,7 +910,10 @@ fn historical_coverage(
                 && subject(c, &trade.counterparty, iss, &trade.registered_at)? != trade.subject
             {
                 held = held
-                    .checked_add(i128::from(trade.native_units))
+                    .checked_add(i128::from(same_variety_equivalent_units(
+                        trade,
+                        trade.native_units,
+                    )?))
                     .ok_or_else(v11_numeric)?;
             }
             if held < 0 {
@@ -2036,7 +2053,7 @@ fn register_trades(
             && sec.variety == ShortSwingVarietyV16::Stock
             && subject(c, &t.counterparty, &sec.art44_issuer, &t.registered_at)? != t.subject
         {
-            t.native_units
+            same_variety_equivalent_units(&t, t.native_units)?
         } else {
             0
         };

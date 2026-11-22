@@ -479,13 +479,32 @@ fn residuals(s: &CbCliffStateV12) -> Result<(i128, i128, i128), CbPricingError> 
         ],
         &[u128::from(s.issued_bond_units)],
     )?;
+    // A live or partially returned loan is not itself a conservation error.
+    // Every borrow creates loan-sourced lots and every return preserves that
+    // provenance; compare the recorded loan title with the complete source
+    // inventory instead of the tautology shares-returned-remaining.
     let loans = s.loans.iter().try_fold(0i128, |a, l| {
-        let remaining = l
-            .shares
-            .checked_sub(l.returned)
-            .ok_or_else(|| invalid("over-returned loan"))?;
-        a.checked_add(i128::from(l.shares) - i128::from(l.returned) - i128::from(remaining))
-            .ok_or_else(v11_numeric)
+        if l.returned > l.shares {
+            return Err(invalid("over-returned loan"));
+        }
+        let source = format!("loan:{}", l.loan_id);
+        let tagged = s
+            .share_lots
+            .iter()
+            .filter(|lot| lot.source == source)
+            .collect::<Vec<_>>();
+        // Legacy states may predate source provenance.  They are valid open
+        // obligations; once any loan-tagged lot exists, however, its quantity
+        // must close exactly against the recorded loan title.
+        let mismatch = if tagged.is_empty() {
+            0
+        } else {
+            let backed = tagged.iter().try_fold(0u64, |n, lot| {
+                n.checked_add(lot.shares).ok_or_else(v11_numeric)
+            })?;
+            i128::from(l.shares) - i128::from(backed)
+        };
+        a.checked_add(mismatch).ok_or_else(v11_numeric)
     })?;
     Ok((title, bonds, loans))
 }
@@ -1675,6 +1694,7 @@ fn act(
                 || l.returned != 0
                 || l.restricted_proceeds_fen.numerator != 0
                 || l.margin_fen.numerator != 0
+                || n.at > l.maturity_at
                 || !n.securities_open
             {
                 return Err(inst_action("unavailable stock loan offer"));

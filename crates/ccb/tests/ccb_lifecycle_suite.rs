@@ -2287,6 +2287,26 @@ fn w16_independent_call_waivers_preserve_other_owner_history() {
     assert!(c.state.soft_call_active);
     assert!(c.state.in_call_waiver);
 }
+
+#[test]
+fn w17_history_only_partial_redemption_pays_cash_once() {
+    let original = resolve(spec(d(2, 1)), d(1, 2));
+    let action = CorporateAction::PartialRedemption {
+        effective_date: d(1, 5),
+        fraction: 0.20,
+        source_id: "history-only-partial".into(),
+    };
+    let history = CbHistoricalState {
+        closes: &[],
+        corporate_actions: std::slice::from_ref(&action),
+        observed_at: Timestamp("2024-01-10T16:00:00+08:00".into()),
+        missing_observation_policy: MissingObservationPolicy::Skip,
+    };
+    let rolled = try_roll_cb_lifecycle_with_history(&original, d(1, 10), &history).unwrap();
+    assert_eq!(rolled.contract.state.outstanding_principal, 80.0);
+    assert_eq!(rolled.paid_cash, 20.0);
+}
+
 #[test]
 fn w16_amortization_default_same_date_uses_cashflow_before_default() {
     let mut s = spec(d(2, 1));

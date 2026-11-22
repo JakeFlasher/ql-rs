@@ -1,8 +1,31 @@
 # ql-rs
 
-A Rust quantitative-finance workspace with scalar-generic pricing, automatic
-differentiation, curve calibration, simulation, portfolio risk and a terminal
-workstation.
+A 24-crate Rust quantitative-finance workspace with scalar-generic pricing (`f64`,
+SIMD, forward `Dual`/`Dual2`, reverse `ArenaTape`), implicit-differentiation (`IFT`)
+calibration, PDE/COS/FFT/Monte Carlo engines, Chinese convertible and exchangeable
+bond (`ccb`) analytics, counterparty and regulatory capital engines, branch-and-bound
+portfolio optimization, a terminal desk workstation, and a 166-suite benchmark harness.
+
+## Scope
+
+- **Core pricing and calibration:** multi-curve OIS/IBOR/RFR discounting, SVI/eSSVI/SABR
+  volatility surfaces, Heston/Bates/rough-volatility/Lévy/Cheyette/G2++ models, ADI PDEs,
+  Longstaff–Schwartz and primal-dual Monte Carlo, and cross-asset exotics across rates,
+  credit, inflation, FX, commodities, equities, and structured fixed income.
+- **Chinese convertible and exchangeable bonds (`ccb`):** immutable SSE/SZSE contract and
+  calendar resolution, Tsiveriotis–Fernandes / CRR trees, AFV PDE, LSMC, continuous-time
+  jump/VWAP-reset/halt-queue/price-cage PIDE and panel IFT calibration, bondholder
+  governance (cliff locks, M&A compensation, A-H Connect, buybacks, CSRC Orders 180 and
+  219), and statutory restructuring / insolvency (EBL reorganization, EB trust margin,
+  substantive consolidation, capital-reserve conversion, SPC 2022 misrepresentation).
+- **Counterparty risk, regulatory capital, and portfolio optimization:** bilateral XVA,
+  ISDA SIMM and Chebyshev dynamic IM/MVA, `SA-CCR`, `BA-CVA`, `SA-CVA`, `FRTB-SbM + RRAO`,
+  and Basel `CRE54` / NFRA `QCCP` central-clearing capital, paired with `PortfolioDag`
+  caching, coherent risk/allocation engines, and certified outward-rounded interval
+  branch-and-bound (`BnB`) optimization with `Dual2` quote sensitivities.
+- **Workstation and benchmarks:** `ql-terminal` renders a 148-tab Braille/ANSI risk
+  workstation and live regulatory quote-jet panels; `ql-benches` runs 166 statistical
+  timing and numerical-parity suites.
 
 ## Build, test and run
 
@@ -30,7 +53,7 @@ python3 -B -m unittest discover -s scripts -p test_restore_local_dependencies.py
 
 ## Architecture and numerical scope
 
-- [Architecture and crate map](knowledge_base/05_BLUEPRINT_MODERN_RUST_QUANTLIB.md)
+- [Architecture and 24-crate map](knowledge_base/05_BLUEPRINT_MODERN_RUST_QUANTLIB.md)
 - [API failure and compatibility contracts](docs/API_FAILURE_CONTRACTS.md)
 - [Numerical methods and assumptions](knowledge_base/04_SOTA_QUANT_COMPUTING_PARADIGMS.md)
 - [Cross-domain approximation formulas](docs/ANALYTICAL_APPROXIMATIONS.md)
@@ -43,7 +66,7 @@ cases test its mathematical behavior.
 ## Benchmarks
 
 The [scorecard](crates/ql-benches/BENCHMARK_RESULTS.md) compares Rust baselines
-with optimized Rust implementations. See the
+with optimized Rust implementations across 166 suites. See the
 [methodology](knowledge_base/07_BENCHMARK_METHODOLOGY_AND_STUDY.md) for workloads
 and interpretation.
 

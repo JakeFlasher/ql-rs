@@ -1950,3 +1950,675 @@ mod sa_cva_v16_regressions {
         assert!(wrapper.snapshot().is_none());
     }
 }
+
+mod frtb_qccp_v17_regressions {
+    use ql_ad::Dual2;
+    use ql_portfolio::*;
+    use ql_terminal::{
+        DeskWorkstation, FRTB_QCCP_OUTPUT_NAMES_V17, FRTB_QCCP_PROOF_SCOPE_V17,
+        FrtbQccpAvailabilityV17, FrtbQccpOutputJetV17, FrtbQccpQuoteSnapshotV17,
+        FrtbQccpWorkstationFrameV17, FrtbQccpWorkstationV17, ScenarioKind, WorkstationFrameData,
+    };
+    use ql_xva::*;
+    use std::sync::Arc;
+
+    fn sample_sbm() -> FrtbSbmSpecV17<f64> {
+        FrtbSbmSpecV17 {
+            profile: FrtbSbmRegulatoryProfileV17::BaselMar21,
+            buckets: vec![
+                FrtbSbmBucketV17 {
+                    risk_class: FrtbSbmRiskClassV17::Girr,
+                    bucket_id: 1,
+                    delta_sensitivities: vec![3.0, -1.2],
+                    delta_risk_weights: vec![0.017, 0.017],
+                    vega_sensitivities: vec![0.9, 0.6],
+                    vega_risk_weights: vec![0.25, 0.25],
+                    curvature_up_pnl: vec![-0.08, 0.03],
+                    curvature_down_pnl: vec![0.05, -0.04],
+                    curvature_shock_weights: vec![0.017, 0.017],
+                    intra_bucket_corr: vec![1.0, 0.40, 0.40, 1.0],
+                },
+                FrtbSbmBucketV17 {
+                    risk_class: FrtbSbmRiskClassV17::Girr,
+                    bucket_id: 2,
+                    delta_sensitivities: vec![2.1, -0.7],
+                    delta_risk_weights: vec![0.017, 0.017],
+                    vega_sensitivities: vec![0.7, 0.5],
+                    vega_risk_weights: vec![0.25, 0.25],
+                    curvature_up_pnl: vec![-0.06, 0.02],
+                    curvature_down_pnl: vec![0.04, -0.03],
+                    curvature_shock_weights: vec![0.017, 0.017],
+                    intra_bucket_corr: vec![1.0, 0.35, 0.35, 1.0],
+                },
+                FrtbSbmBucketV17 {
+                    risk_class: FrtbSbmRiskClassV17::Equity,
+                    bucket_id: 1,
+                    delta_sensitivities: vec![1.8, -0.5],
+                    delta_risk_weights: vec![0.30, 0.35],
+                    vega_sensitivities: vec![0.8, 0.4],
+                    vega_risk_weights: vec![0.40, 0.40],
+                    curvature_up_pnl: vec![-0.65, 0.15],
+                    curvature_down_pnl: vec![0.45, -0.25],
+                    curvature_shock_weights: vec![0.30, 0.35],
+                    intra_bucket_corr: vec![1.0, 0.25, 0.25, 1.0],
+                },
+            ],
+            inter_bucket_corr: vec![FrtbSbmInterBucketCorrelationV17 {
+                risk_class: FrtbSbmRiskClassV17::Girr,
+                left_bucket: 1,
+                right_bucket: 2,
+                rho: 0.35,
+            }],
+            exotic_residual_notionals: vec![6.0],
+            other_residual_notionals: vec![15.0],
+        }
+    }
+
+    fn sample_qccp() -> QccpSpecV17<f64> {
+        QccpSpecV17 {
+            profile: QccpRegulatoryProfileV17::BaselCre54,
+            accounts: vec![
+                QccpAccountEadV17 {
+                    account_id: "house-a".into(),
+                    member_id: "cm-a".into(),
+                    identity: QccpSubAccountIdentityV17::House,
+                    ead: 30.0,
+                    client_protection: None,
+                },
+                QccpAccountEadV17 {
+                    account_id: "client-prot-a".into(),
+                    member_id: "cm-a".into(),
+                    identity: QccpSubAccountIdentityV17::Client,
+                    ead: 45.0,
+                    client_protection: Some(QccpClientProtectionV17::Protected),
+                },
+                QccpAccountEadV17 {
+                    account_id: "client-unprot-b".into(),
+                    member_id: "cm-b".into(),
+                    identity: QccpSubAccountIdentityV17::Client,
+                    ead: 25.0,
+                    client_protection: Some(QccpClientProtectionV17::Unprotected),
+                },
+            ],
+            default_funds: vec![
+                QccpDefaultFundV17 {
+                    member_id: "cm-a".into(),
+                    member_prefunded: 20.0,
+                    ccp_own_prefunded: 12.0,
+                },
+                QccpDefaultFundV17 {
+                    member_id: "cm-b".into(),
+                    member_prefunded: 15.0,
+                    ccp_own_prefunded: 12.0,
+                },
+            ],
+            non_qccp_cap: Some(5.0),
+        }
+    }
+
+    fn build_spec(
+        desk: &DeskWorkstation,
+        routes: Vec<QccpClearingFrtbRouteV17>,
+    ) -> QccpClearingFrtbBnbSpecV17<2> {
+        QccpClearingFrtbBnbSpecV17 {
+            context: QccpClearingFrtbContextV17 {
+                as_of: desk.base_market.ref_date,
+                scenario_tag: format!("{:?}", desk.scenario),
+                reporting_currency: "CNY".into(),
+                parameter_version: FRTB_SBM_QCCP_VERSION_V17.into(),
+                quotes: vec![
+                    QccpClearingQuoteCoordinateV17 {
+                        id: "cny-ois-2y".into(),
+                        raw_value: 0.022,
+                        unit: 0.01,
+                        display_bump: 1.0e-4,
+                    },
+                    QccpClearingQuoteCoordinateV17 {
+                        id: "csi300-vol".into(),
+                        raw_value: 0.035,
+                        unit: 0.01,
+                        display_bump: 1.0e-4,
+                    },
+                ],
+            },
+            sbm: sample_sbm(),
+            qccp: sample_qccp(),
+            axes: QccpClearingFrtbAxesV17 {
+                routes,
+                books: vec![
+                    QccpClearingFrtbBookV17::Trading,
+                    QccpClearingFrtbBookV17::Banking,
+                ],
+                compression_lots: vec![0, 1],
+                quote_hedges: vec![vec![0.0, 0.0], vec![0.10, 0.15]],
+                client_account_routes: vec![None, Some(1)],
+                default_fund_routes: vec![0, 1],
+            },
+            capital_cap: None,
+        }
+    }
+
+    #[test]
+    fn compile_time_frtb_qccp_v17_api_and_compat_reexports() {
+        fn assert_static_val<T: 'static + Clone + std::fmt::Debug + PartialEq>() {}
+        assert_static_val::<FrtbQccpOutputJetV17>();
+        assert_static_val::<FrtbQccpQuoteSnapshotV17>();
+        assert_static_val::<FrtbQccpWorkstationFrameV17>();
+
+        // Verify clean module names, hidden compatibility aliases, and prelude re-exports.
+        let _: [&str; 16] = ql_terminal::frtb_qccp_quote::FRTB_QCCP_OUTPUT_NAMES_V17;
+        let _: [&str; 16] = ql_terminal::frtb_qccp_quote_v17::FRTB_QCCP_OUTPUT_NAMES_V17;
+        let _: [&str; 16] = ql_terminal::prelude::FRTB_QCCP_OUTPUT_NAMES_V17;
+        let _: usize = std::mem::size_of::<
+            ql_terminal::curve_quote::ConvertibleMultiPillarQuoteDeskSnapshot,
+        >();
+        let _: usize = std::mem::size_of::<
+            ql_terminal::curve_quote_v14::ConvertibleMultiPillarQuoteDeskSnapshot,
+        >();
+        let _: usize = std::mem::size_of::<ql_terminal::capital_quote::CapitalQuoteSnapshotV15>();
+        let _: usize =
+            std::mem::size_of::<ql_terminal::capital_quote_v15::CapitalQuoteSnapshotV15>();
+        let _: usize = std::mem::size_of::<ql_terminal::sa_cva_quote::SaCvaQuoteSnapshotV16>();
+        let _: usize = std::mem::size_of::<ql_terminal::sa_cva_quote_v16::SaCvaQuoteSnapshotV16>();
+
+        assert_eq!(
+            FRTB_QCCP_OUTPUT_NAMES_V17,
+            [
+                "sbm_delta",
+                "sbm_vega",
+                "sbm_curvature",
+                "sbm_low",
+                "sbm_medium",
+                "sbm_high",
+                "sbm_charge",
+                "rrao_exotic",
+                "rrao_other",
+                "k_ccp",
+                "qccp_trade_capital",
+                "qccp_df_capital",
+                "k_cm",
+                "bilateral_capital",
+                "qccp_capital",
+                "objective",
+            ]
+        );
+        assert!(!FRTB_QCCP_PROOF_SCOPE_V17.is_empty());
+
+        let _: fn(&FrtbQccpOutputJetV17) -> &'static str = FrtbQccpOutputJetV17::id;
+        let _: fn(&FrtbQccpOutputJetV17) -> &str = FrtbQccpOutputJetV17::unit;
+        let _: fn(&FrtbQccpOutputJetV17) -> f64 = FrtbQccpOutputJetV17::value;
+        let _: fn(&FrtbQccpOutputJetV17) -> &[f64] = FrtbQccpOutputJetV17::gradient;
+        let _: fn(&FrtbQccpOutputJetV17) -> &[Vec<f64>] = FrtbQccpOutputJetV17::hessian;
+        let _: fn(&FrtbQccpOutputJetV17) -> &[String] = FrtbQccpOutputJetV17::quote_ids;
+        let _: fn(&FrtbQccpOutputJetV17) -> &str = FrtbQccpOutputJetV17::parameter_version;
+        let _: fn(&FrtbQccpOutputJetV17) -> &'static str = FrtbQccpOutputJetV17::proof_scope;
+        let _: fn(&FrtbQccpOutputJetV17) -> bool = FrtbQccpOutputJetV17::branch_local_smooth;
+
+        let _: fn(
+            &PreparedQccpClearingFrtbBnbV17<2>,
+            &QccpClearingFrtbBnbReportV17<2>,
+            MarketSnapshot,
+            ScenarioKind,
+            &str,
+        ) -> Result<FrtbQccpQuoteSnapshotV17, &'static str> =
+            FrtbQccpQuoteSnapshotV17::from_report::<2>;
+        let _: fn(&FrtbQccpQuoteSnapshotV17) -> &QccpClearingFrtbContextV17 =
+            FrtbQccpQuoteSnapshotV17::context;
+        let _: fn(&FrtbQccpQuoteSnapshotV17) -> &[FrtbQccpOutputJetV17] =
+            FrtbQccpQuoteSnapshotV17::outputs;
+        let _: for<'a, 'b> fn(
+            &'a FrtbQccpQuoteSnapshotV17,
+            &'b str,
+        ) -> Option<&'a FrtbQccpOutputJetV17> = FrtbQccpQuoteSnapshotV17::output;
+        let _: fn(&FrtbQccpQuoteSnapshotV17) -> &MarketSnapshot =
+            FrtbQccpQuoteSnapshotV17::market_binding;
+        let _: fn(&FrtbQccpQuoteSnapshotV17) -> ScenarioKind = FrtbQccpQuoteSnapshotV17::scenario;
+        let _: fn(&FrtbQccpQuoteSnapshotV17) -> &str = FrtbQccpQuoteSnapshotV17::parameter_version;
+        let _: fn(&FrtbQccpQuoteSnapshotV17) -> &'static str =
+            FrtbQccpQuoteSnapshotV17::proof_scope;
+        let _: fn(&FrtbQccpQuoteSnapshotV17) -> bool =
+            FrtbQccpQuoteSnapshotV17::branch_local_smooth;
+        let _: fn(&FrtbQccpQuoteSnapshotV17) -> &FrtbSbmReportV17<f64> =
+            FrtbQccpQuoteSnapshotV17::sbm;
+        let _: fn(&FrtbQccpQuoteSnapshotV17) -> Option<&QccpReportV17<f64>> =
+            FrtbQccpQuoteSnapshotV17::qccp;
+        let _: fn(&FrtbQccpQuoteSnapshotV17) -> &QccpClearingFrtbDecisionV17 =
+            FrtbQccpQuoteSnapshotV17::decision;
+        let _: fn(&FrtbQccpQuoteSnapshotV17) -> QccpClearingFrtbBoundV17 =
+            FrtbQccpQuoteSnapshotV17::interval_proof;
+        let _: fn(&FrtbQccpQuoteSnapshotV17) -> String = FrtbQccpQuoteSnapshotV17::render_panel;
+
+        let _: fn(DeskWorkstation, QccpClearingFrtbContextV17) -> FrtbQccpWorkstationV17 =
+            DeskWorkstation::with_frtb_qccp_context_v17;
+        let _: fn(&FrtbQccpWorkstationV17) -> &QccpClearingFrtbContextV17 =
+            FrtbQccpWorkstationV17::current_context;
+        let _: fn(&mut FrtbQccpWorkstationV17, QccpClearingFrtbContextV17) =
+            FrtbQccpWorkstationV17::replace_context;
+        let _: fn(
+            &mut FrtbQccpWorkstationV17,
+            FrtbQccpQuoteSnapshotV17,
+        ) -> Result<(), &'static str> = FrtbQccpWorkstationV17::install;
+        let _: fn(&FrtbQccpWorkstationV17) -> Option<&FrtbQccpQuoteSnapshotV17> =
+            FrtbQccpWorkstationV17::snapshot;
+        let _: fn(&mut FrtbQccpWorkstationV17) = FrtbQccpWorkstationV17::clear;
+        let _: fn(&FrtbQccpWorkstationV17) -> &DeskWorkstation = FrtbQccpWorkstationV17::inner;
+        let _: fn(FrtbQccpWorkstationV17) -> DeskWorkstation = FrtbQccpWorkstationV17::into_inner;
+        let _: fn(&mut FrtbQccpWorkstationV17, ScenarioKind) = FrtbQccpWorkstationV17::set_scenario;
+        let _: fn(&mut FrtbQccpWorkstationV17) -> FrtbQccpWorkstationFrameV17 =
+            FrtbQccpWorkstationV17::step_tick;
+        let _: fn(&FrtbQccpWorkstationV17, &FrtbQccpWorkstationFrameV17, bool) -> String =
+            FrtbQccpWorkstationV17::render_dashboard;
+        let _ = |f: FrtbQccpWorkstationFrameV17| -> (
+            WorkstationFrameData,
+            Option<Arc<FrtbQccpQuoteSnapshotV17>>,
+            FrtbQccpAvailabilityV17,
+        ) { (f.legacy, f.snapshot, f.availability) };
+    }
+
+    #[test]
+    fn qccp_and_bilateral_snapshots_populate_all_sixteen_jets_and_render_panel() {
+        let desk = DeskWorkstation::new();
+
+        // QCCP route winner
+        let qccp_spec = build_spec(&desk, vec![QccpClearingFrtbRouteV17::Qccp]);
+        let prepared_q = prepare_qccp_clearing_frtb_bnb_v17(&qccp_spec).unwrap();
+        let report_q = solve_qccp_clearing_frtb_bnb_v17(&prepared_q, usize::MAX).unwrap();
+        let snap_q = FrtbQccpQuoteSnapshotV17::from_report(
+            &prepared_q,
+            &report_q,
+            desk.base_market.clone(),
+            desk.scenario,
+            FRTB_SBM_QCCP_VERSION_V17,
+        )
+        .unwrap();
+        assert_eq!(snap_q.outputs().len(), 16);
+        assert!(snap_q.branch_local_smooth());
+        assert!(snap_q.qccp().is_some());
+        assert_eq!(snap_q.decision().route, QccpClearingFrtbRouteV17::Qccp);
+        assert_eq!(snap_q.parameter_version(), FRTB_SBM_QCCP_VERSION_V17);
+        assert_eq!(snap_q.proof_scope(), FRTB_QCCP_PROOF_SCOPE_V17);
+        assert!(snap_q.output("missing_id").is_none());
+
+        for (idx, &name) in FRTB_QCCP_OUTPUT_NAMES_V17.iter().enumerate() {
+            let jet = snap_q.output(name).expect("named output must exist");
+            assert_eq!(jet.id(), name);
+            assert_eq!(snap_q.outputs()[idx].id(), name);
+            assert!(!jet.unit().is_empty());
+            assert!(jet.value().is_finite());
+            assert_eq!(jet.gradient().len(), 2);
+            assert_eq!(jet.hessian().len(), 2);
+            assert!(jet.hessian().iter().all(|r| r.len() == 2));
+            assert!((jet.hessian()[0][1] - jet.hessian()[1][0]).abs() <= 1e-12);
+            assert_eq!(jet.quote_ids(), &["cny-ois-2y", "csi300-vol"]);
+            assert_eq!(jet.parameter_version(), FRTB_SBM_QCCP_VERSION_V17);
+            assert_eq!(jet.proof_scope(), FRTB_QCCP_PROOF_SCOPE_V17);
+            assert!(jet.branch_local_smooth());
+        }
+        let sbm_sum = snap_q.output("sbm_delta").unwrap().value()
+            + snap_q.output("sbm_vega").unwrap().value()
+            + snap_q.output("sbm_curvature").unwrap().value();
+        assert!((sbm_sum - snap_q.output("sbm_charge").unwrap().value()).abs() <= 1e-10);
+        assert!(snap_q.output("k_ccp").unwrap().value() > 0.0);
+        assert!(snap_q.output("qccp_trade_capital").unwrap().value() > 0.0);
+        assert!(snap_q.output("qccp_df_capital").unwrap().value() > 0.0);
+        assert!(snap_q.output("k_cm").unwrap().value() > 0.0);
+        assert!(
+            snap_q.output("qccp_capital").unwrap().value()
+                > snap_q.output("bilateral_capital").unwrap().value()
+        );
+        assert!(
+            snap_q
+                .interval_proof()
+                .contains(snap_q.output("objective").unwrap().value())
+        );
+
+        let panel_q = snap_q.render_panel();
+        for &name in &FRTB_QCCP_OUTPUT_NAMES_V17 {
+            assert!(panel_q.contains(name), "panel missing {name}");
+        }
+        assert!(panel_q.contains("branch-local smooth"));
+
+        // Bilateral route winner: QCCP-specific outputs are finite zero jets
+        let bilat_spec = build_spec(&desk, vec![QccpClearingFrtbRouteV17::Bilateral]);
+        let prepared_b = prepare_qccp_clearing_frtb_bnb_v17(&bilat_spec).unwrap();
+        let report_b = solve_qccp_clearing_frtb_bnb_v17(&prepared_b, usize::MAX).unwrap();
+        let snap_b = FrtbQccpQuoteSnapshotV17::from_report(
+            &prepared_b,
+            &report_b,
+            desk.base_market.clone(),
+            desk.scenario,
+            FRTB_SBM_QCCP_VERSION_V17,
+        )
+        .unwrap();
+        assert_eq!(snap_b.outputs().len(), 16);
+        assert!(snap_b.qccp().is_none());
+        for zero_name in [
+            "k_ccp",
+            "qccp_trade_capital",
+            "qccp_df_capital",
+            "k_cm",
+            "qccp_capital",
+        ] {
+            let jet = snap_b.output(zero_name).unwrap();
+            assert_eq!(jet.value(), 0.0);
+            assert_eq!(jet.gradient(), &[0.0, 0.0]);
+            assert_eq!(jet.hessian(), &[vec![0.0, 0.0], vec![0.0, 0.0]]);
+        }
+        assert!(snap_b.output("bilateral_capital").unwrap().value() > 0.0);
+        assert!(
+            snap_b.output("objective").unwrap().value()
+                >= snap_b.output("bilateral_capital").unwrap().value()
+        );
+
+        // Kinked / non-differentiable SbM sets branch_local_smooth == false
+        let mut kink_spec = bilat_spec;
+        kink_spec.sbm.exotic_residual_notionals = vec![0.0];
+        let prepared_k = prepare_qccp_clearing_frtb_bnb_v17(&kink_spec).unwrap();
+        let report_k = solve_qccp_clearing_frtb_bnb_v17(&prepared_k, usize::MAX).unwrap();
+        let snap_k = FrtbQccpQuoteSnapshotV17::from_report(
+            &prepared_k,
+            &report_k,
+            desk.base_market.clone(),
+            desk.scenario,
+            FRTB_SBM_QCCP_VERSION_V17,
+        )
+        .unwrap();
+        assert!(!snap_k.branch_local_smooth());
+        assert!(snap_k.outputs().iter().all(|j| !j.branch_local_smooth()));
+        assert!(snap_k.render_panel().contains("non-smooth/kinked"));
+    }
+
+    #[test]
+    fn from_report_rejects_topology_status_context_enclosure_and_jet_corruptions() {
+        let desk = DeskWorkstation::new();
+        let spec = build_spec(
+            &desk,
+            vec![
+                QccpClearingFrtbRouteV17::Bilateral,
+                QccpClearingFrtbRouteV17::Qccp,
+            ],
+        );
+        let prepared = prepare_qccp_clearing_frtb_bnb_v17(&spec).unwrap();
+        let valid_report = solve_qccp_clearing_frtb_bnb_v17(&prepared, usize::MAX).unwrap();
+        let market = desk.base_market.clone();
+
+        // Budget-limited report rejected
+        let budget_limited = solve_qccp_clearing_frtb_bnb_v17(&prepared, 1).unwrap();
+        assert_eq!(
+            budget_limited.status,
+            QccpClearingFrtbSearchStatusV17::BudgetLimited
+        );
+        assert!(
+            FrtbQccpQuoteSnapshotV17::from_report(
+                &prepared,
+                &budget_limited,
+                market.clone(),
+                desk.scenario,
+                FRTB_SBM_QCCP_VERSION_V17,
+            )
+            .is_err()
+        );
+
+        // Infeasible grid rejected
+        let mut infeasible_spec = spec.clone();
+        infeasible_spec.capital_cap = Some(0.0);
+        let prepared_inf = prepare_qccp_clearing_frtb_bnb_v17(&infeasible_spec).unwrap();
+        let infeasible_report =
+            solve_qccp_clearing_frtb_bnb_v17(&prepared_inf, usize::MAX).unwrap();
+        assert!(
+            FrtbQccpQuoteSnapshotV17::from_report(
+                &prepared_inf,
+                &infeasible_report,
+                market.clone(),
+                desk.scenario,
+                FRTB_SBM_QCCP_VERSION_V17,
+            )
+            .is_err()
+        );
+
+        // Mismatched prepared topology digest
+        assert!(
+            FrtbQccpQuoteSnapshotV17::from_report(
+                &prepared_inf,
+                &valid_report,
+                market.clone(),
+                desk.scenario,
+                FRTB_SBM_QCCP_VERSION_V17,
+            )
+            .is_err()
+        );
+
+        // Date, scenario, and parameter_version mismatches
+        let mut bad_date_market = market.clone();
+        bad_date_market.ref_date = bad_date_market.ref_date.add_days(1);
+        assert!(
+            FrtbQccpQuoteSnapshotV17::from_report(
+                &prepared,
+                &valid_report,
+                bad_date_market,
+                desk.scenario,
+                FRTB_SBM_QCCP_VERSION_V17,
+            )
+            .is_err()
+        );
+        assert!(
+            FrtbQccpQuoteSnapshotV17::from_report(
+                &prepared,
+                &valid_report,
+                market.clone(),
+                ScenarioKind::RatesPlus50Bp,
+                FRTB_SBM_QCCP_VERSION_V17,
+            )
+            .is_err()
+        );
+        for bad_ver in ["", "   ", "v16.0"] {
+            assert!(
+                FrtbQccpQuoteSnapshotV17::from_report(
+                    &prepared,
+                    &valid_report,
+                    market.clone(),
+                    desk.scenario,
+                    bad_ver,
+                )
+                .is_err()
+            );
+        }
+
+        // Uncertified nodes, missing incumbent enclosure, non-symmetric Hessian, tampered capital
+        let mut r = valid_report.clone();
+        r.uncertified_nodes = 1;
+        assert!(
+            FrtbQccpQuoteSnapshotV17::from_report(
+                &prepared,
+                &r,
+                market.clone(),
+                desk.scenario,
+                FRTB_SBM_QCCP_VERSION_V17,
+            )
+            .is_err()
+        );
+
+        let mut r = valid_report.clone();
+        r.incumbent_enclosure = None;
+        assert!(
+            FrtbQccpQuoteSnapshotV17::from_report(
+                &prepared,
+                &r,
+                market.clone(),
+                desk.scenario,
+                FRTB_SBM_QCCP_VERSION_V17,
+            )
+            .is_err()
+        );
+
+        let mut r = valid_report.clone();
+        r.winner.as_mut().unwrap().objective.d2[0][1] = 1.25;
+        r.winner.as_mut().unwrap().objective.d2[1][0] = -0.75;
+        assert!(
+            FrtbQccpQuoteSnapshotV17::from_report(
+                &prepared,
+                &r,
+                market.clone(),
+                desk.scenario,
+                FRTB_SBM_QCCP_VERSION_V17,
+            )
+            .is_err()
+        );
+
+        let mut r = valid_report.clone();
+        r.winner.as_mut().unwrap().bilateral_capital = Dual2::from_value(999.0);
+        assert!(
+            FrtbQccpQuoteSnapshotV17::from_report(
+                &prepared,
+                &r,
+                market.clone(),
+                desk.scenario,
+                FRTB_SBM_QCCP_VERSION_V17,
+            )
+            .is_err()
+        );
+
+        // Cleared winner missing qccp_enclosure rejected
+        let q_spec = build_spec(&desk, vec![QccpClearingFrtbRouteV17::Qccp]);
+        let q_prep = prepare_qccp_clearing_frtb_bnb_v17(&q_spec).unwrap();
+        let mut q_rep = solve_qccp_clearing_frtb_bnb_v17(&q_prep, usize::MAX).unwrap();
+        q_rep.winner.as_mut().unwrap().qccp_enclosure = None;
+        assert!(
+            FrtbQccpQuoteSnapshotV17::from_report(
+                &q_prep,
+                &q_rep,
+                market,
+                desk.scenario,
+                FRTB_SBM_QCCP_VERSION_V17,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn workstation_v17_invalidates_on_both_normal_and_stress_ticks_and_all_mutations() {
+        // 1. Normal scenario lifecycle + tick invalidation
+        let desk = DeskWorkstation::new();
+        let before_dag = (
+            desk.dag.total_curve_recomputes,
+            desk.dag.total_trade_recomputes,
+            desk.dag.cached_trade_count(),
+        );
+        let spec = build_spec(
+            &desk,
+            vec![
+                QccpClearingFrtbRouteV17::Bilateral,
+                QccpClearingFrtbRouteV17::Qccp,
+            ],
+        );
+        let prepared = prepare_qccp_clearing_frtb_bnb_v17(&spec).unwrap();
+        let report = solve_qccp_clearing_frtb_bnb_v17(&prepared, usize::MAX).unwrap();
+        let snap = FrtbQccpQuoteSnapshotV17::from_report(
+            &prepared,
+            &report,
+            desk.base_market.clone(),
+            desk.scenario,
+            FRTB_SBM_QCCP_VERSION_V17,
+        )
+        .unwrap();
+
+        let mut ws = desk.with_frtb_qccp_context_v17(spec.context.clone());
+        assert!(ws.snapshot().is_none());
+        assert_eq!(ws.current_context(), &spec.context);
+        ws.install(snap.clone()).unwrap();
+        assert_eq!(ws.snapshot(), Some(&snap));
+        assert_eq!(
+            (
+                ws.inner().dag.total_curve_recomputes,
+                ws.inner().dag.total_trade_recomputes,
+                ws.inner().dag.cached_trade_count(),
+            ),
+            before_dag
+        );
+
+        let normal_frame = ws.step_tick();
+        assert_eq!(
+            normal_frame.availability,
+            FrtbQccpAvailabilityV17::Unavailable
+        );
+        assert!(normal_frame.snapshot.is_none());
+        assert!(ws.snapshot().is_none());
+        let unavail_dash = ws.render_dashboard(&normal_frame, false);
+        assert!(unavail_dash.contains("FRTB/QCCP V17 proposal unavailable"));
+
+        // 2. Stressed scenario tick must also invalidate cached proposals unconditionally.
+        let mut stress_desk = DeskWorkstation::new();
+        stress_desk.set_scenario(ScenarioKind::RatesPlus50Bp);
+        let stress_spec = build_spec(&stress_desk, vec![QccpClearingFrtbRouteV17::Qccp]);
+        let stress_prep = prepare_qccp_clearing_frtb_bnb_v17(&stress_spec).unwrap();
+        let stress_rep = solve_qccp_clearing_frtb_bnb_v17(&stress_prep, usize::MAX).unwrap();
+        let mut stressed_market = stress_desk.base_market.clone();
+        stressed_market
+            .ois_quotes
+            .iter_mut()
+            .for_each(|x| *x += 0.005);
+        stressed_market
+            .fwd_quotes
+            .iter_mut()
+            .for_each(|x| *x += 0.005);
+        let stress_snap = FrtbQccpQuoteSnapshotV17::from_report(
+            &stress_prep,
+            &stress_rep,
+            stressed_market,
+            stress_desk.scenario,
+            FRTB_SBM_QCCP_VERSION_V17,
+        )
+        .unwrap();
+
+        let mut stress_ws = stress_desk.with_frtb_qccp_context_v17(stress_spec.context.clone());
+        // Mismatched normal snapshot rejected in stressed workstation
+        assert!(stress_ws.install(snap.clone()).is_err());
+        stress_ws.install(stress_snap.clone()).unwrap();
+        assert!(stress_ws.snapshot().is_some());
+
+        let mut frame_desk = DeskWorkstation::new();
+        frame_desk.set_scenario(ScenarioKind::RatesPlus50Bp);
+        let proposal_frame = FrtbQccpWorkstationFrameV17 {
+            legacy: frame_desk.step_tick(),
+            snapshot: Some(Arc::new(stress_snap.clone())),
+            availability: FrtbQccpAvailabilityV17::Proposal,
+        };
+        let prop_dash = stress_ws.render_dashboard(&proposal_frame, false);
+        assert!(prop_dash.contains("FRTB/QCCP V17 — proposal only"));
+
+        let stressed_tick_frame = stress_ws.step_tick();
+        assert_eq!(
+            stressed_tick_frame.availability,
+            FrtbQccpAvailabilityV17::Unavailable
+        );
+        assert!(stressed_tick_frame.snapshot.is_none());
+        assert!(stress_ws.snapshot().is_none());
+
+        // 3. replace_context, update_workstation, set_scenario, clear, into_inner
+        stress_ws.install(stress_snap.clone()).unwrap();
+        let mut alt_ctx = stress_spec.context.clone();
+        alt_ctx.quotes[0].raw_value += 0.001;
+        stress_ws.replace_context(alt_ctx);
+        assert!(stress_ws.snapshot().is_none());
+        assert!(stress_ws.install(stress_snap.clone()).is_err());
+
+        stress_ws.replace_context(stress_spec.context.clone());
+        stress_ws.install(stress_snap.clone()).unwrap();
+        stress_ws.update_workstation(|inner| inner.base_market.eq_spot += 1.0);
+        assert!(stress_ws.snapshot().is_none());
+        // Market drifted so old snapshot is rejected
+        assert!(stress_ws.install(stress_snap.clone()).is_err());
+
+        stress_ws.update_workstation(|inner| inner.base_market.eq_spot -= 1.0);
+        stress_ws.install(stress_snap.clone()).unwrap();
+        stress_ws.set_scenario(ScenarioKind::RatesPlus50Bp);
+        assert!(stress_ws.snapshot().is_none());
+
+        stress_ws.install(stress_snap).unwrap();
+        stress_ws.set_scenario(ScenarioKind::EquityCrashMinus15Pct);
+        assert!(stress_ws.snapshot().is_none());
+
+        let recovered = stress_ws.into_inner();
+        assert_eq!(recovered.scenario, ScenarioKind::EquityCrashMinus15Pct);
+    }
+}

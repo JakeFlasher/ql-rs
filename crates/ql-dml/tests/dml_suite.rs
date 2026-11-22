@@ -262,7 +262,7 @@ fn kernel_ridge_full_report_and_ad_characterization() {
 }
 
 #[test]
-fn w16_tiny_spd_cholesky_preserves_scale_and_poisoned_lane_errors() {
+fn tiny_spd_cholesky_preserves_scale_and_poisoned_lane_errors() {
     use ql_ad::Dual2;
     use ql_dml::cholesky_lower_generic;
     let a = Dual2::<1> {
@@ -282,7 +282,7 @@ fn w16_tiny_spd_cholesky_preserves_scale_and_poisoned_lane_errors() {
 }
 
 #[test]
-fn w16_mlmc_pathwise_vega_is_the_derivative_of_local_vol_paths() {
+fn mlmc_pathwise_vega_is_the_derivative_of_local_vol_paths() {
     use ql_ad::Dual2;
     use ql_dml::{GilesCapriottiMultilevelMcAadSpec, evaluate_giles_capriotti_multilevel_mc_aad};
     type D = Dual2<1>;
@@ -306,7 +306,7 @@ fn w16_mlmc_pathwise_vega_is_the_derivative_of_local_vol_paths() {
 }
 
 #[test]
-fn w16_jacobi_zero_offdiagonal_distinct_eigenvalue_curvature() {
+fn jacobi_zero_offdiagonal_distinct_eigenvalue_curvature() {
     use ql_ad::Dual2;
     type D = Dual2<1>;
     let c = D::from_value;

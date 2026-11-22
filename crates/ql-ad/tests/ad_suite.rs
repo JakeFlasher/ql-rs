@@ -3417,7 +3417,7 @@ mod rational_jet {
     }
 }
 
-mod w16_core_repairs {
+mod core_scalar_repairs {
     use ql_ad::*;
     fn close(x: f64, y: f64, tol: f64) {
         assert!((x - y).abs() <= tol * y.abs().max(1.0), "{x:e} != {y:e}");
@@ -3613,7 +3613,7 @@ mod w16_core_repairs {
 }
 
 #[test]
-fn w16_external_jet_tags_never_masquerade_as_plain_inputs() {
+fn external_jet_tags_never_masquerade_as_plain_inputs() {
     let tag = f64::from_bits(0x3ff0_4a45_5432_0000);
     let tape = ArenaTape {
         ops: vec![OpRecord {
@@ -3886,5 +3886,70 @@ mod dynamic_jet {
                 copy.clear();
             }
         }
+    }
+}
+
+#[test]
+fn pow_small_base_near_unit_exponent_avoids_second_order_cancellation() {
+    let x0 = 1e-20_f64;
+    let ln_x = x0.ln();
+    for (q, sign) in [
+        (1.0, 1.0),
+        (1.0 - 1e-7, 1.0),
+        (1.0 + 1e-7, 1.0),
+        (1e-8, 1.0),
+        (1.0, -1.0),
+    ] {
+        let g = if q == 1.0 { x0 } else { x0.powf(q) };
+        let x_pm1 = if q == 1.0 { 1.0 } else { g / x0 };
+        let fx = if q == 1.0 { 1.0 } else { q * x_pm1 };
+        let fp = g * ln_x;
+        let fxx = if q == 1.0 {
+            0.0
+        } else {
+            q * (q - 1.0) * (x_pm1 / x0)
+        };
+        let fxp = x_pm1 * q.mul_add(ln_x, 1.0);
+        let fpp = fp * ln_x;
+
+        let xd = Dual2::<2>::variable(x0, 0);
+        let pd = if sign > 0.0 {
+            Dual2::<2>::variable(q, 1)
+        } else {
+            Dual2::<2>::from_value(2.0) - Dual2::<2>::variable(1.0, 1)
+        };
+        let zd = xd.pow(pd);
+
+        let guard = TapeScope::guard_with_hessian();
+        let [xt, yt] =
+            TapeScope::with_active(|t| [t.input(x0), t.input(if sign > 0.0 { q } else { 1.0 })]);
+        let pt = if sign > 0.0 {
+            yt
+        } else {
+            TapeVar::from_f64(2.0) - yt
+        };
+        let zt = xt.pow(pt);
+        let tape = guard.stop().unwrap();
+        let (tv, tg, th) = tape.value_grad_and_hessian(&zt, &[xt, yt]);
+
+        assert_eq!(zd.val, g);
+        assert_eq!(tv, g);
+        if q == 1.0 {
+            assert_eq!(zd.d2[0][0], 0.0);
+            assert_eq!(th[0][0], 0.0);
+        } else {
+            assert!(((zd.d2[0][0] - fxx) / fxx).abs() < 1e-14);
+            assert!(((th[0][0] - fxx) / fxx).abs() < 1e-14);
+        }
+        assert!(((zd.d1[0] - fx) / fx).abs() < 1e-14);
+        assert!(((tg[0] - fx) / fx).abs() < 1e-14);
+        assert!(((zd.d1[1] - sign * fp) / (sign * fp)).abs() < 1e-14);
+        assert!(((tg[1] - sign * fp) / (sign * fp)).abs() < 1e-14);
+        assert!(((zd.d2[0][1] - sign * fxp) / (sign * fxp)).abs() < 1e-14);
+        assert!(((zd.d2[1][0] - sign * fxp) / (sign * fxp)).abs() < 1e-14);
+        assert!(((th[0][1] - sign * fxp) / (sign * fxp)).abs() < 1e-14);
+        assert!(((th[1][0] - sign * fxp) / (sign * fxp)).abs() < 1e-14);
+        assert!(((zd.d2[1][1] - fpp) / fpp).abs() < 1e-14);
+        assert!(((th[1][1] - fpp) / fpp).abs() < 1e-14);
     }
 }

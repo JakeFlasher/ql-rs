@@ -1,0 +1,574 @@
+use ql_portfolio::*;
+use ql_time::Date;
+use ql_xva::{
+    FrtbSbmBucketV17, FrtbSbmInterBucketCorrelationV17, FrtbSbmRegulatoryProfileV17,
+    FrtbSbmRiskClassV17, FrtbSbmSpecV17, QccpAccountEadV17, QccpClientProtectionV17,
+    QccpDefaultFundV17, QccpRegulatoryProfileV17, QccpSpecV17, QccpSubAccountIdentityV17,
+};
+use std::collections::BTreeSet;
+
+fn fixture() -> QccpClearingFrtbBnbSpecV17<2> {
+    let bucket_girr_1 = FrtbSbmBucketV17 {
+        risk_class: FrtbSbmRiskClassV17::Girr,
+        bucket_id: 1,
+        delta_sensitivities: vec![12.0, -5.0],
+        delta_risk_weights: vec![0.015, 0.018],
+        vega_sensitivities: vec![3.0, 1.5],
+        vega_risk_weights: vec![0.20, 0.25],
+        curvature_up_pnl: vec![-0.08, -0.03],
+        curvature_down_pnl: vec![-0.12, -0.05],
+        curvature_shock_weights: vec![0.015, 0.018],
+        intra_bucket_corr: vec![1.0, 0.65, 0.65, 1.0],
+    };
+    let bucket_girr_2 = FrtbSbmBucketV17 {
+        risk_class: FrtbSbmRiskClassV17::Girr,
+        bucket_id: 2,
+        delta_sensitivities: vec![8.0],
+        delta_risk_weights: vec![0.020],
+        vega_sensitivities: vec![2.0],
+        vega_risk_weights: vec![0.22],
+        curvature_up_pnl: vec![-0.04],
+        curvature_down_pnl: vec![-0.07],
+        curvature_shock_weights: vec![0.020],
+        intra_bucket_corr: vec![1.0],
+    };
+    let bucket_csr = FrtbSbmBucketV17 {
+        risk_class: FrtbSbmRiskClassV17::CsrNonSec,
+        bucket_id: 1,
+        delta_sensitivities: vec![6.0, 4.0],
+        delta_risk_weights: vec![0.03, 0.04],
+        vega_sensitivities: vec![1.0, 0.8],
+        vega_risk_weights: vec![0.30, 0.30],
+        curvature_up_pnl: vec![-0.05, -0.02],
+        curvature_down_pnl: vec![-0.09, -0.04],
+        curvature_shock_weights: vec![0.03, 0.04],
+        intra_bucket_corr: vec![1.0, 0.45, 0.45, 1.0],
+    };
+    QccpClearingFrtbBnbSpecV17 {
+        context: QccpClearingFrtbContextV17 {
+            as_of: Date::from_ymd(2026, 1, 2).unwrap(),
+            scenario_tag: "Medium".into(),
+            reporting_currency: "USD".into(),
+            parameter_version: "v17".into(),
+            quotes: vec![
+                QccpClearingQuoteCoordinateV17 {
+                    id: "xcy-1".into(),
+                    raw_value: 0.01,
+                    unit: 0.0001,
+                    display_bump: 1.0,
+                },
+                QccpClearingQuoteCoordinateV17 {
+                    id: "xcy-2".into(),
+                    raw_value: 0.02,
+                    unit: 0.0001,
+                    display_bump: 1.0,
+                },
+            ],
+        },
+        sbm: FrtbSbmSpecV17 {
+            profile: FrtbSbmRegulatoryProfileV17::BaselMar21,
+            buckets: vec![bucket_girr_1, bucket_girr_2, bucket_csr],
+            inter_bucket_corr: vec![FrtbSbmInterBucketCorrelationV17 {
+                risk_class: FrtbSbmRiskClassV17::Girr,
+                left_bucket: 1,
+                right_bucket: 2,
+                rho: 0.35,
+            }],
+            exotic_residual_notionals: vec![50.0],
+            other_residual_notionals: vec![100.0],
+        },
+        qccp: QccpSpecV17 {
+            profile: QccpRegulatoryProfileV17::BaselCre54,
+            accounts: vec![
+                QccpAccountEadV17 {
+                    account_id: "house-a".into(),
+                    member_id: "cm-a".into(),
+                    identity: QccpSubAccountIdentityV17::House,
+                    ead: 100.0,
+                    client_protection: None,
+                },
+                QccpAccountEadV17 {
+                    account_id: "client-prot".into(),
+                    member_id: "cm-a".into(),
+                    identity: QccpSubAccountIdentityV17::Client,
+                    ead: 100.0,
+                    client_protection: Some(QccpClientProtectionV17::Protected),
+                },
+                QccpAccountEadV17 {
+                    account_id: "client-unprot".into(),
+                    member_id: "cm-b".into(),
+                    identity: QccpSubAccountIdentityV17::Client,
+                    ead: 100.0,
+                    client_protection: Some(QccpClientProtectionV17::Unprotected),
+                },
+            ],
+            default_funds: vec![
+                QccpDefaultFundV17 {
+                    member_id: "cm-a".into(),
+                    member_prefunded: 15.0,
+                    ccp_own_prefunded: 25.0,
+                },
+                QccpDefaultFundV17 {
+                    member_id: "cm-b".into(),
+                    member_prefunded: 10.0,
+                    ccp_own_prefunded: 25.0,
+                },
+            ],
+            non_qccp_cap: None,
+        },
+        axes: QccpClearingFrtbAxesV17 {
+            routes: vec![
+                QccpClearingFrtbRouteV17::Bilateral,
+                QccpClearingFrtbRouteV17::Qccp,
+            ],
+            books: vec![
+                QccpClearingFrtbBookV17::Trading,
+                QccpClearingFrtbBookV17::Banking,
+            ],
+            compression_lots: vec![0, 1, 2],
+            quote_hedges: vec![
+                vec![-0.01, -0.02],
+                vec![0.0, 0.0],
+                vec![0.05, 0.05],
+                vec![0.25, 0.25],
+            ],
+            client_account_routes: vec![None, Some(0), Some(1), Some(2)],
+            default_fund_routes: vec![0, 1],
+        },
+        capital_cap: None,
+    }
+}
+
+#[test]
+fn exhaustive_and_bnb_have_bit_exact_financial_parity() {
+    let prepared = prepare_qccp_clearing_frtb_bnb_v17(&fixture()).unwrap();
+    assert_eq!(prepared.cardinality(), 384);
+    let baseline = solve_qccp_clearing_frtb_exhaustive_v17(&prepared, usize::MAX).unwrap();
+    let optimized = solve_qccp_clearing_frtb_bnb_v17(&prepared, usize::MAX).unwrap();
+    assert!(
+        optimized.pruned_leaves > 300,
+        "expected strong interval pruning, got pruned={} priced={}",
+        optimized.pruned_leaves,
+        optimized.priced_leaves
+    );
+    assert_eq!(
+        optimized.priced_leaves + optimized.pruned_leaves,
+        optimized.full_cardinality
+    );
+    for (lhs, rhs) in [(&baseline, &optimized), (&optimized, &baseline)] {
+        let parity = compare_qccp_clearing_frtb_reports_v17(lhs, rhs).unwrap();
+        assert_eq!(parity.parity_diff, 0.0);
+        assert!(parity.financial_bits_equal);
+    }
+    let winner = optimized.winner.as_ref().unwrap();
+    assert!(winner.financial_bits_equal);
+    assert!(winner.interval_proof.contains(winner.objective.val));
+    assert!(
+        winner
+            .bilateral_enclosure
+            .contains(winner.bilateral_capital.val)
+    );
+}
+
+#[test]
+fn mixed_radix_rank_decoding_is_bijective_and_fnv1a_digest_is_deterministic() {
+    let spec = fixture();
+    let p1 = prepare_qccp_clearing_frtb_bnb_v17(&spec).unwrap();
+    let p2 = prepare_qccp_clearing_frtb_bnb_v17(&spec).unwrap();
+    assert_eq!(p1.topology_digest(), p2.topology_digest());
+    assert_ne!(p1.topology_digest(), 0);
+
+    let mut mutated = spec.clone();
+    mutated.context.scenario_tag = "High".into();
+    let p_mut = prepare_qccp_clearing_frtb_bnb_v17(&mutated).unwrap();
+    assert_ne!(p1.topology_digest(), p_mut.topology_digest());
+
+    let mut seen_tuples = BTreeSet::new();
+    for rank in 0..p1.cardinality() {
+        let eval = evaluate_qccp_clearing_frtb_decision_v17(&p1, rank)
+            .unwrap()
+            .unwrap();
+        let d = &eval.decision;
+        assert_eq!(d.rank, rank);
+        let key = (
+            d.route,
+            d.book,
+            d.compression_lot,
+            d.quote_hedge_coordinates
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            d.client_account_route,
+            d.default_fund_route,
+        );
+        assert!(seen_tuples.insert(key), "duplicate decoded tuple at {rank}");
+    }
+    assert_eq!(seen_tuples.len(), p1.cardinality());
+    assert!(evaluate_qccp_clearing_frtb_decision_v17(&p1, p1.cardinality()).is_err());
+}
+
+#[test]
+fn cardinality_overflow_is_rejected_explicitly() {
+    let mut spec = fixture();
+    spec.axes.routes = vec![QccpClearingFrtbRouteV17::Bilateral];
+    spec.axes.books = vec![
+        QccpClearingFrtbBookV17::Trading,
+        QccpClearingFrtbBookV17::Banking,
+    ];
+    spec.axes.compression_lots = (0..2_097_152).collect();
+    spec.axes.quote_hedges = (0..2048).map(|i| vec![f64::from(i) * 1e-6, 0.0]).collect();
+    spec.qccp.accounts = (0..1024)
+        .map(|i| QccpAccountEadV17 {
+            account_id: format!("acct-{i}"),
+            member_id: "cm-a".into(),
+            identity: QccpSubAccountIdentityV17::House,
+            ead: 1.0,
+            client_protection: None,
+        })
+        .collect();
+    spec.axes.client_account_routes = (0..1024).map(Some).collect();
+    spec.qccp.default_funds.clear();
+    spec.axes.default_fund_routes = (0..2_097_152).collect();
+
+    let err = prepare_qccp_clearing_frtb_bnb_v17(&spec).unwrap_err();
+    assert_eq!(err, QccpClearingFrtbBnbErrorV17::CardinalityOverflow);
+}
+
+#[test]
+fn qccp_routing_distinguishes_house_protected_unprotected_books_and_default_funds() {
+    let mut spec = fixture();
+    spec.axes.routes = vec![QccpClearingFrtbRouteV17::Qccp];
+    spec.axes.compression_lots = vec![0];
+    spec.axes.quote_hedges = vec![vec![0.0, 0.0]];
+    spec.axes.client_account_routes = vec![Some(0), Some(1), Some(2)];
+    spec.axes.default_fund_routes = vec![0, 1];
+    let prepared = prepare_qccp_clearing_frtb_bnb_v17(&spec).unwrap();
+    assert_eq!(prepared.cardinality(), 12);
+
+    let house_df0 = evaluate_qccp_clearing_frtb_decision_v17(&prepared, 0)
+        .unwrap()
+        .unwrap();
+    let house_df1 = evaluate_qccp_clearing_frtb_decision_v17(&prepared, 1)
+        .unwrap()
+        .unwrap();
+    let prot_df0 = evaluate_qccp_clearing_frtb_decision_v17(&prepared, 2)
+        .unwrap()
+        .unwrap();
+    let unprot_df0 = evaluate_qccp_clearing_frtb_decision_v17(&prepared, 4)
+        .unwrap()
+        .unwrap();
+    let banking_house = evaluate_qccp_clearing_frtb_decision_v17(&prepared, 6)
+        .unwrap()
+        .unwrap();
+
+    let q_house = house_df0.qccp.as_ref().unwrap();
+    let q_prot = prot_df0.qccp.as_ref().unwrap();
+    let q_unprot = unprot_df0.qccp.as_ref().unwrap();
+    assert_eq!(q_house.members[0].trade_exposure_risk_weight.val, 0.02);
+    assert_eq!(q_prot.members[1].trade_exposure_risk_weight.val, 0.02);
+    assert_eq!(q_unprot.members[2].trade_exposure_risk_weight.val, 0.04);
+
+    // Unprotected 4% RW strictly increases trade-exposure capital by ~0.112 over 2% RW routes.
+    assert!(
+        q_unprot.total_trade_exposure_capital.val > q_prot.total_trade_exposure_capital.val + 0.10
+    );
+    assert!(
+        q_unprot.total_trade_exposure_capital.val > q_house.total_trade_exposure_capital.val + 0.10
+    );
+    assert!(
+        (q_house.total_trade_exposure_capital.val - q_prot.total_trade_exposure_capital.val).abs()
+            < 1e-3
+    );
+    // Higher default-fund route increases prefunded member contribution and default-fund capital.
+    assert!(
+        house_df1
+            .qccp
+            .as_ref()
+            .unwrap()
+            .total_default_fund_capital
+            .val
+            > q_house.total_default_fund_capital.val
+    );
+    // Trading vs Banking book produces distinct regulatory capital AND distinct Dual2 quote jets.
+    assert_ne!(
+        house_df0.bilateral_capital.val,
+        banking_house.bilateral_capital.val
+    );
+    assert_ne!(
+        house_df0.bilateral_capital.d1,
+        banking_house.bilateral_capital.d1
+    );
+}
+
+#[test]
+fn dual2_quote_derivatives_match_central_finite_differences_and_symmetric_hessian() {
+    let mut spec = fixture();
+    spec.axes.routes = vec![QccpClearingFrtbRouteV17::Qccp];
+    spec.axes.books = vec![QccpClearingFrtbBookV17::Trading];
+    spec.axes.compression_lots = vec![1];
+    spec.axes.quote_hedges = vec![vec![0.002, -0.001]];
+    spec.axes.client_account_routes = vec![Some(2)];
+    spec.axes.default_fund_routes = vec![0];
+
+    let base_prep = prepare_qccp_clearing_frtb_bnb_v17(&spec).unwrap();
+    let w = evaluate_qccp_clearing_frtb_decision_v17(&base_prep, 0)
+        .unwrap()
+        .unwrap();
+
+    // Non-zero quote sensitivities on SbM, QCCP, and total objective.
+    assert!(w.sbm.charge.d1.iter().all(|x| x.abs() > 1e-6));
+    let q_rep = w.qccp.as_ref().unwrap();
+    assert!(q_rep.total_k_cm.d1.iter().all(|x| x.abs() > 1e-8));
+    assert_eq!(w.objective.d2[0][1], w.objective.d2[1][0]);
+
+    let eval_at = |q0: f64, q1: f64| -> (f64, f64, f64) {
+        let mut s = spec.clone();
+        s.context.quotes[0].raw_value = q0;
+        s.context.quotes[1].raw_value = q1;
+        let p = prepare_qccp_clearing_frtb_bnb_v17(&s).unwrap();
+        let leaf = evaluate_qccp_clearing_frtb_decision_v17(&p, 0)
+            .unwrap()
+            .unwrap();
+        (
+            leaf.objective.val,
+            leaf.bilateral_capital.val,
+            leaf.qccp_capital.unwrap().val,
+        )
+    };
+
+    let q0 = spec.context.quotes[0].raw_value;
+    let q1 = spec.context.quotes[1].raw_value;
+    let h = 1.0e-6;
+    let (f_p0, b_p0, qc_p0) = eval_at(q0 + h, q1);
+    let (f_m0, b_m0, qc_m0) = eval_at(q0 - h, q1);
+    let (f_0p, b_0p, qc_0p) = eval_at(q0, q1 + h);
+    let (f_0m, b_0m, qc_0m) = eval_at(q0, q1 - h);
+    let f_00 = w.objective.val;
+
+    assert!(((f_p0 - f_m0) / (2.0 * h) - w.objective.d1[0]).abs() < 1e-7);
+    assert!(((f_0p - f_0m) / (2.0 * h) - w.objective.d1[1]).abs() < 1e-7);
+    assert!(((b_p0 - b_m0) / (2.0 * h) - w.bilateral_capital.d1[0]).abs() < 1e-7);
+    assert!(((b_0p - b_0m) / (2.0 * h) - w.bilateral_capital.d1[1]).abs() < 1e-7);
+    assert!(((qc_p0 - qc_m0) / (2.0 * h) - w.qccp_capital.unwrap().d1[0]).abs() < 1e-7);
+    assert!(((qc_0p - qc_0m) / (2.0 * h) - w.qccp_capital.unwrap().d1[1]).abs() < 1e-7);
+
+    let h2 = 5.0e-5;
+    let (fp, _, _) = eval_at(q0 + h2, q1);
+    let (fm, _, _) = eval_at(q0 - h2, q1);
+    let d2_00_fd = (fp - 2.0 * f_00 + fm) / (h2 * h2);
+    assert!(
+        (d2_00_fd - w.objective.d2[0][0]).abs() < 1e-3 * w.objective.d2[0][0].abs().max(1.0),
+        "fd={d2_00_fd} ad={}",
+        w.objective.d2[0][0]
+    );
+}
+
+#[test]
+fn cre54_40_cap_and_hard_capital_cap_are_separated_and_certified() {
+    // 1. CRE54.40 cap (`non_qccp_cap`) caps K_CM without making QCCP leaves infeasible.
+    let mut capped_qccp = fixture();
+    capped_qccp.axes.routes = vec![QccpClearingFrtbRouteV17::Qccp];
+    capped_qccp.qccp.non_qccp_cap = Some(0.05);
+    let p_cre = prepare_qccp_clearing_frtb_bnb_v17(&capped_qccp).unwrap();
+    let r_cre_ex = solve_qccp_clearing_frtb_exhaustive_v17(&p_cre, usize::MAX).unwrap();
+    let r_cre_bnb = solve_qccp_clearing_frtb_bnb_v17(&p_cre, usize::MAX).unwrap();
+    let parity = compare_qccp_clearing_frtb_reports_v17(&r_cre_ex, &r_cre_bnb).unwrap();
+    assert_eq!(parity.parity_diff, 0.0);
+    assert!(parity.financial_bits_equal);
+    let w_cre = r_cre_bnb.winner.as_ref().unwrap();
+    assert_eq!(w_cre.cap_status, QccpClearingFrtbCapStatusV17::CapApplied);
+    assert!((w_cre.qccp.as_ref().unwrap().total_k_cm.val - 0.05).abs() < 1e-15);
+
+    // 2. Hard `capital_cap` between Bilateral and QCCP capital prunes QCCP while selecting Bilateral.
+    let base_p = prepare_qccp_clearing_frtb_bnb_v17(&fixture()).unwrap();
+    let bilat_only = {
+        let mut s = fixture();
+        s.axes.routes = vec![QccpClearingFrtbRouteV17::Bilateral];
+        let p = prepare_qccp_clearing_frtb_bnb_v17(&s).unwrap();
+        solve_qccp_clearing_frtb_bnb_v17(&p, usize::MAX)
+            .unwrap()
+            .winner
+            .unwrap()
+            .bilateral_capital
+            .val
+    };
+    let qccp_min = {
+        let mut s = fixture();
+        s.axes.routes = vec![QccpClearingFrtbRouteV17::Qccp];
+        let p = prepare_qccp_clearing_frtb_bnb_v17(&s).unwrap();
+        solve_qccp_clearing_frtb_bnb_v17(&p, usize::MAX)
+            .unwrap()
+            .winner
+            .unwrap()
+            .qccp_capital
+            .unwrap()
+            .val
+    };
+    assert!(qccp_min > bilat_only + 1e-3);
+
+    let mut selective_cap = fixture();
+    selective_cap.capital_cap = Some(0.5 * (bilat_only + qccp_min));
+    let p_sel = prepare_qccp_clearing_frtb_bnb_v17(&selective_cap).unwrap();
+    let ex_sel = solve_qccp_clearing_frtb_exhaustive_v17(&p_sel, usize::MAX).unwrap();
+    let bnb_sel = solve_qccp_clearing_frtb_bnb_v17(&p_sel, usize::MAX).unwrap();
+    let sel_parity = compare_qccp_clearing_frtb_reports_v17(&ex_sel, &bnb_sel).unwrap();
+    assert_eq!(sel_parity.parity_diff, 0.0);
+    assert!(sel_parity.financial_bits_equal);
+    assert_eq!(
+        bnb_sel.winner.as_ref().unwrap().decision.route,
+        QccpClearingFrtbRouteV17::Bilateral
+    );
+
+    // 3. Hard `capital_cap = Some(0.0)` makes the entire grid certified infeasible without fallback.
+    let mut infeasible = fixture();
+    infeasible.capital_cap = Some(0.0);
+    let p_inf = prepare_qccp_clearing_frtb_bnb_v17(&infeasible).unwrap();
+    let ex_inf = solve_qccp_clearing_frtb_exhaustive_v17(&p_inf, usize::MAX).unwrap();
+    let bnb_inf = solve_qccp_clearing_frtb_bnb_v17(&p_inf, usize::MAX).unwrap();
+    assert_eq!(
+        bnb_inf.status,
+        QccpClearingFrtbSearchStatusV17::InfeasibleGrid
+    );
+    assert!(bnb_inf.winner.is_none());
+    assert_eq!(
+        bnb_inf.priced_leaves + bnb_inf.pruned_leaves,
+        bnb_inf.full_cardinality
+    );
+    let inf_parity = compare_qccp_clearing_frtb_reports_v17(&ex_inf, &bnb_inf).unwrap();
+    assert_eq!(inf_parity.parity_diff, 0.0);
+    assert!(inf_parity.financial_bits_equal);
+    let _ = base_p;
+}
+
+#[test]
+fn budget_limited_prefix_and_hidden_module_aliases_are_preserved() {
+    use ql_portfolio::cb_ascot_xva::qccp_clearing_frtb_bnb_v17::solve_qccp_clearing_frtb_bnb_v17 as alias_solve;
+    use ql_xva::frtb_sbm_qccp_v17::FRTB_SBM_PROOF_SCOPE_V17;
+
+    assert!(!FRTB_SBM_PROOF_SCOPE_V17.is_empty());
+    let prepared = prepare_qccp_clearing_frtb_bnb_v17(&fixture()).unwrap();
+    let partial_ex = solve_qccp_clearing_frtb_exhaustive_v17(&prepared, 17).unwrap();
+    let partial_bnb = alias_solve(&prepared, 17).unwrap();
+    assert_eq!(
+        partial_bnb.status,
+        QccpClearingFrtbSearchStatusV17::BudgetLimited
+    );
+    assert_eq!(partial_bnb.searched_prefix, 17);
+    assert_eq!(partial_bnb.uncertified_nodes, prepared.cardinality() - 17);
+    assert_eq!(
+        partial_ex.winner.as_ref().unwrap().decision,
+        partial_bnb.winner.as_ref().unwrap().decision
+    );
+    assert!(compare_qccp_clearing_frtb_reports_v17(&partial_ex, &partial_bnb).is_err());
+}
+
+#[test]
+fn multi_class_24_quote_topology_parity_and_pruning() {
+    fn build_suite166_shape<const Q: usize>(n_hedges: usize) -> QccpClearingFrtbBnbSpecV17<Q> {
+        let base = fixture();
+        let bucket_eq = FrtbSbmBucketV17 {
+            risk_class: FrtbSbmRiskClassV17::Equity,
+            bucket_id: 1,
+            delta_sensitivities: vec![5.0, -2.5],
+            delta_risk_weights: vec![0.30, 0.35],
+            vega_sensitivities: vec![1.2, 0.9],
+            vega_risk_weights: vec![0.55, 0.55],
+            curvature_up_pnl: vec![-0.10, -0.04],
+            curvature_down_pnl: vec![-0.15, -0.06],
+            curvature_shock_weights: vec![0.30, 0.35],
+            intra_bucket_corr: vec![1.0, 0.25, 0.25, 1.0],
+        };
+        let bucket_fx = FrtbSbmBucketV17 {
+            risk_class: FrtbSbmRiskClassV17::Fx,
+            bucket_id: 1,
+            delta_sensitivities: vec![9.0, -4.0],
+            delta_risk_weights: vec![0.15, 0.15],
+            vega_sensitivities: vec![2.0, 1.0],
+            vega_risk_weights: vec![0.40, 0.40],
+            curvature_up_pnl: vec![-0.06, -0.03],
+            curvature_down_pnl: vec![-0.11, -0.05],
+            curvature_shock_weights: vec![0.15, 0.15],
+            intra_bucket_corr: vec![1.0, 0.60, 0.60, 1.0],
+        };
+        let mut buckets = base.sbm.buckets;
+        buckets.push(bucket_eq);
+        buckets.push(bucket_fx);
+
+        let quotes: Vec<_> = (0..Q)
+            .map(|k| QccpClearingQuoteCoordinateV17 {
+                id: format!("q-{k:02}"),
+                raw_value: 0.005 + (k as f64) * 0.0005,
+                unit: 0.0001,
+                display_bump: 1.0,
+            })
+            .collect();
+        let mut quote_hedges = Vec::with_capacity(n_hedges);
+        quote_hedges.push(vec![0.0; Q]);
+        for h in 1..n_hedges {
+            let shift = if h == 1 {
+                -0.002
+            } else {
+                0.05 + (h as f64) * 0.03
+            };
+            quote_hedges.push((0..Q).map(|k| shift * (1.0 + 0.02 * (k as f64))).collect());
+        }
+        QccpClearingFrtbBnbSpecV17 {
+            context: QccpClearingFrtbContextV17 {
+                quotes,
+                ..base.context
+            },
+            sbm: FrtbSbmSpecV17 {
+                buckets,
+                ..base.sbm
+            },
+            qccp: base.qccp,
+            axes: QccpClearingFrtbAxesV17 {
+                routes: vec![
+                    QccpClearingFrtbRouteV17::Bilateral,
+                    QccpClearingFrtbRouteV17::Qccp,
+                ],
+                books: vec![
+                    QccpClearingFrtbBookV17::Trading,
+                    QccpClearingFrtbBookV17::Banking,
+                ],
+                compression_lots: vec![0, 1, 2, 3],
+                quote_hedges,
+                client_account_routes: vec![None, Some(1), Some(2)],
+                default_fund_routes: vec![0, 1],
+            },
+            capital_cap: None,
+        }
+    }
+
+    if cfg!(debug_assertions) {
+        let spec = build_suite166_shape::<4>(2);
+        let p = prepare_qccp_clearing_frtb_bnb_v17(&spec).unwrap();
+        assert_eq!(p.cardinality(), 192);
+        let ex = solve_qccp_clearing_frtb_exhaustive_v17(&p, usize::MAX).unwrap();
+        let bnb = solve_qccp_clearing_frtb_bnb_v17(&p, usize::MAX).unwrap();
+        assert!(bnb.pruned_leaves > 150);
+        let parity = compare_qccp_clearing_frtb_reports_v17(&ex, &bnb).unwrap();
+        assert_eq!(parity.parity_diff, 0.0);
+        assert!(parity.financial_bits_equal);
+    } else {
+        let spec = build_suite166_shape::<24>(16);
+        let p = prepare_qccp_clearing_frtb_bnb_v17(&spec).unwrap();
+        assert_eq!(p.cardinality(), 1536);
+        let t0 = std::time::Instant::now();
+        let ex = solve_qccp_clearing_frtb_exhaustive_v17(&p, usize::MAX).unwrap();
+        let dt_ex = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let bnb = solve_qccp_clearing_frtb_bnb_v17(&p, usize::MAX).unwrap();
+        let dt_bnb = t1.elapsed();
+        assert!(bnb.pruned_leaves > 1400);
+        let parity = compare_qccp_clearing_frtb_reports_v17(&ex, &bnb).unwrap();
+        assert_eq!(parity.parity_diff, 0.0);
+        assert!(parity.financial_bits_equal);
+        eprintln!(
+            "Q=24 1536-leaf release timing: exhaustive={dt_ex:?}, bnb={dt_bnb:?}, speedup={:.1}x, priced={}, pruned={}",
+            dt_ex.as_secs_f64() / dt_bnb.as_secs_f64().max(1e-9),
+            bnb.priced_leaves,
+            bnb.pruned_leaves,
+        );
+    }
+}

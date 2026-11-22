@@ -32,6 +32,15 @@ pub fn lewis_levy_price_strip<T: Real, M: LevyModel<T>>(
     option_type: OptionType,
     n_quad: usize,
 ) -> Vec<T> {
+    validate_fft_inputs(spot, strikes, rate, div_yield, expiry).expect("invalid Lewis-Levy inputs");
+    assert!(
+        n_quad <= (1usize << 20),
+        "Lewis-Levy quadrature grid exceeds the supported bound"
+    );
+    assert!(
+        model.martingale_compensator().all_lanes_finite(),
+        "invalid Levy martingale compensator"
+    );
     if expiry.val() <= 0.0 {
         return strikes
             .iter()
@@ -54,12 +63,24 @@ pub fn lewis_levy_price_strip<T: Real, M: LevyModel<T>>(
         let u_f = (j as f64 + 0.5) * du;
         let u = T::from_f64(u_f);
         let (re_psi, im_psi) = model.char_exponent_shifted(u, beta);
+        assert!(
+            re_psi.all_lanes_finite() && im_psi.all_lanes_finite(),
+            "invalid Levy characteristic exponent"
+        );
         let amp = ((drift * 0.5 + re_psi) * expiry).exp() * T::from_f64(du / (u_f * u_f + 0.25));
         let ph = (u * drift + im_psi) * expiry;
+        assert!(
+            amp.all_lanes_finite() && ph.all_lanes_finite(),
+            "non-finite Lewis-Levy integrand"
+        );
         phi.push((u, amp * ph.cos(), amp * ph.sin()));
     }
     let df_r = (-rate * expiry).exp();
     let df_q = (-div_yield * expiry).exp();
+    assert!(
+        df_r.all_lanes_finite() && df_q.all_lanes_finite(),
+        "non-finite Lewis-Levy discount factors"
+    );
     let spot_df_q = spot * df_q;
     let inv_pi = T::from_f64(1.0 / std::f64::consts::PI);
     let df_r_inv_pi = df_r * inv_pi;

@@ -1087,7 +1087,7 @@ pub fn try_compute_isda_simm_6_risk_classes<T: Real>(
     class_margins: &[T; 6],
 ) -> Result<SimmDiagnosticsV16<T>, crate::SaCvaErrorV16> {
     let (margin, non_differentiable) =
-        crate::sa_cva_v16::norm_v16(class_margins, |i, j| T::from_f64(SIMM_PSI[i][j]))?;
+        crate::sa_cva::norm_v16(class_margins, |i, j| T::from_f64(SIMM_PSI[i][j]))?;
     Ok(SimmDiagnosticsV16 {
         margin,
         non_differentiable,
@@ -1144,7 +1144,7 @@ pub fn try_compute_isda_simm<T: Real>(
             .zip(&ratios)
             .map(|((&s, &rw), &r)| s * r * rw)
             .collect();
-        let (k, kink_b) = crate::sa_cva_v16::norm_v16(&weighted, |i, j| {
+        let (k, kink_b) = crate::sa_cva::norm_v16(&weighted, |i, j| {
             T::from_f64(b.intra_corr[i][j]) * ratios[i].min_val(ratios[j])
                 / ratios[i].max_val(ratios[j])
         })?;
@@ -1158,7 +1158,7 @@ pub fn try_compute_isda_simm<T: Real>(
         sums.push(sum.max_val(-k).min_val(k));
     }
     let n = ks.len();
-    let margin = crate::sa_cva_v16::quadratic_norm_v16(
+    let margin = crate::sa_cva::quadratic_norm_v16(
         2 * n,
         |i| if i < n { ks[i] } else { sums[i - n] },
         |i, j| {

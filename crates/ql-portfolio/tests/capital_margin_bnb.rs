@@ -3,7 +3,7 @@ use ql_portfolio::{
     capital_margin_interval_lower_bound_v15, capital_margin_subrange_interval_v15,
     solve_capital_margin_bnb_v15, solve_capital_margin_exhaustive_v15,
 };
-use ql_xva::sa_ccr_capital_v15::{
+use ql_xva::sa_ccr_capital::{
     FrtbJumpToDefaultPositionV15, RegulatoryProfileV15, SaCcrAssetClassV15, SaCcrCapitalCapsV15,
     SaCcrCapitalV15Spec, SaCcrNettingSetSpecV15, SaCcrOptionKindV15, SaCcrTradeV15,
     try_evaluate_sa_ccr_capital_v15,
@@ -449,7 +449,7 @@ fn interval_products_and_quotients_round_all_endpoints_including_signed_underflo
 
 fn assert_checked_financial_bits(
     actual: &ql_portfolio::CapitalMarginReportV15,
-    checked: &ql_xva::sa_ccr_capital_v15::SaCcrCapitalV15Report<f64>,
+    checked: &ql_xva::sa_ccr_capital::SaCcrCapitalV15Report<f64>,
 ) {
     assert_eq!(actual.profile, checked.profile);
     assert_eq!(
@@ -493,7 +493,7 @@ fn assert_checked_financial_bits(
     for (a, b) in actual.netting_sets.iter().zip(&checked.netting_sets) {
         assert_eq!(a.netting_set_id, b.netting_set_id);
         assert_eq!(a.non_differentiable, b.non_differentiable);
-        let values = |s: &ql_xva::sa_ccr_capital_v15::SaCcrNettingSetReportV15<f64>| {
+        let values = |s: &ql_xva::sa_ccr_capital::SaCcrNettingSetReportV15<f64>| {
             [
                 s.net_mtm_v,
                 s.net_collateral_c,
@@ -548,7 +548,7 @@ fn prepared_tables_match_checked_engine_bits_and_nfra_weights() {
             ][rank];
             if rank % 2 == 1 {
                 capital.netting_sets[0].margin =
-                    Some(ql_xva::sa_ccr_capital_v15::SaCcrMarginAgreementV15 {
+                    Some(ql_xva::sa_ccr_capital::SaCcrMarginAgreementV15 {
                         margined: true,
                         collateral_held_reporting: 300_000.0,
                         threshold_reporting: 20_000.0,

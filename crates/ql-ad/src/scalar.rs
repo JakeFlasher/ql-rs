@@ -1284,6 +1284,13 @@ pub trait Real:
     fn has_nonzero_derivative_lanes(&self) -> bool {
         false
     }
+    fn nonzero_derivative_lane_mask(&self) -> u64 {
+        if self.has_nonzero_derivative_lanes() {
+            u64::MAX
+        } else {
+            0
+        }
+    }
     fn to_f64(self) -> f64 {
         self.val()
     }

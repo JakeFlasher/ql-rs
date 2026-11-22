@@ -3786,8 +3786,22 @@ impl Real for TapeVar<f64> {
             return active_unary_with_hessian(self, g, w, h);
         }
         let g = self.val.powf(p);
-        let w = p * self.val.powf(p - 1.0);
-        let h = p * (p - 1.0) * self.val.powf(p - 2.0);
+        let x_qm1 = if self.val >= f64::MIN_POSITIVE
+            && g.is_finite()
+            && g >= f64::MIN_POSITIVE
+            && p.is_finite()
+        {
+            g / self.val
+        } else {
+            self.val.powf(p - 1.0)
+        };
+        let w = p * x_qm1;
+        let h = if self.val >= f64::MIN_POSITIVE && x_qm1.is_finite() && x_qm1 >= f64::MIN_POSITIVE
+        {
+            p * (p - 1.0) * (x_qm1 / self.val)
+        } else {
+            p * (p - 1.0) * self.val.powf(p - 2.0)
+        };
         active_unary_with_hessian(self, g, w, h)
     }
     fn pow(self, p: Self) -> Self {
@@ -3796,6 +3810,71 @@ impl Real for TapeVar<f64> {
         }
         if self.val == 0.0 {
             return self.powf(p.val);
+        }
+        if self.val > 0.0 && self.val.is_finite() && p.val.is_finite() {
+            let x = self.val;
+            let q = p.val;
+            let g = if q == 1.0 {
+                x
+            } else if q == 0.0 {
+                1.0
+            } else {
+                x.powf(q)
+            };
+            let ln_x = x.ln();
+            let fp = g * ln_x;
+            if self.idx == CONST_IDX {
+                let fpp = if Self::needs_second_order() {
+                    fp * ln_x
+                } else {
+                    0.0
+                };
+                if g.is_finite()
+                    && fp.is_finite()
+                    && (!Self::needs_second_order() || fpp.is_finite())
+                {
+                    return active_unary_with_hessian(p, g, fp, fpp);
+                }
+                return (p * self.ln()).exp();
+            }
+            let x_qm1 = if q == 1.0 {
+                1.0
+            } else if x >= f64::MIN_POSITIVE && g.is_finite() && g >= f64::MIN_POSITIVE {
+                g / x
+            } else {
+                x.powf(q - 1.0)
+            };
+            let fx = if q == 0.0 {
+                0.0
+            } else if q == 1.0 {
+                1.0
+            } else {
+                q * x_qm1
+            };
+            let hessian = if Self::needs_second_order() {
+                let fxx = if q == 0.0 || q == 1.0 {
+                    0.0
+                } else if q == 2.0 {
+                    2.0
+                } else if x >= f64::MIN_POSITIVE && x_qm1.is_finite() && x_qm1 >= f64::MIN_POSITIVE
+                {
+                    q * (q - 1.0) * (x_qm1 / x)
+                } else {
+                    q * (q - 1.0) * x.powf(q - 2.0)
+                };
+                let fxp = x_qm1 * q.mul_add(ln_x, 1.0);
+                let fpp = fp * ln_x;
+                [fxx, fxp, fpp]
+            } else {
+                [0.0; 3]
+            };
+            if g.is_finite()
+                && fx.is_finite()
+                && fp.is_finite()
+                && (!Self::needs_second_order() || hessian.iter().all(|h| h.is_finite()))
+            {
+                return active_binary_with_hessian(self, p, g, fx, fp, hessian);
+            }
         }
         (p * self.ln()).exp()
     }

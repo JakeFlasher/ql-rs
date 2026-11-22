@@ -22,6 +22,11 @@ panic or use best-effort fallbacks by design.
 | Commodity calibration | `CommodityFuturesCurve::new_typed`, `CalibratedSchwartzSmith2F::calibrate_typed` | Existing constructors/calibrators retain textual errors. |
 | Rates calibration | `CalibratedCapletVolCurve::bootstrap_bachelier_typed`, `calibrate_cheyette_coterminal_ad_typed` | Existing calibration functions retain textual errors. |
 | Fixed-income/option solves | `cat_bond_z_spread_typed`, `american_implied_vol_typed` | Legacy `String` adapters preserve source compatibility. |
+| Catastrophe bond construction/valuation | `ql_fixed_income::CatBond::{try_new, try_price_analytical, try_price_mc}` (`CatBondSpec`) | `new`, `price_analytical`, and `price_mc` panic on invalid schedule/peril inputs or non-finite valuations. |
+| Rough-volatility surrogate calibration | `ql_models::try_evaluate_jacquier_chebyshev_rough_vol_surrogate` | `evaluate_jacquier_chebyshev_rough_vol_surrogate` uses a damped pseudoinverse fallback on singular smile Jacobians and panics on invalid inputs. |
+| Regulatory capital (`SA-CCR`, `SA-CVA`, `FRTB-SbM`, `QCCP`) | `ql_xva::{try_evaluate_sa_ccr_capital_v15, try_evaluate_sa_cva_v16, try_compute_frtb_sbm_v17, try_compute_qccp_v17, try_compute_frtb_sbm_qccp_v17}` | Strict-only typed error boundaries; `try_evaluate_sa_cva_v16` clears workspace diagnostics on failure. |
+| QCCP clearing & FRTB BnB preparation | `ql_portfolio::prepare_qccp_clearing_frtb_bnb_v17` | Strict-only typed validation (`QccpClearingFrtbBnbErrorV17`) of quotes, axes, capital caps, and cardinality before grid search. |
+| Chinese convertible bond valuation | `ccb::try_price_cb` | Strict-only typed validation (`CbPricingError`) of market alignment, immediate-conversion eligibility, and finite outputs. |
 
 ## Integration rule
 

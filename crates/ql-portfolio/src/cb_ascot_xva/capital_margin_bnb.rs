@@ -5,12 +5,12 @@
 //! evaluate or split that node rather than pruning it.
 
 use ql_ad::Real;
-use ql_xva::sa_ccr_capital_v15::{
+use ql_xva::sa_ccr_capital::{
     RegulatoryProfileV15, SaCcrAssetClassV15, SaCcrCapStatusV15, SaCcrCapitalV15Report,
     SaCcrCapitalV15Spec, SaCcrNettingSetReportV15, SaCcrOptionKindV15,
 };
 #[cfg(test)]
-use ql_xva::sa_ccr_capital_v15::{
+use ql_xva::sa_ccr_capital::{
     SaCcrCapitalCapsV15, SaCcrNettingSetSpecV15, SaCcrTradeV15, try_evaluate_sa_ccr_capital_v15,
 };
 use std::cmp::Ordering;
@@ -1775,7 +1775,7 @@ fn scalar_option_delta(kind: u8, sign: f64, vol: f64, tau: f64, forward: f64, st
         kind,
         SaCcrOptionKindV15::BoughtCall | SaCcrOptionKindV15::BoughtPut
     );
-    // V15 retains its historical tenor convention, not an independently specified expiry.
+    // Uses the start-to-end tenor convention rather than an independently specified expiry.
     let st = vol * tau.max(10.0 / 250.0).sqrt();
     if st == 0.0 {
         return zero_vol_option_delta_v15(forward, strike, call, bought).0;

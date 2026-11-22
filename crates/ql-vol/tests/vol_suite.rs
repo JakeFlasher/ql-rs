@@ -61,6 +61,22 @@ fn calibrated_smile_quote_vegas_and_svi_density_are_finite() {
 }
 
 #[test]
+fn svi_breeden_litzenberger_density_is_per_strike() {
+    let report =
+        evaluate_gatheral_jacquier_arbitrage_free_svi_density(&GatheralJacquierSviDensitySpec {
+            forward_price: 100.0,
+            strike_price: 100.0,
+            expiry_years: 1.0,
+            svi_a: 0.04,
+            svi_b: 0.0,
+            svi_rho: 0.0,
+            svi_m: 0.0,
+            svi_sigma: 1.0,
+        });
+    assert!((report.breeden_litzenberger_pdf - 0.019_847_627_373_850_59).abs() < 1e-15);
+}
+
+#[test]
 fn realized_estimators_are_zero_for_constant_bars() {
     let bars = vec![
         OhlcBar {
@@ -450,7 +466,7 @@ fn normal_iv_zero_price_preserves_fixed_atm_right_and_time_mixed_jets() {
 }
 
 #[test]
-fn w11_zero_vol_black_scholes_delta_uses_forward_moneyness_and_carry() {
+fn zero_vol_black_scholes_delta_uses_forward_moneyness_and_carry() {
     type D = Dual2<2>;
     for (spot, strike, rate, div) in [
         (100.0, 105.0, 0.10, 0.02),
@@ -514,7 +530,7 @@ fn w11_zero_vol_black_scholes_delta_uses_forward_moneyness_and_carry() {
 }
 
 #[test]
-fn w11_black_fixed_atm_zero_vol_right_jets_and_explicit_vega() {
+fn black_fixed_atm_zero_vol_right_jets_and_explicit_vega() {
     type D = Dual2<4>;
     for call in [true, false] {
         for t0 in [0.25_f64, 1.0, 2.0] {
@@ -564,7 +580,7 @@ fn w11_black_fixed_atm_zero_vol_right_jets_and_explicit_vega() {
 }
 
 #[test]
-fn w11_black_zero_price_inverse_right_and_mixed_jets() {
+fn black_zero_price_inverse_right_and_mixed_jets() {
     type D = Dual2<3>;
     for call in [true, false] {
         for t0 in [0.25_f64, 1.0, 4.0] {
@@ -601,7 +617,7 @@ fn w11_black_zero_price_inverse_right_and_mixed_jets() {
 }
 
 #[test]
-fn w12_bachelier_deterministic_kink_keeps_right_vega_jets() {
+fn bachelier_deterministic_kink_keeps_right_vega_jets() {
     type D = Dual2<2>;
     let c = D::from_value;
     let mut residual = 0.0_f64;
@@ -653,7 +669,7 @@ fn w12_bachelier_deterministic_kink_keeps_right_vega_jets() {
         }
     }
     assert!(residual < 2e-16);
-    println!("F08 right-vega jet residual={residual:.17e}; ATM delta/gamma NaN");
+    println!("right-vega jet residual={residual:.17e}; ATM delta/gamma NaN");
 }
 
 #[test]
@@ -867,7 +883,7 @@ fn free_boundary_sabr_density_uses_exact_strike_jet() {
 }
 
 #[test]
-fn w16_bartlett_analytic_delta_and_alpha_partial_retain_report_jets() {
+fn bartlett_analytic_delta_and_alpha_partial_retain_report_jets() {
     use ql_vol::normal_sabr::*;
     type D = Dual2<2>;
     let c = D::from_value;
@@ -898,7 +914,7 @@ fn w16_bartlett_analytic_delta_and_alpha_partial_retain_report_jets() {
 }
 
 #[test]
-fn w16_essvi_moving_expiry_weight_retains_second_jet() {
+fn essvi_moving_expiry_weight_retains_second_jet() {
     use ql_vol::surface::{AdEssviSlice, AdEssviSurface};
     type D = Dual2<1>;
     let c = D::from_value;
@@ -927,7 +943,7 @@ fn w16_essvi_moving_expiry_weight_retains_second_jet() {
 }
 
 #[test]
-fn w16_regularized_sabr_chord_has_no_displaced_atm_pole() {
+fn regularized_sabr_chord_has_no_displaced_atm_pole() {
     type D = Dual2<1>;
     let c = D::from_value;
     let p = FreeBoundarySabrParams {
@@ -950,7 +966,7 @@ fn w16_regularized_sabr_chord_has_no_displaced_atm_pole() {
 }
 
 #[test]
-fn w16_heston_cumulants_zero_kappa_match_finite_riccati_polynomials() {
+fn heston_cumulants_zero_kappa_match_finite_riccati_polynomials() {
     use ql_vol::normal_sabr::try_heston_log_return_cumulants;
     type D = Dual2<1>;
     let c = D::from_value;
@@ -975,7 +991,7 @@ fn w16_heston_cumulants_zero_kappa_match_finite_riccati_polynomials() {
 }
 
 #[test]
-fn w16_integrated_decay_square_c2_joins_and_accuracy() {
+fn integrated_decay_square_c2_joins_and_accuracy() {
     let c = Dual2::<1>::from_value;
     // At ATM with v0=theta=t=1, rho=0 and eta=2, conditional vol = exp(-H).
     for (center, reference) in [

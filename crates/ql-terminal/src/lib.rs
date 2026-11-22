@@ -12,10 +12,14 @@ mod live_metrics;
 mod workstation;
 mod workstation_metrics;
 pub use workstation::*;
-pub mod curve_quote_v14;
-pub use curve_quote_v14::*;
-pub mod capital_quote_v15;
-pub use capital_quote_v15::*;
+pub mod curve_quote;
+#[doc(hidden)]
+pub use curve_quote as curve_quote_v14;
+pub use curve_quote::*;
+pub mod capital_quote;
+#[doc(hidden)]
+pub use capital_quote as capital_quote_v15;
+pub use capital_quote::*;
 
 /// Usage text for the terminal executable.  Keeping this as data makes the
 /// public parser pure and lets callers decide where (or whether) to display it.
@@ -85,5 +89,11 @@ use prelude::*;
 
 const BRAILLE_DOTS: [[u32; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
 
-pub mod sa_cva_quote_v16;
-pub use sa_cva_quote_v16::*;
+pub mod sa_cva_quote;
+#[doc(hidden)]
+pub use sa_cva_quote as sa_cva_quote_v16;
+pub use sa_cva_quote::*;
+pub mod frtb_qccp_quote;
+#[doc(hidden)]
+pub use frtb_qccp_quote as frtb_qccp_quote_v17;
+pub use frtb_qccp_quote::*;

@@ -11,15 +11,14 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-// W15-K2 is deliberately kept as a sibling of this module.  `pide.rs`
-// already re-exports this file, so the sibling remains visible without
-// widening either of the crate-root module manifests.
-#[path = "w15_k2_limit_vwap.rs"]
-mod w15_k2_limit_vwap;
-pub use w15_k2_limit_vwap::*;
-#[path = "w16_k2_bond_halt_queue.rs"]
-mod w16_k2_bond_halt_queue;
-pub use w16_k2_bond_halt_queue::*;
+// Keep limit/VWAP and bond-halt queue kernels as sibling modules re-exported
+// through `pide.rs` without widening the crate-root module manifest.
+#[path = "limit_vwap.rs"]
+mod limit_vwap;
+pub use limit_vwap::*;
+#[path = "bond_halt_queue.rs"]
+mod bond_halt_queue;
+pub use bond_halt_queue::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CbVwapRollingFixingAnchor {

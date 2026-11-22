@@ -1,6 +1,6 @@
 use crate::convertible_bond::{
-    ConvertibleBondError, assert_finite, assert_nonnegative, assert_positive, check_coupon_times,
-    coupon_step_table, diffusion_stencil, solve_tridiagonal, tf_step_discounts,
+    ConvertibleBondError, TridiagonalFactors, assert_finite, assert_nonnegative, assert_positive,
+    check_coupon_times, coupon_step_table, diffusion_stencil, tf_step_discounts,
     validate_coupon_times, validated_crr_step,
 };
 use ql_ad::Real;
@@ -52,19 +52,20 @@ pub fn analyze_acharya_feds_bank_run_and_optimal_coco<T: Real>(
         - s.uninsured_deposits
         - s.at1_coco_principal;
     let assets_safe = s.initial_securities_assets.max_val(T::from_f64(1e-8));
+    let run_state = |capital_ratio: T| {
+        let run = T::one()
+            / (T::one()
+                + (-s.run_sensitivity_steepness * (T::from_f64(0.06) - capital_ratio)).exp());
+        let dfv_run = (s.insured_deposits + s.uninsured_deposits * (T::one() - run)) * margin;
+        let fire_loss = s.uninsured_deposits * run * s.fire_sale_liquidation_haircut;
+        (run, dfv_run, fire_loss)
+    };
     let kpre = (e0 - loss) / assets_safe;
-    let run_pre =
-        T::one() / (T::one() + (-s.run_sensitivity_steepness * (T::from_f64(0.06) - kpre)).exp());
-    let dfv_run_pre = (s.insured_deposits + s.uninsured_deposits * (T::one() - run_pre)) * margin;
-    let fire = s.uninsured_deposits * run_pre * s.fire_sale_liquidation_haircut;
+    let (run_pre, dfv_run_pre, fire) = run_state(kpre);
     let eq_no_run = e0 - loss + dfv;
     let eq_pre = e0 - loss + dfv_run_pre - fire;
     let post_eq = e0 - loss + s.coco_write_down_efficiency * s.at1_coco_principal;
-    let kpost = post_eq / assets_safe;
-    let run_post =
-        T::one() / (T::one() + (-s.run_sensitivity_steepness * (T::from_f64(0.06) - kpost)).exp());
-    let dfv_run_post = (s.insured_deposits + s.uninsured_deposits * (T::one() - run_post)) * margin;
-    let fire_post = s.uninsured_deposits * run_post * s.fire_sale_liquidation_haircut;
+    let (run_post, dfv_run_post, fire_post) = run_state(post_eq / assets_safe);
     let eq_post = post_eq + dfv_run_post - fire_post;
     let opt_trig = T::from_f64(0.045)
         + (loss + s.uninsured_deposits * s.fire_sale_liquidation_haircut * T::from_f64(0.25))
@@ -693,12 +694,64 @@ struct CocoAdi<T: Real> {
     ny: usize,
     x: Vec<[T; 3]>,
     y: Vec<[T; 3]>,
+    x_disc: TridiagonalFactors<T>,
+    x_prob: TridiagonalFactors<T>,
+    y_disc: TridiagonalFactors<T>,
+    y_prob: TridiagonalFactors<T>,
     cross: T,
     discount: T,
     boundary: Vec<[T; 5]>,
     absorbing: bool,
 }
 impl<T: Real> CocoAdi<T> {
+    fn build_x_factors(x: &[[T; 3]], discount: T, h: T, discounted: bool) -> TridiagonalFactors<T> {
+        let len = x.len();
+        let disc_term = if discounted {
+            discount * 0.5
+        } else {
+            T::zero()
+        };
+        let mut lower = Vec::with_capacity(len);
+        let mut diag = Vec::with_capacity(len);
+        let mut upper = Vec::with_capacity(len);
+        for a in x {
+            lower.push(-h * a[0]);
+            diag.push(T::one() - h * (a[1] - disc_term));
+            upper.push(-h * a[2]);
+        }
+        TridiagonalFactors::new(lower, diag, upper)
+    }
+
+    fn build_y_factors(
+        y: &[[T; 3]],
+        discount: T,
+        h: T,
+        absorbing: bool,
+        discounted: bool,
+    ) -> TridiagonalFactors<T> {
+        let len = y.len();
+        let disc_term = if discounted {
+            discount * 0.5
+        } else {
+            T::zero()
+        };
+        let mut lower = Vec::with_capacity(len);
+        let mut diag = Vec::with_capacity(len);
+        let mut upper = Vec::with_capacity(len);
+        for (j, a) in y.iter().enumerate() {
+            if absorbing && j == 0 {
+                lower.push(T::zero());
+                diag.push(T::one());
+                upper.push(T::zero());
+            } else {
+                lower.push(-h * a[0]);
+                diag.push(T::one() - h * (a[1] - disc_term));
+                upper.push(-h * a[2]);
+            }
+        }
+        TridiagonalFactors::new(lower, diag, upper)
+    }
+
     fn pin(&self, u: &mut [[T; 5]]) {
         if self.absorbing {
             for i in 0..self.nx {
@@ -706,90 +759,106 @@ impl<T: Real> CocoAdi<T> {
             }
         }
     }
-    fn apply(&self, u: &[[T; 5]], axis: usize) -> Vec<[T; 5]> {
-        let mut out = vec![[T::zero(); 5]; u.len()];
+    fn apply_into(&self, u: &[[T; 5]], axis: usize, out: &mut [[T; 5]]) {
+        out.fill([T::zero(); 5]);
         for i in 0..self.nx {
             for j in 0..self.ny {
                 if self.absorbing && j == 0 {
                     continue;
                 }
                 let n = i * self.ny + j;
-                for m in 0..5 {
-                    if axis == 0 {
-                        if i > 0 && i + 1 < self.nx && j > 0 && j + 1 < self.ny {
+                if axis == 0 {
+                    if i > 0 && i + 1 < self.nx && j > 0 && j + 1 < self.ny {
+                        for m in 0..5 {
                             out[n][m] = self.cross
                                 * (u[n + self.ny + 1][m]
                                     - u[n + self.ny - 1][m]
                                     - u[n - self.ny + 1][m]
                                     + u[n - self.ny - 1][m]);
                         }
+                    }
+                } else {
+                    let (pos, len, stride, a) = if axis == 1 {
+                        (i, self.nx, self.ny, self.x[i])
                     } else {
-                        let (pos, len, stride, a) = if axis == 1 {
-                            (i, self.nx, self.ny, self.x[i])
-                        } else {
-                            (j, self.ny, 1, self.y[j])
-                        };
-                        out[n][m] = a[1] * u[n][m];
+                        (j, self.ny, 1, self.y[j])
+                    };
+                    let half_disc = self.discount * 0.5;
+                    for m in 0..5 {
+                        let mut val = a[1] * u[n][m];
                         if pos > 0 {
-                            out[n][m] += a[0] * u[n - stride][m];
+                            val += a[0] * u[n - stride][m];
                         }
                         if pos + 1 < len {
-                            out[n][m] += a[2] * u[n + stride][m];
+                            val += a[2] * u[n + stride][m];
                         }
                         if m < 4 {
-                            out[n][m] -= self.discount * u[n][m] * 0.5;
+                            val -= half_disc * u[n][m];
                         }
+                        out[n][m] = val;
                     }
                 }
             }
         }
-        out
     }
-    fn sweep(&self, rhs: &[[T; 5]], old: &[[T; 5]], h: T, axis: usize) -> Vec<[T; 5]> {
-        let mut out = rhs.to_vec();
-        let (lines, len) = if axis == 1 {
-            (self.ny, self.nx)
-        } else {
-            (self.nx, self.ny)
-        };
-        let mut upper = vec![T::zero(); len];
-        let mut solution = vec![T::zero(); len];
-        for line in 0..lines {
-            for m in 0..5 {
-                let rows = (0..len).map(|pos| {
-                    let (i, j) = if axis == 1 { (pos, line) } else { (line, pos) };
-                    let n = i * self.ny + j;
-                    let a = if axis == 1 { self.x[pos] } else { self.y[pos] };
-                    if self.absorbing && j == 0 {
-                        [T::zero(), T::one(), T::zero(), self.boundary[i][m]]
-                    } else {
-                        [
-                            -h * a[0],
-                            T::one()
-                                - h * (a[1]
-                                    - if m < 4 {
-                                        self.discount * 0.5
-                                    } else {
-                                        T::zero()
-                                    }),
-                            -h * a[2],
-                            rhs[n][m] - h * old[n][m],
-                        ]
+    fn sweep_into(
+        &self,
+        rhs: &[[T; 5]],
+        old: &[[T; 5]],
+        h: T,
+        axis: usize,
+        solution: &mut [T],
+        out: &mut [[T; 5]],
+    ) {
+        if axis == 1 {
+            let line_sol = &mut solution[..self.nx];
+            for j in 0..self.ny {
+                if self.absorbing && j == 0 {
+                    for i in 0..self.nx {
+                        out[i * self.ny] = self.boundary[i];
                     }
-                });
-                solve_tridiagonal(rows, &mut upper, &mut solution);
-                for (pos, &value) in solution.iter().enumerate() {
-                    let n = if axis == 1 {
-                        pos * self.ny + line
+                    continue;
+                }
+                for m in 0..5 {
+                    for (i, slot) in line_sol.iter_mut().enumerate() {
+                        let n = i * self.ny + j;
+                        *slot = rhs[n][m] - h * old[n][m];
+                    }
+                    if m < 4 {
+                        self.x_disc.solve(line_sol);
                     } else {
-                        line * self.ny + pos
-                    };
-                    out[n][m] = value;
+                        self.x_prob.solve(line_sol);
+                    }
+                    for (i, &val) in line_sol.iter().enumerate() {
+                        out[i * self.ny + j][m] = val;
+                    }
+                }
+            }
+        } else {
+            let line_sol = &mut solution[..self.ny];
+            for i in 0..self.nx {
+                let row_offset = i * self.ny;
+                for m in 0..5 {
+                    for (j, slot) in line_sol.iter_mut().enumerate() {
+                        *slot = if self.absorbing && j == 0 {
+                            self.boundary[i][m]
+                        } else {
+                            let n = row_offset + j;
+                            rhs[n][m] - h * old[n][m]
+                        };
+                    }
+                    if m < 4 {
+                        self.y_disc.solve(line_sol);
+                    } else {
+                        self.y_prob.solve(line_sol);
+                    }
+                    for (j, &val) in line_sol.iter().enumerate() {
+                        out[row_offset + j][m] = val;
+                    }
                 }
             }
         }
-        self.pin(&mut out);
-        out
+        self.pin(out);
     }
 }
 
@@ -890,13 +959,23 @@ pub fn price_coupled_coco_mandatory_adi_pde<T: Real>(
     let spots: Vec<T> = (0..nx)
         .map(|i| spec.spot * (-xmax + dx * i as f64).exp())
         .collect();
+    let discount = spec.rate + spec.credit_spread;
+    let half_dt = dt * 0.5;
+    let x_disc = CocoAdi::build_x_factors(&x, discount, half_dt, true);
+    let x_prob = CocoAdi::build_x_factors(&x, discount, half_dt, false);
+    let y_disc = CocoAdi::build_y_factors(&y, discount, half_dt, absorbing, true);
+    let y_prob = CocoAdi::build_y_factors(&y, discount, half_dt, absorbing, false);
     let adi = CocoAdi {
         nx,
         ny,
         x,
         y,
+        x_disc,
+        x_prob,
+        y_disc,
+        y_prob,
         cross: spec.cet1_equity_beta * variance / (dx * dy) * 0.25,
-        discount: spec.rate + spec.credit_spread,
+        discount,
         boundary: spots
             .iter()
             .map(|&s| [T::zero(), T::zero(), payoff(s), T::zero(), T::one()])
@@ -904,6 +983,14 @@ pub fn price_coupled_coco_mandatory_adi_pde<T: Real>(
         absorbing,
     };
     let mut u = vec![[T::zero(); 5]; nx * ny];
+    let mut a0 = vec![[T::zero(); 5]; nx * ny];
+    let mut a1 = vec![[T::zero(); 5]; nx * ny];
+    let mut a2 = vec![[T::zero(); 5]; nx * ny];
+    let mut predictor = vec![[T::zero(); 5]; nx * ny];
+    let mut first = vec![[T::zero(); 5]; nx * ny];
+    let mut next = vec![[T::zero(); 5]; nx * ny];
+    let mut corrected = vec![[T::zero(); 5]; nx * ny];
+    let mut solution = vec![T::zero(); nx.max(ny)];
     let add_coupon = |u: &mut [[T; 5]], coupon: T| {
         for i in 0..nx {
             for j in 0..ny {
@@ -930,30 +1017,30 @@ pub fn price_coupled_coco_mandatory_adi_pde<T: Real>(
     for k in (0..config.time_steps).rev() {
         // Predictor followed by the two directional solves. Each solve subtracts
         // theta * dt * A_j(u), using the same old state in both CS passes.
-        let a0 = adi.apply(&u, 0);
-        let a1 = adi.apply(&u, 1);
-        let a2 = adi.apply(&u, 2);
-        let mut predictor = u.clone();
+        adi.apply_into(&u, 0, &mut a0);
+        adi.apply_into(&u, 1, &mut a1);
+        adi.apply_into(&u, 2, &mut a2);
+        predictor.copy_from_slice(&u);
         for n in 0..u.len() {
             for m in 0..5 {
                 predictor[n][m] += dt * (a0[n][m] + a1[n][m] + a2[n][m]);
             }
         }
         adi.pin(&mut predictor);
-        let first = adi.sweep(&predictor, &a1, dt * 0.5, 1);
-        let mut next = adi.sweep(&first, &a2, dt * 0.5, 2);
+        adi.sweep_into(&predictor, &a1, half_dt, 1, &mut solution, &mut first);
+        adi.sweep_into(&first, &a2, half_dt, 2, &mut solution, &mut next);
         // A zero primal cross coefficient can still carry an AD derivative.
-        let corrected = adi.apply(&next, 0);
+        adi.apply_into(&next, 0, &mut corrected);
         for n in 0..u.len() {
             for m in 0..5 {
-                predictor[n][m] += dt * 0.5 * (corrected[n][m] - a0[n][m]);
+                predictor[n][m] += half_dt * (corrected[n][m] - a0[n][m]);
             }
         }
         adi.pin(&mut predictor);
-        let first = adi.sweep(&predictor, &a1, dt * 0.5, 1);
-        next = adi.sweep(&first, &a2, dt * 0.5, 2);
+        adi.sweep_into(&predictor, &a1, half_dt, 1, &mut solution, &mut first);
+        adi.sweep_into(&first, &a2, half_dt, 2, &mut solution, &mut next);
         add_coupon(&mut next, coupons[k]);
-        u = next;
+        std::mem::swap(&mut u, &mut next);
     }
     let ix = (nx - 1) / 2;
     let wx = T::from_f64((nx - 1) as f64 * 0.5 - ix as f64);

@@ -1,10 +1,10 @@
-//! W15-K3B substantive-consolidation and trust-custody kernel.
+//! Substantive-consolidation and EB trust-custody reorganization ledger.
 //!
 //! The kernel deliberately keeps the legal ledgers in exact arithmetic.  In
 //! particular, a remainder below one fen is a signed claim ledger entry; it is
 //! never silently rounded into spendable cash.  The public state is intentionally
-//! independent of the V12--V14 state types so the hand-off adapters can reject a
-//! lossy import instead of manufacturing a balance.
+//! independent of earlier hand-off state types so the hand-off adapters can reject
+//! a lossy import instead of manufacturing a balance.
 
 use crate::calendar::ChinaExchangeCalendar;
 use crate::errors::CbPricingError;
@@ -116,8 +116,7 @@ pub struct W15K3bConsolidationOrderV15 {
     pub effective: bool,
 }
 
-/// Short aliases make the legal type discoverable without changing the frozen
-/// W15-K3B names used by the first implementation draft.
+/// Short aliases for the substantive-consolidation court order and factor profile.
 pub type ConsolidationOrderV15 = W15K3bConsolidationOrderV15;
 pub type ConsolidationFactorsV15 = W15K3bConsolidationFactorsV15;
 
@@ -1058,7 +1057,7 @@ fn validate_trust_registry(c: &W15K3bConfigV15, s: &W15K3bStateV15) -> Result<()
     Ok(())
 }
 
-/// Validate the complete exact W15-K3B ledger and statutory clock geometry.
+/// Validate the substantive-consolidation ledger and statutory clock geometry.
 pub fn validate_w15_k3b(c: &W15K3bConfigV15, s: &W15K3bStateV15) -> Result<(), CbPricingError> {
     if c.parent_id.is_empty()
         || c.subsidiary_id.is_empty()
@@ -1354,9 +1353,9 @@ pub fn validate_w15_k3b(c: &W15K3bConfigV15, s: &W15K3bStateV15) -> Result<(), C
     Ok(())
 }
 
-/// One exact largest-remainder implementation shared by W15 and the repaired
-/// V12--V14 adapters.  Fractional rows are ordered by descending exact
-/// remainder and then stable id; a row receives at most one residual fen.
+/// Shared exact largest-remainder rank allocator. Fractional rows are ordered by
+/// descending exact remainder and then stable id; each row receives at most one
+/// residual fen.
 pub fn allocate_w15_rank_v15(
     budget_fen: Fen,
     demands: &BTreeMap<String, ExactRatio>,
@@ -1782,12 +1781,9 @@ fn apply_action(
                 .iter_mut()
                 .find(|x| x.guarantee_id == gid)
                 .ok_or_else(|| error("unknown guarantee"))?;
+            // Proof alone posts no cash receipt; root substitution requires an explicit transfer.
             if !ratio_le(fen, &g.guaranteed_fen)? {
                 return Err(error("guarantee proof exceeds guarantee cap"));
-            }
-            // No receipt is posted by proof alone. Actual root substitution uses V16.
-            if !ratio_le(fen, &g.guaranteed_fen)? {
-                return Err(error("guarantee proof exceeds cap"));
             }
             Ok(())
         }

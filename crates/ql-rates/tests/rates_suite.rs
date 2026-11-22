@@ -522,7 +522,7 @@ mod rfr_suite {
     }
 }
 
-mod w12_g2_variance {
+mod g2_variance {
     use ql_ad::{Dual, Dual2};
     use ql_curves::DiscountCurve;
     use ql_rates::G2PlusPlus;
@@ -619,7 +619,7 @@ mod w12_g2_variance {
     }
 
     #[test]
-    fn w12_g2_zero_and_all_regimes_match_independent_integrals() {
+    fn g2_zero_and_all_regimes_match_independent_integrals() {
         let mut residual = 0.0_f64;
         let exact = Dual2 {
             val: 0.26666666666666666,
@@ -662,13 +662,11 @@ mod w12_g2_variance {
             }
             assert!((model(a, b).v_fn(2.0) - want.val).abs() < 2e-13);
         }
-        println!(
-            "F06 zero oracle residual={zero_error:.17e}; quadrature jet residual={residual:.17e}"
-        );
+        println!("zero oracle residual={zero_error:.17e}; quadrature jet residual={residual:.17e}");
     }
 
     #[test]
-    fn w12_g2_regime_switches_and_affine_bond_jets() {
+    fn g2_regime_switches_and_affine_bond_jets() {
         let mut jump = 0.0_f64;
         for boundary in [-0.5_f64, -0.05, 0.05, 0.5] {
             for other in [-1.0, -0.2, -0.01, 0.0, 0.01, 0.2, 0.75, 1.0] {
@@ -708,7 +706,7 @@ mod w12_g2_variance {
             ((oracle(0.0, 0.2, 2.0) - oracle(0.0, 0.2, 3.0) + oracle(0.0, 0.2, 1.0)) * 0.5).exp();
         let affine_error = max_error(got, want);
         assert!(affine_error < 2e-12, "{got:?} vs {want:?}");
-        println!("F06 maximum crossover jump={jump:.17e}; affine jet residual={affine_error:.17e}");
+        println!("maximum crossover jump={jump:.17e}; affine jet residual={affine_error:.17e}");
     }
 }
 
@@ -781,7 +779,7 @@ fn cash_swaption_stub_annuity_matches_product_oracle_and_guards() {
 }
 
 #[test]
-fn w14_swaption_zero_tiny_and_invalid_volatility_jets() {
+fn swaption_zero_tiny_and_invalid_volatility_jets() {
     use ql_ad::Dual;
     use ql_ad::Dual2;
     use ql_curves::FlatForwardCurve;
@@ -840,7 +838,7 @@ fn w14_swaption_zero_tiny_and_invalid_volatility_jets() {
 }
 
 #[test]
-fn w14_swaption_atm_tiny_black76_curve_rate_second_order_jets() {
+fn swaption_atm_tiny_black76_curve_rate_second_order_jets() {
     use ql_ad::Dual2;
     use ql_curves::FlatForwardCurve;
     use ql_rates::{EuropeanSwaption, SwaptionSettlement};
@@ -950,7 +948,7 @@ fn normal_swaption_cube_delegates_to_correct_normal_sabr() {
     assert!(got.d2[0][0].abs() < 1e-15);
 }
 
-mod p3b_checked_rates {
+mod checked_rates {
     use ql_ad::{Dual, Dual2, Real};
     use ql_curves::{FlatForwardCurve, YieldTermStructure};
     use ql_models::HullWhite1F;
@@ -4466,7 +4464,7 @@ mod ou_variance_tests {
 }
 
 #[test]
-fn w16_hw_futures_gaussian_covariance_zero_reversion_jet() {
+fn hw_futures_gaussian_covariance_zero_reversion_jet() {
     use ql_ad::{Dual2, Real};
     use ql_curves::FlatForwardCurve;
     use ql_time::Date;
@@ -4492,7 +4490,7 @@ fn w16_hw_futures_gaussian_covariance_zero_reversion_jet() {
 }
 
 #[test]
-fn w16_integrated_decay_square_c2_joins_and_accuracy() {
+fn integrated_decay_square_c2_joins_and_accuracy() {
     use ql_ad::{Dual2, Real};
     use ql_curves::FlatForwardCurve;
     use ql_rates::hw1f_sofr_futures_rate_3m;

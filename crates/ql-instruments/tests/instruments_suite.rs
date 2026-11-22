@@ -39449,7 +39449,7 @@ fn callable_risk_preparation_boundaries_and_tree_ad() {
 }
 
 #[test]
-fn w16_american_iv_roundtrip_keeps_all_six_coordinate_hessians() {
+fn american_iv_roundtrip_keeps_all_six_coordinate_hessians() {
     use ql_ad::{Dual2, Real, TapeScope};
     use ql_instruments::american::{JuQuadraticEngine, american_implied_vol};
     let [s, k, r, q, t, v] = [100.0, 105.0, 0.05, 0.03, 1.2, 0.25].map(Dual2::<6>::from_value);
@@ -39476,7 +39476,7 @@ fn w16_american_iv_roundtrip_keeps_all_six_coordinate_hessians() {
 }
 
 #[test]
-fn w16_fd_barrier_grid_translation_obeys_common_price_scaling() {
+fn fd_barrier_grid_translation_obeys_common_price_scaling() {
     use ql_ad::{Dual2, Real};
     use ql_instruments::{BarrierType, Fd1dBlackScholesEngine, OptionType};
     let scale = Dual2::<1>::variable(1.0, 0);

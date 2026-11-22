@@ -1079,9 +1079,17 @@ fn boundary_riccati<T: Real>(p: &HestonParams<T>, u: T, t: T) -> ql_models::Comp
     let xi = Complex::from_real(p.kappa) - Complex::i() * u * (p.rho * p.sigma_v);
     let q = u * u + Complex::i() * u;
     let rhs = |b: Complex<T>| b * b * (p.sigma_v * p.sigma_v * 0.5) - xi * b - q * T::from_f64(0.5);
-    let dt = t / 2048.0;
+    let steps = if cfg!(debug_assertions) {
+        // The long-horizon curvature spot check is sensitive at 1e-11; keep
+        // its oracle at full resolution while using the calibrated short
+        // mesh for the broad boundary sweep.
+        if t.val().abs() >= 5.0 { 2048 } else { 256 }
+    } else {
+        2048
+    };
+    let dt = t / steps as f64;
     let (mut a, mut b) = (Complex::zero(), Complex::zero());
-    for _ in 0..2048 {
+    for _ in 0..steps {
         let k1 = rhs(b);
         let b2 = b + k1 * (dt * 0.5);
         let k2 = rhs(b2);

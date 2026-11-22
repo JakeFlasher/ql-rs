@@ -917,9 +917,14 @@ mod smooth_boundary_regressions {
     // Independent time-domain ODE: B'=1-kB, I0'=B, Ic'=B-cIc, I2'=B².
     fn hw_integrals<T: Real>(k: T, c: T, t: T) -> [T; 4] {
         let rhs = |v: [T; 4]| [T::one() - k * v[0], v[0], v[0] - c * v[2], v[0] * v[0]];
-        let dt = t / 2048.0;
+        // The production formulas are closed form; this independent RK4
+        // oracle only guards their boundary branches.  A calibrated debug
+        // mesh keeps the test below the per-test latency budget while release
+        // retains the original high-resolution oracle.
+        let steps = if cfg!(debug_assertions) { 1024 } else { 2048 };
+        let dt = t / steps as f64;
         let mut v = [T::zero(); 4];
-        for _ in 0..2048 {
+        for _ in 0..steps {
             let a = rhs(v);
             let b = rhs(std::array::from_fn(|i| v[i] + a[i] * dt * 0.5));
             let c = rhs(std::array::from_fn(|i| v[i] + b[i] * dt * 0.5));
@@ -1163,7 +1168,7 @@ mod smooth_boundary_regressions {
     }
 
     #[test]
-    fn w11_hull_white1f_decay_and_affine_jets_match_ode_and_series() {
+    fn hull_white1f_decay_and_affine_jets_match_ode_and_series() {
         use ql_curves::DiscountCurve;
         use ql_time::Date;
         type D = Dual2<2>;
@@ -1207,7 +1212,7 @@ mod smooth_boundary_regressions {
     }
 }
 
-mod w12_bond_option_boundary {
+mod bond_option_boundary {
     use ql_ad::{Dual, Dual2, Real};
     use ql_curves::DiscountCurve;
     use ql_models::HullWhite1F;
@@ -1219,7 +1224,7 @@ mod w12_bond_option_boundary {
     }
 
     #[test]
-    fn w12_hw_fixed_atm_right_volatility_and_mixed_jets() {
+    fn hw_fixed_atm_right_volatility_and_mixed_jets() {
         type D = Dual2<2>;
         let c = D::from_value;
         let inv_tau = 1.0 / std::f64::consts::TAU.sqrt();
@@ -1278,11 +1283,11 @@ mod w12_bond_option_boundary {
             }
         }
         assert!(residual < 2e-15, "{residual:e}");
-        println!("F05 fixed-ATM first/mixed jet residual={residual:.17e}");
+        println!("fixed-ATM first/mixed jet residual={residual:.17e}");
     }
 
     #[test]
-    fn w12_hw_moneyness_kinks_and_deterministic_controls() {
+    fn hw_moneyness_kinks_and_deterministic_controls() {
         type D = Dual2<2>;
         let c = D::from_value;
         for call in [true, false] {
@@ -1322,7 +1327,7 @@ mod w12_bond_option_boundary {
 }
 
 #[test]
-fn w16_bergomi_joint_ou_spot_covariance_matches_addressed_paths() {
+fn bergomi_joint_ou_spot_covariance_matches_addressed_paths() {
     use ql_models::{Bergomi2FParams, bergomi_2f_mc_price};
     let p = Bergomi2FParams {
         xi0: 0.04,
@@ -1391,7 +1396,7 @@ fn w16_bergomi_joint_ou_spot_covariance_matches_addressed_paths() {
 }
 
 #[test]
-fn w16_rough_calibration_full_vector_implicit_hessian() {
+fn rough_calibration_full_vector_implicit_hessian() {
     use ql_ad::{Dual2, Real};
     use ql_models::{
         JacquierDeepRoughVolSurrogateSpec, try_evaluate_jacquier_chebyshev_rough_vol_surrogate,

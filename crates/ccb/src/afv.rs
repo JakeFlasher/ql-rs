@@ -4262,6 +4262,15 @@ pub(crate) fn apply_ex_dividend_jump(
     }
 }
 
+/// Signed distance from the central/upwind Peclet boundary.
+///
+/// The finite-volume stencil changes topology when `|advection| == diffusion`.
+/// Keeping this metric next to the selector lets the IFT path certify exactly
+/// the same boundary that the primal operator uses.
+pub(super) fn w17_peclet_gap<T: Real>(diffusion: T, advection: T) -> T {
+    advection.abs() - diffusion
+}
+
 fn uniform_log_operator<T: Real>(
     diffusion: T,
     advection: T,
@@ -4269,7 +4278,7 @@ fn uniform_log_operator<T: Real>(
     rf: T,
     hazard: T,
 ) -> (T, T, T) {
-    if advection.val().abs() <= diffusion.val() {
+    if w17_peclet_gap(diffusion, advection).val() <= 0.0 {
         (
             diffusion - advection,
             diffusion + advection,

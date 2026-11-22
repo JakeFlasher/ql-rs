@@ -647,6 +647,20 @@ impl<const N: usize> Real for Dual<N> {
     fn has_nonzero_derivative_lanes(&self) -> bool {
         self.d.iter().any(|&x| x != 0.0)
     }
+    #[inline]
+    fn nonzero_derivative_lane_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for (i, &v) in self.d.iter().enumerate().take(64) {
+            if v != 0.0 {
+                mask |= 1u64 << i;
+            }
+        }
+        if mask == 0 && self.d.iter().skip(64).any(|&v| v != 0.0) {
+            u64::MAX
+        } else {
+            mask
+        }
+    }
     #[inline(always)]
     fn abs(self) -> Self {
         let s = if self.val >= 0.0 { 1.0 } else { -1.0 };
@@ -1413,6 +1427,23 @@ impl<const N: usize> Real for Dual2<N> {
             .chain(self.d2.iter().flatten())
             .any(|&x| x != 0.0)
     }
+    #[inline]
+    fn nonzero_derivative_lane_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for i in 0..N.min(64) {
+            if self.d1[i] != 0.0
+                || self.d2[i].iter().any(|&v| v != 0.0)
+                || (0..N).any(|j| self.d2[j][i] != 0.0)
+            {
+                mask |= 1u64 << i;
+            }
+        }
+        if mask == 0 && self.has_nonzero_derivative_lanes() {
+            u64::MAX
+        } else {
+            mask
+        }
+    }
     fn abs(self) -> Self {
         self.unary(
             self.val.abs(),
@@ -1584,6 +1615,92 @@ impl<const N: usize> Real for Dual2<N> {
         }
         if self.val == 0.0 {
             return self.powf(p.val);
+        }
+        if self.val > 0.0 && self.val.is_finite() && p.val.is_finite() {
+            let x = self.val;
+            let q = p.val;
+            let g = if q == 1.0 {
+                x
+            } else if q == 0.0 {
+                1.0
+            } else {
+                x.powf(q)
+            };
+            let x_qm1 = if q == 1.0 {
+                1.0
+            } else if x >= f64::MIN_POSITIVE && g.is_finite() && g >= f64::MIN_POSITIVE {
+                g / x
+            } else {
+                x.powf(q - 1.0)
+            };
+            let fx = if q == 0.0 {
+                0.0
+            } else if q == 1.0 {
+                1.0
+            } else {
+                q * x_qm1
+            };
+            let ln_x = x.ln();
+            let fp = g * ln_x;
+            let fxx = if q == 0.0 || q == 1.0 {
+                0.0
+            } else if q == 2.0 {
+                2.0
+            } else if x >= f64::MIN_POSITIVE && x_qm1.is_finite() && x_qm1 >= f64::MIN_POSITIVE {
+                q * (q - 1.0) * (x_qm1 / x)
+            } else {
+                q * (q - 1.0) * x.powf(q - 2.0)
+            };
+            let fxp = x_qm1 * q.mul_add(ln_x, 1.0);
+            let fpp = fp * ln_x;
+            let mut d1 = [0.0; N];
+            let mut d2 = [[0.0; N]; N];
+            for i in 0..N {
+                let tx = if self.d1[i] == 0.0 {
+                    0.0
+                } else {
+                    fx * self.d1[i]
+                };
+                let tp = if p.d1[i] == 0.0 { 0.0 } else { fp * p.d1[i] };
+                d1[i] = tx + tp;
+                for j in 0..N {
+                    let t_x2 = if self.d2[i][j] == 0.0 {
+                        0.0
+                    } else {
+                        fx * self.d2[i][j]
+                    };
+                    let t_p2 = if p.d2[i][j] == 0.0 {
+                        0.0
+                    } else {
+                        fp * p.d2[i][j]
+                    };
+                    let t_xx = if self.d1[i] == 0.0 || self.d1[j] == 0.0 {
+                        0.0
+                    } else {
+                        (fxx * self.d1[i]) * self.d1[j]
+                    };
+                    let t_xp1 = if self.d1[i] == 0.0 || p.d1[j] == 0.0 {
+                        0.0
+                    } else {
+                        (fxp * self.d1[i]) * p.d1[j]
+                    };
+                    let t_xp2 = if self.d1[j] == 0.0 || p.d1[i] == 0.0 {
+                        0.0
+                    } else {
+                        (fxp * self.d1[j]) * p.d1[i]
+                    };
+                    let t_pp = if p.d1[i] == 0.0 || p.d1[j] == 0.0 {
+                        0.0
+                    } else {
+                        (fpp * p.d1[i]) * p.d1[j]
+                    };
+                    d2[i][j] = t_x2 + t_p2 + t_xx + t_xp1 + t_xp2 + t_pp;
+                }
+            }
+            let out = Self { val: g, d1, d2 };
+            if out.all_lanes_finite() {
+                return out;
+            }
         }
         (p * self.ln()).exp()
     }

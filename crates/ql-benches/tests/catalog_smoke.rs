@@ -76,7 +76,7 @@ fn inlined_catalog_workloads_have_finite_ad_fd_partials() {
 #[test]
 fn catalog_has_unique_ordered_registration() {
     let registry = ql_benches::benchmark_suite_registry();
-    assert_eq!(registry.len(), 165);
+    assert_eq!(registry.len(), 166);
     let unique: std::collections::BTreeSet<_> = registry.iter().map(|f| *f as usize).collect();
     assert_eq!(unique.len(), registry.len());
 }
@@ -319,6 +319,7 @@ catalog_smoke!(
 );
 catalog_smoke!(catalog_suite_164, 163);
 catalog_smoke!(catalog_suite_165, 164);
+catalog_smoke!(catalog_suite_166, 165);
 
 #[test]
 #[ignore = "release timing, both real orders; does not publish"]
@@ -557,6 +558,17 @@ fn sa_cva_collateral_bnb_v16_primary_timing() {
     for reversed in [false, true] {
         let row = ql_benches::benchmark_sa_cva_collateral_bnb_v16_ordered(5, reversed);
         assert_eq!(row.id, "165_sa_cva_collateral_hedge_bnb_v16");
+        check_primary_timing(row, reversed, 1.8);
+    }
+}
+
+#[test]
+#[ignore = "release timing on unloaded CPU 2, both real orders; does not publish"]
+fn qccp_clearing_frtb_bnb_v17_primary_timing() {
+    for reversed in [false, true] {
+        let row = ql_benches::benchmark_qccp_clearing_frtb_bnb_v17_ordered(5, reversed);
+        assert_eq!(row.id, "166_frtb_sbm_qccp_clearing_bnb_v17");
+        assert_eq!(row.category, "8");
         check_primary_timing(row, reversed, 1.8);
     }
 }

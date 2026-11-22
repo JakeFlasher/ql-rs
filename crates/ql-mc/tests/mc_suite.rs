@@ -168,7 +168,7 @@ fn rqmc_asian_returns_finite_stderr() {
 }
 
 #[test]
-fn w16_amc_rank_deficient_design_preserves_deterministic_continuations() {
+fn amc_rank_deficient_design_preserves_deterministic_continuations() {
     let engine = ql_mc::AmcEngine {
         n_calibration_paths: 16,
         n_valuation_paths: 16,

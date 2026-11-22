@@ -1,13 +1,13 @@
 //! Prepared finite-grid collateral/hedge proposals. Bounds certify the rounded
 //! binary64 program, not a continuous optimum. IM and market capital are labelled proxies.
 
-use crate::cb_ascot_xva::capital_margin_bnb_v15::CapitalCertifiedIntervalV15 as Interval;
-use crate::cb_ascot_xva::curve_quote_v14::scheduled_helper_residual_v16;
-use crate::cb_ascot_xva::curve_quote_v14::*;
+use crate::cb_ascot_xva::capital_margin_bnb::CapitalCertifiedIntervalV15 as Interval;
+use crate::cb_ascot_xva::curve_quote::scheduled_helper_residual_v16;
+use crate::cb_ascot_xva::curve_quote::*;
 use ql_ad::{Dual2, Real};
 use ql_curves::YieldTermStructure;
 use ql_time::Date;
-use ql_xva::sa_ccr_capital_v15::RegulatoryProfileV15;
+use ql_xva::sa_ccr_capital::RegulatoryProfileV15;
 use ql_xva::*;
 use std::collections::BTreeSet;
 use std::ops::{Add, Div, Mul, Sub};
@@ -294,7 +294,7 @@ pub struct SaCvaCollateralParityV16 {
     pub financial_bits_equal: bool,
 }
 
-/// Private checked adapter: V15's sum helpers need a finite-result check *before*
+/// Private checked adapter: sum helpers need a finite-result check *before*
 /// next_down/next_up (infinity.next_down() is finite and is not a certificate).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct I(Interval);

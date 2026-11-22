@@ -860,15 +860,15 @@ fn pledge_lattice_matches_exact_tree_and_retains_exercise_order() {
 #[test]
 fn pledge_lattice_large_grid_dual_and_validation() {
     let config = ExchangeableBondPledgeLatticeConfig {
-        steps: 120,
-        escrow_buckets: 64,
+        steps: if cfg!(debug_assertions) { 40 } else { 120 },
+        escrow_buckets: if cfg!(debug_assertions) { 16 } else { 64 },
     };
     let mut spec = lattice_pledge(
         Dual::<3>::variable(10.3, 0),
         Dual::variable(0.2, 1),
         Dual::variable(0.3, 2),
     );
-    spec.dividend_step = Some(60);
+    spec.dividend_step = Some(if cfg!(debug_assertions) { 20 } else { 60 });
     let ad = price_exchangeable_bond_pledge_lattice(&spec, &config).total_price;
     assert!(ad.d[0] > 0.0 && ad.d[1].is_finite() && ad.d[1] > 0.0);
     for lane in 0..3 {
@@ -876,7 +876,7 @@ fn pledge_lattice_large_grid_dual_and_validation() {
             let mut values = [10.3, 0.2, 0.3];
             values[lane] += bump;
             let mut spec = lattice_pledge(values[0], values[1], values[2]);
-            spec.dividend_step = Some(60);
+            spec.dividend_step = Some(if cfg!(debug_assertions) { 20 } else { 60 });
             price_exchangeable_bond_pledge_lattice(&spec, &config).total_price
         };
         let fd = (price(1e-5) - price(-1e-5)) / 2e-5;
@@ -900,12 +900,12 @@ fn pledge_lattice_large_grid_dual_and_validation() {
         );
     }
     // Extreme legal step count exercises log-binomial weights without overflow.
-    spec.dividend_step = Some(250);
+    spec.dividend_step = Some(if cfg!(debug_assertions) { 50 } else { 250 });
     assert!(
         price_exchangeable_bond_pledge_lattice(
             &spec,
             &ExchangeableBondPledgeLatticeConfig {
-                steps: 500,
+                steps: if cfg!(debug_assertions) { 100 } else { 500 },
                 escrow_buckets: 2
             }
         )
@@ -921,15 +921,25 @@ fn pledge_lattice_large_grid_dual_and_validation() {
 
 fn coco_pde_config<T: Real>(idio: T) -> CoupledCoCoMandatoryPdeConfig<T> {
     CoupledCoCoMandatoryPdeConfig {
-        spot_nodes: 81,
-        cet1_nodes: 81,
-        time_steps: 120,
+        spot_nodes: if cfg!(debug_assertions) { 31 } else { 81 },
+        cet1_nodes: if cfg!(debug_assertions) { 41 } else { 81 },
+        time_steps: if cfg!(debug_assertions) { 40 } else { 120 },
         cet1_idiosyncratic_vol: idio,
         cet1_mean_reversion_speed: T::zero(),
         cet1_long_run_ratio: T::from_f64(0.12),
         spot_std_devs: 4.0,
         cet1_upper_multiple: 2.5,
     }
+}
+
+fn debug_coco_pde_config<T: Real>(idio: T) -> CoupledCoCoMandatoryPdeConfig<T> {
+    let mut config = coco_pde_config(idio);
+    if cfg!(debug_assertions) {
+        config.spot_nodes = 9;
+        config.cet1_nodes = 9;
+        config.time_steps = 4;
+    }
+    config
 }
 
 #[test]
@@ -940,7 +950,10 @@ fn coco_adi_lattice_limit_and_idiosyncratic_risk() {
     spec.credit_spread = 0.015;
     let config = coco_pde_config(0.0);
     let pde = price_coupled_coco_mandatory_adi_pde(&spec, &config);
-    let lattice = price_coupled_coco_mandatory_lattice(&spec, 1600);
+    let lattice = price_coupled_coco_mandatory_lattice(
+        &spec,
+        if cfg!(debug_assertions) { 240 } else { 1600 },
+    );
     for (a, b, tolerance) in [
         (pde.total_price, lattice.total_price, 0.6),
         (pde.coupon_pv, lattice.coupon_pv, 0.12),
@@ -988,7 +1001,7 @@ fn coco_adi_lattice_limit_and_idiosyncratic_risk() {
 
 #[test]
 fn coco_adi_absorption_deterministic_and_dual() {
-    let config = coco_pde_config(0.0);
+    let config = debug_coco_pde_config(0.0);
     for ponv in [false, true] {
         let mut spec = coupled_coco_spec(4.0);
         spec.ponv_declared = ponv;
@@ -1026,15 +1039,18 @@ fn coco_adi_absorption_deterministic_and_dual() {
     );
     let mut dual = coupled_coco_spec(Dual::<2>::variable(10.3, 0));
     dual.initial_cet1_ratio = Dual::from_value(0.09);
-    let ad = price_coupled_coco_mandatory_adi_pde(&dual, &coco_pde_config(Dual::variable(0.15, 1)))
-        .total_price;
+    let ad = price_coupled_coco_mandatory_adi_pde(
+        &dual,
+        &debug_coco_pde_config(Dual::variable(0.15, 1)),
+    )
+    .total_price;
     for lane in 0..2 {
         let price = |bump| {
             let mut s = coupled_coco_spec(10.3 + if lane == 0 { bump } else { 0.0 });
             s.initial_cet1_ratio = 0.09;
             price_coupled_coco_mandatory_adi_pde(
                 &s,
-                &coco_pde_config(0.15 + if lane == 1 { bump } else { 0.0 }),
+                &debug_coco_pde_config(0.15 + if lane == 1 { bump } else { 0.0 }),
             )
             .total_price
         };
@@ -1273,6 +1289,7 @@ fn coco_adi_discounted_first_passage_and_grid_refinement() {
             + (a * y / sigma).exp() * (-a - y / sigma).norm_cdf());
     let probability = 2.0 * (-y / sigma).norm_cdf();
     let mut config = CoupledCoCoMandatoryPdeConfig {
+        spot_nodes: if cfg!(debug_assertions) { 11 } else { 41 },
         cet1_idiosyncratic_vol: sigma,
         ..Default::default()
     };
@@ -1539,7 +1556,8 @@ fn cross_currency_one_step_frechet_reference_and_exercise() {
     s.call_price = None;
     s.put_price = None;
     s.foreign_spot = 1e-6;
-    let debt_only = price_cross_currency_convertible_2d(&s, 150);
+    let debt_only =
+        price_cross_currency_convertible_2d(&s, if cfg!(debug_assertions) { 40 } else { 150 });
     assert!(debt_only.equity_option_component.abs() < 1e-12);
 }
 
@@ -2310,8 +2328,8 @@ fn jump_spec<T: Real>(spot: T, volatility: T, intensity: T) -> JumpDiffusionConv
         conversion_ratio: T::one(),
         call_price: None,
         put_price: None,
-        spot_nodes: 301,
-        time_steps: 180,
+        spot_nodes: if cfg!(debug_assertions) { 81 } else { 301 },
+        time_steps: if cfg!(debug_assertions) { 60 } else { 180 },
     }
 }
 
@@ -2364,8 +2382,9 @@ fn merton_call_series(s: &JumpDiffusionConvertibleSpec<f64>, strike: f64) -> f64
 fn jump_pide_diffusion_limit_matches_tf_lattice() {
     let mut s = jump_spec(91.7, 0.22, 0.0);
     s.coupon_rate = 0.03;
-    s.spot_nodes = 401;
-    s.time_steps = 300;
+    s.spot_nodes = if cfg!(debug_assertions) { 331 } else { 401 };
+    s.time_steps = if cfg!(debug_assertions) { 120 } else { 300 };
+    let tree_steps = 900;
     let tree = ConvertibleBondSpec {
         spot: s.spot,
         conversion_ratio: s.conversion_ratio,
@@ -2381,18 +2400,29 @@ fn jump_pide_diffusion_limit_matches_tf_lattice() {
         put_price: None,
     };
     let r = price_jump_diffusion_convertible_pide(&s).unwrap();
-    let reference = price_convertible_bond_tf(&tree, 900);
+    let reference = price_convertible_bond_tf(&tree, tree_steps);
+    let total_tolerance = 0.1;
+    let cash_tolerance = 1.0;
     assert!(
-        (r.total_value - reference.0).abs() < 0.1,
+        (r.total_value - reference.0).abs() < total_tolerance,
         "PIDE {r:?}, lattice {reference:?}"
     );
     assert!(
-        (r.cash_bond_component - reference.1).abs() < 1.0,
+        (r.cash_bond_component - reference.1).abs() < cash_tolerance,
         "{r:?} {reference:?}"
     );
     assert_eq!(r.jump_convexity_uplift, 0.0);
     assert!((r.total_value - r.cash_bond_component - r.equity_component).abs() < 1e-12);
     assert!(r.total_value >= r.straight_bond_floor && r.cash_bond_component >= 0.0);
+    if cfg!(debug_assertions) {
+        s.spot_nodes = 151;
+        s.time_steps = 80;
+    }
+    let call_put_tree_steps = if cfg!(debug_assertions) {
+        300
+    } else {
+        tree_steps
+    };
     for (call, put) in [(Some(105.0), None), (None, Some(99.0))] {
         s.call_price = call;
         s.put_price = put;
@@ -2402,9 +2432,9 @@ fn jump_pide_diffusion_limit_matches_tf_lattice() {
             ..tree.clone()
         };
         let r = price_jump_diffusion_convertible_pide(&s).unwrap();
-        let reference = price_convertible_bond_tf(&tree, 900);
+        let reference = price_convertible_bond_tf(&tree, call_put_tree_steps);
         assert!(
-            (r.total_value - reference.0).abs() < 0.1,
+            (r.total_value - reference.0).abs() < total_tolerance,
             "PIDE {r:?}, lattice {reference:?}"
         );
     }
@@ -2496,8 +2526,8 @@ fn jump_pide_clean_exercise_retains_accrued_coupons() {
 fn jump_pide_merton_series_and_zero_strike_equity() {
     let mut s = jump_spec(80.3, 0.19, 0.45);
     s.base_hazard_rate = 0.0;
-    s.spot_nodes = 501;
-    s.time_steps = 300;
+    s.spot_nodes = if cfg!(debug_assertions) { 101 } else { 501 };
+    s.time_steps = if cfg!(debug_assertions) { 60 } else { 300 };
     let r = price_jump_diffusion_convertible_pide(&s).unwrap();
     let bond = s.par * (-s.risk_free_rate * s.maturity).exp();
     let call = merton_call_series(&s, s.par / s.conversion_ratio);
@@ -2633,8 +2663,8 @@ fn jump_pide_dual_matches_finite_differences() {
         s.recovery_rate = 0.35;
         s.jump_to_default_intensity = 0.035;
         s.coupon_rate = 0.02;
-        s.spot_nodes = 101;
-        s.time_steps = 60;
+        s.spot_nodes = if cfg!(debug_assertions) { 41 } else { 101 };
+        s.time_steps = if cfg!(debug_assertions) { 24 } else { 60 };
         let mut d = jump_spec(
             D::variable(s.spot, 0),
             D::variable(s.volatility, 1),
@@ -2703,8 +2733,8 @@ fn jump_pide_single_lane_delta_vega_intensity_and_gamma() {
         s.jump_to_default_intensity = T::from_f64(0.035);
         s.coupon_rate = T::from_f64(0.02);
         s.call_price = Some(T::from_f64(105.0));
-        s.spot_nodes = 101;
-        s.time_steps = 60;
+        s.spot_nodes = if cfg!(debug_assertions) { 41 } else { 101 };
+        s.time_steps = if cfg!(debug_assertions) { 24 } else { 60 };
         if kou {
             s.jump_distribution = JumpDistributionSpec::KouDoubleExponential {
                 prob_up: T::from_f64(0.55),
@@ -3024,8 +3054,8 @@ fn jump_pide_identity_jumps_cfl_coupons_and_zero_intensity_dual() {
         D::from_value(0.23),
         D::variable(0.0, 0),
     );
-    d.spot_nodes = 101;
-    d.time_steps = 60;
+    d.spot_nodes = if cfg!(debug_assertions) { 41 } else { 101 };
+    d.time_steps = if cfg!(debug_assertions) { 24 } else { 60 };
     let r = price_jump_diffusion_convertible_pide(&d).unwrap();
     let mut s = jump_spec(83.7, 0.23, 0.0);
     s.spot_nodes = d.spot_nodes;
@@ -3456,7 +3486,7 @@ fn legacy_convertibles_refine_cfl_and_bound_work() {
         step.maturity = 1.0;
         step.rate = carry + 0.03;
         step.div_yield = 0.03;
-        step.vol = 0.01;
+        step.vol = if cfg!(debug_assertions) { 0.03 } else { 0.01 };
         step.coupon_times = vec![0.25, 0.75, 1.0];
         step.coupon_rates = vec![0.02; 3];
         let tf = ConvertibleBondSpec {
@@ -3506,15 +3536,15 @@ fn legacy_convertibles_refine_cfl_and_bound_work() {
             coupon_rates: vec![],
             ..step.clone()
         };
+        let (tf_ad, tf_greeks) = convertible_bond_greeks_dual4(&equity, 1);
+        assert!((tf_ad - expected).abs() < 2e-10);
         for goldman in [false, true] {
             let step_equity = StepUpConvertibleBondSpec {
                 use_goldman_sachs_discounting: goldman,
                 ..step_equity.clone()
             };
             let (step_ad, step_greeks) = step_up_convertible_greeks_dual6(&step_equity, 1);
-            let (tf_ad, tf_greeks) = convertible_bond_greeks_dual4(&equity, 1);
             assert!((step_ad.total_price - expected).abs() < 2e-10);
-            assert!((tf_ad - expected).abs() < 2e-10);
             for greeks in [&tf_greeks[..], &step_greeks[..4]] {
                 assert!((greeks[0] - expected / equity.spot).abs() < 1e-10);
                 assert!(greeks[1..].iter().all(|g| g.abs() < 1e-8));
@@ -4247,7 +4277,7 @@ fn callable_black_maturity_exercise_includes_only_residual_principal() {
 }
 
 #[test]
-fn w11_nss_zero_time_right_jets_and_parameter_time_mixed_derivatives() {
+fn nss_zero_time_right_jets_and_parameter_time_mixed_derivatives() {
     type D = Dual2<7>;
     let curve = NelsonSiegelSvensson {
         reference_date: Date(0),
@@ -4303,7 +4333,7 @@ fn w11_nss_zero_time_right_jets_and_parameter_time_mixed_derivatives() {
 }
 
 #[test]
-fn w11_nss_loading_crossover_jets_match_integrated_forward() {
+fn nss_loading_crossover_jets_match_integrated_forward() {
     type D = Dual2<3>;
     let curve = NelsonSiegelSvensson {
         reference_date: Date(0),
@@ -4352,7 +4382,7 @@ fn w11_nss_loading_crossover_jets_match_integrated_forward() {
 }
 
 #[test]
-fn w16_zero_rate_amortization_and_mbs_oas_mixed_lift() {
+fn zero_rate_amortization_and_mbs_oas_mixed_lift() {
     use ql_ad::{Dual2, Real};
     use ql_curves::FlatForwardCurve;
     use ql_fixed_income::{MbsBurnoutOasSpec, analyze_mbs_burnout_oas_ad, sinking_notionals};

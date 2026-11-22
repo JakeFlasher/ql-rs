@@ -362,12 +362,12 @@ mod math_suite {
     }
 }
 
-mod w12_boundary_repairs {
+mod boundary_repairs {
     use ql_ad::{Dual, Dual2, Real};
     use ql_math::{SolverError, bivariate_normal_cdf, bivariate_normal_pdf, brent_solve_ad};
 
     #[test]
-    fn w12_brent_residual_units_do_not_change_simple_root_jets() {
+    fn brent_residual_units_do_not_change_simple_root_jets() {
         type D = Dual2<2>;
         let mut residual = 0.0_f64;
         for scale in [1.0, 1e-20, 1e-200, 1e-250, 1e-300, 1e20, 1e200, 1e300] {
@@ -414,11 +414,11 @@ mod w12_boundary_repairs {
             }
         }
         assert!(residual < 2e-12, "{residual:e}");
-        println!("F09 scaled/edge simple-root maximum jet residual={residual:.17e}");
+        println!("scaled/edge simple-root maximum jet residual={residual:.17e}");
     }
 
     #[test]
-    fn w12_brent_rejects_multiple_roots_and_retains_nonlinear_jets() {
+    fn brent_rejects_multiple_roots_and_retains_nonlinear_jets() {
         type D = Dual2<2>;
         for p in [0.0, 0.3, 1.0] {
             for scale in [1.0, 1e-200, 1e200] {
@@ -457,11 +457,11 @@ mod w12_boundary_repairs {
             );
         }
         assert!(residual < 2e-8, "{residual:e}");
-        println!("F09 nonlinear root jet residual={residual:.17e}; singular roots rejected");
+        println!("nonlinear root jet residual={residual:.17e}; singular roots rejected");
     }
 
     #[test]
-    fn w12_bvn_origin_interior_near_unit_jets() {
+    fn bvn_origin_interior_near_unit_jets() {
         let mut value_error = 0.0_f64;
         let mut relative_jet_error = 0.0_f64;
         for r in [0.0_f64, 0.5, 0.924999, 0.925, 0.99, 1.0 - 5e-13] {
@@ -497,7 +497,7 @@ mod w12_boundary_repairs {
                 assert!((first.d[0] - d1).abs() / d1 < 2e-14);
                 if r.abs() > 0.999 {
                     println!(
-                        "F10 rho={r:.17e}: value={:.17e}, d1={:.17e}, d2={:.17e}",
+                        "rho={r:.17e}: value={:.17e}, d1={:.17e}, d2={:.17e}",
                         got.val, got.d1[0], got.d2[0][0]
                     );
                     assert!((got.d1[0] / 1.59147869079993e5 - 1.0).abs() < 5e-13);
@@ -508,12 +508,12 @@ mod w12_boundary_repairs {
         assert!(value_error < 1e-15, "{value_error:e}");
         assert!(relative_jet_error < 2e-14, "{relative_jet_error:e}");
         println!(
-            "F10 origin value residual={value_error:.17e}; relative jet residual={relative_jet_error:.17e}"
+            "origin value residual={value_error:.17e}; relative jet residual={relative_jet_error:.17e}"
         );
     }
 
     #[test]
-    fn w12_bvn_asymmetric_and_diagonal_hessians_and_crossover() {
+    fn bvn_asymmetric_and_diagonal_hessians_and_crossover() {
         let mut residual = 0.0_f64;
         for (a, b) in [(-0.3_f64, 0.6_f64), (0.5, 0.5), (-0.3, 0.3)] {
             for r in [-0.999, -0.925, -0.924999, 0.0, 0.924999, 0.925, 0.999] {
@@ -572,11 +572,11 @@ mod w12_boundary_repairs {
             assert!((lo.d1[0] - hi.d1[0]).abs() < 1e-13);
             assert!((lo.d2[0][0] - hi.d2[0][0]).abs() < 2e-11);
         }
-        println!("F10 asymmetric/diagonal maximum scaled jet residual={residual:.17e}");
+        println!("asymmetric/diagonal maximum scaled jet residual={residual:.17e}");
     }
 
     #[test]
-    fn w12_bvn_invalid_domains_and_exact_endpoint_lanes() {
+    fn bvn_invalid_domains_and_exact_endpoint_lanes() {
         type D = Dual2<2>;
         let c = D::from_value;
         for rho in [
@@ -861,7 +861,7 @@ mod stable_frank_and_checked_roots {
 }
 
 #[test]
-fn w14_large_frank_parameters_and_scale_safe_roots() {
+fn large_frank_parameters_and_scale_safe_roots() {
     use ql_ad::{Dual2, Real};
     use ql_math::{FrankCopula, brent_solve, brent_solve_ad, halley_solve, newton_solve};
 
@@ -908,7 +908,7 @@ fn w14_large_frank_parameters_and_scale_safe_roots() {
 }
 
 #[test]
-fn w14_newton_halley_accept_scale_invariant_ulp_straddle() {
+fn newton_halley_accept_scale_invariant_ulp_straddle() {
     for scale in [1e-200, 1.0, 1e200] {
         let newton =
             ql_math::newton_solve(|x| ((x * x - 2.0) * scale, 2.0 * x * scale), 1.5, 1e-30, 50)
@@ -925,7 +925,7 @@ fn w14_newton_halley_accept_scale_invariant_ulp_straddle() {
     }
 }
 
-mod w16_math_repairs {
+mod math_repairs {
     use ql_ad::{Dual2, Real};
     use ql_math::*;
     #[test]
@@ -986,7 +986,7 @@ mod w16_math_repairs {
     }
 }
 
-mod w16_clayton_scaled {
+mod clayton_scaled {
     use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
     use ql_math::ClaytonCopula;
 

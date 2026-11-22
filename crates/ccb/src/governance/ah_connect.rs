@@ -1,4 +1,4 @@
-//! A/H dual-listed and Stock Connect governance state machine (Wave 14).
+//! A/H dual-listed and Stock Connect governance state machine.
 //!
 //! The module keeps exchange lines, route calendars, currencies and custody
 //! claims distinct.  It deliberately uses the exact-rational V11 game engine;
@@ -1429,8 +1429,8 @@ fn apply_events(
                     investor_paid: false,
                 });
             }
-            // Freeze loan title at the record date.  The value is kept in the
-            // existing per-event exact map so V14 state layouts remain intact.
+            // Freeze loan title at the record date in the per-event exact map
+            // while keeping the public loan state layout unchanged.
             for loan in &mut s.loans {
                 if loan.line == d.line && loan.start_at <= d.record_at {
                     let frozen = loan.shares.saturating_sub(loan.returned_shares);
@@ -1582,13 +1582,49 @@ fn apply_events(
                     *votes = votes.checked_add(lot.shares).ok_or_else(v11_numeric)?;
                 }
             }
+            // Freeze the record-date CB position.  Recusal below must not
+            // inspect the mutable post-record units map (Art. 10).
+            let record_cb = s
+                .units
+                .iter()
+                .filter(|((series_id, _), units)| series_id == &m.series_id && **units > 0)
+                .map(|((series_id, holder), units)| (series_id.clone(), holder.clone(), *units))
+                .collect::<Vec<_>>();
+            for (series_id, holder, units) in record_cb {
+                s.processed.insert(format!(
+                    "record-cb:{}:{}:{}:{}:{}:{}:{}",
+                    m.meeting_id.len(),
+                    m.meeting_id,
+                    series_id.len(),
+                    series_id,
+                    holder.0.len(),
+                    holder.0,
+                    units
+                ));
+            }
         }
         let recusal_key = format!("meeting-recusal:{}:{}", m.meeting_id.len(), m.meeting_id);
         if m.recusal_at == n.session.at && s.processed.insert(recusal_key) {
-            let issuer = &series(c, &m.series_id)?.issuer_cash_actor;
-            for ((id, holder), units) in &s.units {
-                if *units > 0 && &series(c, id)?.issuer_cash_actor == issuer {
-                    s.recused.insert((m.meeting_id.clone(), holder.clone()));
+            let prefix = format!("record-cb:{}:{}:", m.meeting_id.len(), m.meeting_id);
+            let tags = s
+                .processed
+                .iter()
+                .filter(|tag| tag.starts_with(&prefix))
+                .cloned()
+                .collect::<Vec<_>>();
+            for tag in tags {
+                // record-cb:<mlen>:<meeting>:<slen>:<series>:<hlen>:<holder>:<units>
+                if let Some(rest) = tag.strip_prefix(&prefix)
+                    && let Some((slen_s, rest)) = rest.split_once(':')
+                    && let Ok(slen) = slen_s.parse::<usize>()
+                    && let Some(rest) = rest.get(slen..).and_then(|r| r.strip_prefix(':'))
+                    && let Some((hlen_s, rest)) = rest.split_once(':')
+                    && let Ok(hlen) = hlen_s.parse::<usize>()
+                    && let Some(holder) = rest.get(..hlen)
+                    && rest.get(hlen..).is_some_and(|r| r.starts_with(':'))
+                {
+                    s.recused
+                        .insert((m.meeting_id.clone(), ActorIdV11(holder.to_string())));
                 }
             }
         }

@@ -1,5 +1,9 @@
 pub mod bond_halt_queue_panel;
 pub use bond_halt_queue_panel::*;
+pub mod price_cage_mm_panel;
+#[doc(hidden)]
+pub use price_cage_mm_panel as price_cage_mm_panel_v17;
+pub use price_cage_mm_panel::*;
 mod eb_panel;
 mod eb_rolling_panel;
 mod rolling_panel;

@@ -401,17 +401,24 @@ impl Fd1dBlackScholesEngine {
                     exercise_steps: None,
                 },
             );
-            let rebate_survival = self.fd(
-                [spot, strike, expiry, vol, rate, dividend],
-                FdContract {
-                    kind,
-                    barrier: Some((barrier, out_bt, T::zero())),
-                    grid_anchor: Some((barrier, out_bt)),
-                    american: false,
-                    terminal_rebate: Some(rebate),
-                    exercise_steps: None,
-                },
-            );
+            // With zero rebate and no active rebate derivative lanes, knock-in
+            // equals vanilla minus knock-out; solve the survival rebate PDE only
+            // when a rebate contribution is present.
+            let rebate_survival = if rebate.val() == 0.0 && !rebate.has_nonzero_derivative_lanes() {
+                T::zero()
+            } else {
+                self.fd(
+                    [spot, strike, expiry, vol, rate, dividend],
+                    FdContract {
+                        kind,
+                        barrier: Some((barrier, out_bt, T::zero())),
+                        grid_anchor: Some((barrier, out_bt)),
+                        american: false,
+                        terminal_rebate: Some(rebate),
+                        exercise_steps: None,
+                    },
+                )
+            };
             vanilla - out_no_rebate + rebate_survival
         } else {
             self.fd(

@@ -98,36 +98,34 @@ pub fn try_price_convertible_bond_tf<T: Real>(
         };
     }
     let one_minus_p = T::one() - p;
+    let conv_spot = s.conversion_ratio * s.spot;
     for k in (0..n).rev() {
         let accrued = ex_coupon_accrued_interest(dt * k as f64, coupon_schedule.iter().copied());
+        let call_dirty = s.call_price.map(|c| c + accrued);
+        let put_dirty = s.put_price.map(|q| q + accrued);
+        let coupon = if k > 0 { step_coupons[k] } else { T::zero() };
         for i in 0..=k {
             let ev = p * v[i] + one_minus_p * v[i + 1];
             let eb = p * b[i] + one_minus_p * b[i + 1];
             let mut bb = df_credit * eb;
             let mut val = df_rf * (ev - eb) + bb;
-            if let Some(c) = s
-                .call_price
-                .map(|c| c + accrued)
-                .filter(|c| val.val() > c.val())
+            if let Some(c) = call_dirty
+                && val.val() > c.val()
             {
                 val = c;
                 bb = c;
             }
-            if let Some(q) = s
-                .put_price
-                .map(|q| q + accrued)
-                .filter(|q| val.val() < q.val())
+            if let Some(q) = put_dirty
+                && val.val() < q.val()
             {
                 val = q;
                 bb = q;
             }
             if k > 0 {
-                let coupon = step_coupons[k];
                 val += coupon;
                 bb += coupon;
             }
-            let spot = s.spot * u_pows[k - i] * d_pows[i];
-            let conv = s.conversion_ratio * spot;
+            let conv = conv_spot * (u_pows[k - i] * d_pows[i]);
             if conv.val() > val.val() {
                 val = conv;
                 bb = T::zero();
@@ -194,47 +192,15 @@ pub struct AfvConvertibleValuation<T: Real> {
     pub local_hazard_rate_spot: T,
 }
 
-/// Thomas sweep with reusable scratch; coefficients are [lower, diagonal, upper, rhs].
-pub(crate) fn solve_tridiagonal<T: Real>(
-    rows: impl IntoIterator<Item = [T; 4]>,
-    upper: &mut [T],
-    solution: &mut [T],
-) {
-    let mut n: usize = 0;
-    for (i, [lower, diagonal, high, rhs]) in rows.into_iter().enumerate() {
-        let pivot = diagonal
-            - if i > 0 {
-                lower * upper[i - 1]
-            } else {
-                T::zero()
-            };
-        assert!(
-            pivot.val().is_finite() && pivot.val().abs() > 1e-14,
-            "singular tridiagonal sweep"
-        );
-        upper[i] = high / pivot;
-        solution[i] =
-            (rhs - if i > 0 {
-                lower * solution[i - 1]
-            } else {
-                T::zero()
-            }) / pivot;
-        n += 1;
-    }
-    for i in (0..n.saturating_sub(1)).rev() {
-        solution[i] -= upper[i] * solution[i + 1];
-    }
-}
-
 /// Parameter-dependent factors stay in T so repeated RHS solves retain AD risk.
-struct TridiagonalFactors<T: Real> {
+pub(crate) struct TridiagonalFactors<T: Real> {
     lower: Vec<T>,
     pivots: Vec<T>,
     upper: Vec<T>,
 }
 
 impl<T: Real> TridiagonalFactors<T> {
-    fn new(lower: Vec<T>, mut pivots: Vec<T>, mut upper: Vec<T>) -> Self {
+    pub(crate) fn new(lower: Vec<T>, mut pivots: Vec<T>, mut upper: Vec<T>) -> Self {
         for i in 0..pivots.len() {
             if i > 0 {
                 pivots[i] -= lower[i] * upper[i - 1];
@@ -252,7 +218,7 @@ impl<T: Real> TridiagonalFactors<T> {
         }
     }
 
-    fn solve(&self, rhs: &mut [T]) {
+    pub(crate) fn solve(&self, rhs: &mut [T]) {
         for i in 0..rhs.len() {
             rhs[i] = (rhs[i]
                 - if i > 0 {
@@ -3068,16 +3034,6 @@ fn step_up_coupon_cash<T: Real>(spec: &StepUpConvertibleBondSpec<T>, n: usize, d
     )
 }
 
-fn step_up_node_spot<T: Real>(
-    spec: &StepUpConvertibleBondSpec<T>,
-    u: T,
-    d: T,
-    n: usize,
-    i: usize,
-) -> T {
-    spec.spot * u.powf((n - i) as f64) * d.powf(i as f64)
-}
-
 fn step_up_effective_ratio<T: Real>(spec: &StepUpConvertibleBondSpec<T>, spot: T) -> T {
     let base = spec.conversion_ratio.max_val(T::zero());
     let Some(trigger) = spec.reset_trigger_spot else {
@@ -3125,11 +3081,13 @@ pub fn price_step_up_convertible_bond<T: Real>(
     let recovery_floor = spec.face_value * spec.recovery_rate.max_val(T::zero()).min_val(T::one());
     let terminal_cash = (redemption + maturity_coupon).max_val(recovery_floor);
 
+    let u_pows: Vec<T> = (0..=n).map(|m| u.powf(m as f64)).collect();
+    let d_pows: Vec<T> = (0..=n).map(|m| d.powf(m as f64)).collect();
     let mut values = vec![T::zero(); n + 1];
     let mut bonds = vec![T::zero(); n + 1];
     let mut probabilities = vec![T::zero(); n + 1];
     for i in 0..=n {
-        let node_spot = step_up_node_spot(spec, u, d, n, i);
+        let node_spot = spec.spot * u_pows[n - i] * d_pows[i];
         let ratio = step_up_effective_ratio(spec, node_spot);
         let conversion = ratio * diluted_spot(node_spot);
         let converted = conversion.val() >= terminal_cash.val();
@@ -3176,7 +3134,7 @@ pub fn price_step_up_convertible_bond<T: Real>(
                 value = risk_free_discount * (continuation - bond_continuation) + bond;
             }
 
-            let node_spot = step_up_node_spot(spec, u, d, k, i);
+            let node_spot = spec.spot * u_pows[k - i] * d_pows[i];
             let ratio = step_up_effective_ratio(spec, node_spot);
             let conversion = ratio * diluted_spot(node_spot);
             let mut node_conversion_probability = conversion_probability;
@@ -5391,14 +5349,37 @@ pub fn price_jump_diffusion_convertible_pide<T: Real>(
     };
     let [equity_component, cash_bond_component, straight_bond_floor] =
         solve(spec.jump_intensity, Some(&jumps), local[0])?;
-    let baseline = solve(T::zero(), None, local[1])?;
+    // In the pure diffusion, flat-hazard case, evaluate the straight-bond
+    // floor directly from the risky cashflow annuity rather than running a
+    // second three-component PIDE sweep.
+    let no_jump =
+        spec.jump_intensity.val() == 0.0 && !spec.jump_intensity.has_nonzero_derivative_lanes();
+    let baseline = if no_jump {
+        let hazard = spec.base_hazard_rate + spec.jump_to_default_intensity;
+        let risky = spec.risk_free_rate + hazard;
+        let mut floor = spec.par * (-risky * spec.maturity).exp()
+            + hazard * spec.recovery_rate * spec.par * annuity(risky, T::from_f64(spec.maturity));
+        for k in 1..=(spec.maturity * spec.coupon_frequency as f64).ceil() as usize {
+            let time = (k as f64 / spec.coupon_frequency as f64).min(spec.maturity);
+            let previous = ((k - 1) as f64 / spec.coupon_frequency as f64).min(spec.maturity);
+            floor += spec.par * spec.coupon_rate * (time - previous) * (-risky * time).exp();
+        }
+        [T::zero(), floor, floor]
+    } else {
+        solve(T::zero(), None, local[1])?
+    };
     let total_value = equity_component + cash_bond_component;
+    let jump_convexity_uplift = if no_jump {
+        T::zero()
+    } else {
+        total_value - (baseline[0] + baseline[1])
+    };
     Ok(JumpDiffusionConvertibleResult {
         total_value,
         cash_bond_component,
         equity_component,
         straight_bond_floor,
-        jump_convexity_uplift: total_value - (baseline[0] + baseline[1]),
+        jump_convexity_uplift,
     })
 }
 
@@ -5423,6 +5404,11 @@ fn jump_convertible_solve<T: Real>(
         coupon_schedule,
     } = grid;
     let (carry, dt, intensity) = step;
+    // Preserve the jump operator for AD lanes, but avoid traversing every
+    // quadrature row when its primal intensity is exactly zero (the diffusion
+    // limit is a common hot path).
+    let active_jumps =
+        jumps.filter(|_| intensity.val() != 0.0 || intensity.has_nonzero_derivative_lanes());
 
     let n = spots.len();
     let steps = coupons.len() - 1;
@@ -5437,9 +5423,26 @@ fn jump_convertible_solve<T: Real>(
             [total - bond, bond, cash]
         })
         .collect();
-    let mut upper = vec![T::zero(); n];
-    let mut solution = upper.clone();
+    let mut solution = vec![T::zero(); n];
+    let mut rhs = vec![[T::zero(); 3]; n];
+    let mut next = vec![[T::zero(); 3]; n];
     let recovery = spec.recovery_rate * spec.par;
+    // The implicit transport matrix is time-invariant across regular and
+    // Rannacher startup steps; factor both tridiagonal operators once upfront.
+    let make_factors = |h: f64, theta: f64| {
+        let mut lower = vec![T::zero(); n];
+        let mut diagonal = vec![T::one(); n];
+        let mut high = vec![T::zero(); n];
+        for i in 1..n - 1 {
+            let th = T::from_f64(theta * h);
+            lower[i] = -stencil[0] * th;
+            diagonal[i] = T::one() + (stencil[0] + stencil[2]) * th;
+            high[i] = -stencil[2] * th;
+        }
+        TridiagonalFactors::new(lower, diagonal, high)
+    };
+    let regular_factors = make_factors(dt, 0.5);
+    let startup_factors = make_factors(dt / 2.0, 1.0);
     for k in (0..steps).rev() {
         let startup = steps - k <= 2;
         let substeps = if startup { 2 } else { 1 };
@@ -5460,26 +5463,42 @@ fn jump_convertible_solve<T: Real>(
         };
         for substep in 0..substeps {
             reaction(&mut values);
-            let jump = jumps
-                .map(|op| op.apply(&values, intensity))
-                .unwrap_or_else(|| vec![[T::zero(); 3]; n]);
-            let mut rhs = values.clone();
-            for i in 1..n - 1 {
-                for m in 0..3 {
-                    rhs[i][m] += (stencil[0] * (values[i - 1][m] - values[i][m])
-                        + stencil[2] * (values[i + 1][m] - values[i][m]))
-                        * ((1.0 - theta) * h)
-                        + jump[i][m] * h;
+            let jump = active_jumps.map(|op| op.apply(&values, intensity));
+            rhs.copy_from_slice(&values);
+            let explicit_weight = (1.0 - theta) * h;
+            if let Some(ref jump) = jump {
+                for i in 1..n - 1 {
+                    for m in 0..3 {
+                        rhs[i][m] += (stencil[0] * (values[i - 1][m] - values[i][m])
+                            + stencil[2] * (values[i + 1][m] - values[i][m]))
+                            * explicit_weight
+                            + jump[i][m] * h;
+                    }
+                }
+            } else if explicit_weight != 0.0 {
+                for i in 1..n - 1 {
+                    for m in 0..3 {
+                        rhs[i][m] += (stencil[0] * (values[i - 1][m] - values[i][m])
+                            + stencil[2] * (values[i + 1][m] - values[i][m]))
+                            * explicit_weight;
+                    }
                 }
             }
             for i in [0, n - 1] {
                 rhs[i][0] *= (carry * h).exp();
             }
-            let mut next = rhs.clone();
+            next.copy_from_slice(&rhs);
             // One IMEX predictor; a trapezoidal jump correction outside startup.
-            for pass in 0..if startup || jumps.is_none() { 1 } else { 2 } {
+            for pass in 0..if startup || active_jumps.is_none() {
+                1
+            } else {
+                2
+            } {
                 if pass == 1 {
-                    let predicted_jump = jumps.expect("jump corrector").apply(&next, intensity);
+                    let jump = jump.as_ref().expect("jump predictor");
+                    let predicted_jump = active_jumps
+                        .expect("jump corrector")
+                        .apply(&next, intensity);
                     for i in 1..n - 1 {
                         for m in 0..3 {
                             rhs[i][m] += (predicted_jump[i][m] - jump[i][m]) * (h * 0.5);
@@ -5487,19 +5506,14 @@ fn jump_convertible_solve<T: Real>(
                     }
                 }
                 for m in 0..3 {
-                    let rows = (0..n).map(|i| {
-                        if i == 0 || i + 1 == n {
-                            [T::zero(), T::one(), T::zero(), rhs[i][m]]
-                        } else {
-                            [
-                                -stencil[0] * (theta * h),
-                                T::one() + (stencil[0] + stencil[2]) * (theta * h),
-                                -stencil[2] * (theta * h),
-                                rhs[i][m],
-                            ]
-                        }
-                    });
-                    solve_tridiagonal(rows, &mut upper, &mut solution);
+                    for i in 0..n {
+                        solution[i] = rhs[i][m];
+                    }
+                    if startup {
+                        startup_factors.solve(&mut solution);
+                    } else {
+                        regular_factors.solve(&mut solution);
+                    }
                     for i in 0..n {
                         next[i][m] = solution[i];
                     }
@@ -5538,7 +5552,7 @@ fn jump_convertible_solve<T: Real>(
                     return Err(ConvertibleBondError::NonFiniteValue);
                 }
             }
-            values = next;
+            std::mem::swap(&mut values, &mut next);
         }
     }
     Ok(values[n / 2])

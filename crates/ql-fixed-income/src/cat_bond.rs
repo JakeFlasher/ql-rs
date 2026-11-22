@@ -35,12 +35,33 @@ pub struct CatBondSpec<T: Real = f64> {
     pub risk: NotionalRisk<T>,
     pub peril: CatPerilSpec<T>,
 }
+/// Type alias for [`CatBondSpec`].
+pub type CatBond<T = f64> = CatBondSpec<T>;
+
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CatBondValuation<T: Real> {
     pub price: T,
     pub attachment_prob: T,
     pub exhaustion_prob: T,
     pub expected_loss: T,
+}
+impl<T: Real> CatBondValuation<T> {
+    fn ensure_finite(self, label: &str) -> Result<Self, CatBondError> {
+        if [
+            self.price,
+            self.attachment_prob,
+            self.exhaustion_prob,
+            self.expected_loss,
+        ]
+        .iter()
+        .any(|x| !x.all_lanes_finite())
+        {
+            return Err(CatBondError::InvalidInput(format!(
+                "catastrophe-bond {label} valuation is non-finite"
+            )));
+        }
+        Ok(self)
+    }
 }
 // The logarithms are only used for arguments above 500, where the direct
 // Poisson recurrence would otherwise underflow before the relevant tail terms
@@ -65,6 +86,130 @@ fn poisson_term<T: Real>(x: T, log_x: Option<T>, n: usize) -> T {
     }
 }
 impl<T: Real> CatBondSpec<T> {
+    /// Validate all contractual and peril-domain inputs.  Infallible
+    /// convenience constructors assert this contract; callers needing a
+    /// recoverable error should use `try_new`.
+    pub fn validate(&self) -> Result<(), CatBondError> {
+        if !self.face_amount.val().is_finite() || self.face_amount.val() <= 0.0 {
+            return Err(CatBondError::InvalidInput(
+                "face amount must be finite and positive".into(),
+            ));
+        }
+        if !self.coupon_rate.val().is_finite() || self.coupon_rate.val() < 0.0 {
+            return Err(CatBondError::InvalidInput(
+                "coupon rate must be finite and non-negative".into(),
+            ));
+        }
+        if !self.discount_rate.val().is_finite() {
+            return Err(CatBondError::InvalidInput(
+                "discount rate must be finite".into(),
+            ));
+        }
+        if self.payment_times.is_empty()
+            || self
+                .payment_times
+                .iter()
+                .any(|&t| !t.is_finite() || t <= 0.0)
+            || self.payment_times.windows(2).any(|w| w[1] <= w[0])
+        {
+            return Err(CatBondError::InvalidInput(
+                "payment times must be finite, positive and strictly increasing".into(),
+            ));
+        }
+        if self.accrual_fractions.len() > self.payment_times.len() {
+            return Err(CatBondError::InvalidInput(
+                "accrual fractions must be empty or no longer than payment times".into(),
+            ));
+        }
+        if self
+            .accrual_fractions
+            .iter()
+            .any(|&a| !a.is_finite() || a <= 0.0)
+        {
+            return Err(CatBondError::InvalidInput(
+                "accrual fractions must be finite and positive".into(),
+            ));
+        }
+        match self.risk {
+            NotionalRisk::Digital { threshold }
+                if !threshold.val().is_finite() || threshold.val() < 0.0 =>
+            {
+                return Err(CatBondError::InvalidInput(
+                    "digital threshold must be finite and non-negative".into(),
+                ));
+            }
+            NotionalRisk::Proportional {
+                attachment,
+                exhaustion,
+            } if !attachment.val().is_finite()
+                || !exhaustion.val().is_finite()
+                || attachment.val() < 0.0
+                || exhaustion.val() < attachment.val() =>
+            {
+                return Err(CatBondError::InvalidInput(
+                    "proportional attachment/exhaustion must satisfy 0 <= attachment <= exhaustion"
+                        .into(),
+                ));
+            }
+            _ => {}
+        }
+        match self.peril {
+            CatPerilSpec::PoissonExponential {
+                lambda,
+                mean_severity,
+            } if !lambda.val().is_finite()
+                || lambda.val() < 0.0
+                || !mean_severity.val().is_finite()
+                || mean_severity.val() <= 0.0 =>
+            {
+                return Err(CatBondError::InvalidInput(
+                    "exponential peril parameters must be finite with lambda >= 0 and mean > 0"
+                        .into(),
+                ));
+            }
+            CatPerilSpec::PoissonPareto {
+                lambda,
+                scale_xm,
+                shape_alpha,
+            } if !lambda.val().is_finite()
+                || lambda.val() < 0.0
+                || !scale_xm.val().is_finite()
+                || scale_xm.val() <= 0.0
+                || !shape_alpha.val().is_finite()
+                || shape_alpha.val() <= 0.0 =>
+            {
+                return Err(CatBondError::InvalidInput(
+                    "Pareto peril parameters must be finite with lambda >= 0 and scale/shape > 0"
+                        .into(),
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn try_new(
+        face_amount: T,
+        coupon_rate: T,
+        payment_times: Vec<f64>,
+        accrual_fractions: Vec<f64>,
+        discount_rate: T,
+        risk: NotionalRisk<T>,
+        peril: CatPerilSpec<T>,
+    ) -> Result<Self, CatBondError> {
+        let spec = Self {
+            face_amount,
+            coupon_rate,
+            payment_times,
+            accrual_fractions,
+            discount_rate,
+            risk,
+            peril,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
     fn survival_exponential(&self, t: f64, lambda: T, mean_severity: T) -> (T, T, T) {
         let mu = T::one() / mean_severity.max_val(T::from_f64(1e-12));
         let (at, ex) = match self.risk {
@@ -74,7 +219,14 @@ impl<T: Real> CatBondSpec<T> {
                 exhaustion,
             } => (attachment, exhaustion),
         };
-        let is_digital = matches!(self.risk, NotionalRisk::Digital { .. });
+        let gap = ex - at;
+        // A proportional layer converges to a digital trigger as its width
+        // vanishes.  Use the limit explicitly to avoid the catastrophic
+        // cancellation in the finite-width expected-loss expression.
+        let scale = at.val().abs().max(ex.val().abs()).max(1.0);
+        let digital_limit =
+            !matches!(self.risk, NotionalRisk::Digital { .. }) && gap.val() <= 1e-8 * scale;
+        let is_digital = matches!(self.risk, NotionalRisk::Digital { .. }) || digital_limit;
         let lt = lambda * T::from_f64(t);
         let y_at = (mu * at).max_val(T::zero());
         let y_ex = (mu * ex).max_val(T::zero());
@@ -116,15 +268,16 @@ impl<T: Real> CatBondSpec<T> {
             ep += w * pe;
             let rem = match self.risk {
                 NotionalRisk::Digital { .. } => T::one() - pa,
-                NotionalRisk::Proportional { .. } => {
+                NotionalRisk::Proportional { .. } if !digital_limit => {
                     if n == 0 {
                         T::one()
                     } else {
                         let ea = (T::from_f64(n as f64) / mu) * (pa + term_at) - at * pa;
                         let ee = (T::from_f64(n as f64) / mu) * (pe + term_ex_current) - ex * pe;
-                        T::one() - (ea - ee) / (ex - at).max_val(T::from_f64(1e-12))
+                        T::one() - (ea - ee) / gap
                     }
                 }
+                NotionalRisk::Proportional { .. } => T::one() - pa,
             };
             surv += w * rem;
             if n != 256 {
@@ -154,7 +307,7 @@ impl<T: Real> CatBondSpec<T> {
         risk: NotionalRisk<T>,
         peril: CatPerilSpec<T>,
     ) -> Self {
-        Self {
+        let spec = Self {
             face_amount,
             coupon_rate,
             payment_times,
@@ -162,7 +315,9 @@ impl<T: Real> CatBondSpec<T> {
             discount_rate,
             risk,
             peril,
-        }
+        };
+        spec.validate().expect("invalid catastrophe-bond input");
+        spec
     }
     pub fn loss_free_price(&self) -> T {
         self.payment_times
@@ -180,8 +335,13 @@ impl<T: Real> CatBondSpec<T> {
             .fold(T::zero(), |a, b| a + b)
     }
     pub fn price_analytical(&self) -> CatBondValuation<T> {
+        self.try_price_analytical()
+            .expect("invalid catastrophe-bond input")
+    }
+    pub fn try_price_analytical(&self) -> Result<CatBondValuation<T>, CatBondError> {
+        self.validate()?;
         if matches!(self.peril, CatPerilSpec::PoissonPareto { .. }) {
-            return self.price_mc(4096, 0x9e3779b97f4a7c15);
+            return self.try_price_mc(4096, 0x9e3779b97f4a7c15);
         }
         let (lambda, ms) = match self.peril {
             CatPerilSpec::PoissonExponential {
@@ -218,8 +378,18 @@ impl<T: Real> CatBondSpec<T> {
             exhaustion_prob: exhaust,
             expected_loss: loss,
         }
+        .ensure_finite("analytical")
     }
     pub fn price_mc(&self, n_paths: usize, seed: u64) -> CatBondValuation<T> {
+        self.try_price_mc(n_paths, seed)
+            .expect("invalid catastrophe-bond input")
+    }
+    pub fn try_price_mc(
+        &self,
+        n_paths: usize,
+        seed: u64,
+    ) -> Result<CatBondValuation<T>, CatBondError> {
+        self.validate()?;
         let np = n_paths.max(1);
         let dfs: Vec<T> = self
             .payment_times
@@ -258,6 +428,7 @@ impl<T: Real> CatBondSpec<T> {
             exhaustion_prob: e_prob / den,
             expected_loss: l / den,
         }
+        .ensure_finite("Monte Carlo")
     }
     fn for_each_mc_survival(
         &self,
@@ -318,12 +489,21 @@ impl<T: Real> CatBondSpec<T> {
                     } => {
                         let aa = attachment;
                         let ee = exhaustion;
+                        let gap = ee - aa;
+                        let digital_limit =
+                            gap.val() <= 1e-8 * aa.val().abs().max(ee.val().abs()).max(1.0);
                         (
-                            (T::one()
-                                - (sev - aa).max_val(T::zero())
-                                    / (ee - aa).max_val(T::from_f64(1e-12)))
-                            .max_val(T::zero())
-                            .min_val(T::one()),
+                            if digital_limit {
+                                if sev.val() > aa.val() {
+                                    T::zero()
+                                } else {
+                                    T::one()
+                                }
+                            } else {
+                                (T::one() - (sev - aa).max_val(T::zero()) / gap)
+                                    .max_val(T::zero())
+                                    .min_val(T::one())
+                            },
                             sev.val() > aa.val(),
                             sev.val() > ee.val(),
                         )
@@ -377,8 +557,20 @@ impl<T: Real> CatBondSpec<T> {
 pub fn price_analytical<T: Real>(s: &CatBondSpec<T>) -> CatBondValuation<T> {
     s.price_analytical()
 }
+pub fn try_price_analytical<T: Real>(
+    s: &CatBondSpec<T>,
+) -> Result<CatBondValuation<T>, CatBondError> {
+    s.try_price_analytical()
+}
 pub fn price_mc<T: Real>(s: &CatBondSpec<T>, n: usize, seed: u64) -> CatBondValuation<T> {
     s.price_mc(n, seed)
+}
+pub fn try_price_mc<T: Real>(
+    s: &CatBondSpec<T>,
+    n: usize,
+    seed: u64,
+) -> Result<CatBondValuation<T>, CatBondError> {
+    s.try_price_mc(n, seed)
 }
 pub fn cat_bond_z_spread<T: Real>(s: &CatBondSpec<T>, market: T) -> Result<T, String> {
     let saved = ql_ad::TapeScope::try_with_active(|tape| (tape.len(), tape.mark()));

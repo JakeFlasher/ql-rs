@@ -557,9 +557,8 @@ pub fn cholesky_lower_generic<T: Real>(c: &[Vec<T>]) -> Result<Vec<Vec<T>>, Stri
     if n == 0 || c.iter().any(|r| r.len() != n) {
         return Err("non-square matrix".into());
     }
-    // Cholesky is only defined for a symmetric positive-definite matrix.
-    // The generic path used to silently consume the lower triangle and thus
-    // produce plausible but incorrect sensitivities for asymmetric inputs.
+    // Enforce symmetry explicitly before factoring the lower triangle so
+    // asymmetric inputs cannot yield inconsistent sensitivities.
     for i in 0..n {
         if !c[i][i].all_lanes_finite() {
             return Err("matrix contains non-finite entries".into());

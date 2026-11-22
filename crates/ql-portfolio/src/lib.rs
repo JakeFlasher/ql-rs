@@ -14,6 +14,5 @@ pub use risk_measures::*;
 pub mod factor_and_shrinkage;
 pub use factor_and_shrinkage::*;
 
-#[path = "cb_ascot_xva/sa_cva_collateral_bnb_v16.rs"]
-pub mod sa_cva_collateral_bnb_v16;
-pub use sa_cva_collateral_bnb_v16::*;
+#[doc(hidden)]
+pub use cb_ascot_xva::sa_cva_collateral_bnb as sa_cva_collateral_bnb_v16;

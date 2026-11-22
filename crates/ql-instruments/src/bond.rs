@@ -2610,17 +2610,77 @@ pub fn evaluate_calamos_convertible_arbitrage_breakeven(
     let y_eff = spec.risk_free_rate + spec.credit_spread;
     let x = y_eff * spec.maturity_years;
     let discount = (-x).exp();
-    let (annuity_factor, annuity_dv01_factor) = if x.abs() < 1e-3 {
+    // Join degree-10 Horner series near `x = 0` to the exact exponential
+    // quotients via a quintic smoothstep on `[1e-3, 2e-3]` so value, delta,
+    // and gamma remain C2 across zero, negative, and subnormal rates.
+    let (annuity_factor, annuity_dv01_factor) = {
         let t = spec.maturity_years;
-        (
-            t * (1.0 - 0.5 * x + x * x / 6.0 - x * x * x / 24.0),
-            t * t * (0.5 - x / 3.0 + x * x / 8.0 - x * x * x / 30.0),
-        )
-    } else {
-        (
-            -(-x).exp_m1() / y_eff,
-            (1.0 - (1.0 + x) * discount) / (y_eff * y_eff),
-        )
+        let horner = |coeff: &[f64], z: f64| coeff.iter().rev().fold(0.0, |acc, &c| acc * z + c);
+        let phi_series = |z: f64| {
+            // (1 - exp(-z))/z = sum (-z)^n/(n+1)!
+            horner(
+                &[
+                    1.0,
+                    -0.5,
+                    1.0 / 6.0,
+                    -1.0 / 24.0,
+                    1.0 / 120.0,
+                    -1.0 / 720.0,
+                    1.0 / 5040.0,
+                    -1.0 / 40320.0,
+                    1.0 / 362880.0,
+                    -1.0 / 3628800.0,
+                    1.0 / 39916800.0,
+                ],
+                z,
+            )
+        };
+        let psi_series = |z: f64| {
+            // (1 - (1+z)exp(-z))/z^2 = sum (-1)^n(n+1)z^n/(n+2)!
+            horner(
+                &[
+                    0.5,
+                    -1.0 / 3.0,
+                    1.0 / 8.0,
+                    -1.0 / 30.0,
+                    1.0 / 144.0,
+                    -1.0 / 840.0,
+                    1.0 / 5760.0,
+                    -1.0 / 45360.0,
+                    1.0 / 403200.0,
+                    -1.0 / 3991680.0,
+                    1.0 / 43908480.0,
+                ],
+                z,
+            )
+        };
+        let exact_phi = if y_eff == 0.0 {
+            phi_series(x)
+        } else {
+            -(-x).exp_m1() / x
+        };
+        let ax = x.abs();
+        let exact_psi = if y_eff == 0.0 {
+            psi_series(x)
+        } else if ax >= 1e-2 {
+            (1.0 - (1.0 + x) * discount) / (x * x)
+        } else {
+            // Use expm1 to avoid losing the O(x^2) numerator around the blend interval.
+            (-x - (1.0 + x) * (-x).exp_m1()) / (x * x)
+        };
+        let (phi, psi) = if ax <= 1e-3 {
+            (phi_series(x), psi_series(x))
+        } else if ax >= 2e-3 {
+            (exact_phi, exact_psi)
+        } else {
+            let u = (ax - 1e-3) / 1e-3;
+            let w = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+            (
+                phi_series(x) * (1.0 - w) + exact_phi * w,
+                psi_series(x) * (1.0 - w) + exact_psi * w,
+            )
+        };
+        (t * phi, t * t * psi)
     };
     let conversion_parity = spec.conversion_ratio * spec.spot_price;
     let straight_bond_investment_floor =

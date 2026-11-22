@@ -1163,11 +1163,217 @@ fn rough_surrogate_inverse(a: [[f64; 3]; 3]) -> Result<[[f64; 3]; 3], &'static s
     }))
 }
 
+/// Damped normal-equation lift `(J^T J + lambda I)^{-1} J^T` for rank-deficient
+/// smile Jacobians; `try_evaluate_jacquier_chebyshev_rough_vol_surrogate`
+/// remains strict while `evaluate_jacquier_chebyshev_rough_vol_surrogate` uses
+/// this regularized fallback when strikes coincide.
+fn rough_surrogate_damped_pseudoinverse(
+    jacobian: [[f64; 3]; 3],
+    lambda: f64,
+) -> Option<[[f64; 3]; 3]> {
+    if !lambda.is_finite() || lambda <= 0.0 {
+        return None;
+    }
+    let mut normal = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            normal[i][j] = (0..3).map(|k| jacobian[k][i] * jacobian[k][j]).sum();
+        }
+        normal[i][i] += lambda;
+    }
+    let solve = |rhs: [f64; 3]| -> Option<[f64; 3]> {
+        let mut aug = [[0.0; 4]; 3];
+        for i in 0..3 {
+            aug[i][..3].copy_from_slice(&normal[i]);
+            aug[i][3] = rhs[i];
+        }
+        for i in 0..3 {
+            let pivot = (i..3).max_by(|&a, &b| aug[a][i].abs().total_cmp(&aug[b][i].abs()))?;
+            aug.swap(i, pivot);
+            let p = aug[i][i];
+            if !p.is_finite() || p.abs() <= 32.0 * f64::EPSILON {
+                return None;
+            }
+            for value in aug[i].iter_mut().skip(i) {
+                *value /= p;
+            }
+            for r in 0..3 {
+                if r == i {
+                    continue;
+                }
+                let factor = aug[r][i];
+                for j in i..4 {
+                    aug[r][j] -= factor * aug[i][j];
+                }
+            }
+        }
+        let out = [aug[0][3], aug[1][3], aug[2][3]];
+        out.iter().all(|x| x.is_finite()).then_some(out)
+    };
+    let mut out = [[0.0; 3]; 3];
+    for equation in 0..3 {
+        let mut rhs = [0.0; 3];
+        rhs.copy_from_slice(&jacobian[equation]);
+        let column = solve(rhs)?;
+        for parameter in 0..3 {
+            out[parameter][equation] = column[parameter];
+        }
+    }
+    Some(out)
+}
+
+#[inline]
+fn rough_surrogate_admissible(p: [f64; 3]) -> bool {
+    (0.02..=0.48).contains(&p[0])
+        && p[1] >= 0.05
+        && p[1].is_finite()
+        && (-0.98..=0.98).contains(&p[2])
+}
+
+#[inline]
+fn rough_surrogate_jacobian(p: [f64; 3], t0: f64, xi0: f64, k0: [f64; 3]) -> [[f64; 3]; 3] {
+    type D = ql_ad::Dual<3>;
+    rough_surrogate_smile(
+        std::array::from_fn(|i| D::variable(p[i], i)),
+        D::from_value(t0),
+        D::from_value(xi0),
+        k0.map(D::from_value),
+    )
+    .map(|x| x.d)
+}
+
+fn rough_surrogate_lift_and_report<T: Real>(
+    s: &JacquierDeepRoughVolSurrogateSpec<T>,
+    root: [f64; 3],
+    linear_lift: [[f64; 3]; 3],
+) -> ([T; 3], JacquierDeepRoughVolSurrogateReport<T>) {
+    let t = s.maturity;
+    let sqrt_xi = s.initial_var_xi0.sqrt();
+    let fwd_shift = (s.forward / 100.0).ln() * 0.05;
+    let ke = s.log_moneyness_strikes.map(|k| k - fwd_shift);
+    let mut lifted = root.map(T::from_f64);
+    // Two centered AD residual steps preserve the primal root while propagating
+    // full first- and second-order implicit sensitivities.
+    for _ in 0..2 {
+        let values = rough_surrogate_smile(lifted, t, sqrt_xi, ke);
+        let residual: [T; 3] = std::array::from_fn(|i| {
+            let r = values[i] - s.target_market_vols_3_strikes[i];
+            r - r.val()
+        });
+        for i in 0..3 {
+            for (j, &r) in residual.iter().enumerate() {
+                lifted[i] -= r * linear_lift[i][j];
+            }
+        }
+    }
+    let [h, eta, rho] = lifted;
+    let vols = rough_surrogate_smile([h, eta, rho], t, sqrt_xi, ke);
+    let mut err = T::zero();
+    for i in 0..3 {
+        let d = vols[i] - s.target_market_vols_3_strikes[i];
+        err += d * d;
+    }
+    let rmse = (err / T::from_f64(3.0)).sqrt();
+    let d_atm = T::from_f64(0.5) / sqrt_xi.max_val(T::from_f64(1e-12));
+    let dskew = eta
+        * gamma_real(h + T::from_f64(0.5))
+            .max_val(T::from_f64(1e-12))
+            .powf(-1.0)
+        * t.pow(h - T::from_f64(0.5));
+    (
+        lifted,
+        JacquierDeepRoughVolSurrogateReport {
+            surrogate_smile_vols: vols,
+            calibrated_hurst_h: h,
+            calibrated_eta: eta,
+            calibrated_rho: rho,
+            post_calibration_rmse: rmse,
+            atm_skew_power_law_exponent: s.hurst_h - T::from_f64(0.5),
+            d_atm_vol_d_xi0: d_atm,
+            d_skew_d_rho: dskew,
+        },
+    )
+}
+
+fn rough_surrogate_singular_fallback<T: Real>(
+    s: &JacquierDeepRoughVolSurrogateSpec<T>,
+) -> JacquierDeepRoughVolSurrogateReport<T> {
+    let t0 = s.maturity.val();
+    let xi0 = s.initial_var_xi0.val().sqrt();
+    let shift0 = (s.forward.val() / 100.0).ln() * 0.05;
+    let k0 = s.log_moneyness_strikes.map(|x| x.val() - shift0);
+    let target = s.target_market_vols_3_strikes.map(|x| x.val());
+    let mut root = [
+        s.hurst_h.val().clamp(0.02, 0.48),
+        s.vol_of_vol_eta.val().max(0.05),
+        s.spot_vol_corr_rho.val().clamp(-0.98, 0.98),
+    ];
+    let residual_norm = |p: [f64; 3]| {
+        rough_surrogate_smile(p, t0, xi0, k0)
+            .into_iter()
+            .zip(target)
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum::<f64>()
+    };
+    let mut lambda = 1e-8;
+    for _ in 0..64 {
+        let jacobian = rough_surrogate_jacobian(root, t0, xi0, k0);
+        let Some(pinv) = rough_surrogate_damped_pseudoinverse(jacobian, lambda) else {
+            lambda *= 10.0;
+            continue;
+        };
+        let values = rough_surrogate_smile(root, t0, xi0, k0);
+        let residual: [f64; 3] = std::array::from_fn(|i| target[i] - values[i]);
+        let step: [f64; 3] =
+            std::array::from_fn(|i| (0..3).map(|j| pinv[i][j] * residual[j]).sum::<f64>());
+        let error = residual_norm(root);
+        let mut weight = 1.0;
+        let mut accepted = None;
+        for _ in 0..32 {
+            let trial = std::array::from_fn(|i| root[i] + weight * step[i]);
+            if rough_surrogate_admissible(trial) && residual_norm(trial) < error {
+                accepted = Some(trial);
+                break;
+            }
+            weight *= 0.5;
+        }
+        if let Some(next) = accepted {
+            root = next;
+            lambda = (lambda * 0.5).max(1e-12);
+        } else {
+            lambda *= 10.0;
+            if lambda > 1e8 {
+                break;
+            }
+        }
+    }
+    let jacobian = rough_surrogate_jacobian(root, t0, xi0, k0);
+    let pinv = rough_surrogate_damped_pseudoinverse(jacobian, 1e-8).unwrap_or([
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ]);
+    rough_surrogate_lift_and_report(s, root, pinv).1
+}
+
 pub fn evaluate_jacquier_chebyshev_rough_vol_surrogate<T: Real>(
     s: &JacquierDeepRoughVolSurrogateSpec<T>,
 ) -> JacquierDeepRoughVolSurrogateReport<T> {
-    try_evaluate_jacquier_chebyshev_rough_vol_surrogate(s)
-        .expect("identifiable rough volatility calibration")
+    match try_evaluate_jacquier_chebyshev_rough_vol_surrogate(s) {
+        Ok(report) => report,
+        Err("singular rough calibration Jacobian")
+            if s.forward.val().is_finite()
+                && s.maturity.val().is_finite()
+                && s.initial_var_xi0.val().is_finite()
+                && s.target_market_vols_3_strikes
+                    .iter()
+                    .all(|x| x.val().is_finite())
+                && s.log_moneyness_strikes.iter().all(|x| x.val().is_finite()) =>
+        {
+            rough_surrogate_singular_fallback(s)
+        }
+        Err(error) => panic!("{error}"),
+    }
 }
 
 /// Three-parameter analytic calibration with a full vector implicit second-jet lift.
@@ -1205,12 +1411,6 @@ pub fn try_evaluate_jacquier_chebyshev_rough_vol_surrogate<T: Real>(
         s.vol_of_vol_eta.val().max(0.05),
         s.spot_vol_corr_rho.val().clamp(-0.98, 0.98),
     ];
-    let admissible = |p: [f64; 3]| {
-        (0.02..=0.48).contains(&p[0])
-            && p[1] >= 0.05
-            && p[1].is_finite()
-            && (-0.98..=0.98).contains(&p[2])
-    };
     let norm = |p| {
         rough_surrogate_smile(p, t0, xi0, k0)
             .into_iter()
@@ -1218,23 +1418,13 @@ pub fn try_evaluate_jacquier_chebyshev_rough_vol_surrogate<T: Real>(
             .map(|(x, y)| (x - y).abs())
             .fold(0.0, f64::max)
     };
-    let jacobian = |p: [f64; 3]| {
-        type D = ql_ad::Dual<3>;
-        rough_surrogate_smile(
-            std::array::from_fn(|i| D::variable(p[i], i)),
-            D::from_value(t0),
-            D::from_value(xi0),
-            k0.map(D::from_value),
-        )
-        .map(|x| x.d)
-    };
     let tolerance = 1e-13 * target.iter().copied().fold(0.0, f64::max);
     for _ in 0..64 {
         let error = norm(root);
         if error <= tolerance {
             break;
         }
-        let inv = rough_surrogate_inverse(jacobian(root))?;
+        let inv = rough_surrogate_inverse(rough_surrogate_jacobian(root, t0, xi0, k0))?;
         let values = rough_surrogate_smile(root, t0, xi0, k0);
         let step: [f64; 3] =
             std::array::from_fn(|i| (0..3).map(|j| inv[i][j] * (target[j] - values[j])).sum());
@@ -1242,7 +1432,7 @@ pub fn try_evaluate_jacquier_chebyshev_rough_vol_surrogate<T: Real>(
         let mut accepted = None;
         for _ in 0..64 {
             let trial = std::array::from_fn(|i| root[i] + weight * step[i]);
-            if admissible(trial) && norm(trial) < error {
+            if rough_surrogate_admissible(trial) && norm(trial) < error {
                 accepted = Some(trial);
                 break;
             }
@@ -1253,51 +1443,104 @@ pub fn try_evaluate_jacquier_chebyshev_rough_vol_surrogate<T: Real>(
     if norm(root) > tolerance {
         return Err("rough calibration residual exceeds tolerance");
     }
-    let inverse = rough_surrogate_inverse(jacobian(root))?;
-    let t = s.maturity;
-    let sqrt_xi = s.initial_var_xi0.sqrt();
-    let fwd_shift = (s.forward / 100.0).ln() * 0.05;
-    let ke = s.log_moneyness_strikes.map(|k| k - fwd_shift);
-    let model = |h: T, eta: T, rho: T| rough_surrogate_smile([h, eta, rho], t, sqrt_xi, ke);
-    let mut lifted = root.map(T::from_f64);
-    // Two complete vector corrections include all F_xp and F_xx contractions.
-    for _ in 0..2 {
-        let values = rough_surrogate_smile(lifted, t, sqrt_xi, ke);
-        let residual: [T; 3] = std::array::from_fn(|i| {
-            let f = values[i] - s.target_market_vols_3_strikes[i];
-            f - f.val()
-        });
-        for i in 0..3 {
-            for (j, &f) in residual.iter().enumerate() {
-                lifted[i] -= f * inverse[i][j];
-            }
-        }
-    }
+    let inverse = rough_surrogate_inverse(rough_surrogate_jacobian(root, t0, xi0, k0))?;
+    let (lifted, report) = rough_surrogate_lift_and_report(s, root, inverse);
     if lifted.iter().any(|x| !x.all_lanes_finite()) {
         return Err("non-finite rough calibration jet");
     }
-    let [h, eta, rho] = lifted;
-    let vols = model(h, eta, rho);
-    let mut err = T::zero();
-    for i in 0..3 {
-        let d = vols[i] - s.target_market_vols_3_strikes[i];
-        err += d * d;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod singular_calibration_tests {
+    use super::*;
+
+    #[test]
+    fn public_rough_surrogate_has_finite_damped_fallback_for_duplicate_strikes() {
+        let spec = JacquierDeepRoughVolSurrogateSpec {
+            forward: 100.0,
+            maturity: 1.0,
+            initial_var_xi0: 0.04,
+            hurst_h: 0.1,
+            vol_of_vol_eta: 0.4,
+            spot_vol_corr_rho: -0.5,
+            target_market_vols_3_strikes: [0.20, 0.21, 0.22],
+            log_moneyness_strikes: [0.0, 0.0, 0.0],
+        };
+        assert_eq!(
+            try_evaluate_jacquier_chebyshev_rough_vol_surrogate(&spec),
+            Err("singular rough calibration Jacobian")
+        );
+        let report = evaluate_jacquier_chebyshev_rough_vol_surrogate(&spec);
+        assert!(report.surrogate_smile_vols.iter().all(|x| x.is_finite()));
+        assert!(report.post_calibration_rmse.is_finite());
+
+        type D = ql_ad::Dual<2>;
+        let dual = JacquierDeepRoughVolSurrogateSpec {
+            forward: D::variable(100.0, 0),
+            maturity: D::variable(1.0, 1),
+            initial_var_xi0: D::from_value(0.04),
+            hurst_h: D::from_value(0.1),
+            vol_of_vol_eta: D::from_value(0.4),
+            spot_vol_corr_rho: D::from_value(-0.5),
+            target_market_vols_3_strikes: [
+                D::from_value(0.20),
+                D::from_value(0.21),
+                D::from_value(0.22),
+            ],
+            log_moneyness_strikes: [D::from_value(0.0), D::from_value(0.0), D::from_value(0.0)],
+        };
+        let dual_report = evaluate_jacquier_chebyshev_rough_vol_surrogate(&dual);
+        assert!(dual_report.post_calibration_rmse.val().is_finite());
+        assert!(
+            (dual_report.surrogate_smile_vols[0].val() - report.surrogate_smile_vols[0]).abs()
+                < 1e-14
+        );
+
+        type D2 = ql_ad::Dual2<1>;
+        let dual2 = JacquierDeepRoughVolSurrogateSpec {
+            forward: D2::from_value(100.0),
+            maturity: D2::from_value(1.0),
+            initial_var_xi0: D2::from_value(0.04),
+            hurst_h: D2::variable(0.1, 0),
+            vol_of_vol_eta: D2::from_value(0.4),
+            spot_vol_corr_rho: D2::from_value(-0.5),
+            target_market_vols_3_strikes: [
+                D2::from_value(0.20),
+                D2::from_value(0.21),
+                D2::from_value(0.22),
+            ],
+            log_moneyness_strikes: [
+                D2::from_value(0.0),
+                D2::from_value(0.0),
+                D2::from_value(0.0),
+            ],
+        };
+        let dual2_report = evaluate_jacquier_chebyshev_rough_vol_surrogate(&dual2);
+        assert!(dual2_report.post_calibration_rmse.val().is_finite());
+        assert!((dual2_report.calibrated_hurst_h.val() - report.calibrated_hurst_h).abs() < 1e-14);
+
+        let guard = ql_ad::TapeScope::guard_with_hessian();
+        let tape_spec = ql_ad::TapeScope::with_active(|tape| JacquierDeepRoughVolSurrogateSpec {
+            forward: tape.input(100.0),
+            maturity: ql_ad::TapeVar::from_f64(1.0),
+            initial_var_xi0: ql_ad::TapeVar::from_f64(0.04),
+            hurst_h: ql_ad::TapeVar::from_f64(0.1),
+            vol_of_vol_eta: ql_ad::TapeVar::from_f64(0.4),
+            spot_vol_corr_rho: ql_ad::TapeVar::from_f64(-0.5),
+            target_market_vols_3_strikes: [
+                ql_ad::TapeVar::from_f64(0.20),
+                ql_ad::TapeVar::from_f64(0.21),
+                ql_ad::TapeVar::from_f64(0.22),
+            ],
+            log_moneyness_strikes: [
+                ql_ad::TapeVar::from_f64(0.0),
+                ql_ad::TapeVar::from_f64(0.0),
+                ql_ad::TapeVar::from_f64(0.0),
+            ],
+        });
+        let tape_report = evaluate_jacquier_chebyshev_rough_vol_surrogate(&tape_spec);
+        assert!(tape_report.post_calibration_rmse.val().is_finite());
+        drop(guard);
     }
-    let rmse = (err / T::from_f64(3.0)).sqrt();
-    let d_atm = T::from_f64(0.5) / sqrt_xi.max_val(T::from_f64(1e-12));
-    let dskew = eta
-        * gamma_real(h + T::from_f64(0.5))
-            .max_val(T::from_f64(1e-12))
-            .powf(-1.0)
-        * t.pow(h - T::from_f64(0.5));
-    Ok(JacquierDeepRoughVolSurrogateReport {
-        surrogate_smile_vols: vols,
-        calibrated_hurst_h: h,
-        calibrated_eta: eta,
-        calibrated_rho: rho,
-        post_calibration_rmse: rmse,
-        atm_skew_power_law_exponent: s.hurst_h - T::from_f64(0.5),
-        d_atm_vol_d_xi0: d_atm,
-        d_skew_d_rho: dskew,
-    })
 }

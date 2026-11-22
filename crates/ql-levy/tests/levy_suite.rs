@@ -2254,7 +2254,7 @@ fn merton_atm_right_vega_does_not_erase_poisson_intensity_jets() {
 }
 
 #[test]
-fn w11_merton_checked_jump_volatility_right_slope_curvature_and_mixed_jets() {
+fn merton_checked_jump_volatility_right_slope_curvature_and_mixed_jets() {
     type D = Dual2<3>;
     let delta = D::variable(0.0, 0);
     let lambda = D::variable(1.0, 1);
@@ -2334,7 +2334,7 @@ fn w11_merton_checked_jump_volatility_right_slope_curvature_and_mixed_jets() {
 }
 
 #[test]
-fn w11_merton_right_ray_uses_conditional_norm_not_sum_of_volatilities() {
+fn merton_right_ray_uses_conditional_norm_not_sum_of_volatilities() {
     for lambda in [0.0_f64, 1.0] {
         let model = MertonJumpDiffusion {
             sigma: 0.0,
@@ -2415,7 +2415,7 @@ fn w11_merton_right_ray_uses_conditional_norm_not_sum_of_volatilities() {
 }
 
 #[test]
-fn w11_merton_checked_boundary_rejects_joint_and_moneyness_kinks_only() {
+fn merton_checked_boundary_rejects_joint_and_moneyness_kinks_only() {
     type D = Dual2<2>;
     let price = |m: MertonJumpDiffusion<D>, spot: D| {
         m.try_merton_series_price_dual2(
@@ -2524,7 +2524,7 @@ fn w11_merton_checked_boundary_rejects_joint_and_moneyness_kinks_only() {
 }
 
 #[test]
-fn w12_vg_compensator_small_nu_and_crossover_jets() {
+fn vg_compensator_small_nu_and_crossover_jets() {
     use ql_ad::{Dual, Dual2};
     type D = Dual2<3>;
     fn oracle(sigma: f64, theta: f64, nu: f64) -> D {
@@ -2718,7 +2718,7 @@ fn vg_dimensionless_series_retains_small_nu_and_shifted_jets() {
 }
 
 #[test]
-fn w16_bates_closed_cf_price_preserves_homogeneous_mixed_jet() {
+fn bates_closed_cf_price_preserves_homogeneous_mixed_jet() {
     use ql_levy::{
         ContTankovBatesSvjPideSpec, try_evaluate_cont_tankov_bates_svj_characteristic_and_pide,
     };

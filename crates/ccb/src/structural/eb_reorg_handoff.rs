@@ -893,7 +893,7 @@ pub fn import_eb_trust_handoff_v14(
 }
 
 /// `true` retains the legacy original-face receipt convention. `false` imports
-/// an outstanding-only V13 balance and restores historical face exactly once.
+/// an outstanding-only trust balance and restores historical face exactly once.
 pub fn import_eb_trust_handoff_with_epoch_v16(
     c: &EbReorgHandoffConfigV14,
     legacy: &EbTrustStateV13,
@@ -2770,7 +2770,7 @@ pub fn export_confirmed_eb_reorg_execution_v14(
             .map(|r| Ok((r.recourse_id.clone(), whole(&r.estate_recovered_fen)?)))
             .collect::<Result<BTreeMap<_, _>, CbPricingError>>()?,
     };
-    super::reorg_execution_v12::validate_extended(&c.execution_terms, &out)?;
+    super::reorg_execution::validate_extended(&c.execution_terms, &out)?;
     Ok(out)
 }
 

@@ -1,7 +1,7 @@
-//! Checked V15 SA-CCR and legacy capital/profile compatibility conventions.
+//! Checked SA-CCR and capital/profile compatibility conventions.
 //!
-//! The V15 time convention, raw-weight mappings and market-value JTD/leverage
-//! proxies are retained. Use `sa_cva_v16` for sensitivities-based Basel SA-CVA;
+//! Tenor-based option timing, raw-weight mappings and market-value JTD/leverage
+//! proxies are retained. Use [`crate::sa_cva`] for sensitivities-based Basel SA-CVA;
 //! NFRA Annex 17 CVA is distinct from Annex 9 CCR.
 
 use ql_ad::Real;
@@ -109,7 +109,7 @@ impl RegulatoryProfileV15 {
         }
     }
 
-    /// Historical proxy weight; use the typed V16 lookup for published sector weights.
+    /// Proxy weight; use [`crate::sa_cva`] sector tables for published MAR50 weights.
     pub fn default_hy_corporate_cva_rw(self) -> f64 {
         match self {
             Self::BaselIII2023 => 0.030,
@@ -136,7 +136,7 @@ impl RegulatoryProfileV15 {
         }
     }
 
-    /// Historical raw-weight compatibility mapping; V16 uses typed sector tables.
+    /// Raw-weight compatibility mapping; [`crate::sa_cva`] uses typed sector tables.
     pub fn effective_cva_bucket_risk_weight(self, raw_cva_rw: f64) -> f64 {
         if raw_cva_rw == 0.0 {
             return 0.0;
@@ -499,7 +499,7 @@ fn option_delta<T: Real>(trade: &SaCcrTradeV15<T>, nondiff: &mut bool) -> T {
                 trade.option_volatility_override,
             )
             .expect("validated supervisory volatility");
-            // V15 compatibility time convention; explicit expiry lives in SaCcrOptionSpec.
+            // Tenor-based time convention; explicit expiry lives in SaCcrOptionSpec.
             let tau = (trade.end_years - trade.start_years).max(10.0 / 250.0);
             let st = vol * tau.sqrt();
             let phi = if call { 1.0 } else { -1.0 };

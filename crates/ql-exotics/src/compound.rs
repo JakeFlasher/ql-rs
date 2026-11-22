@@ -17,8 +17,16 @@ pub struct CompoundOptionSpec<T: Real> {
     pub expiry_daughter: T,
 }
 
+#[inline]
+fn degenerate_std<T: Real>(vol: T, tau: T) -> bool {
+    tau.val() <= 0.0
+        || vol.val() <= 0.0
+        || (vol * vol).val() <= f64::MIN_POSITIVE
+        || (vol.abs() * tau.max_val(T::zero()).sqrt()).val() <= 1e-150
+}
+
 fn daughter_delta<T: Real>(spot: T, spec: &CompoundOptionSpec<T>, tau: T) -> T {
-    if tau.val() <= 0.0 {
+    if degenerate_std(spec.vol, tau) {
         let sign = if spec.daughter_type.is_call() {
             1.0
         } else {
@@ -44,9 +52,63 @@ fn daughter_delta<T: Real>(spot: T, spec: &CompoundOptionSpec<T>, tau: T) -> T {
     T::from_f64(sign) * (-spec.div_yield * tau).exp() * (T::from_f64(sign) * d1).norm_cdf()
 }
 
+/// Terminal continuation used when the daughter interval is zero (or
+/// numerically underflows).  At the mother's exercise date the daughter is a
+/// piecewise-linear payoff, so the compound payoff is a short combination of
+/// ordinary calls/puts.  Keeping this in the AD type preserves spot/rate and
+/// other active lanes instead of returning a detached scalar.
+fn terminal_compound_value<T: Real>(spec: &CompoundOptionSpec<T>) -> T {
+    let t = spec.expiry_mother.max_val(T::zero());
+    let df_r = (-spec.rate * t).exp();
+    let bs = |strike: T, is_call: bool| {
+        if strike.val() <= 0.0 {
+            if is_call {
+                spec.spot * (-spec.div_yield * t).exp() - strike * df_r
+            } else {
+                T::zero()
+            }
+        } else {
+            black_scholes_price(
+                spec.spot,
+                strike,
+                spec.vol.max_val(T::zero()),
+                t,
+                spec.rate,
+                spec.div_yield,
+                is_call,
+            )
+        }
+    };
+    let k2 = spec.strike_daughter;
+    let k1 = spec.strike_mother;
+    let cash = k1 * df_r;
+    if spec.daughter_type.is_call() {
+        let daughter = bs(k2, true);
+        let shifted = bs(k2 + k1, true);
+        if spec.mother_type.is_call() {
+            shifted
+        } else {
+            cash - daughter + shifted
+        }
+    } else {
+        let shifted = if (k2 - k1).val() > 0.0 {
+            bs(k2 - k1, false)
+        } else {
+            T::zero()
+        };
+        if spec.mother_type.is_call() {
+            shifted
+        } else {
+            cash - bs(k2, false) + shifted
+        }
+    }
+}
+
 pub fn price_compound_option<T: Real>(spec: &CompoundOptionSpec<T>) -> T {
     let tau12 = spec.expiry_daughter - spec.expiry_mother;
-    assert!(tau12.val() >= 0.0);
+    if degenerate_std(spec.vol, tau12) {
+        return terminal_compound_value(spec);
+    }
     let k1 = spec.strike_mother;
     let k2 = spec.strike_daughter;
     let f = |s: f64| {

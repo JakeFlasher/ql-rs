@@ -5497,7 +5497,7 @@ fn w11_two_equity_spot_hessian_analytic_bumps_and_single_lane_bits() {
         errors.push((cross + 1.6587633876370058e-7).abs());
     }
     assert!(errors[2] < errors[0] && errors[2] < 2e-12, "{errors:?}");
-    // The one-lane path must preserve W10 subtraction/division/reduction ordering.
+    // The one-lane path must preserve first-order subtraction/division/reduction ordering.
     let one_risk = NettingXvaRiskConfig {
         factors: vec![risk.factors[0].clone()],
         ..risk.clone()

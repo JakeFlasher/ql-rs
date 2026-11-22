@@ -2381,7 +2381,7 @@ mod v14_receipt_roundtrip {
                 .unwrap();
         integral.phase = EbReorgPhaseV14::Confirmed;
         integral.confirmed_plan_id = Some("plan".into());
-        // This historic fixture has no V12 title/security/claim configuration;
+        // This fixture has no downstream title/security/claim mapping;
         // integral amounts alone do not make that export lossless.
         let err = export_confirmed_eb_reorg_execution_v14(&integral_cfg, &integral).unwrap_err();
         assert!(err.to_string().contains("mapping"));

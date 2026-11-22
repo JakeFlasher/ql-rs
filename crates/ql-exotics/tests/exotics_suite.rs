@@ -2103,7 +2103,7 @@ mod barrier_rebate_regressions {
 
     #[test]
     fn rare_knock_in_and_adjacent_handoffs_keep_local_jets() {
-        // F01 and both one-ULP F07 pairs. Independent reflected-Gaussian values.
+        // Deep out-of-the-money and adjacent one-ULP handoff pairs against independent reflected-Gaussian values.
         for (barrier, strike, rate, vol, expected) in [
             (90.0, 100.0, 1000.0, 1.0, 2.749548521338658e-90),
             (
@@ -3629,6 +3629,29 @@ mod double_barrier_and_compound_suite {
     }
 
     #[test]
+    fn compound_same_expiry_uses_single_discounted_terminal_partition() {
+        let mut spec = compound_spec(OptionType::Call, OptionType::Call);
+        spec.expiry_daughter = spec.expiry_mother;
+        let compound = price_compound_option(&spec);
+        let expected = black_scholes_price(
+            spec.spot,
+            spec.strike_mother + spec.strike_daughter,
+            spec.vol,
+            spec.expiry_mother,
+            spec.rate,
+            spec.div_yield,
+            true,
+        );
+        assert!((compound - expected).abs() < 1e-12);
+
+        let negative_interval = CompoundOptionSpec {
+            expiry_daughter: 0.25,
+            ..spec
+        };
+        assert!(price_compound_option(&negative_interval).is_finite());
+    }
+
+    #[test]
     fn compound_and_complex_chooser_dual_greeks_match_fd() {
         let base = compound_spec(OptionType::Call, OptionType::Call);
         let dual = CompoundOptionSpec {
@@ -4110,6 +4133,33 @@ mod lookback_suite {
     }
 
     #[test]
+    fn discrete_lookbacks_reject_negative_expiry_without_nan() {
+        let floating = price_floating_lookback_discrete(
+            100.0,
+            90.0,
+            0.03,
+            0.01,
+            0.2,
+            -1.0,
+            OptionType::Call,
+            12,
+        );
+        let fixed = price_fixed_lookback_discrete(
+            100.0,
+            110.0,
+            100.0,
+            0.03,
+            0.01,
+            0.2,
+            -1.0,
+            OptionType::Call,
+            12,
+        );
+        assert_eq!(floating, 10.0);
+        assert_eq!(fixed, 10.0);
+    }
+
+    #[test]
     fn lookback_dual5_greeks_match_fd_including_zero_carry() {
         for &(rate, dividend) in &[(0.03, 0.01), (0.03, 0.03)] {
             let base = [100.0, 0.2, rate, dividend, 1.0];
@@ -4442,7 +4492,7 @@ fn curran_zero_variance_prices_exact_fixing_averages_and_marks_atm_delta() {
 }
 
 #[test]
-fn w16_curran_single_fixing_negative_rate_has_one_discount_factor() {
+fn curran_single_fixing_negative_rate_has_one_discount_factor() {
     use ql_ad::Dual2;
     use ql_exotics::{
         CurranRogersShiArithmeticAsianSpec, price_curran_rogers_shi_arithmetic_asian,

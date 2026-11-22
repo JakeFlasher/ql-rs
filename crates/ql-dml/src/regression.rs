@@ -38,11 +38,13 @@ fn solve_kkt_linear<T: Real>(aug: &mut [T], n: usize, out: &mut [T]) {
                 aug.swap(i * stride + j, p * stride + j);
             }
         }
-        let piv = if aug[i * stride + i].abs().val() < 1e-14 {
-            T::from_f64(1e-14)
-        } else {
-            aug[i * stride + i]
-        };
+        let piv = aug[i * stride + i];
+        // Require a finite, nonsingular KKT pivot rather than clamping singular
+        // pivots to an arbitrary floor that would distort the Newton direction.
+        assert!(
+            piv.val().is_finite() && piv.abs().val() >= 1e-14,
+            "singular or non-finite KKT pivot"
+        );
         for j in i..=n {
             aug[i * stride + j] /= piv;
         }
@@ -231,6 +233,10 @@ pub fn solve_agrawal_boyd_differentiable_qp_layer<T: Real>(
             .fold(T::zero(), |a, b| a + b);
         acc.max_val((az - s.b_eq.get(l).copied().unwrap_or(T::zero())).abs())
     });
+    assert!(
+        stationarity.val().is_finite() && feas.val().is_finite(),
+        "non-finite KKT residual"
+    );
     let reverse_kkt_grad_b_eq = nu.iter().map(|&x| -x).collect();
     let reverse_kkt_grad_h_ineq = lambda.iter().map(|&x| -x).collect();
     AgrawalBoydDifferentiableQpReport {

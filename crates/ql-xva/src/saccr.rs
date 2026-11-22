@@ -439,7 +439,7 @@ pub fn try_compute_sa_ccr_ead<T: Real>(
 
 fn sd(start: f64, end: f64) -> f64 {
     let duration = end - start;
-    (-0.05 * start).exp() * duration * crate::sa_cva_v16::phi1_decay_v16(0.05 * duration)
+    (-0.05 * start).exp() * duration * crate::sa_cva::phi1_decay_v16(0.05 * duration)
 }
 
 fn signed_delta<T: Real>(trade: &SaCcrTrade<T>) -> T {
@@ -685,7 +685,7 @@ pub struct BaCvaReport<T: Real> {
 }
 
 fn ba_cva_supervisory_df<T: Real>(maturity: T) -> T {
-    crate::sa_cva_v16::phi1_decay_v16(maturity * 0.05)
+    crate::sa_cva::phi1_decay_v16(maturity * 0.05)
 }
 
 pub fn compute_ba_cva_capital<T: Real>(spec: &BaCvaPortfolioSpec<T>) -> BaCvaReport<T> {
@@ -1112,7 +1112,7 @@ pub struct GreenCvaDiagnosticsV16<T: Real> {
 }
 
 /// Explicit hedge-to-counterparty mapping and reference weights. SA fields remain
-/// labelled Euclidean proxies; use `sa_cva_v16` for MAR50. All horizons are years.
+/// labelled Euclidean proxies; use [`crate::sa_cva`] for MAR50. All horizons are years.
 #[inline]
 pub fn try_evaluate_green_frtb_cva_hedge_relief_and_kva<T: Real>(
     s: &GreenFrtbCvaHedgeCapitalSpec<T>,
@@ -1209,7 +1209,7 @@ pub fn try_evaluate_green_frtb_cva_hedge_relief_and_kva<T: Real>(
         });
     }
     let norm = |x: &[T]| {
-        crate::sa_cva_v16::norm_v16(x, |i, j| T::from_f64(if i == j { 1.0 } else { 0.0 }))
+        crate::sa_cva::norm_v16(x, |i, j| T::from_f64(if i == j { 1.0 } else { 0.0 }))
             .map_err(|e| SaCcrEadError::NonFiniteInput(e.to_string()))
     };
     let reduced: Vec<_> = std::iter::once(sc.iter().copied().fold(T::zero(), |a, x| a + x) * 0.5)

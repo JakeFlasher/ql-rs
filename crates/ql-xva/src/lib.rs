@@ -1,10 +1,22 @@
-pub mod sa_cva_v16;
-pub use sa_cva_v16::*;
-pub mod sa_ccr_capital_v15;
-pub use sa_ccr_capital_v15::*;
+pub mod sa_cva;
+#[doc(hidden)]
+pub use sa_cva as sa_cva_v16;
+pub use sa_cva::*;
+
+pub mod sa_ccr_capital;
+#[doc(hidden)]
+pub use sa_ccr_capital as sa_ccr_capital_v15;
+pub use sa_ccr_capital::*;
+
 pub mod chebyshev;
 pub mod cube;
 pub mod frtb;
+
+pub mod frtb_sbm_qccp;
+#[doc(hidden)]
+pub use frtb_sbm_qccp as frtb_sbm_qccp_v17;
+pub use frtb_sbm_qccp::*;
+
 pub mod metrics;
 pub mod saccr;
 pub mod simm;
@@ -23,5 +35,8 @@ pub use saccr::*;
 pub use simm::*;
 pub mod csa_and_wwr;
 pub use csa_and_wwr::*;
-pub mod bucketed_margin_v14;
-pub use bucketed_margin_v14::*;
+
+pub mod bucketed_margin;
+#[doc(hidden)]
+pub use bucketed_margin as bucketed_margin_v14;
+pub use bucketed_margin::*;

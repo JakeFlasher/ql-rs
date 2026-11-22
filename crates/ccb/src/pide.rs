@@ -3,6 +3,7 @@
 mod eb_panel;
 pub use eb_panel::*;
 mod eb_rolling_pledge;
+pub mod price_cage_mm_arb;
 mod rolling_delivery;
 mod vwap_rolling_reset;
 use crate::afv::ift::Jet;
@@ -16,6 +17,9 @@ use crate::risk::{
     RiskRequest, clause_attribution_with, price_with_callback,
 };
 pub use eb_rolling_pledge::*;
+#[doc(hidden)]
+pub use price_cage_mm_arb as w17_k2_price_cage_mm_arb;
+pub use price_cage_mm_arb::*;
 pub use rolling_delivery::*;
 use serde::{Deserialize, Serialize};
 pub use vwap_rolling_reset::*;
@@ -10500,7 +10504,7 @@ pub(crate) fn eb_price_measured(
 }
 
 #[cfg(test)]
-mod wave11_kernel_tests {
+mod kernel_tests {
     use super::*;
     #[test]
     fn raw_cholesky_and_moving_support_tangents_include_every_moment() {

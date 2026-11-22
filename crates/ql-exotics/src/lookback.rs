@@ -6,6 +6,25 @@ use ql_ad::Real;
 use ql_instruments::OptionType;
 use ql_math::norm_cdf;
 
+const BGK_BETA: f64 = 0.5825971579390107;
+
+#[inline]
+fn degenerate_std<T: Real>(vol: T, expiry: T) -> bool {
+    expiry.val() <= 0.0
+        || vol.val() <= 0.0
+        || (vol * vol).val() <= f64::MIN_POSITIVE
+        || (vol.abs() * expiry.max_val(T::zero()).sqrt()).val() <= 1e-150
+}
+
+#[inline]
+fn intrinsic_payoff<T: Real>(lhs: T, rhs: T, option_type: OptionType) -> T {
+    if option_type.is_call() {
+        (lhs - rhs).max_val(T::zero())
+    } else {
+        (rhs - lhs).max_val(T::zero())
+    }
+}
+
 /// Floating-strike continuous lookback. `extremum` is the running minimum
 /// for a call and the running maximum for a put.
 #[allow(clippy::too_many_arguments)]
@@ -18,12 +37,8 @@ pub fn price_floating_lookback_continuous<T: Real>(
     expiry: T,
     option_type: OptionType,
 ) -> T {
-    if expiry.val() <= 0.0 || vol.val() <= 0.0 {
-        return if option_type.is_call() {
-            (spot - extremum).max_val(T::zero())
-        } else {
-            (extremum - spot).max_val(T::zero())
-        };
+    if degenerate_std(vol, expiry) {
+        return intrinsic_payoff(spot, extremum, option_type);
     }
     let eta = if option_type.is_call() { 1.0 } else { -1.0 };
     let std = vol * expiry.sqrt();
@@ -79,12 +94,8 @@ pub fn price_fixed_lookback_continuous<T: Real>(
     expiry: T,
     option_type: OptionType,
 ) -> T {
-    if expiry.val() <= 0.0 || vol.val() <= 0.0 {
-        return if option_type.is_call() {
-            (extremum - strike).max_val(T::zero())
-        } else {
-            (strike - extremum).max_val(T::zero())
-        };
+    if degenerate_std(vol, expiry) {
+        return intrinsic_payoff(extremum, strike, option_type);
     }
     let eta = if option_type.is_call() { 1.0 } else { -1.0 };
     let std = vol * expiry.sqrt();
@@ -149,9 +160,13 @@ pub fn price_floating_lookback_discrete<T: Real>(
     option_type: OptionType,
     observations: usize,
 ) -> T {
+    // Apply the same non-positive/underflowing diffusion continuation before
+    // evaluating the discrete BGK monitoring shift.
+    if degenerate_std(vol, expiry) {
+        return intrinsic_payoff(spot, extremum, option_type);
+    }
     let dt = expiry / observations.max(1) as f64;
-    let beta = 0.5825971579390107;
-    let shift = vol * dt.sqrt() * beta;
+    let shift = vol * dt.sqrt() * BGK_BETA;
     let exp_shift = shift.exp();
     let exp_neg_shift = T::one() / exp_shift;
     let dr = (-rate * expiry).exp();
@@ -202,9 +217,11 @@ pub fn price_fixed_lookback_discrete<T: Real>(
     option_type: OptionType,
     observations: usize,
 ) -> T {
+    if degenerate_std(vol, expiry) {
+        return intrinsic_payoff(extremum, strike, option_type);
+    }
     let dt = expiry / observations.max(1) as f64;
-    let beta = 0.5825971579390107;
-    let shift = vol * dt.sqrt() * beta;
+    let shift = vol * dt.sqrt() * BGK_BETA;
     let exp_shift = shift.exp();
     let exp_neg_shift = T::one() / exp_shift;
     if option_type.is_call() {

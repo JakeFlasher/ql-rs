@@ -5743,7 +5743,7 @@ fn w10_k3b_dividend_pass_through_is_recorded_once_and_cannot_spend_frozen_fruits
     w10_ezero(&t);
 }
 
-// Wave 11 regression probes: each now asserts the required invariant.
+// Judicial freeze queue, disposal-authority, and reorganization invariant regressions.
 #[test]
 fn w11_stale_disposal_permission() {
     let (mut cfg, mut root, p) = w10_auction_cfg();

@@ -17,7 +17,8 @@ pub use suites::ccb_suite::{
     benchmark_ccb_multiequity_curvature_and_exact_compression_ordered,
 };
 
-pub use suites::capital_margin_bnb_v15::*;
-pub use suites::ccb_curve_quote_upfront_bnb_v14::*;
-pub use suites::ccb_quote_pullback_bnb_v13::*;
-pub use suites::sa_cva_collateral_bnb_v16::*;
+pub use suites::capital_margin_bnb::*;
+pub use suites::ccb_curve_quote_upfront_bnb::*;
+pub use suites::ccb_quote_pullback_bnb::*;
+pub use suites::qccp_clearing_frtb_bnb::*;
+pub use suites::sa_cva_collateral_bnb::*;

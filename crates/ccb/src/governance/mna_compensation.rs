@@ -1,7 +1,7 @@
-//! Versioned asset-purchase terms, exact compensation credit, and inherited title locks.
-//! The legacy date profile and Floor/Ceiling cash conventions are scenario terms.
-//! V16 contexts separate compensation-only releases from partial market-sale
-//! tier unlocks and preserve exact unpaid fractional claims.
+//! Asset-purchase convertible terms, exact compensation credit, and inherited title locks.
+//! Date profiles and Floor/Ceiling cash conventions are scenario terms; extended
+//! contexts separate compensation-only releases from partial market-sale tier
+//! unlocks and preserve exact unpaid fractional claims.
 use super::*;
 use crate::calendar::ChinaExchangeCalendar;
 
@@ -1749,7 +1749,7 @@ pub struct MnaCbConversionBasisV16 {
     pub delivered_shares: u64,
     pub residual_fen: ExactRatio,
 }
-/// Additive actions leave the legacy V13 action enum and entry points unchanged.
+/// Additive transfer actions preserving [`MnaCbActionV13`] compatibility.
 #[derive(Clone, Debug)]
 pub enum MnaCbActionV16 {
     Legacy(MnaCbActionV13),

@@ -1,11 +1,11 @@
-//! Wave 15 K3A: exact issuer buyback, capital-reduction and conversion ledger.
+//! Exact issuer share buyback, capital-reduction, and conversion ledger.
 //!
-//! The module is deliberately self contained.  It uses the exact V11 game
-//! primitives from `governance.rs`; no market mark is ever used as settlement
-//! cash and no floating point value participates in a state transition.
-//! Legacy records and valuation floors are externally resolved assumptions, not
-//! endogenous proof of statutory approval. Use the V16 context sibling for
-//! acquisition dates, cancellation costs, actual notice and dated reset floors.
+//! The module is self-contained and uses the exact rational game primitives from
+//! `governance.rs`; no market mark is ever used as settlement cash and no
+//! floating-point value participates in a state transition. Legacy records and
+//! valuation floors are externally resolved assumptions, not endogenous proof of
+//! statutory approval. Use [`W15K3aContextV16`] for acquisition dates,
+//! cancellation costs, actual notice, and dated reset floors.
 
 use super::*;
 use crate::calendar::ChinaExchangeCalendar;
@@ -1602,7 +1602,7 @@ pub struct W15K3aCancellationContextV16 {
     pub attributable_cost_fen: ExactRatio,
     pub adjusted: bool,
 }
-/// Additional facts that cannot be recovered from a V15 aggregate checkpoint.
+/// Additional lot and statutory notice facts not recoverable from an aggregate checkpoint.
 #[derive(Clone, Debug, Default)]
 pub struct W15K3aContextV16 {
     pub treasury: BTreeMap<String, W15K3aTreasuryLotContextV16>,

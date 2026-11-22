@@ -3,8 +3,7 @@ use nalgebra::{DMatrix, SymmetricEigen};
 pub struct PcaDecomposition {
     pub eigenvalues: Vec<f64>,
     pub eigenvectors: Vec<Vec<f64>>,
-    /// Per-feature mean used to center the training states.  Non-central PCA
-    /// deliberately stores zeros so its historical behavior is unchanged.
+    /// Per-feature mean used to center training states (zeros for non-central PCA).
     pub mean: Vec<f64>,
     pub dim: usize,
 }
@@ -18,9 +17,23 @@ fn fit(mat: &[Vec<f64>], center: bool) -> PcaDecomposition {
             .all(|row| row.len() == d && row.iter().all(|x| x.is_finite())),
         "PCA observations must have equal finite dimensions"
     );
+    // Scale before accumulating.  Summing values near `f64::MAX` can
+    // overflow even when their arithmetic mean is representable, and
+    // squaring the centred values can otherwise turn a finite input into an
+    // infinite covariance silently.
+    let max_abs = mat
+        .iter()
+        .flat_map(|row| row.iter())
+        .fold(0.0_f64, |a, &x| a.max(x.abs()));
+    let scale = if max_abs == 0.0 { 1.0 } else { max_abs };
     let mean = if center {
         (0..d)
-            .map(|j| mat.iter().map(|x| x[j]).sum::<f64>() / m as f64)
+            .map(|j| {
+                let scaled_sum = mat.iter().map(|x| x[j] / scale).sum::<f64>() / m as f64;
+                let value = scaled_sum * scale;
+                assert!(value.is_finite(), "PCA mean overflow");
+                value
+            })
             .collect::<Vec<_>>()
     } else {
         vec![0.; d]
@@ -29,7 +42,9 @@ fn fit(mat: &[Vec<f64>], center: bool) -> PcaDecomposition {
     for row in mat {
         for i in 0..d {
             for j in i..d {
-                c[(i, j)] += (row[i] - mean[i]) * (row[j] - mean[j]);
+                let di = (row[i] - mean[i]) / scale;
+                let dj = (row[j] - mean[j]) / scale;
+                c[(i, j)] += di * dj;
             }
         }
     }
@@ -37,12 +52,26 @@ fn fit(mat: &[Vec<f64>], center: bool) -> PcaDecomposition {
     for i in 0..d {
         for j in i..d {
             c[(i, j)] *= inv_m;
+            // Apply the common scale after accumulation.  Keep exact zeros
+            // zero so a constant `[1e308, 1e308]` sample remains valid rather
+            // than becoming `0 * inf = NaN`.
+            if c[(i, j)] != 0.0 {
+                let magnitude = c[(i, j)].abs();
+                let max_scale = (f64::MAX / magnitude).sqrt();
+                assert!(scale <= max_scale, "PCA covariance overflow");
+                c[(i, j)] *= scale * scale;
+            }
+            assert!(c[(i, j)].is_finite(), "PCA covariance is non-finite");
             if j != i {
                 c[(j, i)] = c[(i, j)];
             }
         }
     }
     let e = SymmetricEigen::new(c);
+    assert!(
+        e.eigenvalues.iter().all(|x| x.is_finite()) && e.eigenvectors.iter().all(|x| x.is_finite()),
+        "PCA eigendecomposition is non-finite"
+    );
     let mut ix: Vec<usize> = (0..d).collect();
     ix.sort_by(|&i, &j| e.eigenvalues[j].total_cmp(&e.eigenvalues[i]));
     let vals = ix.iter().map(|&i| e.eigenvalues[i].max(0.)).collect();
@@ -139,7 +168,10 @@ fn sym_eigen_jacobi<T: ql_ad::Real>(mat: &[Vec<T>], sweeps: usize) -> (Vec<T>, V
     for i in 0..n {
         v[i * n + i] = T::one();
     }
-    for _ in 0..sweeps.max(2) {
+    // Jacobi converges quadratically; cap sweeps and stop once the off-diagonal
+    // Frobenius norm reaches machine precision relative to the diagonal.
+    let max_sweeps = sweeps.clamp(2, 64);
+    for _ in 0..max_sweeps {
         for p in 0..n {
             for q in p + 1..n {
                 let apq = a[p * n + q];
@@ -172,6 +204,22 @@ fn sym_eigen_jacobi<T: ql_ad::Real>(mat: &[Vec<T>], sweeps: usize) -> (Vec<T>, V
                     v[k * n + q] = sn * vkp + c * vkq;
                 }
             }
+        }
+        let mut off_norm = 0.0;
+        let mut diag_norm = 0.0;
+        let mut active_offdiag_lanes = false;
+        for i in 0..n {
+            diag_norm += a[i * n + i].val().abs();
+            for j in (i + 1)..n {
+                off_norm += a[i * n + j].val() * a[i * n + j].val();
+                active_offdiag_lanes |= a[i * n + j].has_nonzero_derivative_lanes();
+            }
+        }
+        // A diagonal matrix needs no rotations even when diagonal derivative
+        // lanes are active.  If an off-diagonal jet lane is active, however,
+        // keep the deterministic rotations until the sweep cap.
+        if !active_offdiag_lanes && off_norm.sqrt() <= 1e-11 * diag_norm.max(1.0) {
+            break;
         }
     }
     let mut ix: Vec<usize> = (0..n).collect();

@@ -126,8 +126,37 @@ impl CalibratedSchwartzSmith2F {
             || option_times.len() != option_maturities.len()
             || option_times.len() != market_variances.len()
             || market_times.is_empty()
+            || market_times.len() + market_variances.len() < 6
+            || market_times
+                .iter()
+                .zip(market_futures)
+                .any(|(&t, &f)| !t.is_finite() || t < 0.0 || !f.is_finite() || f <= 0.0)
+            || market_times.windows(2).any(|w| w[1] <= w[0])
+            || option_times
+                .iter()
+                .zip(option_maturities)
+                .zip(market_variances)
+                .any(|((&t, &m), &v)| {
+                    !t.is_finite()
+                        || !m.is_finite()
+                        || !v.is_finite()
+                        || t < 0.0
+                        || m < t
+                        || v < 0.0
+                })
+            || ![
+                initial.chi0,
+                initial.xi0,
+                initial.kappa,
+                initial.sigma_chi,
+                initial.mu_xi,
+                initial.sigma_xi,
+                initial.rho,
+            ]
+            .iter()
+            .all(|x| x.is_finite())
         {
-            return Err("dimension mismatch".into());
+            return Err("invalid Schwartz-Smith calibration input".into());
         }
         let m_fut = market_futures.len();
         let m_opt = market_variances.len();
@@ -217,6 +246,20 @@ impl CalibratedSchwartzSmith2F {
             } else {
                 damp *= 10.0;
             }
+        }
+        if !loss.is_finite() {
+            return Err("Schwartz-Smith calibration produced a non-finite residual".into());
+        }
+        let quote_scale = market_futures
+            .iter()
+            .chain(market_variances)
+            .map(|x| x.abs())
+            .fold(1.0_f64, f64::max);
+        if loss.sqrt() > 1e-8 * quote_scale * (m_tot as f64).sqrt() {
+            return Err("Schwartz-Smith calibration did not converge".into());
+        }
+        if jac.iter().any(|x| !x.is_finite()) {
+            return Err("Schwartz-Smith calibration Jacobian is non-finite".into());
         }
         let model = Self::unpack(&p, mu_xi);
         let j_theta = jac.transpose() * &jac + nalgebra::DMatrix::identity(6, 6) * 1e-8;

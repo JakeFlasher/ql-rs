@@ -2,7 +2,7 @@
 //! certified (linear-tape) branch-and-bound path.
 
 use super::*;
-use crate::cb_ascot_xva::curve_quote_v14::{
+use crate::cb_ascot_xva::curve_quote::{
     ConvertibleCurveCouponV14, ConvertibleCurveQuotePullbackV14,
 };
 use ql_ad::{Dual2, Real};
@@ -145,12 +145,12 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
     hedges: &[ConvertibleUpfrontHedgeAxisV14],
 ) -> Result<
     Vec<ConvertibleCurveQuoteUnitTapeV14<Q>>,
-    crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14,
+    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14,
 > {
     use ql_math::distributions::{norm_cdf, norm_pdf};
     use ql_xva::BucketedVolQuoteUnitV14;
 
-    type QuoteError = crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14;
+    type QuoteError = crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14;
 
     fn invalid(message: impl Into<String>) -> QuoteError {
         QuoteError::InvalidInput(message.into())
@@ -239,7 +239,7 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
             .filter(|(_, block)| {
                 matches!(
                     block.role,
-                    super::curve_quote_v14::ConvertibleCurveRoleV14::Discount
+                    super::curve_quote::ConvertibleCurveRoleV14::Discount
                 )
             })
             .map(|(block, _)| block);
@@ -247,7 +247,7 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
         if matches.next().is_some() {
             return Err(invalid("ambiguous discount curves for hedge currency"));
         }
-        super::curve_quote_v14::locate_curve_index(&market.spec, block)
+        super::curve_quote::locate_curve_index(&market.spec, block)
     }
 
     fn alpha<const Q: usize>(
@@ -426,9 +426,9 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
                     accrued_rebate,
                 } => {
                     let credit_block =
-                        super::curve_quote_v14::credit_block_index(&market.spec, *credit_curve)?;
+                        super::curve_quote::credit_block_index(&market.spec, *credit_curve)?;
                     let (recovery, discount_block) = match &market.spec.curves[credit_block].role {
-                        super::curve_quote_v14::ConvertibleCurveRoleV14::Credit {
+                        super::curve_quote::ConvertibleCurveRoleV14::Credit {
                             recovery,
                             discount_curve,
                             ..
@@ -436,7 +436,7 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
                         _ => return Err(QuoteError::InvalidTriangularOrder),
                     };
                     let discount_index =
-                        super::curve_quote_v14::locate_curve_index(&market.spec, discount_block)?;
+                        super::curve_quote::locate_curve_index(&market.spec, discount_block)?;
                     let discount = market
                         .curves
                         .discount_and_projection
@@ -749,7 +749,7 @@ pub struct PreparedConvertibleCurveQuoteUpfrontGridV14<'a, const Q: usize> {
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum ConvertibleCurveQuoteSearchErrorV14 {
     #[error("curve quote input error: {0}")]
-    Input(#[from] crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14),
+    Input(#[from] crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14),
     #[error("invalid policy leaf {rank} (scenario {scenario}, set {set}): {cause}")]
     Leaf {
         rank: usize,
@@ -872,7 +872,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
             || self.scenario_weights.is_empty()
         {
             return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                     "empty upfront quote request".into(),
                 ),
             ));
@@ -886,7 +886,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                 || *weight < 0.0
             {
                 return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                         "invalid scenario weights".into(),
                     ),
                 ));
@@ -895,7 +895,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
         }
         if !weight_total.is_finite() || weight_total <= 0.0 {
             return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                     "scenario weights must have positive mass".into(),
                 ),
             ));
@@ -909,7 +909,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                 || n.scenario_ids.iter().any(|id| !local.insert(id))
             {
                 return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                         "invalid decision tree".into(),
                     ),
                 ));
@@ -923,7 +923,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                 .any(|id| !node_scenario_sets[0].contains(id))
         {
             return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                     "invalid decision tree".into(),
                 ),
             ));
@@ -932,7 +932,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
             let n = &self.decision_nodes[i];
             let Some(parent) = n.parent else {
                 return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                         "invalid decision tree".into(),
                     ),
                 ));
@@ -944,7 +944,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                     .any(|id| !node_scenario_sets[parent].contains(id))
             {
                 return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                         "invalid decision tree".into(),
                     ),
                 ));
@@ -960,7 +960,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                         .is_some()
                 {
                     return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                        crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                        crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                             "invalid decision tree".into(),
                         ),
                     ));
@@ -978,7 +978,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                     .any(|x| checked_i64_abs(*x).is_none())
             {
                 return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                         "invalid signed lot inventory".into(),
                     ),
                 ));
@@ -992,7 +992,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                 || c.leg.max_removed_lots > i64::MAX as u64
             {
                 return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                         "invalid staged compression".into(),
                     ),
                 ));
@@ -1007,7 +1007,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                 || !n.execution.validate()
             {
                 return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                         "invalid staged novation".into(),
                     ),
                 ));
@@ -1024,7 +1024,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                 || !h.execution.validate()
             {
                 return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                         "invalid upfront hedge axis".into(),
                     ),
                 ));
@@ -1035,7 +1035,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                 .any(|s| s.config.csa.netting_set_id == h.netting_set_id)
             {
                 return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                         "unknown upfront hedge netting set".into(),
                     ),
                 ));
@@ -1051,7 +1051,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                 || l.lower.zip(l.upper).is_some_and(|(a, b)| a > b)
             {
                 return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                         "invalid stress limit".into(),
                     ),
                 ));
@@ -1063,7 +1063,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                     .any(|s| s.config.csa.netting_set_id == set_id)
             }) {
                 return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                    crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                    crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                         "unknown stress limit set".into(),
                     ),
                 ));
@@ -1083,7 +1083,7 @@ impl<'a, const Q: usize> ConvertibleCurveQuoteUpfrontRequestV14<'a, Q> {
                 }
                 if matches != 1 || spot_slot.is_none_or(|index| index >= Q) {
                     return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                        crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                        crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                             "unknown gamma-limit equity".into(),
                         ),
                     ));
@@ -1100,7 +1100,7 @@ pub fn prepare_convertible_curve_quote_upfront_grid_v14<'a, const Q: usize>(
         &ConvertibleCurveQuoteUpfrontRequestV14<'a, Q>,
     ) -> Result<
         Vec<ConvertibleCurveQuoteUnitTapeV14<Q>>,
-        crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14,
+        crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14,
     >,
 ) -> Result<PreparedConvertibleCurveQuoteUpfrontGridV14<'a, Q>, ConvertibleCurveQuoteSearchErrorV14>
 {
@@ -1124,7 +1124,7 @@ pub fn prepare_convertible_curve_quote_upfront_grid_v14<'a, const Q: usize>(
             })
     }) {
         return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-            crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+            crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                 "non-finite unit tape".into(),
             ),
         ));
@@ -1133,7 +1133,7 @@ pub fn prepare_convertible_curve_quote_upfront_grid_v14<'a, const Q: usize>(
     for (i, t) in tapes.iter().enumerate() {
         if ids.insert(t.instrument_id.clone(), i).is_some() {
             return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-                crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                     "duplicate unit tape".into(),
                 ),
             ));
@@ -1141,7 +1141,7 @@ pub fn prepare_convertible_curve_quote_upfront_grid_v14<'a, const Q: usize>(
     }
     if request.hedges.iter().any(|h| !ids.contains_key(&h.id)) {
         return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-            crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+            crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                 "missing unit tape for upfront instrument".into(),
             ),
         ));
@@ -1159,7 +1159,7 @@ pub fn prepare_convertible_curve_quote_upfront_grid_v14<'a, const Q: usize>(
     for i in (0..radices.len()).rev() {
         suffix[i] = suffix[i + 1].checked_mul(radices[i]).ok_or_else(|| {
             ConvertibleCurveQuoteSearchErrorV14::Input(
-                crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+                crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                     "policy grid cardinality overflow".into(),
                 ),
             )
@@ -1168,7 +1168,7 @@ pub fn prepare_convertible_curve_quote_upfront_grid_v14<'a, const Q: usize>(
     let total = suffix[0];
     if total == 0 {
         return Err(ConvertibleCurveQuoteSearchErrorV14::Input(
-            crate::cb_ascot_xva::curve_quote_v14::ConvertibleCurveQuoteErrorV14::InvalidInput(
+            crate::cb_ascot_xva::curve_quote::ConvertibleCurveQuoteErrorV14::InvalidInput(
                 "empty policy grid".into(),
             ),
         ));

@@ -1,10 +1,9 @@
-//! W15-K2 limit/VWAP kernel.
+//! Daily price-limit and VWAP state-transition PIDE kernel.
 //!
-//! This module is intentionally self contained.  It exposes a small
-//! distributional state transition used by limit/VWAP callers and does not
-//! delegate to the legacy rolling-reset solver.  All state arithmetic is
-//! performed with `Dual<32>` so a transport and its tangent share exactly the
-//! same mass and accumulator map.
+//! This module exposes a self-contained distributional state transition for
+//! price-limit and rolling-VWAP reset valuation. All state arithmetic runs over
+//! `Dual<32>` so primal transport and forward tangents share identical mass and
+//! accumulator geometry.
 
 use super::*;
 use crate::contract::{
@@ -2947,7 +2946,7 @@ pub fn price_w15_limit_vwap_with_tangents(
     Ok(price_w15_limit_vwap_with_diagnostics(problem, prepared, request)?.0)
 }
 
-/// Price plus the measured W15 slab diagnostics, without changing the legacy report type.
+/// Price plus measured slab conservation diagnostics, preserving the base report type.
 pub fn price_w15_limit_vwap_with_diagnostics(
     problem: &CbVwapRollingResetProblem<'_>,
     prepared: &PreparedW15LimitVwap,

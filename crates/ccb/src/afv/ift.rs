@@ -927,6 +927,13 @@ impl<const N: usize, const B: usize> Tangents<N, B> {
             };
             let mu = rf - borrow + compensation - half_var;
             let advection = mu / (2.0 * dx);
+            let peclet_gap = w17_peclet_gap(diffusion, advection);
+            let peclet_scale = 1.0 + peclet_gap.val().abs().max(diffusion.val().abs());
+            if peclet_gap.val().abs() <= 8.0 * f64::EPSILON * peclet_scale
+                && peclet_gap.d.iter().any(|lane| *lane != 0.0)
+            {
+                model.mark_gap(peclet_gap);
+            }
             let (left, right, diag) =
                 uniform_log_operator(diffusion, advection, mu / dx, rf, hazard);
             Some((left, right, diag, hazard * cash, hazard * cash, rf + hazard))
@@ -949,6 +956,13 @@ impl<const N: usize, const B: usize> Tangents<N, B> {
                 };
                 let mu = rf - borrow + compensation - half_var;
                 let advection = mu / (2.0 * dx);
+                let peclet_gap = w17_peclet_gap(diffusion, advection);
+                let peclet_scale = 1.0 + peclet_gap.val().abs().max(diffusion.val().abs());
+                if peclet_gap.val().abs() <= 8.0 * f64::EPSILON * peclet_scale
+                    && peclet_gap.d.iter().any(|lane| *lane != 0.0)
+                {
+                    model.mark_gap(peclet_gap);
+                }
                 let (left, right, diag) =
                     uniform_log_operator(diffusion, advection, mu / dx, rf, hazard);
                 let equity = spot * (ratio * (1.0 - equity_loss));
