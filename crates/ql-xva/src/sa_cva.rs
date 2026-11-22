@@ -1294,3 +1294,40 @@ pub(crate) fn norm_v16<T: Real>(
     let norm = quadratic_norm_v16(values.len(), |i| values[i], corr)?;
     Ok((norm, norm.val() == 0.0 && !values.is_empty()))
 }
+
+pub type SaCvaRiskClass = SaCvaRiskClassV16;
+pub type SaCvaRiskType = SaCvaRiskTypeV16;
+pub type SaCvaQuality = SaCvaQualityV16;
+pub type SaCvaUnit = SaCvaUnitV16;
+pub type SaCvaComponent = SaCvaComponentV16;
+pub type SaCvaTenor = SaCvaTenorV16;
+pub type SaCvaFactor = SaCvaFactorV16;
+pub type SaCvaHedgeKind = SaCvaHedgeKindV16;
+pub type SaCvaHedgeRecognition = SaCvaHedgeRecognitionV16;
+pub type SaCvaHedge = SaCvaHedgeV16;
+pub type SaCvaSpec = SaCvaSpecV16;
+pub type SaCvaInput<'a, T> = SaCvaInputV16<'a, T>;
+pub type SaCvaError = SaCvaErrorV16;
+pub type SaCvaTotals<T = f64> = SaCvaTotalsV16<T>;
+pub type SaCvaReport<T = f64> = SaCvaTotalsV16<T>;
+pub type SaCvaBucketNumbers<T = f64> = SaCvaBucketNumbersV16<T>;
+pub type SaCvaBucketKey = SaCvaBucketKeyV16;
+pub type SaCvaBucketLayout = SaCvaBucketLayoutV16;
+pub type SaCvaClassLayout = SaCvaClassLayoutV16;
+pub type PreparedSaCva = PreparedSaCvaV16;
+pub type SaCvaWorkspace<T = f64> = SaCvaWorkspaceV16<T>;
+pub type BaCvaSector = BaCvaSectorV16;
+pub type SaCvaIndexSpec = SaCvaIndexSpecV16;
+pub type SaCvaIndexMapping = SaCvaIndexMappingV16;
+pub type CollateralKind = CollateralKindV16;
+pub type CollateralProfile = CollateralProfileV16;
+pub type CollateralTreatment = CollateralTreatmentV16;
+pub type CollateralTerms = CollateralTermsV16;
+pub type CollateralHaircuts = CollateralHaircutsV16;
+
+pub use self::ba_cva_risk_weight_v16 as ba_cva_risk_weight;
+pub use self::prepare_sa_cva_v16 as prepare_sa_cva;
+pub use self::resolve_sa_cva_index_mapping_v16 as resolve_sa_cva_index_mapping;
+pub use self::supervisory_collateral_haircuts_v16 as supervisory_collateral_haircuts;
+pub use self::try_discounted_annuity_v16 as try_discounted_annuity;
+pub use self::try_evaluate_sa_cva_v16 as try_evaluate_sa_cva;

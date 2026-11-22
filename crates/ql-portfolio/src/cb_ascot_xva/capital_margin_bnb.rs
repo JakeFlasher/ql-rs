@@ -3101,6 +3101,17 @@ pub fn sa_ccr_pfe_interval_v15(
     multiplier.mul_interval(addon)
 }
 
+pub use self::{
+    CapitalCertifiedIntervalV15 as CapitalCertifiedInterval,
+    CapitalMarginBnbSpecV15 as CapitalMarginBnbSpec,
+    CapitalMarginErrorV15 as CapitalMarginBnbError, CapitalMarginReportV15 as CapitalMarginReport,
+    PreparedCapitalMarginGridV15 as PreparedCapitalMarginGrid,
+    prepare_capital_margin_grid_v15 as prepare_capital_margin_grid,
+    solve_capital_margin_bnb_prepared_v15 as solve_capital_margin_bnb_prepared,
+    solve_capital_margin_bnb_v15 as solve_capital_margin_bnb,
+    solve_capital_margin_exhaustive_v15 as solve_capital_margin_exhaustive,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

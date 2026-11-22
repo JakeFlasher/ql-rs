@@ -21,10 +21,12 @@ impl ScaledJetCoeff {
         exp2: 0,
     };
 
+    #[inline]
     pub fn is_zero(self) -> bool {
         self.hi == 0.0 && self.lo == 0.0
     }
 
+    #[inline]
     pub fn from_f64(x: f64) -> Self {
         if x == 0.0 {
             Self::ZERO
@@ -68,6 +70,7 @@ impl ScaledJetCoeff {
         }
     }
 
+    #[inline]
     pub fn scale_exp2(self, delta_exp2: i64) -> Self {
         if self.is_zero() {
             Self::ZERO
@@ -139,6 +142,7 @@ impl RationalJetCoeff {
         self.denom != 0 && self.num.is_zero()
     }
 
+    #[inline]
     pub fn scale_exp2(self, delta_exp2: i64) -> Self {
         if self.denom != 0 && self.num.is_zero() {
             Self::ZERO
@@ -240,29 +244,14 @@ pub(crate) fn sym_rational_hess<const M: usize>(
     value
 }
 
-// Finite inputs only; scaling subnormals by 2^54 is exact.
 #[inline(always)]
 fn fast_frexp(x: f64) -> (f64, i32) {
-    if x == 0.0 {
-        return (x, 0);
-    }
-    let mut bits = x.to_bits();
-    let mut exp = ((bits >> 52) & 0x7ff) as i32;
-    if exp == 0 {
-        bits = (x * f64::from_bits(0x4350_0000_0000_0000)).to_bits();
-        exp = ((bits >> 52) & 0x7ff) as i32 - 54;
-    }
-    let m = f64::from_bits((bits & 0x800f_ffff_ffff_ffff) | 0x3fe0_0000_0000_0000);
-    (m, exp - 1022)
+    crate::dual::frexp_bits(x)
 }
 
 #[inline(always)]
 fn fast_scalbn(x: f64, n: i32) -> f64 {
-    if (-1022..=1023).contains(&n) {
-        x * f64::from_bits(((1023 + n) as u64) << 52)
-    } else {
-        libm::scalbn(x, n)
-    }
+    crate::dual::scalbn_bits(x, n)
 }
 
 #[inline(always)]

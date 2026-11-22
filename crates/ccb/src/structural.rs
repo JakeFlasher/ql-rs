@@ -12032,10 +12032,10 @@ pub fn verify_cb_eb_reorganization_deviation_v11(
     )
 }
 
-mod reorg_execution;
+pub mod reorg_execution;
 pub use reorg_execution::*;
 
-mod eb_trust_margin;
+pub mod eb_trust_margin;
 pub use eb_trust_margin::*;
 
 pub mod eb_reorg_handoff;

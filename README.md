@@ -20,6 +20,7 @@ portfolio optimization, a terminal desk workstation, and a 166-suite benchmark h
   substantive consolidation, capital-reserve conversion, SPC 2022 misrepresentation).
 - **Counterparty risk, regulatory capital, and portfolio optimization:** bilateral XVA,
   ISDA SIMM and Chebyshev dynamic IM/MVA, `SA-CCR`, `BA-CVA`, `SA-CVA`, `FRTB-SbM + RRAO`,
+  Basel `MAR22` `FRTB-DRC` (including convertible-bond option-stripped Jump-to-Default),
   and Basel `CRE54` / NFRA `QCCP` central-clearing capital, paired with `PortfolioDag`
   caching, coherent risk/allocation engines, and certified outward-rounded interval
   branch-and-bound (`BnB`) optimization with `Dual2` quote sensitivities.

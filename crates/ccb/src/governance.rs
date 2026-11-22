@@ -15076,11 +15076,25 @@ mod exact_strategy_tests {
     }
 }
 
-mod cliff;
+pub mod cliff;
 pub use cliff::*;
 
-mod mna_compensation;
+pub mod mna_compensation;
 pub use mna_compensation::*;
+
+pub use self::ActorIdV11 as ExactActorId;
+pub type ExactGameValue = ExactValueV11;
+pub type ExactHistoryStep = HistoryStepV11;
+pub type ExactHistory = HistoryV11;
+pub type ExactDecisionKey = DecisionKeyV11;
+pub type ExactStrategyProfile = ExactProfileV11;
+pub type ExactCertificateScope = CertificateScopeV11;
+pub type ExactVerifyConfig = ExactVerifyConfigV11;
+pub type ExactCoverage = ExactCoverageV11;
+pub type ExactDeviation = ExactDeviationV11;
+pub type ExactCertificate = ExactCertificateV11;
+pub type ExactGameResult = ExactGameResultV11;
+pub type ExactGameEdge = ExactEdgeV11;
 
 pub mod ah_connect;
 #[doc(hidden)]

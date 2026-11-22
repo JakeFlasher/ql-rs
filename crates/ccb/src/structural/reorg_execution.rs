@@ -2797,3 +2797,17 @@ pub fn liquidate_failed_reorg_execution_extended_v12(
     validate_extended(cfg, &state)?;
     Ok(ReorgExecutionExtendedWaterfallV12 { state, waterfall })
 }
+
+pub type ReorgExecutionConfig = ReorgExecutionConfigV12;
+pub type ReorgExecutionState = ReorgExecutionStateV12;
+pub type ReorgExecutionNode = ReorgExecutionNodeV12;
+pub type ReorgExecutionStage = ReorgExecutionStageV12;
+pub type ReorgExecutionAction = ReorgExecutionActionV12;
+pub type ReorgExecutionTransition = ReorgExecutionTransitionV12;
+pub type ReorgExecutionWaterfall = ReorgExecutionWaterfallV12;
+
+pub use self::advance_cb_eb_reorg_execution_state_v12 as advance_cb_eb_reorg_execution_state;
+pub use self::import_confirmed_reorg_execution_state_v12 as import_confirmed_reorg_execution_state;
+pub use self::liquidate_failed_reorg_execution_v12 as liquidate_failed_reorg_execution;
+pub use self::solve_cb_eb_reorg_execution_game_v12 as solve_cb_eb_reorg_execution_game;
+pub use self::verify_cb_eb_reorg_execution_deviation_v12 as verify_cb_eb_reorg_execution_deviation;

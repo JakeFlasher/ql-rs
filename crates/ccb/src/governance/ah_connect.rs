@@ -3041,3 +3041,16 @@ pub fn ah_connect_max_deviation_fen_v14(
             Ok(Some(m))
         })
 }
+
+pub type AhConnectConfig = AhConnectConfigV14;
+pub type AhConnectState = AhConnectStateV14;
+pub type AhConnectNode = AhConnectNodeV14;
+pub type AhConnectStage = AhConnectStageV14;
+pub type AhConnectAction = AhConnectActionV14;
+pub type AhConnectTransition = AhConnectTransitionV14;
+
+pub use self::advance_ah_connect_governance_v14 as advance_ah_connect_governance;
+pub use self::ah_connect_max_deviation_fen_v14 as ah_connect_max_deviation_fen;
+pub use self::initialize_ah_connect_governance_v14 as initialize_ah_connect_governance;
+pub use self::solve_ah_connect_governance_game_v14 as solve_ah_connect_governance_game;
+pub use self::verify_ah_connect_governance_deviation_v14 as verify_ah_connect_governance_deviation;

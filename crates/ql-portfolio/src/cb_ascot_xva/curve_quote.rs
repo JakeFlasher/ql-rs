@@ -1252,6 +1252,16 @@ pub fn evaluate_convertible_curve_quote_risk_v14<const Q: usize>(
     Ok(risk)
 }
 
+pub use self::{
+    ConvertibleCurveBootstrapConfigV14 as ConvertibleCurveBootstrapConfig,
+    ConvertibleCurveQuoteErrorV14 as ConvertibleCurveQuoteError,
+    ConvertibleCurveQuotePullbackV14 as ConvertibleCurveQuotePullback,
+    ConvertibleCurveQuoteSpecV14 as ConvertibleCurveQuoteSpec,
+    ConvertibleCurveSetV14 as ConvertibleCurveSet,
+    bootstrap_convertible_curve_quotes_v14 as bootstrap_convertible_curve_quotes,
+    evaluate_convertible_curve_quote_risk_v14 as evaluate_convertible_curve_quote_risk,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

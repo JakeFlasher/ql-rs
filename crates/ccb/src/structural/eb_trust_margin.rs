@@ -1996,6 +1996,20 @@ pub fn verify_eb_trust_margin_deviation_v13(
     )
 }
 
+pub type EbTrustConfig = EbTrustConfigV13;
+pub type EbTrustState = EbTrustStateV13;
+pub type EbTrustNode = EbTrustNodeV13;
+pub type EbTrustStage = EbTrustStageV13;
+pub type EbTrustAction = EbTrustActionV13;
+pub type EbTrustTransition = EbTrustTransitionV13;
+
+pub use self::advance_eb_trust_margin_state_v13 as advance_eb_trust_margin_state;
+pub use self::initialize_eb_trust_margin_state_v13 as initialize_eb_trust_margin_state;
+pub use self::solve_eb_trust_margin_game_v13 as solve_eb_trust_margin_game;
+pub use self::solve_eb_trust_margin_game_v13 as solve_eb_trust_margin_judicial_put_game;
+pub use self::verify_eb_trust_margin_deviation_v13 as verify_eb_trust_margin_deviation;
+pub use self::verify_eb_trust_margin_deviation_v13 as verify_eb_trust_margin_judicial_put_deviation;
+
 #[cfg(test)]
 mod tests {
     use super::*;

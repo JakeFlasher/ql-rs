@@ -572,3 +572,107 @@ fn multi_class_24_quote_topology_parity_and_pruning() {
         );
     }
 }
+
+#[test]
+fn version_free_domain_aliases_resolve_and_execute_cleanly() {
+    // Verify clean aliases across curve_quote, upfront_novation, xcy_curve_quote,
+    // capital_margin_bnb, sa_cva_collateral_bnb, and qccp_clearing_frtb_bnb.
+    let _: usize = core::mem::size_of::<ConvertibleCurveQuoteSpec>();
+    let _: usize = core::mem::size_of::<ConvertibleCurveBootstrapConfig>();
+    let _: usize = core::mem::size_of::<ConvertibleCurveSet<f64>>();
+    let _: usize = core::mem::size_of::<ConvertibleCurveQuotePullback<2>>();
+    let _: usize = core::mem::size_of::<ConvertibleCurveQuoteError>();
+    let _ = bootstrap_convertible_curve_quotes::<2>;
+    let _ = |m: &ConvertibleCurveQuotePullback<2>| {
+        evaluate_convertible_curve_quote_risk(
+            m,
+            |_curves: &ConvertibleCurveSet<ql_ad::Dual2<2>>| {
+                Err::<ConvertibleCurveQuoteRiskV14<2>, _>(
+                    ConvertibleCurveQuoteError::NonDifferentiable,
+                )
+            },
+        )
+    };
+
+    let _: usize = core::mem::size_of::<ConvertibleUpfrontHedgeAxis>();
+    let _: usize = core::mem::size_of::<ConvertibleCurveQuoteSearchError>();
+    let _ = |req: &ConvertibleCurveQuoteUpfrontRequest<'_, 2>,
+             grid: &PreparedConvertibleCurveQuoteUpfrontGrid<'_, 2>| {
+        let _ = (req, grid);
+    };
+    let _ = price_upfront_hedge_unit_tapes::<2>;
+    let _ = |req: &ConvertibleCurveQuoteUpfrontRequest<'_, 2>| {
+        prepare_convertible_curve_quote_upfront_grid(req, |_req| Ok(Vec::new())).map(|_| ())
+    };
+    let _ = verify_convertible_curve_quote_upfront_enclosures::<2>;
+
+    assert_eq!(XcyCurrency::try_from_code("USD").unwrap(), XcyCurrency::Usd);
+    let _: usize = core::mem::size_of::<XcyCurveQuoteSpec>();
+    let _: usize = core::mem::size_of::<XcyCurveQuotePullback<2>>();
+    let _: usize = core::mem::size_of::<XcyCurveQuoteError>();
+    let _: usize = core::mem::size_of::<XcyScheduledCurveSpec>();
+    let _ = try_bootstrap_xcy_curve_quotes::<2>;
+    let _ = bootstrap_xcy_curve_quotes::<2>;
+    let _ = try_bootstrap_xcy_scheduled_curve::<2>;
+    let _ = xcy_scheduled_discount::<f64>;
+
+    assert!(CapitalCertifiedInterval::point(1.25).contains(1.25));
+    let _: usize = core::mem::size_of::<CapitalMarginBnbSpec>();
+    let _: usize = core::mem::size_of::<PreparedCapitalMarginGrid>();
+    let _: usize = core::mem::size_of::<CapitalMarginReport>();
+    let _: usize = core::mem::size_of::<CapitalMarginBnbError>();
+    let _ = prepare_capital_margin_grid;
+    let _ = solve_capital_margin_exhaustive;
+    let _ = solve_capital_margin_bnb;
+    let _ = solve_capital_margin_bnb_prepared;
+
+    let _: usize = core::mem::size_of::<SaCvaCollateralContext>();
+    let _: usize = core::mem::size_of::<SaCvaCollateralBnbSpec<2>>();
+    let _: usize = core::mem::size_of::<PreparedSaCvaCollateralGrid<2>>();
+    let _: usize = core::mem::size_of::<SaCvaCollateralWinner<2>>();
+    let _: usize = core::mem::size_of::<SaCvaCollateralReport<2>>();
+    let _: usize = core::mem::size_of::<SaCvaCollateralParity>();
+    let _ = prepare_sa_cva_collateral_grid::<2>;
+    let _ = solve_sa_cva_collateral_exhaustive::<2>;
+    let _ = solve_sa_cva_collateral_bnb::<2>;
+    let _ = compare_sa_cva_collateral_reports::<2>;
+    let _ = evaluate_sa_cva_collateral_decision::<2>;
+
+    let mut spec: QccpClearingFrtbBnbSpec<2> = fixture();
+    spec.axes = QccpClearingFrtbAxes {
+        routes: vec![
+            QccpClearingFrtbRoute::Bilateral,
+            QccpClearingFrtbRoute::Qccp,
+        ],
+        books: vec![QccpClearingFrtbBook::Trading, QccpClearingFrtbBook::Banking],
+        compression_lots: vec![0, 1],
+        quote_hedges: vec![vec![0.0, 0.0], vec![0.04, 0.04]],
+        client_account_routes: vec![None, Some(1)],
+        default_fund_routes: vec![0, 1],
+    };
+    let _: &[QccpClearingQuoteCoordinate] = &spec.context.quotes;
+    let _: &QccpClearingFrtbContext = &spec.context;
+    let prepared: PreparedQccpClearingFrtbBnb<2> = prepare_qccp_clearing_frtb_bnb(&spec).unwrap();
+    let ex: QccpClearingFrtbBnbReport<2> =
+        solve_qccp_clearing_frtb_exhaustive(&prepared, usize::MAX).unwrap();
+    let bnb: QccpClearingFrtbBnbReport<2> =
+        solve_qccp_clearing_frtb_bnb(&prepared, usize::MAX).unwrap();
+    assert_eq!(bnb.status, QccpClearingFrtbSearchStatus::GlobalGridOptimum);
+    let parity: QccpClearingFrtbParity = compare_qccp_clearing_frtb_reports(&ex, &bnb).unwrap();
+    assert!(parity.financial_bits_equal);
+    let winner: QccpClearingFrtbWinner<2> = bnb.winner.unwrap();
+    let bound: QccpClearingFrtbBound = winner.interval_proof;
+    let decision: &QccpClearingFrtbDecision = &winner.decision;
+    let _: QccpClearingFrtbCapStatus = winner.cap_status;
+    assert!(bound.contains(winner.objective.val));
+    let replayed = evaluate_qccp_clearing_frtb_decision(&prepared, decision.rank)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        replayed.objective.val.to_bits(),
+        winner.objective.val.to_bits()
+    );
+    let err: QccpClearingFrtbBnbError =
+        evaluate_qccp_clearing_frtb_decision(&prepared, prepared.cardinality()).unwrap_err();
+    assert!(matches!(err, QccpClearingFrtbBnbError::InvalidInput(_)));
+}

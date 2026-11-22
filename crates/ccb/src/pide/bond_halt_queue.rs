@@ -3271,3 +3271,33 @@ pub fn evaluate_w16_k2_second_order<L: W16K2Law, const N: usize>(
     }
     Ok(value)
 }
+
+pub type BondHaltQueuePideError = W16K2Error;
+pub type BondHaltExchangeInstant = W16ExchangeInstant;
+pub type BondHaltDatedVenueProfile = W16DatedVenueProfile;
+pub type BondHaltExecutionAction = W16ExecutionAction;
+pub type BondHaltExecutionAtom<T> = W16ExecutionAtom<T>;
+pub type BondHaltQueuePideFixingInputs<T> = W16K2FixingInputs<T>;
+pub type BondHaltQueuePideCoefficients<T> = W16K2Coefficients<T>;
+pub type BondHaltQueuePideJumpAtom<T> = W16K2JumpAtom<T>;
+pub use self::W16K2Law as BondHaltQueuePideLaw;
+pub type BondHaltQueueProblem<'a, L> = W16K2Problem<'a, L>;
+pub type PreparedBondHaltQueuePide = PreparedW16K2;
+pub type BondHaltQueuePideState<T> = W16K2State<T>;
+pub type BondHaltQueuePideCoordinate = W16K2Coordinate;
+pub type BondHaltQueuePideValue<T> = W16K2Value<T>;
+pub type BondHaltQueuePideNumerics = W16K2Numerics;
+pub type BondHaltQueuePideWork = W16K2Work;
+pub type BondHaltQueuePideDiagnostics = W16K2Diagnostics;
+pub type BondHaltQueuePidePolicy = W16K2Policy;
+pub type BondHaltQueuePideEvaluation<T> = W16K2Evaluation<T>;
+pub type BondHaltQueuePideTangentRequest<'a> = W16K2TangentRequest<'a>;
+pub type BondHaltQueuePideSensitivity = W16K2Sensitivity;
+pub type BondHaltQueuePideReport = W16K2Report;
+pub type BondHaltQueuePideDistribution<T> = W16K2Distribution<T>;
+
+pub use self::evaluate_w16_k2 as evaluate_bond_halt_queue_pide;
+pub use self::evaluate_w16_k2_second_order as evaluate_bond_halt_queue_second_order;
+pub use self::forward_w16_k2 as forward_bond_halt_queue;
+pub use self::prepare_w16_k2 as prepare_bond_halt_queue_pide;
+pub use self::price_w16_k2_with_tangents as price_bond_halt_queue_with_tangents;

@@ -1728,3 +1728,56 @@ pub fn verify_spc2022_deviation_v17(
         max_unilateral_deviation_fen: Some(max.unwrap_or_else(zero)),
     })
 }
+
+/// Computes the SPC 2022 judicial interpretation Article 26 post-disclosure
+/// turnover-based benchmark price (`10`..=`30` trading days) in fen.
+pub fn compute_spc2022_benchmark_price(
+    calendar: &ChinaExchangeCalendar,
+    statement: &Spc2022FalseStatementV17,
+    market: &[Spc2022MarketRowV17],
+) -> Result<ExactRatio, CbPricingError> {
+    validate_statement(calendar, statement)?;
+    validate_market(calendar, market)?;
+    let cutoff = effective_cutoff_v17(calendar, statement)?;
+    benchmark_price_v17(calendar, &cutoff, market)
+}
+
+pub type Spc2022StatementKind = Spc2022StatementKindV17;
+pub type Spc2022TradeSide = Spc2022TradeSideV17;
+pub type Spc2022ExclusionFlag = Spc2022ExclusionFlagV17;
+pub type Spc2022LiabilityRole = Spc2022LiabilityRoleV17;
+pub type Spc2022ClaimOrigin = Spc2022ClaimOriginV17;
+pub type Spc2022ClaimRank = Spc2022ClaimRankV17;
+pub type Spc2022Action = Spc2022ActionV17;
+pub type Spc2022FalseStatement = Spc2022FalseStatementV17;
+pub type Spc2022MarketRow = Spc2022MarketRowV17;
+pub type Spc2022Trade = Spc2022TradeV17;
+pub type Spc2022Conversion = Spc2022ConversionV17;
+pub type Spc2022CausationFinding = Spc2022CausationFindingV17;
+pub type Spc2022ProvedDeductions = Spc2022ProvedDeductionsV17;
+pub type Spc2022Loss = Spc2022LossV17;
+pub type Spc2022LiabilityParty = Spc2022LiabilityPartyV17;
+pub type Spc2022LiabilityAllocation = Spc2022LiabilityAllocationV17;
+pub type Spc2022Advance = Spc2022AdvanceV17;
+pub type Spc2022SpecialRepresentative = Spc2022SpecialRepresentativeV17;
+pub type Spc2022Claim = Spc2022ClaimV17;
+pub type Spc2022WaterfallPool = Spc2022WaterfallPoolV17;
+pub type Spc2022Stage = Spc2022StageV17;
+pub type Spc2022Choice = Spc2022ChoiceV17;
+pub type Spc2022Node = Spc2022NodeV17;
+pub type Spc2022Config = Spc2022ConfigV17;
+pub type Spc2022State = Spc2022StateV17;
+pub type Spc2022Transition = Spc2022TransitionV17;
+pub type Spc2022DeviationReport = Spc2022DeviationReportV17;
+
+pub use self::advance_spc2022_v17 as advance_spc2022_misrep;
+pub use self::allocate_spc2022_liability_v17 as allocate_spc2022_liability;
+pub use self::compute_spc2022_loss_v17 as assess_investor_misrep_claim;
+pub use self::compute_spc2022_loss_v17 as compute_spc2022_loss;
+pub use self::initialize_spc2022_v17 as initialize_spc2022;
+pub use self::offer_spc2022_advance_compensation_v17 as offer_spc2022_advance_compensation;
+pub use self::register_spc2022_special_representative_v17 as register_spc2022_special_representative;
+pub use self::solve_spc2022_game_v17 as solve_spc2022_misrep_game;
+pub use self::validate_spc2022_config_v17 as validate_spc2022_config;
+pub use self::validate_spc2022_state_v17 as validate_spc2022_state;
+pub use self::verify_spc2022_deviation_v17 as verify_spc2022_misrep_deviation;

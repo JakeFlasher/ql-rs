@@ -16,11 +16,63 @@ fn pdf0(x: f64) -> f64 {
     (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
 }
 
+#[inline(always)]
+pub(crate) fn frexp_bits(x: f64) -> (f64, i32) {
+    let mut bits = x.to_bits();
+    let mut ee = ((bits >> 52) & 0x7ff) as i32;
+    if ee == 0 {
+        if x == 0.0 {
+            return (x, 0);
+        }
+        bits = (x * f64::from_bits(0x4350_0000_0000_0000)).to_bits();
+        ee = ((bits >> 52) & 0x7ff) as i32 - 54;
+    } else if ee == 0x7ff {
+        return (x, 0);
+    }
+    let m = f64::from_bits((bits & 0x800f_ffff_ffff_ffff) | 0x3fe0_0000_0000_0000);
+    (m, ee - 1022)
+}
+
+#[inline(always)]
+pub(crate) fn scalbn_bits(mut x: f64, mut n: i32) -> f64 {
+    const EXP_MAX: i32 = 1023;
+    const EXP_MIN: i32 = -1022;
+    const F_EXP_MAX: f64 = f64::from_bits(0x7fe0_0000_0000_0000);
+    const F_SUBNORM_SCALE: f64 = f64::from_bits(0x0360_0000_0000_0000);
+    const SUBNORM_ADD: i32 = 969;
+
+    if n > EXP_MAX {
+        x *= F_EXP_MAX;
+        n -= EXP_MAX;
+        if n > EXP_MAX {
+            x *= F_EXP_MAX;
+            n -= EXP_MAX;
+            if n > EXP_MAX {
+                n = EXP_MAX;
+            }
+        }
+    } else if n < EXP_MIN {
+        x *= F_SUBNORM_SCALE;
+        n += SUBNORM_ADD;
+        if n < EXP_MIN {
+            x *= F_SUBNORM_SCALE;
+            n += SUBNORM_ADD;
+            if n < EXP_MIN {
+                n = EXP_MIN;
+            }
+        }
+    }
+    x * f64::from_bits(((1023 + n) as u64) << 52)
+}
+
 // Sum quotient-recurrence products in separate binary scales. In particular,
 // neither 1/b nor a derivative times the primal quotient need be representable.
+#[inline]
 fn quotient_lane<const M: usize>(terms: [(f64, f64); M], b: f64) -> f64 {
     let mut single = None;
-    for &(x, y) in &terms {
+    let mut idx = 0;
+    while idx < M {
+        let (x, y) = terms[idx];
         if x != 0.0 && y != 0.0 {
             if single.is_some() {
                 single = None;
@@ -28,6 +80,7 @@ fn quotient_lane<const M: usize>(terms: [(f64, f64); M], b: f64) -> f64 {
             }
             single = Some((x, y));
         }
+        idx += 1;
     }
     if let Some((x, y)) = single {
         let divided = x / b;
@@ -40,37 +93,58 @@ fn quotient_lane<const M: usize>(terms: [(f64, f64); M], b: f64) -> f64 {
             return candidate;
         }
     }
-    let mut products = [(0.0, 0); M];
-    for (out, (x, y)) in products.iter_mut().zip(terms) {
-        if x == 0.0 || y == 0.0 {
-            continue;
+    let mut products = [(0.0, 0_i32); M];
+    let mut k = 0;
+    while k < M {
+        let (x, y) = terms[k];
+        if x != 0.0 && y != 0.0 {
+            if !x.is_finite() || !y.is_finite() {
+                let mut s = 0.0;
+                for &(tx, ty) in &terms {
+                    s += tx * ty;
+                }
+                return s / b;
+            }
+            let (mx, ex) = frexp_bits(x);
+            let (my, ey) = frexp_bits(y);
+            products[k] = (mx * my, ex.wrapping_add(ey));
         }
-        if !x.is_finite() || !y.is_finite() {
-            return terms.iter().map(|(x, y)| x * y).sum::<f64>() / b;
-        }
-        let (mx, ex) = libm::frexp(x);
-        let (my, ey) = libm::frexp(y);
-        *out = (mx * my, ex + ey);
+        k += 1;
     }
     // Cancel large terms before adding smaller ones; renormalize after each sum.
-    products.sort_by_key(|&(_, e)| core::cmp::Reverse(e));
-    let (mut sum, mut exponent) = (0.0, 0);
-    for (m, e) in products {
-        if m == 0.0 {
-            continue;
+    let mut i = 1;
+    while i < M {
+        let cur = products[i];
+        let mut j = i;
+        while j > 0 && j < M && products[j - 1].1 < cur.1 {
+            products[j] = products[j - 1];
+            j -= 1;
         }
-        if sum == 0.0 {
-            (sum, exponent) = (m, e);
-        } else {
-            let common = exponent.max(e);
-            sum = libm::scalbn(sum, exponent - common) + libm::scalbn(m, e - common);
-            let (mantissa, shift) = libm::frexp(sum);
-            (sum, exponent) = (mantissa, common + shift);
+        if j < M {
+            products[j] = cur;
         }
+        i += 1;
     }
-    let (mb, eb) = libm::frexp(b);
-    // scalbn uses staged powers of two, including for subnormal denominators.
-    libm::scalbn(sum / mb, exponent - eb)
+    let (mut sum, mut exponent) = (0.0, 0_i32);
+    let mut p = 0;
+    while p < M {
+        let (m, e) = products[p];
+        if m != 0.0 {
+            if sum == 0.0 {
+                (sum, exponent) = (m, e);
+            } else {
+                let common = exponent.max(e);
+                sum = scalbn_bits(sum, exponent.wrapping_sub(common))
+                    + scalbn_bits(m, e.wrapping_sub(common));
+                let (mantissa, shift) = frexp_bits(sum);
+                (sum, exponent) = (mantissa, common.wrapping_add(shift));
+            }
+        }
+        p += 1;
+    }
+    let (mb, eb) = frexp_bits(b);
+    // scalbn_bits uses staged powers of two, including for subnormal denominators.
+    scalbn_bits(sum / mb, exponent.wrapping_sub(eb))
 }
 
 const DIVISION_LOWER_BITS: u64 = 0x37f0_0000_0000_0000;
@@ -144,6 +218,14 @@ fn dual2_division_in_fast_box<const N: usize>(a: &Dual2<N>, b: &Dual2<N>) -> boo
 
 #[inline(always)]
 fn dual_scalar_division_in_fast_box<const N: usize>(a: &Dual<N>, b: f64) -> bool {
+    if N == 4 {
+        return denominator_in_division_box(b)
+            & lane_in_division_box(a.val)
+            & lane_in_division_box(a.d[0])
+            & lane_in_division_box(a.d[1])
+            & lane_in_division_box(a.d[2])
+            & lane_in_division_box(a.d[3]);
+    }
     let mut valid = denominator_in_division_box(b) & lane_in_division_box(a.val);
     for &lane in &a.d {
         valid &= lane_in_division_box(lane);
@@ -189,8 +271,7 @@ fn quotient_primal_val(a: f64, b: f64) -> f64 {
 // Split exp into a coefficient with an independent binary exponent before
 // multiplying seeds. Extreme finite x outside this range cannot be rescued
 // by even two finite binary64 lanes.
-#[cold]
-#[inline(never)]
+#[inline]
 fn exp_coefficient(x: f64) -> ScaledJetCoeff {
     if !x.is_finite() || x.abs() > 4096.0 {
         return ScaledJetCoeff::from_f64(x.exp());
@@ -201,12 +282,31 @@ fn exp_coefficient(x: f64) -> ScaledJetCoeff {
     ScaledJetCoeff::from_f64(r.exp()).scale_exp2(i64::from(k))
 }
 
+#[inline]
+fn expm1_wide_lane(val: f64, seed: f64) -> f64 {
+    let coeff = exp_coefficient(val);
+    if seed == 0.0 || coeff.is_zero() {
+        return 0.0;
+    }
+    let c = coeff.hi + coeff.lo;
+    if !seed.is_finite() || !c.is_finite() {
+        return c * seed;
+    }
+    let (ms, es) = frexp_bits(seed);
+    let shift = (coeff.exp2 + i64::from(es)).clamp(-4096, 4096) as i32;
+    scalbn_bits(c * ms, shift)
+}
+
 #[cold]
 #[inline(never)]
-fn expm1_wide_lane(val: f64, seed: f64) -> f64 {
-    let mut sum = WideVal::default();
-    sum.add_coeff_mul_f64(exp_coefficient(val), seed);
-    sum.to_f64()
+fn dual_exp_wide<const N: usize>(val: f64, primal: f64, seeds: [f64; N]) -> Dual<N> {
+    let mut d = [0.0; N];
+    let mut i = 0;
+    while i < N {
+        d[i] = expm1_wide_lane(val, seeds[i]);
+        i += 1;
+    }
+    Dual { val: primal, d }
 }
 
 #[cold]
@@ -684,25 +784,14 @@ impl<const N: usize> Real for Dual<N> {
         if g.is_normal() || !self.val.is_finite() {
             return self.unary(g, g);
         }
-        let mut d = [0.0; N];
-        for (out, &seed) in d.iter_mut().zip(self.d.iter()) {
-            *out = expm1_wide_lane(self.val, seed);
-        }
-        Self { val: g, d }
+        dual_exp_wide(self.val, g, self.d)
     }
     #[inline(always)]
     fn exp_m1(self) -> Self {
         if self.val.abs() <= 500.0 && dual_lanes_in_division_box(&self.d) {
             return self.unary(self.val.exp_m1(), self.val.exp());
         }
-        let mut d = [0.0; N];
-        for (out, &seed) in d.iter_mut().zip(self.d.iter()) {
-            *out = expm1_wide_lane(self.val, seed);
-        }
-        Self {
-            val: self.val.exp_m1(),
-            d,
-        }
+        dual_exp_wide(self.val, self.val.exp_m1(), self.d)
     }
     #[inline(always)]
     fn ln_1p(self) -> Self {
@@ -795,6 +884,50 @@ impl<const N: usize> Real for Dual<N> {
         }
         if self.val == 0.0 {
             return self.powf(p.val);
+        }
+        if self.val > 0.0 && self.val.is_finite() && p.val.is_finite() {
+            let x = self.val;
+            let q = p.val;
+            let g = if q == 1.0 {
+                x
+            } else if q == 0.0 {
+                1.0
+            } else {
+                x.powf(q)
+            };
+            let x_qm1 = if q == 1.0 {
+                1.0
+            } else if x >= f64::MIN_POSITIVE && g.is_finite() && g >= f64::MIN_POSITIVE {
+                g / x
+            } else {
+                x.powf(q - 1.0)
+            };
+            let fx = if q == 0.0 {
+                0.0
+            } else if q == 1.0 {
+                1.0
+            } else {
+                q * x_qm1
+            };
+            let ln_x = x.ln();
+            let fp = if g == 0.0 { 0.0 } else { g * ln_x };
+            let mut d = [0.0; N];
+            if fx.is_finite() && fp.is_finite() {
+                for i in 0..N {
+                    d[i] = (fx * self.d[i] + fp * p.d[i]) + 0.0;
+                }
+            } else {
+                for i in 0..N {
+                    let tx = if self.d[i] == 0.0 {
+                        0.0
+                    } else {
+                        fx * self.d[i]
+                    };
+                    let tp = if p.d[i] == 0.0 { 0.0 } else { fp * p.d[i] };
+                    d[i] = tx + tp;
+                }
+            }
+            return Self { val: g, d };
         }
         let g = self.val.powf(p.val);
         let ln_x = self.val.ln();
@@ -1506,7 +1639,7 @@ impl<const N: usize> Real for Dual2<N> {
                     {
                         first - second
                     } else {
-                        let (m, e) = libm::frexp(u);
+                        let (m, e) = frexp_bits(u);
                         let mut acc = WideVal::default();
                         acc.add_coeff_mul_f64(
                             ScaledJetCoeff::from_f64(1.0 / m).scale_exp2(-i64::from(e)),
@@ -1950,5 +2083,173 @@ mod tests {
             assert_eq!(constant.d1, [0.0; 2]);
             assert_eq!(constant.d2, [[0.0; 2]; 2]);
         }
+    }
+
+    #[test]
+    fn frexp_bits_and_scalbn_bits_match_libm_bit_for_bit() {
+        let mut samples = vec![
+            0.0_f64,
+            -0.0,
+            f64::from_bits(1),
+            f64::from_bits(2),
+            f64::from_bits(3),
+            f64::from_bits(0x0008_0000_0000_0001),
+            f64::from_bits(0x000f_ffff_ffff_ffff),
+            f64::MIN_POSITIVE,
+            f64::MIN_POSITIVE.next_up(),
+            f64::from_bits(0x3cb8_0000_0000_0001),
+            f64::from_bits(0x3ca0_0000_0000_0001),
+            1e-320,
+            1e-310,
+            1e-300,
+            0.5,
+            1.0,
+            std::f64::consts::PI,
+            1e300,
+            f64::MAX.next_down(),
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            -f64::NAN,
+        ];
+        let negs: Vec<f64> = samples.iter().map(|&x| -x).collect();
+        samples.extend(negs);
+
+        let mut shifts = vec![
+            i32::MIN,
+            i32::MIN + 1,
+            -5000,
+            -2960,
+            -2099,
+            -2098,
+            -2097,
+            -1991,
+            -1076,
+            -1075,
+            -1074,
+            -1073,
+            -1023,
+            -1022,
+            -1021,
+            -969,
+            -54,
+            -53,
+            -52,
+            -1,
+            0,
+            1,
+            52,
+            53,
+            54,
+            969,
+            1022,
+            1023,
+            1024,
+            2046,
+            2047,
+            2097,
+            2098,
+            5000,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        shifts.extend(-128..=128);
+
+        for &x in &samples {
+            let (m_got, e_got) = frexp_bits(x);
+            let (m_exp, e_exp) = libm::frexp(x);
+            assert_eq!(e_got, e_exp, "frexp exp mismatch for {x:e}");
+            if m_exp.is_nan() {
+                assert!(m_got.is_nan(), "frexp NaN mismatch for {x:e}");
+            } else {
+                assert_eq!(
+                    m_got.to_bits(),
+                    m_exp.to_bits(),
+                    "frexp mantissa mismatch for {x:e}"
+                );
+            }
+            for &n in &shifts {
+                let got = scalbn_bits(x, n);
+                let exp = libm::scalbn(x, n);
+                if exp.is_nan() {
+                    assert!(got.is_nan(), "scalbn NaN mismatch for x={x:e}, n={n}");
+                } else {
+                    assert_eq!(
+                        got.to_bits(),
+                        exp.to_bits(),
+                        "scalbn mismatch for x={x:e} ({:#018x}), n={n}: got={got:e} ({:#018x}), exp={exp:e} ({:#018x})",
+                        x.to_bits(),
+                        got.to_bits(),
+                        exp.to_bits(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expm1_wide_lane_and_dual_pow_edge_cases() {
+        for val in [
+            -1e150_f64,
+            -800.0,
+            -720.0,
+            -512.0,
+            0.0,
+            -0.0,
+            0.25,
+            720.0,
+            5000.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            for seed in [
+                0.0_f64,
+                -0.0,
+                f64::from_bits(1),
+                -f64::from_bits(1),
+                1e-310,
+                -1e-310,
+                1.0,
+                -1.0,
+                1e200,
+                -1e200,
+                1e300,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NAN,
+            ] {
+                let got = expm1_wide_lane(val, seed);
+                let mut wide = WideVal::default();
+                wide.add_coeff_mul_f64(exp_coefficient(val), seed);
+                let exp = wide.to_f64();
+                if exp.is_nan() {
+                    assert!(got.is_nan(), "val={val:e}, seed={seed:e}");
+                } else {
+                    assert_eq!(
+                        got.to_bits(),
+                        exp.to_bits(),
+                        "val={val:e}, seed={seed:e}: got={got:e}, exp={exp:e}"
+                    );
+                }
+            }
+        }
+
+        // Subnormal x with variable exponent q = 1.0 avoids 1/x = inf and subnormal/subnormal.
+        let x_sub = Dual::<2>::variable(1e-310, 0);
+        let p_one = Dual::<2>::variable(1.0, 1);
+        let z = x_sub.pow(p_one);
+        assert_eq!(z.val.to_bits(), 1e-310_f64.to_bits());
+        assert_eq!(z.d[0], 1.0);
+        assert!((z.d[1] - 1e-310 * 1e-310_f64.ln()).abs() <= 1e-322);
+
+        // Underflowing primal g = (1e-200)^2 = 0.0 retains exact finite fx = 2e-200.
+        let x_tiny = Dual::<2>::variable(1e-200, 0);
+        let p_two = Dual::<2>::variable(2.0, 1);
+        let z2 = x_tiny.pow(p_two);
+        assert_eq!(z2.val, 0.0);
+        assert!((z2.d[0] / 2e-200 - 1.0).abs() <= 2e-15);
+        assert_eq!(z2.d[1].to_bits(), 0.0_f64.to_bits());
     }
 }

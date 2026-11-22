@@ -1956,3 +1956,29 @@ pub fn advance_w15_k3a_with_context_v16(
     validate_k3a_context(c, &next, &x, &node.at)?;
     Ok((next, x))
 }
+
+pub type BuybackCapitalReductionPurpose = W15K3aPurposeV15;
+pub type BuybackCapitalReductionStrikeMove = W15K3aStrikeMoveV15;
+pub type BuybackCapitalReductionConversionSource = W15K3aConversionSourceV15;
+pub type BuybackCapitalReductionCreditorChoice = W15K3aCreditorChoiceV15;
+pub type BuybackCapitalReductionNodeKind = W15K3aNodeKindV15;
+pub type BuybackCapitalReductionActors = W15K3aActorsV15;
+pub type BuybackCapitalReductionClocks = W15K3aClocksV15;
+pub type BuybackCapitalReductionConfig = W15K3aConfigV15;
+pub type BuybackCapitalReductionGuaranteeEscrow = W15K3aGuaranteeEscrowV15;
+pub type BuybackCapitalReductionState = W15K3aStateV15;
+pub type BuybackCapitalReductionAction = W15K3aActionV15;
+pub type BuybackCapitalReductionStage = W15K3aStageV15;
+pub type BuybackCapitalReductionNode = W15K3aNodeV15;
+pub type BuybackCapitalReductionDeviationReport = W15K3aDeviationReportV15;
+pub type BuybackCapitalReductionTreasuryLotContext = W15K3aTreasuryLotContextV16;
+pub type BuybackCapitalReductionCancellationContext = W15K3aCancellationContextV16;
+pub type BuybackCapitalReductionContext = W15K3aContextV16;
+
+pub use self::advance_w15_k3a as advance_buyback_capital_reduction;
+pub use self::advance_w15_k3a_with_context_v16 as advance_buyback_capital_reduction_with_context;
+pub use self::cancellation_strike_with_context_v16 as cancellation_strike_with_context;
+pub use self::solve_w15_k3a as solve_buyback_capital_reduction_game;
+pub use self::validate_w15_k3a_config as validate_buyback_capital_reduction_config;
+pub use self::validate_w15_k3a_state as validate_buyback_capital_reduction_state;
+pub use self::verify_w15_k3a_deviation as verify_buyback_capital_reduction_deviation;

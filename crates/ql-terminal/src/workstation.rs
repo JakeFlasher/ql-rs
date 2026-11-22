@@ -609,6 +609,30 @@ impl DeskWorkstation {
         self.capital_quote_cache_key = None;
     }
 
+    pub fn try_install_convertible_capital_quote_snapshot(
+        &mut self,
+        snapshot: crate::capital_quote::CapitalQuoteSnapshot,
+    ) -> Result<(), crate::capital_quote::CapitalQuoteSnapshotError> {
+        self.try_install_convertible_capital_quote_snapshot_v15(snapshot)
+    }
+
+    pub fn install_convertible_capital_quote_snapshot(
+        &mut self,
+        snapshot: crate::capital_quote::CapitalQuoteSnapshot,
+    ) {
+        self.install_convertible_capital_quote_snapshot_v15(snapshot);
+    }
+
+    pub fn convertible_capital_quote_snapshot(
+        &self,
+    ) -> Option<&crate::capital_quote::CapitalQuoteSnapshot> {
+        self.convertible_capital_quote_snapshot_v15()
+    }
+
+    pub fn clear_convertible_capital_quote_snapshot(&mut self) {
+        self.clear_convertible_capital_quote_snapshot_v15();
+    }
+
     pub fn clear_convertible_credit_stress_snapshot(&mut self) {
         self.convertible_credit_stress_snapshot = None;
         self.convertible_capital_quote_snapshot_v15 = None;
@@ -1190,6 +1214,13 @@ impl DeskWorkstation {
             installed: None,
         }
     }
+
+    pub fn with_sa_cva_context(
+        self,
+        context: ql_portfolio::SaCvaCollateralContext,
+    ) -> SaCvaWorkstation {
+        self.with_sa_cva_context_v16(context)
+    }
 }
 impl SaCvaWorkstationV16 {
     pub fn current_context(&self) -> &ql_portfolio::SaCvaCollateralContextV16 {
@@ -1287,6 +1318,13 @@ impl DeskWorkstation {
             installed: None,
         }
     }
+
+    pub fn with_frtb_qccp_context(
+        self,
+        context: ql_portfolio::QccpClearingFrtbContext,
+    ) -> FrtbQccpWorkstation {
+        self.with_frtb_qccp_context_v17(context)
+    }
 }
 
 impl FrtbQccpWorkstationV17 {
@@ -1377,3 +1415,8 @@ impl FrtbQccpWorkstationV17 {
         text
     }
 }
+
+pub use self::{
+    FrtbQccpWorkstationV17 as FrtbQccpWorkstation, SaCvaAvailabilityV16 as SaCvaAvailability,
+    SaCvaWorkstationFrameV16 as SaCvaWorkstationFrame, SaCvaWorkstationV16 as SaCvaWorkstation,
+};

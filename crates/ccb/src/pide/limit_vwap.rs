@@ -3610,3 +3610,19 @@ pub fn price_w15_limit_vwap_with_diagnostics(
     };
     Ok((report, diagnostics))
 }
+
+pub type LimitVwapBoardBand = W15BoardBand;
+pub type LimitVwapSessionRegime = W15SessionRegime;
+pub type LimitVwapBand = W15LimitBand;
+pub type LimitVwapRounding = W15LimitRounding;
+pub type LimitVwapRegimeParams = W15RegimeParams;
+pub type LimitVwapState = W15LimitVwapState;
+pub type LimitVwapConfig = W15LimitVwapConfig;
+pub type PreparedLimitVwapPide = PreparedW15LimitVwap;
+pub type LimitVwapReport = W15LimitVwapReport;
+pub type LimitVwapSlabDiagnostics = W15LimitVwapSlabDiagnostics;
+pub type LimitVwapValue = W15LimitVwapValue;
+
+pub use self::price_w15_limit_vwap_with_diagnostics as price_limit_vwap_with_diagnostics;
+pub use self::price_w15_limit_vwap_with_tangents as price_limit_vwap_with_tangents;
+pub use self::w15_limit_vwap_prepare as prepare_limit_vwap_pide;

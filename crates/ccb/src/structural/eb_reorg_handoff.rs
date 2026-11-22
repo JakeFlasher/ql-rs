@@ -3031,3 +3031,18 @@ pub fn eb_reorg_max_deviation_fen_v14(
             Ok(Some(m))
         })
 }
+
+pub type EbReorgHandoffConfig = EbReorgHandoffConfigV14;
+pub type EbReorgHandoffState = EbReorgHandoffStateV14;
+pub type EbReorgNode = EbReorgNodeV14;
+pub type EbReorgStage = EbReorgStageV14;
+pub type EbReorgAction = EbReorgActionV14;
+pub type EbReorgHandoffTransition = EbReorgHandoffTransitionV14;
+
+pub use self::advance_eb_reorg_handoff_v14 as advance_eb_reorg_handoff;
+pub use self::eb_reorg_max_deviation_fen_v14 as eb_reorg_max_deviation_fen;
+pub use self::export_confirmed_eb_reorg_execution_v14 as export_confirmed_eb_reorg_execution;
+pub use self::import_eb_trust_handoff_v14 as import_eb_trust_handoff;
+pub use self::initialize_eb_reorg_handoff_v14 as initialize_eb_reorg_handoff;
+pub use self::solve_eb_reorg_handoff_game_v14 as solve_eb_reorg_handoff_game;
+pub use self::verify_eb_reorg_handoff_deviation_v14 as verify_eb_reorg_handoff_deviation;

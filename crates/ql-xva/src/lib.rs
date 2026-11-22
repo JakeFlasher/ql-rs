@@ -11,8 +11,10 @@ pub use sa_ccr_capital::*;
 pub mod chebyshev;
 pub mod cube;
 pub mod frtb;
+pub mod frtb_drc;
 
 pub mod frtb_sbm_qccp;
+pub use frtb_drc::*;
 #[doc(hidden)]
 pub use frtb_sbm_qccp as frtb_sbm_qccp_v17;
 pub use frtb_sbm_qccp::*;

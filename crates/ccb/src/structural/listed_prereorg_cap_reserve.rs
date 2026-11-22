@@ -3914,3 +3914,21 @@ pub fn try_export_listed_prereorg_execution_v12(
     super::reorg_execution::validate_extended(target, &out)?;
     Ok(out)
 }
+
+pub type ListedPrereorgConfig = W16K3bConfigV16;
+pub type ListedPrereorgState = W16K3bStateV16;
+pub type ListedPrereorgTransition = W16K3bTransitionV16;
+pub type ListedPrereorgDeviationReport = W16K3bDeviationReportV16;
+pub type ListedReorgNode = ListedReorgNodeV16;
+pub type ListedReorgStage = ListedReorgStageV16;
+pub type ListedReorgChoice = ListedReorgChoiceV16;
+pub type ListedReorgAction = ListedReorgActionV16;
+pub type ListedReorgSnapshot = ListedReorgSnapshotV16;
+
+pub use self::advance_listed_prereorg_v16 as advance_listed_prereorg;
+pub use self::import_listed_prereorg_handoff_v16 as import_listed_prereorg_handoff;
+pub use self::initialize_listed_prereorg_v16 as initialize_listed_prereorg;
+pub use self::solve_listed_prereorg_game_v16 as solve_listed_prereorg_game;
+pub use self::try_export_listed_prereorg_execution_v12 as try_export_listed_prereorg_execution;
+pub use self::validate_listed_prereorg_v16 as validate_listed_prereorg;
+pub use self::verify_listed_prereorg_deviation_v16 as verify_listed_prereorg_deviation;

@@ -2632,3 +2632,36 @@ pub fn max_unilateral_deviation_fen_v15(
 const _: Option<HistoryStepV11> = None;
 const _: Option<ExactGameResultV11> = None;
 const _: Option<Fen> = None;
+
+pub type SubstantiveConsolidationRegime = W15K3bRegimeV15;
+pub type SubstantiveConsolidationDomain = W15K3bDomainV15;
+pub type SubstantiveConsolidationPriority = W15K3bPriorityV15;
+pub type SubstantiveConsolidationNodeKind = W15K3bNodeKindV15;
+pub type SubstantiveConsolidationPhase = W15K3bPhaseV15;
+pub type SubstantiveConsolidationFactors = W15K3bConsolidationFactorsV15;
+pub type SubstantiveConsolidationOrder = W15K3bConsolidationOrderV15;
+pub type SubstantiveConsolidationTrustException = W15K3bTrustExceptionV15;
+pub type SubstantiveConsolidationTrustFinding = W15K3bTrustEnforcementFindingV15;
+pub type SubstantiveConsolidationTrustRegistryBinding = W15K3bTrustRegistryBindingV15;
+pub type SubstantiveConsolidationGuarantee = W15K3bGuaranteeV15;
+pub type SubstantiveConsolidationClaim = W15K3bClaimV15;
+pub type SubstantiveConsolidationTrustLot = W15K3bTrustLotV15;
+pub type SubstantiveConsolidationDetachedFruit = W15K3bDetachedFruitV15;
+pub type SubstantiveConsolidationIntercompanyProof = W15K3bIntercompanyProofV15;
+pub type SubstantiveConsolidationAction = W15K3bActionV15;
+pub type SubstantiveConsolidationStage = W15K3bStageV15;
+pub type SubstantiveConsolidationNode = W15K3bNodeV15;
+pub type SubstantiveConsolidationConfig = W15K3bConfigV15;
+pub type SubstantiveConsolidationState = W15K3bStateV15;
+pub type SubstantiveConsolidationTransition = W15K3bTransitionV15;
+pub type SubstantiveConsolidationDeviationReport = W15K3bDeviationReportV15;
+
+pub use self::advance_w15_k3b as advance_substantive_consolidation;
+pub use self::advance_w15_k3b_transition as advance_substantive_consolidation_transition;
+pub use self::allocate_w15_rank_v15 as allocate_substantive_consolidation_rank;
+pub use self::audit_w15_conservation as audit_substantive_consolidation_conservation;
+pub use self::issue_w15_consolidation_order_v15 as issue_substantive_consolidation_order;
+pub use self::max_unilateral_deviation_fen_v15 as max_unilateral_deviation_fen;
+pub use self::solve_w15_k3b_game_v15 as solve_substantive_consolidation_game;
+pub use self::validate_w15_k3b as validate_substantive_consolidation;
+pub use self::verify_w15_k3b_deviation_v15 as verify_substantive_consolidation_deviation;

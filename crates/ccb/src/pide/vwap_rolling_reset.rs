@@ -14,10 +14,10 @@ use std::ops::Range;
 // Keep limit/VWAP and bond-halt queue kernels as sibling modules re-exported
 // through `pide.rs` without widening the crate-root module manifest.
 #[path = "limit_vwap.rs"]
-mod limit_vwap;
+pub mod limit_vwap;
 pub use limit_vwap::*;
 #[path = "bond_halt_queue.rs"]
-mod bond_halt_queue;
+pub mod bond_halt_queue;
 pub use bond_halt_queue::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

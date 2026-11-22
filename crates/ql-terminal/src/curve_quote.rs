@@ -2,14 +2,16 @@
 
 use crate::scenario::ConvertibleCrossFactorStressDeskSnapshot;
 use ql_portfolio::{
-    ConvertibleCurveQuotePullbackV14, ConvertibleCurveQuoteRiskV14,
+    ConvertibleCurveQuotePullback, ConvertibleCurveQuoteRiskV14, ConvertibleCurveQuoteSpec,
     ConvertibleCurveQuoteUpfrontReportV14, ConvertibleQuoteJet,
-    PreparedConvertibleCurveQuoteUpfrontGridV14,
+    PreparedConvertibleCurveQuoteUpfrontGrid,
 };
+
+pub type CurveQuoteSnapshotError = &'static str;
 
 #[derive(Clone, Debug, PartialEq)]
 struct OwnedCurveQuoteBinding {
-    spec: ql_portfolio::ConvertibleCurveQuoteSpecV14,
+    spec: ConvertibleCurveQuoteSpec,
     quote_ids: Vec<String>,
     quote_values: Vec<f64>,
     quote_units: Vec<f64>,
@@ -34,11 +36,11 @@ pub struct ConvertibleMultiPillarQuoteDeskSnapshot {
 impl ConvertibleMultiPillarQuoteDeskSnapshot {
     pub fn try_new<const Q: usize>(
         base: ConvertibleCrossFactorStressDeskSnapshot,
-        market: &ConvertibleCurveQuotePullbackV14<Q>,
+        market: &ConvertibleCurveQuotePullback<Q>,
         risk: ConvertibleCurveQuoteRiskV14<Q>,
         proposal: Option<ConvertibleCurveQuoteUpfrontReportV14>,
-        grid: &PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q>,
-    ) -> Result<Self, &'static str> {
+        grid: &PreparedConvertibleCurveQuoteUpfrontGrid<'_, Q>,
+    ) -> Result<Self, CurveQuoteSnapshotError> {
         base.validate()?;
         if market.spec.as_of != base.snapshot.as_of
             || market.spec.currency != base.snapshot.currency

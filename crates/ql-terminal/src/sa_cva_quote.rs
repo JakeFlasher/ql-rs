@@ -200,3 +200,6 @@ impl SaCvaQuoteSnapshotV16 {
         text
     }
 }
+
+pub type SaCvaQuoteSnapshotError = &'static str;
+pub use self::{SaCvaOutputJetV16 as SaCvaOutputJet, SaCvaQuoteSnapshotV16 as SaCvaQuoteSnapshot};

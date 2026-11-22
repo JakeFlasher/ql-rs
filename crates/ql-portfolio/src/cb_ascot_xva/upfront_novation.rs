@@ -2477,3 +2477,13 @@ impl ConvertibleCurveQuoteUpfrontReportV14 {
         eq_winner(&self.winner, &other.winner)
     }
 }
+
+pub use self::{
+    ConvertibleCurveQuoteSearchErrorV14 as ConvertibleCurveQuoteSearchError,
+    ConvertibleCurveQuoteUpfrontRequestV14 as ConvertibleCurveQuoteUpfrontRequest,
+    ConvertibleUpfrontHedgeAxisV14 as ConvertibleUpfrontHedgeAxis,
+    PreparedConvertibleCurveQuoteUpfrontGridV14 as PreparedConvertibleCurveQuoteUpfrontGrid,
+    prepare_convertible_curve_quote_upfront_grid_v14 as prepare_convertible_curve_quote_upfront_grid,
+    price_upfront_hedge_unit_tapes_v14 as price_upfront_hedge_unit_tapes,
+    verify_convertible_curve_quote_upfront_enclosures_v14 as verify_convertible_curve_quote_upfront_enclosures,
+};

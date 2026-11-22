@@ -2111,3 +2111,18 @@ pub fn verify_cb_redemption_cliff_deviation_v12(
         profile,
     )
 }
+
+pub type CbCliffRegime = CbCliffRegimeV12;
+pub type CbCliffPhase = CbCliffPhaseV12;
+pub type CbCliffSchedule = CbCliffScheduleV12;
+pub type CbCliffAction = CbCliffActionV12;
+pub type CbCliffStage = CbCliffStageV12;
+pub type CbCliffNode = CbCliffNodeV12;
+pub type CbCliffState = CbCliffStateV12;
+pub type CbCliffConfig = CbCliffConfigV12;
+pub type CbCliffTransition = CbCliffTransitionV12;
+
+pub use self::advance_cb_redemption_cliff_state_v12 as advance_cb_redemption_cliff_state;
+pub use self::build_cb_redemption_cliff_schedule_v12 as build_cb_redemption_cliff_schedule;
+pub use self::solve_cb_redemption_cliff_unwind_game_v12 as solve_cb_redemption_cliff_unwind_game;
+pub use self::verify_cb_redemption_cliff_deviation_v12 as verify_cb_redemption_cliff_deviation;

@@ -2245,6 +2245,23 @@ pub fn advance_mna_cb_actions_with_context_v16(
     ))
 }
 
+pub type MnaCbConfig = MnaCbConfigV13;
+pub type MnaCbState = MnaCbStateV13;
+pub type MnaCbNode = MnaCbNodeV13;
+pub type MnaCbStage = MnaCbStageV13;
+pub type MnaCbAction = MnaCbActionV13;
+pub type MnaCbTransition = MnaCbTransitionV13;
+pub type MnaCbContext = MnaCbContextV16;
+
+pub use self::advance_mna_cb_compensation_state_v13 as advance_mna_cb_compensation_state;
+pub use self::advance_mna_cb_with_context_v16 as advance_mna_cb_with_context;
+pub use self::initialize_mna_cb_compensation_state_v13 as initialize_mna_cb_compensation_state;
+pub use self::initialize_mna_cb_context_v16 as initialize_mna_cb_context;
+pub use self::solve_mna_cb_compensation_game_v13 as solve_mna_cb_compensation_game;
+pub use self::solve_mna_cb_compensation_game_v13 as solve_mna_cb_compensation_unlocking_game;
+pub use self::verify_mna_cb_compensation_deviation_v13 as verify_mna_cb_compensation_deviation;
+pub use self::verify_mna_cb_compensation_deviation_v13 as verify_mna_cb_compensation_unlocking_deviation;
+
 #[cfg(test)]
 mod tests {
     use super::*;

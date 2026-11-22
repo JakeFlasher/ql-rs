@@ -335,10 +335,18 @@ impl CapitalQuoteSnapshotV15 {
 }
 
 impl CapitalQuoteFrameV15 {
-    pub fn validate(&self) -> Result<(), &'static str> {
+    pub fn validate(&self) -> Result<(), CapitalQuoteSnapshotError> {
         self.snapshot.validate()
     }
 }
+
+pub type CapitalQuoteSnapshotError = &'static str;
+pub use self::{
+    CapitalNettingSetSnapshotV15 as CapitalNettingSetSnapshot,
+    CapitalQuoteFrameV15 as CapitalQuoteFrame,
+    CapitalQuoteSnapshotBuildV15 as CapitalQuoteSnapshotBuild,
+    CapitalQuoteSnapshotV15 as CapitalQuoteSnapshot,
+};
 
 #[cfg(test)]
 mod tests {

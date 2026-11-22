@@ -2173,3 +2173,39 @@ pub fn evaluate_w17_k2_second_order<L: W17K2Law, const N: usize>(
     }
     Ok(rollback.value)
 }
+
+pub type PriceCageVenue = W17Venue;
+pub type AuctionPhase = W17AuctionPhase;
+pub type OrderBookQueueSide = W17QueueSide;
+pub type CageSecurityClass = W17SecurityClass;
+pub type CageOrderSide = W17OrderSide;
+pub type BenchmarkQuoteTicks = W17BenchmarkQuoteTicks;
+pub type PriceCageDerivativeReason = W17DerivativeReason;
+pub type PriceCageRule = W17PriceCageRule;
+pub type PriceCageBounds = W17PriceCage;
+pub type MarketMakerParams = W17MarketMakerParams;
+pub type MarketMakerQuoteBand<T> = W17QuoteBand<T>;
+pub type PriceCageMmState<T> = W17State<T>;
+pub type PriceCageMmCoefficients<T> = W17Coefficients<T>;
+pub type PriceCageJumpAtom<T> = W17JumpAtom<T>;
+pub type OrderQueueAtom<T> = W17QueueAtom<T>;
+pub use self::W17K2Law as PriceCageMmLaw;
+pub type PriceCageCoordinate = W17Coordinate;
+pub type PriceCageMmNumerics = W17Numerics;
+pub type PriceCageMmProblem<'a, L> = W17K2Problem<'a, L>;
+pub type PreparedPriceCageMmPide = W17Prepared;
+pub type SparseMarkovGenerator<T> = W17SparseGenerator<T>;
+pub type PriceCageMmWork = W17Work;
+pub type PriceCageMmSensitivity = W17Sensitivity;
+pub type PriceCageMmDiagnostics = W17Diagnostics;
+pub type PriceCageMmReport = W17Report;
+
+pub use self::evaluate_w17_k2_second_order as evaluate_price_cage_mm_second_order;
+pub use self::prepare_w17_k2 as prepare_price_cage_mm_pide;
+pub use self::price_w17_k2_with_tangents as price_cage_mm_with_tangents;
+pub use self::w17_k2_generator as price_cage_mm_generator;
+pub use self::w17_market_maker_quote_band as market_maker_quote_band;
+pub use self::w17_price_cage as price_cage_bounds;
+pub use self::w17_probability_step as price_cage_probability_step;
+pub use self::w17_side_price_cage as side_price_cage;
+pub use self::w17_valuation_step as price_cage_valuation_step;

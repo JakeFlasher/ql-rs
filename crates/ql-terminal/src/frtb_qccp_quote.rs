@@ -572,3 +572,12 @@ impl FrtbQccpQuoteSnapshotV17 {
         text
     }
 }
+
+pub type FrtbQccpQuoteSnapshotError = &'static str;
+pub use self::{
+    FRTB_QCCP_OUTPUT_NAMES_V17 as FRTB_QCCP_OUTPUT_NAMES,
+    FRTB_QCCP_PROOF_SCOPE_V17 as FRTB_QCCP_PROOF_SCOPE,
+    FrtbQccpAvailabilityV17 as FrtbQccpAvailability, FrtbQccpOutputJetV17 as FrtbQccpOutputJet,
+    FrtbQccpQuoteSnapshotV17 as FrtbQccpQuoteSnapshot,
+    FrtbQccpWorkstationFrameV17 as FrtbQccpWorkstationFrame,
+};

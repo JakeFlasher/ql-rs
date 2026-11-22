@@ -1027,3 +1027,13 @@ pub fn xcy_scheduled_discount_v16<T: Real>(
     }
     Ok(value)
 }
+
+pub use self::{
+    XcyCurrencyV15 as XcyCurrency, XcyCurveQuoteErrorV15 as XcyCurveQuoteError,
+    XcyCurveQuotePullbackV15 as XcyCurveQuotePullback, XcyCurveQuoteSpecV15 as XcyCurveQuoteSpec,
+    XcyScheduledCurveSpecV16 as XcyScheduledCurveSpec,
+    try_bootstrap_xcy_curve_quotes_v15 as bootstrap_xcy_curve_quotes,
+    try_bootstrap_xcy_curve_quotes_v15 as try_bootstrap_xcy_curve_quotes,
+    try_bootstrap_xcy_scheduled_curve_v16 as try_bootstrap_xcy_scheduled_curve,
+    xcy_scheduled_discount_v16 as xcy_scheduled_discount,
+};

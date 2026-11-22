@@ -2892,3 +2892,26 @@ pub fn evaluate_qccp_clearing_frtb_decision_v17<const Q: usize>(
 ) -> Result<Option<QccpClearingFrtbWinnerV17<Q>>, QccpClearingFrtbBnbErrorV17> {
     Ok(evaluate_leaf(prepared, rank)?.map(|b| into_winner(*b)))
 }
+
+pub use self::{
+    PreparedQccpClearingFrtbBnbV17 as PreparedQccpClearingFrtbBnb,
+    QccpClearingFrtbAxesV17 as QccpClearingFrtbAxes,
+    QccpClearingFrtbBnbErrorV17 as QccpClearingFrtbBnbError,
+    QccpClearingFrtbBnbReportV17 as QccpClearingFrtbBnbReport,
+    QccpClearingFrtbBnbSpecV17 as QccpClearingFrtbBnbSpec,
+    QccpClearingFrtbBookV17 as QccpClearingFrtbBook,
+    QccpClearingFrtbBoundV17 as QccpClearingFrtbBound,
+    QccpClearingFrtbCapStatusV17 as QccpClearingFrtbCapStatus,
+    QccpClearingFrtbContextV17 as QccpClearingFrtbContext,
+    QccpClearingFrtbDecisionV17 as QccpClearingFrtbDecision,
+    QccpClearingFrtbParityV17 as QccpClearingFrtbParity,
+    QccpClearingFrtbRouteV17 as QccpClearingFrtbRoute,
+    QccpClearingFrtbSearchStatusV17 as QccpClearingFrtbSearchStatus,
+    QccpClearingFrtbWinnerV17 as QccpClearingFrtbWinner,
+    QccpClearingQuoteCoordinateV17 as QccpClearingQuoteCoordinate,
+    compare_qccp_clearing_frtb_reports_v17 as compare_qccp_clearing_frtb_reports,
+    evaluate_qccp_clearing_frtb_decision_v17 as evaluate_qccp_clearing_frtb_decision,
+    prepare_qccp_clearing_frtb_bnb_v17 as prepare_qccp_clearing_frtb_bnb,
+    solve_qccp_clearing_frtb_bnb_v17 as solve_qccp_clearing_frtb_bnb,
+    solve_qccp_clearing_frtb_exhaustive_v17 as solve_qccp_clearing_frtb_exhaustive,
+};

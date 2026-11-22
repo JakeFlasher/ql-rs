@@ -1579,3 +1579,34 @@ pub fn verify_w17_k3a_deviation_v17(
         max_unilateral_deviation_fen: max,
     })
 }
+
+pub use self::BondGuaranteeIdV17 as BondGuaranteeId;
+pub use self::BondMeetingIdV17 as BondMeetingId;
+pub use self::BondSeriesIdV17 as BondSeriesId;
+pub type BondholderMeetingResolutionKind = W17K3aResolutionKindV17;
+pub type BondholderMeetingThresholdBase = W17K3aThresholdBaseV17;
+pub type BondholderMeetingNodeKind = W17K3aNodeKindV17;
+pub type BondholderMeetingClaimPriority = W17K3aClaimPriorityV17;
+pub type BondholderMeetingAction = W17K3aActionV17;
+pub type BondholderMeetingBondLot = W17K3aBondLotV17;
+pub type BondholderMeetingTerms = W17K3aTermsV17;
+pub type BondholderMeetingSpec = W17K3aMeetingV17;
+pub type BondholderMeetingGuarantee = W17K3aGuaranteeV17;
+pub type BondholderMeetingDefaultFact = W17K3aDefaultFactV17;
+pub type BondholderMeetingClaim = W17K3aClaimV17;
+pub type BondholderMeetingBallot = W17K3aBallotV17;
+pub type BondholderMeetingResolutionResult = W17K3aResolutionResultV17;
+pub type BondholderMeetingStage = W17K3aStageV17;
+pub type BondholderMeetingChoice = W17K3aChoiceV17;
+pub type BondholderMeetingNode = W17K3aNodeV17;
+pub type BondholderMeetingCsrc180Config = W17K3aConfigV17;
+pub type BondholderMeetingCsrc180State = W17K3aStateV17;
+pub type BondholderMeetingCsrc180Transition = W17K3aTransitionV17;
+pub type BondholderMeetingCsrc180DeviationReport = W17K3aDeviationReportV17;
+
+pub use self::advance_w17_k3a_v17 as advance_bondholder_meeting_csrc180;
+pub use self::initialize_w17_k3a_v17 as initialize_bondholder_meeting_csrc180;
+pub use self::solve_w17_k3a_game_v17 as solve_bondholder_meeting_csrc180_game;
+pub use self::validate_w17_k3a_config_v17 as validate_bondholder_meeting_csrc180_config;
+pub use self::validate_w17_k3a_state_v17 as validate_bondholder_meeting_csrc180_state;
+pub use self::verify_w17_k3a_deviation_v17 as verify_bondholder_meeting_csrc180_deviation;

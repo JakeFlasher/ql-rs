@@ -6,9 +6,13 @@
 
 pub use crate::TabId;
 pub use crate::capital_quote::*;
+pub use crate::curve_quote::*;
 pub use crate::frtb_qccp_quote::*;
 #[doc(no_inline)]
 pub use crate::sa_cva_quote::*;
+pub use crate::workstation::{
+    FrtbQccpWorkstation, SaCvaAvailability, SaCvaWorkstation, SaCvaWorkstationFrame,
+};
 #[doc(no_inline)]
 pub use ql_ad::*;
 #[doc(no_inline)]

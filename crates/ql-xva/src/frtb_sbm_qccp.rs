@@ -1282,3 +1282,30 @@ pub fn try_compute_frtb_sbm_qccp_v17<T: Real>(
         total_capital: total,
     })
 }
+
+pub type FrtbSbmScenario = FrtbSbmScenarioV17;
+pub type FrtbSbmRiskClass = FrtbSbmRiskClassV17;
+pub type FrtbSbmRiskType = FrtbSbmRiskTypeV17;
+pub type FrtbSbmRegulatoryProfile = FrtbSbmRegulatoryProfileV17;
+pub type QccpRegulatoryProfile = QccpRegulatoryProfileV17;
+pub type FrtbSbmInterBucketCorrelation<T = f64> = FrtbSbmInterBucketCorrelationV17<T>;
+pub type FrtbSbmBucket<T = f64> = FrtbSbmBucketV17<T>;
+pub type FrtbSbmSpec<T = f64> = FrtbSbmSpecV17<T>;
+pub type FrtbSbmKinkKind = FrtbSbmKinkKindV17;
+pub type FrtbSbmKink = FrtbSbmKinkV17;
+pub type FrtbSbmScenarioCharge<T = f64> = FrtbSbmScenarioChargeV17<T>;
+pub type FrtbRraoReport<T = f64> = FrtbRraoReportV17<T>;
+pub type FrtbSbmReport<T = f64> = FrtbSbmReportV17<T>;
+pub type QccpSubAccountIdentity = QccpSubAccountIdentityV17;
+pub type QccpClientProtection = QccpClientProtectionV17;
+pub type QccpAccountEad<T = f64> = QccpAccountEadV17<T>;
+pub type QccpDefaultFund<T = f64> = QccpDefaultFundV17<T>;
+pub type QccpSpec<T = f64> = QccpSpecV17<T>;
+pub type QccpMemberCharge<T = f64> = QccpMemberChargeV17<T>;
+pub type QccpReport<T = f64> = QccpReportV17<T>;
+pub type FrtbSbmQccpError = FrtbSbmQccpErrorV17;
+pub type FrtbSbmQccpReport<T = f64> = FrtbSbmQccpReportV17<T>;
+
+pub use self::try_compute_frtb_sbm_qccp_v17 as try_compute_frtb_sbm_qccp;
+pub use self::try_compute_frtb_sbm_v17 as try_compute_frtb_sbm;
+pub use self::try_compute_qccp_v17 as try_compute_qccp;

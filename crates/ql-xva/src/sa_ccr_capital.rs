@@ -1015,6 +1015,21 @@ pub fn try_evaluate_sa_ccr_capital_v15<T: Real>(
     })
 }
 
+pub type RegulatoryProfile = RegulatoryProfileV15;
+pub type SaCcrCapitalAssetClass = SaCcrAssetClassV15;
+pub type SaCcrOptionKind = SaCcrOptionKindV15;
+pub type SaCcrCapitalTrade<T = f64> = SaCcrTradeV15<T>;
+pub type SaCcrMarginAgreement<T = f64> = SaCcrMarginAgreementV15<T>;
+pub type SaCcrNettingSetSpec<T = f64> = SaCcrNettingSetSpecV15<T>;
+pub type SaCcrCapitalCaps = SaCcrCapitalCapsV15;
+pub type SaCcrCapitalSpec<T = f64> = SaCcrCapitalV15Spec<T>;
+pub type SaCcrCapStatus = SaCcrCapStatusV15;
+pub type SaCcrNettingSetReport<T = f64> = SaCcrNettingSetReportV15<T>;
+pub type SaCcrCapitalReport<T = f64> = SaCcrCapitalV15Report<T>;
+pub type SaCcrCapitalError = SaCcrCapitalV15Error;
+
+pub use self::try_evaluate_sa_ccr_capital_v15 as try_evaluate_sa_ccr_capital;
+
 #[cfg(test)]
 mod tests {
     use super::{RegulatoryProfileV15, SaCcrAssetClassV15};

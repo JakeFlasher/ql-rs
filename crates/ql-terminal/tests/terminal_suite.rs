@@ -2621,4 +2621,65 @@ mod frtb_qccp_v17_regressions {
         let recovered = stress_ws.into_inner();
         assert_eq!(recovered.scenario, ScenarioKind::EquityCrashMinus15Pct);
     }
+
+    #[test]
+    fn version_free_terminal_and_prelude_aliases_work_end_to_end() {
+        use ql_terminal::prelude::{
+            CapitalQuoteSnapshot as PreludeCapitalQuoteSnapshot,
+            CapitalQuoteSnapshotError as PreludeCapitalQuoteSnapshotError,
+            FRTB_QCCP_OUTPUT_NAMES as PRELUDE_FRTB_QCCP_OUTPUT_NAMES,
+            FrtbQccpQuoteSnapshot as PreludeFrtbQccpQuoteSnapshot,
+            FrtbQccpQuoteSnapshotError as PreludeFrtbQccpQuoteSnapshotError,
+            FrtbQccpWorkstation as PreludeFrtbQccpWorkstation,
+            SaCvaQuoteSnapshot as PreludeSaCvaQuoteSnapshot,
+            SaCvaQuoteSnapshotError as PreludeSaCvaQuoteSnapshotError,
+            SaCvaWorkstation as PreludeSaCvaWorkstation,
+        };
+        use ql_terminal::{
+            CapitalQuoteSnapshot, CapitalQuoteSnapshotError, FRTB_QCCP_OUTPUT_NAMES,
+            FrtbQccpQuoteSnapshot, FrtbQccpQuoteSnapshotError, FrtbQccpWorkstation,
+            SaCvaQuoteSnapshot, SaCvaQuoteSnapshotError, SaCvaWorkstation,
+        };
+
+        assert_eq!(FRTB_QCCP_OUTPUT_NAMES, FRTB_QCCP_OUTPUT_NAMES_V17);
+        assert_eq!(PRELUDE_FRTB_QCCP_OUTPUT_NAMES, FRTB_QCCP_OUTPUT_NAMES);
+        let _: CapitalQuoteSnapshotError = "sample error";
+        let _: PreludeCapitalQuoteSnapshotError = "sample error";
+        let _: SaCvaQuoteSnapshotError = "sample error";
+        let _: PreludeSaCvaQuoteSnapshotError = "sample error";
+        let _: FrtbQccpQuoteSnapshotError = "sample error";
+        let _: PreludeFrtbQccpQuoteSnapshotError = "sample error";
+        assert_eq!(
+            core::mem::size_of::<CapitalQuoteSnapshot>(),
+            core::mem::size_of::<PreludeCapitalQuoteSnapshot>()
+        );
+        assert_eq!(
+            core::mem::size_of::<SaCvaQuoteSnapshot>(),
+            core::mem::size_of::<PreludeSaCvaQuoteSnapshot>()
+        );
+        assert_eq!(
+            core::mem::size_of::<SaCvaWorkstation>(),
+            core::mem::size_of::<PreludeSaCvaWorkstation>()
+        );
+
+        let desk = DeskWorkstation::new();
+        let spec = build_spec(&desk, vec![QccpClearingFrtbRoute::Qccp]);
+        let prepared = prepare_qccp_clearing_frtb_bnb(&spec).unwrap();
+        let report = solve_qccp_clearing_frtb_bnb(&prepared, usize::MAX).unwrap();
+        let snap: PreludeFrtbQccpQuoteSnapshot = FrtbQccpQuoteSnapshot::from_report(
+            &prepared,
+            &report,
+            desk.base_market.clone(),
+            desk.scenario,
+            FRTB_SBM_QCCP_VERSION_V17,
+        )
+        .unwrap();
+        let mut ws: PreludeFrtbQccpWorkstation = desk.with_frtb_qccp_context(spec.context.clone());
+        ws.install(snap).unwrap();
+        assert_eq!(
+            ws.snapshot().unwrap().outputs().len(),
+            FRTB_QCCP_OUTPUT_NAMES.len()
+        );
+        let _: FrtbQccpWorkstation = ws;
+    }
 }

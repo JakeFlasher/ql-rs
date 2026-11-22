@@ -444,3 +444,12 @@ impl CheckedBucketedVegaCurvatureImModel {
         })
     }
 }
+
+pub type BucketedVolQuoteUnit = BucketedVolQuoteUnitV14;
+pub type BucketedCurvatureConvention = BucketedCurvatureConventionV14;
+pub type BucketedVegaFactor = BucketedVegaFactorV14;
+pub type BucketedVegaCurvatureImSpec = BucketedVegaCurvatureImSpecV14;
+pub type BucketedVegaInput<T> = BucketedVegaInputV14<T>;
+pub type BucketedCurvatureRepricing<T> = BucketedCurvatureRepricingV14<T>;
+pub type BucketedVegaCurvatureImResult<T> = BucketedVegaCurvatureImResultV14<T>;
+pub type BucketedVegaCurvatureImError = BucketedVegaCurvatureImErrorV14;

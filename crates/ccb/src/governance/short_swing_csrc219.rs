@@ -3195,3 +3195,20 @@ pub fn verify_short_swing_deviation_v16(
         max_unilateral_deviation_fen,
     })
 }
+
+pub type ShortSwingCsrc219Config = W16K3aConfigV16;
+pub type ShortSwingCsrc219State = W16K3aStateV16;
+pub type ShortSwingCsrc219Transition = W16K3aTransitionV16;
+pub type ShortSwingCsrc219DeviationReport = W16K3aDeviationReportV16;
+pub type ShortSwingNode = ShortSwingNodeV16;
+pub type ShortSwingStage = ShortSwingStageV16;
+pub type ShortSwingChoice = ShortSwingChoiceV16;
+pub type ShortSwingAction = ShortSwingActionV16;
+pub type ShortSwingAssessment = ShortSwingAssessmentV16;
+
+pub use self::advance_short_swing_v16 as advance_short_swing_csrc219;
+pub use self::assess_short_swing_v16 as assess_short_swing_csrc219;
+pub use self::initialize_short_swing_v16 as initialize_short_swing_csrc219;
+pub use self::solve_short_swing_game_v16 as solve_short_swing_csrc219_game;
+pub use self::validate_short_swing_v16 as validate_short_swing_csrc219;
+pub use self::verify_short_swing_deviation_v16 as verify_short_swing_csrc219_deviation;

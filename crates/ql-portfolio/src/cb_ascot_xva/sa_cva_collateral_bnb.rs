@@ -2464,6 +2464,20 @@ pub fn evaluate_sa_cva_collateral_decision_v16<const Q: usize>(
     replay(p, d, false).map(|w| Some(*w))
 }
 
+pub use self::{
+    PreparedSaCvaCollateralGridV16 as PreparedSaCvaCollateralGrid,
+    SaCvaCollateralBnbSpecV16 as SaCvaCollateralBnbSpec,
+    SaCvaCollateralContextV16 as SaCvaCollateralContext,
+    SaCvaCollateralParityV16 as SaCvaCollateralParity,
+    SaCvaCollateralReportV16 as SaCvaCollateralReport,
+    SaCvaCollateralWinnerV16 as SaCvaCollateralWinner,
+    compare_sa_cva_collateral_reports_v16 as compare_sa_cva_collateral_reports,
+    evaluate_sa_cva_collateral_decision_v16 as evaluate_sa_cva_collateral_decision,
+    prepare_sa_cva_collateral_grid_v16 as prepare_sa_cva_collateral_grid,
+    solve_sa_cva_collateral_bnb_v16 as solve_sa_cva_collateral_bnb,
+    solve_sa_cva_collateral_exhaustive_v16 as solve_sa_cva_collateral_exhaustive,
+};
+
 #[cfg(test)]
 mod interval_tests {
     use super::*;

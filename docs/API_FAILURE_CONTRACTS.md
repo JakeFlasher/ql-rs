@@ -24,8 +24,8 @@ panic or use best-effort fallbacks by design.
 | Fixed-income/option solves | `cat_bond_z_spread_typed`, `american_implied_vol_typed` | Legacy `String` adapters preserve source compatibility. |
 | Catastrophe bond construction/valuation | `ql_fixed_income::CatBond::{try_new, try_price_analytical, try_price_mc}` (`CatBondSpec`) | `new`, `price_analytical`, and `price_mc` panic on invalid schedule/peril inputs or non-finite valuations. |
 | Rough-volatility surrogate calibration | `ql_models::try_evaluate_jacquier_chebyshev_rough_vol_surrogate` | `evaluate_jacquier_chebyshev_rough_vol_surrogate` uses a damped pseudoinverse fallback on singular smile Jacobians and panics on invalid inputs. |
-| Regulatory capital (`SA-CCR`, `SA-CVA`, `FRTB-SbM`, `QCCP`) | `ql_xva::{try_evaluate_sa_ccr_capital_v15, try_evaluate_sa_cva_v16, try_compute_frtb_sbm_v17, try_compute_qccp_v17, try_compute_frtb_sbm_qccp_v17}` | Strict-only typed error boundaries; `try_evaluate_sa_cva_v16` clears workspace diagnostics on failure. |
-| QCCP clearing & FRTB BnB preparation | `ql_portfolio::prepare_qccp_clearing_frtb_bnb_v17` | Strict-only typed validation (`QccpClearingFrtbBnbErrorV17`) of quotes, axes, capital caps, and cardinality before grid search. |
+| Regulatory capital (`SA-CCR`, `SA-CVA`, `FRTB-SbM`, `FRTB-DRC`, `QCCP`) | `ql_xva::{try_evaluate_sa_ccr_capital, try_evaluate_sa_cva, try_compute_frtb_sbm, try_compute_frtb_drc, try_compute_qccp, try_compute_frtb_sbm_qccp, try_compute_frtb_sa_complete}` | Strict-only typed error boundaries (`*_v15..*_v17` compatibility aliases retained); `try_evaluate_sa_cva` clears workspace diagnostics on failure. |
+| QCCP clearing & FRTB BnB preparation | `ql_portfolio::prepare_qccp_clearing_frtb_bnb` | Strict-only typed validation (`QccpClearingFrtbBnbError`; `prepare_qccp_clearing_frtb_bnb_v17` and `QccpClearingFrtbBnbErrorV17` compatibility aliases retained) of quotes, axes, capital caps, and cardinality before grid search. |
 | Chinese convertible bond valuation | `ccb::try_price_cb` | Strict-only typed validation (`CbPricingError`) of market alignment, immediate-conversion eligibility, and finite outputs. |
 
 ## Integration rule
