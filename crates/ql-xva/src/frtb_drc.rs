@@ -95,6 +95,18 @@ impl FrtbDrcSeniority {
             Self::Equity => 0,
         }
     }
+
+    /// Inverse seniority rank lookup (`0` = `Equity` through `3` = `CoveredBond`).
+    #[inline]
+    pub const fn from_rank(rank: u8) -> Option<Self> {
+        match rank {
+            0 => Some(Self::Equity),
+            1 => Some(Self::NonSeniorDebt),
+            2 => Some(Self::SeniorDebt),
+            3 => Some(Self::CoveredBond),
+            _ => None,
+        }
+    }
 }
 
 impl PartialOrd for FrtbDrcSeniority {
@@ -338,7 +350,11 @@ fn exact_quotient<T: Real>(num: T, den: T) -> T {
     }
 }
 
-fn effective_risk_weight(
+/// Resolves the effective non-securitization `FRTB-DRC` default risk weight from
+/// statutory `MAR22.24` base risk weights and `MAR22.26` / NFRA Order No. 4 Annex 14
+/// `0%` sovereign risk-weight exemption validation.
+#[inline]
+pub fn effective_drc_risk_weight(
     profile: FrtbDrcRegulatoryProfile,
     bucket: FrtbDrcBucket,
     quality: FrtbDrcCreditQuality,
@@ -376,6 +392,386 @@ struct ObligorAccumulator<T: Real> {
     short_by_rank: [T; 4],
 }
 
+#[inline(never)]
+fn raw_jtd_boxed<T: Real>(
+    pos: &FrtbDrcPosition<T>,
+    kinks: &mut Vec<FrtbDrcKink>,
+    nondiff: &mut bool,
+) -> Result<(bool, FrtbDrcSeniority, f64, Box<T>), FrtbDrcError> {
+    match &pos.instrument {
+        FrtbDrcInstrumentKind::CreditOrDebt {
+            is_long,
+            seniority,
+            face_notional,
+            mtm_pnl,
+        } => {
+            if !face_notional.all_lanes_finite() || !mtm_pnl.all_lanes_finite() {
+                return Err(FrtbDrcError::NonFiniteInput(format!(
+                    "position '{}' CreditOrDebt inputs",
+                    pos.position_id
+                )));
+            }
+            if *seniority == FrtbDrcSeniority::Equity {
+                return Err(FrtbDrcError::InvalidPosition(format!(
+                    "position '{}' CreditOrDebt cannot have Equity seniority",
+                    pos.position_id
+                )));
+            }
+            if face_notional.val() < 0.0 {
+                return Err(FrtbDrcError::InvalidPosition(format!(
+                    "position '{}' face_notional must be non-negative",
+                    pos.position_id
+                )));
+            }
+            if pos.maturity_years <= 0.0 {
+                return Err(FrtbDrcError::InvalidPosition(format!(
+                    "position '{}' maturity_years must be positive",
+                    pos.position_id
+                )));
+            }
+            if pos.maturity_years == 0.25 || pos.maturity_years == 1.0 {
+                *nondiff = true;
+                kinks.push(FrtbDrcKink {
+                    bucket: Some(pos.bucket),
+                    obligor_id: Some(pos.obligor_id.clone()),
+                    position_id: Some(pos.position_id.clone()),
+                    kind: FrtbDrcKinkKind::MaturityClampBoundary,
+                });
+            }
+            let w_mat = pos.maturity_years.clamp(0.25, 1.0);
+            let mut raw = Box::new(*face_notional * seniority.lgd());
+            *raw += *mtm_pnl;
+            Ok((*is_long, *seniority, w_mat, raw))
+        }
+        FrtbDrcInstrumentKind::CashEquity {
+            is_long,
+            market_value,
+            quarter_year_horizon,
+        } => {
+            if !market_value.all_lanes_finite() {
+                return Err(FrtbDrcError::NonFiniteInput(format!(
+                    "position '{}' CashEquity market_value",
+                    pos.position_id
+                )));
+            }
+            if market_value.val() < 0.0 {
+                return Err(FrtbDrcError::InvalidPosition(format!(
+                    "position '{}' CashEquity market_value must be non-negative",
+                    pos.position_id
+                )));
+            }
+            if pos.maturity_years < 0.0 {
+                return Err(FrtbDrcError::InvalidPosition(format!(
+                    "position '{}' maturity_years cannot be negative",
+                    pos.position_id
+                )));
+            }
+            let w_mat = if *quarter_year_horizon { 0.25 } else { 1.0 };
+            Ok((
+                *is_long,
+                FrtbDrcSeniority::Equity,
+                w_mat,
+                Box::new(*market_value),
+            ))
+        }
+        FrtbDrcInstrumentKind::ConvertibleBond {
+            is_long,
+            debt_seniority,
+            face_notional,
+            dirty_market_value,
+            embedded_conversion_option_value,
+        } => {
+            if !face_notional.all_lanes_finite()
+                || !dirty_market_value.all_lanes_finite()
+                || !embedded_conversion_option_value.all_lanes_finite()
+            {
+                return Err(FrtbDrcError::NonFiniteInput(format!(
+                    "position '{}' ConvertibleBond inputs",
+                    pos.position_id
+                )));
+            }
+            if *debt_seniority == FrtbDrcSeniority::Equity {
+                return Err(FrtbDrcError::InvalidPosition(format!(
+                    "position '{}' ConvertibleBond debt_seniority cannot be Equity",
+                    pos.position_id
+                )));
+            }
+            if face_notional.val() < 0.0
+                || dirty_market_value.val() < 0.0
+                || embedded_conversion_option_value.val() < 0.0
+            {
+                return Err(FrtbDrcError::InvalidPosition(format!(
+                    "position '{}' ConvertibleBond notional/market/option values must be non-negative",
+                    pos.position_id
+                )));
+            }
+            if pos.maturity_years <= 0.0 {
+                return Err(FrtbDrcError::InvalidPosition(format!(
+                    "position '{}' maturity_years must be positive",
+                    pos.position_id
+                )));
+            }
+            if pos.maturity_years == 0.25 || pos.maturity_years == 1.0 {
+                *nondiff = true;
+                kinks.push(FrtbDrcKink {
+                    bucket: Some(pos.bucket),
+                    obligor_id: Some(pos.obligor_id.clone()),
+                    position_id: Some(pos.position_id.clone()),
+                    kind: FrtbDrcKinkKind::MaturityClampBoundary,
+                });
+            }
+            let w_mat = pos.maturity_years.clamp(0.25, 1.0);
+            // MAR22.11: strip embedded equity conversion option value from dirty CB price
+            // so equity option MTM cannot distort debt Jump-to-Default.
+            let mut floor_pnl = Box::new(*dirty_market_value - *embedded_conversion_option_value);
+            *floor_pnl -= *face_notional;
+            let mut raw = Box::new(*face_notional * debt_seniority.lgd());
+            *raw += *floor_pnl;
+            Ok((*is_long, *debt_seniority, w_mat, raw))
+        }
+    }
+}
+
+#[inline(never)]
+fn accumulate_drc_position<T: Real>(
+    profile: FrtbDrcRegulatoryProfile,
+    pos: &FrtbDrcPosition<T>,
+    obligors_by_bucket: &mut BTreeMap<FrtbDrcBucket, BTreeMap<String, Box<ObligorAccumulator<T>>>>,
+    position_reports: &mut Vec<FrtbDrcPositionReport<T>>,
+    kinks: &mut Vec<FrtbDrcKink>,
+    nondiff: &mut bool,
+) -> Result<(), FrtbDrcError> {
+    let rw = effective_drc_risk_weight(
+        profile,
+        pos.bucket,
+        pos.credit_quality,
+        pos.sovereign_zero_rw_exempt,
+    )?;
+    let (is_long, seniority, w_mat, raw_jtd) = raw_jtd_boxed(pos, kinks, nondiff)?;
+    if !raw_jtd.all_lanes_finite() {
+        return Err(FrtbDrcError::Numerical(format!(
+            "non-finite raw JTD for position '{}'",
+            pos.position_id
+        )));
+    }
+
+    let clamped_mag = if raw_jtd.val() > 0.0 {
+        Box::new(*raw_jtd)
+    } else {
+        if raw_jtd.val() == 0.0 {
+            *nondiff = true;
+            kinks.push(FrtbDrcKink {
+                bucket: Some(pos.bucket),
+                obligor_id: Some(pos.obligor_id.clone()),
+                position_id: Some(pos.position_id.clone()),
+                kind: FrtbDrcKinkKind::JtdZeroFloorBoundary,
+            });
+        }
+        Box::new(T::zero())
+    };
+
+    let scaled_mag = Box::new(*clamped_mag * w_mat);
+    let (gross_jtd, maturity_scaled_jtd, scaled_long, scaled_abs_short) = if is_long {
+        (
+            Box::new(*clamped_mag),
+            Box::new(*scaled_mag),
+            scaled_mag,
+            Box::new(T::zero()),
+        )
+    } else {
+        let neg_gross = if clamped_mag.val() > 0.0 {
+            Box::new(-*clamped_mag)
+        } else {
+            Box::new(T::zero())
+        };
+        let neg_scaled = if scaled_mag.val() > 0.0 {
+            Box::new(-*scaled_mag)
+        } else {
+            Box::new(T::zero())
+        };
+        (neg_gross, neg_scaled, Box::new(T::zero()), scaled_mag)
+    };
+
+    if !gross_jtd.all_lanes_finite() || !maturity_scaled_jtd.all_lanes_finite() {
+        return Err(FrtbDrcError::Numerical(format!(
+            "non-finite scaled JTD for position '{}'",
+            pos.position_id
+        )));
+    }
+
+    position_reports.push(FrtbDrcPositionReport {
+        position_id: pos.position_id.clone(),
+        obligor_id: pos.obligor_id.clone(),
+        bucket: pos.bucket,
+        seniority,
+        is_long,
+        lgd: seniority.lgd(),
+        maturity_weight: w_mat,
+        raw_jtd: *raw_jtd,
+        gross_jtd: *gross_jtd,
+        maturity_scaled_jtd: *maturity_scaled_jtd,
+    });
+
+    let bucket_map = obligors_by_bucket.entry(pos.bucket).or_default();
+    let acc = bucket_map.entry(pos.obligor_id.clone()).or_insert_with(|| {
+        Box::new(ObligorAccumulator {
+            credit_quality: pos.credit_quality,
+            sovereign_zero_rw_exempt: pos.sovereign_zero_rw_exempt,
+            default_risk_weight: rw,
+            gross_long: T::zero(),
+            gross_abs_short: T::zero(),
+            long_by_rank: std::array::from_fn(|_| T::zero()),
+            short_by_rank: std::array::from_fn(|_| T::zero()),
+        })
+    });
+
+    if acc.credit_quality != pos.credit_quality
+        || acc.sovereign_zero_rw_exempt != pos.sovereign_zero_rw_exempt
+    {
+        return Err(FrtbDrcError::InconsistentObligorRating(format!(
+            "obligor '{}' in {:?} has conflicting credit_quality or sovereign_zero_rw_exempt",
+            pos.obligor_id, pos.bucket
+        )));
+    }
+
+    let r = usize::from(seniority.rank());
+    acc.gross_long += *scaled_long;
+    acc.gross_abs_short += *scaled_abs_short;
+    acc.long_by_rank[r] += *scaled_long;
+    acc.short_by_rank[r] += *scaled_abs_short;
+    Ok(())
+}
+
+#[inline(never)]
+fn finalize_drc_bucket<T: Real>(
+    bucket: FrtbDrcBucket,
+    obligor_map: BTreeMap<String, Box<ObligorAccumulator<T>>>,
+    obligor_reports: &mut Vec<FrtbDrcObligorReport<T>>,
+    bucket_reports: &mut Vec<FrtbDrcBucketReport<T>>,
+    total_drc: &mut T,
+    kinks: &mut Vec<FrtbDrcKink>,
+    nondiff: &mut bool,
+) -> Result<(), FrtbDrcError> {
+    let mut sum_long = Box::new(T::zero());
+    let mut sum_abs_short = Box::new(T::zero());
+    let mut weighted_long = Box::new(T::zero());
+    let mut weighted_short = Box::new(T::zero());
+
+    for (obligor_id, mut acc) in obligor_map {
+        // MAR22.20–MAR22.21 seniority-ordered netting:
+        // A short at rank `s` may offset a long at rank `l` iff `s <= l`.
+        // Sweeping longs from CoveredBond(3) down to Equity(0) and matching same-seniority
+        // (`s = l`) down to Equity(`s = 0`) achieves the unique Ferrers-graph maximum
+        // regulatory offset without consuming junior shorts needed by junior longs.
+        for l in (0..4).rev() {
+            for s in (0..=l).rev() {
+                let lv = acc.long_by_rank[l].val();
+                let sv = acc.short_by_rank[s].val();
+                if lv > 0.0 && sv > 0.0 {
+                    if lv > sv {
+                        let s_val = acc.short_by_rank[s];
+                        acc.long_by_rank[l] -= s_val;
+                        acc.short_by_rank[s] = T::zero();
+                    } else if sv > lv {
+                        let l_val = acc.long_by_rank[l];
+                        acc.short_by_rank[s] -= l_val;
+                        acc.long_by_rank[l] = T::zero();
+                    } else {
+                        acc.long_by_rank[l] = T::zero();
+                        acc.short_by_rank[s] = T::zero();
+                        *nondiff = true;
+                        kinks.push(FrtbDrcKink {
+                            bucket: Some(bucket),
+                            obligor_id: Some(obligor_id.clone()),
+                            position_id: None,
+                            kind: FrtbDrcKinkKind::ObligorNettingZeroTie,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut net_long = Box::new(T::zero());
+        let mut net_abs_short = Box::new(T::zero());
+        for r in 0..4 {
+            *net_long += acc.long_by_rank[r];
+            *net_abs_short += acc.short_by_rank[r];
+        }
+        if !net_long.all_lanes_finite() || !net_abs_short.all_lanes_finite() {
+            return Err(FrtbDrcError::Numerical(format!(
+                "non-finite obligor netted JTD for '{obligor_id}'"
+            )));
+        }
+
+        *sum_long += *net_long;
+        *sum_abs_short += *net_abs_short;
+        *weighted_long += *net_long * acc.default_risk_weight;
+        *weighted_short += *net_abs_short * acc.default_risk_weight;
+
+        obligor_reports.push(FrtbDrcObligorReport {
+            bucket,
+            obligor_id,
+            credit_quality: acc.credit_quality,
+            sovereign_zero_rw_exempt: acc.sovereign_zero_rw_exempt,
+            default_risk_weight: acc.default_risk_weight,
+            gross_long_jtd: acc.gross_long,
+            gross_abs_short_jtd: acc.gross_abs_short,
+            net_long_jtd: *net_long,
+            net_abs_short_jtd: *net_abs_short,
+        });
+    }
+
+    let mut denom = Box::new(*sum_long);
+    *denom += *sum_abs_short;
+    let wts = if denom.val() == 0.0 {
+        Box::new(T::zero())
+    } else {
+        Box::new(exact_quotient(*sum_long, *denom))
+    };
+    let wts_short = Box::new(*wts * *weighted_short);
+    let raw_bucket_drc = Box::new(*weighted_long - *wts_short);
+    let bucket_drc = if raw_bucket_drc.val() > 0.0 {
+        Box::new(*raw_bucket_drc)
+    } else {
+        if raw_bucket_drc.val() == 0.0 {
+            *nondiff = true;
+            kinks.push(FrtbDrcKink {
+                bucket: Some(bucket),
+                obligor_id: None,
+                position_id: None,
+                kind: FrtbDrcKinkKind::BucketZeroFloorTie,
+            });
+        }
+        Box::new(T::zero())
+    };
+
+    if !sum_long.all_lanes_finite()
+        || !sum_abs_short.all_lanes_finite()
+        || !wts.all_lanes_finite()
+        || !weighted_long.all_lanes_finite()
+        || !weighted_short.all_lanes_finite()
+        || !raw_bucket_drc.all_lanes_finite()
+        || !bucket_drc.all_lanes_finite()
+    {
+        return Err(FrtbDrcError::Numerical(format!(
+            "non-finite bucket DRC output in {bucket:?}"
+        )));
+    }
+
+    *total_drc += *bucket_drc;
+    bucket_reports.push(FrtbDrcBucketReport {
+        bucket,
+        sum_long_jtd: *sum_long,
+        sum_abs_short_jtd: *sum_abs_short,
+        hedge_benefit_ratio_wts: *wts,
+        weighted_long_jtd: *weighted_long,
+        weighted_short_jtd: *weighted_short,
+        raw_drc: *raw_bucket_drc,
+        drc_charge: *bucket_drc,
+    });
+    Ok(())
+}
+
 /// Evaluates the checked Basel III `MAR22` / NFRA Order No. 4 Annex 14 non-securitization
 /// Default Risk Charge (`FRTB-DRC`).
 #[inline(never)]
@@ -386,8 +782,10 @@ pub fn try_compute_frtb_drc<T: Real>(
     let mut kinks = Vec::new();
     let mut nondiff = false;
     let mut position_reports = Vec::with_capacity(spec.positions.len());
-    let mut obligors_by_bucket: BTreeMap<FrtbDrcBucket, BTreeMap<String, ObligorAccumulator<T>>> =
-        BTreeMap::new();
+    let mut obligors_by_bucket: BTreeMap<
+        FrtbDrcBucket,
+        BTreeMap<String, Box<ObligorAccumulator<T>>>,
+    > = BTreeMap::new();
 
     for pos in &spec.positions {
         if pos.position_id.trim().is_empty() || !seen_positions.insert(pos.position_id.as_str()) {
@@ -407,348 +805,33 @@ pub fn try_compute_frtb_drc<T: Real>(
                 pos.position_id
             )));
         }
-
-        let rw = effective_risk_weight(
+        accumulate_drc_position(
             spec.profile,
-            pos.bucket,
-            pos.credit_quality,
-            pos.sovereign_zero_rw_exempt,
+            pos,
+            &mut obligors_by_bucket,
+            &mut position_reports,
+            &mut kinks,
+            &mut nondiff,
         )?;
-
-        let (is_long, seniority, w_mat, raw_jtd) = match &pos.instrument {
-            FrtbDrcInstrumentKind::CreditOrDebt {
-                is_long,
-                seniority,
-                face_notional,
-                mtm_pnl,
-            } => {
-                if !face_notional.all_lanes_finite() || !mtm_pnl.all_lanes_finite() {
-                    return Err(FrtbDrcError::NonFiniteInput(format!(
-                        "position '{}' CreditOrDebt inputs",
-                        pos.position_id
-                    )));
-                }
-                if *seniority == FrtbDrcSeniority::Equity {
-                    return Err(FrtbDrcError::InvalidPosition(format!(
-                        "position '{}' CreditOrDebt cannot have Equity seniority",
-                        pos.position_id
-                    )));
-                }
-                if face_notional.val() < 0.0 {
-                    return Err(FrtbDrcError::InvalidPosition(format!(
-                        "position '{}' face_notional must be non-negative",
-                        pos.position_id
-                    )));
-                }
-                if pos.maturity_years <= 0.0 {
-                    return Err(FrtbDrcError::InvalidPosition(format!(
-                        "position '{}' maturity_years must be positive",
-                        pos.position_id
-                    )));
-                }
-                if pos.maturity_years == 0.25 || pos.maturity_years == 1.0 {
-                    nondiff = true;
-                    kinks.push(FrtbDrcKink {
-                        bucket: Some(pos.bucket),
-                        obligor_id: Some(pos.obligor_id.clone()),
-                        position_id: Some(pos.position_id.clone()),
-                        kind: FrtbDrcKinkKind::MaturityClampBoundary,
-                    });
-                }
-                let w_mat = pos.maturity_years.clamp(0.25, 1.0);
-                let raw = *face_notional * seniority.lgd() + *mtm_pnl;
-                (*is_long, *seniority, w_mat, raw)
-            }
-            FrtbDrcInstrumentKind::CashEquity {
-                is_long,
-                market_value,
-                quarter_year_horizon,
-            } => {
-                if !market_value.all_lanes_finite() {
-                    return Err(FrtbDrcError::NonFiniteInput(format!(
-                        "position '{}' CashEquity market_value",
-                        pos.position_id
-                    )));
-                }
-                if market_value.val() < 0.0 {
-                    return Err(FrtbDrcError::InvalidPosition(format!(
-                        "position '{}' CashEquity market_value must be non-negative",
-                        pos.position_id
-                    )));
-                }
-                if pos.maturity_years < 0.0 {
-                    return Err(FrtbDrcError::InvalidPosition(format!(
-                        "position '{}' maturity_years cannot be negative",
-                        pos.position_id
-                    )));
-                }
-                let w_mat = if *quarter_year_horizon { 0.25 } else { 1.0 };
-                (*is_long, FrtbDrcSeniority::Equity, w_mat, *market_value)
-            }
-            FrtbDrcInstrumentKind::ConvertibleBond {
-                is_long,
-                debt_seniority,
-                face_notional,
-                dirty_market_value,
-                embedded_conversion_option_value,
-            } => {
-                if !face_notional.all_lanes_finite()
-                    || !dirty_market_value.all_lanes_finite()
-                    || !embedded_conversion_option_value.all_lanes_finite()
-                {
-                    return Err(FrtbDrcError::NonFiniteInput(format!(
-                        "position '{}' ConvertibleBond inputs",
-                        pos.position_id
-                    )));
-                }
-                if *debt_seniority == FrtbDrcSeniority::Equity {
-                    return Err(FrtbDrcError::InvalidPosition(format!(
-                        "position '{}' ConvertibleBond debt_seniority cannot be Equity",
-                        pos.position_id
-                    )));
-                }
-                if face_notional.val() < 0.0
-                    || dirty_market_value.val() < 0.0
-                    || embedded_conversion_option_value.val() < 0.0
-                {
-                    return Err(FrtbDrcError::InvalidPosition(format!(
-                        "position '{}' ConvertibleBond notional/market/option values must be non-negative",
-                        pos.position_id
-                    )));
-                }
-                if pos.maturity_years <= 0.0 {
-                    return Err(FrtbDrcError::InvalidPosition(format!(
-                        "position '{}' maturity_years must be positive",
-                        pos.position_id
-                    )));
-                }
-                if pos.maturity_years == 0.25 || pos.maturity_years == 1.0 {
-                    nondiff = true;
-                    kinks.push(FrtbDrcKink {
-                        bucket: Some(pos.bucket),
-                        obligor_id: Some(pos.obligor_id.clone()),
-                        position_id: Some(pos.position_id.clone()),
-                        kind: FrtbDrcKinkKind::MaturityClampBoundary,
-                    });
-                }
-                let w_mat = pos.maturity_years.clamp(0.25, 1.0);
-                // MAR22.11: strip embedded equity conversion option value from dirty CB price
-                // so equity option MTM cannot distort debt Jump-to-Default.
-                let bond_floor_value = *dirty_market_value - *embedded_conversion_option_value;
-                let bond_mtm_pnl = bond_floor_value - *face_notional;
-                let raw = *face_notional * debt_seniority.lgd() + bond_mtm_pnl;
-                (*is_long, *debt_seniority, w_mat, raw)
-            }
-        };
-
-        if !raw_jtd.all_lanes_finite() {
-            return Err(FrtbDrcError::Numerical(format!(
-                "non-finite raw JTD for position '{}'",
-                pos.position_id
-            )));
-        }
-
-        let clamped_mag = if raw_jtd.val() > 0.0 {
-            raw_jtd
-        } else {
-            if raw_jtd.val() == 0.0 {
-                nondiff = true;
-                kinks.push(FrtbDrcKink {
-                    bucket: Some(pos.bucket),
-                    obligor_id: Some(pos.obligor_id.clone()),
-                    position_id: Some(pos.position_id.clone()),
-                    kind: FrtbDrcKinkKind::JtdZeroFloorBoundary,
-                });
-            }
-            T::zero()
-        };
-
-        let scaled_mag = clamped_mag * w_mat;
-        let (gross_jtd, maturity_scaled_jtd, scaled_long, scaled_abs_short) = if is_long {
-            (clamped_mag, scaled_mag, scaled_mag, T::zero())
-        } else {
-            let neg_gross = if clamped_mag.val() > 0.0 {
-                -clamped_mag
-            } else {
-                T::zero()
-            };
-            let neg_scaled = if scaled_mag.val() > 0.0 {
-                -scaled_mag
-            } else {
-                T::zero()
-            };
-            (neg_gross, neg_scaled, T::zero(), scaled_mag)
-        };
-
-        if !gross_jtd.all_lanes_finite() || !maturity_scaled_jtd.all_lanes_finite() {
-            return Err(FrtbDrcError::Numerical(format!(
-                "non-finite scaled JTD for position '{}'",
-                pos.position_id
-            )));
-        }
-
-        position_reports.push(FrtbDrcPositionReport {
-            position_id: pos.position_id.clone(),
-            obligor_id: pos.obligor_id.clone(),
-            bucket: pos.bucket,
-            seniority,
-            is_long,
-            lgd: seniority.lgd(),
-            maturity_weight: w_mat,
-            raw_jtd,
-            gross_jtd,
-            maturity_scaled_jtd,
-        });
-
-        let bucket_map = obligors_by_bucket.entry(pos.bucket).or_default();
-        let acc = bucket_map
-            .entry(pos.obligor_id.clone())
-            .or_insert_with(|| ObligorAccumulator {
-                credit_quality: pos.credit_quality,
-                sovereign_zero_rw_exempt: pos.sovereign_zero_rw_exempt,
-                default_risk_weight: rw,
-                gross_long: T::zero(),
-                gross_abs_short: T::zero(),
-                long_by_rank: std::array::from_fn(|_| T::zero()),
-                short_by_rank: std::array::from_fn(|_| T::zero()),
-            });
-
-        if acc.credit_quality != pos.credit_quality
-            || acc.sovereign_zero_rw_exempt != pos.sovereign_zero_rw_exempt
-        {
-            return Err(FrtbDrcError::InconsistentObligorRating(format!(
-                "obligor '{}' in {:?} has conflicting credit_quality or sovereign_zero_rw_exempt",
-                pos.obligor_id, pos.bucket
-            )));
-        }
-
-        let r = usize::from(seniority.rank());
-        acc.gross_long += scaled_long;
-        acc.gross_abs_short += scaled_abs_short;
-        acc.long_by_rank[r] += scaled_long;
-        acc.short_by_rank[r] += scaled_abs_short;
     }
 
     let mut obligor_reports = Vec::new();
     let mut bucket_reports = Vec::with_capacity(obligors_by_bucket.len());
-    let mut total_drc = T::zero();
+    let mut total_drc = Box::new(T::zero());
 
     for (bucket, obligor_map) in obligors_by_bucket {
-        let mut sum_long = T::zero();
-        let mut sum_abs_short = T::zero();
-        let mut weighted_long = T::zero();
-        let mut weighted_short = T::zero();
-
-        for (obligor_id, acc) in obligor_map {
-            let mut rem_long = acc.long_by_rank;
-            let mut rem_short = acc.short_by_rank;
-
-            // MAR22.20–MAR22.21 seniority-ordered netting:
-            // A short at rank `s` may offset a long at rank `l` iff `s <= l`.
-            // Sweeping longs from CoveredBond(3) down to Equity(0) and matching same-seniority
-            // (`s = l`) down to Equity(`s = 0`) achieves the unique Ferrers-graph maximum
-            // regulatory offset without consuming junior shorts needed by junior longs.
-            for l in (0..4).rev() {
-                for s in (0..=l).rev() {
-                    let lv = rem_long[l].val();
-                    let sv = rem_short[s].val();
-                    if lv > 0.0 && sv > 0.0 {
-                        if lv > sv {
-                            rem_long[l] -= rem_short[s];
-                            rem_short[s] = T::zero();
-                        } else if sv > lv {
-                            rem_short[s] -= rem_long[l];
-                            rem_long[l] = T::zero();
-                        } else {
-                            rem_long[l] = T::zero();
-                            rem_short[s] = T::zero();
-                            nondiff = true;
-                            kinks.push(FrtbDrcKink {
-                                bucket: Some(bucket),
-                                obligor_id: Some(obligor_id.clone()),
-                                position_id: None,
-                                kind: FrtbDrcKinkKind::ObligorNettingZeroTie,
-                            });
-                        }
-                    }
-                }
-            }
-
-            let net_long = rem_long.into_iter().fold(T::zero(), |a, x| a + x);
-            let net_abs_short = rem_short.into_iter().fold(T::zero(), |a, x| a + x);
-            if !net_long.all_lanes_finite() || !net_abs_short.all_lanes_finite() {
-                return Err(FrtbDrcError::Numerical(format!(
-                    "non-finite obligor netted JTD for '{obligor_id}'"
-                )));
-            }
-
-            sum_long += net_long;
-            sum_abs_short += net_abs_short;
-            weighted_long += net_long * acc.default_risk_weight;
-            weighted_short += net_abs_short * acc.default_risk_weight;
-
-            obligor_reports.push(FrtbDrcObligorReport {
-                bucket,
-                obligor_id,
-                credit_quality: acc.credit_quality,
-                sovereign_zero_rw_exempt: acc.sovereign_zero_rw_exempt,
-                default_risk_weight: acc.default_risk_weight,
-                gross_long_jtd: acc.gross_long,
-                gross_abs_short_jtd: acc.gross_abs_short,
-                net_long_jtd: net_long,
-                net_abs_short_jtd: net_abs_short,
-            });
-        }
-
-        let denom = sum_long + sum_abs_short;
-        let wts = if denom.val() == 0.0 {
-            T::zero()
-        } else {
-            exact_quotient(sum_long, denom)
-        };
-        let raw_bucket_drc = weighted_long - wts * weighted_short;
-        let bucket_drc = if raw_bucket_drc.val() > 0.0 {
-            raw_bucket_drc
-        } else {
-            if raw_bucket_drc.val() == 0.0 {
-                nondiff = true;
-                kinks.push(FrtbDrcKink {
-                    bucket: Some(bucket),
-                    obligor_id: None,
-                    position_id: None,
-                    kind: FrtbDrcKinkKind::BucketZeroFloorTie,
-                });
-            }
-            T::zero()
-        };
-
-        if !sum_long.all_lanes_finite()
-            || !sum_abs_short.all_lanes_finite()
-            || !wts.all_lanes_finite()
-            || !weighted_long.all_lanes_finite()
-            || !weighted_short.all_lanes_finite()
-            || !raw_bucket_drc.all_lanes_finite()
-            || !bucket_drc.all_lanes_finite()
-        {
-            return Err(FrtbDrcError::Numerical(format!(
-                "non-finite bucket DRC output in {bucket:?}"
-            )));
-        }
-
-        total_drc += bucket_drc;
-        bucket_reports.push(FrtbDrcBucketReport {
+        finalize_drc_bucket(
             bucket,
-            sum_long_jtd: sum_long,
-            sum_abs_short_jtd: sum_abs_short,
-            hedge_benefit_ratio_wts: wts,
-            weighted_long_jtd: weighted_long,
-            weighted_short_jtd: weighted_short,
-            raw_drc: raw_bucket_drc,
-            drc_charge: bucket_drc,
-        });
+            obligor_map,
+            &mut obligor_reports,
+            &mut bucket_reports,
+            &mut total_drc,
+            &mut kinks,
+            &mut nondiff,
+        )?;
     }
 
-    let total_rwa = total_drc * 12.5;
+    let total_rwa = Box::new(*total_drc * 12.5);
     if !total_drc.all_lanes_finite() || !total_rwa.all_lanes_finite() {
         return Err(FrtbDrcError::Numerical(
             "non-finite total DRC output".into(),
@@ -760,8 +843,8 @@ pub fn try_compute_frtb_drc<T: Real>(
         positions: position_reports,
         obligors: obligor_reports,
         buckets: bucket_reports,
-        total_drc,
-        total_rwa,
+        total_drc: *total_drc,
+        total_rwa: *total_rwa,
         non_differentiable: nondiff,
         kinks,
     })

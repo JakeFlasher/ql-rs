@@ -13,12 +13,14 @@ use ql_curves::{DiscountCurve, YieldTermStructure};
 use ql_math::{PhiloxRng, brent_solve, norm_cdf};
 
 pub mod capital_margin_bnb;
+pub mod frtb_drc_clearing_bnb;
 pub mod qccp_clearing_frtb_bnb;
 pub mod sa_cva_collateral_bnb;
 pub mod xcy_curve_quote;
 #[doc(hidden)]
 pub use capital_margin_bnb as capital_margin_bnb_v15;
 pub use capital_margin_bnb::*;
+pub use frtb_drc_clearing_bnb::*;
 #[doc(hidden)]
 pub use qccp_clearing_frtb_bnb as qccp_clearing_frtb_bnb_v17;
 pub use qccp_clearing_frtb_bnb::*;

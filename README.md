@@ -4,7 +4,7 @@ A 24-crate Rust quantitative-finance workspace with scalar-generic pricing (`f64
 SIMD, forward `Dual`/`Dual2`, reverse `ArenaTape`), implicit-differentiation (`IFT`)
 calibration, PDE/COS/FFT/Monte Carlo engines, Chinese convertible and exchangeable
 bond (`ccb`) analytics, counterparty and regulatory capital engines, branch-and-bound
-portfolio optimization, a terminal desk workstation, and a 166-suite benchmark harness.
+portfolio optimization, a terminal desk workstation, and a 167-suite benchmark harness.
 
 ## Scope
 
@@ -20,13 +20,16 @@ portfolio optimization, a terminal desk workstation, and a 166-suite benchmark h
   substantive consolidation, capital-reserve conversion, SPC 2022 misrepresentation).
 - **Counterparty risk, regulatory capital, and portfolio optimization:** bilateral XVA,
   ISDA SIMM and Chebyshev dynamic IM/MVA, `SA-CCR`, `BA-CVA`, `SA-CVA`, `FRTB-SbM + RRAO`,
-  Basel `MAR22` `FRTB-DRC` (including convertible-bond option-stripped Jump-to-Default),
-  and Basel `CRE54` / NFRA `QCCP` central-clearing capital, paired with `PortfolioDag`
-  caching, coherent risk/allocation engines, and certified outward-rounded interval
-  branch-and-bound (`BnB`) optimization with `Dual2` quote sensitivities.
+  Basel `MAR22` `FRTB-DRC`, and Basel `CRE54` / NFRA `QCCP` central-clearing capital,
+  paired with `PortfolioDag` caching, coherent risk/allocation engines, and certified
+  outward-rounded interval branch-and-bound (`BnB`) co-optimizing `SA-CCR`, `SA-CVA`, and
+  full `FRTB-SA` (`SbM + RRAO + MAR22 DRC`, including option-stripped convertible JTD and
+  seniority-ordered DRC overlays) alongside `CRE54` / NFRA `QCCP` clearing capital with
+  `Dual2` quote sensitivities.
 - **Workstation and benchmarks:** `ql-terminal` renders a 148-tab Braille/ANSI risk
-  workstation and live regulatory quote-jet panels; `ql-benches` runs 166 statistical
-  timing and numerical-parity suites.
+  workstation and live regulatory quote-jet panels (`FrtbQccpWorkstation`,
+  `FrtbDrcWorkstation`); `ql-benches` runs 167 statistical timing and numerical-parity
+  suites.
 
 ## Build, test and run
 
@@ -67,7 +70,7 @@ cases test its mathematical behavior.
 ## Benchmarks
 
 The [scorecard](crates/ql-benches/BENCHMARK_RESULTS.md) compares Rust baselines
-with optimized Rust implementations across 166 suites. See the
+with optimized Rust implementations across 167 suites. See the
 [methodology](knowledge_base/07_BENCHMARK_METHODOLOGY_AND_STUDY.md) for workloads
 and interpretation.
 

@@ -97,3 +97,5 @@ pub mod frtb_qccp_quote;
 #[doc(hidden)]
 pub use frtb_qccp_quote as frtb_qccp_quote_v17;
 pub use frtb_qccp_quote::*;
+pub mod frtb_drc_quote;
+pub use frtb_drc_quote::*;

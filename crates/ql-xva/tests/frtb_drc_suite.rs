@@ -89,6 +89,76 @@ fn mar22_credit_quality_and_seniority_supervisory_tables() {
 }
 
 #[test]
+fn seniority_rank_bijection_and_effective_drc_risk_weight_schedule() {
+    const CONST_EQ: Option<FrtbDrcSeniority> = FrtbDrcSeniority::from_rank(0);
+    const CONST_OOB: Option<FrtbDrcSeniority> = FrtbDrcSeniority::from_rank(4);
+    assert_eq!(CONST_EQ, Some(FrtbDrcSeniority::Equity));
+    assert_eq!(CONST_OOB, None);
+
+    let seniority_bijection = [
+        (0_u8, FrtbDrcSeniority::Equity),
+        (1_u8, FrtbDrcSeniority::NonSeniorDebt),
+        (2_u8, FrtbDrcSeniority::SeniorDebt),
+        (3_u8, FrtbDrcSeniority::CoveredBond),
+    ];
+    for (r, sen) in seniority_bijection {
+        assert_eq!(FrtbDrcSeniority::from_rank(r), Some(sen));
+        assert_eq!(sen.rank(), r);
+        assert_eq!(FrtbDrcSeniority::from_rank(sen.rank()), Some(sen));
+    }
+    for r in 4..=u8::MAX {
+        assert_eq!(FrtbDrcSeniority::from_rank(r), None);
+    }
+
+    let qualities = [
+        (FrtbDrcCreditQuality::Aaa, 0.005),
+        (FrtbDrcCreditQuality::Aa, 0.02),
+        (FrtbDrcCreditQuality::A, 0.03),
+        (FrtbDrcCreditQuality::Bbb, 0.06),
+        (FrtbDrcCreditQuality::Bb, 0.15),
+        (FrtbDrcCreditQuality::B, 0.30),
+        (FrtbDrcCreditQuality::CccOrBelow, 0.50),
+        (FrtbDrcCreditQuality::Unrated, 0.15),
+        (FrtbDrcCreditQuality::Defaulted, 1.00),
+    ];
+    let profiles = [
+        FrtbDrcRegulatoryProfile::BaselMar22,
+        FrtbDrcRegulatoryProfile::NfraOrder4Annex14,
+    ];
+    let buckets = [
+        FrtbDrcBucket::Sovereigns,
+        FrtbDrcBucket::LocalGovernmentsMunicipalities,
+        FrtbDrcBucket::Corporates,
+    ];
+
+    for profile in profiles {
+        for bucket in buckets {
+            for (quality, expected_base_rw) in qualities {
+                let rw = effective_drc_risk_weight(profile, bucket, quality, false).unwrap();
+                assert_eq!(rw, expected_base_rw);
+                assert_eq!(
+                    ql_xva::frtb_drc::effective_drc_risk_weight(profile, bucket, quality, false),
+                    Ok(expected_base_rw)
+                );
+
+                let exempt_res = effective_drc_risk_weight(profile, bucket, quality, true);
+                if bucket == FrtbDrcBucket::Sovereigns
+                    && profile == FrtbDrcRegulatoryProfile::NfraOrder4Annex14
+                    && quality != FrtbDrcCreditQuality::Defaulted
+                {
+                    assert_eq!(exempt_res, Ok(0.0));
+                } else {
+                    assert!(matches!(
+                        exempt_res,
+                        Err(FrtbDrcError::InvalidSovereignExemption(_))
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn convertible_bond_option_stripping_jtd_long_and_short() {
     // Senior CB: face = 100, dirty = 132, embedded call = 42 => bond_floor = 90,
     // bond_mtm_pnl = -10, raw_jtd = 0.75 * 100 - 10 = 65 (NOT 0.75 * 100 + 32 = 107).

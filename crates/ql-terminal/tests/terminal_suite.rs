@@ -2683,3 +2683,782 @@ mod frtb_qccp_v17_regressions {
         let _: FrtbQccpWorkstation = ws;
     }
 }
+
+mod frtb_drc_workstation_regressions {
+    use ql_ad::Dual2;
+    use ql_portfolio::{
+        FRTB_DRC_CLEARING_PROOF_SCOPE, FrtbDrcClearingAxes, FrtbDrcClearingBnbReport,
+        FrtbDrcClearingBnbSpec, FrtbDrcClearingBound, FrtbDrcClearingDecision, FrtbDrcHedgeLegSpec,
+        FrtbDrcHedgeOverlay, MarketSnapshot, PreparedFrtbDrcClearingBnb, QccpClearingFrtbBook,
+        QccpClearingFrtbContext, QccpClearingFrtbRoute, QccpClearingFrtbSearchStatus,
+        QccpClearingQuoteCoordinate, prepare_frtb_drc_clearing_bnb, solve_frtb_drc_clearing_bnb,
+    };
+    use ql_terminal::{
+        DeskWorkstation, FRTB_DRC_QCCP_OUTPUT_NAMES, FRTB_DRC_QCCP_PROOF_SCOPE,
+        FrtbDrcAvailability, FrtbDrcOutputJet, FrtbDrcQuoteSnapshot, FrtbDrcQuoteSnapshotError,
+        FrtbDrcWorkstation, FrtbDrcWorkstationFrame, ScenarioKind, WorkstationFrameData,
+    };
+    use ql_xva::{
+        FrtbDrcBucket, FrtbDrcCreditQuality, FrtbDrcInstrumentKind, FrtbDrcPosition,
+        FrtbDrcRegulatoryProfile, FrtbDrcReport, FrtbDrcSeniority, FrtbDrcSpec, FrtbSbmBucket,
+        FrtbSbmInterBucketCorrelation, FrtbSbmRegulatoryProfile, FrtbSbmReport, FrtbSbmRiskClass,
+        FrtbSbmSpec, QccpAccountEad, QccpClientProtection, QccpDefaultFund, QccpRegulatoryProfile,
+        QccpReport, QccpSpec, QccpSubAccountIdentity,
+    };
+    use std::sync::Arc;
+
+    const PARAM_VERSION: &str = "mar21-mar22-mar23-cre54";
+
+    fn sample_sbm() -> FrtbSbmSpec<f64> {
+        FrtbSbmSpec {
+            profile: FrtbSbmRegulatoryProfile::BaselMar21,
+            buckets: vec![
+                FrtbSbmBucket {
+                    risk_class: FrtbSbmRiskClass::Girr,
+                    bucket_id: 1,
+                    delta_sensitivities: vec![120.0, -45.0],
+                    delta_risk_weights: vec![0.015, 0.018],
+                    vega_sensitivities: vec![18.0, 9.0],
+                    vega_risk_weights: vec![0.25, 0.25],
+                    curvature_up_pnl: vec![-1.8, 0.4],
+                    curvature_down_pnl: vec![1.1, -0.9],
+                    curvature_shock_weights: vec![0.015, 0.018],
+                    intra_bucket_corr: vec![1.0, 0.85, 0.85, 1.0],
+                },
+                FrtbSbmBucket {
+                    risk_class: FrtbSbmRiskClass::Girr,
+                    bucket_id: 2,
+                    delta_sensitivities: vec![65.0],
+                    delta_risk_weights: vec![0.020],
+                    vega_sensitivities: vec![7.5],
+                    vega_risk_weights: vec![0.25],
+                    curvature_up_pnl: vec![-0.7],
+                    curvature_down_pnl: vec![0.5],
+                    curvature_shock_weights: vec![0.020],
+                    intra_bucket_corr: vec![1.0],
+                },
+                FrtbSbmBucket {
+                    risk_class: FrtbSbmRiskClass::CsrNonSec,
+                    bucket_id: 3,
+                    delta_sensitivities: vec![90.0, -30.0],
+                    delta_risk_weights: vec![0.030, 0.035],
+                    vega_sensitivities: vec![12.0, 6.0],
+                    vega_risk_weights: vec![0.30, 0.35],
+                    curvature_up_pnl: vec![-0.65, 0.15],
+                    curvature_down_pnl: vec![0.45, -0.25],
+                    curvature_shock_weights: vec![0.30, 0.35],
+                    intra_bucket_corr: vec![1.0, 0.25, 0.25, 1.0],
+                },
+            ],
+            inter_bucket_corr: vec![FrtbSbmInterBucketCorrelation {
+                risk_class: FrtbSbmRiskClass::Girr,
+                left_bucket: 1,
+                right_bucket: 2,
+                rho: 0.35,
+            }],
+            exotic_residual_notionals: vec![6.0],
+            other_residual_notionals: vec![15.0],
+        }
+    }
+
+    fn sample_drc() -> FrtbDrcSpec<f64> {
+        FrtbDrcSpec {
+            profile: FrtbDrcRegulatoryProfile::BaselMar22,
+            positions: vec![
+                FrtbDrcPosition {
+                    position_id: "cb-corp-senior".into(),
+                    obligor_id: "issuer-alpha".into(),
+                    bucket: FrtbDrcBucket::Corporates,
+                    credit_quality: FrtbDrcCreditQuality::Bb,
+                    sovereign_zero_rw_exempt: false,
+                    maturity_years: 0.8,
+                    instrument: FrtbDrcInstrumentKind::ConvertibleBond {
+                        is_long: true,
+                        debt_seniority: FrtbDrcSeniority::SeniorDebt,
+                        face_notional: 100.0,
+                        dirty_market_value: 145.0,
+                        embedded_conversion_option_value: 55.0,
+                    },
+                },
+                FrtbDrcPosition {
+                    position_id: "eq-corp-beta".into(),
+                    obligor_id: "issuer-beta".into(),
+                    bucket: FrtbDrcBucket::Corporates,
+                    credit_quality: FrtbDrcCreditQuality::Bbb,
+                    sovereign_zero_rw_exempt: false,
+                    maturity_years: 0.8,
+                    instrument: FrtbDrcInstrumentKind::CashEquity {
+                        is_long: true,
+                        market_value: 40.0,
+                        quarter_year_horizon: false,
+                    },
+                },
+            ],
+        }
+    }
+
+    fn sample_overlays() -> Vec<FrtbDrcHedgeOverlay> {
+        vec![
+            FrtbDrcHedgeOverlay {
+                overlay_id: "unhedged".into(),
+                legs: vec![],
+                execution_carry_cost: 0.0,
+            },
+            FrtbDrcHedgeOverlay {
+                overlay_id: "junior-eq-put".into(),
+                legs: vec![FrtbDrcHedgeLegSpec {
+                    leg_id: "eq-prot-alpha".into(),
+                    obligor_id: "issuer-alpha".into(),
+                    bucket: FrtbDrcBucket::Corporates,
+                    credit_quality: FrtbDrcCreditQuality::Bb,
+                    sovereign_zero_rw_exempt: false,
+                    seniority: FrtbDrcSeniority::Equity,
+                    maturity_years: 0.8,
+                    protection_notional: 40.0,
+                }],
+                execution_carry_cost: 0.50,
+            },
+        ]
+    }
+
+    fn sample_qccp() -> QccpSpec<f64> {
+        QccpSpec {
+            profile: QccpRegulatoryProfile::BaselCre54,
+            accounts: vec![
+                QccpAccountEad {
+                    account_id: "house-a".into(),
+                    member_id: "cm-a".into(),
+                    identity: QccpSubAccountIdentity::House,
+                    ead: 30.0,
+                    client_protection: None,
+                },
+                QccpAccountEad {
+                    account_id: "client-prot-a".into(),
+                    member_id: "cm-a".into(),
+                    identity: QccpSubAccountIdentity::Client,
+                    ead: 45.0,
+                    client_protection: Some(QccpClientProtection::Protected),
+                },
+                QccpAccountEad {
+                    account_id: "client-unprot-b".into(),
+                    member_id: "cm-b".into(),
+                    identity: QccpSubAccountIdentity::Client,
+                    ead: 25.0,
+                    client_protection: Some(QccpClientProtection::Unprotected),
+                },
+            ],
+            default_funds: vec![
+                QccpDefaultFund {
+                    member_id: "cm-a".into(),
+                    member_prefunded: 20.0,
+                    ccp_own_prefunded: 12.0,
+                },
+                QccpDefaultFund {
+                    member_id: "cm-b".into(),
+                    member_prefunded: 15.0,
+                    ccp_own_prefunded: 12.0,
+                },
+            ],
+            non_qccp_cap: Some(5.0),
+        }
+    }
+
+    fn build_drc_spec(
+        desk: &DeskWorkstation,
+        routes: Vec<QccpClearingFrtbRoute>,
+    ) -> FrtbDrcClearingBnbSpec<2> {
+        FrtbDrcClearingBnbSpec {
+            context: QccpClearingFrtbContext {
+                as_of: desk.base_market.ref_date,
+                scenario_tag: format!("{:?}", desk.scenario),
+                reporting_currency: "CNY".into(),
+                parameter_version: PARAM_VERSION.into(),
+                quotes: vec![
+                    QccpClearingQuoteCoordinate {
+                        id: "cny-ois-2y".into(),
+                        raw_value: 0.022,
+                        unit: 0.01,
+                        display_bump: 1.0e-4,
+                    },
+                    QccpClearingQuoteCoordinate {
+                        id: "csi300-vol".into(),
+                        raw_value: 0.035,
+                        unit: 0.01,
+                        display_bump: 1.0e-4,
+                    },
+                ],
+            },
+            sbm: sample_sbm(),
+            drc: sample_drc(),
+            drc_overlays: sample_overlays(),
+            qccp: sample_qccp(),
+            axes: FrtbDrcClearingAxes {
+                routes,
+                books: vec![QccpClearingFrtbBook::Trading, QccpClearingFrtbBook::Banking],
+                compression_lots: vec![0, 1],
+                drc_hedge_overlays: vec![0, 1],
+                quote_hedges: vec![vec![0.0, 0.0], vec![0.10, 0.15]],
+                client_account_routes: vec![None, Some(1)],
+                default_fund_routes: vec![0, 1],
+            },
+            capital_cap: None,
+        }
+    }
+
+    #[test]
+    fn compile_time_frtb_drc_api_and_prelude_reexports() {
+        fn assert_static_val<T: 'static + Clone + std::fmt::Debug + PartialEq>() {}
+        assert_static_val::<FrtbDrcOutputJet>();
+        assert_static_val::<FrtbDrcQuoteSnapshot>();
+        assert_static_val::<FrtbDrcWorkstationFrame>();
+        assert_static_val::<FrtbDrcAvailability>();
+
+        let _: [&str; 20] = ql_terminal::frtb_drc_quote::FRTB_DRC_QCCP_OUTPUT_NAMES;
+        let _: [&str; 20] = ql_terminal::FRTB_DRC_QCCP_OUTPUT_NAMES;
+        let _: [&str; 20] = ql_terminal::prelude::FRTB_DRC_QCCP_OUTPUT_NAMES;
+        let _: &str = ql_terminal::prelude::FRTB_DRC_QCCP_PROOF_SCOPE;
+        let _: FrtbDrcQuoteSnapshotError = "sample error";
+        let _: ql_terminal::prelude::FrtbDrcQuoteSnapshotError = "sample error";
+        assert_eq!(
+            std::mem::size_of::<FrtbDrcQuoteSnapshot>(),
+            std::mem::size_of::<ql_terminal::prelude::FrtbDrcQuoteSnapshot>(),
+        );
+        assert_eq!(
+            std::mem::size_of::<FrtbDrcWorkstation>(),
+            std::mem::size_of::<ql_terminal::prelude::FrtbDrcWorkstation>(),
+        );
+        assert_eq!(
+            std::mem::size_of::<FrtbDrcWorkstationFrame>(),
+            std::mem::size_of::<ql_terminal::prelude::FrtbDrcWorkstationFrame>(),
+        );
+        assert_eq!(
+            std::mem::size_of::<FrtbDrcAvailability>(),
+            std::mem::size_of::<ql_terminal::prelude::FrtbDrcAvailability>(),
+        );
+        assert_eq!(
+            std::mem::size_of::<FrtbDrcOutputJet>(),
+            std::mem::size_of::<ql_terminal::prelude::FrtbDrcOutputJet>(),
+        );
+
+        assert_eq!(
+            FRTB_DRC_QCCP_OUTPUT_NAMES,
+            [
+                "sbm_delta",
+                "sbm_vega",
+                "sbm_curvature",
+                "sbm_low",
+                "sbm_medium",
+                "sbm_high",
+                "sbm_charge",
+                "rrao_exotic",
+                "rrao_other",
+                "drc_gross_long_jtd",
+                "drc_gross_abs_short_jtd",
+                "drc_charge",
+                "drc_rwa",
+                "market_risk_capital",
+                "k_ccp",
+                "qccp_trade_capital",
+                "qccp_df_capital",
+                "k_cm",
+                "qccp_capital",
+                "objective",
+            ]
+        );
+        assert_eq!(FRTB_DRC_QCCP_PROOF_SCOPE, FRTB_DRC_CLEARING_PROOF_SCOPE);
+
+        let _: fn(&FrtbDrcOutputJet) -> &'static str = FrtbDrcOutputJet::id;
+        let _: fn(&FrtbDrcOutputJet) -> &str = FrtbDrcOutputJet::unit;
+        let _: fn(&FrtbDrcOutputJet) -> f64 = FrtbDrcOutputJet::value;
+        let _: fn(&FrtbDrcOutputJet) -> &[f64] = FrtbDrcOutputJet::gradient;
+        let _: fn(&FrtbDrcOutputJet) -> &[Vec<f64>] = FrtbDrcOutputJet::hessian;
+        let _: fn(&FrtbDrcOutputJet) -> &[String] = FrtbDrcOutputJet::quote_ids;
+        let _: fn(&FrtbDrcOutputJet) -> &str = FrtbDrcOutputJet::parameter_version;
+        let _: fn(&FrtbDrcOutputJet) -> &'static str = FrtbDrcOutputJet::proof_scope;
+        let _: fn(&FrtbDrcOutputJet) -> bool = FrtbDrcOutputJet::branch_local_smooth;
+
+        let _: fn(
+            &PreparedFrtbDrcClearingBnb<2>,
+            &FrtbDrcClearingBnbReport<2>,
+            MarketSnapshot,
+            ScenarioKind,
+            &str,
+        ) -> Result<FrtbDrcQuoteSnapshot, FrtbDrcQuoteSnapshotError> =
+            FrtbDrcQuoteSnapshot::from_report::<2>;
+        let _: fn(&FrtbDrcQuoteSnapshot) -> &QccpClearingFrtbContext =
+            FrtbDrcQuoteSnapshot::context;
+        let _: fn(&FrtbDrcQuoteSnapshot) -> &[FrtbDrcOutputJet] = FrtbDrcQuoteSnapshot::outputs;
+        let _: for<'a, 'b> fn(&'a FrtbDrcQuoteSnapshot, &'b str) -> Option<&'a FrtbDrcOutputJet> =
+            FrtbDrcQuoteSnapshot::output;
+        let _: fn(&FrtbDrcQuoteSnapshot) -> &MarketSnapshot = FrtbDrcQuoteSnapshot::market_binding;
+        let _: fn(&FrtbDrcQuoteSnapshot) -> ScenarioKind = FrtbDrcQuoteSnapshot::scenario;
+        let _: fn(&FrtbDrcQuoteSnapshot) -> &str = FrtbDrcQuoteSnapshot::parameter_version;
+        let _: fn(&FrtbDrcQuoteSnapshot) -> &'static str = FrtbDrcQuoteSnapshot::proof_scope;
+        let _: fn(&FrtbDrcQuoteSnapshot) -> bool = FrtbDrcQuoteSnapshot::branch_local_smooth;
+        let _: fn(&FrtbDrcQuoteSnapshot) -> &FrtbSbmReport<f64> = FrtbDrcQuoteSnapshot::sbm;
+        let _: fn(&FrtbDrcQuoteSnapshot) -> &FrtbDrcReport<f64> = FrtbDrcQuoteSnapshot::drc;
+        let _: fn(&FrtbDrcQuoteSnapshot) -> Option<&QccpReport<f64>> = FrtbDrcQuoteSnapshot::qccp;
+        let _: fn(&FrtbDrcQuoteSnapshot) -> &FrtbDrcClearingDecision =
+            FrtbDrcQuoteSnapshot::decision;
+        let _: fn(&FrtbDrcQuoteSnapshot) -> FrtbDrcClearingBound =
+            FrtbDrcQuoteSnapshot::interval_proof;
+        let _: fn(&FrtbDrcQuoteSnapshot) -> FrtbDrcClearingBound =
+            FrtbDrcQuoteSnapshot::market_risk_enclosure;
+        let _: fn(&FrtbDrcQuoteSnapshot) -> FrtbDrcClearingBound =
+            FrtbDrcQuoteSnapshot::drc_enclosure;
+        let _: fn(&FrtbDrcQuoteSnapshot) -> Option<FrtbDrcClearingBound> =
+            FrtbDrcQuoteSnapshot::qccp_enclosure;
+        let _: fn(&FrtbDrcQuoteSnapshot) -> String = FrtbDrcQuoteSnapshot::render_panel;
+
+        let _: fn(DeskWorkstation, QccpClearingFrtbContext) -> FrtbDrcWorkstation =
+            DeskWorkstation::with_frtb_drc_context;
+        let _: fn(&FrtbDrcWorkstation) -> &QccpClearingFrtbContext =
+            FrtbDrcWorkstation::current_context;
+        let _: fn(&mut FrtbDrcWorkstation, QccpClearingFrtbContext) =
+            FrtbDrcWorkstation::replace_context;
+        let _: fn(
+            &mut FrtbDrcWorkstation,
+            FrtbDrcQuoteSnapshot,
+        ) -> Result<(), FrtbDrcQuoteSnapshotError> = FrtbDrcWorkstation::install;
+        let _: fn(&FrtbDrcWorkstation) -> Option<&FrtbDrcQuoteSnapshot> =
+            FrtbDrcWorkstation::snapshot;
+        let _: fn(&mut FrtbDrcWorkstation) = FrtbDrcWorkstation::clear;
+        let _: fn(&FrtbDrcWorkstation) -> &DeskWorkstation = FrtbDrcWorkstation::inner;
+        let _: fn(FrtbDrcWorkstation) -> DeskWorkstation = FrtbDrcWorkstation::into_inner;
+        let _: fn(&mut FrtbDrcWorkstation, ScenarioKind) = FrtbDrcWorkstation::set_scenario;
+        let _: fn(&mut FrtbDrcWorkstation) -> FrtbDrcWorkstationFrame =
+            FrtbDrcWorkstation::step_tick;
+        let _: fn(&FrtbDrcWorkstation, &FrtbDrcWorkstationFrame, bool) -> String =
+            FrtbDrcWorkstation::render_dashboard;
+        let _ = |f: FrtbDrcWorkstationFrame| -> (
+            WorkstationFrameData,
+            Option<Arc<FrtbDrcQuoteSnapshot>>,
+            FrtbDrcAvailability,
+        ) { (f.legacy, f.snapshot, f.availability) };
+    }
+
+    #[test]
+    fn qccp_and_bilateral_drc_snapshots_populate_all_twenty_jets_identities_kinks_and_panel() {
+        let desk = DeskWorkstation::new();
+
+        // 1. QCCP route winner with ConvertibleBond + CashEquity + seniority-ordered overlay
+        let qccp_spec = build_drc_spec(&desk, vec![QccpClearingFrtbRoute::Qccp]);
+        let prepared_q = prepare_frtb_drc_clearing_bnb(&qccp_spec).unwrap();
+        let report_q = solve_frtb_drc_clearing_bnb(&prepared_q, usize::MAX).unwrap();
+        let snap_q = FrtbDrcQuoteSnapshot::from_report(
+            &prepared_q,
+            &report_q,
+            desk.base_market.clone(),
+            desk.scenario,
+            PARAM_VERSION,
+        )
+        .unwrap();
+
+        assert_eq!(snap_q.outputs().len(), 20);
+        assert!(snap_q.branch_local_smooth());
+        assert!(snap_q.qccp().is_some());
+        assert!(snap_q.qccp_enclosure().is_some());
+        assert_eq!(snap_q.decision().route, QccpClearingFrtbRoute::Qccp);
+        assert_eq!(snap_q.decision().overlay_id, "junior-eq-put");
+        assert_eq!(snap_q.parameter_version(), PARAM_VERSION);
+        assert_eq!(snap_q.proof_scope(), FRTB_DRC_QCCP_PROOF_SCOPE);
+        assert_eq!(snap_q.drc().positions.len(), 3);
+        assert!(snap_q.output("unknown_jet").is_none());
+
+        for (idx, &name) in FRTB_DRC_QCCP_OUTPUT_NAMES.iter().enumerate() {
+            let jet = snap_q.output(name).expect("named output must exist");
+            assert_eq!(jet.id(), name);
+            assert_eq!(snap_q.outputs()[idx].id(), name);
+            let expected_unit = match name {
+                "drc_gross_long_jtd" | "drc_gross_abs_short_jtd" => "CNY JTD",
+                "drc_rwa" => "CNY RWA",
+                "objective" => "CNY objective",
+                _ => "CNY capital",
+            };
+            assert_eq!(jet.unit(), expected_unit);
+            assert!(jet.value().is_finite());
+            assert_eq!(jet.gradient().len(), 2);
+            assert_eq!(jet.hessian().len(), 2);
+            assert!(jet.hessian().iter().all(|r| r.len() == 2));
+            assert!((jet.hessian()[0][1] - jet.hessian()[1][0]).abs() <= 1e-12);
+            assert_eq!(jet.quote_ids(), &["cny-ois-2y", "csi300-vol"]);
+            assert_eq!(jet.parameter_version(), PARAM_VERSION);
+            assert_eq!(jet.proof_scope(), FRTB_DRC_QCCP_PROOF_SCOPE);
+            assert!(jet.branch_local_smooth());
+        }
+
+        let sbm_charge = snap_q.output("sbm_charge").unwrap().value();
+        let rrao_exotic = snap_q.output("rrao_exotic").unwrap().value();
+        let rrao_other = snap_q.output("rrao_other").unwrap().value();
+        let drc_charge = snap_q.output("drc_charge").unwrap().value();
+        let drc_rwa = snap_q.output("drc_rwa").unwrap().value();
+        let market_risk_cap = snap_q.output("market_risk_capital").unwrap().value();
+        let k_cm = snap_q.output("k_cm").unwrap().value();
+        let qccp_cap = snap_q.output("qccp_capital").unwrap().value();
+        let obj = snap_q.output("objective").unwrap().value();
+
+        assert!(drc_charge > 0.0);
+        assert!((12.5 * drc_charge - drc_rwa).abs() <= 1e-10);
+        assert!(
+            (sbm_charge + rrao_exotic + rrao_other + drc_charge - market_risk_cap).abs() <= 1e-10
+        );
+        assert!((market_risk_cap + k_cm - qccp_cap).abs() <= 1e-10);
+        assert!(snap_q.interval_proof().contains(obj));
+        assert!(snap_q.market_risk_enclosure().contains(market_risk_cap));
+        assert!(snap_q.drc_enclosure().contains(drc_charge));
+        assert!(snap_q.qccp_enclosure().unwrap().contains(qccp_cap));
+
+        let panel_q = snap_q.render_panel();
+        assert!(panel_q.contains("FRTB-SA/DRC/QCCP — proposal only"));
+        assert!(panel_q.contains("overlay=junior-eq-put"));
+        assert!(panel_q.contains("market_risk_enclosure="));
+        assert!(panel_q.contains("drc_enclosure="));
+        assert!(panel_q.contains("branch-local smooth"));
+        for &name in &FRTB_DRC_QCCP_OUTPUT_NAMES {
+            assert!(panel_q.contains(name), "panel missing {name}");
+        }
+
+        // 2. Bilateral route winner: all 5 QCCP jets are finite zero jets
+        let bilat_spec = build_drc_spec(&desk, vec![QccpClearingFrtbRoute::Bilateral]);
+        let prepared_b = prepare_frtb_drc_clearing_bnb(&bilat_spec).unwrap();
+        let report_b = solve_frtb_drc_clearing_bnb(&prepared_b, usize::MAX).unwrap();
+        let snap_b = FrtbDrcQuoteSnapshot::from_report(
+            &prepared_b,
+            &report_b,
+            desk.base_market.clone(),
+            desk.scenario,
+            PARAM_VERSION,
+        )
+        .unwrap();
+        assert_eq!(snap_b.outputs().len(), 20);
+        assert!(snap_b.qccp().is_none());
+        assert!(snap_b.qccp_enclosure().is_none());
+        for zero_name in [
+            "k_ccp",
+            "qccp_trade_capital",
+            "qccp_df_capital",
+            "k_cm",
+            "qccp_capital",
+        ] {
+            let jet = snap_b.output(zero_name).unwrap();
+            assert_eq!(jet.value(), 0.0);
+            assert_eq!(jet.gradient(), &[0.0, 0.0]);
+            assert_eq!(jet.hessian(), &[vec![0.0, 0.0], vec![0.0, 0.0]]);
+        }
+        assert!(snap_b.output("market_risk_capital").unwrap().value() > 0.0);
+        assert!(
+            snap_b.output("objective").unwrap().value()
+                >= snap_b.output("market_risk_capital").unwrap().value()
+        );
+
+        // 3. DRC kink (MaturityClampBoundary at 1.0Y) sets branch_local_smooth == false
+        let mut kink_spec = bilat_spec;
+        kink_spec.drc.positions[0].maturity_years = 1.0;
+        let prepared_k = prepare_frtb_drc_clearing_bnb(&kink_spec).unwrap();
+        let report_k = solve_frtb_drc_clearing_bnb(&prepared_k, usize::MAX).unwrap();
+        let snap_k = FrtbDrcQuoteSnapshot::from_report(
+            &prepared_k,
+            &report_k,
+            desk.base_market.clone(),
+            desk.scenario,
+            PARAM_VERSION,
+        )
+        .unwrap();
+        assert!(!snap_k.sbm().non_differentiable);
+        assert!(snap_k.drc().non_differentiable);
+        assert!(!snap_k.branch_local_smooth());
+        assert!(snap_k.outputs().iter().all(|j| !j.branch_local_smooth()));
+        assert!(snap_k.render_panel().contains("non-smooth/kinked"));
+    }
+
+    #[test]
+    fn from_report_rejects_drc_rwa_market_risk_enclosure_hessian_status_and_context_tampering() {
+        let desk = DeskWorkstation::new();
+        let spec = build_drc_spec(
+            &desk,
+            vec![
+                QccpClearingFrtbRoute::Bilateral,
+                QccpClearingFrtbRoute::Qccp,
+            ],
+        );
+        let prepared = prepare_frtb_drc_clearing_bnb(&spec).unwrap();
+        let valid_report = solve_frtb_drc_clearing_bnb(&prepared, usize::MAX).unwrap();
+        let market = desk.base_market.clone();
+
+        // Tampered total_rwa (violates 12.5 * total_drc == total_rwa)
+        let mut r = valid_report.clone();
+        r.winner.as_mut().unwrap().drc.total_rwa = Dual2::from_value(1.0);
+        assert!(
+            FrtbDrcQuoteSnapshot::from_report(
+                &prepared,
+                &r,
+                market.clone(),
+                desk.scenario,
+                PARAM_VERSION,
+            )
+            .is_err()
+        );
+
+        // Tampered market_risk_capital (violates SbM + RRAO + DRC == market_risk_capital)
+        let mut r = valid_report.clone();
+        r.winner.as_mut().unwrap().market_risk_capital = Dual2::from_value(999_999.0);
+        assert!(
+            FrtbDrcQuoteSnapshot::from_report(
+                &prepared,
+                &r,
+                market.clone(),
+                desk.scenario,
+                PARAM_VERSION,
+            )
+            .is_err()
+        );
+
+        // Tampered drc_enclosure (disjoint enclosure copied from full objective interval_proof)
+        let mut r = valid_report.clone();
+        let disjoint_bound = r.winner.as_ref().unwrap().interval_proof;
+        assert!(
+            !disjoint_bound.contains(r.winner.as_ref().unwrap().drc.total_drc.val),
+            "objective bound must exclude standalone DRC scalar"
+        );
+        r.winner.as_mut().unwrap().drc_enclosure = disjoint_bound;
+        assert!(
+            FrtbDrcQuoteSnapshot::from_report(
+                &prepared,
+                &r,
+                market.clone(),
+                desk.scenario,
+                PARAM_VERSION,
+            )
+            .is_err()
+        );
+
+        // Non-symmetric Hessian on DRC jet
+        let mut r = valid_report.clone();
+        r.winner.as_mut().unwrap().drc.total_drc.d2[0][1] = 1.5;
+        r.winner.as_mut().unwrap().drc.total_drc.d2[1][0] = -0.5;
+        assert!(
+            FrtbDrcQuoteSnapshot::from_report(
+                &prepared,
+                &r,
+                market.clone(),
+                desk.scenario,
+                PARAM_VERSION,
+            )
+            .is_err()
+        );
+
+        // Budget-limited report rejected
+        let budget_limited = solve_frtb_drc_clearing_bnb(&prepared, 1).unwrap();
+        assert_eq!(
+            budget_limited.status,
+            QccpClearingFrtbSearchStatus::BudgetLimited
+        );
+        assert!(
+            FrtbDrcQuoteSnapshot::from_report(
+                &prepared,
+                &budget_limited,
+                market.clone(),
+                desk.scenario,
+                PARAM_VERSION,
+            )
+            .is_err()
+        );
+
+        // Infeasible report rejected
+        let mut infeasible_spec = spec.clone();
+        infeasible_spec.capital_cap = Some(0.0);
+        let prepared_inf = prepare_frtb_drc_clearing_bnb(&infeasible_spec).unwrap();
+        let infeasible_report = solve_frtb_drc_clearing_bnb(&prepared_inf, usize::MAX).unwrap();
+        assert_eq!(
+            infeasible_report.status,
+            QccpClearingFrtbSearchStatus::InfeasibleGrid
+        );
+        assert!(
+            FrtbDrcQuoteSnapshot::from_report(
+                &prepared_inf,
+                &infeasible_report,
+                market.clone(),
+                desk.scenario,
+                PARAM_VERSION,
+            )
+            .is_err()
+        );
+
+        // Mismatched prepared topology digest
+        assert!(
+            FrtbDrcQuoteSnapshot::from_report(
+                &prepared_inf,
+                &valid_report,
+                market.clone(),
+                desk.scenario,
+                PARAM_VERSION,
+            )
+            .is_err()
+        );
+
+        // Mismatched date, scenario, and parameter_version
+        let mut bad_date_market = market.clone();
+        bad_date_market.ref_date = bad_date_market.ref_date.add_days(1);
+        assert!(
+            FrtbDrcQuoteSnapshot::from_report(
+                &prepared,
+                &valid_report,
+                bad_date_market,
+                desk.scenario,
+                PARAM_VERSION,
+            )
+            .is_err()
+        );
+        assert!(
+            FrtbDrcQuoteSnapshot::from_report(
+                &prepared,
+                &valid_report,
+                market.clone(),
+                ScenarioKind::RatesPlus50Bp,
+                PARAM_VERSION,
+            )
+            .is_err()
+        );
+        for bad_ver in ["", "   ", "wrong-version"] {
+            assert!(
+                FrtbDrcQuoteSnapshot::from_report(
+                    &prepared,
+                    &valid_report,
+                    market.clone(),
+                    desk.scenario,
+                    bad_ver,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn frtb_drc_workstation_invalidates_on_normal_and_stress_ticks_and_all_mutations() {
+        let desk = DeskWorkstation::new();
+        let before_dag = (
+            desk.dag.total_curve_recomputes,
+            desk.dag.total_trade_recomputes,
+            desk.dag.cached_trade_count(),
+        );
+        let spec = build_drc_spec(
+            &desk,
+            vec![
+                QccpClearingFrtbRoute::Bilateral,
+                QccpClearingFrtbRoute::Qccp,
+            ],
+        );
+        let prepared = prepare_frtb_drc_clearing_bnb(&spec).unwrap();
+        let report = solve_frtb_drc_clearing_bnb(&prepared, usize::MAX).unwrap();
+        let snap = FrtbDrcQuoteSnapshot::from_report(
+            &prepared,
+            &report,
+            desk.base_market.clone(),
+            desk.scenario,
+            PARAM_VERSION,
+        )
+        .unwrap();
+
+        // 1. Normal tick invalidation & DAG non-interference
+        let mut ws = desk.with_frtb_drc_context(spec.context.clone());
+        assert!(ws.snapshot().is_none());
+        assert_eq!(ws.current_context(), &spec.context);
+        ws.install(snap.clone()).unwrap();
+        assert_eq!(ws.snapshot(), Some(&snap));
+        assert_eq!(
+            (
+                ws.inner().dag.total_curve_recomputes,
+                ws.inner().dag.total_trade_recomputes,
+                ws.inner().dag.cached_trade_count(),
+            ),
+            before_dag
+        );
+
+        let normal_frame = ws.step_tick();
+        assert_eq!(normal_frame.availability, FrtbDrcAvailability::Unavailable);
+        assert!(normal_frame.snapshot.is_none());
+        assert!(ws.snapshot().is_none());
+        let unavail_dash = ws.render_dashboard(&normal_frame, false);
+        assert!(
+            unavail_dash
+                .contains("FRTB-SA/DRC/QCCP proposal unavailable (not installed or invalidated)")
+        );
+
+        // 2. Stressed scenario tick invalidation & Proposal dashboard rendering
+        let mut stress_desk = DeskWorkstation::new();
+        stress_desk.set_scenario(ScenarioKind::RatesPlus50Bp);
+        let stress_spec = build_drc_spec(&stress_desk, vec![QccpClearingFrtbRoute::Qccp]);
+        let stress_prep = prepare_frtb_drc_clearing_bnb(&stress_spec).unwrap();
+        let stress_rep = solve_frtb_drc_clearing_bnb(&stress_prep, usize::MAX).unwrap();
+        let mut stressed_market = stress_desk.base_market.clone();
+        stressed_market
+            .ois_quotes
+            .iter_mut()
+            .for_each(|x| *x += 0.005);
+        stressed_market
+            .fwd_quotes
+            .iter_mut()
+            .for_each(|x| *x += 0.005);
+        let stress_snap = FrtbDrcQuoteSnapshot::from_report(
+            &stress_prep,
+            &stress_rep,
+            stressed_market,
+            stress_desk.scenario,
+            PARAM_VERSION,
+        )
+        .unwrap();
+
+        let mut stress_ws = stress_desk.with_frtb_drc_context(stress_spec.context.clone());
+        assert!(stress_ws.install(snap.clone()).is_err());
+        stress_ws.install(stress_snap.clone()).unwrap();
+        assert!(stress_ws.snapshot().is_some());
+
+        let mut frame_desk = DeskWorkstation::new();
+        frame_desk.set_scenario(ScenarioKind::RatesPlus50Bp);
+        let proposal_frame = FrtbDrcWorkstationFrame {
+            legacy: frame_desk.step_tick(),
+            snapshot: Some(Arc::new(stress_snap.clone())),
+            availability: FrtbDrcAvailability::Proposal,
+        };
+        let prop_dash = stress_ws.render_dashboard(&proposal_frame, false);
+        assert!(prop_dash.contains("FRTB-SA/DRC/QCCP — proposal only"));
+
+        let stressed_tick_frame = stress_ws.step_tick();
+        assert_eq!(
+            stressed_tick_frame.availability,
+            FrtbDrcAvailability::Unavailable
+        );
+        assert!(stressed_tick_frame.snapshot.is_none());
+        assert!(stress_ws.snapshot().is_none());
+
+        // 3. replace_context, update_workstation, set_scenario, clear, into_inner
+        stress_ws.install(stress_snap.clone()).unwrap();
+        let mut alt_ctx = stress_spec.context.clone();
+        alt_ctx.quotes[0].raw_value += 0.001;
+        stress_ws.replace_context(alt_ctx);
+        assert!(stress_ws.snapshot().is_none());
+        assert!(stress_ws.install(stress_snap.clone()).is_err());
+
+        stress_ws.replace_context(stress_spec.context.clone());
+        stress_ws.install(stress_snap.clone()).unwrap();
+        stress_ws.update_workstation(|inner| inner.base_market.eq_spot += 1.0);
+        assert!(stress_ws.snapshot().is_none());
+        assert!(stress_ws.install(stress_snap.clone()).is_err());
+
+        stress_ws.update_workstation(|inner| inner.base_market.eq_spot -= 1.0);
+        stress_ws.install(stress_snap.clone()).unwrap();
+        stress_ws.set_scenario(ScenarioKind::RatesPlus50Bp);
+        assert!(stress_ws.snapshot().is_none());
+
+        stress_ws.install(stress_snap.clone()).unwrap();
+        stress_ws.clear();
+        assert!(stress_ws.snapshot().is_none());
+
+        stress_ws.install(stress_snap).unwrap();
+        stress_ws.set_scenario(ScenarioKind::EquityCrashMinus15Pct);
+        assert!(stress_ws.snapshot().is_none());
+
+        let recovered = stress_ws.into_inner();
+        assert_eq!(recovered.scenario, ScenarioKind::EquityCrashMinus15Pct);
+    }
+}

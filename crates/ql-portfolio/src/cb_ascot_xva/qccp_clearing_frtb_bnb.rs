@@ -87,14 +87,14 @@ pub struct QccpClearingFrtbBnbSpecV17<const Q: usize> {
 
 /// Private outward-rounded IEEE-754 binary64 interval.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Iv {
+pub(super) enum Iv {
     Finite { lo: f64, hi: f64 },
     Uncertified,
 }
 
 impl Iv {
     #[inline]
-    fn raw(lo: f64, hi: f64) -> Self {
+    pub(super) fn raw(lo: f64, hi: f64) -> Self {
         if lo.is_finite() && hi.is_finite() && lo <= hi {
             Self::Finite {
                 lo: if lo == 0.0 { 0.0 } else { lo },
@@ -106,12 +106,12 @@ impl Iv {
     }
 
     #[inline]
-    fn point(x: f64) -> Self {
+    pub(super) fn point(x: f64) -> Self {
         Self::raw(x, x)
     }
 
     #[inline]
-    fn hull(self, other: Self) -> Self {
+    pub(super) fn hull(self, other: Self) -> Self {
         match (self, other) {
             (Self::Finite { lo: a, hi: b }, Self::Finite { lo: c, hi: d }) => {
                 Self::raw(a.min(c), b.max(d))
@@ -121,7 +121,7 @@ impl Iv {
     }
 
     #[inline]
-    fn add(self, other: Self) -> Self {
+    pub(super) fn add(self, other: Self) -> Self {
         match (self, other) {
             (Self::Finite { lo: a, hi: b }, Self::Finite { lo: c, hi: d }) => {
                 if a == 0.0 && b == 0.0 {
@@ -140,7 +140,7 @@ impl Iv {
     }
 
     #[inline]
-    fn sub(self, other: Self) -> Self {
+    pub(super) fn sub(self, other: Self) -> Self {
         match (self, other) {
             (Self::Finite { lo: a, hi: b }, Self::Finite { lo: c, hi: d }) => {
                 if c == 0.0 && d == 0.0 {
@@ -159,7 +159,7 @@ impl Iv {
     }
 
     #[inline]
-    fn neg(self) -> Self {
+    pub(super) fn neg(self) -> Self {
         match self {
             Self::Finite { lo, hi } => Self::raw(-hi, -lo),
             Self::Uncertified => Self::Uncertified,
@@ -167,7 +167,7 @@ impl Iv {
     }
 
     #[inline]
-    fn mul(self, other: Self) -> Self {
+    pub(super) fn mul(self, other: Self) -> Self {
         match (self, other) {
             (Self::Finite { lo: a, hi: b }, Self::Finite { lo: c, hi: d }) => {
                 if (a == 0.0 && b == 0.0) || (c == 0.0 && d == 0.0) {
@@ -205,7 +205,7 @@ impl Iv {
     }
 
     #[inline]
-    fn square(self) -> Self {
+    pub(super) fn square(self) -> Self {
         match self {
             Self::Finite { lo: 0.0, hi: 0.0 } => Self::point(0.0),
             Self::Finite { lo, hi } if lo >= 0.0 => match (mul_down(lo, lo), mul_up(hi, hi)) {
@@ -225,7 +225,7 @@ impl Iv {
     }
 
     #[inline]
-    fn div(self, other: Self) -> Self {
+    pub(super) fn div(self, other: Self) -> Self {
         match (self, other) {
             (Self::Finite { lo: a, hi: b }, Self::Finite { lo: c, hi: d }) => {
                 if c <= 0.0 && d >= 0.0 {
@@ -266,7 +266,7 @@ impl Iv {
     }
 
     #[inline]
-    fn sqrt_strictly_positive(self) -> Self {
+    pub(super) fn sqrt_strictly_positive(self) -> Self {
         match self {
             Self::Finite { lo, hi } if lo > 0.0 => {
                 let l = lo.sqrt().next_down().max(0.0);
@@ -278,7 +278,7 @@ impl Iv {
     }
 
     #[inline]
-    fn max_val(self, other: Self) -> Self {
+    pub(super) fn max_val(self, other: Self) -> Self {
         match (self, other) {
             (Self::Finite { lo: a, hi: b }, Self::Finite { lo: c, hi: d }) => {
                 Self::raw(a.max(c), b.max(d))
@@ -288,7 +288,7 @@ impl Iv {
     }
 
     #[inline]
-    fn min_val(self, other: Self) -> Self {
+    pub(super) fn min_val(self, other: Self) -> Self {
         match (self, other) {
             (Self::Finite { lo: a, hi: b }, Self::Finite { lo: c, hi: d }) => {
                 Self::raw(a.min(c), b.min(d))
@@ -379,9 +379,9 @@ fn div_up(a: f64, b: f64) -> Option<f64> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct PreparedMemberGroup {
-    member_prefunded: f64,
-    account_indices: Vec<usize>,
+pub(super) struct PreparedMemberGroup {
+    pub(super) member_prefunded: f64,
+    pub(super) account_indices: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -512,15 +512,18 @@ impl fmt::Display for QccpClearingFrtbBnbErrorV17 {
 
 impl std::error::Error for QccpClearingFrtbBnbErrorV17 {}
 
-fn invalid<T>(msg: impl Into<String>) -> Result<T, QccpClearingFrtbBnbErrorV17> {
+pub(super) fn invalid<T>(msg: impl Into<String>) -> Result<T, QccpClearingFrtbBnbErrorV17> {
     Err(QccpClearingFrtbBnbErrorV17::InvalidInput(msg.into()))
 }
 
-fn non_finite<T>(msg: impl Into<String>) -> Result<T, QccpClearingFrtbBnbErrorV17> {
+pub(super) fn non_finite<T>(msg: impl Into<String>) -> Result<T, QccpClearingFrtbBnbErrorV17> {
     Err(QccpClearingFrtbBnbErrorV17::NonFiniteInput(msg.into()))
 }
 
-fn map_xva_prepare_err(prefix: &str, err: FrtbSbmQccpErrorV17) -> QccpClearingFrtbBnbErrorV17 {
+pub(super) fn map_xva_prepare_err(
+    prefix: &str,
+    err: FrtbSbmQccpErrorV17,
+) -> QccpClearingFrtbBnbErrorV17 {
     match err {
         FrtbSbmQccpErrorV17::NonFiniteInput(s) => {
             QccpClearingFrtbBnbErrorV17::NonFiniteInput(format!("{prefix}: {s}"))
@@ -532,7 +535,7 @@ fn map_xva_prepare_err(prefix: &str, err: FrtbSbmQccpErrorV17) -> QccpClearingFr
     }
 }
 
-fn map_xva_leaf_err(err: FrtbSbmQccpErrorV17) -> QccpClearingFrtbBnbErrorV17 {
+pub(super) fn map_xva_leaf_err(err: FrtbSbmQccpErrorV17) -> QccpClearingFrtbBnbErrorV17 {
     match err {
         FrtbSbmQccpErrorV17::NonFiniteInput(s) => QccpClearingFrtbBnbErrorV17::NonFiniteInput(s),
         other => QccpClearingFrtbBnbErrorV17::Financial(other.to_string()),
@@ -540,7 +543,7 @@ fn map_xva_leaf_err(err: FrtbSbmQccpErrorV17) -> QccpClearingFrtbBnbErrorV17 {
 }
 
 #[inline]
-fn canonical_f64_bits(x: f64) -> u64 {
+pub(super) fn canonical_f64_bits(x: f64) -> u64 {
     if x == 0.0 {
         0.0_f64.to_bits()
     } else {
@@ -549,13 +552,13 @@ fn canonical_f64_bits(x: f64) -> u64 {
 }
 
 #[inline]
-fn canon_f64_cmp(a: f64, b: f64) -> Ordering {
+pub(super) fn canon_f64_cmp(a: f64, b: f64) -> Ordering {
     let ca = if a == 0.0 { 0.0 } else { a };
     let cb = if b == 0.0 { 0.0 } else { b };
     ca.total_cmp(&cb)
 }
 
-fn checked_product<I: IntoIterator<Item = usize>>(
+pub(super) fn checked_product<I: IntoIterator<Item = usize>>(
     values: I,
 ) -> Result<usize, QccpClearingFrtbBnbErrorV17> {
     values.into_iter().try_fold(1usize, |a, b| {
@@ -564,37 +567,37 @@ fn checked_product<I: IntoIterator<Item = usize>>(
     })
 }
 
-fn dedup_routes(mut v: Vec<QccpClearingFrtbRouteV17>) -> Vec<QccpClearingFrtbRouteV17> {
+pub(super) fn dedup_routes(mut v: Vec<QccpClearingFrtbRouteV17>) -> Vec<QccpClearingFrtbRouteV17> {
     v.sort();
     v.dedup();
     v
 }
 
-fn dedup_books(mut v: Vec<QccpClearingFrtbBookV17>) -> Vec<QccpClearingFrtbBookV17> {
+pub(super) fn dedup_books(mut v: Vec<QccpClearingFrtbBookV17>) -> Vec<QccpClearingFrtbBookV17> {
     v.sort();
     v.dedup();
     v
 }
 
-fn dedup_lots(mut v: Vec<u32>) -> Vec<u32> {
+pub(super) fn dedup_lots(mut v: Vec<u32>) -> Vec<u32> {
     v.sort_unstable();
     v.dedup();
     v
 }
 
-fn dedup_accounts(mut v: Vec<Option<usize>>) -> Vec<Option<usize>> {
+pub(super) fn dedup_accounts(mut v: Vec<Option<usize>>) -> Vec<Option<usize>> {
     v.sort_by_key(|x| x.unwrap_or(usize::MAX));
     v.dedup();
     v
 }
 
-fn dedup_funds(mut v: Vec<usize>) -> Vec<usize> {
+pub(super) fn dedup_funds(mut v: Vec<usize>) -> Vec<usize> {
     v.sort_unstable();
     v.dedup();
     v
 }
 
-fn dedup_hedges(mut v: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+pub(super) fn dedup_hedges(mut v: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
     v.sort_by(|a, b| {
         a.iter()
             .map(|x| canonical_f64_bits(*x))
@@ -610,19 +613,19 @@ fn dedup_hedges(mut v: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
 }
 
 /// Deterministic 64-bit FNV-1a hasher over structural fields and canonical IEEE-754 bits.
-struct Fnv1a64(u64);
+pub(super) struct Fnv1a64(u64);
 
 impl Fnv1a64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
 
     #[inline]
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(Self::OFFSET_BASIS)
     }
 
     #[inline]
-    fn write_bytes(&mut self, bytes: &[u8]) {
+    pub(super) fn write_bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.0 ^= u64::from(b);
             self.0 = self.0.wrapping_mul(Self::PRIME);
@@ -630,43 +633,43 @@ impl Fnv1a64 {
     }
 
     #[inline]
-    fn write_u8(&mut self, v: u8) {
+    pub(super) fn write_u8(&mut self, v: u8) {
         self.write_bytes(&[v]);
     }
 
     #[inline]
-    fn write_u32(&mut self, v: u32) {
+    pub(super) fn write_u32(&mut self, v: u32) {
         self.write_bytes(&v.to_le_bytes());
     }
 
     #[inline]
-    fn write_i32(&mut self, v: i32) {
+    pub(super) fn write_i32(&mut self, v: i32) {
         self.write_bytes(&v.to_le_bytes());
     }
 
     #[inline]
-    fn write_u64(&mut self, v: u64) {
+    pub(super) fn write_u64(&mut self, v: u64) {
         self.write_bytes(&v.to_le_bytes());
     }
 
     #[inline]
-    fn write_usize(&mut self, v: usize) {
+    pub(super) fn write_usize(&mut self, v: usize) {
         self.write_u64(v as u64);
     }
 
     #[inline]
-    fn write_f64(&mut self, v: f64) {
+    pub(super) fn write_f64(&mut self, v: f64) {
         self.write_u64(canonical_f64_bits(v));
     }
 
     #[inline]
-    fn write_str(&mut self, s: &str) {
+    pub(super) fn write_str(&mut self, s: &str) {
         self.write_usize(s.len());
         self.write_bytes(s.as_bytes());
     }
 
     #[inline]
-    fn write_f64_slice(&mut self, xs: &[f64]) {
+    pub(super) fn write_f64_slice(&mut self, xs: &[f64]) {
         self.write_usize(xs.len());
         for &x in xs {
             self.write_f64(x);
@@ -674,12 +677,12 @@ impl Fnv1a64 {
     }
 
     #[inline]
-    fn finish(self) -> u64 {
+    pub(super) fn finish(self) -> u64 {
         self.0
     }
 }
 
-fn risk_class_tag(c: FrtbSbmRiskClassV17) -> u8 {
+pub(super) fn risk_class_tag(c: FrtbSbmRiskClassV17) -> u8 {
     match c {
         FrtbSbmRiskClassV17::Girr => 1,
         FrtbSbmRiskClassV17::CsrNonSec => 2,
@@ -1051,17 +1054,17 @@ fn outward(value: f64) -> Result<QccpClearingFrtbBoundV17, QccpClearingFrtbBnbEr
 }
 
 #[inline]
-fn compression_scale(compression_lot: u32) -> f64 {
+pub(super) fn compression_scale(compression_lot: u32) -> f64 {
     1.0 / (1.0 + 0.08 * f64::from(compression_lot))
 }
 
 #[inline]
-fn compression_cost(compression_lot: u32) -> f64 {
+pub(super) fn compression_cost(compression_lot: u32) -> f64 {
     f64::from(compression_lot) * 1.0e-4
 }
 
 #[inline]
-fn book_scale_and_cost(book: QccpClearingFrtbBookV17) -> (f64, f64) {
+pub(super) fn book_scale_and_cost(book: QccpClearingFrtbBookV17) -> (f64, f64) {
     match book {
         QccpClearingFrtbBookV17::Trading => (1.0, 0.0),
         QccpClearingFrtbBookV17::Banking => (0.85, 5.0e-4),
@@ -1069,7 +1072,7 @@ fn book_scale_and_cost(book: QccpClearingFrtbBookV17) -> (f64, f64) {
 }
 
 #[inline]
-fn account_route_weight(account_idx: usize, selected: Option<usize>) -> f64 {
+pub(super) fn account_route_weight(account_idx: usize, selected: Option<usize>) -> f64 {
     match selected {
         None => 1.0,
         Some(sel) => {
@@ -1083,12 +1086,12 @@ fn account_route_weight(account_idx: usize, selected: Option<usize>) -> f64 {
 }
 
 #[inline]
-fn default_fund_scale(default_fund_route: usize) -> f64 {
+pub(super) fn default_fund_scale(default_fund_route: usize) -> f64 {
     1.0 + 0.05 * (default_fund_route as f64)
 }
 
 #[inline]
-fn div_by_unit<T: Real>(shifted: T, unit: f64) -> T {
+pub(super) fn div_by_unit<T: Real>(shifted: T, unit: f64) -> T {
     let val = shifted.val() / unit;
     let inv = 1.0 / unit;
     if val.is_finite() && inv.is_finite() && inv != 0.0 {
@@ -1365,7 +1368,7 @@ fn check_leaf_scalar<const Q: usize>(
 }
 
 #[inline]
-fn symmetrize_jet<const Q: usize>(jet: &mut Dual2<Q>) {
+pub(super) fn symmetrize_jet<const Q: usize>(jet: &mut Dual2<Q>) {
     for i in 0..Q {
         for j in (i + 1)..Q {
             let sym = 0.5 * (jet.d2[i][j] + jet.d2[j][i]);
@@ -1375,7 +1378,7 @@ fn symmetrize_jet<const Q: usize>(jet: &mut Dual2<Q>) {
     }
 }
 
-fn symmetrize_sbm_report<const Q: usize>(sbm: &mut FrtbSbmReportV17<Dual2<Q>>) {
+pub(super) fn symmetrize_sbm_report<const Q: usize>(sbm: &mut FrtbSbmReportV17<Dual2<Q>>) {
     for sc in [&mut sbm.low, &mut sbm.medium, &mut sbm.high] {
         symmetrize_jet(&mut sc.delta);
         symmetrize_jet(&mut sc.vega);
@@ -1388,7 +1391,7 @@ fn symmetrize_sbm_report<const Q: usize>(sbm: &mut FrtbSbmReportV17<Dual2<Q>>) {
     symmetrize_jet(&mut sbm.rrao.total);
 }
 
-fn symmetrize_qccp_report<const Q: usize>(qccp: &mut QccpReportV17<Dual2<Q>>) {
+pub(super) fn symmetrize_qccp_report<const Q: usize>(qccp: &mut QccpReportV17<Dual2<Q>>) {
     symmetrize_jet(&mut qccp.k_ccp);
     symmetrize_jet(&mut qccp.total_trade_exposure_capital);
     symmetrize_jet(&mut qccp.total_default_fund_capital);
@@ -1547,7 +1550,7 @@ fn profile_multiplier(profile: FrtbSbmRegulatoryProfileV17, class: FrtbSbmRiskCl
     }
 }
 
-fn qccp_rw(profile: QccpRegulatoryProfileV17) -> f64 {
+pub(super) fn qccp_rw(profile: QccpRegulatoryProfileV17) -> f64 {
     match profile {
         QccpRegulatoryProfileV17::BaselCre54 => 0.20,
         QccpRegulatoryProfileV17::NfraOrder4Annex10V17 => 0.15,
@@ -1575,8 +1578,8 @@ enum QuadSign {
     Uncertified,
 }
 
-struct IvScratch {
-    u_hull: Vec<Iv>,
+pub(super) struct IvScratch {
+    pub(super) u_hull: Vec<Iv>,
     ws: Vec<Iv>,
     coeff: Vec<f64>,
     rows_id: Vec<u32>,
@@ -1586,12 +1589,12 @@ struct IvScratch {
     up: Vec<Iv>,
     down: Vec<Iv>,
     curv_diag: Vec<Iv>,
-    eads: Vec<Iv>,
-    df_alloc: Vec<Iv>,
+    pub(super) eads: Vec<Iv>,
+    pub(super) df_alloc: Vec<Iv>,
 }
 
 impl IvScratch {
-    fn new(q: usize) -> Self {
+    pub(super) fn new(q: usize) -> Self {
         Self {
             u_hull: vec![Iv::Uncertified; q],
             ws: Vec::with_capacity(16),
@@ -1967,7 +1970,7 @@ fn iv_class_curvature<const Q: usize>(
     }
 }
 
-fn iv_sbm_charge<const Q: usize>(
+pub(super) fn iv_sbm_charge<const Q: usize>(
     spec: &FrtbSbmSpecV17<f64>,
     comp_scale: f64,
     book_scale: f64,
@@ -2021,8 +2024,13 @@ fn iv_sbm_charge<const Q: usize>(
         .max_val(scen_totals[2])
 }
 
-fn iv_qccp_k_cm<const Q: usize>(
-    p: &PreparedQccpClearingFrtbBnbV17<Q>,
+#[allow(clippy::too_many_arguments)]
+pub(super) fn iv_qccp_k_cm_spec<const Q: usize>(
+    qccp: &QccpSpecV17<f64>,
+    qccp_groups: &[PreparedMemberGroup],
+    qccp_ccp_prefunded: f64,
+    client_account_routes: &[Option<usize>],
+    default_fund_routes: &[usize],
     comp_scale: f64,
     a_range: Range<usize>,
     f_range: Range<usize>,
@@ -2030,11 +2038,11 @@ fn iv_qccp_k_cm<const Q: usize>(
 ) -> Iv {
     scratch.eads.clear();
     let mut total_ead = Iv::point(0.0);
-    for (a_idx, a) in p.qccp.accounts.iter().enumerate() {
+    for (a_idx, a) in qccp.accounts.iter().enumerate() {
         let mut min_bs = f64::INFINITY;
         let mut max_bs = f64::NEG_INFINITY;
         for acct_pos in a_range.clone() {
-            let w = account_route_weight(a_idx, p.axes.client_account_routes[acct_pos]);
+            let w = account_route_weight(a_idx, client_account_routes[acct_pos]);
             let bs = a.ead * comp_scale * w;
             min_bs = min_bs.min(bs);
             max_bs = max_bs.max(bs);
@@ -2046,22 +2054,20 @@ fn iv_qccp_k_cm<const Q: usize>(
         scratch.eads.push(ead_iv);
     }
 
-    let k_ccp = total_ead.mul(Iv::point(qccp_rw(p.qccp.profile) * 0.08));
+    let k_ccp = total_ead.mul(Iv::point(qccp_rw(qccp.profile) * 0.08));
 
-    let df_min_scale = default_fund_scale(p.axes.default_fund_routes[f_range.start]);
-    let df_max_scale = default_fund_scale(p.axes.default_fund_routes[f_range.end - 1]);
+    let df_min_scale = default_fund_scale(default_fund_routes[f_range.start]);
+    let df_max_scale = default_fund_scale(default_fund_routes[f_range.end - 1]);
     let mut df_cm = Iv::point(0.0);
-    for g in &p.qccp_groups {
+    for g in qccp_groups {
         let lo = g.member_prefunded * df_min_scale;
         let hi = g.member_prefunded * df_max_scale;
         df_cm = df_cm.add(Iv::raw(lo.min(hi), lo.max(hi)));
     }
-    let denom = Iv::point(p.qccp_ccp_prefunded).add(df_cm);
+    let denom = Iv::point(qccp_ccp_prefunded).add(df_cm);
 
-    scratch
-        .df_alloc
-        .resize(p.qccp.accounts.len(), Iv::point(0.0));
-    for g in &p.qccp_groups {
+    scratch.df_alloc.resize(qccp.accounts.len(), Iv::point(0.0));
+    for g in qccp_groups {
         let lo = g.member_prefunded * df_min_scale;
         let hi = g.member_prefunded * df_max_scale;
         let df_m = Iv::raw(lo.min(hi), lo.max(hi));
@@ -2090,7 +2096,7 @@ fn iv_qccp_k_cm<const Q: usize>(
 
     let mut total_trade = Iv::point(0.0);
     let mut total_df = Iv::point(0.0);
-    for (i, a) in p.qccp.accounts.iter().enumerate() {
+    for (i, a) in qccp.accounts.iter().enumerate() {
         let rw = match (a.identity, a.client_protection) {
             (QccpSubAccountIdentityV17::Client, Some(QccpClientProtectionV17::Unprotected)) => 0.04,
             _ => 0.02,
@@ -2100,11 +2106,31 @@ fn iv_qccp_k_cm<const Q: usize>(
         total_df = total_df.add(scratch.df_alloc[i]);
     }
     let uncapped = total_trade.add(total_df);
-    if let Some(cap) = p.qccp.non_qccp_cap {
+    if let Some(cap) = qccp.non_qccp_cap {
         uncapped.min_val(Iv::point(cap))
     } else {
         uncapped
     }
+}
+
+fn iv_qccp_k_cm<const Q: usize>(
+    p: &PreparedQccpClearingFrtbBnbV17<Q>,
+    comp_scale: f64,
+    a_range: Range<usize>,
+    f_range: Range<usize>,
+    scratch: &mut IvScratch,
+) -> Iv {
+    iv_qccp_k_cm_spec::<Q>(
+        &p.qccp,
+        &p.qccp_groups,
+        p.qccp_ccp_prefunded,
+        &p.axes.client_account_routes,
+        &p.axes.default_fund_routes,
+        comp_scale,
+        a_range,
+        f_range,
+        scratch,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -2676,7 +2702,7 @@ fn validate_report<const Q: usize>(
     Ok(())
 }
 
-fn same_jet<const Q: usize>(a: &Dual2<Q>, b: &Dual2<Q>) -> bool {
+pub(super) fn same_jet<const Q: usize>(a: &Dual2<Q>, b: &Dual2<Q>) -> bool {
     canonical_f64_bits(a.val) == canonical_f64_bits(b.val)
         && a.d1
             .iter()
@@ -2689,17 +2715,22 @@ fn same_jet<const Q: usize>(a: &Dual2<Q>, b: &Dual2<Q>) -> bool {
         })
 }
 
-fn compare_jet<const Q: usize>(a: &Dual2<Q>, b: &Dual2<Q>, max_diff: &mut f64, bits: &mut bool) {
+pub(super) fn compare_jet<const Q: usize>(
+    a: &Dual2<Q>,
+    b: &Dual2<Q>,
+    max_diff: &mut f64,
+    bits: &mut bool,
+) {
     *bits &= same_jet(a, b);
     *max_diff = (*max_diff).max((a.val - b.val).abs());
 }
 
-fn compare_f64(a: f64, b: f64, max_diff: &mut f64, bits: &mut bool) {
+pub(super) fn compare_f64(a: f64, b: f64, max_diff: &mut f64, bits: &mut bool) {
     *bits &= canonical_f64_bits(a) == canonical_f64_bits(b);
     *max_diff = (*max_diff).max((a - b).abs());
 }
 
-fn compare_sbm<const Q: usize>(
+pub(super) fn compare_sbm<const Q: usize>(
     a: &FrtbSbmReportV17<Dual2<Q>>,
     b: &FrtbSbmReportV17<Dual2<Q>>,
     max_diff: &mut f64,
@@ -2728,7 +2759,7 @@ fn compare_sbm<const Q: usize>(
     *bits &= a.non_differentiable == b.non_differentiable && a.kinks == b.kinks;
 }
 
-fn compare_qccp<const Q: usize>(
+pub(super) fn compare_qccp<const Q: usize>(
     a: &QccpReportV17<Dual2<Q>>,
     b: &QccpReportV17<Dual2<Q>>,
     max_diff: &mut f64,

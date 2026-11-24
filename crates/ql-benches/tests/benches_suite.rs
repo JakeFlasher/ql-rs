@@ -178,3 +178,14 @@ fn qccp_clearing_frtb_suite_has_only_the_canonical_id_and_category() {
     assert!(row.parity_ok);
     assert_eq!(row.parity_diff, 0.0);
 }
+
+#[test]
+fn frtb_drc_clearing_suite_has_only_the_canonical_id_and_category() {
+    let row = ql_benches::harness::with_config_override(0, 1, || {
+        ql_benches::benchmark_frtb_drc_clearing_bnb(1)
+    });
+    assert_eq!(row.id, "167_frtb_sa_drc_qccp_clearing_bnb");
+    assert_eq!(row.category, "8");
+    assert!(row.parity_ok);
+    assert_eq!(row.parity_diff, 0.0);
+}
