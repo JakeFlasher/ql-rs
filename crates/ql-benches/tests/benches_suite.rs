@@ -189,3 +189,14 @@ fn frtb_drc_clearing_suite_has_only_the_canonical_id_and_category() {
     assert!(row.parity_ok);
     assert_eq!(row.parity_diff, 0.0);
 }
+
+#[test]
+fn frtb_sec_ctp_ima_dag_bnb_suite_has_only_the_canonical_id_and_category() {
+    let row = ql_benches::harness::with_config_override(0, 1, || {
+        ql_benches::benchmark_frtb_sec_ctp_ima_dag_bnb(1)
+    });
+    assert_eq!(row.id, "183_frtb_sec_ctp_ima_dag_bnb");
+    assert_eq!(row.category, "8");
+    assert!(row.parity_ok);
+    assert_eq!(row.parity_diff, 0.0);
+}

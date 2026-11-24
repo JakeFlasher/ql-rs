@@ -1536,3 +1536,119 @@ impl FrtbDrcWorkstation {
         text
     }
 }
+
+/// Opt-in proposal view for unified Basel `MAR21/MAR22` `FRTB-CTP`, `MAR30–MAR33` `FRTB-IMA/SA`
+/// desk election, `MAR31/MAR33` `NMRF` vendor subscription, and `CRE54` `QCCP` clearing capital.
+///
+/// The live non-market context is independent of any installed immutable proposal,
+/// and every tick, scenario change, context replacement, or workstation mutation
+/// clears the proposal before mutating live state.
+pub struct FrtbCtpImaWorkstation {
+    inner: DeskWorkstation,
+    current_context: Arc<ql_portfolio::QccpClearingFrtbContext>,
+    installed: Option<Arc<crate::FrtbCtpImaQuoteSnapshot>>,
+}
+
+impl DeskWorkstation {
+    pub fn with_frtb_ctp_ima_context(
+        self,
+        context: ql_portfolio::QccpClearingFrtbContext,
+    ) -> FrtbCtpImaWorkstation {
+        FrtbCtpImaWorkstation {
+            inner: self,
+            current_context: Arc::new(context),
+            installed: None,
+        }
+    }
+}
+
+impl FrtbCtpImaWorkstation {
+    pub fn current_context(&self) -> &ql_portfolio::QccpClearingFrtbContext {
+        &self.current_context
+    }
+
+    pub fn replace_context(&mut self, context: ql_portfolio::QccpClearingFrtbContext) {
+        self.clear();
+        self.current_context = Arc::new(context);
+    }
+
+    pub fn install(
+        &mut self,
+        snapshot: crate::FrtbCtpImaQuoteSnapshot,
+    ) -> Result<(), crate::FrtbCtpImaQuoteSnapshotError> {
+        let market = self.inner.scenario_market();
+        if snapshot.context() != self.current_context.as_ref()
+            || snapshot.scenario() != self.inner.scenario
+            || snapshot.parameter_version() != self.current_context.parameter_version
+            || snapshot.context().as_of != market.ref_date
+            || !ql_portfolio::same_market_snapshot(snapshot.market_binding(), &market)
+        {
+            return Err("FRTB-CTP-IMA/QCCP proposal differs from live context/market");
+        }
+        self.installed = Some(Arc::new(snapshot));
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> Option<&crate::FrtbCtpImaQuoteSnapshot> {
+        self.installed.as_deref()
+    }
+
+    pub fn clear(&mut self) {
+        self.installed = None;
+    }
+
+    pub fn inner(&self) -> &DeskWorkstation {
+        &self.inner
+    }
+
+    pub fn into_inner(self) -> DeskWorkstation {
+        self.inner
+    }
+
+    pub fn update_workstation<R>(&mut self, update: impl FnOnce(&mut DeskWorkstation) -> R) -> R {
+        self.clear();
+        update(&mut self.inner)
+    }
+
+    pub fn set_scenario(&mut self, scenario: ScenarioKind) {
+        self.clear();
+        self.inner.set_scenario(scenario);
+    }
+
+    pub fn step_tick(&mut self) -> crate::FrtbCtpImaWorkstationFrame {
+        self.clear();
+        let legacy = self.inner.step_tick();
+        if self.installed.as_ref().is_some_and(|s| {
+            s.scenario() != legacy.scenario
+                || !ql_portfolio::same_market_snapshot(s.market_binding(), &legacy.market)
+        }) {
+            self.clear();
+        }
+        let availability = if self.installed.is_some() {
+            crate::FrtbCtpImaAvailability::Proposal
+        } else {
+            crate::FrtbCtpImaAvailability::Unavailable
+        };
+        crate::FrtbCtpImaWorkstationFrame {
+            legacy,
+            snapshot: self.installed.clone(),
+            availability,
+        }
+    }
+
+    pub fn render_dashboard(
+        &self,
+        frame: &crate::FrtbCtpImaWorkstationFrame,
+        ansi_color: bool,
+    ) -> String {
+        let mut text = self.inner.render_dashboard(&frame.legacy, ansi_color);
+        if let Some(s) = &frame.snapshot {
+            text.push_str(&s.render_panel());
+        } else {
+            text.push_str(
+                "\nFRTB-CTP/IMA/QCCP proposal unavailable (not installed or invalidated)\n",
+            );
+        }
+        text
+    }
+}

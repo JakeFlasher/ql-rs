@@ -1,0 +1,984 @@
+use ql_ad::{Dual2, Real, TapeScope};
+use ql_credit::*;
+use ql_curves::{DiscountCurve, YieldTermStructure};
+use ql_time::Date;
+
+fn sample_discount_curve(ref_date: Date) -> DiscountCurve<f64> {
+    let pillars = vec![0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0];
+    let dfs = pillars.iter().map(|&t| (-0.03 * t).exp()).collect();
+    DiscountCurve::new(ref_date, pillars, dfs)
+}
+
+fn sample_discount_curve_ad<T: Real>(ref_date: Date) -> DiscountCurve<T> {
+    let pillars = vec![0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0];
+    let dfs = pillars
+        .iter()
+        .map(|&t| T::from_f64((-0.03 * t).exp()))
+        .collect();
+    DiscountCurve::new(ref_date, pillars, dfs)
+}
+
+fn build_125_inhomogeneous_cdx_basket(ref_date: Date) -> Vec<InhomogeneousIssuerSpec<f64>> {
+    (0..125)
+        .map(|i| {
+            let weight = 0.7 + 0.6 * ((i * 37 + 11) % 125) as f64 / 124.0;
+            let recovery = 0.22 + 0.36 * ((i * 53 + 7) % 125) as f64 / 124.0;
+            let h1 = 0.004 + 0.032 * ((i * 19 + 3) % 125) as f64 / 124.0;
+            let h3 = h1 * (1.08 + 0.15 * ((i % 5) as f64) / 4.0);
+            let h5 = h3 * (1.05 + 0.10 * ((i % 7) as f64) / 6.0);
+            let curve =
+                SurvivalProbabilityCurve::new(ref_date, vec![1.0, 3.0, 5.0], vec![h1, h3, h5]);
+            InhomogeneousIssuerSpec::from_survival_curve(weight, recovery, curve)
+        })
+        .collect()
+}
+
+#[test]
+fn hull_white_bucketing_exact_conservation_and_fft_agreement_125_names() {
+    let ref_date = Date::from_ymd(2025, 1, 15).unwrap();
+    let discount = sample_discount_curve(ref_date);
+    let issuers = build_125_inhomogeneous_cdx_basket(ref_date);
+
+    // 1. Direct conditional loss distribution conservation check on N=125 inhomogeneous names.
+    let weight_sum: f64 = issuers.iter().map(|x| x.notional_weight).sum();
+    let losses: Vec<f64> = issuers
+        .iter()
+        .map(|x| (x.notional_weight / weight_sum) * (1.0 - x.recovery_rate))
+        .collect();
+    let cond_probs: Vec<f64> = issuers
+        .iter()
+        .enumerate()
+        .map(|(i, x)| {
+            let q = 1.0 - x.survival_curve.as_ref().unwrap().survival_probability(5.0);
+            (q * (0.65 + 0.7 * ((i * 17) % 29) as f64 / 28.0)).clamp(1e-4, 0.95)
+        })
+        .collect();
+    let exact_cond_mean: f64 = losses.iter().zip(&cond_probs).map(|(l, p)| l * p).sum();
+
+    let (hw_levels, hw_masses) =
+        hull_white_mean_preserving_bucketing(&losses, &cond_probs, 400).unwrap();
+    let hw_mass_sum: f64 = hw_masses.iter().sum();
+    let hw_mean: f64 = hw_levels.iter().zip(&hw_masses).map(|(a, m)| a * m).sum();
+    assert!(
+        (hw_mass_sum - 1.0).abs() < 1e-14,
+        "Hull-White mass conservation violated: {}",
+        (hw_mass_sum - 1.0).abs()
+    );
+    assert!(
+        (hw_mean - exact_cond_mean).abs() < 1e-14,
+        "Hull-White first-moment conservation violated: {}",
+        (hw_mean - exact_cond_mean).abs()
+    );
+
+    let (fft_levels, fft_masses) = laurent_gregory_lattice_fft(&losses, &cond_probs, 12).unwrap();
+    let fft_mass_sum: f64 = fft_masses.iter().sum();
+    let fft_mean: f64 = fft_levels.iter().zip(&fft_masses).map(|(a, m)| a * m).sum();
+    assert!((fft_mass_sum - 1.0).abs() < 1e-14);
+    assert!((fft_mean - exact_cond_mean).abs() < 1e-14);
+
+    // 2. Unconditional N=125 heterogeneous Gaussian factor copula: Bucketing vs FFT agreement.
+    let loadings: Vec<f64> = (0..125)
+        .map(|i| 0.35 + 0.30 * ((i * 23 + 5) % 125) as f64 / 124.0)
+        .collect();
+    let copula = FactorCopulaFamily::Gaussian { loadings };
+    let dist_hw = compute_portfolio_loss_distribution(
+        &issuers,
+        &copula,
+        LossAggregationMethod::MeanPreservingBucketing { buckets: 600 },
+        5.0,
+    )
+    .unwrap();
+    let dist_fft = compute_portfolio_loss_distribution(
+        &issuers,
+        &copula,
+        LossAggregationMethod::ExactLatticeFft { grid_power: 12 },
+        5.0,
+    )
+    .unwrap();
+
+    assert!(dist_hw.mass_conservation_error() < 1e-14);
+    assert!(dist_hw.mean_conservation_error() < 1e-14);
+    assert!(dist_fft.mass_conservation_error() < 1e-14);
+    assert!(dist_fft.mean_conservation_error() < 1e-14);
+
+    for (a, d) in [
+        (0.00, 0.03),
+        (0.03, 0.07),
+        (0.07, 0.10),
+        (0.10, 0.15),
+        (0.15, 0.30),
+        (0.30, 1.00),
+    ] {
+        let etl_hw = dist_hw.expected_tranche_loss(a, d);
+        let etl_fft = dist_fft.expected_tranche_loss(a, d);
+        assert!(
+            (etl_hw - etl_fft).abs() < 2.5e-5,
+            "tranche [{a}, {d}] ETL mismatch: hw={etl_hw}, fft={etl_fft}"
+        );
+    }
+
+    // Verify full ORE-consistent CDO tranche valuation including super-senior [0.30, 1.00]
+    // zero-recovery write-down adjustment and accrual-on-default.
+    let payment_times: Vec<f64> = (1..=10).map(|k| 0.5 * k as f64).collect();
+    for (a, d) in [(0.03, 0.07), (0.30, 1.00)] {
+        let spec = CopulaCdoTrancheSpec {
+            side: ProtectionSide::Buyer,
+            notional: 10_000_000.0,
+            attachment: a,
+            detachment: d,
+            running_spread: 0.01,
+            upfront: 0.0,
+            payment_times: payment_times.clone(),
+            accrual_fractions: vec![],
+            settles_accrual: true,
+        };
+        let val_hw = price_copula_cdo_tranche(
+            &spec,
+            &issuers,
+            &copula,
+            LossAggregationMethod::MeanPreservingBucketing { buckets: 500 },
+            &discount,
+        )
+        .unwrap();
+        let val_fft = price_copula_cdo_tranche(
+            &spec,
+            &issuers,
+            &copula,
+            LossAggregationMethod::ExactLatticeFft { grid_power: 12 },
+            &discount,
+        )
+        .unwrap();
+        assert!(val_hw.accrual_on_default_npv > 0.0);
+        assert!(
+            (val_hw.fair_spread - val_fft.fair_spread).abs() < 2e-5,
+            "tranche [{a}, {d}] fair spread mismatch: hw={}, fft={}",
+            val_hw.fair_spread,
+            val_fft.fair_spread
+        );
+    }
+}
+
+#[test]
+fn full_capital_structure_partition_across_all_five_copula_families() {
+    let ref_date = Date::from_ymd(2025, 1, 15).unwrap();
+    let n = 25usize;
+    let issuers: Vec<InhomogeneousIssuerSpec<f64>> = (0..n)
+        .map(|i| {
+            let w = 0.8 + 0.5 * (i as f64) / (n - 1) as f64;
+            let rec = 0.25 + 0.30 * ((i * 7 + 3) % n) as f64 / (n - 1) as f64;
+            let h = 0.008 + 0.028 * ((i * 11 + 2) % n) as f64 / (n - 1) as f64;
+            let curve = SurvivalProbabilityCurve::new(ref_date, vec![5.0], vec![h]);
+            InhomogeneousIssuerSpec::from_survival_curve(w, rec, curve)
+        })
+        .collect();
+
+    let loadings: Vec<f64> = (0..n)
+        .map(|i| 0.30 + 0.35 * (i as f64) / (n - 1) as f64)
+        .collect();
+    let sector_assignments: Vec<usize> = (0..n).map(|i| i % 3).collect();
+
+    let families = [
+        (
+            "Gaussian",
+            FactorCopulaFamily::Gaussian {
+                loadings: loadings.clone(),
+            },
+        ),
+        (
+            "StudentT",
+            FactorCopulaFamily::StudentT {
+                loadings: loadings.clone(),
+                df_market: 4.5,
+            },
+        ),
+        (
+            "DoubleT",
+            FactorCopulaFamily::DoubleT {
+                loadings: loadings.clone(),
+                df_market: 5.0,
+                df_idiosyncratic: 6.0,
+            },
+        ),
+        ("Clayton", FactorCopulaFamily::Clayton { theta: 0.85 }),
+        (
+            "MarshallOlkin",
+            FactorCopulaFamily::MarshallOlkin {
+                systemic_intensity: 0.18,
+                sector_intensities: vec![0.12, 0.25, 0.08],
+                sector_assignments,
+            },
+        ),
+    ];
+
+    let partition = [0.0, 0.03, 0.07, 0.10, 0.15, 0.30, 1.0];
+    for (name, family) in &families {
+        for method in [
+            LossAggregationMethod::MeanPreservingBucketing { buckets: 250 },
+            LossAggregationMethod::ExactLatticeFft { grid_power: 9 },
+        ] {
+            let dist = compute_portfolio_loss_distribution(&issuers, family, method, 5.0).unwrap();
+            assert!(
+                dist.mass_conservation_error() < 1e-13,
+                "{name} ({method:?}) mass error: {}",
+                dist.mass_conservation_error()
+            );
+            let sum_etl: f64 = partition
+                .windows(2)
+                .map(|w| dist.expected_tranche_loss(w[0], w[1]))
+                .sum();
+            let err = (sum_etl - dist.analytical_pool_expected_loss).abs();
+            assert!(
+                err < 1e-13,
+                "{name} ({method:?}) capital-structure partition error: {err} (sum={sum_etl}, el={})",
+                dist.analytical_pool_expected_loss
+            );
+        }
+    }
+}
+
+#[test]
+fn inhomogeneous_kth_to_default_sum_identity_and_valuation_across_families() {
+    let ref_date = Date::from_ymd(2025, 1, 15).unwrap();
+    let discount = sample_discount_curve(ref_date);
+    let n = 12usize;
+    let issuers: Vec<InhomogeneousIssuerSpec<f64>> = (0..n)
+        .map(|i| {
+            let w = 0.85 + 0.3 * (i as f64) / (n - 1) as f64;
+            let rec = 0.30 + 0.25 * ((i * 5 + 1) % n) as f64 / (n - 1) as f64;
+            let h = 0.010 + 0.035 * ((i * 3 + 2) % n) as f64 / (n - 1) as f64;
+            let curve = SurvivalProbabilityCurve::new(ref_date, vec![2.0, 5.0], vec![h, 1.15 * h]);
+            InhomogeneousIssuerSpec::from_survival_curve(w, rec, curve)
+        })
+        .collect();
+
+    let horizon = 5.0;
+    let sum_qi: f64 = issuers
+        .iter()
+        .map(|iss| {
+            1.0 - iss
+                .survival_curve
+                .as_ref()
+                .unwrap()
+                .survival_probability(horizon)
+        })
+        .sum();
+
+    let loadings: Vec<f64> = (0..n)
+        .map(|i| 0.25 + 0.4 * (i as f64) / (n - 1) as f64)
+        .collect();
+    let families = [
+        FactorCopulaFamily::Gaussian {
+            loadings: loadings.clone(),
+        },
+        FactorCopulaFamily::StudentT {
+            loadings: loadings.clone(),
+            df_market: 5.0,
+        },
+        FactorCopulaFamily::DoubleT {
+            loadings,
+            df_market: 4.5,
+            df_idiosyncratic: 5.5,
+        },
+        FactorCopulaFamily::Clayton { theta: 0.65 },
+        FactorCopulaFamily::MarshallOlkin {
+            systemic_intensity: 0.15,
+            sector_intensities: vec![0.10, 0.22],
+            sector_assignments: (0..n).map(|i| i % 2).collect(),
+        },
+    ];
+
+    for (idx, family) in families.iter().enumerate() {
+        let kth_probs =
+            inhomogeneous_kth_to_default_probabilities(&issuers, family, horizon).unwrap();
+        assert_eq!(kth_probs.len(), n);
+        // P(tau_(1) <= t) >= P(tau_(2) <= t) >= ... >= P(tau_(N) <= t)
+        for pair in kth_probs.windows(2) {
+            assert!(pair[0] >= pair[1] - 1e-14);
+        }
+        let sum_kth: f64 = kth_probs.iter().sum();
+        let err = (sum_kth - sum_qi).abs();
+        assert!(
+            err < 1e-13,
+            "family #{idx} k-th-to-default sum identity error: {err} ({sum_kth} vs {sum_qi})"
+        );
+    }
+
+    // Verify k-th-to-default spread monotonicity and protection leg partition on Gaussian copula.
+    let payment_times = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+    let mut prev_spread = f64::INFINITY;
+    let mut sum_prot = 0.0;
+    for k in 1..=n {
+        let spec = InhomogeneousKthToDefaultSpec {
+            side: ProtectionSide::Buyer,
+            k,
+            notional: 1.0,
+            running_spread: 0.01,
+            payment_times: payment_times.clone(),
+            accrual_fractions: vec![],
+            settles_accrual: true,
+        };
+        let val =
+            price_inhomogeneous_kth_to_default(&spec, &issuers, &families[0], &discount).unwrap();
+        assert!(
+            val.fair_spread <= prev_spread + 1e-12,
+            "k={k} spread {} exceeded k={} spread {prev_spread}",
+            val.fair_spread,
+            k - 1
+        );
+        prev_spread = val.fair_spread;
+        sum_prot += val.protection_leg_npv;
+    }
+    // Compare sum_{k=1}^N V_prot^(k) against sum_{i=1}^N weighted single-name midpoint protection.
+    let w_sum: f64 = issuers.iter().map(|x| x.notional_weight).sum();
+    let mut single_name_prot_sum = 0.0;
+    for iss in &issuers {
+        let eff_lgd = (iss.notional_weight / w_sum) * (n as f64) * (1.0 - iss.recovery_rate);
+        let c = iss.survival_curve.as_ref().unwrap();
+        let mut prev_t = 0.0;
+        for &t in &payment_times {
+            let dq = c.survival_probability(prev_t) - c.survival_probability(t);
+            single_name_prot_sum += discount.discount_factor(0.5 * (prev_t + t)) * dq * eff_lgd;
+            prev_t = t;
+        }
+    }
+    assert!(
+        (sum_prot - single_name_prot_sum).abs() < 1e-13,
+        "leave-one-out cavity protection partition error: {}",
+        (sum_prot - single_name_prot_sum).abs()
+    );
+}
+
+#[test]
+fn asymptotic_copula_limits_student_t_double_t_and_clayton() {
+    let ref_date = Date::from_ymd(2025, 1, 15).unwrap();
+    let n = 20usize;
+    let issuers: Vec<InhomogeneousIssuerSpec<f64>> = (0..n)
+        .map(|i| {
+            let w = 1.0 + 0.25 * (i as f64) / (n - 1) as f64;
+            let rec = 0.35 + 0.15 * ((i * 3) % n) as f64 / (n - 1) as f64;
+            let q = 0.02 + 0.08 * ((i * 7 + 1) % n) as f64 / (n - 1) as f64;
+            InhomogeneousIssuerSpec::from_single_horizon_prob(w, rec, q)
+        })
+        .collect();
+    let _ = ref_date;
+    let loadings: Vec<f64> = (0..n)
+        .map(|i| 0.35 + 0.25 * (i as f64) / (n - 1) as f64)
+        .collect();
+    let method = LossAggregationMethod::MeanPreservingBucketing { buckets: 300 };
+
+    let dist_gauss = compute_portfolio_loss_distribution(
+        &issuers,
+        &FactorCopulaFamily::Gaussian {
+            loadings: loadings.clone(),
+        },
+        method,
+        5.0,
+    )
+    .unwrap();
+    let dist_st_inf = compute_portfolio_loss_distribution(
+        &issuers,
+        &FactorCopulaFamily::StudentT {
+            loadings: loadings.clone(),
+            df_market: 50_000.0,
+        },
+        method,
+        5.0,
+    )
+    .unwrap();
+    let dist_dt_inf = compute_portfolio_loss_distribution(
+        &issuers,
+        &FactorCopulaFamily::DoubleT {
+            loadings,
+            df_market: 50_000.0,
+            df_idiosyncratic: 50_000.0,
+        },
+        method,
+        5.0,
+    )
+    .unwrap();
+
+    for (a, d) in [(0.0, 0.03), (0.03, 0.07), (0.07, 0.15), (0.15, 1.0)] {
+        let eg = dist_gauss.expected_tranche_loss(a, d);
+        let est = dist_st_inf.expected_tranche_loss(a, d);
+        let edt = dist_dt_inf.expected_tranche_loss(a, d);
+        assert!(
+            (eg - est).abs() < 5e-6,
+            "StudentT(nu->inf) vs Gaussian [{a},{d}]: {est} vs {eg}"
+        );
+        assert!(
+            (eg - edt).abs() < 5e-6,
+            "DoubleT(nu->inf) vs Gaussian [{a},{d}]: {edt} vs {eg}"
+        );
+    }
+
+    // Clayton(theta -> 0+) -> independence == Gaussian(loadings = 0) == MarshallOlkin(0, [])
+    let dist_indep = compute_portfolio_loss_distribution(
+        &issuers,
+        &FactorCopulaFamily::Gaussian {
+            loadings: vec![0.0],
+        },
+        method,
+        5.0,
+    )
+    .unwrap();
+    let dist_clayton_tiny = compute_portfolio_loss_distribution(
+        &issuers,
+        &FactorCopulaFamily::Clayton { theta: 1e-10 },
+        method,
+        5.0,
+    )
+    .unwrap();
+    let dist_mo_zero = compute_portfolio_loss_distribution(
+        &issuers,
+        &FactorCopulaFamily::MarshallOlkin {
+            systemic_intensity: 0.0,
+            sector_intensities: vec![],
+            sector_assignments: vec![],
+        },
+        method,
+        5.0,
+    )
+    .unwrap();
+
+    for (a, d) in [(0.0, 0.03), (0.03, 0.07), (0.07, 0.15), (0.15, 1.0)] {
+        let ei = dist_indep.expected_tranche_loss(a, d);
+        let ec = dist_clayton_tiny.expected_tranche_loss(a, d);
+        let emo = dist_mo_zero.expected_tranche_loss(a, d);
+        assert!(
+            (ei - ec).abs() < 1e-9,
+            "Clayton(theta->0+) vs independence [{a},{d}]: {ec} vs {ei}"
+        );
+        assert!(
+            (ei - emo).abs() < 1e-13,
+            "MarshallOlkin(0) vs independence [{a},{d}]: {emo} vs {ei}"
+        );
+    }
+}
+
+#[test]
+fn arbitrage_violation_detection_non_unique_compound_and_unclamped_steep_skew() {
+    let ref_date = Date::from_ymd(2025, 1, 15).unwrap();
+    let discount = sample_discount_curve(ref_date);
+    let n = 25usize;
+    let index_issuers: Vec<InhomogeneousIssuerSpec<f64>> = (0..n)
+        .map(|i| {
+            let h = 0.009 + 0.008 * (i as f64) / (n - 1) as f64;
+            let curve = SurvivalProbabilityCurve::new(ref_date, vec![5.0], vec![h]);
+            InhomogeneousIssuerSpec::from_survival_curve(1.0, 0.40, curve)
+        })
+        .collect();
+    let payment_times = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+    let method = LossAggregationMethod::MeanPreservingBucketing { buckets: 240 };
+
+    // Helper to synthesize base-tranche quotes from chosen base correlations [rho_1, ..., rho_m].
+    let make_quotes_from_base_rhos = |detachments: &[f64], rhos: &[f64]| {
+        let mut quotes = Vec::new();
+        let mut prev_prot_pool = 0.0;
+        let mut prev_ann_pool = 0.0;
+        let mut prev_k = 0.0;
+        for (&k, &rho) in detachments.iter().zip(rhos.iter()) {
+            let spec = CopulaCdoTrancheSpec {
+                side: ProtectionSide::Buyer,
+                notional: k,
+                attachment: 0.0,
+                detachment: k,
+                running_spread: 0.01,
+                upfront: 0.0,
+                payment_times: payment_times.clone(),
+                accrual_fractions: vec![],
+                settles_accrual: true,
+            };
+            let copula = FactorCopulaFamily::Gaussian {
+                loadings: vec![rho.sqrt()],
+            };
+            let v = price_copula_cdo_tranche(&spec, &index_issuers, &copula, method, &discount)
+                .unwrap();
+            let tr_prot = v.protection_leg_npv - prev_prot_pool;
+            let tr_ann = v.risky_annuity - prev_ann_pool;
+            let width = k - prev_k;
+            let fair_s = tr_prot / tr_ann;
+            quotes.push(BaseTrancheMarketQuote {
+                attachment: prev_k,
+                detachment: k,
+                running_spread: fair_s,
+                upfront: 0.0 * width,
+            });
+            prev_prot_pool = v.protection_leg_npv;
+            prev_ann_pool = v.risky_annuity;
+            prev_k = k;
+        }
+        quotes
+    };
+
+    // 1. Non-concave market quotes (extreme correlation jump at 7% followed by lower/flat
+    // correlation at 10% causing s_2 < s_3) MUST trigger BaseCorrelationArbitrageViolation!
+    let bad_detachments = [0.03, 0.07, 0.10, 0.15, 0.30];
+    let bad_rhos = [0.12, 0.45, 0.44, 0.46, 0.62];
+    let bad_quotes = make_quotes_from_base_rhos(&bad_detachments, &bad_rhos);
+    let err = calibrate_arbitrage_free_etl_surface(
+        &bad_quotes,
+        &index_issuers,
+        BaseCorrelationCopulaKind::Gaussian,
+        method,
+        &discount,
+        &payment_times,
+        &[],
+        true,
+    )
+    .unwrap_err();
+    match err {
+        BespokeCopulaError::BaseCorrelationArbitrageViolation {
+            detachment,
+            left_slope,
+            right_slope,
+        } => {
+            assert!(detachment > 0.0 && detachment <= 0.30);
+            assert!(
+                left_slope < right_slope,
+                "expected convexity breach left_slope ({left_slope}) < right_slope ({right_slope})"
+            );
+        }
+        other => panic!("expected BaseCorrelationArbitrageViolation, got {other:?}"),
+    }
+
+    // 2. NonUniqueCompoundCorrelation on hump-shaped mezzanine tranche [0.07, 0.10] (above EL_pool = 3.77%):
+    // At rho -> 0+, spread -> 0; at rho ~ 0.35, spread peaks; at rho = 0.85, spread drops below peak,
+    // guaranteeing two distinct compound correlation roots by the Intermediate Value Theorem!
+    let mezz_spec = CopulaCdoTrancheSpec {
+        side: ProtectionSide::Buyer,
+        notional: 1.0,
+        attachment: 0.07,
+        detachment: 0.10,
+        running_spread: 0.01,
+        upfront: 0.0,
+        payment_times: payment_times.clone(),
+        accrual_fractions: vec![],
+        settles_accrual: true,
+    };
+    let mezz_val = price_copula_cdo_tranche(
+        &mezz_spec,
+        &index_issuers,
+        &FactorCopulaFamily::Gaussian {
+            loadings: vec![0.85_f64.sqrt()],
+        },
+        method,
+        &discount,
+    )
+    .unwrap();
+    let mezz_quote = BaseTrancheMarketQuote {
+        attachment: 0.07,
+        detachment: 0.10,
+        running_spread: mezz_val.fair_spread,
+        upfront: 0.0,
+    };
+    let comp_err = calibrate_compound_correlation(
+        &mezz_quote,
+        &index_issuers,
+        BaseCorrelationCopulaKind::Gaussian,
+        method,
+        &discount,
+        &payment_times,
+        &[],
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(
+        comp_err,
+        BespokeCopulaError::NonUniqueCompoundCorrelation {
+            attachment: 0.07,
+            detachment: 0.10
+        }
+    );
+
+    // 3. Steep arbitrage-free correlation skew: verify strictly non-negative interpolated
+    // mezzanine ETL and protection across the entire [0, 1 - R_bar] domain WITHOUT clamping!
+    let steep_detachments = [0.03, 0.07, 0.10, 0.15, 0.30];
+    let steep_rhos = [0.10, 0.19, 0.26, 0.36, 0.54];
+    let steep_quotes = make_quotes_from_base_rhos(&steep_detachments, &steep_rhos);
+    let surface = calibrate_arbitrage_free_etl_surface(
+        &steep_quotes,
+        &index_issuers,
+        BaseCorrelationCopulaKind::Gaussian,
+        method,
+        &discount,
+        &payment_times,
+        &[],
+        true,
+    )
+    .unwrap();
+
+    for (&r_cal, &r_true) in surface.base_correlations.iter().zip(&steep_rhos) {
+        assert!((r_cal - r_true).abs() < 1e-9);
+    }
+
+    // Check global monotonicity S'(K) >= 0 and concavity S''(K) <= 0 on 200 fine points.
+    for j in 0..200 {
+        let k0 = 0.60 * (j as f64) / 200.0;
+        let k1 = 0.60 * ((j + 1) as f64) / 200.0;
+        let slice_etl = surface.expected_tranche_loss(k0, k1);
+        assert!(
+            slice_etl >= 0.0,
+            "negative interpolated slice ETL on [{k0}, {k1}]: {slice_etl}"
+        );
+        let d1 = surface.etl_spline.derivative(0.5 * (k0 + k1));
+        let d2 = surface.etl_spline.second_derivative(0.5 * (k0 + k1));
+        assert!(
+            (-1e-14..=1.0 + 1e-14).contains(&d1),
+            "invalid loss tail probability S'(K) = {d1}"
+        );
+        assert!(
+            d2 <= 1e-12,
+            "positive spline curvature (negative loss density) S''(K) = {d2}"
+        );
+    }
+
+    // Price off-pillar mezzanine bespoke tranche on the steep skew and verify every coupon
+    // period ETL increment and protection leg NPV are strictly positive.
+    let bespoke_spec = BespokeCdoTrancheSpec {
+        side: ProtectionSide::Buyer,
+        notional: 5_000_000.0,
+        attachment: 0.055,
+        detachment: 0.085,
+        running_spread: 0.01,
+        upfront: 0.0,
+        el_ratio_exponent_gamma: 1.0,
+        payment_times: payment_times.clone(),
+        accrual_fractions: vec![],
+        settles_accrual: true,
+    };
+    let besp_val =
+        price_bespoke_cdo_tranche(&bespoke_spec, &index_issuers, &surface, &discount).unwrap();
+    assert!(besp_val.protection_leg_npv > 0.0);
+    assert!(besp_val.fair_spread > 0.0);
+    let mut prev_e = 0.0;
+    for &e in &besp_val.expected_tranche_losses {
+        assert!(e >= prev_e, "non-monotone coupon ETL: {e} < {prev_e}");
+        prev_e = e;
+    }
+}
+
+#[test]
+fn dual2_ift_sensitivities_match_bumped_recalibration_and_swaption_put_call_parity() {
+    let ref_date = Date::from_ymd(2025, 1, 15).unwrap();
+    let n = 10usize;
+    let payment_times = vec![1.0, 3.0, 5.0];
+    let method = LossAggregationMethod::MeanPreservingBucketing { buckets: 150 };
+
+    let base_hazards: Vec<f64> = (0..n).map(|i| 0.010 + 0.002 * i as f64).collect();
+    let base_recoveries: Vec<f64> = (0..n).map(|i| 0.35 + 0.01 * i as f64).collect();
+    let bespoke_hazards: Vec<f64> = (0..n).map(|i| 0.014 + 0.0025 * i as f64).collect();
+    let bespoke_recoveries: Vec<f64> = (0..n).map(|i| 0.32 + 0.012 * i as f64).collect();
+
+    let build_issuers_f64 = |hs: &[f64], rs: &[f64]| -> Vec<InhomogeneousIssuerSpec<f64>> {
+        hs.iter()
+            .zip(rs.iter())
+            .map(|(&h, &r)| {
+                InhomogeneousIssuerSpec::from_survival_curve(
+                    1.0,
+                    r,
+                    SurvivalProbabilityCurve::new(ref_date, vec![5.0], vec![h]),
+                )
+            })
+            .collect()
+    };
+
+    let discount_f64 = sample_discount_curve(ref_date);
+    let idx_f64 = build_issuers_f64(&base_hazards, &base_recoveries);
+
+    // Synthesize arbitrage-free market quotes at detachments [0.03, 0.07, 0.15].
+    let detachments = [0.03, 0.07, 0.15];
+    let target_rhos = [0.14, 0.24, 0.38];
+    let mut quotes_f64 = Vec::new();
+    let mut prev_p = 0.0;
+    let mut prev_a = 0.0;
+    let mut prev_k = 0.0;
+    for (&k, &rho) in detachments.iter().zip(&target_rhos) {
+        let spec = CopulaCdoTrancheSpec {
+            side: ProtectionSide::Buyer,
+            notional: k,
+            attachment: 0.0,
+            detachment: k,
+            running_spread: 0.01,
+            upfront: 0.0,
+            payment_times: payment_times.clone(),
+            accrual_fractions: vec![],
+            settles_accrual: true,
+        };
+        let v = price_copula_cdo_tranche(
+            &spec,
+            &idx_f64,
+            &FactorCopulaFamily::Gaussian {
+                loadings: vec![rho.sqrt()],
+            },
+            method,
+            &discount_f64,
+        )
+        .unwrap();
+        let s = (v.protection_leg_npv - prev_p) / (v.risky_annuity - prev_a);
+        quotes_f64.push(BaseTrancheMarketQuote {
+            attachment: prev_k,
+            detachment: k,
+            running_spread: s,
+            upfront: 0.0,
+        });
+        prev_p = v.protection_leg_npv;
+        prev_a = v.risky_annuity;
+        prev_k = k;
+    }
+
+    // Generic evaluator returning (rho_B*(0.07), bespoke_npv) for arbitrary Real T!
+    let eval_pipeline = |spread_shift_q1: Dual2<1>,
+                         idx_h0_shift: Dual2<1>,
+                         besp_r0_shift: Dual2<1>|
+     -> (Dual2<1>, Dual2<1>) {
+        let disc = sample_discount_curve_ad::<Dual2<1>>(ref_date);
+        let idx_iss: Vec<InhomogeneousIssuerSpec<Dual2<1>>> = (0..n)
+            .map(|i| {
+                let h = if i == 0 {
+                    Dual2::from_value(base_hazards[i]) + idx_h0_shift
+                } else {
+                    Dual2::from_value(base_hazards[i])
+                };
+                let r = Dual2::from_value(base_recoveries[i]);
+                InhomogeneousIssuerSpec::from_survival_curve(
+                    Dual2::one(),
+                    r,
+                    SurvivalProbabilityCurve::new(ref_date, vec![5.0], vec![h]),
+                )
+            })
+            .collect();
+        let besp_iss: Vec<InhomogeneousIssuerSpec<Dual2<1>>> = (0..n)
+            .map(|i| {
+                let h = Dual2::from_value(bespoke_hazards[i]);
+                let r = if i == 0 {
+                    Dual2::from_value(bespoke_recoveries[i]) + besp_r0_shift
+                } else {
+                    Dual2::from_value(bespoke_recoveries[i])
+                };
+                InhomogeneousIssuerSpec::from_survival_curve(
+                    Dual2::one(),
+                    r,
+                    SurvivalProbabilityCurve::new(ref_date, vec![5.0], vec![h]),
+                )
+            })
+            .collect();
+        let mut qs: Vec<BaseTrancheMarketQuote<Dual2<1>>> = quotes_f64
+            .iter()
+            .map(|q| BaseTrancheMarketQuote {
+                attachment: q.attachment,
+                detachment: q.detachment,
+                running_spread: Dual2::from_value(q.running_spread),
+                upfront: Dual2::from_value(q.upfront),
+            })
+            .collect();
+        qs[1].running_spread += spread_shift_q1;
+
+        let surf = calibrate_arbitrage_free_etl_surface(
+            &qs,
+            &idx_iss,
+            BaseCorrelationCopulaKind::Gaussian,
+            method,
+            &disc,
+            &payment_times,
+            &[],
+            true,
+        )
+        .unwrap();
+        let bspec = BespokeCdoTrancheSpec {
+            side: ProtectionSide::Buyer,
+            notional: Dual2::from_value(1.0),
+            attachment: 0.04,
+            detachment: 0.09,
+            running_spread: Dual2::from_value(0.02),
+            upfront: Dual2::zero(),
+            el_ratio_exponent_gamma: Dual2::one(),
+            payment_times: payment_times.clone(),
+            accrual_fractions: vec![],
+            settles_accrual: true,
+        };
+        let bval = price_bespoke_cdo_tranche(&bspec, &besp_iss, &surf, &disc).unwrap();
+        (surf.base_correlations[1], bval.npv)
+    };
+
+    // 1. Sensitivity wrt quote[1] running spread (1st and 2nd order Dual2 vs bumped recalibration):
+    let zero = Dual2::<1>::zero();
+    let seed = Dual2::<1>::variable(0.0, 0);
+    let (rho_ad, npv_ad) = eval_pipeline(seed, zero, zero);
+    let eps_s = 1e-4;
+    let (rho_p, npv_p) = eval_pipeline(Dual2::from_value(eps_s), zero, zero);
+    let (rho_m, npv_m) = eval_pipeline(Dual2::from_value(-eps_s), zero, zero);
+    let (rho_p2, npv_p2) = eval_pipeline(Dual2::from_value(2.0 * eps_s), zero, zero);
+    let (rho_m2, npv_m2) = eval_pipeline(Dual2::from_value(-2.0 * eps_s), zero, zero);
+    let fd1_rho = (-rho_p2.val + 8.0 * rho_p.val - 8.0 * rho_m.val + rho_m2.val) / (12.0 * eps_s);
+    let fd2_rho = (-rho_p2.val + 16.0 * rho_p.val - 30.0 * rho_ad.val + 16.0 * rho_m.val
+        - rho_m2.val)
+        / (12.0 * eps_s * eps_s);
+    let fd1_npv = (-npv_p2.val + 8.0 * npv_p.val - 8.0 * npv_m.val + npv_m2.val) / (12.0 * eps_s);
+    let fd2_npv = (-npv_p2.val + 16.0 * npv_p.val - 30.0 * npv_ad.val + 16.0 * npv_m.val
+        - npv_m2.val)
+        / (12.0 * eps_s * eps_s);
+    assert!(
+        (rho_ad.d1[0] - fd1_rho).abs() < 1e-7,
+        "d(rho)/d(spread): ad={} vs fd={fd1_rho}",
+        rho_ad.d1[0]
+    );
+    assert!(
+        (rho_ad.d2[0][0] - fd2_rho).abs() / fd2_rho.abs().max(1.0) < 1e-7,
+        "d2(rho)/d(spread)^2: ad={} vs fd={fd2_rho}",
+        rho_ad.d2[0][0]
+    );
+    assert!(
+        (npv_ad.d1[0] - fd1_npv).abs() < 1e-7,
+        "d(npv)/d(spread): ad={} vs fd={fd1_npv}",
+        npv_ad.d1[0]
+    );
+    assert!(
+        (npv_ad.d2[0][0] - fd2_npv).abs() / fd2_npv.abs().max(1.0) < 1e-7,
+        "d2(npv)/d(spread)^2: ad={} vs fd={fd2_npv}",
+        npv_ad.d2[0][0]
+    );
+
+    // 2. Sensitivity wrt index issuer hazard rate h_0 (1st and 2nd order Dual2 vs bumped recalibration):
+    let (rho_h, npv_h) = eval_pipeline(zero, seed, zero);
+    let eps_h = 1e-4;
+    let (rho_hp, npv_hp) = eval_pipeline(zero, Dual2::from_value(eps_h), zero);
+    let (rho_hm, npv_hm) = eval_pipeline(zero, Dual2::from_value(-eps_h), zero);
+    let (rho_hp2, npv_hp2) = eval_pipeline(zero, Dual2::from_value(2.0 * eps_h), zero);
+    let (rho_hm2, npv_hm2) = eval_pipeline(zero, Dual2::from_value(-2.0 * eps_h), zero);
+    let fd1_rho_h =
+        (-rho_hp2.val + 8.0 * rho_hp.val - 8.0 * rho_hm.val + rho_hm2.val) / (12.0 * eps_h);
+    let fd2_rho_h = (-rho_hp2.val + 16.0 * rho_hp.val - 30.0 * rho_h.val + 16.0 * rho_hm.val
+        - rho_hm2.val)
+        / (12.0 * eps_h * eps_h);
+    let fd1_npv_h =
+        (-npv_hp2.val + 8.0 * npv_hp.val - 8.0 * npv_hm.val + npv_hm2.val) / (12.0 * eps_h);
+    let fd2_npv_h = (-npv_hp2.val + 16.0 * npv_hp.val - 30.0 * npv_h.val + 16.0 * npv_hm.val
+        - npv_hm2.val)
+        / (12.0 * eps_h * eps_h);
+    assert!(
+        (rho_h.d1[0] - fd1_rho_h).abs() < 1e-7,
+        "d(rho)/d(hazard): ad={} vs fd={fd1_rho_h}",
+        rho_h.d1[0]
+    );
+    assert!(
+        (rho_h.d2[0][0] - fd2_rho_h).abs() / fd2_rho_h.abs().max(1.0) < 1e-7,
+        "d2(rho)/d(hazard)^2: ad={} vs fd={fd2_rho_h}",
+        rho_h.d2[0][0]
+    );
+    assert!((npv_h.d1[0] - fd1_npv_h).abs() < 1e-7);
+    assert!((npv_h.d2[0][0] - fd2_npv_h).abs() / fd2_npv_h.abs().max(1.0) < 1e-7);
+
+    // 3. Sensitivity wrt bespoke issuer recovery rate R_0 (1st and 2nd order Dual2 vs FD):
+    let (_, npv_r) = eval_pipeline(zero, zero, seed);
+    let eps_r = 1e-4;
+    let (_, npv_rp) = eval_pipeline(zero, zero, Dual2::from_value(eps_r));
+    let (_, npv_rm) = eval_pipeline(zero, zero, Dual2::from_value(-eps_r));
+    let (_, npv_rp2) = eval_pipeline(zero, zero, Dual2::from_value(2.0 * eps_r));
+    let (_, npv_rm2) = eval_pipeline(zero, zero, Dual2::from_value(-2.0 * eps_r));
+    let fd1_npv_r =
+        (-npv_rp2.val + 8.0 * npv_rp.val - 8.0 * npv_rm.val + npv_rm2.val) / (12.0 * eps_r);
+    let fd2_npv_r = (-npv_rp2.val + 16.0 * npv_rp.val - 30.0 * npv_r.val + 16.0 * npv_rm.val
+        - npv_rm2.val)
+        / (12.0 * eps_r * eps_r);
+    assert!((npv_r.d1[0] - fd1_npv_r).abs() < 1e-7);
+    assert!((npv_r.d2[0][0] - fd2_npv_r).abs() / fd2_npv_r.abs().max(1.0) < 1e-7);
+
+    // 4. Reverse-mode ArenaTape gradient matches Dual2:
+    let guard = TapeScope::guard_with_capacity(65_536);
+    let s_var = TapeScope::with_active(|t| t.input(quotes_f64[1].running_spread));
+    let disc_tv = sample_discount_curve_ad(ref_date);
+    let idx_tv: Vec<_> = (0..n)
+        .map(|i| {
+            InhomogeneousIssuerSpec::from_survival_curve(
+                ql_ad::TapeVar::one(),
+                ql_ad::TapeVar::from_f64(base_recoveries[i]),
+                SurvivalProbabilityCurve::new(
+                    ref_date,
+                    vec![5.0],
+                    vec![ql_ad::TapeVar::from_f64(base_hazards[i])],
+                ),
+            )
+        })
+        .collect();
+    let mut qs_tv: Vec<_> = quotes_f64
+        .iter()
+        .map(|q| BaseTrancheMarketQuote {
+            attachment: q.attachment,
+            detachment: q.detachment,
+            running_spread: ql_ad::TapeVar::from_f64(q.running_spread),
+            upfront: ql_ad::TapeVar::from_f64(q.upfront),
+        })
+        .collect();
+    qs_tv[1].running_spread = s_var;
+    let surf_tv = calibrate_arbitrage_free_etl_surface(
+        &qs_tv,
+        &idx_tv,
+        BaseCorrelationCopulaKind::Gaussian,
+        method,
+        &disc_tv,
+        &payment_times,
+        &[],
+        true,
+    )
+    .unwrap();
+    let adj = TapeScope::gradient_from(surf_tv.base_correlations[1]);
+    let grad_tv = adj.gradient(s_var);
+    let _ = guard.stop();
+    assert!((grad_tv - rho_ad.d1[0]).abs() < 1e-11);
+
+    // 5. Brigo-Morini (arXiv:0812.4156) Credit Index Swaption exact Put-Call Parity across all 5 copulas!
+    let swp_copulas = [
+        FactorCopulaFamily::Gaussian {
+            loadings: vec![0.45],
+        },
+        FactorCopulaFamily::StudentT {
+            loadings: vec![0.45],
+            df_market: 4.5,
+        },
+        FactorCopulaFamily::DoubleT {
+            loadings: vec![0.45],
+            df_market: 5.0,
+            df_idiosyncratic: 5.0,
+        },
+        FactorCopulaFamily::Clayton { theta: 0.7 },
+        FactorCopulaFamily::MarshallOlkin {
+            systemic_intensity: 0.12,
+            sector_intensities: vec![0.10, 0.18],
+            sector_assignments: (0..n).map(|i| i % 2).collect(),
+        },
+    ];
+    let swp_dates: Vec<f64> = (1..=20).map(|k| 0.25 * k as f64).collect();
+    for include_fep in [true, false] {
+        for strike in [0.008, 0.015, 0.030] {
+            for copula in &swp_copulas {
+                let payer_spec = CreditIndexSwaptionSpec {
+                    notional: 10_000_000.0,
+                    index_coupon: 0.01,
+                    strike_spread: strike,
+                    option_expiry: 1.0,
+                    maturity: 5.0,
+                    payment_times: swp_dates.clone(),
+                    spread_volatility: 0.55,
+                    is_payer: true,
+                    include_fep,
+                };
+                let mut rec_spec = payer_spec.clone();
+                rec_spec.is_payer = false;
+
+                let payer =
+                    price_credit_index_swaption(&payer_spec, &idx_f64, copula, &discount_f64)
+                        .unwrap();
+                let receiver =
+                    price_credit_index_swaption(&rec_spec, &idx_f64, copula, &discount_f64)
+                        .unwrap();
+                assert!(payer.npv >= 0.0 && receiver.npv >= 0.0);
+                let parity_err =
+                    ((payer.npv - receiver.npv) - payer.underlying_forward_swap_npv).abs();
+                assert!(
+                    parity_err < 1e-8,
+                    "credit index swaption put-call parity error (fep={include_fep}, K={strike}): {parity_err}"
+                );
+            }
+        }
+    }
+}

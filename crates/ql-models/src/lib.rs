@@ -30,3 +30,9 @@ pub use equity_valuation::*;
 
 pub mod macro_asset_pricing;
 pub use macro_asset_pricing::*;
+
+pub mod contour_and_certified_cos;
+pub use contour_and_certified_cos::*;
+
+pub mod pdv_four_factor;
+pub use pdv_four_factor::*;

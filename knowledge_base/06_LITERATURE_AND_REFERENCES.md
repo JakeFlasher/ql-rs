@@ -26,7 +26,9 @@ These references connect mathematical topics to workspace modules. “Informs”
 
 11. **Bahr Berthold Elsman 2015 Symbolic Financial Contracts** — Symbolic causality and contract rewriting motivate ql-scripting declarative products.
 
-12. [Glasserman & Karmarkar, *Differential ML with a Difference* (2025; revised 2026)](https://arxiv.org/abs/2512.05301) — Discusses derivative-label bias for discontinuous payoffs and alternative estimators; relevant to ql-dml.
+12. [Glasserman & Karmarkar, *Differential ML with a Difference* (2025; revised 2026)](https://arxiv.org/abs/2512.05301) — Derivative-label bias for discontinuous payoffs, leave-one-out Likelihood-Ratio (`LOO-LRM`) and Chen–Glasserman (2007) first-step barrier estimators, and second-order differential regression implemented in `ql-dml::discontinuous_dml` (`generate_terminal_lrm_dataset`, `generate_first_step_barrier_lrm_dataset`, `generate_euler_discontinuous_dataset`, `SecondOrderTwinNet`, `GammaDiffPolynomialRegressor`).
+
+13. **Darbyshire 2023 Pricing and Trading Interest Rate Derivatives** — Hybrid cubic log-discount B-spline + central-bank meeting step + turn-window multi-curve construction and chained second-order adjoint Implicit Function Theorem Cross-Gamma inform `ql-curves::composite_spline_solver` (`CompositeDiscountCurve`, `ChainedMultiCurveSystem`, `solve_chained_multicurve_system`).
 
 ## PDE, Monte Carlo, COS, and RQMC
 
@@ -36,7 +38,7 @@ These references connect mathematical topics to workspace modules. “Informs”
 
 3. **Oancea et al 2019 Functional Accelerating American MC** — Parallel regression and functional-array AMC patterns inform ql-mc::AmcEngine.
 
-4. [Le Floc’h, *More Robust Pricing of European Options Based on Fourier Cosine Series Expansions* (2020)](https://arxiv.org/abs/2005.13248) — The actual identity of the corresponding local PDF. Separately, [Junike & Pankrashkin, *Precise option pricing by the COS method—How to choose the truncation range* (2021/2022)](https://arxiv.org/abs/2109.01030) derives a truncation criterion; the cumulant heuristics in ql-models/ql-levy must not be attributed to that guarantee.
+4. [Le Floc’h, *More Robust Pricing of European Options Based on Fourier Cosine Series Expansions* (2020)](https://arxiv.org/abs/2005.13248) — Local-PDF identity for COS expansions. Separately, [Junike & Pankrashkin, *Precise option pricing by the COS method—How to choose the truncation range* (2021/2022)](https://arxiv.org/abs/2109.01030) derives a moment-based truncation and series-length bound implemented in `ql-models::contour_and_certified_cos::try_certified_cos_price_strip`, whereas legacy `ql-models::cos` and `ql-levy::cos` retain cumulant heuristics that must not be attributed to that guarantee.
 
 5. **Heston Simulation Methods Comparison 2025** — QE versus Euler simulation in Feller-violating regimes informs ql-mc::HestonQeSimulator.
 
@@ -62,9 +64,9 @@ These references connect mathematical topics to workspace modules. “Informs”
 
 7. [ISDA CDS Standard Model documentation](https://cdsmodel.com/documentation.html) — Reference conventions for protection, premium, accrual-on-default and calibration in ql-credit. This is not a claim of complete ISDA implementation/version conformance.
 
-8. **Gairat Gorovoy Shcherbakov 2025 Explicit Local Vol Cheyette Models** — Explicit Cheyette local variance equations inform ql-rates::cheyette.
+8. **Gairat Gorovoy Shcherbakov 2025 Explicit Local Vol Cheyette Models** — Explicit 1F/2F Cheyette local variance equations and Breeden–Litzenberger short-rate density calibration inform `ql-rates::cheyette` and `ql-rates::cheyette_smile_and_rfr` (`explicit_cheyette_1f_local_variance_exact`, `explicit_cheyette_2f_local_variance`, `calibrate_cheyette_short_rate_density`).
 
-9. **Fontana 2023 Caplet Pricing Affine Models Alternative RFR** — Forward-looking vs. backward-looking RFR caplets/floorlets, Jensen's inequality $V_{\text{cpl}}^{\text{bwd}} \ge V_{\text{cpl}}^{\text{fwd}}$, term-basis caplets, and 1M/3M RFR futures inform ql-rates::rfr.
+9. **Fontana 2023 Caplet Pricing Affine Models Alternative RFR** — Forward-looking vs. backward-looking RFR caplets/floorlets, Jensen's inequality $V_{\text{cpl}}^{\text{bwd}} \ge V_{\text{cpl}}^{\text{fwd}}$, affine Hull–White / CIR++ jump RFR caplet strips, term-basis caplets, and 1M/3M RFR futures inform `ql-rates::rfr` and `ql-rates::cheyette_smile_and_rfr::price_affine_rfr_caplet_strip`.
 
 10. **Acerbi Tasche 2002 On the Coherence of Expected Shortfall** — Universal coherence of Expected Shortfall on general (continuous and discontinuous) loss distributions and exact quantile tail correction inform ql-portfolio::risk_measures.
 
@@ -132,13 +134,47 @@ These references connect mathematical topics to workspace modules. “Informs”
 
 42. **Horvath Jacquier Tankov 2020 Volatility Options Rough Vol** — VIX call and put option pricing and martingale forward-variance bounds under affine Heston/Bates and rough volatility dynamics inform `ql-models::vix`.
 
-43. [Zhang & Li, *A General Approach for Parisian Stopping Times under Markov Processes* (2021)](https://arxiv.org/abs/2107.06605) — CTMC stopping-time approximations related to the excursion-clock problem. ql-exotics uses its own lattice/MC approximations, not a demonstrated reproduction of this method.
+43. [Zhang & Li, *A General Approach for Parisian Stopping Times under Markov Processes* (2021)](https://arxiv.org/abs/2107.06605) — Piecewise-Uniform CTMC generator discretization, excursion Laplace systems, $O(mn)$ $2\times 2$ Schur-complement tridiagonal reduction, and Abate–Whitt Euler inversion implemented in `ql-exotics::ctmc_parisian` (`price_ctmc_parisian`, `price_ctmc_parisian_richardson`, `price_ctmc_double_parisian`); the legacy `ql-exotics::parisian` module retains a separate discrete excursion-clock lattice.
 
-44. **Primal Dual Optimal Stopping Signatures 2023** — Rogers (2002) and Andersen–Broadie (2004) Doob–Meyer martingale duality and simultaneous primal lower / dual upper bounds $[L_0, U_0]$ for Bermudan and American options inform `ql-mc::andersen_broadie` (`AndersenBroadieBounds`, `andersen_broadie_primal_dual_bounds`).
+44. [Bayer, Pelizzari & Schoenmakers, *Primal and dual optimal stopping with signatures* (2023)](https://arxiv.org/abs/2312.03444) — Truncated Chen path signatures, Lyndon-word Lie log-signatures, and non-nested discrete Itô signature martingale duality for non-Markovian and rough processes implemented in `ql-mc::signature_stopping` (`compute_path_signatures`, `extract_log_signature_lyndon`, `solve_signature_primal_dual_bounds`, `price_signature_bermudan_option`) alongside Rogers (2002) and Andersen–Broadie (2004) Markovian duality in `ql-mc::andersen_broadie`.
 
 45. **Silotto Scaringi Bianchetti 2021 XVA Model Risk MPoR** — Andersen, Pykhtin & Sokol (2017) Margin Period of Risk (`MPoR`) lookback variation margin lag and unpaid contractual trade cashflow spikes inform `ql-xva::metrics` (`MporCollateralSpec`, `compute_mpor_xva`, `price_contingent_cds`).
 
 46. **Ledoit Wolf 2012 Nonlinear Shrinkage Covariance Matrices** — Ledoit & Wolf (2004, 2012) optimal finite-sample Frobenius covariance shrinkage (`ledoit_wolf_shrinkage`) and Goldfarb–Iyengar (2003) robust ellipsoidal Markowitz portfolio optimization (`try_robust_markowitz_weights`) inform `ql-portfolio::allocation`.
+
+47. **Andersen & Lake, *Robust High-Precision Option Pricing by Fourier Transforms: Contour Deformations and Double-Exponential Quadrature* (2019)** — Optimal angled complex Fourier contours paired with `ExpSinh` quadrature avoiding characteristic-function branch cuts, implemented in `ql-models::contour_and_certified_cos::try_price_optimal_contour_strip`.
+
+48. **Alòs, Gatheral & Radoičić, *Exponentiation of conditional expectations under stochastic volatility* (2020)**, [Friz, Gatheral & Radoičić, *Forests, cumulants, martingales* (2020/2022)](https://arxiv.org/abs/2002.01448), & [Bourgey & Gatheral, *Demystifying the Bergomi–Guyon expansion* (2026)](https://arxiv.org/abs/2609.17869) — Exact rational nonlinear-heat diamond-tree forest expansion of total implied variance implemented in `ql-vol::forest_and_zabr` (`ForestPolynomialTable`, `Bergomi2FDiamondModel`, `RoughBergomiDiamondModel`, `evaluate_forest_implied_vol`).
+
+49. **Fukasawa & Gatheral** (implied-volatility variance-swap transformations; [arXiv:2105.05359](https://arxiv.org/abs/2105.05359)) & [Bourgey & Gatheral, *Magic strikes for variance and gamma contracts, and other attainable claims* (2026)](https://arxiv.org/abs/2609.33913) — Fixed-point magic-strike evaluation of variance, gamma, and power swaps with `ift_lift_1d` sensitivities (`solve_magic_strike_swap`), paired with Andreasen–Huge 1-step shifted ZABR Dupire PDE smiles (`solve_zabr_dupire_smile`) in `ql-vol::forest_and_zabr`.
+
+50. **Guyon & Lekeufack, *Volatility Is (Mostly) Path-Dependent* (2023)**, [Gazzani & Guyon, *Pricing and Calibration in the 4-Factor Path-Dependent Volatility Model* (2024/2025)](https://arxiv.org/abs/2406.02319), & [Dugo, Giorgio & Pigato, *Multivariate Rough Volatility* (2024)](https://arxiv.org/abs/2412.14353) — 10-parameter Markovian `4FPDV` joint SPX/VIX pricing and IFT calibration plus multivariate rough OU (`mfOU`) cross-covariance and Diebold–Yilmaz volatility spillovers implemented in `ql-models::pdv_four_factor` (`FourFactorPdvParams`, `try_price_pdv_spx_vix_joint`, `calibrate_pdv_spx_vix_ift`, `try_mfou_cross_covariance_and_spillover`).
+
+51. [Van der Zwaard, Grzelak & Oosterlee, *On the Hull–White model with volatility smile for Valuation Adjustments* (2024)](https://arxiv.org/abs/2403.14841) — Randomized Hull–White (`rHW`) Gauss–Hermite mean-reversion mixture swaption smiles, IFT co-terminal calibration, and Fokker–Planck simulation implemented in `ql-rates::cheyette_smile_and_rfr` (`RandomizedHullWhite`, `price_rhw_swaption_strip`, `simulate_rhw_fokker_planck_mc`, `calibrate_rhw_coterminal_smiles`).
+
+52. [Liu, Yang & Zhang, *Pricing American Parisian Options under General Time-Inhomogeneous Markov Models* (2025)](https://arxiv.org/abs/2503.11053) — Coupled dynamic-programming and excursion-Laplace CTMC valuation of American Parisian options implemented in `ql-exotics::ctmc_parisian::price_ctmc_american_parisian`.
+
+53. **Kirkby (2015, 2016, 2017)** (*SIAM J. Financial Math.* 6(1) `PROJ`; 7(1) `APROJ`; *Occupation Time Derivatives* `BPROJ`) & **Cui, Kirkby & Nguyen (2018)** (*CTMC-PROJ*) — Dual linear/cubic Riesz B-spline density projection, circulant Toeplitz FFT occupation-time pricing, Benhamou-shifted arithmetic Asian recursion, and variance-grid `CTMC-PROJ` stochastic-volatility Asians implemented in `ql-levy::proj` (`project_levy_transition_density`, `price_proj_occupation`, `price_aproj_arithmetic_asian`, `price_ctmc_proj_sv_arithmetic_asian`).
+
+54. **Hull & White (2004)** (*Valuation of a CDO and an $n$-th to Default CDS Without Monte Carlo Simulation*, Double-$t$ factor copula & mean-preserving loss bucketing) & **Laurent & Gregory (2005)** (*Basket Default Swaps, CDOs and Factor Copulas*, characteristic-function lattice FFT) — Heterogeneous multi-name copula loss aggregation, inhomogeneous $k$-th-to-default baskets, credit index swaptions, and arbitrage-free monotone-concave `ETL` bespoke CDO mapping implemented in `ql-credit::bespoke_copula` (`FactorCopulaFamily`, `hull_white_mean_preserving_bucketing`, `laurent_gregory_lattice_fft`, `price_copula_cdo_tranche`, `price_inhomogeneous_kth_to_default`, `price_credit_index_swaption`, `calibrate_arbitrage_free_etl_surface`, `price_bespoke_cdo_tranche`).
+
+55. [Burnecki, Giuricich & Palmowski, *Valuation of contingent convertible catastrophe bonds – the case for equity conversion* (2018)](https://arxiv.org/abs/1804.07997) — Three-factor Longstaff Double-Square-Root (`DSR`) short-rate and Palmowski–Rolski tilted-severity `CocoCat` bond valuation implemented in `ql-fixed-income::cococat` (`IlCocoCatSpec`, `price_il_cococat_bond`, `simulate_il_cococat_mc`).
+
+56. **Ledoit & Wolf (2020, 2022)** (*Analytical Nonlinear Shrinkage of Large-Dimensional Covariance Matrices*, *Ann. Statist.* 48(5) `ANS`; *Quadratic Shrinkage for Large Covariance Matrices*, *J. Financial Econ.* 143(1) `QIS`/`LIS`/`GIS`) — Analytical nonlinear spectral covariance shrinkage and Daleckii–Krein / Loewner divided-difference VJPs implemented in `ql-portfolio::spectral_shrinkage` (`ShrinkageMethod`, `shrink_covariance_matrix`, `loewner_spectral_vjp`).
+
+57. [Abi Jaber, Neuman & Tuschmann, *Optimal Portfolio Choice with Cross-Impact Propagators* (2024)](https://arxiv.org/abs/2403.10273) — Multi-asset Nyström/Fredholm Volterra cross-impact propagator execution with no-price-manipulation SPD verification implemented in `ql-portfolio::propagator_execution::solve_multi_asset_propagator_execution`.
+
+58. [Ackermann, Kruse & Urusov, *Multi-asset optimal trade execution with stochastic cross-effects: An Obizhaeva–Wang-type framework* (2025)](https://arxiv.org/abs/2503.05594) — Closed-form non-diagonal multi-asset Obizhaeva–Wang liquidation implemented in `ql-portfolio::propagator_execution::solve_closed_form_multi_asset_ow`.
+
+59. [Guéant, Lehalle & Fernandez-Tapia, *Dealing with the Inventory Risk: A solution to the market making problem* (2011/2013)](https://arxiv.org/abs/1105.3115) — Spectral matrix-exponential solution and Rayleigh–Schrödinger / Loewner AD sensitivities for inventory-constrained market making implemented in `ql-portfolio::propagator_execution::solve_glft_spectral_market_making`.
+
+60. [Sui, *Exact Trade-Level Attribution of FRTB-IMA Capital* (2026)](https://arxiv.org/abs/2609.32238) — Single-reverse-pass `FRTB-IMA` DAG capital attribution, two-phase Bland-Simplex LP filtering of Clarke subdifferential extreme vertices at VaR ties, and outward-rounded selective interval Expected Shortfall repricing implemented in `ql-xva::frtb_ima_attribution` (`attribute_frtb_ima_acr_dag`, `analyze_es_clarke_subdifferential`, `enclose_es_selective_interval`).
+
+61. [Scaringi & Bianchetti, *Sharpening Shapley Allocation: from Basel 2.5 to FRTB* (2025)](https://arxiv.org/abs/2511.12391) — Exact bitmask and stratified antithetic coalition Shapley allocation of `FRTB-IMA` `ACR` across trading desks implemented in `ql-xva::frtb_ima_attribution::allocate_frtb_ima_shapley_stratified`.
+
+62. [Aichele, Cialenco, Jelito & Pitera, *Expected shortfall estimation and capital coverage under overlapping scenarios* (2026)](https://arxiv.org/abs/2610.41624) — Overlapping liquidity-horizon Expected Shortfall estimation informing Basel `MAR30–33` `FRTB-IMA` (`IMCC`, `RFET`, `NMRF SES`, `PLAT`, `ACR`) in `ql-xva::frtb_ima` (`try_compute_basel_frtb_ima`), paired with Basel `CRE40–44` / `MAR21–22` securitization and `CTP` capital in `ql-xva::frtb_sec_ctp` and joint interval branch-and-bound in `ql-portfolio::frtb_ctp_ima_bnb`.
+
+63. [Abbas-Turki, Crépey, Li & Saadeddine, *An Explicit Scheme for Pathwise XVA Computations* (2024)](https://arxiv.org/abs/2401.13314) — Single-sweep explicit backward Anticipated BSDE (`ABSDE`) coupled `CA + KVA` valuation, twin-MC $L^2$ regression error certification, and dynamic pathwise 6-class SIMM `MVA` with `ZeroToParJacobian` pullback and CRR Art. 105 `AVA` implemented in `ql-xva::xva_bsde_simm` (`solve_anticipated_bsde_xva`, `certify_absde_twin_mc_error`, `compute_pathwise_dynamic_simm_mva`, `compute_crr_art105_ava_mori`).
 
 ## Reference repositories
 
@@ -161,5 +197,5 @@ The engines also follow Black (1976), Heston (1993), Merton (1976), Kou (2002), 
 
 ## Additional simulation and allocation references
 
-- [Kalicanin Dimitrov, Malyarenko, Dimitrov & Ni, *Almost-Exact Simulation Scheme for Heston-type Models: Bermudan and American Option Pricing* (submitted December 2025)](https://arxiv.org/abs/2601.00815).
-- [Cotton, *Schur Complementary Allocation: A Unification of Hierarchical Risk Parity and Minimum Variance Portfolios* (2024)](https://arxiv.org/abs/2411.05807).
+- [Kalicanin Dimitrov, Malyarenko, Dimitrov & Ni, *Almost-Exact Simulation Scheme for Heston-type Models: Bermudan and American Option Pricing* (submitted December 2025)](https://arxiv.org/abs/2601.00815) — Double-Heston almost-exact simulation (`AES`) implemented in `ql-models::contour_and_certified_cos::try_simulate_double_heston_aes`.
+- [Cotton, *Schur Complementary Allocation: A Unification of Hierarchical Risk Parity and Minimum Variance Portfolios* (2024)](https://arxiv.org/abs/2411.05807) — Unclamped Schur-complement Hierarchical Minimum Variance (`HMV`) and Sherman–Morrison Vecchia knot Nested Clustered Optimization (`NCO`), paired with Boyd et al. (2017) multi-period constrained convex allocation in `ql-portfolio::schur_allocation` (`solve_hierarchical_minimum_variance`, `solve_vecchia_knot_nco`, `solve_multi_period_convex_allocation`).

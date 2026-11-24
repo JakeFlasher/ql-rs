@@ -1,5 +1,6 @@
 pub mod capfloor;
 pub mod cheyette;
+pub mod cheyette_smile_and_rfr;
 pub mod cms;
 pub mod cms_spread;
 pub mod g2;
@@ -9,6 +10,7 @@ pub mod rfr;
 pub mod swaption;
 pub use capfloor::*;
 pub use cheyette::*;
+pub use cheyette_smile_and_rfr::*;
 pub use cms::*;
 pub use cms_spread::*;
 pub use g2::*;

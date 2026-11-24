@@ -14,5 +14,14 @@ pub use risk_measures::*;
 pub mod factor_and_shrinkage;
 pub use factor_and_shrinkage::*;
 
+pub mod propagator_execution;
+pub use propagator_execution::*;
+
+pub mod schur_allocation;
+pub use schur_allocation::*;
+
+pub mod spectral_shrinkage;
+pub use spectral_shrinkage::*;
+
 #[doc(hidden)]
 pub use cb_ascot_xva::sa_cva_collateral_bnb as sa_cva_collateral_bnb_v16;

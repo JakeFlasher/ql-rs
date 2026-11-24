@@ -1,0 +1,2859 @@
+//! Primal-dual path-signature optimal stopping for non-Markovian and rough processes.
+//!
+//! Implements the signature-based Longstaff--Schwartz primal stopping rule and
+//! non-nested discrete Itô signature martingale dual upper bound of Bayer,
+//! Pelizzari & Schoenmakers (`arXiv:2312.03444`, *Finance & Stochastics*),
+//! including incremental $O(D)$ Chen signature updates, canonical Lyndon-word
+//! Lie-algebra log-signature projection up to level $N \le 4$, filtration-adapted
+//! Cholesky generators for fractional Brownian motion and rough Bergomi, and
+//! `Real`-generic Envelope/Danskin sensitivities.
+
+use crate::PhiloxRng;
+use core::fmt;
+use nalgebra::{DMatrix, DVector};
+use ql_ad::Real;
+
+/// Maximum supported signature and log-signature truncation level.
+pub const MAX_SIGNATURE_LEVEL: usize = 4;
+
+/// Minimum Ridge regularization floor for continuation regressions.
+pub const MIN_RIDGE_LAMBDA: f64 = 1e-8;
+
+/// Errors returned by signature optimal stopping and rough path simulation routines.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SignatureStoppingError {
+    /// Invalid model, grid, or configuration parameter.
+    InvalidInput(String),
+    /// Unsupported signature truncation level (must be in `1..=4`).
+    InvalidTruncationLevel(usize),
+    /// Inconsistent path, state, channel, or Brownian driver dimensions.
+    DimensionMismatch {
+        /// Expected length or dimension.
+        expected: usize,
+        /// Observed length or dimension.
+        actual: usize,
+        /// Context describing the mismatched array.
+        context: &'static str,
+    },
+    /// Invalid Hurst exponent (must lie strictly in `(0, 1)`).
+    InvalidHurstExponent(f64),
+    /// Continuation Ridge regression failed to produce finite weights.
+    RegressionFailed(String),
+    /// Smooth log-sum-exp martingale dual optimization failed.
+    DualOptimizationFailed(String),
+}
+
+impl fmt::Display for SignatureStoppingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid signature stopping input: {msg}"),
+            Self::InvalidTruncationLevel(level) => write!(
+                f,
+                "invalid signature truncation level {level}; expected 1..={MAX_SIGNATURE_LEVEL}"
+            ),
+            Self::DimensionMismatch {
+                expected,
+                actual,
+                context,
+            } => write!(
+                f,
+                "dimension mismatch in {context}: expected {expected}, got {actual}"
+            ),
+            Self::InvalidHurstExponent(h) => {
+                write!(f, "invalid Hurst exponent {h}; expected 0 < H < 1")
+            }
+            Self::RegressionFailed(msg) => write!(f, "signature primal regression failed: {msg}"),
+            Self::DualOptimizationFailed(msg) => {
+                write!(f, "signature dual optimization failed: {msg}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SignatureStoppingError {}
+
+/// Choice of path-signature feature representation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SignatureBasisKind {
+    /// Full truncated tensor-algebra signature $S^{\le N}_{0, t} \in T^{\le N}(\mathbb{R}^c)$.
+    TruncatedSignature,
+    /// Exact tensor logarithm $\log_{\otimes}^{\le N}(S^{\le N}_{0, t})$ projected onto
+    /// the canonical Lyndon-word Lie commutator basis.
+    TruncatedLogSignature,
+}
+
+/// Lifting mode from raw $d$-dimensional state paths to $c$-channel augmented paths.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum StateAugmentationMode {
+    /// Prepend normalized time: $\widehat{X}_{t_k} = (t_k / T, X_{t_k}) \in \mathbb{R}^{1 + d}$.
+    TimeState,
+    /// Prepend normalized time and append intrinsic payoff:
+    /// $\widehat{X}_{t_k} = (t_k / T, X_{t_k}, g(t_k, X_{t_k})) \in \mathbb{R}^{2 + d}$.
+    PayoffExtended,
+    /// Prepend normalized time and append intrinsic payoff plus first two Laguerre
+    /// polynomial channels: $\widehat{X}_{t_k} \in \mathbb{R}^{4 + d}$.
+    PayoffAndLaguerre,
+}
+
+impl StateAugmentationMode {
+    /// Augmented channel count $c$ for raw state dimension `state_dim`.
+    pub fn augmented_channels(self, state_dim: usize) -> usize {
+        match self {
+            Self::TimeState => 1 + state_dim,
+            Self::PayoffExtended => 2 + state_dim,
+            Self::PayoffAndLaguerre => 4 + state_dim,
+        }
+    }
+}
+
+#[inline]
+fn level_offsets(
+    channels: usize,
+    level: usize,
+) -> Result<([usize; MAX_SIGNATURE_LEVEL + 2], usize), SignatureStoppingError> {
+    if !(1..=MAX_SIGNATURE_LEVEL).contains(&level) {
+        return Err(SignatureStoppingError::InvalidTruncationLevel(level));
+    }
+    if channels < 2 {
+        return Err(SignatureStoppingError::InvalidInput(format!(
+            "augmented path requires at least 2 channels, got {channels}"
+        )));
+    }
+    let mut offsets = [0usize; MAX_SIGNATURE_LEVEL + 2];
+    let mut pow_c = 1usize;
+    let mut total = 0usize;
+    for (m, offset_slot) in offsets.iter_mut().enumerate().take(level + 1) {
+        *offset_slot = total;
+        total = total.checked_add(pow_c).ok_or_else(|| {
+            SignatureStoppingError::InvalidInput("signature tensor dimension overflow".into())
+        })?;
+        if m < level {
+            pow_c = pow_c.checked_mul(channels).ok_or_else(|| {
+                SignatureStoppingError::InvalidInput("signature tensor power overflow".into())
+            })?;
+        }
+    }
+    offsets[level + 1] = total;
+    Ok((offsets, total))
+}
+
+/// Dimension $D = \sum_{m=0}^N c^m$ of the truncated tensor algebra $T^{\le N}(\mathbb{R}^c)$.
+pub fn signature_dimension(channels: usize, level: usize) -> Result<usize, SignatureStoppingError> {
+    Ok(level_offsets(channels, level)?.1)
+}
+
+/// Dimension $D_{\text{log}} = \sum_{m=1}^N M(c, m)$ of the truncated free Lie algebra
+/// (Witt formula over Lyndon words of length $1 \dots N$).
+pub fn log_signature_dimension(
+    channels: usize,
+    level: usize,
+) -> Result<usize, SignatureStoppingError> {
+    let _ = level_offsets(channels, level)?;
+    let c = channels;
+    let mut total = c;
+    if level >= 2 {
+        total += c * (c - 1) / 2;
+    }
+    if level >= 3 {
+        total += (c * c * c - c) / 3;
+    }
+    if level >= 4 {
+        let c2 = c * c;
+        total += (c2 * c2 - c2) / 4;
+    }
+    Ok(total)
+}
+
+/// Unit element $\mathbf{1} = (1, 0, \dots, 0) \in T^{\le N}(\mathbb{R}^c)$.
+pub fn identity_signature(
+    channels: usize,
+    level: usize,
+) -> Result<Vec<f64>, SignatureStoppingError> {
+    let (_, dim) = level_offsets(channels, level)?;
+    let mut sig = vec![0.0; dim];
+    sig[0] = 1.0;
+    Ok(sig)
+}
+
+/// Advance a truncated signature $S^{\le N}_{0, t_k} \in T^{\le N}(\mathbb{R}^c)$ by one
+/// piecewise-linear increment $\Delta \widehat{X}_k \in \mathbb{R}^c$ in $O(D)$ operations
+/// in-place via Chen's identity $S^{\le N}_{0, t_{k+1}} = S^{\le N}_{0, t_k} \otimes \exp_{\otimes}^{\le N}(\Delta \widehat{X}_k)$.
+pub fn step_signature(
+    sig: &mut [f64],
+    increment: &[f64],
+    channels: usize,
+    level: usize,
+) -> Result<(), SignatureStoppingError> {
+    let (offsets, dim) = level_offsets(channels, level)?;
+    if sig.len() != dim {
+        return Err(SignatureStoppingError::DimensionMismatch {
+            expected: dim,
+            actual: sig.len(),
+            context: "step_signature tensor buffer",
+        });
+    }
+    if increment.len() != channels {
+        return Err(SignatureStoppingError::DimensionMismatch {
+            expected: channels,
+            actual: increment.len(),
+            context: "step_signature increment",
+        });
+    }
+    step_signature_unchecked(sig, increment, channels, level, &offsets);
+    Ok(())
+}
+
+#[inline]
+fn step_signature_unchecked(
+    sig: &mut [f64],
+    dx: &[f64],
+    c: usize,
+    level: usize,
+    offsets: &[usize; MAX_SIGNATURE_LEVEL + 2],
+) {
+    let s0 = sig[0];
+    let o1 = offsets[1];
+    if level >= 4 {
+        let o2 = offsets[2];
+        let o3 = offsets[3];
+        let o4 = offsets[4];
+        for i1 in 0..c {
+            let t1 = sig[o1 + i1] + 0.25 * s0 * dx[i1];
+            for i2 in 0..c {
+                let idx2 = i1 * c + i2;
+                let t2 = sig[o2 + idx2] + (1.0 / 3.0) * t1 * dx[i2];
+                for i3 in 0..c {
+                    let idx3 = idx2 * c + i3;
+                    let t3 = sig[o3 + idx3] + 0.5 * t2 * dx[i3];
+                    let base4 = o4 + idx3 * c;
+                    for i4 in 0..c {
+                        sig[base4 + i4] += t3 * dx[i4];
+                    }
+                }
+            }
+        }
+    }
+    if level >= 3 {
+        let o2 = offsets[2];
+        let o3 = offsets[3];
+        for i1 in 0..c {
+            let t1 = sig[o1 + i1] + (1.0 / 3.0) * s0 * dx[i1];
+            for i2 in 0..c {
+                let idx2 = i1 * c + i2;
+                let t2 = sig[o2 + idx2] + 0.5 * t1 * dx[i2];
+                let base3 = o3 + idx2 * c;
+                for i3 in 0..c {
+                    sig[base3 + i3] += t2 * dx[i3];
+                }
+            }
+        }
+    }
+    if level >= 2 {
+        let o2 = offsets[2];
+        for i1 in 0..c {
+            let t1 = sig[o1 + i1] + 0.5 * s0 * dx[i1];
+            let base2 = o2 + i1 * c;
+            for i2 in 0..c {
+                sig[base2 + i2] += t1 * dx[i2];
+            }
+        }
+    }
+    for i1 in 0..c {
+        sig[o1 + i1] += s0 * dx[i1];
+    }
+}
+
+/// Truncated tensor product $A \otimes B \in T^{\le N}(\mathbb{R}^c)$.
+pub fn tensor_product_truncated(
+    a: &[f64],
+    b: &[f64],
+    channels: usize,
+    level: usize,
+) -> Result<Vec<f64>, SignatureStoppingError> {
+    let (offsets, dim) = level_offsets(channels, level)?;
+    if a.len() != dim {
+        return Err(SignatureStoppingError::DimensionMismatch {
+            expected: dim,
+            actual: a.len(),
+            context: "tensor_product_truncated lhs",
+        });
+    }
+    if b.len() != dim {
+        return Err(SignatureStoppingError::DimensionMismatch {
+            expected: dim,
+            actual: b.len(),
+            context: "tensor_product_truncated rhs",
+        });
+    }
+    let mut out = vec![0.0; dim];
+    tensor_product_into(a, b, level, &offsets, &mut out);
+    Ok(out)
+}
+
+#[inline]
+fn tensor_product_into(
+    a: &[f64],
+    b: &[f64],
+    level: usize,
+    offsets: &[usize; MAX_SIGNATURE_LEVEL + 2],
+    out: &mut [f64],
+) {
+    out.fill(0.0);
+    for m in 0..=level {
+        let out_base = offsets[m];
+        for p in 0..=m {
+            let q = m - p;
+            let len_p = offsets[p + 1] - offsets[p];
+            let len_q = offsets[q + 1] - offsets[q];
+            let a_base = offsets[p];
+            let b_base = offsets[q];
+            for ru in 0..len_p {
+                let av = a[a_base + ru];
+                if av == 0.0 {
+                    continue;
+                }
+                let dst = out_base + ru * len_q;
+                for rv in 0..len_q {
+                    out[dst + rv] += av * b[b_base + rv];
+                }
+            }
+        }
+    }
+}
+
+/// Truncated tensor exponential $\exp_{\otimes}^{\le N}(X) = \sum_{k=0}^N \frac{1}{k!} X^{\otimes k}$
+/// for a tensor element $X \in T^{\le N}(\mathbb{R}^c)$ with zero scalar part ($X_0 = 0$).
+pub fn tensor_exp_truncated(
+    x: &[f64],
+    channels: usize,
+    level: usize,
+) -> Result<Vec<f64>, SignatureStoppingError> {
+    let (offsets, dim) = level_offsets(channels, level)?;
+    if x.len() != dim {
+        return Err(SignatureStoppingError::DimensionMismatch {
+            expected: dim,
+            actual: x.len(),
+            context: "tensor_exp_truncated input",
+        });
+    }
+    if x[0].abs() > 1e-12 {
+        return Err(SignatureStoppingError::InvalidInput(
+            "tensor_exp_truncated requires scalar level-0 component to be 0".into(),
+        ));
+    }
+    let mut acc = vec![0.0; dim];
+    acc[0] = 1.0;
+    let mut prod = vec![0.0; dim];
+    for k in (1..=level).rev() {
+        tensor_product_into(x, &acc, level, &offsets, &mut prod);
+        let inv_k = 1.0 / (k as f64);
+        acc[0] = 1.0;
+        for i in 1..dim {
+            acc[i] = prod[i] * inv_k;
+        }
+    }
+    Ok(acc)
+}
+
+/// Exact truncated tensor logarithm $\log_{\otimes}^{\le N}(S) = \sum_{k=1}^N \frac{(-1)^{k-1}}{k}(S - \mathbf{1})^{\otimes k}$
+/// for a group-like / unit-scalar tensor $S \in T^{\le N}(\mathbb{R}^c)$ ($S_0 = 1$).
+pub fn tensor_log_truncated(
+    sig: &[f64],
+    channels: usize,
+    level: usize,
+) -> Result<Vec<f64>, SignatureStoppingError> {
+    let (offsets, dim) = level_offsets(channels, level)?;
+    if sig.len() != dim {
+        return Err(SignatureStoppingError::DimensionMismatch {
+            expected: dim,
+            actual: sig.len(),
+            context: "tensor_log_truncated input",
+        });
+    }
+    if !sig[0].is_finite() || (sig[0] - 1.0).abs() > 1e-7 {
+        return Err(SignatureStoppingError::InvalidInput(format!(
+            "tensor_log_truncated requires S_0 == 1, got {}",
+            sig[0]
+        )));
+    }
+    let mut x = vec![0.0; dim];
+    let mut prod = vec![0.0; dim];
+    let mut out = vec![0.0; dim];
+    tensor_log_into(sig, level, &offsets, &mut x, &mut prod, &mut out);
+    Ok(out)
+}
+
+#[inline]
+fn tensor_log_into(
+    sig: &[f64],
+    level: usize,
+    offsets: &[usize; MAX_SIGNATURE_LEVEL + 2],
+    x_scratch: &mut [f64],
+    prod_scratch: &mut [f64],
+    out: &mut [f64],
+) {
+    let dim = offsets[level + 1];
+    x_scratch[0] = 0.0;
+    x_scratch[1..dim].copy_from_slice(&sig[1..dim]);
+    let sign_n = if level % 2 == 1 { 1.0 } else { -1.0 };
+    let coeff_n = sign_n / (level as f64);
+    out[0] = 0.0;
+    for i in 1..dim {
+        out[i] = coeff_n * x_scratch[i];
+    }
+    for k in (1..level).rev() {
+        tensor_product_into(x_scratch, out, level, offsets, prod_scratch);
+        let sign_k = if k % 2 == 1 { 1.0 } else { -1.0 };
+        let coeff_k = sign_k / (k as f64);
+        out[0] = 0.0;
+        for i in 1..dim {
+            out[i] = coeff_k * x_scratch[i] + prod_scratch[i];
+        }
+    }
+}
+
+/// Compute the sequence of truncated signatures $(S^{\le N}_{0, t_0}, \dots, S^{\le N}_{0, t_L})$
+/// along a discrete piecewise-linear path $\widehat{X}_{t_0}, \dots, \widehat{X}_{t_L} \in \mathbb{R}^c$
+/// in total $O(L \cdot D)$ time.
+pub fn compute_path_signatures(
+    augmented_path: &[Vec<f64>],
+    level: usize,
+) -> Result<Vec<Vec<f64>>, SignatureStoppingError> {
+    if augmented_path.is_empty() {
+        return Err(SignatureStoppingError::InvalidInput(
+            "augmented_path must contain at least one point".into(),
+        ));
+    }
+    let channels = augmented_path[0].len();
+    let (offsets, dim) = level_offsets(channels, level)?;
+    if augmented_path[0].iter().any(|v| !v.is_finite()) {
+        return Err(SignatureStoppingError::InvalidInput(
+            "non-finite value in initial path state".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(augmented_path.len());
+    let mut sig = vec![0.0; dim];
+    sig[0] = 1.0;
+    out.push(sig.clone());
+    let mut dx = vec![0.0; channels];
+    for k in 0..(augmented_path.len() - 1) {
+        let next = &augmented_path[k + 1];
+        if next.len() != channels {
+            return Err(SignatureStoppingError::DimensionMismatch {
+                expected: channels,
+                actual: next.len(),
+                context: "augmented_path channel length",
+            });
+        }
+        let prev = &augmented_path[k];
+        for c_idx in 0..channels {
+            let v = next[c_idx];
+            if !v.is_finite() {
+                return Err(SignatureStoppingError::InvalidInput(
+                    "non-finite value in augmented_path".into(),
+                ));
+            }
+            dx[c_idx] = v - prev[c_idx];
+        }
+        step_signature_unchecked(&mut sig, &dx, channels, level, &offsets);
+        out.push(sig.clone());
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug)]
+struct LyndonWordEntry {
+    word: Vec<usize>,
+    flat_idx: usize,
+    diag: f64,
+    /// Pairs `(earlier_lyndon_idx_in_same_level, coeff_at_this_word)` for Reutenauer
+    /// upper-triangular forward substitution.
+    couplings: Vec<(usize, f64)>,
+    /// Sparse tensor expansion `(flat_idx_in_full_tensor, coeff)` of the standard bracket $b_w$.
+    bracket_terms: Vec<(usize, f64)>,
+}
+
+/// Precomputed Lyndon-word Hall/Lie basis for projecting truncated tensor logarithms
+/// onto $\text{Lie}^{\le N}(\mathbb{R}^c)$ in $O(D_{\text{log}})$ operations.
+#[derive(Clone, Debug)]
+pub struct LyndonBasis {
+    channels: usize,
+    level: usize,
+    offsets: [usize; MAX_SIGNATURE_LEVEL + 2],
+    entries_by_level: Vec<Vec<LyndonWordEntry>>,
+    total_dim: usize,
+}
+
+fn is_lyndon(word: &[usize]) -> bool {
+    !word.is_empty() && (1..word.len()).all(|k| word < &word[k..])
+}
+
+fn word_rel_index(word: &[usize], channels: usize) -> usize {
+    let mut idx = 0usize;
+    for &ch in word {
+        idx = idx * channels + ch;
+    }
+    idx
+}
+
+fn commutator_sparse(
+    u_terms: &[(usize, f64)],
+    len_u: usize,
+    v_terms: &[(usize, f64)],
+    len_v: usize,
+    channels: usize,
+) -> Vec<(usize, f64)> {
+    let pow_v = channels.pow(len_v as u32);
+    let pow_u = channels.pow(len_u as u32);
+    let total_words = pow_u * pow_v;
+    let mut dense = vec![0.0f64; total_words];
+    for &(ru, cu) in u_terms {
+        for &(rv, cv) in v_terms {
+            dense[ru * pow_v + rv] += cu * cv;
+            dense[rv * pow_u + ru] -= cv * cu;
+        }
+    }
+    dense
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, val)| val.abs() > 1e-15)
+        .collect()
+}
+
+impl LyndonBasis {
+    /// Construct the canonical Lyndon Lie basis up to `level` ($\le 4$) over `channels` ($\ge 2$).
+    pub fn new(channels: usize, level: usize) -> Result<Self, SignatureStoppingError> {
+        let (offsets, _) = level_offsets(channels, level)?;
+        let mut entries_by_level: Vec<Vec<LyndonWordEntry>> = Vec::with_capacity(level);
+        // Store relative sparse brackets `(rel_idx_in_level, coeff)` by `(m, lyndon_pos)`.
+        let mut rel_brackets: Vec<Vec<Vec<(usize, f64)>>> = Vec::with_capacity(level);
+        let mut total_dim = 0usize;
+
+        for m in 1..=level {
+            let total_words = channels.pow(m as u32);
+            let mut word_buf = vec![0usize; m];
+            let mut words_m = Vec::new();
+            for rel in 0..total_words {
+                let mut tmp = rel;
+                for pos in (0..m).rev() {
+                    word_buf[pos] = tmp % channels;
+                    tmp /= channels;
+                }
+                if is_lyndon(&word_buf) {
+                    words_m.push((rel, word_buf.clone()));
+                }
+            }
+            let mut level_rel_brackets: Vec<Vec<(usize, f64)>> = Vec::with_capacity(words_m.len());
+            let mut level_entries: Vec<LyndonWordEntry> = Vec::with_capacity(words_m.len());
+
+            for (k, (rel_idx, word)) in words_m.iter().enumerate() {
+                let rel_terms = if m == 1 {
+                    vec![(*rel_idx, 1.0)]
+                } else {
+                    // Standard factorization w = u v where v is the longest proper suffix that is Lyndon.
+                    let split = (1..m)
+                        .find(|&s| is_lyndon(&word[s..]))
+                        .expect("every Lyndon word of length >= 2 has a Lyndon proper suffix");
+                    let u = &word[..split];
+                    let v = &word[split..];
+                    let len_u = u.len();
+                    let len_v = v.len();
+                    let rel_u = word_rel_index(u, channels);
+                    let rel_v = word_rel_index(v, channels);
+                    let pos_u = entries_by_level[len_u - 1]
+                        .iter()
+                        .position(|e| e.flat_idx - offsets[len_u] == rel_u)
+                        .expect("standard prefix u of a Lyndon word must be Lyndon");
+                    let pos_v = entries_by_level[len_v - 1]
+                        .iter()
+                        .position(|e| e.flat_idx - offsets[len_v] == rel_v)
+                        .expect("standard suffix v of a Lyndon word must be Lyndon");
+                    commutator_sparse(
+                        &rel_brackets[len_u - 1][pos_u],
+                        len_u,
+                        &rel_brackets[len_v - 1][pos_v],
+                        len_v,
+                        channels,
+                    )
+                };
+
+                let diag = rel_terms
+                    .iter()
+                    .find(|&&(r, _)| r == *rel_idx)
+                    .map(|&(_, c)| c)
+                    .unwrap_or(0.0);
+                debug_assert!(diag.abs() > 0.5, "Lyndon bracket diagonal must be nonzero");
+
+                let mut couplings = Vec::new();
+                for (j, prev_terms) in level_rel_brackets.iter().enumerate().take(k) {
+                    if let Some(&(_, c_jk)) = prev_terms.iter().find(|&&(r, _)| r == *rel_idx) {
+                        couplings.push((j, c_jk));
+                    }
+                }
+
+                let base_m = offsets[m];
+                let bracket_terms = rel_terms
+                    .iter()
+                    .map(|&(r, c)| (base_m + r, c))
+                    .collect::<Vec<_>>();
+
+                level_rel_brackets.push(rel_terms);
+                level_entries.push(LyndonWordEntry {
+                    word: word.clone(),
+                    flat_idx: base_m + *rel_idx,
+                    diag,
+                    couplings,
+                    bracket_terms,
+                });
+            }
+
+            total_dim += level_entries.len();
+            rel_brackets.push(level_rel_brackets);
+            entries_by_level.push(level_entries);
+        }
+
+        Ok(Self {
+            channels,
+            level,
+            offsets,
+            entries_by_level,
+            total_dim,
+        })
+    }
+
+    /// Number of Lyndon basis elements $D_{\text{log}} = \sum_{m=1}^N M(c, m)$.
+    pub fn dimension(&self) -> usize {
+        self.total_dim
+    }
+
+    /// Channel count $c$.
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Truncation level $N$.
+    pub fn level(&self) -> usize {
+        self.level
+    }
+
+    /// Canonical Lyndon words ordered by length $1 \dots N$ and lexicographically within each level.
+    pub fn words(&self) -> Vec<Vec<usize>> {
+        self.entries_by_level
+            .iter()
+            .flat_map(|lvl| lvl.iter().map(|e| e.word.clone()))
+            .collect()
+    }
+
+    #[inline]
+    fn extract_into(
+        &self,
+        sig: &[f64],
+        x_scratch: &mut [f64],
+        prod_scratch: &mut [f64],
+        log_scratch: &mut [f64],
+        out: &mut [f64],
+    ) {
+        tensor_log_into(
+            sig,
+            self.level,
+            &self.offsets,
+            x_scratch,
+            prod_scratch,
+            log_scratch,
+        );
+        let mut cursor = 0usize;
+        for lvl in &self.entries_by_level {
+            for (k, entry) in lvl.iter().enumerate() {
+                let mut val = log_scratch[entry.flat_idx];
+                for &(j, c_jk) in &entry.couplings {
+                    val -= out[cursor + j] * c_jk;
+                }
+                out[cursor + k] = val / entry.diag;
+            }
+            cursor += lvl.len();
+        }
+    }
+
+    /// Extract canonical Lyndon Lie-bracket coordinates from a truncated signature $S^{\le N}$.
+    pub fn extract(&self, sig: &[f64]) -> Result<Vec<f64>, SignatureStoppingError> {
+        let full_dim = self.offsets[self.level + 1];
+        if sig.len() != full_dim {
+            return Err(SignatureStoppingError::DimensionMismatch {
+                expected: full_dim,
+                actual: sig.len(),
+                context: "LyndonBasis::extract signature buffer",
+            });
+        }
+        if !sig[0].is_finite() || (sig[0] - 1.0).abs() > 1e-7 {
+            return Err(SignatureStoppingError::InvalidInput(format!(
+                "LyndonBasis::extract requires S_0 == 1, got {}",
+                sig[0]
+            )));
+        }
+        let mut x = vec![0.0; full_dim];
+        let mut prod = vec![0.0; full_dim];
+        let mut log_t = vec![0.0; full_dim];
+        let mut out = vec![0.0; self.total_dim];
+        self.extract_into(sig, &mut x, &mut prod, &mut log_t, &mut out);
+        Ok(out)
+    }
+
+    /// Reconstruct the full Lie-algebra tensor $\sum_{w \in \mathcal{L}_{\le N}} \lambda_w b_w \in T^{\le N}(\mathbb{R}^c)$
+    /// from Lyndon coordinates $\lambda$.
+    pub fn reconstruct_lie_tensor(
+        &self,
+        coords: &[f64],
+    ) -> Result<Vec<f64>, SignatureStoppingError> {
+        if coords.len() != self.total_dim {
+            return Err(SignatureStoppingError::DimensionMismatch {
+                expected: self.total_dim,
+                actual: coords.len(),
+                context: "LyndonBasis::reconstruct_lie_tensor coords",
+            });
+        }
+        let full_dim = self.offsets[self.level + 1];
+        let mut tensor = vec![0.0; full_dim];
+        let mut idx = 0usize;
+        for lvl in &self.entries_by_level {
+            for entry in lvl {
+                let c = coords[idx];
+                if c != 0.0 {
+                    for &(flat, w) in &entry.bracket_terms {
+                        tensor[flat] += c * w;
+                    }
+                }
+                idx += 1;
+            }
+        }
+        Ok(tensor)
+    }
+}
+
+/// Compute the exact tensor logarithm $\log_{\otimes}^{\le N}(S^{\le N})$ and project it onto
+/// the canonical Lyndon-word Lie commutator basis of dimension $D_{\text{log}}$.
+pub fn extract_log_signature_lyndon(
+    sig: &[f64],
+    channels: usize,
+    level: usize,
+) -> Result<Vec<f64>, SignatureStoppingError> {
+    let basis = LyndonBasis::new(channels, level)?;
+    basis.extract(sig)
+}
+
+/// Lift a raw state trajectory $X_{t_0}, \dots, X_{t_L} \in \mathbb{R}^d$ and intrinsic payoffs
+/// $g_{t_0}, \dots, g_{t_L}$ to an augmented path $\widehat{X}_{t_0}, \dots, \widehat{X}_{t_L} \in \mathbb{R}^c$.
+pub fn augment_trajectory(
+    times: &[f64],
+    path_states: &[Vec<f64>],
+    intrinsic_payoffs: &[f64],
+    mode: StateAugmentationMode,
+) -> Result<Vec<Vec<f64>>, SignatureStoppingError> {
+    if times.len() < 2 {
+        return Err(SignatureStoppingError::InvalidInput(
+            "augment_trajectory requires at least 2 time points".into(),
+        ));
+    }
+    if path_states.len() != times.len() {
+        return Err(SignatureStoppingError::DimensionMismatch {
+            expected: times.len(),
+            actual: path_states.len(),
+            context: "augment_trajectory path_states steps",
+        });
+    }
+    if intrinsic_payoffs.len() != times.len() {
+        return Err(SignatureStoppingError::DimensionMismatch {
+            expected: times.len(),
+            actual: intrinsic_payoffs.len(),
+            context: "augment_trajectory intrinsic_payoffs steps",
+        });
+    }
+    let state_dim = path_states[0].len();
+    if state_dim == 0 {
+        return Err(SignatureStoppingError::InvalidInput(
+            "state dimension must be >= 1".into(),
+        ));
+    }
+    let t0 = times[0];
+    let span = (times[times.len() - 1] - t0).max(1e-12);
+    let c = mode.augmented_channels(state_dim);
+    let mut out = Vec::with_capacity(times.len());
+    for (k, &tk) in times.iter().enumerate() {
+        if path_states[k].len() != state_dim {
+            return Err(SignatureStoppingError::DimensionMismatch {
+                expected: state_dim,
+                actual: path_states[k].len(),
+                context: "augment_trajectory step state_dim",
+            });
+        }
+        let mut row = Vec::with_capacity(c);
+        row.push((tk - t0) / span);
+        row.extend_from_slice(&path_states[k]);
+        match mode {
+            StateAugmentationMode::TimeState => {}
+            StateAugmentationMode::PayoffExtended => {
+                row.push(intrinsic_payoffs[k]);
+            }
+            StateAugmentationMode::PayoffAndLaguerre => {
+                let z = intrinsic_payoffs[k];
+                let u = path_states[k][0];
+                row.push(z);
+                row.push(1.0 - u);
+                row.push(1.0 - 2.0 * u + 0.5 * u * u);
+            }
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+/// Batch of discrete trajectories and adapted Brownian increments on a common time grid.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NonMarkovianPathBatch {
+    /// Grid times $t_0 < t_1 < \dots < t_L$ of length `L + 1`.
+    pub times: Vec<f64>,
+    /// State trajectories indexed as `[path][step][state_dim]` (`n_paths x (L + 1) x d`).
+    pub states: Vec<Vec<Vec<f64>>>,
+    /// Adapted zero-mean Brownian increments indexed as `[path][step][bm_dim]` (`n_paths x L x m_W`),
+    /// where `brownian_increments[p][u]` represents $\Delta W_{t_u} = W_{t_{u+1}} - W_{t_u}$.
+    pub brownian_increments: Vec<Vec<Vec<f64>>>,
+    /// Whether consecutive path pairs `(2*m, 2*m + 1)` were generated antithetically.
+    pub antithetic: bool,
+}
+
+impl NonMarkovianPathBatch {
+    /// Validate internal dimensions and finiteness of the path batch.
+    pub fn validate(&self) -> Result<(usize, usize, usize, usize), SignatureStoppingError> {
+        if self.times.len() < 2 {
+            return Err(SignatureStoppingError::InvalidInput(
+                "NonMarkovianPathBatch requires at least 2 grid times (n_steps >= 1)".into(),
+            ));
+        }
+        if !self.times.iter().all(|t| t.is_finite()) || !self.times.windows(2).all(|w| w[1] > w[0])
+        {
+            return Err(SignatureStoppingError::InvalidInput(
+                "NonMarkovianPathBatch times must be finite and strictly increasing".into(),
+            ));
+        }
+        let n_paths = self.states.len();
+        if n_paths == 0 {
+            return Err(SignatureStoppingError::InvalidInput(
+                "NonMarkovianPathBatch must contain at least 1 path".into(),
+            ));
+        }
+        if self.brownian_increments.len() != n_paths {
+            return Err(SignatureStoppingError::DimensionMismatch {
+                expected: n_paths,
+                actual: self.brownian_increments.len(),
+                context: "NonMarkovianPathBatch brownian_increments path count",
+            });
+        }
+        let n_steps = self.times.len() - 1;
+        let state_dim = self.states[0].first().map(Vec::len).unwrap_or(0);
+        if state_dim == 0 {
+            return Err(SignatureStoppingError::InvalidInput(
+                "NonMarkovianPathBatch state_dim must be >= 1".into(),
+            ));
+        }
+        let bm_dim = self.brownian_increments[0]
+            .first()
+            .map(Vec::len)
+            .unwrap_or(0);
+        if bm_dim == 0 {
+            return Err(SignatureStoppingError::InvalidInput(
+                "NonMarkovianPathBatch bm_dim must be >= 1".into(),
+            ));
+        }
+        for p in 0..n_paths {
+            if self.states[p].len() != n_steps + 1 {
+                return Err(SignatureStoppingError::DimensionMismatch {
+                    expected: n_steps + 1,
+                    actual: self.states[p].len(),
+                    context: "NonMarkovianPathBatch state steps",
+                });
+            }
+            if self.brownian_increments[p].len() != n_steps {
+                return Err(SignatureStoppingError::DimensionMismatch {
+                    expected: n_steps,
+                    actual: self.brownian_increments[p].len(),
+                    context: "NonMarkovianPathBatch brownian_increments steps",
+                });
+            }
+            for step_state in &self.states[p] {
+                if step_state.len() != state_dim {
+                    return Err(SignatureStoppingError::DimensionMismatch {
+                        expected: state_dim,
+                        actual: step_state.len(),
+                        context: "NonMarkovianPathBatch state_dim",
+                    });
+                }
+                if step_state.iter().any(|v| !v.is_finite()) {
+                    return Err(SignatureStoppingError::InvalidInput(
+                        "non-finite state value in NonMarkovianPathBatch".into(),
+                    ));
+                }
+            }
+            for inc in &self.brownian_increments[p] {
+                if inc.len() != bm_dim {
+                    return Err(SignatureStoppingError::DimensionMismatch {
+                        expected: bm_dim,
+                        actual: inc.len(),
+                        context: "NonMarkovianPathBatch bm_dim",
+                    });
+                }
+                if inc.iter().any(|v| !v.is_finite()) {
+                    return Err(SignatureStoppingError::InvalidInput(
+                        "non-finite Brownian increment in NonMarkovianPathBatch".into(),
+                    ));
+                }
+            }
+        }
+        Ok((n_paths, n_steps, state_dim, bm_dim))
+    }
+}
+
+fn lower_cholesky_psd(cov: &DMatrix<f64>) -> Result<DMatrix<f64>, SignatureStoppingError> {
+    let n = cov.nrows();
+    if cov.ncols() != n {
+        return Err(SignatureStoppingError::InvalidInput(
+            "covariance matrix must be square".into(),
+        ));
+    }
+    let mut l = DMatrix::<f64>::zeros(n, n);
+    for i in 0..n {
+        let mut sum_diag = cov[(i, i)];
+        for k in 0..i {
+            sum_diag -= l[(i, k)] * l[(i, k)];
+        }
+        if !sum_diag.is_finite() || sum_diag < -1e-9 {
+            return Err(SignatureStoppingError::InvalidInput(format!(
+                "covariance matrix not positive semi-definite at row {i}: pivot={sum_diag}"
+            )));
+        }
+        if sum_diag <= 1e-15 {
+            continue;
+        }
+        let diag = sum_diag.sqrt();
+        l[(i, i)] = diag;
+        let inv_diag = 1.0 / diag;
+        for j in (i + 1)..n {
+            let mut s = cov[(j, i)];
+            for k in 0..i {
+                s -= l[(j, k)] * l[(i, k)];
+            }
+            l[(j, i)] = s * inv_diag;
+        }
+    }
+    Ok(l)
+}
+
+/// Simulate exact fractional Brownian motion $B^H_{t_k}$ via lower-triangular Cholesky
+/// factorization of $R_{ij} = \frac{1}{2}(t_i^{2H} + t_j^{2H} - |t_i - t_j|^{2H})$.
+///
+/// Because $R = C C^\top$ with $C$ lower-triangular, $B^H_{t_n} = \sum_{u=0}^{n-1} C_{n, u+1} Z_u$
+/// is strictly $\mathcal{F}_{t_n}^W$-measurable with respect to the underlying Brownian increments
+/// $\Delta W_{t_u} = \sqrt{\Delta t} Z_u$, preserving exact discrete martingale orthogonality.
+pub fn simulate_fbm_cholesky(
+    hurst: f64,
+    n_steps: usize,
+    maturity: f64,
+    n_paths: usize,
+    antithetic: bool,
+    seed: u64,
+) -> Result<NonMarkovianPathBatch, SignatureStoppingError> {
+    if !hurst.is_finite() || hurst <= 0.0 || hurst >= 1.0 {
+        return Err(SignatureStoppingError::InvalidHurstExponent(hurst));
+    }
+    if n_steps == 0 || !maturity.is_finite() || maturity <= 0.0 || n_paths == 0 {
+        return Err(SignatureStoppingError::InvalidInput(
+            "simulate_fbm_cholesky requires n_steps >= 1, maturity > 0, and n_paths >= 1".into(),
+        ));
+    }
+    let dt = maturity / (n_steps as f64);
+    let sqrt_dt = dt.sqrt();
+    let times = (0..=n_steps)
+        .map(|k| {
+            if k == n_steps {
+                maturity
+            } else {
+                (k as f64) * dt
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let two_h = 2.0 * hurst;
+    let mut cov = DMatrix::<f64>::zeros(n_steps, n_steps);
+    for i in 0..n_steps {
+        let ti = times[i + 1];
+        let ti_2h = ti.powf(two_h);
+        cov[(i, i)] = ti_2h;
+        for j in 0..i {
+            let tj = times[j + 1];
+            let val = 0.5 * (ti_2h + tj.powf(two_h) - (ti - tj).abs().powf(two_h));
+            cov[(i, j)] = val;
+            cov[(j, i)] = val;
+        }
+    }
+    let chol = lower_cholesky_psd(&cov)?;
+    let rng = PhiloxRng::new(seed);
+
+    let mut states = Vec::with_capacity(n_paths);
+    let mut brownian_increments = Vec::with_capacity(n_paths);
+    let mut z_vec = vec![0.0; n_steps];
+
+    for p in 0..n_paths {
+        let (base_idx, sign) = if antithetic {
+            ((p / 2) as u64, if p % 2 == 0 { 1.0 } else { -1.0 })
+        } else {
+            (p as u64, 1.0)
+        };
+        let mut p_inc = Vec::with_capacity(n_steps);
+        for (u, z_slot) in z_vec.iter_mut().enumerate() {
+            let z = rng.normal4(base_idx, u as u32)[0] * sign;
+            *z_slot = z;
+            p_inc.push(vec![sqrt_dt * z]);
+        }
+        let mut p_states = Vec::with_capacity(n_steps + 1);
+        p_states.push(vec![0.0]);
+        for n in 0..n_steps {
+            let mut b_val = 0.0;
+            for (u, &zu) in z_vec.iter().enumerate().take(n + 1) {
+                b_val += chol[(n, u)] * zu;
+            }
+            p_states.push(vec![b_val]);
+        }
+        states.push(p_states);
+        brownian_increments.push(p_inc);
+    }
+
+    Ok(NonMarkovianPathBatch {
+        times,
+        states,
+        brownian_increments,
+        antithetic,
+    })
+}
+
+/// 16-point Gauss--Legendre nodes and weights on `[-1, 1]`.
+const GL16_NODES: [f64; 16] = [
+    -0.989_400_934_991_649_9,
+    -0.944_575_023_073_232_6,
+    -0.865_631_202_387_831_8,
+    -0.755_404_408_355_003,
+    -0.617_876_244_402_643_8,
+    -0.458_016_777_657_227_37,
+    -0.281_603_550_779_258_9,
+    -0.095_012_509_837_637_44,
+    0.095_012_509_837_637_44,
+    0.281_603_550_779_258_9,
+    0.458_016_777_657_227_37,
+    0.617_876_244_402_643_8,
+    0.755_404_408_355_003,
+    0.865_631_202_387_831_8,
+    0.944_575_023_073_232_6,
+    0.989_400_934_991_649_9,
+];
+
+const GL16_WEIGHTS: [f64; 16] = [
+    0.027_152_459_411_754_095,
+    0.062_253_523_938_647_894,
+    0.095_158_511_682_492_78,
+    0.124_628_971_255_533_87,
+    0.149_595_988_816_576_73,
+    0.169_156_519_395_002_54,
+    0.182_603_415_044_923_58,
+    0.189_450_610_455_068_5,
+    0.189_450_610_455_068_5,
+    0.182_603_415_044_923_58,
+    0.169_156_519_395_002_54,
+    0.149_595_988_816_576_73,
+    0.124_628_971_255_533_87,
+    0.095_158_511_682_492_78,
+    0.062_253_523_938_647_894,
+    0.027_152_459_411_754_095,
+];
+
+/// Exact Riemann--Liouville / Volterra fBm covariance
+/// $\text{Cov}(\widetilde{W}^H_s, \widetilde{W}^H_t) = \int_0^{\min(s,t)} 2H (t - r)^{H - 1/2}(s - r)^{H - 1/2}\,dr$.
+fn rl_fbm_covariance(s: f64, t: f64, hurst: f64) -> f64 {
+    let (s_lo, t_hi) = if s <= t { (s, t) } else { (t, s) };
+    if s_lo <= 0.0 {
+        return 0.0;
+    }
+    if (t_hi - s_lo).abs() <= 1e-15 * t_hi {
+        return t_hi.powf(2.0 * hurst);
+    }
+    let x = s_lo / t_hi;
+    let alpha = hurst + 0.5;
+    let inv_alpha = 1.0 / alpha;
+    let beta = hurst - 0.5;
+    let one_minus_x = 1.0 - x;
+    let split = one_minus_x.powf(alpha).clamp(1e-6, 1.0 - 1e-6);
+
+    let integrate_panel = |a: f64, b: f64| -> f64 {
+        let mid = 0.5 * (a + b);
+        let half = 0.5 * (b - a);
+        let mut sum = 0.0;
+        for (&node, &weight) in GL16_NODES.iter().zip(GL16_WEIGHTS.iter()) {
+            let u = mid + half * node;
+            let z = u.powf(inv_alpha);
+            sum += weight * (one_minus_x + x * z).powf(beta);
+        }
+        sum * half
+    };
+
+    let integral = (integrate_panel(0.0, split) + integrate_panel(split, 1.0)) * inv_alpha;
+    2.0 * hurst * t_hi.powf(beta) * s_lo.powf(alpha) * integral
+}
+
+/// Simulate the rough Bergomi model via an exact $2L \times 2L$ causal block-Cholesky
+/// factorization of $(\Delta W^{(S)}_u, \widetilde{W}^H_{t_{u+1}})_{u=0}^{L-1}$.
+///
+/// State vector at each step is `[S_t, v_t]`, and `brownian_increments` has dimension 2
+/// containing the orthogonal adapted Brownian increments $(\Delta B^{(1)}_u, \Delta B^{(2)}_u)$
+/// generating the exact discrete filtration of $(S, v)$.
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_rough_bergomi(
+    s0: f64,
+    v0: f64,
+    eta: f64,
+    rho: f64,
+    hurst: f64,
+    rate: f64,
+    n_steps: usize,
+    maturity: f64,
+    n_paths: usize,
+    antithetic: bool,
+    seed: u64,
+) -> Result<NonMarkovianPathBatch, SignatureStoppingError> {
+    if !hurst.is_finite() || hurst <= 0.0 || hurst >= 1.0 {
+        return Err(SignatureStoppingError::InvalidHurstExponent(hurst));
+    }
+    if !s0.is_finite()
+        || s0 <= 0.0
+        || !v0.is_finite()
+        || v0 <= 0.0
+        || !eta.is_finite()
+        || eta < 0.0
+        || !rho.is_finite()
+        || !(-1.0..=1.0).contains(&rho)
+        || !rate.is_finite()
+        || n_steps == 0
+        || !maturity.is_finite()
+        || maturity <= 0.0
+        || n_paths == 0
+    {
+        return Err(SignatureStoppingError::InvalidInput(
+            "invalid rough Bergomi parameters".into(),
+        ));
+    }
+
+    let dt = maturity / (n_steps as f64);
+    let sqrt_dt = dt.sqrt();
+    let times = (0..=n_steps)
+        .map(|k| {
+            if k == n_steps {
+                maturity
+            } else {
+                (k as f64) * dt
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let dim = 2 * n_steps;
+    let mut cov = DMatrix::<f64>::zeros(dim, dim);
+    let alpha = hurst + 0.5;
+    let cross_prefactor = rho * (2.0 * hurst).sqrt() / alpha;
+
+    for u in 0..n_steps {
+        // Variable 2*u: correlated spot Brownian increment \Delta W^{(S)}_u on [t_u, t_{u+1}]
+        cov[(2 * u, 2 * u)] = dt;
+        let tu = times[u];
+        let tu1 = times[u + 1];
+
+        // Cross-covariance with future/current Volterra drivers \widetilde{W}^H_{t_{j+1}} (j >= u)
+        for j in u..n_steps {
+            let tj1 = times[j + 1];
+            let cross = cross_prefactor * ((tj1 - tu).powf(alpha) - (tj1 - tu1).powf(alpha));
+            cov[(2 * u, 2 * j + 1)] = cross;
+            cov[(2 * j + 1, 2 * u)] = cross;
+        }
+
+        // Volterra fBm covariance Cov(\widetilde{W}^H_{t_{u+1}}, \widetilde{W}^H_{t_{j+1}})
+        cov[(2 * u + 1, 2 * u + 1)] = tu1.powf(2.0 * hurst);
+        for j in 0..u {
+            let tj1 = times[j + 1];
+            let c_vv = rl_fbm_covariance(tj1, tu1, hurst);
+            cov[(2 * u + 1, 2 * j + 1)] = c_vv;
+            cov[(2 * j + 1, 2 * u + 1)] = c_vv;
+        }
+    }
+
+    let chol = lower_cholesky_psd(&cov)?;
+    let rng = PhiloxRng::new(seed);
+    let log_s0 = s0.ln();
+    let two_h = 2.0 * hurst;
+
+    let mut states = Vec::with_capacity(n_paths);
+    let mut brownian_increments = Vec::with_capacity(n_paths);
+    let mut z_vec = vec![0.0; dim];
+
+    for p in 0..n_paths {
+        let (base_idx, sign) = if antithetic {
+            ((p / 2) as u64, if p % 2 == 0 { 1.0 } else { -1.0 })
+        } else {
+            (p as u64, 1.0)
+        };
+        let mut p_inc = Vec::with_capacity(n_steps);
+        for u in 0..n_steps {
+            let draws = rng.normal4(base_idx, u as u32);
+            let z0 = draws[0] * sign;
+            let z1 = draws[1] * sign;
+            z_vec[2 * u] = z0;
+            z_vec[2 * u + 1] = z1;
+            p_inc.push(vec![sqrt_dt * z0, sqrt_dt * z1]);
+        }
+
+        let mut p_states = Vec::with_capacity(n_steps + 1);
+        p_states.push(vec![s0, v0]);
+        let mut log_s = log_s0;
+        let mut v_curr = v0;
+
+        for u in 0..n_steps {
+            let row_dw = 2 * u;
+            let row_wt = 2 * u + 1;
+            let mut dw_spot = 0.0;
+            for (k, &zk) in z_vec.iter().enumerate().take(row_dw + 1) {
+                dw_spot += chol[(row_dw, k)] * zk;
+            }
+            let mut w_tilde = 0.0;
+            for (k, &zk) in z_vec.iter().enumerate().take(row_wt + 1) {
+                w_tilde += chol[(row_wt, k)] * zk;
+            }
+            log_s += (rate - 0.5 * v_curr) * dt + v_curr.sqrt() * dw_spot;
+            let t_next = times[u + 1];
+            let v_next = v0 * (eta * w_tilde - 0.5 * eta * eta * t_next.powf(two_h)).exp();
+            v_curr = v_next;
+            p_states.push(vec![log_s.exp(), v_next]);
+        }
+        states.push(p_states);
+        brownian_increments.push(p_inc);
+    }
+
+    Ok(NonMarkovianPathBatch {
+        times,
+        states,
+        brownian_increments,
+        antithetic,
+    })
+}
+
+/// Simulate exact geometric Brownian motion paths bundled as a [`NonMarkovianPathBatch`].
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_gbm_batch(
+    s0: f64,
+    vol: f64,
+    rate: f64,
+    div: f64,
+    n_steps: usize,
+    maturity: f64,
+    n_paths: usize,
+    antithetic: bool,
+    seed: u64,
+) -> Result<NonMarkovianPathBatch, SignatureStoppingError> {
+    if !s0.is_finite()
+        || s0 <= 0.0
+        || !vol.is_finite()
+        || vol < 0.0
+        || !rate.is_finite()
+        || !div.is_finite()
+        || n_steps == 0
+        || !maturity.is_finite()
+        || maturity <= 0.0
+        || n_paths == 0
+    {
+        return Err(SignatureStoppingError::InvalidInput(
+            "invalid geometric Brownian motion parameters".into(),
+        ));
+    }
+    let dt = maturity / (n_steps as f64);
+    let sqrt_dt = dt.sqrt();
+    let drift_dt = (rate - div - 0.5 * vol * vol) * dt;
+    let times = (0..=n_steps)
+        .map(|k| {
+            if k == n_steps {
+                maturity
+            } else {
+                (k as f64) * dt
+            }
+        })
+        .collect::<Vec<_>>();
+    let rng = PhiloxRng::new(seed);
+    let mut states = Vec::with_capacity(n_paths);
+    let mut brownian_increments = Vec::with_capacity(n_paths);
+
+    for p in 0..n_paths {
+        let (base_idx, sign) = if antithetic {
+            ((p / 2) as u64, if p % 2 == 0 { 1.0 } else { -1.0 })
+        } else {
+            (p as u64, 1.0)
+        };
+        let mut s = s0;
+        let mut p_states = Vec::with_capacity(n_steps + 1);
+        let mut p_inc = Vec::with_capacity(n_steps);
+        p_states.push(vec![s0]);
+        for u in 0..n_steps {
+            let z = rng.normal4(base_idx, u as u32)[0] * sign;
+            let dw = sqrt_dt * z;
+            s *= (drift_dt + vol * dw).exp();
+            p_inc.push(vec![dw]);
+            p_states.push(vec![s]);
+        }
+        states.push(p_states);
+        brownian_increments.push(p_inc);
+    }
+
+    Ok(NonMarkovianPathBatch {
+        times,
+        states,
+        brownian_increments,
+        antithetic,
+    })
+}
+
+/// Configuration for out-of-sample signature Longstaff--Schwartz primal optimal stopping.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignaturePrimalConfig {
+    /// Signature vs Lyndon log-signature feature basis.
+    pub basis_kind: SignatureBasisKind,
+    /// Truncation level $N \in \{1, 2, 3, 4\}$.
+    pub truncation_level: usize,
+    /// State-to-path augmentation mode.
+    pub augmentation: StateAugmentationMode,
+    /// Restrict continuation regressions and early exercise to strictly positive intrinsic payoffs.
+    pub itm_only: bool,
+    /// Allow stopping at initial grid time $t_0 = 0$.
+    pub allow_exercise_at_zero: bool,
+    /// Continuous risk-free discount rate $r$ applied as $Z_{t_n} = e^{-r (t_n - t_0)} g(t_n, X_{t_n})$.
+    pub discount_rate: f64,
+    /// Ridge regularization parameter $\lambda_{\text{ridge}} \ge 10^{-8}$.
+    pub ridge_lambda: f64,
+}
+
+impl Default for SignaturePrimalConfig {
+    fn default() -> Self {
+        Self {
+            basis_kind: SignatureBasisKind::TruncatedSignature,
+            truncation_level: 3,
+            augmentation: StateAugmentationMode::PayoffExtended,
+            itm_only: true,
+            allow_exercise_at_zero: true,
+            discount_rate: 0.0,
+            ridge_lambda: 1e-4,
+        }
+    }
+}
+
+/// Out-of-sample primal signature stopping report.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignaturePrimalReport {
+    /// Unbiased out-of-sample primal lower bound $\hat{y}_0^L$.
+    pub lower_bound: f64,
+    /// Monte Carlo standard error $\text{SE}_L$ (accounting for antithetic pairs when enabled).
+    pub lower_se: f64,
+    /// Empirical exercise probability at each grid index $n \in \{0, \dots, L\}$ on `eval_paths`.
+    pub exercise_probabilities: Vec<f64>,
+    /// Mean stopping time $\mathbb{E}[\hat{\tau}]$ on `eval_paths`.
+    pub mean_stopping_time: f64,
+    /// Dimension of the per-step regression basis (including intercept).
+    pub feature_dimension: usize,
+    /// Number of channels $c$ in the augmented path $\widehat{X}$.
+    pub augmented_channels: usize,
+    /// Learned regression weights per step `0..=L`.
+    pub step_weights: Vec<Vec<f64>>,
+    /// Optimal stopping step index $\hat{\tau}_k \in \{0, \dots, L\}$ on each evaluation path.
+    pub eval_stopping_steps: Vec<usize>,
+}
+
+/// Training-set channel normalization scales so augmented coordinates remain $O(1)$.
+#[derive(Clone, Debug)]
+struct AugmentationScaler {
+    state_center: Vec<f64>,
+    state_scale: Vec<f64>,
+    payoff_scale: f64,
+}
+
+impl AugmentationScaler {
+    fn fit(states: &[Vec<Vec<f64>>], intrinsic_payoffs: &[Vec<f64>]) -> Self {
+        let n_paths = states.len();
+        let n_points = states[0].len();
+        let state_dim = states[0][0].len();
+        let count = (n_paths * n_points).max(1) as f64;
+        let mut state_center = vec![0.0; state_dim];
+        for p_states in states {
+            for d in 0..state_dim {
+                state_center[d] += p_states[0][d];
+            }
+        }
+        for c in &mut state_center {
+            *c /= n_paths.max(1) as f64;
+        }
+        let mut state_scale = vec![0.0; state_dim];
+        let mut payoff_sq = 0.0;
+        for (p, p_states) in states.iter().enumerate() {
+            for (k, st) in p_states.iter().enumerate() {
+                for d in 0..state_dim {
+                    let diff = st[d] - state_center[d];
+                    state_scale[d] += diff * diff;
+                }
+                let z = intrinsic_payoffs[p][k];
+                payoff_sq += z * z;
+            }
+        }
+        for s in &mut state_scale {
+            let rms = (*s / count).sqrt();
+            *s = if rms > 1e-8 { rms } else { 1.0 };
+        }
+        let payoff_rms = (payoff_sq / count).sqrt();
+        let payoff_scale = if payoff_rms > 1e-8 { payoff_rms } else { 1.0 };
+        Self {
+            state_center,
+            state_scale,
+            payoff_scale,
+        }
+    }
+
+    #[inline]
+    fn write_augmented_point(
+        &self,
+        tau: f64,
+        state: &[f64],
+        intrinsic: f64,
+        mode: StateAugmentationMode,
+        out: &mut [f64],
+    ) {
+        out[0] = tau;
+        let d = state.len();
+        for i in 0..d {
+            out[1 + i] = (state[i] - self.state_center[i]) / self.state_scale[i];
+        }
+        match mode {
+            StateAugmentationMode::TimeState => {}
+            StateAugmentationMode::PayoffExtended => {
+                out[1 + d] = intrinsic / self.payoff_scale;
+            }
+            StateAugmentationMode::PayoffAndLaguerre => {
+                let zp = intrinsic / self.payoff_scale;
+                let u = out[1];
+                out[1 + d] = zp;
+                out[2 + d] = 1.0 - u;
+                out[3 + d] = 1.0 - 2.0 * u + 0.5 * u * u;
+            }
+        }
+    }
+}
+
+type BatchFeatureGrid = Vec<Vec<Vec<f64>>>;
+type PayoffMatrix = Vec<Vec<f64>>;
+
+/// Extract per-path, per-step feature vectors `[path][step][feat_dim]` where `feat[0] == 1.0`.
+#[allow(clippy::too_many_arguments)]
+fn compute_batch_features(
+    batch: &NonMarkovianPathBatch,
+    intrinsic_payoffs: &[Vec<f64>],
+    scaler: &AugmentationScaler,
+    basis_kind: SignatureBasisKind,
+    level: usize,
+    mode: StateAugmentationMode,
+    lyndon_opt: Option<&LyndonBasis>,
+) -> Result<(BatchFeatureGrid, usize, usize), SignatureStoppingError> {
+    let n_paths = batch.states.len();
+    let n_steps = batch.times.len() - 1;
+    let state_dim = batch.states[0][0].len();
+    let channels = mode.augmented_channels(state_dim);
+    let (offsets, sig_dim) = level_offsets(channels, level)?;
+    let feat_dim = match basis_kind {
+        SignatureBasisKind::TruncatedSignature => sig_dim,
+        SignatureBasisKind::TruncatedLogSignature => {
+            1 + lyndon_opt
+                .expect("LyndonBasis required for TruncatedLogSignature")
+                .dimension()
+        }
+    };
+
+    let t0 = batch.times[0];
+    let span = (batch.times[n_steps] - t0).max(1e-12);
+    let taus = batch
+        .times
+        .iter()
+        .map(|&t| (t - t0) / span)
+        .collect::<Vec<_>>();
+
+    let mut all_features = Vec::with_capacity(n_paths);
+    let mut prev_aug = vec![0.0; channels];
+    let mut curr_aug = vec![0.0; channels];
+    let mut dx = vec![0.0; channels];
+    let mut sig = vec![0.0; sig_dim];
+    let mut x_scratch = vec![0.0; sig_dim];
+    let mut prod_scratch = vec![0.0; sig_dim];
+    let mut log_scratch = vec![0.0; sig_dim];
+
+    for p in 0..n_paths {
+        sig.fill(0.0);
+        sig[0] = 1.0;
+        scaler.write_augmented_point(
+            taus[0],
+            &batch.states[p][0],
+            intrinsic_payoffs[p][0],
+            mode,
+            &mut prev_aug,
+        );
+        let mut p_feats = Vec::with_capacity(n_steps + 1);
+        let mut f0 = vec![0.0; feat_dim];
+        f0[0] = 1.0;
+        p_feats.push(f0);
+
+        for k in 0..n_steps {
+            scaler.write_augmented_point(
+                taus[k + 1],
+                &batch.states[p][k + 1],
+                intrinsic_payoffs[p][k + 1],
+                mode,
+                &mut curr_aug,
+            );
+            for c_idx in 0..channels {
+                dx[c_idx] = curr_aug[c_idx] - prev_aug[c_idx];
+                prev_aug[c_idx] = curr_aug[c_idx];
+            }
+            step_signature_unchecked(&mut sig, &dx, channels, level, &offsets);
+            match basis_kind {
+                SignatureBasisKind::TruncatedSignature => {
+                    p_feats.push(sig.clone());
+                }
+                SignatureBasisKind::TruncatedLogSignature => {
+                    let mut fk = vec![0.0; feat_dim];
+                    fk[0] = 1.0;
+                    lyndon_opt.unwrap().extract_into(
+                        &sig,
+                        &mut x_scratch,
+                        &mut prod_scratch,
+                        &mut log_scratch,
+                        &mut fk[1..],
+                    );
+                    p_feats.push(fk);
+                }
+            }
+        }
+        all_features.push(p_feats);
+    }
+
+    Ok((all_features, feat_dim, channels))
+}
+
+/// Standardized Ridge regression solving $\min_w \frac{1}{M}\sum_{i \in \mathcal{I}} (w^\top \phi_i - y_i)^2 + \lambda_{\text{ridge}} \|\tilde{w}_{1..}\|_2^2$.
+fn fit_standardized_ridge(
+    features: &[Vec<Vec<f64>>],
+    step: usize,
+    sample_indices: &[usize],
+    targets: &[f64],
+    feat_dim: usize,
+    ridge_lambda: f64,
+) -> Result<Vec<f64>, SignatureStoppingError> {
+    let m = sample_indices.len();
+    if m == 0 {
+        return Ok(Vec::new());
+    }
+    let inv_m = 1.0 / (m as f64);
+    let y_mean = sample_indices.iter().map(|&p| targets[p]).sum::<f64>() * inv_m;
+    if m == 1 || feat_dim <= 1 {
+        let mut w = vec![0.0; feat_dim.max(1)];
+        w[0] = y_mean;
+        return Ok(w);
+    }
+
+    let mut means = vec![0.0; feat_dim];
+    for &p in sample_indices {
+        let row = &features[p][step];
+        for j in 1..feat_dim {
+            means[j] += row[j];
+        }
+    }
+    for mu in means.iter_mut().skip(1) {
+        *mu *= inv_m;
+    }
+
+    let mut stds = vec![0.0; feat_dim];
+    for &p in sample_indices {
+        let row = &features[p][step];
+        for j in 1..feat_dim {
+            let d = row[j] - means[j];
+            stds[j] += d * d;
+        }
+    }
+    let mut active_cols = Vec::with_capacity(feat_dim - 1);
+    for (j, std_slot) in stds.iter_mut().enumerate().take(feat_dim).skip(1) {
+        let s = (*std_slot * inv_m).sqrt();
+        if s > 1e-11 && s.is_finite() {
+            *std_slot = s;
+            active_cols.push(j);
+        } else {
+            *std_slot = 0.0;
+        }
+    }
+
+    let p_act = active_cols.len();
+    if p_act == 0 {
+        let mut w = vec![0.0; feat_dim];
+        w[0] = y_mean;
+        return Ok(w);
+    }
+
+    let lambda = ridge_lambda.max(MIN_RIDGE_LAMBDA);
+    let mut gram = vec![0.0; p_act * p_act];
+    let mut rhs = vec![0.0; p_act];
+    let mut z_row = vec![0.0; p_act];
+
+    for &p in sample_indices {
+        let row = &features[p][step];
+        let yc = targets[p] - y_mean;
+        for (a, &col_a) in active_cols.iter().enumerate() {
+            z_row[a] = (row[col_a] - means[col_a]) / stds[col_a];
+        }
+        for a in 0..p_act {
+            let za = z_row[a];
+            rhs[a] += za * yc;
+            let base = a * p_act;
+            for b in a..p_act {
+                gram[base + b] += za * z_row[b];
+            }
+        }
+    }
+
+    let mut g_mat = DMatrix::<f64>::zeros(p_act, p_act);
+    let mut b_vec = DVector::<f64>::zeros(p_act);
+    for a in 0..p_act {
+        b_vec[a] = rhs[a] * inv_m;
+        g_mat[(a, a)] = gram[a * p_act + a] * inv_m + lambda;
+        for b in (a + 1)..p_act {
+            let v = gram[a * p_act + b] * inv_m;
+            g_mat[(a, b)] = v;
+            g_mat[(b, a)] = v;
+        }
+    }
+
+    let beta_std = if let Some(chol) = g_mat.clone().cholesky() {
+        chol.solve(&b_vec)
+    } else {
+        g_mat
+            .svd(true, true)
+            .solve(&b_vec, 1e-12)
+            .map_err(|e| SignatureStoppingError::RegressionFailed(e.to_string()))?
+    };
+
+    if beta_std.iter().any(|v| !v.is_finite()) {
+        return Err(SignatureStoppingError::RegressionFailed(
+            "non-finite regression coefficients".into(),
+        ));
+    }
+
+    let mut weights = vec![0.0; feat_dim];
+    let mut intercept = y_mean;
+    for (a, &col_j) in active_cols.iter().enumerate() {
+        let wj = beta_std[a] / stds[col_j];
+        weights[col_j] = wj;
+        intercept -= wj * means[col_j];
+    }
+    weights[0] = intercept;
+    Ok(weights)
+}
+
+fn mean_and_stderr(values: &[f64], antithetic: bool) -> (f64, f64) {
+    let n = values.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    if antithetic && n >= 2 {
+        let pairs = n / 2;
+        let rem = n % 2;
+        let total_samples = pairs + rem;
+        let mut sum = 0.0;
+        let mut samples = Vec::with_capacity(total_samples);
+        for m in 0..pairs {
+            let v = 0.5 * (values[2 * m] + values[2 * m + 1]);
+            sum += v;
+            samples.push(v);
+        }
+        if rem == 1 {
+            let v = values[n - 1];
+            sum += v;
+            samples.push(v);
+        }
+        let mean = sum / (total_samples as f64);
+        if total_samples <= 1 {
+            return (mean, 0.0);
+        }
+        let var = samples
+            .iter()
+            .map(|&x| (x - mean) * (x - mean))
+            .sum::<f64>()
+            / ((total_samples - 1) as f64);
+        (mean, (var / (total_samples as f64)).sqrt())
+    } else {
+        let mean = values.iter().sum::<f64>() / (n as f64);
+        if n <= 1 {
+            return (mean, 0.0);
+        }
+        let var = values.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / ((n - 1) as f64);
+        (mean, (var / (n as f64)).sqrt())
+    }
+}
+
+fn evaluate_payoff_tables<F>(
+    batch: &NonMarkovianPathBatch,
+    discount_rate: f64,
+    intrinsic_payoff: &F,
+) -> Result<(PayoffMatrix, PayoffMatrix), SignatureStoppingError>
+where
+    F: Fn(usize, f64, &[f64]) -> f64,
+{
+    let n_paths = batch.states.len();
+    let n_points = batch.times.len();
+    let t0 = batch.times[0];
+    let disc = batch
+        .times
+        .iter()
+        .map(|&t| (-discount_rate * (t - t0)).exp())
+        .collect::<Vec<_>>();
+    let mut raw = Vec::with_capacity(n_paths);
+    let mut discounted = Vec::with_capacity(n_paths);
+    for p in 0..n_paths {
+        let mut r_row = Vec::with_capacity(n_points);
+        let mut d_row = Vec::with_capacity(n_points);
+        for (k, &tk) in batch.times.iter().enumerate() {
+            let g = intrinsic_payoff(k, tk, &batch.states[p][k]);
+            if !g.is_finite() {
+                return Err(SignatureStoppingError::InvalidInput(
+                    "intrinsic_payoff returned a non-finite value".into(),
+                ));
+            }
+            r_row.push(g);
+            d_row.push(g * disc[k]);
+        }
+        raw.push(r_row);
+        discounted.push(d_row);
+    }
+    Ok((raw, discounted))
+}
+
+/// Solve optimal stopping on `train_paths` by backward signature Ridge regression and
+/// evaluate the learned stopping policy strictly out-of-sample on `eval_paths`.
+pub fn solve_signature_primal_stopping<F>(
+    train_paths: &NonMarkovianPathBatch,
+    eval_paths: &NonMarkovianPathBatch,
+    config: &SignaturePrimalConfig,
+    intrinsic_payoff: F,
+) -> Result<SignaturePrimalReport, SignatureStoppingError>
+where
+    F: Fn(usize, f64, &[f64]) -> f64,
+{
+    let (n_train, n_steps, state_dim, _) = train_paths.validate()?;
+    let (n_eval, eval_steps, eval_state_dim, _) = eval_paths.validate()?;
+    if eval_steps != n_steps {
+        return Err(SignatureStoppingError::DimensionMismatch {
+            expected: n_steps,
+            actual: eval_steps,
+            context: "eval_paths n_steps",
+        });
+    }
+    if eval_state_dim != state_dim {
+        return Err(SignatureStoppingError::DimensionMismatch {
+            expected: state_dim,
+            actual: eval_state_dim,
+            context: "eval_paths state_dim",
+        });
+    }
+    if !config.discount_rate.is_finite()
+        || !config.ridge_lambda.is_finite()
+        || config.ridge_lambda < MIN_RIDGE_LAMBDA
+    {
+        return Err(SignatureStoppingError::InvalidInput(format!(
+            "ridge_lambda must be finite and >= {MIN_RIDGE_LAMBDA}, got {}",
+            config.ridge_lambda
+        )));
+    }
+
+    let channels = config.augmentation.augmented_channels(state_dim);
+    let _ = level_offsets(channels, config.truncation_level)?;
+    let lyndon_opt = match config.basis_kind {
+        SignatureBasisKind::TruncatedSignature => None,
+        SignatureBasisKind::TruncatedLogSignature => {
+            Some(LyndonBasis::new(channels, config.truncation_level)?)
+        }
+    };
+
+    let (train_raw, train_disc) =
+        evaluate_payoff_tables(train_paths, config.discount_rate, &intrinsic_payoff)?;
+    let (eval_raw, eval_disc) =
+        evaluate_payoff_tables(eval_paths, config.discount_rate, &intrinsic_payoff)?;
+
+    let scaler = AugmentationScaler::fit(&train_paths.states, &train_raw);
+    let (train_feats, feat_dim, aug_channels) = compute_batch_features(
+        train_paths,
+        &train_raw,
+        &scaler,
+        config.basis_kind,
+        config.truncation_level,
+        config.augmentation,
+        lyndon_opt.as_ref(),
+    )?;
+    let (eval_feats, _, _) = compute_batch_features(
+        eval_paths,
+        &eval_raw,
+        &scaler,
+        config.basis_kind,
+        config.truncation_level,
+        config.augmentation,
+        lyndon_opt.as_ref(),
+    )?;
+
+    // Backward dynamic programming on discounted cashflows cf[p] (in t_0 numeraire).
+    let mut cf = (0..n_train)
+        .map(|p| train_disc[p][n_steps])
+        .collect::<Vec<_>>();
+    let mut step_weights = vec![Vec::new(); n_steps + 1];
+    let mut sample_idx = Vec::with_capacity(n_train);
+
+    for step in (1..n_steps).rev() {
+        sample_idx.clear();
+        if config.itm_only {
+            for (p, r_row) in train_raw.iter().enumerate() {
+                if r_row[step] > 0.0 {
+                    sample_idx.push(p);
+                }
+            }
+        } else {
+            sample_idx.extend(0..n_train);
+        }
+
+        if sample_idx.len() >= 2 {
+            let w = fit_standardized_ridge(
+                &train_feats,
+                step,
+                &sample_idx,
+                &cf,
+                feat_dim,
+                config.ridge_lambda,
+            )?;
+            for &p in &sample_idx {
+                let cont = w
+                    .iter()
+                    .zip(train_feats[p][step].iter())
+                    .map(|(a, b)| a * b)
+                    .sum::<f64>();
+                let exercise_val = train_disc[p][step];
+                if exercise_val >= cont {
+                    cf[p] = exercise_val;
+                }
+            }
+            step_weights[step] = w;
+        }
+    }
+
+    if config.allow_exercise_at_zero {
+        let cont_zero = cf.iter().sum::<f64>() / (n_train as f64);
+        let mut w0 = vec![0.0; feat_dim];
+        w0[0] = cont_zero;
+        step_weights[0] = w0;
+    }
+
+    // Strictly out-of-sample forward stopping evaluation on eval_paths.
+    let mut eval_payoffs = Vec::with_capacity(n_eval);
+    let mut eval_stopping_steps = Vec::with_capacity(n_eval);
+    let mut counts = vec![0usize; n_steps + 1];
+
+    for p in 0..n_eval {
+        let mut chosen_step = n_steps;
+        let start_step = if config.allow_exercise_at_zero { 0 } else { 1 };
+        for step in start_step..n_steps {
+            let w = &step_weights[step];
+            if w.is_empty() {
+                continue;
+            }
+            if config.itm_only && eval_raw[p][step] <= 0.0 {
+                continue;
+            }
+            let cont = w
+                .iter()
+                .zip(eval_feats[p][step].iter())
+                .map(|(a, b)| a * b)
+                .sum::<f64>();
+            if eval_disc[p][step] >= cont {
+                chosen_step = step;
+                break;
+            }
+        }
+        counts[chosen_step] += 1;
+        eval_stopping_steps.push(chosen_step);
+        eval_payoffs.push(eval_disc[p][chosen_step]);
+    }
+
+    let (lower_bound, lower_se) = mean_and_stderr(&eval_payoffs, eval_paths.antithetic);
+    let exercise_probabilities = counts
+        .iter()
+        .map(|&c| (c as f64) / (n_eval as f64))
+        .collect::<Vec<_>>();
+    let mean_stopping_time = eval_stopping_steps
+        .iter()
+        .map(|&s| eval_paths.times[s])
+        .sum::<f64>()
+        / (n_eval as f64);
+
+    Ok(SignaturePrimalReport {
+        lower_bound,
+        lower_se,
+        exercise_probabilities,
+        mean_stopping_time,
+        feature_dimension: feat_dim,
+        augmented_channels: aug_channels,
+        step_weights,
+        eval_stopping_steps,
+    })
+}
+
+/// Configuration for the non-nested discrete Itô signature martingale dual solver.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignatureDualConfig {
+    /// Signature vs Lyndon log-signature basis for martingale integrands $\Phi_{t_u}$.
+    pub basis_kind: SignatureBasisKind,
+    /// Truncation level $N \in \{1, 2, 3, 4\}$.
+    pub truncation_level: usize,
+    /// State-to-path augmentation mode.
+    pub augmentation: StateAugmentationMode,
+    /// Continuous risk-free discount rate $r$ applied as $Z_{t_n} = e^{-r (t_n - t_0)} g(t_n, X_{t_n})$.
+    pub discount_rate: f64,
+    /// Allow Rogers' pathwise maximum to include $t_0 = 0$.
+    pub allow_exercise_at_zero: bool,
+    /// $\ell_2$ penalty $\lambda_{\text{dual}} \ge 0$ on normalized martingale weights.
+    pub dual_lambda: f64,
+    /// Homotopy schedule of dimensionless log-sum-exp smoothing temperatures.
+    pub lse_temperatures: Vec<f64>,
+    /// Maximum L-BFGS iterations per homotopy temperature stage.
+    pub max_iters_per_stage: usize,
+}
+
+impl Default for SignatureDualConfig {
+    fn default() -> Self {
+        Self {
+            basis_kind: SignatureBasisKind::TruncatedSignature,
+            truncation_level: 3,
+            augmentation: StateAugmentationMode::PayoffExtended,
+            discount_rate: 0.0,
+            allow_exercise_at_zero: true,
+            dual_lambda: 1e-5,
+            lse_temperatures: vec![0.1, 0.02, 0.004],
+            max_iters_per_stage: 60,
+        }
+    }
+}
+
+/// Out-of-sample non-nested signature martingale dual report.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignatureDualReport {
+    /// Unbiased out-of-sample Rogers martingale upper bound $\hat{y}_0^U$ evaluated with the exact discrete `max`.
+    pub upper_bound: f64,
+    /// Monte Carlo standard error $\text{SE}_U$ (accounting for antithetic pairs when enabled).
+    pub upper_se: f64,
+    /// Maximum absolute empirical step drift $\max_{0 \le n < L} |\hat{\mathbb{E}}[M^*_{t_{n+1}} - M^*_{t_n}]|$ on `dual_eval_paths`.
+    pub max_martingale_drift_abs: f64,
+    /// Maximum absolute empirical cumulative mean $\max_{1 \le n \le L} |\hat{\mathbb{E}}[M^*_{t_n}]|$ on `dual_eval_paths`.
+    pub max_martingale_mean_abs: f64,
+    /// Total martingale parameter count $D_{\text{dual}} \cdot m_W$.
+    pub dual_parameter_dimension: usize,
+    /// Learned martingale weight vector $\hat{\alpha}^\star \in \mathbb{R}^{D_{\text{dual}} \cdot m_W}$.
+    pub weights: Vec<f64>,
+    /// Final smoothed log-sum-exp objective value on `dual_train_paths`.
+    pub train_smooth_objective: f64,
+}
+
+/// Combined primal-dual signature optimal stopping report.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignaturePrimalDualReport {
+    /// Out-of-sample primal lower bound $\hat{y}_0^L$.
+    pub lower_bound: f64,
+    /// Standard error of $\hat{y}_0^L$.
+    pub lower_se: f64,
+    /// Out-of-sample martingale dual upper bound $\hat{y}_0^U$.
+    pub upper_bound: f64,
+    /// Standard error of $\hat{y}_0^U$.
+    pub upper_se: f64,
+    /// Duality gap $\hat{y}_0^U - \hat{y}_0^L$.
+    pub duality_gap: f64,
+    /// Midpoint estimate $\frac{1}{2}(\hat{y}_0^L + \hat{y}_0^U)$.
+    pub point_estimate: f64,
+    /// Conservative 95% confidence interval lower endpoint $\hat{y}_0^L - 1.96\,\text{SE}_L$.
+    pub ci_95_low: f64,
+    /// Conservative 95% confidence interval upper endpoint $\hat{y}_0^U + 1.96\,\text{SE}_U$.
+    pub ci_95_high: f64,
+    /// Maximum absolute empirical step drift of the dual martingale on `eval_paths`.
+    pub max_martingale_drift_abs: f64,
+    /// Detailed primal stopping report.
+    pub primal: SignaturePrimalReport,
+    /// Detailed martingale dual report.
+    pub dual: SignatureDualReport,
+}
+
+/// Build flat martingale tensor `[n_paths * (n_steps + 1) * n_params]` where
+/// $M_{t_0, (d, q)} = 0$ and $M_{t_{n+1}, (d, q)} = \sum_{u=0}^n \Phi_{t_u, d}(\widehat{X}_{[0, t_u]}) \Delta W_{t_u, q}$.
+fn build_martingale_basis_tensor(
+    batch: &NonMarkovianPathBatch,
+    features: &[Vec<Vec<f64>>],
+    feat_dim: usize,
+    bm_dim: usize,
+) -> Vec<f64> {
+    let n_paths = batch.states.len();
+    let n_steps = batch.times.len() - 1;
+    let n_params = feat_dim * bm_dim;
+    let stride_path = (n_steps + 1) * n_params;
+    let mut m_tensor = vec![0.0; n_paths * stride_path];
+
+    for p in 0..n_paths {
+        let p_base = p * stride_path;
+        for u in 0..n_steps {
+            let prev_base = p_base + u * n_params;
+            let next_base = p_base + (u + 1) * n_params;
+            m_tensor.copy_within(prev_base..(prev_base + n_params), next_base);
+            let phi_u = &features[p][u];
+            let dw_u = &batch.brownian_increments[p][u];
+            for (d, &pd) in phi_u.iter().enumerate().take(feat_dim) {
+                if pd == 0.0 {
+                    continue;
+                }
+                let idx_base = next_base + d * bm_dim;
+                for q in 0..bm_dim {
+                    m_tensor[idx_base + q] += pd * dw_u[q];
+                }
+            }
+        }
+    }
+    m_tensor
+}
+
+/// Evaluate smooth LSE dual objective and analytical softmax gradient with respect to scaled weights `w_scaled`.
+#[allow(clippy::too_many_arguments)]
+fn eval_lse_objective_and_grad(
+    m_scaled: &[f64],
+    payoffs_disc: &[Vec<f64>],
+    n_paths: usize,
+    n_steps: usize,
+    start_step: usize,
+    active_indices: &[usize],
+    w_scaled: &[f64],
+    tau: f64,
+    lambda_dual: f64,
+    grad_out: &mut [f64],
+    a_buf: &mut [f64],
+    weights_buf: &mut [f64],
+) -> f64 {
+    let p_act = w_scaled.len();
+    let n_total_params = active_indices.len();
+    debug_assert_eq!(p_act, n_total_params);
+    grad_out.fill(0.0);
+
+    let inv_paths = 1.0 / (n_paths as f64);
+    let inv_tau = 1.0 / tau;
+    let stride_path = (n_steps + 1) * p_act;
+    let mut total_lse = 0.0;
+
+    for (p, z_row) in payoffs_disc.iter().enumerate().take(n_paths) {
+        let p_base = p * stride_path;
+        let mut a_max = f64::NEG_INFINITY;
+        for n in start_step..=n_steps {
+            let m_row = &m_scaled[(p_base + n * p_act)..(p_base + (n + 1) * p_act)];
+            let mut dot = 0.0;
+            for j in 0..p_act {
+                dot += w_scaled[j] * m_row[j];
+            }
+            let val = z_row[n] - dot;
+            a_buf[n] = val;
+            if val > a_max {
+                a_max = val;
+            }
+        }
+        let mut sum_exp = 0.0;
+        for n in start_step..=n_steps {
+            let e = ((a_buf[n] - a_max) * inv_tau).exp();
+            weights_buf[n] = e;
+            sum_exp += e;
+        }
+        total_lse += a_max + tau * sum_exp.ln();
+        let inv_sum = inv_paths / sum_exp;
+        for n in start_step..=n_steps {
+            let coeff = weights_buf[n] * inv_sum;
+            let m_row = &m_scaled[(p_base + n * p_act)..(p_base + (n + 1) * p_act)];
+            for j in 0..p_act {
+                grad_out[j] -= coeff * m_row[j];
+            }
+        }
+    }
+
+    let mut reg = 0.0;
+    for j in 0..p_act {
+        reg += w_scaled[j] * w_scaled[j];
+        grad_out[j] += lambda_dual * w_scaled[j];
+    }
+    total_lse * inv_paths + 0.5 * lambda_dual * reg
+}
+
+/// Optimize the strictly convex smooth LSE dual objective across the homotopy temperature schedule
+/// using L-BFGS (`m = 12`) with Armijo backtracking line search.
+#[allow(clippy::too_many_arguments)]
+fn optimize_dual_lse_homotopy(
+    m_scaled: &[f64],
+    payoffs_disc: &[Vec<f64>],
+    n_paths: usize,
+    n_steps: usize,
+    start_step: usize,
+    active_indices: &[usize],
+    temperatures: &[f64],
+    lambda_dual: f64,
+    max_iters_per_stage: usize,
+) -> Result<(Vec<f64>, f64), SignatureStoppingError> {
+    let p_act = active_indices.len();
+    if p_act == 0 {
+        let mut sum = 0.0;
+        for z_row in payoffs_disc.iter().take(n_paths) {
+            let mx = z_row[start_step..=n_steps]
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            sum += mx;
+        }
+        return Ok((Vec::new(), sum / (n_paths as f64)));
+    }
+
+    let m_hist = 12usize;
+    let mut w = vec![0.0; p_act];
+    let mut grad = vec![0.0; p_act];
+    let mut next_w = vec![0.0; p_act];
+    let mut next_grad = vec![0.0; p_act];
+    let mut a_buf = vec![0.0; n_steps + 1];
+    let mut weights_buf = vec![0.0; n_steps + 1];
+    let mut final_obj = 0.0;
+
+    for &tau in temperatures {
+        let mut s_hist: Vec<Vec<f64>> = Vec::with_capacity(m_hist);
+        let mut y_hist: Vec<Vec<f64>> = Vec::with_capacity(m_hist);
+        let mut rho_hist: Vec<f64> = Vec::with_capacity(m_hist);
+
+        let mut obj = eval_lse_objective_and_grad(
+            m_scaled,
+            payoffs_disc,
+            n_paths,
+            n_steps,
+            start_step,
+            active_indices,
+            &w,
+            tau,
+            lambda_dual,
+            &mut grad,
+            &mut a_buf,
+            &mut weights_buf,
+        );
+        if !obj.is_finite() {
+            return Err(SignatureStoppingError::DualOptimizationFailed(
+                "non-finite initial smooth dual objective".into(),
+            ));
+        }
+
+        for _iter in 0..max_iters_per_stage {
+            let grad_norm = grad.iter().map(|g| g * g).sum::<f64>().sqrt();
+            if grad_norm < 1e-7 {
+                break;
+            }
+
+            // Two-loop L-BFGS search direction d = -H_k grad
+            let mut q = grad.clone();
+            let k_len = s_hist.len();
+            let mut alphas = vec![0.0; k_len];
+            for i in (0..k_len).rev() {
+                let dot_sq: f64 = s_hist[i].iter().zip(q.iter()).map(|(s, qi)| s * qi).sum();
+                let a = rho_hist[i] * dot_sq;
+                alphas[i] = a;
+                for j in 0..p_act {
+                    q[j] -= a * y_hist[i][j];
+                }
+            }
+            if k_len > 0 {
+                let s_last = &s_hist[k_len - 1];
+                let y_last = &y_hist[k_len - 1];
+                let sy: f64 = s_last.iter().zip(y_last.iter()).map(|(s, y)| s * y).sum();
+                let yy: f64 = y_last.iter().map(|y| y * y).sum();
+                if yy > 1e-20 && sy > 1e-20 {
+                    let gamma = sy / yy;
+                    for qj in &mut q {
+                        *qj *= gamma;
+                    }
+                }
+            } else {
+                let scale0 = (1.0 / grad_norm.max(1.0)).min(1.0);
+                for qj in &mut q {
+                    *qj *= scale0;
+                }
+            }
+            for i in 0..k_len {
+                let dot_yq: f64 = y_hist[i].iter().zip(q.iter()).map(|(y, qi)| y * qi).sum();
+                let beta = rho_hist[i] * dot_yq;
+                let diff = alphas[i] - beta;
+                for j in 0..p_act {
+                    q[j] += diff * s_hist[i][j];
+                }
+            }
+
+            let mut dir = q.into_iter().map(|v| -v).collect::<Vec<_>>();
+            let mut dir_deriv: f64 = grad.iter().zip(dir.iter()).map(|(g, d)| g * d).sum();
+            if dir_deriv >= -1e-16 {
+                dir = grad.iter().map(|&g| -g).collect();
+                dir_deriv = -grad.iter().map(|g| g * g).sum::<f64>();
+                s_hist.clear();
+                y_hist.clear();
+                rho_hist.clear();
+            }
+
+            let mut step_size = 1.0;
+            let mut accepted = false;
+            let mut cand_obj = obj;
+            for _ls in 0..24 {
+                for j in 0..p_act {
+                    next_w[j] = w[j] + step_size * dir[j];
+                }
+                cand_obj = eval_lse_objective_and_grad(
+                    m_scaled,
+                    payoffs_disc,
+                    n_paths,
+                    n_steps,
+                    start_step,
+                    active_indices,
+                    &next_w,
+                    tau,
+                    lambda_dual,
+                    &mut next_grad,
+                    &mut a_buf,
+                    &mut weights_buf,
+                );
+                if cand_obj.is_finite() && cand_obj <= obj + 1e-4 * step_size * dir_deriv {
+                    accepted = true;
+                    break;
+                }
+                step_size *= 0.5;
+            }
+
+            if !accepted {
+                break;
+            }
+
+            let s_vec = (0..p_act).map(|j| next_w[j] - w[j]).collect::<Vec<_>>();
+            let y_vec = (0..p_act)
+                .map(|j| next_grad[j] - grad[j])
+                .collect::<Vec<_>>();
+            let sy: f64 = s_vec.iter().zip(y_vec.iter()).map(|(s, y)| s * y).sum();
+            if sy > 1e-16 {
+                if s_hist.len() == m_hist {
+                    s_hist.remove(0);
+                    y_hist.remove(0);
+                    rho_hist.remove(0);
+                }
+                s_hist.push(s_vec);
+                y_hist.push(y_vec);
+                rho_hist.push(1.0 / sy);
+            }
+
+            let rel_improv = (obj - cand_obj).abs() / (1.0 + obj.abs());
+            w.copy_from_slice(&next_w);
+            grad.copy_from_slice(&next_grad);
+            obj = cand_obj;
+            if rel_improv < 1e-9 {
+                break;
+            }
+        }
+        final_obj = obj;
+    }
+
+    Ok((w, final_obj))
+}
+
+/// Solve Rogers' non-nested discrete Itô signature martingale dual problem via smooth LSE homotopy
+/// on `dual_train_paths` and evaluate the exact discrete pathwise maximum strictly out-of-sample
+/// on `dual_eval_paths`.
+pub fn solve_signature_dual_stopping<F>(
+    dual_train_paths: &NonMarkovianPathBatch,
+    dual_eval_paths: &NonMarkovianPathBatch,
+    config: &SignatureDualConfig,
+    intrinsic_payoff: F,
+) -> Result<SignatureDualReport, SignatureStoppingError>
+where
+    F: Fn(usize, f64, &[f64]) -> f64,
+{
+    let (n_train, n_steps, state_dim, bm_dim) = dual_train_paths.validate()?;
+    let (n_eval, eval_steps, eval_state_dim, eval_bm_dim) = dual_eval_paths.validate()?;
+    if eval_steps != n_steps {
+        return Err(SignatureStoppingError::DimensionMismatch {
+            expected: n_steps,
+            actual: eval_steps,
+            context: "dual_eval_paths n_steps",
+        });
+    }
+    if eval_state_dim != state_dim {
+        return Err(SignatureStoppingError::DimensionMismatch {
+            expected: state_dim,
+            actual: eval_state_dim,
+            context: "dual_eval_paths state_dim",
+        });
+    }
+    if eval_bm_dim != bm_dim {
+        return Err(SignatureStoppingError::DimensionMismatch {
+            expected: bm_dim,
+            actual: eval_bm_dim,
+            context: "dual_eval_paths bm_dim",
+        });
+    }
+    if !config.discount_rate.is_finite()
+        || !config.dual_lambda.is_finite()
+        || config.dual_lambda < 0.0
+    {
+        return Err(SignatureStoppingError::InvalidInput(
+            "dual_lambda and discount_rate must be finite with dual_lambda >= 0".into(),
+        ));
+    }
+    if config.lse_temperatures.is_empty()
+        || config
+            .lse_temperatures
+            .iter()
+            .any(|&t| !t.is_finite() || t <= 0.0)
+    {
+        return Err(SignatureStoppingError::InvalidInput(
+            "lse_temperatures must be non-empty with positive finite temperatures".into(),
+        ));
+    }
+
+    let channels = config.augmentation.augmented_channels(state_dim);
+    let _ = level_offsets(channels, config.truncation_level)?;
+    let lyndon_opt = match config.basis_kind {
+        SignatureBasisKind::TruncatedSignature => None,
+        SignatureBasisKind::TruncatedLogSignature => {
+            Some(LyndonBasis::new(channels, config.truncation_level)?)
+        }
+    };
+
+    let (train_raw, train_disc) =
+        evaluate_payoff_tables(dual_train_paths, config.discount_rate, &intrinsic_payoff)?;
+    let (eval_raw, eval_disc) =
+        evaluate_payoff_tables(dual_eval_paths, config.discount_rate, &intrinsic_payoff)?;
+
+    let scaler = AugmentationScaler::fit(&dual_train_paths.states, &train_raw);
+    let (train_feats, feat_dim, _) = compute_batch_features(
+        dual_train_paths,
+        &train_raw,
+        &scaler,
+        config.basis_kind,
+        config.truncation_level,
+        config.augmentation,
+        lyndon_opt.as_ref(),
+    )?;
+    let (eval_feats, _, _) = compute_batch_features(
+        dual_eval_paths,
+        &eval_raw,
+        &scaler,
+        config.basis_kind,
+        config.truncation_level,
+        config.augmentation,
+        lyndon_opt.as_ref(),
+    )?;
+
+    let n_params = feat_dim * bm_dim;
+    let train_m_raw =
+        build_martingale_basis_tensor(dual_train_paths, &train_feats, feat_dim, bm_dim);
+
+    // Deterministic column RMS scaling fitted ONLY on dual_train_paths terminal martingales.
+    let stride_raw = (n_steps + 1) * n_params;
+    let mut col_scales = vec![0.0; n_params];
+    let mut active_indices = Vec::with_capacity(n_params);
+    for j in 0..n_params {
+        let mut sq = 0.0;
+        for p in 0..n_train {
+            let v = train_m_raw[p * stride_raw + n_steps * n_params + j];
+            sq += v * v;
+        }
+        let rms = (sq / (n_train as f64)).sqrt();
+        if rms > 1e-12 && rms.is_finite() {
+            col_scales[j] = rms;
+            active_indices.push(j);
+        }
+    }
+
+    let p_act = active_indices.len();
+    let stride_act = (n_steps + 1) * p_act;
+    let mut train_m_scaled = vec![0.0; n_train * stride_act];
+    for p in 0..n_train {
+        for n in 0..=n_steps {
+            let src = p * stride_raw + n * n_params;
+            let dst = p * stride_act + n * p_act;
+            for (a, &col_j) in active_indices.iter().enumerate() {
+                train_m_scaled[dst + a] = train_m_raw[src + col_j] / col_scales[col_j];
+            }
+        }
+    }
+
+    let start_step = if config.allow_exercise_at_zero { 0 } else { 1 };
+    let inv_payoff_scale = 1.0 / scaler.payoff_scale;
+    let train_disc_norm = train_disc
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|&v| v * inv_payoff_scale)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let temps = config
+        .lse_temperatures
+        .iter()
+        .map(|&t| t.max(1e-7))
+        .collect::<Vec<_>>();
+    let max_iters = config.max_iters_per_stage.max(10);
+
+    let (w_unit, train_smooth_obj_norm) = optimize_dual_lse_homotopy(
+        &train_m_scaled,
+        &train_disc_norm,
+        n_train,
+        n_steps,
+        start_step,
+        &active_indices,
+        &temps,
+        config.dual_lambda,
+        max_iters,
+    )?;
+    let train_smooth_objective = train_smooth_obj_norm * scaler.payoff_scale;
+
+    // Fold deterministic training scales into raw weights \hat{\alpha}^\star.
+    let mut weights = vec![0.0; n_params];
+    for (a, &col_j) in active_indices.iter().enumerate() {
+        weights[col_j] = w_unit[a] * (scaler.payoff_scale / col_scales[col_j]);
+    }
+
+    // Strictly out-of-sample evaluation using EXACT discrete pathwise max on dual_eval_paths.
+    let mut eval_suprema = Vec::with_capacity(n_eval);
+    let mut step_drift_sums = vec![0.0; n_steps];
+    let mut cum_mean_sums = vec![0.0; n_steps + 1];
+
+    for p in 0..n_eval {
+        let mut m_val = 0.0;
+        let mut best = if start_step == 0 {
+            eval_disc[p][0]
+        } else {
+            f64::NEG_INFINITY
+        };
+        for u in 0..n_steps {
+            let phi_u = &eval_feats[p][u];
+            let dw_u = &dual_eval_paths.brownian_increments[p][u];
+            let mut dm = 0.0;
+            for (d, &pd) in phi_u.iter().enumerate().take(feat_dim) {
+                if pd == 0.0 {
+                    continue;
+                }
+                let base = d * bm_dim;
+                for q in 0..bm_dim {
+                    dm += weights[base + q] * pd * dw_u[q];
+                }
+            }
+            step_drift_sums[u] += dm;
+            m_val += dm;
+            cum_mean_sums[u + 1] += m_val;
+            let cand = eval_disc[p][u + 1] - m_val;
+            if cand > best {
+                best = cand;
+            }
+        }
+        eval_suprema.push(best);
+    }
+
+    let (upper_bound, upper_se) = mean_and_stderr(&eval_suprema, dual_eval_paths.antithetic);
+    let inv_eval = 1.0 / (n_eval as f64);
+    let max_martingale_drift_abs = step_drift_sums
+        .iter()
+        .map(|s| (s * inv_eval).abs())
+        .fold(0.0_f64, f64::max);
+    let max_martingale_mean_abs = cum_mean_sums
+        .iter()
+        .skip(1)
+        .map(|s| (s * inv_eval).abs())
+        .fold(0.0_f64, f64::max);
+
+    Ok(SignatureDualReport {
+        upper_bound,
+        upper_se,
+        max_martingale_drift_abs,
+        max_martingale_mean_abs,
+        dual_parameter_dimension: n_params,
+        weights,
+        train_smooth_objective,
+    })
+}
+
+/// Compute certified out-of-sample signature primal-dual bounds $(\hat{y}_0^L, \hat{y}_0^U)$ on
+/// common training and evaluation path batches.
+pub fn solve_signature_primal_dual_bounds<F>(
+    train_paths: &NonMarkovianPathBatch,
+    eval_paths: &NonMarkovianPathBatch,
+    primal_config: &SignaturePrimalConfig,
+    dual_config: &SignatureDualConfig,
+    intrinsic_payoff: F,
+) -> Result<SignaturePrimalDualReport, SignatureStoppingError>
+where
+    F: Fn(usize, f64, &[f64]) -> f64,
+{
+    let primal =
+        solve_signature_primal_stopping(train_paths, eval_paths, primal_config, &intrinsic_payoff)?;
+    let dual =
+        solve_signature_dual_stopping(train_paths, eval_paths, dual_config, &intrinsic_payoff)?;
+    let lower_bound = primal.lower_bound;
+    let lower_se = primal.lower_se;
+    let upper_bound = dual.upper_bound;
+    let upper_se = dual.upper_se;
+    let duality_gap = upper_bound - lower_bound;
+    let point_estimate = 0.5 * (lower_bound + upper_bound);
+    let ci_95_low = lower_bound - 1.96 * lower_se;
+    let ci_95_high = upper_bound + 1.96 * upper_se;
+    let max_martingale_drift_abs = dual.max_martingale_drift_abs;
+
+    Ok(SignaturePrimalDualReport {
+        lower_bound,
+        lower_se,
+        upper_bound,
+        upper_se,
+        duality_gap,
+        point_estimate,
+        ci_95_low,
+        ci_95_high,
+        max_martingale_drift_abs,
+        primal,
+        dual,
+    })
+}
+
+/// `Real`-generic specification for signature Bermudan option valuation and Envelope/Danskin AD Greeks.
+#[derive(Clone, Debug)]
+pub struct SignatureBermudanSpec<T: Real> {
+    /// Initial underlying spot price $S_0 > 0$.
+    pub spot: T,
+    /// Option strike $K \ge 0$.
+    pub strike: T,
+    /// Continuous risk-free discount rate $r$.
+    pub rate: T,
+    /// Continuous dividend yield $q$.
+    pub dividend: T,
+    /// Volatility $\sigma \ge 0$.
+    pub vol: T,
+    /// Time to maturity $T > 0$.
+    pub maturity: T,
+    /// `true` for a Bermudan call, `false` for a Bermudan put.
+    pub is_call: bool,
+    /// Number of Bermudan exercise intervals $L \ge 1$.
+    pub n_steps: usize,
+    /// Number of training paths for signature regression / dual calibration.
+    pub n_train_paths: usize,
+    /// Number of independent out-of-sample evaluation paths.
+    pub n_eval_paths: usize,
+    /// Enable antithetic variates on training and evaluation batches.
+    pub antithetic: bool,
+    /// Deterministic Philox base seed (`eval` batch uses `seed.wrapping_add(1_000_000)`).
+    pub seed: u64,
+    /// Signature vs Lyndon log-signature feature basis.
+    pub basis_kind: SignatureBasisKind,
+    /// Truncation level $N \in \{1, 2, 3, 4\}$.
+    pub truncation_level: usize,
+    /// Path state augmentation mode.
+    pub augmentation: StateAugmentationMode,
+    /// Primal Ridge regularization $\lambda_{\text{ridge}} \ge 10^{-8}$.
+    pub ridge_lambda: f64,
+    /// Also calibrate frozen signature martingale dual weights and smooth envelope upper value.
+    pub compute_dual: bool,
+    /// Dual $\ell_2$ penalty $\lambda_{\text{dual}} \ge 0$.
+    pub dual_lambda: f64,
+    /// Temperature $\tau > 0$ for the smooth LSE dual AD envelope (`Dual` / `Dual2`).
+    pub dual_smooth_tau: f64,
+    /// Optional C2 hyperbolic payoff smoothing width $\varepsilon \ge 0$ (`0.0` uses exact `(x)^+`).
+    pub payoff_smoothing_width: f64,
+}
+
+/// Result of `Real`-generic signature Bermudan option valuation.
+#[derive(Clone, Debug)]
+pub struct SignatureBermudanResult<T: Real> {
+    /// Out-of-sample primal lower-bound option value with full AD sensitivities via Envelope/Danskin theorem.
+    pub primal_value: T,
+    /// Monte Carlo standard error of the primal lower bound.
+    pub primal_se: f64,
+    /// Smooth LSE dual envelope value in generic `T: Real` when `compute_dual` is enabled.
+    pub dual_smooth_value: Option<T>,
+    /// Exact out-of-sample discrete-max martingale upper bound $\hat{y}_0^U$ when `compute_dual` is enabled.
+    pub dual_exact_upper_bound: Option<f64>,
+    /// Monte Carlo standard error of the exact dual upper bound.
+    pub dual_se: Option<f64>,
+    /// Out-of-sample exercise probabilities by grid step $0 \dots L$.
+    pub exercise_probabilities: Vec<f64>,
+}
+
+#[inline]
+fn intrinsic_real<T: Real>(spot: T, strike: T, is_call: bool, smoothing_width: f64) -> T {
+    let diff = if is_call {
+        spot - strike
+    } else {
+        strike - spot
+    };
+    if smoothing_width > 0.0 {
+        let eps2 = T::from_f64(smoothing_width * smoothing_width);
+        let root = (diff * diff + eps2).sqrt();
+        (diff + root) * 0.5
+    } else {
+        diff.max_val(T::zero())
+    }
+}
+
+/// Value a Bermudan option and propagate `Real`-generic (`f64`, `Dual<N>`, `Dual2<N>`, `TapeVar`)
+/// sensitivities by calibrating the signature stopping policy (and optional dual martingale)
+/// on primal `f64` common-random-number paths and evaluating the frozen optimal stopping rule in `T`.
+pub fn price_signature_bermudan_option<T: Real>(
+    spec: &SignatureBermudanSpec<T>,
+) -> Result<SignatureBermudanResult<T>, SignatureStoppingError> {
+    let s0_f = spec.spot.val();
+    let k_f = spec.strike.val();
+    let r_f = spec.rate.val();
+    let q_f = spec.dividend.val();
+    let vol_f = spec.vol.val();
+    let mat_f = spec.maturity.val();
+
+    if !s0_f.is_finite()
+        || s0_f <= 0.0
+        || !k_f.is_finite()
+        || k_f < 0.0
+        || !r_f.is_finite()
+        || !q_f.is_finite()
+        || !vol_f.is_finite()
+        || vol_f < 0.0
+        || !mat_f.is_finite()
+        || mat_f <= 0.0
+        || spec.n_steps == 0
+        || spec.n_train_paths < 4
+        || spec.n_eval_paths == 0
+    {
+        return Err(SignatureStoppingError::InvalidInput(
+            "invalid SignatureBermudanSpec parameters".into(),
+        ));
+    }
+
+    let eval_seed = spec.seed.wrapping_add(1_000_000);
+    let train_batch = simulate_gbm_batch(
+        s0_f,
+        vol_f,
+        r_f,
+        q_f,
+        spec.n_steps,
+        mat_f,
+        spec.n_train_paths,
+        spec.antithetic,
+        spec.seed,
+    )?;
+    let eval_batch = simulate_gbm_batch(
+        s0_f,
+        vol_f,
+        r_f,
+        q_f,
+        spec.n_steps,
+        mat_f,
+        spec.n_eval_paths,
+        spec.antithetic,
+        eval_seed,
+    )?;
+
+    let is_call = spec.is_call;
+    let smooth_w = spec.payoff_smoothing_width;
+    let payoff_fn = move |_step: usize, _t: f64, st: &[f64]| -> f64 {
+        let raw_diff = if is_call { st[0] - k_f } else { k_f - st[0] };
+        if smooth_w > 0.0 {
+            if raw_diff <= -2.0 * smooth_w {
+                0.0
+            } else {
+                intrinsic_real(st[0], k_f, is_call, smooth_w)
+            }
+        } else {
+            raw_diff.max(0.0)
+        }
+    };
+
+    let primal_cfg = SignaturePrimalConfig {
+        basis_kind: spec.basis_kind,
+        truncation_level: spec.truncation_level,
+        augmentation: spec.augmentation,
+        itm_only: true,
+        allow_exercise_at_zero: true,
+        discount_rate: r_f,
+        ridge_lambda: spec.ridge_lambda.max(MIN_RIDGE_LAMBDA),
+    };
+    let primal_rep =
+        solve_signature_primal_stopping(&train_batch, &eval_batch, &primal_cfg, payoff_fn)?;
+
+    let dual_info = if spec.compute_dual {
+        let dual_cfg = SignatureDualConfig {
+            basis_kind: spec.basis_kind,
+            truncation_level: spec.truncation_level,
+            augmentation: spec.augmentation,
+            discount_rate: r_f,
+            allow_exercise_at_zero: true,
+            dual_lambda: spec.dual_lambda.max(0.0),
+            lse_temperatures: vec![0.1, 0.02, 0.004],
+            max_iters_per_stage: 60,
+        };
+        let dual_rep =
+            solve_signature_dual_stopping(&train_batch, &eval_batch, &dual_cfg, payoff_fn)?;
+
+        // Reconstruct frozen pathwise scalar martingale M^*_{p, n} on eval_batch.
+        let channels = spec.augmentation.augmented_channels(1);
+        let lyndon_opt = match spec.basis_kind {
+            SignatureBasisKind::TruncatedSignature => None,
+            SignatureBasisKind::TruncatedLogSignature => {
+                Some(LyndonBasis::new(channels, spec.truncation_level)?)
+            }
+        };
+        let (train_raw, _) = evaluate_payoff_tables(&train_batch, r_f, &payoff_fn)?;
+        let (eval_raw, _) = evaluate_payoff_tables(&eval_batch, r_f, &payoff_fn)?;
+        let scaler = AugmentationScaler::fit(&train_batch.states, &train_raw);
+        let (eval_feats, feat_dim, _) = compute_batch_features(
+            &eval_batch,
+            &eval_raw,
+            &scaler,
+            spec.basis_kind,
+            spec.truncation_level,
+            spec.augmentation,
+            lyndon_opt.as_ref(),
+        )?;
+        let mut m_star = vec![vec![0.0; spec.n_steps + 1]; spec.n_eval_paths];
+        for p in 0..spec.n_eval_paths {
+            let mut acc = 0.0;
+            for u in 0..spec.n_steps {
+                let dw = eval_batch.brownian_increments[p][u][0];
+                let phi = &eval_feats[p][u];
+                let mut dm = 0.0;
+                for d in 0..feat_dim {
+                    dm += dual_rep.weights[d] * phi[d] * dw;
+                }
+                acc += dm;
+                m_star[p][u + 1] = acc;
+            }
+        }
+        Some((dual_rep, m_star))
+    } else {
+        None
+    };
+
+    // Propagate T: Real along exact common-random-number evaluation paths at frozen \hat{\tau}_p.
+    let n_steps = spec.n_steps;
+    let dt = spec.maturity / T::from_f64(n_steps as f64);
+    let sqrt_dt = dt.sqrt();
+    let drift_dt = (spec.rate - spec.dividend - spec.vol * spec.vol * 0.5) * dt;
+    let exp_drift = drift_dt.exp();
+    let vol_sqrt_dt = spec.vol * sqrt_dt;
+    let mut disc_factors = Vec::with_capacity(n_steps + 1);
+    disc_factors.push(T::one());
+    for k in 1..=n_steps {
+        disc_factors.push((-spec.rate * dt * (k as f64)).exp());
+    }
+
+    let rng = PhiloxRng::new(eval_seed);
+    let mut primal_sum = T::zero();
+    let mut dual_sum = T::zero();
+    let tau_smooth = T::from_f64(spec.dual_smooth_tau.max(1e-4));
+    let mut a_steps = Vec::with_capacity(n_steps + 1);
+
+    for p in 0..spec.n_eval_paths {
+        let (base_idx, sign) = if spec.antithetic {
+            ((p / 2) as u64, if p % 2 == 0 { 1.0 } else { -1.0 })
+        } else {
+            (p as u64, 1.0)
+        };
+        let tau_idx = primal_rep.eval_stopping_steps[p];
+        let max_step_needed = if dual_info.is_some() {
+            n_steps
+        } else {
+            tau_idx
+        };
+
+        let mut s = spec.spot;
+        let mut chosen_payoff = if tau_idx == 0 {
+            intrinsic_real(s, spec.strike, is_call, smooth_w)
+        } else {
+            T::zero()
+        };
+
+        if let Some((_, ref m_star)) = dual_info {
+            a_steps.clear();
+            let z0 = intrinsic_real(s, spec.strike, is_call, smooth_w);
+            a_steps.push(z0);
+            for k in 1..=max_step_needed {
+                let z_draw = rng.normal4(base_idx, (k - 1) as u32)[0] * sign;
+                s = s * exp_drift * (vol_sqrt_dt * z_draw).exp();
+                let zk = disc_factors[k] * intrinsic_real(s, spec.strike, is_call, smooth_w);
+                if k == tau_idx {
+                    chosen_payoff = zk;
+                }
+                a_steps.push(zk - T::from_f64(m_star[p][k]));
+            }
+            let mut a_max_val = f64::NEG_INFINITY;
+            let mut a_max_idx = 0usize;
+            for (idx, a_val) in a_steps.iter().enumerate() {
+                if a_val.val() > a_max_val {
+                    a_max_val = a_val.val();
+                    a_max_idx = idx;
+                }
+            }
+            let a_anchor = a_steps[a_max_idx];
+            let mut sum_exp = T::zero();
+            for &ak in &a_steps {
+                sum_exp += ((ak - a_anchor) / tau_smooth).exp();
+            }
+            dual_sum += a_anchor + tau_smooth * sum_exp.ln();
+        } else {
+            for (k, &df_k) in disc_factors
+                .iter()
+                .enumerate()
+                .take(max_step_needed + 1)
+                .skip(1)
+            {
+                let z_draw = rng.normal4(base_idx, (k - 1) as u32)[0] * sign;
+                s = s * exp_drift * (vol_sqrt_dt * z_draw).exp();
+                if k == tau_idx {
+                    chosen_payoff = df_k * intrinsic_real(s, spec.strike, is_call, smooth_w);
+                }
+            }
+        }
+        primal_sum += chosen_payoff;
+    }
+
+    let inv_eval = 1.0 / (spec.n_eval_paths as f64);
+    let primal_value = primal_sum * inv_eval;
+    let (dual_smooth_value, dual_exact_upper_bound, dual_se) =
+        if let Some((dual_rep, _)) = dual_info {
+            (
+                Some(dual_sum * inv_eval),
+                Some(dual_rep.upper_bound),
+                Some(dual_rep.upper_se),
+            )
+        } else {
+            (None, None, None)
+        };
+
+    Ok(SignatureBermudanResult {
+        primal_value,
+        primal_se: primal_rep.lower_se,
+        dual_smooth_value,
+        dual_exact_upper_bound,
+        dual_se,
+        exercise_probabilities: primal_rep.exercise_probabilities,
+    })
+}

@@ -76,7 +76,7 @@ fn inlined_catalog_workloads_have_finite_ad_fd_partials() {
 #[test]
 fn catalog_has_unique_ordered_registration() {
     let registry = ql_benches::benchmark_suite_registry();
-    assert_eq!(registry.len(), 167);
+    assert_eq!(registry.len(), 183);
     let unique: std::collections::BTreeSet<_> = registry.iter().map(|f| *f as usize).collect();
     assert_eq!(unique.len(), registry.len());
 }
@@ -321,6 +321,22 @@ catalog_smoke!(catalog_suite_164, 163);
 catalog_smoke!(catalog_suite_165, 164);
 catalog_smoke!(catalog_suite_166, 165);
 catalog_smoke!(catalog_suite_167, 166);
+catalog_smoke!(catalog_suite_168, 167);
+catalog_smoke!(catalog_suite_169, 168);
+catalog_smoke!(catalog_suite_170, 169);
+catalog_smoke!(catalog_suite_171, 170);
+catalog_smoke!(catalog_suite_172, 171);
+catalog_smoke!(catalog_suite_173, 172);
+catalog_smoke!(catalog_suite_174, 173);
+catalog_smoke!(catalog_suite_175, 174);
+catalog_smoke!(catalog_suite_176, 175);
+catalog_smoke!(catalog_suite_177, 176);
+catalog_smoke!(catalog_suite_178, 177);
+catalog_smoke!(catalog_suite_179, 178);
+catalog_smoke!(catalog_suite_180, 179);
+catalog_smoke!(catalog_suite_181, 180);
+catalog_smoke!(catalog_suite_182, 181);
+catalog_smoke!(catalog_suite_183, 182);
 
 #[test]
 #[ignore = "release timing, both real orders; does not publish"]
@@ -580,6 +596,74 @@ fn frtb_drc_clearing_bnb_primary_timing() {
     for reversed in [false, true] {
         let row = ql_benches::benchmark_frtb_drc_clearing_bnb_ordered(5, reversed);
         assert_eq!(row.id, "167_frtb_sa_drc_qccp_clearing_bnb");
+        assert_eq!(row.category, "8");
+        check_primary_timing(row, reversed, 1.8);
+    }
+}
+
+#[cfg(debug_assertions)]
+fn check_numerical_timing(_row: ql_benches::ComparisonRow, _reversed: bool, _target: f64) {
+    panic!("run timing acceptance in release mode");
+}
+#[cfg(not(debug_assertions))]
+fn check_numerical_timing(row: ql_benches::ComparisonRow, reversed: bool, target: f64) {
+    assert!(row.parity_ok, "parity_ok failed: {row:?}");
+    assert!(
+        row.max_abs_diff.is_finite() && row.max_abs_diff <= row.parity_tol,
+        "numerical parity exceeded tolerance: {row:?}"
+    );
+    assert!(row.baseline_median_ns.is_finite() && row.baseline_median_ns > 0.0);
+    assert!(row.sota_median_ns.is_finite() && row.sota_median_ns > 0.0);
+    assert!(row.speedup >= 1.05, "hard timing floor missed: {row:?}");
+    assert!(row.speedup >= target, "controlled target missed: {row:?}");
+    eprintln!(
+        "guard {} reversed={reversed}: baseline {:.6} ms (IQR {:.6}), optimized {:.6} ms (IQR {:.6}), {:.6}x parity_ok={} max_abs_diff={:.3e} tol={:.3e}",
+        row.id,
+        row.baseline_median_ns / 1e6,
+        row.baseline_iqr_ns / 1e6,
+        row.sota_median_ns / 1e6,
+        row.sota_iqr_ns / 1e6,
+        row.speedup,
+        row.parity_ok,
+        row.max_abs_diff,
+        row.parity_tol,
+    );
+}
+
+#[test]
+#[ignore = "release timing on unloaded CPU 2 across Suites 168-182, both real orders; does not publish"]
+fn suites_168_to_182_primary_timing() {
+    let ordered_suites: [fn(usize, bool) -> ql_benches::ComparisonRow; 15] = [
+        ql_benches::benchmark_composite_spline_xccy_ift_gamma_ordered,
+        ql_benches::benchmark_forest_magic_strike_zabr_pde_ordered,
+        ql_benches::benchmark_optimal_contour_certified_cos_ordered,
+        ql_benches::benchmark_pdv_four_factor_spx_vix_ift_ordered,
+        ql_benches::benchmark_cheyette_rhw_affine_rfr_ordered,
+        ql_benches::benchmark_ctmc_parisian_schur_ordered,
+        ql_benches::benchmark_levy_bproj_aproj_exotics_ordered,
+        ql_benches::benchmark_bespoke_copula_concave_etl_ordered,
+        ql_benches::benchmark_il_cococat_dsr_fft_ordered,
+        ql_benches::benchmark_ccb_regime_delisting_lending_pide_ordered,
+        ql_benches::benchmark_qis_spectral_shrinkage_loewner_ad_ordered,
+        ql_benches::benchmark_schur_nco_bridge_kkt_ift_ordered,
+        ql_benches::benchmark_volterra_propagator_spectral_glft_ordered,
+        ql_benches::benchmark_discontinuous_lrm_gamma_dml_ordered,
+        ql_benches::benchmark_signature_primal_dual_stopping_ordered,
+    ];
+    for suite_fn in ordered_suites {
+        for reversed in [false, true] {
+            let row = suite_fn(5, reversed);
+            check_numerical_timing(row, reversed, 1.5);
+        }
+    }
+}
+
+#[test]
+#[ignore = "release timing on unloaded CPU 2 for Suite 183, both real orders; does not publish"]
+fn frtb_sec_ctp_ima_dag_bnb_primary_timing() {
+    for reversed in [false, true] {
+        let row = ql_benches::benchmark_frtb_sec_ctp_ima_dag_bnb_ordered(5, reversed);
+        assert_eq!(row.id, "183_frtb_sec_ctp_ima_dag_bnb");
         assert_eq!(row.category, "8");
         check_primary_timing(row, reversed, 1.8);
     }

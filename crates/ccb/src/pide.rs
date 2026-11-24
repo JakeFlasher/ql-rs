@@ -4,6 +4,7 @@ mod eb_panel;
 pub use eb_panel::*;
 mod eb_rolling_pledge;
 pub mod price_cage_mm_arb;
+pub mod regime_delisting_lending;
 mod rolling_delivery;
 mod vwap_rolling_reset;
 use crate::afv::ift::Jet;
@@ -20,6 +21,7 @@ pub use eb_rolling_pledge::*;
 #[doc(hidden)]
 pub use price_cage_mm_arb as w17_k2_price_cage_mm_arb;
 pub use price_cage_mm_arb::*;
+pub use regime_delisting_lending::*;
 pub use rolling_delivery::*;
 use serde::{Deserialize, Serialize};
 pub use vwap_rolling_reset::*;

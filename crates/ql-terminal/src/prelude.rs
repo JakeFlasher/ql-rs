@@ -7,13 +7,14 @@
 pub use crate::TabId;
 pub use crate::capital_quote::*;
 pub use crate::curve_quote::*;
+pub use crate::frtb_ctp_ima_quote::*;
 pub use crate::frtb_drc_quote::*;
 pub use crate::frtb_qccp_quote::*;
 #[doc(no_inline)]
 pub use crate::sa_cva_quote::*;
 pub use crate::workstation::{
-    FrtbDrcWorkstation, FrtbQccpWorkstation, SaCvaAvailability, SaCvaWorkstation,
-    SaCvaWorkstationFrame,
+    FrtbCtpImaWorkstation, FrtbDrcWorkstation, FrtbQccpWorkstation, SaCvaAvailability,
+    SaCvaWorkstation, SaCvaWorkstationFrame,
 };
 #[doc(no_inline)]
 pub use ql_ad::*;
@@ -53,6 +54,7 @@ pub use ql_models::macro_asset_pricing::BroadieGlassermanKouDiscreteBarrierSpec;
 pub use ql_models::{
     bergomi::*,
     calibration::*,
+    contour_and_certified_cos::*,
     cos::*,
     equity_valuation::*,
     heston::*,
@@ -64,6 +66,7 @@ pub use ql_models::{
         interpolate_andreasen_huge_call, solve_andreasen_huge_step,
     },
     macro_asset_pricing::*,
+    pdv_four_factor::*,
     rough::*,
     short_rate::*,
     slv::*,

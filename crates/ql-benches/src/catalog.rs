@@ -6,7 +6,23 @@ use crate::suites::ccb_curve_quote_upfront_bnb::benchmark_ccb_multipillar_curve_
 use crate::suites::ccb_quote_pullback_bnb::benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge;
 use crate::suites::ccb_suite::benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt;
 use crate::suites::ccb_suite::benchmark_ccb_multiequity_curvature_and_exact_compression;
+use crate::suites::curves_vol_models_rates::{
+    benchmark_cheyette_rhw_affine_rfr, benchmark_composite_spline_xccy_ift_gamma,
+    benchmark_forest_magic_strike_zabr_pde, benchmark_optimal_contour_certified_cos,
+    benchmark_pdv_four_factor_spx_vix_ift,
+};
+use crate::suites::exotics_levy_credit_fi_ccb::{
+    benchmark_bespoke_copula_concave_etl, benchmark_ccb_regime_delisting_lending_pide,
+    benchmark_ctmc_parisian_schur, benchmark_il_cococat_dsr_fft,
+    benchmark_levy_bproj_aproj_exotics,
+};
 use crate::suites::frtb_drc_clearing_bnb::benchmark_frtb_drc_clearing_bnb;
+use crate::suites::frtb_sec_ctp_ima_dag_bnb::benchmark_frtb_sec_ctp_ima_dag_bnb;
+use crate::suites::portfolio_dml_mc::{
+    benchmark_discontinuous_lrm_gamma_dml, benchmark_qis_spectral_shrinkage_loewner_ad,
+    benchmark_schur_nco_bridge_kkt_ift, benchmark_signature_primal_dual_stopping,
+    benchmark_volterra_propagator_spectral_glft,
+};
 use crate::suites::qccp_clearing_frtb_bnb::benchmark_qccp_clearing_frtb_bnb_v17;
 use crate::suites::sa_cva_collateral_bnb::benchmark_sa_cva_collateral_bnb_v16;
 use ql_ad::{Dual, Dual2, Real, TapeVar};
@@ -3625,6 +3641,22 @@ pub fn benchmark_suite_registry() -> &'static [fn(usize) -> ComparisonRow] {
         benchmark_sa_cva_collateral_bnb_v16,
         benchmark_qccp_clearing_frtb_bnb_v17,
         benchmark_frtb_drc_clearing_bnb,
+        benchmark_composite_spline_xccy_ift_gamma,
+        benchmark_forest_magic_strike_zabr_pde,
+        benchmark_optimal_contour_certified_cos,
+        benchmark_pdv_four_factor_spx_vix_ift,
+        benchmark_cheyette_rhw_affine_rfr,
+        benchmark_ctmc_parisian_schur,
+        benchmark_levy_bproj_aproj_exotics,
+        benchmark_bespoke_copula_concave_etl,
+        benchmark_il_cococat_dsr_fft,
+        benchmark_ccb_regime_delisting_lending_pide,
+        benchmark_qis_spectral_shrinkage_loewner_ad,
+        benchmark_schur_nco_bridge_kkt_ift,
+        benchmark_volterra_propagator_spectral_glft,
+        benchmark_discontinuous_lrm_gamma_dml,
+        benchmark_signature_primal_dual_stopping,
+        benchmark_frtb_sec_ctp_ima_dag_bnb,
     ]
 }
 

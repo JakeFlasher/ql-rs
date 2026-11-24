@@ -56,7 +56,19 @@ G_q=-J_P^TW.
 Dropping the residual-Hessian term is the Gauss–Newton approximation. Accurate
 local derivatives still depend on convergence, conditioning and the chosen model.
 
-## Constrained allocation and risk budgeting
+In staged multi-curve and FX/XCCY calibration (`ql-curves::composite_spline_solver`),
+stage \(s\) solves \(G^{(s)}(\theta^{(s)},\theta^{(<s)}(q),q)=0\) over hybrid cubic
+log-discount B-splines, central-bank meeting steps, and turn-window spikes. When
+stage dependencies form a DAG, block-triangular forward substitution propagates
+\(d\theta/dq\) across stages without assembling a monolithic global Jacobian, and
+second-order `Dual2` Cross-Gamma augments the reduced quote Hessian above with the
+mixed quote-parameter (\(F_{\theta q}\)) and upstream-stage curvature contractions.
+This assumes fixed spline knots, meeting dates and turn windows, nonsingular stage
+blocks \(G^{(s)}_{\theta^{(s)}}\), and \(C^2\) residuals at the converged root;
+roughness-penalized overdetermined stages differentiate the penalized normal
+equations rather than exact pillar interpolation.
+
+## Constrained allocation, spectral shrinkage and risk budgeting
 
 For box-constrained Markowitz allocation, a locally unchanged active set permits
 a reduced KKT solve. With bound indices B and free indices F:
@@ -67,11 +79,30 @@ a reduced KKT solve. With bound indices B and free indices F:
 =\begin{bmatrix}\mu_F-\gamma\Sigma_{FB}w_B\\1-1^Tw_B\end{bmatrix}.
 \]
 
-Bound sensitivities must be carried through \(w_B\). At active-set transitions,
-classical derivatives may not exist. Risk budgeting instead uses
+Bound sensitivities must be carried through \(w_B\). Multi-period constrained
+convex allocation (`ql-portfolio::schur_allocation`) extends active-face KKT
+implicit differentiation to coupled horizon weights with box, leverage and \(L^1\)
+turnover penalties. Classical derivatives exist only in the interior of a fixed
+active face; at face switches where a bound or zero-trade turnover deadband
+activates or deactivates, the optimal policy is piecewise smooth (directionally
+differentiable) rather than classically differentiable. Risk budgeting instead uses
 \(\Sigma y-b/y=0\), with Jacobian \(\Sigma+\operatorname{diag}(b_i/y_i^2)\),
 and normalizes \(w=y/(1^Ty)\). Positive budgets and suitable covariance conditions
 are needed for the usual convexity argument.
+
+For nonlinear spectral covariance shrinkage (`ql-portfolio::spectral_shrinkage`),
+a symmetric sample covariance \(S=U\operatorname{diag}(\lambda)U^T\) maps to
+\(\hat\Sigma=U\operatorname{diag}(d(\lambda))U^T\) (`QIS`, `LIS`, `GIS`, or
+Epanechnikov `ANS`). Given a symmetrized upstream cotangent \(\bar\Sigma\) and
+\(\tilde{\bar\Sigma}=U^T\bar\Sigma U\), the Daleckii–Krein / Loewner VJP
+(`loewner_spectral_vjp`) sets \(\bar S=U\tilde{\bar S}U^T\) with diagonal entries
+\(\tilde{\bar S}_{ii}=\sum_k(\partial d_k/\partial\lambda_i)\tilde{\bar\Sigma}_{kk}\)
+from cross-spectrum shrinkage coupling and off-diagonal entries
+\(\tilde{\bar S}_{ij}=L_{ij}\tilde{\bar\Sigma}_{ij}\) with
+\(L_{ij}=(d_i-d_j)/(\lambda_i-\lambda_j)\) for \(i\neq j\). In the confluent limit
+\(|\lambda_i-\lambda_j|\to 0\), difference quotients cancel catastrophically and are
+replaced by the analytical derivative limit, which requires \(d\) to be
+continuously differentiable on the spectrum.
 
 ## Differential learning and PCA
 
@@ -87,6 +118,20 @@ studies state covariance. Gradient scaling, noisy labels and discontinuous
 payoffs affect both procedures. No fixed sample-efficiency multiplier or
 explained-risk percentage follows from using AD labels. See Glasserman and
 Karmarkar's [discontinuous-payoff discussion](https://arxiv.org/abs/2512.05301).
+
+For discontinuous payoffs \(g(X_T)\) (`ql-dml::discontinuous_dml`), naive pathwise
+tangents vanish almost surely and miss Dirac boundary terms. Likelihood-ratio
+(`LRM`) labels \(g(X_T)\nabla_\theta\log p(X_T\mid X_0)\) are unbiased when a
+smooth transition density \(p\) justifies differentiating under the integral sign,
+and leave-one-out (`LOO`) control variates subtract out-of-fold baselines without
+introducing in-sample score correlation bias. For discrete barriers over \(M\)
+monitoring steps, differentiating only the first-step transition density
+(`FirstStepBarrierLrm`) keeps score variance at \(O(1/\Delta t_1)\) rather than
+the \(O(M/\Delta t)\) blow-up of full-path Euler score sums, whereas hybrid `PW-LR`
+mollifies kinks over width \(\varepsilon\) to trade controlled smoothing bias for
+lower variance. Joint value-delta-gamma surrogates (`SecondOrderTwinNet`,
+`GammaDiffPolynomialRegressor`) remain limited by heavy-tailed second-order score
+variance on short horizons.
 
 ## PDE, trees and simulation
 
@@ -108,6 +153,15 @@ Longstaff–Schwartz learns a continuation policy and evaluates it on separate
 paths. Pathwise differentiation with a frozen policy is not automatically an
 unbiased derivative of the optimal-stopping value. Primal/dual bounds require
 appropriate martingales; finite-sample estimates have statistical error.
+For non-Markovian drivers such as fractional Brownian motion and rough Bergomi
+(`ql-mc::signature_stopping`), truncating Chen's time-augmented iterated-integral
+path signature \(S^{\le N}(X)_{0,t}\) (or its Lyndon-word Lie log-signature) supplies
+history-aware basis functions for primal stopping and discrete Itô signature
+martingales \(M_t=\sum_k\langle\ell,S^{\le N}_{0,t_k}\rangle\Delta W_{t_k}\) for
+non-nested dual upper bounds ([Bayer, Pelizzari & Schoenmakers](https://arxiv.org/abs/2312.03444)).
+Duality holds for any integrable martingale in expectation, but truncation at
+level \(N\le 4\), discrete exercise/quadrature grids, and finite regression samples
+leave a positive primal-dual gap and statistical estimation error.
 Philox, Sobol, Brownian bridges and antithetics address different aspects of
 simulation. Randomized-QMC error estimates require the stated randomization.
 
@@ -126,6 +180,44 @@ gates. The current `price_worst_of_autocallable_aad` implementation uses chunked
 name does not imply one reverse sweep. The separate DML Cholesky adjoint has a
 different implementation and error policy.
 
+## Regulatory attribution, anticipated BSDEs and interval branch-and-bound
+
+Empirical Expected Shortfall \(\operatorname{ES}_\alpha(w)\) is convex and
+piecewise linear in trade weights \(w\). Away from VaR order-statistic ties, a
+single reverse sweep across the `FRTB-IMA` `ACR` / `IMCC` / `SES` / `DRC`
+scenario DAG (`ql-xva::frtb_ima_attribution::attribute_frtb_ima_acr_dag`) yields
+exact Euler trade attributions. At VaR ties, \(\operatorname{ES}_\alpha\) is
+non-smooth and naive tie permutations include algebraically infeasible extreme
+points; `analyze_es_clarke_subdifferential` solves two-phase Bland-simplex linear
+programs to retain only perturbation-realizable extreme vertices of the Clarke
+subdifferential \(\partial_C\operatorname{ES}_\alpha(w)\). Across desks, discrete
+`PLAT` zone surcharges and non-smooth maxima break local Euler additivity, where
+stratified antithetic Shapley sampling (`allocate_frtb_ima_shapley_stratified`)
+allocates incremental coalition capital instead.
+
+Coupled XVA and `KVA` (`ql-xva::xva_bsde_simm`) involve backward drivers that
+depend on conditional expectations of future margin and capital. The explicit
+backward Anticipated BSDE (`ABSDE`) formulation (`solve_anticipated_bsde_xva`)
+replaces iterative Picard sweeps with one backward regression pass, trading outer
+iteration cost against basis-approximation bias. From two independent continuation
+draws \(Y_p^{(1)},Y_p^{(2)}\) simulated from identical step-\(k\) Markov states
+\(X_{p,k}\), the twin-MC cross-product
+\(\hat E_k^2=\frac{1}{P}\sum_{p=1}^P(\hat g_k(X_{p,k})-Y_p^{(1)})(\hat g_k(X_{p,k})-Y_p^{(2)})\)
+(`certify_absde_twin_mc_error`) is an unbiased estimator of the conditional \(L^2\)
+regression error \(\mathbb E[(\hat g_k(X_k)-\mathbb E[Y\mid X_k])^2]\) without
+\(O(P^2)\) nested simulation, though finite-sample realizations can be slightly
+negative when true projection error is small relative to path noise.
+
+Discrete trade compression, clearing routing and hedge-lot co-optimization across
+`SA-CCR`, `SA-CVA`, `FRTB-SA`/`CTP`, `FRTB-IMA` and `QCCP` (`ql-portfolio`,
+`ql-xva`) prunes subtrees using outward-rounded IEEE-754 interval enclosures
+(directed ULP bounds on quadratic forms, square roots and selective `ES` order
+statistics). Outward rounding certifies global optimality of the discrete integer
+decision for the implemented algebraic capital objective at fixed scenario and
+sensitivity inputs; it does not bound model-specification error, and `Dual2` quote
+sensitivities at the winning node assume the discrete optimal regime remains
+locally invariant.
+
 ## Additional model families
 
 - SLV particle calibration approximates
@@ -136,21 +228,43 @@ different implementation and error policy.
   \(V_t=\xi_0(t)\exp(\eta\widetilde W_t^H-\eta^2t^{2H}/2)\).
   Hybrid head/tail discretization and conditional pricing reduce error/variance
   under their assumptions, not by a universal factor.
+- Diamond-forest implied-variance expansions (`ql-vol::forest_and_zabr`) are
+  asymptotic small-vol-of-vol / short-maturity series rather than globally
+  convergent representations, and magic-strike swap fixed points approximate
+  attainable variance/gamma/power swaps up to finite stencil order.
+- Certified forward-centered COS pricing (`ql-models::contour_and_certified_cos::try_certified_cos_price_strip`)
+  bounds truncation range and series length from characteristic-function moments,
+  whereas legacy `ql-models::cos` and `ql-levy::cos` use cumulant heuristics; Riesz
+  B-spline `PROJ`/`BPROJ`/`APROJ`/`CTMC-PROJ` (`ql-levy::proj`) instead projects
+  transition densities onto compactly supported dual spline frames.
 - Generalized forward-market models decay RFR volatility inside accrual periods;
+  randomized Hull–White (`ql-rates::cheyette_smile_and_rfr::RandomizedHullWhite`)
+  generates swaption skews/smiles via finite Gauss–Hermite mean-reversion mixtures;
   CMS, swaption and inflation convexity corrections remain model-specific.
 - Monotone-convex forwards preserve pillar integrals; positivity depends on inputs
   and enforcement options. Meeting-date OIS curves encode scheduled jumps.
 - eSSVI butterfly and calendar constraints, model-free VIX strip replication and
-  model-based VIX prices are distinct checks and calculations.
+  model-based VIX prices (including 4-factor Markovian `PDV` joint SPX/VIX in
+  `ql-models::pdv_four_factor`) are distinct checks and calculations.
 - Parisian barriers reset an excursion clock; cumulative Parasian barriers
-  retain occupation time. The [Zhang–Li Markov framework](https://arxiv.org/abs/2107.06605)
-  is related literature, not a claim that every lattice here is that algorithm.
+  retain occupation time. `ql-exotics::ctmc_parisian` implements the
+  [Zhang–Li](https://arxiv.org/abs/2107.06605) piecewise-uniform CTMC excursion
+  Laplace solver (\(O(mn)\) \(2\times 2\) Schur-complement tridiagonal reduction and
+  Euler inversion) and [Liu–Yang–Zhang](https://arxiv.org/abs/2503.11053) American
+  Parisian stopping, whereas `ql-exotics::parisian` retains a separate discrete
+  excursion-clock lattice.
+- Multi-venue Chinese convertible HJB-PIDE (`ccb::pide::regime_delisting_lending`)
+  couples venue price-limit cages, a 20-day Parisian delisting clock, exact `i128`
+  `Fen` conversion settlement, and post-2024 short-margin frictions via Howard
+  policy iteration; linearized IFT Greeks assume a locally fixed optimal control.
 - XVA depends on netting, collateral lag, default dependence, funding conventions
   and unpaid cashflows. `compute_bilateral_xva` is the bilateral funding entry
   point.
-- Mean-CVaR smoothing changes the excess-loss hinge; transient-impact execution
-  depends on resilience and liquidity assumptions. Shrinkage and robust
-  allocation address estimation error without eliminating model risk.
+- Mean-CVaR smoothing changes the excess-loss hinge; Volterra cross-impact
+  propagators and multi-asset Obizhaeva–Wang execution (`ql-portfolio::propagator_execution`)
+  require symmetric positive-definite Fredholm/Nyström kernels to preclude
+  round-trip price manipulation. Shrinkage and robust allocation address estimation
+  error without eliminating model risk.
 
 Independent identities and financial limits complement AD/FD comparisons. The
 [benchmark methodology](07_BENCHMARK_METHODOLOGY_AND_STUDY.md) explains why a

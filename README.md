@@ -4,32 +4,45 @@ A 24-crate Rust quantitative-finance workspace with scalar-generic pricing (`f64
 SIMD, forward `Dual`/`Dual2`, reverse `ArenaTape`), implicit-differentiation (`IFT`)
 calibration, PDE/COS/FFT/Monte Carlo engines, Chinese convertible and exchangeable
 bond (`ccb`) analytics, counterparty and regulatory capital engines, branch-and-bound
-portfolio optimization, a terminal desk workstation, and a 167-suite benchmark harness.
+portfolio optimization, a terminal desk workstation, and a 183-suite benchmark harness.
 
 ## Scope
 
-- **Core pricing and calibration:** multi-curve OIS/IBOR/RFR discounting, SVI/eSSVI/SABR
-  volatility surfaces, Heston/Bates/rough-volatility/Lévy/Cheyette/G2++ models, ADI PDEs,
-  Longstaff–Schwartz and primal-dual Monte Carlo, and cross-asset exotics across rates,
-  credit, inflation, FX, commodities, equities, and structured fixed income.
+- **Core pricing and calibration:** chained composite B-spline / meeting-step /
+  turn-window multi-curve and XCCY discounting (`Dual2` IFT Cross-Gamma),
+  SVI/eSSVI/SABR/ZABR and diamond-forest volatility surfaces with magic-strike swaps,
+  Heston/Bates/Double-Heston AES, optimal-contour and Junike-certified COS, 4-factor
+  PDV joint SPX/VIX, Riesz B-spline Lévy `PROJ`/`BPROJ`/`APROJ`/`CTMC-PROJ`, explicit
+  Cheyette / randomized Hull–White / affine RFR rates, heterogeneous factor-copula
+  bespoke CDOs and arbitrage-free `ETL` surfaces, Piecewise-Uniform CTMC Parisian and
+  path-signature optimal-stopping Monte Carlo, ADI PDEs, Likelihood-Ratio / Malliavin
+  discontinuous DML, and structured fixed income including `CocoCat` bonds.
 - **Chinese convertible and exchangeable bonds (`ccb`):** immutable SSE/SZSE contract and
   calendar resolution, Tsiveriotis–Fernandes / CRR trees, AFV PDE, LSMC, continuous-time
-  jump/VWAP-reset/halt-queue/price-cage PIDE and panel IFT calibration, bondholder
-  governance (cliff locks, M&A compensation, A-H Connect, buybacks, CSRC Orders 180 and
-  219), and statutory restructuring / insolvency (EBL reorganization, EB trust margin,
-  substantive consolidation, capital-reserve conversion, SPC 2022 misrepresentation).
+  jump/VWAP-reset/halt-queue/price-cage PIDE and panel IFT calibration, multi-venue
+  price-limit regimes (`MainBoard`, `ChiNextStar`, `BSE ±30%`, `RiskWarningST ±5%`,
+  `DelistedNeeq`) with `20`-day Parisian delisting cascades, SZSE Guideline No. 15
+  lockup/repurchase `Fen` accounting, post-2024 securities-lending nonlinear HJB-PIDE,
+  bondholder governance (cliff locks, M&A compensation, A-H Connect, buybacks, CSRC
+  Orders 180 and 219), and statutory restructuring / insolvency (EBL reorganization, EB
+  trust margin, substantive consolidation, capital-reserve conversion, SPC 2022).
 - **Counterparty risk, regulatory capital, and portfolio optimization:** bilateral XVA,
-  ISDA SIMM and Chebyshev dynamic IM/MVA, `SA-CCR`, `BA-CVA`, `SA-CVA`, `FRTB-SbM + RRAO`,
-  Basel `MAR22` `FRTB-DRC`, and Basel `CRE54` / NFRA `QCCP` central-clearing capital,
-  paired with `PortfolioDag` caching, coherent risk/allocation engines, and certified
-  outward-rounded interval branch-and-bound (`BnB`) co-optimizing `SA-CCR`, `SA-CVA`, and
-  full `FRTB-SA` (`SbM + RRAO + MAR22 DRC`, including option-stripped convertible JTD and
-  seniority-ordered DRC overlays) alongside `CRE54` / NFRA `QCCP` clearing capital with
-  `Dual2` quote sensitivities.
+  explicit backward Anticipated BSDE (`ABSDE`) coupled `CA + KVA` with twin-MC $L^2$
+  error certificates, ISDA SIMM, dynamic pathwise 6-class SIMM `MVA`
+  (`ZeroToParJacobian`), CRR Art. 105 `AVA`, `SA-CCR`, `BA-CVA`, `SA-CVA`,
+  `FRTB-SbM + RRAO + MAR22 DRC`, Basel `CRE40–44` / `MAR21–22` securitization and `CTP`
+  `SbM + DRC`, Basel `MAR30–33` `FRTB-IMA` (`IMCC`, `RFET`, `NMRF SES`, `PLAT`,
+  single-pass DAG Clarke subdifferential attribution, stratified Shapley allocation,
+  selective interval `ES`), and `CRE54` / NFRA `QCCP` capital, paired with
+  `PortfolioDag` caching, nonlinear spectral shrinkage (`QIS`/`LIS`/`GIS`/`ANS`),
+  Schur-complement `HMV` / Vecchia knot `NCO` / multi-period convex allocation,
+  Volterra propagator / multi-asset Obizhaeva–Wang / spectral `GLFT` execution, and
+  outward-rounded interval branch-and-bound (`BnB`) co-optimizing `SA-CCR`, `SA-CVA`,
+  `FRTB-SA`, `FRTB-CTP`, `FRTB-IMA`, and `QCCP` capital with `Dual2` quote sensitivities.
 - **Workstation and benchmarks:** `ql-terminal` renders a 148-tab Braille/ANSI risk
   workstation and live regulatory quote-jet panels (`FrtbQccpWorkstation`,
-  `FrtbDrcWorkstation`); `ql-benches` runs 167 statistical timing and numerical-parity
-  suites.
+  `FrtbDrcWorkstation`, `FrtbCtpImaWorkstation`); `ql-benches` runs 183 statistical
+  timing and numerical-parity suites.
 
 ## Build, test and run
 
@@ -70,7 +83,7 @@ cases test its mathematical behavior.
 ## Benchmarks
 
 The [scorecard](crates/ql-benches/BENCHMARK_RESULTS.md) compares Rust baselines
-with optimized Rust implementations across 167 suites. See the
+with optimized Rust implementations across 183 suites. See the
 [methodology](knowledge_base/07_BENCHMARK_METHODOLOGY_AND_STUDY.md) for workloads
 and interpretation.
 

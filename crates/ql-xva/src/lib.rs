@@ -42,3 +42,14 @@ pub mod bucketed_margin;
 #[doc(hidden)]
 pub use bucketed_margin as bucketed_margin_v14;
 pub use bucketed_margin::*;
+
+pub mod frtb_sec_ctp;
+pub use frtb_sec_ctp::*;
+
+pub mod frtb_ima;
+pub use frtb_ima::*;
+pub mod frtb_ima_attribution;
+pub use frtb_ima_attribution::*;
+
+pub mod xva_bsde_simm;
+pub use xva_bsde_simm::*;

@@ -1,0 +1,712 @@
+use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+use ql_mc::*;
+
+/// Reference CRR binomial Bermudan option value with `substeps_per_exercise` binomial steps
+/// between each of the `n_exercise_dates` discrete Bermudan exercise opportunities.
+#[allow(clippy::too_many_arguments)]
+fn crr_bermudan_reference(
+    spot: f64,
+    strike: f64,
+    rate: f64,
+    div: f64,
+    vol: f64,
+    maturity: f64,
+    n_exercise_dates: usize,
+    substeps_per_exercise: usize,
+    is_call: bool,
+) -> f64 {
+    let total_steps = n_exercise_dates * substeps_per_exercise;
+    let dt = maturity / (total_steps as f64);
+    let u = (vol * dt.sqrt()).exp();
+    let d = 1.0 / u;
+    let df = (-rate * dt).exp();
+    let p = (((rate - div) * dt).exp() - d) / (u - d);
+    let q = 1.0 - p;
+
+    let mut values = (0..=total_steps)
+        .map(|j| {
+            let s = spot * u.powi(j as i32) * d.powi((total_steps - j) as i32);
+            if is_call {
+                (s - strike).max(0.0)
+            } else {
+                (strike - s).max(0.0)
+            }
+        })
+        .collect::<Vec<_>>();
+
+    for step in (0..total_steps).rev() {
+        let is_bermudan_date = step % substeps_per_exercise == 0;
+        for j in 0..=step {
+            let cont = df * (p * values[j + 1] + q * values[j]);
+            if is_bermudan_date {
+                let s = spot * u.powi(j as i32) * d.powi((step - j) as i32);
+                let ex = if is_call {
+                    (s - strike).max(0.0)
+                } else {
+                    (strike - s).max(0.0)
+                };
+                values[j] = cont.max(ex);
+            } else {
+                values[j] = cont;
+            }
+        }
+    }
+    values[0]
+}
+
+#[test]
+fn chen_identity_time_reversal_and_lyndon_log_signature_dimensions() {
+    // 1. Exact Witt dimensions for Lyndon log-signature basis:
+    // c = 2 -> [2, 3, 5, 8], c = 3 -> [3, 6, 14, 32] for N = 1, 2, 3, 4.
+    let expected_c2 = [2usize, 3, 5, 8];
+    let expected_c3 = [3usize, 6, 14, 32];
+    for (lvl, &exp_d) in (1..=4).zip(expected_c2.iter()) {
+        assert_eq!(log_signature_dimension(2, lvl).unwrap(), exp_d);
+        assert_eq!(LyndonBasis::new(2, lvl).unwrap().dimension(), exp_d);
+    }
+    for (lvl, &exp_d) in (1..=4).zip(expected_c3.iter()) {
+        assert_eq!(log_signature_dimension(3, lvl).unwrap(), exp_d);
+        assert_eq!(LyndonBasis::new(3, lvl).unwrap().dimension(), exp_d);
+    }
+
+    // 2. Chen's identity S^{<=4}(X * Y) = S^{<=4}(X) \otimes S^{<=4}(Y) in c = 3.
+    let path_x = vec![
+        vec![0.0, 1.0, -0.5],
+        vec![0.25, 1.35, -0.15],
+        vec![0.55, 0.90, 0.40],
+        vec![0.80, 1.60, 0.10],
+    ];
+    let path_y = vec![
+        vec![0.80, 1.60, 0.10],
+        vec![1.05, 1.20, -0.35],
+        vec![1.40, 2.05, 0.55],
+        vec![1.75, 1.75, 0.25],
+    ];
+    let mut path_xy = path_x.clone();
+    path_xy.extend_from_slice(&path_y[1..]);
+
+    let sig_x = compute_path_signatures(&path_x, 4).unwrap().pop().unwrap();
+    let sig_y = compute_path_signatures(&path_y, 4).unwrap().pop().unwrap();
+    let sig_xy = compute_path_signatures(&path_xy, 4).unwrap().pop().unwrap();
+    let prod_xy = tensor_product_truncated(&sig_x, &sig_y, 3, 4).unwrap();
+
+    assert_eq!(sig_xy.len(), signature_dimension(3, 4).unwrap());
+    for (a, b) in sig_xy.iter().zip(prod_xy.iter()) {
+        assert!(
+            (a - b).abs() < 1e-13,
+            "Chen identity mismatch: {a} vs {b} (diff={})",
+            (a - b).abs()
+        );
+    }
+
+    // 3. Inverse / time-reversal identity: S^{<=4}(X) \otimes S^{<=4}(\overleftarrow{X}) = 1.
+    let mut path_x_rev = path_x.clone();
+    path_x_rev.reverse();
+    let sig_x_rev = compute_path_signatures(&path_x_rev, 4)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let should_be_id = tensor_product_truncated(&sig_x, &sig_x_rev, 3, 4).unwrap();
+    let id = identity_signature(3, 4).unwrap();
+    for (idx, (a, b)) in should_be_id.iter().zip(id.iter()).enumerate() {
+        assert!(
+            (a - b).abs() < 1e-13,
+            "time-reversal inverse mismatch at {idx}: {a} vs {b}"
+        );
+    }
+
+    // 4. Exact Lie roundtrip: Lyndon coordinates reconstruct tensor_log_truncated(S) and exp(log(S)) == S.
+    let basis = LyndonBasis::new(3, 4).unwrap();
+    let lyndon_coords = extract_log_signature_lyndon(&sig_xy, 3, 4).unwrap();
+    assert_eq!(lyndon_coords.len(), 32);
+    let log_direct = tensor_log_truncated(&sig_xy, 3, 4).unwrap();
+    let log_reconstructed = basis.reconstruct_lie_tensor(&lyndon_coords).unwrap();
+    for (idx, (a, b)) in log_direct.iter().zip(log_reconstructed.iter()).enumerate() {
+        assert!(
+            (a - b).abs() < 1e-13,
+            "Lyndon Lie reconstruction mismatch at {idx}: {a} vs {b}"
+        );
+    }
+    let exp_log_sig = tensor_exp_truncated(&log_reconstructed, 3, 4).unwrap();
+    for (idx, (a, b)) in sig_xy.iter().zip(exp_log_sig.iter()).enumerate() {
+        assert!(
+            (a - b).abs() < 1e-13,
+            "exp(log(S)) roundtrip mismatch at {idx}: {a} vs {b}"
+        );
+    }
+}
+
+#[test]
+fn fbm_non_markovian_optimal_stopping_and_brownian_zero_benchmark() {
+    // Part A: Standard Brownian motion H = 0.5 -> sup_tau E[W_tau] = 0 by Optional Sampling.
+    let bm_train = simulate_fbm_cholesky(0.5, 40, 1.0, 4_096, true, 101).unwrap();
+    let bm_eval = simulate_fbm_cholesky(0.5, 40, 1.0, 4_096, true, 202).unwrap();
+    let primal_cfg_bm = SignaturePrimalConfig {
+        basis_kind: SignatureBasisKind::TruncatedSignature,
+        truncation_level: 3,
+        augmentation: StateAugmentationMode::TimeState,
+        itm_only: false,
+        allow_exercise_at_zero: true,
+        discount_rate: 0.0,
+        ridge_lambda: 1e-3,
+    };
+    let dual_cfg_bm = SignatureDualConfig {
+        basis_kind: SignatureBasisKind::TruncatedSignature,
+        truncation_level: 3,
+        augmentation: StateAugmentationMode::TimeState,
+        discount_rate: 0.0,
+        allow_exercise_at_zero: true,
+        dual_lambda: 1e-5,
+        lse_temperatures: vec![0.1, 0.02, 0.004],
+        max_iters_per_stage: 60,
+    };
+    let bm_bounds = solve_signature_primal_dual_bounds(
+        &bm_train,
+        &bm_eval,
+        &primal_cfg_bm,
+        &dual_cfg_bm,
+        |_step, _t, x| x[0],
+    )
+    .unwrap();
+    assert!(
+        bm_bounds.lower_bound.abs() < 2.5 * bm_bounds.lower_se + 1.5e-2,
+        "BM H=0.5 primal lower={} se={}",
+        bm_bounds.lower_bound,
+        bm_bounds.lower_se
+    );
+    assert!(
+        bm_bounds.upper_bound >= -2.5 * bm_bounds.upper_se - 5e-3 && bm_bounds.upper_bound < 3.5e-2,
+        "BM H=0.5 dual upper={} se={}",
+        bm_bounds.upper_bound,
+        bm_bounds.upper_se
+    );
+    assert!(bm_bounds.max_martingale_drift_abs < 5e-3);
+
+    // Part B: Rough non-Markovian fBm H = 0.2 (anti-persistent).
+    let n_steps = 50;
+    let fbm_train = simulate_fbm_cholesky(0.2, n_steps, 1.0, 4_096, true, 1_337).unwrap();
+    let fbm_eval = simulate_fbm_cholesky(0.2, n_steps, 1.0, 4_096, true, 2_337).unwrap();
+
+    // Markovian N=1 state-only LSM (cannot see past increments):
+    let markov_n1_cfg = SignaturePrimalConfig {
+        basis_kind: SignatureBasisKind::TruncatedSignature,
+        truncation_level: 1,
+        augmentation: StateAugmentationMode::TimeState,
+        itm_only: false,
+        allow_exercise_at_zero: true,
+        discount_rate: 0.0,
+        ridge_lambda: 1e-4,
+    };
+    let markov_n1 =
+        solve_signature_primal_stopping(&fbm_train, &fbm_eval, &markov_n1_cfg, |_step, _t, x| x[0])
+            .unwrap();
+
+    // Signature Primal + Martingale Dual (N = 3, TimeState):
+    let sig_primal_cfg = SignaturePrimalConfig {
+        basis_kind: SignatureBasisKind::TruncatedSignature,
+        truncation_level: 3,
+        augmentation: StateAugmentationMode::TimeState,
+        itm_only: false,
+        allow_exercise_at_zero: true,
+        discount_rate: 0.0,
+        ridge_lambda: 1e-4,
+    };
+    let sig_dual_cfg = SignatureDualConfig {
+        basis_kind: SignatureBasisKind::TruncatedSignature,
+        truncation_level: 3,
+        augmentation: StateAugmentationMode::TimeState,
+        discount_rate: 0.0,
+        allow_exercise_at_zero: true,
+        dual_lambda: 1e-5,
+        lse_temperatures: vec![0.1, 0.02, 0.004],
+        max_iters_per_stage: 60,
+    };
+    let fbm_h02 = solve_signature_primal_dual_bounds(
+        &fbm_train,
+        &fbm_eval,
+        &sig_primal_cfg,
+        &sig_dual_cfg,
+        |_step, _t, x| x[0],
+    )
+    .unwrap();
+
+    println!(
+        "fBm H=0.2 (L=50): markov_n1={:.4}, sig_L={:.4} (se={:.4}), sig_U={:.4} (se={:.4}), drift={:.6}",
+        markov_n1.lower_bound,
+        fbm_h02.lower_bound,
+        fbm_h02.lower_se,
+        fbm_h02.upper_bound,
+        fbm_h02.upper_se,
+        fbm_h02.max_martingale_drift_abs
+    );
+
+    assert!(
+        fbm_h02.lower_bound > 0.52 && fbm_h02.lower_bound > markov_n1.lower_bound + 0.20,
+        "H=0.2 Signature N=3 ({}) must strongly outperform Markovian N=1 ({})",
+        fbm_h02.lower_bound,
+        markov_n1.lower_bound
+    );
+    assert!(
+        fbm_h02.max_martingale_drift_abs < 5e-3,
+        "H=0.2 martingale drift {} exceeded 5e-3",
+        fbm_h02.max_martingale_drift_abs
+    );
+    let se_h02 = fbm_h02.lower_se.hypot(fbm_h02.upper_se);
+    assert!(
+        fbm_h02.lower_bound <= fbm_h02.upper_bound + 2.5 * se_h02,
+        "H=0.2 primal-dual ordering violated: L={} U={} se={}",
+        fbm_h02.lower_bound,
+        fbm_h02.upper_bound,
+        se_h02
+    );
+
+    // Part C: Persistent non-Markovian fBm H = 0.75 where naive ITM Markovian LSM (stopping only when B_t^H > 0)
+    // severely underperforms (< 0.08, in fact <= 0) while full-history Signature N=3 achieves > 0.20 (~0.23-0.25)!
+    let fbm75_train = simulate_fbm_cholesky(0.75, 50, 1.0, 4_096, true, 3_337).unwrap();
+    let fbm75_eval = simulate_fbm_cholesky(0.75, 50, 1.0, 4_096, true, 4_337).unwrap();
+
+    let naive_itm_markov_cfg = SignaturePrimalConfig {
+        basis_kind: SignatureBasisKind::TruncatedSignature,
+        truncation_level: 1,
+        augmentation: StateAugmentationMode::TimeState,
+        itm_only: true,
+        allow_exercise_at_zero: true,
+        discount_rate: 0.0,
+        ridge_lambda: 1e-4,
+    };
+    let naive_itm_75 = solve_signature_primal_stopping(
+        &fbm75_train,
+        &fbm75_eval,
+        &naive_itm_markov_cfg,
+        |_step, _t, x| x[0],
+    )
+    .unwrap();
+    assert!(
+        naive_itm_75.lower_bound < 0.08,
+        "ITM-restricted Markovian N=1 on persistent fBm must be < 0.08, got {}",
+        naive_itm_75.lower_bound
+    );
+
+    let fbm_h75 = solve_signature_primal_dual_bounds(
+        &fbm75_train,
+        &fbm75_eval,
+        &sig_primal_cfg,
+        &sig_dual_cfg,
+        |_step, _t, x| x[0],
+    )
+    .unwrap();
+    println!(
+        "fBm H=0.75 (L=50): itm_markov={:.4}, sig_L={:.4} (se={:.4}), sig_U={:.4} (se={:.4}), drift={:.6}",
+        naive_itm_75.lower_bound,
+        fbm_h75.lower_bound,
+        fbm_h75.lower_se,
+        fbm_h75.upper_bound,
+        fbm_h75.upper_se,
+        fbm_h75.max_martingale_drift_abs
+    );
+    assert!(
+        fbm_h75.lower_bound > 0.20,
+        "H=0.75 Signature N=3 primal should exceed 0.20, got {}",
+        fbm_h75.lower_bound
+    );
+    assert!(fbm_h75.max_martingale_drift_abs < 5e-3);
+    let se_h75 = fbm_h75.lower_se.hypot(fbm_h75.upper_se);
+    assert!(fbm_h75.lower_bound <= fbm_h75.upper_bound + 2.5 * se_h75);
+}
+
+#[test]
+fn black_scholes_bermudan_put_brackets_crr_reference() {
+    let spot = 100.0;
+    let strike = 100.0;
+    let rate = 0.05;
+    let div = 0.0;
+    let vol = 0.20;
+    let maturity = 1.0;
+    let n_steps = 16;
+
+    let v_ref = crr_bermudan_reference(spot, strike, rate, div, vol, maturity, n_steps, 100, false);
+
+    let train =
+        simulate_gbm_batch(spot, vol, rate, div, n_steps, maturity, 6_000, true, 501).unwrap();
+    let eval =
+        simulate_gbm_batch(spot, vol, rate, div, n_steps, maturity, 8_000, true, 601).unwrap();
+
+    let primal_cfg = SignaturePrimalConfig {
+        basis_kind: SignatureBasisKind::TruncatedSignature,
+        truncation_level: 3,
+        augmentation: StateAugmentationMode::PayoffExtended,
+        itm_only: true,
+        allow_exercise_at_zero: true,
+        discount_rate: rate,
+        ridge_lambda: 1e-4,
+    };
+    let dual_cfg = SignatureDualConfig {
+        basis_kind: SignatureBasisKind::TruncatedSignature,
+        truncation_level: 3,
+        augmentation: StateAugmentationMode::PayoffExtended,
+        discount_rate: rate,
+        allow_exercise_at_zero: true,
+        dual_lambda: 1e-5,
+        lse_temperatures: vec![0.1, 0.02, 0.004],
+        max_iters_per_stage: 60,
+    };
+
+    let rep =
+        solve_signature_primal_dual_bounds(&train, &eval, &primal_cfg, &dual_cfg, |_, _, x| {
+            (strike - x[0]).max(0.0)
+        })
+        .unwrap();
+
+    println!(
+        "BS Bermudan put: ref={v_ref:.4}, L={:.4} (se={:.4}), U={:.4} (se={:.4}), gap={:.4}",
+        rep.lower_bound, rep.lower_se, rep.upper_bound, rep.upper_se, rep.duality_gap
+    );
+
+    assert!(
+        rep.lower_bound <= v_ref + 2.5 * rep.lower_se,
+        "primal lower {} exceeded reference {v_ref} + 2.5*se ({})",
+        rep.lower_bound,
+        rep.lower_se
+    );
+    assert!(
+        v_ref <= rep.upper_bound + 2.5 * rep.upper_se,
+        "reference {v_ref} exceeded dual upper {} + 2.5*se ({})",
+        rep.upper_bound,
+        rep.upper_se
+    );
+    assert!(
+        rep.duality_gap < 0.35,
+        "BS Bermudan put duality gap {} too wide",
+        rep.duality_gap
+    );
+}
+
+#[test]
+fn rough_bergomi_bermudan_put_primal_dual_and_log_signature_compression() {
+    let s0 = 100.0;
+    let strike = 100.0;
+    let v0 = 0.04;
+    let eta = 1.5;
+    let rho = -0.7;
+    let hurst = 0.1;
+    let rate = 0.05;
+    let maturity = 1.0;
+    let n_steps = 16;
+
+    let train = simulate_rough_bergomi(
+        s0, v0, eta, rho, hurst, rate, n_steps, maturity, 3_000, true, 777,
+    )
+    .unwrap();
+    let eval = simulate_rough_bergomi(
+        s0, v0, eta, rho, hurst, rate, n_steps, maturity, 4_000, true, 888,
+    )
+    .unwrap();
+
+    // Verify risk-neutral forward variance E[v_T] == v0 and discounted spot martingale E[e^{-rT} S_T] == S_0:
+    let mean_vt =
+        eval.states.iter().map(|p| p[n_steps][1]).sum::<f64>() / (eval.states.len() as f64);
+    let disc_st = eval
+        .states
+        .iter()
+        .map(|p| (-rate * maturity).exp() * p[n_steps][0])
+        .collect::<Vec<_>>();
+    let mean_disc_st = disc_st.iter().sum::<f64>() / (disc_st.len() as f64);
+    assert!(
+        (mean_vt - v0).abs() < 4e-3,
+        "rBergomi terminal variance mean {mean_vt} drifted from v0={v0}"
+    );
+    assert!(
+        (mean_disc_st - s0).abs() < 0.8,
+        "rBergomi discounted terminal spot {mean_disc_st} drifted from s0={s0}"
+    );
+
+    let primal_sig_cfg = SignaturePrimalConfig {
+        basis_kind: SignatureBasisKind::TruncatedSignature,
+        truncation_level: 3,
+        augmentation: StateAugmentationMode::PayoffExtended,
+        itm_only: true,
+        allow_exercise_at_zero: true,
+        discount_rate: rate,
+        ridge_lambda: 1e-3,
+    };
+    let primal_logsig_cfg = SignaturePrimalConfig {
+        basis_kind: SignatureBasisKind::TruncatedLogSignature,
+        truncation_level: 3,
+        augmentation: StateAugmentationMode::PayoffExtended,
+        itm_only: true,
+        allow_exercise_at_zero: true,
+        discount_rate: rate,
+        ridge_lambda: 1e-3,
+    };
+    let dual_logsig_cfg = SignatureDualConfig {
+        basis_kind: SignatureBasisKind::TruncatedLogSignature,
+        truncation_level: 3,
+        augmentation: StateAugmentationMode::PayoffExtended,
+        discount_rate: rate,
+        allow_exercise_at_zero: true,
+        dual_lambda: 1e-4,
+        lse_temperatures: vec![0.1, 0.02, 0.004],
+        max_iters_per_stage: 50,
+    };
+
+    let sig_primal = solve_signature_primal_stopping(&train, &eval, &primal_sig_cfg, |_, _, x| {
+        (strike - x[0]).max(0.0)
+    })
+    .unwrap();
+    let logsig_bounds = solve_signature_primal_dual_bounds(
+        &train,
+        &eval,
+        &primal_logsig_cfg,
+        &dual_logsig_cfg,
+        |_, _, x| (strike - x[0]).max(0.0),
+    )
+    .unwrap();
+
+    println!(
+        "rBergomi H=0.1: sig_L={:.4} (dim={}), logsig_L={:.4} (dim={}), logsig_U={:.4} (se_L={:.4}, se_U={:.4})",
+        sig_primal.lower_bound,
+        sig_primal.feature_dimension,
+        logsig_bounds.lower_bound,
+        logsig_bounds.primal.feature_dimension,
+        logsig_bounds.upper_bound,
+        logsig_bounds.lower_se,
+        logsig_bounds.upper_se,
+    );
+
+    assert!(
+        logsig_bounds.primal.feature_dimension * 2 < sig_primal.feature_dimension,
+        "TruncatedLogSignature feature dim ({}) must be < half of TruncatedSignature dim ({})",
+        logsig_bounds.primal.feature_dimension,
+        sig_primal.feature_dimension
+    );
+    let diff_primal = (sig_primal.lower_bound - logsig_bounds.lower_bound).abs();
+    assert!(
+        diff_primal < 2.5 * sig_primal.lower_se.hypot(logsig_bounds.lower_se) + 0.12,
+        "Log-signature primal {} should closely match full signature primal {}",
+        logsig_bounds.lower_bound,
+        sig_primal.lower_bound
+    );
+    let combined_se = logsig_bounds.lower_se.hypot(logsig_bounds.upper_se);
+    assert!(
+        logsig_bounds.lower_bound <= logsig_bounds.upper_bound + 2.5 * combined_se,
+        "rBergomi primal-dual ordering violated: L={} U={} se={}",
+        logsig_bounds.lower_bound,
+        logsig_bounds.upper_bound,
+        combined_se
+    );
+}
+
+#[test]
+fn envelope_ad_dual_dual2_and_arena_tape_greeks_match_crn_fd() {
+    let n_steps = 12;
+    let n_train = 3_000;
+    let n_eval = 6_000;
+    let make_f64_spec = |spot: f64, vol: f64, rate: f64| SignatureBermudanSpec {
+        spot,
+        strike: 100.0,
+        rate,
+        dividend: 0.01,
+        vol,
+        maturity: 1.0,
+        is_call: false,
+        n_steps,
+        n_train_paths: n_train,
+        n_eval_paths: n_eval,
+        antithetic: true,
+        seed: 9_001,
+        basis_kind: SignatureBasisKind::TruncatedLogSignature,
+        truncation_level: 3,
+        augmentation: StateAugmentationMode::PayoffExtended,
+        ridge_lambda: 1e-3,
+        compute_dual: false,
+        dual_lambda: 1e-4,
+        dual_smooth_tau: 0.25,
+        payoff_smoothing_width: 0.25,
+    };
+
+    let s0 = 100.0;
+    let vol0 = 0.22;
+    let r0 = 0.04;
+
+    // 1. Forward-mode Dual<3> sensitivities (Delta, Vega, Rho) + smooth Dual envelope:
+    let dual_spec = SignatureBermudanSpec {
+        spot: Dual::<3>::variable(s0, 0),
+        strike: Dual::<3>::from_f64(100.0),
+        rate: Dual::<3>::variable(r0, 2),
+        dividend: Dual::<3>::from_f64(0.01),
+        vol: Dual::<3>::variable(vol0, 1),
+        maturity: Dual::<3>::from_f64(1.0),
+        is_call: false,
+        n_steps,
+        n_train_paths: n_train,
+        n_eval_paths: n_eval,
+        antithetic: true,
+        seed: 9_001,
+        basis_kind: SignatureBasisKind::TruncatedLogSignature,
+        truncation_level: 3,
+        augmentation: StateAugmentationMode::PayoffExtended,
+        ridge_lambda: 1e-3,
+        compute_dual: true,
+        dual_lambda: 1e-4,
+        dual_smooth_tau: 0.25,
+        payoff_smoothing_width: 0.25,
+    };
+    let dual_res = price_signature_bermudan_option(&dual_spec).unwrap();
+    let delta_ad = dual_res.primal_value.d[0];
+    let vega_ad = dual_res.primal_value.d[1];
+    let rho_ad = dual_res.primal_value.d[2];
+
+    // 2. Bumped CRN central finite differences AND exact CRR binomial Bermudan Greeks:
+    let hs = 1.0;
+    let hv = 1.5e-2;
+    let hr = 2.0e-2;
+    let fd_delta = (price_signature_bermudan_option(&make_f64_spec(s0 + hs, vol0, r0))
+        .unwrap()
+        .primal_value
+        - price_signature_bermudan_option(&make_f64_spec(s0 - hs, vol0, r0))
+            .unwrap()
+            .primal_value)
+        / (2.0 * hs);
+    let fd_vega = (price_signature_bermudan_option(&make_f64_spec(s0, vol0 + hv, r0))
+        .unwrap()
+        .primal_value
+        - price_signature_bermudan_option(&make_f64_spec(s0, vol0 - hv, r0))
+            .unwrap()
+            .primal_value)
+        / (2.0 * hv);
+    let fd_rho = (price_signature_bermudan_option(&make_f64_spec(s0, vol0, r0 + hr))
+        .unwrap()
+        .primal_value
+        - price_signature_bermudan_option(&make_f64_spec(s0, vol0, r0 - hr))
+            .unwrap()
+            .primal_value)
+        / (2.0 * hr);
+
+    let crr_delta =
+        (crr_bermudan_reference(s0 + 1e-2, 100.0, r0, 0.01, vol0, 1.0, n_steps, 80, false)
+            - crr_bermudan_reference(s0 - 1e-2, 100.0, r0, 0.01, vol0, 1.0, n_steps, 80, false))
+            / 2e-2;
+    let crr_vega =
+        (crr_bermudan_reference(s0, 100.0, r0, 0.01, vol0 + 1e-4, 1.0, n_steps, 80, false)
+            - crr_bermudan_reference(s0, 100.0, r0, 0.01, vol0 - 1e-4, 1.0, n_steps, 80, false))
+            / 2e-4;
+    let crr_rho =
+        (crr_bermudan_reference(s0, 100.0, r0 + 1e-4, 0.01, vol0, 1.0, n_steps, 80, false)
+            - crr_bermudan_reference(s0, 100.0, r0 - 1e-4, 0.01, vol0, 1.0, n_steps, 80, false))
+            / 2e-4;
+
+    println!(
+        "Bermudan Greeks: Delta(AD={delta_ad:.4}, CRN_FD={fd_delta:.4}, CRR={crr_delta:.4}), Vega(AD={vega_ad:.4}, CRN_FD={fd_vega:.4}, CRR={crr_vega:.4}), Rho(AD={rho_ad:.4}, CRN_FD={fd_rho:.4}, CRR={crr_rho:.4})"
+    );
+
+    assert!(
+        (delta_ad - crr_delta).abs() < 2e-2 && (delta_ad - fd_delta).abs() < 3.5e-2,
+        "Delta mismatch: AD={delta_ad} FD={fd_delta} CRR={crr_delta}"
+    );
+    assert!(
+        (vega_ad - crr_vega).abs() < 1.5 && (vega_ad - fd_vega).abs() < 2.5,
+        "Vega mismatch: AD={vega_ad} FD={fd_vega} CRR={crr_vega}"
+    );
+    assert!(
+        (rho_ad - crr_rho).abs() < 2.0 && (rho_ad - fd_rho).abs() < 3.5,
+        "Rho mismatch: AD={rho_ad} FD={fd_rho} CRR={crr_rho}"
+    );
+
+    // 3. Second-order Dual2<2> sensitivities (Gamma & Volga finite, positive, and consistent):
+    let dual2_spec = SignatureBermudanSpec {
+        spot: Dual2::<2>::variable(s0, 0),
+        strike: Dual2::<2>::from_f64(100.0),
+        rate: Dual2::<2>::from_f64(r0),
+        dividend: Dual2::<2>::from_f64(0.01),
+        vol: Dual2::<2>::variable(vol0, 1),
+        maturity: Dual2::<2>::from_f64(1.0),
+        is_call: false,
+        n_steps,
+        n_train_paths: n_train,
+        n_eval_paths: n_eval,
+        antithetic: true,
+        seed: 9_001,
+        basis_kind: SignatureBasisKind::TruncatedLogSignature,
+        truncation_level: 3,
+        augmentation: StateAugmentationMode::PayoffExtended,
+        ridge_lambda: 1e-3,
+        compute_dual: true,
+        dual_lambda: 1e-4,
+        dual_smooth_tau: 0.25,
+        payoff_smoothing_width: 0.25,
+    };
+    let dual2_res = price_signature_bermudan_option(&dual2_spec).unwrap();
+    assert!((dual2_res.primal_value.d1[0] - delta_ad).abs() < 1e-12);
+    assert!((dual2_res.primal_value.d1[1] - vega_ad).abs() < 1e-12);
+    assert!(
+        dual2_res.primal_value.d2[0][0] > 0.0 && dual2_res.primal_value.d2[0][0].is_finite(),
+        "Dual2 smooth primal Gamma must be positive and finite, got {}",
+        dual2_res.primal_value.d2[0][0]
+    );
+    let dual_env = dual2_res.dual_smooth_value.unwrap();
+    assert!(dual_env.all_lanes_finite() && dual_env.d2[0][0] > 0.0);
+
+    // 4. Reverse-mode ArenaTape consistency with Dual<3> to machine precision:
+    let guard = TapeScope::guard();
+    let s_var = TapeScope::with_active(|t| t.input(s0));
+    let v_var = TapeScope::with_active(|t| t.input(vol0));
+    let r_var = TapeScope::with_active(|t| t.input(r0));
+    let tape_spec = SignatureBermudanSpec {
+        spot: s_var,
+        strike: TapeVar::from_f64(100.0),
+        rate: r_var,
+        dividend: TapeVar::from_f64(0.01),
+        vol: v_var,
+        maturity: TapeVar::from_f64(1.0),
+        is_call: false,
+        n_steps,
+        n_train_paths: n_train,
+        n_eval_paths: n_eval,
+        antithetic: true,
+        seed: 9_001,
+        basis_kind: SignatureBasisKind::TruncatedLogSignature,
+        truncation_level: 3,
+        augmentation: StateAugmentationMode::PayoffExtended,
+        ridge_lambda: 1e-3,
+        compute_dual: false,
+        dual_lambda: 1e-4,
+        dual_smooth_tau: 0.25,
+        payoff_smoothing_width: 0.25,
+    };
+    let tape_res = price_signature_bermudan_option(&tape_spec).unwrap();
+    let tape = guard.stop().expect("active ArenaTape");
+    let adj = tape.gradient_from(tape_res.primal_value);
+
+    assert!((tape_res.primal_value.val() - dual_res.primal_value.val).abs() < 1e-12);
+    assert!((adj.gradient(s_var) - delta_ad).abs() < 1e-10);
+    assert!((adj.gradient(v_var) - vega_ad).abs() < 1e-10);
+    assert!((adj.gradient(r_var) - rho_ad).abs() < 1e-10);
+}
+
+#[test]
+fn signature_stopping_input_validation_guards() {
+    assert!(matches!(
+        signature_dimension(2, 0),
+        Err(SignatureStoppingError::InvalidTruncationLevel(0))
+    ));
+    assert!(matches!(
+        signature_dimension(2, 5),
+        Err(SignatureStoppingError::InvalidTruncationLevel(5))
+    ));
+    assert!(matches!(
+        signature_dimension(1, 2),
+        Err(SignatureStoppingError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        simulate_fbm_cholesky(0.0, 10, 1.0, 16, false, 1),
+        Err(SignatureStoppingError::InvalidHurstExponent(_))
+    ));
+    assert!(matches!(
+        simulate_fbm_cholesky(1.0, 10, 1.0, 16, false, 1),
+        Err(SignatureStoppingError::InvalidHurstExponent(_))
+    ));
+    assert!(matches!(
+        simulate_rough_bergomi(100.0, 0.04, 1.5, -1.2, 0.1, 0.05, 10, 1.0, 16, false, 1),
+        Err(SignatureStoppingError::InvalidInput(_))
+    ));
+}

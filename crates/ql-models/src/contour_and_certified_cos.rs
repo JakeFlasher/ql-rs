@@ -1,0 +1,1568 @@
+//! Andersen-Lake optimal angled-contour `ExpSinh` Fourier pricing, Junike-Pankrashkin
+//! certified forward-centered COS pricing, and Kalicanin Dimitrov Double-Heston
+//! almost-exact simulation (`AES`).
+
+use crate::{BatesParams, Complex, DoubleHestonParams, HestonParams};
+use ql_ad::Real;
+use ql_math::{MathError, PhiloxRng};
+use std::fmt;
+
+/// Error type for certified Fourier/COS pricing, simulation, and PDV/mfOU analytics.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelsError {
+    /// Financial or numerical input failed validation.
+    InvalidInput(&'static str),
+    /// Certified COS series term count exceeded the configured `max_terms` cap.
+    CertifiedBoundExceeded {
+        required_terms: usize,
+        max_terms: usize,
+        truncation_l: f64,
+        series_bound_b: f64,
+    },
+    /// Root-finding or nonlinear least-squares solver failure.
+    SolverFailed(MathError),
+    /// Model calibration failure.
+    CalibrationFailed(&'static str),
+}
+
+impl fmt::Display for ModelsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid model input: {msg}"),
+            Self::CertifiedBoundExceeded {
+                required_terms,
+                max_terms,
+                truncation_l,
+                series_bound_b,
+            } => write!(
+                f,
+                "certified COS required_terms ({required_terms}) exceeds max_terms ({max_terms}) \
+                 at L={truncation_l:.6e}, B={series_bound_b:.6e}"
+            ),
+            Self::SolverFailed(err) => write!(f, "numerical solver error: {err:?}"),
+            Self::CalibrationFailed(msg) => write!(f, "model calibration failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ModelsError {}
+
+impl From<MathError> for ModelsError {
+    fn from(err: MathError) -> Self {
+        Self::SolverFailed(err)
+    }
+}
+
+// ============================================================================
+// Degree-8 Truncated Taylor Polynomial Algebra for Exact Cumulants & Moments
+// ============================================================================
+
+#[derive(Copy, Clone, Debug)]
+struct TaylorPoly9<T: Real>([T; 9]);
+
+impl<T: Real> TaylorPoly9<T> {
+    fn zero() -> Self {
+        Self([T::zero(); 9])
+    }
+
+    fn constant(c0: T) -> Self {
+        let mut c = [T::zero(); 9];
+        c[0] = c0;
+        Self(c)
+    }
+
+    fn variable() -> Self {
+        let mut c = [T::zero(); 9];
+        c[1] = T::one();
+        Self(c)
+    }
+
+    fn scale(self, s: T) -> Self {
+        Self(self.0.map(|x| x * s))
+    }
+
+    fn add(self, rhs: Self) -> Self {
+        Self(std::array::from_fn(|i| self.0[i] + rhs.0[i]))
+    }
+
+    fn sub(self, rhs: Self) -> Self {
+        Self(std::array::from_fn(|i| self.0[i] - rhs.0[i]))
+    }
+
+    fn mul(self, rhs: Self) -> Self {
+        let mut out = [T::zero(); 9];
+        for i in 0..9 {
+            let a = self.0[i];
+            for j in 0..(9 - i) {
+                out[i + j] += a * rhs.0[j];
+            }
+        }
+        Self(out)
+    }
+
+    fn inv(self) -> Self {
+        let inv0 = T::one() / self.0[0];
+        let mut out = [T::zero(); 9];
+        out[0] = inv0;
+        for m in 1..9 {
+            let mut acc = T::zero();
+            for j in 1..=m {
+                acc += self.0[j] * out[m - j];
+            }
+            out[m] = -acc * inv0;
+        }
+        Self(out)
+    }
+
+    fn div(self, rhs: Self) -> Self {
+        self.mul(rhs.inv())
+    }
+
+    /// Positive constant term square root `sqrt(P(w))` when `P[0] > 0`.
+    fn sqrt_pos(self) -> Self {
+        let s0 = self.0[0].sqrt();
+        let inv_2s0 = T::from_f64(0.5) / s0;
+        let mut out = [T::zero(); 9];
+        out[0] = s0;
+        for m in 1..9 {
+            let mut conv = T::zero();
+            for j in 1..m {
+                conv += out[j] * out[m - j];
+            }
+            out[m] = (self.0[m] - conv) * inv_2s0;
+        }
+        Self(out)
+    }
+
+    /// Exact exponential `exp(P(w))` when `P[0] == 0` via the complete Bell recurrence.
+    fn exp_zero(self) -> Self {
+        let mut out = [T::zero(); 9];
+        out[0] = T::one();
+        for m in 1..9 {
+            let mut acc = T::zero();
+            for j in 1..=m {
+                acc += self.0[j] * out[m - j] * (j as f64);
+            }
+            out[m] = acc / (m as f64);
+        }
+        Self(out)
+    }
+
+    /// Exact logarithm `ln(1 + P(w))` when `P[0] == 0`.
+    fn ln_one_plus_zero(self) -> Self {
+        let mut out = [T::zero(); 9];
+        for m in 1..9 {
+            let mut acc = T::zero();
+            for j in 1..m {
+                acc += out[j] * self.0[m - j] * (j as f64);
+            }
+            out[m] = self.0[m] - acc / (m as f64);
+        }
+        Self(out)
+    }
+}
+
+/// Complete Bell-polynomial recurrence mapping cumulants `[kappa_1, ..., kappa_8]`
+/// to central even moments `[mu_bar_4, mu_bar_6, mu_bar_8]`.
+pub fn bell_central_even_moments_from_cumulants<T: Real>(cumulants: &[T; 8]) -> [T; 3] {
+    const BINOM: [[f64; 8]; 8] = [
+        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 3.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 4.0, 6.0, 4.0, 1.0, 0.0, 0.0, 0.0],
+        [1.0, 5.0, 10.0, 10.0, 5.0, 1.0, 0.0, 0.0],
+        [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0, 0.0],
+        [1.0, 7.0, 21.0, 35.0, 35.0, 21.0, 7.0, 1.0],
+    ];
+    let mut mu = [T::zero(); 9];
+    mu[0] = T::one();
+    // Centralize: kappa_bar_1 = 0, kappa_bar_k = kappa_k for k >= 2.
+    for m in 2..=8 {
+        let mut acc = T::zero();
+        for k in 2..=m {
+            acc += cumulants[k - 1] * mu[m - k] * BINOM[m - 1][k - 1];
+        }
+        mu[m] = acc;
+    }
+    [mu[4], mu[6], mu[8]]
+}
+
+#[inline]
+fn complex_expm1<T: Real>(w: Complex<T>) -> Complex<T> {
+    let half_im = w.im * 0.5;
+    let sin_half = half_im.sin();
+    let re = w.re.exp_m1() * w.im.cos() - sin_half * sin_half * 2.0;
+    let im = w.re.exp() * w.im.sin();
+    Complex::new(re, im)
+}
+
+fn heston_ln_cf_unit_forward<T: Real>(p: &HestonParams<T>, z: Complex<T>, tau: T) -> Complex<T> {
+    if tau.val() <= 0.0 {
+        return Complex::zero();
+    }
+    let i = Complex::i();
+    let u2iu = z * z + i * z;
+    if p.sigma_v.val().abs() < 1e-12 {
+        let x = p.kappa * tau;
+        let [g1, h1, g2, h2, g11, h11] = crate::heston::cir_riccati_integrals(x);
+        let decay = crate::short_rate::decay_integral_ratio(x);
+        let integrated_variance = tau
+            * if x.val().abs() < 1.0 {
+                p.v0 + (p.theta - p.v0) * x * (decay - g1)
+            } else {
+                p.theta + (p.v0 - p.theta) * decay
+            };
+        let b0 = -u2iu * T::from_f64(0.5);
+        let j = i * z * p.rho;
+        let first = b0 * j * (tau * tau * (p.v0 * g1 + x * p.theta * h1));
+        let second = (b0 * j * j * (p.v0 * g2 + x * p.theta * h2)
+            + b0 * b0 * (T::from_f64(0.5) * (p.v0 * g11 + x * p.theta * h11)))
+            * tau
+            * tau
+            * tau;
+        return b0 * integrated_variance + (first + second * p.sigma_v) * p.sigma_v;
+    }
+
+    let xi = Complex::from_real(p.kappa) - i * p.rho * p.sigma_v * z;
+    let sig2 = p.sigma_v * p.sigma_v;
+    let d2 = xi * xi + Complex::from_real(sig2) * u2iu;
+    let z_dt2 = d2 * tau * tau;
+
+    if xi.re.val().hypot(xi.im.val()) * tau.val().abs() < 0.1
+        && u2iu.re.val().hypot(u2iu.im.val()) * (sig2 * tau * tau).val().abs() < 0.01
+    {
+        let mut b = [Complex::zero(); 18];
+        b[1] = -u2iu * (tau * 0.5);
+        for n in 1..17 {
+            let mut square = Complex::zero();
+            for j in 1..n {
+                square = square + b[j] * b[n - j];
+            }
+            b[n + 1] = (square * (sig2 * 0.5) - xi * b[n]) * (tau / (n + 1) as f64);
+        }
+        let (mut terminal, mut integral) = (Complex::zero(), Complex::zero());
+        for (n, coeff) in b.into_iter().enumerate().skip(1) {
+            terminal = terminal + coeff;
+            integral = integral + coeff / T::from_f64((n + 1) as f64);
+        }
+        return terminal * p.v0 + integral * (p.kappa * p.theta * tau);
+    }
+
+    if z_dt2.re.val().hypot(z_dt2.im.val()) < 1e-10 {
+        let one = Complex::one();
+        let sinhc = one
+            + z_dt2
+                * (one / T::from_f64(24.0)
+                    + z_dt2 * (one / T::from_f64(1920.0) + z_dt2 / T::from_f64(322560.0)));
+        let cosh = one
+            + z_dt2
+                * (one / T::from_f64(8.0)
+                    + z_dt2 * (one / T::from_f64(384.0) + z_dt2 / T::from_f64(46080.0)));
+        let psi_minus = sinhc * tau;
+        let psi_plus = cosh + xi * psi_minus * T::from_f64(0.5);
+        let a = (xi * tau - psi_plus.ln() * T::from_f64(2.0)) * (p.kappa * p.theta / sig2);
+        let b = -u2iu * psi_minus / (psi_plus * T::from_f64(2.0));
+        return a + b * p.v0;
+    }
+
+    let d = d2.sqrt();
+    let dot = xi.re.val() * d.re.val() + xi.im.val() * d.im.val();
+    let r_over_sig2 = if dot > 0.0 {
+        -u2iu / (xi + d)
+    } else {
+        (xi - d) / sig2
+    };
+    let r = r_over_sig2 * sig2;
+    let y = complex_expm1(-d * tau) / (d * T::from_f64(2.0));
+    let ry = r * y;
+    let one_minus_ry = Complex::one() - ry;
+    let a = if ry.re.val().hypot(ry.im.val()) < 0.01 {
+        let mut log_ratio = Complex::one();
+        let mut power = Complex::one();
+        for n in 1..=14 {
+            power = power * ry;
+            log_ratio = log_ratio + power / T::from_f64((n + 1) as f64);
+        }
+        r_over_sig2
+            * (Complex::from_real(tau) + y * log_ratio * T::from_f64(2.0))
+            * (p.kappa * p.theta)
+    } else {
+        Complex::from_real(p.kappa * p.theta / sig2)
+            * (r * tau - one_minus_ry.ln() * T::from_f64(2.0))
+    };
+    let b = (u2iu * y) / one_minus_ry;
+    a + b * p.v0
+}
+
+fn heston_mgf_log_poly9<T: Real>(p: &HestonParams<T>, tau: T) -> TaylorPoly9<T> {
+    if tau.val() <= 0.0 {
+        return TaylorPoly9::zero();
+    }
+    let w = TaylorPoly9::<T>::variable();
+    let w2 = w.mul(w);
+    // In w = i*z (z = -i*w), -(z^2 + i*z) = w^2 - w.
+    let q_neg = w2.sub(w);
+    let xi = TaylorPoly9::constant(p.kappa).sub(w.scale(p.rho * p.sigma_v));
+    let sig2 = p.sigma_v * p.sigma_v;
+    let d2 = xi.mul(xi).sub(q_neg.scale(sig2));
+
+    let kt = p.kappa.val() * tau.val();
+    if kt >= 0.1 {
+        let d = d2.sqrt_pos();
+        let r_over_sig2 = q_neg.div(xi.add(d));
+        let r = r_over_sig2.scale(sig2);
+        let d0 = d.0[0];
+        let mut d_rem = d;
+        d_rem.0[0] = T::zero();
+        let exp_neg_dt = TaylorPoly9::exp_zero(d_rem.scale(-tau)).scale((-d0 * tau).exp());
+        let exp_m1 = exp_neg_dt.sub(TaylorPoly9::constant(T::one()));
+        let y = exp_m1.div(d.scale(T::from_f64(2.0)));
+        let ry = r.mul(y);
+        // Since q_neg[0] == 0, ry[0] == 0 identically, so 8 powers are exact in R[w]/(w^9).
+        let mut log_ratio = TaylorPoly9::constant(T::one());
+        let mut ry_pow = TaylorPoly9::constant(T::one());
+        for n in 1..=8 {
+            ry_pow = ry_pow.mul(ry);
+            log_ratio = log_ratio.add(ry_pow.scale(T::from_f64(1.0 / (n + 1) as f64)));
+        }
+        let a = r_over_sig2
+            .mul(TaylorPoly9::constant(tau).add(y.mul(log_ratio).scale(T::from_f64(2.0))))
+            .scale(p.kappa * p.theta);
+        let one_minus_ry = TaylorPoly9::constant(T::one()).sub(ry);
+        let b = TaylorPoly9::zero().sub(q_neg).mul(y).div(one_minus_ry);
+        return a.add(b.scale(p.v0));
+    }
+
+    let b_at = |t_cur: T| -> (TaylorPoly9<T>, TaylorPoly9<T>) {
+        let z_dt2 = d2.scale(t_cur * t_cur);
+        let quarter_z = z_dt2.scale(T::from_f64(0.25));
+        let mut sinhc = TaylorPoly9::constant(T::one());
+        let mut cosh = TaylorPoly9::constant(T::one());
+        let mut z_pow = TaylorPoly9::constant(T::one());
+        let mut fact_even = 1.0_f64;
+        for m in 1..=18 {
+            z_pow = z_pow.mul(quarter_z);
+            fact_even *= (2 * m - 1) as f64 * (2 * m) as f64;
+            let fact_odd = fact_even * (2 * m + 1) as f64;
+            cosh = cosh.add(z_pow.scale(T::from_f64(1.0 / fact_even)));
+            sinhc = sinhc.add(z_pow.scale(T::from_f64(1.0 / fact_odd)));
+        }
+        let psi_minus = sinhc.scale(t_cur);
+        let psi_plus = cosh.add(xi.mul(psi_minus).scale(T::from_f64(0.5)));
+        let b = q_neg.mul(psi_minus).div(psi_plus.scale(T::from_f64(2.0)));
+        (b, psi_plus)
+    };
+
+    let (b_tau, psi_plus_tau) = b_at(tau);
+    let a_tau = if p.sigma_v.val().abs() > 1e-3 {
+        let psi0 = psi_plus_tau.0[0];
+        let mut psi_tilde = psi_plus_tau.scale(T::one() / psi0);
+        psi_tilde.0[0] = T::zero();
+        let ln_psi_tilde = psi_tilde.ln_one_plus_zero();
+        let xi_minus_k = TaylorPoly9::zero().sub(w.scale(p.rho * p.sigma_v * tau));
+        xi_minus_k
+            .sub(ln_psi_tilde.scale(T::from_f64(2.0)))
+            .scale(p.kappa * p.theta / sig2)
+    } else {
+        const GL8_X: [f64; 8] = [
+            -0.960_289_856_497_536_3,
+            -0.796_666_477_413_626_7,
+            -0.525_532_409_916_329,
+            -0.183_434_642_495_649_8,
+            0.183_434_642_495_649_8,
+            0.525_532_409_916_329,
+            0.796_666_477_413_626_7,
+            0.960_289_856_497_536_3,
+        ];
+        const GL8_W: [f64; 8] = [
+            0.101_228_536_290_376_26,
+            0.222_381_034_453_374_48,
+            0.313_706_645_877_887_27,
+            0.362_683_783_378_362,
+            0.362_683_783_378_362,
+            0.313_706_645_877_887_27,
+            0.222_381_034_453_374_48,
+            0.101_228_536_290_376_26,
+        ];
+        let mut int_b = TaylorPoly9::zero();
+        for (&gx, &gw) in GL8_X.iter().zip(GL8_W.iter()) {
+            let s = tau * (0.5 * (gx + 1.0));
+            let (b_s, _) = b_at(s);
+            int_b = int_b.add(b_s.scale(tau * (0.5 * gw)));
+        }
+        int_b.scale(p.kappa * p.theta)
+    };
+
+    a_tau.add(b_tau.scale(p.v0))
+}
+
+fn poly9_to_cumulants8<T: Real>(poly: TaylorPoly9<T>) -> [T; 8] {
+    const FACT: [f64; 8] = [1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 5040.0, 40320.0];
+    std::array::from_fn(|idx| poly.0[idx + 1] * FACT[idx])
+}
+
+/// Branch-cut-free unit-forward log-return characteristic function
+/// `\phi(z) = E[exp(i * z * ln(S_T / F))]` satisfying `\phi(0) = \phi(-i) = 1`.
+pub trait ComplexUnitLogCharFunc<T: Real> {
+    /// Principal branch-cut-free log characteristic function `\ln \phi(z)`.
+    fn ln_char_func_unit_forward(&self, z: Complex<T>, expiry: T) -> Complex<T>;
+
+    /// Characteristic function `\phi(z) = \exp(\ln \phi(z))`.
+    fn char_func_unit_forward(&self, z: Complex<T>, expiry: T) -> Complex<T> {
+        self.ln_char_func_unit_forward(z, expiry).exp()
+    }
+
+    /// Primal-only `f64` log characteristic function used to choose fixed contour/COS
+    /// hyperparameters without recording redundant AD operations.
+    fn primal_ln_char_func_unit_forward(&self, z: Complex<f64>, expiry: f64) -> Complex<f64> {
+        let c = self.ln_char_func_unit_forward(Complex::from_f64(z.re, z.im), T::from_f64(expiry));
+        Complex::new(c.re.val(), c.im.val())
+    }
+
+    /// Primal `Dual<1>` directional log characteristic function `Re \ln\phi(-i \alpha)` for
+    /// exact derivative-based saddle-point root-finding free of `\sqrt{\varepsilon}` noise.
+    fn primal_ln_cf_neg_imag_dual1(&self, alpha: ql_ad::Dual<1>, expiry: f64) -> ql_ad::Dual<1> {
+        let h = 1e-6;
+        let a0 = alpha.val;
+        let v0 = self
+            .primal_ln_char_func_unit_forward(Complex::new(0.0, -a0), expiry)
+            .re;
+        let vp1 = self
+            .primal_ln_char_func_unit_forward(Complex::new(0.0, -(a0 + h)), expiry)
+            .re;
+        let vm1 = self
+            .primal_ln_char_func_unit_forward(Complex::new(0.0, -(a0 - h)), expiry)
+            .re;
+        let vp2 = self
+            .primal_ln_char_func_unit_forward(Complex::new(0.0, -(a0 + 2.0 * h)), expiry)
+            .re;
+        let vm2 = self
+            .primal_ln_char_func_unit_forward(Complex::new(0.0, -(a0 - 2.0 * h)), expiry)
+            .re;
+        let deriv = (-vp2 + 8.0 * vp1 - 8.0 * vm1 + vm2) / (12.0 * h);
+        ql_ad::Dual {
+            val: v0,
+            d: [deriv * alpha.d[0]],
+        }
+    }
+
+    /// Exact cumulants `[\kappa_1, ..., \kappa_8]` of `\ln(S_T / F)`.
+    fn log_return_cumulants_8(&self, expiry: T) -> [T; 8];
+
+    /// Control-variate Black-Scholes variance `v_cv` (mean integrated variance per unit time).
+    fn control_variate_variance(&self, expiry: T) -> T {
+        let c2 = self.log_return_cumulants_8(expiry)[1];
+        (c2 / expiry.max_val(T::from_f64(1e-12))).max_val(T::from_f64(1e-8))
+    }
+
+    /// Optional primal `(v_int, sigma_eff, rho_eff)` tuple for Andersen-Lake contour angling.
+    fn primal_contour_angle_params(&self, _expiry: f64) -> Option<(f64, f64, f64)> {
+        None
+    }
+
+    /// Exact central even moments `[\bar{\mu}_4, \bar{\mu}_6, \bar{\mu}_8]` of
+    /// `X_T - E[X_T]` via the complete Bell-polynomial recurrence on `\ln \phi(u)`.
+    fn central_even_moments(&self, expiry: T) -> [T; 3] {
+        let cumulants = self.log_return_cumulants_8(expiry);
+        bell_central_even_moments_from_cumulants(&cumulants)
+    }
+
+    /// Central even moment `\bar{\mu}_{2n}` for `2n` in `{4, 6, 8}`.
+    fn central_even_moment(&self, even_order: usize, expiry: T) -> Result<T, ModelsError> {
+        let [m4, m6, m8] = self.central_even_moments(expiry);
+        match even_order {
+            4 => Ok(m4),
+            6 => Ok(m6),
+            8 => Ok(m8),
+            _ => Err(ModelsError::InvalidInput(
+                "central_even_moment order must be one of {4, 6, 8}",
+            )),
+        }
+    }
+}
+
+impl<T: Real> ComplexUnitLogCharFunc<T> for HestonParams<T> {
+    fn ln_char_func_unit_forward(&self, z: Complex<T>, expiry: T) -> Complex<T> {
+        heston_ln_cf_unit_forward(self, z, expiry)
+    }
+
+    fn primal_ln_char_func_unit_forward(&self, z: Complex<f64>, expiry: f64) -> Complex<f64> {
+        let p0 = HestonParams {
+            v0: self.v0.val(),
+            kappa: self.kappa.val(),
+            theta: self.theta.val(),
+            sigma_v: self.sigma_v.val(),
+            rho: self.rho.val(),
+        };
+        heston_ln_cf_unit_forward(&p0, z, expiry)
+    }
+
+    fn log_return_cumulants_8(&self, expiry: T) -> [T; 8] {
+        poly9_to_cumulants8(heston_mgf_log_poly9(self, expiry))
+    }
+
+    fn control_variate_variance(&self, expiry: T) -> T {
+        let decay = crate::short_rate::decay_integral_ratio(self.kappa * expiry);
+        (self.theta + (self.v0 - self.theta) * decay).max_val(T::from_f64(1e-8))
+    }
+
+    fn primal_contour_angle_params(&self, expiry: f64) -> Option<(f64, f64, f64)> {
+        let v_int = (self.v0.val() + self.kappa.val() * self.theta.val() * expiry).max(1e-12);
+        let sigma = self.sigma_v.val().abs();
+        if sigma > 1e-8 {
+            Some((v_int, sigma, self.rho.val()))
+        } else {
+            None
+        }
+    }
+}
+
+impl<T: Real> ComplexUnitLogCharFunc<T> for DoubleHestonParams<T> {
+    fn ln_char_func_unit_forward(&self, z: Complex<T>, expiry: T) -> Complex<T> {
+        self.factor1.ln_char_func_unit_forward(z, expiry)
+            + self.factor2.ln_char_func_unit_forward(z, expiry)
+    }
+
+    fn primal_ln_char_func_unit_forward(&self, z: Complex<f64>, expiry: f64) -> Complex<f64> {
+        self.factor1.primal_ln_char_func_unit_forward(z, expiry)
+            + self.factor2.primal_ln_char_func_unit_forward(z, expiry)
+    }
+
+    fn log_return_cumulants_8(&self, expiry: T) -> [T; 8] {
+        let c1 = self.factor1.log_return_cumulants_8(expiry);
+        let c2 = self.factor2.log_return_cumulants_8(expiry);
+        std::array::from_fn(|i| c1[i] + c2[i])
+    }
+
+    fn control_variate_variance(&self, expiry: T) -> T {
+        (self.factor1.control_variate_variance(expiry)
+            + self.factor2.control_variate_variance(expiry))
+        .max_val(T::from_f64(1e-8))
+    }
+
+    fn primal_contour_angle_params(&self, expiry: f64) -> Option<(f64, f64, f64)> {
+        let v1 = (self.factor1.v0.val()
+            + self.factor1.kappa.val() * self.factor1.theta.val() * expiry)
+            .max(1e-12);
+        let v2 = (self.factor2.v0.val()
+            + self.factor2.kappa.val() * self.factor2.theta.val() * expiry)
+            .max(1e-12);
+        let v_tot = v1 + v2;
+        let s1 = self.factor1.sigma_v.val().abs();
+        let s2 = self.factor2.sigma_v.val().abs();
+        let sig_eff = ((v1 * s1 + v2 * s2) / v_tot).max(0.0);
+        let rho_eff = (v1 * self.factor1.rho.val() + v2 * self.factor2.rho.val()) / v_tot;
+        if sig_eff > 1e-8 {
+            Some((v_tot, sig_eff, rho_eff))
+        } else {
+            None
+        }
+    }
+}
+
+impl<T: Real> ComplexUnitLogCharFunc<T> for BatesParams<T> {
+    fn ln_char_func_unit_forward(&self, z: Complex<T>, expiry: T) -> Complex<T> {
+        let i = Complex::i();
+        let half_sig_j2 = self.sigma_j * self.sigma_j * 0.5;
+        let jump_exp = (i * z * self.mu_j - Complex::from_real(half_sig_j2) * z * z).exp();
+        let comp = (self.mu_j + half_sig_j2).exp() - 1.0;
+        self.heston.ln_char_func_unit_forward(z, expiry)
+            + Complex::from_real(self.lambda * expiry) * (jump_exp - Complex::one() - i * z * comp)
+    }
+
+    fn primal_ln_char_func_unit_forward(&self, z: Complex<f64>, expiry: f64) -> Complex<f64> {
+        let b0 = BatesParams {
+            heston: HestonParams {
+                v0: self.heston.v0.val(),
+                kappa: self.heston.kappa.val(),
+                theta: self.heston.theta.val(),
+                sigma_v: self.heston.sigma_v.val(),
+                rho: self.heston.rho.val(),
+            },
+            lambda: self.lambda.val(),
+            mu_j: self.mu_j.val(),
+            sigma_j: self.sigma_j.val(),
+        };
+        b0.ln_char_func_unit_forward(z, expiry)
+    }
+
+    fn log_return_cumulants_8(&self, expiry: T) -> [T; 8] {
+        let h_poly = heston_mgf_log_poly9(&self.heston, expiry);
+        let w = TaylorPoly9::<T>::variable();
+        let w2 = w.mul(w);
+        let half_sig_j2 = self.sigma_j * self.sigma_j * 0.5;
+        let exponent = w.scale(self.mu_j).add(w2.scale(half_sig_j2));
+        let jump_mgf_m1 = exponent.exp_zero().sub(TaylorPoly9::constant(T::one()));
+        let comp = (self.mu_j + half_sig_j2).exp() - 1.0;
+        let j_poly = jump_mgf_m1.sub(w.scale(comp)).scale(self.lambda * expiry);
+        poly9_to_cumulants8(h_poly.add(j_poly))
+    }
+
+    fn control_variate_variance(&self, expiry: T) -> T {
+        let jump_var = self.lambda * (self.mu_j * self.mu_j + self.sigma_j * self.sigma_j);
+        (self.heston.control_variate_variance(expiry) + jump_var).max_val(T::from_f64(1e-8))
+    }
+
+    fn primal_contour_angle_params(&self, expiry: f64) -> Option<(f64, f64, f64)> {
+        self.heston.primal_contour_angle_params(expiry)
+    }
+}
+
+// ============================================================================
+// Andersen-Lake Optimal Angled-Contour ExpSinh Strip Pricer
+// ============================================================================
+
+/// Configuration for [`price_optimal_contour_strip`] and [`try_price_optimal_contour_strip`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct OptimalContourConfig {
+    /// Number of double-exponential `ExpSinh` quadrature nodes (default: `129`).
+    pub n_quad: usize,
+    /// Lower truncation bound in the `t` domain of `u(t) = s * exp(pi/2 * sinh(t))` (default: `-4.0`).
+    pub t_min: f64,
+    /// Upper truncation bound in the `t` domain of `u(t) = s * exp(pi/2 * sinh(t))` (default: `3.2`).
+    pub t_max: f64,
+    /// Optional override for contour shift `\alpha` in `z(u) = u(1 + i \tan\gamma) - i\alpha`.
+    pub alpha_override: Option<f64>,
+    /// Optional override for contour angle tangent `\tan\gamma`.
+    pub tan_gamma_override: Option<f64>,
+}
+
+impl Default for OptimalContourConfig {
+    fn default() -> Self {
+        Self {
+            n_quad: 129,
+            t_min: -4.0,
+            t_max: 3.2,
+            alpha_override: None,
+            tan_gamma_override: None,
+        }
+    }
+}
+
+fn select_primal_alpha_and_tan_gamma<T: Real, M: ComplexUnitLogCharFunc<T>>(
+    model: &M,
+    expiry_0: f64,
+    k_min: f64,
+    k_max: f64,
+    config: &OptimalContourConfig,
+) -> (f64, f64) {
+    let k_mid = 0.5 * (k_min + k_max);
+    let alpha = if let Some(a) = config.alpha_override {
+        a
+    } else {
+        // Solve the strictly convex saddle-point stationarity equation g'(alpha) = 0 on [0.05, 0.95]
+        // where g(alpha) = Re ln phi(-i*alpha) - ln(alpha*(1 - alpha)) - alpha*k_mid.
+        let grad = |a: f64| -> f64 {
+            let ln_d = model.primal_ln_cf_neg_imag_dual1(ql_ad::Dual::variable(a, 0), expiry_0);
+            ln_d.d[0] - 1.0 / a + 1.0 / (1.0 - a) - k_mid
+        };
+        let mut lo = 0.05_f64;
+        let mut hi = 0.95_f64;
+        let glo = grad(lo);
+        let ghi = grad(hi);
+        if !glo.is_finite() || !ghi.is_finite() {
+            0.5
+        } else if glo >= 0.0 {
+            lo
+        } else if ghi <= 0.0 {
+            hi
+        } else {
+            for _ in 0..54 {
+                let mid = 0.5 * (lo + hi);
+                let gm = grad(mid);
+                if !gm.is_finite() {
+                    break;
+                }
+                if gm <= 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            0.5 * (lo + hi)
+        }
+    };
+
+    let tan_gamma = if let Some(tg) = config.tan_gamma_override {
+        tg
+    } else if (k_max < -1e-6 || k_min > 1e-6)
+        && let Some((v_int, sigma_eff, rho_eff)) = model.primal_contour_angle_params(expiry_0)
+    {
+        // One-sided strike strip: apply Andersen-Lake's rule with safe asymptotic decay check.
+        let freq = -k_mid;
+        let r_al = rho_eff - sigma_eff * freq / v_int.max(1e-12);
+        if r_al * freq < 0.0 {
+            let raw_tg = (std::f64::consts::PI / 12.0).tan() * freq.signum();
+            let c_inf_0 = v_int / sigma_eff * (1.0 - rho_eff * rho_eff).max(0.0).sqrt();
+            let c_inf_g =
+                v_int / sigma_eff * ((1.0 - rho_eff * rho_eff).max(0.0).sqrt() + rho_eff * raw_tg);
+            let worst_k_term = (k_min * raw_tg).max(k_max * raw_tg);
+            if c_inf_g - worst_k_term >= 0.5 * c_inf_0 {
+                raw_tg
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    (alpha, tan_gamma)
+}
+
+/// Checked Andersen-Lake optimal angled-contour `ExpSinh` European option strip pricer.
+///
+/// Subtracts the Black-Scholes control variate `\phi_cv(z) = exp(-0.5 * v_cv * T * (z^2 + i*z))`
+/// to cancel the `z = 0` and `z = -i` poles identically, integrates along
+/// `z(u) = u * (1 + i * tan_gamma) - i * alpha` via `u(t) = s * exp(pi/2 * sinh(t))`,
+/// holds primal `(alpha, tan_gamma)` and quadrature nodes fixed during AD so `Dual`, `Dual2`,
+/// and `TapeVar` remain `C^\infty`, and shares `\phi(z(u_q))` across all strikes.
+#[allow(clippy::too_many_arguments)]
+pub fn try_price_optimal_contour_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
+    model: &M,
+    spot: T,
+    strikes: &[T],
+    rate: T,
+    div: T,
+    expiry: T,
+    is_call: bool,
+    config: &OptimalContourConfig,
+) -> Result<Vec<T>, ModelsError> {
+    if strikes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if ![spot.val(), rate.val(), div.val(), expiry.val()]
+        .iter()
+        .all(|x| x.is_finite())
+        || spot.val() <= 0.0
+        || expiry.val() <= 0.0
+        || strikes
+            .iter()
+            .any(|k| !k.val().is_finite() || k.val() <= 0.0)
+        || config.n_quad < 8
+        || !config.t_min.is_finite()
+        || !config.t_max.is_finite()
+        || config.t_max <= config.t_min
+    {
+        return Err(ModelsError::InvalidInput(
+            "positive finite spot/strikes/expiry and valid OptimalContourConfig required",
+        ));
+    }
+
+    let spot_0 = spot.val();
+    let rate_0 = rate.val();
+    let div_0 = div.val();
+    let expiry_0 = expiry.val();
+    let fwd_0 = spot_0 * ((rate_0 - div_0) * expiry_0).exp();
+
+    let mut k_min = (strikes[0].val() / fwd_0).ln();
+    let mut k_max = k_min;
+    for s in &strikes[1..] {
+        let kj = (s.val() / fwd_0).ln();
+        k_min = k_min.min(kj);
+        k_max = k_max.max(kj);
+    }
+
+    let (alpha_0, tan_gamma_0) =
+        select_primal_alpha_and_tan_gamma(model, expiry_0, k_min, k_max, config);
+
+    let v_cv = model.control_variate_variance(expiry);
+    let half_vcv_t = v_cv * expiry * 0.5;
+    let vol_cv = v_cv.sqrt();
+    let half_vcv_t_0 = 0.5 * v_cv.val() * expiry_0;
+    let k_abs_max = k_min.abs().max(k_max.abs());
+
+    // Locate the primal frequency horizon `u_hi` where both characteristic functions
+    // (including any contour-angle exponential factor) decay below `1e-18`.
+    // Quantize `u_hi`, `scale_0`, and `n_q` to powers of two so primal `f64` evaluations are
+    // locally smooth (free of integer `ceil()` jumps under small parameter perturbations).
+    let raw_base_u = (1.0 / (v_cv.val().max(1e-12) * expiry_0).sqrt()).clamp(1.0, 1e5);
+    let base_u = 2.0_f64.powi(raw_base_u.log2().round() as i32);
+    let decayed_at = |u: f64| -> bool {
+        let z = Complex::new(u, u * tan_gamma_0 - alpha_0);
+        let q = z * z + Complex::new(0.0, 1.0) * z;
+        let k_gain = (k_min * u * tan_gamma_0).max(k_max * u * tan_gamma_0);
+        let damp = -2.0 * (1.0 + u).ln();
+        let ln_cv = -half_vcv_t_0 * q.re + k_gain + damp;
+        let ln_ph = model.primal_ln_char_func_unit_forward(z, expiry_0).re + k_gain + damp;
+        ln_cv < -46.0 && ln_ph < -46.0
+    };
+    let mut u_hi = base_u * 8.0;
+    while u_hi < 1e7 && !(decayed_at(u_hi) && decayed_at(u_hi * 1.35)) {
+        u_hi *= 2.0;
+    }
+
+    // Anchor `ExpSinh` scale `s = u_hi / 8` so `t in [-3.8, 1.55]` spans `[6e-16 * s, 34 * s]`,
+    // driving even second-order frequency-weighted Greek tails (`u^4 |\phi|`) below `1e-50`.
+    let use_default_window =
+        (config.t_min - (-4.0)).abs() < 1e-12 && (config.t_max - 3.2).abs() < 1e-12;
+    let (t_lo, t_hi, scale_0) = if use_default_window {
+        (-3.8_f64, 1.55_f64, (u_hi / 8.0).max(0.5))
+    } else {
+        let raw_s = (0.5 / (0.5 * v_cv.val().max(1e-12) * expiry_0).sqrt()).clamp(0.1, 1e5);
+        let s = 2.0_f64.powi(raw_s.log2().round() as i32);
+        (config.t_min, config.t_max, s)
+    };
+    let osc_nodes = (((t_hi - t_lo) * t_hi.cosh() * (scale_0 * 34.5) * k_abs_max * 4.0).ceil()
+        as usize)
+        .max(1024)
+        .next_power_of_two()
+        + 1;
+    let n_q = config.n_quad.max(osc_nodes).min(4097);
+    let h_step = (t_hi - t_lo) / (n_q - 1) as f64;
+    let slope_cpx = Complex::<T>::from_f64(1.0, tan_gamma_0);
+    let i_cpx = Complex::<T>::i();
+
+    // Evaluate shared characteristic function difference once per active quadrature node.
+    let mut shared_nodes: Vec<(f64, f64, Complex<T>)> = Vec::with_capacity(n_q);
+    for q in 0..n_q {
+        let t_q = t_lo + h_step * q as f64;
+        let sinh_t = t_q.sinh();
+        let cosh_t = t_q.cosh();
+        let arg = std::f64::consts::FRAC_PI_2 * sinh_t;
+        if arg > 680.0 {
+            continue;
+        }
+        let u_q = scale_0 * arg.exp();
+        let du_dt = std::f64::consts::FRAC_PI_2 * cosh_t * u_q;
+        let weight_q = h_step * du_dt;
+
+        let z_0 = Complex::new(u_q, u_q * tan_gamma_0 - alpha_0);
+        let q_0 = z_0 * z_0 + Complex::new(0.0, 1.0) * z_0;
+        let ln_cv_0 = -half_vcv_t_0 * q_0.re;
+        let ln_phi_0 = model.primal_ln_char_func_unit_forward(z_0, expiry_0).re;
+        // Skip far-tail nodes where both integrands have decayed below 1e-295 on primal values.
+        if ln_cv_0 < -680.0 && ln_phi_0 < -680.0 {
+            continue;
+        }
+
+        let z_t = Complex::from_f64(z_0.re, z_0.im);
+        let z_plus_i = z_t + i_cpx;
+        let q_t = z_t * z_plus_i;
+        let phi_cv = (-q_t * half_vcv_t).exp();
+        let phi_mod = model.char_func_unit_forward(z_t, expiry);
+        let kernel = (phi_cv - phi_mod) * slope_cpx / q_t * T::from_f64(weight_q);
+        shared_nodes.push((z_0.re, z_0.im, kernel));
+    }
+
+    let fwd = spot * ((rate - div) * expiry).exp();
+    let df_r = (-rate * expiry).exp();
+    let inv_pi = T::from_f64(std::f64::consts::FRAC_1_PI);
+
+    let mut out = Vec::with_capacity(strikes.len());
+    for &strike in strikes {
+        let bs_cv = ql_vol::black_scholes_price(spot, strike, vol_cv, expiry, rate, div, is_call);
+        let k_log = (strike / fwd).ln();
+        let mut integral = T::zero();
+        for &(z_re, z_im, kernel) in &shared_nodes {
+            // exp(-i * z * k) = exp((z_im - i * z_re) * k)
+            let exp_re = (k_log * z_im).exp();
+            let phase_arg = -k_log * z_re;
+            let phase = Complex::new(exp_re * phase_arg.cos(), exp_re * phase_arg.sin());
+            integral += (phase * kernel).re;
+        }
+        let price = bs_cv + df_r * strike * inv_pi * integral;
+        out.push(price);
+    }
+    Ok(out)
+}
+
+/// Andersen-Lake optimal angled-contour `ExpSinh` European option strip pricer.
+#[allow(clippy::too_many_arguments)]
+pub fn price_optimal_contour_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
+    model: &M,
+    spot: T,
+    strikes: &[T],
+    rate: T,
+    div: T,
+    expiry: T,
+    is_call: bool,
+    config: &OptimalContourConfig,
+) -> Vec<T> {
+    try_price_optimal_contour_strip(model, spot, strikes, rate, div, expiry, is_call, config)
+        .expect("invalid OptimalContour inputs; use try_price_optimal_contour_strip")
+}
+
+// ============================================================================
+// Junike-Pankrashkin Certified Forward-Centered COS Strip Pricer
+// ============================================================================
+
+/// Configuration for [`try_certified_cos_price_strip`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CertifiedCosConfig {
+    /// Target truncation error tolerance `\varepsilon_{trunc} > 0` (default: `5e-9`).
+    pub eps_trunc: f64,
+    /// Target cosine-series truncation error tolerance `\varepsilon_{series} > 0` (default: `5e-9`).
+    pub eps_series: f64,
+    /// Central even moment order `2n` in `{4, 6, 8}` for Markov's inequality (default: `8`).
+    pub moment_order: usize,
+    /// Smoothness order `s >= 1` in `B_{s+1} = (1/pi) \int_0^\infty u^{s+1} |\phi(u)| du` (default: `12`).
+    pub smoothness_order_s: usize,
+    /// Hard cap on certified cosine terms `N`; returns [`ModelsError::CertifiedBoundExceeded`] if exceeded.
+    pub max_terms: usize,
+}
+
+impl Default for CertifiedCosConfig {
+    fn default() -> Self {
+        Self {
+            eps_trunc: 5e-9,
+            eps_series: 5e-9,
+            moment_order: 8,
+            smoothness_order_s: 12,
+            max_terms: 4096,
+        }
+    }
+}
+
+/// Certified truncation and series error diagnostics returned by [`try_certified_cos_price_strip`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CertifiedCosDiagnostics {
+    /// Certified Markov half-width `L = (2 * K_max * D * \bar{\mu}_{2n} / \varepsilon_{trunc})^{1/(2n)}`.
+    pub truncation_l: f64,
+    /// Lower truncation endpoint `a = \mu_1 - L`.
+    pub a: f64,
+    /// Upper truncation endpoint `b = \mu_1 + L`.
+    pub b: f64,
+    /// Certified number of cosine expansion terms `N`.
+    pub n_terms: usize,
+    /// Central even moment order `2n` used in Markov's inequality.
+    pub moment_order: usize,
+    /// Primal value of `\bar{\mu}_{2n}`.
+    pub central_moment: f64,
+    /// Primal spectral derivative bound `B_{s+1} = (1/pi) \int_0^\infty u^{s+1} |\phi(u)| du`.
+    pub series_bound_b: f64,
+    /// Certified domain truncation error upper bound.
+    pub certified_trunc_error: f64,
+    /// Certified series truncation error upper bound at `n_terms`.
+    pub certified_series_error: f64,
+}
+
+fn compute_primal_series_bound_b<T: Real, M: ComplexUnitLogCharFunc<T>>(
+    model: &M,
+    expiry_0: f64,
+    c2_0: f64,
+    s_order: usize,
+) -> f64 {
+    let scale = (1.0 / c2_0.max(1e-12).sqrt()).clamp(0.1, 1e6);
+    let n_q = 129usize;
+    let t_min = -4.0_f64;
+    let t_max = 3.2_f64;
+    let h = (t_max - t_min) / (n_q - 1) as f64;
+    let power = (s_order + 1) as i32;
+    let mut sum = 0.0_f64;
+    for q in 0..n_q {
+        let t = t_min + h * q as f64;
+        let arg = std::f64::consts::FRAC_PI_2 * t.sinh();
+        if arg > 650.0 {
+            continue;
+        }
+        let u = scale * arg.exp();
+        let du_dt = std::f64::consts::FRAC_PI_2 * t.cosh() * u;
+        let ln_phi = model
+            .primal_ln_char_func_unit_forward(Complex::new(u, 0.0), expiry_0)
+            .re;
+        if !ln_phi.is_finite() || ln_phi < -680.0 {
+            continue;
+        }
+        let log_integrand = (power as f64) * u.ln() + ln_phi;
+        if log_integrand > 680.0 {
+            return f64::INFINITY;
+        }
+        sum += h * du_dt * log_integrand.exp();
+    }
+    sum * std::f64::consts::FRAC_1_PI
+}
+
+/// Cancellation-free Le Floc'h forward-centered put cosine payoff coefficient `V_k^{Put}(z)`
+/// with smooth Taylor series near `k = 0` and `|z - a| < 1e-8` (triggered cleanly for `|z - a| < 1e-2`).
+#[inline]
+fn forward_cos_put_vk<T: Real>(
+    forward: T,
+    z: T,
+    a: f64,
+    inv_width: f64,
+    k_idx: usize,
+    eta_k: f64,
+) -> T {
+    let delta = z - a;
+    let ez = z.exp();
+    // exp(-delta) - 1 + delta, evaluated via smooth alternating series when |delta| < 1e-2.
+    let exp_rem = if delta.val().abs() < 1e-2 {
+        let d2 = delta * delta;
+        d2 * (T::from_f64(0.5)
+            + delta
+                * (-T::from_f64(1.0 / 6.0)
+                    + delta
+                        * (T::from_f64(1.0 / 24.0)
+                            + delta
+                                * (-T::from_f64(1.0 / 120.0)
+                                    + delta
+                                        * (T::from_f64(1.0 / 720.0)
+                                            - delta * T::from_f64(1.0 / 5040.0))))))
+    } else {
+        (-delta).exp() - T::one() + delta
+    };
+
+    if k_idx == 0 {
+        return forward * ez * exp_rem * (2.0 * inv_width);
+    }
+
+    let theta = delta * eta_k;
+    let half_theta = theta * 0.5;
+    let sin_half = half_theta.sin();
+    let one_minus_cos = sin_half * sin_half * 2.0;
+
+    let sinc_minus_one = if theta.val().abs() < 1e-2 {
+        let t2 = theta * theta;
+        t2 * (-T::from_f64(1.0 / 6.0)
+            + t2 * (T::from_f64(1.0 / 120.0)
+                + t2 * (-T::from_f64(1.0 / 5040.0) + t2 * T::from_f64(1.0 / 362_880.0))))
+    } else {
+        theta.sin() / theta - T::one()
+    };
+
+    let bracket = exp_rem + one_minus_cos + delta * sinc_minus_one;
+    let scale = 2.0 * inv_width / (1.0 + eta_k * eta_k);
+    forward * ez * bracket * scale
+}
+
+/// Junike-Pankrashkin certified forward-centered COS European option strip pricer.
+///
+/// Certifies `L = (2 * K_max * D * \bar{\mu}_{2n} / \varepsilon_{trunc})^{1/(2n)}` via Markov's
+/// inequality and `N` from `B_{s+1} = (1/pi) \int_0^\infty u^{s+1} |\phi(u)| du`, returning
+/// [`ModelsError::CertifiedBoundExceeded`] if `N > config.max_terms`. Holds primal `(a, b, N)`
+/// fixed during AD, shares cosine density coefficients `A_k` across all strikes, and prices
+/// via forward-centered puts plus put-call parity.
+#[allow(clippy::too_many_arguments)]
+pub fn try_certified_cos_price_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
+    model: &M,
+    spot: T,
+    strikes: &[T],
+    rate: T,
+    div: T,
+    expiry: T,
+    is_call: bool,
+    config: &CertifiedCosConfig,
+) -> Result<(Vec<T>, CertifiedCosDiagnostics), ModelsError> {
+    if ![spot.val(), rate.val(), div.val(), expiry.val()]
+        .iter()
+        .all(|x| x.is_finite())
+        || spot.val() <= 0.0
+        || expiry.val() <= 0.0
+        || strikes
+            .iter()
+            .any(|k| !k.val().is_finite() || k.val() <= 0.0)
+        || !config.eps_trunc.is_finite()
+        || config.eps_trunc <= 0.0
+        || !config.eps_series.is_finite()
+        || config.eps_series <= 0.0
+        || config.smoothness_order_s == 0
+        || config.max_terms < 2
+    {
+        return Err(ModelsError::InvalidInput(
+            "positive finite spot/strikes/expiry and positive COS tolerances required",
+        ));
+    }
+
+    let expiry_0 = expiry.val();
+    let spot_0 = spot.val();
+    let rate_0 = rate.val();
+    let div_0 = div.val();
+    let df_0 = (-rate_0 * expiry_0).exp();
+    let fwd_0 = spot_0 * ((rate_0 - div_0) * expiry_0).exp();
+    let k_max_0 = strikes
+        .iter()
+        .map(|k| k.val())
+        .fold(fwd_0, f64::max)
+        .max(1e-12);
+
+    let cumulants_t = model.log_return_cumulants_8(expiry);
+    let mu1_0 = cumulants_t[0].val();
+    let c2_0 = cumulants_t[1].val().max(1e-16);
+    let mu_2n_t = model.central_even_moment(config.moment_order, expiry)?;
+    let mu_2n_0 = mu_2n_t.val().max(1e-30);
+    if !mu1_0.is_finite() || !mu_2n_0.is_finite() {
+        return Err(ModelsError::InvalidInput(
+            "non-finite cumulants or central moments in certified COS",
+        ));
+    }
+
+    let order_f = config.moment_order as f64;
+    let l_markov = (2.0 * k_max_0 * df_0 * mu_2n_0 / config.eps_trunc).powf(1.0 / order_f);
+    let a_0 = mu1_0 - l_markov;
+    let b_0 = mu1_0 + l_markov;
+    let width_0 = b_0 - a_0;
+    let inv_width_0 = 1.0 / width_0;
+
+    let s = config.smoothness_order_s;
+    let b_bound = compute_primal_series_bound_b(model, expiry_0, c2_0, s);
+    if !b_bound.is_finite() || b_bound <= 0.0 {
+        return Err(ModelsError::CertifiedBoundExceeded {
+            required_terms: usize::MAX,
+            max_terms: config.max_terms,
+            truncation_l: l_markov,
+            series_bound_b: b_bound,
+        });
+    }
+
+    // Series error bound:
+    // E_series(N) <= 4 * D * max(F, K_max) * (b - a)^{s + 3} * B_{s + 1} / ((s + 2) * pi^{s + 3} * (N - 1)^{s + 2}).
+    let scale_k = fwd_0.max(k_max_0);
+    let s_plus_2 = (s + 2) as f64;
+    let s_plus_3 = (s + 3) as i32;
+    let ratio_pi = width_0 / std::f64::consts::PI;
+    let numerator = 4.0 * df_0 * scale_k * ratio_pi.powi(s_plus_3) * b_bound;
+    let denom = s_plus_2 * config.eps_series;
+    let n_minus_1_f = (numerator / denom).powf(1.0 / s_plus_2).ceil();
+    if !n_minus_1_f.is_finite() || n_minus_1_f >= (usize::MAX - 2) as f64 {
+        return Err(ModelsError::CertifiedBoundExceeded {
+            required_terms: usize::MAX,
+            max_terms: config.max_terms,
+            truncation_l: l_markov,
+            series_bound_b: b_bound,
+        });
+    }
+    let n_terms = ((n_minus_1_f as usize) + 1).max(16);
+    if n_terms > config.max_terms {
+        return Err(ModelsError::CertifiedBoundExceeded {
+            required_terms: n_terms,
+            max_terms: config.max_terms,
+            truncation_l: l_markov,
+            series_bound_b: b_bound,
+        });
+    }
+
+    let cert_trunc_err = 2.0 * k_max_0 * df_0 * mu_2n_0 / l_markov.powi(config.moment_order as i32);
+    let cert_series_err = numerator / (s_plus_2 * ((n_terms - 1) as f64).powi((s + 2) as i32));
+    let diagnostics = CertifiedCosDiagnostics {
+        truncation_l: l_markov,
+        a: a_0,
+        b: b_0,
+        n_terms,
+        moment_order: config.moment_order,
+        central_moment: mu_2n_0,
+        series_bound_b: b_bound,
+        certified_trunc_error: cert_trunc_err,
+        certified_series_error: cert_series_err,
+    };
+
+    if strikes.is_empty() {
+        return Ok((Vec::new(), diagnostics));
+    }
+
+    // Precompute strike-shared cosine expansion coefficients A_k = Re[phi(eta_k) * exp(-i * eta_k * a)].
+    let mut a_coeffs = Vec::with_capacity(n_terms);
+    a_coeffs.push(T::one()); // phi(0) == 1 identically.
+    for k_idx in 1..n_terms {
+        let eta_k = k_idx as f64 * std::f64::consts::PI * inv_width_0;
+        let phi_k = model.char_func_unit_forward(Complex::from_f64(eta_k, 0.0), expiry);
+        let angle = -eta_k * a_0;
+        let phase = Complex::from_f64(angle.cos(), angle.sin());
+        a_coeffs.push((phi_k * phase).re);
+    }
+
+    let df_r = (-rate * expiry).exp();
+    let fwd = spot * ((rate - div) * expiry).exp();
+
+    let mut prices = Vec::with_capacity(strikes.len());
+    for &strike in strikes {
+        let z = (strike / fwd).ln();
+        let put = if z.val() <= a_0 {
+            T::zero()
+        } else if z.val() >= b_0 {
+            df_r * (strike - fwd)
+        } else {
+            let mut sum = a_coeffs[0] * forward_cos_put_vk(fwd, z, a_0, inv_width_0, 0, 0.0) * 0.5;
+            for (k_idx, &ak) in a_coeffs.iter().enumerate().skip(1) {
+                let eta_k = k_idx as f64 * std::f64::consts::PI * inv_width_0;
+                let vk = forward_cos_put_vk(fwd, z, a_0, inv_width_0, k_idx, eta_k);
+                sum += ak * vk;
+            }
+            df_r * sum
+        };
+        if is_call {
+            prices.push(put + df_r * (fwd - strike));
+        } else {
+            prices.push(put);
+        }
+    }
+
+    Ok((prices, diagnostics))
+}
+
+// ============================================================================
+// Kalicanin Dimitrov et al. (arXiv:2601.00815v1) Double-Heston AES Simulation
+// ============================================================================
+
+/// Result of [`simulate_double_heston_aes`] across a strip of strikes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DoubleHestonAesStripResult {
+    /// Monte Carlo option prices for each strike in `strikes`.
+    pub prices: Vec<f64>,
+    /// Standard errors of the Monte Carlo estimators for each strike.
+    pub std_errors: Vec<f64>,
+    /// Sample mean of terminal spot `S_T`.
+    pub terminal_spot_mean: f64,
+    /// Analytical risk-neutral forward `F = S_0 * exp((r - q) * T)`.
+    pub forward: f64,
+}
+
+struct PhiloxStream {
+    rng: PhiloxRng,
+    path_id: u64,
+    counter: u32,
+    buf_u: [f64; 4],
+    idx_u: usize,
+}
+
+impl PhiloxStream {
+    fn new(seed: u64, path_id: u64) -> Self {
+        let rng = PhiloxRng::new(seed);
+        let buf_u = rng.uniform4(path_id, 0);
+        Self {
+            rng,
+            path_id,
+            counter: 1,
+            buf_u,
+            idx_u: 0,
+        }
+    }
+
+    #[inline]
+    fn next_uniform(&mut self) -> f64 {
+        if self.idx_u >= 4 {
+            self.buf_u = self.rng.uniform4(self.path_id, self.counter);
+            self.counter = self.counter.wrapping_add(1);
+            self.idx_u = 0;
+        }
+        let u = self.buf_u[self.idx_u];
+        self.idx_u += 1;
+        u
+    }
+
+    #[inline]
+    fn next_normal(&mut self) -> f64 {
+        let u1 = self.next_uniform();
+        let u2 = self.next_uniform();
+        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    }
+
+    /// Exact Marsaglia-Tsang (2000) Gamma(alpha, 1) variate for all `alpha > 0`.
+    fn sample_gamma(&mut self, alpha: f64) -> f64 {
+        if alpha <= 0.0 {
+            return 0.0;
+        }
+        if alpha < 1.0 {
+            let g = self.sample_gamma(alpha + 1.0);
+            let u = self.next_uniform();
+            return g * u.powf(1.0 / alpha);
+        }
+        let d = alpha - 1.0 / 3.0;
+        let c = 1.0 / (9.0 * d).sqrt();
+        loop {
+            let z = self.next_normal();
+            let v_root = 1.0 + c * z;
+            if v_root <= 0.0 {
+                continue;
+            }
+            let v = v_root * v_root * v_root;
+            let u = self.next_uniform();
+            if u < 1.0 - 0.0331 * (z * z) * (z * z) {
+                return d * v;
+            }
+            if u.ln() < 0.5 * z * z + d * (1.0 - v + v.ln()) {
+                return d * v;
+            }
+        }
+    }
+
+    /// Exact Poisson(mu) variate (Knuth product for `mu <= 30`, Hormann PTRS for `mu > 30`).
+    fn sample_poisson(&mut self, mu: f64) -> u64 {
+        if mu <= 0.0 {
+            return 0;
+        }
+        if mu <= 30.0 {
+            let limit = (-mu).exp();
+            let mut k = 0_u64;
+            let mut prod = self.next_uniform();
+            while prod > limit {
+                k += 1;
+                prod *= self.next_uniform();
+            }
+            return k;
+        }
+        // Hormann (1993) Transformed Rejection (PTRS) exact for mu > 30.
+        let smu = mu.sqrt();
+        let b = 0.931 + 2.53 * smu;
+        let a = -0.059 + 0.02483 * b;
+        let inv_alpha = 1.1239 + 1.1328 / (b - 3.4);
+        let vr = 0.9277 - 3.6224 / (b - 2.0);
+        loop {
+            let u = self.next_uniform() - 0.5;
+            let v = self.next_uniform();
+            let us = 0.5 - u.abs();
+            let k_f = ((2.0 * a / us + b) * u + mu + 0.43).floor();
+            if k_f < 0.0 {
+                continue;
+            }
+            if us >= 0.07 && v <= vr {
+                return k_f as u64;
+            }
+            if us < 0.013 && v > us {
+                continue;
+            }
+            let k = k_f as u64;
+            let ln_fact = libm::lgamma(k_f + 1.0);
+            let lhs = (v * inv_alpha / (a / (us * us) + b)).ln();
+            if lhs <= -mu + k_f * mu.ln() - ln_fact {
+                return k;
+            }
+        }
+    }
+
+    /// Exact noncentral chi-squared `\chi'^2(df, nonc)` variate for all `df > 0, nonc >= 0`.
+    fn sample_noncentral_chi_square(&mut self, df: f64, nonc: f64) -> f64 {
+        let lam = nonc.max(0.0);
+        if df > 1.0 {
+            let z = self.next_normal();
+            let g = self.sample_gamma(0.5 * (df - 1.0));
+            let s = z + lam.sqrt();
+            s * s + 2.0 * g
+        } else {
+            let n = self.sample_poisson(0.5 * lam);
+            let shape = 0.5 * df + n as f64;
+            if shape <= 0.0 {
+                0.0
+            } else {
+                2.0 * self.sample_gamma(shape)
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct CirAesFactorPrecomp {
+    v0: f64,
+    kappa: f64,
+    theta: f64,
+    sigma_v: f64,
+    rho: f64,
+    c_bar: f64,
+    exp_kdt: f64,
+    df: f64,
+    a_slope: f64,
+    use_exact_mgf_drift: bool,
+}
+
+impl CirAesFactorPrecomp {
+    fn new(p: &HestonParams<f64>, dt: f64) -> Self {
+        let k = p.kappa;
+        let sig = p.sigma_v;
+        let sig2 = sig * sig;
+        let exp_kdt = (-k * dt).exp();
+        let c_bar = if sig2 <= 1e-24 {
+            0.0
+        } else {
+            0.25 * sig2 * dt * crate::short_rate::decay_integral_ratio(k * dt)
+        };
+        let df = if sig2 <= 1e-24 {
+            0.0
+        } else {
+            4.0 * k * p.theta / sig2
+        };
+        let a_slope = if sig <= 1e-12 {
+            0.0
+        } else {
+            (p.rho / sig) * (1.0 + 0.5 * k * dt) - 0.25 * p.rho * p.rho * dt
+        };
+        let use_exact_mgf_drift = sig > 1e-12 && 2.0 * a_slope * c_bar < 0.95;
+        Self {
+            v0: p.v0,
+            kappa: k,
+            theta: p.theta,
+            sigma_v: sig,
+            rho: p.rho,
+            c_bar,
+            exp_kdt,
+            df,
+            a_slope,
+            use_exact_mgf_drift,
+        }
+    }
+
+    #[inline]
+    fn step_variance(&self, v_cur: f64, dt: f64, stream: &mut PhiloxStream) -> (f64, f64) {
+        if self.sigma_v <= 1e-12 {
+            let v_next = self.theta + (v_cur - self.theta) * self.exp_kdt;
+            let drift_part = -0.25 * (v_cur + v_next) * dt;
+            return (v_next, drift_part);
+        }
+        let nonc = (v_cur * self.exp_kdt / self.c_bar.max(1e-30)).max(0.0);
+        let v_next = self.c_bar * stream.sample_noncentral_chi_square(self.df, nonc);
+        let cond_var = 0.5 * (1.0 - self.rho * self.rho).max(0.0) * (v_cur + v_next) * dt;
+        let drift_plus_v = if self.use_exact_mgf_drift {
+            let denom = 1.0 - 2.0 * self.a_slope * self.c_bar;
+            let k0_star = 0.5 * self.df * denom.ln() - (self.a_slope * self.c_bar * nonc) / denom;
+            k0_star + self.a_slope * v_next - 0.5 * cond_var
+        } else {
+            (self.rho / self.sigma_v) * (v_next - v_cur - self.kappa * self.theta * dt)
+                + (self.rho * self.kappa / self.sigma_v - 0.5) * 0.5 * (v_cur + v_next) * dt
+        };
+        (v_next, drift_plus_v)
+    }
+}
+
+/// Checked Kalicanin Dimitrov et al. (`arXiv:2601.00815v1`) Double-Heston Almost-Exact
+/// Simulation (`AES`) European option strip pricer using exact noncentral `\chi'^2` CIR
+/// variance transitions and conditional mean/variance-matched log-spot steps.
+#[allow(clippy::too_many_arguments)]
+pub fn try_simulate_double_heston_aes(
+    params: &DoubleHestonParams<f64>,
+    spot: f64,
+    strikes: &[f64],
+    rate: f64,
+    div: f64,
+    expiry: f64,
+    is_call: bool,
+    n_steps: usize,
+    n_paths: usize,
+    seed: u64,
+) -> Result<DoubleHestonAesStripResult, ModelsError> {
+    let check_factor = |f: &HestonParams<f64>| -> bool {
+        [f.v0, f.kappa, f.theta, f.sigma_v, f.rho]
+            .iter()
+            .all(|x| x.is_finite())
+            && f.v0 >= 0.0
+            && f.kappa >= 0.0
+            && f.theta >= 0.0
+            && f.sigma_v >= 0.0
+            && (-1.0..=1.0).contains(&f.rho)
+    };
+    if ![spot, rate, div, expiry].iter().all(|x| x.is_finite())
+        || spot <= 0.0
+        || expiry <= 0.0
+        || !check_factor(&params.factor1)
+        || !check_factor(&params.factor2)
+        || strikes.iter().any(|k| !k.is_finite() || *k <= 0.0)
+        || n_steps == 0
+        || n_paths < 2
+    {
+        return Err(ModelsError::InvalidInput(
+            "valid DoubleHestonParams, positive spot/strikes/expiry, n_steps >= 1, and n_paths >= 2 required",
+        ));
+    }
+
+    let forward = spot * ((rate - div) * expiry).exp();
+    if strikes.is_empty() {
+        return Ok(DoubleHestonAesStripResult {
+            prices: Vec::new(),
+            std_errors: Vec::new(),
+            terminal_spot_mean: forward,
+            forward,
+        });
+    }
+
+    let dt = expiry / n_steps as f64;
+    let f1 = CirAesFactorPrecomp::new(&params.factor1, dt);
+    let f2 = CirAesFactorPrecomp::new(&params.factor2, dt);
+    let omr1 = (1.0 - f1.rho * f1.rho).max(0.0);
+    let omr2 = (1.0 - f2.rho * f2.rho).max(0.0);
+    let log_s0 = spot.ln();
+    let carry_dt = (rate - div) * dt;
+    let df_r = (-rate * expiry).exp();
+
+    // Pair antithetic orthogonal spot innovations on each exact CIR variance trajectory.
+    let n_pairs = n_paths.div_ceil(2);
+    let total_paths = n_pairs * 2;
+    let m_strikes = strikes.len();
+    let mut sum_payoff = vec![0.0_f64; m_strikes];
+    let mut sum_sq_pair = vec![0.0_f64; m_strikes];
+    let mut spot_sum = 0.0_f64;
+
+    for pair_idx in 0..n_pairs {
+        let mut stream = PhiloxStream::new(seed, pair_idx as u64);
+        let mut v1 = f1.v0;
+        let mut v2 = f2.v0;
+        let mut log_s_pos = log_s0;
+        let mut log_s_neg = log_s0;
+
+        for _ in 0..n_steps {
+            let (v1_next, drift1) = f1.step_variance(v1, dt, &mut stream);
+            let (v2_next, drift2) = f2.step_variance(v2, dt, &mut stream);
+            let cond_std = (0.5 * dt * (omr1 * (v1 + v1_next) + omr2 * (v2 + v2_next)))
+                .max(0.0)
+                .sqrt();
+            let z_spot = stream.next_normal();
+            let base = carry_dt + drift1 + drift2;
+            log_s_pos += base + cond_std * z_spot;
+            log_s_neg += base - cond_std * z_spot;
+            v1 = v1_next;
+            v2 = v2_next;
+        }
+
+        let s_pos = log_s_pos.exp();
+        let s_neg = log_s_neg.exp();
+        spot_sum += s_pos + s_neg;
+
+        for (j, &k_strike) in strikes.iter().enumerate() {
+            let p_pos = if is_call {
+                (s_pos - k_strike).max(0.0)
+            } else {
+                (k_strike - s_pos).max(0.0)
+            };
+            let p_neg = if is_call {
+                (s_neg - k_strike).max(0.0)
+            } else {
+                (k_strike - s_neg).max(0.0)
+            };
+            let pair_avg = 0.5 * df_r * (p_pos + p_neg);
+            sum_payoff[j] += pair_avg;
+            sum_sq_pair[j] += pair_avg * pair_avg;
+        }
+    }
+
+    let inv_pairs = 1.0 / n_pairs as f64;
+    let mut prices = Vec::with_capacity(m_strikes);
+    let mut std_errors = Vec::with_capacity(m_strikes);
+    for j in 0..m_strikes {
+        let mean = sum_payoff[j] * inv_pairs;
+        let var_pair = if n_pairs > 1 {
+            ((sum_sq_pair[j] - n_pairs as f64 * mean * mean) / (n_pairs - 1) as f64).max(0.0)
+        } else {
+            0.0
+        };
+        prices.push(mean);
+        std_errors.push((var_pair * inv_pairs).sqrt());
+    }
+
+    Ok(DoubleHestonAesStripResult {
+        prices,
+        std_errors,
+        terminal_spot_mean: spot_sum / total_paths as f64,
+        forward,
+    })
+}
+
+/// Kalicanin Dimitrov et al. (`arXiv:2601.00815v1`) Double-Heston Almost-Exact Simulation
+/// (`AES`) European option strip pricer.
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_double_heston_aes(
+    params: &DoubleHestonParams<f64>,
+    spot: f64,
+    strikes: &[f64],
+    rate: f64,
+    div: f64,
+    expiry: f64,
+    is_call: bool,
+    n_steps: usize,
+    n_paths: usize,
+    seed: u64,
+) -> DoubleHestonAesStripResult {
+    try_simulate_double_heston_aes(
+        params, spot, strikes, rate, div, expiry, is_call, n_steps, n_paths, seed,
+    )
+    .expect("invalid Double-Heston AES inputs; use try_simulate_double_heston_aes")
+}

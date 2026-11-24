@@ -5,8 +5,10 @@ use ql_math::brent_solve;
 use ql_time::Date;
 use thiserror::Error;
 
+pub mod bespoke_copula;
 pub mod cdo;
 pub mod cds_option;
+pub use bespoke_copula::*;
 pub use cdo::*;
 pub use cds_option::*;
 

@@ -1,0 +1,1243 @@
+use ql_ad::{Dual, Dual2, Real, TapeScope};
+use ql_models::*;
+
+/// High-order central finite differences for 2D `(x, y)` gradient `(fx, fy)` (4th-order at
+/// `hx1, hy1`) and 6th-order Hessian `(fxx, fxy, fyy)` (7-point diagonal at `hx2, hy2` and
+/// 3-level Richardson mixed partial at `mix_hx, mix_hy`).
+#[allow(clippy::too_many_arguments)]
+fn central_fd_4th_order_2d<F>(
+    f: F,
+    x: f64,
+    y: f64,
+    hx1: f64,
+    hy1: f64,
+    hx2: f64,
+    hy2: f64,
+    mix_hx: f64,
+    mix_hy: f64,
+) -> ([f64; 2], [[f64; 2]; 2])
+where
+    F: Fn(f64, f64) -> f64,
+{
+    let df_dx = (-f(x + 2.0 * hx1, y) + 8.0 * f(x + hx1, y) - 8.0 * f(x - hx1, y)
+        + f(x - 2.0 * hx1, y))
+        / (12.0 * hx1);
+    let df_dy = (-f(x, y + 2.0 * hy1) + 8.0 * f(x, y + hy1) - 8.0 * f(x, y - hy1)
+        + f(x, y - 2.0 * hy1))
+        / (12.0 * hy1);
+
+    let f00 = f(x, y);
+    let d2_xx = (-9.0 * (f(x - 4.0 * hx2, y) + f(x + 4.0 * hx2, y))
+        + 128.0 * (f(x - 3.0 * hx2, y) + f(x + 3.0 * hx2, y))
+        - 1008.0 * (f(x - 2.0 * hx2, y) + f(x + 2.0 * hx2, y))
+        + 8064.0 * (f(x - hx2, y) + f(x + hx2, y))
+        - 14350.0 * f00)
+        / (5040.0 * hx2 * hx2);
+    let d2_yy = (-9.0 * (f(x, y - 4.0 * hy2) + f(x, y + 4.0 * hy2))
+        + 128.0 * (f(x, y - 3.0 * hy2) + f(x, y + 3.0 * hy2))
+        - 1008.0 * (f(x, y - 2.0 * hy2) + f(x, y + 2.0 * hy2))
+        + 8064.0 * (f(x, y - hy2) + f(x, y + hy2))
+        - 14350.0 * f00)
+        / (5040.0 * hy2 * hy2);
+
+    let mix_at = |hx: f64, hy: f64| -> f64 {
+        (f(x + hx, y + hy) - f(x + hx, y - hy) - f(x - hx, y + hy) + f(x - hx, y - hy))
+            / (4.0 * hx * hy)
+    };
+    let m1 = mix_at(mix_hx, mix_hy);
+    let m2 = mix_at(2.0 * mix_hx, 2.0 * mix_hy);
+    let m4 = mix_at(4.0 * mix_hx, 4.0 * mix_hy);
+    let r1 = (4.0 * m1 - m2) / 3.0;
+    let r2 = (4.0 * m2 - m4) / 3.0;
+    let d2_xy = (16.0 * r1 - r2) / 15.0;
+
+    ([df_dx, df_dy], [[d2_xx, d2_xy], [d2_xy, d2_yy]])
+}
+
+#[test]
+fn unit_forward_cf_martingale_and_bell_even_moments_invariants() {
+    let heston = HestonParams {
+        v0: 0.0625,
+        kappa: 1.8,
+        theta: 0.04,
+        sigma_v: 1.45,
+        rho: -0.82,
+    };
+    let double_heston = DoubleHestonParams {
+        factor1: heston,
+        factor2: HestonParams {
+            v0: 0.0225,
+            kappa: 6.5,
+            theta: 0.03,
+            sigma_v: 1.9,
+            rho: -0.65,
+        },
+    };
+    let bates = BatesParams {
+        heston,
+        lambda: 0.65,
+        mu_j: -0.09,
+        sigma_j: 0.14,
+    };
+
+    for expiry in [0.004, 0.05, 1.25] {
+        for (p0, pm_i) in [
+            (
+                heston.char_func_unit_forward(Complex::zero(), expiry),
+                heston.char_func_unit_forward(Complex::new(0.0, -1.0), expiry),
+            ),
+            (
+                double_heston.char_func_unit_forward(Complex::zero(), expiry),
+                double_heston.char_func_unit_forward(Complex::new(0.0, -1.0), expiry),
+            ),
+            (
+                bates.char_func_unit_forward(Complex::zero(), expiry),
+                bates.char_func_unit_forward(Complex::new(0.0, -1.0), expiry),
+            ),
+        ] {
+            assert!((p0.re - 1.0).abs() < 1e-14 && p0.im.abs() < 1e-14);
+            assert!((pm_i.re - 1.0).abs() < 1e-13 && pm_i.im.abs() < 1e-13);
+        }
+    }
+
+    // Zero vol-of-vol limit collapses to exact Gaussian moments (3*v^2, 15*v^3, 105*v^4).
+    let bs_heston = HestonParams {
+        v0: 0.04,
+        kappa: 0.0,
+        theta: 0.04,
+        sigma_v: 0.0,
+        rho: -0.7,
+    };
+    let t = 0.75;
+    let var = 0.04 * t;
+    let [m4, m6, m8] = bs_heston.central_even_moments(t);
+    assert!((m4 - 3.0 * var * var).abs() < 1e-15);
+    assert!((m6 - 15.0 * var.powi(3)).abs() < 1e-15);
+    assert!((m8 - 105.0 * var.powi(4)).abs() < 1e-15);
+
+    // Cross-check Bates central even moments against Fourier density integration
+    // and cross-check Heston cumulants against ql_vol's independent Riccati cumulant solver.
+    let h_cums = heston.log_return_cumulants_8(0.25);
+    let ref_cums = ql_vol::normal_sabr::try_heston_log_return_cumulants(
+        heston.v0,
+        heston.kappa,
+        heston.theta,
+        heston.sigma_v,
+        heston.rho,
+        0.25,
+    )
+    .unwrap();
+    for idx in 0..4 {
+        assert!(
+            (h_cums[idx] - ref_cums[idx]).abs() < 1e-14,
+            "cumulant[{}]: {} vs {}",
+            idx + 1,
+            h_cums[idx],
+            ref_cums[idx]
+        );
+    }
+
+    let mild_bates = BatesParams {
+        heston: HestonParams {
+            v0: 0.04,
+            kappa: 2.0,
+            theta: 0.04,
+            sigma_v: 0.35,
+            rho: -0.65,
+        },
+        lambda: 0.65,
+        mu_j: -0.04,
+        sigma_j: 0.06,
+    };
+    let tau = 0.25;
+    let c = mild_bates.log_return_cumulants_8(tau);
+    let mu1 = c[0];
+    let [b_m4, b_m6, b_m8] = mild_bates.central_even_moments(tau);
+    let l = 2.4;
+    let n_grid = 2048usize;
+    let dy = 2.0 * l / n_grid as f64;
+    let mut num_m4 = 0.0;
+    let mut num_m6 = 0.0;
+    let mut num_m8 = 0.0;
+    let n_cos = 1024usize;
+    let a = mu1 - l;
+    let width = 2.0 * l;
+    let mut ak = Vec::with_capacity(n_cos);
+    for k in 0..n_cos {
+        let eta = k as f64 * std::f64::consts::PI / width;
+        let phi = mild_bates.char_func_unit_forward(Complex::new(eta, 0.0), tau);
+        let phase = Complex::new((-eta * a).cos(), (-eta * a).sin());
+        ak.push((phi * phase).re * (2.0 / width) * if k == 0 { 0.5 } else { 1.0 });
+    }
+    for j in 0..n_grid {
+        let y = a + (j as f64 + 0.5) * dy;
+        let mut fy = 0.0;
+        for (k, &coeff) in ak.iter().enumerate() {
+            fy += coeff * (k as f64 * std::f64::consts::PI * (y - a) / width).cos();
+        }
+        let yc = y - mu1;
+        let yc2 = yc * yc;
+        let yc4 = yc2 * yc2;
+        num_m4 += fy * yc4 * dy;
+        num_m6 += fy * yc4 * yc2 * dy;
+        num_m8 += fy * yc4 * yc4 * dy;
+    }
+    assert!(
+        (b_m4 - num_m4).abs() < 1e-9 * b_m4,
+        "m4: {b_m4} vs {num_m4}"
+    );
+    assert!(
+        (b_m6 - num_m6).abs() < 1e-8 * b_m6,
+        "m6: {b_m6} vs {num_m6} (c={c:?})"
+    );
+    assert!(
+        (b_m8 - num_m8).abs() < 1e-7 * b_m8,
+        "m8: {b_m8} vs {num_m8}"
+    );
+}
+
+#[test]
+fn extreme_short_maturity_high_sigma_v_contour_and_certified_cos_parity() {
+    let spot = 100.0;
+    let rate = 0.035;
+    let div = 0.012;
+    // Extreme short maturity (~2 trading days) and severe Feller-violating high vol-of-vol.
+    let expiry = 0.008;
+    let strikes = [92.0, 96.0, 99.0, 100.0, 101.0, 104.0, 108.0];
+
+    let heston = HestonParams {
+        v0: 0.09,
+        kappa: 1.5,
+        theta: 0.09,
+        sigma_v: 2.1,
+        rho: -0.88,
+    };
+    let double_heston = DoubleHestonParams {
+        factor1: HestonParams {
+            v0: 0.05,
+            kappa: 8.0,
+            theta: 0.04,
+            sigma_v: 2.2,
+            rho: -0.85,
+        },
+        factor2: HestonParams {
+            v0: 0.04,
+            kappa: 1.2,
+            theta: 0.05,
+            sigma_v: 1.4,
+            rho: -0.60,
+        },
+    };
+    let bates = BatesParams {
+        heston,
+        lambda: 0.8,
+        mu_j: -0.06,
+        sigma_j: 0.10,
+    };
+
+    let contour_cfg = OptimalContourConfig::default();
+    let cos_cfg = CertifiedCosConfig {
+        eps_trunc: 5e-8,
+        eps_series: 5e-8,
+        moment_order: 8,
+        smoothness_order_s: 12,
+        max_terms: 8192,
+    };
+    let cert_eps = cos_cfg.eps_trunc + cos_cfg.eps_series;
+
+    for is_call in [true, false] {
+        // 1. Heston
+        let c_h = price_optimal_contour_strip(
+            &heston,
+            spot,
+            &strikes,
+            rate,
+            div,
+            expiry,
+            is_call,
+            &contour_cfg,
+        );
+        let (cos_h, diag_h) = try_certified_cos_price_strip(
+            &heston, spot, &strikes, rate, div, expiry, is_call, &cos_cfg,
+        )
+        .expect("certified COS Heston should succeed");
+        assert!(diag_h.certified_trunc_error + diag_h.certified_series_error <= cert_eps * 1.001);
+        for (j, &k) in strikes.iter().enumerate() {
+            let diff = (c_h[j] - cos_h[j]).abs();
+            assert!(
+                diff <= cert_eps,
+                "Heston is_call={is_call} K={k}: contour={} cos={} diff={diff:.3e}",
+                c_h[j],
+                cos_h[j]
+            );
+        }
+
+        // 2. Double Heston
+        let c_dh = price_optimal_contour_strip(
+            &double_heston,
+            spot,
+            &strikes,
+            rate,
+            div,
+            expiry,
+            is_call,
+            &contour_cfg,
+        );
+        let (cos_dh, diag_dh) = try_certified_cos_price_strip(
+            &double_heston,
+            spot,
+            &strikes,
+            rate,
+            div,
+            expiry,
+            is_call,
+            &cos_cfg,
+        )
+        .expect("certified COS Double-Heston should succeed");
+        assert!(diag_dh.certified_trunc_error + diag_dh.certified_series_error <= cert_eps * 1.001);
+        for (j, &k) in strikes.iter().enumerate() {
+            let diff = (c_dh[j] - cos_dh[j]).abs();
+            assert!(
+                diff <= cert_eps,
+                "DoubleHeston is_call={is_call} K={k}: contour={} cos={} diff={diff:.3e}",
+                c_dh[j],
+                cos_dh[j]
+            );
+        }
+
+        // 3. Bates
+        let c_b = price_optimal_contour_strip(
+            &bates,
+            spot,
+            &strikes,
+            rate,
+            div,
+            expiry,
+            is_call,
+            &contour_cfg,
+        );
+        let (cos_b, _) = try_certified_cos_price_strip(
+            &bates, spot, &strikes, rate, div, expiry, is_call, &cos_cfg,
+        )
+        .expect("certified COS Bates should succeed");
+        for (j, &k) in strikes.iter().enumerate() {
+            let diff = (c_b[j] - cos_b[j]).abs();
+            assert!(
+                diff <= cert_eps,
+                "Bates is_call={is_call} K={k}: contour={} cos={} diff={diff:.3e}",
+                c_b[j],
+                cos_b[j]
+            );
+        }
+    }
+
+    // Also test one-sided angled contour (`k_min > 0` and `k_max < 0`) and near-boundary `|z - a| < 1e-8`.
+    let otm_calls = [102.0, 105.0, 109.0];
+    let angled = price_optimal_contour_strip(
+        &heston,
+        spot,
+        &otm_calls,
+        rate,
+        div,
+        expiry,
+        true,
+        &contour_cfg,
+    );
+    let flat_contour = price_optimal_contour_strip(
+        &heston,
+        spot,
+        &otm_calls,
+        rate,
+        div,
+        expiry,
+        true,
+        &OptimalContourConfig {
+            tan_gamma_override: Some(0.0),
+            ..contour_cfg
+        },
+    );
+    for (&a_p, &f_p) in angled.iter().zip(flat_contour.iter()) {
+        assert!((a_p - f_p).abs() < 1e-12);
+    }
+
+    let (_, diag_ref) =
+        try_certified_cos_price_strip(&heston, spot, &[100.0], rate, div, expiry, false, &cos_cfg)
+            .unwrap();
+    let fwd = spot * ((rate - div) * expiry).exp();
+    let k_near_a = fwd * (diag_ref.a + 1e-9).exp();
+    let (near_put, _) = try_certified_cos_price_strip(
+        &heston,
+        spot,
+        &[k_near_a],
+        rate,
+        div,
+        expiry,
+        false,
+        &cos_cfg,
+    )
+    .unwrap();
+    assert!(near_put[0].is_finite() && near_put[0].abs() < 1e-10);
+
+    // Exceeding `max_terms` must return `Err(ModelsError::CertifiedBoundExceeded { .. })`.
+    let tight_cap = CertifiedCosConfig {
+        max_terms: 8,
+        ..cos_cfg
+    };
+    let err =
+        try_certified_cos_price_strip(&heston, spot, &strikes, rate, div, expiry, true, &tight_cap)
+            .unwrap_err();
+    assert!(matches!(err, ModelsError::CertifiedBoundExceeded { .. }));
+    assert!(!err.to_string().is_empty());
+}
+
+#[test]
+fn double_heston_aes_mc_matches_optimal_contour_strip_within_standard_error() {
+    // Factor 1 violates Feller (df = 4*1.5*0.03 / 0.8^2 = 0.28125 <= 1 -> Poisson-Gamma branch);
+    // Factor 2 satisfies df > 1 (df = 4*3.0*0.04 / 0.35^2 = 3.918 > 1 -> Normal-Gamma branch).
+    let params = DoubleHestonParams {
+        factor1: HestonParams {
+            v0: 0.035,
+            kappa: 1.5,
+            theta: 0.03,
+            sigma_v: 0.80,
+            rho: -0.75,
+        },
+        factor2: HestonParams {
+            v0: 0.025,
+            kappa: 3.0,
+            theta: 0.04,
+            sigma_v: 0.35,
+            rho: -0.45,
+        },
+    };
+    let spot = 100.0;
+    let rate = 0.03;
+    let div = 0.01;
+    let expiry = 0.5;
+    let strikes = [85.0, 95.0, 100.0, 105.0, 115.0];
+
+    let exact_calls = price_optimal_contour_strip(
+        &params,
+        spot,
+        &strikes,
+        rate,
+        div,
+        expiry,
+        true,
+        &OptimalContourConfig::default(),
+    );
+    let aes = simulate_double_heston_aes(
+        &params, spot, &strikes, rate, div, expiry, true, 24, 24_000, 2026_1124,
+    );
+
+    assert!(
+        (aes.terminal_spot_mean - aes.forward).abs() < 0.35,
+        "terminal_spot_mean={} vs forward={}",
+        aes.terminal_spot_mean,
+        aes.forward
+    );
+    for (j, &k) in strikes.iter().enumerate() {
+        let diff = (aes.prices[j] - exact_calls[j]).abs();
+        let bound = (3.5 * aes.std_errors[j]).max(0.04);
+        assert!(
+            diff <= bound,
+            "AES K={k}: mc={} exact={} se={} diff={diff}",
+            aes.prices[j],
+            exact_calls[j],
+            aes.std_errors[j]
+        );
+    }
+}
+
+#[test]
+fn dual2_and_tape_greeks_delta_gamma_vega_vanna_volga_match_central_fd_below_1e_9() {
+    let spot0 = 100.0;
+    let vol0 = 0.22; // v0 = vol0^2 so d/d(vol0) gives exact Vega, Vanna, Volga!
+    let rate = 0.025;
+    let div = 0.01;
+    let expiry = 0.4;
+    let strikes = [92.0, 100.0, 108.0];
+    let contour_cfg = OptimalContourConfig::default();
+    let cos_cfg = CertifiedCosConfig::default();
+
+    // Pure `f64` Kahan-compensated fixed-window (`[-4.5, 4.5]`, `N = 1536`) forward-centered COS
+    // oracle: drives both tail (`< 1e-18`) and series (`< 1e-21`) errors below machine epsilon
+    // while preserving 1-ULP (`~4e-16`) summation accuracy for 2nd-order central FD (`< 1e-9`).
+    let eval_heston_oracle = |s: f64, sig0: f64, idx: usize| -> f64 {
+        let p = HestonParams {
+            v0: sig0 * sig0,
+            kappa: 2.1,
+            theta: 0.045,
+            sigma_v: 0.65,
+            rho: -0.72,
+        };
+        let a = -4.5_f64;
+        let b = 4.5_f64;
+        let width = b - a;
+        let n_terms = 1536usize;
+        let fwd = s * ((rate - div) * expiry).exp();
+        let df = (-rate * expiry).exp();
+        let strike = strikes[idx];
+        let z = (strike / fwd).ln();
+        let d = z - a;
+        let e_a = a.exp();
+        let e_z = z.exp();
+        let mut sum = 0.0_f64;
+        let mut comp = 0.0_f64;
+        for k in 0..n_terms {
+            let eta = k as f64 * std::f64::consts::PI / width;
+            let phi = p.char_func_unit_forward(Complex::new(eta, 0.0), expiry);
+            let phase = Complex::new((-eta * a).cos(), (-eta * a).sin());
+            let ak = (phi * phase).re * (2.0 / width) * if k == 0 { 0.5 } else { 1.0 };
+            let vk = if k == 0 {
+                e_z * d - (e_z - e_a)
+            } else {
+                let theta = eta * d;
+                let psi = theta.sin() / eta;
+                let chi = (e_z * (theta.cos() + eta * theta.sin()) - e_a) / (1.0 + eta * eta);
+                e_z * psi - chi
+            };
+            let y_term = (ak * vk) - comp;
+            let t_sum = sum + y_term;
+            comp = (t_sum - sum) - y_term;
+            sum = t_sum;
+        }
+        let put = df * fwd * sum;
+        put + df * (fwd - strike)
+    };
+
+    type D2 = Dual2<2>;
+    let s_d2 = D2::variable(spot0, 0);
+    let vol_d2 = D2::variable(vol0, 1);
+    let p_d2 = HestonParams {
+        v0: vol_d2 * vol_d2,
+        kappa: D2::from_value(2.1),
+        theta: D2::from_value(0.045),
+        sigma_v: D2::from_value(0.65),
+        rho: D2::from_value(-0.72),
+    };
+    let strikes_d2 = strikes.map(D2::from_value);
+    let prices_contour_d2 = price_optimal_contour_strip(
+        &p_d2,
+        s_d2,
+        &strikes_d2,
+        D2::from_value(rate),
+        D2::from_value(div),
+        D2::from_value(expiry),
+        true,
+        &contour_cfg,
+    );
+    let (prices_cos_d2, _) = try_certified_cos_price_strip(
+        &p_d2,
+        s_d2,
+        &strikes_d2,
+        D2::from_value(rate),
+        D2::from_value(div),
+        D2::from_value(expiry),
+        true,
+        &cos_cfg,
+    )
+    .unwrap();
+
+    // Verify reverse-mode `TapeVar` Hessian matches `Dual2` identically.
+    let guard = TapeScope::guard_with_hessian();
+    let (s_tv, vol_tv) = TapeScope::with_active(|t| (t.input(spot0), t.input(vol0)));
+    let p_tv = HestonParams {
+        v0: vol_tv * vol_tv,
+        kappa: ql_ad::TapeVar::from_f64(2.1),
+        theta: ql_ad::TapeVar::from_f64(0.045),
+        sigma_v: ql_ad::TapeVar::from_f64(0.65),
+        rho: ql_ad::TapeVar::from_f64(-0.72),
+    };
+    let strikes_tv = strikes.map(ql_ad::TapeVar::from_f64);
+    let prices_tv = price_optimal_contour_strip(
+        &p_tv,
+        s_tv,
+        &strikes_tv,
+        ql_ad::TapeVar::from_f64(rate),
+        ql_ad::TapeVar::from_f64(div),
+        ql_ad::TapeVar::from_f64(expiry),
+        true,
+        &contour_cfg,
+    );
+    let tape = guard.stop().unwrap();
+
+    for idx in 0..strikes.len() {
+        let (grad_fd, hess_fd) = central_fd_4th_order_2d(
+            |s, v| eval_heston_oracle(s, v, idx),
+            spot0,
+            vol0,
+            1e-2,
+            3e-4,
+            1e-1,
+            5e-3,
+            3e-2,
+            6e-4,
+        );
+        let c_jet = prices_contour_d2[idx];
+        let cos_jet = prices_cos_d2[idx];
+
+        // Delta, Vega
+        assert!(
+            (c_jet.d1[0] - grad_fd[0]).abs() < 1e-10,
+            "Delta idx={idx}: ad={} fd={}",
+            c_jet.d1[0],
+            grad_fd[0]
+        );
+        assert!(
+            (c_jet.d1[1] - grad_fd[1]).abs() < 1e-9,
+            "Vega idx={idx}: ad={} fd={}",
+            c_jet.d1[1],
+            grad_fd[1]
+        );
+        // Gamma, Vanna, Volga
+        assert!(
+            (c_jet.d2[0][0] - hess_fd[0][0]).abs() < 1e-10,
+            "Gamma idx={idx}: ad={} fd={}",
+            c_jet.d2[0][0],
+            hess_fd[0][0]
+        );
+        assert!(
+            (c_jet.d2[0][1] - hess_fd[0][1]).abs() < 1e-9,
+            "Vanna idx={idx}: ad={} fd={}",
+            c_jet.d2[0][1],
+            hess_fd[0][1]
+        );
+        let (val_t, grad_t, hess_t) = tape.value_grad_and_hessian(&prices_tv[idx], &[s_tv, vol_tv]);
+        assert!(
+            (c_jet.d2[1][1] - hess_fd[1][1]).abs() < 1e-9,
+            "Volga idx={idx}: c_ad={} cos_ad={} tape={} fd={}",
+            c_jet.d2[1][1],
+            cos_jet.d2[1][1],
+            hess_t[1][1],
+            hess_fd[1][1]
+        );
+
+        // Certified COS Dual2 Greeks agree with optimal contour Dual2 Greeks as well.
+        assert!((cos_jet.d1[0] - grad_fd[0]).abs() < 1e-9);
+        assert!((cos_jet.d1[1] - grad_fd[1]).abs() < 1e-9);
+        assert!((cos_jet.d2[0][0] - hess_fd[0][0]).abs() < 1e-9);
+        assert!((cos_jet.d2[0][1] - hess_fd[0][1]).abs() < 1e-9);
+        assert!((cos_jet.d2[1][1] - hess_fd[1][1]).abs() < 1e-9);
+
+        assert!((val_t - c_jet.val).abs() < 1e-13);
+        assert!((grad_t[0] - c_jet.d1[0]).abs() < 1e-12);
+        assert!((grad_t[1] - c_jet.d1[1]).abs() < 1e-12);
+        assert!((hess_t[0][1] - c_jet.d2[0][1]).abs() < 1e-11);
+        assert!((hess_t[1][1] - c_jet.d2[1][1]).abs() < 1e-11);
+    }
+
+    // Also verify Bates Dual2 vol-of-vol & jump-vol Greeks vs central FD (< 1e-9).
+    let sig_v0 = 0.55;
+    let sig_j0 = 0.12;
+    let eval_bates = |sv: f64, sj: f64| -> f64 {
+        let b = BatesParams {
+            heston: HestonParams {
+                v0: 0.04,
+                kappa: 1.9,
+                theta: 0.04,
+                sigma_v: sv,
+                rho: -0.68,
+            },
+            lambda: 0.5,
+            mu_j: -0.05,
+            sigma_j: sj,
+        };
+        price_optimal_contour_strip(&b, spot0, &[100.0], rate, div, expiry, true, &contour_cfg)[0]
+    };
+    let b_d2 = BatesParams {
+        heston: HestonParams {
+            v0: D2::from_value(0.04),
+            kappa: D2::from_value(1.9),
+            theta: D2::from_value(0.04),
+            sigma_v: D2::variable(sig_v0, 0),
+            rho: D2::from_value(-0.68),
+        },
+        lambda: D2::from_value(0.5),
+        mu_j: D2::from_value(-0.05),
+        sigma_j: D2::variable(sig_j0, 1),
+    };
+    let b_jet = price_optimal_contour_strip(
+        &b_d2,
+        D2::from_value(spot0),
+        &[D2::from_value(100.0)],
+        D2::from_value(rate),
+        D2::from_value(div),
+        D2::from_value(expiry),
+        true,
+        &contour_cfg,
+    )[0];
+    let (b_grad, b_hess) = central_fd_4th_order_2d(
+        eval_bates, sig_v0, sig_j0, 3e-4, 3e-4, 4e-3, 4e-3, 1e-3, 1e-3,
+    );
+    assert!((b_jet.d1[0] - b_grad[0]).abs() < 1e-10);
+    assert!((b_jet.d1[1] - b_grad[1]).abs() < 1e-10);
+    assert!((b_jet.d2[0][0] - b_hess[0][0]).abs() < 1e-9);
+    assert!((b_jet.d2[0][1] - b_hess[0][1]).abs() < 1e-9);
+    assert!((b_jet.d2[1][1] - b_hess[1][1]).abs() < 1e-9);
+}
+
+#[test]
+fn pdv_4f_martingale_jensen_concavity_ode_closure_and_hessian_continuity_across_r1_zero() {
+    let params = FourFactorPdvParams {
+        beta0: 0.04,
+        beta1: -0.11,
+        beta2: 0.55,
+        beta12: 0.18,
+        lambda10: 48.0,
+        lambda11: 9.0,
+        theta1: 0.35,
+        lambda20: 32.0,
+        lambda21: 4.5,
+        theta2: 0.45,
+    };
+
+    // Constant squared-return history initializes R_{2,0} == R_{2,1} == r^2 / dt identically.
+    let dt = 1.0 / 252.0;
+    let daily_ret = (0.04_f64 * dt).sqrt();
+    let hist = [
+        daily_ret, -daily_ret, daily_ret, -daily_ret, daily_ret, -daily_ret,
+    ];
+    let st_init = init_pdv_state_from_returns(&params, &hist, dt);
+    assert!((st_init.r20 - 0.04).abs() < 1e-14);
+    assert!((st_init.r21 - 0.04).abs() < 1e-14);
+
+    let cfg = PdvPricingConfig {
+        n_steps: 24,
+        vix_steps: 6,
+        n_paths: 2048,
+        mollifier_delta: 0.02,
+        ..PdvPricingConfig::default()
+    };
+    let report = price_pdv_spx_vix_joint(
+        &params,
+        &st_init,
+        100.0,
+        0.04,
+        0.015,
+        0.25,
+        &[(95.0, false), (100.0, true), (105.0, true)],
+        &[(0.18, true), (0.22, true)],
+        &cfg,
+    );
+
+    // 1. Martingale conservation (both controlled and raw MC forward).
+    assert!((report.spx_controlled_spot_mean - report.spx_forward).abs() < 1e-12);
+    assert!(
+        (report.spx_raw_spot_mean - report.spx_forward).abs() / report.spx_forward < 0.01,
+        "raw={} vs fwd={}",
+        report.spx_raw_spot_mean,
+        report.spx_forward
+    );
+
+    // 2. Strict Jensen concavity: E[VIX_T] < sqrt(E[VIX_T^2]) under stochastic volatility.
+    assert!(
+        report.vix_future < report.vix_variance_swap_strike - 1e-4,
+        "Jensen concavity violated: vix_future={} var_swap={}",
+        report.vix_future,
+        report.vix_variance_swap_strike
+    );
+
+    // 3. Exact linear-ODE analytical closure when beta12 == 0: changing `vix_steps` does not
+    // perturb VIX prices at all when `beta12 == 0` because `delta_Y == 0` identically.
+    let mut p_zero_b12 = params;
+    p_zero_b12.beta12 = 0.0;
+    let rep_a = price_pdv_spx_vix_joint(
+        &p_zero_b12,
+        &st_init,
+        100.0,
+        0.04,
+        0.015,
+        0.25,
+        &[(100.0, true)],
+        &[(0.20, true)],
+        &PdvPricingConfig {
+            vix_steps: 2,
+            ..cfg
+        },
+    );
+    let rep_b = price_pdv_spx_vix_joint(
+        &p_zero_b12,
+        &st_init,
+        100.0,
+        0.04,
+        0.015,
+        0.25,
+        &[(100.0, true)],
+        &[(0.20, true)],
+        &PdvPricingConfig {
+            vix_steps: 12,
+            ..cfg
+        },
+    );
+    assert!((rep_a.vix_future - rep_b.vix_future).abs() < 1e-15);
+    assert!((rep_a.vix_prices[0] - rep_b.vix_prices[0]).abs() < 1e-15);
+
+    // 4. Dual2 Hessian continuity across R_1 = 0 (where unmollified (R_1)_+^2 jumps in 2nd deriv!).
+    type D2 = Dual2<2>;
+    let eval_at_r1 = |r1_shift: f64| -> PdvJointSpxVixReport<D2> {
+        let p_d2 = FourFactorPdvParams {
+            beta0: D2::from_value(params.beta0),
+            beta1: D2::from_value(params.beta1),
+            beta2: D2::from_value(params.beta2),
+            beta12: D2::variable(params.beta12, 1),
+            lambda10: D2::from_value(params.lambda10),
+            lambda11: D2::from_value(params.lambda11),
+            theta1: D2::from_value(params.theta1),
+            lambda20: D2::from_value(params.lambda20),
+            lambda21: D2::from_value(params.lambda21),
+            theta2: D2::from_value(params.theta2),
+        };
+        let r_var = D2::variable(r1_shift, 0);
+        let st_d2 = FourFactorPdvState {
+            r10: r_var,
+            r11: r_var,
+            r20: D2::from_value(0.04),
+            r21: D2::from_value(0.04),
+        };
+        price_pdv_spx_vix_joint(
+            &p_d2,
+            &st_d2,
+            D2::from_value(100.0),
+            D2::from_value(0.04),
+            D2::from_value(0.015),
+            D2::from_value(0.15),
+            &[(D2::from_value(100.0), true)],
+            &[(D2::from_value(0.20), true)],
+            &PdvPricingConfig {
+                n_steps: 12,
+                vix_steps: 4,
+                n_paths: 256,
+                mollifier_delta: 0.05,
+                payoff_eps: 2.5e-2,
+                l2_ridge: 1e-2,
+                ..cfg
+            },
+        )
+    };
+
+    let left = eval_at_r1(-1e-6);
+    let zero = eval_at_r1(0.0);
+    let right = eval_at_r1(1e-6);
+
+    for (l_jet, z_jet, r_jet) in [
+        (
+            left.instantaneous_vol_t0,
+            zero.instantaneous_vol_t0,
+            right.instantaneous_vol_t0,
+        ),
+        (left.spx_prices[0], zero.spx_prices[0], right.spx_prices[0]),
+        (left.vix_future, zero.vix_future, right.vix_future),
+        (left.vix_prices[0], zero.vix_prices[0], right.vix_prices[0]),
+    ] {
+        assert!(z_jet.all_lanes_finite());
+        for a in 0..2 {
+            for b in 0..2 {
+                let scale = z_jet.d2[a][b].abs().max(1.0);
+                assert!((l_jet.d2[a][b] - z_jet.d2[a][b]).abs() < 1e-3 * scale);
+                assert!((r_jet.d2[a][b] - z_jet.d2[a][b]).abs() < 1e-3 * scale);
+            }
+        }
+    }
+
+    // Also verify Dual2 at R_1 = 0 matches central FD.
+    let eval_f64 = |r1_s: f64, b12: f64| -> f64 {
+        let mut p = params;
+        p.beta12 = b12;
+        let st = FourFactorPdvState {
+            r10: r1_s,
+            r11: r1_s,
+            r20: 0.04,
+            r21: 0.04,
+        };
+        price_pdv_spx_vix_joint(
+            &p,
+            &st,
+            100.0,
+            0.04,
+            0.015,
+            0.15,
+            &[(100.0, true)],
+            &[(0.20, true)],
+            &PdvPricingConfig {
+                n_steps: 12,
+                vix_steps: 4,
+                n_paths: 256,
+                mollifier_delta: 0.05,
+                payoff_eps: 2.5e-2,
+                l2_ridge: 1e-2,
+                ..cfg
+            },
+        )
+        .vix_prices[0]
+    };
+    let (g_fd, h_fd) = central_fd_4th_order_2d(
+        eval_f64,
+        0.0,
+        params.beta12,
+        1e-5,
+        1e-5,
+        5e-4,
+        5e-4,
+        1.5e-4,
+        3.5e-5,
+    );
+    assert!(
+        (zero.vix_prices[0].d1[0] - g_fd[0]).abs() < 1e-9,
+        "d1[0]: ad={} fd={}",
+        zero.vix_prices[0].d1[0],
+        g_fd[0]
+    );
+    assert!(
+        (zero.vix_prices[0].d1[1] - g_fd[1]).abs() < 1e-9,
+        "d1[1]: ad={} fd={}",
+        zero.vix_prices[0].d1[1],
+        g_fd[1]
+    );
+    assert!(
+        (zero.vix_prices[0].d2[0][0] - h_fd[0][0]).abs() < 1e-8,
+        "d2[0][0]: ad={} fd={}",
+        zero.vix_prices[0].d2[0][0],
+        h_fd[0][0]
+    );
+    assert!(
+        (zero.vix_prices[0].d2[0][1] - h_fd[0][1]).abs() < 1e-8,
+        "d2[0][1]: ad={} fd={}",
+        zero.vix_prices[0].d2[0][1],
+        h_fd[0][1]
+    );
+}
+
+#[test]
+fn pdv_4f_joint_spx_vix_calibration_and_ift_sensitivity_match_bumped_fd() {
+    let true_params = FourFactorPdvParams {
+        beta0: 0.045,
+        beta1: -0.09,
+        beta2: 0.52,
+        beta12: 0.16,
+        lambda10: 42.0,
+        lambda11: 8.5,
+        theta1: 0.38,
+        lambda20: 28.0,
+        lambda21: 4.0,
+        theta2: 0.42,
+    };
+    let st0 = FourFactorPdvState {
+        r10: 0.02,
+        r11: -0.01,
+        r20: 0.038,
+        r21: 0.042,
+    };
+    let spot = 100.0;
+    let rate = 0.03;
+    let div = 0.01;
+    let pricing = PdvPricingConfig {
+        n_steps: 12,
+        vix_steps: 4,
+        n_paths: 256,
+        mollifier_delta: 0.03,
+        payoff_eps: 5e-4,
+        ..PdvPricingConfig::default()
+    };
+
+    let rep_t1 = price_pdv_spx_vix_joint(
+        &true_params,
+        &st0,
+        spot,
+        rate,
+        div,
+        0.15,
+        &[(94.0, false), (100.0, true), (106.0, true)],
+        &[(0.18, true), (0.22, true)],
+        &pricing,
+    );
+    let rep_t2 = price_pdv_spx_vix_joint(
+        &true_params,
+        &st0,
+        spot,
+        rate,
+        div,
+        0.35,
+        &[(95.0, false), (105.0, true)],
+        &[(0.20, true)],
+        &pricing,
+    );
+
+    let base_quotes = vec![
+        PdvJointMarketQuote {
+            kind: PdvJointQuoteKind::SpxOption {
+                strike: 94.0,
+                is_call: false,
+            },
+            expiry: 0.15,
+            market_price: rep_t1.spx_prices[0],
+            weight: 1.0,
+        },
+        PdvJointMarketQuote {
+            kind: PdvJointQuoteKind::SpxOption {
+                strike: 100.0,
+                is_call: true,
+            },
+            expiry: 0.15,
+            market_price: rep_t1.spx_prices[1],
+            weight: 1.0,
+        },
+        PdvJointMarketQuote {
+            kind: PdvJointQuoteKind::SpxOption {
+                strike: 106.0,
+                is_call: true,
+            },
+            expiry: 0.15,
+            market_price: rep_t1.spx_prices[2],
+            weight: 1.0,
+        },
+        PdvJointMarketQuote {
+            kind: PdvJointQuoteKind::VixFuture,
+            expiry: 0.15,
+            market_price: rep_t1.vix_future,
+            weight: 10.0,
+        },
+        PdvJointMarketQuote {
+            kind: PdvJointQuoteKind::VixOption {
+                strike: 0.18,
+                is_call: true,
+            },
+            expiry: 0.15,
+            market_price: rep_t1.vix_prices[0],
+            weight: 10.0,
+        },
+        PdvJointMarketQuote {
+            kind: PdvJointQuoteKind::VixOption {
+                strike: 0.22,
+                is_call: true,
+            },
+            expiry: 0.15,
+            market_price: rep_t1.vix_prices[1],
+            weight: 10.0,
+        },
+        PdvJointMarketQuote {
+            kind: PdvJointQuoteKind::SpxOption {
+                strike: 95.0,
+                is_call: false,
+            },
+            expiry: 0.35,
+            market_price: rep_t2.spx_prices[0],
+            weight: 1.0,
+        },
+        PdvJointMarketQuote {
+            kind: PdvJointQuoteKind::SpxOption {
+                strike: 105.0,
+                is_call: true,
+            },
+            expiry: 0.35,
+            market_price: rep_t2.spx_prices[1],
+            weight: 1.0,
+        },
+        PdvJointMarketQuote {
+            kind: PdvJointQuoteKind::VixFuture,
+            expiry: 0.35,
+            market_price: rep_t2.vix_future,
+            weight: 10.0,
+        },
+        PdvJointMarketQuote {
+            kind: PdvJointQuoteKind::VixOption {
+                strike: 0.20,
+                is_call: true,
+            },
+            expiry: 0.35,
+            market_price: rep_t2.vix_prices[0],
+            weight: 10.0,
+        },
+    ];
+
+    // Calibrate the 4 volatility-map parameters `(beta0, beta1, beta2, beta12)` from a displaced guess.
+    let mut guess = true_params;
+    guess.beta0 = 0.032;
+    guess.beta1 = -0.06;
+    guess.beta2 = 0.44;
+    guess.beta12 = 0.10;
+
+    let cal_cfg = PdvCalibrationConfig {
+        pricing,
+        active_params: [
+            true, true, true, true, false, false, false, false, false, false,
+        ],
+        tol: 1e-12,
+        max_iter: 80,
+    };
+
+    let cal = calibrate_pdv_spx_vix_ift(spot, rate, div, guess, st0, &base_quotes, &cal_cfg)
+        .expect("joint SPX/VIX 4FPDV calibration should converge");
+    assert!(cal.rmse < 1e-9, "rmse={}", cal.rmse);
+    assert!((cal.params.beta0 - true_params.beta0).abs() < 1e-7);
+    assert!((cal.params.beta1 - true_params.beta1).abs() < 1e-7);
+    assert!((cal.params.beta2 - true_params.beta2).abs() < 1e-7);
+    assert!((cal.params.beta12 - true_params.beta12).abs() < 1e-7);
+
+    // Verify `IftSystemSensitivity::jvp` against bumped re-calibration central FD!
+    let mut dq = vec![0.0; base_quotes.len()];
+    dq[1] = 1.0; // SPX ATM call quote
+    dq[3] = 0.02; // VIX future quote
+    dq[5] = 0.01; // VIX upside call quote
+    let ift_tangent = cal.sensitivity.jvp(&dq);
+
+    let eps = 1e-5;
+    let mut q_plus = base_quotes.clone();
+    let mut q_minus = base_quotes.clone();
+    for ((qp, qm), &d) in q_plus.iter_mut().zip(q_minus.iter_mut()).zip(dq.iter()) {
+        qp.market_price += eps * d;
+        qm.market_price -= eps * d;
+    }
+    let cal_plus =
+        calibrate_pdv_spx_vix_ift(spot, rate, div, cal.params, st0, &q_plus, &cal_cfg).unwrap();
+    let cal_minus =
+        calibrate_pdv_spx_vix_ift(spot, rate, div, cal.params, st0, &q_minus, &cal_cfg).unwrap();
+
+    let fd_tangent = [
+        (cal_plus.params.beta0 - cal_minus.params.beta0) / (2.0 * eps),
+        (cal_plus.params.beta1 - cal_minus.params.beta1) / (2.0 * eps),
+        (cal_plus.params.beta2 - cal_minus.params.beta2) / (2.0 * eps),
+        (cal_plus.params.beta12 - cal_minus.params.beta12) / (2.0 * eps),
+    ];
+
+    for k in 0..4 {
+        let scale = fd_tangent[k].abs().max(1.0);
+        assert!(
+            (ift_tangent[k] - fd_tangent[k]).abs() < 1e-4 * scale,
+            "IFT tangent[{k}]={} vs bumped FD={}",
+            ift_tangent[k],
+            fd_tangent[k]
+        );
+    }
+}
+
+#[test]
+fn mfou_cross_covariance_symmetry_asymmetry_classical_ou_limit_and_spillover_invariants() {
+    let params = MultivariateRoughOuParams {
+        hurst: vec![0.09, 0.14, 0.21],
+        mean_reversion: vec![0.8, 1.3, 0.55],
+        vol_of_vol: vec![0.45, 0.38, 0.52],
+        long_run_mean: vec![-1.6, -1.8, -1.4],
+        rho: vec![
+            vec![1.0, 0.65, 0.45],
+            vec![0.65, 1.0, 0.55],
+            vec![0.45, 0.55, 1.0],
+        ],
+        eta: vec![
+            vec![0.0, 0.18, -0.10],
+            vec![-0.18, 0.0, 0.14],
+            vec![0.10, -0.14, 0.0],
+        ],
+    };
+    let lags = [-1.5, -0.25, -0.05, 0.0, 0.05, 0.25, 1.5];
+    let res = mfou_cross_covariance_and_spillover(&params, &lags);
+
+    // 1. Exact stationarity symmetry \gamma_{i,j}(\tau) == \gamma_{j,i}(-\tau) for all pairs and lags.
+    let n_lags = lags.len();
+    for l_idx in 0..n_lags {
+        let mirror_idx = n_lags - 1 - l_idx;
+        assert!((lags[l_idx] + lags[mirror_idx]).abs() < 1e-15);
+        for i in 0..3 {
+            for j in 0..3 {
+                let g_pos = res.gamma(l_idx, i, j);
+                let g_neg = res.gamma(mirror_idx, j, i);
+                assert!(
+                    (g_pos - g_neg).abs() < 1e-14,
+                    "stationarity symmetry violated at tau={} ({i},{j}): {g_pos} vs {g_neg}",
+                    lags[l_idx]
+                );
+            }
+        }
+    }
+
+    // 2. Exact univariate fOU variance \nu_i^2 \Gamma(2 H_i + 1) / (2 \alpha_i^{2 H_i}) on diagonal at \tau = 0.
+    for i in 0..3 {
+        let h = params.hurst[i];
+        let alpha = params.mean_reversion[i];
+        let nu = params.vol_of_vol[i];
+        let expected_var = 0.5 * nu * nu * libm::tgamma(2.0 * h + 1.0) / alpha.powf(2.0 * h);
+        assert!(
+            (res.stationary_covariance[i][i] - expected_var).abs() < 1e-13,
+            "diag var[{i}]={} vs expected={expected_var}",
+            res.stationary_covariance[i][i]
+        );
+    }
+
+    // 3. Lead-lag asymmetry when \eta_{i,j} != 0 (even with identical marginal H, \alpha, \nu).
+    let equal_marginals_asym = MultivariateRoughOuParams {
+        hurst: vec![0.12, 0.12],
+        mean_reversion: vec![1.1, 1.1],
+        vol_of_vol: vec![0.4, 0.4],
+        long_run_mean: vec![0.0, 0.0],
+        rho: vec![vec![1.0, 0.6], vec![0.6, 1.0]],
+        eta: vec![vec![0.0, 0.22], vec![-0.22, 0.0]],
+    };
+    let asym_res = mfou_cross_covariance_and_spillover(&equal_marginals_asym, &[-0.2, 0.2]);
+    assert!(
+        (asym_res.gamma(1, 0, 1) - asym_res.gamma(0, 0, 1)).abs() > 1e-3,
+        "expected lead-lag asymmetry when eta != 0"
+    );
+    assert!(asym_res.directional_spillover[0][1] > asym_res.directional_spillover[1][0]);
+
+    // 4. Classical Brownian OU exact cross-covariance at H_i = 0.5, \eta = 0:
+    // \gamma_{i,j}(\tau) = \rho_{i,j} \nu_i \nu_j / (\alpha_i + \alpha_j) * exp(-\alpha_i \tau) for \tau >= 0.
+    let classic_ou = MultivariateRoughOuParams {
+        hurst: vec![0.5, 0.5],
+        mean_reversion: vec![0.9, 1.7],
+        vol_of_vol: vec![0.3, 0.5],
+        long_run_mean: vec![0.0, 0.0],
+        rho: vec![vec![1.0, -0.4], vec![-0.4, 1.0]],
+        eta: vec![vec![0.0, 0.0], vec![0.0, 0.0]],
+    };
+    let ou_res = mfou_cross_covariance_and_spillover(&classic_ou, &[-0.7, 0.0, 0.7, 3.5]);
+    for &(idx, tau) in &[(1usize, 0.0), (2, 0.7), (3, 3.5)] {
+        let exact_01 = (-0.4 * 0.3 * 0.5 / (0.9 + 1.7)) * (-0.9 * tau).exp();
+        let exact_10 = (-0.4 * 0.3 * 0.5 / (0.9 + 1.7)) * (-1.7 * tau).exp();
+        assert!((ou_res.gamma(idx, 0, 1) - exact_01).abs() < 1e-12);
+        assert!((ou_res.gamma(idx, 1, 0) - exact_10).abs() < 1e-12);
+    }
+    assert!(
+        (ou_res.gamma(0, 0, 1) - (-0.4 * 0.3 * 0.5 / 2.6) * (-1.7 * 0.7_f64).exp()).abs() < 1e-12
+    );
+
+    // 5. Diebold-Yilmaz spillover row-sum == 1, positivity, and antisymmetric net pairwise spillover.
+    for i in 0..3 {
+        let mut row_sum = 0.0;
+        for j in 0..3 {
+            let entry = res.directional_spillover[i][j];
+            assert!((0.0..=1.0).contains(&entry));
+            row_sum += entry;
+            assert!(
+                (res.net_pairwise_spillover[i][j] + res.net_pairwise_spillover[j][i]).abs() < 1e-15
+            );
+        }
+        assert!(
+            (row_sum - 1.0).abs() < 1e-15,
+            "row {i} spillover sum = {row_sum}"
+        );
+    }
+    assert!(res.total_spillover_index > 0.0 && res.total_spillover_index < 1.0);
+
+    // 6. Dual / Dual2 smoothness wrt Hurst and eta.
+    type D1 = Dual<2>;
+    let p_dual = MultivariateRoughOuParams {
+        hurst: vec![D1::variable(0.11, 0), D1::from_value(0.16)],
+        mean_reversion: vec![D1::from_value(0.8), D1::from_value(1.2)],
+        vol_of_vol: vec![D1::from_value(0.4), D1::from_value(0.5)],
+        long_run_mean: vec![D1::zero(), D1::zero()],
+        rho: vec![
+            vec![D1::one(), D1::from_value(0.5)],
+            vec![D1::from_value(0.5), D1::one()],
+        ],
+        eta: vec![
+            vec![D1::zero(), D1::variable(0.15, 1)],
+            vec![-D1::variable(0.15, 1), D1::zero()],
+        ],
+    };
+    let ad_res = mfou_cross_covariance_and_spillover(&p_dual, &[0.25]);
+    assert!(ad_res.gamma(0, 0, 1).all_lanes_finite());
+    assert!(ad_res.directional_spillover[0][1].all_lanes_finite());
+    let row0 = ad_res.directional_spillover[0][0] + ad_res.directional_spillover[0][1];
+    assert!((row0.val - 1.0).abs() < 1e-15);
+    assert!(row0.d[0].abs() < 1e-14 && row0.d[1].abs() < 1e-14);
+}

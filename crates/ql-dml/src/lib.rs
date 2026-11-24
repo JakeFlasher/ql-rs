@@ -1,7 +1,9 @@
 pub mod cholesky_aad;
+pub mod discontinuous_dml;
 pub mod pca;
 pub mod regression;
 pub use cholesky_aad::*;
+pub use discontinuous_dml::*;
 pub use pca::*;
 pub use regression::*;
 
