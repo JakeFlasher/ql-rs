@@ -199,3 +199,9 @@ The engines also follow Black (1976), Heston (1993), Merton (1976), Kou (2002), 
 
 - [Kalicanin Dimitrov, Malyarenko, Dimitrov & Ni, *Almost-Exact Simulation Scheme for Heston-type Models: Bermudan and American Option Pricing* (submitted December 2025)](https://arxiv.org/abs/2601.00815) — Double-Heston almost-exact simulation (`AES`) implemented in `ql-models::contour_and_certified_cos::try_simulate_double_heston_aes`.
 - [Cotton, *Schur Complementary Allocation: A Unification of Hierarchical Risk Parity and Minimum Variance Portfolios* (2024)](https://arxiv.org/abs/2411.05807) — Unclamped Schur-complement Hierarchical Minimum Variance (`HMV`) and Sherman–Morrison Vecchia knot Nested Clustered Optimization (`NCO`), paired with Boyd et al. (2017) multi-period constrained convex allocation in `ql-portfolio::schur_allocation` (`solve_hierarchical_minimum_variance`, `solve_vecchia_knot_nco`, `solve_multi_period_convex_allocation`).
+# Expansion references (Suites 184--199)
+
+The expansion follows the local Genz--Bretz/Plackett, Al--Mohy--Higham,
+Haentjens--in 't Hout, Savine, Mingone, Giles--Szpruch/Rhee--Glynn, and
+Basel III Endgame RBC/LEV/LCR/NSF references recorded in the implementation
+plan.  Implementations remain deterministic and validate statutory domains.

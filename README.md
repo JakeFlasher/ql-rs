@@ -83,7 +83,7 @@ cases test its mathematical behavior.
 ## Benchmarks
 
 The [scorecard](crates/ql-benches/BENCHMARK_RESULTS.md) compares Rust baselines
-with optimized Rust implementations across 183 suites. See the
+with optimized Rust implementations across 199 suites. See the
 [methodology](knowledge_base/07_BENCHMARK_METHODOLOGY_AND_STUDY.md) for workloads
 and interpretation.
 

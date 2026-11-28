@@ -17,3 +17,5 @@ pub use g2::*;
 pub use lmm::*;
 pub use rfr::*;
 pub use swaption::*;
+pub mod g2_cheyette_fft_and_hybrid;
+pub use g2_cheyette_fft_and_hybrid::*;

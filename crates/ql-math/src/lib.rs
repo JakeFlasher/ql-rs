@@ -12,3 +12,6 @@ pub use tridiagonal::*;
 
 pub mod philox;
 pub use philox::PhiloxRng;
+
+pub mod mvn_expm_aaa;
+pub use mvn_expm_aaa::*;

@@ -16,7 +16,9 @@ pub mod curve_quote;
 #[doc(hidden)]
 pub use curve_quote as curve_quote_v14;
 pub use curve_quote::*;
+pub mod basel_endgame_quote;
 pub mod capital_quote;
+pub use basel_endgame_quote::*;
 #[doc(hidden)]
 pub use capital_quote as capital_quote_v15;
 pub use capital_quote::*;

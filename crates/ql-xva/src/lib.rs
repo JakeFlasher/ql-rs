@@ -53,3 +53,5 @@ pub use frtb_ima_attribution::*;
 
 pub mod xva_bsde_simm;
 pub use xva_bsde_simm::*;
+pub mod basel_endgame;
+pub use basel_endgame::*;

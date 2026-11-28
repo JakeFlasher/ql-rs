@@ -6,3 +6,6 @@ pub use futures_curve::*;
 pub use schwartz_smith::*;
 pub use spreads::*;
 pub use swing_storage::*;
+
+pub mod levy_carma_primal_dual_sdp;
+pub use levy_carma_primal_dual_sdp::*;

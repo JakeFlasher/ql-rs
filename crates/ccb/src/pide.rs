@@ -25,6 +25,8 @@ pub use regime_delisting_lending::*;
 pub use rolling_delivery::*;
 use serde::{Deserialize, Serialize};
 pub use vwap_rolling_reset::*;
+pub mod csdc_repo_solvency;
+pub use csdc_repo_solvency::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CcbJumpModel {

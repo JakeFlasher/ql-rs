@@ -12,3 +12,5 @@ pub use cococat::*;
 pub use convertible_bond::*;
 pub use mbs_and_cpi::*;
 pub use nss::*;
+pub mod mbs_cmo_path_oas;
+pub use mbs_cmo_path_oas::*;

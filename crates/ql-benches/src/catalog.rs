@@ -1,11 +1,14 @@
 use crate::harness::{
     BenchConfig, ComparisonRow, configured_counts, run_comparison, with_config_override,
 };
+use crate::suites::basel_endgame_pillar1_bnb::*;
 use crate::suites::capital_margin_bnb::benchmark_capital_margin_bnb_v15;
 use crate::suites::ccb_curve_quote_upfront_bnb::benchmark_ccb_multipillar_curve_quote_ift_and_upfront_hedge_bnb;
+use crate::suites::ccb_port_dml_mc_endgame::*;
 use crate::suites::ccb_quote_pullback_bnb::benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge;
 use crate::suites::ccb_suite::benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt;
 use crate::suites::ccb_suite::benchmark_ccb_multiequity_curvature_and_exact_compression;
+use crate::suites::comm_models_vol_rates_fi::*;
 use crate::suites::curves_vol_models_rates::{
     benchmark_cheyette_rhw_affine_rfr, benchmark_composite_spline_xccy_ift_gamma,
     benchmark_forest_magic_strike_zabr_pde, benchmark_optimal_contour_certified_cos,
@@ -18,6 +21,7 @@ use crate::suites::exotics_levy_credit_fi_ccb::{
 };
 use crate::suites::frtb_drc_clearing_bnb::benchmark_frtb_drc_clearing_bnb;
 use crate::suites::frtb_sec_ctp_ima_dag_bnb::benchmark_frtb_sec_ctp_ima_dag_bnb;
+use crate::suites::math_pde_script_fx_infl::*;
 use crate::suites::portfolio_dml_mc::{
     benchmark_discontinuous_lrm_gamma_dml, benchmark_qis_spectral_shrinkage_loewner_ad,
     benchmark_schur_nco_bridge_kkt_ift, benchmark_signature_primal_dual_stopping,
@@ -3657,6 +3661,22 @@ pub fn benchmark_suite_registry() -> &'static [fn(usize) -> ComparisonRow] {
         benchmark_discontinuous_lrm_gamma_dml,
         benchmark_signature_primal_dual_stopping,
         benchmark_frtb_sec_ctp_ima_dag_bnb,
+        benchmark_mvncdf_plackett_expm_frechet_aaa,
+        benchmark_hhw3d_adi_and_american_sv_lcp_ift,
+        benchmark_compiled_soa_amc_script_aad,
+        benchmark_fx_lsv_tarf_adi_and_cross_smile,
+        benchmark_inflation_spline_seasonality_ift_lpi,
+        benchmark_commodities_carma_bess_primal_dual_sdp,
+        benchmark_lifted_qrh_riccati_spx_vix,
+        benchmark_global_essvi_sinkhorn_mot_ift,
+        benchmark_g2_bermudan_fft_conv_cheyette_cir,
+        benchmark_mbs_cmo_burnout_rqmc_oas_krd,
+        benchmark_ccb_csdc_repo_mandate_pide_cross2_coopt,
+        benchmark_wdro_evar_conic_kkt_ift,
+        benchmark_chebyshev_tt_cross_differential_greeks,
+        benchmark_adaptive_mlmc_rmlmc_antithetic_bridge,
+        benchmark_basel_endgame_output_floor_lev_lcr_nsfr,
+        benchmark_basel_endgame_pillar1_bnb,
     ]
 }
 

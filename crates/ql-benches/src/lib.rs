@@ -17,13 +17,17 @@ pub use suites::ccb_suite::{
     benchmark_ccb_multiequity_curvature_and_exact_compression_ordered,
 };
 
+pub use suites::basel_endgame_pillar1_bnb::*;
 pub use suites::capital_margin_bnb::*;
 pub use suites::ccb_curve_quote_upfront_bnb::*;
+pub use suites::ccb_port_dml_mc_endgame::*;
 pub use suites::ccb_quote_pullback_bnb::*;
+pub use suites::comm_models_vol_rates_fi::*;
 pub use suites::curves_vol_models_rates::*;
 pub use suites::exotics_levy_credit_fi_ccb::*;
 pub use suites::frtb_drc_clearing_bnb::*;
 pub use suites::frtb_sec_ctp_ima_dag_bnb::*;
+pub use suites::math_pde_script_fx_infl::*;
 pub use suites::portfolio_dml_mc::*;
 pub use suites::qccp_clearing_frtb_bnb::*;
 pub use suites::sa_cva_collateral_bnb::*;

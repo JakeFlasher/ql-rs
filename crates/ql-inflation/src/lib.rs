@@ -5,6 +5,9 @@ use ql_time::Date;
 use ql_vol::{bachelier_price, black76_price};
 use thiserror::Error;
 
+pub mod spline_seasonality_lpi;
+pub use spline_seasonality_lpi::*;
+
 #[derive(Clone, Debug)]
 pub struct CochraneFiscalTheoryPriceLevelSpec<T: Real = f64> {
     pub debt_maturities_years: Vec<T>,

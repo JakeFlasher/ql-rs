@@ -18,3 +18,6 @@ pub use realized::*;
 
 pub mod forest_and_zabr;
 pub use forest_and_zabr::*;
+
+pub mod essvi_global_and_sinkhorn_mot;
+pub use essvi_global_and_sinkhorn_mot::*;

@@ -22,6 +22,8 @@ pub use schur_allocation::*;
 
 pub mod spectral_shrinkage;
 pub use spectral_shrinkage::*;
+pub mod wdro_evar_allocation;
+pub use wdro_evar_allocation::*;
 
 #[doc(hidden)]
 pub use cb_ascot_xva::sa_cva_collateral_bnb as sa_cva_collateral_bnb_v16;

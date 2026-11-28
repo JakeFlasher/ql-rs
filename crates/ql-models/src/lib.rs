@@ -36,3 +36,6 @@ pub use contour_and_certified_cos::*;
 
 pub mod pdv_four_factor;
 pub use pdv_four_factor::*;
+
+pub mod qrh_lifted_riccati;
+pub use qrh_lifted_riccati::*;

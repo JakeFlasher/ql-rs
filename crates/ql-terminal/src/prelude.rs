@@ -5,6 +5,7 @@
 //! overlapping barrier specification shared with ql-exotics.
 
 pub use crate::TabId;
+pub use crate::basel_endgame_quote::*;
 pub use crate::capital_quote::*;
 pub use crate::curve_quote::*;
 pub use crate::frtb_ctp_ima_quote::*;
@@ -72,6 +73,8 @@ pub use ql_models::{
     slv::*,
     vix::*,
 };
+#[doc(no_inline)]
+pub use ql_models::qrh_lifted_riccati::*;
 #[doc(no_inline)]
 pub use ql_pde::*;
 #[doc(no_inline)]

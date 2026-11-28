@@ -1890,3 +1890,6 @@ mod scalar_jet_tests {
         close(square.d2[0][0], -2e-150);
     }
 }
+
+pub mod lsv_tarf_cross;
+pub use lsv_tarf_cross::*;

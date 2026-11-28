@@ -9,3 +9,5 @@ pub use regression::*;
 
 pub mod econometrics;
 pub use econometrics::*;
+pub mod chebyshev_tensor_train;
+pub use chebyshev_tensor_train::*;
