@@ -12,4 +12,5 @@ pub mod frtb_sec_ctp_ima_dag_bnb;
 pub mod math_pde_script_fx_infl;
 pub mod portfolio_dml_mc;
 pub mod qccp_clearing_frtb_bnb;
+pub mod regulatory_ecl;
 pub mod sa_cva_collateral_bnb;

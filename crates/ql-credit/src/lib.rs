@@ -12,6 +12,9 @@ pub use bespoke_copula::*;
 pub use cdo::*;
 pub use cds_option::*;
 
+pub mod ifrs9_ecl;
+pub use ifrs9_ecl::*;
+
 #[derive(Clone, Debug, Copy, PartialEq)]
 pub struct JarrowLandoTurnbullRatingMigrationSpec<T: Real = f64> {
     pub initial_rating_index: usize,

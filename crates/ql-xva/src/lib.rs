@@ -55,3 +55,9 @@ pub mod xva_bsde_simm;
 pub use xva_bsde_simm::*;
 pub mod basel_endgame;
 pub use basel_endgame::*;
+
+pub mod liquidity_ratios;
+pub use liquidity_ratios::*;
+
+pub mod operational_risk_sma;
+pub use operational_risk_sma::*;

@@ -1,7 +1,7 @@
 # Benchmark methodology
 
 The [scorecard](../crates/ql-benches/BENCHMARK_RESULTS.md) records timings for
-[the catalogue's](../crates/ql-benches/src/catalog.rs) 166 ordered workloads, seeds,
+[the catalogue's](../crates/ql-benches/src/catalog.rs) 202 ordered workloads, seeds,
 tolerances and iteration counts.
 
 ## Measurements

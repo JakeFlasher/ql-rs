@@ -28,6 +28,7 @@ use crate::suites::portfolio_dml_mc::{
     benchmark_volterra_propagator_spectral_glft,
 };
 use crate::suites::qccp_clearing_frtb_bnb::benchmark_qccp_clearing_frtb_bnb_v17;
+use crate::suites::regulatory_ecl::*;
 use crate::suites::sa_cva_collateral_bnb::benchmark_sa_cva_collateral_bnb_v16;
 use ql_ad::{Dual, Dual2, Real, TapeVar};
 use ql_credit::asb_recursive_expected_tranche_loss;
@@ -3677,6 +3678,9 @@ pub fn benchmark_suite_registry() -> &'static [fn(usize) -> ComparisonRow] {
         benchmark_adaptive_mlmc_rmlmc_antithetic_bridge,
         benchmark_basel_endgame_output_floor_lev_lcr_nsfr,
         benchmark_basel_endgame_pillar1_bnb,
+        benchmark_operational_risk_sma,
+        benchmark_basel_liquidity_ratios,
+        benchmark_ifrs9_scenario_ecl,
     ]
 }
 

@@ -30,4 +30,5 @@ pub use suites::frtb_sec_ctp_ima_dag_bnb::*;
 pub use suites::math_pde_script_fx_infl::*;
 pub use suites::portfolio_dml_mc::*;
 pub use suites::qccp_clearing_frtb_bnb::*;
+pub use suites::regulatory_ecl::*;
 pub use suites::sa_cva_collateral_bnb::*;

@@ -634,6 +634,7 @@ dependencies = [
  "ql-mc",
  "ql-models",
  "ql-time",
+ "thiserror",
 ]
 
 [[package]]
