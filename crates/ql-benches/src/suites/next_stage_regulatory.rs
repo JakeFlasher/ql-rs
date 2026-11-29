@@ -1,6 +1,6 @@
-//! Suites 203--208: capital buffers, DCC-GARCH, climate stress and cryptoassets.
+//! Suites 203--209: capital buffers, DCC-GARCH, climate stress and cryptoassets.
 
-use crate::harness::{BenchConfig, ComparisonRow, run_comparison};
+use crate::harness::{run_comparison, BenchConfig, ComparisonRow};
 
 fn config(scale: usize) -> BenchConfig {
     BenchConfig {
@@ -381,6 +381,68 @@ pub fn benchmark_lex_large_exposures(scale: usize) -> ComparisonRow {
     run_comparison(
         "208_lex_large_exposures",
         "Basel LEX20/LEX40 counterparty aggregation, thresholds and headroom",
+        config(scale),
+        1e-12,
+        baseline,
+        sota,
+    )
+}
+
+pub fn benchmark_srp31_checked_irrbb(scale: usize) -> ComparisonRow {
+    let baseline = || {
+        let spec = ql_curves::BcbsD368SixScenarioIrrbbSpec {
+            bucket_midpoints_years: vec![0.5, 2.0, 5.0],
+            asset_repricing_cashflows: vec![20.0, 35.0, 50.0],
+            liability_repricing_cashflows: vec![12.0, 20.0, 25.0],
+            baseline_zero_rates: vec![0.02, 0.025, 0.03],
+            parallel_shock_bps: 200.0,
+            short_shock_bps: 300.0,
+            long_shock_bps: 225.0,
+            decay_tau_years: 4.0,
+            tier1_capital: 100.0,
+            pass_through_deposit_beta: 0.6,
+        };
+        let report = ql_curves::evaluate_bcbs_d368_six_scenario_irrbb(&spec);
+        report.baseline_eve
+            + report.scenario_delta_eves.iter().copied().sum::<f64>()
+            + report.worst_case_delta_eveloss
+            + report.parallel_up_delta_nii_1y
+            + report.parallel_down_delta_nii_1y
+            + report.steepener_delta_eve
+            + report.flattener_delta_eve
+            + report.supervisory_outlier_ratio_tier1
+    };
+    let sota = || {
+        let spec = ql_curves::BcbsD368SixScenarioIrrbbSpec {
+            bucket_midpoints_years: vec![0.5, 2.0, 5.0],
+            asset_repricing_cashflows: vec![20.0, 35.0, 50.0],
+            liability_repricing_cashflows: vec![12.0, 20.0, 25.0],
+            baseline_zero_rates: vec![0.02, 0.025, 0.03],
+            parallel_shock_bps: 200.0,
+            short_shock_bps: 300.0,
+            long_shock_bps: 225.0,
+            decay_tau_years: 4.0,
+            tier1_capital: 100.0,
+            pass_through_deposit_beta: 0.6,
+        };
+        let report = ql_curves::try_evaluate_bcbs_d368_six_scenario_irrbb(&spec).unwrap();
+        report.scenario_report.baseline_eve
+            + report
+                .scenario_report
+                .scenario_delta_eves
+                .iter()
+                .copied()
+                .sum::<f64>()
+            + report.scenario_report.worst_case_delta_eveloss
+            + report.scenario_report.parallel_up_delta_nii_1y
+            + report.scenario_report.parallel_down_delta_nii_1y
+            + report.scenario_report.steepener_delta_eve
+            + report.scenario_report.flattener_delta_eve
+            + report.scenario_report.supervisory_outlier_ratio_tier1
+    };
+    run_comparison(
+        "209_srp31_checked_irrbb",
+        "Basel SRP31 six-scenario EVE/two-scenario NII checked IRRBB",
         config(scale),
         1e-12,
         baseline,

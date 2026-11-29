@@ -199,14 +199,14 @@ The engines also follow Black (1976), Heston (1993), Merton (1976), Kou (2002), 
 
 - [Kalicanin Dimitrov, Malyarenko, Dimitrov & Ni, *Almost-Exact Simulation Scheme for Heston-type Models: Bermudan and American Option Pricing* (submitted December 2025)](https://arxiv.org/abs/2601.00815) — Double-Heston almost-exact simulation (`AES`) implemented in `ql-models::contour_and_certified_cos::try_simulate_double_heston_aes`.
 - [Cotton, *Schur Complementary Allocation: A Unification of Hierarchical Risk Parity and Minimum Variance Portfolios* (2024)](https://arxiv.org/abs/2411.05807) — Unclamped Schur-complement Hierarchical Minimum Variance (`HMV`) and Sherman–Morrison Vecchia knot Nested Clustered Optimization (`NCO`), paired with Boyd et al. (2017) multi-period constrained convex allocation in `ql-portfolio::schur_allocation` (`solve_hierarchical_minimum_variance`, `solve_vecchia_knot_nco`, `solve_multi_period_convex_allocation`).
-# Expansion references (Suites 184--208)
+# Expansion references (Suites 184--209)
 
 The expansion follows the local Genz--Bretz/Plackett, Al--Mohy--Higham,
 Haentjens--in 't Hout, Savine, Mingone, Giles--Szpruch/Rhee--Glynn, and
 Basel III Endgame RBC/LEV/LCR/NSFR references listed below. Implementations
 remain deterministic and validate statutory domains.
 
-## Statutory, accounting, statistical, climate/crypto, and systemic-concentration expansion (Suites 200--208)
+## Statutory, accounting, statistical, climate/crypto, systemic-concentration, and IRRBB expansion (Suites 200--209)
 
 64. [Basel Committee OPE25 Standardised approach](https://www.bis.org/committees/bcbs/basel-framework/standard/ope/25/inforce/2023-01-01/published/2022-12-08) — Business Indicator Component, 12%/15%/18% marginal BIC, ten-year loss component, 0.8-power ILM and RWA are implemented in `ql-xva::operational_risk_sma`.
 65. [Basel III Liquidity Coverage Ratio](https://www.bis.org/committees/bcbs/basel-framework/standard/lcr?allChapters=true) and [Net Stable Funding Ratio](https://www.bis.org/committees/bcbs/basel-framework/standard/nsf?allChapters=true) — configurable HQLA haircuts/caps, 75% inflow cap, and explicit ASF/RSF factors are implemented in `ql-xva::liquidity_ratios`.
@@ -223,3 +223,5 @@ remain deterministic and validate statutory domains.
 71. [Basel SCO40 G-SIB systemic-importance methodology](https://www.bis.org/committees/bcbs/basel-framework/standard/sco/40/inforce/2027-01-01/published/2026-10-16) — Five equally weighted systemic categories, normalized basis-point indicators, substitutability cap, 130-bps cutoff, and 100-bps buckets inform `ql_portfolio::gsib_score::try_evaluate_gsib_score`.
 
 72. [Basel large exposures framework](https://www.bis.org/committees/bcbs/basel-framework/standard/lex) — Connected-counterparty aggregation, 10% reporting threshold, 25% Tier 1 general limit, and LEX40 G-SIB-to-G-SIB limit inform `ql_xva::large_exposures::try_evaluate_large_exposures`.
+
+73. [Basel SRP31 IRRBB](https://www.bis.org/committees/bcbs/basel-framework/standard/srp/31/inforce/2026-01-01/published/2024-07-16) and [SRP98 application guidance](https://www.bis.org/committees/bcbs/basel-framework/standard/srp/98/inforce/2026-01-01/published/2024-07-16) — six prescribed EVE shocks, two NII shocks, and the 15% Tier 1 supervisory outlier threshold inform `ql_curves::irrbb_checked::try_evaluate_bcbs_d368_six_scenario_irrbb`.

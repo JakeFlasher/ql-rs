@@ -11,3 +11,6 @@ pub mod composite_spline_solver;
 pub use composite_spline_solver::*;
 pub mod convexity_and_macro;
 pub use convexity_and_macro::*;
+
+pub mod irrbb_checked;
+pub use irrbb_checked::*;
