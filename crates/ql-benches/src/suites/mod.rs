@@ -10,6 +10,7 @@ pub mod exotics_levy_credit_fi_ccb;
 pub mod frtb_drc_clearing_bnb;
 pub mod frtb_sec_ctp_ima_dag_bnb;
 pub mod math_pde_script_fx_infl;
+pub mod next_stage_regulatory;
 pub mod portfolio_dml_mc;
 pub mod qccp_clearing_frtb_bnb;
 pub mod regulatory_ecl;

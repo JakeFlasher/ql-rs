@@ -11,3 +11,6 @@ pub mod econometrics;
 pub use econometrics::*;
 pub mod chebyshev_tensor_train;
 pub use chebyshev_tensor_train::*;
+
+pub mod dcc_garch;
+pub use dcc_garch::*;

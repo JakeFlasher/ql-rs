@@ -61,3 +61,6 @@ pub use liquidity_ratios::*;
 
 pub mod operational_risk_sma;
 pub use operational_risk_sma::*;
+
+pub mod capital_buffers;
+pub use capital_buffers::*;

@@ -22,6 +22,7 @@ use crate::suites::exotics_levy_credit_fi_ccb::{
 use crate::suites::frtb_drc_clearing_bnb::benchmark_frtb_drc_clearing_bnb;
 use crate::suites::frtb_sec_ctp_ima_dag_bnb::benchmark_frtb_sec_ctp_ima_dag_bnb;
 use crate::suites::math_pde_script_fx_infl::*;
+use crate::suites::next_stage_regulatory::*;
 use crate::suites::portfolio_dml_mc::{
     benchmark_discontinuous_lrm_gamma_dml, benchmark_qis_spectral_shrinkage_loewner_ad,
     benchmark_schur_nco_bridge_kkt_ift, benchmark_signature_primal_dual_stopping,
@@ -3681,6 +3682,8 @@ pub fn benchmark_suite_registry() -> &'static [fn(usize) -> ComparisonRow] {
         benchmark_operational_risk_sma,
         benchmark_basel_liquidity_ratios,
         benchmark_ifrs9_scenario_ecl,
+        benchmark_basel_capital_buffers,
+        benchmark_dcc_garch_forecast,
     ]
 }
 

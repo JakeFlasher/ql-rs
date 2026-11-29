@@ -4,7 +4,7 @@ A 24-crate Rust quantitative-finance workspace with scalar-generic pricing (`f64
 SIMD, forward `Dual`/`Dual2`, reverse `ArenaTape`), implicit-differentiation (`IFT`)
 calibration, PDE/COS/FFT/Monte Carlo engines, Chinese convertible and exchangeable
 bond (`ccb`) analytics, counterparty and regulatory capital engines, branch-and-bound
-portfolio optimization, a terminal desk workstation, and a 202-suite benchmark harness.
+portfolio optimization, a terminal desk workstation, and a 204-suite benchmark harness.
 
 ## Scope
 
@@ -41,7 +41,7 @@ portfolio optimization, a terminal desk workstation, and a 202-suite benchmark h
   `FRTB-SA`, `FRTB-CTP`, `FRTB-IMA`, and `QCCP` capital with `Dual2` quote sensitivities.
 - **Workstation and benchmarks:** `ql-terminal` renders a 148-tab Braille/ANSI risk
   workstation and live regulatory quote-jet panels (`FrtbQccpWorkstation`,
-  `FrtbDrcWorkstation`, `FrtbCtpImaWorkstation`); `ql-benches` runs 202 statistical
+  `FrtbDrcWorkstation`, `FrtbCtpImaWorkstation`); `ql-benches` runs 204 statistical
   timing and numerical-parity suites.
 
 ## Build, test and run
@@ -83,7 +83,7 @@ cases test its mathematical behavior.
 ## Benchmarks
 
 The [scorecard](crates/ql-benches/BENCHMARK_RESULTS.md) compares Rust baselines
-with optimized Rust implementations across 202 suites. See the
+with optimized Rust implementations across 204 suites. See the
 [methodology](knowledge_base/07_BENCHMARK_METHODOLOGY_AND_STUDY.md) for workloads
 and interpretation.
 

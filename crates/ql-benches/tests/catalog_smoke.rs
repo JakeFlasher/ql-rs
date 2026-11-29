@@ -76,7 +76,7 @@ fn inlined_catalog_workloads_have_finite_ad_fd_partials() {
 #[test]
 fn catalog_has_unique_ordered_registration() {
     let registry = ql_benches::benchmark_suite_registry();
-    assert_eq!(registry.len(), 202);
+    assert_eq!(registry.len(), 204);
     let unique: std::collections::BTreeSet<_> = registry.iter().map(|f| *f as usize).collect();
     assert_eq!(unique.len(), registry.len());
 }
@@ -356,6 +356,8 @@ catalog_smoke!(catalog_suite_199, 198);
 catalog_smoke!(catalog_suite_200, 199);
 catalog_smoke!(catalog_suite_201, 200);
 catalog_smoke!(catalog_suite_202, 201);
+catalog_smoke!(catalog_suite_203, 202);
+catalog_smoke!(catalog_suite_204, 203);
 
 #[test]
 #[ignore = "release timing, both real orders; does not publish"]

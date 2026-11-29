@@ -66,10 +66,10 @@ These formulas describe the implemented cross-domain generic `Real` proxies, not
     with implemented SDF loading \(-\gamma g+r_fT\), terminal discount factor \(\exp(-r_fT-\gamma gT)\), and Sharpe proxy equal to the premium divided by \(\sigma_c+10^{-6}\). These are code-level approximations, not an assertion that Merton derived this formula.
 
 The separate `validate()` methods are opt-in: the evaluation functions do not call them. Some validators check only finite values; others add a horizon or other limited domain guard. They are not complete economic-domain checks. The registered cross-domain workload checks combined outputs and AD/central-FD consistency; it does not independently prove all twelve formulas or each report field. See the [methodology](../knowledge_base/07_BENCHMARK_METHODOLOGY_AND_STUDY.md).
-# Algorithm expansion (Suites 184--202)
+# Algorithm expansion (Suites 184--204)
 
 The current workspace also exposes the staged numerical kernels introduced by
-Suites 184--202: multivariate MVN/MVT QMC and Padé matrix-exponential jets,
+Suites 184--204: multivariate MVN/MVT QMC and Padé matrix-exponential jets,
 three-factor HHW ADI/LCP, compiled SoA scripting, FX-LSV/TARF and inflation
 spline/LPI calibration; CARMA storage SDP, lifted QRH, global eSSVI/MOT,
 G2 convolution, CMO path OAS; CSDC/C-ROSS solvency, WDRO/EVaR, TT-cross,
@@ -77,3 +77,5 @@ adaptive MLMC, Basel Endgame Pillar-1 ratios/BnB, OPE25 operational-risk SMA,
 LCR/NSFR liquidity ratios, and scenario-weighted IFRS 9 ECL. Public APIs retain
 checked inputs and deterministic `f64` primal anchors; finite-difference or
 low-dimensional fallbacks are used only where the selected grid is degenerate.
+
+The next-stage regulatory/statistical kernels (Suites 203--204) add Basel RBC30/LEV40 capital-buffer conservation bands and Engle DCC-GARCH(1,1) covariance forecasting; these are checked public engines rather than claims of jurisdiction-specific implementation completeness.

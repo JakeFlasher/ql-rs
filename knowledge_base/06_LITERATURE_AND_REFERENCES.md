@@ -199,15 +199,19 @@ The engines also follow Black (1976), Heston (1993), Merton (1976), Kou (2002), 
 
 - [Kalicanin Dimitrov, Malyarenko, Dimitrov & Ni, *Almost-Exact Simulation Scheme for Heston-type Models: Bermudan and American Option Pricing* (submitted December 2025)](https://arxiv.org/abs/2601.00815) — Double-Heston almost-exact simulation (`AES`) implemented in `ql-models::contour_and_certified_cos::try_simulate_double_heston_aes`.
 - [Cotton, *Schur Complementary Allocation: A Unification of Hierarchical Risk Parity and Minimum Variance Portfolios* (2024)](https://arxiv.org/abs/2411.05807) — Unclamped Schur-complement Hierarchical Minimum Variance (`HMV`) and Sherman–Morrison Vecchia knot Nested Clustered Optimization (`NCO`), paired with Boyd et al. (2017) multi-period constrained convex allocation in `ql-portfolio::schur_allocation` (`solve_hierarchical_minimum_variance`, `solve_vecchia_knot_nco`, `solve_multi_period_convex_allocation`).
-# Expansion references (Suites 184--202)
+# Expansion references (Suites 184--204)
 
 The expansion follows the local Genz--Bretz/Plackett, Al--Mohy--Higham,
 Haentjens--in 't Hout, Savine, Mingone, Giles--Szpruch/Rhee--Glynn, and
 Basel III Endgame RBC/LEV/LCR/NSFR references listed below. Implementations
 remain deterministic and validate statutory domains.
 
-## Statutory and accounting expansion (Suites 200--202)
+## Statutory, accounting, and statistical expansion (Suites 200--204)
 
 64. [Basel Committee OPE25 Standardised approach](https://www.bis.org/committees/bcbs/basel-framework/standard/ope/25/inforce/2023-01-01/published/2022-12-08) — Business Indicator Component, 12%/15%/18% marginal BIC, ten-year loss component, 0.8-power ILM and RWA are implemented in `ql-xva::operational_risk_sma`.
 65. [Basel III Liquidity Coverage Ratio](https://www.bis.org/committees/bcbs/basel-framework/standard/lcr?allChapters=true) and [Net Stable Funding Ratio](https://www.bis.org/committees/bcbs/basel-framework/standard/nsf?allChapters=true) — configurable HQLA haircuts/caps, 75% inflow cap, and explicit ASF/RSF factors are implemented in `ql-xva::liquidity_ratios`.
 66. [IFRS 9 impairment project summary](https://www.ifrs.org/content/dam/ifrs/project/fi-impairment/ifrs-standard/published-documents/project-summary-july-2014.pdf) — forward-looking scenario-weighted 12-month/lifetime expected credit loss and net-basis Stage-3 interest are implemented in `ql-credit::ifrs9_ecl`.
+
+67. [Basel RBC30 capital buffers](https://www.bis.org/committees/bcbs/basel-framework/standard/rbc/30/inforce/2027-01-01/published/2023-11-08) and [Basel leverage ratio](https://www.bis.org/committees/bcbs/basel-framework/standard/lev?allChapters=true) — CET1/Tier 1/total-capital minima, RBC30.4 conservation bands, countercyclical/systemic/Pillar 2 buffers, and the LEV40.2 G-SIB leverage surcharge inform `ql-xva::capital_buffers`.
+
+68. [Engle, *Dynamic Conditional Correlation* (2002)](https://doi.org/10.1198/073500102288618487) — Two-stage univariate GARCH standardisation and DCC recursion inform `ql-dml::dcc_garch`, including one-step conditional covariance and portfolio variance forecasts.
