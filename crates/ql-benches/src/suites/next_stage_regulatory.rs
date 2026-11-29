@@ -1,4 +1,4 @@
-//! Suites 203--204: capital buffers and DCC-GARCH forecasts.
+//! Suites 203--208: capital buffers, DCC-GARCH, climate stress and cryptoassets.
 
 use crate::harness::{BenchConfig, ComparisonRow, run_comparison};
 
@@ -157,6 +157,232 @@ pub fn benchmark_dcc_garch_forecast(scale: usize) -> ComparisonRow {
         "Engle two-stage DCC-GARCH covariance and portfolio forecast",
         config(scale),
         1e-14,
+        baseline,
+        sota,
+    )
+}
+
+pub fn benchmark_rma60_climate_stress(scale: usize) -> ComparisonRow {
+    let baseline = || {
+        let physical_loss = 100.0 * 0.10 * 0.10 * 2.0;
+        let transition_loss = 100.0 * 0.20 * 0.20 * 2.0;
+        let total_loss = physical_loss + transition_loss;
+        let capital_ratio = (20.0 - total_loss) / 100.0;
+        let liquidity_impact = 100.0 * (0.05 * 0.10 + 0.10 * 0.20) * 2.0;
+        let stressed_outflows = 40.0 * (1.0 + 0.25) + liquidity_impact;
+        let liquidity_ratio = 80.0 / stressed_outflows;
+        physical_loss
+            + transition_loss
+            + total_loss
+            + capital_ratio
+            + liquidity_impact
+            + stressed_outflows
+            + liquidity_ratio
+    };
+    let sota = || {
+        let report = ql_portfolio::try_evaluate_climate_stress(&ql_portfolio::ClimateStressSpec {
+            exposures: vec![ql_portfolio::ClimateExposure {
+                notional: 100.0,
+                physical_loss_sensitivity: 0.10,
+                transition_loss_sensitivity: 0.20,
+                physical_liquidity_sensitivity: 0.05,
+                transition_liquidity_sensitivity: 0.10,
+            }],
+            scenarios: vec![ql_portfolio::ClimateScenario {
+                name: "orderly".into(),
+                horizon_years: 2.0,
+                physical_shock: 0.10,
+                transition_shock: 0.20,
+                liquidity_shock: 0.25,
+            }],
+            initial_capital: 20.0,
+            risk_weighted_assets: 100.0,
+            initial_liquidity_buffer: 80.0,
+            baseline_liquidity_outflows: 40.0,
+        })
+        .unwrap()
+        .scenarios[0]
+            .clone();
+        report.physical_loss
+            + report.transition_loss
+            + report.total_loss
+            + report.stressed_capital_ratio
+            + report.liquidity_impact
+            + report.stressed_liquidity_outflows
+            + report.stressed_liquidity_ratio
+    };
+    run_comparison(
+        "205_rma60_climate_stress",
+        "Basel RMA60 physical/transition scenario capital and liquidity stress",
+        config(scale),
+        1e-12,
+        baseline,
+        sota,
+    )
+}
+
+pub fn benchmark_sco60_cryptoasset_exposures(scale: usize) -> ComparisonRow {
+    let baseline = || {
+        let group2a_exposure: f64 = 1.5;
+        let group2b_exposure: f64 = 3.0;
+        let pfe = 0.32 * 1.20 * 10.0 * 0.5;
+        let ead = 1.4 * (0.5 + pfe);
+        let group2a_rwa = ead;
+        let group2b_rwa = group2b_exposure * 12.5;
+        let excess_exposure = (group2a_exposure - (1.0 - group2b_exposure).max(0.0)).max(0.0);
+        let excess_rwa = excess_exposure * (12.5 - 1.0);
+        let total_rwa = group2a_rwa + group2b_rwa + excess_rwa;
+        group2a_exposure
+            + group2b_exposure
+            + 1.0
+            + 2.0
+            + pfe
+            + ead
+            + group2a_rwa
+            + excess_exposure
+            + excess_rwa
+            + group2b_rwa
+            + total_rwa
+            + total_rwa * 0.08
+            + 12.0
+    };
+    let sota = || {
+        let report = ql_xva::try_evaluate_cryptoasset_exposures(&ql_xva::CryptoassetSpec {
+            tier1_capital: 100.0,
+            exposures: vec![
+                ql_xva::CryptoassetExposure {
+                    group: ql_xva::CryptoassetGroup::Group1a,
+                    long_exposure: 12.0,
+                    short_exposure: 0.0,
+                    adjusted_notional: 0.0,
+                    replacement_cost: 0.0,
+                    maturity_factor: 1.0,
+                    hqla_eligible: true,
+                },
+                ql_xva::CryptoassetExposure {
+                    group: ql_xva::CryptoassetGroup::Group2a,
+                    long_exposure: 1.5,
+                    short_exposure: 0.0,
+                    adjusted_notional: 10.0,
+                    replacement_cost: 0.5,
+                    maturity_factor: 0.5,
+                    hqla_eligible: false,
+                },
+                ql_xva::CryptoassetExposure {
+                    group: ql_xva::CryptoassetGroup::Group2b,
+                    long_exposure: 3.0,
+                    short_exposure: 1.0,
+                    adjusted_notional: 0.0,
+                    replacement_cost: 0.0,
+                    maturity_factor: 1.0,
+                    hqla_eligible: false,
+                },
+            ],
+            ..ql_xva::CryptoassetSpec::default()
+        })
+        .unwrap();
+        report.group2a_exposure
+            + report.group2b_exposure
+            + report.group2_soft_limit
+            + report.group2_hard_limit
+            + report.group2a_pfe_add_on
+            + report.group2a_ead
+            + report.group2a_rwa
+            + report.group2a_soft_limit_excess
+            + report.group2a_soft_limit_excess_rwa
+            + report.group2b_rwa
+            + report.total_rwa
+            + report.minimum_total_capital
+            + report.group1a_hqla_value
+    };
+    run_comparison(
+        "206_sco60_cryptoasset_exposures",
+        "Basel SCO60 Group 2 limits, SA-CCR crypto add-on and 1250% treatment",
+        config(scale),
+        1e-12,
+        baseline,
+        sota,
+    )
+}
+
+pub fn benchmark_sco40_gsib_score(scale: usize) -> ComparisonRow {
+    let baseline = || {
+        let category = 0.03 / 1.0 * 10_000.0;
+        category * 5.0 + category + 1.0 + 2.0
+    };
+    let sota = || {
+        let indicator = |amount| ql_portfolio::GsibIndicator {
+            bank_amount: amount,
+            sample_total: 1.0,
+            category_weight: 1.0,
+        };
+        let report = ql_portfolio::try_evaluate_gsib_score(&ql_portfolio::GsibScoreSpec {
+            size: vec![indicator(0.03)],
+            cross_jurisdictional_activity: vec![indicator(0.03)],
+            interconnectedness: vec![indicator(0.03)],
+            substitutability: vec![indicator(0.03)],
+            complexity: vec![indicator(0.03)],
+        })
+        .unwrap();
+        report.category_scores_bps.iter().copied().sum::<f64>()
+            + report.overall_score_bps
+            + f64::from(report.is_gsib)
+            + f64::from(report.bucket.unwrap_or_default())
+    };
+    run_comparison(
+        "207_sco40_gsib_score",
+        "Basel SCO40 normalized G-SIB systemic score and bucket",
+        config(scale),
+        1e-12,
+        baseline,
+        sota,
+    )
+}
+
+pub fn benchmark_lex_large_exposures(scale: usize) -> ComparisonRow {
+    let baseline = || {
+        let corp = 26.0 + 30.0 + 0.26 + 0.25 + 25.0 - 1.0 + 3.0;
+        let gsib = 16.0 + 16.0 + 0.16 + 0.15 + 15.0 - 1.0 + 3.0;
+        corp + gsib
+    };
+    let sota = || {
+        let report = ql_xva::try_evaluate_large_exposures(&ql_xva::LargeExposureSpec {
+            tier1_capital: 100.0,
+            reporting_bank_is_gsib: true,
+            lines: vec![
+                ql_xva::LargeExposureLine {
+                    counterparty_id: "corp".into(),
+                    exposure_value: 26.0,
+                    pre_mitigation_exposure: 30.0,
+                    counterparty_is_gsib: false,
+                },
+                ql_xva::LargeExposureLine {
+                    counterparty_id: "gsib".into(),
+                    exposure_value: 16.0,
+                    pre_mitigation_exposure: 16.0,
+                    counterparty_is_gsib: true,
+                },
+            ],
+            ..ql_xva::LargeExposureSpec::default()
+        })
+        .unwrap();
+        report.entries.iter().fold(0.0, |sum, entry| {
+            sum + entry.exposure_value
+                + entry.pre_mitigation_exposure
+                + entry.exposure_ratio
+                + entry.applicable_limit_ratio
+                + entry.limit_amount
+                + entry.headroom
+                + f64::from(entry.is_large_exposure)
+                + f64::from(entry.requires_reporting)
+                + f64::from(entry.limit_breached)
+        }) + f64::from(report.largest_exposure_index.unwrap_or_default() as u32)
+    };
+    run_comparison(
+        "208_lex_large_exposures",
+        "Basel LEX20/LEX40 counterparty aggregation, thresholds and headroom",
+        config(scale),
+        1e-12,
         baseline,
         sota,
     )

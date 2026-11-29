@@ -3684,6 +3684,10 @@ pub fn benchmark_suite_registry() -> &'static [fn(usize) -> ComparisonRow] {
         benchmark_ifrs9_scenario_ecl,
         benchmark_basel_capital_buffers,
         benchmark_dcc_garch_forecast,
+        benchmark_rma60_climate_stress,
+        benchmark_sco60_cryptoasset_exposures,
+        benchmark_sco40_gsib_score,
+        benchmark_lex_large_exposures,
     ]
 }
 

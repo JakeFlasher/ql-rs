@@ -64,3 +64,9 @@ pub use operational_risk_sma::*;
 
 pub mod capital_buffers;
 pub use capital_buffers::*;
+
+pub mod cryptoasset_exposures;
+pub use cryptoasset_exposures::*;
+
+pub mod large_exposures;
+pub use large_exposures::*;

@@ -199,14 +199,14 @@ The engines also follow Black (1976), Heston (1993), Merton (1976), Kou (2002), 
 
 - [Kalicanin Dimitrov, Malyarenko, Dimitrov & Ni, *Almost-Exact Simulation Scheme for Heston-type Models: Bermudan and American Option Pricing* (submitted December 2025)](https://arxiv.org/abs/2601.00815) — Double-Heston almost-exact simulation (`AES`) implemented in `ql-models::contour_and_certified_cos::try_simulate_double_heston_aes`.
 - [Cotton, *Schur Complementary Allocation: A Unification of Hierarchical Risk Parity and Minimum Variance Portfolios* (2024)](https://arxiv.org/abs/2411.05807) — Unclamped Schur-complement Hierarchical Minimum Variance (`HMV`) and Sherman–Morrison Vecchia knot Nested Clustered Optimization (`NCO`), paired with Boyd et al. (2017) multi-period constrained convex allocation in `ql-portfolio::schur_allocation` (`solve_hierarchical_minimum_variance`, `solve_vecchia_knot_nco`, `solve_multi_period_convex_allocation`).
-# Expansion references (Suites 184--204)
+# Expansion references (Suites 184--208)
 
 The expansion follows the local Genz--Bretz/Plackett, Al--Mohy--Higham,
 Haentjens--in 't Hout, Savine, Mingone, Giles--Szpruch/Rhee--Glynn, and
 Basel III Endgame RBC/LEV/LCR/NSFR references listed below. Implementations
 remain deterministic and validate statutory domains.
 
-## Statutory, accounting, and statistical expansion (Suites 200--204)
+## Statutory, accounting, statistical, climate/crypto, and systemic-concentration expansion (Suites 200--208)
 
 64. [Basel Committee OPE25 Standardised approach](https://www.bis.org/committees/bcbs/basel-framework/standard/ope/25/inforce/2023-01-01/published/2022-12-08) — Business Indicator Component, 12%/15%/18% marginal BIC, ten-year loss component, 0.8-power ILM and RWA are implemented in `ql-xva::operational_risk_sma`.
 65. [Basel III Liquidity Coverage Ratio](https://www.bis.org/committees/bcbs/basel-framework/standard/lcr?allChapters=true) and [Net Stable Funding Ratio](https://www.bis.org/committees/bcbs/basel-framework/standard/nsf?allChapters=true) — configurable HQLA haircuts/caps, 75% inflow cap, and explicit ASF/RSF factors are implemented in `ql-xva::liquidity_ratios`.
@@ -215,3 +215,11 @@ remain deterministic and validate statutory domains.
 67. [Basel RBC30 capital buffers](https://www.bis.org/committees/bcbs/basel-framework/standard/rbc/30/inforce/2027-01-01/published/2023-11-08) and [Basel leverage ratio](https://www.bis.org/committees/bcbs/basel-framework/standard/lev?allChapters=true) — CET1/Tier 1/total-capital minima, RBC30.4 conservation bands, countercyclical/systemic/Pillar 2 buffers, and the LEV40.2 G-SIB leverage surcharge inform `ql-xva::capital_buffers`.
 
 68. [Engle, *Dynamic Conditional Correlation* (2002)](https://doi.org/10.1198/073500102288618487) — Two-stage univariate GARCH standardisation and DCC recursion inform `ql-dml::dcc_garch`, including one-step conditional covariance and portfolio variance forecasts.
+
+69. [Basel RMA60 climate-related financial risks](https://www.bis.org/committees/bcbs/basel-consolidated-guidelines/module/rma/60) — Physical and transition risk drivers, capital/liquidity adequacy, severe-but-plausible scenario analysis, and short/long horizons inform `ql_portfolio::climate_scenario::try_evaluate_climate_stress`; the implementation is a deterministic sensitivity proxy, not a calibrated climate-economy model.
+
+70. [Basel SCO60 cryptoasset exposures](https://www.bis.org/committees/bcbs/basel-framework/standard/sco/60/inforce/2026-01-01/published/2024-11-27) — Group 1a/1b/2a/2b classification, 32%/120% Group 2a SA-CCR parameters, 1250% Group 2b treatment, HQLA restrictions, and 1%/2% Tier 1 exposure limits inform `ql_xva::cryptoasset_exposures::try_evaluate_cryptoasset_exposures`; SA-CCR is explicitly represented as a transparent proxy.
+
+71. [Basel SCO40 G-SIB systemic-importance methodology](https://www.bis.org/committees/bcbs/basel-framework/standard/sco/40/inforce/2027-01-01/published/2026-10-16) — Five equally weighted systemic categories, normalized basis-point indicators, substitutability cap, 130-bps cutoff, and 100-bps buckets inform `ql_portfolio::gsib_score::try_evaluate_gsib_score`.
+
+72. [Basel large exposures framework](https://www.bis.org/committees/bcbs/basel-framework/standard/lex) — Connected-counterparty aggregation, 10% reporting threshold, 25% Tier 1 general limit, and LEX40 G-SIB-to-G-SIB limit inform `ql_xva::large_exposures::try_evaluate_large_exposures`.
