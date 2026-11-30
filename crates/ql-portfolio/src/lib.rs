@@ -33,3 +33,6 @@ pub use climate_scenario::*;
 
 pub mod gsib_score;
 pub use gsib_score::*;
+
+pub mod climate_disclosure;
+pub use climate_disclosure::*;

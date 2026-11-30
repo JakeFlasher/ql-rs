@@ -4,7 +4,7 @@ A 24-crate Rust quantitative-finance workspace with scalar-generic pricing (`f64
 SIMD, forward `Dual`/`Dual2`, reverse `ArenaTape`), implicit-differentiation (`IFT`)
 calibration, PDE/COS/FFT/Monte Carlo engines, Chinese convertible and exchangeable
 bond (`ccb`) analytics, counterparty and regulatory capital engines, branch-and-bound
-portfolio optimization, a terminal desk workstation, and a 209-suite benchmark harness.
+portfolio optimization, a terminal desk workstation, and a 210-suite benchmark harness.
 
 ## Scope
 
@@ -39,9 +39,13 @@ portfolio optimization, a terminal desk workstation, and a 209-suite benchmark h
   Volterra propagator / multi-asset Obizhaeva–Wang / spectral `GLFT` execution, and
   outward-rounded interval branch-and-bound (`BnB`) co-optimizing `SA-CCR`, `SA-CVA`,
   `FRTB-SA`, `FRTB-CTP`, `FRTB-IMA`, and `QCCP` capital with `Dual2` quote sensitivities.
+- **Climate and credit analytics:** Basel RMA60 physical/transition stress proxies,
+  voluntary climate-disclosure financed-emissions and risk indicators, CRE20
+  standardised credit-risk RWA with ratings and residential LTV bands, and CRE22
+  simple/comprehensive collateral and guarantee substitution.
 - **Workstation and benchmarks:** `ql-terminal` renders a 148-tab Braille/ANSI risk
   workstation and live regulatory quote-jet panels (`FrtbQccpWorkstation`,
-  `FrtbDrcWorkstation`, `FrtbCtpImaWorkstation`); `ql-benches` runs 209 statistical
+  `FrtbDrcWorkstation`, `FrtbCtpImaWorkstation`); `ql-benches` runs 210 statistical
   timing and numerical-parity suites.
 
 ## Build, test and run
@@ -83,7 +87,7 @@ cases test its mathematical behavior.
 ## Benchmarks
 
 The [scorecard](crates/ql-benches/BENCHMARK_RESULTS.md) compares Rust baselines
-with optimized Rust implementations across 209 suites. See the
+with optimized Rust implementations across 210 suites. See the
 [methodology](knowledge_base/07_BENCHMARK_METHODOLOGY_AND_STUDY.md) for workloads
 and interpretation.
 

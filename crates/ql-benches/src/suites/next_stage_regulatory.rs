@@ -1,6 +1,6 @@
-//! Suites 203--209: capital buffers, DCC-GARCH, climate stress and cryptoassets.
+//! Suites 203--210: capital buffers, DCC-GARCH, climate, credit and IRRBB.
 
-use crate::harness::{run_comparison, BenchConfig, ComparisonRow};
+use crate::harness::{BenchConfig, ComparisonRow, run_comparison};
 
 fn config(scale: usize) -> BenchConfig {
     BenchConfig {
@@ -443,6 +443,92 @@ pub fn benchmark_srp31_checked_irrbb(scale: usize) -> ComparisonRow {
     run_comparison(
         "209_srp31_checked_irrbb",
         "Basel SRP31 six-scenario EVE/two-scenario NII checked IRRBB",
+        config(scale),
+        1e-12,
+        baseline,
+        sota,
+    )
+}
+
+pub fn benchmark_bis_climate_disclosure(scale: usize) -> ComparisonRow {
+    let baseline = || {
+        let total_exposure = 150.0;
+        let financed_scope1 = 100.0 / 200.0 * 20.0;
+        let financed_scope2 = 100.0 / 200.0 * 10.0;
+        let financed_scope3 = 100.0 / 200.0 * 30.0;
+        let financed_emissions = financed_scope1 + financed_scope2 + financed_scope3;
+        let coverage = 100.0 / total_exposure;
+        let waci = 100.0 * ((20.0 + 10.0) / 100.0) / total_exposure;
+        financed_emissions
+            + financed_scope1
+            + financed_scope2
+            + financed_scope3
+            + coverage
+            + waci
+            + 0.4
+            + 0.6
+            + total_exposure
+            + 100.0
+            + 100.0 / 150.0
+            + financed_emissions
+            + 0.4
+            + 0.6
+            + 50.0
+            + 50.0 / 150.0
+            + 0.4
+            + 0.6
+    };
+    let sota = || {
+        let uncovered = ql_portfolio::ClimateDisclosureExposure {
+            sector: "utilities".into(),
+            exposure: 50.0,
+            enterprise_value: None,
+            scope1_emissions: None,
+            scope2_emissions: None,
+            scope3_emissions: None,
+            revenue: None,
+            physical_risk_score: 0.4,
+            transition_risk_score: 0.6,
+        };
+        let report =
+            ql_portfolio::try_evaluate_climate_disclosure(&ql_portfolio::ClimateDisclosureSpec {
+                exposures: vec![
+                    ql_portfolio::ClimateDisclosureExposure {
+                        sector: "energy".into(),
+                        exposure: 100.0,
+                        enterprise_value: Some(200.0),
+                        scope1_emissions: Some(20.0),
+                        scope2_emissions: Some(10.0),
+                        scope3_emissions: Some(30.0),
+                        revenue: Some(100.0),
+                        physical_risk_score: 0.4,
+                        transition_risk_score: 0.6,
+                    },
+                    uncovered,
+                ],
+            })
+            .unwrap();
+        report.total_exposure
+            + report.emissions_coverage_ratio
+            + report.financed_scope1_emissions
+            + report.financed_scope2_emissions
+            + report.financed_scope3_emissions
+            + report.financed_emissions
+            + report.weighted_average_carbon_intensity
+            + report.weighted_physical_risk
+            + report.weighted_transition_risk
+            + report.sectors.iter().fold(0.0, |sum, (_, sector)| {
+                sum + sector.exposure
+                    + sector.exposure_share
+                    + sector.financed_emissions
+                    + sector.physical_risk
+                    + sector.transition_risk
+            })
+            + report.largest_sector_index as f64
+    };
+    run_comparison(
+        "210_bis_climate_disclosure",
+        "Basel voluntary climate disclosure financed-emissions and risk indicators",
         config(scale),
         1e-12,
         baseline,

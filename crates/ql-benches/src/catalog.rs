@@ -3689,6 +3689,7 @@ pub fn benchmark_suite_registry() -> &'static [fn(usize) -> ComparisonRow] {
         benchmark_sco40_gsib_score,
         benchmark_lex_large_exposures,
         benchmark_srp31_checked_irrbb,
+        benchmark_bis_climate_disclosure,
     ]
 }
 

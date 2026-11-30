@@ -67,6 +67,10 @@ pub use capital_buffers::*;
 
 pub mod cryptoasset_exposures;
 pub use cryptoasset_exposures::*;
+pub mod credit_risk_standardized;
+pub use credit_risk_standardized::*;
+pub mod credit_risk_mitigation;
+pub use credit_risk_mitigation::*;
 
 pub mod large_exposures;
 pub use large_exposures::*;
