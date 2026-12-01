@@ -2,9 +2,14 @@
 //! forwarding curve's clock; the simple deposit accrues on the index's clock.
 use crate::YieldTermStructure;
 use ql_ad::Real;
-use ql_time::{BitsetCalendar, BusinessDayConvention as Bdc, Date, DayCounter, Period, TimeError};
+use ql_time::{
+    BitsetCalendar, BusinessDayConvention as Bdc, Date, DayCounter, Period, TimeError, Weekday,
+};
 use std::sync::Arc;
 use thiserror::Error;
+
+mod presets;
+pub use presets::BmaIndex;
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum RateIndexError {
@@ -60,19 +65,56 @@ pub struct IndexObservation {
     pub year_fraction: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum IndexKind {
+    #[default]
+    Standard,
+    /// Annualized compound rate `(D0 / D1)^(1 / alpha) - 1`, used by BRL CDI on Business/252.
+    ExponentialAnnual,
+    /// SIFMA / BMA Municipal Swap Index: weekly Wednesday fixing (or first open day after a
+    /// holiday Wednesday), 1-business-day value lag, maturity 1 business day after next Wednesday.
+    Bma,
+}
+
+pub(crate) fn previous_wednesday(d: Date) -> Result<Date, TimeError> {
+    let back = match d.weekday() {
+        Weekday::Wednesday => 0,
+        Weekday::Thursday => 1,
+        Weekday::Friday => 2,
+        Weekday::Saturday => 3,
+        Weekday::Sunday => 4,
+        Weekday::Monday => 5,
+        Weekday::Tuesday => 6,
+    };
+    d.days()
+        .checked_sub(back)
+        .map(Date::from_days)
+        .ok_or(TimeError::OutOfRange)
+}
+
+pub(crate) fn next_wednesday(d: Date) -> Result<Date, TimeError> {
+    let shifted = d
+        .days()
+        .checked_add(7)
+        .map(Date::from_days)
+        .ok_or(TimeError::OutOfRange)?;
+    previous_wednesday(shifted)
+}
+
 /// An immutable fixing convention. Two-calendar indices advance the spot lag
 /// on the fixing calendar before adjusting the result on the joint calendar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateIndex {
-    name: String,
-    tenor: Period,
-    fixing: Arc<BitsetCalendar>,
-    joint: Option<Arc<BitsetCalendar>>,
-    fixing_days: u32,
-    publication_days: u32,
-    convention: Bdc,
-    eom: bool,
-    dc: DayCounter,
+    pub(crate) name: String,
+    pub(crate) tenor: Period,
+    pub(crate) fixing: Arc<BitsetCalendar>,
+    pub(crate) joint: Option<Arc<BitsetCalendar>>,
+    pub(crate) fixing_days: u32,
+    pub(crate) publication_days: u32,
+    pub(crate) convention: Bdc,
+    pub(crate) eom: bool,
+    pub(crate) dc: DayCounter,
+    pub(crate) kind: IndexKind,
 }
 
 impl RateIndex {
@@ -101,10 +143,16 @@ impl RateIndex {
             convention: Bdc::Following,
             eom: false,
             dc,
+            kind: IndexKind::Standard,
         })
     }
 
-    fn named_on(name: &str, cal: BitsetCalendar, publication_days: u32, dc: DayCounter) -> Self {
+    pub(crate) fn named_on(
+        name: &str,
+        cal: BitsetCalendar,
+        publication_days: u32,
+        dc: DayCounter,
+    ) -> Self {
         Self::overnight(name, Arc::new(cal), 0, publication_days, dc)
             .expect("valid overnight convention")
     }
@@ -166,7 +214,11 @@ impl RateIndex {
         Ok(index)
     }
 
-    fn term(name: &str, tenor: Period, fixing: BitsetCalendar) -> Result<Self, RateIndexError> {
+    pub(crate) fn term(
+        name: &str,
+        tenor: Period,
+        fixing: BitsetCalendar,
+    ) -> Result<Self, RateIndexError> {
         let (convention, eom) = match tenor {
             Period::Weeks(_) => (Bdc::Following, false),
             Period::Months(_) | Period::Years(_) => (Bdc::ModifiedFollowing, true),
@@ -186,7 +238,7 @@ impl RateIndex {
     /// Keep the fixing lag on the fixing calendar but require the value
     /// date and maturity roll to be open in both markets.
     pub fn with_financial_center(mut self, other: &BitsetCalendar) -> Result<Self, RateIndexError> {
-        if self.is_overnight() {
+        if self.is_overnight() || self.kind == IndexKind::Bma {
             return Err(RateIndexError::InvalidConvention);
         }
         let label = format!("{} + {}", self.fixing.name(), other.name());
@@ -231,8 +283,21 @@ impl RateIndex {
         self.fixing_days
     }
 
-    fn check_fixing(&self, d: Date) -> Result<(), RateIndexError> {
+    pub fn is_valid_fixing_date(&self, d: Date) -> bool {
         if !self.fixing.is_business_day(d) {
+            return false;
+        }
+        if self.kind == IndexKind::Bma {
+            let Ok(wed) = previous_wednesday(d) else {
+                return false;
+            };
+            return self.fixing.business_days_between(wed, d) == 0;
+        }
+        true
+    }
+
+    fn check_fixing(&self, d: Date) -> Result<(), RateIndexError> {
+        if !self.is_valid_fixing_date(d) {
             return Err(RateIndexError::InvalidFixingDate(d));
         }
         Ok(())
@@ -273,6 +338,21 @@ impl RateIndex {
         })
     }
     pub fn maturity_date(&self, value: Date) -> Result<Date, RateIndexError> {
+        if self.kind == IndexKind::Bma {
+            let fixing_date = self.fixing.try_advance(
+                value,
+                Period::Days(-(self.fixing_days as i32)),
+                Bdc::Following,
+                false,
+            )?;
+            let next_wed = next_wednesday(fixing_date)?;
+            return Ok(self.fixing.try_advance(
+                next_wed,
+                Period::Days(self.fixing_days as i32),
+                Bdc::Following,
+                false,
+            )?);
+        }
         Ok(self.joint.as_ref().unwrap_or(&self.fixing).try_advance(
             value,
             self.tenor,
@@ -338,7 +418,10 @@ impl RateIndex {
     ) -> Result<T, RateIndexError> {
         let o = self.resolve(fixing)?;
         let growth = forecast_log_growth(o.value_date, o.maturity_date, curve, curve_clock)?;
-        let rate = growth.exp_m1() / o.year_fraction;
+        let rate = match self.kind {
+            IndexKind::Standard | IndexKind::Bma => growth.exp_m1() / o.year_fraction,
+            IndexKind::ExponentialAnnual => (growth / o.year_fraction).exp_m1(),
+        };
         rate.all_lanes_finite()
             .then_some(rate)
             .ok_or(RateIndexError::InvalidProjection)

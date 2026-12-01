@@ -23,3 +23,6 @@ pub use rate_index::*;
 
 pub mod cashflow_discount;
 pub use cashflow_discount::*;
+
+pub mod yield_adapters;
+pub use yield_adapters::*;
