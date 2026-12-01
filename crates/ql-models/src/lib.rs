@@ -39,3 +39,12 @@ pub use pdv_four_factor::*;
 
 pub mod qrh_lifted_riccati;
 pub use qrh_lifted_riccati::*;
+
+pub mod ptd_heston_and_asian;
+pub use ptd_heston_and_asian::*;
+
+pub mod cev_gjr_clv;
+pub use cev_gjr_clv::*;
+
+pub mod cir_and_ghw;
+pub use cir_and_ghw::*;
