@@ -15,6 +15,10 @@ pub enum TimeError {
     OutOfRange,
     #[error("invalid schedule: {0}")]
     InvalidSchedule(&'static str),
+    #[error("invalid cycle code: {0}")]
+    InvalidCode(&'static str),
+    #[error("invalid day count: {0}")]
+    InvalidDayCount(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

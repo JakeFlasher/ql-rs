@@ -5,16 +5,36 @@ use thiserror::Error;
 
 mod americas;
 mod east_asia;
+mod eurasia;
+pub use eurasia::{RussiaMarket, UzbekistanMarket, islamic_holidays};
 mod europe;
 pub use europe::EuropeanMarket;
 mod index_markets;
 mod india;
 mod indonesia;
+mod middle_east;
+pub use middle_east::{IsraelMarket, SaudiArabiaMarket};
+mod oceania_africa;
+pub use oceania_africa::NewZealandMarket;
 mod taiwan;
 
-const START_DAY: i32 = -25_567; // 1900-01-01 relative to 1970-01-01
-const END_DAY: i32 = 67_934; // 2155-12-31
+pub(crate) const START_DAY: i32 = -25_567; // 1900-01-01 relative to 1970-01-01
+pub(crate) const END_DAY: i32 = 67_934; // 2155-12-31
 const N_WORDS: usize = 1461;
+
+pub(crate) const fn weekday_bit(w: Weekday) -> u8 {
+    match w {
+        Weekday::Monday => 1 << 0,
+        Weekday::Tuesday => 1 << 1,
+        Weekday::Wednesday => 1 << 2,
+        Weekday::Thursday => 1 << 3,
+        Weekday::Friday => 1 << 4,
+        Weekday::Saturday => 1 << 5,
+        Weekday::Sunday => 1 << 6,
+    }
+}
+
+pub const WEEKEND_MASK_SAT_SUN: u8 = weekday_bit(Weekday::Saturday) | weekday_bit(Weekday::Sunday);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UsMarket {
@@ -51,15 +71,75 @@ pub enum CalendarMaskError {
 pub struct BitsetCalendar {
     pub name: Arc<str>,
     pub(crate) bits: [u64; N_WORDS],
+    pub(crate) weekend_mask: u8,
 }
 impl BitsetCalendar {
     pub const START: Date = Date::from_days(START_DAY);
     pub const END: Date = Date::from_days(END_DAY);
+
+    pub const fn weekday_mask(w: Weekday) -> u8 {
+        weekday_bit(w)
+    }
+
     pub fn new(name: impl Into<Arc<str>>) -> Self {
         Self {
             name: name.into(),
             bits: [0; N_WORDS],
+            weekend_mask: WEEKEND_MASK_SAT_SUN,
         }
+    }
+
+    /// Construct a calendar whose open days in `1900..=2155` and out-of-range
+    /// fallback are initialized from `weekend_mask` (`0` = all days open).
+    pub fn with_weekend_mask(name: impl Into<Arc<str>>, weekend_mask: u8) -> Self {
+        let mut c = Self {
+            name: name.into(),
+            bits: [0; N_WORDS],
+            weekend_mask: weekend_mask & 0x7f,
+        };
+        c.fill_from_weekend_mask();
+        c
+    }
+
+    /// Calendar with no weekends and no holidays (`QuantLib::NullCalendar`),
+    /// open on every civil date including outside `1900..=2155`.
+    pub fn null_calendar() -> Self {
+        Self::with_weekend_mask("Null", 0)
+    }
+
+    /// Empty bespoke calendar (`QuantLib::BespokeCalendar`) starting with no
+    /// weekends or holidays; configure weekend days via [`Self::add_weekend`]
+    /// or [`Self::with_weekend`] and date overrides via [`Self::add_holiday`].
+    pub fn bespoke(name: impl Into<Arc<str>>) -> Self {
+        Self::with_weekend_mask(name, 0)
+    }
+
+    pub fn weekend_mask(&self) -> u8 {
+        self.weekend_mask
+    }
+
+    pub fn is_weekend(&self, w: Weekday) -> bool {
+        (self.weekend_mask & weekday_bit(w)) != 0
+    }
+
+    /// Mark `w` as part of the weekend, closing all occurrences in `1900..=2155`
+    /// and adding `w` to the out-of-range weekend fallback mask.
+    pub fn add_weekend(&mut self, w: Weekday) -> &mut Self {
+        self.weekend_mask |= weekday_bit(w);
+        let mut day = START_DAY;
+        while day <= END_DAY && Date::from_days(day).weekday() != w {
+            day += 1;
+        }
+        while day <= END_DAY {
+            self.set(Date::from_days(day), false);
+            day += 7;
+        }
+        self
+    }
+
+    pub fn with_weekend(mut self, w: Weekday) -> Self {
+        self.add_weekend(w);
+        self
     }
 
     /// Build a value-owned calendar from an explicit inclusive business-day
@@ -88,9 +168,11 @@ impl BitsetCalendar {
         Ok(calendar)
     }
     pub fn weekend_only() -> Self {
-        let mut c = Self::new("Weekend");
-        c.fill_weekdays();
-        c
+        Self::with_weekend_mask("Weekend", WEEKEND_MASK_SAT_SUN)
+    }
+    /// QuantLib `WeekendsOnly` calendar (`"weekends only"`).
+    pub fn weekends_only() -> Self {
+        Self::with_weekend_mask("weekends only", WEEKEND_MASK_SAT_SUN)
     }
     pub fn target() -> Self {
         let mut c = Self::weekend_only();
@@ -233,10 +315,21 @@ impl BitsetCalendar {
         }
         c
     }
-    fn fill_weekdays(&mut self) {
+    fn fill_from_weekend_mask(&mut self) {
+        if self.weekend_mask == 0 {
+            self.bits[..N_WORDS - 1].fill(u64::MAX);
+            let last_bits = ((END_DAY - START_DAY + 1) as usize) & 63;
+            self.bits[N_WORDS - 1] = if last_bits == 0 {
+                u64::MAX
+            } else {
+                (1u64 << last_bits) - 1
+            };
+            return;
+        }
+        self.bits = [0; N_WORDS];
         for day in START_DAY..=END_DAY {
             let d = Date::from_days(day);
-            if !d.is_weekend() {
+            if (self.weekend_mask & weekday_bit(d.weekday())) == 0 {
                 self.set(d, true);
             }
         }
@@ -340,7 +433,7 @@ impl BitsetCalendar {
     #[inline(always)]
     pub fn is_business_day(&self, d: Date) -> bool {
         if d.0 < START_DAY || d.0 > END_DAY {
-            return !d.is_weekend();
+            return (self.weekend_mask & weekday_bit(d.weekday())) == 0;
         }
         let i = (d.0 - START_DAY) as usize;
         ((self.bits[i >> 6] >> (i & 63)) & 1) != 0
@@ -379,6 +472,7 @@ impl BitsetCalendar {
 
     pub fn join_holidays(&self, other: &Self, name: &str) -> Self {
         let mut c = Self::new(Arc::<str>::from(name));
+        c.weekend_mask = self.weekend_mask | other.weekend_mask;
         for i in 0..N_WORDS {
             c.bits[i] = self.bits[i] & other.bits[i];
         }
@@ -387,6 +481,7 @@ impl BitsetCalendar {
     /// A date is open if either constituent calendar is open.
     pub fn join_business_days(&self, other: &Self, name: &str) -> Self {
         let mut c = Self::new(Arc::<str>::from(name));
+        c.weekend_mask = self.weekend_mask & other.weekend_mask;
         for i in 0..N_WORDS {
             c.bits[i] = self.bits[i] | other.bits[i];
         }
@@ -622,8 +717,8 @@ impl BitsetCalendar {
         }
         // Handle portions outside the precomputed range (normally only when
         // users request dates beyond 2155/1900).
-        n + weekdays_in_half_open_range(a, b.min(i64::from(START_DAY)))
-            + weekdays_in_half_open_range(a.max(i64::from(END_DAY) + 1), b)
+        n + open_days_in_half_open_range(a, b.min(i64::from(START_DAY)), self.weekend_mask)
+            + open_days_in_half_open_range(a.max(i64::from(END_DAY) + 1), b, self.weekend_mask)
     }
     pub fn holidays_word(&self, i: usize) -> u64 {
         self.bits.get(i).copied().unwrap_or(0)
@@ -643,16 +738,24 @@ impl BitsetCalendar {
     }
 }
 
-fn weekdays_in_half_open_range(lo: i64, hi: i64) -> i64 {
+fn open_days_in_half_open_range(lo: i64, hi: i64, weekend_mask: u8) -> i64 {
     if lo >= hi {
         return 0;
     }
+    let mask = weekend_mask & 0x7f;
     let total = hi - lo;
+    if mask == 0 {
+        return total;
+    }
+    if mask == 0x7f {
+        return 0;
+    }
+    let open_per_week = 7 - i64::from(mask.count_ones());
     let full_weeks = total / 7;
     let rem = total % 7;
-    let mut count = full_weeks * 5;
+    let mut count = full_weeks * open_per_week;
     for k in 0..rem {
-        if !Date::from_days((lo + k) as i32).is_weekend() {
+        if (mask & weekday_bit(Date::from_days((lo + k) as i32).weekday())) == 0 {
             count += 1;
         }
     }
