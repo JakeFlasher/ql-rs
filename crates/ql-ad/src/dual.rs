@@ -412,46 +412,7 @@ impl<const N: usize> Default for Dual<N> {
         }
     }
 }
-impl<const N: usize> PartialEq for Dual<N> {
-    /// Equality of an AD scalar is equality of its primal value.  This keeps
-    /// `PartialEq` consistent with `PartialOrd`: derivative lanes are
-    /// metadata, not part of the mathematical scalar being compared.
-    #[inline(always)]
-    fn eq(&self, other: &Self) -> bool {
-        self.val == other.val
-    }
-}
-impl<const N: usize> PartialOrd for Dual<N> {
-    #[inline(always)]
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        self.val.partial_cmp(&o.val)
-    }
-}
-impl<const N: usize> fmt::Display for Dual<N> {
-    #[inline(always)]
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.val)
-    }
-}
 impl<const N: usize> Dual<N> {
-    #[inline(always)]
-    pub fn new(val: f64, index: usize) -> Self {
-        Self::variable(val, index)
-    }
-    #[inline(always)]
-    pub fn seed(val: f64, index: usize) -> Self {
-        Self::variable(val, index)
-    }
-
-    /// Fallible variable seeding for callers whose lane index is dynamic.
-    ///
-    /// The legacy [`Self::variable`] constructor remains allocation-free and
-    /// preserves its compatibility behavior for out-of-range indices.
-    #[inline(always)]
-    pub fn try_variable(val: f64, index: usize) -> Option<Self> {
-        (index < N).then(|| Self::variable(val, index))
-    }
-
     /// Seed one derivative lane. An out-of-range index preserves the legacy
     /// constant result; use [`Self::try_variable`] when the index is dynamic.
     #[inline(always)]
@@ -628,30 +589,6 @@ impl<const N: usize> Div<f64> for Dual<N> {
         } else {
             dual_scalar_division_slow(self, o)
         }
-    }
-}
-impl<const N: usize> AddAssign for Dual<N> {
-    #[inline(always)]
-    fn add_assign(&mut self, o: Self) {
-        *self = *self + o
-    }
-}
-impl<const N: usize> SubAssign for Dual<N> {
-    #[inline(always)]
-    fn sub_assign(&mut self, o: Self) {
-        *self = *self - o
-    }
-}
-impl<const N: usize> MulAssign for Dual<N> {
-    #[inline(always)]
-    fn mul_assign(&mut self, o: Self) {
-        *self = *self * o
-    }
-}
-impl<const N: usize> DivAssign for Dual<N> {
-    #[inline(always)]
-    fn div_assign(&mut self, o: Self) {
-        *self = *self / o
     }
 }
 impl<const N: usize> Real for Dual<N> {
@@ -999,40 +936,7 @@ impl<const N: usize> Default for Dual2<N> {
         }
     }
 }
-impl<const N: usize> PartialEq for Dual2<N> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.val == other.val
-    }
-}
-impl<const N: usize> PartialOrd for Dual2<N> {
-    #[inline]
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        self.val.partial_cmp(&o.val)
-    }
-}
-impl<const N: usize> fmt::Display for Dual2<N> {
-    #[inline]
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.val)
-    }
-}
 impl<const N: usize> Dual2<N> {
-    #[inline]
-    pub fn new(val: f64, index: usize) -> Self {
-        Self::variable(val, index)
-    }
-    #[inline]
-    pub fn seed(val: f64, index: usize) -> Self {
-        Self::variable(val, index)
-    }
-
-    /// Fallible second-order variable seeding for dynamic lane indices.
-    #[inline]
-    pub fn try_variable(val: f64, index: usize) -> Option<Self> {
-        (index < N).then(|| Self::variable(val, index))
-    }
-
     /// Seed one first-order derivative lane. Out-of-range indices preserve
     /// the legacy constant result; use [`Self::try_variable`] dynamically.
     #[inline]
@@ -1350,30 +1254,6 @@ impl<const N: usize> Div<f64> for Dual2<N> {
         } else {
             dual2_scalar_division_slow(self, o)
         }
-    }
-}
-impl<const N: usize> AddAssign for Dual2<N> {
-    #[inline]
-    fn add_assign(&mut self, o: Self) {
-        *self = *self + o
-    }
-}
-impl<const N: usize> SubAssign for Dual2<N> {
-    #[inline]
-    fn sub_assign(&mut self, o: Self) {
-        *self = *self - o
-    }
-}
-impl<const N: usize> MulAssign for Dual2<N> {
-    #[inline]
-    fn mul_assign(&mut self, o: Self) {
-        *self = *self * o
-    }
-}
-impl<const N: usize> DivAssign for Dual2<N> {
-    #[inline]
-    fn div_assign(&mut self, o: Self) {
-        *self = *self / o
     }
 }
 impl<const N: usize> Real for Dual2<N> {
@@ -1872,63 +1752,106 @@ impl<const N: usize> Real for Dual2<N> {
     }
 }
 
-// Scalar-left convenience operators used in generic formulas.
-impl<const N: usize> Add<Dual<N>> for f64 {
-    type Output = Dual<N>;
-    #[inline(always)]
-    fn add(self, r: Dual<N>) -> Dual<N> {
-        r + self
-    }
+macro_rules! impl_dual_common {
+    ($ty:ident, #[$inline:meta]) => {
+        impl<const N: usize> PartialEq for $ty<N> {
+            /// Equality of an AD scalar is equality of its primal value.  This keeps
+            /// `PartialEq` consistent with `PartialOrd`: derivative lanes are
+            /// metadata, not part of the mathematical scalar being compared.
+            #[$inline]
+            fn eq(&self, other: &Self) -> bool {
+                self.val == other.val
+            }
+        }
+        impl<const N: usize> PartialOrd for $ty<N> {
+            #[$inline]
+            fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+                self.val.partial_cmp(&o.val)
+            }
+        }
+        impl<const N: usize> fmt::Display for $ty<N> {
+            #[$inline]
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.val)
+            }
+        }
+        impl<const N: usize> $ty<N> {
+            #[$inline]
+            pub fn new(val: f64, index: usize) -> Self {
+                Self::variable(val, index)
+            }
+            #[$inline]
+            pub fn seed(val: f64, index: usize) -> Self {
+                Self::variable(val, index)
+            }
+
+            /// Fallible variable seeding for callers whose lane index is dynamic.
+            ///
+            /// The legacy [`Self::variable`] constructor remains allocation-free and
+            /// preserves its compatibility behavior for out-of-range indices.
+            #[$inline]
+            pub fn try_variable(val: f64, index: usize) -> Option<Self> {
+                (index < N).then(|| Self::variable(val, index))
+            }
+        }
+        impl<const N: usize> AddAssign for $ty<N> {
+            #[$inline]
+            fn add_assign(&mut self, o: Self) {
+                *self = *self + o
+            }
+        }
+        impl<const N: usize> SubAssign for $ty<N> {
+            #[$inline]
+            fn sub_assign(&mut self, o: Self) {
+                *self = *self - o
+            }
+        }
+        impl<const N: usize> MulAssign for $ty<N> {
+            #[$inline]
+            fn mul_assign(&mut self, o: Self) {
+                *self = *self * o
+            }
+        }
+        impl<const N: usize> DivAssign for $ty<N> {
+            #[$inline]
+            fn div_assign(&mut self, o: Self) {
+                *self = *self / o
+            }
+        }
+        // Scalar-left convenience operators used in generic formulas.
+        impl<const N: usize> Add<$ty<N>> for f64 {
+            type Output = $ty<N>;
+            #[$inline]
+            fn add(self, r: $ty<N>) -> $ty<N> {
+                r + self
+            }
+        }
+        impl<const N: usize> Sub<$ty<N>> for f64 {
+            type Output = $ty<N>;
+            #[$inline]
+            fn sub(self, r: $ty<N>) -> $ty<N> {
+                $ty::from_value(self) - r
+            }
+        }
+        impl<const N: usize> Mul<$ty<N>> for f64 {
+            type Output = $ty<N>;
+            #[$inline]
+            fn mul(self, r: $ty<N>) -> $ty<N> {
+                r * self
+            }
+        }
+        impl<const N: usize> Div<$ty<N>> for f64 {
+            type Output = $ty<N>;
+            #[$inline]
+            fn div(self, r: $ty<N>) -> $ty<N> {
+                $ty::from_value(self) / r
+            }
+        }
+    };
 }
-impl<const N: usize> Sub<Dual<N>> for f64 {
-    type Output = Dual<N>;
-    #[inline(always)]
-    fn sub(self, r: Dual<N>) -> Dual<N> {
-        Dual::from_value(self) - r
-    }
-}
-impl<const N: usize> Mul<Dual<N>> for f64 {
-    type Output = Dual<N>;
-    #[inline(always)]
-    fn mul(self, r: Dual<N>) -> Dual<N> {
-        r * self
-    }
-}
-impl<const N: usize> Div<Dual<N>> for f64 {
-    type Output = Dual<N>;
-    #[inline(always)]
-    fn div(self, r: Dual<N>) -> Dual<N> {
-        Dual::from_value(self) / r
-    }
-}
-impl<const N: usize> Add<Dual2<N>> for f64 {
-    type Output = Dual2<N>;
-    #[inline]
-    fn add(self, r: Dual2<N>) -> Dual2<N> {
-        r + self
-    }
-}
-impl<const N: usize> Sub<Dual2<N>> for f64 {
-    type Output = Dual2<N>;
-    #[inline]
-    fn sub(self, r: Dual2<N>) -> Dual2<N> {
-        Dual2::from_value(self) - r
-    }
-}
-impl<const N: usize> Mul<Dual2<N>> for f64 {
-    type Output = Dual2<N>;
-    #[inline]
-    fn mul(self, r: Dual2<N>) -> Dual2<N> {
-        r * self
-    }
-}
-impl<const N: usize> Div<Dual2<N>> for f64 {
-    type Output = Dual2<N>;
-    #[inline]
-    fn div(self, r: Dual2<N>) -> Dual2<N> {
-        Dual2::from_value(self) / r
-    }
-}
+
+impl_dual_common!(Dual, #[inline(always)]);
+impl_dual_common!(Dual2, #[inline]);
 
 #[cfg(test)]
 mod tests {

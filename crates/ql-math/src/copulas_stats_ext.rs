@@ -29,21 +29,56 @@ fn clamp_prob_closed<T: Real>(x: T) -> Option<T> {
     Some(x.max_val(T::zero()).min_val(T::one()))
 }
 
+#[inline]
+fn check_param_range<T: Real>(theta: T, lo: f64, hi: f64) -> Result<(), MathError> {
+    if !theta.all_lanes_finite() {
+        return Err(MathError::NonFiniteEvaluation);
+    }
+    if theta.val() < lo || theta.val() > hi {
+        return Err(MathError::NotBracketed);
+    }
+    Ok(())
+}
+
+#[inline]
+fn eval_copula_checked<T: Real, F: FnOnce(T, T) -> T>(
+    u: T,
+    v: T,
+    param_check: Result<(), MathError>,
+    eval: F,
+) -> Result<T, MathError> {
+    check_unit_prob(u, v)?;
+    param_check?;
+    Ok(eval(u, v))
+}
+
+#[inline]
+fn eval_copula_clamped<T: Real, F: FnOnce(T, T) -> T>(
+    u: T,
+    v: T,
+    param_check: Result<(), MathError>,
+    eval: F,
+) -> T {
+    if param_check.is_err() {
+        return T::from_f64(f64::NAN);
+    }
+    let (Some(u), Some(v)) = (clamp_prob_closed(u), clamp_prob_closed(v)) else {
+        return T::from_f64(f64::NAN);
+    };
+    eval(u, v)
+}
+
 /// Product / independence copula $C(u, v) = u v$ (`QuantLib::IndependentCopula`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct IndependentCopula;
 
 impl IndependentCopula {
     pub fn cdf<T: Real>(&self, u: T, v: T) -> T {
-        let (Some(u), Some(v)) = (clamp_prob_closed(u), clamp_prob_closed(v)) else {
-            return T::from_f64(f64::NAN);
-        };
-        u * v
+        eval_copula_clamped(u, v, Ok(()), |u, v| u * v)
     }
 
     pub fn try_cdf<T: Real>(&self, u: T, v: T) -> Result<T, MathError> {
-        check_unit_prob(u, v)?;
-        Ok(u * v)
+        eval_copula_checked(u, v, Ok(()), |u, v| u * v)
     }
 }
 
@@ -54,15 +89,11 @@ pub struct MinCopula;
 
 impl MinCopula {
     pub fn cdf<T: Real>(&self, u: T, v: T) -> T {
-        let (Some(u), Some(v)) = (clamp_prob_closed(u), clamp_prob_closed(v)) else {
-            return T::from_f64(f64::NAN);
-        };
-        (u + v - T::one()).max_val(T::zero())
+        eval_copula_clamped(u, v, Ok(()), |u, v| (u + v - T::one()).max_val(T::zero()))
     }
 
     pub fn try_cdf<T: Real>(&self, u: T, v: T) -> Result<T, MathError> {
-        check_unit_prob(u, v)?;
-        Ok((u + v - T::one()).max_val(T::zero()))
+        eval_copula_checked(u, v, Ok(()), |u, v| (u + v - T::one()).max_val(T::zero()))
     }
 }
 
@@ -73,15 +104,11 @@ pub struct MaxCopula;
 
 impl MaxCopula {
     pub fn cdf<T: Real>(&self, u: T, v: T) -> T {
-        let (Some(u), Some(v)) = (clamp_prob_closed(u), clamp_prob_closed(v)) else {
-            return T::from_f64(f64::NAN);
-        };
-        u.min_val(v)
+        eval_copula_clamped(u, v, Ok(()), |u, v| u.min_val(v))
     }
 
     pub fn try_cdf<T: Real>(&self, u: T, v: T) -> Result<T, MathError> {
-        check_unit_prob(u, v)?;
-        Ok(u.min_val(v))
+        eval_copula_checked(u, v, Ok(()), |u, v| u.min_val(v))
     }
 }
 
@@ -97,24 +124,13 @@ pub struct PlackettCopula<T: Real> {
 
 impl<T: Real> PlackettCopula<T> {
     pub fn try_cdf(&self, u: T, v: T) -> Result<T, MathError> {
-        check_unit_prob(u, v)?;
-        if !self.theta.all_lanes_finite() {
-            return Err(MathError::NonFiniteEvaluation);
-        }
-        if self.theta.val() < 0.0 {
-            return Err(MathError::NotBracketed);
-        }
-        Ok(self.eval_unchecked(u, v))
+        let ok = check_param_range(self.theta, 0.0, f64::INFINITY);
+        eval_copula_checked(u, v, ok, |u, v| self.eval_unchecked(u, v))
     }
 
     pub fn cdf(&self, u: T, v: T) -> T {
-        if !self.theta.all_lanes_finite() || self.theta.val() < 0.0 {
-            return T::from_f64(f64::NAN);
-        }
-        let (Some(u), Some(v)) = (clamp_prob_closed(u), clamp_prob_closed(v)) else {
-            return T::from_f64(f64::NAN);
-        };
-        self.eval_unchecked(u, v)
+        let ok = check_param_range(self.theta, 0.0, f64::INFINITY);
+        eval_copula_clamped(u, v, ok, |u, v| self.eval_unchecked(u, v))
     }
 
     fn eval_unchecked(&self, u: T, v: T) -> T {
@@ -155,24 +171,13 @@ pub struct AliMikhailHaqCopula<T: Real> {
 
 impl<T: Real> AliMikhailHaqCopula<T> {
     pub fn try_cdf(&self, u: T, v: T) -> Result<T, MathError> {
-        check_unit_prob(u, v)?;
-        if !self.theta.all_lanes_finite() {
-            return Err(MathError::NonFiniteEvaluation);
-        }
-        if self.theta.val() < -1.0 || self.theta.val() > 1.0 {
-            return Err(MathError::NotBracketed);
-        }
-        Ok(self.eval_unchecked(u, v))
+        let ok = check_param_range(self.theta, -1.0, 1.0);
+        eval_copula_checked(u, v, ok, |u, v| self.eval_unchecked(u, v))
     }
 
     pub fn cdf(&self, u: T, v: T) -> T {
-        if !self.theta.all_lanes_finite() || self.theta.val() < -1.0 || self.theta.val() > 1.0 {
-            return T::from_f64(f64::NAN);
-        }
-        let (Some(u), Some(v)) = (clamp_prob_closed(u), clamp_prob_closed(v)) else {
-            return T::from_f64(f64::NAN);
-        };
-        self.eval_unchecked(u, v)
+        let ok = check_param_range(self.theta, -1.0, 1.0);
+        eval_copula_clamped(u, v, ok, |u, v| self.eval_unchecked(u, v))
     }
 
     fn eval_unchecked(&self, u: T, v: T) -> T {
@@ -194,24 +199,13 @@ pub struct GalambosCopula<T: Real> {
 
 impl<T: Real> GalambosCopula<T> {
     pub fn try_cdf(&self, u: T, v: T) -> Result<T, MathError> {
-        check_unit_prob(u, v)?;
-        if !self.theta.all_lanes_finite() {
-            return Err(MathError::NonFiniteEvaluation);
-        }
-        if self.theta.val() < 0.0 {
-            return Err(MathError::NotBracketed);
-        }
-        Ok(self.eval_unchecked(u, v))
+        let ok = check_param_range(self.theta, 0.0, f64::INFINITY);
+        eval_copula_checked(u, v, ok, |u, v| self.eval_unchecked(u, v))
     }
 
     pub fn cdf(&self, u: T, v: T) -> T {
-        if !self.theta.all_lanes_finite() || self.theta.val() < 0.0 {
-            return T::from_f64(f64::NAN);
-        }
-        let (Some(u), Some(v)) = (clamp_prob_closed(u), clamp_prob_closed(v)) else {
-            return T::from_f64(f64::NAN);
-        };
-        self.eval_unchecked(u, v)
+        let ok = check_param_range(self.theta, 0.0, f64::INFINITY);
+        eval_copula_clamped(u, v, ok, |u, v| self.eval_unchecked(u, v))
     }
 
     fn eval_unchecked(&self, u: T, v: T) -> T {
@@ -254,24 +248,13 @@ pub struct HuslerReissCopula<T: Real> {
 
 impl<T: Real> HuslerReissCopula<T> {
     pub fn try_cdf(&self, u: T, v: T) -> Result<T, MathError> {
-        check_unit_prob(u, v)?;
-        if !self.theta.all_lanes_finite() {
-            return Err(MathError::NonFiniteEvaluation);
-        }
-        if self.theta.val() < 0.0 {
-            return Err(MathError::NotBracketed);
-        }
-        Ok(self.eval_unchecked(u, v))
+        let ok = check_param_range(self.theta, 0.0, f64::INFINITY);
+        eval_copula_checked(u, v, ok, |u, v| self.eval_unchecked(u, v))
     }
 
     pub fn cdf(&self, u: T, v: T) -> T {
-        if !self.theta.all_lanes_finite() || self.theta.val() < 0.0 {
-            return T::from_f64(f64::NAN);
-        }
-        let (Some(u), Some(v)) = (clamp_prob_closed(u), clamp_prob_closed(v)) else {
-            return T::from_f64(f64::NAN);
-        };
-        self.eval_unchecked(u, v)
+        let ok = check_param_range(self.theta, 0.0, f64::INFINITY);
+        eval_copula_clamped(u, v, ok, |u, v| self.eval_unchecked(u, v))
     }
 
     fn eval_unchecked(&self, u: T, v: T) -> T {
@@ -328,6 +311,12 @@ impl<T: Real> MarshallOlkinCopula<T> {
 // ============================================================================
 // 2. Special Functions & Probability Distributions
 // ============================================================================
+
+/// Natural logarithm of $|\Gamma(z)|$, delegating to `libm::lgamma`.
+#[inline]
+pub fn lgamma_f64(z: f64) -> f64 {
+    libm::lgamma(z)
+}
 
 /// Exact Stirling remainder $\delta(a) = \ln\Gamma(a + 1) - (a + 1/2)\ln a + a - \frac{1}{2}\ln(2\pi)$
 /// for $a \ge 10$.

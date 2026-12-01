@@ -55,54 +55,6 @@ impl MvnQmcConfig {
     }
 }
 
-fn std_norm_cdf(x: f64) -> f64 {
-    // erf is available through libm on all supported targets.
-    0.5 * (1.0 + libm::erf(x / 2.0_f64.sqrt()))
-}
-fn inv_norm(p: f64) -> f64 {
-    // Acklam's approximation, with endpoint clamping for QMC points.
-    let p = p.clamp(1e-15, 1.0 - 1e-15);
-    const A: [f64; 6] = [
-        -39.6968302866538,
-        220.946098424521,
-        -275.928510446969,
-        138.357751867269,
-        -30.6647980661472,
-        2.50662827745924,
-    ];
-    const B: [f64; 5] = [
-        -54.4760987982241,
-        161.585836858041,
-        -155.698979859887,
-        66.8013118877197,
-        -13.2806815528857,
-    ];
-    const C: [f64; 6] = [
-        -0.00778489400243029,
-        -0.322396458041136,
-        -2.40075827716184,
-        -2.54973253934373,
-        4.37466414146497,
-        2.93816398269878,
-    ];
-    const D: [f64; 4] = [
-        0.00778469570904146,
-        0.32246712907004,
-        2.445134137143,
-        3.75440866190742,
-    ];
-    let horner = |co: &[f64], q: f64| co.iter().rev().fold(0.0, |x, &c| x * q + c);
-    if p < 0.02425 {
-        let q = (-2.0 * p.ln()).sqrt();
-        horner(&C, q) / (horner(&D, q) * q + 1.0)
-    } else if p > 1.0 - 0.02425 {
-        -inv_norm(1.0 - p)
-    } else {
-        let q = p - 0.5;
-        let r = q * q;
-        horner(&A, r) * q / (horner(&B, r) * r + 1.0)
-    }
-}
 fn halton(mut n: usize, base: usize) -> f64 {
     let mut f = 1.0 / base as f64;
     let mut x = 0.0;
@@ -183,7 +135,9 @@ fn mvn_rect_f64(
     }
     let l = cholesky(corr)?;
     if d == 1 {
-        return Ok(std_norm_cdf(upper[0]) - std_norm_cdf(lower[0]));
+        return Ok(
+            crate::distributions::norm_cdf(upper[0]) - crate::distributions::norm_cdf(lower[0])
+        );
     }
     if d == 2 {
         let rho = corr[0][1].clamp(-1.0, 1.0);
@@ -195,7 +149,10 @@ fn mvn_rect_f64(
     let shifts = 8usize.min(n);
     let mut total = 0.0;
     for sh in 0..shifts {
-        let shift = ((cfg.seed.wrapping_add(sh as u64 * 0x9e3779b97f4a7c15)) as f64
+        let shift = ((cfg
+            .seed
+            .wrapping_add((sh as u64).wrapping_mul(0x9e3779b97f4a7c15)))
+            as f64
             / u64::MAX as f64)
             .fract();
         let mut count = 0usize;
@@ -206,7 +163,7 @@ fn mvn_rect_f64(
                 let u = (halton(q + 1 + sh * 131, prime_at(k)) + shift)
                     .fract()
                     .clamp(1e-14, 1.0 - 1e-14);
-                let z = inv_norm(u);
+                let z = crate::distributions::inv_norm_cdf_f64(u.clamp(1e-15, 1.0 - 1e-15));
                 let lo = lower[k];
                 let hi = upper[k];
                 // SOV acceptance is unbiased albeit less efficient than a full
@@ -231,7 +188,9 @@ fn bvn_rect(a: f64, b: f64, c: f64, d: f64, rho: f64) -> f64 {
     (bvn(b, d) - bvn(a, d) - bvn(b, c) + bvn(a, c)).clamp(0.0, 1.0)
 }
 fn finite_lift<T: Real + 'static>(inputs: &[T], value: f64, f: impl Fn(&[f64]) -> f64) -> T {
-    if inputs.is_empty() {
+    if inputs.is_empty()
+        || (!T::needs_second_order() && inputs.iter().all(|v| !v.has_nonzero_derivative_lanes()))
+    {
         return T::from_f64(value);
     }
     let x: Vec<f64> = inputs.iter().map(|v| v.val()).collect();
@@ -545,11 +504,15 @@ fn mvt_rect_f64(
     for q in 0..n {
         let mut y = vec![0.0; d];
         for (k, value) in y.iter_mut().enumerate() {
-            *value = inv_norm(halton(q + 1, prime_at(k)));
+            *value = crate::distributions::inv_norm_cdf_f64(
+                halton(q + 1, prime_at(k)).clamp(1e-15, 1.0 - 1e-15),
+            );
         }
         // Wilson--Hilferty inverse chi-square is smooth, deterministic and
         // sufficiently accurate for rectangle probabilities/QMC calibration.
-        let z = inv_norm(halton(q + 1, prime_at(d)));
+        let z = crate::distributions::inv_norm_cdf_f64(
+            halton(q + 1, prime_at(d)).clamp(1e-15, 1.0 - 1e-15),
+        );
         let chi = nu
             * (1.0 - 2.0 / (9.0 * nu) + z * (2.0 / (9.0 * nu)).sqrt())
                 .powi(3)

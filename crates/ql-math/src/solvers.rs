@@ -15,6 +15,76 @@ pub enum MathError {
 
 /// Compatibility spelling used by solver-service callers.
 pub type SolverError = MathError;
+
+pub fn checked_small_solve<T: Real, const N: usize>(
+    mut a: [[T; N]; N],
+    mut b: [T; N],
+) -> Option<[T; N]> {
+    for i in 0..N {
+        if a[i]
+            .iter()
+            .chain(std::iter::once(&b[i]))
+            .any(|x| !x.all_lanes_finite())
+        {
+            return None;
+        }
+        let scale = a[i].iter().map(|x| x.val().abs()).fold(0.0, f64::max);
+        if scale == 0.0 {
+            return None;
+        }
+        for value in &mut a[i] {
+            *value = *value / scale;
+        }
+        b[i] = b[i] / scale;
+    }
+    let (original, rhs) = (a, b);
+    for i in 0..N {
+        let p = (i..N).max_by(|&r, &q| a[r][i].val().abs().total_cmp(&a[q][i].val().abs()))?;
+        a.swap(i, p);
+        b.swap(i, p);
+        let pivot = a[i][i];
+        if !pivot.all_lanes_finite() || pivot.val() == 0.0 {
+            return None;
+        }
+        for value in &mut a[i][i..] {
+            *value /= pivot;
+        }
+        b[i] /= pivot;
+        let row = a[i];
+        let target = b[i];
+        for r in i + 1..N {
+            let factor = a[r][i];
+            for (value, &coefficient) in a[r][i..].iter_mut().zip(&row[i..]) {
+                *value -= factor * coefficient;
+            }
+            b[r] -= factor * target;
+        }
+    }
+    let mut x = [T::zero(); N];
+    for i in (0..N).rev() {
+        let mut value = b[i];
+        for (&coefficient, &unknown) in a[i][i + 1..].iter().zip(&x[i + 1..]) {
+            value -= coefficient * unknown;
+        }
+        x[i] = value;
+    }
+    if x.iter().any(|x| !x.all_lanes_finite()) {
+        return None;
+    }
+    for i in 0..N {
+        let mut value = -rhs[i];
+        let mut scale = rhs[i].val().abs();
+        for (&coefficient, &unknown) in original[i].iter().zip(&x) {
+            let term = coefficient * unknown;
+            value += term;
+            scale += term.val().abs();
+        }
+        if !value.all_lanes_finite() || value.val().abs() > 1e-12 * scale.max(f64::MIN_POSITIVE) {
+            return None;
+        }
+    }
+    Some(x)
+}
 pub fn brent_solve<F: FnMut(f64) -> f64>(
     mut f: F,
     mut a: f64,
@@ -225,101 +295,15 @@ pub fn halley_solve<F: FnMut(f64) -> (f64, f64, f64)>(
 /// Scale-invariant implicit lifting of a simple root.
 /// Checks all stored forward lanes; reverse scalars check primal storage only.
 pub fn brent_solve_ad<T: Real, F: FnMut(T) -> T>(
-    mut f: F,
+    f: F,
     a: f64,
     b: f64,
     tol: f64,
     max_iter: usize,
 ) -> Result<T, MathError> {
-    let saved = ql_ad::TapeScope::try_with_active(|t| (t.len(), t.mark()));
-    let result = (|| {
-        let root = brent_root_detached(&mut f, a, b, tol, max_iter, saved)?;
-        let lo = a.min(b);
-        let hi = a.max(b);
-        let derivatives = |f: &mut F, h_nom: f64, detach_tape: bool| {
-            let span = hi - lo;
-            let mut h = if span > 0.0 {
-                h_nom.min(0.25 * span)
-            } else {
-                h_nom
-            };
-            // Keep probes inside the bracket, including sqrt/log domain edges.
-            if root > lo && root < hi {
-                h = h.min(0.01 * (root - lo).min(hi - root));
-            }
-            let mut points = if root == lo {
-                (root, root + h, root + 2.0 * h)
-            } else if root == hi {
-                (root - 2.0 * h, root - h, root)
-            } else {
-                (root - h, root, root + h)
-            };
-            // A tiny bracket can contain three distinct f64 abscissae even
-            // though the nominal step rounds to zero.  Use adjacent
-            // representable points before giving up on the derivative jet.
-            if points.0 == points.1 || points.1 == points.2 {
-                points = if root > lo && root < hi {
-                    (root.next_down(), root, root.next_up())
-                } else if root == lo {
-                    let x1 = root.next_up();
-                    (root, x1, x1.next_up())
-                } else {
-                    let x1 = root.next_down();
-                    (x1.next_down(), x1, root)
-                };
-            }
-            let (x0, x1, x2) = points;
-            if x0 == x1 || x1 == x2 || !x0.is_finite() || !x1.is_finite() || !x2.is_finite() {
-                return Err(MathError::NonFiniteEvaluation);
-            }
-            let checkpoint = saved.filter(|_| detach_tape);
-            let f0 = probe_detached(f, x0, checkpoint);
-            let f1 = probe_detached(f, x1, checkpoint);
-            let f2 = probe_detached(f, x2, checkpoint);
-            if !f0.all_lanes_finite() || !f1.all_lanes_finite() || !f2.all_lanes_finite() {
-                return Err(MathError::NonFiniteEvaluation);
-            }
-            // Use the actual representable spacing, not the nominal h.
-            let left = (f1 - f0) / (x1 - x0);
-            let right = (f2 - f1) / (x2 - x1);
-            let curvature = (right - left) / (x2 - x0);
-            let slope = left + curvature * (2.0 * root - x0 - x1);
-            let curvature = curvature * 2.0;
-            if !slope.all_lanes_finite() || !curvature.all_lanes_finite() {
-                return Err(MathError::NonFiniteEvaluation);
-            }
-            Ok((slope, curvature.val()))
-        };
-        let h = 1e-7 * (1.0 + root.abs());
-        let (fx_detached, _) = derivatives(&mut f, h, true)?;
-        let (fx_half, _) = derivatives(&mut f, 0.5 * h, true)?;
-        let scale = fx_detached.val().abs();
-        if !fx_detached.val().is_finite()
-            || scale == 0.0
-            || !fx_half.val().is_finite()
-            || (fx_half.val() - fx_detached.val()).abs() > 0.25 * scale.max(fx_half.val().abs())
-        {
-            return Err(MathError::Singular);
-        }
-        // A wider stencil avoids cancellation in the second difference; the
-        // smaller full/half steps above discriminate simple from multiple roots.
-        let (_, fxx) = derivatives(&mut f, 1e-4 * (1.0 + root.abs()), true)?;
-        if !fxx.is_finite() {
-            return Err(MathError::Singular);
-        }
-        // Retain one slope stencil on a reverse tape for the mixed partials.
-        // Forward scalars already carry those lanes in the diagnostic slope.
-        let fx = if saved.is_some() {
-            derivatives(&mut f, h, false)?.0
-        } else {
-            fx_detached
-        };
-        lift_scaled_root(root, f, fx, fxx)
-    })();
-    if let Some((len, mark)) = saved.filter(|_| result.is_err()) {
-        ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-    }
-    result
+    crate::solvers_opt_ext::lift_scalar_root_with_stencil(f, Some(a.min(b)), Some(a.max(b)), |fp| {
+        brent_solve(fp, a, b, tol, max_iter)
+    })
 }
 
 /// Lift a simple Brent root using exact root derivatives, without finite differences.
@@ -336,7 +320,7 @@ pub fn brent_solve_ad_analytic<T: Real, F: FnMut(T) -> T, D: FnOnce(f64) -> (T, 
 ) -> Result<T, MathError> {
     let saved = ql_ad::TapeScope::try_with_active(|t| (t.len(), t.mark()));
     let result = (|| {
-        let root = brent_root_detached(&mut f, a, b, tol, max_iter, saved)?;
+        let root = solve_root_detached(&mut f, saved, |fp| brent_solve(fp, a, b, tol, max_iter))?;
         let (fx, fxx) = derivatives(root);
         lift_scaled_root(root, f, fx, fxx)
     })();
@@ -346,33 +330,29 @@ pub fn brent_solve_ad_analytic<T: Real, F: FnMut(T) -> T, D: FnOnce(f64) -> (T, 
     result
 }
 
-fn brent_root_detached<T: Real, F: FnMut(T) -> T>(
+pub(crate) fn solve_root_detached<T, F, S>(
     f: &mut F,
-    a: f64,
-    b: f64,
-    tol: f64,
-    max_iter: usize,
     saved: Option<(usize, usize)>,
-) -> Result<f64, MathError> {
+    solve_primal: S,
+) -> Result<f64, MathError>
+where
+    T: Real,
+    F: FnMut(T) -> T,
+    S: FnOnce(&mut dyn FnMut(f64) -> f64) -> Result<f64, MathError>,
+{
     let mut nonfinite = false;
-    let root = brent_solve(
-        |x| {
-            let y = f(T::from_f64(x));
-            if let Some((len, mark)) = saved {
-                ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-            }
-            if y.all_lanes_finite() {
-                y.val()
-            } else {
-                nonfinite = true;
-                f64::NAN
-            }
-        },
-        a,
-        b,
-        tol,
-        max_iter,
-    );
+    let root = solve_primal(&mut |x| {
+        let y = f(T::from_f64(x));
+        if let Some((len, mark)) = saved {
+            ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
+        }
+        if y.all_lanes_finite() {
+            y.val()
+        } else {
+            nonfinite = true;
+            f64::NAN
+        }
+    });
     if nonfinite {
         Err(MathError::NonFiniteEvaluation)
     } else {
@@ -380,7 +360,7 @@ fn brent_root_detached<T: Real, F: FnMut(T) -> T>(
     }
 }
 
-fn lift_scaled_root<T: Real, F: FnMut(T) -> T>(
+pub(crate) fn lift_scaled_root<T: Real, F: FnMut(T) -> T>(
     root: f64,
     mut f: F,
     fx: T,
@@ -415,7 +395,7 @@ fn lift_scaled_root<T: Real, F: FnMut(T) -> T>(
 }
 
 #[inline(always)]
-fn probe_detached<T: Real, F: FnMut(T) -> T>(
+pub(crate) fn probe_detached<T: Real, F: FnMut(T) -> T>(
     f: &mut F,
     x: f64,
     saved: Option<(usize, usize)>,
@@ -518,272 +498,4 @@ where
         }
     }
     Err(MathError::MaxIterations)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ql_ad::{Dual, Dual2, TapeScope, TapeVar};
-
-    fn close(actual: f64, expected: f64) {
-        assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
-    }
-
-    #[test]
-    fn detached_probes_preserve_unrecorded_lanes_and_discard_recorded_nodes() {
-        let _guard = TapeScope::guard_with_hessian();
-        let p = TapeScope::with_active(|t| {
-            let p = t.input(2.0);
-            t.set_mark();
-            p
-        });
-        let saved = Some((1, 1));
-        let forward = Dual2::<1>::variable(2.0, 0);
-        let y = probe_detached(&mut |x: Dual2<1>| x * forward * forward - 1.0, 0.5, saved);
-        assert_eq!(
-            y,
-            Dual2::<1> {
-                val: 1.0,
-                d1: [2.0],
-                d2: [[1.0]]
-            }
-        );
-        let y = probe_detached(&mut |_| p, 0.5, saved);
-        assert_eq!(y.idx, p.idx);
-        let y = probe_detached(&mut |x: TapeVar| x * p - 1.0, 0.5, saved);
-        assert_eq!(y.idx, ql_ad::CONST_IDX);
-        close(y.val, 0.0);
-        assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
-    }
-
-    #[test]
-    fn brent_multi_op_reverse_mixed_hessian_matches_dual2() {
-        let p = Dual2::<1>::variable(2.0, 0);
-        let mut forward_calls = 0;
-        let expected = brent_solve_ad(
-            |x: Dual2<1>| {
-                forward_calls += 1;
-                x * p - 1.0
-            },
-            0.1,
-            2.0,
-            1e-13,
-            100,
-        )
-        .unwrap();
-        let guard = TapeScope::guard_with_hessian();
-        let p = TapeScope::with_active(|t| t.input(2.0));
-        let mut reverse_calls = 0;
-        let root = brent_solve_ad(
-            |x: TapeVar| {
-                reverse_calls += 1;
-                x * p - 1.0
-            },
-            0.1,
-            2.0,
-            1e-13,
-            100,
-        )
-        .unwrap();
-        assert_eq!(reverse_calls, forward_calls + 3);
-        let tape = guard.stop().unwrap();
-        let reverse_gradient = tape.gradient_from(root).gradient(p);
-        let (value, gradient, hessian) = tape.value_grad_and_hessian(&root, &[p]);
-        for (actual, forward, exact) in [
-            (value, expected.val, 0.5),
-            (reverse_gradient, expected.d1[0], -0.25),
-            (gradient[0], expected.d1[0], -0.25),
-            (hessian[0][0], expected.d2[0][0], 0.25),
-        ] {
-            assert!((actual - forward).abs() < 1e-9, "{actual} != {forward}");
-            assert!((actual - exact).abs() < 1e-9, "{actual} != {exact}");
-        }
-    }
-
-    #[test]
-    fn brent_multi_op_singular_root_restores_hessian_checkpoint() {
-        let _guard = TapeScope::guard_with_hessian();
-        let p = TapeScope::with_active(|t| {
-            let p = t.input(2.0);
-            t.set_mark();
-            p
-        });
-        assert_eq!(
-            brent_solve_ad(|x: TapeVar| (x * p - 1.0).powf(3.0), 0.0, 1.0, 1e-13, 100),
-            Err(MathError::Singular)
-        );
-        assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
-    }
-
-    #[test]
-    fn analytical_brent_uses_no_derivative_probes_and_rejects_multiple_roots() {
-        let mut brent_calls = 0;
-        brent_solve(
-            |x| {
-                brent_calls += 1;
-                x * x - 2.0
-            },
-            0.0,
-            2.0,
-            1e-13,
-            100,
-        )
-        .unwrap();
-        let mut residual_calls = 0;
-        let mut derivative_calls = 0;
-        let root = brent_solve_ad_analytic(
-            |x: f64| {
-                residual_calls += 1;
-                x * x - 2.0
-            },
-            |x| {
-                derivative_calls += 1;
-                (2.0 * x, 2.0)
-            },
-            0.0,
-            2.0,
-            1e-13,
-            100,
-        )
-        .unwrap();
-        close(root, 2.0_f64.sqrt());
-        assert_eq!((residual_calls, derivative_calls), (brent_calls + 1, 1));
-        assert_eq!(
-            brent_solve_ad_analytic(
-                |x: f64| x.powi(3),
-                |x| (3.0 * x * x, 6.0 * x),
-                -1.0,
-                1.0,
-                1e-13,
-                100
-            ),
-            Err(MathError::Singular)
-        );
-        assert_eq!(
-            brent_solve_ad_analytic(|x: f64| x - 1.0, |_| (1.0, 0.0), 1.0, 1.0, 0.0, 0),
-            Ok(1.0)
-        );
-    }
-
-    #[test]
-    fn analytical_brent_exact_mixed_hessians_are_scale_invariant() {
-        fn root<T: Real>(p: T, q: T, scale: f64) -> T {
-            brent_solve_ad_analytic(
-                |x| (q * x * x - p) * scale,
-                |x| ((q * (2.0 * x)) * scale, (2.0 * q.val()) * scale),
-                0.0,
-                2.0,
-                1e-13,
-                100,
-            )
-            .unwrap()
-        }
-        let expected = (Dual2::<2>::variable(2.0, 0) / Dual2::variable(3.0, 1)).sqrt();
-        for scale in [1e-200, 1.0, 1e200] {
-            let dual = root(Dual::<2>::variable(2.0, 0), Dual::variable(3.0, 1), scale);
-            let dual2 = root(Dual2::<2>::variable(2.0, 0), Dual2::variable(3.0, 1), scale);
-            let guard = TapeScope::guard_with_hessian();
-            let vars = TapeScope::with_active(|t| [t.input(2.0), t.input(3.0)]);
-            let out = root(vars[0], vars[1], scale);
-            let (value, gradient, hessian) =
-                guard.stop().unwrap().value_grad_and_hessian(&out, &vars);
-            close(value, expected.val);
-            close(dual.val, expected.val);
-            close(dual2.val, expected.val);
-            for (i, row) in hessian.iter().enumerate() {
-                close(gradient[i], expected.d1[i]);
-                close(dual.d[i], expected.d1[i]);
-                close(dual2.d1[i], expected.d1[i]);
-                for (j, &entry) in row.iter().enumerate() {
-                    close(entry, expected.d2[i][j]);
-                    close(dual2.d2[i][j], expected.d2[i][j]);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn analytical_brent_rejects_poisoned_lanes_and_rolls_back_hessian_tapes() {
-        let p = Dual2::<1>::variable(0.5, 0);
-        for poison in [f64::NAN, f64::INFINITY] {
-            for lane in 0..3 {
-                let mut slope = Dual2::<1>::from_value(1.0);
-                match lane {
-                    0 => slope.val = poison,
-                    1 => slope.d1[0] = poison,
-                    _ => slope.d2[0][0] = poison,
-                }
-                assert_eq!(
-                    brent_solve_ad_analytic(|x| x - p, |_| (slope, 0.0), 0.0, 1.0, 1e-12, 100),
-                    Err(MathError::NonFiniteEvaluation)
-                );
-            }
-        }
-        let guard = TapeScope::guard_with_hessian();
-        let p = TapeScope::with_active(|t| {
-            let p = t.input(0.5);
-            t.set_mark();
-            p
-        });
-        for (slope, curvature, error) in [
-            (0.0, 0.0, MathError::Singular),
-            (f64::NAN, 0.0, MathError::NonFiniteEvaluation),
-            (1.0, f64::INFINITY, MathError::NonFiniteEvaluation),
-        ] {
-            assert_eq!(
-                brent_solve_ad_analytic(
-                    |x| x - p,
-                    |_| (p * slope, curvature),
-                    0.0,
-                    1.0,
-                    1e-12,
-                    100
-                ),
-                Err(error)
-            );
-            assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
-        }
-        assert!(
-            brent_solve_ad_analytic(|x| x - p, |_| (TapeVar::one(), 0.0), 2.0, 3.0, 1e-12, 100)
-                .is_err()
-        );
-        assert!(
-            brent_solve_ad_analytic(
-                |x| (x - p) * f64::INFINITY,
-                |_| (TapeVar::one(), 0.0),
-                0.0,
-                1.0,
-                1e-12,
-                100
-            )
-            .is_err()
-        );
-        assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
-        let lifting = std::cell::Cell::new(false);
-        assert!(
-            brent_solve_ad_analytic(
-                |x| if lifting.get() {
-                    p * f64::INFINITY
-                } else {
-                    x - p
-                },
-                |_| {
-                    lifting.set(true);
-                    (p * 2.0, 0.0)
-                },
-                0.0,
-                1.0,
-                1e-12,
-                100,
-            )
-            .is_err()
-        );
-        assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
-        // The compatibility solver must remain usable after rollback.
-        let out = brent_solve_ad(|x| x - p, 0.0, 1.0, 1e-12, 100).unwrap();
-        let (value, gradient, hessian) = guard.stop().unwrap().value_grad_and_hessian(&out, &[p]);
-        close(value, 0.5);
-        close(gradient[0], 1.0);
-        close(hessian[0][0], 0.0);
-    }
 }

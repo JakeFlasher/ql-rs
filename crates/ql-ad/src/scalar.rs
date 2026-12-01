@@ -1,3 +1,4 @@
+use crate::dual::{frexp_bits, scalbn_bits};
 use core::fmt::{Debug, Display};
 use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use core::simd::Select;
@@ -36,7 +37,7 @@ impl ScaledJetCoeff {
                 ..Self::ZERO
             }
         } else {
-            let (hi, exp2) = fast_frexp(x);
+            let (hi, exp2) = frexp_bits(x);
             Self {
                 hi,
                 lo: 0.0,
@@ -57,15 +58,15 @@ impl ScaledJetCoeff {
         if hi == 0.0 && lo == 0.0 {
             return Self::ZERO;
         }
-        let (_, scale) = fast_frexp(if hi.abs() >= lo.abs() { hi } else { lo });
-        let (s, err) = two_sum(fast_scalbn(hi, -scale), fast_scalbn(lo, -scale));
+        let (_, scale) = frexp_bits(if hi.abs() >= lo.abs() { hi } else { lo });
+        let (s, err) = two_sum(scalbn_bits(hi, -scale), scalbn_bits(lo, -scale));
         if s == 0.0 {
             return Self::ZERO;
         }
-        let (hi, shift) = fast_frexp(s);
+        let (hi, shift) = frexp_bits(s);
         Self {
             hi,
-            lo: fast_scalbn(err, -shift),
+            lo: scalbn_bits(err, -shift),
             exp2: exp2.saturating_add(i64::from(scale) + i64::from(shift)),
         }
     }
@@ -245,16 +246,6 @@ pub(crate) fn sym_rational_hess<const M: usize>(
 }
 
 #[inline(always)]
-fn fast_frexp(x: f64) -> (f64, i32) {
-    crate::dual::frexp_bits(x)
-}
-
-#[inline(always)]
-fn fast_scalbn(x: f64, n: i32) -> f64 {
-    crate::dual::scalbn_bits(x, n)
-}
-
-#[inline(always)]
 fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let bv = s - a;
@@ -271,7 +262,7 @@ type Limb = (f64, i64);
 
 #[inline(always)]
 fn normalized(m: f64, e: i64) -> Limb {
-    let (m, shift) = fast_frexp(m);
+    let (m, shift) = frexp_bits(m);
     (m, e.saturating_add(i64::from(shift)))
 }
 
@@ -739,8 +730,8 @@ impl WideVal {
         if a.0 == 0.0 || b.0 == 0.0 {
             return;
         }
-        let (ma, ea) = fast_frexp(a.0);
-        let (mb, eb) = fast_frexp(b.0);
+        let (ma, ea) = frexp_bits(a.0);
+        let (mb, eb) = frexp_bits(b.0);
         let e = (i128::from(a.1) + i128::from(b.1) + i128::from(ea) + i128::from(eb))
             .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
         let (p, err) = two_prod(ma, mb);
@@ -1080,7 +1071,7 @@ impl WideVal {
         if rem > half || (rem == half && (sticky || integer & 1 == 1)) {
             integer += 1;
         }
-        let magnitude = fast_scalbn(integer as f64, unit as i32);
+        let magnitude = scalbn_bits(integer as f64, unit as i32);
         f64::from_bits(sign | magnitude.to_bits())
     }
 
@@ -1135,7 +1126,7 @@ impl WideVal {
         }
         // The integer is now exactly representable and already rounded to the
         // target grid, including carry into MIN_POSITIVE or infinity.
-        let magnitude = fast_scalbn(integer as f64, unit as i32);
+        let magnitude = scalbn_bits(integer as f64, unit as i32);
         f64::from_bits(sign | magnitude.to_bits())
     }
 }
@@ -1751,70 +1742,6 @@ mod wide_tests {
     use super::*;
 
     #[test]
-    fn fast_frexp_matches_libm_bit_for_bit() {
-        let fraction_mask = (1_u64 << 52) - 1;
-        let mut pattern = 0x1533_u64;
-        // Every finite exponent and both signs, including zero and subnormal edges.
-        for exponent in 0..0x7ff_u64 {
-            pattern = pattern
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            for fraction in [
-                0,
-                1,
-                (1 << 51) - 1,
-                1 << 51,
-                fraction_mask,
-                pattern & fraction_mask,
-            ] {
-                for sign in [0, 1_u64 << 63] {
-                    let bits = sign | (exponent << 52) | fraction;
-                    let x = f64::from_bits(bits);
-                    let (m, e) = fast_frexp(x);
-                    let (expected_m, expected_e) = libm::frexp(x);
-                    assert_eq!(
-                        (m.to_bits(), e),
-                        (expected_m.to_bits(), expected_e),
-                        "x bits = {bits:#018x}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn fast_scalbn_matches_libm_bit_for_bit() {
-        for x in [
-            0.0,
-            f64::from_bits(1),
-            f64::from_bits(3),
-            f64::from_bits((1_u64 << 52) - 1),
-            f64::MIN_POSITIVE,
-            f64::from_bits((1_u64 << 52) + 1),
-            0.5,
-            1.0,
-            1.0 + f64::EPSILON,
-            f64::MAX,
-            f64::INFINITY,
-            f64::NAN,
-            f64::from_bits(0x7ff8_0123_4567_89ab),
-        ] {
-            for x in [x, -x] {
-                for n in [
-                    -2100, -1074, -1023, -1022, -54, -1, 0, 1, 54, 1022, 1023, 1024, 2100,
-                ] {
-                    assert_eq!(
-                        fast_scalbn(x, n).to_bits(),
-                        libm::scalbn(x, n).to_bits(),
-                        "x bits = {:#018x}, n = {n}",
-                        x.to_bits()
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn wide_two_sum_matches_libm_at_alignment_boundaries() {
         let mantissas = [
             0.5,
@@ -1999,7 +1926,7 @@ mod wide_tests {
                 assert_eq!(dd.d2[0][0].to_bits(), expected);
             }
         }
-        let s = fast_scalbn(3.0, -538);
+        let s = scalbn_bits(3.0, -538);
         for factor in [1.0, 1.5] {
             // Both products contract before the only rounding step.
             let term = RationalJet2Term {
@@ -2084,7 +2011,7 @@ mod wide_tests {
         // The literal 3*(1+2^-53), rather than a pre-rounded floating product.
         let mut exact = WideVal::default();
         exact.add_rational_coeff(RationalJetCoeff::new(
-            ScaledJetCoeff::from_dd_exp2(3.0, fast_scalbn(3.0, -53), 0),
+            ScaledJetCoeff::from_dd_exp2(3.0, scalbn_bits(3.0, -53), 0),
             3,
         ));
         assert_eq!(exact.to_f64(), 1.0);
@@ -2152,7 +2079,7 @@ mod wide_tests {
         let mut product = WideVal::from_f64(1.0);
         for (i, d) in denominators.into_iter().enumerate() {
             let num = ScaledJetCoeff::from_dd_exp2(
-                fast_scalbn(f64::from((d >> 32) as u32), 32),
+                scalbn_bits(f64::from((d >> 32) as u32), 32),
                 f64::from(d as u32),
                 0,
             );
@@ -2165,7 +2092,7 @@ mod wide_tests {
             assert_eq!(matches!(sum.denom, OddDenom::Big(_)), i == 2);
             assert_eq!(matches!(product.denom, OddDenom::Big(_)), i == 2);
         }
-        assert_eq!(sum.to_f64(), fast_scalbn(3.0, -64));
+        assert_eq!(sum.to_f64(), scalbn_bits(3.0, -64));
         // Same-denominator addition must neither multiply denominators nor lose cancellation.
         let doubled = sum.mul_f64(2.0);
         let mut merged = sum.clone();

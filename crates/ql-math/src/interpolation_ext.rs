@@ -1,42 +1,10 @@
 //! Extended 1D and 2D interpolators matching QuantLib `ql/math/interpolations`.
 
-use crate::interpolation::{InterpolationError, Interpolator1D};
-use crate::tridiagonal::solve_tridiagonal;
+use crate::interpolation::{
+    InterpolationError, Interpolator1D, locate, natural_spline_second_derivs_1d, validate_nodes_min,
+};
 use nalgebra::{DMatrix, DVector};
 use ql_ad::Real;
-
-fn validate_nodes_min<T: Real>(
-    x: &[f64],
-    y: &[T],
-    min_nodes: usize,
-) -> Result<(), InterpolationError> {
-    if x.len() < min_nodes {
-        return Err(InterpolationError::TooFewNodes);
-    }
-    if x.len() != y.len() {
-        return Err(InterpolationError::LengthMismatch);
-    }
-    if x.iter().any(|v| !v.is_finite()) || y.iter().any(|v| !v.all_lanes_finite()) {
-        return Err(InterpolationError::NonFiniteNode);
-    }
-    if x.windows(2).any(|w| w[1] <= w[0]) {
-        return Err(InterpolationError::NonIncreasingNodes);
-    }
-    Ok(())
-}
-
-#[inline]
-fn locate(xs: &[f64], z: f64) -> usize {
-    if xs.len() < 2 || z <= xs[0] {
-        0
-    } else if z >= xs[xs.len() - 1] {
-        xs.len() - 2
-    } else {
-        xs.partition_point(|v| *v <= z)
-            .saturating_sub(1)
-            .min(xs.len() - 2)
-    }
-}
 
 /// Backward-flat (right-continuous on `(x_i, x_{i+1}]`) 1D interpolator
 /// matching `QuantLib::BackwardFlatInterpolation`.
@@ -237,22 +205,8 @@ fn compute_barycentric_weights(x: &[f64]) -> Result<Vec<f64>, InterpolationError
     Ok(lambda)
 }
 
-fn barycentric_eval_slice<T: Real>(x: &[f64], lambda: &[f64], y: &[T], z: T) -> T {
-    if !z.all_lanes_finite() {
-        return T::from_f64(f64::NAN);
-    }
+fn nearest_node_and_min_gap(x: &[f64], zv: f64) -> (usize, f64, f64) {
     let n = x.len();
-    if n == 0 {
-        return T::zero();
-    }
-    if n == 1 {
-        return y[0];
-    }
-    // Check whether z.val() is close to any node x_k. Using the desingularized
-    // barycentric form P(z) = y_k + [sum_{j != k} r_j(z) (y_j - y_k)] / [1 + sum_{j != k} r_j(z)]
-    // with r_j(z) = ((z - x_k) / lambda_k) * (lambda_j / (z - x_j)) eliminates 0/0 while
-    // keeping exact Dual and Dual2 jets right at and through x_k.
-    let zv = z.val();
     let mut nearest_idx = 0;
     let mut nearest_dist = (zv - x[0]).abs();
     for (i, &xi) in x.iter().enumerate().skip(1) {
@@ -269,6 +223,25 @@ fn barycentric_eval_slice<T: Real>(x: &[f64], lambda: &[f64], y: &[T], z: T) -> 
     } else {
         (x[nearest_idx] - x[nearest_idx - 1]).min(x[nearest_idx + 1] - x[nearest_idx])
     };
+    (nearest_idx, nearest_dist, min_gap)
+}
+
+fn barycentric_eval_slice<T: Real>(x: &[f64], lambda: &[f64], y: &[T], z: T) -> T {
+    if !z.all_lanes_finite() {
+        return T::from_f64(f64::NAN);
+    }
+    let n = x.len();
+    if n == 0 {
+        return T::zero();
+    }
+    if n == 1 {
+        return y[0];
+    }
+    // Check whether z.val() is close to any node x_k. Using the desingularized
+    // barycentric form P(z) = y_k + [sum_{j != k} r_j(z) (y_j - y_k)] / [1 + sum_{j != k} r_j(z)]
+    // with r_j(z) = ((z - x_k) / lambda_k) * (lambda_j / (z - x_j)) eliminates 0/0 while
+    // keeping exact Dual and Dual2 jets right at and through x_k.
+    let (nearest_idx, nearest_dist, min_gap) = nearest_node_and_min_gap(x, z.val());
 
     if nearest_dist <= 1e-4 * min_gap {
         let k = nearest_idx;
@@ -305,23 +278,7 @@ fn barycentric_deriv_slice<T: Real>(x: &[f64], lambda: &[f64], y: &[T], z: T) ->
     if n <= 1 {
         return T::zero();
     }
-    let zv = z.val();
-    let mut nearest_idx = 0;
-    let mut nearest_dist = (zv - x[0]).abs();
-    for (i, &xi) in x.iter().enumerate().skip(1) {
-        let d = (zv - xi).abs();
-        if d < nearest_dist {
-            nearest_dist = d;
-            nearest_idx = i;
-        }
-    }
-    let min_gap = if nearest_idx == 0 {
-        x[1] - x[0]
-    } else if nearest_idx + 1 == n {
-        x[n - 1] - x[n - 2]
-    } else {
-        (x[nearest_idx] - x[nearest_idx - 1]).min(x[nearest_idx + 1] - x[nearest_idx])
-    };
+    let (nearest_idx, nearest_dist, min_gap) = nearest_node_and_min_gap(x, z.val());
 
     if nearest_dist <= 1e-4 * min_gap {
         let k = nearest_idx;
@@ -855,6 +812,66 @@ fn validate_grid_2d<T: Real>(x: &[f64], y: &[f64], z: &[Vec<T>]) -> Result<(), I
     Ok(())
 }
 
+fn grid_2d_from_flat<T: Real>(
+    x: &[f64],
+    y: &[f64],
+    z_flat: Vec<T>,
+) -> Result<Vec<Vec<T>>, InterpolationError> {
+    if x.len() < 2 || y.len() < 2 {
+        return Err(InterpolationError::TooFewNodes);
+    }
+    let ny = y.len();
+    if z_flat.len() != x.len().saturating_mul(ny) {
+        return Err(InterpolationError::LengthMismatch);
+    }
+    Ok(z_flat.chunks_exact(ny).map(|c| c.to_vec()).collect())
+}
+
+fn grid_2d_from_quantlib_matrix<T: Real>(
+    x: &[f64],
+    y: &[f64],
+    z_yx: &[Vec<T>],
+) -> Result<Vec<Vec<T>>, InterpolationError> {
+    if x.len() < 2 || y.len() < 2 {
+        return Err(InterpolationError::TooFewNodes);
+    }
+    if z_yx.len() != y.len() || z_yx.iter().any(|r| r.len() != x.len()) {
+        return Err(InterpolationError::LengthMismatch);
+    }
+    let mut z = vec![vec![T::zero(); y.len()]; x.len()];
+    for (j, row) in z_yx.iter().enumerate() {
+        for (i, &val) in row.iter().enumerate() {
+            z[i][j] = val;
+        }
+    }
+    Ok(z)
+}
+
+#[inline]
+fn clamp_grid_coords_2d<T: Real>(
+    x: &[f64],
+    y: &[f64],
+    flat_extrapolation: bool,
+    xq: T,
+    yq: T,
+) -> (T, T, bool, bool) {
+    if !flat_extrapolation {
+        return (xq, yq, false, false);
+    }
+    let clamp_axis = |axis: &[f64], q: T| -> (T, bool) {
+        if q.val() < axis[0] {
+            (T::from_f64(axis[0]), true)
+        } else if q.val() > axis[axis.len() - 1] {
+            (T::from_f64(axis[axis.len() - 1]), true)
+        } else {
+            (q, false)
+        }
+    };
+    let (xc, clamped_x) = clamp_axis(x, xq);
+    let (yc, clamped_y) = clamp_axis(y, yq);
+    (xc, yc, clamped_x, clamped_y)
+}
+
 /// Rectilinear 2D bilinear interpolator on `(x_i, y_j, z_{ij})` grids
 /// (`z[i][j] = f(x[i], y[j])`), matching `QuantLib::BilinearInterpolation`.
 #[derive(Debug, Clone, PartialEq)]
@@ -887,14 +904,7 @@ impl<T: Real> BilinearInterpolator<T> {
         y: Vec<f64>,
         z_flat: Vec<T>,
     ) -> Result<Self, InterpolationError> {
-        if x.len() < 2 || y.len() < 2 {
-            return Err(InterpolationError::TooFewNodes);
-        }
-        let ny = y.len();
-        if z_flat.len() != x.len().saturating_mul(ny) {
-            return Err(InterpolationError::LengthMismatch);
-        }
-        let z: Vec<Vec<T>> = z_flat.chunks_exact(ny).map(|c| c.to_vec()).collect();
+        let z = grid_2d_from_flat(&x, &y, z_flat)?;
         Self::try_new(x, y, z)
     }
 
@@ -904,18 +914,7 @@ impl<T: Real> BilinearInterpolator<T> {
         y: Vec<f64>,
         z_yx: &[Vec<T>],
     ) -> Result<Self, InterpolationError> {
-        if x.len() < 2 || y.len() < 2 {
-            return Err(InterpolationError::TooFewNodes);
-        }
-        if z_yx.len() != y.len() || z_yx.iter().any(|r| r.len() != x.len()) {
-            return Err(InterpolationError::LengthMismatch);
-        }
-        let mut z = vec![vec![T::zero(); y.len()]; x.len()];
-        for (j, row) in z_yx.iter().enumerate() {
-            for (i, &val) in row.iter().enumerate() {
-                z[i][j] = val;
-            }
-        }
+        let z = grid_2d_from_quantlib_matrix(&x, &y, z_yx)?;
         Self::try_new(x, y, z)
     }
 
@@ -924,35 +923,12 @@ impl<T: Real> BilinearInterpolator<T> {
         self
     }
 
-    #[inline]
-    fn clamp_coords(&self, xq: T, yq: T) -> (T, T, bool, bool) {
-        if !self.flat_extrapolation {
-            return (xq, yq, false, false);
-        }
-        let nx = self.x.len();
-        let ny = self.y.len();
-        let (xc, clamped_x) = if xq.val() < self.x[0] {
-            (T::from_f64(self.x[0]), true)
-        } else if xq.val() > self.x[nx - 1] {
-            (T::from_f64(self.x[nx - 1]), true)
-        } else {
-            (xq, false)
-        };
-        let (yc, clamped_y) = if yq.val() < self.y[0] {
-            (T::from_f64(self.y[0]), true)
-        } else if yq.val() > self.y[ny - 1] {
-            (T::from_f64(self.y[ny - 1]), true)
-        } else {
-            (yq, false)
-        };
-        (xc, yc, clamped_x, clamped_y)
-    }
-
     pub fn derivative_xy(&self, xq: T, yq: T) -> T {
         if !xq.all_lanes_finite() || !yq.all_lanes_finite() {
             return T::from_f64(f64::NAN);
         }
-        let (xc, yc, clamped_x, clamped_y) = self.clamp_coords(xq, yq);
+        let (xc, yc, clamped_x, clamped_y) =
+            clamp_grid_coords_2d(&self.x, &self.y, self.flat_extrapolation, xq, yq);
         if clamped_x || clamped_y {
             return T::zero();
         }
@@ -969,7 +945,8 @@ impl<T: Real> Interpolator2D<T> for BilinearInterpolator<T> {
         if !xq.all_lanes_finite() || !yq.all_lanes_finite() {
             return T::from_f64(f64::NAN);
         }
-        let (xc, yc, _, _) = self.clamp_coords(xq, yq);
+        let (xc, yc, _, _) =
+            clamp_grid_coords_2d(&self.x, &self.y, self.flat_extrapolation, xq, yq);
         let i = locate(&self.x, xc.val());
         let j = locate(&self.y, yc.val());
         let t = (xc - T::from_f64(self.x[i])) / (self.x[i + 1] - self.x[i]);
@@ -986,7 +963,8 @@ impl<T: Real> Interpolator2D<T> for BilinearInterpolator<T> {
         if !xq.all_lanes_finite() || !yq.all_lanes_finite() {
             return T::from_f64(f64::NAN);
         }
-        let (xc, yc, clamped_x, _) = self.clamp_coords(xq, yq);
+        let (xc, yc, clamped_x, _) =
+            clamp_grid_coords_2d(&self.x, &self.y, self.flat_extrapolation, xq, yq);
         if clamped_x {
             return T::zero();
         }
@@ -1003,7 +981,8 @@ impl<T: Real> Interpolator2D<T> for BilinearInterpolator<T> {
         if !xq.all_lanes_finite() || !yq.all_lanes_finite() {
             return T::from_f64(f64::NAN);
         }
-        let (xc, yc, _, clamped_y) = self.clamp_coords(xq, yq);
+        let (xc, yc, _, clamped_y) =
+            clamp_grid_coords_2d(&self.x, &self.y, self.flat_extrapolation, xq, yq);
         if clamped_y {
             return T::zero();
         }
@@ -1015,38 +994,6 @@ impl<T: Real> Interpolator2D<T> for BilinearInterpolator<T> {
         (omt * (self.z[i][j + 1] - self.z[i][j]) + t * (self.z[i + 1][j + 1] - self.z[i + 1][j]))
             / hy
     }
-}
-
-fn natural_spline_second_derivs_1d<T: Real>(nodes: &[f64], values: &[T]) -> Vec<T> {
-    let n = nodes.len();
-    let mut second = vec![T::zero(); n];
-    if n > 2 {
-        let m = n - 2;
-        let mut lo = vec![T::zero(); m.saturating_sub(1)];
-        let mut di = vec![T::zero(); m];
-        let mut up = vec![T::zero(); m.saturating_sub(1)];
-        let mut rhs = vec![T::zero(); m];
-        let mut prev_h = nodes[1] - nodes[0];
-        let mut prev_sec = (values[1] - values[0]) / prev_h;
-        for i in 1..n - 1 {
-            let h1 = nodes[i + 1] - nodes[i];
-            let sec = (values[i + 1] - values[i]) / h1;
-            let j = i - 1;
-            if j > 0 {
-                lo[j - 1] = T::from_f64(prev_h);
-            }
-            di[j] = T::from_f64(2.0 * (prev_h + h1));
-            if j + 1 < m {
-                up[j] = T::from_f64(h1);
-            }
-            rhs[j] = T::from_f64(6.0) * (sec - prev_sec);
-            prev_h = h1;
-            prev_sec = sec;
-        }
-        let mut scratch = vec![T::zero(); m];
-        solve_tridiagonal(&lo, &di, &up, &rhs, &mut second[1..n - 1], &mut scratch);
-    }
-    second
 }
 
 #[derive(Clone, Copy)]
@@ -1149,14 +1096,7 @@ impl<T: Real> BicubicSplineInterpolator<T> {
         y: Vec<f64>,
         z_flat: Vec<T>,
     ) -> Result<Self, InterpolationError> {
-        if x.len() < 2 || y.len() < 2 {
-            return Err(InterpolationError::TooFewNodes);
-        }
-        let ny = y.len();
-        if z_flat.len() != x.len().saturating_mul(ny) {
-            return Err(InterpolationError::LengthMismatch);
-        }
-        let z: Vec<Vec<T>> = z_flat.chunks_exact(ny).map(|c| c.to_vec()).collect();
+        let z = grid_2d_from_flat(&x, &y, z_flat)?;
         Self::try_new(x, y, z)
     }
 
@@ -1165,18 +1105,7 @@ impl<T: Real> BicubicSplineInterpolator<T> {
         y: Vec<f64>,
         z_yx: &[Vec<T>],
     ) -> Result<Self, InterpolationError> {
-        if x.len() < 2 || y.len() < 2 {
-            return Err(InterpolationError::TooFewNodes);
-        }
-        if z_yx.len() != y.len() || z_yx.iter().any(|r| r.len() != x.len()) {
-            return Err(InterpolationError::LengthMismatch);
-        }
-        let mut z = vec![vec![T::zero(); y.len()]; x.len()];
-        for (j, row) in z_yx.iter().enumerate() {
-            for (i, &val) in row.iter().enumerate() {
-                z[i][j] = val;
-            }
-        }
+        let z = grid_2d_from_quantlib_matrix(&x, &y, z_yx)?;
         Self::try_new(x, y, z)
     }
 
@@ -1190,22 +1119,8 @@ impl<T: Real> BicubicSplineInterpolator<T> {
         if !xq.all_lanes_finite() || !yq.all_lanes_finite() {
             return T::from_f64(f64::NAN);
         }
-        let nx = self.x.len();
-        let ny = self.y.len();
-        let (xc, clamped_x) = if self.flat_extrapolation && xq.val() < self.x[0] {
-            (T::from_f64(self.x[0]), true)
-        } else if self.flat_extrapolation && xq.val() > self.x[nx - 1] {
-            (T::from_f64(self.x[nx - 1]), true)
-        } else {
-            (xq, false)
-        };
-        let (yc, clamped_y) = if self.flat_extrapolation && yq.val() < self.y[0] {
-            (T::from_f64(self.y[0]), true)
-        } else if self.flat_extrapolation && yq.val() > self.y[ny - 1] {
-            (T::from_f64(self.y[ny - 1]), true)
-        } else {
-            (yq, false)
-        };
+        let (xc, yc, clamped_x, clamped_y) =
+            clamp_grid_coords_2d(&self.x, &self.y, self.flat_extrapolation, xq, yq);
 
         if (clamped_x && !matches!(ox, SplineBasisOrder::Value))
             || (clamped_y && !matches!(oy, SplineBasisOrder::Value))

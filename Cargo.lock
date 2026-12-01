@@ -527,7 +527,6 @@ version = "0.2.0"
 dependencies = [
  "ql-ad",
  "ql-instruments",
- "ql-math",
  "ql-vol",
 ]
 

@@ -1,7 +1,7 @@
 # Workspace rules
 
 - Plan and review in the coordinator session before implementation or execution.
-- Decompose multi-agent execution across parallel native `swarm` workers pinned to `model: "gemini-4-carbon-high"` (`workspace: "share"` for concurrent authors, `"inherit"` for read-only verifiers), each owning a small, self-contained, pairwise-disjoint file slice; workers execute only their assigned slice without spawning nested workers or `codex` CLI sub-processes.
+- Decompose multi-agent execution across parallel native `swarm` workers: run the orchestrator, codebase research, and read-only adversarial verifiers on `model: "gemini-4-carbon-high"` (`workspace: "inherit"`), and concurrent authoring workers on `model: "gemini-4-neon-xhigh"` (`workspace: "share"`), each owning a small, self-contained, pairwise-disjoint file slice without spawning nested workers or `codex` CLI sub-processes.
 - While workers run, actively review completed diffs and mathematical/edge-case invariants, prepare next-stage briefs and verification checks, and review and land every `share`/`branch` worker's diff before calling `swarm(action="kill", ...)`.
 - Keep the codebase small and maintainable: make useful changes, prefer deletion and reuse, and refactor abstractions, dependencies, or infrastructure only when the simplification benefit is clear.
 - Keep mathematical and functional correctness tests and essential runtime guards, including financial input validation; run relevant tests and consolidate redundant cases.

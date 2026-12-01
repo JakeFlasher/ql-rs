@@ -2666,3 +2666,413 @@ mod clayton_scaled {
         }
     }
 }
+
+mod solvers_and_shared_exports_suite {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_math::*;
+
+    fn close(actual: f64, expected: f64) {
+        assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn detached_probes_preserve_unrecorded_lanes_and_discard_recorded_nodes() {
+        let guard = TapeScope::guard_with_hessian();
+        let p = TapeScope::with_active(|t| {
+            let p = t.input(2.0);
+            t.set_mark();
+            p
+        });
+        // While a reverse tape is active, solving on Dual2 must preserve all forward
+        // derivative lanes (probes do not record on the tape) and leave the tape untouched.
+        let forward = Dual2::<1>::variable(2.0, 0);
+        let root_fwd = brent_solve_ad(
+            |x: Dual2<1>| x * forward * forward - 1.0,
+            0.05,
+            1.0,
+            1e-13,
+            100,
+        )
+        .unwrap();
+        close(root_fwd.val, 0.25);
+        close(root_fwd.d1[0], -0.25);
+        close(root_fwd.d2[0][0], 0.375);
+        assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
+
+        // On TapeVar, diagnostic Brent and finite-difference probes are truncated away;
+        // only the retained slope stencil (3 probes) + IFT lift remain on the tape.
+        let mut reverse_calls = 0_usize;
+        let root_rev = brent_solve_ad(
+            |x: TapeVar| {
+                reverse_calls += 1;
+                x * p - 1.0
+            },
+            0.1,
+            2.0,
+            1e-13,
+            100,
+        )
+        .unwrap();
+        let tape_len = TapeScope::with_active(|t| t.len());
+        assert!(reverse_calls > 12);
+        // Each un-truncated evaluation adds >= 2 nodes (mul + sub); truncated probes keep
+        // tape_len strictly below what un-truncated probes would have recorded.
+        assert!(
+            tape_len < reverse_calls * 2,
+            "tape_len={tape_len} not truncated for {reverse_calls} calls"
+        );
+        let (value, gradient, hessian) = guard
+            .stop()
+            .unwrap()
+            .value_grad_and_hessian(&root_rev, &[p]);
+        assert!((value - 0.5).abs() < 1e-12);
+        assert!((gradient[0] - (-0.25)).abs() < 1e-9);
+        assert!((hessian[0][0] - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn brent_multi_op_reverse_mixed_hessian_matches_dual2() {
+        let p = Dual2::<1>::variable(2.0, 0);
+        let mut forward_calls = 0;
+        let expected = brent_solve_ad(
+            |x: Dual2<1>| {
+                forward_calls += 1;
+                x * p - 1.0
+            },
+            0.1,
+            2.0,
+            1e-13,
+            100,
+        )
+        .unwrap();
+        let guard = TapeScope::guard_with_hessian();
+        let p = TapeScope::with_active(|t| t.input(2.0));
+        let mut reverse_calls = 0;
+        let root = brent_solve_ad(
+            |x: TapeVar| {
+                reverse_calls += 1;
+                x * p - 1.0
+            },
+            0.1,
+            2.0,
+            1e-13,
+            100,
+        )
+        .unwrap();
+        assert_eq!(reverse_calls, forward_calls + 3);
+        let tape = guard.stop().unwrap();
+        let reverse_gradient = tape.gradient_from(root).gradient(p);
+        let (value, gradient, hessian) = tape.value_grad_and_hessian(&root, &[p]);
+        for (actual, forward, exact) in [
+            (value, expected.val, 0.5),
+            (reverse_gradient, expected.d1[0], -0.25),
+            (gradient[0], expected.d1[0], -0.25),
+            (hessian[0][0], expected.d2[0][0], 0.25),
+        ] {
+            assert!((actual - forward).abs() < 1e-9, "{actual} != {forward}");
+            assert!((actual - exact).abs() < 1e-9, "{actual} != {exact}");
+        }
+    }
+
+    #[test]
+    fn brent_multi_op_singular_root_restores_hessian_checkpoint() {
+        let _guard = TapeScope::guard_with_hessian();
+        let p = TapeScope::with_active(|t| {
+            let p = t.input(2.0);
+            t.set_mark();
+            p
+        });
+        assert_eq!(
+            brent_solve_ad(|x: TapeVar| (x * p - 1.0).powf(3.0), 0.0, 1.0, 1e-13, 100),
+            Err(MathError::Singular)
+        );
+        assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
+    }
+
+    #[test]
+    fn brent_degenerate_and_adjacent_bracket_stencils() {
+        // Degenerate bracket a == b == root uses right-sided stencil.
+        let p = Dual2::<1>::variable(1.0, 0);
+        let eq = brent_solve_ad(|x: Dual2<1>| x * x - p, 1.0, 1.0, 0.0, 0).unwrap();
+        close(eq.val, 1.0);
+        assert!((eq.d1[0] - 0.5).abs() < 1e-9);
+        assert!((eq.d2[0][0] - (-0.25)).abs() < 1e-7);
+
+        // 1-ulp bracket where root == lo or root == hi triggers next_up/next_down fallback.
+        let lo = 1.0_f64;
+        let hi = lo.next_up();
+        let p_lo = Dual::<1>::variable(lo, 0);
+        let r_lo = brent_solve_ad(|x: Dual<1>| x - p_lo, lo, hi, 0.0, 10).unwrap();
+        assert_eq!(r_lo.val, lo);
+        close(r_lo.d[0], 1.0);
+
+        let p_hi = Dual::<1>::variable(hi, 0);
+        let r_hi = brent_solve_ad(|x: Dual<1>| x - p_hi, lo, hi, 0.0, 10).unwrap();
+        assert_eq!(r_hi.val, hi);
+        close(r_hi.d[0], 1.0);
+    }
+
+    #[test]
+    fn analytical_brent_uses_no_derivative_probes_and_rejects_multiple_roots() {
+        let mut brent_calls = 0;
+        brent_solve(
+            |x| {
+                brent_calls += 1;
+                x * x - 2.0
+            },
+            0.0,
+            2.0,
+            1e-13,
+            100,
+        )
+        .unwrap();
+        let mut residual_calls = 0;
+        let mut derivative_calls = 0;
+        let root = brent_solve_ad_analytic(
+            |x: f64| {
+                residual_calls += 1;
+                x * x - 2.0
+            },
+            |x| {
+                derivative_calls += 1;
+                (2.0 * x, 2.0)
+            },
+            0.0,
+            2.0,
+            1e-13,
+            100,
+        )
+        .unwrap();
+        close(root, 2.0_f64.sqrt());
+        assert_eq!((residual_calls, derivative_calls), (brent_calls + 1, 1));
+        assert_eq!(
+            brent_solve_ad_analytic(
+                |x: f64| x.powi(3),
+                |x| (3.0 * x * x, 6.0 * x),
+                -1.0,
+                1.0,
+                1e-13,
+                100
+            ),
+            Err(MathError::Singular)
+        );
+        assert_eq!(
+            brent_solve_ad_analytic(|x: f64| x - 1.0, |_| (1.0, 0.0), 1.0, 1.0, 0.0, 0),
+            Ok(1.0)
+        );
+    }
+
+    #[test]
+    fn analytical_brent_exact_mixed_hessians_are_scale_invariant() {
+        fn root<T: Real>(p: T, q: T, scale: f64) -> T {
+            brent_solve_ad_analytic(
+                |x| (q * x * x - p) * scale,
+                |x| ((q * (2.0 * x)) * scale, (2.0 * q.val()) * scale),
+                0.0,
+                2.0,
+                1e-13,
+                100,
+            )
+            .unwrap()
+        }
+        let expected = (Dual2::<2>::variable(2.0, 0) / Dual2::variable(3.0, 1)).sqrt();
+        for scale in [1e-200, 1.0, 1e200] {
+            let dual = root(Dual::<2>::variable(2.0, 0), Dual::variable(3.0, 1), scale);
+            let dual2 = root(Dual2::<2>::variable(2.0, 0), Dual2::variable(3.0, 1), scale);
+            let guard = TapeScope::guard_with_hessian();
+            let vars = TapeScope::with_active(|t| [t.input(2.0), t.input(3.0)]);
+            let out = root(vars[0], vars[1], scale);
+            let (value, gradient, hessian) =
+                guard.stop().unwrap().value_grad_and_hessian(&out, &vars);
+            close(value, expected.val);
+            close(dual.val, expected.val);
+            close(dual2.val, expected.val);
+            for (i, row) in hessian.iter().enumerate() {
+                close(gradient[i], expected.d1[i]);
+                close(dual.d[i], expected.d1[i]);
+                close(dual2.d1[i], expected.d1[i]);
+                for (j, &entry) in row.iter().enumerate() {
+                    close(entry, expected.d2[i][j]);
+                    close(dual2.d2[i][j], expected.d2[i][j]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn analytical_brent_rejects_poisoned_lanes_and_rolls_back_hessian_tapes() {
+        let p = Dual2::<1>::variable(0.5, 0);
+        for poison in [f64::NAN, f64::INFINITY] {
+            for lane in 0..3 {
+                let mut slope = Dual2::<1>::from_value(1.0);
+                match lane {
+                    0 => slope.val = poison,
+                    1 => slope.d1[0] = poison,
+                    _ => slope.d2[0][0] = poison,
+                }
+                assert_eq!(
+                    brent_solve_ad_analytic(|x| x - p, |_| (slope, 0.0), 0.0, 1.0, 1e-12, 100),
+                    Err(MathError::NonFiniteEvaluation)
+                );
+            }
+        }
+        let guard = TapeScope::guard_with_hessian();
+        let p = TapeScope::with_active(|t| {
+            let p = t.input(0.5);
+            t.set_mark();
+            p
+        });
+        for (slope, curvature, error) in [
+            (0.0, 0.0, MathError::Singular),
+            (f64::NAN, 0.0, MathError::NonFiniteEvaluation),
+            (1.0, f64::INFINITY, MathError::NonFiniteEvaluation),
+        ] {
+            assert_eq!(
+                brent_solve_ad_analytic(
+                    |x| x - p,
+                    |_| (p * slope, curvature),
+                    0.0,
+                    1.0,
+                    1e-12,
+                    100
+                ),
+                Err(error)
+            );
+            assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
+        }
+        assert!(
+            brent_solve_ad_analytic(|x| x - p, |_| (TapeVar::one(), 0.0), 2.0, 3.0, 1e-12, 100)
+                .is_err()
+        );
+        assert!(
+            brent_solve_ad_analytic(
+                |x| (x - p) * f64::INFINITY,
+                |_| (TapeVar::one(), 0.0),
+                0.0,
+                1.0,
+                1e-12,
+                100
+            )
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
+        let lifting = std::cell::Cell::new(false);
+        assert!(
+            brent_solve_ad_analytic(
+                |x| if lifting.get() {
+                    p * f64::INFINITY
+                } else {
+                    x - p
+                },
+                |_| {
+                    lifting.set(true);
+                    (p * 2.0, 0.0)
+                },
+                0.0,
+                1.0,
+                1e-12,
+                100,
+            )
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
+        // The compatibility solver must remain usable after rollback.
+        let out = brent_solve_ad(|x| x - p, 0.0, 1.0, 1e-12, 100).unwrap();
+        let (value, gradient, hessian) = guard.stop().unwrap().value_grad_and_hessian(&out, &[p]);
+        close(value, 0.5);
+        close(gradient[0], 1.0);
+        close(hessian[0][0], 0.0);
+    }
+
+    #[test]
+    fn checked_small_solve_handles_equilibrated_dual_systems_and_rejects_singular() {
+        // Row-equilibrated 2x2 Dual system with 240 orders of magnitude row scaling:
+        //   1e-120 * (a * x + y) = 1e-120 * b
+        //   1e120  * (x + 2 * y) = 1e120  * 5
+        // Exact solution: x = (2b - 5) / (2a - 1), y = (5a - b) / (2a - 1).
+        let a = Dual::<2>::variable(3.0, 0);
+        let b = Dual::<2>::variable(8.0, 1);
+        let one = Dual::<2>::one();
+        let two = Dual::<2>::from_value(2.0);
+        let five = Dual::<2>::from_value(5.0);
+        let sol = checked_small_solve(
+            [[a * 1e-120, one * 1e-120], [one * 1e120, two * 1e120]],
+            [b * 1e-120, five * 1e120],
+        )
+        .expect("equilibrated 2x2 system must solve");
+        let denom = two * a - one;
+        let expected_x = (two * b - five) / denom;
+        let expected_y = (five * a - b) / denom;
+        close(sol[0].val, expected_x.val);
+        close(sol[1].val, expected_y.val);
+        for i in 0..2 {
+            close(sol[0].d[i], expected_x.d[i]);
+            close(sol[1].d[i], expected_y.d[i]);
+        }
+
+        // Singular matrix, zero row, and non-finite inputs must be rejected.
+        assert_eq!(
+            checked_small_solve([[1.0, 2.0], [2.0, 4.0]], [3.0, 6.0]),
+            None
+        );
+        assert_eq!(
+            checked_small_solve([[0.0, 0.0], [1.0, 1.0]], [0.0, 1.0]),
+            None
+        );
+        assert_eq!(
+            checked_small_solve([[f64::NAN, 1.0], [0.0, 1.0]], [1.0, 1.0]),
+            None
+        );
+    }
+
+    #[test]
+    fn probabilist_gauss_hermite_moments_and_lgamma_f64() {
+        let empty = probabilist_gauss_hermite(0).unwrap();
+        assert!(empty.nodes().is_empty() && empty.weights().is_empty());
+
+        let one = probabilist_gauss_hermite(1).unwrap();
+        assert_eq!(one.nodes().len(), 1);
+        close(one.nodes()[0], 0.0);
+        close(one.weights()[0], 1.0);
+
+        let gh = probabilist_gauss_hermite(8).unwrap();
+        let m0: f64 = gh.weights().iter().sum();
+        let m1: f64 = gh
+            .nodes()
+            .iter()
+            .zip(gh.weights())
+            .map(|(&z, &w)| w * z)
+            .sum();
+        let m2: f64 = gh
+            .nodes()
+            .iter()
+            .zip(gh.weights())
+            .map(|(&z, &w)| w * z * z)
+            .sum();
+        let m3: f64 = gh
+            .nodes()
+            .iter()
+            .zip(gh.weights())
+            .map(|(&z, &w)| w * z.powi(3))
+            .sum();
+        let m4: f64 = gh
+            .nodes()
+            .iter()
+            .zip(gh.weights())
+            .map(|(&z, &w)| w * z.powi(4))
+            .sum();
+        close(m0, 1.0);
+        close(m1, 0.0);
+        close(m2, 1.0);
+        close(m3, 0.0);
+        close(m4, 3.0);
+
+        // Unweighted weights integrate standard normal density to 1.
+        let norm_int = gh.integrate_unweighted(norm_pdf);
+        close(norm_int, 1.0);
+
+        close(lgamma_f64(1.0), 0.0);
+        close(lgamma_f64(5.0), 24.0_f64.ln());
+        close(lgamma_f64(0.5), 0.5 * std::f64::consts::PI.ln());
+    }
+}

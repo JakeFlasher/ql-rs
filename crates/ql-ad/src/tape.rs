@@ -1609,11 +1609,7 @@ impl CheckpointSlot {
 
 struct CheckpointTable {
     slots: TwoTierSlab<CheckpointSlot, CHECKPOINT_SLOTS>,
-    addr_table: [u32; ADDR_TABLE_CAP],
-    id_table: [u32; ADDR_TABLE_CAP],
-    quarantine: [(u32, u32, u64); CP_QUARANTINE_CAP],
-    next_gen: u64,
-    quarantine_pos: usize,
+    index: QuarantineRing<CP_QUARANTINE_CAP>,
     prefixes: TwoTierSlab<[CheckpointEntry; PREFIX_BLOCK_CAP], MAX_PREFIX_BLOCKS>,
     limbs: LimbSlab,
 }
@@ -1621,25 +1617,13 @@ struct CheckpointTable {
 impl CheckpointTable {
     const NEW: Self = Self {
         slots: TwoTierSlab::new(CheckpointSlot::EMPTY),
-        addr_table: [0; ADDR_TABLE_CAP],
-        id_table: [0; ADDR_TABLE_CAP],
-        quarantine: [(0, 0, 0); CP_QUARANTINE_CAP],
-        next_gen: 0,
-        quarantine_pos: 0,
+        index: QuarantineRing::NEW,
         prefixes: TwoTierSlab::new([CheckpointEntry::ZERO; PREFIX_BLOCK_CAP]),
         limbs: TwoTierSlab::new([(0.0, 0); LIMB_BLOCK_CAP]),
     };
 
     fn find(&self, address: usize) -> Option<u32> {
-        let mut id = self.addr_table[StaticMetadata::address_hash(address)];
-        while id != 0 {
-            let slot = self.slots.get(id);
-            if slot.address == address {
-                return Some(id);
-            }
-            id = slot.addr_next;
-        }
-        None
+        self.index.find(&self.slots, address)
     }
 
     fn find_owned(&mut self, tape_id: u32, address: usize, has_alloc: bool) -> Option<u32> {
@@ -1656,37 +1640,7 @@ impl CheckpointTable {
     }
 
     fn id_chain(&self, tape_id: u32) -> impl Iterator<Item = u32> + '_ {
-        let head = self.id_table[StaticMetadata::id_bucket(tape_id)];
-        std::iter::successors((head != 0).then_some(head), |&id| {
-            let next = self.slots.get(id).id_next;
-            (next != 0).then_some(next)
-        })
-        .filter(move |&id| self.slots.get(id).tape_id == tape_id)
-    }
-
-    fn insert_id(&mut self, id: u32) {
-        let bucket = StaticMetadata::id_bucket(self.slots.get(id).tape_id);
-        self.slots.get_mut(id).id_next = self.id_table[bucket];
-        self.id_table[bucket] = id;
-    }
-
-    fn remove_id(&mut self, id: u32) {
-        let bucket = StaticMetadata::id_bucket(self.slots.get(id).tape_id);
-        let mut current = self.id_table[bucket];
-        let mut previous = 0;
-        while current != 0 {
-            let next = self.slots.get(current).id_next;
-            if current == id {
-                if previous == 0 {
-                    self.id_table[bucket] = next;
-                } else {
-                    self.slots.get_mut(previous).id_next = next;
-                }
-                return;
-            }
-            previous = current;
-            current = next;
-        }
+        self.index.id_chain(&self.slots, tape_id)
     }
 
     fn lookup(
@@ -1728,41 +1682,16 @@ impl CheckpointTable {
             block = self.prefixes.next(block);
         }
         let id = self.slots.allocate(slot);
-        self.insert_address(id);
-        self.insert_id(id);
-    }
-
-    fn insert_address(&mut self, id: u32) {
-        let bucket = StaticMetadata::address_hash(self.slots.get(id).address);
-        self.slots.get_mut(id).addr_next = self.addr_table[bucket];
-        self.addr_table[bucket] = id;
-    }
-
-    fn remove_address(&mut self, id: u32) {
-        let bucket = StaticMetadata::address_hash(self.slots.get(id).address);
-        let mut current = self.addr_table[bucket];
-        let mut previous = 0;
-        while current != 0 {
-            let next = self.slots.get(current).addr_next;
-            if current == id {
-                if previous == 0 {
-                    self.addr_table[bucket] = next;
-                } else {
-                    self.slots.get_mut(previous).addr_next = next;
-                }
-                return;
-            }
-            previous = current;
-            current = next;
-        }
+        self.index.insert_address(&mut self.slots, id);
+        self.index.insert_id(&mut self.slots, id);
     }
 
     fn release(&mut self, id: u32) {
         let slot = *self.slots.get(id);
         if slot.address != 0 {
-            self.remove_address(id);
+            self.index.remove_address(&mut self.slots, id);
         }
-        self.remove_id(id);
+        self.index.remove_id(&mut self.slots, id);
         let mut head = slot.prefix_head;
         while head != 0 {
             let next = self.prefixes.next(head);
@@ -1777,27 +1706,7 @@ impl CheckpointTable {
     }
 
     fn detach_foreign(&mut self, id: u32) {
-        self.next_gen = self.next_gen.wrapping_add(1);
-        if self.next_gen == 0 {
-            self.next_gen = 1;
-        }
-        let generation = self.next_gen;
-        if self.slots.get(id).address != 0 {
-            self.remove_address(id);
-        }
-        let slot = self.slots.get_mut(id);
-        slot.address = 0;
-        slot.detach_gen = generation;
-        let (ev_id, ev_tape_id, ev_gen) = self.quarantine[self.quarantine_pos];
-        self.quarantine[self.quarantine_pos] = (id, slot.tape_id, generation);
-        self.quarantine_pos = (self.quarantine_pos + 1) % CP_QUARANTINE_CAP;
-        // A ticket may outlive clear() and a same-tape-ID clone's recycled slot.
-        if ev_id != 0
-            && ev_gen != 0
-            && self.id_chain(ev_tape_id).any(|id| id == ev_id)
-            && self.slots.get(ev_id).address == 0
-            && self.slots.get(ev_id).detach_gen == ev_gen
-        {
+        if let Some(ev_id) = self.index.detach_foreign(&mut self.slots, id) {
             self.release(ev_id);
         }
     }
@@ -1831,10 +1740,10 @@ impl CheckpointTable {
         if self.slots.get(id).address != address {
             self.clear_address_for(self.slots.get(id).tape_id, address);
             if self.slots.get(id).address != 0 {
-                self.remove_address(id);
+                self.index.remove_address(&mut self.slots, id);
             }
             self.slots.get_mut(id).address = address;
-            self.insert_address(id);
+            self.index.insert_address(&mut self.slots, id);
         }
     }
 
@@ -1991,8 +1900,8 @@ impl CheckpointTable {
                 prefix_head: head,
                 ..CheckpointSlot::EMPTY
             });
-            self.insert_address(id);
-            self.insert_id(id);
+            self.index.insert_address(&mut self.slots, id);
+            self.index.insert_id(&mut self.slots, id);
             id
         };
         let mut block = self.slots.get(id).prefix_head;
@@ -2036,9 +1945,9 @@ impl CheckpointTable {
 static CHECKPOINTS: Mutex<CheckpointTable> = Mutex::new(CheckpointTable::NEW);
 
 fn checkpoints() -> MutexGuard<'static, CheckpointTable> {
-    #[cfg(test)]
-    DIRECTORY_LOCKS.fetch_add(1, Ordering::Relaxed);
     OPTIONAL_STATE_PUBLISHED.store(true, Ordering::Release);
+    #[cfg(test)]
+    DIRECTORY_LOCKS.fetch_add(1, Ordering::Release);
     CHECKPOINTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2302,6 +2211,214 @@ impl<T: Copy, const N: usize> TwoTierSlab<T, N> {
     }
 }
 
+trait IndexedSlot: Copy {
+    fn tape_id(&self) -> u32;
+    fn address(&self) -> usize;
+    fn address_mut(&mut self) -> &mut usize;
+    fn detach_gen(&self) -> u64;
+    fn detach_gen_mut(&mut self) -> &mut u64;
+    fn addr_next(&self) -> u32;
+    fn addr_next_mut(&mut self) -> &mut u32;
+    fn id_next(&self) -> u32;
+    fn id_next_mut(&mut self) -> &mut u32;
+}
+
+macro_rules! impl_indexed_slot {
+    ($slot:ty) => {
+        impl IndexedSlot for $slot {
+            fn tape_id(&self) -> u32 {
+                self.tape_id
+            }
+            fn address(&self) -> usize {
+                self.address
+            }
+            fn address_mut(&mut self) -> &mut usize {
+                &mut self.address
+            }
+            fn detach_gen(&self) -> u64 {
+                self.detach_gen
+            }
+            fn detach_gen_mut(&mut self) -> &mut u64 {
+                &mut self.detach_gen
+            }
+            fn addr_next(&self) -> u32 {
+                self.addr_next
+            }
+            fn addr_next_mut(&mut self) -> &mut u32 {
+                &mut self.addr_next
+            }
+            fn id_next(&self) -> u32 {
+                self.id_next
+            }
+            fn id_next_mut(&mut self) -> &mut u32 {
+                &mut self.id_next
+            }
+        }
+    };
+}
+
+struct QuarantineRing<const QCAP: usize> {
+    addr_table: [u32; ADDR_TABLE_CAP],
+    id_table: [u32; ADDR_TABLE_CAP],
+    quarantine: [(u32, u32, u64); QCAP],
+    next_gen: u64,
+    quarantine_pos: usize,
+}
+
+impl<const QCAP: usize> QuarantineRing<QCAP> {
+    const NEW: Self = Self {
+        addr_table: [0; ADDR_TABLE_CAP],
+        id_table: [0; ADDR_TABLE_CAP],
+        quarantine: [(0, 0, 0); QCAP],
+        next_gen: 0,
+        quarantine_pos: 0,
+    };
+
+    fn address_hash(address: usize) -> usize {
+        ((address >> 3).wrapping_mul(0x9e37_79b9) ^ (address >> 19)) & (ADDR_TABLE_CAP - 1)
+    }
+
+    fn id_bucket(tape_id: u32) -> usize {
+        tape_id as usize & (ADDR_TABLE_CAP - 1)
+    }
+
+    fn find<S: IndexedSlot, const N: usize>(
+        &self,
+        slots: &TwoTierSlab<S, N>,
+        address: usize,
+    ) -> Option<u32> {
+        let mut id = self.addr_table[Self::address_hash(address)];
+        while id != 0 {
+            let slot = slots.get(id);
+            if slot.address() == address {
+                return Some(id);
+            }
+            id = slot.addr_next();
+        }
+        None
+    }
+
+    fn id_chain<'a, S: IndexedSlot, const N: usize>(
+        &self,
+        slots: &'a TwoTierSlab<S, N>,
+        tape_id: u32,
+    ) -> impl Iterator<Item = u32> + 'a {
+        let head = self.id_table[Self::id_bucket(tape_id)];
+        std::iter::successors((head != 0).then_some(head), move |&id| {
+            let next = slots.get(id).id_next();
+            (next != 0).then_some(next)
+        })
+        .filter(move |&id| slots.get(id).tape_id() == tape_id)
+    }
+
+    fn insert_id<S: IndexedSlot, const N: usize>(
+        &mut self,
+        slots: &mut TwoTierSlab<S, N>,
+        id: u32,
+    ) {
+        let bucket = Self::id_bucket(slots.get(id).tape_id());
+        *slots.get_mut(id).id_next_mut() = self.id_table[bucket];
+        self.id_table[bucket] = id;
+    }
+
+    fn insert_address<S: IndexedSlot, const N: usize>(
+        &mut self,
+        slots: &mut TwoTierSlab<S, N>,
+        id: u32,
+    ) {
+        let bucket = Self::address_hash(slots.get(id).address());
+        *slots.get_mut(id).addr_next_mut() = self.addr_table[bucket];
+        self.addr_table[bucket] = id;
+    }
+
+    fn unlink<S: IndexedSlot, const N: usize>(
+        head: &mut u32,
+        slots: &mut TwoTierSlab<S, N>,
+        id: u32,
+        next_of: impl Fn(&S) -> u32,
+        next_mut: impl Fn(&mut S) -> &mut u32,
+    ) {
+        let mut current = *head;
+        let mut previous = 0;
+        while current != 0 {
+            let next = next_of(slots.get(current));
+            if current == id {
+                if previous == 0 {
+                    *head = next;
+                } else {
+                    *next_mut(slots.get_mut(previous)) = next;
+                }
+                return;
+            }
+            previous = current;
+            current = next;
+        }
+    }
+
+    fn remove_id<S: IndexedSlot, const N: usize>(
+        &mut self,
+        slots: &mut TwoTierSlab<S, N>,
+        id: u32,
+    ) {
+        let bucket = Self::id_bucket(slots.get(id).tape_id());
+        Self::unlink(
+            &mut self.id_table[bucket],
+            slots,
+            id,
+            S::id_next,
+            S::id_next_mut,
+        );
+    }
+
+    fn remove_address<S: IndexedSlot, const N: usize>(
+        &mut self,
+        slots: &mut TwoTierSlab<S, N>,
+        id: u32,
+    ) {
+        let bucket = Self::address_hash(slots.get(id).address());
+        Self::unlink(
+            &mut self.addr_table[bucket],
+            slots,
+            id,
+            S::addr_next,
+            S::addr_next_mut,
+        );
+    }
+
+    fn detach_foreign<S: IndexedSlot, const N: usize>(
+        &mut self,
+        slots: &mut TwoTierSlab<S, N>,
+        id: u32,
+    ) -> Option<u32> {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        if self.next_gen == 0 {
+            self.next_gen = 1;
+        }
+        let generation = self.next_gen;
+        if slots.get(id).address() != 0 {
+            self.remove_address(slots, id);
+        }
+        let tape_id = {
+            let slot = slots.get_mut(id);
+            *slot.address_mut() = 0;
+            *slot.detach_gen_mut() = generation;
+            slot.tape_id()
+        };
+        let (ev_id, ev_tape_id, ev_gen) = self.quarantine[self.quarantine_pos];
+        self.quarantine[self.quarantine_pos] = (id, tape_id, generation);
+        self.quarantine_pos = (self.quarantine_pos + 1) % QCAP;
+        // A ticket may outlive clear() and a same-tape-ID clone's recycled slot.
+        (ev_id != 0
+            && ev_gen != 0
+            && self.id_chain(slots, ev_tape_id).any(|id| id == ev_id)
+            && slots.get(ev_id).address() == 0
+            && slots.get(ev_id).detach_gen() == ev_gen)
+            .then_some(ev_id)
+    }
+}
+
+impl_indexed_slot!(CheckpointSlot);
+
 #[derive(Copy, Clone)]
 struct BranchSlot {
     address: usize,
@@ -2338,6 +2455,8 @@ impl BranchSlot {
         jet_head: 0,
     };
 }
+
+impl_indexed_slot!(BranchSlot);
 
 #[derive(Copy, Clone)]
 struct JetNodeSlot {
@@ -2384,11 +2503,7 @@ const EMPTY_HESS_CHUNK: HessChunk = [((0, 0, 0, 0), [0.0; 3]); HESS_CHUNK_CAP];
 
 struct StaticMetadata {
     slots: TwoTierSlab<BranchSlot, MAX_BRANCH_SLOTS>,
-    addr_table: [u32; ADDR_TABLE_CAP],
-    id_table: [u32; ADDR_TABLE_CAP],
-    quarantine: [(u32, u32, u64); QUARANTINE_CAP],
-    next_gen: u64,
-    quarantine_pos: usize,
+    index: QuarantineRing<QUARANTINE_CAP>,
     hess: TwoTierSlab<HessChunk, MAX_HESS_CHUNKS>,
     jets: TwoTierSlab<JetNodeSlot, MAX_JET_NODES>,
     coeffs: TwoTierSlab<[StoredCoeff; COEFF_BLOCK_CAP], MAX_COEFF_BLOCKS>,
@@ -2400,11 +2515,7 @@ struct StaticMetadata {
 impl StaticMetadata {
     const NEW: Self = Self {
         slots: TwoTierSlab::new(BranchSlot::EMPTY),
-        addr_table: [0; ADDR_TABLE_CAP],
-        id_table: [0; ADDR_TABLE_CAP],
-        quarantine: [(0, 0, 0); QUARANTINE_CAP],
-        next_gen: 0,
-        quarantine_pos: 0,
+        index: QuarantineRing::NEW,
         hess: TwoTierSlab::new(EMPTY_HESS_CHUNK),
         jets: TwoTierSlab::new(JetNodeSlot::EMPTY),
         coeffs: TwoTierSlab::new([StoredCoeff::ZERO; COEFF_BLOCK_CAP]),
@@ -2413,24 +2524,8 @@ impl StaticMetadata {
         limbs: TwoTierSlab::new([(0.0, 0); LIMB_BLOCK_CAP]),
     };
 
-    fn address_hash(address: usize) -> usize {
-        ((address >> 3).wrapping_mul(0x9e37_79b9) ^ (address >> 19)) & (ADDR_TABLE_CAP - 1)
-    }
-
-    fn id_bucket(tape_id: u32) -> usize {
-        tape_id as usize & (ADDR_TABLE_CAP - 1)
-    }
-
     fn find(&self, address: usize) -> Option<u32> {
-        let mut id = self.addr_table[Self::address_hash(address)];
-        while id != 0 {
-            let slot = self.slots.get(id);
-            if slot.address == address {
-                return Some(id);
-            }
-            id = slot.addr_next;
-        }
-        None
+        self.index.find(&self.slots, address)
     }
 
     fn checkpoint_recovery(&self, tape_id: u32, address: usize, ops: &[OpRecord<f64>]) -> bool {
@@ -2458,56 +2553,7 @@ impl StaticMetadata {
     }
 
     fn id_chain(&self, tape_id: u32) -> impl Iterator<Item = u32> + '_ {
-        let head = self.id_table[Self::id_bucket(tape_id)];
-        std::iter::successors((head != 0).then_some(head), |&id| {
-            let next = self.slots.get(id).id_next;
-            (next != 0).then_some(next)
-        })
-        .filter(move |&id| self.slots.get(id).tape_id == tape_id)
-    }
-
-    fn insert_address(&mut self, id: u32) {
-        let bucket = Self::address_hash(self.slots.get(id).address);
-        self.slots.get_mut(id).addr_next = self.addr_table[bucket];
-        self.addr_table[bucket] = id;
-    }
-
-    fn remove_address(&mut self, id: u32) {
-        let bucket = Self::address_hash(self.slots.get(id).address);
-        let mut current = self.addr_table[bucket];
-        let mut previous = 0;
-        while current != 0 {
-            let next = self.slots.get(current).addr_next;
-            if current == id {
-                if previous == 0 {
-                    self.addr_table[bucket] = next;
-                } else {
-                    self.slots.get_mut(previous).addr_next = next;
-                }
-                return;
-            }
-            previous = current;
-            current = next;
-        }
-    }
-
-    fn remove_id(&mut self, id: u32) {
-        let bucket = Self::id_bucket(self.slots.get(id).tape_id);
-        let mut current = self.id_table[bucket];
-        let mut previous = 0;
-        while current != 0 {
-            let next = self.slots.get(current).id_next;
-            if current == id {
-                if previous == 0 {
-                    self.id_table[bucket] = next;
-                } else {
-                    self.slots.get_mut(previous).id_next = next;
-                }
-                return;
-            }
-            previous = current;
-            current = next;
-        }
+        self.index.id_chain(&self.slots, tape_id)
     }
 
     fn release_node(&mut self, id: u32) {
@@ -2529,9 +2575,9 @@ impl StaticMetadata {
     fn release(&mut self, id: u32) {
         let slot = *self.slots.get(id);
         if slot.address != 0 {
-            self.remove_address(id);
+            self.index.remove_address(&mut self.slots, id);
         }
-        self.remove_id(id);
+        self.index.remove_id(&mut self.slots, id);
         self.hess.free_chain(slot.hess_head);
         let mut node = slot.jet_head;
         while node != 0 {
@@ -2543,27 +2589,7 @@ impl StaticMetadata {
     }
 
     fn detach_foreign(&mut self, id: u32) {
-        self.next_gen = self.next_gen.wrapping_add(1);
-        if self.next_gen == 0 {
-            self.next_gen = 1;
-        }
-        let generation = self.next_gen;
-        if self.slots.get(id).address != 0 {
-            self.remove_address(id);
-        }
-        let slot = self.slots.get_mut(id);
-        slot.address = 0;
-        slot.detach_gen = generation;
-        let (ev_id, ev_tape_id, ev_gen) = self.quarantine[self.quarantine_pos];
-        self.quarantine[self.quarantine_pos] = (id, slot.tape_id, generation);
-        self.quarantine_pos = (self.quarantine_pos + 1) % QUARANTINE_CAP;
-        // A ticket may outlive clear() and a same-tape-ID clone's recycled slot.
-        if ev_id != 0
-            && ev_gen != 0
-            && self.id_chain(ev_tape_id).any(|id| id == ev_id)
-            && self.slots.get(ev_id).address == 0
-            && self.slots.get(ev_id).detach_gen == ev_gen
-        {
+        if let Some(ev_id) = self.index.detach_foreign(&mut self.slots, id) {
             self.release(ev_id);
         }
     }
@@ -2581,16 +2607,14 @@ impl StaticMetadata {
     }
 
     fn create(&mut self, tape_id: u32, address: usize, active_scope: bool) -> u32 {
-        let bucket = Self::id_bucket(tape_id);
         let id = self.slots.allocate(BranchSlot {
             tape_id,
             address,
             active_scope,
-            id_next: self.id_table[bucket],
             ..BranchSlot::EMPTY
         });
-        self.id_table[bucket] = id;
-        self.insert_address(id);
+        self.index.insert_id(&mut self.slots, id);
+        self.index.insert_address(&mut self.slots, id);
         id
     }
 
@@ -2784,9 +2808,6 @@ impl StaticMetadata {
                 self.release(id);
             }
         }
-        if self.id_table[Self::id_bucket(tape_id)] == 0 {
-            return None;
-        }
         // Public Vec reserve/replacement can hide the allocation transition.
         // Keep the source: it might belong to a still-live, independent clone.
         let mut source = None;
@@ -2815,10 +2836,10 @@ impl StaticMetadata {
     fn relocate(&mut self, id: u32, address: usize) {
         self.slots.get_mut(id).detach_gen = 0;
         if self.slots.get(id).address != 0 {
-            self.remove_address(id);
+            self.index.remove_address(&mut self.slots, id);
         }
         self.slots.get_mut(id).address = address;
-        self.insert_address(id);
+        self.index.insert_address(&mut self.slots, id);
     }
 
     fn push_hessian(&mut self, id: u32, key: OpKey, hessian: [f64; 3]) {
@@ -2993,9 +3014,9 @@ impl StaticMetadata {
 static METADATA: Mutex<StaticMetadata> = Mutex::new(StaticMetadata::NEW);
 
 fn metadata() -> MutexGuard<'static, StaticMetadata> {
-    #[cfg(test)]
-    DIRECTORY_LOCKS.fetch_add(1, Ordering::Relaxed);
     OPTIONAL_STATE_PUBLISHED.store(true, Ordering::Release);
+    #[cfg(test)]
+    DIRECTORY_LOCKS.fetch_add(1, Ordering::Release);
     // Expected validation panics must not disable unrelated tapes/threads.
     METADATA
         .lock()
@@ -3203,6 +3224,18 @@ impl TapeScope {
             let boundary = ActiveFastBoundary(tape);
             Some(f(boundary.0))
         })
+    }
+    /// Snapshot the active tape length and mark, run `f`, and roll the active
+    /// tape back to the snapshot if `f` returns `Err`.
+    pub fn rollback_on_err<R, E, F: FnOnce() -> Result<R, E>>(f: F) -> Result<R, E> {
+        let snapshot = Self::try_with_active(|t| (t.ops.len(), t.mark));
+        let result = f();
+        if result.is_err()
+            && let Some((len, mark)) = snapshot
+        {
+            let _ = Self::try_with_active(|t| t.truncate_to(len, mark));
+        }
+        result
     }
     pub fn guard() -> TapeGuard {
         Self::guard_with_capacity(0)
@@ -4383,8 +4416,9 @@ mod tests {
             assert_eq!(plain.gradient_from(out).gradient(x), 4.0);
             plain.clear();
             assert_eq!(plain.ops.capacity(), 0);
+            let after = DIRECTORY_LOCKS.load(Ordering::Acquire);
             if !optional_state_published() {
-                assert_eq!(DIRECTORY_LOCKS.load(Ordering::Relaxed), before);
+                assert_eq!(after, before);
             }
         }
 

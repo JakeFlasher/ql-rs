@@ -896,6 +896,25 @@ pub fn gauss_hermite(n: usize, mu: f64) -> Result<GaussianQuadratureRule, MathEr
     })
 }
 
+/// Probabilists' Gauss–Hermite quadrature of order `n` for the standard normal density
+/// $\phi(z) = \frac{1}{\sqrt{2\pi}} e^{-z^2 / 2}$ on $(-\infty, \infty)$:
+/// nodes $z_k = \sqrt{2}\,x_k$, weights $w_k = \tilde{w}_k / \sqrt{\pi}$ ($\sum w_k = 1$),
+/// and unweighted QuantLib weights $q_k = \sqrt{2}\,\tilde{q}_k$.
+pub fn probabilist_gauss_hermite(n: usize) -> Result<GaussianQuadratureRule, MathError> {
+    let mut rule = gauss_hermite(n, 0.0)?;
+    let sqrt_pi = std::f64::consts::PI.sqrt();
+    for x in &mut rule.nodes {
+        *x *= std::f64::consts::SQRT_2;
+    }
+    for w in &mut rule.weights {
+        *w /= sqrt_pi;
+    }
+    for qw in &mut rule.quantlib_weights {
+        *qw *= std::f64::consts::SQRT_2;
+    }
+    Ok(rule)
+}
+
 /// Gauss–Jacobi quadrature of order `n` with parameters `alpha > -1, beta > -1`
 /// ($\omega(x) = (1 - x)^\alpha (1 + x)^\beta$ on $[-1, 1]$), matching `QuantLib::GaussJacobiIntegration`
 /// including exact removable-singularity handling at $\alpha + \beta \in \{0, -1\}$.
@@ -1416,78 +1435,9 @@ pub fn fractional_adams<T: Real, F: FnMut(f64, T) -> T>(
     t_max: f64,
     steps: usize,
 ) -> Result<Vec<T>, MathError> {
-    if !alpha.is_finite()
-        || alpha <= 0.0
-        || alpha > 1.0
-        || !t_max.is_finite()
-        || t_max <= 0.0
-        || steps == 0
-    {
-        return Err(MathError::NotBracketed);
-    }
-    if !y0.all_lanes_finite() {
-        return Err(MathError::NonFiniteEvaluation);
-    }
-
-    let dt = t_max / steps as f64;
-    let dt_alpha = dt.powf(alpha);
-    let scale_pred = dt_alpha / libm::tgamma(alpha + 1.0);
-    let scale_corr = dt_alpha / libm::tgamma(alpha + 2.0);
-
-    let mut alpha_powers = vec![0.0_f64; steps + 2];
-    let mut alpha_plus_one_powers = vec![0.0_f64; steps + 2];
-    for k in 0..=steps + 1 {
-        let kf = k as f64;
-        alpha_powers[k] = kf.powf(alpha);
-        alpha_plus_one_powers[k] = alpha_powers[k] * kf;
-    }
-
-    let mut predictor_weights = vec![0.0_f64; steps];
-    let mut corrector_weights = vec![0.0_f64; steps];
-    for k in 0..steps {
-        predictor_weights[k] = alpha_powers[k + 1] - alpha_powers[k];
-        corrector_weights[k] = alpha_plus_one_powers[k + 2] + alpha_plus_one_powers[k]
-            - 2.0 * alpha_plus_one_powers[k + 1];
-    }
-
-    let mut y = vec![T::zero(); steps + 1];
-    let mut f_hist = vec![T::zero(); steps + 1];
-    y[0] = y0;
-    f_hist[0] = ode(0.0, y0);
-    if !f_hist[0].all_lanes_finite() {
-        return Err(MathError::NonFiniteEvaluation);
-    }
-
-    for n in 0..steps {
-        let t_next = (n + 1) as f64 * dt;
-        let a0 = alpha_plus_one_powers[n] - (n as f64 - alpha) * alpha_powers[n + 1];
-
-        let mut pred_sum = f_hist[0] * predictor_weights[n];
-        let mut corr_sum = f_hist[0] * a0;
-
-        for j in 1..=n {
-            let fj = f_hist[j];
-            pred_sum += fj * predictor_weights[n - j];
-            corr_sum += fj * corrector_weights[n - j];
-        }
-
-        let y_p = y0 + pred_sum * scale_pred;
-        let f_pred = ode(t_next, y_p);
-        if !f_pred.all_lanes_finite() {
-            return Err(MathError::NonFiniteEvaluation);
-        }
-        corr_sum += f_pred;
-
-        let y_next = y0 + corr_sum * scale_corr;
-        let f_next = ode(t_next, y_next);
-        if !y_next.all_lanes_finite() || !f_next.all_lanes_finite() {
-            return Err(MathError::NonFiniteEvaluation);
-        }
-        y[n + 1] = y_next;
-        f_hist[n + 1] = f_next;
-    }
-
-    Ok(y)
+    let trajectory =
+        fractional_adams_system(alpha, |t, ys| vec![ode(t, ys[0])], &[y0], t_max, steps)?;
+    Ok(trajectory.into_iter().map(|state| state[0]).collect())
 }
 
 /// Multi-dimensional Caputo fractional ODE solver $D^\alpha y(t) = f(t, y(t))$

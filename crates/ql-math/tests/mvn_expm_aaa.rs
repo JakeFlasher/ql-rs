@@ -1,7 +1,7 @@
 use nalgebra::DMatrix;
 use ql_math::{
     MvnExpmAaaError, MvnQmcConfig, aaa_rational_approximation, expm_frechet1, expm_pade13,
-    mvn_rectangle_cdf, mvt_rectangle_cdf, student_t_cdf,
+    mvn_rectangle_cdf, mvt_rectangle_cdf, norm_cdf, student_t_cdf,
 };
 
 #[test]
@@ -36,4 +36,21 @@ fn expm_frechet_and_aaa_reproduce_scalar_values() {
     let f = [1.0, 0.0, 1.0];
     let r = aaa_rational_approximation(&z, &f, 1e-12, 2).unwrap();
     assert!((r.eval_f64(0.0)).abs() < 1e-12);
+}
+
+#[test]
+fn mvn_3d_identity_rectangle_matches_independent_normal_product() {
+    let eye3 = DMatrix::identity(3, 3);
+    let p = mvn_rectangle_cdf(
+        &[f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+        &[1.0, 1.0, 1.0],
+        &eye3,
+        &MvnQmcConfig::with_samples(65_536),
+    )
+    .unwrap();
+    let expected = norm_cdf(1.0_f64).powi(3);
+    assert!(
+        (p - expected).abs() < 5e-3,
+        "3D MVN (-inf, 1]^3 = {p}, expected {expected}"
+    );
 }

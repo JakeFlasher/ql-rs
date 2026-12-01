@@ -3953,3 +3953,38 @@ fn pow_small_base_near_unit_exponent_avoids_second_order_cancellation() {
         assert!(((th[1][1] - fpp) / fpp).abs() < 1e-14);
     }
 }
+
+#[test]
+fn tape_scope_rollback_on_err_restores_len_mark_and_derivatives() {
+    assert_eq!(TapeScope::rollback_on_err(|| Ok::<_, &str>(7)), Ok(7));
+    assert_eq!(
+        TapeScope::rollback_on_err(|| Err::<i32, _>("no tape")),
+        Err("no tape")
+    );
+
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(3.0));
+    let y = x * x;
+    TapeScope::set_mark();
+    let (saved_len, saved_mark) = TapeScope::with_active(|t| (t.len(), t.mark()));
+
+    let err: Result<TapeVar<f64>, &str> = TapeScope::rollback_on_err(|| {
+        let z = y.exp();
+        TapeScope::set_mark();
+        let _extra = z * x;
+        Err("aborted")
+    });
+    assert_eq!(err, Err("aborted"));
+    assert_eq!(
+        TapeScope::with_active(|t| (t.len(), t.mark())),
+        (saved_len, saved_mark)
+    );
+
+    let out = TapeScope::rollback_on_err(|| Ok::<_, &str>(y + x)).unwrap();
+    assert!(TapeScope::with_active(|t| t.len()) > saved_len);
+    let tape = guard.stop().unwrap();
+    let (val, grad, hess) = tape.value_grad_and_hessian(&out, &[x]);
+    assert!((val - 12.0).abs() < 1e-12);
+    assert!((grad[0] - 7.0).abs() < 1e-12);
+    assert!((hess[0][0] - 2.0).abs() < 1e-12);
+}

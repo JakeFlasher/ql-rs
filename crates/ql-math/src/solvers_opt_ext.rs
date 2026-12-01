@@ -3,8 +3,8 @@
 //! `ql/math/solvers1d` and `ql/math/optimization`.
 
 use crate::philox::PhiloxRng;
-use crate::solvers::MathError;
-use ql_ad::{Real, try_ift_lift_1d};
+use crate::solvers::{MathError, lift_scaled_root, probe_detached, solve_root_detached};
+use ql_ad::Real;
 use std::fmt;
 
 // ============================================================================
@@ -375,62 +375,7 @@ pub fn newton_safe_solve<F: FnMut(f64) -> (f64, f64)>(
     newton_safe_solve_with_guess(f, a, b, mid, tol, max_iter)
 }
 
-// Shared detached-probe and scale-invariant IFT lift helpers for AD 1D solvers.
-#[inline(always)]
-fn probe_detached_ext<T: Real, F: FnMut(T) -> T>(
-    f: &mut F,
-    x: f64,
-    saved: Option<(usize, usize)>,
-) -> T {
-    let y = f(T::from_f64(x));
-    let recorded_on_tape = saved.is_some_and(|(len, mark)| {
-        ql_ad::TapeScope::try_with_active(|t| {
-            let recorded = t.len() > len;
-            t.truncate_to(len, mark);
-            recorded
-        })
-        .unwrap_or(false)
-    });
-    if recorded_on_tape {
-        T::from_f64(y.val())
-    } else {
-        y
-    }
-}
-
-fn lift_scaled_root_ext<T: Real, F: FnMut(T) -> T>(
-    root: f64,
-    mut f: F,
-    fx: T,
-    fxx: f64,
-) -> Result<T, MathError> {
-    if !fx.all_lanes_finite() || !fxx.is_finite() {
-        return Err(MathError::NonFiniteEvaluation);
-    }
-    let scale = fx.val().abs();
-    if scale == 0.0 {
-        return Err(MathError::Singular);
-    }
-    let first = if scale < 1e-150 {
-        1e150
-    } else if scale > 1e150 {
-        1e-150
-    } else {
-        1.0
-    };
-    let second = 1.0 / (scale * first);
-    let fx_scaled = (fx * first) * second;
-    let fxx_scaled = (fxx * first) * second;
-    if !fxx_scaled.is_finite() {
-        return Err(MathError::Singular);
-    }
-    try_ift_lift_1d(root, |x| (f(x) * first) * second, fx_scaled, fxx_scaled).map_err(|e| match e {
-        ql_ad::AdError::SingularJacobian => MathError::Singular,
-        ql_ad::AdError::NonFiniteJacobian => MathError::NonFiniteEvaluation,
-    })
-}
-
-fn lift_scalar_root_with_stencil<T, F, S>(
+pub(crate) fn lift_scalar_root_with_stencil<T, F, S>(
     mut f: F,
     bound_lo: Option<f64>,
     bound_hi: Option<f64>,
@@ -443,24 +388,7 @@ where
 {
     let saved = ql_ad::TapeScope::try_with_active(|t| (t.len(), t.mark()));
     let result = (|| {
-        let mut nonfinite = false;
-        let root_res = solve_primal(&mut |x| {
-            let y = f(T::from_f64(x));
-            if let Some((len, mark)) = saved {
-                ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-            }
-            if y.all_lanes_finite() {
-                y.val()
-            } else {
-                nonfinite = true;
-                f64::NAN
-            }
-        });
-        let root = if nonfinite {
-            return Err(MathError::NonFiniteEvaluation);
-        } else {
-            root_res?
-        };
+        let root = solve_root_detached(&mut f, saved, solve_primal)?;
 
         let derivatives =
             |f: &mut F, h_nom: f64, detach_tape: bool| -> Result<(T, f64), MathError> {
@@ -497,9 +425,9 @@ where
                     return Err(MathError::NonFiniteEvaluation);
                 }
                 let checkpoint = saved.filter(|_| detach_tape);
-                let f0 = probe_detached_ext(f, x0, checkpoint);
-                let f1 = probe_detached_ext(f, x1, checkpoint);
-                let f2 = probe_detached_ext(f, x2, checkpoint);
+                let f0 = probe_detached(f, x0, checkpoint);
+                let f1 = probe_detached(f, x1, checkpoint);
+                let f2 = probe_detached(f, x2, checkpoint);
                 if !f0.all_lanes_finite() || !f1.all_lanes_finite() || !f2.all_lanes_finite() {
                     return Err(MathError::NonFiniteEvaluation);
                 }
@@ -534,7 +462,7 @@ where
         } else {
             fx_detached
         };
-        lift_scaled_root_ext(root, f, fx, fxx)
+        lift_scaled_root(root, f, fx, fxx)
     })();
     if let Some((len, mark)) = saved.filter(|_| result.is_err()) {
         ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
@@ -542,7 +470,7 @@ where
     result
 }
 
-/// Checked AD-lifted bisection solver via [`try_ift_lift_1d`].
+/// Checked AD-lifted bisection solver via [`ql_ad::try_ift_lift_1d`].
 pub fn try_bisection_solve_ad<T: Real, F: FnMut(T) -> T>(
     f: F,
     a: f64,
@@ -557,7 +485,7 @@ pub fn try_bisection_solve_ad<T: Real, F: FnMut(T) -> T>(
     })
 }
 
-/// Checked AD-lifted false-position solver via [`try_ift_lift_1d`].
+/// Checked AD-lifted false-position solver via [`ql_ad::try_ift_lift_1d`].
 pub fn try_false_position_solve_ad<T: Real, F: FnMut(T) -> T>(
     f: F,
     a: f64,
@@ -572,7 +500,7 @@ pub fn try_false_position_solve_ad<T: Real, F: FnMut(T) -> T>(
     })
 }
 
-/// Checked AD-lifted secant solver via [`try_ift_lift_1d`].
+/// Checked AD-lifted secant solver via [`ql_ad::try_ift_lift_1d`].
 pub fn try_secant_solve_ad<T: Real, F: FnMut(T) -> T>(
     f: F,
     x0: f64,
@@ -583,7 +511,7 @@ pub fn try_secant_solve_ad<T: Real, F: FnMut(T) -> T>(
     lift_scalar_root_with_stencil(f, None, None, |fp| secant_solve(fp, x0, x1, tol, max_iter))
 }
 
-/// Checked AD-lifted Ridders' solver via [`try_ift_lift_1d`].
+/// Checked AD-lifted Ridders' solver via [`ql_ad::try_ift_lift_1d`].
 pub fn try_ridder_solve_ad<T: Real, F: FnMut(T) -> T>(
     f: F,
     a: f64,
@@ -598,7 +526,7 @@ pub fn try_ridder_solve_ad<T: Real, F: FnMut(T) -> T>(
     })
 }
 
-/// Checked AD-lifted safeguarded Newton–Raphson solver via [`try_ift_lift_1d`],
+/// Checked AD-lifted safeguarded Newton–Raphson solver via [`ql_ad::try_ift_lift_1d`],
 /// using the exact analytical slope $f_x(x^*, \theta)$ returned by `f` for mixed partials.
 pub fn try_newton_safe_solve_ad<T: Real, F: FnMut(T) -> (T, T)>(
     mut f: F,
@@ -685,7 +613,7 @@ pub fn try_newton_safe_solve_ad<T: Real, F: FnMut(T) -> (T, T)>(
         if !fx.all_lanes_finite() || !fxx.is_finite() {
             return Err(MathError::NonFiniteEvaluation);
         }
-        lift_scaled_root_ext(root, |x| f(x).0, fx, fxx)
+        lift_scaled_root(root, |x| f(x).0, fx, fxx)
     })();
     if let Some((len, mark)) = saved.filter(|_| result.is_err()) {
         ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
@@ -987,17 +915,6 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
         }
 
         let simplex_size = compute_simplex_size(&vertices);
-        let f_spread = (values[i_highest] - values[i_lowest]).abs();
-        if simplex_size <= config.x_tol && f_spread <= config.f_tol * (1.0 + values[i_lowest].abs())
-        {
-            return Ok(OptimizerResult {
-                solution: vertices[i_lowest].clone(),
-                objective: values[i_lowest],
-                iterations,
-                evaluations: evals,
-                converged: true,
-            });
-        }
         if simplex_size <= config.x_tol {
             return Ok(OptimizerResult {
                 solution: vertices[i_lowest].clone(),
@@ -1879,18 +1796,36 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
         verts
     };
 
+    fn eval_simplex<E: FnMut(&[f64]) -> Result<f64, OptimizationError>>(
+        vertices: &[Vec<f64>],
+        values: &mut Vec<f64>,
+        best_x: &mut Vec<f64>,
+        best_f: &mut f64,
+        eval_checked: &mut E,
+    ) -> Result<(), OptimizationError> {
+        values.clear();
+        for v in vertices {
+            let fv = eval_checked(v)?;
+            if fv < *best_f {
+                *best_f = fv;
+                best_x.clone_from(v);
+            }
+            values.push(fv);
+        }
+        Ok(())
+    }
+
     let mut vertices = build_simplex(&x0, 1.0);
     let mut values = Vec::with_capacity(n + 1);
     let mut best_x = x0;
     let mut best_f = f64::INFINITY;
-    for v in &vertices {
-        let fv = eval_checked(v)?;
-        if fv < best_f {
-            best_f = fv;
-            best_x.clone_from(v);
-        }
-        values.push(fv);
-    }
+    eval_simplex(
+        &vertices,
+        &mut values,
+        &mut best_x,
+        &mut best_f,
+        &mut eval_checked,
+    )?;
 
     let mut curr_x = best_x.clone();
     let mut curr_f = best_f;
@@ -1903,15 +1838,13 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
         if temp <= 1e-12 && !quench_reseeded {
             quench_reseeded = true;
             vertices = build_simplex(&best_x, 0.05);
-            values.clear();
-            for v in &vertices {
-                let fv = eval_checked(v)?;
-                if fv < best_f {
-                    best_f = fv;
-                    best_x.clone_from(v);
-                }
-                values.push(fv);
-            }
+            eval_simplex(
+                &vertices,
+                &mut values,
+                &mut best_x,
+                &mut best_f,
+                &mut eval_checked,
+            )?;
         } else if temp > 1e-12 {
             // Boltzmann-Metropolis basin-hopping proposal + simplex re-inflation if prematurely collapsed.
             let t_ratio = if config.initial_temperature > 0.0 {
@@ -1947,15 +1880,13 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
                     &best_x
                 };
                 vertices = build_simplex(anchor, 0.25 * hop_scale);
-                values.clear();
-                for v in &vertices {
-                    let fv = eval_checked(v)?;
-                    if fv < best_f {
-                        best_f = fv;
-                        best_x.clone_from(v);
-                    }
-                    values.push(fv);
-                }
+                eval_simplex(
+                    &vertices,
+                    &mut values,
+                    &mut best_x,
+                    &mut best_f,
+                    &mut eval_checked,
+                )?;
             }
         }
 

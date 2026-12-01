@@ -147,3 +147,107 @@ fn checked_vm_rejects_invalid_intermediates_but_preserves_unchecked_nan_floor() 
         "non-finite arithmetic at pc 2"
     );
 }
+
+#[test]
+fn checked_gbm_rejects_invalid_parameters() {
+    let program = BytecodeProgram::compile(&ScriptedProduct::asian_call(vec![1.0], 100.0, 1.0));
+    let engine = ScriptMcEngine {
+        n_paths: 1,
+        seed: 7,
+    };
+    let valid = [100.0, 0.2, 0.03, 0.0];
+    for index in 0..valid.len() {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut inputs = valid;
+            inputs[index] = invalid;
+            let [s, v, r, d] = inputs;
+            assert!(engine.try_price_gbm(&program, s, v, r, d).is_err());
+
+            let mut inputs = valid.map(Dual::<1>::from_value);
+            inputs[index].d[0] = invalid;
+            let [s, v, r, d] = inputs;
+            assert!(engine.try_price_gbm(&program, s, v, r, d).is_err());
+
+            let mut inputs = valid.map(Dual2::<1>::from_value);
+            inputs[index].d2[0][0] = invalid;
+            let [s, v, r, d] = inputs;
+            assert!(engine.try_price_gbm(&program, s, v, r, d).is_err());
+        }
+    }
+    for (spot, vol) in [(0.0, 0.2), (-1.0, 0.2), (100.0, -0.1)] {
+        assert!(
+            engine
+                .try_price_gbm(&program, spot, vol, 0.03, 0.0)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn unchecked_gbm_runs_linear_payoff_with_non_finite_parameters() {
+    let program = BytecodeProgram {
+        ops: vec![
+            OpCode::BeginStep { step_idx: 0 },
+            OpCode::LoadSpot,
+            OpCode::Pay { discount_time: 1.0 },
+        ],
+        times: vec![1.0],
+        num_vars: 0,
+    };
+    let engine = ScriptMcEngine {
+        n_paths: 1,
+        seed: 7,
+    };
+    let valid = [100.0, 0.2, 0.03, 0.0];
+    for index in 0..valid.len() {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut inputs = valid;
+            inputs[index] = invalid;
+            let [s, v, r, d] = inputs;
+            let price = engine.price_gbm(&program, s, v, r, d);
+            if invalid.is_nan() {
+                assert!(price.is_nan());
+            }
+
+            let mut inputs = valid.map(Dual::<1>::from_value);
+            inputs[index].d[0] = invalid;
+            let [s, v, r, d] = inputs;
+            let price = engine.price_gbm(&program, s, v, r, d);
+            assert!(price.val.is_finite());
+            assert!(!price.d[0].is_finite());
+
+            let mut inputs = valid.map(Dual2::<1>::from_value);
+            inputs[index].d2[0][0] = invalid;
+            let [s, v, r, d] = inputs;
+            let price = engine.price_gbm(&program, s, v, r, d);
+            assert!(price.val.is_finite());
+            assert!(!price.d2[0][0].is_finite());
+        }
+    }
+}
+
+#[test]
+fn unchecked_gbm_preserves_asian_call_nan_floor() {
+    let program =
+        BytecodeProgram::compile(&ScriptedProduct::asian_call(vec![0.5, 1.0], 100.0, 1.0));
+    let engine = ScriptMcEngine {
+        n_paths: 1,
+        seed: 7,
+    };
+    assert_eq!(engine.price_gbm(&program, 100.0, f64::NAN, 0.03, 0.0), 0.0);
+}
+
+#[test]
+#[should_panic(expected = "ScriptMcEngine::price_gbm requires a validated program")]
+fn invalid_bytecode_is_not_hidden_by_nan_parameters() {
+    let program = BytecodeProgram {
+        ops: vec![OpCode::Add],
+        times: vec![1.0],
+        num_vars: 0,
+    };
+    ScriptMcEngine {
+        n_paths: 1,
+        seed: 7,
+    }
+    .price_gbm(&program, f64::NAN, 0.2, 0.03, 0.0);
+}

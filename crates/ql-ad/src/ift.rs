@@ -257,8 +257,7 @@ pub fn try_ift_lift_1d<T: Real, F: FnOnce(T) -> T>(
     f_x: T,
     f_xx: f64,
 ) -> Result<T, AdError> {
-    let saved = crate::TapeScope::try_with_active(|t| (t.len(), t.mark()));
-    let result = (|| {
+    crate::TapeScope::rollback_on_err(|| {
         let fx0 = f_x.val();
         if !x_star.is_finite() || !f_x.all_lanes_finite() || !f_xx.is_finite() {
             return Err(AdError::NonFiniteJacobian);
@@ -286,13 +285,7 @@ pub fn try_ift_lift_1d<T: Real, F: FnOnce(T) -> T>(
             return Err(AdError::NonFiniteJacobian);
         }
         Ok(lifted)
-    })();
-    if result.is_err()
-        && let Some((len, mark)) = saved
-    {
-        crate::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-    }
-    result
+    })
 }
 
 /// Checked implicit-root lift under the descriptive API name used by newer

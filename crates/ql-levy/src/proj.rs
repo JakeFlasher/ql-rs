@@ -1029,45 +1029,20 @@ fn bspline_clipped_vanilla_inner_product<T: Real>(
     total
 }
 
-/// Precomputed $4 \times 6$ cell-quadrature weights $W_{d, r}^{(\text{shift})} = \int_0^1 \varphi^{(3)}(d + s)\ell_r(s)\,ds$
-/// for $d \in \{-2, -1, 0, 1\}$ (`j = k - d`) and 6-node degree-5 Lagrange basis $\ell_r$ starting at `m0 = k + shift`.
-/// Note $\deg(\varphi^{(3)} \ell_r) = 3 + 5 = 8 \le 9$, so 5-point Gauss-Legendre is exact to machine precision.
-fn cubic_cell_quadrature_table6(shift: isize) -> [[f64; 6]; 4] {
-    let nodes: [f64; 6] = core::array::from_fn(|r| (shift + r as isize) as f64);
-    let mut table = [[0.0_f64; 6]; 4];
+/// Precomputed $4 \times M$ cell-quadrature weights $W_{d, r}^{(\text{shift})} = \int_0^1 \varphi^{(3)}(d + s)\ell_r(s)\,ds$
+/// for $d \in \{-2, -1, 0, 1\}$ (`j = k - d`) and $M$-node degree-$(M - 1)$ Lagrange basis $\ell_r$ starting at `m0 = k + shift`.
+/// For $M \le 6$, $\deg(\varphi^{(3)} \ell_r) \le 3 + 5 = 8 \le 9$, so 5-point Gauss-Legendre is exact to machine precision.
+fn cubic_cell_quadrature_table<const M: usize>(shift: isize) -> [[f64; M]; 4] {
+    let nodes: [f64; M] = core::array::from_fn(|r| (shift + r as isize) as f64);
+    let mut table = [[0.0_f64; M]; 4];
     let d_vals = [-2isize, -1, 0, 1];
     for (d_idx, &d) in d_vals.iter().enumerate() {
-        for r in 0..6 {
+        for r in 0..M {
             let mut integral = 0.0_f64;
             for q in 0..5 {
                 let s = GL5_UNIT_NODES[q];
                 let mut lagrange = 1.0_f64;
-                for m in 0..6 {
-                    if m != r {
-                        lagrange *= (s - nodes[m]) / (nodes[r] - nodes[m]);
-                    }
-                }
-                let phi = eval_primal_bspline::<f64>(d as f64 + s, ProjSplineOrder::Cubic);
-                integral += GL5_UNIT_WEIGHTS[q] * phi * lagrange;
-            }
-            table[d_idx][r] = integral;
-        }
-    }
-    table
-}
-
-/// Fallback 4-node degree-3 Lagrange cell-quadrature table when a half-region has 4 or 5 nodes.
-fn cubic_cell_quadrature_table4(shift: isize) -> [[f64; 4]; 4] {
-    let nodes: [f64; 4] = core::array::from_fn(|r| (shift + r as isize) as f64);
-    let mut table = [[0.0_f64; 4]; 4];
-    let d_vals = [-2isize, -1, 0, 1];
-    for (d_idx, &d) in d_vals.iter().enumerate() {
-        for r in 0..4 {
-            let mut integral = 0.0_f64;
-            for q in 0..5 {
-                let s = GL5_UNIT_NODES[q];
-                let mut lagrange = 1.0_f64;
-                for m in 0..4 {
+                for m in 0..M {
                     if m != r {
                         lagrange *= (s - nodes[m]) / (nodes[r] - nodes[m]);
                     }
@@ -1122,9 +1097,9 @@ fn accumulate_onesided_continuation_quadrature<T: Real>(
             }
             let d_vals = [-2isize, -1, 0, 1];
             if n_nodes < 6 {
-                let w_left = cubic_cell_quadrature_table4(0);
-                let w_mid = cubic_cell_quadrature_table4(-1);
-                let w_right = cubic_cell_quadrature_table4(-2);
+                let w_left = cubic_cell_quadrature_table::<4>(0);
+                let w_mid = cubic_cell_quadrature_table::<4>(-1);
+                let w_right = cubic_cell_quadrature_table::<4>(-2);
                 for c in 0..n_cells {
                     let (m0_local, w_table) = if c == 0 {
                         (0usize, &w_left)
@@ -1146,11 +1121,11 @@ fn accumulate_onesided_continuation_quadrature<T: Real>(
                 }
                 return;
             }
-            let w0 = cubic_cell_quadrature_table6(0);
-            let w1 = cubic_cell_quadrature_table6(-1);
-            let w2 = cubic_cell_quadrature_table6(-2);
-            let w3 = cubic_cell_quadrature_table6(-3);
-            let w4 = cubic_cell_quadrature_table6(-4);
+            let w0 = cubic_cell_quadrature_table::<6>(0);
+            let w1 = cubic_cell_quadrature_table::<6>(-1);
+            let w2 = cubic_cell_quadrature_table::<6>(-2);
+            let w3 = cubic_cell_quadrature_table::<6>(-3);
+            let w4 = cubic_cell_quadrature_table::<6>(-4);
             for c in 0..n_cells {
                 let (m0_local, w_table) = if c == 0 {
                     (0usize, &w0)

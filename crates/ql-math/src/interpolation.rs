@@ -22,8 +22,12 @@ pub enum InterpolationError {
     NonPositiveNode,
 }
 
-fn validate_nodes<T: Real>(x: &[f64], y: &[T]) -> Result<(), InterpolationError> {
-    if x.len() < 2 {
+pub(crate) fn validate_nodes_min<T: Real>(
+    x: &[f64],
+    y: &[T],
+    min_nodes: usize,
+) -> Result<(), InterpolationError> {
+    if x.len() < min_nodes {
         return Err(InterpolationError::TooFewNodes);
     }
     if x.len() != y.len() {
@@ -37,7 +41,13 @@ fn validate_nodes<T: Real>(x: &[f64], y: &[T]) -> Result<(), InterpolationError>
     }
     Ok(())
 }
-fn locate(xs: &[f64], z: f64) -> usize {
+
+fn validate_nodes<T: Real>(x: &[f64], y: &[T]) -> Result<(), InterpolationError> {
+    validate_nodes_min(x, y, 2)
+}
+
+#[inline]
+pub(crate) fn locate(xs: &[f64], z: f64) -> usize {
     if xs.len() < 2 || z <= xs[0] {
         0
     } else if z >= xs[xs.len() - 1] {
@@ -47,6 +57,38 @@ fn locate(xs: &[f64], z: f64) -> usize {
             .saturating_sub(1)
             .min(xs.len() - 2)
     }
+}
+
+pub(crate) fn natural_spline_second_derivs_1d<T: Real>(nodes: &[f64], values: &[T]) -> Vec<T> {
+    let n = nodes.len();
+    let mut second = vec![T::zero(); n];
+    if n > 2 {
+        let m = n - 2;
+        let mut lo = vec![T::zero(); m.saturating_sub(1)];
+        let mut di = vec![T::zero(); m];
+        let mut up = vec![T::zero(); m.saturating_sub(1)];
+        let mut rhs = vec![T::zero(); m];
+        let mut prev_h = nodes[1] - nodes[0];
+        let mut prev_sec = (values[1] - values[0]) / prev_h;
+        for i in 1..n - 1 {
+            let h1 = nodes[i + 1] - nodes[i];
+            let sec = (values[i + 1] - values[i]) / h1;
+            let j = i - 1;
+            if j > 0 {
+                lo[j - 1] = T::from_f64(prev_h);
+            }
+            di[j] = T::from_f64(2.0 * (prev_h + h1));
+            if j + 1 < m {
+                up[j] = T::from_f64(h1);
+            }
+            rhs[j] = T::from_f64(6.0) * (sec - prev_sec);
+            prev_h = h1;
+            prev_sec = sec;
+        }
+        let mut scratch = vec![T::zero(); m];
+        solve_tridiagonal(&lo, &di, &up, &rhs, &mut second[1..n - 1], &mut scratch);
+    }
+    second
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct LinearInterpolator<T: Real> {
@@ -291,34 +333,7 @@ impl<T: Real> NaturalCubicSpline<T> {
 
     pub fn try_new(x: Vec<f64>, y: Vec<T>) -> Result<Self, InterpolationError> {
         validate_nodes(&x, &y)?;
-        let n = x.len();
-        let mut second = vec![T::zero(); n];
-        if n > 2 {
-            let m = n - 2;
-            let mut lo = vec![T::zero(); m.saturating_sub(1)];
-            let mut di = vec![T::zero(); m];
-            let mut up = vec![T::zero(); m.saturating_sub(1)];
-            let mut rhs = vec![T::zero(); m];
-            let mut prev_h = x[1] - x[0];
-            let mut prev_sec = (y[1] - y[0]) / prev_h;
-            for i in 1..n - 1 {
-                let h1 = x[i + 1] - x[i];
-                let sec = (y[i + 1] - y[i]) / h1;
-                let j = i - 1;
-                if j > 0 {
-                    lo[j - 1] = T::from_f64(prev_h)
-                }
-                di[j] = T::from_f64(2.0 * (prev_h + h1));
-                if j + 1 < m {
-                    up[j] = T::from_f64(h1)
-                }
-                rhs[j] = T::from_f64(6.0) * (sec - prev_sec);
-                prev_h = h1;
-                prev_sec = sec;
-            }
-            let mut scratch = vec![T::zero(); m];
-            solve_tridiagonal(&lo, &di, &up, &rhs, &mut second[1..n - 1], &mut scratch);
-        }
+        let second = natural_spline_second_derivs_1d(&x, &y);
         Ok(Self { x, y, second })
     }
 }

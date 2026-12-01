@@ -347,22 +347,33 @@ pub mod ecb {
         parse_ecb_code_parts(code).is_ok()
     }
 
+    fn slice_is_date(dates: &[Date], date: Date) -> bool {
+        dates.binary_search(&date).is_ok()
+    }
+
+    fn slice_next_date(dates: &[Date], date: Date) -> Result<Date, TimeError> {
+        slice_next_dates(dates, date).map(|s| s[0])
+    }
+
+    fn slice_next_dates(dates: &[Date], date: Date) -> Result<&[Date], TimeError> {
+        let idx = dates.partition_point(|&d| d <= date);
+        if idx >= dates.len() {
+            Err(TimeError::OutOfRange)
+        } else {
+            Ok(&dates[idx..])
+        }
+    }
+
     pub fn is_ecb_date(date: Date) -> bool {
-        KNOWN_DATES.binary_search(&date).is_ok()
+        slice_is_date(&KNOWN_DATES, date)
     }
 
     pub fn next_ecb_date(date: Date) -> Result<Date, TimeError> {
-        let idx = KNOWN_DATES.partition_point(|&d| d <= date);
-        KNOWN_DATES.get(idx).copied().ok_or(TimeError::OutOfRange)
+        slice_next_date(&KNOWN_DATES, date)
     }
 
     pub fn next_ecb_dates(date: Date) -> Result<&'static [Date], TimeError> {
-        let idx = KNOWN_DATES.partition_point(|&d| d <= date);
-        if idx >= KNOWN_DATES.len() {
-            Err(TimeError::OutOfRange)
-        } else {
-            Ok(&KNOWN_DATES[idx..])
-        }
+        slice_next_dates(&KNOWN_DATES, date)
     }
 
     pub fn ecb_date_ym(year: i32, month: u8) -> Result<Date, TimeError> {
@@ -452,21 +463,15 @@ pub mod ecb {
         }
 
         pub fn is_ecb_date(&self, date: Date) -> bool {
-            self.dates.binary_search(&date).is_ok()
+            slice_is_date(&self.dates, date)
         }
 
         pub fn next_date(&self, date: Date) -> Result<Date, TimeError> {
-            let idx = self.dates.partition_point(|&d| d <= date);
-            self.dates.get(idx).copied().ok_or(TimeError::OutOfRange)
+            slice_next_date(&self.dates, date)
         }
 
         pub fn next_dates(&self, date: Date) -> Result<&[Date], TimeError> {
-            let idx = self.dates.partition_point(|&d| d <= date);
-            if idx >= self.dates.len() {
-                Err(TimeError::OutOfRange)
-            } else {
-                Ok(&self.dates[idx..])
-            }
+            slice_next_dates(&self.dates, date)
         }
     }
 }
