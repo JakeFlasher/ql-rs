@@ -1,7 +1,9 @@
 //! Conditional catastrophe cash under explicit weighted paths. Discounted physical
 //! expectations are not market prices absent a pricing-measure assumption.
+mod beta_risk;
 mod risk;
 mod seasonal;
+pub use beta_risk::*;
 use ql_ad::Real;
 use ql_curves::{CashflowDiscount, DatedCashflowError, SwapValuationDates, YieldTermStructure};
 use ql_instruments::{

@@ -26,3 +26,9 @@ pub use dated_convertible::*;
 
 pub mod dated_cat;
 pub use dated_cat::*;
+
+pub mod fitted_bond_curve;
+pub use fitted_bond_curve::*;
+
+pub mod dated_cms_bond;
+pub use dated_cms_bond::*;
