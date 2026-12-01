@@ -1,94 +1,26 @@
+mod common;
+
 use ccb::*;
+use common::{
+    dynamics_market as market, dynamics_resolve as resolve, dynamics_spec as spec,
+    dynamics_valuation as valuation,
+};
 use ql_curves::DiscountCurve;
 
-fn valuation() -> Date {
-    Date::from_ymd(2024, 1, 3).unwrap()
-}
-
-fn spec(days: i32) -> ConvertibleBondSpec {
-    let maturity = valuation().add_days(days);
-    ConvertibleBondSpec {
-        schema_version: CbSchemaVersion::default(),
-        id: InstrumentId::new("wave2-dynamics").unwrap(),
-        venue: Venue::Sse,
-        currency: Currency::Cny,
-        instrument_class: InstrumentClass::PublicOffering,
-        credit_support: CreditSupport::default(),
-        transfer_restrictions: Default::default(),
-        conversion_settlement: ConversionSettlementTerms::default(),
-        face_per_unit: 100.0,
-        issue_date: valuation().add_days(-1),
-        accrual_start_date: None,
-        listing_date: valuation(),
-        maturity_date: maturity,
-        coupons: vec![],
-        conversion: ConversionTerms {
-            exchangeable_dividend_rule: Default::default(),
-            window_start: maturity,
-            window_end: maturity,
-            initial_ratio: 1.0,
-            initial_price: 100.0,
-            minimum_units: 1.0,
-            fractional_cash_in_lieu: true,
-            settlement_lag_days: 0,
-            accrued_interest: false,
-            mandatory_conversion_date: None,
-            suspension_windows: vec![],
-        },
-        issuer_calls: vec![],
-        holder_puts: vec![],
-        resets: vec![],
-        make_whole: None,
-        corporate_actions: vec![],
-        default_terms: DefaultTerms::default(),
-        maturity_redemption_pct: 100.0,
-        final_coupon_included_in_redemption: false,
-    }
-}
-
-fn resolve(spec: ConvertibleBondSpec) -> ResolvedConvertibleBond {
-    let calendar = ChinaExchangeCalendar::from_version(CalendarVersion {
-        id: "wave2-weekdays".into(),
-        venue: Venue::Sse,
-        valid_from: valuation().add_days(-365),
-        valid_to: valuation().add_days(365 * 8),
-        release_date: valuation(),
-        revision: 1,
-        source: "test".into(),
-    })
-    .unwrap();
-    resolve_contract(spec.validate().unwrap(), &calendar, valuation(), None).unwrap()
-}
-
-fn market(spot: f64, sigma: f64, rate: f64, borrow: f64) -> ConvertibleMarketSnapshot {
-    ConvertibleMarketSnapshot::try_new(
-        valuation(),
-        Venue::Sse,
-        Currency::Cny,
-        DiscountCurveSnapshot {
-            reference_date: valuation(),
-            times: vec![0.25, 1.0, 6.0, 8.0],
-            discounts: [0.25, 1.0, 6.0, 8.0].map(|t| (-rate * t).exp()).to_vec(),
-            extrapolation: CurveExtrapolation::FlatForward,
-        },
-        None,
-        Some(EquityVolSnapshot {
-            valuation_date: valuation(),
-            spot,
-            flat_volatility: sigma,
-            min_time: 0.0,
-            max_time: 8.0,
-        }),
-        spot,
-        vec![],
-        Some(CurveSnapshot {
-            times: vec![8.0],
-            values: vec![borrow],
-            extrapolation: CurveExtrapolation::FlatForward,
-        }),
-        None,
-    )
-    .unwrap()
+fn build_vwap_sessions<'a>(
+    dates: &[Date],
+    volumes: &'a [Vec<CbVwapRollingVolumeSlice>],
+    realized: Option<&[Option<CbVwapRollingRealizedSession>]>,
+) -> Vec<CbVwapRollingSession<'a>> {
+    dates
+        .iter()
+        .enumerate()
+        .map(|(i, date)| CbVwapRollingSession {
+            date: *date,
+            realized: realized.and_then(|r| r[i]),
+            future_volume: volumes[i].as_slice(),
+        })
+        .collect()
 }
 
 fn diagnostics() -> DiagnosticsRequest {
@@ -9492,15 +9424,7 @@ fn w14_k2_vwap_rolling_reset_streamed_pide_rebases_and_forward_tangents() {
             }]
         })
         .collect();
-    let sessions: Vec<_> = dates
-        .iter()
-        .enumerate()
-        .map(|(index, date)| CbVwapRollingSession {
-            date: *date,
-            realized: None,
-            future_volume: slice_storage[index].as_slice(),
-        })
-        .collect();
+    let sessions = build_vwap_sessions(&dates, &slice_storage, None);
     let fixing = CbVwapRollingResetFixing {
         reset_index: 0,
         board_notice_date: valuation().add_days(1),
@@ -9611,15 +9535,7 @@ fn w14_k2_vwap_rolling_reset_oracles() {
             }]
         })
         .collect();
-    let sessions: Vec<_> = dates
-        .iter()
-        .enumerate()
-        .map(|(i, date)| CbVwapRollingSession {
-            date: *date,
-            realized: None,
-            future_volume: slices[i].as_slice(),
-        })
-        .collect();
+    let sessions = build_vwap_sessions(&dates, &slices, None);
     let price = |lower_bound: f64, audited_bps: f64, projection| {
         let mut raw = spec(365);
         raw.conversion.initial_price = 10.0;
@@ -9794,24 +9710,9 @@ fn w14_k2_vwap_rolling_reset_frozen_prepared_all_tangent_fd_oracle() {
         });
         resolve(raw)
     };
-    fn build_sessions<'a>(
-        dates: &[Date],
-        volumes: &'a [Vec<CbVwapRollingVolumeSlice>],
-        realized: &'a [Option<CbVwapRollingRealizedSession>],
-    ) -> Vec<CbVwapRollingSession<'a>> {
-        dates
-            .iter()
-            .enumerate()
-            .map(|(i, date)| CbVwapRollingSession {
-                date: *date,
-                realized: realized[i],
-                future_volume: volumes[i].as_slice(),
-            })
-            .collect()
-    }
     let base_contract = build_contract(11.3);
     let base_market = market(10.35, 0.35, 0.01, 0.0);
-    let base_sessions = build_sessions(&dates, &base_volumes, &base_realized);
+    let base_sessions = build_vwap_sessions(&dates, &base_volumes, Some(&base_realized));
     let base_fixing = CbVwapRollingResetFixing {
         reset_index: 0,
         board_notice_date: valuation().add_days(1),
@@ -9915,7 +9816,7 @@ fn w14_k2_vwap_rolling_reset_frozen_prepared_all_tangent_fd_oracle() {
                 slice.volume_rate *= 1.0 + bump;
             }
         }
-        let sessions = build_sessions(&dates, &volumes, &realized);
+        let sessions = build_vwap_sessions(&dates, &volumes, Some(&realized));
         let fixing = CbVwapRollingResetFixing {
             reset_index: 0,
             board_notice_date: valuation().add_days(1),
@@ -10053,15 +9954,7 @@ fn w14_k2_delayed_effective_approval_blend_linearity_and_floor_ratio_fd() {
             }]
         })
         .collect();
-    let sessions: Vec<_> = dates
-        .iter()
-        .enumerate()
-        .map(|(i, date)| CbVwapRollingSession {
-            date: *date,
-            realized: None,
-            future_volume: volume_storage[i].as_slice(),
-        })
-        .collect();
+    let sessions = build_vwap_sessions(&dates, &volume_storage, None);
 
     let mut raw = spec(180);
     raw.conversion.window_start = valuation();
@@ -10363,22 +10256,8 @@ fn w14_k2_two_cycle_non_overlapping_fixings_backward_induction_and_fd() {
             }]
         })
         .collect();
-    fn sessions<'a>(
-        dates: &[Date],
-        volumes: &'a [Vec<CbVwapRollingVolumeSlice>],
-    ) -> Vec<CbVwapRollingSession<'a>> {
-        dates
-            .iter()
-            .enumerate()
-            .map(|(i, date)| CbVwapRollingSession {
-                date: *date,
-                realized: None,
-                future_volume: volumes[i].as_slice(),
-            })
-            .collect()
-    }
-    let sessions0 = sessions(&dates0, &volumes0);
-    let sessions1 = sessions(&dates1, &volumes1);
+    let sessions0 = build_vwap_sessions(&dates0, &volumes0, None);
+    let sessions1 = build_vwap_sessions(&dates1, &volumes1, None);
 
     let mut raw = spec(180);
     raw.conversion.window_start = valuation();
@@ -10811,21 +10690,6 @@ fn w14_k2_future_session_affine_rebases_invariance_and_tangent_fd() {
             })
             .collect()
     }
-    fn make_sessions<'a>(
-        dates: &[Date],
-        volumes: &'a [Vec<CbVwapRollingVolumeSlice>],
-        realized: &'a [Option<CbVwapRollingRealizedSession>],
-    ) -> Vec<CbVwapRollingSession<'a>> {
-        dates
-            .iter()
-            .enumerate()
-            .map(|(i, date)| CbVwapRollingSession {
-                date: *date,
-                realized: realized[i],
-                future_volume: volumes[i].as_slice(),
-            })
-            .collect()
-    }
     fn numerics(
         projection: CbVwapRollingProjection,
         numerator19_nodes: Vec<f64>,
@@ -10912,7 +10776,7 @@ fn w14_k2_future_session_affine_rebases_invariance_and_tangent_fd() {
     let clauses = DeliveryClauseConfig::default();
     let volumes = base_volumes.clone();
     let realized = base_realized.clone();
-    let sessions = make_sessions(&dates, &volumes, &realized);
+    let sessions = build_vwap_sessions(&dates, &volumes, Some(&realized));
     let fixing = make_fixing(
         anchor,
         anchor.add_days(1),
@@ -10987,7 +10851,7 @@ fn w14_k2_future_session_affine_rebases_invariance_and_tangent_fd() {
             }][0]
                 .volume_rate *= 1.0 + bump;
         }
-        let bumped_sessions = make_sessions(&dates, &bumped_volumes, &bumped_realized);
+        let bumped_sessions = build_vwap_sessions(&dates, &bumped_volumes, Some(&bumped_realized));
         let bumped_fixing = make_fixing(
             anchor,
             anchor.add_days(1),
@@ -11058,7 +10922,7 @@ fn w14_k2_future_session_affine_rebases_invariance_and_tangent_fd() {
             source_id: "w14-k2-cash-rebase".into(),
         });
         let shift_contract = resolve(shift_raw);
-        let shift_sessions = make_sessions(&dates, &shift_volumes, &shift_realized);
+        let shift_sessions = build_vwap_sessions(&dates, &shift_volumes, Some(&shift_realized));
         let shift_fixing = make_fixing(
             anchor,
             anchor.add_days(1),
@@ -11114,7 +10978,7 @@ fn w14_k2_future_session_affine_rebases_invariance_and_tangent_fd() {
         source_id: "w14-k2-cash-rebase".into(),
     });
     let shift_contract = resolve(shift_raw);
-    let shift_sessions = make_sessions(&dates, &shift_volumes, &shift_realized);
+    let shift_sessions = build_vwap_sessions(&dates, &shift_volumes, Some(&shift_realized));
     let shift_fixing = make_fixing(
         anchor,
         anchor.add_days(1),
@@ -11151,7 +11015,7 @@ fn w14_k2_future_session_affine_rebases_invariance_and_tangent_fd() {
     let eval_shift = |bump: f64| {
         let mut bumped_volumes = shift_volumes.clone();
         bumped_volumes[8][0].volume_rate *= 1.0 + bump;
-        let bumped_sessions = make_sessions(&dates, &bumped_volumes, &shift_realized);
+        let bumped_sessions = build_vwap_sessions(&dates, &bumped_volumes, Some(&shift_realized));
         let bumped_fixing = make_fixing(
             anchor,
             anchor.add_days(1),
@@ -11208,22 +11072,7 @@ fn w14_k2_non_nominal_ratio_multiplier_and_integer_share_knot_status() {
         })
         .collect();
     let volumes: Vec<Vec<CbVwapRollingVolumeSlice>> = (0..20).map(|_| Vec::new()).collect();
-    fn sessions<'a>(
-        dates: &[Date],
-        volumes: &'a [Vec<CbVwapRollingVolumeSlice>],
-        realized: &'a [Option<CbVwapRollingRealizedSession>],
-    ) -> Vec<CbVwapRollingSession<'a>> {
-        dates
-            .iter()
-            .enumerate()
-            .map(|(i, date)| CbVwapRollingSession {
-                date: *date,
-                realized: realized[i],
-                future_volume: volumes[i].as_slice(),
-            })
-            .collect()
-    }
-    let sessions = sessions(&dates, &volumes, &realized);
+    let sessions = build_vwap_sessions(&dates, &volumes, Some(&realized));
     fn numerics() -> CbVwapRollingResetNumerics {
         CbVwapRollingResetNumerics {
             pide: JumpAfvPideConfig {
@@ -11552,15 +11401,7 @@ fn w14_k2_date_events_and_no_reset_parity_with_rolling_delivery() {
         .collect();
     // All twenty fixing sessions are historical, so no future volume rates are released (zero).
     let volumes: Vec<Vec<CbVwapRollingVolumeSlice>> = (0..20).map(|_| Vec::new()).collect();
-    let sessions: Vec<_> = dates
-        .iter()
-        .enumerate()
-        .map(|(i, date)| CbVwapRollingSession {
-            date: *date,
-            realized: realized[i],
-            future_volume: volumes[i].as_slice(),
-        })
-        .collect();
+    let sessions = build_vwap_sessions(&dates, &volumes, Some(&realized));
     let observation_sessions = [
         CbRollingObservationSession {
             date: valuation().add_days(1),

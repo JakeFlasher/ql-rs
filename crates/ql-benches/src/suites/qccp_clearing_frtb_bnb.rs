@@ -316,27 +316,7 @@ pub fn benchmark_qccp_clearing_frtb_bnb_v17_ordered(scale: usize, reversed: bool
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compact_and_wide_fixtures_have_expected_cardinalities_and_symmetric_parity() {
-        let small = prepare_qccp_clearing_frtb_bnb_v17(&fixture::<4>(false)).unwrap();
-        assert_eq!(small.cardinality(), 48);
-        let a = solve_qccp_clearing_frtb_exhaustive_v17(&small, small.cardinality()).unwrap();
-        let b = solve_qccp_clearing_frtb_bnb_v17(&small, small.cardinality()).unwrap();
-        for parity in [
-            compare_qccp_clearing_frtb_reports_v17(&a, &b).unwrap(),
-            compare_qccp_clearing_frtb_reports_v17(&b, &a).unwrap(),
-        ] {
-            assert_eq!(parity.parity_diff, 0.0);
-            assert!(parity.financial_bits_equal);
-        }
-        assert!(a.winner.is_some());
-        assert!(b.pruned_leaves > 0);
-
-        let wide = prepare_qccp_clearing_frtb_bnb_v17(&fixture::<24>(true)).unwrap();
-        assert_eq!(wide.cardinality(), 1_536);
-    }
+#[doc(hidden)]
+pub fn qccp_clearing_frtb_fixture<const Q: usize>(wide: bool) -> QccpClearingFrtbBnbSpecV17<Q> {
+    fixture::<Q>(wide)
 }

@@ -943,85 +943,10 @@ fn hlz_p<T: Real>(z: T) -> T {
     T::from_f64(2.) * (T::one() - z.abs().norm_cdf())
 }
 fn norm_inv<T: Real>(p: T) -> T {
-    // Acklam's rational approximation followed by Newton refinement in T.
-    let pp = p
-        .max_val(T::from_f64(1e-15))
-        .min_val(T::one() - T::from_f64(1e-15));
-    let a = [
-        -39.6968302866538,
-        220.946098424521,
-        -275.928510446969,
-        138.357751867269,
-        -30.6647980661472,
-        2.50662827745924,
-    ];
-    let b = [
-        -54.4760987982241,
-        161.585836858041,
-        -155.698979859887,
-        66.8013118877197,
-        -13.2806815528857,
-    ];
-    let c = [
-        -0.00778489400243029,
-        -0.322396458041136,
-        -2.40075827716184,
-        -2.54973253934373,
-        4.37466414146497,
-        2.93816398269878,
-    ];
-    let d = [
-        0.00778469570904146,
-        0.32246712907004,
-        2.445134137143,
-        3.75440866190742,
-    ];
-    let mut x;
-    if pp.val() < 0.02425 {
-        let q = (-T::from_f64(2.0) * pp.ln()).sqrt();
-        x = (((((T::from_f64(c[0]) * q + T::from_f64(c[1])) * q + T::from_f64(c[2])) * q
-            + T::from_f64(c[3]))
-            * q
-            + T::from_f64(c[4]))
-            * q
-            + T::from_f64(c[5]))
-            / ((((T::from_f64(d[0]) * q + T::from_f64(d[1])) * q + T::from_f64(d[2])) * q
-                + T::from_f64(d[3]))
-                * q
-                + T::one());
-    } else if pp.val() > 0.97575 {
-        let q = (-T::from_f64(2.0) * (T::one() - pp).ln()).sqrt();
-        x = -(((((T::from_f64(c[0]) * q + T::from_f64(c[1])) * q + T::from_f64(c[2])) * q
-            + T::from_f64(c[3]))
-            * q
-            + T::from_f64(c[4]))
-            * q
-            + T::from_f64(c[5]))
-            / ((((T::from_f64(d[0]) * q + T::from_f64(d[1])) * q + T::from_f64(d[2])) * q
-                + T::from_f64(d[3]))
-                * q
-                + T::one());
-    } else {
-        let q = pp - T::from_f64(0.5);
-        let r = q * q;
-        x = (((((T::from_f64(a[0]) * r + T::from_f64(a[1])) * r + T::from_f64(a[2])) * r
-            + T::from_f64(a[3]))
-            * r
-            + T::from_f64(a[4]))
-            * r
-            + T::from_f64(a[5]))
-            * q
-            / (((((T::from_f64(b[0]) * r + T::from_f64(b[1])) * r + T::from_f64(b[2])) * r
-                + T::from_f64(b[3]))
-                * r
-                + T::from_f64(b[4]))
-                * r
-                + T::one());
-    }
-    for _ in 0..2 {
-        x -= (x.norm_cdf() - pp) / x.norm_pdf().max_val(T::from_f64(1e-15));
-    }
-    x
+    ql_math::inv_norm_cdf(
+        p.max_val(T::from_f64(1e-15))
+            .min_val(T::one() - T::from_f64(1e-15)),
+    )
 }
 #[inline]
 pub fn evaluate_harvey_liu_zhu_multiple_testing_and_mintrl<T: Real>(

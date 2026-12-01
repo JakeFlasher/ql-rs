@@ -1,3 +1,5 @@
+mod common;
+
 use ccb::*;
 use ql_math::PhiloxRng;
 
@@ -6,80 +8,27 @@ fn d(month: u8, day: u8) -> Date {
 }
 
 fn spec(maturity: Date) -> ConvertibleBondSpec {
-    ConvertibleBondSpec {
-        schema_version: CbSchemaVersion::default(),
-        id: InstrumentId::new("wave2-lifecycle").unwrap(),
-        venue: Venue::Sse,
-        currency: Currency::Cny,
-        instrument_class: InstrumentClass::PublicOffering,
-        credit_support: CreditSupport::default(),
-        transfer_restrictions: Default::default(),
-        conversion_settlement: ConversionSettlementTerms::default(),
-        face_per_unit: 100.0,
-        issue_date: Date::from_ymd(2023, 12, 29).unwrap(),
-        accrual_start_date: None,
-        listing_date: d(1, 2),
-        maturity_date: maturity,
-        coupons: vec![],
-        conversion: ConversionTerms {
-            window_start: maturity,
-            window_end: maturity,
-            initial_ratio: 10.0,
-            initial_price: 10.0,
-            minimum_units: 1.0,
-            fractional_cash_in_lieu: true,
-            settlement_lag_days: 0,
-            accrued_interest: false,
-            mandatory_conversion_date: None,
-            suspension_windows: vec![],
-            exchangeable_dividend_rule: ExchangeableDividendRule::default(),
-        },
-        issuer_calls: vec![],
-        holder_puts: vec![],
-        resets: vec![],
-        make_whole: None,
-        corporate_actions: vec![],
-        default_terms: DefaultTerms::default(),
-        maturity_redemption_pct: 100.0,
-        final_coupon_included_in_redemption: false,
-    }
+    common::base_cb_spec(
+        "wave2-lifecycle",
+        Date::from_ymd(2023, 12, 29).unwrap(),
+        d(1, 2),
+        maturity,
+        maturity,
+        10.0,
+        100.0,
+    )
 }
 
 fn resolve(spec: ConvertibleBondSpec, valuation: Date) -> ResolvedConvertibleBond {
-    resolve_contract(
-        spec.validate().unwrap(),
+    common::resolve_with_calendar(
+        spec,
         &ChinaExchangeCalendar::sse_2012_2026().unwrap(),
         valuation,
-        None,
     )
-    .unwrap()
 }
 
 fn market(valuation: Date, spot: f64, volatility: f64) -> ConvertibleMarketSnapshot {
-    ConvertibleMarketSnapshot::try_new(
-        valuation,
-        Venue::Sse,
-        Currency::Cny,
-        DiscountCurveSnapshot {
-            reference_date: valuation,
-            times: vec![0.5, 2.0],
-            discounts: vec![1.0, 1.0],
-            extrapolation: CurveExtrapolation::FlatForward,
-        },
-        None,
-        Some(EquityVolSnapshot {
-            valuation_date: valuation,
-            spot,
-            flat_volatility: volatility,
-            min_time: 0.0,
-            max_time: 2.0,
-        }),
-        spot,
-        vec![],
-        None,
-        None,
-    )
-    .unwrap()
+    common::flat_market(valuation, vec![0.5, 2.0], 0.0, None, spot, volatility, None)
 }
 
 fn price(contract: &ResolvedConvertibleBond, spot: f64) -> f64 {
@@ -107,27 +56,11 @@ fn trigger(threshold: f64, direction: TriggerDirection, days: usize) -> TriggerR
 }
 
 fn put(start: Date, end: Date, rule: TriggerRule) -> HolderPutWindow {
-    HolderPutWindow {
-        start_date: start,
-        end_date: end,
-        price: 150.0,
-        clean_price: false,
-        notice_days: 0,
-        trigger: Some(rule),
-    }
+    common::holder_put(start, end, 150.0, false, Some(rule))
 }
 
 fn call(start: Date, end: Date, rule: TriggerRule) -> IssuerCallWindow {
-    IssuerCallWindow {
-        start_date: start,
-        end_date: end,
-        price: 80.0,
-        notice_days: 0,
-        hard_protection_until: None,
-        trigger: Some(rule),
-        clean_price: false,
-        call_waivers: vec![],
-    }
+    common::issuer_call(start, end, 80.0, false, Some(rule))
 }
 
 #[test]

@@ -823,3 +823,292 @@ mod checked_numerical_repairs_v16 {
         assert!(try_solve_bouchaud_webster_execution_v16(&s).is_err());
     }
 }
+
+mod dag_convertible_suite {
+    use ql_ad::Real;
+    use ql_curves::{DiscountCurve, YieldTermStructure};
+    use ql_fixed_income::{
+        ConvertibleBondSpec, NoticePeriodConvertibleSpec, price_convertible_bond_with_notice,
+    };
+    use ql_models::HestonParams;
+    use ql_portfolio::{MarketSnapshot, PortfolioDag, PortfolioTrade, build_curve_system};
+    use ql_time::Date;
+
+    fn market() -> MarketSnapshot {
+        MarketSnapshot {
+            ref_date: Date::from_ymd(2024, 1, 1).unwrap(),
+            ois_quotes: [0.02, 0.021, 0.022],
+            fwd_quotes: [0.025, 0.026, 0.027],
+            inflation_quotes: vec![],
+            heston_params: HestonParams {
+                v0: 0.04,
+                kappa: 1.5,
+                theta: 0.04,
+                sigma_v: 0.3,
+                rho: -0.7,
+            },
+            eq_spot: 103.0,
+            eq_vol: 0.2,
+        }
+    }
+
+    fn convertible() -> PortfolioTrade {
+        PortfolioTrade::ConvertibleBond {
+            id: 6,
+            notional: 5_000_000.0,
+            maturity_tenor_idx: 2,
+            conversion_ratio: 1.0,
+            coupon_rate: 0.02,
+            credit_spread: 0.015,
+            call_price: Some(130.0),
+            put_price: Some(95.0),
+            steps: 24,
+        }
+    }
+
+    fn notice_spec<T: Real>(spot: T, rate: T) -> NoticePeriodConvertibleSpec<T> {
+        NoticePeriodConvertibleSpec {
+            bond: ConvertibleBondSpec {
+                spot,
+                conversion_ratio: T::one(),
+                face_value: T::from_f64(100.0),
+                coupon_rate: T::from_f64(0.02),
+                coupon_times: (1..=5).map(|year| T::from_f64(year as f64)).collect(),
+                maturity: T::from_f64(5.0),
+                rate,
+                div_yield: T::zero(),
+                credit_spread: T::from_f64(0.015),
+                vol: T::from_f64(0.2),
+                call_price: Some(T::from_f64(130.0)),
+                put_price: Some(T::from_f64(95.0)),
+            },
+            notice_period: T::from_f64(30.0 / 365.0),
+            soft_call_trigger_spot: T::from_f64(130.0),
+            dividend_time: None,
+            dividend_amount: T::zero(),
+        }
+    }
+
+    fn assert_close(actual: f64, expected: f64, tolerance: f64) {
+        assert!(
+            (actual - expected).abs() <= tolerance * expected.abs().max(1.0),
+            "{actual} != {expected} (relative tolerance {tolerance})"
+        );
+    }
+
+    #[test]
+    fn convertible_value_and_risk_match_full_ad_and_repricing() {
+        let market = market();
+        let trade = convertible();
+        let curves = build_curve_system(&market);
+        let mut dag = PortfolioDag::new();
+        dag.try_evaluate_portfolio_typed(std::slice::from_ref(&trade), &market)
+            .unwrap();
+        let value = dag.cached_trade_valuation(6).unwrap().clone();
+        assert_eq!(value.id, 6);
+        assert!(value.npv > 5_000_000.0);
+        assert!(value.eq_delta > 0.0);
+        assert_eq!(value.par_dv01.len(), 6);
+        assert!(value.par_dv01[..3].iter().any(|x| x.abs() > 1.0));
+        assert!(value.par_dv01[3..].iter().all(|x| x.abs() < 1e-8));
+
+        let (pv, risk) = curves.value_and_par_dv01(|params| {
+            let ois = DiscountCurve::new(
+                market.ref_date,
+                curves.curves[0].times.clone(),
+                params[..curves.ois_pillars].to_vec(),
+            );
+            let rate = -ois.discount_factor(5.0).ln() / 5.0;
+            price_convertible_bond_with_notice(
+                &notice_spec(ql_ad::TapeVar::from_f64(market.eq_spot), rate),
+                24,
+                24,
+            )
+            .0 * 50_000.0
+        });
+        assert_close(value.npv, pv, 1e-12);
+        for (actual, expected) in value.par_dv01.iter().zip(risk) {
+            assert_close(*actual, expected, 1e-10);
+        }
+
+        let rate = -curves.curves[0].discount_factor(5.0).ln() / 5.0;
+        let spot_bump = 1e-3;
+        let price = |spot| {
+            price_convertible_bond_with_notice(&notice_spec(spot, rate), 24, 24).0 * 50_000.0
+        };
+        assert_close(value.npv, price(market.eq_spot), 1e-12);
+        assert_close(
+            value.eq_delta,
+            (price(market.eq_spot + spot_bump) - price(market.eq_spot - spot_bump))
+                / (2.0 * spot_bump),
+            1e-7,
+        );
+        for pillar in 0..6 {
+            let mut up = market.clone();
+            let mut down = market.clone();
+            let bump = 1e-6;
+            if pillar < 3 {
+                up.ois_quotes[pillar] += bump;
+                down.ois_quotes[pillar] -= bump;
+            } else {
+                up.fwd_quotes[pillar - 3] += bump;
+                down.fwd_quotes[pillar - 3] -= bump;
+            }
+            let up_pv = PortfolioDag::new()
+                .try_evaluate_portfolio_typed(std::slice::from_ref(&trade), &up)
+                .unwrap()
+                .total_npv;
+            let down_pv = PortfolioDag::new()
+                .try_evaluate_portfolio_typed(std::slice::from_ref(&trade), &down)
+                .unwrap()
+                .total_npv;
+            assert_close(
+                value.par_dv01[pillar],
+                (up_pv - down_pv) / (2.0 * bump),
+                1e-4,
+            );
+        }
+    }
+
+    #[test]
+    fn convertible_cache_tracks_only_live_market_dependencies() {
+        let mut market = market();
+        let mut trade = convertible();
+        if let PortfolioTrade::ConvertibleBond {
+            maturity_tenor_idx, ..
+        } = &mut trade
+        {
+            *maturity_tenor_idx = 0;
+        }
+        let trades = [trade];
+        let mut dag = PortfolioDag::new();
+        assert!(dag.cached_trade_valuation(6).is_none());
+        for (case, dirty, curves) in [
+            (0, 1, 1),
+            (1, 0, 0),
+            (2, 1, 0),
+            (3, 1, 0),
+            (4, 1, 1),
+            (5, 0, 1),
+            (6, 0, 1),
+            (7, 0, 0),
+            (8, 1, 1),
+        ] {
+            match case {
+                2 => market.eq_spot += 1.0,
+                3 => market.eq_vol += 0.01,
+                4 => market.ois_quotes[0] += 1e-4,
+                5 => market.ois_quotes[2] += 1e-4,
+                6 => market.fwd_quotes[0] += 1e-4,
+                7 => market.heston_params.v0 += 0.01,
+                8 => market.ref_date = market.ref_date.add_days(1),
+                _ => {}
+            }
+            let actual = dag.try_evaluate_portfolio_typed(&trades, &market).unwrap();
+            assert_eq!(
+                (actual.trade_recomputes, actual.curve_recomputes),
+                (dirty, curves)
+            );
+            let expected = PortfolioDag::new().evaluate_portfolio(&market, &trades);
+            assert_close(actual.total_npv, expected.total_npv, 1e-12);
+            assert_close(actual.total_eq_delta, expected.total_eq_delta, 1e-12);
+            for (a, b) in actual.total_par_dv01.iter().zip(expected.total_par_dv01) {
+                assert_close(*a, b, 1e-10);
+            }
+            assert_eq!(dag.cached_trade_valuation(6).unwrap().npv, actual.total_npv);
+        }
+        dag.evaluate_portfolio(&market, &[]);
+        assert!(dag.cached_trade_valuation(6).is_none());
+    }
+
+    #[test]
+    fn convertible_term_changes_invalidate_cache_and_maturity_clamps() {
+        let market = market();
+        let original = convertible();
+        let mut dag = PortfolioDag::new();
+        for field in 0..9 {
+            let base = dag.evaluate_portfolio(&market, std::slice::from_ref(&original));
+            let mut changed = original.clone();
+            if let PortfolioTrade::ConvertibleBond {
+                id,
+                notional,
+                maturity_tenor_idx,
+                conversion_ratio,
+                coupon_rate,
+                credit_spread,
+                call_price,
+                put_price,
+                steps,
+            } = &mut changed
+            {
+                match field {
+                    0 => *id += 1,
+                    1 => *notional *= -2.0,
+                    2 => *maturity_tenor_idx = 1,
+                    3 => *conversion_ratio += 0.01,
+                    4 => *coupon_rate += 0.001,
+                    5 => *credit_spread += 0.001,
+                    6 => *call_price = None,
+                    7 => *put_price = None,
+                    8 => *steps += 1,
+                    _ => unreachable!(),
+                }
+            }
+            let trades = [changed];
+            let result = dag.evaluate_portfolio(&market, &trades);
+            assert_eq!(result.trade_recomputes, 1, "field {field}");
+            assert_eq!(result.curve_recomputes, 0);
+            if field == 1 {
+                assert_eq!(result.total_npv, -2.0 * base.total_npv);
+                assert_eq!(result.total_eq_delta, -2.0 * base.total_eq_delta);
+                for (a, b) in result.total_par_dv01.iter().zip(base.total_par_dv01) {
+                    assert_eq!(*a, -2.0 * b);
+                }
+            }
+            let fresh = PortfolioDag::new().evaluate_portfolio(&market, &trades);
+            assert_eq!(result.total_npv, fresh.total_npv);
+            assert_eq!(result.total_eq_delta, fresh.total_eq_delta);
+            assert_eq!(result.total_par_dv01, fresh.total_par_dv01);
+            assert_eq!(dag.evaluate_portfolio(&market, &trades).trade_recomputes, 0);
+            assert_eq!(
+                dag.evaluate_portfolio(&market, std::slice::from_ref(&original))
+                    .trade_recomputes,
+                1,
+                "reverse invalidation for field {field}"
+            );
+        }
+        let mut clamped = original.clone();
+        if let PortfolioTrade::ConvertibleBond {
+            maturity_tenor_idx, ..
+        } = &mut clamped
+        {
+            *maturity_tenor_idx = usize::MAX;
+        }
+        let mut orig_dag = PortfolioDag::new();
+        orig_dag
+            .try_evaluate_portfolio_typed(&[original], &market)
+            .unwrap();
+        let mut clamp_dag = PortfolioDag::new();
+        clamp_dag
+            .try_evaluate_portfolio_typed(&[clamped], &market)
+            .unwrap();
+        assert_eq!(
+            orig_dag.cached_trade_valuation(6),
+            clamp_dag.cached_trade_valuation(6)
+        );
+    }
+
+    #[test]
+    fn convertible_rejects_nonpositive_and_nonfinite_market_spots() {
+        let mut snapshot = market();
+        let trade = convertible();
+        for spot in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            snapshot.eq_spot = spot;
+            assert!(
+                PortfolioDag::new()
+                    .try_evaluate_portfolio_typed(std::slice::from_ref(&trade), &snapshot)
+                    .is_err()
+            );
+        }
+    }
+}

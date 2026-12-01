@@ -326,123 +326,64 @@ impl ChinaExchangeCalendar {
         )
     }
 
-    fn exchange_2024(venue: Venue) -> Result<Self, CbContractError> {
+    fn embedded_exchange(
+        venue: Venue,
+        label: &str,
+        valid_from: (i32, u8, u8),
+        valid_to: (i32, u8, u8),
+        release_date: (i32, u8, u8),
+    ) -> Result<Self, CbContractError> {
         let session = match venue {
             Venue::Sse => TradingSession::sse_default(),
             Venue::Szse => TradingSession::szse_default(),
             Venue::Cibm => TradingSession::default(),
         };
+        let to_date = |(y, m, d)| {
+            Date::from_ymd(y, m, d).map_err(|e| CbContractError::Calendar(e.to_string()))
+        };
+        let valid_from = to_date(valid_from)?;
+        let valid_to = to_date(valid_to)?;
         let version = CalendarVersion {
-            id: format!("CN-{}-2024-v1", venue.code()),
+            id: format!("CN-{}-{label}-v1", venue.code()),
             venue,
-            valid_from: Date::from_ymd(2024, 1, 1)
-                .map_err(|e| CbContractError::Calendar(e.to_string()))?,
-            valid_to: Date::from_ymd(2025, 12, 31)
-                .map_err(|e| CbContractError::Calendar(e.to_string()))?,
-            release_date: Date::from_ymd(2024, 1, 1)
-                .map_err(|e| CbContractError::Calendar(e.to_string()))?,
+            valid_from,
+            valid_to,
+            release_date: to_date(release_date)?,
             revision: 1,
             source: "released-embedded".into(),
         };
-        let holidays = released_holidays_2012_2026()
+        let holidays = released_holidays_2005_2026()
             .into_iter()
-            .filter(|date| *date >= version.valid_from && *date <= version.valid_to)
+            .filter(|date| *date >= valid_from && *date <= valid_to)
             .collect::<Vec<_>>();
         Self::from_released_snapshot_with_session(version, &holidays, &[], session)
     }
 
+    fn exchange_2024(venue: Venue) -> Result<Self, CbContractError> {
+        Self::embedded_exchange(venue, "2024", (2024, 1, 1), (2025, 12, 31), (2024, 1, 1))
+    }
+
     fn exchange_2026(venue: Venue) -> Result<Self, CbContractError> {
-        let session = match venue {
-            Venue::Sse => TradingSession::sse_default(),
-            Venue::Szse => TradingSession::szse_default(),
-            Venue::Cibm => TradingSession::default(),
-        };
-        Self::from_released_snapshot_with_session(
-            CalendarVersion {
-                id: format!("CN-{}-2026-v1", venue.code()),
-                venue,
-                valid_from: Date::from_ymd(2026, 1, 1)
-                    .map_err(|e| CbContractError::Calendar(e.to_string()))?,
-                valid_to: Date::from_ymd(2026, 12, 31)
-                    .map_err(|e| CbContractError::Calendar(e.to_string()))?,
-                release_date: Date::from_ymd(2025, 12, 24)
-                    .map_err(|e| CbContractError::Calendar(e.to_string()))?,
-                revision: 1,
-                source: "released-embedded".into(),
-            },
-            &[
-                Date::from_ymd(2026, 1, 1).expect("calendar date"),
-                Date::from_ymd(2026, 1, 2).expect("calendar date"),
-                Date::from_ymd(2026, 2, 16).expect("calendar date"),
-                Date::from_ymd(2026, 2, 17).expect("calendar date"),
-                Date::from_ymd(2026, 2, 18).expect("calendar date"),
-                Date::from_ymd(2026, 2, 19).expect("calendar date"),
-                Date::from_ymd(2026, 2, 20).expect("calendar date"),
-                Date::from_ymd(2026, 2, 23).expect("calendar date"),
-                Date::from_ymd(2026, 4, 6).expect("calendar date"),
-                Date::from_ymd(2026, 5, 1).expect("calendar date"),
-                Date::from_ymd(2026, 5, 4).expect("calendar date"),
-                Date::from_ymd(2026, 5, 5).expect("calendar date"),
-                Date::from_ymd(2026, 6, 19).expect("calendar date"),
-                Date::from_ymd(2026, 9, 25).expect("calendar date"),
-                Date::from_ymd(2026, 10, 1).expect("calendar date"),
-                Date::from_ymd(2026, 10, 2).expect("calendar date"),
-                Date::from_ymd(2026, 10, 5).expect("calendar date"),
-                Date::from_ymd(2026, 10, 6).expect("calendar date"),
-                Date::from_ymd(2026, 10, 7).expect("calendar date"),
-            ],
-            &[],
-            session,
-        )
+        Self::embedded_exchange(venue, "2026", (2026, 1, 1), (2026, 12, 31), (2025, 12, 24))
     }
 
     fn exchange_2012_2026(venue: Venue) -> Result<Self, CbContractError> {
-        let session = match venue {
-            Venue::Sse => TradingSession::sse_default(),
-            Venue::Szse => TradingSession::szse_default(),
-            Venue::Cibm => TradingSession::default(),
-        };
-        Self::from_released_snapshot_with_session(
-            CalendarVersion {
-                id: format!("CN-{}-2012-2026-v1", venue.code()),
-                venue,
-                valid_from: Date::from_ymd(2012, 1, 1)
-                    .map_err(|e| CbContractError::Calendar(e.to_string()))?,
-                valid_to: Date::from_ymd(2026, 12, 31)
-                    .map_err(|e| CbContractError::Calendar(e.to_string()))?,
-                release_date: Date::from_ymd(2026, 12, 31)
-                    .map_err(|e| CbContractError::Calendar(e.to_string()))?,
-                revision: 1,
-                source: "released-embedded".into(),
-            },
-            &released_holidays_2012_2026(),
-            &[],
-            session,
+        Self::embedded_exchange(
+            venue,
+            "2012-2026",
+            (2012, 1, 1),
+            (2026, 12, 31),
+            (2026, 12, 31),
         )
     }
 
     pub fn exchange_2005_2026(venue: Venue) -> Result<Self, CbContractError> {
-        let session = match venue {
-            Venue::Sse => TradingSession::sse_default(),
-            Venue::Szse => TradingSession::szse_default(),
-            Venue::Cibm => TradingSession::default(),
-        };
-        Self::from_released_snapshot_with_session(
-            CalendarVersion {
-                id: format!("CN-{}-2005-2026-v1", venue.code()),
-                venue,
-                valid_from: Date::from_ymd(2005, 1, 1)
-                    .map_err(|e| CbContractError::Calendar(e.to_string()))?,
-                valid_to: Date::from_ymd(2026, 12, 31)
-                    .map_err(|e| CbContractError::Calendar(e.to_string()))?,
-                release_date: Date::from_ymd(2026, 12, 31)
-                    .map_err(|e| CbContractError::Calendar(e.to_string()))?,
-                revision: 1,
-                source: "released-embedded".into(),
-            },
-            &released_holidays_2005_2026(),
-            &[],
-            session,
+        Self::embedded_exchange(
+            venue,
+            "2005-2026",
+            (2005, 1, 1),
+            (2026, 12, 31),
+            (2026, 12, 31),
         )
     }
 
@@ -964,13 +905,6 @@ fn released_holidays_2005_2026() -> Vec<Date> {
     dates.sort();
     dates.dedup();
     dates
-}
-
-fn released_holidays_2012_2026() -> Vec<Date> {
-    released_holidays_2005_2026()
-        .into_iter()
-        .filter(|date| date.year() >= 2012)
-        .collect()
 }
 
 // Lunar anchors: HKO Gregorian-Lunar tables, https://www.hko.gov.hk/en/gts/time/conversion.htm.

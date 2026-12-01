@@ -96,6 +96,7 @@ pub mod sa_cva_quote;
 pub use sa_cva_quote as sa_cva_quote_v16;
 pub use sa_cva_quote::*;
 pub mod frtb_qccp_quote;
+pub(crate) mod frtb_quote_common;
 #[doc(hidden)]
 pub use frtb_qccp_quote as frtb_qccp_quote_v17;
 pub use frtb_qccp_quote::*;

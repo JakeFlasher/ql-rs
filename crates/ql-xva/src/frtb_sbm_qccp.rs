@@ -242,7 +242,8 @@ pub fn psi_v17<T: Real>(x: T, y: T) -> T {
     }
 }
 
-fn profile_multiplier(profile: FrtbSbmRegulatoryProfileV17, class: FrtbSbmRiskClassV17) -> f64 {
+#[doc(hidden)]
+pub fn profile_multiplier(profile: FrtbSbmRegulatoryProfileV17, class: FrtbSbmRiskClassV17) -> f64 {
     match (profile, class) {
         (FrtbSbmRegulatoryProfileV17::NfraOrder4Annex14V17, FrtbSbmRiskClassV17::Girr) => 0.75,
         (FrtbSbmRegulatoryProfileV17::NfraOrder4Annex14V17, FrtbSbmRiskClassV17::CsrNonSec) => 0.85,
@@ -409,7 +410,8 @@ fn validate_sbm_spec<T: Real>(spec: &FrtbSbmSpecV17<T>) -> Result<(), FrtbSbmQcc
     Ok(())
 }
 
-fn power_two_scale(max_abs: f64) -> f64 {
+#[doc(hidden)]
+pub fn power_two_scale(max_abs: f64) -> f64 {
     if max_abs == 0.0 {
         return 1.0;
     }
@@ -1018,7 +1020,8 @@ pub fn try_compute_frtb_sbm_v17<T: Real>(
     })
 }
 
-fn qccp_rw(profile: QccpRegulatoryProfileV17) -> f64 {
+#[doc(hidden)]
+pub fn qccp_rw(profile: QccpRegulatoryProfileV17) -> f64 {
     match profile {
         QccpRegulatoryProfileV17::BaselCre54 => 0.20,
         QccpRegulatoryProfileV17::NfraOrder4Annex10V17 => 0.15,
@@ -1026,7 +1029,7 @@ fn qccp_rw(profile: QccpRegulatoryProfileV17) -> f64 {
 }
 
 #[inline]
-fn exact_quotient<T: Real>(num: T, den: T) -> T {
+pub(crate) fn exact_quotient<T: Real>(num: T, den: T) -> T {
     let a = num.val();
     let b = den.val();
     let val = a / b;

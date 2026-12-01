@@ -1,95 +1,11 @@
+mod common;
+
 use ccb::*;
+use common::{
+    dynamics_market as market, dynamics_resolve as resolve, dynamics_spec as spec,
+    dynamics_valuation as valuation,
+};
 use ql_ad::{ArenaTape, Dual, Dual2, Real};
-
-fn valuation() -> Date {
-    Date::from_ymd(2024, 1, 3).unwrap()
-}
-
-fn spec(days: i32) -> ConvertibleBondSpec {
-    let maturity = valuation().add_days(days);
-    ConvertibleBondSpec {
-        schema_version: CbSchemaVersion::default(),
-        id: InstrumentId::new("wave2-dynamics").unwrap(),
-        venue: Venue::Sse,
-        currency: Currency::Cny,
-        instrument_class: InstrumentClass::PublicOffering,
-        credit_support: CreditSupport::default(),
-        transfer_restrictions: Default::default(),
-        conversion_settlement: ConversionSettlementTerms::default(),
-        face_per_unit: 100.0,
-        issue_date: valuation().add_days(-1),
-        accrual_start_date: None,
-        listing_date: valuation(),
-        maturity_date: maturity,
-        coupons: vec![],
-        conversion: ConversionTerms {
-            exchangeable_dividend_rule: Default::default(),
-            window_start: maturity,
-            window_end: maturity,
-            initial_ratio: 1.0,
-            initial_price: 100.0,
-            minimum_units: 1.0,
-            fractional_cash_in_lieu: true,
-            settlement_lag_days: 0,
-            accrued_interest: false,
-            mandatory_conversion_date: None,
-            suspension_windows: vec![],
-        },
-        issuer_calls: vec![],
-        holder_puts: vec![],
-        resets: vec![],
-        make_whole: None,
-        corporate_actions: vec![],
-        default_terms: DefaultTerms::default(),
-        maturity_redemption_pct: 100.0,
-        final_coupon_included_in_redemption: false,
-    }
-}
-
-fn resolve(spec: ConvertibleBondSpec) -> ResolvedConvertibleBond {
-    let calendar = ChinaExchangeCalendar::from_version(CalendarVersion {
-        id: "wave2-weekdays".into(),
-        venue: Venue::Sse,
-        valid_from: valuation().add_days(-365),
-        valid_to: valuation().add_days(365 * 8),
-        release_date: valuation(),
-        revision: 1,
-        source: "test".into(),
-    })
-    .unwrap();
-    resolve_contract(spec.validate().unwrap(), &calendar, valuation(), None).unwrap()
-}
-
-fn market(spot: f64, sigma: f64, rate: f64, borrow: f64) -> ConvertibleMarketSnapshot {
-    ConvertibleMarketSnapshot::try_new(
-        valuation(),
-        Venue::Sse,
-        Currency::Cny,
-        DiscountCurveSnapshot {
-            reference_date: valuation(),
-            times: vec![0.25, 1.0, 6.0, 8.0],
-            discounts: [0.25, 1.0, 6.0, 8.0].map(|t| (-rate * t).exp()).to_vec(),
-            extrapolation: CurveExtrapolation::FlatForward,
-        },
-        None,
-        Some(EquityVolSnapshot {
-            valuation_date: valuation(),
-            spot,
-            flat_volatility: sigma,
-            min_time: 0.0,
-            max_time: 8.0,
-        }),
-        spot,
-        vec![],
-        Some(CurveSnapshot {
-            times: vec![8.0],
-            values: vec![borrow],
-            extrapolation: CurveExtrapolation::FlatForward,
-        }),
-        None,
-    )
-    .unwrap()
-}
 
 fn at(second: u32) -> W16ExchangeInstant {
     W16ExchangeInstant {

@@ -55,6 +55,208 @@ use ql_time::{BusinessDayConvention, Date};
 
 mod trigger_observations;
 
+fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
+
+fn assert_copy_serde_ref<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
+
+fn assert_copy_serde_val<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: T) {}
+
+fn assert_serde_type<T: serde::Serialize + serde::de::DeserializeOwned>() {}
+
+fn assert_clone_serde<T: Clone + serde::Serialize + serde::de::DeserializeOwned>() {}
+
+fn assert_clone_eq_serde<T: Clone + PartialEq + serde::Serialize + serde::de::DeserializeOwned>() {}
+
+fn assert_copy<T: Copy>() {}
+
+fn round_trip<T: PartialEq + std::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned>(
+    value: &T,
+) {
+    assert_eq!(
+        *value,
+        serde_json::from_str::<T>(&serde_json::to_string(value).unwrap()).unwrap()
+    );
+}
+
+fn assert_copy_round_trip<
+    T: Copy + PartialEq + std::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
+>(
+    value: &T,
+) {
+    let copied = *value;
+    round_trip(&copied);
+}
+
+fn assert_copy_round_trip_val<
+    T: Copy + PartialEq + std::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
+>(
+    value: T,
+) {
+    assert_copy_round_trip(&value);
+}
+
+fn assert_rel_close(a: f64, b: f64, tol: f64) {
+    assert!(a.is_finite() && b.is_finite(), "{a} != {b}");
+    assert!((a - b).abs() <= tol * b.abs().max(1.0), "{a} != {b}");
+}
+
+fn close_1e12(a: f64, b: f64) {
+    assert_rel_close(a, b, 1e-12);
+}
+
+fn close_2e12(a: f64, b: f64) {
+    assert_rel_close(a, b, 2e-12);
+}
+
+fn close_5e12(a: f64, b: f64) {
+    assert_rel_close(a, b, 5e-12);
+}
+
+fn close_1e11(a: f64, b: f64) {
+    assert_rel_close(a, b, 1e-11);
+}
+
+fn assert_abs_close(a: f64, b: f64, tol: f64) {
+    assert!(a.is_finite() && b.is_finite(), "{a} != {b}");
+    assert!((a - b).abs() < tol, "{a} != {b}");
+}
+
+fn tf_lattice_model(steps_per_year: usize, max_steps: usize, include_convergence: bool) -> CbModel {
+    CbModel::TfLattice(TfLatticeConfig {
+        steps_per_year,
+        max_steps,
+        include_convergence,
+        ..TfLatticeConfig::default()
+    })
+}
+
+fn tf_lattice_fast() -> CbModel {
+    tf_lattice_model(8, 32, false)
+}
+
+fn resolve_at(
+    spec: ConvertibleBondSpec,
+    calendar: &ChinaExchangeCalendar,
+    valuation: Date,
+) -> ccb::ResolvedConvertibleBond {
+    resolve_contract(spec.validate().unwrap(), calendar, valuation, None).unwrap()
+}
+
+fn resolve_2024(
+    spec: ConvertibleBondSpec,
+    calendar: &ChinaExchangeCalendar,
+) -> ccb::ResolvedConvertibleBond {
+    resolve_at(spec, calendar, Date::from_ymd(2024, 1, 3).unwrap())
+}
+
+fn resolve_sse_2024(spec: ConvertibleBondSpec) -> ccb::ResolvedConvertibleBond {
+    resolve_2024(spec, &ChinaExchangeCalendar::sse_2024().unwrap())
+}
+
+fn assert_all_finite(values: &[f64]) {
+    assert!(values.iter().all(|x| x.is_finite()));
+}
+
+fn assert_invalid_market_data<T>(result: Result<T, ccb::CcbError>, i: usize, value: f64) {
+    assert!(
+        matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
+        "field {i}: {value}"
+    );
+}
+
+fn assert_invalid_market_data_msg<T>(result: Result<T, ccb::CcbError>, expected: &str) {
+    assert!(
+        matches!(result, Err(ccb::CcbError::InvalidMarketData(message)) if message == expected)
+    );
+}
+
+fn assert_invalid_spec<T>(result: Result<T, ccb::CcbError>, i: usize, value: f64) {
+    assert!(
+        matches!(result, Err(ccb::CcbError::InvalidSpec(_))),
+        "field {i}: {value}"
+    );
+}
+
+fn assert_invalid_spec_msg<T>(result: Result<T, ccb::CcbError>, expected: &str) {
+    assert!(matches!(result, Err(ccb::CcbError::InvalidSpec(message)) if message == expected));
+}
+
+fn assert_field_bounds_invalid<const N: usize>(
+    fields: [f64; N],
+    bounds: [(f64, f64); N],
+    mut on_invalid: impl FnMut(usize, f64, [f64; N]),
+) {
+    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
+        for bad in [
+            lo.next_down(),
+            hi.next_up(),
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut v = fields;
+            v[i] = bad;
+            on_invalid(i, bad, v);
+        }
+    }
+}
+
+fn assert_field_bounds<const N: usize, R>(
+    fields: [f64; N],
+    bounds: [(f64, f64); N],
+    mut on_valid: impl FnMut(usize, [f64; N]) -> R,
+    on_invalid: impl FnMut(usize, f64, [f64; N]),
+) {
+    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
+        for value in [lo, hi] {
+            let mut v = fields;
+            v[i] = value;
+            on_valid(i, v);
+        }
+    }
+    assert_field_bounds_invalid(fields, bounds, on_invalid);
+}
+
+fn assert_field_bounds_eps<const N: usize, R>(
+    fields: [f64; N],
+    bounds: [(f64, f64); N],
+    eps: f64,
+    mut on_valid: impl FnMut(usize, [f64; N]) -> R,
+    mut on_invalid: impl FnMut(usize, f64, [f64; N]),
+) {
+    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
+        for value in [lo, hi] {
+            let mut v = fields;
+            v[i] = value;
+            on_valid(i, v);
+        }
+        for bad in [
+            lo - eps,
+            hi + eps,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut v = fields;
+            v[i] = bad;
+            on_invalid(i, bad, v);
+        }
+    }
+}
+
+fn assert_nonfinite_fields<const N: usize>(
+    fields: [f64; N],
+    mut on_invalid: impl FnMut(usize, [f64; N]),
+) {
+    for i in 0..N {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut v = fields;
+            v[i] = bad;
+            on_invalid(i, v);
+        }
+    }
+}
+
 #[test]
 fn second_pass_calendar_rejects_unrepresentable_masks_before_allocation() {
     for (valid_from, valid_to) in [
@@ -132,13 +334,7 @@ fn second_pass_lsmc_put_interpolation_never_reuses_an_expired_window() {
     market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
     market.equity_surface.as_mut().unwrap().valuation_date = valuation;
     let price = |spec: ConvertibleBondSpec| {
-        let contract = resolve_contract(
-            spec.validate().unwrap(),
-            &ChinaExchangeCalendar::sse_2024().unwrap(),
-            valuation,
-            None,
-        )
-        .unwrap();
+        let contract = resolve_at(spec, &ChinaExchangeCalendar::sse_2024().unwrap(), valuation);
         price_lsmc_cb(
             &contract,
             &market,
@@ -187,10 +383,10 @@ fn second_pass_clean_exercise_accrual_scales_once_with_partial_redemption() {
         .unwrap();
         let accrued = ccb::exercise_accrued_amount(&unscaled, exercise, 100.0);
         let principal_scale = if redemption_date < exercise { 0.5 } else { 1.0 };
-        let clean = cycle3_resolve(spec.clone());
+        let clean = resolve_sse_2024(spec.clone());
         spec.issuer_calls[0].clean_price = false;
         spec.holder_puts[0].clean_price = false;
-        let dirty = cycle3_resolve(spec);
+        let dirty = resolve_sse_2024(spec);
         assert_eq!(clean.events_on(exercise).len(), 2);
         assert_eq!(dirty.events_on(exercise).len(), 2);
         for (clean, dirty) in clean
@@ -227,17 +423,14 @@ fn second_pass_rounding_large_finite_values_does_not_overflow() {
 fn second_pass_theta_rolls_past_last_discount_pillar_without_reversing_rates() {
     let mut spec = hand_spec();
     spec.transfer_restrictions.restricted = true;
-    let contract = cycle3_resolve(spec);
+    let contract = resolve_sse_2024(spec);
     for rate in [-0.03_f64, 0.04] {
         let mut market = fixture_market(0.0);
         market.discount_curve.times = vec![1.0 / 365.0];
         market.discount_curve.discounts = vec![(-rate / 365.0).exp()];
         market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
         let request = CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                include_convergence: false,
-                ..Default::default()
-            }),
+            model: tf_lattice_model(80, 600, false),
             risk: RiskRequest {
                 theta_days: 2.0,
                 ..Default::default()
@@ -261,7 +454,7 @@ fn second_pass_theta_rolls_past_last_discount_pillar_without_reversing_rates() {
 
 #[test]
 fn second_pass_shared_afv_stencils_preserve_constant_local_models_and_tangents() {
-    let contract = cycle3_resolve(hand_spec());
+    let contract = resolve_sse_2024(hand_spec());
     let request = DiagnosticsRequest {
         include_convergence: false,
         ..Default::default()
@@ -720,11 +913,7 @@ fn analytics_valuation_report(
         contract,
         market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_model(4, 600, false),
             risk: RiskRequest {
                 include_greeks: false,
                 ..RiskRequest::default()
@@ -865,13 +1054,7 @@ fn unsupported_capabilities_are_typed_and_non_silent() {
     assert!(matches!(error, ccb::CbPricingError::Contract(_)));
     let mut non_public = fixture_spec();
     non_public.instrument_class = ccb::InstrumentClass::Exchangeable;
-    let contract = resolve_contract(
-        non_public.validate().expect("schema"),
-        &ChinaExchangeCalendar::sse_2024().expect("calendar"),
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_sse_2024(non_public);
     let error = price_tf_lattice(
         &contract,
         &fixture_market(0.2),
@@ -1366,13 +1549,7 @@ fn session_metadata_and_conversion_suspension_are_resolved() {
         start_date: d(2024, 8, 1),
         end_date: d(2024, 8, 5),
     }];
-    let contract = resolve_contract(
-        spec.validate().expect("suspension schema"),
-        &exchange_calendar,
-        d(2024, 1, 3),
-        None,
-    )
-    .expect("suspension contract");
+    let contract = resolve_at(spec, &exchange_calendar, d(2024, 1, 3));
     assert_eq!(
         contract.conversion_eligibility(d(2024, 8, 2)),
         ccb::ConversionEligibility::Suspended
@@ -1397,13 +1574,7 @@ fn session_metadata_and_conversion_suspension_are_resolved() {
 #[test]
 fn tf_tree_strategy_boundary_preserves_baseline() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("schema"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.2);
     let request = DiagnosticsRequest::default();
     let base_config = TfLatticeConfig {
@@ -1475,13 +1646,7 @@ fn tf_lattice_exercise_sampling_preserves_daily_callable_value() {
         CalendarHorizonPolicy::ProvisionalWeekdayBeyondReleased { max_year: 2028 },
     )
     .expect("calendar");
-    let contract = resolve_contract(
-        spec.validate().expect("long callable contract"),
-        &calendar,
-        d(2024, 1, 3),
-        None,
-    )
-    .expect("resolved long callable contract");
+    let contract = resolve_at(spec, &calendar, d(2024, 1, 3));
     let market = fixture_market(0.2);
     let request = DiagnosticsRequest {
         include_convergence: false,
@@ -1528,13 +1693,7 @@ fn tf_lattice_exercise_sampling_preserves_daily_callable_value() {
 #[test]
 fn crr_tree_strategy_is_finite_and_converges_toward_tf() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("schema"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.2);
     let request = DiagnosticsRequest::default();
     let tf = price_tf_lattice(
@@ -1574,13 +1733,7 @@ fn crr_tree_strategy_is_finite_and_converges_toward_tf() {
 #[test]
 fn tree_strategies_preserve_spot_monotonicity_and_replay() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("schema"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let mut low_market = fixture_market(0.2);
     low_market.spot = 8.0;
     low_market.equity_surface.as_mut().expect("surface").spot = 8.0;
@@ -1613,13 +1766,7 @@ fn tree_strategies_preserve_spot_monotonicity_and_replay() {
 #[test]
 fn shared_action_trace_payload_is_present_in_tf_and_afv() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("schema"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.2);
     let request = DiagnosticsRequest::default();
     let tf = price_tf_lattice(
@@ -1673,13 +1820,7 @@ fn shared_action_trace_payload_is_present_in_tf_and_afv() {
 #[test]
 fn afv_capability_matrix_is_derived_from_contract_and_mode() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("schema"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let matrix = ccb::AfvCapabilityMatrix::for_contract(&contract, &AfvPdeConfig::default());
     assert!(matrix.dated_fixed_coupon_redemption);
     assert!(matrix.hard_call_holder_put);
@@ -1710,13 +1851,7 @@ fn afv_capability_matrix_is_derived_from_contract_and_mode() {
 #[test]
 fn afv_scheme_selector_preserves_default_and_rejects_unimplemented_cn() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("schema"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.2);
     let request = DiagnosticsRequest::default();
     let default_result = price_afv_pde(
@@ -1773,13 +1908,7 @@ fn afv_scheme_selector_preserves_default_and_rejects_unimplemented_cn() {
 #[test]
 fn boundary_policies_are_explicit_and_scheme_parity_is_finite() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("schema"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.2);
     let request = DiagnosticsRequest::default();
     for policy in [
@@ -1995,13 +2124,7 @@ fn generic_bridges_structural_credit_and_mandatory_class() {
         None,
     )
     .expect("market");
-    let contract = resolve_contract(
-        standard.clone().validate().expect("valid standard"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved standard");
+    let contract = resolve_at(standard.clone(), &calendar, valuation);
     let dilution = ccb::DilutionTerms {
         existing_shares: 1_000_000.0,
         total_issue_units: 10_000.0,
@@ -2030,13 +2153,7 @@ fn generic_bridges_structural_credit_and_mandatory_class() {
     let afv_value = ql_fixed_income::price_convertible_bond_afv_pde(&afv, 41, 64);
     assert!(afv_value.total_price.is_finite() && afv_value.total_price > 0.0);
     standard.instrument_class = InstrumentClass::MandatoryConversion;
-    let mandatory = resolve_contract(
-        standard.validate().expect("valid mandatory class"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved mandatory class");
+    let mandatory = resolve_at(standard, &calendar, valuation);
     let request = DiagnosticsRequest {
         include_convergence: false,
         ..DiagnosticsRequest::default()
@@ -2611,13 +2728,7 @@ fn exchangeable_bond_pledge_coverage_and_maintenance_margin() {
 
 #[test]
 fn jlt_credit_rating_migration_multi_state_cb_valuation() {
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid fixture"),
-        &ChinaExchangeCalendar::sse_2024().expect("calendar"),
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved fixture");
+    let contract = resolve_sse_2024(fixture_spec());
     let mut market = fixture_market(0.2);
     market.spot = 1.0;
     let request = CbPricingRequest::default();
@@ -2646,13 +2757,7 @@ fn computed_engine_capabilities_classify_inputs_and_approximations() {
     let mut exact_spec = fixture_spec();
     exact_spec.issuer_calls.clear();
     exact_spec.holder_puts.clear();
-    let exact_contract = resolve_contract(
-        exact_spec.validate().expect("exact schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("exact contract");
+    let exact_contract = resolve_at(exact_spec, &calendar, valuation);
     let market = fixture_market(0.25);
     assert_eq!(
         evaluate_engine_capability(
@@ -2681,13 +2786,7 @@ fn computed_engine_capabilities_classify_inputs_and_approximations() {
             ..
         }
     ));
-    let approximation_contract = resolve_contract(
-        fixture_spec().validate().expect("schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("contract");
+    let approximation_contract = resolve_at(fixture_spec(), &calendar, valuation);
     assert!(matches!(
         evaluate_engine_capability(
             &approximation_contract,
@@ -2698,13 +2797,7 @@ fn computed_engine_capabilities_classify_inputs_and_approximations() {
     ));
     let mut unsupported_spec = fixture_spec();
     unsupported_spec.instrument_class = InstrumentClass::PrivatePlacement;
-    let unsupported_contract = resolve_contract(
-        unsupported_spec.validate().expect("schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("contract");
+    let unsupported_contract = resolve_at(unsupported_spec, &calendar, valuation);
     for engine in [
         CbEngineKind::TfLattice(TfLatticeConfig::default()),
         CbEngineKind::AfvPde(AfvPdeConfig::default()),
@@ -2744,8 +2837,7 @@ fn five_engine_conformance_and_trigger_audit_are_deterministic() {
     let mut spec = fixture_spec();
     spec.issuer_calls.clear();
     spec.holder_puts.clear();
-    let contract = resolve_contract(spec.validate().expect("schema"), &calendar, valuation, None)
-        .expect("contract");
+    let contract = resolve_at(spec, &calendar, valuation);
     let report = evaluate_cross_engine_conformance(
         &contract,
         &fixture_market(0.20),
@@ -2790,13 +2882,7 @@ fn five_engine_conformance_and_trigger_audit_are_deterministic() {
 
 #[test]
 fn correlated_xva_and_panel_adapters_are_deterministic() {
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("fixture schema"),
-        &ChinaExchangeCalendar::sse_2024().expect("calendar"),
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved fixture");
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.24);
     let zero_config = TwoFactorCbConfig {
         spot_nodes: 15,
@@ -2925,13 +3011,7 @@ fn correlated_xva_and_panel_adapters_are_deterministic() {
 
 #[test]
 fn ctmc_engine_lsmc_qmc_suspension_and_primal_dual_bounds_are_consistent() {
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid fixture"),
-        &ChinaExchangeCalendar::sse_2024().expect("calendar"),
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved fixture");
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.20);
     let request = DiagnosticsRequest::default();
     let ctmc_config = CtmcConfig {
@@ -3046,13 +3126,7 @@ fn ctmc_engine_lsmc_qmc_suspension_and_primal_dual_bounds_are_consistent() {
     };
     triggered_spec.issuer_calls[0].trigger = Some(trigger);
     triggered_spec.holder_puts[0].trigger = Some(trigger);
-    let triggered = resolve_contract(
-        triggered_spec.validate().expect("valid trigger fixture"),
-        &ChinaExchangeCalendar::sse_2024().expect("calendar"),
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved trigger fixture");
+    let triggered = resolve_sse_2024(triggered_spec);
     let no_suspension = price_lsmc_cb(
         &triggered,
         &market,
@@ -3144,13 +3218,7 @@ fn hand_market(spot: f64, volatility: f64) -> ccb::ConvertibleMarketSnapshot {
 
 #[test]
 fn lattice_ad_cb_greeks_and_ipo_subscription_placement_analytics() {
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid fixture"),
-        &ChinaExchangeCalendar::sse_2024().expect("calendar"),
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved fixture");
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.2);
     assert!(matches!(
         lattice_ad_cb_greeks(&contract, &market, 24, 0.5),
@@ -3162,13 +3230,11 @@ fn lattice_ad_cb_greeks_and_ipo_subscription_placement_analytics() {
     supported.issuer_calls.clear();
     supported.holder_puts.clear();
     supported.make_whole = None;
-    let contract = resolve_contract(
-        supported.validate().unwrap(),
+    let contract = resolve_at(
+        supported,
         &ChinaExchangeCalendar::sse_2024().unwrap(),
         market.valuation_date,
-        None,
-    )
-    .unwrap();
+    );
     let greeks = lattice_ad_cb_greeks(&contract, &market, 24, 0.5).expect("lattice AD");
     assert!(greeks.total_price.is_finite());
     assert!(greeks.bond_floor.is_finite());
@@ -3282,13 +3348,11 @@ fn lattice_ad_cb_greeks_and_ipo_subscription_placement_analytics() {
 #[test]
 fn mandatory_conversion_terms_percs_decs_across_engines_and_clause_lifecycle_solver() {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
-    let contract = resolve_contract(
-        hand_spec().validate().expect("hand schema"),
+    let contract = resolve_at(
+        hand_spec(),
         &ChinaExchangeCalendar::sse_2024().expect("calendar"),
         valuation,
-        None,
-    )
-    .expect("hand contract");
+    );
     let zero_market = ConvertibleMarketSnapshot::try_new(
         valuation,
         Venue::Sse,
@@ -3462,13 +3526,7 @@ fn mandatory_conversion_terms_percs_decs_across_engines_and_clause_lifecycle_sol
         .expect("lifecycle market")
     };
     let call_date = standard.conversion.window_start;
-    let call_contract = resolve_contract(
-        standard.clone().validate().expect("call schema"),
-        &calendar,
-        call_date,
-        None,
-    )
-    .expect("call contract");
+    let call_contract = resolve_at(standard.clone(), &calendar, call_date);
     let call_report = evaluate_cb_clause_lifecycle_boundaries(
         &call_contract,
         &make_lifecycle_market(call_date, 14.0),
@@ -3490,13 +3548,7 @@ fn mandatory_conversion_terms_percs_decs_across_engines_and_clause_lifecycle_sol
             BusinessDayConvention::Following,
         )
         .expect("put valuation date");
-    let put_contract = resolve_contract(
-        standard.clone().validate().expect("put schema"),
-        &calendar,
-        put_date,
-        None,
-    )
-    .expect("put contract");
+    let put_contract = resolve_at(standard.clone(), &calendar, put_date);
     let put_market = make_lifecycle_market(put_date, 6.8);
     let feasible_put = evaluate_cb_clause_lifecycle_boundaries(
         &put_contract,
@@ -3528,13 +3580,7 @@ fn mandatory_conversion_terms_percs_decs_across_engines_and_clause_lifecycle_sol
     );
 
     let reset_date = standard.conversion.window_start;
-    let reset_contract = resolve_contract(
-        standard.validate().expect("reset schema"),
-        &calendar,
-        reset_date,
-        None,
-    )
-    .expect("reset contract");
+    let reset_contract = resolve_at(standard, &calendar, reset_date);
     let reset_report = evaluate_cb_clause_lifecycle_boundaries(
         &reset_contract,
         &make_lifecycle_market(reset_date, 8.0),
@@ -3572,13 +3618,7 @@ fn price_hand_case(
     expected_price: f64,
 ) -> f64 {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        spec.validate().expect("valid hand case"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved hand case");
+    let contract = resolve_2024(spec, &calendar);
     let case = ccb::ConformanceCase::new(
         id,
         Some(expected_price),
@@ -3702,13 +3742,7 @@ fn conformance_expected_trace() -> Vec<ccb::ConformanceEvent> {
 #[test]
 fn conformance_report_captures_prices_and_canonical_trace() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.2);
     let request = DiagnosticsRequest::default();
     let tf = price_tf_lattice(
@@ -3754,13 +3788,7 @@ fn conformance_report_captures_prices_and_canonical_trace() {
 #[test]
 fn event_aware_lattice_is_finite_and_reports_limits() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let result = price_tf_lattice(
         &contract,
         &fixture_market(0.2),
@@ -3782,13 +3810,7 @@ fn event_aware_lattice_is_finite_and_reports_limits() {
 #[test]
 fn pure_engine_resource_and_capability_limits_are_typed() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let lattice_error = price_tf_lattice(
         &contract,
         &fixture_market(0.2),
@@ -3822,13 +3844,7 @@ fn pure_engine_resource_and_capability_limits_are_typed() {
 fn typed_market_views_lsmc_pathwise_lr_greeks_and_certified_surrogate_are_consistent() {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid fixture"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved fixture");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let market = fixture_market(0.20);
 
     let discount_reject = market.discount_view(CurveExtrapolation::Reject);
@@ -3947,11 +3963,7 @@ fn typed_market_views_lsmc_pathwise_lr_greeks_and_certified_surrogate_are_consis
     assert!((lsmc_report.pathwise_delta - lsmc_report.bump_delta).abs() > 0.0);
     assert!(lsmc_report.validated_within_tolerance, "{lsmc_report:?}");
 
-    let trusted_model = CbModel::TfLattice(TfLatticeConfig {
-        steps_per_year: 24,
-        max_steps: 128,
-        ..TfLatticeConfig::default()
-    });
+    let trusted_model = tf_lattice_model(24, 128, true);
     let perturbations = [
         ccb::CbScenarioPerturbation {
             spot_multiplier: 0.95,
@@ -4145,13 +4157,7 @@ fn quantlib_style_parity_matrix() {
     dividend_spec.conversion.window_start = dividend_spec.maturity_date;
     dividend_spec.conversion_settlement.settlement_lag_days = 0;
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        dividend_spec.validate().expect("valid dividend case"),
-        &calendar,
-        d(2024, 1, 3),
-        None,
-    )
-    .expect("resolved dividend case");
+    let contract = resolve_at(dividend_spec, &calendar, d(2024, 1, 3));
     let mut market = hand_market(12.0, 0.0);
     market.dividends.push(DiscreteDividend {
         date: d(2024, 1, 4),
@@ -4324,13 +4330,7 @@ fn call_put_soft_call_and_clean_dirty_fixtures() {
         call_waivers: Vec::new(),
     });
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let soft_contract = resolve_contract(
-        soft_call.validate().expect("soft-call schema"),
-        &calendar,
-        d(2024, 1, 3),
-        None,
-    )
-    .expect("soft-call contract");
+    let soft_contract = resolve_at(soft_call, &calendar, d(2024, 1, 3));
     let market = hand_market(12.0, 0.0);
     let request = DiagnosticsRequest {
         include_convergence: false,
@@ -4376,13 +4376,7 @@ fn call_put_soft_call_and_clean_dirty_fixtures() {
 
     // Clean/dirty conversion remains explicit even while the numerical call
     // path reports its approximation capability.
-    let clean_contract = resolve_contract(
-        fixture_spec().validate().expect("fixture"),
-        &calendar,
-        d(2024, 1, 3),
-        None,
-    )
-    .expect("clean contract");
+    let clean_contract = resolve_at(fixture_spec(), &calendar, d(2024, 1, 3));
     let accrued = ccb::clean_dirty_report(&clean_contract, 101.0);
     assert_eq!(accrued.clean_price, 101.0);
     assert!(accrued.dirty_price >= accrued.clean_price);
@@ -4430,13 +4424,7 @@ fn call_put_soft_call_and_clean_dirty_fixtures() {
         CalendarHorizonPolicy::ProvisionalWeekdayBeyondReleased { max_year: 2030 },
     )
     .expect("long calendar");
-    let resolved_final = resolve_contract(
-        final_year.clone().validate().expect("final-coupon schema"),
-        &long_calendar,
-        valuation,
-        None,
-    )
-    .expect("final-coupon resolution");
+    let resolved_final = resolve_at(final_year.clone(), &long_calendar, valuation);
     let resolved_last_coupon = resolved_final
         .coupons
         .iter()
@@ -4512,13 +4500,7 @@ fn call_put_soft_call_and_clean_dirty_fixtures() {
     // the net excess of the *same-date total*, not to each leg independently.
     let mut edge_spec = final_year.clone();
     edge_spec.maturity_redemption_pct = 101.0;
-    let edge_contract = resolve_contract(
-        edge_spec.validate().expect("edge schema"),
-        &long_calendar,
-        valuation,
-        None,
-    )
-    .expect("edge resolution");
+    let edge_contract = resolve_at(edge_spec, &long_calendar, valuation);
     let edge_analytics =
         ccb::bond_yield_analytics(&edge_contract, &maturity_market, 100.8, Some(0.0))
             .expect("edge analytics");
@@ -4536,13 +4518,7 @@ fn call_put_soft_call_and_clean_dirty_fixtures() {
     no_conversion_spec
         .transfer_restrictions
         .conversion_lockup_until = Some(no_conversion_spec.maturity_date);
-    let no_conversion_contract = resolve_contract(
-        no_conversion_spec.validate().expect("no-conversion schema"),
-        &long_calendar,
-        valuation,
-        None,
-    )
-    .expect("no-conversion resolution");
+    let no_conversion_contract = resolve_at(no_conversion_spec, &long_calendar, valuation);
     let no_convergence = DiagnosticsRequest {
         include_convergence: false,
         ..DiagnosticsRequest::default()
@@ -4588,13 +4564,7 @@ fn call_put_soft_call_and_clean_dirty_fixtures() {
 #[test]
 fn tf_afv_time_grid_convergence_fixture() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.2);
     let request = DiagnosticsRequest::default();
     let tf_coarse = price_tf_lattice(
@@ -4655,13 +4625,7 @@ fn restricted_transfer_is_explicit_conversion_ineligibility() {
     spec.transfer_restrictions.restricted = true;
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
-    let contract = resolve_contract(
-        spec.validate().expect("restricted schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("restricted contract");
+    let contract = resolve_at(spec, &calendar, valuation);
     assert_eq!(
         contract.conversion_eligibility(contract.spec.spec.maturity_date),
         ccb::ConversionEligibility::RestrictedTransfer
@@ -4723,20 +4687,8 @@ fn corporate_actions_have_canonical_order_and_conflicts() {
     first.corporate_actions = vec![split.clone(), dividend.clone()];
     let mut second = hand_spec();
     second.corporate_actions = vec![dividend.clone(), split.clone()];
-    let first = resolve_contract(
-        first.validate().expect("first schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("first resolution");
-    let second = resolve_contract(
-        second.validate().expect("second schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("second resolution");
+    let first = resolve_at(first, &calendar, valuation);
+    let second = resolve_at(second, &calendar, valuation);
     assert_eq!(
         ccb::canonical_event_trace(&first),
         ccb::canonical_event_trace(&second)
@@ -4831,13 +4783,7 @@ fn reset_floor_ratio_becomes_a_legal_resolved_floor_price() {
     assert!((spec.resets[0].adjusted_conversion_price(10.0) - 8.0).abs() < 1e-12);
 
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        spec.validate().expect("reset schema"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved reset");
+    let contract = resolve_2024(spec, &calendar);
     let reset_event = contract
         .events_on(contract.spec.spec.maturity_date)
         .iter()
@@ -4913,13 +4859,7 @@ fn notice_periods_resolve_explicitly_and_are_not_priced_as_immediate() {
         trigger: None,
     });
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        spec.validate().expect("notice schema"),
-        &calendar,
-        d(2024, 1, 3),
-        None,
-    )
-    .expect("notice contract");
+    let contract = resolve_at(spec, &calendar, d(2024, 1, 3));
     assert_eq!(contract.exercise_schedules.len(), 2);
     let call_schedule = contract
         .exercise_schedules
@@ -4990,13 +4930,7 @@ fn clean_exercise_prices_are_lowered_to_dirty_cash_settlement() {
     clean_spec.issuer_calls[0].end_date = Date::from_ymd(2024, 10, 8).expect("date");
     clean_spec.issuer_calls[0].price = 100.0;
     clean_spec.issuer_calls[0].clean_price = true;
-    let clean = resolve_contract(
-        clean_spec.validate().expect("clean schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("clean resolution");
+    let clean = resolve_at(clean_spec, &calendar, valuation);
     let clean_event = clean
         .events_on(Date::from_ymd(2024, 10, 8).expect("call date"))
         .iter()
@@ -5016,13 +4950,7 @@ fn clean_exercise_prices_are_lowered_to_dirty_cash_settlement() {
     dirty_spec.issuer_calls[0].end_date = Date::from_ymd(2024, 10, 8).expect("date");
     dirty_spec.issuer_calls[0].price = 100.0;
     dirty_spec.issuer_calls[0].clean_price = false;
-    let dirty = resolve_contract(
-        dirty_spec.validate().expect("dirty schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("dirty resolution");
+    let dirty = resolve_at(dirty_spec, &calendar, valuation);
     let dirty_price = dirty
         .events_on(Date::from_ymd(2024, 10, 8).expect("call date"))
         .iter()
@@ -5040,13 +4968,7 @@ fn clean_exercise_prices_are_lowered_to_dirty_cash_settlement() {
     ex_coupon_spec.issuer_calls[0].end_date = Date::from_ymd(2024, 7, 1).expect("date");
     ex_coupon_spec.issuer_calls[0].price = 100.0;
     ex_coupon_spec.issuer_calls[0].clean_price = true;
-    let ex_coupon = resolve_contract(
-        ex_coupon_spec.validate().expect("ex-coupon schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("ex-coupon resolution");
+    let ex_coupon = resolve_at(ex_coupon_spec, &calendar, valuation);
     let ex_price = ex_coupon
         .events_on(Date::from_ymd(2024, 7, 1).expect("call date"))
         .iter()
@@ -5136,13 +5058,7 @@ fn same_date_exercise_uses_resolved_priority() {
     let mut spec = fixture_spec();
     spec.holder_puts[0].start_date = Date::from_ymd(2024, 10, 8).expect("date");
     spec.holder_puts[0].end_date = Date::from_ymd(2024, 10, 8).expect("date");
-    let contract = resolve_contract(
-        spec.validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(spec, &calendar);
     let result = price_tf_lattice(
         &contract,
         &fixture_market(0.2),
@@ -5198,23 +5114,11 @@ fn event_book_rejects_unresolved_same_priority_exercises() {
 #[test]
 fn event_transforms_change_tf_value_for_reset_and_corporate_action() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let transformed = resolve_contract(
-        fixture_spec().validate().expect("valid transformed terms"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved transformed contract");
+    let transformed = resolve_2024(fixture_spec(), &calendar);
     let mut plain_spec = fixture_spec();
     plain_spec.resets.clear();
     plain_spec.corporate_actions.clear();
-    let plain = resolve_contract(
-        plain_spec.validate().expect("valid plain terms"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved plain contract");
+    let plain = resolve_2024(plain_spec, &calendar);
     let config = TfLatticeConfig {
         steps_per_year: 24,
         max_steps: 200,
@@ -5244,13 +5148,7 @@ fn event_transforms_change_tf_value_for_reset_and_corporate_action() {
 #[test]
 fn discrete_dividend_policies_are_explicit_and_finite() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let mut market = fixture_market(0.2);
     market.dividends.push(DiscreteDividend {
         date: Date::from_ymd(2024, 6, 11).expect("dividend"),
@@ -5284,13 +5182,7 @@ fn discrete_dividend_policies_are_explicit_and_finite() {
 #[test]
 fn dividend_mapping_converges_within_numerical_bounds_across_engines() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let mut market = fixture_market(0.2);
     market.dividends.push(DiscreteDividend {
         date: Date::from_ymd(2024, 6, 11).expect("dividend"),
@@ -5339,13 +5231,7 @@ fn future_soft_call_mode_is_explicit_not_silently_historical() {
         direction: ccb::TriggerDirection::AtLeast,
     });
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        raw.validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolver preserves capability boundary");
+    let contract = resolve_2024(raw, &calendar);
     let strict_error = price_tf_lattice(
         &contract,
         &fixture_market(0.2),
@@ -5486,13 +5372,7 @@ fn trigger_state_distribution_preserves_probability_mass() {
 #[test]
 fn afv_pde_subset_is_finite_and_explicit() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let result = price_afv_pde(
         &contract,
         &fixture_market(0.2),
@@ -5515,13 +5395,7 @@ fn afv_pde_subset_is_finite_and_explicit() {
 #[test]
 fn afv_pde_event_grid_converges_toward_tf_baseline() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.2);
     let tf = price_tf_lattice(
         &contract,
@@ -5581,13 +5455,7 @@ fn afv_exact_trigger_mode_reuses_event_probabilities_for_multiple_calls() {
 
         call_waivers: Vec::new(),
     });
-    let contract = resolve_contract(
-        spec.validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(spec, &calendar);
     let result = price_afv_pde(
         &contract,
         &fixture_market(0.2),
@@ -5616,13 +5484,7 @@ fn tf_and_afv_share_trigger_event_capability_boundary() {
 
         direction: ccb::TriggerDirection::AtLeast,
     });
-    let contract = resolve_contract(
-        spec.validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(spec, &calendar);
     let market = fixture_market(0.2);
     let diagnostics = DiagnosticsRequest::default();
     let tf = price_tf_lattice(
@@ -5663,22 +5525,12 @@ fn tf_and_afv_share_trigger_event_capability_boundary() {
 #[test]
 fn pricing_report_contains_bump_risk_and_capability_version() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let report = try_price_cb(
         &contract,
         &fixture_market(0.2),
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 16,
-                max_steps: 100,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_model(16, 100, true),
             risk: RiskRequest {
                 include_greeks: true,
                 ..RiskRequest::default()
@@ -5722,23 +5574,13 @@ fn pricing_report_contains_bump_risk_and_capability_version() {
 #[test]
 fn one_dimensional_oas_calibration_reports_rank_and_residual() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.2);
     let base = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 12,
-                max_steps: 100,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_model(12, 100, true),
             risk: RiskRequest {
                 include_greeks: false,
                 ..RiskRequest::default()
@@ -5751,11 +5593,7 @@ fn one_dimensional_oas_calibration_reports_rank_and_residual() {
     let result = CbCalibrator::implied_oas(
         &contract,
         &market,
-        CbModel::TfLattice(TfLatticeConfig {
-            steps_per_year: 12,
-            max_steps: 100,
-            ..TfLatticeConfig::default()
-        }),
+        tf_lattice_model(12, 100, true),
         &CalibrationQuote {
             target: base - ccb::accrued_interest_per_100(&contract),
             bid: Some(base - 0.1),
@@ -5776,20 +5614,10 @@ fn one_dimensional_oas_calibration_reports_rank_and_residual() {
 #[test]
 fn oas_calibration_honors_weighted_quotes_and_huber_loss() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.2);
     let request = CbPricingRequest {
-        model: CbModel::TfLattice(TfLatticeConfig {
-            steps_per_year: 12,
-            max_steps: 100,
-            ..TfLatticeConfig::default()
-        }),
+        model: tf_lattice_model(12, 100, true),
         risk: RiskRequest {
             include_greeks: false,
             ..RiskRequest::default()
@@ -5837,20 +5665,10 @@ fn oas_calibration_honors_weighted_quotes_and_huber_loss() {
 #[test]
 fn bounded_joint_calibration_is_deterministic_and_ranked() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.2);
     let request = CbPricingRequest {
-        model: CbModel::TfLattice(TfLatticeConfig {
-            steps_per_year: 12,
-            max_steps: 100,
-            ..TfLatticeConfig::default()
-        }),
+        model: tf_lattice_model(12, 100, true),
         risk: RiskRequest {
             include_greeks: false,
             ..RiskRequest::default()
@@ -5903,13 +5721,7 @@ fn bounded_joint_calibration_is_deterministic_and_ranked() {
 #[test]
 fn legacy_joint_entrypoint_reports_typed_migration_error() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let quote = CalibrationQuote {
         target: 100.0,
         bid: None,
@@ -5932,13 +5744,7 @@ fn legacy_joint_entrypoint_reports_typed_migration_error() {
 #[test]
 fn calibration_rejects_incompatible_conventions_and_quotes_typed() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.2);
     let base_request = CbPricingRequest {
         risk: RiskRequest {
@@ -5989,13 +5795,7 @@ fn default_recovery_event_is_applied_as_a_bounded_cash_value() {
     let mut spec = fixture_spec();
     spec.default_terms.default_date = Some(Date::from_ymd(2024, 6, 11).expect("default date"));
     spec.default_terms.recovery_rate = 0.25;
-    let contract = resolve_contract(
-        spec.validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(spec, &calendar);
     let result = price_tf_lattice(
         &contract,
         &fixture_market(0.2),
@@ -6030,13 +5830,7 @@ fn default_policy_and_credit_support_capabilities_are_explicit() {
     let mut bond_recovery = fixture_spec();
     bond_recovery.default_terms.default_date = Some(Date::from_ymd(2024, 6, 11).expect("default"));
     bond_recovery.default_terms.recovery_rate = 0.4;
-    let base = resolve_contract(
-        bond_recovery.validate().expect("bond-recovery schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("bond-recovery contract");
+    let base = resolve_at(bond_recovery, &calendar, valuation);
     let mut cash_settlement_spec = base.spec.spec.clone();
     cash_settlement_spec.default_terms.policy = ccb::DefaultResolutionPolicy::CashSettlement;
     let cash_settlement = resolve_contract(
@@ -6065,13 +5859,7 @@ fn default_policy_and_credit_support_capabilities_are_explicit() {
         unsupported_spec.default_terms.default_date =
             Some(Date::from_ymd(2024, 6, 11).expect("default"));
         unsupported_spec.default_terms.policy = policy;
-        let unsupported = resolve_contract(
-            unsupported_spec.validate().expect("unsupported schema"),
-            &calendar,
-            valuation,
-            None,
-        )
-        .expect("unsupported contract");
+        let unsupported = resolve_at(unsupported_spec, &calendar, valuation);
         assert!(matches!(
             price_tf_lattice(&unsupported, &market, &config, &request),
             Err(ccb::CbPricingError::UnsupportedClause(_))
@@ -6094,13 +5882,7 @@ fn default_policy_and_credit_support_capabilities_are_explicit() {
     let mut secured_spec = fixture_spec();
     secured_spec.default_terms.default_date = Some(Date::from_ymd(2024, 6, 11).expect("default"));
     secured_spec.credit_support.secured = true;
-    let secured = resolve_contract(
-        secured_spec.validate().expect("secured schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("secured contract");
+    let secured = resolve_at(secured_spec, &calendar, valuation);
     assert!(matches!(
         price_tf_lattice(&secured, &market, &config, &request),
         Err(ccb::CbPricingError::UnsupportedClause(_))
@@ -6110,13 +5892,7 @@ fn default_policy_and_credit_support_capabilities_are_explicit() {
 #[test]
 fn market_credit_recovery_changes_continuous_default_recovery() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let mut low = fixture_market(0.2);
     low.credit_recovery = Some(0.1);
     let mut high = low.clone();
@@ -6141,13 +5917,7 @@ fn mandatory_conversion_date_resolves_to_an_exercise_event() {
     let mut spec = fixture_spec();
     spec.conversion.mandatory_conversion_date =
         Some(Date::from_ymd(2024, 8, 1).expect("mandatory date"));
-    let contract = resolve_contract(
-        spec.validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(spec, &calendar);
     assert!(
         contract
             .events_on(Date::from_ymd(2024, 8, 1).expect("event date"))
@@ -6178,13 +5948,7 @@ fn partial_redemption_is_a_cashflow_event_with_bounded_fraction() {
             fraction: 0.25,
             source_id: "partial-redeem".into(),
         });
-    let contract = resolve_contract(
-        spec.validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(spec, &calendar);
     let event = contract
         .events_on(Date::from_ymd(2024, 8, 1).expect("date"))
         .iter()
@@ -6235,13 +5999,7 @@ fn conversion_settlement_respects_business_day_lag() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
     let mut spec = fixture_spec();
     spec.conversion_settlement.settlement_lag_days = 2;
-    let contract = resolve_contract(
-        spec.validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(spec, &calendar);
     let settlement = contract
         .conversion_settlement_date(Date::from_ymd(2024, 2, 8).expect("conversion"))
         .expect("settlement");
@@ -6275,13 +6033,7 @@ fn coupon_accrual_and_ex_coupon_boundaries_are_consistent() {
 #[test]
 fn pure_report_diagnostics_are_finite_and_bounded() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let report = try_price_cb(
         &contract,
         &fixture_market(0.2),
@@ -6303,13 +6055,7 @@ fn pure_report_diagnostics_are_finite_and_bounded() {
 #[test]
 fn pure_batch_pricer_has_no_portfolio_metadata_dependency() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let request = CbPricingRequest {
         risk: RiskRequest {
             include_greeks: false,
@@ -6382,13 +6128,7 @@ fn make_whole_ratio_cap_is_enforced_at_knots_and_between_knots() {
 #[test]
 fn call_and_put_windows_lower_to_each_covered_business_date() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let call_dates = [
         Date::from_ymd(2024, 10, 8).expect("date"),
         Date::from_ymd(2024, 10, 9).expect("date"),
@@ -6413,13 +6153,7 @@ fn issuer_hard_protection_removes_protected_call_dates() {
     let mut spec = fixture_spec();
     spec.issuer_calls[0].hard_protection_until =
         Some(Date::from_ymd(2024, 10, 10).expect("protection"));
-    let contract = resolve_contract(
-        spec.validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(spec, &calendar);
     assert!(
         !contract
             .events_on(Date::from_ymd(2024, 10, 10).expect("date"))
@@ -6489,13 +6223,7 @@ fn terminal_horizon_is_not_truncated_at_the_last_coupon() {
     let mut spec = fixture_spec();
     spec.maturity_date = Date::from_ymd(2025, 1, 10).expect("maturity");
     spec.conversion.window_end = Date::from_ymd(2024, 12, 31).expect("date");
-    let contract = resolve_contract(
-        spec.validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(spec, &calendar);
     assert!(contract.event_grid.times.last().unwrap() > contract.payment_times.last().unwrap());
     let result = price_tf_lattice(
         &contract,
@@ -6517,13 +6245,7 @@ fn terminal_horizon_is_not_truncated_at_the_last_coupon() {
 #[test]
 fn numerical_requests_reject_zero_resource_and_risk_steps() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let lattice_error = price_tf_lattice(
         &contract,
         &fixture_market(0.2),
@@ -6554,13 +6276,7 @@ fn numerical_requests_reject_zero_resource_and_risk_steps() {
 #[test]
 fn calibration_rejects_non_finite_and_one_sided_quote_bounds() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let quote = CalibrationQuote {
         target: 100.0,
         bid: Some(f64::NAN),
@@ -6605,13 +6321,7 @@ fn trigger_state_rejects_unrepresentable_rules_and_lockup_is_in_event_grid() {
     let mut spec = fixture_spec();
     spec.transfer_restrictions.conversion_lockup_until =
         Some(Date::from_ymd(2024, 6, 10).expect("lockup"));
-    let contract = resolve_contract(
-        spec.validate().expect("valid"),
-        &ChinaExchangeCalendar::sse_2024().expect("calendar"),
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_sse_2024(spec);
     for (date, available) in contract
         .event_grid
         .dates
@@ -6674,13 +6384,7 @@ fn statutory_distribution_rounding_and_calendar_horizon_are_deterministic() {
 
 #[test]
 fn lsmc_is_seed_deterministic_and_reports_exercise_probabilities() {
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
-        &ChinaExchangeCalendar::sse_2024().expect("calendar"),
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_sse_2024(fixture_spec());
     let config = ccb::LsmcConfig {
         num_paths: 64,
         steps_per_year: 12,
@@ -6696,24 +6400,18 @@ fn lsmc_is_seed_deterministic_and_reports_exercise_probabilities() {
 #[test]
 fn dirty_and_clean_mid_coupon_calibration_are_equivalent() {
     let valuation = Date::from_ymd(2024, 4, 1).expect("valuation");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid"),
+    let contract = resolve_at(
+        fixture_spec(),
         &ChinaExchangeCalendar::sse_2024().expect("calendar"),
         valuation,
-        None,
-    )
-    .expect("resolved");
+    );
     let mut market = fixture_market(0.2);
     market.valuation_date = valuation;
     if let Some(surface) = &mut market.equity_surface {
         surface.valuation_date = valuation;
     }
     let request = CbPricingRequest {
-        model: CbModel::TfLattice(TfLatticeConfig {
-            steps_per_year: 12,
-            max_steps: 100,
-            ..TfLatticeConfig::default()
-        }),
+        model: tf_lattice_model(12, 100, true),
         risk: RiskRequest {
             include_greeks: false,
             ..RiskRequest::default()
@@ -7100,8 +6798,7 @@ fn partial_redemption_scales_exercise_and_default_cash() {
             source_id: "partial-scale".into(),
         });
     let recovery_rate = raw.default_terms.recovery_rate;
-    let contract = resolve_contract(raw.validate().expect("schema"), &calendar, valuation, None)
-        .expect("resolved");
+    let contract = resolve_at(raw, &calendar, valuation);
     let call_price = contract
         .events_on(Date::from_ymd(2024, 10, 8).expect("call"))
         .iter()
@@ -7147,20 +6844,8 @@ fn interior_soft_call_and_directional_put_activate_on_the_declared_side() {
         clean_price: false,
         call_waivers: Vec::new(),
     });
-    let callable = resolve_contract(
-        callable.validate().expect("call schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("call contract");
-    let uncallable = resolve_contract(
-        hand_spec().validate().expect("base schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("base contract");
+    let callable = resolve_at(callable, &calendar, valuation);
+    let uncallable = resolve_at(hand_spec(), &calendar, valuation);
     let call_config = TfLatticeConfig {
         steps_per_year: 24,
         max_steps: 200,
@@ -7199,13 +6884,7 @@ fn interior_soft_call_and_directional_put_activate_on_the_declared_side() {
             direction: ccb::TriggerDirection::Less,
         }),
     });
-    let put = resolve_contract(
-        put_spec.validate().expect("put schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("put contract");
+    let put = resolve_at(put_spec, &calendar, valuation);
     let put_config = TfLatticeConfig {
         future_trigger_mode: ccb::FutureTriggerMode::ImpliedBarrierApproximation,
         ..call_config
@@ -7247,13 +6926,7 @@ fn exact_trigger_resource_limits_apply_to_tf_and_afv() {
         clean_price: false,
         call_waivers: Vec::new(),
     });
-    let contract = resolve_contract(
-        spec.clone().validate().expect("schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_at(spec.clone(), &calendar, valuation);
     let request = DiagnosticsRequest {
         include_convergence: false,
         ..DiagnosticsRequest::default()
@@ -7341,13 +7014,7 @@ fn future_trigger_rejection_ignores_historical_audit_presence() {
 fn standalone_dividends_and_borrow_carry_are_modelled_across_engines() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
-    let contract = resolve_contract(
-        hand_spec().validate().expect("schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_at(hand_spec(), &calendar, valuation);
     let mut market = hand_market(10.0, 0.2);
     market.dividends.push(DiscreteDividend {
         date: Date::from_ymd(2024, 6, 11).expect("off-grid dividend"),
@@ -7508,13 +7175,7 @@ fn corporate_action_terms_replay_and_afv_bond_floor_are_consistent() {
         clean_price: false,
         call_waivers: Vec::new(),
     });
-    let callable = resolve_contract(
-        callable.validate().expect("call schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("callable");
+    let callable = resolve_at(callable, &calendar, valuation);
     let result = price_afv_pde(
         &callable,
         &hand_market(10.0, 0.2),
@@ -7545,13 +7206,7 @@ fn lsmc_conditional_put_is_not_unconditionally_active() {
         missing_policy: MissingObservationPolicy::CountAsNonQualifying,
         direction: ccb::TriggerDirection::Less,
     });
-    let contract = resolve_contract(
-        spec.clone().validate().expect("schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_at(spec.clone(), &calendar, valuation);
     let config = ccb::LsmcConfig {
         num_paths: 256,
         steps_per_year: 365,
@@ -7568,13 +7223,7 @@ fn lsmc_conditional_put_is_not_unconditionally_active() {
 fn endogenous_put_defense_reset_csrc_floor_and_face_value_delisting_lsmc() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("spec"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let market = fixture_market(0.2);
     let policy = ccb::EndogenousResetPolicy {
         put_defense_only: false,
@@ -7607,13 +7256,7 @@ fn endogenous_put_defense_reset_csrc_floor_and_face_value_delisting_lsmc() {
     low_spec.holder_puts.clear();
     low_spec.issuer_calls.clear();
     low_spec.maturity_redemption_pct = 80.0;
-    let low_contract = resolve_contract(
-        low_spec.validate().expect("low-spot spec"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("low-spot contract");
+    let low_contract = resolve_at(low_spec, &calendar, valuation);
     let low_market = hand_market(6.5, 0.0);
     let approved = ccb::price_lsmc_cb(
         &low_contract,
@@ -7725,8 +7368,7 @@ fn chinese_standard_6y_call_risk_reset_game_and_double_low_screener() {
         CalendarHorizonPolicy::ProvisionalWeekdayBeyondReleased { max_year: 2032 },
     )
     .expect("calendar");
-    let contract = resolve_contract(raw.validate().expect("schema"), &calendar, listing, None)
-        .expect("resolved");
+    let contract = resolve_at(raw, &calendar, listing);
     let market = fixture_market(0.20);
     let call =
         ccb::evaluate_call_redemption_risk(&contract, &market, 103.0, 10).expect("call risk");
@@ -7765,13 +7407,7 @@ fn chinese_standard_6y_call_risk_reset_game_and_double_low_screener() {
 #[test]
 fn three_line_safety_and_investor_tax_regimes_monotone() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("spec"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.2);
     let individual = ccb::bond_yield_analytics_with_tax(
         &contract,
@@ -7833,21 +7469,10 @@ fn three_line_safety_and_investor_tax_regimes_monotone() {
 #[test]
 fn extended_cb_greeks_break_even_ascot_and_smooth_ad_consistency() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("spec"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.2);
     let request = ccb::CbPricingRequest {
-        model: ccb::CbModel::TfLattice(ccb::TfLatticeConfig {
-            steps_per_year: 8,
-            max_steps: 32,
-            include_convergence: false,
-            ..ccb::TfLatticeConfig::default()
-        }),
+        model: tf_lattice_fast(),
         risk: ccb::RiskRequest {
             include_greeks: false,
             ..ccb::RiskRequest::default()
@@ -7879,13 +7504,7 @@ fn extended_cb_greeks_break_even_ascot_and_smooth_ad_consistency() {
     smooth_spec.holder_puts.clear();
     smooth_spec.conversion.initial_price = 20.0;
     smooth_spec.conversion.initial_ratio = 5.0;
-    let smooth_contract = resolve_contract(
-        smooth_spec.validate().expect("smooth spec"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("smooth contract");
+    let smooth_contract = resolve_2024(smooth_spec, &calendar);
     let smooth_market = fixture_market(1.0);
     let smooth =
         ccb::smooth_ad_cb_greeks(&smooth_contract, &smooth_market, 0.5).expect("smooth AD");
@@ -7903,13 +7522,7 @@ fn lsmc_hard_call_caps_value_and_lockup_blocks_terminal_conversion() {
     spec.holder_puts.clear();
     spec.issuer_calls[0].price = 102.0;
     spec.issuer_calls[0].clean_price = false;
-    let contract = resolve_contract(
-        spec.clone().validate().expect("schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved");
+    let contract = resolve_at(spec.clone(), &calendar, valuation);
     let config = ccb::LsmcConfig {
         num_paths: 256,
         steps_per_year: 365,
@@ -7919,13 +7532,7 @@ fn lsmc_hard_call_caps_value_and_lockup_blocks_terminal_conversion() {
     let open = ccb::price_lsmc_cb(&contract, &hand_market(18.0, 0.0), &config).expect("open");
     assert!(open.exercise_summary.prob_call > 0.0 || open.exercise_summary.prob_conversion > 0.0);
     spec.transfer_restrictions.conversion_lockup_until = Some(spec.maturity_date);
-    let locked = resolve_contract(
-        spec.validate().expect("lockup schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("locked");
+    let locked = resolve_at(spec, &calendar, valuation);
     let locked_report =
         ccb::price_lsmc_cb(&locked, &hand_market(18.0, 0.0), &config).expect("locked price");
     assert_eq!(locked_report.exercise_summary.prob_conversion, 0.0);
@@ -7945,8 +7552,7 @@ fn lsmc_default_recovery_is_discounted_and_actions_are_exclusive() {
     spec.maturity_date = Date::from_ymd(2029, 1, 3).expect("maturity");
     spec.conversion.window_end = spec.maturity_date;
     spec.transfer_restrictions.conversion_lockup_until = Some(spec.maturity_date);
-    let contract = resolve_contract(spec.validate().expect("schema"), &calendar, valuation, None)
-        .expect("resolved");
+    let contract = resolve_at(spec, &calendar, valuation);
     let market = ccb::ConvertibleMarketSnapshot::try_new(
         valuation,
         Venue::Sse,
@@ -8005,8 +7611,7 @@ fn lsmc_rational_moneyness_distinguishes_itm_paths() {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
     let spec = hand_spec();
-    let contract = resolve_contract(spec.validate().expect("schema"), &calendar, valuation, None)
-        .expect("resolved");
+    let contract = resolve_at(spec, &calendar, valuation);
     let config = ccb::LsmcConfig {
         num_paths: 256,
         steps_per_year: 24,
@@ -8028,8 +7633,7 @@ fn ultra_short_bond_yield_uses_log_gross_bracket() {
     spec.maturity_date = maturity;
     spec.conversion.window_end = maturity;
     spec.maturity_redemption_pct = 110.0;
-    let contract = resolve_contract(spec.validate().expect("schema"), &calendar, valuation, None)
-        .expect("resolved");
+    let contract = resolve_at(spec, &calendar, valuation);
     let market = hand_market(10.0, 0.0);
     let analytics =
         ccb::bond_yield_analytics(&contract, &market, 95.0, Some(0.0)).expect("analytics");
@@ -8058,13 +7662,7 @@ fn partial_redemption_tax_and_active_window_put_yield_are_supported() {
             fraction: 0.25,
             source_id: "partial-25".into(),
         });
-    let partial_contract = resolve_contract(
-        partial.validate().expect("partial schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("partial contract");
+    let partial_contract = resolve_at(partial, &calendar, valuation);
     let dirty_price = 100.0;
     let analytics = ccb::bond_yield_analytics(
         &partial_contract,
@@ -8092,13 +7690,7 @@ fn partial_redemption_tax_and_active_window_put_yield_are_supported() {
         clean_price: false,
         trigger: None,
     });
-    let put_contract = resolve_contract(
-        put_spec.validate().expect("put schema"),
-        &calendar,
-        put_valuation,
-        None,
-    )
-    .expect("put contract");
+    let put_contract = resolve_at(put_spec, &calendar, put_valuation);
     let put_market = ccb::ConvertibleMarketSnapshot::try_new(
         put_valuation,
         Venue::Sse,
@@ -8132,13 +7724,7 @@ fn partial_redemption_tax_and_active_window_put_yield_are_supported() {
 fn theta_roll_drops_crossed_dividend_and_rolls_split_state() {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let mut market = fixture_market(0.2);
     market.dividends.push(DiscreteDividend {
         date: Date::from_ymd(2024, 6, 10).expect("dividend"),
@@ -8148,11 +7734,7 @@ fn theta_roll_drops_crossed_dividend_and_rolls_split_state() {
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 12,
-                max_steps: 100,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_model(12, 100, true),
             risk: RiskRequest {
                 theta_days: 200.0,
                 ..RiskRequest::default()
@@ -8168,13 +7750,7 @@ fn theta_roll_drops_crossed_dividend_and_rolls_split_state() {
 fn clean_mid_coupon_volatility_and_credit_only_oas_calibrate_with_raw_residuals() {
     let valuation = Date::from_ymd(2024, 4, 1).expect("valuation");
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let mut market = fixture_market(0.2);
     market.valuation_date = valuation;
     market.discount_curve.reference_date = valuation;
@@ -8185,11 +7761,7 @@ fn clean_mid_coupon_volatility_and_credit_only_oas_calibrate_with_raw_residuals(
         surface.valuation_date = valuation;
     }
     let request = CbPricingRequest {
-        model: CbModel::TfLattice(TfLatticeConfig {
-            steps_per_year: 12,
-            max_steps: 100,
-            ..TfLatticeConfig::default()
-        }),
+        model: tf_lattice_model(12, 100, true),
         risk: RiskRequest {
             include_greeks: false,
             ..RiskRequest::default()
@@ -8282,17 +7854,9 @@ fn jdcev_local_volatility_elastic_hazard_and_partial_equity_loss() {
     let mut spec = fixture_spec();
     spec.holder_puts.clear();
     spec.default_terms.recovery_rate = 0.25;
-    let contract_full_loss = resolve_contract(
-        spec.clone().validate().expect("valid"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved");
+    let contract_full_loss = resolve_at(spec.clone(), &calendar, valuation);
     spec.default_terms.equity_loss = 0.35;
-    let contract_partial_loss =
-        resolve_contract(spec.validate().expect("valid"), &calendar, valuation, None)
-            .expect("resolved");
+    let contract_partial_loss = resolve_at(spec, &calendar, valuation);
 
     let mut market = fixture_market(0.25);
     market.spot = 8.0;
@@ -8431,18 +7995,10 @@ fn spot_aware_exact_discrete_state_trigger_and_notice_period_exercise() {
         missing_policy: MissingObservationPolicy::Skip,
         direction: ccb::TriggerDirection::AtLeast,
     });
-    let contract_immediate = resolve_contract(
-        spec.clone().validate().expect("valid"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved immediate");
+    let contract_immediate = resolve_at(spec.clone(), &calendar, valuation);
 
     spec.issuer_calls[0].notice_days = 20;
-    let contract_notice =
-        resolve_contract(spec.validate().expect("valid"), &calendar, valuation, None)
-            .expect("resolved notice");
+    let contract_notice = resolve_at(spec, &calendar, valuation);
 
     let mut low_vol_market = fixture_market(0.05);
     low_vol_market.spot = 11.5;
@@ -8539,23 +8095,11 @@ fn spot_aware_exact_discrete_state_trigger_and_notice_period_exercise() {
         clean_price: false,
         call_waivers: Vec::new(),
     });
-    let immediate = resolve_contract(
-        immediate_spec.clone().validate().expect("immediate call"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved immediate call");
+    let immediate = resolve_at(immediate_spec.clone(), &calendar, valuation);
     let mut locked_spec = immediate_spec;
     locked_spec.transfer_restrictions.conversion_lockup_until = Some(locked_spec.maturity_date);
     locked_spec.maturity_redemption_pct = 120.0;
-    let locked = resolve_contract(
-        locked_spec.validate().expect("locked conversion"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved conversion lockup");
+    let locked = resolve_at(locked_spec, &calendar, valuation);
     let deep_itm = hand_market(20.0, 0.0);
     for mode in [
         ccb::FutureTriggerMode::FrozenTriggerStatus,
@@ -8612,13 +8156,7 @@ fn spot_aware_exact_discrete_state_trigger_and_notice_period_exercise() {
         source_id: "fractional-reset".into(),
         statutory_floor: None,
     });
-    let reset = resolve_contract(
-        reset_spec.validate().expect("fractional reset"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved fractional reset");
+    let reset = resolve_at(reset_spec, &calendar, valuation);
     let reset_market = hand_market(6.0, 0.20);
     let reset_report = price_tf_lattice(
         &reset,
@@ -8722,20 +8260,8 @@ fn exchangeable_bond_proportional_dividend_and_make_whole_across_engines() {
         ratio_cap: None,
         source_id: "mw-2024".into(),
     });
-    let eb_base = resolve_contract(
-        eb_spec.validate().expect("valid eb"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved eb base");
-    let eb_mw = resolve_contract(
-        eb_mw_spec.validate().expect("valid eb mw"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved eb mw");
+    let eb_base = resolve_at(eb_spec, &calendar, valuation);
+    let eb_mw = resolve_at(eb_mw_spec, &calendar, valuation);
 
     let market = fixture_market(0.25);
     let request = DiagnosticsRequest {
@@ -8802,12 +8328,7 @@ fn yield_quote_calibration_jdcev_elasticity_and_ql_market_bridge() {
         resolve_contract(validated.clone(), &calendar, valuation, None).expect("contract");
     let market = fixture_market(0.20);
     let request = CbPricingRequest {
-        model: CbModel::TfLattice(TfLatticeConfig {
-            steps_per_year: 8,
-            max_steps: 32,
-            include_convergence: false,
-            ..TfLatticeConfig::default()
-        }),
+        model: tf_lattice_fast(),
         risk: RiskRequest {
             include_greeks: false,
             ..RiskRequest::default()
@@ -9007,12 +8528,7 @@ fn convertible_arbitrage_delta_gamma_credit_pnl_attribution() {
         },
     ];
     let request = CbPricingRequest {
-        model: CbModel::TfLattice(TfLatticeConfig {
-            steps_per_year: 8,
-            max_steps: 32,
-            include_convergence: false,
-            ..TfLatticeConfig::default()
-        }),
+        model: tf_lattice_fast(),
         ..CbPricingRequest::default()
     };
     let report = ccb::simulate_cb_arbitrage_pnl_attribution(
@@ -9047,21 +8563,10 @@ fn convertible_arbitrage_delta_gamma_credit_pnl_attribution() {
 #[test]
 fn cb_scenario_stress_matrix_and_three_line_portfolio_allocation() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("spec"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.20);
     let request = CbPricingRequest {
-        model: CbModel::TfLattice(TfLatticeConfig {
-            steps_per_year: 8,
-            max_steps: 32,
-            include_convergence: false,
-            ..TfLatticeConfig::default()
-        }),
+        model: tf_lattice_fast(),
         ..CbPricingRequest::default()
     };
     let scenario = ccb::evaluate_cb_scenario_matrix(
@@ -9203,13 +8708,11 @@ fn endogenous_dilution_market_context_bridge_and_exchange_placement_rules() {
     let block = terms(ccb::DilutionMode::BlockDilution, 0.0);
     let competitive = terms(ccb::DilutionMode::CompetitiveStrategic, 0.0);
     let undiluted = fixture_market(0.20);
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("spec"),
+    let contract = resolve_at(
+        fixture_spec(),
         &ChinaExchangeCalendar::sse_2024().expect("calendar"),
         valuation,
-        None,
-    )
-    .expect("contract");
+    );
     let request = DiagnosticsRequest::default();
     let tf = |dilution| {
         price_tf_lattice(
@@ -9315,13 +8818,7 @@ fn endogenous_dilution_market_context_bridge_and_exchange_placement_rules() {
 #[test]
 fn cross_currency_cb_valuation_and_zhang_feng_garch_mispricing_analytics() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("schema"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let base = fixture_market(0.20);
     let request = DiagnosticsRequest {
         include_convergence: false,
@@ -9664,13 +9161,7 @@ fn mandatory_decs_percs_coco_valuation_and_portfolio_hedge_optimizer() {
 fn recombining_trees_joint_calibration_and_lsmc_limits_are_consistent() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved contract");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let market = fixture_market(0.2);
     let rate = 0.025;
     let sigma = 0.24;
@@ -9710,11 +9201,7 @@ fn recombining_trees_joint_calibration_and_lsmc_limits_are_consistent() {
         }
     }
 
-    let model = CbModel::TfLattice(TfLatticeConfig {
-        steps_per_year: 12,
-        max_steps: 128,
-        ..TfLatticeConfig::default()
-    });
+    let model = tf_lattice_model(12, 128, true);
     let true_oas = 0.012;
     let true_volatility = 0.31;
     let shifted = apply_oas_shift(
@@ -9866,13 +9353,7 @@ fn recombining_trees_joint_calibration_and_lsmc_limits_are_consistent() {
         clean_price: true,
         call_waivers: Vec::new(),
     }];
-    let call_contract = resolve_contract(
-        call_spec.validate().expect("call schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("call contract");
+    let call_contract = resolve_at(call_spec, &calendar, valuation);
     let mut high_vol_market = fixture_market(0.9);
     high_vol_market.spot = 8.0;
     high_vol_market
@@ -9941,13 +9422,7 @@ fn recombining_trees_joint_calibration_and_lsmc_limits_are_consistent() {
 fn smile_surface_wiring_lsmc_variance_reduction_and_risk_decomposition_are_consistent() {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("schema"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let smile = ccb::EquityVolSmileSource::Svi(ql_vol::AdSviSmile::new(
         10.0, 1.0, 0.16, 0.18, -0.35, 0.0, 0.55,
     ));
@@ -10084,12 +9559,7 @@ fn smile_surface_wiring_lsmc_variance_reduction_and_risk_decomposition_are_consi
     );
 
     let bucket_request = CbPricingRequest {
-        model: CbModel::TfLattice(TfLatticeConfig {
-            steps_per_year: 24,
-            max_steps: 200,
-            include_convergence: false,
-            ..TfLatticeConfig::default()
-        }),
+        model: tf_lattice_model(24, 200, false),
         risk: RiskRequest {
             include_greeks: false,
             ..RiskRequest::default()
@@ -10153,13 +9623,7 @@ fn smile_surface_wiring_lsmc_variance_reduction_and_risk_decomposition_are_consi
 
 #[test]
 fn structural_cache_clause_attribution_and_concentrated_ctmc_are_consistent() {
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid fixture"),
-        &ChinaExchangeCalendar::sse_2024().expect("calendar"),
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved fixture");
+    let contract = resolve_sse_2024(fixture_spec());
     let mut market = fixture_market(0.20);
     market.borrow_curve = Some(CurveSnapshot {
         times: vec![0.5, 1.0, 2.0],
@@ -10167,12 +9631,7 @@ fn structural_cache_clause_attribution_and_concentrated_ctmc_are_consistent() {
         extrapolation: CurveExtrapolation::FlatForward,
     });
     let request = CbPricingRequest {
-        model: CbModel::TfLattice(TfLatticeConfig {
-            steps_per_year: 16,
-            max_steps: 96,
-            include_convergence: false,
-            ..TfLatticeConfig::default()
-        }),
+        model: tf_lattice_model(16, 96, false),
         risk: RiskRequest {
             include_greeks: false,
             ..RiskRequest::default()
@@ -10389,13 +9848,11 @@ fn willow_tree_cb_engine_matches_lattice_and_preserves_moments() {
     // approximation to the old double-drift TF price.
     let mut spec = hand_spec();
     spec.conversion.window_start = spec.maturity_date;
-    let contract = resolve_contract(
-        spec.validate().expect("valid fixture"),
+    let contract = resolve_at(
+        spec,
         &ChinaExchangeCalendar::sse_2024().expect("calendar"),
         valuation,
-        None,
-    )
-    .expect("resolved fixture");
+    );
     let market = hand_market(10.0, 0.2);
     let request = DiagnosticsRequest {
         include_convergence: false,
@@ -10609,21 +10066,14 @@ fn accreting_lyon_convertible_put_floor_and_ad_sensitivities() {
 #[test]
 fn capital_structure_and_cds_arbitrage_hedge_neutralizes_risks() {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("valid fixture"),
+    let contract = resolve_at(
+        fixture_spec(),
         &ChinaExchangeCalendar::sse_2024().expect("calendar"),
         valuation,
-        None,
-    )
-    .expect("resolved fixture");
+    );
     let market = fixture_market(0.2);
     let request = CbPricingRequest {
-        model: CbModel::TfLattice(TfLatticeConfig {
-            steps_per_year: 24,
-            max_steps: 2_000,
-            include_convergence: false,
-            ..TfLatticeConfig::default()
-        }),
+        model: tf_lattice_model(24, 2_000, false),
         diagnostics: DiagnosticsRequest {
             include_convergence: false,
             ..DiagnosticsRequest::default()
@@ -15333,24 +14783,13 @@ fn cb_insider_short_swing_lockup_and_block_trade_clearing_evaluates_disgorgement
 fn cb_unified_contract_analytics_bridge_connects_resolved_contract_and_engine_report() {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("fixture spec"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved contract");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let market = fixture_market(0.20);
     let valuation_report = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -15489,13 +14928,7 @@ fn cb_targeted_merger_bidirectional_reset_and_earnout_clawback_evaluates_reset_a
 fn cb_three_line_duplex_state_machine_and_tranche_allocation_bridges_from_context() {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("fixture spec"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved contract");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let market = fixture_market(0.20);
     let ctx = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -15590,13 +15023,7 @@ fn cb_rating_downgrade_forced_liquidation_cascade_bridges_context_and_quantifies
  {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("fixture spec"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved contract");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let market = fixture_market(0.20);
     let ctx = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -15625,13 +15052,7 @@ fn cb_index_constituent_rebalance_flow_bridges_context_and_quantifies_addition_v
 {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("fixture spec"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved contract");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let market = fixture_market(0.20);
     let ctx = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -15826,13 +15247,7 @@ fn cb_share_buyback_cancellation_anti_dilution_detects_paradoxical_upward_conver
             > report.pre_cancellation_put_trigger_stock_price_yuan
     );
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("spec"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let mut market = fixture_market(0.25);
     market.spot = spec.current_stock_price_yuan;
     let ctx = ccb::CbAnalyticsContext {
@@ -15894,13 +15309,7 @@ fn cb_bank_cet1_capital_replenishment_and_dividend_walkdown_evaluates_car_uplift
     assert!((report.post_conversion_cet1_ratio - 0.104).abs() < 1e-12);
     assert!((report.major_shareholder_immediate_conversion_loss_per_100 - 30.0).abs() < 1e-12);
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let mut contract = resolve_contract(
-        fixture_spec().validate().expect("spec"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let mut contract = resolve_2024(fixture_spec(), &calendar);
     contract.state.conversion_price = spec.current_conversion_price_yuan;
     let mut market = fixture_market(0.25);
     market.spot = spec.current_stock_price_yuan;
@@ -15956,13 +15365,7 @@ fn cb_bank_cet1_capital_replenishment_and_dividend_walkdown_evaluates_car_uplift
 fn cb_additional_put_fundraising_change_arbitrage_bridges_context_and_evaluates_withdrawal_risk() {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("fixture spec"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved contract");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let market = fixture_market(0.20);
     let context = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -16004,18 +15407,14 @@ fn cb_additional_put_fundraising_change_arbitrage_bridges_context_and_evaluates_
             Err(ccb::CcbError::InvalidMarketData(_))
         ));
     }
-    for index in 0..4 {
-        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut values = [0.20, 2_000.0, 0.80, 100.0];
-            values[index] = invalid;
-            assert!(
-                ccb::CbAdditionalPutFundraisingChangeSpec::try_from_context(
-                    &context, values[0], values[1], values[2], values[3], 20,
-                )
-                .is_err()
-            );
-        }
-    }
+    assert_nonfinite_fields([0.20, 2_000.0, 0.80, 100.0], |_, values| {
+        assert!(
+            ccb::CbAdditionalPutFundraisingChangeSpec::try_from_context(
+                &context, values[0], values[1], values[2], values[3], 20,
+            )
+            .is_err()
+        )
+    });
     for days in [1, 90] {
         let boundary = ccb::CbAdditionalPutFundraisingChangeSpec::try_from_context(
             &context, 0.25, 2_000.0, 1.0, 100.0, days,
@@ -16052,13 +15451,7 @@ fn cb_bankruptcy_reorganization_debt_equity_waterfall_bridges_context_and_evalua
  {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("fixture spec"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved contract");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let market = fixture_market(0.20);
     let context = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -16099,16 +15492,12 @@ fn cb_bankruptcy_reorganization_debt_equity_waterfall_bridges_context_and_evalua
             &context, v[0], v[1], v[2], v[3], v[4], v[5], v[6],
         )
     };
-    for index in 0..fields.len() {
-        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut v = fields;
-            v[index] = invalid;
-            assert!(matches!(
-                from_fields(v),
-                Err(ccb::CcbError::InvalidMarketData(_))
-            ));
-        }
-    }
+    assert_nonfinite_fields(fields, |_, v| {
+        assert!(matches!(
+            from_fields(v),
+            Err(ccb::CcbError::InvalidMarketData(_))
+        ));
+    });
     for (index, invalid) in [
         (0, 0.0),
         (1, -0.01),
@@ -16194,13 +15583,7 @@ fn cb_intraday_t0_order_book_and_lead_lag_alpha_identifies_executable_microstruc
         );
     }
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        hand_spec().validate().expect("valid contract"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved contract");
+    let contract = resolve_2024(hand_spec(), &calendar);
     let market = hand_market(10.0, 0.20);
     let context = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -16265,13 +15648,7 @@ fn cb_intraday_t0_order_book_and_lead_lag_alpha_identifies_executable_microstruc
 fn cb_multi_cycle_non_call_recount_and_chaining_bridges_context_and_evaluates_protected_life() {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("fixture spec"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved contract");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let market = fixture_market(0.20);
     let context = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -16295,18 +15672,14 @@ fn cb_multi_cycle_non_call_recount_and_chaining_bridges_context_and_evaluates_pr
     assert!(report.effective_protected_life_years > 0.0);
     assert!(report.preserved_option_time_value_per_100 > 0.0);
 
-    for index in 0..3 {
-        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut v = [0.40, 0.55, 0.35];
-            v[index] = invalid;
-            assert!(
-                ccb::CbMultiCycleNonCallRecountSpec::try_from_context(
-                    &context, 30, v[0], v[1], v[2], 65,
-                )
-                .is_err()
-            );
-        }
-    }
+    assert_nonfinite_fields([0.40, 0.55, 0.35], |_, v| {
+        assert!(
+            ccb::CbMultiCycleNonCallRecountSpec::try_from_context(
+                &context, 30, v[0], v[1], v[2], 65,
+            )
+            .is_err()
+        )
+    });
     for (remaining, probability, completion, holding, duration) in [
         (251, 0.40, 0.55, 0.35, 65),
         (30, 0.05, 0.55, 0.35, 65),
@@ -16364,13 +15737,7 @@ fn cb_fixed_income_plus_cppi_convexity_budget_enforces_drawdown_floor_and_cb_cap
     assert!(report.worst_case_cb_sleeve_loss_pct >= spec.cb_sleeve_distance_to_bond_floor_pct);
 
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let mut contract = resolve_contract(
-        fixture_spec().validate().expect("fixture spec"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved contract");
+    let mut contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.20);
     for (maturity, price) in [(0.0, 1.0), (1.5, 110.0), (6.0, 1_000.0)] {
         *contract.event_grid.times.last_mut().expect("maturity time") = maturity;
@@ -16507,13 +15874,7 @@ fn cb_online_lottery_and_underwriter_standby_captures_matrix_odds_and_abort_rule
     assert_analytics_serde_contract(&spec);
     assert_analytics_serde_contract(&report);
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("fixture spec"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved contract");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.20);
     let from_context = |ctx: &ccb::CbAnalyticsContext<'_>| {
         ccb::CbOnlineLotteryAndUnderwriterStandbySpec::try_from_context(
@@ -16573,13 +15934,7 @@ fn cb_online_lottery_and_underwriter_standby_captures_matrix_odds_and_abort_rule
 fn cb_spc_bond_dispute_collective_claim_quantifies_intermediary_joint_liability_uplift() {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("fixture spec"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved contract");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let market = fixture_market(0.20);
     let context = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -16624,13 +15979,7 @@ fn cb_hkex_chapter28_cross_border_convertible_tracks_fx_basis_and_mandate_cash_e
     assert!(report.breaches_hkex_general_mandate_cap);
 
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let mut contract = resolve_contract(
-        fixture_spec().validate().expect("fixture"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved contract");
+    let mut contract = resolve_2024(fixture_spec(), &calendar);
     contract.spec.spec.face_per_unit = 1_000.0;
     contract.state.conversion_price = 50.0;
     let mut market = fixture_market(0.20);
@@ -16736,13 +16085,7 @@ fn cb_exchange_allotment_rounding_arbitrage_contrasts_sse_one_hand_amplification
 fn cb_cas37_fixed_for_fixed_and_fvtpl_volatility_bridges_context_and_quantifies_fvtpl_drag() {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("fixture spec"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved contract");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let market = fixture_market(0.20);
     let context = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -16770,13 +16113,7 @@ fn cb_cas37_fixed_for_fixed_and_fvtpl_volatility_bridges_context_and_quantifies_
 fn cb_crmw_synthetic_asset_swap_bridges_context_and_identifies_negative_basis_jump_to_par() {
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("fixture spec"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("resolved contract");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let market = fixture_market(0.20);
     let context = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -16821,13 +16158,7 @@ fn cb_cross_border_qfii_connect_arbitrage_captures_fx_swap_funding_and_tax_exemp
 #[test]
 fn cb_call_conversion_supply_flood_bridges_context_and_quantifies_dilution_and_discount_arb() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("fixture spec"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved contract");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.20);
     let context = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -17076,30 +16407,23 @@ fn cb_if_converted_diluted_eps_and_roe_threshold_evaluates_cas34_anti_dilution_a
         (0.0, 0.35),
         (0.5, 500.0),
     ];
-    for (index, (lower, upper)) in bounds.into_iter().enumerate() {
-        for valid in [lower, upper] {
-            let mut inputs = fields;
-            inputs[index] = valid;
+    assert_field_bounds_eps(
+        fields,
+        bounds,
+        1e-6,
+        |index, inputs| {
             assert!(
                 evaluate(&from_fields(inputs)).is_ok(),
                 "inclusive field {index}"
             );
-        }
-        for invalid in [
-            lower - 1e-6,
-            upper + 1e-6,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut inputs = fields;
-            inputs[index] = invalid;
-            assert!(
-                matches!(evaluate(&from_fields(inputs)), Err(ccb::CcbError::InvalidSpec(message))
-                if message == "invalid cb diluted eps and roe threshold spec")
-            );
-        }
-    }
+        },
+        |_, _, inputs| {
+            assert_invalid_spec_msg(
+                evaluate(&from_fields(inputs)),
+                "invalid cb diluted eps and roe threshold spec",
+            )
+        },
+    );
 
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
@@ -17268,30 +16592,23 @@ fn cb_put_declaration_revocation_and_residual_squeeze_identifies_mini_float_and_
         (60.0, 200.0),
         (0.0, 30.0),
     ];
-    for (index, (lower, upper)) in bounds.into_iter().enumerate() {
-        for valid in [lower, upper] {
-            let mut inputs = fields;
-            inputs[index] = valid;
+    assert_field_bounds_eps(
+        fields,
+        bounds,
+        1e-6,
+        |index, inputs| {
             assert!(
                 evaluate(&from_fields(inputs)).is_ok(),
                 "inclusive field {index}"
             );
-        }
-        for invalid in [
-            lower - 1e-6,
-            upper + 1e-6,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut inputs = fields;
-            inputs[index] = invalid;
-            assert!(
-                matches!(evaluate(&from_fields(inputs)), Err(ccb::CcbError::InvalidSpec(message))
-                if message == "invalid cb put declaration and residual squeeze spec")
-            );
-        }
-    }
+        },
+        |_, _, inputs| {
+            assert_invalid_spec_msg(
+                evaluate(&from_fields(inputs)),
+                "invalid cb put declaration and residual squeeze spec",
+            )
+        },
+    );
 }
 
 #[test]
@@ -17409,42 +16726,29 @@ fn cb_credit_enhancement_guarantee_and_pledge_uplift_bridges_context_and_compres
         (40.0, 105.0),
         (0.05, 6.0),
     ];
-    for (index, (lower, upper)) in bounds.into_iter().enumerate() {
-        for valid in [lower, upper] {
-            let mut inputs = fields;
-            inputs[index] = valid;
+    assert_field_bounds_eps(
+        fields,
+        bounds,
+        1e-6,
+        |index, mut inputs| {
             if index == 1 {
-                inputs[2] = inputs[2].min(valid);
+                inputs[2] = inputs[2].min(inputs[index]);
             }
             assert!(
                 evaluate(&from_fields(inputs)).is_ok(),
                 "inclusive field {index}"
             );
-        }
-        for invalid in [
-            lower - 1e-6,
-            upper + 1e-6,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut inputs = fields;
-            inputs[index] = invalid;
-            assert!(
-                matches!(evaluate(&from_fields(inputs)), Err(ccb::CcbError::InvalidSpec(message))
-                if message == "invalid cb credit enhancement guarantee valuation spec")
-            );
-        }
-    }
+        },
+        |_, _, inputs| {
+            assert_invalid_spec_msg(
+                evaluate(&from_fields(inputs)),
+                "invalid cb credit enhancement guarantee valuation spec",
+            )
+        },
+    );
 
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let mut contract = resolve_contract(
-        fixture_spec().validate().expect("fixture spec"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved contract");
+    let mut contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.20);
     let mut valuation_report =
         analytics_valuation_report(&contract, &market).expect("valuation report for floor bridge");
@@ -17612,30 +16916,23 @@ fn cb_index_futures_beta_hedged_cb_portfolio_basis_harvests_gamma_against_backwa
         (0.05, 1.0),
         (0.005, 0.50),
     ];
-    for (index, (lower, upper)) in bounds.into_iter().enumerate() {
-        for valid in [lower, upper] {
-            let mut inputs = fields;
-            inputs[index] = valid;
+    assert_field_bounds_eps(
+        fields,
+        bounds,
+        1e-6,
+        |index, inputs| {
             assert!(
                 evaluate(&from_fields(inputs)).is_ok(),
                 "inclusive field {index}"
             );
-        }
-        for invalid in [
-            lower - 1e-6,
-            upper + 1e-6,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut inputs = fields;
-            inputs[index] = invalid;
-            assert!(
-                matches!(evaluate(&from_fields(inputs)), Err(ccb::CcbError::InvalidSpec(message))
-                if message == "invalid cb index futures beta hedged portfolio spec")
-            );
-        }
-    }
+        },
+        |_, _, inputs| {
+            assert_invalid_spec_msg(
+                evaluate(&from_fields(inputs)),
+                "invalid cb index futures beta hedged portfolio spec",
+            )
+        },
+    );
 }
 
 #[test]
@@ -17727,13 +17024,7 @@ fn cb_corporate_tax_shield_and_capital_reserve_bridges_context_and_quantifies_sh
 
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("spec"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_at(fixture_spec(), &calendar, valuation);
     let market = fixture_market(0.25);
     let ctx = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -17821,22 +17112,18 @@ fn cb_corporate_tax_shield_and_capital_reserve_bridges_context_and_quantifies_sh
             }
         }
     }
-    for index in 0..fields.len() {
-        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut v = fields;
-            v[index] = invalid;
+    assert_nonfinite_fields(fields, |index, v| {
+        assert!(matches!(
+            evaluate(&from_fields(v)),
+            Err(ccb::CcbError::InvalidMarketData(_))
+        ));
+        if !matches!(index, 2 | 7) {
             assert!(matches!(
-                evaluate(&from_fields(v)),
+                from_context(&ctx, v),
                 Err(ccb::CcbError::InvalidMarketData(_))
             ));
-            if !matches!(index, 2 | 7) {
-                assert!(matches!(
-                    from_context(&ctx, v),
-                    Err(ccb::CcbError::InvalidMarketData(_))
-                ));
-            }
         }
-    }
+    });
     for (index, lower, upper) in [
         (1, 50.0, 100.0),
         (2, 80.0, 150.0),
@@ -18065,16 +17352,12 @@ fn cb_warrant_bond_vs_integrated_cb_comparison_contrasts_decoupling_uplift_and_s
             400.0
         );
     }
-    for index in 0..fields.len() {
-        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut v = fields;
-            v[index] = invalid;
-            assert!(matches!(
-                evaluate(&from_fields(v)),
-                Err(ccb::CcbError::InvalidMarketData(_))
-            ));
-        }
-    }
+    assert_nonfinite_fields(fields, |_, v| {
+        assert!(matches!(
+            evaluate(&from_fields(v)),
+            Err(ccb::CcbError::InvalidMarketData(_))
+        ));
+    });
     for (index, lower, upper) in [
         (1, 50.0, 130.0),
         (2, 0.0, 200.0),
@@ -18214,39 +17497,26 @@ fn cb_margin_financing_collateral_and_sec_lending_recall_bridges_context_and_fla
         (0.5, 500.0),
         (0.0, 500.0),
     ];
-    for (index, (lower, upper)) in bounds.into_iter().enumerate() {
-        for valid in [lower, upper] {
-            let mut inputs = fields;
-            inputs[index] = valid;
+    assert_field_bounds_eps(
+        fields,
+        bounds,
+        1e-6,
+        |index, inputs| {
             assert!(
                 evaluate(&from_fields(inputs)).is_ok(),
                 "inclusive field {index}"
             );
-        }
-        for invalid in [
-            lower - 1e-6,
-            upper + 1e-6,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut inputs = fields;
-            inputs[index] = invalid;
-            assert!(
-                matches!(evaluate(&from_fields(inputs)), Err(ccb::CcbError::InvalidSpec(message))
-                if message == "invalid cb margin financing and sec lending recall spec")
-            );
-        }
-    }
+        },
+        |_, _, inputs| {
+            assert_invalid_spec_msg(
+                evaluate(&from_fields(inputs)),
+                "invalid cb margin financing and sec lending recall spec",
+            )
+        },
+    );
 
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("fixture spec"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved contract");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let mut market = fixture_market(0.20);
     market.spot = 30.0;
     let from_context = |ctx: &ccb::CbAnalyticsContext<'_>| {
@@ -18420,30 +17690,23 @@ fn cb_coupon_forfeiture_and_ex_interest_conversion_timing_detects_call_preemptio
         (0.05, 1.50),
         (0.0, 0.25),
     ];
-    for (index, (lower, upper)) in bounds.into_iter().enumerate() {
-        for valid in [lower, upper] {
-            let mut inputs = fields;
-            inputs[index] = valid;
+    assert_field_bounds_eps(
+        fields,
+        bounds,
+        1e-6,
+        |index, inputs| {
             assert!(
                 evaluate(&from_fields(inputs)).is_ok(),
                 "inclusive field {index}"
             );
-        }
-        for invalid in [
-            lower - 1e-6,
-            upper + 1e-6,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut inputs = fields;
-            inputs[index] = invalid;
-            assert!(
-                matches!(evaluate(&from_fields(inputs)), Err(ccb::CcbError::InvalidSpec(message))
-                if message == "invalid cb coupon forfeiture conversion timing spec")
-            );
-        }
-    }
+        },
+        |_, _, inputs| {
+            assert_invalid_spec_msg(
+                evaluate(&from_fields(inputs)),
+                "invalid cb coupon forfeiture conversion timing spec",
+            )
+        },
+    );
     for days in [1, 242] {
         assert!(
             evaluate(&Spec {
@@ -18612,39 +17875,26 @@ fn cb_dual_instrument_cb_vs_eb_capital_structure_arbitrage_bridges_context_and_i
         (10.0, 500_000.0),
         (0.0, 300.0),
     ];
-    for (index, (lower, upper)) in bounds.into_iter().enumerate() {
-        for valid in [lower, upper] {
-            let mut inputs = fields;
-            inputs[index] = valid;
+    assert_field_bounds_eps(
+        fields,
+        bounds,
+        1e-6,
+        |index, inputs| {
             assert!(
                 evaluate(&from_fields(inputs)).is_ok(),
                 "inclusive field {index}"
             );
-        }
-        for invalid in [
-            lower - 1e-6,
-            upper + 1e-6,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut inputs = fields;
-            inputs[index] = invalid;
-            assert!(
-                matches!(evaluate(&from_fields(inputs)), Err(ccb::CcbError::InvalidSpec(message))
-                if message == "invalid cb dual instrument cb vs eb arbitrage spec")
-            );
-        }
-    }
+        },
+        |_, _, inputs| {
+            assert_invalid_spec_msg(
+                evaluate(&from_fields(inputs)),
+                "invalid cb dual instrument cb vs eb arbitrage spec",
+            )
+        },
+    );
 
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let mut contract = resolve_contract(
-        fixture_spec().validate().expect("fixture"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved contract");
+    let mut contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.20);
     let mut valuation_report =
         analytics_valuation_report(&contract, &market).expect("valuation report");
@@ -18896,33 +18146,23 @@ fn cb_issuance_audit_validity_cliff_and_pipeline_decay_models_6plus1_suspension_
         -report.expected_ambush_carry_cost_pct_of_stock
     );
     assert!(!no_gain.is_high_conviction_pre_launch_ambush_window);
-    for (index, (lower, upper)) in [(0.5, 500.0), (0.1, 500.0), (0.0, 0.25), (0.0, 0.25)]
-        .into_iter()
-        .enumerate()
-    {
-        for valid in [lower, upper] {
-            let mut inputs = fields;
-            inputs[index] = valid;
+    assert_field_bounds_eps(
+        fields,
+        [(0.5, 500.0), (0.1, 500.0), (0.0, 0.25), (0.0, 0.25)],
+        1e-6,
+        |index, inputs| {
             assert!(
                 evaluate(&from_fields(inputs, days)).is_ok(),
                 "inclusive field {index}"
             );
-        }
-        for invalid in [
-            lower - 1e-6,
-            upper + 1e-6,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut inputs = fields;
-            inputs[index] = invalid;
-            assert!(
-                matches!(evaluate(&from_fields(inputs, days)), Err(ccb::CcbError::InvalidSpec(message))
-                if message == "invalid cb issuance audit validity pipeline spec")
-            );
-        }
-    }
+        },
+        |_, _, inputs| {
+            assert_invalid_spec_msg(
+                evaluate(&from_fields(inputs, days)),
+                "invalid cb issuance audit validity pipeline spec",
+            )
+        },
+    );
     for (index, (lower, upper)) in [(1, 365), (1, 365), (5, 120)].into_iter().enumerate() {
         for valid in [lower, upper] {
             let mut inputs = days;
@@ -19101,13 +18341,7 @@ fn cb_ex_coupon_tax_shield_and_clean_price_gap_quantifies_retail_tax_avoidance_a
     }
 
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let mut contract = resolve_contract(
-        fixture_spec().validate().expect("fixture"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("resolved contract");
+    let mut contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.20);
     let mut valuation_report =
         analytics_valuation_report(&contract, &market).expect("valuation report");
@@ -19580,13 +18814,7 @@ fn cb_equity_incentive_unlock_and_anti_dilution_bridges_context_and_quantifies_t
 
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
     let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
-    let mut contract = resolve_contract(
-        fixture_spec().validate().expect("spec"),
-        &calendar,
-        valuation,
-        None,
-    )
-    .expect("contract");
+    let mut contract = resolve_at(fixture_spec(), &calendar, valuation);
     contract.state.conversion_price = 9.0;
     let mut market = fixture_market(0.25);
     market.spot = 12.0;
@@ -20130,13 +19358,7 @@ fn cb_article44_cross_instrument_disgorgement_captures_lowest_buy_pairing_and_co
     }
 
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let mut contract = resolve_contract(
-        fixture_spec().validate().expect("fixture"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let mut contract = resolve_2024(fixture_spec(), &calendar);
     contract.state.conversion_price = 9.0;
     let mut market = fixture_market(0.20);
     market.spot = 14.0;
@@ -20471,7 +19693,6 @@ fn cb_subscription_to_listing_gap_and_break_par_quantifies_lockup_vol_and_break_
         CbSubscriptionToListingGapAndBreakParSpec as Spec,
         evaluate_cb_subscription_to_listing_gap_and_break_par as evaluate,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let from_fields = |v: [f64; 8]| Spec {
         subscription_day_stock_price_yuan: v[0],
         initial_conversion_price_yuan: v[1],
@@ -20486,8 +19707,8 @@ fn cb_subscription_to_listing_gap_and_break_par_quantifies_lockup_vol_and_break_
     let fields = [10.5, 10.0, 0.05, 0.30, 0.18, 0.35, 0.01, 90.0];
     let spec = from_fields(fields);
     let report = evaluate(&spec).expect("strong subscription");
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     for (actual, expected) in [
         (report.subscription_day_parity_per_100, 105.0),
         (
@@ -20641,13 +19862,7 @@ fn cb_subscription_to_listing_gap_and_break_par_quantifies_lockup_vol_and_break_
     );
 
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let mut contract = resolve_contract(
-        fixture_spec().validate().expect("fixture"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let mut contract = resolve_2024(fixture_spec(), &calendar);
     contract.state.conversion_price = 9.0;
     let mut market = fixture_market(0.30);
     market.spot = 10.5;
@@ -20687,17 +19902,17 @@ fn cb_subscription_to_listing_gap_and_break_par_quantifies_lockup_vol_and_break_
     let pledge = pledge_from_context(&ctx).expect("pledge context");
     assert_eq!(pledge.current_stock_price_yuan, 10.5);
     assert_eq!(pledge.current_conversion_price_yuan, 9.0);
-    assert_copy_serde(
+    assert_copy_serde_ref(
         &ccb::evaluate_cb_controlling_shareholder_pledge_and_reset_game(&pledge).expect("pledge"),
     );
     let escrow = escrow_from_context(&ctx).expect("escrow context");
-    assert_copy_serde(
+    assert_copy_serde_ref(
         &ccb::evaluate_cb_raised_fund_escrow_burn_rate_and_solvency(&escrow).expect("escrow"),
     );
     let alpha = alpha_from_context(&ctx).expect("alpha context");
     assert_eq!(alpha.cb_dirty_price_per_100, 115.0);
     assert_eq!(alpha.parity_per_100, bridge.parity_per_100);
-    assert_copy_serde(
+    assert_copy_serde_ref(
         &ccb::evaluate_cb_cross_sectional_orthogonal_valuation_alpha(&alpha).expect("alpha"),
     );
     let mut engine_report =
@@ -21027,7 +20242,6 @@ fn cb_double_low_three_low_rotational_rebalance_attributes_convexity_and_hystere
         CbDoubleLowThreeLowRotationalRebalanceSpec as Spec,
         evaluate_cb_double_low_three_low_rotational_rebalance as evaluate,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let from_fields = |v: [f64; 16]| Spec {
         cb_dirty_price_per_100: v[0],
         parity_per_100: v[1],
@@ -21052,8 +20266,8 @@ fn cb_double_low_three_low_rotational_rebalance_attributes_convexity_and_hystere
     ];
     let spec = from_fields(fields);
     let report = evaluate(&spec).expect("low-score rotation");
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     assert_eq!(report.rotational_rebalance_action, 1);
     assert!(report.net_expected_rotational_annual_return > 0.0);
     for (actual, expected) in [
@@ -21163,24 +20377,11 @@ fn cb_double_low_three_low_rotational_rebalance_attributes_convexity_and_hystere
         (0.0, 24.0),
         (0.0, 200.0),
     ];
-    for (i, (lower, upper)) in bounds.into_iter().enumerate() {
-        for bad in [
-            lower - 1e-6,
-            upper + 1e-6,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(ccb::CcbError::InvalidMarketData(message)) if message == "CB double-low/three-low rotational rebalance input is invalid"),
-                "invalid field {i}"
-            );
-        }
-        for edge in [lower, upper] {
-            let mut v = fields;
-            v[i] = edge;
+    assert_field_bounds_eps(
+        fields,
+        bounds,
+        1e-6,
+        |i, mut v| {
             if i == 7 {
                 v[8] = 250.0;
             }
@@ -21188,8 +20389,14 @@ fn cb_double_low_three_low_rotational_rebalance_attributes_convexity_and_hystere
                 v[7] = 90.0;
             }
             assert!(evaluate(&from_fields(v)).is_ok(), "inclusive field {i}");
-        }
-    }
+        },
+        |i, _, v| {
+            assert!(
+                matches!(evaluate(&from_fields(v)), Err(ccb::CcbError::InvalidMarketData(message)) if message == "CB double-low/three-low rotational rebalance input is invalid"),
+                "invalid field {i}"
+            );
+        },
+    );
     assert!(
         evaluate(&Spec {
             exit_three_low_threshold: spec.entry_three_low_threshold,
@@ -21199,13 +20406,7 @@ fn cb_double_low_three_low_rotational_rebalance_attributes_convexity_and_hystere
     );
 
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let contract = resolve_contract(
-        fixture_spec().validate().expect("fixture"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let contract = resolve_2024(fixture_spec(), &calendar);
     let market = fixture_market(0.30);
     let ctx = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -21255,17 +20456,17 @@ fn cb_double_low_three_low_rotational_rebalance_attributes_convexity_and_hystere
     let put = put_from_context(&ctx).expect("put context");
     assert_eq!(put.post_put_fundamental_cb_value_per_100, 104.0);
     assert_eq!(put.declaration_window_cb_volatility, 0.30);
-    assert_copy_serde(
+    assert_copy_serde_ref(
         &ccb::evaluate_cb_put_declaration_revocation_and_residual_squeeze(&put)
             .expect("put report"),
     );
-    assert_copy_serde(
+    assert_copy_serde_ref(
         &ccb::evaluate_cb_if_converted_diluted_eps_and_roe_threshold(
             &eps_from_context(&ctx).expect("EPS context"),
         )
         .expect("EPS report"),
     );
-    assert_copy_serde(
+    assert_copy_serde_ref(
         &ccb::evaluate_cb_intraday_t0_order_book_and_lead_lag_alpha(
             &intraday_from_context(&ctx).expect("intraday context"),
         )
@@ -21420,7 +20621,6 @@ fn cb_szse_sse_block_trade_and_overnight_vwap_arb_enforces_exchange_lot_floor_an
         CbSzseSseBlockTradeAndOvernightVwapArbSpec as Spec,
         evaluate_cb_szse_sse_block_trade_and_overnight_vwap_arb as evaluate,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let from_fields = |v: [f64; 9]| Spec {
         block_trade_lots: 1_500,
         previous_close_dirty_price_per_100: v[0],
@@ -21436,8 +20636,8 @@ fn cb_szse_sse_block_trade_and_overnight_vwap_arb_enforces_exchange_lot_floor_an
     let fields = [120.0, 120.0, 0.025, 0.85, 0.02, 2.0, 50.0, 50.0, 5.0];
     let spec = from_fields(fields);
     let report = evaluate(&spec).expect("hedged block");
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     assert!(report.meets_exchange_minimum_block_size);
     assert!(report.is_within_daily_twenty_pct_price_bounds);
     assert!(report.is_executable_profitable_block_arb);
@@ -21550,39 +20750,28 @@ fn cb_szse_sse_block_trade_and_overnight_vwap_arb_enforces_exchange_lot_floor_an
         more_liquid.next_day_twap_market_impact_cost_yuan,
         report.next_day_twap_market_impact_cost_yuan / 2.0
     );
-    for (i, (lower, upper)) in [
-        (50.0, 500.0),
-        (50.0, 500.0),
-        (0.0, 0.25),
-        (0.0, 1.0),
-        (0.001, 0.20),
-        (0.0, 4.0),
-        (1.0, 50_000.0),
-        (0.0, 500.0),
-        (0.0, 100.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for edge in [lower, upper] {
-            let mut v = fields;
-            v[i] = edge;
-            assert!(evaluate(&from_fields(v)).is_ok());
-        }
-        for bad in [
-            lower - 1e-6,
-            upper + 1e-6,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)),Err(ccb::CcbError::InvalidMarketData(message)) if message == "CB SSE/SZSE block trade and overnight VWAP arb input is invalid")
-            );
-        }
-    }
+    assert_field_bounds_eps(
+        fields,
+        [
+            (50.0, 500.0),
+            (50.0, 500.0),
+            (0.0, 0.25),
+            (0.0, 1.0),
+            (0.001, 0.20),
+            (0.0, 4.0),
+            (1.0, 50_000.0),
+            (0.0, 500.0),
+            (0.0, 100.0),
+        ],
+        1e-6,
+        |_, v| assert!(evaluate(&from_fields(v)).is_ok()),
+        |_, _, v| {
+            assert_invalid_market_data_msg(
+                evaluate(&from_fields(v)),
+                "CB SSE/SZSE block trade and overnight VWAP arb input is invalid",
+            )
+        },
+    );
     for lots in [0, 99, 5_000_001, usize::MAX] {
         assert!(
             evaluate(&Spec {
@@ -21611,7 +20800,6 @@ fn cb_stock_par_delisting_countdown_and_conversion_exit_identifies_escape_death_
         CbStockParDelistingCountdownAndConversionExitSpec as Spec,
         evaluate_cb_stock_par_delisting_countdown_and_conversion_exit as evaluate,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let from_fields = |v: [f64; 7]| Spec {
         current_stock_price_yuan: v[0],
         current_cb_dirty_price_per_100: v[1],
@@ -21625,8 +20813,8 @@ fn cb_stock_par_delisting_countdown_and_conversion_exit_identifies_escape_death_
     let fields = [0.58, 65.0, 1.20, 0.10, 0.50, 0.05, 32.0];
     let spec = from_fields(fields);
     let report = evaluate(&spec).expect("locked countdown");
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     assert_eq!(report.remaining_trading_days_to_day20, 4);
     assert!((report.limit_up_escape_floor_stock_price_yuan - 1.0 / 1.4641).abs() < 1e-14);
     assert!((report.max_reachable_stock_price_by_day20_yuan - 0.849178).abs() < 1e-14);
@@ -21718,38 +20906,26 @@ fn cb_stock_par_delisting_countdown_and_conversion_exit_identifies_escape_death_
         .expect("par reset floor")
         .is_agm_downward_reset_blocked_by_time_or_par
     );
-    for (i, (lower, upper)) in [
-        (0.05, 2.0),
-        (10.0, 200.0),
-        (1.0, 500.0),
-        (0.05, 0.20),
-        (0.05, 2.0),
-        (0.0, 0.30),
-        (0.0, 100.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for value in [lower, upper] {
-            let mut v = fields;
-            v[i] = value;
-            assert!(evaluate(&from_fields(v)).is_ok(), "inclusive field {i}");
-        }
-        for value in [
-            lower - 1e-6,
-            upper + 1e-6,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = value;
+    assert_field_bounds_eps(
+        fields,
+        [
+            (0.05, 2.0),
+            (10.0, 200.0),
+            (1.0, 500.0),
+            (0.05, 0.20),
+            (0.05, 2.0),
+            (0.0, 0.30),
+            (0.0, 100.0),
+        ],
+        1e-6,
+        |i, v| assert!(evaluate(&from_fields(v)).is_ok(), "inclusive field {i}"),
+        |i, _, v| {
             assert!(
                 matches!(evaluate(&from_fields(v)), Err(ccb::CcbError::InvalidMarketData(message)) if message == "CB stock par delisting countdown input is invalid"),
                 "invalid field {i}"
             );
-        }
-    }
+        },
+    );
     for days in [0, 21, usize::MAX] {
         assert!(
             matches!(evaluate(&Spec { consecutive_sub_one_yuan_days: days, ..spec }), Err(ccb::CcbError::InvalidMarketData(message)) if message == "CB stock par delisting countdown input is invalid")
@@ -21757,13 +20933,7 @@ fn cb_stock_par_delisting_countdown_and_conversion_exit_identifies_escape_death_
     }
 
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let mut contract = resolve_contract(
-        fixture_spec().validate().expect("fixture"),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect("contract");
+    let mut contract = resolve_2024(fixture_spec(), &calendar);
     let mut market = fixture_market(0.50);
     let mut engine_report =
         analytics_valuation_report(&contract, &market).expect("valuation report");
@@ -21810,17 +20980,17 @@ fn cb_stock_par_delisting_countdown_and_conversion_exit_identifies_escape_death_
         ),
         (1.20, 0.05, 0.12, 0.02, 0.03, 0.25, 0.10)
     );
-    assert_copy_serde(
+    assert_copy_serde_ref(
         &ccb::evaluate_cb_index_futures_beta_hedged_cb_portfolio_basis(&hedge)
             .expect("hedge report"),
     );
-    assert_copy_serde(
+    assert_copy_serde_ref(
         &ccb::evaluate_cb_credit_enhancement_guarantee_and_pledge_uplift(
             &guarantee_from_context(&ctx).expect("guarantee context"),
         )
         .expect("guarantee report"),
     );
-    assert_copy_serde(
+    assert_copy_serde_ref(
         &ccb::evaluate_cb_fixed_income_plus_cppi_convexity_budget(
             &cppi_from_context(&ctx).expect("CPPI context"),
         )
@@ -22036,7 +21206,6 @@ fn cb_institutional_crowding_and_redemption_stampede_quantifies_fire_sale_oversh
         CbInstitutionalCrowdingAndRedemptionStampedeSpec as Spec,
         evaluate_cb_institutional_crowding_and_redemption_stampede as evaluate,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let from_fields = |v: [f64; 10]| Spec {
         outstanding_cb_par_million_yuan: v[0],
         pre_shock_cb_dirty_price_per_100: v[1],
@@ -22055,8 +21224,8 @@ fn cb_institutional_crowding_and_redemption_stampede_quantifies_fire_sale_oversh
     ];
     let spec = from_fields(fields);
     let report = evaluate(&spec).expect("redemption stampede");
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     let discount = 0.12625 * 3.6_f64.sqrt();
     let trough = 120.0 * (1.0 - discount);
     for (actual, expected) in [
@@ -22197,41 +21366,29 @@ fn cb_institutional_crowding_and_redemption_stampede_quantifies_fire_sale_oversh
         scaled.trough_dislocated_cb_price_per_100,
         report.trough_dislocated_cb_price_per_100
     );
-    for (i, (lower, upper)) in [
-        (30.0, 50_000.0),
-        (60.0, 300.0),
-        (60.0, 300.0),
-        (0.05, 0.95),
-        (0.01, 1.0),
-        (0.0, 0.80),
-        (1.0, 10_000.0),
-        (0.0, 0.85),
-        (0.01, 0.50),
-        (0.0, 1.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for value in [lower, upper] {
-            let mut v = fields;
-            v[i] = value;
-            assert!(evaluate(&from_fields(v)).is_ok(), "inclusive field {i}");
-        }
-        for value in [
-            lower - 1e-6,
-            upper + 1e-6,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = value;
+    assert_field_bounds_eps(
+        fields,
+        [
+            (30.0, 50_000.0),
+            (60.0, 300.0),
+            (60.0, 300.0),
+            (0.05, 0.95),
+            (0.01, 1.0),
+            (0.0, 0.80),
+            (1.0, 10_000.0),
+            (0.0, 0.85),
+            (0.01, 0.50),
+            (0.0, 1.0),
+        ],
+        1e-6,
+        |i, v| assert!(evaluate(&from_fields(v)).is_ok(), "inclusive field {i}"),
+        |i, _, v| {
             assert!(
                 matches!(evaluate(&from_fields(v)), Err(ccb::CcbError::InvalidMarketData(message)) if message == "CB institutional crowding and redemption stampede input is invalid"),
                 "invalid field {i}"
             );
-        }
-    }
+        },
+    );
     for days in [0, 31, usize::MAX] {
         assert!(
             evaluate(&Spec {
@@ -22260,7 +21417,6 @@ fn cb_bondholder_meeting_voting_game_evaluates_insider_exclusion_and_sweetener_p
         evaluate_cb_bondholder_meeting_voting_game as evaluate,
         evaluate_cb_coupon_forfeiture_and_ex_interest_conversion_timing as coupon_value,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let from_fields = |v: [f64; 10]| Spec {
         total_outstanding_par_million_yuan: v[0],
         affiliated_insider_holding_ratio: v[1],
@@ -22278,8 +21434,8 @@ fn cb_bondholder_meeting_voting_game_evaluates_insider_exclusion_and_sweetener_p
     ];
     let spec = from_fields(fields);
     let report = evaluate(&spec).expect("non-affiliated voting game");
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     assert_eq!([report; 2], [report, evaluate(&spec).expect("replay")]);
     for (actual, expected) in [
         (report.eligible_non_affiliated_par_million_yuan, 750.0),
@@ -22445,16 +21601,9 @@ fn cb_bondholder_meeting_voting_game_evaluates_insider_exclusion_and_sweetener_p
         .is_err()
     );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
-    let mut contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(terms);
     let mut market = fixture_market(0.20);
     let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 220.0;
@@ -22490,7 +21639,7 @@ fn cb_bondholder_meeting_voting_game_evaluates_insider_exclusion_and_sweetener_p
         }
     );
     let coupon_report = coupon_value(&coupon).unwrap();
-    assert_copy_serde(&coupon_report);
+    assert_copy_serde_ref(&coupon_report);
     assert_eq!(
         [coupon_report; 2],
         [coupon_report, coupon_value(&coupon).unwrap()]
@@ -22546,7 +21695,7 @@ fn cb_bondholder_meeting_voting_game_evaluates_insider_exclusion_and_sweetener_p
         },
     )
     .unwrap();
-    assert_copy_serde(&margin);
+    assert_copy_serde_ref(&margin);
     assert_eq!([margin; 2], [margin, margin]);
     assert!(
         [
@@ -22593,7 +21742,6 @@ fn cb_refinancing_sec_lending_and_synthetic_short_evaluates_t1_haircut_and_optio
         CbRefinancingSecLendingAndSyntheticShortSpec as Spec,
         evaluate_cb_refinancing_sec_lending_and_synthetic_short as evaluate,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let from_fields = |v: [f64; 8]| Spec {
         hedge_notional_million_yuan: v[0],
         holding_horizon_trading_days: 121,
@@ -22620,8 +21768,8 @@ fn cb_refinancing_sec_lending_and_synthetic_short_evaluates_t1_haircut_and_optio
     let fields = [100.0, 0.03, 0.02, 20.0, 0.12, 0.25, 0.04, 0.01];
     let spec = from_fields(fields);
     let report = evaluate(&spec).unwrap();
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     assert_eq!([report; 2], [report, evaluate(&spec).unwrap()]);
     for (actual, expected) in outputs(&report)
         .into_iter()
@@ -22763,44 +21911,34 @@ fn cb_refinancing_sec_lending_and_synthetic_short_evaluates_t1_haircut_and_optio
         -no_gamma.synthetic_option_short_total_cost_million_yuan
     );
     assert!(no_gamma.recommends_synthetic_option_short_substitution);
-    for (i, (lower, upper)) in [
-        (1.0, 10_000.0),
-        (0.005, 0.25),
-        (0.0, 0.15),
-        (0.0, 200.0),
-        (0.0, 0.60),
-        (0.0, 0.80),
-        (0.0, 0.35),
-        (0.0, 0.15),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for value in [lower, upper] {
-            let mut v = fields;
-            v[i] = value;
+    assert_field_bounds_eps(
+        fields,
+        [
+            (1.0, 10_000.0),
+            (0.005, 0.25),
+            (0.0, 0.15),
+            (0.0, 200.0),
+            (0.0, 0.60),
+            (0.0, 0.80),
+            (0.0, 0.35),
+            (0.0, 0.15),
+        ],
+        1e-6,
+        |_, v| {
             assert!(
                 outputs(&evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for value in [
-            lower - 1e-6,
-            upper + 1e-6,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = value;
+        },
+        |i, _, v| {
             assert!(
                 matches!(evaluate(&from_fields(v)), Err(ccb::CcbError::InvalidSpec(message))
                 if message == "invalid cb refinancing sec lending and synthetic short spec"),
                 "invalid field {i}"
             );
-        }
-    }
+        },
+    );
     for days in [0, 243, usize::MAX] {
         assert!(
             matches!(evaluate(&Spec { holding_horizon_trading_days: days, ..spec }), Err(ccb::CcbError::InvalidSpec(message))
@@ -22826,7 +21964,6 @@ fn cb_day15_board_call_binary_game_evaluates_breakeven_call_probability_and_pre_
         evaluate_cb_dual_instrument_cb_vs_eb_capital_structure_arbitrage as pair_value,
         evaluate_cb_issuance_audit_validity_cliff_and_pipeline_decay as audit_value,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let from_fields = |v: [f64; 8]| Spec {
         current_cb_dirty_price_per_100: v[0],
         current_parity_per_100: v[1],
@@ -22851,8 +21988,8 @@ fn cb_day15_board_call_binary_game_evaluates_breakeven_call_probability_and_pre_
     let fields = [180.0, 150.0, 103.0, 0.10, 0.04, 6.0, 2.0, 10.0];
     let spec = from_fields(fields);
     let report = evaluate(&spec).unwrap();
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     assert_eq!([report; 2], [report, evaluate(&spec).unwrap()]);
     for (actual, expected) in
         outputs(&report)
@@ -22926,32 +22063,25 @@ fn cb_day15_board_call_binary_game_evaluates_breakeven_call_probability_and_pre_
         (0.0, 5.0),
         (0.5, 100.0),
     ];
-    for (i, (lower, upper)) in bounds.into_iter().enumerate() {
-        for value in [lower, upper] {
-            let mut v = fields;
-            v[i] = value;
+    assert_field_bounds_eps(
+        fields,
+        bounds,
+        1e-6,
+        |_, v| {
             assert!(
                 outputs(&evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for value in [
-            lower - 1e-6,
-            upper + 1e-6,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = value;
+        },
+        |i, _, v| {
             assert!(
                 matches!(evaluate(&from_fields(v)), Err(ccb::CcbError::InvalidSpec(message))
                 if message == "invalid cb day15 board call binary game spec"),
                 "invalid field {i}"
             );
-        }
-    }
+        },
+    );
     for mask in 0..256 {
         let v = std::array::from_fn(|i| {
             if mask & (1 << i) == 0 {
@@ -22966,18 +22096,11 @@ fn cb_day15_board_call_binary_game_evaluates_breakeven_call_probability_and_pre_
         assert!((0.0..=1.0).contains(&corner.breakeven_call_exercise_probability));
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
     terms.issuer_calls[0].price = 206.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let mut market = fixture_market(0.20);
     market.spot = 15.0;
     let mut engine = analytics_valuation_report(&contract, &market).unwrap();
@@ -23121,7 +22244,7 @@ fn cb_day15_board_call_binary_game_evaluates_breakeven_call_probability_and_pre_
         },
     ] {
         let r = audit_value(&a).unwrap();
-        assert_copy_serde(&r);
+        assert_copy_serde_ref(&r);
         assert_eq!([r; 2], [r, audit_value(&a).unwrap()]);
         assert!(
             [
@@ -23161,7 +22284,7 @@ fn cb_day15_board_call_binary_game_evaluates_breakeven_call_probability_and_pre_
         },
     ] {
         let r = pair_value(&p).unwrap();
-        assert_copy_serde(&r);
+        assert_copy_serde_ref(&r);
         assert_eq!([r; 2], [r, pair_value(&p).unwrap()]);
         assert!(
             [
@@ -23187,7 +22310,6 @@ fn cb_triple_kill_nonlinear_stress_evaluates_delta_gamma_bond_floor_erosion_and_
         CbTripleKillNonlinearStressReport as Report, CbTripleKillNonlinearStressSpec as Spec,
         evaluate_cb_triple_kill_nonlinear_stress as evaluate,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let from_fields = |v: [f64; 10]| Spec {
         initial_cb_dirty_price_per_100: v[0],
         initial_parity_per_100: v[1],
@@ -23217,8 +22339,8 @@ fn cb_triple_kill_nonlinear_stress_evaluates_delta_gamma_bond_floor_erosion_and_
     ];
     let spec = from_fields(fields);
     let report = evaluate(&spec).unwrap();
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     assert_eq!([report; 2], [report, evaluate(&spec).unwrap()]);
     let floor = 95.0 * (-0.06_f64).exp();
     let stressed = 140.0 - 11.52 - 0.40 * (95.0 - floor) - 8.0;
@@ -23336,10 +22458,11 @@ fn cb_triple_kill_nonlinear_stress_evaluates_delta_gamma_bond_floor_erosion_and_
         (-200.0, 500.0),
         (-30.0, 30.0),
     ];
-    for (i, (lower, upper)) in bounds.into_iter().enumerate() {
-        for value in [lower, upper] {
-            let mut v = fields;
-            v[i] = value;
+    assert_field_bounds_eps(
+        fields,
+        bounds,
+        1e-6,
+        |i, mut v| {
             if i == 0 {
                 v[2] = 50.0;
             }
@@ -23348,23 +22471,15 @@ fn cb_triple_kill_nonlinear_stress_evaluates_delta_gamma_bond_floor_erosion_and_
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for value in [
-            lower - 1e-6,
-            upper + 1e-6,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = value;
+        },
+        |i, _, v| {
             assert!(
                 matches!(evaluate(&from_fields(v)), Err(ccb::CcbError::InvalidSpec(message))
                 if message == "invalid cb triple kill nonlinear stress spec"),
                 "invalid field {i}"
             );
-        }
-    }
+        },
+    );
     for mask in 0..1024 {
         let v = std::array::from_fn(|i| {
             if mask & (1 << i) == 0 {
@@ -23389,12 +22504,11 @@ fn cb_conversion_equity_index_free_float_jump_evaluates_csi_step_factor_and_pass
     use ccb::{
         CbConversionEquityIndexFreeFloatJumpReport as Report,
         CbConversionEquityIndexFreeFloatJumpSpec as Spec,
-        CbInterbankVsExchangeRepoSpreadSpec as Repo, CcbError,
+        CbInterbankVsExchangeRepoSpreadSpec as Repo,
         evaluate_cb_conversion_equity_index_free_float_jump as evaluate,
         evaluate_cb_interbank_vs_exchange_repo_spread as repo_value,
         evaluate_cb_unified_contract_analytics_bridge as bridge_value,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let from_fields = |v: [f64; 9]| Spec {
         pre_conversion_total_shares_million: v[0],
         pre_conversion_free_float_shares_million: v[1],
@@ -23432,8 +22546,8 @@ fn cb_conversion_equity_index_free_float_jump_evaluates_csi_step_factor_and_pass
     ];
     let spec = from_fields(fields);
     let report = evaluate(&spec).unwrap();
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     assert_eq!(report, evaluate(&spec).unwrap());
     for (actual, expected) in outputs(&report).into_iter().zip([
         50.0,
@@ -23555,24 +22669,10 @@ fn cb_conversion_equity_index_free_float_jump_evaluates_csi_step_factor_and_pass
         (10_000.0, 100_000_000.0),
         (1.0, 50_000.0),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidSpec(message))
-                if message == "invalid cb conversion equity index free float jump spec")
-            );
-        }
-        for endpoint in [low, high] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |i, mut v| {
             if i == 0 {
                 v[1] = 5.0;
             }
@@ -23584,8 +22684,14 @@ fn cb_conversion_equity_index_free_float_jump_evaluates_csi_step_factor_and_pass
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-    }
+        },
+        |_, _, v| {
+            assert_invalid_spec_msg(
+                evaluate(&from_fields(v)),
+                "invalid cb conversion equity index free float jump spec",
+            )
+        },
+    );
     assert!(
         evaluate(&Spec {
             pre_conversion_free_float_shares_million: 1000.01,
@@ -23594,17 +22700,10 @@ fn cb_conversion_equity_index_free_float_jump_evaluates_csi_step_factor_and_pass
         .is_err()
     );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let mut market = fixture_market(0.20);
     market.spot = 15.0;
     let ctx = ccb::CbAnalyticsContext {
@@ -23738,7 +22837,6 @@ fn cb_regulatory_capital_and_raroc_evaluates_insurer_c_ross_and_bank_rwa_hurdles
         CbRegulatoryCapitalAndRarocReport as Report, CbRegulatoryCapitalAndRarocSpec as Spec,
         CcbError, evaluate_cb_regulatory_capital_and_raroc as evaluate,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let from_fields = |v: [f64; 9], opaque| Spec {
         allocation_market_value_million_yuan: v[0],
         expected_cb_annual_return: v[1],
@@ -23766,8 +22864,8 @@ fn cb_regulatory_capital_and_raroc_evaluates_insurer_c_ross_and_bank_rwa_hurdles
     let fields = [1000.0, 0.08, 0.03, 0.20, 0.25, 0.50, 1.0, 0.10, 0.15];
     let spec = from_fields(fields, false);
     let direct = evaluate(&spec).unwrap();
-    assert_copy_serde(&spec);
-    assert_copy_serde(&direct);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&direct);
     assert_eq!(direct, evaluate(&spec).unwrap());
     for (actual, expected) in outputs(&direct)
         .into_iter()
@@ -23853,24 +22951,14 @@ fn cb_regulatory_capital_and_raroc_evaluates_insurer_c_ross_and_bank_rwa_hurdles
         (0.08, 0.20),
         (0.03, 0.30),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            for opaque in [false, true] {
-                assert!(
-                    matches!(evaluate(&from_fields(v, opaque)), Err(CcbError::InvalidSpec(message))
+    assert_field_bounds_invalid(fields, bounds, |_, _, v| {
+        for opaque in [false, true] {
+            assert!(
+                matches!(evaluate(&from_fields(v, opaque)), Err(CcbError::InvalidSpec(message))
                     if message == "invalid cb regulatory capital and raroc spec")
-                );
-            }
+            );
         }
-    }
+    });
     for mask in 0..512 {
         let mut v = fields;
         for (i, (low, high)) in bounds.into_iter().enumerate() {
@@ -23893,12 +22981,11 @@ fn cb_maturity_redemption_quote_and_ytp_crossover_evaluates_inclusive_exclusive_
     use ccb::{
         CbMaturityRedemptionQuoteAndYtpCrossoverReport as Report,
         CbMaturityRedemptionQuoteAndYtpCrossoverSpec as Spec,
-        CbWarrantBondVsIntegratedCbComparisonSpec as Warrant, CcbError,
+        CbWarrantBondVsIntegratedCbComparisonSpec as Warrant,
         evaluate_cb_maturity_redemption_quote_and_ytp_crossover as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge_value,
         evaluate_cb_warrant_bond_vs_integrated_cb_comparison as warrant_value,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let fields = [98.0, 110.0, 3.0, 0.20, 2.0, 100.0, 2.0, 0.5, 0.4];
     let from_fields = |v: [f64; 9]| Spec {
         current_cb_dirty_price_per_100: v[0],
@@ -23927,8 +23014,8 @@ fn cb_maturity_redemption_quote_and_ytp_crossover_evaluates_inclusive_exclusive_
     };
     let spec = from_fields(fields);
     let report = evaluate(&spec).unwrap();
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     assert_eq!(report, evaluate(&spec).unwrap());
     let ytm = (108.0_f64 / 98.0).ln() / 2.0;
     let ytp = (101.6_f64 / 98.0).ln() / 0.5;
@@ -24024,24 +23111,10 @@ fn cb_maturity_redemption_quote_and_ytp_crossover_evaluates_inclusive_exclusive_
         (0.05, 6.0),
         (0.0, 3.0),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidSpec(message))
-                if message == "invalid cb maturity redemption quote and ytp crossover spec")
-            );
-        }
-        for endpoint in [low, high] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |i, mut v| {
             if i == 4 {
                 v[7] = 0.05;
             }
@@ -24057,8 +23130,14 @@ fn cb_maturity_redemption_quote_and_ytp_crossover_evaluates_inclusive_exclusive_
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-    }
+        },
+        |_, _, v| {
+            assert_invalid_spec_msg(
+                evaluate(&from_fields(v)),
+                "invalid cb maturity redemption quote and ytp crossover spec",
+            )
+        },
+    );
     for bad in [
         Spec {
             stated_maturity_redemption_price_per_100: 103.0_f64.next_down(),
@@ -24079,18 +23158,11 @@ fn cb_maturity_redemption_quote_and_ytp_crossover_evaluates_inclusive_exclusive_
         .is_ok()
     );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
     terms.maturity_redemption_pct = 110.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let market = fixture_market(0.20);
     let ctx = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -24267,10 +23339,9 @@ fn cb_maturity_redemption_quote_and_ytp_crossover_evaluates_inclusive_exclusive_
 fn cb_syndicate_standby_and_broker_capital_evaluates_forfeiture_spillover_and_underwriting_raroc() {
     use ccb::{
         CbSyndicateStandbyAndBrokerCapitalReport as Report,
-        CbSyndicateStandbyAndBrokerCapitalSpec as Spec, CcbError,
+        CbSyndicateStandbyAndBrokerCapitalSpec as Spec,
         evaluate_cb_syndicate_standby_and_broker_capital as evaluate,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let fields = [1000.0, 0.50, 0.40, 0.02, 0.60, 100.0, 95.0, 0.04, 0.20];
     let from_fields = |v: [f64; 9]| Spec {
         total_issue_par_million_yuan: v[0],
@@ -24299,8 +23370,8 @@ fn cb_syndicate_standby_and_broker_capital_evaluates_forfeiture_spillover_and_un
     };
     let spec = from_fields(fields);
     let report = evaluate(&spec).unwrap();
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     assert_eq!(report, evaluate(&spec).unwrap());
     for (actual, expected) in outputs(&report)
         .into_iter()
@@ -24427,22 +23498,12 @@ fn cb_syndicate_standby_and_broker_capital_evaluates_forfeiture_spillover_and_un
         (0.005, 0.15),
         (0.05, 0.50),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidSpec(message))
-                if message == "invalid cb syndicate standby and broker capital spec")
-            );
-        }
-    }
+    assert_field_bounds_invalid(fields, bounds, |_, _, v| {
+        assert_invalid_spec_msg(
+            evaluate(&from_fields(v)),
+            "invalid cb syndicate standby and broker capital spec",
+        )
+    });
     // Exercise both abort and live-deal paths at every numeric endpoint corner.
     for mask in 0..512 {
         let v = std::array::from_fn(|i| {
@@ -24488,7 +23549,6 @@ fn cb_syndicate_standby_and_broker_capital_evaluates_forfeiture_spillover_and_un
 #[test]
 fn cb_cross_market_dual_listed_ah_conversion_parity_evaluates_southbound_tax_floor_and_ah_convergence()
  {
-    use ccb::errors::CcbError;
     use ccb::{
         CbBondholderTrusteeEnforcementWaterfallSpec as Trustee,
         CbCrossMarketDualListedAhConversionParityReport as Report,
@@ -24618,22 +23678,12 @@ fn cb_cross_market_dual_listed_ah_conversion_parity_evaluates_southbound_tax_flo
         (0.10, 10.0),
         (0.05, 6.0),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidSpec(message))
-                if message == "invalid cb cross-market dual-listed ah conversion parity spec")
-            );
-        }
-    }
+    assert_field_bounds_invalid(fields, bounds, |_, _, v| {
+        assert_invalid_spec_msg(
+            evaluate(&from_fields(v)),
+            "invalid cb cross-market dual-listed ah conversion parity spec",
+        )
+    });
     for mask in 0..2048 {
         let v = std::array::from_fn(|i| {
             if mask & (1 << i) == 0 {
@@ -24657,17 +23707,10 @@ fn cb_cross_market_dual_listed_ah_conversion_parity_evaluates_southbound_tax_flo
         .is_err()
     );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let mut market = fixture_market(0.20);
     market.spot = 15.0;
     let ctx = ccb::CbAnalyticsContext {
@@ -24872,7 +23915,6 @@ fn cb_cross_market_dual_listed_ah_conversion_parity_evaluates_southbound_tax_flo
 #[test]
 fn cb_pre_reset_board_proposal_leakage_and_car_event_evaluates_runup_jump_and_pre_agm_selling_drag()
 {
-    use ccb::errors::CcbError;
     use ccb::{
         CbPreResetBoardProposalLeakageAndCarEventReport as Report,
         CbPreResetBoardProposalLeakageAndCarEventSpec as Spec,
@@ -25020,22 +24062,12 @@ fn cb_pre_reset_board_proposal_leakage_and_car_event_evaluates_runup_jump_and_pr
         (-0.05, 0.05),
         (0.0, 200.0),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidSpec(message))
-                if message == "invalid cb pre-reset board proposal leakage and car event spec")
-            );
-        }
-    }
+    assert_field_bounds_invalid(fields, bounds, |_, _, v| {
+        assert_invalid_spec_msg(
+            evaluate(&from_fields(v)),
+            "invalid cb pre-reset board proposal leakage and car event spec",
+        )
+    });
     for mask in 0..1024 {
         let v = std::array::from_fn(|i| {
             if mask & (1 << i) == 0 {
@@ -25095,7 +24127,7 @@ fn cb_cash_dividend_vs_bonus_share_anti_dilution_divergence_captures_itm_parity_
         CbArticle44CrossInstrumentDisgorgementSpec as Article,
         CbCashDividendVsBonusShareAntiDilutionDivergenceReport as Report,
         CbCashDividendVsBonusShareAntiDilutionDivergenceSpec as Spec,
-        CbPairCointegrationStatArbSpec as Pair, CcbError,
+        CbPairCointegrationStatArbSpec as Pair,
         evaluate_cb_article44_cross_instrument_disgorgement as article_value,
         evaluate_cb_cash_dividend_vs_bonus_share_anti_dilution_divergence as evaluate,
         evaluate_cb_pair_cointegration_stat_arb as pair_value,
@@ -25247,9 +24279,10 @@ fn cb_cash_dividend_vs_bonus_share_anti_dilution_divergence_captures_itm_parity_
         (0.0, 0.30),
         (0.0, 200.0),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for value in [low, high] {
-            let mut v = fields;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |i, mut v| {
             if i <= 1 {
                 v[3] = 0.0;
                 v[4] = 0.50;
@@ -25257,28 +24290,19 @@ fn cb_cash_dividend_vs_bonus_share_anti_dilution_divergence_captures_itm_parity_
             if i == 3 {
                 v[4] = 0.50;
             }
-            v[i] = value;
             assert!(
                 outputs(&evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidMarketData(message))
-                if message == "CB cash-dividend vs bonus-share anti-dilution input is invalid")
-            );
-        }
-    }
+        },
+        |_, _, v| {
+            assert_invalid_market_data_msg(
+                evaluate(&from_fields(v)),
+                "CB cash-dividend vs bonus-share anti-dilution input is invalid",
+            )
+        },
+    );
     assert!(
         evaluate(&Spec {
             cash_dividend_per_share_yuan: 0.0,
@@ -25324,17 +24348,10 @@ fn cb_cash_dividend_vs_bonus_share_anti_dilution_divergence_captures_itm_parity_
         }
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let mut market = fixture_market(0.20);
     market.spot = 15.0;
     let ctx = ccb::CbAnalyticsContext {
@@ -25502,19 +24519,9 @@ fn cb_cash_dividend_vs_bonus_share_anti_dilution_divergence_captures_itm_parity_
         (0.0, 200.0),
         (0.0, 0.30),
     ];
-    for (i, (low, high)) in pair_bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = pair_fields;
-            v[i] = bad;
-            assert!(pair_from_context(&ctx, v).is_err(), "pair field {i}");
-        }
-    }
+    assert_field_bounds_invalid(pair_fields, pair_bounds, |i, _, v| {
+        assert!(pair_from_context(&ctx, v).is_err(), "pair field {i}")
+    });
     let mut tiny_leg_b = pair_fields;
     tiny_leg_b[1] = f64::from_bits(1);
     assert!(pair_from_context(&ctx, tiny_leg_b).is_err()); // Full evaluator catches hedge overflow.
@@ -25569,7 +24576,7 @@ fn cb_cash_dividend_vs_bonus_share_anti_dilution_divergence_captures_itm_parity_
 fn cb_evening_announcement_headline_sentiment_shock_evaluates_call_auction_cage_and_t0_fade() {
     use ccb::{
         CbEveningAnnouncementHeadlineSentimentShockReport as Report,
-        CbEveningAnnouncementHeadlineSentimentShockSpec as Spec, CcbError,
+        CbEveningAnnouncementHeadlineSentimentShockSpec as Spec,
         evaluate_cb_evening_announcement_headline_sentiment_shock as evaluate,
     };
     let fields = [100.0, 0.16, 0.10, 0.10, 0.20, 0.20, 2.0, 5.0, 10.0];
@@ -25707,34 +24714,26 @@ fn cb_evening_announcement_headline_sentiment_shock_evaluates_call_auction_cage_
         (0.0, 50.0),
         (0.0, 150.0),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for value in [low, high] {
-            let mut v = fields;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |i, mut v| {
             if i == 3 {
                 v[4] = 0.30;
             }
-            v[i] = value;
             assert!(
                 outputs(&evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidMarketData(message))
-                if message == "CB evening announcement headline sentiment shock input is invalid")
-            );
-        }
-    }
+        },
+        |_, _, v| {
+            assert_invalid_market_data_msg(
+                evaluate(&from_fields(v)),
+                "CB evening announcement headline sentiment shock input is invalid",
+            )
+        },
+    );
     assert!(
         evaluate(&Spec {
             opening_call_auction_return_cap: 0.20_f64.next_up(),
@@ -25799,7 +24798,6 @@ fn cb_follow_on_private_placement_anti_dilution_and_floor_game_evaluates_upward_
         evaluate_cb_follow_on_private_placement_anti_dilution_and_floor_game as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge_value,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let fields = [15.0, 10.0, 10.0, 1_000.0, 200.0, 8.0, 6.0, 0.02, 2.0];
     let from_fields = |v: [f64; 9]| Spec {
         pre_placement_stock_price_yuan: v[0],
@@ -25829,8 +24827,8 @@ fn cb_follow_on_private_placement_anti_dilution_and_floor_game_evaluates_upward_
     };
     let spec = from_fields(fields);
     let report = evaluate(&spec).unwrap();
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     assert_eq!([report; 2], [report, evaluate(&spec).unwrap()]);
     for (actual, expected) in outputs(&report).into_iter().zip([
         0.20,
@@ -25990,17 +24988,10 @@ fn cb_follow_on_private_placement_anti_dilution_and_floor_game_evaluates_upward_
         .is_ok()
     );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let mut contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(terms);
     contract.state.conversion_price = 8.0;
     contract.state.conversion_ratio = 25.0;
     let mut market = fixture_market(0.20);
@@ -26051,12 +25042,7 @@ fn cb_follow_on_private_placement_anti_dilution_and_floor_game_evaluates_upward_
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -26108,7 +25094,9 @@ fn cb_follow_on_private_placement_anti_dilution_and_floor_game_evaluates_upward_
     let multi =
         ccb::CbMultiCycleNonCallRecountSpec::try_from_context(&ctx, 30, 0.4, 0.55, 0.35, 65)
             .unwrap();
-    assert_copy_serde(&ccb::evaluate_cb_multi_cycle_non_call_recount_and_chaining(&multi).unwrap());
+    assert_copy_serde_ref(
+        &ccb::evaluate_cb_multi_cycle_non_call_recount_and_chaining(&multi).unwrap(),
+    );
     for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let mut bad_market = market.clone();
         bad_market.spot = bad;
@@ -26150,55 +25138,35 @@ fn cb_follow_on_private_placement_anti_dilution_and_floor_game_evaluates_upward_
     assert!(
         Spec::try_from_context(&ctx, 10.0, 1_000.0, 501.0, 12.0, 6.0, false, 0.02, 2.0).is_err()
     );
-    for (i, (low, high)) in [
-        (f64::from_bits(1), 500_000.0_f64),
-        (0.40_f64, 0.90),
-        (0.10, 0.60),
-        (0.0, 1.0),
-        (f64::from_bits(1), 500.0),
-        (0.0, 1.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = soe_fields;
-            v[i] = bad;
-            assert!(soe_from_context(&ctx, v).is_err(), "SOE field {i}");
-        }
-    }
-    for (i, (low, high)) in [
-        (f64::from_bits(1), f64::MAX),
-        (0.0, 1.0_f64.next_down()),
-        (1.0, 5e7),
-        (f64::from_bits(1), 1_000.0),
-        (0.0, 1.0),
-        (0.0, 0.10),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = lottery_fields;
-            v[i] = bad;
+    assert_field_bounds_invalid(
+        soe_fields,
+        [
+            (f64::from_bits(1), 500_000.0_f64),
+            (0.40_f64, 0.90),
+            (0.10, 0.60),
+            (0.0, 1.0),
+            (f64::from_bits(1), 500.0),
+            (0.0, 1.0),
+        ],
+        |i, _, v| assert!(soe_from_context(&ctx, v).is_err(), "SOE field {i}"),
+    );
+    assert_field_bounds_invalid(
+        lottery_fields,
+        [
+            (f64::from_bits(1), f64::MAX),
+            (0.0, 1.0_f64.next_down()),
+            (1.0, 5e7),
+            (f64::from_bits(1), 1_000.0),
+            (0.0, 1.0),
+            (0.0, 0.10),
+        ],
+        |i, _, v| {
             assert!(
                 lottery_from_context(&ctx, v, 4).is_err(),
                 "lottery field {i}"
             );
-        }
-    }
+        },
+    );
     for accounts in [0, 101, usize::MAX] {
         assert!(lottery_from_context(&ctx, lottery_fields, accounts).is_err());
     }
@@ -26211,7 +25179,6 @@ fn cb_step_up_coupon_back_end_loading_and_option_theta_decay_identifies_positive
         CbStepUpCouponBackEndLoadingAndOptionThetaDecaySpec as Spec, CcbError,
         evaluate_cb_step_up_coupon_back_end_loading_and_option_theta_decay as evaluate,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let fields = [96.0, 8.0, 0.60, 110.0, 4.0, 0.045, 0.055, 0.40, 1.0];
     let from_fields = |v: [f64; 9]| Spec {
         current_pure_bond_floor_per_100: v[0],
@@ -26238,8 +25205,8 @@ fn cb_step_up_coupon_back_end_loading_and_option_theta_decay_identifies_positive
     };
     let spec = from_fields(fields);
     let defensive = evaluate(&spec).unwrap();
-    assert_copy_serde(&spec);
-    assert_copy_serde(&defensive);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&defensive);
     assert_eq!([defensive; 2], [defensive, evaluate(&spec).unwrap()]);
     for (actual, expected) in outputs(&defensive).into_iter().zip([
         91.87972325523991,
@@ -26329,32 +25296,24 @@ fn cb_step_up_coupon_back_end_loading_and_option_theta_decay_identifies_positive
         (0.05, 1.50),
         (0.10, 2.0),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for value in [low, high] {
-            let mut v = fields;
-            v[i] = value;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |_, v| {
             assert!(
                 outputs(&evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for value in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = value;
+        },
+        |i, _, v| {
             assert!(
                 matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidMarketData(message))
                 if message == "CB step-up coupon back-end loading and theta input is invalid"),
                 "field {i}"
             );
-        }
-    }
+        },
+    );
     for mask in 0..512 {
         let v = std::array::from_fn(|i| {
             if mask & (1 << i) == 0 {
@@ -26381,14 +25340,13 @@ fn cb_repo_pledge_concentration_cap_and_window_guidance_deleveraging_captures_pa
     use ccb::{
         CbRepoPledgeConcentrationCapAndWindowGuidanceDeleveragingReport as Report,
         CbRepoPledgeConcentrationCapAndWindowGuidanceDeleveragingSpec as Spec,
-        CbSzseSseBlockTradeAndOvernightVwapArbSpec as Block, CcbError,
+        CbSzseSseBlockTradeAndOvernightVwapArbSpec as Block,
         evaluate_cb_repo_pledge_concentration_cap_and_window_guidance_deleveraging as evaluate,
         evaluate_cb_szse_sse_block_trade_and_overnight_vwap_arb as block_value,
         evaluate_cb_unified_contract_analytics_bridge as bridge_value,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let from_fields = |v: [f64; 10]| Spec {
         pledged_cb_par_million_yuan: v[0],
         cb_dirty_price_per_100: v[1],
@@ -26549,21 +25507,12 @@ fn cb_repo_pledge_concentration_cap_and_window_guidance_deleveraging_captures_pa
         (0.0, 0.15),
         (0.0, 0.01),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidMarketData(message)) if message == "CB repo pledge concentration cap and window guidance input is invalid")
-            );
-        }
-    }
+    assert_field_bounds_invalid(fields, bounds, |_, _, v| {
+        assert_invalid_market_data_msg(
+            evaluate(&from_fields(v)),
+            "CB repo pledge concentration cap and window guidance input is invalid",
+        )
+    });
     for (i, bad) in [(0, 0.0), (2, 0.05)] {
         let mut v = fields;
         v[i] = bad;
@@ -26596,17 +25545,10 @@ fn cb_repo_pledge_concentration_cap_and_window_guidance_deleveraging_captures_pa
         assert!(r.required_cb_par_liquidation_million_yuan <= v[0]);
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let market = fixture_market(0.30);
     let ctx = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -26645,11 +25587,7 @@ fn cb_repo_pledge_concentration_cap_and_window_guidance_deleveraging_captures_pa
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_model(4, 600, false),
             ..CbPricingRequest::default()
         },
     )
@@ -26753,12 +25691,11 @@ fn cb_green_and_sci_tech_innovation_labeled_issuance_greenium_quantifies_subsidy
  {
     use ccb::{
         CbGreenAndSciTechInnovationLabeledIssuanceGreeniumReport as Report,
-        CbGreenAndSciTechInnovationLabeledIssuanceGreeniumSpec as Spec, CcbError,
+        CbGreenAndSciTechInnovationLabeledIssuanceGreeniumSpec as Spec,
         evaluate_cb_green_and_sci_tech_innovation_labeled_issuance_greenium as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let from_fields = |v: [f64; 10]| Spec {
         issue_par_million_yuan: v[0],
         unlabeled_pure_bond_floor_per_100: v[1],
@@ -26891,21 +25828,12 @@ fn cb_green_and_sci_tech_innovation_labeled_issuance_greenium_quantifies_subsidy
         (0.50, 1.0),
         (0.0, 2.0),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidMarketData(message)) if message == "CB green and sci-tech labeled issuance greenium input is invalid")
-            );
-        }
-    }
+    assert_field_bounds_invalid(fields, bounds, |_, _, v| {
+        assert_invalid_market_data_msg(
+            evaluate(&from_fields(v)),
+            "CB green and sci-tech labeled issuance greenium input is invalid",
+        )
+    });
     for mask in 0..1024 {
         let v = std::array::from_fn(|i| {
             if mask & (1 << i) == 0 {
@@ -26935,17 +25863,13 @@ fn cb_final_conversion_only_days_orphan_forfeiture_and_issuer_windfall_quantifie
     use ccb::{
         CbFinalConversionOnlyDaysOrphanForfeitureAndIssuerWindfallReport as Report,
         CbFinalConversionOnlyDaysOrphanForfeitureAndIssuerWindfallSpec as Spec,
-        CbInstitutionalCrowdingAndRedemptionStampedeSpec as Crowding, CcbError,
+        CbInstitutionalCrowdingAndRedemptionStampedeSpec as Crowding,
         evaluate_cb_final_conversion_only_days_orphan_forfeiture_and_issuer_windfall as evaluate,
         evaluate_cb_institutional_crowding_and_redemption_stampede as crowding_value,
         evaluate_cb_unified_contract_analytics_bridge as bridge_value,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
-    let close = |actual: f64, expected: f64| {
-        assert!((actual - expected).abs() < 1e-10, "{actual} != {expected}");
-    };
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let from_fields = |v: [f64; 8]| Spec {
         pre_halt_outstanding_par_million_yuan: v[0],
         current_stock_price_yuan: v[1],
@@ -26987,7 +25911,7 @@ fn cb_final_conversion_only_days_orphan_forfeiture_and_issuer_windfall_quantifie
         5.5,
         43.45,
     ]) {
-        close(actual, expected);
+        assert_abs_close(actual, expected, 1e-10);
     }
     assert!(report.triggers_high_orphan_forfeiture_regulatory_alert);
     let mut previous_rescue = 0.0;
@@ -27000,23 +25924,27 @@ fn cb_final_conversion_only_days_orphan_forfeiture_and_issuer_windfall_quantifie
         .unwrap();
         assert!(r.rescued_retail_par_million_yuan > previous_rescue);
         assert!(r.terminal_unconverted_orphan_par_fraction < previous_orphan);
-        close(
+        assert_abs_close(
             r.rescued_retail_par_million_yuan,
             75.0 * (days as f64 / 3.0).sqrt(),
+            1e-10,
         );
-        close(
+        assert_abs_close(
             r.rescued_retail_par_million_yuan + r.terminal_unconverted_orphan_par_million_yuan,
             130.0,
+            1e-10,
         );
-        close(
+        assert_abs_close(
             r.avoided_new_shares_issued_million * 18.0
                 - r.terminal_unconverted_orphan_par_million_yuan * 1.01,
             r.issuer_equity_dilution_windfall_million_yuan,
+            1e-10,
         );
-        close(
+        assert_abs_close(
             r.issuer_equity_dilution_windfall_million_yuan
                 - r.aggregate_bondholder_forfeiture_loss_million_yuan,
             r.terminal_unconverted_orphan_par_million_yuan * (180.0 - 178.2) / 100.0,
+            1e-10,
         );
         previous_rescue = r.rescued_retail_par_million_yuan;
         previous_orphan = r.terminal_unconverted_orphan_par_fraction;
@@ -27128,21 +26056,12 @@ fn cb_final_conversion_only_days_orphan_forfeiture_and_issuer_windfall_quantifie
         (0.0, 0.98),
         (0.0, 500.0),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidMarketData(message)) if message == "CB final conversion-only days orphan forfeiture input is invalid")
-            );
-        }
-    }
+    assert_field_bounds_invalid(fields, bounds, |_, _, v| {
+        assert_invalid_market_data_msg(
+            evaluate(&from_fields(v)),
+            "CB final conversion-only days orphan forfeiture input is invalid",
+        )
+    });
     for days in [0, 4, usize::MAX] {
         assert!(
             evaluate(&Spec {
@@ -27196,17 +26115,10 @@ fn cb_final_conversion_only_days_orphan_forfeiture_and_issuer_windfall_quantifie
         }
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let mut contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(terms);
     contract.state.outstanding_principal = 1_000.0;
     let mut market = fixture_market(0.30);
     market.spot = 18.0;
@@ -27259,21 +26171,12 @@ fn cb_final_conversion_only_days_orphan_forfeiture_and_issuer_windfall_quantifie
         (0.01, 0.50),
         (0.0, 1.0),
     ];
-    for (i, (low, high)) in crowding_bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = crowding_fields;
-            v[i] = bad;
-            assert!(
-                matches!(crowding_from_context(&ctx, v, 3), Err(CcbError::InvalidMarketData(message)) if message == "CB institutional crowding and redemption stampede input is invalid")
-            );
-        }
-    }
+    assert_field_bounds_invalid(crowding_fields, crowding_bounds, |_, _, v| {
+        assert_invalid_market_data_msg(
+            crowding_from_context(&ctx, v, 3),
+            "CB institutional crowding and redemption stampede input is invalid",
+        )
+    });
     for days in [0, 4, usize::MAX] {
         assert!(from_context(&ctx, fields, days).is_err());
     }
@@ -27339,11 +26242,7 @@ fn cb_final_conversion_only_days_orphan_forfeiture_and_issuer_windfall_quantifie
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_model(4, 600, false),
             ..CbPricingRequest::default()
         },
     )
@@ -27457,15 +26356,11 @@ fn cb_high_price_speculative_float_control_and_turnaround_velocity_captures_mons
  {
     use ccb::{
         CbHighPriceSpeculativeFloatControlAndTurnaroundVelocityReport as Report,
-        CbHighPriceSpeculativeFloatControlAndTurnaroundVelocitySpec as Spec, CcbError,
+        CbHighPriceSpeculativeFloatControlAndTurnaroundVelocitySpec as Spec,
         evaluate_cb_high_price_speculative_float_control_and_turnaround_velocity as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
-    let close = |actual: f64, expected: f64| {
-        assert!((actual - expected).abs() < 1e-10, "{actual} != {expected}");
-    };
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let from_fields = |v: [f64; 9]| Spec {
         total_outstanding_par_million_yuan: v[0],
         locked_insider_and_pledged_par_fraction: v[1],
@@ -27511,7 +26406,7 @@ fn cb_high_price_speculative_float_control_and_turnaround_velocity_captures_mons
         crash,
         (260.0 - crash) / 260.0,
     ]) {
-        close(actual, expected);
+        assert_abs_close(actual, expected, 1e-10);
     }
     assert!(report.is_extreme_speculative_monster_cb_regime);
     let monitored = evaluate(&Spec {
@@ -27527,9 +26422,10 @@ fn cb_high_price_speculative_float_control_and_turnaround_velocity_captures_mons
     assert!(
         monitored.post_monitoring_crash_price_per_100 < report.post_monitoring_crash_price_per_100
     );
-    close(
+    assert_abs_close(
         monitored.post_monitoring_crash_price_per_100,
         260.0 - (1.0 - (-0.65_f64 * 4.8).exp()) * 130.0,
+        1e-10,
     );
     let uncornered = evaluate(&Spec {
         total_outstanding_par_million_yuan: 5_000.0,
@@ -27587,7 +26483,11 @@ fn cb_high_price_speculative_float_control_and_turnaround_velocity_captures_mons
         ..stressed
     })
     .unwrap();
-    close(r.post_monitoring_crash_price_per_100, 600.0 - 0.98 * 530.0);
+    assert_abs_close(
+        r.post_monitoring_crash_price_per_100,
+        600.0 - 0.98 * 530.0,
+        1e-10,
+    );
     assert!(r.post_monitoring_crash_price_per_100 >= 70.0);
     // Volatility is intentionally validated context only in this closed form.
     for volatility in [0.10, 3.0] {
@@ -27661,21 +26561,12 @@ fn cb_high_price_speculative_float_control_and_turnaround_velocity_captures_mons
         (0.05, 1.00),
         (0.01, 0.50),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidMarketData(message)) if message == "CB high-price speculative float control input is invalid")
-            );
-        }
-    }
+    assert_field_bounds_invalid(fields, bounds, |_, _, v| {
+        assert_invalid_market_data_msg(
+            evaluate(&from_fields(v)),
+            "CB high-price speculative float control input is invalid",
+        )
+    });
     assert!(
         evaluate(&Spec {
             fundamental_fair_cb_value_per_100: 260.0_f64.next_up(),
@@ -27727,11 +26618,10 @@ fn cb_fund_quarter_end_style_drift_and_conversion_switch_optimizes_mandate_rebal
     use ccb::{
         CbFundQuarterEndStyleDriftAndConversionSwitchReport as Report,
         CbFundQuarterEndStyleDriftAndConversionSwitchSpec as Spec,
-        CbRefinancingSecLendingAndSyntheticShortSpec as Lending, CcbError,
+        CbRefinancingSecLendingAndSyntheticShortSpec as Lending,
         evaluate_cb_fund_quarter_end_style_drift_and_conversion_switch as evaluate,
         evaluate_cb_refinancing_sec_lending_and_synthetic_short as lending_value,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let fields = [8000.0, 0.375, 0.125, 100.0, 100.0, 100.0, 100.0, 200.0, 2.0];
     let from_fields = |v: [f64; 9]| Spec {
         fund_total_net_assets_million_yuan: v[0],
@@ -27762,8 +26652,8 @@ fn cb_fund_quarter_end_style_drift_and_conversion_switch_optimizes_mandate_rebal
     };
     let spec = from_fields(fields);
     let report = evaluate(&spec).unwrap();
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     assert_eq!(report, evaluate(&spec).unwrap());
     assert_eq!(
         outputs(report),
@@ -27848,22 +26738,12 @@ fn cb_fund_quarter_end_style_drift_and_conversion_switch_optimizes_mandate_rebal
         (0.0, 300.0),
         (1.0, 4.0),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidMarketData(message))
-                if message == "CB fund quarter-end style drift and conversion switch input is invalid")
-            );
-        }
-    }
+    assert_field_bounds_invalid(fields, bounds, |_, _, v| {
+        assert_invalid_market_data_msg(
+            evaluate(&from_fields(v)),
+            "CB fund quarter-end style drift and conversion switch input is invalid",
+        )
+    });
     assert!(
         evaluate(&Spec {
             mandate_max_cb_portfolio_weight: 0.375_f64.next_up(),
@@ -27904,17 +26784,10 @@ fn cb_fund_quarter_end_style_drift_and_conversion_switch_optimizes_mandate_rebal
         }
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let market = fixture_market(0.30);
     let ctx = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -27940,12 +26813,7 @@ fn cb_fund_quarter_end_style_drift_and_conversion_switch_optimizes_mandate_rebal
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -28089,22 +26957,9 @@ fn cb_fund_quarter_end_style_drift_and_conversion_switch_optimizes_mandate_rebal
         (0.0, 0.35),
         (0.0, 0.15),
     ];
-    for (i, (low, high)) in lending_bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = lending_fields;
-            v[i] = bad;
-            assert!(matches!(
-                lending_from_context(&ctx, 20, v),
-                Err(CcbError::InvalidSpec(_))
-            ));
-        }
-    }
+    assert_field_bounds_invalid(lending_fields, lending_bounds, |i, bad, v| {
+        assert_invalid_spec(lending_from_context(&ctx, 20, v), i, bad)
+    });
     for days in [0, 243, usize::MAX] {
         assert!(lending_from_context(&ctx, days, lending_fields).is_err());
     }
@@ -28118,10 +26973,9 @@ fn cb_special_board_level_reset_without_agm_and_floor_clause_captures_waiting_pe
  {
     use ccb::{
         CbSpecialBoardLevelResetWithoutAgmAndFloorClauseReport as Report,
-        CbSpecialBoardLevelResetWithoutAgmAndFloorClauseSpec as Spec, CcbError,
+        CbSpecialBoardLevelResetWithoutAgmAndFloorClauseSpec as Spec,
         evaluate_cb_special_board_level_reset_without_agm_and_floor_clause as evaluate,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let fields = [20.0, 20.0, 12.0, 10.0, 8.0, 0.50, 0.25, 0.75, 90.0, 0.60];
     let from_fields = |v: [f64; 10]| Spec {
         initial_conversion_price_yuan: v[0],
@@ -28152,8 +27006,8 @@ fn cb_special_board_level_reset_without_agm_and_floor_clause_captures_waiting_pe
     };
     let spec = from_fields(fields);
     let report = evaluate(&spec).unwrap();
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     assert_eq!(report, evaluate(&spec).unwrap());
     for (actual, expected) in outputs(report).into_iter().zip([
         10.0,
@@ -28255,22 +27109,12 @@ fn cb_special_board_level_reset_without_agm_and_floor_clause_captures_waiting_pe
         (60.0, 130.0),
         (0.10, 1.20),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidMarketData(message))
-                if message == "CB special board-level reset without AGM input is invalid")
-            );
-        }
-    }
+    assert_field_bounds_invalid(fields, bounds, |_, _, v| {
+        assert_invalid_market_data_msg(
+            evaluate(&from_fields(v)),
+            "CB special board-level reset without AGM input is invalid",
+        )
+    });
     for mask in 0..1024 {
         let v = std::array::from_fn(|i| {
             if mask & (1 << i) == 0 {
@@ -28309,15 +27153,14 @@ fn cb_share_buyback_cancellation_conversion_price_reset_and_put_avoidance_verifi
         CbAnalyticsContext, CbRegulatoryCapitalAndRarocSpec as Capital,
         CbShareBuybackCancellationConversionPriceResetAndPutAvoidanceReport as Report,
         CbShareBuybackCancellationConversionPriceResetAndPutAvoidanceSpec as Spec,
-        CbTripleKillNonlinearStressSpec as Stress, CcbError,
+        CbTripleKillNonlinearStressSpec as Stress,
         evaluate_cb_regulatory_capital_and_raroc as capital_value,
         evaluate_cb_share_buyback_cancellation_conversion_price_reset_and_put_avoidance as evaluate,
         evaluate_cb_triple_kill_nonlinear_stress as stress_value,
         evaluate_cb_unified_contract_analytics_bridge as bridge_value,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [1000.0, 50.0, 6.0, 6.8, 10.0, 0.01, 0.70, 0.25, 0.20];
     let from_fields = |v: [f64; 9]| Spec {
         pre_buyback_total_shares_million: v[0],
@@ -28462,22 +27305,12 @@ fn cb_share_buyback_cancellation_conversion_price_reset_and_put_avoidance_verifi
         (0.0, 0.50),
         (0.0, 0.80),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidSpec(message))
-                if message == "invalid cb share buyback cancellation conversion price reset spec")
-            );
-        }
-    }
+    assert_field_bounds_invalid(fields, bounds, |_, _, v| {
+        assert_invalid_spec_msg(
+            evaluate(&from_fields(v)),
+            "invalid cb share buyback cancellation conversion price reset spec",
+        )
+    });
     for retained in [false, true] {
         assert!(
             evaluate(&Spec {
@@ -28513,17 +27346,10 @@ fn cb_share_buyback_cancellation_conversion_price_reset_and_put_avoidance_verifi
         }
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let mut market = fixture_market(0.30);
     market.spot = 6.8;
     let ctx = CbAnalyticsContext {
@@ -28614,12 +27440,7 @@ fn cb_share_buyback_cancellation_conversion_price_reset_and_put_avoidance_verifi
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -28758,42 +27579,18 @@ fn cb_share_buyback_cancellation_conversion_price_reset_and_put_avoidance_verifi
         (0.08, 0.20),
         (0.03, 0.30),
     ];
-    for (i, (low, high)) in stress_bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = stress_fields;
-            v[i] = bad;
-            assert!(stress_from_context(&ctx, v).is_err());
-        }
-        for endpoint in [low, high] {
-            let mut v = stress_fields;
-            v[i] = endpoint;
-            assert!(stress_from_context(&ctx, v).is_ok());
-        }
-    }
-    for (i, (low, high)) in capital_bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = capital_fields;
-            v[i] = bad;
-            assert!(capital_from_context(&ctx, v).is_err());
-        }
-        for endpoint in [low, high] {
-            let mut v = capital_fields;
-            v[i] = endpoint;
-            assert!(capital_from_context(&ctx, v).is_ok());
-        }
-    }
+    assert_field_bounds(
+        stress_fields,
+        stress_bounds,
+        |_, v| assert!(stress_from_context(&ctx, v).is_ok()),
+        |_, _, v| assert!(stress_from_context(&ctx, v).is_err()),
+    );
+    assert_field_bounds(
+        capital_fields,
+        capital_bounds,
+        |_, v| assert!(capital_from_context(&ctx, v).is_ok()),
+        |_, _, v| assert!(capital_from_context(&ctx, v).is_err()),
+    );
 }
 
 #[test]
@@ -28801,12 +27598,11 @@ fn cb_ah_dual_listed_premium_parity_and_southbound_hedge_evaluates_parity_wedge_
 {
     use ccb::{
         CbAhDualListedPremiumParityAndSouthboundHedgeReport as Report,
-        CbAhDualListedPremiumParityAndSouthboundHedgeSpec as Spec, CcbError,
+        CbAhDualListedPremiumParityAndSouthboundHedgeSpec as Spec,
         evaluate_cb_ah_dual_listed_premium_parity_and_southbound_hedge as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         12.0, 10.0, 0.90, 10.0, 120.0, 0.60, 0.08, 0.02, 0.01, 0.10, 0.80,
     ];
@@ -28963,22 +27759,12 @@ fn cb_ah_dual_listed_premium_parity_and_southbound_hedge_evaluates_parity_wedge_
         (-0.30, 0.50),
         (0.30, 1.50),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidSpec(message))
-                if message == "invalid cb ah dual listed premium parity and southbound hedge spec")
-            );
-        }
-    }
+    assert_field_bounds_invalid(fields, bounds, |_, _, v| {
+        assert_invalid_spec_msg(
+            evaluate(&from_fields(v)),
+            "invalid cb ah dual listed premium parity and southbound hedge spec",
+        )
+    });
     for mask in 0..2048 {
         let v = std::array::from_fn(|i| {
             if mask & (1 << i) == 0 {
@@ -29010,7 +27796,6 @@ fn cb_fund_change_of_use_additional_put_and_sweetener_arbitrage_and_context_brid
         evaluate_cb_syndicate_standby_and_broker_capital as standby_value,
         evaluate_cb_unified_contract_analytics_bridge as bridge_value,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let fields = [95.0, 90.0, 100.0, 2.0, 0.20, 112.0, 0.25, 0.40, 0.0365];
     let from_fields = |v: [f64; 9]| Spec {
         pre_event_cb_dirty_price_yuan: v[0],
@@ -29039,8 +27824,8 @@ fn cb_fund_change_of_use_additional_put_and_sweetener_arbitrage_and_context_brid
     };
     let spec = from_fields(fields);
     let report = evaluate(&spec).unwrap();
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     assert_eq!(report, evaluate(&spec).unwrap());
     for (actual, expected) in outputs(report).into_iter().zip([
         102.0,
@@ -29140,13 +27925,7 @@ fn cb_fund_change_of_use_additional_put_and_sweetener_arbitrage_and_context_brid
         assert!(matches!(evaluate(&s), Err(CcbError::InvalidSpec(message))
             if message == "invalid cb fund change of use additional put and sweetener arbitrage spec"));
     };
-    for i in 0..fields.len() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut v = fields;
-            v[i] = bad;
-            invalid(from_fields(v));
-        }
-    }
+    assert_nonfinite_fields(fields, |_, v| invalid(from_fields(v)));
     for (i, bad) in [
         (0, 0.0),
         (1, 0.0),
@@ -29195,17 +27974,10 @@ fn cb_fund_change_of_use_additional_put_and_sweetener_arbitrage_and_context_brid
         invalid(s);
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let market = fixture_market(0.30);
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -29264,12 +28036,7 @@ fn cb_fund_change_of_use_additional_put_and_sweetener_arbitrage_and_context_brid
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -29386,7 +28153,6 @@ fn cb_judicial_restructuring_debt_to_equity_and_small_holder_cash_protection_wat
         CbJudicialRestructuringDebtToEquityAndSmallHolderCashProtectionSpec as Spec, CcbError,
         evaluate_cb_judicial_restructuring_debt_to_equity_and_small_holder_cash_protection as evaluate,
     };
-    fn assert_copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
     let fields = [
         2_000_000.0,
         40.0,
@@ -29426,8 +28192,8 @@ fn cb_judicial_restructuring_debt_to_equity_and_small_holder_cash_protection_wat
     };
     let spec = from_fields(fields);
     let report = evaluate(&spec).unwrap();
-    assert_copy_serde(&spec);
-    assert_copy_serde(&report);
+    assert_copy_serde_ref(&spec);
+    assert_copy_serde_ref(&report);
     assert_eq!(report, evaluate(&spec).unwrap());
     for (actual, expected) in outputs(report).into_iter().zip([
         200_000.0,
@@ -29520,13 +28286,7 @@ fn cb_judicial_restructuring_debt_to_equity_and_small_holder_cash_protection_wat
         assert!(matches!(evaluate(&s), Err(CcbError::InvalidSpec(message))
             if message == "invalid cb judicial restructuring debt to equity and small holder cash protection spec"));
     };
-    for i in 0..fields.len() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut v = fields;
-            v[i] = bad;
-            invalid(from_fields(v));
-        }
-    }
+    assert_nonfinite_fields(fields, |_, v| invalid(from_fields(v)));
     for (i, bad) in [
         (0, 0.0),
         (1, 0.0),
@@ -29587,15 +28347,14 @@ fn cb_programmatic_order_reporting_and_high_frequency_fee_tier_and_context_bridg
         CbProgrammaticOrderReportingAndHighFrequencyFeeTierSpec as Spec, CcbError,
         evaluate_cb_programmatic_order_reporting_and_high_frequency_fee_tier as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
-    assert_traits::<ccb::CbRatingDowngradeForcedLiquidationReport>();
-    assert_traits::<ccb::CbAllotmentBridgeFinancingReport>();
-    assert_traits::<ccb::CbShareBuybackCancellationAntiDilutionReport>();
-    assert_traits::<ccb::CbBankCet1CapitalConversionReport>();
-    assert_traits::<ccb::CbAdditionalPutFundraisingChangeReport>();
-    assert_traits::<ccb::CbBankruptcyReorganizationWaterfallReport>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<ccb::CbRatingDowngradeForcedLiquidationReport>();
+    assert_copy_serde::<ccb::CbAllotmentBridgeFinancingReport>();
+    assert_copy_serde::<ccb::CbShareBuybackCancellationAntiDilutionReport>();
+    assert_copy_serde::<ccb::CbBankCet1CapitalConversionReport>();
+    assert_copy_serde::<ccb::CbAdditionalPutFundraisingChangeReport>();
+    assert_copy_serde::<ccb::CbBankruptcyReorganizationWaterfallReport>();
     let fields = [50.0, 5_000.0, 0.30, 10_000.0, 8.0, 0.5, 0.20, 2.0, 0.05];
     let from_fields = |v: [f64; 9]| Spec {
         is_programmatic_account_pre_reported: true,
@@ -29731,28 +28490,19 @@ fn cb_programmatic_order_reporting_and_high_frequency_fee_tier_and_context_bridg
         assert!(matches!(evaluate(&s), Err(CcbError::InvalidSpec(message))
             if message == "invalid cb programmatic order reporting and high frequency fee tier spec"));
     };
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for endpoint in [low, high] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds_eps(
+        fields,
+        bounds,
+        0.001,
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|v| v.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            low - 0.001,
-            high + 0.001,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            invalid(from_fields(v));
-        }
-    }
+        },
+        |_, _, v| invalid(from_fields(v)),
+    );
     invalid(Spec {
         peak_orders_and_cancels_per_second: 300.0,
         daily_total_orders_and_cancels: 299.0,
@@ -29767,17 +28517,10 @@ fn cb_programmatic_order_reporting_and_high_frequency_fee_tier_and_context_bridg
         .is_ok()
     );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let market = fixture_market(0.30);
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -29861,12 +28604,7 @@ fn cb_programmatic_order_reporting_and_high_frequency_fee_tier_and_context_bridg
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -29967,9 +28705,8 @@ fn cb_put_triggered_downward_reset_defense_and_cash_preservation_preemption_and_
         CbPutTriggeredDownwardResetDefenseAndCashPreservationSpec as Spec, CcbError,
         evaluate_cb_put_triggered_downward_reset_defense_and_cash_preservation as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         6.50, 10.0, 0.70, 8.50, 8.0, 1_000.0, 102.0, 0.80, 300.0, 0.10, 200.0,
     ];
@@ -30117,41 +28854,32 @@ fn cb_put_triggered_downward_reset_defense_and_cash_preservation_preemption_and_
         (0.02, 0.30),
         (10.0, 50_000.0),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for endpoint in [low, high] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds_eps(
+        fields,
+        bounds,
+        0.001,
+        |i, mut v| {
             // Preserve the cross-field reset inequalities when testing endpoints.
             if i == 1 {
-                v[3] = endpoint;
-                v[4] = endpoint;
+                v[3] = v[i];
+                v[4] = v[i];
             }
             if i == 3 {
-                v[1] = endpoint.max(2.0);
-                v[4] = endpoint;
+                v[1] = v[i].max(2.0);
+                v[4] = v[i];
             }
             if i == 4 {
-                v[1] = endpoint.max(2.0);
-                v[3] = endpoint;
+                v[1] = v[i].max(2.0);
+                v[3] = v[i];
             }
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|v| v.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            low - 0.001,
-            high + 0.001,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            invalid(from_fields(v));
-        }
-    }
+        },
+        |_, _, v| invalid(from_fields(v)),
+    );
     for (days, agm) in [(0, 5), (30, 25)] {
         assert!(
             evaluate(&Spec {
@@ -30193,9 +28921,8 @@ fn cb_post_call_notice_unconverted_residual_squeeze_and_delisting_and_context_ha
         CbStepUpCouponBackEndLoadingAndOptionThetaDecaySpec as Theta, CcbError,
         evaluate_cb_post_call_notice_unconverted_residual_squeeze_and_delisting as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         100_000_000.0,
         30_000_000.0,
@@ -30315,13 +29042,7 @@ fn cb_post_call_notice_unconverted_residual_squeeze_and_delisting_and_context_ha
             matches!(evaluate(&s), Err(CcbError::InvalidSpec(message)) if message == "invalid cb post call notice unconverted residual squeeze and delisting spec")
         );
     };
-    for i in 0..fields.len() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut v = fields;
-            v[i] = bad;
-            invalid(from_fields(v));
-        }
-    }
+    assert_nonfinite_fields(fields, |_, v| invalid(from_fields(v)));
     for (i, bad) in [
         (0, 0.0),
         (1, 0.0),
@@ -30361,17 +29082,10 @@ fn cb_post_call_notice_unconverted_residual_squeeze_and_delisting_and_context_ha
         });
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let market = fixture_market(0.35);
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -30496,12 +29210,7 @@ fn cb_post_call_notice_unconverted_residual_squeeze_and_delisting_and_context_ha
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -30608,9 +29317,8 @@ fn cb_merger_acq_major_asset_restructuring_put_and_conversion_regimes() {
         CbMergerAcqMajorAssetRestructuringPutAndConversionSpec as Spec, CcbError,
         evaluate_cb_merger_acq_major_asset_restructuring_put_and_conversion as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         10.0, 12.0, 110.0, 102.0, 8.0, 0.50, 1.80, 0.70, 0.65, 90.0, 0.06,
     ];
@@ -30748,13 +29456,7 @@ fn cb_merger_acq_major_asset_restructuring_put_and_conversion_regimes() {
             matches!(evaluate(&s), Err(CcbError::InvalidSpec(message)) if message == "invalid cb merger acq major asset restructuring put and conversion spec")
         );
     };
-    for i in 0..fields.len() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut v = fields;
-            v[i] = bad;
-            invalid(from_fields(v));
-        }
-    }
+    assert_nonfinite_fields(fields, |_, v| invalid(from_fields(v)));
     for (i, bad) in [
         (0, 0.0),
         (1, 0.0),
@@ -30796,9 +29498,8 @@ fn cb_mutual_fund_mandate_concentration_and_leverage_cap_and_context_hardenings(
         CbMutualFundMandateConcentrationAndLeverageCapSpec as Spec, CcbError,
         evaluate_cb_mutual_fund_mandate_concentration_and_leverage_cap as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         100e6, 150e6, 1.4, 12e6, 3e6, 0.10, 200e6, 30e6, 0.10, 25e6, 0.20,
     ];
@@ -30918,13 +29619,7 @@ fn cb_mutual_fund_mandate_concentration_and_leverage_cap_and_context_hardenings(
         assert!(matches!(evaluate(&s), Err(CcbError::InvalidSpec(message))
             if message == "invalid cb mutual fund mandate concentration and leverage cap spec"));
     };
-    for i in 0..fields.len() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut v = fields;
-            v[i] = bad;
-            invalid(from_fields(v));
-        }
-    }
+    assert_nonfinite_fields(fields, |_, v| invalid(from_fields(v)));
     for (i, bad) in [
         (0, 0.0),
         (1, 99e6),
@@ -30961,17 +29656,10 @@ fn cb_mutual_fund_mandate_concentration_and_leverage_cap_and_context_hardenings(
         });
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let market = fixture_market(0.35);
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -31076,12 +29764,7 @@ fn cb_mutual_fund_mandate_concentration_and_leverage_cap_and_context_hardenings(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -31137,18 +29820,14 @@ fn cb_mutual_fund_mandate_concentration_and_leverage_cap_and_context_hardenings(
     let args = [
         100e6, 150e6, 1.4, 6e6, 100_000.0, 0.10, 30e6, 0.10, 10e6, 0.20,
     ];
-    for i in 0..args.len() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut v = args;
-            v[i] = bad;
-            assert!(
-                Spec::try_from_context(
-                    &ctx, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], 10
-                )
-                .is_err()
-            );
-        }
-    }
+    assert_nonfinite_fields(args, |_, v| {
+        assert!(
+            Spec::try_from_context(
+                &ctx, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], 10
+            )
+            .is_err()
+        );
+    });
     assert!(
         Spec::try_from_context(
             &ctx, 100e6, 150e6, 1.4, 6e6, 100_000.0, 0.1, 1e6, 0.1, 10e6, 0.2, 10
@@ -31250,9 +29929,8 @@ fn cb_inquiry_bookbuilding_offline_institutional_allocation_economics() {
         CbInquiryBookbuildingOfflineInstitutionalAllocationSpec as Spec, CcbError,
         evaluate_cb_inquiry_bookbuilding_offline_institutional_allocation as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [1e9, 0.60, 0.50, 100e9, 1e9, 500_000.0, 0.03, 120.0];
     let from_fields = |v: [f64; 8]| Spec {
         total_issue_size_yuan: v[0],
@@ -31386,13 +30064,7 @@ fn cb_inquiry_bookbuilding_offline_institutional_allocation_economics() {
         assert!(matches!(evaluate(&s), Err(CcbError::InvalidSpec(message))
             if message == "invalid cb inquiry bookbuilding offline institutional allocation spec"));
     };
-    for i in 0..fields.len() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut v = fields;
-            v[i] = bad;
-            invalid(from_fields(v));
-        }
-    }
+    assert_nonfinite_fields(fields, |_, v| invalid(from_fields(v)));
     for (i, bad) in [
         (0, 0.0),
         (1, -0.01),
@@ -31443,9 +30115,8 @@ fn cb_bank_wealth_management_amc_nav_smoothing_and_redemption_feedback_and_conte
         CbSpecialBoardLevelResetWithoutAgmAndFloorClauseSpec as Board, CcbError,
         evaluate_cb_bank_wealth_management_amc_nav_smoothing_and_redemption_feedback as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         10_000.0, 0.15, 0.30, 1.01, -0.03, -0.10, 120.0, 0.01, 8.0, 3.0, 500.0, 0.08,
     ];
@@ -31629,51 +30300,29 @@ fn cb_bank_wealth_management_amc_nav_smoothing_and_redemption_feedback_and_conte
         (5.0, 50_000.0),
         (0.01, 0.40),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for good in [low, high] {
-            let mut v = fields;
-            v[i] = good;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            invalid(from_fields(v));
-        }
-    }
+        },
+        |_, _, v| invalid(from_fields(v)),
+    );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let mut contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(terms);
     let market = fixture_market(0.35);
     let mut engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -31752,13 +30401,7 @@ fn cb_bank_wealth_management_amc_nav_smoothing_and_redemption_feedback_and_conte
         valuation_report: Some(&engine),
         ..ctx
     });
-    let mut normal_contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut normal_contract = resolve_sse_2024(fixture_spec());
     normal_contract.state.conversion_price = 8.0;
     normal_contract.state.conversion_ratio = 12.5;
     let normal_ctx = CbAnalyticsContext {
@@ -31862,9 +30505,8 @@ fn cb_convertible_lockup_start_holiday_shift_and_pre_conversion_squeeze_regimes(
         CbConvertibleLockupStartHolidayShiftAndPreConversionSqueezeSpec as Spec, CcbError,
         evaluate_cb_convertible_lockup_start_holiday_shift_and_pre_conversion_squeeze as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [150.0, 12.0, 10.0, 0.10, 1000.0, 2000.0, 0.30, 0.06, 0.05];
     let from_fields = |v: [f64; 9]| Spec {
         current_cb_dirty_price_per_100: v[0],
@@ -32049,28 +30691,18 @@ fn cb_convertible_lockup_start_holiday_shift_and_pre_conversion_squeeze_regimes(
         (0.0, 0.30),
         (0.0, 0.30),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for good in [low, high] {
-            let mut v = fields;
-            v[i] = good;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            invalid(from_fields(v));
-        }
-    }
+        },
+        |_, _, v| invalid(from_fields(v)),
+    );
     for days in [0, 31, usize::MAX] {
         invalid(Spec {
             trading_days_to_scheduled_conversion_start: days,
@@ -32095,9 +30727,8 @@ fn cb_sponsor_ongoing_supervision_and_credit_watch_downgrade_and_context_bridges
         CbSponsorOngoingSupervisionAndCreditWatchDowngradeSpec as Spec, CcbError,
         evaluate_cb_sponsor_ongoing_supervision_and_credit_watch_downgrade as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [95.0, 120.0, 4.0, -0.60, 2.0, 150.0, 50.0, 0.08];
     let from_fields = |v: [f64; 8]| Spec {
         pre_review_pure_bond_floor_per_100: v[0],
@@ -32230,10 +30861,10 @@ fn cb_sponsor_ongoing_supervision_and_credit_watch_downgrade_and_context_bridges
         (0.0, 400.0),
         (0.0, 0.25),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for good in [low, high] {
-            let mut values = fields;
-            values[i] = good;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |_, values| {
             let mut candidate = from_fields(values);
             candidate.pre_review_pure_bond_floor_per_100 = candidate
                 .pre_review_pure_bond_floor_per_100
@@ -32243,19 +30874,9 @@ fn cb_sponsor_ongoing_supervision_and_credit_watch_downgrade_and_context_bridges
                     .iter()
                     .all(|v| v.is_finite())
             );
-        }
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut values = fields;
-            values[i] = bad;
-            invalid(from_fields(values));
-        }
-    }
+        },
+        |_, _, values| invalid(from_fields(values)),
+    );
     invalid(Spec {
         pre_review_cb_dirty_price_per_100: 94.0,
         ..spec
@@ -32273,28 +30894,16 @@ fn cb_sponsor_ongoing_supervision_and_credit_watch_downgrade_and_context_bridges
         });
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let mut contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(terms);
     let market = fixture_market(0.35);
     let mut engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -32474,9 +31083,8 @@ fn cb_intraday_volatility_interruption_and_order_book_refill_resumption_regimes(
         CbIntradayVolatilityInterruptionAndOrderBookRefillSpec as Spec, CcbError,
         evaluate_cb_intraday_volatility_interruption_and_order_book_refill as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [100.0, 100.0, 0.10, 20.0, 0.05, 1.0, 0.10, 10.0];
     let from_fields = |v: [f64; 8]| Spec {
         previous_close_dirty_price_per_100: v[0],
@@ -32605,28 +31213,18 @@ fn cb_intraday_volatility_interruption_and_order_book_refill_resumption_regimes(
         (0.01, 0.25),
         (1.0, 200.0),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for good in [low, high] {
-            let mut v = fields;
-            v[i] = good;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            invalid(from_fields(v));
-        }
-    }
+        },
+        |_, _, v| invalid(from_fields(v)),
+    );
     for minute in [0, 231, usize::MAX] {
         invalid(Spec {
             minutes_from_open_at_first_halt: minute,
@@ -32644,12 +31242,8 @@ fn cb_controlling_shareholder_swing_trade_tax_and_lockup_cost_and_context_bridge
         CbInquiryBookbuildingOfflineInstitutionalAllocationSpec as Inquiry, CcbError,
         evaluate_cb_controlling_shareholder_swing_trade_tax_and_lockup_cost as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    fn close(actual: f64, expected: f64) {
-        assert!((actual - expected).abs() <= 1e-12 * expected.abs().max(1.0));
-    }
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [1000.0, 0.35, 140.0, 160.0, 25.0, 0.02, 0.04, 0.20, 0.06];
     let from_fields = |v: [f64; 9]| Spec {
         total_issue_par_million_yuan: v[0],
@@ -32683,7 +31277,7 @@ fn cb_controlling_shareholder_swing_trade_tax_and_lockup_cost_and_context_bridge
         3.5 * (34.4 * 0.80 - 3.0),
         0.0,
     ]) {
-        close(actual, expected);
+        close_1e12(actual, expected);
     }
     assert_eq!(r.ten_pct_disclosure_steps_triggered, 3);
     assert_eq!(r.mandatory_step_freeze_trading_days, 6);
@@ -32704,7 +31298,7 @@ fn cb_controlling_shareholder_swing_trade_tax_and_lockup_cost_and_context_bridge
         .unwrap();
         assert_eq!(stepped.ten_pct_disclosure_steps_triggered, steps);
         assert_eq!(stepped.mandatory_step_freeze_trading_days, 2 * steps);
-        close(
+        close_1e12(
             stepped.total_auction_exit_calendar_trading_days,
             40.0 * share + (2 * steps) as f64,
         );
@@ -32727,7 +31321,7 @@ fn cb_controlling_shareholder_swing_trade_tax_and_lockup_cost_and_context_bridge
         })
         .unwrap();
         assert_eq!(conversion.optimal_controller_exit_channel, 3);
-        close(
+        close_1e12(
             conversion.realizable_conversion_equity_exit_profit_million_yuan,
             157.5,
         );
@@ -32802,51 +31396,29 @@ fn cb_controlling_shareholder_swing_trade_tax_and_lockup_cost_and_context_bridge
         (0.0, 0.35),
         (0.0, 0.20),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for good in [low, high] {
-            let mut v = fields;
-            v[i] = good;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            invalid(from_fields(v));
-        }
-    }
+        },
+        |_, _, v| invalid(from_fields(v)),
+    );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let mut contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(terms);
     let market = fixture_market(0.35);
     let mut engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -33072,9 +31644,8 @@ fn cb_csi_convertible_index_constituent_weight_cap_and_rebalance_flow_regimes() 
         CbCsiConvertibleIndexConstituentWeightCapAndRebalanceFlowSpec as Spec, CcbError,
         evaluate_cb_csi_convertible_index_constituent_weight_cap_and_rebalance_flow as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         5000.0, 120.0, 30.0, 100_000.0, 0.06, 0.07, 0.20, 50_000.0, 100.0, 50.0,
     ];
@@ -33204,28 +31775,18 @@ fn cb_csi_convertible_index_constituent_weight_cap_and_rebalance_flow_regimes() 
         (1.0, 10_000.0),
         (5.0, 300.0),
     ];
-    for (i, (low, high)) in bounds.into_iter().enumerate() {
-        for good in [low, high] {
-            let mut v = fields;
-            v[i] = good;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            low.next_down(),
-            high.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            invalid(from_fields(v));
-        }
-    }
+        },
+        |_, _, v| invalid(from_fields(v)),
+    );
     let whole_index = Spec {
         constituent_remaining_par_million_yuan: 50_000.0,
         constituent_cb_dirty_price_per_100: 100.0,
@@ -33262,15 +31823,8 @@ fn cb_snowball_knock_in_delta_hedge_and_cb_gamma_resonance_and_context_bridges()
         CbSnowballKnockInDeltaHedgeAndCbGammaResonanceSpec as Spec, CcbError,
         evaluate_cb_snowball_knock_in_delta_hedge_and_cb_gamma_resonance as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
-    let close = |actual: f64, expected: f64| {
-        assert!(
-            (actual - expected).abs() <= 1e-12 * expected.abs().max(1.0),
-            "{actual} != {expected}"
-        );
-    };
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         120.0, 90.0, 110.0, 0.65, 0.02, 1.2, 0.0, 2e9, 1.8, 1.0, 1e9, 300.0, 100.0,
     ];
@@ -33315,7 +31869,7 @@ fn cb_snowball_knock_in_delta_hedge_and_cb_gamma_resonance_and_context_bridges()
         113.34188898627585,
         0.055484258447701267,
     ]) {
-        close(actual, expected);
+        close_1e12(actual, expected);
     }
     assert!(r.snowball_ki_resonance_cascading);
     for distance in [-0.25, -0.015, 0.0, 0.015, 0.30] {
@@ -33324,11 +31878,11 @@ fn cb_snowball_knock_in_delta_hedge_and_cb_gamma_resonance_and_context_bridges()
             ..spec
         })
         .unwrap();
-        close(
+        close_1e12(
             value.barrier_proximity_activation_weight,
             1.0 / (1.0 + (distance / 0.015).exp()),
         );
-        close(
+        close_1e12(
             value.forced_futures_dehedging_flow_cny,
             1.6e9 * value.barrier_proximity_activation_weight,
         );
@@ -33372,7 +31926,7 @@ fn cb_snowball_knock_in_delta_hedge_and_cb_gamma_resonance_and_context_bridges()
     })
     .unwrap();
     assert_eq!(no_basis.cb_basis_arbitrage_unwind_discount_cny, 0.0);
-    close(
+    close_1e12(
         no_basis.cb_delta_gamma_fundamental_drop_cny,
         r.cb_delta_gamma_fundamental_drop_cny,
     );
@@ -33383,14 +31937,14 @@ fn cb_snowball_knock_in_delta_hedge_and_cb_gamma_resonance_and_context_bridges()
     })
     .unwrap();
     assert_eq!(buffered.induced_index_spot_shock_pct, -0.15);
-    close(buffered.bond_floor_buffered_post_resonance_cb_price, 86.4);
-    close(buffered.net_cb_drawdown_pct, 0.28);
+    close_1e12(buffered.bond_floor_buffered_post_resonance_cb_price, 86.4);
+    close_1e12(buffered.net_cb_drawdown_pct, 0.28);
     let high_floor = evaluate(&Spec {
         pure_bond_value: 180.0,
         ..spec
     })
     .unwrap();
-    close(
+    close_1e12(
         high_floor.bond_floor_buffered_post_resonance_cb_price,
         172.8,
     );
@@ -33412,13 +31966,7 @@ fn cb_snowball_knock_in_delta_hedge_and_cb_gamma_resonance_and_context_bridges()
         assert!(matches!(evaluate(&s), Err(CcbError::InvalidMarketData(m))
         if m == "CB snowball knock-in delta hedge and CB gamma resonance input is invalid"))
     };
-    for i in 0..fields.len() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut v = fields;
-            v[i] = bad;
-            invalid(from_fields(v));
-        }
-    }
+    assert_nonfinite_fields(fields, |_, v| invalid(from_fields(v)));
     for (i, bad) in [
         (0, 0.0),
         (1, 0.0),
@@ -33486,28 +32034,16 @@ fn cb_snowball_knock_in_delta_hedge_and_cb_gamma_resonance_and_context_bridges()
         ..spec
     });
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let mut contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(terms);
     let market = fixture_market(0.30);
     let mut engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -33714,12 +32250,12 @@ fn cb_snowball_knock_in_delta_hedge_and_cb_gamma_resonance_and_context_bridges()
 
     let call = ccb::evaluate_call_redemption_risk(&contract, &market, 120.0, 10).unwrap();
     assert_eq!(call.call_trigger_spot, None);
-    close(call.parity_100, 100.0);
-    close(
+    close_1e12(call.parity_100, 100.0);
+    close_1e12(
         call.call_redemption_loss_pct,
         (call.effective_call_price_100 - 120.0) / 120.0,
     );
-    close(call.forced_conversion_loss_pct, -1.0 / 6.0);
+    close_1e12(call.forced_conversion_loss_pct, -1.0 / 6.0);
     let mut triggered = contract.clone();
     triggered.spec.spec.issuer_calls[0].trigger = Some(TriggerRule {
         threshold: 1.3,
@@ -33765,9 +32301,8 @@ fn cb_pre_condition_call_count_reset_and_board_waiver_expiry_cycle_regimes() {
         CbPreConditionCallCountResetAndBoardWaiverExpiryCycleSpec as Spec, CcbError,
         evaluate_cb_pre_condition_call_count_reset_and_board_waiver_expiry_cycle as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let spec = Spec {
         current_cb_price: 140.0,
         current_parity_value: 120.0,
@@ -33889,13 +32424,7 @@ fn cb_pre_condition_call_count_reset_and_board_waiver_expiry_cycle_regimes() {
         call_exercise_probability_at_decision: v[5],
         ..spec
     };
-    for i in 0..fields.len() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut v = fields;
-            v[i] = bad;
-            invalid(from_fields(v));
-        }
-    }
+    assert_nonfinite_fields(fields, |_, v| invalid(from_fields(v)));
     for (i, bad) in [
         (0, 0.0),
         (1, 0.0),
@@ -33973,12 +32502,6 @@ fn cb_nssf_and_annuity_mandate_asymmetric_drawdown_floor_and_context_bridges() {
         CbNssfAndAnnuityMandateAsymmetricDrawdownFloorAndRebalanceSpec as Spec, CcbError,
         evaluate_cb_nssf_and_annuity_mandate_asymmetric_drawdown_floor_and_rebalance as evaluate,
     };
-    let close = |actual: f64, expected: f64| {
-        assert!(
-            (actual - expected).abs() <= 2e-12 * expected.abs().max(1.0),
-            "{actual} != {expected}"
-        );
-    };
     let fields = [
         100.0, 95.0, 90.0, 0.5, 1e9, 0.1, 0.05, 0.01, 110.0, 140.0, 0.15, 1e8,
     ];
@@ -34021,19 +32544,18 @@ fn cb_nssf_and_annuity_mandate_asymmetric_drawdown_floor_and_context_bridges() {
         (target - 0.1) * 350.0,
         1.0 / 11.0,
     ]) {
-        close(actual, expected);
+        close_2e12(actual, expected);
     }
     assert!(r.acting_as_left_tail_stabilizer && r.net_rebalance_order_flow_cny > 0.0);
     assert_eq!(evaluate(&spec).unwrap(), r);
-    fn assert_serde<T: Clone + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_serde::<Spec>();
-    assert_serde::<Report>();
+    assert_clone_serde::<Spec>();
+    assert_clone_serde::<Report>();
     let right = evaluate(&Spec {
         cb_dirty_price: 160.0,
         ..spec
     })
     .unwrap();
-    close(
+    close_2e12(
         right.counter_cyclical_target_cb_weight,
         0.1 * (1.0 - 2.2 / 7.0),
     );
@@ -34056,7 +32578,7 @@ fn cb_nssf_and_annuity_mandate_asymmetric_drawdown_floor_and_context_bridges() {
         })
         .unwrap();
         assert_eq!(exhausted.remaining_drawdown_cushion_pct, 0.001);
-        close(exhausted.counter_cyclical_target_cb_weight, 0.02);
+        close_2e12(exhausted.counter_cyclical_target_cb_weight, 0.02);
         assert!(
             exhausted.net_rebalance_order_flow_cny < 0.0
                 && !exhausted.acting_as_left_tail_stabilizer
@@ -34073,7 +32595,7 @@ fn cb_nssf_and_annuity_mandate_asymmetric_drawdown_floor_and_context_bridges() {
         ..spec
     })
     .unwrap();
-    close(equity_limited.counter_cyclical_target_cb_weight, 0.04);
+    close_2e12(equity_limited.counter_cyclical_target_cb_weight, 0.04);
     let below_floor = evaluate(&Spec {
         cb_dirty_price: 90.0,
         ..spec
@@ -34094,7 +32616,7 @@ fn cb_nssf_and_annuity_mandate_asymmetric_drawdown_floor_and_context_bridges() {
     })
     .unwrap();
     assert_eq!(liquidated.counter_cyclical_target_cb_weight, 0.0);
-    close(liquidated.net_rebalance_order_flow_cny, -1e8);
+    close_2e12(liquidated.net_rebalance_order_flow_cny, -1e8);
     assert_eq!(
         evaluate(&Spec {
             parity_value: 1.0,
@@ -34107,13 +32629,7 @@ fn cb_nssf_and_annuity_mandate_asymmetric_drawdown_floor_and_context_bridges() {
         assert!(matches!(evaluate(&s), Err(CcbError::InvalidMarketData(m))
         if m == "CB NSSF and annuity mandate asymmetric drawdown floor input is invalid"))
     };
-    for i in 0..fields.len() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut v = fields;
-            v[i] = bad;
-            invalid(from_fields(v));
-        }
-    }
+    assert_nonfinite_fields(fields, |_, v| invalid(from_fields(v)));
     for (i, bad) in [
         (0, 0.0),
         (1, 0.0),
@@ -34168,28 +32684,16 @@ fn cb_nssf_and_annuity_mandate_asymmetric_drawdown_floor_and_context_bridges() {
         ..spec
     });
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let market = fixture_market(0.30);
     let mut engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -34387,9 +32891,9 @@ fn cb_nssf_and_annuity_mandate_asymmetric_drawdown_floor_and_context_bridges() {
     };
     let no_trigger = reset(&contract, &market).unwrap();
     assert_eq!(no_trigger.reset_trigger_spot, None);
-    close(no_trigger.current_parity_100, 100.0);
-    close(no_trigger.max_post_reset_parity_100, 1000.0 / 9.0);
-    close(no_trigger.parity_uplift_100, 1000.0 / 9.0 - 100.0);
+    close_2e12(no_trigger.current_parity_100, 100.0);
+    close_2e12(no_trigger.max_post_reset_parity_100, 1000.0 / 9.0);
+    close_2e12(no_trigger.parity_uplift_100, 1000.0 / 9.0 - 100.0);
     let mut triggered = contract.clone();
     triggered.spec.spec.resets[0].trigger = Some(TriggerRule {
         threshold: 0.8,
@@ -34421,12 +32925,6 @@ fn cb_interim_dividend_frequency_increase_and_cumulative_reset_velocity_regimes(
         CbInterimDividendFrequencyIncreaseAndCumulativeResetVelocityReport as Report,
         CbInterimDividendFrequencyIncreaseAndCumulativeResetVelocitySpec as Spec, CcbError,
         evaluate_cb_interim_dividend_frequency_increase_and_cumulative_reset_velocity as evaluate,
-    };
-    let close = |actual: f64, expected: f64| {
-        assert!(
-            (actual - expected).abs() <= 2e-12 * expected.abs().max(1.0),
-            "{actual} != {expected}"
-        );
     };
     let spec = Spec {
         face_value: 100.0,
@@ -34461,14 +32959,13 @@ fn cb_interim_dividend_frequency_increase_and_cumulative_reset_velocity_regimes(
         800.0 / 9.7 - 80.0,
         0.20,
     ]) {
-        close(actual, expected);
+        close_2e12(actual, expected);
     }
     assert!(
         r.time_weighted_parity_advancement_cny > 0.0 && r.bypasses_pb_below_one_active_reset_lock
     );
-    fn assert_serde<T: Clone + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_serde::<Spec>();
-    assert_serde::<Report>();
+    assert_clone_serde::<Spec>();
+    assert_clone_serde::<Report>();
     let annual = evaluate(&Spec {
         scheduled_sub_dividends_per_share: vec![0.315],
         ex_dividend_timing_fractions_of_year: vec![1.0],
@@ -34491,9 +32988,9 @@ fn cb_interim_dividend_frequency_increase_and_cumulative_reset_velocity_regimes(
         ..spec.clone()
     })
     .unwrap();
-    close(negative_drift.multi_frequency_final_conversion_price, 9.67);
-    close(negative_drift.single_annual_lump_sum_conversion_price, 9.68);
-    close(negative_drift.multi_step_rounding_drift_cny, -0.01);
+    close_2e12(negative_drift.multi_frequency_final_conversion_price, 9.67);
+    close_2e12(negative_drift.single_annual_lump_sum_conversion_price, 9.68);
+    close_2e12(negative_drift.multi_step_rounding_drift_cny, -0.01);
     let floored = evaluate(&Spec {
         conversion_price_floor: 9.85,
         audited_bps_per_share: 9.85,
@@ -34503,7 +33000,7 @@ fn cb_interim_dividend_frequency_increase_and_cumulative_reset_velocity_regimes(
     assert_eq!(floored.single_annual_lump_sum_conversion_price, 9.85);
     assert_eq!(floored.multi_frequency_final_conversion_price, 9.85);
     assert_eq!(floored.multi_step_rounding_drift_cny, 0.0);
-    close(floored.time_weighted_average_conversion_price, 9.9);
+    close_2e12(floored.time_weighted_average_conversion_price, 9.9);
     assert_eq!(floored.effective_bps_floor_penetration_cny, 0.0);
     assert!(!floored.bypasses_pb_below_one_active_reset_lock);
     let locked = evaluate(&Spec {
@@ -34532,8 +33029,8 @@ fn cb_interim_dividend_frequency_increase_and_cumulative_reset_velocity_regimes(
         ..spec.clone()
     })
     .unwrap();
-    close(six.multi_frequency_final_conversion_price, 9.4);
-    close(six.multi_step_rounding_drift_cny, 0.0);
+    close_2e12(six.multi_frequency_final_conversion_price, 9.4);
+    close_2e12(six.multi_step_rounding_drift_cny, 0.0);
     assert!(outputs(six).iter().all(|v| v.is_finite()));
     let invalid = |s: Spec| {
         assert!(
@@ -34634,15 +33131,8 @@ fn cb_broker_otc_income_swap_and_trs_leverage_margin_call_and_context_bridges() 
         evaluate_cb_broker_otc_income_swap_and_trs_leverage_margin_call as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge, forecast_garch11_annualized_vol,
     };
-    let close = |actual: f64, expected: f64| {
-        assert!(
-            (actual - expected).abs() <= 2e-12 * expected.abs().max(1.0),
-            "{actual} != {expected}"
-        );
-    };
-    fn assert_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_serde::<Spec>();
-    assert_serde::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let spec = Spec {
         entry_cb_dirty_price: 100.0,
         current_cb_dirty_price: 80.0,
@@ -34681,7 +33171,7 @@ fn cb_broker_otc_income_swap_and_trs_leverage_margin_call_and_context_bridges() 
         185_000.0 / 0.30,
         (185_000.0 / 0.30 / 2_000_000.0) * 65.0,
     ]) {
-        close(actual, expected);
+        close_2e12(actual, expected);
     }
     assert!(r.trs_forced_liquidation_triggered);
     let warning = evaluate(&Spec {
@@ -34689,7 +33179,7 @@ fn cb_broker_otc_income_swap_and_trs_leverage_margin_call_and_context_bridges() 
         ..spec
     })
     .unwrap();
-    close(warning.variation_margin_call_required_cny, 155_000.0);
+    close_2e12(warning.variation_margin_call_required_cny, 155_000.0);
     assert!(!warning.trs_forced_liquidation_triggered);
     assert_eq!(warning.forced_t0_hedge_book_unwind_cny, 0.0);
     let funded = evaluate(&Spec {
@@ -34705,7 +33195,7 @@ fn cb_broker_otc_income_swap_and_trs_leverage_margin_call_and_context_bridges() 
         ..spec
     })
     .unwrap();
-    close(healthy.mark_to_market_pnl_cny, 100_000.0);
+    close_2e12(healthy.mark_to_market_pnl_cny, 100_000.0);
     assert_eq!(healthy.variation_margin_call_required_cny, 0.0);
     let exhausted = evaluate(&Spec {
         current_cb_dirty_price: 1.0,
@@ -34754,7 +33244,7 @@ fn cb_broker_otc_income_swap_and_trs_leverage_margin_call_and_context_bridges() 
             ..spec
         })
         .unwrap();
-        close(v.effective_gross_leverage_multiple, 1.0 / initial);
+        close_2e12(v.effective_gross_leverage_multiple, 1.0 / initial);
         assert_eq!(v.accrued_broker_financing_cost_cny, 0.0);
     }
     let invalid = |s: Spec| {
@@ -34816,28 +33306,16 @@ fn cb_broker_otc_income_swap_and_trs_leverage_margin_call_and_context_bridges() 
         ..spec
     });
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let market = fixture_market(0.30);
     let mut engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -34991,12 +33469,12 @@ fn cb_broker_otc_income_swap_and_trs_leverage_margin_call_and_context_bridges() 
         trading_days_per_year: 252.0,
     };
     let g = forecast_garch11_annualized_vol(&garch, &[0.01, -0.02], 3).unwrap();
-    close(g.persistence, 0.9);
-    close(g.unconditional_daily_variance, 0.001);
-    close(g.current_daily_variance, 0.000868);
-    close(g.current_annualized_vol, (252.0_f64 * 0.000868).sqrt());
-    close(g.long_run_annualized_vol, (252.0_f64 * 0.001).sqrt());
-    close(
+    close_2e12(g.persistence, 0.9);
+    close_2e12(g.unconditional_daily_variance, 0.001);
+    close_2e12(g.current_daily_variance, 0.000868);
+    close_2e12(g.current_annualized_vol, (252.0_f64 * 0.000868).sqrt());
+    close_2e12(g.long_run_annualized_vol, (252.0_f64 * 0.001).sqrt());
+    close_2e12(
         g.horizon_annualized_vol,
         (252.0_f64 * (0.001 + (0.000868 - 0.001) * (1.0 - 0.9_f64.powi(3)) / 0.3)).sqrt(),
     );
@@ -35032,15 +33510,8 @@ fn cb_registration_regime_sector_negative_list_and_issuance_cap_regimes() {
         CbRegistrationRegimeSectorNegativeListAndIssuanceCapSpec as Spec, CcbError,
         evaluate_cb_registration_regime_sector_negative_list_and_issuance_cap as evaluate,
     };
-    let close = |actual: f64, expected: f64| {
-        assert!(
-            (actual - expected).abs() <= 2e-12 * expected.abs().max(1.0),
-            "{actual} != {expected}"
-        );
-    };
-    fn assert_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_serde::<Spec>();
-    assert_serde::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let spec = Spec {
         latest_audited_net_assets_cny: 2e9,
         existing_bond_and_cb_balance_cny: 6e8,
@@ -35065,7 +33536,7 @@ fn cb_registration_regime_sector_negative_list_and_issuance_cap_regimes() {
     .into_iter()
     .zip([1e9, 4e8, 3e8, 0.30, 0.02, 24.0])
     {
-        close(actual, expected);
+        close_2e12(actual, expected);
     }
     assert!(
         r.passes_50pct_cumulative_bond_cap
@@ -35093,7 +33564,7 @@ fn cb_registration_regime_sector_negative_list_and_issuance_cap_regimes() {
         assert_eq!(v.remaining_statutory_issuance_headroom_cny, 0.0);
         assert_eq!(v.effective_permissible_cb_issuance_cny, 0.0);
         assert!(!v.passes_50pct_cumulative_bond_cap && !v.primary_issuance_regulatory_approved);
-        close(v.secondary_scarcity_valuation_uplift_bps, 60.0);
+        close_2e12(v.secondary_scarcity_valuation_uplift_bps, 60.0);
     }
     for s in [
         Spec {
@@ -35110,7 +33581,7 @@ fn cb_registration_regime_sector_negative_list_and_issuance_cap_regimes() {
         assert!(v.passes_prior_fundraising_interval_and_use);
         assert!(!v.primary_issuance_regulatory_approved);
         assert_eq!(v.effective_permissible_cb_issuance_cny, 0.0);
-        close(v.secondary_scarcity_valuation_uplift_bps, 60.0);
+        close_2e12(v.secondary_scarcity_valuation_uplift_bps, 60.0);
     }
     for s in [
         Spec {
@@ -35229,19 +33700,12 @@ fn cb_closing_call_auction_tail_sniping_and_vwap_anchor_game_and_context_bridges
         evaluate_cb_price_cage_and_suitability_microstructure as cage_value,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
-    assert_traits::<ccb::CbSoeNavFloorAndImpairmentResetUnlockSpec>();
-    assert_traits::<ccb::CbSoeNavFloorAndImpairmentResetUnlockReport>();
-    assert_traits::<ccb::CbTargetedMergerConvertibleClauseSpec>();
-    assert_traits::<ccb::CbTargetedMergerConvertibleClauseReport>();
-    let close = |actual: f64, expected: f64| {
-        assert!(
-            (actual - expected).abs() <= 2e-12 * expected.abs().max(1.0),
-            "{actual} != {expected}"
-        );
-    };
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<ccb::CbSoeNavFloorAndImpairmentResetUnlockSpec>();
+    assert_copy_serde::<ccb::CbSoeNavFloorAndImpairmentResetUnlockReport>();
+    assert_copy_serde::<ccb::CbTargetedMergerConvertibleClauseSpec>();
+    assert_copy_serde::<ccb::CbTargetedMergerConvertibleClauseReport>();
     let fields = [10.0, 9.8, 100.0, 10.0, 1.04, 50.0, 0.2, 20.0, 0.1];
     let from_fields = |v: [f64; 9]| Spec {
         pre_auction_1457_stock_price_yuan: v[0],
@@ -35281,7 +33745,7 @@ fn cb_closing_call_auction_tail_sniping_and_vwap_anchor_game_and_context_bridges
         2.08,
         20.0 / 2.08,
     ]) {
-        close(actual, expected);
+        close_2e12(actual, expected);
     }
     assert!(r.close_to_full_day_vwap_divergence_pct > 0.0);
     assert!(r.is_tail_sniping_incentive_rational);
@@ -35346,54 +33810,35 @@ fn cb_closing_call_auction_tail_sniping_and_vwap_anchor_game_and_context_bridges
         (0.1, 5000.0),
         (0.01, 0.5),
     ];
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds_eps(
+        fields,
+        bounds,
+        0.001,
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo - 0.001,
-            hi + 0.001,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidMarketData(m))
-                if m == "CB closing call auction tail sniping and VWAP anchor game input is invalid")
-            );
-        }
-    }
+        },
+        |_, _, v| {
+            assert_invalid_market_data_msg(
+                evaluate(&from_fields(v)),
+                "CB closing call auction tail sniping and VWAP anchor game input is invalid",
+            )
+        },
+    );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let market = fixture_market(0.30);
     let mut engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -35453,11 +33898,11 @@ fn cb_closing_call_auction_tail_sniping_and_vwap_anchor_game_and_context_bridges
         assert_eq!(v.zeroed_out_historical_qualifying_days, 12);
         assert_eq!(v.guaranteed_minimum_call_free_trading_days, 35);
         let s = cage(&c).unwrap();
-        close(s.reference_price, dirty - b.accrued_interest_per_100);
+        close_2e12(s.reference_price, dirty - b.accrued_interest_per_100);
         assert_eq!(s.reference_price, s.previous_close_price);
         let v = cage_value(&s).unwrap();
-        close(v.cage_half_width, s.reference_price * 0.02);
-        close(v.suitability_participation_factor, (-0.2_f64).exp());
+        close_2e12(v.cage_half_width, s.reference_price * 0.02);
+        close_2e12(v.suitability_participation_factor, (-0.2_f64).exp());
         assert_eq!(v.cumulative_return_from_prev_close, 0.0);
     }
     let mut changed = contract.clone();
@@ -35566,18 +34011,11 @@ fn cb_closing_call_auction_tail_sniping_and_vwap_anchor_game_and_context_bridges
 fn cb_cross_default_acceleration_covenant_and_cure_waiver_game_regimes() {
     use ccb::{
         CbCrossDefaultAccelerationCovenantAndCureWaiverGameReport as Report,
-        CbCrossDefaultAccelerationCovenantAndCureWaiverGameSpec as Spec, CcbError,
+        CbCrossDefaultAccelerationCovenantAndCureWaiverGameSpec as Spec,
         evaluate_cb_cross_default_acceleration_covenant_and_cure_waiver_game as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
-    let close = |actual: f64, expected: f64| {
-        assert!(
-            (actual - expected).abs() <= 2e-12 * expected.abs().max(1.0),
-            "{actual} != {expected}"
-        );
-    };
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         80.0, 1000.0, 100.0, 0.05, 0.25, 70.0, 50.0, 0.8, 10.0, 5.0, 0.8,
     ];
@@ -35611,7 +34049,7 @@ fn cb_cross_default_acceleration_covenant_and_cure_waiver_game_regimes() {
         .into_iter()
         .zip([50.0, 1.6, 0.75, 40.0, 77.0, 37.0, 77.25])
     {
-        close(actual, expected);
+        close_2e12(actual, expected);
     }
     assert!(r.breaches_cross_default_covenant && r.recommends_conditional_waiver_over_acceleration);
     assert_eq!(r, evaluate(&spec).unwrap());
@@ -35648,8 +34086,8 @@ fn cb_cross_default_acceleration_covenant_and_cure_waiver_game_regimes() {
             ..spec
         })
         .unwrap();
-        close(v.uncured_event_of_default_probability, 1.0 - cure);
-        close(
+        close_2e12(v.uncured_event_of_default_probability, 1.0 - cure);
+        close_2e12(
             v.equilibrium_expected_cb_recovery_value_per_100,
             cure * 78.0 + (1.0 - cure) * 77.0,
         );
@@ -35673,9 +34111,9 @@ fn cb_cross_default_acceleration_covenant_and_cure_waiver_game_regimes() {
         ..spec
     };
     let v = evaluate(&acceleration).unwrap();
-    close(v.conditional_waiver_package_expected_value_per_100, 36.0);
-    close(v.waiver_vs_acceleration_surplus_per_100, -64.0);
-    close(v.equilibrium_expected_cb_recovery_value_per_100, 82.0);
+    close_2e12(v.conditional_waiver_package_expected_value_per_100, 36.0);
+    close_2e12(v.waiver_vs_acceleration_surplus_per_100, -64.0);
+    close_2e12(v.equilibrium_expected_cb_recovery_value_per_100, 82.0);
     assert!(!v.recommends_conditional_waiver_over_acceleration);
     let tie = evaluate(&Spec {
         current_distressed_cb_dirty_price_per_100: 100.0,
@@ -35706,31 +34144,24 @@ fn cb_cross_default_acceleration_covenant_and_cure_waiver_game_regimes() {
         (0.0, 40.0),
         (0.05, 1.0),
     ];
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds_eps(
+        fields,
+        bounds,
+        0.001,
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo - 0.001,
-            hi + 0.001,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidMarketData(m))
-                if m == "CB cross-default acceleration covenant and cure waiver game input is invalid")
-            );
-        }
-    }
+        },
+        |_, _, v| {
+            assert_invalid_market_data_msg(
+                evaluate(&from_fields(v)),
+                "CB cross-default acceleration covenant and cure waiver game input is invalid",
+            )
+        },
+    );
 }
 
 #[test]
@@ -35747,19 +34178,12 @@ fn cb_pre_agm_record_date_sec_lending_recall_and_arb_unwind_squeeze_and_context_
         evaluate_cb_pre_agm_record_date_sec_lending_recall_and_arb_unwind_squeeze as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
-    assert_traits::<ccb::CbThreeLineDuplexPositionMachineSpec>();
-    assert_traits::<ccb::CbThreeLineDuplexPositionMachineReport>();
-    assert_traits::<ccb::CbRatingDowngradeForcedLiquidationReport>();
-    assert_traits::<ccb::CbAllotmentBridgeFinancingReport>();
-    let close = |actual: f64, expected: f64| {
-        assert!(
-            (actual - expected).abs() <= 2e-12 * expected.abs().max(1.0),
-            "{actual} != {expected}"
-        );
-    };
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<ccb::CbThreeLineDuplexPositionMachineSpec>();
+    assert_copy_serde::<ccb::CbThreeLineDuplexPositionMachineReport>();
+    assert_copy_serde::<ccb::CbRatingDowngradeForcedLiquidationReport>();
+    assert_copy_serde::<ccb::CbAllotmentBridgeFinancingReport>();
     let fields = [
         110.0, 100.0, 0.5, 1000.0, 0.5, 100.0, 55.0, 100.0, 200.0, 0.8,
     ];
@@ -35796,7 +34220,7 @@ fn cb_pre_agm_record_date_sec_lending_recall_and_arb_unwind_squeeze_and_context_
             .into_iter()
             .zip([200.0, 440.0, 1.0, 4.0, 100.0, 400.0, 0.1, 4.6 / 101.0, 1.96])
     {
-        close(actual, expected);
+        close_2e12(actual, expected);
     }
     assert!(r.post_squeeze_conversion_premium_rate < r.pre_squeeze_conversion_premium_rate);
     assert!(r.triggers_severe_pre_agm_basis_inversion);
@@ -35833,13 +34257,13 @@ fn cb_pre_agm_record_date_sec_lending_recall_and_arb_unwind_squeeze_and_context_
             ..spec
         })
         .unwrap();
-        close(v.daily_stock_buy_in_adv_participation, 2.0 / days as f64);
-        close(v.daily_cb_unwind_adv_participation, 8.0 / days as f64);
-        close(
+        close_2e12(v.daily_stock_buy_in_adv_participation, 2.0 / days as f64);
+        close_2e12(v.daily_cb_unwind_adv_participation, 8.0 / days as f64);
+        close_2e12(
             v.stock_short_squeeze_upward_impact_bps,
             100.0 * (2.0 / days as f64).sqrt(),
         );
-        close(
+        close_2e12(
             v.cb_forced_selling_downward_impact_bps,
             400.0 * (2.0 / days as f64).sqrt(),
         );
@@ -35860,11 +34284,11 @@ fn cb_pre_agm_record_date_sec_lending_recall_and_arb_unwind_squeeze_and_context_
     let v = evaluate(&extreme).unwrap();
     assert!(v.cb_forced_selling_downward_impact_bps > 10_000.0);
     let parity_after = 400.0 * (1.0 + v.stock_short_squeeze_upward_impact_bps * 1e-4);
-    close(
+    close_2e12(
         (1.0 + v.post_squeeze_conversion_premium_rate) * parity_after,
         1.0,
     );
-    close(
+    close_2e12(
         v.arb_book_double_squeeze_loss_per_100_yuan,
         399.0 + parity_after - 400.0,
     );
@@ -35880,31 +34304,24 @@ fn cb_pre_agm_record_date_sec_lending_recall_and_arb_unwind_squeeze_and_context_
         (5.0, 500.0),
         (0.0, 1.0),
     ];
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds_eps(
+        fields,
+        bounds,
+        0.001,
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo - 0.001,
-            hi + 0.001,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidMarketData(m))
-                if m == "CB pre-AGM record-date securities lending recall and arb unwind squeeze input is invalid")
-            );
-        }
-    }
+        },
+        |_, _, v| {
+            assert_invalid_market_data_msg(
+                evaluate(&from_fields(v)),
+                "CB pre-AGM record-date securities lending recall and arb unwind squeeze input is invalid",
+            )
+        },
+    );
     for days in [0, 11, usize::MAX] {
         assert!(
             evaluate(&Spec {
@@ -35915,28 +34332,16 @@ fn cb_pre_agm_record_date_sec_lending_recall_and_arb_unwind_squeeze_and_context_
         );
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let market = fixture_market(0.30);
     let mut engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -36005,13 +34410,13 @@ fn cb_pre_agm_record_date_sec_lending_recall_and_arb_unwind_squeeze_and_context_
         assert_eq!(s.stock_price, 10.0);
         assert_eq!(s.initial_conversion_price, 10.0);
         let d = dividend_value(&s).unwrap();
-        close(d.multi_frequency_final_conversion_price, 9.7);
+        close_2e12(d.multi_frequency_final_conversion_price, 9.7);
         assert!(d.time_weighted_parity_advancement_cny > 0.0);
         let s = allotment(&c).unwrap();
         assert_eq!(s.expected_debut_cb_price_per_100, dirty);
         let a = allotment_value(&s).unwrap();
         assert_eq!(a.allotted_cb_par_yuan, 100_000.0);
-        close(a.bridge_interest_cost_yuan, 80_000.0 * 0.04 * 7.0 / 365.0);
+        close_2e12(a.bridge_interest_cost_yuan, 80_000.0 * 0.04 * 7.0 / 365.0);
     }
     let mut changed = contract.clone();
     changed.state.conversion_price = 8.0;
@@ -36113,7 +34518,7 @@ fn cb_pre_agm_record_date_sec_lending_recall_and_arb_unwind_squeeze_and_context_
         19_336.0,
         193.36,
     ]) {
-        close(actual, expected);
+        close_2e12(actual, expected);
     }
     assert!(e.is_creation_arbitrage_profitable && !e.is_redemption_arbitrage_profitable);
     for s in [
@@ -36144,18 +34549,11 @@ fn cb_pre_agm_record_date_sec_lending_recall_and_arb_unwind_squeeze_and_context_
 fn cb_t4_capital_verification_abort_and_refund_interest_compensation_regimes() {
     use ccb::{
         CbT4CapitalVerificationAbortAndRefundInterestCompensationReport as Report,
-        CbT4CapitalVerificationAbortAndRefundInterestCompensationSpec as Spec, CcbError,
+        CbT4CapitalVerificationAbortAndRefundInterestCompensationSpec as Spec,
         evaluate_cb_t4_capital_verification_abort_and_refund_interest_compensation as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
-    let close = |actual: f64, expected: f64| {
-        assert!(
-            (actual - expected).abs() <= 2e-12 * expected.abs().max(1.0),
-            "{actual} != {expected}"
-        );
-    };
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [1000.0, 0.4, 0.4, 0.1, 0.003, 0.04, 2000.0, 0.02];
     let from_fields = |v: [f64; 8]| Spec {
         total_planned_issue_par_million_yuan: v[0],
@@ -36191,9 +34589,9 @@ fn cb_t4_capital_verification_abort_and_refund_interest_compensation_regimes() {
         111.0 / 365.0,
         40.0 + 103.6 / 365.0,
     ]) {
-        close(actual, expected);
+        close_2e12(actual, expected);
     }
-    close(
+    close_2e12(
         r.total_forfeited_par_million_yuan + r.total_paid_in_principal_refunded_million_yuan,
         1000.0,
     );
@@ -36217,7 +34615,7 @@ fn cb_t4_capital_verification_abort_and_refund_interest_compensation_regimes() {
         ..spec
     };
     let v = evaluate(&below).unwrap();
-    close(v.total_forfeiture_ratio_of_issue, 0.24);
+    close_2e12(v.total_forfeiture_ratio_of_issue, 0.24);
     assert!(!v.is_aborted_by_30pct_forfeiture_redline && !v.is_issuance_aborted_at_t4);
     assert_eq!(&outputs(v)[2..], &[0.0; 4]);
     let halted = evaluate(&Spec {
@@ -36226,7 +34624,7 @@ fn cb_t4_capital_verification_abort_and_refund_interest_compensation_regimes() {
     })
     .unwrap();
     assert!(!halted.is_aborted_by_30pct_forfeiture_redline && halted.is_issuance_aborted_at_t4);
-    close(halted.total_paid_in_principal_refunded_million_yuan, 760.0);
+    close_2e12(halted.total_paid_in_principal_refunded_million_yuan, 760.0);
     let fully_paid_halt = evaluate(&Spec {
         material_adverse_event_halt_before_t4: true,
         online_investor_forfeiture_ratio_of_public_pool: 0.0,
@@ -36258,7 +34656,7 @@ fn cb_t4_capital_verification_abort_and_refund_interest_compensation_regimes() {
         ..spec
     })
     .unwrap();
-    close(
+    close_2e12(
         no_stock_drop.preemptive_shareholder_uncompensated_total_loss_million_yuan,
         103.6 / 365.0,
     );
@@ -36269,7 +34667,7 @@ fn cb_t4_capital_verification_abort_and_refund_interest_compensation_regimes() {
     };
     let v = evaluate(&all_public_forfeit).unwrap();
     assert_eq!(v.total_paid_in_principal_refunded_million_yuan, 400.0);
-    close(
+    close_2e12(
         v.statutory_pboc_refund_interest_paid_million_yuan,
         400.0 * 0.003 * 7.0 / 365.0,
     );
@@ -36279,7 +34677,7 @@ fn cb_t4_capital_verification_abort_and_refund_interest_compensation_regimes() {
     })
     .unwrap();
     assert!(!v.is_issuance_aborted_at_t4);
-    close(v.total_forfeiture_ratio_of_issue, 0.05);
+    close_2e12(v.total_forfeiture_ratio_of_issue, 0.05);
     let bounds = [
         (50.0, 50_000.0),
         (0.0, 0.95),
@@ -36290,37 +34688,30 @@ fn cb_t4_capital_verification_abort_and_refund_interest_compensation_regimes() {
         (10.0, 100_000.0),
         (0.0, 0.25),
     ];
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
+    assert_field_bounds_eps(
+        fields,
+        bounds,
+        0.001,
+        |i, mut v| {
             if i == 2 {
                 v[3] = 0.0;
             }
             if i == 3 {
                 v[2] = 0.0;
             }
-            v[i] = endpoint;
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo - 0.001,
-            hi + 0.001,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidMarketData(m))
-                if m == "CB T+4 capital verification abort and refund interest compensation input is invalid")
-            );
-        }
-    }
+        },
+        |_, _, v| {
+            assert_invalid_market_data_msg(
+                evaluate(&from_fields(v)),
+                "CB T+4 capital verification abort and refund interest compensation input is invalid",
+            )
+        },
+    );
     assert!(
         evaluate(&Spec {
             online_investor_forfeiture_ratio_of_public_pool: 0.91,
@@ -36335,7 +34726,7 @@ fn cb_t4_capital_verification_abort_and_refund_interest_compensation_regimes() {
             ..spec
         })
         .unwrap();
-        close(
+        close_2e12(
             v.statutory_pboc_refund_interest_paid_million_yuan,
             (400.0 * shareholder_days as f64 + 300.0 * online_days as f64) * 0.003 / 365.0,
         );
@@ -36367,27 +34758,20 @@ fn cb_broker_proprietary_ficc_year_end_profit_lock_and_stop_loss_derisking_and_c
         CbBrokerProprietaryFiccYearEndProfitLockAndStopLossDeRiskingReport as Report,
         CbBrokerProprietaryFiccYearEndProfitLockAndStopLossDeRiskingSpec as Spec,
         CbRegistrationRegimeSectorNegativeListAndIssuanceCapSpec as Registration,
-        CbSoeNavFloorAndImpairmentResetUnlockSpec as Soe, CcbError,
+        CbSoeNavFloorAndImpairmentResetUnlockSpec as Soe,
         evaluate_cb_broker_proprietary_ficc_year_end_profit_lock_and_stop_loss_derisking as evaluate,
         evaluate_cb_registration_regime_sector_negative_list_and_issuance_cap as registration_value,
         evaluate_cb_soe_nav_floor_and_impairment_reset_unlock as soe_value,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
-    assert_traits::<Registration>();
-    assert_traits::<Soe>();
-    assert_traits::<ccb::CbShareBuybackCancellationAntiDilutionReport>();
-    assert_traits::<ccb::CbBankCet1CapitalConversionReport>();
-    assert_traits::<ccb::CbAdditionalPutFundraisingChangeReport>();
-    assert_traits::<ccb::CbBankruptcyReorganizationWaterfallReport>();
-    let close = |actual: f64, expected: f64| {
-        assert!(
-            (actual - expected).abs() <= 2e-12 * expected.abs().max(1.0),
-            "{actual} != {expected}"
-        );
-    };
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<Registration>();
+    assert_copy_serde::<Soe>();
+    assert_copy_serde::<ccb::CbShareBuybackCancellationAntiDilutionReport>();
+    assert_copy_serde::<ccb::CbBankCet1CapitalConversionReport>();
+    assert_copy_serde::<ccb::CbAdditionalPutFundraisingChangeReport>();
+    assert_copy_serde::<ccb::CbBankruptcyReorganizationWaterfallReport>();
     let fields = [
         120.0, 100.0, 2000.0, 0.12, 0.06, 0.02, 0.08, 0.6, 200.0, 80.0,
     ];
@@ -36430,7 +34814,7 @@ fn cb_broker_proprietary_ficc_year_end_profit_lock_and_stop_loss_derisking_and_c
         80.0 * trim.sqrt(),
         120.0 - 0.8 * trim.sqrt(),
     ]) {
-        close(actual, expected);
+        close_2e12(actual, expected);
     }
     assert!(!r.is_stop_loss_risk_officer_override_active);
     assert!(r.profit_locking_reduction_fraction > 0.0);
@@ -36463,8 +34847,8 @@ fn cb_broker_proprietary_ficc_year_end_profit_lock_and_stop_loss_derisking_and_c
             ..spec
         })
         .unwrap();
-        close(v.stop_loss_mandatory_cut_fraction, cut);
-        close(v.total_prop_desk_de_risking_fraction, trim.max(cut));
+        close_2e12(v.stop_loss_mandatory_cut_fraction, cut);
+        close_2e12(v.total_prop_desk_de_risking_fraction, trim.max(cut));
         assert_eq!(v.is_stop_loss_risk_officer_override_active, override_active);
     }
     for days in [1, 15, 16, 242] {
@@ -36475,7 +34859,7 @@ fn cb_broker_proprietary_ficc_year_end_profit_lock_and_stop_loss_derisking_and_c
         })
         .unwrap();
         assert_eq!(v.prop_desk_net_selling_flow_million_yuan, 2000.0);
-        close(
+        close_2e12(
             v.daily_selling_to_market_turnover_ratio,
             10.0 / days.min(15) as f64,
         );
@@ -36513,31 +34897,23 @@ fn cb_broker_proprietary_ficc_year_end_profit_lock_and_stop_loss_derisking_and_c
         (5.0, 50_000.0),
         (5.0, 300.0),
     ];
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo.next_down(),
-            hi.next_up(),
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidMarketData(m))
-                if m == "CB broker proprietary FICC year-end profit lock and stop-loss de-risking input is invalid")
-            );
-        }
-    }
+        },
+        |_, _, v| {
+            assert_invalid_market_data_msg(
+                evaluate(&from_fields(v)),
+                "CB broker proprietary FICC year-end profit lock and stop-loss de-risking input is invalid",
+            )
+        },
+    );
     for days in [0, 243, usize::MAX] {
         assert!(
             evaluate(&Spec {
@@ -36548,28 +34924,16 @@ fn cb_broker_proprietary_ficc_year_end_profit_lock_and_stop_loss_derisking_and_c
         );
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let market = fixture_market(0.30);
     let mut engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -36641,7 +35005,7 @@ fn cb_broker_proprietary_ficc_year_end_profit_lock_and_stop_loss_derisking_and_c
         let s = soe(&c).unwrap();
         assert_eq!(s.current_conversion_price_yuan, 10.0);
         assert_eq!(s.current_stock_price_yuan, 10.0);
-        close(soe_value(&s).unwrap().post_report_audited_bps_yuan, 9.5);
+        close_2e12(soe_value(&s).unwrap().post_report_audited_bps_yuan, 9.5);
     }
     for (principal, expected) in [(1.0, 50.0), (500.0, 500.0), (1e6, 50_000.0)] {
         let mut changed = contract.clone();
@@ -36738,18 +35102,11 @@ fn cb_broker_proprietary_ficc_year_end_profit_lock_and_stop_loss_derisking_and_c
 fn cb_mandatory_put_cancellation_no_resale_and_surviving_float_ratchet_regimes() {
     use ccb::{
         CbMandatoryPutCancellationNoResaleAndSurvivingFloatRatchetReport as Report,
-        CbMandatoryPutCancellationNoResaleAndSurvivingFloatRatchetSpec as Spec, CcbError,
+        CbMandatoryPutCancellationNoResaleAndSurvivingFloatRatchetSpec as Spec,
         evaluate_cb_mandatory_put_cancellation_no_resale_and_surviving_float_ratchet as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
-    let close = |actual: f64, expected: f64| {
-        assert!(
-            (actual - expected).abs() <= 2e-12 * expected.abs().max(1.0),
-            "{actual} != {expected}"
-        );
-    };
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [1000.0, 0.9, 103.0, 500.0, 0.6, 10.0, 5.0, 4.0, 95.0, 8.0];
     let from_fields = |v: [f64; 10]| Spec {
         pre_put_outstanding_cb_par_million_yuan: v[0],
@@ -36787,7 +35144,7 @@ fn cb_mandatory_put_cancellation_no_resale_and_surviving_float_ratchet_regimes()
         8.0 * 2.0_f64.ln(),
         95.0 + 8.0 * 2.0_f64.ln(),
     ]) {
-        close(actual, expected);
+        close_2e12(actual, expected);
     }
     assert!(r.enters_sub_200m_micro_float_regime);
     assert!(r.controller_dilution_relief_from_cancellation_pct > 0.0);
@@ -36825,11 +35182,11 @@ fn cb_mandatory_put_cancellation_no_resale_and_surviving_float_ratchet_regimes()
             ..spec
         })
         .unwrap();
-        close(
+        close_2e12(
             v.surviving_float_scarcity_valuation_uplift_per_100,
             8.0 * (200.0_f64 / 15.0).ln(),
         );
-        close(
+        close_2e12(
             v.permanently_cancelled_cb_par_million_yuan
                 + v.surviving_unconverted_cb_par_million_yuan,
             par,
@@ -36867,10 +35224,10 @@ fn cb_mandatory_put_cancellation_no_resale_and_surviving_float_ratchet_regimes()
         (70.0, 200.0),
         (0.0, 30.0),
     ];
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |i, mut v| {
             if i == 5 {
                 v[6] = 0.5;
             }
@@ -36882,22 +35239,14 @@ fn cb_mandatory_put_cancellation_no_resale_and_surviving_float_ratchet_regimes()
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo.next_down(),
-            hi.next_up(),
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(evaluate(&from_fields(v)), Err(CcbError::InvalidMarketData(m))
-                if m == "CB mandatory put cancellation no-resale and surviving float ratchet input is invalid")
-            );
-        }
-    }
+        },
+        |_, _, v| {
+            assert_invalid_market_data_msg(
+                evaluate(&from_fields(v)),
+                "CB mandatory put cancellation no-resale and surviving float ratchet input is invalid",
+            )
+        },
+    );
     assert!(
         evaluate(&Spec {
             target_post_reset_conversion_price_yuan: 10.0_f64.next_up(),
@@ -36923,32 +35272,28 @@ fn cb_anti_dilution_rounding_cumulative_drift_and_carryover_and_context_bridge()
         evaluate_cb_anti_dilution_rounding_cumulative_drift_and_carryover as evaluate,
         evaluate_cb_three_line_duplex_state_machine_and_tranche_allocation as duplex_value,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
-    assert_traits::<ccb::CbFinalYearMaturityVsConversionSprintSpec>();
-    assert_traits::<ccb::CbFinalYearMaturityVsConversionSprintReport>();
-    assert_traits::<ccb::CbMultiFactorAlphaModelSpec>();
-    assert_traits::<ccb::CbMultiFactorAlphaModelReport>();
-    assert_traits::<ccb::CbShareRepurchaseCancellationAdjustmentSpec>();
-    assert_traits::<ccb::CbShareRepurchaseCancellationAdjustmentReport>();
-    assert_traits::<ccb::CbMarginShortMaintenanceStressSpec>();
-    assert_traits::<ccb::CbMarginShortMaintenanceStressReport>();
-    assert_traits::<ccb::CbConditionalPutCounterResetDefenseSpec>();
-    assert_traits::<ccb::CbConditionalPutCounterResetDefenseReport>();
-    assert_traits::<ccb::CbExchangeRepoStandardBondHaircutSpec>();
-    assert_traits::<ccb::CbExchangeRepoStandardBondHaircutReport>();
-    assert_traits::<ccb::CbDividendVsBonusSplitAsymmetrySpec>();
-    assert_traits::<ccb::CbDividendVsBonusSplitAsymmetryReport>();
-    assert_traits::<ccb::CbHolderStructureChipOverhangSpec>();
-    assert_traits::<ccb::CbHolderStructureChipOverhangReport>();
-    assert_traits::<ccb::CbIntradaySuspensionCircuitBreakerSpec>();
-    assert_traits::<ccb::CbIntradaySuspensionCircuitBreakerReport>();
-    assert_traits::<ccb::CbBlockTradeDiscountBridgeArbSpec>();
-    assert_traits::<ccb::CbBlockTradeDiscountBridgeArbReport>();
-    let close = |a: f64, b: f64| {
-        assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
-    };
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<ccb::CbFinalYearMaturityVsConversionSprintSpec>();
+    assert_copy_serde::<ccb::CbFinalYearMaturityVsConversionSprintReport>();
+    assert_copy_serde::<ccb::CbMultiFactorAlphaModelSpec>();
+    assert_copy_serde::<ccb::CbMultiFactorAlphaModelReport>();
+    assert_copy_serde::<ccb::CbShareRepurchaseCancellationAdjustmentSpec>();
+    assert_copy_serde::<ccb::CbShareRepurchaseCancellationAdjustmentReport>();
+    assert_copy_serde::<ccb::CbMarginShortMaintenanceStressSpec>();
+    assert_copy_serde::<ccb::CbMarginShortMaintenanceStressReport>();
+    assert_copy_serde::<ccb::CbConditionalPutCounterResetDefenseSpec>();
+    assert_copy_serde::<ccb::CbConditionalPutCounterResetDefenseReport>();
+    assert_copy_serde::<ccb::CbExchangeRepoStandardBondHaircutSpec>();
+    assert_copy_serde::<ccb::CbExchangeRepoStandardBondHaircutReport>();
+    assert_copy_serde::<ccb::CbDividendVsBonusSplitAsymmetrySpec>();
+    assert_copy_serde::<ccb::CbDividendVsBonusSplitAsymmetryReport>();
+    assert_copy_serde::<ccb::CbHolderStructureChipOverhangSpec>();
+    assert_copy_serde::<ccb::CbHolderStructureChipOverhangReport>();
+    assert_copy_serde::<ccb::CbIntradaySuspensionCircuitBreakerSpec>();
+    assert_copy_serde::<ccb::CbIntradaySuspensionCircuitBreakerReport>();
+    assert_copy_serde::<ccb::CbBlockTradeDiscountBridgeArbSpec>();
+    assert_copy_serde::<ccb::CbBlockTradeDiscountBridgeArbReport>();
     let fields = [10.0, 12.0, 115.0, 0.127, 0.2, 0.03, 0.01, 8.0];
     let from_fields = |v: [f64; 8]| Spec {
         initial_conversion_price_yuan: v[0],
@@ -36996,13 +35341,13 @@ fn cb_anti_dilution_rounding_cumulative_drift_and_carryover_and_context_bridge()
         parity_after - 120.0,
         (parity_after - 120.0) / 115.0 * 10_000.0 - 8.0,
     ]) {
-        close(a, b);
+        close_2e12(a, b);
     }
     assert!(!r.adjustment_deferred_by_threshold);
     assert!(r.ex_dividend_jump_arbitrage_attractive);
     assert_eq!(r, evaluate(&spec).unwrap());
     for cycles in [1, 6] {
-        close(
+        close_2e12(
             evaluate(&Spec {
                 remaining_dividend_cycles_to_maturity: cycles,
                 ..spec
@@ -37026,8 +35371,8 @@ fn cb_anti_dilution_rounding_cumulative_drift_and_carryover_and_context_bridge()
     })
     .unwrap();
     assert_eq!(tie.effective_rounded_conversion_price_yuan, 9.88);
-    close(tie.single_cycle_rounding_error_yuan, 0.005);
-    close(tie.cumulative_multi_year_rounding_drift_yuan, 0.025);
+    close_2e12(tie.single_cycle_rounding_error_yuan, 0.005);
+    close_2e12(tie.cumulative_multi_year_rounding_drift_yuan, 0.025);
     let small = Spec {
         initial_conversion_price_yuan: 12.5,
         cash_dividend_per_share_yuan: 0.0625,
@@ -37094,10 +35439,10 @@ fn cb_anti_dilution_rounding_cumulative_drift_and_carryover_and_context_bridge()
         assert!(matches!(evaluate(s), Err(CcbError::InvalidMarketData(m))
         if m == "invalid cb anti dilution rounding cumulative drift and carryover inputs"))
     };
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |i, mut v| {
             if i == 3 || i == 5 {
                 v[0] = 500.0;
                 v[1] = 500.0;
@@ -37107,19 +35452,9 @@ fn cb_anti_dilution_rounding_cumulative_drift_and_carryover_and_context_bridge()
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo.next_down(),
-            hi.next_up(),
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            rejects(&from_fields(v));
-        }
-    }
+        },
+        |_, _, v| rejects(&from_fields(v)),
+    );
     for cycles in [0, 7, usize::MAX] {
         rejects(&Spec {
             remaining_dividend_cycles_to_maturity: cycles,
@@ -37149,28 +35484,16 @@ fn cb_anti_dilution_rounding_cumulative_drift_and_carryover_and_context_bridge()
         );
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let market = fixture_market(0.30);
     let mut engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -37404,10 +35727,8 @@ fn cb_securities_law_art44_short_swing_two_way_lockup_and_disgorgement_regimes()
         CbSecuritiesLawArt44ShortSwingTwoWayLockupAndDisgorgementSpec as Spec, CcbError,
         evaluate_cb_securities_law_art44_short_swing_two_way_lockup_and_disgorgement as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         0.05, 100.0, 90.0, 10.0, 500.0, 8.0, 50.0, 120.0, 1500.0, 11.0, 0.03, 0.3,
     ];
@@ -37446,7 +35767,7 @@ fn cb_securities_law_art44_short_swing_two_way_lockup_and_disgorgement_regimes()
         .into_iter()
         .zip([1000.0, 9.0, 500.0, 12.0, 1500.0, 8.0, 12.0, 6000.0, carry])
     {
-        close(a, b);
+        close_2e12(a, b);
     }
     assert!(r.subject_to_article_44_short_swing_rule);
     assert_eq!(r.remaining_lockup_calendar_days, 120);
@@ -37509,7 +35830,7 @@ fn cb_securities_law_art44_short_swing_two_way_lockup_and_disgorgement_regimes()
         assert_eq!(v.matched_short_swing_equivalent_shares, quantity);
         assert_eq!(v.statutory_lowest_buy_price_per_share_yuan, buy);
         assert_eq!(v.statutory_highest_sell_price_per_share_yuan, sell);
-        close(v.gross_disgorgement_clawback_yuan, quantity * (sell - buy));
+        close_2e12(v.gross_disgorgement_clawback_yuan, quantity * (sell - buy));
         assert!(v.conversion_only_exempt_from_short_swing);
     }
     // Inactive instruments must not supply the extrema despite their price placeholders.
@@ -37561,7 +35882,7 @@ fn cb_securities_law_art44_short_swing_two_way_lockup_and_disgorgement_regimes()
             ..spec
         })
         .unwrap();
-        close(
+        close_2e12(
             v.gross_disgorgement_clawback_yuan,
             1500.0 * (sale - 8.0).max(0.0),
         );
@@ -37585,28 +35906,18 @@ fn cb_securities_law_art44_short_swing_two_way_lockup_and_disgorgement_regimes()
         assert!(matches!(evaluate(s), Err(CcbError::InvalidMarketData(m))
         if m == "invalid cb securities law art44 short swing two way lockup and disgorgement inputs"))
     };
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo.next_down(),
-            hi.next_up(),
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            rejects(&from_fields(v));
-        }
-    }
+        },
+        |_, _, v| rejects(&from_fields(v)),
+    );
     rejects(&Spec {
         cb_lots_purchased_within_6m: 0.0,
         stock_shares_purchased_within_6m: 0.0,
@@ -37634,68 +35945,66 @@ fn cb_bond_fund_leverage_tier_cap_and_shadow_nav_deviation_squeeze_and_context_b
         CbSecuritiesLawArt44ShortSwingTwoWayLockupAndDisgorgementSpec as ShortSwing, CcbError,
         evaluate_cb_bond_fund_leverage_tier_cap_and_shadow_nav_deviation_squeeze as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
-    assert_traits::<ccb::CbMajorAssetRestructuringEventSpec>();
-    assert_traits::<ccb::CbMajorAssetRestructuringEventReport>();
-    assert_traits::<ccb::CbRatingDowngradeForcedSellingSpec>();
-    assert_traits::<ccb::CbRatingDowngradeForcedSellingReport>();
-    assert_traits::<ccb::CbShareholderEquityPledgePressureSpec>();
-    assert_traits::<ccb::CbShareholderEquityPledgePressureReport>();
-    assert_traits::<ccb::CbSubNewListingGoldenPitSpec>();
-    assert_traits::<ccb::CbSubNewListingGoldenPitReport>();
-    assert_traits::<ccb::CbPrimaryUnderwritingAndForfeitureSpec>();
-    assert_traits::<ccb::CbPrimaryUnderwritingAndForfeitureReport>();
-    assert_traits::<ccb::CbSectorMomentumRotationSpec>();
-    assert_traits::<ccb::CbSectorMomentumRotationReport>();
-    assert_traits::<ccb::CbDownwardResetEgmVotingGameSpec>();
-    assert_traits::<ccb::CbDownwardResetEgmVotingGameReport>();
-    assert_traits::<ccb::CbPutDeclarationVsSecondarySaleSpec>();
-    assert_traits::<ccb::CbPutDeclarationVsSecondarySaleReport>();
-    assert_traits::<ccb::CbVsExchangeableBondRelativeValueSpec>();
-    assert_traits::<ccb::CbVsExchangeableBondRelativeValueReport>();
-    assert_traits::<ccb::CbNonResetCommitmentExpiryCountdownSpec>();
-    assert_traits::<ccb::CbNonResetCommitmentExpiryCountdownReport>();
-    assert_traits::<ccb::CbAdditionalPutFundraisingChangeLegacySpec>();
-    assert_traits::<ccb::CbAdditionalPutFundraisingChangeLegacyReport>();
-    assert_traits::<ccb::CbSmallCapSpeculativeBubbleRiskSpec>();
-    assert_traits::<ccb::CbSmallCapSpeculativeBubbleRiskReport>();
-    assert_traits::<ccb::CbBankCet1CapitalConversionGameSpec>();
-    assert_traits::<ccb::CbBankCet1CapitalConversionGameReport>();
-    assert_traits::<ccb::CbInstitutionalCrowdingAndHerdingSpec>();
-    assert_traits::<ccb::CbInstitutionalCrowdingAndHerdingReport>();
-    assert_traits::<ccb::CbSubParCreditDistressTriageSpec>();
-    assert_traits::<ccb::CbSubParCreditDistressTriageReport>();
-    assert_traits::<ccb::CbNonRedemptionCommitmentWindowSpec>();
-    assert_traits::<ccb::CbNonRedemptionCommitmentWindowReport>();
-    assert_traits::<ccb::CbConditionalPutWindowAndAccrualGameSpec>();
-    assert_traits::<ccb::CbConditionalPutWindowAndAccrualGameReport>();
-    assert_traits::<ccb::CbElasticityConvexityAsymmetrySpec>();
-    assert_traits::<ccb::CbElasticityConvexityAsymmetryReport>();
-    assert_traits::<ccb::CbFractionalShareConversionRoundingArbSpec>();
-    assert_traits::<ccb::CbFractionalShareConversionRoundingArbReport>();
-    assert_traits::<ccb::CbShortSaleLendingRegimeSwitchSpec>();
-    assert_traits::<ccb::CbShortSaleLendingRegimeSwitchReport>();
-    assert_traits::<ccb::CbGuaranteeAndPledgeCreditEnhancementSpec>();
-    assert_traits::<ccb::CbGuaranteeAndPledgeCreditEnhancementReport>();
-    assert_traits::<ccb::CbPreIssuanceRightsPlacementSafetyCushionSpec>();
-    assert_traits::<ccb::CbPreIssuanceRightsPlacementSafetyCushionReport>();
-    assert_traits::<ccb::CbFollowOnOfferingConversionPriceShiftSpec>();
-    assert_traits::<ccb::CbFollowOnOfferingConversionPriceShiftReport>();
-    assert_traits::<ccb::CbIndexEnhancementActiveBudgetSpec>();
-    assert_traits::<ccb::CbIndexEnhancementActiveBudgetReport>();
-    assert_traits::<ccb::CbBondholderMeetingResolutionGameSpec>();
-    assert_traits::<ccb::CbBondholderMeetingResolutionGameReport>();
-    assert_traits::<ccb::CbImpliedVsRealizedVolDispersionSpec>();
-    assert_traits::<ccb::CbImpliedVsRealizedVolDispersionReport>();
-    assert_traits::<ccb::CbSpinOffSubsidiaryListingEventSpec>();
-    assert_traits::<ccb::CbSpinOffSubsidiaryListingEventReport>();
-    assert_traits::<ccb::CbThreeQuadrantStyleAllocationSpec>();
-    assert_traits::<ccb::CbThreeQuadrantStyleAllocationReport>();
-    assert_traits::<ccb::CbEquityIncentiveCatalystAlignmentSpec>();
-    assert_traits::<ccb::CbEquityIncentiveCatalystAlignmentReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<ccb::CbMajorAssetRestructuringEventSpec>();
+    assert_copy_serde::<ccb::CbMajorAssetRestructuringEventReport>();
+    assert_copy_serde::<ccb::CbRatingDowngradeForcedSellingSpec>();
+    assert_copy_serde::<ccb::CbRatingDowngradeForcedSellingReport>();
+    assert_copy_serde::<ccb::CbShareholderEquityPledgePressureSpec>();
+    assert_copy_serde::<ccb::CbShareholderEquityPledgePressureReport>();
+    assert_copy_serde::<ccb::CbSubNewListingGoldenPitSpec>();
+    assert_copy_serde::<ccb::CbSubNewListingGoldenPitReport>();
+    assert_copy_serde::<ccb::CbPrimaryUnderwritingAndForfeitureSpec>();
+    assert_copy_serde::<ccb::CbPrimaryUnderwritingAndForfeitureReport>();
+    assert_copy_serde::<ccb::CbSectorMomentumRotationSpec>();
+    assert_copy_serde::<ccb::CbSectorMomentumRotationReport>();
+    assert_copy_serde::<ccb::CbDownwardResetEgmVotingGameSpec>();
+    assert_copy_serde::<ccb::CbDownwardResetEgmVotingGameReport>();
+    assert_copy_serde::<ccb::CbPutDeclarationVsSecondarySaleSpec>();
+    assert_copy_serde::<ccb::CbPutDeclarationVsSecondarySaleReport>();
+    assert_copy_serde::<ccb::CbVsExchangeableBondRelativeValueSpec>();
+    assert_copy_serde::<ccb::CbVsExchangeableBondRelativeValueReport>();
+    assert_copy_serde::<ccb::CbNonResetCommitmentExpiryCountdownSpec>();
+    assert_copy_serde::<ccb::CbNonResetCommitmentExpiryCountdownReport>();
+    assert_copy_serde::<ccb::CbAdditionalPutFundraisingChangeLegacySpec>();
+    assert_copy_serde::<ccb::CbAdditionalPutFundraisingChangeLegacyReport>();
+    assert_copy_serde::<ccb::CbSmallCapSpeculativeBubbleRiskSpec>();
+    assert_copy_serde::<ccb::CbSmallCapSpeculativeBubbleRiskReport>();
+    assert_copy_serde::<ccb::CbBankCet1CapitalConversionGameSpec>();
+    assert_copy_serde::<ccb::CbBankCet1CapitalConversionGameReport>();
+    assert_copy_serde::<ccb::CbInstitutionalCrowdingAndHerdingSpec>();
+    assert_copy_serde::<ccb::CbInstitutionalCrowdingAndHerdingReport>();
+    assert_copy_serde::<ccb::CbSubParCreditDistressTriageSpec>();
+    assert_copy_serde::<ccb::CbSubParCreditDistressTriageReport>();
+    assert_copy_serde::<ccb::CbNonRedemptionCommitmentWindowSpec>();
+    assert_copy_serde::<ccb::CbNonRedemptionCommitmentWindowReport>();
+    assert_copy_serde::<ccb::CbConditionalPutWindowAndAccrualGameSpec>();
+    assert_copy_serde::<ccb::CbConditionalPutWindowAndAccrualGameReport>();
+    assert_copy_serde::<ccb::CbElasticityConvexityAsymmetrySpec>();
+    assert_copy_serde::<ccb::CbElasticityConvexityAsymmetryReport>();
+    assert_copy_serde::<ccb::CbFractionalShareConversionRoundingArbSpec>();
+    assert_copy_serde::<ccb::CbFractionalShareConversionRoundingArbReport>();
+    assert_copy_serde::<ccb::CbShortSaleLendingRegimeSwitchSpec>();
+    assert_copy_serde::<ccb::CbShortSaleLendingRegimeSwitchReport>();
+    assert_copy_serde::<ccb::CbGuaranteeAndPledgeCreditEnhancementSpec>();
+    assert_copy_serde::<ccb::CbGuaranteeAndPledgeCreditEnhancementReport>();
+    assert_copy_serde::<ccb::CbPreIssuanceRightsPlacementSafetyCushionSpec>();
+    assert_copy_serde::<ccb::CbPreIssuanceRightsPlacementSafetyCushionReport>();
+    assert_copy_serde::<ccb::CbFollowOnOfferingConversionPriceShiftSpec>();
+    assert_copy_serde::<ccb::CbFollowOnOfferingConversionPriceShiftReport>();
+    assert_copy_serde::<ccb::CbIndexEnhancementActiveBudgetSpec>();
+    assert_copy_serde::<ccb::CbIndexEnhancementActiveBudgetReport>();
+    assert_copy_serde::<ccb::CbBondholderMeetingResolutionGameSpec>();
+    assert_copy_serde::<ccb::CbBondholderMeetingResolutionGameReport>();
+    assert_copy_serde::<ccb::CbImpliedVsRealizedVolDispersionSpec>();
+    assert_copy_serde::<ccb::CbImpliedVsRealizedVolDispersionReport>();
+    assert_copy_serde::<ccb::CbSpinOffSubsidiaryListingEventSpec>();
+    assert_copy_serde::<ccb::CbSpinOffSubsidiaryListingEventReport>();
+    assert_copy_serde::<ccb::CbThreeQuadrantStyleAllocationSpec>();
+    assert_copy_serde::<ccb::CbThreeQuadrantStyleAllocationReport>();
+    assert_copy_serde::<ccb::CbEquityIncentiveCatalystAlignmentSpec>();
+    assert_copy_serde::<ccb::CbEquityIncentiveCatalystAlignmentReport>();
     let fields = [1000.0, 1400.0, 0.2, 50.0, 0.2, 10.0, 100.0, 120.0, 0.5];
     let from_fields = |v: [f64; 9]| Spec {
         initial_fund_net_assets_million_yuan: v[0],
@@ -37748,7 +36057,7 @@ fn cb_bond_fund_leverage_tier_cap_and_shadow_nav_deviation_squeeze_and_context_b
             trough,
             (120.0 - trough) / trough * 5000.0,
         ]) {
-            close(a, b);
+            close_2e12(a, b);
         }
         assert!(r.triggers_25bps_shadow_nav_rebalance_corridor);
         assert_eq!(r.triggers_50bps_shadow_nav_revaluation_event, !closed);
@@ -37795,14 +36104,14 @@ fn cb_bond_fund_leverage_tier_cap_and_shadow_nav_deviation_squeeze_and_context_b
             ..spec
         })
         .unwrap();
-        close(
+        close_2e12(
             r.mandatory_deleveraging_asset_sale_million_yuan,
             if closed { 800.0 } else { 1040.0 },
         );
         assert_eq!(r.total_forced_cb_liquidation_million_yuan, 440.0);
         assert_eq!(r.forced_cb_fire_sale_impact_bps, 1500.0);
         assert_eq!(r.fire_sale_trough_cb_price_yuan, 102.0);
-        close(
+        close_2e12(
             r.expected_liquidity_provider_rebound_return_bps,
             18.0 / 102.0 * 5000.0,
         );
@@ -37822,55 +36131,33 @@ fn cb_bond_fund_leverage_tier_cap_and_shadow_nav_deviation_squeeze_and_context_b
         assert!(matches!(evaluate(s), Err(CcbError::InvalidMarketData(m))
             if m == "invalid cb bond fund leverage tier cap and shadow nav deviation squeeze inputs"));
     };
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |i, mut v| {
             if i == 0 {
-                v[1] = 1.4 * endpoint;
-                v[3] = 0.05 * endpoint;
+                v[1] = 1.4 * v[i];
+                v[3] = 0.05 * v[i];
             }
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo.next_down(),
-            hi.next_up(),
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            rejects(&from_fields(v));
-        }
-    }
+        },
+        |_, _, v| rejects(&from_fields(v)),
+    );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let market = fixture_market(0.30);
     let mut engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -38117,10 +36404,8 @@ fn cb_cross_market_custody_transfer_and_dual_code_subscription_transit_gap_risk(
         CbCrossMarketCustodyTransferAndDualCodeSubscriptionSpec as Spec, CcbError,
         evaluate_cb_cross_market_custody_transfer_and_dual_code_subscription as evaluate,
     };
-    fn assert_traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    assert_traits::<Spec>();
-    assert_traits::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [500.0, 1500.0, 120.0, 0.5, 0.02, 0.05, 100.0, 2.0, 50.0];
     let from_fields = |v: [f64; 9]| Spec {
         priority_allotment_code_lots: v[0],
@@ -38167,13 +36452,13 @@ fn cb_cross_market_custody_transfer_and_dual_code_subscription_transit_gap_risk(
             gain,
             gain / 24.0,
         ]) {
-            close(a, b);
+            close_2e12(a, b);
         }
-        close(
+        close_2e12(
             r.transit_freeze_financing_cost_yuan,
             one.transit_freeze_financing_cost_yuan * days as f64,
         );
-        close(
+        close_2e12(
             r.transit_freeze_99pct_unhedged_gap_risk_yuan,
             one.transit_freeze_99pct_unhedged_gap_risk_yuan * (days as f64).sqrt(),
         );
@@ -38241,28 +36526,18 @@ fn cb_cross_market_custody_transfer_and_dual_code_subscription_transit_gap_risk(
         assert!(matches!(evaluate(s), Err(CcbError::InvalidMarketData(m))
             if m == "invalid cb cross market custody transfer and dual code subscription inputs"));
     };
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo.next_down(),
-            hi.next_up(),
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            rejects(&from_fields(v));
-        }
-    }
+        },
+        |_, _, v| rejects(&from_fields(v)),
+    );
     for days in [0, 6, usize::MAX] {
         rejects(&Spec {
             transit_freeze_trading_days: days,
@@ -38307,45 +36582,43 @@ fn cb_bondholder_meeting_collateral_release_and_consent_fee_and_context_bridge()
         evaluate_cb_cross_market_custody_transfer_and_dual_code_subscription as transfer_value,
         evaluate_cb_targeted_merger_bidirectional_reset_and_earnout_clawback as merger_value,
     };
-    fn copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    copy_serde::<ccb::CbCrossAssetBottomFishingAllocationSpec>();
-    copy_serde::<ccb::CbCrossAssetBottomFishingAllocationReport>();
-    copy_serde::<ccb::CbCompoundInstrumentAccountingBifurcationSpec>();
-    copy_serde::<ccb::CbCompoundInstrumentAccountingBifurcationReport>();
-    copy_serde::<ccb::CbDownwardResetPropensityPredictionSpec>();
-    copy_serde::<ccb::CbDownwardResetPropensityPredictionReport>();
-    copy_serde::<ccb::CbIfConvertedDilutedEpsAccountingSpec>();
-    copy_serde::<ccb::CbIfConvertedDilutedEpsAccountingReport>();
-    copy_serde::<ccb::CbBarbellDriftRebalancingEngineSpec>();
-    copy_serde::<ccb::CbBarbellDriftRebalancingEngineReport>();
-    copy_serde::<ccb::CbRefinancingRolloverBridgeSpec>();
-    copy_serde::<ccb::CbRefinancingRolloverBridgeReport>();
-    copy_serde::<ccb::CbMacroErpAndValuationRegimeSpec>();
-    copy_serde::<ccb::CbMacroErpAndValuationRegimeReport>();
-    copy_serde::<ccb::CbConversionDeleveragingImpactSpec>();
-    copy_serde::<ccb::CbConversionDeleveragingImpactReport>();
-    copy_serde::<ccb::CbSubNewListingPremiumDecaySpec>();
-    copy_serde::<ccb::CbSubNewListingPremiumDecayReport>();
-    copy_serde::<ccb::CbPutLiquidityBackstopCoverageSpec>();
-    copy_serde::<ccb::CbPutLiquidityBackstopCoverageReport>();
-    copy_serde::<ccb::CbStockLimitUpSpilloverSpec>();
-    copy_serde::<ccb::CbStockLimitUpSpilloverReport>();
-    copy_serde::<ccb::CbCallRedemptionTradingHaltWindowSpec>();
-    copy_serde::<ccb::CbCallRedemptionTradingHaltWindowReport>();
-    copy_serde::<ccb::CbCsdcStandardBondRepoHaircutSpec>();
-    copy_serde::<ccb::CbCsdcStandardBondRepoHaircutReport>();
-    copy_serde::<ccb::CbResetDualAnchorRatchetGameSpec>();
-    copy_serde::<ccb::CbResetDualAnchorRatchetGameReport>();
-    copy_serde::<ccb::CbInsiderShortSwingLockupAndBlockTradeSpec>();
-    copy_serde::<ccb::CbInsiderShortSwingLockupAndBlockTradeReport>();
-    copy_serde::<ccb::CbUnifiedContractBridgeReport>();
-    copy_serde::<ccb::CbExchangeableBondCollateralMaintenanceSpec>();
-    copy_serde::<ccb::CbExchangeableBondCollateralMaintenanceReport>();
-    copy_serde::<ccb::CbNineMeasuresDelistingAndNeeqTransferSpec>();
-    copy_serde::<ccb::CbNineMeasuresDelistingAndNeeqTransferReport>();
-    copy_serde::<Spec>();
-    copy_serde::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<ccb::CbCrossAssetBottomFishingAllocationSpec>();
+    assert_copy_serde::<ccb::CbCrossAssetBottomFishingAllocationReport>();
+    assert_copy_serde::<ccb::CbCompoundInstrumentAccountingBifurcationSpec>();
+    assert_copy_serde::<ccb::CbCompoundInstrumentAccountingBifurcationReport>();
+    assert_copy_serde::<ccb::CbDownwardResetPropensityPredictionSpec>();
+    assert_copy_serde::<ccb::CbDownwardResetPropensityPredictionReport>();
+    assert_copy_serde::<ccb::CbIfConvertedDilutedEpsAccountingSpec>();
+    assert_copy_serde::<ccb::CbIfConvertedDilutedEpsAccountingReport>();
+    assert_copy_serde::<ccb::CbBarbellDriftRebalancingEngineSpec>();
+    assert_copy_serde::<ccb::CbBarbellDriftRebalancingEngineReport>();
+    assert_copy_serde::<ccb::CbRefinancingRolloverBridgeSpec>();
+    assert_copy_serde::<ccb::CbRefinancingRolloverBridgeReport>();
+    assert_copy_serde::<ccb::CbMacroErpAndValuationRegimeSpec>();
+    assert_copy_serde::<ccb::CbMacroErpAndValuationRegimeReport>();
+    assert_copy_serde::<ccb::CbConversionDeleveragingImpactSpec>();
+    assert_copy_serde::<ccb::CbConversionDeleveragingImpactReport>();
+    assert_copy_serde::<ccb::CbSubNewListingPremiumDecaySpec>();
+    assert_copy_serde::<ccb::CbSubNewListingPremiumDecayReport>();
+    assert_copy_serde::<ccb::CbPutLiquidityBackstopCoverageSpec>();
+    assert_copy_serde::<ccb::CbPutLiquidityBackstopCoverageReport>();
+    assert_copy_serde::<ccb::CbStockLimitUpSpilloverSpec>();
+    assert_copy_serde::<ccb::CbStockLimitUpSpilloverReport>();
+    assert_copy_serde::<ccb::CbCallRedemptionTradingHaltWindowSpec>();
+    assert_copy_serde::<ccb::CbCallRedemptionTradingHaltWindowReport>();
+    assert_copy_serde::<ccb::CbCsdcStandardBondRepoHaircutSpec>();
+    assert_copy_serde::<ccb::CbCsdcStandardBondRepoHaircutReport>();
+    assert_copy_serde::<ccb::CbResetDualAnchorRatchetGameSpec>();
+    assert_copy_serde::<ccb::CbResetDualAnchorRatchetGameReport>();
+    assert_copy_serde::<ccb::CbInsiderShortSwingLockupAndBlockTradeSpec>();
+    assert_copy_serde::<ccb::CbInsiderShortSwingLockupAndBlockTradeReport>();
+    assert_copy_serde::<ccb::CbUnifiedContractBridgeReport>();
+    assert_copy_serde::<ccb::CbExchangeableBondCollateralMaintenanceSpec>();
+    assert_copy_serde::<ccb::CbExchangeableBondCollateralMaintenanceReport>();
+    assert_copy_serde::<ccb::CbNineMeasuresDelistingAndNeeqTransferSpec>();
+    assert_copy_serde::<ccb::CbNineMeasuresDelistingAndNeeqTransferReport>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [1000.0, 0.2, 0.6, 0.75, 100.0, 80.0, 0.75, 5.0, 7.0, 121.0];
     let from_fields = |v: [f64; 10]| Spec {
         total_outstanding_cb_principal_million_yuan: v[0],
@@ -38377,7 +36650,7 @@ fn cb_bondholder_meeting_collateral_release_and_consent_fee_and_context_bridge()
         .into_iter()
         .zip([800.0, 480.0, 120.000001, 20.0, 15.0, 12.0, 8.0, -3.0])
     {
-        close(actual, expected);
+        close_1e12(actual, expected);
     }
     assert!(report.coalition_holds_blocking_veto_power);
     assert!(!report.rational_to_vote_in_favor);
@@ -38402,7 +36675,7 @@ fn cb_bondholder_meeting_collateral_release_and_consent_fee_and_context_bridge()
             ..spec
         };
         let r = evaluate(&s).unwrap();
-        close(
+        close_1e12(
             r.break_even_consent_fee_per_100_yuan,
             (15.0 - gain).max(0.0),
         );
@@ -38443,7 +36716,7 @@ fn cb_bondholder_meeting_collateral_release_and_consent_fee_and_context_bridge()
             ..spec
         })
         .unwrap();
-        close(
+        close_1e12(
             r.minimum_blocking_veto_principal_million_yuan,
             1000.0 * (1.0 - affiliated) * turnout * (1.0 - required) + 1e-6,
         );
@@ -38453,26 +36726,23 @@ fn cb_bondholder_meeting_collateral_release_and_consent_fee_and_context_bridge()
             matches!(evaluate(s), Err(CcbError::InvalidMarketData(m)) if m == "invalid cb bondholder meeting collateral release and consent fee inputs")
         )
     };
-    for (i, (lo, hi)) in [
-        (20.0_f64, 50_000.0_f64),
-        (0.0, 0.8),
-        (0.1, 1.0),
-        (0.5, 0.9),
-        (40.0, 130.0),
-        (15.0, 100.0),
-        (0.1, 1.0),
-        (0.0, 30.0),
-        (0.0, 40.0),
-        (0.0, 1000.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds(
+        fields,
+        [
+            (20.0_f64, 50_000.0_f64),
+            (0.0, 0.8),
+            (0.1, 1.0),
+            (0.5, 0.9),
+            (40.0, 130.0),
+            (15.0, 100.0),
+            (0.1, 1.0),
+            (0.0, 30.0),
+            (0.0, 40.0),
+            (0.0, 1000.0),
+        ],
+        |i, mut v| {
             if i == 0 {
-                v[9] = endpoint.min(fields[9]);
+                v[9] = v[i].min(fields[9]);
             }
             if i == 4 {
                 v[5] = 15.0;
@@ -38482,43 +36752,21 @@ fn cb_bondholder_meeting_collateral_release_and_consent_fee_and_context_bridge()
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo.next_down(),
-            hi.next_up(),
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            rejects(&from_fields(v));
-        }
-    }
+        },
+        |_, _, v| rejects(&from_fields(v)),
+    );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let mut contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(terms);
     contract.state.outstanding_principal = 1000.0;
     let market = fixture_market(0.30);
     let mut engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -38625,7 +36873,7 @@ fn cb_bondholder_meeting_collateral_release_and_consent_fee_and_context_bridge()
                 target_seat_execution_price_improvement_bps: 100.0,
             }
         );
-        close(
+        close_1e12(
             transfer_value(&s).unwrap().merged_market_value_yuan,
             150.0 * dirty.clamp(70.0, 400.0),
         );
@@ -38679,7 +36927,7 @@ fn cb_bondholder_meeting_collateral_release_and_consent_fee_and_context_bridge()
         } else {
             m.equity_surface = None;
         }
-        close(
+        close_1e12(
             transfer(&CbAnalyticsContext { market: &m, ..ctx })
                 .unwrap()
                 .daily_underlying_stock_volatility,
@@ -38782,10 +37030,8 @@ fn cb_pre_listing_shareholder_equity_bridge_loan_and_block_exit_optimization() {
         CbPreListingShareholderEquityBridgeLoanAndBlockExitSpec as Spec, CcbError,
         evaluate_cb_pre_listing_shareholder_equity_bridge_loan_and_block_exit as evaluate,
     };
-    fn copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    copy_serde::<Spec>();
-    copy_serde::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-11 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let from_fields = |v: [f64; 8]| Spec {
         priority_allotment_par_million_yuan: v[0],
         bridge_loan_funded_fraction: v[1],
@@ -38818,7 +37064,7 @@ fn cb_pre_listing_shareholder_equity_bridge_loan_and_block_exit_optimization() {
     for (actual, expected) in outputs(report).into_iter().zip([
         800.0, 13.6, 101.36, 250.0, 50.0, 119.4, 118.8, 118.95, 175.9, 8795.0, 0.75,
     ]) {
-        close(actual, expected);
+        close_1e11(actual, expected);
     }
     for days in 7..=60 {
         for funded in [0.0, 0.8, 0.95] {
@@ -38829,14 +37075,14 @@ fn cb_pre_listing_shareholder_equity_bridge_loan_and_block_exit_optimization() {
             })
             .unwrap();
             let cost = 1000.0 * funded * (20.0 + 5.0 * days as f64) / 10_000.0;
-            close(r.bridge_loan_principal_million_yuan, 1000.0 * funded);
-            close(r.total_bridge_financing_cost_million_yuan, cost);
-            close(r.break_even_cb_listing_price_yuan, 100.0 + cost / 10.0);
-            close(
+            close_1e11(r.bridge_loan_principal_million_yuan, 1000.0 * funded);
+            close_1e11(r.total_bridge_financing_cost_million_yuan, cost);
+            close_1e11(r.break_even_cb_listing_price_yuan, 100.0 + cost / 10.0);
+            close_1e11(
                 r.net_allotment_profit_after_bridge_cost_million_yuan,
                 189.5 - cost,
             );
-            close(
+            close_1e11(
                 r.return_on_own_equity_capital_bps,
                 (189.5 - cost) / (1000.0 * (1.0 - funded)) * 10_000.0,
             );
@@ -38853,12 +37099,12 @@ fn cb_pre_listing_shareholder_equity_bridge_loan_and_block_exit_optimization() {
         ..spec
     })
     .unwrap();
-    close(auction.secondary_auction_sold_par_million_yuan, 1000.0);
-    close(auction.secondary_auction_market_impact_bps, 200.0);
-    close(auction.blended_realized_exit_price_yuan, 117.6);
+    close_1e11(auction.secondary_auction_sold_par_million_yuan, 1000.0);
+    close_1e11(auction.secondary_auction_market_impact_bps, 200.0);
+    close_1e11(auction.blended_realized_exit_price_yuan, 117.6);
     assert_eq!(block.secondary_auction_sold_par_million_yuan, 0.0);
     assert_eq!(block.secondary_auction_market_impact_bps, 0.0);
-    close(block.blended_realized_exit_price_yuan, 118.8);
+    close_1e11(block.blended_realized_exit_price_yuan, 118.8);
     assert!(
         report.net_allotment_profit_after_bridge_cost_million_yuan
             > auction.net_allotment_profit_after_bridge_cost_million_yuan
@@ -38902,7 +37148,7 @@ fn cb_pre_listing_shareholder_equity_bridge_loan_and_block_exit_optimization() {
         ..spec
     })
     .unwrap();
-    close(nearly_all_block.optimal_block_exit_share_fraction, 0.999975);
+    close_1e11(nearly_all_block.optimal_block_exit_share_fraction, 0.999975);
     for par in [50.0, 100.0, 10_000.0] {
         let r = evaluate(&Spec {
             priority_allotment_par_million_yuan: par,
@@ -38912,7 +37158,7 @@ fn cb_pre_listing_shareholder_equity_bridge_loan_and_block_exit_optimization() {
         })
         .unwrap();
         assert_eq!(r.secondary_auction_market_impact_bps, 1000.0);
-        close(r.realized_secondary_exit_price_yuan, 108.0);
+        close_1e11(r.realized_secondary_exit_price_yuan, 108.0);
     }
     let zero_profit = evaluate(&Spec {
         theoretical_unconstrained_listing_price_yuan: report.break_even_cb_listing_price_yuan
@@ -38921,11 +37167,11 @@ fn cb_pre_listing_shareholder_equity_bridge_loan_and_block_exit_optimization() {
         ..spec
     })
     .unwrap();
-    close(
+    close_1e11(
         zero_profit.blended_realized_exit_price_yuan,
         report.break_even_cb_listing_price_yuan,
     );
-    close(
+    close_1e11(
         zero_profit.net_allotment_profit_after_bridge_cost_million_yuan,
         0.0,
     );
@@ -38945,7 +37191,7 @@ fn cb_pre_listing_shareholder_equity_bridge_loan_and_block_exit_optimization() {
         ..spec
     })
     .unwrap();
-    close(
+    close_1e11(
         report.total_bridge_financing_cost_million_yuan
             - no_arrangement.total_bridge_financing_cost_million_yuan,
         1.6,
@@ -38955,40 +37201,27 @@ fn cb_pre_listing_shareholder_equity_bridge_loan_and_block_exit_optimization() {
             matches!(evaluate(s), Err(CcbError::InvalidMarketData(m)) if m == "invalid cb pre listing shareholder equity bridge loan and block exit inputs")
         )
     };
-    for (i, (lo, hi)) in [
-        (5.0_f64, 10_000.0_f64),
-        (0.0, 0.95),
-        (0.5, 30.0),
-        (0.0, 200.0),
-        (95.0, 200.0),
-        (5.0, 5000.0),
-        (10.0, 500.0),
-        (0.0, 1.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds(
+        fields,
+        [
+            (5.0_f64, 10_000.0_f64),
+            (0.0, 0.95),
+            (0.5, 30.0),
+            (0.0, 200.0),
+            (95.0, 200.0),
+            (5.0, 5000.0),
+            (10.0, 500.0),
+            (0.0, 1.0),
+        ],
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo.next_down(),
-            hi.next_up(),
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            rejects(&from_fields(v));
-        }
-    }
+        },
+        |_, _, v| rejects(&from_fields(v)),
+    );
     for days in [0, 6, 61, usize::MAX] {
         rejects(&Spec {
             calendar_days_from_subscription_to_listing: days,
@@ -39003,37 +37236,35 @@ fn cb_issuance_financial_redlines_category_eligibility_and_context_bridges() {
         CbAnalyticsContext,
         CbConvertibleIssuanceFinancialRedlineAndCategoryEligibilityReport as Report,
         CbConvertibleIssuanceFinancialRedlineAndCategoryEligibilitySpec as Spec,
-        CbPreListingShareholderEquityBridgeLoanAndBlockExitSpec as BridgeLoan, CcbError,
+        CbPreListingShareholderEquityBridgeLoanAndBlockExitSpec as BridgeLoan,
         evaluate_cb_convertible_issuance_financial_redline_and_category_eligibility as evaluate,
     };
-    fn copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    copy_serde::<Spec>();
-    copy_serde::<Report>();
-    copy_serde::<ccb::PreemptivePlacementSpec>();
-    copy_serde::<ccb::CbIpoSubscriptionSpec>();
-    copy_serde::<ccb::CbConversionSupplyShockSpiralSpec>();
-    copy_serde::<ccb::CbConversionSupplyShockSpiralReport>();
-    copy_serde::<ccb::CbPrePutResetDefenseSpec>();
-    copy_serde::<ccb::CbPrePutResetDefenseReport>();
-    copy_serde::<ccb::CbCreditSpreadFactorDecompositionSpec>();
-    copy_serde::<ccb::CbCreditSpreadFactorDecompositionReport>();
-    copy_serde::<ccb::CbRedemptionNoticeCliffSpec>();
-    copy_serde::<ccb::CbRedemptionNoticeCliffReport>();
-    copy_serde::<ccb::CbFixedIncomePlusFundAttributionSpec>();
-    copy_serde::<ccb::CbFixedIncomePlusFundAttributionReport>();
-    copy_serde::<ccb::CbCrossMarketAhRelativeValueSpec>();
-    copy_serde::<ccb::CbCrossMarketAhRelativeValueReport>();
-    copy_serde::<ccb::CbFundraisingProjectEpsDilutionSpec>();
-    copy_serde::<ccb::CbFundraisingProjectEpsDilutionReport>();
-    copy_serde::<ccb::CbPreConversionLockupArbitrageSpec>();
-    copy_serde::<ccb::CbPreConversionLockupArbitrageReport>();
-    copy_serde::<ccb::CbMarketValuationThermometerSpec>();
-    copy_serde::<ccb::CbMarketValuationThermometerReport>();
-    copy_serde::<ccb::CbDelistingCreditDistressWarningSpec>();
-    copy_serde::<ccb::CbDelistingCreditDistressWarningReport>();
-    copy_serde::<ccb::CbEtfIndexTrackingArbitrageSpec>();
-    copy_serde::<ccb::CbEtfIndexTrackingArbitrageReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<ccb::PreemptivePlacementSpec>();
+    assert_copy_serde::<ccb::CbIpoSubscriptionSpec>();
+    assert_copy_serde::<ccb::CbConversionSupplyShockSpiralSpec>();
+    assert_copy_serde::<ccb::CbConversionSupplyShockSpiralReport>();
+    assert_copy_serde::<ccb::CbPrePutResetDefenseSpec>();
+    assert_copy_serde::<ccb::CbPrePutResetDefenseReport>();
+    assert_copy_serde::<ccb::CbCreditSpreadFactorDecompositionSpec>();
+    assert_copy_serde::<ccb::CbCreditSpreadFactorDecompositionReport>();
+    assert_copy_serde::<ccb::CbRedemptionNoticeCliffSpec>();
+    assert_copy_serde::<ccb::CbRedemptionNoticeCliffReport>();
+    assert_copy_serde::<ccb::CbFixedIncomePlusFundAttributionSpec>();
+    assert_copy_serde::<ccb::CbFixedIncomePlusFundAttributionReport>();
+    assert_copy_serde::<ccb::CbCrossMarketAhRelativeValueSpec>();
+    assert_copy_serde::<ccb::CbCrossMarketAhRelativeValueReport>();
+    assert_copy_serde::<ccb::CbFundraisingProjectEpsDilutionSpec>();
+    assert_copy_serde::<ccb::CbFundraisingProjectEpsDilutionReport>();
+    assert_copy_serde::<ccb::CbPreConversionLockupArbitrageSpec>();
+    assert_copy_serde::<ccb::CbPreConversionLockupArbitrageReport>();
+    assert_copy_serde::<ccb::CbMarketValuationThermometerSpec>();
+    assert_copy_serde::<ccb::CbMarketValuationThermometerReport>();
+    assert_copy_serde::<ccb::CbDelistingCreditDistressWarningSpec>();
+    assert_copy_serde::<ccb::CbDelistingCreditDistressWarningReport>();
+    assert_copy_serde::<ccb::CbEtfIndexTrackingArbitrageSpec>();
+    assert_copy_serde::<ccb::CbEtfIndexTrackingArbitrageReport>();
     let fields = [
         1000.0, 100.0, 300.0, 0.06, 0.09, 0.12, 70.0, 100.0, 30.0, 200.0, 50.0, 0.50, 0.06, 0.30,
         0.30,
@@ -39074,7 +37305,7 @@ fn cb_issuance_financial_redlines_category_eligibility_and_context_bridges() {
         .into_iter()
         .zip([0.09, 400.0, 0.4, 400.0, 0.2, 0.3, 50.0, 250.0, 50.0])
     {
-        close(a, b);
+        close_1e12(a, b);
     }
     assert!(report.passes_roe_and_profitability_redline);
     assert!(report.passes_50pct_cumulative_bond_balance_redline);
@@ -39082,50 +37313,34 @@ fn cb_issuance_financial_redlines_category_eligibility_and_context_bridges() {
     assert!(report.passes_30pct_cash_dividend_redline);
     assert!(report.qualifies_for_public_cb_issuance);
     assert!(!report.qualifies_for_targeted_private_cb_only);
-    for (i, (lo, hi)) in [
-        (50.0_f64, 1_000_000.0_f64),
-        (0.0, 500_000.0),
-        (10.0, 100_000.0),
-        (-0.5, 1.0),
-        (-0.5, 1.0),
-        (-0.5, 1.0),
-        (-50_000.0, 200_000.0),
-        (1.0, 200_000.0),
-        (0.0, 300_000.0),
-        (0.0, 300_000.0),
-        (0.0, 50_000.0),
-        (0.3, 0.8),
-        (0.0, 0.2),
-        (0.0, 1.0),
-        (0.05, 0.5),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds(
+        fields,
+        [
+            (50.0_f64, 1_000_000.0_f64),
+            (0.0, 500_000.0),
+            (10.0, 100_000.0),
+            (-0.5, 1.0),
+            (-0.5, 1.0),
+            (-0.5, 1.0),
+            (-50_000.0, 200_000.0),
+            (1.0, 200_000.0),
+            (0.0, 300_000.0),
+            (0.0, 300_000.0),
+            (0.0, 50_000.0),
+            (0.3, 0.8),
+            (0.0, 0.2),
+            (0.0, 1.0),
+            (0.05, 0.5),
+        ],
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo.next_down(),
-            hi.next_up(),
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(matches!(
-                evaluate(&from_fields(v)),
-                Err(CcbError::InvalidMarketData(_))
-            ));
-        }
-    }
+        },
+        |i, bad, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, bad),
+    );
     // Each profitability component is strictly positive, independently of average ROE.
     for i in 3..=6 {
         for loss in [0.0, -0.01] {
@@ -39179,8 +37394,8 @@ fn cb_issuance_financial_redlines_category_eligibility_and_context_bridges() {
             ..spec
         })
         .unwrap();
-        close(r.net_permissible_cb_issue_scale_million_yuan, scale);
-        close(r.proposed_scale_cutback_million_yuan, 300.0 - scale);
+        close_1e12(r.net_permissible_cb_issue_scale_million_yuan, scale);
+        close_1e12(r.proposed_scale_cutback_million_yuan, 300.0 - scale);
         assert_eq!(r.qualifies_for_public_cb_issuance, public);
         assert_eq!(r.qualifies_for_targeted_private_cb_only, private);
     }
@@ -39200,29 +37415,17 @@ fn cb_issuance_financial_redlines_category_eligibility_and_context_bridges() {
         .unwrap()
         .qualifies_for_targeted_private_cb_only
     );
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let mut contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(terms);
     contract.state.outstanding_principal = 1000.0;
     let market = fixture_market(0.30);
     let mut engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -39363,13 +37566,11 @@ fn cb_conversion_t1_listing_record_date_dividend_trap_holiday_risk_and_guards() 
         CbAnalyticsContext,
         CbConversionSharesT1ListingCalendarAndHolidayExDividendTrapReport as Report,
         CbConversionSharesT1ListingCalendarAndHolidayExDividendTrapSpec as Spec,
-        CbInvestorTaxRegime as Tax, CcbError,
+        CbInvestorTaxRegime as Tax,
         evaluate_cb_conversion_shares_t1_listing_calendar_and_holiday_ex_dividend_trap as evaluate,
     };
-    fn copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    copy_serde::<Spec>();
-    copy_serde::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [12.0, 10.0, 0.5, 0.2, 0.2, 0.02, 0.01, 2.0];
     let from_fields = |v: [f64; 8]| Spec {
         cum_dividend_stock_price_yuan: v[0],
@@ -39432,9 +37633,9 @@ fn cb_conversion_t1_listing_record_date_dividend_trap_holiday_risk_and_guards() 
     let spec = from_fields(fields);
     let report = evaluate(&spec).unwrap();
     for (a, b) in outputs(report).into_iter().zip(reference(spec)) {
-        close(a, b);
+        close_1e12(a, b);
     }
-    close(report.convert_on_t_minus_1_cum_rights_proceeds_100, 117.85);
+    close_1e12(report.convert_on_t_minus_1_cum_rights_proceeds_100, 117.85);
     assert!(report.is_record_date_t_conversion_strictly_dominated_trap);
     assert!(
         report.convert_on_ex_date_t_plus_1_proceeds_100
@@ -39458,7 +37659,7 @@ fn cb_conversion_t1_listing_record_date_dividend_trap_holiday_risk_and_guards() 
                     };
                     let r = evaluate(&s).unwrap();
                     for (a, b) in outputs(r).into_iter().zip(reference(s)) {
-                        close(a, b);
+                        close_1e12(a, b);
                     }
                     assert!(r.is_record_date_t_conversion_strictly_dominated_trap);
                     assert!(r.t1_holiday_overnight_volatility_penalty_100 > previous_penalty);
@@ -39474,7 +37675,7 @@ fn cb_conversion_t1_listing_record_date_dividend_trap_holiday_risk_and_guards() 
         ..spec
     })
     .unwrap();
-    close(
+    close_1e12(
         bonus_only.t_minus_1_vs_ex_date_tax_and_rounding_spread_100,
         0.0,
     );
@@ -39491,7 +37692,7 @@ fn cb_conversion_t1_listing_record_date_dividend_trap_holiday_risk_and_guards() 
     })
     .unwrap();
     assert_eq!(no_penalty.t1_holiday_overnight_volatility_penalty_100, 0.0);
-    close(
+    close_1e12(
         no_penalty.risk_adjusted_optimal_conversion_proceeds_100,
         no_penalty.convert_on_ex_date_t_plus_1_proceeds_100,
     );
@@ -39511,46 +37712,28 @@ fn cb_conversion_t1_listing_record_date_dividend_trap_holiday_risk_and_guards() 
     .unwrap();
     assert!(tiny_rights.record_date_t_conversion_dividend_trap_loss_100 >= 0.0);
     assert!(!tiny_rights.is_record_date_t_conversion_strictly_dominated_trap);
-    for (i, (lo, hi)) in [
-        (1.0_f64, 500.0_f64),
-        (0.5, 500.0),
-        (0.0, 50.0),
-        (0.0, 3.0),
-        (0.0, 0.3),
-        (0.005, 0.15),
-        (0.0, 0.05),
-        (0.0, 5.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
+    assert_field_bounds(
+        fields,
+        [
+            (1.0_f64, 500.0_f64),
+            (0.5, 500.0),
+            (0.0, 50.0),
+            (0.0, 3.0),
+            (0.0, 0.3),
+            (0.005, 0.15),
+            (0.0, 0.05),
+            (0.0, 5.0),
+        ],
+        |i, mut v| {
+            let endpoint = v[i];
             v[0] = 500.0;
             v[1] = 500.0;
             v[2] = 0.1;
             v[i] = endpoint;
-            assert!(
-                outputs(evaluate(&from_fields(v)).unwrap())
-                    .iter()
-                    .all(|x| x.is_finite())
-            );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo.next_down(),
-            hi.next_up(),
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(matches!(
-                evaluate(&from_fields(v)),
-                Err(CcbError::InvalidMarketData(_))
-            ));
-        }
-    }
+            assert_all_finite(&outputs(evaluate(&from_fields(v)).unwrap()));
+        },
+        |i, bad, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, bad),
+    );
     for days in [0, 13, usize::MAX] {
         assert!(
             evaluate(&Spec {
@@ -39586,14 +37769,7 @@ fn cb_conversion_t1_listing_record_date_dividend_trap_holiday_risk_and_guards() 
         })
         .is_err()
     );
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.30);
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -39650,7 +37826,7 @@ fn cb_conversion_t1_listing_record_date_dividend_trap_holiday_risk_and_guards() 
         } else {
             m.equity_surface = None;
         }
-        close(
+        close_1e12(
             build(&CbAnalyticsContext { market: &m, ..ctx })
                 .unwrap()
                 .daily_stock_volatility,
@@ -39787,38 +37963,36 @@ fn cb_commercial_bank_capital_book_weights_ftp_raroc_and_context_contracts() {
     use ccb::{
         CbAnalyticsContext, CbCommercialBankCapitalWeightAndTier1HoldingAllocationReport as Report,
         CbCommercialBankCapitalWeightAndTier1HoldingAllocationSpec as Spec,
-        CbPreConversionLockupArbitrageSpec as Lockup, CcbError,
+        CbPreConversionLockupArbitrageSpec as Lockup,
         evaluate_cb_commercial_bank_capital_weight_and_tier1_holding_allocation as evaluate,
     };
-    fn copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    copy_serde::<Spec>();
-    copy_serde::<Report>();
-    copy_serde::<ccb::CbBarbellSleeveSpec>();
-    copy_serde::<ccb::CbSoftCallCounterInterruptionGameSpec>();
-    copy_serde::<ccb::CbSoftCallCounterInterruptionGameReport>();
-    copy_serde::<ccb::CbMajorShareholderPlacementFinancingSpec>();
-    copy_serde::<ccb::CbMajorShareholderPlacementFinancingReport>();
-    copy_serde::<ccb::CbSpeculativeFloatTurnoverRiskSpec>();
-    copy_serde::<ccb::CbSpeculativeFloatTurnoverRiskReport>();
-    copy_serde::<ccb::CbCouponRecordDateTaxAvoidanceArbitrageSpec>();
-    copy_serde::<ccb::CbCouponRecordDateTaxAvoidanceArbitrageReport>();
-    copy_serde::<ccb::CbBarbellPortfolioAllocationSpec>();
-    copy_serde::<ccb::CbBarbellPortfolioAllocationReport>();
-    copy_serde::<ccb::CbDeepOtmFourComponentDecompositionSpec>();
-    copy_serde::<ccb::CbDeepOtmFourComponentDecompositionReport>();
-    copy_serde::<ccb::CbUnderwriterStandbyCommitmentSpec>();
-    copy_serde::<ccb::CbUnderwriterStandbyCommitmentReport>();
-    copy_serde::<ccb::CbExchangeableBondShareReductionComparisonSpec>();
-    copy_serde::<ccb::CbExchangeableBondShareReductionComparisonReport>();
-    copy_serde::<ccb::CbIssuancePipelineEventAlphaSpec>();
-    copy_serde::<ccb::CbIssuancePipelineEventAlphaReport>();
-    copy_serde::<ccb::CbIntradayT0VsOvernightCarrySpec>();
-    copy_serde::<ccb::CbIntradayT0VsOvernightCarryReport>();
-    copy_serde::<ccb::CbIssuerEndgameThreePathCoverageSpec>();
-    copy_serde::<ccb::CbIssuerEndgameThreePathCoverageReport>();
-    copy_serde::<ccb::CbHedgingChannelComparisonSpec>();
-    copy_serde::<ccb::CbHedgingChannelComparisonReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<ccb::CbBarbellSleeveSpec>();
+    assert_copy_serde::<ccb::CbSoftCallCounterInterruptionGameSpec>();
+    assert_copy_serde::<ccb::CbSoftCallCounterInterruptionGameReport>();
+    assert_copy_serde::<ccb::CbMajorShareholderPlacementFinancingSpec>();
+    assert_copy_serde::<ccb::CbMajorShareholderPlacementFinancingReport>();
+    assert_copy_serde::<ccb::CbSpeculativeFloatTurnoverRiskSpec>();
+    assert_copy_serde::<ccb::CbSpeculativeFloatTurnoverRiskReport>();
+    assert_copy_serde::<ccb::CbCouponRecordDateTaxAvoidanceArbitrageSpec>();
+    assert_copy_serde::<ccb::CbCouponRecordDateTaxAvoidanceArbitrageReport>();
+    assert_copy_serde::<ccb::CbBarbellPortfolioAllocationSpec>();
+    assert_copy_serde::<ccb::CbBarbellPortfolioAllocationReport>();
+    assert_copy_serde::<ccb::CbDeepOtmFourComponentDecompositionSpec>();
+    assert_copy_serde::<ccb::CbDeepOtmFourComponentDecompositionReport>();
+    assert_copy_serde::<ccb::CbUnderwriterStandbyCommitmentSpec>();
+    assert_copy_serde::<ccb::CbUnderwriterStandbyCommitmentReport>();
+    assert_copy_serde::<ccb::CbExchangeableBondShareReductionComparisonSpec>();
+    assert_copy_serde::<ccb::CbExchangeableBondShareReductionComparisonReport>();
+    assert_copy_serde::<ccb::CbIssuancePipelineEventAlphaSpec>();
+    assert_copy_serde::<ccb::CbIssuancePipelineEventAlphaReport>();
+    assert_copy_serde::<ccb::CbIntradayT0VsOvernightCarrySpec>();
+    assert_copy_serde::<ccb::CbIntradayT0VsOvernightCarryReport>();
+    assert_copy_serde::<ccb::CbIssuerEndgameThreePathCoverageSpec>();
+    assert_copy_serde::<ccb::CbIssuerEndgameThreePathCoverageReport>();
+    assert_copy_serde::<ccb::CbHedgingChannelComparisonSpec>();
+    assert_copy_serde::<ccb::CbHedgingChannelComparisonReport>();
     let fields = [
         100.0, 110.0, 0.04, 0.6, 0.4, 0.01, 0.02, 0.005, 0.25, 0.12, 0.10,
     ];
@@ -39856,49 +38030,33 @@ fn cb_commercial_bank_capital_book_weights_ftp_raroc_and_context_contracts() {
         .into_iter()
         .zip([0.75, 0.0, 0.75, 75.0, 9.0, 1.5, 1.125, 0.125, 0.225])
     {
-        close(a, b);
+        close_1e12(a, b);
     }
     assert!(report.exceeds_bank_hurdle_roe);
-    for (i, (lo, hi)) in [
-        (70.0_f64, 250.0_f64),
-        (20.0, 250.0),
-        (-0.05, 0.25),
-        (0.0, 1.0),
-        (0.20, 1.00),
-        (0.0, 0.10),
-        (0.005, 0.08),
-        (0.0, 0.10),
-        (0.0, 0.35),
-        (0.08, 0.20),
-        (0.03, 0.25),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds(
+        fields,
+        [
+            (70.0_f64, 250.0_f64),
+            (20.0, 250.0),
+            (-0.05, 0.25),
+            (0.0, 1.0),
+            (0.20, 1.00),
+            (0.0, 0.10),
+            (0.005, 0.08),
+            (0.0, 0.10),
+            (0.0, 0.35),
+            (0.08, 0.20),
+            (0.03, 0.25),
+        ],
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo.next_down(),
-            hi.next_up(),
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(matches!(
-                evaluate(&from_fields(v)),
-                Err(CcbError::InvalidMarketData(_))
-            ));
-        }
-    }
+        },
+        |i, bad, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, bad),
+    );
     for ig in [false, true] {
         for trading in [false, true] {
             for (parity, banking_increment) in [
@@ -39915,13 +38073,13 @@ fn cb_commercial_bank_capital_book_weights_ftp_raroc_and_context_contracts() {
                 .unwrap();
                 let credit = if ig { 0.75 } else { 1.0 };
                 let extra = if trading { 0.365 } else { banking_increment };
-                close(r.base_credit_risk_weight, credit);
-                close(r.equity_look_through_rwa_multiplier, extra);
-                close(
+                close_1e12(r.base_credit_risk_weight, credit);
+                close_1e12(r.equity_look_through_rwa_multiplier, extra);
+                close_1e12(
                     r.regulatory_capital_consumed_per_100_par,
                     12.0 * (credit + extra),
                 );
-                close(
+                close_1e12(
                     r.regulatory_capital_raroc,
                     1.125 / (12.0 * (credit + extra)),
                 );
@@ -39934,15 +38092,15 @@ fn cb_commercial_bank_capital_book_weights_ftp_raroc_and_context_contracts() {
         ..spec
     })
     .unwrap();
-    close(vega_only.equity_look_through_rwa_multiplier, 0.125);
+    close_1e12(vega_only.equity_look_through_rwa_multiplier, 0.125);
     for price in [70.0, 250.0] {
         let r = evaluate(&Spec {
             cb_dirty_price_per_100: price,
             ..spec
         })
         .unwrap();
-        close(r.regulatory_capital_raroc, report.regulatory_capital_raroc);
-        close(
+        close_1e12(r.regulatory_capital_raroc, report.regulatory_capital_raroc);
+        close_1e12(
             r.regulatory_capital_consumed_per_100_par,
             report.regulatory_capital_consumed_per_100_par * price / 100.0,
         );
@@ -39973,29 +38131,17 @@ fn cb_commercial_bank_capital_book_weights_ftp_raroc_and_context_contracts() {
         assert!(r.economic_value_added_eva_per_100_par < 0.0);
         assert!(!r.exceeds_bank_hurdle_roe);
     }
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let mut market = fixture_market(0.30);
     market.spot = 13.0;
     let mut engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -40145,13 +38291,11 @@ fn cb_insurance_solvency_correlations_capital_budget_context_and_output_guards()
     use ccb::{
         CbAnalyticsContext,
         CbInsuranceSolvencyLookThroughCapitalChargeAndVoiceBookReport as Report,
-        CbInsuranceSolvencyLookThroughCapitalChargeAndVoiceBookSpec as Spec, CcbError,
+        CbInsuranceSolvencyLookThroughCapitalChargeAndVoiceBookSpec as Spec,
         evaluate_cb_insurance_solvency_look_through_capital_charge_and_voice_book as evaluate,
     };
-    fn copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    copy_serde::<Spec>();
-    copy_serde::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         100.0, 100.0, 1.0, 0.5, 0.05, 0.10, 0.0, 0.01, 0.04, -0.5, 0.5, 0.0, 2.0, 2.0, 0.10,
     ];
@@ -40203,32 +38347,29 @@ fn cb_insurance_solvency_correlations_capital_budget_context_and_output_guards()
         0.2 / root3,
         2.0 - root3,
     ]) {
-        close(a, b);
+        close_1e12(a, b);
     }
     assert!(report.is_solvency_accretive_allocation);
-    for (i, (lo, hi)) in [
-        (70.0_f64, 250.0_f64),
-        (50.0, 100.0),
-        (0.10, 6.0),
-        (0.0, 1.0),
-        (0.005, 0.05),
-        (0.10, 0.50),
-        (-0.20, 0.30),
-        (0.002, 0.05),
-        (0.001, 0.15),
-        (-0.50, 0.50),
-        (0.0, 0.80),
-        (0.0, 0.35),
-        (1.00, 3.00),
-        (-10.0, 50.0),
-        (0.03, 0.25),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds(
+        fields,
+        [
+            (70.0_f64, 250.0_f64),
+            (50.0, 100.0),
+            (0.10, 6.0),
+            (0.0, 1.0),
+            (0.005, 0.05),
+            (0.10, 0.50),
+            (-0.20, 0.30),
+            (0.002, 0.05),
+            (0.001, 0.15),
+            (-0.50, 0.50),
+            (0.0, 0.80),
+            (0.0, 0.35),
+            (1.00, 3.00),
+            (-10.0, 50.0),
+            (0.03, 0.25),
+        ],
+        |i, mut v| {
             if i == 0 {
                 v[1] = v[1].min(v[0]);
             }
@@ -40237,22 +38378,9 @@ fn cb_insurance_solvency_correlations_capital_budget_context_and_output_guards()
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo.next_down(),
-            hi.next_up(),
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(matches!(
-                evaluate(&from_fields(v)),
-                Err(CcbError::InvalidMarketData(_))
-            ));
-        }
-    }
+        },
+        |i, bad, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, bad),
+    );
     for rho in [-0.5_f64, 0.0, 0.5] {
         for rho_credit in [0.0_f64, 0.4, 0.8] {
             for diversification in [0.0, 0.35] {
@@ -40270,14 +38398,14 @@ fn cb_insurance_solvency_correlations_capital_budget_context_and_output_guards()
                     let market = (5.0 + rho * equity).hypot(equity * (1.0 - rho * rho).sqrt());
                     let combined = (market + rho_credit * 5.0)
                         .hypot(5.0 * (1.0 - rho_credit * rho_credit).sqrt());
-                    close(r.aggregated_market_risk_mcr_per_100, market);
-                    close(
+                    close_1e12(r.aggregated_market_risk_mcr_per_100, market);
+                    close_1e12(
                         r.diversified_total_mcr_per_100,
                         combined * (1.0 - diversification),
                     );
                     assert!(r.required_actual_solvency_capital_per_100 > 0.0);
                     assert!(r.diversified_total_mcr_per_100 <= r.undiversified_sum_mcr_per_100);
-                    close(
+                    close_1e12(
                         r.solvency_adjusted_raroc,
                         2.0 / r.required_actual_solvency_capital_per_100,
                     );
@@ -40290,11 +38418,11 @@ fn cb_insurance_solvency_correlations_capital_budget_context_and_output_guards()
         ..spec
     })
     .unwrap();
-    close(
+    close_1e12(
         higher_target.required_actual_solvency_capital_per_100,
         1.5 * report.required_actual_solvency_capital_per_100,
     );
-    close(
+    close_1e12(
         higher_target.solvency_adjusted_raroc,
         report.solvency_adjusted_raroc / 1.5,
     );
@@ -40339,28 +38467,16 @@ fn cb_insurance_solvency_correlations_capital_budget_context_and_output_guards()
     .unwrap();
     assert!(minimal.required_actual_solvency_capital_per_100 > 0.0);
     assert!(outputs(minimal).iter().all(|x| x.is_finite()));
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(terms);
     let market = fixture_market(0.30);
     let mut engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -40565,7 +38681,7 @@ fn cb_insurance_solvency_correlations_capital_budget_context_and_output_guards()
     );
     assert_eq!(r.remaining_trading_days_before_par_delisting_lock, 1);
     assert_eq!(r.distress_alert_severity_code, 3);
-    close(
+    close_1e12(
         r.required_daily_rebound_rate_to_reclaim_one_yuan,
         1.0 / distress.current_stock_price_yuan - 1.0,
     );
@@ -40591,10 +38707,8 @@ fn cb_tri_party_repo_concentration_substitution_and_context_bridges() {
         CbRedemptionNoticeCliffSpec as Cliff,
         evaluate_cb_pledged_bond_tri_party_basket_repo_and_cross_rating_substitution as evaluate,
     };
-    fn copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    copy_serde::<Spec>();
-    copy_serde::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         1000.0, 120.0, 1800.0, 0.9, 0.6, 0.25, 1800.0, 1.1, 0.2, 0.2, 0.95, 0.025, 0.02, 0.08,
     ];
@@ -40646,55 +38760,36 @@ fn cb_tri_party_repo_concentration_substitution_and_context_bridges() {
         51.0,
         50.0,
     ]) {
-        close(a, b);
+        close_1e12(a, b);
     }
     assert!(r.breaches_maintenance_coverage_after_stress);
-    for (i, (lo, hi)) in [
-        (1.0_f64, 5000.0_f64),
-        (70.0, 250.0),
-        (0.0, 50_000.0),
-        (0.5, 1.0),
-        (0.3, 0.9),
-        (0.05, 0.5),
-        (1.0, 50_000.0),
-        (1.0, 1.5),
-        (0.0, 0.5),
-        (0.0, 0.6),
-        (0.8, 1.0),
-        (0.005, 0.10),
-        (0.005, 0.10),
-        (-0.05, 0.25),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds(
+        fields,
+        [
+            (1.0_f64, 5000.0_f64),
+            (70.0, 250.0),
+            (0.0, 50_000.0),
+            (0.5, 1.0),
+            (0.3, 0.9),
+            (0.05, 0.5),
+            (1.0, 50_000.0),
+            (1.0, 1.5),
+            (0.0, 0.5),
+            (0.0, 0.6),
+            (0.8, 1.0),
+            (0.005, 0.10),
+            (0.005, 0.10),
+            (-0.05, 0.25),
+        ],
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo.next_down(),
-            hi.next_up(),
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(
-                    evaluate(&from_fields(v)),
-                    Err(ccb::CcbError::InvalidMarketData(_))
-                ),
-                "field {i}: {bad}"
-            );
-        }
-    }
+        },
+        |i, bad, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, bad),
+    );
     let no_stress = evaluate(&Spec {
         stress_cb_price_drawdown_ratio: 0.0,
         stress_downgrade_conversion_ratio_cut: 0.0,
@@ -40728,7 +38823,7 @@ fn cb_tri_party_repo_concentration_substitution_and_context_bridges() {
                     } else {
                         cap * (stressed + other)
                     };
-                    close(
+                    close_1e12(
                         v.post_stress_effective_basket_collateral_million_yuan,
                         0.9 * other + eligible * (0.6 - cut),
                     );
@@ -40736,13 +38831,13 @@ fn cb_tri_party_repo_concentration_substitution_and_context_bridges() {
                         v.post_stress_effective_basket_collateral_million_yuan
                             <= v.initial_effective_basket_collateral_million_yuan
                     );
-                    close(
+                    close_1e12(
                         v.eligible_cb_market_value_under_concentration_cap_million_yuan
                             + v.concentration_disallowed_cb_market_value_million_yuan,
                         1200.0,
                     );
                     if v.breaches_maintenance_coverage_after_stress {
-                        close(
+                        close_1e12(
                             v.post_stress_effective_basket_collateral_million_yuan
                                 + 0.95 * v.required_substitute_aaa_bond_market_value_million_yuan,
                             1980.0,
@@ -40795,7 +38890,7 @@ fn cb_tri_party_repo_concentration_substitution_and_context_bridges() {
     })
     .unwrap();
     for (i, (a, b)) in outputs(scaled).into_iter().zip(outputs(r)).enumerate() {
-        close(
+        close_1e12(
             a,
             if [2, 6, 8, 11].contains(&i) {
                 b
@@ -40811,19 +38906,12 @@ fn cb_tri_party_repo_concentration_substitution_and_context_bridges() {
     })
     .unwrap();
     assert!(loss.annualized_net_leveraged_carry_million_yuan < 0.0);
-    close(loss.tri_party_vs_gc001_funding_spread_bps, -100.0);
+    close_1e12(loss.tri_party_vs_gc001_funding_spread_bps, -100.0);
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let mut contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(terms);
     contract.state.outstanding_principal = 1000.0;
     let mut market = fixture_market(0.30);
     market.spot = 13.0;
@@ -40831,12 +38919,7 @@ fn cb_tri_party_repo_concentration_substitution_and_context_bridges() {
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -41046,10 +39129,8 @@ fn cb_cross_border_qfii_trs_costs_margin_efficiency_serde_and_variance_guards() 
         CbQFIIAndSwapConnectCrossBorderTotalReturnSwapHedgingSpec as Spec,
         evaluate_cb_qfii_and_swap_connect_cross_border_total_return_swap_hedging as evaluate,
     };
-    fn copy_serde<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    copy_serde::<Spec>();
-    copy_serde::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         2000.0, 0.6, 0.15, 0.02, 0.10, 0.03, 0.002, 0.05, 0.01, 0.025, 0.2, 0.01,
     ];
@@ -41086,29 +39167,26 @@ fn cb_cross_border_qfii_trs_costs_margin_efficiency_serde_and_variance_guards() 
     for (a, b) in outputs(r).into_iter().zip([
         0.002, 0.018, 0.062, 0.088, 0.053, 0.097, 400.0, 0.485, 0.397, 194.0,
     ]) {
-        close(a, b);
+        close_1e12(a, b);
     }
     assert!(r.is_cross_border_trs_capital_accretive_over_qfii);
-    for (i, (lo, hi)) in [
-        (5.0_f64, 10_000.0_f64),
-        (0.0, 1.0),
-        (-0.10, 0.40),
-        (0.0, 0.08),
-        (0.0, 0.20),
-        (0.0, 0.25),
-        (0.0, 0.02),
-        (0.0, 0.10),
-        (-0.08, 0.08),
-        (0.002, 0.10),
-        (0.10, 0.50),
-        (0.0, 0.05),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for endpoint in [lo, hi] {
-            let mut v = fields;
-            v[i] = endpoint;
+    assert_field_bounds(
+        fields,
+        [
+            (5.0_f64, 10_000.0_f64),
+            (0.0, 1.0),
+            (-0.10, 0.40),
+            (0.0, 0.08),
+            (0.0, 0.20),
+            (0.0, 0.25),
+            (0.0, 0.02),
+            (0.0, 0.10),
+            (-0.08, 0.08),
+            (0.002, 0.10),
+            (0.10, 0.50),
+            (0.0, 0.05),
+        ],
+        |i, mut v| {
             if i == 7 {
                 v[11] = v[11].min(v[7]);
             }
@@ -41117,25 +39195,9 @@ fn cb_cross_border_qfii_trs_costs_margin_efficiency_serde_and_variance_guards() 
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for bad in [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            lo.next_down(),
-            hi.next_up(),
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(
-                    evaluate(&from_fields(v)),
-                    Err(ccb::CcbError::InvalidMarketData(_))
-                ),
-                "field {i}: {bad}"
-            );
-        }
-    }
+        },
+        |i, bad, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, bad),
+    );
     for delta in [0.0, 0.5, 1.0] {
         for fx in [-0.08, 0.0, 0.08] {
             for margin in [0.10, 0.25, 0.50] {
@@ -41148,16 +39210,16 @@ fn cb_cross_border_qfii_trs_costs_margin_efficiency_serde_and_variance_guards() 
                         ..spec
                     })
                     .unwrap();
-                    close(v.annual_delta_hedge_borrow_cost_rate, 0.03 * delta);
-                    close(
+                    close_1e12(v.annual_delta_hedge_borrow_cost_rate, 0.03 * delta);
+                    close_1e12(
                         v.qfii_fx_hedged_net_annual_return_on_notional,
                         0.096 + fx - 0.03 * delta,
                     );
-                    close(
+                    close_1e12(
                         v.trs_net_annual_return_on_notional,
                         0.123 - 0.03 * delta - margin * (0.05 - rebate),
                     );
-                    close(
+                    close_1e12(
                         v.trs_leveraged_return_on_margin_capital
                             * v.trs_posted_initial_margin_million_yuan_equiv,
                         v.expected_annual_trs_net_profit_million_yuan,
@@ -41225,7 +39287,7 @@ fn cb_cross_border_qfii_trs_costs_margin_efficiency_serde_and_variance_guards() 
     })
     .unwrap();
     for (i, (a, b)) in outputs(scaled).into_iter().zip(outputs(r)).enumerate() {
-        close(a, if [6, 9].contains(&i) { 2.0 * b } else { b });
+        close_1e12(a, if [6, 9].contains(&i) { 2.0 * b } else { b });
     }
     let garch = ccb::Garch11VolForecastSpec {
         omega: 0.0001,
@@ -41251,7 +39313,7 @@ fn cb_cross_border_qfii_trs_costs_margin_efficiency_serde_and_variance_guards() 
         (252.0_f64 * (0.001 + (0.000868 - 0.001) * (1.0 + 0.9 + 0.81) / 3.0)).sqrt(),
         0.9,
     ]) {
-        close(a, b);
+        close_1e12(a, b);
     }
     for (s, returns) in [
         (garch, vec![1e200, -1e200]),
@@ -41283,69 +39345,69 @@ fn cb_cross_border_qfii_trs_costs_margin_efficiency_serde_and_variance_guards() 
         }
     }
     // Verify every requested scalar type without introducing serialization dependencies.
-    copy_serde::<ccb::CbFinalTradingDaysSpec>();
-    copy_serde::<ccb::CbFinalTradingDaysReport>();
-    copy_serde::<ccb::BankCbCapitalConversionSpec>();
-    copy_serde::<ccb::BankCbCapitalConversionReport>();
-    copy_serde::<ccb::CbExRightsPlacementArbitrageSpec>();
-    copy_serde::<ccb::CbExRightsPlacementArbitrageReport>();
-    copy_serde::<ccb::CbRedemptionAnnouncementCliffSpec>();
-    copy_serde::<ccb::CbRedemptionAnnouncementCliffReport>();
-    copy_serde::<ccb::FixedIncomePlusFundSpec>();
-    copy_serde::<ccb::FixedIncomePlusFundReport>();
-    copy_serde::<ccb::CbAntiDilutionClauseEventSpec>();
-    copy_serde::<ccb::CbAntiDilutionClauseEventReport>();
-    copy_serde::<ccb::TargetedMergerCbSpec>();
-    copy_serde::<ccb::TargetedMergerCbReport>();
-    copy_serde::<ccb::CbIntradayLeadLagObservation>();
-    copy_serde::<ccb::CbIntradayMicrostructureReport>();
-    copy_serde::<ccb::CbDownwardResetEventStageSpec>();
-    copy_serde::<ccb::CbDownwardResetEventStageReport>();
-    copy_serde::<ccb::CbCrossMarketVolScissorsSpec>();
-    copy_serde::<ccb::CbCrossMarketVolScissorsReport>();
-    copy_serde::<ccb::DetachableWarrantCbSpec>();
-    copy_serde::<ccb::DetachableWarrantCbReport>();
-    copy_serde::<ccb::CbSubNewListingConsolidationSpec>();
-    copy_serde::<ccb::CbSubNewListingConsolidationReport>();
-    copy_serde::<ccb::CbCreditEnhancementGuaranteeSpec>();
-    copy_serde::<ccb::CbCreditEnhancementGuaranteeReport>();
-    copy_serde::<ccb::CbStepUpCompensatoryTaxReport>();
-    copy_serde::<ccb::CbCapexProjectRoeDilutionSpec>();
-    copy_serde::<ccb::CbCapexProjectRoeDilutionReport>();
-    copy_serde::<ccb::CbCrossSectionParityPremiumPoint>();
-    copy_serde::<ccb::CbMarketValuationBarometerReport>();
-    copy_serde::<ccb::CbAhCrossMarketRelativeValueSpec>();
-    copy_serde::<ccb::CbAhCrossMarketRelativeValueReport>();
-    copy_serde::<ccb::CbShareholderPledgeResetRescueSpec>();
-    copy_serde::<ccb::CbShareholderPledgeResetRescueReport>();
-    copy_serde::<ccb::CbPutRedemptionDefenseLiquiditySpec>();
-    copy_serde::<ccb::CbPutRedemptionDefenseLiquidityReport>();
-    copy_serde::<ccb::CbPortfolioRebalanceConstituentRow>();
-    copy_serde::<ccb::CbPortfolioRebalanceHarvestReport>();
-    copy_serde::<ccb::CbPreConversionUnlockArbitrageSpec>();
-    copy_serde::<ccb::CbPreConversionUnlockArbitrageReport>();
-    copy_serde::<ccb::CbResetShareholderWealthTransferSpec>();
-    copy_serde::<ccb::CbResetShareholderWealthTransferReport>();
-    copy_serde::<ccb::CbBondFloorScheduleRow>();
-    copy_serde::<ccb::CbBondFloorCreditSpreadDecompositionReport>();
-    copy_serde::<ccb::CbForcedCallDormantForfeitureSpec>();
-    copy_serde::<ccb::CbForcedCallDormantForfeitureReport>();
-    copy_serde::<ccb::CbBpsFloorLockAndDividendBypassSpec>();
-    copy_serde::<ccb::CbBpsFloorLockAndDividendBypassReport>();
-    copy_serde::<ccb::CbMicroCapSpeculativeBubbleCrashSpec>();
-    copy_serde::<ccb::CbMicroCapSpeculativeBubbleCrashReport>();
-    copy_serde::<ccb::CbNonResetCommitmentWindowSpec>();
-    copy_serde::<ccb::CbNonResetCommitmentWindowReport>();
-    copy_serde::<ccb::CbStateOwnedFinancialResetVetoSpec>();
-    copy_serde::<ccb::CbStateOwnedFinancialResetVetoReport>();
-    copy_serde::<ccb::CbPutAvoidancePrecisionResetSpec>();
-    copy_serde::<ccb::CbPutAvoidancePrecisionResetReport>();
-    copy_serde::<ccb::CbEtfBasketCreationArbitrageSpec>();
-    copy_serde::<ccb::CbEtfBasketCreationArbitrageReport>();
-    copy_serde::<ccb::CbShareBuybackTreasuryConversionSpec>();
-    copy_serde::<ccb::CbShareBuybackTreasuryConversionReport>();
-    copy_serde::<ccb::CbBoardRegimeVolatilityComparisonSpec>();
-    copy_serde::<ccb::CbBoardRegimeVolatilityComparisonReport>();
+    assert_copy_serde::<ccb::CbFinalTradingDaysSpec>();
+    assert_copy_serde::<ccb::CbFinalTradingDaysReport>();
+    assert_copy_serde::<ccb::BankCbCapitalConversionSpec>();
+    assert_copy_serde::<ccb::BankCbCapitalConversionReport>();
+    assert_copy_serde::<ccb::CbExRightsPlacementArbitrageSpec>();
+    assert_copy_serde::<ccb::CbExRightsPlacementArbitrageReport>();
+    assert_copy_serde::<ccb::CbRedemptionAnnouncementCliffSpec>();
+    assert_copy_serde::<ccb::CbRedemptionAnnouncementCliffReport>();
+    assert_copy_serde::<ccb::FixedIncomePlusFundSpec>();
+    assert_copy_serde::<ccb::FixedIncomePlusFundReport>();
+    assert_copy_serde::<ccb::CbAntiDilutionClauseEventSpec>();
+    assert_copy_serde::<ccb::CbAntiDilutionClauseEventReport>();
+    assert_copy_serde::<ccb::TargetedMergerCbSpec>();
+    assert_copy_serde::<ccb::TargetedMergerCbReport>();
+    assert_copy_serde::<ccb::CbIntradayLeadLagObservation>();
+    assert_copy_serde::<ccb::CbIntradayMicrostructureReport>();
+    assert_copy_serde::<ccb::CbDownwardResetEventStageSpec>();
+    assert_copy_serde::<ccb::CbDownwardResetEventStageReport>();
+    assert_copy_serde::<ccb::CbCrossMarketVolScissorsSpec>();
+    assert_copy_serde::<ccb::CbCrossMarketVolScissorsReport>();
+    assert_copy_serde::<ccb::DetachableWarrantCbSpec>();
+    assert_copy_serde::<ccb::DetachableWarrantCbReport>();
+    assert_copy_serde::<ccb::CbSubNewListingConsolidationSpec>();
+    assert_copy_serde::<ccb::CbSubNewListingConsolidationReport>();
+    assert_copy_serde::<ccb::CbCreditEnhancementGuaranteeSpec>();
+    assert_copy_serde::<ccb::CbCreditEnhancementGuaranteeReport>();
+    assert_copy_serde::<ccb::CbStepUpCompensatoryTaxReport>();
+    assert_copy_serde::<ccb::CbCapexProjectRoeDilutionSpec>();
+    assert_copy_serde::<ccb::CbCapexProjectRoeDilutionReport>();
+    assert_copy_serde::<ccb::CbCrossSectionParityPremiumPoint>();
+    assert_copy_serde::<ccb::CbMarketValuationBarometerReport>();
+    assert_copy_serde::<ccb::CbAhCrossMarketRelativeValueSpec>();
+    assert_copy_serde::<ccb::CbAhCrossMarketRelativeValueReport>();
+    assert_copy_serde::<ccb::CbShareholderPledgeResetRescueSpec>();
+    assert_copy_serde::<ccb::CbShareholderPledgeResetRescueReport>();
+    assert_copy_serde::<ccb::CbPutRedemptionDefenseLiquiditySpec>();
+    assert_copy_serde::<ccb::CbPutRedemptionDefenseLiquidityReport>();
+    assert_copy_serde::<ccb::CbPortfolioRebalanceConstituentRow>();
+    assert_copy_serde::<ccb::CbPortfolioRebalanceHarvestReport>();
+    assert_copy_serde::<ccb::CbPreConversionUnlockArbitrageSpec>();
+    assert_copy_serde::<ccb::CbPreConversionUnlockArbitrageReport>();
+    assert_copy_serde::<ccb::CbResetShareholderWealthTransferSpec>();
+    assert_copy_serde::<ccb::CbResetShareholderWealthTransferReport>();
+    assert_copy_serde::<ccb::CbBondFloorScheduleRow>();
+    assert_copy_serde::<ccb::CbBondFloorCreditSpreadDecompositionReport>();
+    assert_copy_serde::<ccb::CbForcedCallDormantForfeitureSpec>();
+    assert_copy_serde::<ccb::CbForcedCallDormantForfeitureReport>();
+    assert_copy_serde::<ccb::CbBpsFloorLockAndDividendBypassSpec>();
+    assert_copy_serde::<ccb::CbBpsFloorLockAndDividendBypassReport>();
+    assert_copy_serde::<ccb::CbMicroCapSpeculativeBubbleCrashSpec>();
+    assert_copy_serde::<ccb::CbMicroCapSpeculativeBubbleCrashReport>();
+    assert_copy_serde::<ccb::CbNonResetCommitmentWindowSpec>();
+    assert_copy_serde::<ccb::CbNonResetCommitmentWindowReport>();
+    assert_copy_serde::<ccb::CbStateOwnedFinancialResetVetoSpec>();
+    assert_copy_serde::<ccb::CbStateOwnedFinancialResetVetoReport>();
+    assert_copy_serde::<ccb::CbPutAvoidancePrecisionResetSpec>();
+    assert_copy_serde::<ccb::CbPutAvoidancePrecisionResetReport>();
+    assert_copy_serde::<ccb::CbEtfBasketCreationArbitrageSpec>();
+    assert_copy_serde::<ccb::CbEtfBasketCreationArbitrageReport>();
+    assert_copy_serde::<ccb::CbShareBuybackTreasuryConversionSpec>();
+    assert_copy_serde::<ccb::CbShareBuybackTreasuryConversionReport>();
+    assert_copy_serde::<ccb::CbBoardRegimeVolatilityComparisonSpec>();
+    assert_copy_serde::<ccb::CbBoardRegimeVolatilityComparisonReport>();
 }
 
 #[test]
@@ -41357,12 +39419,8 @@ fn cb_special_cash_dividend_profit_commitment_rounding_and_context_contracts() {
         CbSpecialCashDividendAndCumulativeDistributableProfitClauseSpec as Spec,
         evaluate_cb_special_cash_dividend_and_cumulative_distributable_profit_clause as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    fn close(a: f64, b: f64) {
-        assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
-    }
-    traits::<Spec>();
-    traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [12.0, 10.0, 0.5, 8.0, 1000.0, 100.0, 200.0, 0.30, 0.6];
     let from_fields = |v: [f64; 9]| Spec {
         pre_dividend_stock_price_yuan: v[0],
@@ -41406,7 +39464,7 @@ fn cb_special_cash_dividend_profit_commitment_rounding_and_context_contracts() {
         0.0,
         12.0 / 19.0,
     ]) {
-        close(a, b);
+        close_2e12(a, b);
     }
     assert!(!r.satisfies_three_year_cumulative_dividend_commitment);
     let equality = evaluate(&Spec {
@@ -41435,7 +39493,7 @@ fn cb_special_cash_dividend_profit_commitment_rounding_and_context_contracts() {
         })
         .unwrap();
         if sign == 0.0 {
-            close(v.ex_dividend_parity_mechanical_jump_per_100, 0.0);
+            close_2e12(v.ex_dividend_parity_mechanical_jump_per_100, 0.0);
         } else {
             assert!(sign * v.ex_dividend_parity_mechanical_jump_per_100 > 0.0);
         }
@@ -41446,7 +39504,7 @@ fn cb_special_cash_dividend_profit_commitment_rounding_and_context_contracts() {
         ..spec
     })
     .unwrap();
-    close(blocked.bps_floor_blocked_conversion_price_cut_yuan, 0.4);
+    close_2e12(blocked.bps_floor_blocked_conversion_price_cut_yuan, 0.4);
     assert!(blocked.ex_dividend_parity_mechanical_jump_per_100 < 0.0);
     let tie = evaluate(&Spec {
         proposed_cash_dividend_per_share_yuan: 0.125,
@@ -41485,47 +39543,28 @@ fn cb_special_cash_dividend_profit_commitment_rounding_and_context_contracts() {
         .expected_cb_price_jump_per_100,
         0.0
     );
-    for (i, (lo, hi)) in [
-        (1.0_f64, 1000.0_f64),
-        (1.0, 1000.0),
-        (0.001, 5.0),
-        (1.0, 500.0),
-        (1.0, 500_000.0),
-        (0.0, 500_000.0),
-        (10.0, 500_000.0),
-        (0.10, 1.0),
-        (0.0, 1.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for value in [lo, hi] {
-            let mut v = fields;
-            v[i] = value;
+    assert_field_bounds(
+        fields,
+        [
+            (1.0_f64, 1000.0_f64),
+            (1.0, 1000.0),
+            (0.001, 5.0),
+            (1.0, 500.0),
+            (1.0, 500_000.0),
+            (0.0, 500_000.0),
+            (10.0, 500_000.0),
+            (0.10, 1.0),
+            (0.0, 1.0),
+        ],
+        |_, v| {
             assert!(
                 outputs(evaluate(&from_fields(v)).unwrap())
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for value in [
-            lo.next_down(),
-            hi.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = value;
-            assert!(
-                matches!(
-                    evaluate(&from_fields(v)),
-                    Err(ccb::CcbError::InvalidMarketData(_))
-                ),
-                "field {i}: {value}"
-            );
-        }
-    }
+        },
+        |i, value, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, value),
+    );
     let scaled = evaluate(&Spec {
         three_year_avg_annual_distributable_profit_million_yuan: 2000.0,
         prior_two_year_cumulative_cash_dividends_million_yuan: 200.0,
@@ -41534,20 +39573,13 @@ fn cb_special_cash_dividend_profit_commitment_rounding_and_context_contracts() {
     })
     .unwrap();
     for (i, (a, b)) in outputs(scaled).into_iter().zip(outputs(r)).enumerate() {
-        close(a, if i == 0 { 2.0 * b } else { b });
+        close_2e12(a, if i == 0 { 2.0 * b } else { b });
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let mut contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(terms);
     contract.state.outstanding_principal = 1000.0;
     contract.spec.spec.maturity_redemption_pct = 110.0;
     let mut market = fixture_market(0.3);
@@ -41691,7 +39723,7 @@ fn cb_special_cash_dividend_profit_commitment_rounding_and_context_contracts() {
     ] {
         let mut c = contract.clone();
         c.spec.spec.maturity_redemption_pct = rate;
-        close(
+        close_2e12(
             sprint(&CbAnalyticsContext {
                 contract: &c,
                 ..ctx
@@ -41761,12 +39793,8 @@ fn cb_private_fund_nav_stop_loss_deleveraging_spiral_and_finite_report_guards() 
         CbPrivateFundNavDrawdownStopLossAndMandatoryDeleveragingSpec as Spec,
         evaluate_cb_private_fund_nav_drawdown_stop_loss_and_mandatory_deleveraging as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    fn close(a: f64, b: f64) {
-        assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
-    }
-    traits::<Spec>();
-    traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         1000.0, 1.0, 0.85, 0.75, 1.5, 0.5, 0.12, 1.0, 1000.0, 5.0, 10.0,
     ];
@@ -41811,7 +39839,7 @@ fn cb_private_fund_nav_stop_loss_deleveraging_spiral_and_finite_report_guards() 
         42.315,
         0.777685,
     ]) {
-        close(a, b);
+        close_2e12(a, b);
     }
     assert!(r.breaches_warning_line);
     assert!(!r.triggers_mandatory_full_fund_liquidation);
@@ -41820,7 +39848,7 @@ fn cb_private_fund_nav_stop_loss_deleveraging_spiral_and_finite_report_guards() 
         ..spec
     })
     .unwrap();
-    close(spiral.post_deleveraging_unit_nav, 0.73628);
+    close_2e12(spiral.post_deleveraging_unit_nav, 0.73628);
     assert!(spiral.triggers_mandatory_full_fund_liquidation);
     assert_eq!(
         spiral.mandatory_cb_liquidation_notional_million_yuan,
@@ -41841,7 +39869,7 @@ fn cb_private_fund_nav_stop_loss_deleveraging_spiral_and_finite_report_guards() 
         ..spec
     })
     .unwrap();
-    close(stop.mandatory_cb_liquidation_notional_million_yuan, 1200.0);
+    close_2e12(stop.mandatory_cb_liquidation_notional_million_yuan, 1200.0);
     assert!(stop.triggers_mandatory_full_fund_liquidation);
     let boundary = Spec {
         fund_initial_capital_million_yuan: 1024.0,
@@ -41863,7 +39891,7 @@ fn cb_private_fund_nav_stop_loss_deleveraging_spiral_and_finite_report_guards() 
         .unwrap();
         assert_eq!(v.breaches_warning_line, warning);
         assert_eq!(v.triggers_mandatory_full_fund_liquidation, full);
-        close(v.post_deleveraging_unit_nav, nav);
+        close_2e12(v.post_deleveraging_unit_nav, nav);
         let expected_sale = if full {
             1.5
         } else if warning {
@@ -41872,7 +39900,7 @@ fn cb_private_fund_nav_stop_loss_deleveraging_spiral_and_finite_report_guards() 
             0.0
         } * nav
             * 1024.0;
-        close(
+        close_2e12(
             v.mandatory_cb_liquidation_notional_million_yuan,
             expected_sale,
         );
@@ -41893,7 +39921,7 @@ fn cb_private_fund_nav_stop_loss_deleveraging_spiral_and_finite_report_guards() 
         ..spec
     })
     .unwrap();
-    close(
+    close_2e12(
         zero_cap.mandatory_cb_liquidation_notional_million_yuan,
         1320.0,
     );
@@ -41927,7 +39955,7 @@ fn cb_private_fund_nav_stop_loss_deleveraging_spiral_and_finite_report_guards() 
     })
     .unwrap();
     for (i, (a, b)) in outputs(scaled).into_iter().zip(outputs(r)).enumerate() {
-        close(
+        close_2e12(
             a,
             if [0, 1, 2, 5, 8].contains(&i) {
                 2.0 * b
@@ -41936,25 +39964,22 @@ fn cb_private_fund_nav_stop_loss_deleveraging_spiral_and_finite_report_guards() 
             },
         );
     }
-    for (i, (lo, hi)) in [
-        (10.0_f64, 50_000.0_f64),
-        (0.5, 3.0),
-        (0.65, 0.98),
-        (0.5, 0.85 - 0.02),
-        (0.1, 2.5),
-        (0.0, 1.0),
-        (0.0, 0.35),
-        (0.2, 2.5),
-        (5.0, 100_000.0),
-        (0.0, 50.0),
-        (0.0, 100.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for value in [lo, hi] {
-            let mut v = fields;
-            v[i] = value;
+    assert_field_bounds(
+        fields,
+        [
+            (10.0_f64, 50_000.0_f64),
+            (0.5, 3.0),
+            (0.65, 0.98),
+            (0.5, 0.85 - 0.02),
+            (0.1, 2.5),
+            (0.0, 1.0),
+            (0.0, 0.35),
+            (0.2, 2.5),
+            (5.0, 100_000.0),
+            (0.0, 50.0),
+            (0.0, 100.0),
+        ],
+        |i, mut v| {
             if i == 2 {
                 v[3] = 0.5;
             }
@@ -41963,16 +39988,8 @@ fn cb_private_fund_nav_stop_loss_deleveraging_spiral_and_finite_report_guards() 
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for value in [
-            lo.next_down(),
-            hi.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = value;
+        },
+        |i, value, mut v| {
             if i == 2 {
                 v[3] = 0.5;
             }
@@ -41983,8 +40000,8 @@ fn cb_private_fund_nav_stop_loss_deleveraging_spiral_and_finite_report_guards() 
                 ),
                 "field {i}: {value}"
             );
-        }
-    }
+        },
+    );
 
     let mispricing = ccb::evaluate_cb_mispricing_deviation_series;
     let constant = mispricing(&[100.0, 100.0], &[100.0, 100.0], 2.0).unwrap();
@@ -41994,8 +40011,8 @@ fn cb_private_fund_nav_stop_loss_deleveraging_spiral_and_finite_report_guards() 
     assert_eq!(constant.z_score, 0.0);
     assert_eq!(constant.half_life_days, None);
     let normal = mispricing(&[104.0, 102.0, 101.0, 100.5], &[100.0; 4], 1.0).unwrap();
-    close(normal.mean_deviation, 0.01875);
-    close(normal.latest_deviation, 0.005);
+    close_2e12(normal.mean_deviation, 0.01875);
+    close_2e12(normal.latest_deviation, 0.005);
     assert!(normal.half_life_days.unwrap().is_finite());
     for (model, market) in [
         (vec![f64::MAX, 100.0], vec![f64::MIN_POSITIVE, 100.0]),
@@ -42050,12 +40067,8 @@ fn cb_market_maker_inventory_quote_obligation_rebate_and_context_contracts() {
         CbSecuritiesFirmMarketMakerInventorySpreadAndQuoteObligationSpec as Spec,
         evaluate_cb_securities_firm_market_maker_inventory_spread_and_quote_obligation as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    fn close(a: f64, b: f64) {
-        assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
-    }
-    traits::<Spec>();
-    traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         120.0, 40.0, 100.0, 0.01, 2.0, 400.0, 100.0, 0.8, 0.75, 50.0, 3.0, 2.0,
     ];
@@ -42103,7 +40116,7 @@ fn cb_market_maker_inventory_quote_obligation_rebate_and_context_contracts() {
         19_800.0,
         gross - 19_800.0,
     ]) {
-        close(a, b);
+        close_2e12(a, b);
     }
     assert!(r.qualifies_for_exchange_fee_rebate_tier);
     assert!(!r.triggers_spread_cap_binding_or_exemption_request);
@@ -42113,11 +40126,11 @@ fn cb_market_maker_inventory_quote_obligation_rebate_and_context_contracts() {
         ..spec
     })
     .unwrap();
-    close(
+    close_2e12(
         short.reservation_mid_price_skew_bps,
         -r.reservation_mid_price_skew_bps,
     );
-    close(
+    close_2e12(
         short.reservation_mid_price_per_100 + r.reservation_mid_price_per_100,
         240.0,
     );
@@ -42131,7 +40144,7 @@ fn cb_market_maker_inventory_quote_obligation_rebate_and_context_contracts() {
     })
     .unwrap();
     assert_eq!(flat.reservation_mid_price_per_100, 120.0);
-    close(
+    close_2e12(
         flat.daily_inventory_and_adverse_selection_cost_yuan,
         15_000.0,
     );
@@ -42143,7 +40156,7 @@ fn cb_market_maker_inventory_quote_obligation_rebate_and_context_contracts() {
         .unwrap();
         let eligible = participation >= 0.75;
         assert_eq!(v.qualifies_for_exchange_fee_rebate_tier, eligible);
-        close(
+        close_2e12(
             v.daily_gross_spread_and_rebate_revenue_yuan,
             gross - if eligible { 0.0 } else { 10_000.0 },
         );
@@ -42204,28 +40217,25 @@ fn cb_market_maker_inventory_quote_obligation_rebate_and_context_contracts() {
     })
     .unwrap();
     for (i, (a, b)) in outputs(scaled).into_iter().zip(outputs(r)).enumerate() {
-        close(a, if i >= 7 { 2.0 * b } else { b });
+        close_2e12(a, if i >= 7 { 2.0 * b } else { b });
     }
-    for (i, (lo, hi)) in [
-        (50.0_f64, 500.0_f64),
-        (-100.0, 100.0),
-        (5.0, 5_000.0),
-        (0.001, 0.10),
-        (0.1, 50.0),
-        (1.0, 500.0),
-        (5.0, 200.0),
-        (0.0, 1.0),
-        (0.50, 0.95),
-        (1.0, 10_000.0),
-        (0.0, 100.0),
-        (0.0, 20.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for value in [lo, hi] {
-            let mut v = fields;
-            v[i] = value;
+    assert_field_bounds(
+        fields,
+        [
+            (50.0_f64, 500.0_f64),
+            (-100.0, 100.0),
+            (5.0, 5_000.0),
+            (0.001, 0.10),
+            (0.1, 50.0),
+            (1.0, 500.0),
+            (5.0, 200.0),
+            (0.0, 1.0),
+            (0.50, 0.95),
+            (1.0, 10_000.0),
+            (0.0, 100.0),
+            (0.0, 20.0),
+        ],
+        |i, mut v| {
             if i == 2 {
                 v[1] = 0.0;
             }
@@ -42234,16 +40244,8 @@ fn cb_market_maker_inventory_quote_obligation_rebate_and_context_contracts() {
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for value in [
-            lo.next_down(),
-            hi.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = value;
+        },
+        |i, value, mut v| {
             if i == 2 {
                 v[1] = 0.0;
             }
@@ -42254,20 +40256,13 @@ fn cb_market_maker_inventory_quote_obligation_rebate_and_context_contracts() {
                 ),
                 "field {i}: {value}"
             );
-        }
-    }
+        },
+    );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let mut contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(terms);
     contract.state.outstanding_principal = 1000.0;
     contract.state.conversion_price = 8.0;
     let mut market = fixture_market(0.3);
@@ -42348,12 +40343,7 @@ fn cb_market_maker_inventory_quote_obligation_rebate_and_context_contracts() {
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -42481,12 +40471,8 @@ fn cb_escrow_working_capital_cap_cash_management_and_screen_finite_guards() {
         CbConvertibleIssuanceEscrowAccountSupervisionAndWorkingCapitalCapSpec as Spec,
         evaluate_cb_convertible_issuance_escrow_account_supervision_and_working_capital_cap as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    fn close(a: f64, b: f64) {
-        assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
-    }
-    traits::<Spec>();
-    traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         1000.0, 20.0, 200.0, 100.0, 300.0, 600.0, 80.0, 0.02, 0.05, 0.03,
     ];
@@ -42521,7 +40507,7 @@ fn cb_escrow_working_capital_cap_cash_management_and_screen_finite_guards() {
         .into_iter()
         .zip([980.0, 300.0, 0.3, 0.0, 480.0, 400.0, 0.5, 12.0, 18.0])
     {
-        close(a, b);
+        close_2e12(a, b);
     }
     assert!(r.complies_with_csrc_thirty_percent_working_capital_cap);
     assert!(!r.triggers_capex_delay_or_purpose_change_put_risk);
@@ -42536,7 +40522,7 @@ fn cb_escrow_working_capital_cap_cash_management_and_screen_finite_guards() {
             v.complies_with_csrc_thirty_percent_working_capital_cap,
             eligible
         );
-        close(
+        close_2e12(
             v.disallowed_working_capital_excess_million_yuan,
             (allocation - 300.0).max(0.0),
         );
@@ -42600,7 +40586,7 @@ fn cb_escrow_working_capital_cap_cash_management_and_screen_finite_guards() {
         all_temp.idle_escrow_in_structured_deposits_million_yuan,
         0.0
     );
-    close(
+    close_2e12(
         all_temp.annual_escrow_cash_management_and_loan_savings_million_yuan,
         24.0,
     );
@@ -42609,7 +40595,7 @@ fn cb_escrow_working_capital_cap_cash_management_and_screen_finite_guards() {
         ..spec
     })
     .unwrap();
-    close(
+    close_2e12(
         no_temp.annual_escrow_cash_management_and_loan_savings_million_yuan,
         9.6,
     );
@@ -42628,26 +40614,23 @@ fn cb_escrow_working_capital_cap_cash_management_and_screen_finite_guards() {
         .zip(outputs(r))
         .enumerate()
     {
-        close(a, if [2, 6].contains(&i) { b } else { 2.0 * b });
+        close_2e12(a, if [2, 6].contains(&i) { b } else { 2.0 * b });
     }
-    for (i, (lo, hi)) in [
-        (50.0_f64, 50_000.0_f64),
-        (0.5, 80.0),
-        (0.0, 1000.0),
-        (0.0, 1000.0),
-        (0.0, 1000.0),
-        (1.0, 1000.0),
-        (0.0, 1000.0),
-        (0.005, 0.06),
-        (0.015, 0.12),
-        (0.005, 0.10),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for value in [lo, hi] {
-            let mut v = fields;
-            v[i] = value;
+    assert_field_bounds(
+        fields,
+        [
+            (50.0_f64, 50_000.0_f64),
+            (0.5, 80.0),
+            (0.0, 1000.0),
+            (0.0, 1000.0),
+            (0.0, 1000.0),
+            (1.0, 1000.0),
+            (0.0, 1000.0),
+            (0.005, 0.06),
+            (0.015, 0.12),
+            (0.005, 0.10),
+        ],
+        |i, mut v| {
             if i == 0 {
                 v[1] = 0.5;
                 v[2..7].fill(1.0);
@@ -42657,16 +40640,8 @@ fn cb_escrow_working_capital_cap_cash_management_and_screen_finite_guards() {
                     .iter()
                     .all(|x| x.is_finite())
             );
-        }
-        for value in [
-            lo.next_down(),
-            hi.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = value;
+        },
+        |i, value, mut v| {
             if i == 0 {
                 v[1] = 0.5;
                 v[2..7].fill(1.0);
@@ -42678,8 +40653,8 @@ fn cb_escrow_working_capital_cap_cash_management_and_screen_finite_guards() {
                 ),
                 "field {i}: {value}"
             );
-        }
-    }
+        },
+    );
 
     let etf = ccb::CbEtfPcfArbitrageSpec {
         etf_secondary_price: 10.85,
@@ -42716,7 +40691,7 @@ fn cb_escrow_working_capital_cap_cash_management_and_screen_finite_guards() {
         2974.8,
         2974.8 / 1_076_000.0 * 10_000.0,
     ]) {
-        close(a, b);
+        close_2e12(a, b);
     }
     for s in [
         ccb::CbEtfPcfArbitrageSpec {
@@ -42742,14 +40717,7 @@ fn cb_escrow_working_capital_cap_cash_management_and_screen_finite_guards() {
         assert!(ccb::evaluate_cb_etf_pcf_cash_substitution_arbitrage(&s).is_err());
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.3);
     let rank = |c: &ccb::ResolvedConvertibleBond, m: &ConvertibleMarketSnapshot, price| {
         ccb::rank_double_low_universe(
@@ -42807,12 +40775,8 @@ fn cb_bse_neeq_transfer_board_option_and_live_context_bridges() {
         CbCrossListingBseAndNneeqTransferBoardConvertibleValuationSpec as Spec,
         evaluate_cb_cross_listing_bse_and_nneeq_transfer_board_convertible_valuation as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    fn close(a: f64, b: f64) {
-        assert!((a - b).abs() <= 3e-12 * b.abs().max(1.0), "{a} != {b}");
-    }
-    traits::<Spec>();
-    traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         90.0, 10.0, 10.0, 3.0, 0.03, 0.45, 0.20, 0.35, 1.5, 0.05, 20.0, 200.0,
     ];
@@ -42866,7 +40830,7 @@ fn cb_bse_neeq_transfer_board_option_and_live_context_bridges() {
         0.2 * call(100.0),
         0.65 * 0.8 * cdf(d1(100.0)) + 0.35 * 0.95 * cdf(d1(150.0)),
     ]) {
-        close(a, b);
+        assert_rel_close(a, b, 3e-12);
     }
     assert_eq!(
         r.is_transfer_board_option_dominant_driver,
@@ -42878,9 +40842,10 @@ fn cb_bse_neeq_transfer_board_option_and_live_context_bridges() {
             ..spec
         })
         .unwrap();
-        close(
+        assert_rel_close(
             v.probability_weighted_transfer_board_cb_value_per_100,
             (1.0 - probability) * standalone + probability * transferred,
+            3e-12,
         );
         if probability == 0.0 {
             assert_eq!(
@@ -42992,17 +40957,10 @@ fn cb_bse_neeq_transfer_board_option_and_live_context_bridges() {
     assert_eq!(worthless.bse_illiquidity_discount_per_100, 0.0);
     assert!(!worthless.is_transfer_board_option_dominant_driver);
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let mut contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(terms);
     contract.state.outstanding_principal = 1000.0;
     contract.state.conversion_price = 8.0;
     let mut market = fixture_market(0.45);
@@ -43153,23 +41111,19 @@ fn cb_bse_neeq_transfer_board_option_and_live_context_bridges() {
             vec![0.5, 10.0],
             vec![(-rate * 0.5).exp(), (-rate * 10.0).exp()],
         );
-        close(
+        assert_rel_close(
             build(&CbAnalyticsContext { market: &m, ..ctx })
                 .unwrap()
                 .risk_free_rate,
             rate.clamp(0.005, 0.08),
+            3e-12,
         );
     }
     let mut valuation = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -43244,12 +41198,8 @@ fn cb_trustee_acceleration_preservation_waterfall_and_portfolio_finite_contracts
         CbTrusteeDefaultCrossAccelerationAndSolvencyPreservationClaimSpec as Spec,
         evaluate_cb_trustee_default_cross_acceleration_and_solvency_preservation_claim as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    fn close(a: f64, b: f64) {
-        assert!((a - b).abs() <= 3e-12 * b.abs().max(1.0), "{a} != {b}");
-    }
-    traits::<Spec>();
-    traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         1000.0, 10.0, 50.0, 50.0, 0.50, 0.60, 1500.0, 1900.0, 0.90, 0.50, 0.03, 0.08, 2.0,
     ];
@@ -43295,7 +41245,7 @@ fn cb_trustee_acceleration_preservation_waterfall_and_portfolio_finite_contracts
         27.5 * df,
         (49.5 * 0.97 - 27.5) * df,
     ]) {
-        close(a, b);
+        assert_rel_close(a, b, 3e-12);
     }
     assert!(r.triggers_prospectus_cross_default_clause);
     assert!(r.passes_bondholder_meeting_acceleration_resolution);
@@ -43323,14 +41273,20 @@ fn cb_trustee_acceleration_preservation_waterfall_and_portfolio_finite_contracts
         ..spec
     })
     .unwrap();
-    close(capped.active_preservation_gross_recovery_per_100, 110.0);
-    close(
+    assert_rel_close(
+        capped.active_preservation_gross_recovery_per_100,
+        110.0,
+        3e-12,
+    );
+    assert_rel_close(
         capped.active_preservation_discounted_net_recovery_per_100,
         110.0 * 0.97 * df,
+        3e-12,
     );
-    close(
+    assert_rel_close(
         capped.passive_unpreserved_discounted_recovery_per_100,
         110.0 * df,
+        3e-12,
     );
     assert!(capped.trustee_preservation_recovery_uplift_per_100 < 0.0);
     let empty = evaluate(&Spec {
@@ -43345,7 +41301,11 @@ fn cb_trustee_acceleration_preservation_waterfall_and_portfolio_finite_contracts
     })
     .unwrap();
     assert_eq!(only_cb.cb_share_of_unsecured_claim_pool_ratio, 1.0);
-    close(only_cb.active_preservation_gross_recovery_per_100, 110.0);
+    assert_rel_close(
+        only_cb.active_preservation_gross_recovery_per_100,
+        110.0,
+        3e-12,
+    );
     let costly = evaluate(&Spec {
         trustee_property_preservation_freeze_capture_ratio: 0.10,
         passive_unpreserved_asset_dissipation_ratio: 0.0,
@@ -43371,13 +41331,14 @@ fn cb_trustee_acceleration_preservation_waterfall_and_portfolio_finite_contracts
         .zip(outputs(r))
         .enumerate()
     {
-        close(
+        assert_rel_close(
             a,
             if [0, 1, 3, 4].contains(&i) {
                 2.0 * b
             } else {
                 b
             },
+            3e-12,
         );
     }
     for (i, (lo, hi)) in [
@@ -43422,45 +41383,38 @@ fn cb_trustee_acceleration_preservation_waterfall_and_portfolio_finite_contracts
     }
 
     // Compile-time coverage of all thirty live scalar types in this analytics block.
-    traits::<ccb::CbCrossAssetBottomFishingAllocationSpec>();
-    traits::<ccb::CbCrossAssetBottomFishingAllocationReport>();
-    traits::<ccb::CbCompoundInstrumentAccountingBifurcationSpec>();
-    traits::<ccb::CbCompoundInstrumentAccountingBifurcationReport>();
-    traits::<ccb::CbDownwardResetPropensityPredictionSpec>();
-    traits::<ccb::CbDownwardResetPropensityPredictionReport>();
-    traits::<ccb::CbIfConvertedDilutedEpsAccountingSpec>();
-    traits::<ccb::CbIfConvertedDilutedEpsAccountingReport>();
-    traits::<ccb::CbBarbellDriftRebalancingEngineSpec>();
-    traits::<ccb::CbBarbellDriftRebalancingEngineReport>();
-    traits::<ccb::CbRefinancingRolloverBridgeSpec>();
-    traits::<ccb::CbRefinancingRolloverBridgeReport>();
-    traits::<ccb::CbMacroErpAndValuationRegimeSpec>();
-    traits::<ccb::CbMacroErpAndValuationRegimeReport>();
-    traits::<ccb::CbConversionDeleveragingImpactSpec>();
-    traits::<ccb::CbConversionDeleveragingImpactReport>();
-    traits::<ccb::CbSubNewListingPremiumDecaySpec>();
-    traits::<ccb::CbSubNewListingPremiumDecayReport>();
-    traits::<ccb::CbPutLiquidityBackstopCoverageSpec>();
-    traits::<ccb::CbPutLiquidityBackstopCoverageReport>();
-    traits::<ccb::CbStockLimitUpSpilloverSpec>();
-    traits::<ccb::CbStockLimitUpSpilloverReport>();
-    traits::<ccb::CbCallRedemptionTradingHaltWindowSpec>();
-    traits::<ccb::CbCallRedemptionTradingHaltWindowReport>();
-    traits::<ccb::CbCsdcStandardBondRepoHaircutSpec>();
-    traits::<ccb::CbCsdcStandardBondRepoHaircutReport>();
-    traits::<ccb::CbResetDualAnchorRatchetGameSpec>();
-    traits::<ccb::CbResetDualAnchorRatchetGameReport>();
-    traits::<ccb::CbInsiderShortSwingLockupAndBlockTradeSpec>();
-    traits::<ccb::CbInsiderShortSwingLockupAndBlockTradeReport>();
+    assert_copy_serde::<ccb::CbCrossAssetBottomFishingAllocationSpec>();
+    assert_copy_serde::<ccb::CbCrossAssetBottomFishingAllocationReport>();
+    assert_copy_serde::<ccb::CbCompoundInstrumentAccountingBifurcationSpec>();
+    assert_copy_serde::<ccb::CbCompoundInstrumentAccountingBifurcationReport>();
+    assert_copy_serde::<ccb::CbDownwardResetPropensityPredictionSpec>();
+    assert_copy_serde::<ccb::CbDownwardResetPropensityPredictionReport>();
+    assert_copy_serde::<ccb::CbIfConvertedDilutedEpsAccountingSpec>();
+    assert_copy_serde::<ccb::CbIfConvertedDilutedEpsAccountingReport>();
+    assert_copy_serde::<ccb::CbBarbellDriftRebalancingEngineSpec>();
+    assert_copy_serde::<ccb::CbBarbellDriftRebalancingEngineReport>();
+    assert_copy_serde::<ccb::CbRefinancingRolloverBridgeSpec>();
+    assert_copy_serde::<ccb::CbRefinancingRolloverBridgeReport>();
+    assert_copy_serde::<ccb::CbMacroErpAndValuationRegimeSpec>();
+    assert_copy_serde::<ccb::CbMacroErpAndValuationRegimeReport>();
+    assert_copy_serde::<ccb::CbConversionDeleveragingImpactSpec>();
+    assert_copy_serde::<ccb::CbConversionDeleveragingImpactReport>();
+    assert_copy_serde::<ccb::CbSubNewListingPremiumDecaySpec>();
+    assert_copy_serde::<ccb::CbSubNewListingPremiumDecayReport>();
+    assert_copy_serde::<ccb::CbPutLiquidityBackstopCoverageSpec>();
+    assert_copy_serde::<ccb::CbPutLiquidityBackstopCoverageReport>();
+    assert_copy_serde::<ccb::CbStockLimitUpSpilloverSpec>();
+    assert_copy_serde::<ccb::CbStockLimitUpSpilloverReport>();
+    assert_copy_serde::<ccb::CbCallRedemptionTradingHaltWindowSpec>();
+    assert_copy_serde::<ccb::CbCallRedemptionTradingHaltWindowReport>();
+    assert_copy_serde::<ccb::CbCsdcStandardBondRepoHaircutSpec>();
+    assert_copy_serde::<ccb::CbCsdcStandardBondRepoHaircutReport>();
+    assert_copy_serde::<ccb::CbResetDualAnchorRatchetGameSpec>();
+    assert_copy_serde::<ccb::CbResetDualAnchorRatchetGameReport>();
+    assert_copy_serde::<ccb::CbInsiderShortSwingLockupAndBlockTradeSpec>();
+    assert_copy_serde::<ccb::CbInsiderShortSwingLockupAndBlockTradeReport>();
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.3);
     let config = ccb::ThreeLinePortfolioConfig {
         tax_regime: ccb::CbInvestorTaxRegime::Qfii10Pct,
@@ -43508,15 +41462,17 @@ fn cb_trustee_acceleration_preservation_waterfall_and_portfolio_finite_contracts
                 assert_eq!(v.positions[0].weight, 0.60);
                 assert_eq!(v.invested_weight, 0.60);
                 assert_eq!(v.cash_reserve_weight, 0.40);
-                close(v.weighted_clean_price, v.positions[0].clean_price);
-                close(
+                assert_rel_close(v.weighted_clean_price, v.positions[0].clean_price, 3e-12);
+                assert_rel_close(
                     v.weighted_post_tax_ytm,
                     v.positions[0].ytm_post_tax.unwrap(),
+                    3e-12,
                 );
-                close(v.weighted_double_low, v.positions[0].double_low);
-                close(
+                assert_rel_close(v.weighted_double_low, v.positions[0].double_low, 3e-12);
+                assert_rel_close(
                     v.weighted_debt_bottom_protection_pct,
                     v.positions[0].debt_bottom_protection_pct,
+                    3e-12,
                 );
             } else {
                 assert!(v.positions.is_empty());
@@ -43556,13 +41512,11 @@ fn cb_stock_distribution_rounding_tax_shield_and_context_bridges() {
         CbStockDividendBonusShareAndCapitalReserveTransferRoundingSpec as Spec,
         evaluate_cb_stock_dividend_bonus_share_and_capital_reserve_transfer_rounding as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    traits::<Elasticity>();
-    traits::<ccb::CbElasticityConvexityAsymmetryReport>();
-    traits::<ccb::CbUnifiedContractBridgeReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<Elasticity>();
+    assert_copy_serde::<ccb::CbElasticityConvexityAsymmetryReport>();
+    assert_copy_serde::<ccb::CbUnifiedContractBridgeReport>();
     let fields = [7.81, 11.37, 0.12, 3.0, 7.0, 0.20];
     let from_fields = |v: [f64; 6]| Spec {
         pre_ex_conversion_price_yuan: v[0],
@@ -43601,7 +41555,7 @@ fn cb_stock_distribution_rounding_tax_shield_and_context_bridges() {
         840.0 / 11.37,
     ]) {
         assert!(actual.is_finite());
-        close(actual, expected);
+        close_2e12(actual, expected);
     }
     assert!(!r.is_rounding_favorable_to_cb_holder);
     for (price, rounded, favorable) in [
@@ -43646,7 +41600,7 @@ fn cb_stock_distribution_rounding_tax_shield_and_context_bridges() {
     })
     .unwrap();
     assert_eq!(floor.prospectus_rounded_post_ex_conversion_price_yuan, 1.0);
-    close(floor.conversion_price_rounding_error_fen, 70.0);
+    close_2e12(floor.conversion_price_rounding_error_fen, 70.0);
     assert_eq!(floor.ex_date_parity_jump_from_rounding_per_100, -70.0);
     let transfer = evaluate(&Spec {
         bonus_shares_per_ten_shares: 0.0,
@@ -43664,7 +41618,7 @@ fn cb_stock_distribution_rounding_tax_shield_and_context_bridges() {
         transfer.post_ex_rounded_conversion_parity_per_100,
         bonus.post_ex_rounded_conversion_parity_per_100
     );
-    close(
+    close_2e12(
         bonus.short_term_equity_holder_dividend_tax_per_share_yuan
             - transfer.short_term_equity_holder_dividend_tax_per_share_yuan,
         0.20,
@@ -43768,17 +41722,10 @@ fn cb_stock_distribution_rounding_tax_shield_and_context_bridges() {
         }
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut terms = fixture_spec();
     terms.face_per_unit = 200.0;
     terms.conversion.initial_ratio = 20.0;
-    let mut contract = resolve_contract(
-        terms.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(terms);
     contract.state.conversion_price = 8.0;
     let mut market = fixture_market(0.3);
     market.spot = 12.0;
@@ -43786,12 +41733,7 @@ fn cb_stock_distribution_rounding_tax_shield_and_context_bridges() {
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                max_steps: 32,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
+            model: tf_lattice_fast(),
             ..CbPricingRequest::default()
         },
     )
@@ -43898,7 +41840,7 @@ fn cb_stock_distribution_rounding_tax_shield_and_context_bridges() {
     ] {
         let mut e = engine.clone();
         e.bond_floor = floor;
-        close(
+        close_2e12(
             elasticity(&CbAnalyticsContext {
                 valuation_report: Some(&e),
                 ..ctx
@@ -43940,11 +41882,9 @@ fn cb_proprietary_fvtpl_capital_thresholds_and_trustee_context() {
         CbTrusteeDefaultCrossAccelerationAndSolvencyPreservationClaimSpec as Trustee,
         evaluate_cb_securities_firm_proprietary_oci_vs_fvtpl_accounting_and_risk_capital as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    traits::<Trustee>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<Trustee>();
     let fields = [
         1000.0, 10_000.0, 40_000.0, -0.08, 0.005, -0.02, 0.01, 0.15, 0.4, 0.008,
     ];
@@ -43979,7 +41919,7 @@ fn cb_proprietary_fvtpl_capital_thresholds_and_trustee_context() {
             .into_iter()
             .zip([-83.0, 2.0, -20.0, 80.0, 150.0, 90.0, 4.1, -332.0 / 90.0])
     {
-        close(actual, expected);
+        close_1e12(actual, expected);
     }
     assert!(r.breaches_400pct_csrc_early_warning_line);
     assert!(!r.breaches_500pct_csrc_regulatory_ceiling);
@@ -43995,29 +41935,12 @@ fn cb_proprietary_fvtpl_capital_thresholds_and_trustee_context() {
         (0.0, 0.60),
         (0.002, 0.025),
     ];
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
-            v[i] = value;
-            let result = evaluate(&from_fields(v));
-            if valid {
-                assert!(outputs(result.unwrap()).iter().all(|x| x.is_finite()));
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
-            }
-        }
-    }
+    assert_field_bounds(
+        fields,
+        bounds,
+        |_, v| assert_all_finite(&outputs(evaluate(&from_fields(v)).unwrap())),
+        |i, value, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, value),
+    );
     for existing in [38_999.0, 39_000.0, 39_001.0, 48_999.0, 49_000.0, 49_001.0] {
         let v = evaluate(&Spec {
             existing_non_equity_proprietary_exposure_million_yuan: existing,
@@ -44041,11 +41964,11 @@ fn cb_proprietary_fvtpl_capital_thresholds_and_trustee_context() {
                 ..spec
             };
             let v = evaluate(&s).unwrap();
-            close(
+            close_1e12(
                 v.fvtpl_cb_quarterly_income_statement_pnl_million_yuan,
                 1000.0 * (price_return - 0.003),
             );
-            close(
+            close_1e12(
                 v.fvtpl_vs_fvoci_income_statement_volatility_amplification_million_yuan,
                 (1000.0 * price_return).abs(),
             );
@@ -44057,7 +41980,7 @@ fn cb_proprietary_fvtpl_capital_thresholds_and_trustee_context() {
                 v.fvoci_straight_bond_quarterly_income_statement_pnl_million_yuan,
                 r.fvoci_straight_bond_quarterly_income_statement_pnl_million_yuan
             );
-            close(
+            close_1e12(
                 v.net_hedged_risk_capital_reserve_consumed_million_yuan,
                 150.0 * (1.0 - relief),
             );
@@ -44071,7 +41994,7 @@ fn cb_proprietary_fvtpl_capital_thresholds_and_trustee_context() {
     })
     .unwrap();
     for (i, (a, b)) in outputs(scaled).into_iter().zip(outputs(r)).enumerate() {
-        close(a, if i < 6 { 10.0 * b } else { b });
+        close_1e12(a, if i < 6 { 10.0 * b } else { b });
     }
     for price in [-0.15, 0.15] {
         let v = evaluate(&Spec {
@@ -44079,7 +42002,7 @@ fn cb_proprietary_fvtpl_capital_thresholds_and_trustee_context() {
             ..spec
         })
         .unwrap();
-        close(
+        close_1e12(
             v.fvoci_straight_bond_oci_equity_reserve_change_million_yuan,
             1000.0 * price,
         );
@@ -44089,14 +42012,7 @@ fn cb_proprietary_fvtpl_capital_thresholds_and_trustee_context() {
         );
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let mut contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(fixture_spec());
     contract.state.outstanding_principal = 1000.0;
     let market = fixture_market(0.3);
     let ctx = CbAnalyticsContext {
@@ -44216,12 +42132,10 @@ fn cb_maturity_settlement_tax_conversion_window_and_context_bridges() {
         CbMaturityPrincipalAndFinalCouponTMinus3DelistingSettlementSpec as Spec,
         evaluate_cb_maturity_principal_and_final_coupon_t_minus_3_delisting_settlement as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    traits::<Fractional>();
-    traits::<FractionalReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<Fractional>();
+    assert_copy_serde::<FractionalReport>();
     let fields = [110.0, 3.0, 109.0, 1.0, 10.8, 10.0, 0.30, 0.03];
     let from_fields = |v: [f64; 8]| Spec {
         gross_maturity_redemption_price_per_100: v[0],
@@ -44270,7 +42184,7 @@ fn cb_maturity_settlement_tax_conversion_window_and_context_bridges() {
         call - funding,
         2.0 + funding - call,
     ]) {
-        close(a, b);
+        close_2e12(a, b);
     }
     assert!(r.embedded_3day_conversion_window_call_option_per_100 > 0.0);
     assert!(r.should_retail_exit_before_t_minus_3_trading_stop);
@@ -44279,9 +42193,9 @@ fn cb_maturity_settlement_tax_conversion_window_and_context_bridges() {
         ..spec
     })
     .unwrap();
-    close(coupon_tax.retail_withholding_tax_per_100, 0.6);
-    close(coupon_tax.retail_net_maturity_cash_payout_per_100, 109.4);
-    close(
+    close_2e12(coupon_tax.retail_withholding_tax_per_100, 0.6);
+    close_2e12(coupon_tax.retail_net_maturity_cash_payout_per_100, 109.4);
+    close_2e12(
         r.retail_sell_on_last_trading_day_advantage_per_100
             - coupon_tax.retail_sell_on_last_trading_day_advantage_per_100,
         1.4,
@@ -44299,29 +42213,12 @@ fn cb_maturity_settlement_tax_conversion_window_and_context_bridges() {
         (0.10, 1.50),
         (0.005, 0.10),
     ];
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
-            v[i] = value;
-            let result = evaluate(&from_fields(v));
-            if valid {
-                assert!(outputs(result.unwrap()).iter().all(|x| x.is_finite()));
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
-            }
-        }
-    }
+    assert_field_bounds(
+        fields,
+        bounds,
+        |_, v| assert_all_finite(&outputs(evaluate(&from_fields(v)).unwrap())),
+        |i, value, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, value),
+    );
     assert!(
         evaluate(&Spec {
             gross_maturity_redemption_price_per_100: 103.0,
@@ -44371,7 +42268,7 @@ fn cb_maturity_settlement_tax_conversion_window_and_context_bridges() {
         .unwrap();
         assert!(v.embedded_3day_conversion_window_call_option_per_100 > prior_call);
         prior_call = v.embedded_3day_conversion_window_call_option_per_100;
-        close(
+        close_2e12(
             v.retail_sell_on_last_trading_day_advantage_per_100
                 + v.institutional_arbitrage_spread_over_last_dirty_quote_per_100,
             2.0,
@@ -44405,32 +42302,22 @@ fn cb_maturity_settlement_tax_conversion_window_and_context_bridges() {
         ..spec
     })
     .unwrap();
-    close(
+    close_2e12(
         longer_lag.institutional_funding_lag_cost_per_100,
         2.0 * funding,
     );
-    close(
+    close_2e12(
         longer_lag.institutional_total_hold_to_maturity_value_per_100,
         r.institutional_total_hold_to_maturity_value_per_100 - funding,
     );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.3);
     let engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                ..Default::default()
-            }),
+            model: tf_lattice_model(8, 600, true),
             ..Default::default()
         },
     )
@@ -44487,14 +42374,14 @@ fn cb_maturity_settlement_tax_conversion_window_and_context_bridges() {
             ..ctx
         };
         let v = build(&context).unwrap();
-        close(
+        close_2e12(
             v.stock_price_on_last_trading_day_yuan,
             spot.clamp(1.0, 500.0),
         );
-        close(v.conversion_price_yuan, conversion.clamp(1.0, 500.0));
+        close_2e12(v.conversion_price_yuan, conversion.clamp(1.0, 500.0));
         let f = fractional(&context).unwrap();
-        close(f.conversion_price_yuan, conversion.clamp(1.0, 500.0));
-        close(
+        close_2e12(f.conversion_price_yuan, conversion.clamp(1.0, 500.0));
+        close_2e12(
             f.stock_price_yuan,
             spot.max(f.conversion_price_yuan + 0.01).clamp(2.0, 1000.0),
         );
@@ -44558,10 +42445,8 @@ fn cb_treasury_conversion_source_accounting_cliff_and_proprietary_context() {
         evaluate_cb_listed_company_treasury_share_dedicated_account_conversion_source as evaluate,
         evaluate_cb_securities_firm_proprietary_oci_vs_fvtpl_accounting_and_risk_capital as proprietary_value,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [1000.0, 60.0, 8.0, 400.0, 10.0, 105.0, 300.0, 1000.0];
     let from_fields = |v: [f64; 8]| Spec {
         pre_conversion_total_issued_shares_million: v[0],
@@ -44604,7 +42489,7 @@ fn cb_treasury_conversion_source_accounting_cliff_and_proprietary_context() {
         10_000.0 * (0.3 - 300.0 / 1040.0),
         100.0,
     ]) {
-        close(a, b);
+        close_2e12(a, b);
     }
     assert!(r.faces_36month_mandatory_treasury_cancellation_cliff);
     for (converted, required, delivered, minted, remaining) in [
@@ -44617,19 +42502,19 @@ fn cb_treasury_conversion_source_accounting_cliff_and_proprietary_context() {
             ..spec
         })
         .unwrap();
-        close(v.total_conversion_shares_required_million, required);
-        close(v.treasury_shares_delivered_million, delivered);
-        close(v.newly_minted_shares_issued_million, minted);
-        close(v.remaining_unconverted_treasury_shares_million, remaining);
-        close(
+        close_2e12(v.total_conversion_shares_required_million, required);
+        close_2e12(v.treasury_shares_delivered_million, delivered);
+        close_2e12(v.newly_minted_shares_issued_million, minted);
+        close_2e12(v.remaining_unconverted_treasury_shares_million, remaining);
+        close_2e12(
             v.post_conversion_total_issued_shares_million,
             1000.0 + minted,
         );
-        close(
+        close_2e12(
             v.pure_new_issuance_counterfactual_shares_million,
             1000.0 + required,
         );
-        close(
+        close_2e12(
             v.capital_reserve_share_premium_adjustment_million_yuan,
             converted * 1.05 - delivered * 8.0 - minted,
         );
@@ -44645,7 +42530,7 @@ fn cb_treasury_conversion_source_accounting_cliff_and_proprietary_context() {
         ..spec
     })
     .unwrap();
-    close(
+    close_2e12(
         costly.capital_reserve_share_premium_adjustment_million_yuan,
         -380.0,
     );
@@ -44684,33 +42569,29 @@ fn cb_treasury_conversion_source_accounting_cliff_and_proprietary_context() {
         (5.0, 850.0),
         (10.0, 100_000.0),
     ];
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
-            v[i] = value;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |i, mut v| {
             if i == 0 {
                 v[1] = 0.5;
                 v[6] = 5.0;
             }
             let result = evaluate(&from_fields(v));
-            if valid {
-                assert!(outputs(result.unwrap()).iter().all(|x| x.is_finite()));
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
+            assert!(outputs(result.unwrap()).iter().all(|x| x.is_finite()));
+        },
+        |i, value, mut v| {
+            if i == 0 {
+                v[1] = 0.5;
+                v[6] = 5.0;
             }
-        }
-    }
+            let result = evaluate(&from_fields(v));
+            assert!(
+                matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
+                "field {i}: {value}"
+            );
+        },
+    );
     let scaled = evaluate(&Spec {
         pre_conversion_total_issued_shares_million: 2000.0,
         dedicated_repurchase_treasury_shares_million: 120.0,
@@ -44721,27 +42602,17 @@ fn cb_treasury_conversion_source_accounting_cliff_and_proprietary_context() {
     })
     .unwrap();
     for (i, (a, b)) in outputs(scaled).into_iter().zip(outputs(r)).enumerate() {
-        close(a, if i < 6 || i == 10 { 2.0 * b } else { b });
+        close_2e12(a, if i < 6 || i == 10 { 2.0 * b } else { b });
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let mut contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(fixture_spec());
     contract.state.outstanding_principal = 2000.0;
     let market = fixture_market(0.3);
     let engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                ..Default::default()
-            }),
+            model: tf_lattice_model(8, 600, true),
             ..Default::default()
         },
     )
@@ -44857,15 +42728,13 @@ fn cb_final_two_interest_years_put_boundary_reset_evasion_and_context_bridges() 
         evaluate_cb_put_trigger_final_two_years_calendar_boundary_and_reset_evasion as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge_value,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    traits::<Treasury>();
-    traits::<Guarantee>();
-    traits::<ccb::CbGuaranteeAndPledgeCreditEnhancementReport>();
-    traits::<ccb::CbShortSaleLendingRegimeSwitchSpec>();
-    traits::<ccb::CbShortSaleLendingRegimeSwitchReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 2e-13 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<Treasury>();
+    assert_copy_serde::<Guarantee>();
+    assert_copy_serde::<ccb::CbGuaranteeAndPledgeCreditEnhancementReport>();
+    assert_copy_serde::<ccb::CbShortSaleLendingRegimeSwitchSpec>();
+    assert_copy_serde::<ccb::CbShortSaleLendingRegimeSwitchReport>();
     let fields = [6.0, 10.0, 0.70, 100.0, 2.0, 88.0, 0.4, 0.6];
     let from_fields = |v: [f64; 8]| Spec {
         current_interest_bearing_year: 5,
@@ -44897,7 +42766,7 @@ fn cb_final_two_interest_years_put_boundary_reset_evasion_and_context_bridges() 
         .into_iter()
         .zip([7.0, 102.0, 14.0, 6.174, 94.174, 60.0 / 7.0])
     {
-        close(a, b);
+        assert_rel_close(a, b, 2e-13);
     }
     for total in [5, 6] {
         for year in 1..=total {
@@ -44933,9 +42802,10 @@ fn cb_final_two_interest_years_put_boundary_reset_evasion_and_context_bridges() 
                     } else {
                         0.25
                     };
-                    close(
+                    assert_rel_close(
                         v.probability_weighted_effective_put_protection_per_100,
                         14.0 * weight * 0.7 * 0.7,
+                        2e-13,
                     );
                 }
             }
@@ -44954,9 +42824,10 @@ fn cb_final_two_interest_years_put_boundary_reset_evasion_and_context_bridges() 
         .unwrap();
         assert_eq!(v.effective_valid_put_counter_days, 0);
         assert_eq!(v.remaining_days_needed_to_trigger_put, 30);
-        close(
+        assert_rel_close(
             v.current_put_trigger_stock_price_yuan,
             spec.current_stock_price_yuan,
+            2e-13,
         );
     }
     for (cash, evasion) in [(0.0, 0.0), (1.0, 0.0), (5.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
@@ -44967,9 +42838,10 @@ fn cb_final_two_interest_years_put_boundary_reset_evasion_and_context_bridges() 
             ..spec
         })
         .unwrap();
-        close(
+        assert_rel_close(
             v.probability_weighted_effective_put_protection_per_100,
             14.0 * (1.0 - evasion / 2.0) * (1.0 + cash.min(1.0)) / 2.0,
+            2e-13,
         );
     }
     let above = evaluate(&Spec {
@@ -45052,48 +42924,21 @@ fn cb_final_two_interest_years_put_boundary_reset_evasion_and_context_bridges() 
         (0.0, 5.0),
         (0.0, 1.0),
     ];
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
-            v[i] = value;
-            let result = evaluate(&from_fields(v));
-            if valid {
-                assert!(outputs(result.unwrap()).iter().all(|x| x.is_finite()));
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
-            }
-        }
-    }
+    assert_field_bounds(
+        fields,
+        bounds,
+        |_, v| assert_all_finite(&outputs(evaluate(&from_fields(v)).unwrap())),
+        |i, value, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, value),
+    );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let mut contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(fixture_spec());
     contract.state.outstanding_principal = 2000.0;
     let market = fixture_market(0.3);
     let engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                ..Default::default()
-            }),
+            model: tf_lattice_model(8, 600, true),
             ..Default::default()
         },
     )
@@ -45320,10 +43165,8 @@ fn cb_trustee_credit_risk_tiers_early_sweep_tolerance_and_liquidity_penalty() {
         CbBondholderTrusteeEarlyInterventionAndCreditRiskManagementSpec as Spec,
         evaluate_cb_bondholder_trustee_early_intervention_and_credit_risk_management as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 3e-13 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [1000.0, 5.0, 700.0, 200.0, 3.0, 0.3, 200.0];
     let from_fields = |v: [f64; 7]| Spec {
         maturing_or_puttable_cb_par_million_yuan: v[0],
@@ -45353,7 +43196,7 @@ fn cb_trustee_credit_risk_tiers_early_sweep_tolerance_and_liquidity_penalty() {
         .into_iter()
         .zip([1050.0, 2.0 / 3.0, 350.0, 22.0 / 21.0, 0.0, 0.0])
     {
-        close(a, b);
+        assert_rel_close(a, b, 3e-13);
     }
     assert_eq!(r.regulatory_credit_risk_tier_code, 1);
     assert!(!r.breaches_early_solvency_sweep_covenant);
@@ -45503,7 +43346,11 @@ fn cb_trustee_credit_risk_tiers_early_sweep_tolerance_and_liquidity_penalty() {
             } else {
                 0.0
             };
-        close(v.implied_shortfall_credit_spread_penalty_bps, expected);
+        assert_rel_close(
+            v.implied_shortfall_credit_spread_penalty_bps,
+            expected,
+            3e-13,
+        );
     }
     for (fraction, breach) in [
         (1.0 - 2e-9, true),
@@ -45521,7 +43368,11 @@ fn cb_trustee_credit_risk_tiers_early_sweep_tolerance_and_liquidity_penalty() {
         })
         .unwrap();
         assert_eq!(v.breaches_early_solvency_sweep_covenant, breach);
-        close(v.solvency_account_sweep_completion_ratio, fraction.min(1.0));
+        assert_rel_close(
+            v.solvency_account_sweep_completion_ratio,
+            fraction.min(1.0),
+            3e-13,
+        );
     }
     let empty = Spec {
         solvency_special_account_swept_balance_million_yuan: 0.0,
@@ -45564,7 +43415,7 @@ fn cb_trustee_credit_risk_tiers_early_sweep_tolerance_and_liquidity_penalty() {
     })
     .unwrap();
     for (i, (a, b)) in outputs(scaled).into_iter().zip(outputs(r)).enumerate() {
-        close(a, if matches!(i, 0 | 2 | 4) { 2.0 * b } else { b });
+        assert_rel_close(a, if matches!(i, 0 | 2 | 4) { 2.0 * b } else { b }, 3e-13);
     }
     for days in [1, 180] {
         assert!(
@@ -45611,29 +43462,12 @@ fn cb_trustee_credit_risk_tiers_early_sweep_tolerance_and_liquidity_penalty() {
         (0.0, 1.0),
         (0.0, 100_000.0),
     ];
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
-            v[i] = value;
-            let result = evaluate(&from_fields(v));
-            if valid {
-                assert!(outputs(result.unwrap()).iter().all(|x| x.is_finite()));
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
-            }
-        }
-    }
+    assert_field_bounds(
+        fields,
+        bounds,
+        |_, v| assert_all_finite(&outputs(evaluate(&from_fields(v)).unwrap())),
+        |i, value, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, value),
+    );
 }
 
 #[test]
@@ -45646,10 +43480,8 @@ fn cb_cancellation_repurchase_passive_price_shift_and_context_bridges() {
         evaluate_cb_bondholder_trustee_early_intervention_and_credit_risk_management as trustee,
         evaluate_cb_share_cancellation_repurchase_and_passive_conversion_price_upward_adjustment as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-11 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [500.0, 15.0, 8.0, 10.0, 9.0, 6.5, 1000.0, 200.0, 0.12];
     let from_fields = |v: [f64; 9]| Spec {
         pre_repurchase_total_shares_million: v[0],
@@ -45690,7 +43522,7 @@ fn cb_cancellation_repurchase_passive_price_shift_and_context_bridges() {
         120.0,
         5.0 / 3.0,
     ]) {
-        close(actual, expected);
+        close_1e11(actual, expected);
     }
     assert!(r.is_passive_upward_adjustment_triggered);
     assert!(r.parity_dilution_or_accretion_per_100_yuan < 0.0);
@@ -45700,13 +43532,13 @@ fn cb_cancellation_repurchase_passive_price_shift_and_context_bridges() {
             ..spec
         })
         .unwrap();
-        close(
+        close_1e11(
             v.conversion_price_passive_shift_yuan.signum()
                 * f64::from(v.conversion_price_passive_shift_yuan != 0.0),
             shift_sign,
         );
         assert_eq!(v.is_passive_upward_adjustment_triggered, shift_sign > 0.0);
-        close(v.pre_cancellation_parity_per_100_yuan, 90.0);
+        close_1e11(v.pre_cancellation_parity_per_100_yuan, 90.0);
         assert!(v.parity_dilution_or_accretion_per_100_yuan * shift_sign <= 0.0);
     }
     assert_eq!(
@@ -45742,11 +43574,11 @@ fn cb_cancellation_repurchase_passive_price_shift_and_context_bridges() {
         ..spec
     })
     .unwrap();
-    close(
+    close_1e11(
         all_claims.potential_creditor_repayment_demand_million_yuan,
         1000.0,
     );
-    close(all_claims.cash_coverage_ratio_for_creditor_claims, 0.2);
+    close_1e11(all_claims.cash_coverage_ratio_for_creditor_claims, 0.2);
     for price in [40.0, 41.0] {
         assert!(
             evaluate(&Spec {
@@ -45791,32 +43623,27 @@ fn cb_cancellation_repurchase_passive_price_shift_and_context_bridges() {
         (0.0, 200_000.0),
         (0.0, 1.0),
     ];
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
+    assert_field_bounds(
+        fields,
+        bounds,
+        |i, mut v| {
             if matches!(i, 0 | 2) {
                 v[1] = 0.01;
             }
-            v[i] = value;
             let result = evaluate(&from_fields(v));
-            if valid {
-                assert!(outputs(result.unwrap()).iter().all(|x| x.is_finite()));
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
+            assert!(outputs(result.unwrap()).iter().all(|x| x.is_finite()));
+        },
+        |i, value, mut v| {
+            if matches!(i, 0 | 2) {
+                v[1] = 0.01;
             }
-        }
-    }
+            let result = evaluate(&from_fields(v));
+            assert!(
+                matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
+                "field {i}: {value}"
+            );
+        },
+    );
     let scaled = evaluate(&Spec {
         pre_repurchase_total_shares_million: 1000.0,
         cancelled_repurchase_shares_million: 30.0,
@@ -45826,17 +43653,10 @@ fn cb_cancellation_repurchase_passive_price_shift_and_context_bridges() {
     })
     .unwrap();
     for (i, (a, b)) in outputs(scaled).into_iter().zip(outputs(r)).enumerate() {
-        close(a, if i == 8 { b * 2.0 } else { b });
+        close_1e11(a, if i == 8 { b * 2.0 } else { b });
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.3);
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -45884,7 +43704,7 @@ fn cb_cancellation_repurchase_passive_price_shift_and_context_bridges() {
             }
         );
         let risk = trustee(&t).unwrap();
-        close(risk.solvency_account_sweep_completion_ratio, 0.45);
+        close_1e11(risk.solvency_account_sweep_completion_ratio, 0.45);
         assert!(risk.breaches_early_solvency_sweep_covenant);
         assert_eq!(risk.regulatory_credit_risk_tier_code, 3);
     };
@@ -45955,21 +43775,19 @@ fn cb_bank_wmp_valuation_switch_drawdown_redemption_and_validated_contexts() {
         evaluate_cb_implied_vs_realized_vol_dispersion_and_vega_timing as dispersion,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
-    fn traits<T: serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    traits::<ccb::CbStepUpCompensatoryTaxSpec>();
-    traits::<ccb::CbStepUpCompensatoryTaxReport>();
-    traits::<ccb::CbCapexProjectRoeDilutionSpec>();
-    traits::<ccb::CbCapexProjectRoeDilutionReport>();
-    traits::<ccb::CbCrossSectionParityPremiumPoint>();
-    traits::<ccb::CbMarketValuationBarometerSpec>();
-    traits::<ccb::CbMarketValuationBarometerReport>();
-    traits::<ccb::CbAhCrossMarketRelativeValueSpec>();
-    traits::<ccb::CbAhCrossMarketRelativeValueReport>();
-    traits::<ccb::CbShareholderPledgeResetRescueSpec>();
-    traits::<ccb::CbShareholderPledgeResetRescueReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-11 * b.abs().max(1.0), "{a} != {b}");
+    assert_serde_type::<Spec>();
+    assert_serde_type::<Report>();
+    assert_serde_type::<ccb::CbStepUpCompensatoryTaxSpec>();
+    assert_serde_type::<ccb::CbStepUpCompensatoryTaxReport>();
+    assert_serde_type::<ccb::CbCapexProjectRoeDilutionSpec>();
+    assert_serde_type::<ccb::CbCapexProjectRoeDilutionReport>();
+    assert_serde_type::<ccb::CbCrossSectionParityPremiumPoint>();
+    assert_serde_type::<ccb::CbMarketValuationBarometerSpec>();
+    assert_serde_type::<ccb::CbMarketValuationBarometerReport>();
+    assert_serde_type::<ccb::CbAhCrossMarketRelativeValueSpec>();
+    assert_serde_type::<ccb::CbAhCrossMarketRelativeValueReport>();
+    assert_serde_type::<ccb::CbShareholderPledgeResetRescueSpec>();
+    assert_serde_type::<ccb::CbShareholderPledgeResetRescueReport>();
     let fields = [
         10_000.0, 0.2, 100.0, 125.0, 90.0, 100.0, 50.0, 20.0, 0.01, 100.0,
     ];
@@ -46003,7 +43821,7 @@ fn cb_bank_wmp_valuation_switch_drawdown_redemption_and_validated_contexts() {
     for (a, b) in outputs(r).into_iter().zip([
         2000.0, -25.0, 2000.0, 400.0, 420.0, 370.0, 0.37, 1040.0, 10.4,
     ]) {
-        close(a, b);
+        close_1e11(a, b);
     }
     assert!(r.is_mandatory_closing_price_mark_triggered);
     assert_eq!(
@@ -46029,12 +43847,12 @@ fn cb_bank_wmp_valuation_switch_drawdown_redemption_and_validated_contexts() {
         };
         let v = evaluate(&at_threshold).unwrap();
         assert!(v.is_mandatory_closing_price_mark_triggered);
-        close(v.closing_vs_third_party_valuation_deviation_bps, 100.0);
-        close(
+        close_1e11(v.closing_vs_third_party_valuation_deviation_bps, 100.0);
+        close_1e11(
             v.nav_impact_from_valuation_switch_bps,
             if price < 100.0 { 20.0 } else { 0.0 },
         );
-        close(v.preventive_cb_liquidation_notional_million_yuan, 300.0);
+        close_1e11(v.preventive_cb_liquidation_notional_million_yuan, 300.0);
         let below = evaluate(&Spec {
             valuation_deviation_switch_threshold_bps: 100.0_f64.next_up(),
             ..at_threshold
@@ -46061,11 +43879,11 @@ fn cb_bank_wmp_valuation_switch_drawdown_redemption_and_validated_contexts() {
             ..neutral
         })
         .unwrap();
-        close(
+        close_1e11(
             v.excess_drawdown_above_warning_line_bps,
             (drawdown - 50.0).max(0.0),
         );
-        close(
+        close_1e11(
             v.induced_retail_redemption_rate_ratio,
             (drawdown - 50.0).max(0.0) * 0.001,
         );
@@ -46085,7 +43903,7 @@ fn cb_bank_wmp_valuation_switch_drawdown_redemption_and_validated_contexts() {
         ..neutral
     })
     .unwrap();
-    close(
+    close_1e11(
         no_switch_cap.preventive_cb_liquidation_notional_million_yuan,
         1700.0,
     );
@@ -46096,7 +43914,7 @@ fn cb_bank_wmp_valuation_switch_drawdown_redemption_and_validated_contexts() {
     })
     .unwrap();
     for (i, (a, b)) in outputs(scaled).into_iter().zip(outputs(r)).enumerate() {
-        close(a, if matches!(i, 0 | 7) { b * 2.0 } else { b });
+        close_1e11(a, if matches!(i, 0 | 7) { b * 2.0 } else { b });
     }
     let bounds = [
         (50.0_f64, 500_000.0_f64),
@@ -46110,47 +43928,20 @@ fn cb_bank_wmp_valuation_switch_drawdown_redemption_and_validated_contexts() {
         (0.001, 0.50),
         (5.0, 100_000.0),
     ];
-    for (i, (lo, hi)) in bounds.into_iter().enumerate() {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
-            v[i] = value;
-            let result = evaluate(&from_fields(v));
-            if valid {
-                assert!(outputs(result.unwrap()).iter().all(|x| x.is_finite()));
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
-            }
-        }
-    }
+    assert_field_bounds(
+        fields,
+        bounds,
+        |_, v| assert_all_finite(&outputs(evaluate(&from_fields(v)).unwrap())),
+        |i, value, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, value),
+    );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.3);
     let engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                ..Default::default()
-            }),
+            model: tf_lattice_model(8, 600, true),
             ..Default::default()
         },
     )
@@ -46305,22 +44096,20 @@ fn cb_put_declaration_freeze_withdrawal_and_institutional_context_contracts() {
         evaluate_cb_three_quadrant_style_classification_and_convexity_efficiency as style,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
-    fn traits<T: Clone + PartialEq + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    traits::<ccb::CbPutRedemptionDefenseLiquiditySpec>();
-    traits::<ccb::CbPutRedemptionDefenseLiquidityReport>();
-    traits::<ccb::CbPortfolioRebalanceConstituentRow>();
-    traits::<ccb::CbPortfolioRebalanceHarvestSpec>();
-    traits::<ccb::CbPortfolioRebalanceHarvestReport>();
-    traits::<ccb::CbPreConversionUnlockArbitrageSpec>();
-    traits::<ccb::CbPreConversionUnlockArbitrageReport>();
-    traits::<ccb::CbResetShareholderWealthTransferSpec>();
-    traits::<ccb::CbResetShareholderWealthTransferReport>();
-    traits::<ccb::CbBondFloorScheduleRow>();
-    traits::<ccb::CbBondFloorCreditSpreadDecompositionSpec>();
-    traits::<ccb::CbBondFloorCreditSpreadDecompositionReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-11, "{a} != {b}");
+    assert_clone_eq_serde::<Spec>();
+    assert_clone_eq_serde::<Report>();
+    assert_clone_eq_serde::<ccb::CbPutRedemptionDefenseLiquiditySpec>();
+    assert_clone_eq_serde::<ccb::CbPutRedemptionDefenseLiquidityReport>();
+    assert_clone_eq_serde::<ccb::CbPortfolioRebalanceConstituentRow>();
+    assert_clone_eq_serde::<ccb::CbPortfolioRebalanceHarvestSpec>();
+    assert_clone_eq_serde::<ccb::CbPortfolioRebalanceHarvestReport>();
+    assert_clone_eq_serde::<ccb::CbPreConversionUnlockArbitrageSpec>();
+    assert_clone_eq_serde::<ccb::CbPreConversionUnlockArbitrageReport>();
+    assert_clone_eq_serde::<ccb::CbResetShareholderWealthTransferSpec>();
+    assert_clone_eq_serde::<ccb::CbResetShareholderWealthTransferReport>();
+    assert_clone_eq_serde::<ccb::CbBondFloorScheduleRow>();
+    assert_clone_eq_serde::<ccb::CbBondFloorCreditSpreadDecompositionSpec>();
+    assert_clone_eq_serde::<ccb::CbBondFloorCreditSpreadDecompositionReport>();
     let fields = [100.0, 1.5, 0.20, 0.025, 99.0, 90.0, 98.0, 0.5];
     let from_fields = |v: [f64; 8]| Spec {
         put_clean_price_per_100: v[0],
@@ -46356,7 +44145,7 @@ fn cb_put_declaration_freeze_withdrawal_and_institutional_context_contracts() {
         net - cost - 99.0,
         98.0 - net + cost,
     ]) {
-        close(a, b);
+        assert_abs_close(a, b, 1e-11);
     }
     assert_eq!(r.total_capital_freeze_days, 8);
     assert!(!r.is_put_declaration_withdrawal_optimal);
@@ -46370,9 +44159,10 @@ fn cb_put_declaration_freeze_withdrawal_and_institutional_context_contracts() {
         .unwrap();
         assert!(exit.is_put_declaration_withdrawal_optimal);
         assert_eq!(exit.optimal_exit_channel_code, code);
-        close(
+        assert_abs_close(
             exit.rebound_exit_advantage_over_put_yuan,
             110.0 - r.economic_net_put_proceeds_per_100_yuan,
+            1e-11,
         );
     }
     for (price, code) in [
@@ -46396,7 +44186,11 @@ fn cb_put_declaration_freeze_withdrawal_and_institutional_context_contracts() {
     })
     .unwrap();
     assert_eq!(longer.total_capital_freeze_days, 20);
-    close(longer.freeze_window_funding_cost_per_100_yuan, cost * 2.5);
+    assert_abs_close(
+        longer.freeze_window_funding_cost_per_100_yuan,
+        cost * 2.5,
+        1e-11,
+    );
     assert!(
         longer.economic_net_put_proceeds_per_100_yuan < r.economic_net_put_proceeds_per_100_yuan
     );
@@ -46405,49 +44199,37 @@ fn cb_put_declaration_freeze_withdrawal_and_institutional_context_contracts() {
         ..spec
     })
     .unwrap();
-    close(tax_free.net_after_tax_put_payout_per_100_yuan - net, 0.30);
+    assert_abs_close(
+        tax_free.net_after_tax_put_payout_per_100_yuan - net,
+        0.30,
+        1e-11,
+    );
     let no_interest = evaluate(&Spec {
         current_year_accrued_interest_per_100: 0.0,
         put_execution_handling_fee_bps: 0.0,
         ..spec
     })
     .unwrap();
-    close(no_interest.net_after_tax_put_payout_per_100_yuan, 100.0);
-    for (i, (lo, hi)) in [
-        (95.0_f64, 115.0_f64),
-        (0.0, 6.0),
-        (0.0, 0.30),
-        (0.001, 0.20),
-        (50.0, 250.0),
-        (20.0, 300.0),
-        (50.0, 300.0),
-        (0.0, 20.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
-            v[i] = value;
-            let result = evaluate(&from_fields(v));
-            if valid {
-                assert!(outputs(result.unwrap()).iter().all(|v| v.is_finite()));
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
-            }
-        }
-    }
+    assert_abs_close(
+        no_interest.net_after_tax_put_payout_per_100_yuan,
+        100.0,
+        1e-11,
+    );
+    assert_field_bounds(
+        fields,
+        [
+            (95.0_f64, 115.0_f64),
+            (0.0, 6.0),
+            (0.0, 0.30),
+            (0.001, 0.20),
+            (50.0, 250.0),
+            (20.0, 300.0),
+            (50.0, 300.0),
+            (0.0, 20.0),
+        ],
+        |_, v| assert_all_finite(&outputs(evaluate(&from_fields(v)).unwrap())),
+        |i, value, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, value),
+    );
     for days in [0, 1, 2, 3, 5, 10, 11, u8::MAX] {
         assert_eq!(
             evaluate(&Spec {
@@ -46467,23 +44249,13 @@ fn cb_put_declaration_freeze_withdrawal_and_institutional_context_contracts() {
         );
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.30);
     let engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                ..Default::default()
-            }),
+            model: tf_lattice_model(8, 600, true),
             ..Default::default()
         },
     )
@@ -46645,10 +44417,8 @@ fn cb_related_party_abstention_reset_pledge_pressure_and_vote_thresholds() {
         CbRelatedPartyTransactionAbstentionAndControllingShareholderResetPledgeChainSpec as Spec,
         evaluate_cb_related_party_transaction_abstention_and_controlling_shareholder_reset_pledge_chain as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-11, "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [0.40, 0.10, 0.50, 0.60, 1.20, 1.50, 8.0, 12.0, 8.0, 105.0];
     let from_fields = |v: [f64; 10]| Spec {
         controlling_shareholder_equity_stake_ratio: v[0],
@@ -46683,7 +44453,7 @@ fn cb_related_party_abstention_reset_pledge_pressure_and_vote_thresholds() {
         100.0 / 3.0,
         0.12 + 0.40 / 3.0,
     ]) {
-        close(a, b);
+        assert_abs_close(a, b, 1e-11);
     }
     assert!(!r.passes_two_thirds_supermajority_under_current_holdings);
     assert!(r.passes_two_thirds_supermajority_if_cb_cleared);
@@ -46764,48 +44534,40 @@ fn cb_related_party_abstention_reset_pledge_pressure_and_vote_thresholds() {
         .unwrap(),
         r
     );
-    for (i, (lo, hi)) in [
-        (0.05_f64, 0.80_f64),
-        (0.0, 0.30),
-        (0.05, 1.0),
-        (0.0, 1.0),
-        (0.80, 4.0),
-        (1.10, 2.0),
-        (0.5, 500.0),
-        (0.5, 500.0),
-        (0.5, 12.0),
-        (50.0, 250.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
-            v[i] = value;
+    assert_field_bounds(
+        fields,
+        [
+            (0.05_f64, 0.80_f64),
+            (0.0, 0.30),
+            (0.05, 1.0),
+            (0.0, 1.0),
+            (0.80, 4.0),
+            (1.10, 2.0),
+            (0.5, 500.0),
+            (0.5, 500.0),
+            (0.5, 12.0),
+            (50.0, 250.0),
+        ],
+        |i, mut v| {
             if i == 7 {
                 v[8] = 0.5;
             }
             let result = evaluate(&from_fields(v));
-            if valid {
-                let result = result.unwrap();
-                assert!(outputs(result).iter().all(|v| v.is_finite()));
-                assert!((0.0..=1.0).contains(&result.controlling_shareholder_reset_urgency_score));
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
+            let result = result.unwrap();
+            assert!(outputs(result).iter().all(|v| v.is_finite()));
+            assert!((0.0..=1.0).contains(&result.controlling_shareholder_reset_urgency_score));
+        },
+        |i, value, mut v| {
+            if i == 7 {
+                v[8] = 0.5;
             }
-        }
-    }
+            let result = evaluate(&from_fields(v));
+            assert!(
+                matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
+                "field {i}: {value}"
+            );
+        },
+    );
     for (controlling, other, valid) in
         [(0.75, 0.20, false), (0.80, 0.30, false), (0.74, 0.20, true)]
     {
@@ -46835,22 +44597,20 @@ fn cb_overnight_carry_tail_budget_and_validated_institutional_contexts() {
         evaluate_cb_related_party_transaction_abstention_and_controlling_shareholder_reset_pledge_chain as pledge,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    traits::<ccb::CbImpliedVsRealizedVolDispersionSpec>();
-    traits::<ccb::CbImpliedVsRealizedVolDispersionReport>();
-    traits::<ccb::CbSpinOffSubsidiaryListingEventSpec>();
-    traits::<ccb::CbSpinOffSubsidiaryListingEventReport>();
-    traits::<ccb::CbThreeQuadrantStyleAllocationSpec>();
-    traits::<ccb::CbThreeQuadrantStyleAllocationReport>();
-    traits::<ccb::CbEquityIncentiveCatalystAlignmentSpec>();
-    traits::<ccb::CbEquityIncentiveCatalystAlignmentReport>();
-    traits::<ccb::CbCompoundInstrumentAccountingBifurcationSpec>();
-    traits::<ccb::CbCompoundInstrumentAccountingBifurcationReport>();
-    traits::<ccb::CbDownwardResetPropensityPredictionSpec>();
-    traits::<ccb::CbDownwardResetPropensityPredictionReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-11, "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<ccb::CbImpliedVsRealizedVolDispersionSpec>();
+    assert_copy_serde::<ccb::CbImpliedVsRealizedVolDispersionReport>();
+    assert_copy_serde::<ccb::CbSpinOffSubsidiaryListingEventSpec>();
+    assert_copy_serde::<ccb::CbSpinOffSubsidiaryListingEventReport>();
+    assert_copy_serde::<ccb::CbThreeQuadrantStyleAllocationSpec>();
+    assert_copy_serde::<ccb::CbThreeQuadrantStyleAllocationReport>();
+    assert_copy_serde::<ccb::CbEquityIncentiveCatalystAlignmentSpec>();
+    assert_copy_serde::<ccb::CbEquityIncentiveCatalystAlignmentReport>();
+    assert_copy_serde::<ccb::CbCompoundInstrumentAccountingBifurcationSpec>();
+    assert_copy_serde::<ccb::CbCompoundInstrumentAccountingBifurcationReport>();
+    assert_copy_serde::<ccb::CbDownwardResetPropensityPredictionSpec>();
+    assert_copy_serde::<ccb::CbDownwardResetPropensityPredictionReport>();
     let fields = [120.0, 100.0, 0.6, 10.0, 0.02, 1.0, 0.1, 20.0, 2.0];
     let from_fields = |v: [f64; 9]| Spec {
         eod_cb_dirty_price_per_100: v[0],
@@ -46888,7 +44648,7 @@ fn cb_overnight_carry_tail_budget_and_validated_institutional_contexts() {
         2.0 / tail,
         1.0 - 2.0 / tail,
     ]) {
-        close(a, b);
+        assert_abs_close(a, b, 1e-11);
     }
     let negative_edge = evaluate(&Spec {
         intraday_speculative_premium_overhang_per_100: 10.0,
@@ -46944,67 +44704,47 @@ fn cb_overnight_carry_tail_budget_and_validated_institutional_contexts() {
     })
     .unwrap();
     assert_eq!(discount.eod_conversion_premium_per_100_yuan, -30.0);
-    for (i, (lo, hi)) in [
-        (50.0_f64, 500.0_f64),
-        (20.0, 500.0),
-        (0.01, 1.20),
-        (-500.0, 500.0),
-        (0.002, 0.12),
-        (0.0, 200.0),
-        (0.0, 1.0),
-        (1.0, 150.0),
-        (0.5, 50.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
-            v[i] = value;
+    assert_field_bounds(
+        fields,
+        [
+            (50.0_f64, 500.0_f64),
+            (20.0, 500.0),
+            (0.01, 1.20),
+            (-500.0, 500.0),
+            (0.002, 0.12),
+            (0.0, 200.0),
+            (0.0, 1.0),
+            (1.0, 150.0),
+            (0.5, 50.0),
+        ],
+        |_, v| {
             let result = evaluate(&from_fields(v));
-            if valid {
-                let result = result.unwrap();
-                assert!(outputs(result).iter().all(|v| v.is_finite()));
-                assert!((0.0..=1.0).contains(&result.optimal_overnight_retention_fraction));
-                close(
-                    result.optimal_overnight_retention_fraction
-                        + result.recommended_eod_position_trim_fraction,
-                    1.0,
-                );
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
-            }
-        }
-    }
+            let result = result.unwrap();
+            assert!(outputs(result).iter().all(|v| v.is_finite()));
+            assert!((0.0..=1.0).contains(&result.optimal_overnight_retention_fraction));
+            assert_abs_close(
+                result.optimal_overnight_retention_fraction
+                    + result.recommended_eod_position_trim_fraction,
+                1.0,
+                1e-11,
+            );
+        },
+        |i, value, v| {
+            let result = evaluate(&from_fields(v));
+            assert!(
+                matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
+                "field {i}: {value}"
+            );
+        },
+    );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.30);
     let engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                ..Default::default()
-            }),
+            model: tf_lattice_model(8, 600, true),
             ..Default::default()
         },
     )
@@ -47208,10 +44948,8 @@ fn cb_issuance_net_asset_profit_ceiling_and_tranche_compliance() {
         CbConvertibleIssuanceNetAssetCapAndCumulativeCorporateBondCeilingSpec as Spec,
         evaluate_cb_convertible_issuance_net_asset_cap_and_cumulative_corporate_bond_ceiling as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-10, "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [2000.0, 0.5, 700.0, 20.0, 0.02, 500.0, 0.30, 0.30];
     let from_fields = |v: [f64; 8]| Spec {
         latest_audited_net_assets_million_yuan: v[0],
@@ -47241,7 +44979,7 @@ fn cb_issuance_net_asset_profit_ceiling_and_tranche_compliance() {
         .into_iter()
         .zip([1000.0, 300.0, 1000.0, 300.0, 300.0, 200.0, 0.4, 0.5])
     {
-        close(a, b);
+        assert_abs_close(a, b, 1e-10);
     }
     assert!(r.is_working_capital_tranche_compliant);
     let profit_bound = evaluate(&Spec {
@@ -47284,9 +45022,10 @@ fn cb_issuance_net_asset_profit_ceiling_and_tranche_compliance() {
             0.0
         );
         assert_eq!(no_room.mandatory_issuance_size_haircut_ratio, 1.0);
-        close(
+        assert_abs_close(
             no_room.post_issuance_cumulative_bond_to_net_asset_ratio,
             existing / 2000.0,
+            1e-10,
         );
     }
     for tranche in [0.30_f64.next_down(), 0.30, 0.30_f64.next_up()] {
@@ -47298,48 +45037,38 @@ fn cb_issuance_net_asset_profit_ceiling_and_tranche_compliance() {
         assert_eq!(result.is_working_capital_tranche_compliant, tranche <= 0.30);
         assert_eq!(outputs(result), outputs(r));
     }
-    for (i, (lo, hi)) in [
-        (100.0_f64, 500_000.0_f64),
-        (0.35, 0.55),
-        (0.0, 250_000.0),
-        (1.0, 100_000.0),
-        (0.002, 0.06),
-        (10.0, 100_000.0),
-        (0.0, 0.60),
-        (0.15, 0.35),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
-            v[i] = value;
+    assert_field_bounds(
+        fields,
+        [
+            (100.0_f64, 500_000.0_f64),
+            (0.35, 0.55),
+            (0.0, 250_000.0),
+            (1.0, 100_000.0),
+            (0.002, 0.06),
+            (10.0, 100_000.0),
+            (0.0, 0.60),
+            (0.15, 0.35),
+        ],
+        |_, v| {
             let result = evaluate(&from_fields(v));
-            if valid {
-                let result = result.unwrap();
-                assert!(outputs(result).iter().all(|v| v.is_finite()));
-                assert!((0.0..=1.0).contains(&result.mandatory_issuance_size_haircut_ratio));
-                close(
-                    result.approved_truncated_cb_issuance_size_million_yuan
-                        + result.mandatory_issuance_size_haircut_million_yuan,
-                    v[5],
-                );
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
-            }
-        }
-    }
+            let result = result.unwrap();
+            assert!(outputs(result).iter().all(|v| v.is_finite()));
+            assert!((0.0..=1.0).contains(&result.mandatory_issuance_size_haircut_ratio));
+            assert_abs_close(
+                result.approved_truncated_cb_issuance_size_million_yuan
+                    + result.mandatory_issuance_size_haircut_million_yuan,
+                v[5],
+                1e-10,
+            );
+        },
+        |i, value, v| {
+            let result = evaluate(&from_fields(v));
+            assert!(
+                matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
+                "field {i}: {value}"
+            );
+        },
+    );
 }
 
 #[test]
@@ -47354,9 +45083,6 @@ fn cb_restructuring_forfeiture_reset_unlock_and_context_bridges() {
         evaluate_cb_cross_asset_bottom_fishing_and_opportunity_cost as allocation,
         evaluate_cb_material_asset_restructuring_consideration_and_mandatory_conversion_reset as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
-    };
-    let close = |a: f64, b: f64| {
-        assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
     };
     let fields = [
         120.0, 80.0, 12.0, 10.0, 500.0, 500.0, 200.0, 150.0, 0.2, 1.5, 0.4, 20.0,
@@ -47404,12 +45130,11 @@ fn cb_restructuring_forfeiture_reset_unlock_and_context_bridges() {
         255.0,
         111.093,
     ]) {
-        close(a, b);
+        close_2e12(a, b);
     }
     assert!(r.performance_forfeiture_and_unlock_overhang_triggered);
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     for (realized, fulfillment, shortfall) in [
         (-2000.0, -1.0, 1.0),
         (0.0, 0.0, 1.0),
@@ -47421,17 +45146,17 @@ fn cb_restructuring_forfeiture_reset_unlock_and_context_bridges() {
             ..spec
         })
         .unwrap();
-        close(result.performance_fulfillment_ratio, fulfillment);
-        close(result.performance_shortfall_ratio, shortfall);
-        close(
+        close_2e12(result.performance_fulfillment_ratio, fulfillment);
+        close_2e12(result.performance_shortfall_ratio, shortfall);
+        close_2e12(
             result.mandatory_cb_forfeiture_compensation_million_yuan,
             500.0 * shortfall,
         );
-        close(
+        close_2e12(
             result.cancelled_compensation_shares_million,
             100.0 * shortfall,
         );
-        close(
+        close_2e12(
             result.unlock_tranche_overhang_to_adv_days,
             10.0 * (1.0 - shortfall),
         );
@@ -47441,14 +45166,14 @@ fn cb_restructuring_forfeiture_reset_unlock_and_context_bridges() {
         ..spec
     };
     let capped = evaluate(&strong_stock).unwrap();
-    close(capped.upward_reset_capped_conversion_price_yuan, 20.0);
-    close(capped.effective_post_audit_conversion_value_yuan, 150.0);
+    close_2e12(capped.upward_reset_capped_conversion_price_yuan, 20.0);
+    close_2e12(capped.effective_post_audit_conversion_value_yuan, 150.0);
     let uncapped = evaluate(&Spec {
         has_upward_conversion_reset_clause: false,
         ..strong_stock
     })
     .unwrap();
-    close(
+    close_2e12(
         uncapped.upward_reset_capped_conversion_price_yuan,
         10.0 / 0.95,
     );
@@ -47462,7 +45187,7 @@ fn cb_restructuring_forfeiture_reset_unlock_and_context_bridges() {
             ..spec
         })
         .unwrap();
-        close(
+        close_2e12(
             result.upward_reset_capped_conversion_price_yuan,
             result.passive_anti_dilution_adjusted_conversion_price_yuan,
         );
@@ -47534,47 +45259,36 @@ fn cb_restructuring_forfeiture_reset_unlock_and_context_bridges() {
         10.0
     );
     assert_eq!(no_cancellation.cancelled_compensation_shares_million, 0.0);
-    for (i, (lo, hi)) in [
-        (65.0_f64, 260.0_f64),
-        (60.0, 130.0),
-        (1.0, 300.0),
-        (1.0, 300.0),
-        (20.0, 50000.0),
-        (10.0, 10000.0),
-        (5.0, 5000.0),
-        (-2000.0, 10000.0),
-        (0.0, 0.35),
-        (1.15, 2.0),
-        (0.0, 1.0),
-        (0.5, 2000.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
-            v[i] = value;
+    assert_field_bounds(
+        fields,
+        [
+            (65.0_f64, 260.0_f64),
+            (60.0, 130.0),
+            (1.0, 300.0),
+            (1.0, 300.0),
+            (20.0, 50000.0),
+            (10.0, 10000.0),
+            (5.0, 5000.0),
+            (-2000.0, 10000.0),
+            (0.0, 0.35),
+            (1.15, 2.0),
+            (0.0, 1.0),
+            (0.5, 2000.0),
+        ],
+        |_, v| {
             let result = evaluate(&from_fields(v));
-            if valid {
-                let result = result.unwrap();
-                assert!(outputs(result).iter().all(|v| v.is_finite()));
-                assert!(result.restructuring_adjusted_cb_fair_value_yuan >= v[1]);
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
-            }
-        }
-    }
+            let result = result.unwrap();
+            assert!(outputs(result).iter().all(|v| v.is_finite()));
+            assert!(result.restructuring_adjusted_cb_fair_value_yuan >= v[1]);
+        },
+        |i, value, v| {
+            let result = evaluate(&from_fields(v));
+            assert!(
+                matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
+                "field {i}: {value}"
+            );
+        },
+    );
     for floor in [85.0_f64, 85.0_f64.next_up()] {
         assert_eq!(
             evaluate(&Spec {
@@ -47587,23 +45301,13 @@ fn cb_restructuring_forfeiture_reset_unlock_and_context_bridges() {
         );
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.3);
     let engine = try_price_cb(
         &contract,
         &market,
         &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 8,
-                ..Default::default()
-            }),
+            model: tf_lattice_model(8, 600, true),
             ..Default::default()
         },
     )
@@ -47757,7 +45461,7 @@ fn cb_restructuring_forfeiture_reset_unlock_and_context_bridges() {
         market: &dividend_market,
         ..ctx
     });
-    close(
+    close_2e12(
         Allocation::try_from_context(&CbAnalyticsContext {
             market: &dividend_market,
             ..ctx
@@ -47859,20 +45563,18 @@ fn cb_controller_block_exit_lockup_and_coupon_context_validation() {
         evaluate_cb_coupon_forfeiture_and_ex_interest_conversion_timing as coupon,
         evaluate_cb_private_placement_pre_allotment_lockup_and_controller_block_trade_exit as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    traits::<ccb::CbForcedCallDormantForfeitureSpec>();
-    traits::<ccb::CbForcedCallDormantForfeitureReport>();
-    traits::<ccb::CbBpsFloorLockAndDividendBypassSpec>();
-    traits::<ccb::CbBpsFloorLockAndDividendBypassReport>();
-    traits::<ccb::CbMicroCapSpeculativeBubbleCrashSpec>();
-    traits::<ccb::CbMicroCapSpeculativeBubbleCrashReport>();
-    traits::<ccb::CbNonResetCommitmentWindowSpec>();
-    traits::<ccb::CbNonResetCommitmentWindowReport>();
-    traits::<ccb::CbStateOwnedFinancialResetVetoSpec>();
-    traits::<ccb::CbStateOwnedFinancialResetVetoReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<ccb::CbForcedCallDormantForfeitureSpec>();
+    assert_copy_serde::<ccb::CbForcedCallDormantForfeitureReport>();
+    assert_copy_serde::<ccb::CbBpsFloorLockAndDividendBypassSpec>();
+    assert_copy_serde::<ccb::CbBpsFloorLockAndDividendBypassReport>();
+    assert_copy_serde::<ccb::CbMicroCapSpeculativeBubbleCrashSpec>();
+    assert_copy_serde::<ccb::CbMicroCapSpeculativeBubbleCrashReport>();
+    assert_copy_serde::<ccb::CbNonResetCommitmentWindowSpec>();
+    assert_copy_serde::<ccb::CbNonResetCommitmentWindowReport>();
+    assert_copy_serde::<ccb::CbStateOwnedFinancialResetVetoSpec>();
+    assert_copy_serde::<ccb::CbStateOwnedFinancialResetVetoReport>();
     let fields = [130.0, 90.0, 100.0, 0.06, 0.30, 0.05, 0.10, 100.0, 0.04];
     let from_fields = |v: [f64; 9]| Spec {
         current_cb_price_yuan: v[0],
@@ -47913,7 +45615,7 @@ fn cb_controller_block_exit_lockup_and_coupon_context_validation() {
         impact,
         500.0 - impact - 400.0 * 10.0 / 252.0 - 8.0,
     ]) {
-        close(a, b);
+        close_2e12(a, b);
     }
     assert!(r.block_trade_arbitrage_viable_and_exit_imminent);
     for (days, imminent) in [(0, true), (15, true), (16, false), (365, false)] {
@@ -47940,7 +45642,7 @@ fn cb_controller_block_exit_lockup_and_coupon_context_validation() {
     })
     .unwrap();
     assert_eq!(capped.effective_block_trade_discount_rate, 0.10);
-    close(capped.block_trade_execution_price_yuan, 117.0);
+    close_2e12(capped.block_trade_execution_price_yuan, 117.0);
     let crowded = evaluate(&Spec {
         controller_pre_allotment_par_million_yuan: 10000.0,
         secondary_market_daily_turnover_million_yuan: 1.0,
@@ -47948,7 +45650,7 @@ fn cb_controller_block_exit_lockup_and_coupon_context_validation() {
     })
     .unwrap();
     assert_eq!(crowded.arbitrageur_daily_participation_rate, 2.0);
-    close(
+    close_2e12(
         crowded.arbitrageur_drip_market_impact_bps,
         110.0 * 2.0_f64.sqrt() + 90.0,
     );
@@ -47973,7 +45675,7 @@ fn cb_controller_block_exit_lockup_and_coupon_context_validation() {
         ..spec
     })
     .unwrap();
-    close(
+    close_2e12(
         zero_profit.controller_net_pre_allotment_profit_million_yuan,
         0.0,
     );
@@ -47989,8 +45691,8 @@ fn cb_controller_block_exit_lockup_and_coupon_context_validation() {
             ..spec
         })
         .unwrap();
-        close(result.arbitrageur_daily_participation_rate, 1.0);
-        close(
+        close_2e12(result.arbitrageur_daily_participation_rate, 1.0);
+        close_2e12(
             result.arbitrageur_net_spread_bps,
             discount * 10000.0 - 163.0,
         );
@@ -47999,42 +45701,22 @@ fn cb_controller_block_exit_lockup_and_coupon_context_validation() {
             viable
         );
     }
-    for (i, (lo, hi)) in [
-        (85.0_f64, 260.0_f64),
-        (70.0, 125.0),
-        (5.0, 10000.0),
-        (0.01, 0.15),
-        (0.05, 1.20),
-        (0.002, 0.20),
-        (0.02, 0.30),
-        (1.0, 5000.0),
-        (0.0, 0.25),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
-            v[i] = value;
-            let result = evaluate(&from_fields(v));
-            if valid {
-                assert!(outputs(result.unwrap()).iter().all(|v| v.is_finite()));
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
-            }
-        }
-    }
+    assert_field_bounds(
+        fields,
+        [
+            (85.0_f64, 260.0_f64),
+            (70.0, 125.0),
+            (5.0, 10000.0),
+            (0.01, 0.15),
+            (0.05, 1.20),
+            (0.002, 0.20),
+            (0.02, 0.30),
+            (1.0, 5000.0),
+            (0.0, 0.25),
+        ],
+        |_, v| assert_all_finite(&outputs(evaluate(&from_fields(v)).unwrap())),
+        |i, value, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, value),
+    );
     for floor in [100.0_f64, 100.0_f64.next_up()] {
         assert_eq!(
             evaluate(&Spec {
@@ -48072,14 +45754,7 @@ fn cb_controller_block_exit_lockup_and_coupon_context_validation() {
         );
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.3);
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -48210,18 +45885,16 @@ fn cb_green_transition_certification_carbon_convexity_and_context_bridges() {
         evaluate_cb_private_placement_pre_allotment_lockup_and_controller_block_trade_exit as placement,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
-    fn serde_copy<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    serde_copy::<Spec>();
-    serde_copy::<Report>();
-    serde_copy::<ccb::CbPutAvoidancePrecisionResetSpec>();
-    serde_copy::<ccb::CbPutAvoidancePrecisionResetReport>();
-    serde_copy::<ccb::CbEtfBasketCreationArbitrageSpec>();
-    serde_copy::<ccb::CbEtfBasketCreationArbitrageReport>();
-    serde_copy::<ccb::CbShareBuybackTreasuryConversionSpec>();
-    serde_copy::<ccb::CbShareBuybackTreasuryConversionReport>();
-    serde_copy::<ccb::CbBoardRegimeVolatilityComparisonSpec>();
-    serde_copy::<ccb::CbBoardRegimeVolatilityComparisonReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<ccb::CbPutAvoidancePrecisionResetSpec>();
+    assert_copy_serde::<ccb::CbPutAvoidancePrecisionResetReport>();
+    assert_copy_serde::<ccb::CbEtfBasketCreationArbitrageSpec>();
+    assert_copy_serde::<ccb::CbEtfBasketCreationArbitrageReport>();
+    assert_copy_serde::<ccb::CbShareBuybackTreasuryConversionSpec>();
+    assert_copy_serde::<ccb::CbShareBuybackTreasuryConversionReport>();
+    assert_copy_serde::<ccb::CbBoardRegimeVolatilityComparisonSpec>();
+    assert_copy_serde::<ccb::CbBoardRegimeVolatilityComparisonReport>();
     let fields = [
         120.0, 90.0, 110.0, 4.0, 0.8, 0.7, 30.0, 22.0, 0.14, 1.8, 92.0, 65.0, 18.0,
     ];
@@ -48257,7 +45930,7 @@ fn cb_green_transition_certification_carbon_convexity_and_context_bridges() {
         .into_iter()
         .zip([32.5, 91.0296, 0.756, 41.31, 2.0196, 122.53602, 0.0])
     {
-        close(a, b);
+        close_1e12(a, b);
     }
     assert!(r.qualifies_for_certified_green_cb_label);
     assert!(r.green_certification_and_carbon_convexity_active);
@@ -48278,11 +45951,11 @@ fn cb_green_transition_certification_carbon_convexity_and_context_bridges() {
             assert_eq!(result.green_adjusted_pure_bond_floor_yuan, 90.0);
             assert!(!result.green_certification_and_carbon_convexity_active);
             let haircut = ((0.7 - allocation) * 650.0).min(400.0);
-            close(
+            close_1e12(
                 result.greenwashing_reclassification_clawback_risk_bps,
                 haircut,
             );
-            close(
+            close_1e12(
                 result.green_and_carbon_adjusted_cb_fair_value_yuan,
                 (120.0 + 0.55 * 2.0196) * (1.0 - haircut * 1e-4),
             );
@@ -48296,7 +45969,7 @@ fn cb_green_transition_certification_carbon_convexity_and_context_bridges() {
             ..spec
         })
         .unwrap();
-        close(result.carbon_price_driven_parity_uplift_yuan, uplift);
+        close_1e12(result.carbon_price_driven_parity_uplift_yuan, uplift);
     }
     for (compression, active) in [(15.0_f64.next_down(), false), (15.0, true)] {
         let result = evaluate(&Spec {
@@ -48328,55 +46001,28 @@ fn cb_green_transition_certification_carbon_convexity_and_context_bridges() {
     .unwrap();
     assert_eq!(neutral.green_and_carbon_adjusted_cb_fair_value_yuan, 120.0);
     assert!(!neutral.green_certification_and_carbon_convexity_active);
-    for (i, (lo, hi)) in [
-        (70.0_f64, 260.0_f64),
-        (65.0, 125.0),
-        (20.0, 260.0),
-        (0.25, 6.0),
-        (0.0, 1.0),
-        (0.50, 1.0),
-        (0.0, 150.0),
-        (0.0, 120.0),
-        (0.0, 0.60),
-        (0.0, 100.0),
-        (20.0, 500.0),
-        (20.0, 300.0),
-        (1.0, 2000.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (v, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut values = fields;
-            values[i] = v;
-            let result = evaluate(&from_fields(values));
-            if valid {
-                assert!(outputs(result.unwrap()).iter().all(|x| x.is_finite()));
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {v}"
-                );
-            }
-        }
-    }
+    assert_field_bounds(
+        fields,
+        [
+            (70.0_f64, 260.0_f64),
+            (65.0, 125.0),
+            (20.0, 260.0),
+            (0.25, 6.0),
+            (0.0, 1.0),
+            (0.50, 1.0),
+            (0.0, 150.0),
+            (0.0, 120.0),
+            (0.0, 0.60),
+            (0.0, 100.0),
+            (20.0, 500.0),
+            (20.0, 300.0),
+            (1.0, 2000.0),
+        ],
+        |_, values| assert_all_finite(&outputs(evaluate(&from_fields(values)).unwrap())),
+        |i, v, values| assert_invalid_market_data(evaluate(&from_fields(values)), i, v),
+    );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.30);
     let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 130.0;
@@ -48588,10 +46234,8 @@ fn cb_exchangeable_pledge_top_up_thresholds_capacity_and_audit_context_validatio
         evaluate_cb_exchangeable_bond_pledged_share_maintenance_coverage_and_top_up_trigger as evaluate,
         evaluate_cb_issuance_audit_validity_cliff_and_pipeline_decay as audit,
     };
-    fn serde_copy<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    serde_copy::<Spec>();
-    serde_copy::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [1000.0, 100.0, 100.0, 10.0, 15.0, 20.0, 50.0, 1.5, 1.3, 1.5];
     let from_fields = |v: [f64; 10]| Spec {
         outstanding_eb_principal_and_interest_million_yuan: v[0],
@@ -48623,7 +46267,7 @@ fn cb_exchangeable_pledge_top_up_thresholds_capacity_and_audit_context_validatio
         .into_iter()
         .zip([1100.0, 1.1, 400.0, 40.0, 0.5, 250.0, 10.3, 0.60375])
     {
-        close(a, b);
+        close_1e12(a, b);
     }
     assert!(r.top_up_breach_or_forced_exchange_reset_imminent);
     assert_eq!(r, evaluate(&spec).unwrap());
@@ -48666,11 +46310,11 @@ fn cb_exchangeable_pledge_top_up_thresholds_capacity_and_audit_context_validatio
             ..spec
         })
         .unwrap();
-        close(
+        close_1e12(
             result.unencumbered_share_top_up_sufficiency_ratio,
             sufficiency,
         );
-        close(result.forced_collateral_liquidation_hazard_score, hazard);
+        close_1e12(result.forced_collateral_liquidation_hazard_score, hazard);
         assert!(result.top_up_breach_or_forced_exchange_reset_imminent);
     }
     let reset_cap = evaluate(&Spec {
@@ -48687,51 +46331,44 @@ fn cb_exchangeable_pledge_top_up_thresholds_capacity_and_audit_context_validatio
         ..spec
     })
     .unwrap();
-    close(
+    close_1e12(
         target_at_trigger.collateral_top_up_shortfall_million_yuan,
         200.0,
     );
-    for (i, (lo, hi)) in [
-        (10.0_f64, 50000.0_f64),
-        (1.0, 10000.0),
-        (0.0, 10000.0),
-        (1.0, 300.0),
-        (1.0, 350.0),
-        (0.0, 10000.0),
-        (0.0, 20000.0),
-        (1.3, 2.5),
-        (1.1, 2.0),
-        (1.3, 2.5),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut values = fields;
-            values[i] = value;
+    assert_field_bounds(
+        fields,
+        [
+            (10.0_f64, 50000.0_f64),
+            (1.0, 10000.0),
+            (0.0, 10000.0),
+            (1.0, 300.0),
+            (1.0, 350.0),
+            (0.0, 10000.0),
+            (0.0, 20000.0),
+            (1.3, 2.5),
+            (1.1, 2.0),
+            (1.3, 2.5),
+        ],
+        |i, mut values| {
             if i == 8 {
                 values[7] = 2.5;
                 values[9] = 2.5;
             }
             let result = evaluate(&from_fields(values));
-            if valid {
-                assert!(outputs(result.unwrap()).iter().all(|v| v.is_finite()));
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
+            assert!(outputs(result.unwrap()).iter().all(|v| v.is_finite()));
+        },
+        |i, value, mut values| {
+            if i == 8 {
+                values[7] = 2.5;
+                values[9] = 2.5;
             }
-        }
-    }
+            let result = evaluate(&from_fields(values));
+            assert!(
+                matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
+                "field {i}: {value}"
+            );
+        },
+    );
     for invalid in [
         Spec {
             mandatory_top_up_coverage_ratio_threshold: 1.6,
@@ -48749,14 +46386,7 @@ fn cb_exchangeable_pledge_top_up_thresholds_capacity_and_audit_context_validatio
         assert!(evaluate(&invalid).is_err());
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.30);
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -48807,24 +46437,22 @@ fn cb_annuity_absolute_return_allocation_cushions_caps_and_context_bridges() {
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
     use ql_curves::YieldTermStructure;
-    fn serde_copy<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    serde_copy::<Spec>();
-    serde_copy::<Report>();
-    serde_copy::<ccb::CbIfConvertedDilutedEpsAccountingSpec>();
-    serde_copy::<ccb::CbIfConvertedDilutedEpsAccountingReport>();
-    serde_copy::<ccb::CbBarbellDriftRebalancingEngineSpec>();
-    serde_copy::<ccb::CbBarbellDriftRebalancingEngineReport>();
-    serde_copy::<ccb::CbRefinancingRolloverBridgeSpec>();
-    serde_copy::<ccb::CbRefinancingRolloverBridgeReport>();
-    serde_copy::<ccb::CbMacroErpAndValuationRegimeSpec>();
-    serde_copy::<ccb::CbMacroErpAndValuationRegimeReport>();
-    serde_copy::<ccb::CbConversionDeleveragingImpactSpec>();
-    serde_copy::<ccb::CbConversionDeleveragingImpactReport>();
-    serde_copy::<ccb::CbSubNewListingPremiumDecaySpec>();
-    serde_copy::<ccb::CbSubNewListingPremiumDecayReport>();
-    serde_copy::<ccb::CbPutLiquidityBackstopCoverageSpec>();
-    serde_copy::<ccb::CbPutLiquidityBackstopCoverageReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<ccb::CbIfConvertedDilutedEpsAccountingSpec>();
+    assert_copy_serde::<ccb::CbIfConvertedDilutedEpsAccountingReport>();
+    assert_copy_serde::<ccb::CbBarbellDriftRebalancingEngineSpec>();
+    assert_copy_serde::<ccb::CbBarbellDriftRebalancingEngineReport>();
+    assert_copy_serde::<ccb::CbRefinancingRolloverBridgeSpec>();
+    assert_copy_serde::<ccb::CbRefinancingRolloverBridgeReport>();
+    assert_copy_serde::<ccb::CbMacroErpAndValuationRegimeSpec>();
+    assert_copy_serde::<ccb::CbMacroErpAndValuationRegimeReport>();
+    assert_copy_serde::<ccb::CbConversionDeleveragingImpactSpec>();
+    assert_copy_serde::<ccb::CbConversionDeleveragingImpactReport>();
+    assert_copy_serde::<ccb::CbSubNewListingPremiumDecaySpec>();
+    assert_copy_serde::<ccb::CbSubNewListingPremiumDecayReport>();
+    assert_copy_serde::<ccb::CbPutLiquidityBackstopCoverageSpec>();
+    assert_copy_serde::<ccb::CbPutLiquidityBackstopCoverageReport>();
     let fields = [
         30.0, 0.04, 0.82, 0.08, 0.06, 0.30, 110.0, 95.0, 0.15, 0.4, 0.02, 0.005, 0.085,
     ];
@@ -48868,11 +46496,11 @@ fn cb_annuity_absolute_return_allocation_cushions_caps_and_context_bridges() {
         (0.92 - weight) * 0.04 + 0.08 * 0.105 + weight * 0.054,
         (0.92 - weight) * 0.04 - 0.012 - weight * 15.0 / 110.0,
     ]) {
-        close(actual, expected);
+        close_1e12(actual, expected);
     }
     assert!(r.absolute_return_floor_and_double_low_mandate_satisfied);
     assert_eq!(r, evaluate(&spec).unwrap());
-    close(
+    close_1e12(
         (1.0 + r.expected_three_year_annualized_mandate_return)
             .powi(3)
             .cbrt()
@@ -48894,8 +46522,8 @@ fn cb_annuity_absolute_return_allocation_cushions_caps_and_context_bridges() {
         ..spec
     })
     .unwrap();
-    close(capped.optimal_annuity_cb_allocation_weight, 0.22);
-    close(capped.worst_case_one_year_mandate_return, 0.005);
+    close_1e12(capped.optimal_annuity_cb_allocation_weight, 0.22);
+    close_1e12(capped.worst_case_one_year_mandate_return, 0.005);
     assert!(capped.absolute_return_floor_and_double_low_mandate_satisfied);
     for s in [
         Spec {
@@ -48937,61 +46565,49 @@ fn cb_annuity_absolute_return_allocation_cushions_caps_and_context_bridges() {
         })
         .is_err()
     );
-    for (i, (lo, hi)) in [
-        (0.5_f64, 2000.0_f64),
-        (0.015, 0.08),
-        (0.50, 0.98),
-        (0.0, 0.30),
-        (0.0, 0.30),
-        (0.10, 0.40),
-        (80.0, 165.0),
-        (70.0, 125.0),
-        (-0.05, 1.20),
-        (0.05, 0.85),
-        (-0.03, 0.08),
-        (-0.02, 0.05),
-        (-0.10, 0.30),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
+    assert_field_bounds(
+        fields,
+        [
+            (0.5_f64, 2000.0_f64),
+            (0.015, 0.08),
+            (0.50, 0.98),
+            (0.0, 0.30),
+            (0.0, 0.30),
+            (0.10, 0.40),
+            (80.0, 165.0),
+            (70.0, 125.0),
+            (-0.05, 1.20),
+            (0.05, 0.85),
+            (-0.03, 0.08),
+            (-0.02, 0.05),
+            (-0.10, 0.30),
+        ],
+        |i, mut v| {
             if i == 6 {
                 v[7] = 75.0;
             }
             if i == 7 {
                 v[6] = 125.0;
             }
-            v[i] = value;
             let result = evaluate(&from_fields(v));
-            if valid {
-                assert!(outputs(result.unwrap()).iter().all(|x| x.is_finite()));
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
+            assert!(outputs(result.unwrap()).iter().all(|x| x.is_finite()));
+        },
+        |i, value, mut v| {
+            if i == 6 {
+                v[7] = 75.0;
             }
-        }
-    }
+            if i == 7 {
+                v[6] = 125.0;
+            }
+            let result = evaluate(&from_fields(v));
+            assert!(
+                matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
+                "field {i}: {value}"
+            );
+        },
+    );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.30);
     let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 130.0;
@@ -49208,10 +46824,8 @@ fn cb_sponsor_supervision_withdrawal_red_lines_and_secondary_supply_scarcity() {
         CbConvertibleIssuanceSponsorDueDiligencePenaltyAndRegistrationWithdrawalHazardSpec as Spec,
         evaluate_cb_convertible_issuance_sponsor_due_diligence_penalty_and_registration_withdrawal_hazard as evaluate,
     };
-    fn serde_copy<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    serde_copy::<Spec>();
-    serde_copy::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [-0.6, 0.2, 0.4, 100.0, 0.15, 5.0, 15.0, 120.0];
     let from_fields = |v: [f64; 8]| Spec {
         applicant_yoy_deducted_net_profit_change_rate: v[0],
@@ -49241,7 +46855,7 @@ fn cb_sponsor_supervision_withdrawal_red_lines_and_secondary_supply_scarcity() {
         .into_iter()
         .zip([0.59, 0.8095, 12.1425, 10.0, 192.6175, 122.31141])
     {
-        close(a, b);
+        close_1e12(a, b);
     }
     assert!(r.performance_fifty_percent_slump_red_line_breached);
     assert!(r.high_withdrawal_hazard_and_supply_scarcity_regime);
@@ -49273,7 +46887,7 @@ fn cb_sponsor_supervision_withdrawal_red_lines_and_secondary_supply_scarcity() {
         } else {
             0.0
         };
-        close(
+        close_1e12(
             result.registration_withdrawal_or_veto_probability,
             (0.06 + profit_penalty + 0.55 * 0.59).clamp(0.02, 0.98),
         );
@@ -49293,7 +46907,7 @@ fn cb_sponsor_supervision_withdrawal_red_lines_and_secondary_supply_scarcity() {
                     + count.saturating_sub(2) as f64 * 0.07
                     + (capex - 0.30).max(0.0) * 0.80)
                     .min(1.0);
-                close(result.sponsor_supervision_penalty_score, expected);
+                close_1e12(result.sponsor_supervision_penalty_score, expected);
                 assert_eq!(
                     result.high_withdrawal_hazard_and_supply_scarcity_regime,
                     result.registration_withdrawal_or_veto_probability >= 0.45
@@ -49316,11 +46930,11 @@ fn cb_sponsor_supervision_withdrawal_red_lines_and_secondary_supply_scarcity() {
             ..spec
         })
         .unwrap();
-        close(
+        close_1e12(
             result.monthly_net_cb_supply_contraction_billion_yuan,
             15.0 - issuance,
         );
-        close(
+        close_1e12(
             result.secondary_sub_new_scarcity_premium_bps,
             (15.0 - issuance).max(0.0) * 14.0 + 0.8095 * 65.0,
         );
@@ -49347,7 +46961,7 @@ fn cb_sponsor_supervision_withdrawal_red_lines_and_secondary_supply_scarcity() {
         0.0
     );
     assert_eq!(saturated.secondary_sub_new_scarcity_premium_bps, 450.0);
-    close(
+    close_1e12(
         saturated.scarcity_adjusted_sub_new_cb_fair_value_yuan,
         125.4,
     );
@@ -49363,41 +46977,21 @@ fn cb_sponsor_supervision_withdrawal_red_lines_and_secondary_supply_scarcity() {
     assert_eq!(benign.sponsor_supervision_penalty_score, 0.0);
     assert_eq!(benign.registration_withdrawal_or_veto_probability, 0.06);
     assert!(!benign.high_withdrawal_hazard_and_supply_scarcity_regime);
-    for (i, (lo, hi)) in [
-        (-0.98_f64, 3.0_f64),
-        (0.0, 0.90),
-        (0.0, 0.60),
-        (0.0, 2000.0),
-        (0.01, 0.35),
-        (0.0, 50.0),
-        (0.0, 80.0),
-        (85.0, 240.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
-            v[i] = value;
-            let result = evaluate(&from_fields(v));
-            if valid {
-                assert!(outputs(result.unwrap()).iter().all(|x| x.is_finite()));
-            } else {
-                assert!(
-                    matches!(result, Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
-            }
-        }
-    }
+    assert_field_bounds(
+        fields,
+        [
+            (-0.98_f64, 3.0_f64),
+            (0.0, 0.90),
+            (0.0, 0.60),
+            (0.0, 2000.0),
+            (0.01, 0.35),
+            (0.0, 50.0),
+            (0.0, 80.0),
+            (85.0, 240.0),
+        ],
+        |_, v| assert_all_finite(&outputs(evaluate(&from_fields(v)).unwrap())),
+        |i, value, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, value),
+    );
 }
 
 #[test]
@@ -49411,18 +47005,16 @@ fn cb_cancellation_passive_reset_board_waiver_and_validated_context_bridges() {
         evaluate_cb_treasury_stock_repurchase_cancellation_passive_reset_vs_board_exemption_game as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
-    fn serde_copy<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    serde_copy::<Spec>();
-    serde_copy::<Report>();
-    serde_copy::<ccb::CbStockLimitUpSpilloverSpec>();
-    serde_copy::<ccb::CbStockLimitUpSpilloverReport>();
-    serde_copy::<ccb::CbCallRedemptionTradingHaltWindowSpec>();
-    serde_copy::<ccb::CbCallRedemptionTradingHaltWindowReport>();
-    serde_copy::<ccb::CbCsdcStandardBondRepoHaircutSpec>();
-    serde_copy::<ccb::CbCsdcStandardBondRepoHaircutReport>();
-    serde_copy::<ccb::CbResetDualAnchorRatchetGameSpec>();
-    serde_copy::<ccb::CbResetDualAnchorRatchetGameReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<ccb::CbStockLimitUpSpilloverSpec>();
+    assert_copy_serde::<ccb::CbStockLimitUpSpilloverReport>();
+    assert_copy_serde::<ccb::CbCallRedemptionTradingHaltWindowSpec>();
+    assert_copy_serde::<ccb::CbCallRedemptionTradingHaltWindowReport>();
+    assert_copy_serde::<ccb::CbCsdcStandardBondRepoHaircutSpec>();
+    assert_copy_serde::<ccb::CbCsdcStandardBondRepoHaircutReport>();
+    assert_copy_serde::<ccb::CbResetDualAnchorRatchetGameSpec>();
+    assert_copy_serde::<ccb::CbResetDualAnchorRatchetGameReport>();
     let fields = [1000.0, 1.0, 8.0, 10.0, 12.0, 120.0, 0.01, 0.5];
     let from_fields = |v: [f64; 8]| Spec {
         pre_cancellation_total_shares_million: v[0],
@@ -49440,8 +47032,8 @@ fn cb_cancellation_passive_reset_board_waiver_and_validated_context_bridges() {
         ..from_fields(fields)
     };
     let r = evaluate(&spec).unwrap();
-    close(r.share_shrinkage_ratio_abs, 0.10);
-    close(
+    close_1e12(r.share_shrinkage_ratio_abs, 0.10);
+    close_1e12(
         r.unrounded_formula_post_cancellation_conversion_price_yuan,
         92.0 / 9.0,
     );
@@ -49449,11 +47041,11 @@ fn cb_cancellation_passive_reset_board_waiver_and_validated_context_bridges() {
         r.rounded_formula_post_cancellation_conversion_price_yuan,
         10.22
     );
-    close(r.formula_conversion_price_shift_yuan, 0.22);
+    close_1e12(r.formula_conversion_price_shift_yuan, 0.22);
     assert!(r.is_adverse_upward_conversion_price_shift);
     assert!(!r.is_deferred_by_minimum_step_threshold);
     assert_eq!(r.effective_post_cancellation_conversion_price_yuan, 10.22);
-    close(
+    close_1e12(
         r.unwaived_parity_change_per_100_yuan,
         1200.0 / 10.22 - 120.0,
     );
@@ -49473,7 +47065,7 @@ fn cb_cancellation_passive_reset_board_waiver_and_validated_context_bridges() {
         10.0
     );
     assert_eq!(waived.effective_parity_change_per_100_yuan, 0.0);
-    close(
+    close_1e12(
         waived.board_waiver_preserved_cb_value_per_100_yuan,
         -0.5 * r.unwaived_parity_change_per_100_yuan,
     );
@@ -49562,14 +47154,7 @@ fn cb_cancellation_passive_reset_board_waiver_and_validated_context_bridges() {
         })
         .is_err()
     );
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.30);
     let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 130.0;
@@ -49755,10 +47340,8 @@ fn cb_institutional_bookbuilding_clearing_and_strategic_lockup_carry() {
         CbStarMarketInstitutionalInquiryBookbuildingAndStrategicLockupAllocationSpec as Spec,
         evaluate_cb_star_market_institutional_inquiry_bookbuilding_and_strategic_lockup_allocation as evaluate,
     };
-    fn serde_copy<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    serde_copy::<Spec>();
-    serde_copy::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [1000.0, 0.20, 5.0, 0.02, 0.06, 100.0, 125.0, 6.0, 0.40, 0.03];
     let from_fields = |v: [f64; 10]| Spec {
         total_offering_par_million_yuan: v[0],
@@ -49783,20 +47366,20 @@ fn cb_institutional_bookbuilding_clearing_and_strategic_lockup_carry() {
             * -(-0.4 * s.underlying_stock_annual_volatility * t.sqrt()).exp_m1();
         let carry = 100.0 * (ytm - s.institutional_funding_cost_annual) * t;
         let value = s.peer_unrestricted_fair_cb_price_per_100 - discount;
-        close(
+        close_1e12(
             r.strategic_tranche_par_million_yuan,
             s.total_offering_par_million_yuan * s.strategic_investor_tranche_share,
         );
-        close(r.marginal_clearing_ytm_annual, ytm);
-        close(
+        close_1e12(r.marginal_clearing_ytm_annual, ytm);
+        close_1e12(
             r.coupon_saving_vs_ceiling_bps,
             10_000.0 * (s.inquiry_ceiling_ytm_annual - ytm),
         );
-        close(r.lockup_horizon_years, t);
-        close(r.strategic_lockup_illiquidity_discount_per_100, discount);
-        close(r.lockup_adjusted_economic_value_per_100, value);
-        close(r.lockup_period_net_carry_per_100, carry);
-        close(
+        close_1e12(r.lockup_horizon_years, t);
+        close_1e12(r.strategic_lockup_illiquidity_discount_per_100, discount);
+        close_1e12(r.lockup_adjusted_economic_value_per_100, value);
+        close_1e12(r.lockup_period_net_carry_per_100, carry);
+        close_1e12(
             r.expected_strategic_investor_net_return_pct,
             (value - 100.0 + carry) / 100.0,
         );
@@ -49863,43 +47446,23 @@ fn cb_institutional_bookbuilding_clearing_and_strategic_lockup_carry() {
             ..spec
         })
     );
-    for (i, (lo, hi)) in [
-        (50.0_f64, 30_000.0_f64),
-        (0.05, 0.80),
-        (0.5, 200.0),
-        (0.001, 0.06),
-        (0.02, 0.08),
-        (50.0, 160.0),
-        (85.0, 200.0),
-        (3.0, 36.0),
-        (0.10, 1.20),
-        (0.01, 0.12),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
-            v[i] = value;
-            let s = from_fields(v);
-            if valid {
-                check(&s);
-            } else {
-                assert!(
-                    matches!(evaluate(&s), Err(ccb::CcbError::InvalidMarketData(_))),
-                    "field {i}: {value}"
-                );
-            }
-        }
-    }
+    assert_field_bounds(
+        fields,
+        [
+            (50.0_f64, 30_000.0_f64),
+            (0.05, 0.80),
+            (0.5, 200.0),
+            (0.001, 0.06),
+            (0.02, 0.08),
+            (50.0, 160.0),
+            (85.0, 200.0),
+            (3.0, 36.0),
+            (0.10, 1.20),
+            (0.01, 0.12),
+        ],
+        |_, v| check(&from_fields(v)),
+        |i, value, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, value),
+    );
 }
 
 #[test]
@@ -49914,18 +47477,16 @@ fn cb_bank_cet1_dividend_conversion_bailout_and_validated_context_bridges() {
         evaluate_cb_commercial_bank_tier1_capital_replenishment_forced_conversion_endgame as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    traits::<ccb::CbConversionSupplyShockSpiralSpec>();
-    traits::<ccb::CbConversionSupplyShockSpiralReport>();
-    traits::<ccb::CbPrePutResetDefenseSpec>();
-    traits::<ccb::CbPrePutResetDefenseReport>();
-    traits::<ccb::CbCreditSpreadFactorDecompositionSpec>();
-    traits::<ccb::CbCreditSpreadFactorDecompositionReport>();
-    traits::<ccb::CbRedemptionNoticeCliffSpec>();
-    traits::<ccb::CbRedemptionNoticeCliffReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<ccb::CbConversionSupplyShockSpiralSpec>();
+    assert_copy_serde::<ccb::CbConversionSupplyShockSpiralReport>();
+    assert_copy_serde::<ccb::CbPrePutResetDefenseSpec>();
+    assert_copy_serde::<ccb::CbPrePutResetDefenseReport>();
+    assert_copy_serde::<ccb::CbCreditSpreadFactorDecompositionSpec>();
+    assert_copy_serde::<ccb::CbCreditSpreadFactorDecompositionReport>();
+    assert_copy_serde::<ccb::CbRedemptionNoticeCliffSpec>();
+    assert_copy_serde::<ccb::CbRedemptionNoticeCliffReport>();
     let fields = [
         1000.0, 90.0, 0.10, 20.0, 8.0, 10.0, 12.0, 1.0, 110.0, 12.0, 105.0,
     ];
@@ -49958,21 +47519,21 @@ fn cb_bank_cet1_dividend_conversion_bailout_and_validated_context_bridges() {
         let needed = (s.bank_risk_weighted_assets_billion_yuan * s.regulatory_target_cet1_ratio
             - s.pre_conversion_cet1_capital_billion_yuan)
             .max(0.0);
-        close(
+        close_1e12(
             r.dividend_passively_adjusted_terminal_conversion_price_yuan,
             k,
         );
-        close(r.terminal_dividend_adjusted_parity_per_100, parity);
-        close(
+        close_1e12(r.terminal_dividend_adjusted_parity_per_100, parity);
+        close_1e12(
             r.pre_conversion_cet1_adequacy_ratio,
             s.pre_conversion_cet1_capital_billion_yuan / s.bank_risk_weighted_assets_billion_yuan,
         );
-        close(r.required_cet1_capital_replenishment_billion_yuan, needed);
-        close(
+        close_1e12(r.required_cet1_capital_replenishment_billion_yuan, needed);
+        close_1e12(
             r.minimum_cb_conversion_fraction_for_cet1_target,
             (needed / s.outstanding_bank_cb_par_billion_yuan).clamp(0.0, 1.0),
         );
-        close(
+        close_1e12(
             r.white_knight_premium_conversion_loss_billion_yuan,
             if voluntary {
                 0.0
@@ -49980,7 +47541,7 @@ fn cb_bank_cet1_dividend_conversion_bailout_and_validated_context_bridges() {
                 converted * (1.0 - parity / 100.0).max(0.0)
             },
         );
-        close(
+        close_1e12(
             r.post_bailout_cet1_adequacy_ratio,
             (s.pre_conversion_cet1_capital_billion_yuan + converted)
                 / s.bank_risk_weighted_assets_billion_yuan,
@@ -49999,7 +47560,7 @@ fn cb_bank_cet1_dividend_conversion_bailout_and_validated_context_bridges() {
     let r = check(&spec);
     assert!(r.is_active_reset_blocked_by_bps_floor);
     assert!(r.cet1_target_achievable_via_dividend_or_white_knight);
-    close(
+    close_1e12(
         r.white_knight_premium_conversion_loss_billion_yuan,
         4.0 / 3.0,
     );
@@ -50023,18 +47584,18 @@ fn cb_bank_cet1_dividend_conversion_bailout_and_validated_context_bridges() {
         voluntary.white_knight_premium_conversion_loss_billion_yuan,
         0.0
     );
-    close(voluntary.post_bailout_cet1_adequacy_ratio, 0.11);
+    close_1e12(voluntary.post_bailout_cet1_adequacy_ratio, 0.11);
     let tied = Spec {
         expected_cumulative_cash_dividends_to_maturity_yuan: 2.0,
         market_voluntary_conversion_threshold_parity_per_100: 100.0,
         ..spec
     };
-    close(check(&tied).post_bailout_cet1_adequacy_ratio, 0.11);
+    close_1e12(check(&tied).post_bailout_cet1_adequacy_ratio, 0.11);
     let not_triggered = check(&Spec {
         market_voluntary_conversion_threshold_parity_per_100: 100.0_f64.next_up(),
         ..tied
     });
-    close(not_triggered.post_bailout_cet1_adequacy_ratio, 0.102);
+    close_1e12(not_triggered.post_bailout_cet1_adequacy_ratio, 0.102);
     assert_eq!(
         not_triggered.white_knight_premium_conversion_loss_billion_yuan,
         0.0
@@ -50089,57 +47650,29 @@ fn cb_bank_cet1_dividend_conversion_bailout_and_validated_context_bridges() {
             ..spec
         })
     );
-    for (i, (lo, hi)) in [
-        (50.0_f64, 50_000.0_f64),
-        (4.0, 5_000.0),
-        (0.075, 0.15),
-        (0.5, 60.0),
-        (1.5, 100.0),
-        (1.5, 100.0),
-        (2.0, 150.0),
-        (0.0, 6.0),
-        (100.0, 135.0),
-        (0.0, 20.0),
-        (80.0, 200.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
-            v[7] = 0.0;
-            v[9] = 0.0;
-            v[i] = value;
-            if valid {
-                check(&from_fields(v));
-            } else {
-                assert!(
-                    matches!(
-                        evaluate(&from_fields(v)),
-                        Err(ccb::CcbError::InvalidMarketData(_))
-                    ),
-                    "field {i}: {value}"
-                );
-            }
-        }
-    }
+    let mut base = fields;
+    base[7] = 0.0;
+    base[9] = 0.0;
+    assert_field_bounds(
+        base,
+        [
+            (50.0_f64, 50_000.0_f64),
+            (4.0, 5_000.0),
+            (0.075, 0.15),
+            (0.5, 60.0),
+            (1.5, 100.0),
+            (1.5, 100.0),
+            (2.0, 150.0),
+            (0.0, 6.0),
+            (100.0, 135.0),
+            (0.0, 20.0),
+            (80.0, 200.0),
+        ],
+        |_, v| check(&from_fields(v)),
+        |i, value, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, value),
+    );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.30);
     let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 130.0;
@@ -50170,7 +47703,7 @@ fn cb_bank_cet1_dividend_conversion_bailout_and_validated_context_bridges() {
                 .as_ref()
                 .map_or(0.30, |v| v.flat_volatility.clamp(0.10, 1.20))
         );
-        close(
+        close_1e12(
             s.institutional_funding_cost_annual,
             (c.market
                 .discount_view(CurveExtrapolation::FlatForward)
@@ -50186,7 +47719,7 @@ fn cb_bank_cet1_dividend_conversion_bailout_and_validated_context_bridges() {
             m.cb_hundred_parity_premium_rate,
             b.conversion_premium_rate.clamp(0.05, 0.50)
         );
-        close(
+        close_1e12(
             m.ten_year_gov_bond_yield,
             c.market
                 .discount_view(CurveExtrapolation::FlatForward)
@@ -50302,10 +47835,8 @@ fn cb_level2_iceberg_execution_slicing_fee_thresholds_and_constructor_validation
         CbSzseSseBlockTradeAndOvernightVwapArbSpec as Block,
         evaluate_cb_intraday_level2_order_book_imbalance_and_hidden_iceberg_sweep_execution as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [120.0, 10.0, 3000.0, 1000.0, 1.0, 4000.0, 0.60, 0.50, 0.50];
     let from_fields = |v: [f64; 9]| Spec {
         cb_mid_price_per_100: v[0],
@@ -50342,13 +47873,13 @@ fn cb_level2_iceberg_execution_slicing_fee_thresholds_and_constructor_validation
         } else {
             0.0
         };
-        close(r.top10_order_book_imbalance_ratio, imbalance);
-        close(r.effective_liquidity_depth_with_iceberg_lots, depth);
-        close(r.immediate_sweep_book_walk_slippage_bps, sweep);
-        close(r.sliced_execution_temporary_impact_bps, impact);
-        close(r.sliced_execution_alpha_decay_cost_bps, decay);
-        close(r.programmatic_differential_fee_surcharge_bps, fee);
-        close(
+        close_1e12(r.top10_order_book_imbalance_ratio, imbalance);
+        close_1e12(r.effective_liquidity_depth_with_iceberg_lots, depth);
+        close_1e12(r.immediate_sweep_book_walk_slippage_bps, sweep);
+        close_1e12(r.sliced_execution_temporary_impact_bps, impact);
+        close_1e12(r.sliced_execution_alpha_decay_cost_bps, decay);
+        close_1e12(r.programmatic_differential_fee_surcharge_bps, fee);
+        close_1e12(
             r.total_sliced_execution_implementation_shortfall_bps,
             impact + decay + fee,
         );
@@ -50365,7 +47896,7 @@ fn cb_level2_iceberg_execution_slicing_fee_thresholds_and_constructor_validation
     };
     let r = check(&spec);
     assert_eq!(r.top10_order_book_imbalance_ratio, 0.5);
-    close(
+    close_1e12(
         r.total_sliced_execution_implementation_shortfall_bps,
         26.375,
     );
@@ -50375,7 +47906,7 @@ fn cb_level2_iceberg_execution_slicing_fee_thresholds_and_constructor_validation
             account_intraday_order_cancellation_rate: rate,
             ..spec
         });
-        close(x.programmatic_differential_fee_surcharge_bps, fee);
+        close_1e12(x.programmatic_differential_fee_surcharge_bps, fee);
         assert_eq!(
             x.recommends_sliced_twap_over_immediate_sweep,
             r.recommends_sliced_twap_over_immediate_sweep
@@ -50458,44 +47989,22 @@ fn cb_level2_iceberg_execution_slicing_fee_thresholds_and_constructor_validation
         scaled.total_sliced_execution_implementation_shortfall_bps,
         r.total_sliced_execution_implementation_shortfall_bps
     );
-    for (i, (lo, hi)) in [
-        (60.0_f64, 500.0_f64),
-        (0.5, 150.0),
-        (10.0, 500_000.0),
-        (10.0, 500_000.0),
-        (0.0, 2.0),
-        (10.0, 200_000.0),
-        (0.0, 0.99),
-        (0.30, 0.80),
-        (0.0, 30.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (value, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut v = fields;
-            v[i] = value;
-            if valid {
-                check(&from_fields(v));
-            } else {
-                assert!(
-                    matches!(
-                        evaluate(&from_fields(v)),
-                        Err(ccb::CcbError::InvalidMarketData(_))
-                    ),
-                    "field {i}: {value}"
-                );
-            }
-        }
-    }
+    assert_field_bounds(
+        fields,
+        [
+            (60.0_f64, 500.0_f64),
+            (0.5, 150.0),
+            (10.0, 500_000.0),
+            (10.0, 500_000.0),
+            (0.0, 2.0),
+            (10.0, 200_000.0),
+            (0.0, 0.99),
+            (0.30, 0.80),
+            (0.0, 30.0),
+        ],
+        |_, v| check(&from_fields(v)),
+        |i, value, v| assert_invalid_market_data(evaluate(&from_fields(v)), i, value),
+    );
     for count in [1, 100] {
         check(&Spec {
             planned_child_order_slices: count,
@@ -50512,14 +48021,7 @@ fn cb_level2_iceberg_execution_slicing_fee_thresholds_and_constructor_validation
         );
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.30);
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -50587,16 +48089,14 @@ fn cb_sponsor_inventory_concentration_var_caps_and_validated_context_bridges() {
         evaluate_cb_sponsor_underwriter_market_making_inventory_limit_and_proprietary_var_cap as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    traits::<ccb::CbFixedIncomePlusFundAttributionSpec>();
-    traits::<ccb::CbFixedIncomePlusFundAttributionReport>();
-    traits::<ccb::CbCrossMarketAhRelativeValueSpec>();
-    traits::<ccb::CbCrossMarketAhRelativeValueReport>();
-    traits::<ccb::CbFundraisingProjectEpsDilutionSpec>();
-    traits::<ccb::CbFundraisingProjectEpsDilutionReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<ccb::CbFixedIncomePlusFundAttributionSpec>();
+    assert_copy_serde::<ccb::CbFixedIncomePlusFundAttributionReport>();
+    assert_copy_serde::<ccb::CbCrossMarketAhRelativeValueSpec>();
+    assert_copy_serde::<ccb::CbCrossMarketAhRelativeValueReport>();
+    assert_copy_serde::<ccb::CbFundraisingProjectEpsDilutionSpec>();
+    assert_copy_serde::<ccb::CbFundraisingProjectEpsDilutionReport>();
     let fields = [
         10_000.0, 300.0, 1000.0, 120.0, 0.20, 0.02, 40.0, 0.10, 1.50, 60.0,
     ];
@@ -50625,10 +48125,10 @@ fn cb_sponsor_inventory_concentration_var_caps_and_validated_context_bridges() {
             .min(s.desk_ten_day_99pct_var_limit_million_yuan / var)
             .min(1.0);
         let reduction = s.broker_held_cb_par_million_yuan * (1.0 - allowed_fraction);
-        close(r.broker_cb_market_value_million_yuan, mv);
-        close(r.single_issue_par_concentration_ratio, concentration);
-        close(r.ten_day_99pct_parametric_var_million_yuan, var);
-        close(
+        close_1e12(r.broker_cb_market_value_million_yuan, mv);
+        close_1e12(r.single_issue_par_concentration_ratio, concentration);
+        close_1e12(r.ten_day_99pct_parametric_var_million_yuan, var);
+        close_1e12(
             r.effective_regulatory_risk_capital_deduction_million_yuan,
             mv * s.csrc_specific_risk_capital_charge_rate
                 * if concentration_breach {
@@ -50637,8 +48137,8 @@ fn cb_sponsor_inventory_concentration_var_caps_and_validated_context_bridges() {
                     1.0
                 },
         );
-        close(r.mandatory_par_reduction_to_comply_million_yuan, reduction);
-        close(
+        close_1e12(r.mandatory_par_reduction_to_comply_million_yuan, reduction);
+        close_1e12(
             r.forced_de_risking_liquidation_to_adv_ratio,
             reduction * s.current_cb_dirty_price_per_100
                 / 100.0
@@ -50658,12 +48158,12 @@ fn cb_sponsor_inventory_concentration_var_caps_and_validated_context_bridges() {
     };
     let r = check(&spec);
     assert!(r.breaches_single_issue_concentration_redline && r.breaches_desk_var_limit);
-    close(r.mandatory_par_reduction_to_comply_million_yuan, 100.0);
-    close(
+    close_1e12(r.mandatory_par_reduction_to_comply_million_yuan, 100.0);
+    close_1e12(
         r.effective_regulatory_risk_capital_deduction_million_yuan,
         54.0,
     );
-    close(r.forced_de_risking_liquidation_to_adv_ratio, 2.0);
+    close_1e12(r.forced_de_risking_liquidation_to_adv_ratio, 2.0);
     let var_binding = check(&Spec {
         desk_ten_day_99pct_var_limit_million_yuan: 20.0,
         ..spec
@@ -50724,65 +48224,49 @@ fn cb_sponsor_inventory_concentration_var_caps_and_validated_context_bridges() {
         secondary_market_daily_turnover_million_yuan: 120.0,
         ..spec
     });
-    close(
+    close_1e12(
         scaled.ten_day_99pct_parametric_var_million_yuan,
         2.0 * r.ten_day_99pct_parametric_var_million_yuan,
     );
-    close(
+    close_1e12(
         scaled.forced_de_risking_liquidation_to_adv_ratio,
         r.forced_de_risking_liquidation_to_adv_ratio,
     );
-    for (i, (lo, hi)) in [
-        (1000.0_f64, 500_000.0_f64),
-        (1.0, 10_000.0),
-        (300.0, 50_000.0),
-        (60.0, 400.0),
-        (0.05, 0.35),
-        (0.002, 0.10),
-        (1.0, 5000.0),
-        (0.02, 0.50),
-        (1.10, 3.00),
-        (1.0, 20_000.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (v, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut values = fields;
+    assert_field_bounds(
+        fields,
+        [
+            (1000.0_f64, 500_000.0_f64),
+            (1.0, 10_000.0),
+            (300.0, 50_000.0),
+            (60.0, 400.0),
+            (0.05, 0.35),
+            (0.002, 0.10),
+            (1.0, 5000.0),
+            (0.02, 0.50),
+            (1.10, 3.00),
+            (1.0, 20_000.0),
+        ],
+        |i, mut values| {
             if i == 1 {
                 values[2] = 50_000.0;
             }
-            values[i] = v;
-            if valid {
-                check(&from_fields(values));
-            } else {
-                assert!(
-                    matches!(
-                        evaluate(&from_fields(values)),
-                        Err(ccb::CcbError::InvalidMarketData(_))
-                    ),
-                    "field {i}: {v}"
-                );
+            check(&from_fields(values));
+        },
+        |i, v, mut values| {
+            if i == 1 {
+                values[2] = 50_000.0;
             }
-        }
-    }
+            assert!(
+                matches!(
+                    evaluate(&from_fields(values)),
+                    Err(ccb::CcbError::InvalidMarketData(_))
+                ),
+                "field {i}: {v}"
+            );
+        },
+    );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.30);
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -50799,16 +48283,16 @@ fn cb_sponsor_inventory_concentration_var_caps_and_validated_context_bridges() {
         Crowding::try_from_context(c, 0.60, 0.20, 0.15, 5, 50.0, 0.50, 0.10, 0.50)
     };
     let s = inventory(&ctx).unwrap();
-    close(s.current_cb_dirty_price_per_100, 120.0);
-    close(s.cb_daily_return_volatility, 0.30 * 0.55 / 242.0_f64.sqrt());
+    close_1e12(s.current_cb_dirty_price_per_100, 120.0);
+    close_1e12(s.cb_daily_return_volatility, 0.30 * 0.55 / 242.0_f64.sqrt());
     check(&s);
     let decay = Decay::try_from_context(&ctx).unwrap();
-    close(
+    close_1e12(
         decay.conversion_value_yuan,
         bridge(&ctx).unwrap().parity_per_100,
     );
-    close(decay.days_until_conversion_period_entry, 29.0);
-    close(decay.annualized_stock_volatility, 0.30);
+    close_1e12(decay.days_until_conversion_period_entry, 29.0);
+    close_1e12(decay.annualized_stock_volatility, 0.30);
     for c in [
         ctx,
         CbAnalyticsContext {
@@ -50822,7 +48306,7 @@ fn cb_sponsor_inventory_concentration_var_caps_and_validated_context_bridges() {
     ] {
         check(&inventory(&c).unwrap());
         let b = Book::try_from_context(&c).unwrap();
-        close(
+        close_1e12(
             b.cb_mid_price_per_100,
             bridge(&c).unwrap().effective_dirty_price_per_100,
         );
@@ -50830,7 +48314,7 @@ fn cb_sponsor_inventory_concentration_var_caps_and_validated_context_bridges() {
         let d = Decay::try_from_context(&c).unwrap();
         assert!(ccb::evaluate_cb_sub_new_listing_premium_decay_and_non_call_window(&d).is_ok());
         let p = Put::try_from_context(&c).unwrap();
-        close(
+        close_1e12(
             p.current_cb_secondary_price_yuan,
             bridge(&c)
                 .unwrap()
@@ -50854,11 +48338,11 @@ fn cb_sponsor_inventory_concentration_var_caps_and_validated_context_bridges() {
         let mut m = market.clone();
         m.equity_surface.as_mut().unwrap().flat_volatility = vol;
         let c = CbAnalyticsContext { market: &m, ..ctx };
-        close(
+        close_1e12(
             inventory(&c).unwrap().cb_daily_return_volatility,
             (expected * 0.55 / 242.0_f64.sqrt()).clamp(0.003, 0.08),
         );
-        close(
+        close_1e12(
             Decay::try_from_context(&c)
                 .unwrap()
                 .annualized_stock_volatility,
@@ -50871,11 +48355,11 @@ fn cb_sponsor_inventory_concentration_var_caps_and_validated_context_bridges() {
         market: &no_surface,
         ..ctx
     };
-    close(
+    close_1e12(
         inventory(&c).unwrap().cb_daily_return_volatility,
         0.28 * 0.55 / 242.0_f64.sqrt(),
     );
-    close(
+    close_1e12(
         Decay::try_from_context(&c)
             .unwrap()
             .annualized_stock_volatility,
@@ -50967,7 +48451,7 @@ fn cb_sponsor_inventory_concentration_var_caps_and_validated_context_bridges() {
             ..ctx
         })
         .unwrap();
-        close(d.days_until_conversion_period_entry, expected);
+        close_1e12(d.days_until_conversion_period_entry, expected);
     }
 }
 
@@ -50978,10 +48462,8 @@ fn cb_cross_currency_swap_offshore_synthetic_option_parity_and_carry() {
         CbConvertibleBondCrossCurrencySwapAndOffshoreEuroCbSyntheticParitySpec as Spec,
         evaluate_cb_convertible_bond_cross_currency_swap_and_offshore_euro_cb_synthetic_parity as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         130.0, 95.0, 110.0, 108.0, 100.0, 0.04, 0.01, 0.02, 0.025, 3.0, 0.003,
     ];
@@ -51024,13 +48506,13 @@ fn cb_cross_currency_swap_offshore_synthetic_option_parity_and_carry() {
         let edge = 100.0
             * (onshore / s.onshore_rmb_cb_parity_per_100
                 - offshore / s.offshore_euro_cb_parity_per_100);
-        close(r.fx_hedged_rmb_equivalent_offshore_ytm_annual, hedged_yield);
-        close(r.cds_stripped_synthetic_asset_swap_spread_bps, spread);
-        close(r.offshore_ccs_hedged_synthetic_bond_floor_per_100, floor);
-        close(r.onshore_implied_embedded_option_cost_per_100, onshore);
-        close(r.offshore_implied_embedded_option_cost_per_100, offshore);
-        close(r.parity_normalized_option_cheapness_edge_per_100, edge);
-        close(
+        close_1e12(r.fx_hedged_rmb_equivalent_offshore_ytm_annual, hedged_yield);
+        close_1e12(r.cds_stripped_synthetic_asset_swap_spread_bps, spread);
+        close_1e12(r.offshore_ccs_hedged_synthetic_bond_floor_per_100, floor);
+        close_1e12(r.onshore_implied_embedded_option_cost_per_100, onshore);
+        close_1e12(r.offshore_implied_embedded_option_cost_per_100, offshore);
+        close_1e12(r.parity_normalized_option_cheapness_edge_per_100, edge);
+        close_1e12(
             r.net_cross_border_synthetic_arbitrage_carry_bps,
             spread + edge / s.remaining_maturity_years * 100.0,
         );
@@ -51043,18 +48525,18 @@ fn cb_cross_currency_swap_offshore_synthetic_option_parity_and_carry() {
         r
     };
     let r = check(&spec);
-    close(r.fx_hedged_rmb_equivalent_offshore_ytm_annual, 0.05);
-    close(r.cds_stripped_synthetic_asset_swap_spread_bps, 20.0);
+    close_1e12(r.fx_hedged_rmb_equivalent_offshore_ytm_annual, 0.05);
+    close_1e12(r.cds_stripped_synthetic_asset_swap_spread_bps, 20.0);
     assert!(r.is_offshore_euro_cb_synthetically_cheaper);
     let expensive_channel = check(&Spec {
         cross_border_qdii_or_trs_channel_cost_annual: 0.013,
         ..spec
     });
-    close(
+    close_1e12(
         expensive_channel.net_cross_border_synthetic_arbitrage_carry_bps,
         r.net_cross_border_synthetic_arbitrage_carry_bps - 100.0,
     );
-    close(
+    close_1e12(
         expensive_channel.parity_normalized_option_cheapness_edge_per_100,
         r.parity_normalized_option_cheapness_edge_per_100,
     );
@@ -51093,7 +48575,7 @@ fn cb_cross_currency_swap_offshore_synthetic_option_parity_and_carry() {
         check(&lower).offshore_ccs_hedged_synthetic_bond_floor_per_100,
         100.0 * 0.55
     );
-    close(
+    close_1e12(
         check(&lower).offshore_ccs_hedged_synthetic_bond_floor_per_100,
         check(&Spec {
             offshore_foreign_currency_ytm_annual: 0.0,
@@ -51145,7 +48627,7 @@ fn cb_cross_currency_swap_offshore_synthetic_option_parity_and_carry() {
         offshore_euro_cb_parity_per_100: 200.0,
         ..spec
     });
-    close(
+    close_1e12(
         parity_scaled.parity_normalized_option_cheapness_edge_per_100,
         r.parity_normalized_option_cheapness_edge_per_100 / 2.0,
     );
@@ -51157,46 +48639,24 @@ fn cb_cross_currency_swap_offshore_synthetic_option_parity_and_carry() {
     });
     assert!(positive_carry_without_edge.net_cross_border_synthetic_arbitrage_carry_bps > 25.0);
     assert!(!positive_carry_without_edge.is_offshore_euro_cb_synthetically_cheaper);
-    for (i, (lo, hi)) in [
-        (70.0_f64, 300.0_f64),
-        (60.0, 130.0),
-        (30.0, 280.0),
-        (60.0, 280.0),
-        (30.0, 280.0),
-        (-0.05, 0.25),
-        (-0.08, 0.08),
-        (0.002, 0.15),
-        (0.01, 0.08),
-        (0.25, 6.0),
-        (0.0, 0.06),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (v, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut values = fields;
-            values[i] = v;
-            if valid {
-                check(&from_fields(values));
-            } else {
-                assert!(
-                    matches!(
-                        evaluate(&from_fields(values)),
-                        Err(ccb::CcbError::InvalidMarketData(_))
-                    ),
-                    "field {i}: {v}"
-                );
-            }
-        }
-    }
+    assert_field_bounds(
+        fields,
+        [
+            (70.0_f64, 300.0_f64),
+            (60.0, 130.0),
+            (30.0, 280.0),
+            (60.0, 280.0),
+            (30.0, 280.0),
+            (-0.05, 0.25),
+            (-0.08, 0.08),
+            (0.002, 0.15),
+            (0.01, 0.08),
+            (0.25, 6.0),
+            (0.0, 0.06),
+        ],
+        |_, values| check(&from_fields(values)),
+        |i, v, values| assert_invalid_market_data(evaluate(&from_fields(values)), i, v),
+    );
 }
 
 #[test]
@@ -51208,16 +48668,14 @@ fn cb_lead_underwriter_forfeiture_abort_waterfall_and_context_bridges() {
         evaluate_cb_lead_underwriter_standby_commitment_and_syndicate_forfeiture_waterfall as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    traits::<ccb::CbHedgingChannelComparisonSpec>();
-    traits::<ccb::CbHedgingChannelComparisonReport>();
-    traits::<ccb::CbConversionSupplyShockSpiralSpec>();
-    traits::<ccb::CbConversionSupplyShockSpiralReport>();
-    traits::<ccb::CbPrePutResetDefenseSpec>();
-    traits::<ccb::CbPrePutResetDefenseReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<ccb::CbHedgingChannelComparisonSpec>();
+    assert_copy_serde::<ccb::CbHedgingChannelComparisonReport>();
+    assert_copy_serde::<ccb::CbConversionSupplyShockSpiralSpec>();
+    assert_copy_serde::<ccb::CbConversionSupplyShockSpiralReport>();
+    assert_copy_serde::<ccb::CbPrePutResetDefenseSpec>();
+    assert_copy_serde::<ccb::CbPrePutResetDefenseReport>();
     let fields = [
         1000.0, 0.40, 0.20, 0.10, 0.60, 0.70, 0.01, 0.02, 110.0, 0.25, 0.06,
     ];
@@ -51251,22 +48709,22 @@ fn cb_lead_underwriter_forfeiture_abort_waterfall_and_context_bridges() {
     let check = |s: &Spec| {
         let r = evaluate(s).unwrap();
         assert!(outputs(r).iter().all(|v| v.is_finite()));
-        close(
+        close_1e12(
             r.total_forfeited_par_million_yuan,
             r.online_forfeited_par_million_yuan + r.offline_forfeited_par_million_yuan,
         );
-        close(
+        close_1e12(
             r.net_investor_paid_in_subscription_ratio,
             1.0 - r.total_forfeited_par_million_yuan / s.total_issue_par_million_yuan,
         );
         if r.triggers_statutory_offering_abort {
             assert_eq!(&outputs(r)[5..], &[0.0; 5]);
         } else {
-            close(
+            close_1e12(
                 r.underwriter_standby_absorbed_par_million_yuan,
                 r.total_forfeited_par_million_yuan,
             );
-            close(
+            close_1e12(
                 r.net_underwriter_economic_profit_million_yuan,
                 r.total_underwriting_and_standby_fee_million_yuan
                     + r.standby_inventory_listing_mtm_pnl_million_yuan
@@ -51292,7 +48750,7 @@ fn cb_lead_underwriter_forfeiture_abort_waterfall_and_context_bridges() {
         26.4,
         21.52 - 26.4 * 0.06 * 30.0 / 365.0,
     ]) {
-        close(actual, expected);
+        close_1e12(actual, expected);
     }
     assert!(!r.triggers_statutory_offering_abort);
     let tie = Spec {
@@ -51364,57 +48822,28 @@ fn cb_lead_underwriter_forfeiture_abort_waterfall_and_context_bridges() {
         ..spec
     });
     for (i, (a, b)) in outputs(scaled).into_iter().zip(outputs(r)).enumerate() {
-        close(a, if i == 4 { b } else { 2.0 * b });
+        close_1e12(a, if i == 4 { b } else { 2.0 * b });
     }
-    for (i, (lo, hi)) in [
-        (10.0_f64, 100_000.0_f64),
-        (0.0, 1.0),
-        (0.0, 0.50),
-        (0.0, 0.30),
-        (0.0, 1.0),
-        (0.50, 0.90),
-        (0.0, 0.05),
-        (0.0, 0.08),
-        (70.0, 200.0),
-        (0.05, 1.0),
-        (0.0, 0.25),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (v, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut values = fields;
-            values[i] = v;
-            if valid {
-                check(&from_fields(values));
-            } else {
-                assert!(
-                    matches!(
-                        evaluate(&from_fields(values)),
-                        Err(ccb::CcbError::InvalidMarketData(_))
-                    ),
-                    "field {i}: {v}"
-                );
-            }
-        }
-    }
+    assert_field_bounds(
+        fields,
+        [
+            (10.0_f64, 100_000.0_f64),
+            (0.0, 1.0),
+            (0.0, 0.50),
+            (0.0, 0.30),
+            (0.0, 1.0),
+            (0.50, 0.90),
+            (0.0, 0.05),
+            (0.0, 0.08),
+            (70.0, 200.0),
+            (0.05, 1.0),
+            (0.0, 0.25),
+        ],
+        |_, values| check(&from_fields(values)),
+        |i, v, values| assert_invalid_market_data(evaluate(&from_fields(values)), i, v),
+    );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.30);
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -51435,20 +48864,20 @@ fn cb_lead_underwriter_forfeiture_abort_waterfall_and_context_bridges() {
         let b = bridge(&c).unwrap();
         let s = standby(&c).unwrap();
         assert_eq!(s.total_issue_par_million_yuan, 100.0);
-        close(
+        close_1e12(
             s.expected_listing_clean_price_per_100,
             b.effective_clean_price_per_100.clamp(70.0, 200.0),
         );
         check(&s);
         let f = Final::try_from_context(&c).unwrap();
-        close(f.bond_clean_price, b.effective_clean_price_per_100);
-        close(f.accrued_interest, b.accrued_interest_per_100);
-        close(f.spot_price, market.spot);
-        close(
+        close_1e12(f.bond_clean_price, b.effective_clean_price_per_100);
+        close_1e12(f.accrued_interest, b.accrued_interest_per_100);
+        close_1e12(f.spot_price, market.spot);
+        close_1e12(
             f.conversion_price,
             contract.current_conversion_price_on(contract.valuation_date),
         );
-        close(f.daily_stock_volatility, 0.30 / 252.0_f64.sqrt());
+        close_1e12(f.daily_stock_volatility, 0.30 / 252.0_f64.sqrt());
         assert_eq!(
             f.trading_days_until_redemption_date,
             (b.remaining_maturity_years * 252.0).ceil() as usize
@@ -51460,8 +48889,8 @@ fn cb_lead_underwriter_forfeiture_abort_waterfall_and_context_bridges() {
         );
         assert!(ccb::evaluate_cb_final_trading_days_and_settlement_timeline(&f).is_ok());
         let bank = Bank::try_from_context(&c).unwrap();
-        close(bank.current_spot_price, market.spot);
-        close(bank.current_conversion_price, f.conversion_price);
+        close_1e12(bank.current_spot_price, market.spot);
+        close_1e12(bank.current_conversion_price, f.conversion_price);
         assert_eq!(
             bank.remaining_dividend_events,
             b.remaining_maturity_years.ceil().min(15.0) as usize
@@ -51470,7 +48899,7 @@ fn cb_lead_underwriter_forfeiture_abort_waterfall_and_context_bridges() {
         assert!(ccb::evaluate_bank_cb_cet1_capital_conversion(&bank).is_ok());
     }
     for (quote, expected) in [(50.0, 70.0), (300.0, 200.0)] {
-        close(
+        close_1e12(
             standby(&CbAnalyticsContext {
                 market_dirty_price_per_100: Some(quote),
                 ..ctx
@@ -51535,7 +48964,7 @@ fn cb_lead_underwriter_forfeiture_abort_waterfall_and_context_bridges() {
         }
         let result = Final::try_from_context(&CbAnalyticsContext { market: &m, ..ctx });
         if vol.is_none_or(|v| v.is_finite() && v >= 0.0) {
-            close(
+            close_1e12(
                 result.unwrap().daily_stock_volatility,
                 vol.unwrap_or(0.30) / 252.0_f64.sqrt(),
             );
@@ -51569,10 +48998,8 @@ fn cb_listed_etf_option_skew_vega_dispersion_and_margin_drag() {
         CbListedSseSzseEtfOptionSkewAndConvertibleVegaDispersionSpec as Spec,
         evaluate_cb_listed_sse_szse_etf_option_skew_and_convertible_vega_dispersion as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [
         10.0, 12.0, 0.20, 40.0, 0.30, -0.20, 1.20, 0.20, 1000.0, 100.0, 0.03, 0.01,
     ];
@@ -51625,7 +49052,7 @@ fn cb_listed_etf_option_skew_vega_dispersion_and_margin_drag() {
             pnl,
             100.0 * pnl,
         ]) {
-            close(a, b);
+            close_1e12(a, b);
         }
         assert_eq!(
             r.is_long_cb_dispersion_arb_profitable,
@@ -51650,7 +49077,7 @@ fn cb_listed_etf_option_skew_vega_dispersion_and_margin_drag() {
         })
         .is_long_cb_dispersion_arb_profitable
     );
-    close(
+    close_1e12(
         check(&Spec {
             round_trip_volatility_slippage: 0.02,
             ..spec
@@ -51678,7 +49105,7 @@ fn cb_listed_etf_option_skew_vega_dispersion_and_margin_drag() {
         cb_vega_per_100: 80.0,
         ..spec
     });
-    close(
+    close_1e12(
         doubled.net_dispersion_expected_pnl_per_100,
         2.0 * r.net_dispersion_expected_pnl_per_100,
     );
@@ -51687,11 +49114,11 @@ fn cb_listed_etf_option_skew_vega_dispersion_and_margin_drag() {
         option_margin_per_contract_yuan: 200.0,
         ..spec
     });
-    close(
+    close_1e12(
         units.net_dispersion_expected_pnl_per_100,
         r.net_dispersion_expected_pnl_per_100,
     );
-    close(
+    close_1e12(
         units.vega_hedge_etf_option_contracts_per_100,
         r.vega_hedge_etf_option_contracts_per_100 / 2.0,
     );
@@ -51799,16 +49226,14 @@ fn cb_meeting_affiliated_abstention_proxy_quorum_consent_and_context_bridges() {
         evaluate_cb_bondholder_meeting_quorum_proxy_solicitation_and_covenant_waiver as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
-    fn copy_check<T: Copy>() {}
-    copy_check::<Spec>();
-    copy_check::<Report>();
-    copy_check::<ccb::CbCreditSpreadFactorDecompositionSpec>();
-    copy_check::<ccb::CbCreditSpreadFactorDecompositionReport>();
-    copy_check::<ccb::CbRedemptionNoticeCliffSpec>();
-    copy_check::<ccb::CbRedemptionNoticeCliffReport>();
-    copy_check::<ccb::CbPreConversionLockupArbitrageSpec>();
-    copy_check::<ccb::CbPreConversionLockupArbitrageReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-11 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy::<Spec>();
+    assert_copy::<Report>();
+    assert_copy::<ccb::CbCreditSpreadFactorDecompositionSpec>();
+    assert_copy::<ccb::CbCreditSpreadFactorDecompositionReport>();
+    assert_copy::<ccb::CbRedemptionNoticeCliffSpec>();
+    assert_copy::<ccb::CbRedemptionNoticeCliffReport>();
+    assert_copy::<ccb::CbPreConversionLockupArbitrageSpec>();
+    assert_copy::<ccb::CbPreConversionLockupArbitrageReport>();
     let fields = [
         1000.0, 0.20, 0.40, 0.80, 0.10, 0.25, 1.0, 0.60, 0.15, 0.80, 0.50, 112.0, 101.0,
     ];
@@ -51852,11 +49277,11 @@ fn cb_meeting_affiliated_abstention_proxy_quorum_consent_and_context_bridges() {
             r.satisfies_meeting_quorum && r.affirmative_share_of_attending_par >= 2.0 / 3.0 - 1e-12
         );
         if r.resolution_passes_two_thirds_supermajority {
-            close(
+            close_1e11(
                 r.issuer_total_consent_fee_cost_million_yuan,
                 r.affirmative_voting_par_million_yuan * s.consent_fee_per_100_yuan / 100.0,
             );
-            close(
+            close_1e11(
                 r.resolved_bondholder_value_per_100,
                 s.post_waiver_continuation_value_per_100 + s.consent_fee_per_100_yuan,
             );
@@ -51876,7 +49301,7 @@ fn cb_meeting_affiliated_abstention_proxy_quorum_consent_and_context_bridges() {
             .into_iter()
             .zip([800.0, 460.0, 0.575, 352.0, 352.0 / 460.0, 3.52, 113.0])
     {
-        close(actual, expected);
+        close_1e11(actual, expected);
     }
     assert!(report.resolution_passes_two_thirds_supermajority);
     assert!(
@@ -51900,10 +49325,10 @@ fn cb_meeting_affiliated_abstention_proxy_quorum_consent_and_context_bridges() {
         retail_yes_rate: 1.0,
         ..spec
     });
-    close(saturated.attending_quorum_ratio, 1.0);
-    close(saturated.affirmative_share_of_attending_par, 1.0);
-    close(saturated.affirmative_voting_par_million_yuan, 800.0);
-    close(saturated.issuer_total_consent_fee_cost_million_yuan, 40.0);
+    close_1e11(saturated.attending_quorum_ratio, 1.0);
+    close_1e11(saturated.affirmative_share_of_attending_par, 1.0);
+    close_1e11(saturated.affirmative_voting_par_million_yuan, 800.0);
+    close_1e11(saturated.issuer_total_consent_fee_cost_million_yuan, 40.0);
     let empty = check(&Spec {
         institutional_non_affiliated_par_fraction: 0.0,
         baseline_retail_attendance_rate: 0.0,
@@ -51945,7 +49370,7 @@ fn cb_meeting_affiliated_abstention_proxy_quorum_consent_and_context_bridges() {
         ..spec
     });
     for (i, (actual, expected)) in outputs(scaled).into_iter().zip(outputs(report)).enumerate() {
-        close(
+        close_1e11(
             actual,
             if [0, 1, 3, 5].contains(&i) {
                 2.0 * expected
@@ -52018,14 +49443,7 @@ fn cb_meeting_affiliated_abstention_proxy_quorum_consent_and_context_bridges() {
         .is_err()
     );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.30);
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -52048,32 +49466,32 @@ fn cb_meeting_affiliated_abstention_proxy_quorum_consent_and_context_bridges() {
         let b = bridge(&c).unwrap();
         let s = meeting(&c).unwrap();
         assert_eq!(s.outstanding_cb_par_million_yuan, 100.0);
-        close(
+        close_1e11(
             s.post_waiver_continuation_value_per_100,
             b.effective_dirty_price_per_100.clamp(50.0, 250.0),
         );
         check(&s);
         let p = Placement::try_from_context(&c).unwrap();
-        close(p.spot_price_t_minus_1, market.spot);
-        close(
+        close_1e11(p.spot_price_t_minus_1, market.spot);
+        close_1e11(
             p.expected_cb_listing_clean_price_100,
             b.effective_clean_price_per_100,
         );
-        close(p.daily_stock_volatility, 0.30 / 252.0_f64.sqrt());
+        close_1e11(p.daily_stock_volatility, 0.30 / 252.0_f64.sqrt());
         assert!(p.is_shanghai_venue_lot_rounding);
         assert_eq!(p.total_shares_outstanding, 1_000_000_000.0);
         assert_eq!(p.total_cb_issue_par_cny, 1_000_000_000.0);
         assert!(ccb::evaluate_cb_ex_rights_placement_arbitrage(&p).is_ok());
         let r = Cliff::try_from_context(&c).unwrap();
-        close(r.spot_price, market.spot);
-        close(
+        close_1e11(r.spot_price, market.spot);
+        close_1e11(
             r.conversion_price,
             contract.current_conversion_price_on(contract.valuation_date),
         );
-        close(r.bond_clean_price, b.effective_clean_price_per_100);
-        close(r.pure_bond_floor_100, b.engine_bond_floor_per_100);
-        close(r.remaining_maturity_years, b.remaining_maturity_years);
-        close(
+        close_1e11(r.bond_clean_price, b.effective_clean_price_per_100);
+        close_1e11(r.pure_bond_floor_100, b.engine_bond_floor_per_100);
+        close_1e11(r.remaining_maturity_years, b.remaining_maturity_years);
+        close_1e11(
             r.risk_free_rate,
             market
                 .discount_view(CurveExtrapolation::FlatForward)
@@ -52156,13 +49574,13 @@ fn cb_meeting_affiliated_abstention_proxy_quorum_consent_and_context_bridges() {
         }
         let c = CbAnalyticsContext { market: &m, ..ctx };
         if vol.is_none_or(|v| v.is_finite() && v > 0.0) {
-            close(
+            close_1e11(
                 Placement::try_from_context(&c)
                     .unwrap()
                     .daily_stock_volatility,
                 vol.unwrap_or(0.30) / 252.0_f64.sqrt(),
             );
-            close(
+            close_1e11(
                 Cliff::try_from_context(&c).unwrap().stock_volatility,
                 vol.unwrap_or(0.30),
             );
@@ -52206,7 +49624,6 @@ fn cb_qfii_trs_margin_withholding_basis_and_leveraged_profit() {
         CbQfiiRqfiiTotalReturnSwapCrossBorderMarginAndWithholdingBasisSpec as Spec,
         evaluate_cb_qfii_rqfii_total_return_swap_cross_border_margin_and_withholding_basis as evaluate,
     };
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-11 * b.abs().max(1.0), "{a} != {b}");
     let fields = [1000.0, 0.12, 0.02, 0.10, 0.01, 0.20, 0.04, 0.005, 0.10];
     let from_fields = |v: [f64; 9]| Spec {
         target_cb_notional_million_yuan: v[0],
@@ -52256,7 +49673,7 @@ fn cb_qfii_trs_margin_withholding_basis_and_leveraged_profit() {
             (net - direct) * 10_000.0,
             net / s.trs_initial_margin_ratio - direct,
         ]) {
-            close(actual, expected);
+            close_1e11(actual, expected);
         }
         r
     };
@@ -52266,7 +49683,7 @@ fn cb_qfii_trs_margin_withholding_basis_and_leveraged_profit() {
         .into_iter()
         .zip([0.108, 108.0, 200.0, 0.039, 81.0, 0.405, -270.0, 0.297])
     {
-        close(actual, expected);
+        close_1e11(actual, expected);
     }
     assert!(
         r.trs_vs_qfii_notional_basis_advantage_bps < 0.0
@@ -52277,7 +49694,7 @@ fn cb_qfii_trs_margin_withholding_basis_and_leveraged_profit() {
         ..spec
     });
     for (i, (a, b)) in outputs(scaled).into_iter().zip(outputs(r)).enumerate() {
-        close(a, if [1, 2, 4].contains(&i) { 2.0 * b } else { b });
+        close_1e11(a, if [1, 2, 4].contains(&i) { 2.0 * b } else { b });
     }
     let full_margin = Spec {
         trs_initial_margin_ratio: 1.0,
@@ -52285,8 +49702,8 @@ fn cb_qfii_trs_margin_withholding_basis_and_leveraged_profit() {
         ..spec
     };
     let full = check(&full_margin);
-    close(full.trs_vs_qfii_notional_basis_advantage_bps, 0.0);
-    close(full.trs_capital_efficiency_roe_uplift, 0.0);
+    close_1e11(full.trs_vs_qfii_notional_basis_advantage_bps, 0.0);
+    close_1e11(full.trs_capital_efficiency_roe_uplift, 0.0);
     assert_eq!(
         outputs(full),
         outputs(check(&Spec {
@@ -52307,13 +49724,13 @@ fn cb_qfii_trs_margin_withholding_basis_and_leveraged_profit() {
         trs_balance_sheet_quota_fee_rate: 0.0,
         ..spec
     });
-    close(free.trs_vs_qfii_notional_basis_advantage_bps, 0.0);
-    close(free.trs_return_on_posted_margin_rate, 0.60);
+    close_1e11(free.trs_vs_qfii_notional_basis_advantage_bps, 0.0);
+    close_1e11(free.trs_return_on_posted_margin_rate, 0.60);
     let tax_relief = check(&Spec {
         trs_synthetic_coupon_tax_passthrough_rate: 0.0,
         ..spec
     });
-    close(
+    close_1e11(
         tax_relief.trs_net_annual_profit_million_yuan - r.trs_net_annual_profit_million_yuan,
         2.0,
     );
@@ -52321,7 +49738,7 @@ fn cb_qfii_trs_margin_withholding_basis_and_leveraged_profit() {
         trs_balance_sheet_quota_fee_rate: 0.015,
         ..spec
     });
-    close(
+    close_1e11(
         quota.trs_net_annual_profit_million_yuan - r.trs_net_annual_profit_million_yuan,
         -10.0,
     );
@@ -52340,44 +49757,22 @@ fn cb_qfii_trs_margin_withholding_basis_and_leveraged_profit() {
         funded.trs_total_all_in_drag_rate_on_notional > r.trs_total_all_in_drag_rate_on_notional
     );
     assert!(funded.trs_return_on_posted_margin_rate > r.trs_return_on_posted_margin_rate);
-    for (i, (lo, hi)) in [
-        (1.0_f64, 50_000.0_f64),
-        (-0.30, 0.60),
-        (0.0, 0.08),
-        (0.0, 0.20),
-        (-0.05, 0.08),
-        (0.10, 1.0),
-        (0.0, 0.15),
-        (0.0, 0.05),
-        (0.0, 0.20),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (v, valid) in [
-            (lo, true),
-            (hi, true),
-            (lo.next_down(), false),
-            (hi.next_up(), false),
-            (f64::NAN, false),
-            (f64::INFINITY, false),
-            (f64::NEG_INFINITY, false),
-        ] {
-            let mut values = fields;
-            values[i] = v;
-            if valid {
-                check(&from_fields(values));
-            } else {
-                assert!(
-                    matches!(
-                        evaluate(&from_fields(values)),
-                        Err(ccb::CcbError::InvalidMarketData(_))
-                    ),
-                    "field {i}: {v}"
-                );
-            }
-        }
-    }
+    assert_field_bounds(
+        fields,
+        [
+            (1.0_f64, 50_000.0_f64),
+            (-0.30, 0.60),
+            (0.0, 0.08),
+            (0.0, 0.20),
+            (-0.05, 0.08),
+            (0.10, 1.0),
+            (0.0, 0.15),
+            (0.0, 0.05),
+            (0.0, 0.20),
+        ],
+        |_, values| check(&from_fields(values)),
+        |i, v, values| assert_invalid_market_data(evaluate(&from_fields(values)), i, v),
+    );
 }
 
 #[test]
@@ -52390,10 +49785,8 @@ fn cb_cas_bifurcation_deferred_tax_fvtpl_and_event_contexts() {
         evaluate_cb_cas22_and_37_bifurcation_fvtpl_designation_and_deferred_tax_mismatch as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-11 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
     let fields = [1000.0, 85.0, 0.02, 0.25, 0.06, 0.01, 130.0, 200.0, 2000.0];
     let from_fields = |v: [f64; 9]| Spec {
         issue_par_million_yuan: v[0],
@@ -52422,26 +49815,26 @@ fn cb_cas_bifurcation_deferred_tax_fvtpl_and_event_contexts() {
     let check = |s: &Spec| {
         let r = evaluate(s).unwrap();
         assert!(outputs(r).iter().all(|v| v.is_finite()));
-        close(
+        close_1e11(
             r.bifurcated_initial_liability_million_yuan
                 + r.bifurcated_pre_tax_other_equity_million_yuan,
             s.issue_par_million_yuan * (1.0 - s.issuance_transaction_fee_rate),
         );
-        close(
+        close_1e11(
             r.initial_deferred_tax_liability_million_yuan,
             (s.issue_par_million_yuan - r.bifurcated_initial_liability_million_yuan)
                 * s.corporate_income_tax_rate,
         );
-        close(
+        close_1e11(
             r.bifurcated_year1_net_profit_million_yuan - r.fvtpl_year1_net_profit_million_yuan,
             r.fvtpl_vs_bifurcation_net_profit_drag_million_yuan,
         );
-        close(
+        close_1e11(
             r.bifurcated_year1_roe
                 * (s.pre_cb_book_equity_million_yuan + r.bifurcated_net_other_equity_million_yuan),
             r.bifurcated_year1_net_profit_million_yuan,
         );
-        close(
+        close_1e11(
             r.fvtpl_year1_roe * s.pre_cb_book_equity_million_yuan,
             r.fvtpl_year1_net_profit_million_yuan,
         );
@@ -52460,7 +49853,7 @@ fn cb_cas_bifurcation_deferred_tax_fvtpl_and_event_contexts() {
         162.515 / 2105.25,
         -0.02375,
     ]) {
-        close(a, b);
+        close_1e11(a, b);
     }
     let scaled = check(&Spec {
         issue_par_million_yuan: 2000.0,
@@ -52469,26 +49862,26 @@ fn cb_cas_bifurcation_deferred_tax_fvtpl_and_event_contexts() {
         ..spec
     });
     for (i, (a, b)) in outputs(scaled).into_iter().zip(outputs(report)).enumerate() {
-        close(a, if i < 7 { 2.0 * b } else { b });
+        close_1e11(a, if i < 7 { 2.0 * b } else { b });
     }
     let gain = check(&Spec {
         year_end_cb_dirty_price_per_100: 70.0,
         ..spec
     });
-    close(gain.fvtpl_year1_net_profit_million_yuan, 402.5);
+    close_1e11(gain.fvtpl_year1_net_profit_million_yuan, 402.5);
     assert!(gain.fvtpl_vs_bifurcation_net_profit_drag_million_yuan < 0.0);
     let no_tax = check(&Spec {
         corporate_income_tax_rate: 0.0,
         ..spec
     });
-    close(no_tax.initial_deferred_tax_liability_million_yuan, 0.0);
-    close(no_tax.bifurcated_net_other_equity_million_yuan, 147.0);
-    close(no_tax.bifurcated_year1_net_profit_million_yuan, 150.02);
+    close_1e11(no_tax.initial_deferred_tax_liability_million_yuan, 0.0);
+    close_1e11(no_tax.bifurcated_net_other_equity_million_yuan, 147.0);
+    close_1e11(no_tax.bifurcated_year1_net_profit_million_yuan, 150.02);
     let no_amortization = check(&Spec {
         stated_cash_coupon_rate_annual: 0.06,
         ..spec
     });
-    close(
+    close_1e11(
         no_amortization.bifurcated_year1_net_profit_million_yuan,
         165.02,
     );
@@ -52547,14 +49940,7 @@ fn cb_cas_bifurcation_deferred_tax_fvtpl_and_event_contexts() {
         ..spec
     });
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let market = fixture_market(0.40);
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -52574,35 +49960,35 @@ fn cb_cas_bifurcation_deferred_tax_fvtpl_and_event_contexts() {
     ] {
         let b = bridge(&c).unwrap();
         let s = accounting(&c).unwrap();
-        close(
+        close_1e11(
             s.issue_par_million_yuan,
             contract.state.outstanding_principal.clamp(10.0, 100_000.0),
         );
-        close(
+        close_1e11(
             s.initial_liability_fair_value_per_100,
             b.engine_bond_floor_per_100.clamp(65.0, 99.5),
         );
-        close(
+        close_1e11(
             s.year_end_cb_dirty_price_per_100,
             b.effective_dirty_price_per_100.clamp(70.0, 250.0),
         );
         check(&s);
         let a = AntiDilution::try_from_context(&c).unwrap();
-        close(a.cum_rights_spot_price, market.spot);
-        close(
+        close_1e11(a.cum_rights_spot_price, market.spot);
+        close_1e11(
             a.initial_conversion_price,
             contract.current_conversion_price_on(contract.valuation_date),
         );
         assert_eq!(a.bonus_or_split_share_rate, 0.10);
         let ar = ccb::evaluate_cb_corporate_action_conversion_price_adjustment(&a).unwrap();
-        close(ar.theoretical_ex_rights_spot_price, market.spot / 1.10);
+        close_1e11(ar.theoretical_ex_rights_spot_price, market.spot / 1.10);
         let m = Merger::try_from_context(&c).unwrap();
-        close(m.spot_price, market.spot);
-        close(m.benchmark_20d_avg_stock_price, market.spot);
-        close(m.contracted_conversion_price, a.initial_conversion_price);
-        close(m.pure_bond_floor_100, b.engine_bond_floor_per_100);
-        close(m.maturity_years, b.remaining_maturity_years);
-        close(
+        close_1e11(m.spot_price, market.spot);
+        close_1e11(m.benchmark_20d_avg_stock_price, market.spot);
+        close_1e11(m.contracted_conversion_price, a.initial_conversion_price);
+        close_1e11(m.pure_bond_floor_100, b.engine_bond_floor_per_100);
+        close_1e11(m.maturity_years, b.remaining_maturity_years);
+        close_1e11(
             m.risk_free_rate,
             market
                 .discount_view(CurveExtrapolation::FlatForward)
@@ -52614,7 +50000,7 @@ fn cb_cas_bifurcation_deferred_tax_fvtpl_and_event_contexts() {
         assert!(ccb::evaluate_targeted_merger_cb_and_earnout_clawback(&m).is_ok());
     }
     for (quote, expected) in [(10.0, 70.0), (300.0, 250.0)] {
-        close(
+        close_1e11(
             accounting(&CbAnalyticsContext {
                 market_dirty_price_per_100: Some(quote),
                 ..ctx
@@ -52627,7 +50013,7 @@ fn cb_cas_bifurcation_deferred_tax_fvtpl_and_event_contexts() {
     for (principal, expected) in [(1.0, 10.0), (200_000.0, 100_000.0)] {
         let mut c = contract.clone();
         c.state.outstanding_principal = principal;
-        close(
+        close_1e11(
             accounting(&CbAnalyticsContext {
                 contract: &c,
                 ..ctx
@@ -52680,7 +50066,7 @@ fn cb_cas_bifurcation_deferred_tax_fvtpl_and_event_contexts() {
         }
         let result = Merger::try_from_context(&CbAnalyticsContext { market: &m, ..ctx });
         if vol.is_none_or(|v| v.is_finite() && v > 0.0 && v < 3.0) {
-            close(result.unwrap().stock_volatility, vol.unwrap_or(0.30));
+            close_1e11(result.unwrap().stock_volatility, vol.unwrap_or(0.30));
         } else {
             assert!(result.is_err());
         }
@@ -52705,16 +50091,14 @@ fn cb_insurance_solvency_diversification_saroc_and_stable_commitment() {
         CbInsuranceCrossPhaseTwoSolvencyCapitalChargeAndReturnOnCapitalSpec as Spec,
         evaluate_cb_insurance_cross_phase_two_solvency_capital_charge_and_return_on_capital as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<Report>();
-    traits::<ccb::CbMarketValuationThermometerSpec>();
-    traits::<ccb::CbMarketValuationThermometerReport>();
-    traits::<ccb::CbDelistingCreditDistressWarningSpec>();
-    traits::<ccb::CbDelistingCreditDistressWarningReport>();
-    traits::<ccb::CbThreeLineDuplexPositionMachineSpec>();
-    traits::<ccb::CbThreeLineDuplexPositionMachineReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-11 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<Report>();
+    assert_copy_serde::<ccb::CbMarketValuationThermometerSpec>();
+    assert_copy_serde::<ccb::CbMarketValuationThermometerReport>();
+    assert_copy_serde::<ccb::CbDelistingCreditDistressWarningSpec>();
+    assert_copy_serde::<ccb::CbDelistingCreditDistressWarningReport>();
+    assert_copy_serde::<ccb::CbThreeLineDuplexPositionMachineSpec>();
+    assert_copy_serde::<ccb::CbThreeLineDuplexPositionMachineReport>();
     let fields = [
         1000.0, 0.80, 0.60, 3.0, 0.01, 0.02, 0.35, 0.10, 0.25, 0.08, 1.50,
     ];
@@ -52752,7 +50136,7 @@ fn cb_insurance_solvency_diversification_saroc_and_stable_commitment() {
         // Correlated-factor decomposition is independent of the quadratic sum.
         let ir = fi * s.cross_interest_rate_shock_bps_rate;
         let cs = fi * s.cross_credit_spread_risk_factor;
-        close(
+        close_1e11(
             r.fixed_income_module_minimum_capital_million_yuan,
             (ir + 0.50 * cs).hypot(0.75_f64.sqrt() * cs),
         );
@@ -52761,30 +50145,30 @@ fn cb_insurance_solvency_diversification_saroc_and_stable_commitment() {
             * s.cross_equity_base_risk_factor
             * (1.0 + s.cross_characteristic_coefficient_k);
         let rho = s.fixed_income_equity_correlation_rho;
-        close(r.equity_module_minimum_capital_million_yuan, equity);
-        close(
+        close_1e11(r.equity_module_minimum_capital_million_yuan, equity);
+        close_1e11(
             r.diversified_minimum_capital_million_yuan,
             (r.fixed_income_module_minimum_capital_million_yuan + rho * equity)
                 .hypot((1.0 - rho * rho).sqrt() * equity),
         );
-        close(
+        close_1e11(
             r.cross_module_diversification_benefit_million_yuan
                 + r.diversified_minimum_capital_million_yuan,
             r.fixed_income_module_minimum_capital_million_yuan + equity,
         );
-        close(
+        close_1e11(
             r.effective_minimum_capital_charge_ratio * s.cb_position_market_value_million_yuan,
             r.diversified_minimum_capital_million_yuan,
         );
-        close(
+        close_1e11(
             r.target_adequacy_solvency_capital_consumed_million_yuan,
             r.diversified_minimum_capital_million_yuan * s.target_solvency_adequacy_ratio,
         );
-        close(
+        close_1e11(
             r.solvency_adjusted_return_on_minimum_capital,
             s.expected_annual_cb_return_rate / r.effective_minimum_capital_charge_ratio,
         );
-        close(
+        close_1e11(
             r.solvency_adjusted_return_on_target_capital * s.target_solvency_adequacy_ratio,
             r.solvency_adjusted_return_on_minimum_capital,
         );
@@ -52792,18 +50176,18 @@ fn cb_insurance_solvency_diversification_saroc_and_stable_commitment() {
     };
     let spec = from_fields(fields);
     let r = check(&spec);
-    close(
+    close_1e11(
         r.fixed_income_module_minimum_capital_million_yuan,
         4032.0_f64.sqrt(),
     );
-    close(r.equity_module_minimum_capital_million_yuan, 231.0);
+    close_1e11(r.equity_module_minimum_capital_million_yuan, 231.0);
     assert!(r.cross_module_diversification_benefit_million_yuan > 0.0);
     let scaled = check(&Spec {
         cb_position_market_value_million_yuan: 2000.0,
         ..spec
     });
     for (i, (a, b)) in outputs(scaled).into_iter().zip(outputs(r)).enumerate() {
-        close(
+        close_1e11(
             a,
             if [0, 1, 2, 3, 5].contains(&i) {
                 2.0 * b
@@ -52816,7 +50200,7 @@ fn cb_insurance_solvency_diversification_saroc_and_stable_commitment() {
         fixed_income_equity_correlation_rho: 1.0,
         ..spec
     });
-    close(
+    close_1e11(
         full_corr.cross_module_diversification_benefit_million_yuan,
         0.0,
     );
@@ -52832,15 +50216,15 @@ fn cb_insurance_solvency_diversification_saroc_and_stable_commitment() {
         effective_equity_delta: 0.0,
         ..spec
     });
-    close(
+    close_1e11(
         no_equity.diversified_minimum_capital_million_yuan,
         no_equity.fixed_income_module_minimum_capital_million_yuan,
     );
-    close(
+    close_1e11(
         no_equity.cross_module_diversification_benefit_million_yuan,
         0.0,
     );
-    close(
+    close_1e11(
         check(&Spec {
             expected_annual_cb_return_rate: 0.0,
             ..spec
@@ -52860,7 +50244,7 @@ fn cb_insurance_solvency_diversification_saroc_and_stable_commitment() {
         target_solvency_adequacy_ratio: 3.0,
         ..spec
     });
-    close(
+    close_1e11(
         higher_target.solvency_adjusted_return_on_target_capital,
         0.50 * r.solvency_adjusted_return_on_target_capital,
     );
@@ -52933,7 +50317,7 @@ fn cb_insurance_solvency_diversification_saroc_and_stable_commitment() {
             ..s
         };
         let r = ccb::evaluate_cb_non_redemption_commitment_window_and_recount_game(&s).unwrap();
-        close(
+        close_1e11(
             r.protected_window_embedded_put_value_yuan,
             ql_vol::black_scholes_price(
                 r.conversion_value_yuan,
@@ -52957,16 +50341,6 @@ fn cb_exchangeable_trust_cure_liquidation_cap_and_context_bridges() {
         evaluate_cb_exchangeable_bond_trust_pledge_maintenance_and_forced_liquidation as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
-    fn serde_copy<
-        T: Copy + PartialEq + std::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
-    >(
-        value: T,
-    ) {
-        let copy = value;
-        assert_analytics_serde_contract(&value);
-        assert_eq!(copy, value);
-    }
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-11 * b.abs().max(1.0), "{a} != {b}");
     let fields = [1000.0, 80.0, 100.0, 1_000_000.0, 10.0, 1.5, 1.0, 0.20];
     let from_fields = |v: [f64; 8]| Spec {
         eb_claim_principal_and_interest_million_yuan: v[0],
@@ -52986,32 +50360,32 @@ fn cb_exchangeable_trust_cure_liquidation_cap_and_context_bridges() {
     };
     let check = |s: &Spec| {
         let r = evaluate(s).unwrap();
-        serde_copy(*s);
-        serde_copy(r);
+        assert_copy_round_trip_val(*s);
+        assert_copy_round_trip_val(r);
         let post_shares = s.pledged_trust_shares_million
             + r.required_top_up_shares_million
                 .min(s.unencumbered_shareholder_shares_million);
-        close(
+        close_1e11(
             r.current_trust_collateral_value_million_yuan,
             s.pledged_trust_shares_million * s.current_stock_spot_price_yuan,
         );
-        close(
+        close_1e11(
             r.pre_cure_collateral_coverage_ratio,
             r.current_trust_collateral_value_million_yuan
                 / s.eb_claim_principal_and_interest_million_yuan,
         );
-        close(
+        close_1e11(
             r.post_cure_collateral_coverage_ratio,
             post_shares * s.current_stock_spot_price_yuan
                 / s.eb_claim_principal_and_interest_million_yuan,
         );
-        close(
+        close_1e11(
             r.total_collateral_liquidation_value_million_yuan,
             post_shares
                 * s.current_stock_spot_price_yuan
                 * (1.0 - s.disposal_fire_sale_discount_rate),
         );
-        close(
+        close_1e11(
             r.immediate_90day_disposal_proceeds_million_yuan,
             r.immediate_90day_disposable_shares_million
                 * s.current_stock_spot_price_yuan
@@ -53026,13 +50400,13 @@ fn cb_exchangeable_trust_cure_liquidation_cap_and_context_bridges() {
             r.triggers_trustee_forced_liquidation,
             r.post_cure_collateral_coverage_ratio < s.forced_liquidation_coverage_ratio - 1e-12
         );
-        close(
+        close_1e11(
             r.residual_parent_deficiency_claim_million_yuan,
             (s.eb_claim_principal_and_interest_million_yuan
                 - r.total_collateral_liquidation_value_million_yuan)
                 .max(0.0),
         );
-        close(
+        close_1e11(
             r.implied_collateral_recovery_per_100_claim,
             100.0
                 * (1.0
@@ -53042,48 +50416,48 @@ fn cb_exchangeable_trust_cure_liquidation_cap_and_context_bridges() {
         r
     };
     let cured = check(&spec);
-    close(cured.current_trust_collateral_value_million_yuan, 800.0);
-    close(cured.pre_cure_collateral_coverage_ratio, 0.8);
-    close(cured.required_top_up_shares_million, 70.0);
-    close(cured.post_cure_collateral_coverage_ratio, 1.5);
+    close_1e11(cured.current_trust_collateral_value_million_yuan, 800.0);
+    close_1e11(cured.pre_cure_collateral_coverage_ratio, 0.8);
+    close_1e11(cured.required_top_up_shares_million, 70.0);
+    close_1e11(cured.post_cure_collateral_coverage_ratio, 1.5);
     assert!(!cured.triggers_trustee_forced_liquidation);
-    close(cured.immediate_90day_disposable_shares_million, 30.0);
-    close(cured.immediate_90day_disposal_proceeds_million_yuan, 240.0);
-    close(
+    close_1e11(cured.immediate_90day_disposable_shares_million, 30.0);
+    close_1e11(cured.immediate_90day_disposal_proceeds_million_yuan, 240.0);
+    close_1e11(
         cured.total_collateral_liquidation_value_million_yuan,
         1200.0,
     );
-    close(cured.implied_collateral_recovery_per_100_claim, 100.0);
+    close_1e11(cured.implied_collateral_recovery_per_100_claim, 100.0);
     let shortfall = Spec {
         unencumbered_shareholder_shares_million: 20.0,
         ..spec
     };
     let forced = check(&shortfall);
     assert!(forced.triggers_trustee_forced_liquidation);
-    close(forced.required_top_up_shares_million, 70.0);
-    close(forced.post_cure_collateral_coverage_ratio, 1.0);
-    close(
+    close_1e11(forced.required_top_up_shares_million, 70.0);
+    close_1e11(forced.post_cure_collateral_coverage_ratio, 1.0);
+    close_1e11(
         forced.total_collateral_liquidation_value_million_yuan,
         800.0,
     );
-    close(forced.residual_parent_deficiency_claim_million_yuan, 200.0);
-    close(forced.implied_collateral_recovery_per_100_claim, 80.0);
+    close_1e11(forced.residual_parent_deficiency_claim_million_yuan, 200.0);
+    close_1e11(forced.implied_collateral_recovery_per_100_claim, 80.0);
     for total in [1000.0, 10_000.0] {
         let uncapped = check(&Spec {
             subject_to_csrc_90day_three_pct_disposal_cap: false,
             total_company_shares_million: total,
             ..shortfall
         });
-        close(
+        close_1e11(
             uncapped.immediate_90day_disposal_proceeds_million_yuan,
             800.0,
         );
-        close(
+        close_1e11(
             uncapped.residual_parent_deficiency_claim_million_yuan,
             200.0,
         );
     }
-    close(
+    close_1e11(
         check(&Spec {
             total_company_shares_million: 10_000.0,
             ..shortfall
@@ -53091,7 +50465,7 @@ fn cb_exchangeable_trust_cure_liquidation_cap_and_context_bridges() {
         .immediate_90day_disposable_shares_million,
         100.0,
     );
-    close(
+    close_1e11(
         check(&Spec {
             pledged_trust_shares_million: 200.0,
             ..spec
@@ -53167,27 +50541,20 @@ fn cb_exchangeable_trust_cure_liquidation_cap_and_context_bridges() {
         total_company_shares_million: 2.0 * spec.total_company_shares_million,
         ..spec
     });
-    close(
+    close_1e11(
         scaled.required_top_up_shares_million,
         2.0 * cured.required_top_up_shares_million,
     );
-    close(
+    close_1e11(
         scaled.immediate_90day_disposal_proceeds_million_yuan,
         2.0 * cured.immediate_90day_disposal_proceeds_million_yuan,
     );
-    close(
+    close_1e11(
         scaled.post_cure_collateral_coverage_ratio,
         cured.post_cure_collateral_coverage_ratio,
     );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let mut market = fixture_market(0.40);
     market.spot = 8.0;
     let ctx = CbAnalyticsContext {
@@ -53208,53 +50575,53 @@ fn cb_exchangeable_trust_cure_liquidation_cap_and_context_bridges() {
     ] {
         let b = bridge(&c).unwrap();
         let s = pledge(&c).unwrap();
-        close(
+        close_1e11(
             s.eb_claim_principal_and_interest_million_yuan,
             (contract.state.outstanding_principal * (100.0 + b.accrued_interest_per_100.max(0.0))
                 / 100.0)
                 .clamp(10.0, 50_000.0),
         );
-        close(s.current_stock_spot_price_yuan, market.spot);
-        close(s.pledged_trust_shares_million, 80.0);
-        close(s.unencumbered_shareholder_shares_million, 100.0);
-        close(s.total_company_shares_million, 1000.0);
-        close(s.maintenance_top_up_coverage_ratio, 1.50);
-        close(s.forced_liquidation_coverage_ratio, 1.10);
-        close(s.disposal_fire_sale_discount_rate, 0.20);
+        close_1e11(s.current_stock_spot_price_yuan, market.spot);
+        close_1e11(s.pledged_trust_shares_million, 80.0);
+        close_1e11(s.unencumbered_shareholder_shares_million, 100.0);
+        close_1e11(s.total_company_shares_million, 1000.0);
+        close_1e11(s.maintenance_top_up_coverage_ratio, 1.50);
+        close_1e11(s.forced_liquidation_coverage_ratio, 1.10);
+        close_1e11(s.disposal_fire_sale_discount_rate, 0.20);
         assert!(s.subject_to_csrc_90day_three_pct_disposal_cap);
         check(&s);
         let reset = Reset::try_from_context(&c).unwrap();
-        serde_copy(reset);
+        assert_copy_round_trip_val(reset);
         let rr = ccb::evaluate_cb_downward_reset_three_stage_game(&reset).unwrap();
-        serde_copy(rr);
-        close(reset.spot_price, market.spot);
-        close(
+        assert_copy_round_trip_val(rr);
+        close_1e11(reset.spot_price, market.spot);
+        close_1e11(
             reset.current_conversion_price,
             contract.current_conversion_price_on(contract.valuation_date),
         );
-        close(reset.pure_bond_floor_100, b.engine_bond_floor_per_100);
-        close(
+        close_1e11(reset.pure_bond_floor_100, b.engine_bond_floor_per_100);
+        close_1e11(
             reset.pre_proposal_cb_price_100,
             b.effective_dirty_price_per_100,
         );
-        close(rr.statutory_reset_floor_conversion_price, market.spot);
+        close_1e11(rr.statutory_reset_floor_conversion_price, market.spot);
         assert!(rr.parity_uplift_if_floor_reset_100 > 0.0);
         let scissors = Scissors::try_from_context(&c).unwrap();
-        serde_copy(scissors);
+        assert_copy_round_trip_val(scissors);
         let sr = ccb::evaluate_cb_equity_option_vol_scissors_and_arb(&scissors).unwrap();
-        serde_copy(sr);
-        close(scissors.spot_price, market.spot);
-        close(scissors.conversion_price, reset.current_conversion_price);
-        close(scissors.cb_credit_adjusted_implied_vol, 0.40);
-        close(scissors.listed_option_atm_implied_vol, 0.40);
-        close(scissors.realized_equity_volatility, 0.40);
-        close(sr.cross_market_vol_scissors_vol_pts, 0.0);
-        close(sr.net_daily_carry_after_hedge_cost_100, -0.01);
+        assert_copy_round_trip_val(sr);
+        close_1e11(scissors.spot_price, market.spot);
+        close_1e11(scissors.conversion_price, reset.current_conversion_price);
+        close_1e11(scissors.cb_credit_adjusted_implied_vol, 0.40);
+        close_1e11(scissors.listed_option_atm_implied_vol, 0.40);
+        close_1e11(scissors.realized_equity_volatility, 0.40);
+        close_1e11(sr.cross_market_vol_scissors_vol_pts, 0.0);
+        close_1e11(sr.net_daily_carry_after_hedge_cost_100, -0.01);
     }
     for (principal, expected) in [(1.0, 10.0), (200_000.0, 50_000.0)] {
         let mut c = contract.clone();
         c.state.outstanding_principal = principal;
-        close(
+        close_1e11(
             pledge(&CbAnalyticsContext {
                 contract: &c,
                 ..ctx
@@ -53324,7 +50691,7 @@ fn cb_exchangeable_trust_cure_liquidation_cap_and_context_bridges() {
         }
         let result = Scissors::try_from_context(&CbAnalyticsContext { market: &m, ..ctx });
         if vol.is_none_or(|v| v.is_finite() && v > 0.0 && v <= 3.0) {
-            close(
+            close_1e11(
                 result.unwrap().cb_credit_adjusted_implied_vol,
                 vol.unwrap_or(0.30),
             );
@@ -53340,28 +50707,27 @@ fn cb_crmw_synthetic_floor_basis_and_scalar_trait_contracts() {
         CbNafmiiCrmwCreditProtectionAndSyntheticConvertibleFloorArbitrageSpec as Spec,
         evaluate_cb_nafmii_crmw_credit_protection_and_synthetic_convertible_floor_arbitrage as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<ccb::CbNafmiiCrmwCreditProtectionAndSyntheticConvertibleFloorArbitrageReport>();
-    traits::<ccb::CbFollowOnOfferingConversionPriceShiftSpec>();
-    traits::<ccb::CbFollowOnOfferingConversionPriceShiftReport>();
-    traits::<ccb::CbIndexEnhancementActiveBudgetSpec>();
-    traits::<ccb::CbIndexEnhancementActiveBudgetReport>();
-    traits::<ccb::CbBondholderMeetingResolutionGameSpec>();
-    traits::<ccb::CbBondholderMeetingResolutionGameReport>();
-    traits::<ccb::CbImpliedVsRealizedVolDispersionSpec>();
-    traits::<ccb::CbImpliedVsRealizedVolDispersionReport>();
-    traits::<ccb::CbSpinOffSubsidiaryListingEventSpec>();
-    traits::<ccb::CbSpinOffSubsidiaryListingEventReport>();
-    traits::<ccb::CbThreeQuadrantStyleAllocationSpec>();
-    traits::<ccb::CbThreeQuadrantStyleAllocationReport>();
-    traits::<ccb::CbEquityIncentiveCatalystAlignmentSpec>();
-    traits::<ccb::CbEquityIncentiveCatalystAlignmentReport>();
-    traits::<ccb::CbCrossAssetBottomFishingAllocationSpec>();
-    traits::<ccb::CbCrossAssetBottomFishingAllocationReport>();
-    traits::<ccb::CbCompoundInstrumentAccountingBifurcationSpec>();
-    traits::<ccb::CbCompoundInstrumentAccountingBifurcationReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-11 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<ccb::CbNafmiiCrmwCreditProtectionAndSyntheticConvertibleFloorArbitrageReport>(
+    );
+    assert_copy_serde::<ccb::CbFollowOnOfferingConversionPriceShiftSpec>();
+    assert_copy_serde::<ccb::CbFollowOnOfferingConversionPriceShiftReport>();
+    assert_copy_serde::<ccb::CbIndexEnhancementActiveBudgetSpec>();
+    assert_copy_serde::<ccb::CbIndexEnhancementActiveBudgetReport>();
+    assert_copy_serde::<ccb::CbBondholderMeetingResolutionGameSpec>();
+    assert_copy_serde::<ccb::CbBondholderMeetingResolutionGameReport>();
+    assert_copy_serde::<ccb::CbImpliedVsRealizedVolDispersionSpec>();
+    assert_copy_serde::<ccb::CbImpliedVsRealizedVolDispersionReport>();
+    assert_copy_serde::<ccb::CbSpinOffSubsidiaryListingEventSpec>();
+    assert_copy_serde::<ccb::CbSpinOffSubsidiaryListingEventReport>();
+    assert_copy_serde::<ccb::CbThreeQuadrantStyleAllocationSpec>();
+    assert_copy_serde::<ccb::CbThreeQuadrantStyleAllocationReport>();
+    assert_copy_serde::<ccb::CbEquityIncentiveCatalystAlignmentSpec>();
+    assert_copy_serde::<ccb::CbEquityIncentiveCatalystAlignmentReport>();
+    assert_copy_serde::<ccb::CbCrossAssetBottomFishingAllocationSpec>();
+    assert_copy_serde::<ccb::CbCrossAssetBottomFishingAllocationReport>();
+    assert_copy_serde::<ccb::CbCompoundInstrumentAccountingBifurcationSpec>();
+    assert_copy_serde::<ccb::CbCompoundInstrumentAccountingBifurcationReport>();
     let fields = [85.0, 75.0, 100.0, 0.80, 5.0, 0.10, 12.0, 2.0];
     let from_fields = |v: [f64; 8]| Spec {
         cb_dirty_price_per_100: v[0],
@@ -53377,35 +50743,35 @@ fn cb_crmw_synthetic_floor_basis_and_scalar_trait_contracts() {
         let r = evaluate(s).unwrap();
         assert_analytics_serde_contract(s);
         assert_analytics_serde_contract(&r);
-        close(
+        close_1e11(
             r.effective_protected_floor_uplift_per_100,
             (s.aaa_protected_bond_floor_per_100 - s.unprotected_risky_bond_floor_per_100)
                 * s.crmw_notional_coverage_ratio
                 * (1.0 - s.tenor_and_put_mismatch_basis_haircut),
         );
-        close(
+        close_1e11(
             r.synthetic_protected_bond_floor_per_100,
             s.unprotected_risky_bond_floor_per_100 + r.effective_protected_floor_uplift_per_100,
         );
-        close(
+        close_1e11(
             r.total_cb_plus_crmw_package_cost_per_100,
             s.cb_dirty_price_per_100
                 + s.crmw_notional_coverage_ratio * s.crmw_protection_pv_cost_per_100_notional,
         );
-        close(
+        close_1e11(
             r.implied_synthetic_call_option_cost_per_100,
             r.total_cb_plus_crmw_package_cost_per_100 - r.synthetic_protected_bond_floor_per_100,
         );
-        close(
+        close_1e11(
             r.max_downside_to_synthetic_floor_per_100,
             r.implied_synthetic_call_option_cost_per_100.max(0.0),
         );
-        close(
+        close_1e11(
             r.net_synthetic_arbitrage_edge_per_100,
             s.embedded_equity_option_fair_value_per_100
                 - r.implied_synthetic_call_option_cost_per_100,
         );
-        close(
+        close_1e11(
             r.annualized_arbitrage_edge_bps,
             10_000.0 * r.net_synthetic_arbitrage_edge_per_100
                 / r.total_cb_plus_crmw_package_cost_per_100
@@ -53421,19 +50787,19 @@ fn cb_crmw_synthetic_floor_basis_and_scalar_trait_contracts() {
     };
     let spec = from_fields(fields);
     let r = check(&spec);
-    close(r.effective_protected_floor_uplift_per_100, 18.0);
-    close(r.synthetic_protected_bond_floor_per_100, 93.0);
-    close(r.total_cb_plus_crmw_package_cost_per_100, 89.0);
-    close(r.max_downside_to_synthetic_floor_per_100, 0.0);
-    close(r.implied_synthetic_call_option_cost_per_100, -4.0);
-    close(r.net_synthetic_arbitrage_edge_per_100, 16.0);
+    close_1e11(r.effective_protected_floor_uplift_per_100, 18.0);
+    close_1e11(r.synthetic_protected_bond_floor_per_100, 93.0);
+    close_1e11(r.total_cb_plus_crmw_package_cost_per_100, 89.0);
+    close_1e11(r.max_downside_to_synthetic_floor_per_100, 0.0);
+    close_1e11(r.implied_synthetic_call_option_cost_per_100, -4.0);
+    close_1e11(r.net_synthetic_arbitrage_edge_per_100, 16.0);
     assert!(r.is_crmw_cb_basis_arbitrage_attractive);
     let full = check(&Spec {
         crmw_notional_coverage_ratio: 1.0,
         tenor_and_put_mismatch_basis_haircut: 0.0,
         ..spec
     });
-    close(full.synthetic_protected_bond_floor_per_100, 100.0);
+    close_1e11(full.synthetic_protected_bond_floor_per_100, 100.0);
     let matched = Spec {
         cb_dirty_price_per_100: 100.0,
         unprotected_risky_bond_floor_per_100: 100.0,
@@ -53443,7 +50809,7 @@ fn cb_crmw_synthetic_floor_basis_and_scalar_trait_contracts() {
         ..spec
     };
     let zero = check(&matched);
-    close(zero.net_synthetic_arbitrage_edge_per_100, 0.0);
+    close_1e11(zero.net_synthetic_arbitrage_edge_per_100, 0.0);
     assert!(!zero.is_crmw_cb_basis_arbitrage_attractive);
     assert!(
         !check(&Spec {
@@ -53460,7 +50826,7 @@ fn cb_crmw_synthetic_floor_basis_and_scalar_trait_contracts() {
         .net_synthetic_arbitrage_edge_per_100
             < r.net_synthetic_arbitrage_edge_per_100
     );
-    close(
+    close_1e11(
         check(&Spec {
             holding_horizon_years: 4.0,
             ..spec
@@ -53532,14 +50898,12 @@ fn cb_delisting_cross_asset_recovery_and_detachable_listing_context_bridges() {
         evaluate_cb_face_value_and_financial_delisting_trigger_and_cross_asset_recovery as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<ccb::CbFaceValueAndFinancialDelistingTriggerAndCrossAssetRecoveryReport>();
-    traits::<Warrant>();
-    traits::<ccb::DetachableWarrantCbReport>();
-    traits::<Listing>();
-    traits::<ccb::CbSubNewListingConsolidationReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<ccb::CbFaceValueAndFinancialDelistingTriggerAndCrossAssetRecoveryReport>();
+    assert_copy_serde::<Warrant>();
+    assert_copy_serde::<ccb::DetachableWarrantCbReport>();
+    assert_copy_serde::<Listing>();
+    assert_copy_serde::<ccb::CbSubNewListingConsolidationReport>();
     let fields = [0.80, 10.0, 80.0, 0.90, 1.0, 30.0, 0.20];
     let from_fields = |v: [f64; 7]| Spec {
         current_stock_price_yuan: v[0],
@@ -53569,8 +50933,8 @@ fn cb_delisting_cross_asset_recovery_and_detachable_listing_context_bridges() {
         let continuation = parity.max(s.current_cb_dirty_price_per_100).min(115.0);
         let value = total * recovery + (1.0 - total) * continuation;
         assert_eq!(r.remaining_days_to_face_value_delisting, days);
-        close(r.face_value_delisting_trigger_probability, probability);
-        close(r.total_mandatory_delisting_probability, total);
+        close_2e12(r.face_value_delisting_trigger_probability, probability);
+        close_2e12(r.total_mandatory_delisting_probability, total);
         assert_eq!(
             r.delisting_consolidation_trading_days,
             if days == 0 || !s.triggers_financial_or_audit_delisting {
@@ -53579,14 +50943,14 @@ fn cb_delisting_cross_asset_recovery_and_detachable_listing_context_bridges() {
                 15
             }
         );
-        close(r.max_parity_at_par_floor_reset_per_100, parity);
+        close_2e12(r.max_parity_at_par_floor_reset_per_100, parity);
         assert_eq!(
             r.is_reset_debt_to_equity_rescue_paralyzed,
             parity < 100.0 - 1e-12
         );
-        close(r.net_neeq_delisting_board_value_per_100, recovery);
-        close(r.probability_weighted_expected_cb_value_per_100, value);
-        close(
+        close_2e12(r.net_neeq_delisting_board_value_per_100, recovery);
+        close_2e12(r.probability_weighted_expected_cb_value_per_100, value);
+        close_2e12(
             r.expected_delisting_drawdown_pct,
             ((s.current_cb_dirty_price_per_100 - value) / s.current_cb_dirty_price_per_100)
                 .max(0.0),
@@ -53595,8 +50959,8 @@ fn cb_delisting_cross_asset_recovery_and_detachable_listing_context_bridges() {
     };
     let spec = from_fields(fields);
     let r = check(&spec);
-    close(r.face_value_delisting_trigger_probability, 0.81);
-    close(r.probability_weighted_expected_cb_value_per_100, 34.64);
+    close_2e12(r.face_value_delisting_trigger_probability, 0.81);
+    close_2e12(r.probability_weighted_expected_cb_value_per_100, 34.64);
     assert!(r.is_reset_debt_to_equity_rescue_paralyzed);
     for count in [0, 1, 19, 20] {
         for probability in [0.0, 0.90, 1.0] {
@@ -53634,7 +50998,7 @@ fn cb_delisting_cross_asset_recovery_and_detachable_listing_context_bridges() {
         })
         .is_reset_debt_to_equity_rescue_paralyzed
     );
-    close(
+    close_2e12(
         check(&Spec {
             daily_sub_one_yuan_continuation_prob: 0.0,
             current_stock_price_yuan: 50.0,
@@ -53643,7 +51007,7 @@ fn cb_delisting_cross_asset_recovery_and_detachable_listing_context_bridges() {
         .probability_weighted_expected_cb_value_per_100,
         115.0,
     );
-    close(
+    close_2e12(
         check(&Spec {
             expected_neeq_delisting_board_recovery_per_100: 95.0,
             neeq_transfer_illiquidity_discount_rate: 0.0,
@@ -53698,14 +51062,7 @@ fn cb_delisting_cross_asset_recovery_and_detachable_listing_context_bridges() {
         );
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(fixture_spec());
     let mut market = fixture_market(0.40);
     market.spot = 0.80;
     let ctx = CbAnalyticsContext {
@@ -53725,12 +51082,12 @@ fn cb_delisting_cross_asset_recovery_and_detachable_listing_context_bridges() {
     ] {
         let b = bridge(&c).unwrap();
         let s = delisting(&c).unwrap();
-        close(s.current_stock_price_yuan, market.spot);
-        close(
+        close_2e12(s.current_stock_price_yuan, market.spot);
+        close_2e12(
             s.current_conversion_price_yuan,
             contract.current_conversion_price_on(contract.valuation_date),
         );
-        close(
+        close_2e12(
             s.current_cb_dirty_price_per_100,
             b.effective_dirty_price_per_100,
         );
@@ -53739,35 +51096,35 @@ fn cb_delisting_cross_asset_recovery_and_detachable_listing_context_bridges() {
         let wr = ccb::evaluate_detachable_warrant_cb_and_stripping_arbitrage(&w).unwrap();
         assert_analytics_serde_contract(&w);
         assert_analytics_serde_contract(&wr);
-        close(w.spot_price, market.spot);
-        close(w.warrant_exercise_price, s.current_conversion_price_yuan);
-        close(
+        close_2e12(w.spot_price, market.spot);
+        close_2e12(w.warrant_exercise_price, s.current_conversion_price_yuan);
+        close_2e12(
             w.warrants_per_100_par_bond,
             100.0 / w.warrant_exercise_price,
         );
-        close(w.bond_maturity_years, b.remaining_maturity_years);
-        close(w.warrant_expiry_years, b.remaining_maturity_years.min(3.0));
-        close(
+        close_2e12(w.bond_maturity_years, b.remaining_maturity_years);
+        close_2e12(w.warrant_expiry_years, b.remaining_maturity_years.min(3.0));
+        close_2e12(
             w.secondary_bond_market_price_100,
             b.engine_bond_floor_per_100,
         );
-        close(
+        close_2e12(
             w.secondary_single_warrant_market_price,
             (b.engine_equity_option_value_per_100 / w.warrants_per_100_par_bond).max(0.01),
         );
-        close(w.equity_volatility, 0.40);
+        close_2e12(w.equity_volatility, 0.40);
         let l = Listing::try_from_context(&c).unwrap();
         let lr = ccb::evaluate_cb_sub_new_listing_and_unlock_convergence(&l).unwrap();
         assert_analytics_serde_contract(&l);
         assert_analytics_serde_contract(&lr);
-        close(l.spot_price, market.spot);
-        close(l.conversion_price, w.warrant_exercise_price);
-        close(l.cb_clean_price_100, b.effective_clean_price_per_100);
-        close(l.equity_volatility_annual, 0.40);
+        close_2e12(l.spot_price, market.spot);
+        close_2e12(l.conversion_price, w.warrant_exercise_price);
+        close_2e12(l.cb_clean_price_100, b.effective_clean_price_per_100);
+        close_2e12(l.equity_volatility_annual, 0.40);
         assert_eq!(l.trading_days_to_conversion_open, 21);
     }
     for (quote, expected) in [(1.0, 15.0), (150.0, 150.0), (200.0, 150.0)] {
-        close(
+        close_2e12(
             delisting(&CbAnalyticsContext {
                 market_dirty_price_per_100: Some(quote),
                 ..ctx
@@ -53779,7 +51136,7 @@ fn cb_delisting_cross_asset_recovery_and_detachable_listing_context_bridges() {
     }
     let mut low_conversion = contract.clone();
     low_conversion.state.conversion_price = 0.50;
-    close(
+    close_2e12(
         delisting(&CbAnalyticsContext {
             contract: &low_conversion,
             ..ctx
@@ -53883,12 +51240,12 @@ fn cb_delisting_cross_asset_recovery_and_detachable_listing_context_bridges() {
         let w = Warrant::try_from_context(&c);
         let l = Listing::try_from_context(&c);
         if vol.is_none_or(|v| v.is_finite() && v > 0.0 && v <= 2.5) {
-            close(w.unwrap().equity_volatility, vol.unwrap_or(0.30));
+            close_2e12(w.unwrap().equity_volatility, vol.unwrap_or(0.30));
         } else {
             assert!(w.is_err());
         }
         if vol.is_none_or(|v| v.is_finite() && v > 0.0 && v <= 2.0) {
-            close(l.unwrap().equity_volatility_annual, vol.unwrap_or(0.30));
+            close_2e12(l.unwrap().equity_volatility_annual, vol.unwrap_or(0.30));
         } else {
             assert!(l.is_err());
         }
@@ -53901,28 +51258,27 @@ fn cb_pension_convexity_drawdown_sizing_scalar_traits_and_stable_premium_decay()
         CbSocialSecurityAndPensionLongHorizonConvexityDrawdownAllocationSpec as Spec,
         evaluate_cb_social_security_and_pension_long_horizon_convexity_drawdown_allocation as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<ccb::CbSocialSecurityAndPensionLongHorizonConvexityDrawdownAllocationReport>();
-    traits::<ccb::CbDownwardResetPropensityPredictionSpec>();
-    traits::<ccb::CbDownwardResetPropensityPredictionReport>();
-    traits::<ccb::CbIfConvertedDilutedEpsAccountingSpec>();
-    traits::<ccb::CbIfConvertedDilutedEpsAccountingReport>();
-    traits::<ccb::CbBarbellDriftRebalancingEngineSpec>();
-    traits::<ccb::CbBarbellDriftRebalancingEngineReport>();
-    traits::<ccb::CbRefinancingRolloverBridgeSpec>();
-    traits::<ccb::CbRefinancingRolloverBridgeReport>();
-    traits::<ccb::CbMacroErpAndValuationRegimeSpec>();
-    traits::<ccb::CbMacroErpAndValuationRegimeReport>();
-    traits::<ccb::CbConversionDeleveragingImpactSpec>();
-    traits::<ccb::CbConversionDeleveragingImpactReport>();
-    traits::<ccb::CbSubNewListingPremiumDecaySpec>();
-    traits::<ccb::CbSubNewListingPremiumDecayReport>();
-    traits::<ccb::CbPutLiquidityBackstopCoverageSpec>();
-    traits::<ccb::CbPutLiquidityBackstopCoverageReport>();
-    traits::<ccb::CbStockLimitUpSpilloverSpec>();
-    traits::<ccb::CbStockLimitUpSpilloverReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<ccb::CbSocialSecurityAndPensionLongHorizonConvexityDrawdownAllocationReport>(
+    );
+    assert_copy_serde::<ccb::CbDownwardResetPropensityPredictionSpec>();
+    assert_copy_serde::<ccb::CbDownwardResetPropensityPredictionReport>();
+    assert_copy_serde::<ccb::CbIfConvertedDilutedEpsAccountingSpec>();
+    assert_copy_serde::<ccb::CbIfConvertedDilutedEpsAccountingReport>();
+    assert_copy_serde::<ccb::CbBarbellDriftRebalancingEngineSpec>();
+    assert_copy_serde::<ccb::CbBarbellDriftRebalancingEngineReport>();
+    assert_copy_serde::<ccb::CbRefinancingRolloverBridgeSpec>();
+    assert_copy_serde::<ccb::CbRefinancingRolloverBridgeReport>();
+    assert_copy_serde::<ccb::CbMacroErpAndValuationRegimeSpec>();
+    assert_copy_serde::<ccb::CbMacroErpAndValuationRegimeReport>();
+    assert_copy_serde::<ccb::CbConversionDeleveragingImpactSpec>();
+    assert_copy_serde::<ccb::CbConversionDeleveragingImpactReport>();
+    assert_copy_serde::<ccb::CbSubNewListingPremiumDecaySpec>();
+    assert_copy_serde::<ccb::CbSubNewListingPremiumDecayReport>();
+    assert_copy_serde::<ccb::CbPutLiquidityBackstopCoverageSpec>();
+    assert_copy_serde::<ccb::CbPutLiquidityBackstopCoverageReport>();
+    assert_copy_serde::<ccb::CbStockLimitUpSpilloverSpec>();
+    assert_copy_serde::<ccb::CbStockLimitUpSpilloverReport>();
     let fields = [0.03, 110.0, 85.0, 0.01, 0.50, 0.03, 0.10, 0.30, 0.05, 0.08];
     let from_fields = |v: [f64; 10]| Spec {
         core_bond_portfolio_yield_annual: v[0],
@@ -53962,26 +51318,26 @@ fn cb_pension_convexity_drawdown_sizing_scalar_traits_and_stable_premium_decay()
         let cb_return = s.cb_basket_yield_to_floor_annual
             + s.cb_basket_effective_equity_delta * s.expected_annual_equity_return
             + s.cb_basket_upside_convexity_bonus;
-        close(r.cb_basket_max_floor_drawdown_pct, floor_loss);
-        close(r.equity_cap_implied_max_cb_weight, equity_weight);
-        close(r.drawdown_budget_implied_max_cb_weight, drawdown_weight);
-        close(r.optimal_pension_cb_allocation_weight, weight);
-        close(
+        close_2e12(r.cb_basket_max_floor_drawdown_pct, floor_loss);
+        close_2e12(r.equity_cap_implied_max_cb_weight, equity_weight);
+        close_2e12(r.drawdown_budget_implied_max_cb_weight, drawdown_weight);
+        close_2e12(r.optimal_pension_cb_allocation_weight, weight);
+        close_2e12(
             r.total_look_through_equity_exposure_ratio,
             s.existing_direct_equity_weight + weight * s.cb_basket_effective_equity_delta,
         );
-        close(r.expected_cb_basket_annual_return, cb_return);
-        close(
+        close_2e12(r.expected_cb_basket_annual_return, cb_return);
+        close_2e12(
             r.expected_total_mandate_annual_return,
             core * s.core_bond_portfolio_yield_annual
                 + s.existing_direct_equity_weight * s.expected_annual_equity_return
                 + weight * cb_return,
         );
-        close(
+        close_2e12(
             r.stressed_floor_mandate_annual_return,
             core * s.core_bond_portfolio_yield_annual - stress_loss - weight * floor_loss,
         );
-        close(
+        close_2e12(
             r.convexity_to_floor_risk_efficiency_ratio,
             cb_return / floor_loss,
         );
@@ -53994,7 +51350,7 @@ fn cb_pension_convexity_drawdown_sizing_scalar_traits_and_stable_premium_decay()
     };
     let spec = from_fields(fields);
     let r = check(&spec);
-    close(r.expected_cb_basket_annual_return, 0.08);
+    close_2e12(r.expected_cb_basket_annual_return, 0.08);
     assert!(r.drawdown_budget_implied_max_cb_weight < r.equity_cap_implied_max_cb_weight);
     // The specified stress omits the positive floor-yield credit used in sizing.
     assert!(r.stressed_floor_mandate_annual_return < -spec.mandate_max_annual_drawdown_budget);
@@ -54002,7 +51358,7 @@ fn cb_pension_convexity_drawdown_sizing_scalar_traits_and_stable_premium_decay()
         cb_basket_yield_to_floor_annual: 0.0,
         ..spec
     });
-    close(
+    close_2e12(
         no_credit.stressed_floor_mandate_annual_return,
         -spec.mandate_max_annual_drawdown_budget,
     );
@@ -54010,11 +51366,11 @@ fn cb_pension_convexity_drawdown_sizing_scalar_traits_and_stable_premium_decay()
         mandate_max_annual_drawdown_budget: 0.15,
         ..spec
     });
-    close(
+    close_2e12(
         capped.optimal_pension_cb_allocation_weight,
         capped.equity_cap_implied_max_cb_weight,
     );
-    close(
+    close_2e12(
         check(&Spec {
             existing_direct_equity_weight: 0.30,
             ..spec
@@ -54022,7 +51378,7 @@ fn cb_pension_convexity_drawdown_sizing_scalar_traits_and_stable_premium_decay()
         .optimal_pension_cb_allocation_weight,
         0.0,
     );
-    close(
+    close_2e12(
         check(&Spec {
             existing_direct_equity_weight: 0.25,
             mandate_max_annual_drawdown_budget: 0.006,
@@ -54037,8 +51393,8 @@ fn cb_pension_convexity_drawdown_sizing_scalar_traits_and_stable_premium_decay()
         cb_basket_yield_to_floor_annual: 0.10,
         ..spec
     });
-    close(all_cb.cb_basket_max_floor_drawdown_pct, 0.005);
-    close(all_cb.optimal_pension_cb_allocation_weight, 0.90);
+    close_2e12(all_cb.cb_basket_max_floor_drawdown_pct, 0.005);
+    close_2e12(all_cb.optimal_pension_cb_allocation_weight, 0.90);
     let negative = check(&Spec {
         expected_annual_equity_return: -0.20,
         cb_basket_yield_to_floor_annual: -0.05,
@@ -54111,11 +51467,11 @@ fn cb_pension_convexity_drawdown_sizing_scalar_traits_and_stable_premium_decay()
                 r.expected_thirty_day_premium_compression_rate,
                 r.excess_sub_new_scarcity_premium_rate * -arg.exp_m1()
             );
-            close(
+            close_2e12(
                 r.thirty_day_retained_excess_premium_fraction,
                 2.0_f64.powf(-days.min(30.0) / half_life),
             );
-            close(
+            close_2e12(
                 r.expected_thirty_day_premium_compression_rate
                     + r.excess_sub_new_scarcity_premium_rate
                         * r.thirty_day_retained_excess_premium_fraction,
@@ -54133,20 +51489,17 @@ fn cb_vesting_cent_carryover_kpi_floor_and_credit_capex_context_bridges() {
         CbEquityIncentiveVestingAntiDilutionAndResetTimingConflictSpec as Spec,
         evaluate_cb_equity_incentive_vesting_anti_dilution_and_reset_timing_conflict as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    fn serde_traits<T: serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<ccb::CbEquityIncentiveVestingAntiDilutionAndResetTimingConflictReport>();
-    traits::<Guarantee>();
-    traits::<ccb::CbCreditEnhancementGuaranteeReport>();
-    traits::<Capex>();
-    traits::<ccb::CbCapexProjectRoeDilutionReport>();
-    serde_traits::<ccb::CbStepUpCompensatoryTaxSpec>();
-    traits::<ccb::CbStepUpCompensatoryTaxReport>();
-    traits::<ccb::CbCrossSectionParityPremiumPoint>();
-    serde_traits::<ccb::CbMarketValuationBarometerSpec>();
-    traits::<ccb::CbMarketValuationBarometerReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<ccb::CbEquityIncentiveVestingAntiDilutionAndResetTimingConflictReport>();
+    assert_copy_serde::<Guarantee>();
+    assert_copy_serde::<ccb::CbCreditEnhancementGuaranteeReport>();
+    assert_copy_serde::<Capex>();
+    assert_copy_serde::<ccb::CbCapexProjectRoeDilutionReport>();
+    assert_serde_type::<ccb::CbStepUpCompensatoryTaxSpec>();
+    assert_copy_serde::<ccb::CbStepUpCompensatoryTaxReport>();
+    assert_copy_serde::<ccb::CbCrossSectionParityPremiumPoint>();
+    assert_serde_type::<ccb::CbMarketValuationBarometerSpec>();
+    assert_copy_serde::<ccb::CbMarketValuationBarometerReport>();
     let fields = [20.0, 25.0, 1_000.0, 0.1, 0.0, 5.0, 1_000.0, 1_500.0, 1.0];
     let from_fields = |v: [f64; 9]| Spec {
         current_conversion_price_yuan: v[0],
@@ -54175,19 +51528,19 @@ fn cb_vesting_cent_carryover_kpi_floor_and_credit_capex_context_bridges() {
         } else {
             s.current_conversion_price_yuan
         };
-        close(r.cumulative_share_expansion_rate_k, k);
-        close(r.unrounded_adjusted_conversion_price_yuan, candidate);
-        close(
+        close_2e12(r.cumulative_share_expansion_rate_k, k);
+        close_2e12(r.unrounded_adjusted_conversion_price_yuan, candidate);
+        close_2e12(
             r.raw_conversion_price_reduction_yuan,
             (s.current_conversion_price_yuan - candidate).max(0.0),
         );
         assert_eq!(r.triggers_immediate_one_cent_adjustment, trigger);
-        close(r.effective_post_event_conversion_price_yuan, price);
-        close(
+        close_2e12(r.effective_post_event_conversion_price_yuan, price);
+        close_2e12(
             r.next_carried_forward_shares_million,
             if trigger { 0.0 } else { shares },
         );
-        close(
+        close_2e12(
             r.passive_parity_uplift_per_100_yuan,
             (100.0 * s.current_stock_spot_price_yuan / price
                 - 100.0 * s.current_stock_spot_price_yuan / s.current_conversion_price_yuan)
@@ -54195,7 +51548,7 @@ fn cb_vesting_cent_carryover_kpi_floor_and_credit_capex_context_bridges() {
         );
         let post_shares =
             s.pre_vesting_total_shares_million + s.current_tranche_vested_shares_million;
-        close(
+        close_2e12(
             r.pro_forma_if_converted_eps_yuan,
             s.forecast_annual_net_profit_million_yuan
                 / (post_shares + s.outstanding_cb_par_million_yuan / price),
@@ -54205,7 +51558,7 @@ fn cb_vesting_cent_carryover_kpi_floor_and_credit_capex_context_bridges() {
             - post_shares)
             .max(1e-4);
         let floor = (s.outstanding_cb_par_million_yuan / headroom).clamp(1.0, 5_000.0);
-        close(r.management_kpi_floor_conversion_price_yuan, floor);
+        close_2e12(r.management_kpi_floor_conversion_price_yuan, floor);
         assert_eq!(
             r.is_voluntary_reset_blocked_by_management_kpi,
             floor >= price - 1e-9
@@ -54216,7 +51569,7 @@ fn cb_vesting_cent_carryover_kpi_floor_and_credit_capex_context_bridges() {
     let first = check(&spec);
     assert!(!first.triggers_immediate_one_cent_adjustment);
     assert!(!first.is_voluntary_reset_blocked_by_management_kpi);
-    close(first.next_carried_forward_shares_million, 0.1);
+    close_2e12(first.next_carried_forward_shares_million, 0.1);
     assert_eq!(first.passive_parity_uplift_per_100_yuan, 0.0);
     // The rounded shift, not the raw sub-cent deduction, decides adjustment.
     let next_spec = Spec {
@@ -54227,22 +51580,22 @@ fn cb_vesting_cent_carryover_kpi_floor_and_credit_capex_context_bridges() {
     let next = check(&next_spec);
     assert!(next.raw_conversion_price_reduction_yuan < 0.01);
     assert!(next.triggers_immediate_one_cent_adjustment);
-    close(next.effective_post_event_conversion_price_yuan, 19.99);
-    close(next.next_carried_forward_shares_million, 0.0);
+    close_2e12(next.effective_post_event_conversion_price_yuan, 19.99);
+    close_2e12(next.next_carried_forward_shares_million, 0.0);
     assert!(next.passive_parity_uplift_per_100_yuan > 0.0);
     let large = check(&Spec {
         current_tranche_vested_shares_million: 100.0,
         ..spec
     });
-    close(large.effective_post_event_conversion_price_yuan, 18.64);
+    close_2e12(large.effective_post_event_conversion_price_yuan, 18.64);
     let above_conversion = check(&Spec {
         incentive_grant_or_exercise_price_yuan: 25.0,
         ..next_spec
     });
     assert_eq!(above_conversion.raw_conversion_price_reduction_yuan, 0.0);
     assert!(!above_conversion.triggers_immediate_one_cent_adjustment);
-    close(above_conversion.next_carried_forward_shares_million, 0.4);
-    close(
+    close_2e12(above_conversion.next_carried_forward_shares_million, 0.4);
+    close_2e12(
         check(&Spec {
             current_conversion_price_yuan: 1.01,
             incentive_grant_or_exercise_price_yuan: 0.51,
@@ -54257,8 +51610,8 @@ fn cb_vesting_cent_carryover_kpi_floor_and_credit_capex_context_bridges() {
         ..spec
     });
     assert!(blocked.is_voluntary_reset_blocked_by_management_kpi);
-    close(blocked.management_kpi_floor_conversion_price_yuan, 5_000.0);
-    close(
+    close_2e12(blocked.management_kpi_floor_conversion_price_yuan, 5_000.0);
+    close_2e12(
         check(&Spec {
             management_kpi_min_diluted_eps_yuan: 0.01,
             ..spec
@@ -54319,14 +51672,7 @@ fn cb_vesting_cent_carryover_kpi_floor_and_credit_capex_context_bridges() {
         }
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let mut contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(fixture_spec());
     contract.state.conversion_price = 8.0;
     contract.state.conversion_ratio = 12.5;
     contract.state.outstanding_principal = 1_200.0;
@@ -54348,19 +51694,19 @@ fn cb_vesting_cent_carryover_kpi_floor_and_credit_capex_context_bridges() {
         },
     ] {
         let s = vesting(&c).unwrap();
-        close(s.current_conversion_price_yuan, 8.0);
-        close(s.current_stock_spot_price_yuan, market.spot);
-        close(s.outstanding_cb_par_million_yuan, 1_200.0);
+        close_2e12(s.current_conversion_price_yuan, 8.0);
+        close_2e12(s.current_stock_spot_price_yuan, market.spot);
+        close_2e12(s.outstanding_cb_par_million_yuan, 1_200.0);
         check(&s);
         let b = ccb::evaluate_cb_unified_contract_analytics_bridge(&c).unwrap();
         let g = Guarantee::try_from_context(&c).unwrap();
-        close(g.issue_par_million_cny, 1_200.0);
-        close(g.maturity_years, b.remaining_maturity_years);
-        close(
+        close_2e12(g.issue_par_million_cny, 1_200.0);
+        close_2e12(g.maturity_years, b.remaining_maturity_years);
+        close_2e12(
             g.maturity_redemption_price_100,
             contract.spec.spec.maturity_redemption_pct,
         );
-        close(g.pledged_collateral_market_value_million_cny, 1_440.0);
+        close_2e12(g.pledged_collateral_market_value_million_cny, 1_440.0);
         assert_eq!(
             (
                 g.risk_free_rate,
@@ -54376,11 +51722,11 @@ fn cb_vesting_cent_carryover_kpi_floor_and_credit_capex_context_bridges() {
         let gr = ccb::evaluate_cb_credit_enhancement_and_double_default_recovery(&g).unwrap();
         assert!(gr.bond_floor_uplift_100 > 0.0);
         let capex = Capex::try_from_context(&c).unwrap();
-        close(capex.cb_issue_par_million_cny, 1_200.0);
-        close(capex.initial_conversion_price, 10.0);
-        close(capex.active_conversion_price, 8.0);
-        close(capex.pre_issue_book_equity_million_cny, 2_400.0);
-        close(capex.pre_issue_baseline_net_income_million_cny, 240.0);
+        close_2e12(capex.cb_issue_par_million_cny, 1_200.0);
+        close_2e12(capex.initial_conversion_price, 10.0);
+        close_2e12(capex.active_conversion_price, 8.0);
+        close_2e12(capex.pre_issue_book_equity_million_cny, 2_400.0);
+        close_2e12(capex.pre_issue_baseline_net_income_million_cny, 240.0);
         assert_eq!(
             (
                 capex.pre_issue_shares_million,
@@ -54393,8 +51739,8 @@ fn cb_vesting_cent_carryover_kpi_floor_and_credit_capex_context_bridges() {
             (1_000.0, 0.50, 0.60, 0.12, 0.04, 0.25)
         );
         let cr = ccb::evaluate_cb_capex_project_eps_and_roe_dilution(&capex).unwrap();
-        close(cr.converted_new_shares_million, 75.0);
-        close(cr.full_conversion_reset_extra_shares_million, 30.0);
+        close_2e12(cr.converted_new_shares_million, 75.0);
+        close_2e12(cr.full_conversion_reset_extra_shares_million, 30.0);
         assert_analytics_serde_contract(&gr);
         assert_analytics_serde_contract(&cr);
     }
@@ -54426,7 +51772,7 @@ fn cb_vesting_cent_carryover_kpi_floor_and_credit_capex_context_bridges() {
             ..ctx
         });
         if let Some(expected) = expected {
-            close(s.unwrap().outstanding_cb_par_million_yuan, expected);
+            close_2e12(s.unwrap().outstanding_cb_par_million_yuan, expected);
         } else {
             assert!(s.is_err());
         }
@@ -54512,23 +51858,21 @@ fn cb_margin_directory_cut_unwind_capacity_caps_and_scalar_contracts() {
         CbMarginTradingCollateralDirectoryExclusionAndLeveragedUnwindSpec as Spec,
         evaluate_cb_margin_trading_collateral_directory_exclusion_and_leveraged_unwind as evaluate,
     };
-    fn traits<T: Copy + serde::Serialize + serde::de::DeserializeOwned>() {}
-    traits::<Spec>();
-    traits::<ccb::CbMarginTradingCollateralDirectoryExclusionAndLeveragedUnwindReport>();
-    traits::<ccb::CbCallRedemptionTradingHaltWindowSpec>();
-    traits::<ccb::CbCallRedemptionTradingHaltWindowReport>();
-    traits::<ccb::CbCsdcStandardBondRepoHaircutSpec>();
-    traits::<ccb::CbCsdcStandardBondRepoHaircutReport>();
-    traits::<ccb::CbResetDualAnchorRatchetGameSpec>();
-    traits::<ccb::CbResetDualAnchorRatchetGameReport>();
-    traits::<ccb::CbInsiderShortSwingLockupAndBlockTradeSpec>();
-    traits::<ccb::CbInsiderShortSwingLockupAndBlockTradeReport>();
-    traits::<ccb::CbUnifiedContractBridgeReport>();
-    traits::<ccb::CbExchangeableBondCollateralMaintenanceSpec>();
-    traits::<ccb::CbExchangeableBondCollateralMaintenanceReport>();
-    traits::<ccb::CbNineMeasuresDelistingAndNeeqTransferSpec>();
-    traits::<ccb::CbNineMeasuresDelistingAndNeeqTransferReport>();
-    let close = |a: f64, b: f64| assert!((a - b).abs() <= 2e-12 * b.abs().max(1.0), "{a} != {b}");
+    assert_copy_serde::<Spec>();
+    assert_copy_serde::<ccb::CbMarginTradingCollateralDirectoryExclusionAndLeveragedUnwindReport>();
+    assert_copy_serde::<ccb::CbCallRedemptionTradingHaltWindowSpec>();
+    assert_copy_serde::<ccb::CbCallRedemptionTradingHaltWindowReport>();
+    assert_copy_serde::<ccb::CbCsdcStandardBondRepoHaircutSpec>();
+    assert_copy_serde::<ccb::CbCsdcStandardBondRepoHaircutReport>();
+    assert_copy_serde::<ccb::CbResetDualAnchorRatchetGameSpec>();
+    assert_copy_serde::<ccb::CbResetDualAnchorRatchetGameReport>();
+    assert_copy_serde::<ccb::CbInsiderShortSwingLockupAndBlockTradeSpec>();
+    assert_copy_serde::<ccb::CbInsiderShortSwingLockupAndBlockTradeReport>();
+    assert_copy_serde::<ccb::CbUnifiedContractBridgeReport>();
+    assert_copy_serde::<ccb::CbExchangeableBondCollateralMaintenanceSpec>();
+    assert_copy_serde::<ccb::CbExchangeableBondCollateralMaintenanceReport>();
+    assert_copy_serde::<ccb::CbNineMeasuresDelistingAndNeeqTransferSpec>();
+    assert_copy_serde::<ccb::CbNineMeasuresDelistingAndNeeqTransferReport>();
     let fields = [
         120.0, 300.0, 500.0, 500.0, 0.80, 0.20, 1.30, 0.50, 30.0, 100.0,
     ];
@@ -54560,21 +51904,21 @@ fn cb_margin_directory_cut_unwind_capacity_caps_and_scalar_contracts() {
             .min(s.margin_accounts_cb_holding_mv_million_yuan);
         let adv = flow / s.cb_average_daily_turnover_million_yuan;
         let drop = s.deleveraging_price_impact_coeff_bps * adv.sqrt();
-        close(r.lost_margin_collateral_capacity_million_yuan, loss);
-        close(
+        close_2e12(r.lost_margin_collateral_capacity_million_yuan, loss);
+        close_2e12(
             r.gross_maintenance_guarantee_ratio,
             gross / s.margin_accounts_total_debit_liability_million_yuan,
         );
-        close(r.post_cut_effective_maintenance_ratio, ratio);
+        close_2e12(r.post_cut_effective_maintenance_ratio, ratio);
         assert_eq!(
             r.triggers_margin_call_cure_requirement,
             ratio < s.statutory_maintenance_guarantee_ratio - 1e-12
         );
-        close(r.required_margin_cure_notional_million_yuan, cure);
-        close(r.forced_cb_deleveraging_sell_flow_million_yuan, flow);
-        close(r.forced_sell_flow_to_adv_ratio, adv);
-        close(r.expected_deleveraging_price_drop_bps, drop);
-        close(
+        close_2e12(r.required_margin_cure_notional_million_yuan, cure);
+        close_2e12(r.forced_cb_deleveraging_sell_flow_million_yuan, flow);
+        close_2e12(r.forced_sell_flow_to_adv_ratio, adv);
+        close_2e12(r.expected_deleveraging_price_drop_bps, drop);
+        close_2e12(
             r.post_deleveraging_cb_dirty_price_per_100,
             (s.current_cb_dirty_price_per_100 * (1.0 - drop * 1e-4)).max(50.0),
         );
@@ -54582,12 +51926,12 @@ fn cb_margin_directory_cut_unwind_capacity_caps_and_scalar_contracts() {
     };
     let spec = from_fields(fields);
     let r = check(&spec);
-    close(r.lost_margin_collateral_capacity_million_yuan, 180.0);
-    close(r.gross_maintenance_guarantee_ratio, 1.6);
-    close(r.post_cut_effective_maintenance_ratio, 1.24);
-    close(r.required_margin_cure_notional_million_yuan, 30.0);
-    close(r.forced_cb_deleveraging_sell_flow_million_yuan, 90.0);
-    close(
+    close_2e12(r.lost_margin_collateral_capacity_million_yuan, 180.0);
+    close_2e12(r.gross_maintenance_guarantee_ratio, 1.6);
+    close_2e12(r.post_cut_effective_maintenance_ratio, 1.24);
+    close_2e12(r.required_margin_cure_notional_million_yuan, 30.0);
+    close_2e12(r.forced_cb_deleveraging_sell_flow_million_yuan, 90.0);
+    close_2e12(
         r.expected_deleveraging_price_drop_bps,
         100.0 * 3.0_f64.sqrt(),
     );
@@ -54597,8 +51941,8 @@ fn cb_margin_directory_cut_unwind_capacity_caps_and_scalar_contracts() {
         ..spec
     });
     assert!(!no_cut.triggers_margin_call_cure_requirement);
-    close(no_cut.forced_cb_deleveraging_sell_flow_million_yuan, 0.0);
-    close(no_cut.post_deleveraging_cb_dirty_price_per_100, 120.0);
+    close_2e12(no_cut.forced_cb_deleveraging_sell_flow_million_yuan, 0.0);
+    close_2e12(no_cut.post_deleveraging_cb_dirty_price_per_100, 120.0);
     let exit = check(&Spec {
         post_cut_cb_collateral_conversion_rate: 0.0,
         ..spec
@@ -54616,8 +51960,8 @@ fn cb_margin_directory_cut_unwind_capacity_caps_and_scalar_contracts() {
     });
     assert!(!excess.triggers_margin_call_cure_requirement);
     assert_eq!(excess.required_margin_cure_notional_million_yuan, 0.0);
-    close(excess.forced_cb_deleveraging_sell_flow_million_yuan, 90.0);
-    close(
+    close_2e12(excess.forced_cb_deleveraging_sell_flow_million_yuan, 90.0);
+    close_2e12(
         check(&Spec {
             shortfall_forced_cb_liquidation_fraction: 0.0,
             ..spec
@@ -54625,7 +51969,7 @@ fn cb_margin_directory_cut_unwind_capacity_caps_and_scalar_contracts() {
         .post_deleveraging_cb_dirty_price_per_100,
         120.0,
     );
-    close(
+    close_2e12(
         check(&Spec {
             margin_accounts_total_debit_liability_million_yuan: 100_000.0,
             ..spec
@@ -54633,7 +51977,7 @@ fn cb_margin_directory_cut_unwind_capacity_caps_and_scalar_contracts() {
         .forced_cb_deleveraging_sell_flow_million_yuan,
         300.0,
     );
-    close(
+    close_2e12(
         check(&Spec {
             cb_average_daily_turnover_million_yuan: 1e-5,
             ..spec
@@ -54721,7 +52065,7 @@ fn cb_margin_directory_cut_unwind_capacity_caps_and_scalar_contracts() {
                 r.pulse_conversion_premium_expansion_rate,
                 0.04 * r.spillover_demand_pressure_index.ln_1p()
             );
-            close(
+            close_2e12(
                 r.pulse_conversion_premium_expansion_rate,
                 0.04 * (1.0 + r.spillover_demand_pressure_index).ln(),
             );
@@ -54737,11 +52081,6 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
         CbShareholderPledgeResetRescueSpec as Pledge,
         evaluate_cb_make_whole_fundamental_change_acquisition_conversion_uplift as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
-    };
-    fn scalar<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: T) {}
-    let close = |a: f64, b: f64| {
-        assert!(a.is_finite() && b.is_finite());
-        assert!((a - b).abs() <= 5e-12 * b.abs().max(1.0), "{a} != {b}");
     };
     let fields = [
         110.0, 10.0, 12.0, 10.0, 3.0, 6.0, 2.0, 20.0, 102.0, 0.75, 105.0,
@@ -54761,13 +52100,13 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
     };
     let check = |s: &Spec| {
         let r = evaluate(s).unwrap();
-        scalar(*s);
-        scalar(r);
-        close(
+        assert_copy_serde_val(*s);
+        assert_copy_serde_val(r);
+        close_5e12(
             r.base_conversion_ratio_per_100 * s.base_conversion_price,
             100.0,
         );
-        close(
+        close_5e12(
             r.time_decay_weight,
             s.remaining_years_to_maturity / s.original_maturity_years,
         );
@@ -54779,45 +52118,45 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
             (s.make_whole_cap_stock_price - s.acquisition_offer_stock_price)
                 / (s.make_whole_cap_stock_price - s.base_conversion_price)
         };
-        close(r.moneyness_decay_weight, weight);
+        close_5e12(r.moneyness_decay_weight, weight);
         let raw = s.max_make_whole_additional_shares_per_100 * r.time_decay_weight * weight;
         let cap = 100.0 * s.make_whole_cap_stock_price / s.base_conversion_price;
         let headroom =
             (cap / s.acquisition_offer_stock_price - r.base_conversion_ratio_per_100).max(0.0);
-        close(r.make_whole_additional_shares_per_100, raw.min(headroom));
-        close(
+        close_5e12(r.make_whole_additional_shares_per_100, raw.min(headroom));
+        close_5e12(
             r.effective_adjusted_conversion_ratio_per_100,
             r.base_conversion_ratio_per_100 + r.make_whole_additional_shares_per_100,
         );
-        close(
+        close_5e12(
             r.effective_adjusted_conversion_price * r.effective_adjusted_conversion_ratio_per_100,
             100.0,
         );
-        close(
+        close_5e12(
             r.unadjusted_acquisition_parity_100,
             100.0 * s.acquisition_offer_stock_price / s.base_conversion_price,
         );
-        close(
+        close_5e12(
             r.make_whole_dollar_uplift_100,
             r.make_whole_additional_shares_per_100 * s.acquisition_offer_stock_price,
         );
-        close(
+        close_5e12(
             r.make_whole_uplifted_parity_100,
             r.unadjusted_acquisition_parity_100 + r.make_whole_dollar_uplift_100,
         );
-        close(
+        close_5e12(
             r.optimal_fundamental_change_exit_value_100,
             r.make_whole_uplifted_parity_100
                 .max(s.fundamental_change_put_price_100),
         );
-        close(
+        close_5e12(
             r.probability_weighted_expected_cb_value_100,
             s.standalone_cb_fair_value_100
                 + s.deal_completion_probability
                     * (r.optimal_fundamental_change_exit_value_100
                         - s.standalone_cb_fair_value_100),
         );
-        close(
+        close_5e12(
             r.expected_event_arbitrage_spread_100,
             r.probability_weighted_expected_cb_value_100 - s.cb_market_price_100,
         );
@@ -54825,9 +52164,9 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
     };
     let spec = from_fields(fields);
     let r = check(&spec);
-    close(r.make_whole_additional_shares_per_100, 0.8);
-    close(r.make_whole_uplifted_parity_100, 129.6);
-    close(r.expected_event_arbitrage_spread_100, 13.45);
+    close_5e12(r.make_whole_additional_shares_per_100, 0.8);
+    close_5e12(r.make_whole_uplifted_parity_100, 129.6);
+    close_5e12(r.expected_event_arbitrage_spread_100, 13.45);
     assert_eq!(
         check(&Spec {
             pre_announcement_stock_price: 8.0,
@@ -54853,13 +52192,13 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
             };
             let r = check(&s);
             if !(10.0..20.0).contains(&offer) || additional == 0.0 {
-                close(r.make_whole_dollar_uplift_100, 0.0);
+                close_5e12(r.make_whole_dollar_uplift_100, 0.0);
             } else {
                 assert!(r.make_whole_uplifted_parity_100 <= 200.0 + 1e-12);
             }
         }
     }
-    close(
+    close_5e12(
         check(&Spec {
             max_make_whole_additional_shares_per_100: 1_000.0,
             ..spec
@@ -54867,7 +52206,7 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
         .make_whole_uplifted_parity_100,
         200.0,
     );
-    close(
+    close_5e12(
         check(&Spec {
             acquisition_offer_stock_price: 9.0,
             ..spec
@@ -54875,7 +52214,7 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
         .optimal_fundamental_change_exit_value_100,
         102.0,
     );
-    close(
+    close_5e12(
         check(&Spec {
             deal_completion_probability: 0.0,
             ..spec
@@ -54883,7 +52222,7 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
         .expected_event_arbitrage_spread_100,
         -5.0,
     );
-    close(
+    close_5e12(
         check(&Spec {
             deal_completion_probability: 1.0,
             ..spec
@@ -54892,7 +52231,7 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
         129.6,
     );
     for t in [0.001, 3.0, 6.0, 10.0] {
-        close(
+        close_5e12(
             check(&Spec {
                 remaining_years_to_maturity: t,
                 original_maturity_years: 10.0,
@@ -54902,19 +52241,15 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
             0.16 * t,
         );
     }
-    for i in 0..fields.len() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(
-                    evaluate(&from_fields(v)),
-                    Err(ccb::CcbError::InvalidSpec(_))
-                ),
-                "field {i}"
-            );
-        }
-    }
+    assert_nonfinite_fields(fields, |i, v| {
+        assert!(
+            matches!(
+                evaluate(&from_fields(v)),
+                Err(ccb::CcbError::InvalidSpec(_))
+            ),
+            "field {i}"
+        );
+    });
     for (i, values) in [
         (0, vec![0.0, -1.0]),
         (1, vec![0.0, -1.0]),
@@ -54961,14 +52296,7 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
         ..spec
     });
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let mut contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(fixture_spec());
     contract.state.conversion_price = 8.0;
     contract.state.conversion_ratio = 12.5;
     let market = fixture_market(0.30);
@@ -55006,7 +52334,7 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
         },
     ] {
         let b = bridge(&c).unwrap();
-        close(
+        close_5e12(
             b.effective_dirty_price_per_100,
             if c.market_dirty_price_per_100.is_some() {
                 115.0
@@ -55048,8 +52376,8 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
             }
         );
         assert!(a.onshore_cb_clean_price_100_cny < s.cb_market_price_100);
-        scalar(a);
-        scalar(ccb::evaluate_cb_ah_cross_market_relative_value(&a).unwrap());
+        assert_copy_serde_val(a);
+        assert_copy_serde_val(ccb::evaluate_cb_ah_cross_market_relative_value(&a).unwrap());
         let p = pledge(&c).unwrap();
         assert_eq!(
             p,
@@ -55068,13 +52396,13 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
         let pr = ccb::evaluate_cb_shareholder_pledge_margin_and_reset_rescue(&p).unwrap();
         assert!(pr.is_below_warning_line && pr.is_below_liquidation_line);
         assert!(pr.board_reset_rescue_incentive_score > 0.0);
-        scalar(p);
-        scalar(pr);
+        assert_copy_serde_val(p);
+        assert_copy_serde_val(pr);
     }
     let inactive =
         Pledge::try_from_context(&ctx, 200.0, 100.0, 800.0, 1.6, 1.3, 1_200.0, 400.0, false)
             .unwrap();
-    close(
+    close_5e12(
         ccb::evaluate_cb_shareholder_pledge_margin_and_reset_rescue(&inactive)
             .unwrap()
             .board_reset_rescue_incentive_score,
@@ -55088,8 +52416,8 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
             ..ctx
         })
         .unwrap();
-        close(s.remaining_years_to_maturity, expected);
-        close(s.original_maturity_years, expected);
+        close_5e12(s.remaining_years_to_maturity, expected);
+        close_5e12(s.original_maturity_years, expected);
     }
     let reject_context = |c: &CbAnalyticsContext<'_>| {
         assert!(uplift(c).is_err());
@@ -55212,16 +52540,16 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
             .sum::<f64>()
             * dt
             / 3.0;
-        close(
+        close_5e12(
             r.retained_debt_present_value_yuan,
             450.0 * (0.05 * annuity + (-y * 5.0).exp()),
         );
-        close(
+        close_5e12(
             r.total_economic_recovery_value_yuan,
             370.0 + r.retained_debt_present_value_yuan,
         );
         if y <= 1e-20 {
-            close(r.retained_debt_present_value_yuan, 562.5);
+            close_5e12(r.retained_debt_present_value_yuan, 562.5);
         }
     }
 }
@@ -55231,11 +52559,6 @@ fn cb_bilateral_quote_inventory_presence_pnl_and_stable_protection_and_turnover(
     use ccb::{
         CbSecuritiesFirmMarketMakerBilateralQuoteInventoryAndSpreadObligationSpec as Spec,
         evaluate_cb_securities_firm_market_maker_bilateral_quote_inventory_and_spread_obligation as evaluate,
-    };
-    fn scalar<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: T) {}
-    let close = |a: f64, b: f64| {
-        assert!(a.is_finite() && b.is_finite());
-        assert!((a - b).abs() <= 5e-12 * b.abs().max(1.0), "{a} != {b}");
     };
     let fields = [
         100.0, 0.5, 0.02, 50.0, 100.0, 2.0, 2.0, 1.0, 0.8, 0.9, 10.0, 0.2, 1.5, 2.0,
@@ -55258,39 +52581,39 @@ fn cb_bilateral_quote_inventory_presence_pnl_and_stable_protection_and_turnover(
     };
     let check = |s: &Spec| {
         let r = evaluate(s).unwrap();
-        scalar(*s);
-        scalar(r);
+        assert_copy_serde_val(*s);
+        assert_copy_serde_val(r);
         let daily_move =
             s.cb_mid_price_100 * s.cb_effective_delta * s.underlying_stock_daily_volatility;
-        close(r.daily_cb_price_variance_100, daily_move * daily_move);
-        close(
+        close_5e12(r.daily_cb_price_variance_100, daily_move * daily_move);
+        close_5e12(
             r.normalized_inventory_utilization_ratio,
             s.current_inventory_lots / s.max_inventory_limit_lots,
         );
-        close(
+        close_5e12(
             r.inventory_reservation_price_skew_100,
             -s.inventory_risk_aversion_gamma
                 * r.daily_cb_price_variance_100
                 * r.normalized_inventory_utilization_ratio,
         );
-        close(
+        close_5e12(
             r.reservation_mid_price_100,
             s.cb_mid_price_100 + r.inventory_reservation_price_skew_100,
         );
-        close(
+        close_5e12(
             r.effective_quoted_spread_100,
             s.unconstrained_optimal_spread_100
                 .min(s.exchange_max_allowed_spread_cap_100),
         );
-        close(
+        close_5e12(
             r.spread_cap_binding_compression_100,
             s.unconstrained_optimal_spread_100 - r.effective_quoted_spread_100,
         );
-        close(
+        close_5e12(
             (r.quoted_bid_price_100 + r.quoted_ask_price_100) / 2.0,
             r.reservation_mid_price_100,
         );
-        close(
+        close_5e12(
             r.quoted_ask_price_100 - r.quoted_bid_price_100,
             r.effective_quoted_spread_100,
         );
@@ -55299,14 +52622,14 @@ fn cb_bilateral_quote_inventory_presence_pnl_and_stable_protection_and_turnover(
             s.actual_presence_time_ratio >= s.required_min_presence_time_ratio
         );
         let turnover_per_100 = 10.0 * s.daily_matched_turnover_million_cny / s.cb_mid_price_100;
-        close(
+        close_5e12(
             r.gross_spread_capture_thousand_cny,
             turnover_per_100
                 * 50.0
                 * r.effective_quoted_spread_100
                 * (1.0 - s.toxic_informed_flow_share),
         );
-        close(
+        close_5e12(
             r.toxic_flow_adverse_selection_cost_thousand_cny,
             turnover_per_100
                 * 100.0
@@ -55319,8 +52642,8 @@ fn cb_bilateral_quote_inventory_presence_pnl_and_stable_protection_and_turnover(
         } else {
             0.0
         };
-        close(r.earned_exchange_fee_rebate_thousand_cny, rebate);
-        close(
+        close_5e12(r.earned_exchange_fee_rebate_thousand_cny, rebate);
+        close_5e12(
             r.net_daily_market_making_pnl_thousand_cny,
             r.gross_spread_capture_thousand_cny - r.toxic_flow_adverse_selection_cost_thousand_cny
                 + rebate,
@@ -55329,22 +52652,22 @@ fn cb_bilateral_quote_inventory_presence_pnl_and_stable_protection_and_turnover(
     };
     let spec = from_fields(fields);
     let r = check(&spec);
-    close(r.daily_cb_price_variance_100, 1.0);
-    close(r.inventory_reservation_price_skew_100, -1.0);
-    close(r.quoted_bid_price_100, 98.5);
-    close(r.quoted_ask_price_100, 99.5);
-    close(r.gross_spread_capture_thousand_cny, 40.0);
-    close(r.toxic_flow_adverse_selection_cost_thousand_cny, 20.0);
-    close(r.earned_exchange_fee_rebate_thousand_cny, 2.0);
-    close(r.net_daily_market_making_pnl_thousand_cny, 22.0);
+    close_5e12(r.daily_cb_price_variance_100, 1.0);
+    close_5e12(r.inventory_reservation_price_skew_100, -1.0);
+    close_5e12(r.quoted_bid_price_100, 98.5);
+    close_5e12(r.quoted_ask_price_100, 99.5);
+    close_5e12(r.gross_spread_capture_thousand_cny, 40.0);
+    close_5e12(r.toxic_flow_adverse_selection_cost_thousand_cny, 20.0);
+    close_5e12(r.earned_exchange_fee_rebate_thousand_cny, 2.0);
+    close_5e12(r.net_daily_market_making_pnl_thousand_cny, 22.0);
     for inventory in [-100.0, -50.0, 0.0, 50.0, 100.0] {
         let q = check(&Spec {
             current_inventory_lots: inventory,
             ..spec
         });
-        close(q.inventory_reservation_price_skew_100, -0.02 * inventory);
+        close_5e12(q.inventory_reservation_price_skew_100, -0.02 * inventory);
     }
-    close(
+    close_5e12(
         check(&Spec {
             cb_effective_delta: 0.0,
             ..spec
@@ -55352,7 +52675,7 @@ fn cb_bilateral_quote_inventory_presence_pnl_and_stable_protection_and_turnover(
         .inventory_reservation_price_skew_100,
         0.0,
     );
-    close(
+    close_5e12(
         check(&Spec {
             cb_effective_delta: 1.0,
             ..spec
@@ -55365,7 +52688,7 @@ fn cb_bilateral_quote_inventory_presence_pnl_and_stable_protection_and_turnover(
             exchange_max_allowed_spread_cap_100: cap,
             ..spec
         });
-        close(q.effective_quoted_spread_100, cap.min(2.0));
+        close_5e12(q.effective_quoted_spread_100, cap.min(2.0));
     }
     for (presence, eligible) in [
         (0.0, false),
@@ -55378,7 +52701,7 @@ fn cb_bilateral_quote_inventory_presence_pnl_and_stable_protection_and_turnover(
             ..spec
         });
         assert_eq!(q.meets_exchange_presence_obligation, eligible);
-        close(
+        close_5e12(
             q.earned_exchange_fee_rebate_thousand_cny,
             if eligible { 2.0 } else { 0.0 },
         );
@@ -55396,7 +52719,7 @@ fn cb_bilateral_quote_inventory_presence_pnl_and_stable_protection_and_turnover(
                 ..spec
             });
             if loss <= 0.5 || toxic == 0.0 {
-                close(q.toxic_flow_adverse_selection_cost_thousand_cny, 0.0);
+                close_5e12(q.toxic_flow_adverse_selection_cost_thousand_cny, 0.0);
             }
         }
     }
@@ -55408,7 +52731,7 @@ fn cb_bilateral_quote_inventory_presence_pnl_and_stable_protection_and_turnover(
         .net_daily_market_making_pnl_thousand_cny
             < 0.0
     );
-    close(
+    close_5e12(
         check(&Spec {
             daily_matched_turnover_million_cny: 0.0,
             ..spec
@@ -55416,7 +52739,7 @@ fn cb_bilateral_quote_inventory_presence_pnl_and_stable_protection_and_turnover(
         .net_daily_market_making_pnl_thousand_cny,
         0.0,
     );
-    close(
+    close_5e12(
         check(&Spec {
             exchange_fee_rebate_bps: 0.0,
             ..spec
@@ -55433,19 +52756,15 @@ fn cb_bilateral_quote_inventory_presence_pnl_and_stable_protection_and_turnover(
         .quoted_ask_price_100
             < 0.0
     );
-    for i in 0..fields.len() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(
-                    evaluate(&from_fields(v)),
-                    Err(ccb::CcbError::InvalidSpec(_))
-                ),
-                "field {i}"
-            );
-        }
-    }
+    assert_nonfinite_fields(fields, |i, v| {
+        assert!(
+            matches!(
+                evaluate(&from_fields(v)),
+                Err(ccb::CcbError::InvalidSpec(_))
+            ),
+            "field {i}"
+        );
+    });
     for (i, values) in [
         (0, vec![0.0, -1.0]),
         (1, vec![-f64::MIN_POSITIVE, 1.0_f64.next_up()]),
@@ -55525,7 +52844,7 @@ fn cb_bilateral_quote_inventory_presence_pnl_and_stable_protection_and_turnover(
     ] {
         let r = ccb::evaluate_cb_multi_cycle_non_call_recount_and_chaining(&s).unwrap();
         let t = r.effective_protected_life_years;
-        close(
+        close_5e12(
             r.preserved_option_time_value_per_100,
             s.annualized_time_value_theta_per_100 * 2.0 * (-t / 2.0).exp() * (t / 2.0).sinh(),
         );
@@ -55551,15 +52870,15 @@ fn cb_bilateral_quote_inventory_presence_pnl_and_stable_protection_and_turnover(
         // log(1+x) = 2 atanh(x/(2+x)), including velocities lost by 1+x rounding.
         let premium = 24.0 * (v / (2.0 + v)).atanh();
         let main_premium = 24.0 * (main_v / (2.0 + main_v)).atanh();
-        close(r.expected_daily_turnover_velocity / v, 1.0);
-        close(r.speculative_microstructure_premium_per_100 / premium, 1.0);
-        close(
+        close_5e12(r.expected_daily_turnover_velocity / v, 1.0);
+        close_5e12(r.speculative_microstructure_premium_per_100 / premium, 1.0);
+        close_5e12(
             r.star_board_vs_main_board_valuation_discount_per_100 / (main_premium - premium),
             1.0,
         );
         assert!(r.speculative_microstructure_premium_per_100 > 0.0);
         assert!(r.star_board_vs_main_board_valuation_discount_per_100 > 0.0);
-        close(
+        close_5e12(
             r.suitability_adjusted_equilibrium_price_per_100,
             100.0 + premium,
         );
@@ -55573,11 +52892,6 @@ fn cb_floating_lpr_coupon_settlement_and_validated_liquidity_unlock_bridges() {
         CbPreConversionUnlockArbitrageSpec as Unlock, CbPutRedemptionDefenseLiquiditySpec as Put,
         evaluate_cb_floating_lpr_linked_coupon_reset_and_ex_coupon_dirty_settlement as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
-    };
-    fn scalar<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: T) {}
-    let close = |a: f64, b: f64| {
-        assert!(a.is_finite() && b.is_finite());
-        assert!((a - b).abs() <= 5e-12 * b.abs().max(1.0), "{a} != {b}");
     };
     let fields = [
         110.0, 0.03, 0.01, 0.005, 0.02, 0.06, 182.5, 0.20, 105.0, 0.20,
@@ -55596,43 +52910,43 @@ fn cb_floating_lpr_coupon_settlement_and_validated_liquidity_unlock_bridges() {
     };
     let check = |s: &Spec| {
         let r = evaluate(s).unwrap();
-        scalar(*s);
-        scalar(r);
+        assert_copy_serde_val(*s);
+        assert_copy_serde_val(r);
         let raw = s.benchmark_lpr_rate
             + s.contractual_credit_spread_rate
             + s.step_up_seniority_addon_rate;
         let coupon = 100.0 * raw.max(s.coupon_floor_rate).min(s.coupon_cap_rate);
-        close(r.uncapped_reset_coupon_rate, raw);
-        close(r.effective_reset_coupon_100, coupon);
-        close(
+        close_5e12(r.uncapped_reset_coupon_rate, raw);
+        close_5e12(r.effective_reset_coupon_100, coupon);
+        close_5e12(
             r.accrued_interest_100,
             coupon * s.accrued_days_since_last_coupon / 365.0,
         );
-        close(
+        close_5e12(
             r.pre_ex_clean_price_100 + r.accrued_interest_100,
             s.pre_ex_cb_dirty_price_100,
         );
-        close(
+        close_5e12(
             r.theoretical_ex_coupon_dirty_price_100,
             s.pre_ex_cb_dirty_price_100 - coupon,
         );
-        close(
+        close_5e12(
             r.after_tax_net_coupon_cash_100,
             coupon * (1.0 - s.withholding_tax_rate_on_coupon),
         );
-        close(
+        close_5e12(
             r.coupon_withholding_tax_drag_100,
             coupon * s.withholding_tax_rate_on_coupon,
         );
-        close(
+        close_5e12(
             r.after_tax_net_coupon_cash_100 + r.coupon_withholding_tax_drag_100,
             coupon,
         );
-        close(
+        close_5e12(
             r.taxable_holder_ex_coupon_breakeven_price_100 + r.after_tax_net_coupon_cash_100,
             s.pre_ex_cb_dirty_price_100,
         );
-        close(
+        close_5e12(
             r.tax_induced_sell_before_buy_after_edge_100,
             r.coupon_withholding_tax_drag_100 - s.round_trip_tax_arbitrage_cost_100,
         );
@@ -55646,12 +52960,12 @@ fn cb_floating_lpr_coupon_settlement_and_validated_liquidity_unlock_bridges() {
     };
     let spec = from_fields(fields);
     let r = check(&spec);
-    close(r.effective_reset_coupon_100, 4.5);
-    close(r.pre_ex_clean_price_100, 107.75);
-    close(r.theoretical_ex_coupon_dirty_price_100, 105.5);
-    close(r.after_tax_net_coupon_cash_100, 3.6);
-    close(r.taxable_holder_ex_coupon_breakeven_price_100, 106.4);
-    close(r.tax_induced_sell_before_buy_after_edge_100, 0.7);
+    close_5e12(r.effective_reset_coupon_100, 4.5);
+    close_5e12(r.pre_ex_clean_price_100, 107.75);
+    close_5e12(r.theoretical_ex_coupon_dirty_price_100, 105.5);
+    close_5e12(r.after_tax_net_coupon_cash_100, 3.6);
+    close_5e12(r.taxable_holder_ex_coupon_breakeven_price_100, 106.4);
+    close_5e12(r.tax_induced_sell_before_buy_after_edge_100, 0.7);
     assert!(r.should_convert_or_sell_before_record_date);
     let boundary = Spec {
         pre_ex_conversion_parity_100: r.theoretical_ex_coupon_dirty_price_100
@@ -55717,7 +53031,7 @@ fn cb_floating_lpr_coupon_settlement_and_validated_liquidity_unlock_bridges() {
             0.0,
         ),
     ] {
-        close(check(&s).effective_reset_coupon_100, coupon);
+        close_5e12(check(&s).effective_reset_coupon_100, coupon);
     }
     for days in [0.0, 365.0] {
         for tax in [0.0, 0.50] {
@@ -55772,14 +53086,7 @@ fn cb_floating_lpr_coupon_settlement_and_validated_liquidity_unlock_bridges() {
         }
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let mut contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(fixture_spec());
     contract.state.conversion_price = 8.0;
     contract.state.conversion_ratio = 12.5;
     let market = fixture_market(0.31);
@@ -55825,8 +53132,8 @@ fn cb_floating_lpr_coupon_settlement_and_validated_liquidity_unlock_bridges() {
         ),
     ] {
         let b = bridge(&c).unwrap();
-        close(b.effective_dirty_price_per_100, dirty);
-        close(b.parity_per_100, 125.0);
+        close_5e12(b.effective_dirty_price_per_100, dirty);
+        close_5e12(b.parity_per_100, 125.0);
         assert!(b.effective_clean_price_per_100 < dirty);
         let s = coupon(&c).unwrap();
         assert_eq!(
@@ -55853,9 +53160,9 @@ fn cb_floating_lpr_coupon_settlement_and_validated_liquidity_unlock_bridges() {
                 put_exercise_price_sensitivity: 0.1
             }
         );
-        scalar(p);
+        assert_copy_serde_val(p);
         let pr = ccb::evaluate_cb_put_redemption_defense_and_liquidity_stress(&p).unwrap();
-        scalar(pr);
+        assert_copy_serde_val(pr);
         assert!(!pr.is_put_parity_breached);
         let u = unlock(&c).unwrap();
         assert_eq!(
@@ -55873,11 +53180,11 @@ fn cb_floating_lpr_coupon_settlement_and_validated_liquidity_unlock_bridges() {
                 round_trip_execution_cost_100: 0.5
             }
         );
-        scalar(u);
+        assert_copy_serde_val(u);
         let ur = ccb::evaluate_cb_pre_conversion_unlock_negative_premium_arbitrage(&u).unwrap();
-        scalar(ur);
-        close(ur.holding_horizon_years, 21.0 / 252.0);
-        close(ur.current_conversion_parity_100, b.parity_per_100);
+        assert_copy_serde_val(ur);
+        close_5e12(ur.holding_horizon_years, 21.0 / 252.0);
+        close_5e12(ur.current_conversion_parity_100, b.parity_per_100);
     }
     let mut low_market = market.clone();
     low_market.spot = 5.0;
@@ -55994,12 +53301,6 @@ fn cb_trust_tranche_waterfall_coverage_diversion_and_serializable_rebalance() {
         CbSpecialPurposeTrustCboSeniorJuniorTrancheWaterfallAndDefaultTriggerSpec as Spec,
         evaluate_cb_special_purpose_trust_cbo_senior_junior_tranche_waterfall_and_default_trigger as evaluate,
     };
-    fn scalar<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: T) {}
-    fn serializable<T: serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
-    let close = |a: f64, b: f64| {
-        assert!(a.is_finite() && b.is_finite());
-        assert!((a - b).abs() <= 5e-12 * b.abs().max(1.0), "{a} != {b}");
-    };
     let fields = [
         1_000.0, 110.0, 0.06, 700.0, 300.0, 0.04, 0.005, 1.3, 1.2, 0.05,
     ];
@@ -56017,30 +53318,30 @@ fn cb_trust_tranche_waterfall_coverage_diversion_and_serializable_rebalance() {
     };
     let check = |s: &Spec| {
         let r = evaluate(s).unwrap();
-        scalar(*s);
-        scalar(r);
+        assert_copy_serde_val(*s);
+        assert_copy_serde_val(r);
         let nav = s.cb_portfolio_par_million_cny * s.cb_portfolio_market_price_100 / 100.0;
         let carry = s.cb_portfolio_par_million_cny * s.portfolio_weighted_coupon_and_carry_rate;
         let hurdle = s.senior_tranche_principal_million_cny * s.senior_tranche_promised_coupon_rate
             + nav * s.trust_management_and_custody_fee_rate;
-        close(r.portfolio_market_nav_million_cny, nav);
-        close(
+        close_5e12(r.portfolio_market_nav_million_cny, nav);
+        close_5e12(
             r.current_overcollateralization_ratio,
             nav / s.senior_tranche_principal_million_cny,
         );
-        close(
+        close_5e12(
             r.annual_gross_portfolio_income_million_cny,
             carry + nav * s.expected_annual_portfolio_price_return.max(0.0),
         );
-        close(r.senior_interest_and_trust_fee_hurdle_million_cny, hurdle);
-        close(
+        close_5e12(r.senior_interest_and_trust_fee_hurdle_million_cny, hurdle);
+        close_5e12(
             r.current_interest_coverage_ratio,
             r.annual_gross_portfolio_income_million_cny / hurdle,
         );
         let oc = r.current_overcollateralization_ratio < s.min_overcollateralization_trigger_ratio;
         let ic = r.current_interest_coverage_ratio < s.min_interest_coverage_trigger_ratio;
         assert_eq!(r.oc_or_ic_diversion_triggered, oc || ic);
-        close(
+        close_5e12(
             r.senior_principal_diversion_paydown_million_cny,
             if oc {
                 s.senior_tranche_principal_million_cny
@@ -56049,16 +53350,16 @@ fn cb_trust_tranche_waterfall_coverage_diversion_and_serializable_rebalance() {
                 0.0
             },
         );
-        close(
+        close_5e12(
             r.junior_tranche_current_nav_million_cny,
             (nav - s.senior_tranche_principal_million_cny).max(0.0),
         );
-        close(
+        close_5e12(
             r.effective_leverage_ratio,
             s.senior_tranche_principal_million_cny
                 / r.junior_tranche_current_nav_million_cny.max(1e-6),
         );
-        close(
+        close_5e12(
             r.junior_tranche_expected_roe,
             (nav * s.expected_annual_portfolio_price_return + carry - hurdle)
                 / s.junior_tranche_initial_principal_million_cny,
@@ -56067,19 +53368,19 @@ fn cb_trust_tranche_waterfall_coverage_diversion_and_serializable_rebalance() {
     };
     let spec = from_fields(fields);
     let r = check(&spec);
-    close(r.portfolio_market_nav_million_cny, 1_100.0);
-    close(r.annual_gross_portfolio_income_million_cny, 115.0);
-    close(r.senior_interest_and_trust_fee_hurdle_million_cny, 33.5);
-    close(r.junior_tranche_current_nav_million_cny, 400.0);
-    close(r.effective_leverage_ratio, 1.75);
-    close(r.junior_tranche_expected_roe, 81.5 / 300.0);
+    close_5e12(r.portfolio_market_nav_million_cny, 1_100.0);
+    close_5e12(r.annual_gross_portfolio_income_million_cny, 115.0);
+    close_5e12(r.senior_interest_and_trust_fee_hurdle_million_cny, 33.5);
+    close_5e12(r.junior_tranche_current_nav_million_cny, 400.0);
+    close_5e12(r.effective_leverage_ratio, 1.75);
+    close_5e12(r.junior_tranche_expected_roe, 81.5 / 300.0);
     assert!(!r.oc_or_ic_diversion_triggered);
     let oc_only = check(&Spec {
         min_overcollateralization_trigger_ratio: 2.0,
         ..spec
     });
     assert!(oc_only.oc_or_ic_diversion_triggered);
-    close(
+    close_5e12(
         oc_only.senior_principal_diversion_paydown_million_cny,
         150.0,
     );
@@ -56089,9 +53390,9 @@ fn cb_trust_tranche_waterfall_coverage_diversion_and_serializable_rebalance() {
         ..spec
     });
     assert!(ic_only.oc_or_ic_diversion_triggered);
-    close(ic_only.senior_principal_diversion_paydown_million_cny, 0.0);
-    close(ic_only.annual_gross_portfolio_income_million_cny, 10.0);
-    close(ic_only.junior_tranche_expected_roe, -243.5 / 300.0);
+    close_5e12(ic_only.senior_principal_diversion_paydown_million_cny, 0.0);
+    close_5e12(ic_only.annual_gross_portfolio_income_million_cny, 10.0);
+    close_5e12(ic_only.junior_tranche_expected_roe, -243.5 / 300.0);
     let distressed = check(&Spec {
         cb_portfolio_market_price_100: 60.0,
         portfolio_weighted_coupon_and_carry_rate: 0.0,
@@ -56099,9 +53400,9 @@ fn cb_trust_tranche_waterfall_coverage_diversion_and_serializable_rebalance() {
         ..spec
     });
     assert!(distressed.oc_or_ic_diversion_triggered);
-    close(distressed.junior_tranche_current_nav_million_cny, 0.0);
-    close(distressed.effective_leverage_ratio, 700_000_000.0);
-    close(distressed.annual_gross_portfolio_income_million_cny, 0.0);
+    close_5e12(distressed.junior_tranche_current_nav_million_cny, 0.0);
+    close_5e12(distressed.effective_leverage_ratio, 700_000_000.0);
+    close_5e12(distressed.annual_gross_portfolio_income_million_cny, 0.0);
     // Exact coverage equality does not divert either tranche.
     let boundary = Spec {
         cb_portfolio_market_price_100: 100.0,
@@ -56114,8 +53415,8 @@ fn cb_trust_tranche_waterfall_coverage_diversion_and_serializable_rebalance() {
         ..spec
     };
     let exact = check(&boundary);
-    close(exact.current_overcollateralization_ratio, 2.0);
-    close(exact.current_interest_coverage_ratio, 1.0);
+    close_5e12(exact.current_overcollateralization_ratio, 2.0);
+    close_5e12(exact.current_interest_coverage_ratio, 1.0);
     assert!(!exact.oc_or_ic_diversion_triggered);
     assert!(
         check(&Spec {
@@ -56129,7 +53430,7 @@ fn cb_trust_tranche_waterfall_coverage_diversion_and_serializable_rebalance() {
         ..boundary
     });
     assert!(ic_edge.oc_or_ic_diversion_triggered);
-    close(ic_edge.senior_principal_diversion_paydown_million_cny, 0.0);
+    close_5e12(ic_edge.senior_principal_diversion_paydown_million_cny, 0.0);
     check(&Spec {
         portfolio_weighted_coupon_and_carry_rate: 0.30_f64.next_down(),
         senior_tranche_promised_coupon_rate: 0.20_f64.next_down(),
@@ -56210,7 +53511,7 @@ fn cb_trust_tranche_waterfall_coverage_diversion_and_serializable_rebalance() {
         period_return: 0.05,
         annualized_volatility: 0.2,
     };
-    scalar(row);
+    assert_copy_serde_val(row);
     let harvest = ccb::CbPortfolioRebalanceHarvestSpec {
         constituents: vec![
             row,
@@ -56224,8 +53525,8 @@ fn cb_trust_tranche_waterfall_coverage_diversion_and_serializable_rebalance() {
         rebalance_horizon_years: 1.0,
         one_way_transaction_cost_bps: 5.0,
     };
-    serializable(&harvest);
-    scalar(
+    assert_analytics_serde_contract(&harvest);
+    assert_copy_serde_val(
         ccb::evaluate_cb_equal_vs_cap_weight_rebalance_and_volatility_harvest(&harvest).unwrap(),
     );
 }
@@ -56238,12 +53539,6 @@ fn cb_offshore_fixed_fx_sblc_parity_and_validated_ownership_bridges() {
         CbForcedCallDormantForfeitureSpec as Forced, CbResetShareholderWealthTransferSpec as Reset,
         evaluate_cb_cross_currency_offshore_usd_cnh_convertible_fixed_fx_parity_and_sblc as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
-    };
-    fn scalar<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: T) {}
-    fn serializable<T: serde::Serialize + serde::de::DeserializeOwned>(_: &T) {}
-    let close = |a: f64, b: f64| {
-        assert!(a.is_finite() && b.is_finite());
-        assert!((a - b).abs() <= 5e-12 * b.abs().max(1.0), "{a} != {b}");
     };
     let fields = [110.0, 12.0, 10.0, 6.8, 7.2, 3.0, 75.0, 95.0, 0.02, 0.015];
     let from_fields = |v: [f64; 10]| Spec {
@@ -56260,8 +53555,8 @@ fn cb_offshore_fixed_fx_sblc_parity_and_validated_ownership_bridges() {
     };
     let check = |s: &Spec| {
         let r = evaluate(s).unwrap();
-        scalar(*s);
-        scalar(r);
+        assert_copy_serde_val(*s);
+        assert_copy_serde_val(r);
         let shares = 100.0 * s.contractual_fixed_fx_local_per_usd / s.conversion_price_local_ccy;
         let unadjusted = 100.0 * s.underlying_share_spot_local_ccy / s.conversion_price_local_ccy;
         let parity = shares * s.underlying_share_spot_local_ccy / s.current_spot_fx_local_per_usd;
@@ -56270,18 +53565,18 @@ fn cb_offshore_fixed_fx_sblc_parity_and_validated_ownership_bridges() {
             / (s.sblc_bank_default_probability_annual * s.remaining_years).exp();
         let floor = s.standalone_unenhanced_bond_floor_100_usd + uplift;
         let hedged = parity / (s.fx_forward_hedge_cost_annual_rate * s.remaining_years).exp();
-        close(r.fixed_fx_conversion_ratio_per_100_usd, shares);
-        close(r.unadjusted_fixed_fx_parity_100_usd, unadjusted);
-        close(r.spot_fx_mark_to_market_parity_100_usd, parity);
-        close(r.fixed_vs_spot_fx_quanto_basis_100_usd, parity - unadjusted);
-        close(r.survival_weighted_sblc_bond_floor_100_usd, floor);
-        close(r.sblc_credit_enhancement_uplift_100_usd, uplift);
-        close(r.fx_hedged_effective_conversion_parity_100_usd, hedged);
-        close(
+        close_5e12(r.fixed_fx_conversion_ratio_per_100_usd, shares);
+        close_5e12(r.unadjusted_fixed_fx_parity_100_usd, unadjusted);
+        close_5e12(r.spot_fx_mark_to_market_parity_100_usd, parity);
+        close_5e12(r.fixed_vs_spot_fx_quanto_basis_100_usd, parity - unadjusted);
+        close_5e12(r.survival_weighted_sblc_bond_floor_100_usd, floor);
+        close_5e12(r.sblc_credit_enhancement_uplift_100_usd, uplift);
+        close_5e12(r.fx_hedged_effective_conversion_parity_100_usd, hedged);
+        close_5e12(
             r.cross_currency_conversion_premium_rate,
             s.offshore_cb_price_100_usd / parity - 1.0,
         );
-        close(
+        close_5e12(
             r.net_offshore_parity_arbitrage_edge_100_usd,
             hedged.max(floor) - s.offshore_cb_price_100_usd,
         );
@@ -56306,7 +53601,7 @@ fn cb_offshore_fixed_fx_sblc_parity_and_validated_ownership_bridges() {
             current_spot_fx_local_per_usd: fx,
             ..spec
         });
-        close(
+        close_5e12(
             r.fixed_vs_spot_fx_quanto_basis_100_usd,
             120.0 * (6.8 / fx - 1.0),
         );
@@ -56344,7 +53639,7 @@ fn cb_offshore_fixed_fx_sblc_parity_and_validated_ownership_bridges() {
         underlying_share_spot_local_ccy: 1.0,
         ..spec
     });
-    close(
+    close_5e12(
         floor_bound.net_offshore_parity_arbitrage_edge_100_usd,
         floor_bound.survival_weighted_sblc_bond_floor_100_usd - 110.0,
     );
@@ -56413,14 +53708,7 @@ fn cb_offshore_fixed_fx_sblc_parity_and_validated_ownership_bridges() {
         assert!(matches!(evaluate(&s), Err(ccb::CcbError::InvalidSpec(_))));
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let mut contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(fixture_spec());
     contract.state.conversion_price = 8.0;
     contract.state.conversion_ratio = 12.5;
     let market = fixture_market(0.31);
@@ -56494,13 +53782,13 @@ fn cb_offshore_fixed_fx_sblc_parity_and_validated_ownership_bridges() {
                 controlling_shareholder_cb_holding_ratio: 0.1
             }
         );
-        scalar(r);
+        assert_copy_serde_val(r);
         let rr = ccb::evaluate_cb_reset_shareholder_dilution_and_wealth_transfer(&r).unwrap();
-        scalar(rr);
-        close(rr.shares_from_conversion_before_reset_million, 100.0);
-        close(rr.shares_from_conversion_after_reset_million, 800.0 / 6.0);
-        close(rr.cb_holder_aggregate_wealth_gain_million_cny, 80.0);
-        close(
+        assert_copy_serde_val(rr);
+        close_5e12(rr.shares_from_conversion_before_reset_million, 100.0);
+        close_5e12(rr.shares_from_conversion_after_reset_million, 800.0 / 6.0);
+        close_5e12(rr.cb_holder_aggregate_wealth_gain_million_cny, 80.0);
+        close_5e12(
             rr.controlling_shareholder_net_wealth_change_million_cny,
             -24.0,
         );
@@ -56516,17 +53804,17 @@ fn cb_offshore_fixed_fx_sblc_parity_and_validated_ownership_bridges() {
                 existing_common_shares_before_call_million: 1_000.0
             }
         );
-        scalar(f);
+        assert_copy_serde_val(f);
         let fr =
             ccb::evaluate_cb_forced_call_dormant_forfeiture_and_anti_dilution_gain(&f).unwrap();
-        scalar(fr);
-        close(fr.conversion_parity_100, 125.0);
-        close(fr.per_100_forfeited_value_on_forced_call, 23.0);
-        close(
+        assert_copy_serde_val(fr);
+        close_5e12(fr.conversion_parity_100, 125.0);
+        close_5e12(fr.per_100_forfeited_value_on_forced_call, 23.0);
+        close_5e12(
             fr.aggregate_dormant_holder_forfeited_wealth_million_cny,
             18.4,
         );
-        close(fr.avoided_new_share_issuance_million, 10.0);
+        close_5e12(fr.avoided_new_share_issuance_million, 10.0);
     }
     for (tenor, clamped) in [
         (0.0, 0.05),
@@ -56538,7 +53826,7 @@ fn cb_offshore_fixed_fx_sblc_parity_and_validated_ownership_bridges() {
     ] {
         let mut c = contract.clone();
         *c.event_grid.times.last_mut().unwrap() = tenor;
-        close(
+        close_5e12(
             offshore(&CbAnalyticsContext {
                 contract: &c,
                 ..ctx
@@ -56550,7 +53838,7 @@ fn cb_offshore_fixed_fx_sblc_parity_and_validated_ownership_bridges() {
     }
     let mut scaled = contract.clone();
     scaled.spec.spec.face_per_unit = 200.0;
-    close(
+    close_5e12(
         offshore(&CbAnalyticsContext {
             contract: &scaled,
             valuation_report: Some(&engine),
@@ -56642,17 +53930,17 @@ fn cb_offshore_fixed_fx_sblc_parity_and_validated_ownership_bridges() {
         cashflow_per_100: 105.0,
         benchmark_risk_free_zero_rate: 0.03,
     };
-    scalar(row);
+    assert_copy_serde_val(row);
     let floor_spec = ccb::CbBondFloorCreditSpreadDecompositionSpec {
         cb_market_dirty_price_100: 110.0,
         rating_credit_spread_bps: 100.0,
         liquidity_illiquidity_discount_spread_bps: 50.0,
         schedule: vec![row],
     };
-    serializable(&floor_spec);
+    assert_analytics_serde_contract(&floor_spec);
     let floor_report = ccb::evaluate_cb_bond_floor_and_credit_spread_cushion(&floor_spec).unwrap();
-    scalar(floor_report);
-    close(
+    assert_copy_serde_val(floor_report);
+    close_5e12(
         floor_report.rating_adjusted_pure_bond_floor_100,
         105.0 * (-0.08_f64).exp(),
     );
@@ -56663,11 +53951,6 @@ fn cb_dma_latency_price_cage_queue_decay_and_execution_alpha() {
     use ccb::{
         CbBrokerageQuantitativeDmaCoLocationLatencyAndPriceCageRejectRateSpec as Spec,
         evaluate_cb_brokerage_quantitative_dma_co_location_latency_and_price_cage_reject_rate as evaluate,
-    };
-    fn scalar<T: Copy + serde::Serialize + serde::de::DeserializeOwned>(_: T) {}
-    let close = |a: f64, b: f64| {
-        assert!(a.is_finite() && b.is_finite());
-        assert!((a - b).abs() <= 5e-12 * b.abs().max(1.0), "{a} != {b}");
     };
     let fields = [100.0, 3.0, 2.0, 100.0, 1.0, 100.0, 0.25, 0.1];
     let from_fields = |v: [f64; 8]| Spec {
@@ -56682,8 +53965,8 @@ fn cb_dma_latency_price_cage_queue_decay_and_execution_alpha() {
     };
     let check = |s: &Spec| {
         let r = evaluate(s).unwrap();
-        scalar(*s);
-        scalar(r);
+        assert_copy_serde_val(*s);
+        assert_copy_serde_val(r);
         let cage = if s.cb_reference_price_100 < 5.0 {
             0.1
         } else {
@@ -56694,25 +53977,25 @@ fn cb_dma_latency_price_cage_queue_decay_and_execution_alpha() {
         let headroom = cage + drift - s.order_submission_price_offset_100;
         let rejection = 0.5 * (1.0 - (headroom / (2.0 * s.price_dispersion_noise_std_100)).tanh());
         let queue = 2.0_f64.powf(-s.dma_tick_to_trade_latency_ms / s.queue_decay_half_life_ms);
-        close(r.exchange_price_cage_max_offset_100, cage);
-        close(
+        close_5e12(r.exchange_price_cage_max_offset_100, cage);
+        close_5e12(
             r.exchange_price_cage_upper_limit_100,
             s.cb_reference_price_100 + cage,
         );
-        close(r.latency_price_drift_100, drift);
-        close(
+        close_5e12(r.latency_price_drift_100, drift);
+        close_5e12(
             r.effective_arrival_price_100,
             s.cb_reference_price_100 + drift,
         );
-        close(r.price_cage_headroom_at_arrival_100, headroom);
-        close(r.price_cage_order_rejection_probability, rejection);
-        close(r.fifo_queue_fill_probability, queue);
-        close(r.effective_execution_probability, (1.0 - rejection) * queue);
-        close(
+        close_5e12(r.price_cage_headroom_at_arrival_100, headroom);
+        close_5e12(r.price_cage_order_rejection_probability, rejection);
+        close_5e12(r.fifo_queue_fill_probability, queue);
+        close_5e12(r.effective_execution_probability, (1.0 - rejection) * queue);
+        close_5e12(
             r.uncaptured_move_due_to_latency_100,
             drift.min(s.target_breakout_move_100),
         );
-        close(
+        close_5e12(
             r.expected_net_t0_alpha_per_100,
             (1.0 - rejection)
                 * queue
@@ -56736,7 +54019,7 @@ fn cb_dma_latency_price_cage_queue_decay_and_execution_alpha() {
         order_submission_price_offset_100: 2.2,
         ..spec
     };
-    close(check(&on_cage).price_cage_order_rejection_probability, 0.5);
+    close_5e12(check(&on_cage).price_cage_order_rejection_probability, 0.5);
     let inside = check(&Spec {
         order_submission_price_offset_100: 1.2,
         ..spec
@@ -56745,7 +54028,7 @@ fn cb_dma_latency_price_cage_queue_decay_and_execution_alpha() {
         order_submission_price_offset_100: 3.2,
         ..spec
     });
-    close(
+    close_5e12(
         inside.price_cage_order_rejection_probability
             + outside.price_cage_order_rejection_probability,
         1.0,
@@ -56867,19 +54150,6 @@ fn cb_sfisf_buyback_funding_support_and_validated_floor_and_crash_bridges() {
         evaluate_cb_pboc_sfisf_swap_and_buyback_relending_support as evaluate,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
-    fn round_trip<
-        T: Copy + PartialEq + std::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
-    >(
-        value: T,
-    ) {
-        let copied = value;
-        let encoded = serde_json::to_string(&value).unwrap();
-        assert_eq!(copied, serde_json::from_str::<T>(&encoded).unwrap());
-    }
-    let close = |a: f64, b: f64| {
-        assert!(a.is_finite() && b.is_finite());
-        assert!((a - b).abs() <= 5e-12 * b.abs().max(1.0), "{a} != {b}");
-    };
     let fields = [
         120.0, 110.0, 90.0, 0.6, 0.2, 0.004, 0.02, 0.04, 0.025, 0.04, 0.08, 1.5,
     ];
@@ -56899,8 +54169,8 @@ fn cb_sfisf_buyback_funding_support_and_validated_floor_and_crash_bridges() {
     };
     let check = |s: &Spec| {
         let r = evaluate(s).unwrap();
-        round_trip(*s);
-        round_trip(r);
+        assert_copy_round_trip_val(*s);
+        assert_copy_round_trip_val(r);
         let all_in = s.interbank_cgb_repo_funding_rate
             + s.pboc_sfisf_swap_fee_rate / (1.0 - s.sfisf_pledge_haircut_ratio);
         let saving = (s.baseline_non_sfisf_funding_rate - all_in).max(0.0);
@@ -56908,24 +54178,24 @@ fn cb_sfisf_buyback_funding_support_and_validated_floor_and_crash_bridges() {
             s.relending_buyback_share_of_free_float * s.buyback_price_impact_elasticity;
         let uplift = s.current_cb_dirty_price_per_100 * saving
             + stock_support * s.current_conversion_parity_per_100 * s.cb_effective_delta;
-        close(r.sfisf_effective_all_in_funding_rate, all_in);
-        close(r.sfisf_annual_funding_cost_saving_bps, saving * 10_000.0);
-        close(
+        close_5e12(r.sfisf_effective_all_in_funding_rate, all_in);
+        close_5e12(r.sfisf_annual_funding_cost_saving_bps, saving * 10_000.0);
+        close_5e12(
             r.sfisf_pledge_leverage_multiplier * s.sfisf_pledge_haircut_ratio,
             1.0,
         );
-        close(
+        close_5e12(
             r.buyback_relending_dividend_carry_spread_bps,
             10_000.0 * (s.underlying_stock_dividend_yield - s.buyback_relending_loan_rate),
         );
-        close(r.expected_stock_price_support_uplift_pct, stock_support);
-        close(
+        close_5e12(r.expected_stock_price_support_uplift_pct, stock_support);
+        close_5e12(
             r.post_support_conversion_parity_per_100,
             s.current_conversion_parity_per_100
                 + s.current_conversion_parity_per_100 * stock_support,
         );
-        close(r.cb_delta_transmitted_price_uplift_per_100, uplift);
-        close(
+        close_5e12(r.cb_delta_transmitted_price_uplift_per_100, uplift);
+        close_5e12(
             r.post_policy_fair_cb_dirty_price_per_100,
             (s.current_cb_dirty_price_per_100 + uplift).max(s.current_cb_bond_floor_per_100),
         );
@@ -56937,9 +54207,9 @@ fn cb_sfisf_buyback_funding_support_and_validated_floor_and_crash_bridges() {
     };
     let spec = from_fields(fields);
     let base = check(&spec);
-    close(base.sfisf_effective_all_in_funding_rate, 0.025);
-    close(base.sfisf_annual_funding_cost_saving_bps, 150.0);
-    close(base.post_policy_fair_cb_dirty_price_per_100, 129.72);
+    close_5e12(base.sfisf_effective_all_in_funding_rate, 0.025);
+    close_5e12(base.sfisf_annual_funding_cost_saving_bps, 150.0);
+    close_5e12(base.post_policy_fair_cb_dirty_price_per_100, 129.72);
     let costly = check(&Spec {
         sfisf_pledge_haircut_ratio: 0.5,
         ..spec
@@ -56964,7 +54234,7 @@ fn cb_sfisf_buyback_funding_support_and_validated_floor_and_crash_bridges() {
             cb_effective_delta: delta,
             ..spec
         });
-        close(
+        close_5e12(
             r.cb_delta_transmitted_price_uplift_per_100,
             1.8 + delta * 13.2,
         );
@@ -56993,10 +54263,10 @@ fn cb_sfisf_buyback_funding_support_and_validated_floor_and_crash_bridges() {
         (0.0, 0.25),
         (0.1, 3.0),
     ];
-    for (i, (lo, hi)) in limits.into_iter().enumerate() {
-        for boundary in [lo, hi] {
-            let mut v = fields;
-            v[i] = boundary;
+    assert_field_bounds(
+        fields,
+        limits,
+        |i, mut v| {
             if i == 6 {
                 v[7] = 0.1;
             }
@@ -57004,25 +54274,9 @@ fn cb_sfisf_buyback_funding_support_and_validated_floor_and_crash_bridges() {
                 v[6] = 0.005;
             }
             check(&from_fields(v));
-        }
-        for bad in [
-            lo.next_down(),
-            hi.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(
-                    evaluate(&from_fields(v)),
-                    Err(ccb::CcbError::InvalidSpec(_))
-                ),
-                "field {i}: {bad}"
-            );
-        }
-    }
+        },
+        |i, bad, v| assert_invalid_spec(evaluate(&from_fields(v)), i, bad),
+    );
     assert!(matches!(
         evaluate(&Spec {
             baseline_non_sfisf_funding_rate: 0.019,
@@ -57031,14 +54285,7 @@ fn cb_sfisf_buyback_funding_support_and_validated_floor_and_crash_bridges() {
         Err(ccb::CcbError::InvalidSpec(_))
     ));
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let mut contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(fixture_spec());
     contract.state.conversion_price = 8.0;
     contract.state.conversion_ratio = 12.5;
     let market = fixture_market(0.31);
@@ -57114,14 +54361,14 @@ fn cb_sfisf_buyback_funding_support_and_validated_floor_and_crash_bridges() {
         );
         let f = ccb::evaluate_cb_bps_floor_lock_and_dividend_passive_reset_bypass(&floor).unwrap();
         assert!(f.is_active_reset_locked_by_bps_floor);
-        close(f.active_reset_legal_floor, 9.0);
-        close(f.post_dividend_passive_reset_conversion_price, 7.5);
-        close(
+        close_5e12(f.active_reset_legal_floor, 9.0);
+        close_5e12(f.post_dividend_passive_reset_conversion_price, 7.5);
+        close_5e12(
             f.post_dividend_passive_reset_conversion_parity_100,
             100.0 * 9.5 / 7.5,
         );
-        round_trip(floor);
-        round_trip(f);
+        assert_copy_round_trip_val(floor);
+        assert_copy_round_trip_val(f);
         let bubble = crash(&c).unwrap();
         assert_eq!(
             bubble,
@@ -57140,19 +54387,19 @@ fn cb_sfisf_buyback_funding_support_and_validated_floor_and_crash_bridges() {
         );
         let r =
             ccb::evaluate_cb_micro_cap_speculative_bubble_and_forced_call_crash(&bubble).unwrap();
-        close(r.daily_turnover_multiple, 5.0);
-        close(r.forced_call_terminal_convergence_value_100, 102.0);
-        close(r.forced_call_cliff_expected_loss_100, price - 102.0);
-        round_trip(bubble);
-        round_trip(r);
+        close_5e12(r.daily_turnover_multiple, 5.0);
+        close_5e12(r.forced_call_terminal_convergence_value_100, 102.0);
+        close_5e12(r.forced_call_cliff_expected_loss_100, price - 102.0);
+        assert_copy_round_trip_val(bubble);
+        assert_copy_round_trip_val(r);
     }
     let loose = Bps::try_from_context(&ctx, 6.0, 7.0, 9.0, 1.0, 0.0, false).unwrap();
     let loose_report =
         ccb::evaluate_cb_bps_floor_lock_and_dividend_passive_reset_bypass(&loose).unwrap();
     assert!(!loose_report.is_active_reset_locked_by_bps_floor);
-    close(loose_report.active_reset_legal_floor, 7.0);
-    round_trip(loose);
-    round_trip(loose_report);
+    close_5e12(loose_report.active_reset_legal_floor, 7.0);
+    assert_copy_round_trip_val(loose);
+    assert_copy_round_trip_val(loose_report);
     for (price, spot, floor, delta, expected) in [
         (10.0, 1.0, 30.0, -2.0, [60.0, 30.0, 50.0, 0.0]),
         (600.0, 50.0, 180.0, 2.0, [400.0, 400.0, 150.0, 1.0]),
@@ -57180,7 +54427,7 @@ fn cb_sfisf_buyback_funding_support_and_validated_floor_and_crash_bridges() {
             expected
         );
         let b = bridge(&c).unwrap();
-        close(
+        close_5e12(
             crash(&c)
                 .unwrap()
                 .fundamental_bachelier_or_bs_fair_cb_price_100,
@@ -57188,12 +54435,12 @@ fn cb_sfisf_buyback_funding_support_and_validated_floor_and_crash_bridges() {
                 .max(b.engine_bond_floor_per_100)
                 .max(b.parity_per_100),
         );
-        close(bps(&c).unwrap().stock_spot_price, spot);
+        close_5e12(bps(&c).unwrap().stock_spot_price, spot);
     }
     for (delta, expected) in [(f64::NEG_INFINITY, 0.0), (f64::INFINITY, 1.0)] {
         let mut e = engine.clone();
         e.greeks.delta = delta;
-        close(
+        close_5e12(
             support(&CbAnalyticsContext {
                 valuation_report: Some(&e),
                 ..ctx
@@ -57220,9 +54467,9 @@ fn cb_sfisf_buyback_funding_support_and_validated_floor_and_crash_bridges() {
         market_dirty_price_per_100: None,
         ..ctx
     };
-    close(support(&c).unwrap().current_cb_dirty_price_per_100, 65.0);
-    close(support(&c).unwrap().current_cb_bond_floor_per_100, 50.0);
-    close(crash(&c).unwrap().cb_market_dirty_price_100, 65.0);
+    close_5e12(support(&c).unwrap().current_cb_dirty_price_per_100, 65.0);
+    close_5e12(support(&c).unwrap().current_cb_bond_floor_per_100, 50.0);
+    close_5e12(crash(&c).unwrap().cb_market_dirty_price_100, 65.0);
     let reject = |c: &CbAnalyticsContext<'_>| {
         assert!(support(c).is_err());
         assert!(bps(c).is_err());
@@ -57307,8 +54554,8 @@ fn cb_sfisf_buyback_funding_support_and_validated_floor_and_crash_bridges() {
     }
     for days in [1, 60] {
         let s = Crash::try_from_context(&ctx, 100.0, 50_000.0, 0.0, days, 0.5).unwrap();
-        round_trip(s);
-        round_trip(
+        assert_copy_round_trip_val(s);
+        assert_copy_round_trip_val(
             ccb::evaluate_cb_micro_cap_speculative_bubble_and_forced_call_crash(&s).unwrap(),
         );
     }
@@ -57336,21 +54583,6 @@ fn cb_split_rating_internal_veto_correlation_and_floor_haircut() {
         CbSplitIssuerVsBondRatingWedgeAndInternalCreditCutoffSpec as Spec,
         evaluate_cb_split_issuer_vs_bond_rating_wedge_and_internal_credit_cutoff as evaluate,
     };
-    fn round_trip<
-        T: Copy + PartialEq + std::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
-    >(
-        value: T,
-    ) {
-        let copied = value;
-        assert_eq!(
-            copied,
-            serde_json::from_str::<T>(&serde_json::to_string(&value).unwrap()).unwrap()
-        );
-    }
-    let close = |a: f64, b: f64| {
-        assert!(a.is_finite() && b.is_finite());
-        assert!((a - b).abs() <= 5e-12 * b.abs().max(1.0), "{a} != {b}");
-    };
     let fields = [4.0, 8.0, 6.0, 150.0, 550.0, 0.5, 0.6, 50.0, 100.0, 3.0];
     let from_fields = |v: [f64; 10]| Spec {
         standalone_issuer_rating_notch_score: v[0],
@@ -57366,8 +54598,8 @@ fn cb_split_rating_internal_veto_correlation_and_floor_haircut() {
     };
     let check = |s: &Spec| {
         let r = evaluate(s).unwrap();
-        round_trip(*s);
-        round_trip(r);
+        assert_copy_round_trip_val(*s);
+        assert_copy_round_trip_val(r);
         let wedge = s.headline_bond_rating_notch_score - s.standalone_issuer_rating_notch_score;
         let gap = s.institutional_min_issuer_rating_cutoff - s.standalone_issuer_rating_notch_score;
         let excluded = if gap > 0.0 {
@@ -57379,22 +54611,22 @@ fn cb_split_rating_internal_veto_correlation_and_floor_haircut() {
         let credit = weight
             * (s.standalone_issuer_unenhanced_oas_bps - s.matched_headline_rating_cb_oas_bps);
         let illiquidity = excluded * wedge * s.segmentation_illiquidity_penalty_bps_per_notch;
-        close(r.rating_split_notch_wedge, wedge);
+        close_5e12(r.rating_split_notch_wedge, wedge);
         assert_eq!(r.triggers_institutional_look_through_veto, gap > 0.0);
-        close(r.excluded_institutional_demand_fraction, excluded);
-        close(r.wrong_way_correlation_look_through_weight, weight);
-        close(r.credit_look_through_spread_addon_bps, credit);
-        close(r.segmentation_illiquidity_spread_addon_bps, illiquidity);
-        close(
+        close_5e12(r.excluded_institutional_demand_fraction, excluded);
+        close_5e12(r.wrong_way_correlation_look_through_weight, weight);
+        close_5e12(r.credit_look_through_spread_addon_bps, credit);
+        close_5e12(r.segmentation_illiquidity_spread_addon_bps, illiquidity);
+        close_5e12(
             r.effective_split_rated_cb_oas_bps,
             s.matched_headline_rating_cb_oas_bps + credit + illiquidity,
         );
-        close(
+        close_5e12(
             r.look_through_adjusted_bond_floor_per_100,
             s.unadjusted_headline_bond_floor_per_100
                 / ((credit + illiquidity) * s.modified_duration_years / 10_000.0).exp(),
         );
-        close(
+        close_5e12(
             r.look_through_adjusted_bond_floor_per_100 + r.split_rating_bond_floor_haircut_per_100,
             s.unadjusted_headline_bond_floor_per_100,
         );
@@ -57403,10 +54635,10 @@ fn cb_split_rating_internal_veto_correlation_and_floor_haircut() {
     };
     let spec = from_fields(fields);
     let base = check(&spec);
-    close(base.credit_look_through_spread_addon_bps, 240.0);
-    close(base.segmentation_illiquidity_spread_addon_bps, 120.0);
-    close(base.effective_split_rated_cb_oas_bps, 510.0);
-    close(
+    close_5e12(base.credit_look_through_spread_addon_bps, 240.0);
+    close_5e12(base.segmentation_illiquidity_spread_addon_bps, 120.0);
+    close_5e12(base.effective_split_rated_cb_oas_bps, 510.0);
+    close_5e12(
         base.look_through_adjusted_bond_floor_per_100,
         100.0 * (-0.108_f64).exp(),
     );
@@ -57423,7 +54655,7 @@ fn cb_split_rating_internal_veto_correlation_and_floor_haircut() {
             standalone_issuer_rating_notch_score: score,
             ..spec
         });
-        close(r.excluded_institutional_demand_fraction, fraction);
+        close_5e12(r.excluded_institutional_demand_fraction, fraction);
     }
     let no_wedge = check(&Spec {
         headline_bond_rating_notch_score: 4.0,
@@ -57481,10 +54713,10 @@ fn cb_split_rating_internal_veto_correlation_and_floor_haircut() {
         (60.0, 130.0),
         (0.25, 6.0),
     ];
-    for (i, (lo, hi)) in limits.into_iter().enumerate() {
-        for boundary in [lo, hi] {
-            let mut v = fields;
-            v[i] = boundary;
+    assert_field_bounds(
+        fields,
+        limits,
+        |i, mut v| {
             if i == 0 {
                 v[1] = 10.0;
             }
@@ -57492,25 +54724,9 @@ fn cb_split_rating_internal_veto_correlation_and_floor_haircut() {
                 v[4] = 2500.0;
             }
             check(&from_fields(v));
-        }
-        for bad in [
-            lo.next_down(),
-            hi.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(
-                    evaluate(&from_fields(v)),
-                    Err(ccb::CcbError::InvalidSpec(_))
-                ),
-                "field {i}: {bad}"
-            );
-        }
-    }
+        },
+        |i, bad, v| assert_invalid_spec(evaluate(&from_fields(v)), i, bad),
+    );
 }
 
 #[test]
@@ -57522,20 +54738,6 @@ fn cb_fractional_cash_in_lieu_batch_friction_and_validated_reset_contexts() {
         evaluate_cb_non_reset_commitment_freeze_and_expiry_rebound as commitment_value,
         evaluate_cb_state_owned_financial_reset_veto_and_passive_conversion as veto_value,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
-    };
-    fn round_trip<
-        T: PartialEq + std::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
-    >(
-        value: &T,
-    ) {
-        assert_eq!(
-            *value,
-            serde_json::from_str::<T>(&serde_json::to_string(value).unwrap()).unwrap()
-        );
-    }
-    let close = |a: f64, b: f64| {
-        assert!(a.is_finite() && b.is_finite());
-        assert!((a - b).abs() <= 5e-12 * b.abs().max(1.0), "{a} != {b}");
     };
     let fields = [12.0, 7.0, 115.0, 80.0, 3.0, 5.0];
     let from_fields = |v: [f64; 6]| Spec {
@@ -57561,21 +54763,21 @@ fn cb_fractional_cash_in_lieu_batch_friction_and_validated_reset_contexts() {
             * (s.odd_lot_liquidation_slippage_bps * 1e-4)
             + s.min_commission_floor_yuan
                 .max(gross * (s.standard_equity_sell_fee_bps * 1e-4));
-        close(r.exact_unrounded_converted_shares, raw);
+        close_5e12(r.exact_unrounded_converted_shares, raw);
         assert_eq!(r.whole_converted_shares, whole);
-        close(r.fractional_share_remainder, frac);
-        close(
+        close_5e12(r.fractional_share_remainder, frac);
+        close_5e12(
             r.csdc_cash_in_lieu_refund_yuan,
             frac * s.effective_conversion_price_yuan,
         );
-        close(
+        close_5e12(
             r.fractional_share_forfeited_gain_yuan,
             frac * (s.stock_spot_price_yuan - s.effective_conversion_price_yuan),
         );
         assert_eq!(r.board_lot_100_share_count, whole / 100);
         assert_eq!(r.odd_lot_remainder_shares, whole % 100);
-        close(r.odd_lot_execution_slippage_and_fee_drag_yuan, drag);
-        close(
+        close_5e12(r.odd_lot_execution_slippage_and_fee_drag_yuan, drag);
+        close_5e12(
             r.net_realized_conversion_proceeds_per_100,
             (gross + frac * s.effective_conversion_price_yuan - drag)
                 / (10.0 * s.cb_lots_to_convert as f64),
@@ -57605,7 +54807,7 @@ fn cb_fractional_cash_in_lieu_batch_friction_and_validated_reset_contexts() {
                 assert!(friction(best) <= friction(n));
             }
         }
-        close(
+        close_5e12(
             r.friction_saved_by_optimal_batch_bps,
             (friction(s.cb_lots_to_convert) - friction(best)).max(0.0) / s.cb_dirty_price_per_100
                 * 10_000.0,
@@ -57617,7 +54819,7 @@ fn cb_fractional_cash_in_lieu_batch_friction_and_validated_reset_contexts() {
     assert_eq!(base.whole_converted_shares, 142);
     assert_eq!(base.board_lot_100_share_count, 1);
     assert_eq!(base.odd_lot_remainder_shares, 42);
-    close(base.csdc_cash_in_lieu_refund_yuan, 6.0);
+    close_5e12(base.csdc_cash_in_lieu_refund_yuan, 6.0);
     assert!(base.friction_saved_by_optimal_batch_bps > 0.0);
     let tie = check(&Spec {
         stock_spot_price_yuan: 10.0,
@@ -57652,30 +54854,12 @@ fn cb_fractional_cash_in_lieu_batch_friction_and_validated_reset_contexts() {
         (1.0, 50.0),
         (0.0, 20.0),
     ];
-    for (i, (lo, hi)) in limits.into_iter().enumerate() {
-        for boundary in [lo, hi] {
-            let mut v = fields;
-            v[i] = boundary;
-            check(&from_fields(v));
-        }
-        for bad in [
-            lo.next_down(),
-            hi.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(
-                    evaluate(&from_fields(v)),
-                    Err(ccb::CcbError::InvalidSpec(_))
-                ),
-                "field {i}: {bad}"
-            );
-        }
-    }
+    assert_field_bounds(
+        fields,
+        limits,
+        |_, v| check(&from_fields(v)),
+        |i, bad, v| assert_invalid_spec(evaluate(&from_fields(v)), i, bad),
+    );
     for n in [0, 100_001, usize::MAX] {
         assert!(matches!(
             evaluate(&Spec {
@@ -57695,14 +54879,7 @@ fn cb_fractional_cash_in_lieu_batch_friction_and_validated_reset_contexts() {
         ));
     }
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let mut contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(fixture_spec());
     contract.state.conversion_price = 8.0;
     contract.state.conversion_ratio = 12.5;
     let market = fixture_market(0.31);
@@ -57776,7 +54953,7 @@ fn cb_fractional_cash_in_lieu_batch_friction_and_validated_reset_contexts() {
         );
         let r = commitment_value(&s).unwrap();
         assert_eq!(r.additional_qualifying_days_after_commitment_expiry, 10);
-        close(
+        close_5e12(
             r.total_years_until_earliest_reset_board_proposal,
             40.0 / 252.0,
         );
@@ -57828,13 +55005,13 @@ fn cb_fractional_cash_in_lieu_batch_friction_and_validated_reset_contexts() {
         );
         check(&f);
         let s = commitment(&context).unwrap();
-        close(s.pure_bond_floor_100, expected[3]);
-        close(s.cb_market_dirty_price_100, price);
+        close_5e12(s.pure_bond_floor_100, expected[3]);
+        close_5e12(s.cb_market_dirty_price_100, price);
         round_trip(&s);
         round_trip(&commitment_value(&s).unwrap());
         let s = veto(&context).unwrap();
-        close(s.stock_spot_price, spot);
-        close(s.current_conversion_price, conversion);
+        close_5e12(s.stock_spot_price, spot);
+        close_5e12(s.current_conversion_price, conversion);
     }
     let mut scaled = contract.clone();
     scaled.spec.spec.face_per_unit = 200.0;
@@ -57844,16 +55021,16 @@ fn cb_fractional_cash_in_lieu_batch_friction_and_validated_reset_contexts() {
         market_dirty_price_per_100: None,
         ..ctx
     };
-    close(
+    close_5e12(
         fractional(&scaled_ctx).unwrap().cb_dirty_price_per_100,
         70.0,
     );
-    close(
+    close_5e12(
         commitment(&scaled_ctx).unwrap().cb_market_dirty_price_100,
         65.0,
     );
-    close(commitment(&scaled_ctx).unwrap().pure_bond_floor_100, 47.5);
-    close(
+    close_5e12(commitment(&scaled_ctx).unwrap().pure_bond_floor_100, 47.5);
+    close_5e12(
         commitment(&scaled_ctx)
             .unwrap()
             .vanilla_conversion_option_value_100,
@@ -57865,7 +55042,7 @@ fn cb_fractional_cash_in_lieu_batch_friction_and_validated_reset_contexts() {
     ] {
         let mut c = contract.clone();
         c.spec.spec.maturity_date = maturity;
-        close(
+        close_5e12(
             veto(&CbAnalyticsContext {
                 contract: &c,
                 ..ctx
@@ -57999,20 +55176,6 @@ fn cb_judicial_freeze_auction_alert_boundaries_and_reset_paralysis() {
         CbControllingShareholderJudicialFreezeAuctionAndResetParalysisSpec as Spec,
         evaluate_cb_controlling_shareholder_judicial_freeze_auction_and_reset_paralysis as evaluate,
     };
-    fn round_trip<
-        T: PartialEq + std::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
-    >(
-        value: &T,
-    ) {
-        assert_eq!(
-            *value,
-            serde_json::from_str::<T>(&serde_json::to_string(value).unwrap()).unwrap()
-        );
-    }
-    let close = |a: f64, b: f64| {
-        assert!(a.is_finite() && b.is_finite());
-        assert!((a - b).abs() <= 5e-12 * b.abs().max(1.0), "{a} != {b}");
-    };
     let fields = [0.6, 0.25, 1.5, 0.65, 75.0, 100.0, 24.0, 0.2, 90.0, 0.4];
     let from_fields = |v: [f64; 10]| Spec {
         controller_frozen_share_of_holdings: v[0],
@@ -58046,19 +55209,19 @@ fn cb_judicial_freeze_auction_alert_boundaries_and_reset_paralysis() {
             s.controller_frozen_share_of_holdings >= 0.5
                 || s.auction_reserve_discount_to_ma20 >= 0.2
         );
-        close(r.board_reset_paralysis_survival_factor, survival);
-        close(r.post_auction_success_cb_value_per_100, success);
-        close(r.post_auction_failure_cb_value_per_100, failure);
-        close(
+        close_5e12(r.board_reset_paralysis_survival_factor, survival);
+        close_5e12(r.post_auction_success_cb_value_per_100, success);
+        close_5e12(r.post_auction_failure_cb_value_per_100, failure);
+        close_5e12(
             r.white_knight_credit_floor_uplift_per_100,
             s.white_knight_rerated_bond_floor_per_100 - s.distressed_bond_floor_per_100,
         );
-        close(
+        close_5e12(
             r.reset_paralysis_option_value_loss_per_100,
             s.unparalyzed_reset_and_call_option_per_100 - option,
         );
-        close(r.probability_weighted_expected_cb_value_per_100, expected);
-        close(
+        close_5e12(r.probability_weighted_expected_cb_value_per_100, expected);
+        close_5e12(
             r.distressed_control_change_expected_return_pct,
             (expected - s.current_cb_market_price_per_100) / s.current_cb_market_price_per_100,
         );
@@ -58067,7 +55230,7 @@ fn cb_judicial_freeze_auction_alert_boundaries_and_reset_paralysis() {
     };
     let spec = from_fields(fields);
     let base = check(&spec);
-    close(
+    close_5e12(
         base.board_reset_paralysis_survival_factor,
         (-0.36_f64).exp(),
     );
@@ -58144,33 +55307,17 @@ fn cb_judicial_freeze_auction_alert_boundaries_and_reset_paralysis() {
         (40.0, 200.0),
         (0.05, 0.8),
     ];
-    for (i, (lo, hi)) in limits.into_iter().enumerate() {
-        for boundary in [lo, hi] {
-            let mut v = fields;
-            v[i] = boundary;
+    assert_field_bounds(
+        fields,
+        limits,
+        |i, mut v| {
             if i == 4 {
                 v[5] = 125.0;
             }
             check(&from_fields(v));
-        }
-        for bad in [
-            lo.next_down(),
-            hi.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(
-                    evaluate(&from_fields(v)),
-                    Err(ccb::CcbError::InvalidSpec(_))
-                ),
-                "field {i}: {bad}"
-            );
-        }
-    }
+        },
+        |i, bad, v| assert_invalid_spec(evaluate(&from_fields(v)), i, bad),
+    );
 }
 
 #[test]
@@ -58182,20 +55329,6 @@ fn cb_neeq_custodial_tiers_and_context_bridges_preserve_exit_and_contract_terms(
         evaluate_cb_put_avoidance_precision_reset_vs_floor_reset as reset_value,
         evaluate_cb_share_buyback_cancellation_vs_treasury_conversion as buyback_value,
         evaluate_cb_unified_contract_analytics_bridge as bridge,
-    };
-    fn round_trip<
-        T: PartialEq + std::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
-    >(
-        value: &T,
-    ) {
-        assert_eq!(
-            *value,
-            serde_json::from_str::<T>(&serde_json::to_string(value).unwrap()).unwrap()
-        );
-    }
-    let close = |a: f64, b: f64| {
-        assert!(a.is_finite() && b.is_finite());
-        assert!((a - b).abs() <= 5e-13 * b.abs().max(1.0), "{a} != {b}");
     };
     let fields = [120.0, 0.7, 0.1, 0.15, 0.05, 60.0];
     let days = [60, 3, 90];
@@ -58242,7 +55375,7 @@ fn cb_neeq_custodial_tiers_and_context_bridges_preserve_exit_and_contract_terms(
             ),
             (r.probability_weighted_exit_present_value_per_100, weighted),
         ] {
-            close(actual, expected);
+            assert_rel_close(actual, expected, 5e-13);
         }
         assert_eq!(
             r.optimal_to_sell_before_exchange_delisting,
@@ -58258,8 +55391,12 @@ fn cb_neeq_custodial_tiers_and_context_bridges_preserve_exit_and_contract_terms(
     };
     let spec = from_fields(fields, days);
     let base = check(&spec);
-    close(base.effective_neeq_call_auction_illiquidity_haircut, 0.25);
-    close(base.neeq_resumption_clearing_price_per_100, 90.0);
+    assert_rel_close(
+        base.effective_neeq_call_auction_illiquidity_haircut,
+        0.25,
+        5e-13,
+    );
+    assert_rel_close(base.neeq_resumption_clearing_price_per_100, 90.0, 5e-13);
     assert!(base.optimal_to_sell_before_exchange_delisting);
     let mut previous_exit = 0.0;
     for sessions in 1..=5 {
@@ -58333,14 +55470,7 @@ fn cb_neeq_custodial_tiers_and_context_bridges_preserve_exit_and_contract_terms(
         .optimal_to_sell_before_exchange_delisting
     );
 
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let mut contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(fixture_spec());
     contract.state.conversion_price = 8.0;
     contract.state.conversion_ratio = 12.5;
     let market = fixture_market(0.3);
@@ -58449,24 +55579,26 @@ fn cb_neeq_custodial_tiers_and_context_bridges_preserve_exit_and_contract_terms(
             valuation_report: Some(&e),
             market_dirty_price_per_100: Some(price),
         };
-        close(
+        assert_rel_close(
             build(&context, fields, days)
                 .unwrap()
                 .last_exchange_cb_dirty_price_per_100,
             expected[0],
+            5e-13,
         );
         let r = reset(&context).unwrap();
-        close(r.pure_bond_floor_100, expected[1]);
-        close(r.stock_spot_price, 6.0);
-        close(r.current_conversion_price, 9.0);
-        close(
+        assert_rel_close(r.pure_bond_floor_100, expected[1], 5e-13);
+        assert_rel_close(r.stock_spot_price, 6.0, 5e-13);
+        assert_rel_close(r.current_conversion_price, 9.0, 5e-13);
+        assert_rel_close(
             reset_value(&r).unwrap().precision_reset_conversion_price,
             8.0,
+            5e-13,
         );
         let b = buyback(&context).unwrap();
-        close(b.maturity_redemption_dirty_price_100, expected[2]);
-        close(b.stock_spot_price, 6.0);
-        close(b.current_conversion_price, 9.0);
+        assert_rel_close(b.maturity_redemption_dirty_price_100, expected[2], 5e-13);
+        assert_rel_close(b.stock_spot_price, 6.0, 5e-13);
+        assert_rel_close(b.current_conversion_price, 9.0, 5e-13);
         round_trip(&r);
         round_trip(&reset_value(&r).unwrap());
         round_trip(&b);
@@ -58480,13 +55612,14 @@ fn cb_neeq_custodial_tiers_and_context_bridges_preserve_exit_and_contract_terms(
         market_dirty_price_per_100: None,
         ..ctx
     };
-    close(
+    assert_rel_close(
         build(&scaled_ctx, fields, days)
             .unwrap()
             .last_exchange_cb_dirty_price_per_100,
         65.0,
+        5e-13,
     );
-    close(reset(&scaled_ctx).unwrap().pure_bond_floor_100, 47.5);
+    assert_rel_close(reset(&scaled_ctx).unwrap().pure_bond_floor_100, 47.5, 5e-13);
     assert_eq!(buyback(&scaled_ctx).unwrap(), buyback(&ctx).unwrap());
     let reject = |c: &CbAnalyticsContext<'_>| {
         assert!(build(c, fields, days).is_err());
@@ -58535,22 +55668,14 @@ fn cb_neeq_custodial_tiers_and_context_bridges_preserve_exit_and_contract_terms(
         (0.01, 0.12),
         (5.0, 100.0),
     ];
-    for (i, (lo, hi)) in limits.into_iter().enumerate() {
-        for boundary in [lo, hi] {
-            let mut v = fields;
-            v[i] = boundary;
+    assert_field_bounds(
+        fields,
+        limits,
+        |_, v| {
             check(&from_fields(v, days));
             check(&build(&ctx, v, days).unwrap());
-        }
-        for bad in [
-            lo.next_down(),
-            hi.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
+        },
+        |i, bad, v| {
             assert!(
                 matches!(
                     evaluate(&from_fields(v, days)),
@@ -58564,8 +55689,8 @@ fn cb_neeq_custodial_tiers_and_context_bridges_preserve_exit_and_contract_terms(
                     Err(ccb::CcbError::InvalidSpec(_))
                 ));
             }
-        }
-    }
+        },
+    );
     for (i, (lo, hi)) in [(15, 180), (1, 5), (10, 365)].into_iter().enumerate() {
         for boundary in [lo, hi] {
             let mut n = days;
@@ -58632,20 +55757,6 @@ fn cb_hybrid_campisi_attribution_reconciles_signed_components_and_serialized_sce
         CbHybridCampisiOptionGreeksAndClauseAttributionSpec as Spec,
         evaluate_cb_hybrid_campisi_option_greeks_and_clause_attribution as evaluate,
     };
-    fn round_trip<
-        T: PartialEq + std::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
-    >(
-        value: &T,
-    ) {
-        assert_eq!(
-            *value,
-            serde_json::from_str::<T>(&serde_json::to_string(value).unwrap()).unwrap()
-        );
-    }
-    let close = |a: f64, b: f64| {
-        assert!(a.is_finite() && b.is_finite());
-        assert!((a - b).abs() <= 5e-12 * b.abs().max(1.0), "{a} != {b}");
-    };
     let fields = [
         120.0, 132.0, 1.0, 90.0, 0.04, 3.0, 0.25, 20.0, -30.0, 100.0, 0.1, 0.6, 0.01, 0.5, 2.0,
         -4.0,
@@ -58710,9 +55821,9 @@ fn cb_hybrid_campisi_attribution_reconciles_signed_components_and_serialized_sce
                 total / s.start_cb_dirty_price_per_100,
             ),
         ] {
-            close(actual, expected);
+            close_5e12(actual, expected);
         }
-        close(
+        close_5e12(
             r.total_pure_bond_campisi_contribution_per_100
                 + r.equity_delta_linear_contribution_per_100
                 + r.equity_gamma_convexity_contribution_per_100
@@ -58726,15 +55837,15 @@ fn cb_hybrid_campisi_attribution_reconciles_signed_components_and_serialized_sce
     };
     let spec = from_fields(fields);
     let base = check(&spec);
-    close(base.realized_total_dirty_return_per_100, 13.0);
-    close(base.campisi_income_and_pull_to_par_per_100, 1.9);
-    close(base.campisi_treasury_curve_shift_per_100, -0.54);
-    close(base.campisi_credit_spread_shift_per_100, 0.81);
-    close(base.total_pure_bond_campisi_contribution_per_100, 2.17);
-    close(base.equity_delta_linear_contribution_per_100, 6.0);
-    close(base.equity_gamma_convexity_contribution_per_100, 0.5);
-    close(base.vega_and_theta_valuation_contribution_per_100, 0.0);
-    close(base.unexplained_clause_event_alpha_per_100, 4.33);
+    close_5e12(base.realized_total_dirty_return_per_100, 13.0);
+    close_5e12(base.campisi_income_and_pull_to_par_per_100, 1.9);
+    close_5e12(base.campisi_treasury_curve_shift_per_100, -0.54);
+    close_5e12(base.campisi_credit_spread_shift_per_100, 0.81);
+    close_5e12(base.total_pure_bond_campisi_contribution_per_100, 2.17);
+    close_5e12(base.equity_delta_linear_contribution_per_100, 6.0);
+    close_5e12(base.equity_gamma_convexity_contribution_per_100, 0.5);
+    close_5e12(base.vega_and_theta_valuation_contribution_per_100, 0.0);
+    close_5e12(base.unexplained_clause_event_alpha_per_100, 4.33);
     let down = check(&Spec {
         underlying_stock_period_return: -0.1,
         benchmark_treasury_yield_change_bps: -20.0,
@@ -58742,19 +55853,19 @@ fn cb_hybrid_campisi_attribution_reconciles_signed_components_and_serialized_sce
         implied_volatility_change_vol_points: -2.0,
         ..spec
     });
-    close(
+    close_5e12(
         down.equity_delta_linear_contribution_per_100,
         -base.equity_delta_linear_contribution_per_100,
     );
-    close(
+    close_5e12(
         down.equity_gamma_convexity_contribution_per_100,
         base.equity_gamma_convexity_contribution_per_100,
     );
-    close(
+    close_5e12(
         down.campisi_treasury_curve_shift_per_100,
         -base.campisi_treasury_curve_shift_per_100,
     );
-    close(
+    close_5e12(
         down.campisi_credit_spread_shift_per_100,
         -base.campisi_credit_spread_shift_per_100,
     );
@@ -58797,30 +55908,12 @@ fn cb_hybrid_campisi_attribution_reconciles_signed_components_and_serialized_sce
         (-50.0, 50.0),
         (-30.0, 0.0),
     ];
-    for (i, (lo, hi)) in limits.into_iter().enumerate() {
-        for boundary in [lo, hi] {
-            let mut v = fields;
-            v[i] = boundary;
-            check(&from_fields(v));
-        }
-        for bad in [
-            lo.next_down(),
-            hi.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(
-                    evaluate(&from_fields(v)),
-                    Err(ccb::CcbError::InvalidSpec(_))
-                ),
-                "field {i}: {bad}"
-            );
-        }
-    }
+    assert_field_bounds(
+        fields,
+        limits,
+        |_, v| check(&from_fields(v)),
+        |i, bad, v| assert_invalid_spec(evaluate(&from_fields(v)), i, bad),
+    );
     check(&from_fields(limits.map(|(lo, _)| lo)));
     check(&from_fields(limits.map(|(_, hi)| hi)));
     let etf = ccb::CbEtfBasketCreationArbitrageSpec {
@@ -58869,20 +55962,6 @@ fn cb_suspension_lock_risk_and_context_bridges_preserve_hedges_and_resolved_term
         evaluate_cb_unified_contract_analytics_bridge as bridge,
     };
     use ql_curves::YieldTermStructure;
-    fn round_trip<
-        T: Copy + PartialEq + std::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
-    >(
-        value: &T,
-    ) {
-        assert_eq!(
-            *value,
-            serde_json::from_str::<T>(&serde_json::to_string(value).unwrap()).unwrap()
-        );
-    }
-    let close = |a: f64, b: f64| {
-        assert!(a.is_finite() && b.is_finite());
-        assert!((a - b).abs() <= 5e-13 * b.abs().max(1.0), "{a} != {b}");
-    };
     let fields = [120.0, 125.0, 0.3, 0.0005, 0.25, 0.1, 0.5, 20.0];
     let from_fields = |v: [f64; 8], days| Spec {
         current_cb_dirty_price_per_100: v[0],
@@ -58921,7 +56000,7 @@ fn cb_suspension_lock_risk_and_context_bridges_preserve_hedges_and_resolved_term
             (r.round_trip_execution_cost_per_100, execution),
             (r.risk_adjusted_net_suspension_arbitrage_edge_per_100, edge),
         ] {
-            close(a, b);
+            assert_rel_close(a, b, 5e-13);
         }
         assert_eq!(
             r.total_locked_trading_days_including_t1,
@@ -58931,8 +56010,8 @@ fn cb_suspension_lock_risk_and_context_bridges_preserve_hedges_and_resolved_term
             r.is_apparent_negative_premium_a_value_trap,
             spread > 0.0 && edge <= 0.0
         );
-        round_trip(s);
-        round_trip(&r);
+        assert_copy_round_trip(s);
+        assert_copy_round_trip(&r);
         r
     };
     let spec = from_fields(fields, 5);
@@ -59018,13 +56097,7 @@ fn cb_suspension_lock_risk_and_context_bridges_preserve_hedges_and_resolved_term
         .is_apparent_negative_premium_a_value_trap
     );
 
-    let mut contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
-        &ChinaExchangeCalendar::sse_2024().unwrap(),
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut contract = resolve_sse_2024(fixture_spec());
     contract.state.conversion_price = 8.0;
     contract.state.conversion_ratio = 12.5;
     let market = fixture_market(0.3);
@@ -59077,8 +56150,8 @@ fn cb_suspension_lock_risk_and_context_bridges_preserve_hedges_and_resolved_term
                 investor_suitability_liquidity_haircut_100: 1.0,
             }
         );
-        round_trip(&v);
-        round_trip(&board_value(&v).unwrap());
+        assert_copy_round_trip(&v);
+        assert_copy_round_trip(&board_value(&v).unwrap());
         let w = soft(c).unwrap();
         assert_eq!(
             w,
@@ -59098,8 +56171,8 @@ fn cb_suspension_lock_risk_and_context_bridges_preserve_hedges_and_resolved_term
                 daily_stock_log_volatility: (vol / 252.0_f64.sqrt()).clamp(0.001, 0.2),
             }
         );
-        round_trip(&w);
-        round_trip(&soft_value(&w).unwrap());
+        assert_copy_round_trip(&w);
+        assert_copy_round_trip(&soft_value(&w).unwrap());
         (s, v, w)
     };
     for (c, price) in [
@@ -59137,7 +56210,7 @@ fn cb_suspension_lock_risk_and_context_bridges_preserve_hedges_and_resolved_term
     });
     assert_eq!(s.underlying_stock_annual_volatility, 0.35);
     assert_eq!(b.main_board_10pct_stock_volatility, 0.35);
-    close(w.daily_stock_log_volatility, 0.35 / 252.0_f64.sqrt());
+    assert_rel_close(w.daily_stock_log_volatility, 0.35 / 252.0_f64.sqrt(), 5e-13);
     for (price, floor, vol, spot, time, rate, expected) in [
         (
             1.0,
@@ -59190,7 +56263,7 @@ fn cb_suspension_lock_risk_and_context_bridges_preserve_hedges_and_resolved_term
         .into_iter()
         .zip(expected)
         {
-            close(a, b);
+            assert_rel_close(a, b, 5e-13);
         }
         assert_eq!(w.current_stock_price, spot);
         assert_eq!(w.conversion_price, 8.0);
@@ -59207,9 +56280,9 @@ fn cb_suspension_lock_risk_and_context_bridges_preserve_hedges_and_resolved_term
         market_dirty_price_per_100: None,
         ..ctx
     });
-    close(s.current_cb_dirty_price_per_100, 130.0);
-    close(s.current_conversion_parity_per_100, 125.0);
-    close(b.pure_bond_floor_100, 95.0);
+    assert_rel_close(s.current_cb_dirty_price_per_100, 130.0, 5e-13);
+    assert_rel_close(s.current_conversion_parity_per_100, 125.0, 5e-13);
+    assert_rel_close(b.pure_bond_floor_100, 95.0, 5e-13);
     let reject = |c: &CbAnalyticsContext<'_>| {
         assert!(build(c, fields, 5).is_err());
         assert!(board(c).is_err());
@@ -59265,24 +56338,16 @@ fn cb_suspension_lock_risk_and_context_bridges_preserve_hedges_and_resolved_term
         (0.0, 1.5),
         (0.0, 150.0),
     ];
-    for (i, (lo, hi)) in limits.into_iter().enumerate() {
-        for boundary in [lo, hi] {
-            let mut v = fields;
-            v[i] = boundary;
+    assert_field_bounds(
+        fields,
+        limits,
+        |i, v| {
             check(&from_fields(v, 5));
             if i >= 3 {
                 check(&build(&ctx, v, 5).unwrap());
             }
-        }
-        for bad in [
-            lo.next_down(),
-            hi.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
+        },
+        |i, bad, v| {
             assert!(
                 matches!(
                     evaluate(&from_fields(v, 5)),
@@ -59296,8 +56361,8 @@ fn cb_suspension_lock_risk_and_context_bridges_preserve_hedges_and_resolved_term
                     Err(ccb::CcbError::InvalidSpec(_))
                 ));
             }
-        }
-    }
+        },
+    );
     for days in [1, 15] {
         check(&from_fields(fields, days));
         check(&build(&ctx, fields, days).unwrap());
@@ -59366,20 +56431,6 @@ fn cb_regulatory_inquiry_withdrawal_reconciles_probability_and_governance_drawdo
         CbExchangeRegulatoryInquiryLetterAndClauseProposalWithdrawalSpec as Spec,
         evaluate_cb_exchange_regulatory_inquiry_letter_and_clause_proposal_withdrawal as evaluate,
     };
-    fn round_trip<
-        T: Copy + PartialEq + std::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
-    >(
-        value: &T,
-    ) {
-        assert_eq!(
-            *value,
-            serde_json::from_str::<T>(&serde_json::to_string(value).unwrap()).unwrap()
-        );
-    }
-    let close = |a: f64, b: f64| {
-        assert!(a.is_finite() && b.is_finite());
-        assert!((a - b).abs() <= 5e-13 * b.abs().max(1.0), "{a} != {b}");
-    };
     let fields = [110.0, 135.0, 0.8, 3.0, 0.35, 0.75, 0.1, 5.0];
     let from_fields = |v: [f64; 8]| Spec {
         pre_proposal_cb_price_per_100: v[0],
@@ -59420,27 +56471,28 @@ fn cb_regulatory_inquiry_withdrawal_reconciles_probability_and_governance_drawdo
                 -fail * drawdown / s.post_proposal_euphoria_cb_price_per_100,
             ),
         ] {
-            close(a, b);
+            assert_rel_close(a, b, 5e-13);
         }
         assert!((0.0..=1.0).contains(&r.governance_controversy_intensity_score));
         assert!((0.01..=0.99).contains(&r.effective_inquiry_letter_probability));
-        close(
+        assert_rel_close(
             r.unconditional_proposal_failure_probability
                 + r.unconditional_proposal_passage_probability,
             1.0,
+            5e-13,
         );
         assert!(r.probability_weighted_expected_cb_price_per_100 >= withdrawn - 1e-12);
         assert!(
             r.probability_weighted_expected_cb_price_per_100
                 <= s.post_proposal_euphoria_cb_price_per_100 + 1e-12
         );
-        round_trip(s);
-        round_trip(&r);
+        assert_copy_round_trip(s);
+        assert_copy_round_trip(&r);
         r
     };
     let spec = from_fields(fields);
     let base = check(&spec);
-    close(base.governance_controversy_intensity_score, 0.83);
+    assert_rel_close(base.governance_controversy_intensity_score, 0.83, 5e-13);
     assert!(base.expected_return_from_euphoria_entry_pct < 0.0);
     let no_unlock = check(&Spec {
         controller_recent_unlock_or_pledge_flag: false,
@@ -59518,7 +56570,11 @@ fn cb_regulatory_inquiry_withdrawal_reconciles_probability_and_governance_drawdo
         baseline_agm_veto_prob_without_inquiry: 0.25,
         ..spec
     });
-    close(independent.unconditional_proposal_failure_probability, 0.25);
+    assert_rel_close(
+        independent.unconditional_proposal_failure_probability,
+        0.25,
+        5e-13,
+    );
     let reversed = Spec {
         conditional_withdrawal_or_veto_prob_given_inquiry: 0.1,
         baseline_agm_veto_prob_without_inquiry: 0.5,
@@ -59542,24 +56598,16 @@ fn cb_regulatory_inquiry_withdrawal_reconciles_probability_and_governance_drawdo
         (0.01, 0.5),
         (0.0, 15.0),
     ];
-    for (i, (lo, hi)) in limits.into_iter().enumerate() {
-        for boundary in [lo, hi] {
-            let mut v = fields;
-            v[i] = boundary;
+    assert_field_bounds(
+        fields,
+        limits,
+        |i, mut v| {
             if i == 0 {
                 v[1] = 350.0;
             }
             check(&from_fields(v));
-        }
-        for bad in [
-            lo.next_down(),
-            hi.next_up(),
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let mut v = fields;
-            v[i] = bad;
+        },
+        |i, bad, mut v| {
             if i == 0 {
                 v[1] = 350.0;
             }
@@ -59570,9 +56618,9 @@ fn cb_regulatory_inquiry_withdrawal_reconciles_probability_and_governance_drawdo
                 ),
                 "field {i}: {bad}"
             );
-        }
-    }
-    close(
+        },
+    );
+    assert_rel_close(
         check(&Spec {
             pre_proposal_cb_price_per_100: 70.0,
             withdrawal_governance_discount_per_100: 15.0,
@@ -59580,6 +56628,7 @@ fn cb_regulatory_inquiry_withdrawal_reconciles_probability_and_governance_drawdo
         })
         .price_if_proposal_withdrawn_or_vetoed_per_100,
         55.0,
+        5e-13,
     );
 }
 
@@ -59592,13 +56641,7 @@ fn backend_admission_matrix_preserves_first_error() {
     spec.holder_puts.clear();
     spec.resets.clear();
     spec.corporate_actions.clear();
-    let base = resolve_contract(
-        spec.validate().unwrap(),
-        &calendar,
-        fixture_market(0.2).valuation_date,
-        None,
-    )
-    .unwrap();
+    let base = resolve_at(spec, &calendar, fixture_market(0.2).valuation_date);
     let market = fixture_market(0.2);
     for class in [
         InstrumentClass::PublicOffering,
@@ -59706,13 +56749,11 @@ fn backend_admission_matrix_preserves_first_error() {
 #[test]
 fn market_lowering_common_fields_and_error_precedence() {
     let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let base = resolve_contract(
-        fixture_spec().validate().unwrap(),
+    let base = resolve_at(
+        fixture_spec(),
         &calendar,
         fixture_market(0.2).valuation_date,
-        None,
-    )
-    .unwrap();
+    );
     for fx in [None, Some(false), Some(true)] {
         for support in [false, true] {
             for fallback in [false, true] {
@@ -59832,23 +56873,17 @@ fn eight_backend_dispatch_matches_direct_prices_and_rejects_invalid_configs() {
     let market = fixture_market(0.2);
     let mut spec = fixture_spec();
     spec.resets.clear();
-    let contract = resolve_contract(
-        spec.validate().unwrap(),
+    let contract = resolve_at(
+        spec,
         &ChinaExchangeCalendar::sse_2024().unwrap(),
         market.valuation_date,
-        None,
-    )
-    .unwrap();
+    );
     let diagnostics = DiagnosticsRequest {
         include_convergence: false,
         ..Default::default()
     };
     let models = [
-        CbModel::TfLattice(TfLatticeConfig {
-            steps_per_year: 12,
-            include_convergence: false,
-            ..Default::default()
-        }),
+        tf_lattice_model(12, 600, false),
         CbModel::AfvPde(AfvPdeConfig {
             spot_nodes: 21,
             time_steps: 12,
@@ -60077,15 +57112,7 @@ fn coupled_clause_pde_csrc_floor_lock_and_factored_states() {
     spec.resets.clear();
     let market = fixture_market(0.25);
     let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let make = |s: ConvertibleBondSpec| {
-        resolve_contract(
-            s.validate().unwrap(),
-            &calendar,
-            market.valuation_date,
-            None,
-        )
-        .unwrap()
-    };
+    let make = |s: ConvertibleBondSpec| resolve_at(s, &calendar, market.valuation_date);
     let contract = make(spec.clone());
     let config = ccb::CoupledClausePdeConfig {
         spot_nodes: 31,
@@ -60180,13 +57207,11 @@ fn coupled_clause_call_waiver_and_counter_history_are_priced() {
     let mut market = fixture_market(0.25);
     market.spot = 11.0;
     market.equity_surface.as_mut().unwrap().spot = 11.0;
-    let mut contract = resolve_contract(
-        spec.validate().unwrap(),
+    let mut contract = resolve_at(
+        spec,
         &ChinaExchangeCalendar::sse_2024().unwrap(),
         market.valuation_date,
-        None,
-    )
-    .unwrap();
+    );
     let config = ccb::CoupledClausePdeConfig {
         spot_nodes: 31,
         time_steps_per_year: 16,
@@ -60292,18 +57317,11 @@ fn afv_bump_pair(
 #[allow(clippy::needless_range_loop)]
 #[test]
 fn afv_ift_primal_and_tangents_match_central_differences() {
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     for secured_jdcev in [false, true] {
         let mut spec = fixture_spec();
         spec.resets.clear();
         spec.credit_support.secured = secured_jdcev;
-        let contract = resolve_contract(
-            spec.validate().unwrap(),
-            &calendar,
-            Date::from_ymd(2024, 1, 3).unwrap(),
-            None,
-        )
-        .unwrap();
+        let contract = resolve_sse_2024(spec);
         let mut market = fixture_market(0.3);
         market.spot = 8.73;
         market.equity_surface.as_mut().unwrap().spot = market.spot;
@@ -60392,18 +57410,11 @@ fn afv_ift_primal_and_tangents_match_central_differences() {
 
 #[test]
 fn afv_ift_jump_notice_and_boundary_chain_rules() {
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut spec = fixture_spec();
     spec.resets.clear();
     spec.issuer_calls[0].notice_days = 12;
     spec.holder_puts[0].notice_days = 7;
-    let contract = resolve_contract(
-        spec.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(spec);
     let mut market = fixture_market(0.27);
     market.spot = 9.13;
     market.equity_surface.as_mut().unwrap().spot = market.spot;
@@ -60458,7 +57469,6 @@ fn afv_ift_jump_notice_and_boundary_chain_rules() {
 
 #[test]
 fn lsmc_backward_reset_game_defends_put_and_validates_inputs() {
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut spec = hand_spec();
     spec.maturity_redemption_pct = 85.0;
     spec.holder_puts.push(HolderPutWindow {
@@ -60491,13 +57501,7 @@ fn lsmc_backward_reset_game_defends_put_and_validates_inputs() {
         source_id: "backward-reset".into(),
         statutory_floor: None,
     });
-    let contract = resolve_contract(
-        spec.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(spec);
     let market = hand_market(6.5, 0.18);
     let config = ccb::LsmcBackwardResetGameConfig {
         base_config: LsmcConfig {
@@ -60599,14 +57603,7 @@ fn lsmc_backward_reset_game_defends_put_and_validates_inputs() {
 
 #[test]
 fn afv_ift_gamma_is_spatial_stencil_and_agrees_with_resolved_bumps() {
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
-    let contract = resolve_contract(
-        hand_spec().validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(hand_spec());
     let market = hand_market(9.7, 0.3);
     let config = AfvPdeConfig {
         spot_nodes: 401,
@@ -60673,7 +57670,6 @@ fn afv_ift_gamma_is_spatial_stencil_and_agrees_with_resolved_bumps() {
 
 #[test]
 fn afv_ift_smile_quanto_and_equity_default_sources() {
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     for policy in [
         ccb::DefaultResolutionPolicy::StockSettlement,
         ccb::DefaultResolutionPolicy::EquityAndBondRecovery,
@@ -60681,13 +57677,7 @@ fn afv_ift_smile_quanto_and_equity_default_sources() {
         let mut spec = hand_spec();
         spec.default_terms.policy = policy;
         spec.default_terms.equity_loss = 0.6;
-        let contract = resolve_contract(
-            spec.validate().unwrap(),
-            &calendar,
-            Date::from_ymd(2024, 1, 3).unwrap(),
-            None,
-        )
-        .unwrap();
+        let contract = resolve_sse_2024(spec);
         let mut market = fixture_market(0.3);
         market.spot = 9.21;
         market.equity_surface.as_mut().unwrap().spot = market.spot;
@@ -60793,15 +57783,7 @@ fn coupled_clause_corporate_actions_and_reset_uplift() {
     for action in actions {
         let mut spec = hand_spec();
         spec.corporate_actions.push(action.clone());
-        let make = |spec: ConvertibleBondSpec| {
-            resolve_contract(
-                spec.validate().unwrap(),
-                &calendar,
-                market.valuation_date,
-                None,
-            )
-            .unwrap()
-        };
+        let make = |spec: ConvertibleBondSpec| resolve_at(spec, &calendar, market.valuation_date);
         let contract = make(spec.clone());
         let coupled = ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap();
         // Check the debt-dominated limit independently of the equity jump.
@@ -60958,13 +57940,7 @@ fn coupled_clause_partial_redemption_cash_recovery_and_conversion_limits() {
     market.credit_recovery = Some(0.4);
     market.spot = 0.1;
     market.equity_surface.as_mut().unwrap().spot = market.spot;
-    let contract = resolve_contract(
-        spec.validate().unwrap(),
-        &calendar,
-        market.valuation_date,
-        None,
-    )
-    .unwrap();
+    let contract = resolve_at(spec, &calendar, market.valuation_date);
     let config = ccb::CoupledClausePdeConfig {
         spot_nodes: 81,
         time_steps_per_year: 512,
@@ -61008,7 +57984,6 @@ fn goal2_ift_fixture() -> (
     ConvertibleMarketSnapshot,
     AfvPdeConfig,
 ) {
-    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
     let mut spec = fixture_spec();
     spec.corporate_actions.clear();
     spec.resets.clear();
@@ -61018,13 +57993,7 @@ fn goal2_ift_fixture() -> (
     // substeps no longer inherit valuation-date conversion ineligibility.
     spec.conversion.window_start = spec.maturity_date;
     spec.conversion.window_end = spec.maturity_date;
-    let contract = resolve_contract(
-        spec.validate().unwrap(),
-        &calendar,
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap();
+    let contract = resolve_sse_2024(spec);
     let mut market = fixture_market(0.27);
     market.spot = 9.7;
     market.equity_surface.as_mut().unwrap().spot = market.spot;
@@ -61330,16 +58299,6 @@ fn goal2_ift_joint_calibration_initial_solution_and_missing_credit() {
     assert_eq!(restored.calibrated_market, report.calibrated_market);
 }
 
-fn cycle3_resolve(spec: ConvertibleBondSpec) -> ccb::ResolvedConvertibleBond {
-    resolve_contract(
-        spec.validate().unwrap(),
-        &ChinaExchangeCalendar::sse_2024().unwrap(),
-        Date::from_ymd(2024, 1, 3).unwrap(),
-        None,
-    )
-    .unwrap()
-}
-
 #[test]
 fn cycle3_corporate_action_continuation_and_ift_match_reference_engines() {
     let date = Date::from_ymd(2024, 6, 11).unwrap();
@@ -61373,7 +58332,7 @@ fn cycle3_corporate_action_continuation_and_ift_match_reference_engines() {
         let mut spec = hand_spec();
         spec.conversion.window_start = spec.maturity_date;
         spec.corporate_actions.push(action.clone());
-        let contract = cycle3_resolve(spec);
+        let contract = resolve_sse_2024(spec);
         let lattice = price_tf_lattice(
             &contract,
             &market,
@@ -61556,7 +58515,7 @@ fn cycle3_zero_notice_call_preserves_conversion_and_extinguishes_debt() {
                 clean_price: false,
                 call_waivers: vec![],
             });
-            let contract = cycle3_resolve(spec);
+            let contract = resolve_sse_2024(spec);
             let config = AfvPdeConfig {
                 spot_nodes: 81,
                 time_steps: 80,
@@ -61632,7 +58591,7 @@ fn cycle3_zero_notice_call_preserves_conversion_and_extinguishes_debt() {
 
 #[test]
 fn cycle3_coupled_greeks_match_vanilla_derivatives_without_repricing() {
-    let contract = cycle3_resolve(hand_spec());
+    let contract = resolve_sse_2024(hand_spec());
     let mut market = fixture_market(0.25);
     market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
     for (t, df) in market
@@ -61747,7 +58706,7 @@ fn cycle3_coupled_counter_shadows_match_seeded_history_differences() {
         trigger: Some(put_rule),
         clean_price: false,
     });
-    let base = cycle3_resolve(spec);
+    let base = resolve_sse_2024(spec);
     let config = ccb::CoupledClausePdeConfig {
         spot_nodes: 81,
         time_steps_per_year: 64,
@@ -61806,7 +58765,7 @@ fn cycle3_coupled_dispatch_unscales_face_and_calibrates() {
     let mut spec = hand_spec();
     spec.face_per_unit = 1000.0;
     spec.conversion.initial_ratio = 100.0;
-    let contract = cycle3_resolve(spec);
+    let contract = resolve_sse_2024(spec);
     let market = fixture_market(0.25);
     let config = ccb::CoupledClausePdeConfig {
         spot_nodes: 61,
@@ -61872,7 +58831,7 @@ fn cycle3_coupled_dispatch_unscales_face_and_calibrates() {
 
 #[test]
 fn cycle3_coupled_capability_matches_pricing_validation() {
-    let base = cycle3_resolve(hand_spec());
+    let base = resolve_sse_2024(hand_spec());
     let market = fixture_market(0.25);
     let config = ccb::CoupledClausePdeConfig::default();
     assert_eq!(
@@ -61991,7 +58950,7 @@ fn cycle3_coupled_capability_matches_pricing_validation() {
     });
     unsupported.push(spec);
     for spec in unsupported {
-        let contract = cycle3_resolve(spec);
+        let contract = resolve_sse_2024(spec);
         assert!(matches!(
             evaluate_engine_capability(&contract, &market, &CbModel::CoupledClauseAfv(config)),
             ComputedEngineCapability::Unsupported { .. }
@@ -62011,7 +58970,7 @@ fn cycle3_corporate_action_cash_is_added_to_continuation_once() {
         factor: 2.0,
         source_id: "cash-split".into(),
     });
-    let mut contract = cycle3_resolve(spec);
+    let mut contract = resolve_sse_2024(spec);
     let event = contract
         .event_book
         .events
@@ -62088,7 +59047,7 @@ fn adversarial_coupled_conversion_extinguishes_cash_claim() {
         if let Some(action) = action.clone() {
             spec.corporate_actions.push(action);
         }
-        let contract = cycle3_resolve(spec);
+        let contract = resolve_sse_2024(spec);
         let result = ccb::price_coupled_clause_afv_pde(
             &contract,
             &market,
@@ -62139,7 +59098,7 @@ fn adversarial_notice_option_premium_does_not_extinguish_cash() {
             hard_protection_until: None,
             call_waivers: vec![],
         });
-        let contract = cycle3_resolve(spec);
+        let contract = resolve_sse_2024(spec);
         let config = AfvPdeConfig {
             spot_nodes: 81,
             time_steps: 80,
@@ -62224,7 +59183,7 @@ fn adversarial_unconditional_call_waiver_preserves_put_state_and_observation_ord
         ..adversarial_coupled_config()
     };
     let price = |spec| {
-        let mut contract = cycle3_resolve(spec);
+        let mut contract = resolve_sse_2024(spec);
         contract
             .state
             .trigger_counters
@@ -62261,7 +59220,7 @@ fn adversarial_ift_mandatory_principal_scaling_and_terminal_active_set() {
         include_convergence: false,
         ..Default::default()
     };
-    let mut contract = cycle3_resolve(hand_spec());
+    let mut contract = resolve_sse_2024(hand_spec());
     contract.state.outstanding_principal = 70.0;
     let mut market = fixture_market(0.0);
     market.discount_curve.discounts.fill(1.0);
@@ -62317,7 +59276,7 @@ fn adversarial_ift_mandatory_principal_scaling_and_terminal_active_set() {
     }
     let mut spec = hand_spec();
     spec.conversion.window_start = spec.maturity_date;
-    let contract = cycle3_resolve(spec);
+    let contract = resolve_sse_2024(spec);
     market.spot = 10.1;
     market.equity_surface.as_mut().unwrap().spot = market.spot;
     let config = AfvPdeConfig {
@@ -62346,7 +59305,7 @@ fn adversarial_coupled_uses_adjusted_terminal_cash_date() {
         ex_coupon_days: 0,
         fixing_date: None,
     });
-    let contract = cycle3_resolve(spec);
+    let contract = resolve_sse_2024(spec);
     let mut market = fixture_market(0.0);
     market.spot = 0.1;
     market.equity_surface.as_mut().unwrap().spot = market.spot;
@@ -62388,7 +59347,7 @@ fn adversarial_exercise_cash_components_follow_binding_decisions() {
         ..Default::default()
     };
     let price =
-        |spec| price_afv_pde(&cycle3_resolve(spec), &market, &config, &diagnostics).unwrap();
+        |spec| price_afv_pde(&resolve_sse_2024(spec), &market, &config, &diagnostics).unwrap();
     let mut spec = hand_spec();
     let base = price(spec.clone());
     assert!(base.total_price > 100.0 && base.bond_floor < 90.0);
@@ -62418,7 +59377,7 @@ fn adversarial_exercise_cash_components_follow_binding_decisions() {
     assert_eq!(called.total_price, 100.0);
     assert_eq!(called.bond_floor, 100.0);
     let coupled = ccb::price_coupled_clause_afv_pde(
-        &cycle3_resolve(spec),
+        &resolve_sse_2024(spec),
         &market,
         &adversarial_coupled_config(),
     )
@@ -62441,7 +59400,7 @@ fn adversarial_coupled_deterministic_default_absorbs_continuation() {
         spec.default_terms.default_date = Some(date);
         spec.default_terms.recovery_rate = 0.4;
         let result = ccb::price_coupled_clause_afv_pde(
-            &cycle3_resolve(spec),
+            &resolve_sse_2024(spec),
             &market,
             &adversarial_coupled_config(),
         )
@@ -62484,7 +59443,7 @@ fn adversarial_same_date_noncommuting_corporate_jumps_use_reverse_order() {
                 source_id: "cash-dividend".into(),
             });
         }
-        let contract = cycle3_resolve(spec);
+        let contract = resolve_sse_2024(spec);
         let mut market = fixture_market(0.0);
         market.spot = 20.0;
         market.equity_surface.as_mut().unwrap().spot = market.spot;
@@ -62584,7 +59543,7 @@ fn adversarial_ift_clamped_jumps_and_zero_coupon_theta_count_actual_solves() {
                 amount: 1000.0,
             });
         }
-        let contract = cycle3_resolve(spec);
+        let contract = resolve_sse_2024(spec);
         let config = AfvPdeConfig {
             spot_nodes: 41,
             time_steps: 40,
@@ -62610,7 +59569,7 @@ fn adversarial_ift_clamped_jumps_and_zero_coupon_theta_count_actual_solves() {
             (result.bond_floor_delta - (up.bond_floor - down.bond_floor) / (2.0 * h)).abs() < 1e-6
         );
     }
-    let contract = cycle3_resolve(hand_spec());
+    let contract = resolve_sse_2024(hand_spec());
     let market = fixture_market(0.2);
     let config = AfvPdeConfig {
         spot_nodes: 41,
@@ -62680,13 +59639,7 @@ fn adversarial_lsmc_respects_exchange_holidays_and_inclusive_call_protection() {
             hard_protection_until: protected.then_some(end),
             call_waivers: vec![],
         });
-        let contract = resolve_contract(
-            spec.validate().unwrap(),
-            &ChinaExchangeCalendar::sse_2024().unwrap(),
-            valuation,
-            None,
-        )
-        .unwrap();
+        let contract = resolve_at(spec, &ChinaExchangeCalendar::sse_2024().unwrap(), valuation);
         let result = price_lsmc_cb(
             &contract,
             &market,
@@ -62733,7 +59686,7 @@ fn w10_persistent_reset_layers_keep_owner_specific_strikes_and_budgets() {
             statutory_floor: None,
         });
     }
-    let c = resolve_contract(s.validate().unwrap(), &calendar, valuation, None).unwrap();
+    let c = resolve_at(s, &calendar, valuation);
     let m = hand_market(8.0, 0.0);
     let request = DiagnosticsRequest {
         include_convergence: false,
@@ -62806,7 +59759,7 @@ fn w11_delivery_exact_decimal_entitlement_keeps_independent_ratios() {
     };
     for ratio in [100.0 / 30.0, 3.333333333333333, 3.4] {
         raw.conversion.initial_ratio = ratio;
-        let c = resolve_contract(raw.clone().validate().unwrap(), &calendar, date, None).unwrap();
+        let c = resolve_at(raw.clone(), &calendar, date);
         let d = ccb::resolve_conversion_delivery(&c, date, 30.0, 10.0, &policy).unwrap();
         if ratio == 100.0 / 30.0 {
             assert_eq!((d.shares, d.fixed_cash), (100.0, 0.0));

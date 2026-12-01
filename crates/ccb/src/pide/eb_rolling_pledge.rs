@@ -90,6 +90,44 @@ impl Layout {
             + j
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layout_index(
+    histories: usize,
+    levels: usize,
+    contexts: usize,
+    nodes: usize,
+    r: usize,
+    h: usize,
+    g: usize,
+    c: usize,
+    z: usize,
+    j: usize,
+) -> usize {
+    Layout {
+        histories,
+        levels,
+        contexts,
+        nodes,
+    }
+    .index(r, h, g, c, z, j)
+}
+
+pub(crate) fn layout_cells(
+    histories: usize,
+    levels: usize,
+    contexts: usize,
+    nodes: usize,
+    strikes: usize,
+) -> Option<usize> {
+    Layout {
+        histories,
+        levels,
+        contexts,
+        nodes,
+    }
+    .cells(strikes)
+}
 struct PledgeContext<'a> {
     rolling: RollingContext<'a>,
     terms: &'a EbRollingCollateralTerms<'a>,
@@ -1374,41 +1412,4 @@ fn frozen_rate_bound(
         return Err(invalid("unrepresentable frozen collateral generator"));
     }
     Ok(nu)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn checked_collateral_layout_preserves_name_and_cohort_order() {
-        let layout = Layout {
-            histories: 2,
-            levels: 3,
-            contexts: 2,
-            nodes: 5,
-        };
-        let mut next = 0;
-        for r in 0..2 {
-            for h in 0..2 {
-                for g in 0..3 {
-                    for c in 0..2 {
-                        for state in [
-                            EbNameState::BothAlive,
-                            EbNameState::IssuerDefaulted,
-                            EbNameState::UnderlyingDefaulted,
-                            EbNameState::BothDefaulted,
-                        ] {
-                            for j in 0..5 {
-                                assert_eq!(layout.index(r, h, g, c, state.index(), j), next);
-                                next += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        assert_eq!(layout.cells(2), Some(next));
-        assert_eq!(layout.cells(usize::MAX), None);
-    }
 }

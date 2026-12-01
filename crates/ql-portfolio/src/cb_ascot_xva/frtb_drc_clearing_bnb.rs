@@ -10,14 +10,15 @@
 //! heap allocations or `Dual2<Q>` instantiation on pruned subtrees.
 
 use super::qccp_clearing_frtb_bnb::{
-    Fnv1a64, Iv, IvScratch, PreparedMemberGroup, QccpClearingFrtbBnbError, QccpClearingFrtbBook,
-    QccpClearingFrtbCapStatus, QccpClearingFrtbContext, QccpClearingFrtbParity,
-    QccpClearingFrtbRoute, QccpClearingFrtbSearchStatus, account_route_weight, book_scale_and_cost,
-    canon_f64_cmp, canonical_f64_bits, checked_product, compare_f64, compare_jet, compare_qccp,
-    compare_sbm, compression_cost, compression_scale, dedup_accounts, dedup_books, dedup_funds,
-    dedup_hedges, dedup_lots, dedup_routes, default_fund_scale, div_by_unit, invalid,
-    iv_qccp_k_cm_spec, iv_sbm_charge, map_xva_leaf_err, map_xva_prepare_err, non_finite,
-    risk_class_tag, symmetrize_jet, symmetrize_qccp_report, symmetrize_sbm_report,
+    DecisionTieBreak, Fnv1a64, Iv, IvScratch, PreparedMemberGroup, QccpClearingFrtbBnbError,
+    QccpClearingFrtbBook, QccpClearingFrtbCapStatus, QccpClearingFrtbContext,
+    QccpClearingFrtbParity, QccpClearingFrtbRoute, QccpClearingFrtbSearchStatus,
+    account_route_weight, book_scale_and_cost, canon_f64_cmp, canonical_f64_bits, checked_product,
+    compare_f64, compare_jet, compare_qccp, compare_sbm, compression_cost, compression_scale,
+    decision_cmp, dedup_accounts, dedup_books, dedup_funds, dedup_hedges, dedup_lots, dedup_routes,
+    default_fund_scale, div_by_unit, invalid, iv_qccp_k_cm_spec, iv_sbm_charge, map_xva_leaf_err,
+    map_xva_prepare_err, non_finite, risk_class_tag, symmetrize_jet, symmetrize_qccp_report,
+    symmetrize_sbm_report,
 };
 use ql_ad::{Dual2, Real};
 use ql_xva::{
@@ -1662,34 +1663,29 @@ fn evaluate_leaf<const Q: usize>(
     Ok(evaluate_leaf_outcome(p, rank)?.ok())
 }
 
-#[inline]
-fn decision_key_cmp(
-    a_val: f64,
-    a: &FrtbDrcClearingDecision,
-    b_val: f64,
-    b: &FrtbDrcClearingDecision,
-) -> Ordering {
-    canon_f64_cmp(a_val, b_val)
-        .then_with(|| a.compression_lot.cmp(&b.compression_lot))
-        .then_with(|| a.drc_hedge_overlay.cmp(&b.drc_hedge_overlay))
-        .then_with(|| a.route.cmp(&b.route))
-        .then_with(|| a.book.cmp(&b.book))
-        .then_with(|| {
-            a.client_account_route
-                .unwrap_or(usize::MAX)
-                .cmp(&b.client_account_route.unwrap_or(usize::MAX))
-        })
-        .then_with(|| a.default_fund_route.cmp(&b.default_fund_route))
-        .then_with(|| a.rank.cmp(&b.rank))
-}
-
-fn decision_cmp<const Q: usize>(a: &Leaf<Q>, b: &Leaf<Q>) -> Ordering {
-    decision_key_cmp(
-        a.objective_value,
-        &a.decision,
-        b.objective_value,
-        &b.decision,
-    )
+impl DecisionTieBreak for FrtbDrcClearingDecision {
+    #[inline]
+    fn tie_break_key(
+        &self,
+    ) -> (
+        u32,
+        usize,
+        QccpClearingFrtbRoute,
+        QccpClearingFrtbBook,
+        usize,
+        usize,
+        usize,
+    ) {
+        (
+            self.compression_lot,
+            self.drc_hedge_overlay,
+            self.route,
+            self.book,
+            self.client_account_route.unwrap_or(usize::MAX),
+            self.default_fund_route,
+            self.rank,
+        )
+    }
 }
 
 #[inline(never)]
@@ -1902,26 +1898,6 @@ fn iv_drc_charge<const Q: usize>(
     total_drc
 }
 
-fn iv_qccp_k_cm<const Q: usize>(
-    p: &PreparedFrtbDrcClearingBnb<Q>,
-    comp_scale: f64,
-    a_range: Range<usize>,
-    f_range: Range<usize>,
-    scratch: &mut IvScratch,
-) -> Iv {
-    iv_qccp_k_cm_spec::<Q>(
-        &p.qccp,
-        &p.qccp_groups,
-        p.qccp_ccp_prefunded,
-        &p.axes.client_account_routes,
-        &p.axes.default_fund_routes,
-        comp_scale,
-        a_range,
-        f_range,
-        scratch,
-    )
-}
-
 #[derive(Clone, Copy)]
 struct SubtreeBounds {
     route_cap_lo: f64,
@@ -1970,7 +1946,17 @@ fn iv_eval_subtree<const Q: usize>(
     let drc_charge = iv_drc_charge(p, ov_topo, comp_scale, book_scale, &scratch.u_hull);
     let market_risk_iv = sbm_charge.add(Iv::point(p.base_rrao_total)).add(drc_charge);
     let route_cap = if route == QccpClearingFrtbRoute::Qccp {
-        let k_cm = iv_qccp_k_cm(p, comp_scale, a_range, f_range, scratch);
+        let k_cm = iv_qccp_k_cm_spec::<Q>(
+            &p.qccp,
+            &p.qccp_groups,
+            p.qccp_ccp_prefunded,
+            &p.axes.client_account_routes,
+            &p.axes.default_fund_routes,
+            comp_scale,
+            a_range,
+            f_range,
+            scratch,
+        );
         market_risk_iv.add(k_cm)
     } else {
         market_risk_iv
@@ -2042,11 +2028,12 @@ impl<const Q: usize> BnbState<Q> {
                 let candidate = lift_scalar_to_dual_leaf(p, decision, numbers, enclosures)?;
                 self.priced += 1;
                 self.fold_lo(candidate.interval.lo());
-                if self
-                    .best
-                    .as_ref()
-                    .is_none_or(|inc| decision_cmp(&candidate, inc) == Ordering::Less)
-                {
+                if self.best.as_ref().is_none_or(|inc| {
+                    decision_cmp(
+                        (candidate.objective_value, &candidate.decision),
+                        (inc.objective_value, &inc.decision),
+                    ) == Ordering::Less
+                }) {
                     self.best = Some(candidate);
                 }
                 Ok(())
@@ -2229,7 +2216,7 @@ fn run_full_grid_bnb_search<const Q: usize>(
                         ScalarLeafCheck::Feasible { numbers, .. } => {
                             let obj = numbers.objective;
                             if best_probe.as_ref().is_none_or(|(_, best_d, best_v)| {
-                                decision_key_cmp(obj, &probe_dec, *best_v, best_d) == Ordering::Less
+                                decision_cmp((obj, &probe_dec), (*best_v, best_d)) == Ordering::Less
                             }) {
                                 best_probe = Some((probe_rank, probe_dec, obj));
                             }
@@ -2359,10 +2346,12 @@ fn run_prefix_search<const Q: usize>(
                 global_lo = Some(
                     global_lo.map_or(candidate.interval.lo(), |g| g.min(candidate.interval.lo())),
                 );
-                if best
-                    .as_ref()
-                    .is_none_or(|b| decision_cmp(&candidate, b) == Ordering::Less)
-                {
+                if best.as_ref().is_none_or(|b| {
+                    decision_cmp(
+                        (candidate.objective_value, &candidate.decision),
+                        (b.objective_value, &b.decision),
+                    ) == Ordering::Less
+                }) {
                     best = Some(candidate);
                 }
             }

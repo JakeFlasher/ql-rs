@@ -1031,7 +1031,7 @@ pub fn evaluate_eb_rolling_panel(
     evaluate_eb_rolling_panel_with_work(prepared, physical_coordinates, &mut [0, 0])
 }
 
-fn evaluate_eb_rolling_panel_with_work(
+pub(crate) fn evaluate_eb_rolling_panel_with_work(
     prepared: &PreparedEbRollingPanel<'_>,
     physical_coordinates: &[f64],
     work: &mut [usize; 2],
@@ -1116,6 +1116,14 @@ fn evaluate_eb_rolling_panel_inner(
         out.branch_status.push(status);
     }
     Ok(out)
+}
+
+pub(crate) fn panel_evaluation_objective(
+    prepared: &PreparedEbRollingPanel<'_>,
+    z: &[f64],
+    work: &mut [usize; 2],
+) -> Result<f64, CcbError> {
+    Ok(panel_evaluation(prepared, z, work)?.objective)
 }
 
 fn panel_evaluation(
@@ -1786,184 +1794,4 @@ pub fn attribute_eb_rolling_pledge_panel_basis(
         calibration: fit,
         live_bond_attribution: attribution,
     })
-}
-
-#[cfg(test)]
-mod work_tests {
-    use super::*;
-    use crate::*;
-
-    #[test]
-    fn rejected_trials_and_failed_oas_retain_panel_work() {
-        let (contract, market, model, mut delivery, frozen) =
-            crate::pide::panel_work_tests::eb_fixture();
-        delivery.issuer_default =
-            EbPendingIssuerDefault::CashFractionOfFrozenElectionValue { recovery: 0.0 };
-        let collateral = EbRollingCollateralTerms {
-            share_levels: &[1.0],
-            initial_level: 0,
-            observation_dates: &[],
-            maintenance_rule: TriggerRule {
-                threshold: 0.8,
-                window_days: 1,
-                required_days: 1,
-                direction: TriggerDirection::AtMost,
-                missing_policy: MissingObservationPolicy::Skip,
-            },
-            initial_maintenance_history: None,
-            restore_coverage: 1.0,
-            liquidation_haircut: 0.1,
-            pending_segregated_fraction: 0.2,
-            pending_unsecured_recovery: 0.3,
-            pending_fixed_cash_recovery: 0.4,
-        };
-        let numerics = EbRollingPledgePideConfig {
-            rolling: CbRollingDeliveryPideConfig {
-                pide: JumpAfvPideConfig {
-                    afv: AfvPdeConfig {
-                        spot_nodes: 3,
-                        time_steps: 1,
-                        smoothing_width: 0.0,
-                        future_trigger_mode: FutureTriggerMode::ExactDiscreteState,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                positive_spot_bounds: (1.0, 200.0),
-                volatility_cap: 0.5,
-                subgrid: CbRollingSubgrid::CellAverage,
-            },
-            poisson_tail_tolerance: 1e-8,
-            max_uniformization_terms: 64,
-            max_collateral_states: 2,
-        };
-        let clauses = DeliveryClauseConfig::default();
-        let spreads = DeliverySpreads {
-            include_pending_share_oas: true,
-            ..Default::default()
-        };
-        let loadings = [EbRollingPanelLoading {
-            column: 0,
-            parameter: EbRollingPanelParameter::Primitive(EbRollingPledgeRiskParameter::Market(
-                EbTwoNameRiskParameter::LiquidityOas,
-            )),
-            coefficient: 1.0,
-        }];
-        let mut rows = [EbRollingPanelRow {
-            row_id: "rejected-work",
-            contract: &contract,
-            market: &market,
-            model: &model,
-            delivery: &delivery,
-            collateral: &collateral,
-            clauses: &clauses,
-            future_sessions: &[],
-            spreads,
-            numerics: &numerics,
-            instrument: EbRollingPanelInstrument::Bond(EbRollingPledgeClaim::FrozenDelivery {
-                delivery: &frozen,
-                state: EbNameState::BothAlive,
-                segregated_shares_at_election: 0.2,
-            }),
-            quote: DeliveryFitQuote::CashPerPosition {
-                target: 0.0,
-                weight: 1.0,
-                scale: 1.0,
-            },
-            loadings: &loadings,
-            oas_reference: None,
-        }];
-        let mut config = EbRollingPanelFitConfig {
-            solver: CbHybridDeliveryCalibrationConfig {
-                initial_shifts: vec![-2.0],
-                bounds: vec![(-2.0, 2.0)],
-                initial_damping: 1e-12,
-                max_iterations: 1,
-                ..Default::default()
-            },
-            transforms: vec![EbRollingPanelTransform::LogAbove { floor: 0.0 }],
-            quote_risk_method: EbRollingPanelRiskMethod::ExactSquareIft,
-            quote_tolerance: 1e-8,
-            inverse_backward_tolerance: 1e-8,
-            max_rows: 1,
-            max_total_work: 10_000,
-        };
-        let panel = prepare_eb_rolling_panel(&rows, &config).unwrap();
-        let target = evaluate_eb_rolling_panel(&panel, &[1.0])
-            .unwrap()
-            .native_quotes[0];
-        rows[0].quote = DeliveryFitQuote::CashPerPosition {
-            target,
-            weight: 1.0,
-            scale: 1.0,
-        };
-        let panel = prepare_eb_rolling_panel(&rows, &config).unwrap();
-        let mut initial_work = [0, 0];
-        let initial = panel_evaluation(&panel, &[-2.0], &mut initial_work).unwrap();
-        let mut rejected_work = [0, 0];
-        let rejected = panel_evaluation(&panel, &[2.0], &mut rejected_work).unwrap();
-        assert!(rejected.objective > initial.objective);
-        assert_eq!(initial_work, rejected_work);
-        assert!(initial_work[0] > 0 && initial_work[1] > 0);
-
-        // The first Newton trial overshoots; damping must spend more than one trial.
-        let fit = calibrate_eb_rolling_pledge_panel_joint(&panel).unwrap().fit;
-        assert_eq!(fit.iterations, 1);
-        assert!(fit.primal_rollbacks > 2 * initial_work[0]);
-        assert!(fit.transport_steps > 2 * initial_work[1]);
-        let total = fit.primal_rollbacks + fit.transport_steps;
-        config.max_total_work = total;
-        let panel = prepare_eb_rolling_panel(&rows, &config).unwrap();
-        let capped = calibrate_eb_rolling_pledge_panel_joint(&panel).unwrap().fit;
-        assert_eq!(capped.primal_rollbacks, fit.primal_rollbacks);
-        assert_eq!(capped.transport_steps, fit.transport_steps);
-        config.max_total_work = 2 * initial_work.iter().sum::<usize>();
-        let panel = prepare_eb_rolling_panel(&rows, &config).unwrap();
-        assert!(matches!(
-            calibrate_eb_rolling_pledge_panel_joint(&panel),
-            Err(CcbError::ResourceLimit(message)) if message == "rolling panel work budget"
-        ));
-
-        let reference = EbRollingPanelOasReference {
-            market: &market,
-            model: &model,
-            delivery: &delivery,
-            collateral: &collateral,
-            clauses: &clauses,
-            future_sessions: &[],
-            spreads,
-            bracket: (-0.01, 0.01),
-        };
-        rows[0].oas_reference = Some(&reference);
-        rows[0].quote = DeliveryFitQuote::Bond {
-            quote: CalibrationQuote {
-                target: 0.0,
-                bid: None,
-                ask: None,
-                weight: 1.0,
-                convention: QuoteConvention::Oas,
-                stale: false,
-                limit_hit: false,
-            },
-            scale: 1.0,
-        };
-        // Each failed bracket spends the row solve and both reference endpoints.
-        config.max_total_work = 6 * initial_work.iter().sum::<usize>();
-        let panel = prepare_eb_rolling_panel(&rows, &config).unwrap();
-        let mut work = [0, 0];
-        for attempts in 1..=2 {
-            assert!(matches!(
-                evaluate_eb_rolling_panel_with_work(&panel, &[0.1], &mut work),
-                Err(CcbError::InvalidInput(message))
-                    if message == "rolling OAS quote outside reference bracket"
-            ));
-            assert_eq!(work, initial_work.map(|n| 3 * attempts * n));
-        }
-        let spent = work;
-        assert!(matches!(
-            evaluate_eb_rolling_panel_with_work(&panel, &[0.1], &mut work),
-            Err(CcbError::ResourceLimit(message)) if message == "rolling panel work budget"
-        ));
-        assert_eq!(work, spent);
-    }
 }

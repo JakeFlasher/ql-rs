@@ -474,27 +474,7 @@ pub fn benchmark_frtb_drc_clearing_bnb_ordered(scale: usize, reversed: bool) -> 
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compact_and_wide_fixtures_have_expected_cardinalities_and_symmetric_parity() {
-        let small = prepare_frtb_drc_clearing_bnb(&fixture::<4>(false)).unwrap();
-        assert_eq!(small.cardinality(), 96);
-        let a = solve_frtb_drc_clearing_exhaustive(&small, small.cardinality()).unwrap();
-        let b = solve_frtb_drc_clearing_bnb(&small, small.cardinality()).unwrap();
-        for parity in [
-            compare_frtb_drc_clearing_reports(&a, &b).unwrap(),
-            compare_frtb_drc_clearing_reports(&b, &a).unwrap(),
-        ] {
-            assert_eq!(parity.parity_diff, 0.0);
-            assert!(parity.financial_bits_equal);
-        }
-        assert!(a.winner.is_some());
-        assert!(b.pruned_leaves > 0);
-
-        let wide = prepare_frtb_drc_clearing_bnb(&fixture::<24>(true)).unwrap();
-        assert_eq!(wide.cardinality(), 1_536);
-    }
+#[doc(hidden)]
+pub fn frtb_drc_clearing_fixture<const Q: usize>(wide: bool) -> FrtbDrcClearingBnbSpec<Q> {
+    fixture::<Q>(wide)
 }

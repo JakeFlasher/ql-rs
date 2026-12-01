@@ -547,7 +547,8 @@ impl ExactDot {
         )
     }
 }
-fn exact_dot(values: impl IntoIterator<Item = (f64, f64)>) -> f64 {
+#[doc(hidden)]
+pub fn exact_dot(values: impl IntoIterator<Item = (f64, f64)>) -> f64 {
     let mut terms = values.into_iter().filter(|(x, y)| *x != 0.0 && *y != 0.0);
     let Some((x, y)) = terms.next() else {
         return 0.0;
@@ -1265,36 +1266,4 @@ pub fn try_evaluate_gregory_bilateral_simm_vs_ccp_mva<T: Real>(
         return Err(E::Numerical("MVA output".into()));
     }
     Ok(report)
-}
-
-#[cfg(test)]
-mod exact_reduction_tests {
-    use super::exact_dot;
-
-    #[test]
-    fn products_keep_overflow_underflow_and_rounding_residuals_until_cancellation() {
-        for order in [
-            [0, 1, 2],
-            [0, 2, 1],
-            [1, 0, 2],
-            [1, 2, 0],
-            [2, 0, 1],
-            [2, 1, 0],
-        ] {
-            let terms = [(1e308, 1e308), (1e-100, 1.0), (-1e308, 1e308)];
-            assert_eq!(
-                exact_dot(order.map(|i| terms[i])).to_bits(),
-                1e-100_f64.to_bits()
-            );
-        }
-        let tiny = f64::from_bits(1);
-        assert_eq!(
-            exact_dot([(tiny, 0.5), (tiny, 0.5)]).to_bits(),
-            tiny.to_bits()
-        );
-        assert_eq!(
-            exact_dot([(1.0 + f64::EPSILON, 1.0 - f64::EPSILON), (-1.0, 1.0)]),
-            -f64::EPSILON.powi(2)
-        );
-    }
 }

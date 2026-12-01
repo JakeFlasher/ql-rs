@@ -3,29 +3,8 @@
 //! fixtures; the comparison harness still executes the same value on both
 //! paths, so registry smoke tests remain useful in debug builds.
 
-use crate::harness::{BenchConfig, ComparisonRow, run_comparison};
+use crate::harness::{ComparisonRow, run_single_sample_row as row};
 use ql_ad::Real;
-
-fn row(
-    id: &'static str,
-    description: &'static str,
-    scale: usize,
-    tol: f64,
-    f: impl Fn() -> f64 + Copy,
-) -> ComparisonRow {
-    run_comparison(
-        id,
-        description,
-        BenchConfig {
-            warmup_iters: 0,
-            samples: 1,
-            iters_per_sample: scale.max(1),
-        },
-        tol,
-        f,
-        f,
-    )
-}
 
 pub fn benchmark_mvncdf_plackett_expm_frechet_aaa(scale: usize) -> ComparisonRow {
     row(

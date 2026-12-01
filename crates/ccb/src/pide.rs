@@ -2,7 +2,7 @@
 //! contract unit; primary deltas are with respect to the raw primary share.
 mod eb_panel;
 pub use eb_panel::*;
-mod eb_rolling_pledge;
+pub(crate) mod eb_rolling_pledge;
 pub mod price_cage_mm_arb;
 pub mod regime_delisting_lending;
 mod rolling_delivery;
@@ -7154,7 +7154,7 @@ fn small_solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Result<Vec<f64>, CbPric
 
 /// Fixed physical-order Cholesky; skipped zero pivots define a principal
 /// fixed-rank chart. Reconstruction checks also police every tangent direction.
-fn raw_covariance_factor(
+pub(crate) fn raw_covariance_factor(
     c: [[JumpJet; 3]; 3],
 ) -> Result<(Vec<[JumpJet; 3]>, [bool; 32]), CbPricingError> {
     if c.iter()
@@ -7245,6 +7245,39 @@ struct RawMomentRow {
     min_weight: f64,
     unavailable: [bool; 32],
 }
+#[allow(clippy::type_complexity)]
+pub(crate) fn raw_moment_row_nodes(
+    mu: [JumpJet; 3],
+    cov: [[JumpJet; 3]; 3],
+    dt: f64,
+    n: &AhRawAfxNumerics,
+) -> Result<(Vec<([JumpJet; 3], JumpJet)>, f64), CbPricingError> {
+    let row = raw_moment_row(mu, cov, dt, n)?;
+    Ok((row.nodes, row.residual))
+}
+
+pub(crate) fn eval_pending_basis_bridge(
+    spots: Vec<f64>,
+    share: Vec<f64>,
+    share_cash: Vec<f64>,
+    cash: Vec<f64>,
+    recovery: Vec<f64>,
+    query_spot: f64,
+) -> Result<[f64; 4], CbPricingError> {
+    let bridge = PendingBasisBridge {
+        work: 0,
+        spots,
+        basis: DeliveryBasis {
+            share: share.into_iter().map(jc).collect(),
+            share_cash: share_cash.into_iter().map(jc).collect(),
+            cash: cash.into_iter().map(jc).collect(),
+            recovery: recovery.into_iter().map(jc).collect(),
+        },
+        deterministic: None,
+    };
+    bridge.evaluate(query_spot).map(|(values, _, _)| values)
+}
+
 fn raw_moment_row(
     mu: [JumpJet; 3],
     cov: [[JumpJet; 3]; 3],
@@ -8624,7 +8657,7 @@ impl Default for EbTwoNamePideConfig {
     }
 }
 impl EbNameState {
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         match self {
             Self::BothAlive => 0,
             Self::IssuerDefaulted => 1,
@@ -10505,451 +10538,4 @@ pub(crate) fn eb_price_measured(
         },
         context.work.get(),
     ))
-}
-
-#[cfg(test)]
-mod kernel_tests {
-    use super::*;
-    #[test]
-    fn raw_cholesky_and_moving_support_tangents_include_every_moment() {
-        let n = AhRawAfxNumerics {
-            normal_quadrature_order: 5,
-            ..Default::default()
-        };
-        for rank in 0..=3 {
-            let sig = [
-                if rank > 0 { 0.2 } else { 0.0 },
-                if rank > 1 { 0.2 } else { 0.0 },
-                if rank > 2 { 0.2 } else { 0.0 },
-            ];
-            let cov = std::array::from_fn(|i| {
-                std::array::from_fn(|j| {
-                    let mut c = jc(if i == j { sig[i] * sig[j] * 0.07 } else { 0.0 });
-                    if i == 0 && j == 1 || i == 1 && j == 0 {
-                        c.d[0] = sig[i] * sig[j] * 0.07;
-                    }
-                    c
-                })
-            });
-            let (factor, bad) = raw_covariance_factor(cov).unwrap();
-            assert_eq!(factor.len(), rank);
-            assert!(!bad[0]);
-            let row = raw_moment_row([jc(0.03), jc(0.01), jc(0.02)], cov, 0.07, &n).unwrap();
-            assert!(row.residual < 1e-11);
-            let mass = row.nodes.iter().fold(jc(0.0), |s, (_, p)| s + *p);
-            assert!((mass.val - 1.0).abs() < 1e-12);
-            assert!(mass.d[0].abs() < 1e-10);
-            if rank == 3 {
-                let value = |row: &RawMomentRow| {
-                    row.nodes.iter().fold(jc(0.0), |s, (m, p)| {
-                        s + *p * (m[0] * m[1] - 1.01).max_val(jc(0.0))
-                    })
-                };
-                let actual = value(&row);
-                let h = 1e-5;
-                let mut up = cov;
-                let mut down = cov;
-                up[0][1].val += h * 0.04 * 0.07;
-                up[1][0] = up[0][1];
-                down[0][1].val -= h * 0.04 * 0.07;
-                down[1][0] = down[0][1];
-                let fd =
-                    (value(&raw_moment_row([jc(0.03), jc(0.01), jc(0.02)], up, 0.07, &n).unwrap())
-                        .val
-                        - value(
-                            &raw_moment_row([jc(0.03), jc(0.01), jc(0.02)], down, 0.07, &n)
-                                .unwrap(),
-                        )
-                        .val)
-                        / (2.0 * h);
-                assert!((actual.d[0] - fd).abs() < 1e-7, "{} vs {fd}", actual.d[0]);
-            }
-        }
-        let mut covariance = [[jc(0.0); 3]; 3];
-        covariance[0][0] = jc(0.04);
-        covariance[1][1].d[0] = 1.0;
-        assert!(raw_covariance_factor(covariance).unwrap().1[0]);
-        covariance[1][1].val = -0.01;
-        assert!(raw_covariance_factor(covariance).is_err());
-    }
-    #[test]
-    fn bridge_queries_reject_negative_and_upper_out_of_domain() {
-        let b = PendingBasisBridge {
-            work: 0,
-            spots: vec![0.0, 1.0, 2.0],
-            basis: DeliveryBasis {
-                share: vec![jc(0.0), jc(1.0), jc(2.0)],
-                share_cash: vec![jc(0.0); 3],
-                cash: vec![jc(1.0); 3],
-                recovery: vec![jc(0.0); 3],
-            },
-            deterministic: None,
-        };
-        assert!(b.evaluate(-0.01).is_err());
-        assert!(b.evaluate(2.01).is_err());
-        assert!(b.evaluate(f64::NAN).is_err());
-        assert_eq!(b.evaluate(0.0).unwrap().0[0], 0.0);
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod panel_work_tests {
-    use super::*;
-    use crate::*;
-
-    #[test]
-    fn work_sink_retains_failed_steps_enforces_both_limits_and_restores_scope() {
-        let mut work = [0, 0];
-        let result: Result<(), CbPricingError> =
-            with_pide_work(&mut work, [3, 20], 23, "test work budget", || {
-                charge_pide_work(1, 7)?;
-                charge_pide_work(1, 5)?;
-                Err(invalid("partial row"))
-            });
-        assert!(matches!(result, Err(CbPricingError::InvalidRequest(_))));
-        assert_eq!(work, [2, 12]);
-        for (limits, total, next) in [
-            ([2, 20], 23, (1, 0)),
-            ([3, 12], 23, (0, 1)),
-            ([3, 20], 14, (0, 1)),
-        ] {
-            let result = with_pide_work(&mut work, limits, total, "test work budget", || {
-                // Even a root finder swallowing the error cannot discard the budget failure.
-                let _ = charge_pide_work(next.0, next.1);
-                Ok(())
-            });
-            assert!(matches!(result, Err(CbPricingError::ResourceLimit(_))));
-            assert_eq!(work, [2, 12]);
-        }
-        assert!(charge_pide_work(usize::MAX, usize::MAX).is_ok());
-        with_pide_work(&mut work, [3, 20], 23, "test work budget", || {
-            charge_pide_work(1, 8)
-        })
-        .unwrap();
-        assert_eq!(work, [3, 20]);
-    }
-
-    pub(crate) fn eb_fixture() -> (
-        ResolvedConvertibleBond,
-        ConvertibleMarketSnapshot,
-        EbTwoNameJumpModel,
-        EbTwoNameDeliveryPolicy,
-        ResolvedConversionDelivery,
-    ) {
-        let valuation = Date::from_ymd(2024, 1, 3).unwrap();
-        let maturity = valuation.add_days(2);
-        let spec = ConvertibleBondSpec {
-            schema_version: CbSchemaVersion::default(),
-            id: InstrumentId::new("panel-work").unwrap(),
-            venue: Venue::Sse,
-            currency: Currency::Cny,
-            instrument_class: InstrumentClass::PublicOffering,
-            credit_support: CreditSupport::default(),
-            transfer_restrictions: Default::default(),
-            conversion_settlement: ConversionSettlementTerms::default(),
-            face_per_unit: 100.0,
-            issue_date: valuation.add_days(-1),
-            accrual_start_date: None,
-            listing_date: valuation,
-            maturity_date: maturity,
-            coupons: vec![],
-            conversion: ConversionTerms {
-                exchangeable_dividend_rule: Default::default(),
-                window_start: maturity,
-                window_end: maturity,
-                initial_ratio: 1.0,
-                initial_price: 100.0,
-                minimum_units: 1.0,
-                fractional_cash_in_lieu: true,
-                settlement_lag_days: 0,
-                accrued_interest: false,
-                mandatory_conversion_date: None,
-                suspension_windows: vec![],
-            },
-            issuer_calls: vec![],
-            holder_puts: vec![],
-            resets: vec![],
-            make_whole: None,
-            corporate_actions: vec![],
-            default_terms: DefaultTerms::default(),
-            maturity_redemption_pct: 100.0,
-            final_coupon_included_in_redemption: false,
-        };
-        let calendar = ChinaExchangeCalendar::from_version(CalendarVersion {
-            id: "panel-work".into(),
-            venue: Venue::Sse,
-            valid_from: valuation.add_days(-10),
-            valid_to: maturity.add_days(10),
-            release_date: valuation,
-            revision: 1,
-            source: "test".into(),
-        })
-        .unwrap();
-        let contract =
-            resolve_contract(spec.validate().unwrap(), &calendar, valuation, None).unwrap();
-        let market = ConvertibleMarketSnapshot::try_new(
-            valuation,
-            Venue::Sse,
-            Currency::Cny,
-            DiscountCurveSnapshot {
-                reference_date: valuation,
-                times: vec![1.0],
-                discounts: vec![(-0.02_f64).exp()],
-                extrapolation: CurveExtrapolation::FlatForward,
-            },
-            None,
-            Some(EquityVolSnapshot {
-                valuation_date: valuation,
-                spot: 80.0,
-                flat_volatility: 0.2,
-                min_time: 0.0,
-                max_time: 1.0,
-            }),
-            80.0,
-            vec![],
-            None,
-            None,
-        )
-        .unwrap();
-        let model = EbTwoNameJumpModel {
-            intensities: EbMarkedIntensityCurve {
-                end_times: vec![1.0],
-                issuer_only: vec![0.2],
-                underlying_only: vec![0.1],
-                common: vec![0.05],
-            },
-            issuer_only_stock_loss: 0.2,
-            nondefault_jumps: None,
-            live_default: EbLiveDefaultSettlement::CashFractionOfPrincipal { recovery: 0.4 },
-        };
-        let policy = EbTwoNameDeliveryPolicy {
-            issuer_default: EbPendingIssuerDefault::CashFractionOfFrozenElectionValue {
-                recovery: 0.4,
-            },
-            dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
-            adjust_elected_shares_for_corporate_actions: true,
-        };
-        let delivery = ResolvedConversionDelivery {
-            election_date: valuation,
-            settlement_date: maturity,
-            shares: 1.0,
-            fixed_cash: 5.0,
-            election_value_for_recovery: 85.0,
-        };
-        (contract, market, model, policy, delivery)
-    }
-
-    #[test]
-    fn eb_refinement_and_failed_internal_transport_retain_panel_work() {
-        let (contract, market, model, policy, delivery) = eb_fixture();
-        let numerics = EbTwoNamePideConfig {
-            spot_nodes: 3,
-            time_steps_per_year: 8,
-            ..Default::default()
-        };
-        let price = |n: &EbTwoNamePideConfig| {
-            price_eb_two_name_jump_delivery_with_tangents(
-                &contract,
-                &market,
-                &model,
-                EbTwoNameClaim::FrozenDelivery {
-                    delivery: &delivery,
-                    state: EbNameState::BothAlive,
-                },
-                &policy,
-                &DeliveryClauseConfig::default(),
-                DeliverySpreads::default(),
-                n,
-                &EbTwoNameTangentRequest { parameters: &[] },
-            )
-        };
-        let mut coarse_work = [0, 0];
-        let coarse = with_pide_work(
-            &mut coarse_work,
-            [u64::MAX; 2],
-            u64::MAX,
-            "test work budget",
-            || price(&numerics),
-        )
-        .unwrap();
-        let fine_numerics = EbTwoNamePideConfig {
-            spot_nodes: 2 * numerics.spot_nodes - 1,
-            time_steps_per_year: 2 * numerics.time_steps_per_year,
-            ..numerics.clone()
-        };
-        let mut fine_work = [0, 0];
-        let fine = with_pide_work(
-            &mut fine_work,
-            [u64::MAX; 2],
-            u64::MAX,
-            "test work budget",
-            || price(&fine_numerics),
-        )
-        .unwrap();
-        assert_eq!(coarse_work[0], 1);
-        assert_eq!(fine_work[0], 1);
-        assert_eq!(coarse_work[1], coarse.transport_steps as u64);
-        assert_eq!(fine_work[1], fine.transport_steps as u64);
-        let mut checked = EbTwoNamePideConfig {
-            validate_refinement: true,
-            ..numerics.clone()
-        };
-        let mut checked_work = [0, 0];
-        let report = with_pide_work(
-            &mut checked_work,
-            [u64::MAX; 2],
-            u64::MAX,
-            "test work budget",
-            || price(&checked),
-        )
-        .unwrap();
-        assert_eq!(checked_work, [2, coarse_work[1] + fine_work[1]]);
-        assert_eq!(report.dirty_value, coarse.dirty_value);
-        assert_eq!(
-            report.refinement_price_change,
-            Some(fine.dirty_value - coarse.dirty_value)
-        );
-
-        let (_, coarse_uniformization_work) = eb_price_measured(
-            &contract,
-            &market,
-            &model,
-            EbTwoNameClaim::FrozenDelivery {
-                delivery: &delivery,
-                state: EbNameState::BothAlive,
-            },
-            &policy,
-            None,
-            &DeliveryClauseConfig::default(),
-            DeliverySpreads::default(),
-            &numerics,
-            &EbTwoNameTangentRequest { parameters: &[] },
-            &[],
-            None,
-        )
-        .unwrap();
-        // The coarse solve succeeds; the refinement fails after real transport.
-        checked.max_transport_work = coarse_uniformization_work;
-        let mut partial = [0, 0];
-        assert!(matches!(
-            with_pide_work(
-                &mut partial,
-                [u64::MAX; 2],
-                u64::MAX,
-                "test work budget",
-                || price(&checked)
-            ),
-            Err(CbPricingError::ResourceLimit(_))
-        ));
-        assert_eq!(partial[0], 2);
-        assert!(partial[1] > coarse_work[1] && partial[1] < checked_work[1]);
-
-        let broken = EbTwoNamePideConfig {
-            max_uniformization_terms: 1,
-            ..numerics
-        };
-        let before = partial;
-        assert!(matches!(
-            with_pide_work(
-                &mut partial,
-                [u64::MAX; 2],
-                u64::MAX,
-                "test work budget",
-                || price(&broken)
-            ),
-            Err(CbPricingError::Solver(_))
-        ));
-        assert_eq!(partial[0], before[0] + 1);
-        assert!(partial[1] > before[1]);
-        let mut capped = [0, 0];
-        assert!(matches!(
-            with_pide_work(&mut capped, [1, u64::MAX], u64::MAX, "test work budget", || price(&checked)),
-            Err(CbPricingError::ResourceLimit(message)) if message == "test work budget"
-        ));
-        assert_eq!(capped, coarse_work);
-
-        let collateral = EbRollingCollateralTerms {
-            share_levels: &[1.0],
-            initial_level: 0,
-            observation_dates: &[],
-            maintenance_rule: TriggerRule {
-                threshold: 0.8,
-                window_days: 1,
-                required_days: 1,
-                direction: TriggerDirection::AtMost,
-                missing_policy: MissingObservationPolicy::Skip,
-            },
-            initial_maintenance_history: None,
-            restore_coverage: 1.0,
-            liquidation_haircut: 0.1,
-            pending_segregated_fraction: 0.2,
-            pending_unsecured_recovery: 0.3,
-            pending_fixed_cash_recovery: 0.4,
-        };
-        let panel_numerics = EbRollingPledgePideConfig {
-            rolling: CbRollingDeliveryPideConfig {
-                pide: JumpAfvPideConfig::default(),
-                positive_spot_bounds: (1.0, 200.0),
-                volatility_cap: 0.5,
-                subgrid: CbRollingSubgrid::CellAverage,
-            },
-            poisson_tail_tolerance: 1e-8,
-            max_uniformization_terms: 16,
-            max_collateral_states: 2,
-        };
-        let loadings = [EbRollingPanelLoading {
-            column: 0,
-            parameter: EbRollingPanelParameter::Primitive(EbRollingPledgeRiskParameter::Market(
-                EbTwoNameRiskParameter::CommonIntensityPillar(0),
-            )),
-            coefficient: 1.0,
-        }];
-        let rows = [EbRollingPanelRow {
-            row_id: "refinement-budget",
-            contract: &contract,
-            market: &market,
-            model: &model,
-            delivery: &policy,
-            collateral: &collateral,
-            clauses: &DeliveryClauseConfig::default(),
-            future_sessions: &[],
-            spreads: DeliverySpreads::default(),
-            numerics: &panel_numerics,
-            instrument: EbRollingPanelInstrument::Anchor(EbTwoNameAnchor::Survival {
-                name: EbCreditName::Issuer,
-                time: 1.0,
-            }),
-            quote: DeliveryFitQuote::CashPerPosition {
-                target: (-0.25_f64).exp(),
-                weight: 1.0,
-                scale: 1.0,
-            },
-            loadings: &loadings,
-            oas_reference: None,
-        }];
-        let mut config = EbRollingPanelFitConfig {
-            solver: CbHybridDeliveryCalibrationConfig {
-                validate_refinement: true,
-                bounds: vec![(-0.04, 0.1)],
-                ..Default::default()
-            },
-            transforms: vec![],
-            quote_risk_method: EbRollingPanelRiskMethod::ExactSquareIft,
-            quote_tolerance: 1e-8,
-            inverse_backward_tolerance: 1e-8,
-            max_rows: 1,
-            max_total_work: 1,
-        };
-        let panel = prepare_eb_rolling_panel(&rows, &config).unwrap();
-        assert!(matches!(
-            calibrate_eb_rolling_pledge_panel_joint(&panel),
-            Err(CbPricingError::ResourceLimit(message)) if message == "rolling panel work budget"
-        ));
-        config.max_total_work = 2;
-        let panel = prepare_eb_rolling_panel(&rows, &config).unwrap();
-        let fit = calibrate_eb_rolling_pledge_panel_joint(&panel).unwrap().fit;
-        assert_eq!(fit.primal_rollbacks, 2);
-        assert_eq!(fit.validation_rollbacks, 1);
-        assert_eq!(fit.transport_steps, 0);
-    }
 }

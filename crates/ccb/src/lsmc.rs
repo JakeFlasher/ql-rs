@@ -519,7 +519,7 @@ pub fn radical_inverse(index: u64, base: u32) -> f64 {
 }
 
 #[inline]
-fn halton_prime(dimension: usize) -> u32 {
+pub(crate) fn halton_prime(dimension: usize) -> u32 {
     let dimension = dimension.max(1);
     if dimension <= HALTON_PRIMES.len() {
         return HALTON_PRIMES[dimension - 1];
@@ -556,7 +556,7 @@ fn halton_prime(dimension: usize) -> u32 {
 }
 
 #[inline]
-fn halton_normal(base_path: u64, dimension: usize, rng: &PhiloxRng) -> f64 {
+pub(crate) fn halton_normal(base_path: u64, dimension: usize, rng: &PhiloxRng) -> f64 {
     let dimension = dimension.max(1);
     let prime = halton_prime(dimension);
     let shift = rng.uniform4(0, dimension as u32)[0];
@@ -7044,31 +7044,4 @@ pub fn price_cb_delivery_amc_with_tangents(
         }
     }
     Ok(result.report)
-}
-
-#[cfg(test)]
-mod qmc_regressions {
-    use super::*;
-
-    #[test]
-    fn high_dimension_halton_spreads_short_antithetic_path_sets() {
-        let rng = PhiloxRng::new(LsmcConfig::default().seed);
-        assert_eq!(halton_prime(242), 1531);
-        let mut bins = [0usize; 8];
-        let uniforms: Vec<_> = (0..128)
-            .map(|path| {
-                let u = ql_math::norm_cdf(halton_normal(path, 242, &rng));
-                bins[(u * 8.0) as usize] += 1;
-                u
-            })
-            .collect();
-        assert!(
-            bins.iter().all(|count| (8..=24).contains(count)),
-            "{bins:?}"
-        );
-        let mean = uniforms.iter().sum::<f64>() / 128.0;
-        let variance = uniforms.iter().map(|u| (u - mean).powi(2)).sum::<f64>() / 128.0;
-        assert!((mean - 0.5).abs() < 0.04);
-        assert!((variance - 1.0 / 12.0).abs() < 0.02);
-    }
 }

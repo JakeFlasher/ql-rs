@@ -4,7 +4,8 @@
 //! Trading Portfolio (`CTP`) Default Risk Charge (`DRC`) with certified outward-rounded
 //! IEEE-754 interval enclosures.
 
-use ql_ad::{Real, ScaledJetCoeff};
+use crate::frtb_sbm_qccp::exact_quotient;
+use ql_ad::Real;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -43,40 +44,6 @@ impl fmt::Display for FrtbSecCtpError {
 }
 
 impl std::error::Error for FrtbSecCtpError {}
-
-#[inline]
-fn exact_quotient<T: Real>(num: T, den: T) -> T {
-    let a = num.val();
-    let b = den.val();
-    let val = a / b;
-    let inv_b = 1.0 / b;
-    let inv_b2 = inv_b * inv_b;
-    let inv_b3 = inv_b2 * inv_b;
-    let g_den = -a * inv_b2;
-    let h_den = 2.0 * a * inv_b3;
-    if val.is_finite()
-        && inv_b.is_finite()
-        && inv_b3.is_finite()
-        && inv_b3 != 0.0
-        && g_den.is_finite()
-        && h_den.is_finite()
-    {
-        T::lift_jet2_fn(
-            &[num, den],
-            val,
-            |idx| ScaledJetCoeff::from_f64(if idx == 0 { inv_b } else { g_den }),
-            |i, j| {
-                ScaledJetCoeff::from_f64(match (i, j) {
-                    (0, 0) => 0.0,
-                    (0, 1) | (1, 0) => -inv_b2,
-                    _ => h_den,
-                })
-            },
-        )
-    } else {
-        num / den
-    }
-}
 
 /// Evaluates `phi_1(z) = (exp(z) - 1) / z` smoothly across `z = 0`, preserving exact
 /// `Dual` and `Dual2` first and second derivatives without `0 / 0` cancellation.

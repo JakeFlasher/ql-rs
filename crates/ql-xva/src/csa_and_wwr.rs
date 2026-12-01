@@ -1784,16 +1784,6 @@ pub struct PykhtinRosenMarginalCvaAnalytics<T: Real> {
     pub total_netting_set_cva: T,
 }
 
-#[inline]
-fn csa_wwr_std_norm_cdf<T: Real>(x: T) -> T {
-    T::from_f64(0.5) * (T::one() + (x * T::from_f64(std::f64::consts::FRAC_1_SQRT_2)).erf())
-}
-
-#[inline]
-fn csa_wwr_std_norm_pdf<T: Real>(x: T) -> T {
-    T::from_f64(0.3989422804014327) * (-T::from_f64(0.5) * x * x).exp()
-}
-
 /// Evaluates the exact Pykhtin & Rosen (2010) Euler marginal EPE and CVA decomposition
 /// $\text{EPE}_i^{\text{marg}} = \mathbb{E}[V_i \mathbf{1}_{\{V_P > 0\}}] = \mu_i \Phi(\mu_P/\sigma_P) + \frac{\operatorname{Cov}(V_i, V_P)}{\sigma_P}\phi(\mu_P/\sigma_P)$,
 /// satisfying exact Euler additivity $\text{CVA}_1^{\text{marg}} + \text{CVA}_2^{\text{marg}} \equiv \text{CVA}_P$.
@@ -1815,8 +1805,8 @@ pub fn evaluate_pykhtin_rosen_euler_marginal_cva_netting_allocation<T: Real>(
     let sig_p = var_p.sqrt();
 
     let z = mu_p / sig_p;
-    let phi_cdf = csa_wwr_std_norm_cdf(z);
-    let phi_pdf = csa_wwr_std_norm_pdf(z);
+    let phi_cdf = z.norm_cdf();
+    let phi_pdf = z.norm_pdf();
 
     let epe_1_marg = mu1 * phi_cdf + (cov_1_p / sig_p) * phi_pdf;
     let epe_2_marg = mu2 * phi_cdf + (cov_2_p / sig_p) * phi_pdf;
@@ -1880,7 +1870,7 @@ pub struct KenyonGreenCsaLvaAnalytics<T: Real> {
 fn kenyon_green_csa_lva_mod_bachelier_call<T: Real>(mean: T, strike: T, std_dev: T) -> T {
     let diff = mean - strike;
     let z = diff / std_dev;
-    diff * csa_wwr_std_norm_cdf(z) + std_dev * csa_wwr_std_norm_pdf(z)
+    diff * z.norm_cdf() + std_dev * z.norm_pdf()
 }
 
 /// Evaluates the Kenyon & Green (2014; 2015) / Green (2015, Ch. 9) asymmetric CSA
@@ -2036,7 +2026,7 @@ pub fn evaluate_andersen_pykhtin_sokol_mpor_dispute_spike_cva<T: Real>(
     // Net drift over MPoR from unpaid trade cashflows minus Initial Margin cushion
     let mean_exposure = spec.unpaid_cashflow_spike_c - spec.initial_margin_cushion_i0;
     let z = mean_exposure / sig_aps;
-    let epe_mpor = mean_exposure * csa_wwr_std_norm_cdf(z) + sig_aps * csa_wwr_std_norm_pdf(z);
+    let epe_mpor = mean_exposure * z.norm_cdf() + sig_aps * z.norm_pdf();
 
     let eff_rate = spec.ois_discount_rate_r + spec.counterparty_hazard_lambda;
     let horizon = T::from_f64(5.0);

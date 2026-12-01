@@ -80,3 +80,17 @@ impl DeskWorkstation {
         f(&self.scenario_market(), self.scenario_credit_bump())
     }
 }
+
+macro_rules! delegate_live_metrics {
+    ($($method:ident => $from_market:ident),* $(,)?) => {
+        impl DeskWorkstation {
+            $(
+                pub fn $method(&self) -> f64 {
+                    self.eval_live_metric(Self::$from_market)
+                }
+            )*
+        }
+    };
+}
+
+pub(super) use delegate_live_metrics;

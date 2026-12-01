@@ -6,7 +6,15 @@ pub use sa_cva::*;
 pub mod sa_ccr_capital;
 #[doc(hidden)]
 pub use sa_ccr_capital as sa_ccr_capital_v15;
-pub use sa_ccr_capital::*;
+pub use sa_ccr_capital::{
+    FrtbJumpToDefaultPositionV15, RegulatoryProfile, RegulatoryProfileV15, SaCcrAssetClassV15,
+    SaCcrCapStatus, SaCcrCapStatusV15, SaCcrCapitalAssetClass, SaCcrCapitalCaps,
+    SaCcrCapitalCapsV15, SaCcrCapitalError, SaCcrCapitalReport, SaCcrCapitalSpec,
+    SaCcrCapitalTrade, SaCcrCapitalV15Error, SaCcrCapitalV15Report, SaCcrCapitalV15Spec,
+    SaCcrMarginAgreement, SaCcrMarginAgreementV15, SaCcrNettingSetReport, SaCcrNettingSetReportV15,
+    SaCcrNettingSetSpec, SaCcrNettingSetSpecV15, SaCcrOptionKind, SaCcrOptionKindV15,
+    SaCcrTradeV15, try_evaluate_sa_ccr_capital, try_evaluate_sa_ccr_capital_v15,
+};
 
 pub mod chebyshev;
 pub mod cube;
@@ -17,7 +25,22 @@ pub mod frtb_sbm_qccp;
 pub use frtb_drc::*;
 #[doc(hidden)]
 pub use frtb_sbm_qccp as frtb_sbm_qccp_v17;
-pub use frtb_sbm_qccp::*;
+pub use frtb_sbm_qccp::{
+    FRTB_SBM_PROOF_SCOPE_V17, FRTB_SBM_QCCP_VERSION_V17, FrtbRraoReport, FrtbRraoReportV17,
+    FrtbSbmBucket, FrtbSbmBucketV17, FrtbSbmInterBucketCorrelation,
+    FrtbSbmInterBucketCorrelationV17, FrtbSbmKink, FrtbSbmKinkKind, FrtbSbmKinkKindV17,
+    FrtbSbmKinkV17, FrtbSbmQccpError, FrtbSbmQccpErrorV17, FrtbSbmQccpReport, FrtbSbmQccpReportV17,
+    FrtbSbmRegulatoryProfile, FrtbSbmRegulatoryProfileV17, FrtbSbmReport, FrtbSbmReportV17,
+    FrtbSbmRiskClass, FrtbSbmRiskClassV17, FrtbSbmRiskType, FrtbSbmRiskTypeV17, FrtbSbmScenario,
+    FrtbSbmScenarioCharge, FrtbSbmScenarioChargeV17, FrtbSbmScenarioV17, FrtbSbmSpec,
+    FrtbSbmSpecV17, QccpAccountEad, QccpAccountEadV17, QccpClientProtection,
+    QccpClientProtectionV17, QccpDefaultFund, QccpDefaultFundV17, QccpMemberCharge,
+    QccpMemberChargeV17, QccpRegulatoryProfile, QccpRegulatoryProfileV17, QccpReport,
+    QccpReportV17, QccpSpec, QccpSpecV17, QccpSubAccountIdentity, QccpSubAccountIdentityV17,
+    psi_v17, scenario_correlation_v17, try_compute_frtb_sbm, try_compute_frtb_sbm_qccp,
+    try_compute_frtb_sbm_qccp_v17, try_compute_frtb_sbm_v17, try_compute_qccp,
+    try_compute_qccp_v17,
+};
 
 pub mod metrics;
 pub mod saccr;
@@ -34,7 +57,15 @@ pub use cube::*;
 pub use frtb::*;
 pub use metrics::*;
 pub use saccr::*;
-pub use simm::*;
+pub use simm::{
+    CheckedCrossClassImModel, CheckedSensitivityImModel, CrossClassImResult, DynamicSimmMvaReport,
+    DynamicSimmMvaSpec, GregoryBilateralSimmVsCcpMvaReport, GregoryBilateralSimmVsCcpMvaSpec,
+    SensitivityImFactor, SensitivityImResult, SensitivityImScalar, SensitivityImStatus, SimmBucket,
+    SimmDiagnosticsV16, SimmRiskClass, compute_dynamic_simm_mva_and_spike, compute_isda_simm,
+    compute_isda_simm_6_risk_classes, evaluate_gregory_bilateral_simm_vs_ccp_mva,
+    try_compute_isda_simm, try_compute_isda_simm_6_risk_classes,
+    try_evaluate_gregory_bilateral_simm_vs_ccp_mva,
+};
 pub mod csa_and_wwr;
 pub use csa_and_wwr::*;
 

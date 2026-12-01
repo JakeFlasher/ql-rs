@@ -5,9 +5,9 @@
 
 use crate::frtb_sbm_qccp::{
     FrtbSbmQccpErrorV17, FrtbSbmReportV17, FrtbSbmSpecV17, QccpReportV17, QccpSpecV17,
-    try_compute_frtb_sbm_v17, try_compute_qccp_v17,
+    exact_quotient, try_compute_frtb_sbm_v17, try_compute_qccp_v17,
 };
-use ql_ad::{Real, ScaledJetCoeff};
+use ql_ad::Real;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -313,40 +313,6 @@ impl From<FrtbSbmQccpErrorV17> for FrtbSaCompleteError {
 impl From<FrtbDrcError> for FrtbSaCompleteError {
     fn from(err: FrtbDrcError) -> Self {
         Self::Drc(err)
-    }
-}
-
-#[inline]
-fn exact_quotient<T: Real>(num: T, den: T) -> T {
-    let a = num.val();
-    let b = den.val();
-    let val = a / b;
-    let inv_b = 1.0 / b;
-    let inv_b2 = inv_b * inv_b;
-    let inv_b3 = inv_b2 * inv_b;
-    let g_den = -a * inv_b2;
-    let h_den = 2.0 * a * inv_b3;
-    if val.is_finite()
-        && inv_b.is_finite()
-        && inv_b3.is_finite()
-        && inv_b3 != 0.0
-        && g_den.is_finite()
-        && h_den.is_finite()
-    {
-        T::lift_jet2_fn(
-            &[num, den],
-            val,
-            |idx| ScaledJetCoeff::from_f64(if idx == 0 { inv_b } else { g_den }),
-            |i, j| {
-                ScaledJetCoeff::from_f64(match (i, j) {
-                    (0, 0) => 0.0,
-                    (0, 1) | (1, 0) => -inv_b2,
-                    _ => h_den,
-                })
-            },
-        )
-    } else {
-        num / den
     }
 }
 

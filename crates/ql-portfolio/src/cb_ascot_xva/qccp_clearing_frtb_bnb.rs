@@ -7,6 +7,7 @@
 
 use ql_ad::{Dual2, Real, ScaledJetCoeff};
 use ql_time::Date;
+use ql_xva::frtb_sbm_qccp::{power_two_scale, profile_multiplier, qccp_rw};
 use ql_xva::{
     FrtbSbmBucketV17, FrtbSbmInterBucketCorrelationV17, FrtbSbmQccpErrorV17,
     FrtbSbmRegulatoryProfileV17, FrtbSbmReportV17, FrtbSbmRiskClassV17, FrtbSbmRiskTypeV17,
@@ -1495,33 +1496,48 @@ fn evaluate_leaf<const Q: usize>(
     Ok(evaluate_leaf_outcome(p, rank)?.ok())
 }
 
-#[inline]
-fn decision_key_cmp(
-    a_val: f64,
-    a: &QccpClearingFrtbDecisionV17,
-    b_val: f64,
-    b: &QccpClearingFrtbDecisionV17,
-) -> Ordering {
-    canon_f64_cmp(a_val, b_val)
-        .then_with(|| a.compression_lot.cmp(&b.compression_lot))
-        .then_with(|| a.route.cmp(&b.route))
-        .then_with(|| a.book.cmp(&b.book))
-        .then_with(|| {
-            a.client_account_route
-                .unwrap_or(usize::MAX)
-                .cmp(&b.client_account_route.unwrap_or(usize::MAX))
-        })
-        .then_with(|| a.default_fund_route.cmp(&b.default_fund_route))
-        .then_with(|| a.rank.cmp(&b.rank))
+pub(super) trait DecisionTieBreak {
+    fn tie_break_key(
+        &self,
+    ) -> (
+        u32,
+        usize,
+        QccpClearingFrtbRouteV17,
+        QccpClearingFrtbBookV17,
+        usize,
+        usize,
+        usize,
+    );
 }
 
-fn decision_cmp<const Q: usize>(a: &Leaf<Q>, b: &Leaf<Q>) -> Ordering {
-    decision_key_cmp(
-        a.objective_value,
-        &a.decision,
-        b.objective_value,
-        &b.decision,
-    )
+impl DecisionTieBreak for QccpClearingFrtbDecisionV17 {
+    #[inline]
+    fn tie_break_key(
+        &self,
+    ) -> (
+        u32,
+        usize,
+        QccpClearingFrtbRouteV17,
+        QccpClearingFrtbBookV17,
+        usize,
+        usize,
+        usize,
+    ) {
+        (
+            self.compression_lot,
+            0,
+            self.route,
+            self.book,
+            self.client_account_route.unwrap_or(usize::MAX),
+            self.default_fund_route,
+            self.rank,
+        )
+    }
+}
+
+#[inline]
+pub(super) fn decision_cmp<D: DecisionTieBreak>(a: (f64, &D), b: (f64, &D)) -> Ordering {
+    canon_f64_cmp(a.0, b.0).then_with(|| a.1.tie_break_key().cmp(&b.1.tie_break_key()))
 }
 
 fn into_winner<const Q: usize>(leaf: Leaf<Q>) -> QccpClearingFrtbWinnerV17<Q> {
@@ -1541,34 +1557,6 @@ fn into_winner<const Q: usize>(leaf: Leaf<Q>) -> QccpClearingFrtbWinnerV17<Q> {
 }
 
 // ---------- Outward-rounded IEEE-754 interval regulatory evaluator ----------
-
-fn profile_multiplier(profile: FrtbSbmRegulatoryProfileV17, class: FrtbSbmRiskClassV17) -> f64 {
-    match (profile, class) {
-        (FrtbSbmRegulatoryProfileV17::NfraOrder4Annex14V17, FrtbSbmRiskClassV17::Girr) => 0.75,
-        (FrtbSbmRegulatoryProfileV17::NfraOrder4Annex14V17, FrtbSbmRiskClassV17::CsrNonSec) => 0.85,
-        _ => 1.0,
-    }
-}
-
-pub(super) fn qccp_rw(profile: QccpRegulatoryProfileV17) -> f64 {
-    match profile {
-        QccpRegulatoryProfileV17::BaselCre54 => 0.20,
-        QccpRegulatoryProfileV17::NfraOrder4Annex10V17 => 0.15,
-    }
-}
-
-fn power_two_scale(max_abs: f64) -> f64 {
-    if max_abs == 0.0 {
-        return 1.0;
-    }
-    let e = max_abs.log2().floor().clamp(-1074.0, 1023.0) as i32;
-    let s = 2.0_f64.powi(e);
-    if s == 0.0 || !s.is_finite() {
-        max_abs
-    } else {
-        s
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QuadSign {
@@ -2113,26 +2101,6 @@ pub(super) fn iv_qccp_k_cm_spec<const Q: usize>(
     }
 }
 
-fn iv_qccp_k_cm<const Q: usize>(
-    p: &PreparedQccpClearingFrtbBnbV17<Q>,
-    comp_scale: f64,
-    a_range: Range<usize>,
-    f_range: Range<usize>,
-    scratch: &mut IvScratch,
-) -> Iv {
-    iv_qccp_k_cm_spec::<Q>(
-        &p.qccp,
-        &p.qccp_groups,
-        p.qccp_ccp_prefunded,
-        &p.axes.client_account_routes,
-        &p.axes.default_fund_routes,
-        comp_scale,
-        a_range,
-        f_range,
-        scratch,
-    )
-}
-
 #[derive(Clone, Copy)]
 struct BlockCoords {
     route_idx: usize,
@@ -2180,7 +2148,17 @@ fn iv_eval_subtree<const Q: usize>(
     let sbm_charge = iv_sbm_charge::<Q>(&p.sbm, comp_scale, book_scale, scratch);
     let bilateral = sbm_charge.add(Iv::point(p.base_rrao_total));
     let route_cap = if route == QccpClearingFrtbRouteV17::Qccp {
-        let k_cm = iv_qccp_k_cm(p, comp_scale, a_range, f_range, scratch);
+        let k_cm = iv_qccp_k_cm_spec::<Q>(
+            &p.qccp,
+            &p.qccp_groups,
+            p.qccp_ccp_prefunded,
+            &p.axes.client_account_routes,
+            &p.axes.default_fund_routes,
+            comp_scale,
+            a_range,
+            f_range,
+            scratch,
+        );
         bilateral.add(k_cm)
     } else {
         bilateral
@@ -2252,11 +2230,12 @@ impl<const Q: usize> BnbState<Q> {
                 )?;
                 self.priced += 1;
                 self.fold_lo(candidate.interval.lo());
-                if self
-                    .best
-                    .as_ref()
-                    .is_none_or(|inc| decision_cmp(&candidate, inc) == Ordering::Less)
-                {
+                if self.best.as_ref().is_none_or(|inc| {
+                    decision_cmp(
+                        (candidate.objective_value, &candidate.decision),
+                        (inc.objective_value, &inc.decision),
+                    ) == Ordering::Less
+                }) {
                     self.best = Some(candidate);
                 }
                 Ok(())
@@ -2420,7 +2399,7 @@ fn solve_full_grid_bnb<const Q: usize>(
                     ScalarLeafCheck::Feasible { numbers, .. } => {
                         let obj = numbers.objective;
                         if best_probe.as_ref().is_none_or(|(_, best_d, best_v)| {
-                            decision_key_cmp(obj, &probe_dec, *best_v, best_d) == Ordering::Less
+                            decision_cmp((obj, &probe_dec), (*best_v, best_d)) == Ordering::Less
                         }) {
                             best_probe = Some((probe_rank, probe_dec, obj));
                         }
@@ -2553,10 +2532,12 @@ fn solve_prefix<const Q: usize>(
                 global_lo = Some(
                     global_lo.map_or(candidate.interval.lo(), |g| g.min(candidate.interval.lo())),
                 );
-                if best
-                    .as_ref()
-                    .is_none_or(|b| decision_cmp(&candidate, b) == Ordering::Less)
-                {
+                if best.as_ref().is_none_or(|b| {
+                    decision_cmp(
+                        (candidate.objective_value, &candidate.decision),
+                        (b.objective_value, &b.decision),
+                    ) == Ordering::Less
+                }) {
                     best = Some(candidate);
                 }
             }

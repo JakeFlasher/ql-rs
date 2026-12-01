@@ -1522,35 +1522,7 @@ struct Spc2022GameV17<'a> {
 }
 
 impl V11Game for Spc2022GameV17<'_> {
-    type State = Spc2022StateV17;
-
-    fn initial(&self) -> Self::State {
-        self.initial.clone()
-    }
-
-    fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    fn at(&self, n: usize) -> &crate::governance::InstitutionalInstant {
-        &self.nodes[n].at
-    }
-
-    fn edges(&self, n: usize) -> &[ExactEdgeV11] {
-        &self.nodes[n].successors
-    }
-
-    fn stages(&self, n: usize) -> usize {
-        self.nodes[n].stages.len()
-    }
-
-    fn menu(&self, n: usize, k: usize) -> (&ActorIdV11, Vec<&str>) {
-        let stage = &self.nodes[n].stages[k];
-        (
-            &stage.actor,
-            stage.actions.iter().map(|(id, _)| id.as_str()).collect(),
-        )
-    }
+    crate::governance::impl_v11_game_header!(Spc2022StateV17);
 
     fn enter(&self, state: &Self::State, n: usize) -> Result<Self::State, CbPricingError> {
         if n >= self.nodes.len() {

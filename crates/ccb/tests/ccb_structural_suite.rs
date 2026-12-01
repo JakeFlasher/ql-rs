@@ -1,3 +1,5 @@
+mod common;
+
 use ccb::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -6,90 +8,31 @@ fn d(month: u8, day: u8) -> Date {
 }
 
 fn spec() -> ConvertibleBondSpec {
-    ConvertibleBondSpec {
-        schema_version: CbSchemaVersion::default(),
-        id: InstrumentId::new("structural-cb").unwrap(),
-        venue: Venue::Sse,
-        currency: Currency::Cny,
-        instrument_class: InstrumentClass::PublicOffering,
-        credit_support: CreditSupport::default(),
-        transfer_restrictions: Default::default(),
-        conversion_settlement: ConversionSettlementTerms::default(),
-        face_per_unit: 100.0,
-        issue_date: d(1, 2),
-        accrual_start_date: None,
-        listing_date: d(1, 3),
-        maturity_date: d(4, 3),
-        coupons: vec![],
-        conversion: ConversionTerms {
-            exchangeable_dividend_rule: Default::default(),
-            window_start: d(1, 3),
-            window_end: d(4, 3),
-            initial_ratio: 10.0,
-            initial_price: 10.0,
-            minimum_units: 1.0,
-            fractional_cash_in_lieu: true,
-            settlement_lag_days: 0,
-            accrued_interest: false,
-            mandatory_conversion_date: None,
-            suspension_windows: vec![],
-        },
-        issuer_calls: vec![],
-        holder_puts: vec![],
-        resets: vec![],
-        make_whole: None,
-        corporate_actions: vec![],
-        default_terms: DefaultTerms::default(),
-        maturity_redemption_pct: 106.0,
-        final_coupon_included_in_redemption: false,
-    }
+    common::base_cb_spec(
+        "structural-cb",
+        d(1, 2),
+        d(1, 3),
+        d(4, 3),
+        d(1, 3),
+        10.0,
+        106.0,
+    )
 }
 
 fn resolve(s: ConvertibleBondSpec) -> ResolvedConvertibleBond {
-    resolve_contract(
-        s.validate().unwrap(),
-        &ChinaExchangeCalendar::sse_2024().unwrap(),
-        d(1, 3),
-        None,
-    )
-    .unwrap()
+    common::resolve_sse_2024(s, d(1, 3))
 }
 
 fn market(spot: f64, vol: f64, r: f64, q: f64, hazard: f64) -> ConvertibleMarketSnapshot {
-    ConvertibleMarketSnapshot::try_new(
+    common::flat_market(
         d(1, 3),
-        Venue::Sse,
-        Currency::Cny,
-        DiscountCurveSnapshot {
-            reference_date: d(1, 3),
-            times: vec![0.25, 1.0, 2.0],
-            discounts: vec![(-r * 0.25).exp(), (-r).exp(), (-2.0 * r).exp()],
-            extrapolation: CurveExtrapolation::FlatForward,
-        },
-        Some(CreditCurveSnapshot {
-            reference_date: d(1, 3),
-            pillar_times: vec![1.0, 2.0],
-            hazard_rates: vec![hazard, hazard],
-            recovery_rate: 0.4,
-            extrapolation: CurveExtrapolation::FlatForward,
-        }),
-        Some(EquityVolSnapshot {
-            valuation_date: d(1, 3),
-            spot,
-            flat_volatility: vol,
-            min_time: 0.0,
-            max_time: 2.0,
-        }),
+        vec![0.25, 1.0, 2.0],
+        r,
+        Some(hazard),
         spot,
-        vec![],
-        Some(CurveSnapshot {
-            times: vec![1.0],
-            values: vec![q],
-            extrapolation: CurveExtrapolation::FlatForward,
-        }),
-        None,
+        vol,
+        Some((1.0, q)),
     )
-    .unwrap()
 }
 
 fn dilution() -> DilutionSmallBalanceConfig {
@@ -121,16 +64,7 @@ fn bps() -> BpsResetTrapConfig {
 }
 
 fn call(start: Date, end: Date, trigger: Option<TriggerRule>) -> IssuerCallWindow {
-    IssuerCallWindow {
-        start_date: start,
-        end_date: end,
-        price: 101.0,
-        notice_days: 0,
-        hard_protection_until: None,
-        trigger,
-        clean_price: true,
-        call_waivers: vec![],
-    }
+    common::issuer_call(start, end, 101.0, true, trigger)
 }
 
 fn rule(n: usize, window: usize) -> TriggerRule {

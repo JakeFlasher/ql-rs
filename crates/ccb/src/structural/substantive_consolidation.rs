@@ -2293,30 +2293,11 @@ struct W15K3bGame<'a> {
 }
 
 impl V11Game for W15K3bGame<'_> {
-    type State = W15K3bStateV15;
-
-    fn initial(&self) -> Self::State {
-        self.cfg.initial.clone()
-    }
-    fn len(&self) -> usize {
-        self.cfg.nodes.len()
-    }
-    fn at(&self, n: usize) -> &InstitutionalInstant {
-        &self.cfg.nodes[n].at
-    }
-    fn edges(&self, n: usize) -> &[ExactEdgeV11] {
-        &self.cfg.nodes[n].successors
-    }
-    fn stages(&self, n: usize) -> usize {
-        self.cfg.nodes[n].stages.len()
-    }
-    fn menu(&self, n: usize, k: usize) -> (&ActorIdV11, Vec<&str>) {
-        let stage = &self.cfg.nodes[n].stages[k];
-        (
-            &stage.actor,
-            stage.actions.iter().map(|(id, _)| id.as_str()).collect(),
-        )
-    }
+    crate::governance::impl_v11_game_header!(
+        W15K3bStateV15,
+        initial: cfg.initial,
+        nodes: cfg.nodes
+    );
     fn enter(&self, state: &Self::State, n: usize) -> Result<Self::State, CbPricingError> {
         validate_w15_k3b(self.cfg, state)?;
         check_node_clocks(self.cfg, &self.cfg.nodes[n])?;

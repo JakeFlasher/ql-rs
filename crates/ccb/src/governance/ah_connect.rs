@@ -2832,29 +2832,12 @@ fn ah_actor_union(
     actors.into_iter().collect()
 }
 impl V11Game for AhGame<'_> {
-    type State = AhConnectStateV14;
-    fn initial(&self) -> Self::State {
-        self.initial.clone()
-    }
-    fn len(&self) -> usize {
-        self.nodes.len()
-    }
-    fn at(&self, n: usize) -> &InstitutionalInstant {
-        &self.nodes[n].session.at
-    }
-    fn edges(&self, n: usize) -> &[ExactEdgeV11] {
-        &self.nodes[n].successors
-    }
-    fn stages(&self, n: usize) -> usize {
-        self.nodes[n].stages.len()
-    }
-    fn menu(&self, n: usize, k: usize) -> (&ActorIdV11, Vec<&str>) {
-        let stage = &self.nodes[n].stages[k];
-        (
-            &stage.actor,
-            stage.actions.iter().map(|x| x.0.as_str()).collect(),
-        )
-    }
+    crate::governance::impl_v11_game_header!(
+        AhConnectStateV14,
+        initial: initial,
+        nodes: nodes,
+        at: |this, n| &this.nodes[n].session.at
+    );
     fn enter(&self, s: &Self::State, n: usize) -> Result<Self::State, CbPricingError> {
         let mut out = s.clone();
         apply_events(self.c, &mut out, &self.nodes[n])?;

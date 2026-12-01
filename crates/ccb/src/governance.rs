@@ -13243,7 +13243,7 @@ impl ExactValueV11 {
         )
     }
 }
-fn v11_gain(b: &ExactValueV11, v: &ExactValueV11) -> Result<ExactRatio, CbPricingError> {
+pub(crate) fn v11_gain(b: &ExactValueV11, v: &ExactValueV11) -> Result<ExactRatio, CbPricingError> {
     if b.checked_cmp(v)? != std::cmp::Ordering::Greater {
         return Ok(ExactRatio::integer(0));
     }
@@ -13260,33 +13260,48 @@ fn v11_gain(b: &ExactValueV11, v: &ExactValueV11) -> Result<ExactRatio, CbPricin
     ExactRatio::new(n, v11_mul(b.denominator, v.denominator / g)?)
 }
 
-pub(crate) type V11Values = BTreeMap<ActorIdV11, ExactValueV11>;
-pub(crate) trait V11Game {
-    type State: Clone;
-    fn initial(&self) -> Self::State;
-    fn initial_history(&self) -> HistoryV11 {
-        Vec::new()
-    }
-    fn len(&self) -> usize;
-    fn at(&self, n: usize) -> &InstitutionalInstant;
-    fn edges(&self, n: usize) -> &[ExactEdgeV11];
-    fn stages(&self, n: usize) -> usize;
-    fn menu(&self, n: usize, k: usize) -> (&ActorIdV11, Vec<&str>);
-    fn enter(&self, state: &Self::State, n: usize) -> Result<Self::State, CbPricingError>;
-    fn action(
-        &self,
-        state: &Self::State,
-        n: usize,
-        k: usize,
-        a: usize,
-    ) -> Result<Self::State, CbPricingError>;
-    fn finish(&self, state: &Self::State, n: usize) -> Result<Self::State, CbPricingError>;
-    fn terminal(&self, state: &Self::State, n: usize) -> Result<V11Values, CbPricingError>;
-    fn actors(&self) -> Vec<ActorIdV11>;
-    fn validate_node(&self, _: usize) -> Result<(), CbPricingError> {
-        Ok(())
-    }
+pub(crate) use crate::__internal_test_hooks::{V11Game, V11Values};
+
+macro_rules! impl_v11_game_header {
+    ($state:ty) => {
+        $crate::governance::impl_v11_game_header!($state, initial: initial, nodes: nodes);
+    };
+    ($state:ty, initial: $($init:ident).+, nodes: $($nodes:ident).+) => {
+        $crate::governance::impl_v11_game_header!(
+            $state,
+            initial: $($init).+,
+            nodes: $($nodes).+,
+            at: |this, n| &this.$($nodes).+[n].at
+        );
+    };
+    ($state:ty, initial: $($init:ident).+, nodes: $($nodes:ident).+, at: |$this:ident, $n:ident| $at:expr) => {
+        type State = $state;
+        fn initial(&self) -> Self::State {
+            self.$($init).+.clone()
+        }
+        fn len(&self) -> usize {
+            self.$($nodes).+.len()
+        }
+        fn at(&self, $n: usize) -> &$crate::governance::InstitutionalInstant {
+            let $this = self;
+            $at
+        }
+        fn edges(&self, n: usize) -> &[$crate::governance::ExactEdgeV11] {
+            &self.$($nodes).+[n].successors
+        }
+        fn stages(&self, n: usize) -> usize {
+            self.$($nodes).+[n].stages.len()
+        }
+        fn menu(&self, n: usize, k: usize) -> (&$crate::governance::ActorIdV11, Vec<&str>) {
+            let stage = &self.$($nodes).+[n].stages[k];
+            (
+                &stage.actor,
+                stage.actions.iter().map(|x| x.0.as_str()).collect(),
+            )
+        }
+    };
 }
+pub(crate) use impl_v11_game_header;
 struct V11Tree {
     history: HistoryV11,
     decision: Option<DecisionKeyV11>,
@@ -14774,29 +14789,7 @@ struct JointGame<'a> {
     nodes: &'a [DualCbEbNodeV11],
 }
 impl V11Game for JointGame<'_> {
-    type State = DualCbEbStateV11;
-    fn initial(&self) -> Self::State {
-        self.cfg.initial.clone()
-    }
-    fn len(&self) -> usize {
-        self.nodes.len()
-    }
-    fn at(&self, n: usize) -> &InstitutionalInstant {
-        &self.nodes[n].at
-    }
-    fn edges(&self, n: usize) -> &[ExactEdgeV11] {
-        &self.nodes[n].successors
-    }
-    fn stages(&self, n: usize) -> usize {
-        self.nodes[n].stages.len()
-    }
-    fn menu(&self, n: usize, k: usize) -> (&ActorIdV11, Vec<&str>) {
-        let s = &self.nodes[n].stages[k];
-        (
-            &s.actor,
-            s.actions.iter().map(|(id, _)| id.as_str()).collect(),
-        )
-    }
+    impl_v11_game_header!(DualCbEbStateV11, initial: cfg.initial, nodes: nodes);
     fn enter(&self, s: &Self::State, n: usize) -> Result<Self::State, CbPricingError> {
         joint_enter(self.cb, self.eb, self.cfg, s, &self.nodes[n])
     }
@@ -14931,149 +14924,6 @@ pub fn verify_dual_cb_eb_control_deviation_v11(
         cfg.max_actions_per_stage,
         profile,
     )
-}
-
-#[cfg(test)]
-mod exact_strategy_tests {
-    use super::*;
-    struct CollectionGame {
-        at: InstitutionalInstant,
-    }
-    impl V11Game for CollectionGame {
-        type State = (bool, bool, i128);
-        fn initial(&self) -> Self::State {
-            (false, false, 0)
-        }
-        fn len(&self) -> usize {
-            1
-        }
-        fn at(&self, _: usize) -> &InstitutionalInstant {
-            &self.at
-        }
-        fn edges(&self, _: usize) -> &[ExactEdgeV11] {
-            &[]
-        }
-        fn stages(&self, _: usize) -> usize {
-            3
-        }
-        fn menu(&self, _: usize, k: usize) -> (&ActorIdV11, Vec<&str>) {
-            static ACTOR: std::sync::LazyLock<ActorIdV11> =
-                std::sync::LazyLock::new(|| ActorIdV11("combined-holder-controller-lender".into()));
-            static OTHER: std::sync::LazyLock<ActorIdV11> =
-                std::sync::LazyLock::new(|| ActorIdV11("opponent".into()));
-            if k == 0 {
-                (&ACTOR, vec!["initiate", "wait"])
-            } else if k == 1 {
-                (&ACTOR, vec!["collect", "pass"])
-            } else {
-                (&OTHER, vec!["allow", "refuse"])
-            }
-        }
-        fn enter(&self, s: &Self::State, _: usize) -> Result<Self::State, CbPricingError> {
-            Ok(*s)
-        }
-        fn action(
-            &self,
-            s: &Self::State,
-            _: usize,
-            k: usize,
-            a: usize,
-        ) -> Result<Self::State, CbPricingError> {
-            let mut s = *s;
-            match (k, a) {
-                (0, 0) => {
-                    s.0 = true;
-                    s.2 -= 1;
-                }
-                (1, 0) => {
-                    if !s.0 {
-                        return Err(inst_action("no collection right"));
-                    }
-                    s.1 = true;
-                }
-                (2, 0) if s.1 => s.2 += 5,
-                _ => {}
-            }
-            Ok(s)
-        }
-        fn finish(&self, s: &Self::State, _: usize) -> Result<Self::State, CbPricingError> {
-            Ok(*s)
-        }
-        fn terminal(&self, s: &Self::State, _: usize) -> Result<V11Values, CbPricingError> {
-            Ok(BTreeMap::from([
-                (self.menu(0, 0).0.clone(), ExactValueV11::new(s.2, 1)?),
-                (self.menu(0, 2).0.clone(), ExactValueV11::new(0, 1)?),
-            ]))
-        }
-        fn actors(&self) -> Vec<ActorIdV11> {
-            vec![self.menu(0, 0).0.clone(), self.menu(0, 2).0.clone()]
-        }
-    }
-    #[test]
-    fn whole_strategy_collects_five_after_one_fen_initiation_and_freezes_opponents() {
-        let game = CollectionGame {
-            at: cb10_at(Date::from_ymd(2024, 1, 8).unwrap(), 0),
-        };
-        let mut limits = ExactVerifyConfigV11 {
-            scope: CertificateScopeV11::Root,
-            epsilon_fen: ExactRatio::integer(0),
-            max_histories: 1000,
-            max_action_evaluations: 1000,
-            max_depth: 16,
-        };
-        let solved = v11_solve(&game, &limits, 2).unwrap();
-        assert_eq!(
-            solved.values_fen[game.menu(0, 0).0],
-            ExactValueV11::new(4, 1).unwrap()
-        );
-        let mut profile = solved.policy;
-        for (key, action) in &mut profile.choices {
-            if key.stage == 0 {
-                *action = "wait".into();
-            } else if key.stage == 1 {
-                *action = "pass".into();
-            }
-        }
-        let root = v11_verify(&game, &limits, 2, &profile).unwrap();
-        let actor = &root.actors[0];
-        assert_eq!(actor.incumbent_root_fen, ExactValueV11::new(0, 1).unwrap());
-        assert_eq!(actor.root_gain_fen, ExactRatio::integer(4));
-        assert_eq!(actor.changed_strategy.choices.len(), 2);
-        assert_eq!(root.epsilon_equilibrium, Some(false));
-        limits.scope = CertificateScopeV11::RootAndEveryFeasibleSubgame;
-        assert_eq!(
-            v11_verify(&game, &limits, 2, &profile).unwrap().actors[0].max_subgame_gain_fen,
-            ExactRatio::integer(5)
-        );
-        for (key, action) in &mut profile.choices {
-            if key.stage == 2 {
-                *action = "refuse".into();
-            }
-        }
-        limits.scope = CertificateScopeV11::Root;
-        assert_eq!(
-            v11_verify(&game, &limits, 2, &profile).unwrap().actors[0].root_gain_fen,
-            ExactRatio::integer(0)
-        );
-        limits.max_action_evaluations = 1;
-        assert_eq!(
-            v11_verify(&game, &limits, 2, &profile)
-                .unwrap()
-                .epsilon_equilibrium,
-            None
-        );
-    }
-    #[test]
-    fn unsigned_gain_need_not_fit_a_signed_numerator() {
-        assert_eq!(
-            v11_gain(
-                &ExactValueV11::new(i128::MAX, 1).unwrap(),
-                &ExactValueV11::new(i128::MIN, 1).unwrap()
-            )
-            .unwrap(),
-            ExactRatio::integer(u128::MAX)
-        );
-    }
 }
 
 pub mod cliff;

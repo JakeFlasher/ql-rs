@@ -7,7 +7,9 @@
 use ql_ad::Real;
 use ql_xva::sa_ccr_capital::{
     RegulatoryProfileV15, SaCcrAssetClassV15, SaCcrCapStatusV15, SaCcrCapitalV15Report,
-    SaCcrCapitalV15Spec, SaCcrNettingSetReportV15, SaCcrOptionKindV15,
+    SaCcrCapitalV15Spec, SaCcrNettingSetReportV15, SaCcrOptionKindV15, positive_log_ratio_v15,
+    resolved_supervisory_vol_v15, sa_ccr_family_v15, weighted_proxy_drc_v15,
+    zero_vol_option_delta_v15,
 };
 #[cfg(test)]
 use ql_xva::sa_ccr_capital::{
@@ -1669,87 +1671,6 @@ fn scalar_maturity_factor(tau: f64, margined: bool, mpor: f64) -> f64 {
         1.5 * (mpor / 250.0).sqrt()
     } else {
         tau.clamp(10.0 / 250.0, 1.0).sqrt()
-    }
-}
-
-fn weighted_proxy_drc_v15<T: Real>(long: T, short: T) -> Option<T> {
-    if !long.all_lanes_finite()
-        || !short.all_lanes_finite()
-        || long.val() < 0.0
-        || short.val() < 0.0
-    {
-        return None;
-    }
-    let total = long + short;
-    let charge = if total.val() == 0.0 {
-        T::zero()
-    } else if total.all_lanes_finite() {
-        long * (long / total)
-    } else {
-        let scale = long.val().max(short.val());
-        let scaled_long = long / scale;
-        let scaled_short = short / scale;
-        long * (scaled_long / (scaled_long + scaled_short))
-    };
-    charge.all_lanes_finite().then_some(charge)
-}
-
-fn positive_log_ratio_v15<T: Real>(forward: T, strike: f64) -> T {
-    let ratio = forward.val() / strike;
-    if (0.5..=2.0).contains(&ratio) {
-        ((forward - T::from_f64(strike)) / strike).ln_1p()
-    } else {
-        forward.ln() - T::from_f64(strike.ln())
-    }
-}
-
-fn resolved_supervisory_vol_v15(
-    class: SaCcrAssetClassV15,
-    rating_bucket: u8,
-    override_vol: Option<f64>,
-) -> Option<f64> {
-    let vol = override_vol.unwrap_or(match class {
-        SaCcrAssetClassV15::InterestRate => 0.50,
-        SaCcrAssetClassV15::ForeignExchange => 0.15,
-        SaCcrAssetClassV15::CreditSingleName => 1.00,
-        SaCcrAssetClassV15::CreditIndex => 0.80,
-        SaCcrAssetClassV15::EquitySingleName => 1.20,
-        SaCcrAssetClassV15::EquityIndex => 0.75,
-        SaCcrAssetClassV15::Commodity => {
-            if rating_bucket == 1 {
-                1.50
-            } else {
-                0.70
-            }
-        }
-    });
-    (vol.is_finite() && vol >= 0.0).then_some(vol)
-}
-
-fn zero_vol_option_delta_v15<T: Real>(
-    forward: T,
-    strike: f64,
-    call: bool,
-    bought: bool,
-) -> (T, bool) {
-    let at_money = forward.val() == strike;
-    let probability = if at_money {
-        0.5
-    } else if (forward.val() > strike) == call {
-        1.0
-    } else {
-        0.0
-    };
-    let phi = if call { 1.0 } else { -1.0 };
-    let delta = T::from_f64(probability) * phi;
-    (if bought { delta } else { -delta }, at_money)
-}
-
-fn sa_ccr_family_v15(class: SaCcrAssetClassV15) -> SaCcrAssetClassV15 {
-    match class {
-        SaCcrAssetClassV15::CreditIndex => SaCcrAssetClassV15::CreditSingleName,
-        SaCcrAssetClassV15::EquityIndex => SaCcrAssetClassV15::EquitySingleName,
-        other => other,
     }
 }
 

@@ -181,3 +181,149 @@ fn market_only_kva_remains_unallocated_without_a_synthetic_csa() {
     assert!(snapshot.netting_sets.is_empty());
     assert_eq!(snapshot.kva, r.kva_charge);
 }
+
+fn near(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= 2e-10 * (1.0 + a.abs().max(b.abs()))
+}
+
+fn snapshot(market_binding: MarketSnapshot, scenario: ScenarioKind) -> CapitalQuoteSnapshotV15 {
+    let report = report();
+    CapitalQuoteSnapshotV15::from_report(CapitalQuoteSnapshotBuildV15 {
+        as_of: market_binding.ref_date,
+        scenario,
+        market_binding,
+        report: &report,
+        quote_ids: vec!["spot".to_owned()],
+        quote_values: vec![100.0],
+        quote_gradients: vec![vec![1.0]],
+        quote_hessians: vec![vec![vec![0.0]]],
+        spec_key: 17,
+    })
+    .expect("valid capital quote snapshot")
+}
+
+#[test]
+fn multi_csa_cva_frtb_and_kva_are_attributed_and_validate() {
+    let snapshot = snapshot(market(), ScenarioKind::Normal);
+    assert_eq!(snapshot.netting_sets.len(), 2);
+    assert_eq!(
+        snapshot
+            .netting_sets
+            .iter()
+            .map(|set| set.cva)
+            .collect::<Vec<_>>(),
+        vec![1.0, 2.0]
+    );
+    assert_eq!(
+        snapshot
+            .netting_sets
+            .iter()
+            .map(|set| set.frtb)
+            .collect::<Vec<_>>(),
+        vec![2.0, 4.0]
+    );
+    assert!(near(
+        snapshot.netting_sets.iter().map(|set| set.cva).sum(),
+        snapshot.k_ba_cva
+    ));
+    assert!(near(
+        snapshot
+            .netting_sets
+            .iter()
+            .map(|set| set.frtb)
+            .sum::<f64>()
+            * 12.5,
+        snapshot.market_rwa
+    ));
+    let set_kva: f64 = snapshot.netting_sets.iter().map(|set| set.kva).sum();
+    assert!(near(set_kva, snapshot.kva));
+    assert!(near(snapshot.netting_sets[0].kva, snapshot.kva / 3.0));
+    assert!(near(snapshot.netting_sets[1].kva, snapshot.kva * 2.0 / 3.0));
+    snapshot.validate().expect("pro-rata KVA identity");
+}
+
+#[test]
+fn capital_quote_cache_tracks_normal_ticks_and_stressed_scenario_identity() {
+    let mut workstation = DeskWorkstation::new();
+    let normal = snapshot(workstation.base_market.clone(), ScenarioKind::Normal);
+    workstation
+        .try_install_convertible_capital_quote_snapshot_v15(normal)
+        .expect("install normal capital quote");
+    assert!(
+        workstation
+            .convertible_capital_quote_snapshot_v15()
+            .is_some()
+    );
+
+    workstation.step_tick();
+    assert!(
+        workstation
+            .convertible_capital_quote_snapshot_v15()
+            .is_none()
+    );
+
+    workstation.set_scenario(ScenarioKind::RatesPlus50Bp);
+    let mut stressed_market = workstation.base_market.clone();
+    stressed_market
+        .ois_quotes
+        .iter_mut()
+        .for_each(|quote| *quote += 0.005);
+    stressed_market
+        .fwd_quotes
+        .iter_mut()
+        .for_each(|quote| *quote += 0.005);
+    let stressed = snapshot(stressed_market, ScenarioKind::RatesPlus50Bp);
+    workstation
+        .try_install_convertible_capital_quote_snapshot_v15(stressed)
+        .expect("install stressed capital quote");
+    workstation.step_tick();
+    assert!(
+        workstation
+            .convertible_capital_quote_snapshot_v15()
+            .is_some()
+    );
+
+    workstation.set_scenario(ScenarioKind::EquityCrashMinus15Pct);
+    assert!(
+        workstation
+            .convertible_capital_quote_snapshot_v15()
+            .is_none()
+    );
+}
+
+#[test]
+fn capital_quote_validation_rejects_corrupted_ead_and_uncertified_interval() {
+    let valid = snapshot(market(), ScenarioKind::Normal);
+
+    let mut corrupted_ead = valid.clone();
+    corrupted_ead.netting_sets[0].ead += 1.0;
+    assert_eq!(
+        corrupted_ead.validate(),
+        Err("invalid capital total identity")
+    );
+
+    for corrupt_cva in [true, false] {
+        let mut corrupted = valid.clone();
+        if corrupt_cva {
+            corrupted.netting_sets[0].cva += 1.0;
+        } else {
+            corrupted.netting_sets[0].frtb += 1.0;
+        }
+        assert_eq!(corrupted.validate(), Err("invalid capital total identity"));
+        for set in &mut corrupted.netting_sets {
+            if corrupt_cva {
+                set.cva = f64::MAX;
+            } else {
+                set.frtb = f64::MAX;
+            }
+        }
+        assert_eq!(corrupted.validate(), Err("invalid capital total identity"));
+    }
+
+    let mut uncertified = valid;
+    uncertified.interval_proof = CapitalCertifiedIntervalV15::Uncertified;
+    assert_eq!(
+        uncertified.validate(),
+        Err("capital quote interval is uncertified")
+    );
+}

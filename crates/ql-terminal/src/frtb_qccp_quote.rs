@@ -3,6 +3,9 @@
 //! Generic `Dual2<Q>` derivative width is validated and converted into owned `'static`
 //! scalar-output quote jets so an installed proposal never borrows its prepared grid.
 
+use crate::frtb_quote_common::{
+    define_frtb_output_jet, near, scalar_qccp, scalar_sbm, validate_market,
+};
 use crate::{MarketSnapshot, ScenarioKind, WorkstationFrameData};
 use ql_ad::Dual2;
 use ql_portfolio::{
@@ -11,10 +14,7 @@ use ql_portfolio::{
     QccpClearingFrtbContextV17, QccpClearingFrtbDecisionV17, QccpClearingFrtbRouteV17,
     QccpClearingFrtbSearchStatusV17,
 };
-use ql_xva::{
-    FrtbRraoReportV17, FrtbSbmReportV17, FrtbSbmScenarioChargeV17, QccpMemberChargeV17,
-    QccpReportV17,
-};
+use ql_xva::{FrtbSbmReportV17, QccpReportV17};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -39,56 +39,7 @@ pub const FRTB_QCCP_OUTPUT_NAMES_V17: [&str; 16] = [
 
 pub const FRTB_QCCP_PROOF_SCOPE_V17: &str = QCCP_CLEARING_FRTB_PROOF_SCOPE_V17;
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct FrtbQccpOutputJetV17 {
-    id: &'static str,
-    unit: String,
-    value: f64,
-    gradient: Vec<f64>,
-    hessian: Vec<Vec<f64>>,
-    quote_ids: Arc<[String]>,
-    parameter_version: Arc<str>,
-    proof_scope: &'static str,
-    branch_local_smooth: bool,
-}
-
-impl FrtbQccpOutputJetV17 {
-    pub fn id(&self) -> &'static str {
-        self.id
-    }
-
-    pub fn unit(&self) -> &str {
-        &self.unit
-    }
-
-    pub fn value(&self) -> f64 {
-        self.value
-    }
-
-    pub fn gradient(&self) -> &[f64] {
-        &self.gradient
-    }
-
-    pub fn hessian(&self) -> &[Vec<f64>] {
-        &self.hessian
-    }
-
-    pub fn quote_ids(&self) -> &[String] {
-        &self.quote_ids
-    }
-
-    pub fn parameter_version(&self) -> &str {
-        &self.parameter_version
-    }
-
-    pub fn proof_scope(&self) -> &'static str {
-        self.proof_scope
-    }
-
-    pub fn branch_local_smooth(&self) -> bool {
-        self.branch_local_smooth
-    }
-}
+define_frtb_output_jet!(FrtbQccpOutputJetV17);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrtbQccpAvailabilityV17 {
@@ -118,114 +69,20 @@ pub struct FrtbQccpQuoteSnapshotV17 {
     interval_proof: QccpClearingFrtbBoundV17,
 }
 
-fn near(a: f64, b: f64) -> bool {
-    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9 * (1.0 + a.abs().max(b.abs()))
-}
-
 fn valid_bound(bound: QccpClearingFrtbBoundV17) -> bool {
     bound.lo().is_finite() && bound.hi().is_finite() && bound.lo() <= bound.hi()
 }
 
 fn validate_jet<const Q: usize>(jet: &Dual2<Q>) -> Result<(), &'static str> {
-    if !jet.val.is_finite() {
-        return Err("non-finite FRTB/QCCP jet value");
-    }
-    if jet.d1.iter().any(|x| !x.is_finite()) {
-        return Err("non-finite FRTB/QCCP jet gradient");
-    }
-    for i in 0..Q {
-        for j in 0..Q {
-            let v = jet.d2[i][j];
-            if !v.is_finite() {
-                return Err("non-finite FRTB/QCCP jet Hessian");
-            }
-            if j < i && !near(v, jet.d2[j][i]) {
-                return Err("nonsymmetric FRTB/QCCP jet Hessian");
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_market(market: &MarketSnapshot) -> Result<(), &'static str> {
-    if market.ois_quotes.iter().any(|x| !x.is_finite())
-        || market.fwd_quotes.iter().any(|x| !x.is_finite())
-        || market
-            .inflation_quotes
-            .iter()
-            .any(|(id, q)| id.trim().is_empty() || !q.is_finite())
-        || ![
-            market.eq_spot,
-            market.eq_vol,
-            market.heston_params.v0,
-            market.heston_params.kappa,
-            market.heston_params.theta,
-            market.heston_params.sigma_v,
-            market.heston_params.rho,
-        ]
-        .into_iter()
-        .all(f64::is_finite)
-    {
-        return Err("non-finite market binding");
-    }
-    Ok(())
-}
-
-fn scalar_scenario<const Q: usize>(
-    s: &FrtbSbmScenarioChargeV17<Dual2<Q>>,
-) -> FrtbSbmScenarioChargeV17<f64> {
-    FrtbSbmScenarioChargeV17 {
-        delta: s.delta.val,
-        vega: s.vega.val,
-        curvature: s.curvature.val,
-        total: s.total.val,
-    }
-}
-
-fn scalar_sbm<const Q: usize>(s: &FrtbSbmReportV17<Dual2<Q>>) -> FrtbSbmReportV17<f64> {
-    FrtbSbmReportV17 {
-        profile: s.profile,
-        low: scalar_scenario(&s.low),
-        medium: scalar_scenario(&s.medium),
-        high: scalar_scenario(&s.high),
-        charge: s.charge.val,
-        rrao: FrtbRraoReportV17 {
-            exotic_residual_charge: s.rrao.exotic_residual_charge.val,
-            other_residual_charge: s.rrao.other_residual_charge.val,
-            total: s.rrao.total.val,
-        },
-        non_differentiable: s.non_differentiable,
-        kinks: s.kinks.clone(),
-    }
-}
-
-fn scalar_qccp<const Q: usize>(q: &QccpReportV17<Dual2<Q>>) -> QccpReportV17<f64> {
-    QccpReportV17 {
-        profile: q.profile,
-        k_ccp: q.k_ccp.val,
-        members: q
-            .members
-            .iter()
-            .map(|m| QccpMemberChargeV17 {
-                account_id: m.account_id.clone(),
-                member_id: m.member_id.clone(),
-                identity: m.identity,
-                ead: m.ead.val,
-                trade_exposure_risk_weight: m.trade_exposure_risk_weight.val,
-                trade_exposure_capital: m.trade_exposure_capital.val,
-                default_fund_capital: m.default_fund_capital.val,
-                k_cm: m.k_cm.val,
-                cap_applied: m.cap_applied,
-            })
-            .collect(),
-        total_trade_exposure_capital: q.total_trade_exposure_capital.val,
-        total_default_fund_capital: q.total_default_fund_capital.val,
-        uncapped_k_cm: q.uncapped_k_cm.val,
-        total_k_cm: q.total_k_cm.val,
-        non_qccp_cap: q.non_qccp_cap.map(|cap| cap.val),
-        cap_applied: q.cap_applied,
-        non_differentiable: q.non_differentiable,
-    }
+    crate::frtb_quote_common::validate_jet(
+        jet,
+        [
+            "non-finite FRTB/QCCP jet value",
+            "non-finite FRTB/QCCP jet gradient",
+            "non-finite FRTB/QCCP jet Hessian",
+            "nonsymmetric FRTB/QCCP jet Hessian",
+        ],
+    )
 }
 
 impl FrtbQccpQuoteSnapshotV17 {
@@ -467,16 +324,16 @@ impl FrtbQccpQuoteSnapshotV17 {
             .iter()
             .zip(raw_jets.iter())
             .enumerate()
-            .map(|(idx, (&id, jet))| FrtbQccpOutputJetV17 {
-                id,
-                unit: format!("{ccy} {}", if idx == 15 { "objective" } else { "capital" }),
-                value: jet.val,
-                gradient: jet.d1.to_vec(),
-                hessian: jet.d2.iter().map(|row| row.to_vec()).collect(),
-                quote_ids: Arc::clone(&quote_ids),
-                parameter_version: Arc::clone(&param_ver),
-                proof_scope: FRTB_QCCP_PROOF_SCOPE_V17,
-                branch_local_smooth,
+            .map(|(idx, (&id, jet))| {
+                FrtbQccpOutputJetV17::from_dual2(
+                    id,
+                    format!("{ccy} {}", if idx == 15 { "objective" } else { "capital" }),
+                    jet,
+                    Arc::clone(&quote_ids),
+                    Arc::clone(&param_ver),
+                    FRTB_QCCP_PROOF_SCOPE_V17,
+                    branch_local_smooth,
+                )
             })
             .collect();
 

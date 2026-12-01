@@ -522,53 +522,7 @@ pub fn benchmark_frtb_sec_ctp_ima_dag_bnb_ordered(scale: usize, reversed: bool) 
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::harness::with_config_override;
-
-    #[test]
-    fn compact_and_wide_fixtures_have_expected_cardinalities_pruning_and_symmetric_parity() {
-        let small = prepare_frtb_ctp_ima_bnb(&fixture::<4>(false)).unwrap();
-        assert_eq!(small.cardinality(), 96);
-        let a = Box::new(solve_frtb_ctp_ima_exhaustive(&small).unwrap());
-        let b = Box::new(solve_frtb_ctp_ima_bnb(&small).unwrap());
-        for parity in [
-            compare_frtb_ctp_ima_reports(&a, &b).unwrap(),
-            compare_frtb_ctp_ima_reports(&b, &a).unwrap(),
-        ] {
-            assert_eq!(parity.parity_diff, 0.0);
-            assert!(parity.financial_bits_equal);
-        }
-        assert!(a.winner.is_some());
-        assert!(b.pruned_leaves > 0);
-        assert!(b.pruned_by_cap > 0);
-        assert!(b.pruned_by_bound > 0);
-        let small_winner = b.winner.as_ref().unwrap();
-        assert_eq!(small_winner.decision.desk_ima_mask, 0b001);
-        assert_eq!(small_winner.decision.nmrf_subscription_mask, 0b11);
-
-        let wide = prepare_frtb_ctp_ima_bnb(&fixture::<24>(true)).unwrap();
-        assert_eq!(wide.cardinality(), 1_152);
-        let wide_bnb = Box::new(solve_frtb_ctp_ima_bnb(&wide).unwrap());
-        assert!(wide_bnb.winner.is_some());
-        assert!(wide_bnb.pruned_by_cap > 0);
-        assert!(wide_bnb.pruned_by_bound > 0);
-        assert!(
-            wide_bnb.pruned_leaves * 100 > wide.cardinality() * 85,
-            "expected > 85% pruning on wide topology, got pruned={} / {}",
-            wide_bnb.pruned_leaves,
-            wide.cardinality()
-        );
-        let wide_winner = wide_bnb.winner.as_ref().unwrap();
-        assert_eq!(wide_winner.decision.desk_ima_mask, 0b001);
-        assert_eq!(wide_winner.decision.nmrf_subscription_mask, 0b11);
-
-        let row = with_config_override(0, 1, || benchmark_frtb_sec_ctp_ima_dag_bnb(1));
-        assert_eq!(row.id, "183_frtb_sec_ctp_ima_dag_bnb");
-        assert_eq!(row.category, "8");
-        assert!(row.parity_ok);
-        assert_eq!(row.parity_diff, 0.0);
-        assert_eq!(row.max_abs_diff, 0.0);
-    }
+#[doc(hidden)]
+pub fn frtb_sec_ctp_ima_fixture<const Q: usize>(wide: bool) -> FrtbCtpImaBnbSpec<Q> {
+    fixture::<Q>(wide)
 }

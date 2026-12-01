@@ -606,19 +606,7 @@ pub fn benchmark_sa_cva_collateral_bnb_v16_ordered(scale: usize, reversed: bool)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn small_joint_fixture_has_real_axes_and_full_financial_parity() {
-        let p = prepare_sa_cva_collateral_grid_v16(&fixture::<4>(false)).unwrap();
-        assert_eq!(p.cardinality(), 96);
-        let a = solve_sa_cva_collateral_exhaustive_v16(&p, p.cardinality()).unwrap();
-        let b = solve_sa_cva_collateral_bnb_v16(&p, p.cardinality()).unwrap();
-        let parity = compare_sa_cva_collateral_reports_v16(&a, &b).unwrap();
-        assert_eq!(parity.parity_diff, 0.0);
-        assert!(parity.financial_bits_equal);
-        assert!(a.winner.is_some());
-        assert!(b.pruned_leaves > 0);
-    }
+#[doc(hidden)]
+pub fn sa_cva_collateral_fixture<const Q: usize>(wide: bool) -> SaCvaCollateralBnbSpecV16<Q> {
+    fixture::<Q>(wide)
 }

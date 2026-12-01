@@ -193,12 +193,6 @@ impl DeskWorkstation {
             + qual.schilit_shenanigan_composite_z.val()
     }
 
-    pub fn cheyette_caplet_adb_ndirs_zabr_qrh_cmcds_adi_live_metric(&self) -> f64 {
-        self.eval_live_metric(
-            Self::cheyette_caplet_adb_ndirs_zabr_qrh_cmcds_adi_live_metric_from_market,
-        )
-    }
-
     pub fn hagan_west_tension_pac_cmo_fama_mac_beth_asvi_bgk_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -357,12 +351,6 @@ impl DeskWorkstation {
             + cv.total_strategic_equity_allocation
             + ohl.lid_intrinsic_equity_value * 0.01
             + rev.primal_bsb_option_value * 0.01
-    }
-
-    pub fn hagan_west_tension_pac_cmo_fama_mac_beth_asvi_bgk_live_metric(&self) -> f64 {
-        self.eval_live_metric(
-            Self::hagan_west_tension_pac_cmo_fama_mac_beth_asvi_bgk_live_metric_from_market,
-        )
     }
 
     pub fn darbyshire_step_ois_cb_soft_call_cdx_skew_malz_fly_live_metric_from_market(
@@ -537,12 +525,6 @@ impl DeskWorkstation {
             + acm.fitted_10y_nominal_yield * 10.0
     }
 
-    pub fn darbyshire_step_ois_cb_soft_call_cdx_skew_malz_fly_live_metric(&self) -> f64 {
-        self.eval_live_metric(
-            Self::darbyshire_step_ois_cb_soft_call_cdx_skew_malz_fly_live_metric_from_market,
-        )
-    }
-
     pub fn litterman_scheinkman_pca_fly_tf_split_cb_double_t_cdo_lee_wings_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -699,12 +681,6 @@ impl DeskWorkstation {
             + sqrt_imp.post_trade_decayed_impact_bps * 0.1
             + bns_har.har_cj_annualized_volatility_forecast * 10.0
             + ll_cay.conditional_market_sharpe_ratio * 10.0
-    }
-
-    pub fn litterman_scheinkman_pca_fly_tf_split_cb_double_t_cdo_lee_wings_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::litterman_scheinkman_pca_fly_tf_split_cb_double_t_cdo_lee_wings_live_metric_from_market)
     }
 
     pub fn kim_wright_shadow_brennan_schwartz_cb_duffie_singleton_rmv_fukasawa_gamma_live_metric_from_market(
@@ -877,12 +853,6 @@ impl DeskWorkstation {
             + bll_nn.phillips_curve_inflation_impulse * 100.0
     }
 
-    pub fn kim_wright_shadow_brennan_schwartz_cb_duffie_singleton_rmv_fukasawa_gamma_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::kim_wright_shadow_brennan_schwartz_cb_duffie_singleton_rmv_fukasawa_gamma_live_metric_from_market)
-    }
-
     pub fn jsz_canonical_gdtsm_tsiveriotis_fernandes_cb_laurent_gregory_cdo_broadie_jain_varswap_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -1051,12 +1021,6 @@ impl DeskWorkstation {
             + aj_evar.jump_diffusion_entropic_var
             + ek_bekk.conditional_correlation_rho12 * 10.0
             + gab_dis.equilibrium_price_dividend_ratio
-    }
-
-    pub fn jsz_canonical_gdtsm_tsiveriotis_fernandes_cb_laurent_gregory_cdo_broadie_jain_varswap_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::jsz_canonical_gdtsm_tsiveriotis_fernandes_cb_laurent_gregory_cdo_broadie_jain_varswap_live_metric_from_market)
     }
 
     pub fn andersen_piterbarg_cms_spread_fabozzi_z_bond_cmo_duffie_garleanu_affine_cdo_carr_lee_live_metric_from_market(
@@ -1239,12 +1203,6 @@ impl DeskWorkstation {
             + hk_sdf.conditional_intermediary_equity_premium * 100.0
     }
 
-    pub fn andersen_piterbarg_cms_spread_fabozzi_z_bond_cmo_duffie_garleanu_affine_cdo_carr_lee_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::andersen_piterbarg_cms_spread_fabozzi_z_bond_cmo_duffie_garleanu_affine_cdo_carr_lee_live_metric_from_market)
-    }
-
     pub fn smith_wilson_ufr_kalotay_williams_fabozzi_callable_schonbucher_clayton_cdo_buehler_variance_curve_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -1412,12 +1370,6 @@ impl DeskWorkstation {
             + jq_fin.endogenous_financial_labor_wedge * 100.0
     }
 
-    pub fn smith_wilson_ufr_kalotay_williams_fabozzi_callable_schonbucher_clayton_cdo_buehler_variance_curve_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::smith_wilson_ufr_kalotay_williams_fabozzi_callable_schonbucher_clayton_cdo_buehler_variance_curve_live_metric_from_market)
-    }
-
     pub fn mcculloch_tax_curve_andersen_buffum_cb_okane_recovery_lock_cds_derman_kani_implied_tree_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -1574,12 +1526,6 @@ impl DeskWorkstation {
             + cj_of.optimal_initial_trading_speed * 0.1
             + asj_jmp.standardized_asj_jump_z_statistic
             + wac_dis.equilibrium_equity_risk_premium * 100.0
-    }
-
-    pub fn mcculloch_tax_curve_andersen_buffum_cb_okane_recovery_lock_cds_derman_kani_implied_tree_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::mcculloch_tax_curve_andersen_buffum_cb_okane_recovery_lock_cds_derman_kani_implied_tree_live_metric_from_market)
     }
 
     pub fn hagan_west_monotone_convex_fabozzi_effective_duration_oas_frye_altman_downturn_lgd_gatheral_jacquier_svi_arbitrage_live_metric_from_market(
@@ -1744,12 +1690,6 @@ impl DeskWorkstation {
             + cee_nk.contractionary_inflation_impulse_response * 100.0
     }
 
-    pub fn hagan_west_monotone_convex_fabozzi_effective_duration_oas_frye_altman_downturn_lgd_gatheral_jacquier_svi_arbitrage_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::hagan_west_monotone_convex_fabozzi_effective_duration_oas_frye_altman_downturn_lgd_gatheral_jacquier_svi_arbitrage_live_metric_from_market)
-    }
-
     pub fn filipovic_larsson_trolle_linear_rational_duffie_krishnamurthy_special_repo_duffie_saita_wang_stochastic_default_carr_madan_neuberger_log_contract_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -1912,12 +1852,6 @@ impl DeskWorkstation {
             + mf_evt.conditional_evt_garch_es99 * 100.0
             + pat_sjc.symmetrized_tail_asymmetry_wedge * 10.0
             + pv_pol.political_uncertainty_equity_risk_premium * 100.0
-    }
-
-    pub fn filipovic_larsson_trolle_linear_rational_duffie_krishnamurthy_special_repo_duffie_saita_wang_stochastic_default_carr_madan_neuberger_log_contract_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::filipovic_larsson_trolle_linear_rational_duffie_krishnamurthy_special_repo_duffie_saita_wang_stochastic_default_carr_madan_neuberger_log_contract_live_metric_from_market)
     }
 
     pub fn lyashenko_mercurio_rfr_in_arrears_pennacchi_sundaresan_coco_at1_pedersen_brigo_cds_index_fep_broadie_jain_sepp_svj_volswap_live_metric_from_market(
@@ -2088,12 +2022,6 @@ impl DeskWorkstation {
             + ll_cay.conditional_equity_risk_premium * 100.0
     }
 
-    pub fn lyashenko_mercurio_rfr_in_arrears_pennacchi_sundaresan_coco_at1_pedersen_brigo_cds_index_fep_broadie_jain_sepp_svj_volswap_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::lyashenko_mercurio_rfr_in_arrears_pennacchi_sundaresan_coco_at1_pedersen_brigo_cds_index_fep_broadie_jain_sepp_svj_volswap_live_metric_from_market)
-    }
-
     pub fn duffie_singleton_swap_spread_chen_lesmond_wei_lot_illiquidity_giesecke_longstaff_schaefer_strebulaev_default_regime_drechsler_yaron_uncertainty_jump_vrp_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -2237,12 +2165,6 @@ impl DeskWorkstation {
             + cd_sdf.constantinides_duffie_sdf * 2.0
     }
 
-    pub fn duffie_singleton_swap_spread_chen_lesmond_wei_lot_illiquidity_giesecke_longstaff_schaefer_strebulaev_default_regime_drechsler_yaron_uncertainty_jump_vrp_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::duffie_singleton_swap_spread_chen_lesmond_wei_lot_illiquidity_giesecke_longstaff_schaefer_strebulaev_default_regime_drechsler_yaron_uncertainty_jump_vrp_live_metric_from_market)
-    }
-
     pub fn dai_singleton_yang_regime_term_structure_bongaerts_de_jong_driessen_bond_liquidity_chen_collin_dufresne_goldstein_habit_credit_neuberger_realized_skewness_swap_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -2383,12 +2305,6 @@ impl DeskWorkstation {
             + ak.value_minus_growth_spread_bps * 0.01
     }
 
-    pub fn dai_singleton_yang_regime_term_structure_bongaerts_de_jong_driessen_bond_liquidity_chen_collin_dufresne_goldstein_habit_credit_neuberger_realized_skewness_swap_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::dai_singleton_yang_regime_term_structure_bongaerts_de_jong_driessen_bond_liquidity_chen_collin_dufresne_goldstein_habit_credit_neuberger_realized_skewness_swap_live_metric_from_market)
-    }
-
     pub fn duffee_hidden_factor_term_premium_longstaff_callable_treasury_puzzle_coval_jurek_stafford_catastrophe_tranche_dew_becker_giglio_forward_variance_claim_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -2518,12 +2434,6 @@ impl DeskWorkstation {
             + gatheral.expected_implementation_shortfall_bps * 0.01
             + mz.bias_corrected_volatility_power * 10.0
             + pap.value_minus_growth_ist_premium_bps * 0.01
-    }
-
-    pub fn duffee_hidden_factor_term_premium_longstaff_callable_treasury_puzzle_coval_jurek_stafford_catastrophe_tranche_dew_becker_giglio_forward_variance_claim_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::duffee_hidden_factor_term_premium_longstaff_callable_treasury_puzzle_coval_jurek_stafford_catastrophe_tranche_dew_becker_giglio_forward_variance_claim_live_metric_from_market)
     }
 
     pub fn ahn_dittmar_gallant_quadratic_term_structure_dunn_mcconnell_gnma_mbs_prepayment_feldhutter_schaefer_credit_spread_myth_carr_wu_short_maturity_smile_tail_live_metric_from_market(
@@ -2656,12 +2566,6 @@ impl DeskWorkstation {
             + bgn.expected_firm_excess_return_bps * 0.01
     }
 
-    pub fn ahn_dittmar_gallant_quadratic_term_structure_dunn_mcconnell_gnma_mbs_prepayment_feldhutter_schaefer_credit_spread_myth_carr_wu_short_maturity_smile_tail_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::ahn_dittmar_gallant_quadratic_term_structure_dunn_mcconnell_gnma_mbs_prepayment_feldhutter_schaefer_credit_spread_myth_carr_wu_short_maturity_smile_tail_live_metric_from_market)
-    }
-
     pub fn hu_pan_wang_treasury_noise_he_milbradt_endogenous_bond_liquidity_cousin_laurent_local_intensity_cdo_gatheral_jaisson_rosenbaum_rough_vol_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -2788,12 +2692,6 @@ impl DeskWorkstation {
             + bhr.net_hft_trading_revenue_bps * 0.1
             + cpv.epps_corrected_correlation
             + ksw.expected_equity_excess_return_bps * 0.01
-    }
-
-    pub fn hu_pan_wang_treasury_noise_he_milbradt_endogenous_bond_liquidity_cousin_laurent_local_intensity_cdo_gatheral_jaisson_rosenbaum_rough_vol_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::hu_pan_wang_treasury_noise_he_milbradt_endogenous_bond_liquidity_cousin_laurent_local_intensity_cdo_gatheral_jaisson_rosenbaum_rough_vol_live_metric_from_market)
     }
 
     pub fn schrimpf_sushko_rfr_credit_spread_acharya_carpenter_hostile_call_bond_burtschell_gregory_laurent_random_recovery_cdo_filipovic_gourier_mancini_quadratic_varswap_live_metric_from_market(
@@ -2924,12 +2822,6 @@ impl DeskWorkstation {
             + kpss.patent_innovation_equity_premium_bps * 0.002
     }
 
-    pub fn schrimpf_sushko_rfr_credit_spread_acharya_carpenter_hostile_call_bond_burtschell_gregory_laurent_random_recovery_cdo_filipovic_gourier_mancini_quadratic_varswap_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::schrimpf_sushko_rfr_credit_spread_acharya_carpenter_hostile_call_bond_burtschell_gregory_laurent_random_recovery_cdo_filipovic_gourier_mancini_quadratic_varswap_live_metric_from_market)
-    }
-
     pub fn corradin_maddaloni_special_repo_scarcity_brennan_kraus_volatility_signaling_convertible_cousin_jeanblanc_laurent_markovian_contagion_cdo_kallsen_muhle_karbe_voss_affine_variance_option_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -3056,12 +2948,6 @@ impl DeskWorkstation {
             + gpr.limit_vs_market_order_surplus_bps * 0.1
             + flm.relative_covariance_loss_bound * 5.0
             + lvn.conditional_equity_risk_premium_bps * 0.002
-    }
-
-    pub fn corradin_maddaloni_special_repo_scarcity_brennan_kraus_volatility_signaling_convertible_cousin_jeanblanc_laurent_markovian_contagion_cdo_kallsen_muhle_karbe_voss_affine_variance_option_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::corradin_maddaloni_special_repo_scarcity_brennan_kraus_volatility_signaling_convertible_cousin_jeanblanc_laurent_markovian_contagion_cdo_kallsen_muhle_karbe_voss_affine_variance_option_live_metric_from_market)
     }
 
     pub fn taylor_williams_black_swan_libor_ois_basis_constantinides_warrant_convertible_dilution_brigo_pallavicini_torresetti_gpl_cdo_javaheri_wilmott_haug_garch_volswap_convexity_live_metric_from_market(
@@ -3192,12 +3078,6 @@ impl DeskWorkstation {
             + jer.production_habit_equity_premium_bps * 0.002
     }
 
-    pub fn taylor_williams_black_swan_libor_ois_basis_constantinides_warrant_convertible_dilution_brigo_pallavicini_torresetti_gpl_cdo_javaheri_wilmott_haug_garch_volswap_convexity_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::taylor_williams_black_swan_libor_ois_basis_constantinides_warrant_convertible_dilution_brigo_pallavicini_torresetti_gpl_cdo_javaheri_wilmott_haug_garch_volswap_convexity_live_metric_from_market)
-    }
-
     pub fn mcandrews_sarkar_wang_taf_interbank_basis_dunn_spatt_due_on_sale_prepayment_penalty_ericsson_reneby_barrier_corporate_security_friz_gerhold_gulisashvili_sturm_refined_wing_smile_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -3324,12 +3204,6 @@ impl DeskWorkstation {
             + hms.indifference_valuation_threshold_ticks * 0.3
             + mg.continuous_brownian_correlation * 2.0
             + tal.hansen_jagannathan_sharpe_ratio * 1.2
-    }
-
-    pub fn mcandrews_sarkar_wang_taf_interbank_basis_dunn_spatt_due_on_sale_prepayment_penalty_ericsson_reneby_barrier_corporate_security_friz_gerhold_gulisashvili_sturm_refined_wing_smile_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::mcandrews_sarkar_wang_taf_interbank_basis_dunn_spatt_due_on_sale_prepayment_penalty_ericsson_reneby_barrier_corporate_security_friz_gerhold_gulisashvili_sturm_refined_wing_smile_live_metric_from_market)
     }
 
     pub fn gyntelberg_wooldridge_trimmed_interbank_fixing_lewis_convertible_forcing_call_dilution_okane_livesey_base_correlation_tranche_benaim_friz_regular_variation_smile_wing_live_metric_from_market(
@@ -3460,12 +3334,6 @@ impl DeskWorkstation {
             + pst.equilibrium_equity_risk_premium_bps * 0.005
     }
 
-    pub fn gyntelberg_wooldridge_trimmed_interbank_fixing_lewis_convertible_forcing_call_dilution_okane_livesey_base_correlation_tranche_benaim_friz_regular_variation_smile_wing_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::gyntelberg_wooldridge_trimmed_interbank_fixing_lewis_convertible_forcing_call_dilution_okane_livesey_base_correlation_tranche_benaim_friz_regular_variation_smile_wing_live_metric_from_market)
-    }
-
     pub fn schwarz_mind_the_gap_liquidity_credit_spread_chakraborty_yilmaz_adverse_selection_convertible_frey_backhaus_interacting_intensity_cdo_de_marco_hillairet_jacquier_atom_zero_smile_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -3592,12 +3460,6 @@ impl DeskWorkstation {
             + par.optimal_order_choice_surplus_bps * 0.3
             + pat.qlike_over_mse_power_efficiency_ratio * 1.5
             + klvn.cyclical_value_premium_pct * 0.25
-    }
-
-    pub fn schwarz_mind_the_gap_liquidity_credit_spread_chakraborty_yilmaz_adverse_selection_convertible_frey_backhaus_interacting_intensity_cdo_de_marco_hillairet_jacquier_atom_zero_smile_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::schwarz_mind_the_gap_liquidity_credit_spread_chakraborty_yilmaz_adverse_selection_convertible_frey_backhaus_interacting_intensity_cdo_de_marco_hillairet_jacquier_atom_zero_smile_live_metric_from_market)
     }
 
     pub fn dubecq_monfort_renne_roussellet_quadratic_interbank_basis_mcconnell_schwartz_lyon_convertible_note_graziano_rogers_markov_cdo_tranche_figueroa_lopez_olafsson_short_time_levy_smile_live_metric_from_market(
@@ -3763,12 +3625,6 @@ impl DeskWorkstation {
             + sv.conditional_equity_premium_bps * 0.02
     }
 
-    pub fn dubecq_monfort_renne_roussellet_quadratic_interbank_basis_mcconnell_schwartz_lyon_convertible_note_graziano_rogers_markov_cdo_tranche_figueroa_lopez_olafsson_short_time_levy_smile_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::dubecq_monfort_renne_roussellet_quadratic_interbank_basis_mcconnell_schwartz_lyon_convertible_note_graziano_rogers_markov_cdo_tranche_figueroa_lopez_olafsson_short_time_levy_smile_live_metric_from_market)
-    }
-
     pub fn jarrow_protter_liquidity_supply_term_structure_boudoukh_richardson_smith_whitelaw_mbs_convexity_density_glasserman_suchintabandid_correlation_copula_cdo_tranche_gobet_miri_asymptotic_time_dependent_heston_smile_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -3917,12 +3773,6 @@ impl DeskWorkstation {
             + kog.conditional_equity_premium_bps * 0.01
     }
 
-    pub fn jarrow_protter_liquidity_supply_term_structure_boudoukh_richardson_smith_whitelaw_mbs_convexity_density_glasserman_suchintabandid_correlation_copula_cdo_tranche_gobet_miri_asymptotic_time_dependent_heston_smile_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::jarrow_protter_liquidity_supply_term_structure_boudoukh_richardson_smith_whitelaw_mbs_convexity_density_glasserman_suchintabandid_correlation_copula_cdo_tranche_gobet_miri_asymptotic_time_dependent_heston_smile_live_metric_from_market)
-    }
-
     pub fn kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -4060,12 +3910,6 @@ impl DeskWorkstation {
             + bcf.production_equity_risk_premium_bps * 0.04
     }
 
-    pub fn kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_live_metric_from_market)
-    }
-
     pub fn carpenter_demiralp_liquidity_effect_reserve_balances_titman_torous_commercial_mortgage_contingent_claims_finger_one_factor_creditmetrics_cdo_granularity_antonov_konikov_spector_free_boundary_sabr_smile_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -4198,12 +4042,6 @@ impl DeskWorkstation {
             + gali.equilibrium_risk_free_rate_bps * 0.04
     }
 
-    pub fn carpenter_demiralp_liquidity_effect_reserve_balances_titman_torous_commercial_mortgage_contingent_claims_finger_one_factor_creditmetrics_cdo_granularity_antonov_konikov_spector_free_boundary_sabr_smile_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::carpenter_demiralp_liquidity_effect_reserve_balances_titman_torous_commercial_mortgage_contingent_claims_finger_one_factor_creditmetrics_cdo_granularity_antonov_konikov_spector_free_boundary_sabr_smile_live_metric_from_market)
-    }
-
     pub fn demiralp_preslopsky_whitesell_fed_funds_intraday_regime_constantinides_competitive_block_warrant_conversion_gordy_asymptotic_single_risk_factor_portfolio_invariant_cdo_derman_kani_stochastic_implied_tree_surface_drift_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -4331,12 +4169,6 @@ impl DeskWorkstation {
             + hlm.total_remaining_impact_at_k_bps * 0.15
             + cc.dst_integrated_variance_estimate * 40.0
             + jrm.production_equity_risk_premium_pct * 0.50
-    }
-
-    pub fn demiralp_preslopsky_whitesell_fed_funds_intraday_regime_constantinides_competitive_block_warrant_conversion_gordy_asymptotic_single_risk_factor_portfolio_invariant_cdo_derman_kani_stochastic_implied_tree_surface_drift_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::demiralp_preslopsky_whitesell_fed_funds_intraday_regime_constantinides_competitive_block_warrant_conversion_gordy_asymptotic_single_risk_factor_portfolio_invariant_cdo_derman_kani_stochastic_implied_tree_surface_drift_live_metric_from_market)
     }
 
     pub fn veronesi_conv_lando_gen_gatheral_corridor_live_metric_from_market(
@@ -4535,10 +4367,36 @@ impl DeskWorkstation {
             + l.importance_sampled_call_price
             + inf
     }
+}
 
-    pub fn veronesi_conv_lando_gen_gatheral_corridor_live_metric(&self) -> f64 {
-        self.eval_live_metric(
-            Self::veronesi_conv_lando_gen_gatheral_corridor_live_metric_from_market_with_bump,
-        )
-    }
+delegate_live_metrics! {
+    cheyette_caplet_adb_ndirs_zabr_qrh_cmcds_adi_live_metric => cheyette_caplet_adb_ndirs_zabr_qrh_cmcds_adi_live_metric_from_market,
+    hagan_west_tension_pac_cmo_fama_mac_beth_asvi_bgk_live_metric => hagan_west_tension_pac_cmo_fama_mac_beth_asvi_bgk_live_metric_from_market,
+    darbyshire_step_ois_cb_soft_call_cdx_skew_malz_fly_live_metric => darbyshire_step_ois_cb_soft_call_cdx_skew_malz_fly_live_metric_from_market,
+    litterman_scheinkman_pca_fly_tf_split_cb_double_t_cdo_lee_wings_live_metric => litterman_scheinkman_pca_fly_tf_split_cb_double_t_cdo_lee_wings_live_metric_from_market,
+    kim_wright_shadow_brennan_schwartz_cb_duffie_singleton_rmv_fukasawa_gamma_live_metric => kim_wright_shadow_brennan_schwartz_cb_duffie_singleton_rmv_fukasawa_gamma_live_metric_from_market,
+    jsz_canonical_gdtsm_tsiveriotis_fernandes_cb_laurent_gregory_cdo_broadie_jain_varswap_live_metric => jsz_canonical_gdtsm_tsiveriotis_fernandes_cb_laurent_gregory_cdo_broadie_jain_varswap_live_metric_from_market,
+    andersen_piterbarg_cms_spread_fabozzi_z_bond_cmo_duffie_garleanu_affine_cdo_carr_lee_live_metric => andersen_piterbarg_cms_spread_fabozzi_z_bond_cmo_duffie_garleanu_affine_cdo_carr_lee_live_metric_from_market,
+    smith_wilson_ufr_kalotay_williams_fabozzi_callable_schonbucher_clayton_cdo_buehler_variance_curve_live_metric => smith_wilson_ufr_kalotay_williams_fabozzi_callable_schonbucher_clayton_cdo_buehler_variance_curve_live_metric_from_market,
+    mcculloch_tax_curve_andersen_buffum_cb_okane_recovery_lock_cds_derman_kani_implied_tree_live_metric => mcculloch_tax_curve_andersen_buffum_cb_okane_recovery_lock_cds_derman_kani_implied_tree_live_metric_from_market,
+    hagan_west_monotone_convex_fabozzi_effective_duration_oas_frye_altman_downturn_lgd_gatheral_jacquier_svi_arbitrage_live_metric => hagan_west_monotone_convex_fabozzi_effective_duration_oas_frye_altman_downturn_lgd_gatheral_jacquier_svi_arbitrage_live_metric_from_market,
+    filipovic_larsson_trolle_linear_rational_duffie_krishnamurthy_special_repo_duffie_saita_wang_stochastic_default_carr_madan_neuberger_log_contract_live_metric => filipovic_larsson_trolle_linear_rational_duffie_krishnamurthy_special_repo_duffie_saita_wang_stochastic_default_carr_madan_neuberger_log_contract_live_metric_from_market,
+    lyashenko_mercurio_rfr_in_arrears_pennacchi_sundaresan_coco_at1_pedersen_brigo_cds_index_fep_broadie_jain_sepp_svj_volswap_live_metric => lyashenko_mercurio_rfr_in_arrears_pennacchi_sundaresan_coco_at1_pedersen_brigo_cds_index_fep_broadie_jain_sepp_svj_volswap_live_metric_from_market,
+    duffie_singleton_swap_spread_chen_lesmond_wei_lot_illiquidity_giesecke_longstaff_schaefer_strebulaev_default_regime_drechsler_yaron_uncertainty_jump_vrp_live_metric => duffie_singleton_swap_spread_chen_lesmond_wei_lot_illiquidity_giesecke_longstaff_schaefer_strebulaev_default_regime_drechsler_yaron_uncertainty_jump_vrp_live_metric_from_market,
+    dai_singleton_yang_regime_term_structure_bongaerts_de_jong_driessen_bond_liquidity_chen_collin_dufresne_goldstein_habit_credit_neuberger_realized_skewness_swap_live_metric => dai_singleton_yang_regime_term_structure_bongaerts_de_jong_driessen_bond_liquidity_chen_collin_dufresne_goldstein_habit_credit_neuberger_realized_skewness_swap_live_metric_from_market,
+    duffee_hidden_factor_term_premium_longstaff_callable_treasury_puzzle_coval_jurek_stafford_catastrophe_tranche_dew_becker_giglio_forward_variance_claim_live_metric => duffee_hidden_factor_term_premium_longstaff_callable_treasury_puzzle_coval_jurek_stafford_catastrophe_tranche_dew_becker_giglio_forward_variance_claim_live_metric_from_market,
+    ahn_dittmar_gallant_quadratic_term_structure_dunn_mcconnell_gnma_mbs_prepayment_feldhutter_schaefer_credit_spread_myth_carr_wu_short_maturity_smile_tail_live_metric => ahn_dittmar_gallant_quadratic_term_structure_dunn_mcconnell_gnma_mbs_prepayment_feldhutter_schaefer_credit_spread_myth_carr_wu_short_maturity_smile_tail_live_metric_from_market,
+    hu_pan_wang_treasury_noise_he_milbradt_endogenous_bond_liquidity_cousin_laurent_local_intensity_cdo_gatheral_jaisson_rosenbaum_rough_vol_live_metric => hu_pan_wang_treasury_noise_he_milbradt_endogenous_bond_liquidity_cousin_laurent_local_intensity_cdo_gatheral_jaisson_rosenbaum_rough_vol_live_metric_from_market,
+    schrimpf_sushko_rfr_credit_spread_acharya_carpenter_hostile_call_bond_burtschell_gregory_laurent_random_recovery_cdo_filipovic_gourier_mancini_quadratic_varswap_live_metric => schrimpf_sushko_rfr_credit_spread_acharya_carpenter_hostile_call_bond_burtschell_gregory_laurent_random_recovery_cdo_filipovic_gourier_mancini_quadratic_varswap_live_metric_from_market,
+    corradin_maddaloni_special_repo_scarcity_brennan_kraus_volatility_signaling_convertible_cousin_jeanblanc_laurent_markovian_contagion_cdo_kallsen_muhle_karbe_voss_affine_variance_option_live_metric => corradin_maddaloni_special_repo_scarcity_brennan_kraus_volatility_signaling_convertible_cousin_jeanblanc_laurent_markovian_contagion_cdo_kallsen_muhle_karbe_voss_affine_variance_option_live_metric_from_market,
+    taylor_williams_black_swan_libor_ois_basis_constantinides_warrant_convertible_dilution_brigo_pallavicini_torresetti_gpl_cdo_javaheri_wilmott_haug_garch_volswap_convexity_live_metric => taylor_williams_black_swan_libor_ois_basis_constantinides_warrant_convertible_dilution_brigo_pallavicini_torresetti_gpl_cdo_javaheri_wilmott_haug_garch_volswap_convexity_live_metric_from_market,
+    mcandrews_sarkar_wang_taf_interbank_basis_dunn_spatt_due_on_sale_prepayment_penalty_ericsson_reneby_barrier_corporate_security_friz_gerhold_gulisashvili_sturm_refined_wing_smile_live_metric => mcandrews_sarkar_wang_taf_interbank_basis_dunn_spatt_due_on_sale_prepayment_penalty_ericsson_reneby_barrier_corporate_security_friz_gerhold_gulisashvili_sturm_refined_wing_smile_live_metric_from_market,
+    gyntelberg_wooldridge_trimmed_interbank_fixing_lewis_convertible_forcing_call_dilution_okane_livesey_base_correlation_tranche_benaim_friz_regular_variation_smile_wing_live_metric => gyntelberg_wooldridge_trimmed_interbank_fixing_lewis_convertible_forcing_call_dilution_okane_livesey_base_correlation_tranche_benaim_friz_regular_variation_smile_wing_live_metric_from_market,
+    schwarz_mind_the_gap_liquidity_credit_spread_chakraborty_yilmaz_adverse_selection_convertible_frey_backhaus_interacting_intensity_cdo_de_marco_hillairet_jacquier_atom_zero_smile_live_metric => schwarz_mind_the_gap_liquidity_credit_spread_chakraborty_yilmaz_adverse_selection_convertible_frey_backhaus_interacting_intensity_cdo_de_marco_hillairet_jacquier_atom_zero_smile_live_metric_from_market,
+    dubecq_monfort_renne_roussellet_quadratic_interbank_basis_mcconnell_schwartz_lyon_convertible_note_graziano_rogers_markov_cdo_tranche_figueroa_lopez_olafsson_short_time_levy_smile_live_metric => dubecq_monfort_renne_roussellet_quadratic_interbank_basis_mcconnell_schwartz_lyon_convertible_note_graziano_rogers_markov_cdo_tranche_figueroa_lopez_olafsson_short_time_levy_smile_live_metric_from_market,
+    jarrow_protter_liquidity_supply_term_structure_boudoukh_richardson_smith_whitelaw_mbs_convexity_density_glasserman_suchintabandid_correlation_copula_cdo_tranche_gobet_miri_asymptotic_time_dependent_heston_smile_live_metric => jarrow_protter_liquidity_supply_term_structure_boudoukh_richardson_smith_whitelaw_mbs_convexity_density_glasserman_suchintabandid_correlation_copula_cdo_tranche_gobet_miri_asymptotic_time_dependent_heston_smile_live_metric_from_market,
+    kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_live_metric => kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_live_metric_from_market,
+    carpenter_demiralp_liquidity_effect_reserve_balances_titman_torous_commercial_mortgage_contingent_claims_finger_one_factor_creditmetrics_cdo_granularity_antonov_konikov_spector_free_boundary_sabr_smile_live_metric => carpenter_demiralp_liquidity_effect_reserve_balances_titman_torous_commercial_mortgage_contingent_claims_finger_one_factor_creditmetrics_cdo_granularity_antonov_konikov_spector_free_boundary_sabr_smile_live_metric_from_market,
+    demiralp_preslopsky_whitesell_fed_funds_intraday_regime_constantinides_competitive_block_warrant_conversion_gordy_asymptotic_single_risk_factor_portfolio_invariant_cdo_derman_kani_stochastic_implied_tree_surface_drift_live_metric => demiralp_preslopsky_whitesell_fed_funds_intraday_regime_constantinides_competitive_block_warrant_conversion_gordy_asymptotic_single_risk_factor_portfolio_invariant_cdo_derman_kani_stochastic_implied_tree_surface_drift_live_metric_from_market,
+    veronesi_conv_lando_gen_gatheral_corridor_live_metric => veronesi_conv_lando_gen_gatheral_corridor_live_metric_from_market_with_bump,
 }

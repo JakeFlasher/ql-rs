@@ -8605,3 +8605,303 @@ fn w16_upfront_zero_volatility_uses_atm_right_jet_and_positive_tiny_formula() {
     market.curves.external_quotes[2] = ql_ad::Dual2::from_value(-1.0);
     assert!(price_upfront_hedge_unit_tapes_v14(&market, &[hedge]).is_err());
 }
+
+mod curve_quote_tests {
+    use ql_ad::Dual2;
+    use ql_portfolio::*;
+    use ql_time::Date;
+
+    #[test]
+    fn deposit_quote_lifts_discount_pillar_to_dual2() {
+        let as_of = Date::from_ymd(2024, 1, 1).unwrap();
+        let end = as_of.add_days(365);
+        let spec = ConvertibleCurveQuoteSpecV14 {
+            as_of,
+            currency: ccb::Currency::Usd,
+            curves: vec![ConvertibleCurveBlockV14 {
+                id: "usd-ois".into(),
+                role: ConvertibleCurveRoleV14::Discount,
+                pillar_dates: vec![end],
+            }],
+            quote_ids: vec!["dep-1y".into()],
+            quote_units: vec![1.0],
+            slots: vec![ConvertibleCurveQuoteSlotV14::Pillar {
+                curve: 0,
+                pillar: 0,
+                helper: ConvertibleCurveHelperV14::Deposit {
+                    curve: 0,
+                    start: as_of,
+                    end,
+                    accrual: 1.0,
+                },
+            }],
+        };
+        let result = bootstrap_convertible_curve_quotes_v14(
+            &spec,
+            [0.02],
+            &ConvertibleCurveBootstrapConfigV14 {
+                coordinate_brackets: vec![[0.5, 1.2]],
+                root_coordinate_tolerance: 1e-8,
+                residual_tolerance: 1e-10,
+                max_iterations: 32,
+                max_scaled_condition: 1e8,
+            },
+        )
+        .unwrap();
+        assert!(
+            (result.curves.discount_and_projection[0].discounts[0].val - 1.0 / 1.02).abs() < 1e-8
+        );
+        assert!((result.pillar_jets[0].d1[0] + 1.0 / 1.02_f64.powi(2)).abs() < 1e-13);
+        assert!((result.pillar_jets[0].d2[0][0] - 2.0 / 1.02_f64.powi(3)).abs() < 1e-13);
+    }
+
+    #[test]
+    fn full_quote_jacobian_and_ift_hessian_are_unit_invariant() {
+        let as_of = Date::EPOCH;
+        let y1 = as_of.add_days(365);
+        let y2 = as_of.add_days(730);
+        let coupon = |start, end| ConvertibleCurveCouponV14 {
+            accrual_start: start,
+            accrual_end: end,
+            payment_date: end,
+            accrual_fraction: 1.0,
+        };
+        let coupons = vec![coupon(as_of, y1), coupon(y1, y2)];
+        let spec = ConvertibleCurveQuoteSpecV14 {
+            as_of,
+            currency: ccb::Currency::Usd,
+            curves: vec![ConvertibleCurveBlockV14 {
+                id: "ois".into(),
+                role: ConvertibleCurveRoleV14::Discount,
+                pillar_dates: vec![y1, y2],
+            }],
+            quote_ids: vec!["deposit".into(), "spot".into(), "ois".into()],
+            quote_units: vec![1.0; 3],
+            slots: vec![
+                ConvertibleCurveQuoteSlotV14::Pillar {
+                    curve: 0,
+                    pillar: 0,
+                    helper: ConvertibleCurveHelperV14::Deposit {
+                        curve: 0,
+                        start: as_of,
+                        end: y1,
+                        accrual: 1.0,
+                    },
+                },
+                ConvertibleCurveQuoteSlotV14::Spot {
+                    equity_id: "equity".into(),
+                },
+                ConvertibleCurveQuoteSlotV14::Pillar {
+                    curve: 0,
+                    pillar: 1,
+                    helper: ConvertibleCurveHelperV14::OisSwap {
+                        discount_curve: 0,
+                        start: as_of,
+                        fixed: coupons.clone(),
+                        floating: coupons,
+                    },
+                },
+            ],
+        };
+        let config = ConvertibleCurveBootstrapConfigV14 {
+            coordinate_brackets: vec![[0.5, 1.2]; 3],
+            root_coordinate_tolerance: 1e-12,
+            residual_tolerance: 1e-12,
+            max_iterations: 64,
+            max_scaled_condition: 1e8,
+        };
+        let quotes = [0.03, 100.0, 0.035];
+        let base = bootstrap_convertible_curve_quotes_v14(&spec, quotes, &config).unwrap();
+        let jacobian = base.normalized_quote_jacobian().unwrap();
+        assert_eq!(jacobian.len(), 2);
+        assert_eq!(jacobian[0].len(), 3);
+        assert!((jacobian[0][0] + 1.03).abs() < 1e-13);
+        assert!((jacobian[1][0] + 0.035).abs() < 1e-13);
+        assert!((jacobian[1][2] + 1.035).abs() < 1e-13);
+        assert_eq!(jacobian[0][1], 0.0);
+        assert_eq!(jacobian[1][1], 0.0);
+        let expected_mixed = 1.0 / ((1.0 + quotes[0]).powi(2) * (1.0 + quotes[2]).powi(2));
+        assert!((base.pillar_jets[1].d2[0][2] - expected_mixed).abs() < 1e-12);
+        assert_eq!(base.pillar_jets[1].d2[0][2], base.pillar_jets[1].d2[2][0]);
+        for units in [[1e-4, 1.0, 1e-2], [1e-2, 1e-4, 1e-4]] {
+            let mut scaled = spec.clone();
+            scaled.quote_units = units.to_vec();
+            let result = bootstrap_convertible_curve_quotes_v14::<3>(
+                &scaled,
+                std::array::from_fn(|i| quotes[i] * units[i]),
+                &config,
+            )
+            .unwrap();
+            let normalized = result.normalized_quote_jacobian().unwrap();
+            for (row, expected) in normalized.iter().zip(&jacobian) {
+                for (actual, expected) in row.iter().zip(expected) {
+                    assert!((actual - expected).abs() < 1e-12);
+                }
+            }
+            assert!((result.scaled_condition - base.scaled_condition).abs() < 1e-12);
+            assert!(result.max_scaled_solve_residual < 1e-14);
+            for (jet, reference) in result.pillar_jets.iter().zip(&base.pillar_jets) {
+                assert!((jet.val - reference.val).abs() < 1e-14);
+                for i in 0..3 {
+                    assert!((jet.d1[i] * units[i] - reference.d1[i]).abs() < 1e-12);
+                    for j in 0..3 {
+                        assert!(
+                            (jet.d2[i][j] * units[i] * units[j] - reference.d2[i][j]).abs() < 1e-11
+                        );
+                    }
+                }
+            }
+            assert!((result.curves.external_quotes[1].val - 100.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn risk_rejects_non_differentiable_margin_channels() {
+        let as_of = Date::from_ymd(2024, 1, 1).unwrap();
+        let end = as_of.add_days(365);
+        let spec = ConvertibleCurveQuoteSpecV14 {
+            as_of,
+            currency: ccb::Currency::Usd,
+            curves: vec![ConvertibleCurveBlockV14 {
+                id: "usd".into(),
+                role: ConvertibleCurveRoleV14::Discount,
+                pillar_dates: vec![end],
+            }],
+            quote_ids: vec!["q".into()],
+            quote_units: vec![1.0],
+            slots: vec![ConvertibleCurveQuoteSlotV14::Pillar {
+                curve: 0,
+                pillar: 0,
+                helper: ConvertibleCurveHelperV14::Deposit {
+                    curve: 0,
+                    start: as_of,
+                    end,
+                    accrual: 1.0,
+                },
+            }],
+        };
+        let market = bootstrap_convertible_curve_quotes_v14(
+            &spec,
+            [0.02],
+            &ConvertibleCurveBootstrapConfigV14 {
+                coordinate_brackets: vec![[0.5, 1.2]],
+                root_coordinate_tolerance: 1e-8,
+                residual_tolerance: 1e-10,
+                max_iterations: 32,
+                max_scaled_condition: 1e8,
+            },
+        )
+        .unwrap();
+        let error = evaluate_convertible_curve_quote_risk_v14(&market, |_| {
+            Ok(ConvertibleCurveQuoteRiskV14 {
+                channels: std::array::from_fn(|_| Dual2::from_value(0.0)),
+                horizon_times: vec![1.0],
+                exposure: vec![Dual2::from_value(0.0)],
+                initial_margin: vec![Dual2::from_value(0.0)],
+                non_differentiable: true,
+            })
+        })
+        .unwrap_err();
+        assert_eq!(error, ConvertibleCurveQuoteErrorV14::NonDifferentiable);
+    }
+
+    #[test]
+    fn par_cds_uses_the_credit_role_discount_curve() {
+        let as_of = Date::from_ymd(2024, 1, 1).unwrap();
+        let end = as_of.add_days(365);
+        let coupon = ConvertibleCurveCouponV14 {
+            accrual_start: as_of,
+            accrual_end: end,
+            payment_date: end,
+            accrual_fraction: 1.0,
+        };
+        let spec = ConvertibleCurveQuoteSpecV14 {
+            as_of,
+            currency: ccb::Currency::Usd,
+            curves: vec![
+                ConvertibleCurveBlockV14 {
+                    id: "discount".into(),
+                    role: ConvertibleCurveRoleV14::Discount,
+                    pillar_dates: vec![end],
+                },
+                ConvertibleCurveBlockV14 {
+                    id: "projection".into(),
+                    role: ConvertibleCurveRoleV14::Projection,
+                    pillar_dates: vec![end],
+                },
+                ConvertibleCurveBlockV14 {
+                    id: "credit".into(),
+                    role: ConvertibleCurveRoleV14::Credit {
+                        issuer_id: "issuer".into(),
+                        recovery: 0.4,
+                        discount_curve: 1,
+                    },
+                    pillar_dates: vec![end],
+                },
+            ],
+            quote_ids: vec!["dep".into(), "irs".into(), "cds".into()],
+            quote_units: vec![1.0; 3],
+            slots: vec![
+                ConvertibleCurveQuoteSlotV14::Pillar {
+                    curve: 0,
+                    pillar: 0,
+                    helper: ConvertibleCurveHelperV14::Deposit {
+                        curve: 0,
+                        start: as_of,
+                        end,
+                        accrual: 1.0,
+                    },
+                },
+                ConvertibleCurveQuoteSlotV14::Pillar {
+                    curve: 1,
+                    pillar: 0,
+                    helper: ConvertibleCurveHelperV14::IrsSwap {
+                        discount_curve: 0,
+                        projection_curve: 1,
+                        fixed: vec![coupon.clone()],
+                        floating: vec![coupon.clone()],
+                    },
+                },
+                ConvertibleCurveQuoteSlotV14::Pillar {
+                    curve: 2,
+                    pillar: 0,
+                    helper: ConvertibleCurveHelperV14::ParCds {
+                        credit_curve: 0,
+                        step_in: as_of,
+                        cash_settlement: as_of.add_days(3),
+                        coupons: vec![coupon],
+                        accrued_rebate: 0.0,
+                    },
+                },
+            ],
+        };
+        let result = bootstrap_convertible_curve_quotes_v14(
+            &spec,
+            [0.02, 0.03, 0.04],
+            &ConvertibleCurveBootstrapConfigV14 {
+                coordinate_brackets: vec![[0.5, 1.2], [0.5, 1.2], [1e-8, 1.0]],
+                root_coordinate_tolerance: 1e-10,
+                residual_tolerance: 1e-11,
+                max_iterations: 64,
+                max_scaled_condition: 1e10,
+            },
+        )
+        .unwrap();
+        let credit = &result.curves.credit[0];
+        let cds = ql_credit::CreditDefaultSwap {
+            side: ql_credit::ProtectionSide::Buyer,
+            notional: 1.0,
+            running_spread: 0.04,
+            recovery_rate: 0.4,
+            payment_times: vec![1.0],
+            accrual_fractions: vec![1.0],
+        };
+        let value = ql_credit::IsdaCdsEngine::try_price(
+            &cds,
+            &result.curves.discount_and_projection[1],
+            credit,
+        )
+        .unwrap();
+        assert!(value.npv.val.abs() < 1e-9);
+    }
+}

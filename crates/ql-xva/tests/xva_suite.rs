@@ -3017,3 +3017,87 @@ fn w16_simm_concentration_jets_span_multiple_tiles() {
     assert!((fd_g - forward.d1[0]).abs() < 2e-7 * forward.d1[0].abs());
     assert!((fd_h - forward.d2[0][0]).abs() < 2e-6 * forward.d2[0][0].abs());
 }
+
+#[test]
+fn supervisory_schedules_and_cva_discount_are_exact() {
+    use ql_xva::sa_ccr_capital::{RegulatoryProfileV15, SaCcrAssetClassV15};
+
+    let basel = RegulatoryProfileV15::BaselIII2023;
+    let nfra = RegulatoryProfileV15::NfraOrder4_2023;
+    assert_eq!(
+        basel.supervisory_factor(SaCcrAssetClassV15::InterestRate, 0),
+        0.005
+    );
+    assert_eq!(
+        basel.supervisory_factor(SaCcrAssetClassV15::CreditSingleName, 0),
+        0.0038
+    );
+    assert_eq!(
+        basel.supervisory_factor(SaCcrAssetClassV15::CreditSingleName, 255),
+        0.06
+    );
+    assert_eq!(
+        nfra.supervisory_factor(SaCcrAssetClassV15::CreditSingleName, 255),
+        0.01
+    );
+    assert_eq!(nfra.default_ig_corporate_ccr_rw(), 0.75);
+    assert_eq!(basel.default_ig_corporate_ccr_rw(), 0.65);
+    assert_eq!(basel.default_grade_a_bank_ccr_rw(), 0.30);
+    assert_eq!(nfra.default_grade_a_bank_ccr_rw(), 0.40);
+    assert_eq!(basel.default_ig_financial_cva_rw(), 0.05);
+    assert_eq!(nfra.default_ig_financial_cva_rw(), 0.05);
+    assert_eq!(basel.default_hy_corporate_cva_rw(), 0.030);
+    assert_eq!(nfra.default_hy_corporate_cva_rw(), 0.035);
+    assert_eq!(basel.effective_counterparty_rw_ccr(0.65), 0.65);
+    assert_eq!(nfra.effective_counterparty_rw_ccr(0.65), 0.75);
+    assert_eq!(nfra.effective_counterparty_rw_ccr(0.30), 0.40);
+    assert_eq!(nfra.effective_counterparty_rw_ccr(0.75), 0.75);
+    assert_eq!(nfra.effective_counterparty_rw_ccr(0.40), 0.40);
+    assert_eq!(basel.effective_cva_bucket_risk_weight(0.005), 0.005);
+    assert_eq!(nfra.effective_cva_bucket_risk_weight(0.005), 0.007);
+    assert_eq!(nfra.effective_cva_bucket_risk_weight(0.020), 0.025);
+    assert_eq!(nfra.effective_cva_bucket_risk_weight(0.030), 0.035);
+    assert_eq!(nfra.effective_cva_bucket_risk_weight(0.0), 0.0);
+    let m: f64 = 1e-5;
+    let x: f64 = 0.05 * m;
+    let expected = 1.0 - 0.025 * m + x * x / 6.0 - x.powi(3) / 24.0;
+    assert_eq!(
+        RegulatoryProfileV15::cva_maturity_discount_factor(m),
+        expected
+    );
+    assert!(
+        (RegulatoryProfileV15::cva_maturity_discount_factor(1.0)
+            - (1.0 - (-0.05_f64).exp()) / 0.05)
+            .abs()
+            < 1e-15
+    );
+}
+
+#[test]
+fn products_keep_overflow_underflow_and_rounding_residuals_until_cancellation() {
+    use ql_xva::simm::exact_dot;
+
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let terms = [(1e308, 1e308), (1e-100, 1.0), (-1e308, 1e308)];
+        assert_eq!(
+            exact_dot(order.map(|i| terms[i])).to_bits(),
+            1e-100_f64.to_bits()
+        );
+    }
+    let tiny = f64::from_bits(1);
+    assert_eq!(
+        exact_dot([(tiny, 0.5), (tiny, 0.5)]).to_bits(),
+        tiny.to_bits()
+    );
+    assert_eq!(
+        exact_dot([(1.0 + f64::EPSILON, 1.0 - f64::EPSILON), (-1.0, 1.0)]),
+        -f64::EPSILON.powi(2)
+    );
+}

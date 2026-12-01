@@ -5,7 +5,7 @@ pub mod price_cage_mm_panel;
 pub use price_cage_mm_panel as price_cage_mm_panel_v17;
 pub use price_cage_mm_panel::*;
 mod eb_panel;
-mod eb_rolling_panel;
+pub(crate) mod eb_rolling_panel;
 mod rolling_panel;
 mod vwap_reset_panel;
 use crate::afv::{

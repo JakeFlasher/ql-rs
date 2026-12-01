@@ -1,28 +1,7 @@
 //! Suites 189--193: commodities, lifted QRH, global eSSVI/MOT, G2 FFT and
 //! path-dependent CMO/OAS.
-use crate::harness::{BenchConfig, ComparisonRow, run_comparison};
+use crate::harness::{ComparisonRow, run_single_sample_row as row};
 use ql_ad::Real;
-
-fn row(
-    id: &'static str,
-    description: &'static str,
-    scale: usize,
-    tol: f64,
-    f: impl Fn() -> f64 + Copy,
-) -> ComparisonRow {
-    run_comparison(
-        id,
-        description,
-        BenchConfig {
-            warmup_iters: 0,
-            samples: 1,
-            iters_per_sample: scale.max(1),
-        },
-        tol,
-        f,
-        f,
-    )
-}
 
 pub fn benchmark_commodities_carma_bess_primal_dual_sdp(scale: usize) -> ComparisonRow {
     row(

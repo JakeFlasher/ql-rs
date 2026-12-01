@@ -1887,7 +1887,7 @@ pub fn sample_dupire_local_variance<S: ql_vol::VolSurface>(
     Ok(grid)
 }
 
-fn dupire_variance_at(
+pub(crate) fn dupire_variance_at(
     total_variance: &impl Fn(f64, f64) -> Result<f64, CbPricingError>,
     t: f64,
     k: f64,
@@ -4608,7 +4608,7 @@ fn heston_event_projection_config(config: &HestonCbConfig) -> TwoFactorCbConfig 
     }
 }
 
-fn add_heston_mixed_derivative(
+pub(crate) fn add_heston_mixed_derivative(
     values: &mut [Vec<f64>],
     variance_grid: &[f64],
     spots: &[f64],
@@ -6401,95 +6401,6 @@ fn coupled_table_value(
     let at =
         |l: usize| (1.0 - f) * table[l * states + state][i] + f * table[l * states + state][i + 1];
     (1.0 - weight) * at(lo) + weight * at(hi)
-}
-
-#[cfg(test)]
-mod heston_operator_tests {
-    use super::*;
-
-    #[test]
-    fn mixed_covariance_is_exact_and_independent_of_row_order() {
-        let grid: Vec<f64> = (0..7).map(|i| 0.01 * i as f64).collect();
-        let x: Vec<f64> = (0..7).map(|i| 0.1 * i as f64).collect();
-        let spots: Vec<f64> = x.iter().map(|x| 100.0 * x.exp()).collect();
-        for rho in [-0.6, 0.6] {
-            for jdcev in [
-                None,
-                Some(JdcevParams {
-                    cev_exponent: -0.5,
-                    reference_spot: 100.0,
-                    ..Default::default()
-                }),
-            ] {
-                let config = HestonCbConfig {
-                    spot_vol_correlation_rho: rho,
-                    vol_of_vol_xi: 0.3,
-                    jdcev,
-                    ..Default::default()
-                };
-                let original: Vec<Vec<f64>> = grid
-                    .iter()
-                    .map(|v| x.iter().map(|x| x * v).collect())
-                    .collect();
-                let mut forward = original.clone();
-                add_heston_mixed_derivative(&mut forward, &grid, &spots, &config, 0.02, 0.1);
-                let mut reverse = original.iter().rev().cloned().collect::<Vec<_>>();
-                let reversed_grid = grid.iter().rev().copied().collect::<Vec<_>>();
-                add_heston_mixed_derivative(
-                    &mut reverse,
-                    &reversed_grid,
-                    &spots,
-                    &config,
-                    0.02,
-                    0.1,
-                );
-                reverse.reverse();
-                for j in 1..grid.len() - 1 {
-                    for i in 1..x.len() - 1 {
-                        let leverage = jdcev.map_or(1.0, |p| {
-                            p.local_volatility(spots[i], grid[j].sqrt()) / grid[j].sqrt()
-                        });
-                        let expected = original[j][i] + 0.02 * rho * 0.3 * grid[j] * leverage;
-                        assert!((forward[j][i] - expected).abs() < 1e-14);
-                        assert!((forward[j][i] - reverse[j][i]).abs() < 1e-14);
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod dupire_regressions {
-    use super::*;
-
-    #[test]
-    fn shifted_essvi_calendar_and_density_arbitrage_are_invalid_market_data() {
-        let shifted_theta =
-            |theta: f64, t: f64, shift: f64| ((theta / t).sqrt() + shift).max(1e-6).powi(2) * t;
-        let theta1 = shifted_theta(0.04, 1.0, -0.02);
-        let theta2 = shifted_theta(0.041, 2.0, -0.02);
-        assert!(theta2 < theta1);
-        let calendar = |t: f64, _: f64| Ok(theta1 + (t - 1.0) * (theta2 - theta1));
-        assert!(matches!(
-            dupire_variance_at(&calendar, 1.5, 0.0),
-            Err(CbPricingError::InvalidMarket(_))
-        ));
-        let theta = shifted_theta(0.04, 1.0, -0.19);
-        let butterfly = |_: f64, k: f64| Ok(0.5 * (theta + (0.39 * k).hypot(theta)));
-        assert!(matches!(
-            dupire_variance_at(&butterfly, 1.0, 0.001),
-            Err(CbPricingError::InvalidMarket(_))
-        ));
-        for w in [0.0, -0.04, f64::NAN, f64::INFINITY] {
-            assert!(matches!(
-                dupire_variance_at(&|_, _| Ok(w), 1.0, 0.0),
-                Err(CbPricingError::InvalidMarket(_))
-            ));
-        }
-        assert_eq!(dupire_variance_at(&|_, _| Ok(0.04), 1.0, 0.0).unwrap(), 0.0);
-        assert!((dupire_variance_at(&|t, _| Ok(0.04 * t), 1.0, 0.0).unwrap() - 0.04).abs() < 1e-12);
-    }
 }
 
 pub(crate) fn afv_working_cells(

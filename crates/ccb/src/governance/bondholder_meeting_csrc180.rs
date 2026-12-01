@@ -1405,29 +1405,7 @@ impl<'a> W17K3aGame<'a> {
     }
 }
 impl V11Game for W17K3aGame<'_> {
-    type State = W17K3aStateV17;
-    fn initial(&self) -> Self::State {
-        self.initial.clone()
-    }
-    fn len(&self) -> usize {
-        self.nodes.len()
-    }
-    fn at(&self, n: usize) -> &InstitutionalInstant {
-        &self.nodes[n].at
-    }
-    fn edges(&self, n: usize) -> &[ExactEdgeV11] {
-        &self.nodes[n].successors
-    }
-    fn stages(&self, n: usize) -> usize {
-        self.nodes[n].stages.len()
-    }
-    fn menu(&self, n: usize, k: usize) -> (&ActorIdV11, Vec<&str>) {
-        let st = &self.nodes[n].stages[k];
-        (
-            &st.actor,
-            st.actions.iter().map(|(id, _)| id.as_str()).collect(),
-        )
-    }
+    crate::governance::impl_v11_game_header!(W17K3aStateV17);
     fn enter(&self, state: &Self::State, n: usize) -> Result<Self::State, CbPricingError> {
         if n >= self.nodes.len() {
             return Err(bad("unknown node"));

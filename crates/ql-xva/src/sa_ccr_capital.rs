@@ -399,7 +399,8 @@ fn maturity_factor<T: Real>(
     }
 }
 
-fn weighted_proxy_drc_v15<T: Real>(long: T, short: T) -> Option<T> {
+#[doc(hidden)]
+pub fn weighted_proxy_drc_v15<T: Real>(long: T, short: T) -> Option<T> {
     if !long.all_lanes_finite()
         || !short.all_lanes_finite()
         || long.val() < 0.0
@@ -421,7 +422,8 @@ fn weighted_proxy_drc_v15<T: Real>(long: T, short: T) -> Option<T> {
     charge.all_lanes_finite().then_some(charge)
 }
 
-fn positive_log_ratio_v15<T: Real>(forward: T, strike: f64) -> T {
+#[doc(hidden)]
+pub fn positive_log_ratio_v15<T: Real>(forward: T, strike: f64) -> T {
     let ratio = forward.val() / strike;
     if (0.5..=2.0).contains(&ratio) {
         ((forward - T::from_f64(strike)) / strike).ln_1p()
@@ -430,7 +432,8 @@ fn positive_log_ratio_v15<T: Real>(forward: T, strike: f64) -> T {
     }
 }
 
-fn resolved_supervisory_vol_v15(
+#[doc(hidden)]
+pub fn resolved_supervisory_vol_v15(
     class: SaCcrAssetClassV15,
     rating_bucket: u8,
     override_vol: Option<f64>,
@@ -453,7 +456,8 @@ fn resolved_supervisory_vol_v15(
     (vol.is_finite() && vol >= 0.0).then_some(vol)
 }
 
-fn zero_vol_option_delta_v15<T: Real>(
+#[doc(hidden)]
+pub fn zero_vol_option_delta_v15<T: Real>(
     forward: T,
     strike: f64,
     call: bool,
@@ -472,7 +476,8 @@ fn zero_vol_option_delta_v15<T: Real>(
     (if bought { delta } else { -delta }, at_money)
 }
 
-fn sa_ccr_family_v15(class: SaCcrAssetClassV15) -> SaCcrAssetClassV15 {
+#[doc(hidden)]
+pub fn sa_ccr_family_v15(class: SaCcrAssetClassV15) -> SaCcrAssetClassV15 {
     match class {
         SaCcrAssetClassV15::CreditIndex => SaCcrAssetClassV15::CreditSingleName,
         SaCcrAssetClassV15::EquityIndex => SaCcrAssetClassV15::EquitySingleName,
@@ -1029,61 +1034,3 @@ pub type SaCcrCapitalReport<T = f64> = SaCcrCapitalV15Report<T>;
 pub type SaCcrCapitalError = SaCcrCapitalV15Error;
 
 pub use self::try_evaluate_sa_ccr_capital_v15 as try_evaluate_sa_ccr_capital;
-
-#[cfg(test)]
-mod tests {
-    use super::{RegulatoryProfileV15, SaCcrAssetClassV15};
-
-    #[test]
-    fn supervisory_schedules_and_cva_discount_are_exact() {
-        let basel = RegulatoryProfileV15::BaselIII2023;
-        let nfra = RegulatoryProfileV15::NfraOrder4_2023;
-        assert_eq!(
-            basel.supervisory_factor(SaCcrAssetClassV15::InterestRate, 0),
-            0.005
-        );
-        assert_eq!(
-            basel.supervisory_factor(SaCcrAssetClassV15::CreditSingleName, 0),
-            0.0038
-        );
-        assert_eq!(
-            basel.supervisory_factor(SaCcrAssetClassV15::CreditSingleName, 255),
-            0.06
-        );
-        assert_eq!(
-            nfra.supervisory_factor(SaCcrAssetClassV15::CreditSingleName, 255),
-            0.01
-        );
-        assert_eq!(nfra.default_ig_corporate_ccr_rw(), 0.75);
-        assert_eq!(basel.default_ig_corporate_ccr_rw(), 0.65);
-        assert_eq!(basel.default_grade_a_bank_ccr_rw(), 0.30);
-        assert_eq!(nfra.default_grade_a_bank_ccr_rw(), 0.40);
-        assert_eq!(basel.default_ig_financial_cva_rw(), 0.05);
-        assert_eq!(nfra.default_ig_financial_cva_rw(), 0.05);
-        assert_eq!(basel.default_hy_corporate_cva_rw(), 0.030);
-        assert_eq!(nfra.default_hy_corporate_cva_rw(), 0.035);
-        assert_eq!(basel.effective_counterparty_rw_ccr(0.65), 0.65);
-        assert_eq!(nfra.effective_counterparty_rw_ccr(0.65), 0.75);
-        assert_eq!(nfra.effective_counterparty_rw_ccr(0.30), 0.40);
-        assert_eq!(nfra.effective_counterparty_rw_ccr(0.75), 0.75);
-        assert_eq!(nfra.effective_counterparty_rw_ccr(0.40), 0.40);
-        assert_eq!(basel.effective_cva_bucket_risk_weight(0.005), 0.005);
-        assert_eq!(nfra.effective_cva_bucket_risk_weight(0.005), 0.007);
-        assert_eq!(nfra.effective_cva_bucket_risk_weight(0.020), 0.025);
-        assert_eq!(nfra.effective_cva_bucket_risk_weight(0.030), 0.035);
-        assert_eq!(nfra.effective_cva_bucket_risk_weight(0.0), 0.0);
-        let m: f64 = 1e-5;
-        let x: f64 = 0.05 * m;
-        let expected = 1.0 - 0.025 * m + x * x / 6.0 - x.powi(3) / 24.0;
-        assert_eq!(
-            RegulatoryProfileV15::cva_maturity_discount_factor(m),
-            expected
-        );
-        assert!(
-            (RegulatoryProfileV15::cva_maturity_discount_factor(1.0)
-                - (1.0 - (-0.05_f64).exp()) / 0.05)
-                .abs()
-                < 1e-15
-        );
-    }
-}

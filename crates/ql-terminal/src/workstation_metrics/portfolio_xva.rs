@@ -459,12 +459,6 @@ impl DeskWorkstation {
             + ie.implied_erp
     }
 
-    pub fn mbs_io_po_rmv_mo_xva_dilution_sig_garch_pot_live_metric(&self) -> f64 {
-        self.eval_live_metric(
-            Self::mbs_io_po_rmv_mo_xva_dilution_sig_garch_pot_live_metric_from_market,
-        )
-    }
-
     pub(super) fn rkhs_fmm_vv_lsv_jlt_ctd_qrh_parisian_aid_nco_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -672,12 +666,6 @@ impl DeskWorkstation {
             + dml.hybrid_pw_lrm_digital_delta.val()
             + credit_bump
             + Self::krd_lpi_coco_bergomi2f_cgmy_gueant_meucci_live_metric(m, credit_bump) * 1e-3
-    }
-
-    pub fn rkhs_fmm_vv_lsv_jlt_ctd_qrh_parisian_aid_nco_live_metric(&self) -> f64 {
-        self.eval_live_metric(
-            Self::rkhs_fmm_vv_lsv_jlt_ctd_qrh_parisian_aid_nco_live_metric_from_market,
-        )
     }
 
     pub fn romer_taylor_damodaran_crp_christoffersen_var_live_metric_from_market(
@@ -912,12 +900,6 @@ impl DeskWorkstation {
             + camp.karnosky_singer_unhedged_currency_surprise
     }
 
-    pub fn romer_taylor_damodaran_crp_christoffersen_var_live_metric(&self) -> f64 {
-        self.eval_live_metric(
-            Self::romer_taylor_damodaran_crp_christoffersen_var_live_metric_from_market,
-        )
-    }
-
     pub fn hagan_west_ctd_switch_afv_cb_kth_default_sa_cva_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -1080,12 +1062,6 @@ impl DeskWorkstation {
             + ep.posterior_expected_return * 10.0
             + krr.loocv_shortcut_mse
             + eva.intrinsic_share_price * 0.1
-    }
-
-    pub fn hagan_west_ctd_switch_afv_cb_kth_default_sa_cva_live_metric(&self) -> f64 {
-        self.eval_live_metric(
-            Self::hagan_west_ctd_switch_afv_cb_kth_default_sa_cva_live_metric_from_market,
-        )
     }
 
     pub fn brigo_csa_ctd_callable_oas_jlt_corridor_lsm_live_metric_from_market(
@@ -1264,12 +1240,6 @@ impl DeskWorkstation {
             + mc.reservation_threshold_w_bar * 0.01
     }
 
-    pub fn brigo_csa_ctd_callable_oas_jlt_corridor_lsm_live_metric(&self) -> f64 {
-        self.eval_live_metric(
-            Self::brigo_csa_ctd_callable_oas_jlt_corridor_lsm_live_metric_from_market,
-        )
-    }
-
     pub fn andersen_cms_special_repo_cds_upfront_ssr_kva_crack_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -1431,12 +1401,6 @@ impl DeskWorkstation {
             + fomc.physical_hike_probability_p
     }
 
-    pub fn andersen_cms_special_repo_cds_upfront_ssr_kva_crack_live_metric(&self) -> f64 {
-        self.eval_live_metric(
-            Self::andersen_cms_special_repo_cds_upfront_ssr_kva_crack_live_metric_from_market,
-        )
-    }
-
     pub fn brigo_diff_swap_callable_muni_bkm_skew_break_cva_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -1595,12 +1559,6 @@ impl DeskWorkstation {
             + rbsa.active_information_ratio
             + dm_hln.hln_corrected_dm_statistic * 0.1
             + lw_rstar.taylor_rule_implied_nominal_rate * 10.0
-    }
-
-    pub fn brigo_diff_swap_callable_muni_bkm_skew_break_cva_live_metric(&self) -> f64 {
-        self.eval_live_metric(
-            Self::brigo_diff_swap_callable_muni_bkm_skew_break_cva_live_metric_from_market,
-        )
     }
 
     pub fn piterbarg_collateral_opt_tuckman_rolldown_merton_kmv_bartlett_sabr_live_metric_from_market(
@@ -1766,12 +1724,6 @@ impl DeskWorkstation {
             + (bab.bab_factor_sharpe_ratio + bab.theoretical_funding_constrained_bab_alpha)
             + pt_dir.pesaran_timmermann_z_statistic
             + lmp.lucas_tree_price_dividend_ratio * 0.1
-    }
-
-    pub fn piterbarg_collateral_opt_tuckman_rolldown_merton_kmv_bartlett_sabr_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::piterbarg_collateral_opt_tuckman_rolldown_merton_kmv_bartlett_sabr_live_metric_from_market)
     }
 
     pub fn piterbarg_ctd_collateral_tuckman_make_whole_bond_brigo_morini_cmcds_hagan_shifted_sabr_live_metric_from_market(
@@ -1942,12 +1894,6 @@ impl DeskWorkstation {
             + dd_gp.expected_depositor_welfare_value * 10.0
     }
 
-    pub fn piterbarg_ctd_collateral_tuckman_make_whole_bond_brigo_morini_cmcds_hagan_shifted_sabr_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::piterbarg_ctd_collateral_tuckman_make_whole_bond_brigo_morini_cmcds_hagan_shifted_sabr_live_metric_from_market)
-    }
-
     pub fn mercurio_fva_multi_curve_swap_ingersoll_contingent_call_cb_hull_white_implied_copula_cdo_gatheral_jacquier_svi_jw_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -2112,12 +2058,6 @@ impl DeskWorkstation {
             + ghs_is.saddlepoint_adjusted_quadratic_var
             + egj_vecm.cointegration_confidence_weighted_sharpe
             + gab_dis.gabaix_equilibrium_price_dividend_ratio
-    }
-
-    pub fn mercurio_fva_multi_curve_swap_ingersoll_contingent_call_cb_hull_white_implied_copula_cdo_gatheral_jacquier_svi_jw_live_metric(
-        &self,
-    ) -> f64 {
-        self.eval_live_metric(Self::mercurio_fva_multi_curve_swap_ingersoll_contingent_call_cb_hull_white_implied_copula_cdo_gatheral_jacquier_svi_jw_live_metric_from_market)
     }
 
     pub fn rebonato_cms_leland_toft_ascot_pool_roll_rie_live_metric_from_market(
@@ -2288,12 +2228,6 @@ impl DeskWorkstation {
             + om.keating_shadwick_omega_ratio * 1e-2
             + rd.total_strategic_expanded_npv * 1e-2
             + ad.equilibrium_equity_price * 1e-2
-    }
-
-    pub fn rebonato_cms_leland_toft_ascot_pool_roll_rie_live_metric(&self) -> f64 {
-        self.eval_live_metric(
-            Self::rebonato_cms_leland_toft_ascot_pool_roll_rie_live_metric_from_market,
-        )
     }
 
     pub(crate) fn bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_live_metric_from_market_with_bump(
@@ -2502,12 +2436,6 @@ impl DeskWorkstation {
         Self::bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_live_metric_from_market_with_bump(m, 0.0)
     }
 
-    pub fn bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_live_metric(&self) -> f64 {
-        self.eval_live_metric(
-            Self::bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_live_metric_from_market_with_bump,
-        )
-    }
-
     pub fn fabozzi_krd_cmo_pac_asquith_cb_asc470_colva_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -2702,12 +2630,6 @@ impl DeskWorkstation {
             + bh.terminal_price_deviation
             + pen.reoi_intrinsic_equity_value * 1e-2
             + pen.ohlson_juettner_implied_cost_of_equity
-    }
-
-    pub fn fabozzi_krd_cmo_pac_asquith_cb_asc470_colva_live_metric(&self) -> f64 {
-        self.eval_live_metric(
-            Self::fabozzi_krd_cmo_pac_asquith_cb_asc470_colva_live_metric_from_market,
-        )
     }
 
     pub fn step_tick(&mut self) -> WorkstationFrameData {
@@ -5118,4 +5040,20 @@ impl DeskWorkstation {
         out.push_str("╯\n");
         out
     }
+}
+
+delegate_live_metrics! {
+    mbs_io_po_rmv_mo_xva_dilution_sig_garch_pot_live_metric => mbs_io_po_rmv_mo_xva_dilution_sig_garch_pot_live_metric_from_market,
+    rkhs_fmm_vv_lsv_jlt_ctd_qrh_parisian_aid_nco_live_metric => rkhs_fmm_vv_lsv_jlt_ctd_qrh_parisian_aid_nco_live_metric_from_market,
+    romer_taylor_damodaran_crp_christoffersen_var_live_metric => romer_taylor_damodaran_crp_christoffersen_var_live_metric_from_market,
+    hagan_west_ctd_switch_afv_cb_kth_default_sa_cva_live_metric => hagan_west_ctd_switch_afv_cb_kth_default_sa_cva_live_metric_from_market,
+    brigo_csa_ctd_callable_oas_jlt_corridor_lsm_live_metric => brigo_csa_ctd_callable_oas_jlt_corridor_lsm_live_metric_from_market,
+    andersen_cms_special_repo_cds_upfront_ssr_kva_crack_live_metric => andersen_cms_special_repo_cds_upfront_ssr_kva_crack_live_metric_from_market,
+    brigo_diff_swap_callable_muni_bkm_skew_break_cva_live_metric => brigo_diff_swap_callable_muni_bkm_skew_break_cva_live_metric_from_market,
+    piterbarg_collateral_opt_tuckman_rolldown_merton_kmv_bartlett_sabr_live_metric => piterbarg_collateral_opt_tuckman_rolldown_merton_kmv_bartlett_sabr_live_metric_from_market,
+    piterbarg_ctd_collateral_tuckman_make_whole_bond_brigo_morini_cmcds_hagan_shifted_sabr_live_metric => piterbarg_ctd_collateral_tuckman_make_whole_bond_brigo_morini_cmcds_hagan_shifted_sabr_live_metric_from_market,
+    mercurio_fva_multi_curve_swap_ingersoll_contingent_call_cb_hull_white_implied_copula_cdo_gatheral_jacquier_svi_jw_live_metric => mercurio_fva_multi_curve_swap_ingersoll_contingent_call_cb_hull_white_implied_copula_cdo_gatheral_jacquier_svi_jw_live_metric_from_market,
+    rebonato_cms_leland_toft_ascot_pool_roll_rie_live_metric => rebonato_cms_leland_toft_ascot_pool_roll_rie_live_metric_from_market,
+    bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_live_metric => bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_live_metric_from_market_with_bump,
+    fabozzi_krd_cmo_pac_asquith_cb_asc470_colva_live_metric => fabozzi_krd_cmo_pac_asquith_cb_asc470_colva_live_metric_from_market,
 }
