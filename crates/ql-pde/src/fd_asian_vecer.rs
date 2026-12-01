@@ -350,6 +350,13 @@ pub fn price_vecer_asian(spec: &VecerAsianSpec) -> Result<VecerAsianResult, PdeE
     if spec.nz < 21 || spec.nt < 4 {
         return Err(PdeError::InvalidGrid);
     }
+    if let FdExerciseStyle::Bermudan(dates) = &spec.exercise
+        && dates.iter().any(|d| !d.is_finite() || *d < 0.0)
+    {
+        return Err(PdeError::InvalidParameters(
+            "invalid Bermudan exercise dates",
+        ));
+    }
 
     let measure = ParsedMeasure::from_spec(spec)?;
     let expected_avg = measure.expected_average(spec.spot, spec.expiry, spec.rate, spec.div);

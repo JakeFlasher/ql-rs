@@ -1849,7 +1849,9 @@ pub fn calibrate_dated_gsr_volatilities_ad<T: Real>(
             &owned_steps
         }
     };
-    if reversions.len() != 1 && reversions.len() != k_count {
+    if (reversions.len() != 1 && reversions.len() != k_count)
+        || reversions.iter().any(|r| !r.all_lanes_finite())
+    {
         return Err(DatedGsrError::InvalidParameters);
     }
 
@@ -1952,32 +1954,43 @@ pub fn calibrate_dated_gsr_volatilities_ad<T: Real>(
         )?;
         let h_d2 = h_f64.lift_with_vol(Dual2::<1>::from_value(h_f64.volatility))?;
         let r_d2 = h_d2.residual(&m_d2, objective)?;
-        let f_x = T::from_f64(r_d2.d1[0]);
         let f_xx = r_d2.d2[0][0];
 
         let prior_snapshot = calibrated_vols.clone();
-        let sigma_lifted = try_ift_lift_1d(
-            sigma_star,
-            |s_cand: T| {
-                let mut vols_t = Vec::with_capacity(k_count);
-                vols_t.extend_from_slice(&prior_snapshot[..i]);
-                vols_t.resize(k_count, s_cand);
-                let m_t = DatedGsrModel::new(
-                    reference_date,
-                    model_clock.clone(),
-                    steps.to_vec(),
-                    vols_t,
-                    reversions.to_vec(),
-                    t_star,
-                )
-                .expect("validated GSR step parameters");
-                h.residual(&m_t, objective)
-                    .unwrap_or_else(|_| T::from_f64(f64::NAN))
-            },
-            f_x,
-            f_xx,
-        )
-        .map_err(|_| DatedGsrError::Numerical)?;
+        let eval_res = |s_cand: T| -> T {
+            let mut vols_t = Vec::with_capacity(k_count);
+            vols_t.extend_from_slice(&prior_snapshot[..i]);
+            vols_t.resize(k_count, s_cand);
+            let Ok(m_t) = DatedGsrModel::new(
+                reference_date,
+                model_clock.clone(),
+                steps.to_vec(),
+                vols_t,
+                reversions.to_vec(),
+                t_star,
+            ) else {
+                return T::from_f64(f64::NAN);
+            };
+            h.residual(&m_t, objective)
+                .unwrap_or_else(|_| T::from_f64(f64::NAN))
+        };
+        let f_x = if T::needs_second_order() {
+            let fd_fx = if sigma_star > 1e-9 {
+                let h_fd = (1e-6 * sigma_star).min(0.25 * sigma_star);
+                (eval_res(T::from_f64(sigma_star + h_fd))
+                    - eval_res(T::from_f64(sigma_star - h_fd)))
+                    / (2.0 * h_fd)
+            } else {
+                let h_fd = 1e-8;
+                (eval_res(T::from_f64(sigma_star + h_fd)) - eval_res(T::from_f64(sigma_star)))
+                    / h_fd
+            };
+            T::from_f64(r_d2.d1[0]) + (fd_fx - T::from_f64(fd_fx.val()))
+        } else {
+            T::from_f64(r_d2.d1[0])
+        };
+        let sigma_lifted = try_ift_lift_1d(sigma_star, eval_res, f_x, f_xx)
+            .map_err(|_| DatedGsrError::Numerical)?;
 
         calibrated_vols.push(sigma_lifted);
     }

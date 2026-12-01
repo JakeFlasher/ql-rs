@@ -1,4 +1,4 @@
-use ql_ad::{Dual, Dual2};
+use ql_ad::{Dual, Dual2, Real};
 use ql_curves::{FlatForwardCurve, ZeroCurve};
 use ql_models::*;
 use ql_time::Date;
@@ -450,4 +450,68 @@ fn heston_variance_option_matches_quantlib_test_suite_and_laplace_variance_swap_
             "k={k_var}: call={call}, put={put}, rhs={parity_rhs}"
         );
     }
+}
+
+#[test]
+fn heston_geom_asian_long_maturity_sheet_continuity_and_zero_vol_of_vol_ad() {
+    // 1. Long-maturity high-vol-of-vol regime (T = 5, sigma_v = 0.8) where naive F(tau) crosses (-inf, 0]:
+    let p_long = HestonParams {
+        v0: 0.04,
+        kappa: 0.5,
+        theta: 0.04,
+        sigma_v: 0.8,
+        rho: -0.7,
+    };
+    let cont_5y = price_heston_continuous_geom_asian(&p_long, 100.0, 100.0, 5.0, 0.05, 0.0, true);
+    let fixings_400: Vec<f64> = (1..=400).map(|k| 5.0 * (k as f64) / 400.0).collect();
+    let discr_400 = price_heston_discrete_geom_asian(
+        &p_long,
+        100.0,
+        100.0,
+        5.0,
+        &fixings_400,
+        0,
+        1.0,
+        0.05,
+        0.0,
+        true,
+    );
+    assert!(
+        (cont_5y - discr_400).abs() < 0.06,
+        "continuous 5Y Asian ({cont_5y}) must agree with N=400 discrete Asian ({discr_400})"
+    );
+
+    // 2. Smooth Dual2 sensitivities right at sigma_v = 0.0 (exact Black-Scholes geometric Asian limit):
+    let sig_d2 = Dual2::<1>::variable(0.0, 0);
+    let p_bsm = HestonParams {
+        v0: Dual2::from_value(0.04),
+        kappa: Dual2::from_value(1.2),
+        theta: Dual2::from_value(0.04),
+        sigma_v: sig_d2,
+        rho: Dual2::from_value(-0.5),
+    };
+    let c_cont0 = price_heston_continuous_geom_asian(
+        &p_bsm,
+        Dual2::from_value(100.0),
+        Dual2::from_value(100.0),
+        Dual2::from_value(1.0),
+        Dual2::from_value(0.05),
+        Dual2::from_value(0.01),
+        true,
+    );
+    let fix_12: Vec<f64> = (1..=12).map(|k| (k as f64) / 12.0).collect();
+    let c_discr0 = price_heston_discrete_geom_asian(
+        &p_bsm,
+        Dual2::from_value(100.0),
+        Dual2::from_value(100.0),
+        1.0,
+        &fix_12,
+        0,
+        Dual2::from_value(1.0),
+        Dual2::from_value(0.05),
+        Dual2::from_value(0.01),
+        true,
+    );
+    assert!(c_cont0.all_lanes_finite() && c_cont0.val > 0.0);
+    assert!(c_discr0.all_lanes_finite() && c_discr0.val > 0.0);
 }

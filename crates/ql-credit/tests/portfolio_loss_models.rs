@@ -266,4 +266,26 @@ fn saddlepoint_dual2_sensitivities_vs_finite_differences() {
             / (4.0 * eps * eps),
         5e-4,
     );
+
+    // Single-name Dual2 sensitivity on a homogeneous 80-issuer pool must equal 1/80 of the parallel shift
+    // for every issuer index (issuer 0 and issuer 40), without merging unequal AD derivative lanes!
+    for target_idx in [0usize, 40usize] {
+        let mut iss_single = vec![
+            SaddlePointIssuer {
+                notional_weight: Dual2::<1>::one(),
+                recovery_rate: Dual2::from_value(0.4),
+                default_prob: Dual2::from_value(0.04),
+            };
+            80
+        ];
+        iss_single[target_idx].default_prob = Dual2::variable(0.04, 0);
+        let cop1 = SaddlePointCopula::Gaussian {
+            loadings: vec![Dual2::from_value(0.45)],
+        };
+        let m1 = SaddlePointLossModel::try_new(&iss_single, &cop1).unwrap();
+        let etl_single = m1
+            .expected_tranche_loss(Dual2::from_value(0.03), Dual2::from_value(0.07))
+            .unwrap();
+        near(etl_single.d1[0], etl_ad.d1[0] / 80.0, 1e-12);
+    }
 }

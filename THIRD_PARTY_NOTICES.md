@@ -59,11 +59,16 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-## Jäckel Low-Dimensional Sobol Initialization Numbers (via QuantLib)
+## Sobol Initialization Tables and Calendar Holiday Tables (via QuantLib)
 
-Jäckel low-dimensional initialization numbers (`crates/ql-mc/src/sobol_families.rs`),
-as documented in Peter Jäckel, *Monte Carlo Methods in Finance*, §8.3, and
-tabulated in `QuantLib` (`ql/math/randomnumbers/sobolrsg.cpp`):
+Sobol direction-number tables (`crates/ql-mc/src/sobol_families.rs` and
+`crates/ql-mc/src/sobol_families.bin`, covering Jäckel, Bratley–Fox /
+Sobol'–Levitan, Lemieux–Cieslak–Luttmer, and Joe–Kuo `D5`/`D7`/`Kuo`/`Kuo2`/`Kuo3`
+from `ql/math/randomnumbers/sobolrsg.cpp`; see Peter Jäckel, *Monte Carlo Methods
+in Finance*, §8.3, P. Bratley & B. L. Fox, *ACM TOMS* 14 (1988), C. Lemieux,
+M. Cieslak & K. Luttmer (2004), and S. Joe & F. Y. Kuo, *ACM TOMS* 29 (2003) and
+*SIAM J. Sci. Comput.* 30 (2008)) and market calendar holiday rules adapted from
+`QuantLib` (`ql/time/calendars/`):
 
 Copyright (C) 2000–2026 The QuantLib Contributors (including RiskMap srl,
 StatPro Italia srl, Ferdinando Ametrano, Luigi Ballabio, Klaus Spanderen,

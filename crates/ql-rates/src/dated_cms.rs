@@ -182,6 +182,9 @@ impl<T: Real> DatedCmsCoupon<T> {
     pub fn payment_date(&self) -> Date {
         self.payment
     }
+    pub fn ex_coupon_date(&self) -> Option<Date> {
+        self.ex_coupon
+    }
     pub fn accrual_fraction(&self) -> f64 {
         self.accrual
     }

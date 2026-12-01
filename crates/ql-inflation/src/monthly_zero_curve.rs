@@ -3,7 +3,7 @@
 mod bootstrap;
 use crate::{
     DatedCpiError, DatedMultiplicativeSeasonality, DatedSeasonalityError, DatedZciisError,
-    MultiplicativeSeasonality, cpi_month_start,
+    MultiplicativeSeasonality, SeasonalityMode, cpi_month_start,
 };
 pub use bootstrap::*;
 use ql_ad::Real;
@@ -95,6 +95,14 @@ impl<T: Real> MonthlyZeroCurve<T> {
             || (terms.seasonality.is_some() && dated_seasonality.is_some())
         {
             return Err(MonthlyZeroError::InvalidCurve);
+        }
+        if let Some(s) = &dated_seasonality {
+            if s.mode() != SeasonalityMode::PriceLevel {
+                return Err(MonthlyZeroError::InvalidCurve);
+            }
+            if !s.is_consistent_with_zero_base(terms.base_month)? {
+                return Err(DatedSeasonalityError::InconsistentMultiYear.into());
+            }
         }
         let times = dates
             .iter()

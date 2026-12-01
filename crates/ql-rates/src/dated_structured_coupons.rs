@@ -1664,6 +1664,13 @@ impl<T: Real> QuantoRateAdjustment<T> {
         mut lookup: impl FnMut(SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, CmsError>,
     ) -> Result<QuantoCouponValue<T>, StructuredCouponError> {
         self.validate()?;
+        if !notional.is_finite()
+            || notional <= 0.0
+            || !gearing.all_lanes_finite()
+            || !spread.all_lanes_finite()
+        {
+            return Err(StructuredCouponError::InvalidTerms);
+        }
         if !dates.valid(
             foreign_market.ibor.as_of,
             domestic_discount.reference_date(),
@@ -1671,7 +1678,11 @@ impl<T: Real> QuantoRateAdjustment<T> {
             return Err(StructuredCouponError::InvalidDates);
         }
         let pay = cms_coupon.payment_date();
-        if !dates.entitled(pay) {
+        if !dates.entitled(pay)
+            || cms_coupon
+                .ex_coupon_date()
+                .is_some_and(|ex| ex <= dates.settlement)
+        {
             return Ok(QuantoCouponValue {
                 unadjusted_forward: None,
                 quanto_forward: None,
@@ -1682,11 +1693,88 @@ impl<T: Real> QuantoRateAdjustment<T> {
         }
         let df_dom =
             CashflowDiscount::new(domestic_discount, domestic_clock, dates.npv_date)?.at(pay)?;
+        let realized_rate = |fwd: T| -> T {
+            let raw = gearing.mul_add(fwd, spread);
+            let call = |k: T| (raw - k).max_val(T::zero());
+            let put = |k: T| (k - raw).max_val(T::zero());
+            match cms_coupon.payoff() {
+                CmsPayoff::Plain => raw,
+                CmsPayoff::Covered(DatedCapFloorStrike::Cap(k)) => raw.min_val(k),
+                CmsPayoff::Covered(DatedCapFloorStrike::Floor(k)) => raw.max_val(k),
+                CmsPayoff::Covered(DatedCapFloorStrike::Collar { cap, floor }) => {
+                    raw.max_val(floor).min_val(cap)
+                }
+                CmsPayoff::Naked(DatedCapFloorStrike::Cap(k)) => call(k),
+                CmsPayoff::Naked(DatedCapFloorStrike::Floor(k)) => put(k),
+                CmsPayoff::Naked(DatedCapFloorStrike::Collar { cap, floor }) => {
+                    call(cap) - put(floor)
+                }
+            }
+        };
+        if gearing.val() == 0.0 && !gearing.has_nonzero_derivative_lanes() {
+            let rate = realized_rate(T::zero());
+            let amount = rate * (cms_coupon.accrual_fraction() * notional);
+            let npv = amount * df_dom;
+            if !rate.all_lanes_finite() || !amount.all_lanes_finite() || !npv.all_lanes_finite() {
+                return Err(StructuredCouponError::InvalidValue);
+            }
+            return Ok(QuantoCouponValue {
+                unadjusted_forward: None,
+                quanto_forward: None,
+                rate: Some(rate),
+                amount: Some(amount),
+                npv,
+            });
+        }
         let fixing = cms_coupon.fixing_date();
         let (vol_ref, vol_clock) = match pricer {
             CmsMarginalPricer::LinearTsr(cfg) => (cfg.vol_reference, cfg.vol_clock),
             CmsMarginalPricer::Hagan(cfg) => (cfg.vol_reference, cfg.vol_clock),
         };
+
+        if fixing <= foreign_market.ibor.as_of || fixing <= vol_ref {
+            let seasoned_fwd = if fixing <= foreign_market.ibor.as_of {
+                foreign_market
+                    .rate(fixing, cms_coupon.tenor())
+                    .map_err(CmsError::from)?
+            } else {
+                let dref = foreign_market.discount.reference_date();
+                let under = foreign_market
+                    .index
+                    .underlying_swap(fixing, cms_coupon.tenor())
+                    .map_err(CmsError::from)?;
+                under
+                    .price(
+                        &foreign_market.ibor,
+                        foreign_market.discount,
+                        foreign_market.discount_clock,
+                        SwapValuationDates {
+                            npv_date: dref,
+                            settlement: foreign_market.ibor.as_of.max(dref),
+                            include_settlement_payments: false,
+                        },
+                        T::zero(),
+                        T::one(),
+                        T::zero(),
+                    )
+                    .map_err(CmsError::from)?
+                    .fair_fixed_rate
+                    .ok_or(CmsError::InvalidValue)?
+            };
+            let rate = realized_rate(seasoned_fwd);
+            let amount = rate * (cms_coupon.accrual_fraction() * notional);
+            let npv = amount * df_dom;
+            if !rate.all_lanes_finite() || !amount.all_lanes_finite() || !npv.all_lanes_finite() {
+                return Err(StructuredCouponError::InvalidValue);
+            }
+            return Ok(QuantoCouponValue {
+                unadjusted_forward: Some(seasoned_fwd),
+                quanto_forward: Some(seasoned_fwd),
+                rate: Some(rate),
+                amount: Some(amount),
+                npv,
+            });
+        }
 
         let foreign_cash = match pricer {
             CmsMarginalPricer::LinearTsr(cfg) => {
@@ -1698,27 +1786,21 @@ impl<T: Real> QuantoRateAdjustment<T> {
         };
 
         let Some(raw_idx) = foreign_cash.index_fixing else {
-            let npv = foreign_cash.amount * df_dom;
+            let rate = realized_rate(T::zero());
+            let amount = rate * (cms_coupon.accrual_fraction() * notional);
+            let npv = amount * df_dom;
+            if !rate.all_lanes_finite() || !amount.all_lanes_finite() || !npv.all_lanes_finite() {
+                return Err(StructuredCouponError::InvalidValue);
+            }
             return Ok(QuantoCouponValue {
                 unadjusted_forward: None,
                 quanto_forward: None,
-                rate: Some(foreign_cash.rate),
-                amount: Some(foreign_cash.amount),
+                rate: Some(rate),
+                amount: Some(amount),
                 npv,
             });
         };
         let unadj_cms = foreign_cash.adjusted_fixing.unwrap_or(raw_idx);
-
-        if fixing <= foreign_market.ibor.as_of || fixing <= vol_ref {
-            let npv = foreign_cash.amount * df_dom;
-            return Ok(QuantoCouponValue {
-                unadjusted_forward: Some(unadj_cms),
-                quanto_forward: Some(unadj_cms),
-                rate: Some(foreign_cash.rate),
-                amount: Some(foreign_cash.amount),
-                npv,
-            });
-        }
 
         let expiry = vol_clock.year_fraction(vol_ref, fixing, None, None);
         if !expiry.is_finite() || expiry <= 0.0 {
@@ -1732,6 +1814,21 @@ impl<T: Real> QuantoRateAdjustment<T> {
             forward: raw_idx,
         })?;
         let quanto_cms = self.adjust_forward(unadj_cms, atm_q.volatility, expiry, atm_q.model)?;
+        if gearing.val() == 0.0 {
+            let rate = realized_rate(quanto_cms);
+            let amount = rate * (cms_coupon.accrual_fraction() * notional);
+            let npv = amount * df_dom;
+            if !rate.all_lanes_finite() || !amount.all_lanes_finite() || !npv.all_lanes_finite() {
+                return Err(StructuredCouponError::InvalidValue);
+            }
+            return Ok(QuantoCouponValue {
+                unadjusted_forward: Some(unadj_cms),
+                quanto_forward: Some(quanto_cms),
+                rate: Some(rate),
+                amount: Some(amount),
+                npv,
+            });
+        }
         let raw_quanto_rate = gearing.mul_add(quanto_cms, spread);
 
         let mut opt_fn = |rate_k: T, is_cap: bool| -> Result<T, StructuredCouponError> {

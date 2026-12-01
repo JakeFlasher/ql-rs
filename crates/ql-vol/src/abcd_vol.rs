@@ -24,14 +24,10 @@ pub enum AbcdError {
     OptimizationFailed(String),
 }
 
-/// Computes $\int_{\text{lo}}^{\text{hi}} (c_0 + c_1 x + c_2 x^2) e^{-r x}\,dx$ for $0 \le \text{lo} \le \text{hi}$ and $r \ge 0$,
-/// switching smoothly to a centered 12th-order Taylor expansion when $r (\text{hi} - \text{lo}) / 2 \le 0.05$
-/// to eliminate small-$c$ $0/0$ cancellation and large-$c$ exponential overflow across `f64`, `Dual`, and `Dual2`.
+/// Computes $\frac{1}{\text{hi} - \text{lo}}\int_{\text{lo}}^{\text{hi}} (c_0 + c_1 x + c_2 x^2) e^{-r x}\,dx$
+/// smoothly across $\text{hi} \to \text{lo}$ and $r \to 0$ for `f64`, `Dual`, `Dual2`, and `TapeVar`.
 #[inline]
-fn exp_poly_integral<T: Real>(c0: T, c1: T, c2: T, rate: T, lo: T, hi: T) -> T {
-    if hi.val() <= lo.val() && !(hi - lo).has_nonzero_derivative_lanes() {
-        return T::zero();
-    }
+fn exp_poly_mean<T: Real>(c0: T, c1: T, c2: T, rate: T, lo: T, hi: T) -> T {
     let h = (hi - lo) * 0.5;
     let rh = rate * h;
     if rh.val().abs() <= 0.05 {
@@ -53,7 +49,7 @@ fn exp_poly_integral<T: Real>(c0: T, c1: T, c2: T, rate: T, lo: T, hi: T) -> T {
             let term = q0 / denom_q0 + (c2 * h * h) / denom_c2 - (q1 * h * rh) / denom_q1;
             sum += rh_pow * term;
         }
-        (-rate * m).exp() * h * 2.0 * sum
+        (-rate * m).exp() * sum
     } else {
         let inv_r = T::one() / rate;
         let inv_r2 = inv_r * inv_r;
@@ -61,8 +57,23 @@ fn exp_poly_integral<T: Real>(c0: T, c1: T, c2: T, rate: T, lo: T, hi: T) -> T {
             let poly = c0 + c1 * (x + inv_r) + c2 * (x * x + x * inv_r * 2.0 + inv_r2 * 2.0);
             -((-rate * x).exp() * inv_r) * poly
         };
-        antideriv(hi) - antideriv(lo)
+        (antideriv(hi) - antideriv(lo)) / (hi - lo)
     }
+}
+
+/// Computes $\int_{\text{lo}}^{\text{hi}} (c_0 + c_1 x + c_2 x^2) e^{-r x}\,dx$ for $0 \le \text{lo} \le \text{hi}$ and $r \ge 0$,
+/// switching smoothly to a centered 12th-order Taylor expansion when $r (\text{hi} - \text{lo}) / 2 \le 0.05$
+/// to eliminate small-$c$ $0/0$ cancellation and large-$c$ exponential overflow across `f64`, `Dual`, and `Dual2`.
+#[inline]
+fn exp_poly_integral<T: Real>(c0: T, c1: T, c2: T, rate: T, lo: T, hi: T) -> T {
+    let dt = hi - lo;
+    if dt.val() <= 0.0
+        && !dt.has_nonzero_derivative_lanes()
+        && ql_ad::TapeScope::try_with_active(|_| ()).is_none()
+    {
+        return T::zero();
+    }
+    dt * exp_poly_mean(c0, c1, c2, rate, lo, hi)
 }
 
 /// Rebonato's instantaneous volatility functional form $\sigma(u) = [a + b u] e^{-c u} + d$ for $u = T - t \ge 0$.
@@ -226,16 +237,11 @@ impl<T: Real> AbcdFunction<T> {
         self.eval(t_fixing - u) * self.eval(s_fixing - u)
     }
 
-    /// Exact analytical integral $\int_{t_1}^{t_2} f(T - u) f(S - u)\,du$ on $0 \le t_1 \le t_2 \le \min(T, S)$.
-    fn integrated_product_valid(&self, lo: T, hi: T, t_fixing: T, s_fixing: T) -> T {
-        if hi.val() <= lo.val() && !(hi - lo).has_nonzero_derivative_lanes() {
-            return T::zero();
-        }
-        // 1. Constant d^2 term:
-        let term_d2 = self.d * self.d * (hi - lo);
-
-        // 2. Cross d * [(a + b(T-u))e^{-c(T-u)} + (a + b(S-u))e^{-c(S-u)}] terms:
-        let cross_t = exp_poly_integral(
+    /// Exact analytical mean $\frac{1}{\text{hi} - \text{lo}}\int_{\text{lo}}^{\text{hi}} f(T - u) f(S - u)\,du$
+    /// on $0 \le \text{lo} \le \text{hi} \le \min(T, S)$, smooth as $\text{hi} \to \text{lo}$.
+    fn mean_product_valid(&self, lo: T, hi: T, t_fixing: T, s_fixing: T) -> T {
+        let term_d2 = self.d * self.d;
+        let cross_t = exp_poly_mean(
             self.a,
             self.b,
             T::zero(),
@@ -243,7 +249,7 @@ impl<T: Real> AbcdFunction<T> {
             t_fixing - hi,
             t_fixing - lo,
         );
-        let cross_s = exp_poly_integral(
+        let cross_s = exp_poly_mean(
             self.a,
             self.b,
             T::zero(),
@@ -252,21 +258,30 @@ impl<T: Real> AbcdFunction<T> {
             s_fixing - lo,
         );
         let term_cross = self.d * (cross_t + cross_s);
-
-        // 3. Quadratic exponential term via symmetric midpoint m = (S + T)/2 - u, delta = (S - T)/2:
         let m0 = (s_fixing + t_fixing) * 0.5;
         let delta = (s_fixing - t_fixing) * 0.5;
         let c0 = self.a * self.a - self.b * self.b * delta * delta;
         let c1 = self.a * self.b * 2.0;
         let c2 = self.b * self.b;
-        let term_quad = exp_poly_integral(c0, c1, c2, self.c * 2.0, m0 - hi, m0 - lo);
-
+        let term_quad = exp_poly_mean(c0, c1, c2, self.c * 2.0, m0 - hi, m0 - lo);
         term_d2 + term_cross + term_quad
+    }
+
+    /// Exact analytical integral $\int_{t_1}^{t_2} f(T - u) f(S - u)\,du$ on $0 \le t_1 \le t_2 \le \min(T, S)$.
+    fn integrated_product_valid(&self, lo: T, hi: T, t_fixing: T, s_fixing: T) -> T {
+        let dt = hi - lo;
+        if dt.val() <= 0.0
+            && !dt.has_nonzero_derivative_lanes()
+            && ql_ad::TapeScope::try_with_active(|_| ()).is_none()
+        {
+            return T::zero();
+        }
+        dt * self.mean_product_valid(lo, hi, t_fixing, s_fixing)
     }
 
     /// Primitive $\int_0^t f(T - u) f(S - u)\,du$ matching QuantLib `AbcdFunction::primitive(t, T, S)`.
     pub fn primitive(&self, t: T, t_fixing: T, s_fixing: T) -> T {
-        if t.val() <= 0.0 || t_fixing.val() < t.val() || s_fixing.val() < t.val() {
+        if t.val() < 0.0 || t_fixing.val() < t.val() || s_fixing.val() < t.val() {
             return T::zero();
         }
         self.integrated_product_valid(T::zero(), t, t_fixing, s_fixing)
@@ -285,7 +300,7 @@ impl<T: Real> AbcdFunction<T> {
             ));
         }
         let cutoff = t_fixing.min_val(s_fixing);
-        if t1.val() >= cutoff.val() {
+        if t1.val() > cutoff.val() {
             return Ok(T::zero());
         }
         let hi = t2.min_val(cutoff);
@@ -307,12 +322,15 @@ impl<T: Real> AbcdFunction<T> {
         if t_max.val() < t_min.val() {
             return Err(AbcdError::InvalidBounds("t_max must be >= t_min"));
         }
-        let dt = t_max - t_min;
-        if dt.val().abs() <= 1e-15 && !dt.has_nonzero_derivative_lanes() {
-            return Ok(self.instantaneous_volatility(t_max, t_fixing));
+        if t_min.val() > t_fixing.val() {
+            return Ok(T::zero());
+        }
+        if t_max.val() <= t_fixing.val() {
+            let mean_var = self.mean_product_valid(t_min, t_max, t_fixing, t_fixing);
+            return Ok(mean_var.max_val(T::zero()).sqrt());
         }
         let var = self.variance(t_min, t_max, t_fixing)?;
-        Ok((var / dt).max_val(T::zero()).sqrt())
+        Ok((var / (t_max - t_min)).max_val(T::zero()).sqrt())
     }
 }
 

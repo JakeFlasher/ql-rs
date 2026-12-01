@@ -386,10 +386,10 @@ impl<T: Real> ExtendedCirModel<T> {
         let h = (self.kappa * self.kappa + sig2 * 2.0).sqrt();
         let t_t = T::from_f64(t);
         let e_mht = (-h * t_t).exp();
-        let one_m_e = T::one() - e_mht;
-        let denom_scaled = (self.kappa + h) + (h - self.kappa) * e_mht;
-        let term1 = self.kappa * self.theta * 2.0 * one_m_e / denom_scaled;
-        let term2 = self.x0 * h * h * 4.0 * e_mht / (denom_scaled * denom_scaled);
+        let tau_decay = t_t * decay_integral_ratio(h * t_t);
+        let d_hat = e_mht * 2.0 + (self.kappa + h) * tau_decay;
+        let term1 = self.kappa * self.theta * 2.0 * tau_decay / d_hat;
+        let term2 = self.x0 * 4.0 * e_mht / (d_hat * d_hat);
         fwd - term1 - term2
     }
 
@@ -1069,8 +1069,8 @@ impl<T: Real> GeneralizedHullWhite<T> {
         for i in 0..n_steps {
             let t = time_grid[i];
             let dt = time_grid[i + 1] - t;
-            let v2 = v2_cache[i];
-            let v = v2.max_val(T::from_f64(1e-30)).sqrt();
+            let v2 = v2_cache[i].max_val(T::from_f64(1e-30));
+            let v = v2.sqrt();
             let dx_nat = v * 3.0_f64.sqrt();
             let use_floor = dt < 0.01 * dt_max && dx_nat.val() < dx_floor.val();
             let dx_next = if use_floor { dx_floor } else { dx_nat };

@@ -2796,7 +2796,7 @@ pub fn price_heston_slv_fdm_vanilla(
     nt: usize,
 ) -> Result<f64, PdeError> {
     price_heston_slv_fdm_internal(
-        cal, strike, expiry, is_call, american, None, None, 0.0, nx, nv, nt,
+        cal, strike, expiry, is_call, american, None, None, 0.0, None, nx, nv, nt,
     )
 }
 
@@ -2811,7 +2811,14 @@ pub fn price_heston_slv_fdm_barrier(
     nv: usize,
     nt: usize,
 ) -> Result<f64, PdeError> {
-    if !expiry.is_finite() || expiry < 0.0 || option.strike <= 0.0 || option.barrier <= 0.0 {
+    if !expiry.is_finite()
+        || expiry < 0.0
+        || !option.strike.is_finite()
+        || option.strike <= 0.0
+        || !option.barrier.is_finite()
+        || option.barrier <= 0.0
+        || !option.rebate.is_finite()
+    {
         return Err(PdeError::InvalidParameters(
             "invalid SLV barrier option inputs",
         ));
@@ -2832,6 +2839,7 @@ pub fn price_heston_slv_fdm_barrier(
                 Some(option.barrier),
                 None,
                 option.rebate,
+                None,
                 nx,
                 nv,
                 nt,
@@ -2850,6 +2858,7 @@ pub fn price_heston_slv_fdm_barrier(
                 None,
                 Some(option.barrier),
                 option.rebate,
+                None,
                 nx,
                 nv,
                 nt,
@@ -2887,11 +2896,30 @@ pub fn price_heston_slv_fdm_barrier(
                 Some(option.barrier),
                 None,
                 0.0,
+                None,
                 nx,
                 nv,
                 nt,
             )?;
-            Ok((vanilla - do_zero).max(0.0))
+            let rebate_survival = if option.rebate != 0.0 {
+                price_heston_slv_fdm_internal(
+                    cal,
+                    option.strike,
+                    expiry,
+                    is_call,
+                    false,
+                    Some(option.barrier),
+                    None,
+                    0.0,
+                    Some(option.rebate),
+                    nx,
+                    nv,
+                    nt,
+                )?
+            } else {
+                0.0
+            };
+            Ok((vanilla - do_zero).max(0.0) + rebate_survival)
         }
         ql_instruments::BarrierType::UpAndIn => {
             if cal.spot >= option.barrier - eps {
@@ -2925,11 +2953,30 @@ pub fn price_heston_slv_fdm_barrier(
                 None,
                 Some(option.barrier),
                 0.0,
+                None,
                 nx,
                 nv,
                 nt,
             )?;
-            Ok((vanilla - uo_zero).max(0.0))
+            let rebate_survival = if option.rebate != 0.0 {
+                price_heston_slv_fdm_internal(
+                    cal,
+                    option.strike,
+                    expiry,
+                    is_call,
+                    false,
+                    None,
+                    Some(option.barrier),
+                    0.0,
+                    Some(option.rebate),
+                    nx,
+                    nv,
+                    nt,
+                )?
+            } else {
+                0.0
+            };
+            Ok((vanilla - uo_zero).max(0.0) + rebate_survival)
         }
     }
 }
@@ -2944,6 +2991,7 @@ fn price_heston_slv_fdm_internal(
     lower_barrier: Option<f64>,
     upper_barrier: Option<f64>,
     rebate: f64,
+    terminal_rebate: Option<f64>,
     nx_in: usize,
     nv_in: usize,
     nt_in: usize,
@@ -2962,6 +3010,9 @@ fn price_heston_slv_fdm_internal(
         return Err(PdeError::InvalidGrid);
     }
     if expiry == 0.0 {
+        if let Some(tr) = terminal_rebate {
+            return Ok(tr);
+        }
         return Ok(if is_call {
             (cal.spot - strike).max(0.0)
         } else {
@@ -3009,6 +3060,8 @@ fn price_heston_slv_fdm_internal(
         };
         let pay = if i == 0 && lower_barrier.is_some() || i == nx - 1 && upper_barrier.is_some() {
             rebate
+        } else if let Some(tr) = terminal_rebate {
+            tr
         } else if i == 0 || i == nx - 1 {
             intrinsic[i]
         } else {
@@ -3075,6 +3128,8 @@ fn price_heston_slv_fdm_internal(
         let df_q = (-div * tau_next).exp();
         let bc_low = if lower_barrier.is_some() {
             rebate
+        } else if let Some(tr) = terminal_rebate {
+            tr * df_r
         } else if is_call {
             0.0
         } else if american {
@@ -3084,6 +3139,8 @@ fn price_heston_slv_fdm_internal(
         };
         let bc_high = if upper_barrier.is_some() {
             rebate
+        } else if let Some(tr) = terminal_rebate {
+            tr * df_r
         } else if is_call {
             (spot_nodes[nx - 1] * df_q - strike * df_r).max(0.0)
         } else {

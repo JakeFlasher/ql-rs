@@ -10,9 +10,7 @@ use crate::{
 };
 use ql_ad::Real;
 use ql_curves::{CashflowDiscount, DatedCashflowError, RateIndex, YieldTermStructure};
-use ql_math::{
-    Interpolator1D, LinearInterpolator, NaturalCubicSpline, brent_solve, quadrature::gauss_legendre,
-};
+use ql_math::{Interpolator1D, LinearInterpolator, NaturalCubicSpline, quadrature::gauss_legendre};
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DateGenerationRule, DayCounter, Frequency, Period,
     Schedule, ScheduleBuilder, TimeError,
@@ -782,13 +780,11 @@ impl DatedEquityTotalReturnSwap {
             Some((equity_cash - funding_without_margin) / funding_annuity)
         } else if self.daily_funding_spread && funding_annuity.val() > 0.0 && gearing.val() != 0.0 {
             // Solve nonlinear daily-compounded overnight margin if requested.
-            Some(self.solve_daily_fair_margin(
-                equity_cash,
-                funding_market,
-                &disc,
-                dates,
-                gearing,
-            )?)
+            match self.solve_daily_fair_margin(equity_cash, funding_market, &disc, dates, gearing) {
+                Ok(m) => Some(m),
+                Err(DatedEquityTrsError::NoFairMargin) => None,
+                Err(e) => return Err(e),
+            }
         } else {
             None
         };
@@ -836,57 +832,66 @@ impl DatedEquityTotalReturnSwap {
             Ok(sum)
         };
         let target_0 = equity_cash.val();
-        let at_zero = eval_cash(T::zero())?.val() - target_0;
-        let root = if at_zero == 0.0 {
-            0.0
-        } else {
+        let saved = ql_ad::TapeScope::try_with_active(|t| (t.len(), t.mark()));
+        let bracket_res = (|| -> Result<(f64, f64), DatedEquityTrsError> {
+            let scalar_res = |m_f64: f64| -> Result<f64, DatedEquityTrsError> {
+                let res = eval_cash(T::from_f64(m_f64));
+                if let Some((len, mark)) = saved {
+                    ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
+                }
+                let v = res?.val() - target_0;
+                v.is_finite()
+                    .then_some(v)
+                    .ok_or(DatedEquityTrsError::InvalidValue)
+            };
+            let at_zero = scalar_res(0.0)?;
+            if at_zero == 0.0 {
+                let mut h = 1e-4_f64;
+                for _ in 0..64 {
+                    if let (Ok(rm), Ok(rp)) = (scalar_res(-h), scalar_res(h))
+                        && (rm == 0.0
+                            || rp == 0.0
+                            || rm.is_sign_positive() != rp.is_sign_positive())
+                    {
+                        return Ok((-h, h));
+                    }
+                    h *= 0.5;
+                }
+                return Err(DatedEquityTrsError::NoFairMargin);
+            }
             let dir = -at_zero.signum() * gearing.val().signum();
             let mut good = 0.0;
             let mut trial = 0.01 * dir;
             let mut bad = None;
-            let mut bracket = None;
             for _ in 0..1150 {
                 if !trial.is_finite() || trial == good {
                     break;
                 }
-                match eval_cash(T::from_f64(trial)) {
-                    Ok(v)
-                        if (v.val() - target_0) == 0.0
-                            || (v.val() - target_0).is_sign_positive()
-                                != at_zero.is_sign_positive() =>
-                    {
-                        bracket = Some((good.min(trial), good.max(trial)));
-                        break;
+                match scalar_res(trial) {
+                    Ok(v) if v == 0.0 || v.is_sign_positive() != at_zero.is_sign_positive() => {
+                        return Ok((good.min(trial), good.max(trial)));
                     }
                     Ok(_) => good = trial,
                     Err(_) => bad = Some(trial),
                 }
                 trial = bad.map_or(2.0 * trial, |stop| good + 0.5 * (stop - good));
             }
-            let (a, b) = bracket.ok_or(DatedEquityTrsError::NoFairMargin)?;
-            brent_solve(
-                |x| {
-                    eval_cash(T::from_f64(x))
-                        .map(|v| v.val() - target_0)
-                        .unwrap_or(f64::NAN)
-                },
-                a,
-                b,
-                0.0,
-                160,
-            )
-            .map_err(|_| DatedEquityTrsError::NoFairMargin)?
-        };
+            Err(DatedEquityTrsError::NoFairMargin)
+        })();
+        if let Some((len, mark)) = saved.filter(|_| bracket_res.is_err()) {
+            ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
+        }
+        let (a, b) = bracket_res?;
         ql_math::brent_solve_ad(
             |m| {
                 eval_cash(m)
                     .map(|v| v - equity_cash)
                     .unwrap_or_else(|_| T::from_f64(f64::NAN))
             },
-            root - 1e-4,
-            root + 1e-4,
+            a,
+            b,
             1e-13,
-            100,
+            160,
         )
         .map_err(|_| DatedEquityTrsError::NoFairMargin)
     }
@@ -1265,7 +1270,7 @@ impl DatedPerpetualFutures {
             .price_position(
                 BondForwardSide::Long,
                 1.0,
-                T::zero(),
+                T::one(),
                 spot,
                 domestic_discount,
                 foreign_discount,
@@ -1329,10 +1334,7 @@ impl DatedPerpetualFutures {
             return Err(DatedEquityTrsError::InvalidTerms);
         }
         let side = side.into();
-        if self.payoff_type == PerpetualPayoffType::Inverse
-            && entry_price.val() != 0.0
-            && entry_price.val() <= 0.0
-        {
+        if self.payoff_type == PerpetualPayoffType::Inverse && entry_price.val() <= 0.0 {
             return Err(DatedEquityTrsError::InvalidTerms);
         }
 
@@ -1458,11 +1460,7 @@ impl DatedPerpetualFutures {
         let npv = match self.payoff_type {
             PerpetualPayoffType::Linear => (fair_price - entry_price) * (quantity * sign),
             PerpetualPayoffType::Inverse => {
-                if entry_price.val() == 0.0 {
-                    fair_price * (quantity * sign)
-                } else {
-                    (T::one() / entry_price - T::one() / fair_price) * (quantity * sign)
-                }
+                (T::one() / entry_price - T::one() / fair_price) * (quantity * sign)
             }
         };
 

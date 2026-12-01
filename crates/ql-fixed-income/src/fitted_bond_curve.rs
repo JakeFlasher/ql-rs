@@ -1791,6 +1791,31 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
                 "parameters must be finite",
             ));
         }
+        match &family {
+            BondFitFamily::NelsonSiegel(ns)
+                if ns.decay_mode == DecayParameterization::Tau && parameters[3].val() <= 0.0 =>
+            {
+                return Err(FittedBondCurveError::InvalidMethod(
+                    "NelsonSiegel tau parameter must be strictly positive",
+                ));
+            }
+            BondFitFamily::Svensson(sv)
+                if sv.decay_mode == DecayParameterization::Tau
+                    && (parameters[4].val() <= 0.0 || parameters[5].val() <= 0.0) =>
+            {
+                return Err(FittedBondCurveError::InvalidMethod(
+                    "Svensson tau parameters must be strictly positive",
+                ));
+            }
+            BondFitFamily::ExponentialSplines(es)
+                if es.fixed_kappa.is_none() && parameters[parameters.len() - 1].val() <= 0.0 =>
+            {
+                return Err(FittedBondCurveError::InvalidMethod(
+                    "ExponentialSplines kappa parameter must be strictly positive",
+                ));
+            }
+            _ => {}
+        }
         let base_time_offset = validate_base_for(&base, reference_date, &day_counter)?;
         let max_time = day_counter.year_fraction(reference_date, max_date, None, None);
         let primal_parameters = parameters.iter().map(|p| p.val()).collect();

@@ -506,6 +506,13 @@ pub fn price_cev_forward_ql<T: Real>(
     discount_factor: T,
     is_call: bool,
 ) -> T {
+    assert!(
+        forward.val() > 0.0
+            && strike.val() > 0.0
+            && expiry.val() >= 0.0
+            && params.alpha.val() >= 0.0,
+        "CEV requires positive forward/strike and nonnegative expiry/alpha"
+    );
     let undisc = price_cev_undiscounted_core(
         params,
         forward,
@@ -567,6 +574,13 @@ fn price_cev_undiscounted_core<T: Real>(
     is_call: bool,
     mode: CevBetaAboveOneMode,
 ) -> T {
+    if expiry.val() <= 0.0 || v_eff.val() <= 0.0 {
+        return if is_call {
+            (fwd - strike).max_val(T::zero())
+        } else {
+            (strike - fwd).max_val(T::zero())
+        };
+    }
     let one_m_beta = T::one() - params.beta;
 
     // Smooth analytic continuation across the beta -> 1 Black-Scholes-Merton limit:
@@ -1789,13 +1803,32 @@ impl SquareRootClvMapping {
     /// `testSquareRootCLVVanillaPricing` in QuantLib).
     pub fn price_european(&self, t: f64, strike: f64, discount_factor: f64, is_call: bool) -> f64 {
         let (df, ncp) = self.cir.nc_chi2_params(t);
-        let idx = self
-            .maturities
-            .partition_point(|&tk| tk <= t)
-            .saturating_sub(1)
-            .min(self.maturities.len() - 1);
-        let lo = self.collocation_x[idx][0];
-        let hi = *self.collocation_x[idx].last().unwrap();
+        let m = self.maturities.len();
+        let (lo, hi) = if m == 1 || t <= self.maturities[0] {
+            (
+                self.collocation_x[0][0],
+                *self.collocation_x[0].last().unwrap(),
+            )
+        } else if t >= self.maturities[m - 1] {
+            (
+                self.collocation_x[m - 1][0],
+                *self.collocation_x[m - 1].last().unwrap(),
+            )
+        } else {
+            let idx = self
+                .maturities
+                .partition_point(|&tk| tk <= t)
+                .saturating_sub(1)
+                .min(m - 2);
+            let t0 = self.maturities[idx];
+            let t1 = self.maturities[idx + 1];
+            let w = (t - t0) / (t1 - t0);
+            let lo0 = self.collocation_x[idx][0];
+            let lo1 = self.collocation_x[idx + 1][0];
+            let hi0 = *self.collocation_x[idx].last().unwrap();
+            let hi1 = *self.collocation_x[idx + 1].last().unwrap();
+            (lo0 + w * (lo1 - lo0), hi0 + w * (hi1 - hi0))
+        };
         let s_lo = self.map(t, lo);
         let s_hi = self.map(t, hi);
         let x_star = if s_lo < strike && strike < s_hi {

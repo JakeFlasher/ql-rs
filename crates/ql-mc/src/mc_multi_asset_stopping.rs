@@ -1181,25 +1181,73 @@ pub fn price_mc_american_basket_ad<T: Real>(
     policy: &AmericanBasketPolicy,
 ) -> Result<T, MultiAssetMcError> {
     let d = spec.spots.len();
-    if d == 0 || spec.vols.len() != d || spec.divs.len() != d {
+    if d == 0 {
+        return Err(MultiAssetMcError::InvalidInput(
+            "AD spots must be non-empty".into(),
+        ));
+    }
+    if spec.vols.len() != d {
         return Err(MultiAssetMcError::DimensionMismatch {
             expected: d,
             actual: spec.vols.len(),
-            context: "AD spots/vols/divs",
+            context: "AD vols",
         });
     }
-    if policy.n_assets != d || policy.n_steps != spec.n_steps || spec.n_steps == 0 {
+    if spec.divs.len() != d {
         return Err(MultiAssetMcError::DimensionMismatch {
-            expected: policy.n_assets,
-            actual: d,
-            context: "AD policy dimensions",
+            expected: d,
+            actual: spec.divs.len(),
+            context: "AD divs",
         });
+    }
+    if policy.n_assets != d {
+        return Err(MultiAssetMcError::DimensionMismatch {
+            expected: d,
+            actual: policy.n_assets,
+            context: "AD policy n_assets",
+        });
+    }
+    if spec.n_steps == 0 {
+        return Err(MultiAssetMcError::InvalidInput(
+            "AD n_steps must be positive".into(),
+        ));
+    }
+    if policy.n_steps != spec.n_steps {
+        return Err(MultiAssetMcError::DimensionMismatch {
+            expected: spec.n_steps,
+            actual: policy.n_steps,
+            context: "AD policy n_steps",
+        });
+    }
+    if spec.correlation.len() != d {
+        return Err(MultiAssetMcError::DimensionMismatch {
+            expected: d,
+            actual: spec.correlation.len(),
+            context: "AD correlation",
+        });
+    }
+    if !spec.rate.all_lanes_finite()
+        || !spec.strike.all_lanes_finite()
+        || !spec.expiry.all_lanes_finite()
+        || spec
+            .spots
+            .iter()
+            .any(|s| !s.all_lanes_finite() || s.val() <= 0.0)
+        || spec
+            .vols
+            .iter()
+            .any(|v| !v.all_lanes_finite() || v.val() < 0.0)
+        || spec.divs.iter().any(|q| !q.all_lanes_finite())
+    {
+        return Err(MultiAssetMcError::InvalidInput(
+            "AD spots must be positive, vols non-negative, and all AD lanes finite".into(),
+        ));
     }
     validate_basket_payoff(&spec.payoff_kind, d)?;
     let corr_root = correlation_factor_matrix(&spec.correlation, spec.correlation_root)?;
     let n_steps = spec.n_steps;
     let expiry_val = spec.expiry.val();
-    if !expiry_val.is_finite() || expiry_val <= 0.0 || spec.n_valuation_paths == 0 {
+    if expiry_val <= 0.0 || spec.n_valuation_paths == 0 {
         return Err(MultiAssetMcError::InvalidInput(
             "AD expiry and n_valuation_paths must be positive".into(),
         ));

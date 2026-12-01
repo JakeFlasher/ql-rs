@@ -161,6 +161,10 @@ fn prepare_pool<T: Real>(
         c0[5] += w6 * v * (T::one() - v * 30.0 + v * v * 120.0);
 
         if let Some(last) = groups.last_mut()
+            && !last.prob.has_nonzero_derivative_lanes()
+            && !last.weight.has_nonzero_derivative_lanes()
+            && !p.has_nonzero_derivative_lanes()
+            && !w.has_nonzero_derivative_lanes()
             && last.prob == p
             && last.weight == w
         {

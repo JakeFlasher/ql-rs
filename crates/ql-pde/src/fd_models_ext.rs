@@ -98,6 +98,17 @@ fn build_aligned_time_steps(
     backward
 }
 
+fn validate_exercise(exercise: &FdExerciseStyle) -> Result<(), PdeError> {
+    if let FdExerciseStyle::Bermudan(dates) = exercise
+        && dates.iter().any(|d| !d.is_finite() || *d < 0.0)
+    {
+        return Err(PdeError::InvalidParameters(
+            "invalid Bermudan exercise dates",
+        ));
+    }
+    Ok(())
+}
+
 fn is_exercise_active(exercise: &FdExerciseStyle, t_phys: f64, expiry: f64) -> bool {
     match exercise {
         FdExerciseStyle::European => false,
@@ -279,6 +290,7 @@ pub fn price_fd_cev_vanilla(spec: &FdCevVanillaSpec) -> Result<FdValuation, PdeE
     if spec.nx < 15 || spec.nt < 2 {
         return Err(PdeError::InvalidGrid);
     }
+    validate_exercise(&spec.exercise)?;
     if spec.expiry == 0.0 {
         let p = if spec.is_call {
             (spec.f0 - spec.strike).max(0.0)
@@ -595,6 +607,7 @@ pub fn price_fd_cir_vanilla(spec: &FdCirVanillaSpec) -> Result<FdValuation, PdeE
     if spec.nx < 11 || spec.nr < 5 || spec.nt < 2 {
         return Err(PdeError::InvalidGrid);
     }
+    validate_exercise(&spec.exercise)?;
     if spec.expiry == 0.0 {
         let p = if spec.is_call {
             (spec.spot - spec.strike).max(0.0)
@@ -1007,6 +1020,7 @@ pub fn price_fd_sabr_vanilla(spec: &FdSabrVanillaSpec) -> Result<FdValuation, Pd
     if spec.nf < 15 || spec.na < 3 || spec.nt < 2 {
         return Err(PdeError::InvalidGrid);
     }
+    validate_exercise(&spec.exercise)?;
     if spec.expiry == 0.0 {
         let p = if spec.is_call {
             (spec.f0 - spec.strike).max(0.0)
@@ -1531,6 +1545,7 @@ pub fn price_fd_bates_vanilla(spec: &FdBatesVanillaSpec) -> Result<FdValuation, 
     if spec.nx < 15 || spec.nv < 5 || spec.nt < 2 {
         return Err(PdeError::InvalidGrid);
     }
+    validate_exercise(&spec.exercise)?;
     if spec.expiry == 0.0 {
         let p = if spec.is_call {
             (spec.spot - spec.strike).max(0.0)
@@ -2042,6 +2057,23 @@ pub enum Basket2dPayoff {
 }
 
 impl Basket2dPayoff {
+    fn validate(&self) -> Result<(), PdeError> {
+        let ok = match *self {
+            Self::ArithmeticBasket { w1, w2, strike, .. } => {
+                w1.is_finite() && w2.is_finite() && strike.is_finite()
+            }
+            Self::Spread { strike, .. } => strike.is_finite(),
+            Self::MaxRainbow { strike, .. } | Self::MinRainbow { strike, .. } => {
+                strike.is_finite() && strike >= 0.0
+            }
+            Self::Exchange { a1, a2 } => a1.is_finite() && a2.is_finite() && a1 >= 0.0 && a2 >= 0.0,
+        };
+        if !ok {
+            return Err(PdeError::InvalidParameters("invalid Basket2dPayoff inputs"));
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn eval(&self, s1: f64, s2: f64) -> f64 {
         match *self {
@@ -2330,6 +2362,8 @@ pub fn price_fd_2d_black_scholes(spec: &Fd2dBlackScholesSpec) -> Result<FdValuat
     if spec.nx1 < 11 || spec.nx2 < 11 || spec.nt < 2 {
         return Err(PdeError::InvalidGrid);
     }
+    spec.payoff.validate()?;
+    validate_exercise(&spec.exercise)?;
     if spec.expiry == 0.0 {
         return Ok(FdValuation {
             price: spec.payoff.eval(spec.spot1, spec.spot2),
@@ -2699,9 +2733,19 @@ pub fn price_fd_black_scholes_shout(spec: &FdShoutSpec) -> Result<FdValuation, P
     if spec.nx < 15 || spec.nt < 2 {
         return Err(PdeError::InvalidGrid);
     }
+    validate_exercise(&spec.exercise)?;
 
     // Escrowed dividend adjustment matching QuantLib EscrowedDividendAdjustment:
     // div_adj(t) = -sum_{t_d >= t, t_d <= T} d * exp(-(r - q)*(t_d - t)) <= 0.
+    if spec
+        .cash_dividends
+        .iter()
+        .any(|&(td, amt)| !td.is_finite() || td < 0.0 || !amt.is_finite() || amt < 0.0)
+    {
+        return Err(PdeError::InvalidParameters(
+            "invalid FdShoutSpec cash_dividends",
+        ));
+    }
     let div_adj_at = |t: f64, include_eq: bool| -> f64 {
         let mut adj = 0.0;
         for &(td, amt) in &spec.cash_dividends {

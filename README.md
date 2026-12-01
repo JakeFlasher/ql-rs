@@ -9,24 +9,37 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
 ## Scope
 
 - **Core pricing and calibration:** chained composite B-spline / meeting-step /
-  turn-window multi-curve and XCCY discounting (`Dual2` IFT Cross-Gamma),
-  box-constrained calibration (`minimize_lbfgsb` and `minimize_projected_lbfgs`),
-  seeded random-feature ridge surrogates, settlement-aware fixed, callable/OAS,
-  convertible, catastrophe, CPI-linked, and issuer-risky FRP bonds, dated asset swaps,
-  dated ISDA CDS spread/upfront calibration and Nth-to-default baskets, overnight fixing
-  histories, OIS, IBOR/RFR cap/floor strips, European/SABR-cube and HW1F-memory/G2++
-  Bermudan swaptions, CMS and CMS-spread coupons, ZCIIS/YoY/CPI options and term-premium
-  surfaces, SVI/eSSVI/SABR/ZABR and diamond-forest volatility surfaces with magic-strike
-  swaps, FX sticky-delta surfaces and Vanna–Volga single/double barriers and first-exit
-  cash, physical energy swaps, Heston/Bates/Double-Heston AES, optimal-contour and
+  turn-window multi-curve, global IBOR/RFR/BMA index presets, composable spreaded /
+  implied / quanto / Smith–Wilson yield adapters, and FX swap / XCCY discounting
+  (`Dual2` IFT Cross-Gamma); 1D/2D interpolators, adaptive quadratures/ODEs, root
+  solvers with IFT, derivative-free/quasi-Newton/global optimizers, and copulas;
+  seeded random-feature ridge surrogates; settlement-aware fixed, floating-rate,
+  CMS-rate, callable/OAS, convertible, catastrophe (`BetaCatRisk`), CPI-linked, and
+  issuer-risky FRP bonds, nonlinear fitted bond curves (NSS/splines/polynomials with
+  `Dual2` optimality IFT), dated bond forwards, zero-coupon/multi-reset/arithmetic-OIS/BMA
+  swaps, equity total-return swaps, perpetual futures, and Z-spread analytics; dated
+  risky asset swaps, `CreditRisk+` / saddlepoint portfolio loss, dated ISDA CDS
+  spread/upfront calibration, and Nth-to-default baskets; 1F `DatedGsrModel`,
+  nonstandard/float-float/Hagan irregular swaptions, European/SABR-cube and
+  HW1F-memory/G2++ Bermudan swaptions, tenor-basis optionlet/CMS strippers, and
+  digital/range-accrual/quanto/CMS-spread coupons; seasonal ZCIIS/YoY/CPI curves,
+  quarterly/monthly indices, and YoY optionlet strippers; Kahale, HKLW no-arbitrage
+  SABR, ABCD, SVI/eSSVI/SABR/ZABR, and diamond-forest volatility surfaces with
+  magic-strike swaps; ISO currency/rounding/`Money` ledger, FX sticky-delta surfaces,
+  and Vanna–Volga single/double barriers; physical energy swaps, Kluge/Geman–Roncoroni
+  spiky power models, and VPP/swing/storage FD/DP engines; Heston/PTD-Heston/Bates/Double-Heston
+  AES, CEV/GJR-GARCH/CLV/CIR/Extended-CIR/Generalized-HW models, optimal-contour and
   Junike-certified COS, 4-factor PDV joint SPX/VIX, Riesz B-spline Lévy
   `PROJ`/`BPROJ`/`APROJ`/`CTMC-PROJ`, explicit Cheyette / randomized Hull–White / affine
   RFR rates, heterogeneous factor-copula bespoke CDOs and arbitrage-free `ETL` surfaces,
-  Piecewise-Uniform CTMC Parisian, dated compound/chooser/extendible equity decisions,
-  geometric average-strike Asians, Choi adaptive arithmetic basket/Asian quadrature,
-  path-signature optimal-stopping Monte Carlo, Sobol/Burley multifactor Brownian paths,
-  three-factor Heston–Hull–White ADI with fixed dividends and exercise, Likelihood-Ratio
-  / Malliavin discontinuous DML, and structured fixed income including `CocoCat` bonds.
+  Andersen–Lake `QD+`/`QD-FP` American, Hart–Ross soft and Heynen–Kat partial-time /
+  two-asset barriers, partial-time lookbacks, Piecewise-Uniform CTMC Parisian, dated
+  compound/chooser/extendible equity decisions, Choi adaptive arithmetic basket/Asian
+  quadrature, Večer Asian PDE, Fokker–Planck RND and Heston-SLV / Bates / SABR / 2D
+  TR-BDF2/ADI finite differences, Sobol/Halton/Faure/Burley/collocation/Ziggurat MC
+  and path-signature / out-of-sample LSMC optimal stopping, three-factor
+  Heston–Hull–White ADI with fixed dividends and exercise, Likelihood-Ratio /
+  Malliavin discontinuous DML, and structured fixed income including `CocoCat` bonds.
 - **Chinese convertible and exchangeable bonds (`ccb`):** immutable SSE/SZSE contract and
   calendar resolution, Tsiveriotis–Fernandes / CRR trees, AFV PDE, LSMC, continuous-time
   jump/VWAP-reset/halt-queue/price-cage PIDE and panel IFT calibration, multi-venue

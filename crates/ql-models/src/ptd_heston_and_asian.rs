@@ -151,7 +151,7 @@ impl<T: Real> PiecewiseTimeDependentHestonModel<T> {
         time_grid: Vec<f64>,
         pieces: Vec<PtdHestonPiece<T>>,
     ) -> Result<Self, &'static str> {
-        if !v0.val().is_finite() || v0.val() < 0.0 {
+        if !v0.all_lanes_finite() || v0.val() < 0.0 {
             return Err("PTD Heston requires finite nonnegative v0");
         }
         if time_grid.len() < 2 || pieces.len() + 1 != time_grid.len() {
@@ -168,7 +168,7 @@ impl<T: Real> PiecewiseTimeDependentHestonModel<T> {
         for p in &pieces {
             if [p.theta, p.kappa, p.sigma_v, p.rho]
                 .iter()
-                .any(|x| !x.val().is_finite())
+                .any(|x| !x.all_lanes_finite())
                 || p.theta.val() < 0.0
                 || p.kappa.val() < 0.0
                 || p.sigma_v.val() < 0.0
@@ -618,49 +618,109 @@ fn kim_wee_cont_phi<T: Real>(
     w: Complex<T>,
     tau: T,
     total_t: T,
-    a1: T,
-    a2: T,
-    a3: T,
-    a4: T,
-    a5: T,
+    det_s: T,
+    det_w: T,
     cutoff: usize,
 ) -> Complex<T> {
-    let one_m_rho2 = T::one() - p.rho * p.rho;
-    let z1 = s * s * (one_m_rho2 / (total_t * total_t * 2.0));
-    let two_rho_k_m_sig = p.rho * p.kappa * 2.0 - p.sigma_v;
-    let z2 = s * (two_rho_k_m_sig / (p.sigma_v * total_t * 2.0)) + s * w * (one_m_rho2 / total_t);
-    let z3 = s * (p.rho / (p.sigma_v * total_t))
-        + w * (two_rho_k_m_sig / (p.sigma_v * 2.0))
-        + w * w * (one_m_rho2 * 0.5);
-    let z4 = w * (p.rho / p.sigma_v);
-
+    // Desingularized Riccati linearization H(u) = 1 + sigma_v^2 * G(u / tau) for
+    // H''(u) + (kappa - rho * sigma_v * q(u)) H'(u) + 0.25 * sigma_v^2 * q(u)(q(u) - 1) H(u) = 0,
+    // q(u) = w + (s / total_t) * u, H(0) = 1, H'(0) = 0.
+    // Eliminates all 1/sigma_v and 1/sigma_v^2 divisions and tracks continuous log(H) sheet along r in [0, 1].
     let sig2 = p.sigma_v * p.sigma_v;
-    let z3_shifted = z3 - Complex::from_real(p.kappa * p.kappa / (sig2 * 2.0));
-    let tau2 = tau * tau;
-    let z1_tau2 = z1 * tau2;
-    let z2_tau = z2 * tau;
-    let sig2_tau2_half = sig2 * tau2 * 0.5;
+    let s_tau = s * (tau / total_t);
+    let quarter_tau2 = tau * tau * 0.25;
+    let one = Complex::one();
+    let c0 = w * (w - one) * quarter_tau2;
+    let c1 = s_tau * (w * T::from_f64(2.0) - one) * quarter_tau2;
+    let c2 = s_tau * s_tau * quarter_tau2;
+    let b0 = (Complex::from_real(p.kappa) - w * (p.rho * p.sigma_v)) * tau;
+    let b1 = -s_tau * (p.rho * p.sigma_v * tau);
 
-    let n_terms = cutoff.max(4);
-    let mut f = vec![Complex::zero(); n_terms];
-    f[0] = Complex::one();
-    f[1] = (Complex::from_real(p.kappa) - z4 * sig2) * (tau * 0.5);
+    let max_terms = cutoff.max(512);
+    let mut g: Vec<Complex<T>> = Vec::with_capacity(max_terms.min(128));
+    g.push(Complex::zero()); // g_0 = 0
+    g.push(Complex::zero()); // g_1 = 0
+    let mut g_end = Complex::zero();
+    let mut g_deriv_scaled = Complex::zero();
 
-    let mut f_sum = f[0] + f[1];
-    let mut f_tilde = f[1] / tau;
+    for n in 2..max_terms {
+        let gm1 = g[n - 1];
+        let gm2 = g[n - 2];
+        let gm3 = if n >= 3 { g[n - 3] } else { Complex::zero() };
+        let gm4 = if n >= 4 { g[n - 4] } else { Complex::zero() };
+        let inhom = match n {
+            2 => c0,
+            3 => c1,
+            4 => c2,
+            _ => Complex::zero(),
+        };
+        let damping =
+            b0 * gm1 * T::from_f64((n - 1) as f64) + b1 * gm2 * T::from_f64((n - 2) as f64);
+        let potential = inhom + (c0 * gm2 + c1 * gm3 + c2 * gm4) * sig2;
+        let gn = -(damping + potential) / T::from_f64((n * (n - 1)) as f64);
+        g.push(gn);
+        g_end = g_end + gn;
+        g_deriv_scaled = g_deriv_scaled + gn * T::from_f64(n as f64);
 
-    for n in 2..n_terms {
-        let fm2 = f[n - 2];
-        let fm3 = if n >= 3 { f[n - 3] } else { Complex::zero() };
-        let fm4 = if n >= 4 { f[n - 4] } else { Complex::zero() };
-        let prefactor = -sig2_tau2_half / T::from_f64((n * (n - 1)) as f64);
-        let fn_val = (z1_tau2 * fm4 + z2_tau * fm3 + z3_shifted * fm2) * prefactor;
-        f[n] = fn_val;
-        f_sum = f_sum + fn_val;
-        f_tilde = f_tilde + fn_val * (T::from_f64(n as f64) / tau);
+        if n >= 12 {
+            let tail = gn.re.val().hypot(gn.im.val())
+                + gm1.re.val().hypot(gm1.im.val())
+                + gm2.re.val().hypot(gm2.im.val())
+                + gm3.re.val().hypot(gm3.im.val());
+            let ref_scale = 1.0 + g_end.re.val().hypot(g_end.im.val());
+            if tail <= 1e-16 * ref_scale {
+                break;
+            }
+        }
     }
 
-    (-f_tilde / f_sum * a1 - f_sum.ln() * a2 + s * a3 + w * a4 + a5).exp()
+    let sig2_g = g_end * sig2;
+    let h_end = one + sig2_g;
+    let d_tau = -(g_deriv_scaled * T::from_f64(2.0)) / (h_end * tau);
+
+    // Compute int_0^tau D(u) du = -(2 / sig2) * ln(1 + sig2 * G(1)) with zero 0/0 cancellation
+    // and exact Riemann-sheet unwrapping along r in [0, 1].
+    let int_d = if sig2_g.re.val().hypot(sig2_g.im.val()) < 0.01 {
+        let mut log1p_over_x = one;
+        let mut power = one;
+        for m in 1..=12 {
+            power = power * (-sig2_g);
+            log1p_over_x = log1p_over_x + power / T::from_f64((m + 1) as f64);
+        }
+        -(g_end * log1p_over_x * T::from_f64(2.0))
+    } else {
+        let sig2_val = sig2.val();
+        let phase_est = p.sigma_v.val().abs()
+            * tau.val().abs()
+            * (1.0 + s_tau.re.val().hypot(s_tau.im.val()) + w.re.val().hypot(w.im.val()));
+        let n_steps = ((4.0 * phase_est).ceil() as usize).clamp(32, 1024);
+        let mut prev_re = 1.0_f64;
+        let mut prev_im = 0.0_f64;
+        let mut unwrapped_im = 0.0_f64;
+        for step in 1..=n_steps {
+            let r = (step as f64) / (n_steps as f64);
+            let mut hr_re = 0.0_f64;
+            let mut hr_im = 0.0_f64;
+            for coeff in g.iter().rev() {
+                hr_re = hr_re * r + coeff.re.val();
+                hr_im = hr_im * r + coeff.im.val();
+            }
+            let cur_re = 1.0 + sig2_val * hr_re;
+            let cur_im = sig2_val * hr_im;
+            let ratio_re = cur_re * prev_re + cur_im * prev_im;
+            let ratio_im = cur_im * prev_re - cur_re * prev_im;
+            unwrapped_im += ratio_im.atan2(ratio_re);
+            prev_re = cur_re;
+            prev_im = cur_im;
+        }
+        let h_ref = Complex::from_f64(h_end.re.val(), h_end.im.val());
+        let unwrapped_re = h_end.re.val().hypot(h_end.im.val()).ln();
+        let ln_h = (h_end / h_ref).ln() + Complex::from_f64(unwrapped_re, unwrapped_im);
+        -(ln_h * (T::from_f64(2.0) / sig2))
+    };
+
+    let c_tau = int_d * (p.kappa * p.theta);
+    (s * det_s + w * det_w + c_tau + d_tau * p.v0).exp()
 }
 
 /// Kim & Wee (2014) analytical continuous geometric average-price Asian option
@@ -684,7 +744,7 @@ pub fn price_heston_continuous_geom_asian<T: Real>(
         div,
         T::zero(),
         spot,
-        60,
+        512,
         100.0,
         is_call,
     )
@@ -733,16 +793,9 @@ pub fn price_heston_continuous_geom_asian_seasoned<T: Real>(
     let log_k = adj_strike.ln();
     let log_s0 = spot.ln();
 
-    let sig2 = params.sigma_v * params.sigma_v;
-    let a1 = params.v0 * 2.0 / sig2;
-    let a2 = params.kappa * params.theta * 2.0 / sig2;
     let integrated_carry = (rate - div) * tau * tau * 0.5;
-    let a3 = (tau * log_s0 + integrated_carry) / total_t
-        - params.kappa * params.theta * params.rho * tau * tau / (params.sigma_v * total_t * 2.0)
-        - params.rho * tau * params.v0 / (params.sigma_v * total_t);
-    let a4 = log_s0 + (rate - div) * tau - params.rho * params.v0 / params.sigma_v
-        + params.rho * params.kappa * params.theta * tau / params.sigma_v;
-    let a5 = (params.kappa * params.v0 + params.kappa * params.kappa * params.theta * tau) / sig2;
+    let det_s = (tau * log_s0 + integrated_carry) / total_t;
+    let det_w = log_s0 + (rate - div) * tau;
 
     let phi_1 = kim_wee_cont_phi(
         params,
@@ -750,11 +803,8 @@ pub fn price_heston_continuous_geom_asian_seasoned<T: Real>(
         Complex::zero(),
         tau,
         total_t,
-        a1,
-        a2,
-        a3,
-        a4,
-        a5,
+        det_s,
+        det_w,
         summation_cutoff,
     )
     .re;
@@ -773,11 +823,8 @@ pub fn price_heston_continuous_geom_asian_seasoned<T: Real>(
             Complex::zero(),
             tau,
             total_t,
-            a1,
-            a2,
-            a3,
-            a4,
-            a5,
+            det_s,
+            det_w,
             summation_cutoff,
         );
         let inner2 = kim_wee_cont_phi(
@@ -786,11 +833,8 @@ pub fn price_heston_continuous_geom_asian_seasoned<T: Real>(
             Complex::zero(),
             tau,
             total_t,
-            a1,
-            a2,
-            a3,
-            a4,
-            a5,
+            det_s,
+            det_w,
             summation_cutoff,
         ) * (-adj_strike);
         let phase = (-i_xi * log_k).exp();
@@ -810,44 +854,6 @@ pub fn price_heston_continuous_geom_asian_seasoned<T: Real>(
 // Kim, Kim, Kim & Wee (2016) Discrete Geometric Average-Price Heston Asian
 // -----------------------------------------------------------------------------
 
-/// Return `(F_tilde / F, ln(F))` for the discrete Asian recursion step over `d_tau`,
-/// factored by `e^{0.5 * d_tau * temp}` so `cosh`/`sinh` never overflow at high `xi`.
-#[inline]
-fn discr_asian_ratio_and_log_f<T: Real>(
-    kappa: T,
-    sig2: T,
-    z1: Complex<T>,
-    z2: Complex<T>,
-    d_tau: f64,
-) -> (Complex<T>, Complex<T>) {
-    let delta2 = Complex::from_real(kappa * kappa) - z1 * (sig2 * 2.0);
-    let b = Complex::from_real(kappa) - z2 * sig2;
-    let dt2 = delta2 * T::from_f64(d_tau * d_tau);
-    if dt2.re.val().hypot(dt2.im.val()) < 1e-10 {
-        // Small |delta * d_tau| series without 0/0 division:
-        // F = (1 + d_tau^2*delta^2/8) + b*(d_tau/2)*(1 + d_tau^2*delta^2/24)
-        // F_tilde = 0.25*d_tau*delta^2*(1 + d_tau^2*delta^2/24) + 0.5*b*(1 + d_tau^2*delta^2/8)
-        let one = Complex::one();
-        let c_h = one + dt2 * T::from_f64(0.125);
-        let s_h = (one + dt2 * T::from_f64(1.0 / 24.0)) * T::from_f64(0.5 * d_tau);
-        let f_val = c_h + b * s_h;
-        let f_tilde = delta2 * (s_h * T::from_f64(0.5)) + b * (c_h * T::from_f64(0.5));
-        return (f_tilde / f_val, f_val.ln());
-    }
-    let mut delta = delta2.sqrt();
-    if delta.re.val() < 0.0 {
-        delta = -delta;
-    }
-    let ed = (-delta * T::from_f64(d_tau)).exp();
-    let one = Complex::one();
-    let c0 = (one + ed) * T::from_f64(0.5);
-    let s0 = (one - ed) / (delta * T::from_f64(2.0));
-    let denom = c0 + b * s0;
-    let num = (delta2 * s0 + b * c0) * T::from_f64(0.5);
-    let log_f = delta * T::from_f64(0.5 * d_tau) + denom.ln();
-    (num / denom, log_f)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn kim_wee_discr_phi<T: Real>(
     p: &HestonParams<T>,
@@ -862,79 +868,36 @@ fn kim_wee_discr_phi<T: Real>(
     expiry_log_drift: T,
 ) -> Complex<T> {
     let n_f = total_n as f64;
-    let k_star_f = k_star as f64;
-    let sig2 = p.sigma_v * p.sigma_v;
-    let one_m_rho2 = T::one() - p.rho * p.rho;
-    let two_rho_k_m_sig = p.rho * p.kappa * 2.0 - p.sigma_v;
-
-    // tau_grid corresponds to indices k = k_star ..= total_n + 1:
-    // index 0 -> k = k_star (start_time = 0.0),
-    // index j (1..=m) -> k = k_star + j (future_times[j - 1]),
-    // index m + 1 -> k = total_n + 1 (expiry).
     let m = future_times.len();
     debug_assert_eq!(k_star + m, total_n);
 
-    let z_at = |k: usize| -> Complex<T> {
-        let u = s * T::from_f64((total_n + 1 - k) as f64) + w * T::from_f64(n_f);
-        let term1 = u * (two_rho_k_m_sig / (p.sigma_v * T::from_f64(2.0 * n_f)));
-        let term2 = u * u * (one_m_rho2 / T::from_f64(2.0 * n_f * n_f));
-        term1 + term2
-    };
-    let omega_at = |k: usize| -> Complex<T> {
-        if k == k_star {
-            Complex::zero()
-        } else if k == total_n + 1 {
-            w * (p.rho / p.sigma_v)
-        } else {
-            s * (p.rho / (p.sigma_v * T::from_f64(n_f)))
-        }
-    };
-    let tau_at = |k: usize| -> f64 {
-        if k == k_star {
-            0.0
-        } else if k == total_n + 1 {
-            expiry
-        } else {
-            future_times[k - k_star - 1]
-        }
-    };
+    // Telescope (s / N) * sum_{j=1}^m X_{t_j} + w * X_T = sum_{j=0}^m p_j * (X_{tau_{j+1}} - X_{tau_j}),
+    // where p_j = s * ((m - j) / N) + w and tau_0 = 0 <= tau_1 <= ... <= tau_m <= tau_{m+1} = expiry.
+    let piece = PtdHestonPiece::from_heston(p);
+    let neg_i = -Complex::i();
+    let mut d = Complex::zero();
+    let mut c = Complex::zero();
 
-    // Bottom-up O(N) backward pass from k = total_n + 1 down to k = k_star:
-    let len = m + 2;
-    let mut omega_tilde = vec![Complex::zero(); len];
-    let mut log_f_sum = Complex::zero();
-    omega_tilde[len - 1] = omega_at(total_n + 1);
-
-    for offset in (0..=m).rev() {
-        let k = k_star + offset;
-        let d_tau = tau_at(k + 1) - tau_at(k);
-        let z_kp1 = z_at(k + 1);
-        let om_kp1 = omega_tilde[offset + 1];
-        let (ratio, log_f) = discr_asian_ratio_and_log_f(p.kappa, sig2, z_kp1, om_kp1, d_tau);
-        log_f_sum = log_f_sum + log_f;
-        omega_tilde[offset] =
-            omega_at(k) + Complex::from_real(p.kappa / sig2) - ratio * (T::from_f64(2.0) / sig2);
+    for j in (0..=m).rev() {
+        let tau_lo = if j == 0 { 0.0 } else { future_times[j - 1] };
+        let tau_hi = if j == m { expiry } else { future_times[j] };
+        let d_tau = tau_hi - tau_lo;
+        if d_tau > 0.0 {
+            let p_j = s * T::from_f64((m - j) as f64 / n_f) + w;
+            let (d_next, c_inc) = ptd_riccati_step(&piece, T::from_f64(d_tau), neg_i * p_j, d);
+            d = d_next;
+            c = c + c_inc;
+        }
     }
 
-    let temp = -p.rho * p.kappa * p.theta / p.sigma_v;
-    let sum_t: f64 = future_times.iter().sum();
     let sum_drift: T = future_log_drifts
         .iter()
         .copied()
         .fold(T::zero(), |acc, x| acc + x);
+    let p_0 = s * T::from_f64(m as f64 / n_f) + w;
+    let det_term = p_0 * log_s0 + s * (sum_drift / T::from_f64(n_f)) + w * expiry_log_drift;
 
-    let a_term1 =
-        (s * T::from_f64((n_f - k_star_f) / n_f) + w) * (log_s0 - p.rho * p.v0 / p.sigma_v);
-    let a_term2 = (s * T::from_f64(sum_t / n_f) + w * T::from_f64(expiry)) * temp
-        + w * expiry_log_drift
-        + s * (sum_drift / T::from_f64(n_f));
-    let a_term = a_term1 + a_term2;
-
-    let omega_term = omega_tilde[0] * p.v0;
-    let term3 = p.kappa * p.kappa * p.theta * T::from_f64(expiry) / sig2;
-    let term4 = log_f_sum * (p.kappa * p.theta * 2.0 / sig2);
-
-    (a_term + omega_term + term3 - term4).exp()
+    (det_term + c + d * p.v0).exp()
 }
 
 /// Kim, Kim, Kim & Wee (2016) analytical discrete geometric average-price Heston

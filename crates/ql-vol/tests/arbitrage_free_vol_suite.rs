@@ -1089,4 +1089,43 @@ fn piecewise_black_variance_surface_kahale_slices_and_dual2_ad_sensitivities() {
         1e-5,
         "d2Call/dVolQuote2 (surface quote volga)",
     );
+
+    // 3. Verify Dual2 smooth evaluation at t = 0 on both AbcdFunction and PiecewiseBlackVarianceSurface,
+    // and sticky-strike AD in non-interpolated KahaleSmileSection core!
+    let abcd_d2 = AbcdFunction::new(
+        Dual2::<1>::from_f64(-0.06),
+        Dual2::from_f64(0.17),
+        Dual2::from_f64(0.54),
+        Dual2::from_f64(0.17),
+    )
+    .unwrap();
+    let u0 = Dual2::<1>::variable(0.0, 0);
+    let v_at_0 = abcd_d2.volatility(Dual2::zero(), u0, u0).unwrap();
+    assert!(v_at_0.all_lanes_finite());
+    assert_close(v_at_0.val, 0.11, 1e-15, "ABCD sigma(0) == a + d");
+    assert_close(
+        v_at_0.d1[0],
+        0.5 * (0.17 - 0.54 * (-0.06)),
+        1e-12,
+        "ABCD sigma'(0) == (b - c*a)/2",
+    );
+
+    let bv_at_0 = surf_d2
+        .black_vol(Dual2::variable(0.0, 0), Dual2::from_f64(100.0))
+        .unwrap();
+    assert!(bv_at_0.all_lanes_finite() && bv_at_0.val > 0.0);
+
+    let kahale_noninterp = KahaleSmileSection::new(
+        100.0,
+        1.0,
+        &[80.0, 90.0, 100.0, 110.0, 120.0],
+        &[0.26, 0.23, 0.21, 0.205, 0.21],
+        false,
+        false,
+    )
+    .unwrap();
+    let iv_core = kahale_noninterp
+        .implied_vol_ad(Dual2::<1>::variable(95.0, 0))
+        .unwrap();
+    assert!(iv_core.all_lanes_finite() && iv_core.d1[0] < -1e-4);
 }

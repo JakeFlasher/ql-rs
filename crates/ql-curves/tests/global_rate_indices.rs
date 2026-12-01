@@ -301,8 +301,8 @@ fn cpp_quantlib_global_ibor_and_libor_catalog() {
         );
     }
 
-    // BBSW HalfMonthModifiedFollowing check: Jan 14 -> Feb 14, whereas Feb 15 -> Mar 15, and
-    // May 15 -> Jun 15 (Saturday) rolls BACKWARD to Friday Jun 14 because 17 > 15? Wait: 15 -> Mon Jun 17 > 15!
+    // BBSW HalfMonthModifiedFollowing check: May 15 -> Jun 15 (Saturday) rolls backward to
+    // Friday Jun 14 because Following (Mon Jun 17) crosses day 15.
     let bbsw_1m = RateIndex::bbsw(Period::Months(1)).unwrap();
     assert_eq!(
         bbsw_1m.business_day_convention(),

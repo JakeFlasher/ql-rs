@@ -948,6 +948,10 @@ pub fn calibrate_cms_cube_beta<
         || weights.len() != n_len
         || weights.iter().any(|r| r.len() != n_idx)
         || cfg.max_iterations == 0
+        || !cfg.tolerance.is_finite()
+        || cfg.tolerance <= 0.
+        || !cfg.rank_tolerance.is_finite()
+        || cfg.rank_tolerance <= 0.
     {
         return Err(CmsMarketError::InvalidParameters);
     }
@@ -989,7 +993,19 @@ pub fn calibrate_cms_cube_beta<
     }
 
     let p = slots.len();
-    let n_active_obs = weights.iter().flatten().filter(|&&w| w > 0.).count();
+    let n_active_obs = weights.iter().flatten().filter(|&&w| w > 0.).count()
+        + if matches!(
+            cfg.calibration_type,
+            CmsCalibrationType::OnSpreadAndCapFloor | CmsCalibrationType::OnPriceAndCapFloor
+        ) {
+            market
+                .cap_floor_quotes
+                .iter()
+                .filter(|q| q.weight > 0.)
+                .count()
+        } else {
+            0
+        };
     if p == 0 || n_active_obs < p {
         return Err(CmsMarketError::RankDeficient);
     }

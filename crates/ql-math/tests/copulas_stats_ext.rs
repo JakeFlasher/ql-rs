@@ -522,3 +522,51 @@ fn incremental_statistics_and_autocovariances_match_quantlib_suites() {
     assert_close(norm_acorf[0], 1.0, 1e-15, "norm_acorf[0]");
     assert_close(norm_acorf[1], exp_acorf[1], 1e-12, "norm_acorf[1]");
 }
+
+#[test]
+fn temme_large_a_incomplete_gamma_and_boundary_ad_jets() {
+    // Temme uniform asymptotic regime (a > 1e5, |x - a| <= 4*sqrt(a)) vs exact a = 99_999 series/CF recurrence:
+    // P(a + 1, x) = P(a, x) - x^a e^{-x} / Gamma(a + 1).
+    let a = 100_005.0_f64;
+    let x = 98_898.0_f64;
+    let p_temme = incomplete_gamma_p(a, x);
+    // Cross-check continuity across the a = 1e5 threshold using exact forward recurrence from a_base = 99_995:
+    let mut p_rec = incomplete_gamma_p(99_995.0, x);
+    for k in 0..10 {
+        let ak = 99_995.0 + k as f64;
+        let term = (ak * x.ln() - x - libm::lgamma(ak + 1.0)).exp();
+        p_rec -= term;
+    }
+    assert_close(
+        p_temme,
+        p_rec,
+        1e-14,
+        "Temme incomplete_gamma_p at a=100_005",
+    );
+
+    // Boundary AD derivatives on PlackettCopula(u=0, v=0.5), incomplete_gamma_p(1, x=0), and binomial_cdf(k=n-1, p=1):
+    let pl = PlackettCopula {
+        theta: Dual2::<2>::from_value(2.5),
+    };
+    let c_pl = pl.cdf(Dual2::variable(0.0, 0), Dual2::variable(0.5, 1));
+    assert_close(c_pl.val, 0.0, 1e-15, "Plackett(0, 0.5)");
+    assert_close(
+        c_pl.d1[0],
+        (2.5 * 0.5) / (1.0 + 1.5 * 0.5),
+        1e-14,
+        "dPlackett/du at u=0",
+    );
+
+    let ig0 = incomplete_gamma_p(Dual2::<1>::from_value(1.0), Dual2::variable(0.0, 0));
+    assert_close(ig0.d1[0], 1.0, 1e-15, "dP(1,x)/dx at x=0");
+    assert_close(ig0.d2[0][0], -1.0, 1e-15, "d2P(1,x)/dx2 at x=0");
+
+    let bc1 = binomial_cdf(49, 50, Dual2::<1>::variable(1.0, 0));
+    assert_close(bc1.val, 0.0, 1e-15, "binomial_cdf(49, 50, 1.0)");
+    assert_close(
+        bc1.d1[0],
+        -50.0,
+        1e-13,
+        "d/dp binomial_cdf(49, 50, p) at p=1",
+    );
+}

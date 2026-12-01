@@ -889,8 +889,9 @@ impl<T: Real> PiecewiseBlackVarianceSurface<T> {
                 "time t must be finite and non-negative",
             ));
         }
-        if t.val() == 0.0 && !t.has_nonzero_derivative_lanes() {
-            let y = (strike / self.spot_forward).ln();
+        if t.val() < self.times[0].val() {
+            let fwd = self.forward_at(t)?;
+            let y = (strike / fwd).ln();
             let w0 =
                 self.slices[0].variance_at_log_moneyness(y, self.config.allow_extrapolation)?;
             return Ok((w0 / self.times[0]).max_val(T::zero()).sqrt());

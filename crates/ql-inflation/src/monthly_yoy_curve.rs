@@ -5,7 +5,7 @@ pub use bootstrap::*;
 
 use crate::{
     DatedCpiError, DatedMultiplicativeSeasonality, DatedSeasonalityError, DatedYoyError,
-    DatedYoySwapError, cpi_month_start,
+    DatedYoySwapError, SeasonalityMode, cpi_month_start,
 };
 use ql_ad::Real;
 use ql_math::{Interpolator1D, LinearInterpolator};
@@ -80,6 +80,11 @@ impl<T: Real> MonthlyYoyCurve<T> {
             return Err(MonthlyYoyCurveError::InvalidCurve);
         }
         let raw_base = if let Some(s) = &seasonality {
+            if s.mode() == SeasonalityMode::PriceLevel
+                && !s.is_consistent_with_zero_base(terms.base_month)?
+            {
+                return Err(DatedSeasonalityError::InconsistentMultiYear.into());
+            }
             let f0 = s.yoy_growth_ratio(terms.base_month, terms.base_month)?;
             let rb = if f0 == 1.0 {
                 terms.base_rate

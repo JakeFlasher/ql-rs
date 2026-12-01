@@ -118,15 +118,6 @@ impl<T: Real> PlackettCopula<T> {
     }
 
     fn eval_unchecked(&self, u: T, v: T) -> T {
-        if u.val() == 0.0 || v.val() == 0.0 {
-            return T::zero();
-        }
-        if u.val() == 1.0 {
-            return v;
-        }
-        if v.val() == 1.0 {
-            return u;
-        }
         let eta = self.theta - T::one();
         let s = T::one() + eta * (u + v);
         // Manifestly non-negative discriminant identity for theta >= 0, u, v in [0, 1]:
@@ -136,6 +127,9 @@ impl<T: Real> PlackettCopula<T> {
         let disc = p * p
             + self.theta * (u * (T::one() - u) + v * (T::one() - v)) * 2.0
             + self.theta * self.theta * diff * diff;
+        if disc.val() <= 0.0 {
+            return (u + v - T::one()).max_val(T::zero());
+        }
         let root_d = disc.sqrt();
         if s.val() >= 0.0 {
             let denom = s + root_d;
@@ -182,9 +176,6 @@ impl<T: Real> AliMikhailHaqCopula<T> {
     }
 
     fn eval_unchecked(&self, u: T, v: T) -> T {
-        if u.val() == 0.0 || v.val() == 0.0 {
-            return T::zero();
-        }
         let denom = T::one() - self.theta * (T::one() - u) * (T::one() - v);
         if denom.val() <= 0.0 {
             T::zero()
@@ -431,14 +422,14 @@ pub fn try_incomplete_gamma_pq_f64(a: f64, x: f64) -> Result<(f64, f64), MathErr
         let c0 = if eta.abs() > 1e-3 {
             1.0 / mu - 1.0 / eta
         } else {
-            // c0(eta) = -1/3 + eta/12 - eta^2/540 - 19*eta^3/6048 + ...
-            -1.0 / 3.0 + eta * (1.0 / 12.0 + eta * (-1.0 / 540.0 - 19.0 * eta / 6048.0))
+            // c0(eta) = -1/3 + eta/12 - 2*eta^2/135 + eta^3/864 + eta^4/2835 + ...
+            -1.0 / 3.0
+                + eta * (1.0 / 12.0 + eta * (-2.0 / 135.0 + eta * (1.0 / 864.0 + eta / 2835.0)))
         };
         let c1 = if eta.abs() > 1e-2 {
-            1.0 / (eta * eta * eta)
-                - (1.0 / (mu * mu * mu) + 1.0 / (12.0 * mu)) / (1.0 + mu) * (1.0 + mu)
+            1.0 / (eta * eta * eta) - (1.0 + mu) / (mu * mu * mu) - 1.0 / (12.0 * mu)
         } else {
-            -1.0 / 540.0 - eta / 288.0
+            -1.0 / 540.0 + eta * (-1.0 / 288.0 + eta * (1.0 / 378.0 - 77.0 * eta / 77_760.0))
         };
         let z = eta * (0.5 * a).sqrt();
         let erfc_part = 0.5 * libm::erfc(z);
@@ -519,10 +510,33 @@ fn lift_incomplete_gamma<T: Real>(a: T, x: T, upper: bool) -> Result<T, MathErro
     let xv = x.val();
     let (p, q) = try_incomplete_gamma_pq_f64(av, xv)?;
     let val = if upper { q } else { p };
-    if xv == 0.0 {
-        return Ok(T::from_f64(val));
-    }
     let sgn = if upper { -1.0 } else { 1.0 };
+    if xv == 0.0 {
+        if !x.has_nonzero_derivative_lanes() && ql_ad::TapeScope::try_with_active(|_| ()).is_none()
+        {
+            return Ok(T::from_f64(val));
+        }
+        let (dp_dx0, d2p_dx2_0) = if (av - 1.0).abs() <= 1e-15 {
+            (sgn, -sgn)
+        } else if (av - 2.0).abs() <= 1e-15 {
+            (0.0, sgn)
+        } else {
+            return Ok(T::from_f64(val));
+        };
+        let mut term = Jet2Term::<2>::zero();
+        term.grad = [
+            ScaledJetCoeff::from_f64(0.0),
+            ScaledJetCoeff::from_f64(dp_dx0),
+        ];
+        term.hess = [
+            [ScaledJetCoeff::from_f64(0.0), ScaledJetCoeff::from_f64(0.0)],
+            [
+                ScaledJetCoeff::from_f64(0.0),
+                ScaledJetCoeff::from_f64(d2p_dx2_0),
+            ],
+        ];
+        return Ok(T::lift_jet2(&[a, x], val, &term));
+    }
     // dP/dx = (a / x) * D(a, x)
     let dp_dx = sgn * (av / xv) * gamma_edge_d(av, xv);
     let d2p_dx2 = dp_dx * ((av - 1.0) / xv - 1.0);
@@ -567,28 +581,34 @@ fn lift_incomplete_gamma<T: Real>(a: T, x: T, upper: bool) -> Result<T, MathErro
 /// Regularized lower incomplete gamma function $P(a, x) = \frac{1}{\Gamma(a)}\int_0^x t^{a-1}e^{-t}\,dt$
 /// (`QuantLib::CumulativeGammaDistribution` / `incompleteGammaFunction`).
 pub fn incomplete_gamma_p<T: Real>(a: T, x: T) -> T {
-    if a.val().is_nan() || x.val().is_nan() || a.val() <= 0.0 {
+    if !a.all_lanes_finite() || a.val() <= 0.0 || x.val().is_nan() {
         return T::from_f64(f64::NAN);
     }
-    if x.val() <= 0.0 {
-        return T::zero();
-    }
-    if x.val() == f64::INFINITY && a.all_lanes_finite() {
+    if x.val() == f64::INFINITY && !x.has_nonzero_derivative_lanes() {
         return T::one();
+    }
+    if !x.all_lanes_finite() {
+        return T::from_f64(f64::NAN);
+    }
+    if x.val() < 0.0 {
+        return T::zero();
     }
     lift_incomplete_gamma(a, x, false).unwrap_or_else(|_| T::from_f64(f64::NAN))
 }
 
 /// Regularized upper incomplete gamma function $Q(a, x) = 1 - P(a, x) = \frac{1}{\Gamma(a)}\int_x^\infty t^{a-1}e^{-t}\,dt$.
 pub fn incomplete_gamma_q<T: Real>(a: T, x: T) -> T {
-    if a.val().is_nan() || x.val().is_nan() || a.val() <= 0.0 {
+    if !a.all_lanes_finite() || a.val() <= 0.0 || x.val().is_nan() {
         return T::from_f64(f64::NAN);
     }
-    if x.val() <= 0.0 {
-        return T::one();
-    }
-    if x.val() == f64::INFINITY && a.all_lanes_finite() {
+    if x.val() == f64::INFINITY && !x.has_nonzero_derivative_lanes() {
         return T::zero();
+    }
+    if !x.all_lanes_finite() {
+        return T::from_f64(f64::NAN);
+    }
+    if x.val() < 0.0 {
+        return T::one();
     }
     lift_incomplete_gamma(a, x, true).unwrap_or_else(|_| T::from_f64(f64::NAN))
 }
@@ -596,10 +616,16 @@ pub fn incomplete_gamma_q<T: Real>(a: T, x: T) -> T {
 /// Central chi-square cumulative distribution function $F_{\chi^2_\nu}(x) = P(\nu/2, x/2)$
 /// (`QuantLib::CumulativeChiSquareDistribution`).
 pub fn chi_square_cdf<T: Real>(x: T, df: T) -> T {
-    if x.val().is_nan() || df.val().is_nan() || df.val() <= 0.0 {
+    if !df.all_lanes_finite() || df.val() <= 0.0 || x.val().is_nan() {
         return T::from_f64(f64::NAN);
     }
-    if x.val() <= 0.0 {
+    if x.val() == f64::INFINITY && !x.has_nonzero_derivative_lanes() {
+        return T::one();
+    }
+    if !x.all_lanes_finite() {
+        return T::from_f64(f64::NAN);
+    }
+    if x.val() < 0.0 {
         return T::zero();
     }
     incomplete_gamma_p(df * 0.5, x * 0.5)
@@ -1195,7 +1221,12 @@ pub fn poisson_cdf<T: Real>(k: u64, lambda: T) -> T {
         return T::from_f64(f64::NAN);
     }
     if lambda.val() == 0.0 {
-        return if k == 0 { (-lambda).exp() } else { T::one() };
+        return match k {
+            0 => (-lambda).exp(),
+            1 => (-lambda).exp() * (T::one() + lambda),
+            2 => (-lambda).exp() * (T::one() + lambda + lambda * lambda * 0.5),
+            _ => T::one(),
+        };
     }
     incomplete_gamma_q(T::from_f64((k + 1) as f64), lambda)
 }
@@ -1298,14 +1329,23 @@ pub fn binomial_pmf<T: Real>(k: u64, n: u64, p: T) -> T {
         return pk * qnk * comb;
     }
     if p.val() == 0.0 {
-        return if k == 0 {
-            (T::one() - p).powf(n as f64)
-        } else {
-            T::zero()
+        let nf = n as f64;
+        return match k {
+            0 => (T::one() - p).powf(nf),
+            1 => p * (T::one() - p).powf(nf - 1.0) * nf,
+            2 => p * p * (T::one() - p).powf(nf - 2.0) * (0.5 * nf * (nf - 1.0)),
+            _ => T::zero(),
         };
     }
     if p.val() == 1.0 {
-        return if k == n { p.powf(n as f64) } else { T::zero() };
+        let nf = n as f64;
+        let q = T::one() - p;
+        return match n - k {
+            0 => p.powf(nf),
+            1 => q * p.powf(nf - 1.0) * nf,
+            2 => q * q * p.powf(nf - 2.0) * (0.5 * nf * (nf - 1.0)),
+            _ => T::zero(),
+        };
     }
     let log_comb = log_factorial_u64(n) - log_factorial_u64(k) - log_factorial_u64(n - k);
     (T::from_f64(log_comb) + p.ln() * (k as f64) + (-p).ln_1p() * ((n - k) as f64)).exp()
@@ -1321,19 +1361,14 @@ pub fn binomial_cdf<T: Real>(k: u64, n: u64, p: T) -> T {
         return T::one();
     }
     if p.val() == 0.0 {
-        return if k == 0 {
-            (T::one() - p).powf(n as f64)
-        } else {
-            // Sum_{j=0}^k binom(n, j) p^j (1-p)^{n-j} for small k, else constant 1 up to O(p^{k+1}).
-            if n <= 32 {
-                let mut acc = T::zero();
-                for j in 0..=k {
-                    acc += binomial_pmf(j, n, p);
-                }
-                acc
-            } else {
-                T::one()
+        return if n <= 32 || k <= 2 {
+            let mut acc = T::zero();
+            for j in 0..=k {
+                acc += binomial_pmf(j, n, p);
             }
+            acc
+        } else {
+            T::one()
         };
     }
     if p.val() == 1.0 {
@@ -1343,6 +1378,12 @@ pub fn binomial_cdf<T: Real>(k: u64, n: u64, p: T) -> T {
                 acc += binomial_pmf(j, n, p);
             }
             acc
+        } else if n - k <= 2 {
+            let mut upper_tail = T::zero();
+            for j in (k + 1)..=n {
+                upper_tail += binomial_pmf(j, n, p);
+            }
+            T::one() - upper_tail
         } else {
             T::zero()
         };
