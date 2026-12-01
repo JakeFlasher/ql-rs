@@ -37,3 +37,14 @@ pub use ibor_stub::*;
 
 pub mod dated_equity_market;
 pub use dated_equity_market::*;
+
+pub mod cashflow_analytics;
+pub use cashflow_analytics::*;
+pub mod dated_bond_forward;
+pub use dated_bond_forward::*;
+pub mod dated_floating_bond;
+pub use dated_floating_bond::*;
+pub mod dated_swap_variants;
+pub use dated_swap_variants::*;
+pub mod dated_equity_trs;
+pub use dated_equity_trs::*;

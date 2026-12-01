@@ -30,7 +30,12 @@ pub enum YieldCashflowError {
     Rate(#[from] InterestRateError),
 }
 
-fn step_time<T>(flow: &YieldCashflow<T>, dc: &DayCounter, last: Date, origin: Date) -> f64 {
+pub(crate) fn step_time<T>(
+    flow: &YieldCashflow<T>,
+    dc: &DayCounter,
+    last: Date,
+    origin: Date,
+) -> f64 {
     if let Some(c) = flow.coupon {
         let fraction =
             |from, to| dc.year_fraction(from, to, Some(c.reference_start), Some(c.reference_end));

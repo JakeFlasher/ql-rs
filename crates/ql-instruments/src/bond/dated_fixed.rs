@@ -63,7 +63,7 @@ pub struct DatedBondValuation {
     pub convexity: f64,
 }
 
-#[derive(Debug, Error, PartialEq)]
+#[derive(Clone, Debug, Error, PartialEq)]
 pub enum DatedFixedBondError {
     #[error("invalid coupon or redemption dates")]
     InvalidDates,

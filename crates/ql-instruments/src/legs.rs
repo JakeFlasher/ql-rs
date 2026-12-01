@@ -289,5 +289,5 @@ pub fn npv_swap_fast_f64(leg: &ResolvedCouponLeg, discount: &impl YieldTermStruc
     leg.npv_fixed_leg(discount)
 }
 
-mod yield_cashflows;
+pub(crate) mod yield_cashflows;
 pub use yield_cashflows::*;
