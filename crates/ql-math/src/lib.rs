@@ -19,3 +19,15 @@ pub use mvn_expm_aaa::*;
 
 pub mod optimization;
 pub use optimization::*;
+
+pub mod interpolation_ext;
+pub use interpolation_ext::*;
+
+pub mod quadrature_ode;
+pub use quadrature_ode::*;
+
+pub mod solvers_opt_ext;
+pub use solvers_opt_ext::*;
+
+pub mod copulas_stats_ext;
+pub use copulas_stats_ext::*;
