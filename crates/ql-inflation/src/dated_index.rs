@@ -1,5 +1,5 @@
-//! Monthly CPI levels. Index availability and cashflow observation lag are
-//! distinct. Forecasts are requested only for months the index may project.
+//! Monthly and quarterly CPI levels. Index availability and cashflow observation
+//! lag are distinct. Forecasts are requested only for periods the index may project.
 use crate::ZeroInflationCurve;
 use ql_ad::Real;
 use ql_time::{Date, TimeError, days_in_month};
@@ -31,6 +31,30 @@ pub fn cpi_month_offset(date: Date, months: i32) -> Result<Date, DatedCpiError> 
 pub fn cpi_month_start(date: Date) -> Result<Date, DatedCpiError> {
     cpi_month_offset(date, 0)
 }
+/// Quarter-start (`Jan 1`, `Apr 1`, `Jul 1`, `Oct 1`), matching QuantLib `inflationPeriod(d, Quarterly).first`.
+pub fn cpi_quarter_start(date: Date) -> Result<Date, DatedCpiError> {
+    let (y, m, _) = date.ymd();
+    let start_m = m - (m - 1) % 3;
+    Ok(Date::from_ymd(y, start_m, 1)?)
+}
+///Inclusive `(quarter_start, quarter_end)` matching QuantLib `inflationPeriod(d, Quarterly)`.
+pub fn cpi_quarter_period(date: Date) -> Result<(Date, Date), DatedCpiError> {
+    let (y, m, _) = date.ymd();
+    let start_m = m - (m - 1) % 3;
+    let end_m = start_m + 2;
+    Ok((
+        Date::from_ymd(y, start_m, 1)?,
+        Date::from_ymd(y, end_m, days_in_month(y, end_m))?,
+    ))
+}
+/// Quarter-start displaced by signed calendar quarters.
+pub fn cpi_quarter_offset(date: Date, quarters: i32) -> Result<Date, DatedCpiError> {
+    let months = quarters
+        .checked_mul(3)
+        .ok_or(DatedCpiError::InvalidConvention)?;
+    cpi_month_offset(cpi_quarter_start(date)?, months)
+}
+
 fn months_back(lag: u32) -> Result<i32, DatedCpiError> {
     i32::try_from(lag)
         .map(|n| -n)
@@ -72,11 +96,23 @@ impl MonthlyCpiIndex {
     pub fn uk_rpi() -> Self {
         Self::named("UK RPI")
     }
+    pub fn uk_hicp() -> Self {
+        Self::named("UK HICP")
+    }
+    pub fn eu_hicp() -> Self {
+        Self::named("EU HICP")
+    }
     pub fn eu_hicpxt() -> Self {
         Self::named("EU HICPXT")
     }
+    pub fn fr_hicp() -> Self {
+        Self::named("France HICP")
+    }
     pub fn us_cpi() -> Self {
         Self::named("USA CPI")
+    }
+    pub fn za_cpi() -> Self {
+        Self::named("South Africa CPI")
     }
     pub fn name(&self) -> &str {
         &self.name
@@ -130,6 +166,16 @@ pub(crate) fn lookup_month(rows: &[(Date, f64)], month: Date) -> Option<f64> {
 pub(crate) fn normalize_months(rows: &mut [(Date, f64)]) -> Result<(), DatedCpiError> {
     for (d, _) in rows.iter_mut() {
         *d = cpi_month_start(*d)?;
+    }
+    rows.sort_unstable_by_key(|&(d, _)| d);
+    if let Some(w) = rows.windows(2).find(|w| w[0].0 == w[1].0) {
+        return Err(DatedCpiError::DuplicateMonth(w[0].0));
+    }
+    Ok(())
+}
+fn normalize_quarters(rows: &mut [(Date, f64)]) -> Result<(), DatedCpiError> {
+    for (d, _) in rows.iter_mut() {
+        *d = cpi_quarter_start(*d)?;
     }
     rows.sort_unstable_by_key(|&(d, _)| d);
     if let Some(w) = rows.windows(2).find(|w| w[0].0 == w[1].0) {
@@ -229,5 +275,183 @@ impl CpiObservation {
         Ok(checked_level(ZeroInflationCurve::interpolated_cpi(
             first, second, self.day, self.days,
         ))?)
+    }
+}
+
+/// Quarterly CPI index (e.g. QuantLib `AUCPI(Quarterly, false)` with 2-month availability lag).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuarterlyCpiIndex {
+    name: String,
+    availability_lag_months: u32,
+}
+
+impl QuarterlyCpiIndex {
+    pub fn new(
+        name: impl Into<String>,
+        availability_lag_months: u32,
+    ) -> Result<Self, DatedCpiError> {
+        let name = name.into();
+        if name.trim().is_empty() {
+            return Err(DatedCpiError::InvalidConvention);
+        }
+        months_back(availability_lag_months)?;
+        Ok(Self {
+            name,
+            availability_lag_months,
+        })
+    }
+    /// Australian CPI (`Australia CPI`, quarterly publication, 2-month availability lag),
+    /// matching QuantLib `AUCPI(Quarterly, false)`.
+    pub fn au_cpi() -> Self {
+        Self {
+            name: "Australia CPI".into(),
+            availability_lag_months: 2,
+        }
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn availability_lag_months(&self) -> u32 {
+        self.availability_lag_months
+    }
+    /// Quarter-start of `as_of - availability_lag_months`: the latest quarter for which
+    /// a published print is admissible (earlier quarters must be published; later quarters
+    /// must be projected).
+    pub fn availability_quarter(&self, as_of: Date) -> Result<Date, DatedCpiError> {
+        let lagged = cpi_month_offset(as_of, months_back(self.availability_lag_months)?)?;
+        cpi_quarter_start(lagged)
+    }
+    pub fn historical_level(
+        &self,
+        date: Date,
+        as_of: Date,
+        history: &QuarterlyCpiHistory,
+    ) -> Result<Option<f64>, DatedCpiError> {
+        if self != &history.index {
+            return Err(DatedCpiError::WrongHistory);
+        }
+        let quarter = cpi_quarter_start(date)?;
+        let boundary = self.availability_quarter(as_of)?;
+        if quarter > boundary {
+            return Ok(None);
+        }
+        let known = lookup_month(&history.levels, quarter);
+        if quarter < boundary && known.is_none() {
+            return Err(DatedCpiError::MissingFixing(quarter));
+        }
+        Ok(known)
+    }
+    pub fn quarterly_level<T: Real, E: From<DatedCpiError>>(
+        &self,
+        date: Date,
+        as_of: Date,
+        history: &QuarterlyCpiHistory,
+        mut forecast: impl FnMut(Date) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if let Some(v) = self.historical_level(date, as_of, history)? {
+            return Ok(T::from_f64(v));
+        }
+        Ok(checked_level(forecast(cpi_quarter_start(date)?)?)?)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuarterlyCpiHistory {
+    index: QuarterlyCpiIndex,
+    levels: Vec<(Date, f64)>,
+}
+
+impl QuarterlyCpiHistory {
+    pub fn empty(index: &QuarterlyCpiIndex) -> Self {
+        Self {
+            index: index.clone(),
+            levels: Vec::new(),
+        }
+    }
+    /// Any calendar day within a quarter identifies that quarter's fixing (`cpi_quarter_start`).
+    /// Two dates in the same quarter are rejected as `DuplicateMonth(quarter_start)`.
+    pub fn try_new(
+        index: &QuarterlyCpiIndex,
+        mut levels: Vec<(Date, f64)>,
+    ) -> Result<Self, DatedCpiError> {
+        for &(_, v) in &levels {
+            checked_level(v)?;
+        }
+        normalize_quarters(&mut levels)?;
+        Ok(Self {
+            index: index.clone(),
+            levels,
+        })
+    }
+    pub fn index(&self) -> &QuarterlyCpiIndex {
+        &self.index
+    }
+    pub fn last_fixing_date(&self) -> Option<Date> {
+        self.levels.last().map(|&(d, _)| d)
+    }
+}
+
+/// Lagged quarterly CPI observation matching QuantLib `CPI::laggedFixing` for `Quarterly` indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuarterlyCpiObservation {
+    first: Date,
+    second: Option<Date>,
+    elapsed_days: u16,
+    period_days: u16,
+}
+
+impl QuarterlyCpiObservation {
+    pub fn resolve(
+        contract_date: Date,
+        lag_months: u32,
+        style: CpiInterpolation,
+    ) -> Result<Self, DatedCpiError> {
+        let lagged = cpi_month_offset(contract_date, months_back(lag_months)?)?;
+        let first = cpi_quarter_start(lagged)?;
+        let (interp_start, interp_end) = cpi_quarter_period(contract_date)?;
+        let elapsed = u16::try_from(contract_date - interp_start)
+            .map_err(|_| DatedCpiError::InvalidConvention)?;
+        let total = u16::try_from((interp_end - interp_start) + 1)
+            .map_err(|_| DatedCpiError::InvalidConvention)?;
+        let second = if elapsed > 0 && style == CpiInterpolation::Linear {
+            Some(cpi_quarter_offset(first, 1)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            first,
+            second,
+            elapsed_days: elapsed,
+            period_days: total,
+        })
+    }
+    pub fn first_quarter(self) -> Date {
+        self.first
+    }
+    /// Second quarter start and its interpolation weight in the unlagged contract quarter, if required.
+    pub fn second_quarter(self) -> Option<(Date, f64)> {
+        self.second.map(|q| {
+            (
+                q,
+                f64::from(self.elapsed_days) / f64::from(self.period_days),
+            )
+        })
+    }
+    pub fn latest_quarter(self) -> Date {
+        self.second.unwrap_or(self.first)
+    }
+    pub fn level<T: Real, E: From<DatedCpiError>>(
+        self,
+        index: &QuarterlyCpiIndex,
+        as_of: Date,
+        history: &QuarterlyCpiHistory,
+        mut forecast: impl FnMut(Date) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let a = index.quarterly_level(self.first, as_of, history, &mut forecast)?;
+        let Some((second_q, w)) = self.second_quarter() else {
+            return Ok(a);
+        };
+        let b = index.quarterly_level(second_q, as_of, history, forecast)?;
+        Ok(checked_level((b - a).mul_add(T::from_f64(w), a))?)
     }
 }

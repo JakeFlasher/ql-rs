@@ -8,6 +8,9 @@ use thiserror::Error;
 pub mod spline_seasonality_lpi;
 pub use spline_seasonality_lpi::*;
 
+pub mod dated_seasonality;
+pub use dated_seasonality::*;
+
 pub mod dated_index;
 pub use dated_index::*;
 
@@ -25,6 +28,12 @@ pub use dated_yoy_swap::*;
 
 pub mod monthly_yoy_curve;
 pub use monthly_yoy_curve::*;
+
+pub mod dated_yoy_capfloor;
+pub use dated_yoy_capfloor::*;
+
+pub mod yoy_optionlet_stripper;
+pub use yoy_optionlet_stripper::*;
 
 pub mod cpi_premium_surface;
 pub use cpi_premium_surface::*;

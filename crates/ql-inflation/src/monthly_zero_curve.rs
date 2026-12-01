@@ -1,7 +1,10 @@
 //! Dated monthly zero-inflation projection. Quotes are annually compounded rates;
 //! deterministic seasonality scales the CPI level relative to the historical base month.
 mod bootstrap;
-use crate::{DatedCpiError, DatedZciisError, MultiplicativeSeasonality, cpi_month_start};
+use crate::{
+    DatedCpiError, DatedMultiplicativeSeasonality, DatedSeasonalityError, DatedZciisError,
+    MultiplicativeSeasonality, cpi_month_start,
+};
 pub use bootstrap::*;
 use ql_ad::Real;
 use ql_math::{Interpolator1D, LinearInterpolator};
@@ -44,12 +47,15 @@ pub enum MonthlyZeroError {
     #[error(transparent)]
     Cpi(#[from] DatedCpiError),
     #[error(transparent)]
+    Seasonality(#[from] DatedSeasonalityError),
+    #[error(transparent)]
     Trade(#[from] DatedZciisError),
 }
 
 #[derive(Clone, Debug)]
 pub struct MonthlyZeroCurve<T: Real = f64> {
     terms: MonthlyZeroTerms,
+    dated_seasonality: Option<DatedMultiplicativeSeasonality>,
     dates: Vec<Date>,
     raw: LinearInterpolator<T>,
 }
@@ -60,6 +66,17 @@ impl<T: Real> MonthlyZeroCurve<T> {
         terms: MonthlyZeroTerms,
         dates: Vec<Date>,
         rates: Vec<T>,
+    ) -> Result<Self, MonthlyZeroError> {
+        Self::new_with_seasonality(terms, dates, rates, None)
+    }
+
+    /// Construct with an optional `DatedMultiplicativeSeasonality` (mutually exclusive with
+    /// `terms.seasonality`). Base-month CPI remains anchored at `terms.base_cpi`.
+    pub fn new_with_seasonality(
+        terms: MonthlyZeroTerms,
+        dates: Vec<Date>,
+        rates: Vec<T>,
+        dated_seasonality: Option<DatedMultiplicativeSeasonality>,
     ) -> Result<Self, MonthlyZeroError> {
         if terms.base_month > terms.reference_date
             || !terms.base_cpi.is_finite()
@@ -75,6 +92,7 @@ impl<T: Real> MonthlyZeroCurve<T> {
             || terms
                 .seasonality
                 .is_some_and(|s| s.factors.iter().any(|f| !f.is_finite() || *f <= 0.))
+            || (terms.seasonality.is_some() && dated_seasonality.is_some())
         {
             return Err(MonthlyZeroError::InvalidCurve);
         }
@@ -89,10 +107,19 @@ impl<T: Real> MonthlyZeroCurve<T> {
         let raw = LinearInterpolator::try_new(times, rates)
             .map_err(|_| MonthlyZeroError::InvalidCurve)?
             .with_flat_extrapolation(terms.extrapolation == MonthlyZeroExtrapolation::Flat);
-        Ok(Self { terms, dates, raw })
+        Ok(Self {
+            terms,
+            dated_seasonality,
+            dates,
+            raw,
+        })
     }
+
     pub fn terms(&self) -> &MonthlyZeroTerms {
         &self.terms
+    }
+    pub fn dated_seasonality(&self) -> Option<&DatedMultiplicativeSeasonality> {
+        self.dated_seasonality.as_ref()
     }
     pub fn dates(&self) -> &[Date] {
         &self.dates
@@ -127,10 +154,14 @@ impl<T: Real> MonthlyZeroCurve<T> {
         if !rate.all_lanes_finite() || rate.val() <= -1. {
             return Err(MonthlyZeroError::InvalidValue);
         }
-        let seasonal_log = self.terms.seasonality.map_or(0., |s| {
-            s.factor_for_month(m.month()).ln()
-                - s.factor_for_month(self.terms.base_month.month()).ln()
-        });
+        let seasonal_log = if let Some(s) = &self.dated_seasonality {
+            s.cpi_growth_ratio(self.terms.base_month, m)?.ln()
+        } else {
+            self.terms.seasonality.map_or(0., |s| {
+                s.factor_for_month(m.month()).ln()
+                    - s.factor_for_month(self.terms.base_month.month()).ln()
+            })
+        };
         Ok((rate, years, seasonal_log))
     }
     /// Seasonally adjusted annual zero-inflation rate of this fixing month.

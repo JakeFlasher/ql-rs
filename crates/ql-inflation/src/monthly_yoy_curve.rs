@@ -3,7 +3,10 @@ mod bootstrap;
 pub use crate::MonthlyZeroExtrapolation as MonthlyYoyExtrapolation;
 pub use bootstrap::*;
 
-use crate::{DatedCpiError, DatedYoyError, DatedYoySwapError, cpi_month_start};
+use crate::{
+    DatedCpiError, DatedMultiplicativeSeasonality, DatedSeasonalityError, DatedYoyError,
+    DatedYoySwapError, cpi_month_start,
+};
 use ql_ad::Real;
 use ql_math::{Interpolator1D, LinearInterpolator};
 use ql_time::{Date, DayCounter};
@@ -29,6 +32,8 @@ pub enum MonthlyYoyCurveError {
     #[error(transparent)]
     Cpi(#[from] DatedCpiError),
     #[error(transparent)]
+    Seasonality(#[from] DatedSeasonalityError),
+    #[error(transparent)]
     Observation(#[from] DatedYoyError),
     #[error(transparent)]
     Trade(#[from] DatedYoySwapError),
@@ -37,6 +42,7 @@ pub enum MonthlyYoyCurveError {
 #[derive(Clone, Debug)]
 pub struct MonthlyYoyCurve<T: Real = f64> {
     terms: MonthlyYoyTerms,
+    seasonality: Option<DatedMultiplicativeSeasonality>,
     dates: Vec<Date>,
     rates: LinearInterpolator<T>,
 }
@@ -46,6 +52,17 @@ impl<T: Real> MonthlyYoyCurve<T> {
         terms: MonthlyYoyTerms,
         pillars: &[Date],
         rates: &[T],
+    ) -> Result<Self, MonthlyYoyCurveError> {
+        Self::new_with_seasonality(terms, pillars, rates, None)
+    }
+
+    /// Construct with an optional `DatedMultiplicativeSeasonality`. The base-month rate
+    /// evaluates to `terms.base_rate`, while `rates` are the unadjusted pillar knots.
+    pub fn new_with_seasonality(
+        terms: MonthlyYoyTerms,
+        pillars: &[Date],
+        rates: &[T],
+        seasonality: Option<DatedMultiplicativeSeasonality>,
     ) -> Result<Self, MonthlyYoyCurveError> {
         if terms.base_month.day() != 1
             || terms.base_month > terms.reference_date
@@ -62,6 +79,20 @@ impl<T: Real> MonthlyYoyCurve<T> {
         {
             return Err(MonthlyYoyCurveError::InvalidCurve);
         }
+        let raw_base = if let Some(s) = &seasonality {
+            let f0 = s.yoy_growth_ratio(terms.base_month, terms.base_month)?;
+            let rb = if f0 == 1.0 {
+                terms.base_rate
+            } else {
+                (1.0 + terms.base_rate) / f0 - 1.0
+            };
+            if !rb.is_finite() || rb <= -1.0 {
+                return Err(MonthlyYoyCurveError::InvalidCurve);
+            }
+            rb
+        } else {
+            terms.base_rate
+        };
         let dates: Vec<_> = std::iter::once(terms.base_month)
             .chain(pillars.iter().copied())
             .collect();
@@ -75,7 +106,7 @@ impl<T: Real> MonthlyYoyCurve<T> {
             .collect();
         let r = LinearInterpolator::try_new(
             times,
-            std::iter::once(T::from_f64(terms.base_rate))
+            std::iter::once(T::from_f64(raw_base))
                 .chain(rates.iter().copied())
                 .collect(),
         )
@@ -83,17 +114,22 @@ impl<T: Real> MonthlyYoyCurve<T> {
         .with_flat_extrapolation(terms.extrapolation == MonthlyYoyExtrapolation::Flat);
         Ok(Self {
             terms,
+            seasonality,
             dates,
             rates: r,
         })
     }
+
     pub fn terms(&self) -> &MonthlyYoyTerms {
         &self.terms
+    }
+    pub fn seasonality(&self) -> Option<&DatedMultiplicativeSeasonality> {
+        self.seasonality.as_ref()
     }
     pub fn dates(&self) -> &[Date] {
         &self.dates
     }
-    /// Annual YoY rates including the fixed base rate.
+    /// Unadjusted annual YoY rates including the base-month knot.
     pub fn rates(&self) -> &[T] {
         &self.rates.y
     }
@@ -113,7 +149,14 @@ impl<T: Real> MonthlyYoyCurve<T> {
         if !t.is_finite() {
             return Err(MonthlyYoyCurveError::InvalidCurve);
         }
-        let r = self.rates.eval(T::from_f64(t));
+        let raw = self.rates.eval(T::from_f64(t));
+        if !raw.all_lanes_finite() || raw.val() <= -1. {
+            return Err(MonthlyYoyCurveError::InvalidCurve);
+        }
+        let r = match &self.seasonality {
+            None => raw,
+            Some(s) => s.correct_yoy_rate(raw, self.terms.base_month, m)?,
+        };
         (r.all_lanes_finite() && r.val() > -1.)
             .then_some(r)
             .ok_or(MonthlyYoyCurveError::InvalidCurve)

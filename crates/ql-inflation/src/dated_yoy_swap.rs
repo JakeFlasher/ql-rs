@@ -15,11 +15,16 @@ pub enum YoySwapIndex {
     Quoted(MonthlyCpiIndex),
 }
 impl YoySwapIndex {
-    fn accepts(&self, h: YoyHistory<'_>) -> bool {
+    pub fn accepts(&self, h: YoyHistory<'_>) -> bool {
         match (self, h) {
             (Self::Ratio(i), YoyHistory::Ratio(h)) => i == h.index(),
             (Self::Quoted(i), YoyHistory::Quoted(h)) => i == h.index(),
             _ => false,
+        }
+    }
+    pub fn cpi_index(&self) -> &MonthlyCpiIndex {
+        match self {
+            Self::Ratio(i) | Self::Quoted(i) => i,
         }
     }
 }
