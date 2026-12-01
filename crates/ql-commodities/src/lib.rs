@@ -12,3 +12,10 @@ pub use levy_carma_primal_dual_sdp::*;
 
 pub mod dated_energy;
 pub use dated_energy::*;
+
+pub mod fd_ext_ou_jump;
+pub mod power_spike_processes;
+pub mod vpp_engine;
+pub use fd_ext_ou_jump::*;
+pub use power_spike_processes::*;
+pub use vpp_engine::*;
