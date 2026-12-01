@@ -10,3 +10,12 @@ pub use hhw_fd::*;
 
 pub mod dated_equity_fd;
 pub use dated_equity_fd::*;
+
+pub mod fokker_planck_and_slv;
+pub use fokker_planck_and_slv::*;
+
+pub mod fd_models_ext;
+pub use fd_models_ext::*;
+
+pub mod fd_asian_vecer;
+pub use fd_asian_vecer::*;

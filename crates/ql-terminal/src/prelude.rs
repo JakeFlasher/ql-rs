@@ -20,6 +20,9 @@ pub use crate::workstation::{
 #[doc(no_inline)]
 pub use ql_ad::*;
 #[doc(no_inline)]
+pub use ql_commodities::FdExerciseStyle as CommodityFdExerciseStyle;
+#[doc(no_inline)]
+#[allow(ambiguous_glob_reexports)]
 pub use ql_commodities::*;
 #[doc(no_inline)]
 pub use ql_credit::*;
@@ -76,6 +79,9 @@ pub use ql_models::{
     vix::*,
 };
 #[doc(no_inline)]
+pub use ql_pde::FdExerciseStyle as PdeFdExerciseStyle;
+#[doc(no_inline)]
+#[allow(ambiguous_glob_reexports)]
 pub use ql_pde::*;
 #[doc(no_inline)]
 pub use ql_portfolio::*;

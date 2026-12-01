@@ -1,0 +1,1080 @@
+use ql_models::{BatesParams, CosHestonEngine, HestonParams};
+use ql_pde::{
+    AdiScheme, AsianAveragingSchedule, AsianStrikeType, Basket2dPayoff, Fd1dScheme,
+    Fd2dBlackScholesSpec, FdBatesVanillaSpec, FdCevVanillaSpec, FdCirVanillaSpec, FdExerciseStyle,
+    FdSabrVanillaSpec, FdShoutSpec, VecerAsianSpec, analytic_2d_max_rainbow,
+    analytic_2d_min_rainbow, analytic_cev_vanilla, analytic_margrabe_exchange,
+    price_fd_2d_black_scholes, price_fd_bates_vanilla, price_fd_black_scholes_asian,
+    price_fd_black_scholes_shout, price_fd_cev_vanilla, price_fd_cir_vanilla,
+    price_fd_sabr_vanilla, price_vecer_asian,
+};
+use ql_vol::{
+    TwoAssetIntegration, TwoAssetLaw, TwoAssetModel, black_scholes_price, implied_black_vol,
+};
+
+#[test]
+fn fd_cev_matches_analytic_cev_and_bsm_and_respects_early_exercise() {
+    // QuantLib fdcev.cpp testFdmCevOp across negative, sub-linear, lognormal, and super-linear beta!
+    let f0 = 2.1;
+    let strike = 2.3;
+    let alpha = 0.75;
+    let rate = 0.15;
+    let expiry = 1.0;
+
+    for &beta in &[-2.0, -0.5, 0.45, 0.6, 0.9, 1.0, 1.45] {
+        for &is_call in &[true, false] {
+            let exact =
+                analytic_cev_vanilla(f0, strike, alpha, beta, rate, expiry, is_call).unwrap();
+            let fd_trbdf2 = price_fd_cev_vanilla(&FdCevVanillaSpec {
+                f0,
+                strike,
+                alpha,
+                beta,
+                rate,
+                carry_rate: 0.0,
+                expiry,
+                is_call,
+                exercise: FdExerciseStyle::European,
+                scheme: Fd1dScheme::TrBdf2,
+                nx: 501,
+                nt: 100,
+            })
+            .unwrap();
+            assert!(
+                (fd_trbdf2.price - exact).abs() < 4e-3,
+                "beta={beta}, call={is_call}: fd={}, exact={exact}",
+                fd_trbdf2.price
+            );
+
+            let eps = 1e-4 * f0;
+            let exact_delta =
+                (analytic_cev_vanilla(f0 + eps, strike, alpha, beta, rate, expiry, is_call)
+                    .unwrap()
+                    - analytic_cev_vanilla(f0 - eps, strike, alpha, beta, rate, expiry, is_call)
+                        .unwrap())
+                    / (2.0 * eps);
+            assert!(
+                (fd_trbdf2.delta - exact_delta).abs() < 6e-3,
+                "beta={beta}, call={is_call}: fd_delta={}, exact_delta={exact_delta}",
+                fd_trbdf2.delta
+            );
+        }
+    }
+
+    // Crank-Nicolson + Rannacher also matches TrBDF2 & Black-Scholes at beta = 1:
+    let cn_bsm = price_fd_cev_vanilla(&FdCevVanillaSpec {
+        f0: 100.0,
+        strike: 100.0,
+        alpha: 0.25,
+        beta: 1.0,
+        rate: 0.05,
+        carry_rate: 0.03,
+        expiry: 1.0,
+        is_call: false,
+        exercise: FdExerciseStyle::European,
+        scheme: Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+        nx: 351,
+        nt: 100,
+    })
+    .unwrap();
+    let bs_put = black_scholes_price(100.0, 100.0, 0.25, 1.0, 0.05, 0.02, false);
+    assert!((cn_bsm.price - bs_put).abs() < 2e-3);
+
+    // American >= Bermudan >= European under CEV put (rate = 0.10):
+    let base = FdCevVanillaSpec {
+        f0: 100.0,
+        strike: 105.0,
+        alpha: 2.0,
+        beta: 0.5,
+        rate: 0.10,
+        carry_rate: 0.0,
+        expiry: 1.0,
+        is_call: false,
+        exercise: FdExerciseStyle::European,
+        scheme: Fd1dScheme::TrBdf2,
+        nx: 301,
+        nt: 100,
+    };
+    let eur = price_fd_cev_vanilla(&base).unwrap().price;
+    let berm = price_fd_cev_vanilla(&FdCevVanillaSpec {
+        exercise: FdExerciseStyle::Bermudan(vec![0.25, 0.5, 0.75, 1.0]),
+        ..base.clone()
+    })
+    .unwrap()
+    .price;
+    let amer = price_fd_cev_vanilla(&FdCevVanillaSpec {
+        exercise: FdExerciseStyle::American,
+        ..base
+    })
+    .unwrap()
+    .price;
+    assert!(amer >= berm - 1e-10 && berm > eur + 0.1);
+}
+
+#[test]
+fn fd_cir_matches_quantlib_benchmark_and_cir_zcb_limit() {
+    // QuantLib fdcir.cpp testFdmCIRConvergence:
+    let spec = FdCirVanillaSpec {
+        spot: 36.0,
+        strike: 40.0,
+        sigma_s: 0.20,
+        div: 0.0,
+        r0: 0.06,
+        kappa_r: 1.2188 + 0.02438 * (-0.5726),
+        theta_r: (0.0183 * 1.2188) / (1.2188 + 0.02438 * (-0.5726)),
+        sigma_r: 0.02438,
+        rho: 0.00789,
+        expiry: 1.0,
+        is_call: false,
+        exercise: FdExerciseStyle::European,
+        scheme: AdiScheme::HundsdorferVerwer,
+        nx: 121,
+        nr: 41,
+        nt: 60,
+        rannacher_steps: 2,
+    };
+    let eur = price_fd_cir_vanilla(&spec).unwrap();
+    assert!(
+        (eur.price - 4.275).abs() < 3e-3,
+        "FdCIR put={} vs QuantLib 4.275",
+        eur.price
+    );
+
+    let amer = price_fd_cir_vanilla(&FdCirVanillaSpec {
+        exercise: FdExerciseStyle::American,
+        ..spec
+    })
+    .unwrap();
+    assert!(amer.price > eur.price + 0.15);
+}
+
+#[test]
+fn fd_sabr_matches_cev_limit_hagan_sabr_and_benchop_slv() {
+    // 1. Trivial nu -> 0 SABR matches AnalyticCEVEngine to < 5e-5 (QuantLib fdsabr.cpp testFdmSabrCevPricing):
+    for &beta in &[0.1, 0.9] {
+        for &strike in &[0.9, 1.5] {
+            for &is_call in &[true, false] {
+                let sabr = price_fd_sabr_vanilla(&FdSabrVanillaSpec {
+                    f0: 1.2,
+                    strike,
+                    alpha: 0.35,
+                    beta,
+                    nu: 1e-4,
+                    rho: 0.25,
+                    rate: 0.05,
+                    expiry: 1.0,
+                    is_call,
+                    exercise: FdExerciseStyle::European,
+                    scheme: AdiScheme::HundsdorferVerwer,
+                    nf: 401,
+                    na: 5,
+                    nt: 80,
+                    rannacher_steps: 2,
+                })
+                .unwrap();
+                let cev =
+                    analytic_cev_vanilla(1.2, strike, 0.35, beta, 0.05, 1.0, is_call).unwrap();
+                assert!(
+                    (sabr.price - cev).abs() < 6e-5,
+                    "beta={beta}, K={strike}, call={is_call}: sabr={}, cev={cev}",
+                    sabr.price
+                );
+            }
+        }
+    }
+
+    // 2. Hagan lognormal SABR implied volatility agreement (QuantLib fdsabr.cpp testFdmSabrVsVolApproximation):
+    let f0 = 100.0;
+    let alpha = 0.35;
+    let beta = 0.85;
+    let nu = 0.75;
+    let rho = 0.85;
+    let t = 0.5;
+    let r = 0.05;
+    let hagan_iv = |k: f64| -> f64 {
+        let fk = (f0 * k).powf(0.5 * (1.0 - beta));
+        let log_fk = (f0 / k).ln();
+        let z = (nu / alpha) * fk * log_fk;
+        let z_over_x = if z.abs() < 1e-7 {
+            1.0
+        } else {
+            let x = (((1.0 - 2.0 * rho * z + z * z).sqrt() + z - rho) / (1.0 - rho)).ln();
+            z / x
+        };
+        let omb = 1.0 - beta;
+        let denom =
+            fk * (1.0 + omb * omb / 24.0 * log_fk * log_fk + omb.powi(4) / 1920.0 * log_fk.powi(4));
+        let corr = 1.0
+            + t * (omb * omb / 24.0 * alpha * alpha / (fk * fk)
+                + 0.25 * rho * beta * nu * alpha / fk
+                + (2.0 - 3.0 * rho * rho) / 24.0 * nu * nu);
+        (alpha / denom) * z_over_x * corr
+    };
+    for &k in &[90.0, 100.0, 110.0] {
+        let call = price_fd_sabr_vanilla(&FdSabrVanillaSpec {
+            f0,
+            strike: k,
+            alpha,
+            beta,
+            nu,
+            rho,
+            rate: r,
+            expiry: t,
+            is_call: true,
+            exercise: FdExerciseStyle::European,
+            scheme: AdiScheme::HundsdorferVerwer,
+            nf: 221,
+            na: 51,
+            nt: 40,
+            rannacher_steps: 2,
+        })
+        .unwrap();
+        let put = price_fd_sabr_vanilla(&FdSabrVanillaSpec {
+            f0,
+            strike: k,
+            alpha,
+            beta,
+            nu,
+            rho,
+            rate: r,
+            expiry: t,
+            is_call: false,
+            exercise: FdExerciseStyle::European,
+            scheme: AdiScheme::HundsdorferVerwer,
+            nf: 221,
+            na: 51,
+            nt: 40,
+            rannacher_steps: 2,
+        })
+        .unwrap();
+        // Forward put-call parity:
+        let parity_err = ((call.price - put.price) - (-r * t).exp() * (f0 - k)).abs();
+        assert!(parity_err < 2e-3, "SABR parity err at K={k}: {parity_err}");
+
+        let fdm_iv = implied_black_vol(f0, k, t, call.price * (r * t).exp(), true).unwrap();
+        let h_iv = hagan_iv(k);
+        assert!(
+            (fdm_iv - h_iv).abs() < 2.5e-3,
+            "K={k}: fdm_iv={fdm_iv}, hagan_iv={h_iv}"
+        );
+    }
+
+    // 3. BENCHOP-SLV exact reference problem (QuantLib fdsabr.cpp testBenchOpSabrCase):
+    let t_bench = 2.0_f64;
+    let f0_b = 0.5;
+    let expected_b = [
+        0.221_383_196_830_866,
+        0.193_836_689_413_803,
+        0.166_240_814_653_231,
+    ];
+    let strikes_b = [
+        f0_b * (-0.1 * t_bench.sqrt()).exp(),
+        f0_b,
+        f0_b * (0.1 * t_bench.sqrt()).exp(),
+    ];
+    for (k, exp_px) in strikes_b.into_iter().zip(expected_b) {
+        let val = price_fd_sabr_vanilla(&FdSabrVanillaSpec {
+            f0: f0_b,
+            strike: k,
+            alpha: 0.5,
+            beta: 0.5,
+            nu: 0.4,
+            rho: 0.0,
+            rate: 0.0,
+            expiry: t_bench,
+            is_call: true,
+            exercise: FdExerciseStyle::European,
+            scheme: AdiScheme::HundsdorferVerwer,
+            nf: 501,
+            na: 35,
+            nt: 30,
+            rannacher_steps: 2,
+        })
+        .unwrap();
+        assert!(
+            (val.price - exp_px).abs() < 2.5e-4,
+            "BENCHOP SABR K={k}: got {}, expected {exp_px}",
+            val.price
+        );
+    }
+
+    // 4. American SABR >= European SABR (with positive discounting r = 0.06):
+    let eur_put = price_fd_sabr_vanilla(&FdSabrVanillaSpec {
+        f0: 100.0,
+        strike: 105.0,
+        alpha: 2.2,
+        beta: 0.5,
+        nu: 0.5,
+        rho: -0.4,
+        rate: 0.06,
+        expiry: 1.0,
+        is_call: false,
+        exercise: FdExerciseStyle::European,
+        nf: 201,
+        na: 35,
+        nt: 40,
+        ..FdSabrVanillaSpec::default()
+    })
+    .unwrap();
+    let am_put = price_fd_sabr_vanilla(&FdSabrVanillaSpec {
+        f0: 100.0,
+        strike: 105.0,
+        alpha: 2.2,
+        beta: 0.5,
+        nu: 0.5,
+        rho: -0.4,
+        rate: 0.06,
+        expiry: 1.0,
+        is_call: false,
+        exercise: FdExerciseStyle::American,
+        nf: 201,
+        na: 35,
+        nt: 40,
+        ..FdSabrVanillaSpec::default()
+    })
+    .unwrap();
+    assert!(am_put.price > eur_put.price + 0.15);
+}
+
+#[test]
+fn fd_bates_matches_bates_cos_and_american_exceeds_european() {
+    let bates = BatesParams {
+        heston: HestonParams {
+            v0: 0.04,
+            kappa: 1.5,
+            theta: 0.04,
+            sigma_v: 0.30,
+            rho: -0.65,
+        },
+        lambda: 0.8,
+        mu_j: -0.12,
+        sigma_j: 0.18,
+    };
+    let cos = CosHestonEngine {
+        n_terms: 256,
+        l_trunc: 14.0,
+    };
+
+    for &(strike, is_call) in &[(85.0, false), (100.0, true), (100.0, false), (115.0, true)] {
+        let fd = price_fd_bates_vanilla(&FdBatesVanillaSpec {
+            spot: 100.0,
+            strike,
+            rate: 0.05,
+            div: 0.01,
+            params: bates,
+            expiry: 1.0,
+            is_call,
+            exercise: FdExerciseStyle::European,
+            scheme: AdiScheme::ModifiedCraigSneyd,
+            nx: 161,
+            nv: 45,
+            nt: 70,
+            rannacher_steps: 2,
+            gh_order: 28,
+            pide_iters: 2,
+        })
+        .unwrap();
+        let exact = cos.price_bates(&bates, 100.0, strike, 0.05, 0.01, 1.0, is_call);
+        assert!(
+            (fd.price - exact).abs() < 2.5e-2,
+            "Bates K={strike}, call={is_call}: fd={}, cos={exact}",
+            fd.price
+        );
+    }
+
+    // American >= Bermudan >= European for Bates Put:
+    let base_put = FdBatesVanillaSpec {
+        spot: 100.0,
+        strike: 105.0,
+        rate: 0.06,
+        div: 0.01,
+        params: bates,
+        expiry: 1.0,
+        is_call: false,
+        exercise: FdExerciseStyle::European,
+        scheme: AdiScheme::ModifiedCraigSneyd,
+        nx: 131,
+        nv: 35,
+        nt: 60,
+        rannacher_steps: 2,
+        gh_order: 24,
+        pide_iters: 2,
+    };
+    let eur = price_fd_bates_vanilla(&base_put).unwrap().price;
+    let berm = price_fd_bates_vanilla(&FdBatesVanillaSpec {
+        exercise: FdExerciseStyle::Bermudan(vec![0.25, 0.5, 0.75, 1.0]),
+        ..base_put.clone()
+    })
+    .unwrap()
+    .price;
+    let amer = price_fd_bates_vanilla(&FdBatesVanillaSpec {
+        exercise: FdExerciseStyle::American,
+        ..base_put
+    })
+    .unwrap()
+    .price;
+    assert!(
+        amer >= berm - 1e-10 && berm > eur + 0.25,
+        "Bates early exercise ordering failed: amer={amer}, berm={berm}, eur={eur}"
+    );
+}
+
+#[test]
+fn fd_2d_black_scholes_matches_stulz_margrabe_two_asset_and_quantlib() {
+    let (s1, s2) = (100.0, 95.0);
+    let (r, q1, q2) = (0.05, 0.02, 0.01);
+    let (sig1, sig2, rho) = (0.20, 0.25, 0.50);
+    let t = 1.0;
+
+    // 1. Margrabe Exchange Option:
+    let exch_exact =
+        analytic_margrabe_exchange(s1, s2, 1.0, 1.0, q1, q2, sig1, sig2, rho, t).unwrap();
+    let exch_fd = price_fd_2d_black_scholes(&Fd2dBlackScholesSpec {
+        spot1: s1,
+        spot2: s2,
+        q1,
+        q2,
+        sigma1: sig1,
+        sigma2: sig2,
+        rho,
+        rate: r,
+        expiry: t,
+        payoff: Basket2dPayoff::Exchange { a1: 1.0, a2: 1.0 },
+        exercise: FdExerciseStyle::European,
+        scheme: AdiScheme::HundsdorferVerwer,
+        nx1: 111,
+        nx2: 111,
+        nt: 60,
+        rannacher_steps: 2,
+    })
+    .unwrap();
+    assert!((exch_fd.price - exch_exact).abs() < 1.5e-2);
+
+    // 2. Spread Call (K = 5.0) vs exact TwoAssetLaw & C++ QuantLib Fd2dBlackScholesVanillaEngine (8.284195):
+    let law = TwoAssetLaw {
+        means: [s1 * ((r - q1) * t).exp(), s2 * ((r - q2) * t).exp()],
+        annual_vols: [sig1, sig2],
+        weights: [1.0, -1.0],
+        spread: 0.0,
+        expiry: t,
+        correlation: rho,
+        model: TwoAssetModel::ShiftedLognormal { shifts: [0.0, 0.0] },
+    };
+    let spread_exact = (-r * t).exp()
+        * law
+            .price(5.0, true, true, TwoAssetIntegration::default())
+            .unwrap()
+            .option_rate;
+    let spread_fd = price_fd_2d_black_scholes(&Fd2dBlackScholesSpec {
+        spot1: s1,
+        spot2: s2,
+        q1,
+        q2,
+        sigma1: sig1,
+        sigma2: sig2,
+        rho,
+        rate: r,
+        expiry: t,
+        payoff: Basket2dPayoff::Spread {
+            strike: 5.0,
+            is_call: true,
+        },
+        exercise: FdExerciseStyle::European,
+        scheme: AdiScheme::HundsdorferVerwer,
+        nx1: 111,
+        nx2: 111,
+        nt: 60,
+        rannacher_steps: 2,
+    })
+    .unwrap();
+    assert!((spread_fd.price - spread_exact).abs() < 1.5e-2);
+    assert!((spread_fd.price - 8.284_195_040_029).abs() < 2e-2);
+
+    // 3. Stulz Max-Rainbow Call & Min-Rainbow Put (European + American vs C++ QuantLib 13.877088 / 12.217590 / 12.661566):
+    let max_call_exact =
+        analytic_2d_max_rainbow(s1, s2, 100.0, r, q1, q2, sig1, sig2, rho, t, true).unwrap();
+    let max_call_fd = price_fd_2d_black_scholes(&Fd2dBlackScholesSpec {
+        spot1: s1,
+        spot2: s2,
+        q1,
+        q2,
+        sigma1: sig1,
+        sigma2: sig2,
+        rho,
+        rate: r,
+        expiry: t,
+        payoff: Basket2dPayoff::MaxRainbow {
+            strike: 100.0,
+            is_call: true,
+        },
+        exercise: FdExerciseStyle::European,
+        scheme: AdiScheme::HundsdorferVerwer,
+        nx1: 111,
+        nx2: 111,
+        nt: 60,
+        rannacher_steps: 2,
+    })
+    .unwrap();
+    assert!(
+        (max_call_fd.price - max_call_exact).abs() < 1.5e-2,
+        "max_call_fd={} vs max_call_exact={max_call_exact}",
+        max_call_fd.price
+    );
+
+    let min_put_exact =
+        analytic_2d_min_rainbow(s1, s2, 100.0, r, q1, q2, sig1, sig2, rho, t, false).unwrap();
+    let min_put_eur = price_fd_2d_black_scholes(&Fd2dBlackScholesSpec {
+        spot1: s1,
+        spot2: s2,
+        q1,
+        q2,
+        sigma1: sig1,
+        sigma2: sig2,
+        rho,
+        rate: r,
+        expiry: t,
+        payoff: Basket2dPayoff::MinRainbow {
+            strike: 100.0,
+            is_call: false,
+        },
+        exercise: FdExerciseStyle::European,
+        scheme: AdiScheme::HundsdorferVerwer,
+        nx1: 111,
+        nx2: 111,
+        nt: 60,
+        rannacher_steps: 2,
+    })
+    .unwrap();
+    let min_put_am = price_fd_2d_black_scholes(&Fd2dBlackScholesSpec {
+        spot1: s1,
+        spot2: s2,
+        q1,
+        q2,
+        sigma1: sig1,
+        sigma2: sig2,
+        rho,
+        rate: r,
+        expiry: t,
+        payoff: Basket2dPayoff::MinRainbow {
+            strike: 100.0,
+            is_call: false,
+        },
+        exercise: FdExerciseStyle::American,
+        scheme: AdiScheme::HundsdorferVerwer,
+        nx1: 111,
+        nx2: 111,
+        nt: 60,
+        rannacher_steps: 2,
+    })
+    .unwrap();
+    assert!((min_put_eur.price - min_put_exact).abs() < 1.5e-2);
+    assert!((min_put_am.price - 12.661_566_308_246).abs() < 2.5e-2);
+    assert!(min_put_am.price > min_put_eur.price + 0.40);
+
+    // 4. Arithmetic Basket Call vs exact TwoAssetLaw:
+    let basket_law = TwoAssetLaw {
+        means: [s1 * ((r - q1) * t).exp(), s2 * ((r - q2) * t).exp()],
+        annual_vols: [sig1, sig2],
+        weights: [0.5, 0.5],
+        spread: 0.0,
+        expiry: t,
+        correlation: rho,
+        model: TwoAssetModel::ShiftedLognormal { shifts: [0.0, 0.0] },
+    };
+    let basket_exact = (-r * t).exp()
+        * basket_law
+            .price(98.0, true, true, TwoAssetIntegration::default())
+            .unwrap()
+            .option_rate;
+    let basket_fd = price_fd_2d_black_scholes(&Fd2dBlackScholesSpec {
+        spot1: s1,
+        spot2: s2,
+        q1,
+        q2,
+        sigma1: sig1,
+        sigma2: sig2,
+        rho,
+        rate: r,
+        expiry: t,
+        payoff: Basket2dPayoff::ArithmeticBasket {
+            w1: 0.5,
+            w2: 0.5,
+            strike: 98.0,
+            is_call: true,
+        },
+        exercise: FdExerciseStyle::European,
+        scheme: AdiScheme::HundsdorferVerwer,
+        nx1: 101,
+        nx2: 101,
+        nt: 60,
+        rannacher_steps: 2,
+    })
+    .unwrap();
+    assert!((basket_fd.price - basket_exact).abs() < 1.5e-2);
+}
+
+#[test]
+fn fd_shout_matches_quantlib_benchmarks_dividends_and_dominates_american() {
+    // 1. QuantLib americanoption.cpp testFDShoutNPV (S0=100, q=0.03, r=0.06, vol=0.25, T=5):
+    // Note: in QuantLib Actual365Fixed, 5 years from 2021-02-04 to 2026-02-04 includes leap day 2024-02-29 -> 1826/365.0!
+    let t_ql = 1826.0 / 365.0;
+    let cases = [
+        (105.0, false, 19.136),
+        (105.0, true, 28.211),
+        (120.0, false, 28.020),
+        (80.0, true, 40.785),
+    ];
+    for (strike, is_call, expected) in cases {
+        let res = price_fd_black_scholes_shout(&FdShoutSpec {
+            spot: 100.0,
+            strike,
+            rate: 0.06,
+            div: 0.03,
+            sigma: 0.25,
+            expiry: t_ql,
+            is_call,
+            exercise: FdExerciseStyle::American,
+            cash_dividends: Vec::new(),
+            scheme: Fd1dScheme::TrBdf2,
+            nx: 251,
+            nt: 300,
+        })
+        .unwrap();
+        assert!(
+            (res.price - expected).abs() < 2e-2,
+            "Shout K={strike}, call={is_call}: got {}, expected {expected}",
+            res.price
+        );
+    }
+
+    // 2. FdShout >= American >= European (strictly > on Call with q=0, r=0.05):
+    let eur_call = black_scholes_price(100.0, 100.0, 0.25, 1.0, 0.05, 0.0, true);
+    let am_call = price_fd_cev_vanilla(&FdCevVanillaSpec {
+        f0: 100.0,
+        strike: 100.0,
+        alpha: 0.25,
+        beta: 1.0,
+        rate: 0.05,
+        carry_rate: 0.05,
+        expiry: 1.0,
+        is_call: true,
+        exercise: FdExerciseStyle::American,
+        scheme: Fd1dScheme::TrBdf2,
+        nx: 301,
+        nt: 120,
+    })
+    .unwrap()
+    .price;
+    let shout_call = price_fd_black_scholes_shout(&FdShoutSpec {
+        spot: 100.0,
+        strike: 100.0,
+        rate: 0.05,
+        div: 0.0,
+        sigma: 0.25,
+        expiry: 1.0,
+        is_call: true,
+        exercise: FdExerciseStyle::American,
+        cash_dividends: Vec::new(),
+        scheme: Fd1dScheme::TrBdf2,
+        nx: 251,
+        nt: 200,
+    })
+    .unwrap()
+    .price;
+    assert!(
+        shout_call > am_call + 1.0 && (am_call - eur_call).abs() < 3e-3,
+        "shout={shout_call}, american={am_call}, european={eur_call}"
+    );
+
+    // 3. Zero-volatility cash-dividend identity (QuantLib testZeroVolFDShoutNPV):
+    let shout_div = price_fd_black_scholes_shout(&FdShoutSpec {
+        spot: 100.0,
+        strike: 100.0,
+        rate: 0.07,
+        div: 0.03,
+        sigma: 1e-5,
+        expiry: 1.0,
+        is_call: false,
+        exercise: FdExerciseStyle::American,
+        cash_dividends: vec![(0.25, 10.0)],
+        scheme: Fd1dScheme::TrBdf2,
+        nx: 151,
+        nt: 120,
+    })
+    .unwrap();
+    // At t = 0.25^+, ex-dividend spot is 100 * e^{0.01} - 10 = 91.0050167, so put intrinsic = 8.994983;
+    // shouting locks in that intrinsic discounted from T = 1.0, whereas an American put exercises at t = 0.25^+.
+    let s_ex = 100.0 * (0.04 * 0.25_f64).exp() - 10.0;
+    let am_put_zero_vol = (100.0 - s_ex) * (-0.07 * 0.25_f64).exp();
+    let df_rem = (-0.07 * 0.75_f64).exp();
+    assert!((shout_div.price / df_rem - am_put_zero_vol).abs() < 2e-3);
+}
+
+#[test]
+fn vecer_1d_pde_asian_matches_vecer_choi_quantlib_to_sub_1e4() {
+    // 1. All 7 Vecer (2001) / QuantLib testVecerEngine continuous arithmetic Asian benchmarks to < 1e-4!
+    let vecer_cases = [
+        (1.9, 0.05, 0.50, 2.0, 1.0, 0.193_174),
+        (2.0, 0.05, 0.50, 2.0, 1.0, 0.246_416),
+        (2.1, 0.05, 0.50, 2.0, 1.0, 0.306_220),
+        (2.0, 0.02, 0.10, 2.0, 1.0, 0.055_986),
+        (2.0, 0.18, 0.30, 2.0, 1.0, 0.218_388),
+        (2.0, 0.0125, 0.25, 2.0, 2.0, 0.172_269),
+        (2.0, 0.05, 0.50, 2.0, 2.0, 0.350_095),
+    ];
+    for (spot, r, sig, strike, len, expected) in vecer_cases {
+        let res = price_vecer_asian(&VecerAsianSpec {
+            spot,
+            rate: r,
+            div: 0.0,
+            sigma: sig,
+            expiry: len,
+            is_call: true,
+            strike_type: AsianStrikeType::AveragePrice { strike },
+            averaging: AsianAveragingSchedule::Continuous {
+                start_time: 0.0,
+                end_time: len,
+                current_average: 0.0,
+            },
+            exercise: FdExerciseStyle::European,
+            scheme: Fd1dScheme::TrBdf2,
+            nz: 601,
+            nt: 400,
+        })
+        .unwrap();
+        let err = (res.price - expected).abs();
+        assert!(
+            err < 5e-5,
+            "Vecer (2001) K={strike}, r={r}, sig={sig}, T={len}: got {:.6}, expected {:.6}, err={err:.2e}",
+            res.price,
+            expected
+        );
+    }
+
+    // 2. Exact C++ QuantLib 2bcbddf ChoiAsianEngine discrete arithmetic Asian benchmarks (newly started & seasoned!) to < 1e-4!
+    let fixings_12m: Vec<f64> = (1..=12).map(|k| (k * 30) as f64 / 360.0).collect();
+    let t_12m = *fixings_12m.last().unwrap();
+
+    let disc_call = price_fd_black_scholes_asian(&VecerAsianSpec {
+        spot: 100.0,
+        rate: 0.06,
+        div: 0.02,
+        sigma: 0.25,
+        expiry: t_12m,
+        is_call: true,
+        strike_type: AsianStrikeType::AveragePrice { strike: 100.0 },
+        averaging: AsianAveragingSchedule::Discrete {
+            fixing_times: fixings_12m.clone(),
+            running_accumulator: 0.0,
+            past_fixings: 0,
+        },
+        exercise: FdExerciseStyle::European,
+        scheme: Fd1dScheme::TrBdf2,
+        nz: 851,
+        nt: 540,
+    })
+    .unwrap();
+    assert!(
+        (disc_call.price - 6.923_515_270_005).abs() < 9e-5,
+        "Discrete 12m Asian Call: got {:.7}, Choi={:.7}, err={:.2e}",
+        disc_call.price,
+        6.923_515_270_005,
+        (disc_call.price - 6.923_515_270_005).abs()
+    );
+
+    let disc_put = price_vecer_asian(&VecerAsianSpec {
+        spot: 100.0,
+        rate: 0.06,
+        div: 0.02,
+        sigma: 0.25,
+        expiry: t_12m,
+        is_call: false,
+        strike_type: AsianStrikeType::AveragePrice { strike: 105.0 },
+        averaging: AsianAveragingSchedule::Discrete {
+            fixing_times: fixings_12m,
+            running_accumulator: 0.0,
+            past_fixings: 0,
+        },
+        exercise: FdExerciseStyle::European,
+        scheme: Fd1dScheme::TrBdf2,
+        nz: 851,
+        nt: 540,
+    })
+    .unwrap();
+    assert!(
+        (disc_put.price - 7.409_244_571_333).abs() < 9e-5,
+        "Discrete 12m Asian Put: got {:.7}, Choi={:.7}, err={:.2e}",
+        disc_put.price,
+        7.409_244_571_333,
+        (disc_put.price - 7.409_244_571_333).abs()
+    );
+
+    // Seasoned discrete Asian (6 past fixings sum=630.0, 6 future monthly fixings): Choi = 3.991125192315!
+    let rem_6m: Vec<f64> = (1..=6).map(|k| (k * 30) as f64 / 360.0).collect();
+    let seas_call = price_vecer_asian(&VecerAsianSpec {
+        spot: 100.0,
+        rate: 0.06,
+        div: 0.02,
+        sigma: 0.25,
+        expiry: *rem_6m.last().unwrap(),
+        is_call: true,
+        strike_type: AsianStrikeType::AveragePrice { strike: 100.0 },
+        averaging: AsianAveragingSchedule::Discrete {
+            fixing_times: rem_6m,
+            running_accumulator: 630.0,
+            past_fixings: 6,
+        },
+        exercise: FdExerciseStyle::European,
+        scheme: Fd1dScheme::TrBdf2,
+        nz: 701,
+        nt: 360,
+    })
+    .unwrap();
+    assert!(
+        (seas_call.price - 3.991_125_192_315).abs() < 8e-5,
+        "Seasoned 6p+6f Asian Call: got {:.7}, Choi={:.7}, err={:.2e}",
+        seas_call.price,
+        3.991_125_192_315,
+        (seas_call.price - 3.991_125_192_315).abs()
+    );
+
+    // Verify finite-difference Delta & Gamma against analytical 1D Vecer jet:
+    let bump = 1e-3;
+    let up = price_vecer_asian(&VecerAsianSpec {
+        spot: 100.0 + bump,
+        rate: 0.06,
+        div: 0.02,
+        sigma: 0.25,
+        expiry: t_12m,
+        is_call: true,
+        strike_type: AsianStrikeType::AveragePrice { strike: 100.0 },
+        averaging: AsianAveragingSchedule::Discrete {
+            fixing_times: (1..=12).map(|k| (k * 30) as f64 / 360.0).collect(),
+            running_accumulator: 0.0,
+            past_fixings: 0,
+        },
+        exercise: FdExerciseStyle::European,
+        scheme: Fd1dScheme::TrBdf2,
+        nz: 701,
+        nt: 480,
+    })
+    .unwrap()
+    .price;
+    let dn = price_vecer_asian(&VecerAsianSpec {
+        spot: 100.0 - bump,
+        rate: 0.06,
+        div: 0.02,
+        sigma: 0.25,
+        expiry: t_12m,
+        is_call: true,
+        strike_type: AsianStrikeType::AveragePrice { strike: 100.0 },
+        averaging: AsianAveragingSchedule::Discrete {
+            fixing_times: (1..=12).map(|k| (k * 30) as f64 / 360.0).collect(),
+            running_accumulator: 0.0,
+            past_fixings: 0,
+        },
+        exercise: FdExerciseStyle::European,
+        scheme: Fd1dScheme::TrBdf2,
+        nz: 701,
+        nt: 480,
+    })
+    .unwrap()
+    .price;
+    assert!((disc_call.delta - (up - dn) / (2.0 * bump)).abs() < 2e-4);
+    assert!(disc_call.gamma > 0.0);
+
+    // 3. Average-Strike (floating-strike) put-call parity + Seasoned Continuous + Early-Exercise ordering!
+    let fl_base = VecerAsianSpec {
+        spot: 100.0,
+        rate: 0.05,
+        div: 0.02,
+        sigma: 0.30,
+        expiry: 1.0,
+        is_call: true,
+        strike_type: AsianStrikeType::AverageStrike {
+            strike_gearing: 1.0,
+        },
+        averaging: AsianAveragingSchedule::Continuous {
+            start_time: -0.5,
+            end_time: 1.0,
+            current_average: 96.0,
+        },
+        exercise: FdExerciseStyle::European,
+        scheme: Fd1dScheme::TrBdf2,
+        nz: 501,
+        nt: 300,
+    };
+    let fl_call = price_vecer_asian(&fl_base).unwrap();
+    let fl_put = price_vecer_asian(&VecerAsianSpec {
+        is_call: false,
+        ..fl_base.clone()
+    })
+    .unwrap();
+    let expected_parity = 100.0 * (-0.02_f64).exp() - (-0.05_f64).exp() * fl_call.expected_average;
+    assert!(
+        ((fl_call.price - fl_put.price) - expected_parity).abs() < 1e-4,
+        "Floating-strike seasoned parity err: {}",
+        ((fl_call.price - fl_put.price) - expected_parity).abs()
+    );
+
+    // Early-exercise Average-Strike American >= Bermudan >= European:
+    let fl_berm = price_vecer_asian(&VecerAsianSpec {
+        is_call: false,
+        exercise: FdExerciseStyle::Bermudan(vec![0.25, 0.5, 0.75, 1.0]),
+        ..fl_base.clone()
+    })
+    .unwrap();
+    let fl_amer = price_vecer_asian(&VecerAsianSpec {
+        is_call: false,
+        exercise: FdExerciseStyle::American,
+        ..fl_base
+    })
+    .unwrap();
+    assert!(fl_amer.price >= fl_berm.price - 1e-10 && fl_berm.price > fl_put.price + 0.15);
+
+    // Early-exercise Fixed-Strike (AveragePrice) American >= Bermudan >= European:
+    let fix_put_base = VecerAsianSpec {
+        spot: 100.0,
+        rate: 0.08,
+        div: 0.01,
+        sigma: 0.25,
+        expiry: 1.0,
+        is_call: false,
+        strike_type: AsianStrikeType::AveragePrice { strike: 105.0 },
+        averaging: AsianAveragingSchedule::Discrete {
+            fixing_times: vec![0.25, 0.50, 0.75, 1.0],
+            running_accumulator: 108.0,
+            past_fixings: 1,
+        },
+        exercise: FdExerciseStyle::European,
+        scheme: Fd1dScheme::TrBdf2,
+        nz: 121,
+        nt: 120,
+    };
+    let fix_eur = price_vecer_asian(&fix_put_base).unwrap().price;
+    let fix_berm = price_vecer_asian(&VecerAsianSpec {
+        exercise: FdExerciseStyle::Bermudan(vec![0.50, 0.75, 1.0]),
+        ..fix_put_base.clone()
+    })
+    .unwrap()
+    .price;
+    let fix_amer = price_vecer_asian(&VecerAsianSpec {
+        exercise: FdExerciseStyle::American,
+        ..fix_put_base
+    })
+    .unwrap()
+    .price;
+    assert!(
+        fix_amer >= fix_berm - 1e-6 && fix_berm > fix_eur + 0.05,
+        "Fixed-strike early exercise ordering: amer={fix_amer}, berm={fix_berm}, eur={fix_eur}"
+    );
+
+    // 4. QuantLib cases4 high-dividend (q = 0.06 > r = 0.025) + t = 0 fixing vs ChoiAsianEngine (< 5e-5!):
+    let case4_t0 = price_vecer_asian(&VecerAsianSpec {
+        spot: 90.0,
+        rate: 0.025,
+        div: 0.06,
+        sigma: 0.13,
+        expiry: 330.0 / 360.0,
+        is_call: false,
+        strike_type: AsianStrikeType::AveragePrice { strike: 87.0 },
+        averaging: AsianAveragingSchedule::Discrete {
+            fixing_times: vec![0.0, 330.0 / 360.0],
+            running_accumulator: 0.0,
+            past_fixings: 0,
+        },
+        exercise: FdExerciseStyle::European,
+        scheme: Fd1dScheme::TrBdf2,
+        nz: 701,
+        nt: 360,
+    })
+    .unwrap();
+    assert!(
+        (case4_t0.price - 1.393_980_936_750).abs() < 5e-5,
+        "cases4 t=0 fixing Put: got {:.7}, Choi=1.3939809, err={:.2e}",
+        case4_t0.price,
+        (case4_t0.price - 1.393_980_936_750).abs()
+    );
+
+    let case4_12m = price_vecer_asian(&VecerAsianSpec {
+        spot: 90.0,
+        rate: 0.025,
+        div: 0.06,
+        sigma: 0.13,
+        expiry: 1.0,
+        is_call: false,
+        strike_type: AsianStrikeType::AveragePrice { strike: 87.0 },
+        averaging: AsianAveragingSchedule::Discrete {
+            fixing_times: (1..=12).map(|k| (k * 30) as f64 / 360.0).collect(),
+            running_accumulator: 0.0,
+            past_fixings: 0,
+        },
+        exercise: FdExerciseStyle::European,
+        scheme: Fd1dScheme::TrBdf2,
+        nz: 701,
+        nt: 480,
+    })
+    .unwrap();
+    assert!(
+        (case4_12m.price - 2.111_833_577_627).abs() < 5e-5,
+        "cases4 12m high-div Put: got {:.7}, Choi=2.1118336, err={:.2e}",
+        case4_12m.price,
+        (case4_12m.price - 2.111_833_577_627).abs()
+    );
+
+    // 5. Financial input validation guards across all new FD engines:
+    assert!(
+        price_fd_cev_vanilla(&FdCevVanillaSpec {
+            f0: 0.0,
+            ..FdCevVanillaSpec::default()
+        })
+        .is_err()
+    );
+    assert!(
+        price_fd_cir_vanilla(&FdCirVanillaSpec {
+            kappa_r: -1.0,
+            ..FdCirVanillaSpec::default()
+        })
+        .is_err()
+    );
+    assert!(
+        price_fd_sabr_vanilla(&FdSabrVanillaSpec {
+            beta: 1.2,
+            ..FdSabrVanillaSpec::default()
+        })
+        .is_err()
+    );
+    assert!(
+        price_fd_bates_vanilla(&FdBatesVanillaSpec {
+            spot: -5.0,
+            ..FdBatesVanillaSpec::default()
+        })
+        .is_err()
+    );
+    assert!(
+        price_fd_2d_black_scholes(&Fd2dBlackScholesSpec {
+            rho: 1.5,
+            ..Fd2dBlackScholesSpec::default()
+        })
+        .is_err()
+    );
+    assert!(
+        price_fd_black_scholes_shout(&FdShoutSpec {
+            spot: 10.0,
+            cash_dividends: vec![(0.1, 15.0)],
+            ..FdShoutSpec::default()
+        })
+        .is_err()
+    );
+    assert!(
+        price_vecer_asian(&VecerAsianSpec {
+            averaging: AsianAveragingSchedule::Discrete {
+                fixing_times: vec![0.5],
+                running_accumulator: 50.0,
+                past_fixings: 0,
+            },
+            ..VecerAsianSpec::default()
+        })
+        .is_err()
+    );
+}
