@@ -90,3 +90,12 @@ pub mod dated_asset_swap;
 pub use dated_asset_swap::*;
 
 mod callable_cells;
+
+pub mod dated_tenor_vol;
+pub use dated_tenor_vol::*;
+
+pub mod dated_optionlet_stripper2;
+pub use dated_optionlet_stripper2::*;
+
+pub mod dated_cms_market;
+pub use dated_cms_market::*;
