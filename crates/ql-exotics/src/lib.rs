@@ -34,3 +34,12 @@ pub mod dated_equity_decision;
 pub use dated_equity_decision::*;
 pub mod equity_decision_law;
 pub use equity_decision_law::*;
+
+pub mod qd_american;
+pub use qd_american::*;
+pub mod digital_american;
+pub use digital_american::*;
+pub mod analytic_barriers_ext;
+pub use analytic_barriers_ext::*;
+pub mod partial_lookback_margrabe;
+pub use partial_lookback_margrabe::*;
