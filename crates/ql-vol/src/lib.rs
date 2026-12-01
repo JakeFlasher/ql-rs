@@ -27,3 +27,15 @@ pub use optionlet_model::{OptionletError, OptionletModel};
 
 pub mod two_asset;
 pub use two_asset::*;
+
+pub mod kahale_smile;
+pub use kahale_smile::*;
+
+pub mod noarb_sabr;
+pub use noarb_sabr::*;
+
+pub mod abcd_vol;
+pub use abcd_vol::*;
+
+pub mod piecewise_variance_surface;
+pub use piecewise_variance_surface::*;
