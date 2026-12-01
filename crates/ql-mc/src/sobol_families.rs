@@ -1,14 +1,117 @@
-//! Alternative 32-bit Sobol direction numbers; independent of rank ordering.
+//! Alternative 32-bit Sobol direction numbers and primitive-polynomial orderings
+//! matching C++ QuantLib `SobolRsg::DirectionIntegers`.
+
 use crate::ql_burley::mt_words;
 use crate::{MAX_SOBOL_DIMENSION, QmcError, SobolGenerator};
 use sobol::params::JoeKuoD6;
 
+static PACKED_FAMILIES: &[u8] = include_bytes!("sobol_families.bin");
+
+// Alternative primitive-polynomial interior bitmasks for dimensions 2..=52
+// (k = 1..52 in QuantLib `sobolrsg.cpp`; k = 52 coincides with standard degree 8).
+const ALT_PPMT_51: [u32; 51] = [
+    0, 1, 1, 2, 1, 4, 2, 13, 7, 14, 11, 4, 1, 16, 13, 22, 19, 25, 1, 32, 4, 8, 7, 56, 14, 28, 19,
+    50, 21, 42, 31, 62, 37, 41, 55, 59, 14, 56, 21, 22, 38, 47, 49, 50, 52, 67, 70, 84, 97, 103,
+    115,
+];
+
+/// Direction-number family matching QuantLib `SobolRsg::DirectionIntegers`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SobolFamily {
+    /// Joe–Kuo D6 direction numbers (tabulated up to dimension 21,200).
     JoeKuoD6,
+    /// Unit free direction numerators (`1` in every free slot).
     Unit,
     /// Jäckel's 32 tabulated dimensions, then deterministic MT-generated odd numerators.
     Jaeckel,
+    /// Bratley–Fox / Sobol'–Levitan (40 tabulated dimensions, alternative primitive polynomials).
+    SobolLevitan,
+    /// Lemieux–Cieslak–Luttmer extension of Sobol'–Levitan (360 tabulated dimensions, alternative primitive polynomials).
+    SobolLevitanLemieux,
+    /// Joe–Kuo D5 two-dimensional projection direction numbers (2,000 tabulated dimensions).
+    JoeKuoD5,
+    /// Joe–Kuo D7 two-dimensional projection direction numbers (1,900 tabulated dimensions).
+    JoeKuoD7,
+    /// Kuo direction numbers (4,926 tabulated dimensions, alternative primitive polynomials).
+    Kuo,
+    /// Kuo2 direction numbers (3,947 tabulated dimensions, alternative primitive polynomials).
+    Kuo2,
+    /// Kuo3 direction numbers (4,587 tabulated dimensions, alternative primitive polynomials).
+    Kuo3,
+}
+
+impl SobolFamily {
+    /// Highest dimension initialized from tabulated direction integers before
+    /// falling back to MT19937-generated free odd numerators.
+    pub const fn max_tabulated_dimension(self) -> usize {
+        match self {
+            Self::Unit | Self::JoeKuoD6 => MAX_SOBOL_DIMENSION,
+            Self::Jaeckel => 32,
+            Self::SobolLevitan => 40,
+            Self::SobolLevitanLemieux => 360,
+            Self::JoeKuoD5 => 2_000,
+            Self::JoeKuoD7 => 1_900,
+            Self::Kuo => 4_926,
+            Self::Kuo2 => 3_947,
+            Self::Kuo3 => 4_587,
+        }
+    }
+
+    /// Whether QuantLib `SobolRsg` uses `AltPrimitivePolynomials` for dimensions `2..=52`.
+    pub const fn uses_alt_primitive_polynomials(self) -> bool {
+        matches!(
+            self,
+            Self::SobolLevitan | Self::SobolLevitanLemieux | Self::Kuo | Self::Kuo2 | Self::Kuo3
+        )
+    }
+
+    fn packed_stream(self) -> Option<(&'static [u8], usize)> {
+        match self {
+            Self::SobolLevitan => Some((&PACKED_FAMILIES[0..2_078], 39)),
+            Self::SobolLevitanLemieux => Some((&PACKED_FAMILIES[0..2_078], 359)),
+            Self::JoeKuoD5 => Some((&PACKED_FAMILIES[2_078..21_642], 1_999)),
+            Self::JoeKuoD7 => Some((&PACKED_FAMILIES[21_642..39_893], 1_899)),
+            Self::Kuo => Some((&PACKED_FAMILIES[39_893..100_221], 4_925)),
+            Self::Kuo2 => Some((&PACKED_FAMILIES[100_221..145_864], 3_946)),
+            Self::Kuo3 => Some((&PACKED_FAMILIES[145_864..201_107], 4_586)),
+            Self::Unit | Self::Jaeckel | Self::JoeKuoD6 => None,
+        }
+    }
+}
+
+struct BitReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    acc: u64,
+    nbits: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            acc: 0,
+            nbits: 0,
+        }
+    }
+
+    #[inline]
+    fn read_bits(&mut self, width: usize) -> u32 {
+        let w = width as u32;
+        if w == 0 {
+            return 0;
+        }
+        while self.nbits < w {
+            self.acc |= u64::from(self.bytes[self.pos]) << self.nbits;
+            self.pos += 1;
+            self.nbits += 8;
+        }
+        let val = (self.acc & ((1u64 << w) - 1)) as u32;
+        self.acc >>= w;
+        self.nbits -= w;
+        val
+    }
 }
 
 // Initial numerators for dimensions 2 through 32 (Jäckel, Monte Carlo Methods
@@ -48,9 +151,9 @@ const JAECKEL: [&[u32]; 31] = [
 ];
 
 impl SobolGenerator {
-    /// Choose the free direction numerators without changing the rank convention.
-    /// The seed is used only for Jaeckel dimensions >32; zero is rejected there
-    /// rather than selecting the reference library's nondeterministic seed.
+    /// Choose the direction-number family matching QuantLib `SobolRsg::DirectionIntegers`.
+    /// `seed` is used only for dimensions exceeding `family.max_tabulated_dimension()`;
+    /// zero is rejected there rather than selecting QuantLib's nondeterministic clock seed.
     pub fn try_with_family(
         dimension: usize,
         family: SobolFamily,
@@ -62,34 +165,55 @@ impl SobolGenerator {
         if !(1..=MAX_SOBOL_DIMENSION).contains(&dimension) {
             return Err(QmcError::InvalidDimension);
         }
-        if family == SobolFamily::Jaeckel && dimension > JAECKEL.len() + 1 && seed == 0 {
+        if dimension > family.max_tabulated_dimension() && seed == 0 {
             return Err(QmcError::InvalidSeed);
         }
 
-        // The three families use the same ordered primitive polynomials.
-        // Replace only their free numerators, then reuse the D6 recurrence.
         let mut params = match dimension {
             1..=100 => JoeKuoD6::minimal(),
             101..=1000 => JoeKuoD6::standard(),
             _ => JoeKuoD6::extended(),
         };
+        if family.uses_alt_primitive_polynomials() {
+            for (row, &alt_a) in params
+                .dim_params
+                .iter_mut()
+                .take(dimension - 1)
+                .zip(&ALT_PPMT_51)
+            {
+                row.a = alt_a;
+            }
+        }
+
+        let mut packed = family
+            .packed_stream()
+            .map(|(bytes, rows)| (BitReader::new(bytes), rows));
         let mut random = mt_words(seed);
         for (i, row) in params.dim_params.iter_mut().take(dimension - 1).enumerate() {
             match family {
                 SobolFamily::Unit => row.m.fill(1),
                 SobolFamily::Jaeckel if i < JAECKEL.len() => row.m.copy_from_slice(JAECKEL[i]),
-                SobolFamily::Jaeckel => {
-                    for (j, v) in row.m.iter_mut().enumerate() {
-                        // The top j+1 bits of the next midpoint uniform; rejecting
-                        // even integers preserves the stream for later dimensions.
-                        *v = random
-                            .by_ref()
-                            .map(|u| u >> (31 - j))
-                            .find(|n| n & 1 != 0)
-                            .unwrap();
+                SobolFamily::JoeKuoD6 => unreachable!(),
+                _ => {
+                    if let Some((reader, max_rows)) = &mut packed
+                        && i < *max_rows
+                    {
+                        row.m[0] = 1;
+                        for (j, slot) in row.m.iter_mut().enumerate().skip(1) {
+                            *slot = (reader.read_bits(j) << 1) | 1;
+                        }
+                    } else {
+                        for (j, v) in row.m.iter_mut().enumerate() {
+                            // The top j+1 bits of the next midpoint uniform; rejecting
+                            // even integers preserves the stream for later dimensions.
+                            *v = random
+                                .by_ref()
+                                .map(|u| u >> (31 - j))
+                                .find(|n| n & 1 != 0)
+                                .unwrap();
+                        }
                     }
                 }
-                SobolFamily::JoeKuoD6 => unreachable!(),
             }
         }
         let dir_nums = sobol::Sobol::<u32>::init_direction_vals(dimension, 32, &params)

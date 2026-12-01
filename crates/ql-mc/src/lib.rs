@@ -28,3 +28,9 @@ pub use sobol_families::SobolFamily;
 
 pub mod sobol_brownian;
 pub use sobol_brownian::*;
+
+pub mod rng_qmc_ext;
+pub use rng_qmc_ext::*;
+
+pub mod mc_multi_asset_stopping;
+pub use mc_multi_asset_stopping::*;
