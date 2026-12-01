@@ -99,3 +99,12 @@ pub use dated_optionlet_stripper2::*;
 
 pub mod dated_cms_market;
 pub use dated_cms_market::*;
+
+pub mod dated_gsr;
+pub use dated_gsr::*;
+
+pub mod dated_nonstandard_swaption;
+pub use dated_nonstandard_swaption::*;
+
+pub mod dated_structured_coupons;
+pub use dated_structured_coupons::*;
