@@ -80,6 +80,46 @@ pub enum Period {
     Frequency(i32, Frequency),
 }
 impl Period {
+    /// Compare civil lengths, not the dates reached after a calendar roll.
+    /// Months/years and days/weeks compare exactly within each family. Across
+    /// families return None when the possible day counts overlap.
+    pub fn compare_length(self, other: Self) -> Option<std::cmp::Ordering> {
+        use std::cmp::Ordering;
+        fn bounds(p: Period) -> Option<(bool, i64, i64, i64)> {
+            let months = |n: i64, lo: i64, hi: i64| (true, n, lo.min(hi), lo.max(hi));
+            let days = |n: i64| (false, n, n, n);
+            Some(match p {
+                Period::Days(n) | Period::Frequency(n, Frequency::Daily) => days(i64::from(n)),
+                Period::Weeks(n) | Period::Frequency(n, Frequency::Weekly) => {
+                    days(i64::from(n) * 7)
+                }
+                Period::Years(n) | Period::Frequency(n, Frequency::Annual) => {
+                    let n = i64::from(n);
+                    months(12 * n, 365 * n, 366 * n)
+                }
+                Period::Months(n) => {
+                    let n = i64::from(n);
+                    months(n, 28 * n, 31 * n)
+                }
+                Period::Frequency(_, Frequency::NoFrequency | Frequency::Once) => return None,
+                Period::Frequency(n, f) => {
+                    let n = i64::from(n) * i64::from(f.months());
+                    months(n, 28 * n, 31 * n)
+                }
+            })
+        }
+        let (a, x, al, au) = bounds(self)?;
+        let (b, y, bl, bu) = bounds(other)?;
+        if a == b || x == 0 || y == 0 {
+            Some(x.cmp(&y))
+        } else if au < bl {
+            Some(Ordering::Less)
+        } else if bu < al {
+            Some(Ordering::Greater)
+        } else {
+            None
+        }
+    }
     pub fn months(self) -> i32 {
         match self {
             Self::Months(x) => x,
@@ -220,7 +260,7 @@ fn days_from_civil(y: i32, m: i32, d: i32) -> i64 {
     // Evaluate all civil-to-epoch intermediates in i64 so extreme i32 years
     // cannot wrap before Date's representable serial-day range check runs.
     let y = y as i64 - if m <= 2 { 1 } else { 0 };
-    let era = (if y >= 0 { y } else { y - 399 }).div_euclid(400);
+    let era = y.div_euclid(400);
     let yoe = y - era * 400;
     let mp = m as i64 + if m > 2 { -3 } else { 9 };
     let doy = (153 * mp + 2).div_euclid(5) + d as i64 - 1;
@@ -229,7 +269,7 @@ fn days_from_civil(y: i32, m: i32, d: i32) -> i64 {
 }
 fn civil_from_days(z: i32) -> (i32, u8, u8) {
     let z = z as i64 + 719468;
-    let era = (if z >= 0 { z } else { z - 146096 }).div_euclid(146097);
+    let era = z.div_euclid(146097);
     let doe = z - era * 146097;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096).div_euclid(365);
     let y = yoe + era * 400;

@@ -1,3 +1,6 @@
+mod forward_bond_option;
+pub use forward_bond_option::*;
+
 use crate::short_rate::decay_integral_ratio;
 use ql_ad::Real;
 use ql_curves::YieldTermStructure;

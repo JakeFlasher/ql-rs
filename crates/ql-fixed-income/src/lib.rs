@@ -14,3 +14,15 @@ pub use mbs_and_cpi::*;
 pub use nss::*;
 pub mod mbs_cmo_path_oas;
 pub use mbs_cmo_path_oas::*;
+
+pub mod dated_cpi_bond;
+pub use dated_cpi_bond::*;
+
+pub mod linker_real_yield;
+pub use linker_real_yield::*;
+
+pub mod dated_convertible;
+pub use dated_convertible::*;
+
+pub mod dated_cat;
+pub use dated_cat::*;

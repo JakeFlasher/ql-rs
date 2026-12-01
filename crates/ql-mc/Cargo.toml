@@ -4,9 +4,11 @@ version.workspace = true
 edition.workspace = true
 repository.workspace = true
 description = "Structure of arrays Monte Carlo engines"
-keywords=["finance","monte-carlo"]
-categories=["finance","mathematics"]
+keywords = ["finance", "monte-carlo"]
+categories = ["finance", "mathematics"]
 [dependencies]
+sobol.workspace = true
+thiserror.workspace = true
 nalgebra.workspace = true
 ql-ad.workspace = true
 ql-math.workspace = true

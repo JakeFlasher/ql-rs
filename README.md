@@ -10,13 +10,23 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
 
 - **Core pricing and calibration:** chained composite B-spline / meeting-step /
   turn-window multi-curve and XCCY discounting (`Dual2` IFT Cross-Gamma),
-  SVI/eSSVI/SABR/ZABR and diamond-forest volatility surfaces with magic-strike swaps,
-  Heston/Bates/Double-Heston AES, optimal-contour and Junike-certified COS, 4-factor
-  PDV joint SPX/VIX, Riesz B-spline Lévy `PROJ`/`BPROJ`/`APROJ`/`CTMC-PROJ`, explicit
-  Cheyette / randomized Hull–White / affine RFR rates, heterogeneous factor-copula
-  bespoke CDOs and arbitrage-free `ETL` surfaces, Piecewise-Uniform CTMC Parisian and
-  path-signature optimal-stopping Monte Carlo, ADI PDEs, Likelihood-Ratio / Malliavin
-  discontinuous DML, and structured fixed income including `CocoCat` bonds.
+  box-constrained calibration (`minimize_lbfgsb` and `minimize_projected_lbfgs`),
+  seeded random-feature ridge surrogates, settlement-aware fixed, callable/OAS,
+  convertible, catastrophe, CPI-linked, and issuer-risky FRP bonds, dated asset swaps,
+  dated ISDA CDS spread/upfront calibration and Nth-to-default baskets, overnight fixing
+  histories, OIS, IBOR/RFR cap/floor strips, European/SABR-cube and HW1F-memory/G2++
+  Bermudan swaptions, CMS and CMS-spread coupons, ZCIIS/YoY/CPI options and term-premium
+  surfaces, SVI/eSSVI/SABR/ZABR and diamond-forest volatility surfaces with magic-strike
+  swaps, FX sticky-delta surfaces and Vanna–Volga single/double barriers and first-exit
+  cash, physical energy swaps, Heston/Bates/Double-Heston AES, optimal-contour and
+  Junike-certified COS, 4-factor PDV joint SPX/VIX, Riesz B-spline Lévy
+  `PROJ`/`BPROJ`/`APROJ`/`CTMC-PROJ`, explicit Cheyette / randomized Hull–White / affine
+  RFR rates, heterogeneous factor-copula bespoke CDOs and arbitrage-free `ETL` surfaces,
+  Piecewise-Uniform CTMC Parisian, dated compound/chooser/extendible equity decisions,
+  geometric average-strike Asians, Choi adaptive arithmetic basket/Asian quadrature,
+  path-signature optimal-stopping Monte Carlo, Sobol/Burley multifactor Brownian paths,
+  three-factor Heston–Hull–White ADI with fixed dividends and exercise, Likelihood-Ratio
+  / Malliavin discontinuous DML, and structured fixed income including `CocoCat` bonds.
 - **Chinese convertible and exchangeable bonds (`ccb`):** immutable SSE/SZSE contract and
   calendar resolution, Tsiveriotis–Fernandes / CRR trees, AFV PDE, LSMC, continuous-time
   jump/VWAP-reset/halt-queue/price-cage PIDE and panel IFT calibration, multi-venue

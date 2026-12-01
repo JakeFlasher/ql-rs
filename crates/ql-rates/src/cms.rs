@@ -97,7 +97,7 @@ impl<T: Real> LinearTsrCmsPricer<T> {
         let hi = (s + width).max_val(strike);
         let integral = self.integrate_otm_psi(s, tfix, lo, hi, &smile);
         let singular = (s - strike).max_val(T::zero()) * (aa * s + bb)
-            + (aa * strike + bb) * self.otm_psi(s, strike, tfix, vol);
+            + (aa * strike + bb) * self.otm_psi(s, strike, tfix, smile(strike));
         a * (singular + T::from_f64(2.) * aa * integral)
     }
     pub fn cms_floorlet_price<C: YieldTermStructure<T>>(
@@ -126,7 +126,7 @@ impl<T: Real> LinearTsrCmsPricer<T> {
         let hi = strike;
         let integral = self.integrate_otm_psi(s, tfix, lo, hi, &smile);
         let singular = (strike - s).max_val(T::zero()) * (aa * s + bb)
-            + (aa * strike + bb) * self.otm_psi(s, strike, tfix, vol);
+            + (aa * strike + bb) * self.otm_psi(s, strike, tfix, smile(strike));
         a * (singular - T::from_f64(2.) * aa * integral)
     }
     pub fn cms_swaplet_rate<C: YieldTermStructure<T>>(

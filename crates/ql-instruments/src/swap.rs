@@ -78,35 +78,62 @@ fn leg_from_schedule(
     l
 }
 
-fn build_forward_schedule(
+fn forward_schedule(
     effective_date: Date,
     termination_date: Date,
     tenor: Period,
     calendar: Arc<BitsetCalendar>,
     bdc: BusinessDayConvention,
-) -> ql_time::Schedule {
+) -> ScheduleBuilder {
     ScheduleBuilder::new(effective_date, termination_date, tenor, calendar)
         .convention(bdc)
         .rule(DateGenerationRule::Forward)
-        .build()
 }
 
 impl VanillaSwapSpec {
+    fn schedule(&self, tenor: Period) -> ScheduleBuilder {
+        forward_schedule(
+            self.effective_date,
+            self.termination_date,
+            tenor,
+            self.calendar.clone(),
+            self.bdc,
+        )
+    }
+    /// Resolve index-aware cashflows on the same schedules. Supply the contractual
+    /// fixed rate when pricing; historical fixings and both curve clocks are explicit.
+    pub fn try_resolve_dated(
+        &self,
+        index: Arc<ql_curves::RateIndex>,
+        coupon_convention: crate::IborCouponConvention,
+    ) -> Result<crate::DatedIborSwap, crate::DatedIborError> {
+        let payment = crate::SwapPayment {
+            calendar: &self.calendar,
+            convention: self.bdc,
+            lag_business_days: 0,
+        };
+        crate::DatedIborSwap::from_schedules(
+            &self.schedule(self.fixed_tenor).try_build()?,
+            &self.schedule(self.float_tenor).try_build()?,
+            crate::DatedIborSwapTerms {
+                side: self.swap_type,
+                notional: self.notional,
+                index,
+                fixed_tenor: self.fixed_tenor,
+                float_tenor: self.float_tenor,
+                fixed_clock: self.fixed_dc.clone(),
+                float_clock: self.float_dc.clone(),
+                fixed_payment: payment,
+                float_payment: payment,
+                coupon_convention,
+            },
+        )
+    }
+    /// Legacy projection-only valuation: precomputed times assume the pricing
+    /// curves share this reference date. Use `try_resolve_dated` for seasoned trades.
     pub fn resolve(self, reference_date: Date) -> ResolvedVanillaSwap {
-        let fs = build_forward_schedule(
-            self.effective_date,
-            self.termination_date,
-            self.fixed_tenor,
-            self.calendar.clone(),
-            self.bdc,
-        );
-        let fl = build_forward_schedule(
-            self.effective_date,
-            self.termination_date,
-            self.float_tenor,
-            self.calendar.clone(),
-            self.bdc,
-        );
+        let fs = self.schedule(self.fixed_tenor).build();
+        let fl = self.schedule(self.float_tenor).build();
         ResolvedVanillaSwap {
             fixed_leg: leg_from_schedule(
                 &fs,
@@ -126,8 +153,11 @@ impl ResolvedVanillaSwap {
         discount: &impl YieldTermStructure<T>,
         forward: &impl YieldTermStructure<T>,
     ) -> T {
-        let x = self.fixed_leg.npv_fixed_leg(discount);
-        let y = self.floating_leg.npv_floating_leg(discount, forward);
+        let cutoff = Some(discount.reference_date());
+        let x = self.fixed_leg.fixed_pv(discount, cutoff);
+        let y = self
+            .floating_leg
+            .floating_pv(discount, forward, cutoff, true);
         if matches!(self.swap_type, SwapType::Payer) {
             y - x
         } else {
@@ -135,26 +165,36 @@ impl ResolvedVanillaSwap {
         }
     }
     pub fn annuity<T: Real>(&self, discount: &impl YieldTermStructure<T>) -> T {
-        let mut x = T::zero();
-        for i in 0..self.fixed_leg.cashflow_len() {
-            x += T::from_f64(self.fixed_leg.notionals[i] * self.fixed_leg.year_fractions[i])
-                * discount.discount_factor(self.fixed_leg.payment_times[i]);
-        }
-        x
+        Self::leg_annuity(&self.fixed_leg, discount)
+    }
+    fn leg_annuity<T: Real>(leg: &ResolvedCouponLeg, discount: &impl YieldTermStructure<T>) -> T {
+        leg.entitled_rows(Some(discount.reference_date()))
+            .fold(T::zero(), |pv, i| {
+                pv + T::from_f64(leg.notionals[i] * leg.year_fractions[i])
+                    * discount.discount_factor(leg.payment_times[i])
+            })
     }
     pub fn fair_rate<T: Real>(
         &self,
         discount: &impl YieldTermStructure<T>,
         forward: &impl YieldTermStructure<T>,
     ) -> T {
-        self.floating_leg.npv_floating_leg(discount, forward) / self.annuity(discount)
+        self.floating_leg
+            .floating_pv(discount, forward, Some(discount.reference_date()), true)
+            / self.annuity(discount)
     }
+    /// Uniform floating spread replacing the existing coupon spreads; the fixed leg is held unchanged.
     pub fn fair_spread<T: Real>(
         &self,
         discount: &impl YieldTermStructure<T>,
         forward: &impl YieldTermStructure<T>,
     ) -> T {
-        self.fair_rate(discount, forward)
+        let cutoff = Some(discount.reference_date());
+        let fixed = self.fixed_leg.fixed_pv(discount, cutoff);
+        let unspread = self
+            .floating_leg
+            .floating_pv(discount, forward, cutoff, false);
+        (fixed - unspread) / Self::leg_annuity(&self.floating_leg, discount)
     }
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -223,20 +263,22 @@ pub struct ResolvedBasisSwap {
 }
 impl BasisSwapSpec {
     pub fn resolve(&self, reference_date: Date) -> ResolvedBasisSwap {
-        let s1 = build_forward_schedule(
+        let s1 = forward_schedule(
             self.effective_date,
             self.termination_date,
             self.tenor1,
             self.calendar.clone(),
             self.bdc,
-        );
-        let s2 = build_forward_schedule(
+        )
+        .build();
+        let s2 = forward_schedule(
             self.effective_date,
             self.termination_date,
             self.tenor2,
             self.calendar.clone(),
             self.bdc,
-        );
+        )
+        .build();
         ResolvedBasisSwap {
             leg1: leg_from_schedule(
                 &s1,
@@ -263,8 +305,9 @@ impl ResolvedBasisSwap {
         fwd1: &impl YieldTermStructure<T>,
         fwd2: &impl YieldTermStructure<T>,
     ) -> T {
-        let a = self.leg1.npv_floating_leg(discount, fwd1);
-        let b = self.leg2.npv_floating_leg(discount, fwd2);
+        let cutoff = Some(discount.reference_date());
+        let a = self.leg1.floating_pv(discount, fwd1, cutoff, true);
+        let b = self.leg2.floating_pv(discount, fwd2, cutoff, true);
         if matches!(self.swap_type, SwapType::Payer) {
             a - b
         } else {

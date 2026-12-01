@@ -14,3 +14,12 @@ pub use convexity_and_macro::*;
 
 pub mod irrbb_checked;
 pub use irrbb_checked::*;
+
+pub mod interest_rate;
+pub use interest_rate::*;
+
+pub mod rate_index;
+pub use rate_index::*;
+
+pub mod cashflow_discount;
+pub use cashflow_discount::*;

@@ -11,6 +11,7 @@ thiserror.workspace = true
 ql-ad.workspace = true
 ql-math.workspace = true
 ql-curves.workspace = true
+ql-instruments.workspace = true
 ql-time.workspace = true
 ql-vol.workspace = true
 ql-inflation.workspace = true

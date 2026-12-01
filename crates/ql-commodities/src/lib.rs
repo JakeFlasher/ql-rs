@@ -9,3 +9,6 @@ pub use swing_storage::*;
 
 pub mod levy_carma_primal_dual_sdp;
 pub use levy_carma_primal_dual_sdp::*;
+
+pub mod dated_energy;
+pub use dated_energy::*;

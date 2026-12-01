@@ -780,7 +780,11 @@ fn price_embedded_bond_tree<T: Real, C: YieldTermStructure<T>>(
 
     let mut mapped_cashflows = vec![T::zero(); steps + 1];
     for (payment_time, cashflow) in payment_times.iter().copied().zip(cashflows.iter().copied()) {
-        if payment_time <= 0.0 {
+        if cashflow == 0.0 || payment_time < 0.0 {
+            continue;
+        }
+        if payment_time == 0.0 {
+            mapped_cashflows[0] += T::from_f64(cashflow);
             continue;
         }
         let mapped = ((payment_time / dt).round() as isize).clamp(1, steps as isize) as usize;
@@ -1048,18 +1052,31 @@ impl ResolvedFixedRateBond {
     pub(super) fn freq(&self) -> f64 {
         self.frequency.periods_per_year() as f64
     }
+    // Preserve the public full schedule; price only payments after settlement.
+    fn entitled_payments(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.payment_times
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(i, t)| {
+                self.payment_dates
+                    .get(i)
+                    .map_or(t > 0.0, |&d| d > self.settlement_date)
+            })
+    }
+
     fn flows<T: Real>(&self, y: T) -> T {
         let freq = self.freq();
         let base = T::one() + y / freq;
         let c = T::from_f64(self.notional * self.coupon_rate / freq);
         let mut p = T::zero();
-        for (i, t) in self.payment_times.iter().enumerate() {
+        for (i, t) in self.entitled_payments() {
             let cf = if i + 1 == self.payment_times.len() {
                 c + T::from_f64(self.notional)
             } else {
                 c
             };
-            p += cf / base.powf(*t * freq);
+            p += cf / base.powf(t * freq);
         }
         p
     }
@@ -1094,6 +1111,9 @@ impl ResolvedFixedRateBond {
         self.dirty_price(y) - T::from_f64(self.accrued_interest(self.settlement_date))
     }
     pub fn yield_to_maturity<T: Real>(&self, dirty_price: T) -> T {
+        if !self.entitled_payments().any(|(_, t)| t > 0.0) {
+            return T::from_f64(f64::NAN);
+        }
         let p = dirty_price.val();
         let guess = self.coupon_rate.max(-0.99);
         let root = match newton_solve(
@@ -1168,19 +1188,17 @@ impl ResolvedFixedRateBond {
         &self,
         discount_curve: &impl YieldTermStructure<T>,
     ) -> T {
-        self.payment_times
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| **t > 0.0)
-            .fold(T::zero(), |acc, (i, t)| {
-                acc + T::from_f64(self.cashflow_at(i)) * discount_curve.discount_factor(*t)
-            })
+        self.entitled_payments().fold(T::zero(), |acc, (i, t)| {
+            acc + T::from_f64(self.cashflow_at(i)) * discount_curve.discount_factor(t)
+        })
     }
 
     fn tree_cashflows(&self) -> Vec<f64> {
-        (0..self.payment_times.len())
-            .map(|index| self.cashflow_at(index))
-            .collect()
+        let mut out = vec![0.0; self.payment_times.len()];
+        for (index, _) in self.entitled_payments() {
+            out[index] = self.cashflow_at(index);
+        }
+        out
     }
 
     fn tree_accrual_periods(&self) -> Vec<(f64, f64, f64)> {
@@ -1271,15 +1289,11 @@ impl ResolvedFixedRateBond {
         discount_curve: &impl YieldTermStructure<T>,
         z_spread: T,
     ) -> T {
-        self.payment_times
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| **t > 0.0)
-            .fold(T::zero(), |acc, (i, t)| {
-                acc + T::from_f64(self.cashflow_at(i))
-                    * discount_curve.discount_factor(*t)
-                    * (-z_spread * *t).exp()
-            })
+        self.entitled_payments().fold(T::zero(), |acc, (i, t)| {
+            acc + T::from_f64(self.cashflow_at(i))
+                * discount_curve.discount_factor(t)
+                * (-z_spread * t).exp()
+        })
     }
 
     pub fn z_spread<T: Real>(
@@ -1287,6 +1301,9 @@ impl ResolvedFixedRateBond {
         discount_curve: &impl YieldTermStructure<T>,
         target_dirty_price: T,
     ) -> T {
+        if !self.entitled_payments().any(|(_, t)| t > 0.) {
+            return T::from_f64(f64::NAN);
+        }
         let target = target_dirty_price.val();
         let scalar = |z: f64| {
             self.dirty_price_with_z_spread(discount_curve, T::from_f64(z))
@@ -1308,17 +1325,12 @@ impl ResolvedFixedRateBond {
                 let p = self
                     .dirty_price_with_z_spread(discount_curve, T::from_f64(x))
                     .val();
-                let dp = self
-                    .payment_times
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| **t > 0.0)
-                    .fold(0.0, |acc, (i, t)| {
-                        acc - self.cashflow_at(i)
-                            * discount_curve.discount_factor(*t).val()
-                            * *t
-                            * (-x * *t).exp()
-                    });
+                let dp = self.entitled_payments().fold(0.0, |acc, (i, t)| {
+                    acc - self.cashflow_at(i)
+                        * discount_curve.discount_factor(t).val()
+                        * t
+                        * (-x * t).exp()
+                });
                 if dp.abs() < 1e-14 {
                     break;
                 }
@@ -1330,29 +1342,19 @@ impl ResolvedFixedRateBond {
             }
             x
         });
-        let fx = self
-            .payment_times
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| **t > 0.0)
-            .fold(T::zero(), |acc, (i, t)| {
-                acc - T::from_f64(self.cashflow_at(i))
-                    * discount_curve.discount_factor(*t)
-                    * *t
-                    * (T::from_f64(-root * *t)).exp()
-            });
-        let fxx = self
-            .payment_times
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| **t > 0.0)
-            .fold(0.0, |acc, (i, t)| {
-                acc + self.cashflow_at(i)
-                    * discount_curve.discount_factor(*t).val()
-                    * *t
-                    * *t
-                    * (-root * *t).exp()
-            });
+        let fx = self.entitled_payments().fold(T::zero(), |acc, (i, t)| {
+            acc - T::from_f64(self.cashflow_at(i))
+                * discount_curve.discount_factor(t)
+                * t
+                * (T::from_f64(-root * t)).exp()
+        });
+        let fxx = self.entitled_payments().fold(0.0, |acc, (i, t)| {
+            acc + self.cashflow_at(i)
+                * discount_curve.discount_factor(t).val()
+                * t
+                * t
+                * (-root * t).exp()
+        });
         ift_lift_1d(
             root,
             |x: T| self.dirty_price_with_z_spread(discount_curve, x) - target_dirty_price,
@@ -1366,18 +1368,15 @@ impl ResolvedFixedRateBond {
         let freq = self.freq();
         let base = T::one() + y / freq;
         let c = self.notional * self.coupon_rate / freq;
-        self.payment_times
-            .iter()
-            .enumerate()
-            .fold(T::zero(), |acc, (i, t)| {
-                let coupon = c * (1.0 - coupon_tax);
-                let mut cf = coupon;
-                if i + 1 == self.payment_times.len() {
-                    let redemption_gain = 0.0_f64;
-                    cf += self.notional + redemption_gain * (1.0 - redemption_tax);
-                }
-                acc + T::from_f64(cf) / base.powf(*t * freq)
-            })
+        self.entitled_payments().fold(T::zero(), |acc, (i, t)| {
+            let coupon = c * (1.0 - coupon_tax);
+            let mut cf = coupon;
+            if i + 1 == self.payment_times.len() {
+                let redemption_gain = 0.0_f64;
+                cf += self.notional + redemption_gain * (1.0 - redemption_tax);
+            }
+            acc + T::from_f64(cf) / base.powf(t * freq)
+        })
     }
 
     pub fn post_tax_yield_to_maturity<T: Real>(
@@ -1385,6 +1384,9 @@ impl ResolvedFixedRateBond {
         target_dirty_price: T,
         tax_regime: BondTaxRegime,
     ) -> T {
+        if !self.entitled_payments().any(|(_, t)| t > 0.0) {
+            return T::from_f64(f64::NAN);
+        }
         let target = target_dirty_price.val();
         let guess = self.coupon_rate.max(-0.99);
         let root = newton_solve(
@@ -1424,7 +1426,7 @@ impl ResolvedFixedRateBond {
         let freq = self.freq();
         let base = 1.0 + base_yield / freq;
         let mut out = vec![0.0; key_tenors.len()];
-        for (i, t) in self.payment_times.iter().copied().enumerate() {
+        for (i, t) in self.entitled_payments() {
             if t <= 0.0 {
                 continue;
             }

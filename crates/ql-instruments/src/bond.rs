@@ -2,13 +2,19 @@
 
 pub mod convertible_indentures;
 pub mod core_bonds;
+mod fixed_bond_helper;
+pub use fixed_bond_helper::FixedBondCurveHelper;
+mod fixed_schedule;
+pub use fixed_schedule::FixedBondPayments;
 pub mod credit_affine_models;
+pub mod dated_fixed;
 pub mod spreads_repo_futures;
 pub mod structural_literature;
 
 pub use convertible_indentures::*;
 pub use core_bonds::*;
 pub use credit_affine_models::*;
+pub use dated_fixed::*;
 pub use spreads_repo_futures::*;
 pub use structural_literature::*;
 

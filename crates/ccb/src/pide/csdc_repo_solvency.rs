@@ -39,7 +39,11 @@ pub fn csdc_pledge_eligible(s: CsdcPledgeEligibility) -> bool {
     if s.private_eb {
         return false;
     }
-    let cutoff = if s.issue_date_day > 1_000_000 { 20_170_407 } else { 17_0407 };
+    let cutoff = if s.issue_date_day > 1_000_000 {
+        20_170_407
+    } else {
+        17_0407
+    };
     let old = s.issue_date_day < cutoff;
     let issue = if old {
         s.issue_rating >= CreditRating::AA

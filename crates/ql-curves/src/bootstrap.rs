@@ -327,6 +327,9 @@ impl CalibratedCurveSystem {
         fwd_helpers: &[IrsSwapInstrument],
     ) -> Result<Self, BootstrapError> {
         let ois = bootstrap_piecewise_curve_helpers(reference_date, ois_helpers)?;
+        if fwd_helpers.is_empty() {
+            return Err(BootstrapError::InvalidInput);
+        }
         let times: Vec<f64> = fwd_helpers
             .iter()
             .map(|h| {
@@ -334,16 +337,22 @@ impl CalibratedCurveSystem {
                     .year_fraction(reference_date, h.end, None, None)
             })
             .collect();
+        if times.iter().any(|t| !t.is_finite() || *t <= 0.0)
+            || times.windows(2).any(|w| w[1] <= w[0])
+            || fwd_helpers.iter().any(|h| !h.fixed_rate.is_finite())
+        {
+            return Err(BootstrapError::InvalidInput);
+        }
         let mut trial_curve =
-            DiscountCurve::new(reference_date, times, vec![1.0; fwd_helpers.len()]);
+            DiscountCurve::try_new(reference_date, times, vec![1.0; fwd_helpers.len()])
+                .map_err(|_| BootstrapError::InvalidInput)?;
         for k in 0..fwd_helpers.len() {
             let h = &fwd_helpers[k];
             let mut f = |d: f64| {
                 trial_curve.discounts[k] = d;
                 h.residual_with_discount(&trial_curve, &ois).val()
             };
-            trial_curve.discounts[k] = ql_math::brent_solve(&mut f, 1e-6, 2.0, 1e-14, 200)
-                .map_err(|e| BootstrapError::Solver(e.to_string()))?;
+            trial_curve.discounts[k] = pillar_root(&mut f, h.fixed_rate)?;
         }
         let fwd = trial_curve;
         let mut params = ois.discounts.clone();
@@ -563,30 +572,38 @@ pub trait SingleCurveHelper: Send + Sync + Any {
     fn quote_value(&self) -> f64;
     fn residual_curve(&self, curve: &DiscountCurve<f64>) -> f64;
     fn residual_curve_dual(&self, curve: &DiscountCurve<Dual<1>>) -> Dual<1> {
-        let values = curve.discounts.iter().map(|x| x.val).collect::<Vec<_>>();
-        let base = DiscountCurve::new(curve.reference_date, curve.times.clone(), values.clone());
-        let value = self.residual_curve(&base);
-        let Some(j) = curve.discounts.iter().position(|x| x.d[0].abs() > 0.5) else {
-            return Dual::from_value(value);
+        let Ok(mut primal) = DiscountCurve::try_new(
+            curve.reference_date,
+            curve.times.clone(),
+            curve.discounts.iter().map(|x| x.val).collect(),
+        ) else {
+            return Dual {
+                val: f64::NAN,
+                d: [f64::NAN],
+            };
         };
-        let h = 1e-6;
-        let mut plus = values.clone();
-        let mut minus = values;
-        plus[j] += h;
-        minus[j] -= h;
-        let rp = self.residual_curve(&DiscountCurve::new(
-            curve.reference_date,
-            curve.times.clone(),
-            plus,
-        ));
-        let rm = self.residual_curve(&DiscountCurve::new(
-            curve.reference_date,
-            curve.times.clone(),
-            minus,
-        ));
+        let value = self.residual_curve(&primal);
+        let mut tangent = 0.0;
+        for (i, node) in curve
+            .discounts
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.d[0] != 0.0)
+        {
+            // Relative two-sided perturbations stay in the positive-DF domain.
+            let x = node.val;
+            let lo = (x * (1.0 - 1e-6)).min(x.next_down()).max(f64::from_bits(1));
+            let hi = (x * (1.0 + 1e-6)).max(x.next_up()).min(f64::MAX);
+            primal.discounts[i] = lo;
+            let minus = self.residual_curve(&primal);
+            primal.discounts[i] = hi;
+            let plus = self.residual_curve(&primal);
+            primal.discounts[i] = x;
+            tangent += node.d[0] * ((plus - minus) / (hi - lo));
+        }
         Dual {
             val: value,
-            d: [(rp - rm) / (2.0 * h)],
+            d: [tangent],
         }
     }
 }
@@ -661,6 +678,125 @@ impl SingleCurveHelper for BasisSwapInstrument {
         self.residual(c)
     }
 }
+// Locate a sign-changing crossing on the positive-DF domain. An exactly zero
+// residual is not sufficient when the helper is independent of this pillar.
+fn pillar_root(mut f: impl FnMut(f64) -> f64, quote: f64) -> Result<f64, BootstrapError> {
+    let failure = || BootstrapError::Solver("no identifiable positive discount factor".into());
+    let min = f64::from_bits(1).ln();
+    let max = f64::MAX.ln();
+    let df = |x: f64| if x >= max { f64::MAX } else { x.exp() };
+    let limits = [min, max];
+    let mut edges = [1e-6_f64.ln(), 2_f64.ln()];
+    let seeds = [0., edges[0], edges[1]];
+    let anchor = seeds
+        .into_iter()
+        .find(|&x| f(df(x)).is_finite())
+        .ok_or_else(failure)?;
+    let mut valid = [anchor; 2];
+    let mut done = [false; 2];
+    let mut signs = [None, None];
+    let mut exact = None;
+    let mut observe = |x: f64, signs: &mut [Option<f64>; 2], exact: &mut Option<f64>| {
+        let y = f(df(x));
+        if y == 0. {
+            if exact.is_some_and(|prev| df(prev) != df(x)) {
+                return Err(failure());
+            }
+            *exact = Some(x);
+        } else if y.is_finite() {
+            signs[usize::from(y > 0.)] = Some(x);
+        }
+        Ok(y.is_finite())
+    };
+    observe(anchor, &mut signs, &mut exact)?;
+    while signs.contains(&None) {
+        if done == [true, true] {
+            // A root at the smallest/largest positive machine number can
+            // only be witnessed on one side.
+            if let Some(x) = exact.filter(|&x| x == min || x == max) {
+                let root = df(x);
+                let neighbor = if x == min {
+                    root.next_up()
+                } else {
+                    root.next_down()
+                };
+                let other = f(neighbor);
+                if other.is_finite() && other != 0.0 {
+                    return Ok(root);
+                }
+            }
+            return Err(failure());
+        }
+        for i in 0..2 {
+            if done[i] {
+                continue;
+            }
+            let x = edges[i];
+            if observe(x, &mut signs, &mut exact)? {
+                valid[i] = x;
+                done[i] = x == limits[i];
+            } else {
+                // An overflow at the trial endpoint does not exclude a root
+                // between it and the last finite valuation.
+                let mut bad = x;
+                for _ in 0..56 {
+                    if !signs.contains(&None) {
+                        break;
+                    }
+                    let mid = 0.5 * (valid[i] + bad);
+                    if mid == valid[i] || mid == bad {
+                        break;
+                    }
+                    if observe(mid, &mut signs, &mut exact)? {
+                        valid[i] = mid;
+                    } else {
+                        bad = mid;
+                    }
+                }
+                done[i] = true;
+            }
+            edges[i] = (2. * x).clamp(min, max);
+        }
+    }
+    let (a, b) = (signs[0].unwrap(), signs[1].unwrap());
+    let root_log = if let Some(x) = exact.filter(|&x| a.min(b) <= x && x <= a.max(b)) {
+        x
+    } else {
+        ql_math::brent_solve(|x| f(df(x)), a.min(b), a.max(b), 2e-15, 256)
+            .map_err(|e| BootstrapError::Solver(e.to_string()))?
+    };
+    let root = df(root_log);
+    let residual = f(root);
+    // Reprice in quote units; a jump across zero is not a calibrated node.
+    // Scale by the local slope in log DF as well: a quote can itself be zero.
+    let h = 1e-5;
+    let yl = f(df((root_log - h).max(min)));
+    let yr = f(df((root_log + h).min(max)));
+    let scale = [yl, yr, quote, residual]
+        .into_iter()
+        .filter(|v| v.is_finite())
+        .map(f64::abs)
+        .fold(0., f64::max);
+    if !residual.is_finite() || scale == 0. || (yl == residual && yr == residual) {
+        return Err(failure());
+    }
+    let normalized = residual / scale;
+    let slope = [yl, yr]
+        .into_iter()
+        .filter(|x| x.is_finite())
+        .map(|x| (x / scale - normalized).abs() / h)
+        .fold(0., f64::max);
+    let tol = 32. * f64::EPSILON * (1. + root_log.abs()) * (quote.abs() / scale).max(slope);
+    if normalized.abs() > tol {
+        return Err(failure());
+    }
+    Ok(root)
+}
+
+/// Bootstrap ordered positive discount nodes. Each helper must depend only on
+/// its own and prior pillars and have an identifiable crossing in a contiguous
+/// finite valuation range reachable from the trial discounts (1, 1e-6, or 2).
+/// A sign change for an arbitrary nonlinear helper does not prove global uniqueness.
 pub fn bootstrap_piecewise_curve_helpers(
     reference_date: Date,
     helpers: &[&dyn SingleCurveHelper],
@@ -685,8 +821,7 @@ pub fn bootstrap_piecewise_curve_helpers(
             trial_curve.discounts[k] = d;
             h.residual_curve(&trial_curve)
         };
-        trial_curve.discounts[k] = ql_math::brent_solve(&mut f, 1e-6, 2.0, 1e-14, 200)
-            .map_err(|e| BootstrapError::Solver(e.to_string()))?;
+        trial_curve.discounts[k] = pillar_root(&mut f, h.quote_value())?;
     }
     Ok(trial_curve)
 }

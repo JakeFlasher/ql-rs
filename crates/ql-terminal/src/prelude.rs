@@ -52,6 +52,8 @@ pub use ql_mc::*;
 #[doc(no_inline)]
 pub use ql_models::macro_asset_pricing::BroadieGlassermanKouDiscreteBarrierSpec;
 #[doc(no_inline)]
+pub use ql_models::qrh_lifted_riccati::*;
+#[doc(no_inline)]
 pub use ql_models::{
     bergomi::*,
     calibration::*,
@@ -73,8 +75,6 @@ pub use ql_models::{
     slv::*,
     vix::*,
 };
-#[doc(no_inline)]
-pub use ql_models::qrh_lifted_riccati::*;
 #[doc(no_inline)]
 pub use ql_pde::*;
 #[doc(no_inline)]

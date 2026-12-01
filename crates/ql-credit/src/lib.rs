@@ -299,21 +299,27 @@ impl<T: Real> SurvivalProbabilityCurve<T> {
         pillar_times: Vec<f64>,
         hazard_rates: Vec<T>,
     ) -> Result<Self, CreditError> {
-        if pillar_times.is_empty()
-            || pillar_times.len() != hazard_rates.len()
-            || !pillar_times.iter().all(|t| t.is_finite() && *t > 0.0)
-            || !pillar_times.windows(2).all(|w| w[1] > w[0])
-            || hazard_rates
+        let c = Self {
+            reference_date,
+            pillar_times,
+            hazard_rates,
+        };
+        c.validate_nodes()?;
+        Ok(c)
+    }
+    pub(crate) fn validate_nodes(&self) -> Result<(), CreditError> {
+        if self.pillar_times.is_empty()
+            || self.pillar_times.len() != self.hazard_rates.len()
+            || !self.pillar_times.iter().all(|t| t.is_finite() && *t > 0.0)
+            || !self.pillar_times.windows(2).all(|w| w[1] > w[0])
+            || self
+                .hazard_rates
                 .iter()
                 .any(|h| !h.all_lanes_finite() || h.val() < 0.0)
         {
             return Err(CreditError::InvalidInput);
         }
-        Ok(Self {
-            reference_date,
-            pillar_times,
-            hazard_rates,
-        })
+        Ok(())
     }
     pub fn hazard_rate(&self, t: f64) -> T {
         if t.is_nan() {
@@ -363,6 +369,20 @@ impl<T: Real> SurvivalProbabilityCurve<T> {
         if lo == hi {
             return T::zero();
         }
+        let p = self.survival_probability(lo) * self.conditional_default_probability(lo, hi);
+        if t1 > t2 { -p } else { p }
+    }
+
+    /// Conditional probability of default in (from,to], given survival at from
+    /// on this curve's clock. Integrates only the incremental hazard, including
+    /// when survival to the earlier date underflows.
+    pub fn conditional_default_probability(&self, lo: f64, hi: f64) -> T {
+        if lo < 0. || hi < lo || lo.is_nan() || hi.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
+        if hi == lo {
+            return T::zero();
+        }
         let n = self.pillar_times.len().min(self.hazard_rates.len());
         let mut increment = T::zero();
         let mut left = lo;
@@ -379,8 +399,7 @@ impl<T: Real> SurvivalProbabilityCurve<T> {
         if left < hi && n > 0 {
             increment += self.hazard_rates[n - 1] * (hi - left);
         }
-        let p = self.survival_probability(lo) * (-(-increment).exp_m1());
-        if t1 > t2 { -p } else { p }
+        -(-increment).exp_m1()
     }
     pub fn to_ad<S: Real>(&self, nodes: &[S]) -> SurvivalProbabilityCurve<S> {
         SurvivalProbabilityCurve::new(
@@ -442,7 +461,12 @@ fn interval_terms_from_values<T: Real>(
     coupon_start: f64,
 ) -> (T, T) {
     let [p0, p1, q0, q1, hh] = values;
-    let fh = (p0 / p1).ln();
+    // A finite subnormal discount need not have a representable reciprocal.
+    let fh = if (p0.val() - p1.val()).abs() <= 0.5 * p1.val() {
+        ((p0 - p1) / p1).ln_1p()
+    } else {
+        p0.ln() - p1.ln()
+    };
     let x = fh + hh;
     let du = b - a;
     let tau0 = a - coupon_start;
@@ -1940,3 +1964,13 @@ pub fn compute_lando_israel_generator_logarithm_and_migration<T: Real>(
 
 pub mod structural_and_migration;
 pub use structural_and_migration::*;
+
+pub mod dated_isda;
+pub use dated_isda::*;
+pub mod dated_risky_bond;
+pub use dated_risky_bond::*;
+pub mod dated_cds_option;
+pub use dated_cds_option::*;
+
+pub mod dated_nth_default;
+pub use dated_nth_default::*;

@@ -8,6 +8,47 @@ use thiserror::Error;
 pub mod spline_seasonality_lpi;
 pub use spline_seasonality_lpi::*;
 
+pub mod dated_index;
+pub use dated_index::*;
+
+pub mod dated_zciis;
+pub use dated_zciis::*;
+
+pub mod dated_yoy_index;
+pub use dated_yoy_index::*;
+pub mod monthly_zero_curve;
+pub use dated_zciis::ZciisSide as InflationSwapSide;
+pub use monthly_zero_curve::*;
+
+pub mod dated_yoy_swap;
+pub use dated_yoy_swap::*;
+
+pub mod monthly_yoy_curve;
+pub use monthly_yoy_curve::*;
+
+pub mod cpi_premium_surface;
+pub use cpi_premium_surface::*;
+
+pub mod dated_cpi_option;
+pub use dated_cpi_option::*;
+
+// A zero pricing residual is not evidence that every market quote identifies
+// a node. Roundoff can leave a nonzero LU pivot in a rank-deficient system.
+fn quote_lu(
+    j: nalgebra::DMatrix<f64>,
+) -> Option<nalgebra::linalg::FullPivLU<f64, nalgebra::Dyn, nalgebra::Dyn>> {
+    if !j.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let tol = f64::EPSILON * (j.nrows() as f64) * j.amax();
+    let lu = j.full_piv_lu();
+    lu.u()
+        .diagonal()
+        .iter()
+        .all(|p| p.abs() > tol)
+        .then_some(lu)
+}
+
 #[derive(Clone, Debug)]
 pub struct CochraneFiscalTheoryPriceLevelSpec<T: Real = f64> {
     pub debt_maturities_years: Vec<T>,

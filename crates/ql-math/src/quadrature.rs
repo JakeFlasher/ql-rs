@@ -3,19 +3,19 @@ use std::sync::LazyLock;
 /// A Legendre rule either borrows an immutable cached array or owns a rule for
 /// an uncommon order.  The cached orders are the ones used by the hot CMS/G2
 /// paths, so those calls perform no root finding and no heap allocation.
-pub(crate) enum GaussLegendreRule {
+pub enum GaussLegendreRule {
     Cached(&'static [f64], &'static [f64]),
     Owned(Vec<f64>, Vec<f64>),
 }
 
 impl GaussLegendreRule {
-    pub(crate) fn nodes(&self) -> &[f64] {
+    pub fn nodes(&self) -> &[f64] {
         match self {
             Self::Cached(x, _) => x,
             Self::Owned(x, _) => x,
         }
     }
-    pub(crate) fn weights(&self) -> &[f64] {
+    pub fn weights(&self) -> &[f64] {
         match self {
             Self::Cached(_, w) => w,
             Self::Owned(_, w) => w,
@@ -68,14 +68,13 @@ fn cached_rule<const N: usize>() -> ([f64; N], [f64; N]) {
     (xa, wa)
 }
 
-pub(crate) static GAUSS_LEGENDRE_16: LazyLock<([f64; 16], [f64; 16])> =
-    LazyLock::new(cached_rule::<16>);
-pub(crate) static GAUSS_LEGENDRE_24: LazyLock<([f64; 24], [f64; 24])> =
-    LazyLock::new(cached_rule::<24>);
-pub(crate) static GAUSS_LEGENDRE_32: LazyLock<([f64; 32], [f64; 32])> =
-    LazyLock::new(cached_rule::<32>);
+static GAUSS_LEGENDRE_16: LazyLock<([f64; 16], [f64; 16])> = LazyLock::new(cached_rule::<16>);
+static GAUSS_LEGENDRE_24: LazyLock<([f64; 24], [f64; 24])> = LazyLock::new(cached_rule::<24>);
+static GAUSS_LEGENDRE_32: LazyLock<([f64; 32], [f64; 32])> = LazyLock::new(cached_rule::<32>);
 
-pub(crate) fn gauss_legendre(n: usize) -> GaussLegendreRule {
+/// Nodes and weights for integrating polynomials of degree at most 2n−1 on
+/// [-1,1] (up to floating-point error). A zero order yields an empty rule.
+pub fn gauss_legendre(n: usize) -> GaussLegendreRule {
     match n {
         16 => {
             let (x, w) = &*GAUSS_LEGENDRE_16;

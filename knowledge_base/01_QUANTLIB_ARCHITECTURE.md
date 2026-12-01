@@ -1,6 +1,6 @@
 # C++ QuantLib architecture: contracts and trade-offs
 
-Design comparisons with [QuantLib at bf35b19a](https://github.com/lballabio/QuantLib/tree/bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b).
+Design comparisons with [QuantLib at 2bcbddf3](https://github.com/lballabio/QuantLib/tree/2bcbddf312d9f783f26e7cad76c14dcd6f06f6e8).
 
 ## Domain structure worth retaining
 
@@ -17,14 +17,14 @@ meshers, operators, boundary/step conditions and splitting schemes.
 
 ## State and dispatch
 
-- [Observable/LazyObject](https://github.com/lballabio/QuantLib/tree/bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b/ql/patterns)
+- [Observable/LazyObject](https://github.com/lballabio/QuantLib/tree/2bcbddf312d9f783f26e7cad76c14dcd6f06f6e8/ql/patterns)
   supports lazy recalculation and notifications. Updates can invalidate a graph
   of dependent objects; cost depends on graph shape and observer configuration.
-- [Instrument and engine interfaces](https://github.com/lballabio/QuantLib/blob/bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b/ql/instrument.hpp)
+- [Instrument and engine interfaces](https://github.com/lballabio/QuantLib/blob/2bcbddf312d9f783f26e7cad76c14dcd6f06f6e8/ql/instrument.hpp)
   include cached results and runtime argument/result checks. A const valuation
   interface need not imply absence of internal mutation. Sharing mutable
   engines across threads requires attention to ownership and build settings.
-- [Settings](https://github.com/lballabio/QuantLib/blob/bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b/ql/settings.hpp)
+- [Settings](https://github.com/lballabio/QuantLib/blob/2bcbddf312d9f783f26e7cad76c14dcd6f06f6e8/ql/settings.hpp)
   and fixing repositories provide ambient context. Explicit valuation dates
   and market snapshots make scenario and exposure calculations easier to isolate.
 - The central `Real` alias and virtual interfaces differ from per-kernel scalar

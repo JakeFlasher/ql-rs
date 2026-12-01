@@ -401,3 +401,10 @@ pub fn price_turnbull_wakeman_arithmetic_asian<T: Real>(
     }
     scale * black76_price(m1, k_eff, vol_eff, expiry, df, option_type.is_call())
 }
+
+mod average_strike;
+pub use average_strike::*;
+
+mod arithmetic_choi;
+pub use arithmetic_choi::try_price_choi_arithmetic_asian;
+pub use average_strike::GeometricAsianFixing as AsianFixing;

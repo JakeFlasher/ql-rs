@@ -32,7 +32,7 @@ These references connect mathematical topics to workspace modules. “Informs”
 
 ## PDE, Monte Carlo, COS, and RQMC
 
-1. [Haentjens & in ’t Hout, *ADI finite difference schemes for the Heston–Hull–White PDE* (2011 preprint; 2012 publication)](https://arxiv.org/abs/1111.4087) — ADI scheme design and parameter-dependent stability/accuracy, relevant to ql-pde.
+1. [Haentjens & in ’t Hout, *ADI finite difference schemes for the Heston–Hull–White PDE* (2011 preprint; 2012 publication)](https://arxiv.org/abs/1111.4087) — The `ql-pde::hhw_fd` backward solver uses the three-direction Hundsdorfer–Verwer scheme on a log-spot, variance and centered-rate mesh. Its American method projects onto the payoff; it is not the multiplier-based scheme in [Haentjens & in ’t Hout (2013)](https://arxiv.org/abs/1309.0110).
 
 2. **Duering et al 2015 High Order ADI Stochastic Vol** — High-order compact mixed-derivative discretization informs ql-pde non-uniform stencils and cross terms.
 
@@ -62,7 +62,7 @@ These references connect mathematical topics to workspace modules. “Informs”
 
 6. **Bossens Rayee Skantzos Deelstra 2010 Vanna Volga FX Derivatives** — Sticky-delta 25D RR/BF inversion and Vanna–Volga correction inform ql-fx.
 
-7. [ISDA CDS Standard Model documentation](https://cdsmodel.com/documentation.html) — Reference conventions for protection, premium, accrual-on-default and calibration in ql-credit. This is not a claim of complete ISDA implementation/version conformance.
+7. [ISDA CDS Standard Model documentation](https://cdsmodel.com/documentation.html) — Reference conventions for protection, premium, accrual-on-default and calibration in ql-credit; see also [White, *Pricing and Risk Management of Credit Default Swaps*](https://quant.opengamma.io/Pricing-and-Risk-Management-of-Credit-Default-Swaps-OpenGamma.pdf) for piecewise exponential integrals and quote-space risk. This is not a claim of complete ISDA implementation/version conformance.
 
 8. **Gairat Gorovoy Shcherbakov 2025 Explicit Local Vol Cheyette Models** — Explicit 1F/2F Cheyette local variance equations and Breeden–Litzenberger short-rate density calibration inform `ql-rates::cheyette` and `ql-rates::cheyette_smile_and_rfr` (`explicit_cheyette_1f_local_variance_exact`, `explicit_cheyette_2f_local_variance`, `calibrate_cheyette_short_rate_density`).
 
@@ -82,7 +82,7 @@ These references connect mathematical topics to workspace modules. “Informs”
 
 16. **Li Deng Zhou 2008 Multi Asset Spread Option Pricing** — Second-order exercise-boundary approximation and Extended Kirk formula for 2-asset and multi-asset spread and basket options inform `ql-exotics::basket_rainbow::DengLiZhouSpreadBasketEngine`.
 
-17. **Choi 2018 Sum of All BSM Models Basket Spread Options** — Factor-rotated Gauss–Hermite quadrature and moment-matching benchmarks for multi-asset BSM basket and spread options inform `ql-exotics::basket_rainbow`.
+17. [Choi, *Sum of All Black–Scholes–Merton Models* (2018)](https://arxiv.org/abs/1805.03172) — For a signed arithmetic basket, `ql-exotics::choi_basket` integrates out one normal factor analytically and assigns quadrature orders to the residual factors by singular value. Its node budget limits work, not pricing error. For the distinct geometric **average-strike** payoff, see [Devreese, Lemmens & Tempere, §II](https://arxiv.org/abs/0906.4456) for the joint-normal law; `ql-exotics::try_price_discrete_geometric_average_strike` uses discrete fixings rather than continuous monitoring.
 
 18. **GriveauBillion Richard Roncalli 2013 Fast Risk Parity Portfolios** — Cyclical Coordinate Descent (CCD) and Spinu Newton–Cholesky optimization on the strictly convex risk-budgeting potential $\frac{1}{2} y^\top \Sigma y - \sum_i b_i \ln y_i$ inform `ql-portfolio::allocation`.
 
@@ -199,14 +199,12 @@ The engines also follow Black (1976), Heston (1993), Merton (1976), Kou (2002), 
 
 - [Kalicanin Dimitrov, Malyarenko, Dimitrov & Ni, *Almost-Exact Simulation Scheme for Heston-type Models: Bermudan and American Option Pricing* (submitted December 2025)](https://arxiv.org/abs/2601.00815) — Double-Heston almost-exact simulation (`AES`) implemented in `ql-models::contour_and_certified_cos::try_simulate_double_heston_aes`.
 - [Cotton, *Schur Complementary Allocation: A Unification of Hierarchical Risk Parity and Minimum Variance Portfolios* (2024)](https://arxiv.org/abs/2411.05807) — Unclamped Schur-complement Hierarchical Minimum Variance (`HMV`) and Sherman–Morrison Vecchia knot Nested Clustered Optimization (`NCO`), paired with Boyd et al. (2017) multi-period constrained convex allocation in `ql-portfolio::schur_allocation` (`solve_hierarchical_minimum_variance`, `solve_vecchia_knot_nco`, `solve_multi_period_convex_allocation`).
-# Expansion references (Suites 184--210)
+- [Ayache, Forsyth & Vetzal, *Valuation of Convertible Bonds with Credit Risk* (2003)](https://doi.org/10.3905/jod.2003.319208) — Coupled cash/equity state separation informing `ql-fixed-income::dated_convertible` and `ccb::afv`.
+- [O'Kane, *Introduction to Asset Swaps* (2000)](https://www.sfu.ca/~rjones/econ482/readings/OKane_2000_IntroAssetSwaps.pdf) and [Berd, *Recovery Swaps* / survival-and-recovery bond valuation (2009)](https://arxiv.org/abs/0912.4623) — Par vs market asset-swap financing and conditional FRP bond delivery informing `ql-rates::dated_asset_swap` and `ql-credit::dated_risky_bond`.
+- Clark, *Foreign Exchange Option Pricing: A Practitioner's Guide* (2011) — Spot/forward and premium-adjusted FX delta conventions, broker strangle calibration, and smile-damped barrier adjustments informing `ql-fx::{black_delta, clark_strangle, vv_barrier, vv_double_barrier}`.
+- Hagan, *Convexity Conundrums: Pricing CMS Swaps, Caps, and Floors* (2003) — Analytical, numerical, and normalized static-replication CMS convexity adjustments informing `ql-rates::{dated_cms, dated_hagan_cms, hagan_shift}`.
 
-The expansion follows the local Genz--Bretz/Plackett, Al--Mohy--Higham,
-Haentjens--in 't Hout, Savine, Mingone, Giles--Szpruch/Rhee--Glynn, and
-Basel III Endgame RBC/LEV/LCR/NSFR references listed below. Implementations
-remain deterministic and validate statutory domains.
-
-## Statutory, accounting, statistical, climate/crypto, systemic-concentration, credit and IRRBB expansion (Suites 200--210)
+## Statutory, accounting, statistical, climate, crypto, systemic-concentration, credit and IRRBB references
 
 64. [Basel Committee OPE25 Standardised approach](https://www.bis.org/committees/bcbs/basel-framework/standard/ope/25/inforce/2023-01-01/published/2022-12-08) — Business Indicator Component, 12%/15%/18% marginal BIC, ten-year loss component, 0.8-power ILM and RWA are implemented in `ql-xva::operational_risk_sma`.
 65. [Basel III Liquidity Coverage Ratio](https://www.bis.org/committees/bcbs/basel-framework/standard/lcr?allChapters=true) and [Net Stable Funding Ratio](https://www.bis.org/committees/bcbs/basel-framework/standard/nsf?allChapters=true) — configurable HQLA haircuts/caps, 75% inflow cap, and explicit ASF/RSF factors are implemented in `ql-xva::liquidity_ratios`.

@@ -1,0 +1,427 @@
+use ql_ad::Dual;
+use ql_curves::{FlatForwardCurve, SwapValuationDates};
+use ql_inflation::{
+    CpiInterpolation, DatedZciis, DatedZciisRateHelper, DatedZciisTerms, MonthlyCpiHistory,
+    MonthlyCpiIndex, MonthlyZciisCalibration, MonthlyZciisMarket, MonthlyZeroCurve,
+    MonthlyZeroError, MonthlyZeroExtrapolation, MonthlyZeroPillar, MonthlyZeroTerms,
+    MultiplicativeSeasonality, ZciisSide, cpi_month_offset,
+};
+use ql_time::{Date, DayCounter};
+
+fn d(y: i32, m: u8, j: u8) -> Date {
+    Date::from_ymd(y, m, j).unwrap()
+}
+fn ref_date() -> Date {
+    d(2024, 3, 15)
+}
+fn base_month() -> Date {
+    d(2024, 1, 1)
+}
+fn terms(seasonal: bool) -> MonthlyZeroTerms {
+    let mut factors = [1.; 12];
+    factors[0] = 1.011;
+    factors[1] = 1. / 1.011;
+    MonthlyZeroTerms {
+        reference_date: ref_date(),
+        base_month: base_month(),
+        base_cpi: 124.,
+        clock: DayCounter::Act365Fixed,
+        seasonality: seasonal.then(|| MultiplicativeSeasonality::new(factors).unwrap()),
+        extrapolation: MonthlyZeroExtrapolation::Linear,
+    }
+}
+fn close(x: f64, y: f64, eps: f64) {
+    assert!((x - y).abs() < eps, "{x} vs {y}");
+}
+fn prints() -> MonthlyCpiHistory {
+    let idx = MonthlyCpiIndex::uk_rpi();
+    MonthlyCpiHistory::try_new(
+        &idx,
+        (0..=24)
+            .map(|i| {
+                (
+                    cpi_month_offset(d(2022, 1, 1), i).unwrap(),
+                    100. + f64::from(i) + 0.06 * f64::from((i % 4) * (i % 4)),
+                )
+            })
+            .collect(),
+    )
+    .unwrap()
+}
+fn trade(
+    start: Date,
+    end: Date,
+    fix_pay: Date,
+    infl_pay: Date,
+    style: CpiInterpolation,
+) -> DatedZciis {
+    DatedZciis::resolve(
+        MonthlyCpiIndex::uk_rpi(),
+        DatedZciisTerms {
+            side: ZciisSide::PayFixed,
+            notional: 1e6,
+            start,
+            maturity: end,
+            fixed_payment: fix_pay,
+            inflation_payment: infl_pay,
+            day_counter: DayCounter::Act365Fixed,
+            observation_lag_months: 3,
+            interpolation: style,
+        },
+    )
+    .unwrap()
+}
+fn book(style: CpiInterpolation, quotes: [f64; 3]) -> [DatedZciisRateHelper; 3] {
+    let ends = [d(2025, 6, 15), d(2026, 12, 1), d(2028, 9, 27)];
+    std::array::from_fn(|i| {
+        let pay = if i == 0 { d(2025, 6, 16) } else { ends[i] };
+        DatedZciisRateHelper::new(
+            trade(ref_date(), ends[i], pay, pay, style),
+            quotes[i],
+            MonthlyZeroPillar::Dominant,
+        )
+        .unwrap()
+    })
+}
+
+#[test]
+fn dated_level_seasonality_extrapolation_and_risk_match_the_shaped_curve() {
+    // QuantLib deb55dc: same linear raw rate nodes with/without a multiplicative level pattern.
+    let dates = vec![base_month(), d(2024, 10, 1), d(2026, 2, 1)];
+    let query = [
+        base_month(),
+        d(2024, 2, 29),
+        d(2024, 6, 18),
+        d(2025, 1, 19),
+        d(2026, 2, 7),
+        d(2026, 5, 1),
+    ];
+    #[rustfmt::skip]
+ let cases=[
+    ([-0.012, -0.008266423357664233, 0.006306569343065695, 0.018549180327868852, 0.008, 0.005629098360655739], [124.0, 123.91261108982172, 124.32506360043557, 126.30645824718908, 126.07998210303802, 125.63351355288417]),
+    ([-0.01200000000000001, -0.23349857574220023, -0.01978513818521621, 0.018549180327868786, -0.0025091970242443473, 0.0009215198309175943], [124.0, 121.23086316573257, 122.97236755730523, 126.30645824718908, 123.35132738984726, 124.26658116012283]),
+ ];
+    for (s, (zs, cpi)) in cases.into_iter().enumerate() {
+        let build = |bump: f64| {
+            MonthlyZeroCurve::new(
+                terms(s == 1),
+                dates.clone(),
+                vec![-0.012, 0.021 + bump, 0.008],
+            )
+            .unwrap()
+        };
+        let c = build(0.);
+        let ad = MonthlyZeroCurve::new(
+            terms(s == 1),
+            dates.clone(),
+            vec![
+                Dual::from_value(-0.012),
+                Dual {
+                    val: 0.021,
+                    d: [1.],
+                },
+                Dual::from_value(0.008),
+            ],
+        )
+        .unwrap();
+        for (i, m) in query.into_iter().enumerate() {
+            close(c.zero_rate(m).unwrap(), zs[i], 1e-14);
+            close(c.monthly_level(m).unwrap(), cpi[i], 2e-12);
+            let v = ad.monthly_level(m).unwrap();
+            close(
+                v.d[0],
+                (build(1e-6).monthly_level(m).unwrap() - build(-1e-6).monthly_level(m).unwrap())
+                    / 2e-6,
+                1e-7,
+            );
+        }
+        assert_eq!(ad.monthly_level(base_month()).unwrap().d, [0.]);
+    }
+}
+
+// Three native dated ZCIIS market quotes. Node rates and zero rates queried eight
+// months before each contractual maturity, from QuantLib deb55dc after the full fit.
+#[rustfmt::skip]
+const FITS:[[[f64;6];4];2]=[
+  [
+    [0.016119821423188994, 0.020965298323462573, 0.025855512010632253, 0.016119821423188994, 0.019614919515189608, 0.024692268692244473],
+    [0.01622715263216446, 0.020965298323462573, 0.025855512010632253, 0.01622715263216446, 0.01964483149146146, 0.024692268692244473],
+    [0.016119821423188994, 0.021066940780231917, 0.025855512010632253, 0.016119821423188994, 0.019688235385646184, 0.024716446553635616],
+    [0.016119821423188994, 0.020965298323462573, 0.02595822551669881, 0.016119821423188994, 0.019614919515189608, 0.024770549564630095],
+  ],
+  [
+    [0.01687349185684308, 0.02160833138204474, 0.02565862882171716, 0.01687349185684308, 0.0202887859405951, 0.02469517778755408],
+    [0.016980299319667127, 0.02160833138204474, 0.02565862882171716, 0.016980299319667127, 0.02031855195482475, 0.02469517778755408],
+    [0.01687063053969672, 0.021710037856131636, 0.025662616007131215, 0.01687063053969672, 0.020361350571223544, 0.02472240962379485],
+    [0.01687349185684308, 0.02160833138204474, 0.025755746479978955, 0.01687349185684308, 0.0202887859405951, 0.02476919390582246],
+  ],
+];
+#[test]
+fn real_zciis_market_recalibration_replays_bumps_and_nontriangular_rate_risk() {
+    let hist = prints();
+    let nominal = FlatForwardCurve::new(ref_date(), 0.037);
+    let clock = DayCounter::Act365Fixed;
+    let market = MonthlyZciisMarket {
+        as_of: ref_date(),
+        history: &hist,
+        discount: &nominal,
+        discount_clock: &clock,
+        dates: SwapValuationDates::at(ref_date()),
+    };
+    let pillars = [d(2025, 3, 1), d(2026, 9, 1), d(2028, 6, 1)];
+    let off = [d(2024, 10, 15), d(2026, 4, 1), d(2028, 1, 27)];
+    for (k, style) in [CpiInterpolation::Flat, CpiInterpolation::Linear]
+        .into_iter()
+        .enumerate()
+    {
+        for (bump, expected) in FITS[k].iter().enumerate() {
+            let base = [0.018, 0.022, 0.026];
+            let q = std::array::from_fn(|j| base[j] + if bump == j + 1 { 1e-4 } else { 0. });
+            let h = book(style, q);
+            let fit = MonthlyZciisCalibration::fit(terms(false), &market, &h).unwrap();
+            if bump == 0 {
+                // A curve's interpolation origin can be spot even when fixing
+                // publication and the swap valuation are both as of trade date.
+                let spot = MonthlyZciisCalibration::fit(
+                    MonthlyZeroTerms {
+                        reference_date: ref_date().add_days(4),
+                        ..terms(false)
+                    },
+                    &market,
+                    &h,
+                )
+                .unwrap();
+                for (a, b) in spot.curve.rates().iter().zip(fit.curve.rates()) {
+                    close(*a, *b, 2e-14);
+                }
+            }
+
+            for j in 0..3 {
+                assert_eq!(h[j].earliest_date(), pillars[j]);
+                assert_eq!(h[j].pillar_date(), pillars[j]);
+                assert_eq!(
+                    h[j].latest_relevant_date(),
+                    cpi_month_offset(pillars[j], k as i32).unwrap()
+                );
+                close(
+                    h[j].implied_quote(&fit.curve, &market).unwrap(),
+                    q[j],
+                    6e-14,
+                );
+                close(fit.curve.zero_rate(pillars[j]).unwrap(), expected[j], 2e-12);
+                close(fit.curve.zero_rate(off[j]).unwrap(), expected[3 + j], 2e-12);
+            }
+            if bump == 0 {
+                let eps = 1e-6;
+                for col in 0..3 {
+                    let refit = |delta: f64| {
+                        let mut q = base;
+                        q[col] += delta;
+                        MonthlyZciisCalibration::fit(terms(false), &market, &book(style, q))
+                            .unwrap()
+                            .curve
+                    };
+                    let (lo, hi) = (refit(-eps), refit(eps));
+                    for j in 0..3 {
+                        close(
+                            fit.quote_sensitivity[(j, col)],
+                            (hi.rates()[j + 1] - lo.rates()[j + 1]) / (2. * eps),
+                            1e-8,
+                        );
+                    }
+                }
+                if k == 1 {
+                    assert!(fit.quote_sensitivity[(0, 1)] < -0.01);
+                } else {
+                    assert_eq!(fit.quote_sensitivity[(0, 1)], 0.);
+                }
+            }
+        }
+    }
+}
+#[test]
+fn split_payment_helpers_use_the_discounted_trade_not_a_level_only_par_rate() {
+    let hist = prints();
+    let nominal = FlatForwardCurve::new(ref_date(), 0.067);
+    let clock = DayCounter::Act365Fixed;
+    let market = MonthlyZciisMarket {
+        as_of: ref_date(),
+        history: &hist,
+        discount: &nominal,
+        discount_clock: &clock,
+        dates: SwapValuationDates::at(ref_date()),
+    };
+    let end = d(2025, 6, 15);
+    let f = d(2025, 12, 15);
+    let trade = trade(ref_date(), end, f, end, CpiInterpolation::Linear);
+    let tau = trade.year_fraction();
+    let h = DatedZciisRateHelper::new(trade, 0.032, MonthlyZeroPillar::LastUsed).unwrap();
+    assert_eq!(h.pillar_date(), d(2025, 4, 1));
+    let fit = MonthlyZciisCalibration::fit(terms(true), &market, std::slice::from_ref(&h)).unwrap();
+    let c0 = 123.54 + (124. - 123.54) * 14. / 31.; // Dec 2023 print, Jan 2024 print, March 15 observation weight
+    let end_cpi = fit.curve.monthly_level(d(2025, 3, 1)).unwrap()
+        + (fit.curve.monthly_level(d(2025, 4, 1)).unwrap()
+            - fit.curve.monthly_level(d(2025, 3, 1)).unwrap())
+            * 14.
+            / 30.;
+    let df_ratio = (0.067 * clock.year_fraction(end, f, None, None)).exp();
+    close(
+        (((end_cpi / c0 - 1.) * df_ratio).ln_1p() / tau).exp_m1(),
+        h.quote(),
+        6e-14,
+    );
+}
+
+#[test]
+fn front_fixing_history_and_extrapolation_policy_are_not_interchangeable() {
+    let pillar = d(2025, 1, 1);
+    let build = |mode| {
+        let mut t = terms(false);
+        t.extrapolation = mode;
+        MonthlyZeroCurve::new(t, vec![base_month(), pillar], vec![0.04, -0.52]).unwrap()
+    };
+    for mode in [
+        MonthlyZeroExtrapolation::Reject,
+        MonthlyZeroExtrapolation::Flat,
+        MonthlyZeroExtrapolation::Linear,
+    ] {
+        assert_eq!(
+            build(mode).monthly_level(d(2023, 12, 31)),
+            Err(MonthlyZeroError::OutOfRange)
+        );
+    }
+    assert_eq!(
+        build(MonthlyZeroExtrapolation::Reject).zero_rate(d(2025, 2, 1)),
+        Err(MonthlyZeroError::OutOfRange)
+    );
+    assert_eq!(
+        build(MonthlyZeroExtrapolation::Flat)
+            .zero_rate(d(2030, 2, 1))
+            .unwrap(),
+        -0.52
+    );
+    assert_eq!(
+        build(MonthlyZeroExtrapolation::Linear).monthly_level(d(2030, 2, 1)),
+        Err(MonthlyZeroError::InvalidValue)
+    );
+    let mut broken = terms(false);
+    broken.seasonality = Some(MultiplicativeSeasonality {
+        factors: [f64::NAN; 12],
+    });
+    assert!(matches!(
+        MonthlyZeroCurve::new(broken, vec![base_month(), pillar], vec![0., 0.1]),
+        Err(MonthlyZeroError::InvalidCurve)
+    ));
+}
+#[test]
+fn helper_pillars_use_effective_weight_but_fully_historical_quotes_identify_no_curve() {
+    let (start, end) = (d(2024, 3, 26), d(2025, 6, 1));
+    let tr = trade(start, end, end, end, CpiInterpolation::Linear);
+    let a = DatedZciisRateHelper::new(tr.clone(), 0.021, MonthlyZeroPillar::Dominant).unwrap();
+    let b = DatedZciisRateHelper::new(tr, 0.021, MonthlyZeroPillar::LastUsed).unwrap();
+    assert_eq!(
+        (a.pillar_date(), b.pillar_date()),
+        (d(2025, 4, 1), d(2025, 3, 1))
+    );
+    let hist = MonthlyCpiHistory::try_new(
+        &MonthlyCpiIndex::uk_rpi(),
+        vec![
+            (d(2023, 12, 1), 120.),
+            (base_month(), 124.),
+            (d(2024, 2, 1), 125.),
+        ],
+    )
+    .unwrap();
+    let clock = DayCounter::Act365Fixed;
+    let nominal = FlatForwardCurve::new(ref_date(), 0.02);
+    let market = MonthlyZciisMarket {
+        as_of: ref_date(),
+        history: &hist,
+        discount: &nominal,
+        discount_clock: &clock,
+        dates: SwapValuationDates::at(ref_date()),
+    };
+    // Different pillar rules can assign two distinct dates to an identical cashflow equation.
+    let one = trade(
+        ref_date(),
+        d(2026, 8, 20),
+        d(2026, 8, 20),
+        d(2026, 8, 20),
+        CpiInterpolation::Linear,
+    );
+    let duplicates = [MonthlyZeroPillar::Dominant, MonthlyZeroPillar::LastUsed]
+        .map(|mode| DatedZciisRateHelper::new(one.clone(), 0.022, mode).unwrap());
+    assert!(duplicates[0].pillar_date() < duplicates[1].pillar_date());
+    assert!(matches!(
+        MonthlyZciisCalibration::fit(terms(false), &market, &duplicates),
+        Err(MonthlyZeroError::InvalidLadder)
+    ));
+    let end = d(2024, 5, 15);
+    let trade = trade(ref_date(), end, end, end, CpiInterpolation::Flat);
+    let h = |q| DatedZciisRateHelper::new(trade.clone(), q, MonthlyZeroPillar::Dominant).unwrap();
+    let c = MonthlyZeroCurve::new(
+        terms(false),
+        vec![base_month(), d(2024, 2, 1)],
+        vec![0.01, 0.03],
+    )
+    .unwrap();
+    let fair = h(0.).implied_quote(&c, &market).unwrap();
+    for q in [fair.next_down(), fair, fair.next_up()] {
+        assert!(matches!(
+            MonthlyZciisCalibration::fit(terms(false), &market, &[h(q)]),
+            Err(MonthlyZeroError::InvalidLadder)
+        ));
+    }
+    let mut wrong = terms(false);
+    wrong.base_cpi += 1.;
+    assert!(matches!(
+        MonthlyZciisCalibration::fit(wrong, &market, &[b]),
+        Err(MonthlyZeroError::InvalidLadder)
+    ));
+}
+
+#[test]
+fn two_legs_exposed_to_the_same_cpi_ratio_cannot_determine_two_nodes() {
+    let index = MonthlyCpiIndex::uk_rpi();
+    let hist =
+        MonthlyCpiHistory::try_new(&index, vec![(d(2023, 12, 1), 100.), (base_month(), 100.)])
+            .unwrap();
+    let clock = DayCounter::Act365Fixed;
+    let disc = FlatForwardCurve::new(ref_date(), 0.037);
+    let market = MonthlyZciisMarket {
+        as_of: ref_date(),
+        history: &hist,
+        discount: &disc,
+        discount_clock: &clock,
+        dates: SwapValuationDates::at(ref_date()),
+    };
+    let end = d(2025, 6, 15);
+    let h = |lag, p| {
+        DatedZciisRateHelper::new(
+            trade(
+                ref_date(),
+                end,
+                end,
+                end.add_days(lag),
+                CpiInterpolation::Linear,
+            ),
+            0.,
+            p,
+        )
+        .unwrap()
+    };
+    assert!(matches!(
+        MonthlyZciisCalibration::fit(
+            MonthlyZeroTerms {
+                base_cpi: 100.,
+                ..terms(false)
+            },
+            &market,
+            &[
+                h(0, MonthlyZeroPillar::Dominant),
+                h(2, MonthlyZeroPillar::LastUsed)
+            ]
+        ),
+        Err(MonthlyZeroError::InvalidLadder)
+    ));
+}

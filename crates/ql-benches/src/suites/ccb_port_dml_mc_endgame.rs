@@ -1,5 +1,5 @@
 //! Suites 194--198: CSDC/C-ROSS, WDRO/EVaR, TT-cross, MLMC and Basel Endgame.
-use crate::harness::{run_comparison, BenchConfig, ComparisonRow};
+use crate::harness::{BenchConfig, ComparisonRow, run_comparison};
 use ql_ad::Real;
 
 fn row(

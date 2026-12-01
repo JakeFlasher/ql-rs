@@ -1,4 +1,7 @@
+mod isma;
+mod isma_schedule;
 use crate::{BitsetCalendar, Date, Frequency, days_in_month};
+pub use isma_schedule::IsmaSchedule;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -12,16 +15,41 @@ pub enum DayCounter {
     ActActIcma {
         frequency: Frequency,
     },
+    /// Legacy variants use actual elapsed days for `day_count` and antisymmetric year fractions.
     Thirty360Us,
     Thirty360Euro,
     Thirty360Isda,
     #[serde(skip)]
     Business252(Arc<BitsetCalendar>),
+    /// Adjust both dates in caller order for both the numerator and the year fraction.
+    Thirty360(Thirty360Convention),
+    /// Actual/Actual AFB (Euro): whole years count back from the end date.
+    ActActAfb,
+    /// Actual/365 Fixed (No Leap): February 28 and 29 share a day number.
+    Act365NoLeap,
+    /// Actual/Actual ISMA inferred from reference coupon dates, without a schedule.
+    /// Invalid reference periods give NaN.
+    ActActIsma,
+    /// Schedule-bound Actual/Actual ISMA; nonempty intervals outside the reference dates give NaN.
+    ActActIsmaSchedule(IsmaSchedule),
 }
 impl DayCounter {
+    /// Construct the schedule-bound form of Actual/Actual ISMA. The coupon
+    /// tenor is explicit because the resolved Schedule does not retain it.
+    pub fn try_isma_schedule(
+        s: &crate::Schedule,
+        tenor: crate::Period,
+    ) -> Result<Self, crate::TimeError> {
+        Ok(Self::ActActIsmaSchedule(IsmaSchedule::from_schedule(
+            s, tenor,
+        )?))
+    }
+
     pub fn day_count(&self, d1: Date, d2: Date) -> i32 {
         match self {
+            Self::Act365NoLeap => saturate_days(no_leap_serial(d2) - no_leap_serial(d1)),
             Self::Business252(c) => c.business_days_between(d1, d2),
+            Self::Thirty360(c) => saturate_days(c.day_count(d1, d2)),
             _ => d2.days().saturating_sub(d1.days()),
         }
     }
@@ -32,15 +60,18 @@ impl DayCounter {
         ref_start: Option<Date>,
         ref_end: Option<Date>,
     ) -> f64 {
-        if d1 == d2 {
-            return 0.0;
-        }
         let sign = if d2 > d1 { 1.0 } else { -1.0 };
         let (a, b) = if sign > 0.0 { (d1, d2) } else { (d2, d1) };
         let value = match self {
+            Self::Thirty360(c) => return c.day_count(d1, d2) as f64 / 360.0,
+            _ if a == b => return 0.0,
             Self::Act360 => (i64::from(b.days()) - i64::from(a.days())) as f64 / 360.0,
             Self::Act365Fixed => (i64::from(b.days()) - i64::from(a.days())) as f64 / 365.0,
             Self::Act365Leap => act365_l(a, b),
+            Self::Act365NoLeap => (no_leap_serial(b) - no_leap_serial(a)) as f64 / 365.0,
+            Self::ActActAfb => act_act_afb(a, b),
+            Self::ActActIsmaSchedule(s) => s.fraction(a, b),
+            Self::ActActIsma => isma::year_fraction(a, b, ref_start, ref_end),
             Self::ActActIsda => act365_isda(a, b),
             Self::ActActIcma { frequency } => {
                 let rs = ref_start.unwrap_or(a);
@@ -62,14 +93,54 @@ impl DayCounter {
                     numerator / denom
                 }
             }
-            Self::Thirty360Us => thirty_us(a, b) as f64 / 360.0,
-            Self::Thirty360Euro => thirty_euro(a, b) as f64 / 360.0,
-            Self::Thirty360Isda => thirty_isda(a, b) as f64 / 360.0,
+            Self::Thirty360Us => Thirty360Convention::Us.legacy_fraction(a, b),
+            Self::Thirty360Euro => Thirty360Convention::European.legacy_fraction(a, b),
+            Self::Thirty360Isda => {
+                Thirty360Convention::Isda { termination: None }.legacy_fraction(a, b)
+            }
             Self::Business252(c) => c.business_days_between(a, b) as f64 / 252.0,
         };
         sign * value
     }
 }
+fn no_leap_serial(d: Date) -> i64 {
+    const MONTH_START: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let (y, m, day) = d.ymd();
+    let day = if m == 2 { day.min(28) } else { day };
+    i64::from(y) * 365 + MONTH_START[usize::from(m - 1)] + i64::from(day)
+}
+
+fn act_act_afb(a: Date, b: Date) -> f64 {
+    let (ay, am, ad) = a.ymd();
+    let (by, bm, bd) = b.ymd();
+    // After the first backward year step, either Feb 28 or 29 rolls to
+    // the last day of February. The original end date itself is not rolled.
+    let anniversary_day = |y| {
+        if bm == 2 && bd >= 28 {
+            days_in_month(y, 2)
+        } else {
+            bd
+        }
+    };
+    let mut years = by - ay;
+    if years > 0 && (bm, anniversary_day(ay)) < (am, ad) {
+        years -= 1;
+    }
+    let y = by - years;
+    let anchor = if years == 0 {
+        b
+    } else {
+        // Comparing month/day above ensures the constructed date lies in [a,b],
+        // even when the earlier candidate anniversary was outside Date's range.
+        Date::from_ymd(y, bm, anniversary_day(y)).expect("anniversary within accrual interval")
+    };
+    let includes_leap = [ay, y]
+        .into_iter()
+        .any(|year| Date::from_ymd(year, 2, 29).is_ok_and(|leap| a <= leap && leap < anchor));
+    let residual = anchor.days() - a.days(); // At most one year.
+    f64::from(years) + f64::from(residual) / if includes_leap { 366.0 } else { 365.0 }
+}
+
 fn act365_l(a: Date, b: Date) -> f64 {
     let days = (i64::from(b.days()) - i64::from(a.days())) as f64;
     let yb = b.year();
@@ -105,49 +176,79 @@ fn act365_isda(a: Date, b: Date) -> f64 {
         / if Date::is_leap_year(yb) { 366.0 } else { 365.0 };
     first + middle + last
 }
-fn thirty_360_days(ay: i32, am: u8, ad: u8, by: i32, bm: u8, bd: u8) -> i32 {
-    ((i64::from(by) - i64::from(ay)) * 360 + (i64::from(bm) - i64::from(am)) * 30 + i64::from(bd)
-        - i64::from(ad))
-    .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+/// 30/360 conventions with distinct start- and end-date adjustments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Thirty360Convention {
+    Us,
+    /// Also known as ISMA.
+    BondBasis,
+    /// Also known as Eurobond Basis.
+    European,
+    Italian,
+    /// German or 30E/360 ISDA. A final February maturity keeps its actual day.
+    Isda {
+        termination: Option<Date>,
+    },
+    Nasd,
 }
-fn thirty_us(a: Date, b: Date) -> i32 {
-    let (ay, am, mut ad) = a.ymd();
-    let (by, bm, mut bd) = b.ymd();
-    let a_last_feb = am == 2 && ad == days_in_month(ay, am);
-    let b_last_feb = bm == 2 && bd == days_in_month(by, bm);
-    if ad == 31 || a_last_feb {
-        ad = 30;
+
+impl Thirty360Convention {
+    /// Ordered numerator, without saturating to the legacy 32-bit count.
+    /// In particular, reversing endpoints need not negate the result.
+    pub fn day_count(self, start: Date, end: Date) -> i64 {
+        let (ay, am, mut ad) = start.ymd();
+        let (by, bm, mut bd) = end.ymd();
+        let start_feb_end = am == 2 && ad == days_in_month(ay, am);
+        let end_feb_end = bm == 2 && bd == days_in_month(by, bm);
+        ad = ad.min(30);
+        match self {
+            Self::Us => {
+                if start_feb_end {
+                    ad = 30;
+                    if end_feb_end {
+                        bd = 30;
+                    }
+                }
+                if ad == 30 {
+                    bd = bd.min(30);
+                }
+            }
+            Self::BondBasis | Self::Nasd => {
+                // NASD rolls an unmatched 31st to next month's first, which
+                // has the same ordinal on a 30-day-month grid.
+                if ad == 30 {
+                    bd = bd.min(30);
+                }
+            }
+            Self::European => bd = bd.min(30),
+            Self::Italian => {
+                if am == 2 && ad >= 28 {
+                    ad = 30;
+                }
+                bd = if bm == 2 && bd >= 28 { 30 } else { bd.min(30) };
+            }
+            Self::Isda { termination } => {
+                if start_feb_end {
+                    ad = 30;
+                }
+                bd = if end_feb_end && Some(end) != termination {
+                    30
+                } else {
+                    bd.min(30)
+                };
+            }
+        }
+        (i64::from(by) - i64::from(ay)) * 360 + (i64::from(bm) - i64::from(am)) * 30 + i64::from(bd)
+            - i64::from(ad)
     }
-    // Under the NASD 30/360 rule, an end-of-February date is treated as day
-    // 30 only when the start is also end-of-February (which has already been
-    // normalised above).  This preserves the special February-to-February
-    // convention while leaving a March/February end date untouched.
-    if (bd == 31 && ad == 30) || (b_last_feb && a_last_feb) {
-        bd = 30;
+
+    fn legacy_fraction(self, a: Date, b: Date) -> f64 {
+        f64::from(saturate_days(self.day_count(a, b))) / 360.0
     }
-    thirty_360_days(ay, am, ad, by, bm, bd)
 }
-fn thirty_euro(a: Date, b: Date) -> i32 {
-    let (ay, am, mut ad) = a.ymd();
-    let (by, bm, mut bd) = b.ymd();
-    if ad == 31 {
-        ad = 30;
-    }
-    if bd == 31 {
-        bd = 30;
-    }
-    thirty_360_days(ay, am, ad, by, bm, bd)
-}
-fn thirty_isda(a: Date, b: Date) -> i32 {
-    let (ay, am, mut ad) = a.ymd();
-    let (by, bm, mut bd) = b.ymd();
-    if ad == 31 || (am == 2 && ad == days_in_month(ay, am)) {
-        ad = 30;
-    }
-    if bd == 31 || (bm == 2 && bd == days_in_month(by, bm)) {
-        bd = 30;
-    }
-    thirty_360_days(ay, am, ad, by, bm, bd)
+
+fn saturate_days(days: i64) -> i32 {
+    days.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 impl std::ops::Sub for Date {
     type Output = i32;

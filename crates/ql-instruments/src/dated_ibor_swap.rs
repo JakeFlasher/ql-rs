@@ -1,0 +1,249 @@
+//! Swaps on dated term IBOR fixings. Projection, discount, and accrual clocks are independent.
+mod helper;
+use crate::{
+    IborCoupon, IborCouponConvention, IborCouponError, IborTiming, IndexMarket, SwapPayment,
+    SwapType, SwapValuationDates,
+};
+pub use helper::DatedIborSwapRateHelper;
+use ql_ad::Real;
+use ql_curves::{CashflowDiscount, DatedCashflowError};
+use ql_curves::{RateIndex, YieldTermStructure};
+use ql_time::{Date, DayCounter, Period, Schedule, TimeError};
+use std::sync::Arc;
+use thiserror::Error;
+
+pub struct DatedIborSwapTerms<'a> {
+    pub side: SwapType,
+    pub notional: f64,
+    pub index: Arc<RateIndex>,
+    pub fixed_tenor: Period,
+    pub float_tenor: Period,
+    pub fixed_clock: DayCounter,
+    pub float_clock: DayCounter,
+    pub fixed_payment: SwapPayment<'a>,
+    pub float_payment: SwapPayment<'a>,
+    pub coupon_convention: IborCouponConvention,
+}
+
+#[derive(Debug, Error, PartialEq)]
+pub enum DatedIborError {
+    #[error("invalid swap dates, rate or notional")]
+    InvalidTerms,
+    #[error("unrepresentable swap value or discount factor")]
+    InvalidValue,
+    #[error(transparent)]
+    Calendar(#[from] TimeError),
+    #[error(transparent)]
+    Coupon(#[from] IborCouponError),
+}
+
+impl From<DatedCashflowError> for DatedIborError {
+    fn from(error: DatedCashflowError) -> Self {
+        match error {
+            DatedCashflowError::Terms => Self::InvalidTerms,
+            DatedCashflowError::Value => Self::InvalidValue,
+            DatedCashflowError::Calendar(e) => Self::Calendar(e),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DatedIborSwap {
+    side: SwapType,
+    notional: f64,
+    fixed_clock: DayCounter,
+    fixed_tenor: Period,
+    fixed: Vec<ql_curves::FixedCouponPeriod>,
+    floating: Vec<IborCoupon>,
+    latest: Date,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DatedIborValue<T: Real = f64> {
+    pub npv: T,
+    pub fixed_leg_npv: T,
+    pub floating_leg_npv: T,
+    /// Unsigned discounted accrual amounts per unit annual rate.
+    pub fixed_annuity: T,
+    pub floating_annuity: T,
+    pub fair_fixed_rate: Option<T>,
+    pub fair_spread: Option<T>,
+}
+
+impl DatedIborSwap {
+    pub fn from_schedules(
+        fixed: &Schedule,
+        float: &Schedule,
+        terms: DatedIborSwapTerms<'_>,
+    ) -> Result<Self, DatedIborError> {
+        if !terms.notional.is_finite() || terms.notional <= 0. {
+            return Err(DatedIborError::InvalidTerms);
+        }
+        let fix =
+            terms
+                .fixed_payment
+                .fixed_accruals(fixed, terms.fixed_tenor, &terms.fixed_clock)?;
+        let refs = float.floating_coupon_reference_periods(terms.float_tenor, float.convention)?;
+        let mut latest = fixed.dates()[fixed.len() - 1].max(float.dates()[float.len() - 1]);
+        for p in &fix {
+            latest = latest.max(p.payment_date);
+        }
+        let mut floating = Vec::with_capacity(refs.len());
+        for (w, rr) in float.dates().windows(2).zip(refs) {
+            let pay = terms.float_payment.pay(w[1])?;
+            let c = IborCoupon::resolve(
+                terms.index.clone(),
+                w[0],
+                w[1],
+                pay,
+                terms.float_clock.clone(),
+                Some(rr),
+                terms.coupon_convention,
+            )?;
+            latest = latest.max(pay).max(c.fixing_end_date());
+            floating.push(c);
+        }
+        Ok(Self {
+            side: terms.side,
+            notional: terms.notional,
+            fixed_clock: terms.fixed_clock,
+            fixed_tenor: terms.fixed_tenor,
+            fixed: fix,
+            floating,
+            latest,
+        })
+    }
+    pub fn latest_relevant_date(&self) -> Date {
+        self.latest
+    }
+    pub fn fixed_clock(&self) -> &DayCounter {
+        &self.fixed_clock
+    }
+    pub fn fixed_tenor(&self) -> Period {
+        self.fixed_tenor
+    }
+    pub fn side(&self) -> SwapType {
+        self.side
+    }
+    pub fn notional(&self) -> f64 {
+        self.notional
+    }
+    pub fn fixed_leg(&self) -> &[ql_curves::FixedCouponPeriod] {
+        &self.fixed
+    }
+    /// Unit *annual rate* coupons, including contractual notional and stub references.
+    pub fn fixed_unit_leg(&self) -> impl ExactSizeIterator<Item = crate::YieldCashflow> + '_ {
+        self.fixed.iter().map(|p| crate::YieldCashflow {
+            payment_date: p.payment_date,
+            amount: p.fraction * self.notional,
+            coupon: Some(crate::YieldCouponDates {
+                accrual_start: p.accrual_start,
+                reference_start: p.reference_start,
+                reference_end: p.reference_end,
+                ex_coupon_date: None,
+            }),
+        })
+    }
+    pub fn floating_leg(&self) -> &[IborCoupon] {
+        &self.floating
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn price<T: Real, F: YieldTermStructure<T> + ?Sized, D: YieldTermStructure<T> + ?Sized>(
+        &self,
+        market: &IndexMarket<'_, F>,
+        discount: &D,
+        discount_clock: &DayCounter,
+        dates: SwapValuationDates,
+        fixed_rate: T,
+        gearing: T,
+        spread: T,
+    ) -> Result<DatedIborValue<T>, DatedIborError> {
+        self.price_with_timing(
+            market,
+            discount,
+            discount_clock,
+            dates,
+            fixed_rate,
+            gearing,
+            spread,
+            |_| None,
+        )
+    }
+    /// Timing variances are supplied in coupon fixing units; settled cashflows
+    /// do not request either market inputs or historical observations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_with_timing<
+        T: Real,
+        F: YieldTermStructure<T> + ?Sized,
+        D: YieldTermStructure<T> + ?Sized,
+    >(
+        &self,
+        market: &IndexMarket<'_, F>,
+        discount: &D,
+        discount_clock: &DayCounter,
+        dates: SwapValuationDates,
+        fixed_rate: T,
+        gearing: T,
+        spread: T,
+        mut timing: impl FnMut(&IborCoupon) -> Option<IborTiming<T>>,
+    ) -> Result<DatedIborValue<T>, DatedIborError> {
+        if !dates.valid(market.as_of, discount.reference_date())
+            || ![fixed_rate, gearing, spread]
+                .iter()
+                .all(|v| v.all_lanes_finite())
+        {
+            return Err(DatedIborError::InvalidTerms);
+        }
+        let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
+        let fixed_annuity = disc.fixed_annuity_on(
+            self.fixed.iter().map(|p| (p.payment_date, p.fraction)),
+            self.notional,
+            dates,
+        )?;
+        let mut floating_annuity = T::zero();
+        let mut float_base = T::zero();
+        for c in &self.floating {
+            if dates.entitled(c.payment_date())
+                && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
+            {
+                let factor = disc.at(c.payment_date())?;
+                let pv01 = factor * c.accrual_fraction() * self.notional;
+                // A zero-geared leg pays the spread even if the historical rate is missing.
+                // A seeded zero still needs the index for its gearing sensitivity.
+                if gearing.val() != 0. || gearing.has_nonzero_derivative_lanes() {
+                    let (_, adjusted) = c.fixings(market, || timing(c))?;
+                    float_base += (gearing * adjusted) * pv01;
+                }
+                floating_annuity += pv01;
+            }
+        }
+        let fixed_cash = fixed_annuity * fixed_rate;
+        let float_cash = float_base + floating_annuity * spread;
+        let sign = if self.side == SwapType::Payer {
+            1.
+        } else {
+            -1.
+        };
+        let npv = (float_cash - fixed_cash) * sign;
+        let fair_fixed_rate = (fixed_annuity.val() > 0.).then(|| float_cash / fixed_annuity);
+        let fair_spread =
+            (floating_annuity.val() > 0.).then(|| (fixed_cash - float_base) / floating_annuity);
+        if ![npv, float_cash, fixed_cash, fixed_annuity, floating_annuity]
+            .iter()
+            .all(|v| v.all_lanes_finite())
+            || fair_fixed_rate.is_some_and(|v| !v.all_lanes_finite())
+            || fair_spread.is_some_and(|v| !v.all_lanes_finite())
+        {
+            return Err(DatedIborError::InvalidValue);
+        }
+        Ok(DatedIborValue {
+            npv,
+            fixed_leg_npv: fixed_cash * (-sign),
+            floating_leg_npv: float_cash * sign,
+            fixed_annuity,
+            floating_annuity,
+            fair_fixed_rate,
+            fair_spread,
+        })
+    }
+}

@@ -136,9 +136,23 @@ impl ResolvedCouponLeg {
             .min(self.year_fractions.len())
             .min(self.rates_or_spreads.len())
     }
+    pub(crate) fn entitled_rows(
+        &self,
+        settlement: Option<Date>,
+    ) -> impl Iterator<Item = usize> + '_ {
+        (0..self.cashflow_len())
+            .filter(move |&i| settlement.is_none_or(|d| self.payment_dates[i] > d))
+    }
     pub fn npv_fixed_leg<T: Real>(&self, discount: &impl YieldTermStructure<T>) -> T {
+        self.fixed_pv(discount, None)
+    }
+    pub(crate) fn fixed_pv<T: Real>(
+        &self,
+        discount: &impl YieldTermStructure<T>,
+        settlement: Option<Date>,
+    ) -> T {
         let mut x = T::zero();
-        for i in 0..self.cashflow_len() {
+        for i in self.entitled_rows(settlement) {
             let t = self.payment_times.get(i).copied().unwrap_or(0.0);
             x += T::from_f64(self.notionals[i] * self.year_fractions[i] * self.rates_or_spreads[i])
                 * discount.discount_factor(t);
@@ -150,9 +164,18 @@ impl ResolvedCouponLeg {
         discount: &impl YieldTermStructure<T>,
         forward: &impl YieldTermStructure<T>,
     ) -> T {
+        self.floating_pv(discount, forward, None, true)
+    }
+    pub(crate) fn floating_pv<T: Real>(
+        &self,
+        discount: &impl YieldTermStructure<T>,
+        forward: &impl YieldTermStructure<T>,
+        settlement: Option<Date>,
+        quoted_spreads: bool,
+    ) -> T {
         let mut x = T::zero();
         let mut prev_b: Option<(f64, T)> = None;
-        for i in 0..self.cashflow_len() {
+        for i in self.entitled_rows(settlement) {
             if self.year_fractions[i].abs() < 1e-16 {
                 continue;
             }
@@ -169,7 +192,12 @@ impl ResolvedCouponLeg {
             let df_b = forward.discount_factor(b);
             prev_b = Some((b, df_b));
             let f = (df_a / df_b - T::one()) / self.year_fractions[i];
-            let rate = f * self.gearings.get(i).copied().unwrap_or(1.0) + self.rates_or_spreads[i];
+            let rate = f * self.gearings.get(i).copied().unwrap_or(1.0)
+                + if quoted_spreads {
+                    self.rates_or_spreads[i]
+                } else {
+                    0.
+                };
             x += T::from_f64(self.notionals[i] * self.year_fractions[i])
                 * rate
                 * discount.discount_factor(self.payment_times.get(i).copied().unwrap_or(b));
@@ -260,3 +288,6 @@ impl ResolvedCouponLeg {
 pub fn npv_swap_fast_f64(leg: &ResolvedCouponLeg, discount: &impl YieldTermStructure<f64>) -> f64 {
     leg.npv_fixed_leg(discount)
 }
+
+mod yield_cashflows;
+pub use yield_cashflows::*;

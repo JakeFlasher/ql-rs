@@ -1040,6 +1040,12 @@ fn fft_accumulate_cf_into<T: Real, F: LossField>(
 // Conditional Factor Scenarios Across All 5 Copula Families
 // ============================================================================
 
+mod mo_rank;
+mod rank_curve;
+mod rank_factor;
+mod rank_pair;
+pub use mo_rank::MoRankSettlement;
+
 /// Conditional independence scenario `(weight, p_1, ..., p_N)`.
 struct ConditionalScenario<T: Real> {
     weight: T,
@@ -2295,6 +2301,32 @@ fn inhomogeneous_kth_probs_at_step<T: Real>(
         default_probs.push(q);
     }
 
+    let exact_count_pmf = rank_count_pmf(&default_probs, copula)?;
+    // P(tau_(k) <= t) = P(N(t) >= k) = sum_{c = k}^N P(N(t) = c).
+    let mut kth_probs = vec![T::zero(); n];
+    let mut tail = T::zero();
+    for k in (1..=n).rev() {
+        tail += exact_count_pmf[k];
+        kth_probs[k - 1] = tail;
+    }
+    Ok(kth_probs)
+}
+
+fn has_pair_law<T: Real>(n: usize, family: &FactorCopulaFamily<T>) -> bool {
+    n == 2
+        && matches!(
+            family,
+            FactorCopulaFamily::StudentT { .. } | FactorCopulaFamily::Clayton { .. }
+        )
+}
+fn rank_count_pmf<T: Real>(
+    default_probs: &[T],
+    copula: &FactorCopulaFamily<T>,
+) -> Result<Vec<T>, BespokeCopulaError> {
+    let n = default_probs.len();
+    if has_pair_law(n, copula) {
+        return Ok(rank_pair::masses(default_probs, copula)?.to_vec());
+    }
     let mut exact_count_pmf = vec![T::zero(); n + 1];
     match copula {
         FactorCopulaFamily::MarshallOlkin {
@@ -2303,7 +2335,7 @@ fn inhomogeneous_kth_probs_at_step<T: Real>(
             sector_assignments,
         } => {
             let mo = prepare_marshall_olkin(
-                &default_probs,
+                default_probs,
                 *systemic_intensity,
                 sector_intensities,
                 sector_assignments,
@@ -2382,7 +2414,11 @@ fn inhomogeneous_kth_probs_at_step<T: Real>(
             }
         }
         _ => {
-            let scenarios = build_non_mo_scenarios(&default_probs, copula)?;
+            let scenarios = if rank_factor::sharp(copula) {
+                rank_factor::paired(&[], default_probs, copula)?.1
+            } else {
+                build_non_mo_scenarios(default_probs, copula)?
+            };
             for sc in &scenarios {
                 let pmf = poisson_binomial_exact_counts(&sc.cond_probs, n);
                 for c in 0..=n {
@@ -2392,23 +2428,353 @@ fn inhomogeneous_kth_probs_at_step<T: Real>(
         }
     }
 
-    // P(tau_(k) <= t) = P(N(t) >= k) = sum_{c = k}^N P(N(t) = c).
-    let mut kth_probs = vec![T::zero(); n];
-    let mut tail = T::zero();
-    for k in (1..=n).rev() {
-        tail += exact_count_pmf[k];
-        kth_probs[k - 1] = tail;
-    }
-    Ok(kth_probs)
+    Ok(exact_count_pmf)
 }
 
-/// Price an inhomogeneous `k`-th-to-default basket CDS under any `FactorCopulaFamily`
-/// using leave-one-out cavity conditioning for heterogeneous recoveries and weights.
+// Conditional issuer probabilities follow a straight segment between payment
+// dates. The weighted leave-one-out rank density is a polynomial of degree
+// at most N−1 along that segment; integrate it with an exact-order rule.
+fn rank_cash_interval<T: Real>(
+    start: Option<&[ConditionalScenario<T>]>,
+    end: &[ConditionalScenario<T>],
+    lgd: &[T],
+    rank: usize,
+    rule: Option<&ql_math::quadrature::GaussLegendreRule>,
+) -> (T, T, T) {
+    let mut survived = T::zero();
+    let mut loss = T::zero();
+    let mut triggered = T::zero();
+    let mut pmf = vec![T::zero(); rank];
+    let mut g = vec![T::zero(); rank];
+    for (i, sc) in end.iter().enumerate() {
+        let before = start.map(|s| s[i].cond_probs.as_slice());
+        // Absorb crossings directly; 1 - sum(P[0..k]) loses rare defaults.
+        pmf.fill(T::zero());
+        pmf[0] = T::one();
+        let mut tail = T::zero();
+        for (m, &p) in sc.cond_probs.iter().enumerate() {
+            let q = T::one() - p;
+            tail += pmf[rank - 1] * p;
+            for j in (1..rank.min(m + 2)).rev() {
+                pmf[j] = q.mul_add(pmf[j], p * pmf[j - 1]);
+            }
+            pmf[0] *= q;
+        }
+        triggered += sc.weight * tail;
+        survived += sc.weight * pmf.iter().copied().fold(T::zero(), |a, b| a + b);
+        let Some(rule) = rule else { continue };
+        for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+            let u = (node + 1.) * 0.5;
+            pmf.fill(T::zero());
+            g.fill(T::zero());
+            pmf[0] = T::one();
+            for (m, &p1) in sc.cond_probs.iter().enumerate() {
+                let p0 = before.map_or(T::zero(), |v| v[m]);
+                let dp = p1 - p0;
+                let p = dp * u + p0;
+                let q = T::one() - p;
+                let h = dp * lgd[m];
+                // g[j] = sum_i h_i P(exactly j defaults among the other names).
+                for j in (1..rank.min(m + 2)).rev() {
+                    g[j] = h.mul_add(pmf[j], q.mul_add(g[j], p * g[j - 1]));
+                    pmf[j] = q.mul_add(pmf[j], p * pmf[j - 1]);
+                }
+                g[0] = h.mul_add(pmf[0], q * g[0]);
+                pmf[0] *= q;
+            }
+            loss += sc.weight * g[rank - 1] * (0.5 * weight);
+        }
+    }
+    (triggered, survived, loss)
+}
+
+/// Within-interval marginal default convention, separate from discount/event timing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RankMarginalPath {
+    /// Interpolate factor-conditional probabilities between the quoted endpoints.
+    ConditionalLinear,
+    /// Interpolate each name's cumulative hazard, then apply the copula.
+    LogSurvival,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RankDefaultModel {
+    pub continuous: RankMarginalPath,
+    pub mo_settlement: MoRankSettlement,
+}
+impl Default for RankDefaultModel {
+    fn default() -> Self {
+        Self {
+            continuous: RankMarginalPath::LogSurvival,
+            mo_settlement: MoRankSettlement::UniformTie,
+        }
+    }
+}
+
+pub(crate) struct RankPath<'a, T: Real> {
+    k: usize,
+    model: RankDefaultModel,
+    copula: &'a FactorCopulaFamily<T>,
+    lgd: Vec<T>,
+    common: Option<T>,
+    qs: Vec<T>,
+    scenarios: Option<Vec<ConditionalScenario<T>>>,
+    rule: Option<ql_math::quadrature::GaussLegendreRule>,
+    tail: T,
+    surv: T,
+}
+pub(crate) struct RankStep<T> {
+    pub tail: T,
+    pub survival: T,
+    pub increment: T,
+    pub loss: T,
+}
+impl<'a, T: Real> RankPath<'a, T> {
+    pub(crate) fn new(
+        k: usize,
+        copula: &'a FactorCopulaFamily<T>,
+        lgd: Vec<T>,
+        model: RankDefaultModel,
+    ) -> Result<Self, BespokeCopulaError> {
+        let n = lgd.len();
+        if k == 0 || k > n || lgd.iter().any(|v| !v.all_lanes_finite() || v.val() < 0.) {
+            return Err(BespokeCopulaError::InvalidInput(
+                "invalid basket rank or severity",
+            ));
+        }
+        let common = lgd
+            .iter()
+            .all(|&v| {
+                let d = v - lgd[0];
+                d.val() == 0. && !d.has_nonzero_derivative_lanes()
+            })
+            .then_some(lgd[0]);
+        let rule = (model.continuous == RankMarginalPath::ConditionalLinear
+            && common.is_none()
+            && !matches!(copula, FactorCopulaFamily::MarshallOlkin { .. }))
+        .then(|| ql_math::quadrature::gauss_legendre(n.div_ceil(2)));
+        Ok(Self {
+            k,
+            model,
+            copula,
+            lgd,
+            common,
+            rule,
+            qs: vec![T::zero(); n],
+            scenarios: None,
+            tail: T::zero(),
+            surv: T::one(),
+        })
+    }
+    /// Integrate name-specific losses across model knots without moving the
+    /// premium or default-settlement dates. Each subinterval advances the same law.
+    pub(crate) fn advance_partitioned(
+        &mut self,
+        mut cuts: Vec<f64>,
+        mut at: impl FnMut(f64) -> Result<Vec<T>, BespokeCopulaError>,
+    ) -> Result<RankStep<T>, BespokeCopulaError> {
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        cuts.retain(|&u| u > 0. && u < 1.);
+        let (mut loss, mut dq) = (T::zero(), T::zero());
+        for u in cuts {
+            let v = self.advance(at(u)?)?;
+            loss += v.loss;
+            dq += v.increment;
+        }
+        let mut end = self.advance(at(1.)?)?;
+        end.loss += loss;
+        end.increment += dq;
+        Ok(end)
+    }
+    pub(crate) fn advance(&mut self, qs: Vec<T>) -> Result<RankStep<T>, BespokeCopulaError> {
+        if qs.len() != self.lgd.len()
+            || qs.iter().zip(&self.qs).any(|(q, p)| {
+                !q.all_lanes_finite()
+                    || q.val() < p.val()
+                    || q.val() >= 1.
+                    || q.val() == 0. && q.has_nonzero_derivative_lanes()
+            })
+        {
+            return Err(BespokeCopulaError::InvalidInput(
+                "invalid or decreasing issuer cumulative default probability",
+            ));
+        }
+        let mo = matches!(self.copula, FactorCopulaFamily::MarshallOlkin { .. });
+        let pair = has_pair_law(qs.len(), self.copula);
+        let (mut tail, mut survival, raw_loss) = if mo || pair {
+            let pmf = rank_count_pmf(&qs, self.copula)?;
+            let sum = |x: &[T]| x.iter().copied().fold(T::zero(), |a, b| a + b);
+            (sum(&pmf[self.k..]), sum(&pmf[..self.k]), T::zero())
+        } else {
+            let sharp = rank_factor::sharp(self.copula);
+            let (start, end) = if sharp {
+                let (left, right) = rank_factor::paired(&self.qs, &qs, self.copula)?;
+                (Some(left), right)
+            } else {
+                (
+                    self.scenarios.take(),
+                    build_non_mo_scenarios(&qs, self.copula)?,
+                )
+            };
+            let r = rank_cash_interval(
+                start.as_deref(),
+                &end,
+                &self.lgd,
+                self.k,
+                self.rule.as_ref(),
+            );
+            if self.rule.is_some() && !sharp {
+                self.scenarios = Some(end)
+            }
+            r
+        };
+        // Keep the smaller directly integrated mass. Taking a complement in
+        // the wrong tail erases deep survival coupons or rare default claims.
+        if tail.val() < survival.val() {
+            survival = T::one() - tail;
+        } else {
+            tail = T::one() - survival;
+        }
+        let raw = if self.tail.val() < survival.val() {
+            tail - self.tail
+        } else {
+            self.surv - survival
+        };
+        // Identical published endpoints have exactly zero incremental mass;
+        // allow roundoff in summing *monotone* scenario probabilities.
+        if raw.val() < -128. * f64::EPSILON
+            || !(raw.all_lanes_finite() && survival.all_lanes_finite() && survival.val() >= 0.)
+        {
+            return Err(BespokeCopulaError::InvalidInput(
+                "invalid rank default distribution",
+            ));
+        }
+        let increment = if raw.val() < 0. { T::zero() } else { raw };
+        let mut increment = increment;
+        if pair
+            && increment.val()
+                < 1e-6 * (self.tail.val() + tail.val()).min(self.surv.val() + survival.val())
+        {
+            // A thin disjoint strip is still a payment even when two cumulative
+            // rank probabilities have rounded to the same number.
+            increment = rank_pair::conditional_linear_loss(
+                &self.qs,
+                &qs,
+                self.copula,
+                self.k,
+                &[T::one(); 2],
+            )?;
+        }
+        let loss = if mo && self.model.mo_settlement != MoRankSettlement::LegacyMarginalAverage {
+            let (loss, flux) = mo_rank::interval(
+                &self.qs,
+                &qs,
+                self.copula,
+                self.k,
+                &self.lgd,
+                self.model.mo_settlement,
+            )?;
+            let scale = if self.tail.val() < survival.val() {
+                tail.val() + self.tail.val()
+            } else {
+                survival.val() + self.surv.val()
+            };
+            if (flux.val() - increment.val()).abs()
+                > 256. * f64::EPSILON * scale + 2e-9 * flux.val().max(increment.val())
+            {
+                return Err(BespokeCopulaError::InvalidInput(
+                    "rank trigger flux differs from endpoint default law",
+                ));
+            }
+            increment = flux;
+            loss
+        } else if let Some(lgd) = self.common {
+            lgd * increment
+        } else if mo {
+            let (num, den) = qs.iter().zip(&self.qs).zip(&self.lgd).fold(
+                (T::zero(), T::zero()),
+                |(v, p), ((&q, &q0), &g)| {
+                    let dq = q - q0;
+                    (dq.mul_add(g, v), p + dq)
+                },
+            );
+            if den.val() > 0. {
+                increment * (num / den)
+            } else {
+                T::zero()
+            }
+        } else if self.model.continuous == RankMarginalPath::LogSurvival {
+            rank_curve::loss(&self.qs, &qs, self.copula, self.k, &self.lgd)?
+        } else {
+            if pair {
+                rank_pair::conditional_linear_loss(&self.qs, &qs, self.copula, self.k, &self.lgd)?
+            } else {
+                raw_loss
+            }
+        };
+        if !loss.all_lanes_finite() || loss.val() < 0. {
+            return Err(BespokeCopulaError::InvalidInput(
+                "invalid rank protection mass",
+            ));
+        }
+        self.tail = tail;
+        self.surv = survival;
+        self.qs = qs;
+        Ok(RankStep {
+            tail,
+            survival,
+            increment,
+            loss,
+        })
+    }
+}
+
+/// Rank protection and running premium on the supplied payment grid. In the
+/// continuous-factor copulas, conditional issuer default probabilities are
+/// linearly interpolated within each interval for name-specific loss. Protection
+/// discounts at its midpoint; the default accrual is half a period paid at its end.
+/// Marshall–Olkin uses the interval's marginal-default-weighted average severity.
 pub fn price_inhomogeneous_kth_to_default<T: Real>(
     spec: &InhomogeneousKthToDefaultSpec<T>,
     issuers: &[InhomogeneousIssuerSpec<T>],
     copula: &FactorCopulaFamily<T>,
     discount: &impl YieldTermStructure<T>,
+) -> Result<InhomogeneousKthToDefaultValuation<T>, BespokeCopulaError> {
+    price_inhomogeneous_kth_to_default_with_settlement(
+        spec,
+        issuers,
+        copula,
+        discount,
+        MoRankSettlement::LegacyMarginalAverage,
+    )
+}
+/// Price with a contractual name ordering for common-shock ties. This choice
+/// changes Marshall–Olkin rank cash, not the latent law or marginal recovery.
+pub fn price_inhomogeneous_kth_to_default_with_settlement<T: Real>(
+    spec: &InhomogeneousKthToDefaultSpec<T>,
+    issuers: &[InhomogeneousIssuerSpec<T>],
+    copula: &FactorCopulaFamily<T>,
+    discount: &impl YieldTermStructure<T>,
+    mo_settlement: MoRankSettlement,
+) -> Result<InhomogeneousKthToDefaultValuation<T>, BespokeCopulaError> {
+    price_inhomogeneous_kth_to_default_with_model(
+        spec,
+        issuers,
+        copula,
+        discount,
+        RankDefaultModel {
+            continuous: RankMarginalPath::ConditionalLinear,
+            mo_settlement,
+        },
+    )
+}
+/// Specify both the within-period marginal path and settlement of common-shock ties.
+pub fn price_inhomogeneous_kth_to_default_with_model<T: Real>(
+    spec: &InhomogeneousKthToDefaultSpec<T>,
+    issuers: &[InhomogeneousIssuerSpec<T>],
+    copula: &FactorCopulaFamily<T>,
+    discount: &impl YieldTermStructure<T>,
+    model: RankDefaultModel,
 ) -> Result<InhomogeneousKthToDefaultValuation<T>, BespokeCopulaError> {
     let n = issuers.len();
     if n == 0 || spec.k == 0 || spec.k > n {
@@ -2436,15 +2802,8 @@ pub fn price_inhomogeneous_kth_to_default<T: Real>(
     let mut unit_prot = T::zero();
     let mut unit_sched_ann = T::zero();
     let mut unit_aod_ann = T::zero();
-    let mut prev_surv = T::one();
     let mut prev_t = 0.0;
-    let mut prev_qs = vec![T::zero(); n];
-    let mut last_kth_prob = T::zero();
-
-    let width_k = spec.k;
-    let mut prefix = vec![T::zero(); (n + 1) * width_k];
-    let mut suffix = vec![T::zero(); (n + 1) * width_k];
-
+    let mut path = RankPath::new(spec.k, copula, eff_lgds, model)?;
     for (step_idx, &t_end) in spec.payment_times.iter().enumerate() {
         let alpha = spec
             .accrual_fractions
@@ -2455,96 +2814,61 @@ pub fn price_inhomogeneous_kth_to_default<T: Real>(
         let df_mid = discount.discount_factor(t_mid);
         let df_pay = discount.discount_factor(t_end);
 
-        let mut qs = Vec::with_capacity(n);
-        let mut mid_qs = Vec::with_capacity(n);
-        for i in 0..n {
-            let q = issuers[i].default_prob_at(step_idx, t_end)?;
-            mid_qs.push((prev_qs[i] + q) * 0.5);
-            qs.push(q);
+        if ![df_mid, df_pay]
+            .iter()
+            .all(|x| x.all_lanes_finite() && x.val() > 0.)
+        {
+            return Err(BespokeCopulaError::InvalidInput(
+                "invalid kth-default discount factor",
+            ));
         }
-
-        let kth_probs_end = inhomogeneous_kth_probs_at_step(issuers, copula, step_idx, t_end)?;
-        let kth_def_prob = kth_probs_end[spec.k - 1];
-        let surv = T::one() - kth_def_prob;
-        last_kth_prob = kth_def_prob;
-
-        let period_prot = match copula {
-            FactorCopulaFamily::MarshallOlkin { .. } => {
-                // Under Marshall-Olkin simultaneous shocks can cross rank k simultaneously;
-                // weight basket default increment (prev_surv - surv) by survival-conditional
-                // marginal hazard-LGD shares so summing over k=1..=n or homogeneous R_i is exact!
-                let mut num = T::zero();
-                let mut den = T::zero();
-                for i in 0..n {
-                    let dq = (qs[i] - prev_qs[i]).max_val(T::zero());
-                    num += dq * eff_lgds[i];
-                    den += dq;
-                }
-                let avg_lgd = if den.val() > 1e-15 {
-                    num / den
-                } else {
-                    eff_lgds.iter().copied().fold(T::zero(), |a, b| a + b) / (n as f64)
-                };
-                (prev_surv - surv) * avg_lgd
-            }
-            _ => {
-                let mid_scenarios = build_non_mo_scenarios(&mid_qs, copula)?;
-                let mut w_lgd = T::zero();
-                for sc in &mid_scenarios {
-                    prefix.fill(T::zero());
-                    suffix.fill(T::zero());
-                    prefix[0] = T::one();
-                    for (iss, &p_i) in sc.cond_probs.iter().enumerate() {
-                        let src = iss * width_k;
-                        let dst = (iss + 1) * width_k;
-                        for j in 0..width_k {
-                            let stay = prefix[src + j] * (T::one() - p_i);
-                            let add = if j == 0 {
-                                T::zero()
-                            } else {
-                                prefix[src + j - 1] * p_i
-                            };
-                            prefix[dst + j] = stay + add;
+        let mut cuts = Vec::new();
+        if model.continuous == RankMarginalPath::LogSurvival
+            || (matches!(copula, FactorCopulaFamily::MarshallOlkin { .. })
+                && model.mo_settlement != MoRankSettlement::LegacyMarginalAverage)
+        {
+            for issuer in issuers {
+                if let Some(c) = &issuer.survival_curve {
+                    for &k in &c.pillar_times {
+                        if prev_t < k && k < t_end {
+                            cuts.push((k - prev_t) / (t_end - prev_t));
                         }
-                    }
-                    suffix[n * width_k] = T::one();
-                    for (iss, &p_i) in sc.cond_probs.iter().enumerate().rev() {
-                        let src = (iss + 1) * width_k;
-                        let dst = iss * width_k;
-                        for j in 0..width_k {
-                            let stay = suffix[src + j] * (T::one() - p_i);
-                            let add = if j == 0 {
-                                T::zero()
-                            } else {
-                                suffix[src + j - 1] * p_i
-                            };
-                            suffix[dst + j] = stay + add;
-                        }
-                    }
-                    let target_c = spec.k - 1;
-                    for m in 0..n {
-                        let mut cav_k_minus_1 = T::zero();
-                        for left in 0..=target_c {
-                            let right = target_c - left;
-                            cav_k_minus_1 +=
-                                prefix[m * width_k + left] * suffix[(m + 1) * width_k + right];
-                        }
-                        let dq = qs[m] - prev_qs[m];
-                        w_lgd += sc.weight * dq * cav_k_minus_1 * eff_lgds[m];
                     }
                 }
-                w_lgd
             }
-        };
-
-        unit_prot += df_mid * period_prot;
-        unit_sched_ann += df_pay * surv * alpha;
+        }
+        let step = path.advance_partitioned(cuts, |u| {
+            issuers
+                .iter()
+                .map(|iss| {
+                    if u == 1. {
+                        return iss.default_prob_at(step_idx, t_end);
+                    }
+                    if iss.survival_curve.is_some() {
+                        return iss.default_prob_at(step_idx, (t_end - prev_t).mul_add(u, prev_t));
+                    }
+                    let p0 = if step_idx == 0 {
+                        T::zero()
+                    } else {
+                        iss.default_prob_at(step_idx - 1, prev_t)?
+                    };
+                    let p1 = iss.default_prob_at(step_idx, t_end)?;
+                    let s0 = T::one() - p0;
+                    let delta = p1 - p0;
+                    let log = if delta.val().abs() < 0.5 * s0.val() {
+                        (-delta / s0).ln_1p()
+                    } else {
+                        (T::one() - p1).ln() - s0.ln()
+                    };
+                    Ok(p0 - s0 * (log * u).exp_m1())
+                })
+                .collect()
+        })?;
+        unit_prot += df_mid * step.loss;
+        unit_sched_ann += df_pay * step.survival * alpha;
         if spec.settles_accrual {
-            unit_aod_ann += df_pay * (prev_surv - surv) * (0.5 * alpha);
+            unit_aod_ann += df_pay * step.increment * (0.5 * alpha);
         }
-
-        prev_surv = surv;
-        prev_qs = qs;
         prev_t = t_end;
     }
 
@@ -2553,11 +2877,26 @@ pub fn price_inhomogeneous_kth_to_default<T: Real>(
     let accrual_on_default_npv = spec.notional * spec.running_spread * unit_aod_ann;
     let premium_leg_npv = spec.notional * spec.running_spread * unit_risky_annuity;
     let risky_annuity = spec.notional * unit_risky_annuity;
-    let fair_spread = if unit_risky_annuity.val().abs() > 1e-15 {
-        unit_prot / unit_risky_annuity
-    } else {
-        T::zero()
-    };
+    if unit_risky_annuity.val() <= 0. || !unit_risky_annuity.all_lanes_finite() {
+        return Err(BespokeCopulaError::InvalidInput(
+            "unidentifiable kth-default fair spread",
+        ));
+    }
+    let fair_spread = unit_prot / unit_risky_annuity;
+    if ![
+        fair_spread,
+        protection_leg_npv,
+        premium_leg_npv,
+        accrual_on_default_npv,
+        risky_annuity,
+    ]
+    .iter()
+    .all(|v| v.all_lanes_finite())
+    {
+        return Err(BespokeCopulaError::InvalidInput(
+            "nonfinite kth-default cash",
+        ));
+    }
     let net_buyer = protection_leg_npv - premium_leg_npv;
     let npv = match spec.side {
         ProtectionSide::Buyer => net_buyer,
@@ -2571,7 +2910,7 @@ pub fn price_inhomogeneous_kth_to_default<T: Real>(
         risky_annuity,
         fair_spread,
         npv,
-        maturity_kth_default_prob: last_kth_prob,
+        maturity_kth_default_prob: path.tail,
     })
 }
 

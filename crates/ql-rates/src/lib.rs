@@ -5,7 +5,7 @@ pub mod cms;
 pub mod cms_spread;
 pub mod g2;
 pub mod lmm;
-mod quadrature;
+use ql_math::quadrature;
 pub mod rfr;
 pub mod swaption;
 pub use capfloor::*;
@@ -19,3 +19,74 @@ pub use rfr::*;
 pub use swaption::*;
 pub mod g2_cheyette_fft_and_hybrid;
 pub use g2_cheyette_fft_and_hybrid::*;
+
+pub use ql_vol::{OptionletError, OptionletModel};
+
+pub mod dated_capfloor;
+pub use dated_capfloor::*;
+
+pub mod dated_optionlet_strip;
+pub use dated_optionlet_strip::*;
+
+pub mod optionlet_surface;
+pub use optionlet_surface::*;
+pub mod market_cap_strip;
+pub use market_cap_strip::*;
+
+pub mod dated_overnight_option;
+pub use dated_overnight_option::*;
+pub mod local_rfr_midpoint;
+pub use local_rfr_midpoint::*;
+pub mod local_rfr_joint;
+pub use local_rfr_joint::*;
+pub mod dated_joint_overnight;
+pub use dated_joint_overnight::*;
+
+pub mod overnight_cap_strip;
+pub use overnight_cap_strip::*;
+
+pub mod dated_swaption;
+pub use dated_swaption::*;
+pub mod dated_swaption_surface;
+pub use dated_swaption_surface::*;
+
+mod swaption_grid;
+
+pub mod dated_swap_index;
+pub use dated_swap_index::*;
+
+pub mod dated_swaption_cube;
+pub use dated_swaption_cube::*;
+
+pub mod dated_hw_swaption;
+pub use dated_hw_swaption::*;
+
+pub mod dated_g2_swaption;
+pub use dated_g2_swaption::*;
+pub mod dated_sabr_swaption;
+pub use dated_sabr_swaption::*;
+
+pub mod dated_hw_calibration;
+pub use dated_hw_calibration::*;
+
+pub mod dated_cms;
+pub use dated_cms::*;
+
+pub mod dated_hagan_cms;
+pub use dated_hagan_cms::*;
+pub mod hagan_shift;
+pub use hagan_shift::*;
+
+pub mod dated_callable_bond;
+pub use dated_callable_bond::*;
+pub mod cms_spread_law;
+pub use cms_spread_law::*;
+pub mod dated_cms_spread;
+pub use dated_cms_spread::*;
+pub mod dated_callable_oas;
+pub use dated_callable_oas::*;
+mod conditional_callable;
+pub mod dated_asset_swap;
+pub use dated_asset_swap::*;
+
+mod callable_cells;

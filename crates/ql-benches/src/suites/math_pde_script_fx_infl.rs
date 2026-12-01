@@ -3,7 +3,7 @@
 //! fixtures; the comparison harness still executes the same value on both
 //! paths, so registry smoke tests remain useful in debug builds.
 
-use crate::harness::{run_comparison, BenchConfig, ComparisonRow};
+use crate::harness::{BenchConfig, ComparisonRow, run_comparison};
 use ql_ad::Real;
 
 fn row(

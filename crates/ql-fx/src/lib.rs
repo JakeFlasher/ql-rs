@@ -1,5 +1,28 @@
 use ql_ad::Real;
 
+pub mod black_delta;
+pub use black_delta::*;
+pub mod clark_strangle;
+pub use clark_strangle::*;
+pub mod dated_delta_surface;
+pub use dated_delta_surface::*;
+pub mod dated_xccy;
+pub use dated_xccy::*;
+pub mod dated_xccy_helper;
+pub use dated_xccy_helper::*;
+pub mod delta_smile_section;
+pub use delta_smile_section::*;
+pub mod fx_double_barrier;
+pub use fx_double_barrier::*;
+pub mod fx_first_exit;
+pub use fx_first_exit::*;
+pub mod lsv_tarf_cross;
+pub use lsv_tarf_cross::*;
+pub mod vv_barrier;
+pub use vv_barrier::*;
+pub mod vv_double_barrier;
+pub use vv_double_barrier::*;
+
 fn stable_annuity<T: Real>(y: T, t: T) -> T {
     let yt = y * t;
     if yt.val().abs() < 1e-6 {
@@ -378,190 +401,13 @@ pub struct ClarkFxSmileCalibrationReport<T: Real = f64> {
     pub query_call_price: T,
     pub query_premium_adjusted_delta: T,
 }
-fn clark_invert_strike<T: Real>(
-    f: T,
-    sigma: T,
-    t: T,
-    w: T,
-    target: T,
-    is_call: bool,
-    pa: bool,
-) -> T {
-    let df = (target / w)
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.95));
-    let st = sigma.max_val(T::from_f64(1e-8)) * t.max_val(T::from_f64(1e-12)).sqrt();
-    let om = if is_call { 1.0 } else { -1.0 };
-    let om_t = T::from_f64(om);
-    let half_st2 = st * st * T::from_f64(0.5);
-    let mut x = om_t * (-st * crate::inv_norm_cdf_real(df)) + half_st2;
-    if pa {
-        if is_call {
-            x = x.max_val(-half_st2 + st + 0.05);
-        }
-        for _ in 0..10 {
-            let d2 = (-x - half_st2) / st;
-            let e = x.exp();
-            let cdf = (om_t * d2).norm_cdf();
-            let e_cdf = e * cdf;
-            let g = e_cdf - df;
-            let gp = e_cdf - om_t * e * d2.norm_pdf() / st;
-            let gp_safe = if is_call {
-                gp.min_val(T::from_f64(-1e-10))
-            } else {
-                gp.max_val(T::from_f64(1e-10))
-            };
-            x -= g / gp_safe;
-        }
-    }
-    f * x.exp()
-}
+/// Compatibility wrapper. Use the checked form to distinguish inadmissible
+/// market quotes and a failed fit. On failure no calibrated field is reported.
 pub fn calibrate_clark_fx_delta_smile<T: Real>(
     s: &ClarkFxDeltaConventionSpec<T>,
 ) -> ClarkFxSmileCalibrationReport<T> {
-    let f = s.spot * ((s.r_dom - s.r_for) * s.expiry).exp();
-    let w = if s.is_forward_delta {
-        T::one()
-    } else {
-        (-s.r_for * s.expiry).exp()
-    };
-    let st = s.atm_vol * s.atm_vol * s.expiry;
-    let katm = f
-        * (T::from_f64(if s.is_premium_included_delta {
-            -0.5
-        } else {
-            0.5
-        }) * st)
-            .exp();
-    let ms = s.atm_vol + s.market_strangle_25d;
-    let kp = clark_invert_strike(
-        f,
-        ms,
-        s.expiry,
-        w,
-        T::from_f64(0.25),
-        false,
-        s.is_premium_included_delta,
-    );
-    let kc = clark_invert_strike(
-        f,
-        ms,
-        s.expiry,
-        w,
-        T::from_f64(0.25),
-        true,
-        s.is_premium_included_delta,
-    );
-    let rr = s.rr_25d;
-    let bf = s.market_strangle_25d;
-    let x2_atm = katm.ln();
-    let kp_ln = kp.ln();
-    let kc_ln = kc.ln();
-    let target_ms = garman_kohlhagen_price(s.spot, kp, ms, s.expiry, s.r_dom, s.r_for, false)
-        + garman_kohlhagen_price(s.spot, kc, ms, s.expiry, s.r_dom, s.r_for, true);
-    let eval_smile_at_bf = |bfv: T| -> (T, T, T, T, T) {
-        let vp = s.atm_vol + bfv - rr * 0.5;
-        let vc = s.atm_vol + bfv + rr * 0.5;
-        let kp2 = clark_invert_strike(
-            f,
-            vp,
-            s.expiry,
-            w,
-            T::from_f64(0.25),
-            false,
-            s.is_premium_included_delta,
-        );
-        let kc2 = clark_invert_strike(
-            f,
-            vc,
-            s.expiry,
-            w,
-            T::from_f64(0.25),
-            true,
-            s.is_premium_included_delta,
-        );
-        let x1 = kp2.ln();
-        let x2 = x2_atm;
-        let x3 = kc2.ln();
-        let denom1 = (x2 - x1) * (x3 - x1);
-        let denom2 = (x2 - x1) * (x3 - x2);
-        let denom3 = (x3 - x1) * (x3 - x2);
-        let vol_at = |x: T| {
-            let a = (x2 - x) * (x3 - x) / denom1;
-            let b = (x - x1) * (x3 - x) / denom2;
-            let c = (x - x1) * (x - x2) / denom3;
-            (a * vp + b * s.atm_vol + c * vc).max_val(T::from_f64(1e-8))
-        };
-        let value =
-            garman_kohlhagen_price(s.spot, kp, vol_at(kp_ln), s.expiry, s.r_dom, s.r_for, false)
-                + garman_kohlhagen_price(
-                    s.spot,
-                    kc,
-                    vol_at(kc_ln),
-                    s.expiry,
-                    s.r_dom,
-                    s.r_for,
-                    true,
-                );
-        (value, vp, vc, kp2, kc2)
-    };
-    let mut bf_cal = bf;
-    for _ in 0..6 {
-        let (v, sp, sc, _, _) = eval_smile_at_bf(bf_cal);
-        let vega_ms = garman_kohlhagen_vega(s.spot, kp, sp, s.expiry, s.r_dom, s.r_for)
-            + garman_kohlhagen_vega(s.spot, kc, sc, s.expiry, s.r_dom, s.r_for);
-        bf_cal -= (v - target_ms) / vega_ms.max_val(T::from_f64(1e-10));
-    }
-    let (_, sp_cal, sc_cal, kps, kcs) = eval_smile_at_bf(bf_cal);
-    let x1 = kps.ln();
-    let x2 = x2_atm;
-    let x3 = kcs.ln();
-    let qx = s.query_strike.ln();
-    let l1 = (x2 - qx) * (x3 - qx) / ((x2 - x1) * (x3 - x1));
-    let l2 = (qx - x1) * (x3 - qx) / ((x2 - x1) * (x3 - x2));
-    let l3 = (qx - x1) * (qx - x2) / ((x3 - x1) * (x3 - x2));
-    let qvol = (l1 * sp_cal + l2 * s.atm_vol + l3 * sc_cal).max_val(T::from_f64(1e-8));
-    let price = garman_kohlhagen_price(
-        s.spot,
-        s.query_strike,
-        qvol,
-        s.expiry,
-        s.r_dom,
-        s.r_for,
-        true,
-    );
-    let d = garman_kohlhagen_spot_delta(
-        s.spot,
-        s.query_strike,
-        qvol,
-        s.expiry,
-        s.r_dom,
-        s.r_for,
-        true,
-    );
-    let delta_scale = if s.is_forward_delta {
-        (s.r_for * s.expiry).exp()
-    } else {
-        T::one()
-    };
-    let scaled_delta = d * delta_scale;
-    let pa_delta = if s.is_premium_included_delta {
-        scaled_delta - price / s.spot.max_val(T::from_f64(1e-12)) * delta_scale
-    } else {
-        scaled_delta
-    };
-    ClarkFxSmileCalibrationReport {
-        k_atm_dns: katm,
-        k_25d_put_ms: kp,
-        k_25d_call_ms: kc,
-        k_25d_put_smile: kps,
-        k_25d_call_smile: kcs,
-        calibrated_smile_bf_25d: bf_cal,
-        strangle_convexity_spread: bf - bf_cal,
-        query_implied_vol: qvol,
-        query_call_price: price,
-        query_premium_adjusted_delta: pa_delta,
-    }
+    crate::clark_strangle::try_calibrate_clark_fx_delta_smile(s)
+        .unwrap_or_else(|_| crate::clark_strangle::invalid_report())
 }
 #[inline]
 pub fn garman_kohlhagen_price<T: Real>(
@@ -1890,6 +1736,3 @@ mod scalar_jet_tests {
         close(square.d2[0][0], -2e-150);
     }
 }
-
-pub mod lsv_tarf_cross;
-pub use lsv_tarf_cross::*;

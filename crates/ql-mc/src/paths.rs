@@ -143,6 +143,7 @@ impl GbmSoaSimulator {
             .map(|i| self.expiry * i as f64 / steps as f64)
             .collect::<Vec<_>>();
         let bridge = crate::BrownianBridge::new(times);
+        let mut scratch = vec![0.; steps];
         let mut z = vec![0.0; steps];
         let mut dw = vec![0.0; steps];
         let dt = self.expiry / steps as f64;
@@ -152,7 +153,9 @@ impl GbmSoaSimulator {
         let n = self.n_paths.max(1);
         for _ in 0..n {
             sob.next_normal_point(&mut z);
-            bridge.transform(&z, &mut dw);
+            bridge
+                .transform_with_scratch(&z, &mut dw, &mut scratch)
+                .expect("finite bridge increments");
             let mut log_s_pos = log_spot;
             let mut log_s_neg = log_s_pos;
             for &w in &dw {
@@ -218,7 +221,7 @@ pub fn price_asian_arithmetic_rqmc(
         expiry,
         is_call,
         points_per_scramble,
-        scrambles,
+        scrambles: if scrambles == 1 { 2 } else { scrambles },
         seed,
     };
     try_price_asian_arithmetic_rqmc(&spec).expect("valid RQMC Asian inputs")
@@ -253,8 +256,8 @@ pub fn try_price_asian_arithmetic_rqmc(
     {
         return Err("RQMC Asian parameters must be finite with positive spot/expiry".into());
     }
-    if fixing_times.is_empty() || fixing_times.len() > 64 {
-        return Err("RQMC Asian requires between one and 64 fixings".into());
+    if fixing_times.is_empty() || fixing_times.len() > crate::MAX_SOBOL_DIMENSION {
+        return Err("fixing count outside the supported Sobol dimension".into());
     }
     if !fixing_times
         .iter()
@@ -265,12 +268,12 @@ pub fn try_price_asian_arithmetic_rqmc(
             "fixing times must be finite, positive, strictly increasing, and <= expiry".into(),
         );
     }
-    if points_per_scramble == 0 || scrambles == 0 {
-        return Err("RQMC points and scrambles must be positive".into());
+    if points_per_scramble == 0 || scrambles < 2 {
+        return Err("RQMC error estimation requires points and at least two scrambles".into());
     }
     let times = fixing_times.to_vec();
     let bridge = crate::BrownianBridge::new(times);
-    let mut drifts = [0.0f64; 64];
+    let mut drifts = vec![0.; fixing_times.len()];
     let mut prev = 0.0;
     for i in 0..fixing_times.len() {
         let dt = fixing_times[i] - prev;
@@ -280,14 +283,23 @@ pub fn try_price_asian_arithmetic_rqmc(
     let df = (-rate * expiry).exp();
     let log_spot = spot.ln();
     let n_fix = fixing_times.len().max(1) as f64;
-    Ok(crate::rqmc_estimate_with_stderr(
+    if !df.is_finite() || df <= 0. || !drifts.iter().all(|v| v.is_finite()) {
+        return Err("nonfinite discount or GBM drift".into());
+    }
+    let mut increments = vec![0.; fixing_times.len()];
+    let mut scratch = vec![0.; fixing_times.len()];
+    let estimate = crate::rqmc_estimate_with_stderr(
         fixing_times.len(),
         points_per_scramble,
         scrambles,
         seed,
         |normals| {
-            let mut increments = [0.0f64; 64];
-            bridge.transform(normals, &mut increments[..fixing_times.len()]);
+            if bridge
+                .transform_with_scratch(normals, &mut increments, &mut scratch)
+                .is_err()
+            {
+                return f64::NAN;
+            }
             let mut log_pos = log_spot;
             let mut log_neg = log_spot;
             let mut sum_pos = 0.0;
@@ -297,6 +309,9 @@ pub fn try_price_asian_arithmetic_rqmc(
                 log_neg += drifts[i] - vol * increments[i];
                 sum_pos += log_pos.exp();
                 sum_neg += log_neg.exp();
+            }
+            if !sum_pos.is_finite() || !sum_neg.is_finite() {
+                return f64::NAN;
             }
             let avg_pos = sum_pos / n_fix;
             let avg_neg = sum_neg / n_fix;
@@ -309,7 +324,11 @@ pub fn try_price_asian_arithmetic_rqmc(
             };
             0.5 * (payoff(avg_pos) + payoff(avg_neg)) * df
         },
-    ))
+    );
+    if !estimate.0.is_finite() || !estimate.1.is_finite() {
+        return Err("unrepresentable RQMC estimate".into());
+    }
+    Ok(estimate)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]

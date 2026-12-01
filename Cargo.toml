@@ -39,6 +39,7 @@ serde = { version = "=1.0.228", features = ["derive"] }
 smallvec = { version = "1", features = ["serde"] }
 nalgebra = "0.34"
 libm = "0.2.16"
+sobol = "=1.0.2"
 implied-vol = { path = "repos/implied-vol", features = ["fma"] }
 volsurf = { path = "repos/volsurf", features = ["parallel"] }
 ql-time = { path = "crates/ql-time" }

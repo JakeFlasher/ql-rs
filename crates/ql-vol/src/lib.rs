@@ -21,3 +21,9 @@ pub use forest_and_zabr::*;
 
 pub mod essvi_global_and_sinkhorn_mot;
 pub use essvi_global_and_sinkhorn_mot::*;
+
+mod optionlet_model;
+pub use optionlet_model::{OptionletError, OptionletModel};
+
+pub mod two_asset;
+pub use two_asset::*;

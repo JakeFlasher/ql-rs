@@ -14,3 +14,6 @@ pub use chebyshev_tensor_train::*;
 
 pub mod dcc_garch;
 pub use dcc_garch::*;
+
+pub mod random_features;
+pub use random_features::*;

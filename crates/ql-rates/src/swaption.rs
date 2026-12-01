@@ -827,13 +827,17 @@ fn bermudan_payoff<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
     let ois_df_t = ois.discount_factor(t);
     let fwd_df_t = fwd.discount_factor(t);
     let vr = hw_var(model, T::from_f64(t));
+    // Rollback's x is risk-neutral OU; x + phi(t) - f(0,t) is centered
+    // under the t-forward measure used in the conditional discount bond.
+    let sb = model.sigma * model.b_factor(0., t);
+    let centered = x + sb * sb * 0.5;
     let cond_bonds = |t_pay: f64| -> (T, T) {
         if t_pay <= t {
             (T::one(), T::one())
         } else {
             let b = model.b_factor(t, t_pay);
             let stochastic =
-                (-T::from_f64(0.5) * model.sigma * model.sigma * b * b * vr - b * x).exp();
+                (-T::from_f64(0.5) * model.sigma * model.sigma * b * b * vr - b * centered).exp();
             (
                 ois.discount_factor(t_pay) / ois_df_t * stochastic,
                 fwd.discount_factor(t_pay) / fwd_df_t * stochastic,

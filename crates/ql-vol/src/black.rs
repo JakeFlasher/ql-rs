@@ -1,4 +1,4 @@
-use implied_vol::{DefaultSpecialFn, ImpliedBlackVolatility};
+use implied_vol::{DefaultSpecialFn, ImpliedBlackVolatility, ImpliedBlackVolatilityNormalised};
 use ql_ad::{Dual2, Real, ift_lift_1d};
 use thiserror::Error;
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,20 @@ fn intrinsic_delta(forward: f64, strike: f64, is_call: bool) -> f64 {
 /// primal equality alone does not identify a joint F/K/volatility Hessian.
 #[inline]
 pub fn black76_undiscounted<T: Real>(forward: T, strike: T, vol: T, expiry: T, is_call: bool) -> T {
+    black76_with_difference(forward, strike, forward - strike, vol, expiry, is_call)
+}
+
+/// Black value using a separately computed forward-minus-strike. The caller
+/// must supply the *same economic difference*, e.g. before a large common
+/// displacement rounds the two levels together. Volatility is annualized.
+pub fn black76_with_difference<T: Real>(
+    forward: T,
+    strike: T,
+    d: T,
+    vol: T,
+    expiry: T,
+    is_call: bool,
+) -> T {
     if forward.val().is_nan()
         || strike.val().is_nan()
         || vol.val().is_nan()
@@ -31,16 +45,12 @@ pub fn black76_undiscounted<T: Real>(forward: T, strike: T, vol: T, expiry: T, i
     {
         return T::from_f64(f64::NAN);
     }
-    let intrinsic = if is_call {
-        (forward - strike).max_val(T::zero())
-    } else {
-        (strike - forward).max_val(T::zero())
-    };
+    let intrinsic = (if is_call { d } else { -d }).max_val(T::zero());
     if expiry.val() <= 0.0 || forward.val() <= 0.0 || strike.val() <= 0.0 {
         return intrinsic;
     }
     if vol.val() <= 0.0 {
-        if vol.val() == 0.0 && forward.val() == strike.val() {
+        if vol.val() == 0.0 && d.val() == 0. {
             let v = vol * expiry.sqrt();
             return forward * (v - v * v * v / 24.0) / std::f64::consts::TAU.sqrt();
         }
@@ -48,12 +58,123 @@ pub fn black76_undiscounted<T: Real>(forward: T, strike: T, vol: T, expiry: T, i
     }
     let s = expiry.sqrt();
     let vs = vol * s;
+    if d.val() == 0. && 0. < vs.val() && vs.val() <= 1e-4 {
+        // At d = F-K = 0, the F,K Taylor jet is m*erf(vs/sqrt(8)) ± d/2
+        // + d²*phi(vs/2)/(2*m*vs), m=(F+K)/2. Keep the d terms: F and K
+        // have equal primals here but need not have the same sensitivities.
+        let mid = forward - d * 0.5;
+        let w = vs * vs;
+        // Even the second derivative of the omitted O(vs^7) term is below
+        // roundoff in this range. Multiply m*vs first for subnormal vs.
+        let mass = mid * vs * (T::one() + w * (w / 640. - 1. / 24.)) / std::f64::consts::TAU.sqrt();
+        let value = mass + d * if is_call { 0.5 } else { -0.5 };
+        return if T::needs_second_order() {
+            // The quadratic coefficient's derivatives do not enter this jet.
+            value + (d * d / mid.val()) * (0.5 * (0.5 * vs.val()).norm_pdf()) / vs.val()
+        } else {
+            value
+        };
+    }
+    if 0. < vs.val() && vs.val() <= 1e-4 && (d.val() / strike.val()).abs() <= 1e-4 {
+        return small_near_option(forward.val(), strike, d, vs, is_call);
+    }
     let d1 = ((forward / strike).ln() + T::from_f64(0.5) * vol * vol * expiry) / vs;
     let d2 = d1 - vs;
     if is_call {
         forward * d1.norm_cdf() - strike * d2.norm_cdf()
     } else {
         strike * (-d2).norm_cdf() - forward * (-d1).norm_cdf()
+    }
+}
+// Centered Gaussian interval and analytic local jet in (D=F−K, K, s=σ√t).
+// In these coordinates the direct derivative for a shared shift is the CDF
+// interval itself, not a subtraction of two separately rounded deltas.
+fn small_near_option<T: Real>(f: f64, k: T, d: T, std: T, call: bool) -> T {
+    let (s, dk, kk) = (std.val(), d.val(), k.val());
+    let r = dk / kk;
+    let log = r.ln_1p();
+    let u = if r.abs() < f64::MIN_POSITIVE && (kk * s).is_normal() {
+        dk / (kk * s)
+    } else if r.abs() < f64::MIN_POSITIVE {
+        (dk / s) / kk
+    } else {
+        log / s
+    };
+    if u.abs() > 96. {
+        return (if call { d } else { -d }).max_val(T::zero());
+    }
+    let (d1, d2) = (u + s / 2., u - s / 2.);
+    let pdf = d1.norm_pdf();
+    let vega = scaled_normal_density(f, d1);
+    // Midpoint expansion for Φ(u+s/2)−Φ(u−s/2); |u*s| and s are <= 0.00011.
+    let (l2, s2) = (log * log, s * s);
+    let correction = 1. + (l2 - s2) / 24. + (l2 * l2 - 6. * s2 * l2 + 3. * s2 * s2) / 1920.;
+    let interval = (u.norm_pdf() * s) * correction;
+    let delta = if call {
+        d1.norm_cdf()
+    } else {
+        -(-d1).norm_cdf()
+    };
+    let price = if u.abs() < 12. {
+        if call {
+            dk.mul_add(d2.norm_cdf(), scaled_normal_density(f * s, u) * correction)
+        } else {
+            (-dk).mul_add(
+                (-d1).norm_cdf(),
+                scaled_normal_density(kk * s, u) * correction,
+            )
+        }
+    } else {
+        // Integrating Black vega from zero avoids subtracting two almost equal
+        // tail terms. J=1-|u|Φ(-|u|)/φ(u) by the Mills-ratio expansion.
+        let inv = 1. / (u * u);
+        let mut term = inv;
+        let mut j = term;
+        for n in 1..48 {
+            term *= -(2 * n + 1) as f64 * inv;
+            j += term;
+            if term.abs() <= f64::EPSILON * j {
+                break;
+            }
+        }
+        let j2 = (1. - u * u * j) / 3.;
+        let time_value = scaled_normal_density(kk * s, u) * (0.5 * log).exp() * (j - s2 * j2 / 8.);
+        (if call { dk } else { -dk }).max(0.) + time_value
+    };
+    let (dd, kl, ds) = (d - dk, k - kk, std - s);
+    let linear = dd.mul_add(
+        T::from_f64(delta),
+        kl.mul_add(
+            T::from_f64(interval),
+            ds.mul_add(T::from_f64(vega), T::from_f64(price)),
+        ),
+    );
+    if !T::needs_second_order() {
+        return linear;
+    }
+    // The rate Hessian has rank one. Factoring the relative rate move also
+    // preserves an independent shared-shift lane when both totals round equal.
+    let dir = dd - kl * r;
+    let gamma = if (f * s).is_normal() {
+        (dir * dir) * (0.5 * pdf) / (f * s)
+    } else {
+        ((dir * dir) / f) * (0.5 * pdf) / s
+    };
+    let vanna = (dd + kl) * ds * pdf - ((dir * ds) * (d1 * pdf)) / s;
+    let v2 = ds * ds * (0.5 * vega);
+    let volga = if u.abs() < s {
+        v2 * (u * (u / s) - 0.25 * s)
+    } else {
+        ((v2 * u) * u) / s - v2 * (0.25 * s)
+    };
+    linear + gamma + vanna + volga
+}
+#[inline]
+fn scaled_normal_density(scale: f64, x: f64) -> f64 {
+    if x.abs() < 32. || scale == 0. {
+        scale * x.norm_pdf()
+    } else {
+        (scale.ln() - 0.5 * x * x - 0.5 * std::f64::consts::TAU.ln()).exp()
     }
 }
 #[inline]
@@ -95,8 +216,15 @@ pub fn black_scholes_delta<T: Real>(
     dividend: T,
     is_call: bool,
 ) -> T {
-    if expiry.val() <= 0.0 || spot.val() <= 0.0 || strike.val() <= 0.0 {
+    if expiry.val() <= 0.0 || spot.val() <= 0.0 {
         return T::from_f64(intrinsic_delta(spot.val(), strike.val(), is_call));
+    }
+    if strike.val() <= 0.0 {
+        return if is_call {
+            (-dividend * expiry).exp()
+        } else {
+            T::zero()
+        };
     }
     if vol.val() <= 0.0 {
         let carry = (-dividend * expiry).exp();
@@ -125,24 +253,68 @@ pub fn implied_black_vol<T: Real>(
     if expiry.val() <= 0.0 {
         return Err(VolError::InvalidInput);
     }
-    let sigma = ImpliedBlackVolatility::builder()
-        .forward(forward.val())
-        .strike(strike.val())
-        .expiry(expiry.val())
-        .option_price(undiscounted_price.val())
-        .is_call(is_call)
-        .build()
-        .and_then(|x| x.calculate::<DefaultSpecialFn>())
-        .ok_or(VolError::SolverFailed)?;
-    if forward.val() == strike.val() && undiscounted_price.val() == 0.0 {
+    implied_black_with_difference(
+        forward,
+        strike,
+        forward - strike,
+        expiry,
+        undiscounted_price,
+        is_call,
+    )
+}
+
+pub(crate) fn implied_black_with_difference<T: Real>(
+    forward: T,
+    strike: T,
+    d: T,
+    expiry: T,
+    undiscounted_price: T,
+    is_call: bool,
+) -> Result<T, VolError> {
+    let tv = undiscounted_price.val() - (if is_call { d.val() } else { -d.val() }).max(0.);
+    let rel = d.val() / strike.val();
+    // Work with the log ratio and normalized *time value* directly: recreating
+    // these from rounded displaced rates would undo the small-spread pricing fix.
+    let small = forward.val() > 0.
+        && strike.val() > 0.
+        && expiry.val() > 0.
+        && d.val() != 0.
+        && rel.abs() <= 1e-4
+        && tv > 0.
+        && tv / strike.val() <= 1e-4;
+    let sigma = if small {
+        let log = rel.ln_1p();
+        ImpliedBlackVolatilityNormalised::builder()
+            .log_moneyness(log)
+            .normalised_price((tv / strike.val()) * (-0.5 * log).exp())
+            .build()
+            .and_then(|x| x.calculate::<DefaultSpecialFn>())
+            .map(|v| v / expiry.val().sqrt())
+    } else {
+        ImpliedBlackVolatility::builder()
+            .option_price(undiscounted_price.val())
+            .forward(forward.val())
+            .strike(strike.val())
+            .expiry(expiry.val())
+            .is_call(is_call)
+            .build()
+            .and_then(|x| x.calculate::<DefaultSpecialFn>())
+    }
+    .filter(|v| v.is_finite() && *v >= 0.)
+    .ok_or(VolError::SolverFailed)?;
+    if d.val() == 0. && undiscounted_price.val() == 0.0 {
         let u = undiscounted_price * std::f64::consts::TAU.sqrt() / (forward * expiry.sqrt());
         return Ok(u + expiry * u * u * u / 24.0);
     }
     let residual =
-        |v: T| black76_undiscounted(forward, strike, v, expiry, is_call) - undiscounted_price;
+        |v: T| black76_with_difference(forward, strike, d, v, expiry, is_call) - undiscounted_price;
     let ss = T::from_f64(sigma);
     let sq = expiry.sqrt();
-    let d1 = ((forward / strike).ln() + T::from_f64(0.5) * ss * ss * expiry) / (ss * sq);
+    let d1 = if small {
+        (d / strike).ln_1p() / (ss * sq) + (ss * sq) * 0.5
+    } else {
+        ((forward / strike).ln() + T::from_f64(0.5) * ss * ss * expiry) / (ss * sq)
+    };
     let vega = forward * d1.norm_pdf() * sq;
     let volga = vega * d1 * (d1 - ss * sq) / ss;
     Ok(ift_lift_1d(sigma, residual, vega, volga.val()))
@@ -199,17 +371,26 @@ pub fn black76_greeks<T: Real>(
     }
     let s = expiry.sqrt();
     let vs = vol * s;
-    let d1 = ((forward / strike).ln() + T::from_f64(0.5) * vol * vol * expiry) / vs;
+    let d = forward - strike;
+    let small = 0. < vs.val() && vs.val() <= 1e-4 && (d.val() / strike.val()).abs() <= 1e-4;
+    let d1 = if small {
+        (d / strike).ln_1p() / vs + vs * 0.5
+    } else {
+        ((forward / strike).ln() + T::from_f64(0.5) * vol * vol * expiry) / vs
+    };
     let d2 = d1 - vs;
     let pdf = d1.norm_pdf();
-    let (undiscounted, delta) = if is_call {
-        let n1 = d1.norm_cdf();
-        let n2 = d2.norm_cdf();
-        (forward * n1 - strike * n2, discount * n1)
+    let delta = if is_call {
+        discount * d1.norm_cdf()
     } else {
-        let n1 = (-d1).norm_cdf();
-        let n2 = (-d2).norm_cdf();
-        (strike * n2 - forward * n1, -discount * n1)
+        -discount * (-d1).norm_cdf()
+    };
+    let undiscounted = if small {
+        black76_with_difference(forward, strike, d, vol, expiry, is_call)
+    } else if is_call {
+        forward * d1.norm_cdf() - strike * d2.norm_cdf()
+    } else {
+        strike * (-d2).norm_cdf() - forward * (-d1).norm_cdf()
     };
     let p = discount * undiscounted;
     let gamma = discount * pdf / (forward * vol * s);

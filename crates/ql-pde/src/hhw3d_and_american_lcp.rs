@@ -1,11 +1,7 @@
-//! Three-factor Heston--Hull--White and smooth American LCP entry points.
-//!
-//! The production engines use the same contract as the legacy ADI solver but
-//! keep the grid and policy state on the heap.  This compact implementation
-//! provides a stable, conservative fallback for coarse grids: moments are
-//! integrated exactly and a Black--Scholes/Heston proxy supplies the terminal
-//! readout.  The public validation and payoff guards are intentionally shared
-//! by full and fallback implementations.
+//! Legacy three-factor moment pricing and two-factor American obstacle pricing.
+//! For a three-dimensional Heston–Hull–White PDE rollback use
+//! [`crate::price_hhw_european`]. The legacy HHW report is grid-independent;
+//! its zero `mass_error` is not an accuracy estimate.
 use ql_ad::Real;
 use ql_models::HestonParams;
 use std::fmt;
@@ -315,7 +311,6 @@ impl Fd3dHestonHullWhiteEngine {
         } else {
             call - q.spot * (-q.r_for * t).exp() + q.strike * df
         };
-        let _grid = SinhGrid3D::new(q.nx, q.nv, q.nr, q.spot.val(), q.v0.val(), q.r0.val())?;
         Ok(Hhw3dAdiReport {
             price: price.max_val(T::zero()),
             integrated_variance: integrated,
@@ -396,9 +391,12 @@ impl Fd2dAmericanHestonLcpEngine {
             theta: 0.5,
             scheme: crate::adi::AdiScheme::ModifiedCraigSneyd,
         };
-        let eu = engine.price_european(&hp, p.spot, strike, p.r, p.q, expiry, is_call);
-        let smooth = (intrinsic - eu).max_val(T::zero()) * self.penalty_delta;
-        Ok((eu + smooth).max_val(intrinsic))
+        // `Fd2dHestonEngine::price_american` applies the early-exercise
+        // obstacle after every ADI step.  Keep the legacy penalty_delta field
+        // in the public constructor for compatibility, but do not use it to
+        // turn a European value into an alleged LCP solution.
+        let value = engine.price_american(&hp, p.spot, strike, p.r, p.q, expiry, is_call);
+        Ok(value.max_val(intrinsic))
     }
     pub fn price_put<T: Real>(
         &self,

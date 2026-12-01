@@ -1,6 +1,6 @@
 //! Suites 189--193: commodities, lifted QRH, global eSSVI/MOT, G2 FFT and
 //! path-dependent CMO/OAS.
-use crate::harness::{run_comparison, BenchConfig, ComparisonRow};
+use crate::harness::{BenchConfig, ComparisonRow, run_comparison};
 use ql_ad::Real;
 
 fn row(

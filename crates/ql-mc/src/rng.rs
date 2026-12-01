@@ -1,149 +1,255 @@
 pub use ql_math::PhiloxRng;
 use ql_math::inv_norm_cdf;
+use sobol::params::JoeKuoD6;
+use std::sync::OnceLock;
+
+/// Joe–Kuo D6 dimensions supported by the reference QuantLib build.
+pub const MAX_SOBOL_DIMENSION: usize = 21_200;
+const UNIT_32: f64 = 1. / 4_294_967_296.;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QmcError {
+    InvalidDimension,
+    BufferLength,
+    InvalidState,
+    Exhausted,
+    InvalidSeed,
+}
+
+impl std::fmt::Display for QmcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidDimension => "unsupported QMC dimension",
+            Self::BufferLength => "QMC buffer has the wrong length",
+            Self::InvalidState => "inconsistent QMC state",
+            Self::Exhausted => "32-bit QMC sequence exhausted",
+            Self::InvalidSeed => "invalid QMC seed",
+        })
+    }
+}
+impl std::error::Error for QmcError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SobolOrder {
+    /// XOR direction columns selected by rank ^ (rank >> 1), the sequential order.
+    Gray,
+    /// XOR columns selected directly by the binary rank (no Gray transform).
+    Binary,
+}
+
+/// Conversion from an integer coordinate to a unit-interval coordinate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SobolNormalization {
+    /// word / 2^32, as in QuantLib SobolRsg.
+    LeftEndpoint,
+    /// (word + 0.5) / 2^32, always strictly between zero and one.
+    Midpoint,
+}
+
+#[inline]
+pub(crate) fn sobol_word(row: &[u32; 32], mut bits: u32) -> u32 {
+    let mut value = 0;
+    while bits != 0 {
+        value ^= row[bits.trailing_zeros() as usize];
+        bits &= bits - 1;
+    }
+    value
+}
+
+fn direction_rows(dim: usize) -> Vec<[u32; 32]> {
+    // Use the packaged, licensed new-joe-kuo-6 data. Small requests need
+    // not decompress the full 21k-dimensional table.
+    static SMALL: OnceLock<Vec<[u32; 32]>> = OnceLock::new();
+    static MEDIUM: OnceLock<Vec<[u32; 32]>> = OnceLock::new();
+    static LARGE: OnceLock<Vec<[u32; 32]>> = OnceLock::new();
+    let (cache, load): (_, fn() -> JoeKuoD6) = match dim {
+        0 => return Vec::new(),
+        1..=100 => (&SMALL, JoeKuoD6::minimal),
+        101..=1000 => (&MEDIUM, JoeKuoD6::standard),
+        _ => (&LARGE, JoeKuoD6::extended),
+    };
+    let rows = cache.get_or_init(|| {
+        let params = load();
+        sobol::Sobol::<u32>::init_direction_vals(
+            params.max_dims.min(MAX_SOBOL_DIMENSION),
+            32,
+            &params,
+        )
+        .into_iter()
+        .map(|r| r.try_into().expect("32 direction numbers per coordinate"))
+        .collect()
+    });
+    rows[..dim].to_vec()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SobolGenerator {
     pub dimension: usize,
+    /// Rank currently represented by state. A new generator starts at rank 0.
     pub index: u64,
     pub state: Vec<u32>,
     pub dir_nums: Vec<[u32; 32]>,
 }
+
 impl SobolGenerator {
-    pub fn new(dimension: usize) -> Self {
-        assert!(
-            dimension <= 64,
-            "SobolGenerator supports at most 64 dimensions"
-        );
-        let d = dimension;
-        // Joe--Kuo new-joe-kuo-6.21201 primitive polynomials and initial
-        // direction numerators for dimensions 2..64.  Dimension one is the
-        // Van der Corput sequence below.  Keeping the actual published seeds
-        // (rather than synthesizing arbitrary m_k values) makes the generator
-        // reproducible with standard Sobol implementations.
-        const PARAMS: &[(usize, u32, &[u32])] = &[
-            (1, 0, &[1]),
-            (2, 1, &[1, 3]),
-            (3, 1, &[1, 3, 1]),
-            (3, 2, &[1, 1, 1]),
-            (4, 1, &[1, 1, 3, 3]),
-            (4, 4, &[1, 3, 5, 13]),
-            (5, 2, &[1, 1, 5, 5, 17]),
-            (5, 4, &[1, 1, 5, 5, 5]),
-            (5, 7, &[1, 1, 7, 11, 19]),
-            (5, 11, &[1, 1, 5, 1, 1]),
-            (5, 13, &[1, 1, 1, 3, 11]),
-            (5, 14, &[1, 3, 5, 5, 31]),
-            (6, 1, &[1, 3, 3, 9, 7, 49]),
-            (6, 13, &[1, 1, 1, 15, 21, 21]),
-            (6, 16, &[1, 3, 1, 13, 27, 49]),
-            (6, 19, &[1, 1, 1, 15, 7, 5]),
-            (6, 22, &[1, 3, 1, 15, 13, 25]),
-            (6, 25, &[1, 1, 5, 5, 19, 61]),
-            (7, 1, &[1, 3, 7, 11, 23, 15, 103]),
-            (7, 4, &[1, 3, 7, 13, 13, 15, 69]),
-            (7, 7, &[1, 1, 3, 13, 7, 35, 63]),
-            (7, 8, &[1, 3, 5, 9, 1, 25, 53]),
-            (7, 14, &[1, 3, 1, 13, 9, 35, 107]),
-            (7, 19, &[1, 3, 1, 5, 27, 61, 31]),
-            (7, 21, &[1, 1, 5, 11, 19, 41, 61]),
-            (7, 28, &[1, 3, 5, 3, 3, 13, 69]),
-            (7, 31, &[1, 1, 7, 13, 1, 19, 1]),
-            (7, 32, &[1, 3, 7, 5, 13, 19, 59]),
-            (7, 37, &[1, 1, 3, 9, 25, 29, 41]),
-            (7, 41, &[1, 3, 5, 13, 23, 1, 55]),
-            (7, 42, &[1, 3, 7, 3, 13, 59, 17]),
-            (7, 50, &[1, 3, 1, 3, 5, 53, 69]),
-            (7, 55, &[1, 1, 5, 5, 23, 33, 13]),
-            (7, 56, &[1, 1, 7, 7, 1, 61, 123]),
-            (7, 59, &[1, 1, 7, 9, 13, 61, 49]),
-            (7, 62, &[1, 3, 3, 5, 3, 55, 33]),
-            (8, 14, &[1, 3, 1, 15, 31, 13, 49, 245]),
-            (8, 21, &[1, 3, 5, 15, 31, 59, 63, 97]),
-            (8, 22, &[1, 3, 1, 11, 11, 11, 77, 249]),
-            (8, 38, &[1, 3, 1, 11, 27, 43, 71, 9]),
-            (8, 47, &[1, 1, 7, 15, 21, 11, 81, 45]),
-            (8, 49, &[1, 3, 7, 3, 25, 31, 65, 79]),
-            (8, 50, &[1, 3, 1, 1, 19, 11, 3, 205]),
-            (8, 52, &[1, 1, 5, 9, 19, 21, 29, 157]),
-            (8, 56, &[1, 3, 7, 11, 1, 33, 89, 185]),
-            (8, 67, &[1, 3, 3, 3, 15, 9, 79, 71]),
-            (8, 70, &[1, 3, 7, 11, 15, 39, 119, 27]),
-            (8, 84, &[1, 1, 3, 1, 11, 31, 97, 225]),
-            (8, 97, &[1, 1, 1, 3, 23, 43, 57, 177]),
-            (8, 103, &[1, 3, 7, 7, 17, 17, 37, 71]),
-            (8, 115, &[1, 3, 1, 5, 27, 63, 123, 213]),
-            (8, 122, &[1, 1, 3, 5, 11, 43, 53, 133]),
-            (9, 8, &[1, 3, 5, 5, 29, 17, 47, 173, 479]),
-            (9, 13, &[1, 3, 3, 11, 3, 1, 109, 9, 69]),
-            (9, 16, &[1, 1, 1, 5, 17, 39, 23, 5, 343]),
-            (9, 22, &[1, 3, 1, 5, 25, 15, 31, 103, 499]),
-            (9, 25, &[1, 1, 1, 11, 11, 17, 63, 105, 183]),
-            (9, 44, &[1, 1, 5, 11, 9, 29, 97, 231, 363]),
-            (9, 47, &[1, 1, 5, 15, 19, 45, 41, 7, 383]),
-            (9, 52, &[1, 3, 7, 7, 31, 19, 83, 137, 221]),
-            (9, 55, &[1, 1, 1, 3, 23, 15, 111, 223, 83]),
-            (9, 59, &[1, 1, 5, 13, 31, 15, 55, 25, 161]),
-            (9, 62, &[1, 1, 3, 13, 25, 47, 39, 87, 257]),
-        ];
-        let mut dirs = vec![[0u32; 32]; d];
-        if d > 0 {
-            for (b, direction) in dirs[0].iter_mut().enumerate() {
-                *direction = 1u32 << (31 - b);
-            }
-        }
-        for dim in 1..d {
-            let (deg, poly, initial) = PARAMS[dim - 1];
-            let mut v = [0u32; 32];
-            for k in 1..=32 {
-                if k <= deg {
-                    v[k - 1] = initial[k - 1] << (32 - k);
-                } else {
-                    let mut x = v[k - 1 - deg] ^ (v[k - 1 - deg] >> deg);
-                    for j in 1..deg {
-                        if ((poly >> (deg - 1 - j)) & 1) != 0 {
-                            x ^= v[k - 1 - j];
-                        }
-                    }
-                    v[k - 1] = x;
-                }
-            }
-            dirs[dim] = v;
-        }
+    fn at_origin(dimension: usize) -> Self {
         Self {
-            dimension: d,
+            dimension,
             index: 0,
-            state: vec![0; d],
-            dir_nums: dirs,
-        }
-    }
-    pub fn next_point(&mut self, out: &mut [f64]) {
-        self.index += 1;
-        let c = (self.index.trailing_zeros().min(31)) as usize;
-        for d in 0..self.dimension.min(out.len()) {
-            self.state[d] ^= self.dir_nums[d][c];
-            out[d] = (self.state[d] as f64 + 0.5) * (1. / 4294967296.);
-        }
-    }
-    pub fn next_normal_point(&mut self, out: &mut [f64]) {
-        self.next_point(out);
-        let n = out.len().min(self.dimension);
-        for x in &mut out[..n] {
-            *x = inv_norm_cdf((*x).clamp(1e-15, 1. - 1e-15));
+            state: vec![0; dimension],
+            dir_nums: direction_rows(dimension),
         }
     }
 
-    /// Stateless random-access Sobol integer point.  The Gray-code XOR makes
-    /// this exactly agree with the sequential generator at the same index.
-    pub fn point_u32_at(&self, index: u32, out: &mut [u32]) {
-        let dim = self.dimension.min(out.len());
-        out[..dim].fill(0);
-        let mut bits = index ^ (index >> 1);
-        while bits != 0 {
-            let bit = bits.trailing_zeros() as usize;
-            for d in 0..dim {
-                out[d] ^= self.dir_nums[d][bit];
-            }
-            bits &= bits - 1;
+    pub fn try_new(dimension: usize) -> Result<Self, QmcError> {
+        if !(1..=MAX_SOBOL_DIMENSION).contains(&dimension) {
+            return Err(QmcError::InvalidDimension);
         }
+        Ok(Self::at_origin(dimension))
+    }
+
+    /// Infallible legacy constructor, including the empty generator.
+    pub fn new(dimension: usize) -> Self {
+        assert!(
+            dimension <= MAX_SOBOL_DIMENSION,
+            "unsupported Joe-Kuo D6 dimension"
+        );
+        Self::at_origin(dimension)
+    }
+
+    fn validate_shape(&self) -> Result<(), QmcError> {
+        if self.dimension > MAX_SOBOL_DIMENSION
+            || self.state.len() != self.dimension
+            || self.dir_nums.len() != self.dimension
+            || self.index > u64::from(u32::MAX)
+        {
+            Err(QmcError::InvalidState)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn require_buffer(&self, n: usize) -> Result<(), QmcError> {
+        self.validate_shape()?;
+        if self.dimension == 0 {
+            Err(QmcError::InvalidDimension)
+        } else if n != self.dimension {
+            Err(QmcError::BufferLength)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn advance(&mut self) -> Result<(), QmcError> {
+        self.validate_shape()?;
+        if self.index == u64::from(u32::MAX) {
+            return Err(QmcError::Exhausted);
+        }
+        self.index += 1;
+        let col = self.index.trailing_zeros() as usize;
+        for (value, row) in self.state.iter_mut().zip(&self.dir_nums) {
+            *value ^= row[col];
+        }
+        Ok(())
+    }
+
+    /// Draw the next nonzero Gray rank, validating the output before advancing.
+    pub fn try_next_u32(&mut self, out: &mut [u32]) -> Result<(), QmcError> {
+        self.require_buffer(out.len())?;
+        self.advance()?;
+        out.copy_from_slice(&self.state);
+        Ok(())
+    }
+
+    /// Mid-bin floating coordinates, strictly inside (0,1).
+    pub fn try_next_point(&mut self, out: &mut [f64]) -> Result<(), QmcError> {
+        self.try_next_uniform(SobolNormalization::Midpoint, out)
+    }
+
+    pub fn try_next_uniform(
+        &mut self,
+        normalization: SobolNormalization,
+        out: &mut [f64],
+    ) -> Result<(), QmcError> {
+        self.require_buffer(out.len())?;
+        self.write_next(normalization, out)
+    }
+
+    fn write_next(
+        &mut self,
+        normalization: SobolNormalization,
+        out: &mut [f64],
+    ) -> Result<(), QmcError> {
+        self.advance()?;
+        let offset = match normalization {
+            SobolNormalization::LeftEndpoint => 0.,
+            SobolNormalization::Midpoint => 0.5,
+        };
+        for (x, &word) in out.iter_mut().zip(&self.state) {
+            *x = (f64::from(word) + offset) * UNIT_32;
+        }
+        Ok(())
+    }
+
+    /// Legacy prefix write. Every coordinate advances, even when not requested.
+    pub fn next_point(&mut self, out: &mut [f64]) {
+        self.write_next(SobolNormalization::Midpoint, out)
+            .expect("valid Sobol sequence with a remaining point");
+    }
+
+    pub fn try_next_normal_point(&mut self, out: &mut [f64]) -> Result<(), QmcError> {
+        self.try_next_point(out)?;
+        for x in out {
+            *x = inv_norm_cdf(*x);
+        }
+        Ok(())
+    }
+
+    pub fn next_normal_point(&mut self, out: &mut [f64]) {
+        self.next_point(out);
+        for x in out.iter_mut().take(self.dimension) {
+            *x = inv_norm_cdf(*x);
+        }
+    }
+
+    /// Set the sequential state to the specified Gray rank; the next draw
+    /// produces rank + 1. Rank zero resets, and u32::MAX is exhausted.
+    pub fn try_seek(&mut self, rank: u32) -> Result<(), QmcError> {
+        self.require_buffer(self.dimension)?;
+        let code = rank ^ (rank >> 1);
+        for (s, row) in self.state.iter_mut().zip(&self.dir_nums) {
+            *s = sobol_word(row, code);
+        }
+        self.index = u64::from(rank);
+        Ok(())
+    }
+
+    /// Raw rank lookup (including rank zero), without changing the sequence state.
+    pub fn try_point_u32_at(
+        &self,
+        rank: u32,
+        order: SobolOrder,
+        out: &mut [u32],
+    ) -> Result<(), QmcError> {
+        self.require_buffer(out.len())?;
+        self.write_at(rank, order, out);
+        Ok(())
+    }
+
+    fn write_at(&self, rank: u32, order: SobolOrder, out: &mut [u32]) {
+        let code = match order {
+            SobolOrder::Gray => rank ^ (rank >> 1),
+            SobolOrder::Binary => rank,
+        };
+        for (v, row) in out.iter_mut().zip(&self.dir_nums) {
+            *v = sobol_word(row, code);
+        }
+    }
+
+    /// Legacy Gray-rank lookup; short buffers select a prefix.
+    pub fn point_u32_at(&self, index: u32, out: &mut [u32]) {
+        self.validate_shape().expect("valid Sobol state");
+        self.write_at(index, SobolOrder::Gray, out);
     }
 }
 
@@ -177,20 +283,12 @@ pub fn hash_combine_u32(a: u32, b: u32) -> u32 {
     h ^ (h >> 16)
 }
 
-fn build_dim_seeds(dimension: usize, seed: u32) -> [u32; 64] {
-    let mut dim_seeds = [0u32; 64];
-    for (d, slot) in dim_seeds.iter_mut().enumerate().take(dimension.min(64)) {
-        *slot = hash_combine_u32(seed, d as u32 + 1);
-    }
-    dim_seeds
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BurleyOwenSobol {
     sobol: SobolGenerator,
     seed: u32,
-    index: u32,
-    dim_seeds: [u32; 64],
+    index: u64,
+    dim_seeds: Vec<u32>,
 }
 impl BurleyOwenSobol {
     pub fn new(dimension: usize, seed: u32) -> Self {
@@ -198,20 +296,24 @@ impl BurleyOwenSobol {
             sobol: SobolGenerator::new(dimension),
             seed,
             index: 0,
-            dim_seeds: build_dim_seeds(dimension, seed),
+            dim_seeds: (0..dimension)
+                .map(|d| hash_combine_u32(seed, d as u32 + 1))
+                .collect(),
         }
     }
     pub fn dimension(&self) -> usize {
         self.sobol.dimension
     }
     pub fn point_at(&self, index: u32, out: &mut [f64]) {
-        let mut raw = [0u32; 64];
         let shuffled = nested_uniform_scramble(index, self.seed);
-        self.sobol
-            .point_u32_at(shuffled, &mut raw[..self.sobol.dimension]);
-        for d in 0..self.sobol.dimension.min(out.len()) {
-            let x = nested_uniform_scramble(raw[d], self.dim_seeds[d]);
-            out[d] = (x as f64 + 0.5) * (1.0 / 4_294_967_296.0);
+        let code = shuffled ^ (shuffled >> 1);
+        for ((x, row), &seed) in out
+            .iter_mut()
+            .zip(&self.sobol.dir_nums)
+            .zip(&self.dim_seeds)
+        {
+            let scrambled = nested_uniform_scramble(sobol_word(row, code), seed);
+            *x = (f64::from(scrambled) + 0.5) * UNIT_32;
         }
     }
     pub fn normal_point_at(&self, index: u32, out: &mut [f64]) {
@@ -222,12 +324,18 @@ impl BurleyOwenSobol {
         }
     }
     pub fn next_point(&mut self, out: &mut [f64]) {
-        self.point_at(self.index, out);
-        self.index = self.index.wrapping_add(1);
+        self.point_at(
+            u32::try_from(self.index).expect("Burley sequence exhausted"),
+            out,
+        );
+        self.index += 1;
     }
     pub fn next_normal_point(&mut self, out: &mut [f64]) {
-        self.normal_point_at(self.index, out);
-        self.index = self.index.wrapping_add(1);
+        self.normal_point_at(
+            u32::try_from(self.index).expect("Burley sequence exhausted"),
+            out,
+        );
+        self.index += 1;
     }
 }
 
@@ -236,24 +344,23 @@ pub fn rqmc_estimate_with_stderr<F>(
     points_per_scramble: u32,
     scrambles: u32,
     base_seed: u32,
-    integrand: F,
+    mut integrand: F,
 ) -> (f64, f64)
 where
-    F: Fn(&[f64]) -> f64,
+    F: FnMut(&[f64]) -> f64,
 {
     let m = scrambles.max(2);
     let n = points_per_scramble.max(1);
+    let mut sobol = BurleyOwenSobol::new(dimension, hash_combine_u32(base_seed, 0));
     let mut means = Vec::with_capacity(m as usize);
     let mut point = vec![0.0; dimension];
-    let base_sobol = SobolGenerator::new(dimension);
     for s in 0..m {
-        let seed = hash_combine_u32(base_seed, s);
-        let sobol = BurleyOwenSobol {
-            sobol: base_sobol.clone(),
-            seed,
-            index: 0,
-            dim_seeds: build_dim_seeds(dimension, seed),
-        };
+        if s != 0 {
+            sobol.seed = hash_combine_u32(base_seed, s);
+            for (d, x) in sobol.dim_seeds.iter_mut().enumerate() {
+                *x = hash_combine_u32(sobol.seed, d as u32 + 1);
+            }
+        }
         let mut sum = 0.0;
         for i in 0..n {
             sobol.normal_point_at(i, &mut point);
@@ -268,73 +375,171 @@ where
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrownianBridge {
     pub times: Vec<f64>,
-    steps: Vec<(Option<usize>, usize, usize, f64, f64, f64)>,
+    terminal_time: f64,
+    steps: Vec<BridgeNode>,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+struct BridgeNode {
+    left: Option<usize>,
+    right: usize,
+    mid: usize,
+    time: f64,
+    wl: f64,
+    wr: f64,
+    sigma: f64,
+}
+
 impl BrownianBridge {
+    /// The legacy empty grid is an identity on an empty path.
     pub fn new(times: Vec<f64>) -> Self {
-        assert!(
-            times.iter().all(|t| t.is_finite() && *t > 0.0)
-                && times.windows(2).all(|w| w[1] > w[0]),
-            "Brownian-bridge times must be strictly increasing and positive"
-        );
+        if times.is_empty() {
+            return Self {
+                times,
+                terminal_time: 0.,
+                steps: Vec::new(),
+            };
+        }
+        Self::try_new(times).expect("strictly increasing finite positive Brownian bridge times")
+    }
+
+    pub fn try_new(times: Vec<f64>) -> Result<Self, crate::BridgeError> {
+        use crate::BridgeError;
+        if times.is_empty()
+            || times.iter().any(|&t| !t.is_finite() || t <= 0.)
+            || times.windows(2).any(|w| w[1] <= w[0])
+        {
+            return Err(BridgeError::InvalidGrid);
+        }
         let n = times.len();
-        let mut steps = Vec::with_capacity(n.saturating_sub(1));
+        let mut steps = Vec::with_capacity(n - 1);
         let mut q = std::collections::VecDeque::new();
         if n > 1 {
             q.push_back((None, n - 1));
-            while let Some((l, r)) = q.pop_front() {
-                let start = l.map_or(0, |x| x + 1);
-                if start >= r {
-                    continue;
-                }
-                let m = (start + r - 1) / 2;
-                let tl = l.map_or(0., |x| times[x]);
-                let tm = times[m];
-                let tr = times[r];
-                let den = tr - tl;
-                steps.push((
-                    l,
-                    r,
-                    m,
-                    (tr - tm) / den,
-                    (tm - tl) / den,
-                    ((tm - tl) * (tr - tm) / den).sqrt(),
-                ));
-                q.push_back((l, m));
-                q.push_back((Some(m), r));
-            }
         }
-        Self { times, steps }
+        while let Some((left, right)) = q.pop_front() {
+            let start = left.map_or(0, |x| x + 1);
+            if start >= right {
+                continue;
+            }
+            let mid = start + (right - start - 1) / 2;
+            let tl = left.map_or(0., |i| times[i]);
+            let (tm, tr) = (times[mid], times[right]);
+            let (a, b, span) = (tm - tl, tr - tm, tr - tl);
+            let ab = a * b;
+            // Preserve the usual midpoint arithmetic; otherwise scale before
+            // taking the square root (even a representable sigma² may underflow).
+            let var = ab / span;
+            let sigma = if ab.is_normal() && var.is_normal() {
+                var.sqrt()
+            } else {
+                a.min(b).sqrt() * (a.max(b) / span).sqrt()
+            };
+            steps.push(BridgeNode {
+                left,
+                right,
+                mid,
+                time: tm,
+                wl: b / span,
+                wr: a / span,
+                sigma,
+            });
+            q.push_back((left, mid));
+            q.push_back((Some(mid), right));
+        }
+        Ok(Self {
+            terminal_time: times[n - 1],
+            times,
+            steps,
+        })
     }
+
+    // Place physical increments in the provided path workspace. Midpoint times
+    // also bind the precomputed weights against mutation of the legacy public grid.
+    pub(crate) fn increments(
+        &self,
+        normal: impl Fn(usize) -> f64,
+        w: &mut [f64],
+    ) -> Result<(), crate::BridgeError> {
+        use crate::BridgeError;
+        let n = self.times.len();
+        if self.terminal_time == 0. {
+            return if n == 0 {
+                Ok(())
+            } else {
+                Err(BridgeError::InvalidGrid)
+            };
+        }
+        if n != self.steps.len() + 1 || self.times.last() != Some(&self.terminal_time) {
+            return Err(BridgeError::InvalidGrid);
+        }
+        w[n - 1] = self.terminal_time.sqrt() * normal(0);
+        for (k, s) in self.steps.iter().enumerate() {
+            if self.times[s.mid] != s.time {
+                return Err(BridgeError::InvalidGrid);
+            }
+            let left = s.left.map_or(0., |i| w[i]);
+            let right = w[s.right];
+            let mean = if s.wl.is_normal() && s.wr.is_normal() {
+                s.wl * left + s.wr * right
+            } else {
+                // A conditional weight may itself underflow while its product
+                // with the terminal state is representable.
+                let tl = s.left.map_or(0., |i| self.times[i]);
+                let tr = self.times[s.right];
+                let span = tr - tl;
+                let weighted = |x: f64, width: f64, weight: f64| {
+                    if weight.is_normal() || x == 0. {
+                        return weight * x;
+                    }
+                    let ratio = x / span;
+                    if ratio.is_normal() {
+                        ratio * width
+                    } else {
+                        (x * width) / span
+                    }
+                };
+                weighted(left, tr - s.time, s.wl) + weighted(right, s.time - tl, s.wr)
+            };
+            w[s.mid] = mean + s.sigma * normal(k + 1);
+        }
+        for i in (1..n).rev() {
+            w[i] -= w[i - 1];
+        }
+        if w[..n].iter().any(|v| !v.is_finite()) {
+            return Err(BridgeError::NonFinite);
+        }
+        Ok(())
+    }
+
+    /// Transform to physical increments using caller-owned scratch. Writes
+    /// only the first grid-length entries, and leaves output untouched on error.
+    pub fn transform_with_scratch(
+        &self,
+        normals: &[f64],
+        out: &mut [f64],
+        scratch: &mut [f64],
+    ) -> Result<(), crate::BridgeError> {
+        let n = self.times.len();
+        if normals.len() < n || out.len() < n || scratch.len() < n {
+            return Err(crate::BridgeError::BufferLength);
+        }
+        self.increments(|k| normals[k], scratch)?;
+        out[..n].copy_from_slice(&scratch[..n]);
+        Ok(())
+    }
+
     pub fn transform(&self, normals: &[f64], out: &mut [f64]) {
         let n = self.times.len();
-        if n == 0 {
-            return;
-        }
-        assert!(
-            normals.len() >= n && out.len() >= n,
-            "BrownianBridge::transform requires one normal and output slot per time"
-        );
-        let mut w_stack = [0.0f64; 64];
-        let mut w_heap;
-        let w: &mut [f64] = if n <= 64 {
-            &mut w_stack[..n]
+        let mut stack = [0.; 64];
+        let mut heap;
+        let w = if n <= 64 {
+            &mut stack[..n]
         } else {
-            w_heap = vec![0.0; n];
-            &mut w_heap
+            heap = vec![0.; n];
+            &mut heap
         };
-        w[n - 1] = self.times[n - 1].sqrt() * normals[0];
-        for (k, &(l, r, m, wl, wr, sig)) in self.steps.iter().enumerate() {
-            if k + 1 >= normals.len() {
-                break;
-            }
-            let left = l.map_or(0., |i| w[i]);
-            w[m] = wl * left + wr * w[r] + sig * normals[k + 1];
-        }
-        let mut prev = 0.;
-        for i in 0..n {
-            out[i] = w[i] - prev;
-            prev = w[i];
-        }
+        self.transform_with_scratch(normals, out, w)
+            .expect("valid Brownian bridge buffers, grid and increments");
     }
 }
