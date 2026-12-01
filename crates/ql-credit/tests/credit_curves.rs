@@ -1,0 +1,183 @@
+use ql_ad::{Dual2, Real};
+use ql_credit::*;
+use ql_curves::FlatForwardCurve;
+use ql_time::{Date, DayCounter};
+
+fn origin() -> Date {
+    Date::from_ymd(2024, 5, 15).unwrap()
+}
+
+fn near(a: f64, b: f64, tol: f64) {
+    assert!((a - b).abs() <= tol, "got {a} vs expected {b} (tol={tol})");
+}
+
+#[test]
+fn spreaded_and_factor_spreaded_hazard_curves_identities_and_guards() {
+    let d = origin();
+    let base = SurvivalProbabilityCurve::new(d, vec![1.0, 3.0, 5.0], vec![0.02, 0.035, 0.05]);
+
+    // Constant additive spread: S(t) = S_0(t) * exp(-s * t).
+    let s = 0.012;
+    let spreaded = SpreadedHazardRateCurve::try_new_constant(base.clone(), s).unwrap();
+    for t in [0.0, 0.4, 1.0, 2.2, 3.0, 4.7, 7.5] {
+        near(
+            spreaded.survival_probability(t),
+            base.survival_probability(t) * (-s * t).exp(),
+            1e-15,
+        );
+        near(spreaded.hazard_rate(t), base.hazard_rate(t) + s, 1e-15);
+        near(
+            spreaded.default_density(t),
+            spreaded.survival_probability(t) * spreaded.hazard_rate(t),
+            1e-15,
+        );
+    }
+
+    // Negative tightening spread is valid while h_0(t) + s >= 0 everywhere, rejected when < 0.
+    assert!(SpreadedHazardRateCurve::try_new_constant(base.clone(), -0.015).is_ok());
+    assert!(SpreadedHazardRateCurve::try_new_constant(base.clone(), -0.025).is_err());
+
+    // Piecewise spread with distinct interior knots [0.5, 2.0, 4.0].
+    let pw = SpreadedHazardRateCurve::try_new_piecewise(
+        base.clone(),
+        vec![0.5, 2.0, 4.0],
+        vec![0.005, -0.01, 0.02],
+    )
+    .unwrap();
+    assert_eq!(pw.pillar_times(), &[0.5, 1.0, 2.0, 3.0, 4.0, 5.0]);
+    // Integral of base + pw up to t = 2.5:
+    // (0,0.5]: 0.02+0.005=0.025 -> 0.0125
+    // (0.5,1.0]: 0.02-0.01=0.01 -> 0.005
+    // (1.0,2.0]: 0.035-0.01=0.025 -> 0.025
+    // (2.0,2.5]: 0.035+0.02=0.055 -> 0.0275 => sum = 0.070.
+    near(pw.survival_probability(2.5), (-0.070f64).exp(), 1e-15);
+    near(
+        pw.default_probability(0.5, 2.5),
+        pw.survival_probability(0.5) - pw.survival_probability(2.5),
+        1e-15,
+    );
+
+    // Constant multiplicative factor: S(t) = S_0(t)^alpha.
+    let alpha = 1.75;
+    let factored = FactorSpreadedHazardRateCurve::try_new_constant(base.clone(), alpha).unwrap();
+    for t in [0.0, 0.8, 2.4, 6.0] {
+        near(
+            factored.survival_probability(t),
+            base.survival_probability(t).powf(alpha),
+            1e-15,
+        );
+    }
+    let rel = FactorSpreadedHazardRateCurve::try_new_relative_spread(base.clone(), 0.75).unwrap();
+    near(
+        rel.survival_probability(4.2),
+        factored.survival_probability(4.2),
+        1e-15,
+    );
+    assert!(FactorSpreadedHazardRateCurve::try_new_constant(base, -0.1).is_err());
+
+    // Dual2 AD propagation through SpreadedHazardRateCurve into IsdaCdsEngine.
+    type D = Dual2<2>;
+    let h0 = D::variable(0.02, 0);
+    let sp = D::variable(0.01, 1);
+    let base_ad = SurvivalProbabilityCurve::new(d, vec![5.0], vec![h0]);
+    let spr_ad = SpreadedHazardRateCurve::try_new_constant(base_ad, sp).unwrap();
+    let s3 = spr_ad.survival_probability(3.0);
+    near(s3.val, (-0.09f64).exp(), 1e-15);
+    near(s3.d1[0], -3.0 * (-0.09f64).exp(), 1e-15);
+    near(s3.d1[1], -3.0 * (-0.09f64).exp(), 1e-15);
+    near(s3.d2[0][1], 9.0 * (-0.09f64).exp(), 1e-14);
+
+    let disc = FlatForwardCurve::new(d, D::from_value(0.04));
+    let cds = CreditDefaultSwap {
+        side: ProtectionSide::Buyer,
+        notional: 1_000_000.0,
+        running_spread: 0.01,
+        recovery_rate: 0.4,
+        payment_times: vec![1.0, 2.0, 3.0],
+        accrual_fractions: vec![1.0, 1.0, 1.0],
+    };
+    let pv = IsdaCdsEngine::try_price(&cds, &disc, spr_ad.as_survival_curve()).unwrap();
+    near(pv.npv.d1[0], pv.npv.d1[1], 1e-9);
+}
+
+#[test]
+fn interpolated_default_density_curve_backward_flat_and_linear() {
+    let d = origin();
+
+    // Backward-flat unconditional density: p(t) = 0.02 on (0, 2], 0.03 on (2, 5].
+    let bf = InterpolatedDefaultDensityCurve::try_new(
+        d,
+        vec![2.0, 5.0],
+        vec![0.02, 0.03],
+        DefaultDensityInterpolation::BackwardFlat,
+    )
+    .unwrap();
+    near(bf.survival_probability(0.0), 1.0, 0.0);
+    near(bf.survival_probability(1.5), 1.0 - 0.03, 1e-15);
+    near(bf.survival_probability(3.5), 1.0 - (0.04 + 0.045), 1e-15);
+    near(bf.survival_probability(5.0), 0.87, 1e-15);
+    near(bf.max_survivable_time(), 5.0 + 0.87 / 0.03, 1e-12);
+    assert!(bf.try_survival_probability(35.0).is_err());
+
+    // Piecewise-linear unconditional density starting at t = 0:
+    // p(0) = 0.01, p(2) = 0.03, p(5) = 0.06 => integral(2) = 0.04, integral(5) = 0.04 + 0.135 = 0.175.
+    let dates = [d, d.add_days(730), d.add_days(1825)];
+    let lin = InterpolatedDefaultDensityCurve::from_dates(
+        &dates,
+        vec![0.01, 0.03, 0.06],
+        DayCounter::Act365Fixed,
+        DefaultDensityInterpolation::Linear,
+    )
+    .unwrap();
+    near(lin.survival_probability(2.0), 0.96, 1e-15);
+    near(lin.survival_probability(5.0), 0.825, 1e-15);
+
+    // Verify -S'(t) == p(t), S(t) * h(t) == p(t), and conditional survival factorization.
+    let eps = 1e-5;
+    for t in [0.4, 1.3, 2.7, 4.4] {
+        let num_deriv =
+            -(lin.survival_probability(t + eps) - lin.survival_probability(t - eps)) / (2.0 * eps);
+        near(num_deriv, lin.default_density(t), 1e-10);
+        near(
+            lin.survival_probability(t) * lin.hazard_rate(t),
+            lin.default_density(t),
+            1e-15,
+        );
+    }
+    let s1 = lin.survival_probability(1.2);
+    let s2 = lin.survival_probability(3.8);
+    let q12 = lin.conditional_default_probability(1.2, 3.8);
+    near(s1 * (1.0 - q12), s2, 1e-15);
+    near(lin.default_probability(1.2, 3.8), s1 - s2, 1e-15);
+
+    // Reject density curves whose cumulative default mass reaches or exceeds 1.0 on [0, max_time].
+    assert!(
+        InterpolatedDefaultDensityCurve::try_new(
+            d,
+            vec![0.0, 4.0],
+            vec![0.2, 0.3],
+            DefaultDensityInterpolation::Linear,
+        )
+        .is_err()
+    );
+
+    // Dual2 sensitivities wrt density nodes.
+    type D = Dual2<2>;
+    let p0 = D::variable(0.01, 0);
+    let p1 = D::variable(0.03, 1);
+    let lin_ad = InterpolatedDefaultDensityCurve::try_new(
+        d,
+        vec![0.0, 2.0],
+        vec![p0, p1],
+        DefaultDensityInterpolation::Linear,
+    )
+    .unwrap();
+    // At t = 1.0: p(1) = 0.5*p0 + 0.5*p1; integral(1) = 0.75*p0 + 0.25*p1 = 0.015; S(1) = 0.985.
+    let s_ad = lin_ad.survival_probability(1.0);
+    near(s_ad.val, 0.985, 1e-15);
+    near(s_ad.d1[0], -0.75, 1e-15);
+    near(s_ad.d1[1], -0.25, 1e-15);
+    let h_ad = lin_ad.hazard_rate(1.0);
+    near(h_ad.val, 0.02 / 0.985, 1e-15);
+    assert!(h_ad.all_lanes_finite());
+}

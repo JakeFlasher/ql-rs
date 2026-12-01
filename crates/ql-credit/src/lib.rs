@@ -1974,3 +1974,12 @@ pub use dated_cds_option::*;
 
 pub mod dated_nth_default;
 pub use dated_nth_default::*;
+
+pub mod credit_curves;
+pub use credit_curves::*;
+pub mod credit_risk_plus;
+pub use credit_risk_plus::*;
+pub mod dated_risky_asw;
+pub use dated_risky_asw::*;
+pub mod saddlepoint_loss;
+pub use saddlepoint_loss::*;

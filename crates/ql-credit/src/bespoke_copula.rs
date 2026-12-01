@@ -1047,9 +1047,10 @@ mod rank_pair;
 pub use mo_rank::MoRankSettlement;
 
 /// Conditional independence scenario `(weight, p_1, ..., p_N)`.
-struct ConditionalScenario<T: Real> {
-    weight: T,
-    cond_probs: Vec<T>,
+#[derive(Clone, Debug)]
+pub(crate) struct ConditionalScenario<T: Real> {
+    pub(crate) weight: T,
+    pub(crate) cond_probs: Vec<T>,
 }
 
 fn resolve_loadings<T: Real>(
@@ -1175,7 +1176,7 @@ fn calibrate_double_t_threshold<T: Real>(
     .map_err(|e| BespokeCopulaError::SolverFailed(e.to_string()))
 }
 
-fn build_non_mo_scenarios<T: Real>(
+pub(crate) fn build_non_mo_scenarios<T: Real>(
     default_probs: &[T],
     copula: &FactorCopulaFamily<T>,
 ) -> Result<Vec<ConditionalScenario<T>>, BespokeCopulaError> {

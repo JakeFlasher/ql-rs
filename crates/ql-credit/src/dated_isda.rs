@@ -175,6 +175,34 @@ impl<T: Real> IsdaDiscount<T> {
         }
     }
 }
+
+impl<T: Real> YieldTermStructure<T> for IsdaDiscount<T> {
+    fn reference_date(&self) -> Date {
+        Self::reference_date(self)
+    }
+
+    fn discount_factor(&self, t: f64) -> T {
+        Self::discount_factor(self, t)
+    }
+
+    fn zero_rate(&self, t: f64) -> T {
+        match self {
+            Self::Flat(c) => c.zero_rate(t),
+            Self::LogLinear(c) => c.zero_rate(t),
+        }
+    }
+
+    fn instantaneous_forward(&self, t: f64) -> T {
+        match self {
+            Self::Flat(c) => c.instantaneous_forward(t),
+            Self::LogLinear(c) => c.instantaneous_forward(t),
+        }
+    }
+
+    fn integration_knots(&self) -> &[f64] {
+        self.knots()
+    }
+}
 fn valid_times(ts: &[f64]) -> bool {
     !ts.is_empty()
         && ts.iter().all(|&x| x > 0. && x.is_finite())
