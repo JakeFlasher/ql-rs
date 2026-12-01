@@ -290,6 +290,12 @@ fn resolve_amortizing_principal(
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+enum ScheduleCouponKind {
+    Ibor(IborCouponConvention),
+    Overnight(OvernightConvention),
+}
+
 impl DatedFloatingRateBond {
     /// Construct a floating-rate bond from explicit coupons and principal repayments.
     pub fn try_new(
@@ -361,9 +367,8 @@ impl DatedFloatingRateBond {
         })
     }
 
-    /// Build a bullet or amortizing IBOR floating-rate bond from an accrual schedule.
     #[allow(clippy::too_many_arguments)]
-    pub fn from_ibor_schedule(
+    fn from_schedule_kind(
         issue_date: Option<Date>,
         schedule: &Schedule,
         tenor: Period,
@@ -372,7 +377,7 @@ impl DatedFloatingRateBond {
         notionals: &[f64],
         gearings: &[f64],
         spreads: &[f64],
-        coupon_convention: IborCouponConvention,
+        kind: ScheduleCouponKind,
         pay: FloatingBondPayments<'_>,
     ) -> Result<Self, DatedFloatingBondError> {
         let dates = schedule.dates();
@@ -397,15 +402,31 @@ impl DatedFloatingRateBond {
             let payment_date =
                 pay.calendar
                     .try_advance(w[1], Period::Days(lag), pay.convention, false)?;
-            let mut c = IborCoupon::resolve(
-                Arc::clone(&index),
-                w[0],
-                w[1],
-                payment_date,
-                payment_dc.clone(),
-                Some(refs[i]),
-                coupon_convention,
-            )?;
+            let mut coupon = match kind {
+                ScheduleCouponKind::Ibor(conv) => {
+                    FloatingBondCouponKind::Ibor(IborCoupon::resolve(
+                        Arc::clone(&index),
+                        w[0],
+                        w[1],
+                        payment_date,
+                        payment_dc.clone(),
+                        Some(refs[i]),
+                        conv,
+                    )?)
+                }
+                ScheduleCouponKind::Overnight(conv) => {
+                    FloatingBondCouponKind::Overnight(OvernightCoupon::resolve_with_periods(
+                        Arc::clone(&index),
+                        w[0],
+                        w[1],
+                        payment_date,
+                        payment_dc.clone(),
+                        conv,
+                        Some(refs[i]),
+                        None,
+                    )?)
+                }
+            };
             if let Some((ex_cal, ex_days)) = pay.ex_coupon_days
                 && ex_days > 0
             {
@@ -417,11 +438,18 @@ impl DatedFloatingRateBond {
                     BusinessDayConvention::Preceding,
                     false,
                 )?;
-                c = c.with_ex_coupon_date(ex_date)?;
+                coupon = match coupon {
+                    FloatingBondCouponKind::Ibor(c) => {
+                        FloatingBondCouponKind::Ibor(c.with_ex_coupon_date(ex_date)?)
+                    }
+                    FloatingBondCouponKind::Overnight(c) => {
+                        FloatingBondCouponKind::Overnight(c.with_ex_coupon_date(ex_date)?)
+                    }
+                };
             }
             payment_dates.push(payment_date);
             coupons.push(DatedFloatingBondCoupon {
-                coupon: FloatingBondCouponKind::Ibor(c),
+                coupon,
                 notional: expanded_notionals[i],
                 gearing: expanded_gearings[i],
                 spread: expanded_spreads[i],
@@ -433,6 +461,34 @@ impl DatedFloatingRateBond {
             pay.redemptions_per_100,
         )?;
         Self::try_new(issue, coupons, principal)
+    }
+
+    /// Build a bullet or amortizing IBOR floating-rate bond from an accrual schedule.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_ibor_schedule(
+        issue_date: Option<Date>,
+        schedule: &Schedule,
+        tenor: Period,
+        index: Arc<RateIndex>,
+        payment_dc: DayCounter,
+        notionals: &[f64],
+        gearings: &[f64],
+        spreads: &[f64],
+        coupon_convention: IborCouponConvention,
+        pay: FloatingBondPayments<'_>,
+    ) -> Result<Self, DatedFloatingBondError> {
+        Self::from_schedule_kind(
+            issue_date,
+            schedule,
+            tenor,
+            index,
+            payment_dc,
+            notionals,
+            gearings,
+            spreads,
+            ScheduleCouponKind::Ibor(coupon_convention),
+            pay,
+        )
     }
 
     /// Build a bullet or amortizing overnight-indexed floating-rate bond from an accrual schedule.
@@ -449,65 +505,18 @@ impl DatedFloatingRateBond {
         overnight_convention: OvernightConvention,
         pay: FloatingBondPayments<'_>,
     ) -> Result<Self, DatedFloatingBondError> {
-        let dates = schedule.dates();
-        if dates.len() < 2 || notionals.is_empty() {
-            return Err(DatedFloatingBondError::InvalidTerms);
-        }
-        let n = dates.len() - 1;
-        let issue = issue_date.unwrap_or(dates[0]);
-        if issue > dates[0] {
-            return Err(DatedFloatingBondError::InvalidDates);
-        }
-        let expanded_notionals = expand_param(notionals, n, 0.0)?;
-        let expanded_gearings = expand_param(gearings, n, 1.0)?;
-        let expanded_spreads = expand_param(spreads, n, 0.0)?;
-        let refs = schedule.floating_coupon_reference_periods(tenor, pay.convention)?;
-        let lag = i32::try_from(pay.payment_lag_days)
-            .map_err(|_| DatedFloatingBondError::InvalidDates)?;
-
-        let mut coupons = Vec::with_capacity(n);
-        let mut payment_dates = Vec::with_capacity(n);
-        for (i, w) in dates.windows(2).enumerate() {
-            let payment_date =
-                pay.calendar
-                    .try_advance(w[1], Period::Days(lag), pay.convention, false)?;
-            let mut c = OvernightCoupon::resolve_with_periods(
-                Arc::clone(&index),
-                w[0],
-                w[1],
-                payment_date,
-                payment_dc.clone(),
-                overnight_convention,
-                Some(refs[i]),
-                None,
-            )?;
-            if let Some((ex_cal, ex_days)) = pay.ex_coupon_days
-                && ex_days > 0
-            {
-                let ex_lag =
-                    i32::try_from(ex_days).map_err(|_| DatedFloatingBondError::InvalidDates)?;
-                let ex_date = ex_cal.try_advance(
-                    payment_date,
-                    Period::Days(-ex_lag),
-                    BusinessDayConvention::Preceding,
-                    false,
-                )?;
-                c = c.with_ex_coupon_date(ex_date)?;
-            }
-            payment_dates.push(payment_date);
-            coupons.push(DatedFloatingBondCoupon {
-                coupon: FloatingBondCouponKind::Overnight(c),
-                notional: expanded_notionals[i],
-                gearing: expanded_gearings[i],
-                spread: expanded_spreads[i],
-            });
-        }
-        let principal = resolve_amortizing_principal(
-            &expanded_notionals,
-            &payment_dates,
-            pay.redemptions_per_100,
-        )?;
-        Self::try_new(issue, coupons, principal)
+        Self::from_schedule_kind(
+            issue_date,
+            schedule,
+            tenor,
+            index,
+            payment_dc,
+            notionals,
+            gearings,
+            spreads,
+            ScheduleCouponKind::Overnight(overnight_convention),
+            pay,
+        )
     }
 
     pub fn issue_date(&self) -> Date {

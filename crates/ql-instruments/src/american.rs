@@ -16,17 +16,7 @@ fn european<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T, call: bool) -> T {
 }
 
 fn baw_hk<T: Real>(rate: T, expiry: T, variance: T) -> T {
-    let x = rate * expiry;
-    let e = if x.val().abs() <= 0.5 {
-        let mut e = T::one();
-        for k in (2..=25).rev() {
-            e = T::one() - x * e / k as f64;
-        }
-        e
-    } else {
-        -(-x).exp_m1() / x
-    };
-    T::from_f64(2.0) / (variance * expiry * e)
+    T::from_f64(2.0) / (variance * expiry * ql_math::ou_moments::decay_ratio(rate * expiry))
 }
 
 fn critical_call(spot: f64, strike: f64, rate: f64, div: f64, vol: f64, expiry: f64) -> f64 {
@@ -75,54 +65,41 @@ fn critical_call(spot: f64, strike: f64, rate: f64, div: f64, vol: f64, expiry: 
     }
 }
 
-fn baw_call<T: Real>(spot: T, strike: T, rate: T, div: T, vol: T, expiry: T) -> T {
-    if expiry.val() <= 0.0 || vol.val() <= 0.0 {
-        return (spot - strike).max_val(T::zero());
-    }
-    if div.val() <= 0.0 {
-        return european(spot, strike, rate, div, vol, expiry, true);
-    }
-    let root = critical_call(
-        spot.val(),
-        strike.val(),
-        rate.val(),
-        div.val(),
-        vol.val(),
-        expiry.val(),
-    );
-    if spot.val() >= root {
-        return spot - strike;
-    }
-    let sig2 = vol * vol;
-    let n = (rate - div) * 2.0 / sig2;
-    let h_k = baw_hk(rate, expiry, sig2);
-    let q2 = (-(n - T::one()) + ((n - T::one()) * (n - T::one()) + h_k * 4.0).sqrt()) / 2.0;
-    let vol_sqrt_t = vol * expiry.sqrt();
-    let drift_t = (rate - div + sig2 * 0.5) * expiry;
-    let df_div = (-div * expiry).exp();
+#[allow(clippy::too_many_arguments)]
+fn lift_critical_spot<T: Real>(
+    root: f64,
+    strike: T,
+    rate: T,
+    div: T,
+    vol: T,
+    expiry: T,
+    q: T,
+    vol_sqrt_t: T,
+    drift_t: T,
+    df_div: T,
+    is_call: bool,
+    clamp_call_slope: bool,
+) -> T {
+    let sign = if is_call { 1.0 } else { -1.0 };
     let residual = |x: T| {
         let d1 = ((x / strike).ln() + drift_t) / vol_sqrt_t;
-        x - strike
-            - european(x, strike, rate, div, vol, expiry, true)
-            - x / q2 * (T::one() - df_div * d1.norm_cdf())
+        (x - strike) * sign
+            - european(x, strike, rate, div, vol, expiry, is_call)
+            - (x / q) * sign * (T::one() - df_div * (d1 * sign).norm_cdf())
     };
     let x = T::from_f64(root);
     let d1 = ((x / strike).ln() + drift_t) / vol_sqrt_t;
-    let delta = df_div * d1.norm_cdf();
+    let delta = df_div * (d1 * sign).norm_cdf();
     let pdf = d1.norm_pdf();
-    let dres = (T::one() - T::one() / q2) * (T::one() - delta) + df_div * pdf / (q2 * vol_sqrt_t);
+    let mut fx =
+        (T::one() - T::one() / q) * (T::one() - delta) * sign + df_div * pdf / (q * vol_sqrt_t);
+    if is_call && clamp_call_slope {
+        fx = fx.max_val(T::from_f64(1e-14));
+    }
     let a = df_div * pdf / vol_sqrt_t;
     let gamma_e = a / x;
-    let d2res = -gamma_e - (-a / x + a * d1 / (x * vol_sqrt_t)) / q2;
-    let star = ift_lift_1d(
-        root,
-        residual,
-        dres.max_val(T::from_f64(1e-14)),
-        d2res.val(),
-    );
-    let d1s = ((star / strike).ln() + drift_t) / vol_sqrt_t;
-    let a2 = star / q2 * (T::one() - df_div * d1s.norm_cdf());
-    european(spot, strike, rate, div, vol, expiry, true) + a2 * (spot / star).pow(q2)
+    let fxx = -gamma_e - ((-a / x + a * d1 / (x * vol_sqrt_t)) / q) * sign;
+    ift_lift_1d(root, residual, fx, fxx.val())
 }
 
 fn critical_put(_spot: f64, strike: f64, rate: f64, div: f64, vol: f64, expiry: f64) -> f64 {
@@ -158,47 +135,40 @@ fn critical_put(_spot: f64, strike: f64, rate: f64, div: f64, vol: f64, expiry: 
     })
 }
 
-fn baw_put<T: Real>(spot: T, strike: T, rate: T, div: T, vol: T, expiry: T) -> T {
+fn baw_price<T: Real>(spot: T, strike: T, rate: T, div: T, vol: T, expiry: T, is_call: bool) -> T {
+    let sign = if is_call { 1.0 } else { -1.0 };
     if expiry.val() <= 0.0 || vol.val() <= 0.0 {
-        return (strike - spot).max_val(T::zero());
+        return ((spot - strike) * sign).max_val(T::zero());
     }
-    let v2 = vol * vol;
-    let n = (rate - div) * 2.0 / v2;
-    let hk = baw_hk(rate, expiry, v2);
-    let q1 = (-(n - T::one()) - ((n - T::one()) * (n - T::one()) + hk * 4.0).sqrt()) / 2.0;
-    let root = critical_put(
+    if is_call && div.val() <= 0.0 {
+        return european(spot, strike, rate, div, vol, expiry, true);
+    }
+    let root = BaroneAdesiWhaleyEngine::critical_spot(
         spot.val(),
         strike.val(),
         rate.val(),
         div.val(),
         vol.val(),
         expiry.val(),
+        is_call,
     );
-    if spot.val() <= root {
-        return strike - spot;
+    if (spot.val() - root) * sign >= 0.0 {
+        return (spot - strike) * sign;
     }
+    let v2 = vol * vol;
+    let n = (rate - div) * 2.0 / v2;
+    let hk = baw_hk(rate, expiry, v2);
+    let disc = ((n - T::one()) * (n - T::one()) + hk * 4.0).sqrt();
+    let q = (T::one() - n + disc * sign) / 2.0;
     let vol_sqrt_t = vol * expiry.sqrt();
     let drift_t = (rate - div + v2 * 0.5) * expiry;
     let df_div = (-div * expiry).exp();
-    let residual = |x: T| {
-        let d1 = ((x / strike).ln() + drift_t) / vol_sqrt_t;
-        strike - x - european(x, strike, rate, div, vol, expiry, false)
-            + x / q1 * (T::one() - df_div * (-d1).norm_cdf())
-    };
-    let x = T::from_f64(root);
-    let d1 = ((x / strike).ln() + drift_t) / vol_sqrt_t;
-    let d = df_div * (-d1).norm_cdf();
-    let pdf = d1.norm_pdf();
-    let fx = -(T::one() - T::one() / q1) * (T::one() - d) + df_div * pdf / (q1 * vol_sqrt_t);
-    // second derivative of the residual, assembled from the BS gamma and the
-    // analytic derivative of the boundary term.
-    let a = df_div * pdf / vol_sqrt_t;
-    let gamma_e = a / x;
-    let fxx = -gamma_e + (-a / x + a * d1 / (x * vol_sqrt_t)) / q1;
-    let star = ift_lift_1d(root, residual, fx, fxx.val());
+    let star = lift_critical_spot(
+        root, strike, rate, div, vol, expiry, q, vol_sqrt_t, drift_t, df_div, is_call, true,
+    );
     let ds = ((star / strike).ln() + drift_t) / vol_sqrt_t;
-    let acoef = -star / q1 * (T::one() - df_div * (-ds).norm_cdf());
-    european(spot, strike, rate, div, vol, expiry, false) + acoef * (spot / star).pow(q1)
+    let acoef = (star / q) * sign * (T::one() - df_div * (ds * sign).norm_cdf());
+    european(spot, strike, rate, div, vol, expiry, is_call) + acoef * (spot / star).pow(q)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -228,11 +198,7 @@ impl BaroneAdesiWhaleyEngine {
         expiry: T,
         is_call: bool,
     ) -> T {
-        if is_call {
-            baw_call(spot, strike, rate, div, vol, expiry)
-        } else {
-            baw_put(spot, strike, rate, div, vol, expiry)
-        }
+        baw_price(spot, strike, rate, div, vol, expiry, is_call)
     }
 }
 
@@ -414,122 +380,73 @@ impl JuQuadraticEngine {
         expiry: T,
         is_call: bool,
     ) -> T {
-        fn ju_call<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T) -> T {
-            if t.val() <= 0.0 || v.val() <= 0.0 || q.val() <= 0.0 {
-                return european(s, k, r, q, v, t, true);
-            }
-            let root = critical_call(s.val(), k.val(), r.val(), q.val(), v.val(), t.val());
-            if s.val() >= root {
-                return s - k;
-            }
-            let v2 = v * v;
-            let n = (r - q) * 2.0 / v2;
-            let beta = n;
-            let sqrt_t = t.sqrt();
-            let vol_sqrt_t = v * sqrt_t;
-            let drift_t = (r - q + v2 * 0.5) * t;
-            let df_q = (-q * t).exp();
-            let df_r = (-r * t).exp();
-            let h = T::one() - df_r;
-            let alpha_over_h = baw_hk(r, t, v2);
-            let disc = ((beta - T::one()) * (beta - T::one()) + alpha_over_h * 4.0).sqrt();
-            let q2 = (-(beta - T::one()) + disc) * 0.5;
-            let residual = |x: T| {
-                let d1 = ((x / k).ln() + drift_t) / vol_sqrt_t;
-                x - k
-                    - european(x, k, r, q, v, t, true)
-                    - x / q2 * (T::one() - df_q * d1.norm_cdf())
-            };
-            let star0 = root.max(k.val() * (1.0 + 1e-10));
-            let star_t = T::from_f64(star0);
-            let d1s0 = ((star_t / k).ln() + drift_t) / vol_sqrt_t;
-            let dlt = df_q * d1s0.norm_cdf();
-            let pdf = d1s0.norm_pdf();
-            let f_x =
-                (T::one() - T::one() / q2) * (T::one() - dlt) + df_q * pdf / (q2 * vol_sqrt_t);
-            let a = df_q * pdf / vol_sqrt_t;
-            let gamma_e = a / star_t;
-            let f_xx = -gamma_e - (-a / star_t + a * d1s0 / (star_t * vol_sqrt_t)) / q2;
-            let star = ift_lift_1d(star0, residual, f_x, f_xx.val());
-            let d1s = ((star / k).ln() + drift_t) / vol_sqrt_t;
-            let pdf_s = d1s.norm_pdf();
-            let euro_star = european(star, k, r, q, v, t, true);
-            let h_a = star - k - euro_star;
-            let ell = (s / star).ln();
-            let d_ve_dt = -q * star * df_q * d1s.norm_cdf()
-                + r * k * df_r * (d1s - vol_sqrt_t).norm_cdf()
-                + star * df_q * pdf_s * v / (sqrt_t * 2.0);
-            let disc0 = df_r;
-            let alpha_lambda_prime = -alpha_over_h * alpha_over_h / disc;
-            let alpha_ve_h = T::from_f64(2.0) / (v2 * disc0) * d_ve_dt;
-            let denom_l = disc;
-            let bju = (T::one() - h) * alpha_lambda_prime / (T::from_f64(2.0) * denom_l);
-            let cju = -((T::one() - h) / denom_l)
-                * (alpha_ve_h / h_a + alpha_over_h + alpha_lambda_prime / denom_l);
-            let den = T::one() - bju * ell * ell - cju * ell;
-            european(s, k, r, q, v, t, true) + h_a * (s / star).pow(q2) / den
-        }
-        fn ju_put_direct<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T) -> T {
-            if t.val() <= 0.0 || v.val() <= 0.0 || (r.val() <= 0.0 && r.val() <= q.val()) {
-                return european(s, k, r, q, v, t, false);
-            }
-            let v2 = v * v;
-            let beta = (r - q) * 2.0 / v2;
-            let sqrt_t = t.sqrt();
-            let vol_sqrt_t = v * sqrt_t;
-            let drift_t = (r - q + v2 * 0.5) * t;
-            let df_q = (-q * t).exp();
-            let df_r = (-r * t).exp();
-            let h = T::one() - df_r;
-            let alpha_over_h = baw_hk(r, t, v2);
-            let beta_m_one = beta - T::one();
-            let disc = (beta_m_one * beta_m_one + alpha_over_h * 4.0).sqrt();
-            let lambda = (T::one() - beta - disc) * 0.5;
-            let root = critical_put(s.val(), k.val(), r.val(), q.val(), v.val(), t.val());
-            if s.val() <= root {
-                return (k - s).max_val(european(s, k, r, q, v, t, false));
-            }
-            let residual = |x: T| {
-                let d1 = ((x / k).ln() + drift_t) / vol_sqrt_t;
-                let euro = european(x, k, r, q, v, t, false);
-                k - x - euro + x / lambda * (T::one() - df_q * (-d1).norm_cdf())
-            };
-            let x = T::from_f64(root);
-            let d1 = ((x / k).ln() + drift_t) / vol_sqrt_t;
-            let d = df_q * (-d1).norm_cdf();
-            let pdf = d1.norm_pdf();
-            let fx = -(T::one() - T::one() / lambda) * (T::one() - d)
-                + df_q * pdf / (lambda * vol_sqrt_t);
-            let a = df_q * pdf / vol_sqrt_t;
-            let gamma_e = a / x;
-            let fxx = -gamma_e + (-a / x + a * d1 / (x * vol_sqrt_t)) / lambda;
-            let star = ift_lift_1d(root, residual, fx, fxx.val());
-            let d1s = ((star / k).ln() + drift_t) / vol_sqrt_t;
-            let pdf_s = d1s.norm_pdf();
-            let euro_star = european(star, k, r, q, v, t, false);
-            let h_a = k - star - euro_star;
-            let theta = q * star * df_q * (-d1s).norm_cdf()
-                - r * k * df_r * (-d1s + vol_sqrt_t).norm_cdf()
-                + star * df_q * pdf_s * v / (sqrt_t * 2.0);
-            let disc0 = df_r;
-            let alpha_lambda_prime = alpha_over_h * alpha_over_h / disc;
-            let alpha_ve_h = T::from_f64(2.0) / (v2 * disc0) * theta;
-            let denom = -disc;
-            let bju = (T::one() - h) * alpha_lambda_prime / (denom * 2.0);
-            let cju = -((T::one() - h) / denom)
-                * (alpha_ve_h / h_a + alpha_over_h + alpha_lambda_prime / denom);
-            let ell = (s / star).ln();
-            let chi = bju * ell * ell + cju * ell;
-            european(s, k, r, q, v, t, false) + h_a * (s / star).pow(lambda) / (T::one() - chi)
-        }
-        if is_call {
-            ju_call(spot, strike, rate, div, vol, expiry)
+        // Direct sign-symmetric Ju construction keeps h = 1 - exp(-rT) tied to the
+        // domestic rate for puts instead of swapping (r, q) via call duality.
+        let sign = if is_call { 1.0 } else { -1.0 };
+        let european_only = if is_call {
+            div.val() <= 0.0
         } else {
-            // Direct negative-root Ju construction.  In particular this keeps
-            // h=1-exp(-rT) tied to the domestic rate instead of changing it
-            // through call duality when the stock has zero dividends.
-            ju_put_direct(spot, strike, rate, div, vol, expiry)
+            rate.val() <= 0.0 && rate.val() <= div.val()
+        };
+        if expiry.val() <= 0.0 || vol.val() <= 0.0 || european_only {
+            return european(spot, strike, rate, div, vol, expiry, is_call);
         }
+        let root = BaroneAdesiWhaleyEngine::critical_spot(
+            spot.val(),
+            strike.val(),
+            rate.val(),
+            div.val(),
+            vol.val(),
+            expiry.val(),
+            is_call,
+        );
+        if (spot.val() - root) * sign >= 0.0 {
+            let intrinsic = (spot - strike) * sign;
+            return if is_call {
+                intrinsic
+            } else {
+                intrinsic.max_val(european(spot, strike, rate, div, vol, expiry, false))
+            };
+        }
+        let v2 = vol * vol;
+        let beta = (rate - div) * 2.0 / v2;
+        let sqrt_t = expiry.sqrt();
+        let vol_sqrt_t = vol * sqrt_t;
+        let drift_t = (rate - div + v2 * 0.5) * expiry;
+        let df_q = (-div * expiry).exp();
+        let df_r = (-rate * expiry).exp();
+        let h = T::one() - df_r;
+        let alpha_over_h = baw_hk(rate, expiry, v2);
+        let beta_m_one = beta - T::one();
+        let disc = (beta_m_one * beta_m_one + alpha_over_h * 4.0).sqrt();
+        let lambda = (T::one() - beta + disc * sign) * 0.5;
+        let star0 = if is_call {
+            root.max(strike.val() * (1.0 + 1e-10))
+        } else {
+            root
+        };
+        let star = lift_critical_spot(
+            star0, strike, rate, div, vol, expiry, lambda, vol_sqrt_t, drift_t, df_q, is_call,
+            false,
+        );
+        let d1s = ((star / strike).ln() + drift_t) / vol_sqrt_t;
+        let pdf_s = d1s.norm_pdf();
+        let euro_star = european(star, strike, rate, div, vol, expiry, is_call);
+        let h_a = (star - strike) * sign - euro_star;
+        let d_ve_dt = (-div * star * df_q * (d1s * sign).norm_cdf()
+            + rate * strike * df_r * ((d1s - vol_sqrt_t) * sign).norm_cdf())
+            * sign
+            + star * df_q * pdf_s * vol / (sqrt_t * 2.0);
+        let alpha_lambda_prime = -alpha_over_h * alpha_over_h / disc * sign;
+        let alpha_ve_h = T::from_f64(2.0) / (v2 * df_r) * d_ve_dt;
+        let denom = disc * sign;
+        let bju = (T::one() - h) * alpha_lambda_prime / (denom * 2.0);
+        let cju = -((T::one() - h) / denom)
+            * (alpha_ve_h / h_a + alpha_over_h + alpha_lambda_prime / denom);
+        let ell = (spot / star).ln();
+        let den = T::one() - bju * ell * ell - cju * ell;
+        european(spot, strike, rate, div, vol, expiry, is_call)
+            + h_a * (spot / star).pow(lambda) / den
     }
 }
 

@@ -6,9 +6,10 @@
 
 use std::sync::LazyLock;
 
-use nalgebra::{DMatrix, SymmetricEigen};
 use ql_instruments::OptionType;
-use ql_math::{Interpolator1D, NaturalCubicSpline, inv_norm_cdf_f64, solve_tridiagonal};
+use ql_math::{
+    Interpolator1D, NaturalCubicSpline, gauss_laguerre, inv_norm_cdf_f64, solve_tridiagonal,
+};
 
 use crate::CommodityError;
 use crate::power_spike_processes::{ExtOuWithJumpsParams, ExtendedOuParams};
@@ -66,32 +67,9 @@ impl FdSchemeConfig {
 }
 
 fn compute_gauss_laguerre(n: usize) -> (Vec<f64>, Vec<f64>) {
-    if n == 0 {
-        return (Vec::new(), Vec::new());
-    }
-    let mat = DMatrix::from_fn(n, n, |i, j| {
-        if i == j {
-            (2 * i + 1) as f64
-        } else if i + 1 == j {
-            j as f64
-        } else if j + 1 == i {
-            i as f64
-        } else {
-            0.0
-        }
-    });
-    let eig = SymmetricEigen::new(mat);
-    let mut pairs: Vec<(f64, f64)> = (0..n)
-        .map(|col| {
-            let lambda = eig.eigenvalues[col];
-            let v0 = eig.eigenvectors[(0, col)];
-            (lambda, v0 * v0)
-        })
-        .collect();
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let nodes = pairs.iter().map(|p| p.0).collect();
-    let weights = pairs.iter().map(|p| p.1).collect();
-    (nodes, weights)
+    let rule =
+        gauss_laguerre(n, 0.0).expect("Gauss-Laguerre quadrature with s = 0.0 is always valid");
+    (rule.nodes().to_vec(), rule.weights().to_vec())
 }
 
 static GAUSS_LAGUERRE_16: LazyLock<(Vec<f64>, Vec<f64>)> =

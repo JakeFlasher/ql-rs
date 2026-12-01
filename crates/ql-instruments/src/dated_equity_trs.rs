@@ -832,56 +832,52 @@ impl DatedEquityTotalReturnSwap {
             Ok(sum)
         };
         let target_0 = equity_cash.val();
-        let saved = ql_ad::TapeScope::try_with_active(|t| (t.len(), t.mark()));
-        let bracket_res = (|| -> Result<(f64, f64), DatedEquityTrsError> {
-            let scalar_res = |m_f64: f64| -> Result<f64, DatedEquityTrsError> {
-                let res = eval_cash(T::from_f64(m_f64));
-                if let Some((len, mark)) = saved {
-                    ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-                }
-                let v = res?.val() - target_0;
-                v.is_finite()
-                    .then_some(v)
-                    .ok_or(DatedEquityTrsError::InvalidValue)
-            };
-            let at_zero = scalar_res(0.0)?;
-            if at_zero == 0.0 {
-                let mut h = 1e-4_f64;
-                for _ in 0..64 {
-                    if let (Ok(rm), Ok(rp)) = (scalar_res(-h), scalar_res(h))
-                        && (rm == 0.0
-                            || rp == 0.0
-                            || rm.is_sign_positive() != rp.is_sign_positive())
-                    {
-                        return Ok((-h, h));
+        let (a, b) =
+            ql_ad::TapeScope::rollback_on_err(|| -> Result<(f64, f64), DatedEquityTrsError> {
+                let scalar_res = |m_f64: f64| -> Result<f64, DatedEquityTrsError> {
+                    let res = ql_ad::TapeScope::rollback_on_err(|| {
+                        Err::<std::convert::Infallible, _>(eval_cash(T::from_f64(m_f64)))
+                    })
+                    .unwrap_err();
+                    let v = res?.val() - target_0;
+                    v.is_finite()
+                        .then_some(v)
+                        .ok_or(DatedEquityTrsError::InvalidValue)
+                };
+                let at_zero = scalar_res(0.0)?;
+                if at_zero == 0.0 {
+                    let mut h = 1e-4_f64;
+                    for _ in 0..64 {
+                        if let (Ok(rm), Ok(rp)) = (scalar_res(-h), scalar_res(h))
+                            && (rm == 0.0
+                                || rp == 0.0
+                                || rm.is_sign_positive() != rp.is_sign_positive())
+                        {
+                            return Ok((-h, h));
+                        }
+                        h *= 0.5;
                     }
-                    h *= 0.5;
+                    return Err(DatedEquityTrsError::NoFairMargin);
                 }
-                return Err(DatedEquityTrsError::NoFairMargin);
-            }
-            let dir = -at_zero.signum() * gearing.val().signum();
-            let mut good = 0.0;
-            let mut trial = 0.01 * dir;
-            let mut bad = None;
-            for _ in 0..1150 {
-                if !trial.is_finite() || trial == good {
-                    break;
-                }
-                match scalar_res(trial) {
-                    Ok(v) if v == 0.0 || v.is_sign_positive() != at_zero.is_sign_positive() => {
-                        return Ok((good.min(trial), good.max(trial)));
+                let dir = -at_zero.signum() * gearing.val().signum();
+                let mut good = 0.0;
+                let mut trial = 0.01 * dir;
+                let mut bad = None;
+                for _ in 0..1150 {
+                    if !trial.is_finite() || trial == good {
+                        break;
                     }
-                    Ok(_) => good = trial,
-                    Err(_) => bad = Some(trial),
+                    match scalar_res(trial) {
+                        Ok(v) if v == 0.0 || v.is_sign_positive() != at_zero.is_sign_positive() => {
+                            return Ok((good.min(trial), good.max(trial)));
+                        }
+                        Ok(_) => good = trial,
+                        Err(_) => bad = Some(trial),
+                    }
+                    trial = bad.map_or(2.0 * trial, |stop| good + 0.5 * (stop - good));
                 }
-                trial = bad.map_or(2.0 * trial, |stop| good + 0.5 * (stop - good));
-            }
-            Err(DatedEquityTrsError::NoFairMargin)
-        })();
-        if let Some((len, mark)) = saved.filter(|_| bracket_res.is_err()) {
-            ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-        }
-        let (a, b) = bracket_res?;
+                Err(DatedEquityTrsError::NoFairMargin)
+            })?;
         ql_math::brent_solve_ad(
             |m| {
                 eval_cash(m)

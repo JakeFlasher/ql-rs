@@ -109,6 +109,21 @@ fn check_dual_and_dual2_vs_fd<const N: usize>(
     }
 }
 
+macro_rules! check_ad_vs_fd {
+    ($x0:expr, $steps:expr, |$p:ident| $body:expr, $grad_rtol:expr, $hess_rtol:expr, $ctx:expr $(,)?) => {
+        check_dual_and_dual2_vs_fd(
+            $x0,
+            $steps,
+            |$p| $body,
+            |$p| $body,
+            |$p| $body,
+            $grad_rtol,
+            $hess_rtol,
+            $ctx,
+        )
+    };
+}
+
 // ============================================================================
 // 1. Andersen--Lake QD+ and QD-FP American Engines
 // ============================================================================
@@ -669,60 +684,24 @@ fn qd_american_dual_and_dual2_ad_vs_central_fd() {
         n: 9,
         p: 32,
     };
-    check_dual_and_dual2_vs_fd(
+    check_ad_vs_fd!(
         x0,
         steps,
-        |p| {
-            price_qd_fp_american(
-                &QdAmericanSpec {
-                    option_type: OptionType::Put,
-                    spot: p[0],
-                    strike: p[1],
-                    rate: p[2],
-                    div_yield: p[3],
-                    vol: p[4],
-                    expiry: p[5],
-                },
-                scheme,
-                QdFpEquation::FpB,
-            )
-            .unwrap()
-            .price
-        },
-        |p| {
-            price_qd_fp_american(
-                &QdAmericanSpec {
-                    option_type: OptionType::Put,
-                    spot: p[0],
-                    strike: p[1],
-                    rate: p[2],
-                    div_yield: p[3],
-                    vol: p[4],
-                    expiry: p[5],
-                },
-                scheme,
-                QdFpEquation::FpB,
-            )
-            .unwrap()
-            .price
-        },
-        |p| {
-            price_qd_fp_american(
-                &QdAmericanSpec {
-                    option_type: OptionType::Put,
-                    spot: p[0],
-                    strike: p[1],
-                    rate: p[2],
-                    div_yield: p[3],
-                    vol: p[4],
-                    expiry: p[5],
-                },
-                scheme,
-                QdFpEquation::FpB,
-            )
-            .unwrap()
-            .price
-        },
+        |p| price_qd_fp_american(
+            &QdAmericanSpec {
+                option_type: OptionType::Put,
+                spot: p[0],
+                strike: p[1],
+                rate: p[2],
+                div_yield: p[3],
+                vol: p[4],
+                expiry: p[5],
+            },
+            scheme,
+            QdFpEquation::FpB,
+        )
+        .unwrap()
+        .price,
         1e-6,
         1e-4,
         "QdFp Put AD",
@@ -731,60 +710,24 @@ fn qd_american_dual_and_dual2_ad_vs_central_fd() {
     // Also verify `QdFpEquation::FpA` in the near-zero-carry Auto regime (|r - q| < 1e-3)
     // and `price_qd_plus_american` Call AD!
     let x0_eq = [100.0, 102.0, 0.0504, 0.05, 0.25, 1.0];
-    check_dual_and_dual2_vs_fd(
+    check_ad_vs_fd!(
         x0_eq,
         steps,
-        |p| {
-            price_qd_fp_american(
-                &QdAmericanSpec {
-                    option_type: OptionType::Put,
-                    spot: p[0],
-                    strike: p[1],
-                    rate: p[2],
-                    div_yield: p[3],
-                    vol: p[4],
-                    expiry: p[5],
-                },
-                scheme,
-                QdFpEquation::FpA,
-            )
-            .unwrap()
-            .price
-        },
-        |p| {
-            price_qd_fp_american(
-                &QdAmericanSpec {
-                    option_type: OptionType::Put,
-                    spot: p[0],
-                    strike: p[1],
-                    rate: p[2],
-                    div_yield: p[3],
-                    vol: p[4],
-                    expiry: p[5],
-                },
-                scheme,
-                QdFpEquation::FpA,
-            )
-            .unwrap()
-            .price
-        },
-        |p| {
-            price_qd_fp_american(
-                &QdAmericanSpec {
-                    option_type: OptionType::Put,
-                    spot: p[0],
-                    strike: p[1],
-                    rate: p[2],
-                    div_yield: p[3],
-                    vol: p[4],
-                    expiry: p[5],
-                },
-                scheme,
-                QdFpEquation::FpA,
-            )
-            .unwrap()
-            .price
-        },
+        |p| price_qd_fp_american(
+            &QdAmericanSpec {
+                option_type: OptionType::Put,
+                spot: p[0],
+                strike: p[1],
+                rate: p[2],
+                div_yield: p[3],
+                vol: p[4],
+                expiry: p[5],
+            },
+            scheme,
+            QdFpEquation::FpA,
+        )
+        .unwrap()
+        .price,
         1e-6,
         1e-4,
         "QdFp FpA r==q AD",
@@ -795,57 +738,23 @@ fn qd_american_dual_and_dual2_ad_vs_central_fd() {
         eps: 1e-11,
         ..QdPlusConfig::default()
     };
-    check_dual_and_dual2_vs_fd(
+    check_ad_vs_fd!(
         x0_qdp_call,
         steps,
-        |p| {
-            price_qd_plus_american(
-                &QdAmericanSpec {
-                    option_type: OptionType::Call,
-                    spot: p[0],
-                    strike: p[1],
-                    rate: p[2],
-                    div_yield: p[3],
-                    vol: p[4],
-                    expiry: p[5],
-                },
-                qdp_cfg,
-            )
-            .unwrap()
-            .price
-        },
-        |p| {
-            price_qd_plus_american(
-                &QdAmericanSpec {
-                    option_type: OptionType::Call,
-                    spot: p[0],
-                    strike: p[1],
-                    rate: p[2],
-                    div_yield: p[3],
-                    vol: p[4],
-                    expiry: p[5],
-                },
-                qdp_cfg,
-            )
-            .unwrap()
-            .price
-        },
-        |p| {
-            price_qd_plus_american(
-                &QdAmericanSpec {
-                    option_type: OptionType::Call,
-                    spot: p[0],
-                    strike: p[1],
-                    rate: p[2],
-                    div_yield: p[3],
-                    vol: p[4],
-                    expiry: p[5],
-                },
-                qdp_cfg,
-            )
-            .unwrap()
-            .price
-        },
+        |p| price_qd_plus_american(
+            &QdAmericanSpec {
+                option_type: OptionType::Call,
+                spot: p[0],
+                strike: p[1],
+                rate: p[2],
+                div_yield: p[3],
+                vol: p[4],
+                expiry: p[5],
+            },
+            qdp_cfg,
+        )
+        .unwrap()
+        .price,
         1e-6,
         1e-4,
         "QdPlus Call AD",
@@ -1350,51 +1259,21 @@ fn digital_american_dual_and_dual2_ad_vs_central_fd() {
         DigitalAmericanVariant::KnockInAtExpiry,
         DigitalAmericanVariant::KnockOutAtExpiry,
     ] {
-        check_dual_and_dual2_vs_fd(
+        check_ad_vs_fd!(
             x0,
             steps,
-            |p| {
-                price_analytic_digital_american(&DigitalAmericanSpec {
-                    option_type: OptionType::Call,
-                    payoff: DigitalPayoffKind::CashOrNothing(p[6]),
-                    variant,
-                    spot: p[0],
-                    strike: p[1],
-                    rate: p[2],
-                    div_yield: p[3],
-                    vol: p[4],
-                    expiry: p[5],
-                })
-                .unwrap()
-            },
-            |p| {
-                price_analytic_digital_american(&DigitalAmericanSpec {
-                    option_type: OptionType::Call,
-                    payoff: DigitalPayoffKind::CashOrNothing(p[6]),
-                    variant,
-                    spot: p[0],
-                    strike: p[1],
-                    rate: p[2],
-                    div_yield: p[3],
-                    vol: p[4],
-                    expiry: p[5],
-                })
-                .unwrap()
-            },
-            |p| {
-                price_analytic_digital_american(&DigitalAmericanSpec {
-                    option_type: OptionType::Call,
-                    payoff: DigitalPayoffKind::CashOrNothing(p[6]),
-                    variant,
-                    spot: p[0],
-                    strike: p[1],
-                    rate: p[2],
-                    div_yield: p[3],
-                    vol: p[4],
-                    expiry: p[5],
-                })
-                .unwrap()
-            },
+            |p| price_analytic_digital_american(&DigitalAmericanSpec {
+                option_type: OptionType::Call,
+                payoff: DigitalPayoffKind::CashOrNothing(p[6]),
+                variant,
+                spot: p[0],
+                strike: p[1],
+                rate: p[2],
+                div_yield: p[3],
+                vol: p[4],
+                expiry: p[5],
+            })
+            .unwrap(),
             1e-6,
             1e-4,
             &format!("DigitalAmerican {variant:?} AD"),
@@ -1648,54 +1527,22 @@ fn soft_barrier_haug_table_all_types_limits_and_ad() {
     // Dual & Dual2 AD at r == q removable singularity!
     let x0 = [100.0, 98.0, 78.0, 88.0, 0.05, 0.05, 0.25, 0.9];
     let steps = [1e-3, 1e-3, 1e-3, 1e-3, 1e-5, 1e-5, 1e-4, 1e-4];
-    check_dual_and_dual2_vs_fd(
+    check_ad_vs_fd!(
         x0,
         steps,
-        |p| {
-            price_analytic_soft_barrier(&SoftBarrierSpec {
-                option_type: OptionType::Call,
-                barrier_type: BarrierType::DownOut,
-                spot: p[0],
-                strike: p[1],
-                barrier_lo: p[2],
-                barrier_hi: p[3],
-                rate: p[4],
-                div_yield: p[5],
-                vol: p[6],
-                expiry: p[7],
-            })
-            .unwrap()
-        },
-        |p| {
-            price_analytic_soft_barrier(&SoftBarrierSpec {
-                option_type: OptionType::Call,
-                barrier_type: BarrierType::DownOut,
-                spot: p[0],
-                strike: p[1],
-                barrier_lo: p[2],
-                barrier_hi: p[3],
-                rate: p[4],
-                div_yield: p[5],
-                vol: p[6],
-                expiry: p[7],
-            })
-            .unwrap()
-        },
-        |p| {
-            price_analytic_soft_barrier(&SoftBarrierSpec {
-                option_type: OptionType::Call,
-                barrier_type: BarrierType::DownOut,
-                spot: p[0],
-                strike: p[1],
-                barrier_lo: p[2],
-                barrier_hi: p[3],
-                rate: p[4],
-                div_yield: p[5],
-                vol: p[6],
-                expiry: p[7],
-            })
-            .unwrap()
-        },
+        |p| price_analytic_soft_barrier(&SoftBarrierSpec {
+            option_type: OptionType::Call,
+            barrier_type: BarrierType::DownOut,
+            spot: p[0],
+            strike: p[1],
+            barrier_lo: p[2],
+            barrier_hi: p[3],
+            rate: p[4],
+            div_yield: p[5],
+            vol: p[6],
+            expiry: p[7],
+        })
+        .unwrap(),
         1e-6,
         1e-4,
         "SoftBarrier r==q AD",
@@ -1958,57 +1805,23 @@ fn partial_time_barrier_quantlib_suite_parity_limits_and_ad() {
     // Dual & Dual2 AD vs central FD
     let x0 = [100.0, 96.0, 84.0, 0.45, 1.0, 0.07, 0.03, 0.24];
     let steps = [1e-3, 1e-3, 1e-3, 1e-4, 1e-4, 1e-5, 1e-5, 1e-4];
-    check_dual_and_dual2_vs_fd(
+    check_ad_vs_fd!(
         x0,
         steps,
-        |p| {
-            price_partial_time_barrier(&PartialTimeBarrierSpec {
-                option_type: OptionType::Put,
-                barrier_type: BarrierType::UpOut,
-                barrier_range: PartialBarrierRange::Start,
-                spot: p[0],
-                strike: p[1],
-                barrier: 118.0 + (p[2] - 84.0),
-                cover_event_time: p[3],
-                expiry: p[4],
-                rate: p[5],
-                div_yield: p[6],
-                vol: p[7],
-            })
-            .unwrap()
-        },
-        |p| {
-            price_partial_time_barrier(&PartialTimeBarrierSpec {
-                option_type: OptionType::Put,
-                barrier_type: BarrierType::UpOut,
-                barrier_range: PartialBarrierRange::Start,
-                spot: p[0],
-                strike: p[1],
-                barrier: Dual::from_f64(118.0) + (p[2] - 84.0),
-                cover_event_time: p[3],
-                expiry: p[4],
-                rate: p[5],
-                div_yield: p[6],
-                vol: p[7],
-            })
-            .unwrap()
-        },
-        |p| {
-            price_partial_time_barrier(&PartialTimeBarrierSpec {
-                option_type: OptionType::Put,
-                barrier_type: BarrierType::UpOut,
-                barrier_range: PartialBarrierRange::Start,
-                spot: p[0],
-                strike: p[1],
-                barrier: Dual2::from_f64(118.0) + (p[2] - 84.0),
-                cover_event_time: p[3],
-                expiry: p[4],
-                rate: p[5],
-                div_yield: p[6],
-                vol: p[7],
-            })
-            .unwrap()
-        },
+        |p| price_partial_time_barrier(&PartialTimeBarrierSpec {
+            option_type: OptionType::Put,
+            barrier_type: BarrierType::UpOut,
+            barrier_range: PartialBarrierRange::Start,
+            spot: p[0],
+            strike: p[1],
+            barrier: (p[2] - 84.0) + 118.0,
+            cover_event_time: p[3],
+            expiry: p[4],
+            rate: p[5],
+            div_yield: p[6],
+            vol: p[7],
+        })
+        .unwrap(),
         1e-6,
         1e-4,
         "PartialTimeBarrier AD",
@@ -2202,63 +2015,25 @@ fn two_asset_barrier_quantlib_oracle_parity_limits_and_ad() {
     let steps = [
         1e-3, 1e-3, 1e-3, 1e-3, 1e-5, 1e-5, 1e-5, 1e-4, 1e-4, 1e-4, 1e-4,
     ];
-    check_dual_and_dual2_vs_fd(
+    check_ad_vs_fd!(
         x0,
         steps,
-        |p| {
-            price_two_asset_barrier(&TwoAssetBarrierSpec {
-                option_type: OptionType::Call,
-                barrier_type: BarrierType::DownOut,
-                spot1: p[0],
-                spot2: p[1],
-                strike: p[2],
-                barrier: p[3],
-                rate: p[4],
-                div_yield1: p[5],
-                div_yield2: p[6],
-                vol1: p[7],
-                vol2: p[8],
-                correlation: p[9],
-                expiry: p[10],
-            })
-            .unwrap()
-        },
-        |p| {
-            price_two_asset_barrier(&TwoAssetBarrierSpec {
-                option_type: OptionType::Call,
-                barrier_type: BarrierType::DownOut,
-                spot1: p[0],
-                spot2: p[1],
-                strike: p[2],
-                barrier: p[3],
-                rate: p[4],
-                div_yield1: p[5],
-                div_yield2: p[6],
-                vol1: p[7],
-                vol2: p[8],
-                correlation: p[9],
-                expiry: p[10],
-            })
-            .unwrap()
-        },
-        |p| {
-            price_two_asset_barrier(&TwoAssetBarrierSpec {
-                option_type: OptionType::Call,
-                barrier_type: BarrierType::DownOut,
-                spot1: p[0],
-                spot2: p[1],
-                strike: p[2],
-                barrier: p[3],
-                rate: p[4],
-                div_yield1: p[5],
-                div_yield2: p[6],
-                vol1: p[7],
-                vol2: p[8],
-                correlation: p[9],
-                expiry: p[10],
-            })
-            .unwrap()
-        },
+        |p| price_two_asset_barrier(&TwoAssetBarrierSpec {
+            option_type: OptionType::Call,
+            barrier_type: BarrierType::DownOut,
+            spot1: p[0],
+            spot2: p[1],
+            strike: p[2],
+            barrier: p[3],
+            rate: p[4],
+            div_yield1: p[5],
+            div_yield2: p[6],
+            vol1: p[7],
+            vol2: p[8],
+            correlation: p[9],
+            expiry: p[10],
+        })
+        .unwrap(),
         1e-6,
         1e-4,
         "TwoAssetBarrier AD",
@@ -2495,48 +2270,20 @@ fn partial_lookbacks_quantlib_suite_zero_carry_limits_and_ad() {
     // Dual & Dual2 AD vs central FD AT EXACT ZERO CARRY (r == q == 0.05) for BOTH partial lookbacks!
     let x0_fx = [100.0, 97.0, 0.4, 1.0, 0.05, 0.05, 0.22];
     let steps_fx = [1e-3, 1e-3, 1e-4, 1e-4, 1e-5, 1e-5, 1e-4];
-    check_dual_and_dual2_vs_fd(
+    check_ad_vs_fd!(
         x0_fx,
         steps_fx,
-        |p| {
-            price_continuous_partial_fixed_lookback(&ContinuousPartialFixedLookbackSpec {
-                option_type: OptionType::Call,
-                spot: p[0],
-                strike: p[1],
-                lookback_start: p[2],
-                expiry: p[3],
-                rate: p[4],
-                div_yield: p[5],
-                vol: p[6],
-            })
-            .unwrap()
-        },
-        |p| {
-            price_continuous_partial_fixed_lookback(&ContinuousPartialFixedLookbackSpec {
-                option_type: OptionType::Call,
-                spot: p[0],
-                strike: p[1],
-                lookback_start: p[2],
-                expiry: p[3],
-                rate: p[4],
-                div_yield: p[5],
-                vol: p[6],
-            })
-            .unwrap()
-        },
-        |p| {
-            price_continuous_partial_fixed_lookback(&ContinuousPartialFixedLookbackSpec {
-                option_type: OptionType::Call,
-                spot: p[0],
-                strike: p[1],
-                lookback_start: p[2],
-                expiry: p[3],
-                rate: p[4],
-                div_yield: p[5],
-                vol: p[6],
-            })
-            .unwrap()
-        },
+        |p| price_continuous_partial_fixed_lookback(&ContinuousPartialFixedLookbackSpec {
+            option_type: OptionType::Call,
+            spot: p[0],
+            strike: p[1],
+            lookback_start: p[2],
+            expiry: p[3],
+            rate: p[4],
+            div_yield: p[5],
+            vol: p[6],
+        })
+        .unwrap(),
         1e-6,
         1e-4,
         "PartialFixedLookback r==q AD",
@@ -2544,51 +2291,21 @@ fn partial_lookbacks_quantlib_suite_zero_carry_limits_and_ad() {
 
     let x0_fl = [100.0, 92.0, 1.08, 0.45, 1.0, 0.05, 0.05, 0.22];
     let steps_fl = [1e-3, 1e-3, 1e-4, 1e-4, 1e-4, 1e-5, 1e-5, 1e-4];
-    check_dual_and_dual2_vs_fd(
+    check_ad_vs_fd!(
         x0_fl,
         steps_fl,
-        |p| {
-            price_continuous_partial_floating_lookback(&ContinuousPartialFloatingLookbackSpec {
-                option_type: OptionType::Call,
-                spot: p[0],
-                minmax: p[1],
-                lambda: p[2],
-                lookback_end: p[3],
-                expiry: p[4],
-                rate: p[5],
-                div_yield: p[6],
-                vol: p[7],
-            })
-            .unwrap()
-        },
-        |p| {
-            price_continuous_partial_floating_lookback(&ContinuousPartialFloatingLookbackSpec {
-                option_type: OptionType::Call,
-                spot: p[0],
-                minmax: p[1],
-                lambda: p[2],
-                lookback_end: p[3],
-                expiry: p[4],
-                rate: p[5],
-                div_yield: p[6],
-                vol: p[7],
-            })
-            .unwrap()
-        },
-        |p| {
-            price_continuous_partial_floating_lookback(&ContinuousPartialFloatingLookbackSpec {
-                option_type: OptionType::Call,
-                spot: p[0],
-                minmax: p[1],
-                lambda: p[2],
-                lookback_end: p[3],
-                expiry: p[4],
-                rate: p[5],
-                div_yield: p[6],
-                vol: p[7],
-            })
-            .unwrap()
-        },
+        |p| price_continuous_partial_floating_lookback(&ContinuousPartialFloatingLookbackSpec {
+            option_type: OptionType::Call,
+            spot: p[0],
+            minmax: p[1],
+            lambda: p[2],
+            lookback_end: p[3],
+            expiry: p[4],
+            rate: p[5],
+            div_yield: p[6],
+            vol: p[7],
+        })
+        .unwrap(),
         1e-6,
         1e-4,
         "PartialFloatingLookback r==q AD",
@@ -2682,57 +2399,23 @@ fn american_margrabe_quantlib_suite_invariants_and_ad() {
     for rho_val in [-0.3, 0.5] {
         let x0 = [22.0, 20.0, 0.06, 0.04, 0.10, 0.20, 0.15, rho_val, 0.10];
         let steps = [1e-3, 1e-3, 1e-5, 1e-5, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4];
-        check_dual_and_dual2_vs_fd(
+        check_ad_vs_fd!(
             x0,
             steps,
-            |p| {
-                price_american_margrabe(&AmericanMargrabeSpec {
-                    spot1: p[0],
-                    spot2: p[1],
-                    quantity1: 1.0,
-                    quantity2: 1.0,
-                    div_yield1: p[2],
-                    div_yield2: p[3],
-                    rate: p[4],
-                    vol1: p[5],
-                    vol2: p[6],
-                    correlation: p[7],
-                    expiry: p[8],
-                })
-                .unwrap()
-            },
-            |p| {
-                price_american_margrabe(&AmericanMargrabeSpec {
-                    spot1: p[0],
-                    spot2: p[1],
-                    quantity1: Dual::one(),
-                    quantity2: Dual::one(),
-                    div_yield1: p[2],
-                    div_yield2: p[3],
-                    rate: p[4],
-                    vol1: p[5],
-                    vol2: p[6],
-                    correlation: p[7],
-                    expiry: p[8],
-                })
-                .unwrap()
-            },
-            |p| {
-                price_american_margrabe(&AmericanMargrabeSpec {
-                    spot1: p[0],
-                    spot2: p[1],
-                    quantity1: Dual2::one(),
-                    quantity2: Dual2::one(),
-                    div_yield1: p[2],
-                    div_yield2: p[3],
-                    rate: p[4],
-                    vol1: p[5],
-                    vol2: p[6],
-                    correlation: p[7],
-                    expiry: p[8],
-                })
-                .unwrap()
-            },
+            |p| price_american_margrabe(&AmericanMargrabeSpec {
+                spot1: p[0],
+                spot2: p[1],
+                quantity1: Real::one(),
+                quantity2: Real::one(),
+                div_yield1: p[2],
+                div_yield2: p[3],
+                rate: p[4],
+                vol1: p[5],
+                vol2: p[6],
+                correlation: p[7],
+                expiry: p[8],
+            })
+            .unwrap(),
             1e-6,
             1e-4,
             &format!("AmericanMargrabe rho={rho_val} AD"),

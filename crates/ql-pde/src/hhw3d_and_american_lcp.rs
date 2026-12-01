@@ -432,13 +432,3 @@ pub fn try_price_american_heston_lcp<T: Real>(
 pub fn solve_hhw3d_adi<T: Real>(params: &Hhw3dAdiParams<T>) -> Result<T, PdeError> {
     try_price_hhw3d_adi(params).map(|x| x.price)
 }
-
-#[allow(dead_code)]
-fn _anchor_primal<T: Real>(x: T, x0: f64) -> T {
-    T::from_f64(x0) + (x - T::from_f64(x.val()))
-}
-#[allow(dead_code)]
-fn _smooth_penalty<T: Real>(gap: T, delta: f64) -> T {
-    let z = gap / delta;
-    T::from_f64(delta) * (z + ((z * z) + 1.0).sqrt()) * 0.5
-}

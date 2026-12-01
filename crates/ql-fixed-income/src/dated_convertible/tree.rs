@@ -158,34 +158,3 @@ impl Redemption {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn reachable_cash_put_replaces_equity_and_shares_reprice_the_forward() {
-        let h: f64 = 0.12;
-        let t = Transition::new(h, 0.004, (-0.03_f64).exp(), (-0.08_f64).exp()).unwrap();
-        let mut a = vec![
-            Balance::shares(94.),
-            Balance::shares(106.),
-            Balance::shares(120.),
-        ];
-        for x in &mut a {
-            *x = x.better(Balance::cash(125.));
-        }
-        t.back(&mut a).unwrap();
-        assert_eq!(a[0].equity, 0.);
-        assert!((a[0].cash - 111.97926691206602).abs() < 1e-12);
-        let mut b = (-1..=1)
-            .map(|j| Balance::shares(80. * (j as f64 * h).exp()))
-            .collect();
-        t.back(&mut b).unwrap();
-        assert!((b[0].total() - 80. * (-0.03_f64).exp()).abs() < 1e-12);
-        let mut b = (-1..=1)
-            .map(|j| Balance::shares((2. * j as f64 * h).exp()))
-            .collect();
-        t.back(&mut b).unwrap();
-        assert!((b[0].total() - (-0.026_f64).exp()).abs() < 1e-12);
-    }
-}

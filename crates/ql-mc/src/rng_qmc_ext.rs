@@ -1631,11 +1631,7 @@ impl StochasticCollocationInvCdf {
     /// (`StochasticCollocationInvCDF::value(z)`).
     #[inline]
     pub fn value(&self, z: f64) -> f64 {
-        let x = z * self.sigma;
-        match self.interp_kind {
-            CollocationInterpKind::BarycentricLagrange => self.eval_barycentric(x),
-            CollocationInterpKind::MonotonicCubic => self.eval_monotonic(x),
-        }
+        self.eval_ad::<f64>(z)
     }
 
     /// Map an open-interval uniform $u \in (0, 1)$ to $Y = g(\Phi^{-1}(u))$
@@ -1725,23 +1721,6 @@ impl StochasticCollocationInvCdf {
         }
     }
 
-    #[inline]
-    fn eval_barycentric(&self, x: f64) -> f64 {
-        let eps = 16.0 * f64::EPSILON * x.abs().max(1.0);
-        let idx = self.nodes.partition_point(|&xi| xi < x - eps);
-        if idx < self.nodes.len() && (self.nodes[idx] - x).abs() <= eps {
-            return self.values[idx];
-        }
-        let mut num = 0.0;
-        let mut den = 0.0;
-        for ((&xi, &yi), &wi) in self.nodes.iter().zip(&self.values).zip(&self.bary_weights) {
-            let alpha = wi / (x - xi);
-            num += alpha * yi;
-            den += alpha;
-        }
-        num / den
-    }
-
     fn deriv_barycentric(&self, x: f64) -> f64 {
         let eps = 16.0 * f64::EPSILON * x.abs().max(1.0);
         for (i, &xi) in self.nodes.iter().enumerate() {
@@ -1770,34 +1749,6 @@ impl StochasticCollocationInvCdf {
             dd += alphad;
         }
         (nd * d - n * dd) / (d * d)
-    }
-
-    #[inline]
-    fn eval_monotonic(&self, x: f64) -> f64 {
-        let n = self.nodes.len();
-        if x <= self.nodes[0] {
-            return self.values[0] + self.mono_slopes[0] * (x - self.nodes[0]);
-        }
-        if x >= self.nodes[n - 1] {
-            return self.values[n - 1] + self.mono_slopes[n - 1] * (x - self.nodes[n - 1]);
-        }
-        let idx = self
-            .nodes
-            .partition_point(|&xi| xi <= x)
-            .saturating_sub(1)
-            .min(n - 2);
-        let h = self.nodes[idx + 1] - self.nodes[idx];
-        let t = (x - self.nodes[idx]) / h;
-        let t2 = t * t;
-        let t3 = t2 * t;
-        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
-        let h10 = t3 - 2.0 * t2 + t;
-        let h01 = -2.0 * t3 + 3.0 * t2;
-        let h11 = t3 - t2;
-        h00 * self.values[idx]
-            + h10 * h * self.mono_slopes[idx]
-            + h01 * self.values[idx + 1]
-            + h11 * h * self.mono_slopes[idx + 1]
     }
 
     fn deriv_monotonic(&self, x: f64) -> f64 {

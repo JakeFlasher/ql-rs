@@ -18,6 +18,89 @@ fn near(actual: f64, expected: f64, tol: f64) {
     );
 }
 
+fn build_quoted_yoy_cf<T: Real>(
+    sched: &ql_time::Schedule,
+    idx: &MonthlyCpiIndex,
+    dc: &DayCounter,
+    pay: SwapPayment<'_>,
+    lag_months: u32,
+    notional: f64,
+    strikes: DatedYoyStrike<T>,
+) -> DatedYoyCapFloor<T> {
+    DatedYoyCapFloor::from_schedule(
+        sched,
+        DatedYoyCapFloorTerms {
+            index: YoySwapIndex::Quoted(idx.clone()),
+            notional,
+            yoy_tenor: Period::Years(1),
+            yoy_clock: dc.clone(),
+            yoy_payment: pay,
+            observation_lag_months: lag_months,
+            interpolation: CpiInterpolation::Flat,
+            gearing: T::one(),
+            spread: T::zero(),
+            strikes,
+        },
+    )
+    .unwrap()
+}
+
+fn side_strike<T: Real>(k: f64, is_cap: bool) -> DatedYoyStrike<T> {
+    if is_cap {
+        DatedYoyStrike::Cap(T::from_f64(k))
+    } else {
+        DatedYoyStrike::Floor(T::from_f64(k))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_reprices_grid(
+    surf: &YoyCapFloorTermPriceSurface<f64>,
+    stripped: &StrippedYoyOptionletSurface<f64>,
+    mats: &[Date],
+    schedules: &[ql_time::Schedule],
+    strikes: &[f64],
+    idx: &MonthlyCpiIndex,
+    dc: &DayCounter,
+    pay: SwapPayment<'_>,
+    lag_months: u32,
+    as_of: Date,
+    hist: &MonthlyYoyHistory,
+    disc: &FlatForwardCurve<f64>,
+    val_dates: SwapValuationDates,
+    fwd_fn: impl Fn(Date) -> f64,
+) {
+    for (j, &mat) in mats.iter().enumerate() {
+        for &k in strikes {
+            let expected = surf.unit_prices(mat, k).unwrap();
+            for (is_cap, target_pv) in [(true, expected.cap), (false, expected.floor)] {
+                let cf = build_quoted_yoy_cf(
+                    &schedules[j],
+                    idx,
+                    dc,
+                    pay,
+                    lag_months,
+                    1.0,
+                    side_strike(k, is_cap),
+                );
+                let repriced = price_yoy_capfloor_with_stripped_surface(
+                    &cf,
+                    stripped,
+                    as_of,
+                    YoyHistory::Quoted(hist),
+                    disc,
+                    dc,
+                    val_dates,
+                    |obs| Ok(fwd_fn(obs)),
+                    None,
+                )
+                .unwrap();
+                near(repriced.npv, target_pv, 1e-12);
+            }
+        }
+    }
+}
+
 #[test]
 fn yoy_term_price_surface_strike_union_parity_arbitrage_checks_and_queries() {
     let start = d(2025, 3, 15);
@@ -59,40 +142,21 @@ fn yoy_term_price_surface_strike_union_parity_arbitrage_checks_and_queries() {
             .try_build()
             .unwrap();
         let price_side = |k: f64, is_cap: bool| {
-            DatedYoyCapFloor::from_schedule(
-                &sched,
-                DatedYoyCapFloorTerms {
-                    index: YoySwapIndex::Quoted(idx.clone()),
-                    notional: 1.0,
-                    yoy_tenor: Period::Years(1),
-                    yoy_clock: dc.clone(),
-                    yoy_payment: pay,
-                    observation_lag_months: 3,
-                    interpolation: CpiInterpolation::Flat,
-                    gearing: 1.0,
-                    spread: 0.0,
-                    strikes: if is_cap {
-                        DatedYoyStrike::Cap(k)
-                    } else {
-                        DatedYoyStrike::Floor(k)
-                    },
-                },
-            )
-            .unwrap()
-            .price(
-                start,
-                YoyHistory::Quoted(&hist),
-                &disc,
-                &dc,
-                SwapValuationDates::at(start),
-                YoyVolModel::unit_displaced_black(),
-                v_base,
-                &dc,
-                |obs| Ok(0.022 + 0.0008 * dc.year_fraction(v_base, obs, None, None)),
-                None,
-                |obs, k_eff| Ok(smile_vol(obs, k_eff)),
-            )
-            .unwrap()
+            build_quoted_yoy_cf(&sched, &idx, &dc, pay, 3, 1.0, side_strike(k, is_cap))
+                .price(
+                    start,
+                    YoyHistory::Quoted(&hist),
+                    &disc,
+                    &dc,
+                    SwapValuationDates::at(start),
+                    YoyVolModel::unit_displaced_black(),
+                    v_base,
+                    &dc,
+                    |obs| Ok(0.022 + 0.0008 * dc.year_fraction(v_base, obs, None, None)),
+                    None,
+                    |obs, k_eff| Ok(smile_vol(obs, k_eff)),
+                )
+                .unwrap()
         };
 
         let sample = price_side(0.025, true);
@@ -342,26 +406,15 @@ fn yoy_optionlet_stripper_round_trips_dense_and_sparse_surfaces_across_all_model
                 for &k in strikes {
                     // Mix floor quotes below 2.5% and cap quotes >= 2.5%.
                     let is_cap = k >= 0.025;
-                    let cf = DatedYoyCapFloor::from_schedule(
+                    let cf = build_quoted_yoy_cf(
                         &schedules[j],
-                        DatedYoyCapFloorTerms {
-                            index: YoySwapIndex::Quoted(idx.clone()),
-                            notional: 1.0,
-                            yoy_tenor: Period::Years(1),
-                            yoy_clock: dc.clone(),
-                            yoy_payment: pay,
-                            observation_lag_months: 2,
-                            interpolation: CpiInterpolation::Flat,
-                            gearing: 1.0,
-                            spread: 0.0,
-                            strikes: if is_cap {
-                                DatedYoyStrike::Cap(k)
-                            } else {
-                                DatedYoyStrike::Floor(k)
-                            },
-                        },
-                    )
-                    .unwrap();
+                        &idx,
+                        &dc,
+                        pay,
+                        2,
+                        1.0,
+                        side_strike(k, is_cap),
+                    );
                     let val = cf
                         .price(
                             start,
@@ -441,46 +494,10 @@ fn yoy_optionlet_stripper_round_trips_dense_and_sparse_surfaces_across_all_model
             assert_eq!(stripped.pillar_dates().len(), mats.len() + 1);
 
             // Round-trip BOTH cap AND floor at EVERY (maturity, strike) node!
-            for (j, &mat) in mats.iter().enumerate() {
-                for &k in strikes {
-                    let expected = surf.unit_prices(mat, k).unwrap();
-                    for (is_cap, target_pv) in [(true, expected.cap), (false, expected.floor)] {
-                        let cf = DatedYoyCapFloor::from_schedule(
-                            &schedules[j],
-                            DatedYoyCapFloorTerms {
-                                index: YoySwapIndex::Quoted(idx.clone()),
-                                notional: 1.0,
-                                yoy_tenor: Period::Years(1),
-                                yoy_clock: dc.clone(),
-                                yoy_payment: pay,
-                                observation_lag_months: 2,
-                                interpolation: CpiInterpolation::Flat,
-                                gearing: 1.0,
-                                spread: 0.0,
-                                strikes: if is_cap {
-                                    DatedYoyStrike::Cap(k)
-                                } else {
-                                    DatedYoyStrike::Floor(k)
-                                },
-                            },
-                        )
-                        .unwrap();
-                        let repriced = price_yoy_capfloor_with_stripped_surface(
-                            &cf,
-                            &stripped,
-                            start,
-                            YoyHistory::Quoted(&hist),
-                            &disc,
-                            &dc,
-                            val_dates,
-                            |obs| Ok(fwd_fn(obs)),
-                            None,
-                        )
-                        .unwrap();
-                        near(repriced.npv, target_pv, 1e-12);
-                    }
-                }
-            }
+            assert_reprices_grid(
+                &surf, &stripped, &mats, &schedules, strikes, &idx, &dc, pay, 2, start, &hist,
+                &disc, val_dates, fwd_fn,
+            );
         }
     }
 
@@ -584,26 +601,15 @@ fn yoy_optionlet_stripper_lifts_exact_dual2_ift_sensitivities_end_to_end() {
             let mut atm = T::zero();
             for (si, &k) in strikes.iter().enumerate() {
                 let is_cap = k >= 0.025;
-                let cf = DatedYoyCapFloor::from_schedule(
+                let cf = build_quoted_yoy_cf(
                     &schedules[j],
-                    DatedYoyCapFloorTerms {
-                        index: YoySwapIndex::Quoted(idx.clone()),
-                        notional: 1.0,
-                        yoy_tenor: Period::Years(1),
-                        yoy_clock: dc.clone(),
-                        yoy_payment: pay,
-                        observation_lag_months: 3,
-                        interpolation: CpiInterpolation::Flat,
-                        gearing: T::one(),
-                        spread: T::zero(),
-                        strikes: if is_cap {
-                            DatedYoyStrike::Cap(T::from_f64(k))
-                        } else {
-                            DatedYoyStrike::Floor(T::from_f64(k))
-                        },
-                    },
-                )
-                .unwrap();
+                    idx,
+                    dc,
+                    pay,
+                    3,
+                    1.0,
+                    side_strike(k, is_cap),
+                );
                 let v = cf
                     .price(
                         start,
@@ -674,25 +680,18 @@ fn yoy_optionlet_stripper_lifts_exact_dual2_ift_sensitivities_end_to_end() {
         .unwrap();
 
         // Price an off-pillar, off-strike 2Y collar (1.8% .. 2.7%) using the stripped surface!
-        let collar = DatedYoyCapFloor::from_schedule(
+        let collar = build_quoted_yoy_cf(
             query_sched,
-            DatedYoyCapFloorTerms {
-                index: YoySwapIndex::Quoted(idx.clone()),
-                notional: 1_000_000.0,
-                yoy_tenor: Period::Years(1),
-                yoy_clock: dc.clone(),
-                yoy_payment: pay,
-                observation_lag_months: 3,
-                interpolation: CpiInterpolation::Flat,
-                gearing: T::one(),
-                spread: T::zero(),
-                strikes: DatedYoyStrike::Collar {
-                    cap: T::from_f64(0.027),
-                    floor: T::from_f64(0.018),
-                },
+            idx,
+            dc,
+            pay,
+            3,
+            1_000_000.0,
+            DatedYoyStrike::Collar {
+                cap: T::from_f64(0.027),
+                floor: T::from_f64(0.018),
             },
-        )
-        .unwrap();
+        );
         price_yoy_capfloor_with_stripped_surface(
             &collar,
             &stripped,
@@ -820,74 +819,32 @@ fn eu_hicp_thirty_year_cap_floor_grids_spline_surface_and_sloped_stripper_repric
     let mut floor_grid = vec![vec![0.0; mats.len()]; f_strikes.len()];
 
     for (j, sched) in schedules.iter().enumerate() {
+        let price_node = |k: f64, is_cap: bool| {
+            build_quoted_yoy_cf(sched, &idx, &dc, pay, 3, 1.0, side_strike(k, is_cap))
+                .price(
+                    eval,
+                    YoyHistory::Quoted(&hist),
+                    &disc,
+                    &dc,
+                    val_dates,
+                    YoyVolModel::unit_displaced_black(),
+                    v_base,
+                    &dc,
+                    |obs| Ok(fwd_fn(obs)),
+                    None,
+                    |obs, k_eff| Ok(smile_vol(obs, k_eff)),
+                )
+                .unwrap()
+        };
         for (i, &k) in c_strikes.iter().enumerate() {
-            let v = DatedYoyCapFloor::from_schedule(
-                sched,
-                DatedYoyCapFloorTerms {
-                    index: YoySwapIndex::Quoted(idx.clone()),
-                    notional: 1.0,
-                    yoy_tenor: Period::Years(1),
-                    yoy_clock: dc.clone(),
-                    yoy_payment: pay,
-                    observation_lag_months: 3,
-                    interpolation: CpiInterpolation::Flat,
-                    gearing: 1.0,
-                    spread: 0.0,
-                    strikes: DatedYoyStrike::Cap(k),
-                },
-            )
-            .unwrap()
-            .price(
-                eval,
-                YoyHistory::Quoted(&hist),
-                &disc,
-                &dc,
-                val_dates,
-                YoyVolModel::unit_displaced_black(),
-                v_base,
-                &dc,
-                |obs| Ok(fwd_fn(obs)),
-                None,
-                |obs, k_eff| Ok(smile_vol(obs, k_eff)),
-            )
-            .unwrap();
+            let v = price_node(k, true);
             if i == 0 {
                 annuities.push(v.yoy_annuity);
             }
             cap_grid[i][j] = v.npv;
         }
         for (i, &k) in f_strikes.iter().enumerate() {
-            let v = DatedYoyCapFloor::from_schedule(
-                sched,
-                DatedYoyCapFloorTerms {
-                    index: YoySwapIndex::Quoted(idx.clone()),
-                    notional: 1.0,
-                    yoy_tenor: Period::Years(1),
-                    yoy_clock: dc.clone(),
-                    yoy_payment: pay,
-                    observation_lag_months: 3,
-                    interpolation: CpiInterpolation::Flat,
-                    gearing: 1.0,
-                    spread: 0.0,
-                    strikes: DatedYoyStrike::Floor(k),
-                },
-            )
-            .unwrap()
-            .price(
-                eval,
-                YoyHistory::Quoted(&hist),
-                &disc,
-                &dc,
-                val_dates,
-                YoyVolModel::unit_displaced_black(),
-                v_base,
-                &dc,
-                |obs| Ok(fwd_fn(obs)),
-                None,
-                |obs, k_eff| Ok(smile_vol(obs, k_eff)),
-            )
-            .unwrap();
-            floor_grid[i][j] = v.npv;
+            floor_grid[i][j] = price_node(k, false).npv;
         }
     }
 
@@ -954,45 +911,20 @@ fn eu_hicp_thirty_year_cap_floor_grids_spline_surface_and_sloped_stripper_repric
     }
 
     // Reprice all 7 maturities x 11 strikes x 2 sides = 154 YoY caps and floors!
-    for (j, &mat) in mats.iter().enumerate() {
-        for &k in surf.strikes() {
-            let expected = surf.unit_prices(mat, k).unwrap();
-            for (is_cap, target) in [(true, expected.cap), (false, expected.floor)] {
-                let cf = DatedYoyCapFloor::from_schedule(
-                    &schedules[j],
-                    DatedYoyCapFloorTerms {
-                        index: YoySwapIndex::Quoted(idx.clone()),
-                        notional: 1.0,
-                        yoy_tenor: Period::Years(1),
-                        yoy_clock: dc.clone(),
-                        yoy_payment: pay,
-                        observation_lag_months: 3,
-                        interpolation: CpiInterpolation::Flat,
-                        gearing: 1.0,
-                        spread: 0.0,
-                        strikes: if is_cap {
-                            DatedYoyStrike::Cap(k)
-                        } else {
-                            DatedYoyStrike::Floor(k)
-                        },
-                    },
-                )
-                .unwrap();
-                let pv = price_yoy_capfloor_with_stripped_surface(
-                    &cf,
-                    &stripped,
-                    eval,
-                    YoyHistory::Quoted(&hist),
-                    &disc,
-                    &dc,
-                    val_dates,
-                    |obs| Ok(fwd_fn(obs)),
-                    None,
-                )
-                .unwrap()
-                .npv;
-                near(pv, target, 1e-12);
-            }
-        }
-    }
+    assert_reprices_grid(
+        &surf,
+        &stripped,
+        &mats,
+        &schedules,
+        surf.strikes(),
+        &idx,
+        &dc,
+        pay,
+        3,
+        eval,
+        &hist,
+        &disc,
+        val_dates,
+        fwd_fn,
+    );
 }

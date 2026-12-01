@@ -43,14 +43,7 @@ pub enum SwapIndexError {
     Underlying(#[from] DatedIborError),
 }
 fn months(p: Period) -> Result<i32, SwapIndexError> {
-    match p {
-        Period::Months(n) => Some(n),
-        Period::Years(n) => n.checked_mul(12),
-        Period::Frequency(n, f) => n.checked_mul(f.months()),
-        _ => None,
-    }
-    .filter(|n| *n > 0)
-    .ok_or(SwapIndexError::InvalidTerms)
+    crate::positive_period_months(p).ok_or(SwapIndexError::InvalidTerms)
 }
 
 #[derive(Clone, Debug, PartialEq)]

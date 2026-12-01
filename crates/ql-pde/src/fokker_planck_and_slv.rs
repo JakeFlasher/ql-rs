@@ -4,7 +4,10 @@
 
 use crate::{AdiScheme, PdeError, SinhGrid1D};
 use ql_ad::Real;
-use ql_math::{brent_solve, inv_norm_cdf_f64, norm_cdf, norm_pdf};
+use ql_math::{
+    brent_solve, inv_chi_square_cdf, inv_norm_cdf_f64, lgamma_f64, norm_cdf, norm_pdf,
+    try_incomplete_gamma_pq_f64, try_noncentral_chi_square_cdf_f64,
+};
 use ql_models::{Complex, HestonParams};
 
 /// Optimal Bank–Coughran–Fichtner–Grosse–Rose–Smith (1985) TR-BDF2 splitting parameter
@@ -17,100 +20,9 @@ pub const TRBDF2_DEFAULT_ALPHA: f64 = 2.0 - std::f64::consts::SQRT_2;
 // and adaptive Gauss-Lobatto quadrature.
 // -----------------------------------------------------------------------------
 
-pub(crate) fn lgamma_f64(z: f64) -> f64 {
-    const G: f64 = 607.0 / 128.0;
-    const C: [f64; 15] = [
-        0.999_999_999_999_997_1,
-        57.156_235_665_862_92,
-        -59.597_960_355_475_49,
-        14.136_097_974_741_746,
-        -0.491_913_816_097_620_2,
-        3.399_464_998_481_189e-5,
-        4.652_362_892_704_858e-5,
-        -9.837_447_530_487_956e-5,
-        1.580_887_032_249_125e-4,
-        -2.102_644_417_241_048_8e-4,
-        2.174_396_181_152_126_5e-4,
-        -1.643_181_065_367_639e-4,
-        8.441_822_398_385_275e-5,
-        -2.619_083_840_158_140_8e-5,
-        3.689_918_265_953_162_5e-6,
-    ];
-    if z < 0.5 {
-        let s = (std::f64::consts::PI * z).sin();
-        if s <= 0.0 {
-            return f64::INFINITY;
-        }
-        return std::f64::consts::PI.ln() - s.ln() - lgamma_f64(1.0 - z);
-    }
-    let zm1 = z - 1.0;
-    let mut sum = C[0];
-    for (i, &c) in C.iter().enumerate().skip(1) {
-        sum += c / (zm1 + i as f64);
-    }
-    let t = zm1 + G + 0.5;
-    0.5 * (2.0 * std::f64::consts::PI).ln() + (zm1 + 0.5) * t.ln() - t + sum.ln()
-}
-
+#[inline]
 pub(crate) fn gamma_p_and_q(a: f64, x: f64) -> (f64, f64) {
-    if !(a.is_finite() && x.is_finite() && a > 0.0 && x >= 0.0) {
-        return (f64::NAN, f64::NAN);
-    }
-    if x == 0.0 {
-        return (0.0, 1.0);
-    }
-    if a > 1e7 {
-        // Temme / Wilson-Hilferty uniform normal asymptotic for extreme shape.
-        let z = ((x / a).cbrt() - (1.0 - 1.0 / (9.0 * a))) * (3.0 * a.sqrt());
-        let p = norm_cdf(z);
-        return (p, norm_cdf(-z));
-    }
-    let log_pref = a * x.ln() - x - lgamma_f64(a);
-    if log_pref < -745.0 {
-        return if x < a { (0.0, 1.0) } else { (1.0, 0.0) };
-    }
-    if x < a + 1.0 {
-        let mut ap = a;
-        let mut term = 1.0 / a;
-        let mut sum = term;
-        for _ in 0..10_000 {
-            ap += 1.0;
-            term *= x / ap;
-            sum += term;
-            if term.abs() <= sum.abs() * 1e-16 {
-                break;
-            }
-        }
-        let p = (sum * log_pref.exp()).clamp(0.0, 1.0);
-        (p, 1.0 - p)
-    } else {
-        let tiny = 1e-300;
-        let mut b = x + 1.0 - a;
-        let mut c = 1.0 / tiny;
-        let mut d = 1.0 / b.max(tiny);
-        let mut h = d;
-        for i in 1..=10_000 {
-            let fi = i as f64;
-            let an = -fi * (fi - a);
-            b += 2.0;
-            d = an * d + b;
-            if d.abs() < tiny {
-                d = tiny;
-            }
-            c = b + an / c;
-            if c.abs() < tiny {
-                c = tiny;
-            }
-            d = 1.0 / d;
-            let del = d * c;
-            h *= del;
-            if (del - 1.0).abs() <= 1e-16 {
-                break;
-            }
-        }
-        let q = (h * log_pref.exp()).clamp(0.0, 1.0);
-        (1.0 - q, q)
-    }
+    try_incomplete_gamma_pq_f64(a, x).unwrap_or((f64::NAN, f64::NAN))
 }
 
 #[inline]
@@ -118,6 +30,7 @@ pub(crate) fn gamma_p(a: f64, x: f64) -> f64 {
     gamma_p_and_q(a, x).0
 }
 
+#[inline]
 pub(crate) fn gamma_p_inv(a: f64, q: f64) -> f64 {
     if q <= 0.0 {
         return 0.0;
@@ -125,56 +38,7 @@ pub(crate) fn gamma_p_inv(a: f64, q: f64) -> f64 {
     if q >= 1.0 {
         return f64::INFINITY;
     }
-    let mut x = if a > 0.25 {
-        let z = inv_norm_cdf_f64(q);
-        let w = 1.0 - 1.0 / (9.0 * a) + z / (3.0 * a.sqrt());
-        if w > 0.05 {
-            a * w * w * w
-        } else {
-            ((q.ln() + lgamma_f64(a + 1.0)) / a).exp().max(1e-300)
-        }
-    } else {
-        ((q.ln() + lgamma_f64(a + 1.0)) / a).exp().max(1e-300)
-    };
-    let mut lo = 0.0_f64;
-    let mut hi = (a + 10.0 * (a.max(1.0)).sqrt()).max(x * 2.0 + 1.0);
-    while gamma_p(a, hi) < q && hi < 1e300 {
-        lo = hi;
-        hi *= 2.0;
-    }
-    x = x.clamp(lo.max(1e-300), hi);
-    let lg = lgamma_f64(a);
-    for _ in 0..64 {
-        let (p, q_comp) = gamma_p_and_q(a, x);
-        let err = if q <= 0.5 { p - q } else { (1.0 - q) - q_comp };
-        if err.abs() <= 1e-15 * q.min(1.0 - q).max(1e-300) {
-            break;
-        }
-        if err < 0.0 {
-            lo = lo.max(x);
-        } else {
-            hi = hi.min(x);
-        }
-        let log_pdf = (a - 1.0) * x.ln() - x - lg;
-        let pdf = log_pdf.exp();
-        if pdf > 0.0 && pdf.is_finite() {
-            let ratio = err / pdf;
-            let dlog_pdf = (a - 1.0) / x - 1.0;
-            let denom = (1.0 - 0.5 * ratio * dlog_pdf).clamp(0.2, 5.0);
-            let cand = x - ratio / denom;
-            if cand > lo && cand < hi {
-                x = cand;
-            } else {
-                x = 0.5 * (lo + hi);
-            }
-        } else {
-            x = 0.5 * (lo + hi);
-        }
-        if (hi - lo) <= 4.0 * f64::EPSILON * (1.0 + x) {
-            break;
-        }
-    }
-    x
+    0.5 * inv_chi_square_cdf(q, 2.0 * a)
 }
 
 pub(crate) fn nc_chi2_pdf(df: f64, ncp: f64, x: f64) -> f64 {
@@ -243,101 +107,9 @@ pub(crate) fn nc_chi2_pdf(df: f64, ncp: f64, x: f64) -> f64 {
     sum
 }
 
+#[inline]
 pub(crate) fn nc_chi2_cdf(df: f64, ncp: f64, x: f64) -> f64 {
-    if !(df.is_finite() && ncp.is_finite() && x.is_finite() && df > 0.0 && ncp >= 0.0) {
-        return f64::NAN;
-    }
-    if x <= 0.0 {
-        return 0.0;
-    }
-    if ncp == 0.0 {
-        return gamma_p(0.5 * df, 0.5 * x);
-    }
-    if ncp > 2e6 || df + ncp > 1e7 {
-        // Sankaran (1963) 3-cumulant normal transformation (exact to <1e-11 for large ncp).
-        let k1 = df + ncp;
-        let k2 = 2.0 * (df + 2.0 * ncp);
-        let k3 = 8.0 * (df + 3.0 * ncp);
-        let h = 1.0 - (2.0 * k1 * k3) / (3.0 * k2 * k2);
-        let p = k2 / (2.0 * k1 * k1);
-        let m = (h - 1.0) * (1.0 - 3.0 * h);
-        let ratio = (x / k1).powf(h);
-        let num = ratio - (1.0 + h * p * (h - 1.0 - 0.5 * (2.0 - h) * m * p));
-        let den = h * (2.0 * p).sqrt() * (1.0 + 0.5 * m * p);
-        return norm_cdf(num / den);
-    }
-    // Benton & Krishnamoorthy (2003) bidirectional summation from the Poisson mode k = floor(ncp/2).
-    let half_l = 0.5 * ncp;
-    let half_x = 0.5 * x;
-    let half_df = 0.5 * df;
-    let k = half_l.floor() as usize;
-    let kf = k as f64;
-    let w_k = (-half_l + kf * half_l.ln() - lgamma_f64(kf + 1.0)).exp();
-    let a_k = half_df + kf;
-    let p_k = gamma_p(a_k, half_x);
-    // g_term(a) = half_x^a * exp(-half_x) / Gamma(a + 1), so P(a + 1, z) = P(a, z) - g_term(a).
-    let log_g_k = a_k * half_x.ln() - half_x - lgamma_f64(a_k + 1.0);
-    let mut g_fwd = if log_g_k < -745.0 { 0.0 } else { log_g_k.exp() };
-
-    let mut sum = w_k * p_k;
-    let mut w_fwd = w_k;
-    let mut p_fwd = p_k;
-    let mut w_sum = w_k;
-    for i in 1..=200_000 {
-        let j = k + i;
-        let jf = j as f64;
-        w_fwd *= half_l / jf;
-        p_fwd = (p_fwd - g_fwd).max(0.0);
-        let a_prev = half_df + (j - 1) as f64;
-        if g_fwd > 0.0 {
-            g_fwd *= half_x / (a_prev + 1.0);
-        } else {
-            let lg = (a_prev + 1.0) * half_x.ln() - half_x - lgamma_f64(a_prev + 2.0);
-            if lg > -745.0 {
-                g_fwd = lg.exp();
-            }
-        }
-        sum += w_fwd * p_fwd;
-        w_sum += w_fwd;
-        if w_fwd * (1.0 - w_sum).max(w_fwd) < 1e-16 && j as f64 > half_l + 8.0 * half_l.sqrt() {
-            break;
-        }
-        if w_fwd < 1e-17 && p_fwd <= 1.0 {
-            break;
-        }
-    }
-
-    let mut w_bwd = w_k;
-    let mut p_bwd = p_k;
-    let log_g_bwd0 = (a_k - 1.0) * half_x.ln() - half_x - lgamma_f64(a_k);
-    let mut g_bwd = if log_g_bwd0 < -745.0 {
-        0.0
-    } else {
-        log_g_bwd0.exp()
-    };
-    for j in (0..k).rev() {
-        let jf = j as f64;
-        w_bwd *= (jf + 1.0) / half_l;
-        p_bwd = (p_bwd + g_bwd).min(1.0);
-        sum += w_bwd * p_bwd;
-        w_sum += w_bwd;
-        if j > 0 {
-            let a_curr = half_df + jf;
-            if g_bwd > 0.0 {
-                g_bwd *= a_curr / half_x;
-            } else {
-                let lg = (a_curr - 1.0) * half_x.ln() - half_x - lgamma_f64(a_curr);
-                if lg > -745.0 {
-                    g_bwd = lg.exp();
-                }
-            }
-        }
-        if w_bwd < 1e-17 {
-            break;
-        }
-    }
-    let _ = w_sum;
-    sum.clamp(0.0, 1.0)
+    try_noncentral_chi_square_cdf_f64(x, df, ncp).unwrap_or(f64::NAN)
 }
 
 pub(crate) fn nc_chi2_quantile(df: f64, ncp: f64, q: f64) -> f64 {
@@ -631,6 +403,212 @@ impl<T: Real> TridiagOp1D<T> {
         for i in (0..n.saturating_sub(1)).rev() {
             out[i] -= c_scratch[i] * out[i + 1];
         }
+    }
+}
+
+/// Step configuration for [`AdiWorkspace2D`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AdiStep2D {
+    pub(crate) h: f64,
+    pub(crate) scheme: AdiScheme,
+    pub(crate) is_damp: bool,
+    pub(crate) hv_theta: f64,
+}
+
+/// Reusable scratch workspace for 2D ADI Douglas / Craig–Sneyd / Modified Craig–Sneyd /
+/// Hundsdorfer–Verwer predictor-corrector steps.
+pub(crate) struct AdiWorkspace2D<T> {
+    a0: Vec<T>,
+    a1: Vec<T>,
+    a2: Vec<T>,
+    a0_y2: Vec<T>,
+    a1_y2: Vec<T>,
+    a2_y2: Vec<T>,
+    y0: Vec<T>,
+    tmp: Vec<T>,
+    y1: Vec<T>,
+    y2: Vec<T>,
+}
+
+impl<T: Real> AdiWorkspace2D<T> {
+    pub(crate) fn new(n2: usize) -> Self {
+        Self {
+            a0: vec![T::zero(); n2],
+            a1: vec![T::zero(); n2],
+            a2: vec![T::zero(); n2],
+            a0_y2: vec![T::zero(); n2],
+            a1_y2: vec![T::zero(); n2],
+            a2_y2: vec![T::zero(); n2],
+            y0: vec![T::zero(); n2],
+            tmp: vec![T::zero(); n2],
+            y1: vec![T::zero(); n2],
+            y2: vec![T::zero(); n2],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn predictor<C>(
+        &mut self,
+        u_in: &[T],
+        h: f64,
+        th: f64,
+        ctx: &mut C,
+        apply: &mut impl FnMut(&mut C, bool, &[T], &mut [T], &mut [T], &mut [T]),
+        sweep_1: &mut impl FnMut(&mut C, &[T], &mut [T], f64),
+        sweep_2: &mut impl FnMut(&mut C, &[T], &mut [T], f64),
+    ) {
+        let n2 = u_in.len();
+        let th_h = th * h;
+        apply(ctx, false, u_in, &mut self.a0, &mut self.a1, &mut self.a2);
+        for k in 0..n2 {
+            self.y0[k] = u_in[k] + (self.a0[k] + self.a1[k] + self.a2[k]) * h;
+            self.tmp[k] = self.y0[k] - self.a1[k] * th_h;
+        }
+        sweep_1(ctx, &self.tmp, &mut self.y1, th_h);
+        for k in 0..n2 {
+            self.tmp[k] = self.y1[k] - self.a2[k] * th_h;
+        }
+        sweep_2(ctx, &self.tmp, &mut self.y2, th_h);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn corrector<C>(
+        &mut self,
+        u_out: &mut [T],
+        h: f64,
+        th: f64,
+        step_scheme: AdiScheme,
+        ctx: &mut C,
+        apply: &mut impl FnMut(&mut C, bool, &[T], &mut [T], &mut [T], &mut [T]),
+        sweep_1: &mut impl FnMut(&mut C, &[T], &mut [T], f64),
+        sweep_2: &mut impl FnMut(&mut C, &[T], &mut [T], f64),
+    ) {
+        let n2 = u_out.len();
+        let th_h = th * h;
+        match step_scheme {
+            AdiScheme::Douglas => u_out.copy_from_slice(&self.y2),
+            _ => {
+                apply(
+                    ctx,
+                    true,
+                    &self.y2,
+                    &mut self.a0_y2,
+                    &mut self.a1_y2,
+                    &mut self.a2_y2,
+                );
+                match step_scheme {
+                    AdiScheme::CraigSneyd => {
+                        for k in 0..n2 {
+                            self.tmp[k] = self.y0[k] + (self.a0_y2[k] - self.a0[k]) * (0.5 * h)
+                                - self.a1[k] * th_h;
+                        }
+                    }
+                    AdiScheme::ModifiedCraigSneyd => {
+                        for k in 0..n2 {
+                            let dl = (self.a0_y2[k] - self.a0[k])
+                                + (self.a1_y2[k] - self.a1[k])
+                                + (self.a2_y2[k] - self.a2[k]);
+                            self.tmp[k] = self.y0[k]
+                                + (self.a0_y2[k] - self.a0[k]) * th_h
+                                + dl * ((0.5 - th) * h)
+                                - self.a1[k] * th_h;
+                        }
+                    }
+                    AdiScheme::HundsdorferVerwer => {
+                        for k in 0..n2 {
+                            let dl = (self.a0_y2[k] - self.a0[k])
+                                + (self.a1_y2[k] - self.a1[k])
+                                + (self.a2_y2[k] - self.a2[k]);
+                            self.tmp[k] = self.y0[k] + dl * (0.5 * h) - self.a1_y2[k] * th_h;
+                        }
+                    }
+                    AdiScheme::Douglas => unreachable!(),
+                }
+                sweep_1(ctx, &self.tmp, &mut self.y1, th_h);
+                match step_scheme {
+                    AdiScheme::HundsdorferVerwer => {
+                        for k in 0..n2 {
+                            self.tmp[k] = self.y1[k] - self.a2_y2[k] * th_h;
+                        }
+                    }
+                    AdiScheme::CraigSneyd | AdiScheme::ModifiedCraigSneyd => {
+                        for k in 0..n2 {
+                            self.tmp[k] = self.y1[k] - self.a2[k] * th_h;
+                        }
+                    }
+                    AdiScheme::Douglas => unreachable!(),
+                }
+                sweep_2(ctx, &self.tmp, u_out, th_h);
+            }
+        }
+    }
+
+    /// Advance `u_in` into `u_out` by one 2D ADI step.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_into<C>(
+        &mut self,
+        u_in: &[T],
+        u_out: &mut [T],
+        step: AdiStep2D,
+        ctx: &mut C,
+        mut apply: impl FnMut(&mut C, bool, &[T], &mut [T], &mut [T], &mut [T]),
+        mut sweep_1: impl FnMut(&mut C, &[T], &mut [T], f64),
+        mut sweep_2: impl FnMut(&mut C, &[T], &mut [T], f64),
+    ) {
+        let th = if step.is_damp { 1.0 } else { step.hv_theta };
+        let step_scheme = if step.is_damp {
+            AdiScheme::Douglas
+        } else {
+            step.scheme
+        };
+        self.predictor(
+            u_in,
+            step.h,
+            th,
+            ctx,
+            &mut apply,
+            &mut sweep_1,
+            &mut sweep_2,
+        );
+        self.corrector(
+            u_out,
+            step.h,
+            th,
+            step_scheme,
+            ctx,
+            &mut apply,
+            &mut sweep_1,
+            &mut sweep_2,
+        );
+    }
+
+    /// Advance `u` in place by one 2D ADI step.
+    pub(crate) fn step_in_place<C>(
+        &mut self,
+        u: &mut [T],
+        step: AdiStep2D,
+        ctx: &mut C,
+        mut apply: impl FnMut(&mut C, bool, &[T], &mut [T], &mut [T], &mut [T]),
+        mut sweep_1: impl FnMut(&mut C, &[T], &mut [T], f64),
+        mut sweep_2: impl FnMut(&mut C, &[T], &mut [T], f64),
+    ) {
+        let th = if step.is_damp { 1.0 } else { step.hv_theta };
+        let step_scheme = if step.is_damp {
+            AdiScheme::Douglas
+        } else {
+            step.scheme
+        };
+        self.predictor(u, step.h, th, ctx, &mut apply, &mut sweep_1, &mut sweep_2);
+        self.corrector(
+            u,
+            step.h,
+            th,
+            step_scheme,
+            ctx,
+            &mut apply,
+            &mut sweep_1,
+            &mut sweep_2,
+        );
     }
 }
 
@@ -2422,16 +2400,7 @@ where
     leverage_slices.push(lev_curr.clone());
 
     let n2 = nx * nv;
-    let mut a0 = vec![0.0; n2];
-    let mut a1 = vec![0.0; n2];
-    let mut a2 = vec![0.0; n2];
-    let mut a0_y2 = vec![0.0; n2];
-    let mut a1_y2 = vec![0.0; n2];
-    let mut a2_y2 = vec![0.0; n2];
-    let mut y0 = vec![0.0; n2];
-    let mut tmp = vec![0.0; n2];
-    let mut y1 = vec![0.0; n2];
-    let mut y2 = vec![0.0; n2];
+    let mut adi = AdiWorkspace2D::new(n2);
     let mut pn = vec![0.0; n2];
 
     let n_max = nx.max(nv);
@@ -2478,85 +2447,35 @@ where
             }
 
             let use_rannacher = m < 2 + rann;
-            let th = if use_rannacher { 1.0 } else { hv_theta };
-            let step_scheme = if use_rannacher {
-                AdiScheme::Douglas
-            } else {
-                cfg.scheme
-            };
-            let lev_stage0: &[f64] = if matches!(step_scheme, AdiScheme::Douglas) {
+            let lev_stage0: &[f64] = if use_rannacher || matches!(cfg.scheme, AdiScheme::Douglas) {
                 &lev_mid
             } else {
                 lev_prev
             };
 
-            apply_fp_slv_general(
-                &p,
-                &log_spot_grid,
-                &dx,
-                &z_grid,
-                &dz,
-                &v_grid,
-                (
-                    rate,
-                    div,
-                    heston.kappa,
-                    heston.theta,
-                    mixed_sigma,
-                    heston.rho,
-                ),
-                lev_stage0,
-                (&mut a0, &mut a1, &mut a2),
-                (&mut op1d_x, &mut op1d_v),
-                (&mut drift_buf, &mut var_buf, &mut col_in, &mut col_out),
-            );
-
-            for k in 0..n2 {
-                y0[k] = p[k] + h * (a0[k] + a1[k] + a2[k]);
-                tmp[k] = y0[k] - th * h * a1[k];
-            }
-            fp_slv_sweep_x(
-                &tmp,
-                &mut y1,
-                &log_spot_grid,
-                &dx,
-                &v_grid,
-                rate,
-                div,
-                &lev_curr,
-                th * h,
+            let mut ctx = (
                 &mut op1d_x,
-                &mut drift_buf[..nx],
-                &mut var_buf[..nx],
+                &mut op1d_v,
+                &mut drift_buf,
+                &mut var_buf,
                 &mut col_in,
                 &mut col_out,
-                &mut c_scratch[..nx],
+                &mut c_scratch,
             );
-            for k in 0..n2 {
-                tmp[k] = y1[k] - th * h * a2[k];
-            }
-            fp_slv_sweep_z(
-                &tmp,
-                &mut y2,
-                nx,
-                &z_grid,
-                &dz,
-                &v_grid,
-                heston.kappa,
-                heston.theta,
-                mixed_sigma,
-                th * h,
-                &mut op1d_v,
-                &mut drift_buf[..nv],
-                &mut var_buf[..nv],
-                &mut c_scratch[..nv],
-            );
-
-            match step_scheme {
-                AdiScheme::Douglas => pn.copy_from_slice(&y2),
-                _ => {
+            adi.step_into(
+                &p,
+                &mut pn,
+                AdiStep2D {
+                    h,
+                    scheme: cfg.scheme,
+                    is_damp: use_rannacher,
+                    hv_theta,
+                },
+                &mut ctx,
+                |c, is_corr, state, a0, a1, a2| {
+                    let lev = if is_corr { &lev_curr } else { lev_stage0 };
                     apply_fp_slv_general(
-                        &y2,
+                        state,
                         &log_spot_grid,
                         &dx,
                         &z_grid,
@@ -2570,67 +2489,35 @@ where
                             mixed_sigma,
                             heston.rho,
                         ),
-                        &lev_curr,
-                        (&mut a0_y2, &mut a1_y2, &mut a2_y2),
-                        (&mut op1d_x, &mut op1d_v),
-                        (&mut drift_buf, &mut var_buf, &mut col_in, &mut col_out),
+                        lev,
+                        (a0, a1, a2),
+                        (c.0, c.1),
+                        (c.2, c.3, c.4, c.5),
                     );
-                    match step_scheme {
-                        AdiScheme::CraigSneyd => {
-                            for k in 0..n2 {
-                                tmp[k] = y0[k] + 0.5 * h * (a0_y2[k] - a0[k]) - th * h * a1[k];
-                            }
-                        }
-                        AdiScheme::ModifiedCraigSneyd => {
-                            for k in 0..n2 {
-                                let dl =
-                                    (a0_y2[k] - a0[k]) + (a1_y2[k] - a1[k]) + (a2_y2[k] - a2[k]);
-                                tmp[k] = y0[k] + th * h * (a0_y2[k] - a0[k]) + (0.5 - th) * h * dl
-                                    - th * h * a1[k];
-                            }
-                        }
-                        AdiScheme::HundsdorferVerwer => {
-                            for k in 0..n2 {
-                                let dl =
-                                    (a0_y2[k] - a0[k]) + (a1_y2[k] - a1[k]) + (a2_y2[k] - a2[k]);
-                                tmp[k] = y0[k] + 0.5 * h * dl - th * h * a1_y2[k];
-                            }
-                        }
-                        AdiScheme::Douglas => unreachable!(),
-                    }
+                },
+                |c, rhs, out, s| {
                     fp_slv_sweep_x(
-                        &tmp,
-                        &mut y1,
+                        rhs,
+                        out,
                         &log_spot_grid,
                         &dx,
                         &v_grid,
                         rate,
                         div,
                         &lev_curr,
-                        th * h,
-                        &mut op1d_x,
-                        &mut drift_buf[..nx],
-                        &mut var_buf[..nx],
-                        &mut col_in,
-                        &mut col_out,
-                        &mut c_scratch[..nx],
+                        s,
+                        c.0,
+                        &mut c.2[..nx],
+                        &mut c.3[..nx],
+                        c.4,
+                        c.5,
+                        &mut c.6[..nx],
                     );
-                    match step_scheme {
-                        AdiScheme::HundsdorferVerwer => {
-                            for k in 0..n2 {
-                                tmp[k] = y1[k] - th * h * a2_y2[k];
-                            }
-                        }
-                        AdiScheme::CraigSneyd | AdiScheme::ModifiedCraigSneyd => {
-                            for k in 0..n2 {
-                                tmp[k] = y1[k] - th * h * a2[k];
-                            }
-                        }
-                        AdiScheme::Douglas => unreachable!(),
-                    }
+                },
+                |c, rhs, out, s| {
                     fp_slv_sweep_z(
-                        &tmp,
-                        &mut pn,
+                        rhs,
+                        out,
                         nx,
                         &z_grid,
                         &dz,
@@ -2638,14 +2525,14 @@ where
                         heston.kappa,
                         heston.theta,
                         mixed_sigma,
-                        th * h,
-                        &mut op1d_v,
-                        &mut drift_buf[..nv],
-                        &mut var_buf[..nv],
-                        &mut c_scratch[..nv],
+                        s,
+                        c.1,
+                        &mut c.2[..nv],
+                        &mut c.3[..nv],
+                        &mut c.6[..nv],
                     );
-                }
-            }
+                },
+            );
         }
 
         // Clamp minuscule negative mixed-term ripples in deep tails and rescale total mass to 1.
@@ -3101,17 +2988,9 @@ fn price_heston_slv_fdm_internal(
     }
 
     let n2 = nx * nv;
-    let mut a0 = vec![0.0; n2];
-    let mut a1 = vec![0.0; n2];
-    let mut a2 = vec![0.0; n2];
-    let mut a0_y2 = vec![0.0; n2];
-    let mut a1_y2 = vec![0.0; n2];
-    let mut a2_y2 = vec![0.0; n2];
-    let mut y0 = vec![0.0; n2];
-    let mut tmp = vec![0.0; n2];
-    let mut y1 = vec![0.0; n2];
-    let mut y2 = vec![0.0; n2];
-    let mut lev_slice = vec![1.0; nx];
+    let mut adi = AdiWorkspace2D::new(n2);
+    let mut lev_phys = vec![1.0; nx];
+    let mut lev_next = vec![1.0; nx];
     let mut op_x = TridiagOp1D::new(nx);
     let mut op_v = TridiagOp1D::new(nv);
     let mut col_rhs = vec![0.0; nx];
@@ -3148,121 +3027,77 @@ fn price_heston_slv_fdm_internal(
         };
 
         for i in 0..nx {
-            lev_slice[i] = cal.leverage(t_phys, spot_nodes[i]);
+            lev_phys[i] = cal.leverage(t_phys, spot_nodes[i]);
+            lev_next[i] = cal.leverage(t_next, spot_nodes[i]);
         }
-        slv_bwd_apply(
-            &u,
-            &xg,
-            &vg,
-            rate,
-            div,
-            p.kappa,
-            p.theta,
-            mixed_sigma,
-            p.rho,
-            &lev_slice,
-            &mut a0,
-            &mut a1,
-            &mut a2,
-        );
-
-        let th = if is_rannacher { 1.0 } else { hv_theta };
-        for k in 0..n2 {
-            y0[k] = u[k] + h * (a0[k] + a1[k] + a2[k]);
-            tmp[k] = y0[k] - th * h * a1[k];
-        }
-
-        for i in 0..nx {
-            lev_slice[i] = cal.leverage(t_next, spot_nodes[i]);
-        }
-        slv_bwd_sweep_x(
-            &tmp,
-            &mut y1,
-            &xg,
-            &vg,
-            rate,
-            div,
-            &lev_slice,
-            th * h,
-            (bc_low, bc_high),
+        let mut ctx = (
             &mut op_x,
+            &mut op_v,
             &mut col_rhs,
             &mut col_sol,
-            &mut c_scratch[..nx],
+            &mut c_scratch,
         );
-        for k in 0..n2 {
-            tmp[k] = y1[k] - th * h * a2[k];
-        }
-        slv_bwd_sweep_v(
-            &tmp,
-            &mut y2,
-            nx,
-            &vg,
-            rate,
-            p.kappa,
-            p.theta,
-            mixed_sigma,
-            th * h,
-            (bc_low, bc_high),
-            &mut op_v,
-            &mut c_scratch[..nv],
+        adi.step_in_place(
+            &mut u,
+            AdiStep2D {
+                h,
+                scheme: AdiScheme::HundsdorferVerwer,
+                is_damp: is_rannacher,
+                hv_theta,
+            },
+            &mut ctx,
+            |_, is_corr, state, a0, a1, a2| {
+                let lev = if is_corr { &lev_next } else { &lev_phys };
+                slv_bwd_apply(
+                    state,
+                    &xg,
+                    &vg,
+                    rate,
+                    div,
+                    p.kappa,
+                    p.theta,
+                    mixed_sigma,
+                    p.rho,
+                    lev,
+                    a0,
+                    a1,
+                    a2,
+                );
+            },
+            |c, rhs, out, s| {
+                slv_bwd_sweep_x(
+                    rhs,
+                    out,
+                    &xg,
+                    &vg,
+                    rate,
+                    div,
+                    &lev_next,
+                    s,
+                    (bc_low, bc_high),
+                    c.0,
+                    c.2,
+                    c.3,
+                    &mut c.4[..nx],
+                );
+            },
+            |c, rhs, out, s| {
+                slv_bwd_sweep_v(
+                    rhs,
+                    out,
+                    nx,
+                    &vg,
+                    rate,
+                    p.kappa,
+                    p.theta,
+                    mixed_sigma,
+                    s,
+                    (bc_low, bc_high),
+                    c.1,
+                    &mut c.4[..nv],
+                );
+            },
         );
-
-        if is_rannacher {
-            u.copy_from_slice(&y2);
-        } else {
-            slv_bwd_apply(
-                &y2,
-                &xg,
-                &vg,
-                rate,
-                div,
-                p.kappa,
-                p.theta,
-                mixed_sigma,
-                p.rho,
-                &lev_slice,
-                &mut a0_y2,
-                &mut a1_y2,
-                &mut a2_y2,
-            );
-            for k in 0..n2 {
-                let dl = (a0_y2[k] - a0[k]) + (a1_y2[k] - a1[k]) + (a2_y2[k] - a2[k]);
-                tmp[k] = y0[k] + 0.5 * h * dl - th * h * a1_y2[k];
-            }
-            slv_bwd_sweep_x(
-                &tmp,
-                &mut y1,
-                &xg,
-                &vg,
-                rate,
-                div,
-                &lev_slice,
-                th * h,
-                (bc_low, bc_high),
-                &mut op_x,
-                &mut col_rhs,
-                &mut col_sol,
-                &mut c_scratch[..nx],
-            );
-            for k in 0..n2 {
-                tmp[k] = y1[k] - th * h * a2_y2[k];
-            }
-            slv_bwd_sweep_v(
-                &tmp,
-                &mut u,
-                nx,
-                &vg,
-                rate,
-                p.kappa,
-                p.theta,
-                mixed_sigma,
-                th * h,
-                (bc_low, bc_high),
-                &mut op_v,
-                &mut c_scratch[..nv],
-            );
-        }
 
         if american {
             for i in 1..nx - 1 {

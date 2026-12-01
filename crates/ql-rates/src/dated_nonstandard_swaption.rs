@@ -739,14 +739,13 @@ impl<T: Real> DatedNonstandardSwaption<T> {
         let step = 2.0 * grid.std_devs / (n_pts - 1) as f64;
         let z_nodes = grid.z_nodes();
         let gh_storage = match grid.integration {
-            GsrGridIntegration::GaussHermite { order } => {
-                Some(gauss_hermite_standard_normal(order))
-            }
+            GsrGridIntegration::GaussHermite { order } => Some(
+                ql_math::probabilist_gauss_hermite(order)
+                    .map_err(|_| DatedNonstandardSwaptionError::InvalidValue)?,
+            ),
             _ => None,
         };
-        let gh_ref = gh_storage
-            .as_ref()
-            .map(|(n, w)| (n.as_slice(), w.as_slice()));
+        let gh_ref = gh_storage.as_ref().map(|r| (r.nodes(), r.weights()));
 
         let no_ex = self.rights.len() - min_idx_alive;
         let want_probs = self.probabilities != GsrProbabilityMode::None;

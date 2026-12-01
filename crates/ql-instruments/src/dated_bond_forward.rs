@@ -87,6 +87,38 @@ fn entitled_on_bond(flow: &YieldCashflow<f64>, settlement: Date) -> bool {
             .is_none_or(|ex| ex > settlement)
 }
 
+macro_rules! bond_forward_getters {
+    ($($name:ident),+ $(,)?) => {
+        $(
+            pub fn $name<
+                T: Real,
+                B: YieldTermStructure<T> + ?Sized,
+                R: YieldTermStructure<T> + ?Sized,
+                I: YieldTermStructure<T> + ?Sized,
+            >(
+                &self,
+                bond_discount: &B,
+                bond_clock: &DayCounter,
+                repo_discount: &R,
+                repo_clock: &DayCounter,
+                income_discount: &I,
+                income_clock: &DayCounter,
+            ) -> Result<T, DatedBondForwardError> {
+                Ok(self
+                    .forward_valuation(
+                        bond_discount,
+                        bond_clock,
+                        repo_discount,
+                        repo_clock,
+                        income_discount,
+                        income_clock,
+                    )?
+                    .$name)
+            }
+        )+
+    };
+}
+
 impl DatedBondForward {
     /// Construct a bond forward settling spot on `value_date` and delivering on `maturity_date`.
     /// If `underlying_settlement_date` is `None`, the delivered bond settles on `maturity_date`.
@@ -288,7 +320,7 @@ impl DatedBondForward {
             .spot_value)
     }
 
-    pub fn forward_value<
+    fn forward_valuation<
         T: Real,
         B: YieldTermStructure<T> + ?Sized,
         R: YieldTermStructure<T> + ?Sized,
@@ -301,79 +333,21 @@ impl DatedBondForward {
         repo_clock: &DayCounter,
         income_discount: &I,
         income_clock: &DayCounter,
-    ) -> Result<T, DatedBondForwardError> {
-        Ok(self
-            .price_multi_curve(
-                BondForwardSide::Long,
-                DatedBondPrice::Dirty(T::zero()),
-                bond_discount,
-                bond_clock,
-                repo_discount,
-                repo_clock,
-                income_discount,
-                income_clock,
-                None,
-            )?
-            .forward_value)
+    ) -> Result<DatedBondForwardValuation<T>, DatedBondForwardError> {
+        self.price_multi_curve(
+            BondForwardSide::Long,
+            DatedBondPrice::Dirty(T::zero()),
+            bond_discount,
+            bond_clock,
+            repo_discount,
+            repo_clock,
+            income_discount,
+            income_clock,
+            None,
+        )
     }
 
-    pub fn dirty_forward_price<
-        T: Real,
-        B: YieldTermStructure<T> + ?Sized,
-        R: YieldTermStructure<T> + ?Sized,
-        I: YieldTermStructure<T> + ?Sized,
-    >(
-        &self,
-        bond_discount: &B,
-        bond_clock: &DayCounter,
-        repo_discount: &R,
-        repo_clock: &DayCounter,
-        income_discount: &I,
-        income_clock: &DayCounter,
-    ) -> Result<T, DatedBondForwardError> {
-        Ok(self
-            .price_multi_curve(
-                BondForwardSide::Long,
-                DatedBondPrice::Dirty(T::zero()),
-                bond_discount,
-                bond_clock,
-                repo_discount,
-                repo_clock,
-                income_discount,
-                income_clock,
-                None,
-            )?
-            .dirty_forward_price)
-    }
-
-    pub fn clean_forward_price<
-        T: Real,
-        B: YieldTermStructure<T> + ?Sized,
-        R: YieldTermStructure<T> + ?Sized,
-        I: YieldTermStructure<T> + ?Sized,
-    >(
-        &self,
-        bond_discount: &B,
-        bond_clock: &DayCounter,
-        repo_discount: &R,
-        repo_clock: &DayCounter,
-        income_discount: &I,
-        income_clock: &DayCounter,
-    ) -> Result<T, DatedBondForwardError> {
-        Ok(self
-            .price_multi_curve(
-                BondForwardSide::Long,
-                DatedBondPrice::Dirty(T::zero()),
-                bond_discount,
-                bond_clock,
-                repo_discount,
-                repo_clock,
-                income_discount,
-                income_clock,
-                None,
-            )?
-            .clean_forward_price)
-    }
+    bond_forward_getters!(forward_value, dirty_forward_price, clean_forward_price);
 
     #[allow(clippy::too_many_arguments)]
     pub fn npv<

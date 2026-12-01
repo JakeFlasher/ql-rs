@@ -225,20 +225,19 @@ pub fn solve_z_spread<T: Real, C: YieldTermStructure<T> + ?Sized>(
         return Err(NoZSpread);
     }
 
-    let saved = ql_ad::TapeScope::try_with_active(|t| (t.len(), t.mark()));
-    let result = (|| -> Result<T, CashflowAnalyticsError> {
+    ql_ad::TapeScope::rollback_on_err(|| -> Result<T, CashflowAnalyticsError> {
         let scalar_residual = |z: f64| -> Result<f64, CashflowAnalyticsError> {
-            let res = cashflows_npv_with_z_spread(
-                &primal_flows,
-                &primal_curve,
-                curve_clock,
-                z,
-                compounding,
-                dates,
-            );
-            if let Some((len, mark)) = saved {
-                ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-            }
+            let res = ql_ad::TapeScope::rollback_on_err(|| {
+                Err::<std::convert::Infallible, _>(cashflows_npv_with_z_spread(
+                    &primal_flows,
+                    &primal_curve,
+                    curve_clock,
+                    z,
+                    compounding,
+                    dates,
+                ))
+            })
+            .unwrap_err();
             let pv = res?;
             let diff = pv - target_npv.val();
             diff.is_finite().then_some(diff).ok_or(NonFinite)
@@ -320,12 +319,7 @@ pub fn solve_z_spread<T: Real, C: YieldTermStructure<T> + ?Sized>(
         let fxx = (pv_zz * first) * second;
         let res_eval = ((pv - target_npv) * first) * second;
         try_ift_lift_1d(root, |_| res_eval, fx, fxx).map_err(|_| NoZSpread)
-    })();
-
-    if let Some((len, mark)) = saved.filter(|_| result.is_err()) {
-        ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-    }
-    result
+    })
 }
 
 #[inline]

@@ -7,6 +7,7 @@ use crate::black::{VolError, black76_undiscounted};
 use crate::sabr::normal_sabr_z_over_chi;
 use implied_vol::{DefaultSpecialFn, ImpliedBlackVolatility, ImpliedNormalVolatility};
 use ql_ad::{Real, try_ift_lift_1d};
+use ql_math::ou_moments::decay_ratio;
 use ql_math::{brent_solve, solve_tridiagonal};
 use std::collections::BTreeMap;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
@@ -1138,19 +1139,6 @@ impl<T: Real> BivPoly<T> {
         for i in 0..OU_BASIS_LEN {
             self.c[i] += rhs.c[i] * w;
         }
-    }
-}
-
-#[inline]
-fn decay_ratio<T: Real>(x: T) -> T {
-    if x.val().abs() <= 0.05 {
-        let mut p = T::from_f64(1.0 / 17.0);
-        for n in (1..=16).rev() {
-            p = T::from_f64(1.0 / (n as f64)) - x * p / ((n + 1) as f64);
-        }
-        p
-    } else {
-        -(-x).exp_m1() / x
     }
 }
 

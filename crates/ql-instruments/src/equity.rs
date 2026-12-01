@@ -670,30 +670,6 @@ pub struct DilutiveWarrantValuationReport<T: Real> {
     pub option_adjusted_right_value_per_share: T,
 }
 
-fn norm_cdf_real<T: Real>(x: T) -> T {
-    let x0 = x.to_f64();
-    let pdf = (-0.5 * x0 * x0).exp() / (2.0 * std::f64::consts::PI).sqrt();
-    T::from_f64(ql_math::norm_cdf(x0)) + (x - T::from_f64(x0)) * T::from_f64(pdf)
-}
-
-fn black_scholes_call_generic<T: Real>(
-    spot: T,
-    strike: T,
-    rate: T,
-    div_yield: T,
-    vol: T,
-    expiry: f64,
-) -> T {
-    let expiry_t = T::from_f64(expiry);
-    let sqrt_expiry = expiry_t.sqrt();
-    let vol_sqrt_expiry = vol * sqrt_expiry;
-    let d1 = ((spot / strike).ln() + (rate - div_yield + T::from_f64(0.5) * vol * vol) * expiry_t)
-        / vol_sqrt_expiry;
-    let d2 = d1 - vol_sqrt_expiry;
-    spot * (-(div_yield * expiry_t)).exp() * norm_cdf_real(d1)
-        - strike * (-(rate * expiry_t)).exp() * norm_cdf_real(d2)
-}
-
 /// Price a Galai--Schneller dilution-adjusted warrant and a shareholder
 /// rights issue.  All generic arithmetic remains in `T`, so `Dual<N>` inputs
 /// propagate exact first-order sensitivities.
@@ -754,13 +730,14 @@ pub fn price_dilutive_warrant_and_rights_issue<T: Real>(
     {
         return Err(EquityBootstrapError::NonFiniteResult);
     }
-    let call_warrant = black_scholes_call_generic(
+    let call_warrant = ql_vol::black_scholes_price(
         spec.spot,
         spec.strike,
+        spec.volatility,
+        T::from_f64(spec.expiry),
         spec.risk_free_rate,
         spec.dividend_yield,
-        spec.volatility,
-        spec.expiry,
+        true,
     );
     let undiluted_warrant_value = spec.shares_per_warrant * call_warrant;
     let diluted_warrant_value = share_dilution_factor * undiluted_warrant_value;
@@ -771,13 +748,14 @@ pub fn price_dilutive_warrant_and_rights_issue<T: Real>(
         + spec.rights_ratio_per_share * spec.rights_subscription_price)
         / (one + spec.rights_ratio_per_share);
     let intrinsic_right_value_per_share = spec.spot - theoretical_ex_rights_price;
-    let call_rights = black_scholes_call_generic(
+    let call_rights = ql_vol::black_scholes_price(
         spec.spot,
         spec.rights_subscription_price,
+        spec.volatility,
+        T::from_f64(spec.expiry),
         spec.risk_free_rate,
         spec.dividend_yield,
-        spec.volatility,
-        spec.expiry,
+        true,
     );
     let option_adjusted_right_value_per_share =
         (spec.rights_ratio_per_share / (one + spec.rights_ratio_per_share)) * call_rights;

@@ -437,3 +437,177 @@ fn jy_zero_reversion_moments_and_observation_domains() {
         100.5
     );
 }
+
+mod checked_bootstrap_tests {
+    use ql_ad::{Dual, Dual2, Real};
+    use ql_curves::{DiscountCurve, FlatForwardCurve, YieldTermStructure};
+    use ql_inflation::{
+        CalibratedInflationCurve, InflationError, MultiplicativeSeasonality, ZeroInflationCurve,
+    };
+    use ql_time::Date;
+
+    fn seasonality() -> MultiplicativeSeasonality {
+        let mut factors = [1.0; 12];
+        factors[3] = 1.02;
+        factors[6] = 1.01;
+        factors[11] = 1.0 / (1.02 * 1.01);
+        MultiplicativeSeasonality::new(factors).unwrap()
+    }
+
+    fn exact_curve<T: Real>(base: Date, quotes: &[(f64, T)]) -> ZeroInflationCurve<T> {
+        let seasonality = seasonality();
+        let rates = quotes
+            .iter()
+            .map(|&(t, k)| {
+                let month = base.add_months((t * 12.0).round() as i32, false).month();
+                let factor = seasonality.factor_for_month(month)
+                    / seasonality.factor_for_month(base.month());
+                (T::one() + k) * factor.powf(-1.0 / t) - T::one()
+            })
+            .collect();
+        ZeroInflationCurve::new(
+            base,
+            100.0,
+            quotes.iter().map(|(t, _)| *t).collect(),
+            rates,
+            Some(seasonality),
+        )
+    }
+
+    #[test]
+    fn sequential_dual_and_dual2_lifts_match_exact_seasonal_curve() {
+        let base = Date::from_ymd(2024, 1, 1).unwrap();
+        let quotes = [(1.5, 0.021), (3.25, 0.026)];
+        let q1: Vec<_> = quotes
+            .iter()
+            .enumerate()
+            .map(|(i, &(t, k))| (t, Dual::<3>::variable(k, i)))
+            .collect();
+        let d1 = FlatForwardCurve::new(base, Dual::variable(0.02, 2));
+        let curve1 = ZeroInflationCurve::bootstrap_with_seasonality(
+            base,
+            100.0,
+            &d1,
+            &q1,
+            Some(seasonality()),
+        )
+        .unwrap();
+        let exact1 = exact_curve(base, &q1);
+        let q2: Vec<_> = quotes
+            .iter()
+            .enumerate()
+            .map(|(i, &(t, k))| (t, Dual2::<3>::variable(k, i)))
+            .collect();
+        let d2 = FlatForwardCurve::new(base, Dual2::variable(0.02, 2));
+        let curve2 = ZeroInflationCurve::bootstrap_with_seasonality(
+            base,
+            100.0,
+            &d2,
+            &q2,
+            Some(seasonality()),
+        )
+        .unwrap();
+        let exact2 = exact_curve(base, &q2);
+        for t in [0.5, 1.5, 2.25, 3.25, 5.0] {
+            let actual1 = curve1.forward_cpi(t, None);
+            let expected1 = exact1.forward_cpi(t, None);
+            let actual2 = curve2.forward_cpi(t, None);
+            let expected2 = exact2.forward_cpi(t, None);
+            assert!((actual1.val - expected1.val).abs() < 1e-12);
+            assert!((actual2.val - expected2.val).abs() < 1e-12);
+            for i in 0..3 {
+                assert!((actual1.d[i] - expected1.d[i]).abs() < 1e-10);
+                assert!((actual2.d1[i] - expected2.d1[i]).abs() < 1e-10);
+                for j in 0..3 {
+                    assert!((actual2.d2[i][j] - expected2.d2[i][j]).abs() < 1e-10);
+                }
+            }
+        }
+        for &(t, k) in &q2 {
+            let residual = d2.discount_factor(t)
+                * (curve2.forward_cpi(t, None) / curve2.base_cpi - (Dual2::one() + k).powf(t));
+            assert!(residual.val.abs() < 1e-12);
+            assert!(residual.d1.iter().all(|x| x.abs() < 1e-11));
+            assert!(residual.d2.iter().flatten().all(|x| x.abs() < 1e-11));
+        }
+        let discount = DiscountCurve::new(
+            base,
+            vec![1.5, 3.25],
+            vec![(-0.03_f64).exp(), (-0.065_f64).exp()],
+        );
+        let calibrated = CalibratedInflationCurve::bootstrap_with_seasonality(
+            base,
+            100.0,
+            discount,
+            &quotes,
+            Some(seasonality()),
+        )
+        .unwrap();
+        for i in 0..2 {
+            for j in 0..2 {
+                assert!(
+                    (calibrated.sensitivities[(i, j)] - curve1.zero_rates[i].d[j]).abs() < 1e-12
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn checked_bootstrap_rejects_invalid_and_unidentifiable_pillars() {
+        let base = Date::from_ymd(2024, 1, 1).unwrap();
+        let discount = FlatForwardCurve::new(base, 0.02);
+        for quotes in [
+            vec![],
+            vec![(f64::NAN, 0.02)],
+            vec![(f64::INFINITY, 0.02)],
+            vec![(1.0, f64::NAN)],
+            vec![(1.0, -1.0)],
+            vec![(1.0, 0.02), (1.0, 0.03)],
+            vec![(1e-14, 0.02)],
+            vec![(1.0, 3.0)],
+        ] {
+            assert!(matches!(
+                ZeroInflationCurve::bootstrap_with_seasonality(
+                    base, 100.0, &discount, &quotes, None
+                ),
+                Err(InflationError::InvalidCurve)
+            ));
+        }
+        for base_cpi in [0.0, f64::NAN] {
+            assert!(matches!(
+                ZeroInflationCurve::bootstrap_with_seasonality(
+                    base,
+                    base_cpi,
+                    &discount,
+                    &[(1.0, 0.02)],
+                    None
+                ),
+                Err(InflationError::InvalidCurve)
+            ));
+        }
+        let tiny_discount = FlatForwardCurve::new(base, 50.0);
+        assert!(matches!(
+            ZeroInflationCurve::bootstrap_with_seasonality(
+                base,
+                100.0,
+                &tiny_discount,
+                &[(1.0, 0.02)],
+                None
+            ),
+            Err(InflationError::InvalidCurve)
+        ));
+        let mut invalid_quote = Dual2::<1>::variable(0.02, 0);
+        invalid_quote.d2[0][0] = f64::NAN;
+        let ad_discount = FlatForwardCurve::new(base, Dual2::from_value(0.02));
+        assert!(matches!(
+            ZeroInflationCurve::bootstrap_with_seasonality(
+                base,
+                100.0,
+                &ad_discount,
+                &[(1.0, invalid_quote)],
+                None
+            ),
+            Err(InflationError::InvalidCurve)
+        ));
+    }
+}

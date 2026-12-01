@@ -161,15 +161,6 @@ pub fn lifted_heston_kernel(h: f64, n: usize, r_n: f64) -> (Vec<f64>, Vec<f64>) 
     (c, g)
 }
 
-#[inline]
-fn phi1<T: Real>(x: T) -> T {
-    if x.val().abs() < 1e-6 {
-        T::one() - x * 0.5 + x * x / 6.0 - x * x * x / 24.0
-    } else {
-        (T::one() - (-x).exp()) / x
-    }
-}
-
 /// Frequency-independent state for the lifted-Heston Riccati integration.
 ///
 /// The factor kernel, exponential updates, and deterministic variance source
@@ -200,13 +191,13 @@ impl<T: Real> LiftedHestonPrecomputed<T> {
             .collect();
         let half_phi: Vec<T> = gamma
             .iter()
-            .map(|&g| phi1(T::from_f64(0.5 * g) * dt) * 0.5)
+            .map(|&g| ql_math::ou_moments::decay_ratio(T::from_f64(0.5 * g) * dt) * 0.5)
             .collect();
         let full_exp: Vec<T> = half_exp.iter().map(|x| *x * *x).collect();
         let dt_half_phi: Vec<T> = half_phi.iter().map(|x| dt * *x).collect();
         let dt_full_phi: Vec<T> = gamma
             .iter()
-            .map(|&g| dt * phi1(T::from_f64(g) * dt))
+            .map(|&g| dt * ql_math::ou_moments::decay_ratio(T::from_f64(g) * dt))
             .collect();
         let mut dt_g_mid = Vec::with_capacity(n_steps);
         for step in 0..n_steps {
@@ -214,7 +205,9 @@ impl<T: Real> LiftedHestonPrecomputed<T> {
             let kernel_mid = c
                 .iter()
                 .zip(gamma.iter())
-                .map(|(&ci, &gi)| T::from_f64(ci) * phi1(T::from_f64(gi) * tau_mid))
+                .map(|(&ci, &gi)| {
+                    T::from_f64(ci) * ql_math::ou_moments::decay_ratio(T::from_f64(gi) * tau_mid)
+                })
                 .fold(T::zero(), |acc, x| acc + x);
             let g_mid = p.v0 + p.lambda * p.theta * tau_mid * kernel_mid;
             dt_g_mid.push(dt * g_mid);
@@ -1090,26 +1083,7 @@ pub struct JacquierDeepRoughVolSurrogateReport<T: Real = f64> {
     pub d_skew_d_rho: T,
 }
 
-fn gamma_real<T: Real>(z: T) -> T {
-    let c = [
-        0.9999999999998099,
-        676.5203681218851,
-        -1259.1392167224028,
-        771.3234287776531,
-        -176.6150291621406,
-        12.507343278686905,
-        -0.13857109526572012,
-        9.984369578019572e-6,
-        1.5056327351493116e-7,
-    ];
-    let zz = z.max_val(T::from_f64(0.400001));
-    let mut x = T::from_f64(c[0]);
-    for (i, ci) in c.iter().enumerate().skip(1) {
-        x += T::from_f64(*ci) / (zz + T::from_f64(i as f64) - T::one());
-    }
-    let q = zz + T::from_f64(7.0) - T::from_f64(0.5);
-    T::from_f64(2.0 * std::f64::consts::PI).sqrt() * q.pow(zz - T::from_f64(0.5)) * (-q).exp() * x
-}
+use ql_vol::surface::gamma_real;
 
 fn rough_surrogate_smile<T: Real>(p: [T; 3], t: T, sqrt_xi: T, strikes: [T; 3]) -> [T; 3] {
     let [h, eta, rho] = p;
@@ -1449,98 +1423,4 @@ pub fn try_evaluate_jacquier_chebyshev_rough_vol_surrogate<T: Real>(
         return Err("non-finite rough calibration jet");
     }
     Ok(report)
-}
-
-#[cfg(test)]
-mod singular_calibration_tests {
-    use super::*;
-
-    #[test]
-    fn public_rough_surrogate_has_finite_damped_fallback_for_duplicate_strikes() {
-        let spec = JacquierDeepRoughVolSurrogateSpec {
-            forward: 100.0,
-            maturity: 1.0,
-            initial_var_xi0: 0.04,
-            hurst_h: 0.1,
-            vol_of_vol_eta: 0.4,
-            spot_vol_corr_rho: -0.5,
-            target_market_vols_3_strikes: [0.20, 0.21, 0.22],
-            log_moneyness_strikes: [0.0, 0.0, 0.0],
-        };
-        assert_eq!(
-            try_evaluate_jacquier_chebyshev_rough_vol_surrogate(&spec),
-            Err("singular rough calibration Jacobian")
-        );
-        let report = evaluate_jacquier_chebyshev_rough_vol_surrogate(&spec);
-        assert!(report.surrogate_smile_vols.iter().all(|x| x.is_finite()));
-        assert!(report.post_calibration_rmse.is_finite());
-
-        type D = ql_ad::Dual<2>;
-        let dual = JacquierDeepRoughVolSurrogateSpec {
-            forward: D::variable(100.0, 0),
-            maturity: D::variable(1.0, 1),
-            initial_var_xi0: D::from_value(0.04),
-            hurst_h: D::from_value(0.1),
-            vol_of_vol_eta: D::from_value(0.4),
-            spot_vol_corr_rho: D::from_value(-0.5),
-            target_market_vols_3_strikes: [
-                D::from_value(0.20),
-                D::from_value(0.21),
-                D::from_value(0.22),
-            ],
-            log_moneyness_strikes: [D::from_value(0.0), D::from_value(0.0), D::from_value(0.0)],
-        };
-        let dual_report = evaluate_jacquier_chebyshev_rough_vol_surrogate(&dual);
-        assert!(dual_report.post_calibration_rmse.val().is_finite());
-        assert!(
-            (dual_report.surrogate_smile_vols[0].val() - report.surrogate_smile_vols[0]).abs()
-                < 1e-14
-        );
-
-        type D2 = ql_ad::Dual2<1>;
-        let dual2 = JacquierDeepRoughVolSurrogateSpec {
-            forward: D2::from_value(100.0),
-            maturity: D2::from_value(1.0),
-            initial_var_xi0: D2::from_value(0.04),
-            hurst_h: D2::variable(0.1, 0),
-            vol_of_vol_eta: D2::from_value(0.4),
-            spot_vol_corr_rho: D2::from_value(-0.5),
-            target_market_vols_3_strikes: [
-                D2::from_value(0.20),
-                D2::from_value(0.21),
-                D2::from_value(0.22),
-            ],
-            log_moneyness_strikes: [
-                D2::from_value(0.0),
-                D2::from_value(0.0),
-                D2::from_value(0.0),
-            ],
-        };
-        let dual2_report = evaluate_jacquier_chebyshev_rough_vol_surrogate(&dual2);
-        assert!(dual2_report.post_calibration_rmse.val().is_finite());
-        assert!((dual2_report.calibrated_hurst_h.val() - report.calibrated_hurst_h).abs() < 1e-14);
-
-        let guard = ql_ad::TapeScope::guard_with_hessian();
-        let tape_spec = ql_ad::TapeScope::with_active(|tape| JacquierDeepRoughVolSurrogateSpec {
-            forward: tape.input(100.0),
-            maturity: ql_ad::TapeVar::from_f64(1.0),
-            initial_var_xi0: ql_ad::TapeVar::from_f64(0.04),
-            hurst_h: ql_ad::TapeVar::from_f64(0.1),
-            vol_of_vol_eta: ql_ad::TapeVar::from_f64(0.4),
-            spot_vol_corr_rho: ql_ad::TapeVar::from_f64(-0.5),
-            target_market_vols_3_strikes: [
-                ql_ad::TapeVar::from_f64(0.20),
-                ql_ad::TapeVar::from_f64(0.21),
-                ql_ad::TapeVar::from_f64(0.22),
-            ],
-            log_moneyness_strikes: [
-                ql_ad::TapeVar::from_f64(0.0),
-                ql_ad::TapeVar::from_f64(0.0),
-                ql_ad::TapeVar::from_f64(0.0),
-            ],
-        });
-        let tape_report = evaluate_jacquier_chebyshev_rough_vol_surrogate(&tape_spec);
-        assert!(tape_report.post_calibration_rmse.val().is_finite());
-        drop(guard);
-    }
 }

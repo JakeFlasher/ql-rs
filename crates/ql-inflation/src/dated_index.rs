@@ -65,6 +65,61 @@ fn checked_level<T: Real>(v: T) -> Result<T, DatedCpiError> {
         .then_some(v)
         .ok_or(DatedCpiError::InvalidLevel)
 }
+fn validate_index_args(
+    name: impl Into<String>,
+    availability_lag_months: u32,
+) -> Result<(String, u32), DatedCpiError> {
+    let name = name.into();
+    if name.trim().is_empty() {
+        return Err(DatedCpiError::InvalidConvention);
+    }
+    months_back(availability_lag_months)?;
+    Ok((name, availability_lag_months))
+}
+fn normalize_periods(
+    rows: &mut [(Date, f64)],
+    period_start: fn(Date) -> Result<Date, DatedCpiError>,
+) -> Result<(), DatedCpiError> {
+    for (d, _) in rows.iter_mut() {
+        *d = period_start(*d)?;
+    }
+    rows.sort_unstable_by_key(|&(d, _)| d);
+    if let Some(w) = rows.windows(2).find(|w| w[0].0 == w[1].0) {
+        return Err(DatedCpiError::DuplicateMonth(w[0].0));
+    }
+    Ok(())
+}
+fn lookup_historical_fixing<I: PartialEq>(
+    index: &I,
+    history_index: &I,
+    levels: &[(Date, f64)],
+    period: impl FnOnce() -> Result<Date, DatedCpiError>,
+    boundary: impl FnOnce() -> Result<Date, DatedCpiError>,
+) -> Result<Option<f64>, DatedCpiError> {
+    if index != history_index {
+        return Err(DatedCpiError::WrongHistory);
+    }
+    let period = period()?;
+    let boundary = boundary()?;
+    if period > boundary {
+        return Ok(None);
+    }
+    let known = lookup_month(levels, period);
+    if period < boundary && known.is_none() {
+        return Err(DatedCpiError::MissingFixing(period));
+    }
+    Ok(known)
+}
+fn resolve_level<T: Real, E: From<DatedCpiError>>(
+    historical: Option<f64>,
+    period: Date,
+    mut forecast: impl FnMut(Date) -> Result<T, E>,
+) -> Result<T, E> {
+    if let Some(v) = historical {
+        return Ok(T::from_f64(v));
+    }
+    Ok(checked_level(forecast(period)?)?)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MonthlyCpiIndex {
@@ -77,11 +132,7 @@ impl MonthlyCpiIndex {
         name: impl Into<String>,
         availability_lag_months: u32,
     ) -> Result<Self, DatedCpiError> {
-        let name = name.into();
-        if name.trim().is_empty() {
-            return Err(DatedCpiError::InvalidConvention);
-        }
-        months_back(availability_lag_months)?;
+        let (name, availability_lag_months) = validate_index_args(name, availability_lag_months)?;
         Ok(Self {
             name,
             availability_lag_months,
@@ -130,31 +181,26 @@ impl MonthlyCpiIndex {
         as_of: Date,
         history: &MonthlyCpiHistory,
     ) -> Result<Option<f64>, DatedCpiError> {
-        if self != &history.index {
-            return Err(DatedCpiError::WrongHistory);
-        }
-        let month = cpi_month_start(date)?;
-        let boundary = self.availability_month(as_of)?;
-        if month > boundary {
-            return Ok(None);
-        }
-        let known = lookup_month(&history.levels, month);
-        if month < boundary && known.is_none() {
-            return Err(DatedCpiError::MissingFixing(month));
-        }
-        Ok(known)
+        lookup_historical_fixing(
+            self,
+            &history.index,
+            &history.levels,
+            || cpi_month_start(date),
+            || self.availability_month(as_of),
+        )
     }
     pub fn monthly_level<T: Real, E: From<DatedCpiError>>(
         &self,
         date: Date,
         as_of: Date,
         history: &MonthlyCpiHistory,
-        mut forecast: impl FnMut(Date) -> Result<T, E>,
+        forecast: impl FnMut(Date) -> Result<T, E>,
     ) -> Result<T, E> {
-        if let Some(v) = self.historical_level(date, as_of, history)? {
-            return Ok(T::from_f64(v));
-        }
-        Ok(checked_level(forecast(cpi_month_start(date)?)?)?)
+        resolve_level(
+            self.historical_level(date, as_of, history)?,
+            cpi_month_start(date)?,
+            forecast,
+        )
     }
 }
 
@@ -164,24 +210,7 @@ pub(crate) fn lookup_month(rows: &[(Date, f64)], month: Date) -> Option<f64> {
         .map(|i| rows[i].1)
 }
 pub(crate) fn normalize_months(rows: &mut [(Date, f64)]) -> Result<(), DatedCpiError> {
-    for (d, _) in rows.iter_mut() {
-        *d = cpi_month_start(*d)?;
-    }
-    rows.sort_unstable_by_key(|&(d, _)| d);
-    if let Some(w) = rows.windows(2).find(|w| w[0].0 == w[1].0) {
-        return Err(DatedCpiError::DuplicateMonth(w[0].0));
-    }
-    Ok(())
-}
-fn normalize_quarters(rows: &mut [(Date, f64)]) -> Result<(), DatedCpiError> {
-    for (d, _) in rows.iter_mut() {
-        *d = cpi_quarter_start(*d)?;
-    }
-    rows.sort_unstable_by_key(|&(d, _)| d);
-    if let Some(w) = rows.windows(2).find(|w| w[0].0 == w[1].0) {
-        return Err(DatedCpiError::DuplicateMonth(w[0].0));
-    }
-    Ok(())
+    normalize_periods(rows, cpi_month_start)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -290,11 +319,7 @@ impl QuarterlyCpiIndex {
         name: impl Into<String>,
         availability_lag_months: u32,
     ) -> Result<Self, DatedCpiError> {
-        let name = name.into();
-        if name.trim().is_empty() {
-            return Err(DatedCpiError::InvalidConvention);
-        }
-        months_back(availability_lag_months)?;
+        let (name, availability_lag_months) = validate_index_args(name, availability_lag_months)?;
         Ok(Self {
             name,
             availability_lag_months,
@@ -327,31 +352,26 @@ impl QuarterlyCpiIndex {
         as_of: Date,
         history: &QuarterlyCpiHistory,
     ) -> Result<Option<f64>, DatedCpiError> {
-        if self != &history.index {
-            return Err(DatedCpiError::WrongHistory);
-        }
-        let quarter = cpi_quarter_start(date)?;
-        let boundary = self.availability_quarter(as_of)?;
-        if quarter > boundary {
-            return Ok(None);
-        }
-        let known = lookup_month(&history.levels, quarter);
-        if quarter < boundary && known.is_none() {
-            return Err(DatedCpiError::MissingFixing(quarter));
-        }
-        Ok(known)
+        lookup_historical_fixing(
+            self,
+            &history.index,
+            &history.levels,
+            || cpi_quarter_start(date),
+            || self.availability_quarter(as_of),
+        )
     }
     pub fn quarterly_level<T: Real, E: From<DatedCpiError>>(
         &self,
         date: Date,
         as_of: Date,
         history: &QuarterlyCpiHistory,
-        mut forecast: impl FnMut(Date) -> Result<T, E>,
+        forecast: impl FnMut(Date) -> Result<T, E>,
     ) -> Result<T, E> {
-        if let Some(v) = self.historical_level(date, as_of, history)? {
-            return Ok(T::from_f64(v));
-        }
-        Ok(checked_level(forecast(cpi_quarter_start(date)?)?)?)
+        resolve_level(
+            self.historical_level(date, as_of, history)?,
+            cpi_quarter_start(date)?,
+            forecast,
+        )
     }
 }
 
@@ -377,7 +397,7 @@ impl QuarterlyCpiHistory {
         for &(_, v) in &levels {
             checked_level(v)?;
         }
-        normalize_quarters(&mut levels)?;
+        normalize_periods(&mut levels, cpi_quarter_start)?;
         Ok(Self {
             index: index.clone(),
             levels,

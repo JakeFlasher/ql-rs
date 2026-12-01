@@ -3,7 +3,7 @@
 //! European & Early-Exercise), paired with `FdBlackScholesAsianEngine` for early-exercise
 //! fixed-strike arithmetic Asians.
 
-use crate::fd_models_ext::{Fd1dScheme, FdExerciseStyle};
+use crate::fd_models_ext::{Fd1dScheme, FdExerciseStyle, lagrange_1d_jet};
 use crate::fokker_planck_and_slv::{TrBdf2Stepper, TridiagOp1D};
 use crate::{PdeError, SinhGrid1D};
 
@@ -297,25 +297,6 @@ impl ParsedMeasure {
             + self.w_zero * spot
             + spot * (rate * expiry).exp() * self.alpha(0.0, expiry, rate, div, false)
     }
-}
-
-fn lagrange_1d_jet(nodes: &[f64], values: &[f64], x: f64) -> (f64, f64, f64) {
-    let n = nodes.len();
-    let j = nodes.partition_point(|&nd| nd < x).clamp(1, n - 2);
-    let ids = [j - 1, j, j + 1];
-    let mut val = 0.0;
-    let mut dx = 0.0;
-    let mut dxx = 0.0;
-    for (a, &k) in ids.iter().enumerate() {
-        let k1 = ids[(a + 1) % 3];
-        let k2 = ids[(a + 2) % 3];
-        let den = (nodes[k] - nodes[k1]) * (nodes[k] - nodes[k2]);
-        let num = (x - nodes[k1]) * (x - nodes[k2]);
-        val += values[k] * num / den;
-        dx += values[k] * ((x - nodes[k2]) + (x - nodes[k1])) / den;
-        dxx += values[k] * 2.0 / den;
-    }
-    (val, dx, dxx)
 }
 
 /// Price a continuous or discrete, newly started or seasoned, average-price or average-strike

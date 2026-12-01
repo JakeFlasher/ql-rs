@@ -45,67 +45,76 @@ pub enum YieldAdapterError {
     Time(#[from] TimeError),
 }
 
-impl<T: Real, C: YieldTermStructure<T> + ?Sized> YieldTermStructure<T> for Arc<C> {
-    fn reference_date(&self) -> Date {
-        (**self).reference_date()
-    }
-    fn discount_factor(&self, t: f64) -> T {
-        (**self).discount_factor(t)
-    }
-    fn zero_rate(&self, t: f64) -> T {
-        (**self).zero_rate(t)
-    }
-    fn instantaneous_forward(&self, t: f64) -> T {
-        (**self).instantaneous_forward(t)
-    }
-    fn integration_knots(&self) -> &[f64] {
-        (**self).integration_knots()
-    }
-    fn forward_rate(&self, d1: Date, d2: Date, dc: DayCounter) -> T {
-        (**self).forward_rate(d1, d2, dc)
-    }
+macro_rules! impl_forwarding_yield_term_structure {
+    ($c:ident; $($ty:ty),+ $(,)?) => {
+        $(
+            impl<T: Real, $c: YieldTermStructure<T> + ?Sized> YieldTermStructure<T> for $ty {
+                fn reference_date(&self) -> Date {
+                    (**self).reference_date()
+                }
+                fn discount_factor(&self, t: f64) -> T {
+                    (**self).discount_factor(t)
+                }
+                fn zero_rate(&self, t: f64) -> T {
+                    (**self).zero_rate(t)
+                }
+                fn instantaneous_forward(&self, t: f64) -> T {
+                    (**self).instantaneous_forward(t)
+                }
+                fn integration_knots(&self) -> &[f64] {
+                    (**self).integration_knots()
+                }
+                fn forward_rate(&self, d1: Date, d2: Date, dc: DayCounter) -> T {
+                    (**self).forward_rate(d1, d2, dc)
+                }
+            }
+        )+
+    };
 }
 
-impl<T: Real, C: YieldTermStructure<T> + ?Sized> YieldTermStructure<T> for Box<C> {
-    fn reference_date(&self) -> Date {
-        (**self).reference_date()
+impl_forwarding_yield_term_structure!(C; Arc<C>, Box<C>, &C);
+
+fn validate_spread_pillars<T: Real>(times: &[f64], spreads: &[T]) -> Result<(), YieldAdapterError> {
+    if times.len() != spreads.len() {
+        return Err(YieldAdapterError::LengthMismatch);
     }
-    fn discount_factor(&self, t: f64) -> T {
-        (**self).discount_factor(t)
+    if times.is_empty() {
+        return Err(YieldAdapterError::EmptyPillars);
     }
-    fn zero_rate(&self, t: f64) -> T {
-        (**self).zero_rate(t)
+    if times.iter().any(|t| !t.is_finite() || *t < 0.0) {
+        return Err(YieldAdapterError::InvalidPillarTime);
     }
-    fn instantaneous_forward(&self, t: f64) -> T {
-        (**self).instantaneous_forward(t)
+    if times.windows(2).any(|w| w[1] <= w[0]) {
+        return Err(YieldAdapterError::NonIncreasingTimes);
     }
-    fn integration_knots(&self) -> &[f64] {
-        (**self).integration_knots()
+    if spreads.iter().any(|s| !s.all_lanes_finite()) {
+        return Err(YieldAdapterError::NonFiniteInput);
     }
-    fn forward_rate(&self, d1: Date, d2: Date, dc: DayCounter) -> T {
-        (**self).forward_rate(d1, d2, dc)
-    }
+    Ok(())
 }
 
-impl<T: Real, C: YieldTermStructure<T> + ?Sized> YieldTermStructure<T> for &C {
-    fn reference_date(&self) -> Date {
-        (**self).reference_date()
+fn validate_spread_pillar_dates<T: Real>(
+    ref_date: Date,
+    dates: &[Date],
+    spreads: &[T],
+    day_counter: &DayCounter,
+) -> Result<Vec<f64>, YieldAdapterError> {
+    if dates.len() != spreads.len() {
+        return Err(YieldAdapterError::LengthMismatch);
     }
-    fn discount_factor(&self, t: f64) -> T {
-        (**self).discount_factor(t)
+    if dates.is_empty() {
+        return Err(YieldAdapterError::EmptyPillars);
     }
-    fn zero_rate(&self, t: f64) -> T {
-        (**self).zero_rate(t)
+    if dates[0] < ref_date {
+        return Err(YieldAdapterError::InvalidPillarTime);
     }
-    fn instantaneous_forward(&self, t: f64) -> T {
-        (**self).instantaneous_forward(t)
+    if dates.windows(2).any(|w| w[1] <= w[0]) {
+        return Err(YieldAdapterError::NonIncreasingTimes);
     }
-    fn integration_knots(&self) -> &[f64] {
-        (**self).integration_knots()
-    }
-    fn forward_rate(&self, d1: Date, d2: Date, dc: DayCounter) -> T {
-        (**self).forward_rate(d1, d2, dc)
-    }
+    Ok(dates
+        .iter()
+        .map(|&d| day_counter.year_fraction(ref_date, d, None, None))
+        .collect())
 }
 
 #[inline]
@@ -558,21 +567,7 @@ impl<T: Real, C: YieldTermStructure<T>> PiecewiseZeroSpreadedCurve<T, C> {
         compounding: Compounding,
         extrapolation: SpreadExtrapolation,
     ) -> Result<Self, YieldAdapterError> {
-        if times.len() != spreads.len() {
-            return Err(YieldAdapterError::LengthMismatch);
-        }
-        if times.is_empty() {
-            return Err(YieldAdapterError::EmptyPillars);
-        }
-        if times.iter().any(|t| !t.is_finite() || *t < 0.0) {
-            return Err(YieldAdapterError::InvalidPillarTime);
-        }
-        if times.windows(2).any(|w| w[1] <= w[0]) {
-            return Err(YieldAdapterError::NonIncreasingTimes);
-        }
-        if spreads.iter().any(|s| !s.all_lanes_finite()) {
-            return Err(YieldAdapterError::NonFiniteInput);
-        }
+        validate_spread_pillars(&times, &spreads)?;
         validate_spread_compounding(compounding)?;
         for (&t_i, &s_i) in times.iter().zip(spreads.iter()) {
             check_compounding_base(&base, t_i, s_i, compounding)?;
@@ -610,23 +605,8 @@ impl<T: Real, C: YieldTermStructure<T>> PiecewiseZeroSpreadedCurve<T, C> {
         compounding: Compounding,
         extrapolation: SpreadExtrapolation,
     ) -> Result<Self, YieldAdapterError> {
-        if dates.len() != spreads.len() {
-            return Err(YieldAdapterError::LengthMismatch);
-        }
-        if dates.is_empty() {
-            return Err(YieldAdapterError::EmptyPillars);
-        }
-        let ref_date = base.reference_date();
-        if dates[0] < ref_date {
-            return Err(YieldAdapterError::InvalidPillarTime);
-        }
-        if dates.windows(2).any(|w| w[1] <= w[0]) {
-            return Err(YieldAdapterError::NonIncreasingTimes);
-        }
-        let times: Vec<f64> = dates
-            .iter()
-            .map(|&d| day_counter.year_fraction(ref_date, d, None, None))
-            .collect();
+        let times =
+            validate_spread_pillar_dates(base.reference_date(), dates, &spreads, day_counter)?;
         Self::try_new(base, times, spreads, compounding, extrapolation)
     }
 
@@ -796,21 +776,7 @@ impl<T: Real, C: YieldTermStructure<T>> ForwardSpreadedCurve<T, C> {
         spreads: Vec<T>,
         interpolation: ForwardSpreadInterpolation,
     ) -> Result<Self, YieldAdapterError> {
-        if times.len() != spreads.len() {
-            return Err(YieldAdapterError::LengthMismatch);
-        }
-        if times.is_empty() {
-            return Err(YieldAdapterError::EmptyPillars);
-        }
-        if times.iter().any(|t| !t.is_finite() || *t < 0.0) {
-            return Err(YieldAdapterError::InvalidPillarTime);
-        }
-        if times.windows(2).any(|w| w[1] <= w[0]) {
-            return Err(YieldAdapterError::NonIncreasingTimes);
-        }
-        if spreads.iter().any(|s| !s.all_lanes_finite()) {
-            return Err(YieldAdapterError::NonFiniteInput);
-        }
+        validate_spread_pillars(&times, &spreads)?;
         let knots = merge_knots(base.integration_knots(), &times);
         Ok(Self {
             base,
@@ -828,23 +794,8 @@ impl<T: Real, C: YieldTermStructure<T>> ForwardSpreadedCurve<T, C> {
         day_counter: &DayCounter,
         interpolation: ForwardSpreadInterpolation,
     ) -> Result<Self, YieldAdapterError> {
-        if dates.len() != spreads.len() {
-            return Err(YieldAdapterError::LengthMismatch);
-        }
-        if dates.is_empty() {
-            return Err(YieldAdapterError::EmptyPillars);
-        }
-        let ref_date = base.reference_date();
-        if dates[0] < ref_date {
-            return Err(YieldAdapterError::InvalidPillarTime);
-        }
-        if dates.windows(2).any(|w| w[1] <= w[0]) {
-            return Err(YieldAdapterError::NonIncreasingTimes);
-        }
-        let times: Vec<f64> = dates
-            .iter()
-            .map(|&d| day_counter.year_fraction(ref_date, d, None, None))
-            .collect();
+        let times =
+            validate_spread_pillar_dates(base.reference_date(), dates, &spreads, day_counter)?;
         Self::try_piecewise(base, times, spreads, interpolation)
     }
 

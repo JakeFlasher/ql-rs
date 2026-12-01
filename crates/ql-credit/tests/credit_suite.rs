@@ -1225,3 +1225,79 @@ fn legacy_base_correlation_clamps_unfittable_quotes_with_finite_pricing_parity()
         assert!((scalar - dual.val).abs() < 1e-12);
     }
 }
+
+#[test]
+fn discounted_credit_annuities_have_the_correct_sign_and_zero_rate_limit() {
+    for rate in [-0.03_f64, 0.0, 1e-9, 0.05] {
+        let t = 5.0;
+        let expected = if rate == 0.0 {
+            t
+        } else {
+            -(-rate * t).exp_m1() / rate
+        };
+        let clean =
+            evaluate_okane_isda_standard_cds_upfront_triangle(&OKaneIsdaStandardCdsUpfrontSpec {
+                notional_amount: 1.0,
+                market_par_spread_s: 0.0,
+                standard_running_coupon_c: 0.01,
+                recovery_rate_r: 0.4,
+                ois_zero_rate_r: rate,
+                maturity_years_t: t,
+                accrued_fraction_alpha: 0.0,
+            })
+            .clean_risky_pv01;
+        assert!((clean - expected).abs() < 1e-13);
+        let spec = SchonbucherCdsSwaptionFepSpec {
+            hazard_rate_lambda: 0.02,
+            recovery_rate: 0.4,
+            risk_free_rate: rate - 0.02,
+            option_expiry_te: 1.0,
+            swap_tenor_tm: t,
+            strike_spread_k: 0.01,
+            spread_lognormal_vol_sigma: 0.4,
+        };
+        let report = evaluate_schonbucher_cds_swaption_and_fep(&spec);
+        let fep_kernel = if rate == 0.0 {
+            1.0
+        } else {
+            -(-rate).exp_m1() / rate
+        };
+        assert!((report.forward_risky_annuity_rpv01 - (-rate).exp() * expected).abs() < 1e-13);
+        assert!((report.front_end_protection_pv - 0.012 * fep_kernel).abs() < 1e-14);
+        assert!(report.knockout_payer_swaption_bps.is_finite());
+        assert!(report.non_knockout_payer_swaption_bps.is_finite());
+        assert!(report.risky_put_call_parity_error < 1e-14);
+    }
+}
+
+#[test]
+fn zero_spread_black_limits_keep_finite_second_order_jets() {
+    use ql_ad::{Dual2, Real};
+    let c = Dual2::<2>::from_value;
+    for (hazard, recovery) in [(0.0, 0.4), (0.02, 1.0)] {
+        let report = evaluate_schonbucher_cds_swaption_and_fep(&SchonbucherCdsSwaptionFepSpec {
+            hazard_rate_lambda: Dual2::variable(hazard, 0),
+            recovery_rate: c(recovery),
+            risk_free_rate: Dual2::variable(0.03, 1),
+            option_expiry_te: c(1.0),
+            swap_tenor_tm: c(5.0),
+            strike_spread_k: c(0.01),
+            spread_lognormal_vol_sigma: c(0.4),
+        });
+        for payer in [
+            report.knockout_payer_swaption_bps,
+            report.non_knockout_payer_swaption_bps,
+        ] {
+            assert_eq!(payer.val, 0.0);
+            assert_eq!(payer.d1, [0.0; 2]);
+            assert_eq!(payer.d2, [[0.0; 2]; 2]);
+        }
+        let expected = report.forward_risky_annuity_rpv01 * c(0.01) * c(1e4);
+        let receiver = report.receiver_swaption_bps;
+        assert!(receiver.all_lanes_finite());
+        assert_eq!(receiver.val, expected.val);
+        assert_eq!(receiver.d1, expected.d1);
+        assert_eq!(receiver.d2, expected.d2);
+        assert_eq!(report.risky_put_call_parity_error.val, 0.0);
+    }
+}

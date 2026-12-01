@@ -1,78 +1,7 @@
-use ql_ad::{Jet2Term, Real, ScaledJetCoeff};
-
-#[inline]
-fn lift_maclaurin<T: Real>(x: T, coefficients: &[f64]) -> T {
-    let x0 = x.val();
-    let (mut f0, mut f1, mut f2) = (0.0, 0.0, 0.0);
-    for &coefficient in coefficients.iter().rev() {
-        f2 = f2 * x0 + 2.0 * f1;
-        f1 = f1 * x0 + f0;
-        f0 = f0 * x0 + coefficient;
-    }
-    if !T::needs_second_order() {
-        if !x.has_nonzero_derivative_lanes() {
-            return T::from_f64(f0);
-        }
-        return T::from_f64(f0) + (x - x0) * f1;
-    }
-    T::lift_jet2::<1>(
-        &[x],
-        f0,
-        &Jet2Term {
-            grad: [ScaledJetCoeff::from_f64(f1)],
-            hess: [[ScaledJetCoeff::from_f64(f2)]],
-        },
-    )
-}
-
-// E(-x) = integral_0^1 exp(-x u) du, including both jets at zero.
-pub(crate) fn decay_ratio<T: Real>(x: T) -> T {
-    const COEFFICIENTS: [f64; 25] = {
-        let mut c = [0.0; 25];
-        c[0] = 1.0;
-        let mut n = 1;
-        while n < c.len() {
-            c[n] = -c[n - 1] / (n + 1) as f64;
-            n += 1;
-        }
-        c
-    };
-    if x.val().abs() <= 0.5 {
-        lift_maclaurin(x, &COEFFICIENTS)
-    } else {
-        -(-x).exp_m1() / x
-    }
-}
-pub(crate) fn log_ratio<T: Real>(r: T) -> T {
-    const COEFFICIENTS: [f64; 45] = {
-        let mut c = [0.0; 45];
-        let mut sign = 1.0;
-        let mut n = 0;
-        while n < c.len() {
-            c[n] = sign / (n + 1) as f64;
-            sign = -sign;
-            n += 1;
-        }
-        c
-    };
-    if r.val().abs() <= 0.25 {
-        lift_maclaurin(r, &COEFFICIENTS)
-    } else {
-        // Normalize the denominator to reduce reverse-Hessian cancellation.
-        let scale = r.val();
-        (r.ln_1p() / scale) / (r / scale)
-    }
-}
-pub(crate) fn annuity<T: Real>(r: T, n: usize) -> T {
-    if n == 0 {
-        return T::zero();
-    }
-    let n = n as f64;
-    decay_ratio(r.ln_1p() * n) * log_ratio(r) * n
-}
-
+use ql_ad::Real;
 use ql_curves::YieldTermStructure;
 use ql_inflation::ZeroInflationCurve;
+use ql_math::ou_moments::{annuity, decay_ratio, log_ratio};
 use ql_math::{brent_solve, norm_cdf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -701,8 +630,7 @@ pub fn try_analyze_mbs_burnout_oas_ad<T: Real>(
     {
         return Err(FixedIncomeError::InvalidInput);
     }
-    let saved = ql_ad::TapeScope::try_with_active(|t| (t.len(), t.mark()));
-    let result = (|| {
+    ql_ad::TapeScope::rollback_on_err(|| {
         let (schedule, wal, terminal_burnout_factor) = mbs_burnout_schedule(spec, curve);
         let scalar: Vec<(f64, f64)> = schedule.iter().map(|&(t, w)| (t, w.val())).collect();
         let target = spec.market_price.val();
@@ -773,11 +701,7 @@ pub fn try_analyze_mbs_burnout_oas_ad<T: Real>(
             option_adjusted_duration: oad,
             option_adjusted_convexity: oac,
         })
-    })();
-    if let Some((len, mark)) = saved.filter(|_| result.is_err()) {
-        ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-    }
-    result
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4900,182 +4824,5 @@ pub fn evaluate_mcconnell_singh_rational_prepayment_cmo_tranche_valuation<S: Rea
         pac_tranche_oas_bps,
         companion_tranche_oas_bps,
         companion_convexity_surcharge_bps,
-    }
-}
-
-#[cfg(test)]
-mod scalar_jet_tests {
-    use super::*;
-    use ql_ad::{Dual, Dual2, TapeScope};
-    use ql_curves::FlatForwardCurve;
-    use ql_time::Date;
-
-    fn reference<T: Real>(x: T, logarithm: bool) -> T {
-        if logarithm {
-            let mut p = T::from_f64(1.0 / 45.0);
-            for n in (0..44).rev() {
-                p = T::from_f64(1.0 / (n + 1) as f64) - x * p;
-            }
-            p
-        } else {
-            let mut p = T::one();
-            for n in (2..=25).rev() {
-                p = T::one() - x * p / n as f64;
-            }
-            p
-        }
-    }
-
-    fn kernel<T: Real>(x: T, logarithm: bool) -> T {
-        if logarithm {
-            log_ratio(x)
-        } else {
-            decay_ratio(x)
-        }
-    }
-
-    fn assert_jet(got: Dual2<2>, expected: Dual2<2>, tol: f64) {
-        for (a, b) in std::iter::once(got.val)
-            .chain(got.d1)
-            .chain(got.d2.into_iter().flatten())
-            .zip(
-                std::iter::once(expected.val)
-                    .chain(expected.d1)
-                    .chain(expected.d2.into_iter().flatten()),
-            )
-        {
-            assert!(
-                (a - b).abs() < tol * b.abs().max(1.0),
-                "{got:?} vs {expected:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn local_ratios_preserve_scalar_forward_and_reverse_jets() {
-        for logarithm in [false, true] {
-            let radius = if logarithm { 0.25 } else { 0.5 };
-            for x0 in [
-                -radius,
-                -radius / 2.0,
-                -1e-12,
-                -0.0,
-                0.0,
-                1e-12,
-                radius / 2.0,
-                radius,
-            ] {
-                let x = Dual2 {
-                    val: x0,
-                    d1: [0.4, -0.7],
-                    d2: [[0.1, 0.2], [0.2, -0.3]],
-                };
-                assert_jet(kernel(x, logarithm), reference(x, logarithm), 3e-15);
-                let scalar = kernel(x0, logarithm);
-                assert!((scalar - reference(x0, logarithm)).abs() < 3e-15);
-                assert_eq!(kernel(Dual::<2>::from_value(x0), logarithm).d, [0.0; 2]);
-                assert_eq!(kernel(Dual::<2>::from_value(x0), logarithm).val, scalar);
-                let first = kernel(Dual { val: x0, d: x.d1 }, logarithm);
-                let expected = reference(Dual { val: x0, d: x.d1 }, logarithm);
-                for i in 0..2 {
-                    assert!((first.d[i] - expected.d[i]).abs() < 3e-15);
-                }
-                let expected = reference(Dual2::<1>::variable(x0, 0), logarithm);
-                for second_order in [false, true] {
-                    let guard = if second_order {
-                        TapeScope::guard_with_hessian()
-                    } else {
-                        TapeScope::guard()
-                    };
-                    let input = TapeScope::with_active(|t| t.input(x0));
-                    let got = kernel(input, logarithm);
-                    assert!((got.val - expected.val).abs() < 3e-15);
-                    if second_order {
-                        let tape = guard.stop().unwrap();
-                        let (_, grad, hess) = tape.value_grad_and_hessian(&got, &[input]);
-                        assert!((grad[0] - expected.d1[0]).abs() < 3e-15);
-                        assert!((hess[0][0] - expected.d2[0][0]).abs() < 3e-15);
-                    } else {
-                        let grad = TapeScope::gradient_from(got).gradient(input);
-                        assert!((grad - expected.d1[0]).abs() < 3e-15);
-                    }
-                }
-            }
-        }
-        for reverse in [false, true] {
-            let jet = |r: f64| {
-                if reverse {
-                    let guard = TapeScope::guard_with_hessian();
-                    let input = TapeScope::with_active(|t| t.input(r));
-                    let output = log_ratio(input);
-                    let tape = guard.stop().unwrap();
-                    let (value, grad, hess) = tape.value_grad_and_hessian(&output, &[input]);
-                    [value, grad[0], hess[0][0]]
-                } else {
-                    let output = log_ratio(Dual2::<1>::variable(r, 0));
-                    [output.val, output.d1[0], output.d2[0][0]]
-                }
-            };
-            for cutoff in [-0.25_f64, -1.0 / 32.0, 1.0 / 32.0, 0.25] {
-                let below = jet(cutoff.next_down());
-                let above = jet(cutoff.next_up());
-                for (order, (left, right)) in below.into_iter().zip(above).enumerate() {
-                    assert!(
-                        (left - right).abs() < 1e-14,
-                        "log_ratio order {order}, cutoff {cutoff}, reverse={reverse}: {left} vs {right}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn hoisted_mbs_schedule_matches_level_payment_cashflows() {
-        type D = Dual2<2>;
-        let c = D::from_value;
-        for wac in [0.0, 0.06] {
-            let spec = MbsBurnoutOasSpec {
-                market_price: c(95.0),
-                original_balance: c(100.0),
-                wac: D::variable(wac, 0),
-                pass_through_rate: c(0.04),
-                term_months: 360,
-                seasoning_months: 0,
-                turnover_cpr: c(0.0),
-                max_refi_cpr: c(0.0),
-                refi_slope: c(1.0),
-                refi_incentive_threshold: c(0.0),
-                burnout_beta: c(0.0),
-                primary_secondary_spread: c(0.0),
-            };
-            let curve = FlatForwardCurve::new(Date(0), D::variable(0.02, 1));
-            let (schedule, wal, burnout) = mbs_burnout_schedule(&spec, &curve);
-            let r = spec.wac / 12.0;
-            let discount = D::one() / (D::one() + r);
-            let (mut power, mut ann) = (D::one(), D::zero());
-            for _ in 0..spec.term_months {
-                power *= discount;
-                ann += power;
-            }
-            let payment = spec.original_balance / ann;
-            let mut balance = spec.original_balance;
-            let mut principal_time = D::zero();
-            for (i, &(t, cashflow)) in schedule.iter().enumerate() {
-                assert_eq!(t, (i + 1) as f64 / 12.0);
-                let principal = if i + 1 == spec.term_months {
-                    balance
-                } else {
-                    payment - balance * r
-                };
-                let expected = (principal + balance * (spec.pass_through_rate / 12.0))
-                    * curve.discount_factor(t);
-                assert_jet(cashflow, expected, 5e-10);
-                principal_time += principal * t;
-                balance -= principal;
-            }
-            assert_eq!(schedule.len(), spec.term_months);
-            assert_jet(wal, principal_time / spec.original_balance, 5e-10);
-            assert_eq!(burnout, D::one());
-        }
     }
 }

@@ -29,7 +29,8 @@ pub struct BourgeyGatheralBergomiGuyonSmileReport<T: Real = f64> {
     pub second_order_ssr: T,
 }
 
-fn gamma_real<T: Real>(z: T) -> T {
+#[doc(hidden)]
+pub fn gamma_real<T: Real>(z: T) -> T {
     // Lanczos approximation, evaluated entirely in the scalar/AD domain.
     let coeff = [
         0.9999999999998099,

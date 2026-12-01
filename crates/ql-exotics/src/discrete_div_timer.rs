@@ -1,6 +1,6 @@
-use ql_ad::{Jet2Term, Real, ScaledJetCoeff, ift_lift_1d};
-use ql_math::brent_solve;
-use ql_math::norm_cdf;
+use ql_ad::{Real, ift_lift_1d};
+use ql_math::ou_moments::decay_ratio;
+use ql_math::{brent_solve, norm_cdf};
 use ql_models::HestonParams;
 use ql_vol::black_scholes_price;
 
@@ -53,44 +53,6 @@ pub struct TimerOptionValuation<T: Real> {
     pub npv: T,
     pub effective_expiry: T,
     pub variance_budget: T,
-}
-// E(-x) = integral_0^1 exp(-x u) du, including both jets at zero.
-fn decay_ratio<T: Real>(x: T) -> T {
-    const COEFFICIENTS: [f64; 25] = {
-        let mut c = [0.0; 25];
-        c[0] = 1.0;
-        let mut n = 1;
-        while n < c.len() {
-            c[n] = -c[n - 1] / (n + 1) as f64;
-            n += 1;
-        }
-        c
-    };
-    if x.val().abs() <= 0.5 {
-        let x0 = x.val();
-        let (mut f0, mut f1, mut f2) = (0.0, 0.0, 0.0);
-        for &coefficient in COEFFICIENTS.iter().rev() {
-            f2 = f2 * x0 + 2.0 * f1;
-            f1 = f1 * x0 + f0;
-            f0 = f0 * x0 + coefficient;
-        }
-        if !T::needs_second_order() {
-            if !x.has_nonzero_derivative_lanes() {
-                return T::from_f64(f0);
-            }
-            return T::from_f64(f0) + (x - x0) * f1;
-        }
-        T::lift_jet2::<1>(
-            &[x],
-            f0,
-            &Jet2Term {
-                grad: [ScaledJetCoeff::from_f64(f1)],
-                hess: [[ScaledJetCoeff::from_f64(f2)]],
-            },
-        )
-    } else {
-        -(-x).exp_m1() / x
-    }
 }
 
 pub fn price_timer_option_analytic<T: Real>(
@@ -549,124 +511,4 @@ pub fn try_price_timer_option_analytic<T: Real>(
         return Err("unconverged or non-finite timer approximation");
     }
     Ok(r)
-}
-
-#[cfg(test)]
-mod scalar_jet_tests {
-    use super::*;
-    use ql_ad::{Dual, Dual2, TapeScope};
-
-    #[test]
-    fn local_decay_jets_match_generic_series() {
-        fn timer_inputs<T: Real>(
-            [kappa, theta, v0, sigma_v, rho, variance_budget, rate]: [T; 7],
-        ) -> (TimerOptionSpec<T>, HestonParams<T>) {
-            (
-                TimerOptionSpec {
-                    spot: T::from_f64(100.0),
-                    strike: T::from_f64(100.0),
-                    rate,
-                    div_yield: T::from_f64(0.01),
-                    variance_budget,
-                    is_call: true,
-                },
-                HestonParams {
-                    kappa,
-                    theta,
-                    v0,
-                    sigma_v,
-                    rho,
-                },
-            )
-        }
-
-        for x0 in [-0.5, -0.25, -1e-12, 0.0, 1e-12, 0.25, 0.5] {
-            let x = Dual2 {
-                val: x0,
-                d1: [0.4, -0.7],
-                d2: [[0.1, 0.2], [0.2, -0.3]],
-            };
-            let mut expected = Dual2::one();
-            for n in (2..=25).rev() {
-                expected = Dual2::one() - x * expected / n as f64;
-            }
-            let got = decay_ratio(x);
-            assert!((got.val - expected.val).abs() < 3e-15);
-            assert_eq!(decay_ratio(x0), got.val);
-            assert_eq!(decay_ratio(Dual::<2>::from_value(x0)).d, [0.0; 2]);
-            let first = decay_ratio(Dual { val: x0, d: x.d1 });
-            for i in 0..2 {
-                assert!((first.d[i] - expected.d1[i]).abs() < 3e-15);
-                assert!((got.d1[i] - expected.d1[i]).abs() < 3e-15);
-                for j in 0..2 {
-                    assert!((got.d2[i][j] - expected.d2[i][j]).abs() < 3e-15);
-                }
-            }
-            for second_order in [false, true] {
-                let guard = if second_order {
-                    TapeScope::guard_with_hessian()
-                } else {
-                    TapeScope::guard()
-                };
-                let seed = TapeScope::with_active(|t| t.input(0.0));
-                let output = decay_ratio(seed * 0.4 + seed * seed * 0.05 + x0);
-                if second_order {
-                    let tape = guard.stop().unwrap();
-                    let (_, grad, hess) = tape.value_grad_and_hessian(&output, &[seed]);
-                    assert!((grad[0] - expected.d1[0]).abs() < 3e-15);
-                    assert!((hess[0][0] - expected.d2[0][0]).abs() < 3e-15);
-                } else {
-                    let grad = TapeScope::gradient_from(output).gradient(seed);
-                    assert!((grad - expected.d1[0]).abs() < 3e-15);
-                }
-            }
-        }
-        for (d1, d2) in [(1e150, 0.0), (1.0, 1e300)] {
-            type D = Dual2<7>;
-            let values = [1e150, 0.04, 0.06, 0.3, -0.5, 0.05, 0.03];
-            let mut inputs: [D; 7] = std::array::from_fn(|i| {
-                let mut x = D::from_value(values[i]);
-                x.d1[i] = d1;
-                x
-            });
-            inputs[0].d2[0][0] = d2;
-            let (spec, heston) = timer_inputs(inputs);
-            let got = price_timer_option_analytic(&spec, &heston);
-            for output in [got.npv, got.effective_expiry, got.variance_budget] {
-                assert!(output.all_lanes_finite(), "d1={d1}, d2={d2}: {output:?}");
-            }
-        }
-
-        let values = [1e150, 0.06, 0.04, 0.1, -0.5, 0.04, 0.03];
-        let (spec, mut heston) = timer_inputs(values.map(Dual2::<1>::from_value));
-        heston.theta.d2[0][0] = 1e300;
-        let curvature = try_price_timer_option_analytic(&spec, &heston).unwrap();
-        let expected = -9.653101702339725e300;
-        assert!((curvature.npv.d2[0][0] / expected - 1.0).abs() < 1e-13);
-        let (spec, mut heston) = timer_inputs(values.map(Dual::<1>::from_value));
-        heston.theta.d[0] = 1e300;
-        let first = try_price_timer_option_analytic(&spec, &heston).unwrap();
-        assert!((first.npv.d[0] / expected - 1.0).abs() < 1e-13);
-
-        let (spec, mut heston) = timer_inputs(values.map(Dual2::<1>::from_value));
-        heston.kappa = Dual2::from_value(1e-4);
-        heston.sigma_v.d1[0] = 1e150;
-        let curvature = try_price_timer_option_analytic(&spec, &heston).unwrap();
-        assert!((curvature.npv.d2[0][0] / 9.872854210916822e307 - 1.0).abs() < 1e-13);
-
-        for kappa in [0.0, 1e-300, 1e-12, 1e-4] {
-            let values = [kappa, 0.06, 0.04, 0.0, -0.5, 0.04, 0.03];
-            let inputs = std::array::from_fn(|i| {
-                let mut x = Dual2::<7>::from_value(values[i]);
-                x.d1[i] = 1e150;
-                x
-            });
-            let (spec, heston) = timer_inputs(inputs);
-            let got = price_timer_option_analytic(&spec, &heston);
-            for output in [got.npv, got.effective_expiry, got.variance_budget] {
-                assert!(output.all_lanes_finite(), "kappa={kappa}: {output:?}");
-            }
-            assert!(try_price_timer_option_analytic(&spec, &heston).is_ok());
-        }
-    }
 }

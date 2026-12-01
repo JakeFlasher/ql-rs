@@ -1,7 +1,7 @@
 //! Alternative 32-bit Sobol direction numbers and primitive-polynomial orderings
 //! matching C++ QuantLib `SobolRsg::DirectionIntegers`.
 
-use crate::ql_burley::mt_words;
+use crate::rng_qmc_ext::Mt19937UniformRng;
 use crate::{MAX_SOBOL_DIMENSION, QmcError, SobolGenerator};
 use sobol::params::JoeKuoD6;
 
@@ -188,7 +188,8 @@ impl SobolGenerator {
         let mut packed = family
             .packed_stream()
             .map(|(bytes, rows)| (BitReader::new(bytes), rows));
-        let mut random = mt_words(seed);
+        let mut mt = Mt19937UniformRng::new(u64::from(seed));
+        let mut random = std::iter::from_fn(move || Some(mt.next_u32()));
         for (i, row) in params.dim_params.iter_mut().take(dimension - 1).enumerate() {
             match family {
                 SobolFamily::Unit => row.m.fill(1),

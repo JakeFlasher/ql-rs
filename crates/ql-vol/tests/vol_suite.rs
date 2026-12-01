@@ -1041,3 +1041,230 @@ fn integrated_decay_square_c2_joins_and_accuracy() {
         }
     }
 }
+
+#[test]
+fn heston_log_return_cumulants_reference_jets_c2_joins_and_domain() {
+    use ql_ad::{Dual, Dual2, Real};
+    use ql_vol::normal_sabr::try_heston_log_return_cumulants;
+
+    fn cumulants<T: Real>(a: [T; 6]) -> Result<[T; 4], &'static str> {
+        try_heston_log_return_cumulants(a[0], a[1], a[2], a[3], a[4], a[5])
+    }
+
+    // 200-digit Riccati references: each triple is value, d/dkappa, d2/dkappa2.
+    for (k, expected) in [
+        (
+            0.0,
+            [
+                [-0.02, -0.004999999999999999, 0.0033333333333333327],
+                [0.0433, 0.009312499999999998, -0.006516666666666665],
+                [-0.0113931, 0.0029112, -0.001081189285714286],
+                [
+                    0.006696430071428571,
+                    -0.003987084174107143,
+                    0.0031042761428571428,
+                ],
+            ],
+        ),
+        (
+            1.0,
+            [
+                [
+                    -0.023678794411714423,
+                    -0.002642411176571153,
+                    0.0016060279414278837,
+                ],
+                [
+                    0.050044695990489434,
+                    0.004744765561768447,
+                    -0.003072168515352136,
+                ],
+                [
+                    -0.008946046598785527,
+                    0.0020470469597230244,
+                    -0.0006911897956366807,
+                ],
+                [
+                    0.0038783572224669236,
+                    -0.0019456948329849635,
+                    0.001288132023113552,
+                ],
+            ],
+        ),
+        (
+            2.0,
+            [
+                [
+                    -0.025676676416183063,
+                    -0.0014849853757254046,
+                    0.0008083089595423412,
+                ],
+                [
+                    0.053566097576407734,
+                    0.0025567300877644967,
+                    -0.0015038993577982391,
+                ],
+                [
+                    -0.007203231790463329,
+                    0.0014753896595329841,
+                    -0.0004691397199168219,
+                ],
+                [
+                    0.002436481165881246,
+                    -0.0010503267103593697,
+                    0.0006040314692556108,
+                ],
+            ],
+        ),
+        (
+            512.0,
+            [
+                [
+                    -0.02998046875,
+                    -3.8146972656249994e-08,
+                    1.4901161193847654e-10,
+                ],
+                [
+                    0.05997847498003393,
+                    4.212047533656004e-08,
+                    -1.6484348464018691e-10,
+                ],
+                [
+                    -5.264322693170371e-05,
+                    1.0264045167342773e-07,
+                    -4.0024130178189863e-10,
+                ],
+                [
+                    1.2321939120441078e-07,
+                    -4.805885965444736e-10,
+                    2.8116248284457768e-12,
+                ],
+            ],
+        ),
+    ] {
+        let args = [0.04, k, 0.06, 0.3, -0.5, 1.0];
+        let mut seeded = args.map(Dual2::<1>::from_value);
+        seeded[1] = Dual2::variable(k, 0);
+        let center_jet = cumulants(seeded).unwrap();
+        let primal = cumulants(args).unwrap();
+        for i in 0..4 {
+            assert_eq!(center_jet[i].val.to_bits(), primal[i].to_bits());
+            for (a, b) in [
+                center_jet[i].val,
+                center_jet[i].d1[0],
+                center_jet[i].d2[0][0],
+            ]
+            .into_iter()
+            .zip(expected[i])
+            {
+                assert!((a - b).abs() < 1e-15, "k={k}, cumulant={i}: {a} != {b}");
+            }
+        }
+        // C2 switch-point join & curved-seed chain rule at x = kappa * t in {0, 1, 2, 512}.
+        for x in [k.next_down().max(0.0), k, k.next_up().min(512.0)] {
+            let mut a0 = args;
+            a0[1] = x;
+            let v0 = cumulants(a0).unwrap();
+            let mut a1 = a0.map(Dual::<4>::from_value);
+            a1[1] = Dual::variable(x, 2);
+            let v1 = cumulants(a1).unwrap();
+            let mut a2 = a0.map(Dual2::<2>::from_value);
+            a2[1] = Dual2 {
+                val: x,
+                d1: [2.0, -3.0],
+                d2: [[4.0, -5.0], [-5.0, 6.0]],
+            };
+            let v2 = cumulants(a2).unwrap();
+            let mut a_curv = a0.map(Dual2::<1>::from_value);
+            a_curv[1] = Dual2 {
+                val: x,
+                d1: [0.0],
+                d2: [[2.0]],
+            };
+            let v_curv = cumulants(a_curv).unwrap();
+            for i in 0..4 {
+                assert_eq!(v0[i].to_bits(), v1[i].val.to_bits());
+                assert_eq!(v0[i].to_bits(), v2[i].val.to_bits());
+                assert!(
+                    (v0[i] - center_jet[i].val).abs() < 5e-15,
+                    "x={x}, cumulant={i}"
+                );
+                assert!((v1[i].d[2] - center_jet[i].d1[0]).abs() < 5e-15);
+                assert!((v2[i].d1[0] - 2.0 * center_jet[i].d1[0]).abs() < 1e-14);
+                assert!(
+                    (v2[i].d2[0][1] + 5.0 * center_jet[i].d1[0] + 6.0 * center_jet[i].d2[0][0])
+                        .abs()
+                        < 5e-14
+                );
+                assert!((v_curv[i].d2[0][0] - 2.0 * center_jet[i].d1[0]).abs() < 1e-14);
+            }
+        }
+    }
+    let valid = [0.04, 1.0, 0.06, 0.3, -0.5, 1.0];
+    for i in 0..6 {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut args = valid;
+            args[i] = invalid;
+            assert!(cumulants(args).is_err());
+            let mut args = valid.map(Dual2::<1>::from_value);
+            args[i].d2[0][0] = invalid;
+            assert!(cumulants(args).is_err());
+        }
+        let mut args = valid;
+        args[i] = -2.0;
+        assert!(cumulants(args).is_err());
+    }
+    assert!(cumulants([0.04, 512.0_f64.next_up(), 0.06, 0.3, 0.0, 1.0]).is_err());
+    assert!(cumulants([f64::MAX, 0.0, 0.0, 1.0, 1.0, 2.0]).is_err());
+    assert_eq!(
+        cumulants([0.04, 1.0, 0.06, 0.3, -0.5, 0.0]).unwrap(),
+        [0.0; 4]
+    );
+    // Multiplying v*t before applying the decay would spuriously overflow.
+    assert!(cumulants([2.0, 512.0 / 1e308, 0.0, 0.0, 0.0, 1e308]).is_ok());
+}
+
+#[test]
+fn heston_log_return_cumulants_forward_reverse_mixed_jets() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope};
+    use ql_vol::normal_sabr::try_heston_log_return_cumulants;
+
+    fn cumulants<T: Real>(a: [T; 6]) -> Result<[T; 4], &'static str> {
+        try_heston_log_return_cumulants(a[0], a[1], a[2], a[3], a[4], a[5])
+    }
+
+    for k in [0.0, 1.35, 4.0] {
+        let args = [0.04, k, 0.06, 0.3, -0.5, 1.4];
+        let primal = cumulants(args).unwrap();
+        let dual = cumulants(std::array::from_fn(|i| Dual::<6>::variable(args[i], i))).unwrap();
+        let second = cumulants(std::array::from_fn(|i| Dual2::<6>::variable(args[i], i))).unwrap();
+        for hessian in [false, true] {
+            let guard = if hessian {
+                TapeScope::guard_with_hessian()
+            } else {
+                TapeScope::guard()
+            };
+            let vars = TapeScope::with_active(|tape| args.map(|v| tape.input(v)));
+            let reverse = cumulants(vars).unwrap();
+            let tape = guard.stop().unwrap();
+            for i in 0..4 {
+                assert_eq!(primal[i].to_bits(), dual[i].val.to_bits());
+                assert_eq!(primal[i].to_bits(), second[i].val.to_bits());
+                assert_eq!(primal[i].to_bits(), reverse[i].val.to_bits());
+                let grad = tape.gradient_from(reverse[i]);
+                for j in 0..6 {
+                    assert!((dual[i].d[j] - second[i].d1[j]).abs() < 1e-14);
+                    assert!((grad.gradient(vars[j]) - second[i].d1[j]).abs() < 1e-14);
+                }
+                if hessian {
+                    let (_, _, h) = tape.value_grad_and_hessian(&reverse[i], &vars);
+                    for (a, row) in h.iter().enumerate() {
+                        for (b, &entry) in row.iter().enumerate() {
+                            assert!((entry - second[i].d2[a][b]).abs() < 2e-14);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

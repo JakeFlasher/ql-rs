@@ -121,8 +121,10 @@ impl BetaCatRisk {
             return 0.0;
         }
         let u = loss / self.max_loss;
+        let ln_beta = ql_math::lgamma_f64(self.alpha) + ql_math::lgamma_f64(self.beta)
+            - ql_math::lgamma_f64(self.alpha + self.beta);
         let log_pdf = (self.alpha - 1.0) * u.ln() + (self.beta - 1.0) * (-u).ln_1p()
-            - ln_beta(self.alpha, self.beta)
+            - ln_beta
             - self.max_loss.ln();
         log_pdf.exp()
     }
@@ -138,7 +140,12 @@ impl BetaCatRisk {
         if loss >= self.max_loss {
             return 1.0;
         }
-        regularized_incomplete_beta(loss / self.max_loss, self.alpha, self.beta)
+        ql_math::try_incomplete_beta_f64(
+            self.alpha,
+            self.beta,
+            (loss / self.max_loss).clamp(0.0, 1.0),
+        )
+        .unwrap_or(f64::NAN)
     }
 
     /// Analytical exceedance probability $\mathbb{P}(X > x) = I_{1 - x / M}(\beta, \alpha)$.
@@ -152,7 +159,12 @@ impl BetaCatRisk {
         if loss >= self.max_loss {
             return 0.0;
         }
-        regularized_incomplete_beta(1.0 - loss / self.max_loss, self.beta, self.alpha)
+        ql_math::try_incomplete_beta_f64(
+            self.beta,
+            self.alpha,
+            (1.0 - loss / self.max_loss).clamp(0.0, 1.0),
+        )
+        .unwrap_or(f64::NAN)
     }
 
     /// Exact analytical expected fractional principal loss $\mathbb{E}[L(X)]$ given a single event.
@@ -185,13 +197,17 @@ impl BetaCatRisk {
                 }
                 let a = (attachment / self.max_loss).clamp(0.0, 1.0);
                 let b = (exhaustion / self.max_loss).clamp(0.0, 1.0);
+                let reg_beta = |alpha: f64, beta: f64, x: f64| {
+                    ql_math::try_incomplete_beta_f64(alpha, beta, x.clamp(0.0, 1.0))
+                        .unwrap_or(f64::NAN)
+                };
                 // E[X * 1_{a < U <= b}] = mean * (I_b(alpha + 1, beta) - I_a(alpha + 1, beta)).
                 let trunc_first_moment = self.mean
-                    * (regularized_incomplete_beta(b, self.alpha + 1.0, self.beta)
-                        - regularized_incomplete_beta(a, self.alpha + 1.0, self.beta));
-                let prob_in_band = regularized_incomplete_beta(b, self.alpha, self.beta)
-                    - regularized_incomplete_beta(a, self.alpha, self.beta);
-                let prob_exhaust = regularized_incomplete_beta(1.0 - b, self.beta, self.alpha);
+                    * (reg_beta(self.alpha + 1.0, self.beta, b)
+                        - reg_beta(self.alpha + 1.0, self.beta, a));
+                let prob_in_band =
+                    reg_beta(self.alpha, self.beta, b) - reg_beta(self.alpha, self.beta, a);
+                let prob_exhaust = reg_beta(self.beta, self.alpha, 1.0 - b);
                 let expected = ((trunc_first_moment - attachment * prob_in_band)
                     / (exhaustion - attachment)
                     + prob_exhaust)
@@ -430,105 +446,6 @@ impl RngStream {
             }
         }
     }
-}
-
-// ============================================================================
-// Special functions: Lanczos ln_gamma and Lentz incomplete beta I_x(a, b)
-// ============================================================================
-
-fn ln_gamma(z: f64) -> f64 {
-    const COEFFS: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    if z < 0.5 {
-        let sin_pi = (std::f64::consts::PI * z).sin();
-        return std::f64::consts::PI.ln() - sin_pi.ln() - ln_gamma(1.0 - z);
-    }
-    let z_m1 = z - 1.0;
-    let mut sum = COEFFS[0];
-    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
-        sum += c / (z_m1 + i as f64);
-    }
-    let t = z_m1 + 7.5;
-    0.5 * std::f64::consts::TAU.ln() + (z_m1 + 0.5) * t.ln() - t + sum.ln()
-}
-
-fn ln_beta(a: f64, b: f64) -> f64 {
-    ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b)
-}
-
-fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    if x >= 1.0 {
-        return 1.0;
-    }
-    let sym_threshold = (a + 1.0) / (a + b + 2.0);
-    if x > sym_threshold {
-        return 1.0 - regularized_incomplete_beta(1.0 - x, b, a);
-    }
-    let log_front = a * x.ln() + b * (-x).ln_1p() - ln_beta(a, b);
-    let front = log_front.exp() / a;
-    (front * betacf(a, b, x)).clamp(0.0, 1.0)
-}
-
-fn betacf(a: f64, b: f64, x: f64) -> f64 {
-    const MAX_IT: usize = 200;
-    const TINY: f64 = 1e-30;
-    const EPS: f64 = 3e-15;
-
-    let qab = a + b;
-    let qap = a + 1.0;
-    let qam = a - 1.0;
-    let mut c = 1.0;
-    let mut d = 1.0 - qab * x / qap;
-    if d.abs() < TINY {
-        d = TINY;
-    }
-    d = 1.0 / d;
-    let mut h = d;
-
-    for m in 1..=MAX_IT {
-        let mf = m as f64;
-        let m2 = 2.0 * mf;
-        let aa_even = mf * (b - mf) * x / ((qam + m2) * (a + m2));
-        d = 1.0 + aa_even * d;
-        if d.abs() < TINY {
-            d = TINY;
-        }
-        c = 1.0 + aa_even / c;
-        if c.abs() < TINY {
-            c = TINY;
-        }
-        d = 1.0 / d;
-        h *= d * c;
-
-        let aa_odd = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2));
-        d = 1.0 + aa_odd * d;
-        if d.abs() < TINY {
-            d = TINY;
-        }
-        c = 1.0 + aa_odd / c;
-        if c.abs() < TINY {
-            c = TINY;
-        }
-        d = 1.0 / d;
-        let del = d * c;
-        h *= del;
-        if (del - 1.0).abs() <= EPS {
-            break;
-        }
-    }
-    h
 }
 
 // ============================================================================

@@ -775,98 +775,6 @@ pub fn calibrate_cheyette_short_rate_density<T: Real, C: YieldTermStructure<T>>(
 //    (Van der Zwaard, Grzelak & Oosterlee, arXiv:2403.14841v1)
 // ---------------------------------------------------------------------------
 
-/// Computes probabilists' Gauss-Hermite nodes `xi_n` and weights `omega_n` (`sum omega_n = 1`)
-/// for `N >= 1` via symmetric tridiagonal Golub-Welsch QL iteration.
-fn probabilists_gauss_hermite(n: usize) -> (Vec<f64>, Vec<f64>) {
-    if n <= 1 {
-        return (vec![0.0], vec![1.0]);
-    }
-    let mut d = vec![0.0_f64; n];
-    let mut e = vec![0.0_f64; n];
-    for (i, item) in e.iter_mut().enumerate().take(n - 1) {
-        *item = ((i + 1) as f64).sqrt();
-    }
-    // Only the first row of the orthogonal eigenvector matrix is required for weights.
-    let mut z0 = vec![0.0_f64; n];
-    z0[0] = 1.0;
-
-    for l in 0..n {
-        let mut iter = 0usize;
-        loop {
-            let mut m = l;
-            while m + 1 < n {
-                let dd = d[m].abs() + d[m + 1].abs();
-                if e[m].abs() <= f64::EPSILON * dd.max(1.0) {
-                    break;
-                }
-                m += 1;
-            }
-            if m == l {
-                break;
-            }
-            iter += 1;
-            if iter > 64 {
-                break;
-            }
-            let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
-            let mut r = g.hypot(1.0);
-            g = d[m] - d[l] + e[l] / (g + r.copysign(g));
-            let mut s = 1.0;
-            let mut c = 1.0;
-            let mut p = 0.0;
-            for i in (l..m).rev() {
-                let f = s * e[i];
-                let b = c * e[i];
-                r = f.hypot(g);
-                e[i + 1] = r;
-                if r == 0.0 {
-                    d[i + 1] -= p;
-                    e[m] = 0.0;
-                    break;
-                }
-                s = f / r;
-                c = g / r;
-                g = d[i + 1] - p;
-                r = (d[i] - g) * s + 2.0 * c * b;
-                p = s * r;
-                d[i + 1] = g + p;
-                g = c * r - b;
-                let z_next = z0[i + 1];
-                z0[i + 1] = s * z0[i] + c * z_next;
-                z0[i] = c * z0[i] - s * z_next;
-            }
-            if r == 0.0 && e[m] == 0.0 {
-                continue;
-            }
-            d[l] -= p;
-            e[l] = g;
-            e[m] = 0.0;
-        }
-    }
-
-    let mut pairs: Vec<(f64, f64)> = d
-        .into_iter()
-        .zip(z0)
-        .map(|(xi, v0)| (xi, v0 * v0))
-        .collect();
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // Symmetrize opposite nodes and normalize weights to exact unit sum.
-    for i in 0..(n / 2) {
-        let j = n - 1 - i;
-        let sym_x = 0.5 * (pairs[j].0 - pairs[i].0);
-        let sym_w = 0.5 * (pairs[i].1 + pairs[j].1);
-        pairs[i] = (-sym_x, sym_w);
-        pairs[j] = (sym_x, sym_w);
-    }
-    if n % 2 == 1 {
-        pairs[n / 2].0 = 0.0;
-    }
-    let w_sum: f64 = pairs.iter().map(|(_, w)| *w).sum();
-    let nodes = pairs.iter().map(|(x, _)| *x).collect();
-    let weights = pairs.iter().map(|(_, w)| *w / w_sum).collect();
-    (nodes, weights)
-}
-
 /// Smooth `C^inf` positivity floor `theta_min + softplus_beta(x - theta_min)`
 /// preserving machine-precision identity `theta_n == x` for `x - theta_min >= 0.025`.
 #[inline]
@@ -946,10 +854,14 @@ impl<T: Real> RandomizedHullWhite<T> {
     /// Returns `(omega_n, theta_n)` Gauss-Hermite mixture branches with smooth positivity floor.
     pub fn quadrature_branches(&self) -> Result<Vec<(f64, T)>, RatesError> {
         self.validate()?;
-        let (xi, omega) = probabilists_gauss_hermite(self.n_quad);
-        Ok(omega
-            .into_iter()
-            .zip(xi)
+        let rule = ql_math::probabilist_gauss_hermite(self.n_quad).map_err(|_| {
+            RatesError::InvalidInput("failed to build Gauss-Hermite quadrature rule".into())
+        })?;
+        Ok(rule
+            .weights()
+            .iter()
+            .copied()
+            .zip(rule.nodes().iter().copied())
             .map(|(w, z)| {
                 let raw = self.a_hat + self.b_hat * z;
                 (w, softplus_positivity_floor(raw, self.theta_min))

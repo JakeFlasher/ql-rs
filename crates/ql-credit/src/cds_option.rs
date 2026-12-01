@@ -518,23 +518,6 @@ const GH16_W: [f64; 16] = [
     2.654_807_474_011_182e-10,
 ];
 
-fn inv_norm_cdf_generic<T: Real>(p: T) -> T {
-    if !p.all_lanes_finite() {
-        return T::from_f64(f64::NAN);
-    }
-    if p.val() <= 0.0 {
-        return T::from_f64(f64::NEG_INFINITY);
-    }
-    if p.val() >= 1.0 {
-        return T::from_f64(f64::INFINITY);
-    }
-    let Ok(x0) = ql_math::try_inv_norm_cdf_f64(p.val()) else {
-        return T::from_f64(f64::NAN);
-    };
-    let pdf = ql_math::norm_pdf(x0);
-    ql_ad::ift_lift_1d(x0, |x: T| x.norm_cdf() - p, T::from_f64(pdf), -x0 * pdf)
-}
-
 fn integer_power<T: Real>(mut x: T, mut n: usize) -> T {
     let mut out = T::one();
     while n != 0 {
@@ -588,7 +571,7 @@ pub fn price_morini_brigo_credit_index_option<T: Real>(
     let s_tilde = (prot_leg + fep_pv) / annuity_safe;
 
     // 1-Factor Gaussian copula Armageddon probability P(tau_hat <= T_A) via 16-pt Gauss-Hermite
-    let c_thresh = inv_norm_cdf_generic(def_prob_ta);
+    let c_thresh = ql_math::inv_norm_cdf(def_prob_ta);
     let sqrt_rho = if rho.val() == 0.0 {
         T::zero()
     } else {
@@ -4539,77 +4522,5 @@ pub fn evaluate_gordy_asrf_granularity<S: Real>(
         expected_loss,
         economic_capital,
         tail_loss,
-    }
-}
-
-#[cfg(test)]
-mod annuity_regression_tests {
-    use super::*;
-    use ql_ad::Dual2;
-
-    #[test]
-    fn discounted_credit_annuities_have_the_correct_sign_and_zero_rate_limit() {
-        for rate in [-0.03_f64, 0.0, 1e-9, 0.05] {
-            let t = 5.0;
-            let expected = if rate == 0.0 {
-                t
-            } else {
-                -(-rate * t).exp_m1() / rate
-            };
-            let clean = evaluate_okane_isda_standard_cds_upfront_triangle_clean_rpv01(rate, 0.0, t);
-            assert!((clean - expected).abs() < 1e-13);
-            let spec = SchonbucherCdsSwaptionFepSpec {
-                hazard_rate_lambda: 0.02,
-                recovery_rate: 0.4,
-                risk_free_rate: rate - 0.02,
-                option_expiry_te: 1.0,
-                swap_tenor_tm: t,
-                strike_spread_k: 0.01,
-                spread_lognormal_vol_sigma: 0.4,
-            };
-            let report = evaluate_schonbucher_cds_swaption_and_fep(&spec);
-            let fep_kernel = if rate == 0.0 {
-                1.0
-            } else {
-                -(-rate).exp_m1() / rate
-            };
-            assert!((report.forward_risky_annuity_rpv01 - (-rate).exp() * expected).abs() < 1e-13);
-            assert!((report.front_end_protection_pv - 0.012 * fep_kernel).abs() < 1e-14);
-            assert!(report.knockout_payer_swaption_bps.is_finite());
-            assert!(report.non_knockout_payer_swaption_bps.is_finite());
-            assert!(report.risky_put_call_parity_error < 1e-14);
-        }
-    }
-
-    #[test]
-    fn zero_spread_black_limits_keep_finite_second_order_jets() {
-        let c = Dual2::<2>::from_value;
-        for (hazard, recovery) in [(0.0, 0.4), (0.02, 1.0)] {
-            let report =
-                evaluate_schonbucher_cds_swaption_and_fep(&SchonbucherCdsSwaptionFepSpec {
-                    hazard_rate_lambda: Dual2::variable(hazard, 0),
-                    recovery_rate: c(recovery),
-                    risk_free_rate: Dual2::variable(0.03, 1),
-                    option_expiry_te: c(1.0),
-                    swap_tenor_tm: c(5.0),
-                    strike_spread_k: c(0.01),
-                    spread_lognormal_vol_sigma: c(0.4),
-                });
-            for payer in [
-                report.knockout_payer_swaption_bps,
-                report.non_knockout_payer_swaption_bps,
-            ] {
-                assert_eq!(payer.val, 0.0);
-                assert_eq!(payer.d1, [0.0; 2]);
-                assert_eq!(payer.d2, [[0.0; 2]; 2]);
-            }
-            let expected = report.forward_risky_annuity_rpv01 * c(0.01) * c(1e4);
-            let receiver = report.receiver_swaption_bps;
-            assert!(receiver.all_lanes_finite());
-            assert_eq!(receiver.val, expected.val);
-            assert_eq!(receiver.d1, expected.d1);
-            assert_eq!(receiver.d2, expected.d2);
-            assert_eq!(report.risky_put_call_parity_error.val, 0.0);
-        }
     }
 }

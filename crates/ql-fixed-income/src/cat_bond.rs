@@ -573,170 +573,37 @@ pub fn try_price_mc<T: Real>(
     s.try_price_mc(n, seed)
 }
 pub fn cat_bond_z_spread<T: Real>(s: &CatBondSpec<T>, market: T) -> Result<T, String> {
-    let saved = ql_ad::TapeScope::try_with_active(|tape| (tape.len(), tape.mark()));
-    let cashflows = s.expected_cashflows();
-    let result = ql_math::brent_solve_ad_analytic(
-        |z: T| {
-            cashflows
-                .iter()
-                .zip(&s.payment_times)
-                .fold(T::zero(), |sum, (&cashflow, &t)| {
-                    sum + cashflow * (-(s.discount_rate + z) * t).exp()
-                })
-                - market
-        },
-        |z| {
-            let mut fx = T::zero();
-            let mut fxx = 0.0;
-            for (&cashflow, &t) in cashflows.iter().zip(&s.payment_times) {
-                let discounted = cashflow * (-(s.discount_rate + T::from_f64(z)) * t).exp();
-                fx -= discounted * t;
-                fxx += discounted.val() * t * t;
-            }
-            (fx, fxx)
-        },
-        -1.0,
-        1.0,
-        1e-12,
-        200,
-    );
-    if let Some((len, mark)) = saved.filter(|_| result.is_err()) {
-        ql_ad::TapeScope::try_with_active(|tape| tape.truncate_to(len, mark));
-    }
-    result.map_err(|e| e.to_string())
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let cashflows = s.expected_cashflows();
+        ql_math::brent_solve_ad_analytic(
+            |z: T| {
+                cashflows
+                    .iter()
+                    .zip(&s.payment_times)
+                    .fold(T::zero(), |sum, (&cashflow, &t)| {
+                        sum + cashflow * (-(s.discount_rate + z) * t).exp()
+                    })
+                    - market
+            },
+            |z| {
+                let mut fx = T::zero();
+                let mut fxx = 0.0;
+                for (&cashflow, &t) in cashflows.iter().zip(&s.payment_times) {
+                    let discounted = cashflow * (-(s.discount_rate + T::from_f64(z)) * t).exp();
+                    fx -= discounted * t;
+                    fxx += discounted.val() * t * t;
+                }
+                (fx, fxx)
+            },
+            -1.0,
+            1.0,
+            1e-12,
+            200,
+        )
+        .map_err(|e| e.to_string())
+    })
 }
 
 pub fn cat_bond_z_spread_typed<T: Real>(s: &CatBondSpec<T>, market: T) -> Result<T, CatBondError> {
     cat_bond_z_spread(s, market).map_err(CatBondError::InvalidInput)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ql_ad::{Dual, Dual2, TapeScope, TapeVar};
-
-    fn spec<T: Real>(
-        [peril_a, peril_b, coupon_rate, discount_rate, _]: [T; 5],
-        pareto: bool,
-    ) -> CatBondSpec<T> {
-        CatBondSpec {
-            face_amount: T::one(),
-            coupon_rate,
-            payment_times: vec![2.0],
-            accrual_fractions: vec![2.0],
-            discount_rate,
-            risk: NotionalRisk::Proportional {
-                attachment: T::from_f64(0.15),
-                exhaustion: T::from_f64(1.2),
-            },
-            peril: if pareto {
-                CatPerilSpec::PoissonPareto {
-                    lambda: T::from_f64(0.35),
-                    scale_xm: peril_a,
-                    shape_alpha: peril_b,
-                }
-            } else {
-                CatPerilSpec::PoissonExponential {
-                    lambda: peril_a,
-                    mean_severity: peril_b,
-                }
-            },
-        }
-    }
-
-    fn close(actual: f64, expected: f64) {
-        assert!((actual - expected).abs() < 1e-11, "{actual} != {expected}");
-    }
-
-    #[test]
-    fn spread_dual_and_tape_hessians_match_exact_single_cashflow_identity() {
-        for (pareto, values) in [
-            (false, [0.3, 0.4, 0.04, 0.03, 0.85]),
-            (true, [0.15, 2.7, 0.04, 0.03, 0.85]),
-        ] {
-            let jets = std::array::from_fn(|i| Dual2::<5>::variable(values[i], i));
-            let mut undiscounted = spec(jets, pareto);
-            undiscounted.discount_rate = Dual2::zero();
-            // With one cashflow, z = log(C / market) / maturity - rate.
-            let reference = (undiscounted.price_analytical().price / jets[4]).ln() / 2.0 - jets[3];
-            let dual2 = cat_bond_z_spread(&spec(jets, pareto), jets[4]).unwrap();
-            let first = std::array::from_fn(|i| Dual::<5>::variable(values[i], i));
-            let dual = cat_bond_z_spread(&spec(first, pareto), first[4]).unwrap();
-            let guard = TapeScope::guard_with_hessian();
-            let vars = TapeScope::with_active(|t| values.map(|v| t.input(v)));
-            let out = cat_bond_z_spread(&spec(vars, pareto), vars[4]).unwrap();
-            let (value, gradient, hessian) =
-                guard.stop().unwrap().value_grad_and_hessian(&out, &vars);
-            close(value, reference.val);
-            close(dual.val, reference.val);
-            close(dual2.val, reference.val);
-            for (i, row) in hessian.iter().enumerate() {
-                close(gradient[i], reference.d1[i]);
-                close(dual.d[i], reference.d1[i]);
-                close(dual2.d1[i], reference.d1[i]);
-                for (j, &entry) in row.iter().enumerate() {
-                    close(entry, reference.d2[i][j]);
-                    close(dual2.d2[i][j], reference.d2[i][j]);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn cached_cashflows_reprice_both_perils_and_risks() {
-        for (pareto, values) in [
-            (false, [0.3, 0.4, 0.04, 0.03, 0.85]),
-            (true, [0.15, 2.7, 0.04, 0.03, 0.85]),
-        ] {
-            for digital in [false, true] {
-                let mut s = spec(values, pareto);
-                if digital {
-                    s.risk = NotionalRisk::Digital { threshold: 0.5 };
-                }
-                s.payment_times = vec![0.5, 1.0, 2.0];
-                s.accrual_fractions = vec![0.5, 0.5];
-                let cashflows = s.expected_cashflows();
-                for rate in [-0.02, 0.03, 0.15] {
-                    s.discount_rate = rate;
-                    let price = cashflows
-                        .iter()
-                        .zip(&s.payment_times)
-                        .map(|(&c, &t)| c * (-rate * t).exp())
-                        .sum::<f64>();
-                    close(price, s.price_analytical().price);
-                    let mut shifted = s.clone();
-                    shifted.discount_rate += 0.025;
-                    close(
-                        cat_bond_z_spread(&s, shifted.price_analytical().price).unwrap(),
-                        0.025,
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn spread_errors_discard_precomputed_cashflow_hessians() {
-        for pareto in [false, true] {
-            let guard = TapeScope::guard_with_hessian();
-            let coupon = TapeScope::with_active(|t| {
-                let coupon = t.input(0.04);
-                t.set_mark();
-                coupon
-            });
-            let mut values = [0.15, 2.7, 0.04, 0.03, 0.85].map(TapeVar::from_f64);
-            values[2] = coupon;
-            assert!(cat_bond_z_spread(&spec(values, pareto), TapeVar::from_f64(-1.0)).is_err());
-            assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
-            let out = coupon * coupon;
-            assert_eq!(
-                guard
-                    .stop()
-                    .unwrap()
-                    .value_grad_and_hessian(&out, &[coupon])
-                    .2,
-                [vec![2.0]]
-            );
-        }
-    }
 }

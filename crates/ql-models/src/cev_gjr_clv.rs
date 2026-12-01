@@ -1356,33 +1356,6 @@ impl OuKernelParams {
     }
 }
 
-/// Sorted probabilist Gauss–Hermite nodes `z_0 < z_1 < ... < z_{n-1}` (`\sqrt{2} x_i^{GH}`)
-/// via Golub–Welsch symmetric tridiagonal eigendecomposition.
-fn probabilist_gauss_hermite_nodes_and_weights(n: usize) -> (Vec<f64>, Vec<f64>) {
-    assert!(n >= 1);
-    if n == 1 {
-        return (vec![0.0], vec![1.0]);
-    }
-    let mut j_mat = DMatrix::<f64>::zeros(n, n);
-    for k in 1..n {
-        let off = (k as f64).sqrt();
-        j_mat[(k - 1, k)] = off;
-        j_mat[(k, k - 1)] = off;
-    }
-    let eig = SymmetricEigen::new(j_mat);
-    let mut pairs: Vec<(f64, f64)> = (0..n)
-        .map(|col| {
-            let v0 = eig.eigenvectors[(0, col)];
-            (eig.eigenvalues[col], v0 * v0)
-        })
-        .collect();
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    (
-        pairs.iter().map(|p| p.0).collect(),
-        pairs.iter().map(|p| p.1).collect(),
-    )
-}
-
 /// Grzelak (2016) Normal Collocated Local Volatility mapping (`QuantLib::NormalCLVModel`).
 #[derive(Clone, Debug)]
 pub struct NormalClvMapping {
@@ -1427,8 +1400,9 @@ impl NormalClvMapping {
             );
         }
 
-        let (std_normal_nodes, gh_weights) =
-            probabilist_gauss_hermite_nodes_and_weights(lagrange_order);
+        let gh = ql_math::probabilist_gauss_hermite(lagrange_order)
+            .expect("valid probabilist Gauss-Hermite order");
+        let (std_normal_nodes, gh_weights) = (gh.nodes().to_vec(), gh.weights().to_vec());
         let sigma_scale = if let Some(pmax) = p_max {
             *std_normal_nodes.last().unwrap() / inv_norm_cdf_f64(pmax)
         } else if let Some(pmin) = p_min {

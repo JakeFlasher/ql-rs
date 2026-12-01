@@ -259,37 +259,8 @@ fn evaluate_geske_compound_call_and_put_on_call_bs_call<T: Real>(
 }
 
 fn evaluate_geske_compound_call_and_put_on_call_bvn_cdf<T: Real>(a: T, b: T, rho: T) -> T {
-    const X: [f64; 5] = [
-        0.1488743389816312,
-        0.4333953941292472,
-        0.6794095682990244,
-        0.8650633666889845,
-        0.9739065285171717,
-    ];
-    const W: [f64; 5] = [
-        0.2955242247147529,
-        0.2692667193099963,
-        0.219086362515982,
-        0.1494513491505806,
-        0.0666713443086881,
-    ];
-    let pa = norm_cdf(a);
-    let pb = norm_cdf(b);
-    let angle = (rho / (T::one() - rho * rho).max_val(T::from_f64(1e-8)).sqrt()).atan();
-    let ab = a * b;
-    let half_a2_b2 = T::from_f64(0.5) * (a * a + b * b);
-    let mut sum = T::zero();
-    for i in 0..5 {
-        for &sign in &[-1.0_f64, 1.0_f64] {
-            let x = T::from_f64(sign * X[i]);
-            let theta = angle * (T::one() - x) * T::from_f64(0.5);
-            let s = theta.sin();
-            let denom = (T::one() - s * s).max_val(T::from_f64(1e-8));
-            let exponent = (s * ab - half_a2_b2) / denom;
-            sum += exponent.exp() * T::from_f64(W[i]);
-        }
-    }
-    pa * pb + angle * sum / T::from_f64(4.0 * std::f64::consts::PI)
+    let r = rho.max_val(T::from_f64(-0.995)).min_val(T::from_f64(0.995));
+    ql_math::bivariate_normal_cdf(a, b, r)
 }
 
 pub fn evaluate_geske_compound_call_and_put_on_call<T: Real>(

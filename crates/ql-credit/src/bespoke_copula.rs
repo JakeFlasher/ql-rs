@@ -21,7 +21,7 @@ use crate::{ProtectionSide, SurvivalProbabilityCurve};
 use core::ops::{Add, AddAssign, Mul, Sub, SubAssign};
 use ql_ad::{Dual2, Jet2Term, Real, ScaledJetCoeff, try_ift_lift_1d};
 use ql_curves::YieldTermStructure;
-use ql_math::{brent_solve, inv_norm_cdf, inv_norm_cdf_f64};
+use ql_math::{brent_solve, inv_norm_cdf, inv_norm_cdf_f64, lgamma_f64};
 use std::sync::LazyLock;
 use thiserror::Error;
 
@@ -212,34 +212,8 @@ impl<T: Real> PortfolioLossDistribution<T> {
 }
 
 // ============================================================================
-// Special Functions & Quadrature Rules (Lanczos, Incomplete Beta, t-CDF, Traps)
+// Special Functions & Quadrature Rules (Incomplete Beta, t-CDF, Traps)
 // ============================================================================
-
-fn lgamma_f64(z: f64) -> f64 {
-    // 9-term Lanczos approximation (g = 7) accurate to ~1e-16 across z > 0.
-    const COEFFS: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    if z < 0.5 {
-        let sin_piz = (std::f64::consts::PI * z).sin();
-        return std::f64::consts::PI.ln() - sin_piz.abs().ln() - lgamma_f64(1.0 - z);
-    }
-    let zm1 = z - 1.0;
-    let mut x = COEFFS[0];
-    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
-        x += c / (zm1 + i as f64);
-    }
-    let t = zm1 + 7.5;
-    0.5 * std::f64::consts::TAU.ln() + (zm1 + 0.5) * t.ln() - t + x.ln()
-}
 
 fn log_student_norm_const(nu: f64) -> f64 {
     let a = 0.5 * nu;
@@ -300,10 +274,6 @@ fn betacf_f64(a: f64, b: f64, x: f64) -> f64 {
     h
 }
 
-fn norm_cdf_f64(x: f64) -> f64 {
-    x.norm_cdf()
-}
-
 /// Exact Student-t cumulative distribution function evaluated via regularized incomplete beta
 /// and Hill's asymptotic series for large `nu`, lifted to 2nd order in `T: Real`.
 pub fn student_t_cdf_exact<T: Real>(x: T, nu: f64) -> T {
@@ -352,7 +322,7 @@ fn student_t_cdf_f64(x: f64, nu: f64) -> f64 {
         let zc = z + z * (z2 + 3.0) / b
             - z * (4.0 * z2.powi(3) + 33.0 * z2 * z2 + 240.0 * z2 + 855.0)
                 / (10.0 * b * (b + 0.8 * z2 * z2 + 10.0));
-        return norm_cdf_f64(zc);
+        return zc.norm_cdf();
     }
     // log B(nu/2, 1/2) = -log_student_norm_const(nu) - 0.5 * ln(nu)
     let log_beta = -log_student_norm_const(nu) - 0.5 * nu.ln();
@@ -443,17 +413,13 @@ fn inv_student_t_cdf_exact<T: Real>(p: T, nu: f64) -> Result<T, BespokeCopulaErr
     .map_err(|e| BespokeCopulaError::SolverFailed(e.to_string()))
 }
 
-/// 88-point spectral normal quadrature on `[-9.6, 9.6]` with normalized weights summing to 1.
-static NORMAL_TRAP_64: LazyLock<([f64; 88], [f64; 88])> = LazyLock::new(|| {
-    let n = 88usize;
-    let lo = -9.6_f64;
-    let hi = 9.6_f64;
-    let h = (hi - lo) / (n - 1) as f64;
-    let mut xs = [0.0; 88];
-    let mut ws = [0.0; 88];
+fn normal_trap_rule<const N: usize>(half_width: f64) -> ([f64; N], [f64; N]) {
+    let h = 2.0 * half_width / (N - 1) as f64;
+    let mut xs = [0.0; N];
+    let mut ws = [0.0; N];
     let mut sum = 0.0;
-    for i in 0..n {
-        let x = lo + i as f64 * h;
+    for i in 0..N {
+        let x = -half_width + i as f64 * h;
         let w = (-0.5 * x * x).exp();
         xs[i] = x;
         ws[i] = w;
@@ -463,28 +429,14 @@ static NORMAL_TRAP_64: LazyLock<([f64; 88], [f64; 88])> = LazyLock::new(|| {
         *w /= sum;
     }
     (xs, ws)
-});
+}
 
-static NORMAL_TRAP_44: LazyLock<([f64; 60], [f64; 60])> = LazyLock::new(|| {
-    let n = 60usize;
-    let lo = -9.5_f64;
-    let hi = 9.5_f64;
-    let h = (hi - lo) / (n - 1) as f64;
-    let mut xs = [0.0; 60];
-    let mut ws = [0.0; 60];
-    let mut sum = 0.0;
-    for i in 0..n {
-        let x = lo + i as f64 * h;
-        let w = (-0.5 * x * x).exp();
-        xs[i] = x;
-        ws[i] = w;
-        sum += w;
-    }
-    for w in &mut ws {
-        *w /= sum;
-    }
-    (xs, ws)
-});
+/// 88-point spectral normal quadrature on `[-9.6, 9.6]` with normalized weights summing to 1.
+static NORMAL_TRAP_64: LazyLock<([f64; 88], [f64; 88])> =
+    LazyLock::new(|| normal_trap_rule::<88>(9.6));
+
+static NORMAL_TRAP_44: LazyLock<([f64; 60], [f64; 60])> =
+    LazyLock::new(|| normal_trap_rule::<60>(9.5));
 
 /// Spectral log-Gamma quadrature for `S ~ Gamma(nu/2, nu/2)` (`E[S] = 1`) in `f64`.
 fn gamma_unit_mean_quad_f64(nu: f64) -> (Vec<f64>, Vec<f64>) {
@@ -1302,7 +1254,7 @@ pub(crate) fn build_non_mo_scenarios<T: Real>(
             let m_tilde_nodes: Vec<f64> = z_nodes
                 .iter()
                 .map(|&z| {
-                    let p_tail = norm_cdf_f64(-z.abs());
+                    let p_tail = (-z.abs()).norm_cdf();
                     let t_q = -inv_student_t_cdf_f64(p_tail, *df_market);
                     scale_m * t_q.copysign(z)
                 })
@@ -3607,7 +3559,7 @@ fn build_homogeneous_rho_tangent_scenarios<T: Real>(
             let m_tilde_nodes: Vec<f64> = z_nodes
                 .iter()
                 .map(|&z| {
-                    let p_tail = norm_cdf_f64(-z.abs());
+                    let p_tail = (-z.abs()).norm_cdf();
                     let t_q = -inv_student_t_cdf_f64(p_tail, df_market);
                     scale_m * t_q.copysign(z)
                 })

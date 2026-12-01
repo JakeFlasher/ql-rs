@@ -1836,28 +1836,14 @@ mod ou_variance_tests {
         println!("OU alpha={alpha}, nonzero-gamma maximum GL32 jet residual={residual:e}");
     }
 
-    macro_rules! alpha_tests {
-        ($($name:ident: $check:ident($alpha:expr)),+ $(,)?) => {
-            $(
-                #[test]
-                fn $name() {
-                    $check($alpha);
-                }
-            )+
-        };
-    }
-    alpha_tests! {
-        sinh_ou_nonzero_gamma_alpha_negative_one: check_nonzero_gamma(-1.0),
-        sinh_ou_nonzero_gamma_alpha_negative_half: check_nonzero_gamma(-0.5),
-        sinh_ou_nonzero_gamma_alpha_zero: check_nonzero_gamma(0.0),
-        sinh_ou_nonzero_gamma_alpha_half: check_nonzero_gamma(0.5),
-        sinh_ou_nonzero_gamma_alpha_two: check_nonzero_gamma(2.0),
-        sinh_ou_nonzero_gamma_alpha_ten: check_nonzero_gamma(10.0),
-        sinh_ou_small_gamma_alpha_negative_half: check_small_gamma(-0.5),
-        sinh_ou_small_gamma_alpha_zero: check_small_gamma(0.0),
-        sinh_ou_small_gamma_alpha_half: check_small_gamma(0.5),
-        sinh_ou_small_gamma_alpha_one: check_small_gamma(1.0),
-        sinh_ou_small_gamma_alpha_ten: check_small_gamma(10.0),
+    #[test]
+    fn sinh_ou_nonzero_and_small_gamma_alphas() {
+        for alpha in [-1.0, -0.5, 0.0, 0.5, 2.0, 10.0] {
+            check_nonzero_gamma(alpha);
+        }
+        for alpha in [-0.5, 0.0, 0.5, 1.0, 10.0] {
+            check_small_gamma(alpha);
+        }
     }
 
     #[test]
@@ -2296,18 +2282,13 @@ mod ou_variance_tests {
         }
     }
 
-    macro_rules! extreme_tests {
-        ($($first:ident, $second:ident, $reverse:ident: $case:expr);+ $(;)?) => { $(
-            #[test] fn $first() { check_extreme_first($case); }
-            #[test] fn $second() { check_extreme_curvature($case, false); }
-            #[test] fn $reverse() { check_extreme_curvature($case, true); }
-        )+ };
-    }
-    extreme_tests! {
-        sinh_ou_extreme_stationary_first, sinh_ou_extreme_stationary_second, sinh_ou_extreme_stationary_reverse: 0;
-        sinh_ou_extreme_growing_first, sinh_ou_extreme_growing_second, sinh_ou_extreme_growing_reverse: 1;
-        sinh_ou_extreme_tail_first, sinh_ou_extreme_tail_second, sinh_ou_extreme_tail_reverse: 2;
-        sinh_ou_extreme_head_first, sinh_ou_extreme_head_second, sinh_ou_extreme_head_reverse: 3;
+    #[test]
+    fn sinh_ou_extreme_fixtures() {
+        for case in 0..EXTREME_FIXTURES.len() {
+            check_extreme_first(case);
+            check_extreme_curvature(case, false);
+            check_extreme_curvature(case, true);
+        }
     }
 
     #[test]
@@ -2608,10 +2589,10 @@ mod ou_variance_tests {
         }
     }
 
-    fn check_relative_fixture(case: usize, backend: Option<bool>) {
-        let ([a, s, g, length], expected) = RELATIVE_FIXTURES[case];
-        let p = [a, s, g];
-        if backend != Some(true) {
+    #[test]
+    fn sinh_ou_relative_fixtures() {
+        for ([a, s, g, length], expected) in RELATIVE_FIXTURES {
+            let p = [a, s, g];
             relative_lane(sinh_ou_sigma_zz(a, s, g, 0.0, length), expected[0]);
             let [a, s, g] = std::array::from_fn(|i| Dual::<3>::variable(p[i], i));
             let first = sinh_ou_sigma_zz(a, s, g, 0.0, length);
@@ -2621,46 +2602,18 @@ mod ou_variance_tests {
             {
                 relative_lane(v, r);
             }
-        }
-        for (reverse, evaluate) in [
-            (false, forward_jet as fn([f64; 3], f64) -> Dual2<3>),
-            (true, reverse_jet),
-        ] {
-            if backend.is_some_and(|selected| selected != reverse) {
-                continue;
-            }
-            let actual = evaluate(p, length);
-            for (v, r) in lanes(actual).into_iter().zip(expected) {
-                relative_lane(v, r);
-            }
-            for i in 0..3 {
-                for j in 0..3 {
-                    assert_eq!(actual.d2[i][j], actual.d2[j][i]);
+            for evaluate in [forward_jet, reverse_jet] {
+                let actual = evaluate(p, length);
+                for (v, r) in lanes(actual).into_iter().zip(expected) {
+                    relative_lane(v, r);
+                }
+                for i in 0..3 {
+                    for j in 0..3 {
+                        assert_eq!(actual.d2[i][j], actual.d2[j][i]);
+                    }
                 }
             }
         }
-    }
-    macro_rules! relative_tests {
-        ($($name:ident: $case:expr),+ $(,)?) => { $(#[test] fn $name() { check_relative_fixture($case, None); })+ };
-    }
-    relative_tests! {
-        sinh_ou_subnormal_sigma_relative_jet: 0,
-        sinh_ou_tiny_sigma_relative_jet: 1,
-        sinh_ou_growing_tiny_sigma_relative_jet: 2,
-        sinh_ou_zero_alpha_nonzero_smile_relative_jet: 3,
-        sinh_ou_subnormal_gamma_relative_jet: 5,
-        sinh_ou_large_sigma_relative_jet: 6,
-        sinh_ou_positive_interval_below_old_cutoff: 7,
-    }
-
-    #[test]
-    fn sinh_ou_tiny_gamma_relative_forward() {
-        check_relative_fixture(4, Some(false));
-    }
-
-    #[test]
-    fn sinh_ou_tiny_gamma_relative_reverse() {
-        check_relative_fixture(4, Some(true));
     }
 
     fn composed_jet(
@@ -3192,37 +3145,23 @@ mod ou_variance_tests {
         }
     }
 
-    macro_rules! dense_stationary_tests {
-        ($($name:ident: ($sign:expr, $direction:expr, $reverse:expr)),+ $(,)?) => {
-            $(#[test] fn $name() { let sign = $sign; dense_stationary_residual(sign * f64::from_bits(1), $direction, $reverse); })+
-        };
-    }
-    dense_stationary_tests! {
-        sinh_ou_dense_stationary_zero: (0.0, None, false),
-        sinh_ou_dense_stationary_positive_h00_dual: (1.0, Some([1.0, 0.0, 0.0]), false),
-        sinh_ou_dense_stationary_positive_h11_dual: (1.0, Some([0.0, 1.0, 0.0]), false),
-        sinh_ou_dense_stationary_positive_h22_dual: (1.0, Some([0.0, 0.0, 1.0]), false),
-        sinh_ou_dense_stationary_positive_h01_dual: (1.0, Some([1.0, 1.0, 0.0]), false),
-        sinh_ou_dense_stationary_positive_h02_dual: (1.0, Some([1.0, 0.0, 1.0]), false),
-        sinh_ou_dense_stationary_positive_h12_dual: (1.0, Some([0.0, 1.0, 1.0]), false),
-        sinh_ou_dense_stationary_positive_h00_tape: (1.0, Some([1.0, 0.0, 0.0]), true),
-        sinh_ou_dense_stationary_positive_h11_tape: (1.0, Some([0.0, 1.0, 0.0]), true),
-        sinh_ou_dense_stationary_positive_h22_tape: (1.0, Some([0.0, 0.0, 1.0]), true),
-        sinh_ou_dense_stationary_positive_h01_tape: (1.0, Some([1.0, 1.0, 0.0]), true),
-        sinh_ou_dense_stationary_positive_h02_tape: (1.0, Some([1.0, 0.0, 1.0]), true),
-        sinh_ou_dense_stationary_positive_h12_tape: (1.0, Some([0.0, 1.0, 1.0]), true),
-        sinh_ou_dense_stationary_negative_h00_dual: (-1.0, Some([1.0, 0.0, 0.0]), false),
-        sinh_ou_dense_stationary_negative_h11_dual: (-1.0, Some([0.0, 1.0, 0.0]), false),
-        sinh_ou_dense_stationary_negative_h22_dual: (-1.0, Some([0.0, 0.0, 1.0]), false),
-        sinh_ou_dense_stationary_negative_h01_dual: (-1.0, Some([1.0, 1.0, 0.0]), false),
-        sinh_ou_dense_stationary_negative_h02_dual: (-1.0, Some([1.0, 0.0, 1.0]), false),
-        sinh_ou_dense_stationary_negative_h12_dual: (-1.0, Some([0.0, 1.0, 1.0]), false),
-        sinh_ou_dense_stationary_negative_h00_tape: (-1.0, Some([1.0, 0.0, 0.0]), true),
-        sinh_ou_dense_stationary_negative_h11_tape: (-1.0, Some([0.0, 1.0, 0.0]), true),
-        sinh_ou_dense_stationary_negative_h22_tape: (-1.0, Some([0.0, 0.0, 1.0]), true),
-        sinh_ou_dense_stationary_negative_h01_tape: (-1.0, Some([1.0, 1.0, 0.0]), true),
-        sinh_ou_dense_stationary_negative_h02_tape: (-1.0, Some([1.0, 0.0, 1.0]), true),
-        sinh_ou_dense_stationary_negative_h12_tape: (-1.0, Some([0.0, 1.0, 1.0]), true),
+    #[test]
+    fn sinh_ou_dense_stationary_residuals() {
+        dense_stationary_residual(0.0, None, false);
+        for sign in [1.0, -1.0] {
+            for reverse in [false, true] {
+                for direction in [
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [1.0, 1.0, 0.0],
+                    [1.0, 0.0, 1.0],
+                    [0.0, 1.0, 1.0],
+                ] {
+                    dense_stationary_residual(sign * f64::from_bits(1), Some(direction), reverse);
+                }
+            }
+        }
     }
 
     #[test]
@@ -3455,19 +3394,19 @@ mod ou_variance_tests {
         }
     }
 
-    macro_rules! sixth_smile_tests {
-        ($($name:ident: ($exponent:expr, $hessian:expr)),+ $(,)?) => {
-            $(#[test] fn $name() { sixth_smile_cancellation($exponent, $hessian); })+
-        };
-    }
-    sixth_smile_tests! {
-        sinh_ou_sixth_smile_minus_32: (-32, 5.468039538485525e-55),
-        sinh_ou_sixth_smile_minus_30: (-30, 2.239708994963671e-51),
-        sinh_ou_sixth_smile_minus_34: (-34, 1.3349705904505677e-58),
-        sinh_ou_sixth_smile_minus_35: (-35, 2.085_891_547_579_012e-60),
-        sinh_ou_sixth_smile_minus_40: (-40, 1.9426378864599504e-69),
-        sinh_ou_sixth_smile_minus_80: (-80, 1.0994940791344697e-141),
-        sinh_ou_sixth_smile_minus_160: (-160, 3.522_045_614_542_452e-286),
+    #[test]
+    fn sinh_ou_sixth_smile_cancellations() {
+        for (exponent, hessian) in [
+            (-32, 5.468039538485525e-55),
+            (-30, 2.239708994963671e-51),
+            (-34, 1.3349705904505677e-58),
+            (-35, 2.085_891_547_579_012e-60),
+            (-40, 1.9426378864599504e-69),
+            (-80, 1.0994940791344697e-141),
+            (-160, 3.522_045_614_542_452e-286),
+        ] {
+            sixth_smile_cancellation(exponent, hessian);
+        }
     }
 
     fn mixed_smile_cancellation(p: [f64; 3], a: [[f64; 3]; 3], mixed: [f64; 3], expected: f64) {
@@ -3523,34 +3462,40 @@ mod ou_variance_tests {
             assert_eq!(result.d2[0][1], result.d2[1][0]);
         }
     }
-    macro_rules! eighth_smile_tests {
-        ($($first:ident, $second:ident, $reverse:ident: ($alpha:expr, $gamma:expr, $expected:expr)),+ $(,)?) => {
-            $(
-                #[test] fn $first() { eighth_smile_cancellation($alpha, $gamma, $expected, 0); }
-                #[test] fn $second() { eighth_smile_cancellation($alpha, $gamma, $expected, 1); }
-                #[test] fn $reverse() { eighth_smile_cancellation($alpha, $gamma, $expected, 2); }
-            )+
-        };
-    }
-    eighth_smile_tests! {
-        sinh_ou_eighth_smile_40_zero_first, sinh_ou_eighth_smile_40_zero_second, sinh_ou_eighth_smile_40_zero_reverse: (0.0, 2.0_f64.powi(-40), [0.3333333333333333, 0.8333333333333334, 516778.0, -4.712608859178557e-96]),
-        sinh_ou_eighth_smile_40_positive_first, sinh_ou_eighth_smile_40_positive_second, sinh_ou_eighth_smile_40_positive_reverse: (2.0_f64.powi(-1000), 2.0_f64.powi(-40), [0.3333333333333333, 0.8333333333333334, 516778.0, -4.712608859178557e-96]),
-        sinh_ou_eighth_smile_40_negative_first, sinh_ou_eighth_smile_40_negative_second, sinh_ou_eighth_smile_40_negative_reverse: (-2.0_f64.powi(-1000), 2.0_f64.powi(-40), [0.3333333333333333, 0.8333333333333334, 516778.0, -4.712608859178557e-96]),
-        sinh_ou_eighth_smile_34_zero_first, sinh_ou_eighth_smile_34_zero_second, sinh_ou_eighth_smile_34_zero_reverse: (0.0, 2.0_f64.powi(-34), [0.3333333333333333, 0.8333333333333334, 516778.0, -1.3264814688837156e-81]),
-        sinh_ou_eighth_smile_34_positive_first, sinh_ou_eighth_smile_34_positive_second, sinh_ou_eighth_smile_34_positive_reverse: (2.0_f64.powi(-1000), 2.0_f64.powi(-34), [0.3333333333333333, 0.8333333333333334, 516778.0, -1.3264814688837156e-81]),
-        sinh_ou_eighth_smile_34_negative_first, sinh_ou_eighth_smile_34_negative_second, sinh_ou_eighth_smile_34_negative_reverse: (-2.0_f64.powi(-1000), 2.0_f64.powi(-34), [0.3333333333333333, 0.8333333333333334, 516778.0, -1.3264814688837156e-81]),
-        sinh_ou_eighth_smile_32_zero_first, sinh_ou_eighth_smile_32_zero_second, sinh_ou_eighth_smile_32_zero_reverse: (0.0, 2.0_f64.powi(-32), [0.3333333333333333, 0.8333333333333334, 516778.0, -8.693228954476318e-77]),
-        sinh_ou_eighth_smile_32_positive_first, sinh_ou_eighth_smile_32_positive_second, sinh_ou_eighth_smile_32_positive_reverse: (2.0_f64.powi(-1000), 2.0_f64.powi(-32), [0.3333333333333333, 0.8333333333333334, 516778.0, -8.693228954476318e-77]),
-        sinh_ou_eighth_smile_32_negative_first, sinh_ou_eighth_smile_32_negative_second, sinh_ou_eighth_smile_32_negative_reverse: (-2.0_f64.powi(-1000), 2.0_f64.powi(-32), [0.3333333333333333, 0.8333333333333334, 516778.0, -8.693228954476318e-77]),
-        sinh_ou_eighth_smile_30_zero_first, sinh_ou_eighth_smile_30_zero_second, sinh_ou_eighth_smile_30_zero_reverse: (0.0, 2.0_f64.powi(-30), [0.3333333333333333, 0.8333333333333334, 516778.0, -5.6971945276056e-72]),
-        sinh_ou_eighth_smile_30_positive_first, sinh_ou_eighth_smile_30_positive_second, sinh_ou_eighth_smile_30_positive_reverse: (2.0_f64.powi(-1000), 2.0_f64.powi(-30), [0.3333333333333333, 0.8333333333333334, 516778.0, -5.6971945276056e-72]),
-        sinh_ou_eighth_smile_30_negative_first, sinh_ou_eighth_smile_30_negative_second, sinh_ou_eighth_smile_30_negative_reverse: (-2.0_f64.powi(-1000), 2.0_f64.powi(-30), [0.3333333333333333, 0.8333333333333334, 516778.0, -5.6971945276056e-72]),
-        sinh_ou_eighth_smile_003_zero_first, sinh_ou_eighth_smile_003_zero_second, sinh_ou_eighth_smile_003_zero_reverse: (0.0, 0.003, [0.3333352083390708, 0.8333388833523458, 516781.5048824882, -4.3876568321321074e-16]),
-        sinh_ou_eighth_smile_003_positive_first, sinh_ou_eighth_smile_003_positive_second, sinh_ou_eighth_smile_003_positive_reverse: (2.0_f64.powi(-1000), 0.003, [0.3333352083390708, 0.8333388833523458, 516781.5048824882, -4.3876568321321074e-16]),
-        sinh_ou_eighth_smile_003_negative_first, sinh_ou_eighth_smile_003_negative_second, sinh_ou_eighth_smile_003_negative_reverse: (-2.0_f64.powi(-1000), 0.003, [0.3333352083390708, 0.8333388833523458, 516781.5048824882, -4.3876568321321074e-16]),
-        sinh_ou_eighth_smile_03_zero_first, sinh_ou_eighth_smile_03_zero_second, sinh_ou_eighth_smile_03_zero_reverse: (0.0, 0.03, [0.33352089072073854, 0.8338885235029637, 517128.6119125033, -6.690619491626928e-12]),
-        sinh_ou_eighth_smile_03_positive_first, sinh_ou_eighth_smile_03_positive_second, sinh_ou_eighth_smile_03_positive_reverse: (2.0_f64.powi(-1000), 0.03, [0.33352089072073854, 0.8338885235029637, 517128.6119125033, -6.690619491626928e-12]),
-        sinh_ou_eighth_smile_03_negative_first, sinh_ou_eighth_smile_03_negative_second, sinh_ou_eighth_smile_03_negative_reverse: (-2.0_f64.powi(-1000), 0.03, [0.33352089072073854, 0.8338885235029637, 517128.6119125033, -6.690619491626928e-12]),
+    #[test]
+    fn sinh_ou_eighth_smile_cancellations() {
+        let [v0, d0, d1] = [0.3333333333333333, 0.8333333333333334, 516778.0];
+        let cases = [
+            (2.0_f64.powi(-40), [v0, d0, d1, -4.712608859178557e-96]),
+            (2.0_f64.powi(-34), [v0, d0, d1, -1.3264814688837156e-81]),
+            (2.0_f64.powi(-32), [v0, d0, d1, -8.693228954476318e-77]),
+            (2.0_f64.powi(-30), [v0, d0, d1, -5.6971945276056e-72]),
+            (
+                0.003,
+                [
+                    0.3333352083390708,
+                    0.8333388833523458,
+                    516781.5048824882,
+                    -4.3876568321321074e-16,
+                ],
+            ),
+            (
+                0.03,
+                [
+                    0.33352089072073854,
+                    0.8338885235029637,
+                    517128.6119125033,
+                    -6.690619491626928e-12,
+                ],
+            ),
+        ];
+        for (gamma, expected) in cases {
+            for alpha in [0.0, 2.0_f64.powi(-1000), -2.0_f64.powi(-1000)] {
+                for backend in 0..3 {
+                    eighth_smile_cancellation(alpha, gamma, expected, backend);
+                }
+            }
+        }
     }
 
     fn rounded_five_smile(case: usize, gamma: f64, gamma_curvature: f64, expected: f64) {
@@ -3588,24 +3533,25 @@ mod ou_variance_tests {
         ][case];
         mixed_smile_cancellation([alpha, 1.0, gamma], a, mixed, expected);
     }
-    macro_rules! rounded_five_smile_tests {
-        ($($name:ident: ($case:expr, $gamma:expr, $curvature:expr, $expected:expr)),+ $(,)?) => {
-            $(#[test] fn $name() { rounded_five_smile($case, $gamma, $curvature, $expected); })+
-        };
-    }
-    rounded_five_smile_tests! {
-        sinh_ou_rounded_five_0_40: (0, 2.0_f64.powi(-40), -4.1308962763957804e-14, 7.81787685404507e-18),
-        sinh_ou_rounded_five_0_32: (0, 2.0_f64.powi(-32), -1.0575094467573198e-11, 7.81787685404507e-18),
-        sinh_ou_rounded_five_0_003: (0, 0.003, -0.00013625905467101225, 7.817980381523012e-18),
-        sinh_ou_rounded_five_0_03: (0, 0.03, -0.0013625905467101224, 7.828639451552485e-18),
-        sinh_ou_rounded_five_1_40: (1, 2.0_f64.powi(-40), -6.394285588261878e-14, -6.094931524437468e-18),
-        sinh_ou_rounded_five_1_32: (1, 2.0_f64.powi(-32), -1.6369371105950407e-11, -6.094931524437468e-18),
-        sinh_ou_rounded_five_1_003: (1, 0.003, -0.00021091774066843308, -6.094983949275283e-18),
-        sinh_ou_rounded_five_1_03: (1, 0.03, -0.0021091774066843306, -6.099588242643805e-18),
-        sinh_ou_rounded_five_2_40: (2, 2.0_f64.powi(-40), -8.5567595627509e-14, 1.1706797222616483e-17),
-        sinh_ou_rounded_five_2_32: (2, 2.0_f64.powi(-32), -2.1905304480642305e-11, 1.1706797222616483e-17),
-        sinh_ou_rounded_five_2_003: (2, 0.003, -0.0002822476990598429, 1.1706863159855761e-17),
-        sinh_ou_rounded_five_2_03: (2, 0.03, -0.002822476990598429, 1.1713570659460795e-17),
+    #[test]
+    fn sinh_ou_rounded_five_smile_cancellations() {
+        let (g40, g32) = (2.0_f64.powi(-40), 2.0_f64.powi(-32));
+        for (case, gamma, curvature, expected) in [
+            (0, g40, -4.1308962763957804e-14, 7.81787685404507e-18),
+            (0, g32, -1.0575094467573198e-11, 7.81787685404507e-18),
+            (0, 0.003, -0.00013625905467101225, 7.817980381523012e-18),
+            (0, 0.03, -0.0013625905467101224, 7.828639451552485e-18),
+            (1, g40, -6.394285588261878e-14, -6.094931524437468e-18),
+            (1, g32, -1.6369371105950407e-11, -6.094931524437468e-18),
+            (1, 0.003, -0.00021091774066843308, -6.094983949275283e-18),
+            (1, 0.03, -0.0021091774066843306, -6.099588242643805e-18),
+            (2, g40, -8.5567595627509e-14, 1.1706797222616483e-17),
+            (2, g32, -2.1905304480642305e-11, 1.1706797222616483e-17),
+            (2, 0.003, -0.0002822476990598429, 1.1706863159855761e-17),
+            (2, 0.03, -0.002822476990598429, 1.1713570659460795e-17),
+        ] {
+            rounded_five_smile(case, gamma, curvature, expected);
+        }
     }
 
     #[test]
@@ -3679,43 +3625,30 @@ mod ou_variance_tests {
         }
     }
 
-    macro_rules! smile_halfway_tests {
-        ($($name:ident: $multiples:expr),+ $(,)?) => {
-            $(#[test] fn $name() { smile_halfway_multiples($multiples); })+
-        };
-    }
-    smile_halfway_tests! {
-        sinh_ou_smile_halfway_01_05: 1..=5,
-        sinh_ou_smile_halfway_06_10: 6..=10,
-        sinh_ou_smile_halfway_11_15: 11..=15,
-        sinh_ou_smile_halfway_16_20: 16..=20,
-        sinh_ou_smile_halfway_21_25: 21..=25,
-        sinh_ou_smile_halfway_26_30: 26..=30,
-        sinh_ou_smile_halfway_31_35: 31..=35,
-        sinh_ou_smile_halfway_36_40: 36..=40,
+    #[test]
+    fn sinh_ou_smile_halfway_multiples() {
+        smile_halfway_multiples(1..=40);
     }
 
-    macro_rules! retained_smile_handoff_tests {
-        ($($name:ident: $center:expr),+ $(,)?) => {
-            $(#[test] fn $name() {
-                check_c2_all_backends([$center, 10.0, 2.0_f64.powi(-40)], 1.0, 0);
-            })+
-        };
-    }
-    retained_smile_handoff_tests! {
-        sinh_ou_retained_smile_tiny_negative: -2.0_f64.powi(-20),
-        sinh_ou_retained_smile_tiny_positive: 2.0_f64.powi(-20),
-        sinh_ou_retained_smile_minus_half: -0.5,
-        sinh_ou_retained_smile_plus_half: 0.5,
-        sinh_ou_retained_smile_minus_two: -2.0,
-        sinh_ou_retained_smile_plus_two: 2.0,
-        sinh_ou_retained_smile_54: 54.0,
-        sinh_ou_retained_smile_54_5: 54.5,
-        sinh_ou_retained_smile_56: 56.0,
-        sinh_ou_retained_smile_64: 64.0,
-        sinh_ou_retained_smile_80: 80.0,
-        sinh_ou_retained_smile_118: 118.0,
-        sinh_ou_retained_smile_134: 134.0,
+    #[test]
+    fn sinh_ou_retained_smile_handoffs() {
+        for center in [
+            -2.0_f64.powi(-20),
+            2.0_f64.powi(-20),
+            -0.5,
+            0.5,
+            -2.0,
+            2.0,
+            54.0,
+            54.5,
+            56.0,
+            64.0,
+            80.0,
+            118.0,
+            134.0,
+        ] {
+            check_c2_all_backends([center, 10.0, 2.0_f64.powi(-40)], 1.0, 0);
+        }
     }
 
     fn homogeneous_closure(p: [f64; 3], fixtures: &[(f64, bool, f64, f64)]) {
@@ -3740,92 +3673,56 @@ mod ou_variance_tests {
 
     // Fraction-composed stationary bulk and endpoint coefficients; c=1.3
     // includes the binary64 rounding in each separately multiplied slope.
-    fn sinh_ou_small_smile_equal_150(case: usize) {
-        homogeneous_closure(
-            [1e+150, 1e+150, 1e-100],
-            &[
-                (0.5, false, 2.5e-51, 6.25e-102),
-                (0.5, true, 2.5e-51, 2.5e-51),
-                (1.0, false, 5e-51, 2.5e-101),
-                (1.0, true, 5e-51, 2.5e-51),
-                (1.3, false, 6.5e-51, 4.2250000000000006e-101),
-                (1.3, true, 6.5e-51, 2.5e-51),
-            ][case..=case],
-        );
-    }
-
-    fn sinh_ou_small_smile_equal_120(case: usize) {
-        homogeneous_closure(
-            [3e+120, 3e+120, 1e-80],
-            &[
-                (0.5, false, 7.5e-41, 5.625e-81),
-                (0.5, true, 7.5e-41, 7.5e-41),
-                (1.0, false, 1.5e-40, 2.25e-80),
-                (1.0, true, 1.5e-40, 7.5e-41),
-                (1.3, false, 1.95e-40, 3.8025e-80),
-                (1.3, true, 1.95e-40, 7.5e-41),
-            ][case..=case],
-        );
-    }
-
-    fn sinh_ou_small_smile_equal_80(case: usize) {
-        homogeneous_closure(
-            [7e+80, 7e+80, 1e-51],
-            &[
-                (0.5, false, 1.75e-22, 3.0625e-44),
-                (0.5, true, 1.75e-22, 1.75e-22),
-                (1.0, false, 3.5e-22, 1.225e-43),
-                (1.0, true, 3.5e-22, 1.75e-22),
-                (1.3, false, 4.55e-22, 2.0702500000000003e-43),
-                (1.3, true, 4.55e-22, 1.75e-22),
-            ][case..=case],
-        );
-    }
-
-    fn sinh_ou_small_smile_unequal(case: usize) {
-        homogeneous_closure(
-            [1e+150, 3e+150, 1e-100],
-            &[
-                (0.5, false, 2.0250000000000005e-49, 4.556250000000002e-99),
-                (0.5, true, 2.0250000000000005e-49, 2.0250000000000005e-49),
-                (1.0, false, 4.050000000000001e-49, 1.822500000000001e-98),
-                (1.0, true, 4.050000000000001e-49, 2.0250000000000005e-49),
-                (1.3, false, 1.8534387469537977e-15, -4.818940742079874e-15),
-                (1.3, true, 1.8534387469537977e-15, -4.818940742079874e-15),
-            ][case..=case],
-        );
-    }
-
-    macro_rules! homogeneous_case_tests {
-        ($($name:ident: $check:ident($case:expr)),+ $(,)?) => {
-            $(#[test] fn $name() { $check($case); })+
-        };
-    }
-    homogeneous_case_tests! {
-        sinh_ou_small_smile_equal_150_0: sinh_ou_small_smile_equal_150(0),
-        sinh_ou_small_smile_equal_150_1: sinh_ou_small_smile_equal_150(1),
-        sinh_ou_small_smile_equal_150_2: sinh_ou_small_smile_equal_150(2),
-        sinh_ou_small_smile_equal_150_3: sinh_ou_small_smile_equal_150(3),
-        sinh_ou_small_smile_equal_150_4: sinh_ou_small_smile_equal_150(4),
-        sinh_ou_small_smile_equal_150_5: sinh_ou_small_smile_equal_150(5),
-        sinh_ou_small_smile_equal_120_0: sinh_ou_small_smile_equal_120(0),
-        sinh_ou_small_smile_equal_120_1: sinh_ou_small_smile_equal_120(1),
-        sinh_ou_small_smile_equal_120_2: sinh_ou_small_smile_equal_120(2),
-        sinh_ou_small_smile_equal_120_3: sinh_ou_small_smile_equal_120(3),
-        sinh_ou_small_smile_equal_120_4: sinh_ou_small_smile_equal_120(4),
-        sinh_ou_small_smile_equal_120_5: sinh_ou_small_smile_equal_120(5),
-        sinh_ou_small_smile_equal_80_0: sinh_ou_small_smile_equal_80(0),
-        sinh_ou_small_smile_equal_80_1: sinh_ou_small_smile_equal_80(1),
-        sinh_ou_small_smile_equal_80_2: sinh_ou_small_smile_equal_80(2),
-        sinh_ou_small_smile_equal_80_3: sinh_ou_small_smile_equal_80(3),
-        sinh_ou_small_smile_equal_80_4: sinh_ou_small_smile_equal_80(4),
-        sinh_ou_small_smile_equal_80_5: sinh_ou_small_smile_equal_80(5),
-        sinh_ou_small_smile_unequal_0: sinh_ou_small_smile_unequal(0),
-        sinh_ou_small_smile_unequal_1: sinh_ou_small_smile_unequal(1),
-        sinh_ou_small_smile_unequal_2: sinh_ou_small_smile_unequal(2),
-        sinh_ou_small_smile_unequal_3: sinh_ou_small_smile_unequal(3),
-        sinh_ou_small_smile_unequal_4: sinh_ou_small_smile_unequal(4),
-        sinh_ou_small_smile_unequal_5: sinh_ou_small_smile_unequal(5),
+    #[test]
+    fn sinh_ou_small_smile_homogeneous_closures() {
+        for (p, fixtures) in [
+            (
+                [1e+150, 1e+150, 1e-100],
+                [
+                    (0.5, false, 2.5e-51, 6.25e-102),
+                    (0.5, true, 2.5e-51, 2.5e-51),
+                    (1.0, false, 5e-51, 2.5e-101),
+                    (1.0, true, 5e-51, 2.5e-51),
+                    (1.3, false, 6.5e-51, 4.2250000000000006e-101),
+                    (1.3, true, 6.5e-51, 2.5e-51),
+                ],
+            ),
+            (
+                [3e+120, 3e+120, 1e-80],
+                [
+                    (0.5, false, 7.5e-41, 5.625e-81),
+                    (0.5, true, 7.5e-41, 7.5e-41),
+                    (1.0, false, 1.5e-40, 2.25e-80),
+                    (1.0, true, 1.5e-40, 7.5e-41),
+                    (1.3, false, 1.95e-40, 3.8025e-80),
+                    (1.3, true, 1.95e-40, 7.5e-41),
+                ],
+            ),
+            (
+                [7e+80, 7e+80, 1e-51],
+                [
+                    (0.5, false, 1.75e-22, 3.0625e-44),
+                    (0.5, true, 1.75e-22, 1.75e-22),
+                    (1.0, false, 3.5e-22, 1.225e-43),
+                    (1.0, true, 3.5e-22, 1.75e-22),
+                    (1.3, false, 4.55e-22, 2.0702500000000003e-43),
+                    (1.3, true, 4.55e-22, 1.75e-22),
+                ],
+            ),
+            (
+                [1e+150, 3e+150, 1e-100],
+                [
+                    (0.5, false, 2.0250000000000005e-49, 4.556250000000002e-99),
+                    (0.5, true, 2.0250000000000005e-49, 2.0250000000000005e-49),
+                    (1.0, false, 4.050000000000001e-49, 1.822500000000001e-98),
+                    (1.0, true, 4.050000000000001e-49, 2.0250000000000005e-49),
+                    (1.3, false, 1.8534387469537977e-15, -4.818940742079874e-15),
+                    (1.3, true, 1.8534387469537977e-15, -4.818940742079874e-15),
+                ],
+            ),
+        ] {
+            homogeneous_closure(p, &fixtures);
+        }
     }
 
     #[test]
@@ -4190,20 +4087,13 @@ mod ou_variance_tests {
             }
         }
     }
-    macro_rules! half_smile_handoff_tests {
-        ($($first:ident, $second:ident, $reverse:ident: $case:expr),+ $(,)?) => {
-            $(
-                #[test] fn $first() { half_smile_handoff($case, 0); }
-                #[test] fn $second() { half_smile_handoff($case, 1); }
-                #[test] fn $reverse() { half_smile_handoff($case, 2); }
-            )+
-        };
-    }
-    half_smile_handoff_tests! {
-        sinh_ou_half_smile_first, sinh_ou_half_smile_second, sinh_ou_half_smile_reverse: 0,
-        sinh_ou_half_smile_strip_first, sinh_ou_half_smile_strip_second, sinh_ou_half_smile_strip_reverse: 1,
-        sinh_ou_half_smile_tail_first, sinh_ou_half_smile_tail_second, sinh_ou_half_smile_tail_reverse: 2,
-        sinh_ou_half_smile_negative_first, sinh_ou_half_smile_negative_second, sinh_ou_half_smile_negative_reverse: 3,
+    #[test]
+    fn sinh_ou_half_smile_handoffs() {
+        for case in 0..HALF_SMILE_HANDOFFS.len() {
+            for backend in 0..3 {
+                half_smile_handoff(case, backend);
+            }
+        }
     }
 
     #[test]
@@ -4316,15 +4206,11 @@ mod ou_variance_tests {
         }
     }
 
-    macro_rules! subnormal_gamma_tests {
-        ($($name:ident: $gamma:expr),+ $(,)?) => { $(#[test] fn $name() { zero_to_subnormal_gamma($gamma); })+ };
-    }
-    subnormal_gamma_tests! {
-        sinh_ou_continuity_gamma_negative_min: -f64::from_bits(1),
-        sinh_ou_continuity_gamma_zero: 0.0,
-        sinh_ou_continuity_gamma_positive_min: f64::from_bits(1),
-        sinh_ou_continuity_gamma_negative_tiny: -1e-300,
-        sinh_ou_continuity_gamma_positive_tiny: 1e-300,
+    #[test]
+    fn sinh_ou_subnormal_gamma_continuity() {
+        for gamma in [-f64::from_bits(1), 0.0, f64::from_bits(1), -1e-300, 1e-300] {
+            zero_to_subnormal_gamma(gamma);
+        }
     }
 
     #[test]
@@ -4381,21 +4267,13 @@ mod ou_variance_tests {
             }
         }
     }
-    macro_rules! relative_boundary_tests {
-        ($($name:ident: $center:expr),+ $(,)?) => { $(#[test] fn $name() { relative_boundary($center); })+ };
-    }
-    relative_boundary_tests! {
-        sinh_ou_relative_c2_minus_half: -0.5,
-        sinh_ou_relative_c2_plus_half: 0.5,
-        sinh_ou_relative_c2_minus_two: -2.0,
-        sinh_ou_relative_c2_plus_two: 2.0,
-        sinh_ou_relative_c2_leading_64: 64.0,
-        sinh_ou_relative_c2_leading_80: 80.0,
-        sinh_ou_relative_c2_stationary_54: 54.0,
-        sinh_ou_relative_c2_tail_half: 54.5,
-        sinh_ou_relative_c2_tail_two: 56.0,
-        sinh_ou_relative_c2_tail_64: 118.0,
-        sinh_ou_relative_c2_tail_80: 134.0,
+    #[test]
+    fn sinh_ou_relative_c2_boundaries() {
+        for center in [
+            -0.5, 0.5, -2.0, 2.0, 64.0, 80.0, 54.0, 54.5, 56.0, 118.0, 134.0,
+        ] {
+            relative_boundary(center);
+        }
     }
 
     #[test]
@@ -4527,5 +4405,125 @@ fn integrated_decay_square_c2_joins_and_accuracy() {
             }
             previous = Some(jet);
         }
+    }
+}
+
+#[test]
+fn g2_extreme_seed_v_fn_and_twist_swaption_hessian_and_primal_parity() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_rates::{
+        BrigoMercurioG2TwistSwaptionSpec, G2PlusPlus,
+        try_price_brigo_mercurio_g2_twist_and_swaption,
+    };
+
+    let close = |actual: f64, expected: f64| {
+        assert!(
+            actual.is_finite() && (actual - expected).abs() <= 5e-13 * expected.abs().max(1e-300),
+            "{actual:e} != {expected:e}"
+        );
+    };
+
+    let c = Dual2::<1>::from_value;
+    let model = G2PlusPlus {
+        a: Dual2 {
+            val: 1e150,
+            d1: [0.0],
+            d2: [[1e300]],
+        },
+        b: c(2.5),
+        sigma: c(0.01),
+        eta: c(0.015),
+        rho: c(-0.5),
+    };
+    let variance = model.v_fn(1.0);
+    assert!(variance.all_lanes_finite());
+    let expected = 3.7970039966973574e-5;
+    assert!((variance.d2[0][0] - expected).abs() <= 1e-13 * expected);
+    assert!(
+        G2PlusPlus {
+            b: Dual2 {
+                d2: [[1e300]],
+                ..model.b
+            },
+            ..model
+        }
+        .v_fn(1.0)
+        .all_lanes_finite()
+    );
+    let square = ql_math::ou_moments::integrated_decay_square(Dual2 {
+        val: 1e150,
+        d1: [1e150],
+        d2: [[1e300]],
+    });
+    close(square.val, 1e-300);
+    close(square.d1[0], -2e-300);
+    close(square.d2[0][0], -2e-150);
+
+    fn twist_correlation<T: Real>(sigma: T, eta: T) -> T {
+        let c = T::from_f64;
+        try_price_brigo_mercurio_g2_twist_and_swaption(&BrigoMercurioG2TwistSwaptionSpec {
+            a: c(0.25),
+            b: c(0.125),
+            sigma,
+            eta,
+            rho: c(-0.5),
+            flat_zero_rate: c(0.03),
+            option_expiry: c(1.0),
+            swap_payment_times: vec![c(2.0), c(3.0)],
+            fixed_strike: c(0.035),
+            notional: c(1.0),
+        })
+        .expect("finite extreme-seed G2 swaption")
+        .yield_twist_correlation
+    }
+
+    let second = twist_correlation(
+        Dual2 {
+            val: 0.01,
+            d1: [1e150, 0.0],
+            d2: [[0.0; 2]; 2],
+        },
+        Dual2 {
+            val: 0.015,
+            d1: [0.0, 1e150],
+            d2: [[0.0; 2]; 2],
+        },
+    );
+    assert!(second.all_lanes_finite());
+    for (actual, expected) in second.d2.iter().flatten().zip([
+        4.187406488252105e299,
+        6.552613654011818e300,
+        6.552613654011818e300,
+        -8.922925160382518e300,
+    ]) {
+        assert!(
+            (actual - expected).abs() <= 1e-12 * expected.abs(),
+            "{actual:e} != {expected:e}"
+        );
+    }
+    let value = twist_correlation(0.01, 0.015);
+    let first = twist_correlation(
+        Dual {
+            val: 0.01,
+            d: [1e150, 0.0],
+        },
+        Dual {
+            val: 0.015,
+            d: [0.0, 1e150],
+        },
+    );
+    let constant = twist_correlation(TapeVar::from_f64(0.01), TapeVar::from_f64(0.015));
+    for primal in [first.val, second.val, constant.val] {
+        assert_eq!(primal.to_bits(), value.to_bits());
+    }
+    for hessian in [false, true] {
+        let _guard = if hessian {
+            TapeScope::guard_with_hessian()
+        } else {
+            TapeScope::guard()
+        };
+        let [sigma, eta] = TapeScope::with_active(|t| [t.input(0.01), t.input(0.015)]);
+        let recorded = twist_correlation(sigma, eta);
+        assert_eq!(recorded.val.to_bits(), value.to_bits());
     }
 }

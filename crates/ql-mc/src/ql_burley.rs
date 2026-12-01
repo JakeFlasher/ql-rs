@@ -2,32 +2,7 @@
 //! This differs from [`crate::BurleyOwenSobol`] in rank order and seed expansion.
 
 use crate::rng::{QmcError, SobolGenerator, nested_uniform_scramble, sobol_word};
-
-/// MT19937 (single-word initialization); only used at construction to seed
-/// successive four-coordinate groups, never to generate the Sobol points.
-pub(crate) fn mt_words(seed: u32) -> impl Iterator<Item = u32> {
-    let mut state = [0u32; 624];
-    state[0] = seed;
-    for i in 1..624 {
-        let x = state[i - 1];
-        state[i] = 1812433253u32
-            .wrapping_mul(x ^ (x >> 30))
-            .wrapping_add(i as u32);
-    }
-    let mut i = 0usize;
-    std::iter::from_fn(move || {
-        let j = (i + 1) % 624;
-        let pair = (state[i] & 0x8000_0000) | (state[j] & 0x7fff_ffff);
-        let mut x =
-            state[(i + 397) % 624] ^ (pair >> 1) ^ ((pair & 1).wrapping_neg() & 0x9908_b0df);
-        state[i] = x;
-        i = j;
-        x ^= x >> 11;
-        x ^= (x << 7) & 0x9d2c_5680;
-        x ^= (x << 15) & 0xefc6_0000;
-        Some(x ^ (x >> 18))
-    })
-}
+use crate::rng_qmc_ext::Mt19937UniformRng;
 
 fn mix64(x: u64) -> u64 {
     const M: u64 = 0x0e98_46af_9b1a_615d;
@@ -71,11 +46,11 @@ impl QuantLibBurleySobol {
         }
         let directions =
             SobolGenerator::try_with_family(dimension, family, direction_seed)?.dir_nums;
-        let mut words = mt_words(scramble_seed);
-        let shuffle_seed = words.next().expect("unbounded MT stream");
+        let mut mt = Mt19937UniformRng::new(u64::from(scramble_seed));
+        let shuffle_seed = mt.next_u32();
         let mut coordinate_seeds = Vec::with_capacity(dimension);
         for group in std::iter::once(shuffle_seed)
-            .chain(words)
+            .chain(std::iter::from_fn(|| Some(mt.next_u32())))
             .take(dimension.div_ceil(4))
         {
             let mut h = u64::from(group);

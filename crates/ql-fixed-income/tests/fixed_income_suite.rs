@@ -4415,3 +4415,203 @@ fn zero_rate_amortization_and_mbs_oas_mixed_lift() {
     assert!((got.d1[0] - expected.d1[0]).abs() < 2e-13);
     assert!((got.d2[0][0] - expected.d2[0][0]).abs() < 2e-13);
 }
+
+#[test]
+fn hoisted_mbs_schedule_matches_level_payment_cashflows() {
+    use ql_ad::{Dual2, Real};
+    use ql_curves::{FlatForwardCurve, YieldTermStructure};
+    use ql_fixed_income::{MbsBurnoutOasSpec, price_mbs_with_burnout};
+    use ql_time::Date;
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let assert_jet = |got: D, expected: D, tol: f64| {
+        for (a, b) in std::iter::once(got.val)
+            .chain(got.d1)
+            .chain(got.d2.into_iter().flatten())
+            .zip(
+                std::iter::once(expected.val)
+                    .chain(expected.d1)
+                    .chain(expected.d2.into_iter().flatten()),
+            )
+        {
+            assert!(
+                (a - b).abs() < tol * b.abs().max(1.0),
+                "{got:?} vs {expected:?}"
+            );
+        }
+    };
+    for wac in [0.0, 0.06] {
+        let spec = MbsBurnoutOasSpec {
+            market_price: c(95.0),
+            original_balance: c(100.0),
+            wac: D::variable(wac, 0),
+            pass_through_rate: c(0.04),
+            term_months: 360,
+            seasoning_months: 0,
+            turnover_cpr: c(0.0),
+            max_refi_cpr: c(0.0),
+            refi_slope: c(1.0),
+            refi_incentive_threshold: c(0.0),
+            burnout_beta: c(0.0),
+            primary_secondary_spread: c(0.0),
+        };
+        let curve = FlatForwardCurve::new(Date(0), D::variable(0.02, 1));
+        let r = spec.wac / 12.0;
+        let discount = D::one() / (D::one() + r);
+        let (mut power, mut ann) = (D::one(), D::zero());
+        for _ in 0..spec.term_months {
+            power *= discount;
+            ann += power;
+        }
+        let payment = spec.original_balance / ann;
+        for oas in [0.0, 0.03] {
+            let (pv, wal, burnout) = price_mbs_with_burnout(&spec, &curve, c(oas));
+            let mut balance = spec.original_balance;
+            let mut expected_pv = D::zero();
+            let mut principal_time = D::zero();
+            for i in 0..spec.term_months {
+                let t = (i + 1) as f64 / 12.0;
+                let principal = if i + 1 == spec.term_months {
+                    balance
+                } else {
+                    payment - balance * r
+                };
+                let cashflow = (principal + balance * (spec.pass_through_rate / 12.0))
+                    * curve.discount_factor(t);
+                expected_pv += cashflow * (-oas * t).exp();
+                principal_time += principal * t;
+                balance -= principal;
+            }
+            assert_jet(pv, expected_pv, 5e-10);
+            assert_jet(wal, principal_time / spec.original_balance, 5e-10);
+            assert_eq!(burnout, D::one());
+        }
+    }
+}
+
+mod cat_bond_z_spread_tests {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_fixed_income::{CatBondSpec, CatPerilSpec, NotionalRisk, cat_bond_z_spread};
+
+    fn spec<T: Real>(
+        [peril_a, peril_b, coupon_rate, discount_rate, _]: [T; 5],
+        pareto: bool,
+    ) -> CatBondSpec<T> {
+        CatBondSpec {
+            face_amount: T::one(),
+            coupon_rate,
+            payment_times: vec![2.0],
+            accrual_fractions: vec![2.0],
+            discount_rate,
+            risk: NotionalRisk::Proportional {
+                attachment: T::from_f64(0.15),
+                exhaustion: T::from_f64(1.2),
+            },
+            peril: if pareto {
+                CatPerilSpec::PoissonPareto {
+                    lambda: T::from_f64(0.35),
+                    scale_xm: peril_a,
+                    shape_alpha: peril_b,
+                }
+            } else {
+                CatPerilSpec::PoissonExponential {
+                    lambda: peril_a,
+                    mean_severity: peril_b,
+                }
+            },
+        }
+    }
+
+    fn close(actual: f64, expected: f64) {
+        assert!((actual - expected).abs() < 1e-11, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn spread_dual_and_tape_hessians_match_exact_single_cashflow_identity() {
+        for (pareto, values) in [
+            (false, [0.3, 0.4, 0.04, 0.03, 0.85]),
+            (true, [0.15, 2.7, 0.04, 0.03, 0.85]),
+        ] {
+            let jets = std::array::from_fn(|i| Dual2::<5>::variable(values[i], i));
+            let mut undiscounted = spec(jets, pareto);
+            undiscounted.discount_rate = Dual2::zero();
+            // With one cashflow, z = log(C / market) / maturity - rate.
+            let reference = (undiscounted.price_analytical().price / jets[4]).ln() / 2.0 - jets[3];
+            let dual2 = cat_bond_z_spread(&spec(jets, pareto), jets[4]).unwrap();
+            let first = std::array::from_fn(|i| Dual::<5>::variable(values[i], i));
+            let dual = cat_bond_z_spread(&spec(first, pareto), first[4]).unwrap();
+            let guard = TapeScope::guard_with_hessian();
+            let vars = TapeScope::with_active(|t| values.map(|v| t.input(v)));
+            let out = cat_bond_z_spread(&spec(vars, pareto), vars[4]).unwrap();
+            let (value, gradient, hessian) =
+                guard.stop().unwrap().value_grad_and_hessian(&out, &vars);
+            close(value, reference.val);
+            close(dual.val, reference.val);
+            close(dual2.val, reference.val);
+            for (i, row) in hessian.iter().enumerate() {
+                close(gradient[i], reference.d1[i]);
+                close(dual.d[i], reference.d1[i]);
+                close(dual2.d1[i], reference.d1[i]);
+                for (j, &entry) in row.iter().enumerate() {
+                    close(entry, reference.d2[i][j]);
+                    close(dual2.d2[i][j], reference.d2[i][j]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_cashflows_reprice_both_perils_and_risks() {
+        for (pareto, values) in [
+            (false, [0.3, 0.4, 0.04, 0.03, 0.85]),
+            (true, [0.15, 2.7, 0.04, 0.03, 0.85]),
+        ] {
+            for digital in [false, true] {
+                let mut s = spec(values, pareto);
+                if digital {
+                    s.risk = NotionalRisk::Digital { threshold: 0.5 };
+                }
+                s.payment_times = vec![0.5, 1.0, 2.0];
+                s.accrual_fractions = vec![0.5, 0.5];
+                for rate in [-0.02, 0.03, 0.15] {
+                    s.discount_rate = rate;
+                    close(
+                        cat_bond_z_spread(&s, s.price_analytical().price).unwrap(),
+                        0.0,
+                    );
+                    let mut shifted = s.clone();
+                    shifted.discount_rate += 0.025;
+                    close(
+                        cat_bond_z_spread(&s, shifted.price_analytical().price).unwrap(),
+                        0.025,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spread_errors_discard_precomputed_cashflow_hessians() {
+        for pareto in [false, true] {
+            let guard = TapeScope::guard_with_hessian();
+            let coupon = TapeScope::with_active(|t| {
+                let coupon = t.input(0.04);
+                t.set_mark();
+                coupon
+            });
+            let mut values = [0.15, 2.7, 0.04, 0.03, 0.85].map(TapeVar::from_f64);
+            values[2] = coupon;
+            assert!(cat_bond_z_spread(&spec(values, pareto), TapeVar::from_f64(-1.0)).is_err());
+            assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
+            let out = coupon * coupon;
+            assert_eq!(
+                guard
+                    .stop()
+                    .unwrap()
+                    .value_grad_and_hessian(&out, &[coupon])
+                    .2,
+                [vec![2.0]]
+            );
+        }
+    }
+}

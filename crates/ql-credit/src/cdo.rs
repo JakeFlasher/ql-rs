@@ -23,7 +23,7 @@ fn independence_distribution<T: Real>(
     skip: Option<usize>,
     rho: T,
 ) -> Vec<T> {
-    let thresholds: Vec<T> = probabilities.iter().copied().map(inv_norm_cdf_ad).collect();
+    let thresholds: Vec<T> = probabilities.iter().copied().map(inv_norm_cdf).collect();
     let mut result = vec![T::zero(); last + 1];
     let mut plain = vec![T::zero(); last + 1];
     plain[0] = T::one();
@@ -81,57 +81,13 @@ fn independence_distribution<T: Real>(
     result
 }
 
-/// Standard-normal inverse evaluated in the AD domain using two Newton steps.
-fn inv_norm_cdf_ad<T: Real>(p: T) -> T {
-    if !p.all_lanes_finite() {
-        return T::from_f64(f64::NAN);
-    }
-    if p.val() <= 0.0 {
-        return T::from_f64(f64::NEG_INFINITY);
-    }
-    if p.val() >= 1.0 {
-        return T::from_f64(f64::INFINITY);
-    }
-    let Ok(root) = ql_math::try_inv_norm_cdf_f64(p.val()) else {
-        return T::from_f64(f64::NAN);
-    };
-    let pdf = norm_pdf(root);
-    let fxx = -root * pdf.val();
-    ql_ad::ift_lift_1d(root, |x: T| x.norm_cdf() - p, T::from_f64(pdf), fxx)
-}
-
 /// 32-point Gauss--Hermite nodes and weights for a standard normal integral.
-/// The values are generated once per call using the stable Newton recurrence
-/// for the physicists' Hermite polynomial.  Mapping `x -> sqrt(2)x` and
-/// dividing the weights by `sqrt(pi)` gives `E[f(Z)]`, `Z~N(0,1)`.
 static NORMAL_HERMITE_32: LazyLock<([f64; 32], [f64; 32])> = LazyLock::new(|| {
-    // Golub--Welsch for the Hermite Jacobi matrix.  Its eigenvalues are the
-    // roots of the physicists' H_32 and the squared first eigenvector entries
-    // are already normalized weights for a standard-normal expectation.
-    let n = 32usize;
-    let mut jacobi = nalgebra::DMatrix::<f64>::zeros(n, n);
-    for i in 0..n - 1 {
-        let off = ((i + 1) as f64 / 2.0).sqrt();
-        jacobi[(i, i + 1)] = off;
-        jacobi[(i + 1, i)] = off;
-    }
-    let eig = jacobi.symmetric_eigen();
-    let mut pairs: Vec<(f64, f64)> = (0..n)
-        .map(|i| {
-            (
-                eig.eigenvalues[i] * 2.0_f64.sqrt(),
-                eig.eigenvectors[(0, i)].powi(2),
-            )
-        })
-        .collect();
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut nodes = [0.0; 32];
-    let mut weights = [0.0; 32];
-    for (i, (node, weight)) in pairs.into_iter().enumerate() {
-        nodes[i] = node;
-        weights[i] = weight;
-    }
-    (nodes, weights)
+    let rule = ql_math::probabilist_gauss_hermite(32).expect("order 32 Gauss-Hermite rule");
+    (
+        rule.nodes().try_into().expect("32 nodes"),
+        rule.weights().try_into().expect("32 weights"),
+    )
 });
 
 fn normal_hermite_32() -> &'static ([f64; 32], [f64; 32]) {
@@ -143,41 +99,18 @@ fn build_high_corr_normal_rule() -> ([f64; 192], [f64; 192]) {
     // conditional-loss transition that appears as rho approaches one.  It is
     // used only in that regime; ordinary calibrations retain the cached
     // 32-node Hermite rule.
-    let n = 192usize;
+    let gl = ql_math::quadrature::gauss_legendre(192);
     let mut x = [0.0; 192];
     let mut w = [0.0; 192];
-    for i in 0..n.div_ceil(2) {
-        let mut z = (std::f64::consts::PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-        for _ in 0..32 {
-            let mut p0 = 1.0;
-            let mut p1 = z;
-            for k in 2..=n {
-                let p2 = ((2 * k - 1) as f64 * z * p1 - (k - 1) as f64 * p0) / k as f64;
-                p0 = p1;
-                p1 = p2;
-            }
-            let dp = n as f64 * (z * p1 - p0) / (z * z - 1.0);
-            z -= p1 / dp;
-        }
-        let mut p0 = 1.0;
-        let mut p1 = z;
-        for k in 2..=n {
-            let p2 = ((2 * k - 1) as f64 * z * p1 - (k - 1) as f64 * p0) / k as f64;
-            p0 = p1;
-            p1 = p2;
-        }
-        let dp = n as f64 * (z * p1 - p0) / (z * z - 1.0);
-        let ww = 2.0 / ((1.0 - z * z) * dp * dp);
-        x[i] = -z;
-        x[n - 1 - i] = z;
-        w[i] = ww;
-        w[n - 1 - i] = ww;
-    }
     let inv_sqrt_2pi = 1.0 / std::f64::consts::TAU.sqrt();
-    for i in 0..n {
-        let z = 8.0 * x[i];
-        x[i] = z;
-        w[i] *= 8.0 * (-0.5 * z * z).exp() * inv_sqrt_2pi;
+    for ((xo, wo), (&gx, &gw)) in x
+        .iter_mut()
+        .zip(&mut w)
+        .zip(gl.nodes().iter().zip(gl.weights()))
+    {
+        let z = 8.0 * gx;
+        *xo = z;
+        *wo = gw * 8.0 * (-0.5 * z * z).exp() * inv_sqrt_2pi;
     }
     (x, w)
 }
@@ -222,7 +155,7 @@ pub fn gaussian_lhp_expected_tranche_loss<T: Real>(
         return default_prob * (loss_unit - attachment).max_val(T::zero()).min_val(width);
     }
     let (nodes, weights) = normal_hermite_32();
-    let p_inv = inv_norm_cdf_ad(default_prob);
+    let p_inv = inv_norm_cdf(default_prob);
     let rho = correlation
         .max_val(T::zero())
         .min_val(T::from_f64(1.0 - 1e-14));
@@ -301,7 +234,7 @@ pub fn asb_recursive_expected_tranche_loss<T: Real>(
     } else {
         (&nodes32[..], &weights32[..])
     };
-    let q_invs: Vec<T> = default_probs.iter().map(|&q| inv_norm_cdf_ad(q)).collect();
+    let q_invs: Vec<T> = default_probs.iter().map(|&q| inv_norm_cdf(q)).collect();
     let rho = correlation
         .max_val(T::zero())
         .min_val(T::from_f64(1.0 - 1e-14));
@@ -504,7 +437,7 @@ fn kth_to_default_survival_pair<T: Real>(k: usize, default_probs: &[T], correlat
     if k > default_probs.len().saturating_add(1) {
         return (T::one(), T::one());
     }
-    let q_invs: Vec<T> = default_probs.iter().map(|&q| inv_norm_cdf_ad(q)).collect();
+    let q_invs: Vec<T> = default_probs.iter().map(|&q| inv_norm_cdf(q)).collect();
     let mut dist = vec![T::zero(); k.saturating_add(1)];
     kth_to_default_survival_pair_from_qinvs(k, &q_invs, default_probs, None, correlation, &mut dist)
 }
@@ -635,8 +568,8 @@ pub fn price_kth_to_default_basket<T: Real>(
         }
         for (j, c) in issuer_curves.iter().enumerate() {
             ps[j] = T::one() - c.survival_probability(t);
-            q_invs[j] = inv_norm_cdf_ad(ps[j]);
-            mid_q_invs[j] = inv_norm_cdf_ad((prev_ps[j] + ps[j]) * 0.5);
+            q_invs[j] = inv_norm_cdf(ps[j]);
+            mid_q_invs[j] = inv_norm_cdf((prev_ps[j] + ps[j]) * 0.5);
         }
         for (node_idx, &z) in nodes.iter().enumerate() {
             let row = &mut conditional_probs[node_idx * n_issuers..(node_idx + 1) * n_issuers];
@@ -2048,7 +1981,7 @@ pub fn evaluate_laurent_gregory_fft_recursion_synthetic_cdo_tranche<T: Real>(
             let q = (T::one() - (-lam * tau).exp())
                 .max_val(T::from_f64(1e-6))
                 .min_val(T::from_f64(1.0 - 1e-6));
-            tier_c[tier] = inv_norm_cdf_ad(q);
+            tier_c[tier] = inv_norm_cdf(q);
         }
 
         let mut unconditional_loss = T::zero();

@@ -2265,128 +2265,14 @@ fn cir_affine_coefficients(kappa: f64, theta: f64, sigma: f64, gamma: f64, t: f6
     (a, b)
 }
 
-fn lanczos_ln_gamma(value: f64) -> f64 {
-    const COEFFICIENTS: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    if value < 0.5 {
-        std::f64::consts::PI.ln()
-            - (std::f64::consts::PI * value).sin().ln()
-            - lanczos_ln_gamma(1.0 - value)
-    } else {
-        let shifted = value - 1.0;
-        let mut series = COEFFICIENTS[0];
-        for (index, coefficient) in COEFFICIENTS.iter().enumerate().skip(1) {
-            series += coefficient / (shifted + index as f64);
-        }
-        let g = 7.0;
-        let t = shifted + g + 0.5;
-        0.5 * (2.0 * std::f64::consts::PI).ln() + (shifted + 0.5) * t.ln() - t + series.ln()
-    }
-}
-
-fn regularized_lower_gamma_p(a: f64, z: f64) -> f64 {
-    if z <= 0.0 {
-        return 0.0;
-    }
-    if !a.is_finite() || a <= 0.0 || !z.is_finite() {
-        return f64::NAN;
-    }
-    let log_prefactor = -z + a * z.ln() - lanczos_ln_gamma(a);
-    let result = if z < a + 1.0 {
-        let mut series = 1.0 / a;
-        let mut term = series;
-        for index in 1..=512 {
-            term *= z / (a + index as f64);
-            series += term;
-            if term.abs() <= series.abs() * 1e-15 {
-                break;
-            }
-        }
-        (log_prefactor + series.ln()).exp()
-    } else {
-        const FPMIN: f64 = 1e-300;
-        let mut b = z + 1.0 - a;
-        let mut c = 1.0 / FPMIN;
-        let mut d = 1.0 / b;
-        let mut h = d;
-        for index in 1..=512 {
-            let index_f64 = index as f64;
-            let an = -index_f64 * (index_f64 - a);
-            b += 2.0;
-            d = an * d + b;
-            if d.abs() < FPMIN {
-                d = FPMIN;
-            }
-            c = b + an / c;
-            if c.abs() < FPMIN {
-                c = FPMIN;
-            }
-            d = 1.0 / d;
-            let delta = d * c;
-            h *= delta;
-            if (delta - 1.0).abs() < 3.0e-14 {
-                break;
-            }
-        }
-        1.0 - (log_prefactor + h.max(1e-300).ln()).exp()
-    };
-    if result.is_finite() {
-        result.clamp(0.0, 1.0)
-    } else {
-        result
-    }
-}
-
 fn noncentral_chi_square_cdf(x: f64, degrees_of_freedom: f64, noncentrality_lambda: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
     }
-    let half_lambda = 0.5 * noncentrality_lambda;
-    let half_x = 0.5 * x;
-    let mode_j = half_lambda.floor() as usize;
-    let mode_weight = if mode_j == 0 {
-        (-half_lambda).exp()
-    } else {
-        (-half_lambda + (mode_j as f64) * half_lambda.ln() - lanczos_ln_gamma(mode_j as f64 + 1.0))
-            .exp()
-    };
-    let mut cdf =
-        mode_weight * regularized_lower_gamma_p(0.5 * degrees_of_freedom + mode_j as f64, half_x);
-    if half_lambda > 0.0 {
-        let mut poisson_weight = mode_weight;
-        for j in (mode_j + 1)..=(mode_j + 512) {
-            poisson_weight *= half_lambda / (j as f64);
-            let contribution = poisson_weight
-                * regularized_lower_gamma_p(0.5 * degrees_of_freedom + j as f64, half_x);
-            cdf += contribution;
-            if contribution.abs() < 1e-15 {
-                break;
-            }
-        }
-        poisson_weight = mode_weight;
-        for j in (0..mode_j).rev() {
-            poisson_weight *= ((j + 1) as f64) / half_lambda;
-            let contribution = poisson_weight
-                * regularized_lower_gamma_p(0.5 * degrees_of_freedom + j as f64, half_x);
-            cdf += contribution;
-            if poisson_weight < 1e-15 {
-                break;
-            }
-        }
-    }
-    if cdf.is_finite() {
-        cdf.clamp(0.0, 1.0)
-    } else {
-        cdf
+    match ql_math::try_noncentral_chi_square_cdf_f64(x, degrees_of_freedom, noncentrality_lambda) {
+        Ok(cdf) if cdf.is_finite() => cdf.clamp(0.0, 1.0),
+        Ok(cdf) => cdf,
+        Err(_) => f64::NAN,
     }
 }
 

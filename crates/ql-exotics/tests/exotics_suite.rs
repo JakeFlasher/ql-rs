@@ -3092,200 +3092,184 @@ mod barrier_rebate_regressions {
         }
     }
     #[test]
-    fn shared_peak_di_c_adjacent_full_jets() {
-        check_shared_peak(
-            BarrierType::DownIn,
-            OptionType::Call,
-            [
+    fn shared_peak_adjacent_full_jets() {
+        let cases = [
+            (
+                BarrierType::DownIn,
+                OptionType::Call,
                 [
-                    99.66196576397985,
-                    -9.36232984610551e+107,
-                    -4.1514683575826764e+105,
-                    5.813687969145026e+108,
+                    [
+                        99.66196576397985,
+                        -9.36232984610551e+107,
+                        -4.1514683575826764e+105,
+                        5.813687969145026e+108,
+                    ],
+                    [
+                        99.71855046370976,
+                        -5.803732328487031e+120,
+                        -3.5565836676206722e+118,
+                        4.150512922722391e+121,
+                    ],
+                    [
+                        99.78914335259537,
+                        -2.9578450222943104e+133,
+                        -2.312996350418019e+131,
+                        2.0244401945369084e+134,
+                    ],
                 ],
+            ),
+            (
+                BarrierType::DownIn,
+                OptionType::Put,
                 [
-                    99.71855046370976,
-                    -5.803732328487031e+120,
-                    -3.5565836676206722e+118,
-                    4.150512922722391e+121,
+                    [
+                        172086326454302.03,
+                        1.7208632645430202e-136,
+                        -5.539740782376192e-140,
+                        7.511476705079366e-139,
+                    ],
+                    [
+                        3.315137986547922e-46,
+                        3.315137986547922e-196,
+                        -8.880576678289318e-200,
+                        1.198864891351471e-198,
+                    ],
+                    [3.2941265641186515e-198, 0.0, -0.0, 0.0],
                 ],
+            ),
+            (
+                BarrierType::DownOut,
+                OptionType::Call,
                 [
-                    99.78914335259537,
-                    -2.9578450222943104e+133,
-                    -2.312996350418019e+131,
-                    2.0244401945369084e+134,
+                    [
+                        0.33803423602015364,
+                        -5.95131145047077e-06,
+                        -6.243452379429981e-07,
+                        2.882781109384868e-07,
+                    ],
+                    [
+                        0.28144953629023467,
+                        -3.4487384699482405e-06,
+                        -3.618067288515483e-07,
+                        1.392031677210582e-07,
+                    ],
+                    [
+                        0.21085664740462057,
+                        -1.4569142963674492e-06,
+                        -1.528461895062631e-07,
+                        4.410169726268537e-08,
+                    ],
                 ],
-            ],
-        );
-    }
-    #[test]
-    fn shared_peak_di_p_adjacent_full_jets() {
-        check_shared_peak(
-            BarrierType::DownIn,
-            OptionType::Put,
-            [
+            ),
+            (
+                BarrierType::DownOut,
+                OptionType::Put,
                 [
-                    172086326454302.03,
-                    1.7208632645430202e-136,
-                    -5.539740782376192e-140,
-                    7.511476705079366e-139,
+                    [
+                        583683749829.4573,
+                        5.8368374982945726e-139,
+                        5.539740782376192e-140,
+                        -7.511476705079366e-139,
+                    ],
+                    [
+                        9.356775090624831e-49,
+                        9.35677509062483e-199,
+                        8.880576678289318e-200,
+                        -1.198864891351471e-198,
+                    ],
+                    [6.960561641282947e-201, 0.0, 0.0, -0.0],
                 ],
+            ),
+            (
+                BarrierType::UpIn,
+                OptionType::Call,
                 [
-                    3.315137986547922e-46,
-                    3.315137986547922e-196,
-                    -8.880576678289318e-200,
-                    1.198864891351471e-198,
+                    [
+                        99.69436343987769,
+                        -9.414573073561222e+107,
+                        -1.4657233140712132e+106,
+                        5.838991111178176e+108,
+                    ],
+                    [
+                        99.74550397599256,
+                        -5.826242987059354e+120,
+                        -8.083276684762445e+118,
+                        4.162864623483736e+121,
+                    ],
+                    [
+                        99.80931666853213,
+                        -2.964299320025116e+133,
+                        -3.610889671426381e+131,
+                        2.0274029441442657e+134,
+                    ],
                 ],
-                [3.2941265641186515e-198, 0.0, -0.0, 0.0],
-            ],
-        );
-    }
-    #[test]
-    fn shared_peak_do_c_adjacent_full_jets() {
-        check_shared_peak(
-            BarrierType::DownOut,
-            OptionType::Call,
-            [
+            ),
+            (
+                BarrierType::UpIn,
+                OptionType::Put,
                 [
-                    0.33803423602015364,
-                    -5.95131145047077e-06,
-                    -6.243452379429981e-07,
-                    2.882781109384868e-07,
+                    [
+                        210396104752259.25,
+                        2.1039610475225925e-136,
+                        6.767444430938821e-140,
+                        -7.786283647230656e-139,
+                    ],
+                    [
+                        4.052930511241022e-46,
+                        4.052930511241022e-196,
+                        1.0849549428303549e-199,
+                        -1.2562719046231577e-198,
+                    ],
+                    [4.026968614599068e-198, 0.0, 0.0, -0.0],
                 ],
+            ),
+            (
+                BarrierType::UpOut,
+                OptionType::Call,
                 [
-                    0.28144953629023467,
-                    -3.4487384699482405e-06,
-                    -3.618067288515483e-07,
-                    1.392031677210582e-07,
+                    [
+                        0.3056365601223119,
+                        -1.0537201289678466e+107,
+                        1.0012021069571344e+106,
+                        6.624035546642074e+107,
+                    ],
+                    [
+                        0.25449602400743454,
+                        -4.462673624551397e+119,
+                        4.238026805441019e+118,
+                        3.219480308127158e+120,
+                    ],
+                    [
+                        0.190683331467866,
+                        -1.257814189432793e+132,
+                        1.1940995488893908e+131,
+                        8.666985954150563e+132,
+                    ],
                 ],
+            ),
+            (
+                BarrierType::UpOut,
+                OptionType::Put,
                 [
-                    0.21085664740462057,
-                    -1.4569142963674492e-06,
-                    -1.528461895062631e-07,
-                    4.410169726268537e-08,
+                    [
+                        645018830562.0121,
+                        6.450188305620121e-139,
+                        -6.767444430938821e-140,
+                        7.786283647230656e-139,
+                    ],
+                    [
+                        1.0340864094862028e-48,
+                        1.0340864094862028e-198,
+                        -1.0849549428303549e-199,
+                        1.2562719046231577e-198,
+                    ],
+                    [7.693427996290282e-201, 0.0, -0.0, 0.0],
                 ],
-            ],
-        );
-    }
-    #[test]
-    fn shared_peak_do_p_adjacent_full_jets() {
-        check_shared_peak(
-            BarrierType::DownOut,
-            OptionType::Put,
-            [
-                [
-                    583683749829.4573,
-                    5.8368374982945726e-139,
-                    5.539740782376192e-140,
-                    -7.511476705079366e-139,
-                ],
-                [
-                    9.356775090624831e-49,
-                    9.35677509062483e-199,
-                    8.880576678289318e-200,
-                    -1.198864891351471e-198,
-                ],
-                [6.960561641282947e-201, 0.0, 0.0, -0.0],
-            ],
-        );
-    }
-    #[test]
-    fn shared_peak_ui_c_adjacent_full_jets() {
-        check_shared_peak(
-            BarrierType::UpIn,
-            OptionType::Call,
-            [
-                [
-                    99.69436343987769,
-                    -9.414573073561222e+107,
-                    -1.4657233140712132e+106,
-                    5.838991111178176e+108,
-                ],
-                [
-                    99.74550397599256,
-                    -5.826242987059354e+120,
-                    -8.083276684762445e+118,
-                    4.162864623483736e+121,
-                ],
-                [
-                    99.80931666853213,
-                    -2.964299320025116e+133,
-                    -3.610889671426381e+131,
-                    2.0274029441442657e+134,
-                ],
-            ],
-        );
-    }
-    #[test]
-    fn shared_peak_ui_p_adjacent_full_jets() {
-        check_shared_peak(
-            BarrierType::UpIn,
-            OptionType::Put,
-            [
-                [
-                    210396104752259.25,
-                    2.1039610475225925e-136,
-                    6.767444430938821e-140,
-                    -7.786283647230656e-139,
-                ],
-                [
-                    4.052930511241022e-46,
-                    4.052930511241022e-196,
-                    1.0849549428303549e-199,
-                    -1.2562719046231577e-198,
-                ],
-                [4.026968614599068e-198, 0.0, 0.0, -0.0],
-            ],
-        );
-    }
-    #[test]
-    fn shared_peak_uo_c_adjacent_full_jets() {
-        check_shared_peak(
-            BarrierType::UpOut,
-            OptionType::Call,
-            [
-                [
-                    0.3056365601223119,
-                    -1.0537201289678466e+107,
-                    1.0012021069571344e+106,
-                    6.624035546642074e+107,
-                ],
-                [
-                    0.25449602400743454,
-                    -4.462673624551397e+119,
-                    4.238026805441019e+118,
-                    3.219480308127158e+120,
-                ],
-                [
-                    0.190683331467866,
-                    -1.257814189432793e+132,
-                    1.1940995488893908e+131,
-                    8.666985954150563e+132,
-                ],
-            ],
-        );
-    }
-    #[test]
-    fn shared_peak_uo_p_adjacent_full_jets() {
-        check_shared_peak(
-            BarrierType::UpOut,
-            OptionType::Put,
-            [
-                [
-                    645018830562.0121,
-                    6.450188305620121e-139,
-                    -6.767444430938821e-140,
-                    7.786283647230656e-139,
-                ],
-                [
-                    1.0340864094862028e-48,
-                    1.0340864094862028e-198,
-                    -1.0849549428303549e-199,
-                    1.2562719046231577e-198,
-                ],
-                [7.693427996290282e-201, 0.0, -0.0, 0.0],
-            ],
-        );
+            ),
+        ];
+        for (barrier_type, option_type, expected) in cases {
+            check_shared_peak(barrier_type, option_type, expected);
+        }
     }
 
     fn check_homogeneous_scale(spot: f64, strike: f64) {
@@ -4520,4 +4504,83 @@ fn curran_single_fixing_negative_rate_has_one_discount_factor() {
     assert!((r.curran_full_conditioned_price.val - expected.val).abs() < 2e-12);
     assert!((r.curran_full_conditioned_price.d1[0] - expected.d1[0]).abs() < 1e-13);
     assert!((r.curran_full_conditioned_price.d2[0][0] - expected.d2[0][0]).abs() < 1e-13);
+}
+
+#[test]
+fn timer_option_analytic_extreme_jets() {
+    use ql_ad::{Dual, Dual2, Real};
+    use ql_exotics::{
+        TimerOptionSpec, price_timer_option_analytic, try_price_timer_option_analytic,
+    };
+    use ql_models::HestonParams;
+
+    fn timer_inputs<T: Real>(
+        [kappa, theta, v0, sigma_v, rho, variance_budget, rate]: [T; 7],
+    ) -> (TimerOptionSpec<T>, HestonParams<T>) {
+        (
+            TimerOptionSpec {
+                spot: T::from_f64(100.0),
+                strike: T::from_f64(100.0),
+                rate,
+                div_yield: T::from_f64(0.01),
+                variance_budget,
+                is_call: true,
+            },
+            HestonParams {
+                kappa,
+                theta,
+                v0,
+                sigma_v,
+                rho,
+            },
+        )
+    }
+
+    for (d1, d2) in [(1e150, 0.0), (1.0, 1e300)] {
+        type D = Dual2<7>;
+        let values = [1e150, 0.04, 0.06, 0.3, -0.5, 0.05, 0.03];
+        let mut inputs: [D; 7] = std::array::from_fn(|i| {
+            let mut x = D::from_value(values[i]);
+            x.d1[i] = d1;
+            x
+        });
+        inputs[0].d2[0][0] = d2;
+        let (spec, heston) = timer_inputs(inputs);
+        let got = price_timer_option_analytic(&spec, &heston);
+        for output in [got.npv, got.effective_expiry, got.variance_budget] {
+            assert!(output.all_lanes_finite(), "d1={d1}, d2={d2}: {output:?}");
+        }
+    }
+
+    let values = [1e150, 0.06, 0.04, 0.1, -0.5, 0.04, 0.03];
+    let (spec, mut heston) = timer_inputs(values.map(Dual2::<1>::from_value));
+    heston.theta.d2[0][0] = 1e300;
+    let curvature = try_price_timer_option_analytic(&spec, &heston).unwrap();
+    let expected = -9.653101702339725e300;
+    assert!((curvature.npv.d2[0][0] / expected - 1.0).abs() < 1e-13);
+    let (spec, mut heston) = timer_inputs(values.map(Dual::<1>::from_value));
+    heston.theta.d[0] = 1e300;
+    let first = try_price_timer_option_analytic(&spec, &heston).unwrap();
+    assert!((first.npv.d[0] / expected - 1.0).abs() < 1e-13);
+
+    let (spec, mut heston) = timer_inputs(values.map(Dual2::<1>::from_value));
+    heston.kappa = Dual2::from_value(1e-4);
+    heston.sigma_v.d1[0] = 1e150;
+    let curvature = try_price_timer_option_analytic(&spec, &heston).unwrap();
+    assert!((curvature.npv.d2[0][0] / 9.872854210916822e307 - 1.0).abs() < 1e-13);
+
+    for kappa in [0.0, 1e-300, 1e-12, 1e-4] {
+        let values = [kappa, 0.06, 0.04, 0.0, -0.5, 0.04, 0.03];
+        let inputs = std::array::from_fn(|i| {
+            let mut x = Dual2::<7>::from_value(values[i]);
+            x.d1[i] = 1e150;
+            x
+        });
+        let (spec, heston) = timer_inputs(inputs);
+        let got = price_timer_option_analytic(&spec, &heston);
+        for output in [got.npv, got.effective_expiry, got.variance_budget] {
+            assert!(output.all_lanes_finite(), "kappa={kappa}: {output:?}");
+        }
+        assert!(try_price_timer_option_analytic(&spec, &heston).is_ok());
+    }
 }

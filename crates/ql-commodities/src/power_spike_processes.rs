@@ -5,43 +5,13 @@
 //! - [`GemanRoncoroniParams`]: Geman–Roncoroni (2006) threshold jump-sign reversion electricity spot model (`GemanRoncoroniProcess`).
 
 use crate::CommodityError;
+use ql_math::ou_moments::{decay_moment2, decay_ratio, log_ratio};
 use ql_math::quadrature::gauss_legendre;
 
 /// Smooth evaluation of `(1 - exp(-x)) / x` for all finite `x`, avoiding `0/0` near zero.
 #[inline]
 pub(crate) fn decay_ratio_f64(x: f64) -> f64 {
-    if x.abs() <= 1e-4 {
-        let x2 = x * x;
-        let x3 = x2 * x;
-        let x4 = x2 * x2;
-        1.0 - 0.5 * x + x2 / 6.0 - x3 / 24.0 + x4 / 120.0
-    } else {
-        -(-x).exp_m1() / x
-    }
-}
-
-/// Smooth evaluation of `(1 - decay_ratio_f64(x)) / x = (x - 1 + exp(-x)) / x^2`.
-#[inline]
-fn decay_second_f64(x: f64) -> f64 {
-    if x.abs() <= 1e-3 {
-        let x2 = x * x;
-        let x3 = x2 * x;
-        0.5 - x / 6.0 + x2 / 24.0 - x3 / 120.0 + (x2 * x2) / 720.0
-    } else {
-        (1.0 - decay_ratio_f64(x)) / x
-    }
-}
-
-/// Smooth evaluation of `ln(1 + z) / z` for `z > -1`.
-#[inline]
-fn log1p_over_z(z: f64) -> f64 {
-    if z.abs() <= 1e-4 {
-        let z2 = z * z;
-        let z3 = z2 * z;
-        1.0 - 0.5 * z + z2 / 3.0 - 0.25 * z3 + 0.2 * z2 * z2
-    } else {
-        z.ln_1p() / z
-    }
+    decay_ratio(x)
 }
 
 /// Deterministic SplitMix64 uniform generator in `(0, 1)` (strictly open interval).
@@ -238,7 +208,7 @@ impl ExtendedOuParams {
             ExtendedOuDiscretization::Trapezoidal => {
                 let bu = self.level_at(t0);
                 let bt = self.level_at(t0 + dt);
-                bu * k * decay_ratio_f64(k) + (bt - bu) * k * decay_second_f64(k)
+                bu * k * decay_ratio_f64(k) + (bt - bu) * k * decay_moment2(k)
             }
             ExtendedOuDiscretization::GaussLobatto => {
                 let rule = gauss_legendre(16);
@@ -396,7 +366,7 @@ impl ExtOuWithJumpsParams {
         let bt = self.beta * t;
         let d = decay_ratio_f64(bt);
         let z = bt * q * d;
-        Ok(self.jump_intensity * t * q * d * log1p_over_z(z))
+        Ok(self.jump_intensity * t * q * d * log_ratio(z))
     }
 
     /// Exact spike Laplace factor `((eta - exp(-beta * T)) / (eta - 1))^(lambda / beta)`.

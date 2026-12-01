@@ -7,11 +7,11 @@
 //! - `price_fd_black_scholes_shout` (`FdBlackScholesShoutEngine`).
 
 use crate::fokker_planck_and_slv::{
-    CevRnd, RiskNeutralDensity, SquareRootCirRnd, TrBdf2Stepper, TridiagOp1D, gamma_p,
-    interp_quadratic_2d, nc_chi2_cdf,
+    AdiStep2D, AdiWorkspace2D, CevRnd, RiskNeutralDensity, SquareRootCirRnd, TrBdf2Stepper,
+    TridiagOp1D, gamma_p, interp_quadratic_2d, nc_chi2_cdf,
 };
 use crate::{AdiScheme, PdeError, SinhGrid1D};
-use ql_math::{bivariate_normal_cdf, inv_norm_cdf_f64};
+use ql_math::{bivariate_normal_cdf, inv_norm_cdf_f64, probabilist_gauss_hermite};
 use ql_models::BatesParams;
 use ql_vol::{black_scholes_price, black76_price};
 
@@ -120,7 +120,7 @@ fn is_exercise_active(exercise: &FdExerciseStyle, t_phys: f64, expiry: f64) -> b
     }
 }
 
-fn lagrange_1d_jet(nodes: &[f64], values: &[f64], x: f64) -> (f64, f64, f64) {
+pub(crate) fn lagrange_1d_jet(nodes: &[f64], values: &[f64], x: f64) -> (f64, f64, f64) {
     let n = nodes.len();
     let j = nodes.partition_point(|&nd| nd < x).clamp(1, n - 2);
     let ids = [j - 1, j, j + 1];
@@ -843,16 +843,7 @@ pub fn price_fd_cir_vanilla(spec: &FdCirVanillaSpec) -> Result<FdValuation, PdeE
     };
 
     let n2 = nx * nr;
-    let mut a0 = vec![0.0; n2];
-    let mut a1 = vec![0.0; n2];
-    let mut a2 = vec![0.0; n2];
-    let mut a0_y2 = vec![0.0; n2];
-    let mut a1_y2 = vec![0.0; n2];
-    let mut a2_y2 = vec![0.0; n2];
-    let mut y0 = vec![0.0; n2];
-    let mut tmp = vec![0.0; n2];
-    let mut y1 = vec![0.0; n2];
-    let mut y2 = vec![0.0; n2];
+    let mut adi = AdiWorkspace2D::new(n2);
     let mut prev_u = u.clone();
     let mut last_dt = 1.0;
 
@@ -862,66 +853,19 @@ pub fn price_fd_cir_vanilla(spec: &FdCirVanillaSpec) -> Result<FdValuation, PdeE
         let h = t_from - t_to;
         last_dt = h;
         prev_u.copy_from_slice(&u);
-        let th = if is_damp { 1.0 } else { hv_theta };
-        let step_scheme = if is_damp {
-            AdiScheme::Douglas
-        } else {
-            spec.scheme
-        };
-
-        apply_cir(&u, &mut a0, &mut a1, &mut a2);
-        for k in 0..n2 {
-            y0[k] = u[k] + h * (a0[k] + a1[k] + a2[k]);
-            tmp[k] = y0[k] - th * h * a1[k];
-        }
-        sweep_x(&tmp, &mut y1, th * h);
-        for k in 0..n2 {
-            tmp[k] = y1[k] - th * h * a2[k];
-        }
-        sweep_r(&tmp, &mut y2, th * h);
-
-        match step_scheme {
-            AdiScheme::Douglas => u.copy_from_slice(&y2),
-            _ => {
-                apply_cir(&y2, &mut a0_y2, &mut a1_y2, &mut a2_y2);
-                match step_scheme {
-                    AdiScheme::CraigSneyd => {
-                        for k in 0..n2 {
-                            tmp[k] = y0[k] + 0.5 * h * (a0_y2[k] - a0[k]) - th * h * a1[k];
-                        }
-                    }
-                    AdiScheme::ModifiedCraigSneyd => {
-                        for k in 0..n2 {
-                            let dl = (a0_y2[k] - a0[k]) + (a1_y2[k] - a1[k]) + (a2_y2[k] - a2[k]);
-                            tmp[k] = y0[k] + th * h * (a0_y2[k] - a0[k]) + (0.5 - th) * h * dl
-                                - th * h * a1[k];
-                        }
-                    }
-                    AdiScheme::HundsdorferVerwer => {
-                        for k in 0..n2 {
-                            let dl = (a0_y2[k] - a0[k]) + (a1_y2[k] - a1[k]) + (a2_y2[k] - a2[k]);
-                            tmp[k] = y0[k] + 0.5 * h * dl - th * h * a1_y2[k];
-                        }
-                    }
-                    AdiScheme::Douglas => unreachable!(),
-                }
-                sweep_x(&tmp, &mut y1, th * h);
-                match step_scheme {
-                    AdiScheme::HundsdorferVerwer => {
-                        for k in 0..n2 {
-                            tmp[k] = y1[k] - th * h * a2_y2[k];
-                        }
-                    }
-                    AdiScheme::CraigSneyd | AdiScheme::ModifiedCraigSneyd => {
-                        for k in 0..n2 {
-                            tmp[k] = y1[k] - th * h * a2[k];
-                        }
-                    }
-                    AdiScheme::Douglas => unreachable!(),
-                }
-                sweep_r(&tmp, &mut u, th * h);
-            }
-        }
+        adi.step_in_place(
+            &mut u,
+            AdiStep2D {
+                h,
+                scheme: spec.scheme,
+                is_damp,
+                hv_theta,
+            },
+            &mut (),
+            |_, _, state, a0, a1, a2| apply_cir(state, a0, a1, a2),
+            |_, rhs, out, s| sweep_x(rhs, out, s),
+            |_, rhs, out, s| sweep_r(rhs, out, s),
+        );
 
         if is_exercise_active(&spec.exercise, t_to, spec.expiry) {
             for i in 0..nx {
@@ -1257,16 +1201,7 @@ pub fn price_fd_sabr_vanilla(spec: &FdSabrVanillaSpec) -> Result<FdValuation, Pd
     };
 
     let n2 = nf * na;
-    let mut a0 = vec![0.0; n2];
-    let mut a1 = vec![0.0; n2];
-    let mut a2 = vec![0.0; n2];
-    let mut a0_y2 = vec![0.0; n2];
-    let mut a1_y2 = vec![0.0; n2];
-    let mut a2_y2 = vec![0.0; n2];
-    let mut y0_buf = vec![0.0; n2];
-    let mut tmp = vec![0.0; n2];
-    let mut y1 = vec![0.0; n2];
-    let mut y2 = vec![0.0; n2];
+    let mut adi = AdiWorkspace2D::new(n2);
     let mut prev_u = u.clone();
     let mut last_dt = 1.0;
 
@@ -1292,66 +1227,19 @@ pub fn price_fd_sabr_vanilla(spec: &FdSabrVanillaSpec) -> Result<FdValuation, Pd
         };
         let bc = (bc_low, bc_high);
 
-        let th = if is_damp { 1.0 } else { hv_theta };
-        let step_scheme = if is_damp {
-            AdiScheme::Douglas
-        } else {
-            spec.scheme
-        };
-
-        apply_sabr(&u, &mut a0, &mut a1, &mut a2);
-        for k in 0..n2 {
-            y0_buf[k] = u[k] + h * (a0[k] + a1[k] + a2[k]);
-            tmp[k] = y0_buf[k] - th * h * a1[k];
-        }
-        sweep_f(&tmp, &mut y1, th * h, bc);
-        for k in 0..n2 {
-            tmp[k] = y1[k] - th * h * a2[k];
-        }
-        sweep_y(&tmp, &mut y2, th * h, bc);
-
-        match step_scheme {
-            AdiScheme::Douglas => u.copy_from_slice(&y2),
-            _ => {
-                apply_sabr(&y2, &mut a0_y2, &mut a1_y2, &mut a2_y2);
-                match step_scheme {
-                    AdiScheme::CraigSneyd => {
-                        for k in 0..n2 {
-                            tmp[k] = y0_buf[k] + 0.5 * h * (a0_y2[k] - a0[k]) - th * h * a1[k];
-                        }
-                    }
-                    AdiScheme::ModifiedCraigSneyd => {
-                        for k in 0..n2 {
-                            let dl = (a0_y2[k] - a0[k]) + (a1_y2[k] - a1[k]) + (a2_y2[k] - a2[k]);
-                            tmp[k] = y0_buf[k] + th * h * (a0_y2[k] - a0[k]) + (0.5 - th) * h * dl
-                                - th * h * a1[k];
-                        }
-                    }
-                    AdiScheme::HundsdorferVerwer => {
-                        for k in 0..n2 {
-                            let dl = (a0_y2[k] - a0[k]) + (a1_y2[k] - a1[k]) + (a2_y2[k] - a2[k]);
-                            tmp[k] = y0_buf[k] + 0.5 * h * dl - th * h * a1_y2[k];
-                        }
-                    }
-                    AdiScheme::Douglas => unreachable!(),
-                }
-                sweep_f(&tmp, &mut y1, th * h, bc);
-                match step_scheme {
-                    AdiScheme::HundsdorferVerwer => {
-                        for k in 0..n2 {
-                            tmp[k] = y1[k] - th * h * a2_y2[k];
-                        }
-                    }
-                    AdiScheme::CraigSneyd | AdiScheme::ModifiedCraigSneyd => {
-                        for k in 0..n2 {
-                            tmp[k] = y1[k] - th * h * a2[k];
-                        }
-                    }
-                    AdiScheme::Douglas => unreachable!(),
-                }
-                sweep_y(&tmp, &mut u, th * h, bc);
-            }
-        }
+        adi.step_in_place(
+            &mut u,
+            AdiStep2D {
+                h,
+                scheme: spec.scheme,
+                is_damp,
+                hv_theta,
+            },
+            &mut (),
+            |_, _, state, a0, a1, a2| apply_sabr(state, a0, a1, a2),
+            |_, rhs, out, s| sweep_f(rhs, out, s, bc),
+            |_, rhs, out, s| sweep_y(rhs, out, s, bc),
+        );
 
         if is_exercise_active(&spec.exercise, t_to, spec.expiry) {
             for i in 0..nf {
@@ -1376,81 +1264,6 @@ pub fn price_fd_sabr_vanilla(spec: &FdSabrVanillaSpec) -> Result<FdValuation, Pd
 // -----------------------------------------------------------------------------
 // 4. Bates 2D PIDE Engine (`FdBatesVanillaEngine` — Heston ADI + Merton Jump Integral)
 // -----------------------------------------------------------------------------
-
-/// Normalized Gauss–Hermite quadrature rule $(z_k, \omega_k)$ for $\frac{1}{\sqrt{\pi}} \int_{-\infty}^\infty e^{-z^2} f(z) dz$
-/// ($\sum_k \omega_k = 1$, computed via orthonormal Hermite polynomials + Newton polishing).
-fn gauss_hermite_normalized(n: usize) -> (Vec<f64>, Vec<f64>) {
-    let n = n.max(2);
-    // Golub-Welsch symmetric tridiagonal Jacobi eigenvalues/eigenvectors:
-    // Off-diagonal b_k = sqrt(k / 2) for k = 1..n-1, diagonal = 0.
-    let mut d = vec![0.0_f64; n];
-    let mut e = (1..n).map(|k| (0.5 * k as f64).sqrt()).collect::<Vec<_>>();
-    e.push(0.0);
-    let mut z0 = vec![0.0_f64; n];
-    z0[0] = 1.0;
-
-    // Implicit QL algorithm on symmetric tridiagonal matrix (accumulating only row 0 of Q).
-    for l in 0..n {
-        let mut iter = 0;
-        loop {
-            let mut m = l;
-            while m + 1 < n {
-                let dd = d[m].abs() + d[m + 1].abs();
-                if e[m].abs() <= f64::EPSILON * dd.max(1e-30) {
-                    break;
-                }
-                m += 1;
-            }
-            if m == l {
-                break;
-            }
-            iter += 1;
-            if iter > 60 {
-                break;
-            }
-            let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
-            let mut r = g.hypot(1.0);
-            g = d[m] - d[l] + e[l] / (g + r.copysign(g));
-            let mut s = 1.0;
-            let mut c = 1.0;
-            let mut p = 0.0;
-            for i in (l..m).rev() {
-                let f = s * e[i];
-                let b = c * e[i];
-                r = f.hypot(g);
-                e[i + 1] = r;
-                if r == 0.0 {
-                    d[i + 1] -= p;
-                    e[m] = 0.0;
-                    break;
-                }
-                s = f / r;
-                c = g / r;
-                g = d[i + 1] - p;
-                r = (d[i] - g) * s + 2.0 * c * b;
-                p = s * r;
-                d[i + 1] = g + p;
-                g = c * r - b;
-                let z_i = z0[i];
-                let z_ip1 = z0[i + 1];
-                z0[i + 1] = s * z_i + c * z_ip1;
-                z0[i] = c * z_i - s * z_ip1;
-            }
-            if r == 0.0 && e[m] == 0.0 {
-                continue;
-            }
-            d[l] -= p;
-            e[l] = g;
-            e[m] = 0.0;
-        }
-    }
-
-    let mut pairs: Vec<(f64, f64)> = d.into_iter().zip(z0.into_iter().map(|v| v * v)).collect();
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let nodes = pairs.iter().map(|p| p.0).collect();
-    let weights = pairs.iter().map(|p| p.1).collect();
-    (nodes, weights)
-}
 
 /// Specification for 2D Bates PIDE vanilla option pricing (`FdBatesVanillaEngine`).
 #[derive(Clone, Debug, PartialEq)]
@@ -1622,7 +1435,8 @@ pub fn price_fd_bates_vanilla(spec: &FdBatesVanillaSpec) -> Result<FdValuation, 
         }
     }
 
-    let (gh_z, gh_w) = gauss_hermite_normalized(spec.gh_order.max(8));
+    let gh = probabilist_gauss_hermite(spec.gh_order.max(8))
+        .expect("probabilist Gauss-Hermite quadrature order >= 8 is valid");
     // Precompute shifted log-spot locations and interpolation brackets for every (i, k_gh)!
     struct JumpSample {
         shifted_x: f64,
@@ -1631,12 +1445,10 @@ pub fn price_fd_bates_vanilla(spec: &FdBatesVanillaSpec) -> Result<FdValuation, 
         in_grid: i8, // -1 below, 0 inside, +1 above
         quad_w: f64,
     }
-    let mut jump_table = Vec::with_capacity(nx * gh_z.len());
+    let mut jump_table = Vec::with_capacity(nx * gh.nodes().len());
     for i in 0..nx {
-        for (&zk, &wk) in gh_z.iter().zip(gh_w.iter()) {
-            let sx = xg.nodes[i]
-                + spec.params.mu_j
-                + std::f64::consts::SQRT_2 * spec.params.sigma_j * zk;
+        for (&zk, &wk) in gh.nodes().iter().zip(gh.weights().iter()) {
+            let sx = xg.nodes[i] + spec.params.mu_j + spec.params.sigma_j * zk;
             if sx <= xg.nodes[0] {
                 jump_table.push(JumpSample {
                     shifted_x: sx,
@@ -1670,7 +1482,7 @@ pub fn price_fd_bates_vanilla(spec: &FdBatesVanillaSpec) -> Result<FdValuation, 
             }
         }
     }
-    let gh_len = gh_z.len();
+    let gh_len = gh.nodes().len();
     let american = matches!(spec.exercise, FdExerciseStyle::American);
 
     let eval_jump_integral = |state: &[f64], tau: f64, j_out: &mut [f64]| {
@@ -2548,16 +2360,7 @@ pub fn price_fd_2d_black_scholes(spec: &Fd2dBlackScholesSpec) -> Result<FdValuat
     };
     let steps = build_aligned_time_steps(spec.expiry, spec.nt, mandatory, spec.rannacher_steps);
     let n2 = nx1 * nx2;
-    let mut a0 = vec![0.0; n2];
-    let mut a1 = vec![0.0; n2];
-    let mut a2 = vec![0.0; n2];
-    let mut a0_y2 = vec![0.0; n2];
-    let mut a1_y2 = vec![0.0; n2];
-    let mut a2_y2 = vec![0.0; n2];
-    let mut y0 = vec![0.0; n2];
-    let mut tmp = vec![0.0; n2];
-    let mut y1 = vec![0.0; n2];
-    let mut y2 = vec![0.0; n2];
+    let mut adi = AdiWorkspace2D::new(n2);
     let mut prev_u = u.clone();
     let mut last_dt = 1.0;
 
@@ -2567,66 +2370,19 @@ pub fn price_fd_2d_black_scholes(spec: &Fd2dBlackScholesSpec) -> Result<FdValuat
         let h = t_from - t_to;
         last_dt = h;
         prev_u.copy_from_slice(&u);
-        let th = if is_damp { 1.0 } else { hv_theta };
-        let step_scheme = if is_damp {
-            AdiScheme::Douglas
-        } else {
-            spec.scheme
-        };
-
-        apply_2dbs(&u, &mut a0, &mut a1, &mut a2);
-        for k in 0..n2 {
-            y0[k] = u[k] + h * (a0[k] + a1[k] + a2[k]);
-            tmp[k] = y0[k] - th * h * a1[k];
-        }
-        sweep_1(&tmp, &mut y1, th * h);
-        for k in 0..n2 {
-            tmp[k] = y1[k] - th * h * a2[k];
-        }
-        sweep_2(&tmp, &mut y2, th * h);
-
-        match step_scheme {
-            AdiScheme::Douglas => u.copy_from_slice(&y2),
-            _ => {
-                apply_2dbs(&y2, &mut a0_y2, &mut a1_y2, &mut a2_y2);
-                match step_scheme {
-                    AdiScheme::CraigSneyd => {
-                        for k in 0..n2 {
-                            tmp[k] = y0[k] + 0.5 * h * (a0_y2[k] - a0[k]) - th * h * a1[k];
-                        }
-                    }
-                    AdiScheme::ModifiedCraigSneyd => {
-                        for k in 0..n2 {
-                            let dl = (a0_y2[k] - a0[k]) + (a1_y2[k] - a1[k]) + (a2_y2[k] - a2[k]);
-                            tmp[k] = y0[k] + th * h * (a0_y2[k] - a0[k]) + (0.5 - th) * h * dl
-                                - th * h * a1[k];
-                        }
-                    }
-                    AdiScheme::HundsdorferVerwer => {
-                        for k in 0..n2 {
-                            let dl = (a0_y2[k] - a0[k]) + (a1_y2[k] - a1[k]) + (a2_y2[k] - a2[k]);
-                            tmp[k] = y0[k] + 0.5 * h * dl - th * h * a1_y2[k];
-                        }
-                    }
-                    AdiScheme::Douglas => unreachable!(),
-                }
-                sweep_1(&tmp, &mut y1, th * h);
-                match step_scheme {
-                    AdiScheme::HundsdorferVerwer => {
-                        for k in 0..n2 {
-                            tmp[k] = y1[k] - th * h * a2_y2[k];
-                        }
-                    }
-                    AdiScheme::CraigSneyd | AdiScheme::ModifiedCraigSneyd => {
-                        for k in 0..n2 {
-                            tmp[k] = y1[k] - th * h * a2[k];
-                        }
-                    }
-                    AdiScheme::Douglas => unreachable!(),
-                }
-                sweep_2(&tmp, &mut u, th * h);
-            }
-        }
+        adi.step_in_place(
+            &mut u,
+            AdiStep2D {
+                h,
+                scheme: spec.scheme,
+                is_damp,
+                hv_theta,
+            },
+            &mut (),
+            |_, _, state, a0, a1, a2| apply_2dbs(state, a0, a1, a2),
+            |_, rhs, out, s| sweep_1(rhs, out, s),
+            |_, rhs, out, s| sweep_2(rhs, out, s),
+        );
 
         if is_exercise_active(&spec.exercise, t_to, spec.expiry) {
             for k in 0..n2 {

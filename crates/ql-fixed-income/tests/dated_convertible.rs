@@ -452,3 +452,41 @@ fn dated_american_convergence_to_credit_free_controls_and_event_domains() {
     let pre = DatedConvertible::new(b, 1., exercise, vec![call(7, 60, 101.)], vec![]).unwrap();
     assert!(pre.price(dates(0, 10), &mk, 80).is_err());
 }
+#[test]
+fn reachable_cash_put_replaces_equity_and_shares_reprice_the_forward() {
+    let eq = eq(0.03, 0.0, 0.06324555320336758); // var = 0.004 over 1Y
+    let spread = curve(0.08);
+    let tr_put = DatedConvertible::new(
+        bond(100., 100., 0., 0),
+        1.,
+        ConvertibleExercise::Bermudan(vec![d(365), d(730)]),
+        vec![],
+        vec![ConvertiblePut {
+            date: d(365),
+            price: Dirty(125.),
+        }],
+    )
+    .unwrap();
+    let put_val = tr_put
+        .price(dates(0, 0), &market(&eq, &spread, 80., &[]), 2)
+        .unwrap();
+    assert_eq!(put_val.equity_pv, 0.);
+    near(put_val.cash_pv, 111.97926691206602, 1e-12);
+
+    // Deep-ITM 1-step Bermudan roll verifies the discrete transition preserves E[M] = 1
+    // and discounts pure equity at the risk-free curve independent of issuer spread.
+    let eq_fwd = self::eq(0.03, 0.015, 0.25);
+    let tr_shares = DatedConvertible::new(
+        bond(100., 100., 0., 0),
+        1.,
+        ConvertibleExercise::Bermudan(vec![d(365), d(730)]),
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let fwd_val = tr_shares
+        .price(dates(0, 0), &market(&eq_fwd, &spread, 1e5, &[]), 2)
+        .unwrap();
+    near(fwd_val.cash_pv, 0., 1e-12);
+    near(fwd_val.equity_pv, 1e5 * (-0.015_f64).exp(), 1e-9);
+}

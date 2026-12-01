@@ -259,7 +259,7 @@ pub struct DiffPolynomialRegressor {
     pub exponents: Vec<Vec<usize>>,
     pub coefficients: Vec<f64>,
 }
-fn enumerate(d: usize, degree: usize) -> Vec<Vec<usize>> {
+pub(crate) fn enumerate_total_degree(d: usize, degree: usize) -> Vec<Vec<usize>> {
     fn rec(i: usize, d: usize, left: usize, a: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
         if i == d {
             out.push(a.clone());
@@ -272,7 +272,7 @@ fn enumerate(d: usize, degree: usize) -> Vec<Vec<usize>> {
         }
     }
     let mut out = Vec::new();
-    rec(0, d, degree, &mut Vec::new(), &mut out);
+    rec(0, d, degree, &mut Vec::with_capacity(d), &mut out);
     out
 }
 impl DiffPolynomialRegressor {
@@ -354,7 +354,7 @@ impl DiffPolynomialRegressor {
                     .max(1e-12)
             })
             .collect::<Vec<_>>();
-        let exponents = enumerate(d, degree);
+        let exponents = enumerate_total_degree(d, degree);
         let k = exponents.len();
         let tmp = Self {
             mean: mean.clone(),

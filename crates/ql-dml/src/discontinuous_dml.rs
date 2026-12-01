@@ -710,6 +710,33 @@ pub fn apply_loo_control_variate_2nd_order(
 // Closed-Form Terminal Transition Scores (1D & Multi-Asset BS and Bachelier)
 // ============================================================================
 
+fn scaled_covariance_inverse_from_factor(
+    l_corr: &[Vec<f64>],
+    vols: &[f64],
+    maturity: f64,
+) -> Vec<Vec<f64>> {
+    let d = vols.len();
+    let corr_inv = cholesky_invert(l_corr);
+    let mut omega_inv = vec![vec![0.0; d]; d];
+    for j in 0..d {
+        for l in 0..d {
+            omega_inv[j][l] = corr_inv[j][l] / (vols[j] * vols[l] * maturity);
+        }
+    }
+    omega_inv
+}
+
+fn scaled_covariance_inverse(
+    correlation: &[Vec<f64>],
+    vols: &[f64],
+    maturity: f64,
+) -> Result<Vec<Vec<f64>>, DiscontinuousDmlError> {
+    let l_corr = validate_and_factor_correlation(correlation)?;
+    Ok(scaled_covariance_inverse_from_factor(
+        &l_corr, vols, maturity,
+    ))
+}
+
 /// Evaluates the exact first-order score `\nabla_{S_0} \log p_{BS}(S_T | S_0)`
 /// and second-order score `\nabla^2_{S_0} \log p_{BS} + \nabla \log p_{BS} \nabla \log p_{BS}^T`
 /// for `d`-asset correlated Black-Scholes geometric Brownian motion.
@@ -744,14 +771,7 @@ pub fn black_scholes_terminal_scores(
             "spots and volatilities must be finite and strictly positive".to_string(),
         ));
     }
-    let l_corr = validate_and_factor_correlation(correlation)?;
-    let corr_inv = cholesky_invert(&l_corr);
-    let mut omega_inv = vec![vec![0.0; d]; d];
-    for j in 0..d {
-        for l in 0..d {
-            omega_inv[j][l] = corr_inv[j][l] / (vols[j] * vols[l] * maturity);
-        }
-    }
+    let omega_inv = scaled_covariance_inverse(correlation, vols, maturity)?;
     Ok(bs_scores_from_omega_inv(
         spot, terminal, rate, div_yields, vols, &omega_inv, maturity,
     ))
@@ -825,14 +845,7 @@ pub fn bachelier_terminal_scores(
             "Bachelier spots/drifts must be finite and volatilities strictly positive".to_string(),
         ));
     }
-    let l_corr = validate_and_factor_correlation(correlation)?;
-    let corr_inv = cholesky_invert(&l_corr);
-    let mut omega_inv = vec![vec![0.0; d]; d];
-    for j in 0..d {
-        for l in 0..d {
-            omega_inv[j][l] = corr_inv[j][l] / (vols[j] * vols[l] * maturity);
-        }
-    }
+    let omega_inv = scaled_covariance_inverse(correlation, vols, maturity)?;
     Ok(bachelier_scores_from_omega_inv(
         spot, terminal, drifts, &omega_inv, maturity,
     ))
@@ -973,13 +986,7 @@ pub fn generate_terminal_lrm_dataset(
     }
     spec.payoff.validate(d)?;
     let l_corr = validate_and_factor_correlation(&spec.correlation)?;
-    let corr_inv = cholesky_invert(&l_corr);
-    let mut omega_inv = vec![vec![0.0; d]; d];
-    for j in 0..d {
-        for l in 0..d {
-            omega_inv[j][l] = corr_inv[j][l] / (spec.vols[j] * spec.vols[l] * spec.maturity);
-        }
-    }
+    let omega_inv = scaled_covariance_inverse_from_factor(&l_corr, &spec.vols, spec.maturity);
 
     let m = spec.n_samples;
     let df = (-spec.rate * spec.maturity).exp();
@@ -3166,23 +3173,6 @@ impl Default for GammaDiffPolynomialConfig {
     }
 }
 
-fn enumerate_total_degree(d: usize, degree: usize) -> Vec<Vec<usize>> {
-    fn rec(i: usize, d: usize, left: usize, cur: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
-        if i == d {
-            out.push(cur.clone());
-            return;
-        }
-        for deg in 0..=left {
-            cur.push(deg);
-            rec(i + 1, d, left - deg, cur, out);
-            cur.pop();
-        }
-    }
-    let mut out = Vec::new();
-    rec(0, d, degree, &mut Vec::with_capacity(d), &mut out);
-    out
-}
-
 /// Closed-form tri-objective multivariate polynomial regressor trained simultaneously
 /// on value, Delta, and Hessian/Cross-Gamma labels via a single SPD Cholesky solve.
 #[derive(Debug, Clone, PartialEq)]
@@ -3345,7 +3335,7 @@ impl GammaDiffPolynomialRegressor {
             })
             .collect();
 
-        let multi_indices = enumerate_total_degree(d, config.degree);
+        let multi_indices = crate::regression::enumerate_total_degree(d, config.degree);
         let k_len = multi_indices.len();
         let total_scalar_constraints = m
             * (1 + if config.w_delta > 0.0 { d } else { 0 }

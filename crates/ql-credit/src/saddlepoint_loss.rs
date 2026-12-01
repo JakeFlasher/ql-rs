@@ -93,9 +93,6 @@ struct WeightedGroup<T: Real> {
 #[derive(Clone, Debug)]
 struct PreparedPool<T: Real> {
     groups: Vec<WeightedGroup<T>>,
-    p0: Vec<f64>,
-    w0: Vec<f64>,
-    m0: Vec<f64>,
     w_min_det: T,
     w_max_att: T,
     min_step: f64,
@@ -178,14 +175,8 @@ fn prepare_pool<T: Real>(
         }
     }
 
-    let p0 = groups.iter().map(|g| g.prob.val()).collect();
-    let w0 = groups.iter().map(|g| g.weight.val()).collect();
-    let m0 = groups.iter().map(|g| g.mult).collect();
     Ok(PreparedPool {
         groups,
-        p0,
-        w0,
-        m0,
         w_min_det,
         w_max_att,
         min_step,
@@ -196,16 +187,17 @@ fn prepare_pool<T: Real>(
     })
 }
 
-fn cgf_jet_prepared<T: Real>(pool: &PreparedPool<T>, s: T) -> CumulantJet<T> {
-    let mut k0 = s * pool.w_min_det;
-    let mut k1 = pool.w_min_det;
+fn cgf_jet_iter<T: Real>(
+    w_min_det: T,
+    groups: impl Iterator<Item = (T, T, f64)>,
+    s: T,
+) -> CumulantJet<T> {
+    let mut k0 = s * w_min_det;
+    let mut k1 = w_min_det;
     let mut k2 = T::zero();
     let mut k3 = T::zero();
     let mut k4 = T::zero();
-    for g in &pool.groups {
-        let p = g.prob;
-        let w = g.weight;
-        let m = g.mult;
+    for (p, w, m) in groups {
         let u = s * w;
         let q = if u.val() <= 0.0 {
             let em1 = u.exp_m1();
@@ -230,32 +222,22 @@ fn cgf_jet_prepared<T: Real>(pool: &PreparedPool<T>, s: T) -> CumulantJet<T> {
     CumulantJet { k0, k1, k2, k3, k4 }
 }
 
-fn cgf_f64_grouped(pool: &PreparedPool<impl Real>, s: f64) -> (f64, f64, f64, f64) {
-    let w_det = pool.w_min_det.val();
-    let mut k0 = s * w_det;
-    let mut k1 = w_det;
-    let mut k2 = 0.0;
-    let mut k3 = 0.0;
-    for ((&pi, &wi), &mi) in pool.p0.iter().zip(&pool.w0).zip(&pool.m0) {
-        let u = s * wi;
-        let q = if u <= 0.0 {
-            let em1 = u.exp_m1();
-            k0 += mi * (pi * em1).ln_1p();
-            let pe = pi * (1.0 + em1);
-            pe / (1.0 - pi + pe)
-        } else {
-            let em = (-u).exp();
-            let d = pi + (1.0 - pi) * em;
-            k0 += mi * (u + d.ln());
-            pi / d
-        };
-        let v = q * (1.0 - q);
-        let w2 = wi * wi;
-        k1 += mi * wi * q;
-        k2 += mi * w2 * v;
-        k3 += mi * w2 * wi * v * (1.0 - 2.0 * q);
-    }
-    (k0, k1, k2, k3)
+fn cgf_jet_prepared<T: Real>(pool: &PreparedPool<T>, s: T) -> CumulantJet<T> {
+    cgf_jet_iter(
+        pool.w_min_det,
+        pool.groups.iter().map(|g| (g.prob, g.weight, g.mult)),
+        s,
+    )
+}
+
+fn cgf_f64_grouped(pool: &PreparedPool<impl Real>, s: f64) -> CumulantJet<f64> {
+    cgf_jet_iter(
+        pool.w_min_det.val(),
+        pool.groups
+            .iter()
+            .map(|g| (g.prob.val(), g.weight.val(), g.mult)),
+        s,
+    )
 }
 
 /// Evaluate `K(s | Z) = \sum_i \ln(1 - p_i + p_i e^{s w_i})` and its first four
@@ -303,8 +285,7 @@ fn find_saddlepoint_prepared<T: Real>(
             let mut a = 0.0;
             let mut b = step;
             for _ in 0..64 {
-                let (_, k1_b, _, _) = cgf_f64_grouped(pool, b);
-                if k1_b >= x0 {
+                if cgf_f64_grouped(pool, b).k1 >= x0 {
                     break;
                 }
                 a = b;
@@ -316,8 +297,7 @@ fn find_saddlepoint_prepared<T: Real>(
             let mut b = 0.0;
             let mut a = -step;
             for _ in 0..64 {
-                let (_, k1_a, _, _) = cgf_f64_grouped(pool, a);
-                if k1_a <= x0 {
+                if cgf_f64_grouped(pool, a).k1 <= x0 {
                     break;
                 }
                 b = a;
@@ -328,8 +308,8 @@ fn find_saddlepoint_prepared<T: Real>(
         };
         let mut s = guess0.clamp(lo + 0.1 * (hi - lo), hi - 0.1 * (hi - lo));
         for _ in 0..64 {
-            let (_, k1, k2, _) = cgf_f64_grouped(pool, s);
-            let f = k1 - x0;
+            let jet = cgf_f64_grouped(pool, s);
+            let f = jet.k1 - x0;
             if f.abs() <= 1e-14 * (1.0 + x0) || (hi - lo) <= 4.0 * f64::EPSILON * (1.0 + s.abs()) {
                 break;
             }
@@ -338,7 +318,11 @@ fn find_saddlepoint_prepared<T: Real>(
             } else {
                 hi = s;
             }
-            let cand = if k2 > 0.0 { s - f / k2 } else { f64::NAN };
+            let cand = if jet.k2 > 0.0 {
+                s - f / jet.k2
+            } else {
+                f64::NAN
+            };
             s = if cand > lo && cand < hi {
                 cand
             } else {
@@ -351,7 +335,7 @@ fn find_saddlepoint_prepared<T: Real>(
     if !need_ad && !target_loss.has_nonzero_derivative_lanes() {
         return Ok(T::from_f64(s_star));
     }
-    let (_, _, _, k3_star) = cgf_f64_grouped(pool, s_star);
+    let k3_star = cgf_f64_grouped(pool, s_star).k3;
     let jet_at_star = cgf_jet_prepared(pool, T::from_f64(s_star));
     try_ift_lift_1d(
         s_star,

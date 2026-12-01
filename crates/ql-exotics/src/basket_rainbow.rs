@@ -1184,43 +1184,8 @@ pub struct StulzTwoAssetRainbowOptionReport<T: Real = f64> {
 }
 
 fn evaluate_stulz_two_asset_rainbow_option_bvn_cdf_gl10<T: Real>(a: T, b: T, rho: T) -> T {
-    let nodes = [
-        -0.973_906_528_517_171_7,
-        -0.865_063_366_688_984_5,
-        -0.679_409_568_299_024_4,
-        -0.433_395_394_129_247_2,
-        -0.148_874_338_981_631_2,
-        0.148_874_338_981_631_2,
-        0.433_395_394_129_247_2,
-        0.679_409_568_299_024_4,
-        0.865_063_366_688_984_5,
-        0.973_906_528_517_171_7,
-    ];
-    let weights = [
-        0.066_671_344_308_688_1,
-        0.149_451_349_150_580_6,
-        0.219_086_362_515_982,
-        0.269_266_719_309_996_3,
-        0.295_524_224_714_752_9,
-        0.295_524_224_714_752_9,
-        0.269_266_719_309_996_3,
-        0.219_086_362_515_982,
-        0.149_451_349_150_580_6,
-        0.066_671_344_308_688_1,
-    ];
     let r = rho.max_val(T::from_f64(-0.995)).min_val(T::from_f64(0.995));
-    let half_r = T::from_f64(0.5) * r;
-    let inv_two_pi = T::from_f64(0.159_154_943_091_895_35);
-    let a2_plus_b2 = a * a + b * b;
-    let two_ab = T::from_f64(2.0) * a * b;
-    let mut integral = T::zero();
-    for (&node, &weight) in nodes.iter().zip(weights.iter()) {
-        let xi = half_r * (T::from_f64(node) + T::one());
-        let omx2 = (T::one() - xi * xi).max_val(T::from_f64(1e-8));
-        let num = -(a2_plus_b2 - xi * two_ab) / (T::from_f64(2.0) * omx2);
-        integral += T::from_f64(weight) * num.exp() / omx2.sqrt();
-    }
-    norm_cdf(a) * norm_cdf(b) + half_r * inv_two_pi * integral
+    ql_math::bivariate_normal_cdf(a, b, r)
 }
 
 pub fn evaluate_stulz_two_asset_rainbow_option<T: Real>(

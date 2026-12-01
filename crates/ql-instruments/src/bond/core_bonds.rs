@@ -738,216 +738,241 @@ fn accrued_at_time(t: f64, periods: &[(f64, f64, f64)]) -> f64 {
         })
 }
 
-fn price_embedded_bond_tree<T: Real, C: YieldTermStructure<T>>(
-    discount_curve: &C,
-    oas: T,
-    config: &CallableBondTreeConfig,
-    payment_times: &[f64],
-    cashflows: &[f64],
-    accrual_periods: &[(f64, f64, f64)],
-) -> T {
-    let maturity = payment_times
+struct BondTreeInputs<'a> {
+    payment_times: &'a [f64],
+    cashflows: Vec<f64>,
+    accrual_periods: Vec<(f64, f64, f64)>,
+}
+
+fn bond_tree_accrual_periods(
+    settlement_date: Date,
+    day_counter: &DayCounter,
+    starts: &[Date],
+    ends: &[Date],
+    mut coupon_at: impl FnMut(usize) -> f64,
+) -> Vec<(f64, f64, f64)> {
+    starts
         .iter()
         .copied()
-        .filter(|time| *time > 0.0)
-        .fold(0.0, f64::max);
-    if maturity <= 0.0 || !maturity.is_finite() {
-        return T::zero();
-    }
-    let steps = config.steps.max(4);
-    let dt = maturity / steps as f64;
-    let sigma_r = config.rate_volatility.max(0.0);
-    let mut state_prices = vec![vec![T::zero(); steps + 1]; steps + 1];
-    let mut base_discounts = vec![vec![T::zero(); steps + 1]; steps];
-    state_prices[0][0] = T::one();
-    for step in 0..steps {
-        let t_next = (step + 1) as f64 * dt;
-        let df_next = discount_curve.discount_factor(t_next);
-        let mut normalizer = T::zero();
-        for (j, state_price) in state_prices[step].iter().take(step + 1).enumerate() {
-            let x = sigma_r * dt.sqrt() * (2.0 * j as f64 - step as f64);
-            normalizer += *state_price * T::from_f64((-x * dt).exp());
-        }
-        for j in 0..=step {
-            let x = sigma_r * dt.sqrt() * (2.0 * j as f64 - step as f64);
-            let d0 = df_next / normalizer * T::from_f64((-x * dt).exp());
-            base_discounts[step][j] = d0;
-            let propagated = T::from_f64(0.5) * state_prices[step][j] * d0;
-            state_prices[step + 1][j] += propagated;
-            state_prices[step + 1][j + 1] += propagated;
-        }
-    }
-
-    let mut mapped_cashflows = vec![T::zero(); steps + 1];
-    for (payment_time, cashflow) in payment_times.iter().copied().zip(cashflows.iter().copied()) {
-        if cashflow == 0.0 || payment_time < 0.0 {
-            continue;
-        }
-        if payment_time == 0.0 {
-            mapped_cashflows[0] += T::from_f64(cashflow);
-            continue;
-        }
-        let mapped = ((payment_time / dt).round() as isize).clamp(1, steps as isize) as usize;
-        let mapped_time = mapped as f64 * dt;
-        let ratio = discount_curve.discount_factor(payment_time)
-            / discount_curve.discount_factor(mapped_time);
-        let oas_adjustment = (-oas * (payment_time - mapped_time)).exp();
-        mapped_cashflows[mapped] += T::from_f64(cashflow) * ratio * oas_adjustment;
-    }
-
-    let mut next = vec![mapped_cashflows[steps]; steps + 1];
-    let mut current = vec![T::zero(); steps + 1];
-    for step in (0..steps).rev() {
-        let t = step as f64 * dt;
-        for j in 0..=step {
-            let d = base_discounts[step][j] * (-oas * dt).exp();
-            let mut continuation = d * T::from_f64(0.5) * (next[j] + next[j + 1]);
-            for exercise in config.exercises.iter().filter(|exercise| {
-                if !exercise.exercise_time.is_finite() {
-                    return false;
-                }
-                let exercise_step = ((exercise.exercise_time / dt).round() as isize)
-                    .clamp(0, steps.saturating_sub(1) as isize)
-                    as usize;
-                exercise_step == step
-            }) {
-                let accrued = accrued_at_time(t, accrual_periods);
-                if let Some(put) = exercise.put_clean_price {
-                    continuation = continuation.max_val(T::from_f64(put + accrued));
-                }
-                if let Some(call) = exercise.call_clean_price {
-                    continuation = continuation.min_val(T::from_f64(call + accrued));
-                }
-            }
-            current[j] = continuation + mapped_cashflows[step];
-        }
-        std::mem::swap(&mut next, &mut current);
-    }
-    next[0]
+        .zip(ends.iter().copied())
+        .enumerate()
+        .map(|(index, (start, end))| {
+            (
+                day_counter.year_fraction(settlement_date, start, None, None),
+                day_counter.year_fraction(settlement_date, end, None, None),
+                coupon_at(index),
+            )
+        })
+        .collect()
 }
 
-fn option_adjusted_spread_generic<T, C>(
-    discount_curve: &C,
+fn solve_yield_newton_ift<T: Real>(
     target_dirty_price: T,
-    config: &CallableBondTreeConfig,
-    payment_times: &[f64],
-    cashflows: &[f64],
-    accrual_periods: &[(f64, f64, f64)],
-) -> T
-where
-    T: Real,
-    C: YieldTermStructure<T>,
-{
-    let scalar = |oas: f64| {
-        price_embedded_bond_tree(
-            discount_curve,
-            T::from_f64(oas),
-            config,
-            payment_times,
-            cashflows,
-            accrual_periods,
-        )
-        .val()
-            - target_dirty_price.val()
+    guess: f64,
+    fallback_newton: bool,
+    price_d1: impl Fn(Dual<1>) -> Dual<1>,
+    price_d2: impl Fn(Dual2<1>) -> Dual2<1>,
+    price_t: impl Fn(T) -> T,
+) -> T {
+    let target = target_dirty_price.val();
+    let root = match newton_solve(
+        |y| {
+            let flow = price_d1(Dual::<1>::variable(y, 0));
+            (flow.val - target, flow.d[0])
+        },
+        guess,
+        1e-13,
+        100,
+    ) {
+        Ok(x) => x,
+        Err(_) if fallback_newton => {
+            let mut x = guess;
+            for _ in 0..64 {
+                let flow = price_d1(Dual::<1>::variable(x, 0));
+                if flow.d[0].abs() < 1e-14 || !flow.d[0].is_finite() {
+                    break;
+                }
+                let xn = x - (flow.val - target) / flow.d[0];
+                if !xn.is_finite() || (xn - x).abs() < 1e-13 {
+                    break;
+                }
+                x = xn;
+            }
+            x
+        }
+        Err(_) => guess,
     };
-    let Ok(root) = brent_solve(scalar, -5.0, 5.0, 1e-12, 200) else {
-        return T::from_f64(f64::NAN);
-    };
-    let lifted_curve = LiftedDiscountCurve::<C, T>::new(discount_curve);
-    let root_ad = Dual2::<1>::variable(root, 0);
-    let ad_value = price_embedded_bond_tree(
-        &lifted_curve,
-        root_ad,
-        config,
-        payment_times,
-        cashflows,
-        accrual_periods,
-    );
+    let root_flow = price_d2(Dual2::<1>::variable(root, 0));
     ift_lift_1d(
         root,
-        |oas: T| {
-            price_embedded_bond_tree(
-                discount_curve,
-                oas,
-                config,
-                payment_times,
-                cashflows,
-                accrual_periods,
-            ) - target_dirty_price
-        },
-        T::from_f64(ad_value.d1[0]),
-        ad_value.d2[0][0],
+        |x: T| price_t(x) - target_dirty_price,
+        T::from_f64(root_flow.d1[0]),
+        root_flow.d2[0][0],
     )
 }
 
-// Cashflow descriptors are prepared once; valuation and bump order remain explicit.
-#[allow(clippy::too_many_arguments)]
-fn callable_bond_risk(
-    discount_curve: &impl YieldTermStructure<f64>,
-    target_dirty_price: f64,
-    config: &CallableBondTreeConfig,
-    rate_bump_bps: f64,
-    payment_times: &[f64],
-    cashflows: &[f64],
-    accrual_periods: &[(f64, f64, f64)],
-    straight_dirty_price: f64,
-) -> CallableBondRiskReport {
-    let option_embedded_dirty_price = price_embedded_bond_tree(
-        discount_curve,
-        0.0,
-        config,
-        payment_times,
-        cashflows,
-        accrual_periods,
-    )
-    .val();
-    let embedded_option_value = straight_dirty_price - option_embedded_dirty_price;
-    let oas = option_adjusted_spread_generic(
-        discount_curve,
-        target_dirty_price,
-        config,
-        payment_times,
-        cashflows,
-        accrual_periods,
-    )
-    .val();
-    let delta_r = rate_bump_bps.abs().max(1.0) * 1e-4;
-    let v_minus = price_embedded_bond_tree(
-        discount_curve,
-        oas - delta_r,
-        config,
-        payment_times,
-        cashflows,
-        accrual_periods,
-    )
-    .val();
-    let v_plus = price_embedded_bond_tree(
-        discount_curve,
-        oas + delta_r,
-        config,
-        payment_times,
-        cashflows,
-        accrual_periods,
-    )
-    .val();
-    let denominator = target_dirty_price * delta_r;
-    let effective_duration = if denominator.abs() > 1e-14 {
-        (v_minus - v_plus) / (2.0 * denominator)
-    } else {
-        0.0
-    };
-    let effective_convexity = if target_dirty_price.abs() > 1e-14 {
-        (v_minus + v_plus - 2.0 * target_dirty_price) / (target_dirty_price * delta_r * delta_r)
-    } else {
-        0.0
-    };
-    CallableBondRiskReport {
-        straight_dirty_price,
-        option_embedded_dirty_price,
-        embedded_option_value,
-        oas,
-        effective_duration,
-        effective_convexity,
+impl BondTreeInputs<'_> {
+    fn price_with_embedded_options<T: Real, C: YieldTermStructure<T>>(
+        &self,
+        discount_curve: &C,
+        oas: T,
+        config: &CallableBondTreeConfig,
+    ) -> T {
+        let maturity = self
+            .payment_times
+            .iter()
+            .copied()
+            .filter(|time| *time > 0.0)
+            .fold(0.0, f64::max);
+        if maturity <= 0.0 || !maturity.is_finite() {
+            return T::zero();
+        }
+        let steps = config.steps.max(4);
+        let dt = maturity / steps as f64;
+        let sigma_r = config.rate_volatility.max(0.0);
+        let mut state_prices = vec![vec![T::zero(); steps + 1]; steps + 1];
+        let mut base_discounts = vec![vec![T::zero(); steps + 1]; steps];
+        state_prices[0][0] = T::one();
+        for step in 0..steps {
+            let t_next = (step + 1) as f64 * dt;
+            let df_next = discount_curve.discount_factor(t_next);
+            let mut normalizer = T::zero();
+            for (j, state_price) in state_prices[step].iter().take(step + 1).enumerate() {
+                let x = sigma_r * dt.sqrt() * (2.0 * j as f64 - step as f64);
+                normalizer += *state_price * T::from_f64((-x * dt).exp());
+            }
+            for j in 0..=step {
+                let x = sigma_r * dt.sqrt() * (2.0 * j as f64 - step as f64);
+                let d0 = df_next / normalizer * T::from_f64((-x * dt).exp());
+                base_discounts[step][j] = d0;
+                let propagated = T::from_f64(0.5) * state_prices[step][j] * d0;
+                state_prices[step + 1][j] += propagated;
+                state_prices[step + 1][j + 1] += propagated;
+            }
+        }
+
+        let mut mapped_cashflows = vec![T::zero(); steps + 1];
+        for (payment_time, cashflow) in self
+            .payment_times
+            .iter()
+            .copied()
+            .zip(self.cashflows.iter().copied())
+        {
+            if cashflow == 0.0 || payment_time < 0.0 {
+                continue;
+            }
+            if payment_time == 0.0 {
+                mapped_cashflows[0] += T::from_f64(cashflow);
+                continue;
+            }
+            let mapped = ((payment_time / dt).round() as isize).clamp(1, steps as isize) as usize;
+            let mapped_time = mapped as f64 * dt;
+            let ratio = discount_curve.discount_factor(payment_time)
+                / discount_curve.discount_factor(mapped_time);
+            let oas_adjustment = (-oas * (payment_time - mapped_time)).exp();
+            mapped_cashflows[mapped] += T::from_f64(cashflow) * ratio * oas_adjustment;
+        }
+
+        let mut next = vec![mapped_cashflows[steps]; steps + 1];
+        let mut current = vec![T::zero(); steps + 1];
+        for step in (0..steps).rev() {
+            let t = step as f64 * dt;
+            for j in 0..=step {
+                let d = base_discounts[step][j] * (-oas * dt).exp();
+                let mut continuation = d * T::from_f64(0.5) * (next[j] + next[j + 1]);
+                for exercise in config.exercises.iter().filter(|exercise| {
+                    if !exercise.exercise_time.is_finite() {
+                        return false;
+                    }
+                    let exercise_step = ((exercise.exercise_time / dt).round() as isize)
+                        .clamp(0, steps.saturating_sub(1) as isize)
+                        as usize;
+                    exercise_step == step
+                }) {
+                    let accrued = accrued_at_time(t, &self.accrual_periods);
+                    if let Some(put) = exercise.put_clean_price {
+                        continuation = continuation.max_val(T::from_f64(put + accrued));
+                    }
+                    if let Some(call) = exercise.call_clean_price {
+                        continuation = continuation.min_val(T::from_f64(call + accrued));
+                    }
+                }
+                current[j] = continuation + mapped_cashflows[step];
+            }
+            std::mem::swap(&mut next, &mut current);
+        }
+        next[0]
+    }
+
+    fn option_adjusted_spread<T: Real, C: YieldTermStructure<T>>(
+        &self,
+        discount_curve: &C,
+        target_dirty_price: T,
+        config: &CallableBondTreeConfig,
+    ) -> T {
+        let scalar = |oas: f64| {
+            self.price_with_embedded_options(discount_curve, T::from_f64(oas), config)
+                .val()
+                - target_dirty_price.val()
+        };
+        let Ok(root) = brent_solve(scalar, -5.0, 5.0, 1e-12, 200) else {
+            return T::from_f64(f64::NAN);
+        };
+        let lifted_curve = LiftedDiscountCurve::<C, T>::new(discount_curve);
+        let root_ad = Dual2::<1>::variable(root, 0);
+        let ad_value = self.price_with_embedded_options(&lifted_curve, root_ad, config);
+        ift_lift_1d(
+            root,
+            |oas: T| {
+                self.price_with_embedded_options(discount_curve, oas, config) - target_dirty_price
+            },
+            T::from_f64(ad_value.d1[0]),
+            ad_value.d2[0][0],
+        )
+    }
+
+    // Cashflow descriptors are prepared once; valuation and bump order remain explicit.
+    fn evaluate_callable_bond_risk(
+        &self,
+        discount_curve: &impl YieldTermStructure<f64>,
+        target_dirty_price: f64,
+        config: &CallableBondTreeConfig,
+        rate_bump_bps: f64,
+        straight_dirty_price: f64,
+    ) -> CallableBondRiskReport {
+        let option_embedded_dirty_price = self
+            .price_with_embedded_options(discount_curve, 0.0, config)
+            .val();
+        let embedded_option_value = straight_dirty_price - option_embedded_dirty_price;
+        let oas = self
+            .option_adjusted_spread(discount_curve, target_dirty_price, config)
+            .val();
+        let delta_r = rate_bump_bps.abs().max(1.0) * 1e-4;
+        let v_minus = self
+            .price_with_embedded_options(discount_curve, oas - delta_r, config)
+            .val();
+        let v_plus = self
+            .price_with_embedded_options(discount_curve, oas + delta_r, config)
+            .val();
+        let denominator = target_dirty_price * delta_r;
+        let effective_duration = if denominator.abs() > 1e-14 {
+            (v_minus - v_plus) / (2.0 * denominator)
+        } else {
+            0.0
+        };
+        let effective_convexity = if target_dirty_price.abs() > 1e-14 {
+            (v_minus + v_plus - 2.0 * target_dirty_price) / (target_dirty_price * delta_r * delta_r)
+        } else {
+            0.0
+        };
+        CallableBondRiskReport {
+            straight_dirty_price,
+            option_embedded_dirty_price,
+            embedded_option_value,
+            oas,
+            effective_duration,
+            effective_convexity,
+        }
     }
 }
 
@@ -1114,43 +1139,13 @@ impl ResolvedFixedRateBond {
         if !self.entitled_payments().any(|(_, t)| t > 0.0) {
             return T::from_f64(f64::NAN);
         }
-        let p = dirty_price.val();
-        let guess = self.coupon_rate.max(-0.99);
-        let root = match newton_solve(
-            |y| {
-                let yy = Dual::<1>::variable(y, 0);
-                let flow = self.flows(yy);
-                (flow.val - p, flow.d[0])
-            },
-            guess,
-            1e-13,
-            100,
-        ) {
-            Ok(x) => x,
-            Err(_) => {
-                let mut x = guess;
-                for _ in 0..64 {
-                    let yy = Dual::<1>::variable(x, 0);
-                    let flow = self.flows(yy);
-                    if flow.d[0].abs() < 1e-14 || !flow.d[0].is_finite() {
-                        break;
-                    }
-                    let xn = x - (flow.val - p) / flow.d[0];
-                    if !xn.is_finite() || (xn - x).abs() < 1e-13 {
-                        break;
-                    }
-                    x = xn;
-                }
-                x
-            }
-        };
-        let root_ad = Dual2::<1>::variable(root, 0);
-        let root_flow = self.flows(root_ad);
-        ift_lift_1d(
-            root,
-            |x: T| self.flows(x) - dirty_price,
-            T::from_f64(root_flow.d1[0]),
-            root_flow.d2[0][0],
+        solve_yield_newton_ift(
+            dirty_price,
+            self.coupon_rate.max(-0.99),
+            true,
+            |y| self.flows(y),
+            |y| self.flows(y),
+            |y| self.flows(y),
         )
     }
     pub fn modified_duration(&self, y: f64) -> f64 {
@@ -1193,29 +1188,23 @@ impl ResolvedFixedRateBond {
         })
     }
 
-    fn tree_cashflows(&self) -> Vec<f64> {
-        let mut out = vec![0.0; self.payment_times.len()];
+    fn tree_inputs(&self) -> BondTreeInputs<'_> {
+        let mut cashflows = vec![0.0; self.payment_times.len()];
         for (index, _) in self.entitled_payments() {
-            out[index] = self.cashflow_at(index);
+            cashflows[index] = self.cashflow_at(index);
         }
-        out
-    }
-
-    fn tree_accrual_periods(&self) -> Vec<(f64, f64, f64)> {
-        self.accrual_start_dates
-            .iter()
-            .copied()
-            .zip(self.accrual_end_dates.iter().copied())
-            .map(|(start, end)| {
-                (
-                    self.day_counter
-                        .year_fraction(self.settlement_date, start, None, None),
-                    self.day_counter
-                        .year_fraction(self.settlement_date, end, None, None),
-                    self.notional * self.coupon_rate / self.freq(),
-                )
-            })
-            .collect()
+        let coupon = self.notional * self.coupon_rate / self.freq();
+        BondTreeInputs {
+            payment_times: &self.payment_times,
+            cashflows,
+            accrual_periods: bond_tree_accrual_periods(
+                self.settlement_date,
+                &self.day_counter,
+                &self.accrual_start_dates,
+                &self.accrual_end_dates,
+                |_| coupon,
+            ),
+        }
     }
 
     pub fn price_with_embedded_options<T: Real>(
@@ -1224,16 +1213,8 @@ impl ResolvedFixedRateBond {
         oas: T,
         config: &CallableBondTreeConfig,
     ) -> T {
-        let cashflows = self.tree_cashflows();
-        let accrual_periods = self.tree_accrual_periods();
-        price_embedded_bond_tree(
-            discount_curve,
-            oas,
-            config,
-            &self.payment_times,
-            &cashflows,
-            &accrual_periods,
-        )
+        self.tree_inputs()
+            .price_with_embedded_options(discount_curve, oas, config)
     }
 
     pub fn option_adjusted_spread<T: Real>(
@@ -1242,16 +1223,8 @@ impl ResolvedFixedRateBond {
         target_dirty_price: T,
         config: &CallableBondTreeConfig,
     ) -> T {
-        let cashflows = self.tree_cashflows();
-        let accrual_periods = self.tree_accrual_periods();
-        option_adjusted_spread_generic(
-            discount_curve,
-            target_dirty_price,
-            config,
-            &self.payment_times,
-            &cashflows,
-            &accrual_periods,
-        )
+        self.tree_inputs()
+            .option_adjusted_spread(discount_curve, target_dirty_price, config)
     }
 
     pub fn evaluate_callable_bond_risk(
@@ -1261,18 +1234,12 @@ impl ResolvedFixedRateBond {
         config: &CallableBondTreeConfig,
         rate_bump_bps: f64,
     ) -> CallableBondRiskReport {
-        let straight_dirty_price = self.dirty_price_from_curve(discount_curve).val();
-        let cashflows = self.tree_cashflows();
-        let accrual_periods = self.tree_accrual_periods();
-        callable_bond_risk(
+        self.tree_inputs().evaluate_callable_bond_risk(
             discount_curve,
             target_dirty_price,
             config,
             rate_bump_bps,
-            &self.payment_times,
-            &cashflows,
-            &accrual_periods,
-            straight_dirty_price,
+            self.dirty_price_from_curve(discount_curve).val(),
         )
     }
 
@@ -1387,26 +1354,13 @@ impl ResolvedFixedRateBond {
         if !self.entitled_payments().any(|(_, t)| t > 0.0) {
             return T::from_f64(f64::NAN);
         }
-        let target = target_dirty_price.val();
-        let guess = self.coupon_rate.max(-0.99);
-        let root = newton_solve(
-            |y| {
-                let yy = Dual::<1>::variable(y, 0);
-                let p = self.post_tax_dirty_price(yy, tax_regime);
-                (p.val - target, p.d[0])
-            },
-            guess,
-            1e-13,
-            100,
-        )
-        .unwrap_or(guess);
-        let root_ad = Dual2::<1>::variable(root, 0);
-        let root_flow = self.post_tax_dirty_price(root_ad, tax_regime);
-        ift_lift_1d(
-            root,
-            |x: T| self.post_tax_dirty_price(x, tax_regime) - target_dirty_price,
-            T::from_f64(root_flow.d1[0]),
-            root_flow.d2[0][0],
+        solve_yield_newton_ift(
+            target_dirty_price,
+            self.coupon_rate.max(-0.99),
+            false,
+            |y| self.post_tax_dirty_price(y, tax_regime),
+            |y| self.post_tax_dirty_price(y, tax_regime),
+            |y| self.post_tax_dirty_price(y, tax_regime),
         )
     }
 
@@ -1745,9 +1699,9 @@ impl ResolvedStepUpBond {
             })
     }
 
-    fn tree_cashflows(&self) -> Vec<f64> {
+    fn tree_inputs(&self) -> BondTreeInputs<'_> {
         let n = self.payment_times.len();
-        (0..n)
+        let cashflows = (0..n)
             .map(|index| {
                 if index + 1 == n {
                     self.total_maturity()
@@ -1755,25 +1709,18 @@ impl ResolvedStepUpBond {
                     self.coupon_at(index)
                 }
             })
-            .collect()
-    }
-
-    fn tree_accrual_periods(&self) -> Vec<(f64, f64, f64)> {
-        self.accrual_start_dates
-            .iter()
-            .copied()
-            .zip(self.accrual_end_dates.iter().copied())
-            .enumerate()
-            .map(|(index, (start, end))| {
-                (
-                    self.day_counter
-                        .year_fraction(self.settlement_date, start, None, None),
-                    self.day_counter
-                        .year_fraction(self.settlement_date, end, None, None),
-                    self.coupon_at(index),
-                )
-            })
-            .collect()
+            .collect();
+        BondTreeInputs {
+            payment_times: &self.payment_times,
+            cashflows,
+            accrual_periods: bond_tree_accrual_periods(
+                self.settlement_date,
+                &self.day_counter,
+                &self.accrual_start_dates,
+                &self.accrual_end_dates,
+                |index| self.coupon_at(index),
+            ),
+        }
     }
 
     pub fn price_with_embedded_options<T: Real>(
@@ -1782,16 +1729,8 @@ impl ResolvedStepUpBond {
         oas: T,
         config: &CallableBondTreeConfig,
     ) -> T {
-        let cashflows = self.tree_cashflows();
-        let accrual_periods = self.tree_accrual_periods();
-        price_embedded_bond_tree(
-            discount_curve,
-            oas,
-            config,
-            &self.payment_times,
-            &cashflows,
-            &accrual_periods,
-        )
+        self.tree_inputs()
+            .price_with_embedded_options(discount_curve, oas, config)
     }
 
     pub fn option_adjusted_spread<T: Real>(
@@ -1800,16 +1739,8 @@ impl ResolvedStepUpBond {
         target_dirty_price: T,
         config: &CallableBondTreeConfig,
     ) -> T {
-        let cashflows = self.tree_cashflows();
-        let accrual_periods = self.tree_accrual_periods();
-        option_adjusted_spread_generic(
-            discount_curve,
-            target_dirty_price,
-            config,
-            &self.payment_times,
-            &cashflows,
-            &accrual_periods,
-        )
+        self.tree_inputs()
+            .option_adjusted_spread(discount_curve, target_dirty_price, config)
     }
 
     pub fn evaluate_callable_bond_risk(
@@ -1819,18 +1750,12 @@ impl ResolvedStepUpBond {
         config: &CallableBondTreeConfig,
         rate_bump_bps: f64,
     ) -> CallableBondRiskReport {
-        let straight_dirty_price = self.dirty_price_from_curve(discount_curve).val();
-        let cashflows = self.tree_cashflows();
-        let accrual_periods = self.tree_accrual_periods();
-        callable_bond_risk(
+        self.tree_inputs().evaluate_callable_bond_risk(
             discount_curve,
             target_dirty_price,
             config,
             rate_bump_bps,
-            &self.payment_times,
-            &cashflows,
-            &accrual_periods,
-            straight_dirty_price,
+            self.dirty_price_from_curve(discount_curve).val(),
         )
     }
 
@@ -1941,26 +1866,13 @@ impl ResolvedStepUpBond {
     }
 
     pub fn yield_to_maturity<T: Real>(&self, target_dirty_price: T) -> T {
-        let target = target_dirty_price.val();
-        let guess = self.coupon_rate_at(0).max(-0.99);
-        let root = newton_solve(
-            |y| {
-                let yy = Dual::<1>::variable(y, 0);
-                let p = self.dirty_price(yy);
-                (p.val - target, p.d[0])
-            },
-            guess,
-            1e-13,
-            100,
-        )
-        .unwrap_or(guess);
-        let root_ad = Dual2::<1>::variable(root, 0);
-        let p_ad = self.dirty_price(root_ad);
-        ift_lift_1d(
-            root,
-            |x: T| self.dirty_price(x) - target_dirty_price,
-            T::from_f64(p_ad.d1[0]),
-            p_ad.d2[0][0],
+        solve_yield_newton_ift(
+            target_dirty_price,
+            self.coupon_rate_at(0).max(-0.99),
+            false,
+            |y| self.dirty_price(y),
+            |y| self.dirty_price(y),
+            |y| self.dirty_price(y),
         )
     }
 
@@ -1973,26 +1885,13 @@ impl ResolvedStepUpBond {
         target_dirty_price: T,
         tax_regime: BondTaxRegime,
     ) -> T {
-        let target = target_dirty_price.val();
-        let guess = self.coupon_rate_at(0).max(-0.99);
-        let root = newton_solve(
-            |y| {
-                let yy = Dual::<1>::variable(y, 0);
-                let p = self.post_tax_dirty_price(yy, tax_regime);
-                (p.val - target, p.d[0])
-            },
-            guess,
-            1e-13,
-            100,
-        )
-        .unwrap_or(guess);
-        let root_ad = Dual2::<1>::variable(root, 0);
-        let p_ad = self.post_tax_dirty_price(root_ad, tax_regime);
-        ift_lift_1d(
-            root,
-            |x: T| self.post_tax_dirty_price(x, tax_regime) - target_dirty_price,
-            T::from_f64(p_ad.d1[0]),
-            p_ad.d2[0][0],
+        solve_yield_newton_ift(
+            target_dirty_price,
+            self.coupon_rate_at(0).max(-0.99),
+            false,
+            |y| self.post_tax_dirty_price(y, tax_regime),
+            |y| self.post_tax_dirty_price(y, tax_regime),
+            |y| self.post_tax_dirty_price(y, tax_regime),
         )
     }
 

@@ -200,49 +200,26 @@ impl AnalyticCliquetEngine {
             }
             let forward_ratio = ((s.rate - s.div) * dt).exp();
             let df = (-s.rate * T::from_f64(w[1])).exp();
-            if is_call {
-                let floor = s.local_floor
-                    + black_scholes_price(
-                        forward_ratio,
-                        floor_k,
-                        s.vol,
-                        dt,
-                        T::zero(),
-                        T::zero(),
-                        true,
-                    )
-                    - black_scholes_price(
-                        forward_ratio,
-                        cap_k,
-                        s.vol,
-                        dt,
-                        T::zero(),
-                        T::zero(),
-                        true,
-                    );
-                v += df * floor;
-            } else {
-                let floor = s.local_floor
-                    + black_scholes_price(
-                        forward_ratio,
-                        floor_k,
-                        s.vol,
-                        dt,
-                        T::zero(),
-                        T::zero(),
-                        false,
-                    )
-                    - black_scholes_price(
-                        forward_ratio,
-                        cap_k,
-                        s.vol,
-                        dt,
-                        T::zero(),
-                        T::zero(),
-                        false,
-                    );
-                v += df * floor;
-            }
+            let floor = s.local_floor
+                + black_scholes_price(
+                    forward_ratio,
+                    floor_k,
+                    s.vol,
+                    dt,
+                    T::zero(),
+                    T::zero(),
+                    is_call,
+                )
+                - black_scholes_price(
+                    forward_ratio,
+                    cap_k,
+                    s.vol,
+                    dt,
+                    T::zero(),
+                    T::zero(),
+                    is_call,
+                );
+            v += df * floor;
         }
         s.notional * v
     }
@@ -1051,39 +1028,8 @@ pub struct LongstaffExtendibleOptionReport<T: Real = f64> {
 }
 
 fn evaluate_longstaff_extendible_option_bvn_cdf_gl8<T: Real>(a: T, b: T, rho: T) -> T {
-    let nodes = [
-        -0.960_289_856_497_536_3,
-        -0.796_666_477_413_626_7,
-        -0.525_532_409_916_329,
-        -0.183_434_642_495_649_8,
-        0.183_434_642_495_649_8,
-        0.525_532_409_916_329,
-        0.796_666_477_413_626_7,
-        0.960_289_856_497_536_3,
-    ];
-    let weights = [
-        0.101_228_536_290_376_3,
-        0.222_381_034_453_374_5,
-        0.313_706_645_877_887_3,
-        0.362_683_783_378_362,
-        0.362_683_783_378_362,
-        0.313_706_645_877_887_3,
-        0.222_381_034_453_374_5,
-        0.101_228_536_290_376_3,
-    ];
     let r = rho.max_val(T::from_f64(-0.995)).min_val(T::from_f64(0.995));
-    let half_r = T::from_f64(0.5) * r;
-    let inv_two_pi = T::from_f64(0.159_154_943_091_895);
-    let a2_plus_b2 = a * a + b * b;
-    let two_ab = T::from_f64(2.0) * a * b;
-    let mut integral = T::zero();
-    for (&node, &weight) in nodes.iter().zip(weights.iter()) {
-        let xi = half_r * (T::from_f64(node) + T::one());
-        let omx2 = (T::one() - xi * xi).max_val(T::from_f64(1e-8));
-        let num = -(a2_plus_b2 - xi * two_ab) / (T::from_f64(2.0) * omx2);
-        integral += T::from_f64(weight) * num.exp() / omx2.sqrt();
-    }
-    norm_cdf(a) * norm_cdf(b) + half_r * inv_two_pi * integral
+    ql_math::bivariate_normal_cdf(a, b, r)
 }
 
 pub fn evaluate_longstaff_extendible_option<T: Real>(

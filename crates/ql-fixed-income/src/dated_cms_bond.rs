@@ -1234,6 +1234,43 @@ pub struct DatedCmsRateBond {
     principal: Vec<DatedPrincipal>,
 }
 
+macro_rules! cms_settlement_getters {
+    ($($name:ident),+ $(,)?) => {
+        $(
+            #[allow(clippy::too_many_arguments)]
+            pub fn $name<
+                T: Real,
+                F: YieldTermStructure<T> + ?Sized,
+                SD: YieldTermStructure<T> + ?Sized,
+                BD: YieldTermStructure<T> + ?Sized,
+            >(
+                &self,
+                as_of: Date,
+                settlement: Date,
+                forward: &F,
+                swap_discount: &SD,
+                bond_discount: &BD,
+                curve_clock: &DayCounter,
+                fixings: &BTreeMap<Date, f64>,
+                pricer: &CmsCouponPricer<T>,
+            ) -> Result<T, DatedCmsBondError> {
+                Ok(self
+                    .settlement_valuation(
+                        as_of,
+                        settlement,
+                        forward,
+                        swap_discount,
+                        bond_discount,
+                        curve_clock,
+                        fixings,
+                        pricer,
+                    )?
+                    .$name)
+            }
+        )+
+    };
+}
+
 impl DatedCmsRateBond {
     pub fn try_new(
         issue_date: Date,
@@ -1553,7 +1590,7 @@ impl DatedCmsRateBond {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn accrued_amount<
+    fn settlement_valuation<
         T: Real,
         F: YieldTermStructure<T> + ?Sized,
         SD: YieldTermStructure<T> + ?Sized,
@@ -1568,129 +1605,24 @@ impl DatedCmsRateBond {
         curve_clock: &DayCounter,
         fixings: &BTreeMap<Date, f64>,
         pricer: &CmsCouponPricer<T>,
-    ) -> Result<T, DatedCmsBondError> {
-        Ok(self
-            .value(
-                as_of,
-                SwapValuationDates {
-                    settlement,
-                    npv_date: as_of,
-                    include_settlement_payments: false,
-                },
-                forward,
-                swap_discount,
-                bond_discount,
-                curve_clock,
-                fixings,
-                pricer,
-            )?
-            .accrued_amount)
+    ) -> Result<DatedCmsBondValuation<T>, DatedCmsBondError> {
+        self.value(
+            as_of,
+            SwapValuationDates {
+                settlement,
+                npv_date: as_of,
+                include_settlement_payments: false,
+            },
+            forward,
+            swap_discount,
+            bond_discount,
+            curve_clock,
+            fixings,
+            pricer,
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn accrued_per_100<
-        T: Real,
-        F: YieldTermStructure<T> + ?Sized,
-        SD: YieldTermStructure<T> + ?Sized,
-        BD: YieldTermStructure<T> + ?Sized,
-    >(
-        &self,
-        as_of: Date,
-        settlement: Date,
-        forward: &F,
-        swap_discount: &SD,
-        bond_discount: &BD,
-        curve_clock: &DayCounter,
-        fixings: &BTreeMap<Date, f64>,
-        pricer: &CmsCouponPricer<T>,
-    ) -> Result<T, DatedCmsBondError> {
-        Ok(self
-            .value(
-                as_of,
-                SwapValuationDates {
-                    settlement,
-                    npv_date: as_of,
-                    include_settlement_payments: false,
-                },
-                forward,
-                swap_discount,
-                bond_discount,
-                curve_clock,
-                fixings,
-                pricer,
-            )?
-            .accrued_per_100)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn dirty_price<
-        T: Real,
-        F: YieldTermStructure<T> + ?Sized,
-        SD: YieldTermStructure<T> + ?Sized,
-        BD: YieldTermStructure<T> + ?Sized,
-    >(
-        &self,
-        as_of: Date,
-        settlement: Date,
-        forward: &F,
-        swap_discount: &SD,
-        bond_discount: &BD,
-        curve_clock: &DayCounter,
-        fixings: &BTreeMap<Date, f64>,
-        pricer: &CmsCouponPricer<T>,
-    ) -> Result<T, DatedCmsBondError> {
-        Ok(self
-            .value(
-                as_of,
-                SwapValuationDates {
-                    settlement,
-                    npv_date: as_of,
-                    include_settlement_payments: false,
-                },
-                forward,
-                swap_discount,
-                bond_discount,
-                curve_clock,
-                fixings,
-                pricer,
-            )?
-            .dirty_price)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn clean_price<
-        T: Real,
-        F: YieldTermStructure<T> + ?Sized,
-        SD: YieldTermStructure<T> + ?Sized,
-        BD: YieldTermStructure<T> + ?Sized,
-    >(
-        &self,
-        as_of: Date,
-        settlement: Date,
-        forward: &F,
-        swap_discount: &SD,
-        bond_discount: &BD,
-        curve_clock: &DayCounter,
-        fixings: &BTreeMap<Date, f64>,
-        pricer: &CmsCouponPricer<T>,
-    ) -> Result<T, DatedCmsBondError> {
-        Ok(self
-            .value(
-                as_of,
-                SwapValuationDates {
-                    settlement,
-                    npv_date: as_of,
-                    include_settlement_payments: false,
-                },
-                forward,
-                swap_discount,
-                bond_discount,
-                curve_clock,
-                fixings,
-                pricer,
-            )?
-            .clean_price)
-    }
+    cms_settlement_getters!(accrued_amount, accrued_per_100, dirty_price, clean_price);
 
     #[allow(clippy::too_many_arguments)]
     pub fn npv<

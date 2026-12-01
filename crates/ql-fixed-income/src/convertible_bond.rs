@@ -4972,7 +4972,7 @@ pub enum ConvertibleBondError {
 
 // Integral of exp(-rate * t), with its AD derivative intact at rate = 0.
 pub(crate) fn annuity<T: Real>(rate: T, time: T) -> T {
-    time * crate::mbs_and_cpi::decay_ratio(rate * time)
+    time * ql_math::ou_moments::decay_ratio(rate * time)
 }
 
 impl<T: Real> JumpDistributionSpec<T> {

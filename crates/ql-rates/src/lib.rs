@@ -108,3 +108,16 @@ pub use dated_nonstandard_swaption::*;
 
 pub mod dated_structured_coupons;
 pub use dated_structured_coupons::*;
+
+pub(crate) fn positive_period_months(p: ql_time::Period) -> Option<i32> {
+    let m = match p {
+        ql_time::Period::Months(n) => Some(n),
+        ql_time::Period::Years(n) => n.checked_mul(12),
+        ql_time::Period::Frequency(n, f) => {
+            let fm = f.months();
+            (fm > 0).then(|| n.checked_mul(fm)).flatten()
+        }
+        _ => None,
+    };
+    m.filter(|&n| n >= 1)
+}

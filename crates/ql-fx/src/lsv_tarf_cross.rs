@@ -6,6 +6,7 @@
 //! is the discrete-transpose invariant used by the production ADI operator.
 
 use ql_ad::{Real, try_ift_lift_1d};
+use ql_math::ou_moments::decay_ratio;
 use ql_math::{norm_cdf, norm_pdf};
 use thiserror::Error;
 
@@ -537,14 +538,6 @@ pub struct NdfLagConvexityReport<T: Real = f64> {
     pub convexity_factor: T,
     pub smile_shift: T,
     pub settlement_lag: T,
-}
-fn decay_ratio<T: Real>(a: T) -> T {
-    let x = a.val();
-    if x.abs() < 1e-6 {
-        T::one() - a * 0.5 + a * a / 6.0 - a * a * a / 24.0
-    } else {
-        (T::one() - (-a).exp()) / a
-    }
 }
 pub fn try_ndf_lag_convexity_forward<T: Real>(
     s: &NdfSettlementLagSpec<T>,

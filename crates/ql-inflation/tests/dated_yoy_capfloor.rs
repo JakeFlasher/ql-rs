@@ -30,6 +30,79 @@ struct QlUkYoyFixture {
     yoy_curve: MonthlyYoyCurve<f64>,
 }
 
+impl QlUkYoyFixture {
+    fn pay(&self) -> SwapPayment<'_> {
+        SwapPayment {
+            calendar: &self.cal,
+            convention: B::ModifiedFollowing,
+            lag_business_days: 0,
+        }
+    }
+
+    fn vol_base(&self) -> Date {
+        yoy_vol_base_date(self.eval_date, 2, CpiInterpolation::Flat).unwrap()
+    }
+
+    fn build_cf(
+        &self,
+        sched: &ql_time::Schedule,
+        gearing: f64,
+        spread: f64,
+        strikes: DatedYoyStrike<f64>,
+    ) -> DatedYoyCapFloor<f64> {
+        DatedYoyCapFloor::from_schedule(
+            sched,
+            DatedYoyCapFloorTerms {
+                index: YoySwapIndex::Ratio(self.idx.clone()),
+                notional: 1_000_000.0,
+                yoy_tenor: Period::Years(1),
+                yoy_clock: self.dc.clone(),
+                yoy_payment: self.pay(),
+                observation_lag_months: 2,
+                interpolation: CpiInterpolation::Flat,
+                gearing,
+                spread,
+                strikes,
+            },
+        )
+        .unwrap()
+    }
+
+    fn price_cf(
+        &self,
+        cf: &DatedYoyCapFloor<f64>,
+        model: YoyVolModel<f64>,
+        vol: f64,
+    ) -> DatedYoyCapFloorValue<f64> {
+        cf.price(
+            self.eval_date,
+            YoyHistory::Ratio(&self.history),
+            &self.discount,
+            &self.discount_dc,
+            SwapValuationDates::at(self.eval_date),
+            model,
+            self.vol_base(),
+            &self.dc,
+            |m| Ok(self.yoy_curve.monthly_rate(m)?),
+            None,
+            |_, _| Ok(vol),
+        )
+        .unwrap()
+    }
+
+    fn price_uk_cf(
+        &self,
+        sched: &ql_time::Schedule,
+        gearing: f64,
+        spread: f64,
+        strikes: DatedYoyStrike<f64>,
+        model: YoyVolModel<f64>,
+        vol: f64,
+    ) -> DatedYoyCapFloorValue<f64> {
+        self.price_cf(&self.build_cf(sched, gearing, spread, strikes), model, vol)
+    }
+}
+
 fn build_ql_uk_fixture() -> QlUkYoyFixture {
     let cal = Arc::new(BitsetCalendar::uk_settlement());
     let eval_date = cal.adjust(d(2007, 8, 13), B::ModifiedFollowing);
@@ -143,13 +216,9 @@ fn quantlib_cached_yoy_cap_floor_values_parity_and_collar_consistency() {
             .rule(DateGenerationRule::Forward)
             .try_build()
             .unwrap();
-    let pay = SwapPayment {
-        calendar: &f.cal,
-        convention: B::ModifiedFollowing,
-        lag_business_days: 0,
-    };
+    let pay = f.pay();
     let val_dates = SwapValuationDates::at(f.eval_date);
-    let vol_base = yoy_vol_base_date(f.eval_date, 2, CpiInterpolation::Flat).unwrap();
+    let vol_base = f.vol_base();
     assert_eq!(vol_base, d(2007, 6, 1));
 
     // Exact compiled C++ QuantLib 2bcbddf 5Y UK RPI YoY CapFloor values
@@ -176,103 +245,36 @@ fn quantlib_cached_yoy_cap_floor_values_parity_and_collar_consistency() {
     ];
 
     for (model, exp_cap, exp_floor, tol) in cached {
-        let build = |strikes| {
-            DatedYoyCapFloor::from_schedule(
-                &sched_5y,
-                DatedYoyCapFloorTerms {
-                    index: YoySwapIndex::Ratio(f.idx.clone()),
-                    notional: 1_000_000.0,
-                    yoy_tenor: Period::Years(1),
-                    yoy_clock: f.dc.clone(),
-                    yoy_payment: pay,
-                    observation_lag_months: 2,
-                    interpolation: CpiInterpolation::Flat,
-                    gearing: 1.0,
-                    spread: 0.0,
-                    strikes,
-                },
-            )
-            .unwrap()
-        };
-        let cap = build(DatedYoyStrike::Cap(0.0295));
-        let floor = build(DatedYoyStrike::Floor(0.0295));
-        let collar = build(DatedYoyStrike::Collar {
-            cap: 0.0295,
-            floor: 0.0295,
-        });
-
-        let p_cap = cap
-            .price(
-                f.eval_date,
-                YoyHistory::Ratio(&f.history),
-                &f.discount,
-                &f.discount_dc,
-                val_dates,
-                model,
-                vol_base,
-                &f.dc,
-                |m| Ok(f.yoy_curve.monthly_rate(m)?),
-                None,
-                |_, _| Ok(0.01),
-            )
-            .unwrap();
-        let p_floor = floor
-            .price(
-                f.eval_date,
-                YoyHistory::Ratio(&f.history),
-                &f.discount,
-                &f.discount_dc,
-                val_dates,
-                model,
-                vol_base,
-                &f.dc,
-                |m| Ok(f.yoy_curve.monthly_rate(m)?),
-                None,
-                |_, _| Ok(0.01),
-            )
-            .unwrap();
-        let p_collar = collar
-            .price(
-                f.eval_date,
-                YoyHistory::Ratio(&f.history),
-                &f.discount,
-                &f.discount_dc,
-                val_dates,
-                model,
-                vol_base,
-                &f.dc,
-                |m| Ok(f.yoy_curve.monthly_rate(m)?),
-                None,
-                |_, _| Ok(0.01),
-            )
-            .unwrap();
+        let cap = f.build_cf(&sched_5y, 1.0, 0.0, DatedYoyStrike::Cap(0.0295));
+        let p_cap = f.price_cf(&cap, model, 0.01);
+        let p_floor = f.price_uk_cf(
+            &sched_5y,
+            1.0,
+            0.0,
+            DatedYoyStrike::Floor(0.0295),
+            model,
+            0.01,
+        );
+        let p_collar = f.price_uk_cf(
+            &sched_5y,
+            1.0,
+            0.0,
+            DatedYoyStrike::Collar {
+                cap: 0.0295,
+                floor: 0.0295,
+            },
+            model,
+            0.01,
+        );
 
         near(p_cap.npv, exp_cap, tol);
         near(p_floor.npv, exp_floor, tol);
         near(p_cap.npv - p_floor.npv, p_collar.npv, 1e-10);
 
         // Sum of individual optionlet(m) slices equals full cap NPV.
-        let mut sum_lets = 0.0;
-        for m in 0..cap.optionlets().len() {
-            sum_lets += cap
-                .optionlet(m)
-                .unwrap()
-                .price(
-                    f.eval_date,
-                    YoyHistory::Ratio(&f.history),
-                    &f.discount,
-                    &f.discount_dc,
-                    val_dates,
-                    model,
-                    vol_base,
-                    &f.dc,
-                    |dt| Ok(f.yoy_curve.monthly_rate(dt)?),
-                    None,
-                    |_, _| Ok(0.01),
-                )
-                .unwrap()
-                .npv;
-        }
+        let sum_lets: f64 = (0..cap.optionlets().len())
+            .map(|m| f.price_cf(&cap.optionlet(m).unwrap(), model, 0.01).npv)
+            .sum();
         near(sum_lets, p_cap.npv, 1e-11);
     }
 
@@ -324,40 +326,15 @@ fn quantlib_cached_yoy_cap_floor_values_parity_and_collar_consistency() {
                 YoyVolModel::unit_displaced_black(),
                 YoyVolModel::Bachelier,
             ] {
-                let make_cf = |s| {
-                    DatedYoyCapFloor::from_schedule(
-                        &sched,
-                        DatedYoyCapFloorTerms {
-                            index: YoySwapIndex::Ratio(f.idx.clone()),
-                            notional: 1_000_000.0,
-                            yoy_tenor: Period::Years(1),
-                            yoy_clock: f.dc.clone(),
-                            yoy_payment: pay,
-                            observation_lag_months: 2,
-                            interpolation: CpiInterpolation::Flat,
-                            gearing: 1.0,
-                            spread: 0.0,
-                            strikes: s,
-                        },
-                    )
-                    .unwrap()
-                    .price(
-                        f.eval_date,
-                        YoyHistory::Ratio(&f.history),
-                        &f.discount,
-                        &f.discount_dc,
-                        val_dates,
-                        model,
-                        vol_base,
-                        &f.dc,
-                        |m| Ok(f.yoy_curve.monthly_rate(m)?),
-                        None,
-                        |_, _| Ok(0.015),
-                    )
-                    .unwrap()
-                };
-                let c = make_cf(DatedYoyStrike::Cap(strike));
-                let fl = make_cf(DatedYoyStrike::Floor(strike));
+                let c = f.price_uk_cf(&sched, 1.0, 0.0, DatedYoyStrike::Cap(strike), model, 0.015);
+                let fl = f.price_uk_cf(
+                    &sched,
+                    1.0,
+                    0.0,
+                    DatedYoyStrike::Floor(strike),
+                    model,
+                    0.015,
+                );
                 near(c.npv - fl.npv, sw_val.npv, 1e-8);
                 near(
                     c.atm_yoy_swap_rate.unwrap(),
@@ -379,13 +356,9 @@ fn capped_floored_yoy_coupons_decompose_for_positive_and_negative_gearing() {
         .rule(DateGenerationRule::Forward)
         .try_build()
         .unwrap();
-    let pay = SwapPayment {
-        calendar: &f.cal,
-        convention: B::ModifiedFollowing,
-        lag_business_days: 0,
-    };
+    let pay = f.pay();
     let val_dates = SwapValuationDates::at(f.eval_date);
-    let vol_base = yoy_vol_base_date(f.eval_date, 2, CpiInterpolation::Flat).unwrap();
+    let vol_base = f.vol_base();
     let floor_k = 0.05;
     let cap_k = 0.10;
 
@@ -430,37 +403,8 @@ fn capped_floored_yoy_coupons_decompose_for_positive_and_negative_gearing() {
             };
 
             let opt_leg = |strikes| {
-                DatedYoyCapFloor::from_schedule(
-                    &sched,
-                    DatedYoyCapFloorTerms {
-                        index: YoySwapIndex::Ratio(f.idx.clone()),
-                        notional: 1_000_000.0,
-                        yoy_tenor: Period::Years(1),
-                        yoy_clock: f.dc.clone(),
-                        yoy_payment: pay,
-                        observation_lag_months: 2,
-                        interpolation: CpiInterpolation::Flat,
-                        gearing,
-                        spread,
-                        strikes,
-                    },
-                )
-                .unwrap()
-                .price(
-                    f.eval_date,
-                    YoyHistory::Ratio(&f.history),
-                    &f.discount,
-                    &f.discount_dc,
-                    val_dates,
-                    model,
-                    vol_base,
-                    &f.dc,
-                    |m| Ok(f.yoy_curve.monthly_rate(m)?),
-                    None,
-                    |_, _| Ok(0.01),
-                )
-                .unwrap()
-                .npv
+                f.price_uk_cf(&sched, gearing, spread, strikes, model, 0.01)
+                    .npv
             };
 
             let capped = cf_leg(Some(cap_k), None);
@@ -674,60 +618,30 @@ fn dual2_greeks_match_finite_differences_across_yoy_vol_models() {
     };
     let v_base = yoy_vol_base_date(as_of, 3, CpiInterpolation::Linear).unwrap();
 
-    for (which, shift) in [(0, 0.0), (1, 1.0), (2, 0.0)] {
-        let price_with = |r_disc: f64, fwd: f64, sig: f64| -> f64 {
-            let model = match which {
-                0 => YoyVolModel::Black,
-                1 => YoyVolModel::ShiftedBlack { shift },
-                _ => YoyVolModel::Bachelier,
-            };
-            let cf = DatedYoyCapFloor::from_schedule(
-                &sched,
-                DatedYoyCapFloorTerms {
-                    index: YoySwapIndex::Quoted(idx.clone()),
-                    notional: 1e6,
-                    yoy_tenor: Period::Years(1),
-                    yoy_clock: dc.clone(),
-                    yoy_payment: pay,
-                    observation_lag_months: 3,
-                    interpolation: CpiInterpolation::Linear,
-                    gearing: 1.25,
-                    spread: 0.002,
-                    strikes: DatedYoyStrike::Collar {
-                        cap: 0.042,
-                        floor: 0.018,
-                    },
-                },
-            )
-            .unwrap();
-            cf.price(
-                as_of,
-                YoyHistory::Quoted(&hist),
-                &FlatForwardCurve::new(as_of, r_disc),
-                &dc,
-                SwapValuationDates::at(as_of),
-                model,
-                v_base,
-                &dc,
-                |_| Ok(fwd),
-                None,
-                |_, _| Ok(sig),
-            )
-            .unwrap()
-            .npv
-        };
-
-        type J = Dual2<3>;
-        let p0 = [0.035, 0.026, 0.014];
-        let model_j: YoyVolModel<J> = match which {
+    #[allow(clippy::too_many_arguments)]
+    fn eval_collar<T: Real>(
+        as_of: Date,
+        idx: &MonthlyCpiIndex,
+        dc: &DayCounter,
+        pay: SwapPayment<'_>,
+        hist: &MonthlyYoyHistory,
+        sched: &ql_time::Schedule,
+        v_base: Date,
+        which: usize,
+        shift: f64,
+        r_disc: T,
+        fwd: T,
+        sig: T,
+    ) -> T {
+        let model = match which {
             0 => YoyVolModel::Black,
             1 => YoyVolModel::ShiftedBlack {
-                shift: J::from_f64(shift),
+                shift: T::from_f64(shift),
             },
             _ => YoyVolModel::Bachelier,
         };
-        let cf_j = DatedYoyCapFloor::from_schedule(
-            &sched,
+        DatedYoyCapFloor::from_schedule(
+            sched,
             DatedYoyCapFloorTerms {
                 index: YoySwapIndex::Quoted(idx.clone()),
                 notional: 1e6,
@@ -736,31 +650,55 @@ fn dual2_greeks_match_finite_differences_across_yoy_vol_models() {
                 yoy_payment: pay,
                 observation_lag_months: 3,
                 interpolation: CpiInterpolation::Linear,
-                gearing: J::from_f64(1.25),
-                spread: J::from_f64(0.002),
+                gearing: T::from_f64(1.25),
+                spread: T::from_f64(0.002),
                 strikes: DatedYoyStrike::Collar {
-                    cap: J::from_f64(0.042),
-                    floor: J::from_f64(0.018),
+                    cap: T::from_f64(0.042),
+                    floor: T::from_f64(0.018),
                 },
             },
         )
-        .unwrap();
-        let jet = cf_j
-            .price(
-                as_of,
-                YoyHistory::Quoted(&hist),
-                &FlatForwardCurve::new(as_of, J::variable(p0[0], 0)),
-                &dc,
-                SwapValuationDates::at(as_of),
-                model_j,
-                v_base,
-                &dc,
-                |_| Ok(J::variable(p0[1], 1)),
-                None,
-                |_, _| Ok(J::variable(p0[2], 2)),
+        .unwrap()
+        .price(
+            as_of,
+            YoyHistory::Quoted(hist),
+            &FlatForwardCurve::new(as_of, r_disc),
+            dc,
+            SwapValuationDates::at(as_of),
+            model,
+            v_base,
+            dc,
+            |_| Ok(fwd),
+            None,
+            |_, _| Ok(sig),
+        )
+        .unwrap()
+        .npv
+    }
+
+    for (which, shift) in [(0, 0.0), (1, 1.0), (2, 0.0)] {
+        let price_with = |r_disc: f64, fwd: f64, sig: f64| -> f64 {
+            eval_collar(
+                as_of, &idx, &dc, pay, &hist, &sched, v_base, which, shift, r_disc, fwd, sig,
             )
-            .unwrap()
-            .npv;
+        };
+
+        type J = Dual2<3>;
+        let p0 = [0.035, 0.026, 0.014];
+        let jet = eval_collar(
+            as_of,
+            &idx,
+            &dc,
+            pay,
+            &hist,
+            &sched,
+            v_base,
+            which,
+            shift,
+            J::variable(p0[0], 0),
+            J::variable(p0[1], 1),
+            J::variable(p0[2], 2),
+        );
 
         let base_val = price_with(p0[0], p0[1], p0[2]);
         near(jet.val, base_val, 1e-9);
@@ -789,48 +727,20 @@ fn dual2_greeks_match_finite_differences_across_yoy_vol_models() {
 
         // Also check Dual<3> exact agreement with Dual2<3>.d1!
         type D1 = Dual<3>;
-        let model_d1: YoyVolModel<D1> = match which {
-            0 => YoyVolModel::Black,
-            1 => YoyVolModel::ShiftedBlack {
-                shift: D1::from_f64(shift),
-            },
-            _ => YoyVolModel::Bachelier,
-        };
-        let cf_d1 = DatedYoyCapFloor::from_schedule(
+        let d1_val = eval_collar(
+            as_of,
+            &idx,
+            &dc,
+            pay,
+            &hist,
             &sched,
-            DatedYoyCapFloorTerms {
-                index: YoySwapIndex::Quoted(idx.clone()),
-                notional: 1e6,
-                yoy_tenor: Period::Years(1),
-                yoy_clock: dc.clone(),
-                yoy_payment: pay,
-                observation_lag_months: 3,
-                interpolation: CpiInterpolation::Linear,
-                gearing: D1::from_f64(1.25),
-                spread: D1::from_f64(0.002),
-                strikes: DatedYoyStrike::Collar {
-                    cap: D1::from_f64(0.042),
-                    floor: D1::from_f64(0.018),
-                },
-            },
-        )
-        .unwrap();
-        let d1_val = cf_d1
-            .price(
-                as_of,
-                YoyHistory::Quoted(&hist),
-                &FlatForwardCurve::new(as_of, D1::variable(p0[0], 0)),
-                &dc,
-                SwapValuationDates::at(as_of),
-                model_d1,
-                v_base,
-                &dc,
-                |_| Ok(D1::variable(p0[1], 1)),
-                None,
-                |_, _| Ok(D1::variable(p0[2], 2)),
-            )
-            .unwrap()
-            .npv;
+            v_base,
+            which,
+            shift,
+            D1::variable(p0[0], 0),
+            D1::variable(p0[1], 1),
+            D1::variable(p0[2], 2),
+        );
         assert_eq!(d1_val.val.to_bits(), jet.val.to_bits());
         for a in 0..3 {
             near(d1_val.d[a], jet.d1[a], 1e-13 * jet.d1[a].abs().max(1.0));

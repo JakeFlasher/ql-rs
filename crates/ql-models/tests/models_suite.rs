@@ -1435,3 +1435,275 @@ fn rough_calibration_full_vector_implicit_hessian() {
     assert!(try_evaluate_jacquier_chebyshev_rough_vol_surrogate(&bad).is_err());
     assert!(r.calibrated_eta.all_lanes_finite());
 }
+
+#[test]
+fn jamshidian_dual_and_tape_hessians_match_exact_bond_option_identity() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope};
+    use ql_curves::FlatForwardCurve;
+    use ql_models::HullWhite1F;
+    use ql_time::Date;
+
+    fn single_payment_prices<T: Real>([a, sigma, rate, fixed]: [T; 4], payer: bool) -> (T, T) {
+        let model = HullWhite1F { a, sigma };
+        let curve = FlatForwardCurve::new(Date(0), rate);
+        let cashflow = fixed * 2.0 + T::one();
+        let actual = model
+            .swaption_jamshidian(&curve, 1.0, &[3.0], &[2.0], fixed, payer)
+            .unwrap();
+        // A one-payment swaption is exactly a bond option with strike 1/c.
+        let reference =
+            cashflow * model.zcb_call_put(&curve, 1.0, 3.0, T::one() / cashflow, !payer);
+        (actual, reference)
+    }
+
+    fn close(actual: f64, expected: f64) {
+        assert!((actual - expected).abs() < 1e-11, "{actual} != {expected}");
+    }
+
+    for values in [[0.08, 0.012, 0.03, 0.04], [0.0, 0.03, -0.01, 0.02]] {
+        for payer in [false, true] {
+            let (dual2, reference) = single_payment_prices(
+                std::array::from_fn(|i| Dual2::<4>::variable(values[i], i)),
+                payer,
+            );
+            let (dual, _) = single_payment_prices(
+                std::array::from_fn(|i| Dual::<4>::variable(values[i], i)),
+                payer,
+            );
+            let guard = TapeScope::guard_with_hessian();
+            let vars = TapeScope::with_active(|t| values.map(|v| t.input(v)));
+            let (out, _) = single_payment_prices(vars, payer);
+            let (value, gradient, hessian) =
+                guard.stop().unwrap().value_grad_and_hessian(&out, &vars);
+            close(value, reference.val);
+            close(dual.val, reference.val);
+            close(dual2.val, reference.val);
+            for (i, row) in hessian.iter().enumerate() {
+                close(gradient[i], reference.d1[i]);
+                close(dual.d[i], reference.d1[i]);
+                close(dual2.d1[i], reference.d1[i]);
+                for (j, &entry) in row.iter().enumerate() {
+                    close(entry, reference.d2[i][j]);
+                    close(dual2.d2[i][j], reference.d2[i][j]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn public_rough_surrogate_has_finite_damped_fallback_for_duplicate_strikes() {
+    use ql_ad::Real;
+    use ql_models::{
+        JacquierDeepRoughVolSurrogateSpec, evaluate_jacquier_chebyshev_rough_vol_surrogate,
+        try_evaluate_jacquier_chebyshev_rough_vol_surrogate,
+    };
+
+    let spec = JacquierDeepRoughVolSurrogateSpec {
+        forward: 100.0,
+        maturity: 1.0,
+        initial_var_xi0: 0.04,
+        hurst_h: 0.1,
+        vol_of_vol_eta: 0.4,
+        spot_vol_corr_rho: -0.5,
+        target_market_vols_3_strikes: [0.20, 0.21, 0.22],
+        log_moneyness_strikes: [0.0, 0.0, 0.0],
+    };
+    assert_eq!(
+        try_evaluate_jacquier_chebyshev_rough_vol_surrogate(&spec),
+        Err("singular rough calibration Jacobian")
+    );
+    let report = evaluate_jacquier_chebyshev_rough_vol_surrogate(&spec);
+    assert!(report.surrogate_smile_vols.iter().all(|x| x.is_finite()));
+    assert!(report.post_calibration_rmse.is_finite());
+
+    type D = ql_ad::Dual<2>;
+    let dual = JacquierDeepRoughVolSurrogateSpec {
+        forward: D::variable(100.0, 0),
+        maturity: D::variable(1.0, 1),
+        initial_var_xi0: D::from_value(0.04),
+        hurst_h: D::from_value(0.1),
+        vol_of_vol_eta: D::from_value(0.4),
+        spot_vol_corr_rho: D::from_value(-0.5),
+        target_market_vols_3_strikes: [
+            D::from_value(0.20),
+            D::from_value(0.21),
+            D::from_value(0.22),
+        ],
+        log_moneyness_strikes: [D::from_value(0.0), D::from_value(0.0), D::from_value(0.0)],
+    };
+    let dual_report = evaluate_jacquier_chebyshev_rough_vol_surrogate(&dual);
+    assert!(dual_report.post_calibration_rmse.val().is_finite());
+    assert!(
+        (dual_report.surrogate_smile_vols[0].val() - report.surrogate_smile_vols[0]).abs() < 1e-14
+    );
+
+    type D2 = ql_ad::Dual2<1>;
+    let dual2 = JacquierDeepRoughVolSurrogateSpec {
+        forward: D2::from_value(100.0),
+        maturity: D2::from_value(1.0),
+        initial_var_xi0: D2::from_value(0.04),
+        hurst_h: D2::variable(0.1, 0),
+        vol_of_vol_eta: D2::from_value(0.4),
+        spot_vol_corr_rho: D2::from_value(-0.5),
+        target_market_vols_3_strikes: [
+            D2::from_value(0.20),
+            D2::from_value(0.21),
+            D2::from_value(0.22),
+        ],
+        log_moneyness_strikes: [
+            D2::from_value(0.0),
+            D2::from_value(0.0),
+            D2::from_value(0.0),
+        ],
+    };
+    let dual2_report = evaluate_jacquier_chebyshev_rough_vol_surrogate(&dual2);
+    assert!(dual2_report.post_calibration_rmse.val().is_finite());
+    assert!((dual2_report.calibrated_hurst_h.val() - report.calibrated_hurst_h).abs() < 1e-14);
+
+    let guard = ql_ad::TapeScope::guard_with_hessian();
+    let tape_spec = ql_ad::TapeScope::with_active(|tape| JacquierDeepRoughVolSurrogateSpec {
+        forward: tape.input(100.0),
+        maturity: ql_ad::TapeVar::from_f64(1.0),
+        initial_var_xi0: ql_ad::TapeVar::from_f64(0.04),
+        hurst_h: ql_ad::TapeVar::from_f64(0.1),
+        vol_of_vol_eta: ql_ad::TapeVar::from_f64(0.4),
+        spot_vol_corr_rho: ql_ad::TapeVar::from_f64(-0.5),
+        target_market_vols_3_strikes: [
+            ql_ad::TapeVar::from_f64(0.20),
+            ql_ad::TapeVar::from_f64(0.21),
+            ql_ad::TapeVar::from_f64(0.22),
+        ],
+        log_moneyness_strikes: [
+            ql_ad::TapeVar::from_f64(0.0),
+            ql_ad::TapeVar::from_f64(0.0),
+            ql_ad::TapeVar::from_f64(0.0),
+        ],
+    });
+    let tape_report = evaluate_jacquier_chebyshev_rough_vol_surrogate(&tape_spec);
+    assert!(tape_report.post_calibration_rmse.val().is_finite());
+    drop(guard);
+}
+
+#[test]
+fn heston_and_double_heston_cos_price_c2_switch_points() {
+    use ql_ad::{Dual, Dual2, Real};
+    use ql_models::{
+        CosHestonEngine, DoubleHestonParams, HestonParams, double_heston_cos_price,
+        heston_cos_price,
+    };
+
+    type D = Dual2<4>;
+    let eng = CosHestonEngine::default();
+    let t = 5.0_f64;
+
+    let eval_single = |x: f64| {
+        let p = HestonParams {
+            v0: D::from_value(0.04),
+            theta: D::variable(0.06, 3),
+            sigma_v: D::variable(0.9, 1),
+            kappa: D::variable(x / t, 0),
+            rho: D::variable(-0.8, 2),
+        };
+        heston_cos_price(
+            D::from_value(100.0),
+            D::from_value(100.0),
+            D::from_value(t),
+            D::from_value(0.02),
+            D::from_value(0.0),
+            &p,
+            eng.n_terms,
+            eng.l_trunc,
+            true,
+        )
+    };
+    let eval_double = |x: f64| {
+        let f = HestonParams {
+            v0: D::from_value(0.04),
+            theta: D::variable(0.06, 3),
+            sigma_v: D::variable(0.9, 1),
+            kappa: D::variable(x / t, 0),
+            rho: D::variable(-0.8, 2),
+        };
+        let p = DoubleHestonParams {
+            factor1: f,
+            factor2: f,
+        };
+        double_heston_cos_price(
+            D::from_value(100.0),
+            D::from_value(100.0),
+            D::from_value(t),
+            D::from_value(0.02),
+            D::from_value(0.0),
+            &p,
+            eng.n_terms,
+            eng.l_trunc,
+            true,
+        )
+    };
+
+    // Zero kappa: finite jets, zero theta sensitivity, and Dual<1> parity.
+    for (got, label) in [(eval_single(0.0), "single"), (eval_double(0.0), "double")] {
+        assert!(got.all_lanes_finite(), "{label} x=0 not finite");
+        assert!(got.val > 0.0);
+        assert_eq!(got.d1[3], 0.0, "{label} x=0 d/dtheta");
+    }
+    let single_d1 = heston_cos_price(
+        Dual::from_value(100.0),
+        Dual::from_value(100.0),
+        Dual::from_value(t),
+        Dual::from_value(0.02),
+        Dual::from_value(0.0),
+        &HestonParams {
+            v0: Dual::from_value(0.04),
+            theta: Dual::from_value(0.06),
+            sigma_v: Dual::from_value(0.9),
+            kappa: Dual::<1>::variable(0.0, 0),
+            rho: Dual::from_value(-0.8),
+        },
+        eng.n_terms,
+        eng.l_trunc,
+        true,
+    );
+    let single_d2 = eval_single(0.0);
+    assert!((single_d1.val - single_d2.val).abs() < 1e-13);
+    assert!((single_d1.d[0] - single_d2.d1[0]).abs() < 1e-12);
+
+    // C2 continuity across every cumulant switch point x in {1e-4, 0.01, 1.0}.
+    for center in [1e-4_f64, 0.01, 1.0] {
+        for (eval, label) in [
+            (&eval_single as &dyn Fn(f64) -> D, "single"),
+            (&eval_double as &dyn Fn(f64) -> D, "double"),
+        ] {
+            let lo = eval(center.next_down());
+            let at = eval(center);
+            let hi = eval(center.next_up());
+            for jet in [lo, at, hi] {
+                assert!(jet.all_lanes_finite(), "{label} center={center}");
+            }
+            for other in [lo, hi] {
+                assert!(
+                    (other.val - at.val).abs() < 1e-11 * at.val.abs().max(1.0),
+                    "{label} center={center} val jump"
+                );
+                for i in 0..4 {
+                    assert!(
+                        (other.d1[i] - at.d1[i]).abs() < 1e-10 * at.d1[i].abs().max(1.0),
+                        "{label} center={center} d1[{i}] jump: {} vs {}",
+                        other.d1[i],
+                        at.d1[i]
+                    );
+                    for j in 0..4 {
+                        assert!(
+                            (other.d2[i][j] - at.d2[i][j]).abs()
+                                < 1e-9 * at.d2[i][j].abs().max(1.0),
+                            "{label} center={center} d2[{i}][{j}] jump: {} vs {}",
+                            other.d2[i][j],
+                            at.d2[i][j]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

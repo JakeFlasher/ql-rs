@@ -1,5 +1,5 @@
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Real, TapeScope, TapeVar};
+use ql_ad::{Real, TapeGuard, TapeScope, TapeVar};
 use ql_curves::YieldTermStructure;
 use ql_math::brent_solve;
 use ql_time::Date;
@@ -783,6 +783,18 @@ impl CalibratedCreditCurve {
             recovery_rate,
         })
     }
+    fn project_hazard_adjoint(
+        &self,
+        total: TapeVar<f64>,
+        vars: &[TapeVar<f64>],
+        guard: TapeGuard,
+    ) -> (f64, Vec<f64>) {
+        let adj = TapeScope::gradient_from(total);
+        let gradient: Vec<f64> = vars.iter().map(|v| adj.gradient(*v)).collect();
+        let _ = guard.stop();
+        let q = self.sensitivity.transpose() * DVector::from_vec(gradient);
+        (total.val, q.iter().copied().collect())
+    }
     pub fn value_and_par_cs01<F>(&self, f: F) -> (f64, Vec<f64>)
     where
         F: FnOnce(&SurvivalProbabilityCurve<TapeVar<f64>>) -> TapeVar<f64>,
@@ -796,11 +808,7 @@ impl CalibratedCreditCurve {
             .collect();
         let c = self.curve.to_ad(&vars);
         let out = f(&c);
-        let adj = TapeScope::gradient_from(out);
-        let g: Vec<f64> = vars.iter().map(|v| adj.gradient(*v)).collect();
-        let _ = guard.stop();
-        let q = self.sensitivity.transpose() * DVector::from_vec(g);
-        (out.val, q.iter().copied().collect())
+        self.project_hazard_adjoint(out, &vars, guard)
     }
 
     /// Price a portfolio of CDSs and map its hazard-rate adjoint to par
@@ -878,6 +886,47 @@ impl CalibratedCreditCurve {
                 .and_then(|i| q_cache.get(i).copied())
                 .unwrap_or_else(TapeVar::zero)
         };
+        let integrate_interval = |pillar_idx: &mut usize,
+                                  p0: &mut f64,
+                                  q0: &mut TapeVar<f64>,
+                                  prev: f64,
+                                  end: f64|
+         -> (TapeVar<f64>, TapeVar<f64>) {
+            while *pillar_idx < n_pillars && self.curve.pillar_times[*pillar_idx] <= prev {
+                *pillar_idx += 1;
+            }
+            let mut a = prev;
+            let mut protection = TapeVar::from_f64(0.0);
+            let mut accrual = TapeVar::from_f64(0.0);
+            while a < end {
+                let segment = (*pillar_idx).min(n_pillars.saturating_sub(1));
+                let next = self
+                    .curve
+                    .pillar_times
+                    .get(*pillar_idx)
+                    .copied()
+                    .filter(|_| n_pillars > 0);
+                let b = next.filter(|&x| x < end).unwrap_or(end);
+                let q1 = lookup(b);
+                let p1 = discount.discount_factor(b);
+                let hh = vars.get(segment).copied().unwrap_or_else(TapeVar::zero) * (b - a);
+                let (pr, ao) = interval_terms_from_values(
+                    [TapeVar::from_f64(*p0), TapeVar::from_f64(p1), *q0, q1, hh],
+                    a,
+                    b,
+                    prev,
+                );
+                protection += pr;
+                accrual += ao;
+                *p0 = p1;
+                *q0 = q1;
+                a = b;
+                if next == Some(b) {
+                    *pillar_idx += 1;
+                }
+            }
+            (protection, accrual)
+        };
 
         // The common institutional CDS strip is a regular schedule starting
         // at time zero.  Build cumulative unit protection, accrual-on-default
@@ -895,7 +944,9 @@ impl CalibratedCreditCurve {
             });
             regular.then_some(dt)
         });
-        if let Some(dt) = regular_dt {
+        let q0_init = lookup(0.0);
+        let p0_init = discount.discount_factor(0.0);
+        let total = if let Some(dt) = regular_dt {
             let max_n = portfolio
                 .iter()
                 .map(|trade| trade.payment_times.len())
@@ -904,47 +955,15 @@ impl CalibratedCreditCurve {
             let mut prot = vec![TapeVar::from_f64(0.0); max_n + 1];
             let mut aod = vec![TapeVar::from_f64(0.0); max_n + 1];
             let mut prem = vec![TapeVar::from_f64(0.0); max_n + 1];
-            let mut q0 = lookup(0.0);
-            let mut p0 = discount.discount_factor(0.0);
+            let mut q0 = q0_init;
+            let mut p0 = p0_init;
             let mut pillar_idx = 0usize;
             for n in 0..max_n {
                 let prev = n as f64 * dt;
                 let end = (n as f64 + 1.0) * dt;
-                while pillar_idx < n_pillars && self.curve.pillar_times[pillar_idx] <= prev {
-                    pillar_idx += 1;
-                }
-                let mut a = prev;
-                let mut protection = TapeVar::from_f64(0.0);
-                let mut accrual = TapeVar::from_f64(0.0);
-                while a < end {
-                    let segment = pillar_idx.min(n_pillars.saturating_sub(1));
-                    let next = self
-                        .curve
-                        .pillar_times
-                        .get(pillar_idx)
-                        .copied()
-                        .filter(|_| n_pillars > 0);
-                    let b = next.filter(|&x| x < end).unwrap_or(end);
-                    let q1 = lookup(b);
-                    let p1 = discount.discount_factor(b);
-                    let hh = vars.get(segment).copied().unwrap_or_else(TapeVar::zero) * (b - a);
-                    let (pr, ao) = interval_terms_from_values(
-                        [TapeVar::from_f64(p0), TapeVar::from_f64(p1), q0, q1, hh],
-                        a,
-                        b,
-                        prev,
-                    );
-                    protection += pr;
-                    accrual += ao;
-                    p0 = p1;
-                    q0 = q1;
-                    a = b;
-                    if next == Some(b) {
-                        pillar_idx += 1;
-                    }
-                }
-                let p_end = TapeVar::from_f64(p0);
-                prem[n + 1] = prem[n] + dt * p_end * q0;
+                let (protection, accrual) =
+                    integrate_interval(&mut pillar_idx, &mut p0, &mut q0, prev, end);
+                prem[n + 1] = prem[n] + dt * TapeVar::from_f64(p0) * q0;
                 prot[n + 1] = prot[n] + protection;
                 aod[n + 1] = aod[n] + accrual;
             }
@@ -960,75 +979,40 @@ impl CalibratedCreditCurve {
                     -net
                 };
             }
-            let adj = TapeScope::gradient_from(total);
-            let gradient: Vec<f64> = vars.iter().map(|v| adj.gradient(*v)).collect();
-            let _ = guard.stop();
-            let q = self.sensitivity.transpose() * DVector::from_vec(gradient);
-            return (total.val, q.iter().copied().collect());
-        }
-
-        let q0_init = lookup(0.0);
-        let p0_init = discount.discount_factor(0.0);
-        let mut total = TapeVar::from_f64(0.0);
-        for cds in portfolio {
-            let mut protection_unit = TapeVar::from_f64(0.0);
-            let mut aod_unit = TapeVar::from_f64(0.0);
-            let mut premium_unit = TapeVar::from_f64(0.0);
-            let mut prev = 0.0;
-            let mut q0 = q0_init;
-            let mut p0 = p0_init;
-            let one_minus_rec = TapeVar::from_f64(1.0 - cds.recovery_rate);
-            let mut pillar_idx = 0usize;
-            for (j, &end) in cds.payment_times.iter().enumerate() {
-                let alpha = cds.accrual_fractions.get(j).copied().unwrap_or(end - prev);
-                let scale = alpha / (end - prev).max(1e-12);
-                let spread_scale = TapeVar::from_f64(cds.running_spread * scale);
-                while pillar_idx < n_pillars && self.curve.pillar_times[pillar_idx] <= prev {
-                    pillar_idx += 1;
+            total
+        } else {
+            let mut total = TapeVar::from_f64(0.0);
+            for cds in portfolio {
+                let mut protection_unit = TapeVar::from_f64(0.0);
+                let mut aod_unit = TapeVar::from_f64(0.0);
+                let mut premium_unit = TapeVar::from_f64(0.0);
+                let mut prev = 0.0;
+                let mut q0 = q0_init;
+                let mut p0 = p0_init;
+                let one_minus_rec = TapeVar::from_f64(1.0 - cds.recovery_rate);
+                let mut pillar_idx = 0usize;
+                for (j, &end) in cds.payment_times.iter().enumerate() {
+                    let alpha = cds.accrual_fractions.get(j).copied().unwrap_or(end - prev);
+                    let scale = alpha / (end - prev).max(1e-12);
+                    let spread_scale = TapeVar::from_f64(cds.running_spread * scale);
+                    let (protection, accrual) =
+                        integrate_interval(&mut pillar_idx, &mut p0, &mut q0, prev, end);
+                    protection_unit += one_minus_rec * protection;
+                    aod_unit += spread_scale * accrual;
+                    premium_unit += cds.running_spread * alpha * p0 * q0;
+                    prev = end;
                 }
-                let mut a = prev;
-                while a < end {
-                    let segment = pillar_idx.min(n_pillars.saturating_sub(1));
-                    let next = self
-                        .curve
-                        .pillar_times
-                        .get(pillar_idx)
-                        .copied()
-                        .filter(|_| n_pillars > 0);
-                    let b = next.filter(|&x| x < end).unwrap_or(end);
-                    let q1 = lookup(b);
-                    let p1 = discount.discount_factor(b);
-                    let hh = vars.get(segment).copied().unwrap_or_else(TapeVar::zero) * (b - a);
-                    let (pr, ao) = interval_terms_from_values(
-                        [TapeVar::from_f64(p0), TapeVar::from_f64(p1), q0, q1, hh],
-                        a,
-                        b,
-                        prev,
-                    );
-                    protection_unit += one_minus_rec * pr;
-                    aod_unit += spread_scale * ao;
-                    p0 = p1;
-                    q0 = q1;
-                    a = b;
-                    if next == Some(b) {
-                        pillar_idx += 1;
-                    }
-                }
-                premium_unit += cds.running_spread * alpha * p0 * q0;
-                prev = end;
+                let net =
+                    TapeVar::from_f64(cds.notional) * (protection_unit - premium_unit - aod_unit);
+                total += if cds.side == ProtectionSide::Buyer {
+                    net
+                } else {
+                    -net
+                };
             }
-            let net = TapeVar::from_f64(cds.notional) * (protection_unit - premium_unit - aod_unit);
-            total += if cds.side == ProtectionSide::Buyer {
-                net
-            } else {
-                -net
-            };
-        }
-        let adj = TapeScope::gradient_from(total);
-        let gradient: Vec<f64> = vars.iter().map(|v| adj.gradient(*v)).collect();
-        let _ = guard.stop();
-        let q = self.sensitivity.transpose() * DVector::from_vec(gradient);
-        (total.val, q.iter().copied().collect())
+            total
+        };
+        self.project_hazard_adjoint(total, &vars, guard)
     }
     pub fn jump_to_default(cds: &CreditDefaultSwap, current_npv: f64) -> f64 {
         let sign = if cds.side == ProtectionSide::Buyer {
@@ -1436,87 +1420,6 @@ pub struct Ifrs9CeclMultiStageEclReport<T: Real = f64> {
     pub stage1_gross_interest_income: T,
     pub stage3_net_eir_interest_income: T,
 }
-fn norm_inv<T: Real>(p: T) -> T {
-    // Acklam's rational approximation followed by Newton refinement in T.
-    let pp = p
-        .max_val(T::from_f64(1e-15))
-        .min_val(T::one() - T::from_f64(1e-15));
-    let a = [
-        -39.6968302866538,
-        220.946098424521,
-        -275.928510446969,
-        138.357751867269,
-        -30.6647980661472,
-        2.50662827745924,
-    ];
-    let b = [
-        -54.4760987982241,
-        161.585836858041,
-        -155.698979859887,
-        66.8013118877197,
-        -13.2806815528857,
-    ];
-    let c = [
-        -0.00778489400243029,
-        -0.322396458041136,
-        -2.40075827716184,
-        -2.54973253934373,
-        4.37466414146497,
-        2.93816398269878,
-    ];
-    let d = [
-        0.00778469570904146,
-        0.32246712907004,
-        2.445134137143,
-        3.75440866190742,
-    ];
-    let mut x;
-    if pp.val() < 0.02425 {
-        let q = (-T::from_f64(2.0) * pp.ln()).sqrt();
-        x = (((((T::from_f64(c[0]) * q + T::from_f64(c[1])) * q + T::from_f64(c[2])) * q
-            + T::from_f64(c[3]))
-            * q
-            + T::from_f64(c[4]))
-            * q
-            + T::from_f64(c[5]))
-            / ((((T::from_f64(d[0]) * q + T::from_f64(d[1])) * q + T::from_f64(d[2])) * q
-                + T::from_f64(d[3]))
-                * q
-                + T::one());
-    } else if pp.val() > 0.97575 {
-        let q = (-T::from_f64(2.0) * (T::one() - pp).ln()).sqrt();
-        x = -(((((T::from_f64(c[0]) * q + T::from_f64(c[1])) * q + T::from_f64(c[2])) * q
-            + T::from_f64(c[3]))
-            * q
-            + T::from_f64(c[4]))
-            * q
-            + T::from_f64(c[5]))
-            / ((((T::from_f64(d[0]) * q + T::from_f64(d[1])) * q + T::from_f64(d[2])) * q
-                + T::from_f64(d[3]))
-                * q
-                + T::one());
-    } else {
-        let q = pp - T::from_f64(0.5);
-        let r = q * q;
-        x = (((((T::from_f64(a[0]) * r + T::from_f64(a[1])) * r + T::from_f64(a[2])) * r
-            + T::from_f64(a[3]))
-            * r
-            + T::from_f64(a[4]))
-            * r
-            + T::from_f64(a[5]))
-            * q
-            / (((((T::from_f64(b[0]) * r + T::from_f64(b[1])) * r + T::from_f64(b[2])) * r
-                + T::from_f64(b[3]))
-                * r
-                + T::from_f64(b[4]))
-                * r
-                + T::one());
-    }
-    for _ in 0..2 {
-        x -= (x.norm_cdf() - pp) / x.norm_pdf().max_val(T::from_f64(1e-15));
-    }
-    x
-}
 pub fn compute_ifrs9_cecl_multistage_expected_credit_loss<T: Real>(
     s: &Ifrs9CeclMultiStageEclSpec<T>,
 ) -> Ifrs9CeclMultiStageEclReport<T> {
@@ -1540,7 +1443,10 @@ pub fn compute_ifrs9_cecl_multistage_expected_credit_loss<T: Real>(
             .max_val(T::from_f64(1e-12))
             .min_val(T::one() - T::from_f64(1e-12));
         pttc_arr[h] = pttc;
-        inv_pttc[h] = norm_inv(pttc);
+        inv_pttc[h] = ql_math::inv_norm_cdf(
+            pttc.max_val(T::from_f64(1e-15))
+                .min_val(T::one() - T::from_f64(1e-15)),
+        );
         disc_arr[h] = (T::one() + s.effective_interest_rate).powf(-(h as f64 + 1.0));
     }
     let rho_sqrt = sr;

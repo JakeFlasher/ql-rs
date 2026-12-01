@@ -268,31 +268,6 @@ pub(crate) fn gaussian_shifted_cubic_integral<T: Real>(
     (c2 + e0) * prob - (poly_phi(x1, phi1) - poly_phi(x0, phi0))
 }
 
-/// Compute probabilist's/physicist's Gauss-Hermite nodes $\xi_k$ and normalized Gaussian weights
-/// $w_k$ such that $\sum_{k=0}^{n-1} w_k f(\xi_k) \approx \int_{-\infty}^\infty f(z)\phi(z)\,dz$.
-pub(crate) fn gauss_hermite_standard_normal(n: usize) -> (Vec<f64>, Vec<f64>) {
-    // Golub-Welsch symmetric tridiagonal Jacobi matrix for probabilist's Hermite polynomials He_n(z):
-    // sub-diagonal beta_k = sqrt(k) for k = 1..n-1, diagonal = 0!
-    let mut mat = nalgebra::DMatrix::<f64>::zeros(n, n);
-    for k in 1..n {
-        let beta = (k as f64).sqrt();
-        mat[(k - 1, k)] = beta;
-        mat[(k, k - 1)] = beta;
-    }
-    let eig = mat.symmetric_eigen();
-    let mut pairs: Vec<(f64, f64)> = (0..n)
-        .map(|j| {
-            let node = eig.eigenvalues[j];
-            let v0 = eig.eigenvectors[(0, j)];
-            (node, v0 * v0)
-        })
-        .collect();
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let nodes = pairs.iter().map(|p| p.0).collect();
-    let weights = pairs.iter().map(|p| p.1).collect();
-    (nodes, weights)
-}
-
 /// Roll back a state-grid vector `next_values` (evaluated on `z_nodes` at `t_next`) to conditional
 /// expectations at `t_curr` given standardized state `z_curr`, transition `(rho, sd)`, and `is_call`
 /// (used only for non-flat cubic wing extrapolation in QuantLib compatibility mode).

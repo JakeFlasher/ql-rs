@@ -364,18 +364,6 @@ impl<T: Real> PiecewiseTimeDependentHestonModel<T> {
     }
 }
 
-fn cos_put_vk<T: Real>(a: T, b: T, a_exp: T, width: T, n: usize, om: T) -> T {
-    if a.val() >= 0.0 {
-        return T::zero();
-    }
-    let upper = b.min_val(T::zero());
-    let angle = om * (upper - a);
-    let sin = angle.sin();
-    let psi = if n == 0 { upper - a } else { sin / om };
-    let chi = (upper.exp() * (angle.cos() + om * sin) - a_exp) / (T::one() + om * om);
-    T::from_f64(2.0) / width * (-chi + psi)
-}
-
 /// Price a European Call or Put under `PiecewiseTimeDependentHestonModel` via COS
 /// expansion (`CosHestonEngine::default()`). Reduces identically to `heston_cos_price`
 /// when all pieces share constant Heston parameters.
@@ -416,25 +404,16 @@ pub fn price_ptd_heston_european_with_cos<T: Real>(
     let window = model.cos_window(rate, div, expiry, engine.l_trunc);
     let df_r = (-rate * expiry).exp();
     let df_q = (-div * expiry).exp();
-    let x0 = (spot / strike).ln();
-    let (a, b) = (window.0 + x0, window.1 + x0);
-    let width = b - a;
-    let a_exp = a.exp();
-    let mut put = T::zero();
-    for n in 0..engine.n_terms {
-        let om = T::from_f64(n as f64 * std::f64::consts::PI) / width;
-        let ph_n = model.char_func_unit_spot(Complex::from_real(om), rate, div, expiry);
-        let vk = cos_put_vk(a, b, a_exp, width, n, om);
-        let phase = Complex::new(T::zero(), om * (x0 - a)).exp();
-        let term = (ph_n * phase).re * vk;
-        put += if n == 0 { term * 0.5 } else { term };
-    }
-    let put = strike * df_r * put;
-    if is_call {
-        put + spot * df_q - strike * df_r
-    } else {
-        put
-    }
+    crate::cos::cos_price_single_kernel(
+        |u| model.char_func_unit_spot(u, rate, div, expiry),
+        engine.n_terms,
+        spot,
+        strike,
+        window,
+        df_r,
+        df_q,
+        is_call,
+    )
 }
 
 /// Simultaneous COS strip pricer for `PiecewiseTimeDependentHestonModel`, evaluating
@@ -471,46 +450,18 @@ pub fn price_ptd_heston_strip<T: Real>(
         )];
     }
     let window = model.cos_window(rate, div, expiry, eng.l_trunc);
-    let mut min_x0 = (spot / strikes[0]).ln();
-    let mut max_x0 = min_x0;
-    for &k in &strikes[1..] {
-        let x0 = (spot / k).ln();
-        min_x0 = min_x0.min_val(x0);
-        max_x0 = max_x0.max_val(x0);
-    }
-    let (a, b) = (window.0 + min_x0, window.1 + max_x0);
-    let width = b - a;
-    let required = (eng.n_terms as f64 * (width / (window.1 - window.0)).val()).ceil();
-    let n_terms = (required as usize).max(eng.n_terms).min(8192);
-    let a_exp = a.exp();
-    let mut terms = Vec::with_capacity(n_terms);
-    for n in 0..n_terms {
-        let om = T::from_f64(n as f64 * std::f64::consts::PI) / width;
-        let ph_n = model.char_func_unit_spot(Complex::from_real(om), rate, div, expiry);
-        let vk = cos_put_vk(a, b, a_exp, width, n, om);
-        terms.push((om, ph_n, vk));
-    }
-    let df_r = (-rate * expiry).exp();
-    let df_q = (-div * expiry).exp();
-    let spot_df_q = spot * df_q;
-    strikes
-        .iter()
-        .map(|&k| {
-            let x0 = (spot / k).ln();
-            let mut put = T::zero();
-            for (n, &(om, ph_n, vk)) in terms.iter().enumerate() {
-                let phase = Complex::new(T::zero(), om * (x0 - a)).exp();
-                let term = (ph_n * phase).re * vk;
-                put += if n == 0 { term * 0.5 } else { term };
-            }
-            let put = k * df_r * put;
-            if is_call {
-                put + spot_df_q - k * df_r
-            } else {
-                put
-            }
-        })
-        .collect()
+    crate::cos::cos_price_strip_kernel(
+        |u| model.char_func_unit_spot(u, rate, div, expiry),
+        eng.n_terms,
+        spot,
+        strikes,
+        rate,
+        div,
+        expiry,
+        window,
+        is_call,
+        crate::cos::CosStripTermLimit::Clamp(8192),
+    )
 }
 
 /// Andersen–Piterbarg / Lewis (`z = u - i/2`) Black-Scholes control-variate Fourier

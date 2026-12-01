@@ -324,16 +324,7 @@ impl CmsMarketSheet {
 }
 
 pub(crate) fn period_months(p: Period) -> Result<i32, CmsMarketError> {
-    let m = match p {
-        Period::Months(n) => Some(n),
-        Period::Years(n) => n.checked_mul(12),
-        Period::Frequency(n, f) => {
-            let fm = f.months();
-            (fm > 0).then(|| n.checked_mul(fm)).flatten()
-        }
-        _ => None,
-    };
-    m.filter(|&n| n >= 1).ok_or(CmsMarketError::InvalidMarket)
+    crate::positive_period_months(p).ok_or(CmsMarketError::InvalidMarket)
 }
 
 impl DatedCmsMarket {

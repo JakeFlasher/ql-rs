@@ -535,3 +535,171 @@ fn accumulator_nonlinear_root_annuls_all_mixed_residual_jets() {
         }
     }
 }
+
+#[test]
+fn checked_vanna_volga_hedge_rejects_singular_and_zero_spot() {
+    use ql_fx::{
+        CastagnaFullVannaVolgaHedgeSpec, evaluate_castagna_full_vanna_volga_hedge_and_barrier,
+        try_evaluate_castagna_full_vanna_volga_hedge_and_barrier,
+    };
+    use ql_math::inv_norm_cdf;
+
+    let base_spec = || CastagnaFullVannaVolgaHedgeSpec {
+        spot: 1.1,
+        r_dom: 0.03,
+        r_for: 0.0,
+        expiry: 1.0,
+        atm_vol: 0.2,
+        rr_25d: -0.01,
+        bf_25d: 0.005,
+        target_strike: 1.15,
+        knockout_barrier: 1.4,
+        unwind_attenuation_factor: 0.5,
+        is_up_and_out: true,
+        is_call: true,
+    };
+
+    let mut s = base_spec();
+    let alpha = -inv_norm_cdf(0.25_f64);
+    let v3 = 0.5;
+    let v1 = v3 + 2.0 * alpha;
+    s.rr_25d = v3 - v1;
+    s.bf_25d = 0.5 * (v1 + v3) - s.atm_vol;
+    assert_eq!(
+        try_evaluate_castagna_full_vanna_volga_hedge_and_barrier(&s).unwrap_err(),
+        "singular or ill-conditioned FX vanna-volga hedge",
+    );
+    s = base_spec();
+    s.spot = 0.0;
+    assert!(try_evaluate_castagna_full_vanna_volga_hedge_and_barrier(&s).is_err());
+    let checked = try_evaluate_castagna_full_vanna_volga_hedge_and_barrier(&base_spec()).unwrap();
+    assert!(checked.greek_matching_max_residual < 1e-12);
+    assert_eq!(
+        checked.castagna_vv_knockout_price,
+        evaluate_castagna_full_vanna_volga_hedge_and_barrier(&base_spec())
+            .castagna_vv_knockout_price,
+    );
+}
+
+#[test]
+fn xccs_fractional_pillars_match_rebootstrap_and_unit_par_basis_dv01() {
+    use ql_ad::{Real, TapeVar};
+    use ql_curves::{DiscountCurve, YieldTermStructure};
+    use ql_fx::{CalibratedXccsCurve, ConstNotionalXccs, XccsQuote};
+    use ql_time::Date;
+
+    let reference = Date::from_ymd(2024, 1, 2).unwrap();
+    let spot = 1.10;
+    let maturities = [0.25, 0.5, 0.6, 1.0, 2.0];
+    let flat_curve = |rate: f64| {
+        DiscountCurve::new(
+            reference,
+            maturities.to_vec(),
+            maturities.iter().map(|&t| (-rate * t).exp()).collect(),
+        )
+    };
+    let domestic = flat_curve(0.025);
+    let foreign = flat_curve(0.015);
+    let quotes = maturities.map(|maturity_years| XccsQuote {
+        maturity_years,
+        basis_spread: 0.0005 + maturity_years * 0.0001,
+    });
+    let bootstrap = |quotes: &[XccsQuote]| {
+        CalibratedXccsCurve::bootstrap(reference, spot, domestic.clone(), foreign.clone(), quotes)
+            .unwrap()
+    };
+    let calibrated = bootstrap(&quotes);
+    let bump = 1e-6;
+    let bumped_curves: Vec<_> = (0..quotes.len())
+        .map(|j| {
+            let mut up = quotes;
+            let mut down = quotes;
+            up[j].basis_spread += bump;
+            down[j].basis_spread -= bump;
+            (bootstrap(&up).for_csa_curve, bootstrap(&down).for_csa_curve)
+        })
+        .collect();
+    let constant_curve = |curve: &DiscountCurve| {
+        curve.to_ad_curve(
+            &curve
+                .discounts
+                .iter()
+                .map(|&df| TapeVar::from_f64(df))
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    for (i, quote) in quotes.iter().enumerate() {
+        let step = if (quote.maturity_years - quote.maturity_years.round()).abs() < 1e-12 {
+            1.0
+        } else {
+            0.25
+        };
+        let n = (quote.maturity_years / step).ceil().max(1.0) as usize;
+        let (mut payment_times, mut accrual_fractions) =
+            (Vec::with_capacity(n), Vec::with_capacity(n));
+        let mut prev = 0.0;
+        for k in 1..=n {
+            let t = (k as f64 * step).min(quote.maturity_years);
+            payment_times.push(t);
+            accrual_fractions.push(t - prev);
+            prev = t;
+        }
+        let swap = ConstNotionalXccs {
+            dom_notional: spot,
+            for_notional: 1.0,
+            spot_fx: spot,
+            payment_times,
+            accrual_fractions,
+            for_basis_spread: quote.basis_spread,
+            dom_spread: 0.0,
+            receive_foreign: true,
+        };
+        let (npv, npv_sensitivities) = calibrated.value_and_par_basis_dv01(|curve| {
+            swap.npv(&constant_curve(&domestic), &constant_curve(&foreign), curve)
+        });
+        let (par_basis, par_sensitivities) = calibrated.value_and_par_basis_dv01(|curve| {
+            swap.fair_foreign_basis_spread(
+                &constant_curve(&domestic),
+                &constant_curve(&foreign),
+                curve,
+            )
+        });
+        assert!(npv.abs() < 1e-12);
+        assert!((par_basis - quote.basis_spread).abs() < 1e-12);
+        let annuity = spot
+            * swap
+                .payment_times
+                .iter()
+                .zip(&swap.accrual_fractions)
+                .map(|(&t, &accrual)| accrual * calibrated.for_csa_curve.discount_factor(t))
+                .sum::<f64>();
+
+        for (j, (up, down)) in bumped_curves.iter().enumerate() {
+            let npv_fd = (swap.npv(&domestic, &foreign, up) - swap.npv(&domestic, &foreign, down))
+                / (2.0 * bump);
+            let par_fd = (swap.fair_foreign_basis_spread(&domestic, &foreign, up)
+                - swap.fair_foreign_basis_spread(&domestic, &foreign, down))
+                / (2.0 * bump);
+            assert!(
+                (npv_sensitivities[j] - npv_fd).abs() < 1e-8,
+                "NPV pillar {i}, quote {j}: {} vs {npv_fd}",
+                npv_sensitivities[j],
+            );
+            assert!(
+                (par_sensitivities[j] - par_fd).abs() < 1e-8,
+                "par basis pillar {i}, quote {j}: {} vs {par_fd}",
+                par_sensitivities[j],
+            );
+            let unit = if i == j { 1.0 } else { 0.0 };
+            assert!(
+                (par_sensitivities[j] - unit).abs() < 1e-12,
+                "unit par basis sensitivity at pillar {i}, quote {j}",
+            );
+            assert!(
+                (npv_sensitivities[j] + unit * annuity).abs() < 1e-12,
+                "par swap annuity sensitivity at pillar {i}, quote {j}",
+            );
+        }
+    }
+}
