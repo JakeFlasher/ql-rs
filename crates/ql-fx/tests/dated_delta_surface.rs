@@ -1,10 +1,9 @@
+mod common;
+use common::{SlopedCurve as Curve, d, near};
 use ql_ad::{Dual, Real};
-use ql_curves::{FlatForwardCurve, YieldTermStructure};
+use ql_curves::FlatForwardCurve;
 use ql_fx::*;
 use ql_time::{Date, DayCounter as Dc};
-fn d(y: i32, m: u8, k: u8) -> Date {
-    Date::from_ymd(y, m, k).unwrap()
-}
 fn start() -> Date {
     d(2024, 5, 15)
 }
@@ -12,25 +11,6 @@ fn quote_date(x: Date) -> FxSmileDate {
     FxSmileDate {
         expiry: x,
         delivery: x,
-    }
-}
-struct Curve<T: Real> {
-    origin: Date,
-    r: T,
-    s: f64,
-}
-impl<T: Real> YieldTermStructure<T> for Curve<T> {
-    fn reference_date(&self) -> Date {
-        self.origin
-    }
-    fn discount_factor(&self, t: f64) -> T {
-        (-(self.r + self.s * t) * t).exp()
-    }
-    fn zero_rate(&self, t: f64) -> T {
-        self.r + self.s * t
-    }
-    fn instantaneous_forward(&self, t: f64) -> T {
-        self.r + 2. * self.s * t
     }
 }
 fn regimes() -> (FxSmileConvention, FxSmileConvention) {
@@ -94,9 +74,6 @@ fn surface<T: Real>(
         rows,
     )
     .unwrap()
-}
-fn near(a: f64, b: f64, t: f64) {
-    assert!((a - b).abs() < t, "{a} vs {b}");
 }
 #[test]
 fn variance_interpolation_precedes_strike_inversion_and_switches_conventions() {

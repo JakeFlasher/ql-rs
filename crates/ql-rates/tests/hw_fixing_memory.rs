@@ -1,3 +1,6 @@
+mod common;
+
+use common::{Curve, d, near};
 use ql_ad::{Dual, Real};
 use ql_curves::{IndexFixings, RateIndex, YieldTermStructure};
 use ql_instruments::{DatedIborSwap, DatedIborSwapTerms, IndexMarket, SwapPayment, SwapType};
@@ -8,26 +11,8 @@ use ql_rates::{
 };
 use ql_time::{BusinessDayConvention as Bdc, Date, DayCounter as Dc, Period, ScheduleBuilder};
 use std::sync::Arc;
-fn d(y: i32, m: u8, n: u8) -> Date {
-    Date::from_ymd(y, m, n).unwrap()
-}
-fn near(x: f64, y: f64, t: f64) {
-    assert!((x - y).abs() <= t, "{x} vs {y}");
-}
-struct Curve<T>(T);
-impl<T: Real> YieldTermStructure<T> for Curve<T> {
-    fn reference_date(&self) -> Date {
-        d(2024, 3, 4)
-    }
-    fn discount_factor(&self, t: f64) -> T {
-        (-(self.0 + 0.003 * t) * t).exp()
-    }
-    fn zero_rate(&self, t: f64) -> T {
-        self.0 + 0.003 * t
-    }
-    fn instantaneous_forward(&self, t: f64) -> T {
-        self.0 + 0.006 * t
-    }
+fn curve<T>(r: T) -> Curve<T> {
+    Curve::new(d(2024, 3, 4), r, 0.006)
 }
 fn swap(
     index: &Arc<RateIndex>,
@@ -93,8 +78,8 @@ fn scenario<T: Real>(
     let p = d(2024, 9, 20);
     let end = if periods == 1 { p } else { d(2025, 3, 20) };
     let h = IndexFixings::empty(&idx);
-    let ds = Curve(T::from_f64(0.026));
-    let fwd = Curve(T::from_f64(0.026) + basis);
+    let ds = curve(T::from_f64(0.026));
+    let fwd = curve(T::from_f64(0.026) + basis);
     let rights = [s, p]
         .iter()
         .take(count)
@@ -150,8 +135,8 @@ fn one_reset_caplet_stops_accumulating_variance_at_fixing_not_later_notice() {
         * b(0.16, time(f)).sqrt();
     let vol = 0.025;
     let d1 = 0.5 * load * vol;
-    let ds = Curve(0.026);
-    let fwd = Curve(0.031);
+    let ds = curve(0.026);
+    let fwd = curve(0.031);
     let f0 = fwd.discount_factor(time(s)) / fwd.discount_factor(time(p));
     let coeff = 1e6 * ds.discount_factor(time(p)) * f0;
     let pv = coeff * (2. * d1.norm_cdf() - 1.);
@@ -198,7 +183,7 @@ fn overlapping_memory_and_an_ambiguous_shortened_stub_are_not_reforecast() {
     let end = d(2024, 9, 20);
     let ix = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
     let h = IndexFixings::empty(&ix);
-    let ds = Curve(0.026);
+    let ds = curve(0.026);
     let market = IndexMarket {
         as_of: now,
         forward: &ds,
@@ -284,7 +269,7 @@ fn distinct_lagged_weekly_fixings_at_one_notice_need_more_than_one_state() {
         RateIndex::ibor("weekly", tenor, cal, 10, Bdc::Following, false, Dc::Act360).unwrap(),
     );
     let h = IndexFixings::empty(&idx);
-    let ds = Curve(0.026);
+    let ds = curve(0.026);
     let rights = vec![HwExerciseRight {
         notice: d(2024, 6, 14),
         effective: s,

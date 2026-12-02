@@ -15,7 +15,8 @@
 //!   conservative $Q$-matrix, $(v_1, v_2)$ correlation split, and per-frequency complex Padé
 //!   matrix exponentials).
 
-use crate::LevyModel;
+use crate::fft::radix2_fft_in_place;
+use crate::{KouJumpDiffusion, LevyModel, MertonJumpDiffusion};
 use ql_ad::Real;
 use ql_instruments::OptionType;
 
@@ -432,55 +433,6 @@ fn c_div<T: Real>(a: (T, T), b: (T, T)) -> (T, T) {
     }
 }
 
-/// Self-contained in-place radix-2 Cooley-Tukey FFT (`inverse == false`: $\sum_k x_k e^{-i 2\pi j k / N}$;
-/// `inverse == true`: $\frac{1}{N}\sum_k x_k e^{+i 2\pi j k / N}$).
-fn proj_fft_in_place<T: Real>(buf: &mut [(T, T)], inverse: bool) {
-    let n = buf.len();
-    debug_assert!(n.is_power_of_two() && n >= 2);
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            buf.swap(i, j);
-        }
-    }
-    let sign = if inverse { 1.0 } else { -1.0 };
-    let mut len = 2usize;
-    let mut twiddles = Vec::with_capacity(n / 2);
-    while len <= n {
-        let half = len / 2;
-        let ang = sign * std::f64::consts::TAU / len as f64;
-        twiddles.clear();
-        for k in 0..half {
-            let theta = ang * k as f64;
-            twiddles.push((T::from_f64(theta.cos()), T::from_f64(theta.sin())));
-        }
-        for start in (0..n).step_by(len) {
-            for k in 0..half {
-                let w = twiddles[k];
-                let u = buf[start + k];
-                let v = buf[start + k + half];
-                let t = c_mul(v, w);
-                buf[start + k] = c_add(u, t);
-                buf[start + k + half] = c_sub(u, t);
-            }
-        }
-        len <<= 1;
-    }
-    if inverse {
-        let inv_n = 1.0 / n as f64;
-        for slot in buf.iter_mut() {
-            slot.0 = slot.0 * inv_n;
-            slot.1 = slot.1 * inv_n;
-        }
-    }
-}
-
 fn cplx_mat_mul<T: Real>(a: &[(T, T)], b: &[(T, T)], m: usize) -> Vec<(T, T)> {
     let zero = (T::zero(), T::zero());
     let mut out = vec![zero; m * m];
@@ -867,7 +819,7 @@ fn project_from_cf_samples<T: Real>(
         let scale = zeta * trap_w;
         fft_buf[idx] = (shifted_re * scale, shifted_im * scale);
     }
-    proj_fft_in_place(&mut fft_buf, false);
+    radix2_fft_in_place(&mut fft_buf, false);
     let c_prefactor = T::one() / (dx * k_basis as f64);
     let mut betas = Vec::with_capacity(k_basis);
     let mut mass_sum = T::zero();
@@ -1189,7 +1141,7 @@ pub fn build_proj_toeplitz_circulant_symbol<T: Real>(bar_beta: &[T]) -> Vec<(T, 
     for d in 1..half {
         a[n_fft - d].0 = bar_beta[half + d];
     }
-    proj_fft_in_place(&mut a, false);
+    radix2_fft_in_place(&mut a, false);
     a
 }
 
@@ -1202,11 +1154,11 @@ pub fn apply_proj_toeplitz_fft<T: Real>(circulant_hat: &[(T, T)], theta: &[T]) -
     for (j, &th) in theta.iter().enumerate() {
         buf[j].0 = th;
     }
-    proj_fft_in_place(&mut buf, false);
+    radix2_fft_in_place(&mut buf, false);
     for (b, &h) in buf.iter_mut().zip(circulant_hat.iter()) {
         *b = c_mul(*b, h);
     }
-    proj_fft_in_place(&mut buf, true);
+    radix2_fft_in_place(&mut buf, true);
     buf.into_iter().take(k_basis).map(|(re, _)| re).collect()
 }
 
@@ -1841,7 +1793,7 @@ pub fn price_aproj_arithmetic_asian<T: Real, M: LevyModel<T>>(
             // Note phi_y_shifted already includes exp(-i * omega * next_x_min).
             fft_buf[ell] = c_scale(prod, zeta_weights[ell]);
         }
-        proj_fft_in_place(&mut fft_buf, false);
+        radix2_fft_in_place(&mut fft_buf, false);
         betas = fft_buf
             .iter()
             .take(k_basis)
@@ -1852,25 +1804,7 @@ pub fn price_aproj_arithmetic_asian<T: Real, M: LevyModel<T>>(
     }
 
     if m_dates >= 2 {
-        let mut mass_sum = T::zero();
-        let mut exp_sum = T::zero();
-        for (j, &b_j) in betas.iter().enumerate() {
-            let z_j = x_min + dx * j as f64;
-            mass_sum += b_j;
-            if z_j.val() <= 680.0 {
-                exp_sum += b_j * z_j.exp();
-            }
-        }
-        let prob_mass_error = (dx * mass_sum - T::one()).abs();
-        let proj_e_sum = dx * bspline_exp_moment(dx, ProjSplineOrder::Cubic) * exp_sum;
-        let exact_e_sum = expected_sum_spot_ratios(spec.rate, spec.div_yield, dt, m_dates);
-        let martingale_mean_error = (proj_e_sum / exact_e_sum - T::one()).abs();
-        diagnostics = ProjConservationDiagnostics {
-            prob_mass_error,
-            martingale_mean_error,
-            grid_spacing: dx,
-            basis_size: k_basis,
-        };
+        diagnostics = compute_asian_conservation_diagnostics(&betas, x_min, dx, spec, dt);
     }
 
     let price = evaluate_terminal_asian_payoff(&betas, x_min, dx, spec);
@@ -1880,6 +1814,35 @@ pub fn price_aproj_arithmetic_asian<T: Real, M: LevyModel<T>>(
         ));
     }
     Ok(ProjAsianReport { price, diagnostics })
+}
+
+fn compute_asian_conservation_diagnostics<T: Real>(
+    betas: &[T],
+    x_min: T,
+    dx: T,
+    spec: &ProjAsianSpec<T>,
+    dt: T,
+) -> ProjConservationDiagnostics<T> {
+    let mut mass_sum = T::zero();
+    let mut exp_sum = T::zero();
+    for (j, &b_j) in betas.iter().enumerate() {
+        let z_j = x_min + dx * j as f64;
+        mass_sum += b_j;
+        if z_j.val() <= 680.0 {
+            exp_sum += b_j * z_j.exp();
+        }
+    }
+    let prob_mass_error = (dx * mass_sum - T::one()).abs();
+    let proj_e_sum = dx * bspline_exp_moment(dx, ProjSplineOrder::Cubic) * exp_sum;
+    let exact_e_sum =
+        expected_sum_spot_ratios(spec.rate, spec.div_yield, dt, spec.monitoring_dates);
+    let martingale_mean_error = (proj_e_sum / exact_e_sum - T::one()).abs();
+    ProjConservationDiagnostics {
+        prob_mass_error,
+        martingale_mean_error,
+        grid_spacing: dx,
+        basis_size: betas.len(),
+    }
 }
 
 /// Price the exact discrete-monitoring **geometric** Asian counterpart under any [`LevyModel`]
@@ -1980,7 +1943,51 @@ pub fn price_proj_geometric_asian<T: Real, M: LevyModel<T>>(
 // CTMC-PROJ Heston & Bates Jump-SV Arithmetic Asian Engine (Cui-Kirkby-Nguyen 2018)
 // ============================================================================
 
-fn validate_sv_params<T: Real>(sv: &CtmcSvHestonBatesParams<T>) -> Result<(), LevyProjError> {
+enum SvJumpLevy<T: Real> {
+    None,
+    Merton(MertonJumpDiffusion<T>),
+    Kou(KouJumpDiffusion<T>),
+}
+
+impl<T: Real> SvJumpComponent<T> {
+    fn as_levy(&self) -> SvJumpLevy<T> {
+        match *self {
+            Self::None => SvJumpLevy::None,
+            Self::Merton {
+                lambda_j,
+                mu_j,
+                delta_j,
+            } => SvJumpLevy::Merton(MertonJumpDiffusion {
+                sigma: T::zero(),
+                lambda_j,
+                mu_j,
+                delta_j,
+            }),
+            Self::Kou {
+                lambda_j,
+                p_up,
+                eta1,
+                eta2,
+            } => SvJumpLevy::Kou(KouJumpDiffusion {
+                sigma: T::zero(),
+                lambda_j,
+                p_up,
+                eta1,
+                eta2,
+            }),
+        }
+    }
+}
+
+fn levy_jump_moments<T: Real, M: LevyModel<T>>(model: &M) -> (T, T, T, T) {
+    let comp = model.martingale_compensator();
+    let (c1, c2, c4) = model.cumulants(T::zero(), T::zero(), T::one());
+    (comp, c1, c2, c4)
+}
+
+fn validate_sv_params<T: Real>(
+    sv: &CtmcSvHestonBatesParams<T>,
+) -> Result<SvJumpLevy<T>, LevyProjError> {
     if [sv.v0, sv.kappa, sv.theta, sv.xi, sv.rho]
         .iter()
         .any(|x| !x.val().is_finite())
@@ -2005,113 +2012,34 @@ fn validate_sv_params<T: Real>(sv: &CtmcSvHestonBatesParams<T>) -> Result<(), Le
             "variance_states must be in 5..=256",
         ));
     }
-    match sv.jumps {
-        SvJumpComponent::None => {}
-        SvJumpComponent::Merton {
-            lambda_j,
-            mu_j,
-            delta_j,
-        } => {
-            if [lambda_j, mu_j, delta_j]
-                .iter()
-                .any(|x| !x.val().is_finite())
-                || lambda_j.val() < 0.0
-                || delta_j.val() < 0.0
-                || !(mu_j + delta_j * delta_j * 0.5).exp().val().is_finite()
-            {
-                return Err(LevyProjError::InvalidModel(
-                    "invalid Bates Merton jump parameters",
-                ));
-            }
-        }
-        SvJumpComponent::Kou {
-            lambda_j,
-            p_up,
-            eta1,
-            eta2,
-        } => {
-            if [lambda_j, p_up, eta1, eta2]
-                .iter()
-                .any(|x| !x.val().is_finite())
-                || lambda_j.val() < 0.0
-                || !(0.0..=1.0).contains(&p_up.val())
-                || eta1.val() <= 1.0
-                || eta2.val() <= 0.0
-            {
-                return Err(LevyProjError::InvalidModel(
-                    "invalid Bates Kou jump parameters (requires eta1 > 1, eta2 > 0, 0 <= p <= 1)",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn sv_jump_compensator_and_cumulants<T: Real>(jumps: &SvJumpComponent<T>) -> (T, T, T, T) {
-    match *jumps {
-        SvJumpComponent::None => (T::zero(), T::zero(), T::zero(), T::zero()),
-        SvJumpComponent::Merton {
-            lambda_j,
-            mu_j,
-            delta_j,
-        } => {
-            let del2 = delta_j * delta_j;
-            let comp = -lambda_j * ((mu_j + del2 * 0.5).exp() - 1.0);
-            let mean_j = lambda_j * mu_j;
-            let var_j = lambda_j * (mu_j * mu_j + del2);
-            let mu2 = mu_j * mu_j;
-            let c4_j = lambda_j * (mu2 * mu2 + mu2 * del2 * 6.0 + del2 * del2 * 3.0);
-            (comp, mean_j, var_j, c4_j)
-        }
-        SvJumpComponent::Kou {
-            lambda_j,
-            p_up,
-            eta1,
-            eta2,
-        } => {
-            let p_down = T::one() - p_up;
-            let comp =
-                -lambda_j * (p_up * eta1 / (eta1 - 1.0) + p_down * eta2 / (eta2 + 1.0) - 1.0);
-            let mean_j = lambda_j * (p_up / eta1 - p_down / eta2);
-            let e1_2 = eta1 * eta1;
-            let e2_2 = eta2 * eta2;
-            let var_j = lambda_j * 2.0 * (p_up / e1_2 + p_down / e2_2);
-            let c4_j = lambda_j * 24.0 * (p_up / (e1_2 * e1_2) + p_down / (e2_2 * e2_2));
-            (comp, mean_j, var_j, c4_j)
-        }
-    }
-}
-
-fn sv_jump_char_exponent<T: Real>(jumps: &SvJumpComponent<T>, u: T) -> (T, T) {
-    match *jumps {
-        SvJumpComponent::None => (T::zero(), T::zero()),
-        SvJumpComponent::Merton {
-            lambda_j,
-            mu_j,
-            delta_j,
-        } => {
-            let q = delta_j * delta_j;
-            let e = (-q * u * u * 0.5).exp();
-            let ang = u * mu_j;
-            (lambda_j * (e * ang.cos() - 1.0), lambda_j * e * ang.sin())
-        }
-        SvJumpComponent::Kou {
-            lambda_j,
-            p_up,
-            eta1,
-            eta2,
-        } => {
-            let u2 = u * u;
-            let e1_sq = eta1 * eta1;
-            let e2_sq = eta2 * eta2;
-            let p_down = T::one() - p_up;
-            let d1 = e1_sq + u2;
-            let d2 = e2_sq + u2;
-            (
-                lambda_j * (p_up * e1_sq / d1 + p_down * e2_sq / d2 - 1.0),
-                lambda_j * u * (p_up * eta1 / d1 - p_down * eta2 / d2),
+    let jump_levy = sv.jumps.as_levy();
+    match &jump_levy {
+        SvJumpLevy::None => {}
+        SvJumpLevy::Merton(m) => m
+            .validate_martingale_domain()
+            .map_err(|_| LevyProjError::InvalidModel("invalid Bates Merton jump parameters"))?,
+        SvJumpLevy::Kou(k) => k.validate_martingale_domain().map_err(|_| {
+            LevyProjError::InvalidModel(
+                "invalid Bates Kou jump parameters (requires eta1 > 1, eta2 > 0, 0 <= p <= 1)",
             )
-        }
+        })?,
+    }
+    Ok(jump_levy)
+}
+
+fn sv_jump_compensator_and_cumulants<T: Real>(jumps: &SvJumpLevy<T>) -> (T, T, T, T) {
+    match jumps {
+        SvJumpLevy::None => (T::zero(), T::zero(), T::zero(), T::zero()),
+        SvJumpLevy::Merton(m) => levy_jump_moments(m),
+        SvJumpLevy::Kou(k) => levy_jump_moments(k),
+    }
+}
+
+fn sv_jump_char_exponent<T: Real>(jumps: &SvJumpLevy<T>, u: T) -> (T, T) {
+    match jumps {
+        SvJumpLevy::None => (T::zero(), T::zero()),
+        SvJumpLevy::Merton(m) => m.char_exponent(u),
+        SvJumpLevy::Kou(k) => k.char_exponent(u),
     }
 }
 
@@ -2196,11 +2124,11 @@ pub fn price_ctmc_proj_sv_arithmetic_asian<T: Real>(
     spec: &ProjAsianSpec<T>,
 ) -> Result<ProjAsianReport<T>, LevyProjError> {
     let k_basis = validate_asian_spec(spec)?;
-    validate_sv_params(sv)?;
+    let jump_levy = validate_sv_params(sv)?;
 
     let m_dates = spec.monitoring_dates;
     let dt = spec.expiry / m_dates as f64;
-    let (omega_j, mean_j, var_j, c4_j) = sv_jump_compensator_and_cumulants(&sv.jumps);
+    let (omega_j, c1_j, var_j, c4_j) = sv_jump_compensator_and_cumulants(&jump_levy);
 
     // Effective integrated variance over T and dt for truncation grid sizing:
     let k_t = sv.kappa * spec.expiry;
@@ -2211,7 +2139,7 @@ pub fn price_ctmc_proj_sv_arithmetic_asian<T: Real>(
             } else {
                 (T::one() - (-k_t).exp()) / k_t
             });
-    let c1_dt = (spec.rate - spec.div_yield + omega_j - avg_v_t * 0.5 + mean_j) * dt;
+    let c1_dt = (spec.rate - spec.div_yield + c1_j - avg_v_t * 0.5) * dt;
     let c2_t_raw = (avg_v_t + var_j) * spec.expiry;
     let c2_t = if c2_t_raw.val() >= 1e-12 {
         c2_t_raw
@@ -2282,7 +2210,7 @@ pub fn price_ctmc_proj_sv_arithmetic_asian<T: Real>(
         let trap_w = if ell == 0 { 0.5 } else { 1.0 };
         zeta_weights.push(dual_bspline_symbol(omega * dx, ProjSplineOrder::Cubic) * trap_w);
 
-        let (re_j, im_j) = sv_jump_char_exponent(&sv.jumps, omega);
+        let (re_j, im_j) = sv_jump_char_exponent(&jump_levy, omega);
         let omega2 = omega * omega;
         // Factor out the baseline state-0 scalar characteristic exponent mu_0 * I exactly so
         // G_tilde remains strictly dissipative (v_grid[r] >= v_grid[0]) with damped high-omega roundoff.
@@ -2344,7 +2272,7 @@ pub fn price_ctmc_proj_sv_arithmetic_asian<T: Real>(
             let shift = (ph.cos(), ph.sin());
             fft_buf[ell] = c_scale(c_mul(row_sum, shift), zeta_weights[ell]);
         }
-        proj_fft_in_place(&mut fft_buf, false);
+        radix2_fft_in_place(&mut fft_buf, false);
         state_betas.push(
             fft_buf
                 .iter()
@@ -2372,7 +2300,7 @@ pub fn price_ctmc_proj_sv_arithmetic_asian<T: Real>(
                 }
                 fft_buf[ell] = c_scale(acc, zeta_weights[ell]);
             }
-            proj_fft_in_place(&mut fft_buf, false);
+            radix2_fft_in_place(&mut fft_buf, false);
             final_betas_s0 = fft_buf
                 .iter()
                 .take(k_basis)
@@ -2390,7 +2318,7 @@ pub fn price_ctmc_proj_sv_arithmetic_asian<T: Real>(
                     }
                     fft_buf[ell] = c_scale(acc, zeta_weights[ell]);
                 }
-                proj_fft_in_place(&mut fft_buf, false);
+                radix2_fft_in_place(&mut fft_buf, false);
                 next_state_betas.push(
                     fft_buf
                         .iter()
@@ -2405,25 +2333,7 @@ pub fn price_ctmc_proj_sv_arithmetic_asian<T: Real>(
         x_min = next_x_min;
     }
 
-    let mut mass_sum = T::zero();
-    let mut exp_sum = T::zero();
-    for (j, &b_j) in final_betas_s0.iter().enumerate() {
-        let z_j = x_min + dx * j as f64;
-        mass_sum += b_j;
-        if z_j.val() <= 680.0 {
-            exp_sum += b_j * z_j.exp();
-        }
-    }
-    let prob_mass_error = (dx * mass_sum - T::one()).abs();
-    let proj_e_sum = dx * bspline_exp_moment(dx, ProjSplineOrder::Cubic) * exp_sum;
-    let exact_e_sum = expected_sum_spot_ratios(spec.rate, spec.div_yield, dt, m_dates);
-    let martingale_mean_error = (proj_e_sum / exact_e_sum - T::one()).abs();
-    let diagnostics = ProjConservationDiagnostics {
-        prob_mass_error,
-        martingale_mean_error,
-        grid_spacing: dx,
-        basis_size: k_basis,
-    };
+    let diagnostics = compute_asian_conservation_diagnostics(&final_betas_s0, x_min, dx, spec, dt);
 
     let price = evaluate_terminal_asian_payoff(&final_betas_s0, x_min, dx, spec);
     if !price.val().is_finite() {

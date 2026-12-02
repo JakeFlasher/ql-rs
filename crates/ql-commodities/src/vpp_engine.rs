@@ -9,13 +9,12 @@
 //!   or Longstaff–Schwartz regression Monte Carlo.
 
 use nalgebra::{DMatrix, DVector};
-use ql_math::solve_tridiagonal;
 
 use crate::CommodityError;
 use crate::fd_ext_ou_jump::{
-    FdSchemeConfig, FdmSpatialOp, Stencil1D, Tridiag1D, build_exp_jump_1d_mesher,
-    build_ou_1d_mesher, build_spike_integro_matrix, eval_shape_schedule, interpolate_3d_cubic,
-    rollback_slices,
+    FdSchemeConfig, FdmSpatialOp, Stencil1D, Tridiag1D, apply_fiber_1d, apply_fiber_1d_integro,
+    build_exp_jump_1d_mesher, build_ou_1d_mesher, build_spike_integro_matrix, eval_shape_schedule,
+    interpolate_3d_cubic, match_exercise_time, rollback_slices, solve_fiber_tridiag,
 };
 use crate::power_spike_processes::{ExtendedOuParams, KlugeExtOuParams};
 
@@ -708,161 +707,34 @@ impl FdmSpatialOp for KlugeExtOu3dOp {
     }
 
     fn apply(&self, u: &[f64], out: &mut [f64]) {
-        let nx = self.nx;
-        let ny = self.ny;
-        let ng = self.ng;
-        let slab = nx * ny;
-
-        // Direction 0 (X)
-        self.apply_direction(0, u, out);
-
-        // Direction 1 (Y) + spike integral operator
-        let mut y_in = vec![0.0; ny];
-        let mut y_out = vec![0.0; ny];
-        for ig in 0..ng {
-            let g_off = ig * slab;
-            for ix in 0..nx {
-                for iy in 0..ny {
-                    y_in[iy] = u[g_off + iy * nx + ix];
-                }
-                self.op_y.apply_1d(&y_in, &mut y_out);
-                if self.has_jumps {
-                    for iy in 0..ny {
-                        let row = &self.integro_y[iy * ny..(iy + 1) * ny];
-                        let mut acc = 0.0;
-                        for jy in 0..ny {
-                            acc += row[jy] * y_in[jy];
-                        }
-                        y_out[iy] += acc;
-                    }
-                }
-                for iy in 0..ny {
-                    out[g_off + iy * nx + ix] += y_out[iy];
-                }
-            }
-        }
-
-        // Direction 2 (G)
-        let mut g_in = vec![0.0; ng];
-        let mut g_out = vec![0.0; ng];
-        for iy in 0..ny {
-            for ix in 0..nx {
-                let xy_off = iy * nx + ix;
-                for ig in 0..ng {
-                    g_in[ig] = u[ig * slab + xy_off];
-                }
-                self.op_g.apply_1d(&g_in, &mut g_out);
-                for ig in 0..ng {
-                    out[ig * slab + xy_off] += g_out[ig];
-                }
-            }
-        }
-
-        // Mixed correlation term on (X, G)
+        apply_fiber_1d(&self.op_x, 1, u, out, false);
+        apply_fiber_1d_integro(
+            &self.op_y,
+            self.has_jumps.then_some(self.integro_y.as_slice()),
+            self.nx,
+            u,
+            out,
+            true,
+        );
+        apply_fiber_1d(&self.op_g, self.nx * self.ny, u, out, true);
         self.add_mixed_correlation(u, out);
     }
 
     fn apply_direction(&self, dir: usize, u: &[f64], out: &mut [f64]) {
-        let nx = self.nx;
-        let ny = self.ny;
-        let ng = self.ng;
-        let slab = nx * ny;
-        if dir == 0 {
-            for slice_idx in 0..(ny * ng) {
-                let off = slice_idx * nx;
-                self.op_x
-                    .apply_1d(&u[off..off + nx], &mut out[off..off + nx]);
-            }
-        } else if dir == 1 {
-            let mut y_in = vec![0.0; ny];
-            let mut y_out = vec![0.0; ny];
-            for ig in 0..ng {
-                let g_off = ig * slab;
-                for ix in 0..nx {
-                    for iy in 0..ny {
-                        y_in[iy] = u[g_off + iy * nx + ix];
-                    }
-                    self.op_y.apply_1d(&y_in, &mut y_out);
-                    for iy in 0..ny {
-                        out[g_off + iy * nx + ix] = y_out[iy];
-                    }
-                }
-            }
-        } else if dir == 2 {
-            let mut g_in = vec![0.0; ng];
-            let mut g_out = vec![0.0; ng];
-            for iy in 0..ny {
-                for ix in 0..nx {
-                    let xy_off = iy * nx + ix;
-                    for ig in 0..ng {
-                        g_in[ig] = u[ig * slab + xy_off];
-                    }
-                    self.op_g.apply_1d(&g_in, &mut g_out);
-                    for ig in 0..ng {
-                        out[ig * slab + xy_off] = g_out[ig];
-                    }
-                }
-            }
-        } else {
-            out.fill(0.0);
+        match dir {
+            0 => apply_fiber_1d(&self.op_x, 1, u, out, false),
+            1 => apply_fiber_1d(&self.op_y, self.nx, u, out, false),
+            2 => apply_fiber_1d(&self.op_g, self.nx * self.ny, u, out, false),
+            _ => out.fill(0.0),
         }
     }
 
     fn solve_splitting(&self, dir: usize, rhs: &[f64], a: f64, out: &mut [f64]) {
-        let nx = self.nx;
-        let ny = self.ny;
-        let ng = self.ng;
-        let slab = nx * ny;
-        if dir == 0 {
-            let (low, diag, up) = self.op_x.system_bands(a);
-            let mut scratch = vec![0.0; nx];
-            for slice_idx in 0..(ny * ng) {
-                let off = slice_idx * nx;
-                solve_tridiagonal(
-                    &low,
-                    &diag,
-                    &up,
-                    &rhs[off..off + nx],
-                    &mut out[off..off + nx],
-                    &mut scratch,
-                );
-            }
-        } else if dir == 1 {
-            let (low, diag, up) = self.op_y.system_bands(a);
-            let mut scratch = vec![0.0; ny];
-            let mut y_rhs = vec![0.0; ny];
-            let mut y_sol = vec![0.0; ny];
-            for ig in 0..ng {
-                let g_off = ig * slab;
-                for ix in 0..nx {
-                    for iy in 0..ny {
-                        y_rhs[iy] = rhs[g_off + iy * nx + ix];
-                    }
-                    solve_tridiagonal(&low, &diag, &up, &y_rhs, &mut y_sol, &mut scratch);
-                    for iy in 0..ny {
-                        out[g_off + iy * nx + ix] = y_sol[iy];
-                    }
-                }
-            }
-        } else if dir == 2 {
-            let (low, diag, up) = self.op_g.system_bands(a);
-            let mut scratch = vec![0.0; ng];
-            let mut g_rhs = vec![0.0; ng];
-            let mut g_sol = vec![0.0; ng];
-            for iy in 0..ny {
-                for ix in 0..nx {
-                    let xy_off = iy * nx + ix;
-                    for ig in 0..ng {
-                        g_rhs[ig] = rhs[ig * slab + xy_off];
-                    }
-                    solve_tridiagonal(&low, &diag, &up, &g_rhs, &mut g_sol, &mut scratch);
-                    for ig in 0..ng {
-                        out[ig * slab + xy_off] = g_sol[ig];
-                    }
-                }
-            }
-        } else {
-            out.copy_from_slice(rhs);
+        match dir {
+            0 => solve_fiber_tridiag(&self.op_x, a, 1, rhs, out),
+            1 => solve_fiber_tridiag(&self.op_y, a, self.nx, rhs, out),
+            2 => solve_fiber_tridiag(&self.op_g, a, self.nx * self.ny, rhs, out),
+            _ => out.copy_from_slice(rhs),
         }
     }
 }
@@ -1149,10 +1021,7 @@ pub fn price_vpp_kluge_stochastic(
                 &ex_times,
                 scheme,
                 |sl, t, is_stop| {
-                    if !is_stop {
-                        return;
-                    }
-                    if !ex_times.iter().any(|&et| (et - t).abs() <= 1e-12) {
+                    if match_exercise_time(&ex_times, t, is_stop).is_none() {
                         return;
                     }
                     let fp_scale = eval_shape_schedule(Some(&p_shape_sched), t).exp();

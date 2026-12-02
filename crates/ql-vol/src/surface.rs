@@ -865,6 +865,83 @@ pub struct CalibratedSviSmile {
     pub sensitivity: IftSystemSensitivity,
 }
 
+fn valid_smile_quotes(quotes: &[SmileStrikeQuote], min_len: usize) -> bool {
+    quotes.len() >= min_len
+        && quotes.iter().all(|q| {
+            q.strike.is_finite()
+                && q.strike > 0.0
+                && q.market_vol.is_finite()
+                && q.market_vol > 0.0
+                && q.weight.is_finite()
+                && q.weight >= 0.0
+        })
+}
+
+fn fill_weighted_quote_residuals<const N: usize>(
+    r: &mut DVector<f64>,
+    j: &mut DMatrix<f64>,
+    quotes: &[SmileStrikeQuote],
+    mut eval_vol: impl FnMut(Dual<N>) -> Dual<N>,
+) {
+    for (i, q) in quotes.iter().enumerate() {
+        let d = q.weight.max(0.0).sqrt();
+        let y = eval_vol(Dual::from_value(q.strike));
+        r[i] = d * (y.val - q.market_vol);
+        for a in 0..N {
+            j[(i, a)] = d * y.d[a];
+        }
+    }
+}
+
+fn accumulate_weighted_quote_ift<const N: usize>(
+    h: &mut DMatrix<f64>,
+    jq: &mut DMatrix<f64>,
+    param_offset: usize,
+    quote_offset: usize,
+    quotes: &[SmileStrikeQuote],
+    mut eval_vol: impl FnMut(Dual2<N>) -> Dual2<N>,
+) -> f64 {
+    let mut rss = 0.0;
+    for (i, q) in quotes.iter().enumerate() {
+        let d = q.weight.max(0.0).sqrt();
+        let y = eval_vol(Dual2::from_value(q.strike));
+        let rv = d * (y.val - q.market_vol);
+        rss += rv * rv;
+        for a in 0..N {
+            jq[(param_offset + a, quote_offset + i)] = -d * d * y.d1[a];
+            for b in 0..N {
+                h[(param_offset + a, param_offset + b)] +=
+                    d * d * y.d1[a] * y.d1[b] + d * rv * y.d2[a][b];
+            }
+        }
+    }
+    rss
+}
+
+fn accumulate_penalty_hessian<const N: usize>(h: &mut DMatrix<f64>, p: Dual2<N>) {
+    for a in 0..N {
+        for b in 0..N {
+            h[(a, b)] += p.d1[a] * p.d1[b] + p.val * p.d2[a][b];
+        }
+    }
+}
+
+fn perturb_calibrated_params<const N: usize, T: Real>(
+    sensitivity: &IftSystemSensitivity,
+    base: [f64; N],
+    calibrated_quotes: &[SmileStrikeQuote],
+    quotes: &[T],
+) -> [T; N] {
+    let j = sensitivity.jacobian_dtheta_dq();
+    let mut p = base.map(T::from_f64);
+    for a in 0..N {
+        for q in 0..calibrated_quotes.len().min(quotes.len()) {
+            p[a] += T::from_f64(j[(a, q)]) * (quotes[q] - calibrated_quotes[q].market_vol);
+        }
+    }
+    p
+}
+
 impl CalibratedSabrSmile {
     pub fn calibrate(
         forward: f64,
@@ -881,15 +958,7 @@ impl CalibratedSabrSmile {
             || !initial.0.is_finite()
             || !initial.1.is_finite()
             || !initial.2.is_finite()
-            || quotes.len() < 3
-            || quotes.iter().any(|q| {
-                !q.strike.is_finite()
-                    || q.strike <= 0.0
-                    || !q.market_vol.is_finite()
-                    || q.market_vol <= 0.0
-                    || !q.weight.is_finite()
-                    || q.weight < 0.0
-            })
+            || !valid_smile_quotes(quotes, 3)
         {
             return Err(MathError::NotBracketed);
         }
@@ -920,14 +989,7 @@ impl CalibratedSabrSmile {
                 Dual::<3>::variable(rho, 1),
                 Dual::<3>::variable(nu, 2),
             );
-            for (i, q) in quotes.iter().enumerate() {
-                let d = q.weight.max(0.0).sqrt();
-                let y = ad.vol(Dual::<3>::from_value(q.strike));
-                r[i] = d * (y.val - q.market_vol);
-                for k in 0..3 {
-                    j[(i, k)] = d * y.d[k];
-                }
-            }
+            fill_weighted_quote_residuals(&mut r, &mut j, quotes, |k| ad.vol(k));
             (r, j)
         };
         let sol = levenberg_marquardt(x0, residual, 1e-11, 200)?;
@@ -940,8 +1002,6 @@ impl CalibratedSabrSmile {
             sol[2].max(1e-8),
         )
         .map_err(|_| MathError::Singular)?;
-        let (r, _) = residual(&sol);
-        let rmse = (r.norm_squared() / quotes.len().max(1) as f64).sqrt();
         let mut h = DMatrix::zeros(3, 3);
         let mut jq = DMatrix::zeros(3, quotes.len());
         let p = AdSabrSmile::new(
@@ -952,16 +1012,8 @@ impl CalibratedSabrSmile {
             Dual2::<3>::variable(smile.rho, 1),
             Dual2::<3>::variable(smile.nu, 2),
         );
-        for (i, q) in quotes.iter().enumerate() {
-            let d = q.weight.max(0.0).sqrt();
-            let y = p.vol(Dual2::from_value(q.strike));
-            for a in 0..3 {
-                jq[(a, i)] = -d * d * y.d1[a];
-                for b in 0..3 {
-                    h[(a, b)] += d * d * y.d1[a] * y.d1[b] + d * r[i] * y.d2[a][b];
-                }
-            }
-        }
+        let rss = accumulate_weighted_quote_ift(&mut h, &mut jq, 0, 0, quotes, |k| p.vol(k));
+        let rmse = (rss / quotes.len().max(1) as f64).sqrt();
         Ok(Self {
             smile,
             quotes: quotes.to_vec(),
@@ -975,17 +1027,12 @@ impl CalibratedSabrSmile {
         (self.smile.vol(strike), self.sensitivity.vjp(&g))
     }
     pub fn implied_vol_ad<T: Real>(&self, strike: T, quotes: &[T]) -> T {
-        let j = self.sensitivity.jacobian_dtheta_dq();
-        let mut p = [
-            T::from_f64(self.smile.alpha),
-            T::from_f64(self.smile.rho),
-            T::from_f64(self.smile.nu),
-        ];
-        for a in 0..3 {
-            for q in 0..self.quotes.len().min(quotes.len()) {
-                p[a] += T::from_f64(j[(a, q)]) * (quotes[q] - self.quotes[q].market_vol);
-            }
-        }
+        let p = perturb_calibrated_params(
+            &self.sensitivity,
+            [self.smile.alpha, self.smile.rho, self.smile.nu],
+            &self.quotes,
+            quotes,
+        );
         AdSabrSmile::new(
             T::from_f64(self.smile.forward),
             T::from_f64(self.smile.expiry),
@@ -1029,15 +1076,7 @@ impl CalibratedSviSmile {
             || !initial.2.is_finite()
             || !initial.3.is_finite()
             || !initial.4.is_finite()
-            || quotes.is_empty()
-            || quotes.iter().any(|q| {
-                !q.strike.is_finite()
-                    || q.strike <= 0.0
-                    || !q.market_vol.is_finite()
-                    || q.market_vol <= 0.0
-                    || !q.weight.is_finite()
-                    || q.weight < 0.0
-            })
+            || !valid_smile_quotes(quotes, 1)
         {
             return Err(MathError::NotBracketed);
         }
@@ -1074,14 +1113,7 @@ impl CalibratedSviSmile {
                 Dual::<5>::variable(m, 3),
                 Dual::<5>::variable(sigma, 4),
             );
-            for (i, q) in quotes.iter().enumerate() {
-                let d = q.weight.max(0.0).sqrt();
-                let y = ad.vol(Dual::<5>::from_value(q.strike));
-                r[i] = d * (y.val - q.market_vol);
-                for a in 0..5 {
-                    j[(i, a)] = d * y.d[a];
-                }
-            }
+            fill_weighted_quote_residuals(&mut r, &mut j, quotes, |k| ad.vol(k));
             for (ngrid, &grid_strike) in grid_strikes.iter().enumerate() {
                 let strike = Dual::<5>::from_value(grid_strike);
                 let g = svi_durrleman_g(&ad, strike).min_val(Dual::<5>::zero());
@@ -1119,13 +1151,12 @@ impl CalibratedSviSmile {
             sol[4].abs().max(1e-8),
         )
         .map_err(|_| MathError::Singular)?;
-        let (r, _) = residual(&sol);
-        let rmse = quotes
+        let rmse = (quotes
             .iter()
             .map(|q| (smile.vol(q.strike) - q.market_vol).powi(2) * q.weight.max(0.0))
             .sum::<f64>()
-            / quotes.len().max(1) as f64;
-        let rmse = rmse.sqrt();
+            / quotes.len().max(1) as f64)
+            .sqrt();
         let min_g = grid_strikes
             .iter()
             .map(|&strike| svi_durrleman_g(&smile, strike).val())
@@ -1141,24 +1172,11 @@ impl CalibratedSviSmile {
             Dual2::<5>::variable(smile.m, 3),
             Dual2::<5>::variable(smile.sigma, 4),
         );
-        for (i, q) in quotes.iter().enumerate() {
-            let d = q.weight.max(0.0).sqrt();
-            let y = p2.vol(Dual2::from_value(q.strike));
-            for a in 0..5 {
-                jq[(a, i)] = -d * d * y.d1[a];
-                for b in 0..5 {
-                    h[(a, b)] += d * d * y.d1[a] * y.d1[b] + d * r[i] * y.d2[a][b];
-                }
-            }
-        }
+        accumulate_weighted_quote_ift(&mut h, &mut jq, 0, 0, quotes, |k| p2.vol(k));
         for &grid_strike in &grid_strikes {
             let strike = Dual2::<5>::from_value(grid_strike);
             let p = svi_durrleman_g(&p2, strike).min_val(Dual2::<5>::zero()) * 10.0;
-            for a in 0..5 {
-                for b in 0..5 {
-                    h[(a, b)] += p.d1[a] * p.d1[b] + p.val * p.d2[a][b];
-                }
-            }
+            accumulate_penalty_hessian(&mut h, p);
         }
         let floor = p2.a + p2.b * p2.sigma * (Dual2::<5>::one() - p2.rho * p2.rho).sqrt();
         let wing = p2.b * (Dual2::<5>::one() + p2.rho.abs()) - 2.0;
@@ -1166,12 +1184,7 @@ impl CalibratedSviSmile {
             (-floor).max_val(Dual2::<5>::zero()),
             wing.max_val(Dual2::<5>::zero()),
         ] {
-            let p = p * 10.0;
-            for a in 0..5 {
-                for b in 0..5 {
-                    h[(a, b)] += p.d1[a] * p.d1[b] + p.val * p.d2[a][b];
-                }
-            }
+            accumulate_penalty_hessian(&mut h, p * 10.0);
         }
         Ok(Self {
             smile,
@@ -1195,19 +1208,18 @@ impl CalibratedSviSmile {
         (y.val, self.sensitivity.vjp(&y.d))
     }
     pub fn implied_vol_ad<T: Real>(&self, strike: T, quotes: &[T]) -> T {
-        let j = self.sensitivity.jacobian_dtheta_dq();
-        let mut p = [
-            T::from_f64(self.smile.a),
-            T::from_f64(self.smile.b),
-            T::from_f64(self.smile.rho),
-            T::from_f64(self.smile.m),
-            T::from_f64(self.smile.sigma),
-        ];
-        for a in 0..5 {
-            for q in 0..self.quotes.len().min(quotes.len()) {
-                p[a] += T::from_f64(j[(a, q)]) * (quotes[q] - self.quotes[q].market_vol);
-            }
-        }
+        let p = perturb_calibrated_params(
+            &self.sensitivity,
+            [
+                self.smile.a,
+                self.smile.b,
+                self.smile.rho,
+                self.smile.m,
+                self.smile.sigma,
+            ],
+            &self.quotes,
+            quotes,
+        );
         AdSviSmile::new(
             T::from_f64(self.smile.forward),
             T::from_f64(self.smile.expiry),
@@ -1383,15 +1395,8 @@ impl CalibratedEssviSurface {
                     || *t <= 0.0
                     || !f.is_finite()
                     || *f <= 0.0
+                    || !valid_smile_quotes(qs, 3)
                     || qs.iter().filter(|q| q.weight > 0.0).count() < 3
-                    || qs.iter().any(|q| {
-                        !q.weight.is_finite()
-                            || q.weight < 0.0
-                            || !q.strike.is_finite()
-                            || q.strike <= 0.0
-                            || !q.market_vol.is_finite()
-                            || q.market_vol <= 0.0
-                    })
             })
         {
             return Err(ql_math::MathError::MaxIterations);
@@ -1443,14 +1448,7 @@ impl CalibratedEssviSurface {
                 };
                 let mut r = DVector::zeros(qs.len());
                 let mut j = DMatrix::zeros(qs.len(), 3);
-                for (i, q) in qs.iter().enumerate() {
-                    let w = q.weight.max(0.0).sqrt();
-                    let y = ad.implied_vol(Dual::<3>::from_value(q.strike));
-                    r[i] = w * (y.val - q.market_vol);
-                    for a in 0..3 {
-                        j[(i, a)] = w * y.d[a];
-                    }
-                }
+                fill_weighted_quote_residuals(&mut r, &mut j, qs, |k| ad.implied_vol(k));
                 (r, j)
             };
             let sol = if qs.is_empty() {
@@ -1498,17 +1496,7 @@ impl CalibratedEssviSurface {
             };
             let off = slice_idx * 3;
             let qoff = quote_offsets[slice_idx];
-            for (qi, q) in qs.iter().enumerate() {
-                let w = q.weight.max(0.0).sqrt();
-                let y = ad.implied_vol(Dual2::<3>::from_value(q.strike));
-                let rv = w * (y.val - q.market_vol);
-                for a in 0..3 {
-                    jq[(off + a, qoff + qi)] = -w * w * y.d1[a];
-                    for b in 0..3 {
-                        h[(off + a, off + b)] += w * w * y.d1[a] * y.d1[b] + w * rv * y.d2[a][b];
-                    }
-                }
-            }
+            accumulate_weighted_quote_ift(&mut h, &mut jq, off, qoff, qs, |k| ad.implied_vol(k));
             // A tiny ridge makes an under-quoted slice well-conditioned while
             // leaving quote vegas unchanged to machine precision.
             for a in 0..3 {

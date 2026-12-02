@@ -1,12 +1,11 @@
+mod common;
+use common::near as close;
 use ql_ad::{Dual, Real};
 use ql_fx::{
     FxAtmConvention as Atm, FxBarrierDirection, FxBarrierState, FxDeltaConvention as Delta,
     FxOptionSide as Side, FxVvAnchors, FxVvBarrier, FxVvBarrierValue, FxVvDoubleBarrier,
     price_fx_vv_barrier, price_fx_vv_double_barrier,
 };
-fn close(a: f64, b: f64, t: f64) {
-    assert!((a - b).abs() <= t, "{a} vs {b}, tolerance {t}");
-}
 const BASE: [f64; 6] = [1.11, 0.047, 0.009, 0.195, 0.16, 0.15];
 fn anchors<T: Real>(m: [T; 6]) -> FxVvAnchors<T> {
     let (s, rd, rf) = (m[0], m[1], m[2]);

@@ -106,16 +106,7 @@ pub fn try_cos_levy_price_strip<T: Real, M: LevyModel<T>>(
         return Ok(Vec::new());
     }
     if expiry.val() <= 0.0 {
-        return Ok(strikes
-            .iter()
-            .map(|&k| {
-                if option_type.is_call() {
-                    (spot - k).max_val(T::zero())
-                } else {
-                    (k - spot).max_val(T::zero())
-                }
-            })
-            .collect());
+        return Ok(crate::intrinsic_strip(spot, strikes, option_type));
     }
     let (c1, c2, c4) = model.cumulants(rate, div_yield, expiry);
     if [c1, c2, c4].iter().any(|x| !x.val().is_finite()) || c2.val() < 0.0 {
@@ -132,14 +123,7 @@ pub fn try_cos_levy_price_strip<T: Real, M: LevyModel<T>>(
         }
         return Ok(strikes
             .iter()
-            .map(|&k| {
-                let intrinsic = if option_type.is_call() {
-                    (forward - k).max_val(T::zero())
-                } else {
-                    (k - forward).max_val(T::zero())
-                };
-                discount * intrinsic
-            })
+            .map(|&k| discount * crate::intrinsic_value(forward, k, option_type))
             .collect());
     }
     // One grid covers every strike-shifted density and the exercise boundary.

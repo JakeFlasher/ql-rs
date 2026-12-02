@@ -232,6 +232,30 @@ pub struct CalibratedXccsCurve {
     pub basis_jacobian: DMatrix<f64>,
 }
 
+fn xccs_for_quote(spot_fx: f64, q: &XccsQuote) -> ConstNotionalXccs {
+    let (payment_times, accrual_fractions) = xccs_payment_schedule(q.maturity_years);
+    ConstNotionalXccs {
+        dom_notional: spot_fx,
+        for_notional: 1.0,
+        spot_fx,
+        payment_times,
+        accrual_fractions,
+        for_basis_spread: q.basis_spread,
+        dom_spread: 0.0,
+        receive_foreign: true,
+    }
+}
+
+fn to_dual1_curve(curve: &DiscountCurve<f64>) -> DiscountCurve<Dual<1>> {
+    curve.to_ad_curve(
+        &curve
+            .discounts
+            .iter()
+            .map(|&x| Dual::from_value(x))
+            .collect::<Vec<_>>(),
+    )
+}
+
 impl CalibratedXccsCurve {
     pub fn bootstrap(
         ref_date: Date,
@@ -261,17 +285,7 @@ impl CalibratedXccsCurve {
         for (k, q) in quotes.iter().enumerate() {
             let guess = for_ois.discount_factor(q.maturity_years);
             trial_curve.discounts[k] = guess;
-            let (payment_times, accrual_fractions) = xccs_payment_schedule(q.maturity_years);
-            let inst = ConstNotionalXccs {
-                dom_notional: spot_fx,
-                for_notional: 1.0,
-                spot_fx,
-                payment_times,
-                accrual_fractions,
-                for_basis_spread: q.basis_spread,
-                dom_spread: 0.0,
-                receive_foreign: true,
-            };
+            let inst = xccs_for_quote(spot_fx, q);
             let mut f = |x: f64| {
                 trial_curve.discounts[k] = x;
                 inst.npv(&dom_ois, &for_ois, &trial_curve)
@@ -305,42 +319,11 @@ impl CalibratedXccsCurve {
         let m = quotes.len();
         let mut jt = DMatrix::zeros(m, m);
         let mut jq = DMatrix::zeros(m, m);
-        let dom_ad = dom_ois.to_ad_curve(
-            &dom_ois
-                .discounts
-                .iter()
-                .map(|&x| Dual::from_value(x))
-                .collect::<Vec<_>>(),
-        );
-        let for_ad = for_ois.to_ad_curve(
-            &for_ois
-                .discounts
-                .iter()
-                .map(|&x| Dual::from_value(x))
-                .collect::<Vec<_>>(),
-        );
-        let mut dc: DiscountCurve<Dual<1>> = DiscountCurve::new(
-            ref_date,
-            curve.times.clone(),
-            curve
-                .discounts
-                .iter()
-                .map(|&x| Dual::from_value(x))
-                .collect(),
-        );
-        for i in 0..m {
-            let q = &quotes[i];
-            let (payment_times, accrual_fractions) = xccs_payment_schedule(q.maturity_years);
-            let inst = ConstNotionalXccs {
-                dom_notional: spot_fx,
-                for_notional: 1.0,
-                spot_fx,
-                payment_times,
-                accrual_fractions,
-                for_basis_spread: q.basis_spread,
-                dom_spread: 0.0,
-                receive_foreign: true,
-            };
+        let dom_ad = to_dual1_curve(&dom_ois);
+        let for_ad = to_dual1_curve(&for_ois);
+        let mut dc = to_dual1_curve(&curve);
+        for (i, q) in quotes.iter().enumerate() {
+            let inst = xccs_for_quote(spot_fx, q);
             for j in 0..m {
                 dc.discounts[j] = Dual::variable(curve.discounts[j], 0);
                 jt[(i, j)] = inst.npv(&dom_ad, &for_ad, &dc).d[0];

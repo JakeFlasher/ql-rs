@@ -1,3 +1,6 @@
+mod common;
+
+use common::{d, near};
 use ql_ad::{Dual2, Real};
 use ql_curves::{Compounding as C, FlatForwardCurve, InterestRate};
 use ql_instruments::{DatedBondPrice as P, DatedFixedBond, DatedFixedCoupon, DatedPrincipal};
@@ -7,12 +10,6 @@ use ql_rates::{
     CallableOasError, CouponAtRedemption, DatedCallableBond, HwSwaptionGrid,
 };
 use ql_time::{Date, DayCounter as Dc, Frequency};
-fn d(y: i32, m: u8, k: u8) -> Date {
-    Date::from_ymd(y, m, k).unwrap()
-}
-fn near(x: f64, y: f64, t: f64) {
-    assert!((x - y).abs() <= t, "{x} vs {y} tol {t}")
-}
 fn principal(date: Date) -> DatedPrincipal {
     DatedPrincipal {
         payment_date: date,

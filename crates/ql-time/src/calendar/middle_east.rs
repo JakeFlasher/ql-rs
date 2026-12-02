@@ -164,6 +164,60 @@ fn close_range(c: &mut BitsetCalendar, start: Ymd, end: Ymd) {
     }
 }
 
+fn with_weekend_transition(
+    name: &str,
+    switch: Ymd,
+    before_mask: u8,
+    after_mask: u8,
+) -> BitsetCalendar {
+    let mut c = BitsetCalendar::new(name);
+    c.weekend_mask = after_mask;
+    let switch = Date::from_ymd(switch.0, switch.1, switch.2).expect("valid switch date");
+    for day in START_DAY..=END_DAY {
+        let d = Date::from_days(day);
+        let mask = if d < switch { before_mask } else { after_mask };
+        if (mask & weekday_bit(d.weekday())) == 0 {
+            c.set(d, true);
+        }
+    }
+    c
+}
+
+fn apply_israel_anchor_holidays(c: &mut BitsetCalendar, is_tase: bool, rosh_offsets: &[i32]) {
+    for i in 0..51 {
+        let y = 2000 + i as i32;
+        let purim = anchor_date(y, ISRAEL_PURIM_2000_2050[i]);
+        let passover = anchor_date(y, ISRAEL_PASSOVER_2000_2050[i]);
+        let indep = anchor_date(y, ISRAEL_INDEPENDENCE_2000_2050[i]);
+        let shavuot = anchor_date(y, ISRAEL_SHAVUOT_2000_2050[i]);
+        let fast = anchor_date(y, ISRAEL_FAST_DAY_2000_2050[i]);
+        let rosh = anchor_date(y, ISRAEL_NEW_YEAR_2000_2050[i]);
+
+        for d in [purim, passover, passover.add_days(6), indep, shavuot, fast] {
+            c.set(d, false);
+        }
+        if is_tase {
+            for (eve, max_year) in [
+                (passover.add_days(-1), 2020),
+                (shavuot.add_days(-1), 2020),
+                (rosh.add_days(-1), 2019),
+            ] {
+                if eve.year() <= max_year {
+                    c.set(eve, false);
+                }
+            }
+            c.set(passover.add_days(5), false);
+            c.set(indep.add_days(-1), false); // Memorial Day
+        } else {
+            c.set(purim.add_days(1), false);
+            c.set(passover.add_days(-1), false);
+        }
+        for &offset in rosh_offsets {
+            c.set(rosh.add_days(offset), false);
+        }
+    }
+}
+
 impl BitsetCalendar {
     pub fn israel(market: IsraelMarket) -> Self {
         match market {
@@ -180,56 +234,14 @@ impl BitsetCalendar {
     /// Tel Aviv Stock Exchange (TASE) calendar: Friday/Saturday weekend prior to
     /// 2026-01-05, transitioning to Saturday/Sunday weekend from 2026-01-05 onward.
     pub fn israel_tase() -> Self {
-        let mut c = Self::new("Tel Aviv stock exchange");
-        c.weekend_mask = WEEKEND_MASK_SAT_SUN;
-        let switch = Date::from_ymd(2026, 1, 5).expect("valid switch date");
-        for day in START_DAY..=END_DAY {
-            let d = Date::from_days(day);
-            let weekend = if d >= switch {
-                matches!(d.weekday(), Weekday::Saturday | Weekday::Sunday)
-            } else {
-                matches!(d.weekday(), Weekday::Friday | Weekday::Saturday)
-            };
-            if !weekend {
-                c.set(d, true);
-            }
-        }
-        for i in 0..51 {
-            let y = 2000 + i as i32;
-            let purim = anchor_date(y, ISRAEL_PURIM_2000_2050[i]);
-            let passover = anchor_date(y, ISRAEL_PASSOVER_2000_2050[i]);
-            let indep = anchor_date(y, ISRAEL_INDEPENDENCE_2000_2050[i]);
-            let shavuot = anchor_date(y, ISRAEL_SHAVUOT_2000_2050[i]);
-            let fast = anchor_date(y, ISRAEL_FAST_DAY_2000_2050[i]);
-            let rosh = anchor_date(y, ISRAEL_NEW_YEAR_2000_2050[i]);
-
-            c.set(purim, false);
-            let passover_eve = passover.add_days(-1);
-            if passover_eve.year() <= 2020 {
-                c.set(passover_eve, false);
-            }
-            c.set(passover, false);
-            c.set(passover.add_days(5), false);
-            c.set(passover.add_days(6), false);
-
-            c.set(indep.add_days(-1), false); // Memorial Day
-            c.set(indep, false);
-
-            let shavuot_eve = shavuot.add_days(-1);
-            if shavuot_eve.year() <= 2020 {
-                c.set(shavuot_eve, false);
-            }
-            c.set(shavuot, false);
-            c.set(fast, false);
-
-            let rosh_eve = rosh.add_days(-1);
-            if rosh_eve.year() <= 2019 {
-                c.set(rosh_eve, false);
-            }
-            for offset in [0, 1, 8, 9, 13, 14, 20, 21] {
-                c.set(rosh.add_days(offset), false);
-            }
-        }
+        let fri_sat = weekday_bit(Weekday::Friday) | weekday_bit(Weekday::Saturday);
+        let mut c = with_weekend_transition(
+            "Tel Aviv stock exchange",
+            (2026, 1, 5),
+            fri_sat,
+            WEEKEND_MASK_SAT_SUN,
+        );
+        apply_israel_anchor_holidays(&mut c, true, &[0, 1, 8, 9, 13, 14, 20, 21]);
         c
     }
 
@@ -246,27 +258,7 @@ impl BitsetCalendar {
                 c.last_weekday(y, 5, Weekday::Monday);
             }
         }
-        for i in 0..51 {
-            let y = 2000 + i as i32;
-            let purim = anchor_date(y, ISRAEL_PURIM_2000_2050[i]);
-            let passover = anchor_date(y, ISRAEL_PASSOVER_2000_2050[i]);
-            let indep = anchor_date(y, ISRAEL_INDEPENDENCE_2000_2050[i]);
-            let shavuot = anchor_date(y, ISRAEL_SHAVUOT_2000_2050[i]);
-            let fast = anchor_date(y, ISRAEL_FAST_DAY_2000_2050[i]);
-            let rosh = anchor_date(y, ISRAEL_NEW_YEAR_2000_2050[i]);
-
-            c.set(purim, false);
-            c.set(purim.add_days(1), false);
-            c.set(passover.add_days(-1), false);
-            c.set(passover, false);
-            c.set(passover.add_days(6), false);
-            c.set(indep, false);
-            c.set(shavuot, false);
-            c.set(fast, false);
-            for offset in [0, 1, 9, 14, 21] {
-                c.set(rosh.add_days(offset), false);
-            }
-        }
+        apply_israel_anchor_holidays(&mut c, false, &[0, 1, 9, 14, 21]);
         for (y, m, d) in [
             (2019, 4, 9),
             (2019, 4, 22),
@@ -295,27 +287,7 @@ impl BitsetCalendar {
             c.add_fixed(y, 12, 25);
             c.add_fixed(y, 12, 26);
         }
-        for i in 0..51 {
-            let y = 2000 + i as i32;
-            let purim = anchor_date(y, ISRAEL_PURIM_2000_2050[i]);
-            let passover = anchor_date(y, ISRAEL_PASSOVER_2000_2050[i]);
-            let indep = anchor_date(y, ISRAEL_INDEPENDENCE_2000_2050[i]);
-            let shavuot = anchor_date(y, ISRAEL_SHAVUOT_2000_2050[i]);
-            let fast = anchor_date(y, ISRAEL_FAST_DAY_2000_2050[i]);
-            let rosh = anchor_date(y, ISRAEL_NEW_YEAR_2000_2050[i]);
-
-            c.set(purim, false);
-            c.set(purim.add_days(1), false);
-            c.set(passover.add_days(-1), false);
-            c.set(passover, false);
-            c.set(passover.add_days(6), false);
-            c.set(indep, false);
-            c.set(shavuot, false);
-            c.set(fast, false);
-            for offset in [-1, 0, 1, 8, 9, 14, 21] {
-                c.set(rosh.add_days(offset), false);
-            }
-        }
+        apply_israel_anchor_holidays(&mut c, false, &[-1, 0, 1, 8, 9, 14, 21]);
         for (y, m, d) in [
             (2022, 6, 3),
             (2022, 11, 1),
@@ -338,21 +310,9 @@ impl BitsetCalendar {
     /// Friday/Saturday weekend from 2013-06-29 onward, plus National Day, Founding Day,
     /// and published Eid al-Fitr / Eid al-Adha closures.
     pub fn saudi_arabia_tadawul() -> Self {
+        let thu_fri = weekday_bit(Weekday::Thursday) | weekday_bit(Weekday::Friday);
         let fri_sat = weekday_bit(Weekday::Friday) | weekday_bit(Weekday::Saturday);
-        let mut c = Self::new("Tadawul");
-        c.weekend_mask = fri_sat;
-        let switch = Date::from_ymd(2013, 6, 29).expect("valid switch date");
-        for day in START_DAY..=END_DAY {
-            let d = Date::from_days(day);
-            let weekend = if d < switch {
-                matches!(d.weekday(), Weekday::Thursday | Weekday::Friday)
-            } else {
-                matches!(d.weekday(), Weekday::Friday | Weekday::Saturday)
-            };
-            if !weekend {
-                c.set(d, true);
-            }
-        }
+        let mut c = with_weekend_transition("Tadawul", (2013, 6, 29), thu_fri, fri_sat);
         for y in Self::START.year()..=Self::END.year() {
             c.add_fixed(y, 9, 23); // National Day
             if y >= 2022 {

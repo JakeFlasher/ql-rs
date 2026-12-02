@@ -1,3 +1,5 @@
+mod common;
+use common::d;
 use ql_ad::Dual;
 use ql_inflation::{
     CpiInterpolation::{Flat, Linear},
@@ -5,11 +7,8 @@ use ql_inflation::{
     YoyHistory, YoyObservation,
 };
 use ql_time::Date;
-fn d(y: i32, m: u8, k: u8) -> Date {
-    Date::from_ymd(y, m, k).unwrap()
-}
 fn near(a: f64, b: f64) {
-    assert!((a - b).abs() < 2e-14, "{a} vs {b}");
+    common::near(a, b, 2e-14);
 }
 fn yoy(m: Date) -> f64 {
     0.01 + 0.03 * f64::from(m - d(2023, 1, 1)) / 1096.

@@ -1,12 +1,8 @@
+mod common;
+use common::{d as date, near};
 use ql_ad::{Dual2, Real};
 use ql_inflation::*;
 use ql_time::{Date, DayCounter, Period};
-fn near(x: f64, y: f64, t: f64) {
-    assert!((x - y).abs() <= t, "{x} vs {y} tol={t}");
-}
-fn date(y: i32, m: u8, d: u8) -> Date {
-    Date::from_ymd(y, m, d).unwrap()
-}
 fn basis(start: Date) -> CpiPremiumBasis {
     CpiPremiumBasis {
         reference_date: start,

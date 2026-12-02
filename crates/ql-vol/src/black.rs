@@ -1,5 +1,6 @@
 use implied_vol::{DefaultSpecialFn, ImpliedBlackVolatility, ImpliedBlackVolatilityNormalised};
-use ql_ad::{Dual2, Real, ift_lift_1d};
+use ql_ad::{Dual2, Real, ift_lift_1d, try_ift_lift_1d};
+use ql_math::brent_solve;
 use thiserror::Error;
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum VolError {
@@ -318,6 +319,121 @@ pub(crate) fn implied_black_with_difference<T: Real>(
     let vega = forward * d1.norm_pdf() * sq;
     let volga = vega * d1 * (d1 - ss * sq) / ss;
     Ok(ift_lift_1d(sigma, residual, vega, volga.val()))
+}
+
+pub(crate) fn bracket_otm_vol_brent(
+    initial_hi: f64,
+    target_price: f64,
+    tol: f64,
+    max_iter: usize,
+    price_fn: impl Fn(f64) -> f64,
+) -> Result<f64, VolError> {
+    let mut hi = initial_hi;
+    for _ in 0..32 {
+        if price_fn(hi) >= target_price {
+            break;
+        }
+        hi *= 2.0;
+    }
+    brent_solve(|v| price_fn(v) - target_price, 0.0, hi, tol, max_iter)
+        .map_err(|_| VolError::SolverFailed)
+}
+
+pub(crate) fn black_otm_primal_implied_vol(
+    forward: f64,
+    strike: f64,
+    diff: f64,
+    expiry: f64,
+    otm_price: f64,
+    is_call: bool,
+    newton_polish_steps: usize,
+) -> Result<f64, VolError> {
+    if otm_price <= 0.0 {
+        return Err(VolError::SolverFailed);
+    }
+    let mut sigma = if let Ok(v) =
+        implied_black_with_difference(forward, strike, diff, expiry, otm_price, is_call)
+        && v.is_finite()
+        && v > 0.0
+    {
+        v
+    } else {
+        let init_hi = 4.0 / expiry.sqrt().max(1e-2);
+        bracket_otm_vol_brent(init_hi, otm_price, 1e-15, 150, |v| {
+            black76_undiscounted(forward, strike, v, expiry, is_call)
+        })?
+    };
+    if newton_polish_steps > 0 {
+        let sq = expiry.sqrt();
+        let log_fk = (forward / strike).ln();
+        for _ in 0..newton_polish_steps {
+            let err = black76_undiscounted(forward, strike, sigma, expiry, is_call) - otm_price;
+            let d1 = (log_fk + 0.5 * sigma * sigma * expiry) / (sigma * sq);
+            let vega = forward * d1.norm_pdf() * sq;
+            if vega <= 1e-24 {
+                break;
+            }
+            let next = sigma - err / vega;
+            if next > 0.0 && next.is_finite() {
+                sigma = next;
+            }
+        }
+    }
+    Ok(sigma)
+}
+
+pub(crate) fn lift_black_otm_sigma<T: Real>(
+    sigma: f64,
+    forward: T,
+    strike: T,
+    expiry: T,
+    otm_price: T,
+    is_call: bool,
+) -> Result<T, VolError> {
+    let ss = T::from_f64(sigma);
+    let sq = expiry.sqrt();
+    let d1 = ((forward / strike).ln() + T::from_f64(0.5) * ss * ss * expiry) / (ss * sq);
+    let vega = forward * d1.norm_pdf() * sq;
+    let volga = (vega * d1 * (d1 - ss * sq) / ss).val();
+    try_ift_lift_1d(
+        sigma,
+        |v| black76_undiscounted(forward, strike, v, expiry, is_call) - otm_price,
+        vega,
+        volga,
+    )
+    .map_err(|_| VolError::SolverFailed)
+}
+
+pub(crate) fn lift_black_otm_vol<T: Real>(
+    forward: T,
+    strike: T,
+    expiry: T,
+    otm_price: T,
+    is_call: bool,
+    newton_polish_steps: usize,
+) -> Result<T, VolError> {
+    if newton_polish_steps == 0
+        && let Ok(iv) = implied_black_with_difference(
+            forward,
+            strike,
+            forward - strike,
+            expiry,
+            otm_price,
+            is_call,
+        )
+    {
+        return Ok(iv);
+    }
+    let sigma = black_otm_primal_implied_vol(
+        forward.val(),
+        strike.val(),
+        (forward - strike).val(),
+        expiry.val(),
+        otm_price.val(),
+        is_call,
+        newton_polish_steps,
+    )?;
+    lift_black_otm_sigma(sigma, forward, strike, expiry, otm_price, is_call)
 }
 
 /// Explicit four-input second-order wrapper for benchmark and risk callers.

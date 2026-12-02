@@ -1,3 +1,5 @@
+mod common;
+use common::{d, near as close};
 use ql_ad::{Dual, Dual2, Real};
 use ql_curves::{
     FixingPolicy, FlatForwardCurve, IndexFixings, RateIndex, SwapPayment, SwapValuationDates,
@@ -13,12 +15,6 @@ use ql_time::{
     DayCounter, Period, ScheduleBuilder,
 };
 use std::sync::Arc;
-fn d(y: i32, m: u8, j: u8) -> Date {
-    Date::from_ymd(y, m, j).unwrap()
-}
-fn close(a: f64, b: f64, t: f64) {
-    assert!((a - b).abs() < t, "{a} vs {b}");
-}
 struct Fixture {
     swap: DatedXccySwap,
     base: Arc<RateIndex>,

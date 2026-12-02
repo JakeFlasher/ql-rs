@@ -1460,23 +1460,10 @@ impl NormalClvMapping {
     }
 
     fn interpolated_y_at(&self, t: f64) -> Vec<f64> {
-        let m = self.maturities.len();
-        if m == 1 {
+        if self.maturities.len() == 1 {
             return self.collocation_y[0].clone();
         }
-        let idx = if t <= self.maturities[0] {
-            0
-        } else if t >= self.maturities[m - 1] {
-            m - 2
-        } else {
-            self.maturities
-                .partition_point(|&tk| tk <= t)
-                .saturating_sub(1)
-                .min(m - 2)
-        };
-        let t0 = self.maturities[idx];
-        let t1 = self.maturities[idx + 1];
-        let w = (t - t0) / (t1 - t0);
+        let (idx, w) = maturity_bracket(&self.maturities, t);
         (0..self.std_normal_nodes.len())
             .map(|j| self.collocation_y[idx][j] * (1.0 - w) + self.collocation_y[idx + 1][j] * w)
             .collect()
@@ -1513,46 +1500,75 @@ impl NormalClvMapping {
             ),
             ClvSpatialInterp::MonotoneCubic => (-8.5, 8.5),
         };
-        let s_lo = self.map(t, mu + sd * z_lo);
-        let s_hi = self.map(t, mu + sd * z_hi);
-        let z_star = if s_lo < strike && strike < s_hi {
-            brent_solve(
-                |z| self.map(t, mu + sd * z) - strike,
-                z_lo,
-                z_hi,
-                1e-12,
-                100,
-            )
-            .unwrap_or(0.5 * (z_lo + z_hi))
-        } else if strike <= s_lo {
-            z_lo
-        } else {
-            z_hi
-        };
-        let (a, b) = if is_call {
-            (z_star, z_hi)
-        } else {
-            (z_lo, z_star)
-        };
-        if b <= a {
-            return 0.0;
-        }
-        let rule = gauss_legendre(96);
-        let mid = 0.5 * (a + b);
-        let half = 0.5 * (b - a);
-        let mut expected = 0.0;
-        for (&node, &weight) in rule.nodes().iter().zip(rule.weights().iter()) {
-            let z = mid + half * node;
-            let s = self.map(t, mu + sd * z);
-            let payoff = if is_call {
-                (s - strike).max(0.0)
-            } else {
-                (strike - s).max(0.0)
-            };
-            expected += payoff * z.norm_pdf() * half * weight;
-        }
-        discount_factor * expected
+        clv_price_european_quad(
+            z_lo,
+            z_hi,
+            strike,
+            discount_factor,
+            is_call,
+            |z| self.map(t, mu + sd * z),
+            |z| z.norm_pdf(),
+        )
     }
+}
+
+/// Returns `(idx, w)` bracketing `t` in strictly increasing `maturities` (`len >= 2`),
+/// with `idx in 0..len - 1` and `w = (t - t_idx) / (t_{idx+1} - t_idx)`.
+fn maturity_bracket(maturities: &[f64], t: f64) -> (usize, f64) {
+    let m = maturities.len();
+    let idx = if t <= maturities[0] {
+        0
+    } else if t >= maturities[m - 1] {
+        m - 2
+    } else {
+        maturities
+            .partition_point(|&tk| tk <= t)
+            .saturating_sub(1)
+            .min(m - 2)
+    };
+    let t0 = maturities[idx];
+    let t1 = maturities[idx + 1];
+    (idx, (t - t0) / (t1 - t0))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clv_price_european_quad(
+    lo: f64,
+    hi: f64,
+    strike: f64,
+    discount_factor: f64,
+    is_call: bool,
+    map_spot: impl Fn(f64) -> f64,
+    density: impl Fn(f64) -> f64,
+) -> f64 {
+    let s_lo = map_spot(lo);
+    let s_hi = map_spot(hi);
+    let x_star = if s_lo < strike && strike < s_hi {
+        brent_solve(|x| map_spot(x) - strike, lo, hi, 1e-12, 100).unwrap_or(0.5 * (lo + hi))
+    } else if strike <= s_lo {
+        lo
+    } else {
+        hi
+    };
+    let (a, b) = if is_call { (x_star, hi) } else { (lo, x_star) };
+    if b <= a {
+        return 0.0;
+    }
+    let mid = 0.5 * (a + b);
+    let half = 0.5 * (b - a);
+    let rule = gauss_legendre(96);
+    let mut expected = 0.0;
+    for (&node, &weight) in rule.nodes().iter().zip(rule.weights().iter()) {
+        let x = mid + half * node;
+        let s = map_spot(x);
+        let payoff = if is_call {
+            (s - strike).max(0.0)
+        } else {
+            (strike - s).max(0.0)
+        };
+        expected += payoff * density(x) * half * weight;
+    }
+    discount_factor * expected
 }
 
 /// Square-root (CIR) kernel `dY_t = kappa * (theta - Y_t) dt + sigma \sqrt{Y_t} dW_t`
@@ -1749,22 +1765,16 @@ impl SquareRootClvMapping {
         if t >= self.maturities[m - 1] {
             return self.collocators[m - 1].eval(x_chi2);
         }
-        let idx = self
-            .maturities
-            .partition_point(|&tk| tk <= t)
-            .saturating_sub(1)
-            .min(m - 2);
-        let t0 = self.maturities[idx];
-        let t1 = self.maturities[idx + 1];
-        if (t - t0).abs() <= 1e-14 {
+        let (idx, w) = maturity_bracket(&self.maturities, t);
+        if (t - self.maturities[idx]).abs() <= 1e-14 {
             return self.collocators[idx].eval(x_chi2);
         }
-        if (t - t1).abs() <= 1e-14 {
+        if (t - self.maturities[idx + 1]).abs() <= 1e-14 {
             return self.collocators[idx + 1].eval(x_chi2);
         }
         let y0 = self.collocators[idx].eval(x_chi2);
         let y1 = self.collocators[idx + 1].eval(x_chi2);
-        y0 + (y1 - y0) * ((t - t0) / (t1 - t0))
+        y0 + (y1 - y0) * w
     }
 
     /// Evaluate `S(t)` directly from unnormalized CIR state `Y_t`.
@@ -1789,48 +1799,21 @@ impl SquareRootClvMapping {
                 *self.collocation_x[m - 1].last().unwrap(),
             )
         } else {
-            let idx = self
-                .maturities
-                .partition_point(|&tk| tk <= t)
-                .saturating_sub(1)
-                .min(m - 2);
-            let t0 = self.maturities[idx];
-            let t1 = self.maturities[idx + 1];
-            let w = (t - t0) / (t1 - t0);
+            let (idx, w) = maturity_bracket(&self.maturities, t);
             let lo0 = self.collocation_x[idx][0];
             let lo1 = self.collocation_x[idx + 1][0];
             let hi0 = *self.collocation_x[idx].last().unwrap();
             let hi1 = *self.collocation_x[idx + 1].last().unwrap();
             (lo0 + w * (lo1 - lo0), hi0 + w * (hi1 - hi0))
         };
-        let s_lo = self.map(t, lo);
-        let s_hi = self.map(t, hi);
-        let x_star = if s_lo < strike && strike < s_hi {
-            brent_solve(|xi| self.map(t, xi) - strike, lo, hi, 1e-12, 100)
-                .unwrap_or(0.5 * (lo + hi))
-        } else if strike <= s_lo {
-            lo
-        } else {
-            hi
-        };
-        let (a, b) = if is_call { (x_star, hi) } else { (lo, x_star) };
-        if b <= a {
-            return 0.0;
-        }
-        let mid = 0.5 * (a + b);
-        let half = 0.5 * (b - a);
-        let rule = gauss_legendre(96);
-        let mut expected = 0.0;
-        for (&node, &weight) in rule.nodes().iter().zip(rule.weights().iter()) {
-            let xi = mid + half * node;
-            let s = self.map(t, xi);
-            let payoff = if is_call {
-                (s - strike).max(0.0)
-            } else {
-                (strike - s).max(0.0)
-            };
-            expected += payoff * nc_chi2_pdf_f64(df, ncp, xi) * half * weight;
-        }
-        discount_factor * expected
+        clv_price_european_quad(
+            lo,
+            hi,
+            strike,
+            discount_factor,
+            is_call,
+            |xi| self.map(t, xi),
+            |xi| nc_chi2_pdf_f64(df, ncp, xi),
+        )
     }
 }

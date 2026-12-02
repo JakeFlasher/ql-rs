@@ -42,17 +42,6 @@ impl<T: Real> KatsumiTakadaConvexity<T> {
     }
 }
 
-/// Smooth `(1 - exp(-x)) / x` avoiding `0/0` as `x -> 0`.
-#[inline]
-fn one_minus_exp_over_x<T: Real>(x: T) -> T {
-    if x.val().abs() < 1e-4 {
-        let x2 = x * x;
-        T::one() - x * 0.5 + x2 * (1.0 / 6.0) - (x2 * x) * (1.0 / 24.0) + (x2 * x2) * (1.0 / 120.0)
-    } else {
-        -(-x).exp_m1() / x
-    }
-}
-
 /// Overflow-safe log convexity factor for a single overnight reset `[t1, t2]` paid at `te`:
 /// `0.5 * vol^2 / a^3 * (1 - exp(-2 a t1)) * (exp(-a (t2 - t1)) - exp(-a (te - t1))) * (exp(-a (t2 - t1)) - 1)`.
 #[inline]
@@ -65,12 +54,12 @@ fn hw_reset_log_convexity<T: Real>(a: T, vol: T, t1: f64, t2: f64, te: f64) -> T
     let x1 = a * (2.0 * t1);
     let xd = a * dt;
     let xe = a * de;
-    // Factor 1: (1 - exp(-2 a t1)) / a = 2 t1 * one_minus_exp_over_x(2 a t1)
-    let f1 = one_minus_exp_over_x(x1) * (2.0 * t1);
-    // Factor 2: (exp(-a dt) - exp(-a de)) / a = exp(-a dt) * (de - dt) * one_minus_exp_over_x(a (de - dt))
-    let f2 = (-xd).exp() * one_minus_exp_over_x(xe - xd) * (de - dt);
-    // Factor 3: (exp(-a dt) - 1) / a = -dt * one_minus_exp_over_x(a dt)
-    let f3 = -one_minus_exp_over_x(xd) * dt;
+    // Factor 1: (1 - exp(-2 a t1)) / a = 2 t1 * decay_ratio(2 a t1)
+    let f1 = ql_math::ou_moments::decay_ratio(x1) * (2.0 * t1);
+    // Factor 2: (exp(-a dt) - exp(-a de)) / a = exp(-a dt) * (de - dt) * decay_ratio(a (de - dt))
+    let f2 = (-xd).exp() * ql_math::ou_moments::decay_ratio(xe - xd) * (de - dt);
+    // Factor 3: (exp(-a dt) - 1) / a = -dt * decay_ratio(a dt)
+    let f3 = -ql_math::ou_moments::decay_ratio(xd) * dt;
     (vol * vol * 0.5) * f1 * f2 * f3
 }
 
@@ -81,8 +70,8 @@ fn kt_conv_adj1<T: Real>(a: T, vol: T, ts: f64, te: f64) -> T {
     if ts <= 0.0 || delta <= 0.0 {
         return T::zero();
     }
-    let f_ts = one_minus_exp_over_x(a * (2.0 * ts)) * (2.0 * ts);
-    let f_d = one_minus_exp_over_x(a * delta) * delta;
+    let f_ts = ql_math::ou_moments::decay_ratio(a * (2.0 * ts)) * (2.0 * ts);
+    let f_d = ql_math::ou_moments::decay_ratio(a * delta) * delta;
     (vol * vol * 0.25) * f_ts * f_d * f_d
 }
 
@@ -642,28 +631,19 @@ impl AverageBmaCoupon {
         gearing: T,
         spread: T,
     ) -> Result<T, DatedSwapVariantError> {
-        if date <= self.start || date > self.payment {
+        let Some(fraction) = crate::dated_swap_helper::ex_coupon_accrual_fraction(
+            date,
+            self.start,
+            self.end,
+            self.payment,
+            self.ex_coupon,
+            &self.coupon_dc,
+            self.reference,
+        )
+        .map_err(|()| DatedSwapVariantError::InvalidTerms)?
+        else {
             return Ok(T::zero());
-        }
-        let yf = |a, b| {
-            self.coupon_dc
-                .year_fraction(a, b, Some(self.reference.0), Some(self.reference.1))
         };
-        let fraction = if self.ex_coupon.is_some_and(|ex| ex <= date) {
-            if date >= self.end {
-                0.0
-            } else {
-                -yf(date, self.end)
-            }
-        } else {
-            yf(self.start, date.min(self.end))
-        };
-        if !fraction.is_finite() {
-            return Err(DatedSwapVariantError::InvalidTerms);
-        }
-        if fraction == 0.0 {
-            return Ok(T::zero());
-        }
         let val = self.value(market, notional, gearing, spread)?;
         let out = val.rate * fraction * notional;
         out.all_lanes_finite()

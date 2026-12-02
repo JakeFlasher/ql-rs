@@ -1226,7 +1226,7 @@ impl RiskNeutralDensity for CevRnd {
         // Bracket cdf(f, t) = q for beta < 1 and polish with Brent + Newton.
         let local_sd = self.alpha * self.f0.powf(self.beta) * t.sqrt();
         let z = inv_norm_cdf_f64(q);
-        let mut guess = (self.f0 + z * local_sd).max(self.f0 * 0.1).max(1e-12);
+        let guess = (self.f0 + z * local_sd).max(self.f0 * 0.1).max(1e-12);
         let mut lo = (guess * 0.25).max(1e-14);
         let mut hi = guess * 2.0 + local_sd;
         while lo > 1e-300 && self.cdf(lo, t) > q {
@@ -1240,22 +1240,44 @@ impl RiskNeutralDensity for CevRnd {
             lo = hi;
             hi *= 2.0;
         }
-        guess = brent_solve(|f| self.cdf(f, t) - q, lo, hi, 1e-12, 128).unwrap_or(0.5 * (lo + hi));
-        for _ in 0..8 {
-            let err = self.cdf(guess, t) - q;
-            let pdf = self.pdf(guess, t);
-            if err.abs() < 1e-13 || pdf <= 0.0 || !pdf.is_finite() {
-                break;
-            }
-            let cand = guess - err / pdf;
-            if cand > lo && cand < hi {
-                guess = cand;
-            } else {
-                break;
-            }
-        }
-        guess
+        invert_cdf_brent_newton(self, q, t, lo, hi, 1e-12, 128, 8, 1e-13)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invert_cdf_brent_newton<R: RiskNeutralDensity>(
+    rnd: &R,
+    target: f64,
+    t: f64,
+    lo: f64,
+    hi: f64,
+    brent_tol: f64,
+    brent_max_iter: usize,
+    newton_iters: usize,
+    newton_tol: f64,
+) -> f64 {
+    let mut guess = brent_solve(
+        |x| rnd.cdf(x, t) - target,
+        lo,
+        hi,
+        brent_tol,
+        brent_max_iter,
+    )
+    .unwrap_or(0.5 * (lo + hi));
+    for _ in 0..newton_iters {
+        let err = rnd.cdf(guess, t) - target;
+        let pdf = rnd.pdf(guess, t);
+        if err.abs() <= newton_tol || pdf <= 0.0 || !pdf.is_finite() {
+            break;
+        }
+        let cand = guess - err / pdf;
+        if cand > lo && cand < hi {
+            guess = cand;
+        } else {
+            break;
+        }
+    }
+    guess
 }
 
 /// Cox–Ingersoll–Ross / Feller square-root process density (`SquareRootProcessRNDCalculator`,
@@ -1521,7 +1543,7 @@ impl RiskNeutralDensity for HestonRnd {
             div: self.div,
             sigma: exp_var.sqrt(),
         };
-        let mut guess = bsm.invcdf(p, t);
+        let guess = bsm.invcdf(p, t);
         let step = (exp_var * t).sqrt().max(0.02);
         let mut lo = guess - 2.0 * step;
         let mut hi = guess + 2.0 * step;
@@ -1533,26 +1555,17 @@ impl RiskNeutralDensity for HestonRnd {
             lo = hi;
             hi += 2.0 * step;
         }
-        guess = brent_solve(
-            |x| self.cdf(x, t) - p,
+        invert_cdf_brent_newton(
+            self,
+            p,
+            t,
             lo,
             hi,
             0.1 * self.integration_eps,
             100,
+            4,
+            0.05 * self.integration_eps,
         )
-        .unwrap_or(0.5 * (lo + hi));
-        for _ in 0..4 {
-            let err = self.cdf(guess, t) - p;
-            let pdf = self.pdf(guess, t);
-            if err.abs() <= 0.05 * self.integration_eps || pdf <= 0.0 {
-                break;
-            }
-            let cand = guess - err / pdf;
-            if cand > lo && cand < hi {
-                guess = cand;
-            }
-        }
-        guess
     }
 }
 
@@ -1760,6 +1773,32 @@ impl LocalVolFokkerPlanck1dRnd {
             out_cdf[i] = (1.0 - w) * self.cdf_slices[lower][i] + w * self.cdf_slices[upper][i];
         }
     }
+
+    /// Short-time moment-matched Gaussian asymptotic before the first grid slice
+    /// (QuantLib `LocalVolRNDCalculator`).
+    fn short_time_bsm(&self) -> BsmRnd {
+        let m1 = self
+            .x_nodes
+            .iter()
+            .zip(self.slices[1].iter())
+            .zip(self.cell_widths.iter())
+            .map(|((&xi, &pi), &dxi)| xi * pi * dxi)
+            .sum::<f64>();
+        let var1 = self
+            .x_nodes
+            .iter()
+            .zip(self.slices[1].iter())
+            .zip(self.cell_widths.iter())
+            .map(|((&xi, &pi), &dxi)| (xi - m1) * (xi - m1) * pi * dxi)
+            .sum::<f64>();
+        let lv0 = (var1 / self.times[1]).max(1e-8).sqrt();
+        BsmRnd {
+            spot: self.spot,
+            rate: self.rate,
+            div: self.div,
+            sigma: lv0,
+        }
+    }
 }
 
 fn build_trapezoidal_cdf(x: &[f64], p: &[f64]) -> Vec<f64> {
@@ -1847,29 +1886,7 @@ impl RiskNeutralDensity for LocalVolFokkerPlanck1dRnd {
             return f64::NAN;
         }
         if t < self.times[1] {
-            // Short-time Gaussian asymptotic before the first grid slice (QuantLib LocalVolRNDCalculator).
-            let m1 = self
-                .x_nodes
-                .iter()
-                .zip(self.slices[1].iter())
-                .zip(self.cell_widths.iter())
-                .map(|((&xi, &pi), &dxi)| xi * pi * dxi)
-                .sum::<f64>();
-            let var1 = self
-                .x_nodes
-                .iter()
-                .zip(self.slices[1].iter())
-                .zip(self.cell_widths.iter())
-                .map(|((&xi, &pi), &dxi)| (xi - m1) * (xi - m1) * pi * dxi)
-                .sum::<f64>();
-            let lv0 = (var1 / self.times[1]).max(1e-8).sqrt();
-            return BsmRnd {
-                spot: self.spot,
-                rate: self.rate,
-                div: self.div,
-                sigma: lv0,
-            }
-            .pdf(x, t);
+            return self.short_time_bsm().pdf(x, t);
         }
         let n = self.x_nodes.len();
         let mut p_interp = vec![0.0; n];
@@ -1887,28 +1904,7 @@ impl RiskNeutralDensity for LocalVolFokkerPlanck1dRnd {
             return f64::NAN;
         }
         if t < self.times[1] {
-            let m1 = self
-                .x_nodes
-                .iter()
-                .zip(self.slices[1].iter())
-                .zip(self.cell_widths.iter())
-                .map(|((&xi, &pi), &dxi)| xi * pi * dxi)
-                .sum::<f64>();
-            let var1 = self
-                .x_nodes
-                .iter()
-                .zip(self.slices[1].iter())
-                .zip(self.cell_widths.iter())
-                .map(|((&xi, &pi), &dxi)| (xi - m1) * (xi - m1) * pi * dxi)
-                .sum::<f64>();
-            let lv0 = (var1 / self.times[1]).max(1e-8).sqrt();
-            return BsmRnd {
-                spot: self.spot,
-                rate: self.rate,
-                div: self.div,
-                sigma: lv0,
-            }
-            .cdf(x, t);
+            return self.short_time_bsm().cdf(x, t);
         }
         let n = self.x_nodes.len();
         let mut p_interp = vec![0.0; n];
@@ -1928,28 +1924,7 @@ impl RiskNeutralDensity for LocalVolFokkerPlanck1dRnd {
             return f64::NAN;
         }
         if t < self.times[1] {
-            let m1 = self
-                .x_nodes
-                .iter()
-                .zip(self.slices[1].iter())
-                .zip(self.cell_widths.iter())
-                .map(|((&xi, &pi), &dxi)| xi * pi * dxi)
-                .sum::<f64>();
-            let var1 = self
-                .x_nodes
-                .iter()
-                .zip(self.slices[1].iter())
-                .zip(self.cell_widths.iter())
-                .map(|((&xi, &pi), &dxi)| (xi - m1) * (xi - m1) * pi * dxi)
-                .sum::<f64>();
-            let lv0 = (var1 / self.times[1]).max(1e-8).sqrt();
-            return BsmRnd {
-                spot: self.spot,
-                rate: self.rate,
-                div: self.div,
-                sigma: lv0,
-            }
-            .invcdf(q, t);
+            return self.short_time_bsm().invcdf(q, t);
         }
         let n = self.x_nodes.len();
         let mut p_interp = vec![0.0; n];
@@ -2712,160 +2687,90 @@ pub fn price_heston_slv_fdm_barrier(
     }
     let eps = 1e-12 * option.barrier.max(1.0);
     let is_call = option.option_type.is_call();
-    match option.barrier_type {
-        ql_instruments::BarrierType::DownAndOut => {
-            if cal.spot <= option.barrier + eps {
-                return Ok(option.rebate);
-            }
-            price_heston_slv_fdm_internal(
-                cal,
-                option.strike,
-                expiry,
-                is_call,
-                false,
-                Some(option.barrier),
-                None,
-                option.rebate,
-                None,
-                nx,
-                nv,
-                nt,
-            )
-        }
-        ql_instruments::BarrierType::UpAndOut => {
-            if cal.spot >= option.barrier - eps {
-                return Ok(option.rebate);
-            }
-            price_heston_slv_fdm_internal(
-                cal,
-                option.strike,
-                expiry,
-                is_call,
-                false,
-                None,
-                Some(option.barrier),
-                option.rebate,
-                None,
-                nx,
-                nv,
-                nt,
-            )
-        }
-        ql_instruments::BarrierType::DownAndIn => {
-            if cal.spot <= option.barrier + eps {
-                return price_heston_slv_fdm_vanilla(
-                    cal,
-                    option.strike,
-                    expiry,
-                    is_call,
-                    false,
-                    nx,
-                    nv,
-                    nt,
-                );
-            }
-            let vanilla = price_heston_slv_fdm_vanilla(
-                cal,
-                option.strike,
-                expiry,
-                is_call,
-                false,
-                nx,
-                nv,
-                nt,
-            )?;
-            let do_zero = price_heston_slv_fdm_internal(
-                cal,
-                option.strike,
-                expiry,
-                is_call,
-                false,
-                Some(option.barrier),
-                None,
-                0.0,
-                None,
-                nx,
-                nv,
-                nt,
-            )?;
-            let rebate_survival = if option.rebate != 0.0 {
-                price_heston_slv_fdm_internal(
-                    cal,
-                    option.strike,
-                    expiry,
-                    is_call,
-                    false,
-                    Some(option.barrier),
-                    None,
-                    0.0,
-                    Some(option.rebate),
-                    nx,
-                    nv,
-                    nt,
-                )?
-            } else {
-                0.0
-            };
-            Ok((vanilla - do_zero).max(0.0) + rebate_survival)
-        }
-        ql_instruments::BarrierType::UpAndIn => {
-            if cal.spot >= option.barrier - eps {
-                return price_heston_slv_fdm_vanilla(
-                    cal,
-                    option.strike,
-                    expiry,
-                    is_call,
-                    false,
-                    nx,
-                    nv,
-                    nt,
-                );
-            }
-            let vanilla = price_heston_slv_fdm_vanilla(
-                cal,
-                option.strike,
-                expiry,
-                is_call,
-                false,
-                nx,
-                nv,
-                nt,
-            )?;
-            let uo_zero = price_heston_slv_fdm_internal(
-                cal,
-                option.strike,
-                expiry,
-                is_call,
-                false,
-                None,
-                Some(option.barrier),
-                0.0,
-                None,
-                nx,
-                nv,
-                nt,
-            )?;
-            let rebate_survival = if option.rebate != 0.0 {
-                price_heston_slv_fdm_internal(
-                    cal,
-                    option.strike,
-                    expiry,
-                    is_call,
-                    false,
-                    None,
-                    Some(option.barrier),
-                    0.0,
-                    Some(option.rebate),
-                    nx,
-                    nv,
-                    nt,
-                )?
-            } else {
-                0.0
-            };
-            Ok((vanilla - uo_zero).max(0.0) + rebate_survival)
-        }
+    let (already_hit, lower_b, upper_b, is_knock_in) = match option.barrier_type {
+        ql_instruments::BarrierType::DownAndOut => (
+            cal.spot <= option.barrier + eps,
+            Some(option.barrier),
+            None,
+            false,
+        ),
+        ql_instruments::BarrierType::UpAndOut => (
+            cal.spot >= option.barrier - eps,
+            None,
+            Some(option.barrier),
+            false,
+        ),
+        ql_instruments::BarrierType::DownAndIn => (
+            cal.spot <= option.barrier + eps,
+            Some(option.barrier),
+            None,
+            true,
+        ),
+        ql_instruments::BarrierType::UpAndIn => (
+            cal.spot >= option.barrier - eps,
+            None,
+            Some(option.barrier),
+            true,
+        ),
+    };
+    if already_hit {
+        return if is_knock_in {
+            price_heston_slv_fdm_vanilla(cal, option.strike, expiry, is_call, false, nx, nv, nt)
+        } else {
+            Ok(option.rebate)
+        };
     }
+    if !is_knock_in {
+        return price_heston_slv_fdm_internal(
+            cal,
+            option.strike,
+            expiry,
+            is_call,
+            false,
+            lower_b,
+            upper_b,
+            option.rebate,
+            None,
+            nx,
+            nv,
+            nt,
+        );
+    }
+    let vanilla =
+        price_heston_slv_fdm_vanilla(cal, option.strike, expiry, is_call, false, nx, nv, nt)?;
+    let ko_zero = price_heston_slv_fdm_internal(
+        cal,
+        option.strike,
+        expiry,
+        is_call,
+        false,
+        lower_b,
+        upper_b,
+        0.0,
+        None,
+        nx,
+        nv,
+        nt,
+    )?;
+    let rebate_survival = if option.rebate != 0.0 {
+        price_heston_slv_fdm_internal(
+            cal,
+            option.strike,
+            expiry,
+            is_call,
+            false,
+            lower_b,
+            upper_b,
+            0.0,
+            Some(option.rebate),
+            nx,
+            nv,
+            nt,
+        )?
+    } else {
+        0.0
+    };
+    Ok((vanilla - ko_zero).max(0.0) + rebate_survival)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2936,46 +2841,20 @@ fn price_heston_slv_fdm_internal(
     let spot_nodes: Vec<f64> = xg.nodes.iter().map(|&x| x.exp()).collect();
 
     // Symmetric S-space cell-averaged terminal payoff around strike (zero exp(x) Jensen bias).
+    let (mut pay_1d, intrinsic) =
+        crate::fd_models_ext::build_spot_cell_averaged_payoff(&spot_nodes, strike, is_call, true);
+    if let Some(tr) = terminal_rebate {
+        pay_1d.fill(tr);
+    }
+    if lower_barrier.is_some() {
+        pay_1d[0] = rebate;
+    }
+    if upper_barrier.is_some() {
+        pay_1d[nx - 1] = rebate;
+    }
     let mut u = vec![0.0; nx * nv];
-    let mut intrinsic = vec![0.0; nx];
-    for i in 0..nx {
-        let s = spot_nodes[i];
-        intrinsic[i] = if is_call {
-            (s - strike).max(0.0)
-        } else {
-            (strike - s).max(0.0)
-        };
-        let pay = if i == 0 && lower_barrier.is_some() || i == nx - 1 && upper_barrier.is_some() {
-            rebate
-        } else if let Some(tr) = terminal_rebate {
-            tr
-        } else if i == 0 || i == nx - 1 {
-            intrinsic[i]
-        } else {
-            let hs = (s - spot_nodes[i - 1])
-                .min(spot_nodes[i + 1] - s)
-                .max(1e-14);
-            let sl = s - 0.5 * hs;
-            let sr = s + 0.5 * hs;
-            if is_call {
-                let a = sl.max(strike);
-                if sr <= strike {
-                    0.0
-                } else {
-                    (0.5 * (sr + a) - strike) * (sr - a) / hs
-                }
-            } else {
-                let b = sr.min(strike);
-                if sl >= strike {
-                    0.0
-                } else {
-                    (strike - 0.5 * (sl + b)) * (b - sl) / hs
-                }
-            }
-        };
-        for j in 0..nv {
-            u[i * nv + j] = pay;
-        }
+    for (i, &pay) in pay_1d.iter().enumerate() {
+        u[i * nv..(i + 1) * nv].fill(pay);
     }
 
     // Backward rollback from t = expiry down to t = 0 with Hundsdorfer-Verwer ADI + Rannacher startup.

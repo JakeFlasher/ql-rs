@@ -20,7 +20,7 @@ pub use structural_literature::*;
 
 use ql_math::norm_cdf;
 
-pub(super) fn brc_log_price_ratio(numerator: f64, denominator: f64) -> f64 {
+pub(crate) fn brc_log_price_ratio(numerator: f64, denominator: f64) -> f64 {
     let ratio = numerator / denominator;
     if ratio.is_finite() && ratio > 0.0 {
         ratio.ln()
@@ -29,7 +29,7 @@ pub(super) fn brc_log_price_ratio(numerator: f64, denominator: f64) -> f64 {
     }
 }
 
-pub(super) fn de_spiegeleer_bsm_call(
+pub(crate) fn de_spiegeleer_bsm_call(
     spot: f64,
     strike: f64,
     dividend_yield: f64,
@@ -46,7 +46,7 @@ pub(super) fn de_spiegeleer_bsm_call(
         - strike * (-risk_free_rate * maturity).exp() * norm_cdf(d2)
 }
 
-pub(super) fn cont_annuity(rate: f64, t: f64) -> f64 {
+pub(crate) fn cont_annuity(rate: f64, t: f64) -> f64 {
     if t <= 0.0 {
         return 0.0;
     }

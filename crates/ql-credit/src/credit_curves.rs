@@ -38,6 +38,130 @@ impl<T: Real> DefaultProbabilityTermStructure<T> for SurvivalProbabilityCurve<T>
     }
 }
 
+fn validate_piecewise_pillars<T: Real>(
+    pillar_times: &[f64],
+    values: &[T],
+    require_nonneg: bool,
+) -> Result<(), CreditError> {
+    if pillar_times.is_empty()
+        || pillar_times.len() != values.len()
+        || !pillar_times.iter().all(|t| t.is_finite() && *t > 0.0)
+        || !pillar_times.windows(2).all(|w| w[1] > w[0])
+        || values
+            .iter()
+            .any(|v| !v.all_lanes_finite() || (require_nonneg && v.val() < 0.0))
+    {
+        return Err(CreditError::InvalidInput);
+    }
+    Ok(())
+}
+
+fn backward_flat_at<T: Real>(pillar_times: &[f64], values: &[T], t: f64) -> T {
+    let last = values.len() - 1;
+    let idx = pillar_times.partition_point(|&x| x < t).min(last);
+    values[idx]
+}
+
+fn build_transformed_survival_curve<T: Real>(
+    base: &SurvivalProbabilityCurve<T>,
+    extra_knots: &[f64],
+    mut transform: impl FnMut(f64, T) -> T,
+) -> Result<SurvivalProbabilityCurve<T>, CreditError> {
+    let mut knots = Vec::with_capacity(base.pillar_times.len() + extra_knots.len());
+    knots.extend_from_slice(&base.pillar_times);
+    knots.extend_from_slice(extra_knots);
+    knots.sort_by(f64::total_cmp);
+    merge_knots(&mut knots);
+    if knots.is_empty() {
+        return Err(CreditError::InvalidInput);
+    }
+    let mut hazards = Vec::with_capacity(knots.len());
+    let mut left = 0.0;
+    for &right in &knots {
+        let mid = left + 0.5 * (right - left);
+        let h = transform(mid, base.hazard_rate(mid));
+        if !h.all_lanes_finite() || h.val() < 0.0 {
+            return Err(CreditError::InvalidInput);
+        }
+        hazards.push(h);
+        left = right;
+    }
+    let tail_probe = left + 1.0;
+    let h_tail = transform(tail_probe, base.hazard_rate(tail_probe));
+    if !h_tail.all_lanes_finite() || h_tail.val() < 0.0 {
+        return Err(CreditError::InvalidInput);
+    }
+    SurvivalProbabilityCurve::try_new(base.reference_date, knots, hazards)
+}
+
+macro_rules! impl_delegating_hazard_curve {
+    ($ty:ident) => {
+        impl<T: Real> $ty<T> {
+            pub fn reference_date(&self) -> Date {
+                self.effective.reference_date
+            }
+
+            pub fn base_curve(&self) -> &SurvivalProbabilityCurve<T> {
+                &self.base
+            }
+
+            pub fn as_survival_curve(&self) -> &SurvivalProbabilityCurve<T> {
+                &self.effective
+            }
+
+            pub fn into_survival_curve(self) -> SurvivalProbabilityCurve<T> {
+                self.effective
+            }
+
+            pub fn pillar_times(&self) -> &[f64] {
+                &self.effective.pillar_times
+            }
+
+            pub fn hazard_rate(&self, t: f64) -> T {
+                self.effective.hazard_rate(t)
+            }
+
+            pub fn survival_probability(&self, t: f64) -> T {
+                self.effective.survival_probability(t)
+            }
+
+            pub fn default_density(&self, t: f64) -> T {
+                self.survival_probability(t) * self.hazard_rate(t)
+            }
+
+            pub fn default_probability(&self, t1: f64, t2: f64) -> T {
+                self.effective.default_probability(t1, t2)
+            }
+
+            pub fn conditional_default_probability(&self, lo: f64, hi: f64) -> T {
+                self.effective.conditional_default_probability(lo, hi)
+            }
+        }
+
+        impl<T: Real> DefaultProbabilityTermStructure<T> for $ty<T> {
+            fn reference_date(&self) -> Date {
+                self.effective.reference_date
+            }
+
+            fn survival_probability(&self, t: f64) -> T {
+                self.effective.survival_probability(t)
+            }
+
+            fn hazard_rate(&self, t: f64) -> T {
+                self.effective.hazard_rate(t)
+            }
+
+            fn default_probability(&self, t1: f64, t2: f64) -> T {
+                self.effective.default_probability(t1, t2)
+            }
+
+            fn conditional_default_probability(&self, lo: f64, hi: f64) -> T {
+                self.effective.conditional_default_probability(lo, hi)
+            }
+        }
+    };
+}
+
 /// Additive hazard-rate spread specification `s(t)` in `h(t) = h_0(t) + s(t)`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HazardSpread<T: Real = f64> {
@@ -56,22 +180,13 @@ impl<T: Real> HazardSpread<T> {
                 if !s.all_lanes_finite() {
                     return Err(CreditError::InvalidInput);
                 }
+                Ok(())
             }
             Self::Piecewise {
                 pillar_times,
                 spreads,
-            } => {
-                if pillar_times.is_empty()
-                    || pillar_times.len() != spreads.len()
-                    || !pillar_times.iter().all(|t| t.is_finite() && *t > 0.0)
-                    || !pillar_times.windows(2).all(|w| w[1] > w[0])
-                    || spreads.iter().any(|s| !s.all_lanes_finite())
-                {
-                    return Err(CreditError::InvalidInput);
-                }
-            }
+            } => validate_piecewise_pillars(pillar_times, spreads, false),
         }
-        Ok(())
     }
 
     fn at(&self, t: f64) -> T {
@@ -80,11 +195,7 @@ impl<T: Real> HazardSpread<T> {
             Self::Piecewise {
                 pillar_times,
                 spreads,
-            } => {
-                let last = spreads.len() - 1;
-                let idx = pillar_times.partition_point(|&x| x < t).min(last);
-                spreads[idx]
-            }
+            } => backward_flat_at(pillar_times, spreads, t),
         }
     }
 
@@ -112,31 +223,8 @@ impl<T: Real> SpreadedHazardRateCurve<T> {
     ) -> Result<Self, CreditError> {
         base.validate_nodes()?;
         spread.validate()?;
-        let mut knots = Vec::with_capacity(base.pillar_times.len() + spread.knots().len());
-        knots.extend_from_slice(&base.pillar_times);
-        knots.extend_from_slice(spread.knots());
-        knots.sort_by(f64::total_cmp);
-        merge_knots(&mut knots);
-        if knots.is_empty() {
-            return Err(CreditError::InvalidInput);
-        }
-        let mut hazards = Vec::with_capacity(knots.len());
-        let mut left = 0.0;
-        for &right in &knots {
-            let mid = left + 0.5 * (right - left);
-            let h = base.hazard_rate(mid) + spread.at(mid);
-            if !h.all_lanes_finite() || h.val() < 0.0 {
-                return Err(CreditError::InvalidInput);
-            }
-            hazards.push(h);
-            left = right;
-        }
-        let tail_probe = left + 1.0;
-        let h_tail = base.hazard_rate(tail_probe) + spread.at(tail_probe);
-        if !h_tail.all_lanes_finite() || h_tail.val() < 0.0 {
-            return Err(CreditError::InvalidInput);
-        }
-        let effective = SurvivalProbabilityCurve::try_new(base.reference_date, knots, hazards)?;
+        let effective =
+            build_transformed_survival_curve(&base, spread.knots(), |t, h| h + spread.at(t))?;
         Ok(Self {
             base,
             spread,
@@ -165,72 +253,12 @@ impl<T: Real> SpreadedHazardRateCurve<T> {
         )
     }
 
-    pub fn reference_date(&self) -> Date {
-        self.effective.reference_date
-    }
-
-    pub fn base_curve(&self) -> &SurvivalProbabilityCurve<T> {
-        &self.base
-    }
-
     pub fn spread(&self) -> &HazardSpread<T> {
         &self.spread
     }
-
-    pub fn as_survival_curve(&self) -> &SurvivalProbabilityCurve<T> {
-        &self.effective
-    }
-
-    pub fn into_survival_curve(self) -> SurvivalProbabilityCurve<T> {
-        self.effective
-    }
-
-    pub fn pillar_times(&self) -> &[f64] {
-        &self.effective.pillar_times
-    }
-
-    pub fn hazard_rate(&self, t: f64) -> T {
-        self.effective.hazard_rate(t)
-    }
-
-    pub fn survival_probability(&self, t: f64) -> T {
-        self.effective.survival_probability(t)
-    }
-
-    pub fn default_density(&self, t: f64) -> T {
-        self.survival_probability(t) * self.hazard_rate(t)
-    }
-
-    pub fn default_probability(&self, t1: f64, t2: f64) -> T {
-        self.effective.default_probability(t1, t2)
-    }
-
-    pub fn conditional_default_probability(&self, lo: f64, hi: f64) -> T {
-        self.effective.conditional_default_probability(lo, hi)
-    }
 }
 
-impl<T: Real> DefaultProbabilityTermStructure<T> for SpreadedHazardRateCurve<T> {
-    fn reference_date(&self) -> Date {
-        self.effective.reference_date
-    }
-
-    fn survival_probability(&self, t: f64) -> T {
-        self.effective.survival_probability(t)
-    }
-
-    fn hazard_rate(&self, t: f64) -> T {
-        self.effective.hazard_rate(t)
-    }
-
-    fn default_probability(&self, t1: f64, t2: f64) -> T {
-        self.effective.default_probability(t1, t2)
-    }
-
-    fn conditional_default_probability(&self, lo: f64, hi: f64) -> T {
-        self.effective.conditional_default_probability(lo, hi)
-    }
-}
+impl_delegating_hazard_curve!(SpreadedHazardRateCurve);
 
 /// Multiplicative hazard-rate scaling `alpha(t)` in `h(t) = alpha(t) * h_0(t)`.
 #[derive(Clone, Debug, PartialEq)]
@@ -250,24 +278,13 @@ impl<T: Real> HazardFactor<T> {
                 if !a.all_lanes_finite() || a.val() < 0.0 {
                     return Err(CreditError::InvalidInput);
                 }
+                Ok(())
             }
             Self::Piecewise {
                 pillar_times,
                 factors,
-            } => {
-                if pillar_times.is_empty()
-                    || pillar_times.len() != factors.len()
-                    || !pillar_times.iter().all(|t| t.is_finite() && *t > 0.0)
-                    || !pillar_times.windows(2).all(|w| w[1] > w[0])
-                    || factors
-                        .iter()
-                        .any(|a| !a.all_lanes_finite() || a.val() < 0.0)
-                {
-                    return Err(CreditError::InvalidInput);
-                }
-            }
+            } => validate_piecewise_pillars(pillar_times, factors, true),
         }
-        Ok(())
     }
 
     fn at(&self, t: f64) -> T {
@@ -276,11 +293,7 @@ impl<T: Real> HazardFactor<T> {
             Self::Piecewise {
                 pillar_times,
                 factors,
-            } => {
-                let last = factors.len() - 1;
-                let idx = pillar_times.partition_point(|&x| x < t).min(last);
-                factors[idx]
-            }
+            } => backward_flat_at(pillar_times, factors, t),
         }
     }
 
@@ -308,31 +321,8 @@ impl<T: Real> FactorSpreadedHazardRateCurve<T> {
     ) -> Result<Self, CreditError> {
         base.validate_nodes()?;
         factor.validate()?;
-        let mut knots = Vec::with_capacity(base.pillar_times.len() + factor.knots().len());
-        knots.extend_from_slice(&base.pillar_times);
-        knots.extend_from_slice(factor.knots());
-        knots.sort_by(f64::total_cmp);
-        merge_knots(&mut knots);
-        if knots.is_empty() {
-            return Err(CreditError::InvalidInput);
-        }
-        let mut hazards = Vec::with_capacity(knots.len());
-        let mut left = 0.0;
-        for &right in &knots {
-            let mid = left + 0.5 * (right - left);
-            let h = factor.at(mid) * base.hazard_rate(mid);
-            if !h.all_lanes_finite() || h.val() < 0.0 {
-                return Err(CreditError::InvalidInput);
-            }
-            hazards.push(h);
-            left = right;
-        }
-        let tail_probe = left + 1.0;
-        let h_tail = factor.at(tail_probe) * base.hazard_rate(tail_probe);
-        if !h_tail.all_lanes_finite() || h_tail.val() < 0.0 {
-            return Err(CreditError::InvalidInput);
-        }
-        let effective = SurvivalProbabilityCurve::try_new(base.reference_date, knots, hazards)?;
+        let effective =
+            build_transformed_survival_curve(&base, factor.knots(), |t, h| factor.at(t) * h)?;
         Ok(Self {
             base,
             factor,
@@ -369,72 +359,12 @@ impl<T: Real> FactorSpreadedHazardRateCurve<T> {
         )
     }
 
-    pub fn reference_date(&self) -> Date {
-        self.effective.reference_date
-    }
-
-    pub fn base_curve(&self) -> &SurvivalProbabilityCurve<T> {
-        &self.base
-    }
-
     pub fn factor(&self) -> &HazardFactor<T> {
         &self.factor
     }
-
-    pub fn as_survival_curve(&self) -> &SurvivalProbabilityCurve<T> {
-        &self.effective
-    }
-
-    pub fn into_survival_curve(self) -> SurvivalProbabilityCurve<T> {
-        self.effective
-    }
-
-    pub fn pillar_times(&self) -> &[f64] {
-        &self.effective.pillar_times
-    }
-
-    pub fn hazard_rate(&self, t: f64) -> T {
-        self.effective.hazard_rate(t)
-    }
-
-    pub fn survival_probability(&self, t: f64) -> T {
-        self.effective.survival_probability(t)
-    }
-
-    pub fn default_density(&self, t: f64) -> T {
-        self.survival_probability(t) * self.hazard_rate(t)
-    }
-
-    pub fn default_probability(&self, t1: f64, t2: f64) -> T {
-        self.effective.default_probability(t1, t2)
-    }
-
-    pub fn conditional_default_probability(&self, lo: f64, hi: f64) -> T {
-        self.effective.conditional_default_probability(lo, hi)
-    }
 }
 
-impl<T: Real> DefaultProbabilityTermStructure<T> for FactorSpreadedHazardRateCurve<T> {
-    fn reference_date(&self) -> Date {
-        self.effective.reference_date
-    }
-
-    fn survival_probability(&self, t: f64) -> T {
-        self.effective.survival_probability(t)
-    }
-
-    fn hazard_rate(&self, t: f64) -> T {
-        self.effective.hazard_rate(t)
-    }
-
-    fn default_probability(&self, t1: f64, t2: f64) -> T {
-        self.effective.default_probability(t1, t2)
-    }
-
-    fn conditional_default_probability(&self, lo: f64, hi: f64) -> T {
-        self.effective.conditional_default_probability(lo, hi)
-    }
-}
+impl_delegating_hazard_curve!(FactorSpreadedHazardRateCurve);
 
 /// Interpolation scheme for unconditional default density `p(t) = -S'(t)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

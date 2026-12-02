@@ -4,6 +4,123 @@ use ql_fixed_income::*;
 use ql_inflation::ZeroInflationCurve;
 use ql_time::{Date, DayCounter};
 
+fn panics<R>(f: impl FnOnce() -> R) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err()
+}
+
+fn assert_rejects_mutations<S: Clone>(
+    base: &S,
+    mutations: &[fn(&mut S)],
+    mut is_rejected: impl FnMut(&S) -> bool,
+) {
+    for (idx, mutate) in mutations.iter().enumerate() {
+        let mut spec = base.clone();
+        mutate(&mut spec);
+        assert!(is_rejected(&spec), "mutation {idx} was not rejected");
+    }
+}
+
+fn assert_dual_lanes_match_fd<const N: usize, const M: usize>(
+    ad: &[Dual<N>; M],
+    h: f64,
+    tol: f64,
+    relative: bool,
+    mut eval_bump: impl FnMut(usize, f64) -> [f64; M],
+) {
+    for lane in 0..N {
+        let (up, dn) = (eval_bump(lane, h), eval_bump(lane, -h));
+        for (m, ((ad_m, &up_m), &dn_m)) in ad.iter().zip(&up).zip(&dn).enumerate() {
+            let fd = (up_m - dn_m) / (2.0 * h);
+            let bound = if relative {
+                tol * fd.abs().max(1.0)
+            } else {
+                tol
+            };
+            assert!(
+                ad_m.d[lane].is_finite() && (ad_m.d[lane] - fd).abs() < bound,
+                "component {m} lane {lane}: AD {} vs FD {fd}",
+                ad_m.d[lane]
+            );
+        }
+    }
+}
+
+fn assert_dual2_jets_close<const N: usize>(
+    actual: Dual2<N>,
+    expected: Dual2<N>,
+    tols: [f64; 3],
+    relative: bool,
+) {
+    let bound = |tol: f64, r: f64| {
+        if relative {
+            tol * r.abs().max(1.0)
+        } else {
+            tol
+        }
+    };
+    assert!(
+        (actual.val - expected.val).abs() < bound(tols[0], expected.val),
+        "val: {} vs {}",
+        actual.val,
+        expected.val
+    );
+    for i in 0..N {
+        assert!(
+            (actual.d1[i] - expected.d1[i]).abs() < bound(tols[1], expected.d1[i]),
+            "d1[{i}]: {} vs {}",
+            actual.d1[i],
+            expected.d1[i]
+        );
+        for j in 0..N {
+            assert!(
+                (actual.d2[i][j] - expected.d2[i][j]).abs() < bound(tols[2], expected.d2[i][j]),
+                "d2[{i}][{j}]: {} vs {}",
+                actual.d2[i][j],
+                expected.d2[i][j]
+            );
+        }
+    }
+}
+
+fn assert_dual2_hessian_matches_fd<const N: usize, const M: usize>(
+    ad: &[Dual2<N>; M],
+    mid: &[f64; M],
+    x: [f64; N],
+    h: [f64; N],
+    tols: [f64; 2],
+    mut eval: impl FnMut([f64; N]) -> [f64; M],
+) {
+    for i in 0..N {
+        let (mut up, mut dn) = (x, x);
+        up[i] += h[i];
+        dn[i] -= h[i];
+        let (f_up, f_dn) = (eval(up), eval(dn));
+        for m in 0..M {
+            let d1_fd = (f_up[m] - f_dn[m]) / (2.0 * h[i]);
+            assert!(ad[m].d1[i].is_finite() && ad[m].d2[i][i].is_finite());
+            assert!((ad[m].d1[i] - d1_fd).abs() < tols[0], "m={m} d1[{i}]");
+            if N == 1 {
+                let d2_fd = (f_up[m] - 2.0 * mid[m] + f_dn[m]) / (h[i] * h[i]);
+                assert!((ad[m].d2[i][i] - d2_fd).abs() < tols[1], "m={m} d2");
+            }
+        }
+        if N > 1 {
+            for j in 0..N {
+                let (mut pp, mut pm, mut mp, mut mm) = (up, up, dn, dn);
+                pp[j] += h[j];
+                pm[j] -= h[j];
+                mp[j] += h[j];
+                mm[j] -= h[j];
+                let (f_pp, f_pm, f_mp, f_mm) = (eval(pp), eval(pm), eval(mp), eval(mm));
+                for m in 0..M {
+                    let fd = (f_pp[m] - f_pm[m] - f_mp[m] + f_mm[m]) / (4.0 * h[i] * h[j]);
+                    assert!((ad[m].d2[i][j] - fd).abs() < tols[1], "m={m} d2[{i}][{j}]");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn nss_short_end_and_ols_recovery() {
     let curve = NelsonSiegelSvensson {
@@ -338,8 +455,12 @@ fn step_up_convertible_dilution_reset_and_dual6_greeks() {
     assert!(with_reset.total_price > no_reset.total_price);
 
     let (dual_value, greeks) = step_up_convertible_greeks_dual6(&base, 120);
-    let h = 1e-5;
-    let bumped = |mut spec: StepUpConvertibleBondSpec<f64>, index: usize, shift: f64| {
+    let greek_dual = Dual {
+        val: dual_value.total_price,
+        d: [greeks[0], greeks[1], greeks[2], greeks[3]],
+    };
+    assert_dual_lanes_match_fd(&[greek_dual], 1e-5, 1e-5, false, |index, shift| {
+        let mut spec = base.clone();
         match index {
             0 => spec.spot += shift,
             1 => spec.vol += shift,
@@ -347,12 +468,8 @@ fn step_up_convertible_dilution_reset_and_dual6_greeks() {
             3 => spec.credit_spread += shift,
             _ => unreachable!(),
         }
-        price_step_up_convertible_bond(&spec, 120).total_price
-    };
-    for (index, greek) in greeks[..4].iter().copied().enumerate() {
-        let fd = (bumped(base.clone(), index, h) - bumped(base.clone(), index, -h)) / (2.0 * h);
-        assert!((greek - fd).abs() < 1e-5, "lane {index}: {greek} vs {fd}");
-    }
+        [price_step_up_convertible_bond(&spec, 120).total_price]
+    });
     assert!((dual_value.total_price - regular.total_price).abs() < 1e-10);
 }
 
@@ -871,21 +988,13 @@ fn pledge_lattice_large_grid_dual_and_validation() {
     spec.dividend_step = Some(if cfg!(debug_assertions) { 20 } else { 60 });
     let ad = price_exchangeable_bond_pledge_lattice(&spec, &config).total_price;
     assert!(ad.d[0] > 0.0 && ad.d[1].is_finite() && ad.d[1] > 0.0);
-    for lane in 0..3 {
-        let price = |bump| {
-            let mut values = [10.3, 0.2, 0.3];
-            values[lane] += bump;
-            let mut spec = lattice_pledge(values[0], values[1], values[2]);
-            spec.dividend_step = Some(if cfg!(debug_assertions) { 20 } else { 60 });
-            price_exchangeable_bond_pledge_lattice(&spec, &config).total_price
-        };
-        let fd = (price(1e-5) - price(-1e-5)) / 2e-5;
-        assert!(
-            (ad.d[lane] - fd).abs() < 1e-4,
-            "lane {lane}: {} vs {fd}",
-            ad.d[lane]
-        );
-    }
+    assert_dual_lanes_match_fd(&[ad], 1e-5, 1e-4, false, |lane, bump| {
+        let mut values = [10.3, 0.2, 0.3];
+        values[lane] += bump;
+        let mut spec = lattice_pledge(values[0], values[1], values[2]);
+        spec.dividend_step = Some(if cfg!(debug_assertions) { 20 } else { 60 });
+        [price_exchangeable_bond_pledge_lattice(&spec, &config).total_price]
+    });
     let mut spec = lattice_pledge(10.3, 0.2, 0.0);
     for (steps, escrow_buckets) in [(0, 64), (501, 64), (12, 1), (12, 513)] {
         assert!(
@@ -1044,22 +1153,15 @@ fn coco_adi_absorption_deterministic_and_dual() {
         &debug_coco_pde_config(Dual::variable(0.15, 1)),
     )
     .total_price;
-    for lane in 0..2 {
-        let price = |bump| {
-            let mut s = coupled_coco_spec(10.3 + if lane == 0 { bump } else { 0.0 });
-            s.initial_cet1_ratio = 0.09;
-            price_coupled_coco_mandatory_adi_pde(
-                &s,
-                &debug_coco_pde_config(0.15 + if lane == 1 { bump } else { 0.0 }),
-            )
-            .total_price
-        };
-        let fd = (price(1e-5) - price(-1e-5)) / 2e-5;
-        assert!(
-            ad.d[lane].is_finite() && (ad.d[lane] - fd).abs() < 1e-5,
-            "{ad:?} {fd}"
-        );
-    }
+    assert_dual_lanes_match_fd(&[ad], 1e-5, 1e-5, false, |lane, bump| {
+        let mut s = coupled_coco_spec(10.3 + if lane == 0 { bump } else { 0.0 });
+        s.initial_cet1_ratio = 0.09;
+        [price_coupled_coco_mandatory_adi_pde(
+            &s,
+            &debug_coco_pde_config(0.15 + if lane == 1 { bump } else { 0.0 }),
+        )
+        .total_price]
+    });
     assert!(ad.d[0] > 0.0);
     let mut even = config;
     even.spot_nodes = 82;
@@ -1130,24 +1232,17 @@ fn dual_listed_dispersion_basket_and_ad() {
         }
         let ad = price_dual_listed_basket_convertible_2d(&s, 40).total_price;
         assert!(ad.d[0] > 0.0 && ad.d[1] > 0.0);
-        for lane in 0..3 {
-            let price = |bump| {
-                let mut v = [92.3, 97.1, 0.2];
-                v[lane] += bump;
-                let mut s = dual_listed_spec(v[0], v[1], v[2]);
-                s.style = style;
-                if style == DualListedConversionPayoffStyle::WeightedBasket {
-                    s.conversion_ratio_1 = 0.5;
-                    s.conversion_ratio_2 = 0.5;
-                }
-                price_dual_listed_basket_convertible_2d(&s, 40).total_price
-            };
-            let fd = (price(1e-5) - price(-1e-5)) / 2e-5;
-            assert!(
-                ad.d[lane].is_finite() && (ad.d[lane] - fd).abs() < 1e-6,
-                "{ad:?} {fd}"
-            );
-        }
+        assert_dual_lanes_match_fd(&[ad], 1e-5, 1e-6, false, |lane, bump| {
+            let mut v = [92.3, 97.1, 0.2];
+            v[lane] += bump;
+            let mut s = dual_listed_spec(v[0], v[1], v[2]);
+            s.style = style;
+            if style == DualListedConversionPayoffStyle::WeightedBasket {
+                s.conversion_ratio_1 = 0.5;
+                s.conversion_ratio_2 = 0.5;
+            }
+            [price_dual_listed_basket_convertible_2d(&s, 40).total_price]
+        });
     }
 }
 
@@ -1416,27 +1511,26 @@ fn cross_currency_correlation_fx_collar_and_dual3() {
         assert!((ad.total_price.val() - scalar.total_price).abs() < 1e-11);
         assert!(ad.total_price.d[0] > 0.0);
         assert!(ad.zero_correlation_price.d[2].abs() < 1e-12);
-        for lane in 0..3 {
-            let bumped = |bump| {
+        assert_dual_lanes_match_fd(
+            &[
+                ad.total_price,
+                ad.debt_component,
+                ad.correlation_or_quanto_adjustment,
+            ],
+            1e-5,
+            2e-6,
+            false,
+            |lane, bump| {
                 let mut args = [90.7, 1.1, 0.2];
                 args[lane] += bump;
-                price(args[0], args[1], args[2])
-            };
-            let up = bumped(1e-5);
-            let down = bumped(-1e-5);
-            for (dual, a, b) in [
-                (ad.total_price, up.total_price, down.total_price),
-                (ad.debt_component, up.debt_component, down.debt_component),
-                (
-                    ad.correlation_or_quanto_adjustment,
-                    up.correlation_or_quanto_adjustment,
-                    down.correlation_or_quanto_adjustment,
-                ),
-            ] {
-                let fd = (a - b) / 2e-5;
-                assert!((dual.d[lane] - fd).abs() < 2e-6, "{dual:?} {fd}");
-            }
-        }
+                let r = price(args[0], args[1], args[2]);
+                [
+                    r.total_price,
+                    r.debt_component,
+                    r.correlation_or_quanto_adjustment,
+                ]
+            },
+        );
         if quanto {
             assert!(ad.total_price.d[1].abs() < 1e-12);
         } else {
@@ -1615,27 +1709,22 @@ fn parisian_excursion_monotonicity_baseline_and_dual2() {
     let ad = price_parisian_step_up_reset_convertible(&dual, 30);
     assert!(ad.total_price.d[0] > 0.0 && ad.total_price.d[1] > 0.0);
     assert_eq!(ad.no_reset_step_up_price.d[1], 0.0);
-    for lane in 0..2 {
-        let price = |bump| {
+    assert_dual_lanes_match_fd(
+        &[
+            ad.total_price,
+            ad.debt_component,
+            ad.reset_and_step_up_uplift,
+        ],
+        1e-5,
+        2e-6,
+        false,
+        |lane, bump| {
             let mut args = [86.3, 0.03];
             args[lane] += bump;
-            price_parisian_step_up_reset_convertible(&parisian_spec(args[0], args[1]), 30)
-        };
-        let up = price(1e-5);
-        let down = price(-1e-5);
-        for (dual, a, b) in [
-            (ad.total_price, up.total_price, down.total_price),
-            (ad.debt_component, up.debt_component, down.debt_component),
-            (
-                ad.reset_and_step_up_uplift,
-                up.reset_and_step_up_uplift,
-                down.reset_and_step_up_uplift,
-            ),
-        ] {
-            let fd = (a - b) / 2e-5;
-            assert!((dual.d[lane] - fd).abs() < 2e-6, "{dual:?} {fd}");
-        }
-    }
+            let r = price_parisian_step_up_reset_convertible(&parisian_spec(args[0], args[1]), 30);
+            [r.total_price, r.debt_component, r.reset_and_step_up_uplift]
+        },
+    );
 }
 
 fn parisian_path_reference(
@@ -1828,21 +1917,13 @@ fn bail_in_recapitalization_shielding_priority_and_dual2() {
             assert!((a.val() - b).abs() < 1e-10);
         }
         assert!(ad[1].d[1] > 0.0, "recapitalization must protect Tier 2");
-        for lane in 0..2 {
-            let price = |bump| {
-                let mut args = [0.0773, 0.63];
-                args[lane] += bump;
-                let mut s = bail_in_spec(args[0], args[1]);
-                s.allocation_rule = rule;
-                bail_in_components(price_bail_in_capital_waterfall(&s, 60))
-            };
-            let up = price(1e-6);
-            let down = price(-1e-6);
-            for ((dual, a), b) in ad.iter().zip(up).zip(down) {
-                let fd = (a - b) / 2e-6;
-                assert!((dual.d[lane] - fd).abs() < 2e-4, "{dual:?} {fd}");
-            }
-        }
+        assert_dual_lanes_match_fd(&ad, 1e-6, 2e-4, false, |lane, bump| {
+            let mut args = [0.0773, 0.63];
+            args[lane] += bump;
+            let mut s = bail_in_spec(args[0], args[1]);
+            s.allocation_rule = rule;
+            bail_in_components(price_bail_in_capital_waterfall(&s, 60))
+        });
     }
     let no_recap = price_bail_in_capital_waterfall(&bail_in_spec(0.0773, 0.0), 60);
     assert_eq!(no_recap.tier2_shielding_uplift_from_at1, 0.0);
@@ -1980,18 +2061,6 @@ fn bail_in_discounted_conservation_mda_and_probabilities() {
     }
 }
 
-fn assert_rejects_mutations<S: Clone, R>(
-    base: &S,
-    mutations: &[fn(&mut S)],
-    price: impl Fn(&S) -> R,
-) {
-    for mutate in mutations {
-        let mut spec = base.clone();
-        mutate(&mut spec);
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| price(&spec))).is_err());
-    }
-}
-
 #[test]
 fn cycle3_goal2_invalid_inputs_are_rejected() {
     let cross = cross_currency_spec(90.7, 1.1, 0.2);
@@ -2040,7 +2109,7 @@ fn cycle3_goal2_invalid_inputs_are_rejected() {
         |s| s.domestic_rate = 10.0,
     ];
     assert_rejects_mutations(&cross, cross_mutations, |s| {
-        price_cross_currency_convertible_2d(s, 2)
+        panics(|| price_cross_currency_convertible_2d(s, 2))
     });
     let parisian = parisian_spec(86.3, 0.03);
     for steps in [0, 121] {
@@ -2075,7 +2144,7 @@ fn cycle3_goal2_invalid_inputs_are_rejected() {
         |s| s.rate = 10.0,
     ];
     assert_rejects_mutations(&parisian, parisian_mutations, |s| {
-        price_parisian_step_up_reset_convertible(s, 2)
+        panics(|| price_parisian_step_up_reset_convertible(s, 2))
     });
     let bail_in = bail_in_spec(0.0773, 0.63);
     for steps in [0, 201] {
@@ -2108,7 +2177,7 @@ fn cycle3_goal2_invalid_inputs_are_rejected() {
         |s| s.resolution_deadweight_loss_fraction = 1.1,
     ];
     assert_rejects_mutations(&bail_in, bail_in_mutations, |s| {
-        price_bail_in_capital_waterfall(s, 2)
+        panics(|| price_bail_in_capital_waterfall(s, 2))
     });
 }
 
@@ -2697,30 +2766,15 @@ fn jump_pide_dual_matches_finite_differences() {
         for m in 0..5 {
             assert!((ad[m].val - plain[m]).abs() < 1e-10);
         }
-        for lane in 0..3 {
-            let h = 1e-5;
-            let bump = |shift| {
-                let mut b = s;
-                match lane {
-                    0 => b.spot += shift,
-                    1 => b.volatility += shift,
-                    _ => b.jump_intensity += shift,
-                }
-                jump_components(price_jump_diffusion_convertible_pide(&b).unwrap())
-            };
-            let up = bump(h);
-            let down = bump(-h);
-            for (m, ((ad_value, up_value), down_value)) in
-                ad.iter().zip(up.iter()).zip(down.iter()).enumerate()
-            {
-                let fd = (up_value - down_value) / (2.0 * h);
-                assert!(
-                    (ad_value.d[lane] - fd).abs() < 2e-4,
-                    "case={case}, component {m}, lane {lane}: AD {} FD {fd}",
-                    ad_value.d[lane]
-                );
+        assert_dual_lanes_match_fd(&ad, 1e-5, 2e-4, false, |lane, shift| {
+            let mut b = s;
+            match lane {
+                0 => b.spot += shift,
+                1 => b.volatility += shift,
+                _ => b.jump_intensity += shift,
             }
-        }
+            jump_components(price_jump_diffusion_convertible_pide(&b).unwrap())
+        });
     }
 }
 
@@ -2759,18 +2813,10 @@ fn jump_pide_single_lane_delta_vega_intensity_and_gamma() {
             let mut d = inputs.map(Dual::<1>::from_value);
             d[lane] = Dual::variable(inputs[lane], 0);
             let ad = jump_components(price_jump_diffusion_convertible_pide(&spec(d, kou)).unwrap());
-            let h = 1e-5;
-            let up = bump(lane, h);
-            let down = bump(lane, -h);
             for m in 0..5 {
-                let fd = (up[m] - down[m]) / (2.0 * h);
                 assert!((ad[m].val - plain[m]).abs() < 1e-10);
-                assert!(
-                    (ad[m].d[0] - fd).abs() < 2e-4,
-                    "kou={kou}, component={m}, lane={lane}: AD {} FD {fd}",
-                    ad[m].d[0]
-                );
             }
+            assert_dual_lanes_match_fd(&ad, 1e-5, 2e-4, false, |_, h| bump(lane, h));
             assert!(ad[0].d[0].abs() > 1e-4, "vacuous sensitivity: {ad:?}");
         }
         let mut d = inputs.map(Dual2::<1>::from_value);
@@ -2779,20 +2825,13 @@ fn jump_pide_single_lane_delta_vega_intensity_and_gamma() {
         // The call-aligned mesh moves with spot, so gamma is nonzero even
         // while discrete exercise/index choices stay fixed under these bumps.
         assert!(ad[0].d2[0][0].abs() > 1e-4, "vacuous gamma: {ad:?}");
+        for m in 0..5 {
+            assert!((ad[m].val - plain[m]).abs() < 1e-10);
+        }
         for h in [2e-3, 1e-3] {
-            let up = bump(0, h);
-            let down = bump(0, -h);
-            for m in 0..5 {
-                let delta = (up[m] - down[m]) / (2.0 * h);
-                let gamma = (up[m] - 2.0 * plain[m] + down[m]) / (h * h);
-                assert!((ad[m].val - plain[m]).abs() < 1e-10);
-                assert!((ad[m].d1[0] - delta).abs() < 2e-4);
-                assert!(
-                    (ad[m].d2[0][0] - gamma).abs() < 2e-5,
-                    "kou={kou}, component={m}, h={h}: AD {} FD {gamma}",
-                    ad[m].d2[0][0]
-                );
-            }
+            assert_dual2_hessian_matches_fd(&ad, &plain, [inputs[0]], [h], [2e-4, 2e-5], |[s0]| {
+                evaluate([s0, inputs[1], inputs[2]])
+            });
         }
     }
 }
@@ -2863,14 +2902,12 @@ fn jump_pide_rejects_invalid_terms() {
             }
         },
     ];
-    for mutate in mutations {
-        let mut s = base;
-        mutate(&mut s);
-        assert!(matches!(
-            price_jump_diffusion_convertible_pide(&s),
+    assert_rejects_mutations(&base, mutations, |s| {
+        matches!(
+            price_jump_diffusion_convertible_pide(s),
             Err(ConvertibleBondError::InvalidInput(_))
-        ));
-    }
+        )
+    });
 }
 
 #[test]
@@ -3461,22 +3498,18 @@ fn reused_afv_factors_retain_cb_and_floor_rate_and_hazard_risk() {
         41,
         50,
     );
-    for i in 0..2 {
-        let bump = 1e-5;
-        let mut up = [0.02, 0.03];
-        let mut down = up;
-        up[i] += bump;
-        down[i] -= bump;
-        let up = price_convertible_bond_afv_pde(&spec(up[0], up[1]), 41, 50);
-        let down = price_convertible_bond_afv_pde(&spec(down[0], down[1]), 41, 50);
-        for (ad, high, low) in [
-            (actual.total_price, up.total_price, down.total_price),
-            (actual.bond_floor, up.bond_floor, down.bond_floor),
-        ] {
-            let fd = (high - low) / (2.0 * bump);
-            assert!((ad.d[i] - fd).abs() < 1e-5 * fd.abs().max(1.0));
-        }
-    }
+    assert_dual_lanes_match_fd(
+        &[actual.total_price, actual.bond_floor],
+        1e-5,
+        1e-5,
+        true,
+        |i, bump| {
+            let mut x = [0.02, 0.03];
+            x[i] += bump;
+            let r = price_convertible_bond_afv_pde(&spec(x[0], x[1]), 41, 50);
+            [r.total_price, r.bond_floor]
+        },
+    );
 }
 
 #[test]
@@ -3602,19 +3635,11 @@ fn cross_currency_moment_matched_rate_vol_and_clamped_ad() {
         .total_price;
         let scalar = price_cross_currency_convertible_2d(&spec(x), 1).total_price;
         assert!((ad.val - scalar).abs() < 1e-12);
-        for i in 0..5 {
-            let mut up = x;
-            let mut down = x;
-            up[i] += 1e-6;
-            down[i] -= 1e-6;
-            let fd = (price_cross_currency_convertible_2d(&spec(up), 1).total_price
-                - price_cross_currency_convertible_2d(&spec(down), 1).total_price)
-                / 2e-6;
-            assert!(
-                (ad.d[i] - fd).abs() < 2e-7,
-                "rho {rho}, lane {i}: {ad:?} FD {fd}"
-            );
-        }
+        assert_dual_lanes_match_fd(&[ad], 1e-6, 2e-7, false, |i, shift| {
+            let mut bumped = x;
+            bumped[i] += shift;
+            [price_cross_currency_convertible_2d(&spec(bumped), 1).total_price]
+        });
         let mut linear = spec(x);
         linear.div_yield = -0.02;
         linear.face_value = 1e-6;
@@ -3666,13 +3691,7 @@ fn generic_callable_curve_fit_preserves_snapped_cashflows_and_jets() {
                 previous = t;
             }
             assert_eq!(callable, straight);
-            assert!((straight.val - expected.val).abs() < 1e-11);
-            for i in 0..3 {
-                assert!((straight.d1[i] - expected.d1[i]).abs() < 1e-10);
-                for j in 0..3 {
-                    assert!((straight.d2[i][j] - expected.d2[i][j]).abs() < 1e-9);
-                }
-            }
+            assert_dual2_jets_close(straight, expected, [1e-11, 1e-10, 1e-9], false);
         }
     }
 }
@@ -3687,17 +3706,8 @@ fn generic_callable_oas_retains_implicit_mixed_curvature() {
         spec.face_amount = D::variable(100.0, 2);
         let oas = analyze_callable_bond_oas_ad(&spec).oas;
         let expected = (spec.face_amount / market).ln() - r;
-        assert!((oas.val - expected.val).abs() < 1e-12);
         assert!((oas.d1[0] + 1.0).abs() < 1e-8);
-        for i in 0..3 {
-            assert!((oas.d1[i] - expected.d1[i]).abs() < 1e-8);
-            for j in 0..3 {
-                assert!(
-                    (oas.d2[i][j] - expected.d2[i][j]).abs() < 5e-5,
-                    "vol={vol}, ({i},{j}): {oas:?} vs {expected:?}"
-                );
-            }
-        }
+        assert_dual2_jets_close(oas, expected, [1e-12, 1e-8, 5e-5], false);
     }
     fn optioned<T: Real>(x: [T; 3]) -> T {
         let mut spec = generic_oas_spec(x[0], x[1], x[2]);
@@ -3710,31 +3720,9 @@ fn generic_callable_oas_retains_implicit_mixed_curvature() {
     }
     let x = [0.03, 0.08, 98.0];
     let ad = optioned(std::array::from_fn(|i| D::variable(x[i], i)));
-    let h = [1e-5, 1e-5, 1e-3];
-    for i in 0..3 {
-        let mut up = x;
-        let mut dn = x;
-        up[i] += h[i];
-        dn[i] -= h[i];
-        assert!((ad.d1[i] - (optioned(up) - optioned(dn)) / (2.0 * h[i])).abs() < 1e-6);
-        for j in 0..3 {
-            let mut pp = up;
-            let mut pm = up;
-            let mut mp = dn;
-            let mut mm = dn;
-            pp[j] += h[j];
-            pm[j] -= h[j];
-            mp[j] += h[j];
-            mm[j] -= h[j];
-            let fd =
-                (optioned(pp) - optioned(pm) - optioned(mp) + optioned(mm)) / (4.0 * h[i] * h[j]);
-            assert!(
-                (ad.d2[i][j] - fd).abs() < 2e-3,
-                "({i},{j}): {} vs {fd}",
-                ad.d2[i][j]
-            );
-        }
-    }
+    assert_dual2_hessian_matches_fd(&[ad], &[ad.val], x, [1e-5, 1e-5, 1e-3], [1e-6, 2e-3], |v| {
+        [optioned(v)]
+    });
 }
 
 #[test]
@@ -3804,27 +3792,17 @@ fn coco_reflection_uses_combined_extreme_tails_and_retains_jets() {
             value.trigger_probability
         );
         let ad = price_coco_bond_ds(&spec(Dual2::<1>::variable(100.0, 0), sigma, mu, maturity));
-        let h = 1e-3;
-        let up = price_coco_bond_ds(&spec(100.0 + h, sigma, mu, maturity));
-        let dn = price_coco_bond_ds(&spec(100.0 - h, sigma, mu, maturity));
-        for (jet, mid, hi, lo) in [
-            (
-                ad.trigger_probability,
-                value.trigger_probability,
-                up.trigger_probability,
-                dn.trigger_probability,
-            ),
-            (
-                ad.conversion_or_recovery_pv,
-                value.conversion_or_recovery_pv,
-                up.conversion_or_recovery_pv,
-                dn.conversion_or_recovery_pv,
-            ),
-        ] {
-            assert!(jet.d1[0].is_finite() && jet.d2[0][0].is_finite());
-            assert!((jet.d1[0] - (hi - lo) / (2.0 * h)).abs() < 1e-5);
-            assert!((jet.d2[0][0] - (hi - 2.0 * mid + lo) / (h * h)).abs() < 1e-5);
-        }
+        assert_dual2_hessian_matches_fd(
+            &[ad.trigger_probability, ad.conversion_or_recovery_pv],
+            &[value.trigger_probability, value.conversion_or_recovery_pv],
+            [100.0],
+            [1e-3],
+            [1e-5, 1e-5],
+            |[spot]| {
+                let r = price_coco_bond_ds(&spec(spot, sigma, mu, maturity));
+                [r.trigger_probability, r.conversion_or_recovery_pv]
+            },
+        );
     }
 }
 
@@ -4081,12 +4059,9 @@ fn checked_tf_and_coco_reject_invalid_financial_inputs_before_terminal_shortcuts
         |s| s.call_price = Some(-1.0),
         |s| s.put_price = Some(f64::NAN),
     ];
-    for mutate in mutations {
-        let mut s = base.clone();
-        mutate(&mut s);
-        assert!(try_price_convertible_bond_tf(&s, 10).is_err());
-        assert!(std::panic::catch_unwind(|| price_convertible_bond_tf(&s, 10)).is_err());
-    }
+    assert_rejects_mutations(&base, &mutations, |s| {
+        try_price_convertible_bond_tf(s, 10).is_err() && panics(|| price_convertible_bond_tf(s, 10))
+    });
     assert!(try_price_convertible_bond_tf(&base, 0).is_err());
     assert!(try_price_convertible_bond_tf(&base, usize::MAX).is_err());
     let equity = ConvertibleBondSpec {
@@ -4138,11 +4113,7 @@ fn checked_tf_and_coco_reject_invalid_financial_inputs_before_terminal_shortcuts
             }
         },
     ];
-    for mutate in mutations {
-        let mut s = coco.clone();
-        mutate(&mut s);
-        assert!(try_price_coco_bond_ds(&s).is_err());
-    }
+    assert_rejects_mutations(&coco, &mutations, |s| try_price_coco_bond_ds(s).is_err());
     coco.maturity = 0.0;
     assert_eq!(try_price_coco_bond_ds(&coco).unwrap().dirty_price, 40.0);
     coco.spot = 100.0;
@@ -4169,21 +4140,8 @@ fn tiny_maturity_oas_and_tree_jets_match_zero_coupon_oracles() {
         let expected = (s.face_amount / s.market_dirty_price).ln() / t - s.short_rate;
         assert!((r.oas.val - 10.000000505039328).abs() < 1e-7, "{:?}", r.oas);
         let price = price_callable_tree_generic(&s, r.oas).0;
-        assert!((price.val - s.market_dirty_price.val).abs() < 6e-14);
-        for i in 0..3 {
-            assert!((r.oas.d1[i] - expected.d1[i]).abs() < 2e-9 * expected.d1[i].abs().max(1.0));
-            assert!((price.d1[i] - s.market_dirty_price.d1[i]).abs() < 1e-13);
-            for j in 0..3 {
-                assert!(
-                    (r.oas.d2[i][j] - expected.d2[i][j]).abs()
-                        < 2e-9 * expected.d2[i][j].abs().max(1.0),
-                    "({i},{j}) {:?} {:?}",
-                    r.oas,
-                    expected
-                );
-                assert!(price.d2[i][j].abs() < 1e-12);
-            }
-        }
+        assert_dual2_jets_close(r.oas, expected, [1e-7, 2e-9, 2e-9], true);
+        assert_dual2_jets_close(price, s.market_dirty_price, [6e-14, 1e-13, 1e-12], false);
         assert!((r.effective_duration.val / t - 1.0).abs() < 1e-14);
         assert!((r.effective_convexity.val / (t * t) - 1.0).abs() < 1e-14);
 
@@ -4363,16 +4321,7 @@ fn nss_loading_crossover_jets_match_integrated_forward() {
             expected += curve.forward_rate(t * (n as f64 / 1024.0)) * weight;
         }
         expected /= D::from_value(3.0 * 1024.0);
-        assert!((got.val - expected.val).abs() < 2e-14);
-        for i in 0..3 {
-            assert!((got.d1[i] - expected.d1[i]).abs() < 2e-13);
-            for j in 0..3 {
-                assert!(
-                    (got.d2[i][j] - expected.d2[i][j]).abs() < 2e-12,
-                    "t={time}, {got:?} vs {expected:?}"
-                );
-            }
-        }
+        assert_dual2_jets_close(got, expected, [2e-14, 2e-13, 2e-12], false);
         let df = curve.discount_factor(t);
         let f = curve.forward_rate(t);
         assert!((f.val - got.val - time * got.d1[2]).abs() < 1e-15);

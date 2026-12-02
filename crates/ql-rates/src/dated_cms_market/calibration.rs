@@ -604,6 +604,82 @@ fn solve_bounded_least_squares(
     Ok((x_best, r_final, j_final, converged))
 }
 
+struct FreeParamPack {
+    slots: Vec<ParamSlot>,
+    init: Vec<f64>,
+    lower: Vec<f64>,
+    upper: Vec<f64>,
+}
+
+impl FreeParamPack {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            init: Vec::new(),
+            lower: Vec::new(),
+            upper: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, spec: CmsParamSpec, slot: ParamSlot) {
+        if let CmsParamSpec::Free {
+            initial,
+            lower,
+            upper,
+        } = spec
+        {
+            self.slots.push(slot);
+            self.init.push(initial);
+            self.lower.push(lower);
+            self.upper.push(upper);
+        }
+    }
+}
+
+fn validate_observation_counts(
+    market: &DatedCmsMarket,
+    weights: &[Vec<f64>],
+    calibration_type: CmsCalibrationType,
+    n_params: usize,
+) -> Result<usize, CmsMarketError> {
+    let include_cap_floors = matches!(
+        calibration_type,
+        CmsCalibrationType::OnSpreadAndCapFloor | CmsCalibrationType::OnPriceAndCapFloor
+    );
+    let n_active_obs = weights.iter().flatten().filter(|&&w| w > 0.).count()
+        + if include_cap_floors {
+            market
+                .cap_floor_quotes
+                .iter()
+                .filter(|q| q.weight > 0.)
+                .count()
+        } else {
+            0
+        };
+    if n_params == 0 || n_active_obs < n_params {
+        return Err(CmsMarketError::RankDeficient);
+    }
+    Ok(market.swap_lengths.len() * market.swap_indices.len()
+        + if include_cap_floors {
+            market.cap_floor_quotes.len()
+        } else {
+            0
+        })
+}
+
+fn check_jacobian_rank(
+    j_sol: DMatrix<f64>,
+    p: usize,
+    rank_tolerance: f64,
+) -> Result<(Vec<f64>, f64), CmsMarketError> {
+    let sv = j_sol.svd(false, false).singular_values;
+    let (s_max, s_min) = (sv[0], sv[p - 1]);
+    if !s_max.is_finite() || !s_min.is_finite() || s_max <= 0. || s_min <= rank_tolerance * s_max {
+        return Err(CmsMarketError::RankDeficient);
+    }
+    Ok((sv.iter().copied().collect(), s_max / s_min))
+}
+
 /// Calibrate mean reversion and ATM-anchored SABR $(\beta, \nu, \rho)$ parameters
 /// to `DatedCmsMarket` swap spreads and/or CMS cap/floor prices using analytical
 /// `Dual` AD Jacobians and SVD parameter-identifiability verification.
@@ -656,60 +732,22 @@ pub fn calibrate_cms_sabr_and_reversion<
         return Err(CmsMarketError::RankDeficient);
     }
 
-    let mut slots = Vec::new();
-    let mut init = Vec::new();
-    let mut lower = Vec::new();
-    let mut upper = Vec::new();
-
-    let mut push_spec = |spec: CmsParamSpec, slot: ParamSlot| {
-        if let CmsParamSpec::Free {
-            initial,
-            lower: lo,
-            upper: hi,
-        } = spec
-        {
-            slots.push(slot);
-            init.push(initial);
-            lower.push(lo);
-            upper.push(hi);
-        }
-    };
-
-    push_spec(reversion_spec, ParamSlot::MeanReversion);
+    let mut pack = FreeParamPack::new();
+    pack.push(reversion_spec, ParamSlot::MeanReversion);
     for (j, s) in tenor_sabr_specs.iter().enumerate() {
-        push_spec(s.beta, ParamSlot::Beta(j));
-        push_spec(s.nu, ParamSlot::Nu(j));
-        push_spec(s.rho, ParamSlot::Rho(j));
+        pack.push(s.beta, ParamSlot::Beta(j));
+        pack.push(s.nu, ParamSlot::Nu(j));
+        pack.push(s.rho, ParamSlot::Rho(j));
     }
 
-    let p = slots.len();
-    let n_active_obs = weights.iter().flatten().filter(|&&w| w > 0.).count()
-        + if matches!(
-            cfg.calibration_type,
-            CmsCalibrationType::OnSpreadAndCapFloor | CmsCalibrationType::OnPriceAndCapFloor
-        ) {
-            market
-                .cap_floor_quotes
-                .iter()
-                .filter(|q| q.weight > 0.)
-                .count()
-        } else {
-            0
-        };
-
-    if p == 0 || n_active_obs < p {
-        return Err(CmsMarketError::RankDeficient);
-    }
-
-    let n_res = n_len * n_idx
-        + if matches!(
-            cfg.calibration_type,
-            CmsCalibrationType::OnSpreadAndCapFloor | CmsCalibrationType::OnPriceAndCapFloor
-        ) {
-            market.cap_floor_quotes.len()
-        } else {
-            0
-        };
+    let p = pack.slots.len();
+    let n_res = validate_observation_counts(market, weights, cfg.calibration_type, p)?;
+    let FreeParamPack {
+        slots,
+        init,
+        lower,
+        upper,
+    } = pack;
 
     let eval_ad = |x: &[f64]| -> Result<(DVector<f64>, DMatrix<f64>), CmsMarketError> {
         const CHUNK: usize = 8;
@@ -825,16 +863,7 @@ pub fn calibrate_cms_sabr_and_reversion<
     let (x_sol, r_sol, j_sol, converged) =
         solve_bounded_least_squares(&init, &lower, &upper, n_res, cfg, eval_ad)?;
 
-    let sv = j_sol.svd(false, false).singular_values;
-    let s_max = sv[0];
-    let s_min = sv[p - 1];
-    if !s_max.is_finite()
-        || !s_min.is_finite()
-        || s_max <= 0.
-        || s_min <= cfg.rank_tolerance * s_max
-    {
-        return Err(CmsMarketError::RankDeficient);
-    }
+    let (singular_values, condition_number) = check_jacobian_rank(j_sol, p, cfg.rank_tolerance)?;
 
     let mut mean_reversion = match reversion_spec {
         CmsParamSpec::Fixed(v) => v,
@@ -911,8 +940,8 @@ pub fn calibrate_cms_sabr_and_reversion<
         sheet,
         weighted_error,
         residuals: r_sol.iter().copied().collect(),
-        singular_values: sv.iter().copied().collect(),
-        condition_number: s_max / s_min,
+        singular_values,
+        condition_number,
         converged,
     })
 }
@@ -963,61 +992,20 @@ pub fn calibrate_cms_cube_beta<
         return Err(CmsMarketError::RankDeficient);
     }
 
-    let mut slots = Vec::new();
-    let mut init = Vec::new();
-    let mut lower = Vec::new();
-    let mut upper = Vec::new();
+    let mut pack = FreeParamPack::new();
     for (j, &b) in beta_specs.iter().enumerate() {
-        if let CmsParamSpec::Free {
-            initial,
-            lower: lo,
-            upper: hi,
-        } = b
-        {
-            slots.push(ParamSlot::Beta(j));
-            init.push(initial);
-            lower.push(lo);
-            upper.push(hi);
-        }
+        pack.push(b, ParamSlot::Beta(j));
     }
-    if let CmsParamSpec::Free {
-        initial,
-        lower: lo,
-        upper: hi,
-    } = reversion_spec
-    {
-        slots.push(ParamSlot::MeanReversion);
-        init.push(initial);
-        lower.push(lo);
-        upper.push(hi);
-    }
+    pack.push(reversion_spec, ParamSlot::MeanReversion);
 
-    let p = slots.len();
-    let n_active_obs = weights.iter().flatten().filter(|&&w| w > 0.).count()
-        + if matches!(
-            cfg.calibration_type,
-            CmsCalibrationType::OnSpreadAndCapFloor | CmsCalibrationType::OnPriceAndCapFloor
-        ) {
-            market
-                .cap_floor_quotes
-                .iter()
-                .filter(|q| q.weight > 0.)
-                .count()
-        } else {
-            0
-        };
-    if p == 0 || n_active_obs < p {
-        return Err(CmsMarketError::RankDeficient);
-    }
-    let n_res = n_len * n_idx
-        + if matches!(
-            cfg.calibration_type,
-            CmsCalibrationType::OnSpreadAndCapFloor | CmsCalibrationType::OnPriceAndCapFloor
-        ) {
-            market.cap_floor_quotes.len()
-        } else {
-            0
-        };
+    let p = pack.slots.len();
+    let n_res = validate_observation_counts(market, weights, cfg.calibration_type, p)?;
+    let FreeParamPack {
+        slots,
+        init,
+        lower,
+        upper,
+    } = pack;
 
     let unpack = |x: &[f64]| -> (Vec<f64>, f64) {
         let mut betas: Vec<f64> = beta_specs
@@ -1118,15 +1106,7 @@ pub fn calibrate_cms_cube_beta<
     let (x_sol, r_sol, j_sol, _) =
         solve_bounded_least_squares(&init, &lower, &upper, n_res, cfg, eval_res_jac)?;
 
-    let sv = j_sol.svd(false, false).singular_values;
-    let (s_max, s_min) = (sv[0], sv[p - 1]);
-    if !s_max.is_finite()
-        || !s_min.is_finite()
-        || s_max <= 0.
-        || s_min <= cfg.rank_tolerance * s_max
-    {
-        return Err(CmsMarketError::RankDeficient);
-    }
+    let (singular_values, condition_number) = check_jacobian_rank(j_sol, p, cfg.rank_tolerance)?;
 
     let (betas, mean_reversion) = unpack(&x_sol);
     let (_, fitted_cubes, sheet) = eval_point(&x_sol)?;
@@ -1139,7 +1119,7 @@ pub fn calibrate_cms_cube_beta<
         sheet,
         weighted_error,
         residuals: r_sol.iter().copied().collect(),
-        singular_values: sv.iter().copied().collect(),
-        condition_number: s_max / s_min,
+        singular_values,
+        condition_number,
     })
 }

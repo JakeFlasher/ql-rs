@@ -4,13 +4,12 @@
 use crate::{
     OvernightAveraging, OvernightConvention, OvernightCoupon, OvernightCouponError, OvernightMarket,
 };
-use ql_ad::{Dual, Real};
+use ql_ad::Real;
 use ql_curves::{
-    DiscountCurve, FixingBasis, FixingPolicy, IndexFixings, RateIndex, SingleCurveHelper,
-    TodayFixing, YieldTermStructure,
+    FixingBasis, FixingPolicy, IndexFixings, RateIndex, TodayFixing, YieldTermStructure,
 };
 use ql_time::{Date, DayCounter, TimeError};
-use std::{any::Any, sync::Arc};
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,22 +231,8 @@ impl OvernightFutureRateHelper {
             .ok_or(OvernightFutureError::InvalidQuote)
     }
 }
-impl SingleCurveHelper for OvernightFutureRateHelper {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn pillar_time(&self, reference_date: Date) -> f64 {
-        self.curve_clock
-            .year_fraction(reference_date, self.latest_relevant_date(), None, None)
-    }
-    fn quote_value(&self) -> f64 {
-        self.quote
-    }
-    fn residual_curve(&self, c: &DiscountCurve<f64>) -> f64 {
-        self.residual(c).unwrap_or(f64::NAN)
-    }
-    fn residual_curve_dual(&self, c: &DiscountCurve<Dual<1>>) -> Dual<1> {
-        self.residual(c)
-            .unwrap_or_else(|_| Dual::from_value(f64::NAN))
-    }
-}
+crate::dated_swap_helper::impl_single_curve_helper!(
+    OvernightFutureRateHelper,
+    clock: curve_clock,
+    pillar: |s| s.latest_relevant_date()
+);

@@ -1,9 +1,8 @@
 //! Settlement-price quote for a log-linear discount-curve bootstrap.
 use super::{DatedBondPrice, DatedFixedBond, DatedFixedBondError};
-use ql_ad::{Dual, Real};
-use ql_curves::{DiscountCurve, InterestRateError, SingleCurveHelper, YieldTermStructure};
+use ql_ad::Real;
+use ql_curves::{InterestRateError, YieldTermStructure};
 use ql_time::{Date, DayCounter};
-use std::any::Any;
 
 /// A settled bond quote in price points per 100 outstanding face, not a yield.
 /// The curve clock is shared by all helpers on the curve and is independent
@@ -109,22 +108,8 @@ impl FixedBondCurveHelper {
     }
 }
 
-impl SingleCurveHelper for FixedBondCurveHelper {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn pillar_time(&self, reference_date: Date) -> f64 {
-        self.curve_clock
-            .year_fraction(reference_date, self.latest_payment, None, None)
-    }
-    fn quote_value(&self) -> f64 {
-        self.quote
-    }
-    fn residual_curve(&self, curve: &DiscountCurve<f64>) -> f64 {
-        self.residual(curve).unwrap_or(f64::NAN)
-    }
-    fn residual_curve_dual(&self, curve: &DiscountCurve<Dual<1>>) -> Dual<1> {
-        self.residual(curve)
-            .unwrap_or_else(|_| Dual::from_value(f64::NAN))
-    }
-}
+crate::dated_swap_helper::impl_single_curve_helper!(
+    FixedBondCurveHelper,
+    clock: curve_clock,
+    pillar: |s| s.latest_payment
+);

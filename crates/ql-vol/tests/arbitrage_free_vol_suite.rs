@@ -1,3 +1,5 @@
+mod common;
+use common::{assert_close, fd2_first, fd2_second_diag};
 use ql_ad::{Dual, Dual2, Real};
 use ql_math::quadrature::gauss_legendre;
 use ql_vol::{
@@ -8,14 +10,6 @@ use ql_vol::{
     black76_undiscounted, normal_sabr_vol,
 };
 use std::sync::Arc;
-
-fn assert_close(actual: f64, expected: f64, tol: f64, ctx: &str) {
-    let err = (actual - expected).abs();
-    assert!(
-        err <= tol,
-        "{ctx}: actual = {actual:.16e}, expected = {expected:.16e}, err = {err:.3e} > tol = {tol:.3e}"
-    );
-}
 
 // ============================================================================
 // 1. KahaleSmileSection Tests
@@ -171,18 +165,17 @@ fn kahale_matches_quantlib_oracle_and_preserves_c1_wings_and_convexity() {
 
         let iv_d2 = k_interp.implied_vol_ad(k_d2).unwrap();
         let h1 = 1e-6;
-        let fd_d1 = (k_interp.implied_vol(k_test + h1).unwrap()
-            - k_interp.implied_vol(k_test - h1).unwrap())
-            / (2.0 * h1);
-        let d1_plus = k_interp
-            .implied_vol_ad(Dual::<1>::variable(k_test + h1, 0))
-            .unwrap()
-            .d[0];
-        let d1_minus = k_interp
-            .implied_vol_ad(Dual::<1>::variable(k_test - h1, 0))
-            .unwrap()
-            .d[0];
-        let fd_d2 = (d1_plus - d1_minus) / (2.0 * h1);
+        let fd_d1 = fd2_first(|k| k_interp.implied_vol(k).unwrap(), k_test, h1);
+        let fd_d2 = fd2_first(
+            |k| {
+                k_interp
+                    .implied_vol_ad(Dual::<1>::variable(k, 0))
+                    .unwrap()
+                    .d[0]
+            },
+            k_test,
+            h1,
+        );
         assert_close(
             iv_d2.d1[0],
             fd_d1,
@@ -516,19 +509,19 @@ fn noarb_sabr_eliminates_low_strike_negative_density_and_supports_dual2_sensitiv
     };
     assert_close(
         iv_d2.d1[0],
-        (eval_iv(eps, 0.0) - eval_iv(-eps, 0.0)) / (2.0 * eps),
+        fd2_first(|df| eval_iv(df, 0.0), 0.0, eps),
         5e-6,
         "NoArbSABR Dual2 d(iv)/dF",
     );
     assert_close(
         iv_d2.d1[1],
-        (eval_iv(0.0, eps) - eval_iv(0.0, -eps)) / (2.0 * eps),
+        fd2_first(|da| eval_iv(0.0, da), 0.0, eps),
         5e-6,
         "NoArbSABR Dual2 d(iv)/dalpha",
     );
     assert_close(
         iv_d2.d2[1][1],
-        (eval_iv(0.0, eps) - 2.0 * eval_iv(0.0, 0.0) + eval_iv(0.0, -eps)) / (eps * eps),
+        fd2_second_diag(|da| eval_iv(0.0, da), 0.0, eps),
         5e-4,
         "NoArbSABR Dual2 d2(iv)/dalpha2",
     );
@@ -1061,31 +1054,31 @@ fn piecewise_black_variance_surface_kahale_slices_and_dual2_ad_sensitivities() {
 
     assert_close(
         call_d2.d1[0],
-        (eval_primal(ht, 0.0, 0.0) - eval_primal(-ht, 0.0, 0.0)) / (2.0 * ht),
+        fd2_first(|dt| eval_primal(dt, 0.0, 0.0), 0.0, ht),
         1e-7,
         "dCall/dT",
     );
     assert_close(
         call_d2.d1[1],
-        (eval_primal(0.0, hk, 0.0) - eval_primal(0.0, -hk, 0.0)) / (2.0 * hk),
+        fd2_first(|dk| eval_primal(0.0, dk, 0.0), 0.0, hk),
         1e-8,
         "dCall/dK",
     );
     assert_close(
         call_d2.d1[2],
-        (eval_primal(0.0, 0.0, hv) - eval_primal(0.0, 0.0, -hv)) / (2.0 * hv),
+        fd2_first(|dv| eval_primal(0.0, 0.0, dv), 0.0, hv),
         1e-7,
         "dCall/dVolQuote",
     );
     assert_close(
         call_d2.d2[1][1],
-        (eval_primal(0.0, hk, 0.0) - 2.0 * p0 + eval_primal(0.0, -hk, 0.0)) / (hk * hk),
+        fd2_second_diag(|dk| eval_primal(0.0, dk, 0.0), 0.0, hk),
         1e-6,
         "d2Call/dK2 (surface Breeden-Litzenberger gamma)",
     );
     assert_close(
         call_d2.d2[2][2],
-        (eval_primal(0.0, 0.0, hv) - 2.0 * p0 + eval_primal(0.0, 0.0, -hv)) / (hv * hv),
+        fd2_second_diag(|dv| eval_primal(0.0, 0.0, dv), 0.0, hv),
         1e-5,
         "d2Call/dVolQuote2 (surface quote volga)",
     );

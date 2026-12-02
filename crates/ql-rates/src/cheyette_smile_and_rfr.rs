@@ -4,6 +4,7 @@
 
 use crate::capfloor::RatesError;
 use crate::g2::{decay_ratio, integrated_decay_square};
+use nalgebra::{DMatrix, DVector};
 use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real, try_ift_lift_1d};
 use ql_curves::YieldTermStructure;
 use ql_math::{brent_solve, levenberg_marquardt};
@@ -1485,6 +1486,40 @@ impl<T: Real, C: YieldTermStructure<f64>> YieldTermStructure<T> for ConstantCurv
     }
 }
 
+fn eval_rhw_quotes<S: Real, C: YieldTermStructure<f64>>(
+    curve: &C,
+    pillar_times: &[f64],
+    quotes: &[RhwCoterminalSmileQuote],
+    cfg: &RhwCalibrationConfig,
+    params: &[S],
+) -> Result<Vec<S>, RatesError> {
+    let pillars: Vec<(f64, S)> = pillar_times
+        .iter()
+        .enumerate()
+        .map(|(k, &t)| (t, params[2 + k]))
+        .collect();
+    let rhw = RandomizedHullWhite {
+        a_hat: params[0],
+        b_hat: params[1],
+        theta_min: cfg.theta_min,
+        sigma_pillars: pillars,
+        n_quad: cfg.n_quad,
+    };
+    let ad_curve = ConstantCurveRef(curve);
+    let mut out = Vec::with_capacity(quotes.len());
+    for q in quotes {
+        let strip = SwaptionSmileStripSpec {
+            notional: S::from_f64(q.notional),
+            expiry: q.expiry,
+            swap_times: q.swap_times.clone(),
+            strikes: vec![S::from_f64(q.strike)],
+            is_payer: q.is_payer,
+        };
+        out.push(price_rhw_swaption_strip(&rhw, &ad_curve, &strip)?[0]);
+    }
+    Ok(out)
+}
+
 /// Calibrates `(a_hat, b_hat, sigma_1..sigma_E)` of `RandomizedHullWhite` to co-terminal
 /// swaption smile quotes using `levenberg_marquardt` and builds `IftSystemSensitivity`
 /// on the first-order optimality system `J^T r(theta^*, q) = 0`.
@@ -1566,67 +1601,19 @@ pub fn calibrate_rhw_coterminal_smiles<C: YieldTermStructure<f64>>(
         clamped.exp() + floor_for(idx)
     };
 
-    let eval_prices_generic = |params: &[Dual<8>]| -> Result<Vec<Dual<8>>, RatesError> {
-        let pillars: Vec<(f64, Dual<8>)> = pillar_times
-            .iter()
-            .enumerate()
-            .map(|(k, &t)| (t, params[2 + k]))
-            .collect();
-        let rhw = RandomizedHullWhite {
-            a_hat: params[0],
-            b_hat: params[1],
-            theta_min: cfg.theta_min,
-            sigma_pillars: pillars,
-            n_quad: cfg.n_quad,
-        };
-        let ad_curve = ConstantCurveRef(curve);
-        let mut out = Vec::with_capacity(m_quotes);
-        for q in quotes {
-            let strip = SwaptionSmileStripSpec {
-                notional: Dual::from_value(q.notional),
-                expiry: q.expiry,
-                swap_times: q.swap_times.clone(),
-                strikes: vec![Dual::from_value(q.strike)],
-                is_payer: q.is_payer,
-            };
-            let pv = price_rhw_swaption_strip(&rhw, &ad_curve, &strip)?[0];
-            out.push(pv);
-        }
-        Ok(out)
-    };
-
-    let make_dvec = |slice: &[f64]| {
-        IftSystemSensitivity::from_matrices(&[1.0], 1, 1, slice, slice.len())
-            .j_q
-            .transpose()
-            .column(0)
-            .into_owned()
-    };
-    let make_dmat_from_col_slices = |rows: usize, cols: usize, col_major_as_jt_row: &[f64]| {
-        IftSystemSensitivity::from_matrices(
-            &vec![0.0; cols * cols],
-            cols,
-            cols,
-            col_major_as_jt_row,
-            rows,
-        )
-        .j_q
-        .transpose()
-    };
-
     let mut init_vec = Vec::with_capacity(p_dim);
     init_vec.push((cfg.initial_a_hat - floor_for(0)).max(1e-6).ln());
     init_vec.push((cfg.initial_b_hat - floor_for(1)).max(1e-5).ln());
     for &sig in &cfg.initial_sigmas {
         init_vec.push((sig - floor_for(2)).max(1e-6).ln());
     }
-    let x0 = make_dvec(&init_vec);
+    let x0 = DVector::from_vec(init_vec);
 
     let sol_raw = levenberg_marquardt(
         x0,
         |x| {
-            let mut r_vec = vec![0.0; m_quotes];
-            let mut jt_row_major = vec![0.0; p_dim * m_quotes];
+            let mut r_vec = DVector::zeros(m_quotes);
+            let mut j_mat = DMatrix::zeros(m_quotes, p_dim);
             for chunk_start in (0..p_dim).step_by(8) {
                 let chunk_len = (p_dim - chunk_start).min(8);
                 let params: Vec<Dual<8>> = (0..p_dim)
@@ -1639,15 +1626,14 @@ pub fn calibrate_rhw_coterminal_smiles<C: YieldTermStructure<f64>>(
                         map_param(d, idx)
                     })
                     .collect();
-                match eval_prices_generic(&params) {
+                match eval_rhw_quotes(curve, pillar_times, quotes, cfg, &params) {
                     Ok(pvs) => {
                         for i in 0..m_quotes {
                             if chunk_start == 0 {
                                 r_vec[i] = quotes[i].weight * (pvs[i].val - quotes[i].market_price);
                             }
                             for c in 0..chunk_len {
-                                jt_row_major[(chunk_start + c) * m_quotes + i] =
-                                    quotes[i].weight * pvs[i].d[c];
+                                j_mat[(i, chunk_start + c)] = quotes[i].weight * pvs[i].d[c];
                             }
                         }
                     }
@@ -1657,10 +1643,7 @@ pub fn calibrate_rhw_coterminal_smiles<C: YieldTermStructure<f64>>(
                     }
                 }
             }
-            (
-                make_dvec(&r_vec),
-                make_dmat_from_col_slices(m_quotes, p_dim, &jt_row_major),
-            )
+            (r_vec, j_mat)
         },
         cfg.tol,
         cfg.max_iter,
@@ -1692,31 +1675,7 @@ pub fn calibrate_rhw_coterminal_smiles<C: YieldTermStructure<f64>>(
                 }
             })
             .collect();
-        let pillars: Vec<(f64, Dual2<2>)> = pillar_times
-            .iter()
-            .enumerate()
-            .map(|(k, &t)| (t, params[2 + k]))
-            .collect();
-        let rhw = RandomizedHullWhite {
-            a_hat: params[0],
-            b_hat: params[1],
-            theta_min: cfg.theta_min,
-            sigma_pillars: pillars,
-            n_quad: cfg.n_quad,
-        };
-        let ad_curve = ConstantCurveRef(curve);
-        let mut out = Vec::with_capacity(m_quotes);
-        for q in quotes {
-            let strip = SwaptionSmileStripSpec {
-                notional: Dual2::from_value(q.notional),
-                expiry: q.expiry,
-                swap_times: q.swap_times.clone(),
-                strikes: vec![Dual2::from_value(q.strike)],
-                is_payer: q.is_payer,
-            };
-            out.push(price_rhw_swaption_strip(&rhw, &ad_curve, &strip)?[0]);
-        }
-        Ok(out)
+        eval_rhw_quotes(curve, pillar_times, quotes, cfg, &params)
     };
 
     let mut residuals = vec![0.0; m_quotes];

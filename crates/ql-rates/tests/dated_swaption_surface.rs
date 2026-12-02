@@ -1,12 +1,12 @@
+mod common;
+
+use common::{close, d};
 use ql_ad::{Dual, Real};
 use ql_rates::{
     DatedSwaptionVolMatrix, OptionletModel, SwaptionMatrixError, SwaptionMatrixRegime,
     rounded_swap_length,
 };
 use ql_time::{BitsetCalendar, BusinessDayConvention::ModifiedFollowing, Date, DayCounter, Period};
-fn d(y: i32, m: u8, j: u8) -> Date {
-    Date::from_ymd(y, m, j).unwrap()
-}
 fn reference() -> Date {
     d(2024, 2, 28)
 }
@@ -49,10 +49,6 @@ fn matrix<T: Real>(
     )
     .unwrap()
 }
-fn close(x: f64, y: f64, t: f64) {
-    assert!((x - y).abs() < t, "{x} != {y}");
-}
-
 #[test]
 fn direct_ql_atm_queries_and_domain_policy_with_independently_shaped_displacements() {
     // QuantLib deb55dc: (option time, swap years, linear annual vol/shift, flat annual vol/shift).

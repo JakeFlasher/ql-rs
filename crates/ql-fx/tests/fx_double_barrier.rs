@@ -1,3 +1,5 @@
+mod common;
+use common::near;
 use ql_ad::{Dual, Dual2, Real};
 use ql_fx::{
     FxDoubleBarrier, FxDoubleBarrierError,
@@ -16,9 +18,6 @@ fn regular() -> FxDoubleBarrier {
         volatility: 0.16,
         previously_touched: false,
     }
-}
-fn near(x: f64, y: f64, t: f64) {
-    assert!((x - y).abs() <= t, "{x} vs {y}");
 }
 fn relative(x: f64, y: f64, t: f64) {
     near(x / y, 1., t);

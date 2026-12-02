@@ -1,3 +1,6 @@
+mod common;
+
+use common::{d, near};
 use ql_ad::Dual;
 use ql_curves::{FixingPolicy, FlatForwardCurve, IndexFixings, RateIndex, TodayFixing};
 use ql_instruments::{IborCoupon, IborTiming, IborVarianceModel, IndexMarket, SwapValuationDates};
@@ -5,14 +8,8 @@ use ql_rates::{
     DatedCapFloor, DatedCapFloorError, DatedCapFloorStrike as Strike, DatedCapFloorValue,
     DatedCapFloorlet, OptionletError, OptionletModel,
 };
-use ql_time::{Date, DayCounter as Dc, Period};
+use ql_time::{DayCounter as Dc, Period};
 use std::sync::Arc;
-fn d(y: i32, m: u8, n: u8) -> Date {
-    Date::from_ymd(y, m, n).unwrap()
-}
-fn near(a: f64, b: f64, tol: f64) {
-    assert!((a - b).abs() <= tol, "{a} vs {b}");
-}
 type Jet = Dual<3>;
 fn fixture(
     sc: u8,

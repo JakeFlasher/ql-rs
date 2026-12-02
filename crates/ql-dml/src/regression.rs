@@ -675,26 +675,18 @@ pub struct HastieKernelRidgeLoocvReport<T: Real = f64> {
     pub gcv_score: T,
 }
 
-fn solve_loocv_system<T: Real, const N: usize>(mut a: [[T; N]; N], mut b: [T; N]) -> [T; N] {
-    for k in 0..N {
-        let piv = a[k][k];
-        for value in a[k][k..].iter_mut() {
-            *value /= piv;
-        }
-        b[k] /= piv;
-        let pivot_row = a[k];
-        let pivot_b = b[k];
-        for (i, row) in a.iter_mut().enumerate() {
-            if i != k {
-                let f = row[k];
-                for (value, pivot_value) in row[k..].iter_mut().zip(pivot_row[k..].iter()) {
-                    *value -= f * *pivot_value;
-                }
-                b[i] -= f * pivot_b;
-            }
-        }
+fn solve_loocv_system<T: Real, const N: usize>(a: [[T; N]; N], b: [T; N]) -> [T; N] {
+    if let Some(x) = ql_math::checked_small_solve(a, b) {
+        return x;
     }
-    b
+    if (0..N).all(|i| {
+        a[i][i].val().is_infinite()
+            && b[i].all_lanes_finite()
+            && (0..N).all(|j| i == j || a[i][j].all_lanes_finite())
+    }) {
+        return [T::zero(); N];
+    }
+    [T::from_f64(f64::NAN); N]
 }
 
 pub fn evaluate_hastie_kernel_ridge_and_exact_loocv<T: Real>(

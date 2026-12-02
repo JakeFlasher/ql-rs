@@ -1,4 +1,7 @@
-use ql_ad::{Dual, Dual2, Real};
+mod common;
+
+use common::{Curve, near, ymd};
+use ql_ad::{Dual, Dual2};
 use ql_curves::{FlatForwardCurve, RateIndex, YieldTermStructure};
 use ql_instruments::{DatedIborSwap, DatedIborSwapTerms, SwapPayment, SwapType};
 use ql_models::{HullWhite1F, HwBondCashflow};
@@ -8,43 +11,10 @@ use ql_rates::{
     calibrate_dated_gsr_volatilities_ad,
 };
 use ql_time::{
-    BusinessDayConvention, Date, DateGenerationRule, DayCounter, Period, ScheduleBuilder,
+    BusinessDayConvention, DateGenerationRule, DayCounter, Period, ScheduleBuilder,
     Thirty360Convention,
 };
 use std::sync::Arc;
-
-fn ymd(y: i32, m: u8, d: u8) -> Date {
-    Date::from_ymd(y, m, d).unwrap()
-}
-
-fn near(actual: f64, expected: f64, tol: f64) {
-    assert!(
-        (actual - expected).abs() <= tol,
-        "actual {actual} != expected {expected} (diff {}, tol {tol})",
-        (actual - expected).abs()
-    );
-}
-
-struct SlopedCurve<T> {
-    origin: Date,
-    r0: T,
-    slope: f64,
-}
-
-impl<T: Real> YieldTermStructure<T> for SlopedCurve<T> {
-    fn reference_date(&self) -> Date {
-        self.origin
-    }
-    fn discount_factor(&self, t: f64) -> T {
-        (-(self.r0 + 0.5 * self.slope * t) * t).exp()
-    }
-    fn zero_rate(&self, t: f64) -> T {
-        self.r0 + 0.5 * self.slope * t
-    }
-    fn instantaneous_forward(&self, t: f64) -> T {
-        self.r0 + self.slope * t
-    }
-}
 
 #[test]
 fn gsr_single_and_multi_piece_constant_match_hull_white_and_ad_hessians() {
@@ -74,11 +44,7 @@ fn gsr_single_and_multi_piece_constant_match_hull_white_and_ad_hessians() {
         )
         .unwrap();
 
-        let curve = SlopedCurve {
-            origin: ref_date,
-            r0: 0.028,
-            slope: 0.0012,
-        };
+        let curve = Curve::new(ref_date, 0.028, 0.0012);
 
         for &(t, big_t) in &[(0.0, 5.0), (0.4, 2.3), (1.7, 6.8), (3.5, 12.0)] {
             let b_hw = hw.b_factor(t, big_t);
@@ -100,11 +66,7 @@ fn gsr_single_and_multi_piece_constant_match_hull_white_and_ad_hessians() {
         for payer in [false, true] {
             let eval_hw = |[a, s]: [Dual2<2>; 2]| {
                 let m = HullWhite1F { a, sigma: s };
-                let c = SlopedCurve {
-                    origin: ref_date,
-                    r0: Dual2::from_value(0.028),
-                    slope: 0.0012,
-                };
+                let c = Curve::new(ref_date, Dual2::from_value(0.028), 0.0012);
                 let flows: Vec<_> = base_flows
                     .iter()
                     .map(|&(pt, amt)| HwBondCashflow {
@@ -133,11 +95,7 @@ fn gsr_single_and_multi_piece_constant_match_hull_white_and_ad_hessians() {
                     30.0,
                 )
                 .unwrap();
-                let c = SlopedCurve {
-                    origin: ref_date,
-                    r0: Dual2::from_value(0.028),
-                    slope: 0.0012,
-                };
+                let c = Curve::new(ref_date, Dual2::from_value(0.028), 0.0012);
                 let flows: Vec<_> = base_flows
                     .iter()
                     .map(|&(pt, amt)| HwBondCashflow {

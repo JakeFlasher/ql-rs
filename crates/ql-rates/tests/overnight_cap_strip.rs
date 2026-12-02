@@ -1,3 +1,6 @@
+mod common;
+
+use common::{close as near, d};
 use ql_curves::{DiscountCurve, FlatForwardCurve, IndexFixings, RateIndex, YieldTermStructure};
 use ql_instruments::{IndexMarket, OvernightCoupon, SwapValuationDates};
 use ql_rates::*;
@@ -6,9 +9,6 @@ use ql_time::{
     DayCounter, Period, ScheduleBuilder,
 };
 use std::sync::Arc;
-fn d(y: i32, m: u8, k: u8) -> Date {
-    Date::from_ymd(y, m, k).unwrap()
-}
 fn origin() -> Date {
     d(2024, 6, 28)
 }
@@ -44,10 +44,6 @@ fn terms(maturities: [i32; 3], normal: bool, bump: bool) -> CapTermVolSurface {
     )
     .unwrap()
 }
-fn near(x: f64, y: f64, tol: f64) {
-    assert!((x - y).abs() < tol, "{x} != {y}");
-}
-
 #[test]
 fn strips_the_first_quarter_and_reprices_market_and_off_grid_ois_caps() {
     let f = discount_nodes();

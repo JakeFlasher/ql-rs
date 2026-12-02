@@ -36,7 +36,7 @@ pub struct IngersollStructuralConvertibleReport {
 }
 
 fn ingersoll_structural_inputs_valid(spec: &IngersollStructuralConvertibleSpec) -> bool {
-    let finite_fields = [
+    crate::all_finite(&[
         spec.firm_value_v0,
         spec.aggregate_debt_face_b,
         spec.dilution_factor_gamma,
@@ -46,9 +46,7 @@ fn ingersoll_structural_inputs_valid(spec: &IngersollStructuralConvertibleSpec) 
         spec.risk_free_rate_r,
         spec.firm_payout_rate_q,
         spec.firm_volatility_sigma,
-    ];
-    finite_fields.iter().all(|value| value.is_finite())
-        && spec.firm_value_v0 > 0.0
+    ]) && spec.firm_value_v0 > 0.0
         && spec.aggregate_debt_face_b > 0.0
         && spec.aggregate_debt_face_b < spec.firm_value_v0 * 2.0
         && spec.dilution_factor_gamma > 0.0
@@ -146,42 +144,23 @@ pub fn evaluate_ingersoll_structural_convertible(
         + call_notice_period_protective_put_value;
     let issuer_call_right_value =
         (non_callable_convertible_value - callable_convertible_value_with_notice).max(0.0);
-    let report = IngersollStructuralConvertibleReport {
-        merton_risky_straight_debt_value,
-        conversion_firm_threshold_at_maturity,
-        optimal_forced_conversion_firm_barrier,
-        non_callable_conversion_warrant_value,
-        non_callable_convertible_value,
-        first_passage_forced_call_probability,
-        callable_up_and_out_warrant_value,
-        call_notice_period_protective_put_value,
-        callable_convertible_value_with_notice,
-        issuer_call_right_value,
-    };
-    let outputs = [
-        report.merton_risky_straight_debt_value,
-        report.conversion_firm_threshold_at_maturity,
-        report.optimal_forced_conversion_firm_barrier,
-        report.non_callable_conversion_warrant_value,
-        report.non_callable_convertible_value,
-        report.first_passage_forced_call_probability,
-        report.callable_up_and_out_warrant_value,
-        report.call_notice_period_protective_put_value,
-        report.callable_convertible_value_with_notice,
-        report.issuer_call_right_value,
-    ];
-    if outputs.iter().any(|value| !value.is_finite())
-        || report.merton_risky_straight_debt_value < f64::MIN_POSITIVE
-        || report.conversion_firm_threshold_at_maturity < f64::MIN_POSITIVE
-        || report.optimal_forced_conversion_firm_barrier < f64::MIN_POSITIVE
-        || report.non_callable_convertible_value < f64::MIN_POSITIVE
-        || report.callable_convertible_value_with_notice < f64::MIN_POSITIVE
-    {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        IngersollStructuralConvertibleReport {
+            merton_risky_straight_debt_value => pos,
+            conversion_firm_threshold_at_maturity => pos,
+            optimal_forced_conversion_firm_barrier => pos,
+            non_callable_conversion_warrant_value,
+            non_callable_convertible_value => pos,
+            first_passage_forced_call_probability,
+            callable_up_and_out_warrant_value,
+            call_notice_period_protective_put_value,
+            callable_convertible_value_with_notice => pos,
+            issuer_call_right_value,
+        },
+        err: InstrumentError::InvalidRequest(
             "Ingersoll structural convertible result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -212,7 +191,7 @@ pub struct KoziolStrategicConvertibleDilutionReport {
 fn validate_koziol_strategic_convertible_dilution_spec(
     spec: &KoziolStrategicConvertibleDilutionSpec,
 ) -> Result<(), InstrumentError> {
-    let finite = [
+    if !crate::all_finite(&[
         spec.initial_firm_asset_value_v0,
         spec.total_convertible_par_b,
         spec.existing_common_shares_n0,
@@ -220,9 +199,7 @@ fn validate_koziol_strategic_convertible_dilution_spec(
         spec.maturity_years_t,
         spec.risk_free_rate,
         spec.firm_asset_volatility,
-    ];
-    if finite.iter().any(|value| !value.is_finite())
-        || spec.initial_firm_asset_value_v0 <= 0.0
+    ]) || spec.initial_firm_asset_value_v0 <= 0.0
         || spec.total_convertible_par_b <= 0.0
         || spec.total_convertible_par_b >= spec.initial_firm_asset_value_v0 * 5.0
         || spec.existing_common_shares_n0 <= 0.0
@@ -362,42 +339,23 @@ pub fn evaluate_koziol_strategic_convertible_dilution(
         (strategic_blockholder_convertible_value - competitive_diluted_convertible_value).max(0.0);
     let dilution_value_haircut_vs_naive =
         (naive_undiluted_convertible_value - competitive_diluted_convertible_value).max(0.0);
-    let report = KoziolStrategicConvertibleDilutionReport {
-        full_dilution_ownership_share_lambda: dilution_share,
-        competitive_conversion_firm_threshold,
-        strategic_full_conversion_firm_threshold,
-        spot_optimal_strategic_conversion_fraction,
-        naive_undiluted_convertible_value,
-        competitive_diluted_convertible_value,
-        strategic_blockholder_convertible_value,
-        strategic_monopolist_value_uplift,
-        dilution_value_haircut_vs_naive,
-    };
-    let values = [
-        report.full_dilution_ownership_share_lambda,
-        report.competitive_conversion_firm_threshold,
-        report.strategic_full_conversion_firm_threshold,
-        report.spot_optimal_strategic_conversion_fraction,
-        report.naive_undiluted_convertible_value,
-        report.competitive_diluted_convertible_value,
-        report.strategic_blockholder_convertible_value,
-        report.strategic_monopolist_value_uplift,
-        report.dilution_value_haircut_vs_naive,
-    ];
-    if values.iter().any(|value| !value.is_finite())
-        || !(report.full_dilution_ownership_share_lambda > 0.0
-            && report.full_dilution_ownership_share_lambda < 1.0
-            && report.competitive_conversion_firm_threshold > 0.0
-            && report.strategic_full_conversion_firm_threshold > 0.0
-            && report.naive_undiluted_convertible_value > 0.0
-            && report.competitive_diluted_convertible_value > 0.0
-            && report.strategic_blockholder_convertible_value > 0.0)
-    {
-        return Err(InstrumentError::InvalidInput(
+    crate::checked_instrument_report!(
+        KoziolStrategicConvertibleDilutionReport {
+            full_dilution_ownership_share_lambda: dilution_share => gt0,
+            competitive_conversion_firm_threshold => gt0,
+            strategic_full_conversion_firm_threshold => gt0,
+            spot_optimal_strategic_conversion_fraction,
+            naive_undiluted_convertible_value => gt0,
+            competitive_diluted_convertible_value => gt0,
+            strategic_blockholder_convertible_value => gt0,
+            strategic_monopolist_value_uplift,
+            dilution_value_haircut_vs_naive,
+        },
+        reject_if: |r| r.full_dilution_ownership_share_lambda >= 1.0,
+        err: InstrumentError::InvalidInput(
             "Koziol strategic convertible dilution result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 /// Cash-flow carry, corporate-tax, and notice-period call-delay scenario inputs.
@@ -443,7 +401,7 @@ pub struct AsquithNyborgOptimalCallDelayConvertibleReport {
 pub fn evaluate_asquith_nyborg_optimal_call_delay_convertible(
     spec: &AsquithNyborgOptimalCallDelayConvertibleSpec,
 ) -> Result<AsquithNyborgOptimalCallDelayConvertibleReport, InstrumentError> {
-    let finite_fields = [
+    let valid = crate::all_finite(&[
         spec.spot_price,
         spec.par_value,
         spec.conversion_ratio,
@@ -456,9 +414,7 @@ pub fn evaluate_asquith_nyborg_optimal_call_delay_convertible(
         spec.risk_free_rate,
         spec.credit_spread,
         spec.equity_volatility,
-    ];
-    let valid = finite_fields.iter().all(|value| value.is_finite())
-        && spec.spot_price > 0.0
+    ]) && spec.spot_price > 0.0
         && spec.spot_price <= 10_000.0
         && (10.0..=100_000.0).contains(&spec.par_value)
         && (0.01..=1_000.0).contains(&spec.conversion_ratio)
@@ -564,55 +520,28 @@ pub fn evaluate_asquith_nyborg_optimal_call_delay_convertible(
         ));
     }
     let bondholder_call_delay_value_uplift = raw_call_delay_value_uplift.max(0.0);
-    let report = AsquithNyborgOptimalCallDelayConvertibleReport {
-        current_conversion_parity,
-        annual_after_tax_coupon_cash,
-        annual_converted_dividend_cash,
-        issuer_after_tax_call_cashflow_advantage,
-        issuer_after_tax_breakeven_parity,
-        investor_voluntary_conversion_parity,
-        notice_safety_margin_call_trigger_parity,
-        optimal_delayed_call_trigger_parity,
-        optimal_delayed_call_trigger_stock_price,
-        call_delay_premium_over_call_price_pct,
-        spot_failed_conversion_probability_if_called_now,
-        frictionless_immediate_call_convertible_value,
-        delayed_call_convertible_value,
-        bondholder_call_delay_value_uplift,
-    };
-    if [
-        report.current_conversion_parity,
-        report.annual_after_tax_coupon_cash,
-        report.annual_converted_dividend_cash,
-        report.issuer_after_tax_call_cashflow_advantage,
-        report.issuer_after_tax_breakeven_parity,
-        report.investor_voluntary_conversion_parity,
-        report.notice_safety_margin_call_trigger_parity,
-        report.optimal_delayed_call_trigger_parity,
-        report.optimal_delayed_call_trigger_stock_price,
-        report.call_delay_premium_over_call_price_pct,
-        report.spot_failed_conversion_probability_if_called_now,
-        report.frictionless_immediate_call_convertible_value,
-        report.delayed_call_convertible_value,
-        report.bondholder_call_delay_value_uplift,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || report.current_conversion_parity < f64::MIN_POSITIVE
-        || report.issuer_after_tax_breakeven_parity < f64::MIN_POSITIVE
-        || report.investor_voluntary_conversion_parity < f64::MIN_POSITIVE
-        || report.notice_safety_margin_call_trigger_parity < f64::MIN_POSITIVE
-        || report.optimal_delayed_call_trigger_parity < f64::MIN_POSITIVE
-        || report.optimal_delayed_call_trigger_stock_price < f64::MIN_POSITIVE
-        || report.frictionless_immediate_call_convertible_value < f64::MIN_POSITIVE
-        || report.delayed_call_convertible_value < f64::MIN_POSITIVE
-    {
-        return Err(InstrumentError::Valuation(
+    crate::checked_instrument_report!(
+        AsquithNyborgOptimalCallDelayConvertibleReport {
+            current_conversion_parity => pos,
+            annual_after_tax_coupon_cash,
+            annual_converted_dividend_cash,
+            issuer_after_tax_call_cashflow_advantage,
+            issuer_after_tax_breakeven_parity => pos,
+            investor_voluntary_conversion_parity => pos,
+            notice_safety_margin_call_trigger_parity => pos,
+            optimal_delayed_call_trigger_parity => pos,
+            optimal_delayed_call_trigger_stock_price => pos,
+            call_delay_premium_over_call_price_pct,
+            spot_failed_conversion_probability_if_called_now,
+            frictionless_immediate_call_convertible_value => pos,
+            delayed_call_convertible_value => pos,
+            bondholder_call_delay_value_uplift,
+        },
+        err: InstrumentError::Valuation(
             "Asquith-Nyborg optimal call delay convertible result is non-finite or underflowed"
                 .into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 /// Two-type, two-state financing scenario inspired by Stein (1992) and Mayers (1998).
@@ -658,7 +587,7 @@ pub struct SteinMayersSequentialConvertibleFinancingReport {
 fn validate_stein_mayers_sequential_convertible_financing_spec(
     spec: &SteinMayersSequentialConvertibleFinancingSpec,
 ) -> Result<(), InstrumentError> {
-    let valid = [
+    let valid = crate::all_finite(&[
         spec.initial_capital_raised,
         spec.convertible_face_value,
         spec.convertible_call_price,
@@ -674,10 +603,7 @@ fn validate_stein_mayers_sequential_convertible_financing_spec(
         spec.issue_cost_saved_by_conversion,
         spec.risk_free_rate,
         spec.conversion_call_horizon_years,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && spec.initial_capital_raised > 0.0
+    ]) && spec.initial_capital_raised > 0.0
         && spec.convertible_face_value >= spec.initial_capital_raised
         && spec.convertible_call_price >= spec.convertible_face_value
         && spec.conversion_ownership_fraction > 0.0
@@ -755,51 +681,28 @@ pub fn evaluate_stein_mayers_sequential_convertible_financing(
     let stein_backdoor_equity_net_advantage_good = pooling_equity_adverse_selection_loss_good
         .min(straight_debt_expected_distress_cost_good)
         + mayers_sequential_financing_total_synergy;
-    let report = SteinMayersSequentialConvertibleFinancingReport {
-        good_type_expected_first_stage_value,
-        medium_type_expected_first_stage_value,
-        pooling_equity_adverse_selection_loss_good,
-        straight_debt_expected_distress_cost_good,
-        straight_debt_expected_distress_cost_medium,
-        high_state_total_firm_value,
-        high_state_conversion_value,
-        low_state_conversion_value,
-        high_state_call_forced_conversion_margin,
-        mayers_upfront_overinvestment_expected_cost,
-        mayers_rollover_refinancing_expected_cost,
-        mayers_sequential_financing_total_synergy,
-        stein_backdoor_equity_net_advantage_good,
-    };
-    if [
-        report.good_type_expected_first_stage_value,
-        report.medium_type_expected_first_stage_value,
-        report.pooling_equity_adverse_selection_loss_good,
-        report.straight_debt_expected_distress_cost_good,
-        report.straight_debt_expected_distress_cost_medium,
-        report.high_state_total_firm_value,
-        report.high_state_conversion_value,
-        report.low_state_conversion_value,
-        report.high_state_call_forced_conversion_margin,
-        report.mayers_upfront_overinvestment_expected_cost,
-        report.mayers_rollover_refinancing_expected_cost,
-        report.mayers_sequential_financing_total_synergy,
-        report.stein_backdoor_equity_net_advantage_good,
-        pooling_expected_value,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || pooling_expected_value <= 0.0
-        || !(report.good_type_expected_first_stage_value > 0.0
-            && report.medium_type_expected_first_stage_value > 0.0
-            && report.low_state_conversion_value > 0.0
-            && report.high_state_conversion_value > 0.0)
-    {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        SteinMayersSequentialConvertibleFinancingReport {
+            good_type_expected_first_stage_value => gt0,
+            medium_type_expected_first_stage_value => gt0,
+            pooling_equity_adverse_selection_loss_good,
+            straight_debt_expected_distress_cost_good,
+            straight_debt_expected_distress_cost_medium,
+            high_state_total_firm_value,
+            high_state_conversion_value => gt0,
+            low_state_conversion_value => gt0,
+            high_state_call_forced_conversion_margin,
+            mayers_upfront_overinvestment_expected_cost,
+            mayers_rollover_refinancing_expected_cost,
+            mayers_sequential_financing_total_synergy,
+            stein_backdoor_equity_net_advantage_good,
+        },
+        reject_if: |_| !pooling_expected_value.is_finite() || pooling_expected_value <= 0.0,
+        err: InstrumentError::InvalidRequest(
             "Stein-Mayers sequential convertible financing result is non-finite or underflowed"
                 .to_string(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 /// Two project choices under straight versus convertible/warrant-bond debt.
@@ -847,7 +750,7 @@ pub struct GreenAssetSubstitutionConvertibleWarrantReport {
 pub fn evaluate_green_asset_substitution_convertible_agency(
     spec: &GreenAssetSubstitutionConvertibleWarrantSpec,
 ) -> Result<GreenAssetSubstitutionConvertibleWarrantReport, InstrumentError> {
-    let finite_fields = [
+    let valid = crate::all_finite(&[
         spec.debt_face_value_f,
         spec.maturity_years_t,
         spec.risk_free_rate_r,
@@ -857,9 +760,7 @@ pub fn evaluate_green_asset_substitution_convertible_agency(
         spec.risky_project_asset_value_v_r,
         spec.risky_project_volatility_sigma_r,
         spec.conversion_dilution_fraction_alpha,
-    ];
-    let valid = finite_fields.iter().all(|value| value.is_finite())
-        && spec.debt_face_value_f > 0.0
+    ]) && spec.debt_face_value_f > 0.0
         && (0.10..=30.0).contains(&spec.maturity_years_t)
         && (-0.05..=0.25).contains(&spec.risk_free_rate_r)
         && (0.0..=0.20).contains(&spec.asset_payout_rate_q)
@@ -963,56 +864,32 @@ pub fn evaluate_green_asset_substitution_convertible_agency(
     } else {
         0.0
     };
-    let report = GreenAssetSubstitutionConvertibleWarrantReport {
-        first_best_npv_loss_from_risk_shifting,
-        conversion_firm_value_threshold_k_c,
-        straight_debt_equity_safe,
-        straight_debt_equity_risky,
-        straight_debt_value_safe,
-        straight_debt_value_risky,
-        straight_debt_shareholder_risk_shifting_gain,
-        straight_debt_bondholder_wealth_expropriation,
-        convertible_equity_safe,
-        convertible_equity_risky,
-        convertible_bond_value_safe,
-        convertible_bond_value_risky,
-        convertible_shareholder_risk_shifting_gain,
-        safe_project_straight_equity_asset_vega,
-        safe_project_convertible_equity_asset_vega,
-        is_risk_shifting_induced_under_straight_debt,
-        is_risk_shifting_eliminated_by_convertible,
-        realized_agency_cost_saved_by_convertible,
-    };
-    if [
-        report.first_best_npv_loss_from_risk_shifting,
-        report.conversion_firm_value_threshold_k_c,
-        report.straight_debt_equity_safe,
-        report.straight_debt_equity_risky,
-        report.straight_debt_value_safe,
-        report.straight_debt_value_risky,
-        report.straight_debt_shareholder_risk_shifting_gain,
-        report.straight_debt_bondholder_wealth_expropriation,
-        report.convertible_equity_safe,
-        report.convertible_equity_risky,
-        report.convertible_bond_value_safe,
-        report.convertible_bond_value_risky,
-        report.convertible_shareholder_risk_shifting_gain,
-        report.safe_project_straight_equity_asset_vega,
-        report.safe_project_convertible_equity_asset_vega,
-        report.realized_agency_cost_saved_by_convertible,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || conversion_firm_value_threshold_k_c <= spec.debt_face_value_f
-        || spec.safe_project_asset_value_v_s * df_q < f64::MIN_POSITIVE
-        || spec.risky_project_asset_value_v_r * df_q < f64::MIN_POSITIVE
-        || conversion_firm_value_threshold_k_c < f64::MIN_POSITIVE
-    {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        GreenAssetSubstitutionConvertibleWarrantReport {
+            first_best_npv_loss_from_risk_shifting,
+            conversion_firm_value_threshold_k_c => pos,
+            straight_debt_equity_safe,
+            straight_debt_equity_risky,
+            straight_debt_value_safe,
+            straight_debt_value_risky,
+            straight_debt_shareholder_risk_shifting_gain,
+            straight_debt_bondholder_wealth_expropriation,
+            convertible_equity_safe,
+            convertible_equity_risky,
+            convertible_bond_value_safe,
+            convertible_bond_value_risky,
+            convertible_shareholder_risk_shifting_gain,
+            safe_project_straight_equity_asset_vega,
+            safe_project_convertible_equity_asset_vega,
+            is_risk_shifting_induced_under_straight_debt => raw,
+            is_risk_shifting_eliminated_by_convertible => raw,
+            realized_agency_cost_saved_by_convertible,
+        },
+        reject_if: |_| conversion_firm_value_threshold_k_c <= spec.debt_face_value_f || spec.safe_project_asset_value_v_s * df_q < f64::MIN_POSITIVE || spec.risky_project_asset_value_v_r * df_q < f64::MIN_POSITIVE,
+        err: InstrumentError::InvalidRequest(
             "invalid Green asset-substitution convertible warrant specification".to_string(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 /// Continuous-coupon risky floor plus a European conversion option scenario.
@@ -1062,7 +939,7 @@ pub fn evaluate_henriksson_merton_convertible_asymmetry_and_capture(
             "invalid Henriksson-Merton convertible asymmetry specification".into(),
         )
     };
-    let valid = [
+    let valid = crate::all_finite(&[
         spec.spot_price,
         spec.par_value,
         spec.conversion_ratio,
@@ -1073,10 +950,7 @@ pub fn evaluate_henriksson_merton_convertible_asymmetry_and_capture(
         spec.credit_spread,
         spec.dividend_yield,
         spec.equity_volatility,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && spec.spot_price > 0.0
+    ]) && spec.spot_price > 0.0
         && spec.par_value > 0.0
         && spec.conversion_ratio > 0.0
         && (0.0..=0.30).contains(&spec.annual_coupon_rate)
@@ -1104,15 +978,12 @@ pub fn evaluate_henriksson_merton_convertible_asymmetry_and_capture(
     let benchmark_terminal_stock_hurdle = spec.spot_price * (spec.benchmark_hurdle_rate * t).exp();
     let prepaid_forward_parity_value =
         spec.conversion_ratio * spec.spot_price * (-spec.dividend_yield * t).exp();
-    if [
+    if !crate::all_normal_positive(&[
         risky_straight_bond_floor,
         effective_terminal_conversion_strike,
         benchmark_terminal_stock_hurdle,
         prepaid_forward_parity_value,
-    ]
-    .iter()
-    .any(|value| !value.is_finite() || *value < f64::MIN_POSITIVE)
-    {
+    ]) {
         return Err(invalid());
     }
     let v = spec.equity_volatility * t.sqrt();
@@ -1164,44 +1035,25 @@ pub fn evaluate_henriksson_merton_convertible_asymmetry_and_capture(
     let down_market_equity_parity_pv = prepaid_forward_parity_value * norm_cdf(-d1_sb);
     let down_market_bond_floor_protection_cushion_pv =
         down_market_convertible_pv - down_market_equity_parity_pv;
-    let report = HenrikssonMertonConvertibleAsymmetryReport {
-        risky_straight_bond_floor,
-        effective_terminal_conversion_strike,
-        benchmark_terminal_stock_hurdle,
-        prepaid_forward_parity_value,
-        embedded_conversion_call_value,
-        synthetic_protective_put_value,
-        convertible_fair_value,
-        henriksson_merton_down_market_beta,
-        henriksson_merton_up_market_beta,
-        henriksson_merton_asymmetry_gamma,
-        henriksson_merton_timing_option_value,
-        up_market_convertible_pv,
-        down_market_convertible_pv,
-        down_market_bond_floor_protection_cushion_pv,
-    };
-    if [
-        report.risky_straight_bond_floor,
-        report.effective_terminal_conversion_strike,
-        report.benchmark_terminal_stock_hurdle,
-        report.prepaid_forward_parity_value,
-        report.embedded_conversion_call_value,
-        report.synthetic_protective_put_value,
-        report.convertible_fair_value,
-        report.henriksson_merton_down_market_beta,
-        report.henriksson_merton_up_market_beta,
-        report.henriksson_merton_asymmetry_gamma,
-        report.henriksson_merton_timing_option_value,
-        report.up_market_convertible_pv,
-        report.down_market_convertible_pv,
-        report.down_market_bond_floor_protection_cushion_pv,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        HenrikssonMertonConvertibleAsymmetryReport {
+            risky_straight_bond_floor,
+            effective_terminal_conversion_strike,
+            benchmark_terminal_stock_hurdle,
+            prepaid_forward_parity_value,
+            embedded_conversion_call_value,
+            synthetic_protective_put_value,
+            convertible_fair_value,
+            henriksson_merton_down_market_beta,
+            henriksson_merton_up_market_beta,
+            henriksson_merton_asymmetry_gamma,
+            henriksson_merton_timing_option_value,
+            up_market_convertible_pv,
+            down_market_convertible_pv,
+            down_market_bond_floor_protection_cushion_pv,
+        },
+        err: invalid(),
+    )
 }
 
 /// Contingent-interest convertible with a midpoint trigger-probability proxy.
@@ -1251,7 +1103,7 @@ pub struct DeSpiegeleerContingentCouponTaxConvertibleReport {
 pub fn evaluate_contingent_coupon_tax_shield_convertible(
     spec: &DeSpiegeleerContingentCouponTaxConvertibleSpec,
 ) -> Result<DeSpiegeleerContingentCouponTaxConvertibleReport, InstrumentError> {
-    let valid = [
+    let valid = crate::all_finite(&[
         spec.face_value,
         spec.issue_price,
         spec.conversion_ratio,
@@ -1266,10 +1118,7 @@ pub fn evaluate_contingent_coupon_tax_shield_convertible(
         spec.dividend_yield,
         spec.equity_volatility,
         spec.corporate_tax_rate,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && spec.face_value > 0.0
+    ]) && spec.face_value > 0.0
         && spec.issue_price > 0.0
         && spec.conversion_ratio > 0.0
         && spec.spot_price > 0.0
@@ -1330,15 +1179,12 @@ pub fn evaluate_contingent_coupon_tax_shield_convertible(
         };
     let straight_bond_floor =
         spec.base_coupon_rate * spec.face_value * annuity_full + spec.face_value * df_comp_maturity;
-    if ![
+    if !crate::all_normal_positive(&[
         conversion_price,
         parity,
         contingent_trigger_stock_price,
         straight_bond_floor,
-    ]
-    .iter()
-    .all(|value| value.is_finite() && *value >= f64::MIN_POSITIVE)
-    {
+    ]) {
         return Err(InstrumentError::InvalidInput(
             "contingent-coupon tax convertible result is non-finite or underflowed".into(),
         ));
@@ -1389,57 +1235,29 @@ pub fn evaluate_contingent_coupon_tax_shield_convertible(
         incremental_cpdi_tax_shield_pv - contingent_coupon_present_value;
     let effective_after_tax_issuer_financing_cost =
         investor_convertible_value - cpdi_comparable_yield_tax_shield_pv;
-    let report = DeSpiegeleerContingentCouponTaxConvertibleReport {
-        conversion_price,
-        parity,
-        contingent_trigger_stock_price,
-        comparable_straight_yield,
-        straight_bond_floor,
-        conversion_option_value,
-        contingent_coupon_trigger_probability,
-        contingent_coupon_present_value,
-        contingent_coupon_equity_delta,
-        investor_convertible_value,
-        total_equity_delta,
-        standard_coupon_tax_shield_pv,
-        cpdi_comparable_yield_tax_shield_pv,
-        incremental_cpdi_tax_shield_pv,
-        net_issuer_cpdi_structuring_benefit,
-        effective_after_tax_issuer_financing_cost,
-    };
-    if [
-        report.conversion_price,
-        report.parity,
-        report.contingent_trigger_stock_price,
-        report.comparable_straight_yield,
-        report.straight_bond_floor,
-        report.conversion_option_value,
-        report.contingent_coupon_trigger_probability,
-        report.contingent_coupon_present_value,
-        report.contingent_coupon_equity_delta,
-        report.investor_convertible_value,
-        report.total_equity_delta,
-        report.standard_coupon_tax_shield_pv,
-        report.cpdi_comparable_yield_tax_shield_pv,
-        report.incremental_cpdi_tax_shield_pv,
-        report.net_issuer_cpdi_structuring_benefit,
-        report.effective_after_tax_issuer_financing_cost,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || !(conversion_price > 0.0
-            && parity > 0.0
-            && contingent_trigger_stock_price > 0.0
-            && straight_bond_floor > 0.0
-            && conversion_option_value > 0.0
-            && contingent_coupon_present_value > 0.0
-            && investor_convertible_value > 0.0)
-    {
-        return Err(InstrumentError::InvalidInput(
+    crate::checked_instrument_report!(
+        DeSpiegeleerContingentCouponTaxConvertibleReport {
+            conversion_price => gt0,
+            parity => gt0,
+            contingent_trigger_stock_price => gt0,
+            comparable_straight_yield,
+            straight_bond_floor => gt0,
+            conversion_option_value => gt0,
+            contingent_coupon_trigger_probability,
+            contingent_coupon_present_value => gt0,
+            contingent_coupon_equity_delta,
+            investor_convertible_value => gt0,
+            total_equity_delta,
+            standard_coupon_tax_shield_pv,
+            cpdi_comparable_yield_tax_shield_pv,
+            incremental_cpdi_tax_shield_pv,
+            net_issuer_cpdi_structuring_benefit,
+            effective_after_tax_issuer_financing_cost,
+        },
+        err: InstrumentError::InvalidInput(
             "contingent-coupon tax convertible result is non-finite or underflowed".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 /// European combination-settlement convertible and a supplied EPS scenario.
@@ -1494,7 +1312,7 @@ pub fn evaluate_net_share_settled_convertible_and_eps_dilution(
             "invalid De Spiegeleer net-share-settled convertible specification".to_string(),
         )
     };
-    if [
+    if !crate::all_finite(&[
         spec.par_principal,
         spec.conversion_ratio,
         spec.spot_price,
@@ -1508,10 +1326,7 @@ pub fn evaluate_net_share_settled_convertible_and_eps_dilution(
         spec.basic_shares_outstanding_per_bond,
         spec.annual_net_income_per_bond,
         spec.after_tax_interest_addback_per_bond,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || spec.par_principal <= 0.0
+    ]) || spec.par_principal <= 0.0
         || spec.conversion_ratio <= 0.0
         || spec.spot_price <= 0.0
         || spec.annual_coupon_rate < 0.0
@@ -1647,52 +1462,26 @@ pub fn evaluate_net_share_settled_convertible_and_eps_dilution(
         basic_eps.min(diluted_eps(spot_intrinsic_net_shares_delivered));
     let net_share_eps_accretion_shield =
         (treasury_stock_net_share_diluted_eps - if_converted_diluted_eps).max(0.0);
-    let report = DeSpiegeleerNetShareSettledConvertibleReport {
-        conversion_price,
-        conversion_parity,
-        risky_straight_bond_floor,
-        physical_settlement_call_option_value,
-        physical_settlement_convertible_value,
-        net_share_cash_par_credit_haircut,
-        net_share_settled_convertible_value,
-        spot_intrinsic_net_shares_delivered,
-        expected_risk_neutral_net_shares_delivered,
-        physical_settlement_equity_delta,
-        net_share_settled_equity_delta,
-        basic_eps,
-        if_converted_diluted_eps,
-        treasury_stock_net_share_diluted_eps,
-        net_share_eps_accretion_shield,
-    };
-    if [
-        report.conversion_price,
-        report.conversion_parity,
-        report.risky_straight_bond_floor,
-        report.physical_settlement_call_option_value,
-        report.physical_settlement_convertible_value,
-        report.net_share_cash_par_credit_haircut,
-        report.net_share_settled_convertible_value,
-        report.spot_intrinsic_net_shares_delivered,
-        report.expected_risk_neutral_net_shares_delivered,
-        report.physical_settlement_equity_delta,
-        report.net_share_settled_equity_delta,
-        report.basic_eps,
-        report.if_converted_diluted_eps,
-        report.treasury_stock_net_share_diluted_eps,
-        report.net_share_eps_accretion_shield,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || report.conversion_price < f64::MIN_POSITIVE
-        || report.conversion_parity < f64::MIN_POSITIVE
-        || report.risky_straight_bond_floor < f64::MIN_POSITIVE
-        || report.physical_settlement_convertible_value < f64::MIN_POSITIVE
-        || report.net_share_settled_convertible_value < f64::MIN_POSITIVE
-        || report.basic_eps < f64::MIN_POSITIVE
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        DeSpiegeleerNetShareSettledConvertibleReport {
+            conversion_price => pos,
+            conversion_parity => pos,
+            risky_straight_bond_floor => pos,
+            physical_settlement_call_option_value,
+            physical_settlement_convertible_value => pos,
+            net_share_cash_par_credit_haircut,
+            net_share_settled_convertible_value => pos,
+            spot_intrinsic_net_shares_delivered,
+            expected_risk_neutral_net_shares_delivered,
+            physical_settlement_equity_delta,
+            net_share_settled_equity_delta,
+            basic_eps => pos,
+            if_converted_diluted_eps,
+            treasury_stock_net_share_diluted_eps,
+            net_share_eps_accretion_shield,
+        },
+        err: invalid(),
+    )
 }
 
 /// European warrant/convertible comparison with a stochastic bond strike and
@@ -1746,7 +1535,7 @@ pub fn evaluate_warrant_bond_vs_embedded_convertible_decomposition(
                 .to_string(),
         )
     };
-    if [
+    if !crate::all_finite(&[
         spec.par_notional,
         spec.conversion_ratio_shares,
         spec.spot_price_s0,
@@ -1759,10 +1548,7 @@ pub fn evaluate_warrant_bond_vs_embedded_convertible_decomposition(
         spec.bond_floor_volatility_sigma_b,
         spec.equity_bond_correlation_rho,
         spec.existing_shares_per_bond_n0,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || spec.par_notional <= 0.0
+    ]) || spec.par_notional <= 0.0
         || spec.conversion_ratio_shares <= 0.0
         || spec.spot_price_s0 < f64::MIN_POSITIVE
         || spec.coupon_rate_annual < 0.0
@@ -1799,7 +1585,7 @@ pub fn evaluate_warrant_bond_vs_embedded_convertible_decomposition(
             * spec.equity_volatility_sigma_s
             * spec.bond_floor_volatility_sigma_b
         + spec.bond_floor_volatility_sigma_b.powi(2);
-    if [
+    if !crate::all_finite(&[
         stated_conversion_price_k,
         conversion_parity,
         risky_rate,
@@ -1807,10 +1593,7 @@ pub fn evaluate_warrant_bond_vs_embedded_convertible_decomposition(
         risk_free_cash_strike_pv,
         dilution_ownership_factor,
         exchange_variance,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || stated_conversion_price_k < f64::MIN_POSITIVE
+    ]) || stated_conversion_price_k < f64::MIN_POSITIVE
         || conversion_parity <= 0.0
         || risk_free_cash_strike_pv <= 0.0
         || dilution_ownership_factor <= 0.0
@@ -1878,15 +1661,12 @@ pub fn evaluate_warrant_bond_vs_embedded_convertible_decomposition(
         spec.equity_volatility_sigma_s
             .max(margrabe_exchange_volatility),
     );
-    if [
+    if !crate::all_finite(&[
         detachable_cash_warrant_value,
         fixed_vol_conversion_option,
         embedded_margrabe_conversion_option_value,
         usable_raw,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     let usable_bond_warrant_value = usable_raw
@@ -1902,55 +1682,27 @@ pub fn evaluate_warrant_bond_vs_embedded_convertible_decomposition(
         embedded_margrabe_conversion_option_value - fixed_vol_conversion_option;
     let net_convertible_minus_warrant_package_spread =
         embedded_convertible_bond_value - synthetic_warrant_plus_bond_package_value;
-    let report = DeSpiegeleerWarrantBondVsConvertibleDecompositionReport {
-        stated_conversion_price_k,
-        conversion_parity,
-        risky_straight_bond_floor,
-        risk_free_cash_strike_pv,
-        margrabe_exchange_volatility,
-        dilution_ownership_factor,
-        detachable_cash_warrant_value,
-        embedded_margrabe_conversion_option_value,
-        usable_bond_warrant_value,
-        synthetic_warrant_plus_bond_package_value,
-        embedded_convertible_bond_value,
-        usable_bond_warrant_package_value,
-        strike_floor_shift_advantage_for_convertible,
-        margrabe_volatility_correlation_wedge,
-        net_convertible_minus_warrant_package_spread,
-    };
-    if [
-        report.stated_conversion_price_k,
-        report.conversion_parity,
-        report.risky_straight_bond_floor,
-        report.risk_free_cash_strike_pv,
-        report.margrabe_exchange_volatility,
-        report.dilution_ownership_factor,
-        report.detachable_cash_warrant_value,
-        report.embedded_margrabe_conversion_option_value,
-        report.usable_bond_warrant_value,
-        report.synthetic_warrant_plus_bond_package_value,
-        report.embedded_convertible_bond_value,
-        report.usable_bond_warrant_package_value,
-        report.strike_floor_shift_advantage_for_convertible,
-        report.margrabe_volatility_correlation_wedge,
-        report.net_convertible_minus_warrant_package_spread,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || report.stated_conversion_price_k < f64::MIN_POSITIVE
-        || report.conversion_parity <= 0.0
-        || report.risky_straight_bond_floor < f64::MIN_POSITIVE
-        || report.risk_free_cash_strike_pv <= 0.0
-        || report.dilution_ownership_factor <= 0.0
-        || report.dilution_ownership_factor >= 1.0
-        || report.synthetic_warrant_plus_bond_package_value < f64::MIN_POSITIVE
-        || report.embedded_convertible_bond_value < f64::MIN_POSITIVE
-        || report.usable_bond_warrant_package_value <= 0.0
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        DeSpiegeleerWarrantBondVsConvertibleDecompositionReport {
+            stated_conversion_price_k => pos,
+            conversion_parity => gt0,
+            risky_straight_bond_floor => pos,
+            risk_free_cash_strike_pv => gt0,
+            margrabe_exchange_volatility,
+            dilution_ownership_factor => gt0,
+            detachable_cash_warrant_value,
+            embedded_margrabe_conversion_option_value,
+            usable_bond_warrant_value,
+            synthetic_warrant_plus_bond_package_value => pos,
+            embedded_convertible_bond_value => pos,
+            usable_bond_warrant_package_value => gt0,
+            strike_floor_shift_advantage_for_convertible,
+            margrabe_volatility_correlation_wedge,
+            net_convertible_minus_warrant_package_spread,
+        },
+        reject_if: |r| r.dilution_ownership_factor >= 1.0,
+        err: invalid(),
+    )
 }
 
 /// Milestone-financing down-round scenario with four anti-dilution regimes.
@@ -2006,7 +1758,7 @@ pub fn evaluate_convertible_milestone_anti_dilution_ratchet(
             "invalid Cornelli-Yosha convertible milestone anti-dilution specification".into(),
         )
     };
-    let valid = [
+    let valid = crate::all_finite(&[
         spec.spot_price,
         spec.par_value,
         spec.initial_conversion_price,
@@ -2020,10 +1772,7 @@ pub fn evaluate_convertible_milestone_anti_dilution_ratchet(
         spec.credit_spread,
         spec.dividend_yield,
         spec.equity_volatility,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && spec.spot_price > 0.0
+    ]) && spec.spot_price > 0.0
         && spec.par_value > 0.0
         && spec.initial_conversion_price > 0.0
         && spec.existing_common_shares > 0.0
@@ -2142,54 +1891,27 @@ pub fn evaluate_convertible_milestone_anti_dilution_ratchet(
     let share_0 = ownership_share(initial_conversion_ratio);
     let share_fr = ownership_share(full_ratchet_conversion_ratio);
     let founder_extra_dilution_from_full_ratchet = (share_fr - share_0).max(0.0);
-    let report = CornelliYoshaConvertibleMilestoneAntiDilutionReport {
-        risky_straight_bond_floor,
-        initial_conversion_ratio,
-        down_round_new_shares_issued,
-        broad_based_wa_conversion_price,
-        broad_based_wa_conversion_ratio,
-        narrow_based_wa_conversion_price,
-        narrow_based_wa_conversion_ratio,
-        full_ratchet_conversion_price,
-        full_ratchet_conversion_ratio,
-        unprotected_convertible_value,
-        broad_based_wa_convertible_value,
-        narrow_based_wa_convertible_value,
-        full_ratchet_convertible_value,
-        full_ratchet_protection_uplift,
-        broad_based_wa_protection_uplift,
-        founder_extra_dilution_from_full_ratchet,
-    };
-    if [
-        report.risky_straight_bond_floor,
-        report.initial_conversion_ratio,
-        report.down_round_new_shares_issued,
-        report.broad_based_wa_conversion_price,
-        report.broad_based_wa_conversion_ratio,
-        report.narrow_based_wa_conversion_price,
-        report.narrow_based_wa_conversion_ratio,
-        report.full_ratchet_conversion_price,
-        report.full_ratchet_conversion_ratio,
-        report.unprotected_convertible_value,
-        report.broad_based_wa_convertible_value,
-        report.narrow_based_wa_convertible_value,
-        report.full_ratchet_convertible_value,
-        report.full_ratchet_protection_uplift,
-        report.broad_based_wa_protection_uplift,
-        report.founder_extra_dilution_from_full_ratchet,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || initial_conversion_ratio < f64::MIN_POSITIVE
-        || down_round_new_shares_issued < f64::MIN_POSITIVE
-        || report.unprotected_convertible_value < f64::MIN_POSITIVE
-        || report.broad_based_wa_convertible_value < f64::MIN_POSITIVE
-        || report.narrow_based_wa_convertible_value < f64::MIN_POSITIVE
-        || report.full_ratchet_convertible_value < f64::MIN_POSITIVE
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        CornelliYoshaConvertibleMilestoneAntiDilutionReport {
+            risky_straight_bond_floor,
+            initial_conversion_ratio => pos,
+            down_round_new_shares_issued => pos,
+            broad_based_wa_conversion_price,
+            broad_based_wa_conversion_ratio,
+            narrow_based_wa_conversion_price,
+            narrow_based_wa_conversion_ratio,
+            full_ratchet_conversion_price,
+            full_ratchet_conversion_ratio,
+            unprotected_convertible_value => pos,
+            broad_based_wa_convertible_value => pos,
+            narrow_based_wa_convertible_value => pos,
+            full_ratchet_convertible_value => pos,
+            full_ratchet_protection_uplift,
+            broad_based_wa_protection_uplift,
+            founder_extra_dilution_from_full_ratchet,
+        },
+        err: invalid(),
+    )
 }
 
 /// Debt-overhang and tax-shield scenario inspired by Myers, Korkeamaki--Moore,
@@ -2236,7 +1958,7 @@ pub fn evaluate_convertible_debt_overhang_and_contingent_interest_tax_shield(
             "invalid Myers-Korkeamaki convertible overhang and tax specification".into(),
         )
     };
-    let valid = [
+    let valid = crate::all_finite(&[
         spec.firm_asset_value,
         spec.debt_face_value,
         spec.conversion_ownership_fraction,
@@ -2248,10 +1970,7 @@ pub fn evaluate_convertible_debt_overhang_and_contingent_interest_tax_shield(
         spec.comparable_credit_spread,
         spec.asset_volatility,
         spec.corporate_tax_rate,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && spec.firm_asset_value > 0.0
+    ]) && spec.firm_asset_value > 0.0
         && spec.debt_face_value > 0.0
         && spec.conversion_ownership_fraction > 0.0
         && spec.conversion_ownership_fraction < 0.95
@@ -2331,40 +2050,22 @@ pub fn evaluate_convertible_debt_overhang_and_contingent_interest_tax_shield(
         spec.corporate_tax_rate * baseline_convertible_value * disc_factor_shield;
     let cpdi_over_ifrs_tax_shield_uplift =
         (cpdi_comparable_yield_tax_shield_pv - ifrs_bifurcated_tax_shield_pv).max(0.0);
-    let report = MyersKorkeamakiConvertibleOverhangTaxReport {
-        first_best_growth_option_npv,
-        baseline_straight_debt_value,
-        post_investment_straight_debt_value,
-        straight_debt_overhang_wealth_transfer,
-        shareholder_net_npv_under_straight_debt,
-        baseline_convertible_value,
-        shareholder_net_npv_under_convertible,
-        convertible_overhang_mitigation_gain,
-        ifrs_bifurcated_tax_shield_pv,
-        cpdi_comparable_yield_tax_shield_pv,
-        cpdi_over_ifrs_tax_shield_uplift,
-    };
-    if [
-        report.first_best_growth_option_npv,
-        report.baseline_straight_debt_value,
-        report.post_investment_straight_debt_value,
-        report.straight_debt_overhang_wealth_transfer,
-        report.shareholder_net_npv_under_straight_debt,
-        report.baseline_convertible_value,
-        report.shareholder_net_npv_under_convertible,
-        report.convertible_overhang_mitigation_gain,
-        report.ifrs_bifurcated_tax_shield_pv,
-        report.cpdi_comparable_yield_tax_shield_pv,
-        report.cpdi_over_ifrs_tax_shield_uplift,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || baseline_straight_debt_value < f64::MIN_POSITIVE
-        || baseline_convertible_value < f64::MIN_POSITIVE
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        MyersKorkeamakiConvertibleOverhangTaxReport {
+            first_best_growth_option_npv,
+            baseline_straight_debt_value => pos,
+            post_investment_straight_debt_value,
+            straight_debt_overhang_wealth_transfer,
+            shareholder_net_npv_under_straight_debt,
+            baseline_convertible_value => pos,
+            shareholder_net_npv_under_convertible,
+            convertible_overhang_mitigation_gain,
+            ifrs_bifurcated_tax_shield_pv,
+            cpdi_comparable_yield_tax_shield_pv,
+            cpdi_over_ifrs_tax_shield_uplift,
+        },
+        err: invalid(),
+    )
 }
 
 /// Floating-price conversion with a cap, a benchmark protective floor and
@@ -2414,7 +2115,7 @@ pub fn evaluate_hillion_vermaelen_death_spiral_convertible(
             "invalid Hillion-Vermaelen death-spiral convertible specification".into(),
         )
     };
-    let valid = [
+    let valid = crate::all_finite(&[
         spec.par_value,
         spec.cap_conversion_price,
         spec.floating_conversion_discount,
@@ -2428,10 +2129,7 @@ pub fn evaluate_hillion_vermaelen_death_spiral_convertible(
         spec.dividend_yield,
         spec.equity_volatility,
         spec.stress_spot_price,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && spec.par_value > 0.0
+    ]) && spec.par_value > 0.0
         && spec.cap_conversion_price > 0.0
         && spec.floating_conversion_discount > 0.0
         && spec.floating_conversion_discount <= 0.50
@@ -2474,17 +2172,14 @@ pub fn evaluate_hillion_vermaelen_death_spiral_convertible(
     let floating_zone_discount_gain = floating_zone_guaranteed_stock_value - spec.par_value;
     let critical_dilution_exhaustion_spot =
         floating_zone_discount_gain / spec.existing_shares_per_bond;
-    if ![
+    if !crate::all_normal_positive(&[
         risky_straight_bond_floor,
         min_conversion_ratio_at_cap,
         max_conversion_ratio_at_floor,
         floating_reset_trigger_spot,
         floored_reset_stop_spot,
         critical_dilution_exhaustion_spot,
-    ]
-    .iter()
-    .all(|value| value.is_finite() && *value >= f64::MIN_POSITIVE)
-    {
+    ]) {
         return Err(invalid());
     }
     let v = spec.equity_volatility * t.sqrt();
@@ -2537,50 +2232,25 @@ pub fn evaluate_hillion_vermaelen_death_spiral_convertible(
         / total_post_shares;
     let stress_endogenous_dilution_price_drop =
         (spec.stress_spot_price - post_diluted_spot).max(0.0);
-    let report = HillionVermaelenDeathSpiralConvertibleReport {
-        risky_straight_bond_floor,
-        min_conversion_ratio_at_cap,
-        floating_reset_trigger_spot,
-        floating_zone_guaranteed_stock_value,
-        floating_zone_discount_gain,
-        standard_fixed_convertible_value,
-        floored_reset_convertible_value,
-        floorless_death_spiral_uncapped_value,
-        critical_dilution_exhaustion_spot,
-        dilution_adjusted_death_spiral_value,
-        protective_floor_shareholder_savings,
-        stress_conversion_shares_issued,
-        stress_existing_shareholder_ownership_fraction,
-        stress_endogenous_dilution_price_drop,
-    };
-    if ![
-        report.risky_straight_bond_floor,
-        report.min_conversion_ratio_at_cap,
-        report.floating_reset_trigger_spot,
-        report.floating_zone_guaranteed_stock_value,
-        report.floating_zone_discount_gain,
-        report.standard_fixed_convertible_value,
-        report.floored_reset_convertible_value,
-        report.floorless_death_spiral_uncapped_value,
-        report.critical_dilution_exhaustion_spot,
-        report.dilution_adjusted_death_spiral_value,
-        report.protective_floor_shareholder_savings,
-        report.stress_conversion_shares_issued,
-        report.stress_existing_shareholder_ownership_fraction,
-        report.stress_endogenous_dilution_price_drop,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        || report.standard_fixed_convertible_value < f64::MIN_POSITIVE
-        || report.floored_reset_convertible_value < f64::MIN_POSITIVE
-        || report.floorless_death_spiral_uncapped_value < f64::MIN_POSITIVE
-        || report.dilution_adjusted_death_spiral_value < f64::MIN_POSITIVE
-        || report.stress_conversion_shares_issued < f64::MIN_POSITIVE
-        || report.stress_existing_shareholder_ownership_fraction < f64::MIN_POSITIVE
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        HillionVermaelenDeathSpiralConvertibleReport {
+            risky_straight_bond_floor,
+            min_conversion_ratio_at_cap,
+            floating_reset_trigger_spot,
+            floating_zone_guaranteed_stock_value,
+            floating_zone_discount_gain,
+            standard_fixed_convertible_value => pos,
+            floored_reset_convertible_value => pos,
+            floorless_death_spiral_uncapped_value => pos,
+            critical_dilution_exhaustion_spot,
+            dilution_adjusted_death_spiral_value => pos,
+            protective_floor_shareholder_savings,
+            stress_conversion_shares_issued => pos,
+            stress_existing_shareholder_ownership_fraction => pos,
+            stress_endogenous_dilution_price_drop,
+        },
+        err: invalid(),
+    )
 }
 
 /// Supplied distressed-exchange terms for a Merton asset-call decomposition.
@@ -2632,7 +2302,7 @@ pub fn evaluate_distressed_convertible_exchange_and_uptiering(
             "invalid Gertner-Scharfstein distressed convertible exchange specification".into(),
         )
     };
-    let valid = [
+    let valid = crate::all_finite(&[
         spec.firm_asset_value,
         spec.senior_secured_debt_face,
         spec.convertible_debt_face,
@@ -2645,10 +2315,7 @@ pub fn evaluate_distressed_convertible_exchange_and_uptiering(
         spec.repriced_conversion_ownership_share,
         spec.holdout_covenant_strip_recovery_penalty,
         spec.bankruptcy_deadweight_cost_fraction,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && spec.firm_asset_value > 0.0
+    ]) && spec.firm_asset_value > 0.0
         && spec.senior_secured_debt_face >= 0.0
         && spec.convertible_debt_face > 0.0
         && spec.maturity_years > 0.0
@@ -2737,56 +2404,28 @@ pub fn evaluate_distressed_convertible_exchange_and_uptiering(
     let bankruptcy_avoidance_social_surplus = spec.bankruptcy_deadweight_cost_fraction
         * v_pv
         * (norm_cdf(-d1_old) - norm_cdf(-d1_new)).max(0.0);
-    let report = GertnerScharfsteinDistressedConvertibleExchangeReport {
-        pre_exchange_senior_debt_value,
-        pre_exchange_convertible_straight_floor,
-        pre_exchange_convertible_warrant_value,
-        pre_exchange_convertible_total_value,
-        pre_exchange_equity_value,
-        exchanged_new_senior_face,
-        tendering_uptiered_debt_floor,
-        tendering_repriced_warrant_value,
-        tendering_creditor_total_value,
-        holdout_subordinated_value_with_exit_consent,
-        holdout_free_rider_value_without_strip,
-        coercive_tender_inducement_wedge,
-        unstripped_free_rider_holdout_gain,
-        post_exchange_equity_value,
-        shareholder_debt_overhang_relief_gain,
-        bankruptcy_avoidance_social_surplus,
-    };
-    if ![
-        v_pv,
-        pre_exchange_convertible_total_value,
-        exchanged_new_senior_face,
-        tendering_creditor_total_value,
-    ]
-    .iter()
-    .all(|value| value.is_finite() && *value >= f64::MIN_POSITIVE)
-        || ![
-            report.pre_exchange_senior_debt_value,
-            report.pre_exchange_convertible_straight_floor,
-            report.pre_exchange_convertible_warrant_value,
-            report.pre_exchange_convertible_total_value,
-            report.pre_exchange_equity_value,
-            report.exchanged_new_senior_face,
-            report.tendering_uptiered_debt_floor,
-            report.tendering_repriced_warrant_value,
-            report.tendering_creditor_total_value,
-            report.holdout_subordinated_value_with_exit_consent,
-            report.holdout_free_rider_value_without_strip,
-            report.coercive_tender_inducement_wedge,
-            report.unstripped_free_rider_holdout_gain,
-            report.post_exchange_equity_value,
-            report.shareholder_debt_overhang_relief_gain,
-            report.bankruptcy_avoidance_social_surplus,
-        ]
-        .iter()
-        .all(|value| value.is_finite())
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        GertnerScharfsteinDistressedConvertibleExchangeReport {
+            pre_exchange_senior_debt_value,
+            pre_exchange_convertible_straight_floor,
+            pre_exchange_convertible_warrant_value,
+            pre_exchange_convertible_total_value => pos,
+            pre_exchange_equity_value,
+            exchanged_new_senior_face => pos,
+            tendering_uptiered_debt_floor,
+            tendering_repriced_warrant_value,
+            tendering_creditor_total_value => pos,
+            holdout_subordinated_value_with_exit_consent,
+            holdout_free_rider_value_without_strip,
+            coercive_tender_inducement_wedge,
+            unstripped_free_rider_holdout_gain,
+            post_exchange_equity_value,
+            shareholder_debt_overhang_relief_gain,
+            bankruptcy_avoidance_social_surplus,
+        },
+        reject_if: |_| !crate::all_normal_positive(&[v_pv]),
+        err: invalid(),
+    )
 }
 
 /// Forced-conversion notice risk and underwriting fees per called bond.
@@ -2836,7 +2475,7 @@ pub fn evaluate_convertible_call_forcing_underwriting_standby(
             "invalid call-forcing underwriting standby specification or result".into(),
         )
     };
-    let valid = [
+    let valid = crate::all_finite(&[
         spec.spot_price,
         spec.par_value,
         spec.conversion_ratio,
@@ -2848,10 +2487,7 @@ pub fn evaluate_convertible_call_forcing_underwriting_standby(
         spec.risk_free_rate,
         spec.dividend_yield,
         spec.equity_volatility,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && spec.spot_price > 0.0
+    ]) && spec.spot_price > 0.0
         && spec.par_value > 0.0
         && spec.conversion_ratio > 0.0
         && spec.call_redemption_price > 0.0
@@ -2931,45 +2567,24 @@ pub fn evaluate_convertible_call_forcing_underwriting_standby(
     let optimal_ununderwritten_call_premium_pct = (optimal_ununderwritten_call_trigger_parity
         - spec.call_redemption_price)
         / spec.call_redemption_price;
-    let report = NyborgCallForcingUnderwritingConvertibleReport {
-        current_conversion_parity,
-        effective_call_conversion_strike_spot,
-        call_notice_period_years,
-        notice_period_failed_conversion_probability,
-        notice_period_protective_put_value,
-        unhedged_expected_distress_cash_redemption_cost,
-        standby_fixed_commitment_fee_cash,
-        standby_expected_variable_takeup_fee_cash,
-        total_underwriting_standby_cost,
-        net_underwriting_vs_unhedged_call_saving,
-        optimal_ununderwritten_call_trigger_parity,
-        optimal_ununderwritten_call_premium_pct,
-        is_standby_underwriting_economically_optimal,
-    };
-    if [
-        report.current_conversion_parity,
-        report.effective_call_conversion_strike_spot,
-        report.call_notice_period_years,
-        report.notice_period_failed_conversion_probability,
-        report.notice_period_protective_put_value,
-        report.unhedged_expected_distress_cash_redemption_cost,
-        report.standby_fixed_commitment_fee_cash,
-        report.standby_expected_variable_takeup_fee_cash,
-        report.total_underwriting_standby_cost,
-        report.net_underwriting_vs_unhedged_call_saving,
-        report.optimal_ununderwritten_call_trigger_parity,
-        report.optimal_ununderwritten_call_premium_pct,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || current_conversion_parity < f64::MIN_POSITIVE
-        || effective_call_conversion_strike_spot < f64::MIN_POSITIVE
-        || call_notice_period_years < f64::MIN_POSITIVE
-        || optimal_ununderwritten_call_trigger_parity < f64::MIN_POSITIVE
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        NyborgCallForcingUnderwritingConvertibleReport {
+            current_conversion_parity => pos,
+            effective_call_conversion_strike_spot => pos,
+            call_notice_period_years => pos,
+            notice_period_failed_conversion_probability,
+            notice_period_protective_put_value,
+            unhedged_expected_distress_cash_redemption_cost,
+            standby_fixed_commitment_fee_cash,
+            standby_expected_variable_takeup_fee_cash,
+            total_underwriting_standby_cost,
+            net_underwriting_vs_unhedged_call_saving,
+            optimal_ununderwritten_call_trigger_parity => pos,
+            optimal_ununderwritten_call_premium_pct,
+            is_standby_underwriting_economically_optimal => raw,
+        },
+        err: invalid(),
+    )
 }
 
 /// Milestone growth-option and financing assumptions for a sequential convertible.
@@ -3017,7 +2632,7 @@ pub fn evaluate_mayers_sequential_financing_convertible_option(
                 .into(),
         )
     };
-    let finite_fields = [
+    if !crate::all_finite(&[
         spec.initial_assets_in_place_value,
         spec.initial_debt_par_value,
         spec.conversion_dilution_fraction_alpha,
@@ -3030,9 +2645,7 @@ pub fn evaluate_mayers_sequential_financing_convertible_option(
         spec.cash_redemption_distress_cost_rate,
         spec.risk_free_rate,
         spec.asset_volatility,
-    ];
-    if finite_fields.iter().any(|v| !v.is_finite())
-        || spec.initial_assets_in_place_value <= 0.0
+    ]) || spec.initial_assets_in_place_value <= 0.0
         || spec.initial_debt_par_value <= 0.0
         || spec.conversion_dilution_fraction_alpha <= 0.0
         || spec.conversion_dilution_fraction_alpha >= 1.0
@@ -3062,15 +2675,12 @@ pub fn evaluate_mayers_sequential_financing_convertible_option(
         / (spec.growth_project_value_multiplier_m
             * (1.0 + spec.overinvestment_private_benefit_fraction));
     let sigma_1 = spec.asset_volatility * spec.growth_option_milestone_years_t1.sqrt();
-    if [
+    if !crate::all_normal_positive(&[
         first_best_growth_exercise_threshold_v1_star,
         conversion_threshold_at_milestone_v1_conv,
-    ]
-    .iter()
-    .any(|v| !v.is_finite() || *v < f64::MIN_POSITIVE)
-        || [v1_over, sigma_1]
-            .iter()
-            .any(|v| !v.is_finite() || *v <= 0.0)
+    ]) || [v1_over, sigma_1]
+        .iter()
+        .any(|v| !v.is_finite() || *v <= 0.0)
     {
         return Err(invalid());
     }
@@ -3105,15 +2715,12 @@ pub fn evaluate_mayers_sequential_financing_convertible_option(
             * df_1
             * milestone_voluntary_conversion_probability;
     // Reject unrepresentable arithmetic before an economic zero floor can mask it.
-    if [
+    if !crate::all_finite(&[
         raw_growth_option_npv,
         raw_overinvestment_loss,
         raw_put_bs,
         raw_call_bs,
-    ]
-    .iter()
-    .any(|v| !v.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     let first_best_growth_option_npv = raw_growth_option_npv.max(0.0);
@@ -3149,47 +2756,23 @@ pub fn evaluate_mayers_sequential_financing_convertible_option(
     let total_firm_value_under_convertible_financing = spec.initial_assets_in_place_value
         + first_best_growth_option_npv
         - convertible_residual_issuance_and_distress_cost_pv;
-    let report = MayersSequentialFinancingConvertibleReport {
-        first_best_growth_exercise_threshold_v1_star,
-        conversion_threshold_at_milestone_v1_conv,
-        first_best_growth_exercise_probability,
-        milestone_voluntary_conversion_probability,
-        first_best_growth_option_npv,
-        short_term_rollover_expected_flotation_cost_pv,
-        long_term_straight_debt_overinvestment_agency_loss_pv,
-        convertible_residual_issuance_and_distress_cost_pv,
-        convertible_net_financing_advantage_over_rollover,
-        convertible_net_financing_advantage_over_long_debt,
-        sequential_convertible_bond_fair_value,
-        total_firm_value_under_convertible_financing,
-    };
-    if [
-        report.first_best_growth_exercise_threshold_v1_star,
-        report.conversion_threshold_at_milestone_v1_conv,
-        report.first_best_growth_exercise_probability,
-        report.milestone_voluntary_conversion_probability,
-        report.first_best_growth_option_npv,
-        report.short_term_rollover_expected_flotation_cost_pv,
-        report.long_term_straight_debt_overinvestment_agency_loss_pv,
-        report.convertible_residual_issuance_and_distress_cost_pv,
-        report.convertible_net_financing_advantage_over_rollover,
-        report.convertible_net_financing_advantage_over_long_debt,
-        report.sequential_convertible_bond_fair_value,
-        report.total_firm_value_under_convertible_financing,
-    ]
-    .iter()
-    .any(|v| !v.is_finite())
-        || report.first_best_growth_exercise_threshold_v1_star < f64::MIN_POSITIVE
-        || report.conversion_threshold_at_milestone_v1_conv < f64::MIN_POSITIVE
-        || report.first_best_growth_exercise_probability < f64::MIN_POSITIVE
-        || report.milestone_voluntary_conversion_probability < f64::MIN_POSITIVE
-        || report.first_best_growth_option_npv < f64::MIN_POSITIVE
-        || report.sequential_convertible_bond_fair_value < f64::MIN_POSITIVE
-        || report.total_firm_value_under_convertible_financing < f64::MIN_POSITIVE
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        MayersSequentialFinancingConvertibleReport {
+            first_best_growth_exercise_threshold_v1_star => pos,
+            conversion_threshold_at_milestone_v1_conv => pos,
+            first_best_growth_exercise_probability => pos,
+            milestone_voluntary_conversion_probability => pos,
+            first_best_growth_option_npv => pos,
+            short_term_rollover_expected_flotation_cost_pv,
+            long_term_straight_debt_overinvestment_agency_loss_pv,
+            convertible_residual_issuance_and_distress_cost_pv,
+            convertible_net_financing_advantage_over_rollover,
+            convertible_net_financing_advantage_over_long_debt,
+            sequential_convertible_bond_fair_value => pos,
+            total_firm_value_under_convertible_financing => pos,
+        },
+        err: invalid(),
+    )
 }
 
 /// Two-type asymmetric-information convertible signaling proxy with continuous
@@ -3243,7 +2826,7 @@ pub fn evaluate_asymmetric_information_signaling_convertible(
                 .into(),
         )
     };
-    let finite_fields = [
+    if !crate::all_finite(&[
         spec.high_type_true_spot_price,
         spec.low_type_true_spot_price,
         spec.prior_high_type_probability,
@@ -3258,9 +2841,7 @@ pub fn evaluate_asymmetric_information_signaling_convertible(
         spec.dividend_yield,
         spec.high_type_volatility,
         spec.low_type_volatility,
-    ];
-    if finite_fields.iter().any(|v| !v.is_finite())
-        || spec.low_type_true_spot_price <= 0.0
+    ]) || spec.low_type_true_spot_price <= 0.0
         || spec.high_type_true_spot_price <= spec.low_type_true_spot_price
         || spec.prior_high_type_probability <= 0.0
         || spec.prior_high_type_probability >= 1.0
@@ -3307,7 +2888,7 @@ pub fn evaluate_asymmetric_information_signaling_convertible(
             * (spot * (-spec.dividend_yield * t).exp() * norm_cdf(d1)
                 - strike * (-spec.risk_free_rate * t).exp() * norm_cdf(d2));
         // Reject invalid arithmetic before the exercise floor can conceal it.
-        if [d1, d2, option].iter().any(|v| !v.is_finite()) {
+        if !crate::all_finite(&[d1, d2, option]) {
             return Err(invalid());
         }
         Ok((floor, floor + option.max(0.0)))
@@ -3341,46 +2922,23 @@ pub fn evaluate_asymmetric_information_signaling_convertible(
     let is_convertible_less_underpriced_than_common_equity =
         high_type_convertible_adverse_selection_cost
             < high_type_equity_issuance_lemon_discount_cost;
-    let report = ChemmanurSimonyanSignalingConvertibleReport {
-        pooling_market_spot_price,
-        high_type_equity_issuance_lemon_discount_cost,
-        high_type_true_straight_bond_floor,
-        low_type_true_straight_bond_floor,
-        high_type_true_convertible_value,
-        low_type_true_convertible_value,
-        pooling_market_convertible_value,
-        high_type_convertible_adverse_selection_cost,
-        convertible_lemon_cost_reduction_vs_equity,
-        low_type_mimicking_gain_under_convertible,
-        separating_put_guarantee_face_fraction,
-        is_convertible_less_underpriced_than_common_equity,
-    };
-    if [
-        report.pooling_market_spot_price,
-        report.high_type_equity_issuance_lemon_discount_cost,
-        report.high_type_true_straight_bond_floor,
-        report.low_type_true_straight_bond_floor,
-        report.high_type_true_convertible_value,
-        report.low_type_true_convertible_value,
-        report.pooling_market_convertible_value,
-        report.high_type_convertible_adverse_selection_cost,
-        report.convertible_lemon_cost_reduction_vs_equity,
-        report.low_type_mimicking_gain_under_convertible,
-        report.separating_put_guarantee_face_fraction,
-    ]
-    .iter()
-    .any(|v| !v.is_finite())
-        || report.pooling_market_spot_price < f64::MIN_POSITIVE
-        || report.high_type_equity_issuance_lemon_discount_cost < 0.0
-        || report.high_type_true_straight_bond_floor < f64::MIN_POSITIVE
-        || report.low_type_true_straight_bond_floor < f64::MIN_POSITIVE
-        || report.high_type_true_convertible_value < f64::MIN_POSITIVE
-        || report.low_type_true_convertible_value < f64::MIN_POSITIVE
-        || report.pooling_market_convertible_value < f64::MIN_POSITIVE
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        ChemmanurSimonyanSignalingConvertibleReport {
+            pooling_market_spot_price => pos,
+            high_type_equity_issuance_lemon_discount_cost => ge0,
+            high_type_true_straight_bond_floor => pos,
+            low_type_true_straight_bond_floor => pos,
+            high_type_true_convertible_value => pos,
+            low_type_true_convertible_value => pos,
+            pooling_market_convertible_value => pos,
+            high_type_convertible_adverse_selection_cost,
+            convertible_lemon_cost_reduction_vs_equity,
+            low_type_mimicking_gain_under_convertible,
+            separating_put_guarantee_face_fraction,
+            is_convertible_less_underpriced_than_common_equity => raw,
+        },
+        err: invalid(),
+    )
 }
 
 /// Net-share settlement with cash par and an equity upside warrant. Continuous
@@ -3428,7 +2986,7 @@ pub fn evaluate_net_share_settled_instrument_x_convertible(
             "invalid or nonrepresentable net-share settled convertible inputs".into(),
         )
     };
-    if [
+    if !crate::all_finite(&[
         spec.par_value,
         spec.conversion_ratio,
         spec.spot_price,
@@ -3441,10 +2999,7 @@ pub fn evaluate_net_share_settled_instrument_x_convertible(
         spec.base_shares_outstanding,
         spec.annual_net_income,
         spec.corporate_tax_rate,
-    ]
-    .iter()
-    .any(|v| !v.is_finite())
-        || spec.par_value <= 0.0
+    ]) || spec.par_value <= 0.0
         || spec.conversion_ratio <= 0.0
         || spec.spot_price <= 0.0
         || !(0.0..=0.30).contains(&spec.coupon_rate)
@@ -3487,7 +3042,7 @@ pub fn evaluate_net_share_settled_instrument_x_convertible(
         let call = spec.spot_price * (-spec.dividend_yield * t).exp() * norm_cdf(d1)
             - strike * (-spec.risk_free_rate * t).exp() * norm_cdf(d2);
         // Check arithmetic before a nonnegative exercise floor can mask it.
-        if [d1, d2, call].iter().any(|v| !v.is_finite()) {
+        if !crate::all_finite(&[d1, d2, call]) {
             return Err(invalid());
         }
         Ok((call.max(0.0), d1, d2))
@@ -3521,49 +3076,25 @@ pub fn evaluate_net_share_settled_instrument_x_convertible(
         / (spec.base_shares_outstanding + treasury_stock_method_incremental_diluted_shares);
     let diluted_eps_accretion_over_physical_convertible =
         diluted_eps_under_net_share_treasury_method - diluted_eps_under_if_converted_method;
-    let report = LewisVerwijmerenNetShareConvertibleReport {
-        conversion_price_k_conv,
-        risky_straight_debt_floor,
-        physical_share_settled_convertible_value,
-        net_share_upside_warrant_value,
-        net_share_instrument_x_convertible_value,
-        bifurcated_debt_discount_amortization_pv,
-        if_converted_incremental_diluted_shares,
-        treasury_stock_method_incremental_diluted_shares,
-        expected_maturity_net_shares_delivered,
-        diluted_eps_under_if_converted_method,
-        diluted_eps_under_net_share_treasury_method,
-        diluted_eps_accretion_over_physical_convertible,
-    };
-    if [
-        report.conversion_price_k_conv,
-        report.risky_straight_debt_floor,
-        report.physical_share_settled_convertible_value,
-        report.net_share_upside_warrant_value,
-        report.net_share_instrument_x_convertible_value,
-        report.bifurcated_debt_discount_amortization_pv,
-        report.if_converted_incremental_diluted_shares,
-        report.treasury_stock_method_incremental_diluted_shares,
-        report.expected_maturity_net_shares_delivered,
-        report.diluted_eps_under_if_converted_method,
-        report.diluted_eps_under_net_share_treasury_method,
-        report.diluted_eps_accretion_over_physical_convertible,
-    ]
-    .iter()
-    .any(|v| !v.is_finite())
-        || report.conversion_price_k_conv < f64::MIN_POSITIVE
-        || report.risky_straight_debt_floor < f64::MIN_POSITIVE
-        || report.physical_share_settled_convertible_value < f64::MIN_POSITIVE
-        || report.net_share_instrument_x_convertible_value < f64::MIN_POSITIVE
-        || report.if_converted_incremental_diluted_shares < f64::MIN_POSITIVE
-        || report.if_converted_incremental_diluted_shares
-            < report.treasury_stock_method_incremental_diluted_shares
-        || report.diluted_eps_under_if_converted_method < f64::MIN_POSITIVE
-        || report.diluted_eps_under_net_share_treasury_method < f64::MIN_POSITIVE
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        LewisVerwijmerenNetShareConvertibleReport {
+            conversion_price_k_conv => pos,
+            risky_straight_debt_floor => pos,
+            physical_share_settled_convertible_value => pos,
+            net_share_upside_warrant_value,
+            net_share_instrument_x_convertible_value => pos,
+            bifurcated_debt_discount_amortization_pv,
+            if_converted_incremental_diluted_shares => pos,
+            treasury_stock_method_incremental_diluted_shares,
+            expected_maturity_net_shares_delivered,
+            diluted_eps_under_if_converted_method => pos,
+            diluted_eps_under_net_share_treasury_method => pos,
+            diluted_eps_accretion_over_physical_convertible,
+        },
+        reject_if: |r| r.if_converted_incremental_diluted_shares
+            < r.treasury_stock_method_incremental_diluted_shares,
+        err: invalid(),
+    )
 }
 
 /// Continuous-coupon design menu with floor-based European conversion warrants.
@@ -3612,7 +3143,7 @@ pub fn evaluate_lewis_rogalski_seward_convertible_design_menu(
             "invalid or nonrepresentable convertible design menu inputs".into(),
         )
     };
-    if [
+    if !crate::all_finite(&[
         spec.par_value,
         spec.spot_price,
         spec.debt_like_conversion_ratio,
@@ -3623,10 +3154,7 @@ pub fn evaluate_lewis_rogalski_seward_convertible_design_menu(
         spec.dividend_yield,
         spec.baseline_asset_volatility,
         spec.risk_shifted_asset_volatility,
-    ]
-    .iter()
-    .any(|v| !v.is_finite())
-        || spec.par_value <= 0.0
+    ]) || spec.par_value <= 0.0
         || spec.spot_price <= 0.0
         || spec.debt_like_conversion_ratio <= 0.0
         || spec.equity_like_conversion_ratio <= spec.debt_like_conversion_ratio
@@ -3673,10 +3201,7 @@ pub fn evaluate_lewis_rogalski_seward_convertible_design_menu(
             - strike * discount * norm_cdf(d1 - v);
         let warrant = ratio * call.max(0.0);
         let vega = ratio * spec.spot_price * dividend_discount * sqrt_t * norm_pdf(d1);
-        if [d1, call, warrant, vega, floor + warrant]
-            .iter()
-            .any(|v| !v.is_finite())
-        {
+        if !crate::all_finite(&[d1, call, warrant, vega, floor + warrant]) {
             return Err(invalid());
         }
         Ok((floor, warrant, vega))
@@ -3758,49 +3283,24 @@ pub fn evaluate_lewis_rogalski_seward_convertible_design_menu(
         (straight_debt_risk_shifting_wealth_transfer - delta_w_eq).max(0.0);
     let risk_shifting_attenuation_efficiency_ratio =
         (delta_w_eq / straight_debt_risk_shifting_wealth_transfer).clamp(0.0, 1.0);
-    let report = LewisRogalskiSewardConvertibleMenuReport {
-        zero_coupon_risky_principal_pv,
-        risky_coupon_annuity_factor,
-        debt_like_par_equilibrium_coupon_rate,
-        equity_like_par_equilibrium_coupon_rate,
-        coupon_tradeoff_slope_per_unit_conversion_ratio,
-        debt_like_straight_bond_floor,
-        equity_like_straight_bond_floor,
-        debt_like_convertible_vega,
-        equity_like_convertible_vega,
-        straight_debt_risk_shifting_wealth_transfer,
-        debt_like_convertible_risk_shifting_net_incentive,
-        equity_like_convertible_risk_shifting_net_incentive,
-        risk_shifting_attenuation_efficiency_ratio,
-    };
-    if [
-        report.zero_coupon_risky_principal_pv,
-        report.risky_coupon_annuity_factor,
-        report.debt_like_par_equilibrium_coupon_rate,
-        report.equity_like_par_equilibrium_coupon_rate,
-        report.coupon_tradeoff_slope_per_unit_conversion_ratio,
-        report.debt_like_straight_bond_floor,
-        report.equity_like_straight_bond_floor,
-        report.debt_like_convertible_vega,
-        report.equity_like_convertible_vega,
-        report.straight_debt_risk_shifting_wealth_transfer,
-        report.debt_like_convertible_risk_shifting_net_incentive,
-        report.equity_like_convertible_risk_shifting_net_incentive,
-        report.risk_shifting_attenuation_efficiency_ratio,
-    ]
-    .iter()
-    .any(|v| !v.is_finite())
-        || report.zero_coupon_risky_principal_pv < f64::MIN_POSITIVE
-        || report.risky_coupon_annuity_factor < f64::MIN_POSITIVE
-        || report.debt_like_straight_bond_floor < f64::MIN_POSITIVE
-        || report.equity_like_straight_bond_floor < f64::MIN_POSITIVE
-        || report.debt_like_convertible_vega < f64::MIN_POSITIVE
-        || report.equity_like_convertible_vega < f64::MIN_POSITIVE
-        || report.straight_debt_risk_shifting_wealth_transfer < f64::MIN_POSITIVE
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        LewisRogalskiSewardConvertibleMenuReport {
+            zero_coupon_risky_principal_pv => pos,
+            risky_coupon_annuity_factor => pos,
+            debt_like_par_equilibrium_coupon_rate,
+            equity_like_par_equilibrium_coupon_rate,
+            coupon_tradeoff_slope_per_unit_conversion_ratio,
+            debt_like_straight_bond_floor => pos,
+            equity_like_straight_bond_floor => pos,
+            debt_like_convertible_vega => pos,
+            equity_like_convertible_vega => pos,
+            straight_debt_risk_shifting_wealth_transfer => pos,
+            debt_like_convertible_risk_shifting_net_incentive,
+            equity_like_convertible_risk_shifting_net_incentive,
+            risk_shifting_attenuation_efficiency_ratio,
+        },
+        err: invalid(),
+    )
 }
 
 /// Scalar Taylor attribution for a convertible held with a fixed initial delta
@@ -3857,7 +3357,7 @@ pub fn evaluate_convertible_multi_factor_return_attribution(
             "convertible multi-factor return attribution is invalid".into(),
         )
     };
-    if [
+    if !crate::all_finite(&[
         spec.initial_convertible_dirty_price,
         spec.terminal_convertible_dirty_price,
         spec.initial_spot_price,
@@ -3876,10 +3376,7 @@ pub fn evaluate_convertible_multi_factor_return_attribution(
         spec.repo_funding_rate,
         spec.stock_borrow_fee_rate,
         spec.holding_period_years,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || spec.initial_convertible_dirty_price <= 0.0
+    ]) || spec.initial_convertible_dirty_price <= 0.0
         || spec.terminal_convertible_dirty_price <= 0.0
         || spec.initial_spot_price <= 0.0
         || spec.terminal_spot_price <= 0.0
@@ -3938,46 +3435,25 @@ pub fn evaluate_convertible_multi_factor_return_attribution(
         + net_hedged_carry_pnl_component;
     let annualized_delta_hedged_return_on_equity = delta_hedged_convertible_arbitrage_pnl
         / (spec.initial_convertible_dirty_price * spec.holding_period_years);
-    let report = DeSpiegeleerMultiFactorReturnAttributionReport {
-        initial_parity,
-        terminal_parity,
-        parity_change,
-        realized_unhedged_total_pnl,
-        equity_delta_pnl_component,
-        equity_gamma_convexity_pnl_component,
-        interest_rate_duration_pnl_component,
-        credit_spread_pnl_component,
-        implied_volatility_vega_pnl_component,
-        net_hedged_carry_pnl_component,
-        model_explained_unhedged_pnl,
-        unexplained_valuation_alpha_residual,
-        delta_hedged_convertible_arbitrage_pnl,
-        annualized_delta_hedged_return_on_equity,
-    };
-    if [
-        report.initial_parity,
-        report.terminal_parity,
-        report.parity_change,
-        report.realized_unhedged_total_pnl,
-        report.equity_delta_pnl_component,
-        report.equity_gamma_convexity_pnl_component,
-        report.interest_rate_duration_pnl_component,
-        report.credit_spread_pnl_component,
-        report.implied_volatility_vega_pnl_component,
-        report.net_hedged_carry_pnl_component,
-        report.model_explained_unhedged_pnl,
-        report.unexplained_valuation_alpha_residual,
-        report.delta_hedged_convertible_arbitrage_pnl,
-        report.annualized_delta_hedged_return_on_equity,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || report.initial_parity < f64::MIN_POSITIVE
-        || report.terminal_parity < f64::MIN_POSITIVE
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        DeSpiegeleerMultiFactorReturnAttributionReport {
+            initial_parity => pos,
+            terminal_parity => pos,
+            parity_change,
+            realized_unhedged_total_pnl,
+            equity_delta_pnl_component,
+            equity_gamma_convexity_pnl_component,
+            interest_rate_duration_pnl_component,
+            credit_spread_pnl_component,
+            implied_volatility_vega_pnl_component,
+            net_hedged_carry_pnl_component,
+            model_explained_unhedged_pnl,
+            unexplained_valuation_alpha_residual,
+            delta_hedged_convertible_arbitrage_pnl,
+            annualized_delta_hedged_return_on_equity,
+        },
+        err: invalid(),
+    )
 }
 
 /// Two-type backdoor-equity financing diagnostics under supplied information and distress costs.
@@ -4024,7 +3500,7 @@ pub fn evaluate_stein_backdoor_equity_signaling_and_issuance(
             "backdoor-equity signaling issuance inputs or results are invalid".into(),
         )
     };
-    if [
+    if !crate::all_finite(&[
         spec.required_capex_financing_million,
         spec.project_net_present_value_million,
         spec.good_type_assets_in_place_million,
@@ -4038,10 +3514,7 @@ pub fn evaluate_stein_backdoor_equity_signaling_and_issuance(
         spec.conversion_ratio,
         spec.par_value,
         spec.call_redemption_price,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || spec.required_capex_financing_million <= 0.0
+    ]) || spec.required_capex_financing_million <= 0.0
         || spec.project_net_present_value_million < 0.0
         || spec.good_type_assets_in_place_million <= spec.bad_type_assets_in_place_million
         || spec.bad_type_assets_in_place_million <= 0.0
@@ -4107,46 +3580,24 @@ pub fn evaluate_stein_backdoor_equity_signaling_and_issuance(
     let is_separating_convertible_equilibrium_feasible = bad_type_mimicry_deterrence_slack_million
         > 0.0
         && good_type_convertible_net_financing_advantage_million > 0.0;
-    let report = SteinBackdoorEquitySignalingIssuanceReport {
-        pooling_assets_in_place_value_million,
-        good_type_true_total_firm_value_million,
-        pooling_total_firm_value_million,
-        seasoned_equity_ownership_share_demanded,
-        good_type_seasoned_equity_adverse_selection_loss_million,
-        good_type_straight_debt_expected_distress_cost_million,
-        bad_type_straight_debt_expected_distress_cost_million,
-        good_type_convertible_expected_distress_cost_million,
-        bad_type_convertible_expected_distress_cost_million,
-        bad_type_mimicry_deterrence_slack_million,
-        good_type_convertible_net_financing_advantage_million,
-        minimum_stock_price_for_forced_conversion,
-        is_separating_convertible_equilibrium_feasible,
-    };
-    if [
-        report.pooling_assets_in_place_value_million,
-        report.good_type_true_total_firm_value_million,
-        report.pooling_total_firm_value_million,
-        report.seasoned_equity_ownership_share_demanded,
-        report.good_type_seasoned_equity_adverse_selection_loss_million,
-        report.good_type_straight_debt_expected_distress_cost_million,
-        report.bad_type_straight_debt_expected_distress_cost_million,
-        report.good_type_convertible_expected_distress_cost_million,
-        report.bad_type_convertible_expected_distress_cost_million,
-        report.bad_type_mimicry_deterrence_slack_million,
-        report.good_type_convertible_net_financing_advantage_million,
-        report.minimum_stock_price_for_forced_conversion,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || report.pooling_assets_in_place_value_million < f64::MIN_POSITIVE
-        || report.good_type_true_total_firm_value_million < f64::MIN_POSITIVE
-        || report.pooling_total_firm_value_million < f64::MIN_POSITIVE
-        || report.seasoned_equity_ownership_share_demanded < f64::MIN_POSITIVE
-        || report.minimum_stock_price_for_forced_conversion < f64::MIN_POSITIVE
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        SteinBackdoorEquitySignalingIssuanceReport {
+            pooling_assets_in_place_value_million => pos,
+            good_type_true_total_firm_value_million => pos,
+            pooling_total_firm_value_million => pos,
+            seasoned_equity_ownership_share_demanded => pos,
+            good_type_seasoned_equity_adverse_selection_loss_million,
+            good_type_straight_debt_expected_distress_cost_million,
+            bad_type_straight_debt_expected_distress_cost_million,
+            good_type_convertible_expected_distress_cost_million,
+            bad_type_convertible_expected_distress_cost_million,
+            bad_type_mimicry_deterrence_slack_million,
+            good_type_convertible_net_financing_advantage_million,
+            minimum_stock_price_for_forced_conversion => pos,
+            is_separating_convertible_equilibrium_feasible => raw,
+        },
+        err: invalid(),
+    )
 }
 
 /// Real-option financing diagnostics, separate from the legacy milestone-growth model.
@@ -4192,7 +3643,7 @@ pub mod mayers_sequential_financing {
                 "Mayers sequential financing convertible inputs or results are invalid".into(),
             )
         };
-        if [
+        if !crate::all_finite(&[
             spec.initial_project_asset_value_million,
             spec.second_stage_expansion_capex_million,
             spec.second_stage_option_expiry_years,
@@ -4203,10 +3654,7 @@ pub mod mayers_sequential_financing {
             spec.manager_overinvestment_private_benefit_million,
             spec.external_refinancing_issuance_cost_rate,
             spec.free_cash_flow_retention_million,
-        ]
-        .iter()
-        .any(|value| !value.is_finite())
-            || spec.initial_project_asset_value_million <= 0.0
+        ]) || spec.initial_project_asset_value_million <= 0.0
             || spec.second_stage_expansion_capex_million <= 0.0
             || !(0.25..=15.0).contains(&spec.second_stage_option_expiry_years)
             || !(0.05..=1.50).contains(&spec.project_asset_volatility)
@@ -4263,39 +3711,21 @@ pub mod mayers_sequential_financing {
         let is_convertible_optimal_sequential_instrument =
             mayers_convertible_net_synergy_over_debt_roll_million > 0.0
                 && mayers_convertible_net_synergy_over_upfront_equity_million > 0.0;
-        let report = MayersSequentialFinancingConvertibleReport {
-            first_best_expansion_option_pv_million,
-            risk_neutral_expansion_success_probability,
-            risk_neutral_no_expansion_probability,
-            upfront_equity_overinvestment_agency_loss_million,
-            sequential_debt_refinancing_transaction_cost_pv_million,
-            convertible_conversion_threshold_asset_value_million,
-            convertible_residual_agency_mismatch_loss_million,
-            mayers_convertible_net_synergy_over_debt_roll_million,
-            mayers_convertible_net_synergy_over_upfront_equity_million,
-            is_convertible_optimal_sequential_instrument,
-        };
-        if [
-            report.first_best_expansion_option_pv_million,
-            report.risk_neutral_expansion_success_probability,
-            report.risk_neutral_no_expansion_probability,
-            report.upfront_equity_overinvestment_agency_loss_million,
-            report.sequential_debt_refinancing_transaction_cost_pv_million,
-            report.convertible_conversion_threshold_asset_value_million,
-            report.convertible_residual_agency_mismatch_loss_million,
-            report.mayers_convertible_net_synergy_over_debt_roll_million,
-            report.mayers_convertible_net_synergy_over_upfront_equity_million,
-        ]
-        .iter()
-        .any(|value| !value.is_finite())
-            || report.first_best_expansion_option_pv_million < f64::MIN_POSITIVE
-            || report.risk_neutral_expansion_success_probability < f64::MIN_POSITIVE
-            || report.risk_neutral_no_expansion_probability < f64::MIN_POSITIVE
-            || report.convertible_conversion_threshold_asset_value_million < f64::MIN_POSITIVE
-        {
-            return Err(invalid());
-        }
-        Ok(report)
+        crate::checked_instrument_report!(
+            MayersSequentialFinancingConvertibleReport {
+                first_best_expansion_option_pv_million => pos,
+                risk_neutral_expansion_success_probability => pos,
+                risk_neutral_no_expansion_probability => pos,
+                upfront_equity_overinvestment_agency_loss_million,
+                sequential_debt_refinancing_transaction_cost_pv_million,
+                convertible_conversion_threshold_asset_value_million => pos,
+                convertible_residual_agency_mismatch_loss_million,
+                mayers_convertible_net_synergy_over_debt_roll_million,
+                mayers_convertible_net_synergy_over_upfront_equity_million,
+                is_convertible_optimal_sequential_instrument => raw,
+            },
+            err: invalid(),
+        )
     }
 }
 
@@ -4346,7 +3776,7 @@ pub fn evaluate_choi_getmansky_convertible_issuance_arbitrage_impact(
             "invalid convertible issuance arbitrage impact inputs or results".into(),
         )
     };
-    if [
+    if !crate::all_finite(&[
         spec.issue_par_amount_million,
         spec.arbitrage_fund_allotment_share,
         spec.initial_conversion_ratio,
@@ -4357,10 +3787,7 @@ pub fn evaluate_choi_getmansky_convertible_issuance_arbitrage_impact(
         spec.adverse_selection_permanent_impact_bps,
         spec.post_issuance_liquidity_turnover_uplift_ratio,
         spec.offering_underpricing_discount_pct,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || spec.issue_par_amount_million <= 0.0
+    ]) || spec.issue_par_amount_million <= 0.0
         || !(0.05..=0.95).contains(&spec.arbitrage_fund_allotment_share)
         || spec.initial_conversion_ratio <= 0.0
         || spec.pre_announcement_spot_price <= 0.0
@@ -4408,41 +3835,22 @@ pub fn evaluate_choi_getmansky_convertible_issuance_arbitrage_impact(
     let is_liquidity_provision_dominating_price_impact = temporary_hedging_price_pressure_pct
         > permanent_information_price_drop_pct
         && post_hedging_rebound_equilibrium_spot_price > offering_date_depressed_spot_price;
-    let report = ChoiGetmanskyConvertibleArbitrageIssuanceImpactReport {
-        total_underlying_conversion_shares_million,
-        arbitrage_initial_short_hedge_shares_million,
-        daily_short_hedging_adv_fraction,
-        temporary_hedging_price_pressure_pct,
-        permanent_information_price_drop_pct,
-        announcement_total_cumulative_abnormal_return_pct,
-        offering_date_depressed_spot_price,
-        post_hedging_rebound_equilibrium_spot_price,
-        arbitrageur_underpricing_plus_rebound_capture_million,
-        net_issuer_effective_all_in_issuance_cost_pct,
-        is_liquidity_provision_dominating_price_impact,
-    };
-    if [
-        report.total_underlying_conversion_shares_million,
-        report.arbitrage_initial_short_hedge_shares_million,
-        report.daily_short_hedging_adv_fraction,
-        report.temporary_hedging_price_pressure_pct,
-        report.permanent_information_price_drop_pct,
-        report.announcement_total_cumulative_abnormal_return_pct,
-        report.offering_date_depressed_spot_price,
-        report.post_hedging_rebound_equilibrium_spot_price,
-        report.arbitrageur_underpricing_plus_rebound_capture_million,
-        report.net_issuer_effective_all_in_issuance_cost_pct,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || report.total_underlying_conversion_shares_million < f64::MIN_POSITIVE
-        || report.arbitrage_initial_short_hedge_shares_million < f64::MIN_POSITIVE
-        || report.offering_date_depressed_spot_price < f64::MIN_POSITIVE
-        || report.post_hedging_rebound_equilibrium_spot_price < f64::MIN_POSITIVE
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        ChoiGetmanskyConvertibleArbitrageIssuanceImpactReport {
+            total_underlying_conversion_shares_million => pos,
+            arbitrage_initial_short_hedge_shares_million => pos,
+            daily_short_hedging_adv_fraction,
+            temporary_hedging_price_pressure_pct,
+            permanent_information_price_drop_pct,
+            announcement_total_cumulative_abnormal_return_pct,
+            offering_date_depressed_spot_price => pos,
+            post_hedging_rebound_equilibrium_spot_price => pos,
+            arbitrageur_underpricing_plus_rebound_capture_million,
+            net_issuer_effective_all_in_issuance_cost_pct,
+            is_liquidity_provision_dominating_price_impact => raw,
+        },
+        err: invalid(),
+    )
 }
 
 /// Supplied equity-credit baskets and financing costs, not an agency rating rule.
@@ -4485,7 +3893,7 @@ pub fn evaluate_rating_agency_equity_credit_and_hybrid_wacc(
             "invalid rating-agency equity-credit and hybrid capital-cost inputs or results".into(),
         )
     };
-    if [
+    if !crate::all_finite(&[
         spec.pre_issue_debt_million,
         spec.pre_issue_book_equity_million,
         spec.pre_issue_ebitda_million,
@@ -4497,10 +3905,7 @@ pub fn evaluate_rating_agency_equity_credit_and_hybrid_wacc(
         spec.straight_debt_pre_tax_yield,
         spec.cost_of_common_equity,
         spec.max_rating_grade_adjusted_leverage_multiple,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || spec.pre_issue_debt_million < 0.0
+    ]) || spec.pre_issue_debt_million < 0.0
         || spec.pre_issue_book_equity_million <= 0.0
         || spec.pre_issue_ebitda_million <= 0.0
         || spec.hybrid_issue_notional_million <= 0.0
@@ -4555,36 +3960,21 @@ pub fn evaluate_rating_agency_equity_credit_and_hybrid_wacc(
         * (spec.cost_of_common_equity - after_tax_hybrid_cash_financing_cost_rate);
     let preserves_investment_grade_leverage_ceiling = hybrid_adjusted_post_issue_leverage_multiple
         <= spec.max_rating_grade_adjusted_leverage_multiple;
-    let report = DeSpiegeleerRatingAgencyEquityCreditConvertibleReport {
-        assigned_equity_credit_weight,
-        rating_agency_effective_debt_add_million,
-        rating_agency_effective_equity_add_million,
-        straight_debt_post_issue_leverage_multiple,
-        hybrid_adjusted_post_issue_leverage_multiple,
-        leverage_headroom_vs_downgrade_trigger,
-        after_tax_hybrid_cash_financing_cost_rate,
-        blended_economic_capital_cost_rate,
-        annual_wacc_savings_vs_common_equity_million,
-        preserves_investment_grade_leverage_ceiling,
-    };
-    if [
-        report.assigned_equity_credit_weight,
-        report.rating_agency_effective_debt_add_million,
-        report.rating_agency_effective_equity_add_million,
-        report.straight_debt_post_issue_leverage_multiple,
-        report.hybrid_adjusted_post_issue_leverage_multiple,
-        report.leverage_headroom_vs_downgrade_trigger,
-        report.after_tax_hybrid_cash_financing_cost_rate,
-        report.blended_economic_capital_cost_rate,
-        report.annual_wacc_savings_vs_common_equity_million,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || report.straight_debt_post_issue_leverage_multiple < f64::MIN_POSITIVE
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        DeSpiegeleerRatingAgencyEquityCreditConvertibleReport {
+            assigned_equity_credit_weight,
+            rating_agency_effective_debt_add_million,
+            rating_agency_effective_equity_add_million,
+            straight_debt_post_issue_leverage_multiple => pos,
+            hybrid_adjusted_post_issue_leverage_multiple,
+            leverage_headroom_vs_downgrade_trigger,
+            after_tax_hybrid_cash_financing_cost_rate,
+            blended_economic_capital_cost_rate,
+            annual_wacc_savings_vs_common_equity_million,
+            preserves_investment_grade_leverage_ceiling => raw,
+        },
+        err: invalid(),
+    )
 }
 
 /// Dividend-ratchet and call-delay diagnostics with risky-floor-plus-call values.
@@ -4631,7 +4021,7 @@ pub fn evaluate_grundy_verwijmeren_dividend_protected_call_delay(
             "invalid Grundy-Verwijmeren dividend-protected call-delay inputs or result".into(),
         )
     };
-    if [
+    if !crate::all_finite(&[
         spec.par_value,
         spec.initial_conversion_ratio,
         spec.spot_price,
@@ -4644,10 +4034,7 @@ pub fn evaluate_grundy_verwijmeren_dividend_protected_call_delay(
         spec.credit_spread,
         spec.equity_volatility,
         spec.corporate_tax_rate,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || spec.par_value <= 0.0
+    ]) || spec.par_value <= 0.0
         || spec.initial_conversion_ratio <= 0.0
         || spec.spot_price <= 0.0
         || !(0.0..=0.25).contains(&spec.coupon_rate)
@@ -4722,43 +4109,21 @@ pub fn evaluate_grundy_verwijmeren_dividend_protected_call_delay(
     let dividend_protection_holder_value_uplift =
         (dividend_protected_convertible_fair_value - unprotected_convertible_fair_value).max(0.0);
     let eliminates_dividend_induced_call_delay = issuer_optimal_call_delay_cushion_pct == 0.0;
-    let report = GrundyVerwijmerenDividendProtectedCallDelayReport {
-        unprotected_excess_dividend_yield,
-        dividend_ratchet_adjusted_conversion_ratio,
-        effective_conversion_parity,
-        unprotected_voluntary_conversion_threshold_parity,
-        annual_after_tax_coupon_minus_unprotected_dividend,
-        issuer_optimal_call_delay_cushion_pct,
-        effective_issuer_call_trigger_parity,
-        straight_bond_floor,
-        unprotected_convertible_fair_value,
-        dividend_protected_convertible_fair_value,
-        dividend_protection_holder_value_uplift,
-        eliminates_dividend_induced_call_delay,
-    };
-    if [
-        report.unprotected_excess_dividend_yield,
-        report.dividend_ratchet_adjusted_conversion_ratio,
-        report.effective_conversion_parity,
-        report.unprotected_voluntary_conversion_threshold_parity,
-        report.annual_after_tax_coupon_minus_unprotected_dividend,
-        report.issuer_optimal_call_delay_cushion_pct,
-        report.effective_issuer_call_trigger_parity,
-        report.straight_bond_floor,
-        report.unprotected_convertible_fair_value,
-        report.dividend_protected_convertible_fair_value,
-        report.dividend_protection_holder_value_uplift,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || report.dividend_ratchet_adjusted_conversion_ratio < f64::MIN_POSITIVE
-        || report.effective_conversion_parity < f64::MIN_POSITIVE
-        || report.effective_issuer_call_trigger_parity < f64::MIN_POSITIVE
-        || report.straight_bond_floor < f64::MIN_POSITIVE
-        || report.unprotected_convertible_fair_value < f64::MIN_POSITIVE
-        || report.dividend_protected_convertible_fair_value < f64::MIN_POSITIVE
-    {
-        return Err(invalid());
-    }
-    Ok(report)
+    crate::checked_instrument_report!(
+        GrundyVerwijmerenDividendProtectedCallDelayReport {
+            unprotected_excess_dividend_yield,
+            dividend_ratchet_adjusted_conversion_ratio => pos,
+            effective_conversion_parity => pos,
+            unprotected_voluntary_conversion_threshold_parity,
+            annual_after_tax_coupon_minus_unprotected_dividend,
+            issuer_optimal_call_delay_cushion_pct,
+            effective_issuer_call_trigger_parity => pos,
+            straight_bond_floor => pos,
+            unprotected_convertible_fair_value => pos,
+            dividend_protected_convertible_fair_value => pos,
+            dividend_protection_holder_value_uplift,
+            eliminates_dividend_induced_call_delay => raw,
+        },
+        err: invalid(),
+    )
 }

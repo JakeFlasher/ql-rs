@@ -417,11 +417,6 @@ pub struct CallableBondOasReport<T: Real> {
     pub effective_convexity: T,
 }
 
-fn smooth_pos<T: Real>(x: T, eps: f64) -> T {
-    let e = eps.max(1e-8);
-    (x + (x * x + T::from_f64(e * e)).sqrt()) * 0.5
-}
-
 pub fn price_callable_tree_generic<T: Real>(s: &CallableBondOasSpec<T>, oas: T) -> (T, T) {
     if s.payment_times.is_empty() {
         return (T::zero(), T::zero());
@@ -523,10 +518,11 @@ fn callable_tree_with_spread_derivatives<T: Real>(
                 for (strike, sign) in [(s.call_price, -1.0), (s.put_price, 1.0)] {
                     if let Some(k) = strike {
                         let x = (k - cont_call) * sign;
-                        let norm = (x * x + T::from_f64(eps * eps)).sqrt();
+                        let eps2 = T::from_f64(eps * eps);
+                        let norm = (x * x + eps2).sqrt();
                         let slope = (T::one() + x / norm) * 0.5;
                         let curvature = T::from_f64(0.5 * eps * eps) / (norm * norm * norm);
-                        cont_call += smooth_pos(x, eps) * sign;
+                        cont_call += crate::smooth_pos(x, eps2) * sign;
                         d2 = (T::one() - slope) * d2 + curvature * d1 * d1 * sign;
                         d1 *= T::one() - slope;
                     }
@@ -1841,8 +1837,6 @@ pub fn evaluate_black_derman_toy_lognormal_short_rate_callable_bond<T: Real>(
     let eps = spec.par_value * T::from_f64(0.025);
     let eps2 = eps * eps;
 
-    let smooth_pos = |x: T| -> T { T::from_f64(0.5) * (x + (x * x + eps2).sqrt()) };
-
     let eval_tree = |rate_shift: T| -> (T, T) {
         let mut straight = [spec.par_value; STEPS + 1];
         let mut callable = [spec.par_value; STEPS + 1];
@@ -1861,7 +1855,7 @@ pub fn evaluate_black_derman_toy_lognormal_short_rate_callable_bond<T: Real>(
 
                 let c_cont =
                     df_nj * (T::from_f64(0.5) * (callable[j + 1] + callable[j]) + step_coupon);
-                callable[j] = c_cont - smooth_pos(c_cont - spec.call_price_k);
+                callable[j] = c_cont - crate::smooth_pos(c_cont - spec.call_price_k, eps2);
             }
         }
         (straight[0], callable[0])

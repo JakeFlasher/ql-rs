@@ -2,13 +2,12 @@
 //! order-5 magic-strike variance/gamma/power swap fixed points (`arXiv:2609.33913`),
 //! and arbitrage-free shifted ZABR exact ODE + implicit Dupire M-matrix PDE.
 
-use crate::bachelier::bachelier_price;
-use crate::black::{VolError, black76_undiscounted};
+use crate::bachelier::lift_bachelier_otm_vol;
+use crate::black::{VolError, lift_black_otm_vol};
 use crate::sabr::normal_sabr_z_over_chi;
-use implied_vol::{DefaultSpecialFn, ImpliedBlackVolatility, ImpliedNormalVolatility};
 use ql_ad::{Real, try_ift_lift_1d};
 use ql_math::ou_moments::decay_ratio;
-use ql_math::{brent_solve, solve_tridiagonal};
+use ql_math::solve_tridiagonal;
 use std::collections::BTreeMap;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 use std::sync::LazyLock;
@@ -2411,176 +2410,6 @@ pub fn zabr_effective_local_vol<T: Real>(
     Ok(loc_vols)
 }
 
-fn primal_implied_normal_vol(
-    forward: f64,
-    strike: f64,
-    expiry: f64,
-    otm_price: f64,
-    is_call: bool,
-) -> Result<f64, VolError> {
-    if otm_price <= 0.0 {
-        return Err(VolError::SolverFailed);
-    }
-    let mut sigma = if let Some(v) = ImpliedNormalVolatility::builder()
-        .forward(forward)
-        .strike(strike)
-        .expiry(expiry)
-        .option_price(otm_price)
-        .is_call(is_call)
-        .build()
-        .and_then(|x| x.calculate::<DefaultSpecialFn>())
-        && v.is_finite()
-        && v > 0.0
-    {
-        v
-    } else {
-        let lo = 1e-12_f64;
-        let mut hi = ((otm_price + (forward - strike).abs()) * 4.0 / expiry.sqrt()).max(1e-2);
-        for _ in 0..32 {
-            if bachelier_price(forward, strike, hi, expiry, 1.0, is_call) > otm_price {
-                break;
-            }
-            hi *= 2.0;
-        }
-        brent_solve(
-            |v| bachelier_price(forward, strike, v, expiry, 1.0, is_call) - otm_price,
-            lo,
-            hi,
-            1e-15,
-            120,
-        )
-        .map_err(|_| VolError::SolverFailed)?
-    };
-    // Polish `sigma` to machine precision (~1e-16) so Dual2 IFT evaluates `vega`/`volga` at exact root.
-    let sq = expiry.sqrt();
-    for _ in 0..3 {
-        let err = bachelier_price(forward, strike, sigma, expiry, 1.0, is_call) - otm_price;
-        let d = (forward - strike) / (sigma * sq);
-        let vega = sq * d.norm_pdf();
-        if vega <= 1e-24 {
-            break;
-        }
-        let next = sigma - err / vega;
-        if next > 0.0 && next.is_finite() {
-            sigma = next;
-        }
-    }
-    Ok(sigma)
-}
-
-fn lift_bachelier_otm_vol<T: Real>(
-    forward: T,
-    strike: T,
-    expiry: T,
-    otm_price: T,
-    is_call: bool,
-) -> Result<T, VolError> {
-    let sigma = primal_implied_normal_vol(
-        forward.val(),
-        strike.val(),
-        expiry.val(),
-        otm_price.val(),
-        is_call,
-    )?;
-    let ss = T::from_f64(sigma);
-    let sq = expiry.sqrt();
-    let d = (forward - strike) / (ss * sq);
-    let vega = sq * d.norm_pdf();
-    let volga = (vega * d * d / ss).val();
-    try_ift_lift_1d(
-        sigma,
-        |v| bachelier_price(forward, strike, v, expiry, T::one(), is_call) - otm_price,
-        vega,
-        volga,
-    )
-    .map_err(|_| VolError::SolverFailed)
-}
-
-fn primal_implied_black_vol(
-    forward: f64,
-    strike: f64,
-    expiry: f64,
-    otm_price: f64,
-    is_call: bool,
-) -> Result<f64, VolError> {
-    if otm_price <= 0.0 {
-        return Err(VolError::SolverFailed);
-    }
-    let mut sigma = if let Some(v) = ImpliedBlackVolatility::builder()
-        .forward(forward)
-        .strike(strike)
-        .expiry(expiry)
-        .option_price(otm_price)
-        .is_call(is_call)
-        .build()
-        .and_then(|x| x.calculate::<DefaultSpecialFn>())
-        && v.is_finite()
-        && v > 0.0
-    {
-        v
-    } else {
-        let lo = 1e-12_f64;
-        let mut hi = 4.0 / expiry.sqrt().max(1e-2);
-        for _ in 0..32 {
-            if black76_undiscounted(forward, strike, hi, expiry, is_call) > otm_price {
-                break;
-            }
-            hi *= 2.0;
-        }
-        brent_solve(
-            |v| black76_undiscounted(forward, strike, v, expiry, is_call) - otm_price,
-            lo,
-            hi,
-            1e-15,
-            120,
-        )
-        .map_err(|_| VolError::SolverFailed)?
-    };
-    let sq = expiry.sqrt();
-    let log_fk = (forward / strike).ln();
-    for _ in 0..3 {
-        let err = black76_undiscounted(forward, strike, sigma, expiry, is_call) - otm_price;
-        let d1 = (log_fk + 0.5 * sigma * sigma * expiry) / (sigma * sq);
-        let vega = forward * d1.norm_pdf() * sq;
-        if vega <= 1e-24 {
-            break;
-        }
-        let next = sigma - err / vega;
-        if next > 0.0 && next.is_finite() {
-            sigma = next;
-        }
-    }
-    Ok(sigma)
-}
-
-fn lift_shifted_black_otm_vol<T: Real>(
-    f_shift: T,
-    k_shift: T,
-    expiry: T,
-    otm_price: T,
-    is_call: bool,
-) -> Result<T, VolError> {
-    let sigma = primal_implied_black_vol(
-        f_shift.val(),
-        k_shift.val(),
-        expiry.val(),
-        otm_price.val(),
-        is_call,
-    )?;
-    let ss = T::from_f64(sigma);
-    let sq = expiry.sqrt();
-    let d1 = ((f_shift / k_shift).ln() + T::from_f64(0.5) * ss * ss * expiry) / (ss * sq);
-    let vega = f_shift * d1.norm_pdf() * sq;
-    let volga = (vega * d1 * (d1 - ss * sq) / ss).val();
-    try_ift_lift_1d(
-        sigma,
-        |v| black76_undiscounted(f_shift, k_shift, v, expiry, is_call) - otm_price,
-        vega,
-        volga,
-    )
-    .map_err(|_| VolError::SolverFailed)
-}
-
 /// Solves the arbitrage-free ZABR smile via exact ZABR ODE local volatility and the implicit
 /// 1-step Dupire M-matrix tridiagonal system `(I - T * L) V = T * L * (F - K)_+`
 /// (`C_i = (F - K_i)_+ + V_i`, `V_0 = V_{G-1} = 0`), lifting implied Bachelier normal and
@@ -2789,10 +2618,10 @@ pub fn solve_zabr_dupire_smile_steps<T: Real>(
         };
         let k_shift = k + params.shift;
         normal_vols.push(lift_bachelier_otm_vol(
-            forward, k, expiry, otm_price, is_call,
+            forward, k, expiry, otm_price, is_call, 3,
         )?);
-        shifted_black_vols.push(lift_shifted_black_otm_vol(
-            f_shift, k_shift, expiry, otm_price, is_call,
+        shifted_black_vols.push(lift_black_otm_vol(
+            f_shift, k_shift, expiry, otm_price, is_call, 3,
         )?);
     }
 

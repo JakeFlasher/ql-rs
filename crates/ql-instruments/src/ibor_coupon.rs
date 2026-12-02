@@ -392,28 +392,19 @@ impl IborCoupon {
         timing: Option<IborTiming<T>>,
     ) -> Result<T, IborCouponError> {
         self.validate(market, notional, gearing, spread)?;
-        if date <= self.start || date > self.payment {
+        let Some(fraction) = crate::dated_swap_helper::ex_coupon_accrual_fraction(
+            date,
+            self.start,
+            self.end,
+            self.payment,
+            self.ex_coupon,
+            &self.coupon_dc,
+            self.reference,
+        )
+        .map_err(|()| IborCouponError::InvalidPeriod)?
+        else {
             return Ok(T::zero());
-        }
-        let yf = |a, b| {
-            self.coupon_dc
-                .year_fraction(a, b, Some(self.reference.0), Some(self.reference.1))
         };
-        let fraction = if self.ex_coupon.is_some_and(|ex| ex <= date) {
-            if date >= self.end {
-                0.
-            } else {
-                -yf(date, self.end)
-            }
-        } else {
-            yf(self.start, date.min(self.end))
-        };
-        if !fraction.is_finite() {
-            return Err(IborCouponError::InvalidPeriod);
-        }
-        if fraction == 0. {
-            return Ok(T::zero());
-        }
         let (_, adjusted) = self.fixings(market, || timing)?;
         let amount = gearing.mul_add(adjusted, spread) * fraction * notional;
         if !amount.all_lanes_finite() {

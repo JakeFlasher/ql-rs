@@ -1,29 +1,8 @@
+mod common;
+use common::{assert_dual2_matches_fd4, fd4_second_mixed};
 use ql_ad::{Dual2, Real};
 use ql_math::PhiloxRng;
 use ql_vol::*;
-
-// 6th-order 7-point central finite-difference helpers so oracle truncation + roundoff < 5e-11.
-fn fd4_first<F: Fn(f64) -> f64>(f: F, x: f64, h: f64) -> f64 {
-    ((f(x + 3.0 * h) - f(x - 3.0 * h)) - 9.0 * (f(x + 2.0 * h) - f(x - 2.0 * h))
-        + 45.0 * (f(x + h) - f(x - h)))
-        / (60.0 * h)
-}
-
-fn fd4_second_diag<F: Fn(f64) -> f64>(f: F, x: f64, h: f64) -> f64 {
-    (-9.0 * (f(x + 4.0 * h) + f(x - 4.0 * h)) + 128.0 * (f(x + 3.0 * h) + f(x - 3.0 * h))
-        - 1008.0 * (f(x + 2.0 * h) + f(x - 2.0 * h))
-        + 8064.0 * (f(x + h) + f(x - h))
-        - 14350.0 * f(x))
-        / (5040.0 * h * h)
-}
-
-fn fd4_second_mixed<F: Fn(f64, f64) -> f64>(f: F, x: f64, y: f64, hx: f64, hy: f64) -> f64 {
-    let dy = |xv: f64| {
-        (-f(xv, y + 2.0 * hy) + 8.0 * f(xv, y + hy) - 8.0 * f(xv, y - hy) + f(xv, y - 2.0 * hy))
-            / (12.0 * hy)
-    };
-    (-dy(x + 2.0 * hx) + 8.0 * dy(x + hx) - 8.0 * dy(x - hx) + dy(x - 2.0 * hx)) / (12.0 * hx)
-}
 
 // ============================================================================
 // 1. Bourgey-Gatheral Order-6 Forest Smile Expansion Tests
@@ -241,71 +220,22 @@ fn forest_dual2_ad_matches_central_fd_to_1e9() {
     let jet_b2f = eval_b2f_ad(vars_b2f);
     assert!((jet_b2f.val - eval_b2f_f64(p0)).abs() < 1e-14);
 
-    for i in 0..5 {
-        let h1 = 1e-4 * p0[i].abs().max(0.2);
-        let h2 = if i == 0 {
-            7e-4
-        } else {
-            1.2e-3 * p0[i].abs().max(0.8)
-        };
-        let d1_fd = fd4_first(
-            |x| {
-                let mut q = p0;
-                q[i] = x;
-                eval_b2f_f64(q)
+    let steps_b2f: [(f64, f64, f64); 5] = std::array::from_fn(|i| {
+        (
+            1e-4 * p0[i].abs().max(0.2),
+            if i == 0 {
+                7e-4
+            } else {
+                1.2e-3 * p0[i].abs().max(0.8)
             },
-            p0[i],
-            h1,
-        );
-        let d2_fd = fd4_second_diag(
-            |x| {
-                let mut q = p0;
-                q[i] = x;
-                eval_b2f_f64(q)
-            },
-            p0[i],
-            h2,
-        );
-        assert!(
-            (jet_b2f.d1[i] - d1_fd).abs() < 1e-9,
-            "2F-Bergomi d1[{i}] mismatch: AD={} vs FD={d1_fd}",
-            jet_b2f.d1[i]
-        );
-        assert!(
-            (jet_b2f.d2[i][i] - d2_fd).abs() < 1e-9,
-            "2F-Bergomi d2[{i}][{i}] mismatch: AD={} vs FD={d2_fd}",
-            jet_b2f.d2[i][i]
-        );
-        for j in (i + 1)..5 {
-            let hm_i = if i == 0 {
+            if i == 0 {
                 3.5e-4
             } else {
                 1.0e-3 * p0[i].abs().max(0.6)
-            };
-            let hm_j = if j == 0 {
-                3.5e-4
-            } else {
-                1.0e-3 * p0[j].abs().max(0.6)
-            };
-            let d2_mix = fd4_second_mixed(
-                |xi, xj| {
-                    let mut q = p0;
-                    q[i] = xi;
-                    q[j] = xj;
-                    eval_b2f_f64(q)
-                },
-                p0[i],
-                p0[j],
-                hm_i,
-                hm_j,
-            );
-            assert!(
-                (jet_b2f.d2[i][j] - d2_mix).abs() < 1e-9,
-                "2F-Bergomi d2[{i}][{j}] mismatch: AD={} vs FD={d2_mix}",
-                jet_b2f.d2[i][j]
-            );
-        }
-    }
+            },
+        )
+    });
+    assert_dual2_matches_fd4(jet_b2f, p0, &steps_b2f, 1e-9, "2F-Bergomi", eval_b2f_f64);
 
     // Part B: Rough-Bergomi order-4 Dual2<4> wrt (xi0, eta, rho, hurst)
     let r0 = [0.04_f64, 0.60, -0.60, 0.22];
@@ -338,42 +268,18 @@ fn forest_dual2_ad_matches_central_fd_to_1e9() {
 
     let vars_rb = std::array::from_fn(|i| Dual2::<4>::variable(r0[i], i));
     let jet_rb = eval_rb_ad(vars_rb);
-    for i in 0..4 {
-        let h1 = 1e-4 * r0[i].abs().max(0.2);
-        let h2 = match i {
-            0 => 6e-4,
-            3 => 4e-4,
-            _ => 1.0e-3,
-        };
-        let d1_fd = fd4_first(
-            |x| {
-                let mut q = r0;
-                q[i] = x;
-                eval_rb_f64(q)
+    let steps_rb: [(f64, f64, f64); 4] = std::array::from_fn(|i| {
+        (
+            1e-4 * r0[i].abs().max(0.2),
+            match i {
+                0 => 6e-4,
+                3 => 4e-4,
+                _ => 1.0e-3,
             },
-            r0[i],
-            h1,
-        );
-        let d2_fd = fd4_second_diag(
-            |x| {
-                let mut q = r0;
-                q[i] = x;
-                eval_rb_f64(q)
-            },
-            r0[i],
-            h2,
-        );
-        assert!(
-            (jet_rb.d1[i] - d1_fd).abs() < 1e-9,
-            "RoughBergomi d1[{i}] mismatch: AD={} vs FD={d1_fd}",
-            jet_rb.d1[i]
-        );
-        assert!(
-            (jet_rb.d2[i][i] - d2_fd).abs() < 1e-9,
-            "RoughBergomi d2[{i}][{i}] mismatch: AD={} vs FD={d2_fd}",
-            jet_rb.d2[i][i]
-        );
-    }
+            0.0,
+        )
+    });
+    assert_dual2_matches_fd4(jet_rb, r0, &steps_rb, 1e-9, "RoughBergomi", eval_rb_f64);
 }
 
 // ============================================================================
@@ -494,59 +400,23 @@ fn magic_strike_dual2_ift_lift_matches_central_fd_to_1e9() {
         assert!((jet.val - eval_primal(base)).abs() < 1e-13);
 
         let active_dims = if mode == 2 { 5 } else { 4 };
-        for i in 0..active_dims {
-            let h1 = 1e-4 * base[i].abs().max(0.2);
-            let h2 = if i == 0 { 5e-4 } else { 8e-4 };
-            let d1_fd = fd4_first(
-                |x| {
-                    let mut q = base;
-                    q[i] = x;
-                    eval_primal(q)
-                },
-                base[i],
-                h1,
-            );
-            let d2_fd = fd4_second_diag(
-                |x| {
-                    let mut q = base;
-                    q[i] = x;
-                    eval_primal(q)
-                },
-                base[i],
-                h2,
-            );
-            assert!(
-                (jet.d1[i] - d1_fd).abs() < 1e-9,
-                "mode {mode} d1[{i}] mismatch: AD={} vs FD={d1_fd}",
-                jet.d1[i]
-            );
-            assert!(
-                (jet.d2[i][i] - d2_fd).abs() < 1e-9,
-                "mode {mode} d2[{i}][{i}] mismatch: AD={} vs FD={d2_fd}",
-                jet.d2[i][i]
-            );
-            for j in (i + 1)..active_dims {
-                let hm_i = if i == 0 { 1.5e-4 } else { 3e-4 };
-                let hm_j = if j == 0 { 1.5e-4 } else { 3e-4 };
-                let d2_mix = fd4_second_mixed(
-                    |xi, xj| {
-                        let mut q = base;
-                        q[i] = xi;
-                        q[j] = xj;
-                        eval_primal(q)
-                    },
-                    base[i],
-                    base[j],
-                    hm_i,
-                    hm_j,
-                );
-                assert!(
-                    (jet.d2[i][j] - d2_mix).abs() < 1e-9,
-                    "mode {mode} d2[{i}][{j}] mismatch: AD={} vs FD={d2_mix}",
-                    jet.d2[i][j]
-                );
-            }
-        }
+        let steps: Vec<(f64, f64, f64)> = (0..active_dims)
+            .map(|i| {
+                (
+                    1e-4 * base[i].abs().max(0.2),
+                    if i == 0 { 5e-4 } else { 8e-4 },
+                    if i == 0 { 1.5e-4 } else { 3e-4 },
+                )
+            })
+            .collect();
+        assert_dual2_matches_fd4(
+            jet,
+            base,
+            &steps,
+            1e-9,
+            &format!("mode {mode}"),
+            eval_primal,
+        );
     }
 }
 
@@ -778,72 +648,36 @@ fn zabr_dupire_dual2_greeks_match_central_fd_to_1e8() {
         } else {
             6
         };
-        for i in 0..n_dims {
-            let h1 = if i == 0 {
-                4e-4
-            } else {
-                1e-4 * q0[i].abs().max(0.2)
-            };
-            let h2 = if i == 0 { 2.8e-3 } else { 8e-4 };
-            for s_idx in 0..2 {
-                let nvol_d1 = fd4_first(
-                    |x| {
-                        let mut q = q0;
-                        q[i] = x;
-                        eval_primal(q).0[s_idx]
+        let steps: Vec<(f64, f64, f64)> = (0..n_dims)
+            .map(|i| {
+                (
+                    if i == 0 {
+                        4e-4
+                    } else {
+                        1e-4 * q0[i].abs().max(0.2)
                     },
-                    q0[i],
-                    h1,
-                );
-                let nvol_d2 = fd4_second_diag(
-                    |x| {
-                        let mut q = q0;
-                        q[i] = x;
-                        eval_primal(q).0[s_idx]
-                    },
-                    q0[i],
-                    h2,
-                );
-                let bvol_d1 = fd4_first(
-                    |x| {
-                        let mut q = q0;
-                        q[i] = x;
-                        eval_primal(q).1[s_idx]
-                    },
-                    q0[i],
-                    h1,
-                );
-                let bvol_d2 = fd4_second_diag(
-                    |x| {
-                        let mut q = q0;
-                        q[i] = x;
-                        eval_primal(q).1[s_idx]
-                    },
-                    q0[i],
-                    h2,
-                );
-
-                assert!(
-                    (res_ad.normal_vols[s_idx].d1[i] - nvol_d1).abs() < 1e-8,
-                    "ZABR gamma={gamma_val} strike={s_idx} normal_vol d1[{i}] mismatch: AD={} vs FD={nvol_d1}",
-                    res_ad.normal_vols[s_idx].d1[i]
-                );
-                assert!(
-                    (res_ad.normal_vols[s_idx].d2[i][i] - nvol_d2).abs() < 1e-8,
-                    "ZABR gamma={gamma_val} strike={s_idx} normal_vol d2[{i}][{i}] mismatch: AD={} vs FD={nvol_d2}",
-                    res_ad.normal_vols[s_idx].d2[i][i]
-                );
-                assert!(
-                    (res_ad.shifted_black_vols[s_idx].d1[i] - bvol_d1).abs() < 1e-8,
-                    "ZABR gamma={gamma_val} strike={s_idx} black_vol d1[{i}] mismatch: AD={} vs FD={bvol_d1}",
-                    res_ad.shifted_black_vols[s_idx].d1[i]
-                );
-                assert!(
-                    (res_ad.shifted_black_vols[s_idx].d2[i][i] - bvol_d2).abs() < 1e-8,
-                    "ZABR gamma={gamma_val} strike={s_idx} black_vol d2[{i}][{i}] mismatch: AD={} vs FD={bvol_d2}",
-                    res_ad.shifted_black_vols[s_idx].d2[i][i]
-                );
-            }
+                    if i == 0 { 2.8e-3 } else { 8e-4 },
+                    0.0,
+                )
+            })
+            .collect();
+        for s_idx in 0..2 {
+            assert_dual2_matches_fd4(
+                res_ad.normal_vols[s_idx],
+                q0,
+                &steps,
+                1e-8,
+                &format!("ZABR gamma={gamma_val} strike={s_idx} normal_vol"),
+                |q| eval_primal(q).0[s_idx],
+            );
+            assert_dual2_matches_fd4(
+                res_ad.shifted_black_vols[s_idx],
+                q0,
+                &steps,
+                1e-8,
+                &format!("ZABR gamma={gamma_val} strike={s_idx} black_vol"),
+                |q| eval_primal(q).1[s_idx],
+            );
         }
         // Check cross-Hessian d2[0][1] (forward x alpha) and d2[1][3] (alpha x nu):
         for &(i, j, hi, hj) in &[(0_usize, 1_usize, 3e-4_f64, 5e-4_f64), (1, 3, 5e-4, 5e-4)] {

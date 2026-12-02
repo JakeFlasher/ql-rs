@@ -859,24 +859,13 @@ impl DatedEquityTotalReturnSwap {
                     }
                     return Err(DatedEquityTrsError::NoFairMargin);
                 }
-                let dir = -at_zero.signum() * gearing.val().signum();
-                let mut good = 0.0;
-                let mut trial = 0.01 * dir;
-                let mut bad = None;
-                for _ in 0..1150 {
-                    if !trial.is_finite() || trial == good {
-                        break;
-                    }
-                    match scalar_res(trial) {
-                        Ok(v) if v == 0.0 || v.is_sign_positive() != at_zero.is_sign_positive() => {
-                            return Ok((good.min(trial), good.max(trial)));
-                        }
-                        Ok(_) => good = trial,
-                        Err(_) => bad = Some(trial),
-                    }
-                    trial = bad.map_or(2.0 * trial, |stop| good + 0.5 * (stop - good));
-                }
-                Err(DatedEquityTrsError::NoFairMargin)
+                crate::dated_swap_helper::bracket_monotone_spread(
+                    at_zero,
+                    -at_zero.signum() * gearing.val().signum(),
+                    |s| Ok::<_, DatedEquityTrsError>(scalar_res(s).ok()),
+                )?
+                .map(crate::dated_swap_helper::MonotoneBracket::bounds)
+                .ok_or(DatedEquityTrsError::NoFairMargin)
             })?;
         ql_math::brent_solve_ad(
             |m| {

@@ -3,9 +3,11 @@
 //! Reference: Nabil Kahale, *"An Arbitrage-Free Interpolation of Volatilities"*,
 //! Risk 17(5), May 2004, and QuantLib `ql/termstructures/volatility/kahalesmilesection.{hpp,cpp}`.
 
-use crate::black::{VolError, black76_undiscounted, implied_black_with_difference};
+use crate::black::{
+    VolError, black_otm_primal_implied_vol, black76_undiscounted, lift_black_otm_sigma,
+};
 use implied_vol::{DefaultSpecialFn, ImpliedBlackVolatility};
-use ql_ad::{Real, try_ift_lift_1d};
+use ql_ad::Real;
 use ql_math::{brent_solve, try_inv_norm_cdf_f64};
 use std::sync::Arc;
 use thiserror::Error;
@@ -1255,32 +1257,15 @@ impl KahaleSmileSection {
             if otm <= 0.0 {
                 return Ok(0.0);
             }
-            if let Ok(iv) = implied_black_with_difference(
+            black_otm_primal_implied_vol(
                 self.f_shifted,
                 ks,
                 self.forward - strike,
                 self.expiry,
                 otm,
                 is_call,
-            ) {
-                return Ok(iv);
-            }
-            // Bracketed Brent fallback for extreme multi-sigma deep wings.
-            let mut hi = 4.0 / self.expiry.sqrt().max(1e-2);
-            for _ in 0..32 {
-                if black76_undiscounted(self.f_shifted, ks, hi, self.expiry, is_call) >= otm {
-                    break;
-                }
-                hi *= 2.0;
-            }
-            brent_solve(
-                |v| black76_undiscounted(self.f_shifted, ks, v, self.expiry, is_call) - otm,
-                0.0,
-                hi,
-                1e-14,
-                150,
+                0,
             )
-            .map_err(|_| VolError::SolverFailed)
         } else if let Some(src) = &self.source {
             Ok(src.volatility(strike))
         } else {
@@ -1303,20 +1288,14 @@ impl KahaleSmileSection {
             } else {
                 piece.eval_put_undiscounted_ad(ks, self.f_shifted)
             };
-            let f_t = T::from_f64(self.f_shifted);
-            let t_t = T::from_f64(self.expiry);
-            let ss = T::from_f64(sigma);
-            let sq = t_t.sqrt();
-            let d1 = ((f_t / ks).ln() + T::from_f64(0.5) * ss * ss * t_t) / (ss * sq);
-            let vega = f_t * d1.norm_pdf() * sq;
-            let volga = (vega * d1 * (d1 - ss * sq) / ss).val();
-            try_ift_lift_1d(
+            lift_black_otm_sigma(
                 sigma,
-                |v| black76_undiscounted(f_t, ks, v, t_t, is_call) - otm,
-                vega,
-                volga,
+                T::from_f64(self.f_shifted),
+                ks,
+                T::from_f64(self.expiry),
+                otm,
+                is_call,
             )
-            .map_err(|_| VolError::SolverFailed)
         } else if let Some(src) = &self.source {
             if !strike.has_nonzero_derivative_lanes()
                 && ql_ad::TapeScope::try_with_active(|_| ()).is_none()

@@ -1,3 +1,6 @@
+mod common;
+
+use common::close;
 use ql_rates::{
     LocalRfrExposure, LocalRfrFixing, LocalRfrJointError, LocalRfrJointModel, OptionletModel,
     local_rfr_joint_excess,
@@ -43,10 +46,6 @@ fn days(seq: &[usize], normal: bool) -> Vec<LocalRfrExposure> {
 fn pv(excess: f64, weight: f64) -> f64 {
     1e8 * 0.982 * (1.25 * excess + 0.0015 * weight)
 }
-fn close(a: f64, b: f64, tol: f64) {
-    assert!((a - b).abs() < tol, "{a} vs {b}");
-}
-
 #[test]
 fn joint_values_match_independent_direct_joint_gaussian_and_shifted_lognormal_path_integrals() {
     // Act/360, 1/3/1-day weights, 1.25 gearing + 15bp outside, PV at DF 0.982.

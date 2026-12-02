@@ -1,6 +1,4 @@
 //! Dated fixed versus overnight-indexed swaps. Rates and spreads are annual decimal rates.
-mod helper;
-pub use helper::DatedOisRateHelper;
 
 use crate::{
     OvernightConvention, OvernightCoupon, OvernightCouponError, OvernightMarket, SwapType,
@@ -244,47 +242,34 @@ impl DatedOisSwap {
         } else {
             -1.
         };
-        let mut trial = 0.01 * (-side * gearing.signum() * zero.npv.signum());
-        let mut good = 0.;
-        let mut bad = None;
-        for _ in 0..1150 {
-            if !trial.is_finite() || trial == good {
-                break;
-            }
-            match value(trial) {
-                Ok(v) if v.npv == 0. => return Ok(trial),
-                Ok(v) if v.npv.is_sign_positive() != zero.npv.is_sign_positive() => {
-                    let root = ql_math::brent_solve(
-                        |s| value(s).map_or(f64::NAN, |v| v.npv),
-                        good.min(trial),
-                        good.max(trial),
-                        0.,
-                        150,
-                    )
-                    .map_err(|_| DatedOisError::NoParSpread)?;
-                    let checked = value(root)?;
-                    let scale = zero
-                        .fixed_leg_npv
-                        .abs()
-                        .max(zero.overnight_leg_npv.abs())
-                        .max(checked.overnight_leg_npv.abs());
-                    return if checked.npv.abs() <= 1e-12 * scale {
-                        Ok(root)
-                    } else {
-                        Err(DatedOisError::NoParSpread)
-                    };
-                }
-                Ok(_) => good = trial,
+        let root = crate::dated_swap_helper::solve_monotone_spread_brent(
+            zero.npv,
+            -side * gearing.signum() * zero.npv.signum(),
+            150,
+            DatedOisError::NoParSpread,
+            |trial| match value(trial) {
+                Ok(v) => Ok(Some(v.npv)),
                 Err(
                     DatedOisError::InvalidValue
                     | DatedOisError::Coupon(
                         OvernightCouponError::InvalidValue | OvernightCouponError::InvalidGrowth,
                     ),
-                ) => bad = Some(trial),
-                Err(e) => return Err(e),
-            }
-            trial = bad.map_or(2. * trial, |stop| good + 0.5 * (stop - good));
+                ) => Ok(None),
+                Err(e) => Err(e),
+            },
+        )?;
+        let checked = value(root)?;
+        let scale = zero
+            .fixed_leg_npv
+            .abs()
+            .max(zero.overnight_leg_npv.abs())
+            .max(checked.overnight_leg_npv.abs());
+        if checked.npv.abs() <= 1e-12 * scale {
+            Ok(root)
+        } else {
+            Err(DatedOisError::NoParSpread)
         }
-        Err(DatedOisError::NoParSpread)
     }
 }
+
+crate::dated_swap_helper::dated_swap_rate_helper!(DatedOisRateHelper, DatedOisSwap, DatedOisError);

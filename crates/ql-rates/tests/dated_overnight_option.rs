@@ -1,3 +1,6 @@
+mod common;
+
+use common::near;
 use ql_ad::Dual;
 use ql_curves::{FixingPolicy, FlatForwardCurve, IndexFixings, RateIndex, TodayFixing};
 use ql_instruments::{IndexMarket, OvernightConvention, OvernightCoupon, SwapValuationDates};
@@ -15,10 +18,6 @@ fn d(m: u8, k: u8) -> Date {
 fn coupon(i: &Arc<RateIndex>, conv: OvernightConvention) -> OvernightCoupon {
     OvernightCoupon::resolve(i.clone(), d(7, 1), d(7, 12), d(7, 15), Dc::Act360, conv).unwrap()
 }
-fn near(x: f64, y: f64, eps: f64) {
-    assert!((x - y).abs() <= eps, "{x} vs {y}");
-}
-
 #[test]
 fn term_smile_date_and_independent_forward_vega_and_discount_risk() {
     let idx = Arc::new(RateIndex::sofr());

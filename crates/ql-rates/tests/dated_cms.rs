@@ -1,3 +1,6 @@
+mod common;
+
+use common::{close as near, d};
 use ql_ad::{Dual, Real};
 use ql_curves::{
     DiscountCurve, FlatForwardCurve, IndexFixings, RateIndex, SwapValuationDates, TodayFixing,
@@ -6,9 +9,6 @@ use ql_instruments::{IborCouponForecast, IndexMarket};
 use ql_rates::*;
 use ql_time::{BitsetCalendar as Cal, BusinessDayConvention as B, Date, DayCounter as Dc, Period};
 use std::sync::Arc;
-fn d(y: i32, m: u8, k: u8) -> Date {
-    Date::from_ymd(y, m, k).unwrap()
-}
 fn eval() -> Date {
     d(2024, 5, 15)
 }
@@ -157,9 +157,6 @@ fn price<T: Real>(
             })
         },
     )
-}
-fn near(a: f64, b: f64, tol: f64) {
-    assert!((a - b).abs() < tol, "{a} vs {b}");
 }
 #[test]
 fn dated_signed_coupon_and_options_replicate_and_recombine() {

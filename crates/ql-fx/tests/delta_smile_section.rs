@@ -1,12 +1,11 @@
+mod common;
+use common::near;
 use ql_ad::Dual;
 use ql_fx::{
     FxSmileError,
     FxSmileInterpolation::{CubicSpline, FinancialCubic, Linear, NaturalCubic},
     FxSmileSection,
 };
-fn near(x: f64, y: f64, t: f64) {
-    assert!((x - y).abs() <= t, "{x} vs {y}");
-}
 type J = Dual<3>;
 fn nodes() -> Vec<(J, J)> {
     [0.91, 0.98, 1.019, 1.082, 1.2]

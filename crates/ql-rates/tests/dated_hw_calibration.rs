@@ -1,25 +1,16 @@
+mod common;
+
+use common::{Curve, d, near};
 use ql_curves::{RateIndex, YieldTermStructure};
 use ql_models::HullWhite1F;
 use ql_rates::{
     HwCalibrationHelper, HwFitError, HwFitObjective as Obj, HwHelperConvention, HwHelperQuote,
     HwReversionFit as Rev, OptionletModel, calibrate_dated_hull_white,
 };
-use ql_time::{Date, DayCounter, Period};
+use ql_time::{DayCounter, Period};
 use std::sync::Arc;
-struct Curve(f64);
-impl YieldTermStructure<f64> for Curve {
-    fn reference_date(&self) -> Date {
-        Date::from_ymd(2023, 6, 14).unwrap()
-    }
-    fn discount_factor(&self, t: f64) -> f64 {
-        (-(self.0 - 0.0006 * t) * t).exp()
-    }
-    fn zero_rate(&self, t: f64) -> f64 {
-        self.0 - 0.0006 * t
-    }
-    fn instantaneous_forward(&self, t: f64) -> f64 {
-        self.0 - 0.0012 * t
-    }
+fn curve(r: f64) -> Curve {
+    Curve::new(d(2023, 6, 14), r, -0.0012)
 }
 fn convention() -> HwHelperConvention {
     HwHelperConvention {
@@ -54,21 +45,18 @@ fn basket(r: f64) -> Vec<HwCalibrationHelper> {
     [0.3643, 0.3887, 0.3906, 0.3862, 0.3697]
         .into_iter()
         .enumerate()
-        .map(|(i, v)| helper(&Curve(r), i as i32 + 1, 5 - i as i32, v, None))
+        .map(|(i, v)| helper(&curve(r), i as i32 + 1, 5 - i as i32, v, None))
         .collect()
-}
-fn near(x: f64, y: f64, tol: f64) {
-    assert!((x - y).abs() <= tol, "{x} vs {y} (tol {tol})");
 }
 
 #[test]
 fn published_diagonal_resolves_dated_otm_market_quotes_and_checked_cashflows() {
-    let market = Curve(0.029);
-    let b = basket(market.0);
+    let market = curve(0.029);
+    let b = basket(market.r);
     let first = &b[0];
-    assert_eq!(first.expiry(), Date::from_ymd(2024, 6, 14).unwrap());
-    assert_eq!(first.start(), Date::from_ymd(2024, 6, 18).unwrap());
-    assert_eq!(first.end(), Date::from_ymd(2029, 6, 18).unwrap());
+    assert_eq!(first.expiry(), d(2024, 6, 14));
+    assert_eq!(first.start(), d(2024, 6, 18));
+    assert_eq!(first.end(), d(2029, 6, 18));
     near(first.forward(), 0.025166218719237715, 1e-13);
     assert!(!first.is_payer());
     near(first.annuity(), 4.50175943679468, 1e-12);
@@ -103,7 +91,7 @@ fn published_diagonal_resolves_dated_otm_market_quotes_and_checked_cashflows() {
 #[test]
 fn dated_fits_distinguish_loss_and_match_heldout_quantlib_values() {
     let b = basket(0.029);
-    let hold = helper(&Curve(0.029), 3, 7, 0.36, Some(0.025));
+    let hold = helper(&curve(0.029), 3, 7, 0.36, Some(0.025));
     for (obj, a, sg, held) in [
         (
             Obj::RelativePrice,
@@ -176,7 +164,7 @@ fn quote_risk_is_a_refit_and_duplicate_exposures_do_not_identify_two_parameters(
             strike: None,
             volatility: 0.0,
         },
-        &Curve(0.029),
+        &curve(0.029),
         &DayCounter::Act365Fixed,
     );
     assert!(exact.is_err());
@@ -191,7 +179,7 @@ fn quote_risk_is_a_refit_and_duplicate_exposures_do_not_identify_two_parameters(
 }
 #[test]
 fn normal_and_shifted_quote_inverses_recover_a_well_identified_synthetic_model() {
-    let c = Curve(-0.004);
+    let c = curve(-0.004);
     let target = HullWhite1F {
         a: 0.12,
         sigma: 0.008,
@@ -257,7 +245,7 @@ fn heldout_reprices_after_a_vol_quote_or_nominal_curve_shock() {
             calibrate_dated_hull_white(&b, Rev::Free { initial: 0.08 }, 0.009, Obj::RelativePrice)
                 .unwrap();
         // Hold the off-market contractual strike fixed; the basket's ATM strikes re-resolve on the curve.
-        helper(&Curve(r), 3, 7, 0.36, Some(0.025))
+        helper(&curve(r), 3, 7, 0.36, Some(0.025))
             .model_value(&f.model)
             .unwrap()
             * 1e6
@@ -276,7 +264,6 @@ fn heldout_bermudan<T: ql_ad::Real>(curve: &Curve, model: &HullWhite1F<T>, point
     };
     let idx = convention().index;
     let cal = Arc::new(BitsetCalendar::target());
-    let d = |y, m, day| Date::from_ymd(y, m, day).unwrap();
     let sc = |months| {
         ScheduleBuilder::new(
             d(2024, 6, 18),
@@ -361,11 +348,11 @@ fn diagonal_quotes_propagate_to_a_noncalibrating_four_notice_swaption() {
     let risk = model
         .with_quote_seeds(&[[0.], [0.], [1.], [0.], [0.]])
         .unwrap();
-    let pv = heldout_bermudan(&Curve(r), &risk, 401);
+    let pv = heldout_bermudan(&curve(r), &risk, 401);
     let vol = quotes[2].volatility();
     let mut bumped = |h| {
         quotes[2] = quotes[2].with_volatility(vol + h).unwrap();
-        heldout_bermudan(&Curve(r), &fit(&quotes).model, 401)
+        heldout_bermudan(&curve(r), &fit(&quotes).model, 401)
     };
     let h = 1e-5;
     let fd = (bumped(h) - bumped(-h)) / (2. * h);

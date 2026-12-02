@@ -205,24 +205,9 @@ impl MonthlyYoyCalibration {
         &self,
         quotes: &[[f64; N]],
     ) -> Result<MonthlyYoyCurve<Dual<N>>, Error> {
-        let data = self.curve.rates();
-        let n = data.len() - 1;
-        if quotes.len() != n
-            || self.quote_sensitivity.shape() != (n, n)
-            || quotes.iter().flatten().any(|x| !x.is_finite())
-        {
-            return Err(Error::InvalidLadder);
-        }
-        let mut pillar_rates = Vec::with_capacity(n);
-        for row in 0..n {
-            let val = data[row + 1];
-            let d = std::array::from_fn(|k| {
-                (0..n).fold(0., |x, col| {
-                    self.quote_sensitivity[(row, col)].mul_add(quotes[col][k], x)
-                })
-            });
-            pillar_rates.push(Dual { val, d });
-        }
+        let pillar_rates =
+            crate::project_quote_seeds(&self.curve.rates()[1..], &self.quote_sensitivity, quotes)
+                .ok_or(Error::InvalidLadder)?;
         MonthlyYoyCurve::new_with_seasonality(
             self.curve.terms().clone(),
             &self.curve.dates()[1..],
@@ -311,27 +296,6 @@ impl MonthlyYoyCalibration {
     }
 }
 
-struct PrimalYoyDiscount<'a, T: Real, D: YieldTermStructure<T> + ?Sized>(
-    &'a D,
-    std::marker::PhantomData<T>,
-);
-impl<T: Real, D: YieldTermStructure<T> + ?Sized> YieldTermStructure<f64>
-    for PrimalYoyDiscount<'_, T, D>
-{
-    fn reference_date(&self) -> Date {
-        self.0.reference_date()
-    }
-    fn discount_factor(&self, t: f64) -> f64 {
-        self.0.discount_factor(t).val()
-    }
-    fn zero_rate(&self, t: f64) -> f64 {
-        self.0.zero_rate(t).val()
-    }
-    fn instantaneous_forward(&self, t: f64) -> f64 {
-        self.0.instantaneous_forward(t).val()
-    }
-}
-
 /// Bootstrap a `MonthlyYoyCurve<T>` (`f64`, `Dual<N>`, `Dual2<N>`, `TapeVar`) with optional
 /// `DatedMultiplicativeSeasonality` and exact first- and second-order IFT sensitivities.
 #[allow(clippy::too_many_arguments)]
@@ -346,8 +310,7 @@ pub fn bootstrap_monthly_yoy_curve<T: Real, D: YieldTermStructure<T> + ?Sized>(
     forecast_cpi: Option<&dyn Fn(Date) -> Result<T, Error>>,
     seasonality: Option<DatedMultiplicativeSeasonality>,
 ) -> Result<MonthlyYoyCurve<T>, Error> {
-    let n = helpers.len();
-    if n == 0 {
+    if helpers.is_empty() {
         return Err(Error::InvalidLadder);
     }
     let scalar_helpers: Vec<DatedYoyRateHelper> = helpers
@@ -360,7 +323,7 @@ pub fn bootstrap_monthly_yoy_curve<T: Real, D: YieldTermStructure<T> + ?Sized>(
             latest: h.latest,
         })
         .collect();
-    let primal_disc = PrimalYoyDiscount(discount, std::marker::PhantomData);
+    let primal_disc = crate::PrimalYieldCurve::new(discount);
     let scalar_cpi = |d: Date| -> Result<f64, Error> {
         let f = forecast_cpi.ok_or(DatedYoyError::MissingCpiProjection(d))?;
         Ok(f(d)?.val())
@@ -380,26 +343,22 @@ pub fn bootstrap_monthly_yoy_curve<T: Real, D: YieldTermStructure<T> + ?Sized>(
         seasonality,
     )?;
     let pillars = &cal.curve.dates()[1..];
-    let mut solved: Vec<T> = cal.curve.rates()[1..]
-        .iter()
-        .map(|&v| T::from_f64(v))
-        .collect();
-    let build = |s: &[T]| {
-        MonthlyYoyCurve::new_with_seasonality(
-            cal.curve.terms().clone(),
-            pillars,
-            s,
-            cal.curve.seasonality().cloned(),
-        )
-    };
-    let passes = if T::needs_second_order() { 2 } else { 1 };
-    for _ in 0..passes {
-        let c = build(&solved)?;
-        let mut centered = Vec::with_capacity(n);
-        let mut active = T::needs_second_order();
-        for h in helpers {
+    crate::lift_multivariate_ift_knots(
+        &cal.curve.rates()[1..],
+        &cal.quote_sensitivity,
+        || Error::InvalidCurve,
+        |s| {
+            MonthlyYoyCurve::new_with_seasonality(
+                cal.curve.terms().clone(),
+                pillars,
+                s,
+                cal.curve.seasonality().cloned(),
+            )
+        },
+        |c, i| {
+            let h = &helpers[i];
             let imp = h.implied_quote(
-                &c,
+                c,
                 as_of,
                 history,
                 discount,
@@ -407,39 +366,7 @@ pub fn bootstrap_monthly_yoy_curve<T: Real, D: YieldTermStructure<T> + ?Sized>(
                 dates,
                 forecast_cpi,
             )?;
-            let diff = imp - h.quote;
-            if !diff.all_lanes_finite() {
-                return Err(Error::InvalidCurve);
-            }
-            let delta = diff - T::from_f64(diff.val());
-            active |= delta.has_nonzero_derivative_lanes();
-            centered.push(delta);
-        }
-        if !active {
-            return Ok(c);
-        }
-        for row in 0..n {
-            let mut step = T::zero();
-            for col in 0..n {
-                step = centered[col].mul_add(T::from_f64(cal.quote_sensitivity[(row, col)]), step);
-            }
-            solved[row] -= step;
-        }
-    }
-    let out = build(&solved)?;
-    for h in helpers {
-        let diff = h.implied_quote(
-            &out,
-            as_of,
-            history,
-            discount,
-            discount_clock,
-            dates,
-            forecast_cpi,
-        )? - h.quote;
-        if !diff.all_lanes_finite() || diff.val().abs() > 1e-12 * (1. + h.quote.val().abs()) {
-            return Err(Error::InvalidCurve);
-        }
-    }
-    Ok(out)
+            Ok((imp - h.quote, 1e-12 * (1.0 + h.quote.val().abs())))
+        },
+    )
 }

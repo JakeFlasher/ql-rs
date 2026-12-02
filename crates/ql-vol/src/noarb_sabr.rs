@@ -7,12 +7,11 @@
 //! and strictly non-negative continuous risk-neutral density $q(K) \ge 0$ while conserving
 //! unit total probability and martingale forward $\mathbb{E}[F_\tau] = F_0$ to machine precision.
 
-use crate::bachelier::bachelier_price;
-use crate::black::{VolError, black76_undiscounted, implied_black_with_difference};
+use crate::bachelier::lift_bachelier_otm_vol;
+use crate::black::{VolError, lift_black_otm_vol};
 use crate::kahale_smile::SmileSectionSlice;
-use implied_vol::{DefaultSpecialFn, ImpliedNormalVolatility};
-use ql_ad::{Real, try_ift_lift_1d};
-use ql_math::{brent_solve, solve_tridiagonal};
+use ql_ad::Real;
+use ql_math::solve_tridiagonal;
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -588,59 +587,11 @@ impl<T: Real> NoArbSabrSmile<T> {
         if !strike.all_lanes_finite() || strike.val() <= 0.0 {
             return Err(VolError::InvalidInput);
         }
-        let fwd = self.tail_m1[0];
-        let is_call = strike.val() >= fwd.val();
-        let otm = if is_call {
-            self.call_price_undiscounted(strike)
-        } else {
-            self.put_price_undiscounted(strike)
-        };
+        let (fwd, is_call, otm) = self.otm_price_undiscounted(strike);
         if otm.val() <= 0.0 {
             return Ok(T::zero());
         }
-        if let Ok(iv) = implied_black_with_difference(
-            fwd,
-            strike,
-            fwd - strike,
-            self.params.expiry,
-            otm,
-            is_call,
-        ) {
-            return Ok(iv);
-        }
-        // Bracketed Brent + IFT lift for extreme multi-sigma deep wings.
-        let f_v = fwd.val();
-        let k_v = strike.val();
-        let t_v = self.params.expiry.val();
-        let otm_v = otm.val();
-        let mut hi = 4.0 / t_v.sqrt().max(1e-2);
-        for _ in 0..32 {
-            if black76_undiscounted(f_v, k_v, hi, t_v, is_call) >= otm_v {
-                break;
-            }
-            hi *= 2.0;
-        }
-        let sigma = brent_solve(
-            |v| black76_undiscounted(f_v, k_v, v, t_v, is_call) - otm_v,
-            0.0,
-            hi,
-            1e-14,
-            150,
-        )
-        .map_err(|_| VolError::SolverFailed)?;
-        let ss = T::from_f64(sigma);
-        let sq = self.params.expiry.sqrt();
-        let d1 =
-            ((fwd / strike).ln() + T::from_f64(0.5) * ss * ss * self.params.expiry) / (ss * sq);
-        let vega = fwd * d1.norm_pdf() * sq;
-        let volga = (vega * d1 * (d1 - ss * sq) / ss).val();
-        try_ift_lift_1d(
-            sigma,
-            |v| black76_undiscounted(fwd, strike, v, self.params.expiry, is_call) - otm,
-            vega,
-            volga,
-        )
-        .map_err(|_| VolError::SolverFailed)
+        lift_black_otm_vol(fwd, strike, self.params.expiry, otm, is_call, 0)
     }
 
     /// Implied Bachelier normal volatility $\sigma_N(K)$ with exact AD/IFT sensitivities.
@@ -648,6 +599,14 @@ impl<T: Real> NoArbSabrSmile<T> {
         if !strike.all_lanes_finite() || strike.val() < 0.0 {
             return Err(VolError::InvalidInput);
         }
+        let (fwd, is_call, otm) = self.otm_price_undiscounted(strike);
+        if otm.val() <= 0.0 {
+            return Ok(T::zero());
+        }
+        lift_bachelier_otm_vol(fwd, strike, self.params.expiry, otm, is_call, 0)
+    }
+
+    fn otm_price_undiscounted(&self, strike: T) -> (T, bool, T) {
         let fwd = self.tail_m1[0];
         let is_call = strike.val() >= fwd.val();
         let otm = if is_call {
@@ -655,54 +614,7 @@ impl<T: Real> NoArbSabrSmile<T> {
         } else {
             self.put_price_undiscounted(strike)
         };
-        if otm.val() <= 0.0 {
-            return Ok(T::zero());
-        }
-        let f_v = fwd.val();
-        let k_v = strike.val();
-        let t_v = self.params.expiry.val();
-        let otm_v = otm.val();
-        let sigma = if let Some(v) = ImpliedNormalVolatility::builder()
-            .forward(f_v)
-            .strike(k_v)
-            .expiry(t_v)
-            .option_price(otm_v)
-            .is_call(is_call)
-            .build()
-            .and_then(|x| x.calculate::<DefaultSpecialFn>())
-            && v.is_finite()
-            && v > 0.0
-        {
-            v
-        } else {
-            let mut hi = ((otm_v + (f_v - k_v).abs()) * 4.0 / t_v.sqrt()).max(1e-2);
-            for _ in 0..32 {
-                if bachelier_price(f_v, k_v, hi, t_v, 1.0, is_call) >= otm_v {
-                    break;
-                }
-                hi *= 2.0;
-            }
-            brent_solve(
-                |v| bachelier_price(f_v, k_v, v, t_v, 1.0, is_call) - otm_v,
-                0.0,
-                hi,
-                1e-15,
-                120,
-            )
-            .map_err(|_| VolError::SolverFailed)?
-        };
-        let ss = T::from_f64(sigma);
-        let sq = self.params.expiry.sqrt();
-        let d = (fwd - strike) / (ss * sq);
-        let vega = sq * d.norm_pdf();
-        let volga = (vega * d * d / ss).val();
-        try_ift_lift_1d(
-            sigma,
-            |v| bachelier_price(fwd, strike, v, self.params.expiry, T::one(), is_call) - otm,
-            vega,
-            volga,
-        )
-        .map_err(|_| VolError::SolverFailed)
+        (fwd, is_call, otm)
     }
 }
 

@@ -48,3 +48,69 @@ pub mod dated_swap_variants;
 pub use dated_swap_variants::*;
 pub mod dated_equity_trs;
 pub use dated_equity_trs::*;
+
+#[inline]
+pub(crate) fn all_finite(xs: &[f64]) -> bool {
+    xs.iter().all(|value| value.is_finite())
+}
+
+#[inline]
+pub(crate) fn all_normal_positive(xs: &[f64]) -> bool {
+    xs.iter()
+        .all(|value| value.is_finite() && *value >= f64::MIN_POSITIVE)
+}
+
+macro_rules! __check_report_field {
+    ($valid:ident, $val:expr) => {
+        if !$val.is_finite() {
+            $valid = false;
+        }
+    };
+    ($valid:ident, $val:expr, pos) => {
+        if !$val.is_finite() || $val < f64::MIN_POSITIVE {
+            $valid = false;
+        }
+    };
+    ($valid:ident, $val:expr, gt0) => {
+        if !$val.is_finite() || $val <= 0.0 {
+            $valid = false;
+        }
+    };
+    ($valid:ident, $val:expr, ge0) => {
+        if !$val.is_finite() || $val < 0.0 {
+            $valid = false;
+        }
+    };
+    ($valid:ident, $val:expr, raw) => {};
+}
+
+macro_rules! checked_instrument_report {
+    (
+        $report_ty:ident {
+            $( $field:ident $(: $value:expr)? $(=> $check:ident)? ),* $(,)?
+        }
+        $(, reject_if: |$r:pat_param| $reject:expr )?
+        , err: $err:expr $(,)?
+    ) => {{
+        let report = $report_ty {
+            $( $field $(: $value)?, )*
+        };
+        let mut valid = true;
+        $(
+            $crate::__check_report_field!(valid, report.$field $(, $check)?);
+        )*
+        $(
+            let $r = &report;
+            if $reject {
+                valid = false;
+            }
+        )?
+        if valid {
+            Ok(report)
+        } else {
+            Err($err)
+        }
+    }};
+}
+
+pub(crate) use {__check_report_field, checked_instrument_report};

@@ -14,6 +14,7 @@ use ql_curves::{
 };
 use ql_instruments::{DatedPrincipal, IborCoupon, IborCouponConvention, IborCouponError};
 use ql_math::brent_solve_ad;
+use ql_math::ou_moments::decay_ratio;
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DateGenerationRule, DayCounter, Period, Schedule,
     ScheduleBuilder, TimeError,
@@ -748,7 +749,7 @@ impl DatedCmsBondCoupon {
                             .vol
                             .day_counter()
                             .year_fraction(self.fixing_date, d, None, None);
-                    one_minus_exp_over_x(mean_reversion * yf) * yf
+                    decay_ratio(mean_reversion * yf) * yf
                 };
                 let mut gx = T::zero();
                 for (&(d, tau), &df) in self.underlying_swap.fixed_periods.iter().zip(&fixed_dfs) {
@@ -956,7 +957,7 @@ impl DatedCmsBondCoupon {
         let t_start = dc.year_fraction(ref_date, self.underlying_swap.start_date, None, None);
         let shape = |d: Date| -> T {
             let x = dc.year_fraction(ref_date, d, None, None) - t_start;
-            one_minus_exp_over_x(mean_reversion * x) * x
+            decay_ratio(mean_reversion * x) * x
         };
         let shaped_pay = shape(self.payment_date);
         let shaped_swap: Vec<T> = self
@@ -1035,20 +1036,6 @@ impl DatedCmsBondCoupon {
         let der_rs = num_rs / (sqrt_den * sqrt_den);
 
         Ok(func_z + s0 * der_z / der_rs)
-    }
-}
-
-fn one_minus_exp_over_x<T: Real>(x: T) -> T {
-    if x.val().abs() < 0.5 {
-        let mut term = T::one();
-        let mut sum = term;
-        for n in 1..=20 {
-            term *= -x / (n + 1) as f64;
-            sum += term;
-        }
-        sum
-    } else {
-        (T::one() - (-x).exp()) / x
     }
 }
 

@@ -1,3 +1,6 @@
+mod common;
+
+use common::close as near;
 use ql_curves::{FlatForwardCurve, IndexFixings, RateIndex};
 use ql_instruments::IndexMarket;
 use ql_rates::*;
@@ -190,9 +193,6 @@ fn markets<R>(
         today: Default::default(),
     };
     run(&map(&a, &ha, &fa), &map(&b, &hb, &fb))
-}
-fn near(x: f64, y: f64, tol: f64) {
-    assert!((x - y).abs() < tol, "{x} != {y}");
 }
 #[test]
 fn cpp_fitted_parameters_and_held_out_smiles_move_on_independent_shocks() {

@@ -1,3 +1,5 @@
+mod common;
+use common::d as dt;
 use ql_ad::{Dual, Real};
 use ql_curves::{FlatForwardCurve, SwapPayment, SwapValuationDates};
 use ql_inflation::*;
@@ -6,9 +8,6 @@ use ql_time::{
     ScheduleBuilder,
 };
 use std::sync::Arc;
-fn dt(y: i32, m: u8, d: u8) -> Date {
-    Date::from_ymd(y, m, d).unwrap()
-}
 fn books() -> (MonthlyCpiIndex, MonthlyCpiHistory, MonthlyYoyHistory) {
     let idx = MonthlyCpiIndex::uk_rpi();
     let levels = (0..72)

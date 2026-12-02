@@ -1,3 +1,5 @@
+mod common;
+use common::near;
 use ql_ad::{Dual, Real};
 use ql_fx::*;
 fn anchors<T: Real>(convention: FxDeltaConvention, wing: T) -> FxVvAnchors<T> {
@@ -30,9 +32,6 @@ fn opt<T: Real>(up: bool, call: bool) -> FxVvBarrier<T> {
         foreign_notional: 1.,
         external_vanilla: None,
     }
-}
-fn near(x: f64, y: f64, tol: f64) {
-    assert!((x - y).abs() <= tol, "{x} vs {y}");
 }
 
 #[test]

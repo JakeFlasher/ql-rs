@@ -1464,6 +1464,45 @@ impl<T: Real> GsrSwaptionHelper<T> {
             .then_some(r)
             .ok_or(DatedGsrError::Numerical)
     }
+
+    fn to_primal(&self) -> GsrSwaptionHelper<f64> {
+        GsrSwaptionHelper::<f64> {
+            expiry: self.expiry,
+            start: self.start,
+            end: self.end,
+            model_expiry: self.model_expiry,
+            model_start: self.model_start,
+            quote_time: self.quote_time,
+            notional: self.notional.val(),
+            annuity: self.annuity.val(),
+            forward: self.forward.val(),
+            strike: self.strike.val(),
+            payer: self.payer,
+            start_discount: self.start_discount.val(),
+            bond_flows: self.bond_flows.as_ref().map(|v| {
+                v.iter()
+                    .map(|f| HwBondCashflow {
+                        payment_time: f.payment_time,
+                        discount: f.discount.val(),
+                        amount: f.amount.val(),
+                    })
+                    .collect()
+            }),
+            general_terms: self
+                .general_terms
+                .iter()
+                .map(|&(pv, pair, tp)| (pv.val(), pair, tp))
+                .collect(),
+            quote_model: match self.quote_model {
+                OptionletModel::Normal => OptionletModel::Normal,
+                OptionletModel::ShiftedLognormal { shift } => {
+                    OptionletModel::ShiftedLognormal { shift: shift.val() }
+                }
+            },
+            volatility: self.volatility.val(),
+            market_value: self.market_value.val(),
+        }
+    }
 }
 
 impl From<&crate::HwCalibrationHelper> for GsrSwaptionHelper<f64> {
@@ -1551,6 +1590,33 @@ impl DatedGsrCalibrationResult {
     }
 }
 
+/// Lift primal step volatilities and reversions into `DatedGsrModel<S>`, optionally replacing
+/// one step volatility index with a seeded AD variable.
+#[allow(clippy::too_many_arguments)]
+fn build_gsr_with_seeded_vol<S: Real>(
+    reference_date: Date,
+    model_clock: &DayCounter,
+    step_dates: &[Date],
+    vols_f64: &[f64],
+    reversions_f64: &[f64],
+    forward_measure_time: f64,
+    seeded_idx: Option<(usize, S)>,
+) -> Result<DatedGsrModel<S>, DatedGsrError> {
+    let mut vols: Vec<S> = vols_f64.iter().map(|&v| S::from_f64(v)).collect();
+    if let Some((idx, seeded)) = seeded_idx {
+        vols[idx] = seeded;
+    }
+    let revs: Vec<S> = reversions_f64.iter().map(|&k| S::from_f64(k)).collect();
+    DatedGsrModel::new(
+        reference_date,
+        model_clock.clone(),
+        step_dates.to_vec(),
+        vols,
+        revs,
+        forward_measure_time,
+    )
+}
+
 /// Solve for positive step volatility $\sigma_i > 0$ on piece $i$ holding $\sigma_0, \dots, \sigma_{i-1}$ fixed.
 #[allow(clippy::too_many_arguments)]
 fn solve_step_sigma_primal(
@@ -1613,23 +1679,16 @@ fn solve_step_sigma_primal(
 
     // Polish by 2 exact AD Newton steps on the requested objective (price or implied vol).
     for _ in 0..2 {
-        let mut vols = Vec::with_capacity(n_vols);
-        vols.extend(
-            prior_vols
-                .iter()
-                .take(step_idx)
-                .map(|&v| Dual::<1>::from_value(v)),
-        );
-        vols.push(Dual::<1>::variable(root, 0));
-        vols.resize(n_vols, Dual::<1>::from_value(root));
-        let revs: Vec<Dual<1>> = reversions.iter().map(|&k| Dual::from_value(k)).collect();
-        let m = DatedGsrModel::new(
+        let mut base_vols: Vec<f64> = prior_vols.iter().take(step_idx).copied().collect();
+        base_vols.resize(n_vols, root);
+        let m = build_gsr_with_seeded_vol(
             reference_date,
-            model_clock.clone(),
-            step_dates.to_vec(),
-            vols,
-            revs,
+            model_clock,
+            step_dates,
+            &base_vols,
+            reversions,
             forward_measure_time,
+            Some((step_idx, Dual::<1>::variable(root, 0))),
         )?;
         let h_dual = helper.lift_with_vol(Dual::<1>::from_value(helper.volatility()))?;
         let r = h_dual.residual(&m, objective)?;
@@ -1722,43 +1781,8 @@ pub fn calibrate_dated_gsr_volatilities_ad<T: Real>(
     let mut calibrated_vols: Vec<T> = Vec::with_capacity(k_count);
 
     for (i, h) in helpers.iter().enumerate() {
-        let h_f64 = GsrSwaptionHelper::<f64> {
-            expiry: h.expiry,
-            start: h.start,
-            end: h.end,
-            model_expiry: h.model_expiry,
-            model_start: h.model_start,
-            quote_time: h.quote_time,
-            notional: h.notional.val(),
-            annuity: h.annuity.val(),
-            forward: h.forward.val(),
-            strike: h.strike.val(),
-            payer: h.payer,
-            start_discount: h.start_discount.val(),
-            bond_flows: h.bond_flows.as_ref().map(|v| {
-                v.iter()
-                    .map(|f| HwBondCashflow {
-                        payment_time: f.payment_time,
-                        discount: f.discount.val(),
-                        amount: f.amount.val(),
-                    })
-                    .collect()
-            }),
-            general_terms: h
-                .general_terms
-                .iter()
-                .map(|&(pv, pair, tp)| (pv.val(), pair, tp))
-                .collect(),
-            quote_model: match h.quote_model {
-                OptionletModel::Normal => OptionletModel::Normal,
-                OptionletModel::ShiftedLognormal { shift } => {
-                    OptionletModel::ShiftedLognormal { shift: shift.val() }
-                }
-            },
-            volatility: h.volatility.val(),
-            market_value: h.market_value.val(),
-        };
-        let prior_f64: Vec<f64> = calibrated_vols.iter().map(|v| v.val()).collect();
+        let h_f64 = h.to_primal();
+        let mut prior_f64: Vec<f64> = calibrated_vols.iter().map(|v| v.val()).collect();
         let sigma_star = solve_step_sigma_primal(
             i,
             &h_f64,
@@ -1772,18 +1796,15 @@ pub fn calibrate_dated_gsr_volatilities_ad<T: Real>(
         )?;
 
         // Compute scalar first and second derivatives wrt sigma_i using Dual2<1> for exact IFT lift.
-        let mut vols_d2 = Vec::with_capacity(k_count);
-        vols_d2.extend(prior_f64.iter().take(i).map(|&v| Dual2::<1>::from_value(v)));
-        vols_d2.push(Dual2::<1>::variable(sigma_star, 0));
-        vols_d2.resize(k_count, Dual2::<1>::from_value(sigma_star));
-        let revs_d2: Vec<Dual2<1>> = revs_f64.iter().map(|&k| Dual2::from_value(k)).collect();
-        let m_d2 = DatedGsrModel::new(
+        prior_f64.resize(k_count, sigma_star);
+        let m_d2 = build_gsr_with_seeded_vol(
             reference_date,
-            model_clock.clone(),
-            steps.to_vec(),
-            vols_d2,
-            revs_d2,
+            &model_clock,
+            steps,
+            &prior_f64,
+            &revs_f64,
             t_star,
+            Some((i, Dual2::<1>::variable(sigma_star, 0))),
         )?;
         let h_d2 = h_f64.lift_with_vol(Dual2::<1>::from_value(h_f64.volatility))?;
         let r_d2 = h_d2.residual(&m_d2, objective)?;
@@ -1882,54 +1903,31 @@ pub fn calibrate_dated_gsr_volatilities(
     // Because helper i depends only on sigma_0..=sigma_i and quote q_i, J_sigma is lower-triangular!
     let mut j_sigma = DMatrix::<f64>::zeros(k_count, k_count);
     let mut rhs = DMatrix::<f64>::zeros(k_count, k_count);
+    let m_const = build_gsr_with_seeded_vol::<Dual<1>>(
+        reference_date,
+        &model_clock,
+        &model.step_dates,
+        &model.volatilities,
+        &model.reversions,
+        model.forward_measure_time,
+        None,
+    )?;
     for (i, h) in helpers.iter().enumerate() {
+        let h_dual = h.lift_with_vol(Dual::<1>::from_value(h.volatility))?;
         for m_idx in 0..=i {
-            let mut vols_d = Vec::with_capacity(k_count);
-            for (c_idx, &v) in model.volatilities.iter().enumerate() {
-                vols_d.push(if c_idx == m_idx {
-                    Dual::<1>::variable(v, 0)
-                } else {
-                    Dual::<1>::from_value(v)
-                });
-            }
-            let revs_d: Vec<Dual<1>> = model
-                .reversions
-                .iter()
-                .map(|&k| Dual::from_value(k))
-                .collect();
-            let m_dual = DatedGsrModel::new(
+            let m_dual = build_gsr_with_seeded_vol(
                 reference_date,
-                model_clock.clone(),
-                model.step_dates.clone(),
-                vols_d,
-                revs_d,
+                &model_clock,
+                &model.step_dates,
+                &model.volatilities,
+                &model.reversions,
                 model.forward_measure_time,
+                Some((m_idx, Dual::<1>::variable(model.volatilities[m_idx], 0))),
             )?;
-            let h_dual = h.lift_with_vol(Dual::<1>::from_value(h.volatility))?;
-            let r = h_dual.residual(&m_dual, objective)?;
-            j_sigma[(i, m_idx)] = r.d[0];
+            j_sigma[(i, m_idx)] = h_dual.residual(&m_dual, objective)?.d[0];
         }
-        let vols_const: Vec<Dual<1>> = model
-            .volatilities
-            .iter()
-            .map(|&v| Dual::from_value(v))
-            .collect();
-        let revs_const: Vec<Dual<1>> = model
-            .reversions
-            .iter()
-            .map(|&k| Dual::from_value(k))
-            .collect();
-        let m_const = DatedGsrModel::new(
-            reference_date,
-            model_clock.clone(),
-            model.step_dates.clone(),
-            vols_const,
-            revs_const,
-            model.forward_measure_time,
-        )?;
         let h_q = h.lift_with_vol(Dual::<1>::variable(h.volatility, 0))?;
-        let r_q = h_q.residual(&m_const, objective)?;
-        rhs[(i, i)] = -r_q.d[0];
+        rhs[(i, i)] = -h_q.residual(&m_const, objective)?.d[0];
     }
 
     // Forward substitution on lower-triangular j_sigma.

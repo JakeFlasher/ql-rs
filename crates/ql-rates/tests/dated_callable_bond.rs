@@ -1,3 +1,6 @@
+mod common;
+
+use common::{close as near, d};
 use ql_ad::{Dual, Real};
 use ql_curves::{Compounding, DiscountCurve, FlatForwardCurve, InterestRate, YieldTermStructure};
 use ql_instruments::{DatedBondPrice as Price, DatedFixedBond, DatedFixedCoupon, DatedPrincipal};
@@ -9,9 +12,6 @@ use ql_rates::{
 use ql_time::{Date, DayCounter as Dc};
 use ql_vol::black76_price;
 
-fn d(y: i32, m: u8, k: u8) -> Date {
-    Date::from_ymd(y, m, k).unwrap()
-}
 fn eval() -> Date {
     d(2024, 5, 15)
 }
@@ -65,9 +65,6 @@ fn right<T: Real>(
         coupon: Coupon::PaidSeparately,
         state,
     }
-}
-fn near(x: f64, y: f64, e: f64) {
-    assert!((x - y).abs() < e, "{x} vs {y} tol {e}")
 }
 fn curve<T: Real>(shift: T) -> DiscountCurve<T> {
     let ts = [1., 1000. / 365., 4000. / 365.];

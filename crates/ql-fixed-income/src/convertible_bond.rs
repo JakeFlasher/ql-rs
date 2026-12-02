@@ -246,14 +246,9 @@ pub fn price_convertible_bond_afv_pde<T: Real>(
     let x_max = 1.6_f64;
     let dx = 2.0 * x_max / (m - 1) as f64;
     let eps = T::from_f64(1e-4);
-    let smooth_max = |a: T, b: T| -> T {
-        let d = a - b;
-        (a + b + (d * d + eps * eps).sqrt()) * 0.5
-    };
-    let smooth_min = |a: T, b: T| -> T {
-        let d = a - b;
-        (a + b - (d * d + eps * eps).sqrt()) * 0.5
-    };
+    let eps2 = eps * eps;
+    let smooth_max = |a: T, b: T| crate::smooth_max(a, b, eps2);
+    let smooth_min = |a: T, b: T| crate::smooth_min(a, b, eps2);
 
     let mut spots = Vec::with_capacity(m);
     let mut lambdas = Vec::with_capacity(m);
@@ -312,23 +307,10 @@ pub fn price_convertible_bond_afv_pde<T: Real>(
             // AFV (2003) Eq. 12: risk-neutral drift includes +\lambda(S) \eta for default jump martingale compensation
             let mu_x =
                 spec.rate - spec.div_yield + lam * spec.equity_loss_on_default_eta - sig2 * 0.5;
-            let a_diff = sig2 * 0.5 / (dx * dx);
-            let b_adv = mu_x / (2.0 * dx);
-            if b_adv.val().abs() > a_diff.val() {
-                if mu_x.val() >= 0.0 {
-                    l[i] = -a_diff * dt;
-                    u[i] = -(a_diff + mu_x / dx) * dt;
-                    d[i] = T::one() + (spec.rate + lam + a_diff * 2.0 + mu_x / dx) * dt;
-                } else {
-                    l[i] = -(a_diff - mu_x / dx) * dt;
-                    u[i] = -a_diff * dt;
-                    d[i] = T::one() + (spec.rate + lam + a_diff * 2.0 - mu_x / dx) * dt;
-                }
-            } else {
-                l[i] = -(a_diff - b_adv) * dt;
-                u[i] = -(a_diff + b_adv) * dt;
-                d[i] = T::one() + (spec.rate + lam + a_diff * 2.0) * dt;
-            }
+            let a = diffusion_stencil(sig2, mu_x, T::from_f64(dx));
+            l[i] = -a[0] * dt;
+            u[i] = -a[2] * dt;
+            d[i] = T::one() + (spec.rate + lam - a[1]) * dt;
         }
         // Keep the time-step addition order below identical to the original
         // stencil while hoisting the invariant default terms.
@@ -498,13 +480,6 @@ pub struct SirbuShreveDilutionMakeWholeConvertibleReport<T: Real = f64> {
     pub diluted_parity_t0: T,
     pub equity_delta: T,
 }
-fn smooth_pos<T: Real>(x: T) -> T {
-    (x + (x * x + T::from_f64(1e-8)).sqrt()) / T::from_f64(2.0)
-}
-fn smooth_max<T: Real>(a: T, b: T) -> T {
-    a + smooth_pos(b - a)
-}
-
 fn mw_bonus_shares<T: Real>(
     s: &SirbuShreveDilutionMakeWholeConvertibleSpec<T>,
     sp: T,
@@ -528,7 +503,7 @@ fn mw_bonus_shares_with_decay_precomputed<T: Real>(
     time_decay: T,
     s_soft: T,
 ) -> T {
-    let excess = smooth_pos(sp - s.soft_call_trigger_spot) / s_soft;
+    let excess = crate::smooth_pos(sp - s.soft_call_trigger_spot, T::from_f64(1e-8)) / s_soft;
     s.make_whole_max_bonus_shares * time_decay * (-s.make_whole_moneyness_decay * excess).exp()
 }
 
@@ -585,7 +560,7 @@ fn cb_tree<T: Real>(s: &SirbuShreveDilutionMakeWholeConvertibleSpec<T>, q: T, mw
                 };
             let parity = one_minus_q * g * sp + debt_relief;
             let w = T::one() / (T::one() + (-(sp - s.soft_call_trigger_spot) / soft_width).exp());
-            let call = smooth_max(s.call_price, parity);
+            let call = crate::smooth_max(s.call_price, parity, T::from_f64(1e-8));
             next[i] = (ev * (T::one() - w) + call * w).max_val(parity);
         }
         if k == 1 {

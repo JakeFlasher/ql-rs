@@ -624,60 +624,36 @@ fn single_curve_helper_kind(h: &dyn SingleCurveHelper) -> Option<RateInstrumentK
     }
 }
 
-impl SingleCurveHelper for DepositInstrument {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn pillar_time(&self, reference_date: Date) -> f64 {
-        self.day_counter
-            .year_fraction(reference_date, self.end, None, None)
-    }
-    fn quote_value(&self) -> f64 {
-        self.quote
-    }
-    fn residual_curve(&self, c: &DiscountCurve<f64>) -> f64 {
-        self.par_rate(c).val() - self.quote
-    }
-    fn residual_curve_dual(&self, c: &DiscountCurve<Dual<1>>) -> Dual<1> {
-        self.par_rate(c) - self.quote
-    }
+macro_rules! impl_single_curve_helper {
+    ($ty:ty, $date_field:ident, $quote_field:ident, |$s:ident, $c:ident| $res:expr) => {
+        impl SingleCurveHelper for $ty {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn pillar_time(&self, reference_date: Date) -> f64 {
+                self.day_counter
+                    .year_fraction(reference_date, self.$date_field, None, None)
+            }
+            fn quote_value(&self) -> f64 {
+                self.$quote_field
+            }
+            fn residual_curve(&self, c: &DiscountCurve<f64>) -> f64 {
+                let ($s, $c) = (self, c);
+                ($res).val()
+            }
+            fn residual_curve_dual(&self, c: &DiscountCurve<Dual<1>>) -> Dual<1> {
+                let ($s, $c) = (self, c);
+                $res
+            }
+        }
+    };
 }
-impl SingleCurveHelper for FraInstrument {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn pillar_time(&self, reference_date: Date) -> f64 {
-        self.day_counter
-            .year_fraction(reference_date, self.fixing_end, None, None)
-    }
-    fn quote_value(&self) -> f64 {
-        self.quote
-    }
-    fn residual_curve(&self, c: &DiscountCurve<f64>) -> f64 {
-        self.residual(c).val()
-    }
-    fn residual_curve_dual(&self, c: &DiscountCurve<Dual<1>>) -> Dual<1> {
-        self.residual(c)
-    }
-}
-impl SingleCurveHelper for BasisSwapInstrument {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn pillar_time(&self, reference_date: Date) -> f64 {
-        self.day_counter
-            .year_fraction(reference_date, self.end, None, None)
-    }
-    fn quote_value(&self) -> f64 {
-        self.spread
-    }
-    fn residual_curve(&self, c: &DiscountCurve<f64>) -> f64 {
-        self.residual(c).val()
-    }
-    fn residual_curve_dual(&self, c: &DiscountCurve<Dual<1>>) -> Dual<1> {
-        self.residual(c)
-    }
-}
+
+impl_single_curve_helper!(DepositInstrument, end, quote, |s, c| s.par_rate(c)
+    - s.quote);
+impl_single_curve_helper!(FraInstrument, fixing_end, quote, |s, c| s.residual(c));
+impl_single_curve_helper!(BasisSwapInstrument, end, spread, |s, c| s.residual(c));
+impl_single_curve_helper!(OisSwapInstrument, end, fixed_rate, |s, c| s.residual(c));
 // Locate a sign-changing crossing on the positive-DF domain. An exactly zero
 // residual is not sufficient when the helper is independent of this pillar.
 fn pillar_root(mut f: impl FnMut(f64) -> f64, quote: f64) -> Result<f64, BootstrapError> {
@@ -877,24 +853,6 @@ impl BasisSwapInstrument {
         x / annuity.max_val(T::from_f64(1e-14)) - T::from_f64(self.spread)
     }
 }
-impl SingleCurveHelper for OisSwapInstrument {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn pillar_time(&self, reference_date: Date) -> f64 {
-        self.day_counter
-            .year_fraction(reference_date, self.end, None, None)
-    }
-    fn quote_value(&self) -> f64 {
-        self.fixed_rate
-    }
-    fn residual_curve(&self, c: &DiscountCurve<f64>) -> f64 {
-        self.residual(c).val()
-    }
-    fn residual_curve_dual(&self, c: &DiscountCurve<Dual<1>>) -> Dual<1> {
-        self.residual(c)
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct CalibratedMeetingJumpOisCurve {
@@ -915,12 +873,7 @@ fn meeting_swap_annuity<T: Real>(curve: &MeetingDateJumpOisCurve<T>, maturity: f
     annuity
 }
 
-fn meeting_swap_residual(curve: &MeetingDateJumpOisCurve<f64>, maturity: f64, quote: f64) -> f64 {
-    let annuity = meeting_swap_annuity(curve, maturity);
-    quote * annuity - (1.0 - curve.discount_factor(maturity))
-}
-
-fn meeting_swap_residual_generic<T: Real>(
+fn meeting_swap_residual<T: Real>(
     curve: &MeetingDateJumpOisCurve<T>,
     maturity: f64,
     quote: f64,
@@ -1029,8 +982,7 @@ impl CalibratedMeetingJumpOisCurve {
             };
             for i in 0..n {
                 jt[(i, j)] =
-                    meeting_swap_residual_generic(&ad_curve, swap_maturities[i], swap_quotes[i]).d
-                        [0];
+                    meeting_swap_residual(&ad_curve, swap_maturities[i], swap_quotes[i]).d[0];
             }
         }
         // Quote derivatives are the payment annuities, not -I: F_i = q_i A_i

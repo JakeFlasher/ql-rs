@@ -1257,27 +1257,18 @@ impl DiscreteBarrierLrmSpec {
     }
 }
 
-/// Generates unbiased first- and second-order differential labels for a discrete
-/// `m`-step barrier option using `FirstStepBarrierLrm` (differentiating ONLY the
-/// first transition `p(X_{t_1} | X_0)` while freezing future increments `Z_2..Z_m`),
-/// achieving `O(1)` variance independent of the number of barrier steps `m` on `[t_1, T]`.
-pub fn generate_first_step_barrier_lrm_dataset(
+fn simulate_barrier_lrm_dataset(
     spec: &DiscreteBarrierLrmSpec,
+    dts: &[f64],
+    is_monitor: &[bool],
+    compute_naive_pw: bool,
 ) -> Result<DiscontinuousTrainingDataset, DiscontinuousDmlError> {
-    spec.validate()?;
     let m_samples = spec.n_samples;
-    let m_steps = spec.monitoring_times.len();
+    let n_steps = dts.len();
     let maturity = *spec.monitoring_times.last().unwrap_or(&1.0);
     let df = (-spec.rate * maturity).exp();
     let mu_rate = spec.rate - spec.div_yield - 0.5 * spec.vol * spec.vol;
     let rng = PhiloxRng::new(spec.seed);
-
-    let mut dts = Vec::with_capacity(m_steps);
-    let mut prev_t = 0.0;
-    for &t in &spec.monitoring_times {
-        dts.push(t - prev_t);
-        prev_t = t;
-    }
     let dt1 = dts[0];
     let sqrt_dt1 = dt1.sqrt();
 
@@ -1289,23 +1280,25 @@ pub fn generate_first_step_barrier_lrm_dataset(
     let mut unctrl_g = Vec::with_capacity(m_samples);
     let mut naive_pw = Vec::with_capacity(m_samples);
 
-    let mut z_steps = vec![0.0; m_steps];
+    let mut z_steps = vec![0.0; n_steps];
     for i in 0..m_samples {
         let u0 = rng.uniform4(i as u64, 0)[0];
         let s0 = spec.spot_lower + u0 * (spec.spot_upper - spec.spot_lower);
-        draw_normals(&rng, i as u64, 16, m_steps, &mut z_steps);
+        draw_normals(&rng, i as u64, 16, n_steps, &mut z_steps);
 
         let mut s = s0;
         let mut alive = true;
-        for k in 0..m_steps {
+        for k in 0..n_steps {
             let dt = dts[k];
             s *= (mu_rate * dt + spec.vol * dt.sqrt() * z_steps[k]).exp();
-            if spec.is_down_and_out {
-                if s <= spec.barrier {
+            if is_monitor[k] {
+                if spec.is_down_and_out {
+                    if s <= spec.barrier {
+                        alive = false;
+                    }
+                } else if s >= spec.barrier {
                     alive = false;
                 }
-            } else if s >= spec.barrier {
-                alive = false;
             }
         }
         let g = if alive {
@@ -1317,7 +1310,7 @@ pub fn generate_first_step_barrier_lrm_dataset(
         } else {
             0.0
         };
-        let pw = if alive && !spec.is_digital && s > spec.strike {
+        let pw = if compute_naive_pw && alive && !spec.is_digital && s > spec.strike {
             df * (s / s0)
         } else {
             0.0
@@ -1351,6 +1344,25 @@ pub fn generate_first_step_barrier_lrm_dataset(
     })
 }
 
+/// Generates unbiased first- and second-order differential labels for a discrete
+/// `m`-step barrier option using `FirstStepBarrierLrm` (differentiating ONLY the
+/// first transition `p(X_{t_1} | X_0)` while freezing future increments `Z_2..Z_m`),
+/// achieving `O(1)` variance independent of the number of barrier steps `m` on `[t_1, T]`.
+pub fn generate_first_step_barrier_lrm_dataset(
+    spec: &DiscreteBarrierLrmSpec,
+) -> Result<DiscontinuousTrainingDataset, DiscontinuousDmlError> {
+    spec.validate()?;
+    let m_steps = spec.monitoring_times.len();
+    let mut dts = Vec::with_capacity(m_steps);
+    let mut prev_t = 0.0;
+    for &t in &spec.monitoring_times {
+        dts.push(t - prev_t);
+        prev_t = t;
+    }
+    let is_monitor = vec![true; m_steps];
+    simulate_barrier_lrm_dataset(spec, &dts, &is_monitor, true)
+}
+
 /// Naive uniform-substep LRM baseline for a discrete barrier option: evolves `n_grid_steps`
 /// equal substeps of length `\delta t = T / n_grid_steps` from `t = 0` without collapsing
 /// the pre-barrier transition `[0, t_1]`, causing LRM score variance to grow linearly
@@ -1365,84 +1377,16 @@ pub fn generate_naive_substep_barrier_lrm_dataset(
             "n_grid_steps must be >= monitoring_times.len()".to_string(),
         ));
     }
-    let m_samples = spec.n_samples;
     let maturity = *spec.monitoring_times.last().unwrap_or(&1.0);
     let dt = maturity / (n_grid_steps as f64);
-    let sqrt_dt = dt.sqrt();
-    let df = (-spec.rate * maturity).exp();
-    let mu_rate = spec.rate - spec.div_yield - 0.5 * spec.vol * spec.vol;
-    let rng = PhiloxRng::new(spec.seed);
-
+    let dts = vec![dt; n_grid_steps];
     // Map each monitoring time to its nearest grid step index 1..=n_grid_steps.
     let mut is_monitor = vec![false; n_grid_steps];
     for &t in &spec.monitoring_times {
         let idx = ((t / dt).round() as usize).clamp(1, n_grid_steps) - 1;
         is_monitor[idx] = true;
     }
-
-    let mut states = Vec::with_capacity(m_samples);
-    let mut payoffs = Vec::with_capacity(m_samples);
-    let mut unctrl_d = Vec::with_capacity(m_samples);
-    let mut unctrl_g = Vec::with_capacity(m_samples);
-    let mut s1_vec = Vec::with_capacity(m_samples);
-    let mut s2_vec = Vec::with_capacity(m_samples);
-    let mut naive_pw = Vec::with_capacity(m_samples);
-
-    let mut z_grid = vec![0.0; n_grid_steps];
-    for i in 0..m_samples {
-        let u0 = rng.uniform4(i as u64, 0)[0];
-        let s0 = spec.spot_lower + u0 * (spec.spot_upper - spec.spot_lower);
-        draw_normals(&rng, i as u64, 16, n_grid_steps, &mut z_grid);
-
-        let mut s = s0;
-        let mut alive = true;
-        for k in 0..n_grid_steps {
-            s *= (mu_rate * dt + spec.vol * sqrt_dt * z_grid[k]).exp();
-            if is_monitor[k] {
-                if spec.is_down_and_out {
-                    if s <= spec.barrier {
-                        alive = false;
-                    }
-                } else if s >= spec.barrier {
-                    alive = false;
-                }
-            }
-        }
-        let g = if alive {
-            if spec.is_digital {
-                if s > spec.strike { df } else { 0.0 }
-            } else {
-                df * (s - spec.strike).max(0.0)
-            }
-        } else {
-            0.0
-        };
-        let z1 = z_grid[0];
-        let score1 = z1 / (s0 * spec.vol * sqrt_dt);
-        let score2 =
-            (z1 * z1 - 1.0 - spec.vol * sqrt_dt * z1) / (s0 * s0 * spec.vol * spec.vol * dt);
-
-        states.push(vec![s0]);
-        payoffs.push(g);
-        s1_vec.push(vec![score1]);
-        s2_vec.push(vec![vec![score2]]);
-        unctrl_d.push(vec![g * score1]);
-        unctrl_g.push(vec![vec![g * score2]]);
-        naive_pw.push(vec![0.0]);
-    }
-
-    let delta_labels = apply_loo_control_variate_1st_order(&states, &payoffs, &s1_vec, true)?;
-    let gamma_labels = apply_loo_control_variate_2nd_order(&states, &payoffs, &s2_vec, true)?;
-
-    Ok(DiscontinuousTrainingDataset {
-        states,
-        payoffs,
-        delta_labels,
-        gamma_labels,
-        uncontrolled_delta_labels: unctrl_d,
-        uncontrolled_gamma_labels: unctrl_g,
-        naive_pathwise_delta_labels: naive_pw,
-    })
+    simulate_barrier_lrm_dataset(spec, &dts, &is_monitor, false)
 }
 
 // ============================================================================
@@ -2877,49 +2821,16 @@ impl SecondOrderTwinNet {
         gamma_labels: &[Vec<Vec<f64>>],
         config: &SecondOrderTwinNetConfig,
     ) -> Result<Self, DiscontinuousDmlError> {
-        let m = states.len();
-        if m < 2 {
-            return Err(DiscontinuousDmlError::InsufficientSamples(format!(
-                "SecondOrderTwinNet::fit requires >= 2 samples, got {m}"
-            )));
-        }
-        let d = states[0].len();
-        if d == 0 {
-            return Err(DiscontinuousDmlError::InvalidInput(
-                "state dimension must be >= 1".to_string(),
-            ));
-        }
-        if payoffs.len() != m
-            || delta_labels.len() != m
-            || gamma_labels.len() != m
-            || states
-                .iter()
-                .any(|x| x.len() != d || x.iter().any(|v| !v.is_finite()))
-            || payoffs.iter().any(|y| !y.is_finite())
-            || delta_labels
-                .iter()
-                .any(|z| z.len() != d || z.iter().any(|v| !v.is_finite()))
-            || gamma_labels.iter().any(|g| {
-                g.len() != d
-                    || g.iter()
-                        .any(|r| r.len() != d || r.iter().any(|v| !v.is_finite()))
-            })
-        {
-            return Err(DiscontinuousDmlError::InvalidInput(
-                "mismatched or non-finite training arrays in SecondOrderTwinNet::fit".to_string(),
-            ));
-        }
-        if !config.w_value.is_finite()
-            || !config.w_delta.is_finite()
-            || !config.w_gamma.is_finite()
-            || !config.ridge.is_finite()
+        let (m, d) = validate_second_order_dataset(
+            states,
+            payoffs,
+            delta_labels,
+            gamma_labels,
+            "SecondOrderTwinNet::fit",
+        )?;
+        if !valid_loss_weights(config.w_value, config.w_delta, config.w_gamma, config.ridge)
             || !config.learning_rate.is_finite()
             || !config.min_learning_rate.is_finite()
-            || config.w_value < 0.0
-            || config.w_delta < 0.0
-            || config.w_gamma < 0.0
-            || (config.w_value + config.w_delta + config.w_gamma <= 0.0)
-            || config.ridge < 0.0
             || config.learning_rate <= 0.0
             || config.min_learning_rate < 0.0
         {
@@ -2934,32 +2845,8 @@ impl SecondOrderTwinNet {
             config.activation,
             config.seed,
         )?;
-        let x_mean: Vec<f64> = (0..d)
-            .map(|j| states.iter().map(|x| x[j]).sum::<f64>() / (m as f64))
-            .collect();
-        let x_std: Vec<f64> = (0..d)
-            .map(|j| {
-                let var = states
-                    .iter()
-                    .map(|x| {
-                        let u = x[j] - x_mean[j];
-                        u * u
-                    })
-                    .sum::<f64>()
-                    / (m as f64);
-                var.sqrt().max(1e-6)
-            })
-            .collect();
-        let y_mean = payoffs.iter().sum::<f64>() / (m as f64);
-        let y_var = payoffs
-            .iter()
-            .map(|&y| {
-                let u = y - y_mean;
-                u * u
-            })
-            .sum::<f64>()
-            / (m as f64);
-        let y_std = y_var.sqrt().max(1e-6);
+        let (x_mean, x_std) = state_mean_and_std(states, d);
+        let (y_mean, y_std) = mean_and_std_1d(payoffs.iter().copied(), m);
 
         net.x_mean = x_mean;
         net.x_std = x_std.clone();
@@ -3266,74 +3153,38 @@ impl GammaDiffPolynomialRegressor {
         gamma_labels: &[Vec<Vec<f64>>],
         config: &GammaDiffPolynomialConfig,
     ) -> Result<Self, DiscontinuousDmlError> {
-        let m = states.len();
-        if m < 2 {
-            return Err(DiscontinuousDmlError::InsufficientSamples(format!(
-                "GammaDiffPolynomialRegressor::fit requires >= 2 samples, got {m}"
-            )));
-        }
-        let d = states[0].len();
-        if d == 0 || config.degree == 0 || config.degree > 10 {
+        let (m, d) = validate_second_order_dataset(
+            states,
+            payoffs,
+            delta_labels,
+            gamma_labels,
+            "GammaDiffPolynomialRegressor::fit",
+        )?;
+        if config.degree == 0 || config.degree > 10 {
             return Err(DiscontinuousDmlError::InvalidInput(
                 "require d >= 1 and polynomial degree in 1..=10".to_string(),
             ));
         }
-        if payoffs.len() != m
-            || delta_labels.len() != m
-            || gamma_labels.len() != m
-            || states
-                .iter()
-                .any(|x| x.len() != d || x.iter().any(|v| !v.is_finite()))
-            || payoffs.iter().any(|y| !y.is_finite())
-            || delta_labels
-                .iter()
-                .any(|z| z.len() != d || z.iter().any(|v| !v.is_finite()))
-            || gamma_labels.iter().any(|g| {
-                g.len() != d
-                    || g.iter()
-                        .any(|r| r.len() != d || r.iter().any(|v| !v.is_finite()))
-            })
-            || !config.w_value.is_finite()
-            || !config.w_delta.is_finite()
-            || !config.w_gamma.is_finite()
-            || !config.ridge.is_finite()
-            || config.w_value < 0.0
-            || config.w_delta < 0.0
-            || config.w_gamma < 0.0
-            || (config.w_value + config.w_delta + config.w_gamma <= 0.0)
-            || config.ridge < 0.0
-        {
+        if !valid_loss_weights(config.w_value, config.w_delta, config.w_gamma, config.ridge) {
             return Err(DiscontinuousDmlError::InvalidInput(
                 "invalid dimensions, weights, or non-finite values in GammaDiffPolynomialRegressor::fit"
                     .to_string(),
             ));
         }
 
-        let mean: Vec<f64> = (0..d)
-            .map(|j| states.iter().map(|x| x[j]).sum::<f64>() / (m as f64))
-            .collect();
-        let scale: Vec<f64> = (0..d)
-            .map(|j| match config.basis {
-                PolynomialBasisKind::Chebyshev => {
-                    let half_span = states
+        let (mean, std) = state_mean_and_std(states, d);
+        let scale: Vec<f64> = match config.basis {
+            PolynomialBasisKind::Chebyshev => (0..d)
+                .map(|j| {
+                    states
                         .iter()
                         .map(|x| (x[j] - mean[j]).abs())
-                        .fold(0.0_f64, f64::max);
-                    half_span.max(1e-6)
-                }
-                PolynomialBasisKind::Monomial | PolynomialBasisKind::Hermite => {
-                    let var = states
-                        .iter()
-                        .map(|x| {
-                            let u = x[j] - mean[j];
-                            u * u
-                        })
-                        .sum::<f64>()
-                        / (m as f64);
-                    var.sqrt().max(1e-6)
-                }
-            })
-            .collect();
+                        .fold(0.0_f64, f64::max)
+                        .max(1e-6)
+                })
+                .collect(),
+            PolynomialBasisKind::Monomial | PolynomialBasisKind::Hermite => std,
+        };
 
         let multi_indices = crate::regression::enumerate_total_degree(d, config.degree);
         let k_len = multi_indices.len();
@@ -3488,4 +3339,82 @@ impl GammaDiffPolynomialRegressor {
         }
         Ok((val, delta, gamma))
     }
+}
+
+fn validate_second_order_dataset(
+    states: &[Vec<f64>],
+    payoffs: &[f64],
+    delta_labels: &[Vec<f64>],
+    gamma_labels: &[Vec<Vec<f64>>],
+    caller: &str,
+) -> Result<(usize, usize), DiscontinuousDmlError> {
+    let m = states.len();
+    if m < 2 {
+        return Err(DiscontinuousDmlError::InsufficientSamples(format!(
+            "{caller} requires >= 2 samples, got {m}"
+        )));
+    }
+    let d = states[0].len();
+    if d == 0 {
+        return Err(DiscontinuousDmlError::InvalidInput(
+            "state dimension must be >= 1".to_string(),
+        ));
+    }
+    if payoffs.len() != m
+        || delta_labels.len() != m
+        || gamma_labels.len() != m
+        || states
+            .iter()
+            .any(|x| x.len() != d || x.iter().any(|v| !v.is_finite()))
+        || payoffs.iter().any(|y| !y.is_finite())
+        || delta_labels
+            .iter()
+            .any(|z| z.len() != d || z.iter().any(|v| !v.is_finite()))
+        || gamma_labels.iter().any(|g| {
+            g.len() != d
+                || g.iter()
+                    .any(|r| r.len() != d || r.iter().any(|v| !v.is_finite()))
+        })
+    {
+        return Err(DiscontinuousDmlError::InvalidInput(format!(
+            "mismatched or non-finite training arrays in {caller}"
+        )));
+    }
+    Ok((m, d))
+}
+
+fn valid_loss_weights(w_value: f64, w_delta: f64, w_gamma: f64, ridge: f64) -> bool {
+    w_value.is_finite()
+        && w_delta.is_finite()
+        && w_gamma.is_finite()
+        && ridge.is_finite()
+        && w_value >= 0.0
+        && w_delta >= 0.0
+        && w_gamma >= 0.0
+        && (w_value + w_delta + w_gamma > 0.0)
+        && ridge >= 0.0
+}
+
+fn mean_and_std_1d(vals: impl Iterator<Item = f64> + Clone, m: usize) -> (f64, f64) {
+    let mean = vals.clone().sum::<f64>() / (m as f64);
+    let var = vals
+        .map(|v| {
+            let u = v - mean;
+            u * u
+        })
+        .sum::<f64>()
+        / (m as f64);
+    (mean, var.sqrt().max(1e-6))
+}
+
+fn state_mean_and_std(states: &[Vec<f64>], d: usize) -> (Vec<f64>, Vec<f64>) {
+    let m = states.len();
+    let mut means = Vec::with_capacity(d);
+    let mut stds = Vec::with_capacity(d);
+    for j in 0..d {
+        let (mean, std) = mean_and_std_1d(states.iter().map(|x| x[j]), m);
+        means.push(mean);
+        stds.push(std);
+    }
+    (means, stds)
 }

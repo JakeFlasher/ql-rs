@@ -1,3 +1,5 @@
+mod common;
+use common::d;
 use ql_ad::Dual;
 use ql_curves::{FlatForwardCurve, SwapValuationDates};
 use ql_inflation::{
@@ -8,9 +10,6 @@ use ql_inflation::{
 };
 use ql_time::{Date, DayCounter};
 
-fn d(y: i32, m: u8, j: u8) -> Date {
-    Date::from_ymd(y, m, j).unwrap()
-}
 fn ref_date() -> Date {
     d(2024, 3, 15)
 }

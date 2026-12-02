@@ -1,4 +1,7 @@
-use ql_curves::{FixingPolicy, IndexFixings, RateIndex, YieldTermStructure};
+mod common;
+
+use common::{Curve, close, d};
+use ql_curves::{FixingPolicy, IndexFixings, RateIndex};
 use ql_instruments::{DatedIborSwap, DatedIborSwapTerms, IndexMarket, SwapPayment, SwapType};
 use ql_models::HullWhite1F;
 use ql_rates::{
@@ -10,9 +13,6 @@ use ql_time::{
     DayCounter as Dc, Period, ScheduleBuilder,
 };
 use std::sync::Arc;
-fn d(y: i32, m: u8, j: u8) -> Date {
-    Date::from_ymd(y, m, j).unwrap()
-}
 fn model() -> G2PlusPlus<f64> {
     G2PlusPlus {
         a: 0.08,
@@ -29,23 +29,8 @@ fn grid(n: usize) -> G2SwaptionGrid {
         std_devs: 7.5,
     }
 }
-fn close(x: f64, y: f64, t: f64) {
-    assert!((x - y).abs() < t, "{x} vs {y} (tol {t})");
-}
-struct Curve(Date, f64);
-impl YieldTermStructure for Curve {
-    fn reference_date(&self) -> Date {
-        self.0
-    }
-    fn discount_factor(&self, t: f64) -> f64 {
-        (-(self.1 + 0.003 * t) * t).exp()
-    }
-    fn zero_rate(&self, t: f64) -> f64 {
-        self.1 + 0.003 * t
-    }
-    fn instantaneous_forward(&self, t: f64) -> f64 {
-        self.1 + 0.006 * t
-    }
+fn curve(origin: Date, r: f64) -> Curve {
+    Curve::new(origin, r, 0.006)
 }
 struct Case {
     opt: DatedBermudanSwaption,
@@ -56,7 +41,7 @@ struct Case {
 impl Case {
     fn market(&self) -> IndexMarket<'_, Curve> {
         IndexMarket {
-            as_of: self.ds.0,
+            as_of: self.ds.origin,
             history: &self.h,
             policy: FixingPolicy::default(),
             forward: &self.fw,
@@ -192,8 +177,8 @@ fn case(calendar: bool, multi: bool, basis: f64, known: Option<f64>) -> Case {
         opt: DatedBermudanSwaption::new(swap, rights, 0.031, 1., if calendar { 0.002 } else { 0. })
             .unwrap(),
         h,
-        ds: Curve(now, 0.012),
-        fw: Curve(now, 0.012 + basis),
+        ds: curve(now, 0.012),
+        fw: curve(now, 0.012 + basis),
     }
 }
 
@@ -228,11 +213,11 @@ fn independent_basis_and_actual_target_stubs_affect_early_exercise() {
     let multi = case(false, true, 0.008, None).value(&m, grid(101)).unwrap();
     close(multi, 36386.35330667884, 90.);
     let mut discount_shift = case(false, true, 0., None);
-    discount_shift.ds.1 += 0.004; // Forecast remains unchanged.
+    discount_shift.ds.r += 0.004; // Forecast remains unchanged.
     let price = discount_shift.value(&m, grid(101)).unwrap();
     close(price, 19164.09739711643, 65.);
-    let origin = discount_shift.ds.0.add_days(-30);
-    let old_reference = Curve(origin, discount_shift.ds.1 - 0.006 * 30. / 365.);
+    let origin = discount_shift.ds.origin.add_days(-30);
+    let old_reference = curve(origin, discount_shift.ds.r - 0.006 * 30. / 365.);
     let same = discount_shift
         .opt
         .price_g2(
@@ -366,8 +351,8 @@ fn payment_date_measure_adjustment_matches_independent_g2_bond_integration() {
         .unwrap(),
     );
     let history = IndexFixings::empty(&index);
-    let ds = Curve(now, 0.012);
-    let f = Curve(now, 0.024);
+    let ds = curve(now, 0.012);
+    let f = curve(now, 0.024);
     let market = IndexMarket {
         as_of: now,
         history: &history,

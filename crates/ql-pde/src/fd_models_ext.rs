@@ -120,6 +120,243 @@ fn is_exercise_active(exercise: &FdExerciseStyle, t_phys: f64, expiry: f64) -> b
     }
 }
 
+pub(crate) fn build_spot_cell_averaged_payoff(
+    spot_nodes: &[f64],
+    strike: f64,
+    is_call: bool,
+    symmetric: bool,
+) -> (Vec<f64>, Vec<f64>) {
+    let n = spot_nodes.len();
+    let mut payoff = vec![0.0; n];
+    let mut intrinsic = vec![0.0; n];
+    for i in 0..n {
+        let s = spot_nodes[i];
+        intrinsic[i] = if is_call {
+            (s - strike).max(0.0)
+        } else {
+            (strike - s).max(0.0)
+        };
+        payoff[i] = if i == 0 || i == n - 1 {
+            intrinsic[i]
+        } else {
+            let (sl, sr, w) = if symmetric {
+                let h = (s - spot_nodes[i - 1])
+                    .min(spot_nodes[i + 1] - s)
+                    .max(1e-14);
+                (s - 0.5 * h, s + 0.5 * h, h)
+            } else {
+                let sl = 0.5 * (spot_nodes[i - 1] + s);
+                let sr = 0.5 * (s + spot_nodes[i + 1]);
+                (sl, sr, (sr - sl).max(1e-14))
+            };
+            if is_call {
+                let a = sl.max(strike);
+                if sr <= strike {
+                    0.0
+                } else {
+                    (0.5 * (sr + a) - strike) * (sr - a) / w
+                }
+            } else {
+                let b = sr.min(strike);
+                if sl >= strike {
+                    0.0
+                } else {
+                    (strike - 0.5 * (sl + b)) * (b - sl) / w
+                }
+            }
+        };
+    }
+    (payoff, intrinsic)
+}
+
+fn build_log_spot_cell_averaged_payoff(
+    x_nodes: &[f64],
+    spot_nodes: &[f64],
+    strike: f64,
+    is_call: bool,
+    n_second: usize,
+) -> (Vec<f64>, Vec<f64>) {
+    let nx = x_nodes.len();
+    let xk = strike.ln();
+    let mut u = vec![0.0; nx * n_second];
+    let mut intrinsic = vec![0.0; nx];
+    for i in 0..nx {
+        let s = spot_nodes[i];
+        intrinsic[i] = if is_call {
+            (s - strike).max(0.0)
+        } else {
+            (strike - s).max(0.0)
+        };
+        let pay = if i == 0 || i == nx - 1 {
+            intrinsic[i]
+        } else {
+            let xl = 0.5 * (x_nodes[i - 1] + x_nodes[i]);
+            let xr = 0.5 * (x_nodes[i] + x_nodes[i + 1]);
+            let w = (xr - xl).max(1e-14);
+            if is_call {
+                let a = xl.max(xk);
+                if xr <= xk {
+                    0.0
+                } else {
+                    (xr.exp() - a.exp() - strike * (xr - a)) / w
+                }
+            } else {
+                let b = xr.min(xk);
+                if xl >= xk {
+                    0.0
+                } else {
+                    (strike * (b - xl) - (b.exp() - xl.exp())) / w
+                }
+            }
+        };
+        u[i * n_second..(i + 1) * n_second].fill(pay);
+    }
+    (u, intrinsic)
+}
+
+#[inline]
+fn damp_steps_1d(scheme: Fd1dScheme) -> usize {
+    match scheme {
+        Fd1dScheme::TrBdf2 => 1,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps } => rannacher_steps,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rollback_1d_tridiag(
+    u: &mut Vec<f64>,
+    op: &TridiagOp1D<f64>,
+    steps: &[(f64, f64, bool)],
+    expiry: f64,
+    scheme: Fd1dScheme,
+    dirichlet_bc: Option<&dyn Fn(f64) -> (f64, f64)>,
+    mut post_step: impl FnMut(f64, &mut [f64]),
+) -> Result<(Vec<f64>, f64), PdeError> {
+    let nx = u.len();
+    let trbdf2 = TrBdf2Stepper::default();
+    let mut lu = vec![0.0; nx];
+    let mut rhs = vec![0.0; nx];
+    let mut next_u = vec![0.0; nx];
+    let mut c_scratch = vec![0.0; nx];
+    let mut prev_u = u.clone();
+    let mut last_dt = 1.0;
+
+    for &(t_from, t_to, is_damp) in steps {
+        let h = t_from - t_to;
+        last_dt = h;
+        prev_u.copy_from_slice(u);
+        let tau_to = expiry - t_to;
+
+        if is_damp {
+            if let Some(bc) = dirichlet_bc {
+                let (b_lo, b_hi) = bc(tau_to);
+                rhs.copy_from_slice(u);
+                rhs[0] = b_lo;
+                rhs[nx - 1] = b_hi;
+                op.solve_implicit(&rhs, h, false, &mut next_u, &mut c_scratch);
+                next_u[0] = b_lo;
+                next_u[nx - 1] = b_hi;
+            } else {
+                op.solve_implicit(u, h, false, &mut next_u, &mut c_scratch);
+            }
+            std::mem::swap(u, &mut next_u);
+        } else {
+            match scheme {
+                Fd1dScheme::TrBdf2 => {
+                    if let Some(bc) = dirichlet_bc {
+                        let tau_from = expiry - t_from;
+                        trbdf2.step_1d_with(u, tau_from, h, |tau_sub, op_sub| {
+                            op_sub.lower.copy_from_slice(&op.lower);
+                            op_sub.diag.copy_from_slice(&op.diag);
+                            op_sub.upper.copy_from_slice(&op.upper);
+                            op_sub.forcing.fill(0.0);
+                            let (b_lo, b_hi) = bc(tau_sub);
+                            // Dirichlet boundary rows via interior coupling moved to forcing.
+                            let l1 = op_sub.lower[1];
+                            let un2 = op_sub.upper[nx - 2];
+                            op_sub.lower[1] = 0.0;
+                            op_sub.upper[nx - 2] = 0.0;
+                            op_sub.forcing[1] = l1 * b_lo;
+                            op_sub.forcing[nx - 2] = un2 * b_hi;
+                        })?;
+                        let (b_lo, b_hi) = bc(tau_to);
+                        u[0] = b_lo;
+                        u[nx - 1] = b_hi;
+                    } else {
+                        trbdf2.step_1d(u, h, op)?;
+                    }
+                }
+                Fd1dScheme::CrankNicolsonRannacher { .. } => {
+                    if let Some(bc) = dirichlet_bc {
+                        let (b_lo_from, b_hi_from) = bc(expiry - t_from);
+                        u[0] = b_lo_from;
+                        u[nx - 1] = b_hi_from;
+                    }
+                    op.apply_into(u, &mut lu);
+                    for i in 0..nx {
+                        rhs[i] = u[i] + 0.5 * h * lu[i];
+                    }
+                    if let Some(bc) = dirichlet_bc {
+                        let (b_lo, b_hi) = bc(tau_to);
+                        rhs[0] = b_lo;
+                        rhs[nx - 1] = b_hi;
+                        op.solve_implicit(&rhs, 0.5 * h, false, &mut next_u, &mut c_scratch);
+                        next_u[0] = b_lo;
+                        next_u[nx - 1] = b_hi;
+                    } else {
+                        op.solve_implicit(&rhs, 0.5 * h, false, &mut next_u, &mut c_scratch);
+                    }
+                    std::mem::swap(u, &mut next_u);
+                }
+            }
+        }
+
+        post_step(t_to, u);
+    }
+
+    Ok((prev_u, last_dt))
+}
+
+/// Build the 1D CIR/Feller tridiagonal operator
+/// $\kappa(\theta - v)\partial_v + \frac{1}{2}\sigma^2 v \partial_{vv} - \text{half\_discount}(v)$
+/// with upwind inflow/outflow boundary stencils at $v_0$ and $v_{n-1}$.
+fn build_cir_feller_tridiag_op(
+    grid: &SinhGrid1D,
+    kappa: f64,
+    theta: f64,
+    sigma: f64,
+    half_discount: impl Fn(f64) -> f64,
+) -> TridiagOp1D<f64> {
+    let n = grid.nodes.len();
+    let mut op = TridiagOp1D::new(n);
+    let half_s2 = 0.5 * sigma * sigma;
+    let d0 = grid.nodes[1] - grid.nodes[0];
+    let mu0 = kappa * (theta - grid.nodes[0]);
+    op.lower[0] = 0.0;
+    op.diag[0] = -mu0 / d0 - half_discount(grid.nodes[0]);
+    op.upper[0] = mu0 / d0;
+    for j in 1..n - 1 {
+        let v = grid.nodes[j];
+        let mu = kappa * (theta - v);
+        let diff = half_s2 * v;
+        op.lower[j] = mu * grid.first_minus[j] + diff * grid.second_minus[j];
+        op.diag[j] = mu * grid.first_zero[j] + diff * grid.second_zero[j] - half_discount(v);
+        op.upper[j] = mu * grid.first_plus[j] + diff * grid.second_plus[j];
+    }
+    let dm = grid.nodes[n - 1] - grid.nodes[n - 2];
+    let v_last = grid.nodes[n - 1];
+    let mun = kappa * (theta - v_last);
+    if mun < 0.0 {
+        op.lower[n - 1] = -mun / dm;
+        op.diag[n - 1] = mun / dm - half_discount(v_last);
+    } else {
+        op.lower[n - 1] = 0.0;
+        op.diag[n - 1] = -half_discount(v_last);
+    }
+    op.upper[n - 1] = 0.0;
+    op
+}
+
 pub(crate) fn lagrange_1d_jet(nodes: &[f64], values: &[f64], x: f64) -> (f64, f64, f64) {
     let n = nodes.len();
     let j = nodes.partition_point(|&nd| nd < x).clamp(1, n - 2);
@@ -341,48 +578,15 @@ pub fn price_fd_cev_vanilla(spec: &FdCevVanillaSpec) -> Result<FdValuation, PdeE
     let nx = f_nodes.len();
 
     // Cell-averaged terminal payoff on F-cells around K.
-    let mut u = vec![0.0; nx];
-    let mut intrinsic = vec![0.0; nx];
-    for i in 0..nx {
-        let f = f_nodes[i];
-        intrinsic[i] = if spec.is_call {
-            (f - spec.strike).max(0.0)
-        } else {
-            (spec.strike - f).max(0.0)
-        };
-        if i == 0 || i == nx - 1 {
-            u[i] = intrinsic[i];
-        } else {
-            let fl = 0.5 * (f_nodes[i - 1] + f);
-            let fr = 0.5 * (f + f_nodes[i + 1]);
-            let w = (fr - fl).max(1e-14);
-            u[i] = if spec.is_call {
-                let a = fl.max(spec.strike);
-                if fr <= spec.strike {
-                    0.0
-                } else {
-                    (0.5 * (fr + a) - spec.strike) * (fr - a) / w
-                }
-            } else {
-                let b = fr.min(spec.strike);
-                if fl >= spec.strike {
-                    0.0
-                } else {
-                    (spec.strike - 0.5 * (fl + b)) * (b - fl) / w
-                }
-            };
-        }
-    }
+    let (mut u, intrinsic) =
+        build_spot_cell_averaged_payoff(f_nodes, spec.strike, spec.is_call, false);
 
     let mandatory: &[f64] = match &spec.exercise {
         FdExerciseStyle::Bermudan(d) => d.as_slice(),
         _ => &[],
     };
-    let damp = match spec.scheme {
-        Fd1dScheme::TrBdf2 => 1,
-        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps } => rannacher_steps,
-    };
-    let steps = build_aligned_time_steps(spec.expiry, spec.nt, mandatory, damp);
+    let steps =
+        build_aligned_time_steps(spec.expiry, spec.nt, mandatory, damp_steps_1d(spec.scheme));
 
     let upper_bc = |tau: f64| -> f64 {
         let t_rem = tau.max(1e-8);
@@ -423,95 +627,33 @@ pub fn price_fd_cev_vanilla(spec: &FdCevVanillaSpec) -> Result<FdValuation, PdeE
             eur
         }
     };
+    let bc = |tau: f64| (lower_bc(tau), upper_bc(tau));
 
-    let build_op = |tau_phys: f64, op: &mut TridiagOp1D<f64>| {
-        let tau = spec.expiry - tau_phys;
-        op.lower.fill(0.0);
-        op.diag.fill(0.0);
-        op.upper.fill(0.0);
-        op.forcing.fill(0.0);
-        for i in 1..nx - 1 {
-            let f = f_nodes[i].max(1e-12);
-            let diff = 0.5 * spec.alpha * spec.alpha * f.powf(2.0 * spec.beta);
-            let mu = spec.carry_rate * f;
-            op.lower[i] = mu * grid.first_minus[i] + diff * grid.second_minus[i];
-            op.diag[i] = mu * grid.first_zero[i] + diff * grid.second_zero[i] - spec.rate;
-            op.upper[i] = mu * grid.first_plus[i] + diff * grid.second_plus[i];
-        }
-        let _ = tau;
-    };
-
-    let trbdf2 = TrBdf2Stepper::default();
     let mut op = TridiagOp1D::new(nx);
-    let mut lu = vec![0.0; nx];
-    let mut rhs = vec![0.0; nx];
-    let mut next_u = vec![0.0; nx];
-    let mut c_scratch = vec![0.0; nx];
-    let mut prev_u_for_theta = u.clone();
-    let mut last_dt = 1.0;
-
-    for &(t_from, t_to, is_damp) in &steps {
-        let h = t_from - t_to;
-        last_dt = h;
-        prev_u_for_theta.copy_from_slice(&u);
-        let tau_to = spec.expiry - t_to;
-
-        if is_damp {
-            build_op(t_to, &mut op);
-            rhs.copy_from_slice(&u);
-            rhs[0] = lower_bc(tau_to);
-            rhs[nx - 1] = upper_bc(tau_to);
-            op.solve_implicit(&rhs, h, false, &mut next_u, &mut c_scratch);
-            next_u[0] = rhs[0];
-            next_u[nx - 1] = rhs[nx - 1];
-            std::mem::swap(&mut u, &mut next_u);
-        } else {
-            match spec.scheme {
-                Fd1dScheme::TrBdf2 => {
-                    let tau_from = spec.expiry - t_from;
-                    trbdf2.step_1d_with(&mut u, tau_from, h, |tau_sub, op_sub| {
-                        build_op(spec.expiry - tau_sub, op_sub);
-                        let b_lo = lower_bc(tau_sub);
-                        let b_hi = upper_bc(tau_sub);
-                        // Dirichlet boundary rows via interior coupling moved to forcing.
-                        let l1 = op_sub.lower[1];
-                        let un2 = op_sub.upper[nx - 2];
-                        op_sub.lower[1] = 0.0;
-                        op_sub.upper[nx - 2] = 0.0;
-                        op_sub.forcing[1] = l1 * b_lo;
-                        op_sub.forcing[nx - 2] = un2 * b_hi;
-                    })?;
-                    u[0] = lower_bc(tau_to);
-                    u[nx - 1] = upper_bc(tau_to);
-                }
-                Fd1dScheme::CrankNicolsonRannacher { .. } => {
-                    let tau_from = spec.expiry - t_from;
-                    u[0] = lower_bc(tau_from);
-                    u[nx - 1] = upper_bc(tau_from);
-                    build_op(t_from, &mut op);
-                    op.apply_into(&u, &mut lu);
-                    for i in 1..nx - 1 {
-                        rhs[i] = u[i] + 0.5 * h * lu[i];
-                    }
-                    let b_lo = lower_bc(tau_to);
-                    let b_hi = upper_bc(tau_to);
-                    rhs[0] = b_lo;
-                    rhs[nx - 1] = b_hi;
-                    build_op(t_to, &mut op);
-                    op.solve_implicit(&rhs, 0.5 * h, false, &mut next_u, &mut c_scratch);
-                    next_u[0] = b_lo;
-                    next_u[nx - 1] = b_hi;
-                    std::mem::swap(&mut u, &mut next_u);
-                }
-            }
-        }
-
-        if is_exercise_active(&spec.exercise, t_to, spec.expiry) {
-            for i in 0..nx {
-                u[i] = u[i].max(intrinsic[i]);
-            }
-        }
+    for i in 1..nx - 1 {
+        let f = f_nodes[i].max(1e-12);
+        let diff = 0.5 * spec.alpha * spec.alpha * f.powf(2.0 * spec.beta);
+        let mu = spec.carry_rate * f;
+        op.lower[i] = mu * grid.first_minus[i] + diff * grid.second_minus[i];
+        op.diag[i] = mu * grid.first_zero[i] + diff * grid.second_zero[i] - spec.rate;
+        op.upper[i] = mu * grid.first_plus[i] + diff * grid.second_plus[i];
     }
+
+    let (prev_u_for_theta, last_dt) = rollback_1d_tridiag(
+        &mut u,
+        &op,
+        &steps,
+        spec.expiry,
+        spec.scheme,
+        Some(&bc),
+        |t_to, u_slice| {
+            if is_exercise_active(&spec.exercise, t_to, spec.expiry) {
+                for i in 0..nx {
+                    u_slice[i] = u_slice[i].max(intrinsic[i]);
+                }
+            }
+        },
+    )?;
 
     let (price, delta, gamma) = lagrange_1d_jet(f_nodes, &u, spec.f0);
     let (prev_price, _, _) = lagrange_1d_jet(f_nodes, &prev_u_for_theta, spec.f0);
@@ -654,41 +796,8 @@ pub fn price_fd_cir_vanilla(spec: &FdCirVanillaSpec) -> Result<FdValuation, PdeE
     let nr = rg.nodes.len();
     let spot_nodes: Vec<f64> = xg.nodes.iter().map(|&x| x.exp()).collect();
 
-    let mut u = vec![0.0; nx * nr];
-    let mut intrinsic = vec![0.0; nx];
-    for i in 0..nx {
-        let s = spot_nodes[i];
-        intrinsic[i] = if spec.is_call {
-            (s - spec.strike).max(0.0)
-        } else {
-            (spec.strike - s).max(0.0)
-        };
-        let pay = if i == 0 || i == nx - 1 {
-            intrinsic[i]
-        } else {
-            let xl = 0.5 * (xg.nodes[i - 1] + xg.nodes[i]);
-            let xr = 0.5 * (xg.nodes[i] + xg.nodes[i + 1]);
-            let w = (xr - xl).max(1e-14);
-            if spec.is_call {
-                let a = xl.max(xk);
-                if xr <= xk {
-                    0.0
-                } else {
-                    (xr.exp() - a.exp() - spec.strike * (xr - a)) / w
-                }
-            } else {
-                let b = xr.min(xk);
-                if xl >= xk {
-                    0.0
-                } else {
-                    (spec.strike * (b - xl) - (b.exp() - xl.exp())) / w
-                }
-            }
-        };
-        for j in 0..nr {
-            u[i * nr + j] = pay;
-        }
-    }
+    let (mut u, intrinsic) =
+        build_log_spot_cell_averaged_payoff(&xg.nodes, &spot_nodes, spec.strike, spec.is_call, nr);
 
     let mandatory: &[f64] = match &spec.exercise {
         FdExerciseStyle::Bermudan(d) => d.as_slice(),
@@ -697,13 +806,14 @@ pub fn price_fd_cir_vanilla(spec: &FdCirVanillaSpec) -> Result<FdValuation, PdeE
     let steps = build_aligned_time_steps(spec.expiry, spec.nt, mandatory, spec.rannacher_steps);
     let ds_low = spot_nodes[1] - spot_nodes[0];
     let ds_high = spot_nodes[nx - 1] - spot_nodes[nx - 2];
+    let op_r =
+        build_cir_feller_tridiag_op(&rg, spec.kappa_r, spec.theta_r, spec.sigma_r, |r| 0.5 * r);
 
     let apply_cir = |state: &[f64], a0: &mut [f64], a1: &mut [f64], a2: &mut [f64]| {
         a0.fill(0.0);
         a1.fill(0.0);
         a2.fill(0.0);
         let half_ss2 = 0.5 * spec.sigma_s * spec.sigma_s;
-        let half_sr2 = 0.5 * spec.sigma_r * spec.sigma_r;
 
         for j in 0..nr {
             let r = rg.nodes[j];
@@ -729,35 +839,13 @@ pub fn price_fd_cir_vanilla(spec: &FdCirVanillaSpec) -> Result<FdValuation, PdeE
         }
 
         for i in 0..nx {
-            for j in 0..nr {
-                let id = i * nr + j;
-                let r = rg.nodes[j];
-                let half_r = 0.5 * r;
-                let mu_r = spec.kappa_r * (spec.theta_r - r);
-                if j == 0 {
-                    let dr0 = rg.nodes[1] - rg.nodes[0];
-                    a2[id] = mu_r * (state[i * nr + 1] - state[id]) / dr0 - half_r * state[id];
-                } else if j == nr - 1 {
-                    let drm = rg.nodes[nr - 1] - rg.nodes[nr - 2];
-                    if mu_r < 0.0 {
-                        a2[id] =
-                            mu_r * (state[id] - state[i * nr + nr - 2]) / drm - half_r * state[id];
-                    } else {
-                        a2[id] = -half_r * state[id];
-                    }
-                } else {
-                    let diff_r = half_sr2 * r;
-                    a2[id] = (mu_r * rg.first_minus[j] + diff_r * rg.second_minus[j])
-                        * state[i * nr + j - 1]
-                        + (mu_r * rg.first_zero[j] + diff_r * rg.second_zero[j] - half_r)
-                            * state[id]
-                        + (mu_r * rg.first_plus[j] + diff_r * rg.second_plus[j])
-                            * state[i * nr + j + 1];
-                }
-
-                if i > 0 && i < nx - 1 && j > 0 && j < nr - 1 {
-                    let cross = spec.rho * spec.sigma_s * spec.sigma_r * r.max(0.0).sqrt();
-                    let xa = [xg.first_minus[i], xg.first_zero[i], xg.first_plus[i]];
+            op_r.apply_into(&state[i * nr..(i + 1) * nr], &mut a2[i * nr..(i + 1) * nr]);
+            if i > 0 && i < nx - 1 {
+                let xa = [xg.first_minus[i], xg.first_zero[i], xg.first_plus[i]];
+                for j in 1..nr - 1 {
+                    let id = i * nr + j;
+                    let cross =
+                        spec.rho * spec.sigma_s * spec.sigma_r * rg.nodes[j].max(0.0).sqrt();
                     let ra = [rg.first_minus[j], rg.first_zero[j], rg.first_plus[j]];
                     for (di, &wx) in xa.iter().enumerate() {
                         for (dj, &wr) in ra.iter().enumerate() {
@@ -770,7 +858,6 @@ pub fn price_fd_cir_vanilla(spec: &FdCirVanillaSpec) -> Result<FdValuation, PdeE
     };
 
     let mut op_x = TridiagOp1D::new(nx);
-    let mut op_r = TridiagOp1D::new(nr);
     let mut col_rhs = vec![0.0; nx];
     let mut col_sol = vec![0.0; nx];
     let mut c_scratch_x = vec![0.0; nx];
@@ -807,30 +894,6 @@ pub fn price_fd_cir_vanilla(spec: &FdCirVanillaSpec) -> Result<FdValuation, PdeE
     };
 
     let mut sweep_r = |rhs: &[f64], out: &mut [f64], s: f64| {
-        let half_sr2 = 0.5 * spec.sigma_r * spec.sigma_r;
-        let dr0 = rg.nodes[1] - rg.nodes[0];
-        let mu0 = spec.kappa_r * (spec.theta_r - rg.nodes[0]);
-        op_r.lower[0] = 0.0;
-        op_r.diag[0] = -mu0 / dr0 - 0.5 * rg.nodes[0];
-        op_r.upper[0] = mu0 / dr0;
-        for j in 1..nr - 1 {
-            let r = rg.nodes[j];
-            let mu_r = spec.kappa_r * (spec.theta_r - r);
-            let diff_r = half_sr2 * r;
-            op_r.lower[j] = mu_r * rg.first_minus[j] + diff_r * rg.second_minus[j];
-            op_r.diag[j] = mu_r * rg.first_zero[j] + diff_r * rg.second_zero[j] - 0.5 * r;
-            op_r.upper[j] = mu_r * rg.first_plus[j] + diff_r * rg.second_plus[j];
-        }
-        let drm = rg.nodes[nr - 1] - rg.nodes[nr - 2];
-        let mun = spec.kappa_r * (spec.theta_r - rg.nodes[nr - 1]);
-        if mun < 0.0 {
-            op_r.lower[nr - 1] = -mun / drm;
-            op_r.diag[nr - 1] = mun / drm - 0.5 * rg.nodes[nr - 1];
-        } else {
-            op_r.lower[nr - 1] = 0.0;
-            op_r.diag[nr - 1] = -0.5 * rg.nodes[nr - 1];
-        }
-        op_r.upper[nr - 1] = 0.0;
         for i in 0..nx {
             op_r.solve_implicit(
                 &rhs[i * nr..(i + 1) * nr],
@@ -1027,40 +1090,11 @@ pub fn price_fd_sabr_vanilla(spec: &FdSabrVanillaSpec) -> Result<FdValuation, Pd
     let exp_y: Vec<f64> = yg.nodes.iter().map(|&y| y.exp()).collect();
 
     // Symmetric F-space cell-averaged terminal payoff around strike (exact forward put-call parity!).
+    let (pay_1d, intrinsic) =
+        build_spot_cell_averaged_payoff(&fg.nodes, spec.strike, spec.is_call, true);
     let mut u = vec![0.0; nf * na];
-    let mut intrinsic = vec![0.0; nf];
-    for i in 0..nf {
-        let f = fg.nodes[i];
-        intrinsic[i] = if spec.is_call {
-            (f - spec.strike).max(0.0)
-        } else {
-            (spec.strike - f).max(0.0)
-        };
-        let pay = if i == 0 || i == nf - 1 {
-            intrinsic[i]
-        } else {
-            let hf = (f - fg.nodes[i - 1]).min(fg.nodes[i + 1] - f).max(1e-14);
-            let fl = f - 0.5 * hf;
-            let fr = f + 0.5 * hf;
-            if spec.is_call {
-                let a = fl.max(spec.strike);
-                if fr <= spec.strike {
-                    0.0
-                } else {
-                    (0.5 * (fr + a) - spec.strike) * (fr - a) / hf
-                }
-            } else {
-                let b = fr.min(spec.strike);
-                if fl >= spec.strike {
-                    0.0
-                } else {
-                    (spec.strike - 0.5 * (fl + b)) * (b - fl) / hf
-                }
-            }
-        };
-        for j in 0..na {
-            u[i * na + j] = pay;
-        }
+    for (i, &pay) in pay_1d.iter().enumerate() {
+        u[i * na..(i + 1) * na].fill(pay);
     }
 
     let mandatory: &[f64] = match &spec.exercise {
@@ -1399,41 +1433,8 @@ pub fn price_fd_bates_vanilla(spec: &FdBatesVanillaSpec) -> Result<FdValuation, 
     let nv = vg.nodes.len();
     let spot_nodes: Vec<f64> = xg.nodes.iter().map(|&x| x.exp()).collect();
 
-    let mut u = vec![0.0; nx * nv];
-    let mut intrinsic = vec![0.0; nx];
-    for i in 0..nx {
-        let s = spot_nodes[i];
-        intrinsic[i] = if spec.is_call {
-            (s - spec.strike).max(0.0)
-        } else {
-            (spec.strike - s).max(0.0)
-        };
-        let pay = if i == 0 || i == nx - 1 {
-            intrinsic[i]
-        } else {
-            let xl = 0.5 * (xg.nodes[i - 1] + xg.nodes[i]);
-            let xr = 0.5 * (xg.nodes[i] + xg.nodes[i + 1]);
-            let w = (xr - xl).max(1e-14);
-            if spec.is_call {
-                let a = xl.max(xk);
-                if xr <= xk {
-                    0.0
-                } else {
-                    (xr.exp() - a.exp() - spec.strike * (xr - a)) / w
-                }
-            } else {
-                let b = xr.min(xk);
-                if xl >= xk {
-                    0.0
-                } else {
-                    (spec.strike * (b - xl) - (b.exp() - xl.exp())) / w
-                }
-            }
-        };
-        for j in 0..nv {
-            u[i * nv + j] = pay;
-        }
-    }
+    let (mut u, intrinsic) =
+        build_log_spot_cell_averaged_payoff(&xg.nodes, &spot_nodes, spec.strike, spec.is_call, nv);
 
     let gh = probabilist_gauss_hermite(spec.gh_order.max(8))
         .expect("probabilist Gauss-Hermite quadrature order >= 8 is valid");
@@ -1553,15 +1554,18 @@ pub fn price_fd_bates_vanilla(spec: &FdBatesVanillaSpec) -> Result<FdValuation, 
         }
     };
 
+    let op_v =
+        build_cir_feller_tridiag_op(&vg, hp.kappa, hp.theta, hp.sigma_v, |_| 0.5 * spec.rate);
+
     let apply_heston_diff = |state: &[f64], a0: &mut [f64], a1: &mut [f64], a2: &mut [f64]| {
         a0.fill(0.0);
         a1.fill(0.0);
         a2.fill(0.0);
         let half_r = 0.5 * spec.rate;
-        let half_sv2 = 0.5 * hp.sigma_v * hp.sigma_v;
         let rho_sv = hp.rho * hp.sigma_v;
         for i in 1..nx - 1 {
             let xa = [xg.first_minus[i], xg.first_zero[i], xg.first_plus[i]];
+            op_v.apply_into(&state[i * nv..(i + 1) * nv], &mut a2[i * nv..(i + 1) * nv]);
             for j in 0..nv {
                 let id = i * nv + j;
                 let v = vg.nodes[j];
@@ -1571,29 +1575,6 @@ pub fn price_fd_bates_vanilla(spec: &FdBatesVanillaSpec) -> Result<FdValuation, 
                     + (mu_x * xg.first_zero[i] + 0.5 * v * xg.second_zero[i] - half_r) * state[id]
                     + (mu_x * xg.first_plus[i] + 0.5 * v * xg.second_plus[i])
                         * state[(i + 1) * nv + j];
-                if j == 0 {
-                    let dv0 = vg.nodes[1] - vg.nodes[0];
-                    a2[id] = hp.kappa * hp.theta * (state[i * nv + 1] - state[id]) / dv0
-                        - half_r * state[id];
-                } else if j == nv - 1 {
-                    let dvm = vg.nodes[nv - 1] - vg.nodes[nv - 2];
-                    let mu_v = hp.kappa * (hp.theta - v);
-                    if mu_v < 0.0 {
-                        a2[id] =
-                            mu_v * (state[id] - state[i * nv + nv - 2]) / dvm - half_r * state[id];
-                    } else {
-                        a2[id] = -half_r * state[id];
-                    }
-                } else {
-                    let mu_v = hp.kappa * (hp.theta - v);
-                    let diff_v = half_sv2 * v;
-                    a2[id] = (mu_v * vg.first_minus[j] + diff_v * vg.second_minus[j])
-                        * state[i * nv + j - 1]
-                        + (mu_v * vg.first_zero[j] + diff_v * vg.second_zero[j] - half_r)
-                            * state[id]
-                        + (mu_v * vg.first_plus[j] + diff_v * vg.second_plus[j])
-                            * state[i * nv + j + 1];
-                }
                 if j > 0 && j < nv - 1 {
                     let va = [vg.first_minus[j], vg.first_zero[j], vg.first_plus[j]];
                     let cross = rho_sv * v;
@@ -1608,7 +1589,6 @@ pub fn price_fd_bates_vanilla(spec: &FdBatesVanillaSpec) -> Result<FdValuation, 
     };
 
     let mut op_x = TridiagOp1D::new(nx);
-    let mut op_v = TridiagOp1D::new(nv);
     let mut col_rhs = vec![0.0; nx];
     let mut col_sol = vec![0.0; nx];
     let mut c_scratch_x = vec![0.0; nx];
@@ -1641,34 +1621,10 @@ pub fn price_fd_bates_vanilla(spec: &FdBatesVanillaSpec) -> Result<FdValuation, 
     };
 
     let mut sweep_v = |rhs: &[f64], out: &mut [f64], s: f64, bc: (f64, f64)| {
-        let half_r = 0.5 * spec.rate;
-        let half_sv2 = 0.5 * hp.sigma_v * hp.sigma_v;
         for j in 0..nv {
             out[j] = bc.0;
             out[(nx - 1) * nv + j] = bc.1;
         }
-        let dv0 = vg.nodes[1] - vg.nodes[0];
-        op_v.lower[0] = 0.0;
-        op_v.diag[0] = -hp.kappa * hp.theta / dv0 - half_r;
-        op_v.upper[0] = hp.kappa * hp.theta / dv0;
-        for j in 1..nv - 1 {
-            let v = vg.nodes[j];
-            let mu_v = hp.kappa * (hp.theta - v);
-            let diff_v = half_sv2 * v;
-            op_v.lower[j] = mu_v * vg.first_minus[j] + diff_v * vg.second_minus[j];
-            op_v.diag[j] = mu_v * vg.first_zero[j] + diff_v * vg.second_zero[j] - half_r;
-            op_v.upper[j] = mu_v * vg.first_plus[j] + diff_v * vg.second_plus[j];
-        }
-        let dvm = vg.nodes[nv - 1] - vg.nodes[nv - 2];
-        let mun = hp.kappa * (hp.theta - vg.nodes[nv - 1]);
-        if mun < 0.0 {
-            op_v.lower[nv - 1] = -mun / dvm;
-            op_v.diag[nv - 1] = mun / dvm - half_r;
-        } else {
-            op_v.lower[nv - 1] = 0.0;
-            op_v.diag[nv - 1] = -half_r;
-        }
-        op_v.upper[nv - 1] = 0.0;
         for i in 1..nx - 1 {
             op_v.solve_implicit(
                 &rhs[i * nv..(i + 1) * nv],
@@ -2590,11 +2546,8 @@ pub fn price_fd_black_scholes_shout(spec: &FdShoutSpec) -> Result<FdValuation, P
             mandatory.push(td);
         }
     }
-    let damp = match spec.scheme {
-        Fd1dScheme::TrBdf2 => 1,
-        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps } => rannacher_steps,
-    };
-    let steps = build_aligned_time_steps(spec.expiry, spec.nt, &mandatory, damp);
+    let steps =
+        build_aligned_time_steps(spec.expiry, spec.nt, &mandatory, damp_steps_1d(spec.scheme));
 
     let ds_lo = s_nodes[1] - s_nodes[0];
     let ds_hi = s_nodes[nx - 1] - s_nodes[nx - 2];
@@ -2616,53 +2569,30 @@ pub fn price_fd_black_scholes_shout(spec: &FdShoutSpec) -> Result<FdValuation, P
     op.diag[nx - 1] = cn - spec.rate;
     op.upper[nx - 1] = 0.0;
 
-    let trbdf2 = TrBdf2Stepper::default();
-    let mut lu = vec![0.0; nx];
-    let mut rhs = vec![0.0; nx];
-    let mut next_u = vec![0.0; nx];
-    let mut c_scratch = vec![0.0; nx];
-    let mut prev_u = u.clone();
-    let mut last_dt = 1.0;
-
-    for &(t_from, t_to, is_damp) in &steps {
-        let h = t_from - t_to;
-        last_dt = h;
-        prev_u.copy_from_slice(&u);
-
-        if is_damp {
-            op.solve_implicit(&u, h, false, &mut next_u, &mut c_scratch);
-            std::mem::swap(&mut u, &mut next_u);
-        } else {
-            match spec.scheme {
-                Fd1dScheme::TrBdf2 => {
-                    trbdf2.step_1d(&mut u, h, &op)?;
-                }
-                Fd1dScheme::CrankNicolsonRannacher { .. } => {
-                    op.apply_into(&u, &mut lu);
-                    for i in 0..nx {
-                        rhs[i] = u[i] + 0.5 * h * lu[i];
+    let (prev_u, last_dt) = rollback_1d_tridiag(
+        &mut u,
+        &op,
+        &steps,
+        spec.expiry,
+        spec.scheme,
+        None,
+        |t_to, u_slice| {
+            if is_exercise_active(&spec.exercise, t_to, spec.expiry) {
+                // Check both ex-dividend (t_to^+) and cum-dividend (t_to^-) if t_to coincides with a cash dividend!
+                let is_div_knot = spec
+                    .cash_dividends
+                    .iter()
+                    .any(|&(td, _)| (td - t_to).abs() <= 1e-10 * spec.expiry.max(1.0));
+                for i in 0..nx {
+                    let mut obs = shout_inner(s_nodes[i], t_to, true);
+                    if is_div_knot {
+                        obs = obs.max(shout_inner(s_nodes[i], t_to, false));
                     }
-                    op.solve_implicit(&rhs, 0.5 * h, false, &mut next_u, &mut c_scratch);
-                    std::mem::swap(&mut u, &mut next_u);
+                    u_slice[i] = u_slice[i].max(obs);
                 }
             }
-        }
-
-        if is_exercise_active(&spec.exercise, t_to, spec.expiry) {
-            // Check both ex-dividend (t_to^+) and cum-dividend (t_to^-) if t_to coincides with a cash dividend!
-            let is_div_knot = spec
-                .cash_dividends
-                .iter()
-                .any(|&(td, _)| (td - t_to).abs() <= 1e-10 * spec.expiry.max(1.0));
-            for i in 0..nx {
-                let mut obs = shout_inner(s_nodes[i], t_to, true);
-                if is_div_knot {
-                    obs = obs.max(shout_inner(s_nodes[i], t_to, false));
-                }
-                u[i] = u[i].max(obs);
-            }
-        }
-    }
+        },
+    )?;
 
     let (price, dx, dxx) = lagrange_1d_jet(&grid.nodes, &u, x0);
     let (prev_price, _, _) = lagrange_1d_jet(&grid.nodes, &prev_u, x0);

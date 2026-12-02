@@ -40,9 +40,12 @@ pub struct JarrowLandoTurnbullRatingMigrationReport<T: Real = f64> {
     pub default_only_cva: T,
     pub rating_migration_adjusted_crcva: T,
 }
-fn mm4<T: Real>(a: &[[T; 4]; 4], b: &[[T; 4]; 4]) -> [[T; 4]; 4] {
+pub(crate) fn matmul_fixed<T: Real, const N: usize>(
+    a: &[[T; N]; N],
+    b: &[[T; N]; N],
+) -> [[T; N]; N] {
     std::array::from_fn(|i| {
-        std::array::from_fn(|j| (0..4).fold(T::zero(), |sum, k| sum + a[i][k] * b[k][j]))
+        std::array::from_fn(|j| (0..N).fold(T::zero(), |sum, k| sum + a[i][k] * b[k][j]))
     })
 }
 fn solve4m<T: Real>(mut a: [[T; 4]; 4], mut b: [[T; 4]; 4]) -> [[T; 4]; 4] {
@@ -207,9 +210,9 @@ pub fn evaluate_jlt_rating_migration_and_crcva<T: Real>(
     };
     let id: [[T; 4]; 4] =
         std::array::from_fn(|i| std::array::from_fn(|j| if i == j { T::one() } else { T::zero() }));
-    let a2 = mm4(&a, &a);
-    let a4 = mm4(&a2, &a2);
-    let a6 = mm4(&a4, &a2);
+    let a2 = matmul_fixed(&a, &a);
+    let a4 = matmul_fixed(&a2, &a2);
+    let a6 = matmul_fixed(&a4, &a2);
     let c0 = T::one();
     let c1 = T::from_f64(0.5);
     let c2 = T::from_f64(5.0 / 44.0);
@@ -223,12 +226,12 @@ pub fn evaluate_jlt_rating_migration_and_crcva<T: Real>(
     let v: [[T; 4]; 4] = std::array::from_fn(|i| {
         std::array::from_fn(|j| c0 * id[i][j] + c2 * a2[i][j] + c4 * a4[i][j] + c6 * a6[i][j])
     });
-    let u = mm4(&a, &poly);
+    let u = matmul_fixed(&a, &poly);
     let vm: [[T; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| v[i][j] - u[i][j]));
     let vp: [[T; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| v[i][j] + u[i][j]));
     let mut p = solve4m(vm, vp);
     for _ in 0..squarings {
-        p = mm4(&p, &p);
+        p = matmul_fixed(&p, &p);
     }
     let mut err = T::zero();
     for row in &p {
@@ -1777,11 +1780,6 @@ pub struct LandoIsraelGeneratorLogarithmReport<T: Real = f64> {
     pub hy_to_default_fractional_pd: T,
     pub migration_adjusted_ig_spread_bps: T,
 }
-fn lando_mm3<T: Real>(a: &[[T; 3]; 3], b: &[[T; 3]; 3]) -> [[T; 3]; 3] {
-    std::array::from_fn(|i| {
-        std::array::from_fn(|j| (0..3).fold(T::zero(), |sum, k| sum + a[i][k] * b[k][j]))
-    })
-}
 fn lando_exp3<T: Real>(a: &[[T; 3]; 3], tau: T) -> [[T; 3]; 3] {
     let mut out =
         std::array::from_fn(|i| std::array::from_fn(|j| if i == j { T::one() } else { T::zero() }));
@@ -1789,7 +1787,7 @@ fn lando_exp3<T: Real>(a: &[[T; 3]; 3], tau: T) -> [[T; 3]; 3] {
     let at = std::array::from_fn(|i| std::array::from_fn(|j| a[i][j] * tau));
     let mut fact = 1.0;
     for n in 1..=12 {
-        term = lando_mm3(&term, &at);
+        term = matmul_fixed(&term, &at);
         fact *= n as f64;
         for i in 0..3 {
             for j in 0..3 {
@@ -1802,7 +1800,7 @@ fn lando_exp3<T: Real>(a: &[[T; 3]; 3], tau: T) -> [[T; 3]; 3] {
 pub fn compute_lando_israel_generator_logarithm_and_migration<T: Real>(
     s: &LandoIsraelGeneratorLogarithmSpec<T>,
 ) -> LandoIsraelGeneratorLogarithmReport<T> {
-    let x = std::array::from_fn(|i| {
+    let x: [[T; 3]; 3] = std::array::from_fn(|i| {
         std::array::from_fn(|j| {
             s.transition_matrix_3x3[i][j] - if i == j { T::one() } else { T::zero() }
         })
@@ -1818,7 +1816,7 @@ pub fn compute_lando_israel_generator_logarithm_and_migration<T: Real>(
             }
         }
         if k < order {
-            power = lando_mm3(&power, &x);
+            power = matmul_fixed(&power, &x);
         }
     }
     let mut reg = [[T::zero(); 3]; 3];

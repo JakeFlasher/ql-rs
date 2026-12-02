@@ -1652,6 +1652,77 @@ fn assemble_pure_diffusion_tridiag<T: Real>(
     TridiagGenerator { lower, diag, upper }
 }
 
+fn assemble_levy_jump_generator<T: Real>(
+    nodes: &[T],
+    mu_base: T,
+    jump_nu: impl Fn(f64, T, f64, T) -> T,
+    sig2_tilde_fn: impl Fn(T, T) -> T,
+) -> Result<Vec<Vec<T>>, CtmcParisianError> {
+    let n = nodes.len();
+    let mut mid_edges = Vec::with_capacity(n - 1);
+    for j in 0..(n - 1) {
+        mid_edges.push((nodes[j] + nodes[j + 1]) * 0.5);
+    }
+
+    let mut g = vec![vec![T::zero(); n]; n];
+    for i in 1..(n - 1) {
+        let xi = nodes[i];
+        let dm = xi - nodes[i - 1];
+        let dp = nodes[i + 1] - xi;
+        let dp_s = if (dp * 0.5).val() < 1.0 {
+            dp * 0.5
+        } else {
+            T::one()
+        };
+        let dm_s = if (dm * 0.5).val() < 1.0 {
+            dm * 0.5
+        } else {
+            T::one()
+        };
+        let sig2_tilde = sig2_tilde_fn(dm_s, dp_s);
+
+        let mut bar_mu = T::zero();
+        let mut row_off_sum = T::zero();
+        for j in 0..n {
+            if j == i {
+                continue;
+            }
+            let (a_val, a_t) = if j == 0 {
+                (f64::NEG_INFINITY, T::zero())
+            } else {
+                let e = mid_edges[j - 1] - xi;
+                (e.val(), e)
+            };
+            let (b_val, b_t) = if j + 1 == n {
+                (f64::INFINITY, T::zero())
+            } else {
+                let e = mid_edges[j] - xi;
+                (e.val(), e)
+            };
+            let lam_ij = jump_nu(a_val, a_t, b_val, b_t);
+            g[i][j] = lam_ij;
+            row_off_sum += lam_ij;
+
+            let ac_val = a_val.max(-1.0);
+            let bc_val = b_val.min(1.0);
+            if bc_val > ac_val {
+                let ac_t = if a_val < -1.0 { -T::one() } else { a_t };
+                let bc_t = if b_val > 1.0 { T::one() } else { b_t };
+                bar_mu += (nodes[j] - xi) * jump_nu(ac_val, ac_t, bc_val, bc_t);
+            }
+        }
+
+        let mu_tilde = mu_base - bar_mu;
+        let (gm, gp) = lo_skindilias_pair(mu_tilde, sig2_tilde, dm, dp);
+        g[i][i - 1] += gm;
+        g[i][i + 1] += gp;
+        row_off_sum += gm + gp;
+        g[i][i] = -row_off_sum;
+    }
+    validate_conservative_generator(&g)?;
+    Ok(g)
+}
+
 fn assemble_dense_generator<T: Real>(
     nodes: &[T],
     rate: T,
@@ -1746,81 +1817,21 @@ fn assemble_dense_generator<T: Real>(
             let mu_base =
                 rate - div_yield - sigma * sigma * 0.5 - lambda * zeta + (z_trunc_up - z_trunc_dn);
 
-            let mut mid_edges = Vec::with_capacity(n - 1);
-            for j in 0..(n - 1) {
-                mid_edges.push((nodes[j] + nodes[j + 1]) * 0.5);
-            }
-
-            let mut g = vec![vec![T::zero(); n]; n];
-            for i in 1..(n - 1) {
-                let xi = nodes[i];
-                let dm = xi - nodes[i - 1];
-                let dp = nodes[i + 1] - xi;
-                let dp_s = if (dp * 0.5).val() < 1.0 {
-                    dp * 0.5
+            // int_0^d z^2 eta e^{-eta z} dz = 2/eta^2 - (d^2*eta + 2*d + 2/eta)*e^{-eta*d} / eta
+            let z2_part = |eta: T, d: T| -> T {
+                let u = eta * d;
+                if u.val() < 1e-2 {
+                    let u2 = u * u;
+                    d * d * u * (T::from_f64(1.0 / 3.0) - u * 0.25 + u2 * 0.1 - u2 * u / 36.0)
                 } else {
-                    T::one()
-                };
-                let dm_s = if (dm * 0.5).val() < 1.0 {
-                    dm * 0.5
-                } else {
-                    T::one()
-                };
-                // int_0^d z^2 eta e^{-eta z} dz = eta * int_0^d z^2 e^{-eta z} dz
-                // Using vg_small_var_moment: int_0^d z^2 eta e^{-eta z} dz = 2/eta^2 - (d^2*eta + 2*d + 2/eta)*e^{-eta*d} / eta
-                let z2_part = |eta: T, d: T| -> T {
-                    let u = eta * d;
-                    if u.val() < 1e-2 {
-                        let u2 = u * u;
-                        d * d * u * (T::from_f64(1.0 / 3.0) - u * 0.25 + u2 * 0.1 - u2 * u / 36.0)
-                    } else {
-                        (T::from_f64(2.0) - (u * u + u * 2.0 + 2.0) * (-u).exp()) / (eta * eta)
-                    }
-                };
+                    (T::from_f64(2.0) - (u * u + u * 2.0 + 2.0) * (-u).exp()) / (eta * eta)
+                }
+            };
+            assemble_levy_jump_generator(nodes, mu_base, kou_nu, |dm_s, dp_s| {
                 let bar_sig2 =
                     lambda * (p_up * z2_part(eta_up, dp_s) + p_dn * z2_part(eta_down, dm_s));
-
-                let mut bar_mu = T::zero();
-                let mut row_off_sum = T::zero();
-                for j in 0..n {
-                    if j == i {
-                        continue;
-                    }
-                    let (a_val, a_t) = if j == 0 {
-                        (f64::NEG_INFINITY, T::zero())
-                    } else {
-                        let e = mid_edges[j - 1] - xi;
-                        (e.val(), e)
-                    };
-                    let (b_val, b_t) = if j + 1 == n {
-                        (f64::INFINITY, T::zero())
-                    } else {
-                        let e = mid_edges[j] - xi;
-                        (e.val(), e)
-                    };
-                    let lam_ij = kou_nu(a_val, a_t, b_val, b_t);
-                    g[i][j] = lam_ij;
-                    row_off_sum += lam_ij;
-
-                    let ac_val = a_val.max(-1.0);
-                    let bc_val = b_val.min(1.0);
-                    if bc_val > ac_val {
-                        let ac_t = if a_val < -1.0 { -T::one() } else { a_t };
-                        let bc_t = if b_val > 1.0 { T::one() } else { b_t };
-                        bar_mu += (nodes[j] - xi) * kou_nu(ac_val, ac_t, bc_val, bc_t);
-                    }
-                }
-
-                let mu_tilde = mu_base - bar_mu;
-                let sig2_tilde = sigma * sigma + bar_sig2;
-                let (gm, gp) = lo_skindilias_pair(mu_tilde, sig2_tilde, dm, dp);
-                g[i][i - 1] += gm;
-                g[i][i + 1] += gp;
-                row_off_sum += gm + gp;
-                g[i][i] = -row_off_sum;
-            }
-            validate_conservative_generator(&g)?;
-            Ok(g)
+                sigma * sigma + bar_sig2
+            })
         }
         CtmcMarkovDynamics::VarianceGamma { sigma, theta, nu } => {
             let sig2 = sigma * sigma;
@@ -1861,69 +1872,9 @@ fn assemble_dense_generator<T: Real>(
                 - (T::one() - (-g_neg).exp()) / (nu * g_neg);
             let mu_base = rate - div_yield + omega + z_trunc;
 
-            let mut mid_edges = Vec::with_capacity(n - 1);
-            for j in 0..(n - 1) {
-                mid_edges.push((nodes[j] + nodes[j + 1]) * 0.5);
-            }
-
-            let mut g = vec![vec![T::zero(); n]; n];
-            for i in 1..(n - 1) {
-                let xi = nodes[i];
-                let dm = xi - nodes[i - 1];
-                let dp = nodes[i + 1] - xi;
-                let dp_s = if (dp * 0.5).val() < 1.0 {
-                    dp * 0.5
-                } else {
-                    T::one()
-                };
-                let dm_s = if (dm * 0.5).val() < 1.0 {
-                    dm * 0.5
-                } else {
-                    T::one()
-                };
-                let bar_sig2 =
-                    (vg_small_var_moment(m_pos, dp_s) + vg_small_var_moment(g_neg, dm_s)) / nu;
-
-                let mut bar_mu = T::zero();
-                let mut row_off_sum = T::zero();
-                for j in 0..n {
-                    if j == i {
-                        continue;
-                    }
-                    let (a_val, a_t) = if j == 0 {
-                        (f64::NEG_INFINITY, T::zero())
-                    } else {
-                        let e = mid_edges[j - 1] - xi;
-                        (e.val(), e)
-                    };
-                    let (b_val, b_t) = if j + 1 == n {
-                        (f64::INFINITY, T::zero())
-                    } else {
-                        let e = mid_edges[j] - xi;
-                        (e.val(), e)
-                    };
-                    let lam_ij = vg_nu(a_val, a_t, b_val, b_t);
-                    g[i][j] = lam_ij;
-                    row_off_sum += lam_ij;
-
-                    let ac_val = a_val.max(-1.0);
-                    let bc_val = b_val.min(1.0);
-                    if bc_val > ac_val {
-                        let ac_t = if a_val < -1.0 { -T::one() } else { a_t };
-                        let bc_t = if b_val > 1.0 { T::one() } else { b_t };
-                        bar_mu += (nodes[j] - xi) * vg_nu(ac_val, ac_t, bc_val, bc_t);
-                    }
-                }
-
-                let mu_tilde = mu_base - bar_mu;
-                let (gm, gp) = lo_skindilias_pair(mu_tilde, bar_sig2, dm, dp);
-                g[i][i - 1] += gm;
-                g[i][i + 1] += gp;
-                row_off_sum += gm + gp;
-                g[i][i] = -row_off_sum;
-            }
-            validate_conservative_generator(&g)?;
-            Ok(g)
+            assemble_levy_jump_generator(nodes, mu_base, vg_nu, |dm_s, dp_s| {
+                (vg_small_var_moment(m_pos, dp_s) + vg_small_var_moment(g_neg, dm_s)) / nu
+            })
         }
     }
 }
@@ -2019,6 +1970,149 @@ fn build_discounted_dense<T: Real>(g: &[Vec<T>], nodes: &[T], rate: T, is_cir: b
 type SurfaceTriple<T> = (Vec<T>, Vec<T>, Vec<T>);
 
 #[allow(clippy::too_many_arguments)]
+fn invert_parisian_tridiag_schur<T: Real>(
+    a_op: &TridiagGenerator<T>,
+    idx_barrier: usize,
+    is_down: bool,
+    need_rebate: bool,
+    window_duration: T,
+    expiry: T,
+    resolvent_steps: usize,
+    euler: &CtmcEulerConfig,
+    w_source: impl Fn(
+        Cplx<T>,
+        &[Cplx<T>],
+        &[Cplx<T>],
+        &[Cplx<T>],
+    ) -> Result<Vec<Cplx<T>>, CtmcParisianError>,
+) -> Result<(Vec<T>, Vec<T>), CtmcParisianError> {
+    let n = a_op.diag.len();
+    let (a_start, a_end, a_bdy, c_start, c_end, c_bdy, exit_rate, entry_rate) = if is_down {
+        // Excursion set A = {0 .. idx_barrier - 1}, complement A^c = {idx_barrier .. n - 1}
+        let n_a = idx_barrier;
+        (
+            0,
+            n_a,
+            n_a - 1,
+            n_a,
+            n,
+            0,
+            a_op.upper[n_a - 1],
+            a_op.lower[n_a - 1],
+        )
+    } else {
+        // Excursion set A = {idx_barrier + 1 .. n - 1}, complement A^c = {0 .. idx_barrier}
+        let a_start = idx_barrier + 1;
+        (
+            a_start,
+            n,
+            0,
+            0,
+            a_start,
+            idx_barrier,
+            a_op.lower[idx_barrier],
+            a_op.upper[idx_barrier],
+        )
+    };
+    let n_a = a_end - a_start;
+    let n_c = c_end - c_start;
+    let a_sub = a_start..(a_start + n_a.saturating_sub(1));
+    let c_sub = c_start..(c_start + n_c.saturating_sub(1));
+
+    let v_exp = TridiagResolventExp::build(
+        &a_op.lower[a_sub.clone()],
+        &a_op.diag[a_start..a_end],
+        &a_op.upper[a_sub.clone()],
+        window_duration,
+        resolvent_steps,
+    )?;
+    let v_ones = if need_rebate {
+        let ones_r = vec![T::one(); n_a];
+        v_exp.apply_real(&ones_r)
+    } else {
+        Vec::new()
+    };
+
+    let lo_full: Vec<Cplx<T>> = a_op.lower.iter().map(|&v| Cplx::from_real(-v)).collect();
+    let up_full: Vec<Cplx<T>> = a_op.upper.iter().map(|&v| Cplx::from_real(-v)).collect();
+    let q_nodes = euler_nodes_and_weights(expiry, euler);
+
+    let mut ki_vec = vec![T::zero(); n];
+    let mut reb_vec = vec![T::zero(); n];
+
+    for (q_j, w_j) in q_nodes {
+        let dg_full: Vec<Cplx<T>> = a_op
+            .diag
+            .iter()
+            .map(|&d| Cplx {
+                re: q_j.re - d,
+                im: q_j.im,
+            })
+            .collect();
+
+        let w_tilde = w_source(q_j, &lo_full, &dg_full, &up_full)?;
+
+        let mut rhs_u1 = vec![Cplx::zero(); n_a];
+        rhs_u1[a_bdy] = Cplx::from_real(exit_rate);
+        let u1 = solve_complex_tridiag(
+            &lo_full[a_sub.clone()],
+            &dg_full[a_start..a_end],
+            &up_full[a_sub.clone()],
+            &rhs_u1,
+        )?;
+        let v_u1 = v_exp.apply_complex(&u1);
+        let exp_neg_qd = q_j.neg().scale(window_duration).exp();
+        let u_exit: Vec<Cplx<T>> = (0..n_a)
+            .map(|i| u1[i].sub(exp_neg_qd.mul(v_u1[i])))
+            .collect();
+
+        let mut rhs_entry = vec![Cplx::zero(); n_c];
+        rhs_entry[c_bdy] = Cplx::from_real(entry_rate);
+        let u_entry = solve_complex_tridiag(
+            &lo_full[c_sub.clone()],
+            &dg_full[c_start..c_end],
+            &up_full[c_sub.clone()],
+            &rhs_entry,
+        )?;
+
+        // Scalar 2x2 Schur determinant at the barrier boundary pair
+        let delta = Cplx::one().sub(u_entry[c_bdy].mul(u_exit[a_bdy]));
+
+        let vw = v_exp.apply_complex(&w_tilde[a_start..a_end]);
+        let z_vec: Vec<Cplx<T>> = vw.into_iter().map(|v| exp_neg_qd.mul(v)).collect();
+        let h_exc = z_vec[a_bdy].div(delta)?;
+        let h_cmp = u_entry[c_bdy].mul(h_exc);
+
+        for i in 0..n_a {
+            let u_i = z_vec[i].add(u_exit[i].mul(h_cmp));
+            ki_vec[a_start + i] += w_j * u_i.re;
+        }
+        for i in 0..n_c {
+            let u_i = u_entry[i].mul(h_exc);
+            ki_vec[c_start + i] += w_j * u_i.re;
+        }
+
+        if need_rebate {
+            let inv_q = Cplx::one().div(q_j)?;
+            let factor = exp_neg_qd.mul(inv_q);
+            let z_reb_bdy = factor.scale(v_ones[a_bdy]);
+            let h_exc_reb = z_reb_bdy.div(delta)?;
+            let h_cmp_reb = u_entry[c_bdy].mul(h_exc_reb);
+            for i in 0..n_a {
+                let r_i = factor.scale(v_ones[i]).add(u_exit[i].mul(h_cmp_reb));
+                reb_vec[a_start + i] += w_j * r_i.re;
+            }
+            for i in 0..n_c {
+                let r_i = u_entry[i].mul(h_exc_reb);
+                reb_vec[c_start + i] += w_j * r_i.re;
+            }
+        }
+    }
+
+    Ok((ki_vec, reb_vec))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn solve_single_tridiag_schur<T: Real>(
     a_op: &TridiagGenerator<T>,
     f_payoff: &[T],
@@ -2030,7 +2124,6 @@ fn solve_single_tridiag_schur<T: Real>(
     resolvent_steps: usize,
     euler: &CtmcEulerConfig,
 ) -> Result<SurfaceTriple<T>, CtmcParisianError> {
-    let n = f_payoff.len();
     let eur_exp = TridiagResolventExp::build(
         &a_op.lower,
         &a_op.diag,
@@ -2039,229 +2132,63 @@ fn solve_single_tridiag_schur<T: Real>(
         resolvent_steps.max(16),
     )?;
     let eur_vec = eur_exp.apply_real(f_payoff);
-
     let f_cplx: Vec<Cplx<T>> = f_payoff.iter().map(|&v| Cplx::from_real(v)).collect();
-    let e_ones: Vec<Cplx<T>> = vec![Cplx::one(); n];
-    let q_nodes = euler_nodes_and_weights(expiry, euler);
-
-    let mut ki_vec = vec![T::zero(); n];
-    let mut reb_vec = vec![T::zero(); n];
-
-    if is_down {
-        // Excursion set A = {0 .. idx_barrier - 1}, complement A^c = {idx_barrier .. n - 1}
-        let n_a = idx_barrier;
-        let n_c = n - idx_barrier;
-        let v_exp = TridiagResolventExp::build(
-            &a_op.lower[..n_a.saturating_sub(1)],
-            &a_op.diag[..n_a],
-            &a_op.upper[..n_a.saturating_sub(1)],
-            window_duration,
-            resolvent_steps,
-        )?;
-        let v_ones = if need_rebate {
-            let ones_r = vec![T::one(); n_a];
-            v_exp.apply_real(&ones_r)
-        } else {
-            Vec::new()
-        };
-
-        let lo_full: Vec<Cplx<T>> = a_op.lower.iter().map(|&v| Cplx::from_real(-v)).collect();
-        let up_full: Vec<Cplx<T>> = a_op.upper.iter().map(|&v| Cplx::from_real(-v)).collect();
-
-        for (q_j, w_j) in q_nodes {
-            let dg_full: Vec<Cplx<T>> = a_op
-                .diag
-                .iter()
-                .map(|&d| Cplx {
-                    re: q_j.re - d,
-                    im: q_j.im,
-                })
-                .collect();
-
-            let w_tilde = solve_complex_tridiag(&lo_full, &dg_full, &up_full, &f_cplx)?;
-
-            // u_1^+(q) on A = 0..n_a hitting l^+ = idx_barrier
-            let mut rhs_u1 = vec![Cplx::zero(); n_a];
-            rhs_u1[n_a - 1] = Cplx::from_real(a_op.upper[n_a - 1]);
-            let u1_p = solve_complex_tridiag(
-                &lo_full[..n_a.saturating_sub(1)],
-                &dg_full[..n_a],
-                &up_full[..n_a.saturating_sub(1)],
-                &rhs_u1,
-            )?;
-            let v_u1 = v_exp.apply_complex(&u1_p);
-            let exp_neg_qd = q_j.neg().scale(window_duration).exp();
-            let u_plus: Vec<Cplx<T>> = (0..n_a)
-                .map(|i| u1_p[i].sub(exp_neg_qd.mul(v_u1[i])))
-                .collect();
-
-            // u^-(q) on A^c = idx_barrier..n hitting l^- = idx_barrier - 1
-            let mut rhs_um = vec![Cplx::zero(); n_c];
-            rhs_um[0] = Cplx::from_real(a_op.lower[n_a - 1]);
-            let u_minus =
-                solve_complex_tridiag(&lo_full[n_a..], &dg_full[n_a..], &up_full[n_a..], &rhs_um)?;
-
-            // Scalar 2x2 Schur determinant: Delta = 1 - u^-(l^+; l^-) * u^+(l^-; l^+)
-            let delta = Cplx::one().sub(u_minus[0].mul(u_plus[n_a - 1]));
-
-            let vw = v_exp.apply_complex(&w_tilde[..n_a]);
-            let z_vec: Vec<Cplx<T>> = vw.into_iter().map(|v| exp_neg_qd.mul(v)).collect();
-            let h_minus = z_vec[n_a - 1].div(delta)?;
-            let h_plus = u_minus[0].mul(h_minus);
-
-            for i in 0..n_a {
-                let u_i = z_vec[i].add(u_plus[i].mul(h_plus));
-                ki_vec[i] += w_j * u_i.re;
-            }
-            for i in 0..n_c {
-                let u_i = u_minus[i].mul(h_minus);
-                ki_vec[n_a + i] += w_j * u_i.re;
-            }
-
-            if need_rebate {
-                let inv_q = Cplx::one().div(q_j)?;
-                let factor = exp_neg_qd.mul(inv_q);
-                let z_reb_lm = factor.scale(v_ones[n_a - 1]);
-                let hm_reb = z_reb_lm.div(delta)?;
-                let hp_reb = u_minus[0].mul(hm_reb);
-                for i in 0..n_a {
-                    let r_i = factor.scale(v_ones[i]).add(u_plus[i].mul(hp_reb));
-                    reb_vec[i] += w_j * r_i.re;
-                }
-                for i in 0..n_c {
-                    let r_i = u_minus[i].mul(hm_reb);
-                    reb_vec[n_a + i] += w_j * r_i.re;
-                }
-            }
-        }
-    } else {
-        // Up excursion: A = {idx_barrier + 1 .. n - 1}, complement A^c = {0 .. idx_barrier}
-        let c_len = idx_barrier + 1;
-        let a_start = idx_barrier + 1;
-        let n_a = n - a_start;
-        let v_exp = TridiagResolventExp::build(
-            &a_op.lower[a_start..],
-            &a_op.diag[a_start..],
-            &a_op.upper[a_start..],
-            window_duration,
-            resolvent_steps,
-        )?;
-        let v_ones = if need_rebate {
-            let ones_r = vec![T::one(); n_a];
-            v_exp.apply_real(&ones_r)
-        } else {
-            Vec::new()
-        };
-
-        let lo_full: Vec<Cplx<T>> = a_op.lower.iter().map(|&v| Cplx::from_real(-v)).collect();
-        let up_full: Vec<Cplx<T>> = a_op.upper.iter().map(|&v| Cplx::from_real(-v)).collect();
-        let _ = e_ones;
-
-        for (q_j, w_j) in q_nodes {
-            let dg_full: Vec<Cplx<T>> = a_op
-                .diag
-                .iter()
-                .map(|&d| Cplx {
-                    re: q_j.re - d,
-                    im: q_j.im,
-                })
-                .collect();
-
-            let w_tilde = solve_complex_tridiag(&lo_full, &dg_full, &up_full, &f_cplx)?;
-
-            // u_1^-(q) on A = a_start..n hitting l^- = idx_barrier
-            let mut rhs_u1 = vec![Cplx::zero(); n_a];
-            rhs_u1[0] = Cplx::from_real(a_op.lower[idx_barrier]);
-            let u1_m = solve_complex_tridiag(
-                &lo_full[a_start..],
-                &dg_full[a_start..],
-                &up_full[a_start..],
-                &rhs_u1,
-            )?;
-            let v_u1 = v_exp.apply_complex(&u1_m);
-            let exp_neg_qd = q_j.neg().scale(window_duration).exp();
-            let u_exit: Vec<Cplx<T>> = (0..n_a)
-                .map(|i| u1_m[i].sub(exp_neg_qd.mul(v_u1[i])))
-                .collect();
-
-            // u^+(q) on A^c = 0..=idx_barrier hitting l^+ = a_start
-            let mut rhs_up = vec![Cplx::zero(); c_len];
-            rhs_up[c_len - 1] = Cplx::from_real(a_op.upper[idx_barrier]);
-            let u_entry = solve_complex_tridiag(
-                &lo_full[..c_len.saturating_sub(1)],
-                &dg_full[..c_len],
-                &up_full[..c_len.saturating_sub(1)],
-                &rhs_up,
-            )?;
-
-            // Scalar 2x2 Schur determinant at (idx_barrier, idx_barrier + 1)
-            let delta = Cplx::one().sub(u_entry[c_len - 1].mul(u_exit[0]));
-
-            let vw = v_exp.apply_complex(&w_tilde[a_start..]);
-            let z_vec: Vec<Cplx<T>> = vw.into_iter().map(|v| exp_neg_qd.mul(v)).collect();
-            let h_plus = z_vec[0].div(delta)?;
-            let h_minus = u_entry[c_len - 1].mul(h_plus);
-
-            for i in 0..c_len {
-                let u_i = u_entry[i].mul(h_plus);
-                ki_vec[i] += w_j * u_i.re;
-            }
-            for i in 0..n_a {
-                let u_i = z_vec[i].add(u_exit[i].mul(h_minus));
-                ki_vec[a_start + i] += w_j * u_i.re;
-            }
-
-            if need_rebate {
-                let inv_q = Cplx::one().div(q_j)?;
-                let factor = exp_neg_qd.mul(inv_q);
-                let z_reb_lp = factor.scale(v_ones[0]);
-                let hp_reb = z_reb_lp.div(delta)?;
-                let hm_reb = u_entry[c_len - 1].mul(hp_reb);
-                for i in 0..c_len {
-                    let r_i = u_entry[i].mul(hp_reb);
-                    reb_vec[i] += w_j * r_i.re;
-                }
-                for i in 0..n_a {
-                    let r_i = factor.scale(v_ones[i]).add(u_exit[i].mul(hm_reb));
-                    reb_vec[a_start + i] += w_j * r_i.re;
-                }
-            }
-        }
-    }
-
+    let (ki_vec, reb_vec) = invert_parisian_tridiag_schur(
+        a_op,
+        idx_barrier,
+        is_down,
+        need_rebate,
+        window_duration,
+        expiry,
+        resolvent_steps,
+        euler,
+        |_q_j, lo, dg, up| solve_complex_tridiag(lo, dg, up, &f_cplx),
+    )?;
     Ok((eur_vec, ki_vec, reb_vec))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn solve_single_dense<T: Real>(
+fn build_q_minus_block<T: Real>(
     a_flat: &[T],
     m_states: usize,
-    f_payoff: &[T],
+    indices: &[usize],
+    q_j: Cplx<T>,
+) -> Vec<Cplx<T>> {
+    let k = indices.len();
+    let mut out = vec![Cplx::zero(); k * k];
+    for (r, &ir) in indices.iter().enumerate() {
+        for (c, &ic) in indices.iter().enumerate() {
+            let neg_a = -a_flat[ir * m_states + ic];
+            out[r * k + c] = if r == c {
+                Cplx {
+                    re: q_j.re + neg_a,
+                    im: q_j.im,
+                }
+            } else {
+                Cplx::from_real(neg_a)
+            };
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invert_parisian_dense_schur<T: Real>(
+    a_flat: &[T],
+    m_states: usize,
     in_excursion: &[bool],
     need_rebate: bool,
     window_duration: T,
     expiry: T,
     euler: &CtmcEulerConfig,
-) -> Result<SurfaceTriple<T>, CtmcParisianError> {
-    // Partition states into excursion index list `exc_idx` and complement `cmp_idx`
+    w_source: impl Fn(Cplx<T>, &ComplexLu<T>) -> Result<Vec<Cplx<T>>, CtmcParisianError>,
+) -> Result<(Vec<T>, Vec<T>), CtmcParisianError> {
+    let all_idx: Vec<usize> = (0..m_states).collect();
     let exc_idx: Vec<usize> = (0..m_states).filter(|&i| in_excursion[i]).collect();
     let cmp_idx: Vec<usize> = (0..m_states).filter(|&i| !in_excursion[i]).collect();
     let n_e = exc_idx.len();
     let n_c = cmp_idx.len();
 
-    // Exact CTMC European value vector exp(A * T) * f
-    let a_t: Vec<T> = a_flat.iter().map(|&v| v * expiry).collect();
-    let exp_at = expm_real_pade6(&a_t, m_states)?;
-    let mut eur_vec = vec![T::zero(); m_states];
-    for i in 0..m_states {
-        let mut s = T::zero();
-        for j in 0..m_states {
-            s += exp_at[i * m_states + j] * f_payoff[j];
-        }
-        eur_vec[i] = s;
-    }
-
-    // Precompute real matrix exponential V_{ee} = exp(A_{ee} * D) ONCE outside the Laplace loop!
+    // Precompute real matrix exponential V_{ee} = exp(A_{ee} * D) ONCE outside the Laplace loop.
     let mut a_ee_d = vec![T::zero(); n_e * n_e];
     for (r, &ir) in exc_idx.iter().enumerate() {
         for (c, &ic) in exc_idx.iter().enumerate() {
@@ -2277,47 +2204,20 @@ fn solve_single_dense<T: Real>(
         Vec::new()
     };
 
-    let f_cplx: Vec<Cplx<T>> = f_payoff.iter().map(|&v| Cplx::from_real(v)).collect();
     let q_nodes = euler_nodes_and_weights(expiry, euler);
-
     let mut ki_vec = vec![T::zero(); m_states];
     let mut reb_vec = vec![T::zero(); m_states];
 
     for (q_j, w_j) in q_nodes {
-        // 1. Solve (q I - A) w_tilde = f
-        let mut q_minus_a = vec![Cplx::zero(); m_states * m_states];
-        for i in 0..m_states {
-            for j in 0..m_states {
-                let neg_a = -a_flat[i * m_states + j];
-                q_minus_a[i * m_states + j] = if i == j {
-                    Cplx {
-                        re: q_j.re + neg_a,
-                        im: q_j.im,
-                    }
-                } else {
-                    Cplx::from_real(neg_a)
-                };
-            }
-        }
-        let lu_full = ComplexLu::factor(q_minus_a, m_states)?;
-        let w_tilde = lu_full.solve_vec(&f_cplx)?;
+        // 1. Factor (q I - A) and evaluate Laplace source w_tilde(q_j)
+        let lu_full = ComplexLu::factor(
+            build_q_minus_block(a_flat, m_states, &all_idx, q_j),
+            m_states,
+        )?;
+        let w_tilde = w_source(q_j, &lu_full)?;
 
         // 2. Solve U_{entry}(q) (n_c x n_e): (q I_c - A_{cc}) U_entry = A_{ce}, skipping zero columns
-        let mut lhs_cc = vec![Cplx::zero(); n_c * n_c];
-        for (r, &ir) in cmp_idx.iter().enumerate() {
-            for (c, &ic) in cmp_idx.iter().enumerate() {
-                let neg_a = -a_flat[ir * m_states + ic];
-                lhs_cc[r * n_c + c] = if r == c {
-                    Cplx {
-                        re: q_j.re + neg_a,
-                        im: q_j.im,
-                    }
-                } else {
-                    Cplx::from_real(neg_a)
-                };
-            }
-        }
-        let lu_cc = ComplexLu::factor(lhs_cc, n_c)?;
+        let lu_cc = ComplexLu::factor(build_q_minus_block(a_flat, m_states, &cmp_idx, q_j), n_c)?;
         let mut u_entry = vec![Cplx::zero(); n_c * n_e];
         let mut col_rhs_c = vec![Cplx::zero(); n_c];
         for (c, &ie) in exc_idx.iter().enumerate() {
@@ -2354,21 +2254,7 @@ fn solve_single_dense<T: Real>(
         }
 
         // 4. Block Schur complement S_{ee} = I_e - (I_e - e^{-q D} V_{ee})(q I_e - A_{ee})^{-1} M_{ee}
-        let mut lhs_ee = vec![Cplx::zero(); n_e * n_e];
-        for (r, &ir) in exc_idx.iter().enumerate() {
-            for (c, &ic) in exc_idx.iter().enumerate() {
-                let neg_a = -a_flat[ir * m_states + ic];
-                lhs_ee[r * n_e + c] = if r == c {
-                    Cplx {
-                        re: q_j.re + neg_a,
-                        im: q_j.im,
-                    }
-                } else {
-                    Cplx::from_real(neg_a)
-                };
-            }
-        }
-        let lu_ee = ComplexLu::factor(lhs_ee, n_e)?;
+        let lu_ee = ComplexLu::factor(build_q_minus_block(a_flat, m_states, &exc_idx, q_j), n_e)?;
         let exp_neg_qd = q_j.neg().scale(window_duration).exp();
 
         let mut schur_ee = vec![Cplx::zero(); n_e * n_e];
@@ -2403,6 +2289,19 @@ fn solve_single_dense<T: Real>(
         }
         let lu_schur = ComplexLu::factor(schur_ee, n_e)?;
 
+        let accum_solution = |dst: &mut [T], u_e: &[Cplx<T>]| {
+            for (r, &ir) in exc_idx.iter().enumerate() {
+                dst[ir] += w_j * u_e[r].re;
+            }
+            for (r, &ic) in cmp_idx.iter().enumerate() {
+                let mut uc = Cplx::zero();
+                for k in 0..n_e {
+                    uc = uc.add(u_entry[r * n_e + k].mul(u_e[k]));
+                }
+                dst[ic] += w_j * uc.re;
+            }
+        };
+
         let mut z_e = vec![Cplx::zero(); n_e];
         for r in 0..n_e {
             let mut vw = Cplx::zero();
@@ -2412,35 +2311,54 @@ fn solve_single_dense<T: Real>(
             z_e[r] = exp_neg_qd.mul(vw);
         }
         let u_e = lu_schur.solve_vec(&z_e)?;
-        for (r, &ir) in exc_idx.iter().enumerate() {
-            ki_vec[ir] += w_j * u_e[r].re;
-        }
-        for (r, &ic) in cmp_idx.iter().enumerate() {
-            let mut uc = Cplx::zero();
-            for k in 0..n_e {
-                uc = uc.add(u_entry[r * n_e + k].mul(u_e[k]));
-            }
-            ki_vec[ic] += w_j * uc.re;
-        }
+        accum_solution(&mut ki_vec, &u_e);
 
         if need_rebate {
             let inv_q = Cplx::one().div(q_j)?;
             let factor = exp_neg_qd.mul(inv_q);
             let z_reb: Vec<Cplx<T>> = (0..n_e).map(|r| factor.scale(v_ones[r])).collect();
             let r_e = lu_schur.solve_vec(&z_reb)?;
-            for (r, &ir) in exc_idx.iter().enumerate() {
-                reb_vec[ir] += w_j * r_e[r].re;
-            }
-            for (r, &ic) in cmp_idx.iter().enumerate() {
-                let mut rc = Cplx::zero();
-                for k in 0..n_e {
-                    rc = rc.add(u_entry[r * n_e + k].mul(r_e[k]));
-                }
-                reb_vec[ic] += w_j * rc.re;
-            }
+            accum_solution(&mut reb_vec, &r_e);
         }
     }
 
+    Ok((ki_vec, reb_vec))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_single_dense<T: Real>(
+    a_flat: &[T],
+    m_states: usize,
+    f_payoff: &[T],
+    in_excursion: &[bool],
+    need_rebate: bool,
+    window_duration: T,
+    expiry: T,
+    euler: &CtmcEulerConfig,
+) -> Result<SurfaceTriple<T>, CtmcParisianError> {
+    // Exact CTMC European value vector exp(A * T) * f
+    let a_t: Vec<T> = a_flat.iter().map(|&v| v * expiry).collect();
+    let exp_at = expm_real_pade6(&a_t, m_states)?;
+    let mut eur_vec = vec![T::zero(); m_states];
+    for i in 0..m_states {
+        let mut s = T::zero();
+        for j in 0..m_states {
+            s += exp_at[i * m_states + j] * f_payoff[j];
+        }
+        eur_vec[i] = s;
+    }
+
+    let f_cplx: Vec<Cplx<T>> = f_payoff.iter().map(|&v| Cplx::from_real(v)).collect();
+    let (ki_vec, reb_vec) = invert_parisian_dense_schur(
+        a_flat,
+        m_states,
+        in_excursion,
+        need_rebate,
+        window_duration,
+        expiry,
+        euler,
+        |_q_j, lu_full| lu_full.solve_vec(&f_cplx),
+    )?;
     Ok((eur_vec, ki_vec, reb_vec))
 }
 
@@ -3574,148 +3492,36 @@ pub fn price_ctmc_american_parisian<T: Real>(
             &call_guard,
         )?;
 
-        let max_eep = eep_slices
+        let eep_ki = if eep_slices
             .last()
             .unwrap()
             .iter()
-            .fold(0.0_f64, |acc, v| acc.max(v.val().abs()));
-        let has_eep_ad = eep_slices
-            .last()
-            .unwrap()
-            .iter()
-            .any(|v| v.has_nonzero_derivative_lanes());
-
-        let mut eep_ki = vec![T::zero(); n];
-        if max_eep > 0.0 || has_eep_ad {
+            .any(|v| v.val().abs() > 0.0 || v.has_nonzero_derivative_lanes())
+        {
             let eep_t_cplx: Vec<Cplx<T>> = eep_slices
                 .last()
                 .unwrap()
                 .iter()
                 .map(|&v| Cplx::from_real(v))
                 .collect();
-            let lo_full: Vec<Cplx<T>> = a_op.lower.iter().map(|&v| Cplx::from_real(-v)).collect();
-            let up_full: Vec<Cplx<T>> = a_op.upper.iter().map(|&v| Cplx::from_real(-v)).collect();
-            let q_nodes = euler_nodes_and_weights(spec.expiry, &spec.euler);
-
-            if spec.side.is_down() {
-                let n_a = grid.idx_barrier;
-                let n_c = n - n_a;
-                let v_exp = TridiagResolventExp::build(
-                    &a_op.lower[..n_a.saturating_sub(1)],
-                    &a_op.diag[..n_a],
-                    &a_op.upper[..n_a.saturating_sub(1)],
-                    spec.window_duration,
-                    m_steps,
-                )?;
-                for (q_j, w_j) in q_nodes {
-                    let dg_full: Vec<Cplx<T>> = a_op
-                        .diag
-                        .iter()
-                        .map(|&d| Cplx {
-                            re: q_j.re - d,
-                            im: q_j.im,
-                        })
-                        .collect();
-                    let tail_res =
-                        solve_complex_tridiag(&lo_full, &dg_full, &up_full, &eep_t_cplx)?;
-                    let w_eep = eep_laplace_vector(&eep_slices, q_j, spec.expiry, &tail_res)?;
-
-                    let mut rhs_u1 = vec![Cplx::zero(); n_a];
-                    rhs_u1[n_a - 1] = Cplx::from_real(a_op.upper[n_a - 1]);
-                    let u1_p = solve_complex_tridiag(
-                        &lo_full[..n_a.saturating_sub(1)],
-                        &dg_full[..n_a],
-                        &up_full[..n_a.saturating_sub(1)],
-                        &rhs_u1,
-                    )?;
-                    let v_u1 = v_exp.apply_complex(&u1_p);
-                    let ew = q_j.neg().scale(spec.window_duration).exp();
-                    let u_plus: Vec<Cplx<T>> =
-                        (0..n_a).map(|i| u1_p[i].sub(ew.mul(v_u1[i]))).collect();
-
-                    let mut rhs_um = vec![Cplx::zero(); n_c];
-                    rhs_um[0] = Cplx::from_real(a_op.lower[n_a - 1]);
-                    let u_minus = solve_complex_tridiag(
-                        &lo_full[n_a..],
-                        &dg_full[n_a..],
-                        &up_full[n_a..],
-                        &rhs_um,
-                    )?;
-
-                    let delta = Cplx::one().sub(u_minus[0].mul(u_plus[n_a - 1]));
-                    let vw = v_exp.apply_complex(&w_eep[..n_a]);
-                    let z_vec: Vec<Cplx<T>> = vw.into_iter().map(|v| ew.mul(v)).collect();
-                    let h_minus = z_vec[n_a - 1].div(delta)?;
-                    let h_plus = u_minus[0].mul(h_minus);
-
-                    for i in 0..n_a {
-                        eep_ki[i] += w_j * z_vec[i].add(u_plus[i].mul(h_plus)).re;
-                    }
-                    for i in 0..n_c {
-                        eep_ki[n_a + i] += w_j * u_minus[i].mul(h_minus).re;
-                    }
-                }
-            } else {
-                let c_len = grid.idx_barrier + 1;
-                let a_start = grid.idx_barrier + 1;
-                let n_a = n - a_start;
-                let v_exp = TridiagResolventExp::build(
-                    &a_op.lower[a_start..],
-                    &a_op.diag[a_start..],
-                    &a_op.upper[a_start..],
-                    spec.window_duration,
-                    m_steps,
-                )?;
-                for (q_j, w_j) in q_nodes {
-                    let dg_full: Vec<Cplx<T>> = a_op
-                        .diag
-                        .iter()
-                        .map(|&d| Cplx {
-                            re: q_j.re - d,
-                            im: q_j.im,
-                        })
-                        .collect();
-                    let tail_res =
-                        solve_complex_tridiag(&lo_full, &dg_full, &up_full, &eep_t_cplx)?;
-                    let w_eep = eep_laplace_vector(&eep_slices, q_j, spec.expiry, &tail_res)?;
-
-                    let mut rhs_u1 = vec![Cplx::zero(); n_a];
-                    rhs_u1[0] = Cplx::from_real(a_op.lower[grid.idx_barrier]);
-                    let u1_m = solve_complex_tridiag(
-                        &lo_full[a_start..],
-                        &dg_full[a_start..],
-                        &up_full[a_start..],
-                        &rhs_u1,
-                    )?;
-                    let v_u1 = v_exp.apply_complex(&u1_m);
-                    let ew = q_j.neg().scale(spec.window_duration).exp();
-                    let u_exit: Vec<Cplx<T>> =
-                        (0..n_a).map(|i| u1_m[i].sub(ew.mul(v_u1[i]))).collect();
-
-                    let mut rhs_up = vec![Cplx::zero(); c_len];
-                    rhs_up[c_len - 1] = Cplx::from_real(a_op.upper[grid.idx_barrier]);
-                    let u_entry = solve_complex_tridiag(
-                        &lo_full[..c_len.saturating_sub(1)],
-                        &dg_full[..c_len],
-                        &up_full[..c_len.saturating_sub(1)],
-                        &rhs_up,
-                    )?;
-
-                    let delta = Cplx::one().sub(u_entry[c_len - 1].mul(u_exit[0]));
-                    let vw = v_exp.apply_complex(&w_eep[a_start..]);
-                    let z_vec: Vec<Cplx<T>> = vw.into_iter().map(|v| ew.mul(v)).collect();
-                    let h_plus = z_vec[0].div(delta)?;
-                    let h_minus = u_entry[c_len - 1].mul(h_plus);
-
-                    for i in 0..c_len {
-                        eep_ki[i] += w_j * u_entry[i].mul(h_plus).re;
-                    }
-                    for i in 0..n_a {
-                        eep_ki[a_start + i] += w_j * z_vec[i].add(u_exit[i].mul(h_minus)).re;
-                    }
-                }
-            }
-        }
+            invert_parisian_tridiag_schur(
+                &a_op,
+                grid.idx_barrier,
+                spec.side.is_down(),
+                false,
+                spec.window_duration,
+                spec.expiry,
+                m_steps,
+                &spec.euler,
+                |q_j, lo, dg, up| {
+                    let tail_res = solve_complex_tridiag(lo, dg, up, &eep_t_cplx)?;
+                    eep_laplace_vector(&eep_slices, q_j, spec.expiry, &tail_res)
+                },
+            )?
+            .0
+        } else {
+            vec![T::zero(); n]
+        };
 
         (eur_ki, eep_ki, van_am, true)
     } else {
@@ -3759,138 +3565,35 @@ pub fn price_ctmc_american_parisian<T: Real>(
             &call_guard,
         )?;
 
-        let max_eep = eep_slices
+        let eep_ki_full = if eep_slices
             .last()
             .unwrap()
             .iter()
-            .fold(0.0_f64, |acc, v| acc.max(v.val().abs()));
-        let has_eep_ad = eep_slices
-            .last()
-            .unwrap()
-            .iter()
-            .any(|v| v.has_nonzero_derivative_lanes());
-
-        let mut eep_ki_full = vec![T::zero(); m_tot];
-        if max_eep > 0.0 || has_eep_ad {
-            let exc_idx: Vec<usize> = (0..m_tot).filter(|&i| in_exc[i]).collect();
-            let cmp_idx: Vec<usize> = (0..m_tot).filter(|&i| !in_exc[i]).collect();
-            let n_e = exc_idx.len();
-            let n_c = cmp_idx.len();
-
-            let mut a_ee_d = vec![T::zero(); n_e * n_e];
-            for (r, &ir) in exc_idx.iter().enumerate() {
-                for (c, &ic) in exc_idx.iter().enumerate() {
-                    a_ee_d[r * n_e + c] = a_flat[ir * m_tot + ic] * spec.window_duration;
-                }
-            }
-            let v_ee = expm_real_pade6(&a_ee_d, n_e)?;
+            .any(|v| v.val().abs() > 0.0 || v.has_nonzero_derivative_lanes())
+        {
             let eep_t_cplx: Vec<Cplx<T>> = eep_slices
                 .last()
                 .unwrap()
                 .iter()
                 .map(|&v| Cplx::from_real(v))
                 .collect();
-            let q_nodes = euler_nodes_and_weights(spec.expiry, &spec.euler);
-
-            for (q_j, w_j) in q_nodes {
-                let mut q_minus_a = vec![Cplx::zero(); m_tot * m_tot];
-                for i in 0..m_tot {
-                    for j in 0..m_tot {
-                        let neg_a = -a_flat[i * m_tot + j];
-                        q_minus_a[i * m_tot + j] = if i == j {
-                            Cplx {
-                                re: q_j.re + neg_a,
-                                im: q_j.im,
-                            }
-                        } else {
-                            Cplx::from_real(neg_a)
-                        };
-                    }
-                }
-                let lu_full = ComplexLu::factor(q_minus_a.clone(), m_tot)?;
-                let tail_res = lu_full.solve_vec(&eep_t_cplx)?;
-                let w_eep = eep_laplace_vector(&eep_slices, q_j, spec.expiry, &tail_res)?;
-
-                let mut lhs_ee = vec![Cplx::zero(); n_e * n_e];
-                for (r, &ir) in exc_idx.iter().enumerate() {
-                    for (c, &ic) in exc_idx.iter().enumerate() {
-                        lhs_ee[r * n_e + c] = q_minus_a[ir * m_tot + ic];
-                    }
-                }
-                let lu_ee = ComplexLu::factor(lhs_ee, n_e)?;
-                let ew = q_j.neg().scale(spec.window_duration).exp();
-
-                let mut u_exit = vec![Cplx::zero(); n_e * n_c];
-                for (c, &ic) in cmp_idx.iter().enumerate() {
-                    let col_rhs: Vec<Cplx<T>> = exc_idx
-                        .iter()
-                        .map(|&ir| Cplx::from_real(a_flat[ir * m_tot + ic]))
-                        .collect();
-                    let u1_col = lu_ee.solve_vec(&col_rhs)?;
-                    for r in 0..n_e {
-                        let mut v_u1 = Cplx::zero();
-                        for k in 0..n_e {
-                            v_u1 = v_u1.add(u1_col[k].scale(v_ee[r * n_e + k]));
-                        }
-                        u_exit[r * n_c + c] = u1_col[r].sub(ew.mul(v_u1));
-                    }
-                }
-
-                let mut lhs_cc = vec![Cplx::zero(); n_c * n_c];
-                for (r, &ir) in cmp_idx.iter().enumerate() {
-                    for (c, &ic) in cmp_idx.iter().enumerate() {
-                        lhs_cc[r * n_c + c] = q_minus_a[ir * m_tot + ic];
-                    }
-                }
-                let lu_cc = ComplexLu::factor(lhs_cc, n_c)?;
-                let mut u_entry = vec![Cplx::zero(); n_c * n_e];
-                for (c, &ie) in exc_idx.iter().enumerate() {
-                    let col_rhs_c: Vec<Cplx<T>> = cmp_idx
-                        .iter()
-                        .map(|&ic| Cplx::from_real(a_flat[ic * m_tot + ie]))
-                        .collect();
-                    let ue_col = lu_cc.solve_vec(&col_rhs_c)?;
-                    for r in 0..n_c {
-                        u_entry[r * n_e + c] = ue_col[r];
-                    }
-                }
-
-                let mut schur_ee = vec![Cplx::zero(); n_e * n_e];
-                for r in 0..n_e {
-                    for c in 0..n_e {
-                        let mut dot = Cplx::zero();
-                        for k in 0..n_c {
-                            dot = dot.add(u_exit[r * n_c + k].mul(u_entry[k * n_e + c]));
-                        }
-                        schur_ee[r * n_e + c] = if r == c {
-                            Cplx::one().sub(dot)
-                        } else {
-                            dot.neg()
-                        };
-                    }
-                }
-                let lu_schur = ComplexLu::factor(schur_ee, n_e)?;
-                let mut z_e = vec![Cplx::zero(); n_e];
-                for r in 0..n_e {
-                    let mut vw = Cplx::zero();
-                    for (k, &ik) in exc_idx.iter().enumerate() {
-                        vw = vw.add(w_eep[ik].scale(v_ee[r * n_e + k]));
-                    }
-                    z_e[r] = ew.mul(vw);
-                }
-                let u_e = lu_schur.solve_vec(&z_e)?;
-                for (r, &ir) in exc_idx.iter().enumerate() {
-                    eep_ki_full[ir] += w_j * u_e[r].re;
-                }
-                for (r, &ic) in cmp_idx.iter().enumerate() {
-                    let mut uc = Cplx::zero();
-                    for k in 0..n_e {
-                        uc = uc.add(u_entry[r * n_e + k].mul(u_e[k]));
-                    }
-                    eep_ki_full[ic] += w_j * uc.re;
-                }
-            }
-        }
+            invert_parisian_dense_schur(
+                &a_flat,
+                m_tot,
+                &in_exc,
+                false,
+                spec.window_duration,
+                spec.expiry,
+                &spec.euler,
+                |q_j, lu_full| {
+                    let tail_res = lu_full.solve_vec(&eep_t_cplx)?;
+                    eep_laplace_vector(&eep_slices, q_j, spec.expiry, &tail_res)
+                },
+            )?
+            .0
+        } else {
+            vec![T::zero(); m_tot]
+        };
 
         let init_offset = match spec.dynamics {
             CtmcMarkovDynamics::RegimeSwitchingBs { initial_regime, .. } => initial_regime * n,

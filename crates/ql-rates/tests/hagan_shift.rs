@@ -1,27 +1,12 @@
+mod common;
+
+use common::{Curve, d, near};
 use ql_ad::{Dual, Real};
-use ql_curves::{FixedCouponPeriod, YieldTermStructure};
+use ql_curves::FixedCouponPeriod;
 use ql_rates::{HaganShiftError, HaganShiftMapping};
 use ql_time::{Date, DayCounter as Dc, Thirty360Convention};
-fn d(y: i32, m: u8, n: u8) -> Date {
-    Date::from_ymd(y, m, n).unwrap()
-}
-fn near(x: f64, y: f64, t: f64) {
-    assert!((x - y).abs() <= t, "{x} vs {y}");
-}
-struct Curve<T>(T);
-impl<T: Real> YieldTermStructure<T> for Curve<T> {
-    fn reference_date(&self) -> Date {
-        d(2024, 1, 15)
-    }
-    fn discount_factor(&self, t: f64) -> T {
-        (-(self.0 + 0.0008 * t) * t).exp()
-    }
-    fn zero_rate(&self, t: f64) -> T {
-        self.0 + 0.0008 * t
-    }
-    fn instantaneous_forward(&self, t: f64) -> T {
-        self.0 + 0.0016 * t
-    }
+fn curve<T>(r: T) -> Curve<T> {
+    Curve::new(d(2024, 1, 15), r, 0.0016)
 }
 fn period(s: Date, e: Date, pay: Date, alpha: f64) -> FixedCouponPeriod {
     FixedCouponPeriod {
@@ -51,7 +36,7 @@ fn stub<T: Real>(a: T, forward: T) -> HaganShiftMapping<T> {
         dates[0],
         d(2025, 11, 4),
         &leg,
-        &Curve(forward),
+        &curve(forward),
         &Dc::Act360,
         &dc,
         a,
@@ -141,7 +126,7 @@ fn rate_curve_and_shape_risks_survive_the_implicit_solve() {
 fn one_cashflow_exact_limit_domain_and_input_checks() {
     let (s, e) = (d(2025, 1, 15), d(2026, 1, 15));
     let p = period(s, e, e, 0.5);
-    let f = Curve(-0.031);
+    let f = curve(-0.031);
     let make = |pay, leg: &[FixedCouponPeriod], a| {
         HaganShiftMapping::new(s, pay, leg, &f, &Dc::Act365Fixed, &Dc::Act360, a)
     };

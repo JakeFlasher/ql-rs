@@ -1,5 +1,8 @@
+mod common;
+
+use common::{Curve, d, near};
 use ql_ad::{Dual, Real};
-use ql_curves::{FixingPolicy, IndexFixings, RateIndex, YieldTermStructure};
+use ql_curves::{FixingPolicy, IndexFixings, RateIndex};
 use ql_instruments::{DatedIborSwap, DatedIborSwapTerms, IndexMarket, SwapPayment, SwapType};
 use ql_models::HullWhite1F;
 use ql_rates::{
@@ -11,31 +14,6 @@ use ql_time::{
     Period, ScheduleBuilder,
 };
 use std::sync::Arc;
-fn d(y: i32, m: u8, n: u8) -> Date {
-    Date::from_ymd(y, m, n).unwrap()
-}
-fn near(x: f64, y: f64, tol: f64) {
-    assert!((x - y).abs() <= tol, "{x} versus {y}, tolerance {tol}");
-}
-struct Curve<T> {
-    origin: Date,
-    r: T,
-    slope: f64,
-}
-impl<T: Real> YieldTermStructure<T> for Curve<T> {
-    fn reference_date(&self) -> Date {
-        self.origin
-    }
-    fn discount_factor(&self, t: f64) -> T {
-        (-(self.r + 0.5 * self.slope * t) * t).exp()
-    }
-    fn zero_rate(&self, t: f64) -> T {
-        self.r + 0.5 * self.slope * t
-    }
-    fn instantaneous_forward(&self, t: f64) -> T {
-        self.r + self.slope * t
-    }
-}
 fn all_days() -> Arc<BitsetCalendar> {
     let (a, b) = (d(2020, 1, 1), d(2035, 1, 1));
     Arc::new(

@@ -74,6 +74,61 @@ macro_rules! impl_forwarding_yield_term_structure {
 
 impl_forwarding_yield_term_structure!(C; Arc<C>, Box<C>, &C);
 
+macro_rules! impl_adapter_debug {
+    ($name:ident : $($field:ident),+ $(,)?) => {
+        impl<T: Real, C> std::fmt::Debug for $name<T, C> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($name))
+                    $(.field(stringify!($field), &self.$field))+
+                    .finish()
+            }
+        }
+    };
+}
+
+macro_rules! impl_yield_adapter_yts {
+    (
+        $ty:ident,
+        ref_date: |$s_ref:ident| $ref_date:expr,
+        knots: |$s_k:ident| $knots:expr,
+        df: |$s_df:ident, $t_df:ident| $df:expr,
+        zero: |$s_z:ident, $t_z:ident| $zero:expr,
+        fwd: |$s_f:ident, $t_f:ident| $fwd:expr $(,)?
+    ) => {
+        impl<T: Real, C: YieldTermStructure<T>> YieldTermStructure<T> for $ty<T, C> {
+            fn reference_date(&self) -> Date {
+                let $s_ref = self;
+                $ref_date
+            }
+            fn discount_factor(&self, t: f64) -> T {
+                if t.is_nan() {
+                    return T::from_f64(f64::NAN);
+                }
+                let ($s_df, $t_df) = (self, t);
+                $df
+            }
+            fn zero_rate(&self, t: f64) -> T {
+                if t.is_nan() {
+                    return T::from_f64(f64::NAN);
+                }
+                let ($s_z, $t_z) = (self, t);
+                $zero
+            }
+            fn instantaneous_forward(&self, t: f64) -> T {
+                if t.is_nan() {
+                    return T::from_f64(f64::NAN);
+                }
+                let ($s_f, $t_f) = (self, t);
+                $fwd
+            }
+            fn integration_knots(&self) -> &[f64] {
+                let $s_k = self;
+                $knots
+            }
+        }
+    };
+}
+
 fn validate_spread_pillars<T: Real>(times: &[f64], spreads: &[T]) -> Result<(), YieldAdapterError> {
     if times.len() != spreads.len() {
         return Err(YieldAdapterError::LengthMismatch);
@@ -298,15 +353,7 @@ pub struct ImpliedYieldCurve<T: Real = f64, C = Arc<dyn YieldTermStructure<T>>> 
     knots: Vec<f64>,
 }
 
-impl<T: Real, C> std::fmt::Debug for ImpliedYieldCurve<T, C> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ImpliedYieldCurve")
-            .field("new_reference_date", &self.new_reference_date)
-            .field("t_ref", &self.t_ref)
-            .field("ref_df", &self.ref_df)
-            .finish()
-    }
-}
+impl_adapter_debug!(ImpliedYieldCurve: new_reference_date, t_ref, ref_df);
 
 impl<T: Real, C: YieldTermStructure<T>> ImpliedYieldCurve<T, C> {
     pub fn try_new(
@@ -378,49 +425,29 @@ impl<T: Real, C: YieldTermStructure<T>> ImpliedYieldCurve<T, C> {
     }
 }
 
-impl<T: Real, C: YieldTermStructure<T>> YieldTermStructure<T> for ImpliedYieldCurve<T, C> {
-    fn reference_date(&self) -> Date {
-        self.new_reference_date
-    }
-
-    fn discount_factor(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        if t == 0.0 {
-            return T::one();
-        }
-        self.base.discount_factor(self.t_ref + t) / self.ref_df
-    }
-
-    fn zero_rate(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        if t.abs() < 1e-14 {
-            return self.base.instantaneous_forward(self.t_ref);
-        }
-        let d0 = self.ref_df;
-        let d1 = self.base.discount_factor(self.t_ref + t);
+impl_yield_adapter_yts!(
+    ImpliedYieldCurve,
+    ref_date: |s| s.new_reference_date,
+    knots: |s| &s.knots,
+    df: |s, t| if t == 0.0 {
+        T::one()
+    } else {
+        s.base.discount_factor(s.t_ref + t) / s.ref_df
+    },
+    zero: |s, t| if t.abs() < 1e-14 {
+        s.base.instantaneous_forward(s.t_ref)
+    } else {
+        let d0 = s.ref_df;
+        let d1 = s.base.discount_factor(s.t_ref + t);
         let log_growth = if (d0.val() - d1.val()).abs() <= 0.5 * d1.val().abs() {
             ((d0 - d1) / d1).ln_1p()
         } else {
             (d0 / d1).ln()
         };
         log_growth / t
-    }
-
-    fn instantaneous_forward(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        self.base.instantaneous_forward(self.t_ref + t)
-    }
-
-    fn integration_knots(&self) -> &[f64] {
-        &self.knots
-    }
-}
+    },
+    fwd: |s, t| s.base.instantaneous_forward(s.t_ref + t),
+);
 
 // ============================================================================
 // 2. ZeroSpreadedCurve
@@ -435,14 +462,7 @@ pub struct ZeroSpreadedCurve<T: Real = f64, C = Arc<dyn YieldTermStructure<T>>> 
     compounding: Compounding,
 }
 
-impl<T: Real, C> std::fmt::Debug for ZeroSpreadedCurve<T, C> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZeroSpreadedCurve")
-            .field("spread", &self.spread)
-            .field("compounding", &self.compounding)
-            .finish()
-    }
-}
+impl_adapter_debug!(ZeroSpreadedCurve: spread, compounding);
 
 impl<T: Real, C: YieldTermStructure<T>> ZeroSpreadedCurve<T, C> {
     pub fn try_new(
@@ -491,36 +511,14 @@ impl<T: Real, C: YieldTermStructure<T>> ZeroSpreadedCurve<T, C> {
     }
 }
 
-impl<T: Real, C: YieldTermStructure<T>> YieldTermStructure<T> for ZeroSpreadedCurve<T, C> {
-    fn reference_date(&self) -> Date {
-        self.base.reference_date()
-    }
-
-    fn discount_factor(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        spreaded_discount_factor(&self.base, t, self.spread, self.compounding)
-    }
-
-    fn zero_rate(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        spreaded_zero_rate(&self.base, t, self.spread, self.compounding)
-    }
-
-    fn instantaneous_forward(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        spreaded_instantaneous_forward(&self.base, t, self.spread, T::zero(), self.compounding)
-    }
-
-    fn integration_knots(&self) -> &[f64] {
-        self.base.integration_knots()
-    }
-}
+impl_yield_adapter_yts!(
+    ZeroSpreadedCurve,
+    ref_date: |s| s.base.reference_date(),
+    knots: |s| s.base.integration_knots(),
+    df: |s, t| spreaded_discount_factor(&s.base, t, s.spread, s.compounding),
+    zero: |s, t| spreaded_zero_rate(&s.base, t, s.spread, s.compounding),
+    fwd: |s, t| spreaded_instantaneous_forward(&s.base, t, s.spread, T::zero(), s.compounding),
+);
 
 // ============================================================================
 // 3. PiecewiseZeroSpreadedCurve
@@ -548,16 +546,7 @@ pub struct PiecewiseZeroSpreadedCurve<T: Real = f64, C = Arc<dyn YieldTermStruct
     knots: Vec<f64>,
 }
 
-impl<T: Real, C> std::fmt::Debug for PiecewiseZeroSpreadedCurve<T, C> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PiecewiseZeroSpreadedCurve")
-            .field("times", &self.times)
-            .field("spreads", &self.spreads)
-            .field("compounding", &self.compounding)
-            .field("extrapolation", &self.extrapolation)
-            .finish()
-    }
-}
+impl_adapter_debug!(PiecewiseZeroSpreadedCurve: times, spreads, compounding, extrapolation);
 
 impl<T: Real, C: YieldTermStructure<T>> PiecewiseZeroSpreadedCurve<T, C> {
     pub fn try_new(
@@ -666,39 +655,17 @@ impl<T: Real, C: YieldTermStructure<T>> PiecewiseZeroSpreadedCurve<T, C> {
     }
 }
 
-impl<T: Real, C: YieldTermStructure<T>> YieldTermStructure<T> for PiecewiseZeroSpreadedCurve<T, C> {
-    fn reference_date(&self) -> Date {
-        self.base.reference_date()
-    }
-
-    fn discount_factor(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        let (s, _) = self.spread_and_slope(t);
-        spreaded_discount_factor(&self.base, t, s, self.compounding)
-    }
-
-    fn zero_rate(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        let (s, _) = self.spread_and_slope(t);
-        spreaded_zero_rate(&self.base, t, s, self.compounding)
-    }
-
-    fn instantaneous_forward(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        let (s, ds_dt) = self.spread_and_slope(t);
-        spreaded_instantaneous_forward(&self.base, t, s, ds_dt, self.compounding)
-    }
-
-    fn integration_knots(&self) -> &[f64] {
-        &self.knots
-    }
-}
+impl_yield_adapter_yts!(
+    PiecewiseZeroSpreadedCurve,
+    ref_date: |s| s.base.reference_date(),
+    knots: |s| &s.knots,
+    df: |s, t| spreaded_discount_factor(&s.base, t, s.spread_and_slope(t).0, s.compounding),
+    zero: |s, t| spreaded_zero_rate(&s.base, t, s.spread_and_slope(t).0, s.compounding),
+    fwd: |s, t| {
+        let (sp, ds_dt) = s.spread_and_slope(t);
+        spreaded_instantaneous_forward(&s.base, t, sp, ds_dt, s.compounding)
+    },
+);
 
 // ============================================================================
 // 4. ForwardSpreadedCurve
@@ -729,15 +696,7 @@ pub struct ForwardSpreadedCurve<T: Real = f64, C = Arc<dyn YieldTermStructure<T>
     knots: Vec<f64>,
 }
 
-impl<T: Real, C> std::fmt::Debug for ForwardSpreadedCurve<T, C> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ForwardSpreadedCurve")
-            .field("times", &self.times)
-            .field("spreads", &self.spreads)
-            .field("interpolation", &self.interpolation)
-            .finish()
-    }
-}
+impl_adapter_debug!(ForwardSpreadedCurve: times, spreads, interpolation);
 
 impl<T: Real, C: YieldTermStructure<T>> ForwardSpreadedCurve<T, C> {
     /// Constant instantaneous forward spread `s` across all maturities (`ForwardSpreadedTermStructure`).
@@ -918,42 +877,22 @@ impl<T: Real, C: YieldTermStructure<T>> ForwardSpreadedCurve<T, C> {
     }
 }
 
-impl<T: Real, C: YieldTermStructure<T>> YieldTermStructure<T> for ForwardSpreadedCurve<T, C> {
-    fn reference_date(&self) -> Date {
-        self.base.reference_date()
-    }
-
-    fn discount_factor(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        if t == 0.0 {
-            return T::one();
-        }
-        self.base.discount_factor(t) * (-self.integrated_spread(t)).exp()
-    }
-
-    fn zero_rate(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        if t.abs() < 1e-14 {
-            return effective_base_zero_rate(&self.base, 0.0) + self.spreads[0];
-        }
-        effective_base_zero_rate(&self.base, t) + self.integrated_spread(t) / t
-    }
-
-    fn instantaneous_forward(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        self.base.instantaneous_forward(t) + self.forward_spread(t)
-    }
-
-    fn integration_knots(&self) -> &[f64] {
-        &self.knots
-    }
-}
+impl_yield_adapter_yts!(
+    ForwardSpreadedCurve,
+    ref_date: |s| s.base.reference_date(),
+    knots: |s| &s.knots,
+    df: |s, t| if t == 0.0 {
+        T::one()
+    } else {
+        s.base.discount_factor(t) * (-s.integrated_spread(t)).exp()
+    },
+    zero: |s, t| if t.abs() < 1e-14 {
+        effective_base_zero_rate(&s.base, 0.0) + s.spreads[0]
+    } else {
+        effective_base_zero_rate(&s.base, t) + s.integrated_spread(t) / t
+    },
+    fwd: |s, t| s.base.instantaneous_forward(t) + s.forward_spread(t),
+);
 
 // ============================================================================
 // 5. QuantoYieldCurve
@@ -1196,16 +1135,7 @@ pub struct UltimateForwardCurve<T: Real = f64, C = Arc<dyn YieldTermStructure<T>
     knots: Vec<f64>,
 }
 
-impl<T: Real, C> std::fmt::Debug for UltimateForwardCurve<T, C> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UltimateForwardCurve")
-            .field("llp", &self.llp)
-            .field("llfr", &self.llfr)
-            .field("ufr", &self.ufr)
-            .field("alpha", &self.alpha)
-            .finish()
-    }
-}
+impl_adapter_debug!(UltimateForwardCurve: llp, llfr, ufr, alpha);
 
 impl<T: Real, C: YieldTermStructure<T>> UltimateForwardCurve<T, C> {
     /// Smooth `C^1` extrapolation: sets `llfr = base.instantaneous_forward(llp)` so both
@@ -1332,49 +1262,26 @@ impl<T: Real, C: YieldTermStructure<T>> UltimateForwardCurve<T, C> {
     }
 }
 
-impl<T: Real, C: YieldTermStructure<T>> YieldTermStructure<T> for UltimateForwardCurve<T, C> {
-    fn reference_date(&self) -> Date {
-        self.base.reference_date()
-    }
-
-    fn discount_factor(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        if t <= self.llp {
-            return self.base.discount_factor(t);
-        }
-        let delta_t = t - self.llp;
-        let avg_fwd = self.extrapolated_average_forward(delta_t);
-        self.base.discount_factor(self.llp) * (-avg_fwd * delta_t).exp()
-    }
-
-    fn zero_rate(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        if t <= self.llp {
-            return self.base.zero_rate(t);
-        }
-        let delta_t = t - self.llp;
-        let base_z = self.base.zero_rate(self.llp);
-        let avg_fwd = self.extrapolated_average_forward(delta_t);
-        (base_z * self.llp + avg_fwd * delta_t) / t
-    }
-
-    fn instantaneous_forward(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        if t < self.llp {
-            return self.base.instantaneous_forward(t);
-        }
-        let delta_t = t - self.llp;
-        let llfr = self.llfr();
-        self.ufr + (llfr - self.ufr) * (-self.alpha * delta_t).exp()
-    }
-
-    fn integration_knots(&self) -> &[f64] {
-        &self.knots
-    }
-}
+impl_yield_adapter_yts!(
+    UltimateForwardCurve,
+    ref_date: |s| s.base.reference_date(),
+    knots: |s| &s.knots,
+    df: |s, t| if t <= s.llp {
+        s.base.discount_factor(t)
+    } else {
+        let delta_t = t - s.llp;
+        s.base.discount_factor(s.llp) * (-s.extrapolated_average_forward(delta_t) * delta_t).exp()
+    },
+    zero: |s, t| if t <= s.llp {
+        s.base.zero_rate(t)
+    } else {
+        let delta_t = t - s.llp;
+        (s.base.zero_rate(s.llp) * s.llp + s.extrapolated_average_forward(delta_t) * delta_t) / t
+    },
+    fwd: |s, t| if t < s.llp {
+        s.base.instantaneous_forward(t)
+    } else {
+        let llfr = s.llfr();
+        s.ufr + (llfr - s.ufr) * (-s.alpha * (t - s.llp)).exp()
+    },
+);

@@ -1,3 +1,6 @@
+#[macro_use]
+mod common;
+
 mod barrier_rebate_regressions {
     use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
     use ql_exotics::{
@@ -3426,7 +3429,7 @@ mod basket_rainbow_suite {
 }
 
 mod double_barrier_and_compound_suite {
-    use ql_ad::Dual;
+    use ql_ad::Real;
     use ql_exotics::*;
     use ql_instruments::OptionType;
     use ql_vol::black_scholes_price;
@@ -3536,54 +3539,26 @@ mod double_barrier_and_compound_suite {
     #[test]
     fn double_barrier_dual_greeks_match_central_fd() {
         let base = double_spec(OptionType::Call, 85.0, 120.0, DoubleBarrierType::KnockOut);
-        let dual = DoubleBarrierOptionSpec {
-            option_type: base.option_type,
-            barrier_type: base.barrier_type,
-            spot: Dual::<5>::variable(base.spot, 0),
-            strike: Dual::from_value(base.strike),
-            barrier_lo: Dual::from_value(base.barrier_lo),
-            barrier_hi: Dual::from_value(base.barrier_hi),
-            rate: Dual::<5>::variable(base.rate, 2),
-            div_yield: Dual::<5>::variable(base.div_yield, 3),
-            vol: Dual::<5>::variable(base.vol, 1),
-            expiry: Dual::<5>::variable(base.expiry, 4),
-            series_terms: base.series_terms,
-        };
-        let value = price_double_barrier_option(&dual);
-        assert!(value.val.is_finite() && value.d.iter().all(|x| x.is_finite()));
-        for (lane, &ad_lane) in value.d.iter().enumerate() {
-            let h = 1e-5;
-            let mut up = base;
-            let mut down = base;
-            match lane {
-                0 => {
-                    up.spot += h;
-                    down.spot -= h;
-                }
-                1 => {
-                    up.vol += h;
-                    down.vol -= h;
-                }
-                2 => {
-                    up.rate += h;
-                    down.rate -= h;
-                }
-                3 => {
-                    up.div_yield += h;
-                    down.div_yield -= h;
-                }
-                _ => {
-                    up.expiry += h;
-                    down.expiry -= h;
-                }
-            }
-            let fd =
-                (price_double_barrier_option(&up) - price_double_barrier_option(&down)) / (2.0 * h);
-            assert!(
-                (ad_lane - fd).abs() < 1e-6,
-                "lane {lane}: {ad_lane} vs {fd}"
-            );
-        }
+        check_ad_vs_fd!(
+            [base.spot, base.vol, base.rate, base.div_yield, base.expiry],
+            [1e-4; 5],
+            |p| price_double_barrier_option(&DoubleBarrierOptionSpec {
+                option_type: base.option_type,
+                barrier_type: base.barrier_type,
+                spot: p[0],
+                strike: Real::from_f64(base.strike),
+                barrier_lo: Real::from_f64(base.barrier_lo),
+                barrier_hi: Real::from_f64(base.barrier_hi),
+                rate: p[2],
+                div_yield: p[3],
+                vol: p[1],
+                expiry: p[4],
+                series_terms: base.series_terms,
+            }),
+            1e-6,
+            1e-4,
+            "double_barrier",
+        );
     }
 
     #[test]
@@ -3638,97 +3613,50 @@ mod double_barrier_and_compound_suite {
     #[test]
     fn compound_and_complex_chooser_dual_greeks_match_fd() {
         let base = compound_spec(OptionType::Call, OptionType::Call);
-        let dual = CompoundOptionSpec {
-            mother_type: base.mother_type,
-            daughter_type: base.daughter_type,
-            spot: Dual::<5>::variable(base.spot, 0),
-            strike_mother: Dual::<5>::variable(base.strike_mother, 1),
-            strike_daughter: Dual::from_value(base.strike_daughter),
-            rate: Dual::<5>::variable(base.rate, 2),
-            div_yield: Dual::from_value(base.div_yield),
-            vol: Dual::<5>::variable(base.vol, 3),
-            expiry_mother: Dual::<5>::variable(base.expiry_mother, 4),
-            expiry_daughter: Dual::from_value(base.expiry_daughter),
-        };
-        let ad = price_compound_option(&dual);
-        for (lane, &ad_lane) in ad.d.iter().enumerate() {
-            let h = 1e-5;
-            let mut up = base;
-            let mut down = base;
-            match lane {
-                0 => {
-                    up.spot += h;
-                    down.spot -= h;
-                }
-                1 => {
-                    up.strike_mother += h;
-                    down.strike_mother -= h;
-                }
-                2 => {
-                    up.rate += h;
-                    down.rate -= h;
-                }
-                3 => {
-                    up.vol += h;
-                    down.vol -= h;
-                }
-                _ => {
-                    up.expiry_mother += h;
-                    down.expiry_mother -= h;
-                }
-            }
-            let fd = (price_compound_option(&up) - price_compound_option(&down)) / (2.0 * h);
-            assert!((ad_lane - fd).abs() < 1e-6, "compound lane {lane}");
-        }
+        check_ad_vs_fd!(
+            [
+                base.spot,
+                base.strike_mother,
+                base.rate,
+                base.vol,
+                base.expiry_mother,
+            ],
+            [1e-4; 5],
+            |p| price_compound_option(&CompoundOptionSpec {
+                mother_type: base.mother_type,
+                daughter_type: base.daughter_type,
+                spot: p[0],
+                strike_mother: p[1],
+                strike_daughter: Real::from_f64(base.strike_daughter),
+                rate: p[2],
+                div_yield: Real::from_f64(base.div_yield),
+                vol: p[3],
+                expiry_mother: p[4],
+                expiry_daughter: Real::from_f64(base.expiry_daughter),
+            }),
+            1e-6,
+            1e-4,
+            "compound",
+        );
 
-        let complex = ComplexChooserSpec {
-            spot: 100.0,
-            strike_call: 100.0,
-            strike_put: 100.0,
-            choosing_time: 0.5,
-            call_expiry: 1.0,
-            put_expiry: 1.0,
-            rate: 0.03,
-            div_yield: 0.01,
-            vol: 0.20,
-        };
-        let c = ComplexChooserSpec {
-            spot: Dual::<4>::variable(100.0, 0),
-            strike_call: Dual::from_value(100.0),
-            strike_put: Dual::from_value(100.0),
-            choosing_time: Dual::from_value(0.5),
-            call_expiry: Dual::from_value(1.0),
-            put_expiry: Dual::from_value(1.0),
-            rate: Dual::variable(0.03, 1),
-            div_yield: Dual::variable(0.01, 2),
-            vol: Dual::variable(0.20, 3),
-        };
-        let ad_c = price_complex_chooser(&c);
-        for (lane, &ad_lane) in ad_c.d.iter().enumerate() {
-            let h = 1e-5;
-            let mut up = complex;
-            let mut down = complex;
-            match lane {
-                0 => {
-                    up.spot += h;
-                    down.spot -= h;
-                }
-                1 => {
-                    up.rate += h;
-                    down.rate -= h;
-                }
-                2 => {
-                    up.div_yield += h;
-                    down.div_yield -= h;
-                }
-                _ => {
-                    up.vol += h;
-                    down.vol -= h;
-                }
-            }
-            let fd = (price_complex_chooser(&up) - price_complex_chooser(&down)) / (2.0 * h);
-            assert!((ad_lane - fd).abs() < 1e-6, "chooser lane {lane}");
-        }
+        check_ad_vs_fd!(
+            [100.0, 0.03, 0.01, 0.20],
+            [1e-4; 4],
+            |p| price_complex_chooser(&ComplexChooserSpec {
+                spot: p[0],
+                strike_call: Real::from_f64(100.0),
+                strike_put: Real::from_f64(100.0),
+                choosing_time: Real::from_f64(0.5),
+                call_expiry: Real::from_f64(1.0),
+                put_expiry: Real::from_f64(1.0),
+                rate: p[1],
+                div_yield: p[2],
+                vol: p[3],
+            }),
+            1e-6,
+            1e-4,
+            "complex_chooser",
+        );
     }
 }
 
@@ -3796,9 +3724,28 @@ mod exotics_suite {
     }
     #[test]
     fn barrier_dual_greeks_live() {
+        use ql_ad::Real;
         let s = spec(BarrierType::DownOut, true, 110.);
-        let (_, g) = barrier_option_greeks_dual5(&s);
-        assert!(g.iter().all(|x| x.is_finite()));
+        check_ad_vs_fd!(
+            [s.spot, s.vol, s.rate, s.div_yield, s.expiry],
+            [1e-4; 5],
+            |p| price_barrier_option(&BarrierOptionSpec {
+                spot: p[0],
+                strike: Real::from_f64(s.strike),
+                barrier: Real::from_f64(s.barrier),
+                rebate: Real::from_f64(s.rebate),
+                rate: p[2],
+                div_yield: p[3],
+                vol: p[1],
+                expiry: p[4],
+                option_type: s.option_type,
+                barrier_type: s.barrier_type,
+                monitoring: s.monitoring,
+            }),
+            1e-6,
+            1e-4,
+            "barrier_down_out",
+        );
         let d = BarrierOptionSpec {
             spot: Dual::<5>::variable(s.spot, 0),
             strike: Dual::from_value(s.strike),
@@ -3812,41 +3759,16 @@ mod exotics_suite {
             barrier_type: s.barrier_type,
             monitoring: s.monitoring,
         };
-        assert!(price_barrier_option(&d).d.iter().all(|x| x.is_finite()));
-        let (_, greeks) = barrier_option_greeks_dual5(&s);
+        let dual_res = price_barrier_option(&d);
+        let (p, greeks) = barrier_option_greeks_dual5(&s);
+        crate::common::assert_close(p, dual_res.val, 1e-12, "barrier dual5 primal");
         for (j, &greek) in greeks.iter().enumerate() {
-            let h = 1e-5;
-            let mut up = s;
-            let mut dn = s;
-            match j {
-                0 => {
-                    up.spot += h;
-                    dn.spot -= h;
-                }
-                1 => {
-                    up.vol += h;
-                    dn.vol -= h;
-                }
-                2 => {
-                    up.rate += h;
-                    dn.rate -= h;
-                }
-                3 => {
-                    up.div_yield += h;
-                    dn.div_yield -= h;
-                }
-                _ => {
-                    up.expiry += h;
-                    dn.expiry -= h;
-                }
-            }
-            let fd = (price_barrier_option(&up) - price_barrier_option(&dn)) / (2. * h);
-            let fd_theta = if j == 4 { -fd } else { fd };
-            assert!(
-                (greek - fd_theta).abs() < 1e-6,
-                "j={j} ad={} fd={fd_theta}",
-                greek
-            );
+            let expected = if j == 4 {
+                -dual_res.d[4]
+            } else {
+                dual_res.d[j]
+            };
+            crate::common::assert_close(greek, expected, 1e-12, &format!("barrier dual5 lane {j}"));
         }
     }
 
@@ -4147,74 +4069,39 @@ mod lookback_suite {
     fn lookback_dual5_greeks_match_fd_including_zero_carry() {
         for &(rate, dividend) in &[(0.03, 0.01), (0.03, 0.03)] {
             let base = [100.0, 0.2, rate, dividend, 1.0];
-            let floating = price_floating_lookback_continuous(
-                Dual::<5>::variable(base[0], 0),
-                Dual::from_f64(90.0),
-                Dual::variable(base[2], 2),
-                Dual::variable(base[3], 3),
-                Dual::variable(base[1], 1),
-                Dual::variable(base[4], 4),
-                OptionType::Call,
+            check_ad_vs_fd!(
+                base,
+                [1e-4; 5],
+                |p| price_floating_lookback_continuous(
+                    p[0],
+                    Real::from_f64(90.0),
+                    p[2],
+                    p[3],
+                    p[1],
+                    p[4],
+                    OptionType::Call,
+                ),
+                1e-5,
+                1e-3,
+                &format!("floating_lookback rate={rate} div={dividend}"),
             );
-            let fixed = price_fixed_lookback_continuous(
-                Dual::<5>::variable(base[0], 0),
-                Dual::from_f64(110.0),
-                Dual::from_f64(95.0),
-                Dual::variable(base[2], 2),
-                Dual::variable(base[3], 3),
-                Dual::variable(base[1], 1),
-                Dual::variable(base[4], 4),
-                OptionType::Call,
+            check_ad_vs_fd!(
+                base,
+                [1e-4; 5],
+                |p| price_fixed_lookback_continuous(
+                    p[0],
+                    Real::from_f64(110.0),
+                    Real::from_f64(95.0),
+                    p[2],
+                    p[3],
+                    p[1],
+                    p[4],
+                    OptionType::Call,
+                ),
+                1e-5,
+                1e-3,
+                &format!("fixed_lookback rate={rate} div={dividend}"),
             );
-            for j in 0..5 {
-                let h = 1e-5;
-                let mut up = base;
-                let mut down = base;
-                up[j] += h;
-                down[j] -= h;
-                let fp = price_floating_lookback_continuous(
-                    up[0],
-                    90.0,
-                    up[2],
-                    up[3],
-                    up[1],
-                    up[4],
-                    OptionType::Call,
-                );
-                let fm = price_floating_lookback_continuous(
-                    down[0],
-                    90.0,
-                    down[2],
-                    down[3],
-                    down[1],
-                    down[4],
-                    OptionType::Call,
-                );
-                let fd_float = (fp - fm) / (2.0 * h);
-                assert!((floating.d[j] - fd_float).abs() < 1e-5, "float {rate} {j}");
-                let fp = price_fixed_lookback_continuous(
-                    up[0],
-                    110.0,
-                    95.0,
-                    up[2],
-                    up[3],
-                    up[1],
-                    up[4],
-                    OptionType::Call,
-                );
-                let fm = price_fixed_lookback_continuous(
-                    down[0],
-                    110.0,
-                    95.0,
-                    down[2],
-                    down[3],
-                    down[1],
-                    down[4],
-                    OptionType::Call,
-                );
-                let fd_fixed = (fp - fm) / (2.0 * h);
-                assert!((fixed.d[j] - fd_fixed).abs() < 1e-5, "fixed {rate} {j}");
-            }
         }
     }
 }

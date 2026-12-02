@@ -1,5 +1,5 @@
 use ql_ad::Real;
-use ql_curves::YieldTermStructure;
+use ql_curves::{YieldTermStructure, ZeroSpreadedCurve};
 use ql_inflation::ZeroInflationCurve;
 use ql_math::ou_moments::{annuity, decay_ratio, log_ratio};
 use ql_math::{brent_solve, norm_cdf};
@@ -591,7 +591,7 @@ fn mbs_burnout_schedule<T: Real>(
         prin_total += total_prin;
         bal = (bal - total_prin).max_val(T::zero());
 
-        let pos_inc = (incentive + (incentive * incentive + eps * eps).sqrt()) * 0.5;
+        let pos_inc = crate::smooth_pos(incentive, eps * eps);
         cum_burnout += pos_inc / 12.0;
     }
     let wal = prin_time / prin_total.max_val(T::from_f64(1e-12));
@@ -661,32 +661,10 @@ pub fn try_analyze_mbs_burnout_oas_ad<T: Real>(
         let p_mid_t = mbs_oas_jet(&schedule, oas).0;
 
         let dy = 1e-4;
-        struct ShiftedCurve<'a, C> {
-            base: &'a C,
-            shift: f64,
-        }
-        impl<T: Real, C: YieldTermStructure<T>> YieldTermStructure<T> for ShiftedCurve<'_, C> {
-            fn reference_date(&self) -> ql_time::Date {
-                self.base.reference_date()
-            }
-            fn discount_factor(&self, t: f64) -> T {
-                self.base.discount_factor(t) * (-self.shift * t).exp()
-            }
-            fn zero_rate(&self, t: f64) -> T {
-                self.base.zero_rate(t) + T::from_f64(self.shift)
-            }
-            fn instantaneous_forward(&self, t: f64) -> T {
-                self.base.instantaneous_forward(t) + T::from_f64(self.shift)
-            }
-        }
-        let c_up = ShiftedCurve {
-            base: curve,
-            shift: dy,
-        };
-        let c_dn = ShiftedCurve {
-            base: curve,
-            shift: -dy,
-        };
+        let c_up = ZeroSpreadedCurve::try_continuous(curve, T::from_f64(dy))
+            .map_err(|_| FixedIncomeError::InvalidInput)?;
+        let c_dn = ZeroSpreadedCurve::try_continuous(curve, T::from_f64(-dy))
+            .map_err(|_| FixedIncomeError::InvalidInput)?;
         let (p_rate_up, _, _) = price_mbs_with_burnout(spec, &c_up, oas);
         let (p_rate_dn, _, _) = price_mbs_with_burnout(spec, &c_dn, oas);
         let p_denom = p_mid_t.max_val(T::from_f64(1e-8));
@@ -849,11 +827,8 @@ pub fn evaluate_veronesi_fabozzi_futures_convexity_and_prepayment<T: Real>(
     let age = s.pool_age_months.max_val(T::zero());
     let ramp = s.psa_ramp_months.max_val(T::from_f64(1e-10));
     let u = age / ramp;
-    let smooth_min =
-        |a: T, b: T| (a + b - ((a - b) * (a - b) + T::from_f64(1e-8)).sqrt()) / T::from_f64(2.0);
-    let smooth_max =
-        |a: T, b: T| (a + b + ((a - b) * (a - b) + T::from_f64(1e-8)).sqrt()) / T::from_f64(2.0);
-    let psa = smooth_max(T::zero(), smooth_min(u, T::one()));
+    let eps2 = T::from_f64(1e-8);
+    let psa = crate::smooth_max(T::zero(), crate::smooth_min(u, T::one(), eps2), eps2);
     let incentive = s.wac_coupon - s.current_mortgage_rate;
     let logistic = T::one()
         / (T::one() + (-s.refi_steepness_gamma * (incentive - s.refi_incentive_threshold)).exp());
@@ -1793,18 +1768,6 @@ pub fn evaluate_tuckman_fabozzi_tips_deflation_floor_and_bei<T: Real>(
     }
 }
 
-#[inline]
-fn evaluate_fabozzi_pac_companion_cmo_waterfall_smin<T: Real>(a: T, b: T) -> T {
-    let d = a - b;
-    T::from_f64(0.5) * (a + b - (d * d + T::from_f64(1e-16)).sqrt())
-}
-
-#[inline]
-fn evaluate_fabozzi_pac_companion_cmo_waterfall_smax<T: Real>(a: T, b: T) -> T {
-    let d = a - b;
-    T::from_f64(0.5) * (a + b + (d * d + T::from_f64(1e-16)).sqrt())
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FabozziPacCompanionCmoSpec<T: Real = f64> {
     pub initial_pool_balance: T,
@@ -1874,9 +1837,8 @@ pub fn evaluate_fabozzi_pac_companion_cmo_waterfall<T: Real>(
         spec.realized_psa_speed,
     );
 
-    let pac_sched: [T; 6] = std::array::from_fn(|k| {
-        evaluate_fabozzi_pac_companion_cmo_waterfall_smin(p_low[k], p_high[k])
-    });
+    let eps2 = T::from_f64(1e-16);
+    let pac_sched: [T; 6] = std::array::from_fn(|k| crate::smooth_min(p_low[k], p_high[k], eps2));
     let pac_init = pac_sched
         .iter()
         .copied()
@@ -1895,16 +1857,11 @@ pub fn evaluate_fabozzi_pac_companion_cmo_waterfall<T: Real>(
         let tk = T::from_f64((k + 1) as f64);
         let df = (-spec.discount_yield * tk).exp();
         let pk_pool = p_act[k];
-        let pk_pac = evaluate_fabozzi_pac_companion_cmo_waterfall_smin(
+        let excess_to_pac = crate::smooth_max(pk_pool - pac_sched[k] - comp_rem, T::zero(), eps2);
+        let pk_pac = crate::smooth_min(
             pac_rem,
-            evaluate_fabozzi_pac_companion_cmo_waterfall_smin(
-                pk_pool,
-                pac_sched[k]
-                    + evaluate_fabozzi_pac_companion_cmo_waterfall_smax(
-                        pk_pool - pac_sched[k] - comp_rem,
-                        T::zero(),
-                    ),
-            ),
+            crate::smooth_min(pk_pool, pac_sched[k] + excess_to_pac, eps2),
+            eps2,
         );
         let pk_comp = (pk_pool - pk_pac).max_val(T::zero());
 
@@ -1917,8 +1874,8 @@ pub fn evaluate_fabozzi_pac_companion_cmo_waterfall<T: Real>(
         comp_wal_num += tk * pk_comp;
         tot_prin_paid = tot_prin_paid + pk_pac + pk_comp;
 
-        pac_rem = evaluate_fabozzi_pac_companion_cmo_waterfall_smax(pac_rem - pk_pac, T::zero());
-        comp_rem = evaluate_fabozzi_pac_companion_cmo_waterfall_smax(comp_rem - pk_comp, T::zero());
+        pac_rem = crate::smooth_max(pac_rem - pk_pac, T::zero(), eps2);
+        comp_rem = crate::smooth_max(comp_rem - pk_comp, T::zero(), eps2);
     }
 
     let pac_wal = pac_wal_num / pac_init.max_val(T::from_f64(1e-6));
@@ -2450,10 +2407,8 @@ pub fn evaluate_fabozzi_cmo_accrual_z_bond_sequential_lockout_tranche<T: Real>(
     let eps = T::from_f64(1e-4);
     let eps2 = eps * eps;
     let pay_rate = sched + (T::one() - sched) * cpr;
-    let smooth_min =
-        |a: T, b: T| -> T { T::from_f64(0.5) * (a + b - ((a - b) * (a - b) + eps2).sqrt()) };
-    let smooth_max =
-        |a: T, b: T| -> T { T::from_f64(0.5) * (a + b + ((a - b) * (a - b) + eps2).sqrt()) };
+    let smooth_min = |a: T, b: T| crate::smooth_min(a, b, eps2);
+    let smooth_max = |a: T, b: T| crate::smooth_max(a, b, eps2);
 
     let r_z = spec.base_discount_yield_y + spec.z_bond_oas_spread;
 

@@ -414,33 +414,28 @@ impl OvernightCoupon {
         spread: T,
     ) -> Result<T, OvernightCouponError> {
         self.validate_inputs(market.history, notional, gearing, spread)?;
-        if date <= self.start || date > self.payment {
+        let Some(fraction) = crate::dated_swap_helper::ex_coupon_accrual_fraction(
+            date,
+            self.start,
+            self.end,
+            self.payment,
+            self.ex_coupon,
+            &self.coupon_dc,
+            self.reference,
+        )
+        .map_err(|()| OvernightCouponError::InvalidPeriod)?
+        else {
             return Ok(T::zero());
-        }
-        let stop = date.min(self.end);
-        let ex = self.ex_coupon.is_some_and(|d| date >= d);
-        let (a, b) = if ex {
-            (stop, self.end)
-        } else {
-            (self.start, stop)
         };
-        if a == b {
-            return Ok(T::zero());
-        }
-        let fraction =
-            self.coupon_dc
-                .year_fraction(a, b, Some(self.reference.0), Some(self.reference.1));
-        if !fraction.is_finite() || fraction < 0. {
-            return Err(OvernightCouponError::InvalidPeriod);
-        }
-        // Some day counters assign zero time to distinct dates (e.g. NoLeap).
-        // Such accrued cash does not require any fixing or forwarding curve lookup.
-        if fraction == 0. {
-            return Ok(T::zero());
-        }
-        let fraction = if ex { -fraction } else { fraction };
         Ok(self
-            .value_to((stop, fraction), market, notional, gearing, spread, None)?
+            .value_to(
+                (date.min(self.end), fraction),
+                market,
+                notional,
+                gearing,
+                spread,
+                None,
+            )?
             .plain
             .amount)
     }

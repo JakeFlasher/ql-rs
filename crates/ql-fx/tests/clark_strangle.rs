@@ -1,12 +1,11 @@
+mod common;
+use common::near as close;
 use ql_ad::{Dual2, Real};
 use ql_fx::{
     ClarkFxDeltaConventionSpec as Spec, ClarkFxSmileCalibrationReport as Report, ClarkSmileError,
     FxDeltaError, calibrate_clark_fx_delta_smile, try_calibrate_clark_fx_delta_smile,
 };
 use ql_vol::black76_price;
-fn close(a: f64, b: f64, t: f64) {
-    assert!((a - b).abs() < t, "{a} vs {b} (tol {t})");
-}
 fn spec<T: Real>(v: [T; 8], dt: usize) -> Spec<T> {
     let [spot, rd, rf, t, atm, rr, ms, k] = v;
     Spec {

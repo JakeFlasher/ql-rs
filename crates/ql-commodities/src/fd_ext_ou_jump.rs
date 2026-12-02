@@ -4,8 +4,6 @@
 //! - [`price_fd_ext_ou_storage`] (`QuantLib::FdSimpleExtOUStorageEngine` + inventory ratchets)
 //! - [`price_fd_ext_ou_jump_storage`] (3D `(X, Y, Inventory)` jump-OU storage engine with ratchets)
 
-use std::sync::LazyLock;
-
 use ql_instruments::OptionType;
 use ql_math::{
     Interpolator1D, NaturalCubicSpline, gauss_laguerre, inv_norm_cdf_f64, solve_tridiagonal,
@@ -63,25 +61,6 @@ impl FdSchemeConfig {
             mu: 0.0,
             two_stage_predictor_corrector: false,
         }
-    }
-}
-
-fn compute_gauss_laguerre(n: usize) -> (Vec<f64>, Vec<f64>) {
-    let rule =
-        gauss_laguerre(n, 0.0).expect("Gauss-Laguerre quadrature with s = 0.0 is always valid");
-    (rule.nodes().to_vec(), rule.weights().to_vec())
-}
-
-static GAUSS_LAGUERRE_16: LazyLock<(Vec<f64>, Vec<f64>)> =
-    LazyLock::new(|| compute_gauss_laguerre(16));
-static GAUSS_LAGUERRE_32: LazyLock<(Vec<f64>, Vec<f64>)> =
-    LazyLock::new(|| compute_gauss_laguerre(32));
-
-pub(crate) fn gauss_laguerre_rule(order: usize) -> (Vec<f64>, Vec<f64>) {
-    match order {
-        16 => GAUSS_LAGUERRE_16.clone(),
-        32 => GAUSS_LAGUERRE_32.clone(),
-        n => compute_gauss_laguerre(n),
     }
 }
 
@@ -348,12 +327,13 @@ pub(crate) fn build_spike_integro_matrix(
     if jump_intensity == 0.0 {
         return mat;
     }
-    let (z_nodes, weights) = gauss_laguerre_rule(quad_order);
+    let rule = gauss_laguerre(quad_order, 0.0)
+        .expect("Gauss-Laguerre quadrature with s = 0.0 is always valid");
     let y_last = y_loc[ny - 1];
     for iy in 0..ny {
         mat[iy * ny + iy] -= jump_intensity;
         let y = y_loc[iy];
-        for (&z_i, &w_i) in z_nodes.iter().zip(&weights) {
+        for (&z_i, &w_i) in rule.nodes().iter().zip(rule.weights()) {
             let ys = y + z_i / eta;
             let l = if ys > y_last {
                 ny - 2
@@ -606,10 +586,122 @@ pub(crate) fn interpolate_3d_cubic(
     spline_z.eval(z_clamped)
 }
 
+/// Applies a 1D tridiagonal operator (with optional dense integro matrix) along a strided axis.
+pub(crate) fn apply_fiber_1d_integro(
+    op: &Tridiag1D,
+    integro: Option<&[f64]>,
+    stride: usize,
+    u: &[f64],
+    out: &mut [f64],
+    add_into: bool,
+) {
+    let len = op.n;
+    let block = len * stride;
+    let outer = u.len() / block;
+    if stride == 1 && !add_into && integro.is_none() {
+        for o in 0..outer {
+            let off = o * len;
+            op.apply_1d(&u[off..off + len], &mut out[off..off + len]);
+        }
+        return;
+    }
+    let mut f_in = vec![0.0; len];
+    let mut f_out = vec![0.0; len];
+    for o in 0..outer {
+        let base = o * block;
+        for inner in 0..stride {
+            for k in 0..len {
+                f_in[k] = u[base + k * stride + inner];
+            }
+            op.apply_1d(&f_in, &mut f_out);
+            if let Some(mat) = integro {
+                for row_i in 0..len {
+                    let row = &mat[row_i * len..(row_i + 1) * len];
+                    let mut acc = 0.0;
+                    for col_j in 0..len {
+                        acc += row[col_j] * f_in[col_j];
+                    }
+                    f_out[row_i] += acc;
+                }
+            }
+            if add_into {
+                for k in 0..len {
+                    out[base + k * stride + inner] += f_out[k];
+                }
+            } else {
+                for k in 0..len {
+                    out[base + k * stride + inner] = f_out[k];
+                }
+            }
+        }
+    }
+}
+
+/// Applies a 1D tridiagonal operator along a strided axis.
+pub(crate) fn apply_fiber_1d(
+    op: &Tridiag1D,
+    stride: usize,
+    u: &[f64],
+    out: &mut [f64],
+    add_into: bool,
+) {
+    apply_fiber_1d_integro(op, None, stride, u, out, add_into);
+}
+
+/// Solves `(I + a * op) out = rhs` along a strided 1D axis.
+pub(crate) fn solve_fiber_tridiag(
+    op: &Tridiag1D,
+    a: f64,
+    stride: usize,
+    rhs: &[f64],
+    out: &mut [f64],
+) {
+    let (low, diag, up) = op.system_bands(a);
+    let len = op.n;
+    let block = len * stride;
+    let outer = rhs.len() / block;
+    let mut scratch = vec![0.0; len];
+    if stride == 1 {
+        for o in 0..outer {
+            let off = o * len;
+            solve_tridiagonal(
+                &low,
+                &diag,
+                &up,
+                &rhs[off..off + len],
+                &mut out[off..off + len],
+                &mut scratch,
+            );
+        }
+        return;
+    }
+    let mut f_rhs = vec![0.0; len];
+    let mut f_sol = vec![0.0; len];
+    for o in 0..outer {
+        let base = o * block;
+        for inner in 0..stride {
+            for k in 0..len {
+                f_rhs[k] = rhs[base + k * stride + inner];
+            }
+            solve_tridiagonal(&low, &diag, &up, &f_rhs, &mut f_sol, &mut scratch);
+            for k in 0..len {
+                out[base + k * stride + inner] = f_sol[k];
+            }
+        }
+    }
+}
+
+/// Returns the index in `ex_times` aligned with stop time `t` within `1e-12`, if any.
+#[inline]
+pub(crate) fn match_exercise_time(ex_times: &[f64], t: f64, is_stop: bool) -> Option<usize> {
+    is_stop
+        .then(|| ex_times.iter().position(|&et| (et - t).abs() <= 1e-12))
+        .flatten()
+}
+
 /// 2D PIDE operator on `(X, Y)` for [`ExtOuWithJumpsParams`] (`QuantLib::FdmExtOUJumpOp`).
 pub(crate) struct ExtOuJump2dOp {
     pub nx: usize,
-    pub ny: usize,
     pub x_loc: Vec<f64>,
     pub x_stencil: Stencil1D,
     pub ou_x: ExtendedOuParams,
@@ -629,7 +721,6 @@ impl ExtOuJump2dOp {
         quad_order: usize,
     ) -> Self {
         let nx = x_loc.len();
-        let ny = y_loc.len();
         let x_stencil = Stencil1D::from_locations(&x_loc);
         let y_stencil = Stencil1D::from_locations(y_loc);
         let ou_x = process.ou_params();
@@ -639,7 +730,6 @@ impl ExtOuJump2dOp {
             build_spike_integro_matrix(y_loc, process.jump_intensity, process.eta, quad_order);
         Self {
             nx,
-            ny,
             x_loc,
             x_stencil,
             ou_x,
@@ -668,100 +758,36 @@ impl FdmSpatialOp for ExtOuJump2dOp {
     }
 
     fn apply(&self, u: &[f64], out: &mut [f64]) {
-        let nx = self.nx;
-        let ny = self.ny;
-        self.apply_direction(0, u, out);
-
-        let mut y_in = vec![0.0; ny];
-        let mut y_out = vec![0.0; ny];
-        for ix in 0..nx {
-            for iy in 0..ny {
-                y_in[iy] = u[ix + nx * iy];
-            }
-            self.op_y.apply_1d(&y_in, &mut y_out);
-            if self.has_jumps {
-                for iy in 0..ny {
-                    let row = &self.integro_y[iy * ny..(iy + 1) * ny];
-                    let mut acc = 0.0;
-                    for jy in 0..ny {
-                        acc += row[jy] * y_in[jy];
-                    }
-                    y_out[iy] += acc;
-                }
-            }
-            for iy in 0..ny {
-                out[ix + nx * iy] += y_out[iy];
-            }
-        }
+        apply_fiber_1d(&self.op_x, 1, u, out, false);
+        apply_fiber_1d_integro(
+            &self.op_y,
+            self.has_jumps.then_some(self.integro_y.as_slice()),
+            self.nx,
+            u,
+            out,
+            true,
+        );
     }
 
     fn apply_direction(&self, dir: usize, u: &[f64], out: &mut [f64]) {
-        let nx = self.nx;
-        let ny = self.ny;
-        if dir == 0 {
-            for iy in 0..ny {
-                let off = iy * nx;
-                self.op_x
-                    .apply_1d(&u[off..off + nx], &mut out[off..off + nx]);
-            }
-        } else if dir == 1 {
-            let mut y_in = vec![0.0; ny];
-            let mut y_out = vec![0.0; ny];
-            for ix in 0..nx {
-                for iy in 0..ny {
-                    y_in[iy] = u[ix + nx * iy];
-                }
-                self.op_y.apply_1d(&y_in, &mut y_out);
-                for iy in 0..ny {
-                    out[ix + nx * iy] = y_out[iy];
-                }
-            }
-        } else {
-            out.fill(0.0);
+        match dir {
+            0 => apply_fiber_1d(&self.op_x, 1, u, out, false),
+            1 => apply_fiber_1d(&self.op_y, self.nx, u, out, false),
+            _ => out.fill(0.0),
         }
     }
 
     fn solve_splitting(&self, dir: usize, rhs: &[f64], a: f64, out: &mut [f64]) {
-        let nx = self.nx;
-        let ny = self.ny;
-        if dir == 0 {
-            let (low, diag, up) = self.op_x.system_bands(a);
-            let mut scratch = vec![0.0; nx];
-            for iy in 0..ny {
-                let off = iy * nx;
-                solve_tridiagonal(
-                    &low,
-                    &diag,
-                    &up,
-                    &rhs[off..off + nx],
-                    &mut out[off..off + nx],
-                    &mut scratch,
-                );
-            }
-        } else if dir == 1 {
-            let (low, diag, up) = self.op_y.system_bands(a);
-            let mut scratch = vec![0.0; ny];
-            let mut y_rhs = vec![0.0; ny];
-            let mut y_sol = vec![0.0; ny];
-            for ix in 0..nx {
-                for iy in 0..ny {
-                    y_rhs[iy] = rhs[ix + nx * iy];
-                }
-                solve_tridiagonal(&low, &diag, &up, &y_rhs, &mut y_sol, &mut scratch);
-                for iy in 0..ny {
-                    out[ix + nx * iy] = y_sol[iy];
-                }
-            }
-        } else {
-            out.copy_from_slice(rhs);
+        match dir {
+            0 => solve_fiber_tridiag(&self.op_x, a, 1, rhs, out),
+            1 => solve_fiber_tridiag(&self.op_y, a, self.nx, rhs, out),
+            _ => out.copy_from_slice(rhs),
         }
     }
 }
 
 /// 1D PDE operator on `X` (replicated across discrete inventory slices) for `FdSimpleExtOUStorageEngine`.
 struct ExtOu1dOp {
-    nx: usize,
-    ny: usize,
     x_loc: Vec<f64>,
     x_stencil: Stencil1D,
     ou_x: ExtendedOuParams,
@@ -770,13 +796,10 @@ struct ExtOu1dOp {
 }
 
 impl ExtOu1dOp {
-    fn new(x_loc: Vec<f64>, ny: usize, ou_x: ExtendedOuParams, discount_rate: f64) -> Self {
-        let nx = x_loc.len();
+    fn new(x_loc: Vec<f64>, ou_x: ExtendedOuParams, discount_rate: f64) -> Self {
         let x_stencil = Stencil1D::from_locations(&x_loc);
         let op_x = Tridiag1D::from_ou(&x_loc, &x_stencil, &ou_x, 0.0, discount_rate);
         Self {
-            nx,
-            ny,
             x_loc,
             x_stencil,
             ou_x,
@@ -807,12 +830,7 @@ impl FdmSpatialOp for ExtOu1dOp {
 
     fn apply_direction(&self, dir: usize, u: &[f64], out: &mut [f64]) {
         if dir == 0 {
-            let nx = self.nx;
-            for iy in 0..self.ny {
-                let off = iy * nx;
-                self.op_x
-                    .apply_1d(&u[off..off + nx], &mut out[off..off + nx]);
-            }
+            apply_fiber_1d(&self.op_x, 1, u, out, false);
         } else {
             out.fill(0.0);
         }
@@ -820,20 +838,7 @@ impl FdmSpatialOp for ExtOu1dOp {
 
     fn solve_splitting(&self, dir: usize, rhs: &[f64], a: f64, out: &mut [f64]) {
         if dir == 0 {
-            let nx = self.nx;
-            let (low, diag, up) = self.op_x.system_bands(a);
-            let mut scratch = vec![0.0; nx];
-            for iy in 0..self.ny {
-                let off = iy * nx;
-                solve_tridiagonal(
-                    &low,
-                    &diag,
-                    &up,
-                    &rhs[off..off + nx],
-                    &mut out[off..off + nx],
-                    &mut scratch,
-                );
-            }
+            solve_fiber_tridiag(&self.op_x, a, 1, rhs, out);
         } else {
             out.copy_from_slice(rhs);
         }
@@ -1121,10 +1126,7 @@ pub fn price_fd_ext_ou_jump_swing(
         ex_times,
         spec.scheme,
         |sl, t, is_stop| {
-            if !is_stop {
-                return;
-            }
-            let Some(pos) = ex_times.iter().position(|&et| (et - t).abs() <= 1e-12) else {
+            let Some(pos) = match_exercise_time(ex_times, t, is_stop) else {
                 return;
             };
             // Number of remaining exercise opportunities including `t` (QuantLib `d`).
@@ -1471,7 +1473,7 @@ pub fn price_fd_ext_ou_storage(
         }
     }
 
-    let mut op = ExtOu1dOp::new(x_loc.clone(), nv, *process, spec.discount_rate);
+    let mut op = ExtOu1dOp::new(x_loc.clone(), *process, spec.discount_rate);
     let mut slices = vec![values];
     let ex_times = &spec.exercise_times;
     let shape_ref = spec.shape.as_deref();
@@ -1485,10 +1487,7 @@ pub fn price_fd_ext_ou_storage(
         ex_times,
         spec.scheme,
         |sl, t, is_stop| {
-            if !is_stop {
-                return;
-            }
-            if !ex_times.iter().any(|&et| (et - t).abs() <= 1e-12) {
+            if match_exercise_time(ex_times, t, is_stop).is_none() {
                 return;
             }
             let ft = eval_shape_schedule(shape_ref, t);
@@ -1576,10 +1575,7 @@ pub fn price_fd_ext_ou_jump_storage(
         ex_times,
         spec.scheme,
         |sl, t, is_stop| {
-            if !is_stop {
-                return;
-            }
-            if !ex_times.iter().any(|&et| (et - t).abs() <= 1e-12) {
+            if match_exercise_time(ex_times, t, is_stop).is_none() {
                 return;
             }
             let ft = eval_shape_schedule(shape_ref, t);

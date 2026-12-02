@@ -1342,13 +1342,6 @@ pub struct GlassermanLsmDualUpperBoundReport<T: Real = f64> {
     pub primal_dual_duality_gap: T,
 }
 
-fn evaluate_glasserman_lsm_and_rogers_dual_bound_solve_3x3<T: Real>(
-    a: [[T; 3]; 3],
-    b: [T; 3],
-) -> [T; 3] {
-    checked_small_solve(a, b).unwrap_or([T::from_f64(f64::NAN); 3])
-}
-
 pub fn evaluate_glasserman_lsm_and_rogers_dual_bound<T: Real>(
     spec: &GlassermanLsmDualUpperBoundSpec<T>,
 ) -> GlassermanLsmDualUpperBoundReport<T> {
@@ -1392,7 +1385,7 @@ pub fn evaluate_glasserman_lsm_and_rogers_dual_bound<T: Real>(
         }
     }
 
-    let betas = evaluate_glasserman_lsm_and_rogers_dual_bound_solve_3x3(xtx, xty);
+    let betas = checked_small_solve(xtx, xty).unwrap_or([T::from_f64(f64::NAN); 3]);
     let inv6 = T::one() / T::from_f64(6.0);
     let mut sum_euro_mc = T::zero();
     let mut sum_lsm = T::zero();

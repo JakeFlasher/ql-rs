@@ -1,12 +1,11 @@
+mod common;
+use common::near as close;
 use ql_ad::{Dual, Dual2};
 use ql_fx::{
     FxAtmConvention as A, FxDeltaCalculator as Calc, FxDeltaConvention as D, FxDeltaError as Error,
     FxOptionSide as Side, FxVvAnchors,
 };
 use ql_vol::black76_price;
-fn close(x: f64, y: f64, t: f64) {
-    assert!((x - y).abs() <= t, "{x} vs {y} (tol {t})");
-}
 const DT: [D; 4] = [
     D::Spot,
     D::Forward,

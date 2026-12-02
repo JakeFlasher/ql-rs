@@ -1,3 +1,6 @@
+mod common;
+
+use common::near;
 use ql_ad::{Dual2, Real};
 use ql_curves::{Compounding, FlatForwardCurve, InterestRate};
 use ql_instruments::{DatedBondPrice as P, DatedFixedBond, DatedFixedCoupon, DatedPrincipal};
@@ -17,9 +20,6 @@ fn dates() -> [Date; 5] {
         e.add_days(750),
         e.add_days(1460),
     ]
-}
-fn near(x: f64, y: f64, e: f64) {
-    assert!((x - y).abs() <= e, "{x} vs {y} tol {e}")
 }
 fn market<T: Real>(vol: T, n: usize) -> CallableBondMarket<'static, T> {
     let [e, set, ..] = dates();

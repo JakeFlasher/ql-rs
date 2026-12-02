@@ -302,37 +302,7 @@ pub fn bivariate_student_t_cdf<T: Real + 'static>(
         let angle = (rho / (T::one() - rho * rho).sqrt()).atan();
         return Ok(T::from_f64(0.25) + angle / T::from_f64(2.0 * std::f64::consts::PI));
     }
-    let hv = h.val();
-    let kv = k.val();
-    let r = rho.val();
-    let n = 2048usize;
-    let lo = -16.0;
-    let hi = hv.clamp(lo, 16.0);
-    let norm = (libm::lgamma((nu + 1.0) * 0.5) - libm::lgamma(nu * 0.5)).exp()
-        / (nu * std::f64::consts::PI).sqrt();
-    let val = if hi <= lo {
-        0.0
-    } else {
-        let step = (hi - lo) / n as f64;
-        (0..=n)
-            .map(|i| {
-                let x = lo + i as f64 * step;
-                let w = if i == 0 || i == n {
-                    1.0
-                } else if i % 2 == 1 {
-                    4.0
-                } else {
-                    2.0
-                };
-                let scale = ((nu + x * x) / (nu + 1.0) * (1.0 - r * r)).sqrt();
-                w * norm
-                    * (1.0 + x * x / nu).powf(-(nu + 1.0) * 0.5)
-                    * student_t_cdf_f64((kv - r * x) / scale, nu + 1.0)
-            })
-            .sum::<f64>()
-            * step
-            / 3.0
-    };
+    let val = bivariate_student_t_cdf_simpson_f64(h.val(), k.val(), rho.val(), nu, 2048);
     Ok(finite_lift(&[h, k, rho], val.clamp(0.0, 1.0), |xs| {
         bivariate_student_t_cdf_f64(xs[0], xs[1], xs[2], nu)
     }))
@@ -364,6 +334,47 @@ fn student_t_cdf_f64(x: f64, nu: f64) -> f64 {
         / 3.0
 }
 
+fn lift_corr_rectangle_cdf<T, F>(
+    lower: &[T],
+    upper: &[T],
+    corr: &DMatrix<T>,
+    eval_rect: F,
+) -> Result<T, MvnExpmAaaError>
+where
+    T: Real + 'static,
+    F: Fn(&[f64], &[f64], &[Vec<f64>]) -> Result<f64, MvnExpmAaaError>,
+{
+    let d = lower.len();
+    let lo: Vec<f64> = lower.iter().map(|x| x.val()).collect();
+    let hi: Vec<f64> = upper.iter().map(|x| x.val()).collect();
+    let r: Vec<Vec<f64>> = (0..d)
+        .map(|i| (0..d).map(|j| corr[(i, j)].val()).collect())
+        .collect();
+    let f0 = eval_rect(&lo, &hi, &r)?;
+    let mut inputs = lower.iter().chain(upper).copied().collect::<Vec<_>>();
+    for i in 0..d {
+        for j in (i + 1)..d {
+            inputs.push(corr[(i, j)]);
+        }
+    }
+    let eval = |z: &[f64]| {
+        let mut rr = vec![vec![0.0; d]; d];
+        for (i, row) in rr.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        let mut k = 2 * d;
+        for i in 0..d {
+            for j in (i + 1)..d {
+                rr[i][j] = z[k];
+                rr[j][i] = z[k];
+                k += 1;
+            }
+        }
+        eval_rect(&z[..d], &z[d..2 * d], &rr).unwrap_or(f64::NAN)
+    };
+    Ok(finite_lift(&inputs, f0, eval))
+}
+
 pub fn mvn_rectangle_cdf<T: Real + 'static>(
     lower: &[T],
     upper: &[T],
@@ -385,36 +396,7 @@ pub fn mvn_rectangle_cdf<T: Real + 'static>(
             + crate::distributions::bivariate_normal_cdf(lower[0], lower[1], r);
         return Ok(value.max_val(T::zero()).min_val(T::one()));
     }
-    let lo: Vec<_> = lower.iter().map(|x| x.val()).collect();
-    let hi: Vec<_> = upper.iter().map(|x| x.val()).collect();
-    let r: Vec<Vec<_>> = (0..d)
-        .map(|i| (0..d).map(|j| corr[(i, j)].val()).collect())
-        .collect();
-    let v = mvn_rect_f64(&lo, &hi, &r, cfg)?;
-    let mut inputs = lower.iter().chain(upper).copied().collect::<Vec<_>>();
-    for i in 0..d {
-        for j in (i + 1)..d {
-            inputs.push(corr[(i, j)]);
-        }
-    }
-    let f = |z: &[f64]| {
-        let zl = &z[..d];
-        let zu = &z[d..2 * d];
-        let mut rr = vec![vec![0.0; d]; d];
-        for (i, row) in rr.iter_mut().enumerate() {
-            row[i] = 1.0;
-        }
-        let mut k = 2 * d;
-        for i in 0..d {
-            for j in (i + 1)..d {
-                rr[i][j] = z[k];
-                rr[j][i] = z[k];
-                k += 1;
-            }
-        }
-        mvn_rect_f64(zl, zu, &rr, cfg).unwrap_or(f64::NAN)
-    };
-    Ok(finite_lift(&inputs, v, f))
+    lift_corr_rectangle_cdf(lower, upper, corr, |lo, hi, r| mvn_rect_f64(lo, hi, r, cfg))
 }
 
 pub fn mvt_rectangle_cdf<T: Real + 'static>(
@@ -431,34 +413,9 @@ pub fn mvt_rectangle_cdf<T: Real + 'static>(
     if d == 0 || upper.len() != d || corr.nrows() != d || corr.ncols() != d {
         return Err(MvnExpmAaaError::InvalidDimension);
     };
-    let lo: Vec<f64> = lower.iter().map(|x| x.val()).collect();
-    let hi: Vec<f64> = upper.iter().map(|x| x.val()).collect();
-    let r: Vec<Vec<f64>> = (0..d)
-        .map(|i| (0..d).map(|j| corr[(i, j)].val()).collect())
-        .collect();
-    let f0 = mvt_rect_f64(&lo, &hi, &r, nu, cfg)?;
-    let mut inputs = lower.iter().chain(upper).copied().collect::<Vec<_>>();
-    for i in 0..d {
-        for j in (i + 1)..d {
-            inputs.push(corr[(i, j)]);
-        }
-    }
-    let eval = |z: &[f64]| {
-        let mut rr = vec![vec![0.0; d]; d];
-        for (i, row) in rr.iter_mut().enumerate() {
-            row[i] = 1.0;
-        }
-        let mut k = 2 * d;
-        for i in 0..d {
-            for j in (i + 1)..d {
-                rr[i][j] = z[k];
-                rr[j][i] = z[k];
-                k += 1;
-            }
-        }
-        mvt_rect_f64(&z[..d], &z[d..2 * d], &rr, nu, cfg).unwrap_or(f64::NAN)
-    };
-    Ok(finite_lift(&inputs, f0, eval))
+    lift_corr_rectangle_cdf(lower, upper, corr, |lo, hi, r| {
+        mvt_rect_f64(lo, hi, r, nu, cfg)
+    })
 }
 
 fn mvt_rect_f64(
@@ -533,29 +490,19 @@ fn mvt_rect_f64(
     Ok(accepted as f64 / n as f64)
 }
 
-fn bivariate_student_t_cdf_f64(h: f64, k: f64, r: f64, nu: f64) -> f64 {
-    if h == f64::NEG_INFINITY || k == f64::NEG_INFINITY {
-        return 0.0;
-    }
-    if h == f64::INFINITY {
-        return student_t_cdf_f64(k, nu);
-    }
-    if k == f64::INFINITY {
-        return student_t_cdf_f64(h, nu);
-    }
-    let n = 1024usize;
+fn bivariate_student_t_cdf_simpson_f64(h: f64, k: f64, r: f64, nu: f64, panels: usize) -> f64 {
     let lo = -16.0;
     let hi = h.clamp(lo, 16.0);
     if hi <= lo {
         return 0.0;
     }
-    let step = (hi - lo) / n as f64;
+    let step = (hi - lo) / panels as f64;
     let norm = (libm::lgamma((nu + 1.0) * 0.5) - libm::lgamma(nu * 0.5)).exp()
         / (nu * std::f64::consts::PI).sqrt();
-    (0..=n)
+    (0..=panels)
         .map(|i| {
             let x = lo + i as f64 * step;
-            let w = if i == 0 || i == n {
+            let w = if i == 0 || i == panels {
                 1.0
             } else if i % 2 == 1 {
                 4.0
@@ -570,6 +517,19 @@ fn bivariate_student_t_cdf_f64(h: f64, k: f64, r: f64, nu: f64) -> f64 {
         .sum::<f64>()
         * step
         / 3.0
+}
+
+fn bivariate_student_t_cdf_f64(h: f64, k: f64, r: f64, nu: f64) -> f64 {
+    if h == f64::NEG_INFINITY || k == f64::NEG_INFINITY {
+        return 0.0;
+    }
+    if h == f64::INFINITY {
+        return student_t_cdf_f64(k, nu);
+    }
+    if k == f64::INFINITY {
+        return student_t_cdf_f64(h, nu);
+    }
+    bivariate_student_t_cdf_simpson_f64(h, k, r, nu, 1024)
 }
 
 fn mat_mul<T: Real + 'static>(a: &DMatrix<T>, b: &DMatrix<T>) -> DMatrix<T> {

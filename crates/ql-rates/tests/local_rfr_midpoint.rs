@@ -1,3 +1,6 @@
+mod common;
+
+use common::near;
 use ql_ad::Dual;
 use ql_curves::{DiscountCurve, FlatForwardCurve, IndexFixings, RateIndex};
 use ql_instruments::{IndexMarket, OvernightAveraging, OvernightConvention, OvernightCoupon};
@@ -9,9 +12,6 @@ use ql_time::{Date, DayCounter as Dc};
 use std::sync::Arc;
 fn d(m: u8, n: u8) -> Date {
     Date::from_ymd(2024, m, n).unwrap()
-}
-fn near(a: f64, b: f64, e: f64) {
-    assert!((a - b).abs() <= e, "{a} vs {b}");
 }
 fn coupon(idx: &Arc<RateIndex>, conv: OvernightConvention) -> OvernightCoupon {
     OvernightCoupon::resolve(idx.clone(), d(7, 1), d(7, 12), d(7, 12), Dc::Act360, conv).unwrap()

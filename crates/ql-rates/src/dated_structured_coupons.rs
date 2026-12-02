@@ -340,6 +340,185 @@ fn evaluate_digital_exact<T: Real>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn rate_option_unit_price<T: Real>(
+    rate_strike: T,
+    is_cap: bool,
+    gearing: T,
+    spread: T,
+    adjusted_forward: T,
+    expiry: f64,
+    mut model_vol_lookup: impl FnMut(T) -> Result<(OptionletModel<T>, T), StructuredCouponError>,
+) -> Result<T, StructuredCouponError> {
+    let k_idx = (rate_strike - spread) / gearing;
+    if !k_idx.all_lanes_finite() {
+        return Err(StructuredCouponError::InvalidTerms);
+    }
+    let (model, sigma) = model_vol_lookup(k_idx)?;
+    let call_on_idx = is_cap == (gearing.val() > 0.0);
+    Ok(gearing.abs() * model.unit_price(adjusted_forward, k_idx, expiry, sigma, call_on_idx)?)
+}
+
+fn evaluate_digital_legs<T: Real, C>(
+    spec: &DigitalCouponSpec<T>,
+    gearing: T,
+    spread: T,
+    adjusted_forward: T,
+    ctx: &mut C,
+    mut vanilla_rate_option: impl FnMut(&mut C, T, bool) -> Result<T, StructuredCouponError>,
+    mut exact_model_lookup: impl FnMut(
+        &mut C,
+        T,
+    )
+        -> Result<(OptionletModel<T>, T, f64), StructuredCouponError>,
+) -> Result<(T, T), StructuredCouponError> {
+    let mut eval_leg = |opt_leg: Option<DigitalOptionLeg<T>>, is_call: bool| {
+        let Some(leg) = opt_leg else {
+            return Ok(T::zero());
+        };
+        match spec.method {
+            DigitalValuationMethod::CallSpread(rep) => {
+                evaluate_digital_spread(leg, is_call, rep, |k, cap| {
+                    vanilla_rate_option(ctx, k, cap)
+                })
+            }
+            DigitalValuationMethod::ExactDensity => {
+                evaluate_digital_exact(leg, is_call, gearing, spread, adjusted_forward, |k_idx| {
+                    exact_model_lookup(ctx, k_idx)
+                })
+            }
+        }
+    };
+    Ok((eval_leg(spec.call, true)?, eval_leg(spec.put, false)?))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_digital_cash<T: Real>(
+    spec: &DigitalCouponSpec<T>,
+    index_fixing: T,
+    adjusted_fixing: T,
+    underlying_rate: T,
+    call_option_rate: T,
+    put_option_rate: T,
+    accrual_notional: f64,
+    seasoned: bool,
+) -> Result<DatedDigitalCouponCash<T>, StructuredCouponError> {
+    let call_csi = spec.call.map_or(0.0, |c| c.position.sign());
+    let put_csi = spec.put.map_or(0.0, |p| p.position.sign());
+    let rate = (if spec.naked_option {
+        T::zero()
+    } else {
+        underlying_rate
+    }) + call_option_rate * call_csi
+        + put_option_rate * put_csi;
+    let amount = rate * accrual_notional;
+    if !rate.all_lanes_finite() || !amount.all_lanes_finite() {
+        return Err(StructuredCouponError::InvalidValue);
+    }
+    Ok(DatedDigitalCouponCash {
+        index_fixing,
+        adjusted_fixing,
+        underlying_rate,
+        call_option_rate,
+        put_option_rate,
+        rate,
+        amount,
+        seasoned,
+    })
+}
+
+fn build_seasoned_digital_cash<T: Real>(
+    spec: &DigitalCouponSpec<T>,
+    index_fixing: T,
+    adjusted_fixing: T,
+    gearing: T,
+    spread: T,
+    accrual_notional: f64,
+) -> Result<DatedDigitalCouponCash<T>, StructuredCouponError> {
+    let underlying_rate = gearing.mul_add(adjusted_fixing, spread);
+    let call_rate = spec
+        .call
+        .map_or_else(T::zero, |c| c.realized_payoff(underlying_rate, true));
+    let put_rate = spec
+        .put
+        .map_or_else(T::zero, |p| p.realized_payoff(underlying_rate, false));
+    build_digital_cash(
+        spec,
+        index_fixing,
+        adjusted_fixing,
+        underlying_rate,
+        call_rate,
+        put_rate,
+        accrual_notional,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discount_entitled_cash<T: Real, C, D: YieldTermStructure<T> + ?Sized>(
+    as_of: Date,
+    payment: Date,
+    ex_coupon: Option<Date>,
+    discount: &D,
+    discount_clock: &DayCounter,
+    dates: SwapValuationDates,
+    eval_cash: impl FnOnce() -> Result<C, StructuredCouponError>,
+    amount_of: impl FnOnce(&C) -> T,
+) -> Result<(Option<C>, T), StructuredCouponError> {
+    if !dates.valid(as_of, discount.reference_date()) {
+        return Err(StructuredCouponError::InvalidDates);
+    }
+    if !dates.entitled(payment) || ex_coupon.is_some_and(|ex| ex <= dates.settlement) {
+        return Ok((None, T::zero()));
+    }
+    let cash = eval_cash()?;
+    let df = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?.at(payment)?;
+    let npv = amount_of(&cash) * df;
+    if !npv.all_lanes_finite() {
+        return Err(StructuredCouponError::InvalidValue);
+    }
+    Ok((Some(cash), npv))
+}
+
+fn entitled_discount_factor<T: Real, D: YieldTermStructure<T> + ?Sized>(
+    as_of: Date,
+    payment: Date,
+    ex_coupon: Option<Date>,
+    discount: &D,
+    discount_clock: &DayCounter,
+    dates: SwapValuationDates,
+) -> Result<Option<T>, StructuredCouponError> {
+    if !dates.valid(as_of, discount.reference_date()) {
+        return Err(StructuredCouponError::InvalidDates);
+    }
+    if !dates.entitled(payment) || ex_coupon.is_some_and(|ex| ex <= dates.settlement) {
+        return Ok(None);
+    }
+    Ok(Some(
+        CashflowDiscount::new(discount, discount_clock, dates.npv_date)?.at(payment)?,
+    ))
+}
+
+fn combine_cap_floor_rate<T: Real>(
+    raw_rate: T,
+    strikes: DatedCapFloorStrike<T>,
+    naked: bool,
+    mut option_rate: impl FnMut(T, bool) -> Result<T, StructuredCouponError>,
+) -> Result<T, StructuredCouponError> {
+    match (strikes, naked) {
+        (DatedCapFloorStrike::Cap(k), false) => Ok(raw_rate - option_rate(k, true)?),
+        (DatedCapFloorStrike::Floor(k), false) => Ok(raw_rate + option_rate(k, false)?),
+        (DatedCapFloorStrike::Collar { cap, floor }, false) => {
+            Ok(raw_rate + option_rate(floor, false)? - option_rate(cap, true)?)
+        }
+        (DatedCapFloorStrike::Cap(k), true) => option_rate(k, true),
+        (DatedCapFloorStrike::Floor(k), true) => option_rate(k, false),
+        (DatedCapFloorStrike::Collar { cap, floor }, true) => {
+            Ok(option_rate(cap, true)? - option_rate(floor, false)?)
+        }
+    }
+}
+
 /// Dated digital IBOR coupon (`DigitalIborCoupon`) supporting cash-or-nothing and asset-or-nothing
 /// call/put legs, exact normal/shifted-lognormal digital density, and central/left/right/sub/super
 /// call-spread replication, with seasoned fixing resolution.
@@ -430,6 +609,7 @@ impl<T: Real> DatedDigitalIborCoupon<T> {
                 t
             };
 
+        let accrual_notional = self.coupon.accrual_fraction() * self.notional;
         if expiry == 0.0 {
             let base = self.coupon.value_with_timing(
                 market,
@@ -438,38 +618,14 @@ impl<T: Real> DatedDigitalIborCoupon<T> {
                 T::zero(),
                 if hist.is_some() { None } else { self.timing },
             )?;
-            let adj = base.adjusted_fixing;
-            let und_rate = self.gearing.mul_add(adj, self.spread);
-            let call_rate = self
-                .spec
-                .call
-                .map_or_else(T::zero, |c| c.realized_payoff(und_rate, true));
-            let put_rate = self
-                .spec
-                .put
-                .map_or_else(T::zero, |p| p.realized_payoff(und_rate, false));
-            let call_csi = self.spec.call.map_or(0.0, |c| c.position.sign());
-            let put_csi = self.spec.put.map_or(0.0, |p| p.position.sign());
-            let rate = (if self.spec.naked_option {
-                T::zero()
-            } else {
-                und_rate
-            }) + call_rate * call_csi
-                + put_rate * put_csi;
-            let amount = rate * (self.coupon.accrual_fraction() * self.notional);
-            if !rate.all_lanes_finite() || !amount.all_lanes_finite() {
-                return Err(StructuredCouponError::InvalidValue);
-            }
-            return Ok(DatedDigitalCouponCash {
-                index_fixing: base.fixing,
-                adjusted_fixing: adj,
-                underlying_rate: und_rate,
-                call_option_rate: call_rate,
-                put_option_rate: put_rate,
-                rate,
-                amount,
-                seasoned: true,
-            });
+            return build_seasoned_digital_cash(
+                &self.spec,
+                base.fixing,
+                base.adjusted_fixing,
+                self.gearing,
+                self.spread,
+                accrual_notional,
+            );
         }
 
         let base = self
@@ -483,83 +639,36 @@ impl<T: Real> DatedDigitalIborCoupon<T> {
         }
         let und_rate = self.gearing.mul_add(adj_fixing, self.spread);
 
-        let (call_rate, put_rate) = match self.spec.method {
-            DigitalValuationMethod::CallSpread(rep) => {
-                let mut rate_opt =
-                    |rate_strike: T, is_cap: bool| -> Result<T, StructuredCouponError> {
-                        let k = (rate_strike - self.spread) / self.gearing;
-                        if !k.all_lanes_finite() {
-                            return Err(StructuredCouponError::InvalidTerms);
-                        }
-                        let sigma = vol_lookup(fixing_date, k)?;
-                        let call_on_idx = is_cap == (self.gearing.val() > 0.0);
-                        Ok(self.gearing.abs()
-                            * model.unit_price(adj_fixing, k, expiry, sigma, call_on_idx)?)
-                    };
-                let c = match self.spec.call {
-                    Some(leg) => evaluate_digital_spread(leg, true, rep, &mut rate_opt)?,
-                    None => T::zero(),
-                };
-                let p = match self.spec.put {
-                    Some(leg) => evaluate_digital_spread(leg, false, rep, &mut rate_opt)?,
-                    None => T::zero(),
-                };
-                (c, p)
-            }
-            DigitalValuationMethod::ExactDensity => {
-                let mut exact_lk =
-                    |k_idx: T| -> Result<(OptionletModel<T>, T, f64), StructuredCouponError> {
-                        Ok((model, vol_lookup(fixing_date, k_idx)?, expiry))
-                    };
-                let c = match self.spec.call {
-                    Some(leg) => evaluate_digital_exact(
-                        leg,
-                        true,
-                        self.gearing,
-                        self.spread,
-                        adj_fixing,
-                        &mut exact_lk,
-                    )?,
-                    None => T::zero(),
-                };
-                let p = match self.spec.put {
-                    Some(leg) => evaluate_digital_exact(
-                        leg,
-                        false,
-                        self.gearing,
-                        self.spread,
-                        adj_fixing,
-                        &mut exact_lk,
-                    )?,
-                    None => T::zero(),
-                };
-                (c, p)
-            }
-        };
+        let (call_rate, put_rate) = evaluate_digital_legs(
+            &self.spec,
+            self.gearing,
+            self.spread,
+            adj_fixing,
+            &mut vol_lookup,
+            |lk, rate_strike, is_cap| {
+                rate_option_unit_price(
+                    rate_strike,
+                    is_cap,
+                    self.gearing,
+                    self.spread,
+                    adj_fixing,
+                    expiry,
+                    |k| Ok((model, lk(fixing_date, k)?)),
+                )
+            },
+            |lk, k_idx| Ok((model, lk(fixing_date, k_idx)?, expiry)),
+        )?;
 
-        let call_csi = self.spec.call.map_or(0.0, |c| c.position.sign());
-        let put_csi = self.spec.put.map_or(0.0, |p| p.position.sign());
-        let rate = (if self.spec.naked_option {
-            T::zero()
-        } else {
-            und_rate
-        }) + call_rate * call_csi
-            + put_rate * put_csi;
-        let amount = rate * (self.coupon.accrual_fraction() * self.notional);
-        if !rate.all_lanes_finite() || !amount.all_lanes_finite() {
-            return Err(StructuredCouponError::InvalidValue);
-        }
-
-        Ok(DatedDigitalCouponCash {
-            index_fixing: raw_fixing,
-            adjusted_fixing: adj_fixing,
-            underlying_rate: und_rate,
-            call_option_rate: call_rate,
-            put_option_rate: put_rate,
-            rate,
-            amount,
-            seasoned: false,
-        })
+        build_digital_cash(
+            &self.spec,
+            raw_fixing,
+            adj_fixing,
+            und_rate,
+            call_rate,
+            put_rate,
+            accrual_notional,
+            false,
+        )
     }
 
     pub fn cash<F: YieldTermStructure<T> + ?Sized>(
@@ -585,31 +694,17 @@ impl<T: Real> DatedDigitalIborCoupon<T> {
         vol_clock: &DayCounter,
         vol_lookup: impl FnMut(Date, T) -> Result<T, OptionletError>,
     ) -> Result<DatedDigitalCouponValue<T>, StructuredCouponError> {
-        if !dates.valid(market.as_of, discount.reference_date()) {
-            return Err(StructuredCouponError::InvalidDates);
-        }
-        let pay = self.coupon.payment_date();
-        if !dates.entitled(pay)
-            || self
-                .coupon
-                .ex_coupon_date()
-                .is_some_and(|ex| ex <= dates.settlement)
-        {
-            return Ok(DatedDigitalCouponValue {
-                cash: None,
-                npv: T::zero(),
-            });
-        }
-        let cash = self.cash(market, model, vol_reference, vol_clock, vol_lookup)?;
-        let df = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?.at(pay)?;
-        let npv = cash.amount * df;
-        if !npv.all_lanes_finite() {
-            return Err(StructuredCouponError::InvalidValue);
-        }
-        Ok(DatedDigitalCouponValue {
-            cash: Some(cash),
-            npv,
-        })
+        let (cash, npv) = discount_entitled_cash(
+            market.as_of,
+            self.coupon.payment_date(),
+            self.coupon.ex_coupon_date(),
+            discount,
+            discount_clock,
+            dates,
+            || self.cash(market, model, vol_reference, vol_clock, vol_lookup),
+            |c| c.amount,
+        )?;
+        Ok(DatedDigitalCouponValue { cash, npv })
     }
 }
 
@@ -691,6 +786,7 @@ impl<T: Real> DatedDigitalCmsCoupon<T> {
         };
 
         // Check seasoned / historical swap fixing resolution.
+        let accrual_notional = self.plain_coupon.accrual_fraction() * self.base_terms.notional;
         let is_seasoned = fixing < as_of
             || (fixing == as_of && market.today != TodayFixing::Forecast)
             || fixing <= vol_ref;
@@ -698,34 +794,14 @@ impl<T: Real> DatedDigitalCmsCoupon<T> {
             let f = market
                 .rate(fixing, self.index.tenor())
                 .map_err(CmsError::from)?;
-            let und_rate = self.base_terms.gearing.mul_add(f, self.base_terms.spread);
-            let call_rate = self
-                .spec
-                .call
-                .map_or_else(T::zero, |c| c.realized_payoff(und_rate, true));
-            let put_rate = self
-                .spec
-                .put
-                .map_or_else(T::zero, |p| p.realized_payoff(und_rate, false));
-            let call_csi = self.spec.call.map_or(0.0, |c| c.position.sign());
-            let put_csi = self.spec.put.map_or(0.0, |p| p.position.sign());
-            let rate = (if self.spec.naked_option {
-                T::zero()
-            } else {
-                und_rate
-            }) + call_rate * call_csi
-                + put_rate * put_csi;
-            let amount = rate * (self.plain_coupon.accrual_fraction() * self.base_terms.notional);
-            return Ok(DatedDigitalCouponCash {
-                index_fixing: f,
-                adjusted_fixing: f,
-                underlying_rate: und_rate,
-                call_option_rate: call_rate,
-                put_option_rate: put_rate,
-                rate,
-                amount,
-                seasoned: true,
-            });
+            return build_seasoned_digital_cash(
+                &self.spec,
+                f,
+                f,
+                self.base_terms.gearing,
+                self.base_terms.spread,
+                accrual_notional,
+            );
         }
 
         let expiry = vol_clock.year_fraction(vol_ref, fixing, None, None);
@@ -768,109 +844,63 @@ impl<T: Real> DatedDigitalCmsCoupon<T> {
             .gearing
             .mul_add(adj_forward, self.base_terms.spread);
 
-        let (call_rate, put_rate) = match self.spec.method {
-            DigitalValuationMethod::CallSpread(rep) => {
-                let mut cms_rate_opt =
-                    |rate_strike: T, is_cap: bool| -> Result<T, StructuredCouponError> {
-                        if quanto.is_some() {
-                            let k_idx =
-                                (rate_strike - self.base_terms.spread) / self.base_terms.gearing;
-                            let q = lookup(SwaptionVolQuery {
+        let (call_rate, put_rate) = evaluate_digital_legs(
+            &self.spec,
+            self.base_terms.gearing,
+            self.base_terms.spread,
+            adj_forward,
+            &mut lookup,
+            |lk, rate_strike, is_cap| {
+                if quanto.is_some() {
+                    return rate_option_unit_price(
+                        rate_strike,
+                        is_cap,
+                        self.base_terms.gearing,
+                        self.base_terms.spread,
+                        adj_forward,
+                        expiry,
+                        |k_idx| {
+                            let q = lk(SwaptionVolQuery {
                                 exercise: fixing,
                                 swap_length,
                                 strike: k_idx,
                                 forward: raw_forward,
                             })?;
-                            let call_on_idx = is_cap == (self.base_terms.gearing.val() > 0.0);
-                            return Ok(self.base_terms.gearing.abs()
-                                * q.model.unit_price(
-                                    adj_forward,
-                                    k_idx,
-                                    expiry,
-                                    q.volatility,
-                                    call_on_idx,
-                                )?);
-                        }
-                        let strike_spec = if is_cap {
-                            DatedCapFloorStrike::Cap(rate_strike)
-                        } else {
-                            DatedCapFloorStrike::Floor(rate_strike)
-                        };
-                        let mut opt_terms = self.base_terms.clone();
-                        opt_terms.payoff = CmsPayoff::Naked(strike_spec);
-                        let opt_cpn = DatedCmsCoupon::new(&self.index, opt_terms)?;
-                        Ok(eval_cms(&opt_cpn, &mut lookup)?.rate)
-                    };
-                let c = match self.spec.call {
-                    Some(leg) => evaluate_digital_spread(leg, true, rep, &mut cms_rate_opt)?,
-                    None => T::zero(),
+                            Ok((q.model, q.volatility))
+                        },
+                    );
+                }
+                let strike_spec = if is_cap {
+                    DatedCapFloorStrike::Cap(rate_strike)
+                } else {
+                    DatedCapFloorStrike::Floor(rate_strike)
                 };
-                let p = match self.spec.put {
-                    Some(leg) => evaluate_digital_spread(leg, false, rep, &mut cms_rate_opt)?,
-                    None => T::zero(),
-                };
-                (c, p)
-            }
-            DigitalValuationMethod::ExactDensity => {
-                let mut exact_lk =
-                    |k_idx: T| -> Result<(OptionletModel<T>, T, f64), StructuredCouponError> {
-                        let q = lookup(SwaptionVolQuery {
-                            exercise: fixing,
-                            swap_length,
-                            strike: k_idx,
-                            forward: raw_forward,
-                        })?;
-                        Ok((q.model, q.volatility, expiry))
-                    };
-                let c = match self.spec.call {
-                    Some(leg) => evaluate_digital_exact(
-                        leg,
-                        true,
-                        self.base_terms.gearing,
-                        self.base_terms.spread,
-                        adj_forward,
-                        &mut exact_lk,
-                    )?,
-                    None => T::zero(),
-                };
-                let p = match self.spec.put {
-                    Some(leg) => evaluate_digital_exact(
-                        leg,
-                        false,
-                        self.base_terms.gearing,
-                        self.base_terms.spread,
-                        adj_forward,
-                        &mut exact_lk,
-                    )?,
-                    None => T::zero(),
-                };
-                (c, p)
-            }
-        };
+                let mut opt_terms = self.base_terms.clone();
+                opt_terms.payoff = CmsPayoff::Naked(strike_spec);
+                let opt_cpn = DatedCmsCoupon::new(&self.index, opt_terms)?;
+                Ok(eval_cms(&opt_cpn, lk)?.rate)
+            },
+            |lk, k_idx| {
+                let q = lk(SwaptionVolQuery {
+                    exercise: fixing,
+                    swap_length,
+                    strike: k_idx,
+                    forward: raw_forward,
+                })?;
+                Ok((q.model, q.volatility, expiry))
+            },
+        )?;
 
-        let call_csi = self.spec.call.map_or(0.0, |c| c.position.sign());
-        let put_csi = self.spec.put.map_or(0.0, |p| p.position.sign());
-        let rate = (if self.spec.naked_option {
-            T::zero()
-        } else {
-            und_rate
-        }) + call_rate * call_csi
-            + put_rate * put_csi;
-        let amount = rate * (self.plain_coupon.accrual_fraction() * self.base_terms.notional);
-        if !rate.all_lanes_finite() || !amount.all_lanes_finite() {
-            return Err(StructuredCouponError::InvalidValue);
-        }
-
-        Ok(DatedDigitalCouponCash {
-            index_fixing: raw_forward,
-            adjusted_fixing: adj_forward,
-            underlying_rate: und_rate,
-            call_option_rate: call_rate,
-            put_option_rate: put_rate,
-            rate,
-            amount,
-            seasoned: false,
-        })
+        build_digital_cash(
+            &self.spec,
+            raw_forward,
+            adj_forward,
+            und_rate,
+            call_rate,
+            put_rate,
+            accrual_notional,
+            false,
+        )
     }
 
     pub fn cash(
@@ -891,31 +921,17 @@ impl<T: Real> DatedDigitalCmsCoupon<T> {
         pricer: CmsMarginalPricer<'_, T>,
         lookup: impl FnMut(SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, CmsError>,
     ) -> Result<DatedDigitalCouponValue<T>, StructuredCouponError> {
-        if !dates.valid(market.ibor.as_of, discount.reference_date()) {
-            return Err(StructuredCouponError::InvalidDates);
-        }
-        let pay = self.payment_date();
-        if !dates.entitled(pay)
-            || self
-                .base_terms
-                .ex_coupon
-                .is_some_and(|ex| ex <= dates.settlement)
-        {
-            return Ok(DatedDigitalCouponValue {
-                cash: None,
-                npv: T::zero(),
-            });
-        }
-        let cash = self.cash(market, pricer, lookup)?;
-        let df = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?.at(pay)?;
-        let npv = cash.amount * df;
-        if !npv.all_lanes_finite() {
-            return Err(StructuredCouponError::InvalidValue);
-        }
-        Ok(DatedDigitalCouponValue {
-            cash: Some(cash),
-            npv,
-        })
+        let (cash, npv) = discount_entitled_cash(
+            market.ibor.as_of,
+            self.payment_date(),
+            self.base_terms.ex_coupon,
+            discount,
+            discount_clock,
+            dates,
+            || self.cash(market, pricer, lookup),
+            |c| c.amount,
+        )?;
+        Ok(DatedDigitalCouponValue { cash, npv })
     }
 }
 
@@ -1367,27 +1383,17 @@ impl<T: Real> DatedRangeAccrualCoupon<T> {
         vol_clock: &DayCounter,
         vol_lookup: impl FnMut(Date, T) -> Result<T, OptionletError>,
     ) -> Result<DatedRangeAccrualValue<T>, StructuredCouponError> {
-        if !dates.valid(market.as_of, discount.reference_date()) {
-            return Err(StructuredCouponError::InvalidDates);
-        }
-        if !dates.entitled(self.payment) || self.ex_coupon.is_some_and(|ex| ex <= dates.settlement)
-        {
-            return Ok(DatedRangeAccrualValue {
-                cash: None,
-                npv: T::zero(),
-            });
-        }
-        let cash = self.cash(market, model, vol_reference, vol_clock, vol_lookup)?;
-        let df =
-            CashflowDiscount::new(discount, discount_clock, dates.npv_date)?.at(self.payment)?;
-        let npv = cash.amount * df;
-        if !npv.all_lanes_finite() {
-            return Err(StructuredCouponError::InvalidValue);
-        }
-        Ok(DatedRangeAccrualValue {
-            cash: Some(cash),
-            npv,
-        })
+        let (cash, npv) = discount_entitled_cash(
+            market.as_of,
+            self.payment,
+            self.ex_coupon,
+            discount,
+            discount_clock,
+            dates,
+            || self.cash(market, model, vol_reference, vol_clock, vol_lookup),
+            |c| c.amount,
+        )?;
+        Ok(DatedRangeAccrualValue { cash, npv })
     }
 }
 
@@ -1426,6 +1432,39 @@ pub struct QuantoCouponValue<T: Real = f64> {
     pub rate: Option<T>,
     pub amount: Option<T>,
     pub npv: T,
+}
+
+impl<T: Real> QuantoCouponValue<T> {
+    fn unentitled() -> Self {
+        Self {
+            unadjusted_forward: None,
+            quanto_forward: None,
+            rate: None,
+            amount: None,
+            npv: T::zero(),
+        }
+    }
+
+    fn from_rate(
+        unadjusted_forward: Option<T>,
+        quanto_forward: Option<T>,
+        rate: T,
+        accrual_notional: f64,
+        df_dom: T,
+    ) -> Result<Self, StructuredCouponError> {
+        let amount = rate * accrual_notional;
+        let npv = amount * df_dom;
+        if !rate.all_lanes_finite() || !amount.all_lanes_finite() || !npv.all_lanes_finite() {
+            return Err(StructuredCouponError::InvalidValue);
+        }
+        Ok(Self {
+            unadjusted_forward,
+            quanto_forward,
+            rate: Some(rate),
+            amount: Some(amount),
+            npv,
+        })
+    }
 }
 
 impl<T: Real> QuantoRateAdjustment<T> {
@@ -1537,26 +1576,17 @@ impl<T: Real> QuantoRateAdjustment<T> {
         {
             return Err(StructuredCouponError::InvalidTerms);
         }
-        if !dates.valid(foreign_market.as_of, domestic_discount.reference_date()) {
-            return Err(StructuredCouponError::InvalidDates);
-        }
-        let pay = coupon.payment_date();
-        if !dates.entitled(pay)
-            || coupon
-                .ex_coupon_date()
-                .is_some_and(|ex| ex <= dates.settlement)
-        {
-            return Ok(QuantoCouponValue {
-                unadjusted_forward: None,
-                quanto_forward: None,
-                rate: None,
-                amount: None,
-                npv: T::zero(),
-            });
-        }
-
-        let df_dom =
-            CashflowDiscount::new(domestic_discount, domestic_clock, dates.npv_date)?.at(pay)?;
+        let Some(df_dom) = entitled_discount_factor(
+            foreign_market.as_of,
+            coupon.payment_date(),
+            coupon.ex_coupon_date(),
+            domestic_discount,
+            domestic_clock,
+            dates,
+        )?
+        else {
+            return Ok(QuantoCouponValue::unentitled());
+        };
         let fixing_date = coupon.fixing_date();
         let hist = coupon.index().historical_fixing(
             fixing_date,
@@ -1599,52 +1629,34 @@ impl<T: Real> QuantoRateAdjustment<T> {
         let raw_rate = gearing.mul_add(quanto_fwd, spread);
         let rate = match strikes {
             None => raw_rate,
-            Some((st, naked)) => {
-                let mut opt = |rate_k: T, is_cap: bool| -> Result<T, StructuredCouponError> {
-                    if expiry == 0.0 {
-                        return Ok((if is_cap {
-                            raw_rate - rate_k
-                        } else {
-                            rate_k - raw_rate
-                        })
-                        .max_val(T::zero()));
-                    }
-                    let k_idx = (rate_k - spread) / gearing;
-                    if !k_idx.all_lanes_finite() {
-                        return Err(StructuredCouponError::InvalidTerms);
-                    }
-                    let sig = rate_vol_lookup(fixing_date, k_idx)?;
-                    let call_idx = is_cap == (gearing.val() > 0.0);
-                    Ok(gearing.abs()
-                        * model.unit_price(quanto_fwd, k_idx, expiry, sig, call_idx)?)
-                };
-                match (st, naked) {
-                    (DatedCapFloorStrike::Cap(k), false) => raw_rate - opt(k, true)?,
-                    (DatedCapFloorStrike::Floor(k), false) => raw_rate + opt(k, false)?,
-                    (DatedCapFloorStrike::Collar { cap, floor }, false) => {
-                        raw_rate + opt(floor, false)? - opt(cap, true)?
-                    }
-                    (DatedCapFloorStrike::Cap(k), true) => opt(k, true)?,
-                    (DatedCapFloorStrike::Floor(k), true) => opt(k, false)?,
-                    (DatedCapFloorStrike::Collar { cap, floor }, true) => {
-                        opt(cap, true)? - opt(floor, false)?
-                    }
+            Some((st, naked)) => combine_cap_floor_rate(raw_rate, st, naked, |rate_k, is_cap| {
+                if expiry == 0.0 {
+                    return Ok((if is_cap {
+                        raw_rate - rate_k
+                    } else {
+                        rate_k - raw_rate
+                    })
+                    .max_val(T::zero()));
                 }
-            }
+                rate_option_unit_price(
+                    rate_k,
+                    is_cap,
+                    gearing,
+                    spread,
+                    quanto_fwd,
+                    expiry,
+                    |k_idx| Ok((model, rate_vol_lookup(fixing_date, k_idx)?)),
+                )
+            })?,
         };
 
-        let amount = rate * (coupon.accrual_fraction() * notional);
-        let npv = amount * df_dom;
-        if !rate.all_lanes_finite() || !amount.all_lanes_finite() || !npv.all_lanes_finite() {
-            return Err(StructuredCouponError::InvalidValue);
-        }
-        Ok(QuantoCouponValue {
-            unadjusted_forward: Some(unadj_fwd),
-            quanto_forward: Some(quanto_fwd),
-            rate: Some(rate),
-            amount: Some(amount),
-            npv,
-        })
+        QuantoCouponValue::from_rate(
+            Some(unadj_fwd),
+            Some(quanto_fwd),
+            rate,
+            coupon.accrual_fraction() * notional,
+            df_dom,
+        )
     }
 
     /// Value a foreign-currency CMS coupon (plain, covered, or naked cap/floor/collar) paid in
@@ -1671,28 +1683,18 @@ impl<T: Real> QuantoRateAdjustment<T> {
         {
             return Err(StructuredCouponError::InvalidTerms);
         }
-        if !dates.valid(
+        let Some(df_dom) = entitled_discount_factor(
             foreign_market.ibor.as_of,
-            domestic_discount.reference_date(),
-        ) {
-            return Err(StructuredCouponError::InvalidDates);
-        }
-        let pay = cms_coupon.payment_date();
-        if !dates.entitled(pay)
-            || cms_coupon
-                .ex_coupon_date()
-                .is_some_and(|ex| ex <= dates.settlement)
-        {
-            return Ok(QuantoCouponValue {
-                unadjusted_forward: None,
-                quanto_forward: None,
-                rate: None,
-                amount: None,
-                npv: T::zero(),
-            });
-        }
-        let df_dom =
-            CashflowDiscount::new(domestic_discount, domestic_clock, dates.npv_date)?.at(pay)?;
+            cms_coupon.payment_date(),
+            cms_coupon.ex_coupon_date(),
+            domestic_discount,
+            domestic_clock,
+            dates,
+        )?
+        else {
+            return Ok(QuantoCouponValue::unentitled());
+        };
+        let accrual_notional = cms_coupon.accrual_fraction() * notional;
         let realized_rate = |fwd: T| -> T {
             let raw = gearing.mul_add(fwd, spread);
             let call = |k: T| (raw - k).max_val(T::zero());
@@ -1712,19 +1714,13 @@ impl<T: Real> QuantoRateAdjustment<T> {
             }
         };
         if gearing.val() == 0.0 && !gearing.has_nonzero_derivative_lanes() {
-            let rate = realized_rate(T::zero());
-            let amount = rate * (cms_coupon.accrual_fraction() * notional);
-            let npv = amount * df_dom;
-            if !rate.all_lanes_finite() || !amount.all_lanes_finite() || !npv.all_lanes_finite() {
-                return Err(StructuredCouponError::InvalidValue);
-            }
-            return Ok(QuantoCouponValue {
-                unadjusted_forward: None,
-                quanto_forward: None,
-                rate: Some(rate),
-                amount: Some(amount),
-                npv,
-            });
+            return QuantoCouponValue::from_rate(
+                None,
+                None,
+                realized_rate(T::zero()),
+                accrual_notional,
+                df_dom,
+            );
         }
         let fixing = cms_coupon.fixing_date();
         let (vol_ref, vol_clock) = match pricer {
@@ -1761,19 +1757,13 @@ impl<T: Real> QuantoRateAdjustment<T> {
                     .fair_fixed_rate
                     .ok_or(CmsError::InvalidValue)?
             };
-            let rate = realized_rate(seasoned_fwd);
-            let amount = rate * (cms_coupon.accrual_fraction() * notional);
-            let npv = amount * df_dom;
-            if !rate.all_lanes_finite() || !amount.all_lanes_finite() || !npv.all_lanes_finite() {
-                return Err(StructuredCouponError::InvalidValue);
-            }
-            return Ok(QuantoCouponValue {
-                unadjusted_forward: Some(seasoned_fwd),
-                quanto_forward: Some(seasoned_fwd),
-                rate: Some(rate),
-                amount: Some(amount),
-                npv,
-            });
+            return QuantoCouponValue::from_rate(
+                Some(seasoned_fwd),
+                Some(seasoned_fwd),
+                realized_rate(seasoned_fwd),
+                accrual_notional,
+                df_dom,
+            );
         }
 
         let foreign_cash = match pricer {
@@ -1786,19 +1776,13 @@ impl<T: Real> QuantoRateAdjustment<T> {
         };
 
         let Some(raw_idx) = foreign_cash.index_fixing else {
-            let rate = realized_rate(T::zero());
-            let amount = rate * (cms_coupon.accrual_fraction() * notional);
-            let npv = amount * df_dom;
-            if !rate.all_lanes_finite() || !amount.all_lanes_finite() || !npv.all_lanes_finite() {
-                return Err(StructuredCouponError::InvalidValue);
-            }
-            return Ok(QuantoCouponValue {
-                unadjusted_forward: None,
-                quanto_forward: None,
-                rate: Some(rate),
-                amount: Some(amount),
-                npv,
-            });
+            return QuantoCouponValue::from_rate(
+                None,
+                None,
+                realized_rate(T::zero()),
+                accrual_notional,
+                df_dom,
+            );
         };
         let unadj_cms = foreign_cash.adjusted_fixing.unwrap_or(raw_idx);
 
@@ -1815,65 +1799,47 @@ impl<T: Real> QuantoRateAdjustment<T> {
         })?;
         let quanto_cms = self.adjust_forward(unadj_cms, atm_q.volatility, expiry, atm_q.model)?;
         if gearing.val() == 0.0 {
-            let rate = realized_rate(quanto_cms);
-            let amount = rate * (cms_coupon.accrual_fraction() * notional);
-            let npv = amount * df_dom;
-            if !rate.all_lanes_finite() || !amount.all_lanes_finite() || !npv.all_lanes_finite() {
-                return Err(StructuredCouponError::InvalidValue);
-            }
-            return Ok(QuantoCouponValue {
-                unadjusted_forward: Some(unadj_cms),
-                quanto_forward: Some(quanto_cms),
-                rate: Some(rate),
-                amount: Some(amount),
-                npv,
-            });
+            return QuantoCouponValue::from_rate(
+                Some(unadj_cms),
+                Some(quanto_cms),
+                realized_rate(quanto_cms),
+                accrual_notional,
+                df_dom,
+            );
         }
         let raw_quanto_rate = gearing.mul_add(quanto_cms, spread);
 
-        let mut opt_fn = |rate_k: T, is_cap: bool| -> Result<T, StructuredCouponError> {
-            let k_idx = (rate_k - spread) / gearing;
-            if !k_idx.all_lanes_finite() {
-                return Err(StructuredCouponError::InvalidTerms);
-            }
-            let q = lookup(SwaptionVolQuery {
-                exercise: fixing,
-                swap_length,
-                strike: k_idx,
-                forward: raw_idx,
-            })?;
-            let call_idx = is_cap == (gearing.val() > 0.0);
-            Ok(gearing.abs()
-                * q.model
-                    .unit_price(quanto_cms, k_idx, expiry, q.volatility, call_idx)?)
+        let opt_fn = |rate_k: T, is_cap: bool| -> Result<T, StructuredCouponError> {
+            rate_option_unit_price(
+                rate_k,
+                is_cap,
+                gearing,
+                spread,
+                quanto_cms,
+                expiry,
+                |k_idx| {
+                    let q = lookup(SwaptionVolQuery {
+                        exercise: fixing,
+                        swap_length,
+                        strike: k_idx,
+                        forward: raw_idx,
+                    })?;
+                    Ok((q.model, q.volatility))
+                },
+            )
         };
 
         let rate = match cms_coupon.payoff() {
             CmsPayoff::Plain => raw_quanto_rate,
-            CmsPayoff::Covered(DatedCapFloorStrike::Cap(k)) => raw_quanto_rate - opt_fn(k, true)?,
-            CmsPayoff::Covered(DatedCapFloorStrike::Floor(k)) => {
-                raw_quanto_rate + opt_fn(k, false)?
-            }
-            CmsPayoff::Covered(DatedCapFloorStrike::Collar { cap, floor }) => {
-                raw_quanto_rate + opt_fn(floor, false)? - opt_fn(cap, true)?
-            }
-            CmsPayoff::Naked(DatedCapFloorStrike::Cap(k)) => opt_fn(k, true)?,
-            CmsPayoff::Naked(DatedCapFloorStrike::Floor(k)) => opt_fn(k, false)?,
-            CmsPayoff::Naked(DatedCapFloorStrike::Collar { cap, floor }) => {
-                opt_fn(cap, true)? - opt_fn(floor, false)?
-            }
+            CmsPayoff::Covered(st) => combine_cap_floor_rate(raw_quanto_rate, st, false, opt_fn)?,
+            CmsPayoff::Naked(st) => combine_cap_floor_rate(raw_quanto_rate, st, true, opt_fn)?,
         };
-        let amount = rate * (cms_coupon.accrual_fraction() * notional);
-        let npv = amount * df_dom;
-        if !rate.all_lanes_finite() || !amount.all_lanes_finite() || !npv.all_lanes_finite() {
-            return Err(StructuredCouponError::InvalidValue);
-        }
-        Ok(QuantoCouponValue {
-            unadjusted_forward: Some(unadj_cms),
-            quanto_forward: Some(quanto_cms),
-            rate: Some(rate),
-            amount: Some(amount),
-            npv,
-        })
+        QuantoCouponValue::from_rate(
+            Some(unadj_cms),
+            Some(quanto_cms),
+            rate,
+            accrual_notional,
+            df_dom,
+        )
     }
 }

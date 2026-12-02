@@ -1,3 +1,6 @@
+mod common;
+
+use common::{near, ymd};
 use ql_ad::{Dual, Dual2};
 use ql_curves::{
     FixingPolicy, FlatForwardCurve, IndexFixings, RateIndex, SwapValuationDates, TodayFixing,
@@ -21,18 +24,6 @@ use ql_time::{
     Thirty360Convention,
 };
 use std::sync::Arc;
-
-fn ymd(y: i32, m: u8, d: u8) -> Date {
-    Date::from_ymd(y, m, d).unwrap()
-}
-
-fn near(actual: f64, expected: f64, tol: f64) {
-    assert!(
-        (actual - expected).abs() <= tol,
-        "actual {actual} != expected {expected} (diff {}, tol {tol})",
-        (actual - expected).abs()
-    );
-}
 
 #[test]
 fn nonstandard_swaption_reduces_identically_to_dated_bermudan_swaption_on_level_swaps() {

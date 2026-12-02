@@ -1,3 +1,5 @@
+mod common;
+use common::{d, near};
 use ql_ad::{Dual2, Real};
 use ql_curves::{FlatForwardCurve, SwapPayment, SwapValuationDates};
 use ql_inflation::*;
@@ -5,18 +7,6 @@ use ql_time::{
     BitsetCalendar, BusinessDayConvention as B, Date, DayCounter, Period, ScheduleBuilder,
 };
 use std::sync::Arc;
-
-fn d(y: i32, m: u8, day: u8) -> Date {
-    Date::from_ymd(y, m, day).unwrap()
-}
-
-fn near(actual: f64, expected: f64, tol: f64) {
-    assert!(
-        actual.is_finite() && (actual - expected).abs() <= tol,
-        "actual={actual} vs expected={expected} (diff={}, tol={tol})",
-        (actual - expected).abs()
-    );
-}
 
 fn build_quoted_yoy_cf<T: Real>(
     sched: &ql_time::Schedule,

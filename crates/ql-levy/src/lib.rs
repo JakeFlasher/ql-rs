@@ -10,6 +10,30 @@ pub trait LevyModel<T: Real> {
     fn char_exponent_shifted(&self, u: T, beta: T) -> (T, T);
     fn cumulants(&self, rate: T, div_yield: T, expiry: T) -> (T, T, T);
 }
+
+#[inline]
+pub(crate) fn intrinsic_value<T: Real>(
+    spot: T,
+    strike: T,
+    option_type: ql_instruments::OptionType,
+) -> T {
+    if option_type.is_call() {
+        (spot - strike).max_val(T::zero())
+    } else {
+        (strike - spot).max_val(T::zero())
+    }
+}
+
+pub(crate) fn intrinsic_strip<T: Real>(
+    spot: T,
+    strikes: &[T],
+    option_type: ql_instruments::OptionType,
+) -> Vec<T> {
+    strikes
+        .iter()
+        .map(|&k| intrinsic_value(spot, k, option_type))
+        .collect()
+}
 pub mod cgmy;
 pub mod cos;
 pub mod fft;

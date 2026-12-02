@@ -32,3 +32,20 @@ pub use fitted_bond_curve::*;
 
 pub mod dated_cms_bond;
 pub use dated_cms_bond::*;
+
+#[inline]
+pub(crate) fn smooth_pos<T: ql_ad::Real>(x: T, eps2: T) -> T {
+    (x + (x * x + eps2).sqrt()) * 0.5
+}
+
+#[inline]
+pub(crate) fn smooth_max<T: ql_ad::Real>(a: T, b: T, eps2: T) -> T {
+    let d = a - b;
+    (a + b + (d * d + eps2).sqrt()) * 0.5
+}
+
+#[inline]
+pub(crate) fn smooth_min<T: ql_ad::Real>(a: T, b: T, eps2: T) -> T {
+    let d = a - b;
+    (a + b - (d * d + eps2).sqrt()) * 0.5
+}

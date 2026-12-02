@@ -217,11 +217,7 @@ impl<T: Real> MertonJumpDiffusion<T> {
             return Err("invalid Merton option inputs");
         }
         if expiry.val() == 0.0 {
-            return Ok(if kind.is_call() {
-                (spot - strike).max_val(T::zero())
-            } else {
-                (strike - spot).max_val(T::zero())
-            });
+            return Ok(crate::intrinsic_value(spot, strike, kind));
         }
         let jump_moment = (self.mu_j + self.delta_j * self.delta_j * 0.5).exp();
         let mean = self.lambda_j * expiry;

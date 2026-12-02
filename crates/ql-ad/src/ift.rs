@@ -342,46 +342,43 @@ impl IftSystemSensitivity {
             DMatrix::from_row_slice(rows, q_cols, j_q),
         )
     }
+    fn solve_lu_or_svd<C: nalgebra::Dim>(
+        &self,
+        transpose: bool,
+        rhs: &nalgebra::OMatrix<f64, nalgebra::Dyn, C>,
+    ) -> nalgebra::OMatrix<f64, nalgebra::Dyn, C>
+    where
+        nalgebra::DefaultAllocator: nalgebra::allocator::Allocator<nalgebra::Dyn, C>,
+    {
+        let lu = if transpose { &self.lu_t } else { &self.lu };
+        lu.solve(rhs).unwrap_or_else(|| {
+            let a = if transpose {
+                self.j_theta.transpose()
+            } else {
+                self.j_theta.clone()
+            };
+            a.svd(true, true)
+                .solve(rhs, 1e-12)
+                .expect("SVD IFT solve failed")
+        })
+    }
     pub fn vjp(&self, pillar_adjoints: &[f64]) -> Vec<f64> {
         assert_eq!(pillar_adjoints.len(), self.j_theta.nrows());
         let b = DVector::from_column_slice(pillar_adjoints);
         // Reuse the factorization cached at construction.  Solving the
         // transposed system through a freshly-built LU both wastes work and
         // can produce different pivoting near singularity.
-        let w = self.lu_t.solve(&b).unwrap_or_else(|| {
-            self.j_theta
-                .transpose()
-                .svd(true, true)
-                .solve(&b, 1e-12)
-                .expect("SVD IFT solve failed")
-        });
+        let w = self.solve_lu_or_svd(true, &b);
         (-self.j_q.transpose() * w).iter().copied().collect()
     }
     pub fn jvp(&self, quote_tangents: &[f64]) -> Vec<f64> {
         assert_eq!(quote_tangents.len(), self.j_q.ncols());
         let rhs = -&self.j_q * DVector::from_column_slice(quote_tangents);
-        self.lu
-            .solve(&rhs)
-            .unwrap_or_else(|| {
-                self.j_theta
-                    .clone()
-                    .svd(true, true)
-                    .solve(&rhs, 1e-12)
-                    .expect("SVD IFT solve failed")
-            })
-            .iter()
-            .copied()
-            .collect()
+        self.solve_lu_or_svd(false, &rhs).iter().copied().collect()
     }
     pub fn jacobian_dtheta_dq(&self) -> DMatrix<f64> {
         let rhs = -self.j_q.clone();
-        self.lu.solve(&rhs).unwrap_or_else(|| {
-            self.j_theta
-                .clone()
-                .svd(true, true)
-                .solve(&rhs, 1e-12)
-                .expect("SVD IFT solve failed")
-        })
+        self.solve_lu_or_svd(false, &rhs)
     }
 }
 

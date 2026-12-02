@@ -21,7 +21,7 @@ use crate::{ProtectionSide, SurvivalProbabilityCurve};
 use core::ops::{Add, AddAssign, Mul, Sub, SubAssign};
 use ql_ad::{Dual2, Jet2Term, Real, ScaledJetCoeff, try_ift_lift_1d};
 use ql_curves::YieldTermStructure;
-use ql_math::{brent_solve, inv_norm_cdf, inv_norm_cdf_f64, lgamma_f64};
+use ql_math::{brent_solve, inv_norm_cdf, inv_norm_cdf_f64, lgamma_f64, try_incomplete_beta_f64};
 use std::sync::LazyLock;
 use thiserror::Error;
 
@@ -229,51 +229,6 @@ fn log_student_norm_const(nu: f64) -> f64 {
     }
 }
 
-fn betacf_f64(a: f64, b: f64, x: f64) -> f64 {
-    let qab = a + b;
-    let qap = a + 1.0;
-    let qam = a - 1.0;
-    let mut c = 1.0;
-    let mut d = 1.0 - qab * x / qap;
-    if d.abs() < 1e-300 {
-        d = 1e-300;
-    }
-    d = 1.0 / d;
-    let mut h = d;
-    for m in 1..=250 {
-        let mf = m as f64;
-        let m2 = 2.0 * mf;
-        let aa1 = mf * (b - mf) * x / ((qam + m2) * (a + m2));
-        d = 1.0 + aa1 * d;
-        if d.abs() < 1e-300 {
-            d = 1e-300;
-        }
-        c = 1.0 + aa1 / c;
-        if c.abs() < 1e-300 {
-            c = 1e-300;
-        }
-        d = 1.0 / d;
-        h *= d * c;
-
-        let aa2 = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2));
-        d = 1.0 + aa2 * d;
-        if d.abs() < 1e-300 {
-            d = 1e-300;
-        }
-        c = 1.0 + aa2 / c;
-        if c.abs() < 1e-300 {
-            c = 1e-300;
-        }
-        d = 1.0 / d;
-        let dl = d * c;
-        h *= dl;
-        if (dl - 1.0).abs() <= 2.0 * f64::EPSILON {
-            break;
-        }
-    }
-    h
-}
-
 /// Exact Student-t cumulative distribution function evaluated via regularized incomplete beta
 /// and Hill's asymptotic series for large `nu`, lifted to 2nd order in `T: Real`.
 pub fn student_t_cdf_exact<T: Real>(x: T, nu: f64) -> T {
@@ -293,6 +248,22 @@ pub fn student_t_cdf_exact<T: Real>(x: T, nu: f64) -> T {
         &Jet2Term {
             grad: [ScaledJetCoeff::from_f64(pdf)],
             hess: [[ScaledJetCoeff::from_f64(d_pdf)]],
+        },
+    )
+}
+
+fn student_t_pdf_exact<T: Real>(z: T, nu: f64) -> T {
+    let z0 = z.val();
+    let pdf0 = student_t_pdf_f64(z0, nu);
+    let dpdf0 = -((nu + 1.0) * z0 / (nu + z0 * z0)) * pdf0;
+    let ddpdf0 =
+        -((nu + 1.0) / (nu + z0 * z0)) * (dpdf0 * z0 + pdf0 * (nu - z0 * z0) / (nu + z0 * z0));
+    T::lift_jet2(
+        &[z],
+        pdf0,
+        &Jet2Term {
+            grad: [ScaledJetCoeff::from_f64(dpdf0)],
+            hess: [[ScaledJetCoeff::from_f64(ddpdf0)]],
         },
     )
 }
@@ -324,20 +295,16 @@ fn student_t_cdf_f64(x: f64, nu: f64) -> f64 {
                 / (10.0 * b * (b + 0.8 * z2 * z2 + 10.0));
         return zc.norm_cdf();
     }
-    // log B(nu/2, 1/2) = -log_student_norm_const(nu) - 0.5 * ln(nu)
-    let log_beta = -log_student_norm_const(nu) - 0.5 * nu.ln();
     let x2_over_nu = x * x / nu;
     let z = 1.0 / (1.0 + x2_over_nu);
-    let y = x2_over_nu / (1.0 + x2_over_nu);
     let a = 0.5 * nu;
     let b = 0.5;
     if z < (nu + 2.0) / (nu + 5.0) {
-        let bt = (a * z.ln() + b * y.ln() - log_beta).exp();
-        let ib = (bt * betacf_f64(a, b, z) / a).clamp(0.0, 1.0);
+        let ib = try_incomplete_beta_f64(a, b, z).unwrap_or(f64::NAN);
         if x < 0.0 { 0.5 * ib } else { 1.0 - 0.5 * ib }
     } else {
-        let bt = (b * y.ln() + a * (-x2_over_nu.ln_1p()) - log_beta).exp();
-        let ib = (bt * betacf_f64(b, a, y) / b).clamp(0.0, 1.0);
+        let y = x2_over_nu / (1.0 + x2_over_nu);
+        let ib = try_incomplete_beta_f64(b, a, y).unwrap_or(f64::NAN);
         0.5 + (0.5 * ib).copysign(x)
     }
 }
@@ -437,6 +404,33 @@ static NORMAL_TRAP_64: LazyLock<([f64; 88], [f64; 88])> =
 
 static NORMAL_TRAP_44: LazyLock<([f64; 60], [f64; 60])> =
     LazyLock::new(|| normal_trap_rule::<60>(9.5));
+
+static NORMAL_TRAP_160: LazyLock<([f64; 160], [f64; 160])> =
+    LazyLock::new(|| normal_trap_rule::<160>(9.5));
+
+fn gaussian_factor_quad_nodes(max_beta: f64) -> (&'static [f64], &'static [f64]) {
+    if max_beta > 0.78 {
+        let (xs, ws) = &*NORMAL_TRAP_160;
+        (xs, ws)
+    } else {
+        let (xs, ws) = &*NORMAL_TRAP_64;
+        (xs, ws)
+    }
+}
+
+fn double_t_market_nodes(df_market: f64) -> (Vec<f64>, &'static [f64]) {
+    let scale_m = ((df_market - 2.0) / df_market).sqrt();
+    let (z_nodes, z_weights) = &*NORMAL_TRAP_64;
+    let m_tilde_nodes = z_nodes
+        .iter()
+        .map(|&z| {
+            let p_tail = (-z.abs()).norm_cdf();
+            let t_q = -inv_student_t_cdf_f64(p_tail, df_market);
+            scale_m * t_q.copysign(z)
+        })
+        .collect();
+    (m_tilde_nodes, &z_weights[..])
+}
 
 /// Spectral log-Gamma quadrature for `S ~ Gamma(nu/2, nu/2)` (`E[S] = 1`) in `f64`.
 fn gamma_unit_mean_quad_f64(nu: f64) -> (Vec<f64>, Vec<f64>) {
@@ -1096,20 +1090,7 @@ fn calibrate_double_t_threshold<T: Real>(
     let mut f_x = T::zero();
     for (&mq, &wq) in m_tilde_nodes.iter().zip(m_weights.iter()) {
         let z = (T::from_f64(x) - beta * mq) * inv_den;
-        // Derivative of student_t_cdf_exact(z, nu_z) wrt z evaluated in T:
-        let z0 = z.val();
-        let pdf0 = student_t_pdf_f64(z0, nu_z);
-        let dpdf0 = -((nu_z + 1.0) * z0 / (nu_z + z0 * z0)) * pdf0;
-        let ddpdf0 = -((nu_z + 1.0) / (nu_z + z0 * z0))
-            * (dpdf0 * z0 + pdf0 * (nu_z - z0 * z0) / (nu_z + z0 * z0));
-        let pdf_t = T::lift_jet2(
-            &[z],
-            pdf0,
-            &Jet2Term {
-                grad: [ScaledJetCoeff::from_f64(dpdf0)],
-                hess: [[ScaledJetCoeff::from_f64(ddpdf0)]],
-            },
-        );
+        let pdf_t = student_t_pdf_exact(z, nu_z);
         f_x += pdf_t * inv_den * wq;
     }
     try_ift_lift_1d(
@@ -1145,29 +1126,7 @@ pub(crate) fn build_non_mo_scenarios<T: Real>(
                 .iter()
                 .map(|&b| T::one() / (T::one() - b * b).sqrt())
                 .collect();
-            let (m_nodes, m_weights): (Vec<f64>, Vec<f64>) = if max_beta > 0.78 {
-                let n_pts = 160usize;
-                let lo = -9.5_f64;
-                let hi = 9.5_f64;
-                let h = (hi - lo) / (n_pts - 1) as f64;
-                let mut xs = Vec::with_capacity(n_pts);
-                let mut ws = Vec::with_capacity(n_pts);
-                let mut tot = 0.0;
-                for i in 0..n_pts {
-                    let x = lo + i as f64 * h;
-                    let w = (-0.5 * x * x).exp();
-                    xs.push(x);
-                    ws.push(w);
-                    tot += w;
-                }
-                for w in &mut ws {
-                    *w /= tot;
-                }
-                (xs, ws)
-            } else {
-                let (xs, ws) = &*NORMAL_TRAP_64;
-                (xs.to_vec(), ws.to_vec())
-            };
+            let (m_nodes, m_weights) = gaussian_factor_quad_nodes(max_beta);
             let mut scenarios = Vec::with_capacity(m_nodes.len());
             for (&m, &w) in m_nodes.iter().zip(m_weights.iter()) {
                 let mut cond_probs = Vec::with_capacity(n);
@@ -1248,17 +1207,8 @@ pub(crate) fn build_non_mo_scenarios<T: Real>(
                 ));
             }
             let betas = resolve_loadings(loadings, n)?;
-            let scale_m = ((*df_market - 2.0) / *df_market).sqrt();
             let scale_z = ((*df_idiosyncratic - 2.0) / *df_idiosyncratic).sqrt();
-            let (z_nodes, z_weights) = &*NORMAL_TRAP_64;
-            let m_tilde_nodes: Vec<f64> = z_nodes
-                .iter()
-                .map(|&z| {
-                    let p_tail = (-z.abs()).norm_cdf();
-                    let t_q = -inv_student_t_cdf_f64(p_tail, *df_market);
-                    scale_m * t_q.copysign(z)
-                })
-                .collect();
+            let (m_tilde_nodes, z_weights) = double_t_market_nodes(*df_market);
             let mut x_stars = Vec::with_capacity(n);
             for i in 0..n {
                 if default_probs[i].val() <= 0.0 {
@@ -1268,7 +1218,7 @@ pub(crate) fn build_non_mo_scenarios<T: Real>(
                         default_probs[i],
                         betas[i],
                         &m_tilde_nodes,
-                        &z_weights[..],
+                        z_weights,
                         *df_idiosyncratic,
                         scale_z,
                     )?));
@@ -3471,27 +3421,7 @@ fn build_homogeneous_rho_tangent_scenarios<T: Real>(
                 .iter()
                 .map(|&q| (q.val() > 0.0).then(|| inv_norm_cdf(q)))
                 .collect();
-            let (xs, ws): (Vec<f64>, Vec<f64>) = if sr > 0.78 {
-                let n_pts = 160usize;
-                let h = 19.0 / (n_pts - 1) as f64;
-                let mut xv = Vec::with_capacity(n_pts);
-                let mut wv = Vec::with_capacity(n_pts);
-                let mut tot = 0.0;
-                for i in 0..n_pts {
-                    let x = -9.5 + i as f64 * h;
-                    let w = (-0.5 * x * x).exp();
-                    xv.push(x);
-                    wv.push(w);
-                    tot += w;
-                }
-                for w in &mut wv {
-                    *w /= tot;
-                }
-                (xv, wv)
-            } else {
-                let (x, w) = &*NORMAL_TRAP_64;
-                (x.to_vec(), w.to_vec())
-            };
+            let (xs, ws) = gaussian_factor_quad_nodes(sr);
             let mut out = Vec::with_capacity(xs.len());
             for (&m, &w) in xs.iter().zip(ws.iter()) {
                 let mut row = Vec::with_capacity(n);
@@ -3553,17 +3483,8 @@ fn build_homogeneous_rho_tangent_scenarios<T: Real>(
             df_market,
             df_idiosyncratic,
         } => {
-            let scale_m = ((df_market - 2.0) / df_market).sqrt();
             let scale_z = ((df_idiosyncratic - 2.0) / df_idiosyncratic).sqrt();
-            let (z_nodes, z_weights) = &*NORMAL_TRAP_64;
-            let m_tilde_nodes: Vec<f64> = z_nodes
-                .iter()
-                .map(|&z| {
-                    let p_tail = (-z.abs()).norm_cdf();
-                    let t_q = -inv_student_t_cdf_f64(p_tail, df_market);
-                    scale_m * t_q.copysign(z)
-                })
-                .collect();
+            let (m_tilde_nodes, z_weights) = double_t_market_nodes(df_market);
             let beta_const = T::from_f64(sr);
             let mut x_stars = Vec::with_capacity(n);
             let mut dx_drhos = Vec::with_capacity(n);
@@ -3577,7 +3498,7 @@ fn build_homogeneous_rho_tangent_scenarios<T: Real>(
                         q,
                         beta_const,
                         &m_tilde_nodes,
-                        &z_weights[..],
+                        z_weights,
                         df_idiosyncratic,
                         scale_z,
                     )?;
@@ -3586,22 +3507,7 @@ fn build_homogeneous_rho_tangent_scenarios<T: Real>(
                     let mut den = T::zero();
                     for (&mq, &wq) in m_tilde_nodes.iter().zip(z_weights.iter()) {
                         let u = (xi - T::from_f64(sr * mq)) * inv_den;
-                        let u0 = u.val();
-                        let pdf0 = student_t_pdf_f64(u0, df_idiosyncratic);
-                        let dpdf0 =
-                            -((df_idiosyncratic + 1.0) * u0 / (df_idiosyncratic + u0 * u0)) * pdf0;
-                        let ddpdf0 = -((df_idiosyncratic + 1.0) / (df_idiosyncratic + u0 * u0))
-                            * (dpdf0 * u0
-                                + pdf0 * (df_idiosyncratic - u0 * u0)
-                                    / (df_idiosyncratic + u0 * u0));
-                        let pdf_t = T::lift_jet2(
-                            &[u],
-                            pdf0,
-                            &Jet2Term {
-                                grad: [ScaledJetCoeff::from_f64(dpdf0)],
-                                hess: [[ScaledJetCoeff::from_f64(ddpdf0)]],
-                            },
-                        );
+                        let pdf_t = student_t_pdf_exact(u, df_idiosyncratic);
                         let du_drho_fixed_x = (xi * sr - T::from_f64(mq)) / (du_denom * scale_z);
                         num += pdf_t * du_drho_fixed_x * wq;
                         den += pdf_t * (inv_den * wq);
@@ -3622,23 +3528,7 @@ fn build_homogeneous_rho_tangent_scenarios<T: Real>(
                             let du_total = (xi * sr - T::from_f64(mq)) / (du_denom * scale_z)
                                 + dx_drhos[i] * inv_den;
                             let p = student_t_cdf_exact(u, df_idiosyncratic);
-                            let u0 = u.val();
-                            let pdf0 = student_t_pdf_f64(u0, df_idiosyncratic);
-                            let dpdf0 = -((df_idiosyncratic + 1.0) * u0
-                                / (df_idiosyncratic + u0 * u0))
-                                * pdf0;
-                            let ddpdf0 = -((df_idiosyncratic + 1.0) / (df_idiosyncratic + u0 * u0))
-                                * (dpdf0 * u0
-                                    + pdf0 * (df_idiosyncratic - u0 * u0)
-                                        / (df_idiosyncratic + u0 * u0));
-                            let pdf_t = T::lift_jet2(
-                                &[u],
-                                pdf0,
-                                &Jet2Term {
-                                    grad: [ScaledJetCoeff::from_f64(dpdf0)],
-                                    hess: [[ScaledJetCoeff::from_f64(ddpdf0)]],
-                                },
-                            );
+                            let pdf_t = student_t_pdf_exact(u, df_idiosyncratic);
                             row.push(RhoTangent {
                                 v: p,
                                 d: pdf_t * du_total,
@@ -3834,6 +3724,214 @@ fn base_tranche_pool_legs_drho<T: Real>(
     Ok((d_prot, d_ann))
 }
 
+fn validate_base_corr_copula_kind(
+    copula_kind: BaseCorrelationCopulaKind,
+) -> Result<(), BespokeCopulaError> {
+    match copula_kind {
+        BaseCorrelationCopulaKind::Gaussian => Ok(()),
+        BaseCorrelationCopulaKind::StudentT { df_market } => {
+            if !df_market.is_finite() || df_market <= 2.0 {
+                return Err(BespokeCopulaError::InvalidInput(
+                    "StudentT requires df_market > 2.0",
+                ));
+            }
+            Ok(())
+        }
+        BaseCorrelationCopulaKind::DoubleT {
+            df_market,
+            df_idiosyncratic,
+        } => {
+            if !df_market.is_finite()
+                || df_market <= 2.0
+                || !df_idiosyncratic.is_finite()
+                || df_idiosyncratic <= 2.0
+            {
+                return Err(BespokeCopulaError::InvalidInput(
+                    "DoubleT requires df_market > 2.0 and df_idiosyncratic > 2.0",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+struct TrancheCalibrationGrid<'a, T: Real> {
+    issuers: &'a [InhomogeneousIssuerSpec<T>],
+    copula_kind: BaseCorrelationCopulaKind,
+    method: LossAggregationMethod,
+    payment_times: &'a [f64],
+    settles_accrual: bool,
+    alphas: Vec<f64>,
+    df_mids: Vec<T>,
+    df_pays: Vec<T>,
+    df_mids_f64: Vec<f64>,
+    df_pays_f64: Vec<f64>,
+    primal_issuers: Vec<InhomogeneousIssuerSpec<f64>>,
+}
+
+struct TrancheCalibrationD2 {
+    issuers: Vec<InhomogeneousIssuerSpec<Dual2<1>>>,
+    df_mids: Vec<Dual2<1>>,
+    df_pays: Vec<Dual2<1>>,
+}
+
+impl<'a, T: Real> TrancheCalibrationGrid<'a, T> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        issuers: &'a [InhomogeneousIssuerSpec<T>],
+        copula_kind: BaseCorrelationCopulaKind,
+        method: LossAggregationMethod,
+        discount: &impl YieldTermStructure<T>,
+        payment_times: &'a [f64],
+        accrual_fractions: &[f64],
+        settles_accrual: bool,
+    ) -> Self {
+        let primal_issuers = issuers
+            .iter()
+            .map(InhomogeneousIssuerSpec::to_primal)
+            .collect();
+        let n = payment_times.len();
+        let mut alphas = Vec::with_capacity(n);
+        let mut df_mids = Vec::with_capacity(n);
+        let mut df_pays = Vec::with_capacity(n);
+        let mut df_mids_f64 = Vec::with_capacity(n);
+        let mut df_pays_f64 = Vec::with_capacity(n);
+        let mut prev_t = 0.0;
+        for (j, &t) in payment_times.iter().enumerate() {
+            alphas.push(accrual_fractions.get(j).copied().unwrap_or(t - prev_t));
+            let dm = discount.discount_factor(0.5 * (prev_t + t));
+            let dp = discount.discount_factor(t);
+            df_mids_f64.push(dm.val());
+            df_pays_f64.push(dp.val());
+            df_mids.push(dm);
+            df_pays.push(dp);
+            prev_t = t;
+        }
+        Self {
+            issuers,
+            copula_kind,
+            method,
+            payment_times,
+            settles_accrual,
+            alphas,
+            df_mids,
+            df_pays,
+            df_mids_f64,
+            df_pays_f64,
+            primal_issuers,
+        }
+    }
+
+    fn build_d2(&self) -> TrancheCalibrationD2 {
+        let issuers = self
+            .primal_issuers
+            .iter()
+            .map(|iss| InhomogeneousIssuerSpec {
+                notional_weight: Dual2::from_value(iss.notional_weight),
+                recovery_rate: Dual2::from_value(iss.recovery_rate),
+                survival_curve: iss.survival_curve.as_ref().map(|c| {
+                    SurvivalProbabilityCurve::new(
+                        c.reference_date,
+                        c.pillar_times.clone(),
+                        c.hazard_rates
+                            .iter()
+                            .copied()
+                            .map(Dual2::from_value)
+                            .collect(),
+                    )
+                }),
+                horizon_default_probs: iss
+                    .horizon_default_probs
+                    .iter()
+                    .copied()
+                    .map(Dual2::from_value)
+                    .collect(),
+            })
+            .collect();
+        TrancheCalibrationD2 {
+            issuers,
+            df_mids: self
+                .df_mids_f64
+                .iter()
+                .copied()
+                .map(Dual2::from_value)
+                .collect(),
+            df_pays: self
+                .df_pays_f64
+                .iter()
+                .copied()
+                .map(Dual2::from_value)
+                .collect(),
+        }
+    }
+
+    fn legs_f64(&self, detachment: f64, rho: f64) -> (f64, f64, f64) {
+        base_tranche_pool_legs(
+            detachment,
+            rho,
+            self.copula_kind,
+            &self.primal_issuers,
+            self.method,
+            &self.df_mids_f64,
+            &self.df_pays_f64,
+            self.payment_times,
+            &self.alphas,
+            self.settles_accrual,
+        )
+        .unwrap()
+    }
+
+    fn legs_d2(
+        &self,
+        d2: &TrancheCalibrationD2,
+        detachment: f64,
+        rho: Dual2<1>,
+    ) -> Result<(Dual2<1>, Dual2<1>, Dual2<1>), BespokeCopulaError> {
+        base_tranche_pool_legs(
+            detachment,
+            rho,
+            self.copula_kind,
+            &d2.issuers,
+            self.method,
+            &d2.df_mids,
+            &d2.df_pays,
+            self.payment_times,
+            &self.alphas,
+            self.settles_accrual,
+        )
+    }
+
+    fn legs_drho(&self, detachment: f64, rho: f64) -> Result<(T, T), BespokeCopulaError> {
+        base_tranche_pool_legs_drho(
+            detachment,
+            rho,
+            self.copula_kind,
+            self.issuers,
+            self.method,
+            &self.df_mids,
+            &self.df_pays,
+            self.payment_times,
+            &self.alphas,
+            self.settles_accrual,
+        )
+    }
+
+    fn legs_ad(&self, detachment: f64, rho: T) -> Result<(T, T, T), BespokeCopulaError> {
+        base_tranche_pool_legs(
+            detachment,
+            rho,
+            self.copula_kind,
+            self.issuers,
+            self.method,
+            &self.df_mids,
+            &self.df_pays,
+            self.payment_times,
+            &self.alphas,
+            self.settles_accrual,
+        )
+    }
+}
+
 /// Calibrate compound correlation on a single tranche `[attachment, detachment]`, detecting
 /// mezzanine non-uniqueness (`NonUniqueCompoundCorrelation`) and lifting unique roots via `try_ift_lift_1d`.
 #[allow(clippy::too_many_arguments)]
@@ -3856,80 +3954,25 @@ pub fn calibrate_compound_correlation<T: Real>(
         payment_times,
         accrual_fractions,
     )?;
-    if let BaseCorrelationCopulaKind::StudentT { df_market } = copula_kind
-        && (!df_market.is_finite() || df_market <= 2.0)
-    {
-        return Err(BespokeCopulaError::InvalidInput(
-            "StudentT requires df_market > 2.0",
-        ));
-    }
-    if let BaseCorrelationCopulaKind::DoubleT {
-        df_market,
-        df_idiosyncratic,
-    } = copula_kind
-        && (!df_market.is_finite()
-            || df_market <= 2.0
-            || !df_idiosyncratic.is_finite()
-            || df_idiosyncratic <= 2.0)
-    {
-        return Err(BespokeCopulaError::InvalidInput(
-            "DoubleT requires df_market > 2.0 and df_idiosyncratic > 2.0",
-        ));
-    }
-
-    let primal_issuers: Vec<InhomogeneousIssuerSpec<f64>> = issuers
-        .iter()
-        .map(InhomogeneousIssuerSpec::to_primal)
-        .collect();
-    let mut alphas = Vec::with_capacity(payment_times.len());
-    let mut df_mids = Vec::with_capacity(payment_times.len());
-    let mut df_pays = Vec::with_capacity(payment_times.len());
-    let mut df_mids_f64 = Vec::with_capacity(payment_times.len());
-    let mut df_pays_f64 = Vec::with_capacity(payment_times.len());
-    let mut prev_t = 0.0;
-    for (j, &t) in payment_times.iter().enumerate() {
-        let a = accrual_fractions.get(j).copied().unwrap_or(t - prev_t);
-        alphas.push(a);
-        let dm = discount.discount_factor(0.5 * (prev_t + t));
-        let dp = discount.discount_factor(t);
-        df_mids_f64.push(dm.val());
-        df_pays_f64.push(dp.val());
-        df_mids.push(dm);
-        df_pays.push(dp);
-        prev_t = t;
-    }
+    validate_base_corr_copula_kind(copula_kind)?;
+    let cal = TrancheCalibrationGrid::new(
+        issuers,
+        copula_kind,
+        method,
+        discount,
+        payment_times,
+        accrual_fractions,
+        settles_accrual,
+    );
 
     let width = quote.detachment - quote.attachment;
+    let has_attach = quote.attachment > 1e-14;
     let primal_res = |rho: f64| -> f64 {
-        let (p_d, a_d, _) = base_tranche_pool_legs(
-            quote.detachment,
-            rho,
-            copula_kind,
-            &primal_issuers,
-            method,
-            &df_mids_f64,
-            &df_pays_f64,
-            payment_times,
-            &alphas,
-            settles_accrual,
-        )
-        .unwrap();
-        let (p_a, a_a, _) = if quote.attachment <= 1e-14 {
-            (0.0, 0.0, 0.0)
+        let (p_d, a_d, _) = cal.legs_f64(quote.detachment, rho);
+        let (p_a, a_a, _) = if has_attach {
+            cal.legs_f64(quote.attachment, rho)
         } else {
-            base_tranche_pool_legs(
-                quote.attachment,
-                rho,
-                copula_kind,
-                &primal_issuers,
-                method,
-                &df_mids_f64,
-                &df_pays_f64,
-                payment_times,
-                &alphas,
-                settles_accrual,
-            )
-            .unwrap()
+            (0.0, 0.0, 0.0)
         };
         (p_d - p_a) - quote.upfront.val() * width - quote.running_spread.val() * (a_d - a_a)
     };
@@ -3965,128 +4008,38 @@ pub fn calibrate_compound_correlation<T: Real>(
     };
 
     // Primal Dual2<1> curvature wrt rho:
-    let d2_issuers: Vec<InhomogeneousIssuerSpec<Dual2<1>>> = primal_issuers
-        .iter()
-        .map(|iss| InhomogeneousIssuerSpec {
-            notional_weight: Dual2::from_value(iss.notional_weight),
-            recovery_rate: Dual2::from_value(iss.recovery_rate),
-            survival_curve: iss.survival_curve.as_ref().map(|c| {
-                SurvivalProbabilityCurve::new(
-                    c.reference_date,
-                    c.pillar_times.clone(),
-                    c.hazard_rates
-                        .iter()
-                        .copied()
-                        .map(Dual2::from_value)
-                        .collect(),
-                )
-            }),
-            horizon_default_probs: iss
-                .horizon_default_probs
-                .iter()
-                .copied()
-                .map(Dual2::from_value)
-                .collect(),
-        })
-        .collect();
-    let d2_mids: Vec<Dual2<1>> = df_mids_f64.iter().copied().map(Dual2::from_value).collect();
-    let d2_pays: Vec<Dual2<1>> = df_pays_f64.iter().copied().map(Dual2::from_value).collect();
+    let d2 = cal.build_d2();
     let rho_var = Dual2::<1>::variable(rho_star, 0);
-    let (pd2, ad2, _) = base_tranche_pool_legs(
-        quote.detachment,
-        rho_var,
-        copula_kind,
-        &d2_issuers,
-        method,
-        &d2_mids,
-        &d2_pays,
-        payment_times,
-        &alphas,
-        settles_accrual,
-    )?;
-    let (pa2, aa2, _) = if quote.attachment <= 1e-14 {
-        (Dual2::zero(), Dual2::zero(), Dual2::zero())
+    let (pd2, ad2, _) = cal.legs_d2(&d2, quote.detachment, rho_var)?;
+    let (pa2, aa2, _) = if has_attach {
+        cal.legs_d2(&d2, quote.attachment, rho_var)?
     } else {
-        base_tranche_pool_legs(
-            quote.attachment,
-            rho_var,
-            copula_kind,
-            &d2_issuers,
-            method,
-            &d2_mids,
-            &d2_pays,
-            payment_times,
-            &alphas,
-            settles_accrual,
-        )?
+        (Dual2::zero(), Dual2::zero(), Dual2::zero())
     };
     let res_d2 = (pd2 - pa2)
         - Dual2::from_value(quote.upfront.val() * width)
         - Dual2::from_value(quote.running_spread.val()) * (ad2 - aa2);
     let f_xx = res_d2.d2[0][0];
 
-    let (dp_d, da_d) = base_tranche_pool_legs_drho(
-        quote.detachment,
-        rho_star,
-        copula_kind,
-        issuers,
-        method,
-        &df_mids,
-        &df_pays,
-        payment_times,
-        &alphas,
-        settles_accrual,
-    )?;
-    let (dp_a, da_a) = if quote.attachment <= 1e-14 {
-        (T::zero(), T::zero())
+    let (dp_d, da_d) = cal.legs_drho(quote.detachment, rho_star)?;
+    let (dp_a, da_a) = if has_attach {
+        cal.legs_drho(quote.attachment, rho_star)?
     } else {
-        base_tranche_pool_legs_drho(
-            quote.attachment,
-            rho_star,
-            copula_kind,
-            issuers,
-            method,
-            &df_mids,
-            &df_pays,
-            payment_times,
-            &alphas,
-            settles_accrual,
-        )?
+        (T::zero(), T::zero())
     };
     let f_x = (dp_d - dp_a) - quote.running_spread * (da_d - da_a);
 
     try_ift_lift_1d(
         rho_star,
         |rho_t| {
-            let (pd, ad, _) = base_tranche_pool_legs(
-                quote.detachment,
-                rho_t,
-                copula_kind,
-                issuers,
-                method,
-                &df_mids,
-                &df_pays,
-                payment_times,
-                &alphas,
-                settles_accrual,
-            )
-            .expect("validated base_tranche_pool_legs");
-            let (pa, aa, _) = if quote.attachment <= 1e-14 {
-                (T::zero(), T::zero(), T::zero())
+            let (pd, ad, _) = cal
+                .legs_ad(quote.detachment, rho_t)
+                .expect("validated base_tranche_pool_legs");
+            let (pa, aa, _) = if has_attach {
+                cal.legs_ad(quote.attachment, rho_t)
+                    .expect("validated base_tranche_pool_legs")
             } else {
-                base_tranche_pool_legs(
-                    quote.attachment,
-                    rho_t,
-                    copula_kind,
-                    issuers,
-                    method,
-                    &df_mids,
-                    &df_pays,
-                    payment_times,
-                    &alphas,
-                    settles_accrual,
-                )
-                .expect("validated base_tranche_pool_legs")
+                (T::zero(), T::zero(), T::zero())
             };
             (pd - pa) - quote.upfront * width - quote.running_spread * (ad - aa)
         },
@@ -4113,26 +4066,7 @@ pub fn calibrate_arbitrage_free_etl_surface<T: Real>(
     if quotes.is_empty() {
         return Err(BespokeCopulaError::InvalidInput("quotes must not be empty"));
     }
-    if let BaseCorrelationCopulaKind::StudentT { df_market } = copula_kind
-        && (!df_market.is_finite() || df_market <= 2.0)
-    {
-        return Err(BespokeCopulaError::InvalidInput(
-            "StudentT requires df_market > 2.0",
-        ));
-    }
-    if let BaseCorrelationCopulaKind::DoubleT {
-        df_market,
-        df_idiosyncratic,
-    } = copula_kind
-        && (!df_market.is_finite()
-            || df_market <= 2.0
-            || !df_idiosyncratic.is_finite()
-            || df_idiosyncratic <= 2.0)
-    {
-        return Err(BespokeCopulaError::InvalidInput(
-            "DoubleT requires df_market > 2.0 and df_idiosyncratic > 2.0",
-        ));
-    }
+    validate_base_corr_copula_kind(copula_kind)?;
 
     let (_, losses, max_loss_fraction) = validate_issuers_and_weights(index_issuers, false)?;
     if quotes[0].attachment.abs() > 1e-14 {
@@ -4171,54 +4105,16 @@ pub fn calibrate_arbitrage_free_etl_surface<T: Real>(
         index_expected_loss += losses[i] * q_mat;
     }
 
-    let mut alphas = Vec::with_capacity(payment_times.len());
-    let mut df_mids = Vec::with_capacity(payment_times.len());
-    let mut df_pays = Vec::with_capacity(payment_times.len());
-    let mut df_mids_f64 = Vec::with_capacity(payment_times.len());
-    let mut df_pays_f64 = Vec::with_capacity(payment_times.len());
-    let mut prev_t = 0.0;
-    for (j, &t) in payment_times.iter().enumerate() {
-        let a = accrual_fractions.get(j).copied().unwrap_or(t - prev_t);
-        alphas.push(a);
-        let dm = discount.discount_factor(0.5 * (prev_t + t));
-        let dp = discount.discount_factor(t);
-        df_mids_f64.push(dm.val());
-        df_pays_f64.push(dp.val());
-        df_mids.push(dm);
-        df_pays.push(dp);
-        prev_t = t;
-    }
-
-    let primal_issuers: Vec<InhomogeneousIssuerSpec<f64>> = index_issuers
-        .iter()
-        .map(InhomogeneousIssuerSpec::to_primal)
-        .collect();
-    let d2_issuers: Vec<InhomogeneousIssuerSpec<Dual2<1>>> = primal_issuers
-        .iter()
-        .map(|iss| InhomogeneousIssuerSpec {
-            notional_weight: Dual2::from_value(iss.notional_weight),
-            recovery_rate: Dual2::from_value(iss.recovery_rate),
-            survival_curve: iss.survival_curve.as_ref().map(|c| {
-                SurvivalProbabilityCurve::new(
-                    c.reference_date,
-                    c.pillar_times.clone(),
-                    c.hazard_rates
-                        .iter()
-                        .copied()
-                        .map(Dual2::from_value)
-                        .collect(),
-                )
-            }),
-            horizon_default_probs: iss
-                .horizon_default_probs
-                .iter()
-                .copied()
-                .map(Dual2::from_value)
-                .collect(),
-        })
-        .collect();
-    let d2_mids: Vec<Dual2<1>> = df_mids_f64.iter().copied().map(Dual2::from_value).collect();
-    let d2_pays: Vec<Dual2<1>> = df_pays_f64.iter().copied().map(Dual2::from_value).collect();
+    let cal = TrancheCalibrationGrid::new(
+        index_issuers,
+        copula_kind,
+        method,
+        discount,
+        payment_times,
+        accrual_fractions,
+        settles_accrual,
+    );
+    let d2 = cal.build_d2();
 
     let mut detachments = Vec::with_capacity(quotes.len());
     let mut base_correlations = Vec::with_capacity(quotes.len());
@@ -4235,19 +4131,7 @@ pub fn calibrate_arbitrage_free_etl_surface<T: Real>(
 
         // Pure f64 Brent root search: zero AD tracing through iterations!
         let primal_target = |rho_f64: f64| -> f64 {
-            let (p_d, a_d, _) = base_tranche_pool_legs(
-                q.detachment,
-                rho_f64,
-                copula_kind,
-                &primal_issuers,
-                method,
-                &df_mids_f64,
-                &df_pays_f64,
-                payment_times,
-                &alphas,
-                settles_accrual,
-            )
-            .unwrap();
+            let (p_d, a_d, _) = cal.legs_f64(q.detachment, rho_f64);
             (p_d - prev_prot0) - upfront0 * width - spread0 * (a_d - prev_ann0)
         };
 
@@ -4268,53 +4152,21 @@ pub fn calibrate_arbitrage_free_etl_surface<T: Real>(
 
         // Exact primal f_xx via Dual2<1> and exact analytical f_x in T: Real.
         let rho_var = Dual2::<1>::variable(rho_star, 0);
-        let (pd2, ad2, _) = base_tranche_pool_legs(
-            q.detachment,
-            rho_var,
-            copula_kind,
-            &d2_issuers,
-            method,
-            &d2_mids,
-            &d2_pays,
-            payment_times,
-            &alphas,
-            settles_accrual,
-        )?;
+        let (pd2, ad2, _) = cal.legs_d2(&d2, q.detachment, rho_var)?;
         let res_d2 = (pd2 - Dual2::from_value(prev_prot0))
             - Dual2::from_value(upfront0 * width)
             - Dual2::from_value(spread0) * (ad2 - Dual2::from_value(prev_ann0));
         let f_xx = res_d2.d2[0][0];
 
-        let (dp_d, da_d) = base_tranche_pool_legs_drho(
-            q.detachment,
-            rho_star,
-            copula_kind,
-            index_issuers,
-            method,
-            &df_mids,
-            &df_pays,
-            payment_times,
-            &alphas,
-            settles_accrual,
-        )?;
+        let (dp_d, da_d) = cal.legs_drho(q.detachment, rho_star)?;
         let f_x = dp_d - q.running_spread * da_d;
 
         let rho_lifted = try_ift_lift_1d(
             rho_star,
             |rho_t| {
-                let (pd, ad, _) = base_tranche_pool_legs(
-                    q.detachment,
-                    rho_t,
-                    copula_kind,
-                    index_issuers,
-                    method,
-                    &df_mids,
-                    &df_pays,
-                    payment_times,
-                    &alphas,
-                    settles_accrual,
-                )
-                .expect("validated base_tranche_pool_legs");
+                let (pd, ad, _) = cal
+                    .legs_ad(q.detachment, rho_t)
+                    .expect("validated base_tranche_pool_legs");
                 (pd - prev_prot) - q.upfront * width - q.running_spread * (ad - prev_ann)
             },
             f_x,
@@ -4322,18 +4174,7 @@ pub fn calibrate_arbitrage_free_etl_surface<T: Real>(
         )
         .map_err(|e| BespokeCopulaError::SolverFailed(e.to_string()))?;
 
-        let (prot_lifted, ann_lifted, etl_mat_lifted) = base_tranche_pool_legs(
-            q.detachment,
-            rho_lifted,
-            copula_kind,
-            index_issuers,
-            method,
-            &df_mids,
-            &df_pays,
-            payment_times,
-            &alphas,
-            settles_accrual,
-        )?;
+        let (prot_lifted, ann_lifted, etl_mat_lifted) = cal.legs_ad(q.detachment, rho_lifted)?;
         prev_prot = prot_lifted;
         prev_ann = ann_lifted;
         detachments.push(q.detachment);
@@ -4399,7 +4240,7 @@ pub fn calibrate_arbitrage_free_etl_surface<T: Real>(
         max_loss_fraction,
         maturity,
         payment_times: payment_times.to_vec(),
-        accrual_fractions: alphas,
+        accrual_fractions: cal.alphas,
         settles_accrual,
         etl_spline,
     })

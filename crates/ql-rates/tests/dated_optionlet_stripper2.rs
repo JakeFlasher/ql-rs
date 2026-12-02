@@ -1,6 +1,9 @@
 //! Integration tests for `OptionletStripper2` 1D ATM cap/floor reconciliation.
 
-use ql_curves::{IndexFixings, RateIndex, YieldTermStructure};
+mod common;
+
+use common::Curve;
+use ql_curves::{IndexFixings, RateIndex};
 use ql_instruments::{IborCouponForecast, IndexMarket};
 use ql_rates::{
     AtmCapFloorBenchmark, CapTermVolSurface, OptionletModel, OptionletStripper2,
@@ -12,31 +15,9 @@ use ql_time::{
 };
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
-struct LinearZeroCurve {
-    ref_date: Date,
-    r0: f64,
-    slope: f64,
-}
-
-impl YieldTermStructure<f64> for LinearZeroCurve {
-    fn reference_date(&self) -> Date {
-        self.ref_date
-    }
-    fn discount_factor(&self, t: f64) -> f64 {
-        (-t * self.zero_rate(t)).exp()
-    }
-    fn zero_rate(&self, t: f64) -> f64 {
-        self.r0 + self.slope * t
-    }
-    fn instantaneous_forward(&self, t: f64) -> f64 {
-        self.r0 + 2. * self.slope * t
-    }
-}
-
 fn build_ibor_ladder_and_surface(
     as_of: Date,
-    curve: &LinearZeroCurve,
+    curve: &Curve,
     flat_vol: Option<f64>,
     payment_lag: u32,
     model: OptionletModel<f64>,
@@ -136,11 +117,7 @@ fn build_ibor_ladder_and_surface(
 #[test]
 fn flat_surface_and_flat_atm_curve_give_zero_spread_and_exact_repricing_with_lag() {
     let as_of = Date::from_ymd(2013, 10, 28).unwrap();
-    let curve = LinearZeroCurve {
-        ref_date: as_of,
-        r0: 0.04,
-        slope: 0.0,
-    };
+    let curve = Curve::flat(as_of, 0.04);
     let model = OptionletModel::ShiftedLognormal { shift: 0.0 };
     for lag in [0, 2] {
         let (index, base_surface) =
@@ -217,11 +194,7 @@ fn nonflat_ibor_atm_reconciliation_reprices_exact_atm_caps_on_flat_and_sloped_cu
             [0.0072, 0.0081, 0.0089, 0.0096],
         ),
     ] {
-        let curve = LinearZeroCurve {
-            ref_date: as_of,
-            r0: 0.025,
-            slope,
-        };
+        let curve = Curve::new(as_of, 0.025, 2.0 * slope);
         let (index, base_surface) = build_ibor_ladder_and_surface(as_of, &curve, None, 0, model);
         let fixings = IndexFixings::empty(&index);
         let market = IndexMarket {
@@ -313,11 +286,7 @@ fn overnight_sofr_zero_base_adjustment_front_stub_and_error_guards() {
     let as_of = Date::from_ymd(2025, 4, 16).unwrap();
     let cal = Arc::new(BitsetCalendar::us_sofr());
     let sofr = Arc::new(RateIndex::sofr());
-    let curve = LinearZeroCurve {
-        ref_date: as_of,
-        r0: 0.032,
-        slope: 0.001,
-    };
+    let curve = Curve::new(as_of, 0.032, 0.002);
     let fixings = IndexFixings::empty(&sofr);
     let market = IndexMarket {
         as_of,
@@ -424,11 +393,7 @@ fn overnight_sofr_zero_base_adjustment_front_stub_and_error_guards() {
 
     // Front-stub 9M IBOR cap + empty 6M IBOR cap rejection + BelowMinimumPrice guard.
     let d_ibor = Date::from_ymd(2013, 10, 28).unwrap();
-    let c_ibor = LinearZeroCurve {
-        ref_date: d_ibor,
-        r0: 0.04,
-        slope: 0.0,
-    };
+    let c_ibor = Curve::flat(d_ibor, 0.04);
     let model = OptionletModel::ShiftedLognormal { shift: 0.0 };
     let (eur6m, surf_ibor) = build_ibor_ladder_and_surface(d_ibor, &c_ibor, Some(0.18), 0, model);
     let h_eur = IndexFixings::empty(&eur6m);

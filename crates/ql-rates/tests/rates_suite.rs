@@ -4262,7 +4262,6 @@ mod ou_variance_tests {
                     .zip(high)
                     .map(|(lo, hi)| (hi - lo).abs() / lo.abs().max(hi.abs()).max(1.0))
                     .fold(0.0_f64, f64::max);
-                println!("relative C2 {center}, gamma={gamma}, reverse={reverse}: {jump:e}");
                 assert!(jump < 1e-14);
             }
         }

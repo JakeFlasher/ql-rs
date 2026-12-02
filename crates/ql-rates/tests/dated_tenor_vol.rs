@@ -1,5 +1,8 @@
 //! Integration tests for dated tenor-basis optionlet and swaption smile transport.
 
+mod common;
+
+use common::{Curve, d};
 use ql_ad::{Dual, Dual2, Real};
 use ql_curves::{IndexFixings, RateIndex, SwapPayment, SwapValuationDates, YieldTermStructure};
 use ql_instruments::{
@@ -20,50 +23,17 @@ use ql_time::{
 };
 use std::sync::Arc;
 
+const ACT360: DayCounter = DayCounter::Act360;
+const ACT365: DayCounter = DayCounter::Act365Fixed;
+
 fn today() -> Date {
-    Date::from_ymd(2024, 5, 15).unwrap()
+    d(2024, 5, 15)
 }
 
-#[derive(Clone, Copy)]
-struct ShapedCurve<T: Real = f64> {
-    a: T,
-    b: T,
-    dc: &'static DayCounter,
-}
-
-impl<T: Real> YieldTermStructure<T> for ShapedCurve<T> {
-    fn reference_date(&self) -> Date {
-        today()
-    }
-    fn discount_factor(&self, t: f64) -> T {
-        (-self.zero_rate(t) * t).exp()
-    }
-    fn zero_rate(&self, t: f64) -> T {
-        self.a + self.b * t
-    }
-    fn instantaneous_forward(&self, t: f64) -> T {
-        self.a + self.b * (2. * t)
-    }
-}
-
-fn scenario_curves(scen: i32) -> (ShapedCurve, ShapedCurve, ShapedCurve) {
-    static ACT360: DayCounter = DayCounter::Act360;
-    static ACT365: DayCounter = DayCounter::Act365Fixed;
-    let disc = ShapedCurve {
-        a: 0.028 + if scen == 2 { 0.006 } else { 0.0 },
-        b: 0.0004,
-        dc: &ACT360,
-    };
-    let proj_base = ShapedCurve {
-        a: 0.018 + if scen == 3 { 0.004 } else { 0.0 },
-        b: 0.00085,
-        dc: &ACT365,
-    };
-    let proj_targ = ShapedCurve {
-        a: 0.034 + if scen == 1 { 0.003 } else { 0.0 },
-        b: 0.00055,
-        dc: &ACT360,
-    };
+fn scenario_curves(scen: i32) -> (Curve, Curve, Curve) {
+    let disc = Curve::new(today(), 0.028 + if scen == 2 { 0.006 } else { 0.0 }, 0.0008);
+    let proj_base = Curve::new(today(), 0.018 + if scen == 3 { 0.004 } else { 0.0 }, 0.0017);
+    let proj_targ = Curve::new(today(), 0.034 + if scen == 1 { 0.003 } else { 0.0 }, 0.0011);
     (disc, proj_base, proj_targ)
 }
 
@@ -197,14 +167,14 @@ fn optionlet_1d_vs_7y_3m_to_12m_annual_normal_vol_vs_wrong_total_variance() {
         history: &hb,
         policy: Default::default(),
         forward: &proj_base,
-        curve_clock: proj_base.dc,
+        curve_clock: &ACT365,
     };
     let mt = IndexMarket {
         as_of: today(),
         history: &ht,
         policy: Default::default(),
         forward: &proj_targ,
-        curve_clock: proj_targ.dc,
+        curve_clock: &ACT360,
     };
 
     let transport =
@@ -296,7 +266,7 @@ fn optionlet_1d_vs_7y_3m_to_12m_annual_normal_vol_vs_wrong_total_variance() {
                 &mb,
                 &mt,
                 &disc,
-                disc.dc,
+                &ACT360,
                 SwapValuationDates::at(today()),
                 &corr,
                 |fix_d, k| {
@@ -357,14 +327,14 @@ fn optionlet_rejects_non_divisible_tenors_and_non_psd_correlations_and_handles_t
         history: &hb,
         policy: Default::default(),
         forward: &proj_base,
-        curve_clock: proj_base.dc,
+        curve_clock: &ACT365,
     };
     let mt12 = IndexMarket {
         as_of: today(),
         history: &ht_empty,
         policy: Default::default(),
         forward: &proj_targ,
-        curve_clock: proj_targ.dc,
+        curve_clock: &ACT360,
     };
     let tr12 =
         TenorOptionletTransport::new(i3.clone(), i12, today(), DayCounter::Act365Fixed).unwrap();
@@ -404,7 +374,7 @@ fn optionlet_rejects_non_divisible_tenors_and_non_psd_correlations_and_handles_t
         history: &ht6_none,
         policy: Default::default(),
         forward: &proj_targ,
-        curve_clock: proj_targ.dc,
+        curve_clock: &ACT360,
     };
     assert!(matches!(
         tr6.section(today(), &mb, &mt6_none, &corr),
@@ -443,7 +413,7 @@ fn optionlet_rejects_non_divisible_tenors_and_non_psd_correlations_and_handles_t
             &mb,
             &mt6_none,
             &disc,
-            disc.dc,
+            &ACT360,
             SwapValuationDates::at(today()),
             &corr,
             |_, _| unreachable!("same-day fixing must not query base smile"),
@@ -457,7 +427,7 @@ fn optionlet_rejects_non_divisible_tenors_and_non_psd_correlations_and_handles_t
         history: &ht6_known,
         policy: Default::default(),
         forward: &proj_targ,
-        curve_clock: proj_targ.dc,
+        curve_clock: &ACT360,
     };
     let pv_known = tr6
         .price_capfloor(
@@ -465,7 +435,7 @@ fn optionlet_rejects_non_divisible_tenors_and_non_psd_correlations_and_handles_t
             &mb,
             &mt6_known,
             &disc,
-            disc.dc,
+            &ACT360,
             SwapValuationDates::at(today()),
             &corr,
             |_, _| unreachable!("same-day fixing must not query base smile"),
@@ -479,7 +449,7 @@ fn optionlet_rejects_non_divisible_tenors_and_non_psd_correlations_and_handles_t
     for ymd in [(2030, 5, 13), (2030, 5, 16), (2030, 6, 28)] {
         let d = Date::from_ymd(ymd.0, ymd.1, ymd.2).unwrap();
         let sec = tr_isda.section(d, &mb, &mt6_none, &corr).unwrap();
-        let exact_fwd = i6.forecast_fixing(d, &proj_targ, proj_targ.dc).unwrap();
+        let exact_fwd = i6.forecast_fixing(d, &proj_targ, &ACT360).unwrap();
         assert_eq!(sec.fixing_date, d);
         assert!((sec.target_forward - exact_fwd).abs() < 1e-16);
     }
@@ -492,8 +462,6 @@ fn shifted_lognormal_conversion_and_dual2_ift_hessians_match_finite_differences(
     let it = make_ibor(6, 0, &cal); // zero-lag target vs 2-day base!
     let hb = IndexFixings::empty(&ib);
     let ht = IndexFixings::empty(&it);
-    static ACT360: DayCounter = DayCounter::Act360;
-    static ACT365: DayCounter = DayCounter::Act365Fixed;
 
     let fixing = cal
         .try_advance(
@@ -519,34 +487,22 @@ fn shifted_lognormal_conversion_and_dual2_ift_hessians_match_finite_differences(
     .unwrap();
 
     let eval_pv = |a_base: Dual2<2>, vol_bump: Dual2<2>| -> Dual2<2> {
-        let disc = ShapedCurve {
-            a: Dual2::from_value(0.028),
-            b: Dual2::from_value(0.0004),
-            dc: &ACT360,
-        };
-        let pb = ShapedCurve {
-            a: a_base,
-            b: Dual2::from_value(0.00085),
-            dc: &ACT365,
-        };
-        let pt = ShapedCurve {
-            a: Dual2::from_value(0.034),
-            b: Dual2::from_value(0.00055),
-            dc: &ACT360,
-        };
+        let disc = Curve::new(today(), Dual2::from_value(0.028), 0.0008);
+        let pb = Curve::new(today(), a_base, 0.0017);
+        let pt = Curve::new(today(), Dual2::from_value(0.034), 0.0011);
         let mb = IndexMarket {
             as_of: today(),
             history: &hb,
             policy: Default::default(),
             forward: &pb,
-            curve_clock: pb.dc,
+            curve_clock: &ACT365,
         };
         let mt = IndexMarket {
             as_of: today(),
             history: &ht,
             policy: Default::default(),
             forward: &pt,
-            curve_clock: pt.dc,
+            curve_clock: &ACT360,
         };
         let tr =
             TenorOptionletTransport::new(ib.clone(), it.clone(), today(), DayCounter::Act365Fixed)
@@ -569,7 +525,7 @@ fn shifted_lognormal_conversion_and_dual2_ift_hessians_match_finite_differences(
             &mb,
             &mt,
             &disc,
-            disc.dc,
+            &ACT360,
             SwapValuationDates::at(today()),
             &corr,
             |fix_d, k| {
@@ -1029,14 +985,14 @@ fn swaption_transport_handles_6m_and_18m_and_exact_vs_legacy_strike_composition(
         history: &hb,
         policy: Default::default(),
         forward: &pb0,
-        curve_clock: pb0.dc,
+        curve_clock: &ACT365,
     };
     let mt0 = IndexMarket {
         as_of: today(),
         history: &ht,
         policy: Default::default(),
         forward: &pt0,
-        curve_clock: pt0.dc,
+        curve_clock: &ACT360,
     };
 
     let transport = TenorSwaptionTransport::new(
@@ -1062,7 +1018,7 @@ fn swaption_transport_handles_6m_and_18m_and_exact_vs_legacy_strike_composition(
 
     // 6M subyear swaption works cleanly and maps S_f -> S_b under Exact mode!
     let sec_6m = transport
-        .section(ex_1m, Period::Months(6), &mb0, &mt0, &disc0, disc0.dc)
+        .section(ex_1m, Period::Months(6), &mb0, &mt0, &disc0, &ACT360)
         .unwrap();
     assert!((sec_6m.swap_length - 0.5).abs() < 1e-12);
     assert!(
@@ -1075,7 +1031,7 @@ fn swaption_transport_handles_6m_and_18m_and_exact_vs_legacy_strike_composition(
 
     // 18M swaption: uses true 18M maturity (offset 583 days, NOT C++'s truncated 400-day 12M swap!).
     let sec_18m = transport
-        .section(ex_1m, Period::Months(18), &mb0, &mt0, &disc0, disc0.dc)
+        .section(ex_1m, Period::Months(18), &mb0, &mt0, &disc0, &ACT360)
         .unwrap();
     assert_eq!(sec_18m.maturity_date, today().add_days(583));
     assert!((sec_18m.swap_rate_final - 0.03525030601521918).abs() < 1e-15);
@@ -1089,18 +1045,18 @@ fn swaption_transport_handles_6m_and_18m_and_exact_vs_legacy_strike_composition(
         history: &hb,
         policy: Default::default(),
         forward: &pb1,
-        curve_clock: pb1.dc,
+        curve_clock: &ACT365,
     };
     let mt1 = IndexMarket {
         as_of: today(),
         history: &ht,
         policy: Default::default(),
         forward: &pt1,
-        curve_clock: pt1.dc,
+        curve_clock: &ACT360,
     };
     let ex_7y = today().add_days(2556);
     let sec_7y5y = transport
-        .section(ex_7y, Period::Months(60), &mb1, &mt1, &disc1, disc1.dc)
+        .section(ex_7y, Period::Months(60), &mb1, &mt1, &disc1, &ACT360)
         .unwrap();
     assert!((sec_7y5y.annuity_scaling - 1.0).abs() > 0.01);
 
@@ -1177,7 +1133,7 @@ fn swaption_transport_handles_6m_and_18m_and_exact_vs_legacy_strike_composition(
             &mb1,
             &mt1,
             &disc1,
-            disc1.dc,
+            &ACT360,
             false,
             |q| {
                 let t = DayCounter::Act365Fixed.year_fraction(today(), q.exercise, None, None);
@@ -1198,7 +1154,7 @@ fn swaption_transport_handles_6m_and_18m_and_exact_vs_legacy_strike_composition(
             &mb1,
             &mt1,
             &disc1,
-            disc1.dc,
+            &ACT360,
             false,
             |q| {
                 let t = DayCounter::Act365Fixed.year_fraction(today(), q.exercise, None, None);
@@ -1410,7 +1366,7 @@ fn basis_cashflows_match_level_pv_and_reject_seasoned_amortizing_and_lagged_legs
         history: &hb,
         policy: Default::default(),
         forward: &pb,
-        curve_clock: pb.dc,
+        curve_clock: &ACT365,
     };
 
     // Valid future level-notional zero-lag leg matches exact floating leg PV (`1.964893863581298`)!
@@ -1418,7 +1374,7 @@ fn basis_cashflows_match_level_pv_and_reject_seasoned_amortizing_and_lagged_legs
         .price(
             &mb,
             &disc,
-            disc.dc,
+            &ACT360,
             SwapValuationDates::at(today()),
             0.,
             1.,
@@ -1432,8 +1388,8 @@ fn basis_cashflows_match_level_pv_and_reject_seasoned_amortizing_and_lagged_legs
         TenorBasisSpreadMode::Continuous,
         TenorBasisSpreadMode::SimpleAdditive,
     ] {
-        let cfs = TenorSwapCashFlows::from_swap(&swap_ok, pay0, &mb, &disc, disc.dc, mode).unwrap();
-        let eq_pv = cfs.ibor.equivalent_pv(&disc, disc.dc).unwrap();
+        let cfs = TenorSwapCashFlows::from_swap(&swap_ok, pay0, &mb, &disc, &ACT360, mode).unwrap();
+        let eq_pv = cfs.ibor.equivalent_pv(&disc, &ACT360).unwrap();
         assert!(
             (eq_pv - leg_pv).abs() < 1e-13,
             "mode={mode:?}: {eq_pv} vs {leg_pv}"
@@ -1447,7 +1403,7 @@ fn basis_cashflows_match_level_pv_and_reject_seasoned_amortizing_and_lagged_legs
         pay0,
         &mb,
         &disc,
-        disc.dc,
+        &ACT360,
         TenorBasisSpreadMode::Continuous,
     );
     assert!(matches!(amort_err, Err(TenorVolError::AmortizingNotional)));
@@ -1481,7 +1437,7 @@ fn basis_cashflows_match_level_pv_and_reject_seasoned_amortizing_and_lagged_legs
             pay0,
             &mb,
             &disc,
-            disc.dc,
+            &ACT360,
             TenorBasisSpreadMode::Continuous,
         ),
         Err(TenorVolError::UnsupportedPaymentLag)
@@ -1492,7 +1448,7 @@ fn basis_cashflows_match_level_pv_and_reject_seasoned_amortizing_and_lagged_legs
             pay10,
             &mb,
             &disc,
-            disc.dc,
+            &ACT360,
             TenorBasisSpreadMode::Continuous,
         ),
         Err(TenorVolError::UnsupportedPaymentLag)
@@ -1531,15 +1487,13 @@ fn basis_cashflows_match_level_pv_and_reject_seasoned_amortizing_and_lagged_legs
             pay0,
             &mb,
             &disc,
-            disc.dc,
+            &ACT360,
             TenorBasisSpreadMode::Continuous,
         ),
         Err(TenorVolError::SeasonedSwap)
     ));
 
     // 4. Dual AD check on `TenorSwaptionTransport::section` wrt base & target curve rates.
-    static ACT360: DayCounter = DayCounter::Act360;
-    static ACT365: DayCounter = DayCounter::Act365Fixed;
     let ib3 = make_ibor(3, 2, &cal);
     let it6 = make_ibor(6, 2, &cal);
     let hb3 = IndexFixings::empty(&ib3);
@@ -1556,37 +1510,25 @@ fn basis_cashflows_match_level_pv_and_reject_seasoned_amortizing_and_lagged_legs
     )
     .unwrap();
     let eval_vol = |a_t: Dual<2>| -> Dual<2> {
-        let d_c = ShapedCurve {
-            a: Dual::from_value(0.028),
-            b: Dual::from_value(0.0004),
-            dc: &ACT360,
-        };
-        let b_c = ShapedCurve {
-            a: Dual::from_value(0.018),
-            b: Dual::from_value(0.00085),
-            dc: &ACT365,
-        };
-        let t_c = ShapedCurve {
-            a: a_t,
-            b: Dual::from_value(0.00055),
-            dc: &ACT360,
-        };
+        let d_c = Curve::new(today(), Dual::from_value(0.028), 0.0008);
+        let b_c = Curve::new(today(), Dual::from_value(0.018), 0.0017);
+        let t_c = Curve::new(today(), a_t, 0.0011);
         let mb_ad = IndexMarket {
             as_of: today(),
             history: &hb3,
             policy: Default::default(),
             forward: &b_c,
-            curve_clock: b_c.dc,
+            curve_clock: &ACT365,
         };
         let mt_ad = IndexMarket {
             as_of: today(),
             history: &ht6,
             policy: Default::default(),
             forward: &t_c,
-            curve_clock: t_c.dc,
+            curve_clock: &ACT360,
         };
         let sec = tr_ad
-            .section(start_1y, Period::Months(30), &mb_ad, &mt_ad, &d_c, d_c.dc)
+            .section(start_1y, Period::Months(30), &mb_ad, &mt_ad, &d_c, &ACT360)
             .unwrap();
         sec.volatility(
             Dual::from_value(0.035),

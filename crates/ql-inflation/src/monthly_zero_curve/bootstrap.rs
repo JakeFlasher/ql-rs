@@ -192,23 +192,13 @@ impl MonthlyZciisCalibration {
         quotes: &[[f64; N]],
     ) -> Result<MonthlyZeroCurve<Dual<N>>, MonthlyZeroError> {
         let data = self.curve.rates();
-        let n = data.len() - 1;
-        if quotes.len() != n
-            || self.quote_sensitivity.shape() != (n, n)
-            || quotes.iter().flatten().any(|x| !x.is_finite())
-        {
-            return Err(MonthlyZeroError::InvalidLadder);
-        }
-        let mut rates = Vec::with_capacity(data.len());
-        for (i, &val) in data.iter().enumerate() {
-            let row = i.saturating_sub(1);
-            let d = std::array::from_fn(|k| {
-                (0..n).fold(0., |x, j| {
-                    self.quote_sensitivity[(row, j)].mul_add(quotes[j][k], x)
-                })
-            });
-            rates.push(Dual { val, d });
-        }
+        let pillar_rates = crate::project_quote_seeds(&data[1..], &self.quote_sensitivity, quotes)
+            .ok_or(MonthlyZeroError::InvalidLadder)?;
+        let base_rate = Dual {
+            val: data[0],
+            d: pillar_rates[0].d,
+        };
+        let rates = std::iter::once(base_rate).chain(pillar_rates).collect();
         MonthlyZeroCurve::new_with_seasonality(
             self.curve.terms().clone(),
             self.curve.dates().to_vec(),
@@ -317,27 +307,6 @@ impl MonthlyZciisCalibration {
     }
 }
 
-struct PrimalDiscount<'a, T: Real, D: YieldTermStructure<T> + ?Sized>(
-    &'a D,
-    std::marker::PhantomData<T>,
-);
-impl<T: Real, D: YieldTermStructure<T> + ?Sized> YieldTermStructure<f64>
-    for PrimalDiscount<'_, T, D>
-{
-    fn reference_date(&self) -> Date {
-        self.0.reference_date()
-    }
-    fn discount_factor(&self, t: f64) -> f64 {
-        self.0.discount_factor(t).val()
-    }
-    fn zero_rate(&self, t: f64) -> f64 {
-        self.0.zero_rate(t).val()
-    }
-    fn instantaneous_forward(&self, t: f64) -> f64 {
-        self.0.instantaneous_forward(t).val()
-    }
-}
-
 /// Bootstrap a `MonthlyZeroCurve<T>` (`f64`, `Dual<N>`, `Dual2<N>`, `TapeVar`) with optional
 /// `DatedMultiplicativeSeasonality`, solving primal knots to machine precision and lifting
 /// exact first- and second-order multivariate IFT sensitivities wrt market quotes and discounts.
@@ -352,8 +321,7 @@ pub fn bootstrap_monthly_zero_curve<T: Real, D: YieldTermStructure<T> + ?Sized>(
     helpers: &[DatedZciisAdHelper<T>],
     seasonality: Option<DatedMultiplicativeSeasonality>,
 ) -> Result<MonthlyZeroCurve<T>, MonthlyZeroError> {
-    let n = helpers.len();
-    if n == 0 {
+    if helpers.is_empty() {
         return Err(MonthlyZeroError::InvalidLadder);
     }
     let scalar_helpers: Vec<DatedZciisRateHelper> = helpers
@@ -365,7 +333,7 @@ pub fn bootstrap_monthly_zero_curve<T: Real, D: YieldTermStructure<T> + ?Sized>(
             latest: h.latest,
         })
         .collect();
-    let primal_disc = PrimalDiscount(discount, std::marker::PhantomData);
+    let primal_disc = crate::PrimalYieldCurve::new(discount);
     let scalar_market = MonthlyZciisMarket {
         as_of,
         history,
@@ -379,53 +347,24 @@ pub fn bootstrap_monthly_zero_curve<T: Real, D: YieldTermStructure<T> + ?Sized>(
         &scalar_helpers,
         seasonality,
     )?;
-    let mut solved: Vec<T> = cal.curve.rates()[1..]
-        .iter()
-        .map(|&v| T::from_f64(v))
-        .collect();
-    let build = |s: &[T]| {
-        MonthlyZeroCurve::new_with_seasonality(
-            cal.curve.terms().clone(),
-            cal.curve.dates().to_vec(),
-            std::iter::once(s[0]).chain(s.iter().copied()).collect(),
-            cal.curve.dated_seasonality().cloned(),
-        )
-    };
-    let passes = if T::needs_second_order() { 2 } else { 1 };
-    for _ in 0..passes {
-        let c = build(&solved)?;
-        let mut centered = Vec::with_capacity(n);
-        let mut active = T::needs_second_order();
-        for h in helpers {
-            let imp = h.implied_quote(&c, as_of, history, discount, discount_clock, dates)?;
-            let diff = imp - h.quote;
-            if !diff.all_lanes_finite() {
-                return Err(MonthlyZeroError::InvalidValue);
-            }
-            let delta = diff - T::from_f64(diff.val());
-            active |= delta.has_nonzero_derivative_lanes();
-            centered.push(delta);
-        }
-        if !active {
-            return Ok(c);
-        }
-        for row in 0..n {
-            let mut step = T::zero();
-            for col in 0..n {
-                step = centered[col].mul_add(T::from_f64(cal.quote_sensitivity[(row, col)]), step);
-            }
-            solved[row] -= step;
-        }
-    }
-    let out = build(&solved)?;
-    for h in helpers {
-        let diff =
-            h.implied_quote(&out, as_of, history, discount, discount_clock, dates)? - h.quote;
-        if !diff.all_lanes_finite() || diff.val().abs() > 3e-14 {
-            return Err(MonthlyZeroError::InvalidValue);
-        }
-    }
-    Ok(out)
+    crate::lift_multivariate_ift_knots(
+        &cal.curve.rates()[1..],
+        &cal.quote_sensitivity,
+        || MonthlyZeroError::InvalidValue,
+        |s| {
+            MonthlyZeroCurve::new_with_seasonality(
+                cal.curve.terms().clone(),
+                cal.curve.dates().to_vec(),
+                std::iter::once(s[0]).chain(s.iter().copied()).collect(),
+                cal.curve.dated_seasonality().cloned(),
+            )
+        },
+        |c, i| {
+            let h = &helpers[i];
+            let imp = h.implied_quote(c, as_of, history, discount, discount_clock, dates)?;
+            Ok((imp - h.quote, 3e-14))
+        },
+    )
 }
 
 fn residuals(

@@ -147,7 +147,7 @@ fn project(x: f64, lo: f64, hi: f64) -> f64 {
     x.max(lo).min(hi)
 }
 
-fn projected_gradient(x: &[f64], g: &[f64], lo: &[f64], hi: &[f64]) -> (Vec<f64>, f64) {
+pub(crate) fn projected_grad_inf(x: &[f64], g: &[f64], lo: &[f64], hi: &[f64]) -> (Vec<f64>, f64) {
     let mut pg = Vec::with_capacity(x.len());
     let mut norm: f64 = 0.0;
     for i in 0..x.len() {
@@ -160,7 +160,8 @@ fn projected_gradient(x: &[f64], g: &[f64], lo: &[f64], hi: &[f64]) -> (Vec<f64>
     (pg, norm)
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
+#[inline]
+pub(crate) fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
@@ -171,18 +172,18 @@ fn two_loop_direction(g: &[f64], pairs: &[(Vec<f64>, Vec<f64>, f64)]) -> Vec<f64
     let mut q = g.to_vec();
     let mut alpha = vec![0.0; pairs.len()];
     for (j, (s, y, rho)) in pairs.iter().enumerate().rev() {
-        alpha[j] = *rho * dot(s, &q);
+        alpha[j] = *rho * dot_slice(s, &q);
         for i in 0..q.len() {
             q[i] -= alpha[j] * y[i];
         }
     }
     let (last_s, last_y, _) = pairs.last().expect("non-empty pair history");
-    let sy = dot(last_s, last_y);
-    let yy = dot(last_y, last_y);
+    let sy = dot_slice(last_s, last_y);
+    let yy = dot_slice(last_y, last_y);
     let gamma = if yy > 0.0 { sy / yy } else { 1.0 };
     let mut r: Vec<f64> = q.into_iter().map(|v| gamma * v).collect();
     for (j, (s, y, rho)) in pairs.iter().enumerate() {
-        let beta = *rho * dot(y, &r);
+        let beta = *rho * dot_slice(y, &r);
         for i in 0..r.len() {
             r[i] += s[i] * (alpha[j] - beta);
         }
@@ -198,7 +199,7 @@ fn feasible_direction(x: &[f64], d: &mut [f64], lo: &[f64], hi: &[f64]) {
     }
 }
 
-fn max_feasible_step(x: &[f64], d: &[f64], lo: &[f64], hi: &[f64]) -> f64 {
+pub(crate) fn max_feasible_step(x: &[f64], d: &[f64], lo: &[f64], hi: &[f64]) -> f64 {
     let mut max_step = f64::INFINITY;
     for i in 0..d.len() {
         if d[i] < 0.0 && lo[i].is_finite() {
@@ -208,6 +209,76 @@ fn max_feasible_step(x: &[f64], d: &[f64], lo: &[f64], hi: &[f64]) -> f64 {
         }
     }
     max_step.max(0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn box_wolfe_line_search<E, F>(
+    x: &[f64],
+    f0: f64,
+    direction: &[f64],
+    gd0: f64,
+    lo: &[f64],
+    hi: &[f64],
+    c1: f64,
+    c2: f64,
+    max_ls: usize,
+    require_strict_decrease: bool,
+    line_search_failed: E,
+    eval_fg: &mut F,
+) -> Result<(Vec<f64>, f64, Vec<f64>), E>
+where
+    F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), E>,
+{
+    let cap = max_feasible_step(x, direction, lo, hi);
+    let mut step = 1.0_f64.min(cap);
+    let mut lower = 0.0_f64;
+    let mut upper: Option<f64> = None;
+    let mut best: Option<(Vec<f64>, f64, Vec<f64>)> = None;
+    for _ in 0..max_ls {
+        if step <= 0.0 || !step.is_finite() {
+            break;
+        }
+        let candidate: Vec<f64> = x
+            .iter()
+            .zip(direction)
+            .enumerate()
+            .map(|(i, (&xi, &di))| di.mul_add(step, xi).clamp(lo[i], hi[i]))
+            .collect();
+        if candidate == x {
+            // A larger step may cross the next representable coordinate.
+            lower = step;
+        } else if candidate.iter().any(|v| !v.is_finite()) {
+            upper = Some(step);
+        } else {
+            let (f, g) = eval_fg(&candidate)?;
+            let slope = dot_slice(&g, direction);
+            if f <= f0 + c1 * step * gd0 {
+                let curvature = slope.abs() <= c2 * gd0.abs();
+                let at_bound = step == cap;
+                if !require_strict_decrease || curvature || at_bound || f < f0 {
+                    if best.as_ref().is_none_or(|(_, best_f, _)| f <= *best_f) {
+                        best = Some((candidate, f, g));
+                    }
+                    if curvature || at_bound {
+                        break;
+                    }
+                }
+                if slope < 0.0 {
+                    lower = step;
+                } else {
+                    upper = Some(step);
+                }
+            } else {
+                upper = Some(step);
+            }
+        }
+        let next = upper.map_or_else(|| (2.0 * step).min(cap), |hi| lower + 0.5 * (hi - lower));
+        if next == step || next <= lower || upper.is_some_and(|hi| next >= hi) {
+            break;
+        }
+        step = next;
+    }
+    best.ok_or(line_search_failed)
 }
 
 fn evaluate<F>(f: &mut F, x: &[f64]) -> Result<(f64, Vec<f64>), ProjectedLbfgsError>
@@ -289,7 +360,7 @@ where
         .collect();
     let (mut value, mut gradient) = evaluate(&mut objective, &x)?;
     let mut pairs: Vec<(Vec<f64>, Vec<f64>, f64)> = Vec::new();
-    let (mut pg, mut pg_norm) = projected_gradient(&x, &gradient, &config.lower, &config.upper);
+    let (mut pg, mut pg_norm) = projected_grad_inf(&x, &gradient, &config.lower, &config.upper);
     let mut iterations = 0;
     while iterations < config.max_iterations && pg_norm > config.projected_gradient_tol {
         let mut direction = match method {
@@ -318,64 +389,28 @@ where
             }
         };
         feasible_direction(&x, &mut direction, &config.lower, &config.upper);
-        let mut gd0 = dot(&gradient, &direction);
+        let mut gd0 = dot_slice(&gradient, &direction);
         if !gd0.is_finite() || gd0 >= 0.0 {
             direction.clone_from(&pg);
-            gd0 = dot(&gradient, &direction);
+            gd0 = dot_slice(&gradient, &direction);
         }
         if !gd0.is_finite() || gd0 >= 0.0 {
             return Err(ProjectedLbfgsError::LineSearchFailed);
         }
-        let cap = max_feasible_step(&x, &direction, &config.lower, &config.upper);
-        let mut step = 1.0_f64.min(cap);
-        let mut lower = 0.0;
-        let mut upper = None;
-        let mut best = None;
-        for _ in 0..config.max_line_search {
-            if step <= 0.0 || !step.is_finite() {
-                break;
-            }
-            let candidate: Vec<f64> = x
-                .iter()
-                .zip(&direction)
-                .enumerate()
-                .map(|(i, (&xi, &di))| di.mul_add(step, xi).clamp(config.lower[i], config.upper[i]))
-                .collect();
-            if candidate == x {
-                // A larger step may cross the next representable coordinate.
-                lower = step;
-            } else if candidate.iter().any(|v| !v.is_finite()) {
-                upper = Some(step);
-            } else {
-                let (f, g) = evaluate(&mut objective, &candidate)?;
-                let slope = dot(&g, &direction);
-                if f <= value + config.armijo_c1 * step * gd0 {
-                    let curvature = slope.abs() <= config.wolfe_c2 * gd0.abs();
-                    let at_bound = step == cap;
-                    if curvature || at_bound || f < value {
-                        if best.as_ref().is_none_or(|(_, best_f, _)| f <= *best_f) {
-                            best = Some((candidate, f, g));
-                        }
-                        if curvature || at_bound {
-                            break;
-                        }
-                    }
-                    if slope < 0.0 {
-                        lower = step;
-                    } else {
-                        upper = Some(step);
-                    }
-                } else {
-                    upper = Some(step);
-                }
-            }
-            let next = upper.map_or_else(|| (2.0 * step).min(cap), |hi| lower + 0.5 * (hi - lower));
-            if next == step || next <= lower || upper.is_some_and(|hi| next >= hi) {
-                break;
-            }
-            step = next;
-        }
-        let (new_x, new_value, new_gradient) = best.ok_or(ProjectedLbfgsError::LineSearchFailed)?;
+        let (new_x, new_value, new_gradient) = box_wolfe_line_search(
+            &x,
+            value,
+            &direction,
+            gd0,
+            &config.lower,
+            &config.upper,
+            config.armijo_c1,
+            config.wolfe_c2,
+            config.max_line_search,
+            true,
+            ProjectedLbfgsError::LineSearchFailed,
+            &mut |candidate| evaluate(&mut objective, candidate),
+        )?;
         let s: Vec<_> = new_x.iter().zip(&x).map(|(a, b)| a - b).collect();
         let y: Vec<_> = new_gradient
             .iter()
@@ -390,13 +425,13 @@ where
         x = new_x;
         value = new_value;
         gradient = new_gradient;
-        (pg, pg_norm) = projected_gradient(&x, &gradient, &config.lower, &config.upper);
+        (pg, pg_norm) = projected_grad_inf(&x, &gradient, &config.lower, &config.upper);
         if stagnant || pg_norm <= config.projected_gradient_tol {
             break;
         }
-        let sy = dot(&s, &y);
-        let yy = dot(&y, &y);
-        let ss = dot(&s, &s);
+        let sy = dot_slice(&s, &y);
+        let yy = dot_slice(&y, &y);
+        let ss = dot_slice(&s, &s);
         if sy.is_finite()
             && sy.recip().is_finite()
             && yy > 0.0

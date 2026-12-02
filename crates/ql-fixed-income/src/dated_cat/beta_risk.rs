@@ -6,6 +6,7 @@ use super::{
     BaseCoupon, CatAsOf, CatCouponVesting, CatEntitlement, CatEvent, CatLossRule, CatMeasure,
     CatScenarioBook, DatedCatBond, DatedCatError as E, WeightedCatPath, finite,
 };
+use crate::cococat::PhiloxStream;
 use ql_ad::{Dual2, Real, try_ift_lift_1d};
 use ql_curves::{
     CashflowDiscount, Compounding, InterestRate, SwapValuationDates, YieldTermStructure,
@@ -316,7 +317,7 @@ impl BetaCatRisk {
         let mut future = Vec::with_capacity(n_paths);
 
         for path_idx in 0..n_paths {
-            let mut stream = RngStream::new(rng, path_idx as u64);
+            let mut stream = PhiloxStream::from_rng(rng, path_idx as u64, false);
             let mut events = Vec::new();
             let mut tau = stream.next_exponential(self.lambda);
             while tau <= yf {
@@ -359,7 +360,7 @@ impl BetaCatRisk {
         CatScenarioBook::new(as_of, cutoff, measure, known, future)
     }
 
-    fn sample_beta_loss(&self, stream: &mut RngStream) -> f64 {
+    fn sample_beta_loss(&self, stream: &mut PhiloxStream) -> f64 {
         let ln_x = stream.next_log_gamma(self.alpha);
         let ln_y = stream.next_log_gamma(self.beta);
         let diff = ln_y - ln_x;
@@ -369,81 +370,6 @@ impl BetaCatRisk {
             self.max_loss
         } else {
             self.max_loss / (1.0 + diff.exp())
-        }
-    }
-}
-
-struct RngStream {
-    rng: PhiloxRng,
-    path: u64,
-    step: u32,
-    uniform_buf: [f64; 4],
-    uniform_idx: usize,
-    normal_buf: [f64; 4],
-    normal_idx: usize,
-}
-
-impl RngStream {
-    fn new(rng: PhiloxRng, path: u64) -> Self {
-        Self {
-            rng,
-            path,
-            step: 0,
-            uniform_buf: [0.0; 4],
-            uniform_idx: 4,
-            normal_buf: [0.0; 4],
-            normal_idx: 4,
-        }
-    }
-
-    fn next_uniform(&mut self) -> f64 {
-        if self.uniform_idx >= 4 {
-            self.uniform_buf = self.rng.uniform4(self.path, self.step);
-            self.step = self.step.wrapping_add(1);
-            self.uniform_idx = 0;
-        }
-        let u = self.uniform_buf[self.uniform_idx];
-        self.uniform_idx += 1;
-        u
-    }
-
-    fn next_normal(&mut self) -> f64 {
-        if self.normal_idx >= 4 {
-            self.normal_buf = self.rng.normal4(self.path, self.step);
-            self.step = self.step.wrapping_add(1);
-            self.normal_idx = 0;
-        }
-        let z = self.normal_buf[self.normal_idx];
-        self.normal_idx += 1;
-        z
-    }
-
-    fn next_exponential(&mut self, lambda: f64) -> f64 {
-        -self.next_uniform().ln() / lambda
-    }
-
-    // Exact log-Gamma(shape, 1) draw using Marsaglia–Tsang for shape >= 1
-    // and the exact log(Gamma(shape + 1)) + ln(U) / shape identity for 0 < shape < 1.
-    fn next_log_gamma(&mut self, shape: f64) -> f64 {
-        let (a, boost) = if shape < 1.0 {
-            (shape + 1.0, self.next_uniform().ln() / shape)
-        } else {
-            (shape, 0.0)
-        };
-        let d = a - 1.0 / 3.0;
-        let c = 1.0 / (9.0 * d).sqrt();
-        loop {
-            let z = self.next_normal();
-            let v_root = 1.0 + c * z;
-            if v_root <= 0.0 {
-                continue;
-            }
-            let v = v_root * v_root * v_root;
-            let u = self.next_uniform();
-            let z2 = z * z;
-            if u < 1.0 - 0.0331 * z2 * z2 || u.ln() < 0.5 * z2 + d * (1.0 - v + v.ln()) {
-                return (d * v).ln() + boost;
-            }
         }
     }
 }

@@ -1,13 +1,10 @@
 //! Advance-settled, simple-interest term forward rate agreements (ISDA settlement).
 //! No payment-in-arrears, AFMA, undiscounted settlement, or timing convexity adjustment.
 use crate::IndexMarket;
-use ql_ad::{Dual, Real};
-use ql_curves::{
-    DiscountCurve, RateIndex, RateIndexError, SingleCurveHelper, YieldTermStructure,
-    forecast_log_growth,
-};
+use ql_ad::Real;
+use ql_curves::{RateIndex, RateIndexError, YieldTermStructure, forecast_log_growth};
 use ql_time::{BusinessDayConvention, Date, DayCounter, Period, TimeError};
-use std::{any::Any, sync::Arc};
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,22 +366,8 @@ impl DatedFraRateHelper {
         checked(self.implied_quote(curve)? - self.quote)
     }
 }
-impl SingleCurveHelper for DatedFraRateHelper {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn pillar_time(&self, reference: Date) -> f64 {
-        self.clock
-            .year_fraction(reference, self.latest_relevant_date(), None, None)
-    }
-    fn quote_value(&self) -> f64 {
-        self.quote
-    }
-    fn residual_curve(&self, curve: &DiscountCurve<f64>) -> f64 {
-        self.residual(curve).unwrap_or(f64::NAN)
-    }
-    fn residual_curve_dual(&self, curve: &DiscountCurve<Dual<1>>) -> Dual<1> {
-        self.residual(curve)
-            .unwrap_or_else(|_| Dual::from_value(f64::NAN))
-    }
-}
+crate::dated_swap_helper::impl_single_curve_helper!(
+    DatedFraRateHelper,
+    clock: clock,
+    pillar: |s| s.latest_relevant_date()
+);

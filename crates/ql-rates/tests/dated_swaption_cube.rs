@@ -1,3 +1,6 @@
+mod common;
+
+use common::close;
 use ql_ad::{Dual, Real};
 use ql_curves::{FlatForwardCurve, IndexFixings, RateIndex, SwapPayment, YieldTermStructure};
 use ql_instruments::{DatedIborSwap, DatedIborSwapTerms, IndexMarket, SwapType};
@@ -241,9 +244,6 @@ fn run<T: Real>(
         )
         .unwrap();
     (exercise, smile.atm_forward, shift, v)
-}
-fn close(a: f64, b: f64, e: f64) {
-    assert!((a - b).abs() < e, "{a:.16} vs {b:.16}");
 }
 #[test]
 fn short_market_index_not_trade_forward_sets_smile_moneyness() {

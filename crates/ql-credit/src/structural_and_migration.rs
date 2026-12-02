@@ -434,21 +434,6 @@ pub struct LandoJltMarkovMigrationReport<T: Real = f64> {
     pub ig_to_hy_downgrade_price_loss: T,
 }
 
-fn evaluate_lando_jlt_markov_rating_migration_matmul4<T: Real>(
-    a: &[[T; 4]; 4],
-    b: &[[T; 4]; 4],
-) -> [[T; 4]; 4] {
-    std::array::from_fn(|i| {
-        std::array::from_fn(|j| {
-            let mut s = T::zero();
-            for k in 0..4 {
-                s += a[i][k] * b[k][j];
-            }
-            s
-        })
-    })
-}
-
 /// Panics on nonfinite inputs, negative rates/multiplier/horizon, or recovery
 /// outside [0, 1]. Risk-free rates may be negative. No probability/price floors.
 pub fn evaluate_lando_jlt_markov_rating_migration<T: Real>(
@@ -511,7 +496,7 @@ pub fn evaluate_lando_jlt_markov_rating_migration<T: Real>(
     }
     // The first Taylor term is B itself, avoiding a redundant I*B multiply.
     for m in 2..=12 {
-        let next = evaluate_lando_jlt_markov_rating_migration_matmul4(&term, &a);
+        let next = crate::matmul_fixed(&term, &a);
         for i in 0..4 {
             for j in 0..4 {
                 term[i][j] = next[i][j] / m as f64;
@@ -520,7 +505,7 @@ pub fn evaluate_lando_jlt_markov_rating_migration<T: Real>(
         }
     }
     for _ in 0..squarings {
-        p_q = evaluate_lando_jlt_markov_rating_migration_matmul4(&p_q, &p_q);
+        p_q = crate::matmul_fixed(&p_q, &p_q);
     }
 
     assert!(
@@ -570,7 +555,7 @@ pub fn evaluate_lando_jlt_markov_rating_migration<T: Real>(
                 row[i] = -lgd * power[i][3] / factorial;
             }
             if n != 25 {
-                power = evaluate_lando_jlt_markov_rating_migration_matmul4(&power, &a);
+                power = crate::matmul_fixed(&power, &a);
             }
         }
         let spread = |i: usize| {

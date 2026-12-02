@@ -1,9 +1,9 @@
+mod common;
+
+use common::d;
 use ql_rates::{CapTermVolSurface, OptionletSurfaceError, StrippedOptionletSurface};
 use ql_time::{BitsetCalendar, BusinessDayConvention::ModifiedFollowing, Date, DayCounter, Period};
 
-fn d(y: i32, m: u8, day: u8) -> Date {
-    Date::from_ymd(y, m, day).unwrap()
-}
 fn reference() -> Date {
     d(2024, 2, 28)
 }

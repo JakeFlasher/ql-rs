@@ -442,27 +442,6 @@ fn validate_basket_payoff(
 }
 
 #[inline]
-fn basket_aggregate_f64(kind: &BasketPayoffKind, spots: &[f64]) -> f64 {
-    match kind {
-        BasketPayoffKind::Weighted(w) => w.iter().zip(spots).map(|(wi, si)| wi * si).sum(),
-        BasketPayoffKind::EqualWeight => spots.iter().sum::<f64>() / (spots.len() as f64),
-        BasketPayoffKind::Spread => spots[0] - spots[1],
-        BasketPayoffKind::MinOf => spots.iter().copied().fold(f64::INFINITY, f64::min),
-        BasketPayoffKind::MaxOf => spots.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-    }
-}
-
-#[inline]
-fn basket_intrinsic_f64(kind: &BasketPayoffKind, spots: &[f64], strike: f64, is_call: bool) -> f64 {
-    let agg = basket_aggregate_f64(kind, spots);
-    if is_call {
-        (agg - strike).max(0.0)
-    } else {
-        (strike - agg).max(0.0)
-    }
-}
-
-#[inline]
 fn basket_aggregate_ad<T: Real>(kind: &BasketPayoffKind, spots: &[T]) -> T {
     match kind {
         BasketPayoffKind::Weighted(w) => {
@@ -982,7 +961,7 @@ pub fn calibrate_mc_american_basket_policy(
     let mut cashflows: Vec<f64> = (0..n_cal)
         .map(|p| {
             let s_term = &states[(p * n_steps + (n_steps - 1)) * d..(p * n_steps + n_steps) * d];
-            basket_intrinsic_f64(&spec.payoff_kind, s_term, spec.strike, spec.is_call)
+            basket_intrinsic_ad(&spec.payoff_kind, s_term, spec.strike, spec.is_call)
         })
         .collect();
 
@@ -994,7 +973,7 @@ pub fn calibrate_mc_american_basket_policy(
         itm_paths.clear();
         for p in 0..n_cal {
             let s_j = &states[(p * n_steps + (j - 1)) * d..(p * n_steps + j) * d];
-            let ex = basket_intrinsic_f64(&spec.payoff_kind, s_j, spec.strike, spec.is_call);
+            let ex = basket_intrinsic_ad(&spec.payoff_kind, s_j, spec.strike, spec.is_call);
             if ex > 0.0 {
                 itm_paths.push((p, ex));
             }
@@ -1027,9 +1006,72 @@ pub fn calibrate_mc_american_basket_policy(
     }
 
     let in_sample = cashflows.iter().sum::<f64>() * df_step / (n_cal as f64);
-    let immediate = basket_intrinsic_f64(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call);
+    let immediate = basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call);
     policy.in_sample_price = in_sample.max(immediate);
     Ok(policy)
+}
+
+struct AntitheticAccumulator {
+    antithetic: bool,
+    raw_sum: f64,
+    raw_count: usize,
+    obs_sum: f64,
+    obs_sq_sum: f64,
+    obs_count: usize,
+    pending_pair_first: Option<f64>,
+}
+
+impl AntitheticAccumulator {
+    fn new(antithetic: bool) -> Self {
+        Self {
+            antithetic,
+            raw_sum: 0.0,
+            raw_count: 0,
+            obs_sum: 0.0,
+            obs_sq_sum: 0.0,
+            obs_count: 0,
+            pending_pair_first: None,
+        }
+    }
+
+    #[inline]
+    fn record_obs(&mut self, obs: f64) {
+        self.obs_sum += obs;
+        self.obs_sq_sum += obs * obs;
+        self.obs_count += 1;
+    }
+
+    #[inline]
+    fn push(&mut self, value: f64) {
+        self.raw_sum += value;
+        self.raw_count += 1;
+        if self.antithetic {
+            if let Some(prev) = self.pending_pair_first.take() {
+                self.record_obs(0.5 * (prev + value));
+            } else {
+                self.pending_pair_first = Some(value);
+            }
+        } else {
+            self.record_obs(value);
+        }
+    }
+
+    fn finish(mut self) -> (f64, f64) {
+        if let Some(rem) = self.pending_pair_first.take() {
+            self.record_obs(rem);
+        }
+        let mean = self.raw_sum / (self.raw_count as f64);
+        let std_error = if self.obs_count > 1 {
+            let obs_mean = self.obs_sum / (self.obs_count as f64);
+            let sample_var = ((self.obs_sq_sum - (self.obs_count as f64) * obs_mean * obs_mean)
+                / ((self.obs_count - 1) as f64))
+                .max(0.0);
+            (sample_var / (self.obs_count as f64)).sqrt()
+        } else {
+            0.0
+        };
+        (mean, std_error)
+    }
 }
 
 /// Evaluate a frozen [`AmericanBasketPolicy`] on independent out-of-sample paths (`Stage 2`),
@@ -1073,15 +1115,11 @@ pub fn price_mc_american_basket_with_policy(
     let mut cur_s = vec![0.0; d];
     let mut basis_scratch = vec![0.0; policy.basis_len()];
 
-    let immediate = basket_intrinsic_f64(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call);
-    let mut raw_sum = 0.0;
-    let mut obs_sum = 0.0;
-    let mut obs_sq_sum = 0.0;
-    let mut obs_count = 0usize;
-    let mut pending_pair_first: Option<f64> = None;
+    let immediate = basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call);
+    let mut acc = AntitheticAccumulator::new(antithetic);
     let mut exercised_count = 0usize;
 
-    for p in 0..n_val {
+    for _ in 0..n_val {
         source.next_standard_normals(&mut z_buf)?;
         cur_s.copy_from_slice(&spec.spots);
         let mut path_pv = 0.0;
@@ -1096,7 +1134,7 @@ pub fn price_mc_american_basket_with_policy(
                 }
                 cur_s[i] *= (drifts[i] + vol_sqrt_dts[i] * dz).exp();
             }
-            let ex = basket_intrinsic_f64(&spec.payoff_kind, &cur_s, spec.strike, spec.is_call);
+            let ex = basket_intrinsic_ad(&spec.payoff_kind, &cur_s, spec.strike, spec.is_call);
             if j < n_steps && ex > 0.0 {
                 if let Some(cont) = policy.continuation_value(j, &cur_s, ex, &mut basis_scratch)
                     && ex > cont
@@ -1117,41 +1155,12 @@ pub fn price_mc_american_basket_with_policy(
             exercised = true;
         }
 
-        raw_sum += path_pv;
+        acc.push(path_pv);
         if exercised {
             exercised_count += 1;
         }
-        if antithetic {
-            if p % 2 == 0 {
-                pending_pair_first = Some(path_pv);
-            } else if let Some(prev) = pending_pair_first.take() {
-                let pair_avg = 0.5 * (prev + path_pv);
-                obs_sum += pair_avg;
-                obs_sq_sum += pair_avg * pair_avg;
-                obs_count += 1;
-            }
-        } else {
-            obs_sum += path_pv;
-            obs_sq_sum += path_pv * path_pv;
-            obs_count += 1;
-        }
     }
-    if let Some(rem) = pending_pair_first.take() {
-        obs_sum += rem;
-        obs_sq_sum += rem * rem;
-        obs_count += 1;
-    }
-
-    let mean = raw_sum / (n_val as f64);
-    let std_error = if obs_count > 1 {
-        let obs_mean = obs_sum / (obs_count as f64);
-        let sample_var = ((obs_sq_sum - (obs_count as f64) * obs_mean * obs_mean)
-            / ((obs_count - 1) as f64))
-            .max(0.0);
-        (sample_var / (obs_count as f64)).sqrt()
-    } else {
-        0.0
-    };
+    let (mean, std_error) = acc.finish();
 
     let (deltas, vegas, rho) = if spec.compute_greeks {
         compute_dual_greeks_chunked(spec, policy)?
@@ -1652,13 +1661,9 @@ pub fn price_mc_pagoda_option(
     }
 
     let mut z_buf = vec![0.0; m * d];
-    let mut raw_sum = 0.0;
-    let mut obs_sum = 0.0;
-    let mut obs_sq_sum = 0.0;
-    let mut obs_count = 0usize;
-    let mut pending_pair_first: Option<f64> = None;
+    let mut acc = AntitheticAccumulator::new(antithetic);
 
-    for p in 0..spec.n_paths {
+    for _ in 0..spec.n_paths {
         source.next_standard_normals(&mut z_buf)?;
         let mut perf = 0.0;
         for step in 0..m {
@@ -1683,39 +1688,9 @@ pub fn price_mc_pagoda_option(
                 discount * roof * perf.min(1.0).max(floor)
             }
         };
-
-        raw_sum += path_pv;
-        if antithetic {
-            if p % 2 == 0 {
-                pending_pair_first = Some(path_pv);
-            } else if let Some(prev) = pending_pair_first.take() {
-                let pair_avg = 0.5 * (prev + path_pv);
-                obs_sum += pair_avg;
-                obs_sq_sum += pair_avg * pair_avg;
-                obs_count += 1;
-            }
-        } else {
-            obs_sum += path_pv;
-            obs_sq_sum += path_pv * path_pv;
-            obs_count += 1;
-        }
+        acc.push(path_pv);
     }
-    if let Some(rem) = pending_pair_first.take() {
-        obs_sum += rem;
-        obs_sq_sum += rem * rem;
-        obs_count += 1;
-    }
-
-    let price = raw_sum / (spec.n_paths as f64);
-    let std_error = if obs_count > 1 {
-        let obs_mean = obs_sum / (obs_count as f64);
-        let sample_var = ((obs_sq_sum - (obs_count as f64) * obs_mean * obs_mean)
-            / ((obs_count - 1) as f64))
-            .max(0.0);
-        (sample_var / (obs_count as f64)).sqrt()
-    } else {
-        0.0
-    };
+    let (price, std_error) = acc.finish();
 
     Ok(PagodaOptionResult { price, std_error })
 }

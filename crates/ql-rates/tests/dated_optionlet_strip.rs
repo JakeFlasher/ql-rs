@@ -1,12 +1,9 @@
-use ql_rates::{DatedStripPeriod, OptionletModel, OptionletStripError, strip_dated_optionlets};
-use ql_time::Date;
+mod common;
 
-fn close(x: f64, y: f64, eps: f64) {
-    assert!((x - y).abs() <= eps, "{x} vs {y}");
-}
+use common::{d, near as close};
+use ql_rates::{DatedStripPeriod, OptionletModel, OptionletStripError, strip_dated_optionlets};
 
 fn euribor() -> [DatedStripPeriod; 3] {
-    let d = |y, m, day| Date::from_ymd(y, m, day).unwrap();
     [
         (
             d(2024, 8, 15),

@@ -1,3 +1,5 @@
+mod common;
+use common::{d, near};
 use ql_ad::{Dual, Real};
 use ql_curves::{FlatForwardCurve, SwapValuationDates};
 use ql_inflation::{
@@ -5,13 +7,7 @@ use ql_inflation::{
     DatedCpiError, DatedZciis, DatedZciisError as E, DatedZciisTerms, DatedZciisValue,
     MonthlyCpiHistory, MonthlyCpiIndex, ZciisSide, cpi_month_offset,
 };
-use ql_time::{Date, DayCounter as Dc};
-fn d(y: i32, m: u8, n: u8) -> Date {
-    Date::from_ymd(y, m, n).unwrap()
-}
-fn near(a: f64, b: f64, t: f64) {
-    assert!((a - b).abs() <= t, "{a} vs {b}");
-}
+use ql_time::DayCounter as Dc;
 fn terms(forward: bool, side: ZciisSide, style: CpiInterpolation, early: bool) -> DatedZciisTerms {
     let (start, maturity, fixed_payment, first_pay) = if forward {
         (

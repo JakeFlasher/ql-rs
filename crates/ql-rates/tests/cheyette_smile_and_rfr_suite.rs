@@ -16,6 +16,81 @@ fn sample_ois_curve<T: Real>(shift: T) -> DiscountCurve<T> {
     DiscountCurve::new(ref_date, pillars, dfs)
 }
 
+#[derive(Clone, Copy)]
+enum FdTol {
+    Abs(f64),
+    RelOne(f64),
+    RelVal(f64),
+}
+
+impl FdTol {
+    fn passes(self, err: f64, fd: f64, val: f64) -> bool {
+        match self {
+            Self::Abs(t) => err < t,
+            Self::RelOne(t) => err <= t * fd.abs().max(1.0),
+            Self::RelVal(t) => err <= t * fd.abs().max(val.abs()),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_dual2_vs_fd4<const N: usize, const M: usize>(
+    label: &str,
+    base: [f64; N],
+    h1: [f64; N],
+    h2: [f64; N],
+    d1_tol: [FdTol; M],
+    d2_tol: [FdTol; M],
+    eval_d2: impl FnOnce([Dual2<N>; N]) -> [Dual2<N>; M],
+    mut eval_f64: impl FnMut([f64; N]) -> [f64; M],
+    mut eval_dual: impl FnMut([Dual<N>; N]) -> [Dual<N>; M],
+) -> [Dual2<N>; M] {
+    let d2_vars: [Dual2<N>; N] = std::array::from_fn(|i| Dual2::variable(base[i], i));
+    let jets = eval_d2(d2_vars);
+    let bump = |axis: usize, step: f64| {
+        let mut q = base;
+        q[axis] += step;
+        q
+    };
+    let mut eval_grad = |p: [f64; N]| -> [[f64; N]; M] {
+        let dv: [Dual<N>; N] = std::array::from_fn(|i| Dual::variable(p[i], i));
+        eval_dual(dv).map(|x| x.d)
+    };
+    for axis in 0..N {
+        let p2 = eval_f64(bump(axis, 2.0 * h1[axis]));
+        let p1 = eval_f64(bump(axis, h1[axis]));
+        let m1 = eval_f64(bump(axis, -h1[axis]));
+        let m2 = eval_f64(bump(axis, -2.0 * h1[axis]));
+        for k in 0..M {
+            let fd1 = (-p2[k] + 8.0 * p1[k] - 8.0 * m1[k] + m2[k]) / (12.0 * h1[axis]);
+            let err = (jets[k].d1[axis] - fd1).abs();
+            assert!(
+                d1_tol[k].passes(err, fd1, jets[k].val),
+                "{label}[{k}] d1[{axis}] mismatch: ad={} fd={fd1}",
+                jets[k].d1[axis]
+            );
+        }
+
+        let g_p2 = eval_grad(bump(axis, 2.0 * h2[axis]));
+        let g_p1 = eval_grad(bump(axis, h2[axis]));
+        let g_m1 = eval_grad(bump(axis, -h2[axis]));
+        let g_m2 = eval_grad(bump(axis, -2.0 * h2[axis]));
+        for k in 0..M {
+            for row in 0..N {
+                let fd2 = (-g_p2[k][row] + 8.0 * g_p1[k][row] - 8.0 * g_m1[k][row] + g_m2[k][row])
+                    / (12.0 * h2[axis]);
+                let err = (jets[k].d2[row][axis] - fd2).abs();
+                assert!(
+                    d2_tol[k].passes(err, fd2, jets[k].val),
+                    "{label}[{k}] d2[{row}][{axis}] mismatch: ad={} fd={fd2}",
+                    jets[k].d2[row][axis]
+                );
+            }
+        }
+    }
+    jets
+}
+
 // ---------------------------------------------------------------------------
 // 1. 1F/2F Cheyette Exact 3rd-Order Local Volatility & Swaption Density Tests
 // ---------------------------------------------------------------------------
@@ -92,8 +167,7 @@ fn cheyette_1f_and_2f_exact_local_variance_invariants_and_dual2_ad() {
     assert!(explicit_cheyette_1f_local_variance_exact(mu, k, w, dw_dt, dw_dk, -10.0).is_err());
 
     // 4. Dual2 1st & 2nd order AD vs central FD on 2F local variance.
-    let base = [0.03, 0.28, 0.011, 0.014, -0.55, w, dw_dk];
-    let eval_f64 = |p: [f64; 7]| -> f64 {
+    fn eval_2f<T: Real>(p: [T; 7], t: f64, k: f64, dw_dt: f64, d2w_dk2: f64) -> [T; 1] {
         let m = Cheyette2FLocalVol {
             mu1: p[0],
             mu2: p[1],
@@ -101,82 +175,31 @@ fn cheyette_1f_and_2f_exact_local_variance_invariants_and_dual2_ad() {
             sigma2: p[3],
             rho: p[4],
         };
-        explicit_cheyette_2f_local_variance(&m, t, k, p[5], dw_dt, p[6], d2w_dk2)
-            .unwrap()
-            .total_local_variance
-    };
-    let d2_vars: [Dual2<7>; 7] = std::array::from_fn(|i| Dual2::variable(base[i], i));
-    let m_d2 = Cheyette2FLocalVol {
-        mu1: d2_vars[0],
-        mu2: d2_vars[1],
-        sigma1: d2_vars[2],
-        sigma2: d2_vars[3],
-        rho: d2_vars[4],
-    };
-    let jet = explicit_cheyette_2f_local_variance(
-        &m_d2,
-        t,
-        Dual2::from_value(k),
-        d2_vars[5],
-        Dual2::from_value(dw_dt),
-        d2_vars[6],
-        Dual2::from_value(d2w_dk2),
-    )
-    .unwrap()
-    .total_local_variance;
-
-    let eval_grad = |p: [f64; 7]| -> [f64; 7] {
-        let dv: [Dual<7>; 7] = std::array::from_fn(|i| Dual::variable(p[i], i));
-        let m = Cheyette2FLocalVol {
-            mu1: dv[0],
-            mu2: dv[1],
-            sigma1: dv[2],
-            sigma2: dv[3],
-            rho: dv[4],
-        };
-        explicit_cheyette_2f_local_variance(
+        [explicit_cheyette_2f_local_variance(
             &m,
             t,
-            Dual::from_value(k),
-            dv[5],
-            Dual::from_value(dw_dt),
-            dv[6],
-            Dual::from_value(d2w_dk2),
+            T::from_f64(k),
+            p[5],
+            T::from_f64(dw_dt),
+            p[6],
+            T::from_f64(d2w_dk2),
         )
         .unwrap()
-        .total_local_variance
-        .d
-    };
-    for i in 0..7 {
-        let eps = 1e-3 * base[i].abs().max(1e-3);
-        let bump = |step: f64| {
-            let mut q = base;
-            q[i] += step;
-            q
-        };
-        let fd1 = (-eval_f64(bump(2.0 * eps)) + 8.0 * eval_f64(bump(eps))
-            - 8.0 * eval_f64(bump(-eps))
-            + eval_f64(bump(-2.0 * eps)))
-            / (12.0 * eps);
-        assert!(
-            (jet.d1[i] - fd1).abs() <= 1e-9 * fd1.abs().max(1.0),
-            "grad mismatch i={i}: ad={} fd={fd1}",
-            jet.d1[i]
-        );
-
-        let g_p2 = eval_grad(bump(2.0 * eps));
-        let g_p1 = eval_grad(bump(eps));
-        let g_m1 = eval_grad(bump(-eps));
-        let g_m2 = eval_grad(bump(-2.0 * eps));
-        for j in 0..7 {
-            let fd2 = (-g_p2[j] + 8.0 * g_p1[j] - 8.0 * g_m1[j] + g_m2[j]) / (12.0 * eps);
-            assert!(
-                (jet.d2[j][i] - fd2).abs() <= 1e-9 * fd2.abs().max(1.0),
-                "hess mismatch ({j},{i}): ad={} fd={fd2}",
-                jet.d2[j][i]
-            );
-        }
+        .total_local_variance]
     }
+    let base = [0.03, 0.28, 0.011, 0.014, -0.55, w, dw_dk];
+    let h = base.map(|x| 1e-3 * x.abs().max(1e-3));
+    check_dual2_vs_fd4(
+        "cheyette_2f_local_var",
+        base,
+        h,
+        h,
+        [FdTol::RelOne(1e-9)],
+        [FdTol::RelOne(1e-9)],
+        |p| eval_2f(p, t, k, dw_dt, d2w_dk2),
+        |p| eval_2f(p, t, k, dw_dt, d2w_dk2),
+        |p| eval_2f(p, t, k, dw_dt, d2w_dk2),
+    );
 }
 
 #[test]
@@ -251,16 +274,14 @@ fn cheyette_short_rate_density_normalization_repricing_and_ift_ad() {
     }
 
     // 3. Dual2 AD through Brent + try_ift_lift_1d density calibration vs central FD.
-    let k_probe = 0.041_f64;
-    let base = [0.04, 0.0085, -0.35, 0.45, 0.0];
-    let eval_density = |p: [f64; 5]| -> (f64, f64) {
+    fn eval_density<T: Real>(p: [T; 5], expiry: f64, swap_times: &[f64], k_probe: f64) -> [T; 2] {
         let c = sample_ois_curve(p[4]);
         let m = Cheyette2FLocalVol {
             mu1: p[0],
-            mu2: 0.25,
-            sigma1: 0.0085,
-            sigma2: 0.0075,
-            rho: -0.40,
+            mu2: T::from_f64(0.25),
+            sigma1: T::from_f64(0.0085),
+            sigma2: T::from_f64(0.0075),
+            rho: T::from_f64(-0.40),
         };
         let sm = CheyetteBachelierSabrSmile {
             alpha: p[1],
@@ -271,114 +292,29 @@ fn cheyette_short_rate_density_normalization_repricing_and_ift_ad() {
             &m,
             &c,
             expiry,
-            &swap_times,
+            swap_times,
             &sm,
-            &[k_probe],
+            &[T::from_f64(k_probe)],
             None,
         )
         .unwrap();
-        (res.nodes[0].state_x, res.nodes[0].short_rate_density)
-    };
-
-    let d2_vars: [Dual2<5>; 5] = std::array::from_fn(|i| Dual2::variable(base[i], i));
-    let c_d2 = sample_ois_curve(d2_vars[4]);
-    let m_d2 = Cheyette2FLocalVol {
-        mu1: d2_vars[0],
-        mu2: Dual2::from_value(0.25),
-        sigma1: Dual2::from_value(0.0085),
-        sigma2: Dual2::from_value(0.0075),
-        rho: Dual2::from_value(-0.40),
-    };
-    let sm_d2 = CheyetteBachelierSabrSmile {
-        alpha: d2_vars[1],
-        rho: d2_vars[2],
-        nu: d2_vars[3],
-    };
-    let cal_d2 = calibrate_cheyette_short_rate_density(
-        &m_d2,
-        &c_d2,
-        expiry,
-        &swap_times,
-        &sm_d2,
-        &[Dual2::from_value(k_probe)],
-        None,
-    )
-    .unwrap();
-    let x_jet = cal_d2.nodes[0].state_x;
-    let px_jet = cal_d2.nodes[0].short_rate_density;
-
-    let eval_density_grad = |p: [f64; 5]| -> ([f64; 5], [f64; 5]) {
-        let dv: [Dual<5>; 5] = std::array::from_fn(|i| Dual::variable(p[i], i));
-        let c = sample_ois_curve(dv[4]);
-        let m = Cheyette2FLocalVol {
-            mu1: dv[0],
-            mu2: Dual::from_value(0.25),
-            sigma1: Dual::from_value(0.0085),
-            sigma2: Dual::from_value(0.0075),
-            rho: Dual::from_value(-0.40),
-        };
-        let sm = CheyetteBachelierSabrSmile {
-            alpha: dv[1],
-            rho: dv[2],
-            nu: dv[3],
-        };
-        let res = calibrate_cheyette_short_rate_density(
-            &m,
-            &c,
-            expiry,
-            &swap_times,
-            &sm,
-            &[Dual::from_value(k_probe)],
-            None,
-        )
-        .unwrap();
-        (res.nodes[0].state_x.d, res.nodes[0].short_rate_density.d)
-    };
-
-    for i in 0..5 {
-        let h1 = if matches!(i, 1 | 4) { 1e-5 } else { 1e-4 };
-        let h2 = if matches!(i, 1 | 4) { 1.5e-5 } else { 3e-4 };
-        let bump = |step: f64| {
-            let mut q = base;
-            q[i] += step;
-            q
-        };
-        let (x_p2, px_p2) = eval_density(bump(2.0 * h1));
-        let (x_p1, px_p1) = eval_density(bump(h1));
-        let (x_m1, px_m1) = eval_density(bump(-h1));
-        let (x_m2, px_m2) = eval_density(bump(-2.0 * h1));
-        let fd_x = (-x_p2 + 8.0 * x_p1 - 8.0 * x_m1 + x_m2) / (12.0 * h1);
-        let fd_px = (-px_p2 + 8.0 * px_p1 - 8.0 * px_m1 + px_m2) / (12.0 * h1);
-        assert!(
-            (x_jet.d1[i] - fd_x).abs() < 1e-9,
-            "x_K d1[{i}] mismatch: ad={} fd={fd_x}",
-            x_jet.d1[i]
-        );
-        assert!(
-            (px_jet.d1[i] - fd_px).abs() <= 1e-9 * fd_px.abs().max(1.0),
-            "p_x d1[{i}] mismatch: ad={} fd={fd_px}",
-            px_jet.d1[i]
-        );
-
-        let (gx_p2, gpx_p2) = eval_density_grad(bump(2.0 * h2));
-        let (gx_p1, gpx_p1) = eval_density_grad(bump(h2));
-        let (gx_m1, gpx_m1) = eval_density_grad(bump(-h2));
-        let (gx_m2, gpx_m2) = eval_density_grad(bump(-2.0 * h2));
-        for j in 0..5 {
-            let fd2_x = (-gx_p2[j] + 8.0 * gx_p1[j] - 8.0 * gx_m1[j] + gx_m2[j]) / (12.0 * h2);
-            let fd2_px = (-gpx_p2[j] + 8.0 * gpx_p1[j] - 8.0 * gpx_m1[j] + gpx_m2[j]) / (12.0 * h2);
-            assert!(
-                (x_jet.d2[j][i] - fd2_x).abs() <= 1e-9 * fd2_x.abs().max(1.0),
-                "x_K d2[{j}][{i}] mismatch: ad={} fd={fd2_x}",
-                x_jet.d2[j][i]
-            );
-            assert!(
-                (px_jet.d2[j][i] - fd2_px).abs() <= 1e-9 * fd2_px.abs().max(px_jet.val.abs()),
-                "p_x d2[{j}][{i}] mismatch: ad={} fd={fd2_px}",
-                px_jet.d2[j][i]
-            );
-        }
+        [res.nodes[0].state_x, res.nodes[0].short_rate_density]
     }
+    let k_probe = 0.041_f64;
+    let base = [0.04, 0.0085, -0.35, 0.45, 0.0];
+    let h1 = std::array::from_fn(|i| if matches!(i, 1 | 4) { 1e-5 } else { 1e-4 });
+    let h2 = std::array::from_fn(|i| if matches!(i, 1 | 4) { 1.5e-5 } else { 3e-4 });
+    check_dual2_vs_fd4(
+        "cheyette_density",
+        base,
+        h1,
+        h2,
+        [FdTol::Abs(1e-9), FdTol::RelOne(1e-9)],
+        [FdTol::RelOne(1e-9), FdTol::RelVal(1e-9)],
+        |p| eval_density(p, expiry, &swap_times, k_probe),
+        |p| eval_density(p, expiry, &swap_times, k_probe),
+        |p| eval_density(p, expiry, &swap_times, k_probe),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -430,97 +366,37 @@ fn rhw_collapses_to_hw1f_and_matches_dual2_jamshidian_greeks() {
 
     // Dual2 1st & 2nd order Jamshidian ift_lift_1d Greeks vs central FD (< 1e-9).
     // Use notional = 1.0 for direct unit-notional derivative accuracy (< 1e-9 absolute & relative).
-    let base = [0.06, 0.025, 0.0085, 0.0110, 0.032, 0.035];
-    let eval_unit = |p: [f64; 6]| -> f64 {
+    fn eval_rhw<T: Real>(p: [T; 6], swap_times: &[f64]) -> [T; 1] {
         let c = FlatForwardCurve::new(Date::from_ymd(2025, 1, 2).unwrap(), p[4]);
         let m = RandomizedHullWhite::new(p[0], p[1], vec![(1.0, p[2]), (3.0, p[3])], 5);
         let sp = SwaptionSmileStripSpec {
-            notional: 1.0,
+            notional: T::from_f64(1.0),
             expiry: 2.0,
-            swap_times: swap_times.clone(),
+            swap_times: swap_times.to_vec(),
             strikes: vec![p[5]],
             is_payer: true,
         };
-        price_rhw_swaption_strip(&m, &c, &sp).unwrap()[0]
-    };
-
-    let vars: [Dual2<6>; 6] = std::array::from_fn(|i| Dual2::variable(base[i], i));
-    let c_d2 = FlatForwardCurve::new(Date::from_ymd(2025, 1, 2).unwrap(), vars[4]);
-    let m_d2 = RandomizedHullWhite::new(vars[0], vars[1], vec![(1.0, vars[2]), (3.0, vars[3])], 5);
-    let sp_d2 = SwaptionSmileStripSpec {
-        notional: Dual2::from_value(1.0),
-        expiry: 2.0,
-        swap_times: swap_times.clone(),
-        strikes: vec![vars[5]],
-        is_payer: true,
-    };
-    let jet = price_rhw_swaption_strip(&m_d2, &c_d2, &sp_d2).unwrap()[0];
-
-    let h = 5e-5;
-    for i in 0..6 {
-        let bump = |step: f64| {
-            let mut q = base;
-            q[i] += step;
-            q
-        };
-        let fd = (-eval_unit(bump(2.0 * h)) + 8.0 * eval_unit(bump(h)) - 8.0 * eval_unit(bump(-h))
-            + eval_unit(bump(-2.0 * h)))
-            / (12.0 * h);
-        assert!(
-            (jet.d1[i] - fd).abs() < 1e-10,
-            "rHW Dual2 d1[{i}] mismatch: ad={} fd={fd}",
-            jet.d1[i]
-        );
+        [price_rhw_swaption_strip(&m, &c, &sp).unwrap()[0]]
     }
-
-    // Verify cross-Hessians via 4th-order Dual<6> central FD (< 1e-10).
-    let eval_grad = |p: [f64; 6]| -> [f64; 6] {
-        let dv: [Dual<6>; 6] = std::array::from_fn(|i| Dual::variable(p[i], i));
-        let c = FlatForwardCurve::new(Date::from_ymd(2025, 1, 2).unwrap(), dv[4]);
-        let m = RandomizedHullWhite::new(dv[0], dv[1], vec![(1.0, dv[2]), (3.0, dv[3])], 5);
-        let sp = SwaptionSmileStripSpec {
-            notional: Dual::from_value(1.0),
-            expiry: 2.0,
-            swap_times: swap_times.clone(),
-            strikes: vec![dv[5]],
-            is_payer: true,
-        };
-        price_rhw_swaption_strip(&m, &c, &sp).unwrap()[0].d
-    };
-    for j in 0..6 {
-        let bump = |step: f64| {
-            let mut q = base;
-            q[j] += step;
-            q
-        };
-        let g_p2 = eval_grad(bump(2.0 * h));
-        let g_p1 = eval_grad(bump(h));
-        let g_m1 = eval_grad(bump(-h));
-        let g_m2 = eval_grad(bump(-2.0 * h));
-        for i in 0..6 {
-            let fd_hess = (-g_p2[i] + 8.0 * g_p1[i] - 8.0 * g_m1[i] + g_m2[i]) / (12.0 * h);
-            assert!(
-                (jet.d2[i][j] - fd_hess).abs() <= 1e-9 * fd_hess.abs().max(1.0),
-                "rHW Dual2 d2[{i}][{j}] mismatch: ad={} fd={fd_hess}",
-                jet.d2[i][j]
-            );
-        }
-    }
+    let base = [0.06, 0.025, 0.0085, 0.0110, 0.032, 0.035];
+    let h = [5e-5; 6];
+    let [jet] = check_dual2_vs_fd4(
+        "rHW Dual2",
+        base,
+        h,
+        h,
+        [FdTol::Abs(1e-10)],
+        [FdTol::RelOne(1e-9)],
+        |p| eval_rhw(p, &swap_times),
+        |p| eval_rhw(p, &swap_times),
+        |p| eval_rhw(p, &swap_times),
+    );
 
     // Also verify ArenaTape reverse-mode gradient matches Dual2.
     {
         let _guard = TapeScope::guard();
         let tv: [TapeVar; 6] = TapeScope::with_active(|t| base.map(|x| t.input(x)));
-        let c_tv = FlatForwardCurve::new(Date::from_ymd(2025, 1, 2).unwrap(), tv[4]);
-        let m_tv = RandomizedHullWhite::new(tv[0], tv[1], vec![(1.0, tv[2]), (3.0, tv[3])], 5);
-        let sp_tv = SwaptionSmileStripSpec {
-            notional: TapeVar::from_f64(1.0),
-            expiry: 2.0,
-            swap_times: swap_times.clone(),
-            strikes: vec![tv[5]],
-            is_payer: true,
-        };
-        let out = price_rhw_swaption_strip(&m_tv, &c_tv, &sp_tv).unwrap()[0];
+        let [out] = eval_rhw(tv, &swap_times);
         let adj = TapeScope::gradient_from(out);
         for i in 0..6 {
             assert!((adj.gradient(tv[i]) - jet.d1[i]).abs() < 1e-12);
@@ -1037,11 +913,10 @@ fn fontana_jcirpp_jensen_parity_in_accrual_intrinsic_and_dual2_greeks() {
     }
 
     // 4. Dual2 1st & 2nd order Greeks vs central FD (< 1e-9) on JCIR++ backward-looking caplet.
-    let base = [0.025, 0.006, 0.25, 0.065, 0.8, 0.008, 0.032, 0.0];
-    let eval_jcir = |p: [f64; 8]| -> f64 {
+    fn eval_jcir<T: Real>(p: [T; 8], s: f64, end_t: f64) -> [T; 1] {
         let c = sample_ois_curve(p[7]);
         let proc = CirPlusPlusJumpProcess::new(p[0], p[1], p[2], p[3], p[4], p[5]);
-        price_affine_rfr_caplet_strip(
+        [price_affine_rfr_caplet_strip(
             &proc,
             &c,
             AffineRfrOptionKind::BackwardLookingCaplet,
@@ -1051,77 +926,20 @@ fn fontana_jcirpp_jensen_parity_in_accrual_intrinsic_and_dual2_greeks() {
             &[p[6]],
             None,
         )
-        .unwrap()[0]
-    };
-    let d2_vars: [Dual2<8>; 8] = std::array::from_fn(|i| Dual2::variable(base[i], i));
-    let c_d2 = sample_ois_curve(d2_vars[7]);
-    let proc_d2 = CirPlusPlusJumpProcess::new(
-        d2_vars[0], d2_vars[1], d2_vars[2], d2_vars[3], d2_vars[4], d2_vars[5],
+        .unwrap()[0]]
+    }
+    let base = [0.025, 0.006, 0.25, 0.065, 0.8, 0.008, 0.032, 0.0];
+    let h1 = [5e-5; 8];
+    let h2 = base.map(|x| 1e-3 * x.abs().max(1e-2));
+    check_dual2_vs_fd4(
+        "JCIR++ Dual2",
+        base,
+        h1,
+        h2,
+        [FdTol::Abs(1e-10)],
+        [FdTol::RelOne(1e-9)],
+        |p| eval_jcir(p, s, end_t),
+        |p| eval_jcir(p, s, end_t),
+        |p| eval_jcir(p, s, end_t),
     );
-    let jet = price_affine_rfr_caplet_strip(
-        &proc_d2,
-        &c_d2,
-        AffineRfrOptionKind::BackwardLookingCaplet,
-        0.0,
-        s,
-        end_t,
-        &[d2_vars[6]],
-        None,
-    )
-    .unwrap()[0];
-
-    let h = 5e-5;
-    for i in 0..8 {
-        let bump = |step: f64| {
-            let mut q = base;
-            q[i] += step;
-            q
-        };
-        let fd = (-eval_jcir(bump(2.0 * h)) + 8.0 * eval_jcir(bump(h)) - 8.0 * eval_jcir(bump(-h))
-            + eval_jcir(bump(-2.0 * h)))
-            / (12.0 * h);
-        assert!(
-            (jet.d1[i] - fd).abs() < 1e-10,
-            "JCIR++ Dual2 d1[{i}] mismatch: ad={} fd={fd}",
-            jet.d1[i]
-        );
-    }
-
-    let eval_jcir_grad = |p: [f64; 8]| -> [f64; 8] {
-        let dv: [Dual<8>; 8] = std::array::from_fn(|i| Dual::variable(p[i], i));
-        let c = sample_ois_curve(dv[7]);
-        let proc = CirPlusPlusJumpProcess::new(dv[0], dv[1], dv[2], dv[3], dv[4], dv[5]);
-        price_affine_rfr_caplet_strip(
-            &proc,
-            &c,
-            AffineRfrOptionKind::BackwardLookingCaplet,
-            0.0,
-            s,
-            end_t,
-            &[dv[6]],
-            None,
-        )
-        .unwrap()[0]
-            .d
-    };
-    for j in 0..8 {
-        let hj = 1e-3 * base[j].abs().max(1e-2);
-        let bump = |step: f64| {
-            let mut q = base;
-            q[j] += step;
-            q
-        };
-        let g_p2 = eval_jcir_grad(bump(2.0 * hj));
-        let g_p1 = eval_jcir_grad(bump(hj));
-        let g_m1 = eval_jcir_grad(bump(-hj));
-        let g_m2 = eval_jcir_grad(bump(-2.0 * hj));
-        for i in 0..8 {
-            let fd_hess = (-g_p2[i] + 8.0 * g_p1[i] - 8.0 * g_m1[i] + g_m2[i]) / (12.0 * hj);
-            assert!(
-                (jet.d2[i][j] - fd_hess).abs() <= 1e-9 * fd_hess.abs().max(1.0),
-                "JCIR++ Dual2 d2[{i}][{j}] mismatch: ad={} fd={fd_hess}",
-                jet.d2[i][j]
-            );
-        }
-    }
 }

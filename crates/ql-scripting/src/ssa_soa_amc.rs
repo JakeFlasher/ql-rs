@@ -613,27 +613,17 @@ impl SsaProgram {
             ));
         }
         let mut regs = vec![vec![0.0; n]; self.registers];
-        for op in &self.instructions {
+        for (pc, op) in self.instructions.iter().enumerate() {
             match *op {
-                SsaOpcode::Const(v) => {
-                    let dst = self.instruction_dst(op).unwrap();
-                    regs[dst].fill(v);
-                }
-                SsaOpcode::Asset(i) => {
-                    let dst = self.instruction_dst(op).unwrap();
-                    regs[dst].copy_from_slice(assets[i]);
-                }
+                SsaOpcode::Const(v) => regs[pc].fill(v),
+                SsaOpcode::Asset(i) => regs[pc].copy_from_slice(assets[i]),
                 SsaOpcode::Fixing { asset, fixing } => {
-                    let dst = self.instruction_dst(op).unwrap();
                     let value = fixings
                         .and_then(|f| f.get(asset, fixing))
                         .unwrap_or_else(|| assets[asset].get(fixing).copied().unwrap_or(0.0));
-                    regs[dst].fill(value);
+                    regs[pc].fill(value);
                 }
-                SsaOpcode::Var(i) => {
-                    let dst = self.instruction_dst(op).unwrap();
-                    regs[dst].fill(vars[i]);
-                }
+                SsaOpcode::Var(i) => regs[pc].fill(vars[i]),
                 SsaOpcode::Add { dst, a, b } => {
                     for i in 0..n {
                         regs[dst as usize][i] = regs[a as usize][i] + regs[b as usize][i];
@@ -777,38 +767,9 @@ impl SsaProgram {
         self.eval_soa(&refs, vars, None)
             .map(|mut x| x.drain(..).map(|v| v[0]).collect())
     }
-
-    fn instruction_dst(&self, op: &SsaOpcode) -> Option<usize> {
-        match *op {
-            SsaOpcode::Const(_)
-            | SsaOpcode::Asset(_)
-            | SsaOpcode::Fixing { .. }
-            | SsaOpcode::Var(_) => {
-                let mut index = 0;
-                for candidate in &self.instructions {
-                    if std::ptr::eq(candidate, op) {
-                        break;
-                    }
-                    index += 1;
-                }
-                Some(index)
-            }
-            SsaOpcode::Add { dst, .. }
-            | SsaOpcode::Sub { dst, .. }
-            | SsaOpcode::Mul { dst, .. }
-            | SsaOpcode::Div { dst, .. }
-            | SsaOpcode::Max { dst, .. }
-            | SsaOpcode::Min { dst, .. }
-            | SsaOpcode::SmoothBarrier { dst, .. }
-            | SsaOpcode::SmoothStep { dst, .. }
-            | SsaOpcode::Continuation { dst, .. }
-            | SsaOpcode::Exercise { dst, .. } => Some(dst as usize),
-        }
-    }
 }
 
-/// Deterministic ridge least-squares solve. `phi` is row-major `n_rows × k`.
-pub fn ridge_regression(
+fn validate_and_factor_ridge(
     phi: &[f64],
     y: &[f64],
     n_rows: usize,
@@ -826,27 +787,34 @@ pub fn ridge_regression(
             "ridge dimensions".into(),
         ));
     }
-    let mut a = vec![0.0; k * k];
-    let mut b = vec![0.0; k];
+    if phi.iter().any(|p| !p.is_finite()) || y.iter().any(|v| !v.is_finite()) {
+        return Err(ScriptingCompileError::NonFinite("regression input"));
+    }
+    cholesky_factor(&normal_matrix(phi, n_rows, k, ridge), k)
+}
+
+fn phi_transpose_mul(phi: &[f64], rhs: &[f64], n_rows: usize, k: usize) -> Vec<f64> {
+    let mut out = vec![0.0; k];
     for row in 0..n_rows {
+        let r = rhs[row];
         for i in 0..k {
-            let p = phi[row * k + i];
-            if !p.is_finite() || !y[row].is_finite() {
-                return Err(ScriptingCompileError::NonFinite("regression input"));
-            }
-            b[i] += p * y[row];
-            for j in 0..=i {
-                a[i * k + j] += p * phi[row * k + j];
-            }
+            out[i] += phi[row * k + i] * r;
         }
     }
-    for i in 0..k {
-        a[i * k + i] += ridge;
-        for j in i + 1..k {
-            a[i * k + j] = a[j * k + i];
-        }
-    }
-    cholesky_solve(&a, &b, k)
+    out
+}
+
+/// Deterministic ridge least-squares solve. `phi` is row-major `n_rows × k`.
+pub fn ridge_regression(
+    phi: &[f64],
+    y: &[f64],
+    n_rows: usize,
+    k: usize,
+    ridge: f64,
+) -> Result<Vec<f64>, ScriptingCompileError> {
+    let l = validate_and_factor_ridge(phi, y, n_rows, k, ridge)?;
+    let b = phi_transpose_mul(phi, y, n_rows, k);
+    cholesky_solve_from_factor(&l, &b, k)
 }
 
 /// Reverse VJP for ridge regression. Returns `(bar_phi, bar_y)` for an
@@ -864,14 +832,9 @@ pub fn regression_vjp(
             "regression VJP dimensions".into(),
         ));
     }
-    let beta = ridge_regression(phi, y, n_rows, k, ridge)?;
-    let mut g = vec![0.0; k];
-    for i in 0..k {
-        for row in 0..n_rows {
-            g[i] += phi[row * k + i] * bar_fitted[row];
-        }
-    }
-    let v = cholesky_solve(&normal_matrix(phi, n_rows, k, ridge), &g, k)?;
+    let l = validate_and_factor_ridge(phi, y, n_rows, k, ridge)?;
+    let beta = cholesky_solve_from_factor(&l, &phi_transpose_mul(phi, y, n_rows, k), k)?;
+    let v = cholesky_solve_from_factor(&l, &phi_transpose_mul(phi, bar_fitted, n_rows, k), k)?;
     let mut bar_phi = vec![0.0; n_rows * k];
     let mut bar_y = vec![0.0; n_rows];
     for row in 0..n_rows {
@@ -902,7 +865,8 @@ fn normal_matrix(phi: &[f64], n: usize, k: usize, ridge: f64) -> Vec<f64> {
     }
     a
 }
-fn cholesky_solve(a: &[f64], b: &[f64], n: usize) -> Result<Vec<f64>, ScriptingCompileError> {
+
+fn cholesky_factor(a: &[f64], n: usize) -> Result<Vec<f64>, ScriptingCompileError> {
     let mut l = vec![0.; n * n];
     for i in 0..n {
         for j in 0..=i {
@@ -920,6 +884,14 @@ fn cholesky_solve(a: &[f64], b: &[f64], n: usize) -> Result<Vec<f64>, ScriptingC
             }
         }
     }
+    Ok(l)
+}
+
+fn cholesky_solve_from_factor(
+    l: &[f64],
+    b: &[f64],
+    n: usize,
+) -> Result<Vec<f64>, ScriptingCompileError> {
     let mut z = vec![0.; n];
     for i in 0..n {
         let mut s = b[i];

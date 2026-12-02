@@ -1,16 +1,11 @@
+mod common;
+use common::{d, near};
 use ql_ad::Dual;
 use ql_inflation::{
     CpiInterpolation::{Flat, Linear},
     CpiObservation, DatedCpiError as E, MonthlyCpiHistory as History, MonthlyCpiIndex as Index,
     cpi_month_offset,
 };
-use ql_time::Date;
-fn d(y: i32, m: u8, n: u8) -> Date {
-    Date::from_ymd(y, m, n).unwrap()
-}
-fn near(a: f64, b: f64, t: f64) {
-    assert!((a - b).abs() <= t, "{a} vs {b}");
-}
 
 #[test]
 fn mandatory_optional_and_forbidden_depend_on_one_publication_month() {

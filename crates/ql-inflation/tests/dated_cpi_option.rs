@@ -1,3 +1,5 @@
+mod common;
+use common::{d, near};
 use ql_ad::{Dual, Real};
 use ql_curves::{FlatForwardCurve, SwapValuationDates as Dates};
 use ql_inflation::{
@@ -7,14 +9,8 @@ use ql_inflation::{
     DatedZciis, DatedZciisTerms, MonthlyCpiHistory as History, MonthlyCpiIndex as Index, ZciisSide,
 };
 use ql_time::{Date, DayCounter as Dc};
-fn d(y: i32, m: u8, day: u8) -> Date {
-    Date::from_ymd(y, m, day).unwrap()
-}
 fn asof() -> Date {
     d(2024, 3, 15)
-}
-fn near(a: f64, b: f64, tol: f64) {
-    assert!((a - b).abs() <= tol, "{a} vs {b} tolerance {tol}")
 }
 fn terms<T: Real>(
     start: Date,

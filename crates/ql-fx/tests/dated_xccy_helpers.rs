@@ -1,3 +1,5 @@
+mod common;
+use common::{d, near};
 use ql_ad::Dual;
 use ql_curves::{
     DiscountCurve, FlatForwardCurve, IndexFixings, RateIndex, SingleCurveHelper, SwapPayment,
@@ -9,7 +11,7 @@ use ql_time::{BitsetCalendar, BusinessDayConvention as B, Date, DayCounter as Dc
 use std::sync::Arc;
 
 fn today() -> Date {
-    Date::from_ymd(2024, 5, 15).unwrap()
+    d(2024, 5, 15)
 }
 fn index(name: &str, n: i32, cal: &Arc<BitsetCalendar>) -> Arc<RateIndex> {
     Arc::new(
@@ -174,9 +176,6 @@ fn standalone(
         if basis == XccyLeg::Quote { q } else { 0. },
     )
     .unwrap()
-}
-fn near(a: f64, b: f64, t: f64) {
-    assert!((a - b).abs() <= t, "{a} vs {b}");
 }
 #[test]
 fn discount_basis_calibrates_each_reset_side_and_reprices_the_quoted_trade() {

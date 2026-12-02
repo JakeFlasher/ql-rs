@@ -1,5 +1,8 @@
 //! Integration tests for `DatedCmsMarket` and `CmsMarketCalibration`.
 
+mod common;
+
+use common::Curve;
 use ql_curves::{IndexFixings, RateIndex, TodayFixing, YieldTermStructure};
 use ql_instruments::{IborCouponForecast, IndexMarket};
 use ql_rates::{
@@ -17,27 +20,6 @@ use ql_time::{
 };
 use ql_vol::AdSabrSmile;
 use std::sync::Arc;
-
-#[derive(Clone, Copy)]
-struct FlatCurve {
-    ref_date: Date,
-    rate: f64,
-}
-
-impl YieldTermStructure<f64> for FlatCurve {
-    fn reference_date(&self) -> Date {
-        self.ref_date
-    }
-    fn discount_factor(&self, t: f64) -> f64 {
-        (-self.rate * t).exp()
-    }
-    fn zero_rate(&self, _t: f64) -> f64 {
-        self.rate
-    }
-    fn instantaneous_forward(&self, _t: f64) -> f64 {
-        self.rate
-    }
-}
 
 fn make_eur_swap_index(
     tenor_years: i32,
@@ -113,10 +95,7 @@ fn parameter_transforms_and_spot_forward_cms_market_telescoping_invariants() {
 
     let as_of = Date::from_ymd(2024, 5, 15).unwrap();
     let cal = Arc::new(BitsetCalendar::target());
-    let curve = FlatCurve {
-        ref_date: as_of,
-        rate: 0.045,
-    };
+    let curve = Curve::flat(as_of, 0.045);
     let ibor6m = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
     let fixings = IndexFixings::empty(&ibor6m);
     let atm = build_atm_matrix(as_of, &cal);
@@ -238,10 +217,7 @@ fn parameter_transforms_and_spot_forward_cms_market_telescoping_invariants() {
 fn calibrate_cms_sabr_and_reversion_recovers_planted_parameters_and_rejects_rank_deficiency() {
     let as_of = Date::from_ymd(2024, 5, 15).unwrap();
     let cal = Arc::new(BitsetCalendar::target());
-    let curve = FlatCurve {
-        ref_date: as_of,
-        rate: 0.04,
-    };
+    let curve = Curve::flat(as_of, 0.04);
     let ibor6m = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
     let fixings = IndexFixings::empty(&ibor6m);
     let atm = build_atm_matrix(as_of, &cal);
@@ -502,10 +478,7 @@ fn calibrate_cms_sabr_and_reversion_recovers_planted_parameters_and_rejects_rank
 fn calibrate_cms_cube_beta_against_swaption_smile_cube_on_spread_price_and_fwd_price() {
     let as_of = Date::from_ymd(2024, 5, 15).unwrap();
     let cal = Arc::new(BitsetCalendar::target());
-    let curve = FlatCurve {
-        ref_date: as_of,
-        rate: 0.05,
-    };
+    let curve = Curve::flat(as_of, 0.05);
     let ibor6m = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
     let fixings = IndexFixings::empty(&ibor6m);
     let atm = build_atm_matrix(as_of, &cal);

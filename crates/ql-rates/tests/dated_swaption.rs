@@ -1,3 +1,6 @@
+mod common;
+
+use common::{d, near};
 use ql_ad::{Dual, Real};
 use ql_curves::{DiscountCurve, FlatForwardCurve, IndexFixings, RateIndex};
 use ql_instruments::{
@@ -13,9 +16,6 @@ use ql_time::{
 };
 use ql_vol::OptionletModel;
 use std::sync::Arc;
-fn d(y: i32, m: u8, k: u8) -> Date {
-    Date::from_ymd(y, m, k).unwrap()
-}
 fn now() -> Date {
     d(2024, 5, 15)
 }
@@ -151,9 +151,6 @@ fn price<T: Real>(
             },
         )
         .unwrap()
-}
-fn near(x: f64, y: f64, eps: f64) {
-    assert!((x - y).abs() <= eps, "{x} vs {y}");
 }
 #[test]
 fn shaped_curve_quotes_match_cash_and_physical_settlement() {

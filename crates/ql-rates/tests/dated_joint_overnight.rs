@@ -1,3 +1,6 @@
+mod common;
+
+use common::close;
 use ql_curves::{FixingBasis, FixingPolicy, FlatForwardCurve, IndexFixings, RateIndex};
 use ql_instruments::{
     IndexMarket, OvernightConvention, OvernightCoupon, OvernightLocalBounds,
@@ -10,9 +13,6 @@ use ql_time::{Date, DayCounter as Dc};
 use std::sync::Arc;
 fn d(day: u8) -> Date {
     Date::from_ymd(2024, 7, day).unwrap()
-}
-fn close(x: f64, y: f64, t: f64) {
-    assert!((x - y).abs() < t, "{x} vs {y}")
 }
 fn model(rho: f64) -> LocalRfrJointModel {
     LocalRfrJointModel {

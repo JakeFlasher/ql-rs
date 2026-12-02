@@ -1,3 +1,6 @@
+mod common;
+
+use common::{d, near};
 use ql_ad::{Dual, Real};
 use ql_curves::{
     DiscountCurve, FixingPolicy, FlatForwardCurve, IndexFixings, RateIndex, SwapValuationDates,
@@ -9,9 +12,6 @@ use ql_time::{BitsetCalendar, BusinessDayConvention as B, Date, DayCounter as Dc
 use std::sync::Arc;
 type Pay<T = f64> = DatedCmsSpreadPayoff<T>;
 type K<T = f64> = DatedCapFloorStrike<T>;
-fn d(y: i32, m: u8, k: u8) -> Date {
-    Date::from_ymd(y, m, k).unwrap()
-}
 fn fixing() -> Date {
     d(2025, 5, 15)
 }
@@ -193,9 +193,6 @@ fn value<T: Real>(
             })
         },
     )
-}
-fn near(x: f64, y: f64, eps: f64) {
-    assert!((x - y).abs() <= eps, "{x} vs {y} tol {eps}")
 }
 fn digital<T: Real>(
     k: T,

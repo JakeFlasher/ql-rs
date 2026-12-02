@@ -1,12 +1,11 @@
+mod common;
+use common::{d, near};
 use ql_curves::{FlatForwardCurve, SwapPayment, SwapValuationDates};
 use ql_inflation::*;
 use ql_time::{
     BitsetCalendar, BusinessDayConvention as B, Date, DayCounter, Period, ScheduleBuilder,
 };
 use std::sync::Arc;
-fn d(y: i32, m: u8, k: u8) -> Date {
-    Date::from_ymd(y, m, k).unwrap()
-}
 fn eval() -> Date {
     d(2024, 5, 15)
 }
@@ -95,9 +94,6 @@ fn helpers(
             .unwrap()
         })
         .collect()
-}
-fn near(a: f64, b: f64, t: f64) {
-    assert!((a - b).abs() < t, "{a} vs {b}");
 }
 
 #[test]

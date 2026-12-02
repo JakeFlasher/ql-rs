@@ -873,107 +873,82 @@ impl<T: Real> DatedFloatFloatSwaption<T> {
 
                 if is_event_date {
                     let numeraire = model.numeraire(p0_event0, p0_t_star, event0_time, zk);
-
-                    // Leg 1 coupons/redemptions fixing on `event0` (paid by Payer -> subtracted from npv0a).
-                    for f in self.swap.leg1.iter().filter(|f| f.fixing_date == event0) {
-                        let amount = if let Some(red) = f.redemption {
-                            T::from_f64(red)
-                        } else {
-                            let est = Self::estimate_index(
-                                model,
-                                &self.swap.index1,
-                                f.fixing_date,
-                                event0,
-                                zk,
-                                market.as_of,
-                                market.history1,
-                                market.policy,
-                                market.forward1,
-                                market.forward1_clock,
-                                cms_disc1,
-                                market.today_cms,
-                            )?;
-                            let mut rate = f.gearing.mul_add(est, f.spread);
-                            if let Some(c) = f.cap {
-                                rate = rate.min_val(c);
-                            }
-                            if let Some(fl) = f.floor {
-                                rate = rate.max_val(fl);
-                            }
-                            rate * (f.notional * f.accrual_fraction)
-                        };
-                        let t_pay = model.time_from_reference(f.payment_date)?;
-                        let zb = model.zerobond_standardized(
-                            p0_event0,
-                            disc.at(f.payment_date)?,
-                            event0_time,
-                            t_pay,
-                            zk,
-                        );
-                        let z_df = match self.oas {
+                    let oas_df = |pay_date: Date| -> T {
+                        match self.oas {
                             Some(oas) => {
-                                let dt = model.model_clock().year_fraction(
-                                    event0,
-                                    f.payment_date,
-                                    None,
-                                    None,
-                                );
+                                let dt = model
+                                    .model_clock()
+                                    .year_fraction(event0, pay_date, None, None);
                                 (-oas * dt).exp()
                             }
                             None => T::one(),
-                        };
-                        npv0a[k] -= amount * zb / numeraire * z_df;
-                    }
+                        }
+                    };
 
-                    // Leg 2 coupons/redemptions fixing on `event0` (received by Payer -> added to npv0a).
-                    for f in self.swap.leg2.iter().filter(|f| f.fixing_date == event0) {
-                        let amount = if let Some(red) = f.redemption {
-                            T::from_f64(red)
-                        } else {
-                            let est = Self::estimate_index(
-                                model,
-                                &self.swap.index2,
-                                f.fixing_date,
-                                event0,
-                                zk,
-                                market.as_of,
-                                market.history2,
-                                market.policy,
-                                market.forward2,
-                                market.forward2_clock,
-                                cms_disc2,
-                                market.today_cms,
-                            )?;
-                            let mut rate = f.gearing.mul_add(est, f.spread);
-                            if let Some(c) = f.cap {
-                                rate = rate.min_val(c);
-                            }
-                            if let Some(fl) = f.floor {
-                                rate = rate.max_val(fl);
-                            }
-                            rate * (f.notional * f.accrual_fraction)
-                        };
-                        let t_pay = model.time_from_reference(f.payment_date)?;
-                        let zb = model.zerobond_standardized(
-                            p0_event0,
-                            disc.at(f.payment_date)?,
-                            event0_time,
-                            t_pay,
-                            zk,
-                        );
-                        let z_df = match self.oas {
-                            Some(oas) => {
-                                let dt = model.model_clock().year_fraction(
+                    // Leg 1 (paid by Payer -> subtracted) and Leg 2 (received by Payer -> added).
+                    let legs = [
+                        (
+                            &self.swap.leg1,
+                            &self.swap.index1,
+                            market.history1,
+                            market.forward1,
+                            market.forward1_clock,
+                            cms_disc1,
+                            false,
+                        ),
+                        (
+                            &self.swap.leg2,
+                            &self.swap.index2,
+                            market.history2,
+                            market.forward2,
+                            market.forward2_clock,
+                            cms_disc2,
+                            true,
+                        ),
+                    ];
+                    for (flows, index, history, forward, forward_clock, cms_disc, receive) in legs {
+                        for f in flows.iter().filter(|f| f.fixing_date == event0) {
+                            let amount = if let Some(red) = f.redemption {
+                                T::from_f64(red)
+                            } else {
+                                let est = Self::estimate_index(
+                                    model,
+                                    index,
+                                    f.fixing_date,
                                     event0,
-                                    f.payment_date,
-                                    None,
-                                    None,
-                                );
-                                (-oas * dt).exp()
+                                    zk,
+                                    market.as_of,
+                                    history,
+                                    market.policy,
+                                    forward,
+                                    forward_clock,
+                                    cms_disc,
+                                    market.today_cms,
+                                )?;
+                                let mut rate = f.gearing.mul_add(est, f.spread);
+                                if let Some(c) = f.cap {
+                                    rate = rate.min_val(c);
+                                }
+                                if let Some(fl) = f.floor {
+                                    rate = rate.max_val(fl);
+                                }
+                                rate * (f.notional * f.accrual_fraction)
+                            };
+                            let t_pay = model.time_from_reference(f.payment_date)?;
+                            let zb = model.zerobond_standardized(
+                                p0_event0,
+                                disc.at(f.payment_date)?,
+                                event0_time,
+                                t_pay,
+                                zk,
+                            );
+                            let pv = amount * zb / numeraire * oas_df(f.payment_date);
+                            if receive {
+                                npv0a[k] += pv;
+                            } else {
+                                npv0a[k] -= pv;
                             }
-                            None => T::one(),
-                        };
-                        npv0a[k] += amount * zb / numeraire * z_df;
+                        }
                     }
 
                     if let Some(j_ex) = ex_pos {
@@ -988,19 +963,7 @@ impl<T: Real> DatedFloatFloatSwaption<T> {
                                 t_reb,
                                 zk,
                             );
-                            let z_df = match self.oas {
-                                Some(oas) => {
-                                    let dt = model.model_clock().year_fraction(
-                                        event0,
-                                        r.payment_date,
-                                        None,
-                                        None,
-                                    );
-                                    (-oas * dt).exp()
-                                }
-                                None => T::one(),
-                            };
-                            r.amount * zb_reb * z_df / numeraire
+                            r.amount * zb_reb * oas_df(r.payment_date) / numeraire
                         } else {
                             T::zero()
                         };

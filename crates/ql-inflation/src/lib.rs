@@ -59,6 +59,106 @@ fn quote_lu(
         .then_some(lu)
 }
 
+pub(crate) struct PrimalYieldCurve<'a, T: Real, D: YieldTermStructure<T> + ?Sized>(
+    &'a D,
+    std::marker::PhantomData<T>,
+);
+
+impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> PrimalYieldCurve<'a, T, D> {
+    pub(crate) fn new(inner: &'a D) -> Self {
+        Self(inner, std::marker::PhantomData)
+    }
+}
+
+impl<T: Real, D: YieldTermStructure<T> + ?Sized> YieldTermStructure<f64>
+    for PrimalYieldCurve<'_, T, D>
+{
+    fn reference_date(&self) -> Date {
+        self.0.reference_date()
+    }
+    fn discount_factor(&self, t: f64) -> f64 {
+        self.0.discount_factor(t).val()
+    }
+    fn zero_rate(&self, t: f64) -> f64 {
+        self.0.zero_rate(t).val()
+    }
+    fn instantaneous_forward(&self, t: f64) -> f64 {
+        self.0.instantaneous_forward(t).val()
+    }
+}
+
+pub(crate) fn project_quote_seeds<const N: usize>(
+    pillar_vals: &[f64],
+    quote_sensitivity: &nalgebra::DMatrix<f64>,
+    quotes: &[[f64; N]],
+) -> Option<Vec<Dual<N>>> {
+    let n = pillar_vals.len();
+    if quotes.len() != n
+        || quote_sensitivity.shape() != (n, n)
+        || quotes.iter().flatten().any(|x| !x.is_finite())
+    {
+        return None;
+    }
+    Some(
+        pillar_vals
+            .iter()
+            .enumerate()
+            .map(|(row, &val)| Dual {
+                val,
+                d: std::array::from_fn(|k| {
+                    (0..n).fold(0.0, |x, col| {
+                        quote_sensitivity[(row, col)].mul_add(quotes[col][k], x)
+                    })
+                }),
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn lift_multivariate_ift_knots<T: Real, C, E>(
+    primal_knots: &[f64],
+    quote_sensitivity: &nalgebra::DMatrix<f64>,
+    invalid_err: impl Fn() -> E,
+    build: impl Fn(&[T]) -> Result<C, E>,
+    residual_at: impl Fn(&C, usize) -> Result<(T, f64), E>,
+) -> Result<C, E> {
+    let n = primal_knots.len();
+    let mut solved: Vec<T> = primal_knots.iter().map(|&v| T::from_f64(v)).collect();
+    let passes = if T::needs_second_order() { 2 } else { 1 };
+    for _ in 0..passes {
+        let c = build(&solved)?;
+        let mut centered = Vec::with_capacity(n);
+        let mut active = T::needs_second_order();
+        for i in 0..n {
+            let (diff, _) = residual_at(&c, i)?;
+            if !diff.all_lanes_finite() {
+                return Err(invalid_err());
+            }
+            let delta = diff - T::from_f64(diff.val());
+            active |= delta.has_nonzero_derivative_lanes();
+            centered.push(delta);
+        }
+        if !active {
+            return Ok(c);
+        }
+        for row in 0..n {
+            let mut step = T::zero();
+            for col in 0..n {
+                step = centered[col].mul_add(T::from_f64(quote_sensitivity[(row, col)]), step);
+            }
+            solved[row] -= step;
+        }
+    }
+    let out = build(&solved)?;
+    for i in 0..n {
+        let (diff, tol) = residual_at(&out, i)?;
+        if !diff.all_lanes_finite() || diff.val().abs() > tol {
+            return Err(invalid_err());
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug)]
 pub struct CochraneFiscalTheoryPriceLevelSpec<T: Real = f64> {
     pub debt_maturities_years: Vec<T>,

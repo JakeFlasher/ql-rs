@@ -1,7 +1,8 @@
+mod common;
+
+use common::{Curve, d, near};
 use ql_ad::{Dual, Real};
-use ql_curves::{
-    Compounding, IndexFixings, InterestRate, RateIndex, SwapValuationDates, YieldTermStructure,
-};
+use ql_curves::{Compounding, IndexFixings, InterestRate, RateIndex, SwapValuationDates};
 use ql_instruments::{DatedFixedBond, DatedFixedCoupon, DatedPrincipal, IndexMarket};
 use ql_rates::{
     AssetSwapBasis as Basis, AssetSwapFair as Fair, AssetSwapIncome as Income, AssetSwapQuote,
@@ -13,35 +14,10 @@ use ql_time::{
     ScheduleBuilder,
 };
 use std::sync::Arc;
-fn d(y: i32, m: u8, n: u8) -> Date {
-    Date::from_ymd(y, m, n).unwrap()
-}
-fn near(x: f64, y: f64, t: f64) {
-    assert!((x - y).abs() <= t, "{x} vs {y}");
-}
 fn root<T: Real>(v: Fair<T>) -> T {
     match v {
         Fair::Value(x) => x,
         _ => panic!("non-identifiable root"),
-    }
-}
-struct Curve<T> {
-    origin: Date,
-    rate: T,
-    slope: f64,
-}
-impl<T: Real> YieldTermStructure<T> for Curve<T> {
-    fn reference_date(&self) -> Date {
-        self.origin
-    }
-    fn discount_factor(&self, t: f64) -> T {
-        (-(self.rate + 0.5 * self.slope * t) * t).exp()
-    }
-    fn zero_rate(&self, t: f64) -> T {
-        self.rate + 0.5 * self.slope * t
-    }
-    fn instantaneous_forward(&self, t: f64) -> T {
-        self.rate + self.slope * t
     }
 }
 fn build(
@@ -137,12 +113,12 @@ fn priced<T: Real>(
     let origin = d(2024, 1, 2);
     let yc = Curve {
         origin,
-        rate: f,
+        r: f,
         slope: 0.004,
     };
     let disc = Curve {
         origin,
-        rate: dd,
+        r: dd,
         slope: 0.002,
     };
     tr.price(
@@ -446,7 +422,7 @@ fn mandatory_history_is_not_a_forecast_and_negative_dirty_root_is_not_an_asset_p
     );
     let f = Curve {
         origin: d(2024, 1, 2),
-        rate: 0.03,
+        r: 0.03,
         slope: 0.001,
     };
     let h = IndexFixings::empty(&idx);

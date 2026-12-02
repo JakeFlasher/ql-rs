@@ -1,3 +1,5 @@
+mod common;
+use common::near;
 use ql_ad::{Dual2, Real};
 use ql_fx::{FxDoubleBarrierError, FxExitSide as Wall, FxFirstExit as Claim};
 fn spec<T: Real>(s: T, v: T, r: T) -> Claim<T> {
@@ -11,9 +13,6 @@ fn spec<T: Real>(s: T, v: T, r: T) -> Claim<T> {
         foreign_df: T::from_f64((-0.009f64).exp()),
         previous_hit: None,
     }
-}
-fn near(x: f64, y: f64, e: f64) {
-    assert!((x - y).abs() <= e, "{x} vs {y} (tol {e})")
 }
 #[test]
 fn two_exit_resolvent_prices_hit_and_expiry_differently_and_reports_true_risk() {

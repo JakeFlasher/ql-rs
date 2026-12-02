@@ -174,6 +174,44 @@ pub fn brent_solve<F: FnMut(f64) -> f64>(
     }
     Err(MathError::MaxIterations)
 }
+fn accept_derivative_step<F: FnMut(f64) -> (f64, f64)>(
+    x: f64,
+    v: f64,
+    step: f64,
+    tol: f64,
+    mut eval_vd: F,
+) -> Result<(f64, bool), MathError> {
+    if !step.is_finite() || step.abs() > f64::MAX * 0.5 {
+        return Err(MathError::Singular);
+    }
+    let n = x - step;
+    if !n.is_finite() {
+        return Err(MathError::Singular);
+    }
+    let (v_next, d_next) = eval_vd(n);
+    if !v_next.is_finite() {
+        return Err(MathError::Singular);
+    }
+    let step_small = step.abs() <= tol * (1.0 + n.abs());
+    let roundoff_step =
+        v_next.abs() <= v.abs() && step.abs() <= 4.0 * f64::EPSILON * (1.0 + n.abs());
+    let next_disp = if d_next.is_finite() && d_next != 0.0 {
+        (v_next / d_next).abs()
+    } else {
+        f64::INFINITY
+    };
+    let displacement_small = next_disp <= tol.max(4.0 * f64::EPSILON) * (1.0 + n.abs());
+    if (step_small || n == x || displacement_small)
+        && (v_next == 0.0 || v_next.abs() < v.abs() || roundoff_step || displacement_small)
+    {
+        return Ok((n, true));
+    }
+    if n == x {
+        return Err(MathError::Singular);
+    }
+    Ok((n, false))
+}
+
 pub fn newton_solve<F: FnMut(f64) -> (f64, f64)>(
     mut f: F,
     mut x: f64,
@@ -185,43 +223,15 @@ pub fn newton_solve<F: FnMut(f64) -> (f64, f64)>(
     }
     for _ in 0..max_iter {
         let (v, d) = f(x);
-        if !v.is_finite() || !d.is_finite() {
-            return Err(MathError::Singular);
-        }
-        if d == 0.0 {
+        if !v.is_finite() || !d.is_finite() || d == 0.0 {
             return Err(MathError::Singular);
         }
         if v == 0.0 {
             return Ok(x);
         }
-        let step = v / d;
-        if !step.is_finite() || step.abs() > f64::MAX * 0.5 {
-            return Err(MathError::Singular);
-        }
-        let n = x - step;
-        if !n.is_finite() {
-            return Err(MathError::Singular);
-        }
-        let (v_next, d_next) = f(n);
-        if !v_next.is_finite() {
-            return Err(MathError::Singular);
-        }
-        let step_small = step.abs() <= tol * (1.0 + n.abs());
-        let roundoff_step =
-            v_next.abs() <= v.abs() && step.abs() <= 4.0 * f64::EPSILON * (1.0 + n.abs());
-        let next_disp = if d_next.is_finite() && d_next != 0.0 {
-            (v_next / d_next).abs()
-        } else {
-            f64::INFINITY
-        };
-        let displacement_small = next_disp <= tol.max(4.0 * f64::EPSILON) * (1.0 + n.abs());
-        if (step_small || n == x || displacement_small)
-            && (v_next == 0.0 || v_next.abs() < v.abs() || roundoff_step || displacement_small)
-        {
+        let (n, converged) = accept_derivative_step(x, v, v / d, tol, &mut f)?;
+        if converged {
             return Ok(n);
-        }
-        if n == x {
-            return Err(MathError::Singular);
         }
         x = n;
     }
@@ -260,33 +270,12 @@ pub fn halley_solve<F: FnMut(f64) -> (f64, f64, f64)>(
             return Err(MathError::Singular);
         }
         let step = 2.0 * vn * dn / den;
-        if !step.is_finite() || step.abs() > f64::MAX * 0.5 {
-            return Err(MathError::Singular);
-        }
-        let n = x - step;
-        if !n.is_finite() {
-            return Err(MathError::Singular);
-        }
-        let (v_next, d_next, ..) = f(n);
-        if !v_next.is_finite() {
-            return Err(MathError::Singular);
-        }
-        let step_small = step.abs() <= tol * (1.0 + n.abs());
-        let roundoff_step =
-            v_next.abs() <= v.abs() && step.abs() <= 4.0 * f64::EPSILON * (1.0 + n.abs());
-        let next_disp = if d_next.is_finite() && d_next != 0.0 {
-            (v_next / d_next).abs()
-        } else {
-            f64::INFINITY
-        };
-        let displacement_small = next_disp <= tol.max(4.0 * f64::EPSILON) * (1.0 + n.abs());
-        if (step_small || n == x || displacement_small)
-            && (v_next == 0.0 || v_next.abs() < v.abs() || roundoff_step || displacement_small)
-        {
+        let (n, converged) = accept_derivative_step(x, v, step, tol, |t| {
+            let (vn, dn, _) = f(t);
+            (vn, dn)
+        })?;
+        if converged {
             return Ok(n);
-        }
-        if n == x {
-            return Err(MathError::Singular);
         }
         x = n;
     }
@@ -451,25 +440,22 @@ where
         let jtj = &jt * &j;
         let mut accepted = false;
         for _ in 0..32 {
-            let mut a = jtj.clone();
-            for i in 0..a.nrows() {
-                a[(i, i)] += lambda;
-            }
+            let damped = || {
+                let mut a = jtj.clone();
+                for i in 0..a.nrows() {
+                    a[(i, i)] += lambda;
+                }
+                a
+            };
             // QR is more robust than an LU solve of the normal equations near
             // rank-deficient calibration Jacobians.  Fall back to SVD when QR
             // detects a singular factorization.
-            let d = match a.qr().solve(&rhs) {
+            let d = match damped().qr().solve(&rhs) {
                 Some(d) => d,
-                None => {
-                    let mut damped = jtj.clone();
-                    for i in 0..damped.nrows() {
-                        damped[(i, i)] += lambda;
-                    }
-                    damped
-                        .svd(true, true)
-                        .solve(&rhs, 1e-12)
-                        .map_err(|_| MathError::Singular)?
-                }
+                None => damped()
+                    .svd(true, true)
+                    .solve(&rhs, 1e-12)
+                    .map_err(|_| MathError::Singular)?,
             };
             if d.norm() < tol {
                 return Ok(theta);

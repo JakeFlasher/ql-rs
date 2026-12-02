@@ -2,6 +2,7 @@
 //! box-constrained gradient & global metaheuristic optimizers matching QuantLib
 //! `ql/math/solvers1d` and `ql/math/optimization`.
 
+use crate::optimization::{box_wolfe_line_search, dot_slice, projected_grad_inf};
 use crate::philox::PhiloxRng;
 use crate::solvers::{MathError, lift_scaled_root, probe_detached, solve_root_detached};
 use ql_ad::Real;
@@ -718,9 +719,25 @@ fn validate_optional_bounds(
     Ok((lo, hi))
 }
 
-#[inline]
-fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+struct CheckedEval<F> {
+    f: F,
+    evals: usize,
+}
+
+impl<F: FnMut(&[f64]) -> f64> CheckedEval<F> {
+    fn new(f: F) -> Self {
+        Self { f, evals: 0 }
+    }
+
+    fn eval(&mut self, x: &[f64]) -> Result<f64, OptimizationError> {
+        self.evals += 1;
+        let v = (self.f)(x);
+        if v.is_finite() {
+            Ok(v)
+        } else {
+            Err(OptimizationError::NonFiniteEvaluation)
+        }
+    }
 }
 
 #[inline]
@@ -796,7 +813,7 @@ impl Default for NelderMeadConfig {
 pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
     start: &[f64],
     config: &NelderMeadConfig,
-    mut objective: F,
+    objective: F,
 ) -> Result<OptimizerResult, OptimizationError> {
     let n = start.len();
     if n == 0 {
@@ -821,17 +838,7 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
     }
     let (lo, hi) = validate_optional_bounds(n, &config.lower, &config.upper, false)?;
     let x0 = clamp_vec(start, &lo, &hi);
-
-    let mut evals = 0_usize;
-    let mut eval_checked = |x: &[f64]| -> Result<f64, OptimizationError> {
-        evals += 1;
-        let v = objective(x);
-        if !v.is_finite() {
-            Err(OptimizationError::NonFiniteEvaluation)
-        } else {
-            Ok(v)
-        }
-    };
+    let mut eval = CheckedEval::new(objective);
 
     let mut vertices = vec![x0.clone(); n + 1];
     for i in 0..n {
@@ -849,7 +856,7 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
 
     let mut values = Vec::with_capacity(n + 1);
     for v in &vertices {
-        values.push(eval_checked(v)?);
+        values.push(eval.eval(v)?);
     }
 
     let extrapolate = |vertices: &mut [Vec<f64>],
@@ -857,7 +864,7 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
                        sum: &mut [f64],
                        i_highest: usize,
                        factor_in: f64,
-                       eval_fn: &mut dyn FnMut(&[f64]) -> Result<f64, OptimizationError>|
+                       eval: &mut CheckedEval<F>|
      -> Result<(f64, f64), OptimizationError> {
         let mut factor = factor_in;
         let mut p_try = vec![0.0; n];
@@ -875,7 +882,7 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
                 return Ok((values[i_highest], factor));
             }
         }
-        let v_try = eval_fn(&p_try)?;
+        let v_try = eval.eval(&p_try)?;
         if v_try < values[i_highest] {
             values[i_highest] = v_try;
             for (s_j, (&pt_j, &vh_j)) in sum.iter_mut().zip(p_try.iter().zip(&vertices[i_highest]))
@@ -920,7 +927,7 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
                 solution: vertices[i_lowest].clone(),
                 objective: values[i_lowest],
                 iterations,
-                evaluations: evals,
+                evaluations: eval.evals,
                 converged: true,
             });
         }
@@ -929,7 +936,7 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
                 solution: vertices[i_lowest].clone(),
                 objective: values[i_lowest],
                 iterations,
-                evaluations: evals,
+                evaluations: eval.evals,
                 converged: false,
             });
         }
@@ -941,7 +948,7 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
             &mut sum,
             i_highest,
             -1.0,
-            &mut eval_checked,
+            &mut eval,
         )?;
         if v_try <= values[i_lowest] && factor_used == -1.0 {
             let (_, f2) = extrapolate(
@@ -950,7 +957,7 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
                 &mut sum,
                 i_highest,
                 2.0,
-                &mut eval_checked,
+                &mut eval,
             )?;
             factor_used = f2;
         } else if factor_used.abs() > f64::EPSILON && v_try >= values[i_next_highest] {
@@ -961,7 +968,7 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
                 &mut sum,
                 i_highest,
                 0.5,
-                &mut eval_checked,
+                &mut eval,
             )?;
             if v_try >= v_save && factor_used.abs() > f64::EPSILON {
                 let best_v = vertices[i_lowest].clone();
@@ -970,7 +977,7 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
                         for j in 0..n {
                             vertices[i][j] = 0.5 * (vertices[i][j] + best_v[j]);
                         }
-                        values[i] = eval_checked(&vertices[i])?;
+                        values[i] = eval.eval(&vertices[i])?;
                     }
                 }
             }
@@ -981,7 +988,7 @@ pub fn minimize_nelder_mead<F: FnMut(&[f64]) -> f64>(
                 solution: vertices[i_lowest].clone(),
                 objective: values[i_lowest],
                 iterations,
-                evaluations: evals,
+                evaluations: eval.evals,
                 converged: simplex_size <= 10.0 * config.x_tol,
             });
         }
@@ -1016,105 +1023,54 @@ impl Default for BfgsConfig {
     }
 }
 
-fn projected_grad_inf(x: &[f64], g: &[f64], lo: &[f64], hi: &[f64]) -> (Vec<f64>, f64) {
-    let mut pg = Vec::with_capacity(x.len());
-    let mut norm = 0.0_f64;
-    for i in 0..x.len() {
-        let step = (-g[i]).clamp(lo[i] - x[i], hi[i] - x[i]);
-        norm = norm.max(step.abs());
-        pg.push(step);
+struct CheckedGradEval<F> {
+    f: F,
+    dim: usize,
+    evals: usize,
+}
+
+impl<F: FnMut(&[f64]) -> (f64, Vec<f64>)> CheckedGradEval<F> {
+    fn eval(&mut self, pt: &[f64]) -> Result<(f64, Vec<f64>), OptimizationError> {
+        self.evals += 1;
+        let (v, g) = (self.f)(pt);
+        if g.len() != self.dim {
+            return Err(OptimizationError::DimensionMismatch {
+                expected: self.dim,
+                actual: g.len(),
+            });
+        }
+        if !v.is_finite() || g.iter().any(|gi| !gi.is_finite()) {
+            return Err(OptimizationError::NonFiniteEvaluation);
+        }
+        Ok((v, g))
     }
-    (pg, norm)
+}
+
+struct GradBoxState<F> {
+    lo: Vec<f64>,
+    hi: Vec<f64>,
+    eval: CheckedGradEval<F>,
+    x: Vec<f64>,
+    val: f64,
+    grad: Vec<f64>,
+    pg: Vec<f64>,
+    pg_norm: f64,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn box_wolfe_line_search<F>(
-    x: &[f64],
-    f0: f64,
-    direction: &[f64],
-    gd0: f64,
-    lo: &[f64],
-    hi: &[f64],
-    c1: f64,
-    c2: f64,
-    max_ls: usize,
-    eval_fg: &mut F,
-) -> Result<(Vec<f64>, f64, Vec<f64>), OptimizationError>
-where
-    F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), OptimizationError>,
-{
-    let mut cap = f64::INFINITY;
-    for i in 0..x.len() {
-        if direction[i] < 0.0 && lo[i].is_finite() {
-            cap = cap.min((lo[i] - x[i]) / direction[i]);
-        } else if direction[i] > 0.0 && hi[i].is_finite() {
-            cap = cap.min((hi[i] - x[i]) / direction[i]);
-        }
-    }
-    cap = cap.max(0.0);
-    let mut step = 1.0_f64.min(cap);
-    let mut alpha_lo = 0.0_f64;
-    let mut alpha_hi: Option<f64> = None;
-    let mut best: Option<(Vec<f64>, f64, Vec<f64>)> = None;
-
-    for _ in 0..max_ls {
-        if step <= 0.0 || !step.is_finite() {
-            break;
-        }
-        let cand: Vec<f64> = x
-            .iter()
-            .zip(direction)
-            .enumerate()
-            .map(|(i, (&xi, &di))| di.mul_add(step, xi).clamp(lo[i], hi[i]))
-            .collect();
-        if cand == x {
-            alpha_lo = step;
-        } else if cand.iter().any(|v| !v.is_finite()) {
-            alpha_hi = Some(step);
-        } else {
-            let (fc, gc) = eval_fg(&cand)?;
-            let slope = dot_slice(&gc, direction);
-            if fc <= f0 + c1 * step * gd0 {
-                let curvature = slope.abs() <= c2 * gd0.abs();
-                let at_cap = step == cap;
-                if best.as_ref().is_none_or(|(_, bf, _)| fc <= *bf) {
-                    best = Some((cand, fc, gc));
-                }
-                if curvature || at_cap {
-                    break;
-                }
-                if slope < 0.0 {
-                    alpha_lo = step;
-                } else {
-                    alpha_hi = Some(step);
-                }
-            } else {
-                alpha_hi = Some(step);
-            }
-        }
-        let next = alpha_hi.map_or_else(
-            || (2.0 * step).min(cap),
-            |ub| alpha_lo + 0.5 * (ub - alpha_lo),
-        );
-        if next == step || next <= alpha_lo || alpha_hi.is_some_and(|ub| next >= ub) {
-            break;
-        }
-        step = next;
-    }
-
-    best.ok_or(OptimizationError::LineSearchFailed)
-}
-
-/// Full inverse-Hessian BFGS quasi-Newton optimizer (`QuantLib::BFGS`) with strong Wolfe
-/// line search and optional box constraints.
-pub fn minimize_bfgs<F>(
+fn init_grad_box_problem<F: FnMut(&[f64]) -> (f64, Vec<f64>)>(
     start: &[f64],
-    config: &BfgsConfig,
-    mut objective: F,
-) -> Result<OptimizerResult, OptimizationError>
-where
-    F: FnMut(&[f64]) -> (f64, Vec<f64>),
-{
+    lower: &[f64],
+    upper: &[f64],
+    grad_tol: f64,
+    f_tol: f64,
+    max_iterations: usize,
+    max_line_search: usize,
+    armijo_c1: f64,
+    wolfe_c2: f64,
+    invalid_msg: &'static str,
+    objective: F,
+) -> Result<GradBoxState<F>, OptimizationError> {
     let n = start.len();
     if n == 0 {
         return Err(OptimizationError::InvalidConfig(
@@ -1124,39 +1080,70 @@ where
     if start.iter().any(|v| !v.is_finite()) {
         return Err(OptimizationError::NonFiniteEvaluation);
     }
-    if !config.grad_tol.is_finite()
-        || config.grad_tol <= 0.0
-        || !config.f_tol.is_finite()
-        || config.f_tol <= 0.0
-        || config.max_iterations == 0
-        || config.max_line_search == 0
-        || !(0.0 < config.armijo_c1 && config.armijo_c1 < config.wolfe_c2 && config.wolfe_c2 < 1.0)
+    if !grad_tol.is_finite()
+        || grad_tol <= 0.0
+        || !f_tol.is_finite()
+        || f_tol <= 0.0
+        || max_iterations == 0
+        || max_line_search == 0
+        || !(0.0 < armijo_c1 && armijo_c1 < wolfe_c2 && wolfe_c2 < 1.0)
     {
-        return Err(OptimizationError::InvalidConfig(
-            "invalid BFGS tolerances or Wolfe parameters",
-        ));
+        return Err(OptimizationError::InvalidConfig(invalid_msg));
     }
-    let (lo, hi) = validate_optional_bounds(n, &config.lower, &config.upper, false)?;
-
-    let mut evals = 0_usize;
-    let mut eval_fg = |pt: &[f64]| -> Result<(f64, Vec<f64>), OptimizationError> {
-        evals += 1;
-        let (v, g) = objective(pt);
-        if g.len() != n {
-            return Err(OptimizationError::DimensionMismatch {
-                expected: n,
-                actual: g.len(),
-            });
-        }
-        if !v.is_finite() || g.iter().any(|gi| !gi.is_finite()) {
-            return Err(OptimizationError::NonFiniteEvaluation);
-        }
-        Ok((v, g))
+    let (lo, hi) = validate_optional_bounds(n, lower, upper, false)?;
+    let mut eval = CheckedGradEval {
+        f: objective,
+        dim: n,
+        evals: 0,
     };
+    let x = clamp_vec(start, &lo, &hi);
+    let (val, grad) = eval.eval(&x)?;
+    let (pg, pg_norm) = projected_grad_inf(&x, &grad, &lo, &hi);
+    Ok(GradBoxState {
+        lo,
+        hi,
+        eval,
+        x,
+        val,
+        grad,
+        pg,
+        pg_norm,
+    })
+}
 
-    let mut x = clamp_vec(start, &lo, &hi);
-    let (mut val, mut grad) = eval_fg(&x)?;
-    let (mut pg, mut pg_norm) = projected_grad_inf(&x, &grad, &lo, &hi);
+/// Full inverse-Hessian BFGS quasi-Newton optimizer (`QuantLib::BFGS`) with strong Wolfe
+/// line search and optional box constraints.
+pub fn minimize_bfgs<F>(
+    start: &[f64],
+    config: &BfgsConfig,
+    objective: F,
+) -> Result<OptimizerResult, OptimizationError>
+where
+    F: FnMut(&[f64]) -> (f64, Vec<f64>),
+{
+    let n = start.len();
+    let GradBoxState {
+        lo,
+        hi,
+        mut eval,
+        mut x,
+        mut val,
+        mut grad,
+        mut pg,
+        mut pg_norm,
+    } = init_grad_box_problem(
+        start,
+        &config.lower,
+        &config.upper,
+        config.grad_tol,
+        config.f_tol,
+        config.max_iterations,
+        config.max_line_search,
+        config.armijo_c1,
+        config.wolfe_c2,
+        "invalid BFGS tolerances or Wolfe parameters",
+        objective,
+    )?;
 
     // Dense inverse Hessian H (row-major n x n), initialized to identity.
     let mut inv_h = vec![0.0_f64; n * n];
@@ -1211,7 +1198,9 @@ where
             config.armijo_c1,
             config.wolfe_c2,
             config.max_line_search,
-            &mut eval_fg,
+            false,
+            OptimizationError::LineSearchFailed,
+            &mut |pt| eval.eval(pt),
         )?;
 
         let s: Vec<f64> = new_x.iter().zip(&x).map(|(a, b)| a - b).collect();
@@ -1267,7 +1256,7 @@ where
         solution: x,
         objective: val,
         iterations,
-        evaluations: evals,
+        evaluations: eval.evals,
         converged: pg_norm <= config.grad_tol,
     })
 }
@@ -1316,53 +1305,34 @@ impl Default for ConjugateGradientConfig {
 pub fn minimize_conjugate_gradient<F>(
     start: &[f64],
     config: &ConjugateGradientConfig,
-    mut objective: F,
+    objective: F,
 ) -> Result<OptimizerResult, OptimizationError>
 where
     F: FnMut(&[f64]) -> (f64, Vec<f64>),
 {
     let n = start.len();
-    if n == 0 {
-        return Err(OptimizationError::InvalidConfig(
-            "dimension must be positive",
-        ));
-    }
-    if start.iter().any(|v| !v.is_finite()) {
-        return Err(OptimizationError::NonFiniteEvaluation);
-    }
-    if !config.grad_tol.is_finite()
-        || config.grad_tol <= 0.0
-        || !config.f_tol.is_finite()
-        || config.f_tol <= 0.0
-        || config.max_iterations == 0
-        || config.max_line_search == 0
-        || !(0.0 < config.armijo_c1 && config.armijo_c1 < config.wolfe_c2 && config.wolfe_c2 < 1.0)
-    {
-        return Err(OptimizationError::InvalidConfig(
-            "invalid conjugate-gradient tolerances or Wolfe parameters",
-        ));
-    }
-    let (lo, hi) = validate_optional_bounds(n, &config.lower, &config.upper, false)?;
-
-    let mut evals = 0_usize;
-    let mut eval_fg = |pt: &[f64]| -> Result<(f64, Vec<f64>), OptimizationError> {
-        evals += 1;
-        let (v, g) = objective(pt);
-        if g.len() != n {
-            return Err(OptimizationError::DimensionMismatch {
-                expected: n,
-                actual: g.len(),
-            });
-        }
-        if !v.is_finite() || g.iter().any(|gi| !gi.is_finite()) {
-            return Err(OptimizationError::NonFiniteEvaluation);
-        }
-        Ok((v, g))
-    };
-
-    let mut x = clamp_vec(start, &lo, &hi);
-    let (mut val, mut grad) = eval_fg(&x)?;
-    let (mut pg, mut pg_norm) = projected_grad_inf(&x, &grad, &lo, &hi);
+    let GradBoxState {
+        lo,
+        hi,
+        mut eval,
+        mut x,
+        mut val,
+        mut grad,
+        mut pg,
+        mut pg_norm,
+    } = init_grad_box_problem(
+        start,
+        &config.lower,
+        &config.upper,
+        config.grad_tol,
+        config.f_tol,
+        config.max_iterations,
+        config.max_line_search,
+        config.armijo_c1,
+        config.wolfe_c2,
+        "invalid conjugate-gradient tolerances or Wolfe parameters",
+        objective,
+    )?;
     let mut dir = pg.clone();
     let mut iterations = 0_usize;
 
@@ -1391,7 +1361,9 @@ where
             config.armijo_c1,
             config.wolfe_c2,
             config.max_line_search,
-            &mut eval_fg,
+            false,
+            OptimizationError::LineSearchFailed,
+            &mut |pt| eval.eval(pt),
         )?;
 
         let stagnant = (new_val - val).abs() <= config.f_tol * (1.0 + val.abs())
@@ -1436,7 +1408,7 @@ where
         solution: x,
         objective: val,
         iterations,
-        evaluations: evals,
+        evaluations: eval.evals,
         converged: pg_norm <= config.grad_tol,
     })
 }
@@ -1522,7 +1494,7 @@ impl DifferentialEvolutionConfig {
 /// (`QuantLib::DifferentialEvolution`, Price & Storn 1997).
 pub fn minimize_differential_evolution<F: FnMut(&[f64]) -> f64>(
     config: &DifferentialEvolutionConfig,
-    mut objective: F,
+    objective: F,
 ) -> Result<OptimizerResult, OptimizationError> {
     let n = config.lower.len();
     if n == 0 {
@@ -1547,16 +1519,7 @@ pub fn minimize_differential_evolution<F: FnMut(&[f64]) -> f64>(
 
     let pop_size = config.population_size;
     let mut rng = UniformStream::new(config.seed);
-    let mut evals = 0_usize;
-    let mut eval_checked = |x: &[f64]| -> Result<f64, OptimizationError> {
-        evals += 1;
-        let v = objective(x);
-        if !v.is_finite() {
-            Err(OptimizationError::NonFiniteEvaluation)
-        } else {
-            Ok(v)
-        }
-    };
+    let mut eval = CheckedEval::new(objective);
 
     let mut pop = Vec::with_capacity(pop_size);
     let mut costs = Vec::with_capacity(pop_size);
@@ -1566,7 +1529,7 @@ pub fn minimize_differential_evolution<F: FnMut(&[f64]) -> f64>(
         for d in 0..n {
             ind.push(lo[d] + rng.next_u01() * (hi[d] - lo[d]));
         }
-        let c = eval_checked(&ind)?;
+        let c = eval.eval(&ind)?;
         if i == 0 || c < costs[best_idx] {
             best_idx = i;
         }
@@ -1629,7 +1592,7 @@ pub fn minimize_differential_evolution<F: FnMut(&[f64]) -> f64>(
                 }
             }
 
-            let f_trial = eval_checked(&trial)?;
+            let f_trial = eval.eval(&trial)?;
             if f_trial <= costs[i] {
                 next_pop[i].copy_from_slice(&trial);
                 next_costs[i] = f_trial;
@@ -1651,7 +1614,7 @@ pub fn minimize_differential_evolution<F: FnMut(&[f64]) -> f64>(
                 solution: best_x,
                 objective: best_f,
                 iterations: generation,
-                evaluations: evals,
+                evaluations: eval.evals,
                 converged: true,
             });
         }
@@ -1662,7 +1625,7 @@ pub fn minimize_differential_evolution<F: FnMut(&[f64]) -> f64>(
         solution: best_x,
         objective: best_f,
         iterations: config.max_generations,
-        evaluations: evals,
+        evaluations: eval.evals,
         converged: (worst_f - best_f).abs() <= 10.0 * config.f_tol * (1.0 + best_f.abs()),
     })
 }
@@ -1712,7 +1675,7 @@ impl SimulatedAnnealingConfig {
 pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
     start: &[f64],
     config: &SimulatedAnnealingConfig,
-    mut objective: F,
+    objective: F,
 ) -> Result<OptimizerResult, OptimizationError> {
     let n = start.len();
     if n == 0 {
@@ -1760,16 +1723,7 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
     }
 
     let mut rng = UniformStream::new(config.seed);
-    let mut evals = 0_usize;
-    let mut eval_checked = |pt: &[f64]| -> Result<f64, OptimizationError> {
-        evals += 1;
-        let v = objective(pt);
-        if !v.is_finite() {
-            Err(OptimizationError::NonFiniteEvaluation)
-        } else {
-            Ok(v)
-        }
-    };
+    let mut eval = CheckedEval::new(objective);
 
     let x0 = clamp_vec(start, &lo, &hi);
     let spans: Vec<f64> = (0..n)
@@ -1796,16 +1750,16 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
         verts
     };
 
-    fn eval_simplex<E: FnMut(&[f64]) -> Result<f64, OptimizationError>>(
+    fn eval_simplex<F: FnMut(&[f64]) -> f64>(
         vertices: &[Vec<f64>],
         values: &mut Vec<f64>,
         best_x: &mut Vec<f64>,
         best_f: &mut f64,
-        eval_checked: &mut E,
+        eval: &mut CheckedEval<F>,
     ) -> Result<(), OptimizationError> {
         values.clear();
         for v in vertices {
-            let fv = eval_checked(v)?;
+            let fv = eval.eval(v)?;
             if fv < *best_f {
                 *best_f = fv;
                 best_x.clone_from(v);
@@ -1819,13 +1773,7 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
     let mut values = Vec::with_capacity(n + 1);
     let mut best_x = x0;
     let mut best_f = f64::INFINITY;
-    eval_simplex(
-        &vertices,
-        &mut values,
-        &mut best_x,
-        &mut best_f,
-        &mut eval_checked,
-    )?;
+    eval_simplex(&vertices, &mut values, &mut best_x, &mut best_f, &mut eval)?;
 
     let mut curr_x = best_x.clone();
     let mut curr_f = best_f;
@@ -1838,13 +1786,7 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
         if temp <= 1e-12 && !quench_reseeded {
             quench_reseeded = true;
             vertices = build_simplex(&best_x, 0.05);
-            eval_simplex(
-                &vertices,
-                &mut values,
-                &mut best_x,
-                &mut best_f,
-                &mut eval_checked,
-            )?;
+            eval_simplex(&vertices, &mut values, &mut best_x, &mut best_f, &mut eval)?;
         } else if temp > 1e-12 {
             // Boltzmann-Metropolis basin-hopping proposal + simplex re-inflation if prematurely collapsed.
             let t_ratio = if config.initial_temperature > 0.0 {
@@ -1863,7 +1805,7 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
                     p_try[j] = curr_x[j];
                 }
             }
-            let f_prop = eval_checked(&p_try)?;
+            let f_prop = eval.eval(&p_try)?;
             iteration += 1;
             if f_prop < best_f {
                 best_f = f_prop;
@@ -1880,13 +1822,7 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
                     &best_x
                 };
                 vertices = build_simplex(anchor, 0.25 * hop_scale);
-                eval_simplex(
-                    &vertices,
-                    &mut values,
-                    &mut best_x,
-                    &mut best_f,
-                    &mut eval_checked,
-                )?;
+                eval_simplex(&vertices, &mut values, &mut best_x, &mut best_f, &mut eval)?;
             }
         }
 
@@ -1938,7 +1874,7 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
                     solution: best_x,
                     objective: best_f,
                     iterations: iteration,
-                    evaluations: evals,
+                    evaluations: eval.evals,
                     converged: s_size <= config.x_tol,
                 });
             }
@@ -1957,7 +1893,7 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
                     p_try[j] = (sum[j] * fac1 - vertices[ihi][j] * fac2).clamp(lo[j], hi[j]);
                 }
                 let y_try = if in_box(&p_try, &lo, &hi) {
-                    eval_checked(&p_try)?
+                    eval.eval(&p_try)?
                 } else {
                     f64::MAX * 0.25
                 };
@@ -2017,7 +1953,7 @@ pub fn minimize_simulated_annealing<F: FnMut(&[f64]) -> f64>(
                             for j in 0..n {
                                 vertices[i][j] = 0.5 * (vertices[i][j] + v_lo[j]);
                             }
-                            let fv = eval_checked(&vertices[i])?;
+                            let fv = eval.eval(&vertices[i])?;
                             if fv < best_f {
                                 best_f = fv;
                                 best_x.clone_from(&vertices[i]);
@@ -2091,7 +2027,7 @@ impl ParticleSwarmConfig {
 /// (`QuantLib::ParticleSwarmOptimization`, Clerc & Kennedy 2002).
 pub fn minimize_particle_swarm<F: FnMut(&[f64]) -> f64>(
     config: &ParticleSwarmConfig,
-    mut objective: F,
+    objective: F,
 ) -> Result<OptimizerResult, OptimizationError> {
     let n = config.lower.len();
     if n == 0 {
@@ -2118,16 +2054,7 @@ pub fn minimize_particle_swarm<F: FnMut(&[f64]) -> f64>(
 
     let m = config.swarm_size;
     let mut rng = UniformStream::new(config.seed);
-    let mut evals = 0_usize;
-    let mut eval_checked = |pt: &[f64]| -> Result<f64, OptimizationError> {
-        evals += 1;
-        let v = objective(pt);
-        if !v.is_finite() {
-            Err(OptimizationError::NonFiniteEvaluation)
-        } else {
-            Ok(v)
-        }
-    };
+    let mut eval = CheckedEval::new(objective);
 
     let mut pos = Vec::with_capacity(m);
     let mut vel = Vec::with_capacity(m);
@@ -2144,7 +2071,7 @@ pub fn minimize_particle_swarm<F: FnMut(&[f64]) -> f64>(
             x_i.push(lo[d] + rng.next_u01() * span);
             v_i.push((rng.next_u01() - 0.5) * span * 0.25);
         }
-        let f_i = eval_checked(&x_i)?;
+        let f_i = eval.eval(&x_i)?;
         if f_i < g_best_f {
             g_best_f = f_i;
             g_best_x.copy_from_slice(&x_i);
@@ -2186,7 +2113,7 @@ pub fn minimize_particle_swarm<F: FnMut(&[f64]) -> f64>(
             }
             max_dist = max_dist.max(dist_sq.sqrt());
 
-            let f_i = eval_checked(&pos[i])?;
+            let f_i = eval.eval(&pos[i])?;
             if f_i < p_best_f[i] {
                 p_best_f[i] = f_i;
                 p_best_x[i].copy_from_slice(&pos[i]);
@@ -2207,7 +2134,7 @@ pub fn minimize_particle_swarm<F: FnMut(&[f64]) -> f64>(
                 solution: g_best_x,
                 objective: g_best_f,
                 iterations: iter,
-                evaluations: evals,
+                evaluations: eval.evals,
                 converged: max_dist <= 1e-4 || stagnant_iters >= 40,
             });
         }
@@ -2217,7 +2144,7 @@ pub fn minimize_particle_swarm<F: FnMut(&[f64]) -> f64>(
         solution: g_best_x,
         objective: g_best_f,
         iterations: config.max_iterations,
-        evaluations: evals,
+        evaluations: eval.evals,
         converged: false,
     })
 }

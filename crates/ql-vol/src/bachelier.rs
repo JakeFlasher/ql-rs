@@ -1,6 +1,6 @@
-use crate::black::VolError;
+use crate::black::{VolError, bracket_otm_vol_brent};
 use implied_vol::{DefaultSpecialFn, ImpliedNormalVolatility};
-use ql_ad::{Real, ift_lift_1d};
+use ql_ad::{Real, ift_lift_1d, try_ift_lift_1d};
 const FRAC_1_SQRT_2PI: f64 = 0.3989422804014327;
 pub fn bachelier_price<T: Real>(
     forward: T,
@@ -68,6 +68,83 @@ pub fn implied_normal_vol<T: Real>(
     let vega = sq * d.norm_pdf();
     let volga = vega * d * d / ss;
     Ok(ift_lift_1d(sigma, residual, vega, volga.val()))
+}
+
+pub(crate) fn bachelier_otm_primal_implied_vol(
+    forward: f64,
+    strike: f64,
+    expiry: f64,
+    otm_price: f64,
+    is_call: bool,
+    newton_polish_steps: usize,
+) -> Result<f64, VolError> {
+    if otm_price <= 0.0 {
+        return Err(VolError::SolverFailed);
+    }
+    let mut sigma = if let Some(v) = ImpliedNormalVolatility::builder()
+        .forward(forward)
+        .strike(strike)
+        .expiry(expiry)
+        .option_price(otm_price)
+        .is_call(is_call)
+        .build()
+        .and_then(|x| x.calculate::<DefaultSpecialFn>())
+        && v.is_finite()
+        && v > 0.0
+    {
+        v
+    } else {
+        let init_hi = ((otm_price + (forward - strike).abs()) * 4.0 / expiry.sqrt()).max(1e-2);
+        bracket_otm_vol_brent(init_hi, otm_price, 1e-15, 120, |v| {
+            bachelier_price(forward, strike, v, expiry, 1.0, is_call)
+        })?
+    };
+    if newton_polish_steps > 0 {
+        let sq = expiry.sqrt();
+        for _ in 0..newton_polish_steps {
+            let err = bachelier_price(forward, strike, sigma, expiry, 1.0, is_call) - otm_price;
+            let d = (forward - strike) / (sigma * sq);
+            let vega = sq * d.norm_pdf();
+            if vega <= 1e-24 {
+                break;
+            }
+            let next = sigma - err / vega;
+            if next > 0.0 && next.is_finite() {
+                sigma = next;
+            }
+        }
+    }
+    Ok(sigma)
+}
+
+pub(crate) fn lift_bachelier_otm_vol<T: Real>(
+    forward: T,
+    strike: T,
+    expiry: T,
+    otm_price: T,
+    is_call: bool,
+    newton_polish_steps: usize,
+) -> Result<T, VolError> {
+    let sigma = bachelier_otm_primal_implied_vol(
+        forward.val(),
+        strike.val(),
+        expiry.val(),
+        otm_price.val(),
+        is_call,
+        newton_polish_steps,
+    )?;
+    let ss = T::from_f64(sigma);
+    let sq = expiry.sqrt();
+    let d = (forward - strike) / (ss * sq);
+    let vega = sq * d.norm_pdf();
+    let volga = (vega * d * d / ss).val();
+    try_ift_lift_1d(
+        sigma,
+        |v| bachelier_price(forward, strike, v, expiry, T::one(), is_call) - otm_price,
+        vega,
+        volga,
+    )
+    .map_err(|_| VolError::SolverFailed)
 }
 /// At positive-time deterministic ATM, delta/gamma are undefined; vega
 /// retains the fixed-ATM right-volatility derivative.

@@ -1,18 +1,11 @@
+mod common;
+use common::{d, near};
 use ql_ad::Dual;
 use ql_inflation::{
     CpiInterpolation::{Flat, Linear},
     DatedCpiError, MonthlyCpiIndex, QuarterlyCpiHistory, QuarterlyCpiIndex,
     QuarterlyCpiObservation, cpi_quarter_offset, cpi_quarter_period, cpi_quarter_start,
 };
-use ql_time::Date;
-
-fn d(y: i32, m: u8, day: u8) -> Date {
-    Date::from_ymd(y, m, day).unwrap()
-}
-
-fn near(a: f64, b: f64, tol: f64) {
-    assert!((a - b).abs() <= tol, "{a} vs {b} (tol={tol})");
-}
 
 #[test]
 fn global_monthly_cpi_presets_match_quantlib_region_names_and_lags() {

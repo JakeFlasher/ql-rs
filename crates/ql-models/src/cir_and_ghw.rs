@@ -5,6 +5,139 @@ use ql_curves::YieldTermStructure;
 use ql_math::quadrature::gauss_legendre;
 use ql_math::{MathError, brent_solve_ad_analytic};
 
+#[inline]
+fn option_payoff<T: Real>(spot: T, strike: T, is_call: bool) -> T {
+    if is_call {
+        (spot - strike).max_val(T::zero())
+    } else {
+        (strike - spot).max_val(T::zero())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cir_zcb_call_put_core<T: Real>(
+    base: &CirShortRateParams<T>,
+    p_t: T,
+    p_s: T,
+    expiry: f64,
+    maturity: f64,
+    strike: T,
+    is_call: bool,
+    eff_strike_fn: impl FnOnce() -> T,
+) -> T {
+    if expiry < 1e-14 {
+        return option_payoff(p_s, strike, is_call);
+    }
+    if base.sigma.val().abs() < 1e-12 || (maturity - expiry) < 1e-14 {
+        return option_payoff(p_s, strike * p_t, is_call);
+    }
+
+    let a_cir = base.a_factor(expiry, maturity);
+    let b = base.b_factor(expiry, maturity);
+    let eff_strike = eff_strike_fn();
+    if eff_strike.val() >= a_cir.val() {
+        return if is_call {
+            T::zero()
+        } else {
+            (strike * p_t - p_s).max_val(T::zero())
+        };
+    }
+
+    let sig2 = base.sigma * base.sigma;
+    let h = (base.kappa * base.kappa + sig2 * 2.0).sqrt();
+    let e_mht = (-h * T::from_f64(expiry)).exp();
+    let one_m_e = T::one() - e_mht;
+    // rho = 2*h / (sigma^2 * (e^{h*t} - 1)) = 2*h * e^{-h*t} / (sigma^2 * (1 - e^{-h*t}))
+    // rho_exp_ht = rho * e^{h*t} = 2*h / (sigma^2 * (1 - e^{-h*t}))
+    let rho_exp_ht = h * 2.0 / (sig2 * one_m_e);
+    let rho = rho_exp_ht * e_mht;
+    let psi = (base.kappa + h) / sig2;
+
+    let df = base.kappa * base.theta * 4.0 / sig2;
+    let ncps = rho * rho_exp_ht * base.r0 * 2.0 / (rho + psi + b);
+    let ncpt = rho * rho_exp_ht * base.r0 * 2.0 / (rho + psi);
+
+    let z = (a_cir / eff_strike).ln() / b;
+    let call = p_s * nc_chi2_cdf(df, ncps, z * (rho + psi + b) * 2.0)
+        - strike * p_t * nc_chi2_cdf(df, ncpt, z * (rho + psi) * 2.0);
+    if is_call {
+        call.max_val(T::zero())
+    } else {
+        (call - p_s + strike * p_t).max_val(T::zero())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn jamshidian_cir_bond_option<T: Real>(
+    active: &[(f64, T, T, T)],
+    p_exp: T,
+    pv_flows: T,
+    expiry: f64,
+    sigma: T,
+    strike: T,
+    is_call: bool,
+    price_zcb_opt: impl Fn(f64, T) -> T,
+) -> Result<T, MathError> {
+    if active.is_empty() {
+        return Ok(T::zero());
+    }
+    if expiry < 1e-14 || sigma.val().abs() < 1e-12 {
+        return Ok(option_payoff(pv_flows, strike * p_exp, is_call));
+    }
+
+    let max_bond_price: T = active
+        .iter()
+        .map(|&(_, ci, ai, _)| ci * ai)
+        .fold(T::zero(), |acc, x| acc + x);
+
+    if strike.val() <= 0.0 {
+        return Ok(if is_call {
+            pv_flows - strike * p_exp
+        } else {
+            T::zero()
+        });
+    }
+    if strike.val() >= max_bond_price.val() {
+        return Ok(if is_call {
+            T::zero()
+        } else {
+            (strike * p_exp - pv_flows).max_val(T::zero())
+        });
+    }
+
+    let f = |r: T| -> T {
+        let mut sum = T::zero();
+        for &(_, ci, ai, bi) in active {
+            sum += ci * ai * (-bi * r).exp();
+        }
+        sum - strike
+    };
+
+    let mut hi = 0.25_f64;
+    while f(T::from_f64(hi)).val() > 0.0 && hi < 1e6 {
+        hi *= 2.0;
+    }
+
+    let derivatives = |r: f64| -> (T, f64) {
+        let mut fx = T::zero();
+        let mut fxx = 0.0;
+        for &(_, ci, ai, bi) in active {
+            let term = ci * ai * (-bi * T::from_f64(r)).exp();
+            fx -= term * bi;
+            fxx += term.val() * bi.val() * bi.val();
+        }
+        (fx, fxx)
+    };
+
+    let r_star = brent_solve_ad_analytic(f, derivatives, 0.0, hi, 1e-13, 200)?;
+    let mut total = T::zero();
+    for &(ti, ci, ai, bi) in active {
+        let ki = ai * (-bi * r_star).exp();
+        total += ci * price_zcb_opt(ti, ki);
+    }
+    Ok(total)
+}
+
 // =============================================================================
 // 1. Cox–Ingersoll–Ross (1985) Short-Rate Engine (`QuantLib::CoxIngersollRoss`)
 // =============================================================================
@@ -118,54 +251,7 @@ impl<T: Real> CirShortRateParams<T> {
         );
         let p_t = self.discount_factor(expiry);
         let p_s = self.discount_factor(maturity);
-        if expiry < 1e-14 {
-            return if is_call {
-                (p_s - strike).max_val(T::zero())
-            } else {
-                (strike - p_s).max_val(T::zero())
-            };
-        }
-        if self.sigma.val().abs() < 1e-12 || (maturity - expiry) < 1e-14 {
-            return if is_call {
-                (p_s - strike * p_t).max_val(T::zero())
-            } else {
-                (strike * p_t - p_s).max_val(T::zero())
-            };
-        }
-
-        let a_ts = self.a_factor(expiry, maturity);
-        let b_ts = self.b_factor(expiry, maturity);
-        // Since r_{expiry} >= 0, P(expiry, maturity) <= A(expiry, maturity) almost surely.
-        if strike.val() >= a_ts.val() {
-            return if is_call {
-                T::zero()
-            } else {
-                (strike * p_t - p_s).max_val(T::zero())
-            };
-        }
-
-        let sig2 = self.sigma * self.sigma;
-        let h = (self.kappa * self.kappa + sig2 * 2.0).sqrt();
-        let e_mht = (-h * T::from_f64(expiry)).exp();
-        let one_m_e = T::one() - e_mht;
-        // rho = 2*h / (sigma^2 * (e^{h*t} - 1)) = 2*h * e^{-h*t} / (sigma^2 * (1 - e^{-h*t}))
-        // rho_exp_ht = rho * e^{h*t} = 2*h / (sigma^2 * (1 - e^{-h*t}))
-        let rho_exp_ht = h * 2.0 / (sig2 * one_m_e);
-        let rho = rho_exp_ht * e_mht;
-        let psi = (self.kappa + h) / sig2;
-
-        let df = self.kappa * self.theta * 4.0 / sig2;
-        let ncps = rho * rho_exp_ht * self.r0 * 2.0 / (rho + psi + b_ts);
-        let ncpt = rho * rho_exp_ht * self.r0 * 2.0 / (rho + psi);
-
-        let z = (a_ts / strike).ln() / b_ts;
-        let call = p_s * nc_chi2_cdf(df, ncps, z * (rho + psi + b_ts) * 2.0)
-            - strike * p_t * nc_chi2_cdf(df, ncpt, z * (rho + psi) * 2.0);
-        if is_call {
-            call.max_val(T::zero())
-        } else {
-            (call - p_s + strike * p_t).max_val(T::zero())
-        }
+        cir_zcb_call_put_core(self, p_t, p_s, expiry, maturity, strike, is_call, || strike)
     }
 
     /// Analytical CIR caplet (`is_caplet = true`) or floorlet (`is_caplet = false`)
@@ -261,75 +347,22 @@ pub fn price_cir_bond_option<T: Real>(
             (ti, ci, ai, bi)
         })
         .collect();
-    if active.is_empty() {
-        return Ok(T::zero());
-    }
-
     let p_exp = params.discount_factor(expiry);
     let pv_flows: T = active
         .iter()
         .map(|&(ti, ci, _, _)| ci * params.discount_factor(ti))
         .fold(T::zero(), |acc, x| acc + x);
 
-    if expiry < 1e-14 || params.sigma.val().abs() < 1e-12 {
-        return Ok(if is_call {
-            (pv_flows - strike * p_exp).max_val(T::zero())
-        } else {
-            (strike * p_exp - pv_flows).max_val(T::zero())
-        });
-    }
-
-    let max_bond_price: T = active
-        .iter()
-        .map(|&(_, ci, ai, _)| ci * ai)
-        .fold(T::zero(), |acc, x| acc + x);
-
-    if strike.val() <= 0.0 {
-        return Ok(if is_call {
-            pv_flows - strike * p_exp
-        } else {
-            T::zero()
-        });
-    }
-    if strike.val() >= max_bond_price.val() {
-        return Ok(if is_call {
-            T::zero()
-        } else {
-            (strike * p_exp - pv_flows).max_val(T::zero())
-        });
-    }
-
-    let f = |r: T| -> T {
-        let mut sum = T::zero();
-        for &(_, ci, ai, bi) in &active {
-            sum += ci * ai * (-bi * r).exp();
-        }
-        sum - strike
-    };
-
-    let mut hi = 0.25_f64;
-    while f(T::from_f64(hi)).val() > 0.0 && hi < 1e6 {
-        hi *= 2.0;
-    }
-
-    let derivatives = |r: f64| -> (T, f64) {
-        let mut fx = T::zero();
-        let mut fxx = 0.0;
-        for &(_, ci, ai, bi) in &active {
-            let term = ci * ai * (-bi * T::from_f64(r)).exp();
-            fx -= term * bi;
-            fxx += term.val() * bi.val() * bi.val();
-        }
-        (fx, fxx)
-    };
-
-    let r_star = brent_solve_ad_analytic(f, derivatives, 0.0, hi, 1e-13, 200)?;
-    let mut total = T::zero();
-    for &(ti, ci, ai, bi) in &active {
-        let ki = ai * (-bi * r_star).exp();
-        total += ci * params.zcb_call_put(expiry, ti, ki, is_call);
-    }
-    Ok(total)
+    jamshidian_cir_bond_option(
+        &active,
+        p_exp,
+        pv_flows,
+        expiry,
+        params.sigma,
+        strike,
+        is_call,
+        |ti, ki| params.zcb_call_put(expiry, ti, ki, is_call),
+    )
 }
 
 // =============================================================================
@@ -445,56 +478,12 @@ impl<T: Real> ExtendedCirModel<T> {
         );
         let p_t = curve.discount_factor(expiry);
         let p_s = curve.discount_factor(maturity);
-        if expiry < 1e-14 {
-            return if is_call {
-                (p_s - strike).max_val(T::zero())
-            } else {
-                (strike - p_s).max_val(T::zero())
-            };
-        }
-        if self.sigma.val().abs() < 1e-12 || (maturity - expiry) < 1e-14 {
-            return if is_call {
-                (p_s - strike * p_t).max_val(T::zero())
-            } else {
-                (strike * p_t - p_s).max_val(T::zero())
-            };
-        }
-
         let base = self.base_cir();
-        let a_cir = base.a_factor(expiry, maturity);
-        let b = base.b_factor(expiry, maturity);
-        let discount_shift =
-            (p_t * base.discount_factor(maturity)) / (p_s * base.discount_factor(expiry));
-        let eff_strike = strike * discount_shift;
-        if eff_strike.val() >= a_cir.val() {
-            return if is_call {
-                T::zero()
-            } else {
-                (strike * p_t - p_s).max_val(T::zero())
-            };
-        }
-
-        let sig2 = self.sigma * self.sigma;
-        let h = (self.kappa * self.kappa + sig2 * 2.0).sqrt();
-        let e_mht = (-h * T::from_f64(expiry)).exp();
-        let one_m_e = T::one() - e_mht;
-        let rho_exp_ht = h * 2.0 / (sig2 * one_m_e);
-        let rho = rho_exp_ht * e_mht;
-        let psi = (self.kappa + h) / sig2;
-
-        // Note: r_0 - phi(0) == x_0 identically!
-        let df = self.kappa * self.theta * 4.0 / sig2;
-        let ncps = rho * rho_exp_ht * self.x0 * 2.0 / (rho + psi + b);
-        let ncpt = rho * rho_exp_ht * self.x0 * 2.0 / (rho + psi);
-
-        let z = (a_cir / eff_strike).ln() / b;
-        let call = p_s * nc_chi2_cdf(df, ncps, z * (rho + psi + b) * 2.0)
-            - strike * p_t * nc_chi2_cdf(df, ncpt, z * (rho + psi) * 2.0);
-        if is_call {
-            call.max_val(T::zero())
-        } else {
-            (call - p_s + strike * p_t).max_val(T::zero())
-        }
+        cir_zcb_call_put_core(&base, p_t, p_s, expiry, maturity, strike, is_call, || {
+            let discount_shift =
+                (p_t * base.discount_factor(maturity)) / (p_s * base.discount_factor(expiry));
+            strike * discount_shift
+        })
     }
 
     /// Jamshidian (1989) coupon-bond option decomposition under `ExtendedCirModel` (`CIR++`).
@@ -525,74 +514,21 @@ impl<T: Real> ExtendedCirModel<T> {
                 (ti, ci, a_tilde, b_i)
             })
             .collect();
-        if active.is_empty() {
-            return Ok(T::zero());
-        }
-
         let pv_flows: T = active
             .iter()
             .map(|&(ti, ci, _, _)| ci * curve.discount_factor(ti))
             .fold(T::zero(), |acc, x| acc + x);
 
-        if expiry < 1e-14 || self.sigma.val().abs() < 1e-12 {
-            return Ok(if is_call {
-                (pv_flows - strike * p_t).max_val(T::zero())
-            } else {
-                (strike * p_t - pv_flows).max_val(T::zero())
-            });
-        }
-
-        let max_bond_price: T = active
-            .iter()
-            .map(|&(_, ci, a_tilde, _)| ci * a_tilde)
-            .fold(T::zero(), |acc, x| acc + x);
-
-        if strike.val() <= 0.0 {
-            return Ok(if is_call {
-                pv_flows - strike * p_t
-            } else {
-                T::zero()
-            });
-        }
-        if strike.val() >= max_bond_price.val() {
-            return Ok(if is_call {
-                T::zero()
-            } else {
-                (strike * p_t - pv_flows).max_val(T::zero())
-            });
-        }
-
-        let f = |x: T| -> T {
-            let mut sum = T::zero();
-            for &(_, ci, a_tilde, bi) in &active {
-                sum += ci * a_tilde * (-bi * x).exp();
-            }
-            sum - strike
-        };
-
-        let mut hi = 0.25_f64;
-        while f(T::from_f64(hi)).val() > 0.0 && hi < 1e6 {
-            hi *= 2.0;
-        }
-
-        let derivatives = |x: f64| -> (T, f64) {
-            let mut fx = T::zero();
-            let mut fxx = 0.0;
-            for &(_, ci, a_tilde, bi) in &active {
-                let term = ci * a_tilde * (-bi * T::from_f64(x)).exp();
-                fx -= term * bi;
-                fxx += term.val() * bi.val() * bi.val();
-            }
-            (fx, fxx)
-        };
-
-        let x_star = brent_solve_ad_analytic(f, derivatives, 0.0, hi, 1e-13, 200)?;
-        let mut total = T::zero();
-        for &(ti, ci, a_tilde, bi) in &active {
-            let ki = a_tilde * (-bi * x_star).exp();
-            total += ci * self.zcb_call_put(curve, expiry, ti, ki, is_call);
-        }
-        Ok(total)
+        jamshidian_cir_bond_option(
+            &active,
+            p_t,
+            pv_flows,
+            expiry,
+            self.sigma,
+            strike,
+            is_call,
+            |ti, ki| self.zcb_call_put(curve, expiry, ti, ki, is_call),
+        )
     }
 }
 
@@ -765,6 +701,20 @@ impl<T: Real> GhwTrinomialTree<T> {
         self.discount_bond_slice(0, maturity_step)[0]
     }
 
+    fn rollback_bond_option(
+        &self,
+        expiry_step: usize,
+        bond_vals: Vec<T>,
+        strike: T,
+        is_call: bool,
+    ) -> T {
+        let payoff: Vec<T> = bond_vals
+            .into_iter()
+            .map(|p| option_payoff(p, strike, is_call))
+            .collect();
+        self.rollback_to_zero(expiry_step, &payoff)
+    }
+
     /// European Call or Put at `expiry_step` on a zero-coupon bond maturing at `maturity_step`.
     pub fn zcb_option(
         &self,
@@ -774,17 +724,7 @@ impl<T: Real> GhwTrinomialTree<T> {
         is_call: bool,
     ) -> T {
         let bond_slice = self.discount_bond_slice(expiry_step, maturity_step);
-        let payoff: Vec<T> = bond_slice
-            .into_iter()
-            .map(|p| {
-                if is_call {
-                    (p - strike).max_val(T::zero())
-                } else {
-                    (strike - p).max_val(T::zero())
-                }
-            })
-            .collect();
-        self.rollback_to_zero(expiry_step, &payoff)
+        self.rollback_bond_option(expiry_step, bond_slice, strike, is_call)
     }
 
     /// European Call or Put at `expiry_step` on a coupon-bearing bond with `(step_idx, amount)`
@@ -805,37 +745,24 @@ impl<T: Real> GhwTrinomialTree<T> {
         if max_step <= expiry_step {
             return T::zero();
         }
-        let mut bond_vals = vec![T::zero(); self.level_size(max_step)];
-        for &(s, amt) in cashflows {
-            if s == max_step {
-                for v in &mut bond_vals {
-                    *v += amt;
-                }
-            }
-        }
-        for step in (expiry_step..max_step).rev() {
-            bond_vals = self.rollback_step(step, &bond_vals);
-            if step > expiry_step {
-                for &(s, amt) in cashflows {
-                    if s == step {
-                        for v in &mut bond_vals {
-                            *v += amt;
-                        }
+        let add_at = |step: usize, vals: &mut [T]| {
+            for &(s, amt) in cashflows {
+                if s == step {
+                    for v in vals.iter_mut() {
+                        *v += amt;
                     }
                 }
             }
+        };
+        let mut bond_vals = vec![T::zero(); self.level_size(max_step)];
+        add_at(max_step, &mut bond_vals);
+        for step in (expiry_step..max_step).rev() {
+            bond_vals = self.rollback_step(step, &bond_vals);
+            if step > expiry_step {
+                add_at(step, &mut bond_vals);
+            }
         }
-        let opt_payoff: Vec<T> = bond_vals
-            .into_iter()
-            .map(|p| {
-                if is_call {
-                    (p - strike).max_val(T::zero())
-                } else {
-                    (strike - p).max_val(T::zero())
-                }
-            })
-            .collect();
-        self.rollback_to_zero(expiry_step, &opt_payoff)
+        self.rollback_bond_option(expiry_step, bond_vals, strike, is_call)
     }
 }
 
@@ -924,45 +851,37 @@ impl<T: Real> GeneralizedHullWhite<T> {
         pts.windows(2).map(|w| (w[0], w[1])).collect()
     }
 
-    /// Gurrieri–Nakabayashi–Wong (2009) analytical `B(t, T) = \int_t^T \exp(-\int_t^u a(s) ds) du`
-    /// (`QuantLib::GeneralizedHullWhite::B`, exact for `Arithmetic` Hull–White).
-    pub fn analytic_hw_b(&self, t: f64, big_t: f64) -> T {
+    fn integrate_subintervals(&self, t: f64, big_t: f64, integrand: impl Fn(f64) -> T) -> T {
         if big_t <= t {
             return T::zero();
         }
         let rule = gauss_legendre(24);
-        let mut b = T::zero();
+        let mut sum = T::zero();
         for (left, right) in self.subintervals(t, big_t) {
             let mid = 0.5 * (left + right);
             let half = 0.5 * (right - left);
             for (&node, &weight) in rule.nodes().iter().zip(rule.weights().iter()) {
                 let u = mid + half * node;
-                let int_a = self.speed.integrate(t, u);
-                b += (-int_a).exp() * (half * weight);
+                sum += integrand(u) * (half * weight);
             }
         }
-        b
+        sum
+    }
+
+    /// Gurrieri–Nakabayashi–Wong (2009) analytical `B(t, T) = \int_t^T \exp(-\int_t^u a(s) ds) du`
+    /// (`QuantLib::GeneralizedHullWhite::B`, exact for `Arithmetic` Hull–White).
+    pub fn analytic_hw_b(&self, t: f64, big_t: f64) -> T {
+        self.integrate_subintervals(t, big_t, |u| (-self.speed.integrate(t, u)).exp())
     }
 
     /// Gurrieri–Nakabayashi–Wong (2009) analytical short-rate variance
     /// `V(t, T) = \int_t^T \sigma(u)^2 \exp(-2 \int_u^T a(s) ds) du` (`QuantLib::GeneralizedHullWhite::V`).
     pub fn analytic_hw_v(&self, t: f64, big_t: f64) -> T {
-        if big_t <= t {
-            return T::zero();
-        }
-        let rule = gauss_legendre(24);
-        let mut v = T::zero();
-        for (left, right) in self.subintervals(t, big_t) {
-            let mid = 0.5 * (left + right);
-            let half = 0.5 * (right - left);
-            for (&node, &weight) in rule.nodes().iter().zip(rule.weights().iter()) {
-                let u = mid + half * node;
-                let sig = self.vol.eval(u);
-                let int_a = self.speed.integrate(u, big_t);
-                v += sig * sig * (-int_a * 2.0).exp() * (half * weight);
-            }
-        }
-        v
+        self.integrate_subintervals(t, big_t, |u| {
+            let sig = self.vol.eval(u);
+            let int_a = self.speed.integrate(u, big_t);
+            sig * sig * (-int_a * 2.0).exp()
+        })
     }
 
     /// Analytical zero-coupon bond Call/Put for `Arithmetic` Generalized Hull–White
@@ -983,21 +902,13 @@ impl<T: Real> GeneralizedHullWhite<T> {
         let pe = curve.discount_factor(expiry);
         let pm = curve.discount_factor(maturity);
         if expiry <= 0.0 || maturity <= expiry {
-            return if is_call {
-                (pm - strike * pe).max_val(T::zero())
-            } else {
-                (strike * pe - pm).max_val(T::zero())
-            };
+            return option_payoff(pm, strike * pe, is_call);
         }
         let b_tt = self.analytic_hw_b(expiry, maturity);
         let v_r = self.analytic_hw_v(0.0, expiry);
         let sigma_p = b_tt * v_r.max_val(T::zero()).sqrt();
         if sigma_p.val() <= 1e-15 {
-            return if is_call {
-                (pm - strike * pe).max_val(T::zero())
-            } else {
-                (strike * pe - pm).max_val(T::zero())
-            };
+            return option_payoff(pm, strike * pe, is_call);
         }
         let h = ((pm / (pe * strike)).ln() + sigma_p * sigma_p * 0.5) / sigma_p;
         if is_call {

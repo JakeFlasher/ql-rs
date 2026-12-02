@@ -1,3 +1,5 @@
+mod common;
+use common::{d, near};
 use ql_ad::{Dual, Dual2, Real};
 use ql_curves::{FlatForwardCurve, SwapPayment, SwapValuationDates, YieldTermStructure};
 use ql_inflation::*;
@@ -6,18 +8,6 @@ use ql_time::{
     ScheduleBuilder, Thirty360Convention,
 };
 use std::sync::Arc;
-
-fn d(y: i32, m: u8, day: u8) -> Date {
-    Date::from_ymd(y, m, day).unwrap()
-}
-
-fn near(actual: f64, expected: f64, tol: f64) {
-    assert!(
-        actual.is_finite() && (actual - expected).abs() <= tol,
-        "actual={actual} vs expected={expected} (diff={}, tol={tol})",
-        (actual - expected).abs()
-    );
-}
 
 struct QlUkYoyFixture {
     eval_date: Date,

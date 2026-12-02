@@ -1,10 +1,8 @@
 //! Swaps on dated term IBOR fixings. Projection, discount, and accrual clocks are independent.
-mod helper;
 use crate::{
     IborCoupon, IborCouponConvention, IborCouponError, IborTiming, IndexMarket, SwapPayment,
     SwapType, SwapValuationDates,
 };
-pub use helper::DatedIborSwapRateHelper;
 use ql_ad::Real;
 use ql_curves::{CashflowDiscount, DatedCashflowError};
 use ql_curves::{RateIndex, YieldTermStructure};
@@ -247,3 +245,9 @@ impl DatedIborSwap {
         })
     }
 }
+
+crate::dated_swap_helper::dated_swap_rate_helper!(
+    DatedIborSwapRateHelper,
+    DatedIborSwap,
+    DatedIborError
+);

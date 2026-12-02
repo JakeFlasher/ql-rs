@@ -333,6 +333,16 @@ impl fmt::Display for Currency {
     }
 }
 
+macro_rules! define_currencies {
+    ($($ident:ident => ($name:expr, $code:expr, $num:expr, $sym:expr, $frac_sym:expr, $fracs:expr, $round:expr);)*) => {
+        $(
+            pub const $ident: Self = Self::spec($name, $code, $num, $sym, $frac_sym, $fracs, $round);
+        )*
+        /// Built-in ISO currency catalog covering Americas, Europe, Asia, Oceania, and Africa.
+        pub const CATALOG: &'static [Self] = &[$(Self::$ident),*];
+    };
+}
+
 impl Currency {
     const fn spec(
         name: &str,
@@ -464,320 +474,53 @@ impl Currency {
         Money::new(self, value)
     }
 
-    // ---- Americas (`ql/currencies/america.cpp`) ----
-    pub const USD: Self = Self::spec(
-        "U.S. dollar",
-        "USD",
-        840,
-        "$",
-        "\u{00A2}",
-        100,
-        Rounding::none(),
-    );
-    pub const CAD: Self = Self::spec(
-        "Canadian dollar",
-        "CAD",
-        124,
-        "Can$",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const MXN: Self = Self::spec(
-        "Mexican peso",
-        "MXN",
-        484,
-        "Mex$",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const BRL: Self = Self::spec(
-        "Brazilian real",
-        "BRL",
-        986,
-        "R$",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const ARS: Self = Self::spec("Argentinian peso", "ARS", 32, "", "", 100, Rounding::none());
-    pub const CLP: Self = Self::spec("Chilean peso", "CLP", 152, "Ch$", "", 100, Rounding::none());
-    pub const COP: Self = Self::spec(
-        "Colombian peso",
-        "COP",
-        170,
-        "Col$",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const PEN: Self = Self::spec(
-        "Peruvian nuevo sol",
-        "PEN",
-        604,
-        "S/.",
-        "",
-        100,
-        Rounding::none(),
-    );
-
-    // ---- Europe (`ql/currencies/europe.cpp`) ----
-    pub const EUR: Self = Self::spec(
-        "European Euro",
-        "EUR",
-        978,
-        "",
-        "",
-        100,
-        Rounding::closest(2),
-    );
-    pub const GBP: Self = Self::spec(
-        "British pound sterling",
-        "GBP",
-        826,
-        "\u{00A3}",
-        "p",
-        100,
-        Rounding::none(),
-    );
-    pub const CHF: Self = Self::spec("Swiss franc", "CHF", 756, "SwF", "", 100, Rounding::none());
-    pub const SEK: Self = Self::spec("Swedish krona", "SEK", 752, "kr", "", 100, Rounding::none());
-    pub const NOK: Self = Self::spec(
-        "Norwegian krone",
-        "NOK",
-        578,
-        "NKr",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const DKK: Self = Self::spec("Danish krone", "DKK", 208, "Dkr", "", 100, Rounding::none());
-    pub const PLN: Self = Self::spec("Polish zloty", "PLN", 985, "zl", "", 100, Rounding::none());
-    pub const CZK: Self = Self::spec("Czech koruna", "CZK", 203, "Kc", "", 100, Rounding::none());
-    pub const HUF: Self = Self::spec(
-        "Hungarian forint",
-        "HUF",
-        348,
-        "Ft",
-        "",
-        1,
-        Rounding::none(),
-    );
-    pub const RON: Self = Self::spec(
-        "Romanian new leu",
-        "RON",
-        946,
-        "L",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const TRY: Self = Self::spec(
-        "New Turkish lira",
-        "TRY",
-        949,
-        "YTL",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const RUB: Self = Self::spec("Russian ruble", "RUB", 643, "", "", 100, Rounding::none());
-    pub const ISK: Self = Self::spec(
-        "Iceland krona",
-        "ISK",
-        352,
-        "IKr",
-        "",
-        100,
-        Rounding::none(),
-    );
-
-    // ---- Asia (`ql/currencies/asia.cpp`) ----
-    pub const JPY: Self = Self::spec(
-        "Japanese yen",
-        "JPY",
-        392,
-        "\u{00A5}",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const CNY: Self = Self::spec("Chinese yuan", "CNY", 156, "Y", "", 100, Rounding::none());
-    pub const CNH: Self = Self::spec(
-        "Chinese yuan (Hong Kong)",
-        "CNH",
-        156,
-        "CNH",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const HKD: Self = Self::spec(
-        "Hong Kong dollar",
-        "HKD",
-        344,
-        "HK$",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const SGD: Self = Self::spec(
-        "Singapore dollar",
-        "SGD",
-        702,
-        "S$",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const KRW: Self = Self::spec(
-        "South-Korean won",
-        "KRW",
-        410,
-        "W",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const TWD: Self = Self::spec(
-        "Taiwan dollar",
-        "TWD",
-        901,
-        "NT$",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const INR: Self = Self::spec("Indian rupee", "INR", 356, "Rs", "", 100, Rounding::none());
-    pub const IDR: Self = Self::spec(
-        "Indonesian Rupiah",
-        "IDR",
-        360,
-        "Rp",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const MYR: Self = Self::spec(
-        "Malaysian Ringgit",
-        "MYR",
-        458,
-        "RM",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const PHP: Self = Self::spec(
-        "Philippine peso",
-        "PHP",
-        608,
-        "PHP",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const THB: Self = Self::spec("Thai baht", "THB", 764, "Bht", "", 100, Rounding::none());
-    pub const ILS: Self = Self::spec(
-        "Israeli shekel",
-        "ILS",
-        376,
-        "NIS",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const SAR: Self = Self::spec("Saudi riyal", "SAR", 682, "SRls", "", 100, Rounding::none());
-    pub const AED: Self = Self::spec(
-        "United Arab Emirates dirham",
-        "AED",
-        784,
-        "AED",
-        "",
-        100,
-        Rounding::none(),
-    );
-
-    // ---- Oceania (`ql/currencies/oceania.cpp`) ----
-    pub const AUD: Self = Self::spec(
-        "Australian dollar",
-        "AUD",
-        36,
-        "A$",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const NZD: Self = Self::spec(
-        "New Zealand dollar",
-        "NZD",
-        554,
-        "NZ$",
-        "",
-        100,
-        Rounding::none(),
-    );
-
-    // ---- Africa (`ql/currencies/africa.cpp`) ----
-    pub const ZAR: Self = Self::spec(
-        "South-African rand",
-        "ZAR",
-        710,
-        "R",
-        "",
-        100,
-        Rounding::none(),
-    );
-    pub const BWP: Self = Self::spec("Botswanan pula", "BWP", 72, "P", "", 100, Rounding::none());
-
-    /// Built-in ISO currency catalog covering Americas, Europe, Asia, Oceania, and Africa.
-    pub const CATALOG: &'static [Self] = &[
-        // Americas
-        Self::USD,
-        Self::CAD,
-        Self::MXN,
-        Self::BRL,
-        Self::ARS,
-        Self::CLP,
-        Self::COP,
-        Self::PEN,
-        // Europe
-        Self::EUR,
-        Self::GBP,
-        Self::CHF,
-        Self::SEK,
-        Self::NOK,
-        Self::DKK,
-        Self::PLN,
-        Self::CZK,
-        Self::HUF,
-        Self::RON,
-        Self::TRY,
-        Self::RUB,
-        Self::ISK,
-        // Asia
-        Self::JPY,
-        Self::CNY,
-        Self::CNH,
-        Self::HKD,
-        Self::SGD,
-        Self::KRW,
-        Self::TWD,
-        Self::INR,
-        Self::IDR,
-        Self::MYR,
-        Self::PHP,
-        Self::THB,
-        Self::ILS,
-        Self::SAR,
-        Self::AED,
-        // Oceania
-        Self::AUD,
-        Self::NZD,
-        // Africa
-        Self::ZAR,
-        Self::BWP,
-    ];
+    define_currencies! {
+        // Americas (`ql/currencies/america.cpp`)
+        USD => ("U.S. dollar", "USD", 840, "$", "\u{00A2}", 100, Rounding::none());
+        CAD => ("Canadian dollar", "CAD", 124, "Can$", "", 100, Rounding::none());
+        MXN => ("Mexican peso", "MXN", 484, "Mex$", "", 100, Rounding::none());
+        BRL => ("Brazilian real", "BRL", 986, "R$", "", 100, Rounding::none());
+        ARS => ("Argentinian peso", "ARS", 32, "", "", 100, Rounding::none());
+        CLP => ("Chilean peso", "CLP", 152, "Ch$", "", 100, Rounding::none());
+        COP => ("Colombian peso", "COP", 170, "Col$", "", 100, Rounding::none());
+        PEN => ("Peruvian nuevo sol", "PEN", 604, "S/.", "", 100, Rounding::none());
+        // Europe (`ql/currencies/europe.cpp`)
+        EUR => ("European Euro", "EUR", 978, "", "", 100, Rounding::closest(2));
+        GBP => ("British pound sterling", "GBP", 826, "\u{00A3}", "p", 100, Rounding::none());
+        CHF => ("Swiss franc", "CHF", 756, "SwF", "", 100, Rounding::none());
+        SEK => ("Swedish krona", "SEK", 752, "kr", "", 100, Rounding::none());
+        NOK => ("Norwegian krone", "NOK", 578, "NKr", "", 100, Rounding::none());
+        DKK => ("Danish krone", "DKK", 208, "Dkr", "", 100, Rounding::none());
+        PLN => ("Polish zloty", "PLN", 985, "zl", "", 100, Rounding::none());
+        CZK => ("Czech koruna", "CZK", 203, "Kc", "", 100, Rounding::none());
+        HUF => ("Hungarian forint", "HUF", 348, "Ft", "", 1, Rounding::none());
+        RON => ("Romanian new leu", "RON", 946, "L", "", 100, Rounding::none());
+        TRY => ("New Turkish lira", "TRY", 949, "YTL", "", 100, Rounding::none());
+        RUB => ("Russian ruble", "RUB", 643, "", "", 100, Rounding::none());
+        ISK => ("Iceland krona", "ISK", 352, "IKr", "", 100, Rounding::none());
+        // Asia (`ql/currencies/asia.cpp`)
+        JPY => ("Japanese yen", "JPY", 392, "\u{00A5}", "", 100, Rounding::none());
+        CNY => ("Chinese yuan", "CNY", 156, "Y", "", 100, Rounding::none());
+        CNH => ("Chinese yuan (Hong Kong)", "CNH", 156, "CNH", "", 100, Rounding::none());
+        HKD => ("Hong Kong dollar", "HKD", 344, "HK$", "", 100, Rounding::none());
+        SGD => ("Singapore dollar", "SGD", 702, "S$", "", 100, Rounding::none());
+        KRW => ("South-Korean won", "KRW", 410, "W", "", 100, Rounding::none());
+        TWD => ("Taiwan dollar", "TWD", 901, "NT$", "", 100, Rounding::none());
+        INR => ("Indian rupee", "INR", 356, "Rs", "", 100, Rounding::none());
+        IDR => ("Indonesian Rupiah", "IDR", 360, "Rp", "", 100, Rounding::none());
+        MYR => ("Malaysian Ringgit", "MYR", 458, "RM", "", 100, Rounding::none());
+        PHP => ("Philippine peso", "PHP", 608, "PHP", "", 100, Rounding::none());
+        THB => ("Thai baht", "THB", 764, "Bht", "", 100, Rounding::none());
+        ILS => ("Israeli shekel", "ILS", 376, "NIS", "", 100, Rounding::none());
+        SAR => ("Saudi riyal", "SAR", 682, "SRls", "", 100, Rounding::none());
+        AED => ("United Arab Emirates dirham", "AED", 784, "AED", "", 100, Rounding::none());
+        // Oceania (`ql/currencies/oceania.cpp`)
+        AUD => ("Australian dollar", "AUD", 36, "A$", "", 100, Rounding::none());
+        NZD => ("New Zealand dollar", "NZD", 554, "NZ$", "", 100, Rounding::none());
+        // Africa (`ql/currencies/africa.cpp`)
+        ZAR => ("South-African rand", "ZAR", 710, "R", "", 100, Rounding::none());
+        BWP => ("Botswanan pula", "BWP", 72, "P", "", 100, Rounding::none());
+    }
 
     /// Slice of all built-in currencies in [`Self::CATALOG`].
     #[inline]

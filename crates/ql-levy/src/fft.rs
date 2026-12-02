@@ -42,16 +42,7 @@ pub fn lewis_levy_price_strip<T: Real, M: LevyModel<T>>(
         "invalid Levy martingale compensator"
     );
     if expiry.val() <= 0.0 {
-        return strikes
-            .iter()
-            .map(|&k| {
-                if option_type.is_call() {
-                    (spot - k).max_val(T::zero())
-                } else {
-                    (k - spot).max_val(T::zero())
-                }
-            })
-            .collect();
+        return crate::intrinsic_strip(spot, strikes, option_type);
     }
     let n = n_quad.max(128);
     let u_max = 120.0_f64;
@@ -103,8 +94,11 @@ pub fn lewis_levy_price_strip<T: Real, M: LevyModel<T>>(
         .collect()
 }
 
-fn radix2_fft_in_place<T: Real>(buf: &mut [(T, T)]) {
+/// In-place radix-2 Cooley-Tukey FFT (`inverse == false`: $\sum_k x_k e^{-i 2\pi j k / N}$;
+/// `inverse == true`: $\frac{1}{N}\sum_k x_k e^{+i 2\pi j k / N}$).
+pub(crate) fn radix2_fft_in_place<T: Real>(buf: &mut [(T, T)], inverse: bool) {
     let n = buf.len();
+    debug_assert!(n.is_power_of_two());
     let mut j = 0usize;
     for i in 1..n {
         let mut bit = n >> 1;
@@ -117,11 +111,12 @@ fn radix2_fft_in_place<T: Real>(buf: &mut [(T, T)]) {
             buf.swap(i, j);
         }
     }
+    let sign = if inverse { 1.0 } else { -1.0 };
     let mut len = 2usize;
     let mut twiddles = Vec::with_capacity(n / 2);
     while len <= n {
         let half = len / 2;
-        let ang = -std::f64::consts::TAU / len as f64;
+        let ang = sign * std::f64::consts::TAU / len as f64;
         twiddles.clear();
         for k in 0..half {
             let theta = ang * k as f64;
@@ -139,6 +134,13 @@ fn radix2_fft_in_place<T: Real>(buf: &mut [(T, T)]) {
             }
         }
         len <<= 1;
+    }
+    if inverse {
+        let inv_n = 1.0 / n as f64;
+        for slot in buf.iter_mut() {
+            slot.0 = slot.0 * inv_n;
+            slot.1 = slot.1 * inv_n;
+        }
     }
 }
 
@@ -161,12 +163,12 @@ fn chirp_z_in_place<T: Real>(values: &mut [(T, T)], spacing: f64) {
             b[size - j] = (c, s);
         }
     }
-    radix2_fft_in_place(&mut a);
-    radix2_fft_in_place(&mut b);
+    radix2_fft_in_place(&mut a, false);
+    radix2_fft_in_place(&mut b, false);
     for (a, b) in a.iter_mut().zip(b) {
         *a = (a.0 * b.0 - a.1 * b.1, -(a.0 * b.1 + a.1 * b.0));
     }
-    radix2_fft_in_place(&mut a);
+    radix2_fft_in_place(&mut a, false);
     for j in 0..n {
         let (c, s) = phase(j);
         let (re, im) = (a[j].0 / size as f64, -a[j].1 / size as f64);
@@ -324,16 +326,7 @@ pub(crate) fn try_carr_madan_on_grid<T: Real, M: LevyModel<T>>(
         }
     }
     if expiry.val() <= 0.0 {
-        return Ok(strikes
-            .iter()
-            .map(|&k| {
-                if option_type.is_call() {
-                    (spot - k).max_val(T::zero())
-                } else {
-                    (k - spot).max_val(T::zero())
-                }
-            })
-            .collect());
+        return Ok(crate::intrinsic_strip(spot, strikes, option_type));
     }
     let alpha = damping_alpha;
     let b = 0.5 * n as f64 * lambda;
@@ -398,7 +391,7 @@ pub(crate) fn try_carr_madan_on_grid<T: Real, M: LevyModel<T>>(
     if fractional {
         chirp_z_in_place(&mut buf, eta * lambda);
     } else {
-        radix2_fft_in_place(&mut buf);
+        radix2_fft_in_place(&mut buf, false);
     }
     let inv_pi = 1.0 / std::f64::consts::PI;
     // Only undamp requested stencils: unused extreme ordinates can overflow.

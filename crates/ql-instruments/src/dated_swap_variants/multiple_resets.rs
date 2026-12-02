@@ -11,7 +11,6 @@ use ql_curves::{
     CashflowDiscount, Compounding, FixedCouponPeriod, InterestRate, RateIndex, RateIndexError,
     YieldTermStructure,
 };
-use ql_math::brent_solve;
 use ql_time::{
     BusinessDayConvention, Date, DateGenerationRule, DayCounter, Frequency, Period, Schedule,
     ScheduleBuilder,
@@ -287,28 +286,19 @@ impl MultipleResetsCoupon {
         rate_spread: T,
         coupon_spread: T,
     ) -> Result<T, DatedSwapVariantError> {
-        if date <= self.start || date > self.payment {
+        let Some(fraction) = crate::dated_swap_helper::ex_coupon_accrual_fraction(
+            date,
+            self.start,
+            self.end,
+            self.payment,
+            self.ex_coupon,
+            &self.coupon_dc,
+            self.reference,
+        )
+        .map_err(|()| DatedSwapVariantError::InvalidTerms)?
+        else {
             return Ok(T::zero());
-        }
-        let yf = |a, b| {
-            self.coupon_dc
-                .year_fraction(a, b, Some(self.reference.0), Some(self.reference.1))
         };
-        let fraction = if self.ex_coupon.is_some_and(|ex| ex <= date) {
-            if date >= self.end {
-                0.0
-            } else {
-                -yf(date, self.end)
-            }
-        } else {
-            yf(self.start, date.min(self.end))
-        };
-        if !fraction.is_finite() {
-            return Err(DatedSwapVariantError::InvalidTerms);
-        }
-        if fraction == 0.0 {
-            return Ok(T::zero());
-        }
         let val = self.value(
             market,
             method,
@@ -623,36 +613,14 @@ impl DatedMultipleResetsSwap {
                         .ok_or(DatedSwapVariantError::InvalidValue)
                 };
                 let at_zero = scalar_eval(0.0)?;
-                let root = if at_zero == 0.0 {
-                    0.0
-                } else {
-                    // float_geared(s) increases with s when g0 > 0, decreases when g0 < 0.
-                    let dir = -at_zero.signum() * g0.signum();
-                    let mut good = 0.0;
-                    let mut trial = 0.01 * dir;
-                    let mut bad = None;
-                    let mut bracket = None;
-                    for _ in 0..1150 {
-                        if !trial.is_finite() || trial == good {
-                            break;
-                        }
-                        match scalar_eval(trial) {
-                            Ok(v)
-                                if v == 0.0
-                                    || v.is_sign_positive() != at_zero.is_sign_positive() =>
-                            {
-                                bracket = Some((good.min(trial), good.max(trial)));
-                                break;
-                            }
-                            Ok(_) => good = trial,
-                            Err(_) => bad = Some(trial),
-                        }
-                        trial = bad.map_or(2.0 * trial, |stop| good + 0.5 * (stop - good));
-                    }
-                    let (a, b) = bracket.ok_or(DatedSwapVariantError::NoParSpread)?;
-                    brent_solve(|x| scalar_eval(x).unwrap_or(f64::NAN), a, b, 0.0, 160)
-                        .map_err(|_| DatedSwapVariantError::NoParSpread)?
-                };
+                // float_geared(s) increases with s when g0 > 0, decreases when g0 < 0.
+                let root = crate::dated_swap_helper::solve_monotone_spread_brent(
+                    at_zero,
+                    -at_zero.signum() * g0.signum(),
+                    160,
+                    DatedSwapVariantError::NoParSpread,
+                    |s| Ok(scalar_eval(s).ok()),
+                )?;
 
                 let s_t = T::from_f64(root);
                 let mut val_t = T::zero();

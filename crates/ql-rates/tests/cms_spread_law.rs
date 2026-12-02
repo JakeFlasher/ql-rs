@@ -1,10 +1,10 @@
+mod common;
+
+use common::near;
 use ql_ad::{Dual, Real};
 use ql_rates::{
     CmsSpreadError as E, CmsSpreadIntegration as I, CmsSpreadLaw as Law, CmsSpreadModel as Model,
 };
-fn near(a: f64, b: f64, tol: f64) {
-    assert!((a - b).abs() <= tol, "{a} vs {b}")
-}
 fn base<T: Real>(rho: T) -> Law<T> {
     Law {
         means: [

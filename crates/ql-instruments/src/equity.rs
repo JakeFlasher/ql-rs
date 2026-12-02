@@ -769,7 +769,7 @@ pub fn price_dilutive_warrant_and_rights_issue<T: Real>(
         intrinsic_right_value_per_share,
         option_adjusted_right_value_per_share,
     };
-    if [
+    if !crate::all_finite(&[
         report.share_dilution_factor.to_f64(),
         report.undiluted_warrant_value.to_f64(),
         report.diluted_warrant_value.to_f64(),
@@ -778,10 +778,7 @@ pub fn price_dilutive_warrant_and_rights_issue<T: Real>(
         report.theoretical_ex_rights_price.to_f64(),
         report.intrinsic_right_value_per_share.to_f64(),
         report.option_adjusted_right_value_per_share.to_f64(),
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(EquityBootstrapError::NonFiniteResult);
     }
     Ok(report)
@@ -918,7 +915,7 @@ pub fn replicate_variance_and_volatility_swap_strikes<T: Real>(
         volatility_swap_convexity_adjustment,
         fair_volatility_swap_strike,
     };
-    if [
+    if !crate::all_finite(&[
         report.cutoff_strike.to_f64(),
         report.forward_boundary_adjustment.to_f64(),
         report.option_strip_variance_contribution.to_f64(),
@@ -926,10 +923,7 @@ pub fn replicate_variance_and_volatility_swap_strikes<T: Real>(
         report.fair_variance_swap_vol.to_f64(),
         report.volatility_swap_convexity_adjustment.to_f64(),
         report.fair_volatility_swap_strike.to_f64(),
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(EquityBootstrapError::NonFiniteResult);
     }
     Ok(report)
@@ -1384,43 +1378,26 @@ pub fn evaluate_discrete_dividend_escrowed_vs_bos_vandermark_and_early_call_boun
         )
     };
 
-    let report = DividendAdjustedOptionValuationReport {
-        total_present_value_of_dividends,
-        escrowed_spot_price,
-        escrowed_european_call_price,
-        escrowed_european_put_price,
-        bos_vandermark_near_dividend_pv,
-        bos_vandermark_far_dividend_pv,
-        bos_vandermark_adjusted_spot,
-        bos_vandermark_adjusted_strike,
-        bos_vandermark_european_call_price,
-        bos_vandermark_european_put_price,
-        black_pseudo_american_call_price,
-        last_ex_dividend_early_exercise_advantage,
-        is_early_call_exercise_optimal_before_last_dividend,
-    };
-    if [
-        report.total_present_value_of_dividends,
-        report.escrowed_spot_price,
-        report.escrowed_european_call_price,
-        report.escrowed_european_put_price,
-        report.bos_vandermark_near_dividend_pv,
-        report.bos_vandermark_far_dividend_pv,
-        report.bos_vandermark_adjusted_spot,
-        report.bos_vandermark_adjusted_strike,
-        report.bos_vandermark_european_call_price,
-        report.bos_vandermark_european_put_price,
-        report.black_pseudo_american_call_price,
-        report.last_ex_dividend_early_exercise_advantage,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        DividendAdjustedOptionValuationReport {
+            total_present_value_of_dividends,
+            escrowed_spot_price,
+            escrowed_european_call_price,
+            escrowed_european_put_price,
+            bos_vandermark_near_dividend_pv,
+            bos_vandermark_far_dividend_pv,
+            bos_vandermark_adjusted_spot,
+            bos_vandermark_adjusted_strike,
+            bos_vandermark_european_call_price,
+            bos_vandermark_european_put_price,
+            black_pseudo_american_call_price,
+            last_ex_dividend_early_exercise_advantage,
+            is_early_call_exercise_optimal_before_last_dividend => raw,
+        },
+        err: InstrumentError::InvalidRequest(
             "dividend-adjusted option result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1507,7 +1484,7 @@ pub fn evaluate_option_greek_pnl_attribution_and_discrete_hedge_error(
             "elapsed time must be finite, positive, and no greater than one year".into(),
         ));
     }
-    if [
+    if !crate::all_finite(&[
         spec.actual_option_value_change,
         spec.delta,
         spec.gamma,
@@ -1516,10 +1493,7 @@ pub fn evaluate_option_greek_pnl_attribution_and_discrete_hedge_error(
         spec.rho_per_unit_rate,
         spec.vanna_d_delta_d_vol,
         spec.volga_d_vega_d_vol,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(InstrumentError::InvalidRequest(
             "option value change and Greek inputs must be finite".into(),
         ));
@@ -1561,42 +1535,25 @@ pub fn evaluate_option_greek_pnl_attribution_and_discrete_hedge_error(
             * spec.initial_implied_volatility
             * delta_t;
 
-    let report = OptionGreekPnlAttributionReport {
-        delta_pnl,
-        gamma_pnl,
-        theta_pnl,
-        vega_pnl,
-        rho_pnl,
-        vanna_cross_pnl,
-        volga_convexity_pnl,
-        realized_vs_implied_gamma_theta_carry_pnl,
-        total_explained_taylor_pnl,
-        unexplained_higher_order_residual_pnl,
-        delta_hedged_net_option_pnl,
-        boyle_emanuel_discrete_hedge_tracking_error_std,
-    };
-    if [
-        report.delta_pnl,
-        report.gamma_pnl,
-        report.theta_pnl,
-        report.vega_pnl,
-        report.rho_pnl,
-        report.vanna_cross_pnl,
-        report.volga_convexity_pnl,
-        report.realized_vs_implied_gamma_theta_carry_pnl,
-        report.total_explained_taylor_pnl,
-        report.unexplained_higher_order_residual_pnl,
-        report.delta_hedged_net_option_pnl,
-        report.boyle_emanuel_discrete_hedge_tracking_error_std,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        OptionGreekPnlAttributionReport {
+            delta_pnl,
+            gamma_pnl,
+            theta_pnl,
+            vega_pnl,
+            rho_pnl,
+            vanna_cross_pnl,
+            volga_convexity_pnl,
+            realized_vs_implied_gamma_theta_carry_pnl,
+            total_explained_taylor_pnl,
+            unexplained_higher_order_residual_pnl,
+            delta_hedged_net_option_pnl,
+            boyle_emanuel_discrete_hedge_tracking_error_std,
+        },
+        err: InstrumentError::InvalidRequest(
             "option Greek attribution result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1775,35 +1732,22 @@ pub fn evaluate_rubinstein_reiner_barrier_option_and_hitting_probability(
     let in_out_parity_residual =
         (knock_in_option_price + knock_out_option_price - vanilla_european_option_price).abs();
 
-    let report = SingleBarrierOptionReport {
-        is_down_barrier,
-        risk_neutral_barrier_touch_probability,
-        no_touch_survival_probability,
-        discounted_expiry_rebate_on_touch,
-        vanilla_european_option_price,
-        knock_in_option_price,
-        knock_out_option_price,
-        knock_out_with_rebate_price,
-        in_out_parity_residual,
-    };
-    if [
-        report.risk_neutral_barrier_touch_probability,
-        report.no_touch_survival_probability,
-        report.discounted_expiry_rebate_on_touch,
-        report.vanilla_european_option_price,
-        report.knock_in_option_price,
-        report.knock_out_option_price,
-        report.knock_out_with_rebate_price,
-        report.in_out_parity_residual,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        SingleBarrierOptionReport {
+            is_down_barrier => raw,
+            risk_neutral_barrier_touch_probability,
+            no_touch_survival_probability,
+            discounted_expiry_rebate_on_touch,
+            vanilla_european_option_price,
+            knock_in_option_price,
+            knock_out_option_price,
+            knock_out_with_rebate_price,
+            in_out_parity_residual,
+        },
+        err: InstrumentError::InvalidRequest(
             "barrier option result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1943,36 +1887,22 @@ pub fn evaluate_margrabe_exchange_and_stulz_min_max_rainbow_option(
         * ql_math::distributions::norm_pdf(d1)
         * (s1 * s2 / composite_margrabe_volatility);
 
-    let report = TwoAssetExchangeRainbowOptionReport {
-        composite_margrabe_volatility,
-        discounted_asset_1_forward_pv,
-        discounted_asset_2_forward_pv,
-        margrabe_exchange_2_for_1_price,
-        margrabe_exchange_1_for_2_price,
-        stulz_max_of_two_assets_pv,
-        stulz_min_of_two_assets_pv,
-        min_max_additivity_residual,
-        margrabe_correlation_cega_d_price_d_rho,
-    };
-    if [
-        report.composite_margrabe_volatility,
-        report.discounted_asset_1_forward_pv,
-        report.discounted_asset_2_forward_pv,
-        report.margrabe_exchange_2_for_1_price,
-        report.margrabe_exchange_1_for_2_price,
-        report.stulz_max_of_two_assets_pv,
-        report.stulz_min_of_two_assets_pv,
-        report.min_max_additivity_residual,
-        report.margrabe_correlation_cega_d_price_d_rho,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        TwoAssetExchangeRainbowOptionReport {
+            composite_margrabe_volatility,
+            discounted_asset_1_forward_pv,
+            discounted_asset_2_forward_pv,
+            margrabe_exchange_2_for_1_price,
+            margrabe_exchange_1_for_2_price,
+            stulz_max_of_two_assets_pv,
+            stulz_min_of_two_assets_pv,
+            min_max_additivity_residual,
+            margrabe_correlation_cega_d_price_d_rho,
+        },
+        err: InstrumentError::InvalidRequest(
             "Margrabe and Stulz valuation result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 /// Inputs for a Geske (1979) compound option with an underlying European
@@ -2005,12 +1935,7 @@ pub struct CompoundOptionValuationReport {
 }
 
 fn compound_option_log_price_ratio(numerator: f64, denominator: f64) -> f64 {
-    let ratio = numerator / denominator;
-    if ratio.is_finite() && ratio > 0.0 {
-        ratio.ln()
-    } else {
-        numerator.ln() - denominator.ln()
-    }
+    crate::bond::brc_log_price_ratio(numerator, denominator)
 }
 
 fn compound_option_bs_call(
@@ -2024,13 +1949,14 @@ fn compound_option_bs_call(
     if spot <= 0.0 {
         return 0.0;
     }
-    let vol_sqrt_t = volatility * maturity.sqrt();
-    let d1 = (compound_option_log_price_ratio(spot, strike)
-        + (risk_free_rate - dividend_yield + 0.5 * volatility * volatility) * maturity)
-        / vol_sqrt_t;
-    let d2 = d1 - vol_sqrt_t;
-    spot * (-dividend_yield * maturity).exp() * ql_math::distributions::norm_cdf(d1)
-        - strike * (-risk_free_rate * maturity).exp() * ql_math::distributions::norm_cdf(d2)
+    crate::bond::de_spiegeleer_bsm_call(
+        spot,
+        strike,
+        dividend_yield,
+        maturity,
+        risk_free_rate,
+        volatility,
+    )
 }
 
 fn bivariate_standard_normal_cdf_gauss_legendre(x: f64, y: f64, correlation: f64) -> f64 {
@@ -2222,38 +2148,22 @@ pub fn evaluate_geske_compound_option_and_critical_underlying_boundary(
     let compound_put_call_parity_residual =
         ((call_on_call_price - put_on_call_price) - compound_put_call_parity_rhs).abs();
     let risk_neutral_compound_call_exercise_probability = ql_math::distributions::norm_cdf(a2);
-    let report = CompoundOptionValuationReport {
-        critical_underlying_spot_at_t1,
-        underlying_call_at_critical_spot_residual,
-        geske_time_correlation_rho: rho,
-        underlying_european_call_price_t2,
-        call_on_call_price,
-        put_on_call_price,
-        compound_put_call_parity_rhs,
-        compound_put_call_parity_residual,
-        risk_neutral_compound_call_exercise_probability,
-    };
-    if [
-        report.critical_underlying_spot_at_t1,
-        report.underlying_call_at_critical_spot_residual,
-        report.geske_time_correlation_rho,
-        report.underlying_european_call_price_t2,
-        report.call_on_call_price,
-        report.put_on_call_price,
-        report.compound_put_call_parity_rhs,
-        report.compound_put_call_parity_residual,
-        report.risk_neutral_compound_call_exercise_probability,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || report.critical_underlying_spot_at_t1 < f64::MIN_POSITIVE
-        || report.geske_time_correlation_rho < f64::MIN_POSITIVE
-    {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        CompoundOptionValuationReport {
+            critical_underlying_spot_at_t1 => pos,
+            underlying_call_at_critical_spot_residual,
+            geske_time_correlation_rho: rho => pos,
+            underlying_european_call_price_t2,
+            call_on_call_price,
+            put_on_call_price,
+            compound_put_call_parity_rhs,
+            compound_put_call_parity_residual,
+            risk_neutral_compound_call_exercise_probability,
+        },
+        err: InstrumentError::InvalidRequest(
             "compound-option valuation result is non-finite or underflowed".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -2393,40 +2303,24 @@ pub fn evaluate_lookback_floating_and_fixed_strike_option(
     let lookback_synthesis_identity_residual =
         ((fixed_call_at_m + max_spot * discount_r) - expected_discounted_running_max_pv).abs();
 
-    let report = LookbackOptionValuationReport {
-        floating_strike_lookback_call_price,
-        floating_strike_lookback_put_price,
-        fixed_strike_lookback_call_price,
-        fixed_strike_lookback_put_price,
-        vanilla_european_call_at_running_min_price,
-        vanilla_european_put_at_running_max_price,
-        lookback_min_strike_bonus_over_vanilla_call,
-        lookback_max_strike_bonus_over_vanilla_put,
-        expected_discounted_running_max_pv,
-        expected_discounted_running_min_pv,
-        lookback_synthesis_identity_residual,
-    };
-    if [
-        report.floating_strike_lookback_call_price,
-        report.floating_strike_lookback_put_price,
-        report.fixed_strike_lookback_call_price,
-        report.fixed_strike_lookback_put_price,
-        report.vanilla_european_call_at_running_min_price,
-        report.vanilla_european_put_at_running_max_price,
-        report.lookback_min_strike_bonus_over_vanilla_call,
-        report.lookback_max_strike_bonus_over_vanilla_put,
-        report.expected_discounted_running_max_pv,
-        report.expected_discounted_running_min_pv,
-        report.lookback_synthesis_identity_residual,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        LookbackOptionValuationReport {
+            floating_strike_lookback_call_price,
+            floating_strike_lookback_put_price,
+            fixed_strike_lookback_call_price,
+            fixed_strike_lookback_put_price,
+            vanilla_european_call_at_running_min_price,
+            vanilla_european_put_at_running_max_price,
+            lookback_min_strike_bonus_over_vanilla_call,
+            lookback_max_strike_bonus_over_vanilla_put,
+            expected_discounted_running_max_pv,
+            expected_discounted_running_min_pv,
+            lookback_synthesis_identity_residual,
+        },
+        err: InstrumentError::InvalidRequest(
             "lookback-option valuation result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -2551,42 +2445,25 @@ pub fn evaluate_kemna_vorst_geometric_and_turnbull_wakeman_arithmetic_asian_opti
         - (-r * t).exp() * (s * arithmetic_average_first_moment_ratio - k))
         .abs();
 
-    let report = AsianOptionValuationReport {
-        effective_geometric_volatility,
-        effective_geometric_carry_rate,
-        kemna_vorst_geometric_call_price,
-        kemna_vorst_geometric_put_price,
-        arithmetic_average_first_moment_ratio,
-        arithmetic_average_second_moment_ratio,
-        turnbull_wakeman_effective_volatility,
-        turnbull_wakeman_arithmetic_call_price,
-        turnbull_wakeman_arithmetic_put_price,
-        arithmetic_over_geometric_call_spread,
-        vanilla_european_call_price,
-        arithmetic_asian_put_call_parity_residual,
-    };
-    if [
-        report.effective_geometric_volatility,
-        report.effective_geometric_carry_rate,
-        report.kemna_vorst_geometric_call_price,
-        report.kemna_vorst_geometric_put_price,
-        report.arithmetic_average_first_moment_ratio,
-        report.arithmetic_average_second_moment_ratio,
-        report.turnbull_wakeman_effective_volatility,
-        report.turnbull_wakeman_arithmetic_call_price,
-        report.turnbull_wakeman_arithmetic_put_price,
-        report.arithmetic_over_geometric_call_spread,
-        report.vanilla_european_call_price,
-        report.arithmetic_asian_put_call_parity_residual,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        AsianOptionValuationReport {
+            effective_geometric_volatility,
+            effective_geometric_carry_rate,
+            kemna_vorst_geometric_call_price,
+            kemna_vorst_geometric_put_price,
+            arithmetic_average_first_moment_ratio,
+            arithmetic_average_second_moment_ratio,
+            turnbull_wakeman_effective_volatility,
+            turnbull_wakeman_arithmetic_call_price,
+            turnbull_wakeman_arithmetic_put_price,
+            arithmetic_over_geometric_call_spread,
+            vanilla_european_call_price,
+            arithmetic_asian_put_call_parity_residual,
+        },
+        err: InstrumentError::InvalidRequest(
             "Asian-option valuation result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -2692,34 +2569,21 @@ pub fn evaluate_carr_madan_static_option_replication_and_power_option(
     let replication_relative_error =
         ((carr_madan_replicated_power_claim_pv - exact_power_claim_pv) / exact_power_claim_pv)
             .abs();
-    let report = StaticPayoffReplicationReport {
-        forward_split_strike_kappa: kappa,
-        exact_power_claim_pv,
-        static_bond_and_forward_leg_pv,
-        otm_put_strip_pv,
-        otm_call_strip_pv,
-        carr_madan_replicated_power_claim_pv,
-        replication_relative_error,
-        breeden_litzenberger_integrated_density_mass,
-    };
-    if [
-        report.forward_split_strike_kappa,
-        report.exact_power_claim_pv,
-        report.static_bond_and_forward_leg_pv,
-        report.otm_put_strip_pv,
-        report.otm_call_strip_pv,
-        report.carr_madan_replicated_power_claim_pv,
-        report.replication_relative_error,
-        report.breeden_litzenberger_integrated_density_mass,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        StaticPayoffReplicationReport {
+            forward_split_strike_kappa: kappa,
+            exact_power_claim_pv,
+            static_bond_and_forward_leg_pv,
+            otm_put_strip_pv,
+            otm_call_strip_pv,
+            carr_madan_replicated_power_claim_pv,
+            replication_relative_error,
+            breeden_litzenberger_integrated_density_mass,
+        },
+        err: InstrumentError::InvalidRequest(
             "static payoff replication result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -2869,41 +2733,25 @@ pub fn evaluate_dupire_local_volatility_from_svi_and_no_arbitrage(
     let is_butterfly_and_calendar_arbitrage_free = gatheral_durrleman_butterfly_factor_g > 0.0
         && spec.total_variance_time_derivative_dw_dt > 0.0
         && spec.svi_b * (1.0 + spec.svi_rho.abs()) <= 4.0;
-    let report = DupireLocalVolatilityPointReport {
-        forward_price,
-        log_moneyness_k,
-        total_implied_variance_w,
-        implied_black_volatility,
-        dw_dk_first_derivative,
-        d2w_dk2_second_derivative,
-        gatheral_durrleman_butterfly_factor_g,
-        dupire_local_variance,
-        dupire_local_volatility,
-        strike_space_dupire_local_volatility,
-        log_moneyness_vs_strike_dupire_residual,
-        is_butterfly_and_calendar_arbitrage_free,
-    };
-    if [
-        report.forward_price,
-        report.log_moneyness_k,
-        report.total_implied_variance_w,
-        report.implied_black_volatility,
-        report.dw_dk_first_derivative,
-        report.d2w_dk2_second_derivative,
-        report.gatheral_durrleman_butterfly_factor_g,
-        report.dupire_local_variance,
-        report.dupire_local_volatility,
-        report.strike_space_dupire_local_volatility,
-        report.log_moneyness_vs_strike_dupire_residual,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        DupireLocalVolatilityPointReport {
+            forward_price,
+            log_moneyness_k,
+            total_implied_variance_w,
+            implied_black_volatility,
+            dw_dk_first_derivative,
+            d2w_dk2_second_derivative,
+            gatheral_durrleman_butterfly_factor_g,
+            dupire_local_variance,
+            dupire_local_volatility,
+            strike_space_dupire_local_volatility,
+            log_moneyness_vs_strike_dupire_residual,
+            is_butterfly_and_calendar_arbitrage_free => raw,
+        },
+        err: InstrumentError::InvalidRequest(
             "Dupire/SVI result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -2989,38 +2837,23 @@ pub fn evaluate_corrado_su_gram_charlier_skew_kurtosis_option(
     .max(1e-4);
     let put_call_parity_residual =
         ((gram_charlier_call_price - gram_charlier_put_price) - forward_intrinsic).abs();
-    let report = CorradoSuGramCharlierOptionReport {
-        bsm_call_price,
-        bsm_put_price,
-        bsm_vega,
-        skewness_basis_q3,
-        kurtosis_basis_q4,
-        gram_charlier_call_price,
-        gram_charlier_put_price,
-        skewness_and_kurtosis_price_adjustment,
-        approximate_implied_volatility,
-        put_call_parity_residual,
-    };
-    if [
-        report.bsm_call_price,
-        report.bsm_put_price,
-        report.bsm_vega,
-        report.skewness_basis_q3,
-        report.kurtosis_basis_q4,
-        report.gram_charlier_call_price,
-        report.gram_charlier_put_price,
-        report.skewness_and_kurtosis_price_adjustment,
-        report.approximate_implied_volatility,
-        report.put_call_parity_residual,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        CorradoSuGramCharlierOptionReport {
+            bsm_call_price,
+            bsm_put_price,
+            bsm_vega,
+            skewness_basis_q3,
+            kurtosis_basis_q4,
+            gram_charlier_call_price,
+            gram_charlier_put_price,
+            skewness_and_kurtosis_price_adjustment,
+            approximate_implied_volatility,
+            put_call_parity_residual,
+        },
+        err: InstrumentError::InvalidRequest(
             "Corrado-Su Gram-Charlier result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -3150,30 +2983,19 @@ pub fn evaluate_geske_johnson_richardson_extrapolated_american_put(
         4.5 * three_date_bermudan_put_p3 - 4.0 * two_date_bermudan_put_p2 + 0.5 * european_put_p1;
     let richardson_extrapolated_american_put = raw_gj.max(three_date_bermudan_put_p3);
     let early_exercise_premium = (richardson_extrapolated_american_put - european_put_p1).max(0.0);
-    let report = GeskeJohnsonAmericanPutExtrapolationReport {
-        european_put_p1,
-        two_date_bermudan_put_p2,
-        three_date_bermudan_put_p3,
-        richardson_extrapolated_american_put,
-        early_exercise_premium,
-        half_life_critical_exercise_spot_s2,
-    };
-    if [
-        report.european_put_p1,
-        report.two_date_bermudan_put_p2,
-        report.three_date_bermudan_put_p3,
-        report.richardson_extrapolated_american_put,
-        report.early_exercise_premium,
-        report.half_life_critical_exercise_spot_s2,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        GeskeJohnsonAmericanPutExtrapolationReport {
+            european_put_p1,
+            two_date_bermudan_put_p2,
+            three_date_bermudan_put_p3,
+            richardson_extrapolated_american_put,
+            early_exercise_premium,
+            half_life_critical_exercise_spot_s2,
+        },
+        err: InstrumentError::InvalidRequest(
             "Geske-Johnson American put result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -3291,36 +3113,22 @@ pub fn evaluate_broadie_glasserman_kou_discrete_barrier_continuity_correction(
         - vanilla_european_option_price)
         .abs();
 
-    let report = BroadieGlassermanKouDiscreteBarrierReport {
-        bgk_beta_constant: BGK_BETA,
-        continuous_barrier_level: spec.barrier_level,
-        bgk_shifted_effective_barrier_level,
-        vanilla_european_option_price,
-        continuous_knock_out_price,
-        discrete_bgk_knock_out_price,
-        discrete_bgk_knock_in_price,
-        discrete_monitoring_knock_out_uplift,
-        in_out_parity_residual,
-    };
-    if [
-        report.bgk_beta_constant,
-        report.continuous_barrier_level,
-        report.bgk_shifted_effective_barrier_level,
-        report.vanilla_european_option_price,
-        report.continuous_knock_out_price,
-        report.discrete_bgk_knock_out_price,
-        report.discrete_bgk_knock_in_price,
-        report.discrete_monitoring_knock_out_uplift,
-        report.in_out_parity_residual,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        BroadieGlassermanKouDiscreteBarrierReport {
+            bgk_beta_constant: BGK_BETA,
+            continuous_barrier_level: spec.barrier_level,
+            bgk_shifted_effective_barrier_level,
+            vanilla_european_option_price,
+            continuous_knock_out_price,
+            discrete_bgk_knock_out_price,
+            discrete_bgk_knock_in_price,
+            discrete_monitoring_knock_out_uplift,
+            in_out_parity_residual,
+        },
+        err: InstrumentError::InvalidRequest(
             "BGK discrete barrier result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -3442,36 +3250,23 @@ pub fn evaluate_hagan_sabr_implied_volatility_and_bartlett_minimum_variance_delt
                 * d_sigma_d_alpha);
     let bartlett_minimum_variance_forward_delta =
         black_forward_delta + bartlett_backbone_and_vanna_delta_adjustment;
-    let report = SabrSmileAndBartlettDeltaReport {
-        sabr_implied_volatility,
-        sabr_atm_implied_volatility,
-        analytical_atm_log_moneyness_skew,
-        black_option_price,
-        black_forward_delta,
-        black_vega,
-        d_sigma_d_forward,
-        d_sigma_d_alpha,
-        bartlett_backbone_and_vanna_delta_adjustment,
-        bartlett_minimum_variance_forward_delta,
-    };
-    let numeric_fields = [
-        report.sabr_implied_volatility,
-        report.sabr_atm_implied_volatility,
-        report.analytical_atm_log_moneyness_skew,
-        report.black_option_price,
-        report.black_forward_delta,
-        report.black_vega,
-        report.d_sigma_d_forward,
-        report.d_sigma_d_alpha,
-        report.bartlett_backbone_and_vanna_delta_adjustment,
-        report.bartlett_minimum_variance_forward_delta,
-    ];
-    if numeric_fields.iter().any(|value| !value.is_finite()) {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        SabrSmileAndBartlettDeltaReport {
+            sabr_implied_volatility,
+            sabr_atm_implied_volatility,
+            analytical_atm_log_moneyness_skew,
+            black_option_price,
+            black_forward_delta,
+            black_vega,
+            d_sigma_d_forward,
+            d_sigma_d_alpha,
+            bartlett_backbone_and_vanna_delta_adjustment,
+            bartlett_minimum_variance_forward_delta,
+        },
+        err: InstrumentError::InvalidRequest(
             "SABR smile and Bartlett delta result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -3528,16 +3323,14 @@ fn baw_european_price_and_d1(
 pub fn evaluate_barone_adesi_whaley_american_option(
     spec: &BaroneAdesiWhaleyAmericanOptionSpec,
 ) -> Result<BaroneAdesiWhaleyAmericanOptionReport, InstrumentError> {
-    let finite_fields = [
+    let valid = crate::all_finite(&[
         spec.spot,
         spec.strike,
         spec.maturity_years,
         spec.risk_free_rate,
         spec.dividend_yield,
         spec.volatility,
-    ];
-    let valid = finite_fields.iter().all(|value| value.is_finite())
-        && spec.spot > 0.0
+    ]) && spec.spot > 0.0
         && spec.strike > 0.0
         && spec.maturity_years > 0.0
         && spec.maturity_years <= 30.0
@@ -3571,29 +3364,20 @@ pub fn evaluate_barone_adesi_whaley_american_option(
 
     if spec.is_call && q <= 1e-12 {
         let american_option_price = european_bsm_price.max(intrinsic_value);
-        let report = BaroneAdesiWhaleyAmericanOptionReport {
-            european_bsm_price,
-            intrinsic_value,
-            critical_spot_boundary_s_star: 1e12,
-            quadratic_exponent_q: 0.0,
-            early_exercise_premium: 0.0,
-            american_option_price,
-            is_immediate_exercise_optimal: false,
-        };
-        let outputs = [
-            report.european_bsm_price,
-            report.intrinsic_value,
-            report.critical_spot_boundary_s_star,
-            report.quadratic_exponent_q,
-            report.early_exercise_premium,
-            report.american_option_price,
-        ];
-        if outputs.iter().any(|value| !value.is_finite()) {
-            return Err(InstrumentError::Valuation(
+        return crate::checked_instrument_report!(
+            BaroneAdesiWhaleyAmericanOptionReport {
+                european_bsm_price,
+                intrinsic_value,
+                critical_spot_boundary_s_star: 1e12,
+                quadratic_exponent_q: 0.0,
+                early_exercise_premium: 0.0,
+                american_option_price,
+                is_immediate_exercise_optimal: false => raw,
+            },
+            err: InstrumentError::Valuation(
                 "Barone-Adesi-Whaley American option result is non-finite".into(),
-            ));
-        }
-        return Ok(report);
+            ),
+        );
     }
 
     let m = 2.0 * r / (sigma * sigma);
@@ -3762,29 +3546,20 @@ pub fn evaluate_barone_adesi_whaley_american_option(
         }
     };
 
-    let report = BaroneAdesiWhaleyAmericanOptionReport {
-        european_bsm_price,
-        intrinsic_value,
-        critical_spot_boundary_s_star,
-        quadratic_exponent_q,
-        early_exercise_premium,
-        american_option_price,
-        is_immediate_exercise_optimal,
-    };
-    let outputs = [
-        report.european_bsm_price,
-        report.intrinsic_value,
-        report.critical_spot_boundary_s_star,
-        report.quadratic_exponent_q,
-        report.early_exercise_premium,
-        report.american_option_price,
-    ];
-    if outputs.iter().any(|value| !value.is_finite()) {
-        return Err(InstrumentError::Valuation(
+    crate::checked_instrument_report!(
+        BaroneAdesiWhaleyAmericanOptionReport {
+            european_bsm_price,
+            intrinsic_value,
+            critical_spot_boundary_s_star,
+            quadratic_exponent_q,
+            early_exercise_premium,
+            american_option_price,
+            is_immediate_exercise_optimal => raw,
+        },
+        err: InstrumentError::Valuation(
             "Barone-Adesi-Whaley American option result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 /// Compatibility entry point retaining the earlier descriptive function name.
@@ -3938,31 +3713,21 @@ pub fn evaluate_roll_geske_whaley_discrete_dividend_american_call(
         )
     };
 
-    let report = RollGeskeWhaleyAmericanCallReport {
-        present_value_of_dividend,
-        escrowed_spot_price_sx,
-        minimum_dividend_for_early_exercise,
-        is_early_exercise_ever_optimal,
-        critical_ex_dividend_stock_price_s_star,
-        european_escrowed_bsm_call_price,
-        roll_geske_whaley_american_call_price,
-        early_exercise_dividend_capture_premium,
-    };
-    let numeric_fields = [
-        report.present_value_of_dividend,
-        report.escrowed_spot_price_sx,
-        report.minimum_dividend_for_early_exercise,
-        report.critical_ex_dividend_stock_price_s_star,
-        report.european_escrowed_bsm_call_price,
-        report.roll_geske_whaley_american_call_price,
-        report.early_exercise_dividend_capture_premium,
-    ];
-    if numeric_fields.iter().any(|value| !value.is_finite()) {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        RollGeskeWhaleyAmericanCallReport {
+            present_value_of_dividend,
+            escrowed_spot_price_sx,
+            minimum_dividend_for_early_exercise,
+            is_early_exercise_ever_optimal => raw,
+            critical_ex_dividend_stock_price_s_star,
+            european_escrowed_bsm_call_price,
+            roll_geske_whaley_american_call_price,
+            early_exercise_dividend_capture_premium,
+        },
+        err: InstrumentError::InvalidRequest(
             "Roll-Geske-Whaley discrete-dividend American call result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 pub fn evaluate_roll_geske_whaley_american_call_with_discrete_dividend(
@@ -4027,7 +3792,7 @@ fn carr_madan_c_sqrt((a, b): (f64, f64)) -> (f64, f64) {
 pub fn evaluate_carr_madan_heston_stochastic_vol_fourier_option(
     spec: &CarrMadanHestonFourierOptionSpec,
 ) -> Result<CarrMadanHestonFourierOptionReport, InstrumentError> {
-    let valid = [
+    let valid = crate::all_finite(&[
         spec.spot_price,
         spec.strike_price,
         spec.expiry_years,
@@ -4040,10 +3805,7 @@ pub fn evaluate_carr_madan_heston_stochastic_vol_fourier_option(
         spec.spot_vol_correlation_rho,
         spec.damping_alpha,
         spec.integration_upper_bound_u,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && spec.spot_price > 0.0
+    ]) && spec.spot_price > 0.0
         && spec.spot_price <= 100_000.0
         && spec.strike_price > 0.0
         && spec.strike_price <= 100_000.0
@@ -4162,30 +3924,20 @@ pub fn evaluate_carr_madan_heston_stochastic_vol_fourier_option(
         }
     }
     let heston_equivalent_bsm_implied_vol = 0.5 * (implied_vol_lo + implied_vol_hi);
-    let report = CarrMadanHestonFourierOptionReport {
-        feller_variance_ratio,
-        expected_integrated_variance_per_year,
-        constant_vol_bsm_call_benchmark,
-        carr_madan_heston_call_price,
-        carr_madan_heston_put_price,
-        heston_minus_bsm_call_price_spread,
-        heston_equivalent_bsm_implied_vol,
-    };
-    let numeric_fields = [
-        report.feller_variance_ratio,
-        report.expected_integrated_variance_per_year,
-        report.constant_vol_bsm_call_benchmark,
-        report.carr_madan_heston_call_price,
-        report.carr_madan_heston_put_price,
-        report.heston_minus_bsm_call_price_spread,
-        report.heston_equivalent_bsm_implied_vol,
-    ];
-    if numeric_fields.iter().any(|value| !value.is_finite()) {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        CarrMadanHestonFourierOptionReport {
+            feller_variance_ratio,
+            expected_integrated_variance_per_year,
+            constant_vol_bsm_call_benchmark,
+            carr_madan_heston_call_price,
+            carr_madan_heston_put_price,
+            heston_minus_bsm_call_price_spread,
+            heston_equivalent_bsm_implied_vol,
+        },
+        err: InstrumentError::InvalidRequest(
             "Carr-Madan Heston Fourier option result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -4250,17 +4002,14 @@ fn bs93_call_core(
 pub fn evaluate_bjerksund_stensland_closed_form_american_option(
     spec: &BjerksundStenslandAmericanOptionSpec,
 ) -> Result<BjerksundStenslandAmericanOptionReport, InstrumentError> {
-    let valid = [
+    let valid = crate::all_finite(&[
         spec.spot_price,
         spec.strike_price,
         spec.expiry_years,
         spec.risk_free_rate,
         spec.dividend_yield,
         spec.volatility,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && spec.spot_price > 0.0
+    ]) && spec.spot_price > 0.0
         && spec.spot_price <= 100_000.0
         && spec.strike_price > 0.0
         && spec.strike_price <= 100_000.0
@@ -4319,29 +4068,20 @@ pub fn evaluate_bjerksund_stensland_closed_form_american_option(
     };
     let bjerksund_stensland_american_price = raw_price.max(european_bsm_price).max(intrinsic_value);
     let early_exercise_premium = (bjerksund_stensland_american_price - european_bsm_price).max(0.0);
-    let report = BjerksundStenslandAmericanOptionReport {
-        european_bsm_price,
-        intrinsic_value,
-        power_exponent_beta,
-        closed_form_trigger_boundary_i,
-        bjerksund_stensland_american_price,
-        early_exercise_premium,
-        is_immediate_exercise_optimal,
-    };
-    let numeric_fields = [
-        report.european_bsm_price,
-        report.intrinsic_value,
-        report.power_exponent_beta,
-        report.closed_form_trigger_boundary_i,
-        report.bjerksund_stensland_american_price,
-        report.early_exercise_premium,
-    ];
-    if numeric_fields.iter().any(|value| !value.is_finite()) {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        BjerksundStenslandAmericanOptionReport {
+            european_bsm_price,
+            intrinsic_value,
+            power_exponent_beta,
+            closed_form_trigger_boundary_i,
+            bjerksund_stensland_american_price,
+            early_exercise_premium,
+            is_immediate_exercise_optimal => raw,
+        },
+        err: InstrumentError::InvalidRequest(
             "Bjerksund-Stensland American option result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -4373,7 +4113,7 @@ pub struct GatheralJacquierSsviSurfaceReport {
 pub fn evaluate_gatheral_jacquier_ssvi_surface_and_arbitrage_bounds(
     spec: &GatheralJacquierSsviSurfaceSpec,
 ) -> Result<GatheralJacquierSsviSurfaceReport, InstrumentError> {
-    let valid = [
+    let valid = crate::all_finite(&[
         spec.log_moneyness_k,
         spec.near_expiry_years,
         spec.far_expiry_years,
@@ -4382,10 +4122,7 @@ pub fn evaluate_gatheral_jacquier_ssvi_surface_and_arbitrage_bounds(
         spec.correlation_rho,
         spec.curvature_eta,
         spec.power_law_gamma,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (-1.5..=1.5).contains(&spec.log_moneyness_k)
+    ]) && (-1.5..=1.5).contains(&spec.log_moneyness_k)
         && (0.02..=10.0).contains(&spec.near_expiry_years)
         && spec.near_expiry_years < spec.far_expiry_years
         && spec.far_expiry_years <= 10.0
@@ -4449,35 +4186,23 @@ pub fn evaluate_gatheral_jacquier_ssvi_surface_and_arbitrage_bounds(
         && far_butterfly_condition_lhs_1 < 4.0
         && far_butterfly_condition_lhs_2 <= 4.0
         && far_total_implied_variance >= near_total_implied_variance;
-    let report = GatheralJacquierSsviSurfaceReport {
-        near_phi_curvature,
-        far_phi_curvature,
-        near_total_implied_variance,
-        far_total_implied_variance,
-        near_implied_volatility,
-        far_implied_volatility,
-        near_atm_implied_vol_skew,
-        near_butterfly_condition_lhs_1,
-        near_butterfly_condition_lhs_2,
-        is_butterfly_and_calendar_arbitrage_free,
-    };
-    let numeric_fields = [
-        report.near_phi_curvature,
-        report.far_phi_curvature,
-        report.near_total_implied_variance,
-        report.far_total_implied_variance,
-        report.near_implied_volatility,
-        report.far_implied_volatility,
-        report.near_atm_implied_vol_skew,
-        report.near_butterfly_condition_lhs_1,
-        report.near_butterfly_condition_lhs_2,
-    ];
-    if numeric_fields.iter().any(|value| !value.is_finite()) {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        GatheralJacquierSsviSurfaceReport {
+            near_phi_curvature,
+            far_phi_curvature,
+            near_total_implied_variance,
+            far_total_implied_variance,
+            near_implied_volatility,
+            far_implied_volatility,
+            near_atm_implied_vol_skew,
+            near_butterfly_condition_lhs_1,
+            near_butterfly_condition_lhs_2,
+            is_butterfly_and_calendar_arbitrage_free => raw,
+        },
+        err: InstrumentError::InvalidRequest(
             "Gatheral-Jacquier SSVI surface result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -4509,7 +4234,7 @@ pub struct MertonPoissonJumpDiffusionOptionReport {
 pub fn evaluate_merton_poisson_jump_diffusion_option(
     spec: &MertonPoissonJumpDiffusionOptionSpec,
 ) -> Result<MertonPoissonJumpDiffusionOptionReport, InstrumentError> {
-    let finite_domain = [
+    let finite_domain = crate::all_finite(&[
         spec.spot_price,
         spec.strike_price,
         spec.expiry_years,
@@ -4519,10 +4244,7 @@ pub fn evaluate_merton_poisson_jump_diffusion_option(
         spec.jump_intensity_lambda,
         spec.log_jump_mean_mu_j,
         spec.log_jump_volatility_delta_j,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (0.50..=100_000.0).contains(&spec.spot_price)
+    ]) && (0.50..=100_000.0).contains(&spec.spot_price)
         && (0.50..=100_000.0).contains(&spec.strike_price)
         && (0.02..=10.0).contains(&spec.expiry_years)
         && (0.0..=0.30).contains(&spec.risk_free_rate)
@@ -4587,30 +4309,20 @@ pub fn evaluate_merton_poisson_jump_diffusion_option(
     let total_return_annualized_variance = spec.diffusion_volatility.powi(2)
         + spec.jump_intensity_lambda
             * (spec.log_jump_mean_mu_j.powi(2) + spec.log_jump_volatility_delta_j.powi(2));
-    let report = MertonPoissonJumpDiffusionOptionReport {
-        expected_relative_jump_size_k,
-        risk_neutral_modified_intensity_lambda_prime,
-        no_jump_bsm_baseline_price,
-        merton_jump_diffusion_option_price,
-        jump_tail_value_contribution,
-        total_return_annualized_variance,
-        truncation_poisson_probability_mass_captured,
-    };
-    let numeric_fields = [
-        report.expected_relative_jump_size_k,
-        report.risk_neutral_modified_intensity_lambda_prime,
-        report.no_jump_bsm_baseline_price,
-        report.merton_jump_diffusion_option_price,
-        report.jump_tail_value_contribution,
-        report.total_return_annualized_variance,
-        report.truncation_poisson_probability_mass_captured,
-    ];
-    if numeric_fields.iter().any(|value| !value.is_finite()) {
-        return Err(InstrumentError::InvalidRequest(
+    crate::checked_instrument_report!(
+        MertonPoissonJumpDiffusionOptionReport {
+            expected_relative_jump_size_k,
+            risk_neutral_modified_intensity_lambda_prime,
+            no_jump_bsm_baseline_price,
+            merton_jump_diffusion_option_price,
+            jump_tail_value_contribution,
+            total_return_annualized_variance,
+            truncation_poisson_probability_mass_captured,
+        },
+        err: InstrumentError::InvalidRequest(
             "Merton Poisson jump-diffusion option result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -4646,7 +4358,7 @@ pub struct BatesStochasticVolJumpOptionReport {
 pub fn evaluate_bates_stochastic_vol_jump_diffusion_option(
     spec: &BatesStochasticVolJumpOptionSpec,
 ) -> Result<BatesStochasticVolJumpOptionReport, InstrumentError> {
-    let finite_domain = [
+    let finite_domain = crate::all_finite(&[
         spec.spot_price,
         spec.strike_price,
         spec.expiry_years,
@@ -4661,10 +4373,7 @@ pub fn evaluate_bates_stochastic_vol_jump_diffusion_option(
         spec.log_jump_mean_mu_j,
         spec.log_jump_volatility_delta_j,
         spec.integration_upper_bound,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (1.0..=100_000.0).contains(&spec.spot_price)
+    ]) && (1.0..=100_000.0).contains(&spec.spot_price)
         && (1.0..=100_000.0).contains(&spec.strike_price)
         && (0.02..=10.0).contains(&spec.expiry_years)
         && (0.0..=0.25).contains(&spec.risk_free_rate)
@@ -4818,28 +4527,19 @@ pub fn evaluate_bates_stochastic_vol_jump_diffusion_option(
     let bates_svj_option_price = option_from_call(bates_call_price);
     let jump_component_price_increment = bates_svj_option_price - pure_heston_option_price;
     let bates_char_at_unit = bates_char_fn(1.0, 0.0, spec.jump_intensity_lambda);
-    let report = BatesStochasticVolJumpOptionReport {
-        expected_relative_jump_size_k,
-        pure_heston_option_price,
-        bates_svj_option_price,
-        jump_component_price_increment,
-        bates_char_fn_real_at_unit_freq: bates_char_at_unit.0,
-        bates_char_fn_imag_at_unit_freq: bates_char_at_unit.1,
-    };
-    let numeric_fields = [
-        report.expected_relative_jump_size_k,
-        report.pure_heston_option_price,
-        report.bates_svj_option_price,
-        report.jump_component_price_increment,
-        report.bates_char_fn_real_at_unit_freq,
-        report.bates_char_fn_imag_at_unit_freq,
-    ];
-    if numeric_fields.iter().any(|value| !value.is_finite()) {
-        return Err(InstrumentError::Valuation(
+    crate::checked_instrument_report!(
+        BatesStochasticVolJumpOptionReport {
+            expected_relative_jump_size_k,
+            pure_heston_option_price,
+            bates_svj_option_price,
+            jump_component_price_increment,
+            bates_char_fn_real_at_unit_freq: bates_char_at_unit.0,
+            bates_char_fn_imag_at_unit_freq: bates_char_at_unit.1,
+        },
+        err: InstrumentError::Valuation(
             "Bates stochastic-vol jump-diffusion option result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -4871,7 +4571,7 @@ pub struct KirkTwoAssetSpreadOptionReport {
 pub fn evaluate_kirk_two_asset_spread_option(
     spec: &KirkTwoAssetSpreadOptionSpec,
 ) -> Result<KirkTwoAssetSpreadOptionReport, InstrumentError> {
-    let finite_domain = [
+    let finite_domain = crate::all_finite(&[
         spec.spot_asset_1,
         spec.spot_asset_2,
         spec.strike_spread_k,
@@ -4882,10 +4582,7 @@ pub fn evaluate_kirk_two_asset_spread_option(
         spec.volatility_1,
         spec.volatility_2,
         spec.correlation_rho,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (1.0..=100_000.0).contains(&spec.spot_asset_1)
+    ]) && (1.0..=100_000.0).contains(&spec.spot_asset_1)
         && (1.0..=100_000.0).contains(&spec.spot_asset_2)
         && (0.0..=50_000.0).contains(&spec.strike_spread_k)
         && (0.02..=10.0).contains(&spec.expiry_years)
@@ -4953,30 +4650,20 @@ pub fn evaluate_kirk_two_asset_spread_option(
             + std_norm * pdf_dn)
     };
 
-    let report = KirkTwoAssetSpreadOptionReport {
-        forward_asset_1,
-        forward_asset_2,
-        expected_forward_spread,
-        kirk_effective_volatility,
-        kirk_spread_option_price,
-        bachelier_normal_spread_option_benchmark,
-        correlation_sensitivity_cega,
-    };
-    let numeric_fields = [
-        report.forward_asset_1,
-        report.forward_asset_2,
-        report.expected_forward_spread,
-        report.kirk_effective_volatility,
-        report.kirk_spread_option_price,
-        report.bachelier_normal_spread_option_benchmark,
-        report.correlation_sensitivity_cega,
-    ];
-    if numeric_fields.iter().any(|value| !value.is_finite()) {
-        return Err(InstrumentError::Valuation(
+    crate::checked_instrument_report!(
+        KirkTwoAssetSpreadOptionReport {
+            forward_asset_1,
+            forward_asset_2,
+            expected_forward_spread,
+            kirk_effective_volatility,
+            kirk_spread_option_price,
+            bachelier_normal_spread_option_benchmark,
+            correlation_sensitivity_cega,
+        },
+        err: InstrumentError::Valuation(
             "Kirk two-asset spread option result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -5007,7 +4694,9 @@ pub struct BasketOptionMomentMatchedValuationReport {
 pub fn evaluate_basket_option_levy_moment_matching_and_lower_bound(
     spec: &BasketOptionMomentMatchedValuationSpec,
 ) -> Result<BasketOptionMomentMatchedValuationReport, InstrumentError> {
-    let finite_fields = [
+    let determinant = 1.0 - spec.corr_12.powi(2) - spec.corr_13.powi(2) - spec.corr_23.powi(2)
+        + 2.0 * spec.corr_12 * spec.corr_13 * spec.corr_23;
+    let valid = crate::all_finite(&[
         spec.weights[0],
         spec.weights[1],
         spec.weights[2],
@@ -5026,14 +4715,10 @@ pub fn evaluate_basket_option_levy_moment_matching_and_lower_bound(
         spec.strike_price,
         spec.expiry_years,
         spec.risk_free_rate,
-    ];
-    let determinant = 1.0 - spec.corr_12.powi(2) - spec.corr_13.powi(2) - spec.corr_23.powi(2)
-        + 2.0 * spec.corr_12 * spec.corr_13 * spec.corr_23;
-    let valid = finite_fields.iter().all(|value| value.is_finite())
-        && spec
-            .weights
-            .iter()
-            .all(|weight| (0.05..=0.90).contains(weight))
+    ]) && spec
+        .weights
+        .iter()
+        .all(|weight| (0.05..=0.90).contains(weight))
         && (spec.weights.iter().sum::<f64>() - 1.0).abs() <= 1e-6
         && spec
             .spot_prices
@@ -5135,28 +4820,19 @@ pub fn evaluate_basket_option_levy_moment_matching_and_lower_bound(
     );
     let moment_matching_over_geometric_spread =
         levy_moment_matched_option_price - gentle_geometric_lower_bound_price;
-    let report = BasketOptionMomentMatchedValuationReport {
-        basket_forward_first_moment_m1,
-        basket_forward_second_moment_m2,
-        levy_effective_basket_volatility,
-        levy_moment_matched_option_price,
-        gentle_geometric_lower_bound_price,
-        moment_matching_over_geometric_spread,
-    };
-    let numeric_fields = [
-        report.basket_forward_first_moment_m1,
-        report.basket_forward_second_moment_m2,
-        report.levy_effective_basket_volatility,
-        report.levy_moment_matched_option_price,
-        report.gentle_geometric_lower_bound_price,
-        report.moment_matching_over_geometric_spread,
-    ];
-    if numeric_fields.iter().any(|value| !value.is_finite()) {
-        return Err(InstrumentError::Valuation(
+    crate::checked_instrument_report!(
+        BasketOptionMomentMatchedValuationReport {
+            basket_forward_first_moment_m1,
+            basket_forward_second_moment_m2,
+            levy_effective_basket_volatility,
+            levy_moment_matched_option_price,
+            gentle_geometric_lower_bound_price,
+            moment_matching_over_geometric_spread,
+        },
+        err: InstrumentError::Valuation(
             "Basket option moment-matched valuation result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -5189,7 +4865,7 @@ pub struct KouDoubleExponentialJumpOptionReport {
 pub fn evaluate_kou_double_exponential_jump_diffusion_option(
     spec: &KouDoubleExponentialJumpOptionSpec,
 ) -> Result<KouDoubleExponentialJumpOptionReport, InstrumentError> {
-    let finite_fields = [
+    let valid = crate::all_finite(&[
         spec.spot_price,
         spec.strike_price,
         spec.expiry_years,
@@ -5200,9 +4876,7 @@ pub fn evaluate_kou_double_exponential_jump_diffusion_option(
         spec.upward_jump_probability_p,
         spec.upward_jump_rate_eta1,
         spec.downward_jump_rate_eta2,
-    ];
-    let valid = finite_fields.iter().all(|value| value.is_finite())
-        && (1.0..=100_000.0).contains(&spec.spot_price)
+    ]) && (1.0..=100_000.0).contains(&spec.spot_price)
         && (1.0..=100_000.0).contains(&spec.strike_price)
         && (0.02..=10.0).contains(&spec.expiry_years)
         && (0.0..=0.25).contains(&spec.risk_free_rate)
@@ -5315,32 +4989,21 @@ pub fn evaluate_kou_double_exponential_jump_diffusion_option(
     );
     let kou_option_price = if spec.is_call { call_price } else { put_price };
     let jump_tail_value_adjustment = kou_option_price - pure_diffusion_bsm_price;
-    let report = KouDoubleExponentialJumpOptionReport {
-        mean_relative_jump_size_zeta,
-        risk_neutral_drift_rate,
-        total_return_variance,
-        log_return_skewness,
-        log_return_excess_kurtosis,
-        kou_option_price,
-        pure_diffusion_bsm_price,
-        jump_tail_value_adjustment,
-    };
-    let numeric_fields = [
-        report.mean_relative_jump_size_zeta,
-        report.risk_neutral_drift_rate,
-        report.total_return_variance,
-        report.log_return_skewness,
-        report.log_return_excess_kurtosis,
-        report.kou_option_price,
-        report.pure_diffusion_bsm_price,
-        report.jump_tail_value_adjustment,
-    ];
-    if numeric_fields.iter().any(|value| !value.is_finite()) {
-        return Err(InstrumentError::Valuation(
+    crate::checked_instrument_report!(
+        KouDoubleExponentialJumpOptionReport {
+            mean_relative_jump_size_zeta,
+            risk_neutral_drift_rate,
+            total_return_variance,
+            log_return_skewness,
+            log_return_excess_kurtosis,
+            kou_option_price,
+            pure_diffusion_bsm_price,
+            jump_tail_value_adjustment,
+        },
+        err: InstrumentError::Valuation(
             "Kou double-exponential jump option result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -5369,7 +5032,7 @@ pub struct FangOosterleeCosOptionPricingReport {
 pub fn evaluate_fang_oosterlee_cos_fourier_cosine_option(
     spec: &FangOosterleeCosOptionPricingSpec,
 ) -> Result<FangOosterleeCosOptionPricingReport, InstrumentError> {
-    let finite_fields = [
+    let valid = crate::all_finite(&[
         spec.spot_price,
         spec.strike_price,
         spec.expiry_years,
@@ -5377,9 +5040,7 @@ pub fn evaluate_fang_oosterlee_cos_fourier_cosine_option(
         spec.dividend_yield,
         spec.volatility,
         spec.truncation_cumulant_multiple_l,
-    ];
-    let valid = finite_fields.iter().all(|value| value.is_finite())
-        && (1.0..=100_000.0).contains(&spec.spot_price)
+    ]) && (1.0..=100_000.0).contains(&spec.spot_price)
         && (1.0..=100_000.0).contains(&spec.strike_price)
         && (0.02..=10.0).contains(&spec.expiry_years)
         && (0.0..=0.25).contains(&spec.risk_free_rate)
@@ -5444,28 +5105,19 @@ pub fn evaluate_fang_oosterlee_cos_fourier_cosine_option(
         ql_vol::black76_price(forward_price, k, sigma, t, df, spec.is_call);
     let absolute_pricing_error = (cos_series_option_price - exact_black_scholes_price).abs();
     let put_call_parity_residual = ((cos_call - cos_put) - df * (forward_price - k)).abs();
-    let report = FangOosterleeCosOptionPricingReport {
-        truncation_lower_bound_a: a,
-        truncation_upper_bound_b: b,
-        cos_series_option_price,
-        exact_black_scholes_price,
-        absolute_pricing_error,
-        put_call_parity_residual,
-    };
-    let numeric_fields = [
-        report.truncation_lower_bound_a,
-        report.truncation_upper_bound_b,
-        report.cos_series_option_price,
-        report.exact_black_scholes_price,
-        report.absolute_pricing_error,
-        report.put_call_parity_residual,
-    ];
-    if numeric_fields.iter().any(|value| !value.is_finite()) {
-        return Err(InstrumentError::Valuation(
+    crate::checked_instrument_report!(
+        FangOosterleeCosOptionPricingReport {
+            truncation_lower_bound_a: a,
+            truncation_upper_bound_b: b,
+            cos_series_option_price,
+            exact_black_scholes_price,
+            absolute_pricing_error,
+            put_call_parity_residual,
+        },
+        err: InstrumentError::Valuation(
             "Fang-Oosterlee COS option pricing result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 /// Inputs for one Andersen (2008) quadratic-exponential variance step.
@@ -5497,7 +5149,7 @@ pub struct AndersenQuadraticExponentialStepReport {
 pub fn evaluate_andersen_qe_stochastic_variance_step(
     spec: &AndersenQuadraticExponentialStepSpec,
 ) -> Result<AndersenQuadraticExponentialStepReport, InstrumentError> {
-    let finite_fields = [
+    let valid = crate::all_finite(&[
         spec.current_variance_v,
         spec.mean_reversion_kappa,
         spec.long_run_variance_theta,
@@ -5506,9 +5158,7 @@ pub fn evaluate_andersen_qe_stochastic_variance_step(
         spec.critical_psi_threshold,
         spec.standard_normal_draw_z_v,
         spec.spot_variance_correlation_rho,
-    ];
-    let valid = finite_fields.iter().all(|value| value.is_finite())
-        && (0.0001..=2.0).contains(&spec.current_variance_v)
+    ]) && (0.0001..=2.0).contains(&spec.current_variance_v)
         && (0.05..=10.0).contains(&spec.mean_reversion_kappa)
         && (0.0004..=2.0).contains(&spec.long_run_variance_theta)
         && (0.01..=3.0).contains(&spec.vol_of_vol_xi)
@@ -5575,27 +5225,19 @@ pub fn evaluate_andersen_qe_stochastic_variance_step(
         (next_variance, drift)
     };
 
-    let report = AndersenQuadraticExponentialStepReport {
-        conditional_mean_m,
-        conditional_variance_s2,
-        relative_dispersion_psi,
-        uses_quadratic_gaussian_branch,
-        next_variance_v_dt,
-        martingale_corrected_drift_k0_star,
-    };
-    let numeric_fields = [
-        report.conditional_mean_m,
-        report.conditional_variance_s2,
-        report.relative_dispersion_psi,
-        report.next_variance_v_dt,
-        report.martingale_corrected_drift_k0_star,
-    ];
-    if numeric_fields.iter().any(|value| !value.is_finite()) {
-        return Err(InstrumentError::Valuation(
+    crate::checked_instrument_report!(
+        AndersenQuadraticExponentialStepReport {
+            conditional_mean_m,
+            conditional_variance_s2,
+            relative_dispersion_psi,
+            uses_quadratic_gaussian_branch => raw,
+            next_variance_v_dt,
+            martingale_corrected_drift_k0_star,
+        },
+        err: InstrumentError::Valuation(
             "Andersen QE stochastic-variance result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -5628,7 +5270,11 @@ pub struct VarianceGammaLevyOptionReport {
 pub fn evaluate_variance_gamma_levy_cos_option(
     spec: &VarianceGammaLevyOptionSpec,
 ) -> Result<VarianceGammaLevyOptionReport, InstrumentError> {
-    let finite_fields = [
+    let sigma = spec.vg_volatility_sigma;
+    let theta = spec.vg_skew_drift_theta;
+    let nu = spec.vg_kurtosis_rate_nu;
+    let martingale_argument = 1.0 - theta * nu - 0.5 * sigma * sigma * nu;
+    let valid = crate::all_finite(&[
         spec.spot_price,
         spec.strike_price,
         spec.expiry_years,
@@ -5637,13 +5283,7 @@ pub fn evaluate_variance_gamma_levy_cos_option(
         spec.vg_volatility_sigma,
         spec.vg_skew_drift_theta,
         spec.vg_kurtosis_rate_nu,
-    ];
-    let sigma = spec.vg_volatility_sigma;
-    let theta = spec.vg_skew_drift_theta;
-    let nu = spec.vg_kurtosis_rate_nu;
-    let martingale_argument = 1.0 - theta * nu - 0.5 * sigma * sigma * nu;
-    let valid = finite_fields.iter().all(|value| value.is_finite())
-        && (1.0..=100_000.0).contains(&spec.spot_price)
+    ]) && (1.0..=100_000.0).contains(&spec.spot_price)
         && (1.0..=100_000.0).contains(&spec.strike_price)
         && (0.05..=10.0).contains(&spec.expiry_years)
         && (0.0..=0.25).contains(&spec.risk_free_rate)
@@ -5728,30 +5368,20 @@ pub fn evaluate_variance_gamma_levy_cos_option(
     } else {
         (vg_put, vg_call)
     };
-    let report = VarianceGammaLevyOptionReport {
-        martingale_convexity_correction_omega: omega,
-        log_return_variance: c2,
-        log_return_skewness,
-        log_return_excess_kurtosis,
-        vg_cos_option_price,
-        opposite_parity_option_price,
-        put_call_parity_residual: parity_residual,
-    };
-    let numeric_fields = [
-        report.martingale_convexity_correction_omega,
-        report.log_return_variance,
-        report.log_return_skewness,
-        report.log_return_excess_kurtosis,
-        report.vg_cos_option_price,
-        report.opposite_parity_option_price,
-        report.put_call_parity_residual,
-    ];
-    if numeric_fields.iter().any(|value| !value.is_finite()) {
-        return Err(InstrumentError::Valuation(
+    crate::checked_instrument_report!(
+        VarianceGammaLevyOptionReport {
+            martingale_convexity_correction_omega: omega,
+            log_return_variance: c2,
+            log_return_skewness,
+            log_return_excess_kurtosis,
+            vg_cos_option_price,
+            opposite_parity_option_price,
+            put_call_parity_residual: parity_residual,
+        },
+        err: InstrumentError::Valuation(
             "Variance-Gamma COS option result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 /// Raw SVI slice inputs and the log-moneyness point at which diagnostics are
@@ -5792,7 +5422,7 @@ pub struct GatheralJacquierSviSliceReport {
 pub fn evaluate_gatheral_jacquier_svi_slice_and_jw(
     spec: &GatheralJacquierSviSliceSpec,
 ) -> Result<GatheralJacquierSviSliceReport, InstrumentError> {
-    let finite_fields = [
+    let finite = crate::all_finite(&[
         spec.raw_a,
         spec.raw_b,
         spec.raw_rho,
@@ -5800,8 +5430,7 @@ pub fn evaluate_gatheral_jacquier_svi_slice_and_jw(
         spec.raw_sigma,
         spec.maturity_years_t,
         spec.evaluation_log_moneyness_k,
-    ];
-    let finite = finite_fields.iter().all(|value| value.is_finite());
+    ]);
     let one_minus_rho2 = (1.0 - spec.raw_rho) * (1.0 + spec.raw_rho);
     let minimum_total_variance_w_min =
         spec.raw_a + spec.raw_b * spec.raw_sigma * one_minus_rho2.sqrt();
@@ -5883,43 +5512,27 @@ pub fn evaluate_gatheral_jacquier_svi_slice_and_jw(
     let jw_put_wing_slope_p_t = (spec.raw_b / sqrt_w_0) * (1.0 - spec.raw_rho);
     let jw_call_wing_slope_c_t = (spec.raw_b / sqrt_w_0) * (1.0 + spec.raw_rho);
     let jw_minimum_variance_v_tilde_t = minimum_total_variance_w_min / spec.maturity_years_t;
-    let report = GatheralJacquierSviSliceReport {
-        total_variance_w_k,
-        implied_volatility_k,
-        first_derivative_w_prime_k,
-        second_derivative_w_double_prime_k,
-        durrleman_butterfly_function_g_k,
-        minimum_total_variance_w_min,
-        roger_lee_right_wing_slope,
-        roger_lee_left_wing_slope,
-        is_slice_butterfly_and_lee_valid_at_k,
-        jw_atm_variance_v_t,
-        jw_atm_skew_psi_t,
-        jw_put_wing_slope_p_t,
-        jw_call_wing_slope_c_t,
-        jw_minimum_variance_v_tilde_t,
-    };
-    let outputs = [
-        report.total_variance_w_k,
-        report.implied_volatility_k,
-        report.first_derivative_w_prime_k,
-        report.second_derivative_w_double_prime_k,
-        report.durrleman_butterfly_function_g_k,
-        report.minimum_total_variance_w_min,
-        report.roger_lee_right_wing_slope,
-        report.roger_lee_left_wing_slope,
-        report.jw_atm_variance_v_t,
-        report.jw_atm_skew_psi_t,
-        report.jw_put_wing_slope_p_t,
-        report.jw_call_wing_slope_c_t,
-        report.jw_minimum_variance_v_tilde_t,
-    ];
-    if outputs.iter().any(|value| !value.is_finite()) {
-        return Err(InstrumentError::Valuation(
+    crate::checked_instrument_report!(
+        GatheralJacquierSviSliceReport {
+            total_variance_w_k,
+            implied_volatility_k,
+            first_derivative_w_prime_k,
+            second_derivative_w_double_prime_k,
+            durrleman_butterfly_function_g_k,
+            minimum_total_variance_w_min,
+            roger_lee_right_wing_slope,
+            roger_lee_left_wing_slope,
+            is_slice_butterfly_and_lee_valid_at_k => raw,
+            jw_atm_variance_v_t,
+            jw_atm_skew_psi_t,
+            jw_put_wing_slope_p_t,
+            jw_call_wing_slope_c_t,
+            jw_minimum_variance_v_tilde_t,
+        },
+        err: InstrumentError::Valuation(
             "raw SVI slice result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }
 
 /// Inputs for a Demeterfi--Derman--Kamal--Zou model-free variance strip.
@@ -5956,7 +5569,7 @@ pub struct DemeterfiDermanVarianceSwapReport {
 pub fn evaluate_demeterfi_derman_variance_swap_replication(
     spec: &DemeterfiDermanVarianceSwapSpec,
 ) -> Result<DemeterfiDermanVarianceSwapReport, InstrumentError> {
-    let finite_fields = [
+    let valid = crate::all_finite(&[
         spec.forward_price_f0,
         spec.maturity_years_t,
         spec.risk_free_rate_r,
@@ -5967,9 +5580,7 @@ pub fn evaluate_demeterfi_derman_variance_swap_replication(
         spec.elapsed_time_fraction,
         spec.contract_strike_vol,
         spec.vega_notional,
-    ];
-    let valid = finite_fields.iter().all(|value| value.is_finite())
-        && spec.forward_price_f0 > 0.0
+    ]) && spec.forward_price_f0 > 0.0
         && spec.maturity_years_t > 0.02
         && spec.maturity_years_t <= 10.0
         && (0.0..=0.30).contains(&spec.risk_free_rate_r)
@@ -6011,32 +5622,20 @@ pub fn evaluate_demeterfi_derman_variance_swap_replication(
         * (blended_full_period_expected_variance - spec.contract_strike_vol.powi(2));
     let volatility_swap_convexity_adjustment_vol_pts =
         (remaining_fair_volatility_strike - sigma0).max(0.0);
-    let report = DemeterfiDermanVarianceSwapReport {
-        base_atm_variance,
-        skew_variance_contribution,
-        curvature_variance_contribution,
-        remaining_fair_variance_strike,
-        remaining_fair_volatility_strike,
-        blended_full_period_expected_variance,
-        variance_notional,
-        variance_swap_mark_to_market_pv,
-        volatility_swap_convexity_adjustment_vol_pts,
-    };
-    let outputs = [
-        report.base_atm_variance,
-        report.skew_variance_contribution,
-        report.curvature_variance_contribution,
-        report.remaining_fair_variance_strike,
-        report.remaining_fair_volatility_strike,
-        report.blended_full_period_expected_variance,
-        report.variance_notional,
-        report.variance_swap_mark_to_market_pv,
-        report.volatility_swap_convexity_adjustment_vol_pts,
-    ];
-    if outputs.iter().any(|value| !value.is_finite()) {
-        return Err(InstrumentError::Valuation(
+    crate::checked_instrument_report!(
+        DemeterfiDermanVarianceSwapReport {
+            base_atm_variance,
+            skew_variance_contribution,
+            curvature_variance_contribution,
+            remaining_fair_variance_strike,
+            remaining_fair_volatility_strike,
+            blended_full_period_expected_variance,
+            variance_notional,
+            variance_swap_mark_to_market_pv,
+            volatility_swap_convexity_adjustment_vol_pts,
+        },
+        err: InstrumentError::Valuation(
             "Demeterfi-Derman variance-swap result is non-finite".into(),
-        ));
-    }
-    Ok(report)
+        ),
+    )
 }

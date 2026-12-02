@@ -884,133 +884,42 @@ impl<T: Real> FitScalar for T {
 }
 
 #[derive(Clone)]
-struct GradJet {
-    val: f64,
-    grad: Vec<f64>,
-}
-
-impl GradJet {
-    fn constant(val: f64, dim: usize) -> Self {
-        Self {
-            val,
-            grad: vec![0.0; dim],
-        }
-    }
-    fn variable(val: f64, idx: usize, dim: usize) -> Self {
-        let mut grad = vec![0.0; dim];
-        grad[idx] = 1.0;
-        Self { val, grad }
-    }
-}
-
-impl FitScalar for GradJet {
-    fn from_const(v: f64) -> Self {
-        Self {
-            val: v,
-            grad: Vec::new(),
-        }
-    }
-    fn primal(&self) -> f64 {
-        self.val
-    }
-    fn f_add(&self, rhs: &Self) -> Self {
-        let dim = self.grad.len().max(rhs.grad.len());
-        let mut grad = vec![0.0; dim];
-        for (i, g) in grad.iter_mut().enumerate() {
-            *g = self.grad.get(i).copied().unwrap_or(0.0) + rhs.grad.get(i).copied().unwrap_or(0.0);
-        }
-        Self {
-            val: self.val + rhs.val,
-            grad,
-        }
-    }
-    fn f_sub(&self, rhs: &Self) -> Self {
-        let dim = self.grad.len().max(rhs.grad.len());
-        let mut grad = vec![0.0; dim];
-        for (i, g) in grad.iter_mut().enumerate() {
-            *g = self.grad.get(i).copied().unwrap_or(0.0) - rhs.grad.get(i).copied().unwrap_or(0.0);
-        }
-        Self {
-            val: self.val - rhs.val,
-            grad,
-        }
-    }
-    fn f_mul(&self, rhs: &Self) -> Self {
-        let dim = self.grad.len().max(rhs.grad.len());
-        let mut grad = vec![0.0; dim];
-        for (i, g) in grad.iter_mut().enumerate() {
-            let da = self.grad.get(i).copied().unwrap_or(0.0);
-            let db = rhs.grad.get(i).copied().unwrap_or(0.0);
-            *g = da * rhs.val + self.val * db;
-        }
-        Self {
-            val: self.val * rhs.val,
-            grad,
-        }
-    }
-    fn f_div(&self, rhs: &Self) -> Self {
-        let inv = 1.0 / rhs.val;
-        let inv2 = inv * inv;
-        let dim = self.grad.len().max(rhs.grad.len());
-        let mut grad = vec![0.0; dim];
-        for (i, g) in grad.iter_mut().enumerate() {
-            let da = self.grad.get(i).copied().unwrap_or(0.0);
-            let db = rhs.grad.get(i).copied().unwrap_or(0.0);
-            *g = da * inv - self.val * db * inv2;
-        }
-        Self {
-            val: self.val * inv,
-            grad,
-        }
-    }
-    fn f_neg(&self) -> Self {
-        Self {
-            val: -self.val,
-            grad: self.grad.iter().map(|g| -*g).collect(),
-        }
-    }
-    fn f_exp(&self) -> Self {
-        let e = self.val.exp();
-        Self {
-            val: e,
-            grad: self.grad.iter().map(|g| e * *g).collect(),
-        }
-    }
-    fn f_ln(&self) -> Self {
-        let inv = 1.0 / self.val;
-        Self {
-            val: self.val.ln(),
-            grad: self.grad.iter().map(|g| inv * *g).collect(),
-        }
-    }
-}
-
-#[derive(Clone)]
 struct HessJet<T: Real> {
     val: T,
     dim: usize,
+    has_hess: bool,
     grad: Vec<T>,
     hess: Vec<T>,
 }
 
 impl<T: Real> HessJet<T> {
-    fn constant_t(val: T, dim: usize) -> Self {
+    fn constant(val: T, dim: usize, has_hess: bool) -> Self {
         Self {
             val,
             dim,
+            has_hess,
             grad: vec![T::zero(); dim],
-            hess: vec![T::zero(); dim * dim],
+            hess: if has_hess {
+                vec![T::zero(); dim * dim]
+            } else {
+                Vec::new()
+            },
         }
     }
 
-    fn variable(val: T, idx: usize, dim: usize) -> Self {
+    fn variable(val: T, idx: usize, dim: usize, has_hess: bool) -> Self {
         let mut grad = vec![T::zero(); dim];
         grad[idx] = T::one();
         Self {
             val,
             dim,
+            has_hess,
             grad,
-            hess: vec![T::zero(); dim * dim],
+            hess: if has_hess {
+                vec![T::zero(); dim * dim]
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -1020,23 +929,63 @@ impl<T: Real> HessJet<T> {
             return Self {
                 val: f,
                 dim: 0,
+                has_hess: self.has_hess,
                 grad: Vec::new(),
                 hess: Vec::new(),
             };
         }
         let grad: Vec<T> = self.grad.iter().map(|g| fp * *g).collect();
-        let mut hess = vec![T::zero(); d * d];
-        for i in 0..d {
-            let gi = self.grad[i];
-            for j in i..d {
-                let hij = fpp * gi * self.grad[j] + fp * self.hess[i * d + j];
-                hess[i * d + j] = hij;
-                hess[j * d + i] = hij;
+        let hess = if self.has_hess {
+            let mut h = vec![T::zero(); d * d];
+            for i in 0..d {
+                let gi = self.grad[i];
+                for j in i..d {
+                    let hij = fpp * gi * self.grad[j] + fp * self.hess[i * d + j];
+                    h[i * d + j] = hij;
+                    h[j * d + i] = hij;
+                }
             }
-        }
+            h
+        } else {
+            Vec::new()
+        };
         Self {
             val: f,
             dim: d,
+            has_hess: self.has_hess,
+            grad,
+            hess,
+        }
+    }
+
+    fn combine_linear(&self, rhs: &Self, sub: bool) -> Self {
+        let op = |a: T, b: T| if sub { a - b } else { a + b };
+        let d = self.dim.max(rhs.dim);
+        let has_hess = self.has_hess || rhs.has_hess;
+        let grad = (0..d)
+            .map(|i| {
+                op(
+                    self.grad.get(i).copied().unwrap_or_else(T::zero),
+                    rhs.grad.get(i).copied().unwrap_or_else(T::zero),
+                )
+            })
+            .collect();
+        let hess = if has_hess {
+            (0..d * d)
+                .map(|k| {
+                    op(
+                        self.hess.get(k).copied().unwrap_or_else(T::zero),
+                        rhs.hess.get(k).copied().unwrap_or_else(T::zero),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            val: op(self.val, rhs.val),
+            dim: d,
+            has_hess,
             grad,
             hess,
         }
@@ -1048,6 +997,7 @@ impl<T: Real> FitScalar for HessJet<T> {
         Self {
             val: T::from_f64(v),
             dim: 0,
+            has_hess: false,
             grad: Vec::new(),
             hess: Vec::new(),
         }
@@ -1056,82 +1006,67 @@ impl<T: Real> FitScalar for HessJet<T> {
         self.val.val()
     }
     fn f_add(&self, rhs: &Self) -> Self {
-        let d = self.dim.max(rhs.dim);
-        if d == 0 {
-            return Self::constant_t(self.val + rhs.val, 0);
-        }
-        let mut grad = vec![T::zero(); d];
-        let mut hess = vec![T::zero(); d * d];
-        for (i, g) in grad.iter_mut().enumerate() {
-            *g = self.grad.get(i).copied().unwrap_or_else(T::zero)
-                + rhs.grad.get(i).copied().unwrap_or_else(T::zero);
-        }
-        for (k, h) in hess.iter_mut().enumerate() {
-            *h = self.hess.get(k).copied().unwrap_or_else(T::zero)
-                + rhs.hess.get(k).copied().unwrap_or_else(T::zero);
-        }
-        Self {
-            val: self.val + rhs.val,
-            dim: d,
-            grad,
-            hess,
-        }
+        self.combine_linear(rhs, false)
     }
     fn f_sub(&self, rhs: &Self) -> Self {
-        let d = self.dim.max(rhs.dim);
-        if d == 0 {
-            return Self::constant_t(self.val - rhs.val, 0);
-        }
-        let mut grad = vec![T::zero(); d];
-        let mut hess = vec![T::zero(); d * d];
-        for (i, g) in grad.iter_mut().enumerate() {
-            *g = self.grad.get(i).copied().unwrap_or_else(T::zero)
-                - rhs.grad.get(i).copied().unwrap_or_else(T::zero);
-        }
-        for (k, h) in hess.iter_mut().enumerate() {
-            *h = self.hess.get(k).copied().unwrap_or_else(T::zero)
-                - rhs.hess.get(k).copied().unwrap_or_else(T::zero);
-        }
-        Self {
-            val: self.val - rhs.val,
-            dim: d,
-            grad,
-            hess,
-        }
+        self.combine_linear(rhs, true)
     }
     fn f_mul(&self, rhs: &Self) -> Self {
         let d = self.dim.max(rhs.dim);
-        if d == 0 {
-            return Self::constant_t(self.val * rhs.val, 0);
-        }
-        let mut grad = vec![T::zero(); d];
-        for (i, g) in grad.iter_mut().enumerate() {
-            let ga = self.grad.get(i).copied().unwrap_or_else(T::zero);
-            let gb = rhs.grad.get(i).copied().unwrap_or_else(T::zero);
-            *g = ga * rhs.val + self.val * gb;
-        }
-        let mut hess = vec![T::zero(); d * d];
-        for i in 0..d {
-            let gai = self.grad.get(i).copied().unwrap_or_else(T::zero);
-            let gbi = rhs.grad.get(i).copied().unwrap_or_else(T::zero);
-            for j in i..d {
-                let gaj = self.grad.get(j).copied().unwrap_or_else(T::zero);
-                let gbj = rhs.grad.get(j).copied().unwrap_or_else(T::zero);
-                let ha = self.hess.get(i * d + j).copied().unwrap_or_else(T::zero);
-                let hb = rhs.hess.get(i * d + j).copied().unwrap_or_else(T::zero);
-                let hij = ha * rhs.val + gai * gbj + gaj * gbi + self.val * hb;
-                hess[i * d + j] = hij;
-                hess[j * d + i] = hij;
+        let has_hess = self.has_hess || rhs.has_hess;
+        let grad = (0..d)
+            .map(|i| {
+                let ga = self.grad.get(i).copied().unwrap_or_else(T::zero);
+                let gb = rhs.grad.get(i).copied().unwrap_or_else(T::zero);
+                ga * rhs.val + self.val * gb
+            })
+            .collect();
+        let hess = if has_hess && d > 0 {
+            let mut h = vec![T::zero(); d * d];
+            for i in 0..d {
+                let gai = self.grad.get(i).copied().unwrap_or_else(T::zero);
+                let gbi = rhs.grad.get(i).copied().unwrap_or_else(T::zero);
+                for j in i..d {
+                    let gaj = self.grad.get(j).copied().unwrap_or_else(T::zero);
+                    let gbj = rhs.grad.get(j).copied().unwrap_or_else(T::zero);
+                    let ha = self.hess.get(i * d + j).copied().unwrap_or_else(T::zero);
+                    let hb = rhs.hess.get(i * d + j).copied().unwrap_or_else(T::zero);
+                    let hij = ha * rhs.val + gai * gbj + gaj * gbi + self.val * hb;
+                    h[i * d + j] = hij;
+                    h[j * d + i] = hij;
+                }
             }
-        }
+            h
+        } else {
+            Vec::new()
+        };
         Self {
             val: self.val * rhs.val,
             dim: d,
+            has_hess,
             grad,
             hess,
         }
     }
     fn f_div(&self, rhs: &Self) -> Self {
+        if !self.has_hess && !rhs.has_hess {
+            let inv = T::one() / rhs.val;
+            let inv2 = inv * inv;
+            let d = self.dim.max(rhs.dim);
+            let mut grad = vec![T::zero(); d];
+            for (i, g) in grad.iter_mut().enumerate() {
+                let da = self.grad.get(i).copied().unwrap_or_else(T::zero);
+                let db = rhs.grad.get(i).copied().unwrap_or_else(T::zero);
+                *g = da * inv - self.val * db * inv2;
+            }
+            return Self {
+                val: self.val * inv,
+                dim: d,
+                has_hess: false,
+                grad,
+                hess: Vec::new(),
+            };
+        }
         let inv1 = T::one() / rhs.val;
         let inv2 = inv1 * inv1;
         let inv3 = inv2 * inv1 * 2.0;
@@ -1142,8 +1077,13 @@ impl<T: Real> FitScalar for HessJet<T> {
         Self {
             val: -self.val,
             dim: self.dim,
+            has_hess: self.has_hess,
             grad: self.grad.iter().map(|g| -*g).collect(),
-            hess: self.hess.iter().map(|h| -*h).collect(),
+            hess: if self.has_hess {
+                self.hess.iter().map(|h| -*h).collect()
+            } else {
+                Vec::new()
+            },
         }
     }
     fn f_exp(&self) -> Self {
@@ -1152,7 +1092,8 @@ impl<T: Real> FitScalar for HessJet<T> {
     }
     fn f_ln(&self) -> Self {
         let inv = T::one() / self.val;
-        self.unary_chain(self.val.ln(), inv, -inv * inv)
+        let fpp = if self.has_hess { -inv * inv } else { T::zero() };
+        self.unary_chain(self.val.ln(), inv, fpp)
     }
 }
 
@@ -1326,6 +1267,37 @@ fn eval_cutoff_discount<S: FitScalar>(
     } else {
         eval_raw_discount(family, theta, t_eval)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_helper_implied_price_jet<S: FitScalar>(
+    family: &BondFitFamily,
+    theta: &[S],
+    rh: &ResolvedBondHelper,
+    base_settle: S,
+    mut base_payment: impl FnMut(usize) -> S,
+    cutoffs: (f64, f64),
+    linear_dirty_target: Option<f64>,
+    mut check_discount: impl FnMut(&S) -> bool,
+) -> Option<S> {
+    let ds = eval_cutoff_discount(family, theta, rh.settlement_time, cutoffs.0, cutoffs.1)
+        .f_mul(&base_settle);
+    if !check_discount(&ds) {
+        return None;
+    }
+    let mut pv = S::from_const(0.0);
+    for (c_idx, &(t_pay, amt)) in rh.payments_per_100.iter().enumerate() {
+        let dp = eval_cutoff_discount(family, theta, t_pay, cutoffs.0, cutoffs.1)
+            .f_mul(&base_payment(c_idx));
+        if !check_discount(&dp) {
+            return None;
+        }
+        pv = pv.f_add(&dp.f_mul(&S::from_const(amt)));
+    }
+    Some(match linear_dirty_target {
+        Some(dirty) => pv.f_sub(&ds.f_mul(&S::from_const(dirty))),
+        None => pv.f_div(&ds).f_sub(&S::from_const(rh.accrued_deduction)),
+    })
 }
 
 fn eval_raw_instantaneous_forward<T: Real>(family: &BondFitFamily, theta: &[T], t: f64) -> T {
@@ -2069,6 +2041,17 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
         let min_cut = options.min_cutoff_time;
         let max_cut = options.max_cutoff_time;
 
+        let fit_ctx = FitContext {
+            family: &family,
+            resolved: &resolved,
+            lower: &lower,
+            upper: &upper,
+            l2,
+            prior,
+            min_cut,
+            max_cut,
+        };
+
         let eval_residuals_and_jac = |theta: &[f64]| -> Option<(DVector<f64>, DMatrix<f64>)> {
             if theta.iter().any(|v| !v.is_finite()) {
                 return None;
@@ -2078,10 +2061,10 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
                     return None;
                 }
             }
-            let theta_jet: Vec<GradJet> = theta
+            let theta_jet: Vec<HessJet<f64>> = theta
                 .iter()
                 .enumerate()
-                .map(|(idx, &v)| GradJet::variable(v, idx, p))
+                .map(|(idx, &v)| HessJet::variable(v, idx, p, false))
                 .collect();
             let n_rows = m + l2.len();
             let mut res = DVector::zeros(n_rows);
@@ -2089,28 +2072,16 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
 
             for i in 0..m {
                 let rh = &resolved[i];
-                let ds_spread =
-                    eval_cutoff_discount(&family, &theta_jet, rh.settlement_time, min_cut, max_cut);
-                let ds = ds_spread.f_mul(&GradJet::constant(base_settle_primal[i], p));
-                if !ds.val.is_finite() || ds.val <= 0.0 || ds.grad.iter().any(|g| !g.is_finite()) {
-                    return None;
-                }
-                let mut pv = GradJet::constant(0.0, p);
-                for (c_idx, &(t_pay, amt)) in rh.payments_per_100.iter().enumerate() {
-                    let dp_spread =
-                        eval_cutoff_discount(&family, &theta_jet, t_pay, min_cut, max_cut);
-                    let dp = dp_spread.f_mul(&GradJet::constant(base_payments_primal[i][c_idx], p));
-                    if !dp.val.is_finite()
-                        || dp.val <= 0.0
-                        || dp.grad.iter().any(|g| !g.is_finite())
-                    {
-                        return None;
-                    }
-                    pv = pv.f_add(&dp.f_mul(&GradJet::constant(amt, p)));
-                }
-                let implied = pv
-                    .f_div(&ds)
-                    .f_sub(&GradJet::constant(rh.accrued_deduction, p));
+                let implied = eval_helper_implied_price_jet(
+                    &family,
+                    &theta_jet,
+                    rh,
+                    HessJet::constant(base_settle_primal[i], p, false),
+                    |c_idx| HessJet::constant(base_payments_primal[i][c_idx], p, false),
+                    (min_cut, max_cut),
+                    None,
+                    |d| d.val.is_finite() && d.val > 0.0 && d.grad.iter().all(|g| g.is_finite()),
+                )?;
                 if !implied.val.is_finite() || implied.grad.iter().any(|g| !g.is_finite()) {
                     return None;
                 }
@@ -2162,17 +2133,10 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
         let (theta_star, best_cost) = polish_full_newton_stationarity(
             theta_star,
             best_cost,
-            &family,
-            &resolved,
+            &fit_ctx,
             &weights,
             &base_settle_primal,
             &base_payments_primal,
-            &lower,
-            &upper,
-            l2,
-            prior,
-            min_cut,
-            max_cut,
         );
 
         // Compute unwrapped price RMSE in quote points.
@@ -2194,22 +2158,17 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
 
         // Compute primal IFT sensitivity matrix d(theta)/d(q) and lift `theta_star` into `T`.
         let (parameters, ift_jacobian) = lift_parameters_ift(
-            &family,
+            &fit_ctx,
             &base,
             base_time_offset,
             &day_counter,
             helpers,
-            &resolved,
             &weights,
+            &base_settle_primal,
+            &base_payments_primal,
             use_explicit_options_weights,
             all_default_weights,
             &theta_star,
-            &lower,
-            &upper,
-            l2,
-            prior,
-            min_cut,
-            max_cut,
         )?;
 
         let max_time = day_counter.year_fraction(reference_date, max_date, None, None);
@@ -2603,21 +2562,26 @@ fn solve_affine_discount_seed(
     };
     let p = temp_family.size();
     let m = resolved.len();
-    let zero_jets: Vec<GradJet> = (0..p).map(|idx| GradJet::variable(0.0, idx, p)).collect();
+    let zero_jets: Vec<HessJet<f64>> = (0..p)
+        .map(|idx| HessJet::variable(0.0, idx, p, false))
+        .collect();
 
     let mut mat = DMatrix::zeros(m, p);
     let mut rhs = DVector::zeros(m);
     for i in 0..m {
         let rh = &resolved[i];
         let dirty_target = rh.primal_quote + rh.accrued_deduction;
-        let ds_jet = eval_raw_discount(&temp_family, &zero_jets, rh.settlement_time)
-            .f_mul(&GradJet::constant(base_settle[i], p));
-        let mut expr = ds_jet.f_mul(&GradJet::constant(-dirty_target, p));
-        for (c_idx, &(t_pay, amt)) in rh.payments_per_100.iter().enumerate() {
-            let dp_jet = eval_raw_discount(&temp_family, &zero_jets, t_pay)
-                .f_mul(&GradJet::constant(base_payments[i][c_idx] * amt, p));
-            expr = expr.f_add(&dp_jet);
-        }
+        let expr = eval_helper_implied_price_jet(
+            &temp_family,
+            &zero_jets,
+            rh,
+            HessJet::constant(base_settle[i], p, false),
+            |c_idx| HessJet::constant(base_payments[i][c_idx], p, false),
+            (0.0, f64::INFINITY),
+            Some(dirty_target),
+            |_| true,
+        )
+        .unwrap();
         let w = weights[i];
         rhs[i] = -w * expr.val;
         for col in 0..p {
@@ -2832,123 +2796,207 @@ fn projected_grad_inf_norm(x: &[f64], g: &[f64], lo: &[f64], hi: &[f64]) -> f64 
     norm
 }
 
-#[allow(clippy::too_many_arguments)]
+struct FitContext<'a> {
+    family: &'a BondFitFamily,
+    resolved: &'a [ResolvedBondHelper],
+    lower: &'a [f64],
+    upper: &'a [f64],
+    l2: &'a [f64],
+    prior: &'a [f64],
+    min_cut: f64,
+    max_cut: f64,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum StationarityMode {
+    Polish,
+    IftPrimal,
+    IftAd,
+}
+
+struct StationaritySystem<T: Real> {
+    cost: T,
+    grad: Vec<T>,
+    hess: Vec<T>,
+    jtw: Option<Vec<T>>,
+}
+
+impl FitContext<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn pin_box<T: Real>(
+        &self,
+        theta: &[T],
+        rhs: &mut [T],
+        rhs_sign: f64,
+        grad_tol: f64,
+        hess: &mut [T],
+        mut jtw: Option<(&mut [T], usize)>,
+        mu: f64,
+    ) {
+        let p = theta.len();
+        for k in 0..p {
+            let (xk, gk) = (theta[k].val(), rhs[k].val() * rhs_sign);
+            let at_lo =
+                self.lower[k].is_finite() && (xk - self.lower[k]).abs() <= 1e-12 && gk > grad_tol;
+            let at_hi =
+                self.upper[k].is_finite() && (xk - self.upper[k]).abs() <= 1e-12 && gk < -grad_tol;
+            if at_lo || at_hi {
+                for c in 0..p {
+                    hess[k * p + c] = T::zero();
+                    hess[c * p + k] = T::zero();
+                }
+                hess[k * p + k] = T::one();
+                rhs[k] = T::zero();
+                if let Some((jtw_mat, m)) = jtw.as_mut() {
+                    jtw_mat[k * *m..(k + 1) * *m].fill(T::zero());
+                }
+            } else if mu > 0.0 {
+                let diag_scale = hess[k * p + k].val().abs().max(1.0);
+                hess[k * p + k] += T::from_f64(mu * diag_scale);
+            }
+        }
+    }
+}
+
+fn assemble_stationarity_system<T: Real>(
+    ctx: &FitContext<'_>,
+    theta: &[T],
+    weights: &[T],
+    base_settle: &[T],
+    base_payments: &[Vec<T>],
+    quote_at: impl Fn(usize) -> T,
+    mode: StationarityMode,
+) -> Option<StationaritySystem<T>> {
+    let p = theta.len();
+    let m = ctx.resolved.len();
+    let require_positive = mode == StationarityMode::Polish;
+    let jets: Vec<HessJet<T>> = theta
+        .iter()
+        .enumerate()
+        .map(|(idx, &v)| HessJet::variable(v, idx, p, true))
+        .collect();
+    let mut cost = T::zero();
+    let mut grad = vec![T::zero(); p];
+    let mut hess = vec![T::zero(); p * p];
+    let mut jtw = (mode == StationarityMode::IftPrimal).then(|| vec![T::zero(); p * m]);
+
+    for i in 0..m {
+        let implied = eval_helper_implied_price_jet(
+            ctx.family,
+            &jets,
+            &ctx.resolved[i],
+            HessJet::constant(base_settle[i], p, true),
+            |c_idx| HessJet::constant(base_payments[i][c_idx], p, true),
+            (ctx.min_cut, ctx.max_cut),
+            None,
+            |d| !require_positive || (d.val.val().is_finite() && d.val.val() > 0.0),
+        )?;
+        if require_positive && !implied.val.val().is_finite() {
+            return None;
+        }
+        let w2 = weights[i] * weights[i];
+        let res_i = implied.val - quote_at(i);
+        if require_positive {
+            cost += w2 * res_i * res_i;
+        }
+        for a in 0..p {
+            if let Some(jtw_mat) = jtw.as_mut() {
+                jtw_mat[a * m + i] = w2 * implied.grad[a];
+            }
+            grad[a] += w2 * res_i * implied.grad[a];
+            for b in 0..p {
+                hess[a * p + b] +=
+                    w2 * (implied.grad[a] * implied.grad[b] + res_i * implied.hess[a * p + b]);
+            }
+        }
+    }
+    for (k, &lam) in ctx.l2.iter().enumerate() {
+        let diff = theta[k] - ctx.prior[k];
+        if require_positive {
+            cost += diff * diff * lam;
+        }
+        grad[k] += diff * lam;
+        hess[k * p + k] += T::from_f64(lam);
+    }
+    if require_positive
+        && (!cost.val().is_finite()
+            || grad.iter().any(|v| !v.val().is_finite())
+            || hess.iter().any(|v| !v.val().is_finite()))
+    {
+        return None;
+    }
+    if mode != StationarityMode::Polish {
+        ctx.pin_box(
+            theta,
+            &mut grad,
+            1.0,
+            1e-9,
+            &mut hess,
+            jtw.as_deref_mut().map(|j| (j, m)),
+            0.0,
+        );
+    }
+    Some(StationaritySystem {
+        cost,
+        grad,
+        hess,
+        jtw,
+    })
+}
+
 fn polish_full_newton_stationarity(
     mut current: Vec<f64>,
     mut current_cost: f64,
-    family: &BondFitFamily,
-    resolved: &[ResolvedBondHelper],
+    ctx: &FitContext<'_>,
     weights: &[f64],
     base_settle: &[f64],
     base_payments: &[Vec<f64>],
-    lower: &[f64],
-    upper: &[f64],
-    l2: &[f64],
-    prior: &[f64],
-    min_cut: f64,
-    max_cut: f64,
 ) -> (Vec<f64>, f64) {
     let p = current.len();
-    let m = resolved.len();
-    let eval_cost_grad_hess = |theta: &[f64]| -> Option<(f64, DVector<f64>, DMatrix<f64>)> {
-        for i in 0..p {
-            if !theta[i].is_finite() || theta[i] < lower[i] - 1e-15 || theta[i] > upper[i] + 1e-15 {
-                return None;
-            }
-        }
-        let jets: Vec<HessJet<f64>> = theta
-            .iter()
-            .enumerate()
-            .map(|(idx, &v)| HessJet::variable(v, idx, p))
-            .collect();
-        let mut cost = 0.0_f64;
-        let mut grad = DVector::<f64>::zeros(p);
-        let mut hess = DMatrix::<f64>::zeros(p, p);
-        for i in 0..m {
-            let rh = &resolved[i];
-            let ds = eval_cutoff_discount(family, &jets, rh.settlement_time, min_cut, max_cut)
-                .f_mul(&HessJet::constant_t(base_settle[i], p));
-            if !ds.val.is_finite() || ds.val <= 0.0 {
-                return None;
-            }
-            let mut pv = HessJet::constant_t(0.0, p);
-            for (c_idx, &(t_pay, amt)) in rh.payments_per_100.iter().enumerate() {
-                let dp = eval_cutoff_discount(family, &jets, t_pay, min_cut, max_cut)
-                    .f_mul(&HessJet::constant_t(base_payments[i][c_idx] * amt, p));
-                if !dp.val.is_finite() || dp.val <= 0.0 {
-                    return None;
-                }
-                pv = pv.f_add(&dp);
-            }
-            let implied = pv
-                .f_div(&ds)
-                .f_sub(&HessJet::constant_t(rh.accrued_deduction, p));
-            if !implied.val.is_finite() {
-                return None;
-            }
-            let res_i = implied.val - rh.primal_quote;
-            let w2 = weights[i] * weights[i];
-            cost += w2 * res_i * res_i;
-            for a in 0..p {
-                grad[a] += w2 * res_i * implied.grad[a];
-                for b in 0..p {
-                    hess[(a, b)] +=
-                        w2 * (implied.grad[a] * implied.grad[b] + res_i * implied.hess[a * p + b]);
-                }
-            }
-        }
-        for (k, &lam) in l2.iter().enumerate() {
-            let diff = theta[k] - prior[k];
-            cost += lam * diff * diff;
-            grad[k] += lam * diff;
-            hess[(k, k)] += lam;
-        }
-        if !cost.is_finite()
-            || grad.iter().any(|v| !v.is_finite())
-            || hess.iter().any(|v| !v.is_finite())
-        {
+    let eval_cost_grad_hess = |theta: &[f64]| -> Option<StationaritySystem<f64>> {
+        if (0..p).any(|i| {
+            !theta[i].is_finite()
+                || theta[i] < ctx.lower[i] - 1e-15
+                || theta[i] > ctx.upper[i] + 1e-15
+        }) {
             return None;
         }
-        Some((cost, grad, hess))
+        assemble_stationarity_system(
+            ctx,
+            theta,
+            weights,
+            base_settle,
+            base_payments,
+            |i| ctx.resolved[i].primal_quote,
+            StationarityMode::Polish,
+        )
     };
 
-    let Some((c0, mut grad, mut hess)) = eval_cost_grad_hess(&current) else {
+    let Some(sys0) = eval_cost_grad_hess(&current) else {
         return (current, current_cost);
     };
-    current_cost = c0;
+    current_cost = sys0.cost;
+    let (mut grad, mut hess) = (sys0.grad, sys0.hess);
 
     let mut mu = 0.0_f64;
     for _ in 0..24 {
-        let pg = projected_grad_inf_norm(&current, grad.as_slice(), lower, upper);
+        let pg = projected_grad_inf_norm(&current, &grad, ctx.lower, ctx.upper);
         if pg <= 1e-14 {
             break;
         }
         let mut accepted = false;
         for _ in 0..16 {
             let mut h_damped = hess.clone();
-            let mut rhs = -&grad;
-            for k in 0..p {
-                let at_lo =
-                    lower[k].is_finite() && (current[k] - lower[k]).abs() <= 1e-12 && grad[k] > 0.0;
-                let at_hi =
-                    upper[k].is_finite() && (current[k] - upper[k]).abs() <= 1e-12 && grad[k] < 0.0;
-                if at_lo || at_hi {
-                    for c in 0..p {
-                        h_damped[(k, c)] = 0.0;
-                        h_damped[(c, k)] = 0.0;
-                    }
-                    h_damped[(k, k)] = 1.0;
-                    rhs[k] = 0.0;
-                } else if mu > 0.0 {
-                    h_damped[(k, k)] += mu * h_damped[(k, k)].abs().max(1.0);
-                }
-            }
+            let mut rhs: Vec<f64> = grad.iter().map(|g| -*g).collect();
+            ctx.pin_box(&current, &mut rhs, -1.0, 0.0, &mut h_damped, None, mu);
             // Symmetric Jacobi equilibration avoids losing poorly scaled polynomial modes.
             let mut scale = vec![1.0_f64; p];
             for k in 0..p {
-                let d_abs = h_damped[(k, k)]
-                    .abs()
-                    .max((0..p).map(|c| h_damped[(k, c)].abs()).fold(0.0, f64::max));
+                let d_abs = h_damped[k * p + k].abs().max(
+                    (0..p)
+                        .map(|c| h_damped[k * p + c].abs())
+                        .fold(0.0, f64::max),
+                );
                 if d_abs > 1e-30 {
                     scale[k] = 1.0 / d_abs.sqrt();
                 }
@@ -2958,7 +3006,7 @@ fn polish_full_newton_stationarity(
             for r in 0..p {
                 rhs_eq[r] = rhs[r] * scale[r];
                 for c in 0..p {
-                    h_eq[(r, c)] = h_damped[(r, c)] * (scale[r] * scale[c]);
+                    h_eq[(r, c)] = h_damped[r * p + c] * (scale[r] * scale[c]);
                 }
             }
             let step_eq = h_eq
@@ -2979,16 +3027,19 @@ fn polish_full_newton_stationarity(
                 .iter()
                 .zip(step.iter())
                 .enumerate()
-                .map(|(i, (&xi, &di))| (xi + di).clamp(lower[i], upper[i]))
+                .map(|(i, (&xi, &di))| (xi + di).clamp(ctx.lower[i], ctx.upper[i]))
                 .collect();
-            if let Some((tc, tg, th)) = eval_cost_grad_hess(&trial) {
-                let trial_pg = projected_grad_inf_norm(&trial, tg.as_slice(), lower, upper);
+            if let Some(trial_sys) = eval_cost_grad_hess(&trial) {
+                let trial_pg =
+                    projected_grad_inf_norm(&trial, &trial_sys.grad, ctx.lower, ctx.upper);
                 let ulp_tol = 1e-11 * (1.0 + current_cost);
-                if tc < current_cost || (tc <= current_cost + ulp_tol && trial_pg < 0.5 * pg) {
+                if trial_sys.cost < current_cost
+                    || (trial_sys.cost <= current_cost + ulp_tol && trial_pg < 0.5 * pg)
+                {
                     current = trial;
-                    current_cost = tc;
-                    grad = tg;
-                    hess = th;
+                    current_cost = trial_sys.cost;
+                    grad = trial_sys.grad;
+                    hess = trial_sys.hess;
                     mu = if mu <= 1e-12 { 0.0 } else { mu * 0.1 };
                     accepted = true;
                     break;
@@ -3012,95 +3063,37 @@ fn polish_full_newton_stationarity(
 
 #[allow(clippy::too_many_arguments)]
 fn lift_parameters_ift<T: Real, Base: YieldTermStructure<T>>(
-    family: &BondFitFamily,
+    ctx: &FitContext<'_>,
     base: &Base,
     base_time_offset: f64,
     day_counter: &DayCounter,
     helpers: &[BondFitHelper<T>],
-    resolved: &[ResolvedBondHelper],
     primal_weights: &[f64],
+    base_settle_primal: &[f64],
+    base_payments_primal: &[Vec<f64>],
     use_explicit_options_weights: bool,
     all_default_weights: bool,
     theta_star: &[f64],
-    lower: &[f64],
-    upper: &[f64],
-    l2: &[f64],
-    prior: &[f64],
-    min_cut: f64,
-    max_cut: f64,
 ) -> Result<(Vec<T>, Option<DMatrix<f64>>), FittedBondCurveError> {
     let p = theta_star.len();
     let m = helpers.len();
 
     // Assemble primal Gauss-Newton / exact stationarity Jacobian d(theta)/d(q):
     // (J^T W J + Lambda + sum_i w_i^2 r_i Hess(P_i)) d(theta) = J^T W dq.
-    let theta_hess_f64: Vec<HessJet<f64>> = theta_star
-        .iter()
-        .enumerate()
-        .map(|(idx, &v)| HessJet::variable(v, idx, p))
-        .collect();
-    let mut h_mat = DMatrix::zeros(p, p);
-    let mut jtw = DMatrix::zeros(p, m);
-    let mut primal_grad = vec![0.0; p];
-    for i in 0..m {
-        let rh = &resolved[i];
-        let b_settle = eval_base_discount(base, base_time_offset, rh.settlement_time).val();
-        let ds = eval_cutoff_discount(
-            family,
-            &theta_hess_f64,
-            rh.settlement_time,
-            min_cut,
-            max_cut,
-        )
-        .f_mul(&HessJet::constant_t(b_settle, p));
-        let mut pv = HessJet::constant_t(0.0, p);
-        for &(t_pay, amt) in &rh.payments_per_100 {
-            let b_pay = eval_base_discount(base, base_time_offset, t_pay).val();
-            let dp = eval_cutoff_discount(family, &theta_hess_f64, t_pay, min_cut, max_cut)
-                .f_mul(&HessJet::constant_t(b_pay * amt, p));
-            pv = pv.f_add(&dp);
-        }
-        let implied = pv
-            .f_div(&ds)
-            .f_sub(&HessJet::constant_t(rh.accrued_deduction, p));
-        let w2 = primal_weights[i] * primal_weights[i];
-        let res_i = implied.val - rh.primal_quote;
-        for a in 0..p {
-            jtw[(a, i)] = w2 * implied.grad[a];
-            primal_grad[a] += w2 * res_i * implied.grad[a];
-            for b in 0..p {
-                h_mat[(a, b)] +=
-                    w2 * (implied.grad[a] * implied.grad[b] + res_i * implied.hess[a * p + b]);
-            }
-        }
-    }
-    for (k, &lam) in l2.iter().enumerate() {
-        h_mat[(k, k)] += lam;
-        primal_grad[k] += lam * (theta_star[k] - prior[k]);
-    }
-
-    // Pin coordinates that sit strictly at an active box constraint (zero tangent).
-    for k in 0..p {
-        let at_lo = lower[k].is_finite()
-            && (theta_star[k] - lower[k]).abs() <= 1e-12
-            && primal_grad[k] > 1e-9;
-        let at_hi = upper[k].is_finite()
-            && (theta_star[k] - upper[k]).abs() <= 1e-12
-            && primal_grad[k] < -1e-9;
-        if at_lo || at_hi {
-            for c in 0..p {
-                h_mat[(k, c)] = 0.0;
-                h_mat[(c, k)] = 0.0;
-            }
-            h_mat[(k, k)] = 1.0;
-            for col in 0..m {
-                jtw[(k, col)] = 0.0;
-            }
-        }
-    }
+    let primal_sys = assemble_stationarity_system(
+        ctx,
+        theta_star,
+        primal_weights,
+        base_settle_primal,
+        base_payments_primal,
+        |i| ctx.resolved[i].primal_quote,
+        StationarityMode::IftPrimal,
+    )
+    .expect("primal stationarity assembly does not reject");
+    let h_mat = DMatrix::from_row_slice(p, p, &primal_sys.hess);
+    let jtw = DMatrix::from_row_slice(p, m, primal_sys.jtw.as_ref().unwrap());
 
     let ift_jacobian = h_mat
-        .clone()
         .svd(true, true)
         .solve(&jtw, 1e-12)
         .ok()
@@ -3110,7 +3103,7 @@ fn lift_parameters_ift<T: Real, Base: YieldTermStructure<T>>(
     let quotes_have_ad = helpers
         .iter()
         .any(|h| h.quote_value().has_nonzero_derivative_lanes());
-    let base_has_ad = resolved.iter().any(|rh| {
+    let base_has_ad = ctx.resolved.iter().any(|rh| {
         eval_base_discount(base, base_time_offset, rh.settlement_time)
             .has_nonzero_derivative_lanes()
             || rh.payments_per_100.iter().any(|&(t, _)| {
@@ -3145,11 +3138,13 @@ fn lift_parameters_ift<T: Real, Base: YieldTermStructure<T>>(
         }
     }
 
-    let base_settle_t: Vec<T> = resolved
+    let base_settle_t: Vec<T> = ctx
+        .resolved
         .iter()
         .map(|rh| eval_base_discount(base, base_time_offset, rh.settlement_time))
         .collect();
-    let base_payments_t: Vec<Vec<T>> = resolved
+    let base_payments_t: Vec<Vec<T>> = ctx
+        .resolved
         .iter()
         .map(|rh| {
             rh.payments_per_100
@@ -3159,70 +3154,21 @@ fn lift_parameters_ift<T: Real, Base: YieldTermStructure<T>>(
         })
         .collect();
 
-    let eval_stationarity_system =
-        |theta_curr: &[T]| -> Result<(Vec<T>, Vec<T>), FittedBondCurveError> {
-            let jets: Vec<HessJet<T>> = theta_curr
-                .iter()
-                .enumerate()
-                .map(|(idx, &v)| HessJet::variable(v, idx, p))
-                .collect();
-            let mut g = vec![T::zero(); p];
-            let mut h = vec![T::zero(); p * p];
-
-            for i in 0..m {
-                let rh = &resolved[i];
-                let ds = eval_cutoff_discount(family, &jets, rh.settlement_time, min_cut, max_cut)
-                    .f_mul(&HessJet::constant_t(base_settle_t[i], p));
-                let mut pv = HessJet::constant_t(T::zero(), p);
-                for (c_idx, &(t_pay, amt)) in rh.payments_per_100.iter().enumerate() {
-                    let dp = eval_cutoff_discount(family, &jets, t_pay, min_cut, max_cut)
-                        .f_mul(&HessJet::constant_t(base_payments_t[i][c_idx] * amt, p));
-                    pv = pv.f_add(&dp);
-                }
-                let implied = pv
-                    .f_div(&ds)
-                    .f_sub(&HessJet::constant_t(T::from_f64(rh.accrued_deduction), p));
-                let w2 = weights_t[i] * weights_t[i];
-                let res_i = implied.val - helpers[i].quote_value();
-                for a in 0..p {
-                    g[a] += w2 * res_i * implied.grad[a];
-                    for b in 0..p {
-                        h[a * p + b] += w2
-                            * (implied.grad[a] * implied.grad[b] + res_i * implied.hess[a * p + b]);
-                    }
-                }
-            }
-            for (k, &lam) in l2.iter().enumerate() {
-                g[k] += (theta_curr[k] - prior[k]) * lam;
-                h[k * p + k] += T::from_f64(lam);
-            }
-
-            // Pin active box-constrained parameters.
-            for k in 0..p {
-                let at_lo = lower[k].is_finite()
-                    && (theta_star[k] - lower[k]).abs() <= 1e-12
-                    && g[k].val() > 1e-9;
-                let at_hi = upper[k].is_finite()
-                    && (theta_star[k] - upper[k]).abs() <= 1e-12
-                    && g[k].val() < -1e-9;
-                if at_lo || at_hi {
-                    g[k] = T::zero();
-                    for c in 0..p {
-                        h[k * p + c] = T::zero();
-                        h[c * p + k] = T::zero();
-                    }
-                    h[k * p + k] = T::one();
-                }
-            }
-            Ok((g, h))
-        };
-
     let mut theta_ad: Vec<T> = theta_star.iter().copied().map(T::from_f64).collect();
     let n_ift_steps = if T::needs_second_order() { 2 } else { 1 };
     for _ in 0..n_ift_steps {
-        let (g, h) = eval_stationarity_system(&theta_ad)?;
-        let delta =
-            solve_linear_system_ad(&h, &g, p).ok_or(FittedBondCurveError::SingularJacobian)?;
+        let sys = assemble_stationarity_system(
+            ctx,
+            &theta_ad,
+            &weights_t,
+            &base_settle_t,
+            &base_payments_t,
+            |i| helpers[i].quote_value(),
+            StationarityMode::IftAd,
+        )
+        .expect("AD stationarity assembly does not reject");
+        let delta = solve_linear_system_ad(&sys.hess, &sys.grad, p)
+            .ok_or(FittedBondCurveError::SingularJacobian)?;
         for k in 0..p {
             // Preserve the converged primal root bit-for-bit while accumulating 1st & 2nd order AD jets.
             let step_centered = delta[k] - T::from_f64(delta[k].val());

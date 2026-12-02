@@ -1694,7 +1694,7 @@ pub fn price_il_cococat_bond<T: Real>(
     Ok(report)
 }
 
-struct PhiloxStream {
+pub(crate) struct PhiloxStream {
     rng: PhiloxRng,
     path: u64,
     step: u32,
@@ -1707,9 +1707,14 @@ struct PhiloxStream {
 
 impl PhiloxStream {
     #[inline]
-    fn new(seed: u64, path: u64, invert: bool) -> Self {
+    pub(crate) fn new(seed: u64, path: u64, invert: bool) -> Self {
+        Self::from_rng(PhiloxRng::new(seed), path, invert)
+    }
+
+    #[inline]
+    pub(crate) fn from_rng(rng: PhiloxRng, path: u64, invert: bool) -> Self {
         Self {
-            rng: PhiloxRng::new(seed),
+            rng,
             path,
             step: 0,
             invert,
@@ -1721,7 +1726,7 @@ impl PhiloxStream {
     }
 
     #[inline]
-    fn next_uniform(&mut self) -> f64 {
+    pub(crate) fn next_uniform(&mut self) -> f64 {
         if self.u_idx >= 4 {
             self.u_buf = self.rng.uniform4(self.path, self.step);
             self.step = self.step.wrapping_add(1);
@@ -1733,7 +1738,7 @@ impl PhiloxStream {
     }
 
     #[inline]
-    fn next_normal(&mut self) -> f64 {
+    pub(crate) fn next_normal(&mut self) -> f64 {
         if self.n_idx >= 4 {
             self.n_buf = self.rng.normal4(self.path, self.step);
             self.step = self.step.wrapping_add(1);
@@ -1743,41 +1748,56 @@ impl PhiloxStream {
         self.n_idx += 1;
         if self.invert { -z } else { z }
     }
-}
 
-/// Exact Marsaglia & Tsang (2000) Gamma sampler with Stuart boosting for `shape < 1`.
-fn sample_gamma_exact(stream: &mut PhiloxStream, shape: f64, rate: f64) -> f64 {
-    if shape < 1.0 {
-        let g = sample_gamma_ge_one(stream, shape + 1.0);
-        let u = stream.next_uniform();
-        return g * u.powf(1.0 / shape) / rate;
+    #[inline]
+    pub(crate) fn next_exponential(&mut self, lambda: f64) -> f64 {
+        -self.next_uniform().ln() / lambda
     }
-    sample_gamma_ge_one(stream, shape) / rate
-}
 
-fn sample_gamma_ge_one(stream: &mut PhiloxStream, shape: f64) -> f64 {
-    let d = shape - 1.0 / 3.0;
-    let c = 1.0 / (9.0 * d).sqrt();
-    loop {
-        let z = stream.next_normal();
-        let one_plus_cz = 1.0 + c * z;
-        if one_plus_cz <= 0.0 {
-            continue;
+    /// Marsaglia & Tsang (2000) Gamma(shape, 1) sampler for `shape >= 1`.
+    fn sample_gamma_ge_one(&mut self, shape: f64) -> f64 {
+        let d = shape - 1.0 / 3.0;
+        let c = 1.0 / (9.0 * d).sqrt();
+        loop {
+            let z = self.next_normal();
+            let one_plus_cz = 1.0 + c * z;
+            if one_plus_cz <= 0.0 {
+                continue;
+            }
+            let v = one_plus_cz * one_plus_cz * one_plus_cz;
+            let u = self.next_uniform();
+            let z2 = z * z;
+            if u < 1.0 - 0.0331 * z2 * z2 || u.ln() < 0.5 * z2 + d * (1.0 - v + v.ln()) {
+                return d * v;
+            }
         }
-        let v = one_plus_cz * one_plus_cz * one_plus_cz;
-        let u = stream.next_uniform();
-        if u < 1.0 - 0.0331 * (z * z) * (z * z) {
-            return d * v;
+    }
+
+    /// Exact Marsaglia & Tsang (2000) Gamma sampler with Stuart boosting for `shape < 1`.
+    pub(crate) fn next_gamma(&mut self, shape: f64, rate: f64) -> f64 {
+        if shape < 1.0 {
+            let g = self.sample_gamma_ge_one(shape + 1.0);
+            let u = self.next_uniform();
+            return g * u.powf(1.0 / shape) / rate;
         }
-        if u.ln() < 0.5 * z * z + d * (1.0 - v + v.ln()) {
-            return d * v;
-        }
+        self.sample_gamma_ge_one(shape) / rate
+    }
+
+    /// Exact log-Gamma(shape, 1) draw using Marsaglia & Tsang for `shape >= 1`
+    /// and `log(Gamma(shape + 1)) + ln(U) / shape` for `0 < shape < 1`.
+    pub(crate) fn next_log_gamma(&mut self, shape: f64) -> f64 {
+        let (a, boost) = if shape < 1.0 {
+            (shape + 1.0, self.next_uniform().ln() / shape)
+        } else {
+            (shape, 0.0)
+        };
+        self.sample_gamma_ge_one(a).ln() + boost
     }
 }
 
 fn sample_severity_f64(stream: &mut PhiloxStream, severity: &CatSeverityLaw<f64>) -> f64 {
     match *severity {
-        CatSeverityLaw::Gamma { shape, rate } => sample_gamma_exact(stream, shape, rate),
+        CatSeverityLaw::Gamma { shape, rate } => stream.next_gamma(shape, rate),
         CatSeverityLaw::BurrTypeXii { alpha, c, scale } => {
             let u = stream.next_uniform();
             scale * (u.powf(-1.0 / alpha) - 1.0).powf(1.0 / c)
@@ -1798,8 +1818,7 @@ fn sample_cat_trigger_event(
     let mut t = 0.0_f64;
     let mut loss = 0.0_f64;
     loop {
-        let u_wait = stream.next_uniform();
-        t += -u_wait.ln() / max_lambda;
+        t += stream.next_exponential(max_lambda);
         if t > spec.maturity {
             return None;
         }
