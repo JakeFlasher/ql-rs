@@ -205,6 +205,45 @@ fn inclusive_final_coupon_applies_to_single_period() {
 }
 
 #[test]
+fn near_par_upfront_prices_original_cash_not_two_rounded_legs() {
+    let a = Date::from_ymd(2025, 1, 2).unwrap();
+    let cal = Arc::new(BitsetCalendar::null_calendar());
+    let b = BusinessDayConvention::Unadjusted;
+    let dates = ScheduleBuilder::new(a, a.add_days(405), Period::Years(2), cal.clone())
+        .convention(b)
+        .try_build()
+        .unwrap();
+    let cds = DatedCds::try_new(&dates, &cal, b, a, a, a.add_days(3), false, false).unwrap();
+    type A = Dual2<1>;
+    let discount = IsdaDiscount::Flat(FlatForwardCurve::new(a, A::zero()));
+    let hazard = SurvivalProbabilityCurve::new(a, vec![2.], vec![A::zero()]);
+    // At 405/360 = 9/8 the exact premium differs from its rounded fee by 2^-61.
+    let s = (1. + f64::EPSILON) / 64.;
+    let fee = -(s * 1.125);
+    let live = |x| A {
+        val: x,
+        d1: [x],
+        d2: [[0.]],
+    };
+    for (side, sign) in [(Buyer, -1.), (Seller, 1.)] {
+        let value = price(
+            &cds,
+            side,
+            2_f64.powi(30),
+            live(s),
+            live(fee),
+            A::from_f64(0.4),
+            &discount,
+            &hazard,
+        )
+        .unwrap();
+        assert_eq!(value.upfront.val + value.scheduled_premium.val, 0.);
+        assert_eq!(value.npv.val, sign * 2_f64.powi(-31));
+        assert_eq!(value.npv.d1, [value.npv.val]);
+    }
+}
+
+#[test]
 fn subnormal_discount_does_not_erase_the_protection_integral() {
     let e = Date::from_ymd(2026, 1, 1).unwrap();
     let mat = e.add_days(365);

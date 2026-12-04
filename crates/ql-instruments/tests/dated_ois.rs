@@ -228,3 +228,90 @@ fn daily_compounded_spread_solves_nonlinear_zero_npv() {
         assert!(inactive.is_err());
     }
 }
+
+#[test]
+fn overnight_par_quote_has_joint_two_curve_fixed_rate_and_gearing_risk() {
+    use ql_ad::{Dual2, Real};
+    let t = d(7, 12);
+    let i = Arc::new(RateIndex::sofr());
+    let h = history(&i, t);
+    let dates = OisValuationDates {
+        settlement: d(7, 16),
+        npv_date: d(7, 15),
+        include_settlement_payments: false,
+    };
+    let x = [0.032, -1.24, 0.038, 0.017];
+    let fair = |sw: &DatedOisSwap, x: [f64; 4]| {
+        let f = FlatForwardCurve::new(t, x[2]);
+        let disc = FlatForwardCurve::new(t, x[3]);
+        let m = OvernightMarket {
+            as_of: t,
+            history: &h,
+            policy: FixingPolicy::default(),
+            forward: &f,
+            curve_clock: &DayCounter::Act365Fixed,
+        };
+        let old = sw
+            .par_spread(&m, &disc, m.curve_clock, dates, x[0], x[1])
+            .unwrap();
+        let new = sw
+            .par_spread_with_risk(&m, &disc, m.curve_clock, dates, x[0], x[1])
+            .unwrap();
+        assert_eq!(old, new);
+        new
+    };
+    for inside in [false, true] {
+        let sw = resolved_spread(i.clone(), SwapType::Receiver, true, inside);
+        let v: [Dual2<4>; 4] = std::array::from_fn(|j| Dual2::new(x[j], j));
+        let f = FlatForwardCurve::new(t, v[2]);
+        let disc = FlatForwardCurve::new(t, v[3]);
+        let m = OvernightMarket {
+            as_of: t,
+            history: &h,
+            policy: FixingPolicy::default(),
+            forward: &f,
+            curve_clock: &DayCounter::Act365Fixed,
+        };
+        let s = sw
+            .par_spread_with_risk(&m, &disc, m.curve_clock, dates, v[0], v[1])
+            .unwrap();
+        near(s.val, fair(&sw, x), 2e-15);
+        let repr = sw
+            .price(&m, &disc, m.curve_clock, dates, v[0], v[1], s)
+            .unwrap();
+        near(repr.npv.val, 0., 1e-8);
+        for lane in repr.npv.d1 {
+            near(lane, 0., 2e-8);
+        }
+        for lane in repr.npv.d2.into_iter().flatten() {
+            near(lane, 0., 8e-8);
+        }
+        for j in 0..4 {
+            let eps = 2e-5;
+            let mut hi = x;
+            hi[j] += eps;
+            let mut lo = x;
+            lo[j] -= eps;
+            near(s.d1[j], (fair(&sw, hi) - fair(&sw, lo)) / (2. * eps), 2e-9);
+        }
+        let e = 2e-4;
+        let shift = |a: f64, b: f64| {
+            let mut y = x;
+            y[0] += a * e;
+            y[1] += b * e;
+            fair(&sw, y)
+        };
+        near(
+            s.d2[0][1],
+            ((shift(1., 1.) - shift(-1., 1.)) - (shift(1., -1.) - shift(-1., -1.))) / (4. * e * e),
+            1e-7,
+        );
+        let no_cash = OisValuationDates::at(d(10, 1));
+        assert!(
+            sw.par_spread_with_risk(&m, &disc, m.curve_clock, no_cash, v[0], v[1])
+                .is_err()
+        );
+        let zero = sw.par_spread_with_risk(&m, &disc, m.curve_clock, dates, v[0], Dual2::zero());
+        assert_eq!(zero.is_err(), inside);
+    }
+}

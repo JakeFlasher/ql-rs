@@ -55,6 +55,31 @@ fn adaptive_kronrod_and_lobatto_integrators_and_ad() {
 }
 
 #[test]
+fn relative_kronrod_preserves_accuracy_when_cash_units_change() {
+    let integrate = ql_math::gauss_kronrod_integrate_report_with_relative_tol;
+    for scale in [1.0e-100, 1.0e100] {
+        let report = integrate(
+            move |t: f64| scale * (-40.0 * t).exp(),
+            0.,
+            1.,
+            0.,
+            1e-11,
+            1000,
+        )
+        .unwrap();
+        let exact = -(-40.0_f64).exp_m1() / 40.0;
+        assert_close(
+            report.value / scale,
+            exact,
+            2e-15,
+            "relative-only cash integral",
+        );
+        assert!(report.evaluations > 15);
+        assert!(report.estimated_error <= 1e-11 * report.value);
+    }
+}
+
+#[test]
 fn double_exponential_tanh_sinh_and_exp_sinh_handle_singularities_and_infinite_tails() {
     // Endpoint-singular integrals on [0, 1]:
     // 1. int_0^1 x^{-1/2} dx = 2

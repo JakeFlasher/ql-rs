@@ -274,14 +274,14 @@ fn validate_correlation_shape(corr: &[Vec<f64>]) -> Result<(), MultiAssetMcError
             "empty correlation matrix".into(),
         ));
     }
+    if let Some(row) = corr.iter().find(|row| row.len() != n) {
+        return Err(MultiAssetMcError::DimensionMismatch {
+            expected: n,
+            actual: row.len(),
+            context: "correlation matrix row",
+        });
+    }
     for (i, row) in corr.iter().enumerate() {
-        if row.len() != n {
-            return Err(MultiAssetMcError::DimensionMismatch {
-                expected: n,
-                actual: row.len(),
-                context: "correlation matrix row",
-            });
-        }
         if !row[i].is_finite() || (row[i] - 1.0).abs() > 1e-10 {
             return Err(MultiAssetMcError::InvalidCorrelation(format!(
                 "diagonal entry ({i},{i}) = {} must be 1.0",
@@ -304,7 +304,7 @@ fn validate_correlation_shape(corr: &[Vec<f64>]) -> Result<(), MultiAssetMcError
     Ok(())
 }
 
-fn correlation_factor_matrix(
+pub(crate) fn correlation_factor_matrix(
     corr: &[Vec<f64>],
     kind: CorrelationRootKind,
 ) -> Result<Vec<Vec<f64>>, MultiAssetMcError> {
@@ -715,7 +715,7 @@ pub struct McAmericanBasketResult {
 
 /// Stream of time-major independent standard-normal path increments `dw_std[step * d + factor]`
 /// (each entry $\sim \mathcal{N}(0, 1)$, i.e., before $\sqrt{\Delta t}$ scaling).
-enum NormalPathSource {
+pub(crate) enum NormalPathSource {
     Philox {
         rng: PhiloxRng,
         antithetic: bool,
@@ -736,7 +736,7 @@ enum NormalPathSource {
 }
 
 impl NormalPathSource {
-    fn try_new(
+    pub(crate) fn try_new(
         driver: MultiAssetPathDriver,
         factors: usize,
         times: Vec<f64>,
@@ -744,7 +744,20 @@ impl NormalPathSource {
         qmc_skip_paths: u32,
     ) -> Result<Self, MultiAssetMcError> {
         let steps = times.len();
-        let total = factors * steps;
+        let total = factors
+            .checked_mul(steps)
+            .filter(|&n| n > 0 && n <= isize::MAX as usize / std::mem::size_of::<f64>())
+            .ok_or_else(|| MultiAssetMcError::InvalidInput("path dimension".into()))?;
+        if times.iter().any(|t| !t.is_finite() || *t <= 0.)
+            || times.windows(2).any(|w| w[0] >= w[1])
+            || matches!(driver, MultiAssetPathDriver::Philox { .. })
+                && (factors.div_ceil(4) * steps - 1) > u32::MAX as usize
+        {
+            return Err(MultiAssetMcError::InvalidInput(
+                "invalid path times or generator counter".into(),
+            ));
+        }
+
         match driver {
             MultiAssetPathDriver::Philox { antithetic } => Ok(Self::Philox {
                 rng: PhiloxRng::new(seed),
@@ -812,14 +825,17 @@ impl NormalPathSource {
         }
     }
 
-    fn is_antithetic(&self) -> bool {
+    pub(crate) fn is_antithetic(&self) -> bool {
         match self {
             Self::Philox { antithetic, .. } | Self::Mt19937 { antithetic, .. } => *antithetic,
             Self::QmcBridge { .. } => false,
         }
     }
 
-    fn next_standard_normals(&mut self, out: &mut [f64]) -> Result<(), MultiAssetMcError> {
+    pub(crate) fn next_standard_normals(
+        &mut self,
+        out: &mut [f64],
+    ) -> Result<(), MultiAssetMcError> {
         match self {
             Self::Philox {
                 rng,

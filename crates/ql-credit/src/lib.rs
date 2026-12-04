@@ -380,6 +380,12 @@ impl<T: Real> SurvivalProbabilityCurve<T> {
     /// on this curve's clock. Integrates only the incremental hazard, including
     /// when survival to the earlier date underflows.
     pub fn conditional_default_probability(&self, lo: f64, hi: f64) -> T {
+        -(-self.integrated_hazard(lo, hi)).exp_m1()
+    }
+
+    /// Increment in cumulative hazard on this curve's clock. Integrates
+    /// directly over (lo, hi], including interior hazard-rate changes.
+    pub fn integrated_hazard(&self, lo: f64, hi: f64) -> T {
         if lo < 0. || hi < lo || lo.is_nan() || hi.is_nan() {
             return T::from_f64(f64::NAN);
         }
@@ -402,7 +408,7 @@ impl<T: Real> SurvivalProbabilityCurve<T> {
         if left < hi && n > 0 {
             increment += self.hazard_rates[n - 1] * (hi - left);
         }
-        -(-increment).exp_m1()
+        increment
     }
     pub fn to_ad<S: Real>(&self, nodes: &[S]) -> SurvivalProbabilityCurve<S> {
         SurvivalProbabilityCurve::new(
@@ -1499,173 +1505,8 @@ pub fn compute_ifrs9_cecl_multistage_expected_credit_loss<T: Real>(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LandoCoxAffineDefaultSpec<T: Real = f64> {
-    pub risk_free_rate: T,
-    pub base_default_hazard: T,
-    pub initial_credit_intensity_y0: T,
-    pub credit_kappa: T,
-    pub credit_theta: T,
-    pub credit_sigma: T,
-    pub initial_liquidity_intensity_z0: T,
-    pub liquidity_kappa: T,
-    pub liquidity_theta: T,
-    pub liquidity_sigma: T,
-    pub recovery_rate: T,
-    pub maturity: T,
-}
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LandoCoxAffineDefaultReport<T: Real = f64> {
-    pub survival_probability: T,
-    pub liquidity_discount_factor: T,
-    pub defaultable_zero_coupon_price: T,
-    pub recovery_leg_pv: T,
-    pub risky_corporate_bond_price: T,
-    pub total_yield_spread_bps: T,
-    pub pure_credit_spread_bps: T,
-    pub pure_liquidity_spread_bps: T,
-    pub credit_spread_fraction: T,
-}
-fn cir_surv_with_g_precomputed<T: Real>(
-    k: T,
-    th: T,
-    sig: T,
-    y: T,
-    t: T,
-    g: T,
-    exp_power: T,
-) -> (T, T, T) {
-    if k.val().abs() + th.val().abs() + sig.val().abs() + y.val().abs() < 1e-14 {
-        return (T::one(), T::zero(), T::one());
-    }
-    let e = (-k * t).exp();
-    let e_minus_one = e - T::one();
-    let den = (k + g) * e_minus_one + T::from_f64(2.0) * g;
-    let b = T::from_f64(2.0) * e_minus_one / den;
-    let a = ((T::from_f64(2.0) * g * ((k + g) * t / T::from_f64(2.0)).exp()) / den).pow(exp_power);
-    (a * (-b * y).exp(), b, den)
-}
-pub fn evaluate_lando_cox_affine_default_and_liquidity_decomposition<T: Real>(
-    s: &LandoCoxAffineDefaultSpec<T>,
-) -> LandoCoxAffineDefaultReport<T> {
-    let t = s.maturity;
-    let eps = T::from_f64(1e-14);
-    let g = (s.credit_kappa * s.credit_kappa + T::from_f64(2.0) * s.credit_sigma * s.credit_sigma)
-        .sqrt();
-    let g_liq = (s.liquidity_kappa * s.liquidity_kappa
-        + T::from_f64(2.0) * s.liquidity_sigma * s.liquidity_sigma)
-        .sqrt();
-    let credit_exp_power = T::from_f64(2.0) * s.credit_kappa * s.credit_theta
-        / (s.credit_sigma * s.credit_sigma + eps);
-    let liquidity_exp_power = T::from_f64(2.0) * s.liquidity_kappa * s.liquidity_theta
-        / (s.liquidity_sigma * s.liquidity_sigma + eps);
-    let (credit_surv, _, _) = cir_surv_with_g_precomputed(
-        s.credit_kappa,
-        s.credit_theta,
-        s.credit_sigma,
-        s.initial_credit_intensity_y0,
-        t,
-        g,
-        credit_exp_power,
-    );
-    let (liq, _, _) = cir_surv_with_g_precomputed(
-        s.liquidity_kappa,
-        s.liquidity_theta,
-        s.liquidity_sigma,
-        s.initial_liquidity_intensity_z0,
-        t,
-        g_liq,
-        liquidity_exp_power,
-    );
-    let surv = (-s.base_default_hazard * t).exp() * credit_surv;
-    let df = (-s.risk_free_rate * t).exp();
-    let defp = df * surv;
-    const X: [f64; 16] = [
-        -0.98940093499165,
-        -0.944575023073233,
-        -0.865631202387832,
-        -0.755404408355003,
-        -0.617876244402644,
-        -0.458016777657227,
-        -0.281603550779259,
-        -0.095012509837637,
-        0.095012509837637,
-        0.281603550779259,
-        0.458016777657227,
-        0.617876244402644,
-        0.755404408355003,
-        0.865631202387832,
-        0.944575023073233,
-        0.98940093499165,
-    ];
-    const W: [f64; 16] = [
-        0.027152459411754,
-        0.062253523938648,
-        0.095158511682493,
-        0.124628971255534,
-        0.149595988816577,
-        0.169156519395003,
-        0.182603415044924,
-        0.189450610455069,
-        0.189450610455069,
-        0.182603415044924,
-        0.169156519395003,
-        0.149595988816577,
-        0.124628971255534,
-        0.095158511682493,
-        0.062253523938648,
-        0.027152459411754,
-    ];
-    let mut rec = T::zero();
-    for i in 0..16 {
-        let u = t * (T::from_f64(X[i]) + T::one()) / T::from_f64(2.0);
-        let (credit_surv_u, b, den) = cir_surv_with_g_precomputed(
-            s.credit_kappa,
-            s.credit_theta,
-            s.credit_sigma,
-            s.initial_credit_intensity_y0,
-            u,
-            g,
-            credit_exp_power,
-        );
-        let e = (g * u).exp();
-        let bp = T::from_f64(4.0) * g * g * e / (den * den).max_val(eps);
-        let sd = (-s.base_default_hazard * u).exp() * credit_surv_u;
-        let (sl, _, _) = cir_surv_with_g_precomputed(
-            s.liquidity_kappa,
-            s.liquidity_theta,
-            s.liquidity_sigma,
-            s.initial_liquidity_intensity_z0,
-            u,
-            g_liq,
-            liquidity_exp_power,
-        );
-        let hz = s.base_default_hazard - s.credit_kappa * s.credit_theta * b
-            + bp * s.initial_credit_intensity_y0;
-        let q = s.recovery_rate * (-s.risk_free_rate * u).exp() * sd * sl * hz;
-        rec += q * t * T::from_f64(0.5 * W[i]);
-    }
-    let credit = -(surv.max_val(eps)).ln() / t.max_val(eps);
-    let lspread = -(liq.max_val(eps)).ln() / t.max_val(eps);
-    let total = credit + lspread;
-    let risky = df * (-total * t).exp() + rec;
-    let frac = if total.val().abs() <= 1e-14 {
-        T::one()
-    } else {
-        credit / total
-    };
-    LandoCoxAffineDefaultReport {
-        survival_probability: surv,
-        liquidity_discount_factor: liq,
-        defaultable_zero_coupon_price: defp,
-        recovery_leg_pv: rec,
-        risky_corporate_bond_price: risky,
-        total_yield_spread_bps: total * T::from_f64(1e4),
-        pure_credit_spread_bps: credit * T::from_f64(1e4),
-        pure_liquidity_spread_bps: lspread * T::from_f64(1e4),
-        credit_spread_fraction: frac,
-    }
-}
+pub mod lando;
+pub use lando::*;
 
 #[derive(Clone, Debug, Copy, PartialEq)]
 pub struct FedsDeSpiegeleerAt1CocoDualTriggerSpec<T: Real = f64> {
@@ -1873,8 +1714,13 @@ pub mod dated_isda;
 pub use dated_isda::*;
 pub mod dated_risky_bond;
 pub use dated_risky_bond::*;
+mod affine_default_cash;
+pub mod conditional_affine_bond;
+pub use conditional_affine_bond::*;
 pub mod dated_cds_option;
 pub use dated_cds_option::*;
+pub mod dated_affine_cds_option;
+pub use dated_affine_cds_option::*;
 
 pub mod dated_nth_default;
 pub use dated_nth_default::*;
@@ -1887,3 +1733,18 @@ pub mod dated_risky_asw;
 pub use dated_risky_asw::*;
 pub mod saddlepoint_loss;
 pub use saddlepoint_loss::*;
+
+pub mod dated_tranche;
+pub use dated_tranche::*;
+
+pub mod spot_recovery;
+pub use spot_recovery::*;
+
+pub mod lhp_risk;
+pub use lhp_risk::*;
+
+pub mod lhp_layer;
+pub use lhp_layer::*;
+
+pub mod dated_affine_survival;
+pub use dated_affine_survival::*;

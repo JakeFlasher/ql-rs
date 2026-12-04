@@ -3,7 +3,7 @@ use crate::short_rate::decay_integral_ratio;
 use ql_ad::Real;
 use ql_curves::YieldTermStructure;
 use ql_math::quadrature::gauss_legendre;
-use ql_math::{MathError, brent_solve_ad_analytic};
+use ql_math::{MathError, brent_solve_ad_analytic, cir_riccati, ou_moments::log_ratio};
 
 #[inline]
 fn option_payoff<T: Real>(spot: T, strike: T, is_call: bool) -> T {
@@ -32,8 +32,7 @@ fn cir_zcb_call_put_core<T: Real>(
         return option_payoff(p_s, strike * p_t, is_call);
     }
 
-    let a_cir = base.a_factor(expiry, maturity);
-    let b = base.b_factor(expiry, maturity);
+    let (a_cir, b) = base.zcb_affine_coeffs(expiry, maturity);
     let eff_strike = eff_strike_fn();
     if eff_strike.val() >= a_cir.val() {
         return if is_call {
@@ -152,6 +151,19 @@ pub struct CirShortRateParams<T: Real = f64> {
     pub sigma: T,
 }
 
+/// Rate-model projection; κ∫B can be representable even when ∫B is not.
+#[derive(Clone, Copy)]
+struct CirBondTerms<T> {
+    b: T,
+    k_integral: T,
+    b_prime: T,
+}
+impl<T: Real> CirBondTerms<T> {
+    fn price(self, theta: T, state: T) -> T {
+        (-self.b.mul_add(state, self.k_integral * theta)).exp()
+    }
+}
+
 impl<T: Real> CirShortRateParams<T> {
     pub fn new(r0: T, kappa: T, theta: T, sigma: T) -> Self {
         Self {
@@ -174,68 +186,82 @@ impl<T: Real> CirShortRateParams<T> {
         self.feller_ratio().val() >= 1.0
     }
 
-    /// Affine bond sensitivity `B(t, T)` in `P(t, T) = A(t, T) e^{-B(t, T) r_t}`,
-    /// written in terms of `e^{-h(T - t)}` so large horizons never overflow and
-    /// `\sigma -> 0` or `h(T - t) -> 0` remain smooth in `Dual` / `Dual2`.
-    pub fn b_factor(&self, t: f64, big_t: f64) -> T {
-        let tau = big_t - t;
+    fn bond_terms(&self, tau: f64) -> CirBondTerms<T> {
         if tau <= 0.0 {
-            return T::zero();
+            return CirBondTerms {
+                b: T::zero(),
+                k_integral: T::zero(),
+                b_prime: T::one(),
+            };
         }
-        let tau_t = T::from_f64(tau);
-        let sig2 = self.sigma * self.sigma;
-        let h = (self.kappa * self.kappa + sig2 * 2.0).sqrt();
-        let ht = h * tau_t;
-        if ht.val().abs() < 1e-6 {
-            return tau_t * decay_integral_ratio(self.kappa * tau_t);
+        // A signed volatility has always meant the same variance in this API.
+        let vol = if self.sigma.val() < 0.0 {
+            -self.sigma
+        } else {
+            self.sigma
+        };
+        let q = cir_riccati(self.kappa, vol, T::from_f64(tau));
+        if self.kappa.val() >= 0.0 && !q.as_ref().is_ok_and(|q| q.integral.val().is_normal()) {
+            // In units of the tenor: B=τB*, κ∫B=τ(κτ)I*. No division by an
+            // underflowed moment or rejection of an otherwise representable B.
+            let k = self.kappa * tau;
+            if let Ok(q) = cir_riccati(k, vol * tau, T::one()) {
+                return CirBondTerms {
+                    b: q.b * tau,
+                    k_integral: (k * q.integral) * tau,
+                    b_prime: q.b_prime,
+                };
+            }
         }
-        let e_mht = (-ht).exp();
-        let one_m_e = T::one() - e_mht;
-        let denom = (self.kappa + h) + (h - self.kappa) * e_mht;
-        one_m_e * 2.0 / denom
+        if let Ok(q) = q {
+            return CirBondTerms {
+                b: q.b,
+                k_integral: self.kappa * q.integral,
+                b_prime: q.b_prime,
+            };
+        }
+
+        // Compatibility with permissive signed speeds and a requested rate
+        // coefficient that can fit even when another Riccati risk lane cannot.
+        let v = vol * vol;
+        let h = (self.kappa * self.kappa + v * 2.0).sqrt();
+        let ht = h * tau;
+        let e = (-ht).exp();
+        let decay = decay_integral_ratio(ht) * tau;
+        let sum = h + self.kappa;
+        let d = e * 2.0 + sum * decay;
+        let k_integral = if h.val() < 1e-12 {
+            T::zero()
+        } else {
+            let u = (v * decay) / sum;
+            (self.kappa * 2.0 / sum) * (T::from_f64(tau) - decay * log_ratio(-u))
+        };
+        CirBondTerms {
+            b: decay * 2.0 / d,
+            k_integral,
+            b_prime: (e / d) * (T::from_f64(4.0) / d),
+        }
     }
 
-    /// Affine bond factor `A(t, T)` in `P(t, T) = A(t, T) e^{-B(t, T) r_t}`,
-    /// factoring `\sigma^2` before the logarithm so `\sigma = 0` has zero `0/0` singularity.
+    /// Affine bond loading in `P(t,T;r)=A(t,T) exp(−B(t,T)r)`.
+    pub fn b_factor(&self, t: f64, big_t: f64) -> T {
+        self.bond_terms(big_t - t).b
+    }
+
     pub fn a_factor(&self, t: f64, big_t: f64) -> T {
-        let tau = big_t - t;
-        if tau <= 0.0 {
-            return T::one();
-        }
-        let tau_t = T::from_f64(tau);
-        let sig2 = self.sigma * self.sigma;
-        let h = (self.kappa * self.kappa + sig2 * 2.0).sqrt();
-        if h.val() < 1e-12 {
-            return T::one();
-        }
-        let ht = h * tau_t;
-        let one_m_e = ht * decay_integral_ratio(ht);
-        let h_plus_k = h + self.kappa;
-        // denom / (2*h) = 1 - u, where u = sigma^2 * (1 - e^{-h*tau}) / (h * (h + kappa)).
-        let s_ratio = one_m_e / (h * h_plus_k);
-        let u = sig2 * s_ratio;
-        let log_a = if u.val().abs() < 0.01 {
-            let mut series = T::one();
-            let mut pow_u = T::one();
-            for m in 1..=14 {
-                pow_u *= u;
-                series += pow_u / T::from_f64((m + 1) as f64);
-            }
-            self.kappa * self.theta * 2.0 * (-tau_t / h_plus_k + s_ratio * series)
-        } else {
-            (self.kappa * self.theta * 2.0 / sig2)
-                * ((self.kappa - h) * tau_t * 0.5 - (T::one() - u).ln())
-        };
-        log_a.exp()
+        self.zcb_affine_coeffs(t, big_t).0
     }
 
     pub fn zcb_affine_coeffs(&self, t: f64, big_t: f64) -> (T, T) {
-        (self.a_factor(t, big_t), self.b_factor(t, big_t))
+        if big_t <= t {
+            return (T::one(), T::zero());
+        }
+        let q = self.bond_terms(big_t - t);
+        ((-q.k_integral * self.theta).exp(), q.b)
     }
 
     pub fn zcb_price(&self, t: f64, big_t: f64, r_t: T) -> T {
-        let (a, b) = self.zcb_affine_coeffs(t, big_t);
-        a * (-b * r_t).exp()
+        self.bond_terms(big_t - t).price(self.theta, r_t)
     }
 
     pub fn discount_factor(&self, big_t: f64) -> T {
@@ -415,15 +441,11 @@ impl<T: Real> ExtendedCirModel<T> {
         if t <= 0.0 {
             return fwd - self.x0;
         }
-        let sig2 = self.sigma * self.sigma;
-        let h = (self.kappa * self.kappa + sig2 * 2.0).sqrt();
-        let t_t = T::from_f64(t);
-        let e_mht = (-h * t_t).exp();
-        let tau_decay = t_t * decay_integral_ratio(h * t_t);
-        let d_hat = e_mht * 2.0 + (self.kappa + h) * tau_decay;
-        let term1 = self.kappa * self.theta * 2.0 * tau_decay / d_hat;
-        let term2 = self.x0 * 4.0 * e_mht / (d_hat * d_hat);
-        fwd - term1 - term2
+        self.shift_from_terms(fwd, self.base_cir().bond_terms(t))
+    }
+
+    fn shift_from_terms(&self, fwd: T, q: CirBondTerms<T>) -> T {
+        fwd - ((self.kappa * q.b) * self.theta + self.x0 * q.b_prime)
     }
 
     pub fn b_factor(&self, t: f64, big_t: f64) -> T {
@@ -436,18 +458,21 @@ impl<T: Real> ExtendedCirModel<T> {
         t: f64,
         big_t: f64,
     ) -> (T, T) {
-        let base = self.base_cir();
-        let b = base.b_factor(t, big_t);
         if big_t <= t {
             return (T::one(), T::zero());
         }
+        let base = self.base_cir();
         let pt_mkt = curve.discount_factor(t);
         let ps_mkt = curve.discount_factor(big_t);
-        let pt_cir = base.discount_factor(t);
+        let at_t = base.bond_terms(t);
+        let (a, b) = base.zcb_affine_coeffs(t, big_t);
+        let pt_cir = at_t.price(self.theta, self.x0);
         let ps_cir = base.discount_factor(big_t);
-        let phi_t = self.shift_phi(curve, t);
-        let a = base.a_factor(t, big_t) * (b * phi_t).exp() * (ps_mkt * pt_cir) / (pt_mkt * ps_cir);
-        (a, b)
+        let phi = self.shift_from_terms(curve.instantaneous_forward(t), at_t);
+        (
+            a * (b * phi).exp() * (ps_mkt * pt_cir) / (pt_mkt * ps_cir),
+            b,
+        )
     }
 
     /// Zero-coupon bond price `P(t, T; r_t) = A^{ECIR}(t, T) e^{-B(t, T) r_t}`.
@@ -509,8 +534,8 @@ impl<T: Real> ExtendedCirModel<T> {
             .map(|(&ti, &ci)| {
                 let p_i = curve.discount_factor(ti);
                 let p_i_cir = base.discount_factor(ti);
-                let a_tilde = base.a_factor(expiry, ti) * (p_i * p_t_cir) / (p_t * p_i_cir);
-                let b_i = base.b_factor(expiry, ti);
+                let (a_i, b_i) = base.zcb_affine_coeffs(expiry, ti);
+                let a_tilde = a_i * (p_i * p_t_cir) / (p_t * p_i_cir);
                 (ti, ci, a_tilde, b_i)
             })
             .collect();

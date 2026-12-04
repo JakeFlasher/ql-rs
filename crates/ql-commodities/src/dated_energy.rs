@@ -1,10 +1,16 @@
 //! Dated fixed-volume energy settlements. Delivery weights allocate the total
 //! physical quantity independently on each leg; prices are per physical unit.
+mod future;
 mod market;
+mod secondary_cost;
+mod standard_unit;
+pub use future::*;
 pub use market::*;
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff as Wide};
 use ql_curves::{CashflowDiscount, DatedCashflowError, SwapValuationDates, YieldTermStructure};
 use ql_time::{BitsetCalendar, Date, DayCounter};
+pub use secondary_cost::*;
+pub use standard_unit::*;
 use thiserror::Error;
 
 #[derive(Clone, Debug, Error, PartialEq)]
@@ -261,7 +267,18 @@ impl<T: Real> DatedEnergySwap<T> {
         &self,
         m: &EnergyMarket<'_, T>,
         dates: SwapValuationDates,
+        fx: impl FnMut(EnergyFxQuery<'_>) -> Result<T, EnergyError>,
+    ) -> Result<EnergySwapValue<T>, EnergyError> {
+        self.price_with_pv_terms::<false>(m, dates, fx, |_, _, _, _, _| {})
+    }
+    // Both reporting cuts use the identical resolved quantities, price data
+    // and FX calls. A fee-inclusive net may need their pre-rounding factors.
+    fn price_with_pv_terms<const EMIT: bool>(
+        &self,
+        m: &EnergyMarket<'_, T>,
+        dates: SwapValuationDates,
         mut fx: impl FnMut(EnergyFxQuery<'_>) -> Result<T, EnergyError>,
+        mut emit: impl FnMut(T, T, T, T, Wide),
     ) -> Result<EnergySwapValue<T>, EnergyError> {
         if dates.settlement < m.as_of || !market::label(m.report_currency) {
             return Err(EnergyError::InvalidTerms);
@@ -272,22 +289,8 @@ impl<T: Real> DatedEnergySwap<T> {
             receive_leg_pv: T::zero(),
             payments: Vec::new(),
         };
-        let mut rate = |from: &str, to: &str, date, purpose| {
-            if from == to {
-                return Ok(T::one());
-            }
-            let x = fx(EnergyFxQuery {
-                source: from,
-                target: to,
-                date,
-                purpose,
-            })?;
-            if x.all_lanes_finite() && x.val() > 0. {
-                Ok(x)
-            } else {
-                Err(EnergyError::InvalidFx)
-            }
-        };
+        let mut rate =
+            |from: &str, to: &str, date, purpose| exchange_rate(&mut fx, from, to, date, purpose);
         for (i, p) in self.periods.iter().enumerate() {
             for (side, leg, clause, market) in [
                 (EnergySide::Pay, &self.pay, &p.pay, &m.pay),
@@ -308,6 +311,7 @@ impl<T: Real> DatedEnergySwap<T> {
                         .at(date)?;
                 let sign = if side == EnergySide::Pay { -1. } else { 1. };
                 let mut cash = T::zero();
+                let mut components = Vec::new();
                 let mut observations = Vec::with_capacity(clause.observations.len());
                 for o in &clause.observations {
                     if o.weight == 0. {
@@ -319,11 +323,16 @@ impl<T: Real> DatedEnergySwap<T> {
                         EnergyFxTiming::Payment => (date, EnergyFxUse::Payment),
                     };
                     let mut convert = |price: T, ccy: &str, unit| {
-                        Ok::<T, EnergyError>(
-                            price
-                                * p.unit.units_in(unit)?
-                                * rate(ccy, &leg.payment_currency, fx_date, kind)?,
-                        )
+                        let physical = p.unit.units_in(unit)?;
+                        let exchange = rate(ccy, &leg.payment_currency, fx_date, kind)?;
+                        if EMIT {
+                            components.push((
+                                price,
+                                exchange,
+                                Wide::from_f64(sign) * p.quantity * o.weight * physical,
+                            ));
+                        }
+                        Ok::<T, EnergyError>(convert_price(price, exchange, physical))
                     };
                     let (price, source, index_level) = match &leg.price {
                         EnergyPrice::Fixed(x) => (
@@ -362,13 +371,18 @@ impl<T: Real> DatedEnergySwap<T> {
                     });
                 }
                 let local_pv = cash * df;
-                let reporting_pv = local_pv
-                    * rate(
-                        &leg.payment_currency,
-                        m.report_currency,
-                        dates.npv_date,
-                        EnergyFxUse::Reporting,
-                    )?;
+                let reporting_fx = rate(
+                    &leg.payment_currency,
+                    m.report_currency,
+                    dates.npv_date,
+                    EnergyFxUse::Reporting,
+                )?;
+                let reporting_pv = local_pv * reporting_fx;
+                if EMIT {
+                    for (price, ex, units) in components {
+                        emit(price, ex, df, reporting_fx, units);
+                    }
+                }
                 if ![cash, local_pv, reporting_pv]
                     .iter()
                     .all(|x| x.all_lanes_finite())
@@ -401,4 +415,41 @@ impl<T: Real> DatedEnergySwap<T> {
         }
         Ok(out)
     }
+}
+
+fn exchange_rate<T: Real>(
+    fx: &mut impl FnMut(EnergyFxQuery<'_>) -> Result<T, EnergyError>,
+    from: &str,
+    to: &str,
+    date: Date,
+    purpose: EnergyFxUse,
+) -> Result<T, EnergyError> {
+    if from == to {
+        return Ok(T::one());
+    }
+    let x = fx(EnergyFxQuery {
+        source: from,
+        target: to,
+        date,
+        purpose,
+    })?;
+    if x.all_lanes_finite() && x.val() > 0. {
+        Ok(x)
+    } else {
+        Err(EnergyError::InvalidFx)
+    }
+}
+
+// Convert a price per physical unit and its FX mark without overflowing the
+// intermediate quote before the opposing scale (including AD lanes).
+fn convert_price<T: Real>(price: T, fx: T, units: f64) -> T {
+    let p = Wide::from_f64(price.val());
+    let q = Wide::from_f64(fx.val());
+    let u = Wide::from_f64(units);
+    T::lift_jet2_fn(
+        &[price, fx],
+        (p * q * u).to_f64(),
+        |i| if i == 0 { q * u } else { p * u },
+        |i, j| if i == j { Wide::ZERO } else { u },
+    )
 }

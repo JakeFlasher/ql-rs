@@ -369,3 +369,65 @@ fn global_metaheuristics_solve_rastrigin_rosenbrock_and_are_seed_deterministic()
     assert_close(pso_ros.solution[0], 1.0, 1e-4, "PSO Rosenbrock x0");
     assert_close(pso_ros.solution[1], 1.0, 1e-4, "PSO Rosenbrock x1");
 }
+
+#[test]
+fn monotone_spread_bracketing_and_brent_guards_and_error_propagation() {
+    use ql_math::{bracket_monotone_spread, solve_monotone_spread_brent};
+
+    for (at_zero, dir) in [
+        (0.0, 1.0),
+        (-0.0, 1.0),
+        (f64::NAN, 1.0),
+        (f64::INFINITY, 1.0),
+        (1.0, 0.0),
+        (1.0, f64::NAN),
+        (1.0, f64::NEG_INFINITY),
+    ] {
+        let mut calls = 0usize;
+        let out = bracket_monotone_spread::<&str>(at_zero, dir, |_| {
+            calls += 1;
+            Ok(Some(-1.0))
+        });
+        assert_eq!(out, Ok(None));
+        assert_eq!(calls, 0);
+    }
+
+    // Odd-LSB domain boundary in (0.01, 0.02): midpoint between `boundary` (odd LSB)
+    // and `boundary.next_up()` (even LSB) rounds ties-to-even to `bad == Some(trial)`.
+    let boundary = f64::from_bits(0.015_f64.to_bits() | 1);
+    let mut calls = 0usize;
+    let unbracketed = bracket_monotone_spread::<&str>(1.0, 1.0, |s| {
+        calls += 1;
+        Ok((s <= boundary).then_some(1.0))
+    });
+    assert_eq!(unbracketed, Ok(None));
+    assert!(
+        calls < 80,
+        "expected ULP termination without spinning, got {calls} calls"
+    );
+
+    for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            solve_monotone_spread_brent(non_finite, 1.0, 100, "no_root", |_| Ok(Some(0.0))),
+            Err("no_root")
+        );
+    }
+    assert_eq!(
+        solve_monotone_spread_brent(0.0, 1.0, 100, "no_root", |_| Err("unexpected")),
+        Ok(0.0)
+    );
+
+    let root =
+        solve_monotone_spread_brent(-0.037, 1.0, 100, "no_root", |s| Ok(Some(s - 0.037))).unwrap();
+    assert_close(root, 0.037, 1e-15, "monotone spread brent root");
+
+    // Fatal Err inside Brent refinement after initial [0.02, 0.04] bracketing must propagate.
+    let err = solve_monotone_spread_brent(-0.03, 1.0, 100, "no_root", |s| {
+        if (s - 0.03).abs() < 0.005 {
+            Err("fatal_eval")
+        } else {
+            Ok(Some(s - 0.03))
+        }
+    });
+    assert_eq!(err, Err("fatal_eval"));
+}

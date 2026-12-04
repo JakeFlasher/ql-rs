@@ -149,6 +149,10 @@ fn act365_canadian_reference_periods_and_validation() {
             "{a}..{b}: got {got}, want {want}"
         );
         assert_eq!(dc.year_fraction(a, b, Some(rs), Some(re)), got);
+        assert_eq!(
+            dc.try_year_fraction(b, a, Some(rs), Some(re)).unwrap(),
+            -got
+        );
     }
 
     // Missing, sub-month, and >1Y reference periods fail cleanly.

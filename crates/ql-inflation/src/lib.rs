@@ -32,6 +32,8 @@ pub use monthly_yoy_curve::*;
 
 pub mod dated_yoy_capfloor;
 pub use dated_yoy_capfloor::*;
+pub mod dated_yoy_calibration;
+pub use dated_yoy_calibration::*;
 
 pub mod yoy_optionlet_stripper;
 pub use yoy_optionlet_stripper::*;
@@ -1292,3 +1294,6 @@ pub fn price_zciis_capfloor_jarrow_yildirim<T: Real>(
         implied_annual_inflation_forward: imp_ann,
     }
 }
+
+pub mod seasoned_cpi_premium;
+pub use seasoned_cpi_premium::*;

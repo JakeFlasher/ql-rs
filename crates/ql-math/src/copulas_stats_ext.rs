@@ -112,54 +112,13 @@ impl MaxCopula {
     }
 }
 
-/// Plackett copula with parameter $\theta \ge 0$ (`QuantLib::PlackettCopula`).
-///
-/// Uses the rationalized quadratic form $2 u v \theta / (S + \sqrt{D})$ when $S \ge 0$
-/// and $(S - \sqrt{D}) / (2(\theta - 1))$ when $S < 0$, eliminating catastrophic
-/// cancellation and extending smoothly through independence $\theta = 1$ and $\theta = 0$.
+mod plackett;
+
+/// Bivariate copula with constant quadrant odds ratio `theta`.
+/// Zero is the countermonotone limit and one gives independent marginals.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PlackettCopula<T: Real> {
     pub theta: T,
-}
-
-impl<T: Real> PlackettCopula<T> {
-    pub fn try_cdf(&self, u: T, v: T) -> Result<T, MathError> {
-        let ok = check_param_range(self.theta, 0.0, f64::INFINITY);
-        eval_copula_checked(u, v, ok, |u, v| self.eval_unchecked(u, v))
-    }
-
-    pub fn cdf(&self, u: T, v: T) -> T {
-        let ok = check_param_range(self.theta, 0.0, f64::INFINITY);
-        eval_copula_clamped(u, v, ok, |u, v| self.eval_unchecked(u, v))
-    }
-
-    fn eval_unchecked(&self, u: T, v: T) -> T {
-        let eta = self.theta - T::one();
-        let s = T::one() + eta * (u + v);
-        // Manifestly non-negative discriminant identity for theta >= 0, u, v in [0, 1]:
-        // D = (1 - u - v)^2 + 2*theta*(u*(1 - u) + v*(1 - v)) + theta^2*(u - v)^2
-        let p = T::one() - u - v;
-        let diff = u - v;
-        let disc = p * p
-            + self.theta * (u * (T::one() - u) + v * (T::one() - v)) * 2.0
-            + self.theta * self.theta * diff * diff;
-        if disc.val() <= 0.0 {
-            return (u + v - T::one()).max_val(T::zero());
-        }
-        let root_d = disc.sqrt();
-        if s.val() >= 0.0 {
-            let denom = s + root_d;
-            if denom.val() == 0.0 {
-                T::zero()
-            } else {
-                (u * v * self.theta * 2.0) / denom
-            }
-        } else {
-            // Only reachable when 0 <= theta < 1 and S < 0, so eta <= -0.5 is far from zero
-            // and S < 0, -root_d < 0 have the same sign (zero cancellation).
-            (s - root_d) / (eta * 2.0)
-        }
-    }
 }
 
 /// Ali–Mikhail–Haq Archimedean copula with parameter $\theta \in [-1, 1]$
@@ -190,55 +149,16 @@ impl<T: Real> AliMikhailHaqCopula<T> {
     }
 }
 
-/// Galambos extreme-value copula with parameter $\theta \ge 0$ (`QuantLib::GalambosCopula`):
-/// $C(u, v) = u v \exp\big(((-\ln u)^{-\theta} + (-\ln v)^{-\theta})^{-1/\theta}\big)$.
+mod galambos;
+
+/// Galambos negative-logistic copula (`QuantLib::GalambosCopula`). Zero
+/// gives independence; complete dependence is the limit as θ tends to infinity.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GalambosCopula<T: Real> {
     pub theta: T,
 }
 
-impl<T: Real> GalambosCopula<T> {
-    pub fn try_cdf(&self, u: T, v: T) -> Result<T, MathError> {
-        let ok = check_param_range(self.theta, 0.0, f64::INFINITY);
-        eval_copula_checked(u, v, ok, |u, v| self.eval_unchecked(u, v))
-    }
-
-    pub fn cdf(&self, u: T, v: T) -> T {
-        let ok = check_param_range(self.theta, 0.0, f64::INFINITY);
-        eval_copula_clamped(u, v, ok, |u, v| self.eval_unchecked(u, v))
-    }
-
-    fn eval_unchecked(&self, u: T, v: T) -> T {
-        if u.val() == 0.0 || v.val() == 0.0 {
-            return T::zero();
-        }
-        if u.val() == 1.0 {
-            return v;
-        }
-        if v.val() == 1.0 {
-            return u;
-        }
-        let tv = self.theta.val();
-        if tv == 0.0 {
-            return u * v;
-        }
-        let x = -u.ln();
-        let y = -v.ln();
-        // When theta * max(|ln x|, |ln y|) is moderate, evaluate symmetrically so Dual2
-        // diagonal Hessians at u == v have zero branch kink; for extreme theta off-diagonal,
-        // factor min(x, y) to avoid overflow.
-        let max_pow_arg = tv * x.val().ln().abs().max(y.val().ln().abs());
-        let pickands_term = if max_pow_arg <= 200.0 {
-            (x.pow(-self.theta) + y.pow(-self.theta)).pow(-T::one() / self.theta)
-        } else {
-            let (small, big) = if x.val() <= y.val() { (x, y) } else { (y, x) };
-            let ratio = small / big;
-            let q = ratio.pow(self.theta);
-            small * (-q.ln_1p() / self.theta).exp()
-        };
-        u * v * pickands_term.exp()
-    }
-}
+mod husler_reiss;
 
 /// Hüsler–Reiss extreme-value copula with parameter $\theta \ge 0$ (`QuantLib::HuslerReissCopula`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -246,66 +166,16 @@ pub struct HuslerReissCopula<T: Real> {
     pub theta: T,
 }
 
-impl<T: Real> HuslerReissCopula<T> {
-    pub fn try_cdf(&self, u: T, v: T) -> Result<T, MathError> {
-        let ok = check_param_range(self.theta, 0.0, f64::INFINITY);
-        eval_copula_checked(u, v, ok, |u, v| self.eval_unchecked(u, v))
-    }
+mod marshall_olkin;
+pub use marshall_olkin::{
+    MarshallOlkinAtom, MarshallOlkinBranch, MarshallOlkinDraw, MarshallOlkinQuantile,
+};
 
-    pub fn cdf(&self, u: T, v: T) -> T {
-        let ok = check_param_range(self.theta, 0.0, f64::INFINITY);
-        eval_copula_clamped(u, v, ok, |u, v| self.eval_unchecked(u, v))
-    }
-
-    fn eval_unchecked(&self, u: T, v: T) -> T {
-        if u.val() == 0.0 || v.val() == 0.0 {
-            return T::zero();
-        }
-        if u.val() == 1.0 {
-            return v;
-        }
-        if v.val() == 1.0 {
-            return u;
-        }
-        if self.theta.val() == 0.0 {
-            return u * v;
-        }
-        let neg_ln_u = -u.ln();
-        let neg_ln_v = -v.ln();
-        let half_theta_log = self.theta * (neg_ln_u / neg_ln_v).ln() * 0.5;
-        let inv_theta = T::one() / self.theta;
-        let p1 = (inv_theta + half_theta_log).norm_cdf();
-        let p2 = (inv_theta - half_theta_log).norm_cdf();
-        (-neg_ln_u * p1 - neg_ln_v * p2).exp()
-    }
-}
-
-/// Marshall–Olkin shock-model copula with parameters $a_1, a_2 \ge 0$ (`QuantLib::MarshallOlkinCopula`).
+/// Bivariate fatal-shock copula with common/marginal hazard fractions `a1,a2 ∈ [0,1]`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct MarshallOlkinCopula<T: Real> {
     pub a1: T,
     pub a2: T,
-}
-
-impl<T: Real> MarshallOlkinCopula<T> {
-    pub fn cdf(&self, u: T, v: T) -> T {
-        if !self.a1.all_lanes_finite()
-            || !self.a2.all_lanes_finite()
-            || self.a1.val() < 0.0
-            || self.a2.val() < 0.0
-        {
-            return T::from_f64(f64::NAN);
-        }
-        let (Some(u), Some(v)) = (clamp_prob_closed(u), clamp_prob_closed(v)) else {
-            return T::from_f64(f64::NAN);
-        };
-        if u.val() == 0.0 || v.val() == 0.0 {
-            return T::zero();
-        }
-        let left = v * u.pow(T::one() - self.a1);
-        let right = u * v.pow(T::one() - self.a2);
-        left.min_val(right)
-    }
 }
 
 // ============================================================================

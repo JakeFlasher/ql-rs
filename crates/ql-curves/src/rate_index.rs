@@ -267,6 +267,11 @@ impl RateIndex {
     pub fn is_overnight(&self) -> bool {
         self.tenor == Period::Days(1)
     }
+    /// True for fixings quoted as effective annual yields (BRL CDI), rather
+    /// than simple deposit rates. This follows the index upon rebinding.
+    pub fn is_annual_effective(&self) -> bool {
+        self.kind == IndexKind::ExponentialAnnual
+    }
     pub fn day_counter(&self) -> &DayCounter {
         &self.dc
     }

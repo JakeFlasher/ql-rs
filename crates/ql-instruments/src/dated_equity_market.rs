@@ -1,11 +1,18 @@
 //! Fixed cash ex-dates and deterministic equity discount, carry and Black variance curves.
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff as Wide, sum_products};
 use ql_time::{Date, DayCounter};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("invalid dated equity market: {0}")]
 pub struct DatedEquityMarketError(pub &'static str);
+
+#[derive(Clone, Copy)]
+enum Ordinate {
+    Discount,
+    LogDiscount,
+    Variance,
+}
 
 #[derive(Clone, Debug)]
 struct Knots<T: Real> {
@@ -20,10 +27,12 @@ impl<T: Real> Knots<T> {
         origin: Date,
         clock: DayCounter,
         knots: Vec<(Date, T)>,
-        variance: bool,
+        kind: Ordinate,
     ) -> Result<Self, DatedEquityMarketError> {
-        if knots.is_empty() {
-            return Err(DatedEquityMarketError("empty dated curve"));
+        if knots.is_empty() || clock.year_fraction(origin, origin, None, None) != 0. {
+            return Err(DatedEquityMarketError(
+                "empty curve or invalid reference clock",
+            ));
         }
         let mut dates = vec![origin];
         let mut times = vec![0.];
@@ -34,17 +43,21 @@ impl<T: Real> Knots<T> {
                 || !t.is_finite()
                 || t <= *times.last().unwrap()
                 || !y.all_lanes_finite()
-                || (if variance {
-                    y.val() < values.last().unwrap().val()
-                } else {
-                    y.val() <= 0.
-                })
+                || match kind {
+                    Ordinate::Variance => y.val() < values.last().unwrap().val(),
+                    Ordinate::Discount => y.val() <= 0.,
+                    Ordinate::LogDiscount => false,
+                }
             {
                 return Err(DatedEquityMarketError("dated equity curve knots"));
             }
             dates.push(d);
             times.push(t);
-            values.push(if variance { y } else { y.ln() });
+            values.push(if matches!(kind, Ordinate::Discount) {
+                y.ln()
+            } else {
+                y
+            });
         }
         Ok(Self {
             origin,
@@ -54,7 +67,7 @@ impl<T: Real> Knots<T> {
             values,
         })
     }
-    fn at(&self, date: Date) -> Result<T, DatedEquityMarketError> {
+    fn time(&self, date: Date) -> Result<f64, DatedEquityMarketError> {
         if date < self.origin || date > *self.dates.last().unwrap() {
             return Err(DatedEquityMarketError("date outside equity curve"));
         }
@@ -62,6 +75,59 @@ impl<T: Real> Knots<T> {
         if !t.is_finite() || t < 0. || t > *self.times.last().unwrap() {
             return Err(DatedEquityMarketError("equity curve clock"));
         }
+        Ok(t)
+    }
+    fn increment(&self, from: Date, to: Date) -> Result<T, DatedEquityMarketError> {
+        self.increment_in_units(from, to, None)
+    }
+    fn increment_in_units(
+        &self,
+        from: Date,
+        to: Date,
+        unit: Option<Wide>,
+    ) -> Result<T, DatedEquityMarketError> {
+        if to < from {
+            return Err(DatedEquityMarketError("reversed equity curve interval"));
+        }
+        let (mut t, end) = (self.time(from)?, self.time(to)?);
+        if end < t {
+            return Err(DatedEquityMarketError("decreasing curve clock"));
+        }
+        let mut i = self.times.partition_point(|&x| x <= t);
+        let (mut sum, mut rem) = (T::zero(), T::zero());
+        while t < end {
+            let stop = end.min(self.times[i]);
+            let w = (stop - t) / (self.times[i] - self.times[i - 1]);
+            let dy = if let Some(unit) = unit {
+                let c = unit * w;
+                sum_products(&[(c, [self.values[i]]), (-c, [self.values[i - 1]])])
+            } else {
+                let delta = self.values[i] - self.values[i - 1];
+                if delta.all_lanes_finite() {
+                    delta * w
+                } else {
+                    self.values[i] * w - self.values[i - 1] * w
+                }
+            };
+            let next = sum + dy;
+            rem += if sum.val().abs() >= dy.val().abs() {
+                (sum - next) + dy
+            } else {
+                (dy - next) + sum
+            };
+            sum = next;
+            i += 1;
+            t = stop;
+        }
+        let inc = sum + rem;
+        if inc.all_lanes_finite() {
+            Ok(inc)
+        } else {
+            Err(DatedEquityMarketError("unrepresentable curve increment"))
+        }
+    }
+    fn at(&self, date: Date) -> Result<T, DatedEquityMarketError> {
+        let t = self.time(date)?;
         let i = self.times.partition_point(|z| *z < t).max(1);
         if t == self.times[i] {
             return Ok(self.values[i]);
@@ -81,7 +147,30 @@ impl<T: Real> EquityDiscountCurve<T> {
         clock: DayCounter,
         knots: Vec<(Date, T)>,
     ) -> Result<Self, DatedEquityMarketError> {
-        Ok(Self(Knots::new(reference, clock, knots, false)?))
+        Ok(Self(Knots::new(
+            reference,
+            clock,
+            knots,
+            Ordinate::Discount,
+        )?))
+    }
+    /// Supply log factors directly when a small carry would round its
+    /// discount factor to one. The log factor is zero at the reference.
+    pub fn from_log_discounts(
+        reference: Date,
+        clock: DayCounter,
+        knots: Vec<(Date, T)>,
+    ) -> Result<Self, DatedEquityMarketError> {
+        Ok(Self(Knots::new(
+            reference,
+            clock,
+            knots,
+            Ordinate::LogDiscount,
+        )?))
+    }
+    /// log D(to)−log D(from), accumulating only the intervening curve segments.
+    pub fn log_discount_change(&self, from: Date, to: Date) -> Result<T, DatedEquityMarketError> {
+        self.0.increment(from, to)
     }
     pub fn reference_date(&self) -> Date {
         self.0.origin
@@ -96,7 +185,7 @@ impl<T: Real> EquityDiscountCurve<T> {
         if from > to {
             return Err(DatedEquityMarketError("discount interval"));
         }
-        let df = (self.0.at(to)? - self.0.at(from)?).exp();
+        let df = self.log_discount_change(from, to)?.exp();
         (df.all_lanes_finite() && df.val() > 0.)
             .then_some(df)
             .ok_or(DatedEquityMarketError("unrepresentable equity discount"))
@@ -114,7 +203,12 @@ impl<T: Real> EquityVarianceCurve<T> {
         clock: DayCounter,
         knots: Vec<(Date, T)>,
     ) -> Result<Self, DatedEquityMarketError> {
-        Ok(Self(Knots::new(reference, clock, knots, true)?))
+        Ok(Self(Knots::new(
+            reference,
+            clock,
+            knots,
+            Ordinate::Variance,
+        )?))
     }
     pub fn reference_date(&self) -> Date {
         self.0.origin
@@ -129,9 +223,24 @@ impl<T: Real> EquityVarianceCurve<T> {
         if from > to {
             return Err(DatedEquityMarketError("variance interval"));
         }
-        let dv = self.0.at(to)? - self.0.at(from)?;
+        let dv = self.0.increment(from, to)?;
         (dv.val() >= 0. && dv.all_lanes_finite())
             .then_some(dv)
+            .ok_or(DatedEquityMarketError("decreasing equity variance"))
+    }
+    /// Weight the intervening variance before narrowing a short or subnormal increment.
+    pub fn weighted_variance_increment(
+        &self,
+        from: Date,
+        to: Date,
+        weight: Wide,
+    ) -> Result<T, DatedEquityMarketError> {
+        if weight.hi < 0. || !weight.hi.is_finite() {
+            return Err(DatedEquityMarketError("invalid variance units"));
+        }
+        let v = self.0.increment_in_units(from, to, Some(weight))?;
+        (v.val() >= 0.)
+            .then_some(v)
             .ok_or(DatedEquityMarketError("decreasing equity variance"))
     }
     pub fn total_variance(&self, date: Date) -> Result<T, DatedEquityMarketError> {

@@ -312,3 +312,163 @@ fn overnight_frn_par_invariance_and_ex_coupon_entitlement() {
     let ex_date = frn_ex.coupons()[0].ex_coupon_date().unwrap();
     assert!(frn_ex.accrued_per_100(ex_date, &mkt).unwrap() < 0.0);
 }
+
+#[test]
+fn ungeared_term_note_accrual_is_signed_contract_time_not_a_ratio_of_fixings() {
+    use ql_instruments::{DatedFloatingBondCoupon, FloatingBondCouponKind, IborCoupon};
+    let (a, b, pay) = (d(2023, 12, 17), d(2024, 6, 17), d(2024, 6, 20));
+    let idx = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let ib = IborCoupon::resolve(
+        idx.clone(),
+        a,
+        b,
+        pay,
+        DayCounter::Act360,
+        Some((a, b)),
+        Default::default(),
+    )
+    .unwrap();
+    let empty = IndexFixings::empty(&idx);
+    let at_zero = IndexFixings::try_new(&idx, vec![(ib.fixing_date(), 0.)]).unwrap();
+    let curve = FlatForwardCurve::new(d(2024, 6, 3), 0.041);
+    for fixings in [&empty, &at_zero] {
+        let market = IndexMarket {
+            as_of: d(2024, 6, 3),
+            history: fixings,
+            policy: FixingPolicy::default(),
+            forward: &curve,
+            curve_clock: &DayCounter::Act365Fixed,
+        };
+        let fixed = DatedFloatingBondCoupon {
+            coupon: FloatingBondCouponKind::Ibor(ib.clone()),
+            notional: 240.,
+            gearing: 0.,
+            spread: 0.025,
+        };
+        close(fixed.amount(&market).unwrap(), 3.05, 1e-14);
+        close(
+            fixed.accrued_amount(market.as_of, &market).unwrap(),
+            2.816666666666667,
+            1e-14,
+        );
+        for date in [b, d(2024, 6, 18), pay] {
+            close(fixed.accrued_amount(date, &market).unwrap(), 3.05, 1e-14);
+        }
+        for date in [a, pay.add_days(1)] {
+            close(fixed.accrued_amount(date, &market).unwrap(), 0., 1e-16);
+        }
+        let ex = d(2024, 6, 10);
+        let mut detached = fixed.clone();
+        detached.coupon = FloatingBondCouponKind::Ibor(ib.clone().with_ex_coupon_date(ex).unwrap());
+        for (dt, want) in [
+            (ex, -7. / 360. * 6.),
+            (d(2024, 6, 16), -6. / 360.),
+            (b, 0.),
+            (pay, 0.),
+        ] {
+            close(detached.accrued_amount(dt, &market).unwrap(), want, 1e-14);
+        }
+        detached.spread = -0.025;
+        close(
+            detached.accrued_amount(ex, &market).unwrap(),
+            7. / 360. * 6.,
+            1e-14,
+        );
+    }
+}
+
+#[test]
+fn overnight_bond_zero_gearing_distinguishes_external_and_daily_spreads() {
+    use ql_instruments::{DatedFloatingBondCoupon, FloatingBondCouponKind, OvernightCoupon};
+    let idx = Arc::new(RateIndex::estr());
+    let (a, b, pay, at) = (
+        d(2024, 5, 20),
+        d(2024, 6, 17),
+        d(2024, 6, 20),
+        d(2024, 6, 3),
+    );
+    let empty = IndexFixings::empty(&idx);
+    let fwd = FlatForwardCurve::new(at, 0.02);
+    let market = IndexMarket {
+        as_of: at,
+        history: &empty,
+        policy: FixingPolicy::default(),
+        forward: &fwd,
+        curve_clock: &DayCounter::Act365Fixed,
+    };
+    for daily_spread in [false, true] {
+        let on = OvernightCoupon::resolve(
+            idx.clone(),
+            a,
+            b,
+            pay,
+            DayCounter::Act360,
+            OvernightConvention {
+                daily_spread,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fixed = DatedFloatingBondCoupon {
+            coupon: FloatingBondCouponKind::Overnight(on.clone()),
+            notional: 240.,
+            gearing: 0.,
+            spread: 0.025,
+        };
+        let annual = if daily_spread { 0. } else { 6. };
+        close(fixed.amount(&market).unwrap(), annual * 28. / 360., 1e-14);
+        close(
+            on.accrued_amount(at, &market, 240., 0., 0.025).unwrap(),
+            annual * 14. / 360.,
+            1e-14,
+        );
+        let ex = d(2024, 6, 10);
+        let detached = DatedFloatingBondCoupon {
+            coupon: FloatingBondCouponKind::Overnight(on.clone().with_ex_coupon_date(ex).unwrap()),
+            ..fixed
+        };
+        close(
+            detached.accrued_amount(ex, &market).unwrap(),
+            -annual * 7. / 360.,
+            1e-14,
+        );
+        // Here gearing is a seeded variable, not an economically fixed zero:
+        // the needed derivative genuinely depends on the missing daily fixings.
+        let rate = Dual2::<1>::from_value;
+        let forward = FlatForwardCurve::new(at, rate(0.02));
+        let active = IndexMarket {
+            as_of: at,
+            history: &empty,
+            policy: FixingPolicy::default(),
+            forward: &forward,
+            curve_clock: &DayCounter::Act365Fixed,
+        };
+        assert!(
+            on.accrued_amount(at, &active, 240., Dual2::new(0., 0), rate(0.025))
+                .is_err()
+        );
+
+        let known = IndexFixings::try_new(
+            &idx,
+            (a.days()..=at.days())
+                .map(Date::from_days)
+                .filter(|&d| idx.fixing_calendar().is_business_day(d))
+                .map(|d| (d, 0.013))
+                .collect(),
+        )
+        .unwrap();
+        let active = IndexMarket {
+            history: &known,
+            ..active
+        };
+        let seeded = on
+            .accrued_amount(at, &active, 240., Dual2::new(0., 0), rate(0.025))
+            .unwrap();
+        let unit = on
+            .accrued_amount(at, &active, 240., rate(1.), rate(0.025))
+            .unwrap();
+        close(seeded.val, annual * 14. / 360., 1e-14);
+        close(seeded.d1[0], unit.val - seeded.val, 1e-14);
+        assert!(seeded.d1[0] > 0.);
+    }
+}

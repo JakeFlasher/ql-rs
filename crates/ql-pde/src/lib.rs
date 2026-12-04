@@ -10,6 +10,8 @@ pub use hhw_fd::*;
 
 pub mod dated_equity_fd;
 pub use dated_equity_fd::*;
+pub mod dated_equity_shout;
+pub use dated_equity_shout::*;
 
 pub mod fokker_planck_and_slv;
 pub use fokker_planck_and_slv::*;

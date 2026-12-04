@@ -295,6 +295,14 @@ impl<T: Real> CpiPremiumSurface<T> {
         })
     }
 
+    /// Exact original dated quote term, never a synthetic interpolated payment.
+    pub fn pillar_term(&self, maturity: Date) -> Option<CpiPremiumTerm<T>> {
+        let i = self
+            .slices
+            .binary_search_by_key(&maturity, |s| s.term.maturity)
+            .ok()?;
+        Some(self.slices[i].term)
+    }
     pub fn basis(&self) -> &CpiPremiumBasis {
         &self.basis
     }

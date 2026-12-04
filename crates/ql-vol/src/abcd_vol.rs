@@ -61,19 +61,15 @@ fn exp_poly_mean<T: Real>(c0: T, c1: T, c2: T, rate: T, lo: T, hi: T) -> T {
     }
 }
 
-/// Computes $\int_{\text{lo}}^{\text{hi}} (c_0 + c_1 x + c_2 x^2) e^{-r x}\,dx$ for $0 \le \text{lo} \le \text{hi}$ and $r \ge 0$,
-/// switching smoothly to a centered 12th-order Taylor expansion when $r (\text{hi} - \text{lo}) / 2 \le 0.05$
-/// to eliminate small-$c$ $0/0$ cancellation and large-$c$ exponential overflow across `f64`, `Dual`, and `Dual2`.
-#[inline]
-fn exp_poly_integral<T: Real>(c0: T, c1: T, c2: T, rate: T, lo: T, hi: T) -> T {
-    let dt = hi - lo;
-    if dt.val() <= 0.0
-        && !dt.has_nonzero_derivative_lanes()
-        && ql_ad::TapeScope::try_with_active(|_| ()).is_none()
-    {
-        return T::zero();
-    }
-    dt * exp_poly_mean(c0, c1, c2, rate, lo, hi)
+// A fixed rule for cancellation-prone integrals on short decay intervals.
+// With c*dt <= 4, the exponential arguments after centering vary by at most
+// four even for a product; 16 nodes integrate degree 31 exactly.
+fn unit_mean<T: Real>(f: impl Fn(f64) -> T) -> T {
+    let rule = ql_math::quadrature::gauss_legendre(16);
+    rule.nodes()
+        .iter()
+        .zip(rule.weights())
+        .fold(T::zero(), |a, (&x, &w)| a + f((1.0 + x) * 0.5) * (w * 0.5))
 }
 
 /// Rebonato's instantaneous volatility functional form $\sigma(u) = [a + b u] e^{-c u} + d$ for $u = T - t \ge 0$.
@@ -145,7 +141,29 @@ impl<T: Real> AbcdFunction<T> {
         if u.val() < 0.0 {
             T::zero()
         } else {
-            (self.a + self.b * u) * (-self.c * u).exp() + self.d
+            let x = self.c * u;
+            let decay = (-x).exp();
+            let raw = (self.a + self.b * u) * decay + self.d;
+            if x.val() > 0.5 || raw.val().abs() > 0.25 * self.d.val() {
+                return raw;
+            }
+            if self.b.val() >= 0.0 {
+                // In the cancellation region a<0, so these primals add.
+                return (self.a + self.d) + (self.b * u) * decay + self.a * (-x).exp_m1();
+            }
+            // Also preserve a cancelling initial slope. Factor exp(-x) and
+            // expand only the small positive remainder exp(x) - 1 - x.
+            let mut p = T::one();
+            for k in (3..=20).rev() {
+                p = T::one() + x * p / k as f64;
+            }
+            let linear = if (self.d.val() * self.c.val()).is_normal() {
+                let slope = self.d.mul_add(self.c, self.b);
+                (slope - slope.val() + self.d.val().mul_add(self.c.val(), self.b.val())) * u
+            } else {
+                self.b * u + self.d * x
+            };
+            ((self.a + self.d) + linear + (self.d * x) * (x * 0.5 * p)) * decay
         }
     }
 
@@ -215,7 +233,19 @@ impl<T: Real> AbcdFunction<T> {
         }
         let lo = t1.max_val(T::zero());
         let hi = t2.max_val(T::zero());
-        Ok(exp_poly_integral(self.a, self.b, T::zero(), self.c, lo, hi) + self.d * (hi - lo))
+        let dt = hi - lo;
+        if dt.val() == 0.0 && !dt.has_nonzero_derivative_lanes() {
+            return Ok(T::zero());
+        }
+        let poly = exp_poly_mean(self.a, self.b, T::zero(), self.c, lo, hi);
+        let mean = poly + self.d;
+        let cancelled = mean.val().abs() < 0.125 * (poly.val().abs() + self.d.val().abs());
+        Ok(dt
+            * if cancelled && self.c.val() * dt.val() <= 4.0 {
+                unit_mean(|x| self.eval(lo + dt * x))
+            } else {
+                mean
+            })
     }
 
     /// Instantaneous volatility $f(T - u)$ at calendar time $u$ for a rate fixing at $T$.
@@ -237,37 +267,38 @@ impl<T: Real> AbcdFunction<T> {
         self.eval(t_fixing - u) * self.eval(s_fixing - u)
     }
 
-    /// Exact analytical mean $\frac{1}{\text{hi} - \text{lo}}\int_{\text{lo}}^{\text{hi}} f(T - u) f(S - u)\,du$
+    /// Mean $\frac{1}{\text{hi} - \text{lo}}\int_{\text{lo}}^{\text{hi}} f(T - u) f(S - u)\,du$
     /// on $0 \le \text{lo} \le \text{hi} \le \min(T, S)$, smooth as $\text{hi} \to \text{lo}$.
     fn mean_product_valid(&self, lo: T, hi: T, t_fixing: T, s_fixing: T) -> T {
+        let dt = hi - lo;
+        // Anchor at the interval end. Expanding about the mean of two distant
+        // fixing dates would subtract large polynomials even for positive a,b.
+        let (ut, us) = (t_fixing - hi, s_fixing - hi);
+        let endpoint = |u: T| {
+            let z = (-self.c * u).exp();
+            ((self.a + self.b * u) * z, self.b * z)
+        };
+        let ((at, bt), (as_, bs)) = (endpoint(ut), endpoint(us));
         let term_d2 = self.d * self.d;
-        let cross_t = exp_poly_mean(
-            self.a,
-            self.b,
+        let cross = self.d * exp_poly_mean(at + as_, bt + bs, T::zero(), self.c, T::zero(), dt);
+        let quad = exp_poly_mean(
+            at * as_,
+            at * bs + as_ * bt,
+            bt * bs,
+            self.c * 2.0,
             T::zero(),
-            self.c,
-            t_fixing - hi,
-            t_fixing - lo,
+            dt,
         );
-        let cross_s = exp_poly_mean(
-            self.a,
-            self.b,
-            T::zero(),
-            self.c,
-            s_fixing - hi,
-            s_fixing - lo,
-        );
-        let term_cross = self.d * (cross_t + cross_s);
-        let m0 = (s_fixing + t_fixing) * 0.5;
-        let delta = (s_fixing - t_fixing) * 0.5;
-        let c0 = self.a * self.a - self.b * self.b * delta * delta;
-        let c1 = self.a * self.b * 2.0;
-        let c2 = self.b * self.b;
-        let term_quad = exp_poly_mean(c0, c1, c2, self.c * 2.0, m0 - hi, m0 - lo);
-        term_d2 + term_cross + term_quad
+        let mean = term_d2 + cross + quad;
+        let norm = term_d2.val().abs() + cross.val().abs() + quad.val().abs();
+        if mean.val().abs() < 0.125 * norm && self.c.val() * dt.val() <= 4.0 {
+            unit_mean(|x| self.eval(ut + dt * x) * self.eval(us + dt * x))
+        } else {
+            mean
+        }
     }
 
-    /// Exact analytical integral $\int_{t_1}^{t_2} f(T - u) f(S - u)\,du$ on $0 \le t_1 \le t_2 \le \min(T, S)$.
+    /// Integrated product $\int_{t_1}^{t_2} f(T - u) f(S - u)\,du$ on $0 \le t_1 \le t_2 \le \min(T, S)$.
     fn integrated_product_valid(&self, lo: T, hi: T, t_fixing: T, s_fixing: T) -> T {
         let dt = hi - lo;
         if dt.val() <= 0.0

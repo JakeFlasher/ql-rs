@@ -1,7 +1,11 @@
 pub mod calibration;
 pub mod complex;
 pub mod cos;
+pub mod forward_heston;
 pub mod heston;
+pub use forward_heston::*;
+pub mod geometric_heston_asian;
+pub use geometric_heston_asian::*;
 pub mod hull_white;
 pub mod hybrid;
 pub mod local_vol;
@@ -42,6 +46,10 @@ pub use qrh_lifted_riccati::*;
 
 pub mod ptd_heston_and_asian;
 pub use ptd_heston_and_asian::*;
+pub mod heston_return_moments;
+pub use heston_return_moments::*;
+pub mod variance_window_transform;
+pub use variance_window_transform::*;
 
 pub mod cev_gjr_clv;
 pub use cev_gjr_clv::*;

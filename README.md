@@ -21,14 +21,18 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
   risky asset swaps, `CreditRisk+` / saddlepoint portfolio loss, dated ISDA CDS
   spread/upfront calibration, and Nth-to-default baskets; 1F `DatedGsrModel`,
   nonstandard/float-float/Hagan irregular swaptions, European/SABR-cube and
-  HW1F-memory/G2++ Bermudan swaptions, tenor-basis optionlet/CMS strippers, and
+  HW1F-memory/G2++ Bermudan swaptions, discrete-tenor forward, constant-maturity and co-terminal
+  swap market models with changing numeraires, joint fine-caplet/coarse-swaption calibration,
+  portfolio pathwise risk, and callable-swap exercise with held-out regression and nested dual bounds,
+  tenor-basis optionlet/CMS strippers, and
   digital/range-accrual/quanto/CMS-spread coupons; seasonal ZCIIS/YoY/CPI curves,
   quarterly/monthly indices, and YoY optionlet strippers; Kahale, HKLW no-arbitrage
   SABR, ABCD, SVI/eSSVI/SABR/ZABR, and diamond-forest volatility surfaces with
   magic-strike swaps; ISO currency/rounding/`Money` ledger, FX sticky-delta surfaces,
   and Vanna–Volga single/double barriers; physical energy swaps, Kluge/Geman–Roncoroni
   spiky power models, and VPP/swing/storage FD/DP engines; Heston/PTD-Heston/Bates/Double-Heston
-  AES, CEV/GJR-GARCH/CLV/CIR/Extended-CIR/Generalized-HW models, optimal-contour and
+  AES, Heston forward-start options, locally and globally clipped cliquets and discrete
+  fixed- and floating-strike geometric and arithmetic Asians with dated fixings, CEV/GJR-GARCH/CLV/CIR/Extended-CIR/Generalized-HW models, optimal-contour and
   Junike-certified COS, 4-factor PDV joint SPX/VIX, Riesz B-spline Lévy
   `PROJ`/`BPROJ`/`APROJ`/`CTMC-PROJ`, explicit Cheyette / randomized Hull–White / affine
   RFR rates, heterogeneous factor-copula bespoke CDOs and arbitrage-free `ETL` surfaces,

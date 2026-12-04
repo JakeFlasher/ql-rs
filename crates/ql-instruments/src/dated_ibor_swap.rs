@@ -68,6 +68,38 @@ pub struct DatedIborValue<T: Real = f64> {
     pub fair_spread: Option<T>,
 }
 
+/// Resolve one term-IBOR leg, preserving the floating schedule's reference
+/// periods for stub coupons. A single date defines a principal-only leg.
+pub fn resolve_ibor_leg(
+    schedule: &Schedule,
+    tenor: Period,
+    accrual_clock: &DayCounter,
+    payment: SwapPayment<'_>,
+    index: Arc<RateIndex>,
+    convention: IborCouponConvention,
+) -> Result<Vec<IborCoupon>, DatedIborError> {
+    if schedule.len() == 1 && schedule.is_regular().is_empty() {
+        return Ok(Vec::new());
+    }
+    let refs = schedule.floating_coupon_reference_periods(tenor, schedule.convention)?;
+    schedule
+        .dates()
+        .windows(2)
+        .zip(refs)
+        .map(|(w, reference)| {
+            Ok(IborCoupon::resolve(
+                index.clone(),
+                w[0],
+                w[1],
+                payment.pay(w[1])?,
+                accrual_clock.clone(),
+                Some(reference),
+                convention,
+            )?)
+        })
+        .collect()
+}
+
 impl DatedIborSwap {
     pub fn from_schedules(
         fixed: &Schedule,
@@ -81,25 +113,28 @@ impl DatedIborSwap {
             terms
                 .fixed_payment
                 .fixed_accruals(fixed, terms.fixed_tenor, &terms.fixed_clock)?;
-        let refs = float.floating_coupon_reference_periods(terms.float_tenor, float.convention)?;
-        let mut latest = fixed.dates()[fixed.len() - 1].max(float.dates()[float.len() - 1]);
+        let floating = resolve_ibor_leg(
+            float,
+            terms.float_tenor,
+            &terms.float_clock,
+            terms.float_payment,
+            terms.index,
+            terms.coupon_convention,
+        )?;
+        if floating.is_empty() {
+            return Err(TimeError::InvalidSchedule("invalid accrual schedule").into());
+        }
+        let mut latest = fixed
+            .dates()
+            .last()
+            .zip(float.dates().last())
+            .map(|(&x, &y)| x.max(y))
+            .ok_or(DatedIborError::InvalidTerms)?;
         for p in &fix {
             latest = latest.max(p.payment_date);
         }
-        let mut floating = Vec::with_capacity(refs.len());
-        for (w, rr) in float.dates().windows(2).zip(refs) {
-            let pay = terms.float_payment.pay(w[1])?;
-            let c = IborCoupon::resolve(
-                terms.index.clone(),
-                w[0],
-                w[1],
-                pay,
-                terms.float_clock.clone(),
-                Some(rr),
-                terms.coupon_convention,
-            )?;
-            latest = latest.max(pay).max(c.fixing_end_date());
-            floating.push(c);
+        for c in &floating {
+            latest = latest.max(c.payment_date()).max(c.fixing_end_date());
         }
         Ok(Self {
             side: terms.side,

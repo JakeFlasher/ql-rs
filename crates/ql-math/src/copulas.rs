@@ -1,4 +1,9 @@
-use crate::{bivariate_normal_cdf, inv_norm_cdf};
+use crate::scaled_math::{
+    Dd, dd_add, dd_add_f64, dd_div, dd_div_f64, dd_exp, dd_exp_reduced, dd_expm1, dd_ln_f64,
+    dd_ln_pos, dd_mul, dd_mul_f64, dd_sub, dd_two_sum,
+};
+mod gaussian;
+mod gumbel;
 use ql_ad::{Dual2, Jet2Term, Real, ScaledJetCoeff};
 
 fn clamp_unit<T: Real>(x: T) -> T {
@@ -17,18 +22,6 @@ pub struct GaussianCopula<T: Real> {
     pub rho: T,
 }
 impl<T: Real> GaussianCopula<T> {
-    pub fn cdf(&self, u: T, v: T) -> T {
-        bivariate_normal_cdf(
-            inv_norm_cdf(clamp_unit(u)),
-            inv_norm_cdf(clamp_unit(v)),
-            self.rho,
-        )
-    }
-    pub fn conditional_cdf_v_given_u(&self, u: T, v: T) -> T {
-        let x = inv_norm_cdf(clamp_unit(u));
-        let y = inv_norm_cdf(clamp_unit(v));
-        ((y - self.rho * x) / (T::one() - self.rho * self.rho).sqrt()).norm_cdf()
-    }
     pub fn kendall_tau(&self) -> T {
         T::from_f64(2.0 / std::f64::consts::PI)
             * (self.rho / (T::one() - self.rho * self.rho).sqrt()).atan()
@@ -88,73 +81,19 @@ fn sc_neg(a: ScaledJetCoeff) -> ScaledJetCoeff {
 }
 
 fn sc_mul(a: ScaledJetCoeff, b: ScaledJetCoeff) -> ScaledJetCoeff {
-    if !a.hi.is_finite() || !b.hi.is_finite() {
-        return sc_from(a.hi * b.hi);
-    }
-    if a.is_zero() || b.is_zero() {
-        return ScaledJetCoeff::ZERO;
-    }
-    let hi = a.hi * b.hi;
-    let lo = a.hi.mul_add(b.hi, -hi) + a.hi * b.lo + a.lo * b.hi + a.lo * b.lo;
-    ScaledJetCoeff::from_dd_exp2(hi, lo, a.exp2.saturating_add(b.exp2))
+    a * b
 }
-
-fn sc_mul_f64(a: ScaledJetCoeff, f: f64) -> ScaledJetCoeff {
-    sc_mul(a, sc_from(f))
+fn sc_mul_f64(a: ScaledJetCoeff, b: f64) -> ScaledJetCoeff {
+    a * b
 }
-
-fn sc_div_f64(a: ScaledJetCoeff, d: f64) -> ScaledJetCoeff {
-    let b = sc_from(d);
-    if !a.hi.is_finite() || !b.hi.is_finite() || b.is_zero() {
-        return sc_from(a.hi / b.hi);
-    }
-    let q = a.hi / b.hi;
-    let rem = (-q).mul_add(b.hi, a.hi) + a.lo;
-    ScaledJetCoeff::from_dd_exp2(q, rem / b.hi, a.exp2.saturating_sub(b.exp2))
+fn sc_div_f64(a: ScaledJetCoeff, b: f64) -> ScaledJetCoeff {
+    a / b
 }
-
 fn sc_add(a: ScaledJetCoeff, b: ScaledJetCoeff) -> ScaledJetCoeff {
-    fn two_sum(a: f64, b: f64) -> (f64, f64) {
-        let s = a + b;
-        let v = s - a;
-        (s, (a - (s - v)) + (b - v))
-    }
-    if !a.hi.is_finite() || !b.hi.is_finite() {
-        return sc_from(a.hi + b.hi);
-    }
-    if a.is_zero() {
-        return b;
-    }
-    if b.is_zero() {
-        return a;
-    }
-    let (a, b) = if a.exp2 >= b.exp2 { (a, b) } else { (b, a) };
-    let shift = b.exp2.saturating_sub(a.exp2);
-    if shift < -1074 {
-        return a;
-    }
-    let scale = 2.0_f64.powi(shift as i32);
-    let (hi, rem) = two_sum(a.hi, b.hi * scale);
-    let (lo, tail) = two_sum(a.lo, b.lo * scale);
-    let (hi, rem) = two_sum(hi, rem + lo);
-    ScaledJetCoeff::from_dd_exp2(hi, rem + tail, a.exp2)
+    a + b
 }
-
-// The split ln(2) product is exact for |k| < 2^21. Beyond this range no
-// binary64 input seeds or inverse probabilities can recover a nonzero jet.
 fn sc_exp(x: f64) -> ScaledJetCoeff {
-    if !x.is_finite() {
-        return sc_from(x.exp());
-    }
-    if x < -1.0e6 {
-        return ScaledJetCoeff::ZERO;
-    }
-    if x > 1.0e6 {
-        return sc_from(f64::INFINITY);
-    }
-    let k = (x * std::f64::consts::LOG2_E).round();
-    let r = (x - k * 0.693_147_180_369_123_8) - k * 1.908_214_929_270_587_7e-10;
-    sc_from(r.exp()).scale_exp2(k as i64)
+    ScaledJetCoeff::from_log_product(1., x)
 }
 
 fn clayton_small_jet(t: f64, a: f64, b: f64, conditional: bool) -> (f64, Jet2Term<3>) {
@@ -378,149 +317,6 @@ fn clayton_positive_jet(t: f64, a: f64, b: f64, conditional: bool) -> (f64, Jet2
         term.hess[1][2] = sc_mul(sc_exp(e.to_f64()), sc_mul(tp1, pq));
         (l.exp(), term)
     }
-}
-
-// Extra precision is local to negative-theta support cancellation.
-#[derive(Clone, Copy)]
-struct Dd(f64, f64);
-
-impl Dd {
-    fn to_f64(self) -> f64 {
-        self.0 + self.1
-    }
-
-    fn scaled(self) -> ScaledJetCoeff {
-        ScaledJetCoeff::from_dd_exp2(self.0, self.1, 0)
-    }
-}
-
-const DD_LN2: Dd = Dd(std::f64::consts::LN_2, 2.319_046_813_846_299_6e-17);
-
-fn dd_two_sum(a: f64, b: f64) -> Dd {
-    let hi = a + b;
-    let v = hi - a;
-    Dd(hi, (a - (hi - v)) + (b - v))
-}
-
-fn dd_quick_two_sum(a: f64, b: f64) -> Dd {
-    let hi = a + b;
-    Dd(hi, b - (hi - a))
-}
-
-fn dd_two_prod(a: f64, b: f64) -> Dd {
-    let hi = a * b;
-    Dd(hi, a.mul_add(b, -hi))
-}
-
-fn dd_add(a: Dd, b: Dd) -> Dd {
-    let hi = dd_two_sum(a.0, b.0);
-    let lo = dd_two_sum(a.1, b.1);
-    let sum = dd_quick_two_sum(hi.0, hi.1 + lo.0);
-    dd_quick_two_sum(sum.0, sum.1 + lo.1)
-}
-
-fn dd_sub(a: Dd, b: Dd) -> Dd {
-    dd_add(a, Dd(-b.0, -b.1))
-}
-
-fn dd_add_f64(a: Dd, b: f64) -> Dd {
-    dd_add(a, Dd(b, 0.0))
-}
-
-fn dd_sub_f64(a: Dd, b: f64) -> Dd {
-    dd_add_f64(a, -b)
-}
-
-fn dd_mul(a: Dd, b: Dd) -> Dd {
-    let p = dd_two_prod(a.0, b.0);
-    dd_quick_two_sum(p.0, p.1 + a.0 * b.1 + a.1 * b.0 + a.1 * b.1)
-}
-
-fn dd_mul_f64(a: Dd, b: f64) -> Dd {
-    let p = dd_two_prod(a.0, b);
-    dd_quick_two_sum(p.0, p.1 + a.1 * b)
-}
-
-fn dd_div(a: Dd, b: Dd) -> Dd {
-    let q = a.0 / b.0;
-    let r = dd_sub(a, dd_mul_f64(b, q));
-    let q2 = r.0 / b.0;
-    let r = dd_sub(r, dd_mul_f64(b, q2));
-    dd_add_f64(dd_two_sum(q, q2), r.0 / b.0)
-}
-
-fn dd_div_f64(a: Dd, b: f64) -> Dd {
-    dd_div(a, Dd(b, 0.0))
-}
-
-fn dd_ldexp(mut x: Dd, mut k: i32) -> Dd {
-    // Bounded factors also handle subnormal inputs and final underflow.
-    while k != 0 {
-        let step = k.clamp(-512, 512);
-        let scale = 2.0_f64.powi(step);
-        x = Dd(x.0 * scale, x.1 * scale);
-        k -= step;
-    }
-    dd_two_sum(x.0, x.1)
-}
-
-fn dd_exp_reduced(x: Dd) -> (Dd, i32) {
-    let k = (x.0 * std::f64::consts::LOG2_E).round() as i32;
-    let r = dd_sub(x, dd_mul_f64(DD_LN2, k as f64));
-    // exp(r)-1 through degree 26, |r| <= ln(2)/2; no rounded 1/n! table.
-    let mut p = Dd(1.0, 0.0);
-    for n in (2..=26).rev() {
-        p = dd_add_f64(dd_div_f64(dd_mul(r, p), n as f64), 1.0);
-    }
-    (dd_mul(r, p), k)
-}
-
-fn dd_expm1(x: Dd) -> Dd {
-    if x.0 < -1075.0 * std::f64::consts::LN_2 {
-        return Dd(-1.0, 0.0);
-    }
-    let (r, k) = dd_exp_reduced(x);
-    if k == 0 {
-        r
-    } else {
-        dd_sub_f64(dd_ldexp(dd_add_f64(r, 1.0), k), 1.0)
-    }
-}
-
-fn dd_exp(x: Dd) -> Dd {
-    if x.0 < -1075.0 * std::f64::consts::LN_2 {
-        return Dd(0.0, 0.0);
-    }
-    let (r, k) = dd_exp_reduced(x);
-    dd_ldexp(dd_add_f64(r, 1.0), k)
-}
-
-fn dd_ln_pos(x: Dd) -> Dd {
-    let (x, offset) = if x.0 < f64::MIN_POSITIVE {
-        (dd_ldexp(x, 54), -54)
-    } else {
-        (x, 0)
-    };
-    let mut k = ((x.0.to_bits() >> 52) & 0x7ff) as i32 - 1022;
-    let mut m = dd_ldexp(x, -k);
-    if m.0 == 0.5 && m.1 <= 0.0 {
-        m = dd_ldexp(m, 1);
-        k -= 1;
-    }
-    // m in (1/2, 1]: m-1 is exact for scalar inputs, including near one.
-    let d = dd_sub_f64(m, 1.0);
-    let x0 = d.to_f64().ln_1p();
-    let em1 = dd_expm1(Dd(x0, 0.0));
-    let correction = dd_div(dd_sub(d, em1), dd_add_f64(em1, 1.0));
-    let correction = dd_sub(correction, dd_mul_f64(dd_mul(correction, correction), 0.5));
-    dd_add(
-        dd_add_f64(correction, x0),
-        dd_mul_f64(DD_LN2, (k + offset) as f64),
-    )
-}
-
-fn dd_ln_f64(x: f64) -> Dd {
-    dd_ln_pos(Dd(x, 0.0))
 }
 
 fn clayton_negative_jet(
@@ -980,20 +776,6 @@ impl<T: Real> FrankCopula<T> {
 pub struct GumbelCopula<T: Real> {
     pub theta: T,
 }
-impl<T: Real> GumbelCopula<T> {
-    pub fn cdf(&self, u: T, v: T) -> T {
-        let u = clamp_unit(u);
-        let v = clamp_unit(v);
-        (-((-u.ln()).pow(self.theta) + (-v.ln()).pow(self.theta)).pow(T::one() / self.theta)).exp()
-    }
-    pub fn kendall_tau(&self) -> T {
-        T::one() - T::one() / self.theta
-    }
-    pub fn upper_tail_dependence(&self) -> T {
-        T::from_f64(2.0) - T::from_f64(2.0).pow(T::one() / self.theta)
-    }
-}
-
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FarlieGumbelMorgensternCopula<T: Real> {
     pub theta: T,

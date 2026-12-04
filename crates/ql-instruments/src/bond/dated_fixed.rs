@@ -21,7 +21,7 @@ pub struct DatedFixedCoupon {
 }
 
 impl DatedFixedCoupon {
-    fn interest(&self, from: Date, to: Date) -> Result<f64, DatedFixedBondError> {
+    pub(crate) fn interest(&self, from: Date, to: Date) -> Result<f64, DatedFixedBondError> {
         if from == to {
             return Ok(0.0);
         }
@@ -181,6 +181,19 @@ impl DatedFixedBond {
 
     pub fn cashflows(&self) -> &[YieldCashflow] {
         &self.flows
+    }
+
+    /// Nominal cash owned by a buyer at settlement, in contractual
+    /// order. Excludes settled payments and already detached coupons.
+    pub fn entitled_cashflows(
+        &self,
+        settlement: Date,
+    ) -> Result<impl Iterator<Item = &YieldCashflow> + '_, DatedFixedBondError> {
+        self.outstanding_face(settlement)?;
+        Ok(self
+            .flows
+            .iter()
+            .filter(move |f| crate::bond_income::entitled_on_bond(f, settlement)))
     }
 
     pub fn outstanding_face(&self, settlement: Date) -> Result<f64, DatedFixedBondError> {

@@ -331,6 +331,9 @@ pub fn try_price_asian_arithmetic_rqmc(
     Ok(estimate)
 }
 
+mod heston_qe;
+pub use heston_qe::{HestonQeError, HestonQeStep};
+
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct HestonQeSimulator {
     pub params: HestonParams<f64>,

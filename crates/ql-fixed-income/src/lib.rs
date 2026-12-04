@@ -49,3 +49,6 @@ pub(crate) fn smooth_min<T: ql_ad::Real>(a: T, b: T, eps2: T) -> T {
     let d = a - b;
     (a + b - (d * d + eps2).sqrt()) * 0.5
 }
+
+pub mod dated_cpi_swap;
+pub use dated_cpi_swap::*;

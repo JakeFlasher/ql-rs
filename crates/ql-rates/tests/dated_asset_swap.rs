@@ -474,3 +474,51 @@ fn mandatory_history_is_not_a_forecast_and_negative_dirty_root_is_not_an_asset_p
     assert_eq!(last.coupon_bps, 0.);
     near(last.amount, 15780.821917808296, 1e-7);
 }
+
+#[test]
+fn failing_dated_asset_swap_price_rolls_back_active_arena_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    use ql_curves::{FixingPolicy, FlatForwardCurve};
+
+    let start = d(2024, 9, 17);
+    let as_of = d(2025, 1, 10);
+    let (sw, ix) = build(
+        1e6,
+        start,
+        None,
+        false,
+        Side::PayBond,
+        Basis::Market,
+        Income::Scheduled,
+    );
+    let empty_fix = IndexFixings::try_new(&ix, vec![]).unwrap();
+
+    let _guard = TapeScope::guard_with_hessian();
+    let [r, p, s] = TapeScope::with_active(|t| [t.input(0.02), t.input(100.0), t.input(0.005)]);
+    let curve = FlatForwardCurve::new(as_of, r);
+    let market = IndexMarket {
+        as_of,
+        forward: &curve,
+        history: &empty_fix,
+        policy: FixingPolicy::default(),
+        curve_clock: &Dc::Act365Fixed,
+    };
+    let q = AssetSwapQuote {
+        clean_price: p,
+        gearing: TapeVar::one(),
+        spread: s,
+        repayment: Repay::LastScheduled,
+    };
+    let before = TapeScope::with_active(|t| (t.ops.len(), t.mark()));
+    assert!(
+        sw.price(
+            &market,
+            &curve,
+            &Dc::Act365Fixed,
+            SwapValuationDates::at(as_of),
+            q,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| (t.ops.len(), t.mark())), before);
+}

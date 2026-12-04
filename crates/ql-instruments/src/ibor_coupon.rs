@@ -372,6 +372,22 @@ impl IborCoupon {
         })
     }
 
+    pub(crate) fn signed_accrual_fraction(
+        &self,
+        date: Date,
+    ) -> Result<Option<f64>, IborCouponError> {
+        crate::dated_swap_helper::ex_coupon_accrual_fraction(
+            date,
+            self.start,
+            self.end,
+            self.payment,
+            self.ex_coupon,
+            &self.coupon_dc,
+            self.reference,
+        )
+        .map_err(|()| IborCouponError::InvalidPeriod)
+    }
+
     pub fn accrued_amount<T: Real, C: YieldTermStructure<T> + ?Sized>(
         &self,
         date: Date,
@@ -392,17 +408,7 @@ impl IborCoupon {
         timing: Option<IborTiming<T>>,
     ) -> Result<T, IborCouponError> {
         self.validate(market, notional, gearing, spread)?;
-        let Some(fraction) = crate::dated_swap_helper::ex_coupon_accrual_fraction(
-            date,
-            self.start,
-            self.end,
-            self.payment,
-            self.ex_coupon,
-            &self.coupon_dc,
-            self.reference,
-        )
-        .map_err(|()| IborCouponError::InvalidPeriod)?
-        else {
+        let Some(fraction) = self.signed_accrual_fraction(date)? else {
             return Ok(T::zero());
         };
         let (_, adjusted) = self.fixings(market, || timing)?;

@@ -16,14 +16,15 @@ pub enum EnergyUnit {
     KilowattHour,
 }
 impl EnergyUnit {
-    fn scale(self) -> (u8, f64) {
+    // Exact integer scales in microlitres (0), 100-nanograms (1), and centijoules (2).
+    pub(super) fn scale(self) -> (u8, f64) {
         match self {
-            Self::Barrel => (0, 42.),
-            Self::UsGallon => (0, 1.),
-            Self::Litre => (0, 1. / 3.785411784),
-            Self::MetricTonne => (1, 1.),
-            Self::MegawattHour => (2, 1000.),
-            Self::KilowattHour => (2, 1.),
+            Self::Barrel => (0, 158_987_294_928.),
+            Self::UsGallon => (0, 3_785_411_784.),
+            Self::Litre => (0, 1_000_000_000.),
+            Self::MetricTonne => (1, 10_000_000_000_000.),
+            Self::MegawattHour => (2, 360_000_000_000.),
+            Self::KilowattHour => (2, 360_000_000.),
         }
     }
     /// Number of target units in one source unit.
@@ -43,7 +44,7 @@ pub enum EnergyPriceDomain {
     StrictlyPositive,
 }
 impl EnergyPriceDomain {
-    fn check<T: Real>(self, x: T) -> Result<T, EnergyError> {
+    pub(super) fn check<T: Real>(self, x: T) -> Result<T, EnergyError> {
         if x.all_lanes_finite() && (self == Self::Signed || x.val() > 0.) {
             Ok(x)
         } else {

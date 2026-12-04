@@ -1,15 +1,17 @@
-//! Dated income and principal cash of a fixed-bond/IBOR asset swap. Clean price
+//! Dated bond income and principal against IBOR funding. Clean price
 //! is the original forward quote per 100 outstanding, not today's bond mark.
 use ql_ad::Real;
 use ql_curves::{
-    CashflowDiscount, DatedCashflowError, RateIndex, SwapValuationDates, YieldTermStructure,
+    CashflowDiscount, DatedCashflowError, RateIndex, SwapPayment, SwapValuationDates,
+    YieldTermStructure,
 };
 use ql_instruments::{
-    DatedFixedBond, DatedFixedBondError, IborCoupon, IborCouponConvention, IborCouponError,
-    IndexMarket,
+    BondIncomeDate, BondIncomeKind, BondIncomeSource, DatedFixedBond, DatedFixedBondError,
+    IborCoupon, IborCouponConvention, IborCouponError, IndexMarket,
 };
+use ql_instruments::{OvernightConvention, OvernightCoupon, OvernightCouponError};
 use ql_time::{BusinessDayConvention as Bdc, Date, DayCounter, Period, Schedule, TimeError};
-use std::sync::Arc;
+use std::{convert::Infallible, sync::Arc};
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +35,8 @@ pub enum AssetSwapIncome {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AssetSwapRepayment<T: Real = f64> {
     /// The bond's original terminal redemption cash, paid on the swap's final date.
+    /// At an early break this projects that terminal claim; use RemainingFace
+    /// or Cash for a par or previously agreed close-out.
     LastScheduled,
     /// Outstanding face after separately exchanged interim principal.
     RemainingFace,
@@ -61,6 +65,8 @@ pub struct AssetSwapQuote<T: Real = f64> {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AssetSwapFair<T: Real = f64> {
+    /// Root in the original quote units, rounded to the available scalar.
+    /// A quote-grid step can span more than one currency unit on a large face.
     Value(T),
     /// No remaining PV exposure to this contractual input.
     Unidentifiable,
@@ -69,10 +75,11 @@ pub enum AssetSwapFair<T: Real = f64> {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DatedAssetSwapValue<T: Real = f64> {
+    /// Net PV is calculated before rounding the two gross principal exchanges.
     pub npv: T,
     pub bond_leg_npv: T,
     pub floating_leg_npv: T,
-    /// Signed 1bp times owned coupon annuities, excluding all simple payments.
+    /// Signed coupon-only BPS, excluding delivery, break accrued and principal.
     pub bond_leg_bps: T,
     pub floating_leg_bps: T,
     pub dirty_price: T,
@@ -87,24 +94,74 @@ pub struct DatedAssetSwapValue<T: Real = f64> {
     pub fair_final_cash: AssetSwapFair<T>,
 }
 #[derive(Clone, Debug, PartialEq)]
-pub struct AssetSwapBondCash {
+pub struct AssetSwapBondCash<T: Real = f64> {
     pub payment_date: Date,
-    pub amount: f64,
-    pub coupon_bps: f64,
+    pub amount: T,
+    pub coupon_bps: T,
     pub ex_coupon_date: Option<Date>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct DatedAssetSwap {
-    side: AssetSwapSide,
-    basis: AssetSwapBasis,
-    upfront: Date,
-    end: Date,
+    swap: ProjectedAssetSwap,
     face: f64,
     accrued: f64,
-    scheduled_redemption: f64,
+    scheduled_redemption: Amount<f64>,
     remaining_face: f64,
     bond: Vec<AssetSwapBondCash>,
-    floating: Vec<IborCoupon>,
+}
+
+/// Dated financing terms; the bond cash source is supplied at valuation so
+/// shocks can change live coupons, break accrued and scheduled redemption.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectedAssetSwap {
+    side: AssetSwapSide,
+    basis: AssetSwapBasis,
+    income: AssetSwapIncome,
+    upfront: Date,
+    contractual_end: Date,
+    end: Date,
+    funding: AssetSwapFundingLeg,
+}
+/// Overnight coupons can have their own lagged payment calendar. The
+/// financing principal still pays Following on the contractual break.
+#[derive(Clone, Debug)]
+pub struct OvernightAssetSwapTerms<'a> {
+    pub index: Arc<RateIndex>,
+    pub tenor: Period,
+    pub accrual_clock: DayCounter,
+    pub convention: OvernightConvention,
+    pub payment: SwapPayment<'a>,
+    pub side: AssetSwapSide,
+    pub basis: AssetSwapBasis,
+    pub income: AssetSwapIncome,
+    pub break_date: Option<Date>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum AssetSwapFundingLeg {
+    Ibor(Vec<IborCoupon>),
+    Overnight(Vec<OvernightCoupon>),
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AssetSwapInvoice<T: Real = f64> {
+    /// Project nominal accrued at delivery; quoted clean is nominal per 100.
+    NominalClean,
+    /// Also project the nominal price points per real point at delivery.
+    RealClean,
+    /// Contractual conversion and signed nominal accrued on the original
+    /// deal; subsequent curve shifts must not change its funding notional.
+    Booked {
+        nominal_per_quote: T,
+        accrued_per_100: T,
+    },
+}
+#[derive(Debug, Error, PartialEq)]
+pub enum ProjectedAssetSwapError<E> {
+    #[error(transparent)]
+    Swap(#[from] DatedAssetSwapError),
+    #[error(transparent)]
+    Overnight(#[from] OvernightCouponError),
+    #[error("bond income projection failed: {0}")]
+    Source(E),
 }
 #[derive(Debug, Error, PartialEq)]
 pub enum DatedAssetSwapError {
@@ -121,120 +178,53 @@ pub enum DatedAssetSwapError {
     #[error(transparent)]
     Discount(#[from] DatedCashflowError),
 }
-impl DatedAssetSwap {
-    /// The supplied independent float schedule is truncated at the rolled break.
-    /// Fixed coupons/interim principal cut off on the *contractual* break, then
-    /// a market-accrued termination adjustment (possibly negative) is paid in
-    /// cash on the rolled date. No coupon payable after the break is manufactured.
-    pub fn resolve(
-        bond: &DatedFixedBond,
+mod claims;
+mod funding;
+mod net;
+use ProjectedAssetSwapError::Source;
+use claims::{BondClaims, entitled};
+use net::Amount;
+
+fn funding_schedule(
+    float_schedule: &Schedule,
+    break_date: Option<Date>,
+) -> Result<(Schedule, Date, Date, Date), DatedAssetSwapError> {
+    let dates = float_schedule.dates();
+    if dates.len() < 2
+        || float_schedule.is_regular.len() != dates.len() - 1
+        || dates.windows(2).any(|w| w[0] >= w[1])
+    {
+        return Err(DatedAssetSwapError::InvalidTerms);
+    }
+    let up = dates[0];
+    let last = dates[dates.len() - 1];
+    let mat = break_date.unwrap_or(last);
+    if mat <= up || mat > last {
+        return Err(DatedAssetSwapError::InvalidTerms);
+    }
+    let end = float_schedule.calendar.try_adjust(mat, Bdc::Following)?;
+    let mut schedule = float_schedule.clone();
+    if end < last {
+        let keep = dates.partition_point(|&d| d <= end);
+        schedule.dates.truncate(keep);
+        schedule.is_regular.truncate(keep - 1);
+        if dates[keep - 1] != end {
+            schedule.dates.push(end);
+            schedule.is_regular.push(false);
+        }
+    }
+    Ok((schedule, up, mat, end))
+}
+
+impl ProjectedAssetSwap {
+    pub fn from_schedule(
         float_schedule: &Schedule,
         t: AssetSwapTerms,
     ) -> Result<Self, DatedAssetSwapError> {
-        let dates = float_schedule.dates();
-        if dates.len() < 2
-            || float_schedule.is_regular.len() != dates.len() - 1
-            || dates.windows(2).any(|w| w[0] >= w[1])
-            || t.index.is_overnight()
-            || t.coupon_convention.in_arrears
-        {
+        if t.index.is_overnight() || t.coupon_convention.in_arrears {
             return Err(DatedAssetSwapError::InvalidTerms);
         }
-        let up = dates[0];
-        let last = dates[dates.len() - 1];
-        let mat = t.break_date.unwrap_or(last);
-        let principal = bond.principal_payments();
-        let bond_end = principal
-            .last()
-            .ok_or(DatedAssetSwapError::InvalidTerms)?
-            .payment_date;
-        let final_boundary = bond
-            .fixed_coupons()
-            .last()
-            .map_or(bond_end, |c| bond_end.max(c.accrual_end));
-        if mat <= up || mat > last || mat > final_boundary {
-            return Err(DatedAssetSwapError::InvalidTerms);
-        }
-        let end = float_schedule.calendar.try_adjust(mat, Bdc::Following)?;
-        let face = bond.outstanding_face(up)?;
-        let accrued = bond.accrued_per_100(up)?;
-        let mut flows = Vec::new();
-        for (c, f) in bond
-            .fixed_coupons()
-            .iter()
-            .zip(bond.cashflows().iter().filter(|f| f.coupon.is_some()))
-        {
-            if c.payment_date <= up
-                || c.payment_date > mat
-                || t.income == AssetSwapIncome::BondHolder
-                    && c.ex_coupon_date.is_some_and(|ex| ex <= up)
-            {
-                continue;
-            }
-            let tau = c.rate.day_counter().year_fraction(
-                c.accrual_start,
-                c.accrual_end,
-                Some(c.reference_start),
-                Some(c.reference_end),
-            );
-            let bps = c.notional * 0.0001 * tau;
-            if !bps.is_finite() || bps < 0. {
-                return Err(DatedAssetSwapError::InvalidTerms);
-            }
-            flows.push(AssetSwapBondCash {
-                payment_date: c.payment_date,
-                amount: f.amount,
-                coupon_bps: bps,
-                ex_coupon_date: c.ex_coupon_date,
-            });
-        }
-        let mut scheduled_redemption = 0.;
-        let mut final_face = 0.;
-        for p in principal {
-            if p.payment_date == bond_end {
-                scheduled_redemption += p.amount;
-                final_face += p.face_repaid;
-            } else if p.payment_date > up && p.payment_date <= mat {
-                flows.push(AssetSwapBondCash {
-                    payment_date: p.payment_date,
-                    amount: p.amount,
-                    coupon_bps: 0.,
-                    ex_coupon_date: None,
-                });
-            }
-        }
-        if !scheduled_redemption.is_finite() {
-            return Err(DatedAssetSwapError::InvalidTerms);
-        }
-        let remaining_face = if mat < bond_end {
-            let n = bond.outstanding_face(mat)?;
-            let stub = n * (bond.accrued_per_100(mat)? / 100.);
-            if !stub.is_finite() {
-                return Err(DatedAssetSwapError::InvalidTerms);
-            }
-            if stub != 0. {
-                flows.push(AssetSwapBondCash {
-                    payment_date: end,
-                    amount: stub,
-                    coupon_bps: 0.,
-                    ex_coupon_date: None,
-                });
-            }
-            n
-        } else {
-            final_face
-        };
-        flows.sort_by_key(|p| p.payment_date); // coupons before principal at the same date
-        let mut schedule = float_schedule.clone();
-        if end < last {
-            let keep = dates.partition_point(|&d| d <= end);
-            schedule.dates.truncate(keep);
-            schedule.is_regular.truncate(keep - 1);
-            if dates[keep - 1] != end {
-                schedule.dates.push(end);
-                schedule.is_regular.push(false);
-            }
-        }
+        let (schedule, up, mat, end) = funding_schedule(float_schedule, t.break_date)?;
         let refs = schedule.floating_coupon_reference_periods(t.float_tenor, Bdc::Following)?;
         let mut floating = Vec::with_capacity(refs.len());
         for (w, rr) in schedule.dates().windows(2).zip(refs) {
@@ -252,14 +242,51 @@ impl DatedAssetSwap {
         Ok(Self {
             side: t.side,
             basis: t.basis,
+            income: t.income,
             upfront: up,
+            contractual_end: mat,
             end,
-            face,
-            accrued,
-            scheduled_redemption,
-            remaining_face,
-            bond: flows,
-            floating,
+            funding: AssetSwapFundingLeg::Ibor(floating),
+        })
+    }
+    pub fn from_overnight_schedule(
+        float_schedule: &Schedule,
+        t: OvernightAssetSwapTerms<'_>,
+    ) -> Result<Self, ProjectedAssetSwapError<Infallible>> {
+        if !t.index.is_overnight() {
+            return Err(DatedAssetSwapError::InvalidTerms.into());
+        }
+        let (schedule, upfront, contractual_end, end) =
+            funding_schedule(float_schedule, t.break_date)?;
+        let refs = schedule
+            .floating_coupon_reference_periods(t.tenor, t.payment.convention)
+            .map_err(DatedAssetSwapError::from)?;
+        let coupons = schedule
+            .dates()
+            .windows(2)
+            .zip(refs)
+            .map(|(w, reference)| {
+                let pay = t.payment.pay(w[1]).map_err(DatedAssetSwapError::from)?;
+                Ok(OvernightCoupon::resolve_with_periods(
+                    t.index.clone(),
+                    w[0],
+                    w[1],
+                    pay,
+                    t.accrual_clock.clone(),
+                    t.convention,
+                    Some(reference),
+                    None,
+                )?)
+            })
+            .collect::<Result<Vec<_>, ProjectedAssetSwapError<Infallible>>>()?;
+        Ok(Self {
+            side: t.side,
+            basis: t.basis,
+            income: t.income,
+            upfront,
+            contractual_end,
+            end,
+            funding: AssetSwapFundingLeg::Overnight(coupons),
         })
     }
     pub fn upfront_date(&self) -> Date {
@@ -267,6 +294,123 @@ impl DatedAssetSwap {
     }
     pub fn final_date(&self) -> Date {
         self.end
+    }
+    pub fn funding_leg(&self) -> &AssetSwapFundingLeg {
+        &self.funding
+    }
+
+    /// Price with independently marked bond and funding markets at one as-of.
+    /// Returned dirty price is always nominal per 100; fair clean price and
+    /// its slope are in the *input* quote units. Coupon BPS excludes changes
+    /// to accrued, financing and terminal principal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn price<
+        T: Real,
+        S: BondIncomeSource<T>,
+        F: YieldTermStructure<T> + ?Sized,
+        D: YieldTermStructure<T> + ?Sized,
+    >(
+        &self,
+        source: &mut S,
+        market: &IndexMarket<'_, F>,
+        discount: &D,
+        discount_clock: &DayCounter,
+        dates: SwapValuationDates,
+        q: AssetSwapQuote<T>,
+        invoice: AssetSwapInvoice<T>,
+    ) -> Result<DatedAssetSwapValue<T>, ProjectedAssetSwapError<S::Error>> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let invalid = DatedAssetSwapError::InvalidTerms;
+            if source.valuation_date().is_some_and(|d| d != market.as_of)
+                || !dates.valid(market.as_of, discount.reference_date())
+            {
+                return Err(invalid.into());
+            }
+            let claims = BondClaims::new(self, source.cash_dates())?;
+            let face = source.outstanding_face(self.upfront).map_err(Source)?;
+            let remaining = claims.remaining_face(self, source)?;
+            let (scale, accrued) = match invoice {
+                AssetSwapInvoice::Booked {
+                    nominal_per_quote,
+                    accrued_per_100,
+                } => (nominal_per_quote, accrued_per_100),
+                AssetSwapInvoice::NominalClean => (
+                    T::one(),
+                    source.accrued_per_100(self.upfront).map_err(Source)?,
+                ),
+                AssetSwapInvoice::RealClean => (
+                    source
+                        .nominal_per_real(self.upfront)
+                        .map_err(Source)?
+                        .ok_or(invalid)?,
+                    source.accrued_per_100(self.upfront).map_err(Source)?,
+                ),
+            };
+            let repay = match q.repayment {
+                AssetSwapRepayment::Cash(c) => Amount::of(c),
+                AssetSwapRepayment::RemainingFace => Amount::of(T::from_f64(remaining)),
+                AssetSwapRepayment::LastScheduled if dates.entitled(self.end) => {
+                    claims.redemption(source)?
+                }
+                AssetSwapRepayment::LastScheduled => Amount::zero(),
+            };
+            let cash = claims.mark(self, source, remaining, Some(dates))?;
+            self.value(
+                market,
+                discount,
+                discount_clock,
+                dates,
+                q,
+                InvoiceMark {
+                    face,
+                    accrued,
+                    scale,
+                    repay,
+                },
+                cash.into_iter(),
+            )
+        })
+    }
+}
+
+impl DatedAssetSwap {
+    /// Fixed-bond convenience which resolves known cash once. A break is
+    /// accrued on the contractual day and paid on the Following final date.
+    pub fn resolve(
+        mut bond: &DatedFixedBond,
+        float_schedule: &Schedule,
+        t: AssetSwapTerms,
+    ) -> Result<Self, DatedAssetSwapError> {
+        let swap = ProjectedAssetSwap::from_schedule(float_schedule, t)?;
+        let claims = BondClaims::new(&swap, BondIncomeSource::<f64>::cash_dates(&bond))?;
+        let face = (*bond).outstanding_face(swap.upfront)?;
+        let accrued = (*bond).accrued_per_100(swap.upfront)?;
+        let resolve = |e: ProjectedAssetSwapError<DatedFixedBondError>| match e {
+            Source(e) => DatedAssetSwapError::Bond(e),
+            ProjectedAssetSwapError::Swap(e) => e,
+            ProjectedAssetSwapError::Overnight(_) => DatedAssetSwapError::InvalidTerms,
+        };
+        let remaining_face = claims
+            .remaining_face::<f64, _>(&swap, &bond)
+            .map_err(resolve)?;
+        let scheduled_redemption = claims.redemption(&mut bond).map_err(resolve)?;
+        let flows = claims
+            .mark(&swap, &mut bond, remaining_face, None)
+            .map_err(resolve)?;
+        Ok(Self {
+            swap,
+            face,
+            accrued,
+            scheduled_redemption,
+            remaining_face,
+            bond: flows,
+        })
+    }
+    pub fn upfront_date(&self) -> Date {
+        self.swap.upfront
+    }
+    pub fn final_date(&self) -> Date {
+        self.swap.end
     }
     pub fn accrued_per_100_at_start(&self) -> f64 {
         self.accrued
@@ -277,7 +421,12 @@ impl DatedAssetSwap {
         &self.bond
     }
     pub fn floating_leg(&self) -> &[IborCoupon] {
-        &self.floating
+        match &self.swap.funding {
+            AssetSwapFundingLeg::Ibor(c) => c,
+            AssetSwapFundingLeg::Overnight(_) => {
+                unreachable!("fixed-bond convenience resolved IBOR")
+            }
+        }
     }
     pub fn price<T: Real, F: YieldTermStructure<T> + ?Sized, D: YieldTermStructure<T> + ?Sized>(
         &self,
@@ -287,21 +436,149 @@ impl DatedAssetSwap {
         dates: SwapValuationDates,
         q: AssetSwapQuote<T>,
     ) -> Result<DatedAssetSwapValue<T>, DatedAssetSwapError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let repay = match q.repayment {
+                AssetSwapRepayment::Cash(x) => Amount::of(x),
+                AssetSwapRepayment::LastScheduled => self.scheduled_redemption.lift(),
+                AssetSwapRepayment::RemainingFace => Amount::of(T::from_f64(self.remaining_face)),
+            };
+            self.swap
+                .value(
+                    market,
+                    discount,
+                    discount_clock,
+                    dates,
+                    q,
+                    InvoiceMark {
+                        face: self.face,
+                        accrued: T::from_f64(self.accrued),
+                        scale: T::one(),
+                        repay,
+                    },
+                    self.bond.iter().map(|p| AssetSwapBondCash {
+                        payment_date: p.payment_date,
+                        ex_coupon_date: p.ex_coupon_date,
+                        amount: T::from_f64(p.amount),
+                        coupon_bps: T::from_f64(p.coupon_bps),
+                    }),
+                )
+                .map_err(|e: ProjectedAssetSwapError<Infallible>| match e {
+                    ProjectedAssetSwapError::Swap(e) => e,
+                    ProjectedAssetSwapError::Overnight(_) => DatedAssetSwapError::InvalidTerms,
+                    Source(v) => match v {},
+                })
+        })
+    }
+}
+#[derive(Copy, Clone)]
+struct InvoiceMark<T: Real> {
+    face: f64,
+    accrued: T,
+    scale: T,
+    repay: Amount<T>,
+}
+impl ProjectedAssetSwap {
+    #[allow(clippy::too_many_arguments)]
+    fn value<T: Real, E, F: YieldTermStructure<T> + ?Sized, D: YieldTermStructure<T> + ?Sized>(
+        &self,
+        market: &IndexMarket<'_, F>,
+        discount: &D,
+        discount_clock: &DayCounter,
+        dates: SwapValuationDates,
+        q: AssetSwapQuote<T>,
+        mark: InvoiceMark<T>,
+        cash: impl Iterator<Item = AssetSwapBondCash<T>> + Clone,
+    ) -> Result<DatedAssetSwapValue<T>, ProjectedAssetSwapError<E>> {
+        // Preserve fair price/rate identification even when currency per point
+        // rounds to zero. A binary rescaling does not alter the marked deal.
+        if mark.face > 0. && !(mark.face / 100.).is_normal() {
+            let unit = f64::from_bits(511_u64 << 52); // 2^-512
+            if mark.repay.times(T::from_f64(1. / unit)).finite()
+                && cash.clone().all(|p| {
+                    (p.amount / unit).all_lanes_finite() && (p.coupon_bps / unit).all_lanes_finite()
+                })
+            {
+                let wide = InvoiceMark {
+                    face: mark.face / unit,
+                    repay: mark.repay.times(T::from_f64(1. / unit)),
+                    ..mark
+                };
+                let scaled = cash.clone().map(|p| AssetSwapBondCash {
+                    amount: p.amount / unit,
+                    coupon_bps: p.coupon_bps / unit,
+                    ..p
+                });
+                match self.value_in_units(market, discount, discount_clock, dates, q, wide, scaled)
+                {
+                    Ok(mut v) => {
+                        v.npv = v.npv * unit;
+                        v.bond_leg_npv = v.bond_leg_npv * unit;
+                        v.floating_leg_npv = v.floating_leg_npv * unit;
+                        v.bond_leg_bps = v.bond_leg_bps * unit;
+                        v.floating_leg_bps = v.floating_leg_bps * unit;
+                        v.clean_price_slope = v.clean_price_slope * unit;
+                        v.float_notional = v.float_notional * unit;
+                        if let AssetSwapFair::Value(x) = v.fair_final_cash {
+                            v.fair_final_cash = AssetSwapFair::Value(x * unit);
+                        }
+                        if v.float_notional.val() <= 0. {
+                            return Err(DatedAssetSwapError::InvalidValue.into());
+                        }
+                        return Ok(v);
+                    }
+                    Err(ProjectedAssetSwapError::Swap(DatedAssetSwapError::InvalidValue)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        self.value_in_units(market, discount, discount_clock, dates, q, mark, cash)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn value_in_units<
+        T: Real,
+        E,
+        F: YieldTermStructure<T> + ?Sized,
+        D: YieldTermStructure<T> + ?Sized,
+    >(
+        &self,
+        market: &IndexMarket<'_, F>,
+        discount: &D,
+        discount_clock: &DayCounter,
+        dates: SwapValuationDates,
+        q: AssetSwapQuote<T>,
+        mark: InvoiceMark<T>,
+        cash: impl Iterator<Item = AssetSwapBondCash<T>>,
+    ) -> Result<DatedAssetSwapValue<T>, ProjectedAssetSwapError<E>> {
         use DatedAssetSwapError::{InvalidTerms, InvalidValue};
-        let dirty = q.clean_price + self.accrued;
-        let repay = match q.repayment {
-            AssetSwapRepayment::Cash(x) => x,
-            AssetSwapRepayment::LastScheduled => T::from_f64(self.scheduled_redemption),
-            AssetSwapRepayment::RemainingFace => T::from_f64(self.remaining_face),
-        };
+        let InvoiceMark {
+            face,
+            accrued,
+            scale,
+            repay,
+        } = mark;
+        let of = Amount::of;
+        let dirty_mark = of(q.clean_price).times(scale) + of(accrued);
+        let dirty = dirty_mark.value();
         if !dates.valid(market.as_of, discount.reference_date())
-            || ![q.clean_price, q.gearing, q.spread, repay, dirty]
-                .iter()
-                .all(|v| v.all_lanes_finite())
+            || ![
+                q.clean_price,
+                q.gearing,
+                q.spread,
+                repay.value(),
+                dirty,
+                accrued,
+                scale,
+            ]
+            .iter()
+            .all(|v| v.all_lanes_finite())
             || dirty.val() <= 0.
-            || repay.val() < 0.
+            || !face.is_finite()
+            || face <= 0.
+            || scale.val() <= 0.
+            || (repay.value().val() < 0.
+                && !matches!(q.repayment, AssetSwapRepayment::LastScheduled))
         {
-            return Err(InvalidTerms);
+            return Err(InvalidTerms.into());
         }
         let par = self.basis == AssetSwapBasis::Par;
         let sign = if self.side == AssetSwapSide::PayBond {
@@ -309,13 +586,11 @@ impl DatedAssetSwap {
         } else {
             -1.
         };
-        let notional = if par {
-            T::from_f64(self.face)
-        } else {
-            dirty * (self.face / 100.)
-        };
-        if !notional.all_lanes_finite() || notional.val() <= 0. {
-            return Err(InvalidValue);
+        let per_100 = Amount::of(face).over(100.).lift();
+        let face = of(T::from_f64(face));
+        let notional = if par { face } else { dirty_mark * per_100 };
+        if !notional.finite() || notional.value().val() <= 0. {
+            return Err(InvalidValue.into());
         }
         let mut cache = None;
         let mut df = |d| -> Result<T, DatedAssetSwapError> {
@@ -329,15 +604,12 @@ impl DatedAssetSwap {
             };
             Ok(disc.at(d)?)
         };
-        let mut bond = T::zero();
-        let mut bps = T::zero();
-        for p in self.bond.iter().filter(|p| {
-            dates.entitled(p.payment_date)
-                && p.ex_coupon_date.is_none_or(|ex| ex > dates.settlement)
-        }) {
+        let mut bond = Amount::zero();
+        let mut bps = Amount::zero();
+        for p in cash.filter(|p| entitled(dates, p.payment_date, p.ex_coupon_date)) {
             let d = df(p.payment_date)?;
-            bond += d * p.amount;
-            bps += d * p.coupon_bps;
+            bond = bond + of(p.amount).times(d);
+            bps = bps + of(p.coupon_bps).times(d);
         }
         let end = if dates.entitled(self.end) {
             df(self.end)?
@@ -349,42 +621,53 @@ impl DatedAssetSwap {
         } else {
             T::zero()
         };
-        let bond_leg_npv = (bond + repay * end) * (-sign);
-        let mut ann = T::zero();
-        let mut unit = end;
-        for c in self
-            .floating
-            .iter()
-            .filter(|c| dates.entitled(c.payment_date()))
-        {
-            let a = df(c.payment_date())? * c.accrual_fraction();
-            ann += a;
-            if q.gearing.val() != 0. || q.gearing.has_nonzero_derivative_lanes() {
-                unit += a * q.gearing * c.value(market, 1., T::one(), T::zero())?.fixing;
-            }
-        }
-        unit += ann * q.spread;
-        let floating_leg_npv = (notional * unit + up * (dirty - 100.) * (self.face / 100.)) * sign;
-        let npv = bond_leg_npv + floating_leg_npv;
-        let spread_slope = ann * notional * sign;
-        let clean_price_slope = (if par { up } else { unit }) * (sign * self.face / 100.);
-        let repayment_slope = end * (-sign);
-        let bond_leg_bps = bps * (-sign);
-        let floating_leg_bps = spread_slope * 0.0001;
+        let funding = self
+            .funding
+            .project(market, dates, q.gearing, q.spread, &mut df)?;
+        let unit = of(end) + funding.coupon;
+        let price_factor = if par { of(up) } else { unit };
+        let dirty_slope = per_100 * price_factor;
+        let clean_slope = dirty_slope.times(scale);
+        let upfront = if par && dates.entitled(self.upfront) {
+            (dirty_mark - of(T::from_f64(100.))) * per_100.times(up)
+        } else {
+            Amount::zero()
+        };
+        let gross_bond = bond + repay.times(end);
+        let gross_float = notional * unit + upfront;
+        let net_capital = (notional - repay).times(end) + upfront;
+        let coupon_target = bond - net_capital;
+        let net = notional * funding.coupon - coupon_target;
+        let (npv, bond_leg_npv, floating_leg_npv) = (
+            net.value() * sign,
+            gross_bond.value() * (-sign),
+            gross_float.value() * sign,
+        );
+        let (clean_price_slope, repayment_slope) = (clean_slope.value() * sign, end * (-sign));
+        let bond_leg_bps = bps.value() * (-sign);
+        let floating_leg_bps = (notional * funding.bump).value() * sign;
+        // Solve each affine parameter from its own intercept. Subtracting
+        // NPV/slope from the trial quote can erase the entire fair value.
+        let price_intercept = if par {
+            gross_bond + face * (of(up) - unit)
+        } else {
+            gross_bond
+        };
+        let fair_clean_price = (price_intercept - dirty_slope.times(accrued))
+            .root(clean_slope, |p| p.mul_add(scale.val(), accrued.val()) > 0.);
         if ![
             npv,
             bond_leg_npv,
             floating_leg_npv,
             bond_leg_bps,
             floating_leg_bps,
-            spread_slope,
             clean_price_slope,
             repayment_slope,
         ]
         .iter()
         .all(|v| v.all_lanes_finite())
         {
-            return Err(InvalidValue);
+            return Err(InvalidValue.into());
         }
         Ok(DatedAssetSwapValue {
             npv,
@@ -393,30 +676,19 @@ impl DatedAssetSwap {
             bond_leg_bps,
             floating_leg_bps,
             dirty_price: dirty,
-            float_notional: notional,
+            float_notional: notional.value(),
             clean_price_slope,
             repayment_slope,
-            fair_spread: fair(q.spread, npv, spread_slope, |_| true),
-            fair_clean_price: fair(q.clean_price, npv, clean_price_slope, |p| {
-                p + self.accrued > 0.
-            }),
-            fair_final_cash: fair(repay, npv, repayment_slope, |p| p >= 0.),
+            fair_spread: funding.fair_spread(notional, coupon_target),
+            fair_clean_price,
+            fair_final_cash: (gross_float - bond).root(of(end), |p| p >= 0.),
         })
     }
 }
-fn fair<T: Real>(
-    quote: T,
-    npv: T,
-    slope: T,
-    acceptable: impl FnOnce(f64) -> bool,
-) -> AssetSwapFair<T> {
-    if slope.val() == 0. {
-        return AssetSwapFair::Unidentifiable;
-    }
-    let root = quote - npv / slope;
-    if !root.all_lanes_finite() || !acceptable(root.val()) {
-        AssetSwapFair::Inadmissible
+fn times_face<T: Real>(points: T, face: f64) -> T {
+    if (face / 100.).is_normal() {
+        points * (face / 100.)
     } else {
-        AssetSwapFair::Value(root)
+        (points / 100.) * face
     }
 }

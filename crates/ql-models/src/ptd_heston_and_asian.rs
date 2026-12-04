@@ -41,15 +41,50 @@ pub struct PiecewiseTimeDependentHestonModel<T: Real = f64> {
 /// `dD/ds = -0.5*(z^2 + i*z) - (kappa - i*rho*sigma*z)*D + 0.5*sigma^2*D^2`,
 /// `dC/ds = kappa*theta*D` over duration `tau` starting from `d_prev` at `s = 0`.
 #[inline]
-fn ptd_riccati_step<T: Real>(
+pub(super) fn ptd_riccati_step<T: Real>(
     piece: &PtdHestonPiece<T>,
     tau: T,
     z: Complex<T>,
     d_prev: Complex<T>,
 ) -> (Complex<T>, Complex<T>) {
     let i = Complex::i();
+    if z.re.val() == 0.0
+        && (z.im.val() == 0.0 || z.im.val() == -1.0)
+        && !z.re.has_nonzero_derivative_lanes()
+        && !z.im.has_nonzero_derivative_lanes()
+    {
+        let speed = piece.kappa + piece.rho * piece.sigma_v * z.im;
+        let x = speed * tau;
+        let l = tau * decay_integral_ratio(x);
+        let u = d_prev * (l * piece.sigma_v * piece.sigma_v * 0.5);
+        let one = Complex::one() - u;
+        let ratio = if u.re.val().hypot(u.im.val()) < 0.05 {
+            (1..=14)
+                .rev()
+                .fold(Complex::from_f64(1. / 15., 0.), |a, j| {
+                    a * u + T::from_f64(1. / j as f64)
+                })
+        } else {
+            -one.ln() / u
+        };
+        return (
+            d_prev * (-x).exp() / one,
+            d_prev * (l * piece.kappa * piece.theta) * ratio,
+        );
+    }
     let psi_z = z * z + i * z;
     let xi = Complex::from_real(piece.kappa) - i * piece.rho * piece.sigma_v * z;
+    ptd_riccati_forcing_step(piece, tau, psi_z, xi, d_prev)
+}
+
+/// One affine step with constant forcing −psi_z/2 and linear decay xi.
+pub(crate) fn ptd_riccati_forcing_step<T: Real>(
+    piece: &PtdHestonPiece<T>,
+    tau: T,
+    psi_z: Complex<T>,
+    xi: Complex<T>,
+    d_prev: Complex<T>,
+) -> (Complex<T>, Complex<T>) {
     let sig2 = piece.sigma_v * piece.sigma_v;
 
     // Joint small-|xi*tau| and small-sigma Taylor integration of the Riccati ODE,
@@ -84,31 +119,88 @@ fn ptd_riccati_step<T: Real>(
 
     let d2 = xi * xi + Complex::from_real(sig2) * psi_z;
     let d_tau_2 = d2 * (tau * tau);
-    // Compute Ch = (1 + e^{-d*tau})/2 and S = (1 - e^{-d*tau})/(2*d) with Re(d) >= 0.
-    let (d, ed, ch, s_kernel) = if d_tau_2.re.val().hypot(d_tau_2.im.val()) < 1e-10 {
-        let d = d2.sqrt();
-        let dt = d * tau;
-        let one = Complex::one();
-        // S = (tau / 2) * (1 - dt/2 + dt^2/6 - dt^3/24 + dt^4/120)
-        let s = (one
-            - dt * (Complex::from_f64(0.5, 0.0)
-                - dt * (Complex::from_f64(1.0 / 6.0, 0.0)
-                    - dt * (Complex::from_f64(1.0 / 24.0, 0.0) - dt * T::from_f64(1.0 / 120.0)))))
-            * (tau * 0.5);
-        let ed = (-dt).exp();
-        let ch = (one + ed) * T::from_f64(0.5);
-        (d, ed, ch, s)
-    } else {
-        let mut d = d2.sqrt();
-        if d.re.val() < 0.0 {
-            d = -d;
+    if d_tau_2.re.val().hypot(d_tau_2.im.val()) < 1e-3 {
+        const INV_EVEN_FACT: [f64; 8] = [
+            1.0,
+            1.0 / 2.0,
+            1.0 / 24.0,
+            1.0 / 720.0,
+            1.0 / 40_320.0,
+            1.0 / 3_628_800.0,
+            1.0 / 479_001_600.0,
+            1.0 / 87_178_291_200.0,
+        ];
+        const INV_ODD_FACT: [f64; 8] = [
+            1.0,
+            1.0 / 6.0,
+            1.0 / 120.0,
+            1.0 / 5_040.0,
+            1.0 / 362_880.0,
+            1.0 / 39_916_800.0,
+            1.0 / 6_227_020_800.0,
+            1.0 / 1_307_674_368_000.0,
+        ];
+        let q = d_tau_2 * T::from_f64(0.25);
+        let mut c0 = Complex::from_f64(INV_EVEN_FACT[7], 0.0);
+        let mut s0 = Complex::from_f64(INV_ODD_FACT[7], 0.0);
+        for m in (0..7).rev() {
+            c0 = c0 * q + T::from_f64(INV_EVEN_FACT[m]);
+            s0 = s0 * q + T::from_f64(INV_ODD_FACT[m]);
         }
-        let ed = (-d * tau).exp();
-        let one = Complex::one();
-        let ch = (one + ed) * T::from_f64(0.5);
-        let s = (one - ed) / (d * T::from_f64(2.0));
-        (d, ed, ch, s)
-    };
+        let half_tau = tau * 0.5;
+        let x = xi * half_tau;
+        let s_tilde = s0 * half_tau;
+        let psi_tilde = c0 + (xi - d_prev * sig2) * s_tilde;
+        let d_num_tilde = d_prev * (c0 - xi * s_tilde) - psi_z * s_tilde;
+        let d_new = d_num_tilde / psi_tilde;
+
+        let q0 = x * x;
+        let c_inc = if q0.re.val().hypot(q0.im.val()) < 0.02 {
+            let delta_q = psi_z * (half_tau * half_tau);
+            let mut dc = Complex::zero();
+            let mut ds = Complex::zero();
+            let mut q_pows = [Complex::one(); 7];
+            let mut q0_pows = [Complex::one(); 7];
+            for k in 1..7 {
+                q_pows[k] = q_pows[k - 1] * q;
+                q0_pows[k] = q0_pows[k - 1] * q0;
+            }
+            for m in 1..=7 {
+                let mut pm = Complex::zero();
+                for k in 0..m {
+                    pm = pm + q_pows[k] * q0_pows[m - 1 - k];
+                }
+                dc = dc + pm * T::from_f64(INV_EVEN_FACT[m]);
+                ds = ds + pm * T::from_f64(INV_ODD_FACT[m]);
+            }
+            let u = (-x).exp() * (delta_q * (dc + x * ds) - d_prev * s_tilde);
+            let sig2_u = u * sig2;
+            if sig2_u.re.val().hypot(sig2_u.im.val()) < 0.01 {
+                let mut log1p_over_y = Complex::one();
+                let mut power = Complex::one();
+                for m in 1..=12 {
+                    power = power * (-sig2_u);
+                    log1p_over_y = log1p_over_y + power / T::from_f64((m + 1) as f64);
+                }
+                u * log1p_over_y * (piece.kappa * piece.theta * T::from_f64(-2.0))
+            } else {
+                (xi * tau - psi_tilde.ln() * T::from_f64(2.0)) * (piece.kappa * piece.theta / sig2)
+            }
+        } else {
+            (xi * tau - psi_tilde.ln() * T::from_f64(2.0)) * (piece.kappa * piece.theta / sig2)
+        };
+        return (d_new, c_inc);
+    }
+
+    // Compute Ch = (1 + e^{-d*tau})/2 and S = (1 - e^{-d*tau})/(2*d) with Re(d) >= 0.
+    let mut d = d2.sqrt();
+    if d.re.val() < 0.0 {
+        d = -d;
+    }
+    let ed = (-d * tau).exp();
+    let one = Complex::one();
+    let ch = (one + ed) * T::from_f64(0.5);
+    let s_kernel = (one - ed) / (d * T::from_f64(2.0));
 
     let dot = xi.re.val() * d.re.val() + xi.im.val() * d.im.val();
     // Exact (xi - d) / sigma^2 without catastrophic cancellation as sigma -> 0.
@@ -151,6 +243,22 @@ impl<T: Real> PiecewiseTimeDependentHestonModel<T> {
         time_grid: Vec<f64>,
         pieces: Vec<PtdHestonPiece<T>>,
     ) -> Result<Self, &'static str> {
+        let model = Self {
+            v0,
+            time_grid,
+            pieces,
+        };
+        model.validate()?;
+        Ok(model)
+    }
+
+    /// Check the CIR domain and the strict parameter grid of this model.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let Self {
+            v0,
+            time_grid,
+            pieces,
+        } = self;
         if !v0.all_lanes_finite() || v0.val() < 0.0 {
             return Err("PTD Heston requires finite nonnegative v0");
         }
@@ -165,7 +273,7 @@ impl<T: Real> PiecewiseTimeDependentHestonModel<T> {
         if time_grid.windows(2).any(|w| w[1] <= w[0]) {
             return Err("PTD Heston time_grid must be strictly increasing");
         }
-        for p in &pieces {
+        for p in pieces {
             if [p.theta, p.kappa, p.sigma_v, p.rho]
                 .iter()
                 .any(|x| !x.all_lanes_finite())
@@ -177,11 +285,7 @@ impl<T: Real> PiecewiseTimeDependentHestonModel<T> {
                 return Err("invalid PTD Heston piece parameters");
             }
         }
-        Ok(Self {
-            v0,
-            time_grid,
-            pieces,
-        })
+        Ok(())
     }
 
     pub fn new(v0: T, time_grid: Vec<f64>, pieces: Vec<PtdHestonPiece<T>>) -> Self {
@@ -805,50 +909,72 @@ pub fn price_heston_continuous_geom_asian_seasoned<T: Real>(
 // Kim, Kim, Kim & Wee (2016) Discrete Geometric Average-Price Heston Asian
 // -----------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-fn kim_wee_discr_phi<T: Real>(
+// Log moment of the stochastic part of the geometric average. Each
+// Brownian increment enters every observation still outstanding at its start.
+pub(super) fn discrete_asian_log_mgf<T: Real>(
     p: &HestonParams<T>,
-    log_s0: T,
-    s: Complex<T>,
-    w: Complex<T>,
-    expiry: f64,
-    k_star: usize,
-    total_n: usize,
-    future_times: &[f64],
-    future_log_drifts: &[T],
-    expiry_log_drift: T,
+    z: Complex<T>,
+    n: usize,
+    times: &[f64],
 ) -> Complex<T> {
-    let n_f = total_n as f64;
-    let m = future_times.len();
-    debug_assert_eq!(k_star + m, total_n);
+    discrete_joint_log_mgf(
+        p,
+        times,
+        times.last().copied().unwrap_or(0.0),
+        |remaining| z * T::from_f64(remaining as f64 / n as f64),
+    )
+}
 
-    // Telescope (s / N) * sum_{j=1}^m X_{t_j} + w * X_T = sum_{j=0}^m p_j * (X_{tau_{j+1}} - X_{tau_j}),
-    // where p_j = s * ((m - j) / N) + w and tau_0 = 0 <= tau_1 <= ... <= tau_m <= tau_{m+1} = expiry.
+// Backward transform on all fixing intervals and the optional terminal
+// interval. The exponent is selected for each increment, not each marginal.
+pub(super) fn discrete_joint_log_mgf<T: Real>(
+    p: &HestonParams<T>,
+    times: &[f64],
+    expiry: f64,
+    exponent: impl Fn(usize) -> Complex<T>,
+) -> Complex<T> {
     let piece = PtdHestonPiece::from_heston(p);
-    let neg_i = -Complex::i();
-    let mut d = Complex::zero();
-    let mut c = Complex::zero();
-
-    for j in (0..=m).rev() {
-        let tau_lo = if j == 0 { 0.0 } else { future_times[j - 1] };
-        let tau_hi = if j == m { expiry } else { future_times[j] };
-        let d_tau = tau_hi - tau_lo;
-        if d_tau > 0.0 {
-            let p_j = s * T::from_f64((m - j) as f64 / n_f) + w;
-            let (d_next, c_inc) = ptd_riccati_step(&piece, T::from_f64(d_tau), neg_i * p_j, d);
-            d = d_next;
-            c = c + c_inc;
+    let (mut c, mut d) = (Complex::zero(), Complex::zero());
+    for h in (0..=times.len()).rev() {
+        let end = if h == times.len() { expiry } else { times[h] };
+        let dt = end - if h == 0 { 0. } else { times[h - 1] };
+        if dt > 0. {
+            let z = exponent(times.len() - h);
+            let (dn, cn) = ptd_riccati_step(&piece, T::from_f64(dt), -Complex::i() * z, d);
+            d = dn;
+            c = c + cn;
         }
     }
+    c + d * p.v0
+}
 
-    let sum_drift: T = future_log_drifts
-        .iter()
-        .copied()
-        .fold(T::zero(), |acc, x| acc + x);
-    let p_0 = s * T::from_f64(m as f64 / n_f) + w;
-    let det_term = p_0 * log_s0 + s * (sum_drift / T::from_f64(n_f)) + w * expiry_log_drift;
-
-    (det_term + c + d * p.v0).exp()
+// Integrated deterministic variance and its convexity adjustment to the
+// geometric-average forward (also the control variate for stochastic variance).
+pub(super) fn discrete_asian_black<T: Real>(
+    p: &HestonParams<T>,
+    n: usize,
+    times: &[f64],
+) -> (T, T) {
+    let (mut variance, mut log_mean) = (T::zero(), T::zero());
+    let mut v = p.v0;
+    let mut previous = 0.;
+    for (h, &time) in times.iter().enumerate() {
+        let dt = time - previous;
+        let x = p.kappa * dt;
+        let phi = decay_integral_ratio(x);
+        let complement = if x.val().abs() < 1e-4 {
+            x * (T::from_f64(0.5) - x * (T::from_f64(1. / 6.) - x / 24.))
+        } else {
+            T::one() - phi
+        };
+        let j = (v * phi + p.theta * complement) * dt;
+        let w = (times.len() - h) as f64 / n as f64;
+        variance += j * (w * w);
+        log_mean -= j * (0.5 * w * (1. - w));
+        v = v * (-x).exp() + p.theta * (-(-x).exp_m1());
+        previous = time;
+    }
+    (variance, log_mean)
 }
 
 /// Kim, Kim, Kim & Wee (2016) analytical discrete geometric average-price Heston
@@ -874,30 +1000,12 @@ pub fn price_heston_discrete_geom_asian<T: Real>(
         .collect();
     sorted_future.sort_by(|a, b| a.total_cmp(b));
 
-    let total_n = past_fixings + sorted_future.len();
-    assert!(total_n > 0, "discrete Asian requires at least one fixing");
-    assert!(
-        running_product.val() > 0.0,
-        "positive running_product required for geometric Asian"
-    );
-
     let df_r = (-rate * T::from_f64(expiry)).exp();
-    if sorted_future.is_empty() || expiry <= 0.0 {
-        let g = (running_product.ln() / T::from_f64(total_n as f64)).exp();
-        let payoff = if is_call {
-            (g - strike).max_val(T::zero())
-        } else {
-            (strike - g).max_val(T::zero())
-        };
-        return df_r * payoff;
-    }
-
     let carry = rate - div;
     let future_drifts: Vec<T> = sorted_future
         .iter()
         .map(|&tk| carry * T::from_f64(tk))
         .collect();
-    let expiry_drift = carry * T::from_f64(expiry);
 
     price_heston_discrete_geom_asian_impl(
         params,
@@ -906,7 +1014,6 @@ pub fn price_heston_discrete_geom_asian<T: Real>(
         expiry,
         &sorted_future,
         &future_drifts,
-        expiry_drift,
         df_r,
         past_fixings,
         running_product,
@@ -936,29 +1043,11 @@ pub fn price_heston_discrete_geom_asian_with_curves<T: Real>(
         .collect();
     sorted_future.sort_by(|a, b| a.total_cmp(b));
 
-    let total_n = past_fixings + sorted_future.len();
-    assert!(total_n > 0, "discrete Asian requires at least one fixing");
-    assert!(
-        running_product.val() > 0.0,
-        "positive running_product required for geometric Asian"
-    );
-
     let df_r = r_curve.discount_factor(expiry);
-    if sorted_future.is_empty() || expiry <= 0.0 {
-        let g = (running_product.ln() / T::from_f64(total_n as f64)).exp();
-        let payoff = if is_call {
-            (g - strike).max_val(T::zero())
-        } else {
-            (strike - g).max_val(T::zero())
-        };
-        return df_r * payoff;
-    }
-
     let future_drifts: Vec<T> = sorted_future
         .iter()
         .map(|&tk| -(r_curve.discount_factor(tk) / q_curve.discount_factor(tk)).ln())
         .collect();
-    let expiry_drift = -(df_r / q_curve.discount_factor(expiry)).ln();
 
     price_heston_discrete_geom_asian_impl(
         params,
@@ -967,7 +1056,6 @@ pub fn price_heston_discrete_geom_asian_with_curves<T: Real>(
         expiry,
         &sorted_future,
         &future_drifts,
-        expiry_drift,
         df_r,
         past_fixings,
         running_product,
@@ -984,80 +1072,199 @@ fn price_heston_discrete_geom_asian_impl<T: Real>(
     expiry: f64,
     sorted_future: &[f64],
     future_drifts: &[T],
-    expiry_drift: T,
     df_r: T,
     past_fixings: usize,
     running_product: T,
     xi_right_limit: f64,
     is_call: bool,
 ) -> T {
-    let total_n = past_fixings + sorted_future.len();
-    let prefactor = if past_fixings > 0 {
-        (running_product.ln() / T::from_f64(total_n as f64)).exp()
-    } else {
+    let n = past_fixings + sorted_future.len();
+    assert!(n > 0, "discrete Asian requires at least one fixing");
+    assert!(
+        running_product.val() > 0.0,
+        "positive running_product required for geometric Asian"
+    );
+    let denom = T::from_f64(n as f64);
+    let anchor = if sorted_future.is_empty() {
         T::one()
-    };
-    let adj_strike = strike / prefactor;
-    let log_k = adj_strike.ln();
-    let log_s0 = spot.ln();
-
-    let phi_1 = kim_wee_discr_phi(
-        params,
-        log_s0,
-        Complex::one(),
-        Complex::zero(),
-        expiry,
-        past_fixings,
-        total_n,
-        sorted_future,
-        future_drifts,
-        expiry_drift,
-    )
-    .re;
-    let term1 = (phi_1 - adj_strike) * 0.5;
-
-    let rule = gauss_legendre(128);
-    let i_unit = Complex::i();
-    let mut integral = T::zero();
-    for (&node, &weight) in rule.nodes().iter().zip(rule.weights().iter()) {
-        let xi_val = (0.5 + 1e-8 + 0.5 * node) * xi_right_limit;
-        let xi = T::from_f64(xi_val);
-        let i_xi = Complex::new(T::zero(), xi);
-        let inner1 = kim_wee_discr_phi(
-            params,
-            log_s0,
-            Complex::new(T::one(), xi),
-            Complex::zero(),
-            expiry,
-            past_fixings,
-            total_n,
-            sorted_future,
-            future_drifts,
-            expiry_drift,
-        );
-        let inner2 = kim_wee_discr_phi(
-            params,
-            log_s0,
-            i_xi,
-            Complex::zero(),
-            expiry,
-            past_fixings,
-            total_n,
-            sorted_future,
-            future_drifts,
-            expiry_drift,
-        ) * (-adj_strike);
-        let phase = (-i_xi * log_k).exp();
-        let val = ((inner1 + inner2) * phase / (i_unit * xi)).re;
-        integral += val * T::from_f64(0.5 * xi_right_limit * weight);
-    }
-    let term2 = integral / T::from_f64(std::f64::consts::PI);
-
-    if is_call {
-        df_r * prefactor * (term1 + term2)
     } else {
-        df_r * prefactor * (-term1 + term2)
+        spot
+    };
+    let past = if past_fixings == 0 {
+        T::zero()
+    } else {
+        running_product.ln() - anchor.ln() * (past_fixings as f64)
+    };
+    let rel = future_drifts
+        .iter()
+        .copied()
+        .fold(past / denom, |a, b| a + b / denom);
+    let absolute = |offset: T| {
+        if offset.val().abs() < 0.5 {
+            anchor * offset.exp()
+        } else {
+            (anchor.ln() + offset).exp()
+        }
+    };
+    let diff = |offset: T, g: T| {
+        if offset.val().abs() < 0.5 && (anchor.val() - strike.val()).abs() < 0.5 * strike.val() {
+            (anchor - strike) + anchor * offset.exp_m1()
+        } else {
+            g - strike
+        }
+    };
+    if sorted_future.is_empty() || expiry <= 0. || sorted_future.last() == Some(&0.) {
+        let d = diff(rel, absolute(rel));
+        return df_r * (if is_call { d } else { -d }).max_val(T::zero());
     }
+    if strike.val() <= 0. {
+        if !is_call {
+            return T::zero();
+        }
+        let log_mgf = if params.sigma_v.val() == 0. {
+            let (_, lm) = discrete_asian_black(params, n, sorted_future);
+            if params.sigma_v.has_nonzero_derivative_lanes() {
+                let mean = discrete_asian_log_mgf(params, Complex::one(), n, sorted_future).re;
+                (mean - T::from_f64(mean.val())) + T::from_f64(lm.val())
+            } else {
+                lm
+            }
+        } else {
+            discrete_asian_log_mgf(params, Complex::one(), n, sorted_future).re
+        };
+        return df_r * (absolute(rel + log_mgf) - strike);
+    }
+    if params.sigma_v.val() == 0. {
+        let (var, lm) = discrete_asian_black(params, n, sorted_future);
+        let g = absolute(rel + lm);
+        let d = diff(rel + lm, g);
+        if var.val() <= 0. {
+            return df_r * (if is_call { d } else { -d }).max_val(T::zero());
+        }
+        let sd = var.sqrt();
+        let base = ql_vol::black76_with_difference(g, strike, d, sd, T::one(), is_call);
+        if !params.sigma_v.has_nonzero_derivative_lanes() {
+            return df_r * base;
+        }
+        let m = if (d.val() / strike.val()).abs() < 0.5 {
+            (d / strike).ln_1p()
+        } else {
+            g.ln() - strike.ln()
+        };
+        return df_r
+            * (base + zero_volvol_correction(params, n, sorted_future, lm, sd, g, m, is_call));
+    }
+    // The historical cutoff cannot resolve a narrow law whose Fourier
+    // bandwidth is much larger than 100. Use the full mapped inversion.
+    let (var, _) = discrete_asian_black(params, n, sorted_future);
+    if var.val() > 0. && var.val().sqrt() * xi_right_limit < 4.0 && strike.val() > 0. {
+        let lm = discrete_asian_log_mgf(params, Complex::one(), n, sorted_future).re;
+        let g = absolute(rel + lm);
+        let d = diff(rel + lm, g);
+        let log_fk = if (d.val() / strike.val()).abs() < 0.5 {
+            (d / strike).ln_1p()
+        } else {
+            g.ln() - strike.ln()
+        };
+        if let Ok((value, _, _)) = crate::geometric_heston_asian::stochastic_pv(
+            params,
+            n,
+            sorted_future,
+            lm,
+            var,
+            g,
+            strike,
+            d,
+            log_fk,
+            df_r,
+            is_call,
+            crate::ForwardStartIntegration::default(),
+        ) {
+            return value;
+        }
+    }
+    let static_log = anchor.ln() + rel;
+    let log_k = strike.ln();
+    let delta = static_log - log_k;
+    let phi =
+        |z: Complex<T>| (z * delta + discrete_asian_log_mgf(params, z, n, sorted_future)).exp();
+    let first = (phi(Complex::one()).re - T::one()) * 0.5;
+    let mut integral = T::zero();
+    let rule = gauss_legendre(128);
+    for (&node, &weight) in rule.nodes().iter().zip(rule.weights()) {
+        let y = T::from_f64((0.5 + 1e-8 + 0.5 * node) * xi_right_limit);
+        let z = Complex::new(T::zero(), y);
+        integral +=
+            (phi(z + T::one()) - phi(z)).im / y * T::from_f64(0.5 * xi_right_limit * weight);
+    }
+    df_r * strike
+        * (if is_call { first } else { -first } + integral / T::from_f64(std::f64::consts::PI))
+}
+
+// At σ=0 the log-moment perturbation is cubic in z to first order and
+// quartic to second order (Riccati's ρσzD and σ²D² terms). Thus the ratio
+// to the Gaussian MGF minus one is a polynomial of degree ≤6 in the jets.
+// Multiplication by z^j translates to ∂^j/∂log(F)^j of the Black price.
+#[allow(clippy::too_many_arguments)]
+fn zero_volvol_correction<T: Real>(
+    p: &HestonParams<T>,
+    n: usize,
+    times: &[f64],
+    lm: T,
+    sd: T,
+    f: T,
+    log_fk: T,
+    call: bool,
+) -> T {
+    let h = sd.val();
+    let mut dd = [T::zero(); 7];
+    for (i, y) in dd.iter_mut().enumerate() {
+        let z = (i as f64 - 3.) / h;
+        let model = discrete_asian_log_mgf(p, Complex::from_f64(z, 0.), n, times).re;
+        let gap = model - (lm * z + sd * sd * (0.5 * z * (z - 1.)));
+        // Exactly zero as a value, but not in an active σ lane.
+        let dx = gap - gap.val();
+        *y = dx + dx * dx * 0.5;
+    }
+    for k in 1..=6 {
+        for i in (k..=6).rev() {
+            dd[i] = (dd[i] - dd[i - 1]) / (k as f64);
+        }
+    }
+    let mut coeff = [T::zero(); 7];
+    coeff[0] = dd[6];
+    for i in (0..6).rev() {
+        let xi = i as f64 - 3.;
+        for j in (1..=6 - i).rev() {
+            coeff[j] = coeff[j - 1] - coeff[j] * xi;
+        }
+        coeff[0] = dd[i] - coeff[0] * xi;
+    }
+    let d1 = log_fk / sd + sd * 0.5;
+    let mut cdf = [T::zero(); 6];
+    cdf[0] = if call {
+        d1.norm_cdf()
+    } else {
+        -(-d1).norm_cdf()
+    };
+    cdf[1] = d1.norm_pdf();
+    cdf[2] = -d1 * cdf[1];
+    for j in 3..6 {
+        cdf[j] = -d1 * cdf[j - 1] - cdf[j - 2] * ((j - 2) as f64);
+    }
+    let ratio = T::from_f64(h) / sd;
+    let mut result = T::zero();
+    for (order, &coefficient) in coeff.iter().enumerate().skip(1) {
+        let (mut choose, mut r) = (1.0, T::one());
+        let mut jet = T::zero();
+        for (j, &phi) in cdf[..order].iter().enumerate() {
+            jet += phi * r * (choose * h.powi((order - j) as i32));
+            choose *= ((order - j - 1) as f64) / ((j + 1) as f64);
+            r *= ratio;
+        }
+        result += coefficient * jet;
+    }
+    result * f
 }
 
 // -----------------------------------------------------------------------------

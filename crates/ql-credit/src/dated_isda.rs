@@ -1,11 +1,13 @@
-//! Single-name face-value CDS with dated ACT/360 coupons and ACT/365F curves.
+//! Single-name face-value CDS with dated ACT/360 or ACT/365F coupons and ACT/365F curves.
 //! The ISDA integration uses piecewise forwards, accrued premium at default,
 //! immediate default settlement and the original half-day accrual bias.
+mod affine;
+pub use affine::*;
 mod bootstrap;
 pub use bootstrap::*;
 
 use crate::{CreditError, ProtectionSide, SurvivalProbabilityCurve, interval_terms_from_values};
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff as Coeff, sum_products};
 use ql_curves::{DiscountCurve, FlatForwardCurve, YieldTermStructure};
 use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Schedule};
 
@@ -29,6 +31,7 @@ pub struct DatedCds {
     cash: Date,
     periods: Vec<Coupon>,
     rebate_fraction: f64,
+    basis: f64,
 }
 
 impl DatedCds {
@@ -48,6 +51,37 @@ impl DatedCds {
         includes_last_day: bool,
         rebates_accrual: bool,
     ) -> Result<Self, CreditError> {
+        Self::try_new_with_day_count(
+            schedule,
+            calendar,
+            payment_convention,
+            trade_date,
+            protection_start,
+            cash_settlement,
+            includes_last_day,
+            rebates_accrual,
+            DayCounter::Act360,
+        )
+    }
+    /// Resolve coupon and accrued-premium cash on ACT/360 or ACT/365F.
+    /// The credit and funding clocks for the pricing engines remain ACT/365F.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_with_day_count(
+        schedule: &Schedule,
+        calendar: &BitsetCalendar,
+        payment_convention: BusinessDayConvention,
+        trade_date: Date,
+        protection_start: Date,
+        cash_settlement: Date,
+        includes_last_day: bool,
+        rebates_accrual: bool,
+        coupon_clock: DayCounter,
+    ) -> Result<Self, CreditError> {
+        let basis = match coupon_clock {
+            DayCounter::Act360 => 360.,
+            DayCounter::Act365Fixed => 365.,
+            _ => return Err(CreditError::InvalidInput),
+        };
         let dates = schedule.dates();
         if dates.len() < 2
             || dates.windows(2).any(|w| w[0] >= w[1])
@@ -71,7 +105,7 @@ impl DatedCds {
                 start: w[0],
                 end: w[1],
                 pay,
-                fraction: (days(w[0], w[1]) + f64::from(last)) / 360.,
+                fraction: (days(w[0], w[1]) + f64::from(last)) / basis,
             });
         }
         let mut rebate_fraction = 0.;
@@ -91,7 +125,7 @@ impl DatedCds {
                 } else if ref_date > p.start {
                     rebate_fraction = (days(p.start, ref_date.min(p.end))
                         + f64::from(last && includes_last_day))
-                        / 360.;
+                        / basis;
                 }
             }
         }
@@ -101,6 +135,7 @@ impl DatedCds {
             cash: cash_settlement,
             periods,
             rebate_fraction,
+            basis,
         })
     }
     pub fn trade_date(&self) -> Date {
@@ -120,6 +155,17 @@ impl DatedCds {
     }
     pub fn first_payment_date(&self) -> Date {
         self.periods[0].pay
+    }
+    pub(crate) fn option_coupons(&self) -> impl Iterator<Item = (Date, Date, Date, f64)> + '_ {
+        self.periods
+            .iter()
+            .map(|p| (p.start, p.end, p.pay, p.fraction))
+    }
+    pub(crate) fn option_rebate_fraction(&self) -> f64 {
+        self.rebate_fraction
+    }
+    pub(crate) fn coupon_basis(&self) -> f64 {
+        self.basis
     }
 }
 
@@ -302,16 +348,6 @@ pub(super) fn price_dated_isda_cds_flags<T: Real>(
     {
         return Err(CreditError::InvalidInput);
     }
-    let eval = credit.reference_date;
-    let step = Date::from_days(
-        eval.days()
-            .checked_add(1)
-            .ok_or(CreditError::InvalidInput)?,
-    )
-    .max(cds.start);
-    let t = |d| days(eval, d) / 365.;
-    let prior = |d| (days(eval, d) - 1.) / 365.;
-    let outstanding = |d, s, include| d > s || (include && d == s);
     let df = |x| {
         let p = discount.discount_factor(x);
         if !p.all_lanes_finite() || p.val() <= 0. {
@@ -350,72 +386,180 @@ pub(super) fn price_dated_isda_cds_flags<T: Real>(
             Err(CreditError::InvalidInput)
         }
     };
-    let loss = integrate(prior(step), t(cds.maturity()), 0.)?.0 * (T::one() - recovery);
-    let mut premium = T::zero();
-    let mut aod = T::zero();
-    for p in &cds.periods {
-        if outstanding(p.pay, step, include_step_premium) {
-            premium += df(t(p.pay))? * credit.survival_probability(prior(p.pay)) * p.fraction;
+    cds.isda_legs::<T, CreditError>(
+        credit.reference_date,
+        include_step_premium,
+        include_today_cash,
+        |pay, life, frac| Ok(df(pay)? * credit.survival_probability(life) * frac),
+        |a, b, o| {
+            let (m, t) = integrate(a, b, o.unwrap_or(0.))?;
+            Ok(if o.is_some() { t } else { m })
+        },
+        df,
+    )?
+    .settle(
+        side,
+        notional,
+        spread,
+        upfront,
+        recovery,
+        cds.rebate_fraction,
+        Coeff::from_f64(1.),
+    )
+}
+
+impl DatedCds {
+    // Relative times on the ISDA credit/funding clock. In particular payment
+    // survival ends on its prior day; the integration of accrued premium uses
+    // the half-day offset, not the physical continuous-accrual convention.
+    fn isda_legs<T: Real, E: From<CreditError>>(
+        &self,
+        eval: Date,
+        include_step_premium: bool,
+        include_today_cash: bool,
+        mut scheduled: impl FnMut(f64, f64, f64) -> Result<T, E>,
+        mut integrate: impl FnMut(f64, f64, Option<f64>) -> Result<T, E>,
+        mut cash: impl FnMut(f64) -> Result<T, E>,
+    ) -> Result<CdsLegs<T>, E> {
+        let step = Date::from_days(
+            eval.days()
+                .checked_add(1)
+                .ok_or(CreditError::InvalidInput)?,
+        )
+        .max(self.start);
+        let t = |d| days(eval, d) / 365.;
+        let prior = |d| (days(eval, d) - 1.) / 365.;
+        let outstanding = |d, s, include| d > s || (include && d == s);
+        let mass = integrate(prior(step), t(self.maturity()), None)?;
+        let mut premium = T::zero();
+        let mut aod = T::zero();
+        for p in &self.periods {
+            if outstanding(p.pay, step, include_step_premium) {
+                premium += scheduled(t(p.pay), prior(p.pay), p.fraction)?;
+            }
+            if p.end > step {
+                aod += integrate(
+                    prior(p.start.max(step)),
+                    prior(p.pay),
+                    Some(prior(p.start) - 0.5 / 365.),
+                )? * (365. / self.basis);
+            }
         }
-        if p.end > step {
-            aod += integrate(
-                prior(p.start.max(step)),
-                prior(p.pay),
-                prior(p.start) - 0.5 / 365.,
-            )?
-            .1 * (365. / 360.);
+        let cash_df = if outstanding(self.cash, eval, include_today_cash) {
+            Some(cash(t(self.cash))?)
+        } else {
+            None
+        };
+        Ok(CdsLegs {
+            mass,
+            premium,
+            aod,
+            cash_df,
+        })
+    }
+}
+
+/// Unsigned cash measures in one common normalization before contractual amounts. Price the original
+/// signed cash together; netting rounded currency reports can lose the entire mark.
+struct CdsLegs<T> {
+    mass: T,
+    premium: T,
+    aod: T,
+    cash_df: Option<T>,
+}
+fn normalizer<T: Real>(d: T) -> Coeff {
+    Coeff::from_f64(1.).scale_exp2(-Coeff::from_f64(d.val()).exp2)
+}
+impl<T: Real> CdsLegs<T> {
+    #[allow(clippy::too_many_arguments)]
+    fn settle(
+        self,
+        side: ProtectionSide,
+        notional: f64,
+        spread: T,
+        upfront: T,
+        recovery: T,
+        rebate_fraction: f64,
+        to_unit: Coeff,
+    ) -> Result<DatedCdsValue<T>, CreditError> {
+        let Self {
+            mass,
+            premium,
+            aod,
+            cash_df,
+        } = self;
+        let u = Coeff::from_f64(if side == ProtectionSide::Buyer {
+            notional
+        } else {
+            -notional
+        }) * to_unit;
+        let w = Coeff::from_f64(1.);
+        let one = T::one();
+        let df = cash_df.unwrap_or_else(T::zero);
+        let rebate_rate = T::from_f64(rebate_fraction);
+        let loss = |k| sum_products(&[(k, [mass, one]), (-k, [mass, recovery])]);
+        let risk = [
+            (w, [mass, one, one]),
+            (-w, [mass, recovery, one]),
+            (-w, [premium, spread, one]),
+            (-w, [aod, spread, one]),
+            (w, [df, spread, rebate_rate]),
+        ];
+        let mut flows = [(Coeff::ZERO, [one; 3]); 6];
+        flows[..5].copy_from_slice(&risk);
+        flows[5] = (-w, [df, upfront, one]);
+        let npv = sum_products(&flows.map(|(k, f)| (k * u, f)));
+        let protection = loss(u);
+        let scheduled_premium = sum_products(&[(-u, [premium, spread])]);
+        let accrual_on_default = sum_products(&[(-u, [aod, spread])]);
+        let rebate = sum_products(&[(u, [df, spread, rebate_rate])]);
+        let fee = sum_products(&[(-u, [df, upfront])]);
+        let annuity = sum_products(&[(to_unit, [premium]), (to_unit, [aod])]);
+        let terms = [
+            (w, [premium, one]),
+            (w, [aod, one]),
+            (-w, [df, rebate_rate]),
+        ];
+        let scaled_clean = sum_products(&terms);
+        let clean = sum_products(&terms.map(|(k, f)| (k * to_unit, f)));
+        let fair_spread = (scaled_clean.val() > 0.).then(|| {
+            let m = normalizer(scaled_clean);
+            loss(m) / sum_products(&[(m, [scaled_clean])])
+        });
+        let fair_upfront = cash_df.map(|d| {
+            let m = normalizer(d);
+            sum_products(&risk.map(|(k, f)| (k * m, f))) / sum_products(&[(m, [d])])
+        });
+        if [
+            protection,
+            scheduled_premium,
+            accrual_on_default,
+            rebate,
+            fee,
+            npv,
+            annuity,
+            clean,
+        ]
+        .iter()
+        .any(|v| !v.all_lanes_finite())
+            || fair_spread
+                .into_iter()
+                .chain(fair_upfront)
+                .any(|x| !x.all_lanes_finite())
+        {
+            return Err(CreditError::InvalidInput);
         }
+        Ok(DatedCdsValue {
+            protection,
+            scheduled_premium,
+            accrual_on_default,
+            rebate,
+            upfront: fee,
+            npv,
+            risky_annuity: annuity,
+            clean_annuity: clean,
+            fair_spread,
+            fair_upfront,
+        })
     }
-    let cash_df = if outstanding(cds.cash, eval, include_today_cash) {
-        Some(df(t(cds.cash))?)
-    } else {
-        None
-    };
-    let rebate01 = cash_df.unwrap_or_else(T::zero) * cds.rebate_fraction;
-    let annuity = premium + aod;
-    let clean = annuity - rebate01;
-    let unit = if side == ProtectionSide::Buyer {
-        notional
-    } else {
-        -notional
-    };
-    let protection = loss * unit;
-    let scheduled_premium = -premium * spread * unit;
-    let accrual_on_default = -aod * spread * unit;
-    let rebate = rebate01 * spread * unit;
-    let fee = -cash_df.unwrap_or_else(T::zero) * upfront * unit;
-    let npv = protection + scheduled_premium + accrual_on_default + rebate + fee;
-    let fair_spread = (clean.val() > 0.).then(|| loss / clean);
-    let fair_upfront = cash_df.map(|df| (loss - spread * clean) / df);
-    if [
-        protection,
-        scheduled_premium,
-        accrual_on_default,
-        rebate,
-        fee,
-        npv,
-        annuity,
-        clean,
-    ]
-    .iter()
-    .any(|v| !v.all_lanes_finite())
-        || fair_spread
-            .into_iter()
-            .chain(fair_upfront)
-            .any(|x| !x.all_lanes_finite())
-    {
-        return Err(CreditError::InvalidInput);
-    }
-    Ok(DatedCdsValue {
-        protection,
-        scheduled_premium,
-        accrual_on_default,
-        rebate,
-        upfront: fee,
-        npv,
-        risky_annuity: annuity,
-        clean_annuity: clean,
-        fair_spread,
-        fair_upfront,
-    })
 }

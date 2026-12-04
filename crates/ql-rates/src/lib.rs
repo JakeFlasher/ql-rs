@@ -5,6 +5,7 @@ pub mod cms;
 pub mod cms_spread;
 pub mod g2;
 pub mod lmm;
+pub mod market_model;
 use ql_math::quadrature;
 pub mod rfr;
 pub mod swaption;
@@ -15,6 +16,7 @@ pub use cms::*;
 pub use cms_spread::*;
 pub use g2::*;
 pub use lmm::*;
+pub use market_model::*;
 pub use rfr::*;
 pub use swaption::*;
 pub mod g2_cheyette_fft_and_hybrid;
@@ -121,3 +123,9 @@ pub(crate) fn positive_period_months(p: ql_time::Period) -> Option<i32> {
     };
     m.filter(|&n| n >= 1)
 }
+
+pub mod dated_treasury_quality;
+pub use dated_treasury_quality::*;
+
+pub mod dated_treasury_physical;
+pub use dated_treasury_physical::*;

@@ -132,6 +132,18 @@ pub fn gaussian_lhp_expected_tranche_loss<T: Real>(
     attachment: T,
     detachment: T,
 ) -> T {
+    match crate::try_gaussian_lhp_expected_tranche_loss(
+        default_prob,
+        recovery,
+        correlation,
+        attachment,
+        detachment,
+    ) {
+        Ok(x) => return x,
+        Err(crate::TrancheError::Domain | crate::TrancheError::UndefinedRisk) => {}
+        Err(_) => return T::from_f64(f64::NAN),
+    }
+    // Historical clamping and one-sided branches for unchecked input.
     if !default_prob.all_lanes_finite()
         || !recovery.all_lanes_finite()
         || !correlation.all_lanes_finite()
@@ -179,6 +191,26 @@ pub fn gaussian_lhp_expected_tranche_loss_fraction<T: Real>(
     attachment: T,
     detachment: T,
 ) -> T {
+    match crate::try_gaussian_lhp_expected_tranche_loss_fraction(
+        default_prob,
+        recovery,
+        correlation,
+        attachment,
+        detachment,
+    ) {
+        Ok(x) => return x,
+        Err(crate::TrancheError::UndefinedRisk) if detachment.val() > attachment.val() => {
+            return gaussian_lhp_expected_tranche_loss(
+                default_prob,
+                recovery,
+                correlation,
+                attachment,
+                detachment,
+            ) / (detachment - attachment);
+        }
+        Err(crate::TrancheError::Domain | crate::TrancheError::UndefinedRisk) => {}
+        Err(_) => return T::from_f64(f64::NAN),
+    }
     let width = (detachment - attachment).max_val(T::from_f64(1e-15));
     gaussian_lhp_expected_tranche_loss(default_prob, recovery, correlation, attachment, detachment)
         / width
@@ -193,6 +225,18 @@ pub fn gaussian_lhp_expected_tranche_loss_notional<T: Real>(
     detachment: T,
     total_notional: T,
 ) -> T {
+    match crate::lhp_layer::currency(
+        default_prob,
+        recovery,
+        correlation,
+        attachment,
+        detachment,
+        total_notional,
+    ) {
+        Ok(x) => return x,
+        Err(crate::TrancheError::Domain | crate::TrancheError::UndefinedRisk) => {}
+        Err(_) => return T::from_f64(f64::NAN),
+    }
     total_notional
         * gaussian_lhp_expected_tranche_loss(
             default_prob,
@@ -1009,28 +1053,171 @@ pub struct OKaneBespokeBaseCorrelationReport<T: Real = f64> {
     pub student_t_copula_senior_tranche_loss: T,
     pub student_t_tail_dependence_lambda: T,
 }
+/// Expected capped pool loss E[min(L,K)], not the excess above K. Probabilities,
+/// recovery and latent correlation must be in [0,1]; a finite cap above LGD
+/// covers the whole pool. Invalid inputs return NaN.
+///
+/// At a singular PD/correlation endpoint or deterministic cap kink, return its
+/// economic value but no two-sided derivative in the active boundary coordinate.
+/// Unaffected risk lanes and the affine whole-pool identity are preserved.
 pub fn vasicek_lhp_closed_form_base_tranche_loss<T: Real>(p: T, r: T, k: T, rho: T) -> T {
-    if !p.all_lanes_finite() || !r.all_lanes_finite() || !rho.all_lanes_finite() {
+    use ql_ad::ScaledJetCoeff as Coeff;
+    let unit = |x: T| x.all_lanes_finite() && (0.0..=1.0).contains(&x.val());
+    if !unit(p) || !unit(r) || !unit(rho) || !k.all_lanes_finite() || k.val() < 0. {
         return T::from_f64(f64::NAN);
     }
-    if p.val() <= 0.0 {
-        return T::zero();
+    let boundary = |x: T| {
+        T::lift_jet2_fn(
+            &[x],
+            0.,
+            |_| Coeff::from_f64(f64::NAN),
+            |_, _| Coeff::from_f64(f64::NAN),
+        )
+    };
+    let lgd = T::one() - r;
+    if k.val() == 0. {
+        return boundary(k);
     }
-    if p.val() >= 1.0 {
-        return ((T::one() - r) - k).max_val(T::zero());
+    if k.val() > lgd.val() {
+        return lgd * p;
     }
-    if rho.val() <= 0.0 {
-        return ((T::one() - r) * p - k).max_val(T::zero());
+    if k.val() == lgd.val() {
+        let full = lgd * p;
+        if p.val() == 0. || (rho.val() == 0. && p.val() < 1.) {
+            return full;
+        }
+        let edge = k - lgd;
+        if p.val() == 1. || rho.val() == 1. {
+            // A positive atom lies at the cap: even its first-order strike
+            // sensitivity is not unique. Moving K and LGD together is smooth.
+            return full + boundary(edge);
+        }
+        // No atom: the first strike derivative is zero on both sides.
+        // The density at full loss need not tend to zero from the left.
+        if rho.val() > 0.5 || (rho.val() == 0.5 && p.val() >= 0.5) {
+            return full
+                + T::lift_jet2_fn(
+                    &[edge],
+                    0.,
+                    |_| Coeff::ZERO,
+                    |_, _| Coeff::from_f64(f64::NAN),
+                );
+        }
+        return full;
     }
-    let lg = (T::one() - r).max_val(T::from_f64(1e-12));
-    let kn = (k / lg)
-        .max_val(T::from_f64(1e-12))
-        .min_val(T::one() - T::from_f64(1e-12));
-    let sr = rho.min_val(T::one()).sqrt();
-    let inv_p = inv_norm_cdf(p);
-    let z = (inv_p - ((T::one() - rho).max_val(T::zero())).sqrt() * inv_norm_cdf(kn)) / sr;
-    let term1 = lg * bivariate_normal_cdf(inv_p, -z, -sr);
-    term1 + k * z.norm_cdf()
+    if p.val() == 0. {
+        return boundary(p);
+    }
+    if p.val() == 1. {
+        return k + boundary(p);
+    }
+    if rho.val() == 0. {
+        let mean = lgd * p;
+        let delta = lgd.val().mul_add(p.val(), -k.val());
+        let value = if delta < 0. {
+            mean
+        } else if delta > 0. {
+            k
+        } else {
+            k + boundary(mean - k)
+        };
+        return value + boundary(rho);
+    }
+    if rho.val() == 1. {
+        return p * k + boundary(rho);
+    }
+
+    // Integrating the conditional default probability up to the cap gives
+    // B/LGD = Φ₂(a,b;s), a=Φ⁻¹(p), b=Φ⁻¹(K/LGD), s=√(1−ρ). Unlike a
+    // difference of negative-correlation orthant probabilities this is positive.
+    let q = k / lgd;
+    let (a, b) = (inv_norm_cdf(p.val()), inv_norm_cdf(q.val()));
+    let rho0 = rho.val();
+    let (v, s) = (rho0.sqrt(), (1. - rho0).sqrt());
+    let contrast = |x: f64, y: f64| {
+        if (x - y).abs() < 0.25 * x.abs().max(y.abs()) {
+            ((x - y) + y * (rho0 / (1. + s))) / v
+        } else {
+            (-s).mul_add(y, x) / v
+        }
+    };
+    let (u, z) = (contrast(b, a), contrast(a, b));
+    let (small, large, h, higher, w) = if p.val() <= q.val() {
+        (p.val(), q.val(), a, b, u)
+    } else {
+        (q.val(), p.val(), b, a, z)
+    };
+    let log_pdf = |x: f64| -0.5 * x * x - 0.5 * std::f64::consts::TAU.ln();
+    let log_cdf = ql_math::normal_log_cdf;
+    let f = if norm_cdf((a + b) / (2. * (1. + s)).sqrt()) == 0. {
+        // Both normal variates below their thresholds implies a bound on
+        // their sum: the joint probability itself is unrepresentably small.
+        0.
+    } else if norm_cdf(-w) < 0.25 * f64::EPSILON {
+        // The omitted probability is bounded by small*Φ(−w).
+        small
+    } else if rho0 < 1e-4 {
+        // s can round to 1 even though sqrt(rho) and the loss time value
+        // remain material. Put the smaller marginal first in the split.
+        let cut = contrast(h, higher);
+        bivariate_normal_cdf(h, -cut, -v) + large * norm_cdf(cut)
+    } else if small < 1e-9 {
+        // Positive tail integral, scaled to its endpoint. Substitute
+        // x=h−y/|h| in ∫_{−∞}^h φ(x) Φ((higher−s*x)/v) dx.
+        let lw = log_cdf(w);
+        let integrand = |y: f64| {
+            let dx = y / (-h);
+            (-y - 0.5 * dx * dx + log_cdf(w + s * dx / v) - lw).exp()
+        };
+        let mut integral = 0.;
+        for (lo, hi) in [(0., 1.), (1., 16.), (16., 96.)] {
+            let Ok(part) = ql_math::gauss_kronrod_integrate(integrand, lo, hi, 5e-14, 4000) else {
+                return T::from_f64(f64::NAN);
+            };
+            integral += part;
+        }
+        (log_pdf(h) - (-h).ln() + lw + integral.ln()).exp()
+    } else {
+        bivariate_normal_cdf(a, b, s)
+    };
+
+    // Exact CDF partials (including Plackett's correlation derivative) avoid
+    // multiplying a diverging inverse-normal Hessian by a vanishing density.
+    // Keep coefficients scaled for very small PDs/detachments and seeded jets.
+    let coefficient = |factor: f64, log: f64| {
+        if factor == 0. || log < -4096. {
+            return Coeff::ZERO;
+        }
+        Coeff::from_log_product(factor, log)
+    };
+    let (lv, ls, ll) = (v.ln(), s.ln(), lgd.val().ln());
+    let joint = log_pdf(a) + log_pdf(u);
+    let g = |i: usize, scale: f64| match i {
+        0 => coefficient(1., log_cdf(u) + scale),
+        1 => coefficient(1., log_cdf(z) + scale),
+        _ => coefficient(-0.5, joint - ls - lv + scale),
+    };
+    T::lift_jet2_fn(
+        &[p, q, rho, lgd],
+        lgd.val() * f,
+        |i| if i == 3 { Coeff::from_f64(f) } else { g(i, ll) },
+        |i, j| {
+            let (i, j) = (i.min(j), i.max(j));
+            match (i, j) {
+                (3, 3) => Coeff::ZERO,
+                (_, 3) => g(i, 0.),
+                (0, 0) => coefficient(-1., 0.5 * (a - u) * (a + u) + ll + ls - lv),
+                (1, 1) => coefficient(-1., 0.5 * (b - z) * (b + z) + ll + ls - lv),
+                (0, 1) => coefficient(1., 0.5 * (b - u) * (b + u) + ll - lv),
+                (0, 2) => coefficient(z * 0.5, log_pdf(u) + ll - ls - 2. * lv),
+                (1, 2) => coefficient(u * 0.5, log_pdf(z) + ll - ls - 2. * lv),
+                _ => coefficient(
+                    -0.25 * (2. * rho0 - 1. - s * u * z),
+                    joint + ll - 3. * (ls + lv),
+                ),
+            }
+        },
+    )
 }
 fn interp<T: Real>(x: T, xs: &[T], ys: &[T]) -> T {
     let n = xs.len().min(ys.len());

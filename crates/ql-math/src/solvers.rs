@@ -485,3 +485,109 @@ where
     }
     Err(MathError::MaxIterations)
 }
+
+/// Interior root or bracketing endpoints for a monotone spread equation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MonotoneBracket {
+    Exact { root: f64, lo: f64, hi: f64 },
+    Bracket { lo: f64, hi: f64 },
+}
+
+impl MonotoneBracket {
+    pub fn bounds(self) -> (f64, f64) {
+        match self {
+            Self::Exact { lo, hi, .. } | Self::Bracket { lo, hi } => (lo, hi),
+        }
+    }
+}
+
+/// Outward-doubling + domain-boundary bisection bracket search from `0.0` in
+/// direction `dir` for a monotone residual with non-zero value `at_zero` at `0.0`.
+/// `eval(trial)` returns `Ok(Some(val))` inside the domain, `Ok(None)` outside
+/// the valid growth/finite domain, or `Err(e)` for fatal errors.
+pub fn bracket_monotone_spread<E>(
+    at_zero: f64,
+    dir: f64,
+    mut eval: impl FnMut(f64) -> Result<Option<f64>, E>,
+) -> Result<Option<MonotoneBracket>, E> {
+    if !at_zero.is_finite() || at_zero == 0.0 || !dir.is_finite() || dir == 0.0 {
+        return Ok(None);
+    }
+    let mut good = 0.0;
+    let mut trial = 0.01 * dir;
+    let mut bad = None;
+    for _ in 0..1150 {
+        if !trial.is_finite() || trial == good || bad == Some(trial) {
+            break;
+        }
+        match eval(trial)? {
+            Some(0.0) => {
+                return Ok(Some(MonotoneBracket::Exact {
+                    root: trial,
+                    lo: good.min(trial),
+                    hi: good.max(trial),
+                }));
+            }
+            Some(v) if !v.is_finite() => bad = Some(trial),
+            Some(v) if v.is_sign_positive() != at_zero.is_sign_positive() => {
+                return Ok(Some(MonotoneBracket::Bracket {
+                    lo: good.min(trial),
+                    hi: good.max(trial),
+                }));
+            }
+            Some(_) => good = trial,
+            None => bad = Some(trial),
+        }
+        trial = bad.map_or(2.0 * trial, |stop| good + 0.5 * (stop - good));
+    }
+    Ok(None)
+}
+
+/// Bracket a monotone spread root with `bracket_monotone_spread` and refine with Brent.
+/// Solve from an admissible zero spread in the indicated direction;
+/// undefined trial cash outside the admissible domain is returned as None.
+pub fn solve_monotone_spread_brent<E>(
+    at_zero: f64,
+    dir: f64,
+    max_iter: usize,
+    no_root: E,
+    mut eval: impl FnMut(f64) -> Result<Option<f64>, E>,
+) -> Result<f64, E> {
+    if !at_zero.is_finite() {
+        return Err(no_root);
+    }
+    if at_zero == 0.0 {
+        return Ok(0.0);
+    }
+    match bracket_monotone_spread(at_zero, dir, &mut eval)? {
+        Some(MonotoneBracket::Exact { root, .. }) => Ok(root),
+        Some(MonotoneBracket::Bracket { lo, hi }) => {
+            let mut fatal = None;
+            let res = brent_solve(
+                |s| {
+                    if fatal.is_some() {
+                        return f64::NAN;
+                    }
+                    match eval(s) {
+                        Ok(Some(v)) => v,
+                        Ok(None) => f64::NAN,
+                        Err(e) => {
+                            fatal = Some(e);
+                            f64::NAN
+                        }
+                    }
+                },
+                lo,
+                hi,
+                0.0,
+                max_iter,
+            );
+            if let Some(e) = fatal {
+                Err(e)
+            } else {
+                res.map_err(|_| no_root)
+            }
+        }
+        None => Err(no_root),
+    }
+}

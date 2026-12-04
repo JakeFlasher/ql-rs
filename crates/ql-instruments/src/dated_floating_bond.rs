@@ -129,7 +129,7 @@ impl DatedFloatingBondCoupon {
                     c.value(market, self.notional, g, s)?.amount
                 }
             }
-            FloatingBondCouponKind::Overnight(c) => c.value(market, self.notional, g, s)?.amount,
+            FloatingBondCouponKind::Overnight(c) => c.cash_amount(market, self.notional, g, s)?,
         };
         cash.all_lanes_finite()
             .then_some(cash)
@@ -149,21 +149,8 @@ impl DatedFloatingBondCoupon {
         let acc = match &self.coupon {
             FloatingBondCouponKind::Ibor(c) => {
                 if self.gearing == 0.0 {
-                    // Use unit gearing with zero spread to extract exact contractual accrued fraction
-                    // only when needed; if spread == 0, accrued is zero without touching fixings.
-                    if self.spread == 0.0 || date <= c.accrual_start() || date > c.payment_date() {
-                        T::zero()
-                    } else {
-                        // Scale unit-rate accrued fraction via coupon accrual ratio on simple interest.
-                        let unit =
-                            c.accrued_amount(date, market, self.notional, T::one(), T::zero())?;
-                        let full = c.value(market, self.notional, T::one(), T::zero())?.amount;
-                        if full.val() == 0.0 {
-                            T::zero()
-                        } else {
-                            (unit / full) * (self.spread * c.accrual_fraction() * self.notional)
-                        }
-                    }
+                    let fraction = c.signed_accrual_fraction(date)?.unwrap_or(0.);
+                    T::from_f64(self.spread * fraction * self.notional)
                 } else {
                     c.accrued_amount(date, market, self.notional, g, s)?
                 }
@@ -901,3 +888,5 @@ impl DatedFloatingRateBond {
         })
     }
 }
+
+mod income_source;

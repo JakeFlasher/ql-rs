@@ -49,6 +49,7 @@ fn gk15_recursive<T: Real, F: FnMut(f64) -> T>(
     a: f64,
     b: f64,
     tol: f64,
+    relative: f64,
     max_evals: usize,
     evals: &mut usize,
     err_accum: &mut f64,
@@ -99,7 +100,7 @@ fn gk15_recursive<T: Real, F: FnMut(f64) -> T>(
     if !local_err.is_finite() {
         return Err(MathError::NonFiniteEvaluation);
     }
-    if local_err <= tol {
+    if local_err <= tol + relative * k15.val().abs() {
         *err_accum += local_err;
         Ok(k15)
     } else {
@@ -107,7 +108,7 @@ fn gk15_recursive<T: Real, F: FnMut(f64) -> T>(
             return Err(MathError::MaxIterations);
         }
         let half_tol = 0.5 * tol;
-        if !(half_tol > 0.0 && half_tol < tol) {
+        if relative == 0. && !(half_tol > 0.0 && half_tol < tol) {
             return Err(MathError::MaxIterations);
         }
         let left = gk15_recursive(
@@ -115,6 +116,7 @@ fn gk15_recursive<T: Real, F: FnMut(f64) -> T>(
             a,
             center,
             half_tol,
+            relative,
             max_evals,
             evals,
             err_accum,
@@ -125,6 +127,7 @@ fn gk15_recursive<T: Real, F: FnMut(f64) -> T>(
             center,
             b,
             half_tol,
+            relative,
             max_evals,
             evals,
             err_accum,
@@ -137,42 +140,66 @@ fn gk15_recursive<T: Real, F: FnMut(f64) -> T>(
 /// Adaptive 15-point Gauss–Kronrod (G7–K15) quadrature on `[a, b]` with diagnostics,
 /// matching `QuantLib::GaussKronrodAdaptive`.
 pub fn gauss_kronrod_integrate_report<T: Real, F: FnMut(f64) -> T>(
-    mut f: F,
+    f: F,
     a: f64,
     b: f64,
     abs_tol: f64,
     max_evals: usize,
 ) -> Result<QuadratureReport<T>, MathError> {
-    if !a.is_finite() || !b.is_finite() || !abs_tol.is_finite() || abs_tol <= 0.0 {
-        return Err(MathError::NotBracketed);
-    }
-    if max_evals < 15 {
-        return Err(MathError::MaxIterations);
-    }
-    if a == b {
-        return Ok(QuadratureReport {
-            value: T::zero(),
-            estimated_error: 0.0,
-            evaluations: 0,
-        });
-    }
-    let (lo, hi, sign) = if a < b { (a, b, 1.0) } else { (b, a, -1.0) };
-    let mut evals = 0;
-    let mut err_accum = 0.0;
-    let val = gk15_recursive(
-        &mut f,
-        lo,
-        hi,
-        abs_tol,
-        max_evals,
-        &mut evals,
-        &mut err_accum,
-        0,
-    )?;
-    Ok(QuadratureReport {
-        value: val * sign,
-        estimated_error: err_accum,
-        evaluations: evals,
+    gauss_kronrod_integrate_report_with_relative_tol(f, a, b, abs_tol, 0., max_evals)
+}
+
+/// As above, with a relative error allowance on each accepted panel. For
+/// a nonnegative integrand these relative panel allowances also sum to a
+/// relative allowance on the whole integral; this is an error estimate.
+pub fn gauss_kronrod_integrate_report_with_relative_tol<T: Real, F: FnMut(f64) -> T>(
+    mut f: F,
+    a: f64,
+    b: f64,
+    abs_tol: f64,
+    relative_tol: f64,
+    max_evals: usize,
+) -> Result<QuadratureReport<T>, MathError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !a.is_finite()
+            || !b.is_finite()
+            || !abs_tol.is_finite()
+            || abs_tol < 0.
+            || !relative_tol.is_finite()
+            || relative_tol < 0.
+            || (relative_tol == 0. && abs_tol == 0.)
+        {
+            return Err(MathError::NotBracketed);
+        }
+        if max_evals < 15 {
+            return Err(MathError::MaxIterations);
+        }
+        if a == b {
+            return Ok(QuadratureReport {
+                value: T::zero(),
+                estimated_error: 0.0,
+                evaluations: 0,
+            });
+        }
+        let (lo, hi, sign) = if a < b { (a, b, 1.0) } else { (b, a, -1.0) };
+        let mut evals = 0;
+        let mut err_accum = 0.0;
+        let val = gk15_recursive(
+            &mut f,
+            lo,
+            hi,
+            abs_tol,
+            relative_tol,
+            max_evals,
+            &mut evals,
+            &mut err_accum,
+            0,
+        )?;
+        Ok(QuadratureReport {
+            value: val * sign,
+            estimated_error: err_accum,
+            evaluations: evals,
+        })
     })
 }
 

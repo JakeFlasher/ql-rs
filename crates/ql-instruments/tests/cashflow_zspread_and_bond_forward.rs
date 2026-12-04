@@ -510,3 +510,170 @@ fn dated_bond_forward_matches_cpp_quantlib_repo_face_invariance_and_implied_repo
         Err(DatedBondForwardError::InvalidDates)
     );
 }
+
+#[test]
+fn separate_income_and_repo_curves_do_not_change_the_fair_forward_at_a_new_reporting_date() {
+    use ql_instruments::{DatedFixedCoupon, DatedPrincipal};
+    let date = |year, month, day| Date::from_ymd(year, month, day).unwrap();
+    let v = date(2024, 1, 2);
+    let pay = date(2025, 1, 2);
+    let end = date(2026, 1, 2);
+    let maturity = date(2025, 2, 13);
+    let dc = DayCounter::Act365Fixed;
+    let rate = InterestRate::try_new(0.1, dc.clone(), Compounding::Simple).unwrap();
+    let cp = |a, b| DatedFixedCoupon {
+        accrual_start: a,
+        accrual_end: b,
+        reference_start: a,
+        reference_end: b,
+        payment_date: b,
+        ex_coupon_date: None,
+        notional: 100.,
+        rate: rate.clone(),
+    };
+    let underlying = DatedFixedBond::try_new(
+        v,
+        vec![cp(v, pay), cp(pay, end)],
+        vec![DatedPrincipal {
+            payment_date: end,
+            face_repaid: 100.,
+            amount: 100.,
+        }],
+    )
+    .unwrap();
+    let f = DatedBondForward::try_new(underlying, v, maturity, None).unwrap();
+    let repo = FlatForwardCurve::new(v.add_days(-12), 0.09);
+    let other = FlatForwardCurve::new(v.add_days(-7), -0.03);
+    let yrs = |a: Date, b: Date| f64::from(b.days() - a.days()) / 365.;
+    let held_income = 100. * 0.1 * yrs(v, pay) * (0.03 * yrs(v, pay)).exp();
+    let fair = (100. - held_income) * (0.09 * yrs(v, maturity)).exp();
+    close(fair, 99.15641607349615, 3e-14);
+    for report in [
+        v.add_days(-10),
+        v.add_days(-5),
+        v,
+        date(2024, 7, 2),
+        maturity,
+    ] {
+        let z = f
+            .price_from_spot_quote(
+                BondForwardSide::Long,
+                Dirty(100.),
+                Dirty(100.),
+                &repo,
+                &dc,
+                &other,
+                &dc,
+                Some(report),
+            )
+            .unwrap();
+        let to_report = (-0.09 * yrs(report, v)).exp();
+        let discount = (-0.09 * yrs(report, maturity)).exp();
+        close(z.spot_value, 100. * to_report, 4e-14);
+        close(z.spot_income, held_income * to_report, 5e-14);
+        close(z.dirty_forward_price, fair, 6e-14);
+        close(
+            z.clean_forward_price,
+            fair - f.delivery_accrued_per_100(),
+            6e-14,
+        );
+        close(z.npv, (fair - 100.) * discount, 8e-14);
+        close(
+            f.implied_yield_with_income(
+                Dirty(100.),
+                Dirty(z.dirty_forward_price),
+                &other,
+                &dc,
+                dc.clone(),
+                Compounding::Continuous,
+            )
+            .unwrap(),
+            0.09,
+            4e-15,
+        );
+    }
+}
+
+#[test]
+fn forward_keeps_ex_detached_income_and_amortization_even_beyond_the_strike_cash_date() {
+    use ql_instruments::{DatedFixedCoupon, DatedPrincipal};
+    let date = |year, month, day| Date::from_ymd(year, month, day).unwrap();
+    let issue = date(2024, 1, 2);
+    let v = date(2024, 6, 3);
+    let maturity = date(2024, 12, 16);
+    let u = date(2024, 12, 18);
+    let step = date(2024, 12, 17);
+    let pay = date(2024, 12, 19);
+    let end = date(2025, 6, 17);
+    let dc = DayCounter::Act365Fixed;
+    let yrs = |a: Date, b: Date| f64::from(b.days() - a.days()) / 365.;
+    let rate = InterestRate::try_new(0.035, dc.clone(), Compounding::Simple).unwrap();
+    let c = DatedFixedCoupon {
+        accrual_start: issue,
+        accrual_end: step,
+        reference_start: issue,
+        reference_end: step,
+        payment_date: pay,
+        ex_coupon_date: Some(date(2024, 12, 13)),
+        notional: 240.,
+        rate,
+    };
+    let bond = DatedFixedBond::try_new(
+        issue,
+        vec![c],
+        vec![
+            DatedPrincipal {
+                payment_date: step,
+                face_repaid: 90.,
+                amount: 92.7,
+            },
+            DatedPrincipal {
+                payment_date: end,
+                face_repaid: 150.,
+                amount: 150.,
+            },
+        ],
+    )
+    .unwrap();
+    let f = DatedBondForward::try_new(bond, v, maturity, Some(u)).unwrap();
+    assert_eq!(
+        f.intermediate_income_flows()
+            .map(|z| z.payment_date)
+            .collect::<Vec<_>>(),
+        [step, pay]
+    );
+    type J = Dual2<2>;
+    let repo = FlatForwardCurve::new(issue, J::variable(-0.02, 0));
+    let inc = FlatForwardCurve::new(issue, J::variable(0.035, 1));
+    let c = J::from_value;
+    let cash = 240. * 0.035 * yrs(issue, step);
+    let a1 = 92.7 * (-0.035 * yrs(v, step)).exp();
+    let a2 = cash * (-0.035 * yrs(v, pay)).exp();
+    let growth = (-0.02 * yrs(v, maturity)).exp();
+    let fair = (2.4 * 98.4 - a1 - a2) * growth;
+    let di = (a1 * yrs(v, step) + a2 * yrs(v, pay)) * growth;
+    for report in [v, step] {
+        let x = f
+            .price_from_spot_quote(
+                BondForwardSide::Short,
+                Dirty(c(98.4)),
+                Dirty(c(98.4)),
+                &repo,
+                &dc,
+                &inc,
+                &dc,
+                Some(report),
+            )
+            .unwrap();
+        close(x.forward_value.val, fair, 2e-13);
+        close(x.dirty_forward_price.val, fair * 100. / 150., 2e-13);
+        close(x.forward_value.d1[0], fair * yrs(v, maturity), 2e-13);
+        close(x.forward_value.d1[1], di, 2e-13);
+        close(x.forward_value.d2[0][1], di * yrs(v, maturity), 2e-13);
+        close(
+            x.npv.val,
+            (98.4 * 1.5 - fair) * (0.02 * yrs(report, maturity)).exp(),
+            2e-13,
+        );
+    }
+}

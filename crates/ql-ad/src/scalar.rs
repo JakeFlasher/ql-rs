@@ -46,6 +46,42 @@ impl ScaledJetCoeff {
         }
     }
 
+    /// Coefficient `factor * exp(log)` for a binary64 first/second-order
+    /// jet. Range reduction happens before the final seed multiplication.
+    /// Beyond |log magnitude|=1e6 even two finite seeds cannot restore a
+    /// representable nonzero result; a zero multiplier denotes a zero term.
+    pub fn from_log_product(factor: f64, log: f64) -> Self {
+        if factor.is_nan() || log.is_nan() {
+            return Self::from_f64(f64::NAN);
+        }
+        if factor == 0. {
+            return Self::ZERO;
+        }
+        if !factor.is_finite() {
+            return if log == f64::NEG_INFINITY {
+                Self::from_f64(f64::NAN)
+            } else {
+                Self::from_f64(factor)
+            };
+        }
+        let exp_log = if log.is_finite() && log.abs() <= 1e6 {
+            let k = (log * std::f64::consts::LOG2_E).round();
+            let rem = (-k).mul_add(0.693_147_180_369_123_8, log) - k * 1.908_214_929_270_587_7e-10;
+            Self::from_f64(rem.exp()).scale_exp2(k as i64)
+        } else {
+            Self::from_f64(log.exp())
+        };
+        if exp_log.is_zero() {
+            Self::ZERO
+        } else if factor == 1. {
+            exp_log
+        } else if factor == -1. {
+            -exp_log
+        } else {
+            Self::from_f64(factor) * exp_log
+        }
+    }
+
     /// Normalize without overflowing the leading component. Bits below the
     /// normalized `lo` subnormal range cannot fit this shared-exponent format.
     pub fn from_dd_exp2(hi: f64, lo: f64, exp2: i64) -> Self {
@@ -101,6 +137,84 @@ impl Neg for ScaledJetCoeff {
             lo: -self.lo,
             exp2: self.exp2,
         }
+    }
+}
+
+// Keep products/differences in the coefficient domain until the final
+// binary64 contraction. Inputs are normalized by the constructors.
+impl Add for ScaledJetCoeff {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        if !self.hi.is_finite() || !other.hi.is_finite() {
+            return Self::from_f64(self.hi + other.hi);
+        }
+        if self.is_zero() {
+            return other;
+        }
+        if other.is_zero() {
+            return self;
+        }
+        let (a, b) = if self.exp2 >= other.exp2 {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let shift = b.exp2.saturating_sub(a.exp2);
+        if shift < -1074 {
+            return a;
+        }
+        let k = scalbn_bits(1., shift as i32);
+        let (h, e) = two_sum(a.hi, b.hi * k);
+        let (l, f) = two_sum(a.lo, b.lo * k);
+        let (h, e) = two_sum(h, e + l);
+        Self::from_dd_exp2(h, e + f, a.exp2)
+    }
+}
+impl Sub for ScaledJetCoeff {
+    type Output = Self;
+    fn sub(self, other: Self) -> Self {
+        self + -other
+    }
+}
+impl Mul for ScaledJetCoeff {
+    type Output = Self;
+    fn mul(self, b: Self) -> Self {
+        if !self.hi.is_finite() || !b.hi.is_finite() {
+            return Self::from_f64(self.hi * b.hi);
+        }
+        if self.is_zero() || b.is_zero() {
+            return Self::ZERO;
+        }
+        let (h, e) = two_prod(self.hi, b.hi);
+        let (cross, low) = two_sum(self.hi * b.lo, self.lo * b.hi);
+        Self::from_dd_exp2(
+            h,
+            (e + cross) + (low + self.lo * b.lo),
+            self.exp2.saturating_add(b.exp2),
+        )
+    }
+}
+impl Mul<f64> for ScaledJetCoeff {
+    type Output = Self;
+    fn mul(self, b: f64) -> Self {
+        self * Self::from_f64(b)
+    }
+}
+impl Div for ScaledJetCoeff {
+    type Output = Self;
+    fn div(self, b: Self) -> Self {
+        if !self.hi.is_finite() || !b.hi.is_finite() || b.is_zero() {
+            return Self::from_f64(self.hi / b.hi);
+        }
+        let q = self.hi / b.hi;
+        let rem = (-q).mul_add(b.hi, self.hi) + self.lo - q * b.lo;
+        Self::from_dd_exp2(q, rem / b.hi, self.exp2.saturating_sub(b.exp2))
+    }
+}
+impl Div<f64> for ScaledJetCoeff {
+    type Output = Self;
+    fn div(self, d: f64) -> Self {
+        self / Self::from_f64(d)
     }
 }
 
@@ -1155,6 +1269,11 @@ pub trait Real:
     + MulAssign
     + DivAssign
 {
+    /// Add term-local products, retaining inter-term cancellation. External
+    /// scalar implementations may override the ordinary local-jet fallback.
+    fn sum_products<const M: usize>(terms: &[(ScaledJetCoeff, [Self; M])]) -> Self {
+        crate::products::fallback(terms)
+    }
     /// Lift a variable-dimension local second-order jet, contracting all
     /// gradient, input-curvature, and Hessian terms in a single scale-separated
     /// wide sum per output derivative lane before rounding to `f64`.
@@ -1260,6 +1379,11 @@ pub trait Real:
     /// For reverse scalars the default checks only the stored primal.
     fn all_lanes_finite(&self) -> bool {
         self.val().is_finite()
+    }
+    /// Optional proof of a shared recorded AD node, never inferred from
+    /// matching primal values. This does not replace tape lifetime checks.
+    fn shares_recorded_node(&self, _other: &Self) -> bool {
+        false
     }
     fn has_nonzero_derivative_lanes(&self) -> bool {
         false
@@ -1407,6 +1531,9 @@ fn norm_pdf_f64(x: f64) -> f64 {
 }
 
 impl Real for f64 {
+    fn sum_products<const M: usize>(terms: &[(ScaledJetCoeff, [Self; M])]) -> Self {
+        crate::products::primal(terms)
+    }
     #[inline]
     fn needs_second_order() -> bool {
         false

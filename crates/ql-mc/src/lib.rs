@@ -34,3 +34,12 @@ pub use rng_qmc_ext::*;
 
 pub mod mc_multi_asset_stopping;
 pub use mc_multi_asset_stopping::*;
+
+pub mod sample_moments;
+pub use sample_moments::{MonteCarloMoments, SampleError};
+
+mod dated_gaussian_tilt;
+pub use dated_gaussian_tilt::DatedGaussianTilt;
+pub mod dated_lognormal_path;
+mod dated_path_root;
+pub use dated_lognormal_path::*;

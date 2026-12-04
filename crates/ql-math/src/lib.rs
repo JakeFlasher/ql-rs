@@ -1,4 +1,6 @@
 #![feature(portable_simd)]
+mod copula_ev;
+mod copula_tangent;
 pub mod copulas;
 pub mod distributions;
 pub mod interpolation;
@@ -33,3 +35,11 @@ pub mod copulas_stats_ext;
 pub use copulas_stats_ext::*;
 
 pub mod ou_moments;
+
+pub mod gaussian_envelope;
+pub use gaussian_envelope::*;
+
+pub mod scaled_math;
+
+pub mod cir_affine;
+pub use cir_affine::*;

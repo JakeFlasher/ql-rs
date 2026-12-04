@@ -222,6 +222,9 @@ fn act365_canadian(
     if d1 == d2 {
         return Ok(0.0);
     }
+    if d1 > d2 {
+        return act365_canadian(d2, d1, ref_start, ref_end).map(|fraction| -fraction);
+    }
     let rs = ref_start.ok_or(TimeError::InvalidDayCount(
         "Act/365 Canadian requires refPeriodStart",
     ))?;

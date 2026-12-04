@@ -1212,7 +1212,6 @@ impl YoyOptionletStripper {
             YoyVolModel::Bachelier => YoyVolModel::Bachelier,
         };
 
-        let passes = if T::needs_second_order() { 2 } else { 1 };
         let mut strikes = Vec::with_capacity(strike_targets.len());
         let mut strike_curves = Vec::with_capacity(strike_targets.len());
 
@@ -1368,35 +1367,30 @@ impl YoyOptionletStripper {
                         });
                     }
 
-                    let mut vj = T::from_f64(root);
-                    for _ in 0..passes {
-                        let mut m_pv = T::zero();
-                        for &idx in &marginal_indices {
-                            let c = &leg.coupons[idx];
-                            let sig = if j == 0 {
-                                let w = c.expiry / t_curr;
-                                vj * ((1.0 - w) * alpha0 + w)
-                            } else {
-                                let w = (c.expiry - t_prev) / (t_curr - t_prev);
-                                knots_t[j] * (1.0 - w) + vj * w
-                            };
-                            let u = model.unit_price(c.forward, k_t, c.expiry, sig, is_call)?;
-                            m_pv = u.mul_add(c.weight, m_pv);
-                        }
-                        let diff = (fixed_prefix_ad + m_pv) - target;
-                        if !diff.all_lanes_finite() {
-                            return Err(YoyOptionletStripError::NoConvergence {
-                                maturity: mat,
-                                strike: k_val,
-                            });
-                        }
-                        let delta = diff - T::from_f64(diff.val());
-                        if !T::needs_second_order() && !delta.has_nonzero_derivative_lanes() {
-                            break;
-                        }
-                        vj -= delta / slope;
-                    }
-                    vj
+                    lift_stripped_vol(
+                        root,
+                        slope,
+                        |vj| {
+                            let mut m_pv = T::zero();
+                            for &idx in &marginal_indices {
+                                let c = &leg.coupons[idx];
+                                let sig = if j == 0 {
+                                    let w = c.expiry / t_curr;
+                                    vj * ((1.0 - w) * alpha0 + w)
+                                } else {
+                                    let w = (c.expiry - t_prev) / (t_curr - t_prev);
+                                    knots_t[j] * (1.0 - w) + vj * w
+                                };
+                                let u = model.unit_price(c.forward, k_t, c.expiry, sig, is_call)?;
+                                m_pv = u.mul_add(c.weight, m_pv);
+                            }
+                            Ok((fixed_prefix_ad + m_pv) - target)
+                        },
+                        || YoyOptionletStripError::NoConvergence {
+                            maturity: mat,
+                            strike: k_val,
+                        },
+                    )?
                 };
 
                 if j == 0 {
@@ -1451,4 +1445,31 @@ pub fn price_yoy_capfloor_with_stripped_surface<T: Real, D: YieldTermStructure<T
         forecast_cpi,
         |d, k| stripped.volatility(d, k),
     )
+}
+
+// A centered implicit Newton update retains the original market lanes. The
+// second pass accounts for mixed quote/forward/discount/volatility curvature.
+pub(crate) fn lift_stripped_vol<T: Real, E>(
+    root: f64,
+    slope: f64,
+    mut residual: impl FnMut(T) -> Result<T, E>,
+    error: impl Fn() -> E,
+) -> Result<T, E> {
+    let mut v = T::from_f64(root);
+    for _ in 0..if T::needs_second_order() { 2 } else { 1 } {
+        let diff = residual(v)?;
+        if !diff.all_lanes_finite() {
+            return Err(error());
+        }
+        let delta = diff - T::from_f64(diff.val());
+        if !T::needs_second_order() && !delta.has_nonzero_derivative_lanes() {
+            break;
+        }
+        v -= delta / slope;
+    }
+    if v.all_lanes_finite() {
+        Ok(v)
+    } else {
+        Err(error())
+    }
 }

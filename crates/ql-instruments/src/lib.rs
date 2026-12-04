@@ -114,3 +114,15 @@ macro_rules! checked_instrument_report {
 }
 
 pub(crate) use {__check_report_field, checked_instrument_report};
+
+pub mod bond_income;
+pub use bond_income::*;
+
+pub mod futures_variation;
+pub use futures_variation::*;
+
+pub mod dated_treasury_future;
+pub use dated_treasury_future::*;
+
+pub mod cdi_benchmark;
+pub use cdi_benchmark::*;

@@ -32,6 +32,14 @@ pub mod cash_dividend_european;
 pub use cash_dividend_european::*;
 pub mod dated_equity_decision;
 pub use dated_equity_decision::*;
+pub mod dated_heston_forward_start;
+pub use dated_heston_forward_start::*;
+pub mod dated_heston_cliquet;
+pub use dated_heston_cliquet::*;
+pub mod dated_heston_asian;
+pub use dated_heston_asian::*;
+pub mod dated_heston_arithmetic_asian;
+pub use dated_heston_arithmetic_asian::*;
 pub mod equity_decision_law;
 pub use equity_decision_law::*;
 
@@ -43,3 +51,13 @@ pub mod analytic_barriers_ext;
 pub use analytic_barriers_ext::*;
 pub mod partial_lookback_margrabe;
 pub use partial_lookback_margrabe::*;
+
+pub mod dated_mountain;
+pub use dated_mountain::*;
+pub mod dated_mountain_value;
+pub use dated_mountain_value::*;
+
+pub mod dated_variance_swap;
+pub use dated_variance_swap::*;
+pub mod dated_quanto;
+pub use dated_quanto::*;

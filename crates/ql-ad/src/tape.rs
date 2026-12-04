@@ -825,6 +825,72 @@ impl ArenaTape<f64> {
         })
     }
 
+    // One small node per active product. The connecting additions have unit
+    // weights; reverse accumulation remains wide across the complete sum.
+    fn record_product_sum<const M: usize>(
+        &mut self,
+        terms: &[(ScaledJetCoeff, [TapeVar<f64>; M])],
+        value: f64,
+    ) -> TapeVar<f64> {
+        assert!(
+            terms
+                .iter()
+                .flat_map(|(_, xs)| xs)
+                .all(|x| x.idx == CONST_IDX || x.tape_id == self.tape_id),
+            "TapeVar belongs to a different tape"
+        );
+        let mut out = self.constant(value);
+        for (c, xs) in terms
+            .iter()
+            .filter(|(_, xs)| xs.iter().any(|x| x.idx != CONST_IDX))
+        {
+            let first = out.idx == CONST_IDX;
+            let block = self.record_jet2_node(
+                xs,
+                if first { value } else { 0.0 },
+                |jet, pos, rows, second| {
+                    let width = jet.inputs.len();
+                    for (i, &p) in pos.iter().enumerate() {
+                        let Some(p) = p else { continue };
+                        jet.grad[p].add_value(&crate::products::partial(*c, xs, i, M));
+                        if !second {
+                            continue;
+                        }
+                        let start = rows.len();
+                        for (j, &q) in pos.iter().enumerate() {
+                            let Some(q) = q else { continue };
+                            if j == i {
+                                continue;
+                            }
+                            let h = crate::products::partial(*c, xs, i, j);
+                            if h.is_zero() {
+                                continue;
+                            }
+                            jet.hess[p * width + q].add_value(&h);
+                            if rows.len() == start {
+                                rows.push(JetHessianEntry {
+                                    index: p as u32,
+                                    ..JetHessianEntry::ZERO
+                                });
+                            }
+                            JetHessianEntry::append_wide(rows, q as u32, &h);
+                        }
+                        if rows.len() != start {
+                            rows[start].row_len = u32::try_from(rows.len() - start - 1)
+                                .expect("Jet2 row size overflow");
+                        }
+                    }
+                },
+            );
+            out = if first {
+                block
+            } else {
+                self.record_binary(out, block, value, 1.0, 1.0)
+            };
+        }
+        out
+    }
+
     fn record_jet2_impl<const M: usize, const SYMMETRIC: bool>(
         &mut self,
         inputs: &[TapeVar<f64>; M],
@@ -1368,22 +1434,25 @@ impl ArenaTape<f64> {
                             let mut h_dot = WideVal::default();
                             let mut row_entries = entries.by_ref().take(row.row_len as usize);
                             while let Some(entry) = row_entries.next() {
-                                let paired = (entry.row_len == 2).then(|| {
-                                    row_entries
-                                        .next()
-                                        .expect("missing symmetric Jet2 coefficient")
-                                });
                                 let tangent = &dot[node.inputs[entry.index as usize] as usize];
-                                if !tangent.is_zero() {
-                                    let contribution = if let Some(other) = paired {
-                                        let mut sym = WideVal::default();
-                                        sym.add_rational_coeff(entry.coeff);
-                                        sym.add_rational_coeff(other.coeff);
-                                        tangent.mul_wide(&sym)
-                                    } else {
-                                        tangent.mul_rational_coeff(entry.coeff)
-                                    };
-                                    h_dot.add_assign(&contribution);
+                                if entry.row_len > 1 {
+                                    // Symmetric rational halves or expansion limbs belong to
+                                    // ONE coefficient, even if the tangent is infinite.
+                                    let mut c = WideVal::default();
+                                    c.add_rational_coeff(entry.coeff);
+                                    for _ in 1..entry.row_len {
+                                        c.add_rational_coeff(
+                                            row_entries
+                                                .next()
+                                                .expect("missing Jet2 coefficient part")
+                                                .coeff,
+                                        );
+                                    }
+                                    if !tangent.is_zero() {
+                                        h_dot.add_assign(&tangent.mul_wide(&c));
+                                    }
+                                } else if !tangent.is_zero() {
+                                    h_dot.add_assign(&tangent.mul_rational_coeff(entry.coeff));
                                 }
                             }
                             dbar[node.inputs[row.index as usize] as usize]
@@ -2023,8 +2092,8 @@ struct TapeJet2Node {
     rows_len: usize,
 }
 
-// Headers count a (term, a) row's entries, retaining b order. Within a row,
-// row_len == 2 pairs adjacent half-coefficients for exact symmetrization.
+// A header counts the entries in one occurrence row. A multi-part coefficient
+// stores its part count on the first entry, retaining original operand order.
 #[derive(Copy, Clone)]
 struct JetHessianEntry {
     index: u32,
@@ -2038,6 +2107,28 @@ impl JetHessianEntry {
         row_len: 0,
         coeff: RationalJetCoeff::ZERO,
     };
+    fn append_wide(row: &mut Vec<Self>, index: u32, h: &WideVal) {
+        let (limbs, special) = h.raw_parts();
+        let start = row.len();
+        let mut push = |c: ScaledJetCoeff| {
+            row.push(Self {
+                index,
+                coeff: c.into(),
+                ..Self::ZERO
+            })
+        };
+        if special != 0.0 {
+            push(ScaledJetCoeff::from_f64(special));
+        } else {
+            for &(m, e) in limbs {
+                push(ScaledJetCoeff::from_dd_exp2(m, 0.0, e));
+            }
+            if limbs.len() > 1 {
+                row[start].row_len =
+                    u32::try_from(limbs.len()).expect("Jet2 coefficient size overflow");
+            }
+        }
+    }
 }
 
 struct TapeJet2Nodes {
@@ -3654,6 +3745,18 @@ impl Div<TapeVar<f64>> for f64 {
     }
 }
 impl Real for TapeVar<f64> {
+    fn sum_products<const M: usize>(terms: &[(ScaledJetCoeff, [Self; M])]) -> Self {
+        let value = crate::products::primal(terms);
+        if terms
+            .iter()
+            .flat_map(|(_, x)| x)
+            .all(|x| x.idx == CONST_IDX)
+        {
+            Self::from_f64(value)
+        } else {
+            TapeScope::with_active(|t| t.record_product_sum(terms, value))
+        }
+    }
     #[inline]
     fn needs_second_order() -> bool {
         SECOND_ORDER_DEMAND.with(Cell::get)
@@ -3716,6 +3819,12 @@ impl Real for TapeVar<f64> {
     }
     fn val(self) -> f64 {
         self.val
+    }
+    fn shares_recorded_node(&self, other: &Self) -> bool {
+        self.idx != CONST_IDX
+            && self.idx == other.idx
+            && self.tape_id == other.tape_id
+            && self.val.to_bits() == other.val.to_bits()
     }
     fn has_nonzero_derivative_lanes(&self) -> bool {
         self.idx != CONST_IDX

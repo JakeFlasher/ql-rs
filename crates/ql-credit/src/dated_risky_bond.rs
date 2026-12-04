@@ -43,6 +43,26 @@ fn positive<T: Real>(v: T) -> bool {
     v.all_lanes_finite() && v.val() > 0.
 }
 
+/// Original owned promised cash and extinguished face (not redemption cash).
+pub(crate) fn delivery_events(bond: &DatedFixedBond, delivery: Date) -> Vec<(Date, f64, f64)> {
+    let mut events = vec![(delivery, 0., 0.)];
+    for cf in bond.cashflows().iter().filter(|c| {
+        c.payment_date > delivery
+            && c.coupon
+                .is_none_or(|q| q.ex_coupon_date.is_none_or(|ex| delivery < ex))
+    }) {
+        events.push((cf.payment_date, cf.amount, 0.));
+    }
+    for p in bond
+        .principal_payments()
+        .iter()
+        .filter(|p| p.payment_date > delivery)
+    {
+        events.push((p.payment_date, 0., p.face_repaid));
+    }
+    events
+}
+
 /// Live issuer at the common curve reference; both curves use ACT/365F.
 /// Delivery is ex same-day cash, on/after issue and before final principal.
 /// This is neither a claim on an already defaulted issuer nor recovery payable
@@ -75,23 +95,10 @@ pub fn price_dated_frp_bond<T: Real>(
             .ok_or(InvalidTerms)?
             .payment_date,
     );
-    // (time, owned promised cash, face extinguished). Face determines recovery
-    // even for a premium redemption or a separate early principal payment.
-    let mut events = vec![(start, 0., 0.)];
-    for cf in bond.cashflows().iter().filter(|c| {
-        c.payment_date > delivery
-            && c.coupon
-                .is_none_or(|q| q.ex_coupon_date.is_none_or(|ex| delivery < ex))
-    }) {
-        events.push((t(origin, cf.payment_date), cf.amount, 0.));
-    }
-    for p in bond
-        .principal_payments()
-        .iter()
-        .filter(|p| p.payment_date > delivery)
-    {
-        events.push((t(origin, p.payment_date), 0., p.face_repaid));
-    }
+    let mut events: Vec<_> = delivery_events(bond, delivery)
+        .into_iter()
+        .map(|(d, c, p)| (t(origin, d), c, p))
+        .collect();
     for &k in credit
         .pillar_times
         .iter()

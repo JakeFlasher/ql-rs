@@ -43,7 +43,7 @@ pub struct FdValuation {
     pub theta: f64,
 }
 
-fn build_aligned_time_steps(
+pub(crate) fn build_aligned_time_steps(
     expiry: f64,
     nt: usize,
     mandatory_times: &[f64],
@@ -223,7 +223,7 @@ fn damp_steps_1d(scheme: Fd1dScheme) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rollback_1d_tridiag(
+pub(crate) fn rollback_1d_tridiag(
     u: &mut Vec<f64>,
     op: &TridiagOp1D<f64>,
     steps: &[(f64, f64, bool)],
@@ -2421,9 +2421,9 @@ impl Default for FdShoutSpec {
     }
 }
 
-/// Price a Black–Scholes Shout option where the holder may "shout" once at $t^* \in [0, T]$,
-/// locking in discounted intrinsic $e^{-r(T-t^*)}(S_{t^*} - K)$ (for call) or $e^{-r(T-t^*)}(K - S_{t^*})$
-/// (for put) plus an at-the-money European option struck at $S_{t^*}$ (`FdBlackScholesShoutEngine`).
+/// QuantLib's escrowed *residual-ATM* shout convention: discounted signed
+/// quoted-spot intrinsic plus an ATM option struck on the residual equity.
+/// For a terminal floor on the quoted underlying see `price_dated_equity_shout`.
 pub fn price_fd_black_scholes_shout(spec: &FdShoutSpec) -> Result<FdValuation, PdeError> {
     if ![
         spec.spot,
@@ -2549,25 +2549,13 @@ pub fn price_fd_black_scholes_shout(spec: &FdShoutSpec) -> Result<FdValuation, P
     let steps =
         build_aligned_time_steps(spec.expiry, spec.nt, &mandatory, damp_steps_1d(spec.scheme));
 
-    let ds_lo = s_nodes[1] - s_nodes[0];
-    let ds_hi = s_nodes[nx - 1] - s_nodes[nx - 2];
-    let half_v = 0.5 * spec.sigma * spec.sigma;
-    let mu = spec.rate - spec.div - half_v;
-
-    let mut op = TridiagOp1D::new(nx);
-    let c0 = (spec.rate - spec.div) * s_nodes[0] / ds_lo;
-    op.lower[0] = 0.0;
-    op.diag[0] = -c0 - spec.rate;
-    op.upper[0] = c0;
-    for i in 1..nx - 1 {
-        op.lower[i] = mu * grid.first_minus[i] + half_v * grid.second_minus[i];
-        op.diag[i] = mu * grid.first_zero[i] + half_v * grid.second_zero[i] - spec.rate;
-        op.upper[i] = mu * grid.first_plus[i] + half_v * grid.second_plus[i];
-    }
-    let cn = (spec.rate - spec.div) * s_nodes[nx - 1] / ds_hi;
-    op.lower[nx - 1] = -cn;
-    op.diag[nx - 1] = cn - spec.rate;
-    op.upper[nx - 1] = 0.0;
+    let op = black_log_operator(
+        &grid,
+        &s_nodes,
+        spec.rate,
+        spec.div,
+        0.5 * spec.sigma * spec.sigma,
+    );
 
     let (prev_u, last_dt) = rollback_1d_tridiag(
         &mut u,
@@ -2602,4 +2590,34 @@ pub fn price_fd_black_scholes_shout(spec: &FdShoutSpec) -> Result<FdValuation, P
         gamma: (dxx - dx) / (s0_diffused * s0_diffused),
         theta: (prev_price - price) / last_dt,
     })
+}
+
+pub(crate) fn black_log_operator(
+    grid: &SinhGrid1D,
+    s_nodes: &[f64],
+    rate: f64,
+    div: f64,
+    half_v: f64,
+) -> TridiagOp1D<f64> {
+    let nx = s_nodes.len();
+    let ds_lo = s_nodes[1] - s_nodes[0];
+    let ds_hi = s_nodes[nx - 1] - s_nodes[nx - 2];
+    let mu = rate - div - half_v;
+
+    let mut op = TridiagOp1D::new(nx);
+    let c0 = (rate - div) * s_nodes[0] / ds_lo;
+    op.lower[0] = 0.0;
+    op.diag[0] = -c0 - rate;
+    op.upper[0] = c0;
+    for i in 1..nx - 1 {
+        op.lower[i] = mu * grid.first_minus[i] + half_v * grid.second_minus[i];
+        op.diag[i] = mu * grid.first_zero[i] + half_v * grid.second_zero[i] - rate;
+        op.upper[i] = mu * grid.first_plus[i] + half_v * grid.second_plus[i];
+    }
+    let cn = (rate - div) * s_nodes[nx - 1] / ds_hi;
+    op.lower[nx - 1] = -cn;
+    op.diag[nx - 1] = cn - rate;
+    op.upper[nx - 1] = 0.0;
+
+    op
 }

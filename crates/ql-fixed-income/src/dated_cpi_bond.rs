@@ -441,3 +441,5 @@ impl ProjectedCpiBond<f64> {
             .map_err(|_| DatedCpiBondError::UnidentifiableYield)
     }
 }
+
+mod income_source;

@@ -10,3 +10,6 @@ pub use tape::*;
 
 pub mod checkpointing;
 pub use checkpointing::*;
+
+mod products;
+pub use products::sum_products;

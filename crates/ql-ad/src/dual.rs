@@ -276,10 +276,7 @@ fn exp_coefficient(x: f64) -> ScaledJetCoeff {
     if !x.is_finite() || x.abs() > 4096.0 {
         return ScaledJetCoeff::from_f64(x.exp());
     }
-    let k = (x * std::f64::consts::LOG2_E).round() as i32;
-    let r =
-        (x - f64::from(k) * 0.693_147_180_369_123_8) - f64::from(k) * 1.908_214_929_270_587_7e-10;
-    ScaledJetCoeff::from_f64(r.exp()).scale_exp2(i64::from(k))
+    ScaledJetCoeff::from_log_product(1., x)
 }
 
 #[inline]
@@ -592,6 +589,9 @@ impl<const N: usize> Div<f64> for Dual<N> {
     }
 }
 impl<const N: usize> Real for Dual<N> {
+    fn sum_products<const M: usize>(terms: &[(ScaledJetCoeff, [Self; M])]) -> Self {
+        crate::products::first(terms)
+    }
     #[inline]
     fn needs_second_order() -> bool {
         false
@@ -1257,6 +1257,9 @@ impl<const N: usize> Div<f64> for Dual2<N> {
     }
 }
 impl<const N: usize> Real for Dual2<N> {
+    fn sum_products<const M: usize>(terms: &[(ScaledJetCoeff, [Self; M])]) -> Self {
+        crate::products::second(terms)
+    }
     fn lift_jet2_fn(
         inputs: &[Self],
         value: f64,

@@ -515,3 +515,39 @@ fn heston_geom_asian_long_maturity_sheet_continuity_and_zero_vol_of_vol_ad() {
     assert!(c_cont0.all_lanes_finite() && c_cont0.val > 0.0);
     assert!(c_discr0.all_lanes_finite() && c_discr0.val > 0.0);
 }
+
+#[test]
+fn discrete_geom_asian_nonpositive_strike_with_positive_vol_of_vol_is_exact() {
+    let p = HestonParams {
+        v0: 0.06,
+        kappa: 1.5,
+        theta: 0.05,
+        sigma_v: 0.45,
+        rho: -0.65,
+    };
+    let ts = [0.25, 0.5, 0.75, 1.0];
+    let carries = ts.map(|t| (0.04 - 0.015) * t);
+    let ref_zero = GeometricHestonAsian {
+        spot: 100.0,
+        strike: 0.0,
+        expiry_time: 1.0,
+        payment_time: 1.0,
+        discount_expiry: (-0.04_f64).exp(),
+        discount_payment: (-0.04_f64).exp(),
+        observed_count: 0,
+        observed_log_sum: 0.0,
+        fixing_times: &ts,
+        fixing_log_carries: &carries,
+    }
+    .price(&p, true, ForwardStartIntegration::default())
+    .unwrap();
+    let df = (-0.04_f64).exp();
+    for k in [0.0, -12.5] {
+        let put =
+            price_heston_discrete_geom_asian(&p, 100.0, k, 1.0, &ts, 0, 1.0, 0.04, 0.015, false);
+        let call =
+            price_heston_discrete_geom_asian(&p, 100.0, k, 1.0, &ts, 0, 1.0, 0.04, 0.015, true);
+        assert_eq!(put, 0.0);
+        assert!((call - (ref_zero.price - df * k)).abs() < 1e-12);
+    }
+}

@@ -291,3 +291,33 @@ fn single_stub_rolls_both_references_and_zero_gearing_is_fixed_cash() {
             .is_err()
     );
 }
+
+#[test]
+fn standalone_ibor_leg_distinguishes_principal_only_from_missing_schedule() {
+    let cal = Arc::new(BitsetCalendar::target());
+    let mut schedule = ql_time::Schedule {
+        dates: std::iter::once(d(5, 17)).collect(),
+        is_regular: Default::default(),
+        convention: B::ModifiedFollowing,
+        calendar: cal.clone(),
+        end_of_month: false,
+    };
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: B::Following,
+        lag_business_days: 2,
+    };
+    let resolve = |s: &ql_time::Schedule| {
+        resolve_ibor_leg(
+            s,
+            Period::Months(3),
+            &DayCounter::Act360,
+            pay,
+            Arc::new(RateIndex::euribor(Period::Months(3)).unwrap()),
+            IborCouponConvention::default(),
+        )
+    };
+    assert!(resolve(&schedule).unwrap().is_empty());
+    schedule.dates.clear();
+    assert!(resolve(&schedule).is_err());
+}

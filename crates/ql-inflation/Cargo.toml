@@ -9,6 +9,8 @@ categories = ["finance"]
 [dependencies]
 thiserror.workspace = true
 nalgebra.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
 ql-ad.workspace = true
 ql-curves.workspace = true
 ql-vol.workspace = true

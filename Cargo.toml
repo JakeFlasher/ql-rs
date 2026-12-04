@@ -40,6 +40,10 @@ smallvec = { version = "1", features = ["serde"] }
 nalgebra = "0.34"
 libm = "0.2.16"
 sobol = "=1.0.2"
+microlp = { version = "0.8", default-features = false }
+num-bigint = "0.4"
+num-rational = "0.4"
+num-traits = "0.2"
 implied-vol = { path = "repos/implied-vol", features = ["fma"] }
 volsurf = { path = "repos/volsurf", features = ["parallel"] }
 ql-time = { path = "crates/ql-time" }

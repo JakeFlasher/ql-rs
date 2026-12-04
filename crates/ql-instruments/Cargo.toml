@@ -8,6 +8,8 @@ keywords = ["finance", "quantitative"]
 categories = ["finance", "mathematics"]
 [dependencies]
 thiserror.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
 serde.workspace = true
 ql-ad.workspace = true
 ql-time.workspace = true

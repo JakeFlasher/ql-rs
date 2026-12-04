@@ -1,5 +1,8 @@
 //! Dated fixed versus overnight-indexed swaps. Rates and spreads are annual decimal rates.
 
+mod build;
+pub use build::*;
+
 use crate::{
     OvernightConvention, OvernightCoupon, OvernightCouponError, OvernightMarket, SwapType,
 };
@@ -219,56 +222,73 @@ impl DatedOisSwap {
         fixed_rate: f64,
         gearing: f64,
     ) -> Result<f64, DatedOisError> {
-        let value = |s| self.price(market, discount, clock, dates, fixed_rate, gearing, s);
-        let zero = value(0.)?;
+        self.par_spread_with_risk(market, discount, clock, dates, fixed_rate, gearing)
+    }
+
+    /// The spread that reprices entitled cash. External spread is affine;
+    /// daily spread uses the joint positive-factor equation and its implicit
+    /// sensitivities to fixings, forwarding, discounting and contractual rates.
+    pub fn par_spread_with_risk<
+        T: Real,
+        F: YieldTermStructure<T> + ?Sized,
+        D: YieldTermStructure<T> + ?Sized,
+    >(
+        &self,
+        market: &OvernightMarket<'_, F>,
+        discount: &D,
+        clock: &DayCounter,
+        dates: OisValuationDates,
+        fixed_rate: T,
+        gearing: T,
+    ) -> Result<T, DatedOisError> {
         if !self.daily_spread {
-            return zero.fair_external_spread.ok_or(DatedOisError::NoParSpread);
+            return self
+                .price(
+                    market,
+                    discount,
+                    clock,
+                    dates,
+                    fixed_rate,
+                    gearing,
+                    T::zero(),
+                )?
+                .fair_external_spread
+                .ok_or(DatedOisError::NoParSpread);
         }
-        if gearing == 0.
-            || !self.overnight.iter().any(|c| {
-                c.payment_date() > dates.settlement
-                    || (dates.include_settlement_payments && c.payment_date() == dates.settlement)
-            })
+        if !dates.valid(market.as_of, discount.reference_date())
+            || !fixed_rate.all_lanes_finite()
+            || !gearing.all_lanes_finite()
         {
+            return Err(DatedOisError::InvalidTerms);
+        }
+        let df = CashflowDiscount::new(discount, clock, dates.npv_date)?;
+        // Both legs of this OIS have the same notional; cancel it before
+        // asking for a spread, rather than dividing rounded currency annuities.
+        let ann = df.fixed_annuity_on(
+            self.fixed.iter().map(|p| (p.payment_date, p.fraction)),
+            1.,
+            dates,
+        )?;
+        if gearing.val() == 0. {
             return Err(DatedOisError::NoParSpread);
         }
-        if zero.npv == 0. {
-            return Ok(0.);
+        let mut periods = Vec::new();
+        for c in self.overnight.iter().filter(|c| {
+            dates.entitled(c.payment_date())
+                && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
+        }) {
+            periods.push((df.at(c.payment_date())?, c.daily_spread_accrual(market)?));
         }
-        // In the positive-factor domain the daily product is strictly
-        // increasing in spread. Retain the feasible end of every interval.
-        let side = if self.side == SwapType::Payer {
-            1.
+        let cash = ann * fixed_rate;
+        let target = if cash.all_lanes_finite() {
+            cash / gearing
         } else {
-            -1.
+            ann * (fixed_rate / gearing)
         };
-        let root = crate::dated_swap_helper::solve_monotone_spread_brent(
-            zero.npv,
-            -side * gearing.signum() * zero.npv.signum(),
-            150,
-            DatedOisError::NoParSpread,
-            |trial| match value(trial) {
-                Ok(v) => Ok(Some(v.npv)),
-                Err(
-                    DatedOisError::InvalidValue
-                    | DatedOisError::Coupon(
-                        OvernightCouponError::InvalidValue | OvernightCouponError::InvalidGrowth,
-                    ),
-                ) => Ok(None),
-                Err(e) => Err(e),
-            },
-        )?;
-        let checked = value(root)?;
-        let scale = zero
-            .fixed_leg_npv
-            .abs()
-            .max(zero.overnight_leg_npv.abs())
-            .max(checked.overnight_leg_npv.abs());
-        if checked.npv.abs() <= 1e-12 * scale {
-            Ok(root)
-        } else {
-            Err(DatedOisError::NoParSpread)
+        if !target.all_lanes_finite() {
+            return Err(DatedOisError::InvalidValue);
         }
+        crate::implied_daily_spread(&periods, target)?.ok_or(DatedOisError::NoParSpread)
     }
 }
 

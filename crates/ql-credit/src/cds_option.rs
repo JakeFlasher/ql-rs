@@ -1223,6 +1223,10 @@ pub struct BrigoAlfonsiShiftedCirStochasticIntensityReport<T: Real = f64> {
     pub default_protection_leg_pv: T,
 }
 
+/// Legacy four-interval illustration with clipped inputs and a heuristic
+/// correlation multiplier. It is not a calibrated two-factor SSRD model or an
+/// issued CDS price. For independent rates and actual cash dates use
+/// [`crate::price_dated_affine_cds`].
 pub fn evaluate_brigo_alfonsi_shifted_cir_stochastic_intensity_cds<T: Real>(
     spec: &BrigoAlfonsiShiftedCirStochasticIntensitySpec<T>,
 ) -> BrigoAlfonsiShiftedCirStochasticIntensityReport<T> {
@@ -1277,15 +1281,11 @@ pub fn evaluate_brigo_alfonsi_shifted_cir_stochastic_intensity_cds<T: Real>(
         let q_j = cir_surv(tj);
         let df_mid = (-r * t_mid).exp();
 
-        // Brigo & Alfonsi (2005, Section 3) / Brigo & Mercurio (2006, Ch. 22) SSRD covariance:
-        // With B_kappa(t) = (1 - e^{-kappa t}) / kappa and C_kappa(t) = int_0^t (t - u) e^{-kappa(t - u)} du = (t - B_kappa(t)) / kappa,
-        // Cov(-int_0^t r_s ds, -int_0^t y_s ds) = rho * sig_r * sigma * sqrt(y_0) * (0.5 * t^2 - C_kappa(t)) / kappa:
+        // Historical frozen-state score, not a joint rates/credit covariance.
         let b_kappa = (T::one() - (-kappa * t_mid).exp()) / kappa;
         let c_kappa = (t_mid - b_kappa) / kappa;
         let i_kappa = (T::from_f64(0.5) * t_mid * t_mid - c_kappa) / kappa;
         let surv_cov = (rho_sigr_sig_sqrty0 * i_kappa).exp();
-        // In protection leg E[exp(-int_0^t (r_s + lam_s) ds) lam_t], conditioning on exp(-int_0^t r_s ds)
-        // shifts E^T[lam_t] by Cov(-int_0^t r_s ds, lam_t) = -rho * sig_r * sigma * sqrt(y_0) * C_kappa(t):
         let prot_girsanov_mult = (-rho_sigr_sig_sqrty0 * c_kappa / lam_init).exp();
 
         let dq = prev_q - q_j;

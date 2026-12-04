@@ -117,8 +117,60 @@ impl<T: Real> DatedCpiOption<T> {
             is_cap: t.is_cap,
         })
     }
+    /// Detach or reseed the same validated terms for quote inversion.
+    pub(crate) fn map_values<U: Real>(&self, mut f: impl FnMut(T) -> U) -> DatedCpiOption<U> {
+        DatedCpiOption {
+            index: self.index.clone(),
+            start: self.start,
+            end: self.end,
+            payment: self.payment,
+            years: self.years,
+            base: match self.base {
+                CpiOptionBase::Explicit(x) => CpiOptionBase::Explicit(f(x)),
+                CpiOptionBase::KnownStart => CpiOptionBase::KnownStart,
+            },
+            annual_strike: f(self.annual_strike),
+            notional: f(self.notional),
+            is_cap: self.is_cap,
+        }
+    }
     pub fn observation(&self) -> CpiObservation {
         self.end
+    }
+    pub fn index(&self) -> &MonthlyCpiIndex {
+        &self.index
+    }
+    pub fn start_observation(&self) -> CpiObservation {
+        self.start
+    }
+    pub fn payment(&self) -> Date {
+        self.payment
+    }
+    pub fn years(&self) -> f64 {
+        self.years
+    }
+    pub fn annual_strike(&self) -> T {
+        self.annual_strike
+    }
+    pub fn notional(&self) -> T {
+        self.notional
+    }
+    pub fn is_cap(&self) -> bool {
+        self.is_cap
+    }
+    /// The original contractual base or its published observation; a
+    /// projected denominator would require a separate joint law.
+    pub fn known_base(
+        &self,
+        as_of: Date,
+        history: &MonthlyCpiHistory,
+    ) -> Result<T, DatedCpiOptionError> {
+        match self.base {
+            CpiOptionBase::Explicit(v) => Ok(v),
+            CpiOptionBase::KnownStart => self.start.level(&self.index, as_of, history, |_| {
+                Err(DatedCpiOptionError::UnknownBase)
+            }),
+        }
     }
     #[allow(clippy::too_many_arguments)]
     pub fn price<D: YieldTermStructure<T> + ?Sized>(
@@ -141,12 +193,7 @@ impl<T: Real> DatedCpiOption<T> {
                 npv: T::zero(),
             });
         }
-        let base = match self.base {
-            CpiOptionBase::Explicit(v) => v,
-            CpiOptionBase::KnownStart => self
-                .start
-                .level(&self.index, as_of, history, |_| Err(E::UnknownBase))?,
-        };
+        let base = self.known_base(as_of, history)?;
         let log_strike = self.annual_strike.ln_1p() * self.years;
         let gross_strike = log_strike.exp();
         if !gross_strike.all_lanes_finite() || gross_strike.val() <= 0. {
