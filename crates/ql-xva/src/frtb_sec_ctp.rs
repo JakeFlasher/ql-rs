@@ -681,6 +681,114 @@ fn offset_tranche_slices_real<T: Real>(
     }
 }
 
+fn build_slice_graph(
+    pairs: impl IntoIterator<Item = (f64, f64)>,
+) -> (Vec<f64>, Vec<(usize, usize)>, Vec<usize>) {
+    let pairs: Vec<(f64, f64)> = pairs.into_iter().collect();
+    let mut endpoints = Vec::with_capacity(pairs.len() * 2);
+    for &(a, d) in &pairs {
+        endpoints.push(a);
+        endpoints.push(d);
+    }
+    let nodes = build_pool_nodes(&endpoints);
+    let mut slice_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut slice_edges: Vec<(usize, usize)> = Vec::new();
+    let mut pos_slice_idx = Vec::with_capacity(pairs.len());
+    for (a, d) in pairs {
+        let u = find_node_idx(&nodes, a);
+        let v = find_node_idx(&nodes, d);
+        let e = *slice_map.entry((u, v)).or_insert_with(|| {
+            let id = slice_edges.len();
+            slice_edges.push((u, v));
+            id
+        });
+        pos_slice_idx.push(e);
+    }
+    (nodes, slice_edges, pos_slice_idx)
+}
+
+#[inline]
+fn scale_proportional_jtd<T: Real>(gross: T, rem: T, init: T) -> T {
+    if rem.val() <= 0.0 || init.val() <= 0.0 {
+        T::zero()
+    } else if rem.val() == init.val() {
+        gross
+    } else {
+        gross * exact_quotient(rem, init)
+    }
+}
+
+fn min_sn_replication_real<T: Real>(
+    has_complete_sn: bool,
+    sn_by_name: &BTreeMap<&str, (f64, Vec<usize>)>,
+    sn_rem: &BTreeMap<&str, T>,
+) -> T {
+    if !has_complete_sn {
+        return T::zero();
+    }
+    let mut iter = sn_by_name.iter();
+    let (first_cid, (first_w, _)) = iter.next().unwrap();
+    let mut m = sn_rem[first_cid] / *first_w;
+    for (cid, (w, _)) in iter {
+        m = m.min_val(sn_rem[cid] / *w);
+    }
+    m
+}
+
+fn offset_sn_rep_vs_index_real<'a, T: Real>(
+    sn_rep: &mut T,
+    idx_rem: &mut T,
+    sn_rem: &mut BTreeMap<&'a str, T>,
+    sn_by_name: &BTreeMap<&'a str, (f64, Vec<usize>)>,
+) {
+    if sn_rep.val() > 0.0 && idx_rem.val() > 0.0 {
+        let flow = sn_rep.min_val(*idx_rem);
+        *idx_rem = (*idx_rem - flow).max_val(T::zero());
+        *sn_rep = (*sn_rep - flow).max_val(T::zero());
+        for (&cid, (w, _)) in sn_by_name {
+            let cur = sn_rem[cid];
+            sn_rem.insert(cid, (cur - flow * *w).max_val(T::zero()));
+        }
+    }
+}
+
+fn offset_full_partition_real<'a, T: Real>(
+    full_paths: &[Vec<usize>],
+    tr_rem: &mut [T],
+    idx_rem: &mut T,
+    sn_rep: &mut T,
+    sn_rem: &mut BTreeMap<&'a str, T>,
+    sn_by_name: &BTreeMap<&'a str, (f64, Vec<usize>)>,
+    has_complete_sn: bool,
+) {
+    for p in full_paths {
+        let opp_cap = *idx_rem + *sn_rep;
+        if opp_cap.val() <= 0.0 {
+            break;
+        }
+        let mut path_cap = tr_rem[p[0]];
+        for &ei in &p[1..] {
+            path_cap = path_cap.min_val(tr_rem[ei]);
+        }
+        let flow = path_cap.min_val(opp_cap);
+        if flow.val() > 0.0 {
+            for &ei in p {
+                tr_rem[ei] = (tr_rem[ei] - flow).max_val(T::zero());
+            }
+            let use_idx = flow.min_val(*idx_rem);
+            *idx_rem = (*idx_rem - use_idx).max_val(T::zero());
+            let use_sn = (flow - use_idx).max_val(T::zero());
+            if use_sn.val() > 0.0 && has_complete_sn {
+                *sn_rep = (*sn_rep - use_sn).max_val(T::zero());
+                for (&cid, (w, _)) in sn_by_name {
+                    let cur = sn_rem[cid];
+                    sn_rem.insert(cid, (cur - use_sn * *w).max_val(T::zero()));
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // 2. MAR22.27-35 Securitization Non-CTP Default Risk Charge
 // ============================================================================
@@ -908,26 +1016,12 @@ pub fn try_compute_frtb_sec_non_ctp_drc<T: Real>(
     let mut net_scaled_mag = gross_scaled_jtds.clone();
 
     for indices in by_pool.values() {
-        let mut endpoints = Vec::with_capacity(indices.len() * 2);
-        for &idx in indices {
-            endpoints.push(spec.positions[idx].attachment.val());
-            endpoints.push(spec.positions[idx].detachment.val());
-        }
-        let nodes = build_pool_nodes(&endpoints);
-
-        let mut slice_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-        let mut slice_edges: Vec<(usize, usize)> = Vec::new();
-        let mut pos_slice_idx = Vec::with_capacity(indices.len());
-        for &idx in indices {
-            let u = find_node_idx(&nodes, spec.positions[idx].attachment.val());
-            let v = find_node_idx(&nodes, spec.positions[idx].detachment.val());
-            let e = *slice_map.entry((u, v)).or_insert_with(|| {
-                let id = slice_edges.len();
-                slice_edges.push((u, v));
-                id
-            });
-            pos_slice_idx.push(e);
-        }
+        let (nodes, slice_edges, pos_slice_idx) = build_slice_graph(indices.iter().map(|&idx| {
+            (
+                spec.positions[idx].attachment.val(),
+                spec.positions[idx].detachment.val(),
+            )
+        }));
 
         let num_slices = slice_edges.len();
         let mut init_long = vec![T::zero(); num_slices];
@@ -952,13 +1046,7 @@ pub fn try_compute_frtb_sec_non_ctp_drc<T: Real>(
             } else {
                 (rem_short[e], init_short[e])
             };
-            net_scaled_mag[idx] = if rem.val() <= 0.0 || init.val() <= 0.0 {
-                T::zero()
-            } else if rem.val() == init.val() {
-                gross_scaled_jtds[idx]
-            } else {
-                gross_scaled_jtds[idx] * exact_quotient(rem, init)
-            };
+            net_scaled_mag[idx] = scale_proportional_jtd(gross_scaled_jtds[idx], rem, init);
         }
     }
 
@@ -1388,85 +1476,36 @@ pub fn try_compute_frtb_ctp_drc<T: Real>(
         let sn_weight_sum: f64 = sn_by_name.values().map(|(w, _)| *w).sum();
         let has_complete_sn = !sn_by_name.is_empty() && (sn_weight_sum - 1.0).abs() <= 1e-7;
 
-        let mut sn_rep_long = if has_complete_sn {
-            let mut iter = sn_by_name.iter();
-            let (first_cid, (first_w, _)) = iter.next().unwrap();
-            let mut m = sn_rem_long[first_cid] / *first_w;
-            for (cid, (w, _)) in iter {
-                m = m.min_val(sn_rem_long[cid] / *w);
-            }
-            m
-        } else {
-            T::zero()
-        };
-        let mut sn_rep_short = if has_complete_sn {
-            let mut iter = sn_by_name.iter();
-            let (first_cid, (first_w, _)) = iter.next().unwrap();
-            let mut m = sn_rem_short[first_cid] / *first_w;
-            for (cid, (w, _)) in iter {
-                m = m.min_val(sn_rem_short[cid] / *w);
-            }
-            m
-        } else {
-            T::zero()
-        };
+        let mut sn_rep_long = min_sn_replication_real(has_complete_sn, &sn_by_name, &sn_rem_long);
+        let mut sn_rep_short = min_sn_replication_real(has_complete_sn, &sn_by_name, &sn_rem_short);
 
         // Offset complete single-name index replication against opposing untranched index (`MAR22.41`).
-        if sn_rep_long.val() > 0.0 && idx_rem_short.val() > 0.0 {
-            let flow = sn_rep_long.min_val(idx_rem_short);
-            idx_rem_short = (idx_rem_short - flow).max_val(T::zero());
-            sn_rep_long = (sn_rep_long - flow).max_val(T::zero());
-            for (cid, (w, _)) in &sn_by_name {
-                let cur = sn_rem_long[cid];
-                sn_rem_long.insert(cid, (cur - flow * *w).max_val(T::zero()));
-            }
-        }
-        if sn_rep_short.val() > 0.0 && idx_rem_long.val() > 0.0 {
-            let flow = sn_rep_short.min_val(idx_rem_long);
-            idx_rem_long = (idx_rem_long - flow).max_val(T::zero());
-            sn_rep_short = (sn_rep_short - flow).max_val(T::zero());
-            for (cid, (w, _)) in &sn_by_name {
-                let cur = sn_rem_short[cid];
-                sn_rem_short.insert(cid, (cur - flow * *w).max_val(T::zero()));
-            }
-        }
+        offset_sn_rep_vs_index_real(
+            &mut sn_rep_long,
+            &mut idx_rem_short,
+            &mut sn_rem_long,
+            &sn_by_name,
+        );
+        offset_sn_rep_vs_index_real(
+            &mut sn_rep_short,
+            &mut idx_rem_long,
+            &mut sn_rem_short,
+            &sn_by_name,
+        );
 
         // 3. Tranche identical & contiguous synthesis (`MAR22.40`) + `[0, 1]` index replication (`MAR22.41`).
         if !tranche_pos.is_empty() {
-            let mut endpoints = Vec::with_capacity(tranche_pos.len() * 2);
-            for &idx in &tranche_pos {
-                if let FrtbCtpInstrumentKind::Tranche {
-                    attachment,
-                    detachment,
-                    ..
-                } = &spec.positions[idx].instrument
-                {
-                    endpoints.push(attachment.val());
-                    endpoints.push(detachment.val());
-                }
-            }
-            let nodes = build_pool_nodes(&endpoints);
-            let mut slice_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-            let mut slice_edges: Vec<(usize, usize)> = Vec::new();
-            let mut pos_slice_idx = Vec::with_capacity(tranche_pos.len());
-            for &idx in &tranche_pos {
-                let (a_v, d_v) = match &spec.positions[idx].instrument {
-                    FrtbCtpInstrumentKind::Tranche {
-                        attachment,
-                        detachment,
-                        ..
-                    } => (attachment.val(), detachment.val()),
-                    _ => unreachable!(),
-                };
-                let u = find_node_idx(&nodes, a_v);
-                let v = find_node_idx(&nodes, d_v);
-                let e = *slice_map.entry((u, v)).or_insert_with(|| {
-                    let id = slice_edges.len();
-                    slice_edges.push((u, v));
-                    id
-                });
-                pos_slice_idx.push(e);
-            }
+            let (nodes, slice_edges, pos_slice_idx) =
+                build_slice_graph(tranche_pos.iter().map(|&idx| {
+                    match &spec.positions[idx].instrument {
+                        FrtbCtpInstrumentKind::Tranche {
+                            attachment,
+                            detachment,
+                            ..
+                        } => (attachment.val(), detachment.val()),
+                        _ => unreachable!(),
+                    }
+                }));
 
             let num_slices = slice_edges.len();
             let mut tr_init_long = vec![T::zero(); num_slices];
@@ -1496,62 +1535,26 @@ pub fn try_compute_frtb_ctp_drc<T: Real>(
             if covers_zero_to_one {
                 let full_paths =
                     enumerate_simple_paths(nodes.len(), &slice_edges, 0, nodes.len() - 1);
-
                 // Long `[0, 1]` tranche partition vs opposing short untranched index + short complete SN.
-                for p in &full_paths {
-                    let opp_cap = idx_rem_short + sn_rep_short;
-                    if opp_cap.val() <= 0.0 {
-                        break;
-                    }
-                    let mut path_cap = tr_rem_long[p[0]];
-                    for &ei in &p[1..] {
-                        path_cap = path_cap.min_val(tr_rem_long[ei]);
-                    }
-                    let flow = path_cap.min_val(opp_cap);
-                    if flow.val() > 0.0 {
-                        for &ei in p {
-                            tr_rem_long[ei] = (tr_rem_long[ei] - flow).max_val(T::zero());
-                        }
-                        let use_idx = flow.min_val(idx_rem_short);
-                        idx_rem_short = (idx_rem_short - use_idx).max_val(T::zero());
-                        let use_sn = (flow - use_idx).max_val(T::zero());
-                        if use_sn.val() > 0.0 && has_complete_sn {
-                            sn_rep_short = (sn_rep_short - use_sn).max_val(T::zero());
-                            for (cid, (w, _)) in &sn_by_name {
-                                let cur = sn_rem_short[cid];
-                                sn_rem_short.insert(cid, (cur - use_sn * *w).max_val(T::zero()));
-                            }
-                        }
-                    }
-                }
-
+                offset_full_partition_real(
+                    &full_paths,
+                    &mut tr_rem_long,
+                    &mut idx_rem_short,
+                    &mut sn_rep_short,
+                    &mut sn_rem_short,
+                    &sn_by_name,
+                    has_complete_sn,
+                );
                 // Short `[0, 1]` tranche partition vs opposing long untranched index + long complete SN.
-                for p in &full_paths {
-                    let opp_cap = idx_rem_long + sn_rep_long;
-                    if opp_cap.val() <= 0.0 {
-                        break;
-                    }
-                    let mut path_cap = tr_rem_short[p[0]];
-                    for &ei in &p[1..] {
-                        path_cap = path_cap.min_val(tr_rem_short[ei]);
-                    }
-                    let flow = path_cap.min_val(opp_cap);
-                    if flow.val() > 0.0 {
-                        for &ei in p {
-                            tr_rem_short[ei] = (tr_rem_short[ei] - flow).max_val(T::zero());
-                        }
-                        let use_idx = flow.min_val(idx_rem_long);
-                        idx_rem_long = (idx_rem_long - use_idx).max_val(T::zero());
-                        let use_sn = (flow - use_idx).max_val(T::zero());
-                        if use_sn.val() > 0.0 && has_complete_sn {
-                            sn_rep_long = (sn_rep_long - use_sn).max_val(T::zero());
-                            for (cid, (w, _)) in &sn_by_name {
-                                let cur = sn_rem_long[cid];
-                                sn_rem_long.insert(cid, (cur - use_sn * *w).max_val(T::zero()));
-                            }
-                        }
-                    }
-                }
+                offset_full_partition_real(
+                    &full_paths,
+                    &mut tr_rem_short,
+                    &mut idx_rem_long,
+                    &mut sn_rep_long,
+                    &mut sn_rem_long,
+                    &sn_by_name,
+                    has_complete_sn,
+                );
             }
 
             // Scale tranche JTDs proportionally to remaining unhedged slice notional.
@@ -1562,13 +1565,7 @@ pub fn try_compute_frtb_ctp_drc<T: Real>(
                 } else {
                     (tr_rem_short[e], tr_init_short[e])
                 };
-                net_scaled_mag[idx] = if rem.val() <= 0.0 || init.val() <= 0.0 {
-                    T::zero()
-                } else if rem.val() == init.val() {
-                    gross_scaled_jtds[idx]
-                } else {
-                    gross_scaled_jtds[idx] * exact_quotient(rem, init)
-                };
+                net_scaled_mag[idx] = scale_proportional_jtd(gross_scaled_jtds[idx], rem, init);
             }
         }
 
@@ -1579,13 +1576,7 @@ pub fn try_compute_frtb_ctp_drc<T: Real>(
             } else {
                 (idx_rem_short, idx_init_short)
             };
-            net_scaled_mag[idx] = if rem.val() <= 0.0 || init.val() <= 0.0 {
-                T::zero()
-            } else if rem.val() == init.val() {
-                gross_scaled_jtds[idx]
-            } else {
-                gross_scaled_jtds[idx] * exact_quotient(rem, init)
-            };
+            net_scaled_mag[idx] = scale_proportional_jtd(gross_scaled_jtds[idx], rem, init);
         }
 
         // Scale single-name constituent JTDs proportionally to remaining unhedged notional.
@@ -1596,13 +1587,7 @@ pub fn try_compute_frtb_ctp_drc<T: Real>(
                 } else {
                     (sn_rem_short[cid], sn_init_short[cid])
                 };
-                net_scaled_mag[idx] = if rem.val() <= 0.0 || init.val() <= 0.0 {
-                    T::zero()
-                } else if rem.val() == init.val() {
-                    gross_scaled_jtds[idx]
-                } else {
-                    gross_scaled_jtds[idx] * exact_quotient(rem, init)
-                };
+                net_scaled_mag[idx] = scale_proportional_jtd(gross_scaled_jtds[idx], rem, init);
             }
         }
     }
@@ -1934,66 +1919,10 @@ fn validate_psd_corr(
             matrix.len()
         )));
     }
-    for i in 0..expected_n {
-        for j in 0..expected_n {
-            let x = matrix[i][j];
-            if !x.is_finite() || !(-1.0..=1.0).contains(&x) {
-                return Err(FrtbSecCtpError::InvalidCorrelationMatrix(format!(
-                    "{label}: entry ({i},{j})={x} outside [-1, 1]"
-                )));
-            }
-            if i == j && (x - 1.0).abs() > 1e-10 {
-                return Err(FrtbSecCtpError::InvalidCorrelationMatrix(format!(
-                    "{label}: diagonal ({i},{i})={x} must equal 1.0"
-                )));
-            }
-            if (x - matrix[j][i]).abs() > 1e-10 {
-                return Err(FrtbSecCtpError::InvalidCorrelationMatrix(format!(
-                    "{label}: matrix is not symmetric at ({i},{j})"
-                )));
-            }
-        }
-    }
-    let mut l = vec![vec![0.0; expected_n]; expected_n];
-    for i in 0..expected_n {
-        for j in 0..=i {
-            let mut pivot = matrix[i][j];
-            for k in 0..j {
-                pivot -= l[i][k] * l[j][k];
-            }
-            if i == j {
-                if pivot < -1e-10 || !pivot.is_finite() {
-                    return Err(FrtbSecCtpError::InvalidCorrelationMatrix(format!(
-                        "{label}: matrix is not positive semidefinite (pivot={pivot})"
-                    )));
-                }
-                l[i][j] = pivot.max(0.0).sqrt();
-            } else if l[j][j] > 1e-14 {
-                l[i][j] = pivot / l[j][j];
-            } else if pivot.abs() > 1e-10 {
-                return Err(FrtbSecCtpError::InvalidCorrelationMatrix(format!(
-                    "{label}: matrix is not positive semidefinite off-diagonal"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CorrScenario {
-    Low,
-    Medium,
-    High,
-}
-
-#[inline]
-fn scale_corr(rho: f64, scen: CorrScenario) -> f64 {
-    match scen {
-        CorrScenario::Low => (2.0 * rho - 1.0).max(0.75 * rho).clamp(-1.0, 1.0),
-        CorrScenario::Medium => rho.clamp(-1.0, 1.0),
-        CorrScenario::High => (1.25 * rho).clamp(-1.0, 1.0),
-    }
+    crate::frtb::psd_symmetric(matrix, label).map_err(|e| match e {
+        crate::frtb::FrtbSaError::InvalidDimension(msg) => FrtbSecCtpError::DimensionMismatch(msg),
+        _ => FrtbSecCtpError::InvalidCorrelationMatrix(e.to_string()),
+    })
 }
 
 fn validate_sec_sbm_spec<T: Real>(
@@ -2206,10 +2135,33 @@ fn safe_sqrt_nonneg<T: Real>(q: T) -> T {
     if q.val() <= 0.0 { T::zero() } else { q.sqrt() }
 }
 
+fn eval_within_bucket_linear<T: Real>(
+    sens: &[T],
+    weights: &[f64],
+    corr: &[Vec<f64>],
+    scale: f64,
+) -> (T, T) {
+    let n = sens.len();
+    if n == 0 {
+        return (T::zero(), T::zero());
+    }
+    let ws: Vec<T> = sens.iter().zip(weights).map(|(&s, &rw)| s * rw).collect();
+    let s_b = ws.iter().copied().fold(T::zero(), |a, x| a + x);
+    let mut q = T::zero();
+    for i in 0..n {
+        q += ws[i] * ws[i];
+        for j in (i + 1)..n {
+            let rho = crate::frtb::corr_scen(corr[i][j], scale);
+            q += ws[i] * ws[j] * (2.0 * rho);
+        }
+    }
+    (safe_sqrt_nonneg(q), s_b)
+}
+
 fn eval_sec_sbm_scenario<T: Real>(
     spec: &FrtbSecSbmSpec<T>,
     inter_mat: &[Vec<f64>],
-    scen: CorrScenario,
+    scale: f64,
 ) -> FrtbSecSbmScenarioBreakdown<T> {
     let other_b = spec.risk_class.other_bucket_id();
 
@@ -2244,56 +2196,24 @@ fn eval_sec_sbm_scenario<T: Real>(
             continue;
         }
 
-        // Delta within-bucket aggregation.
+        // Delta and Vega within-bucket aggregation.
         let n = b.delta_sensitivities.len();
-        if n == 0 {
-            delta_rows.push((T::zero(), T::zero()));
-        } else {
-            let ws: Vec<T> = b
-                .delta_sensitivities
-                .iter()
-                .zip(&b.delta_risk_weights)
-                .map(|(&s, &rw)| s * rw)
-                .collect();
-            let s_b = ws.iter().copied().fold(T::zero(), |a, x| a + x);
-            let mut q = T::zero();
-            for i in 0..n {
-                q += ws[i] * ws[i];
-                for j in (i + 1)..n {
-                    let rho = scale_corr(b.intra_bucket_corr[i][j], scen);
-                    q += ws[i] * ws[j] * (2.0 * rho);
-                }
-            }
-            delta_rows.push((safe_sqrt_nonneg(q), s_b));
-        }
-
-        // Vega within-bucket aggregation.
-        let m = b.vega_sensitivities.len();
-        if m == 0 {
-            vega_rows.push((T::zero(), T::zero()));
-        } else {
-            let ws: Vec<T> = b
-                .vega_sensitivities
-                .iter()
-                .zip(&b.vega_risk_weights)
-                .map(|(&s, &rw)| s * rw)
-                .collect();
-            let s_b = ws.iter().copied().fold(T::zero(), |a, x| a + x);
-            let mut q = T::zero();
-            for i in 0..m {
-                q += ws[i] * ws[i];
-                for j in (i + 1)..m {
-                    let base_rho = if let Some(ref vc) = b.vega_intra_bucket_corr {
-                        vc[i][j]
-                    } else {
-                        b.intra_bucket_corr[i][j]
-                    };
-                    let rho = scale_corr(base_rho, scen);
-                    q += ws[i] * ws[j] * (2.0 * rho);
-                }
-            }
-            vega_rows.push((safe_sqrt_nonneg(q), s_b));
-        }
+        delta_rows.push(eval_within_bucket_linear(
+            &b.delta_sensitivities,
+            &b.delta_risk_weights,
+            &b.intra_bucket_corr,
+            scale,
+        ));
+        let vega_corr = b
+            .vega_intra_bucket_corr
+            .as_deref()
+            .unwrap_or(&b.intra_bucket_corr);
+        vega_rows.push(eval_within_bucket_linear(
+            &b.vega_sensitivities,
+            &b.vega_risk_weights,
+            vega_corr,
+            scale,
+        ));
 
         // Curvature within-bucket aggregation (`MAR21.98-99`).
         if b.curvature_up_pnl.is_empty() || n == 0 {
@@ -2314,7 +2234,7 @@ fn eval_sec_sbm_scenario<T: Real>(
                     q += pos * pos;
                     for j in (i + 1)..n {
                         if !(xs[i].val() < 0.0 && xs[j].val() < 0.0) {
-                            let rho = scale_corr(b.intra_bucket_corr[i][j], scen);
+                            let rho = crate::frtb::corr_scen(b.intra_bucket_corr[i][j], scale);
                             q += xs[i] * xs[j] * (2.0 * rho * rho);
                         }
                     }
@@ -2363,7 +2283,7 @@ fn eval_sec_sbm_scenario<T: Real>(
                     } else {
                         s_v0
                     };
-                    let gamma = scale_corr(inter_mat[u][v], scen);
+                    let gamma = crate::frtb::corr_scen(inter_mat[u][v], scale);
                     q += s_u * s_v * (2.0 * gamma);
                 }
             }
@@ -2389,7 +2309,7 @@ fn eval_sec_sbm_scenario<T: Real>(
                 for v in (u + 1)..nb {
                     let (_, s_v) = rows[v];
                     if !(s_u.val() < 0.0 && s_v.val() < 0.0) {
-                        let gamma = scale_corr(inter_mat[u][v], scen);
+                        let gamma = crate::frtb::corr_scen(inter_mat[u][v], scale);
                         q += s_u * s_v * (2.0 * gamma * gamma);
                     }
                 }
@@ -2417,9 +2337,9 @@ pub fn try_compute_frtb_sec_sbm<T: Real>(
     spec: &FrtbSecSbmSpec<T>,
 ) -> Result<FrtbSecSbmReport<T>, FrtbSecCtpError> {
     let inter_mat = validate_sec_sbm_spec(spec)?;
-    let low = eval_sec_sbm_scenario(spec, &inter_mat, CorrScenario::Low);
-    let medium = eval_sec_sbm_scenario(spec, &inter_mat, CorrScenario::Medium);
-    let high = eval_sec_sbm_scenario(spec, &inter_mat, CorrScenario::High);
+    let low = eval_sec_sbm_scenario(spec, &inter_mat, 0.75);
+    let medium = eval_sec_sbm_scenario(spec, &inter_mat, 1.0);
+    let high = eval_sec_sbm_scenario(spec, &inter_mat, 1.25);
 
     for sc in [&low, &medium, &high] {
         if !sc.delta.all_lanes_finite()
@@ -3131,6 +3051,104 @@ fn offset_tranche_slices_iv(
     Ok(())
 }
 
+fn min_sn_replication_iv(
+    has_complete_sn: bool,
+    sn_by_name: &BTreeMap<String, (f64, Vec<usize>)>,
+    sn_rem: &BTreeMap<String, Iv>,
+) -> Result<Iv, FrtbSecCtpError> {
+    if !has_complete_sn {
+        return Ok(Iv::zero());
+    }
+    let div_w = |iv: Iv, w: f64| -> Result<Iv, FrtbSecCtpError> {
+        Iv::new(div_dn(iv.lo, w)?.max(0.0), div_up(iv.hi, w)?)
+    };
+    let mut it = sn_by_name.iter();
+    let (fc, (fw, _)) = it.next().unwrap();
+    let mut m = div_w(sn_rem[fc], *fw)?;
+    for (c, (w, _)) in it {
+        m = m.min_iv(div_w(sn_rem[c], *w)?);
+    }
+    Ok(m)
+}
+
+fn offset_sn_rep_vs_index_iv(
+    sn_rep: &mut Iv,
+    idx_rem: &mut Iv,
+    sn_rem: &mut BTreeMap<String, Iv>,
+    sn_by_name: &BTreeMap<String, (f64, Vec<usize>)>,
+) -> Result<(), FrtbSecCtpError> {
+    if sn_rep.hi > 0.0 && idx_rem.hi > 0.0 {
+        let flow = sn_rep.min_iv(*idx_rem);
+        *idx_rem = idx_rem.sub_nonneg(flow)?;
+        *sn_rep = sn_rep.sub_nonneg(flow)?;
+        for (c, (w, _)) in sn_by_name {
+            let next = sn_rem[c].sub_nonneg(flow.scale_scalar(*w)?)?;
+            sn_rem.insert(c.clone(), next);
+        }
+    }
+    Ok(())
+}
+
+fn offset_full_partition_iv(
+    full_paths: &[Vec<usize>],
+    tr_rem: &mut [Iv],
+    idx_rem: &mut Iv,
+    sn_rep: &mut Iv,
+    sn_rem: &mut BTreeMap<String, Iv>,
+    sn_by_name: &BTreeMap<String, (f64, Vec<usize>)>,
+    has_complete_sn: bool,
+) -> Result<(), FrtbSecCtpError> {
+    for p in full_paths {
+        let opp = idx_rem.add(*sn_rep)?;
+        if opp.hi <= 0.0 {
+            break;
+        }
+        let mut pcap = tr_rem[p[0]];
+        for &ei in &p[1..] {
+            pcap = pcap.min_iv(tr_rem[ei]);
+        }
+        let flow = pcap.min_iv(opp);
+        if flow.hi > 0.0 {
+            for &ei in p {
+                tr_rem[ei] = tr_rem[ei].sub_nonneg(flow)?;
+            }
+            let use_idx = flow.min_iv(*idx_rem);
+            *idx_rem = idx_rem.sub_nonneg(use_idx)?;
+            let use_sn = flow.sub_nonneg(use_idx)?;
+            if use_sn.hi > 0.0 && has_complete_sn {
+                *sn_rep = sn_rep.sub_nonneg(use_sn)?;
+                for (c, (w, _)) in sn_by_name {
+                    let next = sn_rem[c].sub_nonneg(use_sn.scale_scalar(*w)?)?;
+                    sn_rem.insert(c.clone(), next);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scale_share_iv(
+    entry_n: Iv,
+    unit_j: Iv,
+    rem_tot: Iv,
+    init_tot: Iv,
+) -> Result<Iv, FrtbSecCtpError> {
+    if rem_tot.hi <= 0.0 || entry_n.hi <= 0.0 || unit_j.hi <= 0.0 {
+        return Ok(Iv::zero());
+    }
+    let frac_lo = if rem_tot.lo <= 0.0 || init_tot.hi <= 0.0 {
+        0.0
+    } else {
+        div_dn(rem_tot.lo, init_tot.hi)?.clamp(0.0, 1.0)
+    };
+    let frac_hi = if init_tot.lo <= 0.0 {
+        1.0
+    } else {
+        div_up(rem_tot.hi, init_tot.lo)?.clamp(0.0, 1.0)
+    };
+    entry_n.mul(Iv::new(frac_lo, frac_hi)?)?.mul(unit_j)
+}
+
 /// Outward-rounded `((drc_lo, drc_hi), (sbm_lo, sbm_hi))` interval pair returned by
 /// [`enclose_ctp_drc_and_sbm_interval`].
 pub type FrtbCtpDrcAndSbmEnclosure = ((f64, f64), (f64, f64));
@@ -3397,77 +3415,18 @@ pub fn enclose_ctp_drc_and_sbm_interval(
 
         let sn_w_sum: f64 = sn_by_name.values().map(|(w, _)| *w).sum();
         let has_complete_sn = !sn_by_name.is_empty() && (sn_w_sum - 1.0).abs() <= 1e-7;
-        let div_w = |iv: Iv, w: f64| -> Result<Iv, FrtbSecCtpError> {
-            Iv::new(div_dn(iv.lo, w)?.max(0.0), div_up(iv.hi, w)?)
-        };
-        let mut sn_rep_l = if has_complete_sn {
-            let mut it = sn_by_name.iter();
-            let (fc, (fw, _)) = it.next().unwrap();
-            let mut m = div_w(sn_rem_l[fc], *fw)?;
-            for (c, (w, _)) in it {
-                m = m.min_iv(div_w(sn_rem_l[c], *w)?);
-            }
-            m
-        } else {
-            Iv::zero()
-        };
-        let mut sn_rep_s = if has_complete_sn {
-            let mut it = sn_by_name.iter();
-            let (fc, (fw, _)) = it.next().unwrap();
-            let mut m = div_w(sn_rem_s[fc], *fw)?;
-            for (c, (w, _)) in it {
-                m = m.min_iv(div_w(sn_rem_s[c], *w)?);
-            }
-            m
-        } else {
-            Iv::zero()
-        };
+        let mut sn_rep_l = min_sn_replication_iv(has_complete_sn, &sn_by_name, &sn_rem_l)?;
+        let mut sn_rep_s = min_sn_replication_iv(has_complete_sn, &sn_by_name, &sn_rem_s)?;
 
-        if sn_rep_l.hi > 0.0 && idx_rem_s.hi > 0.0 {
-            let flow = sn_rep_l.min_iv(idx_rem_s);
-            idx_rem_s = idx_rem_s.sub_nonneg(flow)?;
-            sn_rep_l = sn_rep_l.sub_nonneg(flow)?;
-            for (c, (w, _)) in &sn_by_name {
-                let next = sn_rem_l[c].sub_nonneg(flow.scale_scalar(*w)?)?;
-                sn_rem_l.insert(c.clone(), next);
-            }
-        }
-        if sn_rep_s.hi > 0.0 && idx_rem_l.hi > 0.0 {
-            let flow = sn_rep_s.min_iv(idx_rem_l);
-            idx_rem_l = idx_rem_l.sub_nonneg(flow)?;
-            sn_rep_s = sn_rep_s.sub_nonneg(flow)?;
-            for (c, (w, _)) in &sn_by_name {
-                let next = sn_rem_s[c].sub_nonneg(flow.scale_scalar(*w)?)?;
-                sn_rem_s.insert(c.clone(), next);
-            }
-        }
+        offset_sn_rep_vs_index_iv(&mut sn_rep_l, &mut idx_rem_s, &mut sn_rem_l, &sn_by_name)?;
+        offset_sn_rep_vs_index_iv(&mut sn_rep_s, &mut idx_rem_l, &mut sn_rem_s, &sn_by_name)?;
 
         if !tr_indices.is_empty() {
-            let mut endpoints = Vec::with_capacity(tr_indices.len() * 2);
-            for &idx in &tr_indices {
-                if let IvCtpKind::Tranche { a, d } = entries[idx].kind {
-                    endpoints.push(a);
-                    endpoints.push(d);
-                }
-            }
-            let nodes = build_pool_nodes(&endpoints);
-            let mut slice_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-            let mut slice_edges: Vec<(usize, usize)> = Vec::new();
-            let mut pos_slice = Vec::with_capacity(tr_indices.len());
-            for &idx in &tr_indices {
-                let (a, d) = match entries[idx].kind {
+            let (nodes, slice_edges, pos_slice) =
+                build_slice_graph(tr_indices.iter().map(|&idx| match entries[idx].kind {
                     IvCtpKind::Tranche { a, d } => (a, d),
                     _ => unreachable!(),
-                };
-                let u = find_node_idx(&nodes, a);
-                let v = find_node_idx(&nodes, d);
-                let e = *slice_map.entry((u, v)).or_insert_with(|| {
-                    let id = slice_edges.len();
-                    slice_edges.push((u, v));
-                    id
-                });
-                pos_slice.push(e);
-            }
+                }));
 
             let num_slices = slice_edges.len();
             let mut tr_init_l = vec![Iv::zero(); num_slices];
@@ -3491,83 +3450,27 @@ pub fn enclose_ctp_drc_and_sbm_interval(
             if covers_01 {
                 let full_paths =
                     enumerate_simple_paths(nodes.len(), &slice_edges, 0, nodes.len() - 1);
-                for p in &full_paths {
-                    let opp = idx_rem_s.add(sn_rep_s)?;
-                    if opp.hi <= 0.0 {
-                        break;
-                    }
-                    let mut pcap = tr_rem_l[p[0]];
-                    for &ei in &p[1..] {
-                        pcap = pcap.min_iv(tr_rem_l[ei]);
-                    }
-                    let flow = pcap.min_iv(opp);
-                    if flow.hi > 0.0 {
-                        for &ei in p {
-                            tr_rem_l[ei] = tr_rem_l[ei].sub_nonneg(flow)?;
-                        }
-                        let use_idx = flow.min_iv(idx_rem_s);
-                        idx_rem_s = idx_rem_s.sub_nonneg(use_idx)?;
-                        let use_sn = flow.sub_nonneg(use_idx)?;
-                        if use_sn.hi > 0.0 && has_complete_sn {
-                            sn_rep_s = sn_rep_s.sub_nonneg(use_sn)?;
-                            for (c, (w, _)) in &sn_by_name {
-                                let next = sn_rem_s[c].sub_nonneg(use_sn.scale_scalar(*w)?)?;
-                                sn_rem_s.insert(c.clone(), next);
-                            }
-                        }
-                    }
-                }
-                for p in &full_paths {
-                    let opp = idx_rem_l.add(sn_rep_l)?;
-                    if opp.hi <= 0.0 {
-                        break;
-                    }
-                    let mut pcap = tr_rem_s[p[0]];
-                    for &ei in &p[1..] {
-                        pcap = pcap.min_iv(tr_rem_s[ei]);
-                    }
-                    let flow = pcap.min_iv(opp);
-                    if flow.hi > 0.0 {
-                        for &ei in p {
-                            tr_rem_s[ei] = tr_rem_s[ei].sub_nonneg(flow)?;
-                        }
-                        let use_idx = flow.min_iv(idx_rem_l);
-                        idx_rem_l = idx_rem_l.sub_nonneg(use_idx)?;
-                        let use_sn = flow.sub_nonneg(use_idx)?;
-                        if use_sn.hi > 0.0 && has_complete_sn {
-                            sn_rep_l = sn_rep_l.sub_nonneg(use_sn)?;
-                            for (c, (w, _)) in &sn_by_name {
-                                let next = sn_rem_l[c].sub_nonneg(use_sn.scale_scalar(*w)?)?;
-                                sn_rem_l.insert(c.clone(), next);
-                            }
-                        }
-                    }
-                }
+                offset_full_partition_iv(
+                    &full_paths,
+                    &mut tr_rem_l,
+                    &mut idx_rem_s,
+                    &mut sn_rep_s,
+                    &mut sn_rem_s,
+                    &sn_by_name,
+                    has_complete_sn,
+                )?;
+                offset_full_partition_iv(
+                    &full_paths,
+                    &mut tr_rem_s,
+                    &mut idx_rem_l,
+                    &mut sn_rep_l,
+                    &mut sn_rem_l,
+                    &sn_by_name,
+                    has_complete_sn,
+                )?;
             }
 
             // Enclose remaining JTD on each tranche entry.
-            let scale_share = |entry_n: Iv,
-                               unit_j: Iv,
-                               rem_tot: Iv,
-                               init_tot: Iv|
-             -> Result<Iv, FrtbSecCtpError> {
-                if rem_tot.hi <= 0.0 || entry_n.hi <= 0.0 || unit_j.hi <= 0.0 {
-                    return Ok(Iv::zero());
-                }
-                let frac_lo = if rem_tot.lo <= 0.0 || init_tot.hi <= 0.0 {
-                    0.0
-                } else {
-                    div_dn(rem_tot.lo, init_tot.hi)?.clamp(0.0, 1.0)
-                };
-                let frac_hi = if init_tot.lo <= 0.0 {
-                    1.0
-                } else {
-                    div_up(rem_tot.hi, init_tot.lo)?.clamp(0.0, 1.0)
-                };
-                let rem_n = entry_n.mul(Iv::new(frac_lo, frac_hi)?)?;
-                rem_n.mul(unit_j)
-            };
-
             for (loc, &idx) in tr_indices.iter().enumerate() {
                 let e = pos_slice[loc];
                 let (rem, init) = if entries[idx].is_long {
@@ -3575,7 +3478,7 @@ pub fn enclose_ctp_drc_and_sbm_interval(
                 } else {
                     (tr_rem_s[e], tr_init_s[e])
                 };
-                rem_jtd_ivs[idx] = scale_share(
+                rem_jtd_ivs[idx] = scale_share_iv(
                     entries[idx].eff_notional,
                     entries[idx].unit_jtd_per_notional,
                     rem,
@@ -3584,31 +3487,13 @@ pub fn enclose_ctp_drc_and_sbm_interval(
             }
         }
 
-        let scale_share =
-            |entry_n: Iv, unit_j: Iv, rem_tot: Iv, init_tot: Iv| -> Result<Iv, FrtbSecCtpError> {
-                if rem_tot.hi <= 0.0 || entry_n.hi <= 0.0 || unit_j.hi <= 0.0 {
-                    return Ok(Iv::zero());
-                }
-                let frac_lo = if rem_tot.lo <= 0.0 || init_tot.hi <= 0.0 {
-                    0.0
-                } else {
-                    div_dn(rem_tot.lo, init_tot.hi)?.clamp(0.0, 1.0)
-                };
-                let frac_hi = if init_tot.lo <= 0.0 {
-                    1.0
-                } else {
-                    div_up(rem_tot.hi, init_tot.lo)?.clamp(0.0, 1.0)
-                };
-                entry_n.mul(Iv::new(frac_lo, frac_hi)?)?.mul(unit_j)
-            };
-
         for &idx in &idx_indices {
             let (rem, init) = if entries[idx].is_long {
                 (idx_rem_l, idx_init_l)
             } else {
                 (idx_rem_s, idx_init_s)
             };
-            rem_jtd_ivs[idx] = scale_share(
+            rem_jtd_ivs[idx] = scale_share_iv(
                 entries[idx].eff_notional,
                 entries[idx].unit_jtd_per_notional,
                 rem,
@@ -3623,7 +3508,7 @@ pub fn enclose_ctp_drc_and_sbm_interval(
                 } else {
                     (sn_rem_s[cid], sn_init_s[cid])
                 };
-                rem_jtd_ivs[idx] = scale_share(
+                rem_jtd_ivs[idx] = scale_share_iv(
                     entries[idx].eff_notional,
                     entries[idx].unit_jtd_per_notional,
                     rem,
@@ -3697,7 +3582,7 @@ pub fn enclose_ctp_drc_and_sbm_interval(
     let h_len = hedge_specs.len();
     let other_b = base_sbm.risk_class.other_bucket_id();
 
-    let enclose_sbm_scenario = |scen: CorrScenario| -> Result<Iv, FrtbSecCtpError> {
+    let enclose_sbm_scenario = |scale: f64| -> Result<Iv, FrtbSecCtpError> {
         let mut delta_k_ivs: Vec<Iv> = Vec::new();
         let mut delta_s_base: Vec<Iv> = Vec::new();
         let mut delta_s_inc: Vec<Vec<Iv>> = vec![Vec::new(); h_len];
@@ -3711,6 +3596,47 @@ pub fn enclose_ctp_drc_and_sbm_interval(
         let mut delta_other_iv = Iv::zero();
         let mut vega_other_iv = Iv::zero();
         let mut curv_other_iv = Iv::zero();
+
+        let enclose_within_linear = |base_ws: &[Iv],
+                                     inc_ws: &[Vec<Iv>],
+                                     corr: &[Vec<f64>],
+                                     k_ivs: &mut Vec<Iv>,
+                                     s_base: &mut Vec<Iv>,
+                                     s_inc: &mut [Vec<Iv>]|
+         -> Result<(), FrtbSecCtpError> {
+            let len = base_ws.len();
+            if len == 0 {
+                k_ivs.push(Iv::zero());
+                s_base.push(Iv::zero());
+                for row in s_inc.iter_mut().take(h_len) {
+                    row.push(Iv::zero());
+                }
+                return Ok(());
+            }
+            let mut r_scen = vec![vec![1.0; len]; len];
+            for i in 0..len {
+                for j in (i + 1)..len {
+                    let c = crate::frtb::corr_scen(corr[i][j], scale);
+                    r_scen[i][j] = c;
+                    r_scen[j][i] = c;
+                }
+            }
+            let q = enclose_affine_quadratic_form(base_ws, inc_ws, &lot_ivs, &r_scen)?;
+            k_ivs.push(q.sqrt_nonneg()?);
+            let mut sb = Iv::zero();
+            for x in base_ws {
+                sb = sb.add(*x)?;
+            }
+            s_base.push(sb);
+            for h in 0..h_len {
+                let mut sh = Iv::zero();
+                for x in &inc_ws[h] {
+                    sh = sh.add(*x)?;
+                }
+                s_inc[h].push(sh);
+            }
+            Ok(())
+        };
 
         for b in &base_sbm.buckets {
             // Collect per-lot increments targeting bucket `b.bucket_id`.
@@ -3814,74 +3740,27 @@ pub fn enclose_ctp_drc_and_sbm_interval(
                 continue;
             }
 
-            // Non-Other Delta within-bucket.
-            if n == 0 {
-                delta_k_ivs.push(Iv::zero());
-                delta_s_base.push(Iv::zero());
-                for row in delta_s_inc.iter_mut().take(h_len) {
-                    row.push(Iv::zero());
-                }
-            } else {
-                let mut r_scen = vec![vec![1.0; n]; n];
-                for i in 0..n {
-                    for j in (i + 1)..n {
-                        let c = scale_corr(b.intra_bucket_corr[i][j], scen);
-                        r_scen[i][j] = c;
-                        r_scen[j][i] = c;
-                    }
-                }
-                let q_d = enclose_affine_quadratic_form(&d_base_ws, &d_inc_ws, &lot_ivs, &r_scen)?;
-                delta_k_ivs.push(q_d.sqrt_nonneg()?);
-                let mut sb = Iv::zero();
-                for x in &d_base_ws {
-                    sb = sb.add(*x)?;
-                }
-                delta_s_base.push(sb);
-                for h in 0..h_len {
-                    let mut sh = Iv::zero();
-                    for x in &d_inc_ws[h] {
-                        sh = sh.add(*x)?;
-                    }
-                    delta_s_inc[h].push(sh);
-                }
-            }
-
-            // Non-Other Vega within-bucket.
-            if m == 0 {
-                vega_k_ivs.push(Iv::zero());
-                vega_s_base.push(Iv::zero());
-                for row in vega_s_inc.iter_mut().take(h_len) {
-                    row.push(Iv::zero());
-                }
-            } else {
-                let mut r_scen = vec![vec![1.0; m]; m];
-                for i in 0..m {
-                    for j in (i + 1)..m {
-                        let base_c = if let Some(ref vc) = b.vega_intra_bucket_corr {
-                            vc[i][j]
-                        } else {
-                            b.intra_bucket_corr[i][j]
-                        };
-                        let c = scale_corr(base_c, scen);
-                        r_scen[i][j] = c;
-                        r_scen[j][i] = c;
-                    }
-                }
-                let q_v = enclose_affine_quadratic_form(&v_base_ws, &v_inc_ws, &lot_ivs, &r_scen)?;
-                vega_k_ivs.push(q_v.sqrt_nonneg()?);
-                let mut sb = Iv::zero();
-                for x in &v_base_ws {
-                    sb = sb.add(*x)?;
-                }
-                vega_s_base.push(sb);
-                for h in 0..h_len {
-                    let mut sh = Iv::zero();
-                    for x in &v_inc_ws[h] {
-                        sh = sh.add(*x)?;
-                    }
-                    vega_s_inc[h].push(sh);
-                }
-            }
+            // Non-Other Delta and Vega within-bucket.
+            enclose_within_linear(
+                &d_base_ws,
+                &d_inc_ws,
+                &b.intra_bucket_corr,
+                &mut delta_k_ivs,
+                &mut delta_s_base,
+                &mut delta_s_inc,
+            )?;
+            let vega_corr = b
+                .vega_intra_bucket_corr
+                .as_deref()
+                .unwrap_or(&b.intra_bucket_corr);
+            enclose_within_linear(
+                &v_base_ws,
+                &v_inc_ws,
+                vega_corr,
+                &mut vega_k_ivs,
+                &mut vega_s_base,
+                &mut vega_s_inc,
+            )?;
 
             // Non-Other Curvature within-bucket.
             if !has_curv {
@@ -3906,7 +3785,7 @@ pub fn enclose_ctp_drc_and_sbm_interval(
                         s_iv = s_iv.add(xs[i])?;
                         q_iv = q_iv.add(xs[i].max_zero().square()?)?;
                         for j in (i + 1)..n {
-                            let rho = scale_corr(b.intra_bucket_corr[i][j], scen);
+                            let rho = crate::frtb::corr_scen(b.intra_bucket_corr[i][j], scale);
                             let two_rho2 = mul_up(2.0, mul_up(rho, rho)?)?;
                             let two_rho2_lo = mul_dn(2.0, mul_dn(rho, rho)?.max(0.0))?.max(0.0);
                             let c_iv = Iv::new(two_rho2_lo, two_rho2)?;
@@ -3948,7 +3827,7 @@ pub fn enclose_ctp_drc_and_sbm_interval(
                     for u in 0..nb {
                         q = q.add(k_ivs[u].square()?)?;
                         for v in (u + 1)..nb {
-                            let g = scale_corr(inter_mat[u][v], scen);
+                            let g = crate::frtb::corr_scen(inter_mat[u][v], scale);
                             let two_g = Iv::new(mul_dn(2.0, g)?, mul_up(2.0, g)?)?;
                             q = q.add(two_g.mul(s_vec[u])?.mul(s_vec[v])?)?;
                         }
@@ -3989,7 +3868,7 @@ pub fn enclose_ctp_drc_and_sbm_interval(
         for u in 0..nb_c {
             q_curv = q_curv.add(curv_rows_iv[u].0.square()?)?;
             for v in (u + 1)..nb_c {
-                let g = scale_corr(inter_mat[u][v], scen);
+                let g = crate::frtb::corr_scen(inter_mat[u][v], scale);
                 let two_g2 = Iv::new(
                     mul_dn(2.0, mul_dn(g, g)?.max(0.0))?.max(0.0),
                     mul_up(2.0, mul_up(g, g)?)?,
@@ -4008,9 +3887,9 @@ pub fn enclose_ctp_drc_and_sbm_interval(
             .add(curv_other_iv)
     };
 
-    let low_iv = enclose_sbm_scenario(CorrScenario::Low)?;
-    let med_iv = enclose_sbm_scenario(CorrScenario::Medium)?;
-    let high_iv = enclose_sbm_scenario(CorrScenario::High)?;
+    let low_iv = enclose_sbm_scenario(0.75)?;
+    let med_iv = enclose_sbm_scenario(1.0)?;
+    let high_iv = enclose_sbm_scenario(1.25)?;
     let sbm_total_iv = low_iv.max_iv(med_iv).max_iv(high_iv).max_zero();
 
     Ok((

@@ -4033,77 +4033,10 @@ pub struct RockafellarUryasevMixedCvarAnalytics<T: Real> {
 }
 
 fn rockafellar_uryasev_mixed_cvar_quadrangle_mod_inv_norm_cdf_tail<T: Real>(p: T) -> T {
-    let p_clamped = p
-        .max_val(T::from_f64(1e-9))
-        .min_val(T::from_f64(1.0 - 1e-9));
-    let q = p_clamped - T::from_f64(0.5);
-    if q.abs() <= T::from_f64(0.425) {
-        let r = T::from_f64(0.180625) - q * q;
-        let num = ((((((T::from_f64(2509.0809287301227) * r + T::from_f64(33430.57558358813))
-            * r
-            + T::from_f64(67265.7709270087))
-            * r
-            + T::from_f64(45921.95393154987))
-            * r
-            + T::from_f64(13731.69376550946))
-            * r
-            + T::from_f64(1971.5909503065513))
-            * r
-            + T::from_f64(133.14166789178438))
-            * r
-            + T::from_f64(3.3871328727963665);
-        let den = ((((((T::from_f64(5226.495278852854) * r + T::from_f64(28729.085735721943))
-            * r
-            + T::from_f64(39307.89580009271))
-            * r
-            + T::from_f64(21213.794301586597))
-            * r
-            + T::from_f64(5394.196021424751))
-            * r
-            + T::from_f64(687.1870074920579))
-            * r
-            + T::from_f64(42.31333070160091))
-            * r
-            + T::one();
-        q * num / den
-    } else {
-        let r_tail = if q < T::zero() {
-            p_clamped
-        } else {
-            T::one() - p_clamped
-        };
-        let s = (-r_tail.ln()).sqrt() - T::from_f64(1.6);
-        let num = ((((((T::from_f64(0.0007745450142783414) * s
-            + T::from_f64(0.022723844989269184))
-            * s
-            + T::from_f64(0.2417807251774506))
-            * s
-            + T::from_f64(1.2704582524523682))
-            * s
-            + T::from_f64(3.6478483247632045))
-            * s
-            + T::from_f64(5.769497221460691))
-            * s
-            + T::from_f64(4.630337846156545))
-            * s
-            + T::from_f64(1.4234371107496835);
-        let den = ((((((T::from_f64(1.0507500716444169e-09) * s
-            + T::from_f64(0.0005475938084995344))
-            * s
-            + T::from_f64(0.015198666563616457))
-            * s
-            + T::from_f64(0.14810397642748008))
-            * s
-            + T::from_f64(0.6897673349851))
-            * s
-            + T::from_f64(1.6763848301838038))
-            * s
-            + T::from_f64(2.053191626637759))
-            * s
-            + T::one();
-        let z = num / den;
-        if q < T::zero() { -z } else { z }
-    }
+    ql_math::inv_norm_cdf(
+        p.max_val(T::from_f64(1e-9))
+            .min_val(T::from_f64(1.0 - 1e-9)),
+    )
 }
 
 /// Evaluates the Rockafellar & Uryasev (2013) Mixed-CVaR Risk Quadrangle functional.

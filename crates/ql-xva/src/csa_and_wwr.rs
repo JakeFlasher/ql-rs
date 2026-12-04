@@ -44,10 +44,8 @@ pub fn evaluate_gregory_csa_threshold_mta_and_ctd_colva<T: Real>(
     for i in 0..s.time_grid.len().min(s.expected_mtm_profile.len()) {
         let t = s.time_grid[i];
         let mu = s.expected_mtm_profile[i];
-        let z0 = mu / sigma;
-        let zt = (mu - threshold) / sigma;
-        let epe0 = mu * z0.norm_cdf() + sigma * z0.norm_pdf();
-        let epet = (mu - threshold) * zt.norm_cdf() + sigma * zt.norm_pdf();
+        let epe0 = crate::bachelier_pos_mean(mu, sigma);
+        let epet = crate::bachelier_pos_mean(mu - threshold, sigma);
         let disc = (-s.risk_free_rate * t).exp();
         let dp = s.hazard_rate * (-s.hazard_rate * t).exp() * disc * s.lgd;
         ucva += dp * epe0;
@@ -249,25 +247,16 @@ pub struct GregoryHullWhiteWwrCvaReport<T: Real = f64> {
     pub effective_wwr_hazard_rate: T,
 }
 
-fn evaluate_gregory_hull_white_wrong_way_risk_cva_bachelier_epe<T: Real>(mean: T, std: T) -> T {
-    let s = std.max_val(T::from_f64(1e-8));
-    let d = mean / s;
-    mean * norm_cdf(d) + s * norm_pdf(d)
-}
-
 #[inline]
 pub fn evaluate_gregory_hull_white_wrong_way_risk_cva<T: Real>(
     spec: &GregoryHullWhiteWwrCvaSpec<T>,
 ) -> GregoryHullWhiteWwrCvaReport<T> {
     let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
     let half_t = T::from_f64(0.5) * t;
-    let std_x = spec.exposure_volatility_sigma_x * half_t.sqrt();
+    let std_x = (spec.exposure_volatility_sigma_x * half_t.sqrt()).max_val(T::from_f64(1e-8));
 
     // Independent Expected Positive Exposure at representative midpoint t/2:
-    let epe_ind = evaluate_gregory_hull_white_wrong_way_risk_cva_bachelier_epe(
-        spec.baseline_exposure_mu,
-        std_x,
-    );
+    let epe_ind = crate::bachelier_pos_mean(spec.baseline_exposure_mu, std_x);
 
     // Under Hull-White / Brigo lognormal hazard linkage lambda(t) = lambda_0 exp(sigma_lambda W^lambda_t - 0.5 sigma_lambda^2 t^2),
     // conditioning on default at time u shifts the Gaussian exposure drift by
@@ -276,10 +265,7 @@ pub fn evaluate_gregory_hull_white_wrong_way_risk_cva<T: Real>(
         * spec.exposure_volatility_sigma_x
         * spec.log_intensity_vol_sigma_lambda
         * half_t;
-    let epe_wwr = evaluate_gregory_hull_white_wrong_way_risk_cva_bachelier_epe(
-        spec.baseline_exposure_mu + drift_shift,
-        std_x,
-    );
+    let epe_wwr = crate::bachelier_pos_mean(spec.baseline_exposure_mu + drift_shift, std_x);
 
     let lgd = T::one() - spec.recovery_rate;
     let df = (-spec.risk_free_rate * half_t).exp();
@@ -393,15 +379,6 @@ pub struct GregoryPykhtinCsaThresholdMtaCvaReport<T: Real = f64> {
     pub csa_cva_reduction_ratio: T,
 }
 
-fn evaluate_gregory_pykhtin_csa_threshold_mta_cva_folded_normal_pos_mean<T: Real>(
-    mu: T,
-    s: T,
-) -> T {
-    let std = s.max_val(T::from_f64(1e-6));
-    let z = mu / std;
-    mu * norm_cdf(z) + std * norm_pdf(z)
-}
-
 #[inline]
 pub fn evaluate_gregory_pykhtin_csa_threshold_mta_cva<T: Real>(
     spec: &GregoryPykhtinCsaThresholdMtaCvaSpec<T>,
@@ -439,20 +416,17 @@ pub fn evaluate_gregory_pykhtin_csa_threshold_mta_cva<T: Real>(
         let tk = t * T::from_f64(tf);
         let wk = T::from_f64(wf);
         let sk = sig_v * tk.sqrt();
+        let sk_pos = sk.max_val(T::from_f64(1e-6));
 
-        let ee_u = evaluate_gregory_pykhtin_csa_threshold_mta_cva_folded_normal_pos_mean(v0, sk);
+        let ee_u = crate::bachelier_pos_mean(v0, sk_pos);
         let p_above_h = norm_cdf((v0 - h_eff) / sk);
         let p_above_h0 = norm_cdf((v0 - h_no_mta) / sk);
         let p_above_0 = norm_cdf(v0 / sk);
 
-        let ee_c = ee_u
-            - evaluate_gregory_pykhtin_csa_threshold_mta_cva_folded_normal_pos_mean(v0 - h_eff, sk)
-            + p_above_h * mpor_pdf_scale;
+        let ee_c =
+            ee_u - crate::bachelier_pos_mean(v0 - h_eff, sk_pos) + p_above_h * mpor_pdf_scale;
         let ee_c0 =
-            ee_u - evaluate_gregory_pykhtin_csa_threshold_mta_cva_folded_normal_pos_mean(
-                v0 - h_no_mta,
-                sk,
-            ) + p_above_h0 * mpor_pdf_scale;
+            ee_u - crate::bachelier_pos_mean(v0 - h_no_mta, sk_pos) + p_above_h0 * mpor_pdf_scale;
         let ee_mpor = p_above_0 * mpor_pdf_scale;
 
         epe_uncoll += wk * ee_u;
@@ -761,12 +735,6 @@ pub struct PykhtinMporCashflowSpikeEpeReport<T: Real = f64> {
 }
 
 #[inline]
-fn bachelier_positive_part_expectation<T: Real>(mu: T, sigma: T) -> T {
-    let d = mu / sigma;
-    mu * norm_cdf(d) + sigma * norm_pdf(d)
-}
-
-#[inline]
 pub fn evaluate_pykhtin_brownian_bridge_mpor_cashflow_spike_epe<T: Real>(
     spec: &PykhtinMporCashflowSpikeEpeSpec<T>,
 ) -> PykhtinMporCashflowSpikeEpeReport<T> {
@@ -794,8 +762,8 @@ pub fn evaluate_pykhtin_brownian_bridge_mpor_cashflow_spike_epe<T: Real>(
     let mu_classical = h_mta - ia;
     let mu_spike = mu_classical + theta * cf_paid;
 
-    let epe_classical = bachelier_positive_part_expectation(mu_classical, sig_mpor);
-    let epe_spike = bachelier_positive_part_expectation(mu_spike, sig_mpor);
+    let epe_classical = crate::bachelier_pos_mean(mu_classical, sig_mpor);
+    let epe_spike = crate::bachelier_pos_mean(mu_spike, sig_mpor);
     let amp_ratio = epe_spike / epe_classical.max_val(T::from_f64(1e-4));
 
     let pd = T::one() - (-lam * t).exp();
@@ -870,10 +838,10 @@ pub fn evaluate_gregory_incremental_marginal_netting_set_cva<T: Real>(
     let cov2 = s2 * s2 + rho_s1_s2;
     let s_net = (cov1 + cov2).max_val(T::from_f64(1e-6)).sqrt();
 
-    let epe1 = bachelier_positive_part_expectation(m1, s1);
-    let epe2 = bachelier_positive_part_expectation(m2, s2);
+    let epe1 = crate::bachelier_pos_mean(m1, s1);
+    let epe2 = crate::bachelier_pos_mean(m2, s2);
     let m_net = m1 + m2;
-    let epe_net = bachelier_positive_part_expectation(m_net, s_net);
+    let epe_net = crate::bachelier_pos_mean(m_net, s_net);
 
     let r_lam = r + lam;
     let rpv01 = (T::one() - (-r_lam * t).exp()) / r_lam;
@@ -1047,13 +1015,11 @@ pub fn evaluate_hull_white_exponential_hazard_wrong_way_risk_cva<T: Real>(
         let var_u = sig_v2 * uk;
         let std_u = var_u.sqrt();
 
-        let z_ind = mu_v / std_u;
-        let epe_ind_u = mu_v * norm_cdf(z_ind) + std_u * norm_pdf(z_ind);
+        let epe_ind_u = crate::bachelier_pos_mean(mu_v, std_u);
 
         // Under exponential tilting exp(a(u) + b * V_u), Girsanov shifts mean of V_u to mu_v + b * sigma_v^2 * u:
         let mu_wwr_u = mu_v + b_wwr * var_u;
-        let z_wwr = mu_wwr_u / std_u;
-        let epe_wwr_u = mu_wwr_u * norm_cdf(z_wwr) + std_u * norm_pdf(z_wwr);
+        let epe_wwr_u = crate::bachelier_pos_mean(mu_wwr_u, std_u);
 
         let df_surv = dt * (-eff_disc * uk).exp();
         weight_sum += df_surv;
@@ -1323,11 +1289,8 @@ pub fn evaluate_brigo_pallavicini_ccp_default_fund_cva_mva<T: Real>(
         .max_val(T::from_f64(0.80))
         .min_val(T::from_f64(0.9999));
 
-    // Exact AD-propagating inverse normal quantile q_IM = Phi^{-1}(alpha) via two Newton steps
-    let mut q_im = T::from_f64(ql_math::inv_norm_cdf(alpha.val().clamp(1e-12, 1.0 - 1e-12)));
-    for _ in 0..2 {
-        q_im = q_im - (q_im.norm_cdf() - alpha) / q_im.norm_pdf().max_val(T::from_f64(1e-15));
-    }
+    // Exact AD-propagating inverse normal quantile q_IM = Phi^{-1}(alpha)
+    let q_im = ql_math::inv_norm_cdf(alpha);
 
     let phi_q = q_im.norm_pdf();
     let tail_exceedance_mult =
@@ -1866,13 +1829,6 @@ pub struct KenyonGreenCsaLvaAnalytics<T: Real> {
     pub total_asymmetric_csa_lva_charge: T,
 }
 
-#[inline]
-fn kenyon_green_csa_lva_mod_bachelier_call<T: Real>(mean: T, strike: T, std_dev: T) -> T {
-    let diff = mean - strike;
-    let z = diff / std_dev;
-    diff * z.norm_cdf() + std_dev * z.norm_pdf()
-}
-
 /// Evaluates the Kenyon & Green (2014; 2015) / Green (2015, Ch. 9) asymmetric CSA
 /// Collateral & Liquidity Valuation Adjustment:
 /// $$\text{LVA} = \int_0^T D(0, t)\Big(s_{\text{post}}\mathbb{E}[(-V_t - H_{\text{post}})^+] + s_{\text{rec}}\mathbb{E}[(V_t - H_{\text{rec}})^+]\Big)dt.$$
@@ -1884,10 +1840,8 @@ pub fn evaluate_kenyon_green_asymmetric_csa_collateral_liquidity_lva<T: Real>(
     let sig = spec.portfolio_mtm_volatility_sigma;
 
     // Expected received collateral E[(V - H_rec)^+] and posted collateral E[(-V - H_post)^+]
-    let exp_rec =
-        kenyon_green_csa_lva_mod_bachelier_call(mu, spec.csa_receive_threshold_h_rec, sig);
-    let exp_post =
-        kenyon_green_csa_lva_mod_bachelier_call(-mu, spec.csa_post_threshold_h_post, sig);
+    let exp_rec = crate::bachelier_pos_mean(mu - spec.csa_receive_threshold_h_rec, sig);
+    let exp_post = crate::bachelier_pos_mean(-mu - spec.csa_post_threshold_h_post, sig);
 
     let r = spec.ois_discount_rate_r;
     let t = spec.maturity_years_t;
@@ -2025,8 +1979,7 @@ pub fn evaluate_andersen_pykhtin_sokol_mpor_dispute_spike_cva<T: Real>(
 
     // Net drift over MPoR from unpaid trade cashflows minus Initial Margin cushion
     let mean_exposure = spec.unpaid_cashflow_spike_c - spec.initial_margin_cushion_i0;
-    let z = mean_exposure / sig_aps;
-    let epe_mpor = mean_exposure * z.norm_cdf() + sig_aps * z.norm_pdf();
+    let epe_mpor = crate::bachelier_pos_mean(mean_exposure, sig_aps);
 
     let eff_rate = spec.ois_discount_rate_r + spec.counterparty_hazard_lambda;
     let horizon = T::from_f64(5.0);
@@ -2237,9 +2190,6 @@ pub fn evaluate_crepey_bichuch_capponi_nonlinear_xva_bsde<T: Real>(
     spec: &CrepeyBichuchCapponiNonlinearXvaBsdeSpec<T>,
 ) -> CrepeyBichuchCapponiNonlinearXvaBsdeAnalytics<T> {
     let one = T::one();
-    let half = T::from_f64(0.5);
-    let inv_sqrt_2 = T::from_f64(std::f64::consts::FRAC_1_SQRT_2);
-    let inv_sqrt_2pi = T::from_f64(0.3989422804014327);
 
     let v0 = spec.clean_derivative_mtm_v0;
     let uncoll = (one - spec.collateralization_fraction_alpha).max_val(T::zero());
@@ -2255,10 +2205,7 @@ pub fn evaluate_crepey_bichuch_capponi_nonlinear_xva_bsde<T: Real>(
 
     let std_v =
         spec.exposure_volatility_sigma_v.max_val(T::from_f64(1e-4)) * (t / T::from_f64(3.0)).sqrt();
-    let z0 = v0 / std_v;
-    let n_z0 = half * (one + (z0 * inv_sqrt_2).erf());
-    let pdf_z0 = inv_sqrt_2pi * (-half * z0 * z0).exp();
-    let epe0 = v0 * n_z0 + std_v * pdf_z0;
+    let epe0 = crate::bachelier_pos_mean(v0, std_v);
     let ene0 = epe0 - v0;
 
     let discount_rate = sc + sh + sb;
@@ -2268,10 +2215,7 @@ pub fn evaluate_crepey_bichuch_capponi_nonlinear_xva_bsde<T: Real>(
     let theta_1 = (cva_dva + uncoll * (sb * epe0 - sl * ene0)) * t_eff;
 
     let v_adj = v0 - theta_1;
-    let z1 = v_adj / std_v;
-    let n_z1 = half * (one + (z1 * inv_sqrt_2).erf());
-    let pdf_z1 = inv_sqrt_2pi * (-half * z1 * z1).exp();
-    let epe1 = v_adj * n_z1 + std_v * pdf_z1;
+    let epe1 = crate::bachelier_pos_mean(v_adj, std_v);
     let ene1 = epe1 - v_adj;
 
     let theta_bsde = (cva_dva + uncoll * (sb * epe1 - sl * ene1)) * t_eff;
@@ -2807,11 +2751,8 @@ pub struct PiterbargLouMulticurrencyCsaCtdAnalytics<T: Real> {
 pub fn evaluate_piterbarg_lou_multicurrency_csa_ctd_collateral<T: Real>(
     spec: &PiterbargLouMulticurrencyCsaCtdSpec<T>,
 ) -> PiterbargLouMulticurrencyCsaCtdAnalytics<T> {
-    let one = T::one();
     let half = T::from_f64(0.5);
     let bps = T::from_f64(10_000.0);
-    let inv_sqrt_2 = T::from_f64(std::f64::consts::FRAC_1_SQRT_2);
-    let inv_sqrt_2pi = T::from_f64(0.398_942_280_401_432_7);
 
     let e0 = spec.collateralized_exposure_e0.max_val(T::from_f64(1.0));
     let s1 = spec.domestic_collateral_spread_s1;
@@ -2826,12 +2767,8 @@ pub fn evaluate_piterbarg_lou_multicurrency_csa_ctd_collateral<T: Real>(
 
     let v = sig * t.sqrt();
     let mu_d = s2 - s1 - c_sw;
-    let z = mu_d / v;
 
-    let phi_cdf = half * (one + (z * inv_sqrt_2).erf());
-    let phi_pdf = inv_sqrt_2pi * (-(half * z * z)).exp();
-
-    let expected_max = s1 + mu_d * phi_cdf + v * phi_pdf;
+    let expected_max = s1 + crate::bachelier_pos_mean(mu_d, v);
     let smooth_intrinsic = s1 + half * (mu_d + (mu_d * mu_d + T::from_f64(1e-10)).sqrt());
     let opt_conv = expected_max - smooth_intrinsic;
     let colva = e0 * t * expected_max;
@@ -5677,12 +5614,10 @@ pub fn evaluate_hull_white_wrong_way_hazard_credit_cva<S: Real>(
     let a_int = lam0.ln() - b * spec.expected_portfolio_value - half * b * b * sig_vt2;
 
     // Under the measure tilted by exp(b V - b mu_V - 0.5 b^2 sig_VT^2), V shifts by +b * sig_VT^2
-    let z0 = spec.expected_portfolio_value / sig_vt;
-    let epe_indep = sig_vt * (z0 * z0.norm_cdf() + z0.norm_pdf());
+    let epe_indep = crate::bachelier_pos_mean(spec.expected_portfolio_value, sig_vt);
 
     let mu_tilted = spec.expected_portfolio_value + b * sig_vt2;
-    let z_wwr = mu_tilted / sig_vt;
-    let epe_wwr = sig_vt * (z_wwr * z_wwr.norm_cdf() + z_wwr.norm_pdf());
+    let epe_wwr = crate::bachelier_pos_mean(mu_tilted, sig_vt);
 
     let surv_factor = S::one() - (-lam0 * t).exp();
     let lgd_surv = spec.loss_given_default * surv_factor;
@@ -6454,8 +6389,7 @@ pub fn evaluate_canabarro_duffie_epe_alpha_loan_equivalent_cva<S: Real>(
     let t = spec.maturity_years.max_val(S::from_f64(0.25));
 
     let std_avg = sig_v * (t / S::from_f64(3.0)).sqrt();
-    let d0 = v0 / std_avg;
-    let epe = v0 * d0.norm_cdf() + std_avg * d0.norm_pdf();
+    let epe = crate::bachelier_pos_mean(v0, std_avg);
 
     let dispersion_ratio = std_avg / epe.max_val(S::from_f64(0.10));
     let alpha_cd = S::one()

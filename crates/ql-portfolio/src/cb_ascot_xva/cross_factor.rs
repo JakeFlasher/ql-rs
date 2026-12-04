@@ -871,7 +871,10 @@ fn cross_risk() -> NettingXvaRiskConfig {
     }
 }
 impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
-    fn run_augmented<T: SensitivityImScalar>(
+    fn run_augmented_with<
+        T: SensitivityImScalar,
+        L: std::borrow::Borrow<CrossFactorLedgerPath<T>>,
+    >(
         &self,
         remaining: &[f64],
         hedges: &[(&ConvertibleHedgeInstrumentSpec, f64)],
@@ -880,6 +883,7 @@ impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
             &CrossFactorLedgerPath<T>,
             usize,
         ) -> Result<(), AscotXvaError>,
+        mut prepare_path: impl FnMut(usize) -> Result<(L, Vec<LedgerNode<T>>), AscotXvaError>,
     ) -> Result<LedgerRun<T>, AscotXvaError> {
         if remaining.len() != self.owner.trades.len() || remaining.iter().any(|q| !q.is_finite()) {
             return Err(netting_input("invalid remaining source quantities"));
@@ -895,79 +899,8 @@ impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
             kink: false,
         };
         for p in 0..np {
-            let law = self.path::<T>(p)?;
-            let mut tape = self.tape(p, &law, remaining)?;
-            for &(spec, quantity) in hedges {
-                self.add_hedge(&mut tape, &law, p, spec, quantity)?;
-            }
-            extra(&mut tape, &law, p)?;
-            let run = self.owner.run_margin_impl(
-                &[tape],
-                &self.config,
-                &cross_risk(),
-                &[],
-                &[],
-                false,
-                p,
-                Some(&law),
-            )?;
-            out.kink |= run.kink;
-            out.paths.push(run.paths[0]);
-            for j in 0..5 {
-                for k in 0..n {
-                    out.profiles[j][k] += run.profiles[j][k] / np as f64;
-                }
-            }
-            for k in 0..n {
-                out.vm[k] += run.vm[k] / np as f64;
-                out.vm_transfer[k] += run.vm_transfer[k] / np as f64;
-            }
-        }
-        if out.profiles.iter().flatten().any(|x| !nonnegative(*x)) {
-            return Err(AscotXvaError::Numerical("cross-factor profile overflow"));
-        }
-        Ok(out)
-    }
-    fn run_scalar(
-        &self,
-        remaining: &[f64],
-        hedges: &[(&ConvertibleHedgeInstrumentSpec, f64)],
-    ) -> Result<LedgerRun<f64>, AscotXvaError> {
-        self.run_scalar_augmented(remaining, hedges, &|_, _, _| Ok(()))
-    }
-    pub(super) fn run_scalar_augmented(
-        &self,
-        remaining: &[f64],
-        hedges: &[(&ConvertibleHedgeInstrumentSpec, f64)],
-        extra: &impl Fn(
-            &mut [LedgerNode<f64>],
-            &CrossFactorLedgerPath<f64>,
-            usize,
-        ) -> Result<(), AscotXvaError>,
-    ) -> Result<LedgerRun<f64>, AscotXvaError> {
-        if remaining.len() != self.owner.trades.len() || remaining.iter().any(|q| !q.is_finite()) {
-            return Err(netting_input("invalid remaining source quantities"));
-        }
-        let n = self.owner.config.exposure_horizon_count;
-        let np = self.owner.paths.len();
-        let mut out = LedgerRun {
-            paths: Vec::with_capacity(np),
-            profiles: std::array::from_fn(|_| vec![0.0; n]),
-            pfe: Vec::new(),
-            vm: vec![0.0; n],
-            vm_transfer: vec![0.0; n],
-            kink: false,
-        };
-        for p in 0..np {
-            let law = &self.scalar_laws[p];
-            let mut tape =
-                vec![LedgerNode::zero(self.mapping.len()); self.owner.mark_indices.len()];
-            for (i, t) in self.owner.trades.iter().enumerate() {
-                let quantity = remaining[i] / t.prepared.contract().spec.spec.face_per_unit;
-                for (node, unit) in tape.iter_mut().zip(&self.scalar_units[i][p]) {
-                    node.add_scaled(unit, quantity);
-                }
-            }
+            let (law_holder, mut tape) = prepare_path(p)?;
+            let law = law_holder.borrow();
             for &(spec, quantity) in hedges {
                 self.add_hedge(&mut tape, law, p, spec, quantity)?;
             }
@@ -998,6 +931,51 @@ impl<const F: usize> PreparedConvertibleCrossFactorCache<'_, F> {
             return Err(AscotXvaError::Numerical("cross-factor profile overflow"));
         }
         Ok(out)
+    }
+    fn run_augmented<T: SensitivityImScalar>(
+        &self,
+        remaining: &[f64],
+        hedges: &[(&ConvertibleHedgeInstrumentSpec, f64)],
+        extra: &impl Fn(
+            &mut [LedgerNode<T>],
+            &CrossFactorLedgerPath<T>,
+            usize,
+        ) -> Result<(), AscotXvaError>,
+    ) -> Result<LedgerRun<T>, AscotXvaError> {
+        self.run_augmented_with(remaining, hedges, extra, |p| {
+            let law = self.path::<T>(p)?;
+            let tape = self.tape(p, &law, remaining)?;
+            Ok((law, tape))
+        })
+    }
+    fn run_scalar(
+        &self,
+        remaining: &[f64],
+        hedges: &[(&ConvertibleHedgeInstrumentSpec, f64)],
+    ) -> Result<LedgerRun<f64>, AscotXvaError> {
+        self.run_scalar_augmented(remaining, hedges, &|_, _, _| Ok(()))
+    }
+    pub(super) fn run_scalar_augmented(
+        &self,
+        remaining: &[f64],
+        hedges: &[(&ConvertibleHedgeInstrumentSpec, f64)],
+        extra: &impl Fn(
+            &mut [LedgerNode<f64>],
+            &CrossFactorLedgerPath<f64>,
+            usize,
+        ) -> Result<(), AscotXvaError>,
+    ) -> Result<LedgerRun<f64>, AscotXvaError> {
+        self.run_augmented_with(remaining, hedges, extra, |p| {
+            let mut tape =
+                vec![LedgerNode::zero(self.mapping.len()); self.owner.mark_indices.len()];
+            for (i, t) in self.owner.trades.iter().enumerate() {
+                let quantity = remaining[i] / t.prepared.contract().spec.spec.face_per_unit;
+                for (node, unit) in tape.iter_mut().zip(&self.scalar_units[i][p]) {
+                    node.add_scaled(unit, quantity);
+                }
+            }
+            Ok((&self.scalar_laws[p], tape))
+        })
     }
     fn report(
         &self,

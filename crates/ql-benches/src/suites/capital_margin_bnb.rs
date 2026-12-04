@@ -1,6 +1,8 @@
 //! Suite 164: cross-currency SA-CCR capital and certified interval BnB.
 
-use crate::harness::{BenchConfig, ComparisonRow, configured_counts, run_comparison_ordered};
+use crate::harness::{
+    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, run_comparison_ordered,
+};
 use ql_portfolio::{
     CapitalCertifiedIntervalV15, CapitalMarginBnbSpecV15, CapitalMarginDecisionV15,
     PreparedCapitalMarginGridV15, XcyCurrencyV15, cross_currency_forward_v15,
@@ -237,8 +239,8 @@ fn fixture(scale: usize) -> Fixture {
     Fixture { problem, prepared }
 }
 
-pub fn benchmark_capital_margin_bnb_v15(scale: usize) -> ComparisonRow {
-    benchmark_capital_margin_bnb_v15_ordered(scale, false)
+def_ordered_forwarders! {
+    benchmark_capital_margin_bnb_v15 => benchmark_capital_margin_bnb_v15_ordered,
 }
 
 pub fn benchmark_capital_margin_bnb_v15_ordered(scale: usize, reversed: bool) -> ComparisonRow {

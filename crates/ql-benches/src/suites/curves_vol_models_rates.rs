@@ -3,7 +3,9 @@
 //! & certified COS option strips, 4-factor PDV joint SPX/VIX & rough OU spillover,
 //! and 2F Cheyette / randomized Hull-White / affine `JCIR++` RFR derivatives.
 
-use crate::harness::{BenchConfig, ComparisonRow, configured_counts, run_comparison_ordered};
+use crate::harness::{
+    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, run_comparison_ordered,
+};
 use ql_ad::{Dual, Dual2, Real};
 use ql_curves::{
     CompositeCurveTemplate, CompositeDiscountCurve, CompositeInstrumentSpec, DiscountCurve,
@@ -323,10 +325,6 @@ fn composite_portfolio_pv<T: Real>(curves: &[CompositeDiscountCurve<T>]) -> T {
     }
 }
 
-pub fn benchmark_composite_spline_xccy_ift_gamma(scale: usize) -> ComparisonRow {
-    benchmark_composite_spline_xccy_ift_gamma_ordered(scale, false)
-}
-
 pub fn benchmark_composite_spline_xccy_ift_gamma_ordered(
     scale: usize,
     reversed: bool,
@@ -632,10 +630,6 @@ fn run_suite_169<const P: usize>(wide: bool, reversed: bool) -> ComparisonRow {
     )
 }
 
-pub fn benchmark_forest_magic_strike_zabr_pde(scale: usize) -> ComparisonRow {
-    benchmark_forest_magic_strike_zabr_pde_ordered(scale, false)
-}
-
 pub fn benchmark_forest_magic_strike_zabr_pde_ordered(
     scale: usize,
     reversed: bool,
@@ -774,10 +768,6 @@ fn run_suite_170<const P: usize>(wide: bool, reversed: bool) -> ComparisonRow {
         baseline,
         sota,
     )
-}
-
-pub fn benchmark_optimal_contour_certified_cos(scale: usize) -> ComparisonRow {
-    benchmark_optimal_contour_certified_cos_ordered(scale, false)
 }
 
 pub fn benchmark_optimal_contour_certified_cos_ordered(
@@ -1005,10 +995,6 @@ fn run_suite_171<const P: usize>(wide: bool, reversed: bool) -> ComparisonRow {
     )
 }
 
-pub fn benchmark_pdv_four_factor_spx_vix_ift(scale: usize) -> ComparisonRow {
-    benchmark_pdv_four_factor_spx_vix_ift_ordered(scale, false)
-}
-
 pub fn benchmark_pdv_four_factor_spx_vix_ift_ordered(
     scale: usize,
     reversed: bool,
@@ -1234,14 +1220,18 @@ fn run_suite_172<const P: usize>(wide: bool, reversed: bool) -> ComparisonRow {
     )
 }
 
-pub fn benchmark_cheyette_rhw_affine_rfr(scale: usize) -> ComparisonRow {
-    benchmark_cheyette_rhw_affine_rfr_ordered(scale, false)
-}
-
 pub fn benchmark_cheyette_rhw_affine_rfr_ordered(scale: usize, reversed: bool) -> ComparisonRow {
     if scale >= 5 {
         run_suite_172::<2>(true, reversed)
     } else {
         run_suite_172::<1>(false, reversed)
     }
+}
+
+def_ordered_forwarders! {
+    benchmark_composite_spline_xccy_ift_gamma => benchmark_composite_spline_xccy_ift_gamma_ordered,
+    benchmark_forest_magic_strike_zabr_pde => benchmark_forest_magic_strike_zabr_pde_ordered,
+    benchmark_optimal_contour_certified_cos => benchmark_optimal_contour_certified_cos_ordered,
+    benchmark_pdv_four_factor_spx_vix_ift => benchmark_pdv_four_factor_spx_vix_ift_ordered,
+    benchmark_cheyette_rhw_affine_rfr => benchmark_cheyette_rhw_affine_rfr_ordered,
 }

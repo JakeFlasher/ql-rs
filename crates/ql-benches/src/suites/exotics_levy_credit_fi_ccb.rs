@@ -3,7 +3,9 @@
 //! arbitrage-free `ETL` base-correlation manifolds, Longstaff `DSR` Palmowski–Rolski
 //! `CocoCat` bonds, and multi-venue Chinese convertible nonlinear HJB-PIDE valuation.
 
-use crate::harness::{BenchConfig, ComparisonRow, configured_counts, run_comparison_ordered};
+use crate::harness::{
+    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, run_comparison_ordered,
+};
 use ccb::{
     CcbJumpModel, ChinaVenueRegime, CreditSuitabilitySpec, CreditSuitabilityTier,
     DelistingCascadeSpec, NonlinearHjbSolverMode, RegimeDelistingLendingPideSpec,
@@ -67,10 +69,6 @@ fn eval_ctmc_parisian_cev<T: Real>(
     price_ctmc_parisian(&spec)
         .expect("CTMC Parisian valuation")
         .price
-}
-
-pub fn benchmark_ctmc_parisian_schur(scale: usize) -> ComparisonRow {
-    benchmark_ctmc_parisian_schur_ordered(scale, false)
 }
 
 pub fn benchmark_ctmc_parisian_schur_ordered(scale: usize, reversed: bool) -> ComparisonRow {
@@ -185,10 +183,6 @@ fn build_kou_parasian<T: Real>(
         spline_order: ProjSplineOrder::Cubic,
     };
     (model, spec)
-}
-
-pub fn benchmark_levy_bproj_aproj_exotics(scale: usize) -> ComparisonRow {
-    benchmark_levy_bproj_aproj_exotics_ordered(scale, false)
 }
 
 pub fn benchmark_levy_bproj_aproj_exotics_ordered(scale: usize, reversed: bool) -> ComparisonRow {
@@ -482,10 +476,6 @@ impl BespokeEtlFixture {
     }
 }
 
-pub fn benchmark_bespoke_copula_concave_etl(scale: usize) -> ComparisonRow {
-    benchmark_bespoke_copula_concave_etl_ordered(scale, false)
-}
-
 pub fn benchmark_bespoke_copula_concave_etl_ordered(scale: usize, reversed: bool) -> ComparisonRow {
     let fixture = BespokeEtlFixture::new(scale >= 5);
     let x0 = [0.0_f64; 6];
@@ -572,10 +562,6 @@ fn eval_cococat_dsr<T: Real>(
     price_il_cococat_bond(&spec)
         .expect("CocoCat valuation")
         .total_price
-}
-
-pub fn benchmark_il_cococat_dsr_fft(scale: usize) -> ComparisonRow {
-    benchmark_il_cococat_dsr_fft_ordered(scale, false)
 }
 
 pub fn benchmark_il_cococat_dsr_fft_ordered(scale: usize, reversed: bool) -> ComparisonRow {
@@ -709,10 +695,6 @@ fn build_ccb_regime_spec(
     }
 }
 
-pub fn benchmark_ccb_regime_delisting_lending_pide(scale: usize) -> ComparisonRow {
-    benchmark_ccb_regime_delisting_lending_pide_ordered(scale, false)
-}
-
 pub fn benchmark_ccb_regime_delisting_lending_pide_ordered(
     scale: usize,
     reversed: bool,
@@ -806,4 +788,12 @@ pub fn benchmark_ccb_regime_delisting_lending_pide_ordered(
                 + g.credit_spread_cs01
         },
     )
+}
+
+def_ordered_forwarders! {
+    benchmark_ctmc_parisian_schur => benchmark_ctmc_parisian_schur_ordered,
+    benchmark_levy_bproj_aproj_exotics => benchmark_levy_bproj_aproj_exotics_ordered,
+    benchmark_bespoke_copula_concave_etl => benchmark_bespoke_copula_concave_etl_ordered,
+    benchmark_il_cococat_dsr_fft => benchmark_il_cococat_dsr_fft_ordered,
+    benchmark_ccb_regime_delisting_lending_pide => benchmark_ccb_regime_delisting_lending_pide_ordered,
 }

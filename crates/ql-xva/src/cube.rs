@@ -29,21 +29,19 @@ impl std::fmt::Display for CubeError {
 
 impl std::error::Error for CubeError {}
 
-fn hw_variance_factor<T: Real>(a: T, dt: f64) -> T {
-    // g(a,dt) = (1-exp(-2 a dt))/(2 a).  The Taylor branch keeps the
+pub(crate) fn hw_variance_factor<T: Real>(a: T, t: T) -> T {
+    // g(a,t) = (1-exp(-2 a t))/(2 a).  The Taylor branch keeps the
     // derivatives of the zero mean-reversion limit in the AD scalar.
-    let x = a.val() * dt;
+    let x = a.val() * t.val();
     if x.abs() < 1e-6 {
-        let dt_t = T::from_f64(dt);
-        let a_t = a;
-        let dt2 = dt_t * dt_t;
-        let dt3 = dt2 * dt_t;
-        let dt4 = dt3 * dt_t;
-        let dt5 = dt4 * dt_t;
-        dt_t - a_t * dt2 + a_t * a_t * dt3 * (2.0 / 3.0) - a_t * a_t * a_t * dt4 / 3.0
-            + a_t * a_t * a_t * a_t * dt5 * (2.0 / 15.0)
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let t4 = t3 * t;
+        let t5 = t4 * t;
+        t - a * t2 + a * a * t3 * (2.0 / 3.0) - a * a * a * t4 / 3.0
+            + a * a * a * a * t5 * (2.0 / 15.0)
     } else {
-        -(-a * (2.0 * dt)).exp_m1() / (a * 2.0)
+        -(-a * (t * 2.0)).exp_m1() / (a * 2.0)
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -302,7 +300,7 @@ fn simulate_hw1f_netting_sets_cube<T: Real, S: AsRef<[NettingSetSwap]>>(
     for &tm in times {
         let dt = tm - prev;
         let e = (-model.a * dt).exp();
-        let var = hw_variance_factor(model.a, dt);
+        let var = hw_variance_factor(model.a, T::from_f64(dt));
         let sigma_std = model.sigma * var.sqrt();
         let b = model.b_factor(0., tm);
         let alpha =

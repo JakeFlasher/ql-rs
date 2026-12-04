@@ -283,6 +283,17 @@ fn validate_helper_terminal_date(
     helper: &ConvertibleCurveHelperV14,
 ) -> Result<(), ConvertibleCurveQuoteErrorV14> {
     let invalid = || ConvertibleCurveQuoteErrorV14::InvalidTriangularOrder;
+    let coupons_reach_bound =
+        |fixed: &[ConvertibleCurveCouponV14], floating: &[ConvertibleCurveCouponV14]| {
+            let mut max_end: Option<Date> = None;
+            for coupon in fixed.iter().chain(floating.iter()) {
+                if coupon.accrual_end > bound {
+                    return false;
+                }
+                max_end = Some(max_end.map_or(coupon.accrual_end, |m| m.max(coupon.accrual_end)));
+            }
+            max_end == Some(bound)
+        };
     match helper {
         ConvertibleCurveHelperV14::Deposit { start, end, .. } => {
             if *start > bound || *end != bound {
@@ -295,47 +306,14 @@ fn validate_helper_terminal_date(
             floating,
             ..
         } => {
-            let payments = fixed
-                .iter()
-                .chain(floating.iter())
-                .map(|c| c.payment_date)
-                .collect::<Vec<_>>();
-            if payments.is_empty()
-                || fixed
-                    .iter()
-                    .chain(floating.iter())
-                    .any(|coupon| coupon.accrual_end > bound)
-                || fixed
-                    .iter()
-                    .chain(floating.iter())
-                    .map(|coupon| coupon.accrual_end)
-                    .max()
-                    != Some(bound)
-                || *start > bound
-            {
+            if *start > bound || !coupons_reach_bound(fixed, floating) {
                 return Err(invalid());
             }
         }
         ConvertibleCurveHelperV14::IrsSwap {
             fixed, floating, ..
         } => {
-            let payments = fixed
-                .iter()
-                .chain(floating.iter())
-                .map(|c| c.payment_date)
-                .collect::<Vec<_>>();
-            if payments.is_empty()
-                || fixed
-                    .iter()
-                    .chain(floating.iter())
-                    .any(|coupon| coupon.accrual_end > bound)
-                || fixed
-                    .iter()
-                    .chain(floating.iter())
-                    .map(|coupon| coupon.accrual_end)
-                    .max()
-                    != Some(bound)
-            {
+            if !coupons_reach_bound(fixed, floating) {
                 return Err(invalid());
             }
         }

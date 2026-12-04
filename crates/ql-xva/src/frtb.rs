@@ -280,7 +280,7 @@ fn checked_frtb_report<T: Real>(report: FrtbSaReport<T>) -> Result<FrtbSaReport<
     }
     Ok(report)
 }
-fn corr_scen(rho: f64, scale: f64) -> f64 {
+pub(crate) fn corr_scen(rho: f64, scale: f64) -> f64 {
     if scale < 1.0 {
         (2.0 * rho - 1.0).max(0.75 * rho).clamp(-1.0, 1.0)
     } else if scale > 1.0 {

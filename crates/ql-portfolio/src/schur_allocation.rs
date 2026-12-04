@@ -640,7 +640,7 @@ fn build_hmv_tree(
     if p == 1 {
         return Ok(HmvTreeNode::Leaf(0));
     }
-    let euclid_d = correlation_profile_distances(cov);
+    let euclid_d = crate::allocation::correlation_profile_distances(cov);
 
     match linkage {
         HmvLinkage::Single => {
@@ -732,35 +732,6 @@ fn build_hmv_tree(
             Ok(nodes.pop().ok_or(SchurAllocationError::InvalidInput)?.0)
         }
     }
-}
-
-fn correlation_profile_distances(cov: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let p = cov.len();
-    let sd: Vec<f64> = (0..p).map(|i| cov[i][i].max(1e-30).sqrt()).collect();
-    let mut raw_d = vec![vec![0.0_f64; p]; p];
-    for i in 0..p {
-        for j in (i + 1)..p {
-            let corr = (cov[i][j] / (sd[i] * sd[j])).clamp(-1.0, 1.0);
-            let d = (0.5 * (1.0 - corr)).max(0.0).sqrt();
-            raw_d[i][j] = d;
-            raw_d[j][i] = d;
-        }
-    }
-    let mut euclid_d = vec![vec![0.0_f64; p]; p];
-    for i in 0..p {
-        for j in (i + 1)..p {
-            let d = (0..p)
-                .map(|k| {
-                    let diff = raw_d[i][k] - raw_d[j][k];
-                    diff * diff
-                })
-                .sum::<f64>()
-                .sqrt();
-            euclid_d[i][j] = d;
-            euclid_d[j][i] = d;
-        }
-    }
-    euclid_d
 }
 
 // ============================================================================
@@ -1380,7 +1351,7 @@ fn validate_clusters(clusters: &[Vec<usize>], p: usize) -> Result<(), SchurAlloc
 
 fn build_ward_clusters(cov: &[Vec<f64>], num_clusters: usize) -> Vec<Vec<usize>> {
     let p = cov.len();
-    let euclid_d = correlation_profile_distances(cov);
+    let euclid_d = crate::allocation::correlation_profile_distances(cov);
     let mut clusters: Vec<Vec<usize>> = (0..p).map(|i| vec![i]).collect();
     let mut d2 = vec![vec![0.0_f64; p]; p];
     for i in 0..p {

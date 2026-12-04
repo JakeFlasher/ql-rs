@@ -501,18 +501,26 @@ pub struct MeucciIdzorekBlackLittermanReport<T: Real = f64> {
     pub grinold_kahn_transfer_coefficient: T,
     pub meucci_ellipsoidal_shrinkage_factor: T,
 }
-fn invm<T: Real>(a: &[Vec<T>]) -> Vec<Vec<T>> {
-    let n = a.len();
+fn invert_with_solver<T: Real, E, F>(n: usize, mut solve_col: F) -> Result<Vec<Vec<T>>, E>
+where
+    F: FnMut(&[T]) -> Result<Vec<T>, E>,
+{
     let mut inverse = vec![vec![T::zero(); n]; n];
     for j in 0..n {
         let mut rhs = vec![T::zero(); n];
         rhs[j] = T::one();
-        let column = solve_dense_alloc(a, &rhs);
+        let column = solve_col(&rhs)?;
         for (row, value) in inverse.iter_mut().zip(column) {
             row[j] = value;
         }
     }
-    inverse
+    Ok(inverse)
+}
+fn invm<T: Real>(a: &[Vec<T>]) -> Vec<Vec<T>> {
+    invert_with_solver::<T, std::convert::Infallible, _>(a.len(), |rhs| {
+        Ok(solve_dense_alloc(a, rhs))
+    })
+    .unwrap()
 }
 pub fn solve_meucci_idzorek_black_litterman_and_plausibility<T: Real>(
     s: &MeucciIdzorekBlackLittermanSpec<T>,
@@ -1301,7 +1309,7 @@ fn hrp_validate<T: Real>(cov: &[Vec<T>]) -> Result<(), AllocationError> {
             if (cov[i][j].val() - cov[j][i].val()).abs() > 1e-10 {
                 return Err(AllocationError::InvalidDimensions);
             }
-            let corr = cov[i][j].val() / (sd[i] * sd[j]);
+            let corr = (cov[i][j].val() / sd[i]) / sd[j];
             if !corr.is_finite() || corr.abs() > 1.0 + 1e-8 {
                 return Err(AllocationError::InvalidDimensions);
             }
@@ -1309,16 +1317,17 @@ fn hrp_validate<T: Real>(cov: &[Vec<T>]) -> Result<(), AllocationError> {
     }
     Ok(())
 }
-pub fn try_hierarchical_risk_parity<T: Real>(
-    cov: &[Vec<T>],
-) -> Result<HierarchicalRiskParityResult<T>, AllocationError> {
-    hrp_validate(cov)?;
+pub(crate) fn correlation_profile_distances<T: Real>(cov: &[Vec<T>]) -> Vec<Vec<f64>> {
     let n = cov.len();
-    let sd: Vec<T> = (0..n).map(|i| cov[i][i].sqrt()).collect();
+    let sd: Vec<f64> = (0..n).map(|i| cov[i][i].val().max(0.0).sqrt()).collect();
     let mut raw_d = vec![vec![0.0_f64; n]; n];
     for i in 0..n {
-        for j in i..n {
-            let corr = (cov[i][j].val() / (sd[i].val() * sd[j].val())).clamp(-1.0, 1.0);
+        for j in (i + 1)..n {
+            let corr = if sd[i] > 0.0 && sd[j] > 0.0 {
+                ((cov[i][j].val() / sd[i]) / sd[j]).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
             let d = (0.5 * (1.0 - corr)).max(0.0).sqrt();
             raw_d[i][j] = d;
             raw_d[j][i] = d;
@@ -1329,8 +1338,8 @@ pub fn try_hierarchical_risk_parity<T: Real>(
         for j in (i + 1)..n {
             let d = (0..n)
                 .map(|k| {
-                    let x = raw_d[i][k] - raw_d[j][k];
-                    x * x
+                    let diff = raw_d[i][k] - raw_d[j][k];
+                    diff * diff
                 })
                 .sum::<f64>()
                 .sqrt();
@@ -1338,6 +1347,14 @@ pub fn try_hierarchical_risk_parity<T: Real>(
             euclid_d[j][i] = d;
         }
     }
+    euclid_d
+}
+pub fn try_hierarchical_risk_parity<T: Real>(
+    cov: &[Vec<T>],
+) -> Result<HierarchicalRiskParityResult<T>, AllocationError> {
+    hrp_validate(cov)?;
+    let n = cov.len();
+    let euclid_d = correlation_profile_distances(cov);
     let mut clusters: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
     let dist = |a: &[usize], b: &[usize]| {
         let mut out = f64::INFINITY;
@@ -1365,6 +1382,7 @@ pub fn try_hierarchical_risk_parity<T: Real>(
     }
     let order = clusters.pop().unwrap_or_default();
     let seriated_order = order.clone();
+    let diag_scale = (0..n).map(|i| cov[i][i].val()).fold(0.0_f64, f64::max);
     let mut weights = vec![T::one(); n];
     let mut active = vec![order];
     while let Some(l) = active.pop() {
@@ -1376,33 +1394,40 @@ pub fn try_hierarchical_risk_parity<T: Real>(
         let variance = |c: &[usize]| {
             let mut inv = T::zero();
             for &i in c {
-                inv += T::one() / cov[i][i];
+                inv += T::from_f64(diag_scale) / cov[i][i];
             }
             let mut v = T::zero();
             for &i in c {
-                let w_i = (T::one() / cov[i][i]) / inv;
+                let w_i = (T::from_f64(diag_scale) / cov[i][i]) / inv;
                 for &j in c {
-                    let w_j = (T::one() / cov[j][j]) / inv;
-                    v += w_i * cov[i][j] * w_j;
+                    let w_j = (T::from_f64(diag_scale) / cov[j][j]) / inv;
+                    v += w_i * (cov[i][j] / diag_scale) * w_j;
                 }
             }
             v
         };
         let va = variance(&a);
         let vb = variance(&b);
-        let den = (va + vb).max_val(T::from_f64(1e-14));
+        let den = va + vb;
+        let (alpha_a, alpha_b) = if den.val() > 0.0 {
+            (vb / den, va / den)
+        } else {
+            (T::from_f64(0.5), T::from_f64(0.5))
+        };
         for &i in &a {
-            weights[i] *= vb / den;
+            weights[i] *= alpha_a;
         }
         for &i in &b {
-            weights[i] *= va / den;
+            weights[i] *= alpha_b;
         }
         active.push(a);
         active.push(b);
     }
     let sum = weights.iter().copied().fold(T::zero(), |x, y| x + y);
-    for w in &mut weights {
-        *w /= sum.max_val(T::from_f64(1e-14));
+    if sum.val() > 0.0 {
+        for w in &mut weights {
+            *w /= sum;
+        }
     }
     Ok(HierarchicalRiskParityResult {
         weights,
@@ -1648,17 +1673,7 @@ pub struct SchurHrpReport<T: Real> {
 }
 
 fn invert_spd_generic<T: Real>(mat: &[Vec<T>]) -> Result<Vec<Vec<T>>, AllocationError> {
-    let n = mat.len();
-    let mut cols = vec![vec![T::zero(); n]; n];
-    for j in 0..n {
-        let mut e = vec![T::zero(); n];
-        e[j] = T::one();
-        let col = solve_linear_generic(mat, &e)?;
-        for i in 0..n {
-            cols[i][j] = col[i];
-        }
-    }
-    Ok(cols)
+    invert_with_solver(mat.len(), |rhs| solve_linear_generic(mat, rhs))
 }
 
 fn schur_bisect_weights<T: Real>(

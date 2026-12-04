@@ -1,8 +1,10 @@
 //! Integration test suite for analytical nonlinear spectral shrinkage (`spectral_shrinkage`)
 //! and Schur-complement / Vecchia / multi-period allocation (`schur_allocation`).
 
+mod common;
+
 use nalgebra::{Cholesky, DMatrix, DVector};
-use ql_ad::{Dual, Dual2, Real, TapeScope};
+use ql_ad::{Dual, Dual2, Real};
 use ql_portfolio::{
     HierarchicalMinimumVarianceSpec, HmvLinkage, MultiPeriodConvexAllocationSpec, SchurHrpSpec,
     ShrinkageMethod, SpectralShrinkageError, SpectralShrinkageSpec, VecchiaKnotNcoSpec,
@@ -434,50 +436,53 @@ fn loewner_sensitivities_distinct_and_singular_match_finite_differences() {
         }
     }
 
+    fn perturbed_cov<T: Real>(
+        base_cov: &[Vec<f64>],
+        dirs: &[Vec<Vec<f64>>],
+        th: &[T],
+    ) -> Vec<Vec<T>> {
+        let p = base_cov.len();
+        (0..p)
+            .map(|i| {
+                (0..p)
+                    .map(|j| {
+                        dirs.iter()
+                            .zip(th)
+                            .fold(T::from_f64(base_cov[i][j]), |acc, (d, &t)| {
+                                acc + t * T::from_f64(d[i][j])
+                            })
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     for method in [
         ShrinkageMethod::Qis,
         ShrinkageMethod::Lis,
         ShrinkageMethod::Gis,
         ShrinkageMethod::AnsEpanechnikov,
     ] {
-        // 1) Forward-mode Dual<4> JVP & Dual2<4> full Hessian
-        let mut cov_d1 = vec![vec![Dual::<4>::from_f64(0.0); p]; p];
-        let mut cov_d2 = vec![vec![Dual2::<4>::from_f64(0.0); p]; p];
-        for i in 0..p {
-            for j in 0..p {
-                cov_d1[i][j].val = base_cov[i][j];
-                cov_d2[i][j].val = base_cov[i][j];
-                for a in 0..4 {
-                    cov_d1[i][j].d[a] = dirs[a][i][j];
-                    cov_d2[i][j].d1[a] = dirs[a][i][j];
-                }
-            }
-        }
-        let rep_d1 = shrink_covariance_matrix(&cov_d1, n_eff, method).unwrap();
-        let out_d1 = scalar_spectral_probe(&rep_d1);
-
-        let rep_d2 = shrink_covariance_matrix(&cov_d2, n_eff, method).unwrap();
-        let out_d2 = scalar_spectral_probe(&rep_d2);
-
-        // 2) Reverse-mode ArenaTape VJP + analytical loewner_spectral_vjp
-        let guard = TapeScope::guard();
-        let theta_vars: Vec<_> = (0..4)
-            .map(|_| TapeScope::with_active(|t| t.variable(0.0)))
-            .collect();
-        let mut cov_tv = vec![vec![ql_ad::TapeVar::from_f64(0.0); p]; p];
-        for i in 0..p {
-            for j in 0..p {
-                let mut cell = ql_ad::TapeVar::from_f64(base_cov[i][j]);
-                for a in 0..4 {
-                    cell += theta_vars[a] * dirs[a][i][j];
-                }
-                cov_tv[i][j] = cell;
-            }
-        }
-        let rep_tv = shrink_covariance_matrix(&cov_tv, n_eff, method).unwrap();
-        let out_tv = scalar_spectral_probe(&rep_tv);
-        let adj = TapeScope::gradient_from(out_tv);
-        let _ = guard.stop();
+        // 1) Forward-mode Dual<4> JVP, Dual2<4> full Hessian, and Reverse-mode ArenaTape VJP
+        let eval_probe = |th: &[Dual<4>; 4]| {
+            scalar_spectral_probe(
+                &shrink_covariance_matrix(&perturbed_cov(&base_cov, &dirs, th), n_eff, method)
+                    .unwrap(),
+            )
+        };
+        let eval_probe_d2 = |th: &[Dual2<4>; 4]| {
+            scalar_spectral_probe(
+                &shrink_covariance_matrix(&perturbed_cov(&base_cov, &dirs, th), n_eff, method)
+                    .unwrap(),
+            )
+        };
+        let (out_d1, out_d2) = common::eval_dual_and_dual2(&[0.0; 4], eval_probe, eval_probe_d2);
+        let grad_vjp = common::eval_tape_vjp(&[0.0; 4], |th| {
+            scalar_spectral_probe(
+                &shrink_covariance_matrix(&perturbed_cov(&base_cov, &dirs, th), n_eff, method)
+                    .unwrap(),
+            )
+        });
 
         // Pure covariance-only cotangent check on loewner_spectral_vjp:
         let mut upstream_adj = vec![vec![0.0; p]; p];
@@ -492,15 +497,8 @@ fn loewner_sensitivities_distinct_and_singular_match_finite_differences() {
 
         // 3) Compare against high-accuracy central finite differences
         let eval_theta = |th: &[f64; 4]| -> (f64, f64) {
-            let mut c = base_cov.clone();
-            for i in 0..p {
-                for j in 0..p {
-                    for a in 0..4 {
-                        c[i][j] += th[a] * dirs[a][i][j];
-                    }
-                }
-            }
-            let r = shrink_covariance_matrix(&c, n_eff, method).unwrap();
+            let r = shrink_covariance_matrix(&perturbed_cov(&base_cov, &dirs, th), n_eff, method)
+                .unwrap();
             let mut cov_only = 0.0;
             for i in 0..p {
                 for j in 0..p {
@@ -515,14 +513,8 @@ fn loewner_sensitivities_distinct_and_singular_match_finite_differences() {
         let f0 = eval_theta(&[0.0; 4]).0;
 
         for a in 0..4 {
-            let mut tp = [0.0; 4];
-            let mut tm = [0.0; 4];
-            tp[a] = eps1;
-            tm[a] = -eps1;
-            let (fp, cp) = eval_theta(&tp);
-            let (fm, cm) = eval_theta(&tm);
-            let fd_grad = (fp - fm) / (2.0 * eps1);
-            let fd_cov_grad = (cp - cm) / (2.0 * eps1);
+            let fd_grad = common::central_fd_grad(|t| eval_theta(t).0, &[0.0; 4], a, eps1);
+            let fd_cov_grad = common::central_fd_grad(|t| eval_theta(t).1, &[0.0; 4], a, eps1);
 
             let mut vjp_dir = 0.0;
             for i in 0..p {
@@ -541,50 +533,24 @@ fn loewner_sensitivities_distinct_and_singular_match_finite_differences() {
                 "{method:?} Dual2 d1 mismatch dir {a}"
             );
             assert!(
-                (adj.gradient(theta_vars[a]) - fd_grad).abs() < 1e-7,
+                (grad_vjp[a] - fd_grad).abs() < 1e-7,
                 "{method:?} ArenaTape VJP mismatch dir {a}: got {}, fd {fd_grad}",
-                adj.gradient(theta_vars[a])
+                grad_vjp[a]
             );
             assert!(
                 (vjp_dir - fd_cov_grad).abs() < 1e-7,
                 "{method:?} loewner_spectral_vjp mismatch dir {a}: got {vjp_dir}, fd {fd_cov_grad}"
             );
-
-            // Central finite-difference second-order curvature (< 1e-5)
-            let mut p_v = [0.0; 4];
-            let mut m_v = [0.0; 4];
-            p_v[a] = eps2;
-            m_v[a] = -eps2;
-            let fd_haa = (eval_theta(&p_v).0 - 2.0 * f0 + eval_theta(&m_v).0) / (eps2 * eps2);
-            assert!(
-                (out_d2.d2[a][a] - fd_haa).abs() < 1e-5,
-                "{method:?} Dual2 diag Hessian ({a},{a}) mismatch: got {}, fd {fd_haa}",
-                out_d2.d2[a][a]
-            );
-
-            for b in (a + 1)..4 {
-                let mut tpp = [0.0; 4];
-                let mut tpm = [0.0; 4];
-                let mut tmp_v = [0.0; 4];
-                let mut tmm = [0.0; 4];
-                tpp[a] = eps2;
-                tpp[b] = eps2;
-                tpm[a] = eps2;
-                tpm[b] = -eps2;
-                tmp_v[a] = -eps2;
-                tmp_v[b] = eps2;
-                tmm[a] = -eps2;
-                tmm[b] = -eps2;
-                let fd_hab = (eval_theta(&tpp).0 - eval_theta(&tpm).0 - eval_theta(&tmp_v).0
-                    + eval_theta(&tmm).0)
-                    / (4.0 * eps2 * eps2);
-                assert!(
-                    (out_d2.d2[a][b] - fd_hab).abs() < 1e-5,
-                    "{method:?} Dual2 mixed Hessian ({a},{b}) mismatch: got {}, fd {fd_hab}",
-                    out_d2.d2[a][b]
-                );
-            }
         }
+        common::assert_hessian_matches_fd(
+            &format!("{method:?} Dual2"),
+            &out_d2.d2,
+            |t| eval_theta(t).0,
+            &[0.0; 4],
+            f0,
+            eps2,
+            1e-5,
+        );
     }
 
     // Also test end-to-end `shrink_sample_covariance` in singular p > n regime (p = 8, n = 5)!
@@ -601,23 +567,25 @@ fn loewner_sensitivities_distinct_and_singular_match_finite_differences() {
             .unwrap();
     let probe_sing = scalar_spectral_probe(&rep_sing_d2);
 
-    let eval_sing_ret = |d0: f64, d1: f64| -> f64 {
+    let eval_sing_ret = |d: &[f64; 2]| -> f64 {
         let mut r = sing_returns.clone();
-        r[0][1] += d0;
-        r[2][5] += d1;
+        r[0][1] += d[0];
+        r[2][5] += d[1];
         let rep = shrink_sample_covariance(&r, &SpectralShrinkageSpec::new(ShrinkageMethod::Qis))
             .unwrap();
         scalar_spectral_probe(&rep)
     };
+    let r0 = eval_sing_ret(&[0.0; 2]);
     let h1 = 1e-6;
     let h2 = 1.5e-4;
-    let fd_g0 = (eval_sing_ret(h1, 0.0) - eval_sing_ret(-h1, 0.0)) / (2.0 * h1);
-    let fd_g1 = (eval_sing_ret(0.0, h1) - eval_sing_ret(0.0, -h1)) / (2.0 * h1);
-    let fd_h01 = (eval_sing_ret(h2, h2) - eval_sing_ret(h2, -h2) - eval_sing_ret(-h2, h2)
-        + eval_sing_ret(-h2, -h2))
-        / (4.0 * h2 * h2);
+    let fd_g0 = common::central_fd_grad(eval_sing_ret, &[0.0; 2], 0, h1);
+    let fd_g1 = common::central_fd_grad(eval_sing_ret, &[0.0; 2], 1, h1);
+    let fd_h00 = common::central_fd_hessian_2nd(eval_sing_ret, &[0.0; 2], r0, 0, 0, h2);
+    let fd_h01 = common::central_fd_hessian_2nd(eval_sing_ret, &[0.0; 2], r0, 0, 1, h2);
+    assert!((probe_sing.val - r0).abs() < 1e-13);
     assert!((probe_sing.d1[0] - fd_g0).abs() < 1e-7);
     assert!((probe_sing.d1[1] - fd_g1).abs() < 1e-7);
+    assert!((probe_sing.d2[0][0] - fd_h00).abs() < 1e-5);
     assert!((probe_sing.d2[0][1] - fd_h01).abs() < 1e-5);
 }
 
@@ -657,108 +625,64 @@ fn loewner_sensitivities_degenerate_confluent_eigenvalues_match_fd() {
         }
     }
 
+    fn eval_perturbed<T: Real>(
+        base_cov: &[Vec<f64>],
+        dirs: &[Vec<Vec<f64>>],
+        th: &[T; 3],
+        n_eff: usize,
+        method: ShrinkageMethod,
+    ) -> T {
+        let p = base_cov.len();
+        let cov: Vec<Vec<T>> = (0..p)
+            .map(|i| {
+                (0..p)
+                    .map(|j| {
+                        dirs.iter()
+                            .zip(th)
+                            .fold(T::from_f64(base_cov[i][j]), |acc, (d, &t)| {
+                                acc + t * T::from_f64(d[i][j])
+                            })
+                    })
+                    .collect()
+            })
+            .collect();
+        scalar_spectral_probe(&shrink_covariance_matrix(&cov, n_eff, method).unwrap())
+    }
+
     for method in [
         ShrinkageMethod::Qis,
         ShrinkageMethod::Gis,
         ShrinkageMethod::AnsEpanechnikov,
     ] {
-        let mut cov_d2 = vec![vec![Dual2::<3>::from_f64(0.0); p]; p];
-        for i in 0..p {
-            for j in 0..p {
-                cov_d2[i][j].val = base_cov[i][j];
-                for a in 0..3 {
-                    cov_d2[i][j].d1[a] = dirs[a][i][j];
-                }
-            }
-        }
-        let rep_d2 = shrink_covariance_matrix(&cov_d2, n_eff, method).unwrap();
-        let out_d2 = scalar_spectral_probe(&rep_d2);
+        let th_d2: [Dual2<3>; 3] = std::array::from_fn(|a| Dual2::variable(0.0, a));
+        let out_d2 = eval_perturbed(&base_cov, &dirs, &th_d2, n_eff, method);
         assert!(out_d2.all_lanes_finite(), "confluent Dual2 must be finite");
-
-        let guard = TapeScope::guard();
-        let tv_theta: Vec<_> = (0..3)
-            .map(|_| TapeScope::with_active(|t| t.variable(0.0)))
-            .collect();
-        let mut cov_tv = vec![vec![ql_ad::TapeVar::from_f64(0.0); p]; p];
-        for i in 0..p {
-            for j in 0..p {
-                let mut cell = ql_ad::TapeVar::from_f64(base_cov[i][j]);
-                for a in 0..3 {
-                    cell += tv_theta[a] * dirs[a][i][j];
-                }
-                cov_tv[i][j] = cell;
-            }
-        }
-        let rep_tv = shrink_covariance_matrix(&cov_tv, n_eff, method).unwrap();
-        let out_tv = scalar_spectral_probe(&rep_tv);
-        let adj = TapeScope::gradient_from(out_tv);
-        let _ = guard.stop();
-
-        let eval_theta = |th: &[f64; 3]| -> f64 {
-            let mut c = base_cov.clone();
-            for i in 0..p {
-                for j in 0..p {
-                    for a in 0..3 {
-                        c[i][j] += th[a] * dirs[a][i][j];
-                    }
-                }
-            }
-            let r = shrink_covariance_matrix(&c, n_eff, method).unwrap();
-            scalar_spectral_probe(&r)
-        };
-
+        let grad_vjp = common::eval_tape_vjp(&[0.0; 3], |th| {
+            eval_perturbed(&base_cov, &dirs, th, n_eff, method)
+        });
+        let eval_theta = |th: &[f64; 3]| eval_perturbed(&base_cov, &dirs, th, n_eff, method);
         let f0 = eval_theta(&[0.0; 3]);
-        let eps1 = 1e-6;
-        let eps2 = 1.5e-4;
         for a in 0..3 {
-            let mut tp = [0.0; 3];
-            let mut tm = [0.0; 3];
-            tp[a] = eps1;
-            tm[a] = -eps1;
-            let fd_g = (eval_theta(&tp) - eval_theta(&tm)) / (2.0 * eps1);
+            let fd_g = common::central_fd_grad(eval_theta, &[0.0; 3], a, 1e-6);
             assert!(
                 (out_d2.d1[a] - fd_g).abs() < 1e-7,
                 "confluent {method:?} JVP mismatch dir {a}: got {}, fd {fd_g}",
                 out_d2.d1[a]
             );
             assert!(
-                (adj.gradient(tv_theta[a]) - fd_g).abs() < 1e-7,
+                (grad_vjp[a] - fd_g).abs() < 1e-7,
                 "confluent {method:?} ArenaTape VJP mismatch dir {a}"
             );
-
-            let mut tp2 = [0.0; 3];
-            let mut tm2 = [0.0; 3];
-            tp2[a] = eps2;
-            tm2[a] = -eps2;
-            let fd_haa = (eval_theta(&tp2) - 2.0 * f0 + eval_theta(&tm2)) / (eps2 * eps2);
-            assert!(
-                (out_d2.d2[a][a] - fd_haa).abs() < 1e-5,
-                "confluent {method:?} diag Hessian ({a},{a}) mismatch: got {}, fd {fd_haa}",
-                out_d2.d2[a][a]
-            );
-            for b in (a + 1)..3 {
-                let mut tpp = [0.0; 3];
-                let mut tpm = [0.0; 3];
-                let mut tmp_v = [0.0; 3];
-                let mut tmm = [0.0; 3];
-                tpp[a] = eps2;
-                tpp[b] = eps2;
-                tpm[a] = eps2;
-                tpm[b] = -eps2;
-                tmp_v[a] = -eps2;
-                tmp_v[b] = eps2;
-                tmm[a] = -eps2;
-                tmm[b] = -eps2;
-                let fd_hab = (eval_theta(&tpp) - eval_theta(&tpm) - eval_theta(&tmp_v)
-                    + eval_theta(&tmm))
-                    / (4.0 * eps2 * eps2);
-                assert!(
-                    (out_d2.d2[a][b] - fd_hab).abs() < 1e-5,
-                    "confluent {method:?} mixed Hessian ({a},{b}) mismatch: got {}, fd {fd_hab}",
-                    out_d2.d2[a][b]
-                );
-            }
         }
+        common::assert_hessian_matches_fd(
+            &format!("confluent {method:?}"),
+            &out_d2.d2,
+            eval_theta,
+            &[0.0; 3],
+            f0,
+            1.5e-4,
+            1e-5,
+        );
     }
 }
 
@@ -1240,244 +1164,49 @@ fn multi_period_convex_allocation_constraints_turnover_and_kkt_ift() {
     // lane 2: initial weight w_{0, 1} (and -w_{0, 2})
     // lane 3: risk_aversion \lambda
     // lane 4: turnover_penalties \kappa_0
-    let lift_spec = |th: &[Dual2<5>; 5]| -> MultiPeriodConvexAllocationSpec<Dual2<5>> {
-        let mut mu: Vec<Vec<Dual2<5>>> = base
-            .expected_returns
-            .iter()
-            .map(|r| r.iter().map(|&v| Dual2::from_f64(v)).collect())
-            .collect();
-        mu[0][0] += th[0];
-
-        let mut covs: Vec<Vec<Vec<Dual2<5>>>> = base
-            .covariances
-            .iter()
-            .map(|mat| {
-                mat.iter()
-                    .map(|r| r.iter().map(|&v| Dual2::from_f64(v)).collect())
-                    .collect()
-            })
-            .collect();
-        covs[1][0][0] += th[1] * 0.5;
-        covs[1][0][3] += th[1] * 0.2;
-        covs[1][3][0] += th[1] * 0.2;
-
-        let mut w0: Vec<Dual2<5>> = base
-            .initial_weights
-            .iter()
-            .map(|&v| Dual2::from_f64(v))
-            .collect();
-        w0[1] += th[2];
-        w0[2] -= th[2];
-
-        let lam = Dual2::from_f64(base.risk_aversion) + th[3];
-        let mut kap: Vec<Dual2<5>> = base
-            .turnover_penalties
-            .iter()
-            .map(|&v| Dual2::from_f64(v))
-            .collect();
-        kap[0] += th[4];
-
-        MultiPeriodConvexAllocationSpec {
-            expected_returns: mu,
-            covariances: covs,
-            initial_weights: w0,
-            risk_aversion: lam,
-            turnover_penalties: kap,
-            transaction_cost_matrix: base.transaction_cost_matrix.as_ref().map(|tc| {
-                tc.iter()
-                    .map(|r| r.iter().map(|&v| Dual2::from_f64(v)).collect())
-                    .collect()
-            }),
-            smooth_tc_rates: base
-                .smooth_tc_rates
-                .as_ref()
-                .map(|r| r.iter().map(|&v| Dual2::from_f64(v)).collect()),
+    fn eval_perturbed_multi<T: Real>(
+        base: &MultiPeriodConvexAllocationSpec<f64>,
+        th: &[T; 5],
+    ) -> T {
+        let lift1 = |v: &[f64]| v.iter().map(|&x| T::from_f64(x)).collect::<Vec<_>>();
+        let lift2 = |m: &[Vec<f64>]| m.iter().map(|r| lift1(r)).collect::<Vec<_>>();
+        let mut expected_returns = lift2(&base.expected_returns);
+        expected_returns[0][0] += th[0];
+        let mut covariances: Vec<_> = base.covariances.iter().map(|m| lift2(m)).collect();
+        covariances[1][0][0] += th[1] * T::from_f64(0.5);
+        covariances[1][0][3] += th[1] * T::from_f64(0.2);
+        covariances[1][3][0] += th[1] * T::from_f64(0.2);
+        let mut initial_weights = lift1(&base.initial_weights);
+        initial_weights[1] += th[2];
+        initial_weights[2] -= th[2];
+        let mut turnover_penalties = lift1(&base.turnover_penalties);
+        turnover_penalties[0] += th[4];
+        let spec = MultiPeriodConvexAllocationSpec {
+            expected_returns,
+            covariances,
+            initial_weights,
+            risk_aversion: T::from_f64(base.risk_aversion) + th[3],
+            turnover_penalties,
+            transaction_cost_matrix: base.transaction_cost_matrix.as_ref().map(|tc| lift2(tc)),
+            smooth_tc_rates: base.smooth_tc_rates.as_ref().map(|r| lift1(r)),
             smooth_tc_eps: base.smooth_tc_eps,
-            lower_bounds: base
-                .lower_bounds
-                .iter()
-                .map(|&v| Dual2::from_f64(v))
-                .collect(),
-            upper_bounds: base
-                .upper_bounds
-                .iter()
-                .map(|&v| Dual2::from_f64(v))
-                .collect(),
-            factor_exposure_matrix: base
-                .factor_exposure_matrix
-                .iter()
-                .map(|r| r.iter().map(|&v| Dual2::from_f64(v)).collect())
-                .collect(),
-        }
-    };
+            lower_bounds: lift1(&base.lower_bounds),
+            upper_bounds: lift1(&base.upper_bounds),
+            factor_exposure_matrix: lift2(&base.factor_exposure_matrix),
+        };
+        probe_trajectory(&solve_multi_period_convex_allocation(&spec).unwrap())
+    }
 
-    let th_d2: [Dual2<5>; 5] = std::array::from_fn(|idx| Dual2::variable(0.0, idx));
-    let rep_d2 = solve_multi_period_convex_allocation(&lift_spec(&th_d2)).unwrap();
-    let out_d2 = probe_trajectory(&rep_d2);
-
-    // Also evaluate Dual<5> and ArenaTape VJP on the exact same 5 parameters!
-    let th_d1: [Dual<5>; 5] = std::array::from_fn(|idx| Dual::variable(0.0, idx));
-    let mut mu_d1: Vec<Vec<Dual<5>>> = base
-        .expected_returns
-        .iter()
-        .map(|r| r.iter().map(|&v| Dual::from_f64(v)).collect())
-        .collect();
-    mu_d1[0][0] += th_d1[0];
-    let mut covs_d1: Vec<Vec<Vec<Dual<5>>>> = base
-        .covariances
-        .iter()
-        .map(|m| {
-            m.iter()
-                .map(|r| r.iter().map(|&v| Dual::from_f64(v)).collect())
-                .collect()
-        })
-        .collect();
-    covs_d1[1][0][0] += th_d1[1] * 0.5;
-    covs_d1[1][0][3] += th_d1[1] * 0.2;
-    covs_d1[1][3][0] += th_d1[1] * 0.2;
-    let mut w0_d1: Vec<Dual<5>> = base
-        .initial_weights
-        .iter()
-        .map(|&v| Dual::from_f64(v))
-        .collect();
-    w0_d1[1] += th_d1[2];
-    w0_d1[2] -= th_d1[2];
-    let mut kap_d1: Vec<Dual<5>> = base
-        .turnover_penalties
-        .iter()
-        .map(|&v| Dual::from_f64(v))
-        .collect();
-    kap_d1[0] += th_d1[4];
-    let rep_d1 = solve_multi_period_convex_allocation(&MultiPeriodConvexAllocationSpec {
-        expected_returns: mu_d1,
-        covariances: covs_d1,
-        initial_weights: w0_d1,
-        risk_aversion: Dual::from_f64(base.risk_aversion) + th_d1[3],
-        turnover_penalties: kap_d1,
-        transaction_cost_matrix: base.transaction_cost_matrix.as_ref().map(|tc| {
-            tc.iter()
-                .map(|r| r.iter().map(|&v| Dual::from_f64(v)).collect())
-                .collect()
-        }),
-        smooth_tc_rates: base
-            .smooth_tc_rates
-            .as_ref()
-            .map(|r| r.iter().map(|&v| Dual::from_f64(v)).collect()),
-        smooth_tc_eps: base.smooth_tc_eps,
-        lower_bounds: base
-            .lower_bounds
-            .iter()
-            .map(|&v| Dual::from_f64(v))
-            .collect(),
-        upper_bounds: base
-            .upper_bounds
-            .iter()
-            .map(|&v| Dual::from_f64(v))
-            .collect(),
-        factor_exposure_matrix: base
-            .factor_exposure_matrix
-            .iter()
-            .map(|r| r.iter().map(|&v| Dual::from_f64(v)).collect())
-            .collect(),
-    })
-    .unwrap();
-    let out_d1 = probe_trajectory(&rep_d1);
-
-    let guard = TapeScope::guard();
-    let tv_th: [ql_ad::TapeVar<f64>; 5] =
-        std::array::from_fn(|_| TapeScope::with_active(|t| t.variable(0.0)));
-    let mut mu_tv: Vec<Vec<_>> = base
-        .expected_returns
-        .iter()
-        .map(|r| r.iter().map(|&v| ql_ad::TapeVar::from_f64(v)).collect())
-        .collect();
-    mu_tv[0][0] += tv_th[0];
-    let mut covs_tv: Vec<Vec<Vec<_>>> = base
-        .covariances
-        .iter()
-        .map(|m| {
-            m.iter()
-                .map(|r| r.iter().map(|&v| ql_ad::TapeVar::from_f64(v)).collect())
-                .collect()
-        })
-        .collect();
-    covs_tv[1][0][0] += tv_th[1] * 0.5;
-    covs_tv[1][0][3] += tv_th[1] * 0.2;
-    covs_tv[1][3][0] += tv_th[1] * 0.2;
-    let mut w0_tv: Vec<_> = base
-        .initial_weights
-        .iter()
-        .map(|&v| ql_ad::TapeVar::from_f64(v))
-        .collect();
-    w0_tv[1] += tv_th[2];
-    w0_tv[2] -= tv_th[2];
-    let mut kap_tv: Vec<_> = base
-        .turnover_penalties
-        .iter()
-        .map(|&v| ql_ad::TapeVar::from_f64(v))
-        .collect();
-    kap_tv[0] += tv_th[4];
-    let rep_tv = solve_multi_period_convex_allocation(&MultiPeriodConvexAllocationSpec {
-        expected_returns: mu_tv,
-        covariances: covs_tv,
-        initial_weights: w0_tv,
-        risk_aversion: ql_ad::TapeVar::from_f64(base.risk_aversion) + tv_th[3],
-        turnover_penalties: kap_tv,
-        transaction_cost_matrix: base.transaction_cost_matrix.as_ref().map(|tc| {
-            tc.iter()
-                .map(|r| r.iter().map(|&v| ql_ad::TapeVar::from_f64(v)).collect())
-                .collect()
-        }),
-        smooth_tc_rates: base
-            .smooth_tc_rates
-            .as_ref()
-            .map(|r| r.iter().map(|&v| ql_ad::TapeVar::from_f64(v)).collect()),
-        smooth_tc_eps: base.smooth_tc_eps,
-        lower_bounds: base
-            .lower_bounds
-            .iter()
-            .map(|&v| ql_ad::TapeVar::from_f64(v))
-            .collect(),
-        upper_bounds: base
-            .upper_bounds
-            .iter()
-            .map(|&v| ql_ad::TapeVar::from_f64(v))
-            .collect(),
-        factor_exposure_matrix: base
-            .factor_exposure_matrix
-            .iter()
-            .map(|r| r.iter().map(|&v| ql_ad::TapeVar::from_f64(v)).collect())
-            .collect(),
-    })
-    .unwrap();
-    let out_tv = probe_trajectory(&rep_tv);
-    let adj = TapeScope::gradient_from(out_tv);
-    let _ = guard.stop();
-
-    // Central finite-difference verification
-    let eval_f64 = |th: &[f64; 5]| -> f64 {
-        let mut s = base.clone();
-        s.expected_returns[0][0] += th[0];
-        s.covariances[1][0][0] += th[1] * 0.5;
-        s.covariances[1][0][3] += th[1] * 0.2;
-        s.covariances[1][3][0] += th[1] * 0.2;
-        s.initial_weights[1] += th[2];
-        s.initial_weights[2] -= th[2];
-        s.risk_aversion += th[3];
-        s.turnover_penalties[0] += th[4];
-        let rep = solve_multi_period_convex_allocation(&s).unwrap();
-        probe_trajectory(&rep)
-    };
-
+    let (out_d1, out_d2) = common::eval_dual_and_dual2(
+        &[0.0; 5],
+        |th| eval_perturbed_multi(&base, th),
+        |th| eval_perturbed_multi(&base, th),
+    );
+    let grad_vjp = common::eval_tape_vjp(&[0.0; 5], |th| eval_perturbed_multi(&base, th));
+    let eval_f64 = |th: &[f64; 5]| eval_perturbed_multi(&base, th);
     let f0 = eval_f64(&[0.0; 5]);
-    let eps1 = 1e-6;
-    let eps2 = 2e-5;
     for a in 0..5 {
-        let mut tp = [0.0; 5];
-        let mut tm = [0.0; 5];
-        tp[a] = eps1;
-        tm[a] = -eps1;
-        let fd_g = (eval_f64(&tp) - eval_f64(&tm)) / (2.0 * eps1);
+        let fd_g = common::central_fd_grad(eval_f64, &[0.0; 5], a, 1e-6);
         assert!(
             (out_d1.d[a] - fd_g).abs() < 1e-7,
             "Multi-period Dual JVP mismatch param {a}: got {}, fd {fd_g}",
@@ -1488,42 +1217,18 @@ fn multi_period_convex_allocation_constraints_turnover_and_kkt_ift() {
             "Multi-period Dual2 d1 mismatch param {a}"
         );
         assert!(
-            (adj.gradient(tv_th[a]) - fd_g).abs() < 1e-7,
+            (grad_vjp[a] - fd_g).abs() < 1e-7,
             "Multi-period ArenaTape VJP mismatch param {a}: got {}, fd {fd_g}",
-            adj.gradient(tv_th[a])
+            grad_vjp[a]
         );
-
-        let mut tp2 = [0.0; 5];
-        let mut tm2 = [0.0; 5];
-        tp2[a] = eps2;
-        tm2[a] = -eps2;
-        let fd_haa = (eval_f64(&tp2) - 2.0 * f0 + eval_f64(&tm2)) / (eps2 * eps2);
-        assert!(
-            (out_d2.d2[a][a] - fd_haa).abs() < 1e-6,
-            "Multi-period Dual2 diag Hessian ({a},{a}) mismatch: got {}, fd {fd_haa}",
-            out_d2.d2[a][a]
-        );
-
-        for b in (a + 1)..5 {
-            let mut tpp = [0.0; 5];
-            let mut tpm = [0.0; 5];
-            let mut tmp_v = [0.0; 5];
-            let mut tmm = [0.0; 5];
-            tpp[a] = eps2;
-            tpp[b] = eps2;
-            tpm[a] = eps2;
-            tpm[b] = -eps2;
-            tmp_v[a] = -eps2;
-            tmp_v[b] = eps2;
-            tmm[a] = -eps2;
-            tmm[b] = -eps2;
-            let fd_hab = (eval_f64(&tpp) - eval_f64(&tpm) - eval_f64(&tmp_v) + eval_f64(&tmm))
-                / (4.0 * eps2 * eps2);
-            assert!(
-                (out_d2.d2[a][b] - fd_hab).abs() < 1e-6,
-                "Multi-period Dual2 mixed Hessian ({a},{b}) mismatch: got {}, fd {fd_hab}",
-                out_d2.d2[a][b]
-            );
-        }
     }
+    common::assert_hessian_matches_fd(
+        "Multi-period Dual2",
+        &out_d2.d2,
+        eval_f64,
+        &[0.0; 5],
+        f0,
+        2e-5,
+        1e-6,
+    );
 }

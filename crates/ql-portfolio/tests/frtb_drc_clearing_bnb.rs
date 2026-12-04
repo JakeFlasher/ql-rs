@@ -1,3 +1,5 @@
+mod common;
+
 use ql_portfolio::*;
 use ql_time::Date;
 use ql_xva::{
@@ -911,7 +913,7 @@ fn dual2_4_winner_gradients_and_hessians_match_central_finite_differences() {
         }
     }
 
-    let eval_at = |qs: [f64; 4]| -> (f64, f64, f64, f64) {
+    let eval_at = |qs: [f64; 4]| -> [f64; 4] {
         let mut s = spec.clone();
         for (k, &v) in qs.iter().enumerate() {
             s.context.quotes[k].raw_value = v;
@@ -920,12 +922,12 @@ fn dual2_4_winner_gradients_and_hessians_match_central_finite_differences() {
         let leaf = evaluate_frtb_drc_clearing_decision(&p, w.decision.rank)
             .unwrap()
             .unwrap();
-        (
+        [
             leaf.objective.val,
             leaf.market_risk_capital.val,
             leaf.drc.total_drc.val,
             leaf.qccp_capital.unwrap().val,
-        )
+        ]
     };
 
     let base_q = [
@@ -934,62 +936,23 @@ fn dual2_4_winner_gradients_and_hessians_match_central_finite_differences() {
         spec.context.quotes[2].raw_value,
         spec.context.quotes[3].raw_value,
     ];
-    let h1 = 1.0e-6;
-    for i in 0..4 {
-        let mut qp = base_q;
-        let mut qm = base_q;
-        qp[i] += h1;
-        qm[i] -= h1;
-        let (obj_p, mr_p, drc_p, qc_p) = eval_at(qp);
-        let (obj_m, mr_m, drc_m, qc_m) = eval_at(qm);
-        assert!(((obj_p - obj_m) / (2.0 * h1) - w.objective.d1[i]).abs() < 1e-6);
-        assert!(((mr_p - mr_m) / (2.0 * h1) - w.market_risk_capital.d1[i]).abs() < 1e-6);
-        assert!(((drc_p - drc_m) / (2.0 * h1) - w.drc.total_drc.d1[i]).abs() < 1e-6);
-        assert!(((qc_p - qc_m) / (2.0 * h1) - w.qccp_capital.unwrap().d1[i]).abs() < 1e-6);
-    }
-
-    let h2 = 2.0e-5;
-    let (obj_0, mr_0, drc_0, _) = eval_at(base_q);
-    for i in 0..4 {
-        let mut qp = base_q;
-        let mut qm = base_q;
-        qp[i] += h2;
-        qm[i] -= h2;
-        let (obj_p, mr_p, drc_p, _) = eval_at(qp);
-        let (obj_m, mr_m, drc_m, _) = eval_at(qm);
-        assert!(((obj_p - 2.0 * obj_0 + obj_m) / (h2 * h2) - w.objective.d2[i][i]).abs() < 1e-4);
-        assert!(
-            ((mr_p - 2.0 * mr_0 + mr_m) / (h2 * h2) - w.market_risk_capital.d2[i][i]).abs() < 1e-4
-        );
-        assert!(
-            ((drc_p - 2.0 * drc_0 + drc_m) / (h2 * h2) - w.drc.total_drc.d2[i][i]).abs() < 1e-4
-        );
-
-        for j in (i + 1)..4 {
-            let mut qpp = base_q;
-            let mut qpm = base_q;
-            let mut qmp = base_q;
-            let mut qmm = base_q;
-            qpp[i] += h2;
-            qpp[j] += h2;
-            qpm[i] += h2;
-            qpm[j] -= h2;
-            qmp[i] -= h2;
-            qmp[j] += h2;
-            qmm[i] -= h2;
-            qmm[j] -= h2;
-            let (opp, mpp, dpp, _) = eval_at(qpp);
-            let (opm, mpm, dpm, _) = eval_at(qpm);
-            let (omp, mmp, dmp, _) = eval_at(qmp);
-            let (omm, mmm, dmm, _) = eval_at(qmm);
-            let denom = 4.0 * h2 * h2;
-            assert!(((opp - opm - omp + omm) / denom - w.objective.d2[i][j]).abs() < 1e-4);
-            assert!(
-                ((mpp - mpm - mmp + mmm) / denom - w.market_risk_capital.d2[i][j]).abs() < 1e-4
-            );
-            assert!(((dpp - dpm - dmp + dmm) / denom - w.drc.total_drc.d2[i][j]).abs() < 1e-4);
-        }
-    }
+    common::assert_dual2_jets_match_central_fd(
+        eval_at,
+        base_q,
+        [
+            &w.objective,
+            &w.market_risk_capital,
+            &w.drc.total_drc,
+            w.qccp_capital.as_ref().unwrap(),
+        ],
+        &common::Dual2FdCheck {
+            d2_count: 3,
+            h1: 1.0e-6,
+            h2: 2.0e-5,
+            d1_tol: |_| 1e-6,
+            d2_tol: |_| 1e-4,
+        },
+    );
 }
 
 #[test]

@@ -771,18 +771,22 @@ fn compute_lookahead_economic_capital(
     Ok(es_hat.into_iter().map(|v| v.max(0.0)).collect())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct BsdeSweepState {
+    ca_grid: Vec<f64>,
+    kva_grid: Vec<f64>,
+    ca_driver_grid: Vec<f64>,
+    cva_slice0: Vec<f64>,
+    dva_slice0: Vec<f64>,
+    fca_slice0: Vec<f64>,
+    fba_slice0: Vec<f64>,
+    mva_slice0: Vec<f64>,
+}
+
 fn build_absde_report(
     nt: usize,
     p_count: usize,
-    ca_grid: &[f64],
-    kva_grid: &[f64],
+    state: &BsdeSweepState,
     ec_grid: &[f64],
-    cva_slice0: &[f64],
-    dva_slice0: &[f64],
-    fca_slice0: &[f64],
-    fba_slice0: &[f64],
-    mva_slice0: &[f64],
     backward_sweeps: usize,
     picard_max_diff_history: Vec<f64>,
 ) -> AnticipatedBsdeXvaReport {
@@ -790,18 +794,18 @@ fn build_absde_report(
     let mean_slice = |grid: &[f64], k: usize| -> f64 {
         grid[k * p_count..(k + 1) * p_count].iter().sum::<f64>() * inv_p
     };
-    let mean_ca_profile: Vec<f64> = (0..nt).map(|k| mean_slice(ca_grid, k)).collect();
-    let mean_kva_profile: Vec<f64> = (0..nt).map(|k| mean_slice(kva_grid, k)).collect();
+    let mean_ca_profile: Vec<f64> = (0..nt).map(|k| mean_slice(&state.ca_grid, k)).collect();
+    let mean_kva_profile: Vec<f64> = (0..nt).map(|k| mean_slice(&state.kva_grid, k)).collect();
     let mean_ec_profile: Vec<f64> = (0..nt).map(|k| mean_slice(ec_grid, k)).collect();
 
     let ca_t0 = mean_ca_profile[0];
     let kva_t0 = mean_kva_profile[0];
     let ec_t0 = mean_ec_profile[0];
-    let cva_t0 = cva_slice0.iter().sum::<f64>() * inv_p;
-    let dva_t0 = dva_slice0.iter().sum::<f64>() * inv_p;
-    let fca_t0 = fca_slice0.iter().sum::<f64>() * inv_p;
-    let fba_t0 = fba_slice0.iter().sum::<f64>() * inv_p;
-    let mva_t0 = mva_slice0.iter().sum::<f64>() * inv_p;
+    let cva_t0 = state.cva_slice0.iter().sum::<f64>() * inv_p;
+    let dva_t0 = state.dva_slice0.iter().sum::<f64>() * inv_p;
+    let fca_t0 = state.fca_slice0.iter().sum::<f64>() * inv_p;
+    let fba_t0 = state.fba_slice0.iter().sum::<f64>() * inv_p;
+    let mva_t0 = state.mva_slice0.iter().sum::<f64>() * inv_p;
     let fva_t0 = fca_t0 - fba_t0;
 
     AnticipatedBsdeXvaReport {
@@ -823,22 +827,20 @@ fn build_absde_report(
     }
 }
 
-/// Solves coupled `CA + KVA` in a **single explicit backward sweep** (`backward_sweeps == 1`)
-/// following Abbas-Turki, Crépey & Saadeddine (`arXiv:2401.13314`).
-pub fn solve_anticipated_bsde_xva(
+fn run_bsde_backward_sweep(
     spec: &AnticipatedBsdeXvaSpec,
-) -> Result<AnticipatedBsdeXvaReport, AbsdeSimmXvaError> {
-    validate_absde_spec(spec)?;
+    step_regs: &[PrecomputedStepRegression],
+    rng: &PhiloxRng,
+    frozen_prev: Option<(&[f64], &[f64], &[f64])>,
+    ec_grid: &mut [f64],
+) -> Result<BsdeSweepState, AbsdeSimmXvaError> {
     let nt = spec.times.len();
     let n_steps = nt - 1;
     let p_count = spec.n_paths;
-    let step_regs = precompute_step_regressions(spec)?;
-    let rng = PhiloxRng::new(spec.default_jump_seed);
 
-    let mut ca_grid = vec![0.0; nt * p_count];
-    let mut kva_grid = vec![0.0; nt * p_count];
-    let mut ec_grid = vec![0.0; nt * p_count];
-    let mut ca_driver_grid = vec![0.0; n_steps * p_count];
+    let mut ca_curr = vec![0.0; nt * p_count];
+    let mut kva_curr = vec![0.0; nt * p_count];
+    let mut ca_driver_curr = vec![0.0; n_steps * p_count];
 
     let mut cva_next = vec![0.0; p_count];
     let mut dva_next = vec![0.0; p_count];
@@ -860,66 +862,70 @@ pub fn solve_anticipated_bsde_xva(
             *disc_p = (-rate * dt_k).exp();
         }
 
+        let (ca_look, kva_look, driver_look) = match frozen_prev {
+            Some(prev) => prev,
+            None => (
+                ca_curr.as_slice(),
+                kva_curr.as_slice(),
+                ca_driver_curr.as_slice(),
+            ),
+        };
         let ec_k = compute_lookahead_economic_capital(
             spec,
             step_reg,
             k,
-            &ca_grid,
-            &kva_grid,
-            &ca_driver_grid,
-            &rng,
+            ca_look,
+            kva_look,
+            driver_look,
+            rng,
         )?;
         ec_grid[k * p_count..(k + 1) * p_count].copy_from_slice(&ec_k);
 
-        for p in 0..p_count {
-            disc_buf[p] = disc_vec[p] * kva_grid[(k + 1) * p_count + p];
-        }
-        let cont_kva = project_with_cholesky(
-            &step_reg.design,
-            &step_reg.gram_lower,
-            &disc_buf,
-            p_count,
-            step_reg.nb,
-        );
-
-        for p in 0..p_count {
-            let cap_at_risk = if spec.fungible_capital_offset {
-                (ec_k[p] - cont_kva[p]).max(0.0)
-            } else {
-                ec_k[p]
-            };
-            kva_grid[k * p_count + p] = cont_kva[p] + spec.hurdle_rate * cap_at_risk * dt_k;
-        }
-
-        for p in 0..p_count {
-            disc_buf[p] = disc_vec[p] * ca_grid[(k + 1) * p_count + p];
-        }
-        let cont_ca = project_with_cholesky(
-            &step_reg.design,
-            &step_reg.gram_lower,
-            &disc_buf,
-            p_count,
-            step_reg.nb,
-        );
-
-        let project_component = |comp_next: &[f64]| -> Vec<f64> {
-            let mut tmp = vec![0.0; p_count];
+        let mut project_discounted = |slice: &[f64]| -> Vec<f64> {
             for p in 0..p_count {
-                tmp[p] = disc_vec[p] * comp_next[p];
+                disc_buf[p] = disc_vec[p] * slice[p];
             }
             project_with_cholesky(
                 &step_reg.design,
                 &step_reg.gram_lower,
-                &tmp,
+                &disc_buf,
                 p_count,
                 step_reg.nb,
             )
         };
-        let mut cva_cur = project_component(&cva_next);
-        let mut dva_cur = project_component(&dva_next);
-        let mut fca_cur = project_component(&fca_next);
-        let mut fba_cur = project_component(&fba_next);
-        let mut mva_cur = project_component(&mva_next);
+
+        let next_start = (k + 1) * p_count;
+        let next_end = next_start + p_count;
+
+        let cont_kva_curr = project_discounted(&kva_curr[next_start..next_end]);
+        let cont_kva_prev =
+            frozen_prev.map(|(_, kva_prev, _)| project_discounted(&kva_prev[next_start..next_end]));
+        let cont_kva_offset = cont_kva_prev.as_deref().unwrap_or(&cont_kva_curr);
+
+        for p in 0..p_count {
+            let cap_at_risk = if spec.fungible_capital_offset {
+                (ec_k[p] - cont_kva_offset[p]).max(0.0)
+            } else {
+                ec_k[p]
+            };
+            kva_curr[k * p_count + p] = cont_kva_curr[p] + spec.hurdle_rate * cap_at_risk * dt_k;
+        }
+
+        let cont_ca_curr = project_discounted(&ca_curr[next_start..next_end]);
+        let cont_ca_prev =
+            frozen_prev.map(|(ca_prev, _, _)| project_discounted(&ca_prev[next_start..next_end]));
+        let cont_ca_offset = cont_ca_prev.as_deref().unwrap_or(&cont_ca_curr);
+
+        let mut cva_cur = project_discounted(&cva_next);
+        let mut dva_cur = project_discounted(&dva_next);
+        let mut fca_cur = project_discounted(&fca_next);
+        let mut fba_cur = project_discounted(&fba_next);
+        let mut mva_cur = project_discounted(&mva_next);
+
+        let kva_for_reserve = match frozen_prev {
+            Some((_, kva_prev, _)) => kva_prev,
+            None => &kva_curr,
+        };
 
         for p in 0..p_count {
             let idx = k * p_count + p;
@@ -932,7 +938,7 @@ pub fn solve_anticipated_bsde_xva(
             };
             let mva_inc = spec.im_funding_spread * spec.initial_margin[idx] * dt_k;
             let reserve_offset = if spec.fungible_capital_offset {
-                cont_ca[p] + kva_grid[idx]
+                cont_ca_offset[p] + kva_for_reserve[idx]
             } else {
                 0.0
             };
@@ -941,8 +947,8 @@ pub fn solve_anticipated_bsde_xva(
             let fba_inc = spec.lending_spread * (-f_req).max(0.0) * dt_k;
 
             let driver_step = cva_inc - dva_inc + fca_inc - fba_inc + mva_inc;
-            ca_driver_grid[idx] = driver_step;
-            ca_grid[idx] = cont_ca[p] + driver_step;
+            ca_driver_curr[idx] = driver_step;
+            ca_curr[idx] = cont_ca_curr[p] + driver_step;
 
             cva_cur[p] += cva_inc;
             dva_cur[p] += dva_inc;
@@ -958,17 +964,36 @@ pub fn solve_anticipated_bsde_xva(
         mva_next = mva_cur;
     }
 
+    Ok(BsdeSweepState {
+        ca_grid: ca_curr,
+        kva_grid: kva_curr,
+        ca_driver_grid: ca_driver_curr,
+        cva_slice0: cva_next,
+        dva_slice0: dva_next,
+        fca_slice0: fca_next,
+        fba_slice0: fba_next,
+        mva_slice0: mva_next,
+    })
+}
+
+/// Solves coupled `CA + KVA` in a **single explicit backward sweep** (`backward_sweeps == 1`)
+/// following Abbas-Turki, Crépey & Saadeddine (`arXiv:2401.13314`).
+pub fn solve_anticipated_bsde_xva(
+    spec: &AnticipatedBsdeXvaSpec,
+) -> Result<AnticipatedBsdeXvaReport, AbsdeSimmXvaError> {
+    validate_absde_spec(spec)?;
+    let nt = spec.times.len();
+    let p_count = spec.n_paths;
+    let step_regs = precompute_step_regressions(spec)?;
+    let rng = PhiloxRng::new(spec.default_jump_seed);
+
+    let mut ec_grid = vec![0.0; nt * p_count];
+    let state = run_bsde_backward_sweep(spec, &step_regs, &rng, None, &mut ec_grid)?;
     Ok(build_absde_report(
         nt,
         p_count,
-        &ca_grid,
-        &kva_grid,
+        &state,
         &ec_grid,
-        &cva_next,
-        &dva_next,
-        &fca_next,
-        &fba_next,
-        &mva_next,
         1,
         Vec::new(),
     ))
@@ -994,191 +1019,44 @@ pub fn solve_picard_reference_bsde_xva(
     let step_regs = precompute_step_regressions(spec)?;
     let rng = PhiloxRng::new(spec.default_jump_seed);
 
-    let mut ca_prev = vec![0.0; nt * p_count];
-    let mut kva_prev = vec![0.0; nt * p_count];
-    let mut ca_driver_prev = vec![0.0; n_steps * p_count];
+    let mut state = BsdeSweepState {
+        ca_grid: vec![0.0; nt * p_count],
+        kva_grid: vec![0.0; nt * p_count],
+        ca_driver_grid: vec![0.0; n_steps * p_count],
+        cva_slice0: vec![0.0; p_count],
+        dva_slice0: vec![0.0; p_count],
+        fca_slice0: vec![0.0; p_count],
+        fba_slice0: vec![0.0; p_count],
+        mva_slice0: vec![0.0; p_count],
+    };
     let mut ec_grid = vec![0.0; nt * p_count];
-
-    let mut cva_slice0 = vec![0.0; p_count];
-    let mut dva_slice0 = vec![0.0; p_count];
-    let mut fca_slice0 = vec![0.0; p_count];
-    let mut fba_slice0 = vec![0.0; p_count];
-    let mut mva_slice0 = vec![0.0; p_count];
-
     let mut picard_max_diff_history = Vec::with_capacity(max_picard_iters);
     let mut sweeps = 0_usize;
 
-    let mut disc_vec = vec![0.0; p_count];
-    let mut disc_buf = vec![0.0; p_count];
-
     for _iter in 0..max_picard_iters {
         sweeps += 1;
-        let mut ca_curr = vec![0.0; nt * p_count];
-        let mut kva_curr = vec![0.0; nt * p_count];
-        let mut ca_driver_curr = vec![0.0; n_steps * p_count];
+        let next = run_bsde_backward_sweep(
+            spec,
+            &step_regs,
+            &rng,
+            Some((&state.ca_grid, &state.kva_grid, &state.ca_driver_grid)),
+            &mut ec_grid,
+        )?;
 
-        let mut cva_next = vec![0.0; p_count];
-        let mut dva_next = vec![0.0; p_count];
-        let mut fca_next = vec![0.0; p_count];
-        let mut fba_next = vec![0.0; p_count];
-        let mut mva_next = vec![0.0; p_count];
-
-        for k in (0..n_steps).rev() {
-            let dt_k = spec.times[k + 1] - spec.times[k];
-            let step_reg = &step_regs[k];
-
-            for (p, disc_p) in disc_vec.iter_mut().enumerate() {
-                let idx = k * p_count + p;
-                let rate = spec.short_rates[idx]
-                    + spec.cpty_hazard_rates[idx]
-                    + spec.bank_hazard_rates[idx];
-                *disc_p = (-rate * dt_k).exp();
-            }
-
-            // Anticipative lookahead loss frozen at Picard iterate (m - 1).
-            let ec_k = compute_lookahead_economic_capital(
-                spec,
-                step_reg,
-                k,
-                &ca_prev,
-                &kva_prev,
-                &ca_driver_prev,
-                &rng,
-            )?;
-            ec_grid[k * p_count..(k + 1) * p_count].copy_from_slice(&ec_k);
-
-            // Regress frozen iterate-(m - 1) continuations for the nonlinear offsets,
-            // and propagate iterate-m linear BSDE continuations backward.
-            for p in 0..p_count {
-                disc_buf[p] = disc_vec[p] * kva_prev[(k + 1) * p_count + p];
-            }
-            let cont_kva_prev = project_with_cholesky(
-                &step_reg.design,
-                &step_reg.gram_lower,
-                &disc_buf,
-                p_count,
-                step_reg.nb,
-            );
-
-            for p in 0..p_count {
-                disc_buf[p] = disc_vec[p] * kva_curr[(k + 1) * p_count + p];
-            }
-            let cont_kva_curr = project_with_cholesky(
-                &step_reg.design,
-                &step_reg.gram_lower,
-                &disc_buf,
-                p_count,
-                step_reg.nb,
-            );
-
-            for p in 0..p_count {
-                let cap_at_risk = if spec.fungible_capital_offset {
-                    (ec_k[p] - cont_kva_prev[p]).max(0.0)
-                } else {
-                    ec_k[p]
-                };
-                kva_curr[k * p_count + p] =
-                    cont_kva_curr[p] + spec.hurdle_rate * cap_at_risk * dt_k;
-            }
-
-            for p in 0..p_count {
-                disc_buf[p] = disc_vec[p] * ca_prev[(k + 1) * p_count + p];
-            }
-            let cont_ca_prev = project_with_cholesky(
-                &step_reg.design,
-                &step_reg.gram_lower,
-                &disc_buf,
-                p_count,
-                step_reg.nb,
-            );
-
-            for p in 0..p_count {
-                disc_buf[p] = disc_vec[p] * ca_curr[(k + 1) * p_count + p];
-            }
-            let cont_ca_curr = project_with_cholesky(
-                &step_reg.design,
-                &step_reg.gram_lower,
-                &disc_buf,
-                p_count,
-                step_reg.nb,
-            );
-
-            let project_component = |comp_next: &[f64]| -> Vec<f64> {
-                let mut tmp = vec![0.0; p_count];
-                for p in 0..p_count {
-                    tmp[p] = disc_vec[p] * comp_next[p];
-                }
-                project_with_cholesky(
-                    &step_reg.design,
-                    &step_reg.gram_lower,
-                    &tmp,
-                    p_count,
-                    step_reg.nb,
-                )
-            };
-            let mut cva_cur = project_component(&cva_next);
-            let mut dva_cur = project_component(&dva_next);
-            let mut fca_cur = project_component(&fca_next);
-            let mut fba_cur = project_component(&fba_next);
-            let mut mva_cur = project_component(&mva_next);
-
-            for p in 0..p_count {
-                let idx = k * p_count + p;
-                let net_uncoll = spec.clean_mtm[idx] - spec.collateral[idx];
-                let cva_inc =
-                    spec.cpty_hazard_rates[idx] * spec.cpty_lgd * net_uncoll.max(0.0) * dt_k;
-                let dva_inc = if spec.bilateral_default {
-                    spec.bank_hazard_rates[idx] * spec.bank_lgd * (-net_uncoll).max(0.0) * dt_k
-                } else {
-                    0.0
-                };
-                let mva_inc = spec.im_funding_spread * spec.initial_margin[idx] * dt_k;
-                let reserve_offset = if spec.fungible_capital_offset {
-                    cont_ca_prev[p] + kva_prev[idx]
-                } else {
-                    0.0
-                };
-                let f_req = net_uncoll - reserve_offset;
-                let fca_inc = spec.borrowing_spread * f_req.max(0.0) * dt_k;
-                let fba_inc = spec.lending_spread * (-f_req).max(0.0) * dt_k;
-
-                let driver_step = cva_inc - dva_inc + fca_inc - fba_inc + mva_inc;
-                ca_driver_curr[idx] = driver_step;
-                ca_curr[idx] = cont_ca_curr[p] + driver_step;
-
-                cva_cur[p] += cva_inc;
-                dva_cur[p] += dva_inc;
-                fca_cur[p] += fca_inc;
-                fba_cur[p] += fba_inc;
-                mva_cur[p] += mva_inc;
-            }
-
-            cva_next = cva_cur;
-            dva_next = dva_cur;
-            fca_next = fca_cur;
-            fba_next = fba_cur;
-            mva_next = mva_cur;
-        }
-
-        let max_ca_diff = ca_curr
+        let max_ca_diff = next
+            .ca_grid
             .iter()
-            .zip(&ca_prev)
+            .zip(&state.ca_grid)
             .fold(0.0_f64, |acc, (a, b)| acc.max((a - b).abs()));
-        let max_kva_diff = kva_curr
+        let max_kva_diff = next
+            .kva_grid
             .iter()
-            .zip(&kva_prev)
+            .zip(&state.kva_grid)
             .fold(0.0_f64, |acc, (a, b)| acc.max((a - b).abs()));
         let max_diff = max_ca_diff.max(max_kva_diff);
         picard_max_diff_history.push(max_diff);
 
-        ca_prev = ca_curr;
-        kva_prev = kva_curr;
-        ca_driver_prev = ca_driver_curr;
-        cva_slice0 = cva_next;
-        dva_slice0 = dva_next;
-        fca_slice0 = fca_next;
-        fba_slice0 = fba_next;
-        mva_slice0 = mva_next;
+        state = next;
 
         if picard_tol > 0.0 && max_diff <= picard_tol {
             break;
@@ -1188,14 +1066,8 @@ pub fn solve_picard_reference_bsde_xva(
     Ok(build_absde_report(
         nt,
         p_count,
-        &ca_prev,
-        &kva_prev,
+        &state,
         &ec_grid,
-        &cva_slice0,
-        &dva_slice0,
-        &fca_slice0,
-        &fba_slice0,
-        &mva_slice0,
         sweeps,
         picard_max_diff_history,
     ))

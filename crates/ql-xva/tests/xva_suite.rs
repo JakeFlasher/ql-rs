@@ -1,3 +1,5 @@
+mod common;
+
 use ql_ad::{Dual, Real};
 use ql_curves::FlatForwardCurve;
 use ql_models::HullWhite1F;
@@ -806,7 +808,7 @@ fn w15_sa_ccr_v15_risk_factor_netting_ba_cva_and_dual2() {
 #[test]
 fn w15_sa_ccr_v15_profile_schedules_scale_capital_and_sensitivities() {
     use ql_ad::{Dual, Dual2};
-    use ql_xva::{RegulatoryProfileV15, SaCcrAssetClassV15};
+    use ql_xva::{RegulatoryProfileV15, SaCcrAssetClassV15, SaCcrCapitalV15Report};
 
     let df = RegulatoryProfileV15::cva_maturity_discount_factor(1.0);
     let cases = [
@@ -814,89 +816,68 @@ fn w15_sa_ccr_v15_profile_schedules_scale_capital_and_sensitivities() {
         ("ig-corp-030", 0.65, 0.030, 0.75, 0.035),
         ("grade-a-bank", 0.30, 0.005, 0.40, 0.007),
     ];
+    fn eval_pair<T: Real>(
+        trade_id: &str,
+        notional: T,
+        mtm: T,
+        basel_ccr: f64,
+        basel_cva: f64,
+    ) -> (SaCcrCapitalV15Report<T>, SaCcrCapitalV15Report<T>) {
+        let run = |profile| {
+            evaluate_v15_with_profile(
+                profile,
+                vec![v15_trade(
+                    trade_id,
+                    SaCcrAssetClassV15::InterestRate,
+                    "USD",
+                    "profile-schedule",
+                    notional,
+                    1.0,
+                    mtm,
+                )],
+                "cp",
+                basel_ccr,
+                basel_cva,
+                1.0,
+            )
+        };
+        (
+            run(RegulatoryProfileV15::BaselIII2023),
+            run(RegulatoryProfileV15::NfraOrder4_2023),
+        )
+    }
+    fn assert_nfra_gt_basel<T: Real>(
+        basel: &SaCcrCapitalV15Report<T>,
+        nfra: &SaCcrCapitalV15Report<T>,
+    ) {
+        assert!(nfra.ccr_rwa.val() > basel.ccr_rwa.val());
+        assert!(nfra.ba_cva_capital.val() > basel.ba_cva_capital.val());
+        assert!(nfra.cva_rwa.val() > basel.cva_rwa.val());
+        assert!(nfra.total_rwa.val() > basel.total_rwa.val());
+        assert!(nfra.required_capital.val() > basel.required_capital.val());
+        assert!(nfra.kva_charge.val() > basel.kva_charge.val());
+    }
+
     for (trade_id, basel_ccr, basel_cva, nfra_ccr, nfra_cva) in cases {
-        let basel = evaluate_v15_with_profile(
-            RegulatoryProfileV15::BaselIII2023,
-            vec![v15_trade(
-                trade_id,
-                SaCcrAssetClassV15::InterestRate,
-                "USD",
-                "profile-schedule",
-                1_000.0,
-                1.0,
-                10.0,
-            )],
-            "cp",
-            basel_ccr,
-            basel_cva,
-            1.0,
-        );
-        let nfra = evaluate_v15_with_profile(
-            RegulatoryProfileV15::NfraOrder4_2023,
-            vec![v15_trade(
-                trade_id,
-                SaCcrAssetClassV15::InterestRate,
-                "USD",
-                "profile-schedule",
-                1_000.0,
-                1.0,
-                10.0,
-            )],
-            "cp",
-            basel_ccr,
-            basel_cva,
-            1.0,
-        );
+        let (basel, nfra) = eval_pair(trade_id, 1_000.0, 10.0, basel_ccr, basel_cva);
         let ead = basel.total_ead;
         let expected_ba = |rw: f64| {
             let s = (ead / 1.4) * rw * df;
             0.65 * (0.25 * s * s + 0.75 * s * s).sqrt()
         };
-        let expected_basel_ba = expected_ba(basel_cva);
-        let expected_nfra_ba = expected_ba(nfra_cva);
         assert!((basel.netting_sets[0].ccr_rwa - ead * basel_ccr).abs() < 1e-12);
         assert!((nfra.netting_sets[0].ccr_rwa - ead * nfra_ccr).abs() < 1e-12);
-        assert!((basel.ba_cva_capital - expected_basel_ba).abs() < 1e-12);
-        assert!((nfra.ba_cva_capital - expected_nfra_ba).abs() < 1e-12);
-        assert!(nfra.ccr_rwa > basel.ccr_rwa);
-        assert!(nfra.ba_cva_capital > basel.ba_cva_capital);
-        assert!(nfra.cva_rwa > basel.cva_rwa);
-        assert!(nfra.total_rwa > basel.total_rwa);
-        assert!(nfra.required_capital > basel.required_capital);
-        assert!(nfra.kva_charge > basel.kva_charge);
+        assert!((basel.ba_cva_capital - expected_ba(basel_cva)).abs() < 1e-12);
+        assert!((nfra.ba_cva_capital - expected_ba(nfra_cva)).abs() < 1e-12);
+        assert_nfra_gt_basel(&basel, &nfra);
 
         type D = Dual<2>;
-        let basel_dual = evaluate_v15_with_profile(
-            RegulatoryProfileV15::BaselIII2023,
-            vec![v15_trade(
-                trade_id,
-                SaCcrAssetClassV15::InterestRate,
-                "USD",
-                "profile-schedule",
-                D::variable(1_000.0, 0),
-                1.0,
-                D::variable(10.0, 1),
-            )],
-            "cp",
+        let (basel_dual, nfra_dual) = eval_pair(
+            trade_id,
+            D::variable(1_000.0, 0),
+            D::variable(10.0, 1),
             basel_ccr,
             basel_cva,
-            1.0,
-        );
-        let nfra_dual = evaluate_v15_with_profile(
-            RegulatoryProfileV15::NfraOrder4_2023,
-            vec![v15_trade(
-                trade_id,
-                SaCcrAssetClassV15::InterestRate,
-                "USD",
-                "profile-schedule",
-                D::variable(1_000.0, 0),
-                1.0,
-                D::variable(10.0, 1),
-            )],
-            "cp",
-            basel_ccr,
-            basel_cva,
-            1.0,
         );
         assert_eq!(basel_dual.total_ead.val, nfra_dual.total_ead.val);
         assert_eq!(basel_dual.total_ead.d, nfra_dual.total_ead.d);
@@ -912,45 +893,15 @@ fn w15_sa_ccr_v15_profile_schedules_scale_capital_and_sensitivities() {
                     < 1e-12
             );
         }
-        assert!(nfra_dual.ccr_rwa.val > basel_dual.ccr_rwa.val);
-        assert!(nfra_dual.ba_cva_capital.val > basel_dual.ba_cva_capital.val);
-        assert!(nfra_dual.cva_rwa.val > basel_dual.cva_rwa.val);
-        assert!(nfra_dual.total_rwa.val > basel_dual.total_rwa.val);
-        assert!(nfra_dual.required_capital.val > basel_dual.required_capital.val);
-        assert!(nfra_dual.kva_charge.val > basel_dual.kva_charge.val);
+        assert_nfra_gt_basel(&basel_dual, &nfra_dual);
 
         type D2 = Dual2<2>;
-        let basel_dual2 = evaluate_v15_with_profile(
-            RegulatoryProfileV15::BaselIII2023,
-            vec![v15_trade(
-                trade_id,
-                SaCcrAssetClassV15::InterestRate,
-                "USD",
-                "profile-schedule",
-                D2::variable(1_000.0, 0),
-                1.0,
-                D2::variable(10.0, 1),
-            )],
-            "cp",
+        let (basel_dual2, nfra_dual2) = eval_pair(
+            trade_id,
+            D2::variable(1_000.0, 0),
+            D2::variable(10.0, 1),
             basel_ccr,
             basel_cva,
-            1.0,
-        );
-        let nfra_dual2 = evaluate_v15_with_profile(
-            RegulatoryProfileV15::NfraOrder4_2023,
-            vec![v15_trade(
-                trade_id,
-                SaCcrAssetClassV15::InterestRate,
-                "USD",
-                "profile-schedule",
-                D2::variable(1_000.0, 0),
-                1.0,
-                D2::variable(10.0, 1),
-            )],
-            "cp",
-            basel_ccr,
-            basel_cva,
-            1.0,
         );
         assert_eq!(basel_dual2.total_ead.val(), nfra_dual2.total_ead.val());
         assert_eq!(basel_dual2.total_ead.d1, nfra_dual2.total_ead.d1);
@@ -982,12 +933,7 @@ fn w15_sa_ccr_v15_profile_schedules_scale_capital_and_sensitivities() {
                 );
             }
         }
-        assert!(nfra_dual2.ccr_rwa.val() > basel_dual2.ccr_rwa.val());
-        assert!(nfra_dual2.ba_cva_capital.val() > basel_dual2.ba_cva_capital.val());
-        assert!(nfra_dual2.cva_rwa.val() > basel_dual2.cva_rwa.val());
-        assert!(nfra_dual2.total_rwa.val() > basel_dual2.total_rwa.val());
-        assert!(nfra_dual2.required_capital.val() > basel_dual2.required_capital.val());
-        assert!(nfra_dual2.kva_charge.val() > basel_dual2.kva_charge.val());
+        assert_nfra_gt_basel(&basel_dual2, &nfra_dual2);
     }
 }
 
@@ -2686,54 +2632,30 @@ fn w16_proxy_norm<T: Real>(x: [T; 2], rho: T) -> T {
 }
 
 fn w16_norm_close(x: f64, y: f64) {
-    assert!((x / y - 1.0).abs() < 2e-13, "{x:e} != {y:e}");
+    common::assert_rel_close(x, y, 2e-13);
 }
 
 #[test]
 fn w16_proxy_correlation_seeds_preserve_primal_and_analytic_jets() {
-    use ql_ad::{Dual2, TapeScope, TapeVar};
+    use ql_ad::Dual2;
     let s = 3.9e201;
-    let scalar = w16_proxy_norm([s; 2], 0.4);
     let root = 2.8_f64.sqrt();
+    let mut scalar = 0.0;
     for seeded in [false, true] {
-        let d = w16_proxy_norm(
-            [Dual::<1>::from_value(s); 2],
-            if seeded {
-                Dual::variable(0.4, 0)
-            } else {
-                Dual::from_value(0.4)
-            },
-        );
-        let dd = w16_proxy_norm(
-            [Dual2::<1>::from_value(s); 2],
-            if seeded {
-                Dual2::variable(0.4, 0)
-            } else {
-                Dual2::from_value(0.4)
-            },
-        );
-        assert_eq!(d.val.to_bits(), scalar.to_bits());
-        assert_eq!(dd.val.to_bits(), scalar.to_bits());
-        if seeded {
-            w16_norm_close(d.d[0], s / root);
-            w16_norm_close(dd.d1[0], s / root);
-            w16_norm_close(dd.d2[0][0], -s / root.powi(3));
-        }
-        let guard = TapeScope::guard_with_hessian();
-        let rho = if seeded {
-            TapeScope::with_active(|t| t.input(0.4))
+        let expect = if seeded {
+            common::Jet1dExpect::RelClose {
+                d1: s / root,
+                d2: -s / root.powi(3),
+                tol: 2e-13,
+            }
         } else {
-            TapeVar::from_f64(0.4)
+            common::Jet1dExpect::Unseeded
         };
-        let out = w16_proxy_norm([TapeVar::from_f64(s); 2], rho);
-        assert_eq!(out.val.to_bits(), scalar.to_bits());
-        let mut tape = guard.stop().unwrap();
-        if seeded {
-            let (_, g, h) = tape.value_grad_and_hessian(&out, &[rho]);
-            w16_norm_close(g[0], s / root);
-            w16_norm_close(h[0][0], -s / root.powi(3));
-        }
-        tape.clear();
+        scalar = common::check_jet2_and_tape_parity_1d!(0.4, expect, |rho| w16_proxy_norm(
+            [Real::from_f64(s); 2],
+            rho
+        ))
+        .0;
     }
     let curved = w16_proxy_norm(
         [Dual2::<1>::from_value(s); 2],
@@ -2762,7 +2684,6 @@ fn w16_proxy_correlation_seeds_preserve_primal_and_analytic_jets() {
 
 #[test]
 fn w16_norm_power_of_two_scaling_covers_binary64_range() {
-    use ql_ad::{Dual2, TapeScope, TapeVar};
     for s in [
         f64::from_bits(1),
         1e-310,
@@ -2772,29 +2693,15 @@ fn w16_norm_power_of_two_scaling_covers_binary64_range() {
         f64::MAX,
     ] {
         for s in [s, -s] {
-            let scalar = w16_proxy_norm([s, 0.0], 0.4);
+            let (scalar, _) = common::check_jet2_and_tape_parity_1d!(
+                s,
+                common::Jet1dExpect::Exact {
+                    d1: s.signum(),
+                    d2: 0.0,
+                },
+                |x| w16_proxy_norm([x, Real::zero()], Real::from_f64(0.4))
+            );
             assert_eq!(scalar.to_bits(), s.abs().to_bits());
-            let d = w16_proxy_norm(
-                [Dual::<1>::variable(s, 0), Dual::from_value(0.0)],
-                Dual::from_value(0.4),
-            );
-            let dd = w16_proxy_norm(
-                [Dual2::<1>::variable(s, 0), Dual2::from_value(0.0)],
-                Dual2::from_value(0.4),
-            );
-            assert_eq!(d.val.to_bits(), scalar.to_bits());
-            assert_eq!(dd.val.to_bits(), scalar.to_bits());
-            assert_eq!(dd.d1[0], s.signum());
-            assert_eq!(dd.d2[0][0], 0.0);
-            let guard = TapeScope::guard_with_hessian();
-            let x = TapeScope::with_active(|t| t.input(s));
-            let out = w16_proxy_norm([x, TapeVar::zero()], TapeVar::from_f64(0.4));
-            assert_eq!(out.val.to_bits(), scalar.to_bits());
-            let mut tape = guard.stop().unwrap();
-            let (_, g, h) = tape.value_grad_and_hessian(&out, &[x]);
-            assert_eq!(g[0], s.signum());
-            assert_eq!(h[0][0], 0.0);
-            tape.clear();
         }
     }
 }
@@ -2831,82 +2738,42 @@ fn w16_simm_norm<T: Real>(x: [T; 2], threshold: f64, split: bool) -> T {
 
 #[test]
 fn w16_simm_inner_outer_seed_parity_and_live_concentration_jets() {
-    use ql_ad::{Dual2, TapeScope, TapeVar};
     for split in [false, true] {
         let s = 3.9e201;
-        let scalar = w16_simm_norm([s; 2], f64::MAX, split);
         for seeded in [false, true] {
-            let d = if seeded {
-                Dual::<1>::variable(s, 0)
+            let expect = if seeded {
+                common::Jet1dExpect::RelCloseZeroD2 {
+                    d1: 2.8_f64.sqrt(),
+                    tol: 2e-13,
+                }
             } else {
-                Dual::from_value(s)
+                common::Jet1dExpect::Unseeded
             };
-            let dd = if seeded {
-                Dual2::<1>::variable(s, 0)
-            } else {
-                Dual2::from_value(s)
-            };
-            let out_d = w16_simm_norm([d; 2], f64::MAX, split);
-            let out_dd = w16_simm_norm([dd; 2], f64::MAX, split);
-            assert_eq!(out_d.val.to_bits(), scalar.to_bits());
-            assert_eq!(out_dd.val.to_bits(), scalar.to_bits());
-            if seeded {
-                w16_norm_close(out_dd.d1[0], 2.8_f64.sqrt());
-                assert_eq!(out_dd.d2[0][0], 0.0);
-            }
-            let guard = TapeScope::guard_with_hessian();
-            let x = if seeded {
-                TapeScope::with_active(|t| t.input(s))
-            } else {
-                TapeVar::from_f64(s)
-            };
-            let out = w16_simm_norm([x; 2], f64::MAX, split);
-            assert_eq!(out.val.to_bits(), scalar.to_bits());
-            let mut tape = guard.stop().unwrap();
-            if seeded {
-                let (_, g, h) = tape.value_grad_and_hessian(&out, &[x]);
-                w16_norm_close(g[0], 2.8_f64.sqrt());
-                assert_eq!(h[0][0], 0.0);
-            }
-            tape.clear();
+            common::check_jet2_and_tape_parity_1d!(s, expect, |x| {
+                w16_simm_norm([x; 2], f64::MAX, split)
+            });
         }
     }
     // SIMM's public matrix is f64; live correlations arise from concentration ratios.
     let t = 2.0_f64.powi(668);
-    let scalar = w16_simm_norm([4.0 * t, 0.5 * t], t, false);
     let q = 65.85_f64;
     let r = q.sqrt();
     let g = 24.2 / r;
     let h = (12.0 / r - 24.2 * 24.2 / (r * q)) * t;
-    let d = w16_simm_norm(
-        [Dual::<1>::variable(4.0, 0) * t, Dual::from_value(0.5 * t)],
-        t,
-        false,
+    common::check_jet2_and_tape_parity_1d!(
+        4.0,
+        common::Jet1dExpect::RelClose {
+            d1: g * t,
+            d2: h,
+            tol: 2e-13,
+        },
+        |x| w16_simm_norm([x * t, Real::from_f64(0.5 * t)], t, false)
     );
-    let dd = w16_simm_norm(
-        [Dual2::<1>::variable(4.0, 0) * t, Dual2::from_value(0.5 * t)],
-        t,
-        false,
-    );
-    assert_eq!(d.val.to_bits(), scalar.to_bits());
-    assert_eq!(dd.val.to_bits(), scalar.to_bits());
-    w16_norm_close(d.d[0], g * t);
-    w16_norm_close(dd.d1[0], g * t);
-    w16_norm_close(dd.d2[0][0], h);
-    let guard = TapeScope::guard_with_hessian();
-    let x = TapeScope::with_active(|tape| tape.input(4.0));
-    let out = w16_simm_norm([x * t, TapeVar::from_f64(0.5 * t)], t, false);
-    assert_eq!(out.val.to_bits(), scalar.to_bits());
-    let mut tape = guard.stop().unwrap();
-    let (_, tg, th) = tape.value_grad_and_hessian(&out, &[x]);
-    w16_norm_close(tg[0], g * t);
-    w16_norm_close(th[0][0], h);
-    tape.clear();
 }
 
 #[test]
 fn w16_norm_dense_jet_dispatch_and_tiled_lifting() {
-    use ql_ad::{Dual2, TapeScope};
+    use ql_ad::Dual2;
     use ql_xva::try_compute_isda_simm;
     fn bucket<T: Real>(sensitivities: Vec<T>) -> SimmBucket<T> {
         let n = sensitivities.len();
@@ -2920,25 +2787,23 @@ fn w16_norm_dense_jet_dispatch_and_tiled_lifting() {
         }
     }
     for n in [9, 15, 16, 24, 40] {
-        let scalar = try_compute_isda_simm(&[bucket(vec![1.0; n])], &[vec![1.0]])
-            .unwrap()
-            .margin;
-        let input: Vec<_> = (0..n)
-            .map(|i| Dual2::<1> {
-                val: 1.0,
-                d1: [(i + 1) as f64],
-                d2: [[0.0]],
-            })
-            .collect();
-        let out = try_compute_isda_simm(&[bucket(input)], &[vec![1.0]])
-            .unwrap()
-            .margin;
-        assert_eq!(out.val.to_bits(), scalar.to_bits());
         let root = (n as f64).sqrt();
         let sum = (n * (n + 1) / 2) as f64;
         let square_sum = (n * (n + 1) * (2 * n + 1) / 6) as f64;
-        w16_norm_close(out.d1[0], sum / root);
-        w16_norm_close(out.d2[0][0], (square_sum - sum * sum / n as f64) / root);
+        let expected_d1 = sum / root;
+        let expected_d2 = (square_sum - sum * sum / n as f64) / root;
+        let (scalar, _) = common::check_jet2_and_tape_parity_1d!(
+            0.0,
+            common::Jet1dExpect::RelClose {
+                d1: expected_d1,
+                d2: expected_d2,
+                tol: 2e-13,
+            },
+            |x| {
+                let b = bucket((0..n).map(|i| x * (i + 1) as f64 + 1.0).collect());
+                try_compute_isda_simm(&[b], &[vec![1.0]]).unwrap().margin
+            }
+        );
         let wide_input = (0..n)
             .map(|i| {
                 let mut x = Dual2::<24>::from_value(1.0);
@@ -2950,24 +2815,13 @@ fn w16_norm_dense_jet_dispatch_and_tiled_lifting() {
             .unwrap()
             .margin;
         assert_eq!(wide.val.to_bits(), scalar.to_bits());
-        w16_norm_close(wide.d1[0], sum / root);
-        w16_norm_close(wide.d2[0][0], (square_sum - sum * sum / n as f64) / root);
-        let guard = TapeScope::guard_with_hessian();
-        let x = TapeScope::with_active(|t| t.input(0.0));
-        let b = bucket((0..n).map(|i| x * (i + 1) as f64 + 1.0).collect());
-        let r = try_compute_isda_simm(&[b], &[vec![1.0]]).unwrap().margin;
-        assert_eq!(r.val.to_bits(), scalar.to_bits());
-        let mut tape = guard.stop().unwrap();
-        let (_, g, h) = tape.value_grad_and_hessian(&r, &[x]);
-        w16_norm_close(g[0], sum / root);
-        w16_norm_close(h[0][0], (square_sum - sum * sum / n as f64) / root);
-        tape.clear();
+        w16_norm_close(wide.d1[0], expected_d1);
+        w16_norm_close(wide.d2[0][0], expected_d2);
     }
 }
 
 #[test]
 fn w16_simm_concentration_jets_span_multiple_tiles() {
-    use ql_ad::{Dual2, TapeScope};
     fn margin<T: Real>(x: T) -> T {
         let n = 20;
         // Five concentrated and fifteen unconcentrated sensitivities, all active:
@@ -2994,21 +2848,11 @@ fn w16_simm_concentration_jets_span_multiple_tiles() {
             .unwrap()
             .margin
     }
-    let scalar = margin(0.0);
-    let first = margin(Dual::<1>::variable(0.0, 0));
-    let forward = margin(Dual2::<1>::variable(0.0, 0));
-    assert_eq!(first.val.to_bits(), scalar.to_bits());
-    assert_eq!(forward.val.to_bits(), scalar.to_bits());
-    w16_norm_close(first.d[0], forward.d1[0]);
-    let guard = TapeScope::guard_with_hessian();
-    let x = TapeScope::with_active(|t| t.input(0.0));
-    let out = margin(x);
-    assert_eq!(out.val.to_bits(), scalar.to_bits());
-    let mut tape = guard.stop().unwrap();
-    let (_, g, h) = tape.value_grad_and_hessian(&out, &[x]);
-    w16_norm_close(g[0], forward.d1[0]);
-    w16_norm_close(h[0][0], forward.d2[0][0]);
-    tape.clear();
+    let (scalar, forward) = common::check_jet2_and_tape_parity_1d!(
+        0.0,
+        common::Jet1dExpect::SelfConsistent { tol: 2e-13 },
+        |x| margin(x)
+    );
     let step = 1e-3;
     let plus = margin(step);
     let minus = margin(-step);

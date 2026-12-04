@@ -1,3 +1,5 @@
+mod common;
+
 use ql_xva::sa_ccr_capital::RegulatoryProfileV15;
 use ql_xva::sa_cva::*;
 
@@ -1097,7 +1099,6 @@ fn extreme_scale_preserves_representable_norm_hessians() {
 
 #[test]
 fn fx_delta_31_has_bitwise_scalar_and_ad_capital() {
-    use ql_ad::{TapeScope, TapeVar};
     let p = prepared(
         vec![factor(
             SaCvaRiskClassV16::ForeignExchange,
@@ -1112,48 +1113,21 @@ fn fx_delta_31_has_bitwise_scalar_and_ad_capital() {
     let scalar = eval(&p, &[31.0], &[]);
     assert_eq!(scalar.total.to_bits(), 3.41_f64.to_bits());
     assert_eq!(scalar.rwa.to_bits(), 42.625_f64.to_bits());
+    let rwa_bits = scalar.rwa.to_bits();
     for seeded in [false, true] {
-        let d = eval(
-            &p,
-            &[if seeded {
-                Dual::<1>::variable(31.0, 0)
-            } else {
-                Dual::from_value(31.0)
-            }],
-            &[],
-        );
-        let dd = eval(
-            &p,
-            &[if seeded {
-                Dual2::<1>::variable(31.0, 0)
-            } else {
-                Dual2::from_value(31.0)
-            }],
-            &[],
-        );
-        for (k, rwa) in [(d.total.val, d.rwa.val), (dd.total.val, dd.rwa.val)] {
-            assert_eq!(k.to_bits(), scalar.total.to_bits());
-            assert_eq!(rwa.to_bits(), scalar.rwa.to_bits());
-        }
-        assert_eq!(dd.total.d2[0][0], 0.0);
-        let guard = TapeScope::guard_with_hessian();
-        let x = if seeded {
-            TapeScope::with_active(|t| t.input(31.0))
+        let expect = if seeded {
+            common::Jet1dExpect::RelCloseZeroD2 {
+                d1: 0.11,
+                tol: 3e-13,
+            }
         } else {
-            TapeVar::from_f64(31.0)
+            common::Jet1dExpect::Unseeded
         };
-        let r = eval(&p, &[x], &[]);
-        assert_eq!(r.total.val.to_bits(), scalar.total.to_bits());
-        assert_eq!(r.rwa.val.to_bits(), scalar.rwa.to_bits());
-        let mut tape = guard.stop().unwrap();
-        if seeded {
-            close(d.total.d[0], 0.11);
-            close(dd.total.d1[0], 0.11);
-            let (_, g, h) = tape.value_grad_and_hessian(&r.total, &[x]);
-            close(g[0], 0.11);
-            assert_eq!(h[0][0], 0.0);
-        }
-        tape.clear();
+        common::check_jet2_and_tape_parity_1d!(31.0, expect, |x| {
+            let r = eval(&p, &[x], &[]);
+            assert_eq!(r.rwa.val().to_bits(), rwa_bits);
+            r.total
+        });
     }
 }
 
@@ -1417,17 +1391,13 @@ fn multi_currency_fx_and_multi_tenor_girr_norm_jets() {
 
 mod unbounded_norm {
     use super::*;
-    use ql_ad::{TapeScope, TapeVar};
+    use ql_ad::TapeVar;
     use ql_xva::simm::{SimmBucket, try_compute_isda_simm};
 
     const N: usize = 40;
 
     fn relative(actual: f64, expected: f64) {
-        assert!(actual.is_finite(), "{actual:?} != {expected:?}");
-        assert!(
-            (actual / expected - 1.0).abs() < 1e-12,
-            "{actual:?} != {expected:?}"
-        );
+        common::assert_rel_close(actual, expected, 1e-12);
     }
 
     fn simm<T: Real>(sensitivities: Vec<T>, coupled: bool) -> T {
@@ -1462,47 +1432,21 @@ mod unbounded_norm {
         let expected = 6.324_555_320_336_77e-309;
         let first = 39.0 / 40.0_f64.sqrt();
         let second = 39.0 / (40.0 * 40.0_f64.sqrt() * s);
-        let scalar = simm(vec![s; N], false);
+        let (scalar, _) = common::check_jet2_and_tape_parity_1d!(
+            s,
+            common::Jet1dExpect::RelClose {
+                d1: first,
+                d2: second,
+                tol: 1e-12,
+            },
+            |x| simm(
+                (0..N)
+                    .map(|i| if i == 0 { Real::from_f64(s) } else { x })
+                    .collect(),
+                false,
+            )
+        );
         relative(scalar, expected);
-        let d = simm(
-            (0..N)
-                .map(|i| Dual::<1> {
-                    val: s,
-                    d: [if i == 0 { 0.0 } else { 1.0 }],
-                })
-                .collect(),
-            false,
-        );
-        let dd = simm(
-            (0..N)
-                .map(|i| Dual2::<1> {
-                    val: s,
-                    d1: [if i == 0 { 0.0 } else { 1.0 }],
-                    d2: [[0.0]],
-                })
-                .collect(),
-            false,
-        );
-        assert_eq!(d.val.to_bits(), scalar.to_bits());
-        assert_eq!(dd.val.to_bits(), scalar.to_bits());
-        relative(d.d[0], first);
-        relative(dd.d1[0], first);
-        relative(dd.d2[0][0], second);
-        let guard = TapeScope::guard_with_hessian();
-        let x = TapeScope::with_active(|t| t.input(s));
-        let out = simm(
-            (0..N)
-                .map(|i| if i == 0 { TapeVar::from_f64(s) } else { x })
-                .collect(),
-            false,
-        );
-        let mut tape = guard.stop().unwrap();
-        assert_eq!(out.val.to_bits(), scalar.to_bits());
-        let (value, g, h) = tape.value_grad_and_hessian(&out, &[x]);
-        relative(value, expected);
-        relative(g[0], first);
-        relative(h[0][0], second);
-        tape.clear();
     }
 
     #[test]
@@ -1526,21 +1470,19 @@ mod unbounded_norm {
             relative(dd.val, s * 40.0_f64.sqrt());
             relative(dd.d1[0], first);
             relative(dd.d2[0][0], second);
-            let guard = TapeScope::guard_with_hessian();
-            let t = TapeScope::with_active(|tape| tape.input(0.0));
-            let moving = t * slope + (t * t) * (0.5 * curvature) + s;
-            let out = simm(
-                (0..N)
-                    .map(|i| if i == 0 { TapeVar::from_f64(s) } else { moving })
-                    .collect(),
-                false,
-            );
-            let mut tape = guard.stop().unwrap();
-            assert_eq!(out.val.to_bits(), dd.val.to_bits());
-            let (_, g, h) = tape.value_grad_and_hessian(&out, &[t]);
-            relative(g[0], first);
-            relative(h[0][0], second);
-            tape.clear();
+            let (out_val, gh) = common::eval_tape_1d(0.0, true, |t| {
+                let moving = t * slope + (t * t) * (0.5 * curvature) + s;
+                simm(
+                    (0..N)
+                        .map(|i| if i == 0 { TapeVar::from_f64(s) } else { moving })
+                        .collect(),
+                    false,
+                )
+            });
+            assert_eq!(out_val.to_bits(), dd.val.to_bits());
+            let (g, h) = gh.unwrap();
+            relative(g, first);
+            relative(h, second);
         }
     }
 
@@ -1565,13 +1507,9 @@ mod unbounded_norm {
             .sqrt();
         let dd = simm(args, true);
         let scalar = simm(book([0.0; 2]), true);
-        let guard = TapeScope::guard_with_hessian();
-        let x = TapeScope::with_active(|t| [t.input(0.0), t.input(0.0)]);
-        let out = simm(book(x), true);
-        let mut tape = guard.stop().unwrap();
+        let (out_val, g, h) = common::eval_tape_nd([0.0; 2], |x| simm(book(x), true));
         assert_eq!(dd.val.to_bits(), scalar.to_bits());
-        assert_eq!(out.val.to_bits(), scalar.to_bits());
-        let (_, g, h) = tape.value_grad_and_hessian(&out, &x);
+        assert_eq!(out_val.to_bits(), scalar.to_bits());
         relative(dd.val, expected.val);
         for i in 0..2 {
             relative(dd.d1[i], expected.d1[i]);
@@ -1581,6 +1519,5 @@ mod unbounded_norm {
                 relative(h[i][j], expected.d2[i][j]);
             }
         }
-        tape.clear();
     }
 }

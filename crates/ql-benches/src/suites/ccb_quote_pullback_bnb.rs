@@ -1,7 +1,8 @@
 //! Production CB/ASCOT quote pullback, coupled legal novation and certified search.
+use super::ccb_suite::resolve_zero_coupon_cb;
 use crate::{
     ccb_afv_benchmark_inputs,
-    harness::{self, ComparisonRow},
+    harness::{self, ComparisonRow, def_ordered_forwarders},
 };
 use ql_ad::Real;
 use ql_portfolio::*;
@@ -33,21 +34,14 @@ fn fixture<R>(
     let times = [0.0, 7.0 / 365.0, 14.0 / 365.0, 21.0 / 365.0, 28.0 / 365.0];
     let mut prepared = Vec::new();
     for i in 0..3 {
-        let mut spec = base.spec.spec.clone();
-        spec.id = ccb::InstrumentId::new(format!("quote162-{i}")).unwrap();
-        spec.maturity_date = base.valuation_date.add_days(if i == 0 { 14 } else { 28 });
-        spec.coupons.clear();
-        spec.conversion.initial_price = 100.0;
-        spec.conversion.initial_ratio = 1.0;
-        spec.conversion.window_start = spec.maturity_date;
-        spec.conversion.window_end = spec.maturity_date;
-        let contract = ccb::resolve_contract(
-            spec.validate().unwrap(),
-            &base.calendar,
-            base.valuation_date,
-            None,
-        )
-        .unwrap();
+        let contract = resolve_zero_coupon_cb(
+            &base,
+            format!("quote162-{i}"),
+            if i == 0 { 14 } else { 28 },
+            base.spec.spec.face_per_unit,
+            Some(100.0),
+            false,
+        );
         let mut m = market.clone();
         m.spot = if i == 2 { 120.0 } else { 100.0 };
         m.equity_surface.as_mut().unwrap().spot = m.spot;
@@ -479,12 +473,9 @@ fn fixture<R>(
     run(&scenes, &request)
 }
 
-pub fn benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge(
-    scale: usize,
-) -> ComparisonRow {
-    benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge_ordered(
-        scale, false,
-    )
+def_ordered_forwarders! {
+    benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge
+        => benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge_ordered,
 }
 pub fn benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge_ordered(
     scale: usize,

@@ -2,15 +2,7 @@
 //! Each scalar path is a transparent formula reference; the paired path calls
 //! the checked public engine.
 
-use crate::harness::{BenchConfig, ComparisonRow, run_comparison};
-
-fn config(scale: usize) -> BenchConfig {
-    BenchConfig {
-        warmup_iters: 0,
-        samples: 1,
-        iters_per_sample: scale.max(1),
-    }
-}
+use crate::harness::{ComparisonRow, run_single_sample_pair};
 
 pub fn benchmark_operational_risk_sma(scale: usize) -> ComparisonRow {
     let baseline = || {
@@ -29,10 +21,10 @@ pub fn benchmark_operational_risk_sma(scale: usize) -> ComparisonRow {
         .unwrap()
         .operational_risk_rwa
     };
-    run_comparison(
+    run_single_sample_pair(
         "200_basel_operational_risk_sma",
         "Basel OPE25 SMA BIC/ILM/RWA checked engine",
-        config(scale),
+        scale,
         1e-5,
         baseline,
         sota,
@@ -64,10 +56,10 @@ pub fn benchmark_basel_liquidity_ratios(scale: usize) -> ComparisonRow {
         .unwrap()
         .ratio
     };
-    run_comparison(
+    run_single_sample_pair(
         "201_basel_lcr_hqla_caps",
         "Basel LCR HQLA haircuts, caps and inflow cap",
-        config(scale),
+        scale,
         1e-12,
         baseline,
         sota,
@@ -101,10 +93,10 @@ pub fn benchmark_ifrs9_scenario_ecl(scale: usize) -> ComparisonRow {
         .unwrap()
         .expected_credit_loss
     };
-    run_comparison(
+    run_single_sample_pair(
         "202_ifrs9_scenario_weighted_ecl",
         "IFRS 9 lifetime scenario-weighted discounted ECL",
-        config(scale),
+        scale,
         1e-12,
         baseline,
         sota,

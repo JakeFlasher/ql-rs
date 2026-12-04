@@ -17,10 +17,12 @@
 use super::qccp_clearing_frtb_bnb::{
     Fnv1a64, Iv, IvScratch, PreparedMemberGroup, QccpClearingFrtbBnbError,
     QccpClearingFrtbCapStatus, QccpClearingFrtbContext, QccpClearingFrtbParity,
-    QccpClearingFrtbRoute, QccpClearingFrtbSearchStatus, account_route_weight, canon_f64_cmp,
-    canonical_f64_bits, compare_f64, compare_jet, compare_qccp, dedup_accounts, dedup_funds,
-    dedup_hedges, dedup_lots, dedup_routes, default_fund_scale, div_by_unit, iv_qccp_k_cm_spec,
-    symmetrize_jet, symmetrize_qccp_report,
+    QccpClearingFrtbRoute, QccpClearingFrtbSearchStatus, build_qccp_spec, canon_f64_cmp,
+    canonical_f64_bits, checked_product, compare_endpoints, compare_f64, compare_jet, compare_qccp,
+    compile_qccp_member_groups, dedup_accounts, dedup_funds, dedup_hedges, dedup_lots,
+    dedup_routes, define_outward_bound, div_by_unit, iv_qccp_k_cm_spec, symmetrize_jet,
+    symmetrize_qccp_report, validate_capital_cap, validate_context_and_hedges,
+    validate_qccp_route_axes,
 };
 use ql_ad::{Dual2, Real};
 use ql_xva::{
@@ -30,8 +32,7 @@ use ql_xva::{
     FrtbSecSbmReport, FrtbSecSbmRiskClass, FrtbSecSbmScenarioBreakdown, FrtbSecSbmSpec,
     IMA_DENOMINATOR_FLOOR, Ima90BlockScenarioSet, ImaDagAttributionReport, ImaDagScenarioBook,
     ImaDeskClassification, ImaLiquidityHorizon, ImaPeriodSet, ImaRiskClass, ImaRollingHistoryMode,
-    ImaScope, MIN_IMA_SCENARIOS, NmrfStressBucket, PlatZone, QccpAccountEad, QccpClientProtection,
-    QccpDefaultFund, QccpRegulatoryProfile, QccpReport, QccpSpec, QccpSubAccountIdentity,
+    ImaScope, MIN_IMA_SCENARIOS, NmrfStressBucket, PlatZone, QccpReport, QccpSpec,
     SecIrbaPoolSegment, SecTrancheCapitalApproach, TradeNmrfContribution,
     attribute_frtb_ima_acr_dag, basel_backtesting_multiplier, compute_empirical_es_acerbi_tasche,
     compute_imcc_90_blocks, compute_nmrf_ses_report, enclose_ctp_drc_and_sbm_interval,
@@ -97,39 +98,11 @@ impl From<BaselFrtbImaError> for FrtbCtpImaBnbError {
     }
 }
 
-/// Opaque outward-rounded IEEE-754 interval enclosure `[lo, hi]`. Endpoints can only be
-/// constructed by certified outward-rounding routines inside this module.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FrtbCtpImaBound {
-    lo: f64,
-    hi: f64,
-}
-
-impl FrtbCtpImaBound {
-    /// Outward-rounded IEEE-754 lower endpoint.
-    #[inline]
-    pub fn lo(self) -> f64 {
-        self.lo
-    }
-
-    /// Outward-rounded IEEE-754 upper endpoint.
-    #[inline]
-    pub fn hi(self) -> f64 {
-        self.hi
-    }
-
-    /// Outward-rounded `(lo, hi)` endpoint pair.
-    #[inline]
-    pub fn endpoints(self) -> (f64, f64) {
-        (self.lo, self.hi)
-    }
-
-    /// Returns `true` iff `x` is finite and `lo <= x <= hi`.
-    #[inline]
-    pub fn contains(self, x: f64) -> bool {
-        x.is_finite() && self.lo <= x && x <= self.hi
-    }
-}
+define_outward_bound!(
+    /// Opaque outward-rounded IEEE-754 interval enclosure `[lo, hi]`. Endpoints can only be
+    /// constructed by certified outward-rounding routines inside this module.
+    FrtbCtpImaBound
+);
 
 /// Parity comparison result alias shared across certified regulatory BnB reports.
 pub type FrtbCtpImaParity = QccpClearingFrtbParity;
@@ -425,15 +398,6 @@ fn map_qccp_err(prefix: &str, err: QccpClearingFrtbBnbError) -> FrtbCtpImaBnbErr
     }
 }
 
-fn checked_grid_product<I: IntoIterator<Item = usize>>(
-    dims: I,
-) -> Result<usize, FrtbCtpImaBnbError> {
-    dims.into_iter().try_fold(1usize, |acc, d| {
-        acc.checked_mul(d)
-            .ok_or(FrtbCtpImaBnbError::CardinalityOverflow)
-    })
-}
-
 fn nmrf_kind_and_slice(contrib: &TradeNmrfContribution) -> (NmrfBucketKind, &[f64]) {
     match contrib {
         TradeNmrfContribution::IdiosyncraticCsr(v) => (NmrfBucketKind::IdiosyncraticCsr, v),
@@ -443,15 +407,11 @@ fn nmrf_kind_and_slice(contrib: &TradeNmrfContribution) -> (NmrfBucketKind, &[f6
 }
 
 fn outward_bound(value: f64) -> Result<FrtbCtpImaBound, FrtbCtpImaBnbError> {
-    if !value.is_finite() {
-        return non_finite_err("non-finite leaf value for outward enclosure");
-    }
-    let lo = value.next_down();
-    let hi = value.next_up();
-    if !lo.is_finite() || !hi.is_finite() || lo > hi {
-        return non_finite_err("non-finite outward interval endpoint");
-    }
-    Ok(FrtbCtpImaBound { lo, hi })
+    FrtbCtpImaBound::from_outward_result(
+        value,
+        || FrtbCtpImaBnbError::NonFinite("non-finite leaf value for outward enclosure".into()),
+        || FrtbCtpImaBnbError::NonFinite("non-finite outward interval endpoint".into()),
+    )
 }
 
 #[inline]
@@ -609,21 +569,7 @@ fn compute_topology_digest<const Q: usize>(
 ) -> u64 {
     let mut h = Fnv1a64::new();
     h.write_str(FRTB_CTP_IMA_PROOF_SCOPE);
-    h.write_usize(Q);
-    let (y, m, d) = spec.context.as_of.ymd();
-    h.write_i32(y);
-    h.write_u8(m);
-    h.write_u8(d);
-    h.write_str(&spec.context.scenario_tag);
-    h.write_str(&spec.context.reporting_currency);
-    h.write_str(&spec.context.parameter_version);
-    h.write_usize(spec.context.quotes.len());
-    for q in &spec.context.quotes {
-        h.write_str(&q.id);
-        h.write_f64(q.raw_value);
-        h.write_f64(q.unit);
-        h.write_f64(q.display_bump);
-    }
+    h.write_context_digest::<Q>(&spec.context);
 
     h.write_usize(spec.ctp_drc.positions.len());
     for pos in &spec.ctp_drc.positions {
@@ -742,46 +688,8 @@ fn compute_topology_digest<const Q: usize>(
         }
     }
 
-    h.write_u8(match spec.qccp.profile {
-        QccpRegulatoryProfile::BaselCre54 => 1,
-        _ => 2,
-    });
-    h.write_usize(spec.qccp.accounts.len());
-    for a in &spec.qccp.accounts {
-        h.write_str(&a.account_id);
-        h.write_str(&a.member_id);
-        h.write_u8(match a.identity {
-            QccpSubAccountIdentity::Client => 1,
-            QccpSubAccountIdentity::House => 2,
-        });
-        h.write_f64(a.ead);
-        match a.client_protection {
-            None => h.write_u8(0),
-            Some(QccpClientProtection::Protected) => h.write_u8(1),
-            Some(QccpClientProtection::Unprotected) => h.write_u8(2),
-        }
-    }
-    h.write_usize(spec.qccp.default_funds.len());
-    for df in &spec.qccp.default_funds {
-        h.write_str(&df.member_id);
-        h.write_f64(df.member_prefunded);
-        h.write_f64(df.ccp_own_prefunded);
-    }
-    match spec.qccp.non_qccp_cap {
-        None => h.write_u8(0),
-        Some(c) => {
-            h.write_u8(1);
-            h.write_f64(c);
-        }
-    }
-
-    h.write_usize(axes.routes.len());
-    for &r in &axes.routes {
-        h.write_u8(match r {
-            QccpClearingFrtbRoute::Bilateral => 1,
-            QccpClearingFrtbRoute::Qccp => 2,
-        });
-    }
+    h.write_qccp_digest(&spec.qccp);
+    h.write_routes_digest(&axes.routes);
     h.write_usize(axes.ctp_hedge_lots.len());
     for lots in &axes.ctp_hedge_lots {
         h.write_f64_slice(lots);
@@ -794,31 +702,12 @@ fn compute_topology_digest<const Q: usize>(
     for &m in &axes.nmrf_subscription_masks {
         h.write_u32(m);
     }
-    h.write_usize(axes.quote_hedges.len());
-    for qh in &axes.quote_hedges {
-        h.write_f64_slice(qh);
-    }
-    h.write_usize(axes.client_account_routes.len());
-    for &acct in &axes.client_account_routes {
-        match acct {
-            None => h.write_u8(0),
-            Some(idx) => {
-                h.write_u8(1);
-                h.write_usize(idx);
-            }
-        }
-    }
-    h.write_usize(axes.default_fund_routes.len());
-    for &df in &axes.default_fund_routes {
-        h.write_usize(df);
-    }
-    match spec.capital_cap {
-        None => h.write_u8(0),
-        Some(cap) => {
-            h.write_u8(1);
-            h.write_f64(cap);
-        }
-    }
+    h.write_clearing_tail_axes_digest(
+        &axes.quote_hedges,
+        &axes.client_account_routes,
+        &axes.default_fund_routes,
+        spec.capital_cap,
+    );
 
     h.finish()
 }
@@ -846,46 +735,8 @@ fn build_normalized_migrated_profile(
 pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
     spec: &FrtbCtpImaBnbSpec<Q>,
 ) -> Result<PreparedFrtbCtpImaBnb<Q>, FrtbCtpImaBnbError> {
-    if Q == 0 {
-        return invalid_err("at least one quote coordinate is required (Q >= 1)");
-    }
-    if spec.context.quotes.len() != Q {
-        return invalid_err(format!(
-            "context has {} quotes, expected {Q}",
-            spec.context.quotes.len()
-        ));
-    }
-    if spec.context.scenario_tag.trim().is_empty()
-        || spec.context.parameter_version.trim().is_empty()
-    {
-        return invalid_err("scenario_tag and parameter_version must be non-empty");
-    }
-    if spec.context.reporting_currency.len() != 3
-        || !spec
-            .context
-            .reporting_currency
-            .bytes()
-            .all(|b| b.is_ascii_uppercase())
-    {
-        return invalid_err("reporting_currency must be a 3-letter uppercase ISO currency code");
-    }
-
-    let mut seen_quote_ids = BTreeSet::new();
-    for q in &spec.context.quotes {
-        if ![q.raw_value, q.unit, q.display_bump]
-            .iter()
-            .all(|x| x.is_finite())
-        {
-            return non_finite_err(format!("non-finite quote coordinate '{}'", q.id));
-        }
-        if q.id.trim().is_empty()
-            || !seen_quote_ids.insert(q.id.as_str())
-            || q.unit <= 0.0
-            || q.display_bump <= 0.0
-        {
-            return invalid_err(format!("invalid or duplicate quote coordinate '{}'", q.id));
-        }
-    }
+    validate_context_and_hedges::<Q>(&spec.context, &spec.axes.quote_hedges, true, true)
+        .map_err(|e| map_qccp_err("invalid context/hedges", e))?;
 
     // Validate CTP hedges and costs.
     if spec.ctp_hedges.len() != spec.ctp_hedge_unit_costs.len() {
@@ -932,15 +783,6 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
         }
         if lots.iter().any(|x| !x.is_finite()) {
             return non_finite_err("non-finite entry in axes.ctp_hedge_lots");
-        }
-    }
-
-    for qh in &spec.axes.quote_hedges {
-        if qh.len() != Q {
-            return invalid_err(format!("quote_hedges entry len ({}) != Q ({Q})", qh.len()));
-        }
-        if qh.iter().any(|x| !x.is_finite()) {
-            return non_finite_err("non-finite entry in axes.quote_hedges");
         }
     }
 
@@ -1127,14 +969,7 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
         None
     };
 
-    if let Some(cap) = spec.capital_cap {
-        if !cap.is_finite() {
-            return non_finite_err("capital_cap must be finite");
-        }
-        if cap < 0.0 {
-            return invalid_err("capital_cap must be non-negative");
-        }
-    }
+    validate_capital_cap(spec.capital_cap).map_err(|e| map_qccp_err("capital_cap", e))?;
 
     // Validate mask bit widths before masking & deduplicating.
     if spec.desks.len() < 32 {
@@ -1190,22 +1025,15 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
     }
 
     let has_qccp_route = axes.routes.contains(&QccpClearingFrtbRoute::Qccp);
-    for &acct in &axes.client_account_routes {
-        if let Some(i) = acct
-            && i >= spec.qccp.accounts.len()
-        {
-            return invalid_err("client_account_route index out of range");
-        }
-    }
-    if has_qccp_route || !spec.qccp.default_funds.is_empty() {
-        for &df in &axes.default_fund_routes {
-            if df >= spec.qccp.default_funds.len() {
-                return invalid_err("default_fund_route index out of range");
-            }
-        }
-    }
+    validate_qccp_route_axes(
+        &spec.qccp,
+        has_qccp_route,
+        &axes.client_account_routes,
+        &axes.default_fund_routes,
+    )
+    .map_err(|e| map_qccp_err("QCCP axes", e))?;
 
-    let cardinality = checked_grid_product([
+    let cardinality = checked_product([
         axes.routes.len(),
         axes.ctp_hedge_lots.len(),
         axes.desk_ima_masks.len(),
@@ -1213,7 +1041,8 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
         axes.quote_hedges.len(),
         axes.client_account_routes.len(),
         axes.default_fund_routes.len(),
-    ])?;
+    ])
+    .map_err(|e| map_qccp_err("grid", e))?;
 
     // Validate CTP DRC + SbM across all candidate lot vectors and precompute scalar base charges & costs.
     let zero_lots = vec![0.0_f64; spec.ctp_hedges.len()];
@@ -1394,34 +1223,8 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
     }
 
     // Validate QCCP if QCCP route is present.
-    let mut qccp_groups = Vec::new();
-    let mut qccp_ccp_prefunded = 0.0_f64;
-    if has_qccp_route {
-        let _ = try_compute_qccp(&spec.qccp).map_err(|e| {
-            map_qccp_err(
-                "invalid QCCP",
-                super::qccp_clearing_frtb_bnb::map_xva_prepare_err("QCCP", e),
-            )
-        })?;
-        let mut funds = BTreeMap::new();
-        for df in &spec.qccp.default_funds {
-            qccp_ccp_prefunded = df.ccp_own_prefunded;
-            funds.insert(df.member_id.clone(), df.member_prefunded);
-        }
-        let mut by_member: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (idx, acct) in spec.qccp.accounts.iter().enumerate() {
-            by_member
-                .entry(acct.member_id.clone())
-                .or_default()
-                .push(idx);
-        }
-        for (m_id, idxs) in by_member {
-            qccp_groups.push(PreparedMemberGroup {
-                member_prefunded: funds[&m_id],
-                account_indices: idxs,
-            });
-        }
-    }
+    let (qccp_groups, qccp_ccp_prefunded) = compile_qccp_member_groups(&spec.qccp, has_qccp_route)
+        .map_err(|e| map_qccp_err("invalid QCCP", e))?;
 
     // Precompile quote sensitivity weights and per-quote-hedge interval pullbacks.
     let inv_q = 1.0 / (Q as f64);
@@ -1901,54 +1704,6 @@ fn eval_ima_jets_boxed<T: Real, const Q: usize>(
     })
 }
 
-#[inline(never)]
-fn build_qccp_spec_for_leaf<T: Real, const Q: usize>(
-    p: &PreparedFrtbCtpImaBnb<Q>,
-    route: QccpClearingFrtbRoute,
-    client_account_route: Option<usize>,
-    default_fund_route: usize,
-    u: &[T],
-) -> Option<QccpSpec<T>> {
-    if route != QccpClearingFrtbRoute::Qccp {
-        return None;
-    }
-    let df_scale = default_fund_scale(default_fund_route);
-    let accounts = p
-        .qccp
-        .accounts
-        .iter()
-        .enumerate()
-        .map(|(a_idx, a)| {
-            let w = account_route_weight(a_idx, client_account_route);
-            let uk = u[a_idx % Q];
-            let ead = T::from_f64(a.ead * w) * (T::one() + (uk * uk) * 1.0e-8);
-            QccpAccountEad {
-                account_id: a.account_id.clone(),
-                member_id: a.member_id.clone(),
-                identity: a.identity,
-                ead,
-                client_protection: a.client_protection,
-            }
-        })
-        .collect();
-    let default_funds = p
-        .qccp
-        .default_funds
-        .iter()
-        .map(|df| QccpDefaultFund {
-            member_id: df.member_id.clone(),
-            member_prefunded: T::from_f64(df.member_prefunded * df_scale),
-            ccp_own_prefunded: T::from_f64(df.ccp_own_prefunded),
-        })
-        .collect();
-    Some(QccpSpec {
-        profile: p.qccp.profile,
-        accounts,
-        default_funds,
-        non_qccp_cap: p.qccp.non_qccp_cap.map(T::from_f64),
-    })
-}
-
 type QccpLeafEval<T> = (Option<Box<QccpReport<T>>>, QccpClearingFrtbCapStatus);
 
 #[inline(never)]
@@ -1959,9 +1714,14 @@ fn eval_qccp_leaf_boxed<T: Real, const Q: usize>(
     default_fund_route: usize,
     u: &[T],
 ) -> Result<QccpLeafEval<T>, FrtbCtpImaBnbError> {
-    let Some(q_spec) =
-        build_qccp_spec_for_leaf(p, route, client_account_route, default_fund_route, u)
-    else {
+    let Some(q_spec) = build_qccp_spec::<T, Q>(
+        &p.qccp,
+        route,
+        client_account_route,
+        default_fund_route,
+        u,
+        1.0,
+    ) else {
         return Ok((None, QccpClearingFrtbCapStatus::NotApplicable));
     };
     let rep = try_compute_qccp(&q_spec).map(Box::new).map_err(|e| {
@@ -3652,8 +3412,7 @@ fn compare_ctp_sbm<const Q: usize>(
 
 #[inline]
 fn compare_bound(a: FrtbCtpImaBound, b: FrtbCtpImaBound, max_diff: &mut f64, bits: &mut bool) {
-    compare_f64(a.lo(), b.lo(), max_diff, bits);
-    compare_f64(a.hi(), b.hi(), max_diff, bits);
+    compare_endpoints(a.endpoints(), b.endpoints(), max_diff, bits);
 }
 
 #[inline(never)]
@@ -3903,7 +3662,8 @@ mod tests {
     use crate::cb_ascot_xva::qccp_clearing_frtb_bnb::QccpClearingQuoteCoordinate;
     use ql_time::Date;
     use ql_xva::{
-        FrtbCtpBucketSensitivityDelta, FrtbSecSbmBucket, FrtbSecSbmFactorMeta,
+        FrtbCtpBucketSensitivityDelta, FrtbSecSbmBucket, FrtbSecSbmFactorMeta, QccpAccountEad,
+        QccpClientProtection, QccpDefaultFund, QccpRegulatoryProfile, QccpSubAccountIdentity,
         build_csr_sec_intra_corr_matrix, csr_sec_ctp_default_risk_weight,
     };
 

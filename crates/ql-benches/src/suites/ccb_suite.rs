@@ -1,7 +1,441 @@
 use crate::ccb_afv_benchmark_inputs;
-use crate::harness::{self, BenchConfig, ComparisonRow};
+use crate::harness::{self, BenchConfig, ComparisonRow, def_ordered_forwarders};
 use ql_portfolio::*;
 use std::hint::black_box;
+
+pub(crate) const WCI_NAMES: [&str; 3] = ["A", "B", "C"];
+pub(crate) const WCI_COUNTERPARTIES: [&str; 3] = ["cp-A", "cp-B", "cp-C"];
+
+pub(crate) fn resolve_zero_coupon_cb(
+    base: &ccb::ResolvedConvertibleBond,
+    id: String,
+    maturity_days: i32,
+    face_per_unit: f64,
+    initial_price: Option<f64>,
+    window_from_valuation: bool,
+) -> ccb::ResolvedConvertibleBond {
+    let mut spec = base.spec.spec.clone();
+    spec.id = ccb::InstrumentId::new(id).unwrap();
+    spec.maturity_date = base.valuation_date.add_days(maturity_days);
+    spec.coupons.clear();
+    spec.face_per_unit = face_per_unit;
+    if let Some(price) = initial_price {
+        spec.conversion.initial_price = price;
+    }
+    spec.conversion.initial_ratio = spec.face_per_unit / spec.conversion.initial_price;
+    spec.conversion.window_start = if window_from_valuation {
+        base.valuation_date
+    } else {
+        spec.maturity_date
+    };
+    spec.conversion.window_end = spec.maturity_date;
+    ccb::resolve_contract(
+        spec.validate().unwrap(),
+        &base.calendar,
+        base.valuation_date,
+        None,
+    )
+    .unwrap()
+}
+
+pub(crate) fn wci_flat_market(
+    market: &ccb::ConvertibleMarketSnapshot,
+    valuation_date: ql_time::Date,
+    spot: f64,
+    dividend: Option<f64>,
+) -> ccb::ConvertibleMarketSnapshot {
+    let mut m = market.clone();
+    m.spot = spot;
+    m.equity_surface.as_mut().unwrap().spot = spot;
+    if let Some(amount) = dividend {
+        m.dividends = vec![ccb::DiscreteDividend {
+            date: valuation_date.add_days(7),
+            amount,
+        }];
+    }
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.12;
+    m.discount_curve.discounts.fill(1.0);
+    m.credit_curve.as_mut().unwrap().hazard_rates.fill(0.01);
+    m.credit_recovery = Some(0.0);
+    m.borrow_curve = Some(ccb::CurveSnapshot {
+        times: vec![0.0, 1.0],
+        values: vec![1.0; 2],
+        extrapolation: ccb::CurveExtrapolation::FlatForward,
+    });
+    m
+}
+
+fn dividend_log_center(p: &ccb::PreparedHybridCbModel, t: f64) -> f64 {
+    (p.market().spot * (-0.99 * t).exp()
+        - if t >= 7.0 / 365.0 {
+            p.market().dividends[0].amount
+        } else {
+            0.0
+        })
+    .ln()
+}
+
+pub(crate) fn fit_patched_surface_const90(
+    p: &ccb::PreparedHybridCbModel,
+    fit: ccb::LsmcConfig,
+    times: &[f64],
+    center_fn: impl Fn(f64) -> f64,
+    degrees: [usize; 3],
+    value_fn: impl Fn(f64, f64, f64) -> f64,
+) -> ccb::HybridCbChebyshevSurface {
+    let x = p.market().spot.ln();
+    let mut s = ccb::fit_hybrid_cb_chebyshev_surface(
+        p,
+        &ccb::HybridCbSurfaceRequest {
+            config: fit,
+            horizons: times
+                .iter()
+                .map(|&t| {
+                    let center = center_fn(t);
+                    ccb::HybridCbHorizonRequest {
+                        horizon_time: t,
+                        bounds: [(center, center), (0.0, 0.0), (0.0, 0.0)],
+                        degrees: [0; 3],
+                    }
+                })
+                .collect(),
+        },
+    )
+    .unwrap();
+    for &t in &times[..times.len() - 1] {
+        let key = s
+            .slices()
+            .iter()
+            .find(|s| s.value.horizon_time() == t)
+            .unwrap()
+            .value
+            .event_state_key()
+            .clone();
+        let bounds = [(x - 1.0, x + 1.0), (-0.1, 0.1), (-0.6, 0.6)];
+        let value =
+            ccb::fit_hybrid_cb_chebyshev_slice_3d(t, key.clone(), bounds, degrees, &value_fn)
+                .unwrap();
+        let floor =
+            ccb::fit_hybrid_cb_chebyshev_slice_3d(t, key, bounds, [1; 3], |_, _, _| 90.0).unwrap();
+        s = s.with_local_risk_patch(p, value, floor).unwrap();
+    }
+    s
+}
+
+pub(crate) fn default_exposure_margin_config<'a>(
+    im_model: &'a ccb::CheckedSensitivityImModel,
+    factor_mapping: &'a [ConvertibleImFactor],
+    call_times: &'a [f64],
+    release_time: f64,
+    minimum_transfer: f64,
+) -> ConvertibleMarginCapitalConfig<'a> {
+    let terms = ConvertibleImAccountTerms {
+        opening_balance: 0.0,
+        multiplier: 1.0,
+        threshold: 0.0,
+        addon: 0.0,
+        minimum_transfer,
+        call_times,
+        release_time,
+    };
+    ConvertibleMarginCapitalConfig {
+        im_model,
+        factor_mapping,
+        posted: terms.clone(),
+        received: ConvertibleImAccountTerms {
+            multiplier: 0.6,
+            ..terms
+        },
+        funding_convention: ConvertibleImFundingConvention::AccruingOisAccount,
+        im_funding_spread: 0.02,
+        capital: ConvertibleCapitalRule::ExposureProxy {
+            exposure_multiplier: 0.08,
+            posted_im_multiplier: 0.1,
+            floor: 0.0,
+        },
+        capital_cost_rate: 0.12,
+        ascot_risk_patches: &[],
+    }
+}
+
+pub(crate) fn wci_factors(multi_equity_per_set: bool) -> Vec<Vec<ConvertibleNettingFactorConfig>> {
+    (0..2)
+        .map(|w| {
+            (0..3)
+                .map(|k| {
+                    let (equity_loadings, issuer_loadings) = if multi_equity_per_set {
+                        (
+                            [
+                                ("e".into(), vec![1.0, 0.0, 0.0, 0.0]),
+                                ("a".into(), vec![0.0, 1.0, 0.0, 0.0]),
+                            ]
+                            .into(),
+                            [("i".into(), vec![0.0; 4]), ("j".into(), vec![0.0; 4])].into(),
+                        )
+                    } else {
+                        (
+                            [(
+                                (if k == 2 { "a" } else { "e" }).into(),
+                                if k == 2 {
+                                    vec![0.0, 1.0, 0.0, 0.0]
+                                } else {
+                                    vec![1.0, 0.0, 0.0, 0.0]
+                                },
+                            )]
+                            .into(),
+                            [((if k == 2 { "j" } else { "i" }).into(), vec![0.0; 4])].into(),
+                        )
+                    };
+                    ConvertibleNettingFactorConfig {
+                        rate_loadings: vec![0.0; 4],
+                        equity_loadings,
+                        issuer_loadings,
+                        counterparty_loadings: if w == 0 {
+                            vec![0.0, 0.0, 0.0, 0.8]
+                        } else {
+                            vec![0.6, -0.3, 0.0, 0.3]
+                        },
+                        counterparty_base_hazard: 0.12 + 0.04 * k as f64,
+                        counterparty_mean_reversion: 0.3,
+                        counterparty_log_volatility: 0.3,
+                        counterparty_recovery: 0.4,
+                        own_hazard_rate: 0.06,
+                        own_recovery: 0.4,
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+pub(crate) fn wci_xva_configs<'a>(
+    factors: &'a [Vec<ConvertibleNettingFactorConfig>],
+    sparse: &'a [f64],
+    times: &'a [f64],
+    paths: usize,
+    seed: u64,
+    fit: ccb::LsmcConfig,
+) -> Vec<Vec<ConvertibleNettingSetXvaConfig<'a>>> {
+    (0..8)
+        .map(|m| {
+            (0..3)
+                .map(|k| ConvertibleNettingSetXvaConfig {
+                    csa: ConvertibleNettingSetCsaConfig {
+                        netting_set_id: WCI_NAMES[k],
+                        counterparty_id: WCI_COUNTERPARTIES[k],
+                        own_entity_id: "own",
+                        currency: &ccb::Currency::Cny,
+                        vm_enabled: true,
+                        threshold_receive: 50.0,
+                        threshold_post: 50.0,
+                        mta_receive: 15.0,
+                        mta_post: 15.0,
+                        coverage_receive: 0.8,
+                        coverage_post: 0.7,
+                        margin_period_of_risk_steps: 0,
+                        opening_vm_received: 0.0,
+                        initial_margin_received: 0.0,
+                        initial_margin_posted: 0.0,
+                        received_vm_reusable: k != 2,
+                    },
+                    factors: &factors[m & 1][k],
+                    horizon_times: if k == 0 { sparse } else { times },
+                    exposure_horizon_count: if k == 0 { 3 } else { times.len() },
+                    training_paths: 32,
+                    evaluation_paths: paths,
+                    seed,
+                    mark_mode: ConvertibleNettingMarkMode::SurfaceOnly,
+                    conditional_lsmc: fit,
+                    domain_policy: HybridAscotDomainPolicy::Reject,
+                    funding_borrow_spread: 0.03,
+                    funding_lend_spread: 0.01,
+                    im_funding_spread: 0.02,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+pub(crate) fn wci_times(
+    prepared: &[ccb::PreparedHybridCbModel],
+) -> (f64, Vec<f64>, [f64; 3], [f64; 3]) {
+    let end = *prepared[0].times().last().unwrap();
+    let mut times = prepared[0].times().to_vec();
+    times.extend([end * 0.25, end * 0.5]);
+    times.sort_by(f64::total_cmp);
+    times.dedup();
+    (
+        end,
+        times,
+        [0.0, end * 0.5, end],
+        [0.0, end * 0.25, end * 0.75],
+    )
+}
+
+pub(crate) fn wci_im_models(factor_count: usize) -> Vec<ccb::CheckedSensitivityImModel> {
+    (0..2)
+        .map(|stress| {
+            ccb::CheckedSensitivityImModel::new(
+                (0..factor_count)
+                    .map(|i| ccb::SensitivityImFactor {
+                        id: format!("f{i}"),
+                        risk_weight: (if i == 2 { 0.01 } else { 0.1 }) * (1.0 + stress as f64),
+                        concentration_threshold: Some(50.0),
+                    })
+                    .collect(),
+                &(0..factor_count)
+                    .map(|i| {
+                        (0..factor_count)
+                            .map(|j| if i == j { 1.0 } else { 0.0 })
+                            .collect()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+pub(crate) fn wci_margin_configs<'a>(
+    models: &'a [ccb::CheckedSensitivityImModel],
+    mappings: [&'a [ConvertibleImFactor]; 3],
+    sparse: &'a [f64],
+    times: &'a [f64],
+    end: f64,
+) -> Vec<Vec<ConvertibleMarginCapitalConfig<'a>>> {
+    (0..8)
+        .map(|m| {
+            (0..3)
+                .map(|k| {
+                    let call = if k == 0 {
+                        &sparse[..2]
+                    } else {
+                        &times[..times.len() - 1]
+                    };
+                    default_exposure_margin_config(
+                        &models[(m >> 2) & 1],
+                        mappings[k],
+                        call,
+                        end,
+                        0.0,
+                    )
+                })
+                .collect()
+        })
+        .collect()
+}
+
+pub(crate) fn wci_credit_drivers(traces: &[Vec<u8>]) -> Vec<ConvertibleCreditDriver<'_>> {
+    WCI_COUNTERPARTIES
+        .iter()
+        .map(|id| ConvertibleCreditDriver {
+            party: ConvertibleCreditParty::Counterparty((*id).into()),
+            grade_law: ConvertibleCreditGradeLaw::External {
+                grades_by_path: traces,
+            },
+        })
+        .chain(std::iter::once(ConvertibleCreditDriver {
+            party: ConvertibleCreditParty::Own,
+            grade_law: ConvertibleCreditGradeLaw::Constant(2),
+        }))
+        .collect()
+}
+
+pub(crate) fn wci_step_downs(end: f64) -> Vec<ConvertibleCsaStepDown> {
+    (0..3)
+        .map(|k| ConvertibleCsaStepDown {
+            netting_set_id: WCI_NAMES[k].into(),
+            receive: Some(ConvertibleCsaThresholdSchedule {
+                party: ConvertibleCreditParty::Counterparty(WCI_COUNTERPARTIES[k].into()),
+                notice_lag_years: end * 0.1,
+                stages: vec![ConvertibleCsaThresholdStage {
+                    trigger: ConvertibleCsaCreditTrigger::RatingAtOrWorse(2),
+                    threshold: 10.0,
+                }],
+            }),
+            post: Some(ConvertibleCsaThresholdSchedule {
+                party: ConvertibleCreditParty::Own,
+                notice_lag_years: end * 0.3,
+                stages: vec![ConvertibleCsaThresholdStage {
+                    trigger: ConvertibleCsaCreditTrigger::RatingAtOrWorse(2),
+                    threshold: 10.0,
+                }],
+            }),
+        })
+        .collect()
+}
+
+pub(crate) fn wci_scenarios<'a>(
+    scene_ids: &'a [String],
+    observations: &'a [f64],
+    configs: &'a [Vec<ConvertibleNettingSetXvaConfig<'a>>],
+    margins: &'a [Vec<ConvertibleMarginCapitalConfig<'a>>],
+    drivers: &'a [ConvertibleCreditDriver<'a>],
+    step: &'a [ConvertibleCsaStepDown],
+) -> Vec<ConvertibleCreditStressScenario<'a>> {
+    (0..8)
+        .map(|m| ConvertibleCreditStressScenario {
+            scenario_id: &scene_ids[m],
+            toggle_mask: m as u8,
+            observation_times: observations,
+            netting_configs: &configs[m],
+            margin_terms: &margins[m],
+            credit_drivers: drivers,
+            step_downs: if m & 2 != 0 { step } else { &[] },
+        })
+        .collect()
+}
+
+pub(crate) fn wci_early_ascot_settlement(
+    early: &ConvertibleNettingSetTradeSpec<'_>,
+    paths: usize,
+    parameter_tangents: Vec<ConvertibleCashParameterTangent>,
+) -> (
+    ConvertibleNettingTradeBinding,
+    Vec<Vec<ConvertibleSettlementCashJet>>,
+) {
+    let binding = ConvertibleNettingTradeBinding {
+        trade_id: early.trade_id.into(),
+        issuer_id: early.issuer_id.into(),
+        equity_id: early.equity_id.into(),
+        signed_face_notional: early.signed_face_notional,
+        contract: early.prepared.contract().clone(),
+        market: early.prepared.market().clone(),
+        model: *early.prepared.model(),
+        payoff: early.payoff.clone(),
+    };
+    let cash = vec![
+        vec![ConvertibleSettlementCashJet {
+            simulation_node: 0,
+            payment_ordinal: 0,
+            event_state_key: early.surface.slices()[0].value.event_state_key().clone(),
+            kind: ConvertibleSettlementCashKind::ForcedAscotSettlement,
+            undiscounted_cash: 150.0,
+            spatial_gradient: [200.0, 0.0, 0.0],
+            spatial_hessian_upper: [200.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            parameter_tangents,
+            status: RiskChannelStatus::Smooth,
+        }];
+        paths
+    ];
+    (binding, cash)
+}
+
+pub(crate) fn wci_greek_requests<'a>(
+    cash_tapes: &'a [ConvertibleSettlementCashTape<'a>],
+    first_order: impl Fn(usize) -> ConvertibleGreekPreparation<'a>,
+) -> Vec<Vec<ConvertibleGreekPreparationOrder3<'a>>> {
+    (0..8)
+        .map(|_| {
+            (0..3)
+                .map(|k| ConvertibleGreekPreparationOrder3 {
+                    first_order: first_order(k),
+                    settlement_cash: if k == 2 { cash_tapes } else { &[] },
+                })
+                .collect()
+        })
+        .collect()
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct CcbFrontier160Result {
@@ -10,8 +444,11 @@ struct CcbFrontier160Result {
     spot_blocks: Vec<ConvertibleSpotBlockReport<2>>,
 }
 
-pub fn benchmark_ccb_multiequity_curvature_and_exact_compression(scale: usize) -> ComparisonRow {
-    benchmark_ccb_multiequity_curvature_and_exact_compression_ordered(scale, false)
+def_ordered_forwarders! {
+    benchmark_ccb_multiequity_curvature_and_exact_compression
+        => benchmark_ccb_multiequity_curvature_and_exact_compression_ordered,
+    benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt
+        => benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt_ordered,
 }
 /// Same complete workload, with actual measurement order reversed when requested.
 pub fn benchmark_ccb_multiequity_curvature_and_exact_compression_ordered(
@@ -43,123 +480,52 @@ pub fn benchmark_ccb_multiequity_curvature_and_exact_compression_ordered(
         hazard_log_volatility: 0.0,
         ..Default::default()
     };
-    let mut prepared = Vec::new();
-    for i in 0..3 {
-        let mut spec = base.spec.spec.clone();
-        spec.id = ccb::InstrumentId::new(format!("bench160-{i}")).unwrap();
-        spec.maturity_date = base.valuation_date.add_days(28);
-        spec.coupons.clear();
-        spec.face_per_unit = 100.0;
-        spec.conversion.initial_price = if i == 2 { 60.0 } else { 200.0 };
-        spec.conversion.initial_ratio = 100.0 / spec.conversion.initial_price;
-        spec.conversion.window_start = if i == 2 {
-            base.valuation_date
-        } else {
-            spec.maturity_date
-        };
-        spec.conversion.window_end = spec.maturity_date;
-        let c = ccb::resolve_contract(
-            spec.validate().unwrap(),
-            &base.calendar,
-            base.valuation_date,
-            None,
-        )
-        .unwrap();
-        let mut m = market.clone();
-        m.spot = if i == 0 { 80.0 } else { 120.0 };
-        m.equity_surface.as_mut().unwrap().spot = m.spot;
-        m.dividends = vec![ccb::DiscreteDividend {
-            date: base.valuation_date.add_days(7),
-            amount: if i == 0 { 1.0 } else { 2.0 },
-        }];
-        m.equity_surface.as_mut().unwrap().flat_volatility = 0.12;
-        m.discount_curve.discounts.fill(1.0);
-        m.credit_curve.as_mut().unwrap().hazard_rates.fill(0.01);
-        m.credit_recovery = Some(0.0);
-        m.borrow_curve = Some(ccb::CurveSnapshot {
-            times: vec![0.0, 1.0],
-            values: vec![1.0; 2],
-            extrapolation: ccb::CurveExtrapolation::FlatForward,
-        });
-        prepared.push(ccb::prepare_hybrid_cb_model(&c, &m, &model, &fit).unwrap());
-    }
-    let end = *prepared[0].times().last().unwrap();
-    let mut times = prepared[0].times().to_vec();
-    times.extend([end * 0.25, end * 0.5]);
-    times.sort_by(f64::total_cmp);
-    times.dedup();
-    let sparse = [0.0, end * 0.5, end];
-    let observations = [0.0, end * 0.25, end * 0.75];
+    let prepared: Vec<_> = (0..3)
+        .map(|i| {
+            let c = resolve_zero_coupon_cb(
+                &base,
+                format!("bench160-{i}"),
+                28,
+                100.0,
+                Some(if i == 2 { 60.0 } else { 200.0 }),
+                i == 2,
+            );
+            let m = wci_flat_market(
+                &market,
+                base.valuation_date,
+                if i == 0 { 80.0 } else { 120.0 },
+                Some(if i == 0 { 1.0 } else { 2.0 }),
+            );
+            ccb::prepare_hybrid_cb_model(&c, &m, &model, &fit).unwrap()
+        })
+        .collect();
+    let (end, times, sparse, observations) = wci_times(&prepared);
     let surfaces: Vec<_> = prepared
         .iter()
         .enumerate()
         .map(|(i, p)| {
             let x = p.market().spot.ln();
-            let mut s = ccb::fit_hybrid_cb_chebyshev_surface(
+            fit_patched_surface_const90(
                 p,
-                &ccb::HybridCbSurfaceRequest {
-                    config: fit,
-                    horizons: times
-                        .iter()
-                        .map(|&t| {
-                            let center = (p.market().spot * (-0.99 * t).exp()
-                                - if t >= 7.0 / 365.0 {
-                                    p.market().dividends[0].amount
-                                } else {
-                                    0.0
-                                })
-                            .ln();
-                            ccb::HybridCbHorizonRequest {
-                                horizon_time: t,
-                                bounds: [(center, center), (0.0, 0.0), (0.0, 0.0)],
-                                degrees: [0; 3],
-                            }
-                        })
-                        .collect(),
+                fit,
+                &times,
+                |t| dividend_log_center(p, t),
+                [3, 2, 2],
+                |xx, z, y| {
+                    let q = xx - x;
+                    if i == 2 {
+                        190.0
+                    } else {
+                        100.0
+                            + 3.0 * q
+                            + 2.0 * q * q
+                            + (1.0 + i as f64) * q * q * q
+                            + 4.0 * z
+                            + 2.0 * y
+                            + q * z * y
+                    }
                 },
             )
-            .unwrap();
-            {
-                for &t in &times[..times.len() - 1] {
-                    let key = s
-                        .slices()
-                        .iter()
-                        .find(|s| s.value.horizon_time() == t)
-                        .unwrap()
-                        .value
-                        .event_state_key()
-                        .clone();
-                    let bounds = [(x - 1.0, x + 1.0), (-0.1, 0.1), (-0.6, 0.6)];
-                    let value = ccb::fit_hybrid_cb_chebyshev_slice_3d(
-                        t,
-                        key.clone(),
-                        bounds,
-                        [3, 2, 2],
-                        |xx, z, y| {
-                            let q = xx - x;
-                            if i == 2 {
-                                190.0
-                            } else {
-                                100.0
-                                    + 3.0 * q
-                                    + 2.0 * q * q
-                                    + (1.0 + i as f64) * q * q * q
-                                    + 4.0 * z
-                                    + 2.0 * y
-                                    + q * z * y
-                            }
-                        },
-                    )
-                    .unwrap();
-                    let floor =
-                        ccb::fit_hybrid_cb_chebyshev_slice_3d(t, key, bounds, [1; 3], |_, _, _| {
-                            90.0
-                        })
-                        .unwrap();
-                    s = s.with_local_risk_patch(p, value, floor).unwrap();
-                }
-            }
-            s
         })
         .collect();
     let ids: Vec<_> = (0..count).map(|i| format!("inc{i}")).collect();
@@ -190,73 +556,9 @@ pub fn benchmark_ccb_multiequity_curvature_and_exact_compression_ordered(
                 .collect()
         })
         .collect();
-    let names = ["A", "B", "C"];
-    let cp = ["cp-A", "cp-B", "cp-C"];
-    let factors: Vec<Vec<_>> = (0..2)
-        .map(|w| {
-            (0..3)
-                .map(|k| ConvertibleNettingFactorConfig {
-                    rate_loadings: vec![0.0; 4],
-                    equity_loadings: [
-                        ("e".into(), vec![1.0, 0.0, 0.0, 0.0]),
-                        ("a".into(), vec![0.0, 1.0, 0.0, 0.0]),
-                    ]
-                    .into(),
-                    issuer_loadings: [("i".into(), vec![0.0; 4]), ("j".into(), vec![0.0; 4])]
-                        .into(),
-                    counterparty_loadings: if w == 0 {
-                        vec![0.0, 0.0, 0.0, 0.8]
-                    } else {
-                        vec![0.6, -0.3, 0.0, 0.3]
-                    },
-                    counterparty_base_hazard: 0.12 + 0.04 * k as f64,
-                    counterparty_mean_reversion: 0.3,
-                    counterparty_log_volatility: 0.3,
-                    counterparty_recovery: 0.4,
-                    own_hazard_rate: 0.06,
-                    own_recovery: 0.4,
-                })
-                .collect()
-        })
-        .collect();
-    let configs: Vec<Vec<_>> = (0..8)
-        .map(|m| {
-            (0..3)
-                .map(|k| ConvertibleNettingSetXvaConfig {
-                    csa: ConvertibleNettingSetCsaConfig {
-                        netting_set_id: names[k],
-                        counterparty_id: cp[k],
-                        own_entity_id: "own",
-                        currency: &ccb::Currency::Cny,
-                        vm_enabled: true,
-                        threshold_receive: 50.0,
-                        threshold_post: 50.0,
-                        mta_receive: 15.0,
-                        mta_post: 15.0,
-                        coverage_receive: 0.8,
-                        coverage_post: 0.7,
-                        margin_period_of_risk_steps: 0,
-                        opening_vm_received: 0.0,
-                        initial_margin_received: 0.0,
-                        initial_margin_posted: 0.0,
-                        received_vm_reusable: k != 2,
-                    },
-                    factors: &factors[m & 1][k],
-                    horizon_times: if k == 0 { &sparse } else { &times },
-                    exposure_horizon_count: if k == 0 { 3 } else { times.len() },
-                    training_paths: 32,
-                    evaluation_paths: paths,
-                    seed: 160,
-                    mark_mode: ConvertibleNettingMarkMode::SurfaceOnly,
-                    conditional_lsmc: fit,
-                    domain_policy: HybridAscotDomainPolicy::Reject,
-                    funding_borrow_spread: 0.03,
-                    funding_lend_spread: 0.01,
-                    im_funding_spread: 0.02,
-                })
-                .collect()
-        })
-        .collect();
+    let names = WCI_NAMES;
+    let factors = wci_factors(true);
+    let configs = wci_xva_configs(&factors, &sparse, &times, paths, 160, fit);
     let mapping = [
         ConvertibleImFactor::EquityLogSpot("e".into()),
         ConvertibleImFactor::EquityLogSpot("a".into()),
@@ -264,155 +566,32 @@ pub fn benchmark_ccb_multiequity_curvature_and_exact_compression_ordered(
         ConvertibleImFactor::IssuerLogHazard("i".into()),
         ConvertibleImFactor::IssuerLogHazard("j".into()),
     ];
-    let models: Vec<_> = (0..2)
-        .map(|stress| {
-            ccb::CheckedSensitivityImModel::new(
-                (0..5)
-                    .map(|i| ccb::SensitivityImFactor {
-                        id: format!("f{i}"),
-                        risk_weight: (if i == 2 { 0.01 } else { 0.1 }) * (1.0 + stress as f64),
-                        concentration_threshold: Some(50.0),
-                    })
-                    .collect(),
-                &(0..5)
-                    .map(|i| (0..5).map(|j| if i == j { 1.0 } else { 0.0 }).collect())
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap()
-        })
-        .collect();
-    let margins: Vec<Vec<_>> = (0..8)
-        .map(|m| {
-            (0..3)
-                .map(|k| {
-                    let call = if k == 0 {
-                        &sparse[..2]
-                    } else {
-                        &times[..times.len() - 1]
-                    };
-                    let terms = ConvertibleImAccountTerms {
-                        opening_balance: 0.0,
-                        multiplier: 1.0,
-                        threshold: 0.0,
-                        addon: 0.0,
-                        minimum_transfer: 0.0,
-                        call_times: call,
-                        release_time: end,
-                    };
-                    ConvertibleMarginCapitalConfig {
-                        im_model: &models[(m >> 2) & 1],
-                        factor_mapping: &mapping,
-                        posted: terms.clone(),
-                        received: ConvertibleImAccountTerms {
-                            multiplier: 0.6,
-                            ..terms
-                        },
-                        funding_convention: ConvertibleImFundingConvention::AccruingOisAccount,
-                        im_funding_spread: 0.02,
-                        capital: ConvertibleCapitalRule::ExposureProxy {
-                            exposure_multiplier: 0.08,
-                            posted_im_multiplier: 0.1,
-                            floor: 0.0,
-                        },
-                        capital_cost_rate: 0.12,
-                        ascot_risk_patches: &[],
-                    }
-                })
-                .collect()
-        })
-        .collect();
+    let models = wci_im_models(5);
+    let margins = wci_margin_configs(&models, [&mapping; 3], &sparse, &times, end);
     let traces = vec![vec![0, 2, 0]; paths];
-    let drivers: Vec<_> = cp
-        .iter()
-        .map(|id| ConvertibleCreditDriver {
-            party: ConvertibleCreditParty::Counterparty((*id).into()),
-            grade_law: ConvertibleCreditGradeLaw::External {
-                grades_by_path: &traces,
-            },
-        })
-        .chain(std::iter::once(ConvertibleCreditDriver {
-            party: ConvertibleCreditParty::Own,
-            grade_law: ConvertibleCreditGradeLaw::Constant(2),
-        }))
-        .collect();
-    let step: Vec<_> = (0..3)
-        .map(|k| ConvertibleCsaStepDown {
-            netting_set_id: names[k].into(),
-            receive: Some(ConvertibleCsaThresholdSchedule {
-                party: ConvertibleCreditParty::Counterparty(cp[k].into()),
-                notice_lag_years: end * 0.1,
-                stages: vec![ConvertibleCsaThresholdStage {
-                    trigger: ConvertibleCsaCreditTrigger::RatingAtOrWorse(2),
-                    threshold: 10.0,
-                }],
-            }),
-            post: Some(ConvertibleCsaThresholdSchedule {
-                party: ConvertibleCreditParty::Own,
-                notice_lag_years: end * 0.3,
-                stages: vec![ConvertibleCsaThresholdStage {
-                    trigger: ConvertibleCsaCreditTrigger::RatingAtOrWorse(2),
-                    threshold: 10.0,
-                }],
-            }),
-        })
-        .collect();
+    let drivers = wci_credit_drivers(&traces);
+    let step = wci_step_downs(end);
     let scene_ids: Vec<_> = (0..8).map(|m| format!("WCI-{m}")).collect();
-    let scenes: Vec<_> = (0..8)
-        .map(|m| ConvertibleCreditStressScenario {
-            scenario_id: &scene_ids[m],
-            toggle_mask: m as u8,
-            observation_times: &observations,
-            netting_configs: &configs[m],
-            margin_terms: &margins[m],
-            credit_drivers: &drivers,
-            step_downs: if m & 2 != 0 { &step } else { &[] },
-        })
-        .collect();
+    let scenes = wci_scenarios(
+        &scene_ids,
+        &observations,
+        &configs,
+        &margins,
+        &drivers,
+        &step,
+    );
     let universe = prepare_convertible_credit_stress_universe(&books, &scenes).unwrap();
-    let early = &books[2][count - 1];
-    let binding = ConvertibleNettingTradeBinding {
-        trade_id: early.trade_id.into(),
-        issuer_id: early.issuer_id.into(),
-        equity_id: early.equity_id.into(),
-        signed_face_notional: early.signed_face_notional,
-        contract: early.prepared.contract().clone(),
-        market: early.prepared.market().clone(),
-        model: *early.prepared.model(),
-        payoff: early.payoff.clone(),
-    };
-    let cash = vec![
-        vec![ConvertibleSettlementCashJet {
-            simulation_node: 0,
-            payment_ordinal: 0,
-            event_state_key: early.surface.slices()[0].value.event_state_key().clone(),
-            kind: ConvertibleSettlementCashKind::ForcedAscotSettlement,
-            undiscounted_cash: 150.0,
-            spatial_gradient: [200.0, 0.0, 0.0],
-            spatial_hessian_upper: [200.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            parameter_tangents: vec![],
-            status: RiskChannelStatus::Smooth
-        }];
-        paths
-    ];
+    let (binding, cash) = wci_early_ascot_settlement(&books[2][count - 1], paths, vec![]);
     let cash_tapes = [ConvertibleSettlementCashTape {
         binding: &binding,
         paths: &cash,
     }];
-    let requests: Vec<Vec<_>> = (0..8)
-        .map(|_| {
-            (0..3)
-                .map(|k| ConvertibleGreekPreparationOrder3 {
-                    first_order: ConvertibleGreekPreparation {
-                        equity_id: "e",
-                        issuer_id: "i",
-                        scope: ConvertibleGreekScope::FrozenSurrogatePathLaw,
-                        responses: &[],
-                    },
-                    settlement_cash: if k == 2 { &cash_tapes } else { &[] },
-                })
-                .collect()
-        })
-        .collect();
+    let requests = wci_greek_requests(&cash_tapes, |_| ConvertibleGreekPreparation {
+        equity_id: "e",
+        issuer_id: "i",
+        scope: ConvertibleGreekScope::FrozenSurrogatePathLaw,
+        responses: &[],
+    });
     let cache = prepare_convertible_credit_stress_cache(&universe, &requests).unwrap();
     let block_risk = NettingXvaRiskConfig {
         factors: vec![
@@ -676,11 +855,6 @@ fn check_complete(a: &CcbFrontier160Result, b: &CcbFrontier160Result) {
     }
 }
 
-pub fn benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt(
-    scale: usize,
-) -> ComparisonRow {
-    benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt_ordered(scale, false)
-}
 /// Identical strong unit-tape leaf evaluator; only invocation-local memoization differs.
 pub fn benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt_ordered(
     scale: usize,
@@ -708,42 +882,25 @@ pub fn benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt_ord
         hazard_log_volatility: 0.0,
         ..Default::default()
     };
-    let mut prepared = Vec::new();
-    for i in 0..2 {
-        let mut spec = base.spec.spec.clone();
-        spec.id = ccb::InstrumentId::new(format!("bench161-{i}")).unwrap();
-        spec.maturity_date = base.valuation_date.add_days(28);
-        spec.coupons.clear();
-        spec.face_per_unit = 100.0;
-        spec.conversion.initial_price = 200.0;
-        spec.conversion.initial_ratio = 100.0 / spec.conversion.initial_price;
-        spec.conversion.window_start = spec.maturity_date;
-        spec.conversion.window_end = spec.maturity_date;
-        let c = ccb::resolve_contract(
-            spec.validate().unwrap(),
-            &base.calendar,
-            base.valuation_date,
-            None,
-        )
-        .unwrap();
-        let mut m = market.clone();
-        m.spot = if i == 0 { 80.0 } else { 120.0 };
-        m.equity_surface.as_mut().unwrap().spot = m.spot;
-        m.dividends = vec![ccb::DiscreteDividend {
-            date: base.valuation_date.add_days(7),
-            amount: if i == 0 { 1.0 } else { 2.0 },
-        }];
-        m.equity_surface.as_mut().unwrap().flat_volatility = 0.12;
-        m.discount_curve.discounts.fill(1.0);
-        m.credit_curve.as_mut().unwrap().hazard_rates.fill(0.01);
-        m.credit_recovery = Some(0.0);
-        m.borrow_curve = Some(ccb::CurveSnapshot {
-            times: vec![0.0, 1.0],
-            values: vec![1.0; 2],
-            extrapolation: ccb::CurveExtrapolation::FlatForward,
-        });
-        prepared.push(ccb::prepare_hybrid_cb_model(&c, &m, &model, &fit).unwrap());
-    }
+    let prepared: Vec<_> = (0..2)
+        .map(|i| {
+            let c = resolve_zero_coupon_cb(
+                &base,
+                format!("bench161-{i}"),
+                28,
+                100.0,
+                Some(200.0),
+                false,
+            );
+            let m = wci_flat_market(
+                &market,
+                base.valuation_date,
+                if i == 0 { 80.0 } else { 120.0 },
+                Some(if i == 0 { 1.0 } else { 2.0 }),
+            );
+            ccb::prepare_hybrid_cb_model(&c, &m, &model, &fit).unwrap()
+        })
+        .collect();
     let end = *prepared[0].times().last().unwrap();
     let times = vec![
         0.0,
@@ -759,78 +916,34 @@ pub fn benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt_ord
         .enumerate()
         .map(|(i, p)| {
             let x = p.market().spot.ln();
-            let mut s = ccb::fit_hybrid_cb_chebyshev_surface(
+            fit_patched_surface_const90(
                 p,
-                &ccb::HybridCbSurfaceRequest {
-                    config: fit,
-                    horizons: times
-                        .iter()
-                        .map(|&t| {
-                            let center = (p.market().spot * (-0.99 * t).exp()
-                                - if t >= 7.0 / 365.0 {
-                                    p.market().dividends[0].amount
-                                } else {
-                                    0.0
-                                })
-                            .ln();
-                            ccb::HybridCbHorizonRequest {
-                                horizon_time: t,
-                                bounds: [(center, center), (0.0, 0.0), (0.0, 0.0)],
-                                degrees: [0; 3],
-                            }
-                        })
-                        .collect(),
+                fit,
+                &times,
+                |t| dividend_log_center(p, t),
+                [3; 3],
+                |xx, z, y| {
+                    let q = xx - x;
+                    100.0
+                        + 3.0 * q
+                        + 2.0 * q * q
+                        + (1.0 + i as f64) * q * q * q
+                        + 4.0 * z
+                        + 2.0 * y
+                        + q * z * y
+                        + 0.3 * z * z * z
+                        + 0.2 * y * y * y
+                        + 0.4 * q * q * z
+                        + 0.2 * q * q * y
+                        + 0.3 * q * z * z
+                        + 0.4 * q * y * y
+                        + 0.2 * z * z * y
+                        + 0.1 * z * y * y
+                        + 0.3 * z * z
+                        + 0.2 * y * y
+                        + 0.4 * z * y
                 },
             )
-            .unwrap();
-            {
-                for &t in &times[..times.len() - 1] {
-                    let key = s
-                        .slices()
-                        .iter()
-                        .find(|s| s.value.horizon_time() == t)
-                        .unwrap()
-                        .value
-                        .event_state_key()
-                        .clone();
-                    let bounds = [(x - 1.0, x + 1.0), (-0.1, 0.1), (-0.6, 0.6)];
-                    let value = ccb::fit_hybrid_cb_chebyshev_slice_3d(
-                        t,
-                        key.clone(),
-                        bounds,
-                        [3; 3],
-                        |xx, z, y| {
-                            let q = xx - x;
-                            100.0
-                                + 3.0 * q
-                                + 2.0 * q * q
-                                + (1.0 + i as f64) * q * q * q
-                                + 4.0 * z
-                                + 2.0 * y
-                                + q * z * y
-                                + 0.3 * z * z * z
-                                + 0.2 * y * y * y
-                                + 0.4 * q * q * z
-                                + 0.2 * q * q * y
-                                + 0.3 * q * z * z
-                                + 0.4 * q * y * y
-                                + 0.2 * z * z * y
-                                + 0.1 * z * y * y
-                                + 0.3 * z * z
-                                + 0.2 * y * y
-                                + 0.4 * z * y
-                        },
-                    )
-                    .unwrap();
-                    let floor =
-                        ccb::fit_hybrid_cb_chebyshev_slice_3d(t, key, bounds, [1; 3], |_, _, _| {
-                            90.0
-                        })
-                        .unwrap();
-                    s = s.with_local_risk_patch(p, value, floor).unwrap();
-                }
-            }
-            s
         })
         .collect();
 
@@ -921,33 +1034,8 @@ pub fn benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt_ord
         ConvertibleImFactorMapping::EquityLogSpot("e".into()),
         ConvertibleImFactorMapping::EquityLogSpot("a".into()),
     ];
-    let terms = ConvertibleImAccountTerms {
-        opening_balance: 0.0,
-        multiplier: 1.0,
-        threshold: 0.0,
-        addon: 0.0,
-        minimum_transfer: 0.1,
-        call_times: &times[..times.len() - 1],
-        release_time: end,
-    };
-    let margin = ConvertibleMarginCapitalConfig {
-        im_model: &model,
-        factor_mapping: &mapping,
-        posted: terms.clone(),
-        received: ConvertibleImAccountTerms {
-            multiplier: 0.6,
-            ..terms
-        },
-        funding_convention: ConvertibleImFundingConvention::AccruingOisAccount,
-        im_funding_spread: 0.02,
-        capital: ConvertibleCapitalRule::ExposureProxy {
-            exposure_multiplier: 0.08,
-            posted_im_multiplier: 0.1,
-            floor: 0.0,
-        },
-        capital_cost_rate: 0.12,
-        ascot_risk_patches: &[],
-    };
+    let margin =
+        default_exposure_margin_config(&model, &mapping, &times[..times.len() - 1], end, 0.1);
     let owners = books
         .iter()
         .zip(&configs)

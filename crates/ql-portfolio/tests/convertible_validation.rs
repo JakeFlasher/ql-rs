@@ -1,38 +1,7 @@
-use ql_models::HestonParams;
+mod common;
+
+use common::{default_convertible_market as market, default_convertible_trade as trade};
 use ql_portfolio::{MarketSnapshot, PortfolioDag, PortfolioError, PortfolioTrade};
-use ql_time::Date;
-
-fn market() -> MarketSnapshot {
-    MarketSnapshot {
-        ref_date: Date::from_ymd(2024, 1, 1).unwrap(),
-        ois_quotes: [0.02, 0.021, 0.022],
-        fwd_quotes: [0.025, 0.026, 0.027],
-        inflation_quotes: vec![],
-        heston_params: HestonParams {
-            v0: 0.04,
-            kappa: 1.5,
-            theta: 0.04,
-            sigma_v: 0.3,
-            rho: -0.7,
-        },
-        eq_spot: 103.0,
-        eq_vol: 0.2,
-    }
-}
-
-fn trade(id: usize) -> PortfolioTrade {
-    PortfolioTrade::ConvertibleBond {
-        id,
-        notional: 5_000_000.0,
-        maturity_tenor_idx: 2,
-        conversion_ratio: 1.0,
-        coupon_rate: 0.02,
-        credit_spread: 0.015,
-        call_price: Some(130.0),
-        put_price: Some(95.0),
-        steps: 24,
-    }
-}
 
 #[test]
 fn strict_convertible_api_rejects_bad_terms_without_poisoning_cached_values() {

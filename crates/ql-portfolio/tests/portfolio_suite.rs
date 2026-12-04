@@ -1,3 +1,5 @@
+mod common;
+
 mod allocation_suite {
     use ql_portfolio::{
         equal_risk_contribution_weights, euler_risk_contributions, risk_budgeting_weights,
@@ -97,30 +99,47 @@ mod allocation_suite {
         assert!(ow.trade_schedule[0] > ow.trade_schedule[1]);
         assert!(ow.trade_schedule[3] > ow.trade_schedule[1]);
     }
+
+    #[test]
+    fn hrp_is_scale_invariant_down_to_tiny_covariances() {
+        use ql_portfolio::try_hierarchical_risk_parity;
+
+        let sigma = vec![
+            vec![0.04, 0.018, -0.004, 0.002],
+            vec![0.018, 0.09, -0.006, 0.005],
+            vec![-0.004, -0.006, 0.0225, 0.012],
+            vec![0.002, 0.005, 0.012, 0.0625],
+        ];
+        let base = try_hierarchical_risk_parity(&sigma).unwrap();
+        assert!((base.weights.iter().sum::<f64>() - 1.0).abs() < 1e-14);
+
+        for scale in [1e-40_f64, 1e-250_f64] {
+            let scaled_sigma: Vec<Vec<f64>> = sigma
+                .iter()
+                .map(|row| row.iter().map(|&v| scale * v).collect())
+                .collect();
+            let scaled = try_hierarchical_risk_parity(&scaled_sigma).unwrap();
+            assert_eq!(scaled.seriated_order, base.seriated_order);
+            for (w_s, w_b) in scaled.weights.iter().zip(&base.weights) {
+                assert!(
+                    (w_s - w_b).abs() < 1e-14,
+                    "scale={scale:e}: got {w_s}, want {w_b}"
+                );
+            }
+        }
+    }
 }
 
 mod portfolio_suite {
     use ql_ad::TapeScope;
-    use ql_models::HestonParams;
     use ql_portfolio::{MarketSnapshot, PortfolioDag, PortfolioTrade};
     use ql_scripting::{BytecodeProgram, ScriptedProduct};
-    use ql_time::Date;
 
     fn snapshot() -> MarketSnapshot {
         MarketSnapshot {
-            ref_date: Date::from_ymd(2024, 1, 1).unwrap(),
-            ois_quotes: [0.02, 0.021, 0.022],
-            fwd_quotes: [0.025, 0.026, 0.027],
             inflation_quotes: vec![("CPI".to_string(), 0.023)],
-            heston_params: HestonParams {
-                v0: 0.04,
-                kappa: 1.5,
-                theta: 0.04,
-                sigma_v: 0.3,
-                rho: -0.7,
-            },
             eq_spot: 100.0,
-            eq_vol: 0.2,
+            ..super::common::default_convertible_market()
         }
     }
 
@@ -825,45 +844,16 @@ mod checked_numerical_repairs_v16 {
 }
 
 mod dag_convertible_suite {
+    use super::common::{default_convertible_market as market, default_convertible_trade};
     use ql_ad::Real;
     use ql_curves::{DiscountCurve, YieldTermStructure};
     use ql_fixed_income::{
         ConvertibleBondSpec, NoticePeriodConvertibleSpec, price_convertible_bond_with_notice,
     };
-    use ql_models::HestonParams;
-    use ql_portfolio::{MarketSnapshot, PortfolioDag, PortfolioTrade, build_curve_system};
-    use ql_time::Date;
-
-    fn market() -> MarketSnapshot {
-        MarketSnapshot {
-            ref_date: Date::from_ymd(2024, 1, 1).unwrap(),
-            ois_quotes: [0.02, 0.021, 0.022],
-            fwd_quotes: [0.025, 0.026, 0.027],
-            inflation_quotes: vec![],
-            heston_params: HestonParams {
-                v0: 0.04,
-                kappa: 1.5,
-                theta: 0.04,
-                sigma_v: 0.3,
-                rho: -0.7,
-            },
-            eq_spot: 103.0,
-            eq_vol: 0.2,
-        }
-    }
+    use ql_portfolio::{PortfolioDag, PortfolioTrade, build_curve_system};
 
     fn convertible() -> PortfolioTrade {
-        PortfolioTrade::ConvertibleBond {
-            id: 6,
-            notional: 5_000_000.0,
-            maturity_tenor_idx: 2,
-            conversion_ratio: 1.0,
-            coupon_rate: 0.02,
-            credit_spread: 0.015,
-            call_price: Some(130.0),
-            put_price: Some(95.0),
-            steps: 24,
-        }
+        default_convertible_trade(6)
     }
 
     fn notice_spec<T: Real>(spot: T, rate: T) -> NoticePeriodConvertibleSpec<T> {

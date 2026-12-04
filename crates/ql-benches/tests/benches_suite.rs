@@ -157,48 +157,31 @@ fn w12_empty_comparisons_do_not_run_or_claim_parity() {
     }
 }
 
-#[test]
-fn sa_cva_collateral_suite_has_only_the_canonical_id_and_category() {
-    let row = ql_benches::harness::with_config_override(0, 1, || {
-        ql_benches::benchmark_sa_cva_collateral_bnb_v16(1)
-    });
-    assert_eq!(row.id, "165_sa_cva_collateral_hedge_bnb_v16");
+fn assert_category8_suite(bench: fn(usize) -> ql_benches::ComparisonRow, expected_id: &str) {
+    let row = ql_benches::harness::with_config_override(0, 1, || bench(1));
+    assert_eq!(row.id, expected_id);
     assert_eq!(row.category, "8");
     assert!(row.parity_ok);
     assert_eq!(row.parity_diff, 0.0);
+    assert_eq!(row.max_abs_diff, 0.0);
 }
 
-#[test]
-fn qccp_clearing_frtb_suite_has_only_the_canonical_id_and_category() {
-    let row = ql_benches::harness::with_config_override(0, 1, || {
-        ql_benches::benchmark_qccp_clearing_frtb_bnb_v17(1)
-    });
-    assert_eq!(row.id, "166_frtb_sbm_qccp_clearing_bnb_v17");
-    assert_eq!(row.category, "8");
-    assert!(row.parity_ok);
-    assert_eq!(row.parity_diff, 0.0);
+macro_rules! category8_suite_tests {
+    ($($name:ident => ($bench:path, $id:literal)),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                assert_category8_suite($bench, $id);
+            }
+        )*
+    };
 }
 
-#[test]
-fn frtb_drc_clearing_suite_has_only_the_canonical_id_and_category() {
-    let row = ql_benches::harness::with_config_override(0, 1, || {
-        ql_benches::benchmark_frtb_drc_clearing_bnb(1)
-    });
-    assert_eq!(row.id, "167_frtb_sa_drc_qccp_clearing_bnb");
-    assert_eq!(row.category, "8");
-    assert!(row.parity_ok);
-    assert_eq!(row.parity_diff, 0.0);
-}
-
-#[test]
-fn frtb_sec_ctp_ima_dag_bnb_suite_has_only_the_canonical_id_and_category() {
-    let row = ql_benches::harness::with_config_override(0, 1, || {
-        ql_benches::benchmark_frtb_sec_ctp_ima_dag_bnb(1)
-    });
-    assert_eq!(row.id, "183_frtb_sec_ctp_ima_dag_bnb");
-    assert_eq!(row.category, "8");
-    assert!(row.parity_ok);
-    assert_eq!(row.parity_diff, 0.0);
+category8_suite_tests! {
+    sa_cva_collateral_suite_has_only_the_canonical_id_and_category => (ql_benches::benchmark_sa_cva_collateral_bnb_v16, "165_sa_cva_collateral_hedge_bnb_v16"),
+    qccp_clearing_frtb_suite_has_only_the_canonical_id_and_category => (ql_benches::benchmark_qccp_clearing_frtb_bnb_v17, "166_frtb_sbm_qccp_clearing_bnb_v17"),
+    frtb_drc_clearing_suite_has_only_the_canonical_id_and_category => (ql_benches::benchmark_frtb_drc_clearing_bnb, "167_frtb_sa_drc_qccp_clearing_bnb"),
+    frtb_sec_ctp_ima_dag_bnb_suite_has_only_the_canonical_id_and_category => (ql_benches::benchmark_frtb_sec_ctp_ima_dag_bnb, "183_frtb_sec_ctp_ima_dag_bnb"),
 }
 
 #[test]
@@ -465,149 +448,120 @@ fn shared_preparation_matches_checked_capital_and_prunes() {
     }
 }
 
+macro_rules! check_bnb_fixture_parity {
+    ($prepare:path, $fixture:ident, $small_card:expr, $wide_card:expr, |$s:ident| $exhaustive:expr, $bnb:expr, $compare:path) => {{
+        let small = $prepare(&ql_benches::$fixture::<4>(false)).unwrap();
+        assert_eq!(small.cardinality(), $small_card);
+        let (a, b) = {
+            let $s = &small;
+            ($exhaustive, $bnb)
+        };
+        for parity in [$compare(&a, &b).unwrap(), $compare(&b, &a).unwrap()] {
+            assert_eq!(parity.parity_diff, 0.0);
+            assert!(parity.financial_bits_equal);
+        }
+        assert!(a.winner.is_some());
+        assert!(b.pruned_leaves > 0);
+        let wide = $prepare(&ql_benches::$fixture::<24>(true)).unwrap();
+        assert_eq!(wide.cardinality(), $wide_card);
+        (b, wide)
+    }};
+}
+
 #[test]
 fn qccp_compact_and_wide_fixtures_have_expected_cardinalities_and_symmetric_parity() {
-    use ql_portfolio::{
-        compare_qccp_clearing_frtb_reports_v17, prepare_qccp_clearing_frtb_bnb_v17,
-        solve_qccp_clearing_frtb_bnb_v17, solve_qccp_clearing_frtb_exhaustive_v17,
+    use ql_portfolio::*;
+    check_bnb_fixture_parity! {
+        prepare_qccp_clearing_frtb_bnb_v17, qccp_clearing_frtb_fixture, 48, 1_536,
+        |s| solve_qccp_clearing_frtb_exhaustive_v17(s, s.cardinality()).unwrap(),
+        solve_qccp_clearing_frtb_bnb_v17(s, s.cardinality()).unwrap(),
+        compare_qccp_clearing_frtb_reports_v17
     };
-
-    let small =
-        prepare_qccp_clearing_frtb_bnb_v17(&ql_benches::qccp_clearing_frtb_fixture::<4>(false))
-            .unwrap();
-    assert_eq!(small.cardinality(), 48);
-    let a = solve_qccp_clearing_frtb_exhaustive_v17(&small, small.cardinality()).unwrap();
-    let b = solve_qccp_clearing_frtb_bnb_v17(&small, small.cardinality()).unwrap();
-    for parity in [
-        compare_qccp_clearing_frtb_reports_v17(&a, &b).unwrap(),
-        compare_qccp_clearing_frtb_reports_v17(&b, &a).unwrap(),
-    ] {
-        assert_eq!(parity.parity_diff, 0.0);
-        assert!(parity.financial_bits_equal);
-    }
-    assert!(a.winner.is_some());
-    assert!(b.pruned_leaves > 0);
-
-    let wide =
-        prepare_qccp_clearing_frtb_bnb_v17(&ql_benches::qccp_clearing_frtb_fixture::<24>(true))
-            .unwrap();
-    assert_eq!(wide.cardinality(), 1_536);
 }
 
 #[test]
 fn frtb_drc_compact_and_wide_fixtures_have_expected_cardinalities_and_symmetric_parity() {
-    use ql_portfolio::{
-        compare_frtb_drc_clearing_reports, prepare_frtb_drc_clearing_bnb,
-        solve_frtb_drc_clearing_bnb, solve_frtb_drc_clearing_exhaustive,
+    use ql_portfolio::*;
+    check_bnb_fixture_parity! {
+        prepare_frtb_drc_clearing_bnb, frtb_drc_clearing_fixture, 96, 1_536,
+        |s| solve_frtb_drc_clearing_exhaustive(s, s.cardinality()).unwrap(),
+        solve_frtb_drc_clearing_bnb(s, s.cardinality()).unwrap(),
+        compare_frtb_drc_clearing_reports
     };
-
-    let small =
-        prepare_frtb_drc_clearing_bnb(&ql_benches::frtb_drc_clearing_fixture::<4>(false)).unwrap();
-    assert_eq!(small.cardinality(), 96);
-    let a = solve_frtb_drc_clearing_exhaustive(&small, small.cardinality()).unwrap();
-    let b = solve_frtb_drc_clearing_bnb(&small, small.cardinality()).unwrap();
-    for parity in [
-        compare_frtb_drc_clearing_reports(&a, &b).unwrap(),
-        compare_frtb_drc_clearing_reports(&b, &a).unwrap(),
-    ] {
-        assert_eq!(parity.parity_diff, 0.0);
-        assert!(parity.financial_bits_equal);
-    }
-    assert!(a.winner.is_some());
-    assert!(b.pruned_leaves > 0);
-
-    let wide =
-        prepare_frtb_drc_clearing_bnb(&ql_benches::frtb_drc_clearing_fixture::<24>(true)).unwrap();
-    assert_eq!(wide.cardinality(), 1_536);
 }
 
 #[test]
 fn frtb_ctp_ima_compact_and_wide_fixtures_have_expected_cardinalities_pruning_and_symmetric_parity()
 {
-    use ql_portfolio::{
-        compare_frtb_ctp_ima_reports, prepare_frtb_ctp_ima_bnb, solve_frtb_ctp_ima_bnb,
-        solve_frtb_ctp_ima_exhaustive,
+    use ql_portfolio::*;
+    let (b, wide) = check_bnb_fixture_parity! {
+        prepare_frtb_ctp_ima_bnb, frtb_sec_ctp_ima_fixture, 96, 1_152,
+        |s| Box::new(solve_frtb_ctp_ima_exhaustive(s).unwrap()),
+        Box::new(solve_frtb_ctp_ima_bnb(s).unwrap()),
+        compare_frtb_ctp_ima_reports
     };
-
-    let small =
-        prepare_frtb_ctp_ima_bnb(&ql_benches::frtb_sec_ctp_ima_fixture::<4>(false)).unwrap();
-    assert_eq!(small.cardinality(), 96);
-    let a = Box::new(solve_frtb_ctp_ima_exhaustive(&small).unwrap());
-    let b = Box::new(solve_frtb_ctp_ima_bnb(&small).unwrap());
-    for parity in [
-        compare_frtb_ctp_ima_reports(&a, &b).unwrap(),
-        compare_frtb_ctp_ima_reports(&b, &a).unwrap(),
-    ] {
-        assert_eq!(parity.parity_diff, 0.0);
-        assert!(parity.financial_bits_equal);
+    fn check_masks<const Q: usize>(w: &FrtbCtpImaWinner<Q>) {
+        assert_eq!(
+            (w.decision.desk_ima_mask, w.decision.nmrf_subscription_mask),
+            (0b001, 0b11)
+        );
     }
-    assert!(a.winner.is_some());
-    assert!(b.pruned_leaves > 0);
-    assert!(b.pruned_by_cap > 0);
-    assert!(b.pruned_by_bound > 0);
-    let small_winner = b.winner.as_ref().unwrap();
-    assert_eq!(small_winner.decision.desk_ima_mask, 0b001);
-    assert_eq!(small_winner.decision.nmrf_subscription_mask, 0b11);
+    assert!(b.pruned_by_cap > 0 && b.pruned_by_bound > 0);
+    check_masks(b.winner.as_ref().unwrap());
 
-    let wide = prepare_frtb_ctp_ima_bnb(&ql_benches::frtb_sec_ctp_ima_fixture::<24>(true)).unwrap();
-    assert_eq!(wide.cardinality(), 1_152);
     let wide_bnb = Box::new(solve_frtb_ctp_ima_bnb(&wide).unwrap());
-    assert!(wide_bnb.winner.is_some());
-    assert!(wide_bnb.pruned_by_cap > 0);
-    assert!(wide_bnb.pruned_by_bound > 0);
+    assert!(
+        wide_bnb.winner.is_some() && wide_bnb.pruned_by_cap > 0 && wide_bnb.pruned_by_bound > 0
+    );
     assert!(
         wide_bnb.pruned_leaves * 100 > wide.cardinality() * 85,
         "expected > 85% pruning on wide topology, got pruned={} / {}",
         wide_bnb.pruned_leaves,
         wide.cardinality()
     );
-    let wide_winner = wide_bnb.winner.as_ref().unwrap();
-    assert_eq!(wide_winner.decision.desk_ima_mask, 0b001);
-    assert_eq!(wide_winner.decision.nmrf_subscription_mask, 0b11);
-
-    let row = ql_benches::harness::with_config_override(0, 1, || {
-        ql_benches::benchmark_frtb_sec_ctp_ima_dag_bnb(1)
-    });
-    assert_eq!(row.id, "183_frtb_sec_ctp_ima_dag_bnb");
-    assert_eq!(row.category, "8");
-    assert!(row.parity_ok);
-    assert_eq!(row.parity_diff, 0.0);
-    assert_eq!(row.max_abs_diff, 0.0);
+    check_masks(wide_bnb.winner.as_ref().unwrap());
+    assert_category8_suite(
+        ql_benches::benchmark_frtb_sec_ctp_ima_dag_bnb,
+        "183_frtb_sec_ctp_ima_dag_bnb",
+    );
 }
 
 #[test]
 fn compact_suites_173_to_177_pass_symmetric_parity() {
-    use ql_benches::harness::with_config_override;
-
+    use ql_benches::{harness::with_config_override, *};
+    type OrderedBench = fn(usize, bool) -> ComparisonRow;
+    let suites: [(OrderedBench, &str, f64); 5] = [
+        (
+            benchmark_ctmc_parisian_schur_ordered,
+            "173_ctmc_parisian_schur",
+            1.0e-4,
+        ),
+        (
+            benchmark_levy_bproj_aproj_exotics_ordered,
+            "174_levy_bproj_aproj_exotics",
+            1.0e-4,
+        ),
+        (
+            benchmark_bespoke_copula_concave_etl_ordered,
+            "175_bespoke_copula_concave_etl",
+            5.0e-3,
+        ),
+        (
+            benchmark_il_cococat_dsr_fft_ordered,
+            "176_il_cococat_dsr_fft",
+            1.0e-4,
+        ),
+        (
+            benchmark_ccb_regime_delisting_lending_pide_ordered,
+            "177_ccb_regime_delisting_lending_pide",
+            5.0e-3,
+        ),
+    ];
     for reversed in [false, true] {
-        let r173 = with_config_override(0, 1, || {
-            ql_benches::benchmark_ctmc_parisian_schur_ordered(1, reversed)
-        });
-        assert_eq!(r173.id, "173_ctmc_parisian_schur");
-        assert!(r173.parity_ok && r173.parity_diff <= 1.0e-4);
-
-        let r174 = with_config_override(0, 1, || {
-            ql_benches::benchmark_levy_bproj_aproj_exotics_ordered(1, reversed)
-        });
-        assert_eq!(r174.id, "174_levy_bproj_aproj_exotics");
-        assert!(r174.parity_ok && r174.parity_diff <= 1.0e-4);
-
-        let r175 = with_config_override(0, 1, || {
-            ql_benches::benchmark_bespoke_copula_concave_etl_ordered(1, reversed)
-        });
-        assert_eq!(r175.id, "175_bespoke_copula_concave_etl");
-        assert!(r175.parity_ok && r175.parity_diff <= 5.0e-3);
-
-        let r176 = with_config_override(0, 1, || {
-            ql_benches::benchmark_il_cococat_dsr_fft_ordered(1, reversed)
-        });
-        assert_eq!(r176.id, "176_il_cococat_dsr_fft");
-        assert!(r176.parity_ok && r176.parity_diff <= 1.0e-4);
-
-        let r177 = with_config_override(0, 1, || {
-            ql_benches::benchmark_ccb_regime_delisting_lending_pide_ordered(1, reversed)
-        });
-        assert_eq!(r177.id, "177_ccb_regime_delisting_lending_pide");
-        assert!(r177.parity_ok && r177.parity_diff <= 5.0e-3);
+        for (bench, expected_id, max_diff) in suites {
+            let row = with_config_override(0, 1, || bench(1, reversed));
+            assert_eq!(row.id, expected_id);
+            assert!(row.parity_ok && row.parity_diff <= max_diff);
+        }
     }
 }

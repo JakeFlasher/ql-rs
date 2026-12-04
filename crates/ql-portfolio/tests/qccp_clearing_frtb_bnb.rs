@@ -1,3 +1,5 @@
+mod common;
+
 use ql_portfolio::*;
 use ql_time::Date;
 use ql_xva::{
@@ -321,41 +323,37 @@ fn dual2_quote_derivatives_match_central_finite_differences_and_symmetric_hessia
     assert!(q_rep.total_k_cm.d1.iter().all(|x| x.abs() > 1e-8));
     assert_eq!(w.objective.d2[0][1], w.objective.d2[1][0]);
 
-    let eval_at = |q0: f64, q1: f64| -> (f64, f64, f64) {
+    let eval_at = |q: [f64; 2]| -> [f64; 3] {
         let mut s = spec.clone();
-        s.context.quotes[0].raw_value = q0;
-        s.context.quotes[1].raw_value = q1;
+        s.context.quotes[0].raw_value = q[0];
+        s.context.quotes[1].raw_value = q[1];
         let p = prepare_qccp_clearing_frtb_bnb_v17(&s).unwrap();
         let leaf = evaluate_qccp_clearing_frtb_decision_v17(&p, 0)
             .unwrap()
             .unwrap();
-        (
+        [
             leaf.objective.val,
             leaf.bilateral_capital.val,
             leaf.qccp_capital.unwrap().val,
-        )
+        ]
     };
 
-    let q0 = spec.context.quotes[0].raw_value;
-    let q1 = spec.context.quotes[1].raw_value;
-    let h = 1.0e-6;
-    let (f_p0, b_p0, qc_p0) = eval_at(q0 + h, q1);
-    let (f_m0, b_m0, qc_m0) = eval_at(q0 - h, q1);
-    let (f_0p, b_0p, qc_0p) = eval_at(q0, q1 + h);
-    let (f_0m, b_0m, qc_0m) = eval_at(q0, q1 - h);
-    let f_00 = w.objective.val;
-
-    assert!(((f_p0 - f_m0) / (2.0 * h) - w.objective.d1[0]).abs() < 1e-7);
-    assert!(((f_0p - f_0m) / (2.0 * h) - w.objective.d1[1]).abs() < 1e-7);
-    assert!(((b_p0 - b_m0) / (2.0 * h) - w.bilateral_capital.d1[0]).abs() < 1e-7);
-    assert!(((b_0p - b_0m) / (2.0 * h) - w.bilateral_capital.d1[1]).abs() < 1e-7);
-    assert!(((qc_p0 - qc_m0) / (2.0 * h) - w.qccp_capital.unwrap().d1[0]).abs() < 1e-7);
-    assert!(((qc_0p - qc_0m) / (2.0 * h) - w.qccp_capital.unwrap().d1[1]).abs() < 1e-7);
-
-    let h2 = 5.0e-5;
-    let (fp, _, _) = eval_at(q0 + h2, q1);
-    let (fm, _, _) = eval_at(q0 - h2, q1);
-    let d2_00_fd = (fp - 2.0 * f_00 + fm) / (h2 * h2);
+    let base_q = [
+        spec.context.quotes[0].raw_value,
+        spec.context.quotes[1].raw_value,
+    ];
+    common::assert_dual2_jets_match_central_fd(
+        eval_at,
+        base_q,
+        [
+            &w.objective,
+            &w.bilateral_capital,
+            w.qccp_capital.as_ref().unwrap(),
+        ],
+        &common::Dual2FdCheck::first_order(1.0e-6, |_| 1e-7),
+    );
+    let d2_00_fd =
+        common::central_fd_hessian_2nd(|q| eval_at(*q)[0], &base_q, w.objective.val, 0, 0, 5.0e-5);
     assert!(
         (d2_00_fd - w.objective.d2[0][0]).abs() < 1e-3 * w.objective.d2[0][0].abs().max(1.0),
         "fd={d2_00_fd} ad={}",

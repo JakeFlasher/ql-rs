@@ -1,6 +1,6 @@
 //! Suite 163: real multi-pillar quote calibration and staged upfront search.
 
-use crate::harness::{self, BenchConfig, ComparisonRow};
+use crate::harness::{self, BenchConfig, ComparisonRow, def_ordered_forwarders};
 use ql_ad::Dual2;
 use ql_portfolio::*;
 use ql_time::Date;
@@ -359,10 +359,9 @@ fn fixture() -> SuiteFixture {
     (pullback, hedges, legal, nodes, weights)
 }
 
-pub fn benchmark_ccb_multipillar_curve_quote_ift_and_upfront_hedge_bnb(
-    scale: usize,
-) -> ComparisonRow {
-    benchmark_ccb_multipillar_curve_quote_ift_and_upfront_hedge_bnb_ordered(scale, false)
+def_ordered_forwarders! {
+    benchmark_ccb_multipillar_curve_quote_ift_and_upfront_hedge_bnb
+        => benchmark_ccb_multipillar_curve_quote_ift_and_upfront_hedge_bnb_ordered,
 }
 
 pub fn benchmark_ccb_multipillar_curve_quote_ift_and_upfront_hedge_bnb_ordered(

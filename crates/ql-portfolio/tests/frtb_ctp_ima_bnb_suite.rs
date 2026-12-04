@@ -1,3 +1,5 @@
+mod common;
+
 use ql_portfolio::*;
 use ql_time::Date;
 use ql_xva::{
@@ -858,75 +860,18 @@ fn dual2_4_winner_gradients_and_hessians_match_central_fd_and_euler_conservation
         w.qccp_capital.as_ref().unwrap(),
     ];
 
-    // First-order central finite differences (`< 1e-6` relative).
-    let h1 = 1.0e-7;
-    for i in 0..4 {
-        let mut qp = base_q;
-        let mut qm = base_q;
-        qp[i] += h1;
-        qm[i] -= h1;
-        let vp = eval_at(qp);
-        let vm = eval_at(qm);
-        for (m_idx, jet) in target_jets.iter().enumerate() {
-            let fd = (vp[m_idx] - vm[m_idx]) / (2.0 * h1);
-            let tol = 1e-6 * jet.d1[i].abs().max(1.0);
-            assert!(
-                (fd - jet.d1[i]).abs() < tol,
-                "metric {m_idx} coord {i}: fd={fd} ad={}",
-                jet.d1[i]
-            );
-        }
-    }
-
-    // Second-order diagonal and cross Hessian central finite differences (`< 1e-5` relative).
-    let h2 = 1.0e-4;
-    let v0 = eval_at(base_q);
-    for i in 0..4 {
-        let mut qp = base_q;
-        let mut qm = base_q;
-        qp[i] += h2;
-        qm[i] -= h2;
-        let vp = eval_at(qp);
-        let vm = eval_at(qm);
-        for (m_idx, jet) in target_jets.iter().enumerate() {
-            let fd_ii = (vp[m_idx] - 2.0 * v0[m_idx] + vm[m_idx]) / (h2 * h2);
-            let tol = 1e-5 * jet.d2[i][i].abs().max(1.0);
-            assert!(
-                (fd_ii - jet.d2[i][i]).abs() < tol,
-                "metric {m_idx} d2[{i}][{i}]: fd={fd_ii} ad={}",
-                jet.d2[i][i]
-            );
-        }
-
-        for j in (i + 1)..4 {
-            let mut qpp = base_q;
-            let mut qpm = base_q;
-            let mut qmp = base_q;
-            let mut qmm = base_q;
-            qpp[i] += h2;
-            qpp[j] += h2;
-            qpm[i] += h2;
-            qpm[j] -= h2;
-            qmp[i] -= h2;
-            qmp[j] += h2;
-            qmm[i] -= h2;
-            qmm[j] -= h2;
-            let vpp = eval_at(qpp);
-            let vpm = eval_at(qpm);
-            let vmp = eval_at(qmp);
-            let vmm = eval_at(qmm);
-            let denom = 4.0 * h2 * h2;
-            for (m_idx, jet) in target_jets.iter().enumerate() {
-                let fd_ij = (vpp[m_idx] - vpm[m_idx] - vmp[m_idx] + vmm[m_idx]) / denom;
-                let tol = 1e-5 * jet.d2[i][j].abs().max(1.0);
-                assert!(
-                    (fd_ij - jet.d2[i][j]).abs() < tol,
-                    "metric {m_idx} d2[{i}][{j}]: fd={fd_ij} ad={}",
-                    jet.d2[i][j]
-                );
-            }
-        }
-    }
+    common::assert_dual2_jets_match_central_fd(
+        eval_at,
+        base_q,
+        target_jets,
+        &common::Dual2FdCheck {
+            d2_count: target_jets.len(),
+            h1: 1.0e-7,
+            h2: 1.0e-4,
+            d1_tol: |d| 1e-6 * d.abs().max(1.0),
+            d2_tol: |d| 1e-5 * d.abs().max(1.0),
+        },
+    );
 }
 
 #[test]

@@ -364,6 +364,40 @@ fn raw_jtd_boxed<T: Real>(
     kinks: &mut Vec<FrtbDrcKink>,
     nondiff: &mut bool,
 ) -> Result<(bool, FrtbDrcSeniority, f64, Box<T>), FrtbDrcError> {
+    let mut validate_debt = |seniority: FrtbDrcSeniority,
+                             eq_msg: &str,
+                             non_neg: bool,
+                             neg_msg: &str|
+     -> Result<f64, FrtbDrcError> {
+        if seniority == FrtbDrcSeniority::Equity {
+            return Err(FrtbDrcError::InvalidPosition(format!(
+                "position '{}' {eq_msg}",
+                pos.position_id
+            )));
+        }
+        if !non_neg {
+            return Err(FrtbDrcError::InvalidPosition(format!(
+                "position '{}' {neg_msg}",
+                pos.position_id
+            )));
+        }
+        if pos.maturity_years <= 0.0 {
+            return Err(FrtbDrcError::InvalidPosition(format!(
+                "position '{}' maturity_years must be positive",
+                pos.position_id
+            )));
+        }
+        if pos.maturity_years == 0.25 || pos.maturity_years == 1.0 {
+            *nondiff = true;
+            kinks.push(FrtbDrcKink {
+                bucket: Some(pos.bucket),
+                obligor_id: Some(pos.obligor_id.clone()),
+                position_id: Some(pos.position_id.clone()),
+                kind: FrtbDrcKinkKind::MaturityClampBoundary,
+            });
+        }
+        Ok(pos.maturity_years.clamp(0.25, 1.0))
+    };
     match &pos.instrument {
         FrtbDrcInstrumentKind::CreditOrDebt {
             is_long,
@@ -377,34 +411,12 @@ fn raw_jtd_boxed<T: Real>(
                     pos.position_id
                 )));
             }
-            if *seniority == FrtbDrcSeniority::Equity {
-                return Err(FrtbDrcError::InvalidPosition(format!(
-                    "position '{}' CreditOrDebt cannot have Equity seniority",
-                    pos.position_id
-                )));
-            }
-            if face_notional.val() < 0.0 {
-                return Err(FrtbDrcError::InvalidPosition(format!(
-                    "position '{}' face_notional must be non-negative",
-                    pos.position_id
-                )));
-            }
-            if pos.maturity_years <= 0.0 {
-                return Err(FrtbDrcError::InvalidPosition(format!(
-                    "position '{}' maturity_years must be positive",
-                    pos.position_id
-                )));
-            }
-            if pos.maturity_years == 0.25 || pos.maturity_years == 1.0 {
-                *nondiff = true;
-                kinks.push(FrtbDrcKink {
-                    bucket: Some(pos.bucket),
-                    obligor_id: Some(pos.obligor_id.clone()),
-                    position_id: Some(pos.position_id.clone()),
-                    kind: FrtbDrcKinkKind::MaturityClampBoundary,
-                });
-            }
-            let w_mat = pos.maturity_years.clamp(0.25, 1.0);
+            let w_mat = validate_debt(
+                *seniority,
+                "CreditOrDebt cannot have Equity seniority",
+                face_notional.val() >= 0.0,
+                "face_notional must be non-negative",
+            )?;
             let mut raw = Box::new(*face_notional * seniority.lgd());
             *raw += *mtm_pnl;
             Ok((*is_long, *seniority, w_mat, raw))
@@ -456,37 +468,14 @@ fn raw_jtd_boxed<T: Real>(
                     pos.position_id
                 )));
             }
-            if *debt_seniority == FrtbDrcSeniority::Equity {
-                return Err(FrtbDrcError::InvalidPosition(format!(
-                    "position '{}' ConvertibleBond debt_seniority cannot be Equity",
-                    pos.position_id
-                )));
-            }
-            if face_notional.val() < 0.0
-                || dirty_market_value.val() < 0.0
-                || embedded_conversion_option_value.val() < 0.0
-            {
-                return Err(FrtbDrcError::InvalidPosition(format!(
-                    "position '{}' ConvertibleBond notional/market/option values must be non-negative",
-                    pos.position_id
-                )));
-            }
-            if pos.maturity_years <= 0.0 {
-                return Err(FrtbDrcError::InvalidPosition(format!(
-                    "position '{}' maturity_years must be positive",
-                    pos.position_id
-                )));
-            }
-            if pos.maturity_years == 0.25 || pos.maturity_years == 1.0 {
-                *nondiff = true;
-                kinks.push(FrtbDrcKink {
-                    bucket: Some(pos.bucket),
-                    obligor_id: Some(pos.obligor_id.clone()),
-                    position_id: Some(pos.position_id.clone()),
-                    kind: FrtbDrcKinkKind::MaturityClampBoundary,
-                });
-            }
-            let w_mat = pos.maturity_years.clamp(0.25, 1.0);
+            let w_mat = validate_debt(
+                *debt_seniority,
+                "ConvertibleBond debt_seniority cannot be Equity",
+                face_notional.val() >= 0.0
+                    && dirty_market_value.val() >= 0.0
+                    && embedded_conversion_option_value.val() >= 0.0,
+                "ConvertibleBond notional/market/option values must be non-negative",
+            )?;
             // MAR22.11: strip embedded equity conversion option value from dirty CB price
             // so equity option MTM cannot distort debt Jump-to-Default.
             let mut floor_pnl = Box::new(*dirty_market_value - *embedded_conversion_option_value);

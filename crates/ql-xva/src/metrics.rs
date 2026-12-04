@@ -53,8 +53,7 @@ pub fn compute_albanese_crepey_mpor_and_balance_sheet_xva<T: Real>(
             .max_val(T::from_f64(1e-8));
         let mtm = s.clean_mtm_profile.get(i).copied().unwrap_or_else(T::zero);
         let mu_c = s.csa_threshold + T::from_f64(0.1) * (mtm - s.csa_threshold);
-        let zc = mu_c / sig;
-        let ec = mu_c * zc.norm_cdf() + sig * zc.norm_pdf();
+        let ec = crate::bachelier_pos_mean(mu_c, sig);
         cls.push(ec);
         let cf = s
             .scheduled_cashflows_in_mpor
@@ -62,8 +61,7 @@ pub fn compute_albanese_crepey_mpor_and_balance_sheet_xva<T: Real>(
             .copied()
             .unwrap_or_else(T::zero);
         let mu_s = mu_c + smooth_pos(cf);
-        let zs = mu_s / sig;
-        let es = mu_s * zs.norm_cdf() + sig * zs.norm_pdf();
+        let es = crate::bachelier_pos_mean(mu_s, sig);
         sty.push(es);
     }
     let mut cva = T::zero();
@@ -145,20 +143,6 @@ pub struct BrigoPallaviciniCtdCollateralXvaReport<T: Real = f64> {
     pub closeout_contagion_spread_impact: T,
 }
 
-fn ctd_mean_reversion_integral<T: Real>(a: T, t: T) -> T {
-    // (1-exp(-2*a*t))/(2*a), with the exact zero-mean-reversion jet.
-    let x = a.val() * t.val();
-    if x.abs() < 1e-6 {
-        let t2 = t * t;
-        let t3 = t2 * t;
-        let t4 = t3 * t;
-        let t5 = t4 * t;
-        t - a * t2 + a * a * t3 * (2.0 / 3.0) - a * a * a * t4 / 3.0
-            + a * a * a * a * t5 * (2.0 / 15.0)
-    } else {
-        -(-a * (t * 2.0)).exp_m1() / (a * 2.0)
-    }
-}
 fn clark_max2<T: Real>(mu1: T, v1_sq: T, mu2: T, v2_sq: T, rho12: T) -> (T, T, T) {
     let v1 = v1_sq.max_val(T::from_f64(1e-16)).sqrt();
     let v2 = v2_sq.max_val(T::from_f64(1e-16)).sqrt();
@@ -215,7 +199,7 @@ pub fn compute_brigo_pallavicini_ctd_collateral_and_closeout_xva<T: Real>(
             integ += maxs * dt;
             continue;
         }
-        let g = ctd_mean_reversion_integral(s.csa_mean_reversion, t);
+        let g = crate::cube::hw_variance_factor(s.csa_mean_reversion, t);
         let v1 = v1_sq * g;
         let v2 = v2_sq * g;
         let v3 = v3_sq * g;
@@ -253,8 +237,7 @@ pub fn compute_brigo_pallavicini_ctd_collateral_and_closeout_xva<T: Real>(
             (-(s.base_ois_rate + mu123 + s.cpty_hazard_rate + s.own_hazard_rate) * t).exp();
         let sig = (s.exposure_volatility * t.sqrt()).max_val(T::from_f64(1e-6));
         let m = s.notional_mtm;
-        let z = m / sig;
-        let ep = m * z.norm_cdf() + sig * z.norm_pdf();
+        let ep = crate::bachelier_pos_mean(m, sig);
         let en = ep - m;
         cva += disc_surv
             * (s.cpty_hazard_rate * s.cpty_lgd * ep - s.own_hazard_rate * s.own_lgd * en)
@@ -262,8 +245,7 @@ pub fn compute_brigo_pallavicini_ctd_collateral_and_closeout_xva<T: Real>(
         let mut th = theta_next;
         for _ in 0..6 {
             let mm = s.notional_mtm - th;
-            let zz = mm / sig;
-            let epp = mm * zz.norm_cdf() + sig * zz.norm_pdf();
+            let epp = crate::bachelier_pos_mean(mm, sig);
             let enn = epp - mm;
             th = theta_next * step_decay
                 + (s.cpty_hazard_rate * s.cpty_lgd * epp - s.own_hazard_rate * s.own_lgd * enn)
@@ -577,11 +559,35 @@ pub fn potential_future_exposure<T: Real>(cube: &NpvCube<T>, quantile: f64) -> V
                 *total += value.val().max(0.0);
             }
         }
-        values.sort_by(f64::total_cmp);
-        let index = (q * values.len().saturating_sub(1) as f64).round() as usize;
-        profile.push(values.get(index).copied().unwrap_or(0.0));
+        profile.push(empirical_quantile(&mut values, q));
     }
     profile
+}
+
+fn empirical_quantile(samples: &mut [f64], q: f64) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    let max_idx = samples.len().saturating_sub(1);
+    let idx = ((q * max_idx as f64).round() as usize).min(max_idx);
+    samples.get(idx).copied().unwrap_or(0.0)
+}
+
+fn trapezoidal_epe<T: Real>(times: &[f64], ee: &[T]) -> T {
+    let Some(&t_last) = times.last() else {
+        return T::zero();
+    };
+    if t_last <= 0.0 || ee.len() != times.len() {
+        return T::zero();
+    }
+    let mut integral = T::zero();
+    let mut prev_t = 0.0;
+    let mut prev_ee = T::zero();
+    for (&t, &e_t) in times.iter().zip(ee) {
+        let dt = (t - prev_t).max(0.0);
+        integral += (prev_ee + e_t) * (0.5 * dt);
+        prev_t = t;
+        prev_ee = e_t;
+    }
+    integral / T::from_f64(t_last)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -635,12 +641,9 @@ pub fn compute_xva<T: Real>(
             / T::from_f64(cube.n_paths.max(1) as f64);
         raw.clear();
         raw.extend(pos_vals.iter().map(|x| x.val()));
-        raw.sort_by(|a, b| a.total_cmp(b));
-        let idx = ((0.95 * (raw.len().saturating_sub(1) as f64)).round() as usize)
-            .min(raw.len().saturating_sub(1));
         ee.push(e);
         ene.push(n);
-        pfe.push(raw.get(idx).copied().unwrap_or(0.));
+        pfe.push(empirical_quantile(&mut raw, 0.95));
         let prev = if k == 0 { 0. } else { cube.times[k - 1] };
         let t = cube.times[k];
         let df = curve.discount_factor(t);
@@ -654,24 +657,7 @@ pub fn compute_xva<T: Real>(
     }
     // EPE is a time integral, not an unweighted arithmetic mean.  Include
     // EE(0)=0 and use trapezoidal integration on the supplied irregular grid.
-    let epe = if let Some(&t_last) = cube.times.last() {
-        if t_last > 0.0 && ee.len() == cube.times.len() {
-            let mut integral = T::zero();
-            let mut prev_t = 0.0;
-            let mut prev_ee = T::zero();
-            for (&t, &e_t) in cube.times.iter().zip(&ee) {
-                let dt = (t - prev_t).max(0.0);
-                integral += (prev_ee + e_t) * (0.5 * dt);
-                prev_t = t;
-                prev_ee = e_t;
-            }
-            integral / T::from_f64(t_last)
-        } else {
-            T::zero()
-        }
-    } else {
-        T::zero()
-    };
+    let epe = trapezoidal_epe(&cube.times, &ee);
     XvaReport {
         ee,
         ene,
@@ -707,12 +693,10 @@ pub fn compute_correlated_first_to_default_bilateral_xva<T: Real>(
         .max_val(T::from_f64(-0.999))
         .min_val(T::from_f64(0.999));
     let inverse_survival = |t: T| {
-        let z = T::from_f64(ql_math::inv_norm_cdf(t.val().clamp(1e-14, 1.0 - 1e-14)));
-        let mut x = z;
-        for _ in 0..2 {
-            x -= (x.norm_cdf() - t) / x.norm_pdf().max_val(T::from_f64(1e-14));
-        }
-        x
+        ql_math::inv_norm_cdf(
+            t.max_val(T::from_f64(1e-14))
+                .min_val(T::from_f64(1.0 - 1e-14)),
+        )
     };
     let joint_from_normals = |xc: T, xb: T| ql_math::bivariate_normal_cdf(xc, xb, rho_clamped);
     let mut sc0 = T::one();
@@ -749,11 +733,9 @@ pub fn compute_correlated_first_to_default_bilateral_xva<T: Real>(
         }
         let ep = pos * inv_paths;
         let en = neg * inv_paths;
-        vals.sort_by(f64::total_cmp);
-        let ix = (0.95 * vals.len().saturating_sub(1) as f64).round() as usize;
         ee.push(ep);
         ene.push(en);
-        pfe.push(vals.get(ix).copied().unwrap_or(0.0));
+        pfe.push(empirical_quantile(&mut vals, 0.95));
         let sc1 = (-hc * T::from_f64(t)).exp();
         let sb1 = (-hs * T::from_f64(t)).exp();
         let xc1 = (sc1.val() > 0.0 && sc1.val() < 1.0).then(|| inverse_survival(sc1));
@@ -787,23 +769,7 @@ pub fn compute_correlated_first_to_default_bilateral_xva<T: Real>(
         xb0 = xb1;
         j00 = j11;
     }
-    let epe = if let Some(&last) = cube.times.last() {
-        let mut acc = T::zero();
-        let mut pt = 0.0;
-        let mut pe = T::zero();
-        for (&t, &x) in cube.times.iter().zip(&ee) {
-            acc += (pe + x) * (t - pt).max(0.0) * 0.5;
-            pt = t;
-            pe = x;
-        }
-        if last > 0.0 {
-            acc / T::from_f64(last)
-        } else {
-            T::zero()
-        }
-    } else {
-        T::zero()
-    };
+    let epe = trapezoidal_epe(&cube.times, &ee);
     XvaReport {
         ee,
         ene,
@@ -1147,11 +1113,9 @@ pub fn compute_xva_with_wwr<T: Real>(
         let n = neg.iter().copied().fold(T::zero(), |a, x| a + x) / den;
         raw.clear();
         raw.extend(pos.iter().map(|x| x.val()));
-        raw.sort_by(f64::total_cmp);
-        let idx = (0.95 * (raw.len().saturating_sub(1) as f64)).round() as usize;
         ee.push(e);
         ene.push(n);
-        pfe.push(raw.get(idx).copied().unwrap_or(0.));
+        pfe.push(empirical_quantile(&mut raw, 0.95));
         let df = curve.discount_factor(t);
         let sb = (-hs * t).exp();
         let dsb = sb_prev - sb;
@@ -1170,24 +1134,7 @@ pub fn compute_xva_with_wwr<T: Real>(
         sb_prev = sb;
         prev_target = target;
     }
-    let epe = if let Some(&last) = cube.times.last() {
-        if last > 0.0 {
-            let mut integral = T::zero();
-            let mut prev_t = 0.0;
-            let mut prev_e = T::zero();
-            for (t, e_t) in cube.times.iter().copied().zip(ee.iter().copied()) {
-                let dt_t = (t - prev_t).max(0.0);
-                integral += (prev_e + e_t) * T::from_f64(0.5 * dt_t);
-                prev_t = t;
-                prev_e = e_t;
-            }
-            integral / T::from_f64(last)
-        } else {
-            T::zero()
-        }
-    } else {
-        T::zero()
-    };
+    let epe = trapezoidal_epe(&cube.times, &ee);
     XvaReport {
         ee,
         ene,
@@ -1731,10 +1678,8 @@ pub fn compute_brigo_vrins_wwm_cva<T: Real>(
         };
         let mu_ind = spec.base_mtm_profile[k];
         let mu_wwm = mu_ind + shift;
-        let d_ind = mu_ind / sig_v;
-        let d_wwm = mu_wwm / sig_v;
-        let epe_ind = mu_ind * d_ind.norm_cdf() + sig_v * d_ind.norm_pdf();
-        let epe_w = mu_wwm * d_wwm.norm_cdf() + sig_v * d_wwm.norm_pdf();
+        let epe_ind = crate::bachelier_pos_mean(mu_ind, sig_v);
+        let epe_w = crate::bachelier_pos_mean(mu_wwm, sig_v);
         let df = (-spec.discount_rate * tk).exp();
         let dg = (prev_g - g_k).max_val(T::zero());
         ind_cva += spec.lgd * df * epe_ind * dg;

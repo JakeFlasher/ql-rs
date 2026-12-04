@@ -6,19 +6,22 @@
 //! Generic `Dual2<Q>` derivative width is validated and converted into owned `'static`
 //! scalar-output quote jets so an installed proposal never borrows its prepared grid.
 
-use crate::frtb_quote_common::{define_frtb_output_jet, near, scalar_qccp, validate_market};
-use crate::{MarketSnapshot, ScenarioKind, WorkstationFrameData};
+use crate::frtb_quote_common::{
+    QccpRouteCheck, context_quote_ids, define_frtb_quote_surface, near, same_jet, scalar_qccp,
+    smoothness_label, validate_enclosures, validate_jet, validate_jets, validate_qccp_cre54_route,
+    validate_qccp_frtb_context, validate_sec_sbm_scenarios,
+};
+use crate::{MarketSnapshot, ScenarioKind};
 use ql_ad::Dual2;
 use ql_portfolio::{
     FRTB_CTP_IMA_PROOF_SCOPE, FrtbCtpImaBnbReport, FrtbCtpImaBound, FrtbCtpImaDecision,
     FrtbImaDeskEulerAttribution, PreparedFrtbCtpImaBnb, QccpClearingFrtbCapStatus,
-    QccpClearingFrtbContext, QccpClearingFrtbRoute, QccpClearingFrtbSearchStatus,
+    QccpClearingFrtbContext, QccpClearingFrtbSearchStatus,
 };
 use ql_xva::{
     FrtbCtpBucketReport, FrtbCtpDrcReport, FrtbCtpPositionReport, FrtbSecSbmReport,
     FrtbSecSbmScenarioBreakdown, ImaDagAttributionReport, QccpReport,
 };
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Canonical 22 output jet identifiers for `FRTB-CTP + IMA/SA + NMRF + QCCP` proposals.
@@ -54,24 +57,17 @@ pub const FRTB_CTP_IMA_QCCP_PROOF_SCOPE: &str = FRTB_CTP_IMA_PROOF_SCOPE;
 /// Validation error returned when constructing or installing a [`FrtbCtpImaQuoteSnapshot`].
 pub type FrtbCtpImaQuoteSnapshotError = &'static str;
 
-define_frtb_output_jet!(
+define_frtb_quote_surface! {
     /// Owned `'static` second-order scalar-output quote jet extracted from a certified `Dual2<Q>` winner.
-    FrtbCtpImaOutputJet
-);
-
-/// Proposal availability state on a [`FrtbCtpImaWorkstationFrame`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrtbCtpImaAvailability {
-    Unavailable,
-    Proposal,
-}
-
-/// Combined live workstation frame and optional `FRTB-CTP + IMA/SA + NMRF + QCCP` proposal.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FrtbCtpImaWorkstationFrame {
-    pub legacy: WorkstationFrameData,
-    pub snapshot: Option<Arc<FrtbCtpImaQuoteSnapshot>>,
-    pub availability: FrtbCtpImaAvailability,
+    output_jet = FrtbCtpImaOutputJet;
+    /// Proposal availability state on a [`FrtbCtpImaWorkstationFrame`].
+    availability = FrtbCtpImaAvailability;
+    /// Combined live workstation frame and optional `FRTB-CTP + IMA/SA + NMRF + QCCP` proposal.
+    frame = FrtbCtpImaWorkstationFrame;
+    snapshot = FrtbCtpImaQuoteSnapshot;
+    context = QccpClearingFrtbContext;
+    decision = FrtbCtpImaDecision;
+    bound = FrtbCtpImaBound;
 }
 
 /// Owned `'static` regulatory quote snapshot for `FRTB-CTP + IMA/SA + NMRF + QCCP`.
@@ -100,39 +96,6 @@ pub struct FrtbCtpImaQuoteSnapshot {
     ctp_sbm_enclosure: FrtbCtpImaBound,
     ima_acr_enclosure: FrtbCtpImaBound,
     qccp_enclosure: Option<FrtbCtpImaBound>,
-}
-
-fn valid_bound(bound: FrtbCtpImaBound) -> bool {
-    bound.lo().is_finite() && bound.hi().is_finite() && bound.lo() <= bound.hi()
-}
-
-fn validate_jet<const Q: usize>(jet: &Dual2<Q>) -> Result<(), FrtbCtpImaQuoteSnapshotError> {
-    crate::frtb_quote_common::validate_jet(
-        jet,
-        [
-            "non-finite FRTB-CTP-IMA/QCCP jet value",
-            "non-finite FRTB-CTP-IMA/QCCP jet gradient",
-            "non-finite FRTB-CTP-IMA/QCCP jet Hessian",
-            "nonsymmetric FRTB-CTP-IMA/QCCP jet Hessian",
-        ],
-    )
-}
-
-fn same_jet<const Q: usize>(a: &Dual2<Q>, b: &Dual2<Q>) -> bool {
-    if !near(a.val, b.val) {
-        return false;
-    }
-    for i in 0..Q {
-        if !near(a.d1[i], b.d1[i]) {
-            return false;
-        }
-        for j in 0..Q {
-            if !near(a.d2[i][j], b.d2[i][j]) {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 fn scalar_sec_scenario<const Q: usize>(
@@ -231,52 +194,30 @@ impl FrtbCtpImaQuoteSnapshot {
         scenario: ScenarioKind,
         parameter_version: &str,
     ) -> Result<Self, FrtbCtpImaQuoteSnapshotError> {
-        validate_market(&market_binding)?;
-        if Q == 0 || report.context.quotes.len() != Q {
-            return Err("FRTB-CTP-IMA/QCCP quote dimension mismatch");
-        }
-        let mut seen_quote_ids = BTreeSet::new();
-        for q in &report.context.quotes {
-            if q.id.trim().is_empty()
-                || !seen_quote_ids.insert(q.id.as_str())
-                || !q.raw_value.is_finite()
-                || !q.unit.is_finite()
-                || q.unit <= 0.0
-                || !q.display_bump.is_finite()
-                || q.display_bump <= 0.0
-            {
-                return Err("FRTB-CTP-IMA/QCCP invalid quote coordinate metadata");
-            }
-        }
-        if prepared.topology_digest() != report.topology_digest
-            || prepared.cardinality() != report.full_cardinality
-            || prepared.context() != &report.context
-            || report.proof_scope != FRTB_CTP_IMA_PROOF_SCOPE
-        {
-            return Err("FRTB-CTP-IMA/QCCP source report does not match prepared topology");
-        }
-        if report.status != QccpClearingFrtbSearchStatus::GlobalGridOptimum
-            || report.full_cardinality == 0
-            || report.visited_leaves.checked_add(report.pruned_leaves)
-                != Some(report.full_cardinality)
-            || report.pruned_by_cap.checked_add(report.pruned_by_bound)
-                != Some(report.pruned_leaves)
-        {
-            return Err("FRTB-CTP-IMA/QCCP report is not a certified global grid optimum");
-        }
-        if parameter_version.trim().is_empty()
-            || report.context.parameter_version != parameter_version
-            || report.context.as_of != market_binding.ref_date
-            || report.context.scenario_tag != format!("{scenario:?}")
-            || report.context.reporting_currency.len() != 3
-            || !report
-                .context
-                .reporting_currency
-                .bytes()
-                .all(|b| b.is_ascii_uppercase())
-        {
-            return Err("FRTB-CTP-IMA/QCCP context/date/scenario/version binding mismatch");
-        }
+        let status_ok = report.status == QccpClearingFrtbSearchStatus::GlobalGridOptimum
+            && report.full_cardinality != 0
+            && report.visited_leaves.checked_add(report.pruned_leaves)
+                == Some(report.full_cardinality)
+            && report.pruned_by_cap.checked_add(report.pruned_by_bound)
+                == Some(report.pruned_leaves);
+        validate_qccp_frtb_context::<Q>(
+            (
+                prepared.topology_digest(),
+                prepared.cardinality(),
+                prepared.context(),
+            ),
+            (
+                report.topology_digest,
+                report.full_cardinality,
+                &report.context,
+                report.proof_scope,
+                status_ok,
+            ),
+            FRTB_CTP_IMA_PROOF_SCOPE,
+            &market_binding,
+            scenario,
+            parameter_version,
+        )?;
 
         let w = report
             .winner
@@ -315,7 +256,7 @@ impl FrtbCtpImaQuoteSnapshot {
             return Err("FRTB-CTP-IMA/QCCP winner parity or decision metadata invalid");
         }
 
-        for jet in [
+        validate_jets(&[
             &w.objective,
             &w.total_regulatory_capital,
             &w.market_risk_capital,
@@ -328,38 +269,13 @@ impl FrtbCtpImaQuoteSnapshot {
             &w.drc_ima_capital,
             &w.sa_fallback_capital,
             &w.execution_and_vendor_cost,
-        ] {
-            validate_jet(jet)?;
-        }
+        ])?;
 
         // 1. Validate CTP SbM scenarios, Hessians, and binding scenario charge.
-        for sc in [&w.ctp_sbm.low, &w.ctp_sbm.medium, &w.ctp_sbm.high] {
-            validate_jet(&sc.delta)?;
-            validate_jet(&sc.vega)?;
-            validate_jet(&sc.curvature)?;
-            validate_jet(&sc.total)?;
-            if sc.delta.val < 0.0
-                || sc.vega.val < 0.0
-                || sc.curvature.val < 0.0
-                || !near(sc.delta.val + sc.vega.val + sc.curvature.val, sc.total.val)
-            {
-                return Err("FRTB-CTP-IMA/QCCP CTP SbM scenario component identity failed");
-            }
-        }
-        validate_jet(&w.ctp_sbm.charge)?;
+        let [sbm_delta, sbm_vega, sbm_curvature] = validate_sec_sbm_scenarios(&w.ctp_sbm)?;
         validate_jet(&w.ctp_sbm.rwa)?;
-        let binding_sc = if w.ctp_sbm.low.total.val >= w.ctp_sbm.medium.total.val
-            && w.ctp_sbm.low.total.val >= w.ctp_sbm.high.total.val
-        {
-            &w.ctp_sbm.low
-        } else if w.ctp_sbm.medium.total.val >= w.ctp_sbm.high.total.val {
-            &w.ctp_sbm.medium
-        } else {
-            &w.ctp_sbm.high
-        };
         if w.ctp_sbm.charge.val < 0.0
             || w.ctp_sbm.rwa.val < 0.0
-            || !near(binding_sc.total.val, w.ctp_sbm.charge.val)
             || !near(w.ctp_sbm.charge.val * 12.5, w.ctp_sbm.rwa.val)
             || !same_jet(&w.ctp_sbm_capital, &w.ctp_sbm.charge)
         {
@@ -367,11 +283,13 @@ impl FrtbCtpImaQuoteSnapshot {
         }
 
         // 2. Validate CTP DRC positions, portfolio HBR, 0.5-floored bucket DRCs, and RWA.
-        validate_jet(&w.ctp_drc.portfolio_hbr)?;
-        validate_jet(&w.ctp_drc.total_long_jtd)?;
-        validate_jet(&w.ctp_drc.total_abs_short_jtd)?;
-        validate_jet(&w.ctp_drc.total_drc)?;
-        validate_jet(&w.ctp_drc.total_rwa)?;
+        validate_jets(&[
+            &w.ctp_drc.portfolio_hbr,
+            &w.ctp_drc.total_long_jtd,
+            &w.ctp_drc.total_abs_short_jtd,
+            &w.ctp_drc.total_drc,
+            &w.ctp_drc.total_rwa,
+        ])?;
         if !(0.0..=1.0).contains(&w.ctp_drc.portfolio_hbr.val)
             || w.ctp_drc.total_long_jtd.val < 0.0
             || w.ctp_drc.total_abs_short_jtd.val < 0.0
@@ -384,20 +302,22 @@ impl FrtbCtpImaQuoteSnapshot {
             if !pos.maturity_weight.is_finite() || pos.maturity_weight <= 0.0 {
                 return Err("FRTB-CTP-IMA/QCCP invalid CTP DRC position maturity weight");
             }
-            validate_jet(&pos.drc_fractional_weight)?;
-            validate_jet(&pos.gross_maturity_scaled_jtd)?;
-            validate_jet(&pos.net_maturity_scaled_jtd)?;
+            validate_jets(&[
+                &pos.drc_fractional_weight,
+                &pos.gross_maturity_scaled_jtd,
+                &pos.net_maturity_scaled_jtd,
+            ])?;
         }
-        let mut bucket_long_sum = 0.0;
-        let mut bucket_short_sum = 0.0;
-        let mut bucket_drc_b_sum = 0.0;
+        let (mut bucket_long_sum, mut bucket_short_sum, mut bucket_drc_b_sum) = (0.0, 0.0, 0.0);
         for b in &w.ctp_drc.buckets {
-            validate_jet(&b.sum_long_jtd)?;
-            validate_jet(&b.sum_abs_short_jtd)?;
-            validate_jet(&b.weighted_long_jtd)?;
-            validate_jet(&b.weighted_short_jtd)?;
-            validate_jet(&b.raw_weighted_net)?;
-            validate_jet(&b.drc_b)?;
+            validate_jets(&[
+                &b.sum_long_jtd,
+                &b.sum_abs_short_jtd,
+                &b.weighted_long_jtd,
+                &b.weighted_short_jtd,
+                &b.raw_weighted_net,
+                &b.drc_b,
+            ])?;
             let expected_raw =
                 b.weighted_long_jtd.val - w.ctp_drc.portfolio_hbr.val * b.weighted_short_jtd.val;
             let expected_drc_b = b.raw_weighted_net.val.max(0.5 * b.raw_weighted_net.val);
@@ -525,93 +445,14 @@ impl FrtbCtpImaQuoteSnapshot {
         }
 
         // 4. Validate QCCP vs Bilateral clearing route and CRE54.40 cap identities.
-        let (qccp_k_cm_val, qccp_cap_jet) = match w.decision.route {
-            QccpClearingFrtbRoute::Qccp => {
-                let (Some(q), Some(q_cap), Some(q_enc)) =
-                    (&w.qccp, &w.qccp_capital, w.qccp_enclosure)
-                else {
-                    return Err("FRTB-CTP-IMA/QCCP cleared winner missing QCCP report/enclosure");
-                };
-                validate_jet(&q.k_ccp)?;
-                validate_jet(&q.total_trade_exposure_capital)?;
-                validate_jet(&q.total_default_fund_capital)?;
-                validate_jet(&q.uncapped_k_cm)?;
-                validate_jet(&q.total_k_cm)?;
-                validate_jet(q_cap)?;
-                if let Some(ref cap) = q.non_qccp_cap {
-                    validate_jet(cap)?;
-                    if cap.val < 0.0
-                        || q.cap_applied != (cap.val < q.uncapped_k_cm.val)
-                        || !near(q.total_k_cm.val, q.uncapped_k_cm.val.min(cap.val))
-                    {
-                        return Err("FRTB-CTP-IMA/QCCP CRE54.40 cap identity failed");
-                    }
-                } else if q.cap_applied || !near(q.total_k_cm.val, q.uncapped_k_cm.val) {
-                    return Err("FRTB-CTP-IMA/QCCP uncapped K_CM identity failed");
-                }
-                let mut member_trade_sum = 0.0;
-                let mut member_df_sum = 0.0;
-                for m in &q.members {
-                    validate_jet(&m.ead)?;
-                    validate_jet(&m.trade_exposure_risk_weight)?;
-                    validate_jet(&m.trade_exposure_capital)?;
-                    validate_jet(&m.default_fund_capital)?;
-                    validate_jet(&m.k_cm)?;
-                    if m.ead.val < 0.0
-                        || m.trade_exposure_risk_weight.val < 0.0
-                        || m.trade_exposure_capital.val < 0.0
-                        || m.default_fund_capital.val < 0.0
-                        || m.k_cm.val < 0.0
-                        || m.cap_applied != q.cap_applied
-                        || !near(
-                            m.ead.val * 0.08 * m.trade_exposure_risk_weight.val,
-                            m.trade_exposure_capital.val,
-                        )
-                        || !near(
-                            m.trade_exposure_capital.val + m.default_fund_capital.val,
-                            m.k_cm.val,
-                        )
-                    {
-                        return Err("FRTB-CTP-IMA/QCCP clearing member capital identity failed");
-                    }
-                    member_trade_sum += m.trade_exposure_capital.val;
-                    member_df_sum += m.default_fund_capital.val;
-                }
-                let expected_cap_status = if q.cap_applied {
-                    QccpClearingFrtbCapStatus::CapApplied
-                } else {
-                    QccpClearingFrtbCapStatus::NotCapped
-                };
-                if w.cap_status != expected_cap_status
-                    || q.k_ccp.val < 0.0
-                    || q.total_trade_exposure_capital.val < 0.0
-                    || q.total_default_fund_capital.val < 0.0
-                    || q.total_k_cm.val < 0.0
-                    || !near(member_trade_sum, q.total_trade_exposure_capital.val)
-                    || !near(member_df_sum, q.total_default_fund_capital.val)
-                    || !near(
-                        q.total_trade_exposure_capital.val + q.total_default_fund_capital.val,
-                        q.uncapped_k_cm.val,
-                    )
-                    || !same_jet(q_cap, &q.total_k_cm)
-                    || !valid_bound(q_enc)
-                    || !q_enc.contains(q_cap.val)
-                {
-                    return Err("FRTB-CTP-IMA/QCCP cleared capital or enclosure identity failed");
-                }
-                (q.total_k_cm.val, *q_cap)
-            }
-            QccpClearingFrtbRoute::Bilateral => {
-                if w.qccp.is_some()
-                    || w.qccp_capital.is_some()
-                    || w.qccp_enclosure.is_some()
-                    || w.cap_status != QccpClearingFrtbCapStatus::NotApplicable
-                {
-                    return Err("FRTB-CTP-IMA/QCCP bilateral winner carries unexpected QCCP state");
-                }
-                (0.0, Dual2::<Q>::from_value(0.0))
-            }
-        };
+        let [_, _, _, k_cm_jet, qccp_cap_jet] = validate_qccp_cre54_route(
+            w.decision.route,
+            w.cap_status,
+            w.qccp.as_ref(),
+            w.qccp_capital.as_ref(),
+            w.qccp_enclosure.map(|b| (b.lo(), b.hi())),
+            QccpRouteCheck::StandaloneKcm,
+        )?;
 
         // 5. Validate unified market risk, regulatory capital, cap, objective, and enclosures.
         if w.execution_and_vendor_cost.val < 0.0
@@ -620,7 +461,7 @@ impl FrtbCtpImaQuoteSnapshot {
                 w.market_risk_capital.val,
             )
             || !near(
-                w.market_risk_capital.val + qccp_k_cm_val,
+                w.market_risk_capital.val + k_cm_jet.val,
                 w.total_regulatory_capital.val,
             )
             || !near(
@@ -636,44 +477,42 @@ impl FrtbCtpImaQuoteSnapshot {
             return Err("FRTB-CTP-IMA/QCCP winner violates hard regulatory capital_cap");
         }
 
-        let incumbent = report
-            .incumbent_enclosure
-            .ok_or("FRTB-CTP-IMA/QCCP report missing incumbent enclosure")?;
-        let domain_lo = report
-            .search_domain_lower_bound
-            .ok_or("FRTB-CTP-IMA/QCCP report missing search domain lower bound")?;
-        if !domain_lo.is_finite()
-            || !valid_bound(w.interval_proof)
-            || !valid_bound(w.market_risk_enclosure)
-            || !valid_bound(w.ctp_drc_enclosure)
-            || !valid_bound(w.ctp_sbm_enclosure)
-            || !valid_bound(w.ima_acr_enclosure)
-            || !valid_bound(incumbent)
-            || !w.interval_proof.contains(w.objective.val)
-            || !w.market_risk_enclosure.contains(w.market_risk_capital.val)
-            || !w.ctp_drc_enclosure.contains(w.ctp_drc_capital.val)
-            || !w.ctp_sbm_enclosure.contains(w.ctp_sbm_capital.val)
-            || !w.ima_acr_enclosure.contains(w.ima_acr_capital.val)
-            || !incumbent.contains(w.objective.val)
-            || domain_lo > w.objective.val
-        {
-            return Err("FRTB-CTP-IMA/QCCP outward-rounded interval enclosure check failed");
-        }
+        validate_enclosures(
+            report.incumbent_enclosure.map(|b| (b.lo(), b.hi())),
+            report.search_domain_lower_bound,
+            w.objective.val,
+            w.objective.val,
+            &[
+                (
+                    (w.interval_proof.lo(), w.interval_proof.hi()),
+                    w.objective.val,
+                ),
+                (
+                    (w.market_risk_enclosure.lo(), w.market_risk_enclosure.hi()),
+                    w.market_risk_capital.val,
+                ),
+                (
+                    (w.ctp_drc_enclosure.lo(), w.ctp_drc_enclosure.hi()),
+                    w.ctp_drc_capital.val,
+                ),
+                (
+                    (w.ctp_sbm_enclosure.lo(), w.ctp_sbm_enclosure.hi()),
+                    w.ctp_sbm_capital.val,
+                ),
+                (
+                    (w.ima_acr_enclosure.lo(), w.ima_acr_enclosure.hi()),
+                    w.ima_acr_capital.val,
+                ),
+            ],
+        )?;
 
         let branch_local_smooth = !w.qccp.as_ref().is_some_and(|q| q.non_differentiable);
-        let quote_ids: Arc<[String]> = report
-            .context
-            .quotes
-            .iter()
-            .map(|q| q.id.clone())
-            .collect::<Vec<_>>()
-            .into();
         let param_ver: Arc<str> = Arc::from(parameter_version);
 
         let raw_jets: [Dual2<Q>; 22] = [
-            binding_sc.delta,
-            binding_sc.vega,
-            binding_sc.curvature,
+            sbm_delta,
+            sbm_vega,
+            sbm_curvature,
             w.ctp_sbm.low.total,
             w.ctp_sbm.medium.total,
             w.ctp_sbm.high.total,
@@ -695,21 +534,15 @@ impl FrtbCtpImaQuoteSnapshot {
             w.objective,
         ];
         let ccy = &report.context.reporting_currency;
-        let outputs = FRTB_CTP_IMA_OUTPUT_NAMES
-            .iter()
-            .zip(raw_jets.iter())
-            .map(|(&id, jet)| {
-                FrtbCtpImaOutputJet::from_dual2(
-                    id,
-                    output_unit(ccy, id),
-                    jet,
-                    Arc::clone(&quote_ids),
-                    Arc::clone(&param_ver),
-                    FRTB_CTP_IMA_QCCP_PROOF_SCOPE,
-                    branch_local_smooth,
-                )
-            })
-            .collect();
+        let outputs = FrtbCtpImaOutputJet::build_all(
+            FRTB_CTP_IMA_OUTPUT_NAMES,
+            &raw_jets,
+            context_quote_ids(&report.context),
+            Arc::clone(&param_ver),
+            FRTB_CTP_IMA_QCCP_PROOF_SCOPE,
+            branch_local_smooth,
+            |id| output_unit(ccy, id),
+        );
 
         let nmrf_bucket_ids = prepared
             .nmrf_options()
@@ -754,105 +587,46 @@ impl FrtbCtpImaQuoteSnapshot {
         })
     }
 
-    pub fn context(&self) -> &QccpClearingFrtbContext {
-        &self.context
-    }
-
-    pub fn outputs(&self) -> &[FrtbCtpImaOutputJet] {
-        &self.outputs
-    }
-
-    pub fn output(&self, id: &str) -> Option<&FrtbCtpImaOutputJet> {
-        self.outputs.iter().find(|j| j.id == id)
-    }
-
-    pub fn market_binding(&self) -> &MarketSnapshot {
-        &self.market_binding
-    }
-
-    pub fn scenario(&self) -> ScenarioKind {
-        self.scenario
-    }
-
-    pub fn parameter_version(&self) -> &str {
-        &self.parameter_version
-    }
-
-    pub fn proof_scope(&self) -> &'static str {
-        self.proof_scope
-    }
-
-    pub fn branch_local_smooth(&self) -> bool {
-        self.branch_local_smooth
-    }
-
     pub fn ctp_drc(&self) -> &FrtbCtpDrcReport<f64> {
         &self.ctp_drc
     }
-
     pub fn ctp_sbm(&self) -> &FrtbSecSbmReport<f64> {
         &self.ctp_sbm
     }
-
-    pub fn qccp(&self) -> Option<&QccpReport<f64>> {
-        self.qccp.as_ref()
-    }
-
     pub fn ima_dag_attribution(&self) -> &ImaDagAttributionReport {
         &self.ima_dag_attribution
     }
-
     pub fn desk_euler_attributions(&self) -> &[FrtbImaDeskEulerAttribution] {
         &self.desk_euler_attributions
     }
-
     pub fn nmrf_bucket_ids(&self) -> &[String] {
         &self.nmrf_bucket_ids
     }
-
     pub fn ctp_hedge_ids(&self) -> &[String] {
         &self.ctp_hedge_ids
     }
-
-    pub fn decision(&self) -> &FrtbCtpImaDecision {
-        &self.decision
-    }
-
     pub fn cap_status(&self) -> QccpClearingFrtbCapStatus {
         self.cap_status
     }
-
-    pub fn interval_proof(&self) -> FrtbCtpImaBound {
-        self.interval_proof
-    }
-
     pub fn market_risk_enclosure(&self) -> FrtbCtpImaBound {
         self.market_risk_enclosure
     }
-
     pub fn ctp_drc_enclosure(&self) -> FrtbCtpImaBound {
         self.ctp_drc_enclosure
     }
-
     pub fn ctp_sbm_enclosure(&self) -> FrtbCtpImaBound {
         self.ctp_sbm_enclosure
     }
-
     pub fn ima_acr_enclosure(&self) -> FrtbCtpImaBound {
         self.ima_acr_enclosure
     }
-
     pub fn qccp_enclosure(&self) -> Option<FrtbCtpImaBound> {
         self.qccp_enclosure
     }
 
     pub fn render_panel(&self) -> String {
         use std::fmt::Write;
-        let smoothness = if self.branch_local_smooth {
-            "branch-local smooth"
-        } else {
-            "non-smooth/kinked"
-        };
+        let smoothness = smoothness_label(self.branch_local_smooth);
         let ccy = &self.context.reporting_currency;
         let qccp_enc_str = match self.qccp_enclosure {
             Some(enc) => format!("[{:.9}, {:.9}]", enc.lo(), enc.hi()),
@@ -999,13 +773,7 @@ impl FrtbCtpImaQuoteSnapshot {
             );
         }
 
-        for jet in &self.outputs {
-            let _ = writeln!(
-                text,
-                "{}: {:.6} {} [{}]",
-                jet.id, jet.value, jet.unit, smoothness
-            );
-        }
+        self.append_output_jets(&mut text, smoothness);
         text
     }
 }

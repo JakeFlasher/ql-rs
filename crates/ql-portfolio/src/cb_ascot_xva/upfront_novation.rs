@@ -11,22 +11,38 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 type UpfrontNodeKeyV16 = (String, String, usize, usize);
+type FilteredNodesEval<T> = (T, Vec<(usize, T)>, bool);
 
-#[derive(Clone, Debug, Default)]
-struct PrimitiveNodeV14 {
-    mark: f64,
-    paid_cash: f64,
-    delta: Vec<f64>,
-    vega: Vec<(String, f64, f64)>,
-    curvature: Vec<(String, f64, f64, f64)>,
-}
 #[derive(Clone, Debug)]
-struct DualPrimitiveNodeV14<const Q: usize> {
-    mark: Dual2<Q>,
-    paid_cash: Dual2<Q>,
-    delta: Vec<Dual2<Q>>,
-    vega: Vec<ql_xva::BucketedVegaInputV14<Dual2<Q>>>,
-    curvature: Vec<ql_xva::BucketedCurvatureRepricingV14<Dual2<Q>>>,
+struct GenericPrimitiveNodeV14<T> {
+    mark: T,
+    paid_cash: T,
+    delta: Vec<T>,
+    vega: Vec<ql_xva::BucketedVegaInputV14<T>>,
+    curvature: Vec<ql_xva::BucketedCurvatureRepricingV14<T>>,
+}
+
+trait UpfrontNodeScalar<const Q: usize>: ql_xva::SensitivityImScalar {
+    fn from_dual(x: Dual2<Q>) -> Self;
+    fn has_abs_kink(&self, spot_slot: usize) -> bool;
+}
+
+impl<const Q: usize> UpfrontNodeScalar<Q> for f64 {
+    fn from_dual(x: Dual2<Q>) -> Self {
+        x.val
+    }
+    fn has_abs_kink(&self, _spot_slot: usize) -> bool {
+        false
+    }
+}
+
+impl<const Q: usize> UpfrontNodeScalar<Q> for Dual2<Q> {
+    fn from_dual(x: Dual2<Q>) -> Self {
+        x
+    }
+    fn has_abs_kink(&self, spot_slot: usize) -> bool {
+        self.val == 0.0 && (self.d1[spot_slot] != 0.0 || self.d2[spot_slot][spot_slot] != 0.0)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -348,6 +364,82 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
         }
     }
 
+    let swap_fixed_and_float_legs = |discount_curve: usize,
+                                     projection_curve: usize,
+                                     fixed: &[ConvertibleCurveCouponV14],
+                                     floating: &[ConvertibleCurveCouponV14]|
+     -> Result<(Dual2<Q>, Dual2<Q>), QuoteError> {
+        let d = market
+            .curves
+            .discount_and_projection
+            .get(discount_curve)
+            .ok_or(QuoteError::InvalidTriangularOrder)?;
+        let p = market
+            .curves
+            .discount_and_projection
+            .get(projection_curve)
+            .ok_or(QuoteError::InvalidTriangularOrder)?;
+        let yf = |date| {
+            ql_time::DayCounter::Act365Fixed.year_fraction(market.spec.as_of, date, None, None)
+        };
+        let fixed_leg = fixed.iter().fold(Dual2::from_value(0.0), |sum, c| {
+            sum + Dual2::from_value(alpha(market, c)) * d.discount_factor(yf(c.payment_date))
+        });
+        let float_leg = floating.iter().fold(Dual2::from_value(0.0), |sum, c| {
+            let start = p.discount_factor(yf(c.accrual_start));
+            let end = p.discount_factor(yf(c.accrual_end));
+            let df = d.discount_factor(yf(c.payment_date));
+            sum + (start / end - Dual2::from_value(1.0)) * df
+        });
+        Ok((fixed_leg, float_leg))
+    };
+
+    let price_option_with_vega_curvature_repricing =
+        |vol_factor_id: &str,
+         forward: Dual2<Q>,
+         strike: f64,
+         sigma: Dual2<Q>,
+         tau: f64,
+         scale: Dual2<Q>,
+         unit: BucketedVolQuoteUnitV14,
+         is_call: bool,
+         vega_channels: &mut Vec<ql_xva::BucketedVegaInputV14<Dual2<Q>>>,
+         curvature_repricing: &mut Vec<ql_xva::BucketedCurvatureRepricingV14<Dual2<Q>>>|
+         -> Result<Dual2<Q>, QuoteError> {
+            let (base, cash_vega) =
+                european_option(forward, strike, sigma, tau, scale, unit, is_call)?;
+            let shock = match unit {
+                BucketedVolQuoteUnitV14::DecimalNormal => Dual2::from_value(0.01),
+                BucketedVolQuoteUnitV14::DecimalLognormal => Dual2::from_value(0.15) * sigma,
+            };
+            let up_value =
+                european_option(forward, strike, sigma + shock, tau, scale, unit, is_call)?.0;
+            // Scenario repricing proxy: the normal down-shock is clipped at zero,
+            // so it is not a symmetric finite-difference Hessian.
+            let down_value = european_option(
+                forward,
+                strike,
+                (sigma - shock).max_val(Dual2::from_value(0.0)),
+                tau,
+                scale,
+                unit,
+                is_call,
+            )?
+            .0;
+            vega_channels.push(ql_xva::BucketedVegaInputV14 {
+                factor_id: vol_factor_id.to_owned(),
+                volatility: sigma,
+                cash_vega_per_unit_vol: cash_vega,
+            });
+            curvature_repricing.push(ql_xva::BucketedCurvatureRepricingV14 {
+                factor_id: vol_factor_id.to_owned(),
+                base_value: base,
+                up_value,
+                down_value,
+            });
+            Ok(base)
+        };
+
     let value_for =
         |axis: &ConvertibleUpfrontHedgeAxisV14| -> Result<UpfrontPriceChannelsV14<Q>, QuoteError> {
             let h = &axis.instrument;
@@ -379,34 +471,18 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
                         discount_curve_for_currency(market, axis.currency.clone())?;
                     let df = discount_at(market, discount_curve, *expiry)?;
                     let forward = spot / df;
-                    let (base, cash_vega) =
-                        european_option(forward, *strike, sigma, tau, df, unit, *is_call)?;
-                    let shock = match unit {
-                        BucketedVolQuoteUnitV14::DecimalNormal => Dual2::from_value(0.01),
-                        BucketedVolQuoteUnitV14::DecimalLognormal => {
-                            Dual2::from_value(0.15) * sigma
-                        }
-                    };
-                    let up_sigma = sigma + shock;
-                    // Scenario repricing proxy: the normal down-shock is clipped at zero,
-                    // so it is not a symmetric finite-difference Hessian.
-                    let down_sigma = (sigma - shock).max_val(Dual2::from_value(0.0));
-                    let up_value =
-                        european_option(forward, *strike, up_sigma, tau, df, unit, *is_call)?.0;
-                    let down_value =
-                        european_option(forward, *strike, down_sigma, tau, df, unit, *is_call)?.0;
-                    vega_channels.push(ql_xva::BucketedVegaInputV14 {
-                        factor_id: vol_factor_id.clone(),
-                        volatility: sigma,
-                        cash_vega_per_unit_vol: cash_vega,
-                    });
-                    curvature_repricing.push(ql_xva::BucketedCurvatureRepricingV14 {
-                        factor_id: vol_factor_id.clone(),
-                        base_value: base,
-                        up_value,
-                        down_value,
-                    });
-                    base
+                    price_option_with_vega_curvature_repricing(
+                        vol_factor_id,
+                        forward,
+                        *strike,
+                        sigma,
+                        tau,
+                        df,
+                        unit,
+                        *is_call,
+                        &mut vega_channels,
+                        &mut curvature_repricing,
+                    )?
                 }
                 ConvertibleUpfrontHedgeKindV14::AscotRecall { recall_dates, .. } => {
                     let discount_curve =
@@ -490,53 +566,12 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
                     fixed,
                     floating,
                 } => {
-                    let d = market
-                        .curves
-                        .discount_and_projection
-                        .get(*discount_curve)
-                        .ok_or(QuoteError::InvalidTriangularOrder)?;
-                    let p = market
-                        .curves
-                        .discount_and_projection
-                        .get(*projection_curve)
-                        .ok_or(QuoteError::InvalidTriangularOrder)?;
-                    let fixed_leg = fixed.iter().try_fold(Dual2::from_value(0.0), |sum, c| {
-                        Ok(sum
-                            + Dual2::from_value(alpha(market, c))
-                                * d.discount_factor(
-                                    ql_time::DayCounter::Act365Fixed.year_fraction(
-                                        market.spec.as_of,
-                                        c.payment_date,
-                                        None,
-                                        None,
-                                    ),
-                                ))
-                    })?;
-                    let float_leg =
-                        floating.iter().try_fold(Dual2::from_value(0.0), |sum, c| {
-                            let start =
-                                p.discount_factor(ql_time::DayCounter::Act365Fixed.year_fraction(
-                                    market.spec.as_of,
-                                    c.accrual_start,
-                                    None,
-                                    None,
-                                ));
-                            let end =
-                                p.discount_factor(ql_time::DayCounter::Act365Fixed.year_fraction(
-                                    market.spec.as_of,
-                                    c.accrual_end,
-                                    None,
-                                    None,
-                                ));
-                            let df =
-                                d.discount_factor(ql_time::DayCounter::Act365Fixed.year_fraction(
-                                    market.spec.as_of,
-                                    c.payment_date,
-                                    None,
-                                    None,
-                                ));
-                            Ok(sum + (start / end - Dual2::from_value(1.0)) * df)
-                        })?;
+                    let (fixed_leg, float_leg) = swap_fixed_and_float_legs(
+                        *discount_curve,
+                        *projection_curve,
+                        fixed,
+                        floating,
+                    )?;
                     float_leg - fixed_leg * Dual2::from_value(*fixed_rate)
                 }
                 ConvertibleUpfrontHedgeKindV14::Swaption {
@@ -550,16 +585,12 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
                     payer,
                     settlement,
                 } => {
-                    let d = market
-                        .curves
-                        .discount_and_projection
-                        .get(*discount_curve)
-                        .ok_or(QuoteError::InvalidTriangularOrder)?;
-                    let p = market
-                        .curves
-                        .discount_and_projection
-                        .get(*projection_curve)
-                        .ok_or(QuoteError::InvalidTriangularOrder)?;
+                    let (physical_annuity, float_leg) = swap_fixed_and_float_legs(
+                        *discount_curve,
+                        *projection_curve,
+                        fixed,
+                        floating,
+                    )?;
                     if fixed.is_empty()
                         || floating.is_empty()
                         || !strike.is_finite()
@@ -567,47 +598,10 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
                     {
                         return Err(invalid("swaption schedule/strike must be valid"));
                     }
-                    let physical_annuity =
-                        fixed.iter().try_fold(Dual2::from_value(0.0), |sum, c| {
-                            Ok(sum
-                                + Dual2::from_value(alpha(market, c))
-                                    * d.discount_factor(
-                                        ql_time::DayCounter::Act365Fixed.year_fraction(
-                                            market.spec.as_of,
-                                            c.payment_date,
-                                            None,
-                                            None,
-                                        ),
-                                    ))
-                        })?;
                     if physical_annuity.val <= 0.0 {
                         return Err(invalid("swaption annuity must be positive"));
                     }
-                    let float_leg =
-                        floating.iter().try_fold(Dual2::from_value(0.0), |sum, c| {
-                            let start =
-                                p.discount_factor(ql_time::DayCounter::Act365Fixed.year_fraction(
-                                    market.spec.as_of,
-                                    c.accrual_start,
-                                    None,
-                                    None,
-                                ));
-                            let end =
-                                p.discount_factor(ql_time::DayCounter::Act365Fixed.year_fraction(
-                                    market.spec.as_of,
-                                    c.accrual_end,
-                                    None,
-                                    None,
-                                ));
-                            let df =
-                                d.discount_factor(ql_time::DayCounter::Act365Fixed.year_fraction(
-                                    market.spec.as_of,
-                                    c.payment_date,
-                                    None,
-                                    None,
-                                ));
-                            Ok(sum + (start / end - Dual2::from_value(1.0)) * df)
-                        })?;
+                    let d = &market.curves.discount_and_projection[*discount_curve];
                     let forward = float_leg / physical_annuity;
                     let annuity = match settlement {
                         ql_rates::SwaptionSettlement::Physical => physical_annuity,
@@ -643,46 +637,18 @@ pub fn price_upfront_hedge_unit_tapes_v14<const Q: usize>(
                         None,
                     );
                     let (sigma, unit) = volatility_quote(market, vol_factor_id)?;
-                    let (base, cash_vega) =
-                        european_option(forward, *strike, sigma, tau, annuity, unit, *payer)?;
-                    let shock = match unit {
-                        BucketedVolQuoteUnitV14::DecimalNormal => Dual2::from_value(0.01),
-                        BucketedVolQuoteUnitV14::DecimalLognormal => {
-                            Dual2::from_value(0.15) * sigma
-                        }
-                    };
-                    let up_value = european_option(
+                    price_option_with_vega_curvature_repricing(
+                        vol_factor_id,
                         forward,
                         *strike,
-                        sigma + shock,
+                        sigma,
                         tau,
                         annuity,
                         unit,
                         *payer,
+                        &mut vega_channels,
+                        &mut curvature_repricing,
                     )?
-                    .0;
-                    let down_value = european_option(
-                        forward,
-                        *strike,
-                        (sigma - shock).max_val(Dual2::from_value(0.0)),
-                        tau,
-                        annuity,
-                        unit,
-                        *payer,
-                    )?
-                    .0;
-                    vega_channels.push(ql_xva::BucketedVegaInputV14 {
-                        factor_id: vol_factor_id.clone(),
-                        volatility: sigma,
-                        cash_vega_per_unit_vol: cash_vega,
-                    });
-                    curvature_repricing.push(ql_xva::BucketedCurvatureRepricingV14 {
-                        factor_id: vol_factor_id.clone(),
-                        base_value: base,
-                        up_value,
-                        down_value,
-                    });
-                    base
                 }
             };
             Ok((value, vega_channels, curvature_repricing))
@@ -1409,52 +1375,13 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
             })
     }
 
-    fn filtered_primitive_nodes(
+    fn filtered_nodes<T: UpfrontNodeScalar<Q>>(
         &self,
         indices: &[usize],
         scenario_index: usize,
         netting_set_id: Option<&str>,
         remaining: &[Vec<Vec<i64>>],
-    ) -> BTreeMap<UpfrontNodeKeyV16, PrimitiveNodeV14> {
-        self.filtered_dual_nodes(indices, scenario_index, netting_set_id, remaining)
-            .into_iter()
-            .map(|(key, node)| {
-                (
-                    key,
-                    PrimitiveNodeV14 {
-                        mark: node.mark.val,
-                        paid_cash: node.paid_cash.val,
-                        delta: node.delta.into_iter().map(|x| x.val).collect(),
-                        vega: node
-                            .vega
-                            .into_iter()
-                            .map(|x| (x.factor_id, x.volatility.val, x.cash_vega_per_unit_vol.val))
-                            .collect(),
-                        curvature: node
-                            .curvature
-                            .into_iter()
-                            .map(|x| {
-                                (
-                                    x.factor_id,
-                                    x.base_value.val,
-                                    x.up_value.val,
-                                    x.down_value.val,
-                                )
-                            })
-                            .collect(),
-                    },
-                )
-            })
-            .collect()
-    }
-
-    fn filtered_dual_nodes(
-        &self,
-        indices: &[usize],
-        scenario_index: usize,
-        netting_set_id: Option<&str>,
-        remaining: &[Vec<Vec<i64>>],
-    ) -> BTreeMap<UpfrontNodeKeyV16, DualPrimitiveNodeV14<Q>> {
+    ) -> BTreeMap<UpfrontNodeKeyV16, GenericPrimitiveNodeV14<T>> {
         let hedge_offset = self.request.compression.len() + self.request.novations.len();
         let mut nodes = BTreeMap::new();
         for (i, h) in self.request.hedges.iter().enumerate() {
@@ -1463,7 +1390,7 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
             {
                 continue;
             }
-            let q = Dual2::from_value(
+            let q = T::from_f64(
                 self.request.hedges[i].quantity_choices[indices[hedge_offset + i]] as f64,
             );
             let Some(tape) = self.tape(&h.id) else {
@@ -1481,53 +1408,57 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
                         node.path,
                         node.time_index,
                     ))
-                    .or_insert_with(|| DualPrimitiveNodeV14 {
-                        mark: Dual2::from_value(0.0),
-                        paid_cash: Dual2::from_value(0.0),
-                        delta: vec![Dual2::from_value(0.0); node.delta_channels.len()],
+                    .or_insert_with(|| GenericPrimitiveNodeV14 {
+                        mark: T::zero(),
+                        paid_cash: T::zero(),
+                        delta: vec![T::zero(); node.delta_channels.len()],
                         vega: Vec::new(),
                         curvature: Vec::new(),
                     });
-                entry.mark += node.mark * q;
-                entry.paid_cash += node.paid_cash * q;
+                entry.mark += T::from_dual(node.mark) * q;
+                entry.paid_cash += T::from_dual(node.paid_cash) * q;
                 if entry.delta.len() < node.delta_channels.len() {
-                    entry
-                        .delta
-                        .resize(node.delta_channels.len(), Dual2::from_value(0.0));
+                    entry.delta.resize(node.delta_channels.len(), T::zero());
                 }
                 for (j, x) in node.delta_channels.iter().enumerate() {
-                    entry.delta[j] += *x * q;
+                    entry.delta[j] += T::from_dual(*x) * q;
                 }
                 for x in &node.vega_channels {
+                    let cash_vega = T::from_dual(x.cash_vega_per_unit_vol) * q;
                     if let Some(existing) =
                         entry.vega.iter_mut().find(|v| v.factor_id == x.factor_id)
                     {
                         // Volatility is the common market input; only the cash
                         // vega exposure is quantity-scaled.
-                        existing.cash_vega_per_unit_vol += x.cash_vega_per_unit_vol * q;
+                        existing.cash_vega_per_unit_vol += cash_vega;
                     } else {
                         entry.vega.push(ql_xva::BucketedVegaInputV14 {
                             factor_id: x.factor_id.clone(),
-                            volatility: x.volatility,
-                            cash_vega_per_unit_vol: x.cash_vega_per_unit_vol * q,
+                            volatility: T::from_dual(x.volatility),
+                            cash_vega_per_unit_vol: cash_vega,
                         });
                     }
                 }
                 for x in &node.curvature_repricing {
+                    let (base, up, down) = (
+                        T::from_dual(x.base_value) * q,
+                        T::from_dual(x.up_value) * q,
+                        T::from_dual(x.down_value) * q,
+                    );
                     if let Some(existing) = entry
                         .curvature
                         .iter_mut()
                         .find(|v| v.factor_id == x.factor_id)
                     {
-                        existing.base_value += x.base_value * q;
-                        existing.up_value += x.up_value * q;
-                        existing.down_value += x.down_value * q;
+                        existing.base_value += base;
+                        existing.up_value += up;
+                        existing.down_value += down;
                     } else {
                         entry.curvature.push(ql_xva::BucketedCurvatureRepricingV14 {
                             factor_id: x.factor_id.clone(),
-                            base_value: x.base_value * q,
-                            up_value: x.up_value * q,
-                            down_value: x.down_value * q,
+                            base_value: base,
+                            up_value: up,
+                            down_value: down,
                         });
                     }
                 }
@@ -1549,165 +1480,107 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
                         0,
                         0,
                     ))
-                    .or_insert_with(|| DualPrimitiveNodeV14 {
-                        mark: Dual2::from_value(0.0),
-                        paid_cash: Dual2::from_value(0.0),
-                        delta: vec![Dual2::from_value(0.0)],
+                    .or_insert_with(|| GenericPrimitiveNodeV14 {
+                        mark: T::zero(),
+                        paid_cash: T::zero(),
+                        delta: vec![T::zero()],
                         vega: Vec::new(),
                         curvature: Vec::new(),
                     });
                 if node.delta.is_empty() {
-                    node.delta.push(Dual2::from_value(0.0));
+                    node.delta.push(T::zero());
                 }
-                node.delta[0] += Dual2::from_value(lots as f64 * set.face_per_lot[trade_index]);
+                node.delta[0] += T::from_f64(lots as f64 * set.face_per_lot[trade_index]);
             }
         }
         nodes
     }
 
-    fn evaluate_filtered_primitive_nodes(
+    fn evaluate_node_margin<T: UpfrontNodeScalar<Q>>(
         &self,
-        indices: &[usize],
-        scenario_index: usize,
-        netting_set_id: Option<&str>,
-        remaining: &[Vec<Vec<i64>>],
-    ) -> Result<(f64, Vec<(usize, f64)>), AscotXvaError> {
-        let nodes =
-            self.filtered_primitive_nodes(indices, scenario_index, netting_set_id, remaining);
+        node: &GenericPrimitiveNodeV14<T>,
+        spot_slot: Option<usize>,
+    ) -> Result<(T, bool), AscotXvaError> {
         let factors = self.request.bucketed_margin.factors();
-        let mut total = 0.0;
-        let mut margins = Vec::with_capacity(nodes.len());
-        for ((_, _, _, time_index), node) in nodes {
-            let vega = factors
-                .iter()
-                .map(|f| {
-                    let (volatility, cash) = node
-                        .vega
-                        .iter()
-                        .find(|(id, _, _)| id == &f.id)
-                        .map(|(_, v, c)| (*v, *c))
-                        .unwrap_or((0.0, 0.0));
-                    ql_xva::BucketedVegaInputV14 {
-                        factor_id: f.id.clone(),
-                        volatility,
-                        cash_vega_per_unit_vol: cash,
-                    }
-                })
-                .collect::<Vec<_>>();
-            let repricing = (self.request.bucketed_margin.spec().curvature_convention
-                == ql_xva::BucketedCurvatureConventionV14::SymmetricRepricingProxy)
-                .then(|| {
-                    factors
-                        .iter()
-                        .map(|f| {
-                            let (base, up, down) = node
-                                .curvature
-                                .iter()
-                                .find(|(id, _, _, _)| id == &f.id)
-                                .map(|(_, b, u, d)| (*b, *u, *d))
-                                .unwrap_or((0.0, 0.0, 0.0));
-                            ql_xva::BucketedCurvatureRepricingV14 {
-                                factor_id: f.id.clone(),
-                                base_value: base,
-                                up_value: up,
-                                down_value: down,
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                });
-            let delta_margin = node.delta.iter().map(|x| x.abs()).sum::<f64>();
-            let margin = self
-                .request
-                .bucketed_margin
-                .evaluate(
-                    delta_margin,
-                    &vega,
-                    repricing.as_deref(),
-                    ql_xva::MarginDerivativeScope::FixedPrimitiveInputs,
-                )
-                .map_err(|_| AscotXvaError::Numerical("bucketed margin evaluation failed"))?;
-            total += node.mark + node.paid_cash + margin.total;
-            margins.push((time_index, margin.total));
+        let mut delta_margin = T::zero();
+        let mut abs_kink = false;
+        for x in &node.delta {
+            if let Some(slot) = spot_slot
+                && x.has_abs_kink(slot)
+            {
+                abs_kink = true;
+            }
+            delta_margin += x.abs();
         }
-        Ok((total, margins))
+        let vega = factors
+            .iter()
+            .map(|f| {
+                let (volatility, cash) = node
+                    .vega
+                    .iter()
+                    .find(|x| x.factor_id == f.id)
+                    .map(|x| (x.volatility, x.cash_vega_per_unit_vol))
+                    .unwrap_or((T::zero(), T::zero()));
+                ql_xva::BucketedVegaInputV14 {
+                    factor_id: f.id.clone(),
+                    volatility,
+                    cash_vega_per_unit_vol: cash,
+                }
+            })
+            .collect::<Vec<_>>();
+        let repricing = (self.request.bucketed_margin.spec().curvature_convention
+            == ql_xva::BucketedCurvatureConventionV14::SymmetricRepricingProxy)
+            .then(|| {
+                factors
+                    .iter()
+                    .map(|f| {
+                        let (base, up, down) = node
+                            .curvature
+                            .iter()
+                            .find(|x| x.factor_id == f.id)
+                            .map(|x| (x.base_value, x.up_value, x.down_value))
+                            .unwrap_or((T::zero(), T::zero(), T::zero()));
+                        ql_xva::BucketedCurvatureRepricingV14 {
+                            factor_id: f.id.clone(),
+                            base_value: base,
+                            up_value: up,
+                            down_value: down,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            });
+        let margin = self
+            .request
+            .bucketed_margin
+            .evaluate::<T>(
+                delta_margin,
+                &vega,
+                repricing.as_deref(),
+                ql_xva::MarginDerivativeScope::FixedPrimitiveInputs,
+            )
+            .map_err(|_| AscotXvaError::Numerical("bucketed margin evaluation failed"))?;
+        Ok((margin.total, abs_kink || margin.non_differentiable))
     }
 
-    fn evaluate_filtered_dual_nodes(
+    fn evaluate_filtered_nodes<T: UpfrontNodeScalar<Q>>(
         &self,
         indices: &[usize],
         scenario_index: usize,
         netting_set_id: Option<&str>,
         remaining: &[Vec<Vec<i64>>],
-        spot_slot: usize,
-    ) -> Result<(Dual2<Q>, bool), AscotXvaError> {
-        let nodes = self.filtered_dual_nodes(indices, scenario_index, netting_set_id, remaining);
-        let factors = self.request.bucketed_margin.factors();
-        let mut total = Dual2::from_value(0.0);
+        spot_slot: Option<usize>,
+    ) -> Result<FilteredNodesEval<T>, AscotXvaError> {
+        let nodes = self.filtered_nodes::<T>(indices, scenario_index, netting_set_id, remaining);
+        let mut total = T::zero();
+        let mut margins = Vec::with_capacity(nodes.len());
         let mut kink = false;
-        for (_, node) in nodes {
-            let mut delta_margin = Dual2::from_value(0.0);
-            let mut abs_kink = false;
-            for x in &node.delta {
-                if x.val == 0.0 && (x.d1[spot_slot] != 0.0 || x.d2[spot_slot][spot_slot] != 0.0) {
-                    abs_kink = true;
-                }
-                delta_margin += x.abs();
-            }
-            let vega = factors
-                .iter()
-                .map(|f| {
-                    let (volatility, cash) = node
-                        .vega
-                        .iter()
-                        .find(|x| x.factor_id == f.id)
-                        .map(|x| (x.volatility, x.cash_vega_per_unit_vol))
-                        .unwrap_or((Dual2::from_value(0.0), Dual2::from_value(0.0)));
-                    ql_xva::BucketedVegaInputV14 {
-                        factor_id: f.id.clone(),
-                        volatility,
-                        cash_vega_per_unit_vol: cash,
-                    }
-                })
-                .collect::<Vec<_>>();
-            let repricing = (self.request.bucketed_margin.spec().curvature_convention
-                == ql_xva::BucketedCurvatureConventionV14::SymmetricRepricingProxy)
-                .then(|| {
-                    factors
-                        .iter()
-                        .map(|f| {
-                            let (base, up, down) = node
-                                .curvature
-                                .iter()
-                                .find(|x| x.factor_id == f.id)
-                                .map(|x| (x.base_value, x.up_value, x.down_value))
-                                .unwrap_or((
-                                    Dual2::from_value(0.0),
-                                    Dual2::from_value(0.0),
-                                    Dual2::from_value(0.0),
-                                ));
-                            ql_xva::BucketedCurvatureRepricingV14 {
-                                factor_id: f.id.clone(),
-                                base_value: base,
-                                up_value: up,
-                                down_value: down,
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                });
-            let margin = self
-                .request
-                .bucketed_margin
-                .evaluate::<Dual2<Q>>(
-                    delta_margin,
-                    &vega,
-                    repricing.as_deref(),
-                    ql_xva::MarginDerivativeScope::FixedPrimitiveInputs,
-                )
-                .map_err(|_| AscotXvaError::Numerical("bucketed margin evaluation failed"))?;
-            total += node.mark + node.paid_cash + margin.total;
-            kink |= abs_kink || margin.non_differentiable;
+        for ((_, _, _, time_index), node) in nodes {
+            let (margin_total, node_kink) = self.evaluate_node_margin(&node, spot_slot)?;
+            total += node.mark + node.paid_cash + margin_total;
+            margins.push((time_index, margin_total));
+            kink |= node_kink;
         }
-        Ok((total, kink))
+        Ok((total, margins, kink))
     }
 
     fn evaluate(&self, indices: &[usize]) -> Result<PolicyEval<Q>, AscotXvaError> {
@@ -1867,15 +1740,6 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
             }
         }
 
-        let mut primitive_nodes = BTreeMap::new();
-        for scenario in 0..self.request.scenario_weights.len() {
-            for ((set, currency, path, time), node) in
-                self.filtered_primitive_nodes(indices, scenario, None, &remaining)
-            {
-                primitive_nodes.insert((scenario, set, currency, path, time), node);
-            }
-        }
-
         let mut scenario_costs = self
             .request
             .scenario_weights
@@ -1885,74 +1749,25 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
         let mut scenario_margin_by_time = Vec::new();
         let mut weighted_primitive = 0.0;
         let mut margin_cost = 0.0;
-        for ((scenario, _netting_set, _currency, _path, time_index), node) in primitive_nodes {
-            let (scenario_id, scenario_weight) = self
-                .request
-                .scenario_weights
-                .get(scenario)
-                .ok_or(AscotXvaError::InvalidInput(
-                    "unit tape scenario out of range",
-                ))?;
-            let factors = self.request.bucketed_margin.factors();
-            let vega = factors
-                .iter()
-                .map(|f| {
-                    let (volatility, cash) = node
-                        .vega
-                        .iter()
-                        .find(|(id, _, _)| id == &f.id)
-                        .map(|(_, v, c)| (*v, *c))
-                        .unwrap_or((0.0, 0.0));
-                    ql_xva::BucketedVegaInputV14 {
-                        factor_id: f.id.clone(),
-                        volatility,
-                        cash_vega_per_unit_vol: cash,
-                    }
-                })
-                .collect::<Vec<_>>();
-            let repricing = (self.request.bucketed_margin.spec().curvature_convention
-                == ql_xva::BucketedCurvatureConventionV14::SymmetricRepricingProxy)
-                .then(|| {
-                    factors
-                        .iter()
-                        .map(|f| {
-                            let (base, up, down) = node
-                                .curvature
-                                .iter()
-                                .find(|(id, _, _, _)| id == &f.id)
-                                .map(|(_, b, u, d)| (*b, *u, *d))
-                                .unwrap_or((0.0, 0.0, 0.0));
-                            ql_xva::BucketedCurvatureRepricingV14 {
-                                factor_id: f.id.clone(),
-                                base_value: base,
-                                up_value: up,
-                                down_value: down,
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                });
-            let delta_margin = node.delta.iter().map(|x| x.abs()).sum::<f64>();
-            let margin = self
-                .request
-                .bucketed_margin
-                .evaluate(
-                    delta_margin,
-                    &vega,
-                    repricing.as_deref(),
-                    ql_xva::MarginDerivativeScope::FixedPrimitiveInputs,
-                )
-                .map_err(|_| AscotXvaError::Numerical("bucketed margin evaluation failed"))?;
-            let primitive = node.mark + node.paid_cash;
+        for (scenario, (scenario_id, scenario_weight)) in
+            self.request.scenario_weights.iter().enumerate()
+        {
             let scenario_index = self
                 .request
                 .scenario_weights
                 .iter()
                 .position(|(id, _)| id == scenario_id)
                 .unwrap();
-            scenario_costs[scenario_index].1 += primitive + margin.total;
-            scenario_margin_by_time.push((scenario_id.clone(), time_index, margin.total));
-            weighted_primitive += scenario_weight / total_weight * primitive;
-            margin_cost += scenario_weight / total_weight * margin.total;
+            for ((_, _, _, time_index), node) in
+                self.filtered_nodes::<f64>(indices, scenario, None, &remaining)
+            {
+                let (margin_total, _) = self.evaluate_node_margin(&node, None)?;
+                let primitive = node.mark + node.paid_cash;
+                scenario_costs[scenario_index].1 += primitive + margin_total;
+                scenario_margin_by_time.push((scenario_id.clone(), time_index, margin_total));
+                weighted_primitive += scenario_weight / total_weight * primitive;
+                margin_cost += scenario_weight / total_weight * margin_total;
+            }
         }
         let staged_objective = self
             .node_prob
@@ -1997,11 +1812,12 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
             let value = match &limit.metric {
                 ConvertibleStressLimitMetric::TotalXvaCost => {
                     if let Some(set_id) = limit.netting_set_id.as_deref() {
-                        self.evaluate_filtered_primitive_nodes(
+                        self.evaluate_filtered_nodes::<f64>(
                             indices,
                             scenario_index,
                             Some(set_id),
                             &remaining,
+                            None,
                         )?
                         .0
                     } else {
@@ -2010,11 +1826,12 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
                 }
                 ConvertibleStressLimitMetric::PostedIm { time } => {
                     if let Some(set_id) = limit.netting_set_id.as_deref() {
-                        self.evaluate_filtered_primitive_nodes(
+                        self.evaluate_filtered_nodes::<f64>(
                             indices,
                             scenario_index,
                             Some(set_id),
                             &remaining,
+                            None,
                         )?
                         .1
                         .into_iter()
@@ -2074,12 +1891,12 @@ impl<const Q: usize> PreparedConvertibleCurveQuoteUpfrontGridV14<'_, Q> {
                             .then_some(index)
                         })
                         .ok_or(AscotXvaError::InvalidInput("unknown gamma-limit equity"))?;
-                    let (total_xva_jet, kink) = self.evaluate_filtered_dual_nodes(
+                    let (total_xva_jet, _, kink) = self.evaluate_filtered_nodes::<Dual2<Q>>(
                         indices,
                         scenario_index,
                         limit.netting_set_id.as_deref(),
                         &remaining,
-                        spot_slot,
+                        Some(spot_slot),
                     )?;
                     let value = total_xva_jet.d2[spot_slot][spot_slot];
                     if kink

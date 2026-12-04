@@ -153,10 +153,7 @@ pub fn compute_green_saccr_lifetime_kva_mva<T: Real>(
         .min_val(T::from_f64(1.0 - 1e-10));
     let lgd = s.counterparty_lgd.max_val(T::from_f64(1e-8));
     let lambda = -(T::one() - pd.min_val(T::from_f64(0.999))).ln();
-    let mut zpd = T::from_f64(inv_norm_cdf(pd.val()));
-    for _ in 0..3 {
-        zpd -= (zpd.norm_cdf() - pd) / zpd.norm_pdf().max_val(T::from_f64(1e-12));
-    }
+    let zpd = inv_norm_cdf(pd);
     let w_rho = (T::one() - (-pd * 50.0).exp()) / T::from_f64(1.0 - (-50.0f64).exp());
     let rho = T::from_f64(0.12) * w_rho + T::from_f64(0.24) * (T::one() - w_rho);
     let b_root = T::from_f64(0.11852) - pd.ln() * 0.05478;
@@ -181,8 +178,7 @@ pub fn compute_green_saccr_lifetime_kva_mva<T: Real>(
         let sig =
             s.mtm_volatility * T::from_f64((t * tau * inv_mat).max(0.0).sqrt()) + T::from_f64(1e-6);
         let mu = s.initial_mtm * T::from_f64(tau * inv_mat);
-        let z = (mu - s.collateral_threshold) / sig;
-        let rc = (mu - s.collateral_threshold) * z.norm_cdf() + sig * z.norm_pdf();
+        let rc = crate::bachelier_pos_mean(mu - s.collateral_threshold, sig);
         let mult = (T::from_f64(0.05)
             + T::from_f64(0.95)
                 * ((mu - s.collateral_threshold).min_val(T::zero())

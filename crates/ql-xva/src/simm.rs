@@ -261,8 +261,8 @@ pub fn compute_dynamic_simm_mva_and_spike<T: Real>(
         let epe_base = sigma_mpor * phi0;
         let cf_k = spec.scheduled_cashflows[k];
         // Unpaid cashflow spike over MPoR window adds Bachelier E[(CF_k + sigma_mpor * Z)^+] - E[(sigma_mpor * Z)^+]
-        let z_spike = cf_k / sigma_mpor.max_val(T::from_f64(1e-12));
-        let epe_with_spike = cf_k * z_spike.norm_cdf() + sigma_mpor * z_spike.norm_pdf();
+        let epe_with_spike =
+            crate::bachelier_pos_mean(cf_k, sigma_mpor.max_val(T::from_f64(1e-12)));
         let spike_inc =
             (epe_with_spike - epe_base).max_val(T::zero()) * (mpor / dt.max(mpor)).min(1.0);
 

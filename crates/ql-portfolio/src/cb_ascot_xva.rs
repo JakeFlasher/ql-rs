@@ -408,14 +408,16 @@ fn validate_options(
                     "contractual accrual/funding schedule must have n+1 finite entries",
                 ));
             }
-            for (i, accrued) in accrued_cash_by_step.iter().enumerate() {
-                let strike = bond.face_value
-                    + *accrued
-                    + bond.face_value
-                        * *recall_spread_bps
-                        * 1e-4
-                        * (bond.maturity * (n - i) as f64 / n as f64);
-                if !strike.is_finite() || strike < 0.0 {
+            for i in 0..=n {
+                let strike = contractual_strike(
+                    &options.strike_convention,
+                    i,
+                    n,
+                    bond.maturity,
+                    bond.face_value,
+                )
+                .unwrap();
+                if !nonnegative(strike) {
                     return Err(InvalidInput(
                         "contractual recall strike is negative or non-finite",
                     ));
@@ -428,7 +430,7 @@ fn validate_options(
                     "dirty strike schedule must have n+1 entries and no legacy recall fee",
                 ));
             }
-            if schedule.iter().any(|x| !x.is_finite() || *x < 0.0) {
+            if schedule.iter().any(|x| !nonnegative(*x)) {
                 return Err(InvalidInput("dirty strike schedule has an invalid entry"));
             }
         }
@@ -482,6 +484,53 @@ fn validate_options(
     Ok(())
 }
 
+impl AscotStrikeConvention {
+    fn contractual_strike_at(&self, index: usize, remaining_time: f64, face: f64) -> Option<f64> {
+        match self {
+            Self::ModeledFloorPlusFee => None,
+            Self::ParAccruedFunding {
+                accrued_cash_by_step,
+                recall_spread_bps,
+            } => Some(
+                face + accrued_cash_by_step[index]
+                    + face * *recall_spread_bps * 1e-4 * remaining_time,
+            ),
+            Self::DirtyStrikeSchedule(schedule) => Some(schedule[index]),
+        }
+    }
+
+    fn validate_horizon_schedule(
+        &self,
+        expected_len: usize,
+        recall_penalty_bps: f64,
+        dirty_err: &'static str,
+        accrual_err: &'static str,
+    ) -> Result<(), AscotXvaError> {
+        match self {
+            Self::ModeledFloorPlusFee => Ok(()),
+            Self::DirtyStrikeSchedule(v)
+                if recall_penalty_bps == 0.0
+                    && v.len() == expected_len
+                    && v.iter().copied().all(nonnegative) =>
+            {
+                Ok(())
+            }
+            Self::DirtyStrikeSchedule(_) => Err(AscotXvaError::InvalidInput(dirty_err)),
+            Self::ParAccruedFunding {
+                accrued_cash_by_step,
+                recall_spread_bps,
+            } if recall_penalty_bps == 0.0
+                && accrued_cash_by_step.len() == expected_len
+                && accrued_cash_by_step.iter().copied().all(f64::is_finite)
+                && recall_spread_bps.is_finite() =>
+            {
+                Ok(())
+            }
+            Self::ParAccruedFunding { .. } => Err(AscotXvaError::InvalidInput(accrual_err)),
+        }
+    }
+}
+
 fn contractual_strike(
     convention: &AscotStrikeConvention,
     step: usize,
@@ -489,17 +538,7 @@ fn contractual_strike(
     maturity: f64,
     face: f64,
 ) -> Option<f64> {
-    match convention {
-        AscotStrikeConvention::ModeledFloorPlusFee => None,
-        AscotStrikeConvention::ParAccruedFunding {
-            accrued_cash_by_step,
-            recall_spread_bps,
-        } => Some(
-            face + accrued_cash_by_step[step]
-                + face * *recall_spread_bps * 1e-4 * (maturity * (n - step) as f64 / n as f64),
-        ),
-        AscotStrikeConvention::DirtyStrikeSchedule(schedule) => Some(schedule[step]),
-    }
+    convention.contractual_strike_at(step, maturity * (n - step) as f64 / n as f64, face)
 }
 
 fn integrated_hazard(market: &AscotMarketSnapshot<'_>, left: f64, right: f64, dt: f64) -> f64 {
@@ -1226,20 +1265,10 @@ fn surface_strike(
     time: f64,
     floor: f64,
 ) -> f64 {
-    match &config.strike_convention {
-        AscotStrikeConvention::ModeledFloorPlusFee => {
-            floor + spec.face_value * config.xva.recall_penalty_bps * 1e-4
-        }
-        AscotStrikeConvention::DirtyStrikeSchedule(values) => values[index],
-        AscotStrikeConvention::ParAccruedFunding {
-            accrued_cash_by_step,
-            recall_spread_bps,
-        } => {
-            spec.face_value
-                + accrued_cash_by_step[index]
-                + spec.face_value * recall_spread_bps * 1e-4 * (spec.maturity - time)
-        }
-    }
+    config
+        .strike_convention
+        .contractual_strike_at(index, spec.maturity - time, spec.face_value)
+        .unwrap_or(floor + spec.face_value * config.xva.recall_penalty_bps * 1e-4)
 }
 
 fn validate_surface_ascot(
@@ -1373,33 +1402,12 @@ fn validate_surface_ascot(
             return Err(InvalidInput("invalid or unobserved hybrid exercise window"));
         }
     }
-    match &config.strike_convention {
-        AscotStrikeConvention::ModeledFloorPlusFee => {}
-        AscotStrikeConvention::DirtyStrikeSchedule(v) => {
-            if xva.recall_penalty_bps != 0.0
-                || v.len() != slices.len()
-                || !v.iter().copied().all(nonnegative)
-            {
-                return Err(InvalidInput(
-                    "invalid horizon-indexed dirty strike schedule",
-                ));
-            }
-        }
-        AscotStrikeConvention::ParAccruedFunding {
-            accrued_cash_by_step,
-            recall_spread_bps,
-        } => {
-            if xva.recall_penalty_bps != 0.0
-                || accrued_cash_by_step.len() != slices.len()
-                || !accrued_cash_by_step.iter().copied().all(f64::is_finite)
-                || !recall_spread_bps.is_finite()
-            {
-                return Err(InvalidInput(
-                    "invalid horizon-indexed accrual/funding schedule",
-                ));
-            }
-        }
-    }
+    config.strike_convention.validate_horizon_schedule(
+        slices.len(),
+        xva.recall_penalty_bps,
+        "invalid horizon-indexed dirty strike schedule",
+        "invalid horizon-indexed accrual/funding schedule",
+    )?;
     let mut indices = Vec::with_capacity(slices.len());
     for (i, slice) in slices.iter().enumerate() {
         let t = slice.value.horizon_time();
@@ -1410,14 +1418,7 @@ fn validate_surface_ascot(
             .times()
             .binary_search_by(|x| x.total_cmp(&t))
             .map_err(|_| InvalidInput("surface horizon is not on the prepared path grid"))?;
-        let rolled = ccb::resolve_contract(
-            contract.spec.clone(),
-            &contract.calendar,
-            contract
-                .valuation_date
-                .add_days((t * 365.0 + 1e-10).floor() as i32),
-            None,
-        )?;
+        let rolled = resolve_rolled_contract(contract, t)?;
         let key = rolled.event_state_key(&rolled.calendar);
         if slice.event_side != HybridCbEventSide::PostEvent
             || slice.value.event_state_key() != &key
@@ -2137,13 +2138,14 @@ impl ConvertibleNettingSetXvaReport {
                 .iter()
                 .any(|t| !t.is_finite() || *t < 0.0)
             || self.horizon_times.windows(2).any(|w| w[0] >= w[1])
-            || [
-                &self.expected_exposure,
-                &self.expected_negative_exposure,
-                &self.pfe_95,
-            ]
-            .iter()
-            .any(|xs| xs.len() != n || xs.iter().any(|x| !nonnegative(*x)))
+            || !valid_nonnegative_profiles(
+                &[
+                    &self.expected_exposure,
+                    &self.expected_negative_exposure,
+                    &self.pfe_95,
+                ],
+                n,
+            )
             || [
                 &self.netting_set_id,
                 &self.counterparty_id,
@@ -2200,22 +2202,16 @@ impl ConvertibleNettingSetXvaReport {
                 return Err(AscotXvaError::Numerical("invalid trade XVA contribution"));
             }
         }
-        if !self.trade_cva_contributions.is_empty() {
-            let net: f64 = self
-                .trade_cva_contributions
-                .iter()
-                .map(|t| t.signed_face_notional)
-                .sum();
-            let gross: f64 = self
-                .trade_cva_contributions
-                .iter()
-                .map(|t| t.signed_face_notional.abs())
-                .sum();
-            if !netting_near(net, self.net_face_notional)
-                || !netting_near(gross, self.gross_face_notional)
-            {
-                return Err(netting_input("contribution/book notional mismatch"));
-            }
+        if !self.trade_cva_contributions.is_empty()
+            && !notionals_match(
+                self.trade_cva_contributions
+                    .iter()
+                    .map(|t| t.signed_face_notional),
+                self.net_face_notional,
+                self.gross_face_notional,
+            )
+        {
+            return Err(netting_input("contribution/book notional mismatch"));
         }
         Ok(())
     }
@@ -2272,15 +2268,12 @@ impl ConvertibleNettingSetXvaRiskReport {
                     return Err(netting_input("invalid risk allocation"));
                 }
                 if let Some(euler) = a.euler
-                    && !euler
-                        .components()
-                        .into_iter()
-                        .zip(
-                            a.marginal_per_face
-                                .scaled(a.signed_face_notional)
-                                .components(),
-                        )
-                        .all(|(a, b)| netting_identity(a, &[b]))
+                    && !valid_euler_scaling(
+                        euler.components(),
+                        a.marginal_per_face
+                            .scaled(a.signed_face_notional)
+                            .components(),
+                    )
                 {
                     return Err(netting_input(
                         "Euler differs from signed face times marginal",
@@ -2325,19 +2318,11 @@ impl ConvertibleNettingSetXvaRiskReport {
                 }
             }
         }
-        let net: f64 = self
-            .trade_bindings
-            .iter()
-            .map(|t| t.signed_face_notional)
-            .sum();
-        let gross: f64 = self
-            .trade_bindings
-            .iter()
-            .map(|t| t.signed_face_notional.abs())
-            .sum();
-        if !netting_near(net, self.base.net_face_notional)
-            || !netting_near(gross, self.base.gross_face_notional)
-        {
+        if !notionals_match(
+            self.trade_bindings.iter().map(|t| t.signed_face_notional),
+            self.base.net_face_notional,
+            self.base.gross_face_notional,
+        ) {
             return Err(netting_input("risk binding/book notionals differ"));
         }
         for (i, s) in self.sensitivities.iter().enumerate() {
@@ -2445,6 +2430,92 @@ fn netting_near(a: f64, b: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.0)
 }
 
+fn valid_nonnegative_profiles(profiles: &[&[f64]], n: usize) -> bool {
+    profiles
+        .iter()
+        .all(|xs| xs.len() == n && xs.iter().all(|x| nonnegative(*x)))
+}
+
+fn valid_profile_changes(pairs: &[(&[f64], &[f64])]) -> bool {
+    pairs.iter().all(|(d, b)| {
+        d.len() == b.len()
+            && d.iter()
+                .zip(*b)
+                .all(|(d, b)| d.is_finite() && (*d + *b).is_finite() && *d + *b >= -1e-10)
+    })
+}
+
+fn valid_euler_scaling<const N: usize>(euler: [f64; N], scaled_marginal: [f64; N]) -> bool {
+    euler
+        .into_iter()
+        .zip(scaled_marginal)
+        .all(|(x, y)| netting_identity(x, &[y]))
+}
+
+fn notionals_match(
+    faces: impl Iterator<Item = f64>,
+    expected_net: f64,
+    expected_gross: f64,
+) -> bool {
+    let (net, gross) = faces.fold((0.0, 0.0), |(n, g), x| (n + x, g + x.abs()));
+    netting_near(net, expected_net) && netting_near(gross, expected_gross)
+}
+
+fn resolve_rolled_contract(
+    contract: &ccb::ResolvedConvertibleBond,
+    time: f64,
+) -> Result<ccb::ResolvedConvertibleBond, AscotXvaError> {
+    Ok(ccb::resolve_contract(
+        contract.spec.clone(),
+        &contract.calendar,
+        contract
+            .valuation_date
+            .add_days((time * 365.0 + 1e-10).floor() as i32),
+        None,
+    )?)
+}
+
+fn resolve_trade_mark_contexts(
+    trade: &ConvertibleNettingSetTradeSpec<'_>,
+    marks: &[f64],
+    require_slice: Option<&'static str>,
+    check_floor: bool,
+    state_err: &'static str,
+    strike_config: Option<&ConvertibleNettingSetXvaConfig<'_>>,
+) -> Result<Vec<Option<ccb::ResolvedConvertibleBond>>, AscotXvaError> {
+    let maturity = *trade.prepared.times().last().unwrap();
+    marks
+        .iter()
+        .map(|&time| {
+            if time >= maturity {
+                return Ok(None);
+            }
+            let rolled = resolve_rolled_contract(trade.prepared.contract(), time)?;
+            let key = rolled.event_state_key(&rolled.calendar);
+            let slice = trade
+                .surface
+                .slices()
+                .iter()
+                .find(|s| s.value.horizon_time() == time);
+            if let Some(missing_err) = require_slice
+                && slice.is_none()
+            {
+                return Err(netting_input(missing_err));
+            }
+            if let Some(slice) = slice
+                && (slice.value.event_state_key() != &key
+                    || (check_floor && slice.floor.event_state_key() != &key))
+            {
+                return Err(netting_input(state_err));
+            }
+            if let Some(cfg) = strike_config {
+                netting_strike(trade, cfg, time, 0.0)?;
+            }
+            Ok(Some(rolled))
+        })
+        .collect()
+}
+
 fn netting_input(message: &'static str) -> AscotXvaError {
     AscotXvaError::InvalidInput(message)
 }
@@ -2464,23 +2535,20 @@ fn netting_strike(
     };
     let face = trade.prepared.contract().spec.spec.face_per_unit;
     let maturity = *trade.prepared.times().last().unwrap();
-    let index = || {
-        config
-            .horizon_times
-            .binary_search_by(|t| t.total_cmp(&time))
-            .map_err(|_| {
-                netting_input("contractual ASCOT schedule must include every exercise/cash horizon")
-            })
-    };
     let strike = match strike_convention {
         AscotStrikeConvention::ModeledFloorPlusFee => floor + face * recall_penalty_bps * 1e-4,
-        AscotStrikeConvention::DirtyStrikeSchedule(s) => s[index()?],
-        AscotStrikeConvention::ParAccruedFunding {
-            accrued_cash_by_step,
-            recall_spread_bps,
-        } => {
-            face + accrued_cash_by_step[index()?]
-                + face * recall_spread_bps * 1e-4 * (maturity - time).max(0.0)
+        _ => {
+            let index = config
+                .horizon_times
+                .binary_search_by(|t| t.total_cmp(&time))
+                .map_err(|_| {
+                    netting_input(
+                        "contractual ASCOT schedule must include every exercise/cash horizon",
+                    )
+                })?;
+            strike_convention
+                .contractual_strike_at(index, (maturity - time).max(0.0), face)
+                .unwrap()
         }
     };
     if !nonnegative(strike) {
@@ -2721,29 +2789,12 @@ pub fn prepare_convertible_netting_set_xva<'a>(
                     "ASCOT requires nonnegative fee and a complete exercise horizon",
                 ));
             }
-            match strike_convention {
-                AscotStrikeConvention::ModeledFloorPlusFee => {}
-                AscotStrikeConvention::DirtyStrikeSchedule(s) => {
-                    if *recall_penalty_bps != 0.0
-                        || s.len() != n
-                        || !s.iter().copied().all(nonnegative)
-                    {
-                        return Err(netting_input("invalid netting dirty strike schedule"));
-                    }
-                }
-                AscotStrikeConvention::ParAccruedFunding {
-                    accrued_cash_by_step,
-                    recall_spread_bps,
-                } => {
-                    if *recall_penalty_bps != 0.0
-                        || accrued_cash_by_step.len() != n
-                        || !accrued_cash_by_step.iter().copied().all(f64::is_finite)
-                        || !recall_spread_bps.is_finite()
-                    {
-                        return Err(netting_input("invalid netting accrual schedule"));
-                    }
-                }
-            }
+            strike_convention.validate_horizon_schedule(
+                n,
+                *recall_penalty_bps,
+                "invalid netting dirty strike schedule",
+                "invalid netting accrual schedule",
+            )?;
         }
     }
     times.sort_by(f64::total_cmp);
@@ -2827,35 +2878,14 @@ pub fn prepare_convertible_netting_set_xva<'a>(
     let contexts = trades
         .iter()
         .map(|t| {
-            marks
-                .iter()
-                .map(|&time| {
-                    if time >= *t.prepared.times().last().unwrap() {
-                        return Ok(None);
-                    }
-                    let c = t.prepared.contract();
-                    let rolled = ccb::resolve_contract(
-                        c.spec.clone(),
-                        &c.calendar,
-                        c.valuation_date
-                            .add_days((time * 365.0 + 1e-10).floor() as i32),
-                        None,
-                    )?;
-                    let key = rolled.event_state_key(&rolled.calendar);
-                    if let Some(slice) = t
-                        .surface
-                        .slices()
-                        .iter()
-                        .find(|s| s.value.horizon_time() == time)
-                        && (slice.value.event_state_key() != &key
-                            || slice.floor.event_state_key() != &key)
-                    {
-                        return Err(netting_input("surface live legal-state mismatch"));
-                    }
-                    netting_strike(t, config, time, 0.0)?;
-                    Ok(Some(rolled))
-                })
-                .collect::<Result<Vec<_>, AscotXvaError>>()
+            resolve_trade_mark_contexts(
+                t,
+                &marks,
+                None,
+                true,
+                "surface live legal-state mismatch",
+                Some(config),
+            )
         })
         .collect::<Result<Vec<_>, AscotXvaError>>()?;
     // Identical legal claims share inner CRNs as well as outer states, so an
@@ -4198,18 +4228,17 @@ impl ConvertibleNettingSetMarginRiskReport {
                 self.all_in_value,
                 &[self.xva_risk.clean_value, -self.total_cost],
             )
-            || [
-                &self.expected_posted_im,
-                &self.expected_received_im,
-                &self.expected_capital,
-            ]
-            .iter()
-            .any(|x| x.len() != n || x.iter().any(|v| !nonnegative(*v)))
+            || !valid_nonnegative_profiles(
+                &[
+                    &self.expected_posted_im,
+                    &self.expected_received_im,
+                    &self.expected_capital,
+                ],
+                n,
+            )
             || self.sensitivities.len() != self.xva_risk.sensitivities.len()
             || self.allocations.len() != self.xva_risk.allocations.len()
-            || self
-                .standard_error
-                .is_some_and(|s| s.iter().any(|v| !nonnegative(*v)))
+            || !valid_se(self.standard_error)
         {
             return Err(netting_input("invalid dynamic margin/capital report"));
         }
@@ -4221,8 +4250,7 @@ impl ConvertibleNettingSetMarginRiskReport {
                     NettingXvaComponents::from_components([e[0], e[1], e[2], e[3], e[4], e[5]])
                 }) != b.standard_error
                 || a.derivative.is_some_and(|v| !v.valid())
-                || a.standard_error
-                    .is_some_and(|v| v.iter().any(|x| !nonnegative(*x)))
+                || !valid_se(a.standard_error)
                 || (a.derivative.is_none() && a.standard_error.is_some())
             {
                 return Err(netting_input("inconsistent margin sensitivity channel"));
@@ -4242,15 +4270,12 @@ impl ConvertibleNettingSetMarginRiskReport {
                 return Err(netting_input("inconsistent margin allocation channel"));
             }
             if let Some(e) = a.euler
-                && !e
-                    .components()
-                    .into_iter()
-                    .zip(
-                        a.marginal_per_face
-                            .scaled(a.signed_face_notional)
-                            .components(),
-                    )
-                    .all(|(x, y)| netting_identity(x, &[y]))
+                && !valid_euler_scaling(
+                    e.components(),
+                    a.marginal_per_face
+                        .scaled(a.signed_face_notional)
+                        .components(),
+                )
             {
                 return Err(netting_input("invalid margin Euler identity"));
             }
@@ -6220,37 +6245,19 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
                 ));
             }
         }
-        let contexts = self
+        let mark_times: Vec<f64> = self
             .mark_indices
             .iter()
-            .map(|&sim| {
-                let time = self.times[sim];
-                if time >= *p.times().last().unwrap() {
-                    return Ok(None);
-                }
-                let c = p.contract();
-                let rolled = ccb::resolve_contract(
-                    c.spec.clone(),
-                    &c.calendar,
-                    c.valuation_date
-                        .add_days((time * 365.0 + 1e-10).floor() as i32),
-                    None,
-                )?;
-                let slice = candidate
-                    .surface
-                    .slices()
-                    .iter()
-                    .find(|s| s.value.horizon_time() == time)
-                    .ok_or(netting_input(
-                        "candidate lacks a required live pricing/risk date",
-                    ))?;
-                if slice.value.event_state_key() != &rolled.event_state_key(&rolled.calendar) {
-                    return Err(netting_input("candidate legal state mismatch"));
-                }
-                netting_strike(candidate, &self.config, time, 0.0)?;
-                Ok(Some(rolled))
-            })
-            .collect::<Result<Vec<_>, AscotXvaError>>()?;
+            .map(|&sim| self.times[sim])
+            .collect();
+        let contexts = resolve_trade_mark_contexts(
+            candidate,
+            &mark_times,
+            Some("candidate lacks a required live pricing/risk date"),
+            false,
+            "candidate legal state mismatch",
+            Some(&self.config),
+        )?;
         let mut candidate_cfg = config.clone();
         if !patches.is_empty() {
             if self.trades.iter().any(|t| t.trade_id == candidate.trade_id)
@@ -6447,12 +6454,10 @@ impl<'a> PreparedConvertibleNettingSetXva<'a> {
         if !incremental.valid()
             || !augmented.valid()
             || paired.iter().flatten().any(|x| !x.is_finite())
-            || standard_error.is_some_and(|e| e.iter().any(|x| !nonnegative(*x)))
-            || sensitivities.iter().any(|s| {
-                s.derivative.is_some_and(|d| !d.valid())
-                    || s.standard_error
-                        .is_some_and(|e| e.iter().any(|x| !nonnegative(*x)))
-            })
+            || !valid_se(standard_error)
+            || sensitivities
+                .iter()
+                .any(|s| s.derivative.is_some_and(|d| !d.valid()) || !valid_se(s.standard_error))
         {
             return Err(AscotXvaError::Numerical(
                 "incremental margin values overflow",
@@ -6689,14 +6694,7 @@ fn validate_response_coverage(
         {
             return Err(netting_input("response is outside the live mark grid"));
         }
-        let c = trade.prepared.contract();
-        let rolled = ccb::resolve_contract(
-            c.spec.clone(),
-            &c.calendar,
-            c.valuation_date
-                .add_days((time * 365.0 + 1e-10).floor() as i32),
-            None,
-        )?;
+        let rolled = resolve_rolled_contract(trade.prepared.contract(), time)?;
         if response.patch.event_state_key() != &rolled.event_state_key(&rolled.calendar) {
             return Err(netting_input("response legal-state identity mismatch"));
         }
@@ -8049,34 +8047,14 @@ impl<'a> PreparedConvertibleXvaRoutingUniverse<'a> {
                 .trades
                 .iter()
                 .map(|t| {
-                    marks
-                        .iter()
-                        .map(|&time| {
-                            if time >= *t.prepared.times().last().unwrap() {
-                                return Ok(None);
-                            }
-                            let c = t.prepared.contract();
-                            let rolled = ccb::resolve_contract(
-                                c.spec.clone(),
-                                &c.calendar,
-                                c.valuation_date
-                                    .add_days((time * 365.0 + 1e-10).floor() as i32),
-                                None,
-                            )?;
-                            let slice = t
-                                .surface
-                                .slices()
-                                .iter()
-                                .find(|s| s.value.horizon_time() == time)
-                                .ok_or(netting_input("routing union lacks a live pricing slice"))?;
-                            if slice.value.event_state_key()
-                                != &rolled.event_state_key(&rolled.calendar)
-                            {
-                                return Err(netting_input("routing legal-state mismatch"));
-                            }
-                            Ok(Some(rolled))
-                        })
-                        .collect::<Result<Vec<_>, AscotXvaError>>()
+                    resolve_trade_mark_contexts(
+                        t,
+                        &marks,
+                        Some("routing union lacks a live pricing slice"),
+                        false,
+                        "routing legal-state mismatch",
+                        None,
+                    )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let select = |path: &[ccb::HybridCbJointPoint]| {
@@ -8307,6 +8285,21 @@ pub struct ConvertibleBatchPreDealXvaReport {
     pub total_bundles: Option<usize>,
     pub work: ConvertibleMarginWork,
 }
+fn valid_risk_channel_status(
+    derivative: Option<ConvertibleMarginRiskValues>,
+    status: RiskChannelStatus,
+) -> bool {
+    derivative.is_none_or(|d| d.valid())
+        && (derivative.is_none() == (status == RiskChannelStatus::Unavailable))
+}
+
+fn same_routing_base_bindings(
+    sets: &[ConvertibleCombinedPreDealReport],
+    bases: &[std::sync::Arc<ConvertibleNettingSetMarginRiskReport>],
+) -> bool {
+    sets.len() == bases.len() && sets.iter().zip(bases).all(|(s, b)| s.base == *b)
+}
+
 impl ConvertibleRoutingBundleReport {
     pub fn validate(&self) -> Result<(), AscotXvaError> {
         let mut ids = std::collections::BTreeSet::new();
@@ -8321,9 +8314,7 @@ impl ConvertibleRoutingBundleReport {
                 self.all_in_value,
                 &[self.incremental.clean_value, -self.objective],
             )
-            || self
-                .standard_error
-                .is_some_and(|s| s.iter().any(|x| !nonnegative(*x)))
+            || !valid_se(self.standard_error)
             || self
                 .selected_route_ids
                 .iter()
@@ -8342,7 +8333,7 @@ impl ConvertibleRoutingBundleReport {
             {
                 return Err(netting_input("invalid pre-deal limit results"));
             }
-            let profiles = [
+            if !valid_profile_changes(&[
                 (&set.expected_posted_im_change, &set.base.expected_posted_im),
                 (
                     &set.expected_received_im_change,
@@ -8357,15 +8348,7 @@ impl ConvertibleRoutingBundleReport {
                     &set.expected_negative_exposure_change,
                     &set.base.xva_risk.base.expected_negative_exposure,
                 ),
-            ];
-            if profiles.iter().any(|(d, b)| {
-                d.len() != b.len()
-                    || d.iter()
-                        .zip(*b)
-                        .any(|(d, b)| !d.is_finite() || !(*d + *b).is_finite() || *d + *b < -1e-10)
-            }) || set
-                .standard_error
-                .is_some_and(|e| e.iter().any(|x| !nonnegative(*x)))
+            ]) || !valid_se(set.standard_error)
                 || set.sensitivities.len() != set.base.sensitivities.len()
                 || set
                     .sensitivities
@@ -8373,8 +8356,7 @@ impl ConvertibleRoutingBundleReport {
                     .zip(&set.base.sensitivities)
                     .any(|(a, b)| {
                         a.factor != b.factor
-                            || a.standard_error
-                                .is_some_and(|e| e.iter().any(|x| !nonnegative(*x)))
+                            || !valid_se(a.standard_error)
                             || (a.derivative.is_none() && a.standard_error.is_some())
                     })
             {
@@ -8394,10 +8376,10 @@ impl ConvertibleRoutingBundleReport {
                     .zip(set.base.values().components())
                     .zip(set.incremental.components())
                     .any(|((a, b), d)| !netting_identity(a, &[b, d]))
-                || set.sensitivities.iter().any(|s| {
-                    s.derivative.is_some_and(|d| !d.valid())
-                        || (s.derivative.is_none() != (s.status == RiskChannelStatus::Unavailable))
-                })
+                || set
+                    .sensitivities
+                    .iter()
+                    .any(|s| !valid_risk_channel_status(s.derivative, s.status))
             {
                 return Err(netting_input("invalid set routing reconciliation"));
             }
@@ -8433,8 +8415,7 @@ impl ConvertibleRoutingBundleReport {
                         || s.status != status
                         || s.derivative != d
                         || s.derivative.is_some_and(|x| !x.valid())
-                        || s.standard_error
-                            .is_some_and(|e| e.iter().any(|x| !nonnegative(*x)))
+                        || !valid_se(s.standard_error)
                         || (s.derivative.is_none() && s.standard_error.is_some())
                 })
         {
@@ -8516,13 +8497,7 @@ impl ConvertibleBatchPreDealXvaReport {
             if let Some(report) = &row.report {
                 report.validate()?;
                 validate_routing_movements(report, &[row])?;
-                if report.sets.len() != self.bases.len()
-                    || report
-                        .sets
-                        .iter()
-                        .zip(&self.bases)
-                        .any(|(s, b)| s.base != *b)
-                {
+                if !same_routing_base_bindings(&report.sets, &self.bases) {
                     return Err(netting_input("route base financial binding mismatch"));
                 }
                 if report.selected_route_ids != [row.route.route_id.clone()]
@@ -8534,13 +8509,7 @@ impl ConvertibleBatchPreDealXvaReport {
         }
         if let Some(selected) = &self.selected {
             selected.validate()?;
-            if selected.sets.len() != self.bases.len()
-                || selected
-                    .sets
-                    .iter()
-                    .zip(&self.bases)
-                    .any(|(s, b)| s.base != *b)
-            {
+            if !same_routing_base_bindings(&selected.sets, &self.bases) {
                 return Err(netting_input("selected base financial binding mismatch"));
             }
             let rows: Vec<_> = selected
@@ -9320,16 +9289,10 @@ fn install_cash_tapes(
                         ));
                     }
                 }
-                let c = t.prepared.contract();
-                let rolled =
-                    ccb::resolve_contract(
-                        c.spec.clone(),
-                        &c.calendar,
-                        c.valuation_date.add_days(
-                            (owner.times[row.simulation_node] * 365.0 + 1e-10).floor() as i32,
-                        ),
-                        None,
-                    )?;
+                let rolled = resolve_rolled_contract(
+                    t.prepared.contract(),
+                    owner.times[row.simulation_node],
+                )?;
                 if row.event_state_key != rolled.event_state_key(&rolled.calendar) {
                     return Err(netting_input("settlement event-state mismatch"));
                 }
@@ -10762,30 +10725,21 @@ fn validate_credit_profile(
     }
     if &profile.netting_set_id != id
         || profile.times != b.xva_risk.base.horizon_times
-        || [
-            &profile.expected_receive_threshold,
-            &profile.expected_post_threshold,
-            &profile.expected_vm_received,
-            &profile.expected_vm_transfer,
-            &profile.expected_posted_im,
-            &profile.expected_received_im,
-            &profile.expected_capital,
-            &profile.expected_positive_exposure,
-            &profile.expected_negative_exposure,
-        ]
-        .iter()
-        .any(|p| p.len() != len || p.iter().any(|v| !v.is_finite()))
-        || [
-            &profile.expected_receive_threshold,
-            &profile.expected_post_threshold,
-            &profile.expected_posted_im,
-            &profile.expected_received_im,
-            &profile.expected_capital,
-            &profile.expected_positive_exposure,
-            &profile.expected_negative_exposure,
-        ]
-        .iter()
-        .any(|p| p.iter().any(|v| *v < 0.0))
+        || [&profile.expected_vm_received, &profile.expected_vm_transfer]
+            .iter()
+            .any(|p| p.len() != len || p.iter().any(|v| !v.is_finite()))
+        || !valid_nonnegative_profiles(
+            &[
+                &profile.expected_receive_threshold,
+                &profile.expected_post_threshold,
+                &profile.expected_posted_im,
+                &profile.expected_received_im,
+                &profile.expected_capital,
+                &profile.expected_positive_exposure,
+                &profile.expected_negative_exposure,
+            ],
+            len,
+        )
         || profile
             .receive_stage_probability
             .iter()
@@ -10863,10 +10817,7 @@ impl ConvertibleCreditStressReport {
                     )?;
                 }
                 for (key, g) in [&s.incremental_spot_gammas[j], &s.proposed_spot_gammas[j]] {
-                    if key != id
-                        || g.derivative.is_some_and(|v| !v.valid())
-                        || (g.derivative.is_none()) != (g.status == RiskChannelStatus::Unavailable)
-                    {
+                    if key != id || !valid_risk_channel_status(g.derivative, g.status) {
                         return Err(netting_input("invalid stress gamma"));
                     }
                 }
@@ -10900,9 +10851,8 @@ impl ConvertibleCreditStressReport {
                     return Err(netting_input("incomplete/duplicate proposed risk factors"));
                 }
                 for r in &s.proposed_sensitivities[j].1 {
-                    if r.derivative.is_some_and(|v| !v.valid())
+                    if !valid_risk_channel_status(r.derivative, r.status)
                         || !valid_se(r.standard_error)
-                        || (r.derivative.is_none()) != (r.status == RiskChannelStatus::Unavailable)
                     {
                         return Err(netting_input("invalid proposed first risk"));
                     }
@@ -11582,9 +11532,7 @@ impl ConvertibleCompressionReport {
             return Err(netting_input("invalid selected compression dimensions"));
         }
         let usage = stress_usage(&r.bases, &r.unwinds)?;
-        let mut cash = 0.0;
-        let mut fees = 0.0;
-        for (i, (l, u)) in self.legs.iter().zip(&self.selected_unwinds).enumerate() {
+        let locate_leg = |l: &ConvertibleCompressionLeg| -> Result<(usize, usize), AscotXvaError> {
             let j = r
                 .bases
                 .iter()
@@ -11596,6 +11544,12 @@ impl ConvertibleCompressionReport {
                 .iter()
                 .position(|b| b.trade_id == l.trade_id)
                 .ok_or(netting_input("selected source mismatch"))?;
+            Ok((j, k))
+        };
+        let mut cash = 0.0;
+        let mut fees = 0.0;
+        for (i, (l, u)) in self.legs.iter().zip(&self.selected_unwinds).enumerate() {
+            let (j, k) = locate_leg(l)?;
             let original = r.bases[j].xva_risk.trade_bindings[k].signed_face_notional;
             if lots[i] > l.max_removed_lots
                 || u.netting_set_id != l.netting_set_id
@@ -11617,16 +11571,8 @@ impl ConvertibleCompressionReport {
         }
         for group in self.groups.iter().filter(|g| g.preserve_net_claim) {
             let binding = |i: usize| {
-                let l = &self.legs[i];
-                r.bases
-                    .iter()
-                    .find(|b| b.xva_risk.base.netting_set_id == l.netting_set_id)
-                    .unwrap()
-                    .xva_risk
-                    .trade_bindings
-                    .iter()
-                    .find(|t| t.trade_id == l.trade_id)
-                    .unwrap()
+                let (j, k) = locate_leg(&self.legs[i]).unwrap();
+                &r.bases[j].xva_risk.trade_bindings[k]
             };
             let first = binding(group.leg_indices[0]);
             if group.leg_indices.iter().any(|&i| {

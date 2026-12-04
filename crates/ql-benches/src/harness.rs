@@ -103,13 +103,18 @@ where
     run_comparison_ordered(id, description, cfg, tol, false, baseline, sota)
 }
 
-pub(crate) fn run_single_sample_row(
+pub(crate) fn run_single_sample_pair<B, S>(
     id: &'static str,
     description: &'static str,
     scale: usize,
     tol: f64,
-    f: impl Fn() -> f64 + Copy,
-) -> ComparisonRow {
+    baseline: B,
+    sota: S,
+) -> ComparisonRow
+where
+    B: FnMut() -> f64,
+    S: FnMut() -> f64,
+{
     run_comparison(
         id,
         description,
@@ -119,10 +124,60 @@ pub(crate) fn run_single_sample_row(
             iters_per_sample: scale.max(1),
         },
         tol,
-        f,
-        f,
+        baseline,
+        sota,
     )
 }
+
+pub(crate) fn run_single_sample_row(
+    id: &'static str,
+    description: &'static str,
+    scale: usize,
+    tol: f64,
+    f: impl Fn() -> f64 + Copy,
+) -> ComparisonRow {
+    run_single_sample_pair(id, description, scale, tol, f, f)
+}
+
+pub(crate) fn zero_sample_row(
+    id: &'static str,
+    description: &'static str,
+    tol: f64,
+) -> ComparisonRow {
+    ComparisonRow {
+        id,
+        description,
+        baseline_median_ns: 0.0,
+        baseline_iqr_ns: 0.0,
+        sota_median_ns: 0.0,
+        sota_iqr_ns: 0.0,
+        speedup: 0.0,
+        max_abs_diff: f64::NAN,
+        parity_diff: f64::NAN,
+        parity_ok: false,
+        parity_tol: tol,
+        category: id.split('_').next().unwrap_or_default().to_string(),
+    }
+}
+
+pub(crate) fn patch_row_parity(row: &mut ComparisonRow, extra_max_diff: f64) {
+    row.max_abs_diff = row.max_abs_diff.max(extra_max_diff);
+    row.parity_diff = row.max_abs_diff;
+    row.parity_ok = row.parity_diff.is_finite() && row.parity_diff <= row.parity_tol;
+}
+
+macro_rules! def_ordered_forwarders {
+    ($($(#[$meta:meta])* $name:ident => $ordered:ident),* $(,)?) => {
+        $(
+            $(#[$meta])*
+            pub fn $name(scale: usize) -> $crate::harness::ComparisonRow {
+                $ordered(scale, false)
+            }
+        )*
+    };
+}
+
+pub(crate) use def_ordered_forwarders;
 
 #[doc(hidden)]
 pub fn run_comparison_ordered<B, S>(
@@ -139,20 +194,7 @@ where
     S: FnMut() -> f64,
 {
     if cfg.samples == 0 || cfg.iters_per_sample == 0 {
-        return ComparisonRow {
-            id,
-            description,
-            baseline_median_ns: 0.0,
-            baseline_iqr_ns: 0.0,
-            sota_median_ns: 0.0,
-            sota_iqr_ns: 0.0,
-            speedup: 0.0,
-            max_abs_diff: f64::NAN,
-            parity_diff: f64::NAN,
-            parity_ok: false,
-            parity_tol: tol,
-            category: id.split('_').next().unwrap_or_default().to_string(),
-        };
+        return zero_sample_row(id, description, tol);
     }
     let (base, optimized) = if reversed {
         let optimized = measure_ns(cfg, sota);

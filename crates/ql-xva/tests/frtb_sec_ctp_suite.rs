@@ -1,6 +1,159 @@
 use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
 use ql_xva::*;
 
+fn sec_sbm_delta_only_bucket<T: Real>(
+    bucket_id: u8,
+    delta_sensitivities: Vec<T>,
+    delta_risk_weights: Vec<f64>,
+    intra_bucket_corr: Vec<Vec<f64>>,
+) -> FrtbSecSbmBucket<T> {
+    FrtbSecSbmBucket {
+        bucket_id,
+        delta_sensitivities,
+        delta_risk_weights,
+        vega_sensitivities: vec![],
+        vega_risk_weights: vec![],
+        curvature_up_pnl: vec![],
+        curvature_down_pnl: vec![],
+        curvature_shock_weights: vec![],
+        intra_bucket_corr,
+        vega_intra_bucket_corr: None,
+    }
+}
+
+fn build_ctp_sbm_spec<T: Real>([x0, x1, x2]: [T; 3], corr_ctp: &[Vec<f64>]) -> FrtbSecSbmSpec<T> {
+    FrtbSecSbmSpec {
+        risk_class: FrtbSecSbmRiskClass::CsrSecCtp,
+        buckets: vec![
+            FrtbSecSbmBucket {
+                bucket_id: 4,
+                delta_sensitivities: vec![x0, x1],
+                delta_risk_weights: vec![0.05, 0.05],
+                vega_sensitivities: vec![x0 * T::from_f64(0.3), x1 * T::from_f64(0.2)],
+                vega_risk_weights: vec![0.55, 0.55],
+                curvature_up_pnl: vec![x0 * T::from_f64(0.042), x1 * T::from_f64(0.045)],
+                curvature_down_pnl: vec![-x0 * T::from_f64(0.058), -x1 * T::from_f64(0.056)],
+                curvature_shock_weights: vec![0.05, 0.05],
+                intra_bucket_corr: corr_ctp.to_vec(),
+                vega_intra_bucket_corr: None,
+            },
+            FrtbSecSbmBucket {
+                bucket_id: 12, // Same sector as bucket 4, HY (`gamma_4_12 = 0.5 * 1.0 = 0.5`)
+                delta_sensitivities: vec![x2],
+                delta_risk_weights: vec![0.10],
+                vega_sensitivities: vec![x2 * T::from_f64(0.25)],
+                vega_risk_weights: vec![0.55],
+                curvature_up_pnl: vec![x2 * T::from_f64(0.088)],
+                curvature_down_pnl: vec![-x2 * T::from_f64(0.115)],
+                curvature_shock_weights: vec![0.10],
+                intra_bucket_corr: vec![vec![1.0]],
+                vega_intra_bucket_corr: None,
+            },
+        ],
+        custom_inter_bucket_corr: None,
+    }
+}
+
+fn build_enclosure_base_drc<T: Real>() -> FrtbCtpDrcSpec<T> {
+    let tranche_app = SecTrancheCapitalApproach::SecIrba {
+        pool_segment: SecIrbaPoolSegment::Wholesale,
+        k_irb: T::from_f64(0.045),
+        pool_lgd: T::from_f64(0.45),
+        effective_pool_n: T::from_f64(125.0),
+        is_senior: false,
+        is_stc: false,
+    };
+    FrtbCtpDrcSpec {
+        positions: vec![
+            FrtbCtpPosition {
+                position_id: "base_cdx_mezz".into(),
+                bucket_id: 1,
+                pool_id: "CDX.NA.IG".into(),
+                maturity_years: 5.0,
+                instrument: FrtbCtpInstrumentKind::Tranche {
+                    is_long: true,
+                    attachment: T::from_f64(0.03),
+                    detachment: T::from_f64(0.07),
+                    pool_notional: T::from_f64(25_000_000.0),
+                    market_value: T::from_f64(920_000.0),
+                    approach: tranche_app,
+                },
+            },
+            FrtbCtpPosition {
+                position_id: "base_cdx_sr".into(),
+                bucket_id: 1,
+                pool_id: "CDX.NA.IG".into(),
+                maturity_years: 5.0,
+                instrument: FrtbCtpInstrumentKind::Tranche {
+                    is_long: true,
+                    attachment: T::from_f64(0.07),
+                    detachment: T::from_f64(0.15),
+                    pool_notional: T::from_f64(20_000_000.0),
+                    market_value: T::from_f64(1_510_000.0),
+                    approach: tranche_app,
+                },
+            },
+            FrtbCtpPosition {
+                position_id: "base_hy_idx".into(),
+                bucket_id: 2,
+                pool_id: "CDX.NA.HY".into(),
+                maturity_years: 3.0,
+                instrument: FrtbCtpInstrumentKind::UntranchedIndex {
+                    is_long: true,
+                    index_notional: T::from_f64(12_000_000.0),
+                    mtm_pnl: T::from_f64(-180_000.0),
+                    lgd: 0.75,
+                    default_risk_weight: 0.15,
+                },
+            },
+        ],
+    }
+}
+
+fn build_enclosure_base_sbm<T: Real>() -> FrtbSecSbmSpec<T> {
+    let v = |xs: &[f64]| xs.iter().map(|&x| T::from_f64(x)).collect();
+    FrtbSecSbmSpec {
+        risk_class: FrtbSecSbmRiskClass::CsrSecCtp,
+        buckets: vec![
+            FrtbSecSbmBucket {
+                bucket_id: 4,
+                delta_sensitivities: v(&[420_000.0, 310_000.0, -95_000.0]),
+                delta_risk_weights: vec![0.05, 0.05, 0.05],
+                vega_sensitivities: v(&[85_000.0, 62_000.0]),
+                vega_risk_weights: vec![0.55, 0.55],
+                curvature_up_pnl: v(&[18_500.0, 14_200.0, -4_900.0]),
+                curvature_down_pnl: v(&[-23_400.0, -17_800.0, 4_600.0]),
+                curvature_shock_weights: vec![0.05, 0.05, 0.05],
+                intra_bucket_corr: vec![
+                    vec![1.0, 0.65, 0.396],
+                    vec![0.65, 1.0, 0.2574],
+                    vec![0.396, 0.2574, 1.0],
+                ],
+                vega_intra_bucket_corr: Some(vec![vec![1.0, 0.65], vec![0.65, 1.0]]),
+            },
+            FrtbSecSbmBucket {
+                bucket_id: 12,
+                delta_sensitivities: v(&[260_000.0, -70_000.0]),
+                delta_risk_weights: vec![0.10, 0.10],
+                vega_sensitivities: v(&[44_000.0]),
+                vega_risk_weights: vec![0.55],
+                curvature_up_pnl: v(&[23_500.0, -7_200.0]),
+                curvature_down_pnl: v(&[-29_800.0, 6_800.0]),
+                curvature_shock_weights: vec![0.10, 0.10],
+                intra_bucket_corr: vec![vec![1.0, 0.35], vec![0.35, 1.0]],
+                vega_intra_bucket_corr: Some(vec![vec![1.0]]),
+            },
+            sec_sbm_delta_only_bucket(
+                16, // `Other` bucket
+                v(&[55_000.0, -30_000.0]),
+                vec![0.16, 0.16],
+                vec![],
+            ),
+        ],
+        custom_inter_bucket_corr: None,
+    }
+}
+
 #[test]
 fn cre41_42_44_tranche_monotonicity_stc_floors_and_erba_schedules() {
     // 1. SEC-IRBA Wholesale granular (`N = 80 >= 25`) vs non-granular (`N = 12 < 25`)
@@ -604,42 +757,10 @@ fn mar21_sec_sbm_non_ctp_and_ctp_dual2_sensitivities_vs_central_fd() {
     let non_ctp_spec = FrtbSecSbmSpec {
         risk_class: FrtbSecSbmRiskClass::CsrSecNonCtp,
         buckets: vec![
-            FrtbSecSbmBucket {
-                bucket_id: 1,
-                delta_sensitivities: vec![1_000.0, 500.0],
-                delta_risk_weights: vec![rw_b1, rw_b1],
-                vega_sensitivities: vec![],
-                vega_risk_weights: vec![],
-                curvature_up_pnl: vec![],
-                curvature_down_pnl: vec![],
-                curvature_shock_weights: vec![],
-                intra_bucket_corr: corr_non_ctp,
-                vega_intra_bucket_corr: None,
-            },
-            FrtbSecSbmBucket {
-                bucket_id: 8,
-                delta_sensitivities: vec![2_000.0],
-                delta_risk_weights: vec![rw_b8],
-                vega_sensitivities: vec![],
-                vega_risk_weights: vec![],
-                curvature_up_pnl: vec![],
-                curvature_down_pnl: vec![],
-                curvature_shock_weights: vec![],
-                intra_bucket_corr: vec![vec![1.0]],
-                vega_intra_bucket_corr: None,
-            },
-            FrtbSecSbmBucket {
-                bucket_id: 25,
-                delta_sensitivities: vec![400.0, -600.0], // `Other` cancels NOTHING: `|400*rw| + |-600*rw|`!
-                delta_risk_weights: vec![rw_b25, rw_b25],
-                vega_sensitivities: vec![],
-                vega_risk_weights: vec![],
-                curvature_up_pnl: vec![],
-                curvature_down_pnl: vec![],
-                curvature_shock_weights: vec![],
-                intra_bucket_corr: vec![],
-                vega_intra_bucket_corr: None,
-            },
+            sec_sbm_delta_only_bucket(1, vec![1_000.0, 500.0], vec![rw_b1, rw_b1], corr_non_ctp),
+            sec_sbm_delta_only_bucket(8, vec![2_000.0], vec![rw_b8], vec![vec![1.0]]),
+            // `Other` cancels NOTHING: `|400*rw| + |-600*rw|`!
+            sec_sbm_delta_only_bucket(25, vec![400.0, -600.0], vec![rw_b25, rw_b25], vec![]),
         ],
         custom_inter_bucket_corr: None,
     };
@@ -672,38 +793,8 @@ fn mar21_sec_sbm_non_ctp_and_ctp_dual2_sensitivities_vs_central_fd() {
     let corr_ctp = build_csr_sec_intra_corr_matrix(FrtbSecSbmRiskClass::CsrSecCtp, &ctp_factors);
     assert!((corr_ctp[0][1] - 0.40 * 1.0 * 0.65 * 0.99).abs() < 1e-15);
 
-    let eval_ctp_sbm = |[x0, x1, x2]: [Dual2<3>; 3]| -> FrtbSecSbmReport<Dual2<3>> {
-        let spec = FrtbSecSbmSpec {
-            risk_class: FrtbSecSbmRiskClass::CsrSecCtp,
-            buckets: vec![
-                FrtbSecSbmBucket {
-                    bucket_id: 4,
-                    delta_sensitivities: vec![x0, x1],
-                    delta_risk_weights: vec![0.05, 0.05],
-                    vega_sensitivities: vec![x0 * 0.3, x1 * 0.2],
-                    vega_risk_weights: vec![0.55, 0.55],
-                    curvature_up_pnl: vec![x0 * 0.042, x1 * 0.045],
-                    curvature_down_pnl: vec![-x0 * 0.058, -x1 * 0.056],
-                    curvature_shock_weights: vec![0.05, 0.05],
-                    intra_bucket_corr: corr_ctp.clone(),
-                    vega_intra_bucket_corr: None,
-                },
-                FrtbSecSbmBucket {
-                    bucket_id: 12, // Same sector as bucket 4, HY (`gamma_4_12 = 0.5 * 1.0 = 0.5`)
-                    delta_sensitivities: vec![x2],
-                    delta_risk_weights: vec![0.10],
-                    vega_sensitivities: vec![x2 * 0.25],
-                    vega_risk_weights: vec![0.55],
-                    curvature_up_pnl: vec![x2 * 0.088],
-                    curvature_down_pnl: vec![-x2 * 0.115],
-                    curvature_shock_weights: vec![0.10],
-                    intra_bucket_corr: vec![vec![1.0]],
-                    vega_intra_bucket_corr: None,
-                },
-            ],
-            custom_inter_bucket_corr: None,
-        };
-        try_compute_frtb_sec_sbm(&spec).unwrap()
+    let eval_ctp_sbm = |pts: [Dual2<3>; 3]| -> FrtbSecSbmReport<Dual2<3>> {
+        try_compute_frtb_sec_sbm(&build_ctp_sbm_spec(pts, &corr_ctp)).unwrap()
     };
 
     let base_pts = [120.0_f64, 85.0_f64, 60.0_f64];
@@ -717,37 +808,9 @@ fn mar21_sec_sbm_non_ctp_and_ctp_dual2_sensitivities_vs_central_fd() {
     assert!(rep_ad.medium.total.val() > rep_ad.low.total.val());
 
     let eval_f64 = |pts: [f64; 3]| -> f64 {
-        let spec = FrtbSecSbmSpec {
-            risk_class: FrtbSecSbmRiskClass::CsrSecCtp,
-            buckets: vec![
-                FrtbSecSbmBucket {
-                    bucket_id: 4,
-                    delta_sensitivities: vec![pts[0], pts[1]],
-                    delta_risk_weights: vec![0.05, 0.05],
-                    vega_sensitivities: vec![pts[0] * 0.3, pts[1] * 0.2],
-                    vega_risk_weights: vec![0.55, 0.55],
-                    curvature_up_pnl: vec![pts[0] * 0.042, pts[1] * 0.045],
-                    curvature_down_pnl: vec![-pts[0] * 0.058, -pts[1] * 0.056],
-                    curvature_shock_weights: vec![0.05, 0.05],
-                    intra_bucket_corr: corr_ctp.clone(),
-                    vega_intra_bucket_corr: None,
-                },
-                FrtbSecSbmBucket {
-                    bucket_id: 12,
-                    delta_sensitivities: vec![pts[2]],
-                    delta_risk_weights: vec![0.10],
-                    vega_sensitivities: vec![pts[2] * 0.25],
-                    vega_risk_weights: vec![0.55],
-                    curvature_up_pnl: vec![pts[2] * 0.088],
-                    curvature_down_pnl: vec![-pts[2] * 0.115],
-                    curvature_shock_weights: vec![0.10],
-                    intra_bucket_corr: vec![vec![1.0]],
-                    vega_intra_bucket_corr: None,
-                },
-            ],
-            custom_inter_bucket_corr: None,
-        };
-        try_compute_frtb_sec_sbm(&spec).unwrap().charge
+        try_compute_frtb_sec_sbm(&build_ctp_sbm_spec(pts, &corr_ctp))
+            .unwrap()
+            .charge
     };
 
     let h1 = 1e-4;
@@ -788,37 +851,7 @@ fn mar21_sec_sbm_non_ctp_and_ctp_dual2_sensitivities_vs_central_fd() {
     let guard = TapeScope::guard_with_hessian();
     let tv: [TapeVar<f64>; 3] =
         TapeScope::with_active(|t| std::array::from_fn(|i| t.input(base_pts[i])));
-    let spec_tv = FrtbSecSbmSpec {
-        risk_class: FrtbSecSbmRiskClass::CsrSecCtp,
-        buckets: vec![
-            FrtbSecSbmBucket {
-                bucket_id: 4,
-                delta_sensitivities: vec![tv[0], tv[1]],
-                delta_risk_weights: vec![0.05, 0.05],
-                vega_sensitivities: vec![tv[0] * 0.3, tv[1] * 0.2],
-                vega_risk_weights: vec![0.55, 0.55],
-                curvature_up_pnl: vec![tv[0] * 0.042, tv[1] * 0.045],
-                curvature_down_pnl: vec![-tv[0] * 0.058, -tv[1] * 0.056],
-                curvature_shock_weights: vec![0.05, 0.05],
-                intra_bucket_corr: corr_ctp.clone(),
-                vega_intra_bucket_corr: None,
-            },
-            FrtbSecSbmBucket {
-                bucket_id: 12,
-                delta_sensitivities: vec![tv[2]],
-                delta_risk_weights: vec![0.10],
-                vega_sensitivities: vec![tv[2] * 0.25],
-                vega_risk_weights: vec![0.55],
-                curvature_up_pnl: vec![tv[2] * 0.088],
-                curvature_down_pnl: vec![-tv[2] * 0.115],
-                curvature_shock_weights: vec![0.10],
-                intra_bucket_corr: vec![vec![1.0]],
-                vega_intra_bucket_corr: None,
-            },
-        ],
-        custom_inter_bucket_corr: None,
-    };
-    let out_tv = try_compute_frtb_sec_sbm(&spec_tv).unwrap();
+    let out_tv = try_compute_frtb_sec_sbm(&build_ctp_sbm_spec(tv, &corr_ctp)).unwrap();
     let mut tape = guard.stop().unwrap();
     let (tape_val, tape_grad, tape_hess) = tape.value_grad_and_hessian(&out_tv.charge, &tv);
     tape.clear();
@@ -841,99 +874,8 @@ fn outward_interval_enclosure_contains_250_random_interior_and_corner_ctp_hedges
         is_senior: false,
         is_stc: false,
     };
-
-    let base_drc = FrtbCtpDrcSpec {
-        positions: vec![
-            FrtbCtpPosition {
-                position_id: "base_cdx_mezz".into(),
-                bucket_id: 1,
-                pool_id: "CDX.NA.IG".into(),
-                maturity_years: 5.0,
-                instrument: FrtbCtpInstrumentKind::Tranche {
-                    is_long: true,
-                    attachment: 0.03,
-                    detachment: 0.07,
-                    pool_notional: 25_000_000.0,
-                    market_value: 920_000.0,
-                    approach: tranche_app,
-                },
-            },
-            FrtbCtpPosition {
-                position_id: "base_cdx_sr".into(),
-                bucket_id: 1,
-                pool_id: "CDX.NA.IG".into(),
-                maturity_years: 5.0,
-                instrument: FrtbCtpInstrumentKind::Tranche {
-                    is_long: true,
-                    attachment: 0.07,
-                    detachment: 0.15,
-                    pool_notional: 20_000_000.0,
-                    market_value: 1_510_000.0,
-                    approach: tranche_app,
-                },
-            },
-            FrtbCtpPosition {
-                position_id: "base_hy_idx".into(),
-                bucket_id: 2,
-                pool_id: "CDX.NA.HY".into(),
-                maturity_years: 3.0,
-                instrument: FrtbCtpInstrumentKind::UntranchedIndex {
-                    is_long: true,
-                    index_notional: 12_000_000.0,
-                    mtm_pnl: -180_000.0,
-                    lgd: 0.75,
-                    default_risk_weight: 0.15,
-                },
-            },
-        ],
-    };
-
-    let base_sbm = FrtbSecSbmSpec {
-        risk_class: FrtbSecSbmRiskClass::CsrSecCtp,
-        buckets: vec![
-            FrtbSecSbmBucket {
-                bucket_id: 4,
-                delta_sensitivities: vec![420_000.0, 310_000.0, -95_000.0],
-                delta_risk_weights: vec![0.05, 0.05, 0.05],
-                vega_sensitivities: vec![85_000.0, 62_000.0],
-                vega_risk_weights: vec![0.55, 0.55],
-                curvature_up_pnl: vec![18_500.0, 14_200.0, -4_900.0],
-                curvature_down_pnl: vec![-23_400.0, -17_800.0, 4_600.0],
-                curvature_shock_weights: vec![0.05, 0.05, 0.05],
-                intra_bucket_corr: vec![
-                    vec![1.0, 0.65, 0.396],
-                    vec![0.65, 1.0, 0.2574],
-                    vec![0.396, 0.2574, 1.0],
-                ],
-                vega_intra_bucket_corr: Some(vec![vec![1.0, 0.65], vec![0.65, 1.0]]),
-            },
-            FrtbSecSbmBucket {
-                bucket_id: 12,
-                delta_sensitivities: vec![260_000.0, -70_000.0],
-                delta_risk_weights: vec![0.10, 0.10],
-                vega_sensitivities: vec![44_000.0],
-                vega_risk_weights: vec![0.55],
-                curvature_up_pnl: vec![23_500.0, -7_200.0],
-                curvature_down_pnl: vec![-29_800.0, 6_800.0],
-                curvature_shock_weights: vec![0.10, 0.10],
-                intra_bucket_corr: vec![vec![1.0, 0.35], vec![0.35, 1.0]],
-                vega_intra_bucket_corr: Some(vec![vec![1.0]]),
-            },
-            FrtbSecSbmBucket {
-                bucket_id: 16, // `Other` bucket
-                delta_sensitivities: vec![55_000.0, -30_000.0],
-                delta_risk_weights: vec![0.16, 0.16],
-                vega_sensitivities: vec![],
-                vega_risk_weights: vec![],
-                curvature_up_pnl: vec![],
-                curvature_down_pnl: vec![],
-                curvature_shock_weights: vec![],
-                intra_bucket_corr: vec![],
-                vega_intra_bucket_corr: None,
-            },
-        ],
-        custom_inter_bucket_corr: None,
-    };
+    let base_drc: FrtbCtpDrcSpec<f64> = build_enclosure_base_drc();
+    let base_sbm: FrtbSecSbmSpec<f64> = build_enclosure_base_sbm();
 
     let hedges = vec![
         FrtbCtpHedgeLotSpec {
@@ -1104,92 +1046,8 @@ fn outward_interval_enclosure_contains_250_random_interior_and_corner_ctp_hedges
         v.d[h] = 1.0;
         v
     });
-    let base_drc_dual = FrtbCtpDrcSpec {
-        positions: base_drc
-            .positions
-            .iter()
-            .map(|p| FrtbCtpPosition {
-                position_id: p.position_id.clone(),
-                bucket_id: p.bucket_id,
-                pool_id: p.pool_id.clone(),
-                maturity_years: p.maturity_years,
-                instrument: match &p.instrument {
-                    FrtbCtpInstrumentKind::Tranche {
-                        is_long,
-                        attachment,
-                        detachment,
-                        pool_notional,
-                        market_value,
-                        ..
-                    } => FrtbCtpInstrumentKind::Tranche {
-                        is_long: *is_long,
-                        attachment: Dual::from_f64(*attachment),
-                        detachment: Dual::from_f64(*detachment),
-                        pool_notional: Dual::from_f64(*pool_notional),
-                        market_value: Dual::from_f64(*market_value),
-                        approach: SecTrancheCapitalApproach::SecIrba {
-                            pool_segment: SecIrbaPoolSegment::Wholesale,
-                            k_irb: Dual::from_f64(0.045),
-                            pool_lgd: Dual::from_f64(0.45),
-                            effective_pool_n: Dual::from_f64(125.0),
-                            is_senior: false,
-                            is_stc: false,
-                        },
-                    },
-                    FrtbCtpInstrumentKind::UntranchedIndex {
-                        is_long,
-                        index_notional,
-                        mtm_pnl,
-                        lgd,
-                        default_risk_weight,
-                    } => FrtbCtpInstrumentKind::UntranchedIndex {
-                        is_long: *is_long,
-                        index_notional: Dual::from_f64(*index_notional),
-                        mtm_pnl: Dual::from_f64(*mtm_pnl),
-                        lgd: *lgd,
-                        default_risk_weight: *default_risk_weight,
-                    },
-                    FrtbCtpInstrumentKind::SingleNameConstituent { .. } => unreachable!(),
-                },
-            })
-            .collect(),
-    };
-    let base_sbm_dual = FrtbSecSbmSpec {
-        risk_class: base_sbm.risk_class,
-        buckets: base_sbm
-            .buckets
-            .iter()
-            .map(|b| FrtbSecSbmBucket {
-                bucket_id: b.bucket_id,
-                delta_sensitivities: b
-                    .delta_sensitivities
-                    .iter()
-                    .map(|&x| Dual::from_f64(x))
-                    .collect(),
-                delta_risk_weights: b.delta_risk_weights.clone(),
-                vega_sensitivities: b
-                    .vega_sensitivities
-                    .iter()
-                    .map(|&x| Dual::from_f64(x))
-                    .collect(),
-                vega_risk_weights: b.vega_risk_weights.clone(),
-                curvature_up_pnl: b
-                    .curvature_up_pnl
-                    .iter()
-                    .map(|&x| Dual::from_f64(x))
-                    .collect(),
-                curvature_down_pnl: b
-                    .curvature_down_pnl
-                    .iter()
-                    .map(|&x| Dual::from_f64(x))
-                    .collect(),
-                curvature_shock_weights: b.curvature_shock_weights.clone(),
-                intra_bucket_corr: b.intra_bucket_corr.clone(),
-                vega_intra_bucket_corr: b.vega_intra_bucket_corr.clone(),
-            })
-            .collect(),
-        custom_inter_bucket_corr: None,
-    };
+    let base_drc_dual: FrtbCtpDrcSpec<Dual<4>> = build_enclosure_base_drc();
+    let base_sbm_dual: FrtbSecSbmSpec<Dual<4>> = build_enclosure_base_sbm();
     let (drc_dual, sbm_dual) =
         evaluate_ctp_drc_and_sbm_at_lots(&base_drc_dual, &base_sbm_dual, &hedges, &seeded_lots)
             .unwrap();
@@ -1262,18 +1120,12 @@ fn validation_and_error_contracts_cover_all_variants() {
     // 5. DimensionMismatch
     let err_dim = try_compute_frtb_sec_sbm(&FrtbSecSbmSpec {
         risk_class: FrtbSecSbmRiskClass::CsrSecCtp,
-        buckets: vec![FrtbSecSbmBucket {
-            bucket_id: 1,
-            delta_sensitivities: vec![10.0, 20.0],
-            delta_risk_weights: vec![0.04],
-            vega_sensitivities: vec![],
-            vega_risk_weights: vec![],
-            curvature_up_pnl: vec![],
-            curvature_down_pnl: vec![],
-            curvature_shock_weights: vec![],
-            intra_bucket_corr: vec![vec![1.0, 0.5], vec![0.5, 1.0]],
-            vega_intra_bucket_corr: None,
-        }],
+        buckets: vec![sec_sbm_delta_only_bucket(
+            1,
+            vec![10.0, 20.0],
+            vec![0.04],
+            vec![vec![1.0, 0.5], vec![0.5, 1.0]],
+        )],
         custom_inter_bucket_corr: None,
     })
     .unwrap_err();
@@ -1282,22 +1134,16 @@ fn validation_and_error_contracts_cover_all_variants() {
     // 6. InvalidCorrelationMatrix (non-PSD 3x3 equicorrelation `-0.6` < `-0.5`, and nonzero Non-CTP gamma)
     let err_corr = try_compute_frtb_sec_sbm(&FrtbSecSbmSpec {
         risk_class: FrtbSecSbmRiskClass::CsrSecCtp,
-        buckets: vec![FrtbSecSbmBucket {
-            bucket_id: 1,
-            delta_sensitivities: vec![10.0, 20.0, 30.0],
-            delta_risk_weights: vec![0.04, 0.04, 0.04],
-            vega_sensitivities: vec![],
-            vega_risk_weights: vec![],
-            curvature_up_pnl: vec![],
-            curvature_down_pnl: vec![],
-            curvature_shock_weights: vec![],
-            intra_bucket_corr: vec![
+        buckets: vec![sec_sbm_delta_only_bucket(
+            1,
+            vec![10.0, 20.0, 30.0],
+            vec![0.04, 0.04, 0.04],
+            vec![
                 vec![1.0, -0.6, -0.6],
                 vec![-0.6, 1.0, -0.6],
                 vec![-0.6, -0.6, 1.0],
             ],
-            vega_intra_bucket_corr: None,
-        }],
+        )],
         custom_inter_bucket_corr: None,
     })
     .unwrap_err();
@@ -1309,30 +1155,8 @@ fn validation_and_error_contracts_cover_all_variants() {
     let err_non_ctp_gamma = try_compute_frtb_sec_sbm(&FrtbSecSbmSpec {
         risk_class: FrtbSecSbmRiskClass::CsrSecNonCtp,
         buckets: vec![
-            FrtbSecSbmBucket {
-                bucket_id: 1,
-                delta_sensitivities: vec![10.0],
-                delta_risk_weights: vec![0.009],
-                vega_sensitivities: vec![],
-                vega_risk_weights: vec![],
-                curvature_up_pnl: vec![],
-                curvature_down_pnl: vec![],
-                curvature_shock_weights: vec![],
-                intra_bucket_corr: vec![vec![1.0]],
-                vega_intra_bucket_corr: None,
-            },
-            FrtbSecSbmBucket {
-                bucket_id: 2,
-                delta_sensitivities: vec![10.0],
-                delta_risk_weights: vec![0.015],
-                vega_sensitivities: vec![],
-                vega_risk_weights: vec![],
-                curvature_up_pnl: vec![],
-                curvature_down_pnl: vec![],
-                curvature_shock_weights: vec![],
-                intra_bucket_corr: vec![vec![1.0]],
-                vega_intra_bucket_corr: None,
-            },
+            sec_sbm_delta_only_bucket(1, vec![10.0], vec![0.009], vec![vec![1.0]]),
+            sec_sbm_delta_only_bucket(2, vec![10.0], vec![0.015], vec![vec![1.0]]),
         ],
         custom_inter_bucket_corr: Some(vec![(1, 2, 0.15)]),
     })

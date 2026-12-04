@@ -690,7 +690,14 @@ fn lift_loewner_spectral_matrix<T: Real>(
                     if m == i {
                         continue;
                     }
-                    let coeff = cross_diag_second_diff(i, k, m, lambda, jac_lambda, hess);
+                    let coeff = loewner_div_diff_or_limit(
+                        lambda[k],
+                        lambda[m],
+                        jac_lambda[i][k] - jac_lambda[i][m],
+                        0.5 * (hess.d2_lambda[i][k][k] + hess.d2_lambda[i][m][m]
+                            - hess.d2_lambda[i][k][m]
+                            - hess.d2_lambda[i][m][k]),
+                    );
                     if coeff != 0.0 {
                         diag_i += akm * akm * coeff;
                     }
@@ -701,7 +708,15 @@ fn lift_loewner_spectral_matrix<T: Real>(
                 if m == i {
                     continue;
                 }
-                let coeff = diag_self_second_diff(i, m, lambda, &l1, jac_lambda, hess);
+                let coeff = loewner_div_diff_or_limit(
+                    lambda[i],
+                    lambda[m],
+                    (jac_lambda[i][i] - jac_lambda[i][m]) - l1[i][m],
+                    0.5 * (hess.d2_lambda[i][i][i]
+                        - hess.d2_lambda[i][i][m]
+                        - hess.d2_lambda[i][m][i]
+                        + hess.d2_lambda[i][m][m]),
+                );
                 if coeff != 0.0 {
                     diag_i += aim * aim * coeff;
                 }
@@ -714,7 +729,13 @@ fn lift_loewner_spectral_matrix<T: Real>(
             let mut off_ij = a_mat[i][j] * l1[i][j];
 
             if let Some(hess) = hess_opt {
-                let dl1_dh = loewner_first_diff_h(i, j, lambda, jac_h, hess);
+                let dl1_dh = loewner_div_diff_or_limit(
+                    lambda[i],
+                    lambda[j],
+                    jac_h[i] - jac_h[j],
+                    0.5 * ((hess.d2_lambda_h[i][i] - hess.d2_lambda_h[i][j])
+                        + (hess.d2_lambda_h[j][j] - hess.d2_lambda_h[j][i])),
+                );
                 if dl1_dh != 0.0 {
                     off_ij += a_mat[i][j] * dh * dl1_dh;
                 }
@@ -723,18 +744,36 @@ fn lift_loewner_spectral_matrix<T: Real>(
                     if k == i || k == j {
                         continue;
                     }
-                    let c_diag = offdiag_k_second_diff(i, j, k, lambda, jac_lambda, hess);
+                    let c_diag = loewner_div_diff_or_limit(
+                        lambda[i],
+                        lambda[j],
+                        jac_lambda[i][k] - jac_lambda[j][k],
+                        0.5 * (hess.d2_lambda[i][i][k] + hess.d2_lambda[j][j][k]
+                            - hess.d2_lambda[i][j][k]
+                            - hess.d2_lambda[j][i][k]),
+                    );
                     if c_diag != 0.0 {
                         off_ij += a_mat[i][j] * a_mat[k][k] * c_diag;
                     }
                 }
 
                 // Off-diagonal self-coupled terms: A_{ij} A_{ii} and A_{ij} A_{jj}
-                let c_left = offdiag_self_second_diff(i, j, lambda, &l1, jac_lambda, hess);
+                let offdiag_self = |u: usize, v: usize| {
+                    loewner_div_diff_or_limit(
+                        lambda[u],
+                        lambda[v],
+                        (jac_lambda[u][u] - jac_lambda[v][u]) - l1[u][v],
+                        0.5 * (hess.d2_lambda[u][u][u]
+                            - hess.d2_lambda[u][u][v]
+                            - hess.d2_lambda[v][u][u]
+                            + hess.d2_lambda[v][u][v]),
+                    )
+                };
+                let c_left = offdiag_self(i, j);
                 if c_left != 0.0 {
                     off_ij += a_mat[i][j] * a_mat[i][i] * c_left;
                 }
-                let c_right = offdiag_self_second_diff(j, i, lambda, &l1, jac_lambda, hess);
+                let c_right = offdiag_self(j, i);
                 if c_right != 0.0 {
                     off_ij += a_mat[i][j] * a_mat[j][j] * c_right;
                 }
@@ -777,98 +816,12 @@ fn loewner_first_divided_diff(
 }
 
 #[inline]
-fn loewner_first_diff_h(
-    i: usize,
-    j: usize,
-    lambda: &[f64],
-    jac_h: &[f64],
-    hess: &ShrinkageHessian,
-) -> f64 {
-    let diff = lambda[i] - lambda[j];
-    let tol = 2e-5 * (1.0 + lambda[i].abs() + lambda[j].abs());
-    if diff.abs() <= tol {
-        0.5 * ((hess.d2_lambda_h[i][i] - hess.d2_lambda_h[i][j])
-            + (hess.d2_lambda_h[j][j] - hess.d2_lambda_h[j][i]))
+fn loewner_div_diff_or_limit(la: f64, lb: f64, num: f64, limit: f64) -> f64 {
+    let diff = la - lb;
+    if diff.abs() <= 2e-5 * (1.0 + la.abs() + lb.abs()) {
+        limit
     } else {
-        (jac_h[i] - jac_h[j]) / diff
-    }
-}
-
-#[inline]
-fn cross_diag_second_diff(
-    i: usize,
-    k: usize,
-    m: usize,
-    lambda: &[f64],
-    jac: &[Vec<f64>],
-    hess: &ShrinkageHessian,
-) -> f64 {
-    let diff = lambda[k] - lambda[m];
-    let tol = 2e-5 * (1.0 + lambda[k].abs() + lambda[m].abs());
-    if diff.abs() <= tol {
-        0.5 * (hess.d2_lambda[i][k][k] + hess.d2_lambda[i][m][m]
-            - hess.d2_lambda[i][k][m]
-            - hess.d2_lambda[i][m][k])
-    } else {
-        (jac[i][k] - jac[i][m]) / diff
-    }
-}
-
-#[inline]
-fn offdiag_k_second_diff(
-    i: usize,
-    j: usize,
-    k: usize,
-    lambda: &[f64],
-    jac: &[Vec<f64>],
-    hess: &ShrinkageHessian,
-) -> f64 {
-    let diff = lambda[i] - lambda[j];
-    let tol = 2e-5 * (1.0 + lambda[i].abs() + lambda[j].abs());
-    if diff.abs() <= tol {
-        0.5 * (hess.d2_lambda[i][i][k] + hess.d2_lambda[j][j][k]
-            - hess.d2_lambda[i][j][k]
-            - hess.d2_lambda[j][i][k])
-    } else {
-        (jac[i][k] - jac[j][k]) / diff
-    }
-}
-
-#[inline]
-fn diag_self_second_diff(
-    i: usize,
-    m: usize,
-    lambda: &[f64],
-    l1: &[Vec<f64>],
-    jac: &[Vec<f64>],
-    hess: &ShrinkageHessian,
-) -> f64 {
-    let diff = lambda[i] - lambda[m];
-    let tol = 2e-5 * (1.0 + lambda[i].abs() + lambda[m].abs());
-    if diff.abs() <= tol {
-        0.5 * (hess.d2_lambda[i][i][i] - hess.d2_lambda[i][i][m] - hess.d2_lambda[i][m][i]
-            + hess.d2_lambda[i][m][m])
-    } else {
-        ((jac[i][i] - jac[i][m]) - l1[i][m]) / diff
-    }
-}
-
-#[inline]
-fn offdiag_self_second_diff(
-    i: usize,
-    j: usize,
-    lambda: &[f64],
-    l1: &[Vec<f64>],
-    jac: &[Vec<f64>],
-    hess: &ShrinkageHessian,
-) -> f64 {
-    let diff = lambda[i] - lambda[j];
-    let tol = 2e-5 * (1.0 + lambda[i].abs() + lambda[j].abs());
-    if diff.abs() <= tol {
-        0.5 * (hess.d2_lambda[i][i][i] - hess.d2_lambda[i][i][j] - hess.d2_lambda[j][i][i]
-            + hess.d2_lambda[j][i][j])
-    } else {
-        ((jac[i][i] - jac[j][i]) - l1[i][j]) / diff
+        num / diff
     }
 }
 

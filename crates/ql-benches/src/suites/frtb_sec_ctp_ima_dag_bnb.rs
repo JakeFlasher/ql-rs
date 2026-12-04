@@ -2,27 +2,26 @@
 //! NMRF vendor feed subscription, and CRE54 QCCP interval branch-and-bound
 //! with complete winner `Dual2` quote risk and single-reverse-pass DAG attribution.
 
-use crate::harness::{BenchConfig, ComparisonRow, configured_counts, run_comparison_ordered};
+use super::frtb_bnb_common::{build_qccp_quotes, cre54_qccp_spec, def_bnb_category8_entrypoints};
 use ql_portfolio::{
     FrtbCtpImaBnbAxes, FrtbCtpImaBnbSpec, FrtbImaDeskSpec, FrtbNmrfVendorOption,
     PreparedFrtbCtpImaBnb, QccpClearingFrtbContext, QccpClearingFrtbRoute,
-    QccpClearingQuoteCoordinate, compare_frtb_ctp_ima_reports, prepare_frtb_ctp_ima_bnb,
-    solve_frtb_ctp_ima_bnb, solve_frtb_ctp_ima_exhaustive,
+    compare_frtb_ctp_ima_reports, prepare_frtb_ctp_ima_bnb, solve_frtb_ctp_ima_bnb,
+    solve_frtb_ctp_ima_exhaustive,
 };
 use ql_time::Date;
 use ql_xva::{
     FrtbCtpBucketSensitivityDelta, FrtbCtpDrcSpec, FrtbCtpHedgeLotSpec, FrtbCtpInstrumentKind,
     FrtbCtpPosition, FrtbSecSbmBucket, FrtbSecSbmFactorMeta, FrtbSecSbmRiskClass, FrtbSecSbmSpec,
-    PlatZone, QccpAccountEad, QccpClientProtection, QccpDefaultFund, QccpRegulatoryProfile,
-    QccpSpec, QccpSubAccountIdentity, SecErbaRating, SecIrbaPoolSegment, SecTrancheCapitalApproach,
-    TradeNmrfContribution, build_csr_sec_intra_corr_matrix, csr_sec_ctp_default_risk_weight,
+    PlatZone, SecErbaRating, SecIrbaPoolSegment, SecTrancheCapitalApproach, TradeNmrfContribution,
+    build_csr_sec_intra_corr_matrix, csr_sec_ctp_default_risk_weight,
 };
 
 fn fixture<const Q: usize>(wide: bool) -> FrtbCtpImaBnbSpec<Q> {
     let as_of = Date::from_ymd(2026, 4, 15).unwrap();
-    let (quote_names, raw_values): (Vec<&str>, Vec<f64>) = if wide {
+    let (quote_names, raw_values): (&[&str], Vec<f64>) = if wide {
         (
-            vec![
+            &[
                 "usd-ois-1y",
                 "usd-ois-2y",
                 "usd-ois-5y",
@@ -52,23 +51,11 @@ fn fixture<const Q: usize>(wide: bool) -> FrtbCtpImaBnbSpec<Q> {
         )
     } else {
         (
-            vec!["usd-ois-5y", "eur-usd-xccy-5y", "cdx-ig-5y", "spx-atm-vol"],
+            &["usd-ois-5y", "eur-usd-xccy-5y", "cdx-ig-5y", "spx-atm-vol"],
             vec![0.0085, 0.0110, 0.0095, 0.0145],
         )
     };
-    assert_eq!(quote_names.len(), Q);
-    assert_eq!(raw_values.len(), Q);
-
-    let quotes = quote_names
-        .into_iter()
-        .zip(raw_values.iter().copied())
-        .map(|(id, raw_value)| QccpClearingQuoteCoordinate {
-            id: id.into(),
-            raw_value,
-            unit: 1.0e-4,
-            display_bump: 1.0,
-        })
-        .collect();
+    let quotes = build_qccp_quotes::<Q>(quote_names, &raw_values, 1.0e-4, 1.0);
 
     let ctp_drc = FrtbCtpDrcSpec {
         positions: vec![
@@ -358,45 +345,7 @@ fn fixture<const Q: usize>(wide: bool) -> FrtbCtpImaBnbSpec<Q> {
             .collect(),
     );
 
-    let qccp = QccpSpec {
-        profile: QccpRegulatoryProfile::BaselCre54,
-        accounts: vec![
-            QccpAccountEad {
-                account_id: "house-cm-a".into(),
-                member_id: "cm-a".into(),
-                identity: QccpSubAccountIdentity::House,
-                ead: 95.0,
-                client_protection: None,
-            },
-            QccpAccountEad {
-                account_id: "client-protected-cm-a".into(),
-                member_id: "cm-a".into(),
-                identity: QccpSubAccountIdentity::Client,
-                ead: 75.0,
-                client_protection: Some(QccpClientProtection::Protected),
-            },
-            QccpAccountEad {
-                account_id: "client-unprotected-cm-b".into(),
-                member_id: "cm-b".into(),
-                identity: QccpSubAccountIdentity::Client,
-                ead: 90.0,
-                client_protection: Some(QccpClientProtection::Unprotected),
-            },
-        ],
-        default_funds: vec![
-            QccpDefaultFund {
-                member_id: "cm-a".into(),
-                member_prefunded: 18.0,
-                ccp_own_prefunded: 24.0,
-            },
-            QccpDefaultFund {
-                member_id: "cm-b".into(),
-                member_prefunded: 14.0,
-                ccp_own_prefunded: 24.0,
-            },
-        ],
-        non_qccp_cap: Some(10.0),
-    };
+    let qccp = cre54_qccp_spec([95.0, 75.0, 90.0], [18.0, 14.0], 24.0, 10.0);
 
     let axes = if wide {
         let mut quote_hedges = Vec::with_capacity(8);
@@ -466,63 +415,19 @@ fn fixture<const Q: usize>(wide: bool) -> FrtbCtpImaBnbSpec<Q> {
     }
 }
 
-#[inline(never)]
-fn verify_pre_timing_parity<const Q: usize>(p: &PreparedFrtbCtpImaBnb<Q>) {
-    let a = Box::new(solve_frtb_ctp_ima_exhaustive(p).unwrap());
-    let b = Box::new(solve_frtb_ctp_ima_bnb(p).unwrap());
-    for parity in [
-        compare_frtb_ctp_ima_reports(&a, &b).unwrap(),
-        compare_frtb_ctp_ima_reports(&b, &a).unwrap(),
-    ] {
-        assert_eq!(parity.parity_diff, 0.0);
-        assert!(parity.financial_bits_equal);
-    }
-    assert!(a.winner.is_some());
-    assert!(b.pruned_leaves > 0);
-}
-
-fn measured<const Q: usize>(spec: FrtbCtpImaBnbSpec<Q>, reversed: bool) -> ComparisonRow {
-    let p = prepare_frtb_ctp_ima_bnb(&spec).expect("Suite 183 common topology preparation");
-    verify_pre_timing_parity(&p);
-    let (warmup_iters, samples) = configured_counts(2, 7);
-    let mut row = run_comparison_ordered(
-        "183_frtb_sec_ctp_ima_dag_bnb",
-        "Prepared Basel MAR21/22/30-33 FRTB-CTP + IMA/SA + NMRF + CRE54 QCCP interval BnB + winner Dual2 & DAG attribution",
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
-        0.0,
-        reversed,
-        || {
-            let report = Box::new(solve_frtb_ctp_ima_exhaustive(&p).unwrap());
-            std::hint::black_box(&report);
-            report.winner.as_ref().unwrap().objective.val
-        },
-        || {
-            let report = Box::new(solve_frtb_ctp_ima_bnb(&p).unwrap());
-            std::hint::black_box(&report);
-            report.winner.as_ref().unwrap().objective.val
-        },
-    );
-    row.category = "8".to_owned();
-    row
-}
-
-pub fn benchmark_frtb_sec_ctp_ima_dag_bnb(scale: usize) -> ComparisonRow {
-    benchmark_frtb_sec_ctp_ima_dag_bnb_ordered(scale, false)
-}
-
-pub fn benchmark_frtb_sec_ctp_ima_dag_bnb_ordered(scale: usize, reversed: bool) -> ComparisonRow {
-    if scale >= 5 {
-        measured(fixture::<24>(true), reversed)
-    } else {
-        measured(fixture::<4>(false), reversed)
-    }
-}
-
-#[doc(hidden)]
-pub fn frtb_sec_ctp_ima_fixture<const Q: usize>(wide: bool) -> FrtbCtpImaBnbSpec<Q> {
-    fixture::<Q>(wide)
+def_bnb_category8_entrypoints! {
+    id: "183_frtb_sec_ctp_ima_dag_bnb",
+    desc: "Prepared Basel MAR21/22/30-33 FRTB-CTP + IMA/SA + NMRF + CRE54 QCCP interval BnB + winner Dual2 & DAG attribution",
+    prep_msg: "Suite 183 common topology preparation",
+    spec: FrtbCtpImaBnbSpec,
+    prepared: PreparedFrtbCtpImaBnb,
+    bench: benchmark_frtb_sec_ctp_ima_dag_bnb,
+    ordered: benchmark_frtb_sec_ctp_ima_dag_bnb_ordered,
+    fixture_pub: frtb_sec_ctp_ima_fixture,
+    prepare: prepare_frtb_ctp_ima_bnb,
+    exhaustive: |p| Box::new(solve_frtb_ctp_ima_exhaustive(p).unwrap()),
+    bnb: |p| Box::new(solve_frtb_ctp_ima_bnb(p).unwrap()),
+    compare: compare_frtb_ctp_ima_reports,
+    symmetric: true,
+    objective: |report| report.winner.as_ref().unwrap().objective.val,
 }

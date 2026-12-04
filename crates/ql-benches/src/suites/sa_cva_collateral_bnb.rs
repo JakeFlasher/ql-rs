@@ -1,6 +1,6 @@
 //! Suite 165: common scheduled calibration outside timing, prepared joint search
 //! plus complete winner risk replay inside timing. IM/market capital are proxies.
-use crate::harness::{BenchConfig, ComparisonRow, configured_counts, run_comparison_ordered};
+use super::frtb_bnb_common::def_bnb_category8_entrypoints;
 use ql_portfolio::cb_ascot_xva::curve_quote_v14::*;
 use ql_portfolio::*;
 use ql_time::Date;
@@ -560,53 +560,19 @@ fn fixture<const Q: usize>(wide: bool) -> SaCvaCollateralBnbSpecV16<Q> {
         },
     }
 }
-fn measured<const Q: usize>(spec: SaCvaCollateralBnbSpecV16<Q>, reversed: bool) -> ComparisonRow {
-    let p =
-        prepare_sa_cva_collateral_grid_v16(&spec).expect("Suite 165 common scheduled preparation");
-    let a = solve_sa_cva_collateral_exhaustive_v16(&p, usize::MAX).unwrap();
-    let b = solve_sa_cva_collateral_bnb_v16(&p, usize::MAX).unwrap();
-    let parity = compare_sa_cva_collateral_reports_v16(&a, &b).unwrap();
-    assert_eq!(parity.parity_diff, 0.0);
-    assert!(parity.financial_bits_equal);
-    assert!(a.winner.is_some());
-    assert!(b.pruned_leaves > 0);
-    let (warmup_iters, samples) = configured_counts(2, 7);
-    let mut row = run_comparison_ordered(
-        "165_sa_cva_collateral_hedge_bnb_v16",
-        "Prepared scheduled-XCY joint SA-CVA/SA-CCR, sensitivity-IM proxy and financed collateral search + full winner quote risk",
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
-        0.0,
-        reversed,
-        || {
-            let report = solve_sa_cva_collateral_exhaustive_v16(&p, usize::MAX).unwrap();
-            std::hint::black_box(&report);
-            report.winner.as_ref().unwrap().outputs[14].val
-        },
-        || {
-            let report = solve_sa_cva_collateral_bnb_v16(&p, usize::MAX).unwrap();
-            std::hint::black_box(&report);
-            report.winner.as_ref().unwrap().outputs[14].val
-        },
-    );
-    row.category = "8".to_owned();
-    row
-}
-pub fn benchmark_sa_cva_collateral_bnb_v16(scale: usize) -> ComparisonRow {
-    benchmark_sa_cva_collateral_bnb_v16_ordered(scale, false)
-}
-pub fn benchmark_sa_cva_collateral_bnb_v16_ordered(scale: usize, reversed: bool) -> ComparisonRow {
-    if scale >= 5 {
-        measured(fixture::<24>(true), reversed)
-    } else {
-        measured(fixture::<4>(false), reversed)
-    }
-}
-
-#[doc(hidden)]
-pub fn sa_cva_collateral_fixture<const Q: usize>(wide: bool) -> SaCvaCollateralBnbSpecV16<Q> {
-    fixture::<Q>(wide)
+def_bnb_category8_entrypoints! {
+    id: "165_sa_cva_collateral_hedge_bnb_v16",
+    desc: "Prepared scheduled-XCY joint SA-CVA/SA-CCR, sensitivity-IM proxy and financed collateral search + full winner quote risk",
+    prep_msg: "Suite 165 common scheduled preparation",
+    spec: SaCvaCollateralBnbSpecV16,
+    prepared: PreparedSaCvaCollateralGridV16,
+    bench: benchmark_sa_cva_collateral_bnb_v16,
+    ordered: benchmark_sa_cva_collateral_bnb_v16_ordered,
+    fixture_pub: sa_cva_collateral_fixture,
+    prepare: prepare_sa_cva_collateral_grid_v16,
+    exhaustive: |p| solve_sa_cva_collateral_exhaustive_v16(p, usize::MAX).unwrap(),
+    bnb: |p| solve_sa_cva_collateral_bnb_v16(p, usize::MAX).unwrap(),
+    compare: compare_sa_cva_collateral_reports_v16,
+    symmetric: false,
+    objective: |report| report.winner.as_ref().unwrap().outputs[14].val,
 }

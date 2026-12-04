@@ -7,6 +7,7 @@ pub mod ccb_suite;
 pub mod comm_models_vol_rates_fi;
 pub mod curves_vol_models_rates;
 pub mod exotics_levy_credit_fi_ccb;
+mod frtb_bnb_common;
 pub mod frtb_drc_clearing_bnb;
 pub mod frtb_sec_ctp_ima_dag_bnb;
 pub mod math_pde_script_fx_infl;

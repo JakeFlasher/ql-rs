@@ -1,4 +1,6 @@
-use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+mod common;
+
+use ql_ad::Real;
 use ql_portfolio::{
     ClosedFormMultiAssetOwSpec, GlftSpectralSpec, MultiAssetPropagatorSpec,
     OrnsteinUhlenbeckAlphaSpec, PropagatorExecutionError, PropagatorKernelSpec,
@@ -866,76 +868,14 @@ fn eval_volterra_scalar<T: Real>(p: &[T; 6]) -> T {
     rep.total_objective_cost + T::from_f64(0.3) * rep.trading_rates[0][0]
 }
 
-fn central_fd_hessian_4th<const N: usize>(
-    f: impl Fn(&[f64; N]) -> f64,
-    base: &[f64; N],
-    y0: f64,
-    i: usize,
-    j: usize,
-) -> f64 {
-    let hi = 2e-3 * base[i].abs().max(0.05);
-    let hj = 2e-3 * base[j].abs().max(0.05);
-    if i == j {
-        let eval_shift = |mult: f64| {
-            let mut p = *base;
-            p[i] += mult * hi;
-            f(&p)
-        };
-        (-eval_shift(2.0) + 16.0 * eval_shift(1.0) - 30.0 * y0 + 16.0 * eval_shift(-1.0)
-            - eval_shift(-2.0))
-            / (12.0 * hi * hi)
-    } else {
-        let stencil = |si: f64, sj: f64| {
-            let mut pp = *base;
-            let mut pm = *base;
-            let mut mp = *base;
-            let mut mm = *base;
-            pp[i] += si;
-            pp[j] += sj;
-            pm[i] += si;
-            pm[j] -= sj;
-            mp[i] -= si;
-            mp[j] += sj;
-            mm[i] -= si;
-            mm[j] -= sj;
-            (f(&pp) - f(&pm) - f(&mp) + f(&mm)) / (4.0 * si * sj)
-        };
-        let d_h = stencil(hi, hj);
-        let d_2h = stencil(2.0 * hi, 2.0 * hj);
-        (4.0 * d_h - d_2h) / 3.0
-    }
-}
-
 #[test]
 fn volterra_propagator_dual_dual2_and_arena_tape_match_central_fd() {
     let base: [f64; 6] = [0.06, 0.018, 0.45, 0.003, 0.22, 0.35];
-
-    // Forward-mode Dual<6> gradient.
-    let dual_inputs: [Dual<6>; 6] = core::array::from_fn(|i| Dual::variable(base[i], i));
-    let y_dual = eval_volterra_scalar(&dual_inputs);
-
-    // Second-order Dual2<6> gradient + full 6x6 Hessian.
-    let dual2_inputs: [Dual2<6>; 6] = core::array::from_fn(|i| Dual2::variable(base[i], i));
-    let y_dual2 = eval_volterra_scalar(&dual2_inputs);
-
-    // First-order ArenaTape reverse-mode VJP.
-    TapeScope::start_recording();
-    let tape_inputs: [TapeVar<f64>; 6] =
-        core::array::from_fn(|i| TapeScope::with_active(|t| t.input(base[i])));
-    let y_tape = eval_volterra_scalar(&tape_inputs);
-    let adj = TapeScope::gradient_from(y_tape);
-    let grad_vjp: [f64; 6] = core::array::from_fn(|i| adj.gradient(tape_inputs[i]));
-    TapeScope::stop_recording();
-
-    // Second-order ArenaTape Hessian via guard_with_hessian.
-    let guard = TapeScope::guard_with_hessian();
-    let h_inputs: [TapeVar<f64>; 6] =
-        core::array::from_fn(|i| TapeScope::with_active(|t| t.input(base[i])));
-    let y_htape = eval_volterra_scalar(&h_inputs);
-    let (val_htape, grad_htape, hess_htape) = guard
-        .stop()
-        .unwrap()
-        .value_grad_and_hessian(&y_htape, &h_inputs);
+    let (y_dual, y_dual2) =
+        common::eval_dual_and_dual2(&base, eval_volterra_scalar, eval_volterra_scalar);
+    let grad_vjp = common::eval_tape_vjp(&base, eval_volterra_scalar);
+    let (val_htape, grad_htape, hess_htape) =
+        common::eval_tape_hessian(&base, eval_volterra_scalar);
 
     let y0 = eval_volterra_scalar(&base);
     assert!((y_dual.val - y0).abs() < 1e-13);
@@ -945,12 +885,7 @@ fn volterra_propagator_dual_dual2_and_arena_tape_match_central_fd() {
     // Compare JVP, VJP, Dual2 gradient & Hessian, and ArenaTape Hessian against central FD.
     for i in 0..6 {
         let h_fd1 = 1e-6 * base[i].abs().max(0.05);
-        let mut p_plus = base;
-        let mut p_minus = base;
-        p_plus[i] += h_fd1;
-        p_minus[i] -= h_fd1;
-        let fd_grad =
-            (eval_volterra_scalar(&p_plus) - eval_volterra_scalar(&p_minus)) / (2.0 * h_fd1);
+        let fd_grad = common::central_fd_grad(eval_volterra_scalar::<f64>, &base, i, h_fd1);
 
         assert!(
             (y_dual.d[i] - fd_grad).abs() < 1e-6 * fd_grad.abs().max(1.0),
@@ -974,8 +909,8 @@ fn volterra_propagator_dual_dual2_and_arena_tape_match_central_fd() {
         );
 
         for j in i..6 {
-            let fd_hess = central_fd_hessian_4th(eval_volterra_scalar::<f64>, &base, y0, i, j);
-
+            let fd_hess =
+                common::central_fd_hessian_4th(eval_volterra_scalar::<f64>, &base, y0, i, j);
             assert!(
                 (y_dual2.d2[i][j] - fd_hess).abs() < 1e-5 * fd_hess.abs().max(1.0),
                 "Volterra Dual2 d2[{i}][{j}] mismatch: {} vs {fd_hess}",
@@ -1014,29 +949,9 @@ fn eval_glft_scalar<T: Real>(p: &[T; 5]) -> T {
 #[test]
 fn spectral_glft_dual_dual2_and_arena_tape_match_central_fd() {
     let base: [f64; 5] = [0.15, 1.35, 1.9, 1.45, 2.2];
-
-    let dual_inputs: [Dual<5>; 5] = core::array::from_fn(|i| Dual::variable(base[i], i));
-    let y_dual = eval_glft_scalar(&dual_inputs);
-
-    let dual2_inputs: [Dual2<5>; 5] = core::array::from_fn(|i| Dual2::variable(base[i], i));
-    let y_dual2 = eval_glft_scalar(&dual2_inputs);
-
-    TapeScope::start_recording();
-    let tape_inputs: [TapeVar<f64>; 5] =
-        core::array::from_fn(|i| TapeScope::with_active(|t| t.input(base[i])));
-    let y_tape = eval_glft_scalar(&tape_inputs);
-    let adj = TapeScope::gradient_from(y_tape);
-    let grad_vjp: [f64; 5] = core::array::from_fn(|i| adj.gradient(tape_inputs[i]));
-    TapeScope::stop_recording();
-
-    let guard = TapeScope::guard_with_hessian();
-    let h_inputs: [TapeVar<f64>; 5] =
-        core::array::from_fn(|i| TapeScope::with_active(|t| t.input(base[i])));
-    let y_htape = eval_glft_scalar(&h_inputs);
-    let (val_htape, grad_htape, hess_htape) = guard
-        .stop()
-        .unwrap()
-        .value_grad_and_hessian(&y_htape, &h_inputs);
+    let (y_dual, y_dual2) = common::eval_dual_and_dual2(&base, eval_glft_scalar, eval_glft_scalar);
+    let grad_vjp = common::eval_tape_vjp(&base, eval_glft_scalar);
+    let (val_htape, grad_htape, hess_htape) = common::eval_tape_hessian(&base, eval_glft_scalar);
 
     let y0 = eval_glft_scalar(&base);
     assert!((y_dual.val - y0).abs() < 1e-13);
@@ -1046,12 +961,7 @@ fn spectral_glft_dual_dual2_and_arena_tape_match_central_fd() {
     let h_fd1 = 1e-6;
     let h_fd2 = 1e-4;
     for i in 0..5 {
-        let mut p_plus = base;
-        let mut p_minus = base;
-        p_plus[i] += h_fd1;
-        p_minus[i] -= h_fd1;
-        let fd_grad = (eval_glft_scalar(&p_plus) - eval_glft_scalar(&p_minus)) / (2.0 * h_fd1);
-
+        let fd_grad = common::central_fd_grad(eval_glft_scalar::<f64>, &base, i, h_fd1);
         assert!(
             (y_dual.d[i] - fd_grad).abs() < 1e-7 * fd_grad.abs().max(1.0),
             "GLFT Dual JVP mismatch at {i}: {} vs {fd_grad}",
@@ -1066,30 +976,8 @@ fn spectral_glft_dual_dual2_and_arena_tape_match_central_fd() {
         assert!((grad_htape[i] - y_dual.d[i]).abs() < 1e-13);
 
         for j in i..5 {
-            let fd_hess = if i == j {
-                let mut pp = base;
-                let mut pm = base;
-                pp[i] += h_fd2;
-                pm[i] -= h_fd2;
-                (eval_glft_scalar(&pp) - 2.0 * y0 + eval_glft_scalar(&pm)) / (h_fd2 * h_fd2)
-            } else {
-                let mut pp = base;
-                let mut pm = base;
-                let mut mp = base;
-                let mut mm = base;
-                pp[i] += h_fd2;
-                pp[j] += h_fd2;
-                pm[i] += h_fd2;
-                pm[j] -= h_fd2;
-                mp[i] -= h_fd2;
-                mp[j] += h_fd2;
-                mm[i] -= h_fd2;
-                mm[j] -= h_fd2;
-                (eval_glft_scalar(&pp) - eval_glft_scalar(&pm) - eval_glft_scalar(&mp)
-                    + eval_glft_scalar(&mm))
-                    / (4.0 * h_fd2 * h_fd2)
-            };
-
+            let fd_hess =
+                common::central_fd_hessian_2nd(eval_glft_scalar::<f64>, &base, y0, i, j, h_fd2);
             assert!(
                 (y_dual2.d2[i][j] - fd_hess).abs() < 1e-6 * fd_hess.abs().max(1.0),
                 "GLFT Dual2 d2[{i}][{j}] mismatch: {} vs {fd_hess}",
@@ -1123,34 +1011,23 @@ fn eval_closed_form_ow_scalar<T: Real>(p: &[T; 4]) -> T {
 #[test]
 fn closed_form_ow_dual_dual2_and_arena_tape_match_central_fd() {
     let base: [f64; 4] = [0.22, 0.65, 1.4, 45.0];
-
-    let dual_inputs: [Dual<4>; 4] = core::array::from_fn(|i| Dual::variable(base[i], i));
-    let y_dual = eval_closed_form_ow_scalar(&dual_inputs);
-
-    let dual2_inputs: [Dual2<4>; 4] = core::array::from_fn(|i| Dual2::variable(base[i], i));
-    let y_dual2 = eval_closed_form_ow_scalar(&dual2_inputs);
-
-    TapeScope::start_recording();
-    let tape_inputs: [TapeVar<f64>; 4] =
-        core::array::from_fn(|i| TapeScope::with_active(|t| t.input(base[i])));
-    let y_tape = eval_closed_form_ow_scalar(&tape_inputs);
-    let adj = TapeScope::gradient_from(y_tape);
-    let grad_vjp: [f64; 4] = core::array::from_fn(|i| adj.gradient(tape_inputs[i]));
-    TapeScope::stop_recording();
+    let (y_dual, y_dual2) = common::eval_dual_and_dual2(
+        &base,
+        eval_closed_form_ow_scalar,
+        eval_closed_form_ow_scalar,
+    );
+    let grad_vjp = common::eval_tape_vjp(&base, eval_closed_form_ow_scalar);
 
     let y0 = eval_closed_form_ow_scalar(&base);
     for i in 0..4 {
         let h1 = 1e-6 * base[i].abs().max(0.05);
-        let mut pp = base;
-        let mut pm = base;
-        pp[i] += h1;
-        pm[i] -= h1;
-        let fd1 = (eval_closed_form_ow_scalar(&pp) - eval_closed_form_ow_scalar(&pm)) / (2.0 * h1);
+        let fd1 = common::central_fd_grad(eval_closed_form_ow_scalar::<f64>, &base, i, h1);
         assert!((y_dual.d[i] - fd1).abs() < 1e-6 * fd1.abs().max(1.0));
         assert!((grad_vjp[i] - fd1).abs() < 1e-6 * fd1.abs().max(1.0));
 
         for (j, &d2_ij) in y_dual2.d2[i].iter().enumerate().skip(i) {
-            let fd2 = central_fd_hessian_4th(eval_closed_form_ow_scalar::<f64>, &base, y0, i, j);
+            let fd2 =
+                common::central_fd_hessian_4th(eval_closed_form_ow_scalar::<f64>, &base, y0, i, j);
             assert!(
                 (d2_ij - fd2).abs() < 1e-5 * fd2.abs().max(1.0),
                 "OW Dual2 d2[{i}][{j}] mismatch: {d2_ij} vs {fd2}"

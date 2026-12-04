@@ -1,14 +1,6 @@
 //! Suites 203--210: capital buffers, DCC-GARCH, climate, credit and IRRBB.
 
-use crate::harness::{BenchConfig, ComparisonRow, run_comparison};
-
-fn config(scale: usize) -> BenchConfig {
-    BenchConfig {
-        warmup_iters: 0,
-        samples: 1,
-        iters_per_sample: scale.max(1),
-    }
-}
+use crate::harness::{ComparisonRow, run_single_sample_pair};
 
 pub fn benchmark_basel_capital_buffers(scale: usize) -> ComparisonRow {
     let baseline = || {
@@ -71,10 +63,10 @@ pub fn benchmark_basel_capital_buffers(scale: usize) -> ComparisonRow {
             + report.conservation_ratio
             + report.maximum_distribution
     };
-    run_comparison(
+    run_single_sample_pair(
         "203_basel_capital_buffers",
         "Basel RBC30/LEV40 minimum ratios, buffers and conservation ranges",
-        config(scale),
+        scale,
         1e-12,
         baseline,
         sota,
@@ -152,10 +144,10 @@ pub fn benchmark_dcc_garch_forecast(scale: usize) -> ComparisonRow {
         .unwrap()
         .portfolio_variance
     };
-    run_comparison(
+    run_single_sample_pair(
         "204_dcc_garch_forecast",
         "Engle two-stage DCC-GARCH covariance and portfolio forecast",
-        config(scale),
+        scale,
         1e-14,
         baseline,
         sota,
@@ -211,10 +203,10 @@ pub fn benchmark_rma60_climate_stress(scale: usize) -> ComparisonRow {
             + report.stressed_liquidity_outflows
             + report.stressed_liquidity_ratio
     };
-    run_comparison(
+    run_single_sample_pair(
         "205_rma60_climate_stress",
         "Basel RMA60 physical/transition scenario capital and liquidity stress",
-        config(scale),
+        scale,
         1e-12,
         baseline,
         sota,
@@ -295,10 +287,10 @@ pub fn benchmark_sco60_cryptoasset_exposures(scale: usize) -> ComparisonRow {
             + report.minimum_total_capital
             + report.group1a_hqla_value
     };
-    run_comparison(
+    run_single_sample_pair(
         "206_sco60_cryptoasset_exposures",
         "Basel SCO60 Group 2 limits, SA-CCR crypto add-on and 1250% treatment",
-        config(scale),
+        scale,
         1e-12,
         baseline,
         sota,
@@ -329,10 +321,10 @@ pub fn benchmark_sco40_gsib_score(scale: usize) -> ComparisonRow {
             + f64::from(report.is_gsib)
             + f64::from(report.bucket.unwrap_or_default())
     };
-    run_comparison(
+    run_single_sample_pair(
         "207_sco40_gsib_score",
         "Basel SCO40 normalized G-SIB systemic score and bucket",
-        config(scale),
+        scale,
         1e-12,
         baseline,
         sota,
@@ -378,10 +370,10 @@ pub fn benchmark_lex_large_exposures(scale: usize) -> ComparisonRow {
                 + f64::from(entry.limit_breached)
         }) + f64::from(report.largest_exposure_index.unwrap_or_default() as u32)
     };
-    run_comparison(
+    run_single_sample_pair(
         "208_lex_large_exposures",
         "Basel LEX20/LEX40 counterparty aggregation, thresholds and headroom",
-        config(scale),
+        scale,
         1e-12,
         baseline,
         sota,
@@ -440,10 +432,10 @@ pub fn benchmark_srp31_checked_irrbb(scale: usize) -> ComparisonRow {
             + report.scenario_report.flattener_delta_eve
             + report.scenario_report.supervisory_outlier_ratio_tier1
     };
-    run_comparison(
+    run_single_sample_pair(
         "209_srp31_checked_irrbb",
         "Basel SRP31 six-scenario EVE/two-scenario NII checked IRRBB",
-        config(scale),
+        scale,
         1e-12,
         baseline,
         sota,
@@ -526,10 +518,10 @@ pub fn benchmark_bis_climate_disclosure(scale: usize) -> ComparisonRow {
             })
             + report.largest_sector_index as f64
     };
-    run_comparison(
+    run_single_sample_pair(
         "210_bis_climate_disclosure",
         "Basel voluntary climate disclosure financed-emissions and risk indicators",
-        config(scale),
+        scale,
         1e-12,
         baseline,
         sota,

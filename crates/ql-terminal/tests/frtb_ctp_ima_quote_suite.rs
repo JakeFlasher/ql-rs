@@ -1,15 +1,9 @@
+mod common;
+
 use ql_terminal::prelude::*;
 use ql_terminal::{DeskWorkstation, ScenarioKind};
-use std::sync::Arc;
 
 const PARAM_VERSION: &str = "basel-ctp-ima-nmrf-cre54";
-
-fn rates_plus_50bp_market(desk: &DeskWorkstation) -> MarketSnapshot {
-    let mut m = desk.base_market.clone();
-    m.ois_quotes.iter_mut().for_each(|x| *x += 0.005);
-    m.fwd_quotes.iter_mut().for_each(|x| *x += 0.005);
-    m
-}
 
 fn build_ctp_ima_spec(
     desk: &DeskWorkstation,
@@ -580,35 +574,29 @@ fn from_report_rejects_hessian_euler_enclosure_statutory_and_context_tampering()
     let prepared = prepare_frtb_ctp_ima_bnb(&spec).unwrap();
     let valid_report = solve_frtb_ctp_ima_bnb(&prepared).unwrap();
     let market = desk.base_market.clone();
+    let expect_err = |p: &PreparedFrtbCtpImaBnb<2>, r: &FrtbCtpImaBnbReport<2>| {
+        assert!(
+            FrtbCtpImaQuoteSnapshot::from_report(
+                p,
+                r,
+                market.clone(),
+                desk.scenario,
+                PARAM_VERSION,
+            )
+            .is_err()
+        );
+    };
 
     // 1. Nonsymmetric Hessian on winner / CTP / IMA / QCCP jets.
     let mut r = valid_report.clone();
     r.winner.as_mut().unwrap().ima_acr_capital.d2[0][1] = 2.0;
     r.winner.as_mut().unwrap().ima_acr_capital.d2[1][0] = -1.0;
-    assert!(
-        FrtbCtpImaQuoteSnapshot::from_report(
-            &prepared,
-            &r,
-            market.clone(),
-            desk.scenario,
-            PARAM_VERSION,
-        )
-        .is_err()
-    );
+    expect_err(&prepared, &r);
 
     let mut r = valid_report.clone();
     r.winner.as_mut().unwrap().ctp_drc.total_drc.d2[0][1] = 0.75;
     r.winner.as_mut().unwrap().ctp_drc.total_drc.d2[1][0] = -0.25;
-    assert!(
-        FrtbCtpImaQuoteSnapshot::from_report(
-            &prepared,
-            &r,
-            market.clone(),
-            desk.scenario,
-            PARAM_VERSION,
-        )
-        .is_err()
-    );
+    expect_err(&prepared, &r);
 
     // 2. Broken DAG Euler conservation (residual out of tolerance & broken desk Euler sum).
     let mut r = valid_report.clone();
@@ -617,82 +605,28 @@ fn from_report_rejects_hessian_euler_enclosure_statutory_and_context_tampering()
         .unwrap()
         .ima_dag_attribution
         .euler_conservation_residual = 1e-4;
-    assert!(
-        FrtbCtpImaQuoteSnapshot::from_report(
-            &prepared,
-            &r,
-            market.clone(),
-            desk.scenario,
-            PARAM_VERSION,
-        )
-        .is_err()
-    );
+    expect_err(&prepared, &r);
 
     let mut r = valid_report.clone();
     r.winner.as_mut().unwrap().desk_euler_attributions[0].3 += 5.0;
-    assert!(
-        FrtbCtpImaQuoteSnapshot::from_report(
-            &prepared,
-            &r,
-            market.clone(),
-            desk.scenario,
-            PARAM_VERSION,
-        )
-        .is_err()
-    );
+    expect_err(&prepared, &r);
 
     // 3. Broken IMA statutory decomposition & CTP statutory RWA / 0.5-floor / HBR identities.
     let mut r = valid_report.clone();
     r.winner.as_mut().unwrap().ima_c_a.val += 2.0;
-    assert!(
-        FrtbCtpImaQuoteSnapshot::from_report(
-            &prepared,
-            &r,
-            market.clone(),
-            desk.scenario,
-            PARAM_VERSION,
-        )
-        .is_err()
-    );
+    expect_err(&prepared, &r);
 
     let mut r = valid_report.clone();
     r.winner.as_mut().unwrap().ctp_drc.total_rwa = Dual2::from_value(1.0);
-    assert!(
-        FrtbCtpImaQuoteSnapshot::from_report(
-            &prepared,
-            &r,
-            market.clone(),
-            desk.scenario,
-            PARAM_VERSION,
-        )
-        .is_err()
-    );
+    expect_err(&prepared, &r);
 
     let mut r = valid_report.clone();
     r.winner.as_mut().unwrap().ctp_drc.buckets[0].drc_b.val += 1.0;
-    assert!(
-        FrtbCtpImaQuoteSnapshot::from_report(
-            &prepared,
-            &r,
-            market.clone(),
-            desk.scenario,
-            PARAM_VERSION,
-        )
-        .is_err()
-    );
+    expect_err(&prepared, &r);
 
     let mut r = valid_report.clone();
     r.winner.as_mut().unwrap().ctp_drc.portfolio_hbr = Dual2::from_value(1.25);
-    assert!(
-        FrtbCtpImaQuoteSnapshot::from_report(
-            &prepared,
-            &r,
-            market.clone(),
-            desk.scenario,
-            PARAM_VERSION,
-        )
-        .is_err()
-    );
+    expect_err(&prepared, &r);
 
     // 4. Broken outward-rounded enclosures (disjoint enclosure copied onto IMA ACR / CTP DRC).
     let mut r = valid_report.clone();
@@ -702,43 +636,16 @@ fn from_report_rejects_hessian_euler_enclosure_statutory_and_context_tampering()
         "full objective bound must exclude standalone IMA ACR scalar"
     );
     r.winner.as_mut().unwrap().ima_acr_enclosure = obj_bound;
-    assert!(
-        FrtbCtpImaQuoteSnapshot::from_report(
-            &prepared,
-            &r,
-            market.clone(),
-            desk.scenario,
-            PARAM_VERSION,
-        )
-        .is_err()
-    );
+    expect_err(&prepared, &r);
 
     let mut r = valid_report.clone();
     r.winner.as_mut().unwrap().ctp_sbm_enclosure = obj_bound;
-    assert!(
-        FrtbCtpImaQuoteSnapshot::from_report(
-            &prepared,
-            &r,
-            market.clone(),
-            desk.scenario,
-            PARAM_VERSION,
-        )
-        .is_err()
-    );
+    expect_err(&prepared, &r);
 
     // 5. Broken leaf accounting, infeasible status, topology mismatch, and date/scenario/version mismatch.
     let mut r = valid_report.clone();
     r.pruned_by_bound = r.pruned_by_bound.saturating_add(1);
-    assert!(
-        FrtbCtpImaQuoteSnapshot::from_report(
-            &prepared,
-            &r,
-            market.clone(),
-            desk.scenario,
-            PARAM_VERSION,
-        )
-        .is_err()
-    );
+    expect_err(&prepared, &r);
 
     let mut inf_spec = spec.clone();
     inf_spec.capital_cap = Some(0.0);
@@ -748,74 +655,20 @@ fn from_report_rejects_hessian_euler_enclosure_statutory_and_context_tampering()
         inf_report.status,
         QccpClearingFrtbSearchStatus::InfeasibleGrid
     );
-    assert!(
-        FrtbCtpImaQuoteSnapshot::from_solved(
-            &prepared_inf,
-            &inf_report,
-            market.clone(),
-            desk.scenario
-        )
-        .is_err()
-    );
-    assert!(
-        FrtbCtpImaQuoteSnapshot::from_solved(
-            &prepared_inf,
-            &valid_report,
-            market.clone(),
-            desk.scenario
-        )
-        .is_err()
-    );
+    expect_err(&prepared_inf, &inf_report);
+    expect_err(&prepared_inf, &valid_report);
 
-    let mut bad_date_market = market.clone();
-    bad_date_market.ref_date = bad_date_market.ref_date.add_days(1);
-    assert!(
-        FrtbCtpImaQuoteSnapshot::from_solved(
-            &prepared,
-            &valid_report,
-            bad_date_market,
-            desk.scenario
-        )
-        .is_err()
-    );
-    assert!(
-        FrtbCtpImaQuoteSnapshot::from_solved(
-            &prepared,
-            &valid_report,
-            market.clone(),
-            ScenarioKind::RatesPlus50Bp,
-        )
-        .is_err()
-    );
-    for bad_ver in ["", "   ", "wrong-version"] {
-        assert!(
-            FrtbCtpImaQuoteSnapshot::from_report(
-                &prepared,
-                &valid_report,
-                market.clone(),
-                desk.scenario,
-                bad_ver,
-            )
-            .is_err()
-        );
-    }
-
-    let mut nan_market = market;
-    nan_market.eq_spot = f64::NAN;
-    assert!(
-        FrtbCtpImaQuoteSnapshot::from_solved(&prepared, &valid_report, nan_market, desk.scenario)
-            .is_err()
+    common::assert_context_binding_rejections(
+        |m, s, v| FrtbCtpImaQuoteSnapshot::from_report(&prepared, &valid_report, m, s, v),
+        &market,
+        desk.scenario,
+        PARAM_VERSION,
     );
 }
 
 #[test]
 fn frtb_ctp_ima_workstation_invalidates_unconditionally_across_ticks_scenarios_and_mutations() {
     let desk = DeskWorkstation::new();
-    let before_dag = (
-        desk.dag.total_curve_recomputes,
-        desk.dag.total_trade_recomputes,
-        desk.dag.cached_trade_count(),
-    );
     let spec = build_ctp_ima_spec(
         &desk,
         vec![
@@ -833,106 +686,32 @@ fn frtb_ctp_ima_workstation_invalidates_unconditionally_across_ticks_scenarios_a
     )
     .unwrap();
 
-    // 1. Normal tick invalidation & DAG cache non-interference.
-    let mut ws = desk.with_frtb_ctp_ima_context(spec.context.clone());
-    assert!(ws.snapshot().is_none());
-    assert_eq!(ws.current_context(), &spec.context);
-    ws.install(snap.clone()).unwrap();
-    assert_eq!(ws.snapshot(), Some(&snap));
-    assert_eq!(
-        (
-            ws.inner().dag.total_curve_recomputes,
-            ws.inner().dag.total_trade_recomputes,
-            ws.inner().dag.cached_trade_count(),
-        ),
-        before_dag
-    );
-
-    let normal_frame = ws.step_tick();
-    assert_eq!(
-        normal_frame.availability,
-        FrtbCtpImaAvailability::Unavailable
-    );
-    assert!(normal_frame.snapshot.is_none());
-    assert!(ws.snapshot().is_none());
-    let unavail_dash = ws.render_dashboard(&normal_frame, false);
-    assert!(
-        unavail_dash
-            .contains("FRTB-CTP/IMA/QCCP proposal unavailable (not installed or invalidated)")
-    );
-
-    // 2. Stressed scenario tick invalidation & Proposal dashboard rendering.
     let mut stress_desk = DeskWorkstation::new();
     stress_desk.set_scenario(ScenarioKind::RatesPlus50Bp);
     let stress_spec = build_ctp_ima_spec(&stress_desk, vec![QccpClearingFrtbRoute::Qccp]);
     let stress_prep = prepare_frtb_ctp_ima_bnb(&stress_spec).unwrap();
     let stress_rep = solve_frtb_ctp_ima_bnb(&stress_prep).unwrap();
-    let stressed_market = rates_plus_50bp_market(&stress_desk);
     let stress_snap = FrtbCtpImaQuoteSnapshot::from_solved(
         &stress_prep,
         &stress_rep,
-        stressed_market,
+        common::rates_plus_50bp_market(&stress_desk),
         stress_desk.scenario,
     )
     .unwrap();
 
-    let mut stress_ws = stress_desk.with_frtb_ctp_ima_context(stress_spec.context.clone());
-    assert!(stress_ws.install(snap.clone()).is_err());
-    stress_ws.install(stress_snap.clone()).unwrap();
-    assert!(stress_ws.snapshot().is_some());
-
-    let mut frame_desk = DeskWorkstation::new();
-    frame_desk.set_scenario(ScenarioKind::RatesPlus50Bp);
-    let proposal_frame = FrtbCtpImaWorkstationFrame {
-        legacy: frame_desk.step_tick(),
-        snapshot: Some(Arc::new(stress_snap.clone())),
-        availability: FrtbCtpImaAvailability::Proposal,
+    common::assert_frtb_workstation_invalidation_lifecycle! {
+        desk = desk,
+        normal_ctx = spec.context,
+        normal_snap = snap,
+        stress_desk = stress_desk,
+        stress_ctx = stress_spec.context,
+        stress_snap = stress_snap,
+        with_ctx = with_frtb_ctp_ima_context,
+        frame = FrtbCtpImaWorkstationFrame,
+        avail = FrtbCtpImaAvailability,
+        unavail_banner = "FRTB-CTP/IMA/QCCP proposal unavailable (not installed or invalidated)",
+        proposal_banner = "FRTB-CTP/IMA/QCCP — proposal only",
     };
-    let prop_dash = stress_ws.render_dashboard(&proposal_frame, false);
-    assert!(prop_dash.contains("FRTB-CTP/IMA/QCCP — proposal only"));
-
-    let stressed_tick_frame = stress_ws.step_tick();
-    assert_eq!(
-        stressed_tick_frame.availability,
-        FrtbCtpImaAvailability::Unavailable
-    );
-    assert!(stressed_tick_frame.snapshot.is_none());
-    assert!(stress_ws.snapshot().is_none());
-
-    // 3. replace_context, update_workstation (even no-op!), set_scenario (even same!), clear, into_inner.
-    stress_ws.install(stress_snap.clone()).unwrap();
-    let mut alt_ctx = stress_spec.context.clone();
-    alt_ctx.quotes[0].raw_value += 0.001;
-    stress_ws.replace_context(alt_ctx);
-    assert!(stress_ws.snapshot().is_none());
-    assert!(stress_ws.install(stress_snap.clone()).is_err());
-
-    stress_ws.replace_context(stress_spec.context.clone());
-    stress_ws.install(stress_snap.clone()).unwrap();
-    // No-op mutation still clears unconditionally BEFORE calling closure.
-    stress_ws.update_workstation(|_inner| {});
-    assert!(stress_ws.snapshot().is_none());
-
-    stress_ws.install(stress_snap.clone()).unwrap();
-    stress_ws.update_workstation(|inner| inner.base_market.eq_spot += 1.0);
-    assert!(stress_ws.snapshot().is_none());
-    assert!(stress_ws.install(stress_snap.clone()).is_err());
-
-    stress_ws.update_workstation(|inner| inner.base_market.eq_spot -= 1.0);
-    stress_ws.install(stress_snap.clone()).unwrap();
-    stress_ws.set_scenario(ScenarioKind::RatesPlus50Bp);
-    assert!(stress_ws.snapshot().is_none());
-
-    stress_ws.install(stress_snap.clone()).unwrap();
-    stress_ws.clear();
-    assert!(stress_ws.snapshot().is_none());
-
-    stress_ws.install(stress_snap).unwrap();
-    stress_ws.set_scenario(ScenarioKind::EquityCrashMinus15Pct);
-    assert!(stress_ws.snapshot().is_none());
-
-    let recovered = stress_ws.into_inner();
-    assert_eq!(recovered.scenario, ScenarioKind::EquityCrashMinus15Pct);
 }
 
 #[test]

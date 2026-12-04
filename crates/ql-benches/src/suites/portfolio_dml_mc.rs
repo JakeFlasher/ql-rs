@@ -5,7 +5,10 @@
 use std::cell::RefCell;
 use std::hint::black_box;
 
-use crate::harness::{BenchConfig, ComparisonRow, configured_counts, run_comparison_ordered};
+use crate::harness::{
+    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, patch_row_parity,
+    run_comparison_ordered, zero_sample_row,
+};
 use ql_ad::{Dual, Dual2, Real};
 use ql_dml::{
     DiscontinuousPayoffKind, GammaDiffPolynomialConfig, GammaDiffPolynomialRegressor,
@@ -145,10 +148,6 @@ fn eval_suite_178_baseline_grad(fx: &Suite178Fixture, s_in: &[Vec<f64>]) -> Vec<
     grad
 }
 
-pub fn benchmark_qis_spectral_shrinkage_loewner_ad(scale: usize) -> ComparisonRow {
-    benchmark_qis_spectral_shrinkage_loewner_ad_ordered(scale, false)
-}
-
 pub fn benchmark_qis_spectral_shrinkage_loewner_ad_ordered(
     scale: usize,
     reversed: bool,
@@ -158,19 +157,7 @@ pub fn benchmark_qis_spectral_shrinkage_loewner_ad_ordered(
     let tol = 1e-4;
     let (warmup_iters, samples) = configured_counts(2, 7);
     if samples == 0 {
-        return run_comparison_ordered(
-            id,
-            desc,
-            BenchConfig {
-                warmup_iters,
-                samples,
-                iters_per_sample: 1,
-            },
-            tol,
-            reversed,
-            || 0.0,
-            || 0.0,
-        );
+        return zero_sample_row(id, desc, tol);
     }
 
     let (p, n_eff) = if scale >= 5 { (24, 56) } else { (10, 24) };
@@ -218,9 +205,7 @@ pub fn benchmark_qis_spectral_shrinkage_loewner_ad_ordered(
         max_entry_diff <= tol,
         "Suite 178 entrywise VJP parity failed: max_entry_diff={max_entry_diff:.3e}"
     );
-    row.max_abs_diff = row.max_abs_diff.max(max_entry_diff);
-    row.parity_diff = row.max_abs_diff;
-    row.parity_ok = row.parity_diff.is_finite() && row.parity_diff <= tol;
+    patch_row_parity(&mut row, max_entry_diff);
     row
 }
 
@@ -490,14 +475,8 @@ fn run_suite_179_typed<const P: usize>(
         max_comp_diff <= tol,
         "Suite 179 component parity failed: max_comp_diff={max_comp_diff:.3e}"
     );
-    row.max_abs_diff = row.max_abs_diff.max(max_comp_diff);
-    row.parity_diff = row.max_abs_diff;
-    row.parity_ok = row.parity_diff.is_finite() && row.parity_diff <= tol;
+    patch_row_parity(&mut row, max_comp_diff);
     row
-}
-
-pub fn benchmark_schur_nco_bridge_kkt_ift(scale: usize) -> ComparisonRow {
-    benchmark_schur_nco_bridge_kkt_ift_ordered(scale, false)
 }
 
 pub fn benchmark_schur_nco_bridge_kkt_ift_ordered(scale: usize, reversed: bool) -> ComparisonRow {
@@ -506,19 +485,7 @@ pub fn benchmark_schur_nco_bridge_kkt_ift_ordered(scale: usize, reversed: bool) 
     let tol = 1e-4;
     let (warmup_iters, samples) = configured_counts(2, 7);
     if samples == 0 {
-        return run_comparison_ordered(
-            id,
-            desc,
-            BenchConfig {
-                warmup_iters,
-                samples,
-                iters_per_sample: 1,
-            },
-            tol,
-            reversed,
-            || 0.0,
-            || 0.0,
-        );
+        return zero_sample_row(id, desc, tol);
     }
 
     if scale >= 5 {
@@ -845,14 +812,8 @@ fn run_suite_180_typed<const P: usize>(
         max_comp_diff <= tol,
         "Suite 180 component parity failed: max_comp_diff={max_comp_diff:.3e}"
     );
-    row.max_abs_diff = row.max_abs_diff.max(max_comp_diff);
-    row.parity_diff = row.max_abs_diff;
-    row.parity_ok = row.parity_diff.is_finite() && row.parity_diff <= tol;
+    patch_row_parity(&mut row, max_comp_diff);
     row
-}
-
-pub fn benchmark_volterra_propagator_spectral_glft(scale: usize) -> ComparisonRow {
-    benchmark_volterra_propagator_spectral_glft_ordered(scale, false)
 }
 
 pub fn benchmark_volterra_propagator_spectral_glft_ordered(
@@ -864,19 +825,7 @@ pub fn benchmark_volterra_propagator_spectral_glft_ordered(
     let tol = 1e-4;
     let (warmup_iters, samples) = configured_counts(2, 7);
     if samples == 0 {
-        return run_comparison_ordered(
-            id,
-            desc,
-            BenchConfig {
-                warmup_iters,
-                samples,
-                iters_per_sample: 1,
-            },
-            tol,
-            reversed,
-            || 0.0,
-            || 0.0,
-        );
+        return zero_sample_row(id, desc, tol);
     }
 
     if scale >= 5 {
@@ -1298,10 +1247,6 @@ fn eval_suite_181_sota(fx: &Suite181Fixture, theta_in: &[f64]) -> (f64, Vec<f64>
     (loss, grad, poly_summary)
 }
 
-pub fn benchmark_discontinuous_lrm_gamma_dml(scale: usize) -> ComparisonRow {
-    benchmark_discontinuous_lrm_gamma_dml_ordered(scale, false)
-}
-
 pub fn benchmark_discontinuous_lrm_gamma_dml_ordered(
     scale: usize,
     reversed: bool,
@@ -1311,19 +1256,7 @@ pub fn benchmark_discontinuous_lrm_gamma_dml_ordered(
     let tol = 1e-5;
     let (warmup_iters, samples) = configured_counts(2, 7);
     if samples == 0 {
-        return run_comparison_ordered(
-            id,
-            desc,
-            BenchConfig {
-                warmup_iters,
-                samples,
-                iters_per_sample: 1,
-            },
-            tol,
-            reversed,
-            || 0.0,
-            || 0.0,
-        );
+        return zero_sample_row(id, desc, tol);
     }
 
     let fx = build_suite_181_fixture(scale >= 5);
@@ -1373,9 +1306,7 @@ pub fn benchmark_discontinuous_lrm_gamma_dml_ordered(
         max_comp_diff <= tol,
         "Suite 181 component parity failed: max_comp_diff={max_comp_diff:.3e}"
     );
-    row.max_abs_diff = row.max_abs_diff.max(max_comp_diff);
-    row.parity_diff = row.max_abs_diff;
-    row.parity_ok = row.parity_diff.is_finite() && row.parity_diff <= tol;
+    patch_row_parity(&mut row, max_comp_diff);
     row
 }
 
@@ -1669,10 +1600,6 @@ fn eval_suite_182_sota(fx: &Suite182Fixture, params: [f64; 4]) -> [f64; 7] {
     ]
 }
 
-pub fn benchmark_signature_primal_dual_stopping(scale: usize) -> ComparisonRow {
-    benchmark_signature_primal_dual_stopping_ordered(scale, false)
-}
-
 pub fn benchmark_signature_primal_dual_stopping_ordered(
     scale: usize,
     reversed: bool,
@@ -1682,19 +1609,7 @@ pub fn benchmark_signature_primal_dual_stopping_ordered(
     let tol = 5e-3;
     let (warmup_iters, samples) = configured_counts(2, 7);
     if samples == 0 {
-        return run_comparison_ordered(
-            id,
-            desc,
-            BenchConfig {
-                warmup_iters,
-                samples,
-                iters_per_sample: 1,
-            },
-            tol,
-            reversed,
-            || 0.0,
-            || 0.0,
-        );
+        return zero_sample_row(id, desc, tol);
     }
 
     let fx = build_suite_182_fixture(scale >= 5);
@@ -1746,8 +1661,14 @@ pub fn benchmark_signature_primal_dual_stopping_ordered(
         max_comp_diff <= tol,
         "Suite 182 component parity failed: max_comp_diff={max_comp_diff:.3e}, base={comp_b:?}, sota={comp_s:?}"
     );
-    row.max_abs_diff = row.max_abs_diff.max(max_comp_diff);
-    row.parity_diff = row.max_abs_diff;
-    row.parity_ok = row.parity_diff.is_finite() && row.parity_diff <= tol;
+    patch_row_parity(&mut row, max_comp_diff);
     row
+}
+
+def_ordered_forwarders! {
+    benchmark_qis_spectral_shrinkage_loewner_ad => benchmark_qis_spectral_shrinkage_loewner_ad_ordered,
+    benchmark_schur_nco_bridge_kkt_ift => benchmark_schur_nco_bridge_kkt_ift_ordered,
+    benchmark_volterra_propagator_spectral_glft => benchmark_volterra_propagator_spectral_glft_ordered,
+    benchmark_discontinuous_lrm_gamma_dml => benchmark_discontinuous_lrm_gamma_dml_ordered,
+    benchmark_signature_primal_dual_stopping => benchmark_signature_primal_dual_stopping_ordered,
 }

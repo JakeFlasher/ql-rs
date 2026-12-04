@@ -427,31 +427,62 @@ pub struct QccpClearingFrtbDecisionV17 {
     pub rank: usize,
 }
 
-/// Opaque outward-rounded IEEE-754 enclosure. Values can only be constructed by
-/// the interval evaluator in this module, preventing forged proof endpoints.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct QccpClearingFrtbBoundV17 {
-    lo: f64,
-    hi: f64,
+macro_rules! define_outward_bound {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub struct $name {
+            lo: f64,
+            hi: f64,
+        }
+
+        impl $name {
+            #[inline]
+            pub fn lo(self) -> f64 {
+                self.lo
+            }
+
+            #[inline]
+            pub fn hi(self) -> f64 {
+                self.hi
+            }
+
+            #[inline]
+            pub fn endpoints(self) -> (f64, f64) {
+                (self.lo, self.hi)
+            }
+
+            #[inline]
+            pub fn contains(self, x: f64) -> bool {
+                x.is_finite() && self.lo <= x && x <= self.hi
+            }
+
+            #[inline]
+            fn from_outward_result<E>(
+                value: f64,
+                non_finite_val: impl FnOnce() -> E,
+                non_finite_end: impl FnOnce() -> E,
+            ) -> Result<Self, E> {
+                if !value.is_finite() {
+                    return Err(non_finite_val());
+                }
+                let lo = value.next_down();
+                let hi = value.next_up();
+                if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                    return Err(non_finite_end());
+                }
+                Ok(Self { lo, hi })
+            }
+        }
+    };
 }
+pub(super) use define_outward_bound;
 
-impl QccpClearingFrtbBoundV17 {
-    pub fn lo(self) -> f64 {
-        self.lo
-    }
-
-    pub fn hi(self) -> f64 {
-        self.hi
-    }
-
-    pub fn endpoints(self) -> (f64, f64) {
-        (self.lo, self.hi)
-    }
-
-    pub fn contains(self, x: f64) -> bool {
-        x.is_finite() && self.lo <= x && x <= self.hi
-    }
-}
+define_outward_bound!(
+    /// Opaque outward-rounded IEEE-754 enclosure. Values can only be constructed by
+    /// the interval evaluator in this module, preventing forged proof endpoints.
+    QccpClearingFrtbBoundV17
+);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QccpClearingFrtbWinnerV17<const Q: usize> {
@@ -545,11 +576,7 @@ pub(super) fn map_xva_leaf_err(err: FrtbSbmQccpErrorV17) -> QccpClearingFrtbBnbE
 
 #[inline]
 pub(super) fn canonical_f64_bits(x: f64) -> u64 {
-    if x == 0.0 {
-        0.0_f64.to_bits()
-    } else {
-        x.to_bits()
-    }
+    crate::dag::canonical_f64_bits(x)
 }
 
 #[inline]
@@ -681,6 +708,153 @@ impl Fnv1a64 {
     pub(super) fn finish(self) -> u64 {
         self.0
     }
+
+    pub(super) fn write_context_digest<const Q: usize>(
+        &mut self,
+        ctx: &QccpClearingFrtbContextV17,
+    ) {
+        self.write_usize(Q);
+        let (y, m, d) = ctx.as_of.ymd();
+        self.write_i32(y);
+        self.write_u8(m);
+        self.write_u8(d);
+        self.write_str(&ctx.scenario_tag);
+        self.write_str(&ctx.reporting_currency);
+        self.write_str(&ctx.parameter_version);
+        self.write_usize(ctx.quotes.len());
+        for q in &ctx.quotes {
+            self.write_str(&q.id);
+            self.write_f64(q.raw_value);
+            self.write_f64(q.unit);
+            self.write_f64(q.display_bump);
+        }
+    }
+
+    pub(super) fn write_sbm_digest(&mut self, sbm: &FrtbSbmSpecV17<f64>) {
+        self.write_u8(match sbm.profile {
+            FrtbSbmRegulatoryProfileV17::BaselMar21 => 1,
+            FrtbSbmRegulatoryProfileV17::NfraOrder4Annex14V17 => 2,
+        });
+        self.write_usize(sbm.buckets.len());
+        for b in &sbm.buckets {
+            self.write_u8(risk_class_tag(b.risk_class));
+            self.write_u32(b.bucket_id);
+            self.write_f64_slice(&b.delta_sensitivities);
+            self.write_f64_slice(&b.delta_risk_weights);
+            self.write_f64_slice(&b.vega_sensitivities);
+            self.write_f64_slice(&b.vega_risk_weights);
+            self.write_f64_slice(&b.curvature_up_pnl);
+            self.write_f64_slice(&b.curvature_down_pnl);
+            self.write_f64_slice(&b.curvature_shock_weights);
+            self.write_f64_slice(&b.intra_bucket_corr);
+        }
+        self.write_usize(sbm.inter_bucket_corr.len());
+        for c in &sbm.inter_bucket_corr {
+            self.write_u8(risk_class_tag(c.risk_class));
+            self.write_u32(c.left_bucket);
+            self.write_u32(c.right_bucket);
+            self.write_f64(c.rho);
+        }
+        self.write_f64_slice(&sbm.exotic_residual_notionals);
+        self.write_f64_slice(&sbm.other_residual_notionals);
+    }
+
+    pub(super) fn write_qccp_digest(&mut self, qccp: &QccpSpecV17<f64>) {
+        self.write_u8(match qccp.profile {
+            QccpRegulatoryProfileV17::BaselCre54 => 1,
+            QccpRegulatoryProfileV17::NfraOrder4Annex10V17 => 2,
+        });
+        self.write_usize(qccp.accounts.len());
+        for a in &qccp.accounts {
+            self.write_str(&a.account_id);
+            self.write_str(&a.member_id);
+            self.write_u8(match a.identity {
+                QccpSubAccountIdentityV17::Client => 1,
+                QccpSubAccountIdentityV17::House => 2,
+            });
+            self.write_f64(a.ead);
+            match a.client_protection {
+                None => self.write_u8(0),
+                Some(QccpClientProtectionV17::Protected) => self.write_u8(1),
+                Some(QccpClientProtectionV17::Unprotected) => self.write_u8(2),
+            }
+        }
+        self.write_usize(qccp.default_funds.len());
+        for df in &qccp.default_funds {
+            self.write_str(&df.member_id);
+            self.write_f64(df.member_prefunded);
+            self.write_f64(df.ccp_own_prefunded);
+        }
+        match qccp.non_qccp_cap {
+            None => self.write_u8(0),
+            Some(c) => {
+                self.write_u8(1);
+                self.write_f64(c);
+            }
+        }
+    }
+
+    pub(super) fn write_routes_digest(&mut self, routes: &[QccpClearingFrtbRouteV17]) {
+        self.write_usize(routes.len());
+        for &r in routes {
+            self.write_u8(match r {
+                QccpClearingFrtbRouteV17::Bilateral => 1,
+                QccpClearingFrtbRouteV17::Qccp => 2,
+            });
+        }
+    }
+
+    pub(super) fn write_books_and_lots_digest(
+        &mut self,
+        books: &[QccpClearingFrtbBookV17],
+        compression_lots: &[u32],
+    ) {
+        self.write_usize(books.len());
+        for &b in books {
+            self.write_u8(match b {
+                QccpClearingFrtbBookV17::Trading => 1,
+                QccpClearingFrtbBookV17::Banking => 2,
+            });
+        }
+        self.write_usize(compression_lots.len());
+        for &lot in compression_lots {
+            self.write_u32(lot);
+        }
+    }
+
+    pub(super) fn write_clearing_tail_axes_digest(
+        &mut self,
+        quote_hedges: &[Vec<f64>],
+        client_account_routes: &[Option<usize>],
+        default_fund_routes: &[usize],
+        capital_cap: Option<f64>,
+    ) {
+        self.write_usize(quote_hedges.len());
+        for hedge in quote_hedges {
+            self.write_f64_slice(hedge);
+        }
+        self.write_usize(client_account_routes.len());
+        for &acct in client_account_routes {
+            match acct {
+                None => self.write_u8(0),
+                Some(i) => {
+                    self.write_u8(1);
+                    self.write_usize(i);
+                }
+            }
+        }
+        self.write_usize(default_fund_routes.len());
+        for &df in default_fund_routes {
+            self.write_usize(df);
+        }
+        match capital_cap {
+            None => self.write_u8(0),
+            Some(c) => {
+                self.write_u8(1);
+                self.write_f64(c);
+            }
+        }
+    }
 }
 
 pub(super) fn risk_class_tag(c: FrtbSbmRiskClassV17) -> u8 {
@@ -698,146 +872,48 @@ fn digest<const Q: usize>(
     axes: &QccpClearingFrtbAxesV17,
 ) -> u64 {
     let mut h = Fnv1a64::new();
-    h.write_usize(Q);
-    let (y, m, d) = spec.context.as_of.ymd();
-    h.write_i32(y);
-    h.write_u8(m);
-    h.write_u8(d);
-    h.write_str(&spec.context.scenario_tag);
-    h.write_str(&spec.context.reporting_currency);
-    h.write_str(&spec.context.parameter_version);
-    h.write_usize(spec.context.quotes.len());
-    for q in &spec.context.quotes {
-        h.write_str(&q.id);
-        h.write_f64(q.raw_value);
-        h.write_f64(q.unit);
-        h.write_f64(q.display_bump);
-    }
-
-    h.write_u8(match spec.sbm.profile {
-        FrtbSbmRegulatoryProfileV17::BaselMar21 => 1,
-        FrtbSbmRegulatoryProfileV17::NfraOrder4Annex14V17 => 2,
-    });
-    h.write_usize(spec.sbm.buckets.len());
-    for b in &spec.sbm.buckets {
-        h.write_u8(risk_class_tag(b.risk_class));
-        h.write_u32(b.bucket_id);
-        h.write_f64_slice(&b.delta_sensitivities);
-        h.write_f64_slice(&b.delta_risk_weights);
-        h.write_f64_slice(&b.vega_sensitivities);
-        h.write_f64_slice(&b.vega_risk_weights);
-        h.write_f64_slice(&b.curvature_up_pnl);
-        h.write_f64_slice(&b.curvature_down_pnl);
-        h.write_f64_slice(&b.curvature_shock_weights);
-        h.write_f64_slice(&b.intra_bucket_corr);
-    }
-    h.write_usize(spec.sbm.inter_bucket_corr.len());
-    for c in &spec.sbm.inter_bucket_corr {
-        h.write_u8(risk_class_tag(c.risk_class));
-        h.write_u32(c.left_bucket);
-        h.write_u32(c.right_bucket);
-        h.write_f64(c.rho);
-    }
-    h.write_f64_slice(&spec.sbm.exotic_residual_notionals);
-    h.write_f64_slice(&spec.sbm.other_residual_notionals);
-
-    h.write_u8(match spec.qccp.profile {
-        QccpRegulatoryProfileV17::BaselCre54 => 1,
-        QccpRegulatoryProfileV17::NfraOrder4Annex10V17 => 2,
-    });
-    h.write_usize(spec.qccp.accounts.len());
-    for a in &spec.qccp.accounts {
-        h.write_str(&a.account_id);
-        h.write_str(&a.member_id);
-        h.write_u8(match a.identity {
-            QccpSubAccountIdentityV17::Client => 1,
-            QccpSubAccountIdentityV17::House => 2,
-        });
-        h.write_f64(a.ead);
-        match a.client_protection {
-            None => h.write_u8(0),
-            Some(QccpClientProtectionV17::Protected) => h.write_u8(1),
-            Some(QccpClientProtectionV17::Unprotected) => h.write_u8(2),
-        }
-    }
-    h.write_usize(spec.qccp.default_funds.len());
-    for df in &spec.qccp.default_funds {
-        h.write_str(&df.member_id);
-        h.write_f64(df.member_prefunded);
-        h.write_f64(df.ccp_own_prefunded);
-    }
-    match spec.qccp.non_qccp_cap {
-        None => h.write_u8(0),
-        Some(c) => {
-            h.write_u8(1);
-            h.write_f64(c);
-        }
-    }
-
-    h.write_usize(axes.routes.len());
-    for &r in &axes.routes {
-        h.write_u8(match r {
-            QccpClearingFrtbRouteV17::Bilateral => 1,
-            QccpClearingFrtbRouteV17::Qccp => 2,
-        });
-    }
-    h.write_usize(axes.books.len());
-    for &b in &axes.books {
-        h.write_u8(match b {
-            QccpClearingFrtbBookV17::Trading => 1,
-            QccpClearingFrtbBookV17::Banking => 2,
-        });
-    }
-    h.write_usize(axes.compression_lots.len());
-    for &lot in &axes.compression_lots {
-        h.write_u32(lot);
-    }
-    h.write_usize(axes.quote_hedges.len());
-    for hedge in &axes.quote_hedges {
-        h.write_f64_slice(hedge);
-    }
-    h.write_usize(axes.client_account_routes.len());
-    for &acct in &axes.client_account_routes {
-        match acct {
-            None => h.write_u8(0),
-            Some(i) => {
-                h.write_u8(1);
-                h.write_usize(i);
-            }
-        }
-    }
-    h.write_usize(axes.default_fund_routes.len());
-    for &df in &axes.default_fund_routes {
-        h.write_usize(df);
-    }
-    match spec.capital_cap {
-        None => h.write_u8(0),
-        Some(c) => {
-            h.write_u8(1);
-            h.write_f64(c);
-        }
-    }
+    h.write_context_digest::<Q>(&spec.context);
+    h.write_sbm_digest(&spec.sbm);
+    h.write_qccp_digest(&spec.qccp);
+    h.write_routes_digest(&axes.routes);
+    h.write_books_and_lots_digest(&axes.books, &axes.compression_lots);
+    h.write_clearing_tail_axes_digest(
+        &axes.quote_hedges,
+        &axes.client_account_routes,
+        &axes.default_fund_routes,
+        spec.capital_cap,
+    );
     h.finish()
 }
 
-pub fn prepare_qccp_clearing_frtb_bnb_v17<const Q: usize>(
-    spec: &QccpClearingFrtbBnbSpecV17<Q>,
-) -> Result<PreparedQccpClearingFrtbBnbV17<Q>, QccpClearingFrtbBnbErrorV17> {
+pub(super) fn validate_context_and_hedges<const Q: usize>(
+    context: &QccpClearingFrtbContextV17,
+    quote_hedges: &[Vec<f64>],
+    trim_meta: bool,
+    trim_id: bool,
+) -> Result<(), QccpClearingFrtbBnbErrorV17> {
     if Q == 0 {
         return invalid("at least one quote coordinate is required");
     }
-    if spec.context.quotes.len() != Q {
+    if context.quotes.len() != Q {
         return invalid(format!(
             "context has {} quotes, expected {Q}",
-            spec.context.quotes.len()
+            context.quotes.len()
         ));
     }
-    if spec.context.scenario_tag.is_empty() || spec.context.parameter_version.is_empty() {
+    let is_blank = |s: &str, trim: bool| {
+        if trim {
+            s.trim().is_empty()
+        } else {
+            s.is_empty()
+        }
+    };
+    if is_blank(&context.scenario_tag, trim_meta) || is_blank(&context.parameter_version, trim_meta)
+    {
         return invalid("scenario_tag and parameter_version must be non-empty");
     }
-    if spec.context.reporting_currency.len() != 3
-        || !spec
-            .context
+    if context.reporting_currency.len() != 3
+        || !context
             .reporting_currency
             .bytes()
             .all(|b| b.is_ascii_uppercase())
@@ -845,14 +921,14 @@ pub fn prepare_qccp_clearing_frtb_bnb_v17<const Q: usize>(
         return invalid("reporting_currency must be a three-letter ISO-shaped code");
     }
     let mut quote_ids = BTreeSet::new();
-    for q in &spec.context.quotes {
+    for q in &context.quotes {
         if ![q.raw_value, q.unit, q.display_bump]
             .iter()
             .all(|x| x.is_finite())
         {
             return non_finite("non-finite quote coordinate");
         }
-        if q.id.is_empty()
+        if is_blank(&q.id, trim_id)
             || !quote_ids.insert(q.id.as_str())
             || q.unit <= 0.0
             || q.display_bump <= 0.0
@@ -860,7 +936,7 @@ pub fn prepare_qccp_clearing_frtb_bnb_v17<const Q: usize>(
             return invalid("invalid quote coordinate");
         }
     }
-    for hedge in &spec.axes.quote_hedges {
+    for hedge in quote_hedges {
         if hedge.len() != Q {
             return invalid("quote hedge dimension mismatch");
         }
@@ -868,38 +944,13 @@ pub fn prepare_qccp_clearing_frtb_bnb_v17<const Q: usize>(
             return non_finite("non-finite quote hedge coordinate");
         }
     }
-    let mut axes = spec.axes.clone();
-    axes.routes = dedup_routes(axes.routes);
-    axes.books = dedup_books(axes.books);
-    axes.compression_lots = dedup_lots(axes.compression_lots);
-    axes.client_account_routes = dedup_accounts(axes.client_account_routes);
-    axes.default_fund_routes = dedup_funds(axes.default_fund_routes);
-    axes.quote_hedges = dedup_hedges(axes.quote_hedges);
-    if axes.routes.is_empty()
-        || axes.books.is_empty()
-        || axes.compression_lots.is_empty()
-        || axes.quote_hedges.is_empty()
-        || axes.client_account_routes.is_empty()
-        || axes.default_fund_routes.is_empty()
-    {
-        return invalid("all six search axes must be non-empty");
-    }
-    let has_qccp_route = axes.routes.contains(&QccpClearingFrtbRouteV17::Qccp);
-    for &i in &axes.client_account_routes {
-        if let Some(i) = i
-            && i >= spec.qccp.accounts.len()
-        {
-            return invalid("client account route out of range");
-        }
-    }
-    if has_qccp_route || !spec.qccp.default_funds.is_empty() {
-        for &i in &axes.default_fund_routes {
-            if i >= spec.qccp.default_funds.len() {
-                return invalid("default-fund route out of range");
-            }
-        }
-    }
-    if let Some(cap) = spec.capital_cap {
+    Ok(())
+}
+
+pub(super) fn validate_capital_cap(
+    capital_cap: Option<f64>,
+) -> Result<(), QccpClearingFrtbBnbErrorV17> {
+    if let Some(cap) = capital_cap {
         if !cap.is_finite() {
             return non_finite("capital_cap must be finite");
         }
@@ -907,32 +958,47 @@ pub fn prepare_qccp_clearing_frtb_bnb_v17<const Q: usize>(
             return invalid("capital_cap must be non-negative");
         }
     }
-    let cardinality = checked_product([
-        axes.routes.len(),
-        axes.books.len(),
-        axes.compression_lots.len(),
-        axes.quote_hedges.len(),
-        axes.client_account_routes.len(),
-        axes.default_fund_routes.len(),
-    ])?;
-    if cardinality == 0 {
-        return invalid("empty topology");
-    }
+    Ok(())
+}
 
-    let sbm_report =
-        try_compute_frtb_sbm_v17(&spec.sbm).map_err(|e| map_xva_prepare_err("invalid SBM", e))?;
+pub(super) fn validate_qccp_route_axes(
+    qccp: &QccpSpecV17<f64>,
+    has_qccp_route: bool,
+    client_account_routes: &[Option<usize>],
+    default_fund_routes: &[usize],
+) -> Result<(), QccpClearingFrtbBnbErrorV17> {
+    for &i in client_account_routes {
+        if let Some(i) = i
+            && i >= qccp.accounts.len()
+        {
+            return invalid("client account route out of range");
+        }
+    }
+    if has_qccp_route || !qccp.default_funds.is_empty() {
+        for &i in default_fund_routes {
+            if i >= qccp.default_funds.len() {
+                return invalid("default-fund route out of range");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn compile_qccp_member_groups(
+    qccp: &QccpSpecV17<f64>,
+    has_qccp_route: bool,
+) -> Result<(Vec<PreparedMemberGroup>, f64), QccpClearingFrtbBnbErrorV17> {
     let mut qccp_groups = Vec::new();
-    let mut qccp_ccp_prefunded = 0.0;
+    let mut qccp_ccp_prefunded = 0.0_f64;
     if has_qccp_route {
-        let _ =
-            try_compute_qccp_v17(&spec.qccp).map_err(|e| map_xva_prepare_err("invalid QCCP", e))?;
+        let _ = try_compute_qccp_v17(qccp).map_err(|e| map_xva_prepare_err("invalid QCCP", e))?;
         let mut funds = BTreeMap::new();
-        for d in &spec.qccp.default_funds {
+        for d in &qccp.default_funds {
             qccp_ccp_prefunded = d.ccp_own_prefunded;
             funds.insert(d.member_id.clone(), d.member_prefunded);
         }
         let mut by_member: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (idx, a) in spec.qccp.accounts.iter().enumerate() {
+        for (idx, a) in qccp.accounts.iter().enumerate() {
             by_member.entry(a.member_id.clone()).or_default().push(idx);
         }
         for (m, idxs) in by_member {
@@ -942,17 +1008,25 @@ pub fn prepare_qccp_clearing_frtb_bnb_v17<const Q: usize>(
             });
         }
     }
+    Ok((qccp_groups, qccp_ccp_prefunded))
+}
 
-    let mut u_per_hedge = Vec::with_capacity(axes.quote_hedges.len());
-    let mut hedge_quad_per_hedge = Vec::with_capacity(axes.quote_hedges.len());
+pub(super) type PrecompiledQuoteHedges = (Vec<Vec<Iv>>, Vec<Iv>, usize);
+
+pub(super) fn precompile_quote_hedges<const Q: usize>(
+    context: &QccpClearingFrtbContextV17,
+    quote_hedges: &[Vec<f64>],
+) -> Result<PrecompiledQuoteHedges, QccpClearingFrtbBnbErrorV17> {
+    let mut u_per_hedge = Vec::with_capacity(quote_hedges.len());
+    let mut hedge_quad_per_hedge = Vec::with_capacity(quote_hedges.len());
     let mut best_hedge_idx = 0usize;
     let mut best_hedge_cost = f64::INFINITY;
-    for (h_idx, hedge) in axes.quote_hedges.iter().enumerate() {
+    for (h_idx, hedge) in quote_hedges.iter().enumerate() {
         let mut row = Vec::with_capacity(Q);
         let mut quad_iv = Iv::point(0.0);
         let mut quad_scalar = 0.0_f64;
         for (k, &hk) in hedge.iter().enumerate() {
-            let quote = &spec.context.quotes[k];
+            let quote = &context.quotes[k];
             let shifted_scalar = quote.raw_value + hk;
             let u_scalar = shifted_scalar / quote.unit;
             if !u_scalar.is_finite() {
@@ -974,6 +1048,54 @@ pub fn prepare_qccp_clearing_frtb_bnb_v17<const Q: usize>(
         u_per_hedge.push(row);
         hedge_quad_per_hedge.push(quad_iv);
     }
+    Ok((u_per_hedge, hedge_quad_per_hedge, best_hedge_idx))
+}
+
+pub fn prepare_qccp_clearing_frtb_bnb_v17<const Q: usize>(
+    spec: &QccpClearingFrtbBnbSpecV17<Q>,
+) -> Result<PreparedQccpClearingFrtbBnbV17<Q>, QccpClearingFrtbBnbErrorV17> {
+    validate_context_and_hedges::<Q>(&spec.context, &spec.axes.quote_hedges, false, false)?;
+    let mut axes = spec.axes.clone();
+    axes.routes = dedup_routes(axes.routes);
+    axes.books = dedup_books(axes.books);
+    axes.compression_lots = dedup_lots(axes.compression_lots);
+    axes.client_account_routes = dedup_accounts(axes.client_account_routes);
+    axes.default_fund_routes = dedup_funds(axes.default_fund_routes);
+    axes.quote_hedges = dedup_hedges(axes.quote_hedges);
+    if axes.routes.is_empty()
+        || axes.books.is_empty()
+        || axes.compression_lots.is_empty()
+        || axes.quote_hedges.is_empty()
+        || axes.client_account_routes.is_empty()
+        || axes.default_fund_routes.is_empty()
+    {
+        return invalid("all six search axes must be non-empty");
+    }
+    let has_qccp_route = axes.routes.contains(&QccpClearingFrtbRouteV17::Qccp);
+    validate_qccp_route_axes(
+        &spec.qccp,
+        has_qccp_route,
+        &axes.client_account_routes,
+        &axes.default_fund_routes,
+    )?;
+    validate_capital_cap(spec.capital_cap)?;
+    let cardinality = checked_product([
+        axes.routes.len(),
+        axes.books.len(),
+        axes.compression_lots.len(),
+        axes.quote_hedges.len(),
+        axes.client_account_routes.len(),
+        axes.default_fund_routes.len(),
+    ])?;
+    if cardinality == 0 {
+        return invalid("empty topology");
+    }
+
+    let sbm_report =
+        try_compute_frtb_sbm_v17(&spec.sbm).map_err(|e| map_xva_prepare_err("invalid SBM", e))?;
+    let (qccp_groups, qccp_ccp_prefunded) = compile_qccp_member_groups(&spec.qccp, has_qccp_route)?;
+    let (u_per_hedge, hedge_quad_per_hedge, best_hedge_idx) =
+        precompile_quote_hedges::<Q>(&spec.context, &axes.quote_hedges)?;
 
     let topology_digest = digest(spec, &axes);
     Ok(PreparedQccpClearingFrtbBnbV17 {
@@ -1039,19 +1161,11 @@ fn decode<const Q: usize>(
 }
 
 fn outward(value: f64) -> Result<QccpClearingFrtbBoundV17, QccpClearingFrtbBnbErrorV17> {
-    if !value.is_finite() {
-        return Err(QccpClearingFrtbBnbErrorV17::UncertifiedBound(
-            "non-finite leaf value".into(),
-        ));
-    }
-    let lo = value.next_down();
-    let hi = value.next_up();
-    if !lo.is_finite() || !hi.is_finite() || lo > hi {
-        return Err(QccpClearingFrtbBnbErrorV17::UncertifiedBound(
-            "non-finite outward endpoint".into(),
-        ));
-    }
-    Ok(QccpClearingFrtbBoundV17 { lo, hi })
+    QccpClearingFrtbBoundV17::from_outward_result(
+        value,
+        || QccpClearingFrtbBnbErrorV17::UncertifiedBound("non-finite leaf value".into()),
+        || QccpClearingFrtbBnbErrorV17::UncertifiedBound("non-finite outward endpoint".into()),
+    )
 }
 
 #[inline]
@@ -1118,17 +1232,16 @@ struct GenericLeafEval<T: Real> {
 }
 
 #[inline(never)]
-fn eval_leaf_generic<T: Real, const Q: usize>(
-    p: &PreparedQccpClearingFrtbBnbV17<Q>,
-    decision: &QccpClearingFrtbDecisionV17,
+pub(super) fn build_quote_pullback<T: Real, const Q: usize>(
+    context: &QccpClearingFrtbContextV17,
+    hedge_coordinates: &[f64],
     seed_quote: impl Fn(f64, usize) -> T,
-) -> Result<Box<GenericLeafEval<T>>, QccpClearingFrtbBnbErrorV17> {
+) -> Result<(Vec<T>, Box<T>), QccpClearingFrtbBnbErrorV17> {
     let mut u = Vec::with_capacity(Q);
-    let mut hedge_quad = T::zero();
-    for (k, (&hk, quote)) in decision
-        .quote_hedge_coordinates
+    let mut hedge_quad = Box::new(T::zero());
+    for (k, (&hk, quote)) in hedge_coordinates
         .iter()
-        .zip(p.context.quotes.iter())
+        .zip(context.quotes.iter())
         .enumerate()
     {
         let qk = seed_quote(quote.raw_value, k);
@@ -1139,17 +1252,21 @@ fn eval_leaf_generic<T: Real, const Q: usize>(
                 "quote pullback overflow".into(),
             ));
         }
-        hedge_quad += (uk * uk) * 1.0e-6;
+        *hedge_quad += (uk * uk) * 1.0e-6;
         u.push(uk);
     }
+    Ok((u, hedge_quad))
+}
 
-    let comp_scale = compression_scale(decision.compression_lot);
-    let comp_cost = compression_cost(decision.compression_lot);
-    let (book_scale, book_cost) = book_scale_and_cost(decision.book);
+#[inline(never)]
+pub(super) fn build_sbm_spec<T: Real, const Q: usize>(
+    sbm: &FrtbSbmSpecV17<f64>,
+    u: &[T],
+    comp_scale: f64,
+    book_scale: f64,
+) -> FrtbSbmSpecV17<T> {
     let pos_scale = comp_scale * book_scale;
-
-    let buckets = p
-        .sbm
+    let buckets = sbm
         .buckets
         .iter()
         .enumerate()
@@ -1197,8 +1314,7 @@ fn eval_leaf_generic<T: Real, const Q: usize>(
         })
         .collect();
 
-    let inter_bucket_corr = p
-        .sbm
+    let inter_bucket_corr = sbm
         .inter_bucket_corr
         .iter()
         .map(|c| FrtbSbmInterBucketCorrelationV17 {
@@ -1209,81 +1325,114 @@ fn eval_leaf_generic<T: Real, const Q: usize>(
         })
         .collect();
 
-    let sbm_spec = FrtbSbmSpecV17 {
-        profile: p.sbm.profile,
+    FrtbSbmSpecV17 {
+        profile: sbm.profile,
         buckets,
         inter_bucket_corr,
-        exotic_residual_notionals: p
-            .sbm
+        exotic_residual_notionals: sbm
             .exotic_residual_notionals
             .iter()
             .map(|&x| T::from_f64(x))
             .collect(),
-        other_residual_notionals: p
-            .sbm
+        other_residual_notionals: sbm
             .other_residual_notionals
             .iter()
             .map(|&x| T::from_f64(x))
             .collect(),
-    };
+    }
+}
+
+#[inline(never)]
+pub(super) fn build_qccp_spec<T: Real, const Q: usize>(
+    qccp: &QccpSpecV17<f64>,
+    route: QccpClearingFrtbRouteV17,
+    client_account_route: Option<usize>,
+    default_fund_route: usize,
+    u: &[T],
+    comp_scale: f64,
+) -> Option<QccpSpecV17<T>> {
+    if route != QccpClearingFrtbRouteV17::Qccp {
+        return None;
+    }
+    let df_scale = default_fund_scale(default_fund_route);
+    let accounts = qccp
+        .accounts
+        .iter()
+        .enumerate()
+        .map(|(a_idx, a)| {
+            let w = account_route_weight(a_idx, client_account_route);
+            let uk = u[a_idx % Q];
+            let ead = T::from_f64(a.ead * comp_scale * w) * (T::one() + (uk * uk) * 1.0e-8);
+            QccpAccountEadV17 {
+                account_id: a.account_id.clone(),
+                member_id: a.member_id.clone(),
+                identity: a.identity,
+                ead,
+                client_protection: a.client_protection,
+            }
+        })
+        .collect();
+    let default_funds = qccp
+        .default_funds
+        .iter()
+        .map(|df| QccpDefaultFundV17 {
+            member_id: df.member_id.clone(),
+            member_prefunded: T::from_f64(df.member_prefunded * df_scale),
+            ccp_own_prefunded: T::from_f64(df.ccp_own_prefunded),
+        })
+        .collect();
+    Some(QccpSpecV17 {
+        profile: qccp.profile,
+        accounts,
+        default_funds,
+        non_qccp_cap: qccp.non_qccp_cap.map(T::from_f64),
+    })
+}
+
+#[inline(never)]
+fn eval_leaf_generic<T: Real, const Q: usize>(
+    p: &PreparedQccpClearingFrtbBnbV17<Q>,
+    decision: &QccpClearingFrtbDecisionV17,
+    seed_quote: impl Fn(f64, usize) -> T,
+) -> Result<Box<GenericLeafEval<T>>, QccpClearingFrtbBnbErrorV17> {
+    let (u, hedge_quad) =
+        build_quote_pullback::<T, Q>(&p.context, &decision.quote_hedge_coordinates, seed_quote)?;
+
+    let comp_scale = compression_scale(decision.compression_lot);
+    let comp_cost = compression_cost(decision.compression_lot);
+    let (book_scale, book_cost) = book_scale_and_cost(decision.book);
+
+    let sbm_spec = build_sbm_spec::<T, Q>(&p.sbm, &u, comp_scale, book_scale);
     let sbm_report = try_compute_frtb_sbm_v17(&sbm_spec).map_err(map_xva_leaf_err)?;
     let bilateral = sbm_report.charge + sbm_report.rrao.total;
 
-    let (qccp, qccp_report, route_capital, cap_status) =
-        if decision.route == QccpClearingFrtbRouteV17::Qccp {
-            let df_scale = default_fund_scale(decision.default_fund_route);
-            let accounts = p
-                .qccp
-                .accounts
-                .iter()
-                .enumerate()
-                .map(|(a_idx, a)| {
-                    let w = account_route_weight(a_idx, decision.client_account_route);
-                    let uk = u[a_idx % Q];
-                    let ead = T::from_f64(a.ead * comp_scale * w) * (T::one() + (uk * uk) * 1.0e-8);
-                    QccpAccountEadV17 {
-                        account_id: a.account_id.clone(),
-                        member_id: a.member_id.clone(),
-                        identity: a.identity,
-                        ead,
-                        client_protection: a.client_protection,
-                    }
-                })
-                .collect();
-            let default_funds = p
-                .qccp
-                .default_funds
-                .iter()
-                .map(|df| QccpDefaultFundV17 {
-                    member_id: df.member_id.clone(),
-                    member_prefunded: T::from_f64(df.member_prefunded * df_scale),
-                    ccp_own_prefunded: T::from_f64(df.ccp_own_prefunded),
-                })
-                .collect();
-            let qccp_spec = QccpSpecV17 {
-                profile: p.qccp.profile,
-                accounts,
-                default_funds,
-                non_qccp_cap: p.qccp.non_qccp_cap.map(T::from_f64),
-            };
-            let q_rep = try_compute_qccp_v17(&qccp_spec).map_err(map_xva_leaf_err)?;
-            let q_cap = bilateral + q_rep.total_k_cm;
-            let status = if q_rep.cap_applied {
-                QccpClearingFrtbCapStatusV17::CapApplied
-            } else {
-                QccpClearingFrtbCapStatusV17::NotCapped
-            };
-            (Some(q_cap), Some(q_rep), q_cap, status)
+    let (qccp, qccp_report, route_capital, cap_status) = if let Some(qccp_spec) =
+        build_qccp_spec::<T, Q>(
+            &p.qccp,
+            decision.route,
+            decision.client_account_route,
+            decision.default_fund_route,
+            &u,
+            comp_scale,
+        ) {
+        let q_rep = try_compute_qccp_v17(&qccp_spec).map_err(map_xva_leaf_err)?;
+        let q_cap = bilateral + q_rep.total_k_cm;
+        let status = if q_rep.cap_applied {
+            QccpClearingFrtbCapStatusV17::CapApplied
         } else {
-            (
-                None,
-                None,
-                bilateral,
-                QccpClearingFrtbCapStatusV17::NotApplicable,
-            )
+            QccpClearingFrtbCapStatusV17::NotCapped
         };
+        (Some(q_cap), Some(q_rep), q_cap, status)
+    } else {
+        (
+            None,
+            None,
+            bilateral,
+            QccpClearingFrtbCapStatusV17::NotApplicable,
+        )
+    };
 
-    let objective = (route_capital + hedge_quad) + T::from_f64(comp_cost + book_cost);
+    let objective = (route_capital + *hedge_quad) + T::from_f64(comp_cost + book_cost);
     if !objective.all_lanes_finite()
         || !bilateral.all_lanes_finite()
         || qccp.as_ref().is_some_and(|q| !q.all_lanes_finite())
@@ -1304,7 +1453,7 @@ fn eval_leaf_generic<T: Real, const Q: usize>(
     }))
 }
 
-struct Leaf<const Q: usize> {
+pub(super) struct Leaf<const Q: usize> {
     decision: QccpClearingFrtbDecisionV17,
     objective: Dual2<Q>,
     objective_value: f64,
@@ -1320,34 +1469,29 @@ struct Leaf<const Q: usize> {
 }
 
 #[derive(Clone, Copy)]
-struct ScalarLeafNumbers {
+pub(super) struct ScalarLeafNumbers {
     objective: f64,
     bilateral: f64,
     sbm_charge: f64,
     qccp: Option<f64>,
 }
 
-enum ScalarLeafCheck {
-    Infeasible {
-        route_lo: f64,
-    },
-    Feasible {
-        numbers: ScalarLeafNumbers,
-        obj_bound: QccpClearingFrtbBoundV17,
-        bilateral_bound: QccpClearingFrtbBoundV17,
-        qccp_bound: Option<QccpClearingFrtbBoundV17>,
-    },
-}
+pub(super) type QccpScalarPayload = (
+    ScalarLeafNumbers,
+    QccpClearingFrtbBoundV17,
+    QccpClearingFrtbBoundV17,
+    Option<QccpClearingFrtbBoundV17>,
+);
 
 fn check_leaf_scalar<const Q: usize>(
     p: &PreparedQccpClearingFrtbBnbV17<Q>,
     decision: &QccpClearingFrtbDecisionV17,
-) -> Result<ScalarLeafCheck, QccpClearingFrtbBnbErrorV17> {
+) -> Result<ClearingScalarLeaf<QccpScalarPayload>, QccpClearingFrtbBnbErrorV17> {
     let eval = eval_leaf_generic::<f64, Q>(p, decision, |raw, _| raw)?;
     if let Some(cap) = p.capital_cap {
         let route_bound = outward(eval.route_capital)?;
         if route_bound.lo() > cap {
-            return Ok(ScalarLeafCheck::Infeasible {
+            return Ok(ClearingScalarLeaf::Infeasible {
                 route_lo: route_bound.lo(),
             });
         }
@@ -1355,16 +1499,16 @@ fn check_leaf_scalar<const Q: usize>(
     let obj_bound = outward(eval.objective)?;
     let bilateral_bound = outward(eval.bilateral)?;
     let qccp_bound = eval.qccp.map(outward).transpose()?;
-    Ok(ScalarLeafCheck::Feasible {
-        numbers: ScalarLeafNumbers {
-            objective: eval.objective,
-            bilateral: eval.bilateral,
-            sbm_charge: eval.sbm_report.charge,
-            qccp: eval.qccp,
-        },
-        obj_bound,
-        bilateral_bound,
-        qccp_bound,
+    let numbers = ScalarLeafNumbers {
+        objective: eval.objective,
+        bilateral: eval.bilateral,
+        sbm_charge: eval.sbm_report.charge,
+        qccp: eval.qccp,
+    };
+    Ok(ClearingScalarLeaf::Feasible {
+        obj: numbers.objective,
+        obj_lo: obj_bound.lo(),
+        payload: (numbers, obj_bound, bilateral_bound, qccp_bound),
     })
 }
 
@@ -1461,39 +1605,6 @@ fn lift_scalar_to_dual_leaf<const Q: usize>(
         cap_status,
         financial_bits_equal: bits_equal,
     }))
-}
-
-fn evaluate_leaf_outcome<const Q: usize>(
-    p: &PreparedQccpClearingFrtbBnbV17<Q>,
-    rank: usize,
-) -> Result<Result<Box<Leaf<Q>>, f64>, QccpClearingFrtbBnbErrorV17> {
-    if rank >= p.cardinality {
-        return invalid("rank outside prepared topology");
-    }
-    let decision = decode(p, rank);
-    match check_leaf_scalar(p, &decision)? {
-        ScalarLeafCheck::Infeasible { route_lo } => Ok(Err(route_lo)),
-        ScalarLeafCheck::Feasible {
-            numbers,
-            obj_bound,
-            bilateral_bound,
-            qccp_bound,
-        } => Ok(Ok(lift_scalar_to_dual_leaf(
-            p,
-            decision,
-            numbers,
-            obj_bound,
-            bilateral_bound,
-            qccp_bound,
-        )?)),
-    }
-}
-
-fn evaluate_leaf<const Q: usize>(
-    p: &PreparedQccpClearingFrtbBnbV17<Q>,
-    rank: usize,
-) -> Result<Option<Box<Leaf<Q>>>, QccpClearingFrtbBnbErrorV17> {
-    Ok(evaluate_leaf_outcome(p, rank)?.ok())
 }
 
 pub(super) trait DecisionTieBreak {
@@ -2102,7 +2213,7 @@ pub(super) fn iv_qccp_k_cm_spec<const Q: usize>(
 }
 
 #[derive(Clone, Copy)]
-struct BlockCoords {
+pub(super) struct BlockCoords {
     route_idx: usize,
     book_idx: usize,
     lot_idx: usize,
@@ -2111,6 +2222,30 @@ struct BlockCoords {
 struct SubtreeBounds {
     route_cap_lo: f64,
     obj_lo: f64,
+}
+
+pub(super) fn iv_fill_u_hull_and_hedge_quad<const Q: usize>(
+    u_per_hedge: &[Vec<Iv>],
+    hedge_quad_per_hedge: &[Iv],
+    h_range: Range<usize>,
+    scratch: &mut IvScratch,
+) -> Option<Iv> {
+    let mut min_hedge_quad_lo = f64::INFINITY;
+    let mut max_hedge_quad_hi = f64::NEG_INFINITY;
+    for k in 0..Q {
+        scratch.u_hull[k] = u_per_hedge[h_range.start][k];
+    }
+    for h_idx in h_range {
+        let Iv::Finite { lo, hi } = hedge_quad_per_hedge[h_idx] else {
+            return None;
+        };
+        min_hedge_quad_lo = min_hedge_quad_lo.min(lo);
+        max_hedge_quad_hi = max_hedge_quad_hi.max(hi);
+        for (dst, &src) in scratch.u_hull.iter_mut().zip(&u_per_hedge[h_idx]) {
+            *dst = dst.hull(src);
+        }
+    }
+    Some(Iv::raw(min_hedge_quad_lo, max_hedge_quad_hi))
 }
 
 fn iv_eval_subtree<const Q: usize>(
@@ -2124,22 +2259,12 @@ fn iv_eval_subtree<const Q: usize>(
     let route = p.axes.routes[block.route_idx];
     let book = p.axes.books[block.book_idx];
     let compression_lot = p.axes.compression_lots[block.lot_idx];
-    let mut min_hedge_quad_lo = f64::INFINITY;
-    let mut max_hedge_quad_hi = f64::NEG_INFINITY;
-    for k in 0..Q {
-        scratch.u_hull[k] = p.u_per_hedge[h_range.start][k];
-    }
-    for h_idx in h_range {
-        let Iv::Finite { lo, hi } = p.hedge_quad_per_hedge[h_idx] else {
-            return None;
-        };
-        min_hedge_quad_lo = min_hedge_quad_lo.min(lo);
-        max_hedge_quad_hi = max_hedge_quad_hi.max(hi);
-        for (dst, &src) in scratch.u_hull.iter_mut().zip(&p.u_per_hedge[h_idx]) {
-            *dst = dst.hull(src);
-        }
-    }
-    let hedge_quad_iv = Iv::raw(min_hedge_quad_lo, max_hedge_quad_hi);
+    let hedge_quad_iv = iv_fill_u_hull_and_hedge_quad::<Q>(
+        &p.u_per_hedge,
+        &p.hedge_quad_per_hedge,
+        h_range,
+        scratch,
+    )?;
 
     let comp_scale = compression_scale(compression_lot);
     let comp_cost = compression_cost(compression_lot);
@@ -2175,16 +2300,85 @@ fn iv_eval_subtree<const Q: usize>(
     }
 }
 
-struct BnbState<const Q: usize> {
+pub(super) enum ClearingScalarLeaf<P> {
+    Infeasible { route_lo: f64 },
+    Feasible { obj: f64, obj_lo: f64, payload: P },
+}
+
+pub(super) struct ClearingSearchSummary<L> {
+    pub(super) searched: usize,
+    pub(super) priced: usize,
+    pub(super) pruned: usize,
+    pub(super) uncertified: usize,
+    pub(super) status: QccpClearingFrtbSearchStatusV17,
+    pub(super) best: Option<L>,
+    pub(super) global_lo: Option<f64>,
+}
+
+pub(super) type BlockTieKey = [usize; 4];
+
+pub(super) trait ClearingSubtreeProblem<const Q: usize> {
+    type Block: Copy;
+    type Decision: DecisionTieBreak;
+    type ScalarPayload;
+    type Leaf;
+
+    fn cardinality(&self) -> usize;
+    fn capital_cap(&self) -> Option<f64>;
+    fn tail_axis_lens(&self) -> (usize, usize, usize);
+    fn best_hedge_idx(&self) -> usize;
+    fn hedge_quad_per_hedge(&self) -> &[Iv];
+    fn collect_blocks(&self) -> Vec<(Self::Block, BlockTieKey)>;
+    fn encode_indices(&self, block: Self::Block, h: usize, a: usize, f: usize) -> usize;
+    fn decode(&self, rank: usize) -> Self::Decision;
+    fn check_leaf_scalar(
+        &self,
+        decision: &Self::Decision,
+    ) -> Result<ClearingScalarLeaf<Self::ScalarPayload>, QccpClearingFrtbBnbErrorV17>;
+    fn lift_scalar_to_dual_leaf(
+        &self,
+        decision: Self::Decision,
+        payload: Self::ScalarPayload,
+    ) -> Result<Self::Leaf, QccpClearingFrtbBnbErrorV17>;
+    fn leaf_objective(&self, leaf: &Self::Leaf) -> f64;
+    fn leaf_interval_lo(&self, leaf: &Self::Leaf) -> f64;
+    fn leaf_decision<'a>(&self, leaf: &'a Self::Leaf) -> &'a Self::Decision;
+    fn iv_eval_subtree_bounds(
+        &self,
+        block: Self::Block,
+        h_range: Range<usize>,
+        a_range: Range<usize>,
+        f_range: Range<usize>,
+        scratch: &mut IvScratch,
+    ) -> Option<(f64, f64)>;
+}
+
+pub(super) fn evaluate_problem_leaf_outcome<const Q: usize, P: ClearingSubtreeProblem<Q>>(
+    p: &P,
+    rank: usize,
+) -> Result<Result<P::Leaf, f64>, QccpClearingFrtbBnbErrorV17> {
+    if rank >= p.cardinality() {
+        return invalid("rank outside prepared topology");
+    }
+    let decision = p.decode(rank);
+    match p.check_leaf_scalar(&decision)? {
+        ClearingScalarLeaf::Infeasible { route_lo } => Ok(Err(route_lo)),
+        ClearingScalarLeaf::Feasible { payload, .. } => {
+            Ok(Ok(p.lift_scalar_to_dual_leaf(decision, payload)?))
+        }
+    }
+}
+
+struct BnbState<L> {
     priced: usize,
     pruned: usize,
-    best: Option<Box<Leaf<Q>>>,
+    best: Option<L>,
     global_lo: Option<f64>,
     seed_rank: Option<usize>,
     scratch: IvScratch,
 }
 
-impl<const Q: usize> BnbState<Q> {
+impl<L> BnbState<L> {
     #[inline]
     fn fold_lo(&mut self, lo: f64) {
         if lo.is_finite() {
@@ -2192,48 +2386,40 @@ impl<const Q: usize> BnbState<Q> {
         }
     }
 
-    fn visit_leaf(
+    fn visit_leaf<const Q: usize, P: ClearingSubtreeProblem<Q, Leaf = L>>(
         &mut self,
-        p: &PreparedQccpClearingFrtbBnbV17<Q>,
+        p: &P,
         rank: usize,
+        bnb: bool,
     ) -> Result<(), QccpClearingFrtbBnbErrorV17> {
         if Some(rank) == self.seed_rank {
             return Ok(());
         }
-        let decision = decode(p, rank);
-        match check_leaf_scalar(p, &decision)? {
-            ScalarLeafCheck::Infeasible { route_lo } => {
+        let decision = p.decode(rank);
+        match p.check_leaf_scalar(&decision)? {
+            ClearingScalarLeaf::Infeasible { route_lo } => {
                 self.fold_lo(route_lo);
                 self.pruned += 1;
                 Ok(())
             }
-            ScalarLeafCheck::Feasible {
-                numbers,
-                obj_bound,
-                bilateral_bound,
-                qccp_bound,
+            ClearingScalarLeaf::Feasible {
+                obj_lo, payload, ..
             } => {
-                if let Some(ref inc) = self.best
-                    && canon_f64_cmp(obj_bound.lo(), inc.objective_value) == Ordering::Greater
+                if bnb
+                    && let Some(ref inc) = self.best
+                    && canon_f64_cmp(obj_lo, p.leaf_objective(inc)) == Ordering::Greater
                 {
-                    self.fold_lo(obj_bound.lo());
+                    self.fold_lo(obj_lo);
                     self.pruned += 1;
                     return Ok(());
                 }
-                let candidate = lift_scalar_to_dual_leaf(
-                    p,
-                    decision,
-                    numbers,
-                    obj_bound,
-                    bilateral_bound,
-                    qccp_bound,
-                )?;
+                let candidate = p.lift_scalar_to_dual_leaf(decision, payload)?;
                 self.priced += 1;
-                self.fold_lo(candidate.interval.lo());
+                self.fold_lo(p.leaf_interval_lo(&candidate));
                 if self.best.as_ref().is_none_or(|inc| {
                     decision_cmp(
-                        (candidate.objective_value, &candidate.decision),
-                        (inc.objective_value, &inc.decision),
+                        (p.leaf_objective(&candidate), p.leaf_decision(&candidate)),
+                        (p.leaf_objective(inc), p.leaf_decision(inc)),
                     ) == Ordering::Less
                 }) {
                     self.best = Some(candidate);
@@ -2243,10 +2429,10 @@ impl<const Q: usize> BnbState<Q> {
         }
     }
 
-    fn search_subtree(
+    fn search_subtree<const Q: usize, P: ClearingSubtreeProblem<Q, Leaf = L>>(
         &mut self,
-        p: &PreparedQccpClearingFrtbBnbV17<Q>,
-        block: BlockCoords,
+        p: &P,
+        block: P::Block,
         h_range: Range<usize>,
         a_range: Range<usize>,
         f_range: Range<usize>,
@@ -2256,43 +2442,17 @@ impl<const Q: usize> BnbState<Q> {
             return Ok(());
         }
         if total_leaves == 1 {
-            let rank = encode_indices(
-                p,
-                block.route_idx,
-                block.book_idx,
-                block.lot_idx,
-                h_range.start,
-                a_range.start,
-                f_range.start,
-            );
-            return self.visit_leaf(p, rank);
+            let rank = p.encode_indices(block, h_range.start, a_range.start, f_range.start);
+            return self.visit_leaf(p, rank, true);
         }
 
-        let min_rank = encode_indices(
-            p,
-            block.route_idx,
-            block.book_idx,
-            block.lot_idx,
-            h_range.start,
-            a_range.start,
-            f_range.start,
-        );
-        let max_rank = encode_indices(
-            p,
-            block.route_idx,
-            block.book_idx,
-            block.lot_idx,
-            h_range.end - 1,
-            a_range.end - 1,
-            f_range.end - 1,
-        );
+        let min_rank = p.encode_indices(block, h_range.start, a_range.start, f_range.start);
+        let max_rank = p.encode_indices(block, h_range.end - 1, a_range.end - 1, f_range.end - 1);
+        let (nh, na, nf) = p.tail_axis_lens();
         let contains_seed = self.seed_rank.is_some_and(|sr| {
             if sr < min_rank || sr > max_rank {
                 return false;
             }
-            let nf = p.axes.default_fund_routes.len();
-            let na = p.axes.client_account_routes.len();
-            let nh = p.axes.quote_hedges.len();
             let mut r = sr;
             let f = r % nf;
             r /= nf;
@@ -2306,16 +2466,15 @@ impl<const Q: usize> BnbState<Q> {
             return Ok(());
         }
 
-        if let Some(bounds) = iv_eval_subtree(
-            p,
+        if let Some((route_cap_lo, obj_lo)) = p.iv_eval_subtree_bounds(
             block,
             h_range.clone(),
             a_range.clone(),
             f_range.clone(),
             &mut self.scratch,
         ) {
-            let cap_lo = bounds.route_cap_lo.next_down();
-            if let Some(cap) = p.capital_cap
+            let cap_lo = route_cap_lo.next_down();
+            if let Some(cap) = p.capital_cap()
                 && cap_lo.is_finite()
                 && cap_lo > cap
             {
@@ -2324,9 +2483,9 @@ impl<const Q: usize> BnbState<Q> {
                 return Ok(());
             }
             if let Some(ref inc) = self.best
-                && canon_f64_cmp(bounds.obj_lo, inc.objective_value) == Ordering::Greater
+                && canon_f64_cmp(obj_lo, p.leaf_objective(inc)) == Ordering::Greater
             {
-                self.fold_lo(bounds.obj_lo.next_down());
+                self.fold_lo(obj_lo.next_down());
                 self.pruned += unvisited;
                 return Ok(());
             }
@@ -2334,11 +2493,12 @@ impl<const Q: usize> BnbState<Q> {
 
         if h_range.len() >= a_range.len() && h_range.len() >= f_range.len() {
             let mid = h_range.start + h_range.len() / 2;
-            let left_quad = match p.hedge_quad_per_hedge[h_range.start] {
+            let hedge_quad = p.hedge_quad_per_hedge();
+            let left_quad = match hedge_quad[h_range.start] {
                 Iv::Finite { lo, .. } => lo,
                 Iv::Uncertified => f64::INFINITY,
             };
-            let right_quad = match p.hedge_quad_per_hedge[mid] {
+            let right_quad = match hedge_quad[mid] {
                 Iv::Finite { lo, .. } => lo,
                 Iv::Uncertified => f64::INFINITY,
             };
@@ -2381,42 +2541,31 @@ impl<const Q: usize> BnbState<Q> {
 }
 
 #[inline(never)]
-fn solve_full_grid_bnb<const Q: usize>(
-    p: &PreparedQccpClearingFrtbBnbV17<Q>,
-) -> Result<QccpClearingFrtbBnbReportV17<Q>, QccpClearingFrtbBnbErrorV17> {
-    let mut blocks: Vec<(usize, usize, usize, f64)> = Vec::with_capacity(
-        p.axes.routes.len() * p.axes.books.len() * p.axes.compression_lots.len(),
-    );
-    let mut best_probe: Option<(usize, QccpClearingFrtbDecisionV17, f64)> = None;
+pub(super) fn run_full_grid_bnb_search<const Q: usize, P: ClearingSubtreeProblem<Q>>(
+    p: &P,
+) -> Result<ClearingSearchSummary<P::Leaf>, QccpClearingFrtbBnbErrorV17> {
+    let raw_blocks = p.collect_blocks();
+    let mut blocks = Vec::with_capacity(raw_blocks.len());
+    let mut best_probe: Option<(usize, P::Decision, f64)> = None;
 
-    for r_idx in 0..p.axes.routes.len() {
-        for b_idx in 0..p.axes.books.len() {
-            for l_idx in 0..p.axes.compression_lots.len() {
-                let probe_rank = encode_indices(p, r_idx, b_idx, l_idx, p.best_hedge_idx, 0, 0);
-                let probe_dec = decode(p, probe_rank);
-                let block_score = match check_leaf_scalar(p, &probe_dec)? {
-                    ScalarLeafCheck::Infeasible { .. } => f64::INFINITY,
-                    ScalarLeafCheck::Feasible { numbers, .. } => {
-                        let obj = numbers.objective;
-                        if best_probe.as_ref().is_none_or(|(_, best_d, best_v)| {
-                            decision_cmp((obj, &probe_dec), (*best_v, best_d)) == Ordering::Less
-                        }) {
-                            best_probe = Some((probe_rank, probe_dec, obj));
-                        }
-                        obj
-                    }
-                };
-                blocks.push((r_idx, b_idx, l_idx, block_score));
+    for (block, tie_key) in raw_blocks {
+        let probe_rank = p.encode_indices(block, p.best_hedge_idx(), 0, 0);
+        let probe_dec = p.decode(probe_rank);
+        let block_score = match p.check_leaf_scalar(&probe_dec)? {
+            ClearingScalarLeaf::Infeasible { .. } => f64::INFINITY,
+            ClearingScalarLeaf::Feasible { obj, .. } => {
+                if best_probe.as_ref().is_none_or(|(_, best_d, best_v)| {
+                    decision_cmp((obj, &probe_dec), (*best_v, best_d)) == Ordering::Less
+                }) {
+                    best_probe = Some((probe_rank, probe_dec, obj));
+                }
+                obj
             }
-        }
+        };
+        blocks.push((block, tie_key, block_score));
     }
 
-    blocks.sort_by(|a, b| {
-        canon_f64_cmp(a.3, b.3)
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.0.cmp(&b.0))
-            .then_with(|| a.1.cmp(&b.1))
-    });
+    blocks.sort_by(|a, b| canon_f64_cmp(a.2, b.2).then_with(|| a.1.cmp(&b.1)));
 
     let mut state = BnbState {
         priced: 0,
@@ -2428,9 +2577,9 @@ fn solve_full_grid_bnb<const Q: usize>(
     };
 
     if let Some((seed_rank, _, _)) = best_probe {
-        match evaluate_leaf_outcome(p, seed_rank)? {
+        match evaluate_problem_leaf_outcome(p, seed_rank)? {
             Ok(seed_leaf) => {
-                state.fold_lo(seed_leaf.interval.lo());
+                state.fold_lo(p.leaf_interval_lo(&seed_leaf));
                 state.priced += 1;
                 state.best = Some(seed_leaf);
                 state.seed_rank = Some(seed_rank);
@@ -2443,21 +2592,9 @@ fn solve_full_grid_bnb<const Q: usize>(
         }
     }
 
-    let nh = p.axes.quote_hedges.len();
-    let na = p.axes.client_account_routes.len();
-    let nf = p.axes.default_fund_routes.len();
-    for &(route_idx, book_idx, lot_idx, _) in &blocks {
-        state.search_subtree(
-            p,
-            BlockCoords {
-                route_idx,
-                book_idx,
-                lot_idx,
-            },
-            0..nh,
-            0..na,
-            0..nf,
-        )?;
+    let (nh, na, nf) = p.tail_axis_lens();
+    for &(block, _, _) in &blocks {
+        state.search_subtree(p, block, 0..nh, 0..na, 0..nf)?;
     }
 
     let status = if state.best.is_some() {
@@ -2465,109 +2602,192 @@ fn solve_full_grid_bnb<const Q: usize>(
     } else {
         QccpClearingFrtbSearchStatusV17::InfeasibleGrid
     };
-    let winner = state.best.map(|b| into_winner(*b));
-    let incumbent_enclosure = winner.as_ref().map(|w| w.interval_proof);
-    Ok(QccpClearingFrtbBnbReportV17 {
-        context: p.context.clone(),
-        proof_scope: QCCP_CLEARING_FRTB_PROOF_SCOPE_V17,
-        topology_digest: p.topology_digest,
-        full_cardinality: p.cardinality,
-        searched_prefix: p.cardinality,
-        priced_leaves: state.priced,
-        pruned_leaves: state.pruned,
-        uncertified_nodes: 0,
+    Ok(ClearingSearchSummary {
+        searched: p.cardinality(),
+        priced: state.priced,
+        pruned: state.pruned,
+        uncertified: 0,
         status,
-        winner,
-        search_domain_lower_bound: state.global_lo,
-        incumbent_enclosure,
+        best: state.best,
+        global_lo: state.global_lo,
     })
 }
 
 #[inline(never)]
-fn solve_prefix<const Q: usize>(
-    p: &PreparedQccpClearingFrtbBnbV17<Q>,
+pub(super) fn run_prefix_search<const Q: usize, P: ClearingSubtreeProblem<Q>>(
+    p: &P,
     budget: usize,
     bnb: bool,
-) -> Result<QccpClearingFrtbBnbReportV17<Q>, QccpClearingFrtbBnbErrorV17> {
-    let limit = budget.min(p.cardinality);
-    let mut priced = 0usize;
-    let mut pruned = 0usize;
-    let mut searched = 0usize;
-    let mut best: Option<Box<Leaf<Q>>> = None;
-    let mut global_lo: Option<f64> = None;
+) -> Result<ClearingSearchSummary<P::Leaf>, QccpClearingFrtbBnbErrorV17> {
+    let cardinality = p.cardinality();
+    let limit = budget.min(cardinality);
+    let mut state = BnbState {
+        priced: 0,
+        pruned: 0,
+        best: None,
+        global_lo: None,
+        seed_rank: None,
+        scratch: IvScratch::new(0),
+    };
 
     for rank in 0..limit {
-        searched += 1;
-        let decision = decode(p, rank);
-        match check_leaf_scalar(p, &decision)? {
-            ScalarLeafCheck::Infeasible { route_lo } => {
-                if route_lo.is_finite() {
-                    global_lo = Some(global_lo.map_or(route_lo, |g| g.min(route_lo)));
-                }
-                pruned += 1;
-            }
-            ScalarLeafCheck::Feasible {
-                numbers,
-                obj_bound,
-                bilateral_bound,
-                qccp_bound,
-            } => {
-                if bnb
-                    && let Some(ref inc) = best
-                    && canon_f64_cmp(obj_bound.lo(), inc.objective_value) == Ordering::Greater
-                {
-                    global_lo = Some(global_lo.map_or(obj_bound.lo(), |g| g.min(obj_bound.lo())));
-                    pruned += 1;
-                    continue;
-                }
-                let candidate = lift_scalar_to_dual_leaf(
-                    p,
-                    decision,
-                    numbers,
-                    obj_bound,
-                    bilateral_bound,
-                    qccp_bound,
-                )?;
-                priced += 1;
-                global_lo = Some(
-                    global_lo.map_or(candidate.interval.lo(), |g| g.min(candidate.interval.lo())),
-                );
-                if best.as_ref().is_none_or(|b| {
-                    decision_cmp(
-                        (candidate.objective_value, &candidate.decision),
-                        (b.objective_value, &b.decision),
-                    ) == Ordering::Less
-                }) {
-                    best = Some(candidate);
-                }
-            }
-        }
+        state.visit_leaf(p, rank, bnb)?;
     }
 
-    let uncertified = p.cardinality - limit;
-    let status = if limit < p.cardinality {
+    let uncertified = cardinality - limit;
+    let status = if limit < cardinality {
         QccpClearingFrtbSearchStatusV17::BudgetLimited
-    } else if best.is_some() {
+    } else if state.best.is_some() {
         QccpClearingFrtbSearchStatusV17::GlobalGridOptimum
     } else {
         QccpClearingFrtbSearchStatusV17::InfeasibleGrid
     };
-    let winner = best.map(|b| into_winner(*b));
+    Ok(ClearingSearchSummary {
+        searched: limit,
+        priced: state.priced,
+        pruned: state.pruned,
+        uncertified,
+        status,
+        best: state.best,
+        global_lo: state.global_lo,
+    })
+}
+
+impl<const Q: usize> ClearingSubtreeProblem<Q> for PreparedQccpClearingFrtbBnbV17<Q> {
+    type Block = BlockCoords;
+    type Decision = QccpClearingFrtbDecisionV17;
+    type ScalarPayload = QccpScalarPayload;
+    type Leaf = Box<Leaf<Q>>;
+
+    fn cardinality(&self) -> usize {
+        self.cardinality
+    }
+
+    fn capital_cap(&self) -> Option<f64> {
+        self.capital_cap
+    }
+
+    fn tail_axis_lens(&self) -> (usize, usize, usize) {
+        (
+            self.axes.quote_hedges.len(),
+            self.axes.client_account_routes.len(),
+            self.axes.default_fund_routes.len(),
+        )
+    }
+
+    fn best_hedge_idx(&self) -> usize {
+        self.best_hedge_idx
+    }
+
+    fn hedge_quad_per_hedge(&self) -> &[Iv] {
+        &self.hedge_quad_per_hedge
+    }
+
+    fn collect_blocks(&self) -> Vec<(BlockCoords, BlockTieKey)> {
+        let mut out = Vec::with_capacity(
+            self.axes.routes.len() * self.axes.books.len() * self.axes.compression_lots.len(),
+        );
+        for route_idx in 0..self.axes.routes.len() {
+            for book_idx in 0..self.axes.books.len() {
+                for lot_idx in 0..self.axes.compression_lots.len() {
+                    out.push((
+                        BlockCoords {
+                            route_idx,
+                            book_idx,
+                            lot_idx,
+                        },
+                        [lot_idx, 0, route_idx, book_idx],
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    fn encode_indices(&self, block: BlockCoords, h: usize, a: usize, f: usize) -> usize {
+        encode_indices(
+            self,
+            block.route_idx,
+            block.book_idx,
+            block.lot_idx,
+            h,
+            a,
+            f,
+        )
+    }
+
+    fn decode(&self, rank: usize) -> QccpClearingFrtbDecisionV17 {
+        decode(self, rank)
+    }
+
+    fn check_leaf_scalar(
+        &self,
+        decision: &QccpClearingFrtbDecisionV17,
+    ) -> Result<ClearingScalarLeaf<Self::ScalarPayload>, QccpClearingFrtbBnbErrorV17> {
+        check_leaf_scalar(self, decision)
+    }
+
+    fn lift_scalar_to_dual_leaf(
+        &self,
+        decision: QccpClearingFrtbDecisionV17,
+        (numbers, obj_bound, bilateral_bound, qccp_bound): Self::ScalarPayload,
+    ) -> Result<Box<Leaf<Q>>, QccpClearingFrtbBnbErrorV17> {
+        lift_scalar_to_dual_leaf(
+            self,
+            decision,
+            numbers,
+            obj_bound,
+            bilateral_bound,
+            qccp_bound,
+        )
+    }
+
+    fn leaf_objective(&self, leaf: &Box<Leaf<Q>>) -> f64 {
+        leaf.objective_value
+    }
+
+    fn leaf_interval_lo(&self, leaf: &Box<Leaf<Q>>) -> f64 {
+        leaf.interval.lo()
+    }
+
+    fn leaf_decision<'a>(&self, leaf: &'a Box<Leaf<Q>>) -> &'a QccpClearingFrtbDecisionV17 {
+        &leaf.decision
+    }
+
+    fn iv_eval_subtree_bounds(
+        &self,
+        block: BlockCoords,
+        h_range: Range<usize>,
+        a_range: Range<usize>,
+        f_range: Range<usize>,
+        scratch: &mut IvScratch,
+    ) -> Option<(f64, f64)> {
+        iv_eval_subtree(self, block, h_range, a_range, f_range, scratch)
+            .map(|b| (b.route_cap_lo, b.obj_lo))
+    }
+}
+
+#[inline(never)]
+fn finalize_report<const Q: usize>(
+    p: &PreparedQccpClearingFrtbBnbV17<Q>,
+    summary: ClearingSearchSummary<Box<Leaf<Q>>>,
+) -> QccpClearingFrtbBnbReportV17<Q> {
+    let winner = summary.best.map(|b| into_winner(*b));
     let incumbent_enclosure = winner.as_ref().map(|w| w.interval_proof);
-    Ok(QccpClearingFrtbBnbReportV17 {
+    QccpClearingFrtbBnbReportV17 {
         context: p.context.clone(),
         proof_scope: QCCP_CLEARING_FRTB_PROOF_SCOPE_V17,
         topology_digest: p.topology_digest,
         full_cardinality: p.cardinality,
-        searched_prefix: searched,
-        priced_leaves: priced,
-        pruned_leaves: pruned,
-        uncertified_nodes: uncertified,
-        status,
+        searched_prefix: summary.searched,
+        priced_leaves: summary.priced,
+        pruned_leaves: summary.pruned,
+        uncertified_nodes: summary.uncertified,
+        status: summary.status,
         winner,
-        search_domain_lower_bound: global_lo,
+        search_domain_lower_bound: summary.global_lo,
         incumbent_enclosure,
-    })
+    }
 }
 
 #[inline(never)]
@@ -2575,7 +2795,10 @@ pub fn solve_qccp_clearing_frtb_exhaustive_v17<const Q: usize>(
     prepared: &PreparedQccpClearingFrtbBnbV17<Q>,
     budget: usize,
 ) -> Result<QccpClearingFrtbBnbReportV17<Q>, QccpClearingFrtbBnbErrorV17> {
-    solve_prefix(prepared, budget, false)
+    Ok(finalize_report(
+        prepared,
+        run_prefix_search(prepared, budget, false)?,
+    ))
 }
 
 #[inline(never)]
@@ -2583,81 +2806,116 @@ pub fn solve_qccp_clearing_frtb_bnb_v17<const Q: usize>(
     prepared: &PreparedQccpClearingFrtbBnbV17<Q>,
     budget: usize,
 ) -> Result<QccpClearingFrtbBnbReportV17<Q>, QccpClearingFrtbBnbErrorV17> {
-    if budget >= prepared.cardinality {
-        solve_full_grid_bnb(prepared)
+    let summary = if budget >= prepared.cardinality {
+        run_full_grid_bnb_search(prepared)?
     } else {
-        solve_prefix(prepared, budget, true)
+        run_prefix_search(prepared, budget, true)?
+    };
+    Ok(finalize_report(prepared, summary))
+}
+
+pub(super) fn sbm_report_all_lanes_finite<T: Real>(sbm: &FrtbSbmReportV17<T>) -> bool {
+    [&sbm.low, &sbm.medium, &sbm.high].iter().all(|s| {
+        s.delta.all_lanes_finite()
+            && s.vega.all_lanes_finite()
+            && s.curvature.all_lanes_finite()
+            && s.total.all_lanes_finite()
+    }) && sbm.charge.all_lanes_finite()
+        && sbm.rrao.exotic_residual_charge.all_lanes_finite()
+        && sbm.rrao.other_residual_charge.all_lanes_finite()
+        && sbm.rrao.total.all_lanes_finite()
+}
+
+pub(super) fn qccp_report_all_lanes_finite<T: Real>(q: &QccpReportV17<T>) -> bool {
+    q.k_ccp.all_lanes_finite()
+        && q.total_trade_exposure_capital.all_lanes_finite()
+        && q.total_default_fund_capital.all_lanes_finite()
+        && q.uncapped_k_cm.all_lanes_finite()
+        && q.total_k_cm.all_lanes_finite()
+        && q.non_qccp_cap
+            .as_ref()
+            .is_none_or(|cap| cap.all_lanes_finite())
+        && q.members.iter().all(|m| {
+            m.ead.all_lanes_finite()
+                && m.trade_exposure_risk_weight.all_lanes_finite()
+                && m.trade_exposure_capital.all_lanes_finite()
+                && m.default_fund_capital.all_lanes_finite()
+                && m.k_cm.all_lanes_finite()
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_bnb_report_accounting(
+    proof_scope: &str,
+    expected_scope: &str,
+    full_cardinality: usize,
+    searched_prefix: usize,
+    priced_leaves: usize,
+    pruned_leaves: usize,
+    uncertified_nodes: usize,
+    status: QccpClearingFrtbSearchStatusV17,
+    has_winner: bool,
+    search_domain_lower_bound: Option<f64>,
+) -> Result<(), QccpClearingFrtbBnbErrorV17> {
+    if proof_scope != expected_scope
+        || full_cardinality == 0
+        || searched_prefix > full_cardinality
+        || priced_leaves + pruned_leaves > searched_prefix
+    {
+        return invalid("invalid report accounting or proof scope");
     }
+    match status {
+        QccpClearingFrtbSearchStatusV17::GlobalGridOptimum
+        | QccpClearingFrtbSearchStatusV17::InfeasibleGrid
+            if searched_prefix != full_cardinality
+                || priced_leaves + pruned_leaves != full_cardinality
+                || uncertified_nodes != 0 =>
+        {
+            return invalid("global report has incomplete search accounting");
+        }
+        QccpClearingFrtbSearchStatusV17::BudgetLimited if searched_prefix == full_cardinality => {
+            return invalid("budget-limited report searched the complete grid");
+        }
+        _ => {}
+    }
+    if matches!(status, QccpClearingFrtbSearchStatusV17::GlobalGridOptimum) && !has_winner {
+        return invalid("global optimum report has no winner");
+    }
+    if matches!(status, QccpClearingFrtbSearchStatusV17::InfeasibleGrid) && has_winner {
+        return invalid("infeasible report has a winner");
+    }
+    if let Some(lo) = search_domain_lower_bound
+        && !lo.is_finite()
+    {
+        return invalid("non-finite domain lower bound");
+    }
+    Ok(())
 }
 
 fn validate_report<const Q: usize>(
     r: &QccpClearingFrtbBnbReportV17<Q>,
 ) -> Result<(), QccpClearingFrtbBnbErrorV17> {
-    if r.proof_scope != QCCP_CLEARING_FRTB_PROOF_SCOPE_V17
-        || r.full_cardinality == 0
-        || r.searched_prefix > r.full_cardinality
-        || r.priced_leaves + r.pruned_leaves > r.searched_prefix
-    {
-        return invalid("invalid report accounting or proof scope");
-    }
-    match r.status {
-        QccpClearingFrtbSearchStatusV17::GlobalGridOptimum
-        | QccpClearingFrtbSearchStatusV17::InfeasibleGrid
-            if r.searched_prefix != r.full_cardinality
-                || r.priced_leaves + r.pruned_leaves != r.full_cardinality
-                || r.uncertified_nodes != 0 =>
-        {
-            return invalid("global report has incomplete search accounting");
-        }
-        QccpClearingFrtbSearchStatusV17::BudgetLimited
-            if r.searched_prefix == r.full_cardinality =>
-        {
-            return invalid("budget-limited report searched the complete grid");
-        }
-        _ => {}
-    }
-    if matches!(r.status, QccpClearingFrtbSearchStatusV17::GlobalGridOptimum) && r.winner.is_none()
-    {
-        return invalid("global optimum report has no winner");
-    }
-    if matches!(r.status, QccpClearingFrtbSearchStatusV17::InfeasibleGrid) && r.winner.is_some() {
-        return invalid("infeasible report has a winner");
-    }
-    if let Some(lo) = r.search_domain_lower_bound
-        && !lo.is_finite()
-    {
-        return invalid("non-finite domain lower bound");
-    }
+    validate_bnb_report_accounting(
+        r.proof_scope,
+        QCCP_CLEARING_FRTB_PROOF_SCOPE_V17,
+        r.full_cardinality,
+        r.searched_prefix,
+        r.priced_leaves,
+        r.pruned_leaves,
+        r.uncertified_nodes,
+        r.status,
+        r.winner.is_some(),
+        r.search_domain_lower_bound,
+    )?;
     if let Some(w) = &r.winner {
-        let sbm_finite = [&w.sbm.low, &w.sbm.medium, &w.sbm.high].iter().all(|s| {
-            s.delta.all_lanes_finite()
-                && s.vega.all_lanes_finite()
-                && s.curvature.all_lanes_finite()
-                && s.total.all_lanes_finite()
-        }) && w.sbm.charge.all_lanes_finite()
-            && w.sbm.rrao.exotic_residual_charge.all_lanes_finite()
-            && w.sbm.rrao.other_residual_charge.all_lanes_finite()
-            && w.sbm.rrao.total.all_lanes_finite();
         if !w.objective.all_lanes_finite()
             || !w.bilateral_capital.all_lanes_finite()
-            || !sbm_finite
+            || !sbm_report_all_lanes_finite(&w.sbm)
             || !w.interval_proof.contains(w.objective.val())
             || !w.bilateral_enclosure.contains(w.bilateral_capital.val())
-            || w.qccp.as_ref().is_some_and(|q| {
-                !q.k_ccp.all_lanes_finite()
-                    || !q.total_trade_exposure_capital.all_lanes_finite()
-                    || !q.total_default_fund_capital.all_lanes_finite()
-                    || !q.uncapped_k_cm.all_lanes_finite()
-                    || !q.total_k_cm.all_lanes_finite()
-                    || q.non_qccp_cap.is_some_and(|cap| !cap.all_lanes_finite())
-                    || q.members.iter().any(|m| {
-                        !m.ead.all_lanes_finite()
-                            || !m.trade_exposure_risk_weight.all_lanes_finite()
-                            || !m.trade_exposure_capital.all_lanes_finite()
-                            || !m.default_fund_capital.all_lanes_finite()
-                            || !m.k_cm.all_lanes_finite()
-                    })
-            })
+            || w.qccp
+                .as_ref()
+                .is_some_and(|q| !qccp_report_all_lanes_finite(q))
         {
             return invalid("winner financial identity or enclosure failed");
         }
@@ -2797,6 +3055,35 @@ pub(super) fn compare_qccp<const Q: usize>(
     }
 }
 
+pub(super) fn compare_endpoints(a: (f64, f64), b: (f64, f64), max_diff: &mut f64, bits: &mut bool) {
+    compare_f64(a.0, b.0, max_diff, bits);
+    compare_f64(a.1, b.1, max_diff, bits);
+}
+
+pub(super) type ParityReportHeader<'a> = (
+    QccpClearingFrtbSearchStatusV17,
+    u64,
+    &'a QccpClearingFrtbContextV17,
+    usize,
+);
+
+pub(super) fn validate_parity_headers(
+    a: ParityReportHeader<'_>,
+    b: ParityReportHeader<'_>,
+) -> Result<(), QccpClearingFrtbBnbErrorV17> {
+    if a.0 == QccpClearingFrtbSearchStatusV17::BudgetLimited
+        || b.0 == QccpClearingFrtbSearchStatusV17::BudgetLimited
+    {
+        return Err(QccpClearingFrtbBnbErrorV17::UncertifiedBound(
+            "global parity requires complete grid certificates".into(),
+        ));
+    }
+    if a.1 != b.1 || a.2 != b.2 || a.3 != b.3 {
+        return invalid("reports come from different prepared topologies");
+    }
+    Ok(())
+}
+
 #[inline(never)]
 pub fn compare_qccp_clearing_frtb_reports_v17<const Q: usize>(
     baseline: &QccpClearingFrtbBnbReportV17<Q>,
@@ -2804,19 +3091,20 @@ pub fn compare_qccp_clearing_frtb_reports_v17<const Q: usize>(
 ) -> Result<QccpClearingFrtbParityV17, QccpClearingFrtbBnbErrorV17> {
     validate_report(baseline)?;
     validate_report(optimized)?;
-    if baseline.status == QccpClearingFrtbSearchStatusV17::BudgetLimited
-        || optimized.status == QccpClearingFrtbSearchStatusV17::BudgetLimited
-    {
-        return Err(QccpClearingFrtbBnbErrorV17::UncertifiedBound(
-            "global parity requires complete grid certificates".into(),
-        ));
-    }
-    if baseline.topology_digest != optimized.topology_digest
-        || baseline.context != optimized.context
-        || baseline.full_cardinality != optimized.full_cardinality
-    {
-        return invalid("reports come from different prepared topologies");
-    }
+    validate_parity_headers(
+        (
+            baseline.status,
+            baseline.topology_digest,
+            &baseline.context,
+            baseline.full_cardinality,
+        ),
+        (
+            optimized.status,
+            optimized.topology_digest,
+            &optimized.context,
+            optimized.full_cardinality,
+        ),
+    )?;
     let Some(a) = baseline.winner.as_ref() else {
         return Ok(QccpClearingFrtbParityV17 {
             parity_diff: if optimized.winner.is_none() {
@@ -2857,34 +3145,21 @@ pub fn compare_qccp_clearing_frtb_reports_v17<const Q: usize>(
         _ => bits = false,
     }
     bits &= a.cap_status == b.cap_status && a.financial_bits_equal == b.financial_bits_equal;
-    compare_f64(
-        a.interval_proof.lo(),
-        b.interval_proof.lo(),
+    compare_endpoints(
+        a.interval_proof.endpoints(),
+        b.interval_proof.endpoints(),
         &mut max_diff,
         &mut bits,
     );
-    compare_f64(
-        a.interval_proof.hi(),
-        b.interval_proof.hi(),
-        &mut max_diff,
-        &mut bits,
-    );
-    compare_f64(
-        a.bilateral_enclosure.lo(),
-        b.bilateral_enclosure.lo(),
-        &mut max_diff,
-        &mut bits,
-    );
-    compare_f64(
-        a.bilateral_enclosure.hi(),
-        b.bilateral_enclosure.hi(),
+    compare_endpoints(
+        a.bilateral_enclosure.endpoints(),
+        b.bilateral_enclosure.endpoints(),
         &mut max_diff,
         &mut bits,
     );
     match (a.qccp_enclosure, b.qccp_enclosure) {
         (Some(x), Some(y)) => {
-            compare_f64(x.lo(), y.lo(), &mut max_diff, &mut bits);
-            compare_f64(x.hi(), y.hi(), &mut max_diff, &mut bits);
+            compare_endpoints(x.endpoints(), y.endpoints(), &mut max_diff, &mut bits)
         }
         (None, None) => {}
         _ => bits = false,
@@ -2902,7 +3177,9 @@ pub fn evaluate_qccp_clearing_frtb_decision_v17<const Q: usize>(
     prepared: &PreparedQccpClearingFrtbBnbV17<Q>,
     rank: usize,
 ) -> Result<Option<QccpClearingFrtbWinnerV17<Q>>, QccpClearingFrtbBnbErrorV17> {
-    Ok(evaluate_leaf(prepared, rank)?.map(|b| into_winner(*b)))
+    Ok(evaluate_problem_leaf_outcome(prepared, rank)?
+        .ok()
+        .map(|b| into_winner(*b)))
 }
 
 pub use self::{
